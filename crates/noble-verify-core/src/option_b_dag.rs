@@ -3,24 +3,11 @@
 
 use alloc::{borrow::Cow, boxed::Box, collections::{BTreeMap, BTreeSet}, format, rc::Rc, string::{String, ToString}, sync::Arc, vec, vec::Vec};
 use core::cmp::Ordering;
-use noble_pcc_elf_core::dag_scc_core::{validate_ind_block_membership, IndBlockMemberDesc, IndBlockMemberKind};
-use noble_pcc_elf_core::lean_kernel_ind_core::check_quot_decl_header_and_arity;
-use noble_pcc_elf_core::tcb_parsers::export_dag_parse_core::{
-    check_axiom_name_and_type_pin_sound, check_export_dag_axiom_whitelist_complete, check_export_dag_decl_kind_and_binding,
-    check_export_dag_level_param_count_and_unique, check_export_dag_node_acyclic_ref, check_export_id_insert, check_export_json_depth,
-    check_ndjson_record_eof, check_parent_ref_strictly_prior, decode_hex32_nostd, is_canonical_nat_val_bytes, validate_export_str_segment,
-    validate_ndjson_line_len, ExportDagParseCoreError,
-};
-use noble_pcc_elf_core::tcb_parsers::strict_json_core::{parse_hex4_at, scan_json_int_token, skip_json_ws, StrictJsonCoreError};
-use crate::{pqc_lms::encode_hex, recipe::{define_coded_error, impl_getters, pub_err_codes}};
+use noble_pcc_elf_core::{dag_scc_core::*, lean_kernel_ind_core::check_quot_decl_header_and_arity, tcb_parsers::{export_dag_parse_core::*, strict_json_core::*}};
+use crate::{pqc_lms::encode_hex, recipe::*};
 
-pub const OPTB_BASE_DECL_DIGEST_DOMAIN: &str = "noble-pcc-optb-base-decl/v1";
-pub const NOSTD_PERMITTED_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
-pub const NOSTD_PINNED_PERMITTED_AXIOM_PINS: [(&str, &str); 3] = [
-    ("propext", "058ed42bc1c2439945697caed0a1d80585771f64ffaf84e93b7e971ff334f97a"),
-    ("Classical.choice", "33f85606a192824cba6fbde975f0d53a9f4641e51331fe90d80fb2fd37b65b52"),
-    ("Quot.sound", "a61d69833baf16308cb4655d5ee1ab263ffe73bd63f850f5f329e7b940ddd651"),
-];
+pub const OPTB_BASE_DECL_DIGEST_DOMAIN: &str = "noble-pcc-optb-base-decl/v1"; pub const NOSTD_PERMITTED_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
+pub const NOSTD_PINNED_PERMITTED_AXIOM_PINS: [(&str, &str); 3] = [("propext", "058ed42bc1c2439945697caed0a1d80585771f64ffaf84e93b7e971ff334f97a"), ("Classical.choice", "33f85606a192824cba6fbde975f0d53a9f4641e51331fe90d80fb2fd37b65b52"), ("Quot.sound", "a61d69833baf16308cb4655d5ee1ab263ffe73bd63f850f5f329e7b940ddd651")];
 pub(crate) const PINNED_NESTED_DETAIL_DOMAIN: &str = "noble-lean435-nested-detail/v1";
 pub(crate) const PINNED_LEAN435_NESTED_INDUCTIVE_DECLS: [(&str, &str, &str); 8] = [
     ("Lean.Syntax", "df08f23b1d5b7c72aca88e535329629800eeb3572992642ca43bc9448675be8a", "f028cf80c2593582e1ce36d60887b08add9d737538c4c0fe773e9ec6cd2f7650"),
@@ -32,13 +19,8 @@ pub(crate) const PINNED_LEAN435_NESTED_INDUCTIVE_DECLS: [(&str, &str, &str); 8] 
     ("Lean.Syntax.rec_1", "167a457e1e1ebabe0e194d0d6ecdd109acdcc2153d2bdb2fa971786565730859", "59666968e2830bb527d2056aff402def52f883253b90b81e4e7c3584cc2045a7"),
     ("Lean.Syntax.rec_2", "5fa54834c93551ac9dc72b5e4495fa25e24abfb4278727d44c918b868773c02c", "216f4be7836e541bddbafd1d9698d335afdfa24dc941e857ec0961d0737d7afd"),
 ];
-pub const MAX_NOSTD_JSON_DEPTH: usize = 64; pub const MAX_NOSTD_EXPR_DEPTH: usize = 2048;
-pub const MAX_NOSTD_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024; pub const MAX_NOSTD_DECODED_ARTIFACT_BYTES: usize = 1024 * 1024;
-pub_err_codes!(
-    E_NOSTD_OPTB_PARSE_INVALID, E_NOSTD_OPTB_INVALID_NAT_LIT, E_NOSTD_OPTB_FORBIDDEN_AXIOM,
-    E_NOSTD_OPTB_THEOREM_MISSING, E_NOSTD_OPTB_STMT_MISMATCH, E_NOSTD_OPTB_UNBOUND_CONST,
-    E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, E_NOSTD_OPTB_DEF_VALUE_MISMATCH, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH,
-);
+pub const MAX_NOSTD_JSON_DEPTH: usize = 64; pub const MAX_NOSTD_EXPR_DEPTH: usize = 2048; pub const MAX_NOSTD_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024; pub const MAX_NOSTD_DECODED_ARTIFACT_BYTES: usize = 1024 * 1024;
+pub_err_codes!(E_NOSTD_OPTB_PARSE_INVALID, E_NOSTD_OPTB_INVALID_NAT_LIT, E_NOSTD_OPTB_FORBIDDEN_AXIOM, E_NOSTD_OPTB_THEOREM_MISSING, E_NOSTD_OPTB_STMT_MISMATCH, E_NOSTD_OPTB_UNBOUND_CONST, E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, E_NOSTD_OPTB_DEF_VALUE_MISMATCH, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH);
 define_coded_error!(OptionBNoStdError);
 #[inline] fn fail<T>(code: &'static str, msg: impl Into<String>) -> Result<T, OptionBNoStdError> { Err(OptionBNoStdError::new(code, msg)) }
 #[inline] fn perr(msg: impl Into<String>) -> OptionBNoStdError { OptionBNoStdError::new(E_NOSTD_OPTB_PARSE_INVALID, msg) }
@@ -46,926 +28,601 @@ define_coded_error!(OptionBNoStdError);
 macro_rules! req_optb { ($c:expr, $code:expr, $msg:expr) => { if !$c { return fail($code, $msg); } }; }
 
 pub fn is_canonical_decimal_nat(s: &str) -> bool { is_canonical_nat_val_bytes(s.as_bytes()) }
-pub fn decode_hex32_strict(hex: &str) -> Result<[u8; 32], OptionBNoStdError> {
-    decode_hex32_nostd(hex.as_bytes()).map_err(|_| perr(format!("invalid 64-char hex digest (len={})", hex.len())))
-}
-pub(crate) fn hash_tagged_digests(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new(); h.update(tag); for p in parts { h.update(p); } *h.finalize().as_bytes()
-}
+pub fn decode_hex32_strict(hex: &str) -> Result<[u8; 32], OptionBNoStdError> { decode_hex32_nostd(hex.as_bytes()).map_err(|_| perr(format!("invalid 64-char hex (len={})", hex.len()))) }
+pub(crate) fn hash_tagged_digests(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] { let mut h = blake3::Hasher::new(); h.update(tag); for p in parts { h.update(p); } *h.finalize().as_bytes() }
 pub(crate) fn push_export_expr_children(expr: &ExportExpr, stack: &mut Vec<u64>) {
     match expr {
-        ExportExpr::App { fn_expr: a, arg_expr: b } | ExportExpr::Lam { binder_name: _, binder_info: _, ty: a, body: b }
-        | ExportExpr::ForallE { binder_name: _, binder_info: _, ty: a, body: b } => stack.extend([*a, *b]),
+        ExportExpr::App { fn_expr: a, arg_expr: b } | ExportExpr::Lam { binder_name: _, binder_info: _, ty: a, body: b } | ExportExpr::ForallE { binder_name: _, binder_info: _, ty: a, body: b } => stack.extend([*a, *b]),
         ExportExpr::LetE { decl_name: _, ty, val, body, nondep: _ } => stack.extend([*ty, *val, *body]),
         ExportExpr::Proj { type_name: _, idx: _, struct_expr: inner } | ExportExpr::MData { inner } => stack.push(*inner),
         ExportExpr::BVar(_) | ExportExpr::Sort(_) | ExportExpr::Const { name: _, us: _ } | ExportExpr::Lit(_) => {}
     }
 }
 
-// ---- 1. Strict Zero-Serde #![no_std] Streaming JSON Cursor ----
 pub struct NdjsonCursor<'a> { src: &'a str, bytes: &'a [u8], pos: usize, line_no: usize }
 impl<'a> NdjsonCursor<'a> {
     pub fn new(src: &'a str, line_no: usize) -> Self { Self { src, bytes: src.as_bytes(), pos: 0, line_no } }
     pub fn line_no(&self) -> usize { self.line_no }
-    pub fn err(&self, msg: &str) -> OptionBNoStdError { perr(format!("NDJSON line {} col {}: {msg}", self.line_no, self.pos)) }
+    pub fn err(&self, msg: &str) -> OptionBNoStdError { perr(format!("NDJSON L{}:{}: {msg}", self.line_no, self.pos)) }
     #[inline] pub fn peek(&self) -> Option<u8> { self.bytes.get(self.pos).copied() }
     pub fn skip_ws(&mut self) { self.pos = skip_json_ws(self.bytes, self.pos); }
-    pub fn expect_byte(&mut self, expected: u8) -> Result<(), OptionBNoStdError> {
-        self.skip_ws();
-        if self.peek() == Some(expected) { self.pos = self.pos.saturating_add(1); Ok(()) } else { Err(self.err(&format!("expected `{}`", expected as char))) }
-    }
-    pub fn expect_eof(&mut self) -> Result<(), OptionBNoStdError> {
-        check_ndjson_record_eof(self.bytes, self.pos).map_err(|_| self.err("trailing tokens"))?; self.pos = self.bytes.len(); Ok(())
-    }
-    fn parse_hex4(&mut self) -> Result<u16, OptionBNoStdError> { let v = parse_hex4_at(self.bytes, self.pos).map_err(|_| self.err("invalid \\uXXXX"))?; self.pos = self.pos.saturating_add(4); Ok(v) }
-    fn skip_digit_run(&mut self, msg: &str) -> Result<(), OptionBNoStdError> {
-        if !self.peek().is_some_and(|b| b.is_ascii_digit()) { return Err(self.err(msg)); }
-        while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos = self.pos.saturating_add(1); } Ok(())
-    }
-    fn skip_json_uint_digits(&mut self) -> Result<(), OptionBNoStdError> {
-        match self.peek() {
-            Some(b'0') => { self.pos = self.pos.saturating_add(1); if matches!(self.peek(), Some(b'0'..=b'9')) { Err(self.err("leading zero")) } else { Ok(()) } }
-            Some(b'1'..=b'9') => self.skip_digit_run("malformed integer"),
-            Some(_) | None => Err(self.err("expected unsigned JSON integer")),
-        }
-    }
-    fn consume_lit(&mut self, lit: &[u8]) -> bool {
-        let ok = self.bytes.get(self.pos..self.pos.saturating_add(lit.len())) == Some(lit);
-        if ok { self.pos = self.pos.saturating_add(lit.len()); } ok
-    }
-    fn parse_u_escape(&mut self) -> Result<char, OptionBNoStdError> {
-        let code = self.parse_hex4()?;
-        let cp = if (0xD800..=0xDBFF).contains(&code) {
-            req_optb!(self.consume_lit(b"\\u"), E_NOSTD_OPTB_PARSE_INVALID, format!("lone high surrogate at line {}", self.line_no));
-            let lo = self.parse_hex4()?;
-            req_optb!((0xDC00..=0xDFFF).contains(&lo), E_NOSTD_OPTB_PARSE_INVALID, format!("bad low surrogate at line {}", self.line_no));
-            0x10000u32.saturating_add(((code as u32).saturating_sub(0xD800) << 10) | (lo as u32).saturating_sub(0xDC00))
-        } else { req_optb!(!(0xDC00..=0xDFFF).contains(&code), E_NOSTD_OPTB_PARSE_INVALID, format!("lone low surrogate at line {}", self.line_no)); code as u32 };
-        char::from_u32(cp).ok_or_else(|| self.err("invalid unicode scalar"))
-    }
-    fn parse_escape_char(&mut self) -> Result<char, OptionBNoStdError> {
-        let esc = self.peek().ok_or_else(|| self.err("truncated escape"))?; self.pos = self.pos.saturating_add(1);
-        match esc { b'"' => Ok('"'), b'\\' => Ok('\\'), b'/' => Ok('/'), b'b' => Ok('\u{0008}'), b'f' => Ok('\u{000C}'), b'n' => Ok('\n'), b'r' => Ok('\r'), b't' => Ok('\t'), b'u' => self.parse_u_escape(), _ => Err(self.err("invalid escape")) }
+    pub fn expect_byte(&mut self, exp: u8) -> Result<(), OptionBNoStdError> { self.skip_ws(); if self.peek() == Some(exp) { self.pos += 1; Ok(()) } else { Err(self.err(&format!("expected `{}`", exp as char))) } }
+    pub fn expect_eof(&mut self) -> Result<(), OptionBNoStdError> { check_ndjson_record_eof(self.bytes, self.pos).map_err(|_| self.err("trailing tokens"))?; self.pos = self.bytes.len(); Ok(()) }
+    fn parse_hex4(&mut self) -> Result<u16, OptionBNoStdError> { let v = parse_hex4_at(self.bytes, self.pos).map_err(|_| self.err("invalid \\uXXXX"))?; self.pos += 4; Ok(v) }
+    fn skip_digits(&mut self, msg: &str) -> Result<(), OptionBNoStdError> { if !self.peek().is_some_and(|b| b.is_ascii_digit()) { return Err(self.err(msg)); } while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos += 1; } Ok(()) }
+    fn skip_uint(&mut self) -> Result<(), OptionBNoStdError> { match self.peek() { Some(b'0') => { self.pos += 1; if matches!(self.peek(), Some(b'0'..=b'9')) { Err(self.err("leading zero")) } else { Ok(()) } } Some(b'1'..=b'9') => self.skip_digits("bad int"), _ => Err(self.err("expected uint")) } }
+    fn eat(&mut self, lit: &[u8]) -> bool { let ok = self.bytes.get(self.pos..self.pos.saturating_add(lit.len())) == Some(lit); if ok { self.pos += lit.len(); } ok }
+    fn parse_escape(&mut self) -> Result<char, OptionBNoStdError> {
+        let esc = self.peek().ok_or_else(|| self.err("truncated escape"))?; self.pos += 1;
+        Ok(match esc {
+            b'"' => '"', b'\\' => '\\', b'/' => '/', b'b' => '\u{0008}', b'f' => '\u{000C}', b'n' => '\n', b'r' => '\r', b't' => '\t',
+            b'u' => {
+                let code = self.parse_hex4()?;
+                let cp = if (0xD800..=0xDBFF).contains(&code) { req_optb!(self.eat(b"\\u"), E_NOSTD_OPTB_PARSE_INVALID, "lone high surrogate"); let lo = self.parse_hex4()?; req_optb!((0xDC00..=0xDFFF).contains(&lo), E_NOSTD_OPTB_PARSE_INVALID, "bad low surrogate"); 0x10000 + (((code as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00)) } else { req_optb!(!(0xDC00..=0xDFFF).contains(&code), E_NOSTD_OPTB_PARSE_INVALID, "lone low surrogate"); code as u32 };
+                char::from_u32(cp).ok_or_else(|| self.err("bad unicode scalar"))?
+            }
+            _ => return Err(self.err("invalid escape")),
+        })
     }
     pub fn parse_string_cow(&mut self) -> Result<Cow<'a, str>, OptionBNoStdError> {
-        self.skip_ws(); self.expect_byte(b'"')?;
-        let (start, mut owned) = (self.pos, Option::<String>::None);
+        self.skip_ws(); self.expect_byte(b'"')?; let (start, mut owned) = (self.pos, Option::<String>::None);
         loop {
             let Some(&b) = self.bytes.get(self.pos) else { return Err(self.err("unterminated string")); };
-            if b == b'"' { let end = self.pos; self.pos = end.saturating_add(1); return Ok(owned.map_or_else(|| Cow::Borrowed(&self.src[start..end]), Cow::Owned)); }
-            if b <= 0x1f { return Err(self.err("unescaped control char")); }
-            if b == b'\\' { let buf = owned.get_or_insert_with(|| String::from(&self.src[start..self.pos])); self.pos = self.pos.saturating_add(1); buf.push(self.parse_escape_char()?); }
-            else if let Some(buf) = owned.as_mut() { let ch = self.src[self.pos..].chars().next().ok_or_else(|| self.err("invalid UTF-8"))?; self.pos = self.pos.saturating_add(ch.len_utf8()); buf.push(ch); }
-            else { self.pos = self.pos.saturating_add(1); }
+            if b == b'"' { let end = self.pos; self.pos = end + 1; return Ok(owned.map_or_else(|| Cow::Borrowed(&self.src[start..end]), Cow::Owned)); }
+            if b <= 0x1f { return Err(self.err("control char")); }
+            if b == b'\\' { let buf = owned.get_or_insert_with(|| String::from(&self.src[start..self.pos])); self.pos += 1; buf.push(self.parse_escape()?); }
+            else if let Some(buf) = owned.as_mut() { let ch = self.src[self.pos..].chars().next().ok_or_else(|| self.err("bad UTF-8"))?; self.pos += ch.len_utf8(); buf.push(ch); }
+            else { self.pos += 1; }
         }
     }
-    pub fn parse_u64(&mut self) -> Result<u64, OptionBNoStdError> {
-        self.skip_ws(); let start = self.pos; self.skip_json_uint_digits()?;
-        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) { return Err(self.err("expected integer")); }
-        self.src[start..self.pos].parse::<u64>().map_err(|_| self.err("u64 overflow"))
-    }
-    pub fn parse_bool(&mut self) -> Result<bool, OptionBNoStdError> {
-        self.skip_ws();
-        match self.peek() { Some(b't') if self.consume_lit(b"true") => Ok(true), Some(b'f') if self.consume_lit(b"false") => Ok(false), _ => Err(self.err("expected bool")) }
-    }
-    pub fn parse_null(&mut self) -> Result<(), OptionBNoStdError> { self.skip_ws(); self.consume_lit(b"null").then_some(()).ok_or_else(|| self.err("expected null")) }
-    pub fn parse_int_raw_token(&mut self) -> Result<&'a str, StrictJsonCoreError> {
-        self.skip_ws(); let start = self.pos; let (end, _) = scan_json_int_token(self.bytes, start)?; self.pos = end; Ok(&self.src[start..end])
-    }
-    fn parse_delimited_with<E, M: Fn(OptionBNoStdError) -> E, F: FnMut(&mut Self, usize) -> Result<(), E>>(&mut self, depth: usize, open: u8, close: u8, map_err: &M, mut on_item: F) -> Result<usize, E> {
+    pub fn parse_u64(&mut self) -> Result<u64, OptionBNoStdError> { self.skip_ws(); let start = self.pos; self.skip_uint()?; if matches!(self.peek(), Some(b'.' | b'e' | b'E')) { return Err(self.err("expected int")); } self.src[start..self.pos].parse::<u64>().map_err(|_| self.err("u64 overflow")) }
+    pub fn parse_bool(&mut self) -> Result<bool, OptionBNoStdError> { self.skip_ws(); match self.peek() { Some(b't') if self.eat(b"true") => Ok(true), Some(b'f') if self.eat(b"false") => Ok(false), _ => Err(self.err("expected bool")) } }
+    pub fn parse_null(&mut self) -> Result<(), OptionBNoStdError> { self.skip_ws(); self.eat(b"null").then_some(()).ok_or_else(|| self.err("expected null")) }
+    pub fn parse_int_raw_token(&mut self) -> Result<&'a str, StrictJsonCoreError> { self.skip_ws(); let start = self.pos; let (end, _) = scan_json_int_token(self.bytes, start)?; self.pos = end; Ok(&self.src[start..end]) }
+    fn parse_delim<E, M: Fn(OptionBNoStdError) -> E, F: FnMut(&mut Self, usize) -> Result<(), E>>(&mut self, depth: usize, open: u8, close: u8, map_err: &M, mut on_item: F) -> Result<usize, E> {
         if check_export_json_depth(depth).is_err() && depth > MAX_NOSTD_JSON_DEPTH { return Err(map_err(self.err("JSON depth exceeded"))); }
-        self.skip_ws(); self.expect_byte(open).map_err(map_err)?; self.skip_ws();
-        if self.peek() == Some(close) { self.pos = self.pos.saturating_add(1); return Ok(0); }
+        self.skip_ws(); self.expect_byte(open).map_err(map_err)?; self.skip_ws(); if self.peek() == Some(close) { self.pos += 1; return Ok(0); }
         let mut idx = 0usize;
-        loop {
-            on_item(self, idx)?; idx = idx.saturating_add(1); self.skip_ws();
-            match self.peek() {
-                Some(b',') => { self.pos = self.pos.saturating_add(1); self.skip_ws(); }
-                Some(b) if b == close => { self.pos = self.pos.saturating_add(1); return Ok(idx); }
-                Some(_) | None => return Err(map_err(self.err("expected `,` or closing delimiter"))),
-            }
-        }
+        loop { on_item(self, idx)?; idx += 1; self.skip_ws(); match self.peek() { Some(b',') => { self.pos += 1; self.skip_ws(); } Some(b) if b == close => { self.pos += 1; return Ok(idx); } _ => return Err(map_err(self.err("expected `,` or close"))) } }
     }
     pub fn parse_object_with<E, F: FnMut(&mut Self, &str) -> Result<(), E>, M: Fn(OptionBNoStdError) -> E>(&mut self, depth: usize, map_err: &M, mut on_field: F) -> Result<usize, E> {
         let mut seen: Vec<Cow<'a, str>> = Vec::with_capacity(6);
-        self.parse_delimited_with(depth, b'{', b'}', map_err, |c, _| {
-            let key = c.parse_string_cow().map_err(map_err)?;
-            if seen.iter().any(|k| k.as_ref() == key.as_ref()) { return Err(map_err(c.err(&format!("DuplicateKey: duplicate JSON key `{key}`")))); }
-            seen.push(key); c.expect_byte(b':').map_err(map_err)?; on_field(c, seen[seen.len().saturating_sub(1)].as_ref())
-        })
+        self.parse_delim(depth, b'{', b'}', map_err, |c, _| { let key = c.parse_string_cow().map_err(map_err)?; if seen.iter().any(|k| k.as_ref() == key.as_ref()) { return Err(map_err(c.err(&format!("DuplicateKey: duplicate JSON key `{key}`")))); } seen.push(key); c.expect_byte(b':').map_err(map_err)?; on_field(c, seen[seen.len() - 1].as_ref()) })
     }
-    pub fn parse_object<F: FnMut(&mut Self, &str) -> Result<(), OptionBNoStdError>>(&mut self, depth: usize, on_field: F) -> Result<usize, OptionBNoStdError> { self.parse_object_with(depth, &|e| e, on_field) }
-    pub fn parse_array_with<E, F: FnMut(&mut Self, usize) -> Result<(), E>, M: Fn(OptionBNoStdError) -> E>(&mut self, depth: usize, map_err: &M, on_elem: F) -> Result<usize, E> { self.parse_delimited_with(depth, b'[', b']', map_err, on_elem) }
-    pub fn parse_array<F: FnMut(&mut Self, usize) -> Result<(), OptionBNoStdError>>(&mut self, depth: usize, on_elem: F) -> Result<usize, OptionBNoStdError> { self.parse_array_with(depth, &|e| e, on_elem) }
-    pub fn parse_u64_pair(&mut self, depth: usize) -> Result<(u64, u64), OptionBNoStdError> {
-        let mut pair = [0u64; 2];
-        let n = self.parse_array(depth, |c, i| if i < 2 { pair[i] = c.parse_u64()?; Ok(()) } else { Err(c.err("expected 2-element array")) })?;
-        if n != 2 { return Err(self.err("expected 2-element array")); } Ok((pair[0], pair[1]))
-    }
-    pub fn parse_u64_vec(&mut self, depth: usize) -> Result<Vec<u64>, OptionBNoStdError> {
-        let mut out = Vec::new(); self.parse_array(depth, |c, _| { out.push(c.parse_u64()?); Ok(()) })?; Ok(out)
-    }
+    pub fn parse_object<F: FnMut(&mut Self, &str) -> Result<(), OptionBNoStdError>>(&mut self, d: usize, f: F) -> Result<usize, OptionBNoStdError> { self.parse_object_with(d, &|e| e, f) }
+    pub fn parse_array_with<E, F: FnMut(&mut Self, usize) -> Result<(), E>, M: Fn(OptionBNoStdError) -> E>(&mut self, d: usize, map_err: &M, f: F) -> Result<usize, E> { self.parse_delim(d, b'[', b']', map_err, f) }
+    pub fn parse_array<F: FnMut(&mut Self, usize) -> Result<(), OptionBNoStdError>>(&mut self, d: usize, f: F) -> Result<usize, OptionBNoStdError> { self.parse_array_with(d, &|e| e, f) }
+    pub fn parse_u64_pair(&mut self, d: usize) -> Result<(u64, u64), OptionBNoStdError> { let mut p = [0u64; 2]; let n = self.parse_array(d, |c, i| if i < 2 { p[i] = c.parse_u64()?; Ok(()) } else { Err(c.err("expected pair")) })?; if n != 2 { return Err(self.err("expected pair")); } Ok((p[0], p[1])) }
+    pub fn parse_u64_vec(&mut self, d: usize) -> Result<Vec<u64>, OptionBNoStdError> { let mut out = Vec::new(); self.parse_array(d, |c, _| { out.push(c.parse_u64()?); Ok(()) })?; Ok(out) }
     pub fn skip_value(&mut self, depth: usize) -> Result<(), OptionBNoStdError> {
         if depth > MAX_NOSTD_JSON_DEPTH { return Err(self.err("JSON depth exceeded")); }
-        self.skip_ws(); let next_d = depth.saturating_add(1);
+        self.skip_ws(); let nd = depth + 1;
         match self.peek() {
-            Some(b'{') => self.parse_object(next_d, |c, _| c.skip_value(next_d)).map(|_| ()),
-            Some(b'[') => self.parse_array(next_d, |c, _| c.skip_value(next_d)).map(|_| ()),
+            Some(b'{') => self.parse_object(nd, |c, _| c.skip_value(nd)).map(|_| ()), Some(b'[') => self.parse_array(nd, |c, _| c.skip_value(nd)).map(|_| ()),
             Some(b'"') => self.parse_string_cow().map(|_| ()), Some(b't' | b'f') => self.parse_bool().map(|_| ()), Some(b'n') => self.parse_null(),
-            Some(b'-' | b'0'..=b'9') => {
-                let _ = self.consume_lit(b"-"); self.skip_json_uint_digits()?;
-                if self.consume_lit(b".") { self.skip_digit_run("malformed fraction")?; }
-                if matches!(self.peek(), Some(b'e' | b'E')) { self.pos = self.pos.saturating_add(1); if matches!(self.peek(), Some(b'+' | b'-')) { self.pos = self.pos.saturating_add(1); } self.skip_digit_run("malformed exponent")?; }
-                Ok(())
-            }
-            Some(_) | None => Err(self.err("unexpected JSON token")),
+            Some(b'-' | b'0'..=b'9') => { let _ = self.eat(b"-"); self.skip_uint()?; if self.eat(b".") { self.skip_digits("bad frac")?; } if matches!(self.peek(), Some(b'e' | b'E')) { self.pos += 1; if matches!(self.peek(), Some(b'+' | b'-')) { self.pos += 1; } self.skip_digits("bad exp")?; } Ok(()) }
+            _ => Err(self.err("unexpected JSON token")),
         }
     }
 }
 
-// ---- 2. Interned Lean Name Arena ----
 const SEG_ANON: u8 = 0; const SEG_STR: u8 = 1; const SEG_NUM: u8 = 2;
 #[derive(Clone, Copy, Debug)] struct NameEntry { parent: u32, seg_kind: u8, depth: u16, seg_off: u32, seg_len: u32, num_val: u64 }
-fn fnv1a_name_key(parent: u32, seg_kind: u8, bytes: &[u8]) -> u64 {
-    parent.to_le_bytes().into_iter().chain(core::iter::once(seg_kind)).chain(bytes.iter().copied()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
-}
-#[derive(Clone, Debug)]
-pub struct ExportNameArena { entries: Vec<NameEntry>, str_slab: Vec<u8>, intern_table: Vec<u32>, dense_ids: Vec<u32>, sparse_ids: BTreeMap<u64, u32> }
+fn fnv1a_name_key(parent: u32, seg_kind: u8, bytes: &[u8]) -> u64 { parent.to_le_bytes().into_iter().chain(core::iter::once(seg_kind)).chain(bytes.iter().copied()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)) }
+pub(crate) fn cmp_name_seg(ka: u8, sa: &str, na: u64, kb: u8, sb: &str, nb: u64) -> Ordering { match (ka, kb) { (SEG_STR, SEG_STR) => sa.cmp(sb), (SEG_NUM, SEG_NUM) => na.cmp(&nb), (SEG_STR, SEG_NUM) => Ordering::Less, (SEG_NUM, SEG_STR) => Ordering::Greater, _ => Ordering::Equal } }
+#[derive(Clone, Debug)] pub struct ExportNameArena { entries: Vec<NameEntry>, str_slab: Vec<u8>, intern_table: Vec<u32>, dense_ids: Vec<u32>, sparse_ids: BTreeMap<u64, u32> }
 impl ExportNameArena {
     fn new() -> Self { Self { entries: vec![NameEntry { parent: 0, seg_kind: SEG_ANON, depth: 0, seg_off: 0, seg_len: 0, num_val: 0 }], str_slab: Vec::new(), intern_table: vec![u32::MAX; 1024], dense_ids: vec![0], sparse_ids: BTreeMap::new() } }
-    fn seg_str(&self, e: NameEntry) -> &str { core::str::from_utf8(&self.str_slab[e.seg_off as usize..(e.seg_off as usize).saturating_add(e.seg_len as usize)]).unwrap_or("") }
+    fn seg_str(&self, e: NameEntry) -> &str { core::str::from_utf8(&self.str_slab[e.seg_off as usize..(e.seg_off as usize) + (e.seg_len as usize)]).unwrap_or("") }
     fn rehash(&mut self) {
-        let new_cap = self.intern_table.len().saturating_mul(2); let (mask, mut table) = (new_cap.saturating_sub(1), vec![u32::MAX; new_cap]);
-        for (idx, &e) in self.entries.iter().enumerate().skip(1) {
-            let h = if e.seg_kind == SEG_STR { fnv1a_name_key(e.parent, SEG_STR, self.seg_str(e).as_bytes()) } else { fnv1a_name_key(e.parent, SEG_NUM, &e.num_val.to_le_bytes()) };
-            let mut slot = (h as usize) & mask; while table[slot] != u32::MAX { slot = slot.saturating_add(1) & mask; }
-            if let Ok(u) = u32::try_from(idx) { table[slot] = u; }
-        }
+        let cap = self.intern_table.len().saturating_mul(2); let (mask, mut table) = (cap - 1, vec![u32::MAX; cap]);
+        for (idx, &e) in self.entries.iter().enumerate().skip(1) { let kb = if e.seg_kind == SEG_STR { self.seg_str(e).as_bytes() } else { &e.num_val.to_le_bytes() }; let mut slot = (fnv1a_name_key(e.parent, e.seg_kind, kb) as usize) & mask; while table[slot] != u32::MAX { slot = (slot + 1) & mask; } if let Ok(u) = u32::try_from(idx) { table[slot] = u; } }
         self.intern_table = table;
     }
     fn probe(&self, parent: u32, seg_kind: u8, bytes: &[u8], num_val: u64) -> (usize, Option<u32>) {
-        let mask = self.intern_table.len().saturating_sub(1); let mut slot = (fnv1a_name_key(parent, seg_kind, bytes) as usize) & mask;
-        loop {
-            let cur = self.intern_table[slot]; if cur == u32::MAX { return (slot, None); }
-            let e = self.entries[cur as usize];
-            if e.parent == parent && e.seg_kind == seg_kind && ((seg_kind == SEG_STR && self.seg_str(e).as_bytes() == bytes) || (seg_kind == SEG_NUM && e.num_val == num_val)) { return (slot, Some(cur)); }
-            slot = slot.saturating_add(1) & mask;
-        }
+        let mask = self.intern_table.len() - 1; let mut slot = (fnv1a_name_key(parent, seg_kind, bytes) as usize) & mask;
+        loop { let cur = self.intern_table[slot]; if cur == u32::MAX { return (slot, None); } let e = self.entries[cur as usize]; if e.parent == parent && e.seg_kind == seg_kind && ((seg_kind == SEG_STR && self.seg_str(e).as_bytes() == bytes) || (seg_kind == SEG_NUM && e.num_val == num_val)) { return (slot, Some(cur)); } slot = (slot + 1) & mask; }
     }
     fn intern(&mut self, parent: u32, seg_kind: u8, seg_bytes: &[u8], num_val: u64) -> Result<u32, OptionBNoStdError> {
         let kb = if seg_kind == SEG_STR { seg_bytes } else { &num_val.to_le_bytes() };
         if let (_, Some(id)) = self.probe(parent, seg_kind, kb, num_val) { return Ok(id); }
         if self.entries.len().saturating_mul(2) >= self.intern_table.len() { self.rehash(); }
         let depth = self.entries[parent as usize].depth.checked_add(1).ok_or_else(|| perr("name depth overflow"))?;
-        let (seg_off, seg_len) = if seg_kind == SEG_STR {
-            let (off, len) = (u32::try_from(self.str_slab.len()).map_err(|_| perr("slab overflow"))?, u32::try_from(seg_bytes.len()).map_err(|_| perr("seg overflow"))?);
-            self.str_slab.extend_from_slice(seg_bytes); (off, len)
-        } else { (0, 0) };
+        let (seg_off, seg_len) = if seg_kind == SEG_STR { let (o, l) = (u32::try_from(self.str_slab.len()).map_err(|_| perr("slab overflow"))?, u32::try_from(seg_bytes.len()).map_err(|_| perr("seg overflow"))?); self.str_slab.extend_from_slice(seg_bytes); (o, l) } else { (0, 0) };
         let id = u32::try_from(self.entries.len()).map_err(|_| perr("name count overflow"))?;
         self.entries.push(NameEntry { parent, seg_kind, depth, seg_off, seg_len, num_val });
         let (slot, _) = self.probe(parent, seg_kind, kb, num_val); self.intern_table[slot] = id; Ok(id)
     }
-    pub fn get_by_export_id(&self, export_id: u64) -> Option<u32> { usize::try_from(export_id).ok().and_then(|i| self.dense_ids.get(i).copied()).or_else(|| self.sparse_ids.get(&export_id).copied()) }
-    fn bind_export_id(&mut self, export_id: u64, canon: u32, line_no: usize) -> Result<(), OptionBNoStdError> {
-        let dense = check_export_id_insert(export_id, self.dense_ids.len(), !self.sparse_ids.is_empty(), self.get_by_export_id(export_id).is_some()).map_err(|_| perr(format!("duplicate name `in`: {export_id} at line {line_no}")))?;
-        if dense { self.dense_ids.push(canon); } else { self.sparse_ids.insert(export_id, canon); } Ok(())
-    }
-    pub fn lookup_dotted(&self, dotted: &str) -> Option<u32> {
-        if dotted.is_empty() { return Some(0); }
-        dotted.split('.').try_fold(0u32, |cur, seg| self.probe(cur, SEG_STR, seg.as_bytes(), 0).1)
-    }
-    pub fn matches_dotted_str(&self, mut cur: u32, expected: &str) -> bool {
-        if expected.is_empty() { return cur == 0; }
-        for seg in expected.rsplit('.') { if cur == 0 { return false; } let e = self.entries[cur as usize]; if e.seg_kind != SEG_STR || self.seg_str(e) != seg { return false; } cur = e.parent; }
-        cur == 0
-    }
+    pub fn get_by_export_id(&self, id: u64) -> Option<u32> { usize::try_from(id).ok().and_then(|i| self.dense_ids.get(i).copied()).or_else(|| self.sparse_ids.get(&id).copied()) }
+    fn bind_export_id(&mut self, id: u64, canon: u32, line: usize) -> Result<(), OptionBNoStdError> { if check_export_id_insert(id, self.dense_ids.len(), !self.sparse_ids.is_empty(), self.get_by_export_id(id).is_some()).map_err(|_| perr(format!("dup `in` {id} L{line}")))? { self.dense_ids.push(canon); } else { self.sparse_ids.insert(id, canon); } Ok(()) }
+    pub fn lookup_dotted(&self, dotted: &str) -> Option<u32> { if dotted.is_empty() { Some(0) } else { dotted.split('.').try_fold(0u32, |cur, seg| self.probe(cur, SEG_STR, seg.as_bytes(), 0).1) } }
+    pub fn matches_dotted_str(&self, mut cur: u32, expected: &str) -> bool { if expected.is_empty() { return cur == 0; } for seg in expected.rsplit('.') { if cur == 0 { return false; } let e = self.entries[cur as usize]; if e.seg_kind != SEG_STR || self.seg_str(e) != seg { return false; } cur = e.parent; } cur == 0 }
     pub fn in_protected_namespace(&self, canon: u32, prefix: &str) -> bool {
         let trimmed = prefix.trim_end_matches('.'); if trimmed.is_empty() { return false; }
-        let (plen, depth) = (trimmed.bytes().filter(|&b| b == b'.').count().saturating_add(1), self.entries[canon as usize].depth as usize);
-        if depth < plen { return false; }
-        let mut cur = canon; for _ in 0..depth.saturating_sub(plen) { cur = self.entries[cur as usize].parent; }
-        self.matches_dotted_str(cur, trimmed)
+        let (plen, depth) = (trimmed.bytes().filter(|&b| b == b'.').count() + 1, self.entries[canon as usize].depth as usize);
+        if depth < plen { return false; } let mut cur = canon; for _ in 0..depth - plen { cur = self.entries[cur as usize].parent; } self.matches_dotted_str(cur, trimmed)
     }
-    fn collect_chain(&self, mut canon: u32) -> Vec<u32> {
-        let mut buf = Vec::with_capacity(self.entries[canon as usize].depth as usize);
-        while canon != 0 { buf.push(canon); canon = self.entries[canon as usize].parent; }
-        buf.reverse(); buf
-    }
+    fn collect_chain(&self, mut canon: u32) -> Vec<u32> { let mut buf = Vec::with_capacity(self.entries[canon as usize].depth as usize); while canon != 0 { buf.push(canon); canon = self.entries[canon as usize].parent; } buf.reverse(); buf }
     pub fn cmp_names(&self, a: u32, b: u32) -> Ordering {
-        if a == b { return Ordering::Equal; }
-        let (ca, cb) = (self.collect_chain(a), self.collect_chain(b));
-        for (&ia, &ib) in ca.iter().zip(cb.iter()) {
-            let (ea, eb) = (self.entries[ia as usize], self.entries[ib as usize]);
-            let ord = match (ea.seg_kind, eb.seg_kind) { (SEG_STR, SEG_STR) => self.seg_str(ea).cmp(self.seg_str(eb)), (SEG_NUM, SEG_NUM) => ea.num_val.cmp(&eb.num_val), (SEG_STR, SEG_NUM) => Ordering::Less, (SEG_NUM, SEG_STR) => Ordering::Greater, _ => Ordering::Equal };
-            if ord != Ordering::Equal { return ord; }
-        }
-        ca.len().cmp(&cb.len())
+        if a == b { return Ordering::Equal; } let (ca, cb) = (self.collect_chain(a), self.collect_chain(b));
+        for (&ia, &ib) in ca.iter().zip(&cb) { let (ea, eb) = (self.entries[ia as usize], self.entries[ib as usize]); let o = cmp_name_seg(ea.seg_kind, self.seg_str(ea), ea.num_val, eb.seg_kind, self.seg_str(eb), eb.num_val); if o != Ordering::Equal { return o; } } ca.len().cmp(&cb.len())
     }
-    pub fn hash_into(&self, canon: u32, hasher: &mut blake3::Hasher) {
-        let chain = self.collect_chain(canon); hasher.update(&(chain.len() as u64).to_le_bytes());
-        for id in chain {
-            let e = self.entries[id as usize];
-            if e.seg_kind == SEG_STR { let s = self.seg_str(e); hasher.update(&[1u8]); hasher.update(&(s.len() as u64).to_le_bytes()); hasher.update(s.as_bytes()); }
-            else { hasher.update(&[2u8]); hasher.update(&e.num_val.to_le_bytes()); }
-        }
-    }
-    pub fn display(&self, canon: u32) -> String {
-        let mut out = String::new();
-        for (i, id) in self.collect_chain(canon).into_iter().enumerate() {
-            if i > 0 { out.push('.'); }
-            let e = self.entries[id as usize];
-            if e.seg_kind == SEG_STR { out.push_str(self.seg_str(e)); } else { out.push('#'); out.push_str(&e.num_val.to_string()); }
-        }
-        out
-    }
+    pub fn hash_into(&self, canon: u32, h: &mut blake3::Hasher) { let chain = self.collect_chain(canon); hash_u64(h, chain.len() as u64); for id in chain { let e = self.entries[id as usize]; if e.seg_kind == SEG_STR { h.update(&[1]); hash_len_str(h, self.seg_str(e)); } else { h.update(&[2]); hash_u64(h, e.num_val); } } }
+    pub fn display(&self, canon: u32) -> String { let mut out = String::new(); for (i, id) in self.collect_chain(canon).into_iter().enumerate() { if i > 0 { out.push('.'); } let e = self.entries[id as usize]; if e.seg_kind == SEG_STR { out.push_str(self.seg_str(e)); } else { out.push('#'); out.push_str(&e.num_val.to_string()); } } out }
 }
 
-// ---- 3. ExportDag Representation & NDJSON Ingestion ----
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ExportLevel { Zero, Succ(u64), Max(u64, u64), IMax(u64, u64), Param(u32) }
 #[derive(Clone, Copy, Debug)] struct LevelRecord { level: ExportLevel, digest: [u8; 32], nat_val: u32 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum BinderInfo { Default, Implicit, StrictImplicit, InstImplicit }
 #[derive(Clone, Debug, PartialEq, Eq)] pub enum ExportLit { NatVal(String), StrVal(String) }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExportExpr {
-    BVar(u64), Sort(u64), Const { name: u32, us: Vec<u64> }, App { fn_expr: u64, arg_expr: u64 },
-    Lam { binder_name: u32, binder_info: BinderInfo, ty: u64, body: u64 }, ForallE { binder_name: u32, binder_info: BinderInfo, ty: u64, body: u64 },
-    LetE { decl_name: u32, ty: u64, val: u64, body: u64, nondep: bool }, Lit(ExportLit), Proj { type_name: u32, idx: u64, struct_expr: u64 }, MData { inner: u64 },
-}
+pub enum ExportExpr { BVar(u64), Sort(u64), Const { name: u32, us: Vec<u64> }, App { fn_expr: u64, arg_expr: u64 }, Lam { binder_name: u32, binder_info: BinderInfo, ty: u64, body: u64 }, ForallE { binder_name: u32, binder_info: BinderInfo, ty: u64, body: u64 }, LetE { decl_name: u32, ty: u64, val: u64, body: u64, nondep: bool }, Lit(ExportLit), Proj { type_name: u32, idx: u64, struct_expr: u64 }, MData { inner: u64 } }
 #[derive(Clone, Debug)] struct ExprRecord { expr: ExportExpr, digest: [u8; 32] }
-
 const EXPR_CHUNK_SHIFT: usize = 16; const EXPR_CHUNK_SIZE: usize = 1 << EXPR_CHUNK_SHIFT; const MAX_DENSE_EXPR_ID: u64 = 16_777_216;
-#[derive(Clone, Debug)] struct ChunkedExprMap { dense_chunks: Vec<Arc<Vec<Option<ExprRecord>>>>, sparse: BTreeMap<u64, ExprRecord> }
+#[derive(Clone, Debug)] struct ChunkedExprMap { dense: Vec<Arc<Vec<Option<ExprRecord>>>>, sparse: BTreeMap<u64, ExprRecord> }
 impl ChunkedExprMap {
-    fn new() -> Self { Self { dense_chunks: Vec::new(), sparse: BTreeMap::new() } }
-    fn get(&self, id: &u64) -> Option<&ExprRecord> {
-        if *id < MAX_DENSE_EXPR_ID { if let Some(r) = self.dense_chunks.get((*id as usize) >> EXPR_CHUNK_SHIFT).and_then(|c| c.get((*id as usize) & (EXPR_CHUNK_SIZE - 1))).and_then(Option::as_ref) { return Some(r); } }
-        self.sparse.get(id)
-    }
+    fn new() -> Self { Self { dense: Vec::new(), sparse: BTreeMap::new() } }
+    fn get(&self, id: &u64) -> Option<&ExprRecord> { if *id < MAX_DENSE_EXPR_ID { if let Some(r) = self.dense.get((*id as usize) >> EXPR_CHUNK_SHIFT).and_then(|c| c.get((*id as usize) & (EXPR_CHUNK_SIZE - 1))).and_then(Option::as_ref) { return Some(r); } } self.sparse.get(id) }
     fn insert(&mut self, id: u64, rec: ExprRecord) -> Option<ExprRecord> {
         let (ci, si) = ((id as usize) >> EXPR_CHUNK_SHIFT, (id as usize) & (EXPR_CHUNK_SIZE - 1));
-        if id >= MAX_DENSE_EXPR_ID || ci > self.dense_chunks.len() { return self.sparse.insert(id, rec); }
-        if ci == self.dense_chunks.len() { self.dense_chunks.push(Arc::new(vec![None; EXPR_CHUNK_SIZE])); }
-        Arc::make_mut(&mut self.dense_chunks[ci])[si].replace(rec)
+        if id >= MAX_DENSE_EXPR_ID || ci > self.dense.len() { return self.sparse.insert(id, rec); }
+        if ci == self.dense.len() { self.dense.push(Arc::new(vec![None; EXPR_CHUNK_SIZE])); }
+        Arc::make_mut(&mut self.dense[ci])[si].replace(rec)
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ExportDeclKind { Axiom, Def, Thm, Opaque, Quot, Ind, Ctor, Rec }
-impl ExportDeclKind {
-    pub const fn as_str(self) -> &'static str { match self { Self::Axiom => "axiom", Self::Def => "def", Self::Thm => "thm", Self::Opaque => "opaque", Self::Quot => "quot", Self::Ind => "ind", Self::Ctor => "ctor", Self::Rec => "rec" } }
-    pub(crate) const fn tag(self) -> u8 { match self { Self::Axiom => 0, Self::Def => 1, Self::Thm => 2, Self::Opaque => 3, Self::Quot => 4, Self::Ind => 5, Self::Ctor => 6, Self::Rec => 7 } }
-}
+impl_str_enum!(ExportDeclKind, as_str { Axiom => "axiom", Def => "def", Thm => "thm", Opaque => "opaque", Quot => "quot", Ind => "ind", Ctor => "ctor", Rec => "rec" });
+impl ExportDeclKind { pub(crate) const fn tag(self) -> u8 { match self { Self::Axiom => 0, Self::Def => 1, Self::Thm => 2, Self::Opaque => 3, Self::Quot => 4, Self::Ind => 5, Self::Ctor => 6, Self::Rec => 7 } } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ReducibilityHint { Opaque, Abbrev, Regular(u32) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum QuotKind { Type, Ctor, Lift, Ind }
-impl QuotKind {
-    pub(crate) const fn tag(self) -> u8 { match self { Self::Type => 0, Self::Ctor => 1, Self::Lift => 2, Self::Ind => 3 } }
-    pub(crate) const fn expected_name(self) -> &'static str { match self { Self::Type => "Quot", Self::Ctor => "Quot.mk", Self::Lift => "Quot.lift", Self::Ind => "Quot.ind" } }
-}
+impl_str_enum!(QuotKind, expected_name { Type => "Quot", Ctor => "Quot.mk", Lift => "Quot.lift", Ind => "Quot.ind" });
+impl QuotKind { pub(crate) const fn tag(self) -> u8 { match self { Self::Type => 0, Self::Ctor => 1, Self::Lift => 2, Self::Ind => 3 } } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct ExportRecRule { pub ctor: u32, pub nfields: u64, pub rhs: u64 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExportDeclDetail {
-    Axiom, Def { hints: ReducibilityHint }, Thm, Opaque, Quot { quot_kind: QuotKind },
-    Ind { num_params: u64, num_indices: u64, all: Vec<u32>, ctors: Vec<u32>, is_rec: bool, is_reflexive: bool, num_nested: u64 },
-    Ctor { induct: u32, cidx: u64, num_params: u64, num_fields: u64 },
-    Rec { all: Vec<u32>, num_params: u64, num_indices: u64, num_motives: u64, num_minors: u64, rules: Vec<ExportRecRule>, k: bool },
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportDecl { pub name: u32, pub kind: ExportDeclKind, pub level_params: Vec<u32>, pub type_expr: u64, pub value_expr: Option<u64>, pub detail: ExportDeclDetail }
-#[derive(Clone, Debug)]
-pub struct ExportDag {
-    names: ExportNameArena, levels: BTreeMap<u64, LevelRecord>, exprs: ChunkedExprMap, decls: BTreeMap<u32, ExportDecl>,
-    decl_order: Vec<u32>, inductive_siblings: BTreeMap<u32, Vec<u32>>, axioms: BTreeSet<u32>,
-    format_version: Option<String>, top_level_decl_count: usize, raw_blake3: [u8; 32],
-}
+#[derive(Clone, Debug, PartialEq, Eq)] pub enum ExportDeclDetail { Axiom, Def { hints: ReducibilityHint }, Thm, Opaque, Quot { quot_kind: QuotKind }, Ind { num_params: u64, num_indices: u64, all: Vec<u32>, ctors: Vec<u32>, is_rec: bool, is_reflexive: bool, num_nested: u64 }, Ctor { induct: u32, cidx: u64, num_params: u64, num_fields: u64 }, Rec { all: Vec<u32>, num_params: u64, num_indices: u64, num_motives: u64, num_minors: u64, rules: Vec<ExportRecRule>, k: bool } }
+#[derive(Clone, Debug, PartialEq, Eq)] pub struct ExportDecl { pub name: u32, pub kind: ExportDeclKind, pub level_params: Vec<u32>, pub type_expr: u64, pub value_expr: Option<u64>, pub detail: ExportDeclDetail }
+#[derive(Clone, Debug)] pub struct ExportDag { names: ExportNameArena, levels: BTreeMap<u64, LevelRecord>, exprs: ChunkedExprMap, decls: BTreeMap<u32, ExportDecl>, decl_order: Vec<u32>, inductive_siblings: BTreeMap<u32, Vec<u32>>, axioms: BTreeSet<u32>, format_version: Option<String>, top_level_decl_count: usize, raw_blake3: [u8; 32] }
 
 fn parse_binder_info(s: &str) -> Result<BinderInfo, OptionBNoStdError> { match s { "default" => Ok(BinderInfo::Default), "implicit" => Ok(BinderInfo::Implicit), "strictImplicit" => Ok(BinderInfo::StrictImplicit), "instImplicit" => Ok(BinderInfo::InstImplicit), _ => Err(perr(format!("bad binderInfo `{s}`"))) } }
 fn parse_hints(c: &mut NdjsonCursor<'_>, depth: usize) -> Result<ReducibilityHint, OptionBNoStdError> {
     c.skip_ws();
-    match c.peek() {
-        Some(b'"') => match c.parse_string_cow()?.as_ref() { "abbrev" => Ok(ReducibilityHint::Abbrev), "opaque" => Ok(ReducibilityHint::Opaque), s => Err(c.err(&format!("bad hints `{s}`"))) },
-        Some(b'{') => { let mut h = None; c.parse_object(depth, |hc, hk| if hk == "regular" { h = Some(u32::try_from(hc.parse_u64()?).map_err(|_| hc.err("hints.regular overflow"))?); Ok(()) } else { hc.skip_value(depth.saturating_add(1)) })?; Ok(ReducibilityHint::Regular(h.ok_or_else(|| c.err("hints missing `regular`"))?)) }
-        Some(_) | None => Err(c.err("malformed `hints`")),
-    }
+    match c.peek() { Some(b'"') => match c.parse_string_cow()?.as_ref() { "abbrev" => Ok(ReducibilityHint::Abbrev), "opaque" => Ok(ReducibilityHint::Opaque), s => Err(c.err(&format!("bad hints `{s}`"))) }, Some(b'{') => { let [r] = parse_u64_fields(c, depth, ["regular"])?; Ok(ReducibilityHint::Regular(u32::try_from(r.ok_or_else(|| c.err("hints missing `regular`"))?).map_err(|_| c.err("hints.regular overflow"))?)) } _ => Err(c.err("malformed `hints`")) }
 }
-fn req_field<T>(v: Option<T>, what: &str, line_no: usize) -> Result<T, OptionBNoStdError> { v.ok_or_else(|| perr(format!("{what} at line {line_no}"))) }
-fn res_name(names: &ExportNameArena, id: u64, ctx: &str, line_no: usize) -> Result<u32, OptionBNoStdError> { names.get_by_export_id(id).ok_or_else(|| perr(format!("{ctx} unknown name {id} at line {line_no}"))) }
-fn res_names(names: &ExportNameArena, ids: &[u64], ctx: &str, line_no: usize) -> Result<Vec<u32>, OptionBNoStdError> { ids.iter().map(|&id| res_name(names, id, ctx, line_no)).collect() }
-fn lookup_level_acyclic(levels: &BTreeMap<u64, LevelRecord>, node_id: u64, ref_id: u64, line_no: usize) -> Result<LevelRecord, OptionBNoStdError> {
-    let rec = levels.get(&ref_id).copied(); check_export_dag_node_acyclic_ref(node_id, ref_id, rec.is_some()).map_err(|_| perr(format!("bad level ref {ref_id} at line {line_no}")))?; req_field(rec, "dangling level ref", line_no)
-}
-fn lookup_expr_digest_acyclic(exprs: &ChunkedExprMap, node_id: u64, ref_id: u64, line_no: usize) -> Result<[u8; 32], OptionBNoStdError> {
-    let rec = exprs.get(&ref_id); check_export_dag_node_acyclic_ref(node_id, ref_id, rec.is_some()).map_err(|_| perr(format!("bad expr ref {ref_id} at line {line_no}")))?; req_field(rec.map(|r| r.digest), "dangling expr ref", line_no)
-}
-fn insert_unique_decl(decls: &mut BTreeMap<u32, ExportDecl>, decl_order: &mut Vec<u32>, names: &ExportNameArena, nm: u32, decl: ExportDecl) -> Result<(), OptionBNoStdError> {
-    req_optb!(decls.insert(nm, decl).is_none(), E_NOSTD_OPTB_PARSE_INVALID, format!("duplicate declaration `{}`", names.display(nm))); decl_order.push(nm); Ok(())
-}
-fn parse_u64_fields<const N: usize>(cur: &mut NdjsonCursor<'_>, depth: usize, keys: [&str; N]) -> Result<[Option<u64>; N], OptionBNoStdError> {
-    let mut vals = [None; N];
-    cur.parse_object(depth, |fc, fk| match keys.iter().position(|&k| k == fk) { Some(p) => { vals[p] = Some(fc.parse_u64()?); Ok(()) } None => fc.skip_value(depth.saturating_add(1)) })?;
-    Ok(vals)
-}
+fn req_f<T>(v: Option<T>, what: &str, line: usize) -> Result<T, OptionBNoStdError> { v.ok_or_else(|| perr(format!("{what} L{line}"))) }
+fn res_name(names: &ExportNameArena, id: u64, ctx: &str, line: usize) -> Result<u32, OptionBNoStdError> { names.get_by_export_id(id).ok_or_else(|| perr(format!("{ctx} unknown name {id} L{line}"))) }
+fn res_names(names: &ExportNameArena, ids: &[u64], ctx: &str, line: usize) -> Result<Vec<u32>, OptionBNoStdError> { ids.iter().map(|&id| res_name(names, id, ctx, line)).collect() }
+fn lookup_lvl(levels: &BTreeMap<u64, LevelRecord>, nid: u64, rid: u64, line: usize) -> Result<LevelRecord, OptionBNoStdError> { let r = levels.get(&rid).copied(); check_export_dag_node_acyclic_ref(nid, rid, r.is_some()).map_err(|_| perr(format!("bad level {rid} L{line}")))?; req_f(r, "dangling level", line) }
+fn lookup_edig(exprs: &ChunkedExprMap, nid: u64, rid: u64, line: usize) -> Result<[u8; 32], OptionBNoStdError> { let r = exprs.get(&rid); check_export_dag_node_acyclic_ref(nid, rid, r.is_some()).map_err(|_| perr(format!("bad expr {rid} L{line}")))?; req_f(r.map(|x| x.digest), "dangling expr", line) }
+fn insert_decl(decls: &mut BTreeMap<u32, ExportDecl>, order: &mut Vec<u32>, names: &ExportNameArena, nm: u32, d: ExportDecl) -> Result<(), OptionBNoStdError> { req_optb!(decls.insert(nm, d).is_none(), E_NOSTD_OPTB_PARSE_INVALID, format!("duplicate declaration `{}`", names.display(nm))); order.push(nm); Ok(()) }
+fn parse_u64_fields<const N: usize>(cur: &mut NdjsonCursor<'_>, d: usize, keys: [&str; N]) -> Result<[Option<u64>; N], OptionBNoStdError> { let mut vals = [None; N]; cur.parse_object(d, |fc, fk| match keys.iter().position(|&k| k == fk) { Some(p) => { vals[p] = Some(fc.parse_u64()?); Ok(()) } None => fc.skip_value(d + 1) })?; Ok(vals) }
 
-struct ParsedDeclFields {
-    is_unsafe: bool, safety_ok: bool, name_id: Option<u64>, type_expr: Option<u64>, value_expr: Option<u64>, lp_ids: Option<Vec<u64>>,
-    hints: ReducibilityHint, quot_kind: Option<QuotKind>, num_params: u64, num_indices: u64, num_fields: u64, num_motives: u64,
-    num_minors: u64, num_nested: u64, cidx: u64, induct_id: Option<u64>, all_ids: Vec<u64>, ctor_ids: Vec<u64>,
-    is_rec: bool, is_reflexive: bool, k_flag: bool, rules: Vec<ExportRecRule>,
-}
+#[derive(Default)] struct ParsedDeclFields { is_unsafe: bool, safety_ok: bool, name_id: Option<u64>, type_expr: Option<u64>, value_expr: Option<u64>, lp_ids: Option<Vec<u64>>, hints: Option<ReducibilityHint>, quot_kind: Option<QuotKind>, num_params: u64, num_indices: u64, num_fields: u64, num_motives: u64, num_minors: u64, num_nested: u64, cidx: u64, induct_id: Option<u64>, all_ids: Vec<u64>, ctor_ids: Vec<u64>, is_rec: bool, is_reflexive: bool, k_flag: bool, rules: Vec<ExportRecRule> }
 impl ParsedDeclFields {
-    fn new() -> Self {
-        Self { is_unsafe: false, safety_ok: false, name_id: None, type_expr: None, value_expr: None, lp_ids: None, hints: ReducibilityHint::Regular(0), quot_kind: None, num_params: 0, num_indices: 0, num_fields: 0, num_motives: 0, num_minors: 0, num_nested: 0, cidx: 0, induct_id: None, all_ids: Vec::new(), ctor_ids: Vec::new(), is_rec: false, is_reflexive: false, k_flag: false, rules: Vec::new() }
-    }
-    fn parse_field(&mut self, c: &mut NdjsonCursor<'_>, key: &str, names: &ExportNameArena, depth: usize, line_no: usize) -> Result<(), OptionBNoStdError> {
-        let d1 = depth.saturating_add(1);
+    fn parse_field(&mut self, c: &mut NdjsonCursor<'_>, key: &str, names: &ExportNameArena, d: usize, line: usize) -> Result<(), OptionBNoStdError> {
+        let d1 = d + 1;
         match key {
             "isUnsafe" => self.is_unsafe = c.parse_bool()?, "safety" => self.safety_ok = c.parse_string_cow()?.as_ref() == "safe",
             "name" => self.name_id = Some(c.parse_u64()?), "type" => self.type_expr = Some(c.parse_u64()?), "value" => self.value_expr = Some(c.parse_u64()?),
-            "levelParams" => self.lp_ids = Some(c.parse_u64_vec(d1)?), "hints" => self.hints = parse_hints(c, d1)?,
+            "levelParams" => self.lp_ids = Some(c.parse_u64_vec(d1)?), "hints" => self.hints = Some(parse_hints(c, d1)?),
             "kind" => self.quot_kind = Some(match c.parse_string_cow()?.as_ref() { "type" => QuotKind::Type, "ctor" => QuotKind::Ctor, "lift" => QuotKind::Lift, "ind" => QuotKind::Ind, _ => return Err(c.err("bad quot kind")) }),
             "numParams" => self.num_params = c.parse_u64()?, "numIndices" => self.num_indices = c.parse_u64()?, "numFields" => self.num_fields = c.parse_u64()?,
             "numMotives" => self.num_motives = c.parse_u64()?, "numMinors" => self.num_minors = c.parse_u64()?, "numNested" => self.num_nested = c.parse_u64()?,
-            "cidx" => self.cidx = c.parse_u64()?, "induct" => self.induct_id = Some(c.parse_u64()?),
-            "all" => self.all_ids = c.parse_u64_vec(d1)?, "ctors" => self.ctor_ids = c.parse_u64_vec(d1)?,
+            "cidx" => self.cidx = c.parse_u64()?, "induct" => self.induct_id = Some(c.parse_u64()?), "all" => self.all_ids = c.parse_u64_vec(d1)?, "ctors" => self.ctor_ids = c.parse_u64_vec(d1)?,
             "isRec" => self.is_rec = c.parse_bool()?, "isReflexive" => self.is_reflexive = c.parse_bool()?, "k" => self.k_flag = c.parse_bool()?,
-            "rules" => { c.parse_array(d1, |rc, _| { let [r_c, r_nf, r_rhs] = parse_u64_fields(rc, depth.saturating_add(2), ["ctor", "nfields", "rhs"])?; self.rules.push(ExportRecRule { ctor: res_name(names, req_field(r_c, "rec rule ctor", line_no)?, "rec rule ctor", line_no)?, nfields: req_field(r_nf, "rec rule nfields", line_no)?, rhs: req_field(r_rhs, "rec rule rhs", line_no)? }); Ok(()) })?; }
+            "rules" => { c.parse_array(d1, |rc, _| { let [r_c, r_nf, r_rhs] = parse_u64_fields(rc, d + 2, ["ctor", "nfields", "rhs"])?; self.rules.push(ExportRecRule { ctor: res_name(names, req_f(r_c, "rec ctor", line)?, "rec ctor", line)?, nfields: req_f(r_nf, "rec nfields", line)?, rhs: req_f(r_rhs, "rec rhs", line)? }); Ok(()) })?; }
             _ => c.skip_value(d1)?,
-        }
-        Ok(())
+        } Ok(())
     }
-    fn finish(self, kind: ExportDeclKind, names: &ExportNameArena, has_val: bool, line_no: usize) -> Result<(u32, ExportDecl), OptionBNoStdError> {
-        let (kstr, lps_raw, val) = (kind.as_str(), req_field(self.lp_ids, "missing levelParams", line_no)?, if has_val { self.value_expr } else { None });
-        check_export_dag_decl_kind_and_binding(kind.tag(), self.is_unsafe, self.safety_ok, val.is_some(), lps_raw.len(), false).map_err(|_| perr(format!("{} `{kstr}` safety/value at line {line_no}", if self.is_unsafe { "unsafe" } else { "invalid" })))?;
-        let (nm, ty, level_params) = (res_name(names, req_field(self.name_id, "missing name", line_no)?, kstr, line_no)?, req_field(self.type_expr, "missing type", line_no)?, res_names(names, &lps_raw, kstr, line_no)?);
+    fn finish(self, kind: ExportDeclKind, names: &ExportNameArena, has_val: bool, line: usize) -> Result<(u32, ExportDecl), OptionBNoStdError> {
+        let (kstr, lps_raw, val) = (kind.as_str(), req_f(self.lp_ids, "missing levelParams", line)?, if has_val { self.value_expr } else { None });
+        check_export_dag_decl_kind_and_binding(kind.tag(), self.is_unsafe, self.safety_ok, val.is_some(), lps_raw.len(), false).map_err(|_| perr(format!("unsafe/safety violation in `{kstr}` L{line}")))?;
+        let (nm, ty, level_params) = (res_name(names, req_f(self.name_id, "missing name", line)?, kstr, line)?, req_f(self.type_expr, "missing type", line)?, res_names(names, &lps_raw, kstr, line)?);
         let detail = match kind {
-            ExportDeclKind::Axiom => ExportDeclDetail::Axiom, ExportDeclKind::Def => ExportDeclDetail::Def { hints: self.hints },
-            ExportDeclKind::Thm => ExportDeclDetail::Thm, ExportDeclKind::Opaque => ExportDeclDetail::Opaque,
-            ExportDeclKind::Quot => ExportDeclDetail::Quot { quot_kind: req_field(self.quot_kind, "quot missing kind", line_no)? },
-            ExportDeclKind::Ind => ExportDeclDetail::Ind { num_params: self.num_params, num_indices: self.num_indices, all: res_names(names, &self.all_ids, "ind.all", line_no)?, ctors: res_names(names, &self.ctor_ids, "ind.ctors", line_no)?, is_rec: self.is_rec, is_reflexive: self.is_reflexive, num_nested: self.num_nested },
-            ExportDeclKind::Ctor => ExportDeclDetail::Ctor { induct: res_name(names, req_field(self.induct_id, "ctor missing induct", line_no)?, "ctor.induct", line_no)?, cidx: self.cidx, num_params: self.num_params, num_fields: self.num_fields },
-            ExportDeclKind::Rec => ExportDeclDetail::Rec { all: res_names(names, &self.all_ids, "rec.all", line_no)?, num_params: self.num_params, num_indices: self.num_indices, num_motives: self.num_motives, num_minors: self.num_minors, rules: self.rules, k: self.k_flag },
+            ExportDeclKind::Axiom => ExportDeclDetail::Axiom, ExportDeclKind::Def => ExportDeclDetail::Def { hints: self.hints.unwrap_or(ReducibilityHint::Regular(0)) }, ExportDeclKind::Thm => ExportDeclDetail::Thm, ExportDeclKind::Opaque => ExportDeclDetail::Opaque,
+            ExportDeclKind::Quot => ExportDeclDetail::Quot { quot_kind: req_f(self.quot_kind, "quot kind", line)? },
+            ExportDeclKind::Ind => ExportDeclDetail::Ind { num_params: self.num_params, num_indices: self.num_indices, all: res_names(names, &self.all_ids, "ind.all", line)?, ctors: res_names(names, &self.ctor_ids, "ind.ctors", line)?, is_rec: self.is_rec, is_reflexive: self.is_reflexive, num_nested: self.num_nested },
+            ExportDeclKind::Ctor => ExportDeclDetail::Ctor { induct: res_name(names, req_f(self.induct_id, "ctor induct", line)?, "ctor.induct", line)?, cidx: self.cidx, num_params: self.num_params, num_fields: self.num_fields },
+            ExportDeclKind::Rec => ExportDeclDetail::Rec { all: res_names(names, &self.all_ids, "rec.all", line)?, num_params: self.num_params, num_indices: self.num_indices, num_motives: self.num_motives, num_minors: self.num_minors, rules: self.rules, k: self.k_flag },
         };
         Ok((nm, ExportDecl { name: nm, kind, level_params, type_expr: ty, value_expr: val, detail }))
     }
 }
-fn parse_decl_record(cur: &mut NdjsonCursor<'_>, kind: ExportDeclKind, names: &ExportNameArena, has_val: bool, depth: usize) -> Result<(u32, ExportDecl), OptionBNoStdError> {
-    let (line_no, mut f) = (cur.line_no, ParsedDeclFields::new());
-    cur.parse_object(depth, |c, k| f.parse_field(c, k, names, depth, line_no))?; f.finish(kind, names, has_val, line_no)
-}
+fn parse_decl_record(cur: &mut NdjsonCursor<'_>, kind: ExportDeclKind, names: &ExportNameArena, has_val: bool, d: usize) -> Result<(u32, ExportDecl), OptionBNoStdError> { let (line, mut f) = (cur.line_no, ParsedDeclFields::default()); cur.parse_object(d, |c, k| f.parse_field(c, k, names, d, line))?; f.finish(kind, names, has_val, line) }
 
 pub struct ExportDeclDigestCtx { pub visiting: BTreeSet<u32>, pub decl_memo: BTreeMap<u32, [u8; 32]>, pub authorized: BTreeSet<u32> }
 impl ExportDeclDigestCtx { pub fn new() -> Self { Self { visiting: BTreeSet::new(), decl_memo: BTreeMap::new(), authorized: BTreeSet::new() } } }
-type DeclDigestCtx = ExportDeclDigestCtx;
-#[derive(Clone)] struct ByteEvalEnv { val_id: u64, val_env: Option<Rc<ByteEvalEnv>>, parent: Option<Rc<ByteEvalEnv>> }
-type ByteEvalTerm = (u64, Option<Rc<ByteEvalEnv>>);
+#[derive(Clone)] pub(crate) struct ByteEvalEnv { val_id: u64, val_env: Option<Rc<ByteEvalEnv>>, parent: Option<Rc<ByteEvalEnv>> }
+pub(crate) type ByteEvalTerm = (u64, Option<Rc<ByteEvalEnv>>);
 
-/// Shared Verus `validate_ind_block_membership` driver used by both `ExportDag` NDJSON ingestion
-/// and `lean_kernel_nostd::delta_verify`.
 pub(crate) fn validate_ind_block_decls(decls: &BTreeMap<u32, ExportDecl>, block_types: &[u32], block_members: &[u32]) -> Result<(), String> {
     let (mut descs, mut all_pool) = (Vec::with_capacity(block_members.len()), Vec::new());
     for &mn in block_members {
-        let md = decls.get(&mn).ok_or_else(|| format!("ind block member 0x{mn:x} missing"))?;
-        let d = match &md.detail {
-            ExportDeclDetail::Ind { num_params: _, num_indices: _, all, ctors: _, is_rec: _, is_reflexive: _, num_nested: _ } => {
-                let s = all_pool.len(); all_pool.extend_from_slice(all);
-                IndBlockMemberDesc { kind: IndBlockMemberKind::Ind, name: mn, induct: mn, all_start: s, all_len: all.len(), listed_in_parent_ctors: false }
-            }
-            ExportDeclDetail::Rec { all, num_params: _, num_indices: _, num_motives: _, num_minors: _, rules: _, k: _ } => {
-                let s = all_pool.len(); all_pool.extend_from_slice(all);
-                IndBlockMemberDesc { kind: IndBlockMemberKind::Rec, name: mn, induct: 0, all_start: s, all_len: all.len(), listed_in_parent_ctors: false }
-            }
-            ExportDeclDetail::Ctor { induct, cidx: _, num_params: _, num_fields: _ } => {
-                let listed = decls.get(induct).is_some_and(|pd| matches!(&pd.detail, ExportDeclDetail::Ind { num_params: _, num_indices: _, all: _, ctors, is_rec: _, is_reflexive: _, num_nested: _ } if ctors.contains(&mn)));
-                IndBlockMemberDesc { kind: IndBlockMemberKind::Ctor, name: mn, induct: *induct, all_start: 0, all_len: 0, listed_in_parent_ctors: listed }
-            }
+        let md = decls.get(&mn).ok_or_else(|| format!("ind member 0x{mn:x} missing"))?;
+        descs.push(match &md.detail {
+            ExportDeclDetail::Ind { num_params: _, num_indices: _, all, ctors: _, is_rec: _, is_reflexive: _, num_nested: _ } => { let s = all_pool.len(); all_pool.extend_from_slice(all); IndBlockMemberDesc { kind: IndBlockMemberKind::Ind, name: mn, induct: mn, all_start: s, all_len: all.len(), listed_in_parent_ctors: false } }
+            ExportDeclDetail::Rec { all, num_params: _, num_indices: _, num_motives: _, num_minors: _, rules: _, k: _ } => { let s = all_pool.len(); all_pool.extend_from_slice(all); IndBlockMemberDesc { kind: IndBlockMemberKind::Rec, name: mn, induct: 0, all_start: s, all_len: all.len(), listed_in_parent_ctors: false } }
+            ExportDeclDetail::Ctor { induct, cidx: _, num_params: _, num_fields: _ } => IndBlockMemberDesc { kind: IndBlockMemberKind::Ctor, name: mn, induct: *induct, all_start: 0, all_len: 0, listed_in_parent_ctors: decls.get(induct).is_some_and(|pd| matches!(&pd.detail, ExportDeclDetail::Ind { num_params: _, num_indices: _, all: _, ctors, is_rec: _, is_reflexive: _, num_nested: _ } if ctors.contains(&mn))) },
             ExportDeclDetail::Axiom | ExportDeclDetail::Def { hints: _ } | ExportDeclDetail::Thm | ExportDeclDetail::Opaque | ExportDeclDetail::Quot { quot_kind: _ } => IndBlockMemberDesc { kind: IndBlockMemberKind::NonInductive, name: mn, induct: 0, all_start: 0, all_len: 0, listed_in_parent_ctors: false },
-        };
-        descs.push(d);
+        });
     }
-    validate_ind_block_membership(block_types, &descs, &all_pool).map_err(|e| format!("Verus validate_ind_block_membership failed ({e:?})"))
+    validate_ind_block_membership(block_types, &descs, &all_pool).map_err(|e| format!("Verus ind block failed ({e:?})"))
 }
 
-impl ExportDag {
-    pub fn new_empty() -> Self {
-        let levels = BTreeMap::from([(0, LevelRecord { level: ExportLevel::Zero, digest: hash_tagged_digests(b"noble-pcc-optb-level/v1\0zero", &[]), nat_val: 0 })]);
-        Self { names: ExportNameArena::new(), levels, exprs: ChunkedExprMap::new(), decls: BTreeMap::new(), decl_order: Vec::new(), inductive_siblings: BTreeMap::new(), axioms: BTreeSet::new(), format_version: None, top_level_decl_count: 0, raw_blake3: [0u8; 32] }
+// ---- Shared Env-Polymorphic Merkle Hashing, Detail Hashing, & Byte-List Decoding ----
+#[derive(Clone, Copy)] pub(crate) enum DeclDetailHashMode { OptB, Nld1Closure, MeaningClosure }
+pub(crate) trait AstEnvView {
+    fn get_level_view(&self, id: u64) -> Option<ExportLevel>; fn get_expr_view(&self, id: u64) -> Option<&ExportExpr>;
+    fn get_decl_view(&self, name: u32) -> Option<&ExportDecl>; fn inductive_siblings_view(&self, name: u32) -> Option<&[u32]>;
+    fn name_matches_dotted(&self, name: u32, expected: &str) -> bool; fn lookup_dotted_view(&self, dotted: &str) -> Option<u32>;
+    fn display_name_view(&self, name: u32) -> String; fn hash_name_view(&self, name: u32, h: &mut blake3::Hasher);
+    fn cmp_names_view(&self, a: u32, b: u32) -> Ordering; fn cached_expr_digest_view(&self, id: u64) -> Option<[u8; 32]>;
+    fn level_matches_nat_view(&self, mut id: u64, mut rem: u64) -> bool { if rem > MAX_NOSTD_EXPR_DEPTH as u64 { return false; } while rem > 0 { let Some(ExportLevel::Succ(inner)) = self.get_level_view(id) else { return false }; rem -= 1; id = inner; } self.get_level_view(id) == Some(ExportLevel::Zero) }
+}
+impl AstEnvView for ExportDag {
+    fn get_level_view(&self, id: u64) -> Option<ExportLevel> { self.get_level(id) } fn get_expr_view(&self, id: u64) -> Option<&ExportExpr> { self.get_expr(id) }
+    fn get_decl_view(&self, n: u32) -> Option<&ExportDecl> { self.decls.get(&n) } fn inductive_siblings_view(&self, n: u32) -> Option<&[u32]> { self.inductive_siblings(n) }
+    fn name_matches_dotted(&self, n: u32, e: &str) -> bool { self.names.matches_dotted_str(n, e) } fn lookup_dotted_view(&self, d: &str) -> Option<u32> { self.names.lookup_dotted(d) }
+    fn display_name_view(&self, n: u32) -> String { self.names.display(n) } fn hash_name_view(&self, n: u32, h: &mut blake3::Hasher) { self.names.hash_into(n, h); }
+    fn cmp_names_view(&self, a: u32, b: u32) -> Ordering { self.names.cmp_names(a, b) } fn cached_expr_digest_view(&self, id: u64) -> Option<[u8; 32]> { self.exprs.get(&id).map(|r| r.digest) }
+    fn level_matches_nat_view(&self, id: u64, expected: u64) -> bool { self.level_nat_val(id) == Some(expected) }
+}
+pub(crate) fn hash_name_list_in_env<E: AstEnvView + ?Sized>(env: &E, ids: &[u32], h: &mut blake3::Hasher) { hash_u64(h, ids.len() as u64); for &id in ids { env.hash_name_view(id, h); } }
+fn hash_level_with(lvl: ExportLevel, mut ldig: impl FnMut(u64) -> Result<[u8; 32], OptionBNoStdError>, hname: impl Fn(u32, &mut blake3::Hasher)) -> Result<[u8; 32], OptionBNoStdError> {
+    Ok(match lvl {
+        ExportLevel::Zero => hash_tagged_digests(b"noble-pcc-optb-level/v1\0zero", &[]), ExportLevel::Succ(a) => hash_tagged_digests(b"noble-pcc-optb-level/v1\0succ:", &[&ldig(a)?]),
+        ExportLevel::Max(a, b) | ExportLevel::IMax(a, b) => hash_tagged_digests(if matches!(lvl, ExportLevel::Max(_, _)) { b"noble-pcc-optb-level/v1\0max:" } else { b"noble-pcc-optb-level/v1\0imax:" }, &[&ldig(a)?, &ldig(b)?]),
+        ExportLevel::Param(nm) => { let mut h = blake3::Hasher::new(); h.update(b"noble-pcc-optb-level/v1\0param:"); hname(nm, &mut h); *h.finalize().as_bytes() }
+    })
+}
+fn hash_expr_with(expr: &ExportExpr, mut resolve: impl FnMut(bool, u64) -> Result<[u8; 32], OptionBNoStdError>, hname: impl Fn(u32, &mut blake3::Hasher)) -> Result<[u8; 32], OptionBNoStdError> {
+    Ok(match expr {
+        ExportExpr::MData { inner } => resolve(false, *inner)?, ExportExpr::BVar(v) => hash_tagged_digests(b"noble-pcc-optb-expr/v2\0bvar:", &[&v.to_le_bytes()]),
+        ExportExpr::Sort(lid) => hash_tagged_digests(b"noble-pcc-optb-expr/v2\0sort:", &[&resolve(true, *lid)?]),
+        ExportExpr::Const { name, us } => { let mut h = blake3::Hasher::new(); h.update(b"noble-pcc-optb-expr/v2\0const:"); hname(*name, &mut h); hash_u64(&mut h, us.len() as u64); for &u in us { h.update(&resolve(true, u)?); } *h.finalize().as_bytes() }
+        ExportExpr::App { fn_expr: a, arg_expr: b } | ExportExpr::Lam { binder_name: _, binder_info: _, ty: a, body: b } | ExportExpr::ForallE { binder_name: _, binder_info: _, ty: a, body: b } => hash_tagged_digests(match expr { ExportExpr::App { fn_expr: _, arg_expr: _ } => b"noble-pcc-optb-expr/v2\0app:", ExportExpr::Lam { binder_name: _, binder_info: _, ty: _, body: _ } => b"noble-pcc-optb-expr/v2\0lam:", _ => b"noble-pcc-optb-expr/v2\0forall:" }, &[&resolve(false, *a)?, &resolve(false, *b)?]),
+        ExportExpr::LetE { decl_name: _, ty, val, body, nondep: _ } => hash_tagged_digests(b"noble-pcc-optb-expr/v2\0let:", &[&resolve(false, *ty)?, &resolve(false, *val)?, &resolve(false, *body)?]),
+        ExportExpr::Proj { type_name, idx, struct_expr } => { let sh = resolve(false, *struct_expr)?; let mut h = blake3::Hasher::new(); h.update(b"noble-pcc-optb-expr/v2\0proj:"); hname(*type_name, &mut h); hash_u64(&mut h, *idx); h.update(&sh); *h.finalize().as_bytes() }
+        ExportExpr::Lit(ExportLit::NatVal(s)) | ExportExpr::Lit(ExportLit::StrVal(s)) => hash_tagged_digests(if matches!(expr, ExportExpr::Lit(ExportLit::NatVal(_))) { b"noble-pcc-optb-expr/v2\0nat:" } else { b"noble-pcc-optb-expr/v2\0str:" }, &[&(s.len() as u64).to_le_bytes(), s.as_bytes()]),
+    })
+}
+fn hash_expr_and_deps<E: AstEnvView + ?Sized>(env: &E, id: u64, h: &mut blake3::Hasher, lm: &mut BTreeMap<u64, [u8; 32]>, em: &mut BTreeMap<u64, [u8; 32]>, deps: &mut Option<&mut BTreeSet<u32>>) -> Result<(), OptionBNoStdError> { h.update(&compute_expr_merkle_in_env(env, id, lm, em, 0)?); if let Some(d) = deps.as_deref_mut() { collect_expr_deps_in_env(env, id, false, d)?; } Ok(()) }
+pub(crate) fn compute_level_merkle_in_env<E: AstEnvView + ?Sized>(env: &E, id: u64, lm: &mut BTreeMap<u64, [u8; 32]>, depth: usize) -> Result<[u8; 32], OptionBNoStdError> {
+    req_optb!(depth <= MAX_NOSTD_EXPR_DEPTH, E_NOSTD_OPTB_PARSE_INVALID, "level digest depth");
+    if let Some(&d) = lm.get(&id) { return Ok(d); }
+    let d = hash_level_with(env.get_level_view(id).ok_or_else(|| perr(format!("dangling level 0x{id:x}")))?, |a| compute_level_merkle_in_env(env, a, lm, depth + 1), |n, h| env.hash_name_view(n, h))?;
+    lm.insert(id, d); Ok(d)
+}
+pub(crate) fn compute_expr_merkle_in_env<E: AstEnvView + ?Sized>(env: &E, id: u64, lm: &mut BTreeMap<u64, [u8; 32]>, em: &mut BTreeMap<u64, [u8; 32]>, depth: usize) -> Result<[u8; 32], OptionBNoStdError> {
+    req_optb!(depth <= MAX_NOSTD_EXPR_DEPTH, E_NOSTD_OPTB_PARSE_INVALID, "expr digest depth");
+    if let Some(d) = env.cached_expr_digest_view(id).or_else(|| em.get(&id).copied()) { return Ok(d); }
+    let expr = env.get_expr_view(id).ok_or_else(|| perr(format!("dangling expr 0x{id:x}")))?;
+    let d = hash_expr_with(expr, |is_lvl, child| if is_lvl { compute_level_merkle_in_env(env, child, lm, 0) } else { compute_expr_merkle_in_env(env, child, lm, em, depth + 1) }, |n, h| env.hash_name_view(n, h))?;
+    em.insert(id, d); Ok(d)
+}
+pub(crate) fn hash_decl_detail_in_env<E: AstEnvView + ?Sized>(env: &E, detail: &ExportDeclDetail, mode: DeclDetailHashMode, h: &mut blake3::Hasher, lm: &mut BTreeMap<u64, [u8; 32]>, em: &mut BTreeMap<u64, [u8; 32]>, mut deps: Option<&mut BTreeSet<u32>>) -> Result<(), OptionBNoStdError> {
+    let (mc, optb) = (matches!(mode, DeclDetailHashMode::MeaningClosure), matches!(mode, DeclDetailHashMode::OptB));
+    let tag = |o: &'static [u8], n: &'static [u8], m: &'static [u8]| if optb { o } else if mc { m } else { n };
+    match detail {
+        ExportDeclDetail::Axiom => { h.update(tag(b"detail:none\0", b"detail:axiom\0", b"axiom")); }
+        ExportDeclDetail::Thm => { h.update(tag(b"detail:none\0", b"detail:thm\0", b"thm")); }
+        ExportDeclDetail::Opaque => { h.update(tag(b"detail:none\0", b"detail:opaque\0", b"opaque")); }
+        ExportDeclDetail::Def { hints } => { h.update(tag(b"detail:def\0", b"detail:def\0", b"def")); match *hints { ReducibilityHint::Opaque => { h.update(if optb { b"opaque\0" } else { &[0] }); } ReducibilityHint::Abbrev => { h.update(if optb { b"abbrev\0" } else { &[1] }); } ReducibilityHint::Regular(v) => { h.update(if optb { b"regular\0" } else { &[2] }); hash_u32(h, v); } } }
+        ExportDeclDetail::Quot { quot_kind } => { h.update(tag(b"detail:quot\0", b"detail:quot\0", b"quot")); if optb { h.update(match quot_kind { QuotKind::Type => b"type\0", QuotKind::Ctor => b"ctor\0", QuotKind::Lift => b"lift\0", QuotKind::Ind => b"ind\0" }); } else { h.update(&[quot_kind.tag()]); } }
+        ExportDeclDetail::Ind { num_params, num_indices, all, ctors, is_rec, is_reflexive, num_nested } => {
+            h.update(if mc { b"ind" } else { b"detail:ind\0" }); hash_u64(h, *num_params); hash_u64(h, *num_indices);
+            if mc { hash_name_list_in_env(env, all, h); hash_name_list_in_env(env, ctors, h); }
+            h.update(&[u8::from(*is_rec), u8::from(*is_reflexive)]); hash_u64(h, *num_nested);
+            if !mc { hash_name_list_in_env(env, all, h); hash_name_list_in_env(env, ctors, h); }
+        }
+        ExportDeclDetail::Ctor { induct, cidx, num_params, num_fields } => { h.update(if mc { b"ctor" } else { b"detail:ctor\0" }); env.hash_name_view(*induct, h); for v in [*cidx, *num_params, *num_fields] { hash_u64(h, v); } }
+        ExportDeclDetail::Rec { all, num_params, num_indices, num_motives, num_minors, rules, k } => {
+            h.update(if mc { b"rec" } else { b"detail:rec\0" }); if mc { hash_name_list_in_env(env, all, h); }
+            for v in [*num_params, *num_indices, *num_motives, *num_minors] { hash_u64(h, v); }
+            h.update(&[u8::from(*k)]); if !mc { hash_name_list_in_env(env, all, h); } hash_u64(h, rules.len() as u64);
+            for &ExportRecRule { ctor, nfields, rhs } in rules { env.hash_name_view(ctor, h); hash_u64(h, nfields); hash_expr_and_deps(env, rhs, h, lm, em, &mut deps)?; }
+        }
+    } Ok(())
+}
+fn hash_decl_header_in_env<E: AstEnvView + ?Sized>(env: &E, domain: &str, decl_id: u32, decl: &ExportDecl, h: &mut blake3::Hasher, lm: &mut BTreeMap<u64, [u8; 32]>, em: &mut BTreeMap<u64, [u8; 32]>, mut deps: Option<&mut BTreeSet<u32>>) -> Result<(), OptionBNoStdError> {
+    let ExportDecl { name: _, kind, ref level_params, type_expr, value_expr, detail: _ } = *decl;
+    hash_cstr(h, domain); hash_cstr(h, kind.as_str()); env.hash_name_view(decl_id, h); hash_name_list_in_env(env, level_params, h);
+    hash_expr_and_deps(env, type_expr, h, lm, em, &mut deps)?;
+    match value_expr { Some(v) => { h.update(&[1]); hash_expr_and_deps(env, v, h, lm, em, &mut deps)?; } None => { h.update(&[0]); } } Ok(())
+}
+pub(crate) fn compute_transitive_decl_digest_in_env<E: AstEnvView + ?Sized>(env: &E, name: u32, ctx: &mut ExportDeclDigestCtx, lm: &mut BTreeMap<u64, [u8; 32]>, em: &mut BTreeMap<u64, [u8; 32]>, depth: usize, include_detail: bool) -> Result<([u8; 32], bool), OptionBNoStdError> {
+    req_optb!(depth <= MAX_NOSTD_EXPR_DEPTH, E_NOSTD_OPTB_PARSE_INVALID, "decl depth exceeded");
+    if ctx.visiting.contains(&name) { let mut cyc = blake3::Hasher::new(); cyc.update(b"noble-pcc-optb-cycle/v1\0"); env.hash_name_view(name, &mut cyc); return Ok((*cyc.finalize().as_bytes(), true)); }
+    if let Some(&cached) = ctx.decl_memo.get(&name) { ctx.authorized.insert(name); return Ok((cached, false)); }
+    let decl = env.get_decl_view(name).ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("decl `{}` absent", env.display_name_view(name))))?;
+    ctx.visiting.insert(name); ctx.authorized.insert(name);
+    let (mut h, mut deps) = (blake3::Hasher::new(), BTreeSet::new());
+    hash_decl_header_in_env(env, OPTB_BASE_DECL_DIGEST_DOMAIN, name, decl, &mut h, lm, em, Some(&mut deps))?;
+    if include_detail { hash_decl_detail_in_env(env, &decl.detail, DeclDetailHashMode::OptB, &mut h, lm, em, Some(&mut deps))?; }
+    if let Some(siblings) = env.inductive_siblings_view(name) {
+        for &sib in siblings {
+            ctx.authorized.insert(sib); if sib == name { continue; }
+            if let Some(ExportDecl { name: _, kind: sk, level_params: ref slps, type_expr: sty, value_expr: _, detail: ref sdet }) = env.get_decl_view(sib) {
+                h.update(b"ind-sib:"); hash_cstr(&mut h, sk.as_str()); env.hash_name_view(sib, &mut h); hash_name_list_in_env(env, slps, &mut h);
+                hash_expr_and_deps(env, *sty, &mut h, lm, em, &mut Some(&mut deps))?;
+                if include_detail { hash_decl_detail_in_env(env, sdet, DeclDetailHashMode::OptB, &mut h, lm, em, Some(&mut deps))?; }
+            }
+        }
+        for &sib in siblings { deps.remove(&sib); }
     }
+    if include_detail { deps.remove(&name); }
+    let mut ord: Vec<u32> = deps.into_iter().collect(); ord.sort_by(|&a, &b| env.cmp_names_view(a, b));
+    let mut hit_cycle = false; hash_u64(&mut h, ord.len() as u64);
+    for dep in ord {
+        if env.get_decl_view(dep).is_some() { let (dd, dc) = compute_transitive_decl_digest_in_env(env, dep, ctx, lm, em, depth + 1, include_detail)?; hit_cycle |= dc; h.update(b"dep:"); env.hash_name_view(dep, &mut h); h.update(&dd); }
+        else { h.update(b"ext:"); env.hash_name_view(dep, &mut h); }
+    }
+    ctx.visiting.remove(&name); let d = *h.finalize().as_bytes(); if !hit_cycle { ctx.decl_memo.insert(name, d); } Ok((d, hit_cycle))
+}
+
+fn resolve_lexical_in_env<E: AstEnvView + ?Sized>(env: &E, mut id: u64, mut lenv: Option<Rc<ByteEvalEnv>>, expand_lets: bool) -> Result<ByteEvalTerm, OptionBNoStdError> {
+    let aerr = |m: &str| OptionBNoStdError::new(E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, m);
+    for _ in 0..=MAX_NOSTD_EXPR_DEPTH {
+        id = strip_mdata_in_env(env, id);
+        match env.get_expr_view(id) {
+            Some(ExportExpr::BVar(idx)) => { let mut s = usize::try_from(*idx).map_err(|_| aerr("BVar overflow"))?; let mut c = lenv.as_ref(); while s > 0 { c = c.and_then(|n| n.parent.as_ref()); s -= 1; } let node = c.ok_or_else(|| aerr("unbound BVar"))?; id = node.val_id; lenv = node.val_env.clone(); }
+            Some(ExportExpr::LetE { decl_name: _, ty: _, val, body, nondep: _ }) if expand_lets => { lenv = Some(Rc::new(ByteEvalEnv { val_id: *val, val_env: lenv.clone(), parent: lenv })); id = *body; }
+            _ => return Ok((id, lenv)),
+        }
+    } art_err("lexical depth exceeded")
+}
+fn collect_app_spine_in_env<E: AstEnvView + ?Sized>(env: &E, mut id: u64, mut lenv: Option<Rc<ByteEvalEnv>>, expand_lets: bool) -> Result<(u64, Vec<ByteEvalTerm>), OptionBNoStdError> {
+    let mut args = Vec::with_capacity(8);
+    for _ in 0..=MAX_NOSTD_EXPR_DEPTH { (id, lenv) = resolve_lexical_in_env(env, id, lenv, expand_lets)?; if let Some(ExportExpr::App { fn_expr, arg_expr }) = env.get_expr_view(id) { args.push((*arg_expr, lenv.clone())); id = *fn_expr; } else { args.reverse(); return Ok((id, args)); } }
+    art_err("App spine depth exceeded")
+}
+fn const_name_in_env<E: AstEnvView + ?Sized>(env: &E, id: u64) -> Option<u32> { match env.get_expr_view(id) { Some(ExportExpr::Const { name, us: _ }) => Some(*name), _ => None } }
+fn expect_const_app<E: AstEnvView + ?Sized>(env: &E, term: &ByteEvalTerm, exp: &str, arity: usize, lvl0: bool, lets: bool, chk: &impl Fn(u32, &str) -> Result<(), OptionBNoStdError>) -> Result<Vec<ByteEvalTerm>, OptionBNoStdError> {
+    let (head, args) = collect_app_spine_in_env(env, term.0, term.1.clone(), lets)?;
+    let Some(ExportExpr::Const { name, us }) = env.get_expr_view(head) else { return art_err(format!("expected `{exp}`")); };
+    req_optb!(env.name_matches_dotted(*name, exp) && args.len() == arity && (!lvl0 || exp != "List" || matches!(us.as_slice(), [l] if env.get_level_view(*l) == Some(ExportLevel::Zero))), E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, format!("expected `{exp}`/{arity}"));
+    chk(*name, exp)?; Ok(args)
+}
+pub(crate) fn verify_elem_type_in_env<E: AstEnvView + ?Sized>(env: &E, term: &ByteEvalTerm, layout: ByteListLayout, lvl0: bool, lets: bool, chk: &impl Fn(u32, &str) -> Result<(), OptionBNoStdError>) -> Result<(), OptionBNoStdError> { match layout { ByteListLayout::FlatU8 => expect_const_app(env, term, "UInt8", 0, lvl0, lets, chk).map(|_| ()), ByteListLayout::ChunkedListU8 => verify_list_type_in_env(env, term, ByteListLayout::FlatU8, lvl0, lets, chk) } }
+pub(crate) fn verify_list_type_in_env<E: AstEnvView + ?Sized>(env: &E, term: &ByteEvalTerm, layout: ByteListLayout, lvl0: bool, lets: bool, chk: &impl Fn(u32, &str) -> Result<(), OptionBNoStdError>) -> Result<(), OptionBNoStdError> { let args = expect_const_app(env, term, "List", 1, lvl0, lets, chk)?; verify_elem_type_in_env(env, &args[0], layout, lvl0, lets, chk) }
+fn decode_nat_lit<E: AstEnvView + ?Sized>(env: &E, term: &ByteEvalTerm, allow_zero: bool, chk: &impl Fn(u32, &str) -> Result<(), OptionBNoStdError>) -> Result<String, OptionBNoStdError> {
+    let (nid, _) = resolve_lexical_in_env(env, term.0, term.1.clone(), allow_zero)?;
+    match env.get_expr_view(nid) { Some(ExportExpr::Lit(ExportLit::NatVal(s))) if is_canonical_decimal_nat(s) => Ok(s.clone()), Some(ExportExpr::Const { name, us: _ }) if allow_zero && env.name_matches_dotted(*name, "Nat.zero") => { chk(*name, "Nat.zero")?; Ok("0".to_string()) } _ => art_err("expected Nat literal") }
+}
+pub(crate) fn decode_bytes_in_env<E: AstEnvView + ?Sized>(env: &E, root_id: u64, layout: ByteListLayout, strict_nld1: bool, chk: &impl Fn(u32, &str) -> Result<(), OptionBNoStdError>) -> Result<Vec<u8>, OptionBNoStdError> {
+    let (lets, mut out, mut stack, mut steps) = (!strict_nld1, Vec::new(), vec![(root_id, None::<Rc<ByteEvalEnv>>, layout)], 0usize);
+    let mono_val = |nm: u32| (!strict_nld1).then(|| env.get_decl_view(nm).filter(|d| d.kind == ExportDeclKind::Def && d.level_params.is_empty()).and_then(|d| d.value_expr)).flatten();
+    while let Some((raw_id, raw_env, cl)) = stack.pop() {
+        steps += 1; req_optb!(steps <= 4_000_000, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "byte list step limit");
+        let (id, lenv) = if strict_nld1 { let (id, lenv) = resolve_lexical_in_env(env, raw_id, raw_env, false)?; if let Some(ExportExpr::LetE { decl_name: _, ty, val, body, nondep: _ }) = env.get_expr_view(id) { verify_list_type_in_env(env, &(*ty, None), cl, true, false, chk)?; stack.push((*body, Some(Rc::new(ByteEvalEnv { val_id: *val, val_env: lenv.clone(), parent: lenv })), cl)); continue; } (id, lenv) } else { (raw_id, raw_env) };
+        let (head, args) = collect_app_spine_in_env(env, id, lenv, lets)?;
+        let Some(nm) = const_name_in_env(env, head) else { return art_err("non-const head"); };
+        let disp = env.display_name_view(nm);
+        match (disp.as_str(), args.len(), cl) {
+            ("List.nil", 1, _) => { chk(nm, "List.nil")?; verify_elem_type_in_env(env, &args[0], cl, strict_nld1, lets, chk)?; }
+            ("List.cons", 3, _) => {
+                chk(nm, "List.cons")?; verify_elem_type_in_env(env, &args[0], cl, strict_nld1, lets, chk)?; stack.push((args[2].0, args[2].1.clone(), cl));
+                match cl { ByteListLayout::ChunkedListU8 => stack.push((args[1].0, args[1].1.clone(), ByteListLayout::FlatU8)), ByteListLayout::FlatU8 => { req_optb!(out.len() < MAX_NOSTD_DECODED_ARTIFACT_BYTES, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "1 MiB cap"); out.push(decode_u8_in_env(env, args[1].0, args[1].1.clone(), strict_nld1, chk, &mono_val)?); } }
+            }
+            ("List.flatten", 2, ByteListLayout::FlatU8) if !strict_nld1 => { chk(nm, "List.flatten")?; verify_elem_type_in_env(env, &args[0], ByteListLayout::FlatU8, false, true, chk)?; stack.push((args[1].0, args[1].1.clone(), ByteListLayout::ChunkedListU8)); }
+            ("List.append", 3, _) if !strict_nld1 => { chk(nm, "List.append")?; verify_elem_type_in_env(env, &args[0], cl, false, true, chk)?; stack.extend([(args[2].0, args[2].1.clone(), cl), (args[1].0, args[1].1.clone(), cl)]); }
+            ("HAppend.hAppend", 6, _) if !strict_nld1 => {
+                chk(nm, "HAppend.hAppend")?; for a in &args[0..3] { verify_list_type_in_env(env, a, cl, false, true, chk)?; }
+                let ia = expect_const_app(env, &args[3], "instHAppendOfAppend", 2, false, true, chk)?; verify_list_type_in_env(env, &ia[0], cl, false, true, chk)?;
+                let la = expect_const_app(env, &ia[1], "List.instAppend", 1, false, true, chk)?; verify_elem_type_in_env(env, &la[0], cl, false, true, chk)?;
+                stack.extend([(args[5].0, args[5].1.clone(), cl), (args[4].0, args[4].1.clone(), cl)]);
+            }
+            (_, 0, _) if !strict_nld1 => match mono_val(nm) { Some(v) => stack.push((v, None, cl)), None => return art_err(format!("bad ctor `{disp}`")) },
+            _ => return art_err(format!("bad ctor `{disp}`")),
+        }
+    } Ok(out)
+}
+fn decode_u8_in_env<E: AstEnvView + ?Sized>(env: &E, expr_id: u64, init_env: Option<Rc<ByteEvalEnv>>, strict_nld1: bool, chk: &impl Fn(u32, &str) -> Result<(), OptionBNoStdError>, mono_val: &impl Fn(u32) -> Option<u64>) -> Result<u8, OptionBNoStdError> {
+    let (lets, mut cur) = (!strict_nld1, (expr_id, init_env));
+    for step in 0..16 {
+        cur = resolve_lexical_in_env(env, cur.0, cur.1, lets)?;
+        if !strict_nld1 || step > 0 { if let Some(ExportExpr::Lit(ExportLit::NatVal(s))) = env.get_expr_view(cur.0) { return s.parse::<u8>().map_err(|_| OptionBNoStdError::new(E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "byte OOB")); } }
+        let (head, args) = collect_app_spine_in_env(env, cur.0, cur.1, lets)?;
+        let Some(nm) = const_name_in_env(env, head) else { break };
+        if env.name_matches_dotted(nm, "OfNat.ofNat") && args.len() == 3 {
+            chk(nm, "OfNat.ofNat")?; let (th, targs) = collect_app_spine_in_env(env, args[0].0, args[0].1.clone(), lets)?;
+            let Some(ty_nm) = targs.is_empty().then(|| const_name_in_env(env, th)).flatten() else { return art_err("bad OfNat target"); };
+            let exp_inst = if env.name_matches_dotted(ty_nm, "UInt8") { "UInt8.instOfNat" } else if !strict_nld1 && env.name_matches_dotted(ty_nm, "Nat") { "instOfNatNat" } else { return art_err("bad OfNat target"); };
+            chk(ty_nm, "OfNat target")?; let lit_str = decode_nat_lit(env, &args[1], lets, chk)?; let ia = expect_const_app(env, &args[2], exp_inst, 1, false, lets, chk)?;
+            req_optb!(decode_nat_lit(env, &ia[0], lets, chk)? == lit_str, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "OfNat literal mismatch");
+            if strict_nld1 { return lit_str.parse::<u8>().map_err(|_| OptionBNoStdError::new(E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "byte OOB")); }
+            cur = args[1].clone(); continue;
+        }
+        if strict_nld1 { break; }
+        if args.len() == 1 && ["UInt8.ofNat", "UInt8.mk", "UInt8.ofBitVec"].iter().any(|&c| env.name_matches_dotted(nm, c)) { chk(nm, "UInt8 ctor")?; cur = args[0].clone(); continue; }
+        if env.name_matches_dotted(nm, "BitVec.ofNat") && args.len() == 2 {
+            chk(nm, "BitVec.ofNat")?; let (wh, wa) = collect_app_spine_in_env(env, args[0].0, args[0].1.clone(), true)?;
+            if wa.is_empty() { req_optb!(matches!(env.get_expr_view(wh), Some(ExportExpr::Lit(ExportLit::NatVal(s))) if s == "8"), E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "BitVec width != 8"); }
+            else { let oa = expect_const_app(env, &args[0], "OfNat.ofNat", 3, false, true, chk)?; let _ = expect_const_app(env, &oa[0], "Nat", 0, false, true, chk)?; let ia = expect_const_app(env, &oa[2], "instOfNatNat", 1, false, true, chk)?; req_optb!(decode_nat_lit(env, &oa[1], true, chk)? == "8" && decode_nat_lit(env, &ia[0], true, chk)? == "8", E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "BitVec width != 8"); }
+            cur = args[1].clone(); continue;
+        }
+        if env.name_matches_dotted(nm, "Nat.zero") && args.is_empty() { chk(nm, "Nat.zero")?; return Ok(0); }
+        if args.is_empty() { if let Some(v) = mono_val(nm) { cur = (v, None); continue; } }
+        break;
+    } art_err("unable to decode UInt8")
+}
+
+impl_getters!(ExportDag { cref names: ExportNameArena, cref decls: BTreeMap<u32, ExportDecl>, ref decl_order: [u32], cref axioms: BTreeSet<u32>, copy top_level_decl_count: usize, copy raw_blake3: [u8; 32] });
+impl ExportDag {
+    pub fn new_empty() -> Self { Self { names: ExportNameArena::new(), levels: BTreeMap::from([(0, LevelRecord { level: ExportLevel::Zero, digest: hash_tagged_digests(b"noble-pcc-optb-level/v1\0zero", &[]), nat_val: 0 })]), exprs: ChunkedExprMap::new(), decls: BTreeMap::new(), decl_order: Vec::new(), inductive_siblings: BTreeMap::new(), axioms: BTreeSet::new(), format_version: None, top_level_decl_count: 0, raw_blake3: [0u8; 32] } }
     pub fn finish_raw_blake3(&mut self, raw_blake3: [u8; 32]) { self.raw_blake3 = raw_blake3; }
     pub fn parse_ndjson(raw_ndjson: &[u8], max_bytes: usize) -> Result<Self, OptionBNoStdError> {
-        req_optb!(!raw_ndjson.is_empty() && raw_ndjson.len() <= max_bytes, E_NOSTD_OPTB_PARSE_INVALID, "NDJSON empty or exceeds size cap");
+        req_optb!(!raw_ndjson.is_empty() && raw_ndjson.len() <= max_bytes, E_NOSTD_OPTB_PARSE_INVALID, "NDJSON empty or exceeds byte limit");
         let (mut dag, mut any) = (Self::new_empty(), false);
-        for (idx, line) in raw_ndjson.split(|&b| b == b'\n').enumerate() { if dag.ingest_ndjson_line(line, idx.saturating_add(1))? { any = true; } }
-        req_optb!(any, E_NOSTD_OPTB_PARSE_INVALID, "NDJSON is empty");
-        dag.finish_raw_blake3(*blake3::hash(raw_ndjson).as_bytes()); Ok(dag)
+        for (idx, line) in raw_ndjson.split(|&b| b == b'\n').enumerate() { if dag.ingest_ndjson_line(line, idx + 1)? { any = true; } }
+        req_optb!(any, E_NOSTD_OPTB_PARSE_INVALID, "NDJSON empty"); dag.finish_raw_blake3(blake3_bytes(raw_ndjson)); Ok(dag)
     }
-    pub fn ingest_ndjson_line(&mut self, raw_line: &[u8], line_no: usize) -> Result<bool, OptionBNoStdError> {
-        req_optb!(validate_ndjson_line_len(raw_line).is_ok(), E_NOSTD_OPTB_PARSE_INVALID, format!("line {line_no} exceeded limit"));
-        let trimmed = core::str::from_utf8(raw_line).map_err(|_| perr(format!("line {line_no} invalid UTF-8")))?.trim();
-        if trimmed.is_empty() { return Ok(false); }
+    pub fn ingest_ndjson_line(&mut self, raw_line: &[u8], line: usize) -> Result<bool, OptionBNoStdError> {
+        req_optb!(validate_ndjson_line_len(raw_line).is_ok(), E_NOSTD_OPTB_PARSE_INVALID, format!("L{line} > cap"));
+        let trimmed = core::str::from_utf8(raw_line).map_err(|_| perr(format!("L{line} bad UTF-8")))?.trim(); if trimmed.is_empty() { return Ok(false); }
         let Self { names, levels, exprs, decls, decl_order, inductive_siblings, axioms, format_version, top_level_decl_count, raw_blake3: _ } = self;
-        let (mut cur, mut has_meta, mut decl_matched) = (NdjsonCursor::new(trimmed, line_no), false, false);
-        let (mut in_id, mut in_name, mut il_id, mut il_val, mut ie_id, mut ie_rec) = (None, None, None, None, None, None);
+        let (mut cur, mut has_meta, mut decl_matched, mut in_id, mut in_name, mut il_id, mut il_val, mut ie_id, mut ie_expr) = (NdjsonCursor::new(trimmed, line), false, false, None, None, None, None, None, None);
         let top_keys = cur.parse_object(0, |c, key| match key {
-            "meta" => {
-                has_meta = true; let mut ver = None;
-                c.parse_object(1, |mc, mk| if mk == "format" { mc.parse_object(2, |fc, fk| if fk == "version" { ver = Some(fc.parse_string_cow()?.into_owned()); Ok(()) } else { fc.skip_value(3) }).map(|_| ()) } else { mc.skip_value(2) })?;
-                *format_version = Some(req_field(ver, "missing meta.format.version", line_no)?); Ok(())
-            }
-            "in" => { in_id = Some(c.parse_u64()?); Ok(()) }
+            "meta" => { has_meta = true; let mut ver = None; c.parse_object(1, |mc, mk| if mk == "format" { mc.parse_object(2, |fc, fk| if fk == "version" { ver = Some(fc.parse_string_cow()?.into_owned()); Ok(()) } else { fc.skip_value(3) }).map(|_| ()) } else { mc.skip_value(2) })?; *format_version = Some(req_f(ver, "meta.format.version", line)?); Ok(()) }
+            "in" => { in_id = Some(c.parse_u64()?); Ok(()) } "il" => { il_id = Some(c.parse_u64()?); Ok(()) } "ie" => { ie_id = Some(c.parse_u64()?); Ok(()) }
             "str" => {
-                let (mut pre, mut tail) = (None, None);
-                c.parse_object(1, |sc, sk| match sk { "pre" => { pre = Some(sc.parse_u64()?); Ok(()) } "str" => { tail = Some(sc.parse_string_cow()?.into_owned()); Ok(()) } _ => sc.skip_value(2) })?;
-                let pid = req_field(pre, "str missing pre", line_no)?; let popt = names.get_by_export_id(pid);
-                check_parent_ref_strictly_prior(in_id.unwrap_or(0), pid, popt.is_some()).map_err(|_| perr(format!("bad prefix {pid} at line {line_no}")))?;
-                let ts = req_field(tail, "str missing str", line_no)?;
-                req_optb!(validate_export_str_segment(ts.as_bytes()).is_ok(), E_NOSTD_OPTB_PARSE_INVALID, format!("illegal seg `{ts}` at line {line_no}"));
-                in_name = Some(names.intern(req_field(popt, "unknown prefix", line_no)?, SEG_STR, ts.as_bytes(), 0)?); Ok(())
+                let (mut pre, mut tail) = (None, None); c.parse_object(1, |sc, sk| match sk { "pre" => { pre = Some(sc.parse_u64()?); Ok(()) } "str" => { tail = Some(sc.parse_string_cow()?.into_owned()); Ok(()) } _ => sc.skip_value(2) })?;
+                let (pid, ts) = (req_f(pre, "str.pre", line)?, req_f(tail, "str.str", line)?); let popt = names.get_by_export_id(pid);
+                check_parent_ref_strictly_prior(in_id.unwrap_or(0), pid, popt.is_some()).map_err(|_| perr(format!("bad pre {pid} L{line}")))?;
+                req_optb!(validate_export_str_segment(ts.as_bytes()).is_ok(), E_NOSTD_OPTB_PARSE_INVALID, format!("illegal seg `{ts}` L{line}"));
+                in_name = Some(names.intern(req_f(popt, "unknown pre", line)?, SEG_STR, ts.as_bytes(), 0)?); Ok(())
             }
-            "num" => {
-                let [pre, ni] = parse_u64_fields(c, 1, ["pre", "i"])?;
-                in_name = Some(names.intern(res_name(names, req_field(pre, "num pre", line_no)?, "num pre", line_no)?, SEG_NUM, &[], req_field(ni, "num i", line_no)?)?); Ok(())
+            "num" => { let [pre, ni] = parse_u64_fields(c, 1, ["pre", "i"])?; in_name = Some(names.intern(res_name(names, req_f(pre, "num.pre", line)?, "num.pre", line)?, SEG_NUM, &[], req_f(ni, "num.i", line)?)?); Ok(()) }
+            "succ" | "max" | "imax" | "param" => {
+                let nid = il_id.unwrap_or(0);
+                let (level, nat_val) = match key { "succ" => { let a = c.parse_u64()?; let nv = lookup_lvl(levels, nid, a, line)?.nat_val; (ExportLevel::Succ(a), if nv < u32::MAX - 1 { nv + 1 } else { u32::MAX }) } "max" | "imax" => { let (a, b) = c.parse_u64_pair(1)?; (if key == "max" { ExportLevel::Max(a, b) } else { ExportLevel::IMax(a, b) }, u32::MAX) } _ => (ExportLevel::Param(res_name(names, c.parse_u64()?, "param", line)?), u32::MAX) };
+                il_val = Some(LevelRecord { level, digest: hash_level_with(level, |rid| Ok(lookup_lvl(levels, nid, rid, line)?.digest), |n, h| names.hash_into(n, h))?, nat_val }); Ok(())
             }
-            "il" => { il_id = Some(c.parse_u64()?); Ok(()) }
-            "succ" => {
-                let a = c.parse_u64()?; let al = lookup_level_acyclic(levels, il_id.unwrap_or(0), a, line_no)?;
-                il_val = Some(LevelRecord { level: ExportLevel::Succ(a), digest: hash_tagged_digests(b"noble-pcc-optb-level/v1\0succ:", &[&al.digest]), nat_val: if al.nat_val < u32::MAX.saturating_sub(1) { al.nat_val.saturating_add(1) } else { u32::MAX } }); Ok(())
-            }
-            "max" | "imax" => {
-                let ((a, b), nid) = (c.parse_u64_pair(1)?, il_id.unwrap_or(0));
-                let (al, bl) = (lookup_level_acyclic(levels, nid, a, line_no)?, lookup_level_acyclic(levels, nid, b, line_no)?);
-                let (tag, level): (&[u8], ExportLevel) = if key == "max" { (b"noble-pcc-optb-level/v1\0max:", ExportLevel::Max(a, b)) } else { (b"noble-pcc-optb-level/v1\0imax:", ExportLevel::IMax(a, b)) };
-                il_val = Some(LevelRecord { level, digest: hash_tagged_digests(tag, &[&al.digest, &bl.digest]), nat_val: u32::MAX }); Ok(())
-            }
-            "param" => {
-                let nm = res_name(names, c.parse_u64()?, "level param", line_no)?;
-                let mut h = blake3::Hasher::new(); h.update(b"noble-pcc-optb-level/v1\0param:"); names.hash_into(nm, &mut h);
-                il_val = Some(LevelRecord { level: ExportLevel::Param(nm), digest: *h.finalize().as_bytes(), nat_val: u32::MAX }); Ok(())
-            }
-            "ie" => { ie_id = Some(c.parse_u64()?); Ok(()) }
-            "bvar" => { let v = c.parse_u64()?; ie_rec = Some(ExprRecord { expr: ExportExpr::BVar(v), digest: hash_tagged_digests(b"noble-pcc-optb-expr/v2\0bvar:", &[&v.to_le_bytes()]) }); Ok(()) }
-            "sort" => { let lid = c.parse_u64()?; ie_rec = Some(ExprRecord { expr: ExportExpr::Sort(lid), digest: hash_tagged_digests(b"noble-pcc-optb-expr/v2\0sort:", &[&lookup_level_acyclic(levels, 0, lid, line_no)?.digest]) }); Ok(()) }
-            "const" => {
-                let (mut nopt, mut uopt) = (None, None);
-                c.parse_object(1, |cc, ck| match ck { "name" => { nopt = Some(cc.parse_u64()?); Ok(()) } "us" => { uopt = Some(cc.parse_u64_vec(2)?); Ok(()) } _ => cc.skip_value(2) })?;
-                let (Some(nid), Some(us)) = (nopt, uopt) else { return Err(perr(format!("malformed `ie.const` at line {line_no}"))); };
-                let nm = res_name(names, nid, "const", line_no)?;
-                let mut h = blake3::Hasher::new(); h.update(b"noble-pcc-optb-expr/v2\0const:"); names.hash_into(nm, &mut h); h.update(&(us.len() as u64).to_le_bytes());
-                for &u in &us { h.update(&lookup_level_acyclic(levels, 0, u, line_no)?.digest); }
-                ie_rec = Some(ExprRecord { expr: ExportExpr::Const { name: nm, us }, digest: *h.finalize().as_bytes() }); Ok(())
-            }
-            "app" => {
-                let [fid, aid] = parse_u64_fields(c, 1, ["fn", "arg"])?;
-                let (Some(f), Some(a), nid) = (fid, aid, ie_id.unwrap_or(0)) else { return Err(perr(format!("malformed `ie.app` at line {line_no}"))); };
-                ie_rec = Some(ExprRecord { expr: ExportExpr::App { fn_expr: f, arg_expr: a }, digest: hash_tagged_digests(b"noble-pcc-optb-expr/v2\0app:", &[&lookup_expr_digest_acyclic(exprs, nid, f, line_no)?, &lookup_expr_digest_acyclic(exprs, nid, a, line_no)?]) }); Ok(())
-            }
+            "bvar" => { ie_expr = Some(ExportExpr::BVar(c.parse_u64()?)); Ok(()) } "sort" => { ie_expr = Some(ExportExpr::Sort(c.parse_u64()?)); Ok(()) }
+            "const" => { let (mut nopt, mut uopt) = (None, None); c.parse_object(1, |cc, ck| match ck { "name" => { nopt = Some(cc.parse_u64()?); Ok(()) } "us" => { uopt = Some(cc.parse_u64_vec(2)?); Ok(()) } _ => cc.skip_value(2) })?; ie_expr = Some(ExportExpr::Const { name: res_name(names, req_f(nopt, "const.name", line)?, "const", line)?, us: req_f(uopt, "const.us", line)? }); Ok(()) }
+            "app" => { let [fid, aid] = parse_u64_fields(c, 1, ["fn", "arg"])?; ie_expr = Some(ExportExpr::App { fn_expr: req_f(fid, "app.fn", line)?, arg_expr: req_f(aid, "app.arg", line)? }); Ok(()) }
             "lam" | "forallE" | "letE" => {
                 let (mut bn, mut bi, mut ty, mut val, mut body, mut nondep) = (None, BinderInfo::Default, None, None, None, false);
-                c.parse_object(1, |xc, xk| match xk {
-                    "name" => { bn = Some(xc.parse_u64()?); Ok(()) } "binderInfo" => { bi = parse_binder_info(xc.parse_string_cow()?.as_ref())?; Ok(()) }
-                    "type" => { ty = Some(xc.parse_u64()?); Ok(()) } "value" => { val = Some(xc.parse_u64()?); Ok(()) }
-                    "body" => { body = Some(xc.parse_u64()?); Ok(()) } "nondep" => { nondep = xc.parse_bool()?; Ok(()) } _ => xc.skip_value(2),
-                })?;
-                let (Some(t), Some(b), cid) = (ty, body, ie_id.unwrap_or(0)) else { return Err(perr(format!("malformed `ie.{key}` at line {line_no}"))); };
-                let bname = match bn { Some(n) => res_name(names, n, key, line_no)?, None => 0 };
-                ie_rec = Some(if key == "letE" {
-                    let v = req_field(val, "malformed `ie.letE`", line_no)?;
-                    ExprRecord { expr: ExportExpr::LetE { decl_name: bname, ty: t, val: v, body: b, nondep }, digest: hash_tagged_digests(b"noble-pcc-optb-expr/v2\0let:", &[&lookup_expr_digest_acyclic(exprs, cid, t, line_no)?, &lookup_expr_digest_acyclic(exprs, cid, v, line_no)?, &lookup_expr_digest_acyclic(exprs, cid, b, line_no)?]) }
-                } else {
-                    let (tag, expr): (&[u8], ExportExpr) = if key == "lam" { (b"noble-pcc-optb-expr/v2\0lam:", ExportExpr::Lam { binder_name: bname, binder_info: bi, ty: t, body: b }) } else { (b"noble-pcc-optb-expr/v2\0forall:", ExportExpr::ForallE { binder_name: bname, binder_info: bi, ty: t, body: b }) };
-                    ExprRecord { expr, digest: hash_tagged_digests(tag, &[&lookup_expr_digest_acyclic(exprs, cid, t, line_no)?, &lookup_expr_digest_acyclic(exprs, cid, b, line_no)?]) }
-                }); Ok(())
+                c.parse_object(1, |xc, xk| match xk { "name" => { bn = Some(xc.parse_u64()?); Ok(()) } "binderInfo" => { bi = parse_binder_info(xc.parse_string_cow()?.as_ref())?; Ok(()) } "type" => { ty = Some(xc.parse_u64()?); Ok(()) } "value" => { val = Some(xc.parse_u64()?); Ok(()) } "body" => { body = Some(xc.parse_u64()?); Ok(()) } "nondep" => { nondep = xc.parse_bool()?; Ok(()) } _ => xc.skip_value(2) })?;
+                let (t, b, bname) = (req_f(ty, key, line)?, req_f(body, key, line)?, match bn { Some(n) => res_name(names, n, key, line)?, None => 0 });
+                ie_expr = Some(if key == "letE" { ExportExpr::LetE { decl_name: bname, ty: t, val: req_f(val, "letE.val", line)?, body: b, nondep } } else if key == "lam" { ExportExpr::Lam { binder_name: bname, binder_info: bi, ty: t, body: b } } else { ExportExpr::ForallE { binder_name: bname, binder_info: bi, ty: t, body: b } }); Ok(())
             }
-            "proj" => {
-                let [tn, ix, se] = parse_u64_fields(c, 1, ["typeName", "idx", "struct"])?;
-                let (Some(tn_id), Some(pidx), Some(sid)) = (tn, ix, se) else { return Err(perr(format!("malformed `ie.proj` at line {line_no}"))); };
-                let type_name = res_name(names, tn_id, "proj.typeName", line_no)?;
-                let mut h = blake3::Hasher::new(); h.update(b"noble-pcc-optb-expr/v2\0proj:"); names.hash_into(type_name, &mut h);
-                h.update(&pidx.to_le_bytes()); h.update(&lookup_expr_digest_acyclic(exprs, ie_id.unwrap_or(0), sid, line_no)?);
-                ie_rec = Some(ExprRecord { expr: ExportExpr::Proj { type_name, idx: pidx, struct_expr: sid }, digest: *h.finalize().as_bytes() }); Ok(())
-            }
-            "natVal" | "strVal" => {
-                let (s, is_nat) = (c.parse_string_cow()?.into_owned(), key == "natVal");
-                let digest = hash_tagged_digests(if is_nat { b"noble-pcc-optb-expr/v2\0nat:" } else { b"noble-pcc-optb-expr/v2\0str:" }, &[&(s.len() as u64).to_le_bytes(), s.as_bytes()]);
-                if is_nat { req_optb!(is_canonical_decimal_nat(&s), E_NOSTD_OPTB_INVALID_NAT_LIT, format!("invalid natVal `{s}`")); }
-                ie_rec = Some(ExprRecord { expr: ExportExpr::Lit(if is_nat { ExportLit::NatVal(s) } else { ExportLit::StrVal(s) }), digest }); Ok(())
-            }
-            "mdata" => {
-                let [inner] = parse_u64_fields(c, 1, ["expr"])?; let eid = req_field(inner, "malformed `ie.mdata`", line_no)?;
-                ie_rec = Some(ExprRecord { expr: ExportExpr::MData { inner: eid }, digest: lookup_expr_digest_acyclic(exprs, ie_id.unwrap_or(0), eid, line_no)? }); Ok(())
-            }
+            "proj" => { let [tn, ix, se] = parse_u64_fields(c, 1, ["typeName", "idx", "struct"])?; ie_expr = Some(ExportExpr::Proj { type_name: res_name(names, req_f(tn, "proj.typeName", line)?, "proj", line)?, idx: req_f(ix, "proj.idx", line)?, struct_expr: req_f(se, "proj.struct", line)? }); Ok(()) }
+            "natVal" | "strVal" => { let (s, is_nat) = (c.parse_string_cow()?.into_owned(), key == "natVal"); if is_nat { req_optb!(is_canonical_decimal_nat(&s), E_NOSTD_OPTB_INVALID_NAT_LIT, format!("bad natVal `{s}`")); } ie_expr = Some(ExportExpr::Lit(if is_nat { ExportLit::NatVal(s) } else { ExportLit::StrVal(s) })); Ok(()) }
+            "mdata" => { let [inner] = parse_u64_fields(c, 1, ["expr"])?; ie_expr = Some(ExportExpr::MData { inner: req_f(inner, "mdata.expr", line)? }); Ok(()) }
             "inductive" => {
-                decl_matched = true;
-                let (mut is_block, mut block_types, mut block_members, mut f) = (false, Vec::new(), Vec::new(), ParsedDeclFields::new());
+                decl_matched = true; let (mut is_block, mut btypes, mut bmembers, mut f) = (false, Vec::new(), Vec::new(), ParsedDeclFields::default());
                 c.parse_object(1, |ic, ik| match ik {
-                    "types" | "recs" => {
-                        is_block = true; let dk = if ik == "types" { ExportDeclKind::Ind } else { ExportDeclKind::Rec };
-                        ic.parse_array(2, |ac, _| { let (nm, d) = parse_decl_record(ac, dk, names, false, 3)?; insert_unique_decl(decls, decl_order, names, nm, d)?; if ik == "types" { block_types.push(nm); } block_members.push(nm); Ok(()) }).map(|_| ())
-                    }
-                    "ctors" => ic.parse_array(2, |ac, _| {
-                        ac.skip_ws(); if ac.peek() != Some(b'{') { f.ctor_ids.push(ac.parse_u64()?); return Ok(()); }
-                        is_block = true; let (nm, d) = parse_decl_record(ac, ExportDeclKind::Ctor, names, false, 3)?;
-                        insert_unique_decl(decls, decl_order, names, nm, d)?; block_members.push(nm); Ok(())
-                    }).map(|_| ()),
-                    _ => f.parse_field(ic, ik, names, 1, line_no),
+                    "types" | "recs" => { is_block = true; let dk = if ik == "types" { ExportDeclKind::Ind } else { ExportDeclKind::Rec }; ic.parse_array(2, |ac, _| { let (nm, d) = parse_decl_record(ac, dk, names, false, 3)?; insert_decl(decls, decl_order, names, nm, d)?; if ik == "types" { btypes.push(nm); } bmembers.push(nm); Ok(()) }).map(|_| ()) }
+                    "ctors" => ic.parse_array(2, |ac, _| { ac.skip_ws(); if ac.peek() != Some(b'{') { f.ctor_ids.push(ac.parse_u64()?); return Ok(()); } is_block = true; let (nm, d) = parse_decl_record(ac, ExportDeclKind::Ctor, names, false, 3)?; insert_decl(decls, decl_order, names, nm, d)?; bmembers.push(nm); Ok(()) }).map(|_| ()),
+                    _ => f.parse_field(ic, ik, names, 1, line),
                 })?;
-                if is_block {
-                    check_export_dag_decl_kind_and_binding(ExportDeclKind::Ind.tag(), f.is_unsafe, false, false, 0, false).map_err(|_| perr(format!("unsafe `ind` at line {line_no}")))?;
-                    validate_ind_block_decls(decls, &block_types, &block_members).map_err(|m| perr(format!("{m} at line {line_no}")))?;
-                    for ty_name in block_types { inductive_siblings.insert(ty_name, block_members.clone()); }
-                } else { let (nm, d) = f.finish(ExportDeclKind::Ind, names, false, line_no)?; insert_unique_decl(decls, decl_order, names, nm, d)?; }
-                *top_level_decl_count = top_level_decl_count.saturating_add(1); Ok(())
+                if is_block { check_export_dag_decl_kind_and_binding(ExportDeclKind::Ind.tag(), f.is_unsafe, false, false, 0, false).map_err(|_| perr(format!("unsafe ind L{line}")))?; validate_ind_block_decls(decls, &btypes, &bmembers).map_err(|m| perr(format!("{m} L{line}")))?; for t in btypes { inductive_siblings.insert(t, bmembers.clone()); } }
+                else { let (nm, d) = f.finish(ExportDeclKind::Ind, names, false, line)?; insert_decl(decls, decl_order, names, nm, d)?; }
+                *top_level_decl_count += 1; Ok(())
             }
             "axiom" | "thm" | "def" | "opaque" | "quot" | "ctor" | "rec" => {
                 decl_matched = true;
-                let (dkind, has_val) = match key { "axiom" => (ExportDeclKind::Axiom, false), "thm" => (ExportDeclKind::Thm, true), "def" => (ExportDeclKind::Def, true), "opaque" => (ExportDeclKind::Opaque, true), "quot" => (ExportDeclKind::Quot, false), "ctor" => (ExportDeclKind::Ctor, false), _ => (ExportDeclKind::Rec, false) };
-                let (nm, decl) = parse_decl_record(c, dkind, names, has_val, 1)?;
-                if dkind == ExportDeclKind::Axiom { axioms.insert(nm); }
-                insert_unique_decl(decls, decl_order, names, nm, decl)?; *top_level_decl_count = top_level_decl_count.saturating_add(1); Ok(())
+                let (dk, hv) = match key { "axiom" => (ExportDeclKind::Axiom, false), "thm" => (ExportDeclKind::Thm, true), "def" => (ExportDeclKind::Def, true), "opaque" => (ExportDeclKind::Opaque, true), "quot" => (ExportDeclKind::Quot, false), "ctor" => (ExportDeclKind::Ctor, false), _ => (ExportDeclKind::Rec, false) };
+                let (nm, d) = parse_decl_record(c, dk, names, hv, 1)?; if dk == ExportDeclKind::Axiom { axioms.insert(nm); } insert_decl(decls, decl_order, names, nm, d)?; *top_level_decl_count += 1; Ok(())
             }
-            _ => Err(perr(format!("unrecognized key `{key}` at line {line_no}"))),
+            _ => Err(perr(format!("unknown key `{key}` L{line}"))),
         })?;
         cur.expect_eof()?;
         match (has_meta || decl_matched, in_id, il_id, ie_id) {
-            (true, None, None, None) => req_optb!(top_keys == 1, E_NOSTD_OPTB_PARSE_INVALID, format!("record at line {line_no} must have 1 key")),
-            (false, Some(idx), None, None) => { req_optb!(top_keys == 2, E_NOSTD_OPTB_PARSE_INVALID, "in must have 2 keys"); names.bind_export_id(idx, req_field(in_name, "malformed in", line_no)?, line_no)?; }
-            (false, None, Some(idx), None) => req_optb!(top_keys == 2 && levels.insert(idx, req_field(il_val, "malformed il", line_no)?).is_none(), E_NOSTD_OPTB_PARSE_INVALID, format!("bad/dup il {idx}")),
-            (false, None, None, Some(idx)) => req_optb!(top_keys == 2 && exprs.insert(idx, req_field(ie_rec, "malformed ie", line_no)?).is_none(), E_NOSTD_OPTB_PARSE_INVALID, format!("bad/dup ie {idx}")),
-            _ => return Err(perr(format!("unrecognized NDJSON record at line {line_no}"))),
-        }
-        Ok(true)
+            (true, None, None, None) => req_optb!(top_keys == 1, E_NOSTD_OPTB_PARSE_INVALID, format!("L{line} needs 1 key")),
+            (false, Some(idx), None, None) => { req_optb!(top_keys == 2, E_NOSTD_OPTB_PARSE_INVALID, "in needs 2 keys"); names.bind_export_id(idx, req_f(in_name, "in", line)?, line)?; }
+            (false, None, Some(idx), None) => req_optb!(top_keys == 2 && levels.insert(idx, req_f(il_val, "il", line)?).is_none(), E_NOSTD_OPTB_PARSE_INVALID, format!("bad/dup il {idx}")),
+            (false, None, None, Some(idx)) => { let expr = req_f(ie_expr, "ie", line)?; let digest = hash_expr_with(&expr, |is_lvl, id| if is_lvl { Ok(lookup_lvl(levels, 0, id, line)?.digest) } else { lookup_edig(exprs, idx, id, line) }, |n, h| names.hash_into(n, h))?; req_optb!(top_keys == 2 && exprs.insert(idx, ExprRecord { expr, digest }).is_none(), E_NOSTD_OPTB_PARSE_INVALID, format!("bad/dup ie {idx}")); }
+            _ => return Err(perr(format!("bad NDJSON record L{line}"))),
+        } Ok(true)
     }
 
-    pub fn names(&self) -> &ExportNameArena { &self.names }
     pub fn get_level(&self, id: u64) -> Option<ExportLevel> { self.levels.get(&id).map(|r| r.level) }
     pub fn level_nat_val(&self, id: u64) -> Option<u64> { self.levels.get(&id).and_then(|l| (l.nat_val != u32::MAX).then_some(l.nat_val as u64)) }
     pub fn get_expr(&self, id: u64) -> Option<&ExportExpr> { self.exprs.get(&id).map(|r| &r.expr) }
     pub fn strip_mdata_id(&self, id: u64) -> Result<u64, OptionBNoStdError> { Ok(strip_mdata_in_env(self, id)) }
-    pub fn decls(&self) -> &BTreeMap<u32, ExportDecl> { &self.decls }
     pub fn get_decl(&self, name: u32) -> Option<&ExportDecl> { self.decls.get(&name) }
     pub fn get_decl_by_str(&self, name: &str) -> Option<&ExportDecl> { self.names.lookup_dotted(name).and_then(|k| self.decls.get(&k)) }
-    pub fn decl_count(&self) -> usize { self.decls.len() }
-    pub fn top_level_decl_count(&self) -> usize { self.top_level_decl_count }
-    pub fn decl_order(&self) -> &[u32] { &self.decl_order }
-    pub fn axioms(&self) -> &BTreeSet<u32> { &self.axioms }
-    pub fn inductive_siblings(&self, ty_name: u32) -> Option<&[u32]> { self.inductive_siblings.get(&ty_name).map(Vec::as_slice) }
+    pub fn decl_count(&self) -> usize { self.decls.len() } pub fn inductive_siblings(&self, ty_name: u32) -> Option<&[u32]> { self.inductive_siblings.get(&ty_name).map(Vec::as_slice) }
     pub fn format_version(&self) -> Option<&str> { self.format_version.as_deref() }
-    pub const fn raw_blake3(&self) -> [u8; 32] { self.raw_blake3 }
     pub fn expr_merkle_digest(&self, id: u64) -> Result<[u8; 32], OptionBNoStdError> { self.exprs.get(&id).map(|r| r.digest).ok_or_else(|| perr(format!("dangling expr {id}"))) }
-    pub fn expr_references_const(&self, root_id: u64, target_const: &str) -> Result<bool, OptionBNoStdError> {
-        let mut deps = BTreeSet::new(); self.collect_expr_deps(root_id, &mut deps)?; Ok(self.names.lookup_dotted(target_const).is_some_and(|cid| deps.contains(&cid)))
-    }
-    pub fn decode_bytes_def_with_base(&self, def_name: &str, layout: ByteListLayout, authorized_base: &BTreeSet<u32>) -> Result<Vec<u8>, OptionBNoStdError> {
-        let decl = self.get_decl_by_str(def_name).filter(|d| d.kind == ExportDeclKind::Def).ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, format!("missing byte-list def `{def_name}`")))?;
-        req_optb!(decl.level_params.is_empty(), E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "byte-list def must be monomorphic");
-        self.verify_list_type_term(&(decl.type_expr, None), layout, authorized_base)?;
-        self.decode_bytes_expr(decl.value_expr.ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "byte-list def has no value"))?, layout, authorized_base)
-    }
-    pub fn collect_expr_deps_public(&self, root_expr_id: u64, out: &mut BTreeSet<u32>) -> Result<(), OptionBNoStdError> { self.collect_expr_deps(root_expr_id, out) }
+    pub fn expr_references_const(&self, root_id: u64, target_const: &str) -> Result<bool, OptionBNoStdError> { let mut deps = BTreeSet::new(); collect_expr_deps_in_env(self, root_id, false, &mut deps)?; Ok(self.names.lookup_dotted(target_const).is_some_and(|cid| deps.contains(&cid))) }
+    pub fn decode_bytes_def_with_base(&self, def_name: &str, layout: ByteListLayout, auth: &BTreeSet<u32>) -> Result<Vec<u8>, OptionBNoStdError> { let (_, decl, val_id) = resolve_monomorphic_def(self, def_name, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH)?; let chk = |nm, r: &str| self.require_authorized_prelude_public(nm, auth, r); verify_list_type_in_env(self, &(decl.type_expr, None), layout, false, true, &chk)?; decode_bytes_in_env(self, val_id, layout, false, &chk) }
+    pub fn collect_expr_deps_public(&self, root_expr_id: u64, out: &mut BTreeSet<u32>) -> Result<(), OptionBNoStdError> { collect_expr_deps_in_env(self, root_expr_id, false, out) }
     pub fn verify_exact_ast_public(&self, expr_id: u64, expected: &OptionBNoStdExprAst, err_code: &'static str) -> Result<(), OptionBNoStdError> { verify_exact_ast_in_env(self, expr_id, expected, err_code, 0) }
-    pub fn decode_bytes_expr_public(&self, root_id: u64, layout: ByteListLayout, authorized_base: &BTreeSet<u32>) -> Result<Vec<u8>, OptionBNoStdError> { self.decode_bytes_expr(root_id, layout, authorized_base) }
-    pub fn require_authorized_prelude_public(&self, nm: u32, authorized_base: &BTreeSet<u32>, role: &str) -> Result<(), OptionBNoStdError> { self.require_authorized_prelude(nm, authorized_base, role) }
-    pub fn compute_transitive_decl_digest_with_detail(&self, name: u32, ctx: &mut ExportDeclDigestCtx, decl_depth: usize) -> Result<([u8; 32], bool), OptionBNoStdError> { self.compute_transitive_decl_digest_mode(name, ctx, decl_depth, true) }
-    pub(crate) fn collect_expr_deps(&self, root_id: u64, deps: &mut BTreeSet<u32>) -> Result<(), OptionBNoStdError> { collect_expr_deps_in_env(self, root_id, false, deps) }
-    pub fn compute_transitive_decl_digest(&self, decl_name: &str) -> Result<[u8; 32], OptionBNoStdError> {
-        let key = self.names.lookup_dotted(decl_name).ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("decl `{decl_name}` absent")))?;
-        Ok(self.compute_transitive_decl_digest_mode(key, &mut DeclDigestCtx::new(), 0, false)?.0)
-    }
-    fn hash_name_list(&self, ids: &[u32], hasher: &mut blake3::Hasher) { hasher.update(&(ids.len() as u64).to_le_bytes()); ids.iter().for_each(|&id| self.names.hash_into(id, hasher)); }
-    fn maybe_collect_deps(&self, id: u64, deps: &mut Option<&mut BTreeSet<u32>>) -> Result<(), OptionBNoStdError> { if let Some(d) = deps.as_deref_mut() { self.collect_expr_deps(id, d)?; } Ok(()) }
-    fn hash_decl_header_into(&self, domain: &str, decl_id: u32, decl: &ExportDecl, hasher: &mut blake3::Hasher, mut deps: Option<&mut BTreeSet<u32>>) -> Result<(), OptionBNoStdError> {
-        let ExportDecl { name: _, kind, ref level_params, type_expr, value_expr, detail: _ } = *decl;
-        for b in [domain.as_bytes(), &[0u8], kind.as_str().as_bytes(), &[0u8]] { hasher.update(b); }
-        self.names.hash_into(decl_id, hasher); self.hash_name_list(level_params, hasher);
-        hasher.update(&self.expr_merkle_digest(type_expr)?); self.maybe_collect_deps(type_expr, &mut deps)?;
-        match value_expr { Some(v) => { hasher.update(&[1u8]); hasher.update(&self.expr_merkle_digest(v)?); self.maybe_collect_deps(v, &mut deps)?; } None => { hasher.update(&[0u8]); } }
-        Ok(())
-    }
-    fn hash_decl_detail_into(&self, detail: &ExportDeclDetail, hasher: &mut blake3::Hasher, mut deps: Option<&mut BTreeSet<u32>>) -> Result<(), OptionBNoStdError> {
-        match detail {
-            ExportDeclDetail::Axiom | ExportDeclDetail::Thm | ExportDeclDetail::Opaque => { hasher.update(b"detail:none\0"); }
-            ExportDeclDetail::Def { hints } => {
-                hasher.update(match hints { ReducibilityHint::Opaque => b"detail:def\0opaque\0", ReducibilityHint::Abbrev => b"detail:def\0abbrev\0", ReducibilityHint::Regular(_) => b"detail:def\0regular\0" });
-                if let ReducibilityHint::Regular(h) = hints { hasher.update(&h.to_le_bytes()); }
-            }
-            ExportDeclDetail::Quot { quot_kind } => { hasher.update(match quot_kind { QuotKind::Type => b"detail:quot\0type\0", QuotKind::Ctor => b"detail:quot\0ctor\0", QuotKind::Lift => b"detail:quot\0lift\0", QuotKind::Ind => b"detail:quot\0ind\0" }); }
-            ExportDeclDetail::Ind { num_params, num_indices, all, ctors, is_rec, is_reflexive, num_nested } => {
-                hasher.update(b"detail:ind\0"); hasher.update(&num_params.to_le_bytes()); hasher.update(&num_indices.to_le_bytes());
-                hasher.update(&[u8::from(*is_rec), u8::from(*is_reflexive)]); hasher.update(&num_nested.to_le_bytes());
-                self.hash_name_list(all, hasher); self.hash_name_list(ctors, hasher);
-            }
-            ExportDeclDetail::Ctor { induct, cidx, num_params, num_fields } => { hasher.update(b"detail:ctor\0"); self.names.hash_into(*induct, hasher); for v in [*cidx, *num_params, *num_fields] { hasher.update(&v.to_le_bytes()); } }
-            ExportDeclDetail::Rec { all, num_params, num_indices, num_motives, num_minors, rules, k } => {
-                hasher.update(b"detail:rec\0"); for v in [*num_params, *num_indices, *num_motives, *num_minors] { hasher.update(&v.to_le_bytes()); }
-                hasher.update(&[u8::from(*k)]); self.hash_name_list(all, hasher); hasher.update(&(rules.len() as u64).to_le_bytes());
-                for &ExportRecRule { ctor, nfields, rhs } in rules { self.names.hash_into(ctor, hasher); hasher.update(&nfields.to_le_bytes()); hasher.update(&self.expr_merkle_digest(rhs)?); self.maybe_collect_deps(rhs, &mut deps)?; }
-            }
-        }
-        Ok(())
-    }
-    fn get_decl_for_digest(&self, id: u32) -> Result<&ExportDecl, OptionBNoStdError> { self.decls.get(&id).ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("decl `{}` absent", self.names.display(id)))) }
+    pub fn decode_bytes_expr_public(&self, root_id: u64, layout: ByteListLayout, auth: &BTreeSet<u32>) -> Result<Vec<u8>, OptionBNoStdError> { decode_bytes_in_env(self, root_id, layout, false, &|nm, r| self.require_authorized_prelude_public(nm, auth, r)) }
+    pub fn require_authorized_prelude_public(&self, nm: u32, auth: &BTreeSet<u32>, ctx: &str) -> Result<(), OptionBNoStdError> { req_optb!(auth.contains(&nm), E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("unpinned `{}` in {ctx}", self.names.display(nm))); Ok(()) }
+    pub fn compute_transitive_decl_digest_with_detail(&self, name: u32, ctx: &mut ExportDeclDigestCtx, depth: usize) -> Result<([u8; 32], bool), OptionBNoStdError> { compute_transitive_decl_digest_in_env(self, name, ctx, &mut BTreeMap::new(), &mut BTreeMap::new(), depth, true) }
+    pub fn compute_transitive_decl_digest(&self, decl_name: &str) -> Result<[u8; 32], OptionBNoStdError> { let key = self.names.lookup_dotted(decl_name).ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("decl `{decl_name}` absent")))?; Ok(compute_transitive_decl_digest_in_env(self, key, &mut ExportDeclDigestCtx::new(), &mut BTreeMap::new(), &mut BTreeMap::new(), 0, false)?.0) }
     pub(crate) fn compute_nested_detail_digest(&self, decl_id: u32) -> Result<[u8; 32], OptionBNoStdError> {
-        let decl = self.get_decl_for_digest(decl_id)?;
+        let decl = self.decls.get(&decl_id).ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, "decl absent"))?;
         req_optb!(matches!(decl.kind, ExportDeclKind::Ind | ExportDeclKind::Ctor | ExportDeclKind::Rec), E_NOSTD_OPTB_PARSE_INVALID, "nested detail requires Ind/Ctor/Rec");
-        let mut h = blake3::Hasher::new(); self.hash_decl_header_into(PINNED_NESTED_DETAIL_DOMAIN, decl_id, decl, &mut h, None)?; self.hash_decl_detail_into(&decl.detail, &mut h, None)?; Ok(*h.finalize().as_bytes())
+        let (mut h, mut lm, mut em) = (blake3::Hasher::new(), BTreeMap::new(), BTreeMap::new());
+        hash_decl_header_in_env(self, PINNED_NESTED_DETAIL_DOMAIN, decl_id, decl, &mut h, &mut lm, &mut em, None)?;
+        hash_decl_detail_in_env(self, &decl.detail, DeclDetailHashMode::OptB, &mut h, &mut lm, &mut em, None)?; Ok(*h.finalize().as_bytes())
     }
     pub(crate) fn is_pinned_lean435_nested_decl(&self, decl_id: u32) -> bool {
         let Some(&(_, mh, dh)) = PINNED_LEAN435_NESTED_INDUCTIVE_DECLS.iter().find(|&&(n, _, _)| self.names.matches_dotted_str(decl_id, n)) else { return false };
         let (Ok(em), Ok(ed)) = (decode_hex32_strict(mh), decode_hex32_strict(dh)) else { return false };
-        self.compute_transitive_decl_digest_mode(decl_id, &mut DeclDigestCtx::new(), 0, false).is_ok_and(|(a, _)| a == em) && self.compute_nested_detail_digest(decl_id).is_ok_and(|a| a == ed)
-    }
-    fn compute_transitive_decl_digest_mode(&self, name: u32, ctx: &mut DeclDigestCtx, decl_depth: usize, include_detail: bool) -> Result<([u8; 32], bool), OptionBNoStdError> {
-        req_optb!(decl_depth <= MAX_NOSTD_EXPR_DEPTH, E_NOSTD_OPTB_PARSE_INVALID, "decl depth exceeded");
-        if ctx.visiting.contains(&name) { let mut cyc = blake3::Hasher::new(); cyc.update(b"noble-pcc-optb-cycle/v1\0"); self.names.hash_into(name, &mut cyc); return Ok((*cyc.finalize().as_bytes(), true)); }
-        if let Some(&cached) = ctx.decl_memo.get(&name) { ctx.authorized.insert(name); return Ok((cached, false)); }
-        let decl = self.get_decl_for_digest(name)?;
-        ctx.visiting.insert(name); ctx.authorized.insert(name);
-        let (mut hasher, mut deps) = (blake3::Hasher::new(), BTreeSet::new());
-        self.hash_decl_header_into(OPTB_BASE_DECL_DIGEST_DOMAIN, name, decl, &mut hasher, Some(&mut deps))?;
-        if include_detail { self.hash_decl_detail_into(&decl.detail, &mut hasher, Some(&mut deps))?; }
-        if let Some(siblings) = self.inductive_siblings.get(&name) {
-            for &sib in siblings {
-                ctx.authorized.insert(sib); if sib == name { continue; }
-                if let Some(ExportDecl { name: _, kind: sk, level_params: ref slps, type_expr: sty, value_expr: _, detail: ref sdet }) = self.decls.get(&sib) {
-                    for b in [b"ind-sib:".as_slice(), sk.as_str().as_bytes(), &[0u8]] { hasher.update(b); }
-                    self.names.hash_into(sib, &mut hasher); self.hash_name_list(slps, &mut hasher);
-                    hasher.update(&self.expr_merkle_digest(*sty)?); self.collect_expr_deps(*sty, &mut deps)?;
-                    if include_detail { self.hash_decl_detail_into(sdet, &mut hasher, Some(&mut deps))?; }
-                }
-            }
-            for &sib in siblings { deps.remove(&sib); }
-        }
-        if include_detail { deps.remove(&name); }
-        let mut ordered: Vec<u32> = deps.into_iter().collect(); ordered.sort_by(|&a, &b| self.names.cmp_names(a, b));
-        let mut hit_cycle = false; hasher.update(&(ordered.len() as u64).to_le_bytes());
-        for dep in ordered {
-            if self.decls.contains_key(&dep) { let (dd, dc) = self.compute_transitive_decl_digest_mode(dep, ctx, decl_depth.saturating_add(1), include_detail)?; hit_cycle |= dc; hasher.update(b"dep:"); self.names.hash_into(dep, &mut hasher); hasher.update(&dd); }
-            else { hasher.update(b"ext:"); self.names.hash_into(dep, &mut hasher); }
-        }
-        ctx.visiting.remove(&name); let digest = *hasher.finalize().as_bytes();
-        if !hit_cycle { ctx.decl_memo.insert(name, digest); } Ok((digest, hit_cycle))
-    }
-
-    fn resolve_lexical(&self, mut id: u64, mut env: Option<Rc<ByteEvalEnv>>) -> Result<ByteEvalTerm, OptionBNoStdError> {
-        for _ in 0..=MAX_NOSTD_EXPR_DEPTH {
-            id = strip_mdata_in_env(self, id);
-            let Some(rec) = self.exprs.get(&id) else { return Ok((id, env)); };
-            match &rec.expr {
-                ExportExpr::BVar(idx) => {
-                    let mut steps = usize::try_from(*idx).map_err(|_| OptionBNoStdError::new(E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "BVar overflow"))?;
-                    let mut cur = env.as_ref(); while steps > 0 { cur = cur.and_then(|n| n.parent.as_ref()); steps = steps.saturating_sub(1); }
-                    let node = cur.ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "unbound BVar"))?;
-                    id = node.val_id; env = node.val_env.clone();
-                }
-                ExportExpr::LetE { decl_name: _, ty: _, val, body, nondep: _ } => { env = Some(Rc::new(ByteEvalEnv { val_id: *val, val_env: env.clone(), parent: env })); id = *body; }
-                _ => return Ok((id, env)),
-            }
-        }
-        art_err("lexical depth exceeded")
-    }
-    fn collect_app_spine(&self, mut id: u64, mut env: Option<Rc<ByteEvalEnv>>) -> Result<(u64, Vec<ByteEvalTerm>), OptionBNoStdError> {
-        let mut args = Vec::with_capacity(8);
-        for _ in 0..=MAX_NOSTD_EXPR_DEPTH {
-            (id, env) = self.resolve_lexical(id, env)?;
-            if let Some(ExprRecord { expr: ExportExpr::App { fn_expr, arg_expr }, digest: _ }) = self.exprs.get(&id) { args.push((*arg_expr, env.clone())); id = *fn_expr; }
-            else { args.reverse(); return Ok((id, args)); }
-        }
-        art_err("App spine depth exceeded")
-    }
-    fn require_authorized_prelude(&self, nm: u32, auth: &BTreeSet<u32>, ctx: &str) -> Result<(), OptionBNoStdError> { req_optb!(auth.contains(&nm), E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("unpinned `{}` in {ctx}", self.names.display(nm))); Ok(()) }
-    fn const_name_at(&self, id: u64) -> Option<u32> { match self.exprs.get(&id) { Some(ExprRecord { expr: ExportExpr::Const { name, us: _ }, digest: _ }) => Some(*name), _ => None } }
-    fn expect_const_app(&self, term: &ByteEvalTerm, expected: &str, arity: usize, auth: &BTreeSet<u32>, role: &str) -> Result<Vec<ByteEvalTerm>, OptionBNoStdError> {
-        let (head, args) = self.collect_app_spine(term.0, term.1.clone())?;
-        let nm = self.const_name_at(head).ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, format!("expected `{expected}` in {role}")))?;
-        req_optb!(self.names.matches_dotted_str(nm, expected) && args.len() == arity, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, format!("expected `{expected}` (arity {arity})"));
-        self.require_authorized_prelude(nm, auth, role)?; Ok(args)
-    }
-    fn monomorphic_def_value(&self, nm: u32) -> Option<u64> { self.decls.get(&nm).filter(|d| d.kind == ExportDeclKind::Def && d.level_params.is_empty()).and_then(|d| d.value_expr) }
-    fn verify_elem_type_term(&self, term: &ByteEvalTerm, layout: ByteListLayout, auth: &BTreeSet<u32>) -> Result<(), OptionBNoStdError> {
-        match layout { ByteListLayout::FlatU8 => self.expect_const_app(term, "UInt8", 0, auth, "elem type").map(|_| ()), ByteListLayout::ChunkedListU8 => self.verify_list_type_term(term, ByteListLayout::FlatU8, auth) }
-    }
-    fn verify_list_type_term(&self, term: &ByteEvalTerm, layout: ByteListLayout, auth: &BTreeSet<u32>) -> Result<(), OptionBNoStdError> {
-        let args = self.expect_const_app(term, "List", 1, auth, "list type")?; self.verify_elem_type_term(&args[0], layout, auth)
-    }
-    fn decode_exact_nat_lit(&self, term: &ByteEvalTerm, auth: &BTreeSet<u32>) -> Result<String, OptionBNoStdError> {
-        let (nid, _) = self.resolve_lexical(term.0, term.1.clone())?;
-        match self.exprs.get(&nid) {
-            Some(ExprRecord { expr: ExportExpr::Lit(ExportLit::NatVal(s)), digest: _ }) => Ok(s.clone()),
-            Some(ExprRecord { expr: ExportExpr::Const { name, us: _ }, digest: _ }) if self.names.matches_dotted_str(*name, "Nat.zero") => { self.require_authorized_prelude(*name, auth, "Nat.zero")?; Ok("0".to_string()) }
-            _ => art_err("expected Nat literal"),
-        }
-    }
-    fn verify_bitvec_width_8(&self, term: &ByteEvalTerm, auth: &BTreeSet<u32>) -> Result<(), OptionBNoStdError> {
-        let (head, args) = self.collect_app_spine(term.0, term.1.clone())?;
-        if args.is_empty() { req_optb!(matches!(self.exprs.get(&head), Some(ExprRecord { expr: ExportExpr::Lit(ExportLit::NatVal(s)), digest: _ }) if s == "8"), E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "BitVec width != 8"); return Ok(()); }
-        let oa = self.expect_const_app(term, "OfNat.ofNat", 3, auth, "BitVec width")?;
-        let _ = self.expect_const_app(&oa[0], "Nat", 0, auth, "Nat")?; let ia = self.expect_const_app(&oa[2], "instOfNatNat", 1, auth, "instOfNatNat")?;
-        req_optb!(self.decode_exact_nat_lit(&oa[1], auth)? == "8" && self.decode_exact_nat_lit(&ia[0], auth)? == "8", E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "BitVec width != 8"); Ok(())
-    }
-    fn decode_u8_expr(&self, expr_id: u64, init_env: Option<Rc<ByteEvalEnv>>, auth: &BTreeSet<u32>) -> Result<u8, OptionBNoStdError> {
-        let mut cur = (expr_id, init_env);
-        for _ in 0..16 {
-            cur = self.resolve_lexical(cur.0, cur.1)?;
-            if let Some(ExprRecord { expr: ExportExpr::Lit(ExportLit::NatVal(s)), digest: _ }) = self.exprs.get(&cur.0) { return s.parse::<u8>().map_err(|_| OptionBNoStdError::new(E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "byte literal out of u8 range")); }
-            let (head, args) = self.collect_app_spine(cur.0, cur.1)?;
-            let Some(nm) = self.const_name_at(head) else { break };
-            if self.names.matches_dotted_str(nm, "OfNat.ofNat") && args.len() == 3 {
-                self.require_authorized_prelude(nm, auth, "OfNat.ofNat")?;
-                let (th, targs) = self.collect_app_spine(args[0].0, args[0].1.clone())?;
-                let ty_nm = targs.is_empty().then(|| self.const_name_at(th)).flatten().ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "bad OfNat target"))?;
-                let exp_inst = if self.names.matches_dotted_str(ty_nm, "UInt8") { "UInt8.instOfNat" } else if self.names.matches_dotted_str(ty_nm, "Nat") { "instOfNatNat" } else { return art_err("unsupported OfNat target"); };
-                self.require_authorized_prelude(ty_nm, auth, "OfNat target")?;
-                let lit_str = self.decode_exact_nat_lit(&args[1], auth)?;
-                let ia = self.expect_const_app(&args[2], exp_inst, 1, auth, "OfNat instance")?;
-                req_optb!(self.decode_exact_nat_lit(&ia[0], auth)? == lit_str, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "OfNat literal mismatch");
-                cur = args[1].clone(); continue;
-            }
-            if args.len() == 1 && ["UInt8.ofNat", "UInt8.mk", "UInt8.ofBitVec"].iter().any(|&c| self.names.matches_dotted_str(nm, c)) { self.require_authorized_prelude(nm, auth, "UInt8 ctor")?; cur = args[0].clone(); continue; }
-            if self.names.matches_dotted_str(nm, "BitVec.ofNat") && args.len() == 2 { self.require_authorized_prelude(nm, auth, "BitVec.ofNat")?; self.verify_bitvec_width_8(&args[0], auth)?; cur = args[1].clone(); continue; }
-            if self.names.matches_dotted_str(nm, "Nat.zero") && args.is_empty() { self.require_authorized_prelude(nm, auth, "Nat.zero")?; return Ok(0); }
-            if args.is_empty() { if let Some(v) = self.monomorphic_def_value(nm) { cur = (v, None); continue; } }
-            break;
-        }
-        art_err("unable to decode UInt8 literal")
-    }
-    fn check_list_head(&self, nm: u32, elem: &ByteEvalTerm, layout: ByteListLayout, auth: &BTreeSet<u32>, lbl: &str) -> Result<(), OptionBNoStdError> {
-        self.require_authorized_prelude(nm, auth, lbl)?; self.verify_elem_type_term(elem, layout, auth)
-    }
-    fn decode_bytes_expr(&self, root_id: u64, layout: ByteListLayout, auth: &BTreeSet<u32>) -> Result<Vec<u8>, OptionBNoStdError> {
-        let (mut out, mut stack, mut steps) = (Vec::new(), vec![(root_id, None, layout)], 0usize);
-        while let Some((raw_id, raw_env, cur_layout)) = stack.pop() {
-            steps = steps.saturating_add(1); req_optb!(steps <= 4_000_000, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "byte list step limit");
-            let (head, args) = self.collect_app_spine(raw_id, raw_env)?;
-            let nm = self.const_name_at(head).ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "non-const head in byte list"))?;
-            let disp = self.names.display(nm);
-            match (disp.as_str(), args.len(), cur_layout) {
-                ("List.nil", 1, _) => self.check_list_head(nm, &args[0], cur_layout, auth, "List.nil")?,
-                ("List.cons", 3, _) => {
-                    self.check_list_head(nm, &args[0], cur_layout, auth, "List.cons")?;
-                    stack.push((args[2].0, args[2].1.clone(), cur_layout));
-                    match cur_layout {
-                        ByteListLayout::ChunkedListU8 => stack.push((args[1].0, args[1].1.clone(), ByteListLayout::FlatU8)),
-                        ByteListLayout::FlatU8 => { req_optb!(out.len() < MAX_NOSTD_DECODED_ARTIFACT_BYTES, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, "1 MiB cap"); out.push(self.decode_u8_expr(args[1].0, args[1].1.clone(), auth)?); }
-                    }
-                }
-                ("List.flatten", 2, ByteListLayout::FlatU8) => { self.check_list_head(nm, &args[0], ByteListLayout::FlatU8, auth, "List.flatten")?; stack.push((args[1].0, args[1].1.clone(), ByteListLayout::ChunkedListU8)); }
-                ("List.append", 3, _) => { self.check_list_head(nm, &args[0], cur_layout, auth, "List.append")?; stack.push((args[2].0, args[2].1.clone(), cur_layout)); stack.push((args[1].0, args[1].1.clone(), cur_layout)); }
-                ("HAppend.hAppend", 6, _) => {
-                    self.require_authorized_prelude(nm, auth, "HAppend.hAppend")?;
-                    for a in &args[0..3] { self.verify_list_type_term(a, cur_layout, auth)?; }
-                    let ia = self.expect_const_app(&args[3], "instHAppendOfAppend", 2, auth, "instHAppendOfAppend")?;
-                    self.verify_list_type_term(&ia[0], cur_layout, auth)?;
-                    let la = self.expect_const_app(&ia[1], "List.instAppend", 1, auth, "List.instAppend")?;
-                    self.verify_elem_type_term(&la[0], cur_layout, auth)?;
-                    stack.push((args[5].0, args[5].1.clone(), cur_layout)); stack.push((args[4].0, args[4].1.clone(), cur_layout));
-                }
-                (_, 0, _) => match self.monomorphic_def_value(nm) { Some(v) => stack.push((v, None, cur_layout)), None => return art_err(format!("unsupported ctor `{disp}`")) },
-                _ => return art_err(format!("unsupported ctor `{disp}`")),
-            }
-        }
-        Ok(out)
-    }
-    fn collect_nonbase_const_refs(&self, root_expr_id: u64, auth: &BTreeSet<u32>) -> Result<BTreeSet<u32>, OptionBNoStdError> {
-        let mut deps = BTreeSet::new(); self.collect_expr_deps(root_expr_id, &mut deps)?; Ok(deps.into_iter().filter(|d| !auth.contains(d)).collect())
+        compute_transitive_decl_digest_in_env(self, decl_id, &mut ExportDeclDigestCtx::new(), &mut BTreeMap::new(), &mut BTreeMap::new(), 0, false).is_ok_and(|(a, _)| a == em) && self.compute_nested_detail_digest(decl_id).is_ok_and(|a| a == ed)
     }
 }
 
-// ---- 4. Consumer-Owned #![no_std] Option B Binding & C1 Audit ----
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OptionBNoStdLevelAst { Zero, Succ(Box<OptionBNoStdLevelAst>), Max(Box<OptionBNoStdLevelAst>, Box<OptionBNoStdLevelAst>), IMax(Box<OptionBNoStdLevelAst>, Box<OptionBNoStdLevelAst>), Param(String) }
+#[derive(Clone, Debug, PartialEq, Eq)] pub enum OptionBNoStdLevelAst { Zero, Succ(Box<OptionBNoStdLevelAst>), Max(Box<OptionBNoStdLevelAst>, Box<OptionBNoStdLevelAst>), IMax(Box<OptionBNoStdLevelAst>, Box<OptionBNoStdLevelAst>), Param(String) }
 impl OptionBNoStdLevelAst { pub fn from_nat(n: u64) -> Self { (0..n).fold(Self::Zero, |c, _| Self::Succ(Box::new(c))) } }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OptionBNoStdExprAst {
-    BVar(u64), Sort(u64), Const(String), ConstLevels(String, Vec<OptionBNoStdLevelAst>), App(Box<OptionBNoStdExprAst>, Box<OptionBNoStdExprAst>),
-    Lam { ty: Box<OptionBNoStdExprAst>, body: Box<OptionBNoStdExprAst> }, ForallE { ty: Box<OptionBNoStdExprAst>, body: Box<OptionBNoStdExprAst> },
-    LetE { ty: Box<OptionBNoStdExprAst>, val: Box<OptionBNoStdExprAst>, body: Box<OptionBNoStdExprAst> }, Proj { type_name: String, idx: u64, struct_expr: Box<OptionBNoStdExprAst> }, NatVal(String), StrVal(String),
-}
-impl OptionBNoStdExprAst {
-    pub fn const_levels(name: impl Into<String>, levels: Vec<OptionBNoStdLevelAst>) -> Self { Self::ConstLevels(name.into(), levels) }
-    pub fn app(func: Self, arg: Self) -> Self { Self::App(Box::new(func), Box::new(arg)) }
-    pub fn app_chain(head: Self, args: Vec<Self>) -> Self { args.into_iter().fold(head, Self::app) }
-}
+#[derive(Clone, Debug, PartialEq, Eq)] pub enum OptionBNoStdExprAst { BVar(u64), Sort(u64), Const(String), ConstLevels(String, Vec<OptionBNoStdLevelAst>), App(Box<OptionBNoStdExprAst>, Box<OptionBNoStdExprAst>), Lam { ty: Box<OptionBNoStdExprAst>, body: Box<OptionBNoStdExprAst> }, ForallE { ty: Box<OptionBNoStdExprAst>, body: Box<OptionBNoStdExprAst> }, LetE { ty: Box<OptionBNoStdExprAst>, val: Box<OptionBNoStdExprAst>, body: Box<OptionBNoStdExprAst> }, Proj { type_name: String, idx: u64, struct_expr: Box<OptionBNoStdExprAst> }, NatVal(String), StrVal(String) }
+impl OptionBNoStdExprAst { pub fn const_levels(name: impl Into<String>, levels: Vec<OptionBNoStdLevelAst>) -> Self { Self::ConstLevels(name.into(), levels) } pub fn app(func: Self, arg: Self) -> Self { Self::App(Box::new(func), Box::new(arg)) } pub fn app_chain(head: Self, args: Vec<Self>) -> Self { args.into_iter().fold(head, Self::app) } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum ByteListLayout { FlatU8, ChunkedListU8 }
 #[derive(Clone, Debug, PartialEq, Eq)] pub enum OptionBNoStdExpectedDefValue { ExactDefValueAst(OptionBNoStdExprAst), ByteListMatchingBlake3 { layout: ByteListLayout, expected_blake3: [u8; 32], expected_len: usize } }
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct OptionBNoStdExpectedDef { pub name: String, pub expected: OptionBNoStdExpectedDefValue }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NoStdOptionBBinding {
-    pub theorem_name: String, pub expected_statement: OptionBNoStdExprAst, pub expected_defs: Vec<OptionBNoStdExpectedDef>,
-    pub pinned_base_decls: BTreeMap<String, [u8; 32]>, pub protected_namespaces: Vec<String>, pub max_export_bytes: usize,
-}
-/// Sealed `#![no_std]` Option B C1 audit report minted ONLY by [`audit_option_b_export_nostd`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OptionBNoStdAuditReport {
-    export_blake3: [u8; 32], format_version: String, theorem_name: String, theorem_type_blake3: [u8; 32],
-    decl_count: usize, top_level_decl_count: usize, axioms: Vec<String>, verified_base_decls: usize, value_bound_defs: usize,
-}
-impl_getters!(OptionBNoStdAuditReport {
-    copy export_blake3: [u8; 32], ref format_version: str, ref theorem_name: str, copy theorem_type_blake3: [u8; 32],
-    copy decl_count: usize, copy top_level_decl_count: usize, ref axioms: [String], copy verified_base_decls: usize, copy value_bound_defs: usize,
-});
+#[derive(Clone, Debug, PartialEq, Eq)] pub struct NoStdOptionBBinding { pub theorem_name: String, pub expected_statement: OptionBNoStdExprAst, pub expected_defs: Vec<OptionBNoStdExpectedDef>, pub pinned_base_decls: BTreeMap<String, [u8; 32]>, pub protected_namespaces: Vec<String>, pub max_export_bytes: usize }
+#[derive(Clone, Debug, PartialEq, Eq)] pub struct OptionBNoStdAuditReport { export_blake3: [u8; 32], format_version: String, theorem_name: String, theorem_type_blake3: [u8; 32], decl_count: usize, top_level_decl_count: usize, axioms: Vec<String>, verified_base_decls: usize, value_bound_defs: usize }
+impl_getters!(OptionBNoStdAuditReport { copy export_blake3: [u8; 32], ref format_version: str, ref theorem_name: str, copy theorem_type_blake3: [u8; 32], copy decl_count: usize, copy top_level_decl_count: usize, ref axioms: [String], copy verified_base_decls: usize, copy value_bound_defs: usize });
 
 mod axiom_witness {
-    use alloc::string::String;
-    use super::{check_axiom_name_and_type_pin_sound, ExportDagParseCoreError};
+    use alloc::string::String; use super::{check_axiom_name_and_type_pin_sound, ExportDagParseCoreError};
     #[derive(Clone, Debug, PartialEq, Eq)] pub struct VerifiedPinnedAxiom { name: String, digest: [u8; 32] }
-    impl VerifiedPinnedAxiom {
-        pub fn verify(name: String, digest: [u8; 32], is_permitted_name: bool, type_digest_matches_pinned_spec: bool) -> Result<Self, ExportDagParseCoreError> {
-            check_axiom_name_and_type_pin_sound(is_permitted_name, type_digest_matches_pinned_spec)?; Ok(Self { name, digest })
-        }
-        pub fn name(&self) -> &str { &self.name }
-        pub const fn digest(&self) -> &[u8; 32] { &self.digest }
-    }
+    impl VerifiedPinnedAxiom { pub fn verify(name: String, digest: [u8; 32], ok_name: bool, ok_pin: bool) -> Result<Self, ExportDagParseCoreError> { check_axiom_name_and_type_pin_sound(ok_name, ok_pin)?; Ok(Self { name, digest }) } pub fn name(&self) -> &str { &self.name } pub const fn digest(&self) -> &[u8; 32] { &self.digest } }
 }
 pub use axiom_witness::VerifiedPinnedAxiom;
-
+fn verify_axiom_witness(name: String, actual: [u8; 32], ok_name: bool, ok_pin: bool) -> Result<VerifiedPinnedAxiom, OptionBNoStdError> {
+    VerifiedPinnedAxiom::verify(name.clone(), actual, ok_name, ok_pin).map_err(|e| if matches!(e, ExportDagParseCoreError::InvalidRecordEnvelope) { OptionBNoStdError::new(E_NOSTD_OPTB_FORBIDDEN_AXIOM, format!("forbidden axiom `{name}`")) } else { OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("forged axiom `{name}` Merkle digest `{}`", encode_hex(&actual))) })
+}
 #[derive(Clone, Debug)] pub struct AxiomPinnedExportDag { dag: ExportDag, verified_axioms: Vec<String>, verified_witnesses: Vec<VerifiedPinnedAxiom> }
 impl AxiomPinnedExportDag {
     pub fn parse_and_pin_axioms(raw_ndjson: &[u8], max_bytes: usize) -> Result<Self, OptionBNoStdError> {
-        let (dag, mut ctx, mut mask, mut witnesses) = (ExportDag::parse_ndjson(raw_ndjson, max_bytes)?, DeclDigestCtx::new(), 0u8, Vec::new());
+        let (dag, mut ctx, mut mask, mut witnesses) = (ExportDag::parse_ndjson(raw_ndjson, max_bytes)?, ExportDeclDigestCtx::new(), 0u8, Vec::new());
         for &ax in &dag.axioms {
             let ax_name = dag.names.display(ax);
-            let pinned_opt = NOSTD_PINNED_PERMITTED_AXIOM_PINS.iter().find(|&&(a, _)| dag.names.matches_dotted_str(ax, a));
-            let (actual, bit_opt) = match pinned_opt {
-                Some(&(_, hex)) => { let pin = decode_hex32_strict(hex)?; let (a, _) = dag.compute_transitive_decl_digest_mode(ax, &mut ctx, 0, false)?; (a, check_export_dag_axiom_whitelist_complete(ax_name.as_bytes(), &a, &pin).ok()) }
-                None => ([0u8; 32], None),
-            };
-            let w = VerifiedPinnedAxiom::verify(ax_name, actual, pinned_opt.is_some(), bit_opt.is_some()).map_err(|err| match err {
-                ExportDagParseCoreError::InvalidRecordEnvelope => OptionBNoStdError::new(E_NOSTD_OPTB_FORBIDDEN_AXIOM, format!("forbidden axiom `{}`", dag.names.display(ax))),
-                _ => OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("forged axiom `{}` digest `{}`", dag.names.display(ax), encode_hex(&actual))),
-            })?;
+            let pin = NOSTD_PINNED_PERMITTED_AXIOM_PINS.iter().find(|&&(a, _)| dag.names.matches_dotted_str(ax, a));
+            let (actual, bit_opt) = match pin { Some(&(_, hex)) => { let p = decode_hex32_strict(hex)?; let (a, _) = compute_transitive_decl_digest_in_env(&dag, ax, &mut ctx, &mut BTreeMap::new(), &mut BTreeMap::new(), 0, false)?; (a, check_export_dag_axiom_whitelist_complete(ax_name.as_bytes(), &a, &p).ok()) } None => ([0u8; 32], None) };
+            let w = verify_axiom_witness(ax_name, actual, pin.is_some(), bit_opt.is_some())?;
             if let Some(bit) = bit_opt { mask |= bit; } witnesses.push(w);
         }
         let verified_axioms = NOSTD_PERMITTED_AXIOMS.iter().enumerate().filter(|&(i, _)| (mask & (1u8 << i)) != 0).map(|(_, a)| (*a).to_string()).collect();
         Ok(Self { dag, verified_axioms, verified_witnesses: witnesses })
     }
-    pub fn dag(&self) -> &ExportDag { &self.dag }
-    pub fn into_dag(self) -> ExportDag { self.dag }
-    pub fn verified_axioms(&self) -> &[String] { &self.verified_axioms }
-    pub fn verified_axiom_witnesses(&self) -> &[VerifiedPinnedAxiom] { &self.verified_witnesses }
+    pub fn dag(&self) -> &ExportDag { &self.dag } pub fn into_dag(self) -> ExportDag { self.dag }
+    pub fn verified_axioms(&self) -> &[String] { &self.verified_axioms } pub fn verified_axiom_witnesses(&self) -> &[VerifiedPinnedAxiom] { &self.verified_witnesses }
 }
 
-pub(crate) trait AstEnvView {
-    fn get_level_view(&self, id: u64) -> Option<ExportLevel>;
-    fn get_expr_view(&self, id: u64) -> Option<&ExportExpr>;
-    fn name_matches_dotted(&self, name: u32, expected: &str) -> bool;
-    fn lookup_dotted_view(&self, dotted: &str) -> Option<u32>;
-    fn level_matches_nat_view(&self, mut id: u64, mut rem: u64) -> bool {
-        if rem > MAX_NOSTD_EXPR_DEPTH as u64 { return false; }
-        while rem > 0 { let Some(ExportLevel::Succ(inner)) = self.get_level_view(id) else { return false }; rem = rem.saturating_sub(1); id = inner; }
-        self.get_level_view(id) == Some(ExportLevel::Zero)
-    }
-}
-impl AstEnvView for ExportDag {
-    fn get_level_view(&self, id: u64) -> Option<ExportLevel> { self.get_level(id) }
-    fn get_expr_view(&self, id: u64) -> Option<&ExportExpr> { self.get_expr(id) }
-    fn name_matches_dotted(&self, name: u32, expected: &str) -> bool { self.names.matches_dotted_str(name, expected) }
-    fn lookup_dotted_view(&self, dotted: &str) -> Option<u32> { self.names.lookup_dotted(dotted) }
-    fn level_matches_nat_view(&self, id: u64, expected: u64) -> bool { self.level_nat_val(id) == Some(expected) }
-}
-pub(crate) fn strip_mdata_in_env<E: AstEnvView + ?Sized>(env: &E, mut id: u64) -> u64 {
-    for _ in 0..64 { let Some(ExportExpr::MData { inner }) = env.get_expr_view(id) else { break }; id = *inner; } id
-}
+pub(crate) fn strip_mdata_in_env<E: AstEnvView + ?Sized>(env: &E, mut id: u64) -> u64 { for _ in 0..64 { let Some(ExportExpr::MData { inner }) = env.get_expr_view(id) else { break }; id = *inner; } id }
 pub(crate) fn collect_expr_deps_in_env<E: AstEnvView + ?Sized>(env: &E, root_id: u64, include_lit_types: bool, deps: &mut BTreeSet<u32>) -> Result<(), OptionBNoStdError> {
     let (mut stack, mut visited) = (vec![root_id], BTreeSet::new());
     while let Some(raw_id) = stack.pop() {
         let id = strip_mdata_in_env(env, raw_id); if !visited.insert(id) { continue; }
         let expr = env.get_expr_view(id).ok_or_else(|| perr(format!("dangling expr 0x{id:x}")))?;
         match expr {
-            ExportExpr::Const { name, us: _ } => { deps.insert(*name); }
-            ExportExpr::Proj { type_name, idx: _, struct_expr: _ } => { deps.insert(*type_name); }
+            ExportExpr::Const { name: n, us: _ } | ExportExpr::Proj { type_name: n, idx: _, struct_expr: _ } => { deps.insert(*n); }
             ExportExpr::Lit(lit) if include_lit_types => { if let Some(nm) = env.lookup_dotted_view(match lit { ExportLit::NatVal(_) => "Nat", ExportLit::StrVal(_) => "String" }) { deps.insert(nm); } }
-            ExportExpr::BVar(_) | ExportExpr::Sort(_) | ExportExpr::Lit(_) | ExportExpr::App { fn_expr: _, arg_expr: _ } | ExportExpr::Lam { binder_name: _, binder_info: _, ty: _, body: _ } | ExportExpr::ForallE { binder_name: _, binder_info: _, ty: _, body: _ } | ExportExpr::LetE { decl_name: _, ty: _, val: _, body: _, nondep: _ } | ExportExpr::MData { inner: _ } => {}
+            _ => {}
         }
         push_export_expr_children(expr, &mut stack);
-    }
-    Ok(())
+    } Ok(())
 }
 fn level_matches_ast_in_env<E: AstEnvView + ?Sized>(env: &E, id: u64, expected: &OptionBNoStdLevelAst, depth: usize) -> bool {
-    if depth > MAX_NOSTD_EXPR_DEPTH { return false; }
-    let nd = depth.saturating_add(1);
+    if depth > MAX_NOSTD_EXPR_DEPTH { return false; } let nd = depth + 1;
     match (env.get_level_view(id), expected) {
-        (Some(ExportLevel::Zero), OptionBNoStdLevelAst::Zero) => true,
-        (Some(ExportLevel::Succ(a)), OptionBNoStdLevelAst::Succ(e)) => level_matches_ast_in_env(env, a, e, nd),
+        (Some(ExportLevel::Zero), OptionBNoStdLevelAst::Zero) => true, (Some(ExportLevel::Succ(a)), OptionBNoStdLevelAst::Succ(e)) => level_matches_ast_in_env(env, a, e, nd),
         (Some(ExportLevel::Max(a1, a2)), OptionBNoStdLevelAst::Max(e1, e2)) | (Some(ExportLevel::IMax(a1, a2)), OptionBNoStdLevelAst::IMax(e1, e2)) => level_matches_ast_in_env(env, a1, e1, nd) && level_matches_ast_in_env(env, a2, e2, nd),
-        (Some(ExportLevel::Param(nm)), OptionBNoStdLevelAst::Param(exp)) => env.name_matches_dotted(nm, exp),
-        _ => false,
+        (Some(ExportLevel::Param(nm)), OptionBNoStdLevelAst::Param(exp)) => env.name_matches_dotted(nm, exp), _ => false,
     }
 }
 pub(crate) fn verify_exact_ast_in_env<E: AstEnvView + ?Sized>(env: &E, expr_id: u64, expected: &OptionBNoStdExprAst, err_code: &'static str, depth: usize) -> Result<(), OptionBNoStdError> {
     req_optb!(depth <= MAX_NOSTD_EXPR_DEPTH, err_code, "AST depth exceeded");
     let expr_id = strip_mdata_in_env(env, expr_id);
     let actual = env.get_expr_view(expr_id).ok_or_else(|| OptionBNoStdError::new(err_code, format!("dangling expr 0x{expr_id:x}")))?;
-    let (nd, mut kids) = (depth.saturating_add(1), [None::<(u64, &OptionBNoStdExprAst)>; 3]);
+    let (nd, mut kids) = (depth + 1, [None::<(u64, &OptionBNoStdExprAst)>; 3]);
     match (actual, expected) {
         (ExportExpr::BVar(a), OptionBNoStdExprAst::BVar(e)) if a == e => {}
         (ExportExpr::Sort(lid), OptionBNoStdExprAst::Sort(el)) if env.level_matches_nat_view(*lid, *el) => {}
-        (ExportExpr::Const { name, us: _ }, OptionBNoStdExprAst::Const(en)) => req_optb!(env.name_matches_dotted(*name, en), err_code, "constant mismatch"),
-        (ExportExpr::Const { name, us }, OptionBNoStdExprAst::ConstLevels(en, eus)) => req_optb!(env.name_matches_dotted(*name, en) && us.len() == eus.len() && us.iter().zip(eus.iter()).all(|(&al, el)| level_matches_ast_in_env(env, al, el, 0)), err_code, "const/universe mismatch"),
-        (ExportExpr::App { fn_expr: a1, arg_expr: a2 }, OptionBNoStdExprAst::App(e1, e2))
-        | (ExportExpr::Lam { binder_name: _, binder_info: _, ty: a1, body: a2 }, OptionBNoStdExprAst::Lam { ty: e1, body: e2 })
-        | (ExportExpr::ForallE { binder_name: _, binder_info: _, ty: a1, body: a2 }, OptionBNoStdExprAst::ForallE { ty: e1, body: e2 }) => { kids[0] = Some((*a1, e1)); kids[1] = Some((*a2, e2)); }
+        (ExportExpr::Const { name, us: _ }, OptionBNoStdExprAst::Const(en)) => req_optb!(env.name_matches_dotted(*name, en), err_code, "const mismatch"),
+        (ExportExpr::Const { name, us }, OptionBNoStdExprAst::ConstLevels(en, eus)) => req_optb!(env.name_matches_dotted(*name, en) && us.len() == eus.len() && us.iter().zip(eus).all(|(&al, el)| level_matches_ast_in_env(env, al, el, 0)), err_code, "const/level mismatch"),
+        (ExportExpr::App { fn_expr: a1, arg_expr: a2 }, OptionBNoStdExprAst::App(e1, e2)) | (ExportExpr::Lam { binder_name: _, binder_info: _, ty: a1, body: a2 }, OptionBNoStdExprAst::Lam { ty: e1, body: e2 }) | (ExportExpr::ForallE { binder_name: _, binder_info: _, ty: a1, body: a2 }, OptionBNoStdExprAst::ForallE { ty: e1, body: e2 }) => { kids[0] = Some((*a1, e1)); kids[1] = Some((*a2, e2)); }
         (ExportExpr::LetE { decl_name: _, ty, val, body, nondep: _ }, OptionBNoStdExprAst::LetE { ty: et, val: ev, body: eb }) => { kids = [Some((*ty, et)), Some((*val, ev)), Some((*body, eb))]; }
         (ExportExpr::Proj { type_name, idx, struct_expr }, OptionBNoStdExprAst::Proj { type_name: etn, idx: eidx, struct_expr: es }) => { req_optb!(env.name_matches_dotted(*type_name, etn) && idx == eidx, err_code, "proj mismatch"); kids[0] = Some((*struct_expr, es)); }
         (ExportExpr::Lit(ExportLit::NatVal(a)), OptionBNoStdExprAst::NatVal(e)) if a == e => {}
         (ExportExpr::Lit(ExportLit::StrVal(a)), OptionBNoStdExprAst::StrVal(e)) if a == e => {}
-        _ => return fail(err_code, format!("structural AST mismatch at depth {depth}")),
+        _ => return fail(err_code, format!("AST mismatch at depth {depth}")),
     }
     for (cid, cexp) in kids.into_iter().flatten() { verify_exact_ast_in_env(env, cid, cexp, err_code, nd)?; } Ok(())
 }
@@ -979,38 +636,17 @@ fn check_decl_structural_integrity(dag: &ExportDag, decl: &ExportDecl) -> Result
     let ExportDecl { name: dn, kind: _, ref level_params, type_expr: _, value_expr, ref detail } = *decl;
     let lp_count = check_export_dag_level_param_count_and_unique(level_params, MAX_NOSTD_EXPR_DEPTH).map_err(|_| perr("bad levelParams"))?;
     match detail {
-        ExportDeclDetail::Quot { quot_kind } => check_quot_decl_header_and_arity(quot_kind.tag(), dag.names.matches_dotted_str(dn, quot_kind.expected_name()), lp_count, value_expr.is_some()).map_err(|_| perr("forged quot")),
+        ExportDeclDetail::Quot { quot_kind } => check_quot_decl_header_and_arity(quot_kind.tag(), dag.names.matches_dotted_str(dn, quot_kind.expected_name()), lp_count, value_expr.is_some()).map_err(|_| perr("forged base carrier `Quot`")),
         ExportDeclDetail::Ind { num_params, num_indices: _, all, ctors, is_rec: _, is_reflexive: _, num_nested } => {
             req_optb!(value_expr.is_none() && (*num_nested == 0 || dag.is_pinned_lean435_nested_decl(dn)) && !all.is_empty() && all.contains(&dn), E_NOSTD_OPTB_PARSE_INVALID, "invalid Ind");
-            for &sib in all {
-                let Some(sd) = dag.decls.get(&sib) else { return Err(perr("missing mutual Ind")); };
-                let ExportDeclDetail::Ind { num_params: snp, num_indices: _, all: ref sall, ctors: _, is_rec: _, is_reflexive: _, num_nested: sn } = sd.detail else { return Err(perr("sibling not Ind")); };
-                req_optb!(sd.level_params == *level_params && snp == *num_params && sall == all && sn == *num_nested && (sn == 0 || dag.is_pinned_lean435_nested_decl(sib)), E_NOSTD_OPTB_PARSE_INVALID, "Ind sibling mismatch");
-            }
-            for (ci, &cn) in ctors.iter().enumerate() {
-                let Some(cd) = dag.decls.get(&cn) else { return Err(perr("missing ctor")); };
-                let ExportDeclDetail::Ctor { induct, cidx, num_params: cnp, num_fields: _ } = cd.detail else { return Err(perr("not Ctor")); };
-                req_optb!(induct == dn && cidx == ci as u64 && cnp == *num_params && cd.level_params == *level_params, E_NOSTD_OPTB_PARSE_INVALID, "Ind ctor mismatch");
-            }
-            Ok(())
+            for &sib in all { req_optb!(matches!(dag.decls.get(&sib), Some(sd) if sd.level_params == *level_params && matches!(&sd.detail, ExportDeclDetail::Ind { num_params: snp, num_indices: _, all: sall, ctors: _, is_rec: _, is_reflexive: _, num_nested: sn } if snp == num_params && sall == all && sn == num_nested && (*sn == 0 || dag.is_pinned_lean435_nested_decl(sib)))), E_NOSTD_OPTB_PARSE_INVALID, "Ind sibling mismatch"); }
+            for (ci, &cn) in ctors.iter().enumerate() { req_optb!(matches!(dag.decls.get(&cn), Some(cd) if cd.level_params == *level_params && matches!(cd.detail, ExportDeclDetail::Ctor { induct, cidx, num_params: cnp, num_fields: _ } if induct == dn && cidx == ci as u64 && cnp == *num_params)), E_NOSTD_OPTB_PARSE_INVALID, "Ind ctor mismatch"); } Ok(())
         }
-        ExportDeclDetail::Ctor { induct, cidx, num_params, num_fields: _ } => {
-            let Some(id) = dag.decls.get(induct) else { return Err(perr("ctor unknown Ind")); };
-            let ExportDeclDetail::Ind { num_params: inp, num_indices: _, all: _, ctors: ref ictors, is_rec: _, is_reflexive: _, num_nested: _ } = id.detail else { return Err(perr("ctor target not Ind")); };
-            req_optb!(value_expr.is_none() && usize::try_from(*cidx).ok().and_then(|i| ictors.get(i)) == Some(&dn) && *num_params == inp && *level_params == id.level_params, E_NOSTD_OPTB_PARSE_INVALID, "forged Ctor");
-            Ok(())
-        }
+        ExportDeclDetail::Ctor { induct, cidx, num_params, num_fields: _ } => { req_optb!(value_expr.is_none() && matches!(dag.decls.get(induct), Some(id) if *level_params == id.level_params && matches!(&id.detail, ExportDeclDetail::Ind { num_params: inp, num_indices: _, all: _, ctors: ic, is_rec: _, is_reflexive: _, num_nested: _ } if *num_params == *inp && usize::try_from(*cidx).ok().and_then(|i| ic.get(i)) == Some(&dn))), E_NOSTD_OPTB_PARSE_INVALID, "forged Ctor"); Ok(()) }
         ExportDeclDetail::Rec { all, num_params, num_indices: _, num_motives: _, num_minors: _, rules, k: _ } => {
             let Some(&first_id) = all.first() else { return Err(perr("rec empty all")); };
-            let Some(fi) = dag.decls.get(&first_id) else { return Err(perr("rec missing Ind")); };
-            let ExportDeclDetail::Ind { num_params: inp, num_indices: _, all: ref iall, ctors: _, is_rec: _, is_reflexive: _, num_nested: inest } = fi.detail else { return Err(perr("rec target not Ind")); };
-            req_optb!(value_expr.is_none() && *num_params == inp && iall == all && (inest == 0 || (dag.is_pinned_lean435_nested_decl(dn) && dag.is_pinned_lean435_nested_decl(first_id))), E_NOSTD_OPTB_PARSE_INVALID, "rec metadata mismatch");
-            for &ExportRecRule { ctor, nfields, rhs: _ } in rules {
-                let Some(cd) = dag.decls.get(&ctor) else { return Err(perr("rec missing ctor")); };
-                let ExportDeclDetail::Ctor { induct: _, cidx: _, num_params: _, num_fields: cnf } = cd.detail else { return Err(perr("rec rule not Ctor")); };
-                req_optb!(nfields == cnf, E_NOSTD_OPTB_PARSE_INVALID, "rec rule nfields mismatch");
-            }
-            Ok(())
+            req_optb!(value_expr.is_none() && matches!(dag.decls.get(&first_id), Some(fi) if matches!(&fi.detail, ExportDeclDetail::Ind { num_params: inp, num_indices: _, all: iall, ctors: _, is_rec: _, is_reflexive: _, num_nested: inest } if num_params == inp && iall == all && (*inest == 0 || (dag.is_pinned_lean435_nested_decl(dn) && dag.is_pinned_lean435_nested_decl(first_id))))), E_NOSTD_OPTB_PARSE_INVALID, "rec metadata mismatch");
+            for &ExportRecRule { ctor, nfields, rhs: _ } in rules { req_optb!(matches!(dag.decls.get(&ctor), Some(cd) if matches!(cd.detail, ExportDeclDetail::Ctor { induct: _, cidx: _, num_params: _, num_fields: cnf } if nfields == cnf)), E_NOSTD_OPTB_PARSE_INVALID, "rec rule mismatch"); } Ok(())
         }
         ExportDeclDetail::Axiom | ExportDeclDetail::Def { hints: _ } | ExportDeclDetail::Thm | ExportDeclDetail::Opaque => Ok(()),
     }
@@ -1021,61 +657,37 @@ pub fn audit_option_b_export_nostd(raw_ndjson: &[u8], binding: &NoStdOptionBBind
     let pinned_dag = AxiomPinnedExportDag::parse_and_pin_axioms(raw_ndjson, max_export_bytes)?;
     let (ordered_axioms, dag) = (pinned_dag.verified_axioms().to_vec(), pinned_dag.into_dag());
     let format_version = dag.format_version().ok_or_else(|| perr("missing meta.format.version"))?.to_string();
-    let mut ctx = DeclDigestCtx::new();
+    let (mut ctx, mut lm, mut em, mut verified_base_decls) = (ExportDeclDigestCtx::new(), BTreeMap::new(), BTreeMap::new(), 0usize);
     for &ax in &dag.axioms {
         let ax_name = dag.names.display(ax);
         if let Some(exp) = pinned_base_decls.get(&ax_name) {
-            let (actual, _) = dag.compute_transitive_decl_digest_mode(ax, &mut ctx, 0, false)?;
-            let ok = check_export_dag_axiom_whitelist_complete(ax_name.as_bytes(), &actual, exp).is_ok();
-            let _ = VerifiedPinnedAxiom::verify(ax_name.clone(), actual, NOSTD_PERMITTED_AXIOMS.iter().any(|&a| a == ax_name), ok).map_err(|err| match err {
-                ExportDagParseCoreError::InvalidRecordEnvelope => OptionBNoStdError::new(E_NOSTD_OPTB_FORBIDDEN_AXIOM, format!("unrecognized axiom `{ax_name}`")),
-                _ => OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("axiom `{ax_name}` pin mismatch")),
-            })?;
+            let (actual, _) = compute_transitive_decl_digest_in_env(&dag, ax, &mut ctx, &mut lm, &mut em, 0, false)?;
+            let _ = verify_axiom_witness(ax_name.clone(), actual, NOSTD_PERMITTED_AXIOMS.contains(&ax_name.as_str()), check_export_dag_axiom_whitelist_complete(ax_name.as_bytes(), &actual, exp).is_ok())?;
         }
     }
-    let mut verified_base_decls = 0usize;
     for (decl_name, exp) in pinned_base_decls {
-        let key = dag.names.lookup_dotted(decl_name).filter(|k| dag.decls.contains_key(k)).ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("base decl `{decl_name}` missing")))?;
-        req_optb!(dag.compute_transitive_decl_digest_mode(key, &mut ctx, 0, false)?.0 == *exp, E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("base decl `{decl_name}` digest mismatch"));
-        verified_base_decls = verified_base_decls.saturating_add(1);
+        let key = dag.names.lookup_dotted(decl_name).filter(|k| dag.decls.contains_key(k)).ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("base `{decl_name}` missing")))?;
+        req_optb!(compute_transitive_decl_digest_in_env(&dag, key, &mut ctx, &mut lm, &mut em, 0, false)?.0 == *exp, E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("base `{decl_name}` mismatch")); verified_base_decls += 1;
     }
-    let DeclDigestCtx { visiting: _, decl_memo: _, authorized: authorized_base } = ctx;
-    for (&decl_id, decl) in &dag.decls {
-        req_optb!(!(protected_namespaces.iter().any(|p| dag.names.in_protected_namespace(decl_id, p)) && !authorized_base.contains(&decl_id)), E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, "unpinned decl in protected namespace");
-        check_decl_structural_integrity(&dag, decl)?;
-    }
+    let ExportDeclDigestCtx { visiting: _, decl_memo: _, authorized: authorized_base } = ctx;
+    for (&decl_id, decl) in &dag.decls { req_optb!(!(protected_namespaces.iter().any(|p| dag.names.in_protected_namespace(decl_id, p)) && !authorized_base.contains(&decl_id)), E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("unpinned protected decl `{}`", dag.names.display(decl_id))); check_decl_structural_integrity(&dag, decl)?; }
     let thm = dag.names.lookup_dotted(theorem_name).and_then(|k| dag.decls.get(&k)).filter(|d| d.kind == ExportDeclKind::Thm).ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_THEOREM_MISSING, format!("theorem `{theorem_name}` missing")))?;
-    check_export_dag_decl_kind_and_binding(thm.kind.tag(), false, true, thm.value_expr.is_some(), thm.level_params.len(), true).map_err(|_| OptionBNoStdError::new(E_NOSTD_OPTB_THEOREM_MISSING, "theorem must be monomorphic with proof"))?;
+    check_export_dag_decl_kind_and_binding(thm.kind.tag(), false, true, thm.value_expr.is_some(), thm.level_params.len(), true).map_err(|_| OptionBNoStdError::new(E_NOSTD_OPTB_THEOREM_MISSING, "theorem must be monomorphic"))?;
     verify_exact_ast_in_env(&dag, thm.type_expr, expected_statement, E_NOSTD_OPTB_STMT_MISMATCH, 0)?;
-    let theorem_type_blake3 = dag.expr_merkle_digest(thm.type_expr)?;
-    let (mut value_bound_consts, mut exact_def_val_ids) = (BTreeSet::new(), Vec::with_capacity(expected_defs.len()));
+    let (theorem_type_blake3, mut value_bound_consts, mut exact_def_val_ids) = (dag.expr_merkle_digest(thm.type_expr)?, BTreeSet::new(), Vec::with_capacity(expected_defs.len()));
     for OptionBNoStdExpectedDef { name, expected } in expected_defs {
         match expected {
-            OptionBNoStdExpectedDefValue::ExactDefValueAst(ast) => {
-                let (key, _, val_id) = resolve_monomorphic_def(&dag, name, E_NOSTD_OPTB_DEF_VALUE_MISMATCH)?;
-                verify_exact_ast_in_env(&dag, val_id, ast, E_NOSTD_OPTB_DEF_VALUE_MISMATCH, 0)?;
-                value_bound_consts.insert(key); exact_def_val_ids.push(val_id);
-            }
+            OptionBNoStdExpectedDefValue::ExactDefValueAst(ast) => { let (key, _, val_id) = resolve_monomorphic_def(&dag, name, E_NOSTD_OPTB_DEF_VALUE_MISMATCH)?; verify_exact_ast_in_env(&dag, val_id, ast, E_NOSTD_OPTB_DEF_VALUE_MISMATCH, 0)?; value_bound_consts.insert(key); exact_def_val_ids.push(val_id); }
             OptionBNoStdExpectedDefValue::ByteListMatchingBlake3 { layout, expected_blake3, expected_len } => {
                 let (key, def, val_id) = resolve_monomorphic_def(&dag, name, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH)?;
-                let list_u8 = OptionBNoStdExprAst::app(OptionBNoStdExprAst::Const("List".to_string()), OptionBNoStdExprAst::Const("UInt8".to_string()));
-                let ty_ast = match layout { ByteListLayout::FlatU8 => list_u8, ByteListLayout::ChunkedListU8 => OptionBNoStdExprAst::app(OptionBNoStdExprAst::Const("List".to_string()), list_u8) };
-                verify_exact_ast_in_env(&dag, def.type_expr, &ty_ast, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, 0)?;
-                for pnm in ["List", "UInt8"] {
-                    let pid = dag.names.lookup_dotted(pnm).ok_or_else(|| OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("unpinned `{pnm}`")))?;
-                    dag.require_authorized_prelude(pid, &authorized_base, pnm)?;
-                }
-                let decoded = dag.decode_bytes_expr(val_id, *layout, &authorized_base)?;
-                req_optb!(decoded.len() == *expected_len && *blake3::hash(&decoded).as_bytes() == *expected_blake3, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, format!("artifact byte-list `{name}` mismatch"));
-                value_bound_consts.insert(key);
+                let chk = |nm, r: &str| dag.require_authorized_prelude_public(nm, &authorized_base, r);
+                verify_list_type_in_env(&dag, &(def.type_expr, None), *layout, false, false, &chk)?;
+                let decoded = decode_bytes_in_env(&dag, val_id, *layout, false, &chk)?;
+                req_optb!(decoded.len() == *expected_len && blake3_bytes(&decoded) == *expected_blake3, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, format!("artifact `{name}` mismatch")); value_bound_consts.insert(key);
             }
         }
     }
-    for eid in core::iter::once(thm.type_expr).chain(exact_def_val_ids.into_iter()) {
-        for dep in dag.collect_nonbase_const_refs(eid, &authorized_base)? {
-            req_optb!(value_bound_consts.contains(&dep), E_NOSTD_OPTB_UNBOUND_CONST, format!("unbound non-base constant `{}`", dag.names.display(dep)));
-        }
-    }
+    for eid in core::iter::once(thm.type_expr).chain(exact_def_val_ids) { let mut deps = BTreeSet::new(); collect_expr_deps_in_env(&dag, eid, false, &mut deps)?; for dep in deps { req_optb!(authorized_base.contains(&dep) || value_bound_consts.contains(&dep), E_NOSTD_OPTB_UNBOUND_CONST, format!("unbound `{}`", dag.names.display(dep))); } }
     let report = OptionBNoStdAuditReport { export_blake3: dag.raw_blake3, format_version, theorem_name: theorem_name.clone(), theorem_type_blake3, decl_count: dag.decls.len(), top_level_decl_count: dag.top_level_decl_count, axioms: ordered_axioms, verified_base_decls, value_bound_defs: value_bound_consts.len() };
     Ok((dag, report))
 }

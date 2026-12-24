@@ -1,319 +1,152 @@
 //! Binary Merkle-delta (`NLD1`) overlay builder, Verus-backed inductive-block SCC validator,
 //! topological ordering, exact statement AST check, and incremental `#![no_std]` kernel replay.
 
-use alloc::{collections::{BTreeMap, BTreeSet}, format, string::{String, ToString}, vec, vec::Vec};
-use noble_pcc_elf_core::{
-    dag_scc_core::is_valid_delta_str_segment,
-    lean_kernel_ind_core::{
-        classify_permitted_axiom_name,
-        driver::{verify_export_delta_driver, DriverLimits, TargetRootPolicy, VerifiedDeclSummary, VerifiedDeltaReceipt},
-        verify_nested_inductive_admission, verify_permitted_axiom_admission, IndCoreError,
-    },
-    lean_kernel_level_core::{check_delta_decl_no_shadowing_and_budget, validate_delta_dag_acyclic_with_ranks, validate_delta_non_shadowing, LeanKernelLevelError},
-    tcb_parsers::export_dag_parse_core::check_export_dag_decl_kind_and_binding,
-};
-use crate::{
-    binary_delta_export::{
-        decode_binary_delta_export_with_limit, BinaryDeltaExport, DeltaDecl, DeltaDeclDetail, DeltaExpr, DeltaLevel,
-        DeltaNameEntry, DeltaRecRule, E_DELTA_BASE_CLOSURE_MISMATCH, E_DELTA_DUPLICATE_DECL, E_DELTA_FORBIDDEN_AXIOM,
-        E_DELTA_SHADOWS_BASE_DECL, E_DELTA_UNPINNED_NESTED_INDUCTIVE,
-    },
-    option_b_dag::{
-        validate_ind_block_decls, verify_exact_ast_in_env, BinderInfo, ByteListLayout, ExportDecl, ExportDeclDetail,
-        ExportDeclKind, ExportExpr, ExportLevel, ExportLit, ExportRecRule, OptionBNoStdExprAst, E_NOSTD_OPTB_STMT_MISMATCH,
-        NOSTD_PERMITTED_AXIOMS,
-    },
-    recipe::ensure,
-};
-use super::{
-    code_binding::{derive_meaning_closure, target_axiom_closure, verify_code_binding, DeltaCodeBinding, E_DELTA_CODE_BINDING_MISMATCH},
-    collect_decl_detail_deps, map_driver_core_err, permitted_axiom_bit, push_unique, run_topo_dfs, scc_kind_rank,
-    validate_limits, BaseEnvCheckpoint, BinaryDeltaKernelReport, DeltaEnvOverlay, DeltaVerifyPolicy, KernelCheckLimits,
-    KernelChecker, KernelEnvSource, KernelEvalMode, NoOpUnfoldObserver, NoStdKernelError, UnfoldObserver, DELTA_ID_BIT,
-    DELTA_NAME_BIT, E_KERNEL_ALLOC_EXCEEDED, E_KERNEL_CYCLIC_DECL, E_KERNEL_DECL_LIMIT_EXCEEDED, E_KERNEL_INVALID_CTOR,
-    E_KERNEL_INVALID_IND, E_KERNEL_INVALID_REC, E_KERNEL_UNKNOWN_CONST,
-};
+use alloc::{collections::BTreeMap, format, vec, vec::Vec};
+use noble_pcc_elf_core::{dag_scc_core::is_valid_delta_str_segment, lean_kernel_ind_core::{driver::*, *}, lean_kernel_level_core::*, tcb_parsers::export_dag_parse_core::check_export_dag_decl_kind_and_binding};
+use crate::{binary_delta_export::*, option_b_dag::*, recipe::ensure};
+use super::{code_binding::*, *};
 
-#[inline] fn kerr(code: &'static str, msg: impl Into<String>) -> NoStdKernelError { NoStdKernelError::new(code, msg) }
-#[inline] fn decode_binder_info_byte(b: u8) -> BinderInfo { match b { 1 => BinderInfo::Implicit, 2 => BinderInfo::StrictImplicit, 3 => BinderInfo::InstImplicit, _ => BinderInfo::Default } }
+#[inline] fn decode_bi(b: u8) -> BinderInfo { match b { 1 => BinderInfo::Implicit, 2 => BinderInfo::StrictImplicit, 3 => BinderInfo::InstImplicit, _ => BinderInfo::Default } }
 #[inline] fn d_id(x: u32) -> u64 { DELTA_ID_BIT | u64::from(x) }
+fn map_names(nm: &[u32], ids: &[u32]) -> Vec<u32> { ids.iter().map(|&i| nm[i as usize]).collect() }
 
-pub(super) fn build_delta_overlay(checkpoint: &BaseEnvCheckpoint, delta: &BinaryDeltaExport, max_decls: usize) -> Result<DeltaEnvOverlay, NoStdKernelError> {
-    ensure!(delta.base_closure_blake3() == checkpoint.closure_blake3 && (delta.base_decl_count() as usize) == checkpoint.base_decl_count(),
-        kerr(E_DELTA_BASE_CLOSURE_MISMATCH, format!("delta base closure disagrees with checkpoint (delta={}, base={})", delta.base_decl_count(), checkpoint.base_decl_count())));
+pub(super) fn build_delta_overlay(cp: &BaseEnvCheckpoint, delta: &BinaryDeltaExport, max_decls: usize) -> Result<DeltaEnvOverlay, NoStdKernelError> {
+    ensure!(delta.base_closure_blake3() == cp.closure_blake3 && (delta.base_decl_count() as usize) == cp.base_decl_count(), kerr(E_DELTA_BASE_CLOSURE_MISMATCH, "delta base closure disagrees with checkpoint"));
     let strings = delta.strings();
-    for entry in delta.names() {
-        if let DeltaNameEntry::Str { parent: _, str_idx } = *entry {
-            let seg = strings.get(str_idx as usize).ok_or_else(|| kerr(E_KERNEL_UNKNOWN_CONST, format!("delta string idx {str_idx} OOB")))?;
-            ensure!(is_valid_delta_str_segment(seg.as_bytes()), kerr(E_KERNEL_UNKNOWN_CONST, format!("illegal delta segment `{seg}`")));
-        }
-    }
-    let name_count = delta.names().len();
-    let (mut name_map, mut delta_names, mut delta_name_by_display) = (Vec::with_capacity(name_count.saturating_add(1)), Vec::new(), BTreeMap::new());
+    for &entry in delta.names() { if let DeltaNameEntry::Str { parent: _, str_idx } = entry { let seg = strings.get(str_idx as usize).ok_or_else(|| kerr(E_KERNEL_UNKNOWN_CONST, format!("delta str idx {str_idx} OOB")))?; ensure!(is_valid_delta_str_segment(seg.as_bytes()), kerr(E_KERNEL_UNKNOWN_CONST, format!("illegal delta seg `{seg}`"))); } }
+    let (mut name_map, mut delta_names, mut delta_name_by_display) = (Vec::with_capacity(delta.names().len() + 1), Vec::new(), BTreeMap::new());
     name_map.push(0);
-    for idx_1based in 1..=name_count {
-        let disp = delta.display_name(idx_1based as u32);
-        let mapped = if let Some(bid) = checkpoint.lookup_name_by_display(&disp) { bid }
-        else if let Some(&ex) = delta_name_by_display.get(&disp) { ex }
-        else {
+    for idx in 1..=delta.names().len() {
+        let disp = delta.display_name(idx as u32);
+        let mapped = if let Some(id) = cp.lookup_name_by_display(&disp).or_else(|| delta_name_by_display.get(&disp).copied()) { id } else {
             let local = u32::try_from(delta_names.len()).map_err(|_| kerr(E_KERNEL_ALLOC_EXCEEDED, "delta name ID overflow"))?;
-            ensure!((local & DELTA_NAME_BIT) == 0, kerr(E_KERNEL_ALLOC_EXCEEDED, "delta name ID collided with DELTA_NAME_BIT"));
+            ensure!((local & DELTA_NAME_BIT) == 0, kerr(E_KERNEL_ALLOC_EXCEEDED, "delta name ID hit DELTA_NAME_BIT"));
             let id = DELTA_NAME_BIT | local; delta_names.push(disp.clone()); delta_name_by_display.insert(disp, id); id
         };
         name_map.push(mapped);
     }
-    let mut levels = Vec::with_capacity(delta.levels().len().saturating_add(1));
-    levels.push(ExportLevel::Zero);
-    for &dl in delta.levels() {
-        levels.push(match dl {
-            DeltaLevel::Succ(a) => ExportLevel::Succ(d_id(a)), DeltaLevel::Max(a, b) => ExportLevel::Max(d_id(a), d_id(b)),
-            DeltaLevel::IMax(a, b) => ExportLevel::IMax(d_id(a), d_id(b)), DeltaLevel::Param(nm) => ExportLevel::Param(name_map[nm as usize]),
-        });
-    }
+    let mut levels = Vec::with_capacity(delta.levels().len() + 1); levels.push(ExportLevel::Zero);
+    levels.extend(delta.levels().iter().map(|&dl| match dl { DeltaLevel::Succ(a) => ExportLevel::Succ(d_id(a)), DeltaLevel::Max(a, b) => ExportLevel::Max(d_id(a), d_id(b)), DeltaLevel::IMax(a, b) => ExportLevel::IMax(d_id(a), d_id(b)), DeltaLevel::Param(nm) => ExportLevel::Param(name_map[nm as usize]) }));
     let exprs: Vec<ExportExpr> = delta.exprs().iter().map(|de| match *de {
         DeltaExpr::BVar(v) => ExportExpr::BVar(v), DeltaExpr::Sort(lid) => ExportExpr::Sort(d_id(lid)),
         DeltaExpr::Const { name, ref us } => ExportExpr::Const { name: name_map[name as usize], us: us.iter().map(|&u| d_id(u)).collect() },
         DeltaExpr::App { fn_expr, arg_expr } => ExportExpr::App { fn_expr: d_id(fn_expr), arg_expr: d_id(arg_expr) },
-        DeltaExpr::Lam { binder_name, binder_info, ty, body } => ExportExpr::Lam { binder_name: name_map[binder_name as usize], binder_info: decode_binder_info_byte(binder_info), ty: d_id(ty), body: d_id(body) },
-        DeltaExpr::ForallE { binder_name, binder_info, ty, body } => ExportExpr::ForallE { binder_name: name_map[binder_name as usize], binder_info: decode_binder_info_byte(binder_info), ty: d_id(ty), body: d_id(body) },
+        DeltaExpr::Lam { binder_name, binder_info, ty, body } => ExportExpr::Lam { binder_name: name_map[binder_name as usize], binder_info: decode_bi(binder_info), ty: d_id(ty), body: d_id(body) },
+        DeltaExpr::ForallE { binder_name, binder_info, ty, body } => ExportExpr::ForallE { binder_name: name_map[binder_name as usize], binder_info: decode_bi(binder_info), ty: d_id(ty), body: d_id(body) },
         DeltaExpr::LetE { decl_name, ty, val, body, nondep } => ExportExpr::LetE { decl_name: name_map[decl_name as usize], ty: d_id(ty), val: d_id(val), body: d_id(body), nondep },
-        DeltaExpr::NatLit(si) => ExportExpr::Lit(ExportLit::NatVal(strings[si as usize].clone())),
-        DeltaExpr::StrLit(si) => ExportExpr::Lit(ExportLit::StrVal(strings[si as usize].clone())),
+        DeltaExpr::NatLit(si) => ExportExpr::Lit(ExportLit::NatVal(strings[si as usize].clone())), DeltaExpr::StrLit(si) => ExportExpr::Lit(ExportLit::StrVal(strings[si as usize].clone())),
         DeltaExpr::Proj { type_name, idx, struct_expr } => ExportExpr::Proj { type_name: name_map[type_name as usize], idx, struct_expr: d_id(struct_expr) },
     }).collect();
-
     let (mut decls, mut decl_order) = (BTreeMap::new(), Vec::with_capacity(delta.decls().len()));
-    let reject_base = |ids: &[u32], code: &'static str, msg: &str| -> Result<(), NoStdKernelError> {
-        for &id in ids { ensure!(!checkpoint.verified_base_decl_ids.contains(&id), kerr(code, msg)); } Ok(())
-    };
-    for d in delta.decls() {
-        let DeltaDecl { name: d_idx, kind, ref level_params, type_expr, value_expr, ref detail } = *d;
+    let reject_base = |ids: &[u32], code: &'static str, msg: &str| -> Result<(), NoStdKernelError> { ensure!(ids.iter().all(|id| !cp.verified_base_decl_ids.contains(id)), kerr(code, msg)); Ok(()) };
+    for &DeltaDecl { name: d_idx, kind, ref level_params, type_expr, value_expr, ref detail } in delta.decls() {
         let (disp, mapped_name) = (delta.display_name(d_idx), name_map[d_idx as usize]);
-        let expected_len = check_delta_decl_no_shadowing_and_budget(
-            checkpoint.base_decl_names.contains(&disp), checkpoint.verified_base_decl_ids.contains(&mapped_name),
-            decls.contains_key(&mapped_name), decl_order.len(), max_decls,
-        ).map_err(|err| match err {
-            LeanKernelLevelError::DeltaShadowsBaseDecl => kerr(E_DELTA_SHADOWS_BASE_DECL, format!("delta `{disp}` shadows base decl")),
-            LeanKernelLevelError::DeltaDuplicateDecl => kerr(E_DELTA_DUPLICATE_DECL, format!("duplicate delta decl `{disp}`")),
-            _ => kerr(E_KERNEL_DECL_LIMIT_EXCEEDED, format!("delta decls exceed limit ({max_decls})")),
-        })?;
-        ensure!(kind != ExportDeclKind::Axiom || classify_permitted_axiom_name(disp.as_bytes()).is_some(), kerr(E_DELTA_FORBIDDEN_AXIOM, format!("delta declares forbidden axiom `{disp}`")));
+        let expected_len = check_delta_decl_no_shadowing_and_budget(cp.base_decl_names.contains(&disp), cp.verified_base_decl_ids.contains(&mapped_name), decls.contains_key(&mapped_name), decl_order.len(), max_decls)
+            .map_err(|err| match err { LeanKernelLevelError::DeltaShadowsBaseDecl => kerr(E_DELTA_SHADOWS_BASE_DECL, format!("delta `{disp}` shadows base")), LeanKernelLevelError::DeltaDuplicateDecl => kerr(E_DELTA_DUPLICATE_DECL, format!("dup delta `{disp}`")), _ => kerr(E_KERNEL_DECL_LIMIT_EXCEEDED, format!("delta decls > {max_decls}")) })?;
+        ensure!(kind != ExportDeclKind::Axiom || classify_permitted_axiom_name(disp.as_bytes()).is_some(), kerr(E_DELTA_FORBIDDEN_AXIOM, format!("forbidden delta axiom `{disp}`")));
         let mapped_detail = match *detail {
-            DeltaDeclDetail::Axiom => ExportDeclDetail::Axiom, DeltaDeclDetail::Def { hints } => ExportDeclDetail::Def { hints },
-            DeltaDeclDetail::Thm => ExportDeclDetail::Thm, DeltaDeclDetail::Opaque => ExportDeclDetail::Opaque,
-            DeltaDeclDetail::Quot { quot_kind } => ExportDeclDetail::Quot { quot_kind },
+            DeltaDeclDetail::Axiom => ExportDeclDetail::Axiom, DeltaDeclDetail::Def { hints } => ExportDeclDetail::Def { hints }, DeltaDeclDetail::Thm => ExportDeclDetail::Thm, DeltaDeclDetail::Opaque => ExportDeclDetail::Opaque, DeltaDeclDetail::Quot { quot_kind } => ExportDeclDetail::Quot { quot_kind },
             DeltaDeclDetail::Ind { num_params, num_indices, ref all, ref ctors, is_rec, is_reflexive, num_nested } => {
-                verify_nested_inductive_admission(num_nested, is_rec, true, false, false).map_err(|_| kerr(E_DELTA_UNPINNED_NESTED_INDUCTIVE, format!("delta ind `{disp}` unpinned num_nested={num_nested}")))?;
-                let (mall, mctors): (Vec<u32>, Vec<u32>) = (all.iter().map(|&a| name_map[a as usize]).collect(), ctors.iter().map(|&c| name_map[c as usize]).collect());
-                reject_base(&mall, E_KERNEL_INVALID_IND, "delta ind cannot reference base in `all`")?;
-                reject_base(&mctors, E_KERNEL_INVALID_IND, "delta ind cannot claim base as ctor")?;
+                verify_nested_inductive_admission(num_nested, is_rec, true, false, false).map_err(|_| kerr(E_DELTA_UNPINNED_NESTED_INDUCTIVE, format!("unpinned delta nested ind `{disp}`")))?;
+                let (mall, mctors) = (map_names(&name_map, all), map_names(&name_map, ctors));
+                reject_base(&mall, E_KERNEL_INVALID_IND, "delta ind refs base in `all`")?; reject_base(&mctors, E_KERNEL_INVALID_IND, "delta ind claims base ctor")?;
                 ExportDeclDetail::Ind { num_params, num_indices, all: mall, ctors: mctors, is_rec, is_reflexive, num_nested }
             }
-            DeltaDeclDetail::Ctor { induct, cidx, num_params, num_fields } => {
-                let mind = name_map[induct as usize];
-                reject_base(&[mind], E_KERNEL_INVALID_CTOR, "delta ctor cannot attach to base ind")?;
-                ExportDeclDetail::Ctor { induct: mind, cidx, num_params, num_fields }
-            }
+            DeltaDeclDetail::Ctor { induct, cidx, num_params, num_fields } => { let mind = name_map[induct as usize]; reject_base(&[mind], E_KERNEL_INVALID_CTOR, "delta ctor on base ind")?; ExportDeclDetail::Ctor { induct: mind, cidx, num_params, num_fields } }
             DeltaDeclDetail::Rec { ref all, num_params, num_indices, num_motives, num_minors, ref rules, k } => {
-                let mall: Vec<u32> = all.iter().map(|&a| name_map[a as usize]).collect();
-                reject_base(&mall, E_KERNEL_INVALID_REC, "delta rec cannot attach to base ind")?;
-                let mrules = rules.iter().map(|&DeltaRecRule { ctor, nfields, rhs }| ExportRecRule { ctor: name_map[ctor as usize], nfields, rhs: d_id(rhs) }).collect();
-                ExportDeclDetail::Rec { all: mall, num_params, num_indices, num_motives, num_minors, rules: mrules, k }
+                let mall = map_names(&name_map, all); reject_base(&mall, E_KERNEL_INVALID_REC, "delta rec on base ind")?;
+                ExportDeclDetail::Rec { all: mall, num_params, num_indices, num_motives, num_minors, rules: rules.iter().map(|&DeltaRecRule { ctor, nfields, rhs }| ExportRecRule { ctor: name_map[ctor as usize], nfields, rhs: d_id(rhs) }).collect(), k }
             }
         };
-        let ed = ExportDecl { name: mapped_name, kind, level_params: level_params.iter().map(|&lp| name_map[lp as usize]).collect(), type_expr: d_id(type_expr), value_expr: value_expr.map(d_id), detail: mapped_detail };
-        ensure!(decls.insert(mapped_name, ed).is_none(), kerr(E_DELTA_DUPLICATE_DECL, format!("duplicate delta decl `{disp}`")));
-        decl_order.push(mapped_name);
-        ensure!(decl_order.len() == expected_len, kerr(E_KERNEL_DECL_LIMIT_EXCEEDED, "delta decl count diverged from Verus budget"));
+        ensure!(decls.insert(mapped_name, ExportDecl { name: mapped_name, kind, level_params: map_names(&name_map, level_params), type_expr: d_id(type_expr), value_expr: value_expr.map(d_id), detail: mapped_detail }).is_none(), kerr(E_DELTA_DUPLICATE_DECL, format!("dup delta `{disp}`")));
+        decl_order.push(mapped_name); ensure!(decl_order.len() == expected_len, kerr(E_KERNEL_DECL_LIMIT_EXCEEDED, "delta budget diverged"));
     }
-
-    let (mut primary_by_ind, mut block_by_primary): (BTreeMap<u32, u32>, BTreeMap<u32, Vec<u32>>) = (BTreeMap::new(), BTreeMap::new());
-    for (&nm, decl) in &decls {
-        if let ExportDeclDetail::Ind { num_params: _, num_indices: _, all, ctors, is_rec: _, is_reflexive: _, num_nested: _ } = &decl.detail {
-            let primary = all.first().copied().unwrap_or(nm);
-            let entry = block_by_primary.entry(primary).or_default();
-            for &a in all { primary_by_ind.insert(a, primary); push_unique(entry, a); }
-            primary_by_ind.insert(nm, primary); push_unique(entry, nm);
-            for &c in ctors { push_unique(entry, c); }
+    let (mut p_by_ind, mut b_by_p, mut inductive_siblings): (BTreeMap<u32, u32>, BTreeMap<u32, Vec<u32>>, BTreeMap<u32, Vec<u32>>) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    for (&nm, d) in &decls {
+        if let ExportDeclDetail::Ind { num_params: _, num_indices: _, all, ctors, is_rec: _, is_reflexive: _, num_nested: _ } = &d.detail {
+            let (p, e) = (all.first().copied().unwrap_or(nm), b_by_p.entry(all.first().copied().unwrap_or(nm)).or_default());
+            for &a in all.iter().chain(core::iter::once(&nm)) { p_by_ind.insert(a, p); push_unique(e, a); }
+            for &c in ctors { push_unique(e, c); }
         }
     }
-    for (&nm, decl) in &decls {
-        let primary = match &decl.detail {
-            ExportDeclDetail::Ctor { induct, cidx: _, num_params: _, num_fields: _ } => Some(primary_by_ind.get(induct).copied().unwrap_or(*induct)),
-            ExportDeclDetail::Rec { all, num_params: _, num_indices: _, num_motives: _, num_minors: _, rules: _, k: _ } => Some(all.first().and_then(|a| primary_by_ind.get(a).copied().or(Some(*a))).unwrap_or(nm)),
-            ExportDeclDetail::Axiom | ExportDeclDetail::Def { hints: _ } | ExportDeclDetail::Thm | ExportDeclDetail::Opaque | ExportDeclDetail::Quot { quot_kind: _ }
-            | ExportDeclDetail::Ind { num_params: _, num_indices: _, all: _, ctors: _, is_rec: _, is_reflexive: _, num_nested: _ } => None,
-        };
-        if let Some(p) = primary { push_unique(block_by_primary.entry(p).or_default(), nm); }
+    for (&nm, d) in &decls {
+        if let Some(p) = match &d.detail { ExportDeclDetail::Ctor { induct, cidx: _, num_params: _, num_fields: _ } => Some(p_by_ind.get(induct).copied().unwrap_or(*induct)), ExportDeclDetail::Rec { all, num_params: _, num_indices: _, num_motives: _, num_minors: _, rules: _, k: _ } => Some(all.first().and_then(|a| p_by_ind.get(a).copied().or(Some(*a))).unwrap_or(nm)), _ => None } { push_unique(b_by_p.entry(p).or_default(), nm); }
     }
-    let mut inductive_siblings: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for (&primary, members) in &block_by_primary {
-        let block_types: Vec<u32> = decls.get(&primary).and_then(|d| match &d.detail {
-            ExportDeclDetail::Ind { num_params: _, num_indices: _, all, ctors: _, is_rec: _, is_reflexive: _, num_nested: _ } => Some(all.clone()), _ => None,
-        }).unwrap_or_default();
-        validate_ind_block_decls(&decls, &block_types, members).map_err(|m| kerr(E_KERNEL_INVALID_IND, format!("delta {m}")))?;
-        for &m in &block_types { inductive_siblings.insert(m, members.clone()); }
+    for (&p, ms) in &b_by_p {
+        let bt = decls.get(&p).and_then(|d| match &d.detail { ExportDeclDetail::Ind { num_params: _, num_indices: _, all, ctors: _, is_rec: _, is_reflexive: _, num_nested: _ } => Some(all.as_slice()), _ => None }).unwrap_or(&[]);
+        validate_ind_block_decls(&decls, bt, ms).map_err(|m| kerr(E_KERNEL_INVALID_IND, format!("delta {m}")))?;
+        for &m in bt { inductive_siblings.insert(m, ms.clone()); }
     }
-
-    let sorted_delta_ids: Vec<u32> = decls.keys().copied().collect();
-    let delta_base_hash = delta.base_closure_blake3();
-    validate_delta_non_shadowing(&checkpoint.closure_blake3, &delta_base_hash, checkpoint.base_decl_count() as u64, u64::from(delta.base_decl_count()), &checkpoint.sorted_base_decl_ids, &sorted_delta_ids)
-        .map_err(|err| match err {
-            LeanKernelLevelError::DeltaBaseHashMismatch | LeanKernelLevelError::DeltaBaseCountMismatch => kerr(E_DELTA_BASE_CLOSURE_MISMATCH, format!("Verus validate_delta_non_shadowing failed: {err:?}")),
-            LeanKernelLevelError::DeltaDuplicateDecl => kerr(E_DELTA_DUPLICATE_DECL, "duplicate delta decl rejected by Verus"),
-            _ => kerr(E_DELTA_SHADOWS_BASE_DECL, format!("delta non-shadowing gate rejected overlay: {err:?}")),
-        })?;
+    let (sorted_delta_ids, delta_base_hash): (Vec<u32>, [u8; 32]) = (decls.keys().copied().collect(), delta.base_closure_blake3());
+    validate_delta_non_shadowing(&cp.closure_blake3, &delta_base_hash, cp.base_decl_count() as u64, u64::from(delta.base_decl_count()), &cp.sorted_base_decl_ids, &sorted_delta_ids)
+        .map_err(|err| match err { LeanKernelLevelError::DeltaBaseHashMismatch | LeanKernelLevelError::DeltaBaseCountMismatch => kerr(E_DELTA_BASE_CLOSURE_MISMATCH, format!("Verus non-shadowing failed: {err:?}")), LeanKernelLevelError::DeltaDuplicateDecl => kerr(E_DELTA_DUPLICATE_DECL, "dup delta decl"), _ => kerr(E_DELTA_SHADOWS_BASE_DECL, format!("delta non-shadowing failed: {err:?}")) })?;
     Ok(DeltaEnvOverlay { delta_names, delta_name_by_display, levels, exprs, decls, decl_order, inductive_siblings })
 }
 
-pub(super) fn build_delta_topo_order(checkpoint: &BaseEnvCheckpoint, overlay: &DeltaEnvOverlay, limits: &KernelCheckLimits) -> Result<Vec<Vec<u32>>, NoStdKernelError> {
-    ensure!(overlay.decl_order.len() <= limits.max_decls, kerr(E_KERNEL_DECL_LIMIT_EXCEEDED, format!("delta decls ({}) > limit ({})", overlay.decl_order.len(), limits.max_decls)));
-    let env = KernelEnvSource::DeltaOverlay { checkpoint, overlay };
-    let (mut rep_of, mut block_members): (BTreeMap<u32, u32>, BTreeMap<u32, Vec<u32>>) = (BTreeMap::new(), BTreeMap::new());
-    let register = |rep: u32, siblings: &[u32], rep_of: &mut BTreeMap<u32, u32>, bm: &mut BTreeMap<u32, Vec<u32>>| {
-        let mut members = Vec::with_capacity(siblings.len());
-        for &sib in siblings {
-            if overlay.decls.contains_key(&sib) && !rep_of.contains_key(&sib) { rep_of.insert(sib, rep); members.push(sib); }
-        }
-        members.sort_by_key(|&m| scc_kind_rank(overlay.decls.get(&m).map(|d| d.kind)));
-        bm.insert(rep, members);
-    };
-    for &nm in &overlay.decl_order {
+pub(super) fn build_delta_topo_order(cp: &BaseEnvCheckpoint, ov: &DeltaEnvOverlay, limits: &KernelCheckLimits) -> Result<Vec<Vec<u32>>, NoStdKernelError> {
+    ensure!(ov.decl_order.len() <= limits.max_decls, kerr(E_KERNEL_DECL_LIMIT_EXCEEDED, format!("delta decls > {}", limits.max_decls)));
+    let (env, mut rep_of, mut bm) = (KernelEnvSource::DeltaOverlay { checkpoint: cp, overlay: ov }, BTreeMap::new(), BTreeMap::new());
+    for (&nm, sibs) in &ov.inductive_siblings {
         if rep_of.contains_key(&nm) { continue; }
-        if let Some(sibs) = overlay.inductive_siblings.get(&nm) { register(nm, sibs, &mut rep_of, &mut block_members); }
-        else if let Some(decl) = overlay.decls.get(&nm) {
-            let pind = match &decl.detail {
-                ExportDeclDetail::Ctor { induct, cidx: _, num_params: _, num_fields: _ } => Some(*induct),
-                ExportDeclDetail::Rec { all, num_params: _, num_indices: _, num_motives: _, num_minors: _, rules: _, k: _ } => all.first().copied(),
-                ExportDeclDetail::Axiom | ExportDeclDetail::Def { hints: _ } | ExportDeclDetail::Thm | ExportDeclDetail::Opaque | ExportDeclDetail::Quot { quot_kind: _ }
-                | ExportDeclDetail::Ind { num_params: _, num_indices: _, all: _, ctors: _, is_rec: _, is_reflexive: _, num_nested: _ } => None,
-            };
-            if let Some(sibs) = pind.and_then(|p| overlay.inductive_siblings.get(&p)) { register(pind.unwrap_or(nm), sibs, &mut rep_of, &mut block_members); continue; }
-            rep_of.insert(nm, nm); block_members.insert(nm, vec![nm]);
-        }
+        let mut ms: Vec<u32> = sibs.iter().copied().filter(|&s| ov.decls.contains_key(&s) && !rep_of.contains_key(&s)).collect();
+        for &m in &ms { rep_of.insert(m, nm); }
+        ms.sort_by_key(|&m| scc_kind_rank(ov.decls.get(&m).map(|d| d.kind))); bm.insert(nm, ms);
     }
-    let collect_block_deps = |rep: u32| -> Result<Vec<u32>, NoStdKernelError> {
-        let members = block_members.get(&rep).cloned().unwrap_or_else(|| vec![rep]);
-        let is_ind = !members.is_empty() && members.iter().all(|&m| overlay.decls.get(&m).is_some_and(|d| matches!(d.kind, ExportDeclKind::Ind | ExportDeclKind::Ctor | ExportDeclKind::Rec)));
-        let mut raw_deps = BTreeSet::new();
-        for &m in &members { collect_decl_detail_deps(&env, overlay.decls.get(&m).ok_or_else(|| kerr(E_KERNEL_UNKNOWN_CONST, format!("delta decl `{}` missing", env.names().display(m))))?, &mut raw_deps)?; }
-        let (mut dep_reps, mut seen) = (Vec::with_capacity(raw_deps.len()), BTreeSet::new());
-        for dep in raw_deps {
-            if checkpoint.verified_base_decl_ids.contains(&dep) { continue; }
-            ensure!(overlay.decls.contains_key(&dep), kerr(E_KERNEL_UNKNOWN_CONST, format!("delta `{}` refs undeclared `{}`", env.names().display(rep), env.names().display(dep))));
-            let drep = *rep_of.get(&dep).unwrap_or(&dep);
-            if drep == rep { ensure!(is_ind, kerr(E_KERNEL_CYCLIC_DECL, format!("self-cyclic delta `{}`", env.names().display(rep)))); continue; }
-            if seen.insert(drep) { dep_reps.push(drep); }
-        }
-        Ok(dep_reps)
-    };
-    let topo_blocks = run_topo_dfs(&overlay.decl_order, &rep_of, &block_members, limits.max_decls, collect_block_deps, |id| env.names().display(id))?;
-    let (mut rep_to_idx, mut ranks, mut edge_src, mut edge_dst) = (BTreeMap::new(), Vec::with_capacity(topo_blocks.len()), Vec::new(), Vec::new());
-    for (idx, members) in topo_blocks.iter().enumerate() { ranks.push(idx); for &m in members { rep_to_idx.insert(*rep_of.get(&m).unwrap_or(&m), idx); } }
-    for (dst, members) in topo_blocks.iter().enumerate() {
-        if let Some(&first_m) = members.first() {
-            for dep_rep in collect_block_deps(*rep_of.get(&first_m).unwrap_or(&first_m))? {
-                edge_src.push(rep_to_idx.get(&dep_rep).copied().ok_or_else(|| kerr(E_KERNEL_CYCLIC_DECL, "delta topo rank missing dep"))?);
-                edge_dst.push(dst);
-            }
-        }
-    }
-    validate_delta_dag_acyclic_with_ranks(topo_blocks.len(), &edge_src, &edge_dst, &ranks).map_err(|err| kerr(E_KERNEL_CYCLIC_DECL, format!("delta DAG rank check failed: {err:?}")))?;
-    Ok(topo_blocks)
+    for &nm in &ov.decl_order { if !rep_of.contains_key(&nm) && ov.decls.contains_key(&nm) { rep_of.insert(nm, nm); bm.insert(nm, vec![nm]); } }
+    let collect_deps = |rep: u32| collect_scc_block_deps(&env, rep, &rep_of, &bm, |d| cp.verified_base_decl_ids.contains(&d), |d| ov.decls.contains_key(&d), true);
+    let topo = run_topo_dfs(&ov.decl_order, &rep_of, &bm, limits.max_decls, collect_deps, |id| env.display_name_view(id))?;
+    let (mut rep_to_idx, mut ranks, mut edge_src, mut edge_dst) = (BTreeMap::new(), Vec::with_capacity(topo.len()), Vec::new(), Vec::new());
+    for (idx, ms) in topo.iter().enumerate() { ranks.push(idx); for &m in ms { rep_to_idx.insert(*rep_of.get(&m).unwrap_or(&m), idx); } }
+    for (dst, ms) in topo.iter().enumerate() { if let Some(&fm) = ms.first() { for dep_rep in collect_deps(*rep_of.get(&fm).unwrap_or(&fm))? { edge_src.push(rep_to_idx.get(&dep_rep).copied().ok_or_else(|| kerr(E_KERNEL_CYCLIC_DECL, "missing topo rank"))?); edge_dst.push(dst); } } }
+    validate_delta_dag_acyclic_with_ranks(topo.len(), &edge_src, &edge_dst, &ranks).map_err(|err| kerr(E_KERNEL_CYCLIC_DECL, format!("delta DAG rank failed: {err:?}")))?;
+    Ok(topo)
 }
 
-pub fn verify_binary_delta_export(base_checkpoint: &BaseEnvCheckpoint, delta_bytes: &[u8], policy: &DeltaVerifyPolicy) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
-    verify_binary_delta_export_with_mode(base_checkpoint, delta_bytes, policy, KernelEvalMode::Standard)
+pub fn verify_binary_delta_export(cp: &BaseEnvCheckpoint, d: &[u8], p: &DeltaVerifyPolicy) -> Result<BinaryDeltaKernelReport, NoStdKernelError> { verify_binary_delta_export_with_mode(cp, d, p, KernelEvalMode::Standard) }
+pub fn verify_binary_delta_export_with_mode(cp: &BaseEnvCheckpoint, d: &[u8], p: &DeltaVerifyPolicy, m: KernelEvalMode) -> Result<BinaryDeltaKernelReport, NoStdKernelError> { verify_binary_delta_export_with_observer(cp, d, p, m, &mut NoOpUnfoldObserver) }
+pub fn verify_binary_delta_export_with_observer<O: UnfoldObserver>(cp: &BaseEnvCheckpoint, d: &[u8], p: &DeltaVerifyPolicy, m: KernelEvalMode, o: &mut O) -> Result<BinaryDeltaKernelReport, NoStdKernelError> { verify_delta_inner(cp, d, p, m, o, TargetBindingRequest::None) }
+pub fn verify_binary_delta_export_with_code_binding(cp: &BaseEnvCheckpoint, d: &[u8], p: &DeltaVerifyPolicy, m: KernelEvalMode, binding: &DeltaCodeBinding, exact_code: &[u8]) -> Result<BinaryDeltaKernelReport, NoStdKernelError> { verify_delta_inner(cp, d, p, m, &mut NoOpUnfoldObserver, TargetBindingRequest::Verify { binding, exact_code }) }
+pub fn derive_delta_meaning_closure_blake3(cp: &BaseEnvCheckpoint, spec_delta: &[u8], expected_statement: &OptionBNoStdExprAst, code_def: &str, code_layout: ByteListLayout, limits: KernelCheckLimits) -> Result<[u8; 32], NoStdKernelError> {
+    let policy = DeltaVerifyPolicy { target_root: None, expected_statement: None, max_wire_bytes: MAX_DELTA_WIRE_BYTES, limits };
+    verify_delta_inner(cp, spec_delta, &policy, KernelEvalMode::Standard, &mut NoOpUnfoldObserver, TargetBindingRequest::Derive { expected_statement, code_def, code_layout })?.meaning_closure_blake3().ok_or_else(|| kerr(E_DELTA_CODE_BINDING_MISMATCH, "derivation produced no digest"))
 }
-pub fn verify_binary_delta_export_with_mode(base_checkpoint: &BaseEnvCheckpoint, delta_bytes: &[u8], policy: &DeltaVerifyPolicy, eval_mode: KernelEvalMode) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
-    verify_binary_delta_export_with_observer(base_checkpoint, delta_bytes, policy, eval_mode, &mut NoOpUnfoldObserver)
-}
-pub fn verify_binary_delta_export_with_observer<O: UnfoldObserver>(base_checkpoint: &BaseEnvCheckpoint, delta_bytes: &[u8], policy: &DeltaVerifyPolicy, eval_mode: KernelEvalMode, observer: &mut O) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
-    verify_delta_inner(base_checkpoint, delta_bytes, policy, eval_mode, observer, TargetBindingRequest::None)
-}
-pub fn verify_binary_delta_export_with_code_binding(base_checkpoint: &BaseEnvCheckpoint, delta_bytes: &[u8], policy: &DeltaVerifyPolicy, eval_mode: KernelEvalMode, binding: &DeltaCodeBinding, exact_code: &[u8]) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
-    verify_delta_inner(base_checkpoint, delta_bytes, policy, eval_mode, &mut NoOpUnfoldObserver, TargetBindingRequest::Verify { binding, exact_code })
-}
-pub fn derive_delta_meaning_closure_blake3(base_checkpoint: &BaseEnvCheckpoint, spec_delta_bytes: &[u8], expected_statement: &OptionBNoStdExprAst, code_def: &str, code_layout: ByteListLayout, limits: KernelCheckLimits) -> Result<[u8; 32], NoStdKernelError> {
-    let policy = DeltaVerifyPolicy { target_root: None, expected_statement: None, max_wire_bytes: crate::binary_delta_export::MAX_DELTA_WIRE_BYTES, limits };
-    let report = verify_delta_inner(base_checkpoint, spec_delta_bytes, &policy, KernelEvalMode::Standard, &mut NoOpUnfoldObserver, TargetBindingRequest::Derive { expected_statement, code_def, code_layout })?;
-    report.meaning_closure_blake3().ok_or_else(|| kerr(E_DELTA_CODE_BINDING_MISMATCH, "meaning closure derivation produced no digest"))
-}
-pub fn verify_delta_against_base_checkpoint(base_checkpoint: &BaseEnvCheckpoint, delta_bytes: &[u8], policy: &DeltaVerifyPolicy) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
-    verify_binary_delta_export(base_checkpoint, delta_bytes, policy)
-}
+pub fn verify_delta_against_base_checkpoint(cp: &BaseEnvCheckpoint, d: &[u8], p: &DeltaVerifyPolicy) -> Result<BinaryDeltaKernelReport, NoStdKernelError> { verify_binary_delta_export(cp, d, p) }
 
-enum TargetBindingRequest<'b> {
-    None,
-    Verify { binding: &'b DeltaCodeBinding, exact_code: &'b [u8] },
-    Derive { expected_statement: &'b OptionBNoStdExprAst, code_def: &'b str, code_layout: ByteListLayout },
-}
+enum TargetBindingRequest<'b> { None, Verify { binding: &'b DeltaCodeBinding, exact_code: &'b [u8] }, Derive { expected_statement: &'b OptionBNoStdExprAst, code_def: &'b str, code_layout: ByteListLayout } }
 
-fn verify_delta_inner<O: UnfoldObserver>(base_checkpoint: &BaseEnvCheckpoint, delta_bytes: &[u8], policy: &DeltaVerifyPolicy, eval_mode: KernelEvalMode, observer: &mut O, request: TargetBindingRequest<'_>) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
+fn verify_delta_inner<O: UnfoldObserver>(cp: &BaseEnvCheckpoint, delta_bytes: &[u8], policy: &DeltaVerifyPolicy, eval_mode: KernelEvalMode, observer: &mut O, request: TargetBindingRequest<'_>) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
     let DeltaVerifyPolicy { ref target_root, ref expected_statement, max_wire_bytes, limits } = *policy;
     validate_limits(&limits)?;
     let delta = decode_binary_delta_export_with_limit(delta_bytes, max_wire_bytes).map_err(|e| kerr(e.code, e.message))?;
-    let overlay = build_delta_overlay(base_checkpoint, &delta, limits.max_decls)?;
-    let env = KernelEnvSource::DeltaOverlay { checkpoint: base_checkpoint, overlay: &overlay };
-    for (&nm, decl) in &overlay.decls {
+    let ov = build_delta_overlay(cp, &delta, limits.max_decls)?;
+    let env = KernelEnvSource::DeltaOverlay { checkpoint: cp, overlay: &ov };
+    for (&nm, decl) in &ov.decls {
         if decl.kind == ExportDeclKind::Axiom {
-            let ax_name = env.names().display(nm);
-            let actual = env.compute_transitive_decl_digest_by_id(nm).map_err(|e| kerr(E_DELTA_FORBIDDEN_AXIOM, e.message))?;
-            verify_permitted_axiom_admission(ax_name.as_bytes(), &actual).map_err(|err| match err {
-                IndCoreError::ForgedAxiomDigest => kerr(E_DELTA_FORBIDDEN_AXIOM, format!("forged delta axiom `{ax_name}`")),
-                _ => kerr(E_DELTA_FORBIDDEN_AXIOM, format!("delta declares forbidden axiom `{ax_name}`")),
-            })?;
+            let (ax, actual) = (env.display_name_view(nm), env.compute_transitive_decl_digest_by_id(nm).map_err(|e| kerr(E_DELTA_FORBIDDEN_AXIOM, e.message))?);
+            verify_permitted_axiom_admission(ax.as_bytes(), &actual).map_err(|err| kerr(E_DELTA_FORBIDDEN_AXIOM, if matches!(err, IndCoreError::ForgedAxiomDigest) { format!("forged delta axiom `{ax}`") } else { format!("forbidden delta axiom `{ax}`") }))?;
         }
     }
-    let topo_blocks = build_delta_topo_order(base_checkpoint, &overlay, &limits)?;
-    let mut checker = KernelChecker::new_with_delta_mode_and_observer(base_checkpoint, &overlay, limits, eval_mode, observer);
-    let mut delta_summaries: Vec<VerifiedDeclSummary> = Vec::with_capacity(overlay.decl_order.len());
-    for &nm in topo_blocks.iter().flatten() {
-        let decl = overlay.decls.get(&nm).ok_or_else(|| kerr(E_KERNEL_UNKNOWN_CONST, format!("delta decl `{}` missing", env.names().display(nm))))?;
-        delta_summaries.push(checker.check_decl_with_ctx(decl, "delta decl")?);
-    }
-
+    let topo = build_delta_topo_order(cp, &ov, &limits)?;
+    let (mut checker, mut summaries) = (KernelChecker::from_parts(env, limits, eval_mode, observer, Some(cp), ov.decls.len()), Vec::with_capacity(ov.decl_order.len()));
+    for &nm in topo.iter().flatten() { summaries.push(checker.check_decl_with_ctx(ov.decls.get(&nm).ok_or_else(|| kerr(E_KERNEL_UNKNOWN_CONST, format!("delta `{}` missing", env.display_name_view(nm))))?, "delta decl")?); }
     let mut target_decl: Option<(u32, &ExportDecl)> = None;
     let driver_target_policy = if let Some(ref root_str) = *target_root {
-        let root_id = env.names().lookup_dotted(root_str).ok_or_else(|| kerr(E_KERNEL_UNKNOWN_CONST, format!("target root `{root_str}` absent")))?;
-        let root_decl = env.get_decl(root_id).ok_or_else(|| kerr(E_KERNEL_UNKNOWN_CONST, format!("target root `{root_str}` unverified")))?;
-        ensure!(root_decl.kind == ExportDeclKind::Thm && check_export_dag_decl_kind_and_binding(root_decl.kind.tag(), false, true, root_decl.value_expr.is_some(), root_decl.level_params.len(), true).is_ok(),
-            kerr(E_NOSTD_OPTB_STMT_MISMATCH, format!("target root `{root_str}` must be a monomorphic theorem")));
-        target_decl = Some((root_id, root_decl));
-        if let Some(ref exp_ast) = *expected_statement {
-            verify_exact_ast_in_env(&env, root_decl.type_expr, exp_ast, E_NOSTD_OPTB_STMT_MISMATCH, 0).map_err(|e| kerr(e.code, e.message))?;
-            TargetRootPolicy::TargetWithStmt { present_in_env: true, is_thm: true, level_params_empty: true, exact_ast_matched: true }
-        } else { TargetRootPolicy::TargetNoStmt { present_in_env: true } }
-    } else {
-        ensure!(expected_statement.is_none(), kerr(E_NOSTD_OPTB_STMT_MISMATCH, "expected_statement requires target_root"));
-        TargetRootPolicy::NoTargetNoStmt
-    };
-
-    let (sorted_delta_ids, delta_base_hash): (Vec<u32>, [u8; 32]) = (overlay.decls.keys().copied().collect(), delta.base_closure_blake3());
-    let KernelCheckLimits { max_steps, max_depth, max_expr_nodes, max_decls } = limits;
+        let rid = env.lookup_dotted_view(root_str).ok_or_else(|| kerr(E_KERNEL_UNKNOWN_CONST, format!("target `{root_str}` absent")))?;
+        let rdecl = env.get_decl(rid).ok_or_else(|| kerr(E_KERNEL_UNKNOWN_CONST, format!("target `{root_str}` unverified")))?;
+        ensure!(rdecl.kind == ExportDeclKind::Thm && check_export_dag_decl_kind_and_binding(rdecl.kind.tag(), false, true, rdecl.value_expr.is_some(), rdecl.level_params.len(), true).is_ok(), kerr(E_NOSTD_OPTB_STMT_MISMATCH, format!("target `{root_str}` must be monomorphic thm")));
+        target_decl = Some((rid, rdecl));
+        if let Some(ref exp_ast) = *expected_statement { verify_exact_ast_in_env(&env, rdecl.type_expr, exp_ast, E_NOSTD_OPTB_STMT_MISMATCH, 0).map_err(|e| kerr(e.code, e.message))?; TargetRootPolicy::TargetWithStmt { present_in_env: true, is_thm: true, level_params_empty: true, exact_ast_matched: true } }
+        else { TargetRootPolicy::TargetNoStmt { present_in_env: true } }
+    } else { ensure!(expected_statement.is_none(), kerr(E_NOSTD_OPTB_STMT_MISMATCH, "expected_statement requires target_root")); TargetRootPolicy::NoTargetNoStmt };
+    let (sorted_delta_ids, delta_base_hash, KernelCheckLimits { max_steps, max_depth, max_expr_nodes, max_decls }): (Vec<u32>, [u8; 32], _) = (ov.decls.keys().copied().collect(), delta.base_closure_blake3(), limits);
     let VerifiedDeltaReceipt { base_decl_count, delta_checked_decls, delta_checked_theorems, delta_checked_defs, permitted_axiom_mask, steps_used, delta_expr_nodes, total_expr_nodes } =
-        verify_export_delta_driver(
-            &base_checkpoint.closure_blake3, &delta_base_hash, base_checkpoint.base_decl_count() as u64, u64::from(delta.base_decl_count()),
-            &base_checkpoint.sorted_base_decl_ids, &sorted_delta_ids, base_checkpoint.base_permitted_axiom_mask, &delta_summaries,
-            driver_target_policy, DriverLimits { max_steps, max_depth, max_expr_nodes, max_decls },
-            checker.steps, checker.exprs.base_len(), checker.exprs.delta_len(),
-        ).map_err(|err| map_driver_core_err(err, &limits, E_DELTA_FORBIDDEN_AXIOM, true))?;
-
+        verify_export_delta_driver(&cp.closure_blake3, &delta_base_hash, cp.base_decl_count() as u64, u64::from(delta.base_decl_count()), &cp.sorted_base_decl_ids, &sorted_delta_ids, cp.base_permitted_axiom_mask, &summaries, driver_target_policy, DriverLimits { max_steps, max_depth, max_expr_nodes, max_decls }, checker.steps, checker.exprs.base_len(), checker.exprs.nodes.len())
+            .map_err(|err| map_driver_core_err(err, &limits, E_DELTA_FORBIDDEN_AXIOM, true))?;
     let meaning_closure_blake3 = match request {
         TargetBindingRequest::None => None,
-        TargetBindingRequest::Verify { binding, exact_code } => {
-            let (Some((_, rd)), Some(_)) = (target_decl, expected_statement.as_ref()) else { return Err(kerr(E_DELTA_CODE_BINDING_MISMATCH, "code binding requires target_root and expected_statement")); };
-            Some(verify_code_binding(env, &overlay, rd.type_expr, binding, exact_code)?)
-        }
-        TargetBindingRequest::Derive { expected_statement: s, code_def, code_layout } => Some(derive_meaning_closure(env, &overlay, s, code_def, code_layout)?),
+        TargetBindingRequest::Verify { binding, exact_code } => { let (Some((_, rd)), Some(_)) = (target_decl, expected_statement.as_ref()) else { return Err(kerr(E_DELTA_CODE_BINDING_MISMATCH, "code binding requires target_root + expected_statement")); }; Some(verify_code_binding(env, &ov, rd.type_expr, binding, exact_code)?) }
+        TargetBindingRequest::Derive { expected_statement: s, code_def, code_layout } => Some(derive_meaning_closure(env, &ov, s, code_def, code_layout)?),
     };
-    let target_axioms_used = match target_decl { Some((rid, _)) => Some(target_axiom_closure(env, base_checkpoint, &overlay, rid)?), None => None };
-    let axioms_used = NOSTD_PERMITTED_AXIOMS.iter().filter(|&&a| permitted_axiom_bit(a).is_some_and(|b| (permitted_axiom_mask & b) != 0)).map(|&a| a.to_string()).collect();
-
-    Ok(BinaryDeltaKernelReport {
-        base_closure_blake3: delta_base_hash, delta_payload_blake3: delta.delta_payload_blake3(), target_root: target_root.clone(),
-        base_decl_count: base_decl_count as usize, delta_checked_decls, delta_checked_theorems, delta_checked_defs,
-        axioms_used, target_axioms_used, meaning_closure_blake3, steps_used,
-        delta_expr_nodes_allocated: delta_expr_nodes, total_expr_nodes_in_env: total_expr_nodes, delta_wire_bytes: delta.wire_bytes_len(),
-    })
+    let target_axioms_used = match target_decl { Some((rid, _)) => Some(target_axiom_closure(env, cp, &ov, rid)?), None => None };
+    Ok(BinaryDeltaKernelReport { base_closure_blake3: delta_base_hash, delta_payload_blake3: delta.delta_payload_blake3(), target_root: target_root.clone(), base_decl_count: base_decl_count as usize, delta_checked_decls, delta_checked_theorems, delta_checked_defs, axioms_used: axioms_from_mask(permitted_axiom_mask), target_axioms_used, meaning_closure_blake3, steps_used, delta_expr_nodes_allocated: delta_expr_nodes, total_expr_nodes_in_env: total_expr_nodes, delta_wire_bytes: delta.wire_bytes_len() })
 }

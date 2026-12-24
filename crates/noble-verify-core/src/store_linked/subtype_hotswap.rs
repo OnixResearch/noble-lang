@@ -5,7 +5,7 @@ use super::{ct_root_eq, ArtifactBaseTableCore, StoreCasNode, StoreDagError, Stor
 
 impl ArtifactBaseTableCore {
     pub fn hot_swap_node_subtype(&mut self, dep_idx: usize, new_base_addr: u64, new_node: StoreCasNode, old_contract_id: &[u8; 32], new_contract_id: &[u8; 32]) -> Result<u64, StoreDagError> {
-        let old = self.slots.get(dep_idx).ok_or_else(|| StoreDagError::new(K::InvalidBaseSlotIndex, format!("dep_idx {dep_idx} OOB ({})", self.slots.len())))?;
+        let old = self.get_slot(dep_idx)?;
         ensure!(new_node.isa() == old.node.isa(), StoreDagError::new(K::HotswapIsaMismatch, format!("cannot subtype hot-swap {} into {}", new_node.isa().as_str(), old.node.isa().as_str())));
         ensure!(old.node.entries().iter().any(|e| ct_root_eq(&e.contract_id(), old_contract_id)), StoreDagError::new(K::HotswapContractMismatch, "active slot missing old_contract_id"));
         ensure!(new_node.entries().iter().any(|e| ct_root_eq(&e.contract_id(), new_contract_id)), StoreDagError::new(K::HotswapContractMismatch, "candidate missing new_contract_id"));

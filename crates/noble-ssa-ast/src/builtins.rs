@@ -2,7 +2,7 @@
 //! Minimal zero-codegen metadata resolver for the 7 canonical built-in proved leaf kernels.
 
 use alloc::{format, string::ToString, vec::Vec};
-use crate::ast::{AstError, Blake3Hex, BuiltinCalleeKind, CalleeLookup, ResolvedBuiltinCallee, ResolvedSwTarget};
+use crate::ast::{ensure, AstError, Blake3Hex, BuiltinCalleeKind, CalleeLookup, ResolvedBuiltinCallee, ResolvedSwTarget};
 
 type BuiltinLeafMeta = (BuiltinCalleeKind, &'static str, usize, usize, &'static str, &'static str, &'static str);
 const BUILTIN_LEAVES: &[BuiltinLeafMeta] = &[
@@ -17,27 +17,17 @@ const BUILTIN_LEAVES: &[BuiltinLeafMeta] = &[
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuiltinCalleeResolver;
-impl BuiltinCalleeResolver {
-    pub const fn with_builtin_proved_kernels() -> Self { Self }
-}
-
+impl BuiltinCalleeResolver { pub const fn with_builtin_proved_kernels() -> Self { Self } }
 impl CalleeLookup for BuiltinCalleeResolver {
     fn resolve_builtin(&self, hash_selector: &str, expected_arity: usize, callee_idx: usize) -> Result<ResolvedBuiltinCallee, AstError> {
         let q = hash_selector.trim().to_ascii_lowercase();
-        if !(8..=64).contains(&q.len()) || !q.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(AstError::new("E_CALL_UNKNOWN_HASH", format!("invalid callee BLAKE3 hash selector `{hash_selector}` (expected 8..=64 hex chars)")));
-        }
+        ensure!((8..=64).contains(&q.len()) && q.bytes().all(|b| b.is_ascii_hexdigit()), AstError::new("E_CALL_UNKNOWN_HASH", format!("invalid callee BLAKE3 hash selector `{hash_selector}`")));
         let matches: Vec<&BuiltinLeafMeta> = BUILTIN_LEAVES.iter().filter(|m| m.4.starts_with(&q) || m.5.starts_with(&q) || m.6.starts_with(&q)).collect();
-        if matches.is_empty() { return Err(AstError::new("E_CALL_UNKNOWN_HASH", format!("no certified built-in callee matches BLAKE3 hash `{hash_selector}`"))); }
-        if matches.len() > 1 { return Err(AstError::new("E_CALL_AMBIGUOUS_HASH", format!("ambiguous built-in callee BLAKE3 prefix `{hash_selector}` matched {} records", matches.len()))); }
+        ensure!(!matches.is_empty(), AstError::new("E_CALL_UNKNOWN_HASH", format!("no certified built-in callee matches `{hash_selector}`")));
+        ensure!(matches.len() == 1, AstError::new("E_CALL_AMBIGUOUS_HASH", format!("ambiguous built-in callee prefix `{hash_selector}` matched {}", matches.len())));
         let &(builtin_kind, name, arity, static_stack_bytes, ssa, raw, _) = matches[0];
-        if arity != expected_arity {
-            return Err(AstError::new("E_CALL_ARITY_MISMATCH", format!("built-in callee `{name}` expects {arity} args, got {expected_arity}")));
-        }
-        Ok(ResolvedBuiltinCallee {
-            callee_idx, builtin_kind, canonical_name: name.to_string(), arity, static_stack_bytes,
-            ssa_blake3: Blake3Hex::parse(ssa)?, raw_text_blake3: Blake3Hex::parse(raw)?,
-        })
+        ensure!(arity == expected_arity, AstError::new("E_CALL_ARITY_MISMATCH", format!("built-in callee `{name}` expects {arity} args, got {expected_arity}")));
+        Ok(ResolvedBuiltinCallee { callee_idx, builtin_kind, canonical_name: name.to_string(), arity, static_stack_bytes, ssa_blake3: Blake3Hex::parse(ssa)?, raw_text_blake3: Blake3Hex::parse(raw)? })
     }
     fn resolve_sw(&self, hash_selector: &str, _arity: usize, _callee_idx: usize) -> Result<ResolvedSwTarget, AstError> {
         Err(AstError::new("E_SW_CALLEE_UNKNOWN_HASH", format!("no StoreWorld callee resolver configured for `#{hash_selector}`")))
