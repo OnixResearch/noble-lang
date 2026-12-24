@@ -37,7 +37,7 @@ use noble_verify_core::npkg_v3_core::{
     E_RELEASE_DEV_KEY_FORBIDDEN, E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
 };
 use noble_verify_core::ports::NoStdLeanKernel;
-use noble_verify_core::pqc_lms::{HssPublicKey, HssSignature, LmsPublicKey, LmsSignature};
+use noble_verify_core::pqc_lms::{LmsPublicKey, LmsSignature};
 use noble_verify_core::{OptionBNoStdExprAst, MAX_DELTA_WIRE_BYTES};
 use noble_pcc_elf_core::npkg_header_core::NPKG_MAGIC_V3;
 use serde::Serialize;
@@ -382,6 +382,28 @@ pub fn convert_pcc_pubkey_to_core(pk: &PccLmsPublicKey) -> Result<LmsPublicKey, 
         .map_err(|e| werr("E_WITNESS_INVALID_PUBKEY", format!("LMS pubkey conversion failed: {e}")))
 }
 
+fn verify_npkg_v3_with_lms_policy(
+    npkg_bytes: &[u8],
+    pubkey: &LmsPublicKey,
+    signature: &LmsSignature,
+    custody: ReleaseKeyCustodyProfile,
+    base_checkpoint: &BaseEnvCheckpoint,
+    expected_statements: Option<&BTreeMap<(String, String), OptionBNoStdExprAst>>,
+    symbol_bindings: Option<&BTreeMap<(String, String), DeltaCodeBinding>>,
+) -> Result<VerifiedNpkgV3Witness, WitnessCheckError> {
+    verify_npkg_v3_with_nostd_replay(
+        npkg_bytes,
+        &NpkgV3Auth::PinnedLmsSignatureV3 { pubkey, signature, custody },
+        &NpkgV3ReplayPolicy {
+            base_checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements,
+            symbol_bindings,
+            limits: KernelCheckLimits::default_nostd(),
+        },
+    )
+}
+
 /// Verifies a `.npkg` v3 container with a 1-level LMS key + statement-bound `NoStdLeanKernel`
 /// replay. Statement binding alone never admits (status
 /// [`NPKG_REPLAYED_STATEMENT_ONLY_STATUS`]); use [`verify_npkg_v3_with_lms_code_bound`] to admit.
@@ -393,21 +415,7 @@ pub fn verify_npkg_v3_with_lms_bound(
     base_checkpoint: &BaseEnvCheckpoint,
     expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
 ) -> Result<VerifiedNpkgV3Witness, WitnessCheckError> {
-    verify_npkg_v3_with_nostd_replay(
-        npkg_bytes,
-        &NpkgV3Auth::PinnedLmsSignatureV3 {
-            pubkey,
-            signature,
-            custody,
-        },
-        &NpkgV3ReplayPolicy {
-            base_checkpoint,
-            expected_symbol_spec_ids: None,
-            expected_statements: Some(expected_statements),
-            symbol_bindings: None,
-            limits: KernelCheckLimits::default_nostd(),
-        },
-    )
+    verify_npkg_v3_with_lms_policy(npkg_bytes, pubkey, signature, custody, base_checkpoint, Some(expected_statements), None)
 }
 
 /// Verifies a `.npkg` v3 container with a 1-level LMS key, consumer statements AND consumer code
@@ -421,49 +429,7 @@ pub fn verify_npkg_v3_with_lms_code_bound(
     expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
     symbol_bindings: &BTreeMap<(String, String), DeltaCodeBinding>,
 ) -> Result<VerifiedNpkgV3Witness, WitnessCheckError> {
-    verify_npkg_v3_with_nostd_replay(
-        npkg_bytes,
-        &NpkgV3Auth::PinnedLmsSignatureV3 {
-            pubkey,
-            signature,
-            custody,
-        },
-        &NpkgV3ReplayPolicy {
-            base_checkpoint,
-            expected_symbol_spec_ids: None,
-            expected_statements: Some(expected_statements),
-            symbol_bindings: Some(symbol_bindings),
-            limits: KernelCheckLimits::default_nostd(),
-        },
-    )
-}
-
-/// Verifies a `.npkg` v3 container with a 2-level HSS key, consumer statements AND consumer code
-/// bindings: the only HSS entry point whose witness can be `spec_verified` and `admitted`.
-pub fn verify_npkg_v3_with_hss_code_bound(
-    npkg_bytes: &[u8],
-    pubkey: &HssPublicKey,
-    signature: &HssSignature,
-    custody: ReleaseKeyCustodyProfile,
-    base_checkpoint: &BaseEnvCheckpoint,
-    expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
-    symbol_bindings: &BTreeMap<(String, String), DeltaCodeBinding>,
-) -> Result<VerifiedNpkgV3Witness, WitnessCheckError> {
-    verify_npkg_v3_with_nostd_replay(
-        npkg_bytes,
-        &NpkgV3Auth::PinnedHssSignatureV3 {
-            pubkey,
-            signature,
-            custody,
-        },
-        &NpkgV3ReplayPolicy {
-            base_checkpoint,
-            expected_symbol_spec_ids: None,
-            expected_statements: Some(expected_statements),
-            symbol_bindings: Some(symbol_bindings),
-            limits: KernelCheckLimits::default_nostd(),
-        },
-    )
+    verify_npkg_v3_with_lms_policy(npkg_bytes, pubkey, signature, custody, base_checkpoint, Some(expected_statements), Some(symbol_bindings))
 }
 
 /// Verifies a `.npkg` v3 container with a 1-level LMS key + unconditional `NoStdLeanKernel` replay.
@@ -474,21 +440,7 @@ pub fn verify_npkg_v3_with_lms(
     custody: ReleaseKeyCustodyProfile,
     base_checkpoint: &BaseEnvCheckpoint,
 ) -> Result<VerifiedNpkgV3Witness, WitnessCheckError> {
-    verify_npkg_v3_with_nostd_replay(
-        npkg_bytes,
-        &NpkgV3Auth::PinnedLmsSignatureV3 {
-            pubkey,
-            signature,
-            custody,
-        },
-        &NpkgV3ReplayPolicy {
-            base_checkpoint,
-            expected_symbol_spec_ids: None,
-            expected_statements: None,
-            symbol_bindings: None,
-            limits: KernelCheckLimits::default_nostd(),
-        },
-    )
+    verify_npkg_v3_with_lms_policy(npkg_bytes, pubkey, signature, custody, base_checkpoint, None, None)
 }
 
 fn read_bounded_bytes(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, WitnessCheckError> {
