@@ -240,7 +240,7 @@ fn print_usage() {
            run <ARTIFACT.npkg> [args...]\n\
                Fail-closed spec_verified admission and zero-unsafe W^X RX sealing (refuses .unpkg with E_UNPKG_EXECUTION_FORBIDDEN).\n\
            ouroboros <bootstrap|verify|status> [args...]\n\
-               Deploy, audit, or inspect the 10-node Self-Hosted Ouroboros Noble Store DAG (.npkg v3 CAS,\n\
+               Deploy, audit, or inspect the 14-node Self-Hosted Ouroboros Noble Store DAG (.npkg v3 CAS,\n\
                Gen-1 -> Gen-2 zero-reproof hot-swap, 4-way fixed-point receipt) via noble-store-core.\n\
          \n\
          Unified workflow & sibling-binary dispatchers (strict Command::new forwarding, never sh -c):\n\
@@ -8431,6 +8431,8 @@ fn cmd_ouroboros(args: &[String]) -> Result<(), CliError> {
                 "total_stack_bytes": bundle.snapshot.total_stack_bytes(),
                 "total_step_bound": bundle.snapshot.total_step_bound(),
                 "min_ct_level": bundle.snapshot.min_ct_level(),
+                "hotswap_count": bundle.snapshot.hotswap_count(),
+                "supported_isas": bundle.snapshot.supported_isas(),
                 "parent_reproofs_required": bundle.snapshot.parent_reproofs_required(),
                 "hotswap": {
                     "node_id": bundle.hotswap.node_id(),
@@ -8519,6 +8521,8 @@ fn cmd_ouroboros(args: &[String]) -> Result<(), CliError> {
                 "cas_blob_count": bundle.cas_blobs.len(),
                 "kernel_sources_loaded_from_disk": loaded,
                 "hotswap_step_reduction": bundle.hotswap.step_reduction(),
+                "hotswap_count": bundle.snapshot.hotswap_count(),
+                "supported_isas": bundle.snapshot.supported_isas(),
                 "parent_reproofs_required": bundle.snapshot.parent_reproofs_required(),
                 "root_merkle_blake3": encode_hex(bundle.snapshot.root_merkle_blake3()),
                 "receipt_blake3": encode_hex(bundle.receipt.receipt_blake3()),
@@ -8610,6 +8614,8 @@ fn cmd_ouroboros(args: &[String]) -> Result<(), CliError> {
                 "total_stack_bytes": verified.snapshot.total_stack_bytes(),
                 "total_step_bound": verified.snapshot.total_step_bound(),
                 "min_ct_level": verified.snapshot.min_ct_level(),
+                "hotswap_count": verified.snapshot.hotswap_count(),
+                "supported_isas": verified.snapshot.supported_isas(),
                 "parent_reproofs_required": verified.snapshot.parent_reproofs_required(),
                 "genesis_anchored": verified.receipt.genesis_anchored(),
                 "self_admitted": verified.receipt.self_admitted(),

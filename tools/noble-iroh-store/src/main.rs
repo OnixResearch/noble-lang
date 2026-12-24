@@ -78,8 +78,8 @@ fn print_usage() {
            rsi-market-hotswap   Run 4-round fixture (`x86ZeroRet`) Superopt Market -> live SpecHandle W^X hot-swap -> SP 800-208 LMS revocation rollback (`--json`, `--out <FILE>`; use `foundry-run --standard blake3` for real BLAKE3 ISA-refinement)\n\
            resolve-spec         Resolve a caller identity (--data-dir, --spec-id, --contract-id, --abi-id, optional repeatable --peer) against local DiskStore + live Iroh QUIC peers and monotonically hot-swap the strictly best verified impl into --slot-dir (default <data-dir>/spec_slots) with zero caller hash churn\n\
            export-store-bridge  Export verified committed slots from --data-dir into a static noble-content-store/v1 mirror under --out-dir (recomputing every BLAKE3 digest fail-closed)\n\
-           ouroboros-bootstrap  Populate a content-addressed Noble Store dir (--store-dir <DIR> [--repo-root <DIR>]) with the 10-node Self-Hosted Ouroboros Store DAG, run Gen-1 -> Gen-2 v_blake3 zero-reproof hot-swap (468 -> 370 steps), and write deterministic JSON receipt\n\
-           ouroboros-verify     Fail-closed audit of a deployed Ouroboros Store dir (--store-dir <DIR>) re-verifying all .npkg v3 CAS blobs, DAG Merkle root, and 4-way fixed-point receipt\n\n\
+           ouroboros-bootstrap  Populate a content-addressed Noble Store dir (--store-dir <DIR> [--repo-root <DIR>]) with the 14-node Self-Hosted Ouroboros Store DAG, run Gen-1 -> Gen-2 v_blake3 zero-reproof hot-swap (468 -> 370 steps), and write deterministic JSON receipt\n\
+           ouroboros-verify     Fail-closed audit of a deployed Ouroboros Store dir (--store-dir <DIR>) re-verifying all .npkg v3 CAS blobs, DAG Merkle root, cross-ISA manifest, and 4-way fixed-point receipt\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            package-so   `noble-witness-check verify-package-so --require-replayed`\n\
@@ -3215,6 +3215,8 @@ fn cmd_ouroboros_bootstrap(args: &[String]) -> Result<(), String> {
         "hotswap_code_bytes": format!("{}->{}", bundle.hotswap.old_code_bytes(), bundle.hotswap.new_code_bytes()),
         "hotswap_steps": format!("{}->{}", bundle.hotswap.old_step_bound(), bundle.hotswap.new_step_bound()),
         "hotswap_step_reduction": bundle.hotswap.step_reduction(),
+        "hotswap_count": bundle.snapshot.hotswap_count(),
+        "supported_isas": bundle.snapshot.supported_isas(),
         "parent_reproofs_required": bundle.snapshot.parent_reproofs_required(),
         "root_merkle_blake3": encode_hex(bundle.snapshot.root_merkle_blake3()),
         "total_stack_bytes": bundle.snapshot.total_stack_bytes(),
@@ -3280,6 +3282,8 @@ fn cmd_ouroboros_verify(args: &[String]) -> Result<(), String> {
         "total_stack_bytes": verified.snapshot.total_stack_bytes(),
         "total_step_bound": verified.snapshot.total_step_bound(),
         "min_ct_level": verified.snapshot.min_ct_level(),
+        "hotswap_count": verified.snapshot.hotswap_count(),
+        "supported_isas": verified.snapshot.supported_isas(),
         "parent_reproofs_required": verified.snapshot.parent_reproofs_required(),
         "genesis_anchored": verified.receipt.genesis_anchored(),
         "self_admitted": verified.receipt.self_admitted(),

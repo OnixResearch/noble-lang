@@ -33,6 +33,7 @@ pub struct VerifiedAdmission {
     executable_entry_vaddr: Option<u64>,
     is_live_replayed: bool,
     is_independent_kernel_verified: bool,
+    verus_genesis_witness_count: usize,
     symbols: Vec<crate::rpc::protocol::SymbolWireEntry>,
     symtab_json: String,
 }
@@ -51,6 +52,7 @@ impl VerifiedAdmission {
     pub const fn executable_entry_vaddr(&self) -> Option<u64> { self.executable_entry_vaddr }
     pub const fn is_live_replayed(&self) -> bool { self.is_live_replayed }
     pub const fn is_independent_kernel_verified(&self) -> bool { self.is_independent_kernel_verified }
+    pub const fn verus_genesis_witness_count(&self) -> usize { self.verus_genesis_witness_count }
     pub fn symbols(&self) -> &[crate::rpc::protocol::SymbolWireEntry] { &self.symbols }
     pub fn symtab_json(&self) -> &str { &self.symtab_json }
 
@@ -305,18 +307,24 @@ pub fn verify_npkg_bytes<'a>(
         executable_entry_vaddr,
         is_live_replayed: witness.live_replayed(),
         is_independent_kernel_verified: witness.independent_kernel_verified(),
+        verus_genesis_witness_count: 0,
         symbols,
         symtab_json,
     };
     Ok((admission, payload))
 }
 
+/// Fail-closed error code returned when `.npkg` v3 daemon admission lacks a verified Verus
+/// `GenesisCodeBoundWitness`.
+pub const E_EXECD_VERUS_GENESIS_WITNESS_MISSING: &str = "E_EXECD_VERUS_GENESIS_WITNESS_MISSING";
+
 /// Production `.npkg` v3 daemon admission with UNCONDITIONAL `#![no_std]` `NoStdLeanKernel`
 /// CIC replay of 100% of embedded per-symbol `NLD1` proof deltas before any RX mapping
 /// (`r[NPKGV3-LOADER-01]`, `r[RELDEF-KEYS-01]`).
 ///
 /// Rejects legacy unreplayed v1/v2 containers (`E_NPKG_LEGACY_UNREPLAYED_RETIRED`),
-/// dev CI keys in production custody (`E_RELEASE_DEV_KEY_FORBIDDEN`), and compromised-key
+/// dev CI keys in production custody (`E_RELEASE_DEV_KEY_FORBIDDEN`), missing Verus
+/// `GenesisCodeBoundWitness`es (`E_EXECD_VERUS_GENESIS_WITNESS_MISSING`), and compromised-key
 /// forgeries fail-closed before minting [`VerifiedAdmission`]. A validly signed forgery is
 /// caught because `policy` is an `NpkgV3AdmissionPolicy`, whose statements and code bindings are
 /// required fields: each theorem must be about the symbol's exact bytes under the
@@ -330,6 +338,12 @@ pub fn verify_npkg_v3_bytes_for_daemon<'a>(
     let admitted =
         noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit(npkg_bytes, auth, policy)
             .map_err(|e| crate::error::Failure::new(e.code, e.message))?;
+    if admitted.verus_genesis_witness_count() < 1 {
+        return Err(crate::error::Failure::new(
+            E_EXECD_VERUS_GENESIS_WITNESS_MISSING,
+            "npkg v3 daemon admission requires >= 1 Verus GenesisCodeBoundWitness",
+        ));
+    }
     let admission = build_v3_daemon_admission(npkg_bytes, &admitted, false)?;
     Ok((admission, admitted.view().structure().payload_slice()))
 }
@@ -367,6 +381,24 @@ fn build_v3_daemon_admission(
     con_ron_verified: bool,
 ) -> Result<VerifiedAdmission, crate::error::Failure> {
     let s = admitted.view().structure();
+    let verus_genesis_witness_count = admitted.verus_genesis_witness_count();
+    if verus_genesis_witness_count < 1
+        || verus_genesis_witness_count != s.symbols().len()
+        || !admitted.verus_genesis_witnesses().iter().all(|w| {
+            w.single_container_npkg_v3()
+                && w.thm_references_code_def()
+                && w.dev_key_rejected()
+                && w.code_len() > 0
+        })
+    {
+        return Err(crate::error::Failure::new(
+            E_EXECD_VERUS_GENESIS_WITNESS_MISSING,
+            format!(
+                "npkg v3 daemon admission requires valid Verus GenesisCodeBoundWitnesses for all {} symbol(s) (got {verus_genesis_witness_count})",
+                s.symbols().len()
+            ),
+        ));
+    }
     let payload = s.payload_slice();
     let executable_entry_vaddr = if payload.starts_with(&noble_pcc_core::elf64_loader::ELF_MAGIC) {
         let target_isa = match s
@@ -431,6 +463,7 @@ fn build_v3_daemon_admission(
         executable_entry_vaddr,
         is_live_replayed: true,
         is_independent_kernel_verified: con_ron_verified || admitted.view().independent_kernel_verified(),
+        verus_genesis_witness_count,
         symbols,
         symtab_json,
     })

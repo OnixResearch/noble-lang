@@ -6,16 +6,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use noble_store_core::ouroboros_store::{
-    bootstrap_canonical_ouroboros_deployment, build_npkg_v3_cas_envelope, canonical_node_spec,
-    derive_node_4layer_identities, verify_ouroboros_manifest_and_blobs, FourWayParityDigests,
-    GenesisAnchor, OuroborosDagSnapshot, OuroborosFixedPointReceipt, OuroborosNodeEnvelopeInput,
+    bootstrap_canonical_ouroboros_deployment, bootstrap_canonical_ouroboros_multigen_deployment,
+    build_npkg_v3_cas_envelope, canonical_node_spec, derive_node_4layer_identities,
+    verify_ouroboros_manifest_and_blobs, FourWayParityDigests, GenesisAnchor,
+    OuroborosDagSnapshot, OuroborosFixedPointReceipt, OuroborosNodeEnvelopeInput,
     OuroborosStoreNode, E_OUROBOROS_CT_DOWNGRADE, E_OUROBOROS_FOUR_WAY_DIVERGENCE,
-    E_OUROBOROS_MANIFEST_TAMPERED, E_OUROBOROS_NON_NPKG_V3_CONTAINER, E_OUROBOROS_SPEC_ID_MISMATCH,
-    E_OUROBOROS_STACK_WIDENING, E_OUROBOROS_STEP_REGRESSION, E_OUROBOROS_UNANCHORED_CIRCULAR,
-    E_OUROBOROS_UNBOUND_CODE, NPKG_V3_CONTAINER_MAGIC, OUROBOROS_CANONICAL_NODES,
-    OUROBOROS_STORE_TCB_NODE_COUNT, OUROBOROS_V_BLAKE3_GEN1_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN1_STEPS, OUROBOROS_V_BLAKE3_GEN2_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN2_STEPS,
+    E_OUROBOROS_GENERATION_REGRESSION, E_OUROBOROS_MANIFEST_TAMPERED,
+    E_OUROBOROS_NON_NPKG_V3_CONTAINER, E_OUROBOROS_SPEC_ID_MISMATCH, E_OUROBOROS_STACK_WIDENING,
+    E_OUROBOROS_STEP_REGRESSION, E_OUROBOROS_UNANCHORED_CIRCULAR, E_OUROBOROS_UNBOUND_CODE,
+    NPKG_V3_CONTAINER_MAGIC, OUROBOROS_CANONICAL_NODES, OUROBOROS_STORE_TCB_NODE_COUNT,
+    OUROBOROS_SUPPORTED_ISAS, OUROBOROS_V_BLAKE3_GEN1_CODE_BYTES, OUROBOROS_V_BLAKE3_GEN1_STEPS,
+    OUROBOROS_V_BLAKE3_GEN2_CODE_BYTES, OUROBOROS_V_BLAKE3_GEN2_STEPS,
+    OUROBOROS_V_BLAKE3_GEN3_CODE_BYTES, OUROBOROS_V_BLAKE3_GEN3_STEPS,
 };
 
 fn repo_root() -> PathBuf {
@@ -100,30 +102,43 @@ fn build_gen1_nodes_from_real_kernels(
 }
 
 #[test]
-fn ouroboros_full_10node_live_deploy_hotswap_and_fixed_point_e2e() {
+fn ouroboros_full_14node_live_deploy_multigen_hotswap_and_fixed_point_e2e() {
+    assert_eq!(OUROBOROS_STORE_TCB_NODE_COUNT, 14);
     let sources = load_real_repo_nssa_kernels();
+    assert_eq!(sources.len(), 14);
     let anchor = GenesisAnchor::pinned_noble_genesis().expect("pinned genesis anchor");
     assert!(anchor.is_anchored());
 
     let (gen1_nodes, ids) = build_gen1_nodes_from_real_kernels(&sources);
     let mut dag = OuroborosDagSnapshot::assemble(&anchor, gen1_nodes)
-        .expect("assemble canonical 10-node Ouroboros Store DAG");
+        .expect("assemble canonical 14-node Ouroboros Store DAG");
 
+    assert_eq!(dag.node_count(), 14);
     assert_eq!(dag.node_count(), OUROBOROS_STORE_TCB_NODE_COUNT);
     assert!(dag.genesis_anchored());
     assert_eq!(dag.parent_reproofs_required(), 0);
+    assert_eq!(dag.hotswap_count(), 0);
+    assert_eq!(dag.supported_isas(), &OUROBOROS_SUPPORTED_ISAS);
+    assert_eq!(dag.supported_isas(), &["x86_64", "aarch64", "riscv64"]);
 
-    // Verify Verus topological ordering: all 5 verifier leaves precede `v_admit_root`,
-    // and `v_admit_root` precedes all 4 self-hosted compiler/store validators.
+    // Verify Verus topological ordering across all 14 nodes:
+    // - `v_blake3 < v_blake3_tree < v_admit_root`
+    // - `v_lms_hss < v_lms_ct_eq < v_admit_root`
+    // - all 7 verifier waist sub-nodes precede `v_admit_root`
+    // - `v_admit_root` precedes all 6 self-hosted compiler/store validators.
     let topo = dag.topological_order();
     let pos = |id: &str| topo.iter().position(|n| n == id).expect("node in topo");
     let root_pos = pos("v_admit_root");
+    assert!(pos("v_blake3") < pos("v_blake3_tree"));
+    assert!(pos("v_lms_hss") < pos("v_lms_ct_eq"));
     for leaf in [
         "v_blake3",
         "v_lms_hss",
         "v_elf_npkg_parse",
         "v_nld1_bind",
         "v_cic_kernel",
+        "v_blake3_tree",
+        "v_lms_ct_eq",
     ] {
         assert!(pos(leaf) < root_pos, "leaf `{leaf}` must precede v_admit_root");
     }
@@ -132,6 +147,8 @@ fn ouroboros_full_10node_live_deploy_hotswap_and_fixed_point_e2e() {
         "tv_cfg_regalloc",
         "tv_peephole_equiv",
         "tv_dag_link",
+        "tv_autovec_equiv",
+        "noble_hygiene_scan",
     ] {
         assert!(
             root_pos < pos(validator),
@@ -147,7 +164,7 @@ fn ouroboros_full_10node_live_deploy_hotswap_and_fixed_point_e2e() {
     assert_eq!(v_blake3_before.step_bound(), OUROBOROS_V_BLAKE3_GEN1_STEPS);
     assert_eq!(v_blake3_before.generation(), 1);
 
-    // Execute live Gen-1 (473 B / 468 steps) -> Gen-2 (427 B / 370 steps) v_blake3 zero-reproof hot-swap!
+    // Step 1: Execute live Gen-1 (473 B / 468 steps) -> Gen-2 (427 B / 370 steps) v_blake3 zero-reproof hot-swap!
     let (spec_id, contract_id, abi_id, src) = ids.get("v_blake3").expect("v_blake3 ids");
     let b3_spec = canonical_node_spec("v_blake3").expect("v_blake3 spec");
     let gen2_env = build_npkg_v3_cas_envelope(
@@ -178,58 +195,164 @@ fn ouroboros_full_10node_live_deploy_hotswap_and_fixed_point_e2e() {
     })
     .expect("Gen-2 v_blake3 node verifies");
 
-    let hs = dag
+    let hs1 = dag
         .hotswap_node_zero_reproof(&anchor, gen2_node)
-        .expect("O(1) zero-reproof leaf hot-swap must succeed");
+        .expect("O(1) Gen-1 -> Gen-2 zero-reproof leaf hot-swap must succeed");
 
-    assert_eq!(hs.node_id(), "v_blake3");
-    assert_eq!(hs.old_generation(), 1);
-    assert_eq!(hs.new_generation(), 2);
-    assert_eq!(hs.old_code_bytes(), 473);
-    assert_eq!(hs.new_code_bytes(), 427);
-    assert_eq!(hs.old_step_bound(), 468);
-    assert_eq!(hs.new_step_bound(), 370);
-    assert_eq!(hs.step_reduction(), 98);
-    assert_eq!(hs.parent_reproofs_required(), 0);
+    assert_eq!(hs1.node_id(), "v_blake3");
+    assert_eq!(hs1.old_generation(), 1);
+    assert_eq!(hs1.new_generation(), 2);
+    assert_eq!(hs1.old_code_bytes(), 473);
+    assert_eq!(hs1.new_code_bytes(), 427);
+    assert_eq!(hs1.old_step_bound(), 468);
+    assert_eq!(hs1.new_step_bound(), 370);
+    assert_eq!(hs1.step_reduction(), 98);
+    assert_eq!(hs1.parent_reproofs_required(), 0);
     assert_eq!(dag.parent_reproofs_required(), 0);
     assert_eq!(dag.hotswap_count(), 1);
     assert_eq!(dag.total_stack_bytes(), gen1_total_stack);
     assert_eq!(dag.total_step_bound(), gen1_total_steps - 98);
     assert_ne!(dag.root_merkle_blake3(), &gen1_root_merkle);
-    assert_eq!(hs.old_root_merkle_blake3(), &gen1_root_merkle);
-    assert_eq!(hs.new_root_merkle_blake3(), dag.root_merkle_blake3());
+    assert_eq!(hs1.old_root_merkle_blake3(), &gen1_root_merkle);
+    assert_eq!(hs1.new_root_merkle_blake3(), dag.root_merkle_blake3());
 
-    // Mint & verify 4-way OuroborosFixedPointReceipt.
-    let parity = FourWayParityDigests::canonical_agreeing(&anchor, &dag);
-    let receipt = OuroborosFixedPointReceipt::certify_fixed_point(&anchor, &dag, parity)
-        .expect("4-way fixed-point receipt must certify");
-    assert!(receipt.genesis_anchored());
-    assert!(receipt.self_admitted());
-    assert!(receipt.four_way_parity());
-    assert_eq!(receipt.node_count(), OUROBOROS_STORE_TCB_NODE_COUNT);
-    assert_eq!(receipt.parent_reproofs_required(), 0);
-    assert!(receipt.verify_receipt_digest());
+    let gen2_root_merkle = *dag.root_merkle_blake3();
 
-    // Verify full bootstrap + disk-manifest round-trip + tamper rejection.
+    // Mint & verify Gen-2 4-way OuroborosFixedPointReceipt and single-swap bootstrap parity.
+    let gen2_parity = FourWayParityDigests::canonical_agreeing(&anchor, &dag);
+    let gen2_receipt = OuroborosFixedPointReceipt::certify_fixed_point(&anchor, &dag, gen2_parity)
+        .expect("Gen-2 4-way fixed-point receipt must certify");
+    assert!(gen2_receipt.genesis_anchored());
+    assert!(gen2_receipt.self_admitted());
+    assert!(gen2_receipt.four_way_parity());
+    assert_eq!(gen2_receipt.node_count(), 14);
+    assert_eq!(gen2_receipt.hotswap_count(), 1);
+    assert_eq!(gen2_receipt.supported_isas(), &OUROBOROS_SUPPORTED_ISAS);
+    assert_eq!(gen2_receipt.parent_reproofs_required(), 0);
+    assert!(gen2_receipt.verify_receipt_digest());
+
     let bundle = bootstrap_canonical_ouroboros_deployment(&anchor, &sources)
-        .expect("bootstrap canonical ouroboros deployment");
-    assert_eq!(bundle.snapshot.root_merkle_blake3(), dag.root_merkle_blake3());
-    assert_eq!(bundle.receipt.receipt_blake3(), receipt.receipt_blake3());
+        .expect("bootstrap canonical 14-node ouroboros deployment");
+    assert_eq!(bundle.snapshot.root_merkle_blake3(), &gen2_root_merkle);
+    assert_eq!(bundle.receipt.receipt_blake3(), gen2_receipt.receipt_blake3());
     assert_eq!(bundle.hotswap.step_reduction(), 98);
+    assert_eq!(bundle.snapshot.hotswap_count(), 1);
+    assert_eq!(bundle.receipt.hotswap_count(), 1);
+    assert_eq!(bundle.receipt.supported_isas(), &OUROBOROS_SUPPORTED_ISAS);
 
-    let verified = verify_ouroboros_manifest_and_blobs(&bundle.manifest, &bundle.cas_blobs)
-        .expect("manifest & CAS blobs round-trip verification must pass");
-    assert_eq!(verified.receipt.receipt_blake3(), receipt.receipt_blake3());
+    let verified_gen2 = verify_ouroboros_manifest_and_blobs(&bundle.manifest, &bundle.cas_blobs)
+        .expect("Gen-2 manifest & CAS blobs round-trip verification must pass");
+    assert_eq!(verified_gen2.receipt.receipt_blake3(), gen2_receipt.receipt_blake3());
+    assert_eq!(verified_gen2.snapshot.hotswap_count(), 1);
+    assert_eq!(verified_gen2.snapshot.supported_isas(), &OUROBOROS_SUPPORTED_ISAS);
+
+    // Step 2: Chain Gen-2 (427 B / 370 steps) -> Gen-3 (398 B / 352 steps) zero-reproof leaf hot-swap!
+    let gen3_env = build_npkg_v3_cas_envelope(
+        "v_blake3",
+        3,
+        spec_id,
+        contract_id,
+        abi_id,
+        src,
+        OUROBOROS_V_BLAKE3_GEN3_CODE_BYTES,
+        b3_spec.gen1_stack_bytes,
+        OUROBOROS_V_BLAKE3_GEN3_STEPS,
+        b3_spec.gen1_ct_level,
+    );
+    let gen3_node = OuroborosStoreNode::verify_envelope(OuroborosNodeEnvelopeInput {
+        node_id: "v_blake3",
+        cas_envelope_bytes: &gen3_env,
+        spec_id: *spec_id,
+        contract_id: *contract_id,
+        abi_id: *abi_id,
+        code_bytes: OUROBOROS_V_BLAKE3_GEN3_CODE_BYTES,
+        stack_bytes: b3_spec.gen1_stack_bytes,
+        step_bound: OUROBOROS_V_BLAKE3_GEN3_STEPS,
+        ct_level: b3_spec.gen1_ct_level,
+        generation: 3,
+        code_bound: true,
+        parent_deps: Vec::new(),
+    })
+    .expect("Gen-3 v_blake3 node verifies");
+
+    let hs2 = dag
+        .hotswap_node_zero_reproof(&anchor, gen3_node)
+        .expect("O(1) Gen-2 -> Gen-3 zero-reproof leaf hot-swap must succeed");
+
+    assert_eq!(hs2.node_id(), "v_blake3");
+    assert_eq!(hs2.old_generation(), 2);
+    assert_eq!(hs2.new_generation(), 3);
+    assert_eq!(hs2.old_code_bytes(), 427);
+    assert_eq!(hs2.new_code_bytes(), 398);
+    assert_eq!(hs2.old_step_bound(), 370);
+    assert_eq!(hs2.new_step_bound(), 352);
+    assert_eq!(hs2.step_reduction(), 18);
+    assert_eq!(hs2.parent_reproofs_required(), 0);
+    assert_eq!(dag.parent_reproofs_required(), 0);
+    assert_eq!(dag.hotswap_count(), 2);
+    assert_eq!(dag.total_stack_bytes(), gen1_total_stack);
+    assert_eq!(dag.total_step_bound(), gen1_total_steps - 98 - 18);
+    assert_ne!(dag.root_merkle_blake3(), &gen2_root_merkle);
+    assert_eq!(hs2.old_root_merkle_blake3(), &gen2_root_merkle);
+    assert_eq!(hs2.new_root_merkle_blake3(), dag.root_merkle_blake3());
+
+    // Mint & verify Gen-3 4-way OuroborosFixedPointReceipt and multi-gen bootstrap parity.
+    let gen3_parity = FourWayParityDigests::canonical_agreeing(&anchor, &dag);
+    let gen3_receipt = OuroborosFixedPointReceipt::certify_fixed_point(&anchor, &dag, gen3_parity)
+        .expect("Gen-3 4-way fixed-point receipt must certify");
+    assert!(gen3_receipt.genesis_anchored());
+    assert!(gen3_receipt.self_admitted());
+    assert!(gen3_receipt.four_way_parity());
+    assert_eq!(gen3_receipt.node_count(), 14);
+    assert_eq!(gen3_receipt.hotswap_count(), 2);
+    assert_eq!(gen3_receipt.supported_isas(), &OUROBOROS_SUPPORTED_ISAS);
+    assert_eq!(gen3_receipt.parent_reproofs_required(), 0);
+    assert!(gen3_receipt.verify_receipt_digest());
+    assert_ne!(gen3_receipt.receipt_blake3(), gen2_receipt.receipt_blake3());
+
+    let multigen_bundle = bootstrap_canonical_ouroboros_multigen_deployment(&anchor, &sources)
+        .expect("bootstrap canonical 14-node multi-gen ouroboros deployment");
+    assert_eq!(multigen_bundle.snapshot.root_merkle_blake3(), dag.root_merkle_blake3());
+    assert_eq!(multigen_bundle.snapshot.hotswap_count(), 2);
+    assert_eq!(multigen_bundle.receipt.receipt_blake3(), gen3_receipt.receipt_blake3());
+    assert_eq!(multigen_bundle.hotswap_gen1_to_gen2.step_reduction(), 98);
+    assert_eq!(multigen_bundle.hotswap_gen2_to_gen3.step_reduction(), 18);
+    assert_eq!(multigen_bundle.hotswap_gen2_to_gen3.parent_reproofs_required(), 0);
+
+    let verified_gen3 =
+        verify_ouroboros_manifest_and_blobs(&multigen_bundle.manifest, &multigen_bundle.cas_blobs)
+            .expect("Gen-3 manifest & CAS blobs round-trip verification must pass");
+    assert_eq!(verified_gen3.receipt.receipt_blake3(), gen3_receipt.receipt_blake3());
+    assert_eq!(verified_gen3.snapshot.hotswap_count(), 2);
+    assert_eq!(verified_gen3.receipt.hotswap_count(), 2);
+    assert_eq!(verified_gen3.receipt.supported_isas(), &OUROBOROS_SUPPORTED_ISAS);
 
     // Tamper 1 byte in a persisted `.npkg` v3 CAS blob -> must fail closed!
-    let mut tampered_blobs = bundle.cas_blobs.clone();
-    let target_key = bundle.manifest.nodes[0].cas_blob_blake3.clone();
+    let mut tampered_blobs = multigen_bundle.cas_blobs.clone();
+    let target_key = multigen_bundle.manifest.nodes[0].cas_blob_blake3.clone();
     let blob = tampered_blobs.get_mut(&target_key).expect("blob exists");
     let last = blob.len() - 1;
     blob[last] ^= 0x01;
-    let tamper_err = verify_ouroboros_manifest_and_blobs(&bundle.manifest, &tampered_blobs)
-        .expect_err("tampered CAS blob must fail closed");
+    let tamper_err =
+        verify_ouroboros_manifest_and_blobs(&multigen_bundle.manifest, &tampered_blobs)
+            .expect_err("tampered CAS blob must fail closed");
     assert_eq!(tamper_err.code, E_OUROBOROS_MANIFEST_TAMPERED);
+
+    // Tamper `supported_isas` in persisted manifest -> must fail closed!
+    let mut tampered_isa_manifest = multigen_bundle.manifest.clone();
+    tampered_isa_manifest.supported_isas = vec!["x86_64".to_string()];
+    let isa_err =
+        verify_ouroboros_manifest_and_blobs(&tampered_isa_manifest, &multigen_bundle.cas_blobs)
+            .expect_err("tampered supported_isas must fail closed");
+    assert_eq!(isa_err.code, E_OUROBOROS_MANIFEST_TAMPERED);
+
+    // Tamper `hotswap_count` in persisted manifest -> must fail closed!
+    let mut tampered_hs_manifest = multigen_bundle.manifest.clone();
+    tampered_hs_manifest.hotswap_count = 99;
+    let hs_err =
+        verify_ouroboros_manifest_and_blobs(&tampered_hs_manifest, &multigen_bundle.cas_blobs)
+            .expect_err("tampered hotswap_count must fail closed");
+    assert_eq!(hs_err.code, E_OUROBOROS_MANIFEST_TAMPERED);
 }
 
 #[test]
@@ -480,4 +603,69 @@ fn ouroboros_all_eight_fail_closed_negative_controls() {
     let err_parity = OuroborosFixedPointReceipt::certify_fixed_point(&anchor, &dag, diverged)
         .expect_err("4-way verdict divergence must fail closed");
     assert_eq!(err_parity.code, E_OUROBOROS_FOUR_WAY_DIVERGENCE);
+
+    // Negative Control 9: E_OUROBOROS_GENERATION_REGRESSION (replay Gen-1 -> Gen-1 and skip Gen-1 -> Gen-3)
+    let replay_gen1_env = build_npkg_v3_cas_envelope(
+        "v_blake3",
+        1,
+        spec_id,
+        contract_id,
+        abi_id,
+        src,
+        OUROBOROS_V_BLAKE3_GEN2_CODE_BYTES,
+        b3_spec.gen1_stack_bytes,
+        OUROBOROS_V_BLAKE3_GEN2_STEPS,
+        b3_spec.gen1_ct_level,
+    );
+    let replay_gen1_node = OuroborosStoreNode::verify_envelope(OuroborosNodeEnvelopeInput {
+        node_id: "v_blake3",
+        cas_envelope_bytes: &replay_gen1_env,
+        spec_id: *spec_id,
+        contract_id: *contract_id,
+        abi_id: *abi_id,
+        code_bytes: OUROBOROS_V_BLAKE3_GEN2_CODE_BYTES,
+        stack_bytes: b3_spec.gen1_stack_bytes,
+        step_bound: OUROBOROS_V_BLAKE3_GEN2_STEPS,
+        ct_level: b3_spec.gen1_ct_level,
+        generation: 1,
+        code_bound: true,
+        parent_deps: Vec::new(),
+    })
+    .expect("envelope valid before gen check");
+    let err_gen_replay = dag
+        .hotswap_node_zero_reproof(&anchor, replay_gen1_node)
+        .expect_err("non-increasing generation must fail closed");
+    assert_eq!(err_gen_replay.code, E_OUROBOROS_GENERATION_REGRESSION);
+
+    let skip_gen3_env = build_npkg_v3_cas_envelope(
+        "v_blake3",
+        3,
+        spec_id,
+        contract_id,
+        abi_id,
+        src,
+        OUROBOROS_V_BLAKE3_GEN3_CODE_BYTES,
+        b3_spec.gen1_stack_bytes,
+        OUROBOROS_V_BLAKE3_GEN3_STEPS,
+        b3_spec.gen1_ct_level,
+    );
+    let skip_gen3_node = OuroborosStoreNode::verify_envelope(OuroborosNodeEnvelopeInput {
+        node_id: "v_blake3",
+        cas_envelope_bytes: &skip_gen3_env,
+        spec_id: *spec_id,
+        contract_id: *contract_id,
+        abi_id: *abi_id,
+        code_bytes: OUROBOROS_V_BLAKE3_GEN3_CODE_BYTES,
+        stack_bytes: b3_spec.gen1_stack_bytes,
+        step_bound: OUROBOROS_V_BLAKE3_GEN3_STEPS,
+        ct_level: b3_spec.gen1_ct_level,
+        generation: 3,
+        code_bound: true,
+        parent_deps: Vec::new(),
+    })
+    .expect("envelope valid before Verus strict +1 gen check");
+    let err_gen_skip = dag
+        .hotswap_node_zero_reproof(&anchor, skip_gen3_node)
+        .expect_err("generation skip Gen-1 -> Gen-3 must fail closed via Verus");
+    assert_eq!(err_gen_skip.code, E_OUROBOROS_GENERATION_REGRESSION);
 }
