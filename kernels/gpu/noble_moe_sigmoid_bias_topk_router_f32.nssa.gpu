@@ -1,0 +1,82 @@
+// Noble SSA GPU Kernel -- arch_id = 81: Wave 22 Batched Sigmoid + Correction-Bias Top-K MoE Router (max_experts = 512)
+// Matches NemotronHTopkRouter (n_group=1, topk_group=1): s = sigmoid(logits), choice = s + e_score_correction_bias,
+// selects Top-K by choice, gathers un-biased s[best], optionally normalizes, and scales by routed_scaling_factor!
+// Grid: (batch, 1, 1), LocalSize: (1, 1, 1), PushConstants: [num_experts, top_k, norm_flag, scale_bits]
+
+gpu_kernel @noble_moe_sigmoid_bias_topk_router_f32 local_size(1, 1, 1) {
+    @buf(0) %logits : buf<f32>
+    @buf(1) %bias   : buf<f32>
+    @buf(2) %ids    : buf<u32>
+    @buf(3) %wts    : buf<f32>
+    @wg %scores : wg<f32>[512]
+    @wg %choice : wg<f32>[512]
+
+    %tok       = gpu.wg_id.x
+    %num_e     = pc.u32 0
+    %top_k     = pc.u32 1
+    %norm_flag = pc.u32 2
+    %r_scale   = pc.f32 3
+
+    %c0       = const.u32 0
+    %c1       = const.u32 1
+    %c512     = const.u32 512
+    %cf0      = const.f32 0.0
+    %cf1      = const.f32 1.0
+    %cf_eps   = const.f32 1.0e-20
+    %cf_n80   = const.f32 -80.0
+    %cf_80    = const.f32 80.0
+    %neg_big  = const.f32 -1.0e30
+    %log_base = u32.mul %tok, %num_e
+    %out_base = u32.mul %tok, %top_k
+
+    // Pass 1: sigmoid(logit) + correction bias
+    for (%i: u32 = %c0) bounded u32.ult %i, %num_e {
+        %li  = u32.add %log_base, %i
+        %vl  = buf.load %logits[%li]
+        %nl  = f32.neg %vl
+        %ncl = f32.clamp %nl, %cf_n80, %cf_80
+        %en  = f32.exp %ncl
+        %den = f32.add %cf1, %en
+        %sig = f32.div %cf1, %den
+        %bval = buf.load %bias[%i]
+        %ch  = f32.add %sig, %bval
+        wg.store %scores[%i], %sig
+        wg.store %choice[%i], %ch
+        %i_n = u32.add %i, %c1
+        next (%i_n)
+    }
+
+    // Pass 2: greedy Top-K selection by `choice` (storing true unbiased `scores[best_i]`)
+    for (%k: u32 = %c0, %ksum: f32 = %cf0) bounded u32.ult %k, %top_k {
+        for (%j: u32 = %c0, %bv: f32 = %neg_big, %bi: u32 = %c0) bounded u32.ult %j, %num_e {
+            %vc   = wg.load %choice[%j]
+            %gt   = f32.ogt %vc, %bv
+            %bv_n = select %gt, %vc, %bv
+            %bi_n = select %gt, %j, %bi
+            %j_n  = u32.add %j, %c1
+            next (%j_n, %bv_n, %bi_n)
+        }
+        wg.store %choice[%bi], %neg_big
+        %prob_k = wg.load %scores[%bi]
+        %ok     = u32.add %out_base, %k
+        buf.store %ids[%ok], %bi
+        buf.store %wts[%ok], %prob_k
+        %ksum_n = f32.add %ksum, %prob_k
+        %k_n    = u32.add %k, %c1
+        next (%k_n, %ksum_n)
+    }
+
+    // Pass 3: optional normalization + routed_scaling_factor
+    %do_norm  = u32.ne %norm_flag, %c0
+    %ksum_e   = f32.add %ksum, %cf_eps
+    %norm_sc  = f32.div %r_scale, %ksum_e
+    %eff_sc   = select %do_norm, %norm_sc, %r_scale
+    for (%n: u32 = %c0) bounded u32.ult %n, %top_k {
+        %on   = u32.add %out_base, %n
+        %vwn  = buf.load %wts[%on]
+        %vwns = f32.mul %vwn, %eff_sc
+        buf.store %wts[%on], %vwns
+        %n_n  = u32.add %n, %c1
+        next (%n_n)
+    }
+}

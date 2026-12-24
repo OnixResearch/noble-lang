@@ -59,6 +59,14 @@ pub const STATIC_33_NSSA_GPU_SOURCES: &[(u32, &str)] = &[
     (74, include_str!("../../../kernels/gpu/noble_batch_qk_norm_rope_meta_d128.nssa.gpu")),
     (75, include_str!("../../../kernels/gpu/noble_batch_k_norm_rope_q4_write_meta_d128.nssa.gpu")),
     (76, include_str!("../../../kernels/gpu/noble_batch_v_quant_q4_write_meta.nssa.gpu")),
+    (77, include_str!("../../../kernels/gpu/noble_relu2_f32.nssa.gpu")),
+    (78, include_str!("../../../kernels/gpu/noble_layernorm_batch_vec4_bf16.nssa.gpu")),
+    (79, include_str!("../../../kernels/gpu/noble_mamba2_conv1d_silu_batch.nssa.gpu")),
+    (80, include_str!("../../../kernels/gpu/noble_mamba2_ssd_gated_rmsnorm_batch.nssa.gpu")),
+    (81, include_str!("../../../kernels/gpu/noble_moe_sigmoid_bias_topk_router_f32.nssa.gpu")),
+    (82, include_str!("../../../kernels/gpu/noble_moe_batched_relu2_fc1_q4_uvec4_bf16.nssa.gpu")),
+    (83, include_str!("../../../kernels/gpu/noble_rwkv7_token_shift_lerp_batch.nssa.gpu")),
+    (84, include_str!("../../../kernels/gpu/noble_rwkv7_wkv7_delta_gnorm_batch.nssa.gpu")),
 ];
 
 /// Generate parameterized multi-row Q4 `uvec4` GEMV `.nssa.gpu` source sharing activation loads

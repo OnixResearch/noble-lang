@@ -72,9 +72,9 @@ fn find_lean_bin_dir() -> Option<String> {
 
 #[test]
 fn all_58_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
-    let bundle = pack_borealis_qwen3_full_nfat_v3().expect("pack 71-shader Borealis NFAT v3");
-    assert_eq!(bundle.slice_count, 71);
-    assert_eq!(bundle.slices.len(), 71);
+    let bundle = pack_borealis_qwen3_full_nfat_v3().expect("pack 79-shader Borealis NFAT v3");
+    assert_eq!(bundle.slice_count, 79);
+    assert_eq!(bundle.slices.len(), 79);
 
     let spirv_val = find_spirv_val();
     let tmp = std::env::temp_dir().join(format!("noble-qwen3-spvval-{}", std::process::id()));
@@ -127,18 +127,18 @@ fn all_58_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
     let last = bad.len() - 1;
     bad[last] ^= 0x01;
     assert!(
-        unpack_multi_nfat_v3_slice(&bad, 76, None).is_err(),
+        unpack_multi_nfat_v3_slice(&bad, 84, None).is_err(),
         "tampered NFAT v3 slice must fail closed"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
 
-    // Also pack & verify ALL 71 Apple Metal 3.1 MSL slices + ALL 71 Blackwell PTX 8.8 slices
-    // + Lean 4.35 GPU VC certificate across all 66 single-source .nssa.gpu compute kernels!
+    // Also pack & verify ALL 79 Apple Metal 3.1 MSL slices + ALL 79 Blackwell PTX 8.8 slices
+    // + Lean 4.35 GPU VC certificate across all 74 single-source .nssa.gpu compute kernels!
     let metal_bundle =
-        pack_apple_metal_universal_nfat_v3().expect("pack 71-slice Apple Metal 3.1 NFAT v3");
-    assert_eq!(metal_bundle.slice_count, 71);
-    assert_eq!(metal_bundle.slices.len(), 71);
+        pack_apple_metal_universal_nfat_v3().expect("pack 79-slice Apple Metal 3.1 NFAT v3");
+    assert_eq!(metal_bundle.slice_count, 79);
+    assert_eq!(metal_bundle.slices.len(), 79);
     for meta in &metal_bundle.slices {
         let pin = blake3::Hash::from_hex(&meta.msl_blake3).expect("metal slice hex");
         let msl = unpack_apple_metal_nfat_v3_slice(
@@ -160,9 +160,9 @@ fn all_58_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
     }
 
     let ptx_bundle = pack_blackwell_ptx88_universal_nfat_v3()
-        .expect("pack 71-slice Blackwell PTX 8.8 NFAT v3");
-    assert_eq!(ptx_bundle.slice_count, 71);
-    assert_eq!(ptx_bundle.slices.len(), 71);
+        .expect("pack 79-slice Blackwell PTX 8.8 NFAT v3");
+    assert_eq!(ptx_bundle.slice_count, 79);
+    assert_eq!(ptx_bundle.slices.len(), 79);
     for meta in &ptx_bundle.slices {
         let pin = blake3::Hash::from_hex(&meta.ptx_blake3).expect("ptx slice hex");
         let ptx = unpack_blackwell_ptx88_nfat_v3_slice(
@@ -181,7 +181,7 @@ fn all_58_borealis_universal_spirv15_shaders_pass_khronos_spirv_val() {
             ptx.into_bytes(),
         ));
     }
-    assert_eq!(owned_fn_payloads.len(), 213);
+    assert_eq!(owned_fn_payloads.len(), 237);
 
     let vc_reports: Vec<_> = all_49_nssa_gpu_compute_sources()
         .into_iter()
@@ -466,7 +466,7 @@ fn verify_composable_store_fn_chains_ratchet(
             bytes: bytes.as_slice(),
         })
         .collect();
-    assert_eq!(fn_inputs.len(), 213);
+    assert_eq!(fn_inputs.len(), 237);
 
     let payload = UniversalGpuNobleStorePayload {
         npkg_v3_bytes: b"noble-ratchet-npkg-v3-fixture",
@@ -479,23 +479,23 @@ fn verify_composable_store_fn_chains_ratchet(
         lut_meaning_pin_bytes: &[0x11; 32],
         xnor_meaning_pin_bytes: &[0x22; 32],
         gpu_vcgen_lean_cert_bytes: gpu_vc_lean_cert_bytes,
-        spirv_slice_count: 71,
-        metal_slice_count: 71,
-        ptx_slice_count: 71,
+        spirv_slice_count: 79,
+        metal_slice_count: 79,
+        ptx_slice_count: 79,
         fn_inputs,
     };
 
-    // 1. Publish all 213 standalone per-function castore nodes + all 12 composable hash-chained DAGs + 6 NSSA fusions
+    // 1. Publish all 237 standalone per-function castore nodes + all 12 composable hash-chained DAGs + 6 NSSA fusions
     let rep1 = publish_universal_gpu_to_noble_store(&store_dir, &payload)
         .expect("publish composable Noble Store v2");
-    assert_eq!(rep1.fn_nodes_total, 213);
+    assert_eq!(rep1.fn_nodes_total, 237);
     assert_eq!(rep1.fn_chains_total, 12);
     assert_eq!(rep1.manifest.fn_fusions.len(), 6);
 
     // 2. Hostile-store roundtrip: verify EVERY function blob byte-for-byte & EVERY hash chain & fusion!
     let rt1 = verify_noble_store_hostile_roundtrip(&store_dir)
-        .expect("hostile-store roundtrip of 213 fn nodes + 12 composed hash chains + 6 fusions");
-    assert_eq!(rt1.fn_blobs.len(), 213);
+        .expect("hostile-store roundtrip of 237 fn nodes + 12 composed hash chains + 6 fusions");
+    assert_eq!(rt1.fn_blobs.len(), 237);
     assert_eq!(rt1.composed_chains.len(), 12);
     assert_eq!(rt1.manifest.fn_fusions.len(), 6);
     for (target, arch_id, _spirv_arch_id, entry_name, bytes) in owned_fn_payloads {
@@ -534,8 +534,8 @@ fn verify_composable_store_fn_chains_ratchet(
     let rep2 = publish_universal_gpu_to_noble_store(&store_dir, &payload2)
         .expect("republish single-kernel hot-swap into same MantleFsStore");
     assert_eq!(
-        rep2.fn_nodes_reused, 212,
-        "212 of 213 unchanged function castore envelopes MUST deduplicate in Noble Store"
+        rep2.fn_nodes_reused, 236,
+        "236 of 237 unchanged function castore envelopes MUST deduplicate in Noble Store"
     );
     let ptx_2053_id = format!(
         "ptx::arch2053::{}",
@@ -953,9 +953,9 @@ fn export_signed_qwen3_bundle(args: &SignedExportBundleArgs<'_>) {
         lut_meaning_pin_bytes: &lut_pin,
         xnor_meaning_pin_bytes: &xnor_pin,
         gpu_vcgen_lean_cert_bytes: gpu_vc_lean_cert_bytes,
-        spirv_slice_count: 71,
-        metal_slice_count: 71,
-        ptx_slice_count: 71,
+        spirv_slice_count: 79,
+        metal_slice_count: 79,
+        ptx_slice_count: 79,
         fn_inputs,
     };
     let target_store = noble_store_dir
@@ -972,7 +972,7 @@ fn export_signed_qwen3_bundle(args: &SignedExportBundleArgs<'_>) {
     assert_eq!(rt.artifacts["noble_blackwell_ptx88_sm121a.nfat3"], ptx_nfat_bytes);
     assert_eq!(rt.artifacts["base_checkpoint.ndjson"], base_ndjson.as_bytes());
     assert_eq!(rt.artifacts["nssa_gpu_vc_cert.lean"], gpu_vc_lean_cert_bytes);
-    assert_eq!(rt.fn_blobs.len(), 213);
+    assert_eq!(rt.fn_blobs.len(), 237);
     assert_eq!(rt.composed_chains.len(), 12);
     assert_eq!(rt.manifest.fn_fusions.len(), 6);
 

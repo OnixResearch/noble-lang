@@ -295,6 +295,7 @@ impl MslCompiler {
             GpuExpr::F32Unary { op, val } => match op {
                 F32UnaryOp::Neg => format!("(-{})", msl_var(val)),
                 F32UnaryOp::Exp => format!("exp({})", msl_var(val)),
+                F32UnaryOp::Log => format!("log({})", msl_var(val)),
                 F32UnaryOp::Rsqrt => format!("rsqrt({})", msl_var(val)),
                 F32UnaryOp::Cos => format!("cos({})", msl_var(val)),
                 F32UnaryOp::Sin => format!("sin({})", msl_var(val)),

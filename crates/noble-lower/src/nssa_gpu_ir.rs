@@ -143,6 +143,7 @@ pub enum F32BinOp {
 pub enum F32UnaryOp {
     Neg,
     Exp,
+    Log,
     Rsqrt,
     Cos,
     Sin,
@@ -345,6 +346,7 @@ fn collect_expr_features(expr: &GpuExpr, f: &mut GpuFeatureSet) {
         | GpuExpr::F32Unary {
             op:
                 F32UnaryOp::Exp
+                | F32UnaryOp::Log
                 | F32UnaryOp::Rsqrt
                 | F32UnaryOp::Cos
                 | F32UnaryOp::Sin
@@ -984,6 +986,7 @@ impl Parser {
             "f32.max" => self.parse_f32_bin(F32BinOp::Max),
             "f32.neg" => Ok(GpuExpr::F32Unary { op: F32UnaryOp::Neg, val: self.expect_var()?.0 }),
             "f32.exp" => Ok(GpuExpr::F32Unary { op: F32UnaryOp::Exp, val: self.expect_var()?.0 }),
+            "f32.log" => Ok(GpuExpr::F32Unary { op: F32UnaryOp::Log, val: self.expect_var()?.0 }),
             "f32.rsqrt" => {
                 Ok(GpuExpr::F32Unary { op: F32UnaryOp::Rsqrt, val: self.expect_var()?.0 })
             }

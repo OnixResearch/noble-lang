@@ -222,6 +222,7 @@ pub(crate) const GLSL_ROUND: u32 = 1;
 pub(crate) const GLSL_SIN: u32 = 13;
 pub(crate) const GLSL_COS: u32 = 14;
 pub(crate) const GLSL_EXP: u32 = 27;
+pub(crate) const GLSL_LOG: u32 = 28;
 pub(crate) const GLSL_INVERSE_SQRT: u32 = 32;
 pub(crate) const GLSL_FMIN: u32 = 37;
 pub(crate) const GLSL_FMAX: u32 = 40;
@@ -1002,6 +1003,14 @@ pub fn pack_borealis_qwen3_full_nfat_v3() -> Result<BorealisQwen3NfatV3Bundle, T
         (74u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(74)?),
         (75u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(75)?),
         (76u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(76)?),
+        (77u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(77)?),
+        (78u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(78)?),
+        (79u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(79)?),
+        (80u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(80)?),
+        (81u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(81)?),
+        (82u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(82)?),
+        (83u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(83)?),
+        (84u32, crate::nssa_gpu_templates::compile_nssa_gpu_arch_to_spirv15(84)?),
     ];
 
     let count = items.len();

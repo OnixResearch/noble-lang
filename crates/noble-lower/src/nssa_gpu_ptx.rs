@@ -618,6 +618,12 @@ impl PtxCompiler {
                         self.line(&format!("mul.f32 {t}, {x}, 0f3FB8AA3B;"));
                         self.line(&format!("ex2.approx.f32 {d}, {t};"));
                     }
+                    F32UnaryOp::Log => {
+                        let t = self.alloc_f();
+                        // ln(2) = 0.6931471805599453 = 0x3F317218
+                        self.line(&format!("lg2.approx.f32 {t}, {x};"));
+                        self.line(&format!("mul.f32 {d}, {t}, 0f3F317218;"));
+                    }
                     F32UnaryOp::Rsqrt => self.line(&format!("rsqrt.approx.f32 {d}, {x};")),
                     F32UnaryOp::Cos => self.line(&format!("cos.approx.f32 {d}, {x};")),
                     F32UnaryOp::Sin => self.line(&format!("sin.approx.f32 {d}, {x};")),

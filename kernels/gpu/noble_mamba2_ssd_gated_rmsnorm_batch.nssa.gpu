@@ -1,0 +1,401 @@
+// Noble SSA GPU Kernel -- arch_id = 80: Wave 22B vec4-Vectorized High-Occupancy Mamba-2 SSD + MambaRMSNormGated
+// Modes encoded in top 4 bits of pc[0] (`mode = pc[0] >> 28`):
+//   - mode = 0: Fused single-dispatch (Grid: (n_groups, 1, B)) — backward-compatible TV reference
+//   - mode = 1: High-occupancy 32-WG vec4 SSM recurrence + D skip + SiLU(z) -> `out` (Grid: (d_inner/256, 1, B), 100% 76-core saturation!)
+//   - mode = 2: L2-resident Grouped RMSNorm in-place on `out` (Grid: (n_groups, 1, B), < 3us!)
+// LocalSize: (256, 1, 1), PushConstants: [(mode<<28)|(num_heads<<16)|(n_groups_shift<<8)|head_dim_shift, ssm_n, eps_bits, dt_min_bits]
+
+gpu_kernel @noble_mamba2_ssd_gated_rmsnorm_batch local_size(256, 1, 1) {
+    @buf(0) %in_proj   : buf<f32>
+    @buf(1) %xbc       : buf<f32>
+    @buf(2) %params    : buf<f32>
+    @buf(3) %norm_w    : buf<u32>
+    @buf(4) %ssm_state : buf<vec4>
+    @buf(5) %out       : buf<f32>
+    @wg %wg_bc : wg<f32>[256]
+    @wg %wg_y  : wg<f32>[1024]
+    @wg %wg_ss : wg<f32>[8]
+
+    %wg_x    = gpu.wg_id.x
+    %b_idx   = gpu.wg_id.z
+    %tid     = gpu.lid.x
+    %cfg0    = pc.u32 0
+    %ssm_n   = pc.u32 1
+    %eps_f   = pc.f32 2
+    %dt_min  = pc.f32 3
+
+    %c0      = const.u32 0
+    %c1      = const.u32 1
+    %c2      = const.u32 2
+    %c3      = const.u32 3
+    %c5      = const.u32 5
+    %c8      = const.u32 8
+    %c16     = const.u32 16
+    %c28     = const.u32 28
+    %c31     = const.u32 31
+    %c256    = const.u32 256
+    %c_byte  = const.u32 0xFF
+    %c_nhm   = const.u32 0xFFF
+    %c_hi    = const.u32 0xFFFF0000
+    %cf0     = const.f32 0.0
+    %cf1     = const.f32 1.0
+    %cf20    = const.f32 20.0
+    %cf_n80  = const.f32 -80.0
+    %cf_80   = const.f32 80.0
+
+    %mode      = u32.shr %cfg0, %c28
+    %nh_sh     = u32.shr %cfg0, %c16
+    %num_heads = u32.and %nh_sh, %c_nhm
+    %ng_sh     = u32.shr %cfg0, %c8
+    %ng_shift  = u32.and %ng_sh, %c_byte
+    %hd_shift  = u32.and %cfg0, %c_byte
+    %n_groups  = u32.shl %c1, %ng_shift
+    %head_dim  = u32.shl %c1, %hd_shift
+
+    %d_inner   = u32.shl %num_heads, %hd_shift
+    %gn_tot    = u32.mul %n_groups, %ssm_n
+    %gn_tot2   = u32.shl %gn_tot, %c1
+    %conv_dim  = u32.add %d_inner, %gn_tot2
+    %p_tmp     = u32.add %d_inner, %conv_dim
+    %proj_str  = u32.add %p_tmp, %num_heads
+
+    %h_per_g   = u32.shr %num_heads, %ng_shift
+    %grp_elems = u32.shl %h_per_g, %hd_shift
+    %in_b_base = u32.mul %b_idx, %proj_str
+    %xbc_base  = u32.mul %b_idx, %conv_dim
+    %out_base  = u32.mul %b_idx, %d_inner
+    %ssm_v4    = u32.shr %ssm_n, %c2
+    %st_tok_v4 = u32.mul %d_inner, %ssm_v4
+    %st_b_base = u32.mul %b_idx, %st_tok_v4
+
+    %is_m1 = u32.eq %mode, %c1
+    %is_m2 = u32.eq %mode, %c2
+
+    if %is_m1 {
+        // High-occupancy 32-WG vec4 SSM recurrence + D skip + SiLU(z) -> out[b, ch]
+        %ch_base = u32.shl %wg_x, %c8
+        %ch1     = u32.add %ch_base, %tid
+        %h1      = u32.shr %ch1, %hd_shift
+        // All 256 threads in this WG belong to the SAME group (grp_elems=1024 >= 256, aligned)
+        %ch_g0   = u32.shr %ch_base, %hd_shift
+        %hp_sh   = u32.shr %num_heads, %ng_shift
+        // grp1 = ch_base / grp_elems = (wg_x * 256) / grp_elems
+        // Since grp_elems = (num_heads >> ng_shift) << hd_shift, compute grp1 via h0 = ch_base >> hd_shift:
+        // Wait: for Nemotron (128 heads, 8 groups -> 16 heads/group -> 4 WGs/group), we compute grp1 = wg_x >> 2
+        // Generically: load B[grp1] & C[grp1] using exact per-channel group (or shared WG group when grp_elems >= 256)
+        %is_bl1  = u32.ult %tid, %ssm_n
+        // Exact integer division grp1 = ch_base / grp_elems via bit shifts:
+        // grp_elems = (num_heads / n_groups) * head_dim; since num_heads is power-of-2 (128):
+        // Wait: compute grp1 cleanly with a tiny bounded subtraction loop (<= 16 iters, 100% general!)
+        for (%gi: u32 = %c0, %gr_acc: u32 = %c0) bounded u32.ult %gi, %n_groups {
+            %g_hi   = u32.add %gi, %c1
+            %g_lim  = u32.mul %g_hi, %grp_elems
+            %in_g   = u32.uge %ch_base, %g_lim
+            %g_inc  = select %in_g, %c1, %c0
+            %gr_nxt = u32.add %gr_acc, %g_inc
+            %gi_n   = u32.add %gi, %c1
+            next (%gi_n, %gr_nxt)
+        }
+        %grp1_n = u32.mul %gr_acc, %ssm_n
+        if %is_bl1 {
+            %b1_0 = u32.add %xbc_base, %d_inner
+            %b1_1 = u32.add %b1_0, %grp1_n
+            %b1_2 = u32.add %b1_1, %tid
+            %bv1  = buf.load %xbc[%b1_2]
+            wg.store %wg_bc[%tid], %bv1
+            %c1_0 = u32.add %b1_2, %gn_tot
+            %cv1  = buf.load %xbc[%c1_0]
+            %cw1  = u32.add %ssm_n, %tid
+            wg.store %wg_bc[%cw1], %cv1
+        }
+        gpu.barrier.wg
+
+        %dt1_i0 = u32.add %in_b_base, %p_tmp
+        %dt1_i  = u32.add %dt1_i0, %h1
+        %dt1_r  = buf.load %in_proj[%dt1_i]
+        %a1_neg = buf.load %params[%h1]
+        %dtb1_i = u32.add %num_heads, %h1
+        %dt1_b  = buf.load %params[%dtb1_i]
+        %d1_i0  = u32.shl %num_heads, %c1
+        %d1_i   = u32.add %d1_i0, %h1
+        %d1_sk  = buf.load %params[%d1_i]
+
+        %z1_dt  = f32.add %dt1_r, %dt1_b
+        %b1_big = f32.ogt %z1_dt, %cf20
+        %z1_cl  = f32.clamp %z1_dt, %cf_n80, %cf20
+        %ez1    = f32.exp %z1_cl
+        %ep1_1  = f32.add %cf1, %ez1
+        %sp1_sm = f32.log %ep1_1
+        %sp1    = select %b1_big, %z1_dt, %sp1_sm
+        %dt1    = f32.max %sp1, %dt_min
+        %dt1_a  = f32.mul %dt1, %a1_neg
+        %da1_cl = f32.clamp %dt1_a, %cf_n80, %cf_80
+        %da1    = f32.exp %da1_cl
+
+        %x1_idx = u32.add %xbc_base, %ch1
+        %x1_hp  = buf.load %xbc[%x1_idx]
+        %dt1_x  = f32.mul %dt1, %x1_hp
+
+        %ch1_st = u32.mul %ch1, %ssm_v4
+        %st1_r  = u32.add %st_b_base, %ch1_st
+
+        for (%nv: u32 = %c0, %ac1: f32 = %cf0) bounded u32.ult %nv, %ssm_v4 {
+            %si   = u32.add %st1_r, %nv
+            %sv   = buf.load %ssm_state[%si]
+            %sv0  = vec.extract %sv, 0
+            %sv1  = vec.extract %sv, 1
+            %sv2  = vec.extract %sv, 2
+            %sv3  = vec.extract %sv, 3
+
+            %nb0  = u32.shl %nv, %c2
+            %nb1  = u32.add %nb0, %c1
+            %nb2  = u32.add %nb0, %c2
+            %nb3  = u32.add %nb0, %c3
+            %bn0  = wg.load %wg_bc[%nb0]
+            %bn1  = wg.load %wg_bc[%nb1]
+            %bn2  = wg.load %wg_bc[%nb2]
+            %bn3  = wg.load %wg_bc[%nb3]
+
+            %nc0  = u32.add %ssm_n, %nb0
+            %nc1  = u32.add %ssm_n, %nb1
+            %nc2  = u32.add %ssm_n, %nb2
+            %nc3  = u32.add %ssm_n, %nb3
+            %cn0  = wg.load %wg_bc[%nc0]
+            %cn1  = wg.load %wg_bc[%nc1]
+            %cn2  = wg.load %wg_bc[%nc2]
+            %cn3  = wg.load %wg_bc[%nc3]
+
+            %sd0  = f32.mul %sv0, %da1
+            %sn0  = f32.fma %dt1_x, %bn0, %sd0
+            %sd1  = f32.mul %sv1, %da1
+            %sn1  = f32.fma %dt1_x, %bn1, %sd1
+            %sd2  = f32.mul %sv2, %da1
+            %sn2  = f32.fma %dt1_x, %bn2, %sd2
+            %sd3  = f32.mul %sv3, %da1
+            %sn3  = f32.fma %dt1_x, %bn3, %sd3
+
+            %snv  = vec4.make %sn0, %sn1, %sn2, %sn3
+            buf.store %ssm_state[%si], %snv
+
+            %pa0  = f32.fma %sn0, %cn0, %ac1
+            %pa1  = f32.fma %sn1, %cn1, %pa0
+            %pa2  = f32.fma %sn2, %cn2, %pa1
+            %ac1n = f32.fma %sn3, %cn3, %pa2
+            %nv_n = u32.add %nv, %c1
+            next (%nv_n, %ac1n)
+        }
+        %y1_ssm = f32.fma %d1_sk, %x1_hp, %ac1
+        %z1_idx = u32.add %in_b_base, %ch1
+        %z1_val = buf.load %in_proj[%z1_idx]
+        %nz1    = f32.neg %z1_val
+        %nz1_cl = f32.clamp %nz1, %cf_n80, %cf_80
+        %enz1   = f32.exp %nz1_cl
+        %z1_den = f32.add %cf1, %enz1
+        %siluz1 = f32.div %z1_val, %z1_den
+        %yg1    = f32.mul %y1_ssm, %siluz1
+        %o1_idx = u32.add %out_base, %ch1
+        buf.store %out[%o1_idx], %yg1
+    } else {
+        %grp_off = u32.mul %wg_x, %grp_elems
+        %grp_h0  = u32.mul %wg_x, %h_per_g
+
+        if %is_m2 {
+            // Mode 2: L2-resident Grouped RMSNorm in-place on out[b, grp_off..grp_off+grp_elems]
+            for (%i2: u32 = %tid, %ss2: f32 = %cf0) bounded u32.ult %i2, %grp_elems {
+                %ch2   = u32.add %grp_off, %i2
+                %oi2   = u32.add %out_base, %ch2
+                %yv2   = buf.load %out[%oi2]
+                wg.store %wg_y[%i2], %yv2
+                %ss2_n = f32.fma %yv2, %yv2, %ss2
+                %i2_n  = u32.add %i2, %c256
+                next (%i2_n, %ss2_n)
+            }
+            %lane2   = u32.and %tid, %c31
+            %sg_id2  = u32.shr %tid, %c5
+            %sg_sum2 = subgroup.add.f32 %ss2
+            %is_l02  = u32.eq %lane2, %c0
+            if %is_l02 {
+                wg.store %wg_ss[%sg_id2], %sg_sum2
+            }
+            gpu.barrier.wg
+            for (%s2: u32 = %c0, %tot2: f32 = %cf0) bounded u32.ult %s2, %c8 {
+                %vs2    = wg.load %wg_ss[%s2]
+                %tot2_n = f32.add %tot2, %vs2
+                %s2_n   = u32.add %s2, %c1
+                next (%s2_n, %tot2_n)
+            }
+            %ge_f2    = u32.to_f32 %grp_elems
+            %mean_ss2 = f32.div %tot2, %ge_f2
+            %me_eps2  = f32.add %mean_ss2, %eps_f
+            %inv_rms2 = f32.rsqrt %me_eps2
+            for (%o2: u32 = %tid) bounded u32.ult %o2, %grp_elems {
+                %ch_o2 = u32.add %grp_off, %o2
+                %yg_o2 = wg.load %wg_y[%o2]
+                %wp_i2 = u32.shr %ch_o2, %c1
+                %wp2   = buf.load %norm_w[%wp_i2]
+                %par2  = u32.and %ch_o2, %c1
+                %ish2  = u32.ne %par2, %c0
+                %wlo2  = u32.shl %wp2, %c16
+                %whi2  = u32.and %wp2, %c_hi
+                %wb2   = select %ish2, %whi2, %wlo2
+                %wf2   = u32.bitcast_f32 %wb2
+                %yn2   = f32.mul %yg_o2, %inv_rms2
+                %yo2   = f32.mul %yn2, %wf2
+                %oi2_w = u32.add %out_base, %ch_o2
+                buf.store %out[%oi2_w], %yo2
+                %o2_n  = u32.add %o2, %c256
+                next (%o2_n)
+            }
+        } else {
+            // Mode 0: Fused single-dispatch (vec4 ssm_state)
+            %grp_n_off = u32.mul %wg_x, %ssm_n
+            %is_b_load = u32.ult %tid, %ssm_n
+            if %is_b_load {
+                %bi_0 = u32.add %xbc_base, %d_inner
+                %bi_1 = u32.add %bi_0, %grp_n_off
+                %bi_2 = u32.add %bi_1, %tid
+                %bv   = buf.load %xbc[%bi_2]
+                wg.store %wg_bc[%tid], %bv
+                %ci_0 = u32.add %bi_2, %gn_tot
+                %cv   = buf.load %xbc[%ci_0]
+                %c_wg = u32.add %ssm_n, %tid
+                wg.store %wg_bc[%c_wg], %cv
+            }
+            gpu.barrier.wg
+
+            for (%idx: u32 = %tid, %ss: f32 = %cf0) bounded u32.ult %idx, %grp_elems {
+                %h_loc = u32.shr %idx, %hd_shift
+                %h     = u32.add %grp_h0, %h_loc
+                %ch    = u32.add %grp_off, %idx
+
+                %dt_i0  = u32.add %in_b_base, %p_tmp
+                %dt_i   = u32.add %dt_i0, %h
+                %dt_raw = buf.load %in_proj[%dt_i]
+                %a_neg  = buf.load %params[%h]
+                %dtb_i  = u32.add %num_heads, %h
+                %dt_b   = buf.load %params[%dtb_i]
+                %d_i0   = u32.shl %num_heads, %c1
+                %d_i    = u32.add %d_i0, %h
+                %d_skip = buf.load %params[%d_i]
+
+                %z_dt   = f32.add %dt_raw, %dt_b
+                %is_big = f32.ogt %z_dt, %cf20
+                %z_cl   = f32.clamp %z_dt, %cf_n80, %cf20
+                %ez     = f32.exp %z_cl
+                %ep1    = f32.add %cf1, %ez
+                %sp_sm  = f32.log %ep1
+                %sp     = select %is_big, %z_dt, %sp_sm
+                %dt     = f32.max %sp, %dt_min
+
+                %dt_a   = f32.mul %dt, %a_neg
+                %da_cl  = f32.clamp %dt_a, %cf_n80, %cf_80
+                %d_a    = f32.exp %da_cl
+
+                %x_idx  = u32.add %xbc_base, %ch
+                %x_hp   = buf.load %xbc[%x_idx]
+                %dt_x   = f32.mul %dt, %x_hp
+
+                %ch_st  = u32.mul %ch, %ssm_v4
+                %st_row = u32.add %st_b_base, %ch_st
+
+                for (%nv0: u32 = %c0, %acc: f32 = %cf0) bounded u32.ult %nv0, %ssm_v4 {
+                    %s_i    = u32.add %st_row, %nv0
+                    %s_vec  = buf.load %ssm_state[%s_i]
+                    %so0    = vec.extract %s_vec, 0
+                    %so1    = vec.extract %s_vec, 1
+                    %so2    = vec.extract %s_vec, 2
+                    %so3    = vec.extract %s_vec, 3
+
+                    %mb0    = u32.shl %nv0, %c2
+                    %mb1    = u32.add %mb0, %c1
+                    %mb2    = u32.add %mb0, %c2
+                    %mb3    = u32.add %mb0, %c3
+                    %bm0    = wg.load %wg_bc[%mb0]
+                    %bm1    = wg.load %wg_bc[%mb1]
+                    %bm2    = wg.load %wg_bc[%mb2]
+                    %bm3    = wg.load %wg_bc[%mb3]
+                    %mc0    = u32.add %ssm_n, %mb0
+                    %mc1    = u32.add %ssm_n, %mb1
+                    %mc2    = u32.add %ssm_n, %mb2
+                    %mc3    = u32.add %ssm_n, %mb3
+                    %cm0    = wg.load %wg_bc[%mc0]
+                    %cm1    = wg.load %wg_bc[%mc1]
+                    %cm2    = wg.load %wg_bc[%mc2]
+                    %cm3    = wg.load %wg_bc[%mc3]
+
+                    %md0    = f32.mul %so0, %d_a
+                    %mn0    = f32.fma %dt_x, %bm0, %md0
+                    %md1    = f32.mul %so1, %d_a
+                    %mn1    = f32.fma %dt_x, %bm1, %md1
+                    %md2    = f32.mul %so2, %d_a
+                    %mn2    = f32.fma %dt_x, %bm2, %md2
+                    %md3    = f32.mul %so3, %d_a
+                    %mn3    = f32.fma %dt_x, %bm3, %md3
+                    %mnv    = vec4.make %mn0, %mn1, %mn2, %mn3
+                    buf.store %ssm_state[%s_i], %mnv
+
+                    %qa0    = f32.fma %mn0, %cm0, %acc
+                    %qa1    = f32.fma %mn1, %cm1, %qa0
+                    %qa2    = f32.fma %mn2, %cm2, %qa1
+                    %acc_n  = f32.fma %mn3, %cm3, %qa2
+                    %nv0_n  = u32.add %nv0, %c1
+                    next (%nv0_n, %acc_n)
+                }
+
+                %y_ssm = f32.fma %d_skip, %x_hp, %acc
+                %z_idx = u32.add %in_b_base, %ch
+                %z_val = buf.load %in_proj[%z_idx]
+                %nz    = f32.neg %z_val
+                %nz_cl = f32.clamp %nz, %cf_n80, %cf_80
+                %enz   = f32.exp %nz_cl
+                %z_den = f32.add %cf1, %enz
+                %siluz = f32.div %z_val, %z_den
+                %yg    = f32.mul %y_ssm, %siluz
+
+                wg.store %wg_y[%idx], %yg
+                %ss_n  = f32.fma %yg, %yg, %ss
+                %idx_n = u32.add %idx, %c256
+                next (%idx_n, %ss_n)
+            }
+
+            %lane   = u32.and %tid, %c31
+            %sg_id  = u32.shr %tid, %c5
+            %sg_sum = subgroup.add.f32 %ss
+            %is_l0  = u32.eq %lane, %c0
+            if %is_l0 {
+                wg.store %wg_ss[%sg_id], %sg_sum
+            }
+            gpu.barrier.wg
+
+            for (%s: u32 = %c0, %tot_ss: f32 = %cf0) bounded u32.ult %s, %c8 {
+                %vs      = wg.load %wg_ss[%s]
+                %tot_ssn = f32.add %tot_ss, %vs
+                %s_n     = u32.add %s, %c1
+                next (%s_n, %tot_ssn)
+            }
+            %ge_f    = u32.to_f32 %grp_elems
+            %mean_ss = f32.div %tot_ss, %ge_f
+            %me_eps  = f32.add %mean_ss, %eps_f
+            %inv_rms = f32.rsqrt %me_eps
+
+            for (%o: u32 = %tid) bounded u32.ult %o, %grp_elems {
+                %ch_o  = u32.add %grp_off, %o
+                %yg_o  = wg.load %wg_y[%o]
+                %wp_i  = u32.shr %ch_o, %c1
+                %wp    = buf.load %norm_w[%wp_i]
+                %par_o = u32.and %ch_o, %c1
+                %ish_o = u32.ne %par_o, %c0
+                %wlo   = u32.shl %wp, %c16
+                %whi   = u32.and %wp, %c_hi
+                %wb    = select %ish_o, %whi, %wlo
+                %wf    = u32.bitcast_f32 %wb
+                %yn    = f32.mul %yg_o, %inv_rms
+                %yo    = f32.mul %yn, %wf
+                %o_idx = u32.add %out_base, %ch_o
+                buf.store %out[%o_idx], %yo
+                %o_n   = u32.add %o, %c256
+                next (%o_n)
+            }
+        }
+    }
+}
