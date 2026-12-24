@@ -345,16 +345,6 @@ pub const RAW_MPROTECT_EXEC_SITES: &[ReviewedSite] = &[
         reason: "embedded C silicon parity harness template for parser refinement gate",
     },
     ReviewedSite {
-        file: "crates/noble-lower/src/store_world_regalloc.rs",
-        function: "",
-        reason: "embedded C guarded silicon parity harness template",
-    },
-    ReviewedSite {
-        file: "crates/noble-lower/src/store_world_superopt.rs",
-        function: "",
-        reason: "embedded C guarded silicon parity harness template",
-    },
-    ReviewedSite {
         file: "tools/noble-sqlite/src/npkg_vfs_runner.rs",
         function: "",
         reason: "embedded C VFS runner harness with pre-mprotect BLAKE3 verification",
