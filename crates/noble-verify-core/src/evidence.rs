@@ -438,47 +438,21 @@ impl CallerVisibleMemoryObligations {
             stack_bound,
         } = self;
         self.validate_units()?;
-        if !output_bytes_match_source.is_established() {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_INCOMPLETE_FINAL_MEMORY,
-                "missing final_memory.output_bytes_match_source",
-            ));
-        }
-        if !preservation_outside_write_footprint.is_established() {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_INCOMPLETE_FINAL_MEMORY,
-                "missing final_memory.preservation_outside_write_footprint",
-            ));
-        }
-        if !private_frame_extent.is_established() {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_INCOMPLETE_FINAL_MEMORY,
-                "missing final_memory.private_frame_extent",
-            ));
-        }
-        if !stack_safety.is_established() {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_INCOMPLETE_FINAL_MEMORY,
-                "missing final_memory.stack_safety",
-            ));
-        }
-        if !return_slot_integrity.is_established() {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_INCOMPLETE_FINAL_MEMORY,
-                "missing final_memory.return_slot_integrity",
-            ));
-        }
-        if !region_frame_disjointness.is_established() {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_INCOMPLETE_FINAL_MEMORY,
-                "missing final_memory.region_frame_disjointness",
-            ));
-        }
-        if !stack_bound.is_established() {
-            return Err(AdmissionPolicyError::new(
-                E_ADMISSION_INCOMPLETE_FINAL_MEMORY,
-                "missing final_memory.stack_bound",
-            ));
+        for (ok, field) in [
+            (output_bytes_match_source.is_established(), "output_bytes_match_source"),
+            (preservation_outside_write_footprint.is_established(), "preservation_outside_write_footprint"),
+            (private_frame_extent.is_established(), "private_frame_extent"),
+            (stack_safety.is_established(), "stack_safety"),
+            (return_slot_integrity.is_established(), "return_slot_integrity"),
+            (region_frame_disjointness.is_established(), "region_frame_disjointness"),
+            (stack_bound.is_established(), "stack_bound"),
+        ] {
+            if !ok {
+                return Err(AdmissionPolicyError::new(
+                    E_ADMISSION_INCOMPLETE_FINAL_MEMORY,
+                    format!("missing final_memory.{field}"),
+                ));
+            }
         }
         Ok(())
     }
@@ -1231,6 +1205,14 @@ enum AuthorityKind {
 /// Consumer-owned tokens can ONLY be minted by:
 /// - [`crate::pilot_binding::ConsumerPilotStatement::authority_token`], or
 /// - [`ConsumerAdmissionPolicy::mint_verified_authority`].
+///
+/// Struct-literal forgery outside `evidence` does not compile (`E0451`):
+/// ```compile_fail,E0451
+/// use noble_verify_core::evidence::ConsumerAuthorityToken;
+/// fn forge() {
+///     let _ = ConsumerAuthorityToken { statement_blake3: [7u8; 32] };
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsumerAuthorityToken {
     kind: AuthorityKind,
@@ -2138,6 +2120,14 @@ fn compute_capability_blake3(
 /// Sealed private-constructor admission capability (ZERO `Deserialize`, ZERO `Default`).
 ///
 /// Can ONLY be minted by [`ConsumerAdmissionPolicy::authorize`].
+///
+/// Struct-literal forgery outside `evidence` does not compile (`E0451`):
+/// ```compile_fail,E0451
+/// use noble_verify_core::evidence::AdmissionCapability;
+/// fn forge() {
+///     let _ = AdmissionCapability { capability_blake3: [9u8; 32] };
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmissionCapability {
     profile: ReleaseProfile,

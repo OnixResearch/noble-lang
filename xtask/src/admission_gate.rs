@@ -529,6 +529,20 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         must_not_contain: &["pub "],
         why: "StoreCasNode must keep private fields so callers cannot forge a proof-admitted CAS DAG node outside .npkg v3",
     },
+    TypeTripwire {
+        file: EVIDENCE_FILE,
+        item: "pub struct ConsumerAuthorityToken",
+        must_contain: &["kind: AuthorityKind,", "statement_blake3: [u8; 32],"],
+        must_not_contain: &["pub "],
+        why: "ConsumerAuthorityToken must keep private fields so callers cannot forge consumer-owned statement authority",
+    },
+    TypeTripwire {
+        file: EVIDENCE_FILE,
+        item: "pub struct AdmissionCapability",
+        must_contain: &["profile: ReleaseProfile,", "capability_blake3: [u8; 32],"],
+        must_not_contain: &["pub "],
+        why: "AdmissionCapability must keep private fields so callers cannot forge admission capabilities outside authorize()",
+    },
 ];
 
 pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
@@ -536,7 +550,7 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof { file: CORE_FILE, code: "E0451", min: 3 },
     CompileFailProof { file: CORE_FILE, code: "E0308", min: 7 },
     CompileFailProof { file: CORE_FILE, code: "E0599", min: 1 },
-    CompileFailProof { file: EVIDENCE_FILE, code: "E0451", min: 1 },
+    CompileFailProof { file: EVIDENCE_FILE, code: "E0451", min: 3 },
     CompileFailProof { file: EVIDENCE_FILE, code: "E0308", min: 2 },
     CompileFailProof { file: PORTS_FILE, code: "E0451", min: 1 },
     CompileFailProof { file: PORTS_FILE, code: "E0308", min: 1 },
