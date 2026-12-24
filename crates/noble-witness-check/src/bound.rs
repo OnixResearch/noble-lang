@@ -1,55 +1,22 @@
 #![forbid(unsafe_code)]
 //! Sealed structured checker-emitted execution bound (`CertifiedExecutionBound`, `Serialize` ONLY).
-use noble_pcc::{pqc_lms::encode_hex, release::receipt::{compute_certified_bound_blake3, CERTIFIED_BOUND_COMMITMENT_DOMAIN as PCC_BOUND_COMMIT_DOMAIN}};
+use noble_pcc::{pqc_lms::encode_hex, release::receipt::compute_certified_bound_blake3};
 use serde::Serialize;
-use crate::{req_wc, wc_getters, WitnessCheckError};
-
+use crate::{req_wc, WitnessCheckError};
 pub const CERTIFIED_BOUND_DIGEST_DOMAIN: &str = "noble-certified-execution-bound/v1";
-pub const CERTIFIED_BOUND_COMMITMENT_DOMAIN: &str = PCC_BOUND_COMMIT_DOMAIN;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CertifiedResourceUnit { InclusiveNativeInstructions, RegionFragments, SourceSteps, StackBytes }
-impl CertifiedResourceUnit { pub const fn as_str(self) -> &'static str { match self { Self::InclusiveNativeInstructions => "inclusive_native_instructions", Self::RegionFragments => "region_fragments", Self::SourceSteps => "source_steps", Self::StackBytes => "stack_bytes" } } }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CertifiedAccountingRule { InclusiveNativeInsnCount, RegionFragmentExecutions, SourceStepFuel, StaticPeakStackBytes }
-impl CertifiedAccountingRule {
-    pub const fn as_str(self) -> &'static str { match self { Self::InclusiveNativeInsnCount => "inclusive_native_insn_count", Self::RegionFragmentExecutions => "region_fragment_executions", Self::SourceStepFuel => "source_step_fuel", Self::StaticPeakStackBytes => "static_peak_stack_bytes" } }
-    pub const fn expected_unit(self) -> CertifiedResourceUnit { match self { Self::InclusiveNativeInsnCount => CertifiedResourceUnit::InclusiveNativeInstructions, Self::RegionFragmentExecutions => CertifiedResourceUnit::RegionFragments, Self::SourceStepFuel => CertifiedResourceUnit::SourceSteps, Self::StaticPeakStackBytes => CertifiedResourceUnit::StackBytes } }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum CertifiedExecutionModel { X86_64StoreWorld, X86_64RegAllocLinked, X86_64NativeAdmitted }
-impl CertifiedExecutionModel { pub const fn as_str(self) -> &'static str { match self { Self::X86_64StoreWorld => "x86_64_store_world", Self::X86_64RegAllocLinked => "x86_64_regalloc_linked", Self::X86_64NativeAdmitted => "x86_64_native_admitted" } } }
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct CertifiedExecutionBound {
-    unit: &'static str, expr_json: String, execution_model: &'static str, accounting_rule: &'static str, theorem_ref: String, theorem_digest: String,
-    certified_bound_blake3: String, receipt_blake3: String, claim_id: String, artifact_blake3: String,
-}
-#[derive(Clone, Copy, Debug)]
-pub struct BoundTheoremDigestInputs<'a> { pub receipt_blake3: &'a [u8; 32], pub claim_id: &'a [u8; 32], pub artifact_blake3: &'a [u8; 32], pub unit: CertifiedResourceUnit, pub accounting_rule: CertifiedAccountingRule, pub execution_model: CertifiedExecutionModel, pub expr_json: &'a str, pub theorem_ref: &'a str }
-
-pub fn derive_certified_bound_blake3(claim_id: &[u8; 32], artifact_blake3: &[u8; 32], unit: CertifiedResourceUnit, accounting_rule: CertifiedAccountingRule, execution_model: CertifiedExecutionModel, expr_json: &str, theorem_ref: &str) -> [u8; 32] {
-    compute_certified_bound_blake3(claim_id, artifact_blake3, unit.as_str(), accounting_rule.as_str(), execution_model.as_str(), expr_json, theorem_ref)
-}
-pub fn derive_bound_theorem_digest(inputs: &BoundTheoremDigestInputs<'_>) -> [u8; 32] {
-    let BoundTheoremDigestInputs { receipt_blake3, claim_id, artifact_blake3, unit, accounting_rule, execution_model, expr_json, theorem_ref } = *inputs;
-    let mut h = blake3::Hasher::new(); h.update(CERTIFIED_BOUND_DIGEST_DOMAIN.as_bytes()); h.update(&[0u8]);
-    for b in [receipt_blake3, claim_id, artifact_blake3] { h.update(b); }
-    for field in [unit.as_str(), accounting_rule.as_str(), execution_model.as_str(), expr_json.trim(), theorem_ref.trim()] { h.update(&(field.len() as u64).to_le_bytes()); h.update(field.as_bytes()); h.update(&[0u8]); }
-    *h.finalize().as_bytes()
-}
-
+pub struct CertifiedExecutionBound { unit: &'static str, expr_json: String, execution_model: &'static str, accounting_rule: &'static str, theorem_ref: String, theorem_digest: String, certified_bound_blake3: String, receipt_blake3: String, claim_id: String, artifact_blake3: String }
 impl CertifiedExecutionBound {
-    pub fn const_expr_json(steps: u64) -> Result<String, WitnessCheckError> {
-        req_wc!(steps != u64::MAX, "E_BOUND_PLACEHOLDER_FORBIDDEN", "u64::MAX step-bound placeholder is forbidden");
-        Ok(format!("{{\"op\":\"const\",\"value\":\"{steps}\"}}"))
-    }
-    pub fn from_admitted_npkg_v3(admitted: &noble_verify_core::npkg_v3_core::NpkgV3Admitted<'_>, unit: CertifiedResourceUnit, accounting_rule: CertifiedAccountingRule, execution_model: CertifiedExecutionModel, steps_const: u64, theorem_ref: &str) -> Result<Self, WitnessCheckError> {
-        req_wc!(accounting_rule.expected_unit() == unit, "E_BOUND_RULE_MISMATCH", "accounting_rule disagrees with unit");
+    pub fn from_admitted_npkg_v3(admitted: &noble_verify_core::npkg_v3_core::NpkgV3Admitted<'_>, execution_model: &'static str, steps_const: u64, theorem_ref: &str) -> Result<Self, WitnessCheckError> {
         let trimmed = theorem_ref.trim();
-        req_wc!(!trimmed.is_empty(), "E_BOUND_THEOREM_REF_EMPTY", "theorem_ref must be non-empty");
-        let (expr_json, s) = (Self::const_expr_json(steps_const)?, admitted.view().structure());
+        req_wc!(steps_const != u64::MAX, "E_BOUND_PLACEHOLDER_FORBIDDEN", "u64::MAX step-bound placeholder forbidden");
+        req_wc!(!trimmed.is_empty(), "E_BOUND_THEOREM_REF_EMPTY", "theorem_ref empty");
+        let (unit, rule, expr_json, s) = ("inclusive_native_instructions", "inclusive_native_insn_count", format!("{{\"op\":\"const\",\"value\":\"{steps_const}\"}}"), admitted.view().structure());
         let (rcpt_b3, claim_b3, art_b3) = (*s.header_blake3(), *s.proof_table_blake3(), *s.artifact_blake3());
-        let cert_b3 = derive_certified_bound_blake3(&claim_b3, &art_b3, unit, accounting_rule, execution_model, &expr_json, trimmed);
-        let thm_b3 = derive_bound_theorem_digest(&BoundTheoremDigestInputs { receipt_blake3: &rcpt_b3, claim_id: &claim_b3, artifact_blake3: &art_b3, unit, accounting_rule, execution_model, expr_json: &expr_json, theorem_ref: trimmed });
-        Ok(Self { unit: unit.as_str(), expr_json, execution_model: execution_model.as_str(), accounting_rule: accounting_rule.as_str(), theorem_ref: trimmed.into(), theorem_digest: encode_hex(&thm_b3), certified_bound_blake3: encode_hex(&cert_b3), receipt_blake3: encode_hex(&rcpt_b3), claim_id: encode_hex(&claim_b3), artifact_blake3: encode_hex(&art_b3) })
+        let mut h = blake3::Hasher::new(); h.update(CERTIFIED_BOUND_DIGEST_DOMAIN.as_bytes()); h.update(&[0u8]);
+        for b in [&rcpt_b3, &claim_b3, &art_b3] { h.update(b); }
+        crate::package_so::hash_len_prefixed_strs(&mut h, &[unit, rule, execution_model, &expr_json, trimmed]);
+        let cert_b3 = compute_certified_bound_blake3(&claim_b3, &art_b3, unit, rule, execution_model, &expr_json, trimmed);
+        Ok(Self { unit, expr_json, execution_model, accounting_rule: rule, theorem_ref: trimmed.into(), theorem_digest: encode_hex(h.finalize().as_bytes()), certified_bound_blake3: encode_hex(&cert_b3), receipt_blake3: encode_hex(&rcpt_b3), claim_id: encode_hex(&claim_b3), artifact_blake3: encode_hex(&art_b3) })
     }
-    wc_getters!(copy unit: &'static str; str expr_json: &str; copy execution_model: &'static str; copy accounting_rule: &'static str; str theorem_ref: &str; str theorem_digest: &str; str certified_bound_blake3: &str; str receipt_blake3: &str; str claim_id: &str; str artifact_blake3: &str;);
 }

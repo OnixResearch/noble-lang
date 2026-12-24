@@ -21,10 +21,8 @@ impl HardeningPolicy {
     fn hash_into(&self, h: &mut blake3::Hasher) { let Self { require_pku_no_wrpkru, require_constant_time, require_zero_indirect_gadgets, require_spectre_v1_slh, require_w_xor_x } = *self; h.update(&[u8::from(require_pku_no_wrpkru), u8::from(require_constant_time), u8::from(require_zero_indirect_gadgets), u8::from(require_spectre_v1_slh), u8::from(require_w_xor_x)]); }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)] #[serde(deny_unknown_fields)] pub struct ManifestDisplayMetadata { pub label: Option<String>, pub notes: Option<String> }
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)] #[serde(deny_unknown_fields)]
-pub struct UntrustedSpecProfileManifest { pub schema: String, pub spec_id: String, pub contract_id: String, pub abi_id: String, pub semantics_closure_blake3: String, pub target_theorem_ast_blake3: String, pub allowed_sw_imports: Vec<String>, pub max_stack_bytes: u64, pub max_unverified_rx_bytes: u64, pub hardening_policy: HardeningPolicy, pub manifest_blake3: String, pub signature_kind: String, pub lms_signature_hex: String, pub display_metadata: Option<ManifestDisplayMetadata> }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpecProfileIdentityInput { pub spec_id: [u8; 32], pub contract_id: [u8; 32], pub abi_id: [u8; 32], pub semantics_closure_blake3: [u8; 32], pub target_theorem_ast_blake3: [u8; 32], pub allowed_sw_imports: Vec<[u8; 32]>, pub max_stack_bytes: u64, pub max_unverified_rx_bytes: u64, pub hardening_policy: HardeningPolicy }
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)] #[serde(deny_unknown_fields)] pub struct UntrustedSpecProfileManifest { pub schema: String, pub spec_id: String, pub contract_id: String, pub abi_id: String, pub semantics_closure_blake3: String, pub target_theorem_ast_blake3: String, pub allowed_sw_imports: Vec<String>, pub max_stack_bytes: u64, pub max_unverified_rx_bytes: u64, pub hardening_policy: HardeningPolicy, pub manifest_blake3: String, pub signature_kind: String, pub lms_signature_hex: String, pub display_metadata: Option<ManifestDisplayMetadata> }
+#[derive(Clone, Debug, PartialEq, Eq)] pub struct SpecProfileIdentityInput { pub spec_id: [u8; 32], pub contract_id: [u8; 32], pub abi_id: [u8; 32], pub semantics_closure_blake3: [u8; 32], pub target_theorem_ast_blake3: [u8; 32], pub allowed_sw_imports: Vec<[u8; 32]>, pub max_stack_bytes: u64, pub max_unverified_rx_bytes: u64, pub hardening_policy: HardeningPolicy }
 
 pub fn compute_spec_profile_manifest_blake3(input: &SpecProfileIdentityInput) -> [u8; 32] {
     let SpecProfileIdentityInput { spec_id, contract_id, abi_id, semantics_closure_blake3, target_theorem_ast_blake3, ref allowed_sw_imports, max_stack_bytes, max_unverified_rx_bytes, hardening_policy } = *input;
@@ -44,12 +42,11 @@ pub struct VerifiedSpecProfileManifest {
     #[serde(skip)] manifest_blake3_bytes: [u8; 32], #[serde(skip)] spec_id_bytes: [u8; 32], #[serde(skip)] contract_id_bytes: [u8; 32], #[serde(skip)] abi_id_bytes: [u8; 32], #[serde(skip)] semantics_closure_blake3_bytes: [u8; 32], #[serde(skip)] target_theorem_ast_blake3_bytes: [u8; 32],
 }
 impl VerifiedSpecProfileManifest {
-    pub fn schema(&self) -> &str { &self.schema } pub fn manifest_blake3(&self) -> &[u8; 32] { &self.manifest_blake3_bytes } pub fn manifest_blake3_hex(&self) -> &str { &self.manifest_blake3 }
+    getters!(str schema: &str; slice allowed_sw_imports: SwImportId; copy max_stack_bytes: u64; copy max_unverified_rx_bytes: u64; copy hardening_policy: HardeningPolicy; ref lms_signature: VerifiedLmsSignature;);
+    pub fn manifest_blake3(&self) -> &[u8; 32] { &self.manifest_blake3_bytes } pub fn manifest_blake3_hex(&self) -> &str { &self.manifest_blake3 }
     pub fn spec_id(&self) -> &[u8; 32] { &self.spec_id_bytes } pub fn contract_id(&self) -> &[u8; 32] { &self.contract_id_bytes } pub fn abi_id(&self) -> &[u8; 32] { &self.abi_id_bytes }
     pub fn semantics_closure_blake3(&self) -> &[u8; 32] { &self.semantics_closure_blake3_bytes } pub fn target_theorem_ast_blake3(&self) -> &[u8; 32] { &self.target_theorem_ast_blake3_bytes }
-    pub fn allowed_sw_imports(&self) -> &[SwImportId] { &self.allowed_sw_imports } pub const fn max_stack_bytes(&self) -> u64 { self.max_stack_bytes } pub const fn max_unverified_rx_bytes(&self) -> u64 { self.max_unverified_rx_bytes } pub const fn hardening_policy(&self) -> HardeningPolicy { self.hardening_policy } pub fn lms_signature(&self) -> &VerifiedLmsSignature { &self.lms_signature }
 }
-
 pub fn parse_untrusted_spec_profile_manifest_json(raw_json: &str) -> Result<UntrustedSpecProfileManifest, ReleaseDenial> {
     let val = parse_strict_json_mapped(raw_json, E_MANIFEST_DUPLICATE_JSON_KEY, E_MANIFEST_INVALID_JSON, "manifest", ReleaseDenial::new)?;
     serde_json::from_value(val).map_err(|e| { let m = e.to_string(); ReleaseDenial::new(if m.contains("unknown field") { E_MANIFEST_UNKNOWN_JSON_FIELD } else { E_MANIFEST_INVALID_JSON }, format!("manifest JSON error: {m}")) })

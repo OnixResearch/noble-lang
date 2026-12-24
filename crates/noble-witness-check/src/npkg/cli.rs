@@ -17,19 +17,11 @@ pub fn run_verify_npkg_cli_with_env(rest: &[String], _tc_env: &ToolchainSearchEn
         (None, Some(hex)) => Some(parse_lms_pubkey_hex(&hex)?), (None, None) => None,
     };
     let pin_opt = opt("--pinned-spec-manifest")?.map(|p| parse_pinned_spec_manifest_json(&read_bounded_utf8(&p, MAX_PINNED_SPEC_MANIFEST_BYTES, "pinned-spec-manifest", "E_NPKG_PINNED_SPEC_INVALID")?)).transpose()?;
-    let auth = match (pk_opt.as_ref(), pin_opt.as_ref()) {
-        (None, None) => return Err(werr("E_USAGE", "verify-npkg requires --pubkey-json/--pubkey-hex or --pinned-spec-manifest")),
-        (Some(pk), None) => NpkgAuthPolicy::LmsPubkey(pk), (None, Some(p)) => NpkgAuthPolicy::PinnedSpecZeroKey(p),
-        (Some(pk), Some(p)) => NpkgAuthPolicy::LmsPubkeyAndPinnedSpec { pubkey: pk, pinned_specs: p },
-    };
+    let auth = match (pk_opt.as_ref(), pin_opt.as_ref()) { (None, None) => return Err(werr("E_USAGE", "requires --pubkey-json/--pubkey-hex or --pinned-spec-manifest")), (Some(pk), None) => NpkgAuthPolicy::LmsPubkey(pk), (None, Some(p)) => NpkgAuthPolicy::PinnedSpecZeroKey(p), (Some(pk), Some(p)) => NpkgAuthPolicy::LmsPubkeyAndPinnedSpec { pubkey: pk, pinned_specs: p } };
     let (target_isa, npkg_bytes) = (opt("--target-isa")?, crate::read_bounded_bytes(Path::new(&npkg_path), NPKG_MAX_FILE_BYTES, "npkg", "E_NPKG_TOO_LARGE")?);
     let (manifest_ov, sym_ov) = (opt("--manifest")?.map(|p| read_bounded_utf8(&p, NPKG_MAX_METADATA_BYTES, "manifest", "E_IO")).transpose()?, opt("--symbol-receipts")?.map(|p| read_bounded_utf8(&p, NPKG_MAX_METADATA_BYTES, "symbol-receipts", "E_IO")).transpose()?);
-    let timeout_ms = parse_opt_u64_checked(rest, "--timeout-ms").map_err(|e| werr("E_USAGE", e.message))?.unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS);
-    let con_ron_bin = opt("--con-ron-bin")?.map(PathBuf::from);
+    let (timeout_ms, con_ron_bin) = (parse_opt_u64_checked(rest, "--timeout-ms").map_err(|e| werr("E_USAGE", e.message))?.unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS), opt("--con-ron-bin")?.map(PathBuf::from));
     let replay_cfg = cli_has_flag(rest, "--require-replayed").then(|| PackageSoLiveReplayConfig { symbol_exports_dir: None, lean_bin: PathBuf::new(), nanoda_bin: None, con_ron_bin: con_ron_bin.clone(), leanchecker_paranoid_bin: None, timeout_ms });
-    let opts = crate::npkg_v3::NpkgReleaseCliOptions {
-        release_mode: cli_has_flag(rest, "--release"), strict_v3: cli_has_flag(rest, "--strict-v3"), allow_unreplayed_auth_only: cli_has_flag(rest, "--allow-unreplayed-auth-only"), require_con_ron: cli_has_flag(rest, "--require-con-ron"),
-        con_ron_bin, timeout_ms, base_ndjson_path: opt("--base-ndjson")?, base_closure_blake3: opt("--base-closure-blake3")?.map(|h| noble_verify_core::decode_hex32_strict(&h).map_err(|e| werr("E_USAGE", format!("invalid --base-closure-blake3: {e:?}")))).transpose()?, admission_policy_json_path: opt("--admission-policy-json")?,
-    };
+    let opts = crate::npkg_v3::NpkgReleaseCliOptions { release_mode: cli_has_flag(rest, "--release"), strict_v3: cli_has_flag(rest, "--strict-v3"), allow_unreplayed_auth_only: cli_has_flag(rest, "--allow-unreplayed-auth-only"), require_con_ron: cli_has_flag(rest, "--require-con-ron"), con_ron_bin, timeout_ms, base_ndjson_path: opt("--base-ndjson")?, base_closure_blake3: opt("--base-closure-blake3")?.map(|h| noble_verify_core::decode_hex32_strict(&h).map_err(|e| werr("E_USAGE", format!("--base-closure-blake3: {e:?}")))).transpose()?, admission_policy_json_path: opt("--admission-policy-json")? };
     crate::npkg_v3::run_verify_npkg_cli_dispatch(&NpkgVerifyPolicyRequest { npkg_bytes: &npkg_bytes, auth, manifest_override_json: manifest_ov.as_deref(), symbol_receipts_override_json: sym_ov.as_deref(), replay_policy: replay_cfg.as_ref().map_or(NpkgReplayPolicy::StaticUnreplayed, NpkgReplayPolicy::RequireLiveReplay) }, target_isa.as_deref(), &opts)
 }
