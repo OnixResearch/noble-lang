@@ -8669,4 +8669,901 @@ theorem neg_ouroboros_parametric_generation_rollback_refuted
   simp only [hAdvFalse, Bool.false_and]
 
 
+/-! ============================================================================
+    SECTION 17: Universal Reflective Store-Node Discovery & Dependency-Cut
+                Isolation (`W₁|_{D(f)} = W₂|_{D(f)} ⇒ f(W₁) = f(W₂)`)
+    ============================================================================ -/
+
+/-! ### 17.1 Computational CAS Store World & Dependency-Cut Isolation -/
+
+/-- Content-addressed Ouroboros store node carrying its 4-tuple Store DAG contract
+    `(specId, stackBytes, stepBound, ctLevel)`, compiled code-byte footprint `codeBytes`,
+    content-addressed BLAKE3/Merkle digest `contentDigest`, and `NLD1` code-binding flag
+    `codeBound`. Encoded via tuple `abbrev` (zero new `inductive`/`structure` decls). -/
+abbrev OuroborosNode := (Nat × Nat × Nat × Nat) × Nat × Nat × Bool
+
+/-- Extract the 4-tuple Store DAG contract `(specId, stackBytes, stepBound, ctLevel)`. -/
+def nodeContract (n : OuroborosNode) : Nat × Nat × Nat × Nat := n.1
+
+/-- Immutable specification identifier of an `OuroborosNode`. -/
+def nodeSpecId (n : OuroborosNode) : Nat := n.1.1
+
+/-- Static ABI stack footprint in bytes of an `OuroborosNode`. -/
+def nodeStackBytes (n : OuroborosNode) : Nat := n.1.2.1
+
+/-- Instruction step bound of an `OuroborosNode`. -/
+def nodeStepBound (n : OuroborosNode) : Nat := n.1.2.2.1
+
+/-- Constant-time security level of an `OuroborosNode`. -/
+def nodeCtLevel (n : OuroborosNode) : Nat := n.1.2.2.2
+
+/-- Compiled executable code-byte footprint of an `OuroborosNode`. -/
+def nodeCodeBytes (n : OuroborosNode) : Nat := n.2.1
+
+/-- Content-addressed digest of an `OuroborosNode`. -/
+def nodeContentDigest (n : OuroborosNode) : Nat := n.2.2.1
+
+/-- `NLD1` code-binding bit of an `OuroborosNode`. -/
+def nodeCodeBound (n : OuroborosNode) : Bool := n.2.2.2
+
+/-- Step-weight alias for reflective extraction footprint analysis. -/
+def stepWeight (n : OuroborosNode) : Nat := nodeStepBound n
+
+/-- Single entry `(nodeId, node)` in a computational CAS store world map. -/
+abbrev StoreWorldEntry := String × OuroborosNode
+
+/-- Explicit computational CAS store world mapping `nodeId : String` to `OuroborosNode`. -/
+abbrev StoreWorldMap := List StoreWorldEntry
+
+/-- Project a list of `OuroborosNode`s to their 4-tuple Store DAG contracts. -/
+def ouroborosNodesContracts : List OuroborosNode → List (Nat × Nat × Nat × Nat)
+  | [] => []
+  | n :: rest => nodeContract n :: ouroborosNodesContracts rest
+
+/-- Project a list of `OuroborosNode`s to their content-addressed digests. -/
+def ouroborosNodesDigests : List OuroborosNode → List Nat
+  | [] => []
+  | n :: rest => nodeContentDigest n :: ouroborosNodesDigests rest
+
+/-- Cumulative compiled code-byte footprint across a list of `OuroborosNode`s. -/
+def dagTotalCodeBytes : List OuroborosNode → Nat
+  | [] => 0
+  | n :: rest => nodeCodeBytes n + dagTotalCodeBytes rest
+
+/-- Executable check verifying every node in a list is `NLD1` code-bound (`true`). -/
+def allNodesCodeBound : List OuroborosNode → Bool
+  | [] => true
+  | n :: rest => nodeCodeBound n && allNodesCodeBound rest
+
+/-- Deterministic Merkle root digest over a resolved list of `OuroborosNode`s. -/
+def ouroborosWorldRootDigest (seed : Nat) (nodes : List OuroborosNode) : Nat :=
+  merkleFoldDigests seed (ouroborosNodesDigests nodes)
+
+/-- Computed root summary `(merkleRoot, totalStack, totalSteps, minCt, totalCodeBytes)`
+    for a resolved dependency DAG. -/
+def ouroborosWorldSummary
+    (seed : Nat) (nodes : List OuroborosNode) : Nat × Nat × Nat × Nat × Nat :=
+  let contracts := ouroborosNodesContracts nodes
+  (ouroborosWorldRootDigest seed nodes,
+   dagTotalStack contracts,
+   dagTotalSteps contracts,
+   dagMinCt contracts,
+   dagTotalCodeBytes nodes)
+
+/-- Lookup a node by `nodeId` in computational CAS store world `W` (first binding wins). -/
+def lookupWorldNode : StoreWorldMap → String → Option OuroborosNode
+  | [], _ => none
+  | (k, v) :: rest, nodeId =>
+      if k = nodeId then some v else lookupWorldNode rest nodeId
+
+/-- Insert/add a new node binding `(u, v)` into store world `W`. -/
+def insertWorldNode (W : StoreWorldMap) (u : String) (v : OuroborosNode) : StoreWorldMap :=
+  (u, v) :: W
+
+/-- Delete every binding for `u` from store world `W`. -/
+def deleteWorldNode : StoreWorldMap → String → StoreWorldMap
+  | [], _ => []
+  | (k, v) :: rest, u =>
+      if k = u then deleteWorldNode rest u else (k, v) :: deleteWorldNode rest u
+
+/-- Mutate/replace the binding for `u` in store world `W` with `v`. -/
+def mutateWorldNode (W : StoreWorldMap) (u : String) (v : OuroborosNode) : StoreWorldMap :=
+  insertWorldNode (deleteWorldNode W u) u v
+
+/-- Fail-closed dependency-closure resolver: resolves every `d ∈ deps` in order from `W`,
+    returning `none` immediately if ANY dependency is absent. -/
+def resolveWorldDeps (W : StoreWorldMap) : List String → Option (List OuroborosNode)
+  | [] => some []
+  | d :: rest =>
+      match lookupWorldNode W d with
+      | none => none
+      | some node =>
+          match resolveWorldDeps W rest with
+          | none => none
+          | some nodes => some (node :: nodes)
+
+/-- Evaluate a target DAG node `f` with dependency closure `D(f)` inside store world `W`,
+    returning its resolved dependency DAG and computed `(root, stack, steps, ct, codeBytes)`
+    summary, or `none` fail-closed if any required dependency is absent. -/
+def resolveWorldTarget
+    (seed : Nat) (W : StoreWorldMap) (deps : List String) :
+    Option (List OuroborosNode × (Nat × Nat × Nat × Nat × Nat)) :=
+  match resolveWorldDeps W deps with
+  | none => none
+  | some nodes => some (nodes, ouroborosWorldSummary seed nodes)
+
+/-- World restriction agreement on a dependency set `D`:
+    `W₁|_{D} = W₂|_{D}`. -/
+def WorldsAgreeOn (W1 W2 : StoreWorldMap) (D : List String) : Prop :=
+  ∀ d ∈ D, lookupWorldNode W1 d = lookupWorldNode W2 d
+
+private theorem lookupWorldNode_insert_ne
+    (W : StoreWorldMap) (u d : String) (v : OuroborosNode) (hNe : d ≠ u) :
+    lookupWorldNode (insertWorldNode W u v) d = lookupWorldNode W d := by
+  have hNe' : u ≠ d := fun h => hNe h.symm
+  simp only [insertWorldNode, lookupWorldNode, hNe', ↓reduceIte]
+
+private theorem lookupWorldNode_delete_ne
+    (W : StoreWorldMap) (u d : String) (hNe : d ≠ u) :
+    lookupWorldNode (deleteWorldNode W u) d = lookupWorldNode W d := by
+  induction W with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨k, v⟩
+    simp only [deleteWorldNode]
+    by_cases hku : k = u
+    · have hud : u ≠ d := fun h => hNe h.symm
+      simp only [hku, ↓reduceIte, lookupWorldNode, hud]
+      exact ih
+    · simp only [hku, ↓reduceIte, lookupWorldNode]
+      by_cases hkd : k = d
+      · simp only [hkd, ↓reduceIte]
+      · simp only [hkd, ↓reduceIte]
+        exact ih
+
+private theorem lookupWorldNode_delete_eq
+    (W : StoreWorldMap) (u : String) :
+    lookupWorldNode (deleteWorldNode W u) u = none := by
+  induction W with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨k, v⟩
+    simp only [deleteWorldNode]
+    by_cases hku : k = u
+    · simp only [hku, ↓reduceIte]
+      exact ih
+    · simp only [hku, ↓reduceIte, lookupWorldNode]
+      exact ih
+
+private theorem lookupWorldNode_mutate_ne
+    (W : StoreWorldMap) (u d : String) (v : OuroborosNode) (hNe : d ≠ u) :
+    lookupWorldNode (mutateWorldNode W u v) d = lookupWorldNode W d := by
+  unfold mutateWorldNode
+  rw [lookupWorldNode_insert_ne (deleteWorldNode W u) u d v hNe]
+  exact lookupWorldNode_delete_ne W u d hNe
+
+private theorem resolveWorldDeps_eq_of_worldsAgreeOn
+    (W1 W2 : StoreWorldMap) (D : List String)
+    (hAgree : WorldsAgreeOn W1 W2 D) :
+    resolveWorldDeps W1 D = resolveWorldDeps W2 D := by
+  induction D with
+  | nil => rfl
+  | cons d rest ih =>
+    have hHd : lookupWorldNode W1 d = lookupWorldNode W2 d :=
+      hAgree d (List.mem_cons_self ..)
+    have hTl : resolveWorldDeps W1 rest = resolveWorldDeps W2 rest :=
+      ih (fun x hx => hAgree x (List.mem_cons_of_mem _ hx))
+    simp only [resolveWorldDeps, hHd, hTl]
+
+private theorem resolveWorldTarget_eq_of_deps_eq
+    (seed : Nat) (W1 W2 : StoreWorldMap) (D : List String)
+    (hDeps : resolveWorldDeps W1 D = resolveWorldDeps W2 D) :
+    resolveWorldTarget seed W1 D = resolveWorldTarget seed W2 D := by
+  unfold resolveWorldTarget
+  rw [hDeps]
+
+private theorem worldsAgreeOn_of_unrelated
+    (W1 W2 : StoreWorldMap) (D : List String) (u : String)
+    (hNotMem : u ∉ D)
+    (hNeEq : ∀ d : String, d ≠ u → lookupWorldNode W2 d = lookupWorldNode W1 d) :
+    WorldsAgreeOn W2 W1 D := by
+  intro d hd
+  have hNe : d ≠ u := by
+    intro hEq
+    subst hEq
+    exact hNotMem hd
+  exact hNeEq d hNe
+
+/-- **Theorem 1 (Universal World Dependency-Cut Isolation Invariant)**:
+    Universally quantified over ANY two CAS store worlds `W1 W2 : StoreWorldMap`, ANY
+    dependency closure `D : List String`, and ANY Merkle domain seed `seed : Nat`:
+    1. If `W1` and `W2` agree on every dependency `d ∈ D` (`WorldsAgreeOn W1 W2 D`), then
+       `resolveWorldDeps W1 D = resolveWorldDeps W2 D` AND `resolveWorldTarget seed W1 D =
+       resolveWorldTarget seed W2 D` (exact bit-identical resolved DAG, Merkle root, stack,
+       steps, CT level, and code-byte footprint: `W₁|_{D(f)} = W₂|_{D(f)} ⇒ f(W₁) = f(W₂)`).
+    2. Adding (`insertWorldNode`), deleting (`deleteWorldNode`), or mutating (`mutateWorldNode`)
+       ANY unrelated fixture/tool `u ∉ D` leaves both `resolveWorldDeps` and
+       `resolveWorldTarget` bit-identically unchanged. -/
+theorem ouroboros_world_dependency_cut_invariant
+    (W1 W2 : StoreWorldMap)
+    (D : List String)
+    (seed : Nat) :
+    (WorldsAgreeOn W1 W2 D →
+      resolveWorldDeps W1 D = resolveWorldDeps W2 D ∧
+      resolveWorldTarget seed W1 D = resolveWorldTarget seed W2 D) ∧
+    (∀ (u : String) (v : OuroborosNode),
+      u ∉ D →
+      resolveWorldDeps (insertWorldNode W1 u v) D = resolveWorldDeps W1 D ∧
+      resolveWorldTarget seed (insertWorldNode W1 u v) D = resolveWorldTarget seed W1 D ∧
+      resolveWorldDeps (deleteWorldNode W1 u) D = resolveWorldDeps W1 D ∧
+      resolveWorldTarget seed (deleteWorldNode W1 u) D = resolveWorldTarget seed W1 D ∧
+      resolveWorldDeps (mutateWorldNode W1 u v) D = resolveWorldDeps W1 D ∧
+      resolveWorldTarget seed (mutateWorldNode W1 u v) D = resolveWorldTarget seed W1 D) := by
+  refine ⟨?_, ?_⟩
+  · intro hAgree
+    have hDeps := resolveWorldDeps_eq_of_worldsAgreeOn W1 W2 D hAgree
+    exact ⟨hDeps, resolveWorldTarget_eq_of_deps_eq seed W1 W2 D hDeps⟩
+  · intro u v hNotMem
+    have hInsAgree : WorldsAgreeOn (insertWorldNode W1 u v) W1 D :=
+      worldsAgreeOn_of_unrelated W1 (insertWorldNode W1 u v) D u hNotMem
+        (fun d hNe => lookupWorldNode_insert_ne W1 u d v hNe)
+    have hDelAgree : WorldsAgreeOn (deleteWorldNode W1 u) W1 D :=
+      worldsAgreeOn_of_unrelated W1 (deleteWorldNode W1 u) D u hNotMem
+        (fun d hNe => lookupWorldNode_delete_ne W1 u d hNe)
+    have hMutAgree : WorldsAgreeOn (mutateWorldNode W1 u v) W1 D :=
+      worldsAgreeOn_of_unrelated W1 (mutateWorldNode W1 u v) D u hNotMem
+        (fun d hNe => lookupWorldNode_mutate_ne W1 u d v hNe)
+    have hInsDeps := resolveWorldDeps_eq_of_worldsAgreeOn _ _ D hInsAgree
+    have hDelDeps := resolveWorldDeps_eq_of_worldsAgreeOn _ _ D hDelAgree
+    have hMutDeps := resolveWorldDeps_eq_of_worldsAgreeOn _ _ D hMutAgree
+    exact ⟨hInsDeps, resolveWorldTarget_eq_of_deps_eq seed _ _ D hInsDeps,
+           hDelDeps, resolveWorldTarget_eq_of_deps_eq seed _ _ D hDelDeps,
+           hMutDeps, resolveWorldTarget_eq_of_deps_eq seed _ _ D hMutDeps⟩
+
+/-! ### 17.2 Fail-Closed Refutation When Any Required Dependency Is Absent or Removed -/
+
+private theorem resolveWorldDeps_none_of_missing
+    (W : StoreWorldMap) (D : List String) (d : String)
+    (hMem : d ∈ D) (hNone : lookupWorldNode W d = none) :
+    resolveWorldDeps W D = none := by
+  induction D with
+  | nil => cases hMem
+  | cons hd tl ih =>
+    cases hMem with
+    | head =>
+      simp only [resolveWorldDeps, hNone]
+    | tail _ hTl =>
+      have hRestNone := ih hTl
+      simp only [resolveWorldDeps, hRestNone]
+      cases lookupWorldNode W hd <;> rfl
+
+/-- **Refutation 27 (Universal Required-Dependency Removal Fail-Closed Refutation)**:
+    Universally quantified over ANY store world `W : StoreWorldMap`, ANY dependency list
+    `D : List String`, ANY required dependency `d ∈ D`, and ANY Merkle seed `seed`:
+    1. If `lookupWorldNode W d = none`, then `resolveWorldDeps W D = none`,
+       `resolveWorldTarget seed W D = none`, and `resolveWorldDeps W D` can NEVER return `some _`.
+    2. Explicitly deleting `d` from `W` (`deleteWorldNode W d`) unconditionally yields
+       `resolveWorldDeps (deleteWorldNode W d) D = none`, `resolveWorldTarget ... = none`,
+       and can NEVER return `some _`. -/
+theorem neg_ouroboros_world_required_dep_removed_refuted
+    (W : StoreWorldMap)
+    (D : List String)
+    (d : String)
+    (seed : Nat)
+    (hMem : d ∈ D) :
+    (lookupWorldNode W d = none →
+      resolveWorldDeps W D = none ∧
+      resolveWorldTarget seed W D = none ∧
+      (∀ ns : List OuroborosNode, resolveWorldDeps W D ≠ some ns)) ∧
+    (resolveWorldDeps (deleteWorldNode W d) D = none ∧
+     resolveWorldTarget seed (deleteWorldNode W d) D = none ∧
+     (∀ ns : List OuroborosNode, resolveWorldDeps (deleteWorldNode W d) D ≠ some ns)) := by
+  refine ⟨?_, ?_⟩
+  · intro hNone
+    have hDepsNone := resolveWorldDeps_none_of_missing W D d hMem hNone
+    refine ⟨hDepsNone, ?_, ?_⟩
+    · unfold resolveWorldTarget
+      rw [hDepsNone]
+    · intro ns hSome
+      rw [hDepsNone] at hSome
+      cases hSome
+  · have hDelNone :=
+      resolveWorldDeps_none_of_missing (deleteWorldNode W d) D d hMem
+        (lookupWorldNode_delete_eq W d)
+    refine ⟨hDelNone, ?_, ?_⟩
+    · unfold resolveWorldTarget
+      rw [hDelNone]
+    · intro ns hSome
+      rw [hDelNone] at hSome
+      cases hSome
+
+/-! ### 17.3 Universal Reflective Store-Node Extraction & Footprint Reduction -/
+
+/-- Repeat an `OuroborosNode` `k` times to represent `k` duplicated inline copies of
+    subgraph `P` before reflective store extraction. -/
+def repeatNode : Nat → OuroborosNode → List OuroborosNode
+  | 0, _ => []
+  | k + 1, n => n :: repeatNode k n
+
+/-- Admission predicate for reflective store extraction of repeated subgraph `P` into ONE
+    shared content-addressed store node `vP`:
+    preserves exact `nodeSpecId`, does not widen stack, steps, or code bytes, preserves
+    constant-time security (`≥ nodeCtLevel P` and `≥ minCt`), carries a non-zero content
+    digest, satisfies strict `NLD1` code-binding (`nodeCodeBound vP = true`), and is backed
+    by an admitted `.npkg` v3 `StoreDagNodeSpec` witness (zero trust widening). -/
+def ReflectiveExtractionValid (P vP : OuroborosNode) (minCt : Nat) : Prop :=
+  nodeSpecId vP = nodeSpecId P ∧
+  nodeStackBytes vP ≤ nodeStackBytes P ∧
+  nodeStepBound vP ≤ nodeStepBound P ∧
+  nodeCtLevel vP ≥ nodeCtLevel P ∧
+  nodeCtLevel vP ≥ minCt ∧
+  nodeCodeBytes vP ≤ nodeCodeBytes P ∧
+  nodeContentDigest vP > 0 ∧
+  nodeCodeBound vP = true ∧
+  (∃ (wireMagic admittedBytes slotBytes : List UInt8)
+     (proofReplayed storePresent digestMatch dagLinked revoked : Bool),
+    StoreDagNodeSpec (nodeSpecId vP) (nodeStackBytes vP) (nodeStepBound vP) (nodeCtLevel vP)
+      wireMagic admittedBytes slotBytes
+      proofReplayed storePresent digestMatch dagLinked revoked (nodeCodeBound vP))
+
+/-- Executable fail-closed gate for reflective store extraction `P -> vP`. -/
+def checkReflectiveExtractionGate (P vP : OuroborosNode) (minCt : Nat) : Bool :=
+  decide (nodeSpecId vP = nodeSpecId P) &&
+  decide (nodeStackBytes vP ≤ nodeStackBytes P) &&
+  decide (nodeStepBound vP ≤ nodeStepBound P) &&
+  decide (nodeCtLevel P ≤ nodeCtLevel vP) &&
+  decide (minCt ≤ nodeCtLevel vP) &&
+  decide (nodeCodeBytes vP ≤ nodeCodeBytes P) &&
+  decide (nodeContentDigest vP > 0) &&
+  nodeCodeBound vP
+
+private theorem ouroborosNodesContracts_append (a b : List OuroborosNode) :
+    ouroborosNodesContracts (a ++ b) =
+      ouroborosNodesContracts a ++ ouroborosNodesContracts b := by
+  induction a with
+  | nil => rfl
+  | cons hd tl ih =>
+    simp only [List.cons_append, ouroborosNodesContracts, ih]
+
+private theorem dagTotalCodeBytes_append (a b : List OuroborosNode) :
+    dagTotalCodeBytes (a ++ b) = dagTotalCodeBytes a + dagTotalCodeBytes b := by
+  induction a with
+  | nil =>
+    simp only [List.nil_append, dagTotalCodeBytes, Nat.zero_add]
+  | cons hd tl ih =>
+    simp only [List.cons_append, dagTotalCodeBytes, ih, Nat.add_assoc]
+
+private theorem allNodesCodeBound_append (a b : List OuroborosNode) :
+    allNodesCodeBound (a ++ b) = (allNodesCodeBound a && allNodesCodeBound b) := by
+  induction a with
+  | nil =>
+    simp only [List.nil_append, allNodesCodeBound, Bool.true_and]
+  | cons hd tl ih =>
+    simp only [List.cons_append, allNodesCodeBound, ih, Bool.and_assoc]
+
+private theorem repeatNode_steps (k : Nat) (P : OuroborosNode) :
+    dagTotalSteps (ouroborosNodesContracts (repeatNode k P)) = k * stepWeight P := by
+  induction k with
+  | zero =>
+    simp only [repeatNode, ouroborosNodesContracts, dagTotalSteps, Nat.zero_mul]
+  | succ m ih =>
+    rcases P with ⟨⟨s, stk, stp, ct⟩, cb, dig, bnd⟩
+    simp only [repeatNode, ouroborosNodesContracts, nodeContract, dagTotalSteps, stepWeight,
+               nodeStepBound] at ih ⊢
+    rw [ih, Nat.succ_mul, Nat.add_comm]
+
+private theorem repeatNode_codeBytes (k : Nat) (P : OuroborosNode) :
+    dagTotalCodeBytes (repeatNode k P) = k * nodeCodeBytes P := by
+  induction k with
+  | zero =>
+    simp only [repeatNode, dagTotalCodeBytes, Nat.zero_mul]
+  | succ m ih =>
+    simp only [repeatNode, dagTotalCodeBytes, ih, Nat.succ_mul, Nat.add_comm]
+
+private theorem repeatNode_stack (k : Nat) (P : OuroborosNode) :
+    dagTotalStack (ouroborosNodesContracts (repeatNode k P)) = k * nodeStackBytes P := by
+  induction k with
+  | zero =>
+    simp only [repeatNode, ouroborosNodesContracts, dagTotalStack, Nat.zero_mul]
+  | succ m ih =>
+    rcases P with ⟨⟨s, stk, stp, ct⟩, cb, dig, bnd⟩
+    simp only [repeatNode, ouroborosNodesContracts, nodeContract, dagTotalStack,
+               nodeStackBytes] at ih ⊢
+    rw [ih, Nat.succ_mul, Nat.add_comm]
+
+private theorem repeatNode_minCt (k : Nat) (P : OuroborosNode) (hk : k ≥ 1) :
+    dagMinCt (ouroborosNodesContracts (repeatNode k P)) = nodeCtLevel P := by
+  cases k with
+  | zero => omega
+  | succ m =>
+    induction m with
+    | zero =>
+      rcases P with ⟨⟨s, stk, stp, ct⟩, cb, dig, bnd⟩
+      rfl
+    | succ m' ih =>
+      have hSub := ih (by omega)
+      rcases P with ⟨⟨s, stk, stp, ct⟩, cb, dig, bnd⟩
+      simp only [repeatNode, ouroborosNodesContracts, nodeContract, dagMinCt, nodeCtLevel] at hSub ⊢
+      rw [hSub, Nat.min_self]
+
+private theorem allNodesCodeBound_repeatNode
+    (k : Nat) (n : OuroborosNode) (hBnd : nodeCodeBound n = true) :
+    allNodesCodeBound (repeatNode k n) = true := by
+  induction k with
+  | zero => rfl
+  | succ m ih =>
+    simp only [repeatNode, allNodesCodeBound, hBnd, ih, Bool.and_self]
+
+private theorem mem_repeatNode_iff (k : Nat) (P x : OuroborosNode) :
+    x ∈ repeatNode k P ↔ k > 0 ∧ x = P := by
+  induction k with
+  | zero =>
+    constructor
+    · intro h; cases h
+    · intro ⟨hPos, _⟩; omega
+  | succ m ih =>
+    constructor
+    · intro h
+      cases h with
+      | head => exact ⟨Nat.succ_pos m, rfl⟩
+      | tail _ hTl => exact ⟨Nat.succ_pos m, (ih.mp hTl).2⟩
+    · intro ⟨_, hEq⟩
+      subst hEq
+      exact List.mem_cons_self ..
+
+private theorem mem_ouroborosNodesContracts_iff
+    (ns : List OuroborosNode) (c : Nat × Nat × Nat × Nat) :
+    c ∈ ouroborosNodesContracts ns ↔ ∃ n ∈ ns, nodeContract n = c := by
+  induction ns with
+  | nil =>
+    constructor
+    · intro h; cases h
+    · intro ⟨_, h, _⟩; cases h
+  | cons hd tl ih =>
+    constructor
+    · intro h
+      cases h with
+      | head => exact ⟨hd, List.mem_cons_self .., rfl⟩
+      | tail _ hTl =>
+        rcases ih.mp hTl with ⟨n, hMem, hEq⟩
+        exact ⟨n, List.mem_cons_of_mem _ hMem, hEq⟩
+    · intro ⟨n, hMem, hEq⟩
+      cases hMem with
+      | head =>
+        subst hEq
+        exact List.mem_cons_self ..
+      | tail _ hTl =>
+        exact List.mem_cons_of_mem _ (ih.mpr ⟨n, hTl, hEq⟩)
+
+private theorem mem_dagSpecIds_iff
+    (g : List (Nat × Nat × Nat × Nat)) (s : Nat) :
+    s ∈ dagSpecIds g ↔ ∃ c ∈ g, c.1 = s := by
+  induction g with
+  | nil =>
+    constructor
+    · intro h; cases h
+    · intro ⟨_, h, _⟩; cases h
+  | cons hd tl ih =>
+    rcases hd with ⟨s0, stk, stp, ct⟩
+    constructor
+    · intro h
+      cases h with
+      | head => exact ⟨(s, stk, stp, ct), List.mem_cons_self .., rfl⟩
+      | tail _ hTl =>
+        rcases ih.mp hTl with ⟨c, hMem, hEq⟩
+        exact ⟨c, List.mem_cons_of_mem _ hMem, hEq⟩
+    · intro ⟨c, hMem, hEq⟩
+      cases hMem with
+      | head =>
+        subst hEq
+        exact List.mem_cons_self ..
+      | tail _ hTl =>
+        exact List.mem_cons_of_mem _ (ih.mpr ⟨c, hTl, hEq⟩)
+
+private theorem reflective_single_refines
+    (P vP : OuroborosNode) (minCt : Nat)
+    (hValid : ReflectiveExtractionValid P vP minCt) :
+    SubgraphRefines [nodeContract P] [nodeContract vP] := by
+  rcases P with ⟨⟨ps, pstk, pstp, pct⟩, pcb, pdig, pbnd⟩
+  rcases vP with ⟨⟨vs, vstk, vstp, vct⟩, vcb, vdig, vbnd⟩
+  rcases hValid with ⟨hSpec, hStk, hStp, hCt, _hMinCt, _hCode, _hDig, _hBnd, _hWit⟩
+  dsimp only [nodeSpecId, nodeStackBytes, nodeStepBound, nodeCtLevel] at hSpec hStk hStp hCt
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · simp only [nodeContract, dagSpecIds, hSpec]
+  · simp only [nodeContract, dagTotalStack]
+    omega
+  · simp only [nodeContract, dagTotalSteps]
+    omega
+  · simpa only [nodeContract, dagMinCt] using hCt
+
+private theorem repeatNode_refines
+    (k : Nat) (P vP : OuroborosNode)
+    (hRef : SubgraphRefines [nodeContract P] [nodeContract vP]) :
+    SubgraphRefines
+      (ouroborosNodesContracts (repeatNode k P))
+      (ouroborosNodesContracts (repeatNode k vP)) := by
+  rcases P with ⟨⟨ps, pstk, pstp, pct⟩, pcb, pdig, pbnd⟩
+  rcases vP with ⟨⟨vs, vstk, vstp, vct⟩, vcb, vdig, vbnd⟩
+  rcases hRef with ⟨hSpec, hStk, hStp, hCt⟩
+  simp only [nodeContract, dagSpecIds, dagTotalStack, dagTotalSteps, dagMinCt] at hSpec hStk hStp hCt
+  have hSpecEq : vs = ps := List.cons.inj hSpec |>.1
+  have hStkLe : vstk ≤ pstk := by omega
+  have hStpLe : vstp ≤ pstp := by omega
+  induction k with
+  | zero => exact subgraph_refines_refl []
+  | succ m ih =>
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · have hIhSpec := ih.1
+      simp only [repeatNode, ouroborosNodesContracts, nodeContract, dagSpecIds]
+      rw [hIhSpec, hSpecEq]
+    · simp only [repeatNode, ouroborosNodesContracts, nodeContract, dagTotalStack]
+      have hIhStk := ih.2.1
+      omega
+    · simp only [repeatNode, ouroborosNodesContracts, nodeContract, dagTotalSteps]
+      have hIhStp := ih.2.2.1
+      omega
+    · rw [repeatNode_minCt (m + 1) _ (Nat.succ_pos m),
+          repeatNode_minCt (m + 1) _ (Nat.succ_pos m)]
+      exact hCt
+
+/-- **Theorem 3 (Universal Reflective Store-Node Extraction Preserves Root & Shrinks Footprint)**:
+    Universally quantified over ANY surrounding DAG context `pref suff : List OuroborosNode`,
+    ANY repeated subgraph node `P` (`k ≥ 2` duplicate inline copies, `stepWeight P > 0`), and
+    ANY extracted shared content-addressed store node `vP` satisfying
+    `ReflectiveExtractionValid P vP minCt`:
+    Let `inlined = pref ++ repeatNode k P ++ suff`, `callerView = pref ++ repeatNode k vP ++ suff`,
+    and `factored = pref ++ [vP] ++ suff` (ONE shared store node `vP` referenced by all `k` callers).
+    Then:
+    1. Caller-level root specification & soundness are preserved with ZERO parent re-proofs:
+       `SubgraphRefines [nodeContract P] [nodeContract vP]`, exact `dagSpecIds` equality,
+       `dagTotalStack ≤ abiCap`, `dagTotalSteps ≤ old`, `dagMinCt ≥ minCt`,
+       `DagNodeListSound`, `allNodesCodeBound = true`, and `ValidZeroReproofHop ... 0`.
+    2. The deduplicated CAS store DAG `factored = pref ++ [vP] ++ suff` preserves full
+       `DagNodeListSound`, `allNodesCodeBound = true` (zero trust widening), `dagTotalStack ≤ abiCap`,
+       `dagMinCt ≥ minCt`, and exact spec-set equivalence with `inlined`.
+    3. Total duplicate step footprint strictly decreases
+       (`dagTotalSteps factored < dagTotalSteps inlined`, quantitatively saving at least
+       `(k - 1) * stepWeight P`), and total duplicate code-byte footprint saves at least
+       `(k - 1) * nodeCodeBytes P` (strictly decreasing whenever `nodeCodeBytes P > 0`). -/
+theorem ouroboros_reflective_store_extraction_preserves_root
+    (pref suff : List OuroborosNode)
+    (P vP : OuroborosNode)
+    (k abiCap minCt : Nat)
+    (hk : k ≥ 2)
+    (hStepPos : stepWeight P > 0)
+    (hInlinedSound : DagNodeListSound (ouroborosNodesContracts (pref ++ repeatNode k P ++ suff)) minCt)
+    (hInlinedCodeBound : allNodesCodeBound (pref ++ repeatNode k P ++ suff) = true)
+    (hInlinedStack : dagTotalStack (ouroborosNodesContracts (pref ++ repeatNode k P ++ suff)) ≤ abiCap)
+    (hValid : ReflectiveExtractionValid P vP minCt) :
+    let inlined := pref ++ repeatNode k P ++ suff
+    let callerView := pref ++ repeatNode k vP ++ suff
+    let factored := pref ++ [vP] ++ suff
+    SubgraphRefines [nodeContract P] [nodeContract vP] ∧
+    dagSpecIds (ouroborosNodesContracts callerView) =
+      dagSpecIds (ouroborosNodesContracts inlined) ∧
+    dagTotalStack (ouroborosNodesContracts callerView) ≤ abiCap ∧
+    dagTotalSteps (ouroborosNodesContracts callerView) ≤
+      dagTotalSteps (ouroborosNodesContracts inlined) ∧
+    dagMinCt (ouroborosNodesContracts callerView) ≥ minCt ∧
+    DagNodeListSound (ouroborosNodesContracts callerView) minCt ∧
+    allNodesCodeBound callerView = true ∧
+    ValidZeroReproofHop
+      (ouroborosNodesContracts inlined)
+      (ouroborosNodesContracts callerView) 0 ∧
+    DagNodeListSound (ouroborosNodesContracts factored) minCt ∧
+    allNodesCodeBound factored = true ∧
+    dagTotalStack (ouroborosNodesContracts factored) ≤ abiCap ∧
+    dagMinCt (ouroborosNodesContracts factored) ≥ minCt ∧
+    (∀ s : Nat,
+      s ∈ dagSpecIds (ouroborosNodesContracts inlined) ↔
+        s ∈ dagSpecIds (ouroborosNodesContracts factored)) ∧
+    dagTotalSteps (ouroborosNodesContracts factored) <
+      dagTotalSteps (ouroborosNodesContracts inlined) ∧
+    dagTotalSteps (ouroborosNodesContracts factored) + (k - 1) * stepWeight P ≤
+      dagTotalSteps (ouroborosNodesContracts inlined) ∧
+    dagTotalCodeBytes factored + (k - 1) * nodeCodeBytes P ≤
+      dagTotalCodeBytes inlined ∧
+    (nodeCodeBytes P > 0 → dagTotalCodeBytes factored < dagTotalCodeBytes inlined) := by
+  dsimp only
+  have hSingleRef : SubgraphRefines [nodeContract P] [nodeContract vP] :=
+    reflective_single_refines P vP minCt hValid
+  have hRepRef :
+      SubgraphRefines
+        (ouroborosNodesContracts (repeatNode k P))
+        (ouroborosNodesContracts (repeatNode k vP)) :=
+    repeatNode_refines k P vP hSingleRef
+  have hInlinedContracts :
+      ouroborosNodesContracts (pref ++ repeatNode k P ++ suff) =
+        ouroborosNodesContracts pref ++
+        ouroborosNodesContracts (repeatNode k P) ++
+        ouroborosNodesContracts suff := by
+    rw [ouroborosNodesContracts_append, ouroborosNodesContracts_append]
+  have hCallerContracts :
+      ouroborosNodesContracts (pref ++ repeatNode k vP ++ suff) =
+        ouroborosNodesContracts pref ++
+        ouroborosNodesContracts (repeatNode k vP) ++
+        ouroborosNodesContracts suff := by
+    rw [ouroborosNodesContracts_append, ouroborosNodesContracts_append]
+  have hFactoredContracts :
+      ouroborosNodesContracts (pref ++ [vP] ++ suff) =
+        ouroborosNodesContracts pref ++
+        [nodeContract vP] ++
+        ouroborosNodesContracts suff := by
+    rw [ouroborosNodesContracts_append, ouroborosNodesContracts_append]
+    rfl
+  have hInlinedCt : dagMinCt (ouroborosNodesContracts (pref ++ repeatNode k P ++ suff)) ≥ minCt :=
+    (dag_compose_sound _ abiCap minCt hInlinedSound hInlinedStack).2
+  have hSwap :=
+    dag_subgraph_hotswap_preserves_root
+      (ouroborosNodesContracts pref)
+      (ouroborosNodesContracts (repeatNode k P))
+      (ouroborosNodesContracts (repeatNode k vP))
+      (ouroborosNodesContracts suff)
+      abiCap minCt
+      (by rw [← hInlinedContracts]; exact hInlinedStack)
+      (by rw [← hInlinedContracts]; exact hInlinedCt)
+      hRepRef
+  rw [← hInlinedContracts, ← hCallerContracts] at hSwap
+  have hZeroHop :
+      ValidZeroReproofHop
+        (ouroborosNodesContracts (pref ++ repeatNode k P ++ suff))
+        (ouroborosNodesContracts (pref ++ repeatNode k vP ++ suff)) 0 :=
+    ⟨rfl,
+     ouroborosNodesContracts pref,
+     ouroborosNodesContracts (repeatNode k P),
+     ouroborosNodesContracts (repeatNode k vP),
+     ouroborosNodesContracts suff,
+     hInlinedContracts, hCallerContracts, hRepRef⟩
+  rcases hValid with ⟨hSpecEq, hStkLe, hStpLe, _hCtGe, hVpMinCt, hCodeLe, _hDigPos, hVpBnd, hVpWit⟩
+  have hVpSoundMem :
+      (∃ (wireMagic admittedBytes slotBytes : List UInt8)
+         (proofReplayed storePresent digestMatch dagLinked revoked codeBound : Bool),
+        StoreDagNodeSpec (nodeContract vP).1 (nodeContract vP).2.1
+          (nodeContract vP).2.2.1 (nodeContract vP).2.2.2
+          wireMagic admittedBytes slotBytes
+          proofReplayed storePresent digestMatch dagLinked revoked codeBound) ∧
+      (nodeContract vP).2.2.2 ≥ minCt := by
+    rcases hVpWit with ⟨wm, ab, sb, pr, sp, dm, dl, rv, hSpec⟩
+    exact ⟨⟨wm, ab, sb, pr, sp, dm, dl, rv, nodeCodeBound vP, hSpec⟩, hVpMinCt⟩
+  have hPrefSuffSound :
+      ∀ c, c ∈ ouroborosNodesContracts pref ∨ c ∈ ouroborosNodesContracts suff →
+        (∃ (wireMagic admittedBytes slotBytes : List UInt8)
+           (proofReplayed storePresent digestMatch dagLinked revoked codeBound : Bool),
+          StoreDagNodeSpec c.1 c.2.1 c.2.2.1 c.2.2.2
+            wireMagic admittedBytes slotBytes
+            proofReplayed storePresent digestMatch dagLinked revoked codeBound) ∧
+        c.2.2.2 ≥ minCt := by
+    intro c hc
+    apply hInlinedSound.2 c
+    rw [hInlinedContracts]
+    rcases hc with hPref | hSuff
+    · exact List.mem_append_left _ (List.mem_append_left _ hPref)
+    · exact List.mem_append_right _ hSuff
+  have hCallerSound : DagNodeListSound (ouroborosNodesContracts (pref ++ repeatNode k vP ++ suff)) minCt := by
+    refine ⟨?_, ?_⟩
+    · intro hNil
+      rw [hCallerContracts] at hNil
+      have hMidNil : ouroborosNodesContracts (repeatNode k vP) = [] :=
+        (List.append_eq_nil_iff.mp (List.append_eq_nil_iff.mp hNil).1).2
+      cases k with
+      | zero => omega
+      | succ m =>
+        simp only [repeatNode, ouroborosNodesContracts] at hMidNil
+        exact List.cons_ne_nil _ _ hMidNil
+    · intro c hc
+      rw [hCallerContracts] at hc
+      rcases List.mem_append.mp hc with hPrefMid | hSuff
+      · rcases List.mem_append.mp hPrefMid with hPref | hMid
+        · exact hPrefSuffSound c (Or.inl hPref)
+        · rcases (mem_ouroborosNodesContracts_iff (repeatNode k vP) c).mp hMid with ⟨n, hn, hEq⟩
+          have hNVp : n = vP := ((mem_repeatNode_iff k vP n).mp hn).2
+          subst hNVp
+          subst hEq
+          exact hVpSoundMem
+      · exact hPrefSuffSound c (Or.inr hSuff)
+  have hFactoredSound : DagNodeListSound (ouroborosNodesContracts (pref ++ [vP] ++ suff)) minCt := by
+    refine ⟨?_, ?_⟩
+    · intro hNil
+      rw [hFactoredContracts] at hNil
+      have hMidNil : [nodeContract vP] = [] :=
+        (List.append_eq_nil_iff.mp (List.append_eq_nil_iff.mp hNil).1).2
+      exact List.cons_ne_nil _ _ hMidNil
+    · intro c hc
+      rw [hFactoredContracts] at hc
+      rcases List.mem_append.mp hc with hPrefMid | hSuff
+      · rcases List.mem_append.mp hPrefMid with hPref | hMid
+        · exact hPrefSuffSound c (Or.inl hPref)
+        · simp only [List.mem_singleton] at hMid
+          subst hMid
+          exact hVpSoundMem
+      · exact hPrefSuffSound c (Or.inr hSuff)
+  have hPrefSuffBnd :
+      allNodesCodeBound pref = true ∧ allNodesCodeBound suff = true := by
+    rw [allNodesCodeBound_append, allNodesCodeBound_append,
+        Bool.and_eq_true, Bool.and_eq_true] at hInlinedCodeBound
+    exact ⟨hInlinedCodeBound.1.1, hInlinedCodeBound.2⟩
+  have hCallerBnd : allNodesCodeBound (pref ++ repeatNode k vP ++ suff) = true := by
+    rw [allNodesCodeBound_append, allNodesCodeBound_append,
+        hPrefSuffBnd.1, hPrefSuffBnd.2, allNodesCodeBound_repeatNode k vP hVpBnd]
+    rfl
+  have hFactoredBnd : allNodesCodeBound (pref ++ [vP] ++ suff) = true := by
+    rw [allNodesCodeBound_append, allNodesCodeBound_append,
+        hPrefSuffBnd.1, hPrefSuffBnd.2]
+    simp only [allNodesCodeBound, hVpBnd, Bool.and_self]
+  have hFactoredStack : dagTotalStack (ouroborosNodesContracts (pref ++ [vP] ++ suff)) ≤ abiCap := by
+    rw [hFactoredContracts, dagTotalStack_append, dagTotalStack_append]
+    rw [hInlinedContracts, dagTotalStack_append, dagTotalStack_append, repeatNode_stack] at hInlinedStack
+    have hSingleStk : dagTotalStack [nodeContract vP] = nodeStackBytes vP := by
+      rcases vP with ⟨⟨s, stk, stp, ct⟩, cb, dig, bnd⟩
+      simp only [nodeContract, dagTotalStack, nodeStackBytes, Nat.add_zero]
+    rw [hSingleStk]
+    have hKMul : nodeStackBytes P ≤ k * nodeStackBytes P := by
+      have h1 : 1 * nodeStackBytes P ≤ k * nodeStackBytes P :=
+        Nat.mul_le_mul_right (nodeStackBytes P) (by omega)
+      simpa only [Nat.one_mul] using h1
+    omega
+  have hFactoredCt : dagMinCt (ouroborosNodesContracts (pref ++ [vP] ++ suff)) ≥ minCt :=
+    (dag_compose_sound _ abiCap minCt hFactoredSound hFactoredStack).2
+  have hSpecSetEquiv :
+      ∀ s : Nat,
+        s ∈ dagSpecIds (ouroborosNodesContracts (pref ++ repeatNode k P ++ suff)) ↔
+          s ∈ dagSpecIds (ouroborosNodesContracts (pref ++ [vP] ++ suff)) := by
+    intro s
+    rw [mem_dagSpecIds_iff, mem_dagSpecIds_iff]
+    constructor
+    · intro ⟨c, hc, hcs⟩
+      rw [hInlinedContracts] at hc
+      rcases List.mem_append.mp hc with hPrefMid | hSuff
+      · rcases List.mem_append.mp hPrefMid with hPref | hMid
+        · exact ⟨c, by rw [hFactoredContracts]; exact List.mem_append_left _ (List.mem_append_left _ hPref), hcs⟩
+        · rcases (mem_ouroborosNodesContracts_iff (repeatNode k P) c).mp hMid with ⟨n, hn, hEq⟩
+          have hNP : n = P := ((mem_repeatNode_iff k P n).mp hn).2
+          subst hNP
+          subst hEq
+          refine ⟨nodeContract vP, ?_, ?_⟩
+          · rw [hFactoredContracts]
+            exact List.mem_append_left _ (List.mem_append_right _ (List.mem_singleton.mpr rfl))
+          · exact hSpecEq.trans hcs
+      · exact ⟨c, by rw [hFactoredContracts]; exact List.mem_append_right _ hSuff, hcs⟩
+    · intro ⟨c, hc, hcs⟩
+      rw [hFactoredContracts] at hc
+      rcases List.mem_append.mp hc with hPrefMid | hSuff
+      · rcases List.mem_append.mp hPrefMid with hPref | hMid
+        · exact ⟨c, by rw [hInlinedContracts]; exact List.mem_append_left _ (List.mem_append_left _ hPref), hcs⟩
+        · simp only [List.mem_singleton] at hMid
+          subst hMid
+          refine ⟨nodeContract P, ?_, ?_⟩
+          · rw [hInlinedContracts]
+            apply List.mem_append_left
+            apply List.mem_append_right
+            exact (mem_ouroborosNodesContracts_iff (repeatNode k P) (nodeContract P)).mpr
+              ⟨P, (mem_repeatNode_iff k P P).mpr ⟨by omega, rfl⟩, rfl⟩
+          · exact hSpecEq.symm.trans hcs
+      · exact ⟨c, by rw [hInlinedContracts]; exact List.mem_append_right _ hSuff, hcs⟩
+  have hStepSaving :
+      dagTotalSteps (ouroborosNodesContracts (pref ++ [vP] ++ suff)) + (k - 1) * stepWeight P ≤
+        dagTotalSteps (ouroborosNodesContracts (pref ++ repeatNode k P ++ suff)) := by
+    rw [hFactoredContracts, hInlinedContracts,
+        dagTotalSteps_append, dagTotalSteps_append,
+        dagTotalSteps_append, dagTotalSteps_append,
+        repeatNode_steps]
+    have hSingleStp : dagTotalSteps [nodeContract vP] = nodeStepBound vP := by
+      rcases vP with ⟨⟨s, stk, stp, ct⟩, cb, dig, bnd⟩
+      simp only [nodeContract, dagTotalSteps, nodeStepBound, Nat.add_zero]
+    rw [hSingleStp]
+    have hKSplit : k * stepWeight P = stepWeight P + (k - 1) * stepWeight P := by
+      have hkEq : k = (k - 1) + 1 := by omega
+      conv => lhs; rw [hkEq, Nat.succ_mul, Nat.add_comm]
+    have hVpLeP : nodeStepBound vP ≤ stepWeight P := hStpLe
+    omega
+  have hStepStrict :
+      dagTotalSteps (ouroborosNodesContracts (pref ++ [vP] ++ suff)) <
+        dagTotalSteps (ouroborosNodesContracts (pref ++ repeatNode k P ++ suff)) := by
+    have hKMinus1Pos : k - 1 ≥ 1 := by omega
+    have hProdPos : (k - 1) * stepWeight P > 0 := Nat.mul_pos hKMinus1Pos hStepPos
+    omega
+  have hCodeSaving :
+      dagTotalCodeBytes (pref ++ [vP] ++ suff) + (k - 1) * nodeCodeBytes P ≤
+        dagTotalCodeBytes (pref ++ repeatNode k P ++ suff) := by
+    rw [dagTotalCodeBytes_append, dagTotalCodeBytes_append,
+        dagTotalCodeBytes_append, dagTotalCodeBytes_append,
+        repeatNode_codeBytes]
+    have hSingleCode : dagTotalCodeBytes [vP] = nodeCodeBytes vP := by
+      simp only [dagTotalCodeBytes, Nat.add_zero]
+    rw [hSingleCode]
+    have hKSplit : k * nodeCodeBytes P = nodeCodeBytes P + (k - 1) * nodeCodeBytes P := by
+      have hkEq : k = (k - 1) + 1 := by omega
+      conv => lhs; rw [hkEq, Nat.succ_mul, Nat.add_comm]
+    omega
+  have hCodeStrict :
+      nodeCodeBytes P > 0 →
+        dagTotalCodeBytes (pref ++ [vP] ++ suff) <
+          dagTotalCodeBytes (pref ++ repeatNode k P ++ suff) := by
+    intro hCodePos
+    have hKMinus1Pos : k - 1 ≥ 1 := by omega
+    have hProdPos : (k - 1) * nodeCodeBytes P > 0 := Nat.mul_pos hKMinus1Pos hCodePos
+    omega
+  exact ⟨hSingleRef, hSwap.2.2.2, hSwap.1, hSwap.2.1, hSwap.2.2.1,
+         hCallerSound, hCallerBnd, hZeroHop,
+         hFactoredSound, hFactoredBnd, hFactoredStack, hFactoredCt,
+         hSpecSetEquiv, hStepStrict, hStepSaving, hCodeSaving, hCodeStrict⟩
+
+/-! ### 17.4 Fail-Closed Refutation of Spec Drift or Unbound Code During Extraction -/
+
+/-- **Refutation 28 (Universal Reflective Extraction Spec-Drift & Unbound-Code Refutation)**:
+    Universally quantified over ANY repeated subgraph node `P`, ANY candidate extracted
+    node `vP'`, and ANY required CT floor `minCt`:
+    If `nodeSpecId vP' ≠ nodeSpecId P` OR `nodeCodeBound vP' = false`:
+    1. `ReflectiveExtractionValid P vP' minCt` is refuted (`¬ ReflectiveExtractionValid ...`),
+    2. `checkReflectiveExtractionGate P vP' minCt = false` (fail-closed executable gate),
+    3. `SubgraphRefines [nodeContract P] [nodeContract vP'] ∧ nodeCodeBound vP' = true` is refuted,
+    4. Whenever `nodeSpecId vP' ≠ nodeSpecId P`, `SubgraphRefines [nodeContract P] [nodeContract vP']`
+       AND `SubgraphRefines (repeatNode k P) (repeatNode k vP')` are directly refuted for EVERY `k ≥ 1`,
+    5. Whenever `nodeCodeBound vP' = false`, `allNodesCodeBound (pref ++ [vP'] ++ suff) = false`
+       for EVERY surrounding DAG `pref`, `suff`. -/
+theorem neg_ouroboros_reflective_extraction_spec_drift_refuted
+    (P vP' : OuroborosNode)
+    (minCt : Nat)
+    (hDrift : nodeSpecId vP' ≠ nodeSpecId P ∨ nodeCodeBound vP' = false) :
+    ¬ ReflectiveExtractionValid P vP' minCt ∧
+    checkReflectiveExtractionGate P vP' minCt = false ∧
+    ¬ (SubgraphRefines [nodeContract P] [nodeContract vP'] ∧ nodeCodeBound vP' = true) ∧
+    (nodeSpecId vP' ≠ nodeSpecId P →
+      ¬ SubgraphRefines [nodeContract P] [nodeContract vP'] ∧
+      (∀ k : Nat, k ≥ 1 →
+        ¬ SubgraphRefines
+            (ouroborosNodesContracts (repeatNode k P))
+            (ouroborosNodesContracts (repeatNode k vP')))) ∧
+    (nodeCodeBound vP' = false →
+      ∀ (pref suff : List OuroborosNode),
+        allNodesCodeBound (pref ++ [vP'] ++ suff) = false) := by
+  have hNotRefOfSpecNe :
+      nodeSpecId vP' ≠ nodeSpecId P →
+        ¬ SubgraphRefines [nodeContract P] [nodeContract vP'] := by
+    intro hSpecNe hRef
+    rcases P with ⟨⟨ps, pstk, pstp, pct⟩, pcb, pdig, pbnd⟩
+    rcases vP' with ⟨⟨vs, vstk, vstp, vct⟩, vcb, vdig, vbnd⟩
+    have hIds := hRef.1
+    simp only [nodeContract, dagSpecIds] at hIds
+    have hEq : vs = ps := (List.cons.inj hIds).1
+    exact hSpecNe hEq
+  have hNotRepRefOfSpecNe :
+      nodeSpecId vP' ≠ nodeSpecId P →
+        ∀ k : Nat, k ≥ 1 →
+          ¬ SubgraphRefines
+              (ouroborosNodesContracts (repeatNode k P))
+              (ouroborosNodesContracts (repeatNode k vP')) := by
+    intro hSpecNe k hk hRef
+    cases k with
+    | zero => omega
+    | succ m =>
+      rcases P with ⟨⟨ps, pstk, pstp, pct⟩, pcb, pdig, pbnd⟩
+      rcases vP' with ⟨⟨vs, vstk, vstp, vct⟩, vcb, vdig, vbnd⟩
+      have hIds := hRef.1
+      simp only [repeatNode, ouroborosNodesContracts, nodeContract, dagSpecIds] at hIds
+      have hEq : vs = ps := (List.cons.inj hIds).1
+      exact hSpecNe hEq
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro hValid
+    rcases hDrift with hSpecNe | hBndFalse
+    · exact hSpecNe hValid.1
+    · have hBndTrue : nodeCodeBound vP' = true := hValid.2.2.2.2.2.2.2.1
+      rw [hBndFalse] at hBndTrue
+      exact Bool.noConfusion hBndTrue
+  · unfold checkReflectiveExtractionGate
+    rcases hDrift with hSpecNe | hBndFalse
+    · simp only [decide_eq_false hSpecNe, Bool.false_and]
+    · simp only [hBndFalse, Bool.and_false]
+  · intro ⟨hRef, hBndTrue⟩
+    rcases hDrift with hSpecNe | hBndFalse
+    · exact hNotRefOfSpecNe hSpecNe hRef
+    · rw [hBndFalse] at hBndTrue
+      exact Bool.noConfusion hBndTrue
+  · intro hSpecNe
+    exact ⟨hNotRefOfSpecNe hSpecNe, hNotRepRefOfSpecNe hSpecNe⟩
+  · intro hBndFalse pref suff
+    rw [allNodesCodeBound_append, allNodesCodeBound_append]
+    simp only [allNodesCodeBound, hBndFalse, Bool.false_and, Bool.and_false]
+
+
 end NobleOuroborosDagFunctor
