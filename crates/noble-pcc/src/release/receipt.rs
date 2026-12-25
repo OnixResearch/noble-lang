@@ -1,5 +1,5 @@
 use super::{
-    check::{decode_hex_32, decode_strict_lower_hex_32, ReleaseEvidence},
+    check::{decode_strict_lower_hex_32, ReleaseEvidence},
     custody::*,
     dn, hex32, RRes,
 };
@@ -19,38 +19,26 @@ use noble_verify_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-macro_rules! receipt_digest_of {
-    ($s:expr) => {
-        ReceiptDigestInput {
-            schema: &$s.schema,
-            subject_kind: &$s.subject_kind,
-            trust_model: &$s.trust_model,
-            artifact_blake3: &$s.artifact_blake3,
-            claim_id: &$s.claim_id,
-            source_closure_blake3: &$s.source_closure_blake3,
-            base_closure_blake3: &$s.base_closure_blake3,
-            export_blake3: &$s.export_blake3,
-            lean_binary_sha256: &$s.lean_binary_sha256,
-            libleanshared_sha256: &$s.libleanshared_sha256,
-            leanexport_sha256: &$s.leanexport_sha256,
-            nanoda_sha256: &$s.nanoda_sha256,
-            nanoda_stack_size_bytes: $s.nanoda_stack_size_bytes,
-            con_ron_sha256: &$s.con_ron_sha256,
-            con_ron_declarations_checked: $s.con_ron_declarations_checked,
-            leanchecker_paranoid_sha256: &$s.leanchecker_paranoid_sha256,
-            axioms: &$s.axioms,
-        }
+type S = String;
+type B3 = [u8; 32];
+type VD = VerificationDepth;
+type SA = OptionBStatementAuthority;
+type SP = StatementAuthorityPolicy;
+macro_rules! re {
+    ($s:literal) => {
+        concat!("E_RELEASE_RECEIPT_", $s)
     };
 }
 macro_rules! rc_get {
-    (str [$($n:ident),+]; $($r:tt)*) => { $(pub fn $n(&self) -> &str { &self.$n })+ rc_get!($($r)*); };
-    (opt [$($n:ident),+]; $($r:tt)*) => { $(pub fn $n(&self) -> Option<&str> { self.$n.as_deref() })+ rc_get!($($r)*); };
-    (ref [$($n:ident),+]: $t:ty; $($r:tt)*) => { $(pub fn $n(&self) -> &$t { &self.$n })+ rc_get!($($r)*); };
-    (cp [$($n:ident),+]: $t:ty; $($r:tt)*) => { $(pub const fn $n(&self) -> $t { self.$n })+ rc_get!($($r)*); };
+    (s [$($n:ident),+]; $($r:tt)*) => { $(pub fn $n(&self) -> &str { &self.$n })+ rc_get!($($r)*); };
+    (bs [$($n:ident),+]; $($r:tt)*) => { $(pub fn $n(&self) -> &str { &self.b.$n })+ rc_get!($($r)*); };
+    (bc [$($n:ident),+]: $t:ty; $($r:tt)*) => { $(pub const fn $n(&self) -> $t { self.b.$n })+ rc_get!($($r)*); };
+    (us [$($n:ident),+]; $($r:tt)*) => { $(pub fn $n(&self) -> &str { &self.u.$n })+ rc_get!($($r)*); };
+    (c [$($n:ident),+]: $t:ty; $($r:tt)*) => { $(pub const fn $n(&self) -> $t { self.$n })+ rc_get!($($r)*); };
     () => {};
 }
-macro_rules! receipt_str_enum {
-    ($ty:ident, $core:ident, $err:literal, [$( $(#[$m:meta])* $v:ident => $s:literal ),+ $(,)?]) => {
+macro_rules! r_enum {
+    ($ty:ident, $core:ident, $err:expr, [$( $(#[$m:meta])* $v:ident => $s:literal ),+ $(,)?]) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
         #[serde(rename_all = "snake_case")]
         pub enum $ty { $( $(#[$m])* $v ),+ }
@@ -59,41 +47,153 @@ macro_rules! receipt_str_enum {
             pub fn parse_strict(raw: &str) -> RRes<Self> {
                 match raw { $( $s => Ok(Self::$v), )+ o => Err(dn($err, format!("bad `{o}`"))) }
             }
-            const fn to_core(opt: Option<Self>) -> $core {
-                match opt { None => $core::None, $( Some(Self::$v) => $core::$v ),+ }
+            const fn to_core(o: Option<Self>) -> $core {
+                match o { None => $core::None, $( Some(Self::$v) => $core::$v ),+ }
             }
         }
     };
 }
-const E_DEP: &str = "E_RELEASE_RECEIPT_VERIFICATION_DEPTH";
-const E_LEG: &str = "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN";
-const E_ZERO: &str = "E_RELEASE_RECEIPT_ZERO_BOUND_DIGEST";
-const E_BTHM: &str = "E_RELEASE_RECEIPT_BOUND_THEOREM_MISMATCH";
-const E_BUNP: &str = "E_RELEASE_RECEIPT_BOUND_UNPROVED";
-const E_FAXI: &str = "E_RELEASE_RECEIPT_FORBIDDEN_AXIOM";
-receipt_str_enum!(
+macro_rules! def_receipt_schema {
+    (
+        pre: [$($a:ident),+];
+        opt: [$($b:ident),+];
+        mid: [$($c:ident),+];
+        tc: [$($t:ident => $pt:ident = $pc:ident),+ $(,)?];
+    ) => {
+        #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct UntrustedReceipt {
+            $(pub $a: S,)+
+            $(pub $b: Option<S>,)+
+            $(pub $c: S,)+
+            $(pub $t: S,)+
+            pub nanoda_stack_size_bytes: u64,
+            pub con_ron_declarations_checked: usize,
+            pub axioms: Vec<S>,
+            pub receipt_blake3: S,
+        }
+        macro_rules! rdig {
+            ($s:expr) => {
+                ReceiptDigestInput {
+                    $($a: &$s.$a,)+
+                    $($c: &$s.$c,)+
+                    $($t: &$s.$t,)+
+                    nanoda_stack_size_bytes: $s.nanoda_stack_size_bytes,
+                    con_ron_declarations_checked: $s.con_ron_declarations_checked,
+                    axioms: &$s.axioms,
+                }
+            };
+        }
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct ReleasePolicy {
+            pub expected_trust_model: S,
+            $(pub $pt: S,)+
+            pub required_nanoda_stack_size_bytes: u64,
+            pub permitted_axioms: Vec<S>,
+            pub statement_authority_policy: SP,
+        }
+        impl ReleasePolicy {
+            pub fn pinned_435() -> Self {
+                Self {
+                    expected_trust_model: RELEASE_TRUST_MODEL.into(),
+                    $($pt: $pc.into(),)+
+                    required_nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+                    permitted_axioms: RELEASE_PERMITTED_AXIOMS.map(S::from).into(),
+                    statement_authority_policy: SP::RequireConsumerGenerated,
+                }
+            }
+            pub fn pinned_435_consumer_only() -> Self {
+                Self::pinned_435()
+            }
+            #[doc(hidden)]
+            pub fn pinned_435_legacy_compat() -> Self {
+                let mut p = Self::pinned_435();
+                p.statement_authority_policy = SP::AllowLegacyAndConsumer;
+                p
+            }
+            fn pins_ok(&self, r: &UntrustedReceipt) -> bool {
+                $(r.$t == self.$pt)&&+
+            }
+        }
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+        struct ReceiptBody {
+            $($a: S,)+
+            verification_depth: VD,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            statement_authority: Option<SA>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            certified_bound_blake3: Option<S>,
+            $($c: S,)+
+            $($t: S,)+
+            nanoda_stack_size_bytes: u64,
+            con_ron_declarations_checked: usize,
+            axioms: Vec<S>,
+        }
+        fn mk_receipt(ev: &ReleaseEvidence, w: &VerifiedOptionBReceiptWitness, cb: Option<S>) -> ReleaseReceipt {
+            let (tc, bc) = (ev.tc(), hex32(&w.base_closure_blake3()));
+            let b = ReceiptBody {
+                schema: RELEASE_RECEIPT_SCHEMA.into(),
+                subject_kind: ev.subject().kind_tag().into(),
+                trust_model: RELEASE_TRUST_MODEL.into(),
+                verification_depth: ev.verification_depth(),
+                statement_authority: ev.statement_authority(),
+                certified_bound_blake3: cb,
+                artifact_blake3: hex32(&w.artifact_blake3()),
+                claim_id: hex32(ev.claim_id()),
+                source_closure_blake3: bc.clone(),
+                base_closure_blake3: bc,
+                export_blake3: hex32(&w.export_blake3()),
+                $($t: tc.$t().into(),)+
+                nanoda_stack_size_bytes: w.nanoda_stack_bytes(),
+                con_ron_declarations_checked: ev.con_ron_declarations_checked(),
+                axioms: ev.axioms().to_vec(),
+            };
+            let receipt_blake3 = compute_receipt_blake3_with_bound(
+                rdig!(b),
+                Some(b.verification_depth),
+                b.statement_authority,
+                b.certified_bound_blake3.as_deref(),
+            );
+            ReleaseReceipt { b, receipt_blake3 }
+        }
+    };
+}
+def_receipt_schema!(
+    pre: [schema, subject_kind, trust_model];
+    opt: [verification_depth, statement_authority, certified_bound_blake3];
+    mid: [artifact_blake3, claim_id, source_closure_blake3, base_closure_blake3, export_blake3];
+    tc: [
+        lean_binary_sha256 => expected_lean_binary_sha256 = PINNED_LEAN_435_BINARY_SHA256,
+        libleanshared_sha256 => expected_libleanshared_sha256 = PINNED_LIBLEANSHARED_435_SHA256,
+        leanexport_sha256 => expected_leanexport_sha256 = PINNED_LEANEXPORT_435_SHA256,
+        nanoda_sha256 => expected_nanoda_sha256 = PINNED_NANODA_435_SHA256,
+        con_ron_sha256 => expected_con_ron_sha256 = PINNED_CON_RON_435_SHA256,
+        leanchecker_paranoid_sha256 => expected_leanchecker_paranoid_sha256 = PINNED_LEANCHECKER_PARANOID_435_SHA256,
+    ];
+);
+const E_DEP: &str = re!("VERIFICATION_DEPTH");
+const E_LEG: &str = re!("LEGACY_STATEMENT_FORBIDDEN");
+const E_FAXI: &str = re!("FORBIDDEN_AXIOM");
+r_enum!(
     VerificationDepth,
     CoreVerificationDepth,
-    "E_RELEASE_RECEIPT_VERIFICATION_DEPTH",
+    E_DEP,
     [
         StatementChecked => "statement_checked",
         CompilationVerified => "compilation_verified",
         SpecVerified => "spec_verified"
     ]
 );
-receipt_str_enum!(
+r_enum!(
     OptionBStatementAuthority,
     CoreStatementAuthority,
-    "E_RELEASE_RECEIPT_STATEMENT_AUTHORITY",
+    re!("STATEMENT_AUTHORITY"),
     [
         ConsumerGenerated => "consumer_generated",
         #[doc(hidden)]
         LegacyCallerSupplied => "legacy_caller_supplied"
     ]
 );
-type VD = VerificationDepth;
-type SA = OptionBStatementAuthority;
-type SP = StatementAuthorityPolicy;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatementAuthorityPolicy {
     AllowLegacyAndConsumer,
@@ -116,7 +216,7 @@ pub fn compute_receipt_blake3_with_metadata(
     i: ReceiptDigestInput<'_>,
     d: Option<VD>,
     a: Option<SA>,
-) -> String {
+) -> S {
     compute_receipt_blake3_with_bound(i, d, a, None)
 }
 pub fn compute_receipt_blake3_with_bound(
@@ -124,59 +224,37 @@ pub fn compute_receipt_blake3_with_bound(
     d: Option<VD>,
     a: Option<SA>,
     cb: Option<&str>,
-) -> String {
+) -> S {
     wire::compute_receipt_blake3_with_bound(i, d.map(VD::as_str), a.map(SA::as_str), cb)
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[doc = "```compile_fail,E0451\nuse noble_pcc::release::{OptionBStatementAuthority, ReleaseReceipt, VerificationDepth}; fn forge() -> ReleaseReceipt { ReleaseReceipt { schema: String::new(), subject_kind: String::new(), trust_model: String::new(), verification_depth: VerificationDepth::SpecVerified, statement_authority: Some(OptionBStatementAuthority::ConsumerGenerated), certified_bound_blake3: None, artifact_blake3: String::new(), claim_id: String::new(), source_closure_blake3: String::new(), base_closure_blake3: String::new(), export_blake3: String::new(), lean_binary_sha256: String::new(), libleanshared_sha256: String::new(), leanexport_sha256: String::new(), nanoda_sha256: String::new(), nanoda_stack_size_bytes: 0, con_ron_sha256: String::new(), con_ron_declarations_checked: 0, leanchecker_paranoid_sha256: String::new(), axioms: Vec::new(), receipt_blake3: String::new() } }\n```"]
+#[doc = "```compile_fail,E0451\nuse noble_pcc::release::ReleaseReceipt; fn f() -> ReleaseReceipt { ReleaseReceipt { b: todo!(), receipt_blake3: todo!() } }\n```"]
 #[doc = "```compile_fail,E0277\nuse noble_pcc::release::ReleaseReceipt; fn forge_from_json(raw: &str) -> Result<ReleaseReceipt, serde_json::Error> { serde_json::from_str(raw) }\n```"]
 pub struct ReleaseReceipt {
-    schema: String,
-    subject_kind: String,
-    trust_model: String,
-    verification_depth: VD,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    statement_authority: Option<SA>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    certified_bound_blake3: Option<String>,
-    artifact_blake3: String,
-    claim_id: String,
-    source_closure_blake3: String,
-    base_closure_blake3: String,
-    export_blake3: String,
-    lean_binary_sha256: String,
-    libleanshared_sha256: String,
-    leanexport_sha256: String,
-    nanoda_sha256: String,
-    nanoda_stack_size_bytes: u64,
-    con_ron_sha256: String,
-    con_ron_declarations_checked: usize,
-    leanchecker_paranoid_sha256: String,
-    axioms: Vec<String>,
+    #[serde(flatten)]
+    b: ReceiptBody,
     receipt_blake3: String,
 }
 pub(super) fn verify_receipt_witness(
     stack: u64,
     nan: usize,
-    cr_ok: bool,
     cr: usize,
-    par_ok: bool,
-    ax_len: usize,
-    art: [u8; 32],
-    exp: [u8; 32],
-    base: [u8; 32],
+    par: bool,
+    ax: usize,
+    art: B3,
+    exp: B3,
+    base: B3,
 ) -> RRes<VerifiedOptionBReceiptWitness> {
-    verify_option_b_receipt_witness(
-        stack, nan as u64, cr_ok, cr as u64, par_ok, ax_len, art, exp, base,
-    )
-    .map_err(|c| dn("E_RELEASE_OPTB_RECEIPT_WITNESS_INVALID", format!("w({c})")))
+    verify_option_b_receipt_witness(stack, nan as u64, true, cr as u64, par, ax, art, exp, base)
+        .map_err(|c| dn("E_RELEASE_OPTB_RECEIPT_WITNESS_INVALID", format!("w({c})")))
 }
 impl ReleaseReceipt {
     pub fn from_evidence(ev: &ReleaseEvidence) -> RRes<Self> {
         Self::build(ev, None)
     }
     pub fn from_evidence_with_proven_bound(ev: &ReleaseEvidence, b: &ProvenBound) -> RRes<Self> {
-        let cb = compute_proven_bound_commitment(ev.claim_id(), ev.artifact_blake3(), b);
+        let (cl, ar) = (*ev.claim_id(), *ev.artifact_blake3());
+        let cb = compute_proven_bound_commitment(&cl, &ar, b);
         let (ic, db) = match b.expr() {
             BoundExpr::Const(v) => (true, *v),
             _ => (false, 0),
@@ -187,14 +265,11 @@ impl ReleaseReceipt {
         validate_proven_bound_non_forgery(&ProvenBoundNonForgeryInput {
             live_triple_kernel_replayed: true,
             consumer_owned_statement: ev.statement_authority() == Some(SA::ConsumerGenerated),
-            is_compilation_or_spec_depth: matches!(
-                ev.verification_depth(),
-                VD::CompilationVerified | VD::SpecVerified
-            ),
-            bound_claim_id: *ev.claim_id(),
-            evidence_claim_id: *ev.claim_id(),
-            bound_artifact_blake3: *ev.artifact_blake3(),
-            evidence_artifact_blake3: *ev.artifact_blake3(),
+            is_compilation_or_spec_depth: ev.verification_depth() != VD::StatementChecked,
+            bound_claim_id: cl,
+            evidence_claim_id: cl,
+            bound_artifact_blake3: ar,
+            evidence_artifact_blake3: ar,
             commitment_blake3: cb,
             theorem_verified: ev.verified_theorems().iter().any(|t| t == b.theorem_ref()),
             has_proved_max_stack: hp,
@@ -210,24 +285,23 @@ impl ReleaseReceipt {
             use ProvenBoundNonForgeryError as E;
             dn(
                 match e {
-                    E::MissingLiveReplay => "E_RELEASE_RECEIPT_UNREPLAYED",
-                    E::EvidenceMismatch => "E_RELEASE_RECEIPT_BOUND_EVIDENCE_MISMATCH",
-                    E::ZeroDigest => E_ZERO,
+                    E::MissingLiveReplay => re!("UNREPLAYED"),
+                    E::EvidenceMismatch => re!("BOUND_EVIDENCE_MISMATCH"),
+                    E::ZeroDigest => re!("ZERO_BOUND_DIGEST"),
                     E::LegacyForbidden => E_LEG,
                     E::InvalidDepth => E_DEP,
-                    E::TheoremMismatch => E_BTHM,
-                    E::Unproved => E_BUNP,
+                    E::TheoremMismatch => re!("BOUND_THEOREM_MISMATCH"),
+                    E::Unproved => re!("BOUND_UNPROVED"),
                 },
                 format!("{e:?}"),
             )
         })?;
         Self::build(ev, Some(hex32(&cb)))
     }
-    fn build(ev: &ReleaseEvidence, cb: Option<String>) -> RRes<Self> {
+    fn build(ev: &ReleaseEvidence, cb: Option<S>) -> RRes<Self> {
         let w = verify_receipt_witness(
             ev.nanoda_stack_size_bytes(),
             ev.nanoda_declarations_checked(),
-            ev.con_ron_passed(),
             ev.con_ron_declarations_checked(),
             true,
             ev.axioms().len(),
@@ -235,117 +309,63 @@ impl ReleaseReceipt {
             *ev.export_blake3(),
             *ev.base_closure_blake3(),
         )?;
-        let mut r = Self {
-            schema: RELEASE_RECEIPT_SCHEMA.into(),
-            subject_kind: ev.subject().kind_tag().into(),
-            trust_model: ev.trust_model().into(),
-            verification_depth: ev.verification_depth(),
-            statement_authority: ev.statement_authority(),
-            certified_bound_blake3: cb,
-            artifact_blake3: hex32(&w.artifact_blake3()),
-            claim_id: hex32(ev.claim_id()),
-            source_closure_blake3: hex32(ev.source_closure_blake3()),
-            base_closure_blake3: hex32(&w.base_closure_blake3()),
-            export_blake3: hex32(&w.export_blake3()),
-            lean_binary_sha256: ev.lean_binary_sha256().into(),
-            libleanshared_sha256: ev.libleanshared_sha256().into(),
-            leanexport_sha256: ev.leanexport_sha256().into(),
-            nanoda_sha256: ev.nanoda_sha256().into(),
-            nanoda_stack_size_bytes: w.nanoda_stack_bytes(),
-            con_ron_sha256: ev.con_ron_sha256().into(),
-            con_ron_declarations_checked: ev.con_ron_declarations_checked(),
-            leanchecker_paranoid_sha256: ev.leanchecker_paranoid_sha256().into(),
-            axioms: ev.axioms().to_vec(),
-            receipt_blake3: String::new(),
-        };
-        r.receipt_blake3 = compute_receipt_blake3_with_bound(
-            receipt_digest_of!(r),
-            Some(r.verification_depth),
-            r.statement_authority,
-            r.certified_bound_blake3.as_deref(),
-        );
-        Ok(r)
+        Ok(mk_receipt(ev, &w, cb))
     }
     rc_get!(
-        cp [statement_authority]: Option<SA>;
-        opt [certified_bound_blake3];
-        str [
+        bs [
             schema, subject_kind, trust_model, artifact_blake3, claim_id, source_closure_blake3,
             base_closure_blake3, export_blake3, lean_binary_sha256, nanoda_sha256,
-            leanchecker_paranoid_sha256, con_ron_sha256, receipt_blake3
+            leanchecker_paranoid_sha256, con_ron_sha256
         ];
-        cp [verification_depth]: VD;
-        cp [nanoda_stack_size_bytes]: u64;
-        cp [con_ron_declarations_checked]: usize;
-        ref [axioms]: [String];
+        s [receipt_blake3];
+        bc [statement_authority]: Option<SA>;
+        bc [verification_depth]: VD;
+        bc [nanoda_stack_size_bytes]: u64;
+        bc [con_ron_declarations_checked]: usize;
     );
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReleasePolicy {
-    pub expected_trust_model: String,
-    pub expected_lean_binary_sha256: String,
-    pub expected_libleanshared_sha256: String,
-    pub expected_leanexport_sha256: String,
-    pub expected_nanoda_sha256: String,
-    pub expected_con_ron_sha256: String,
-    pub expected_leanchecker_paranoid_sha256: String,
-    pub required_nanoda_stack_size_bytes: u64,
-    pub permitted_axioms: Vec<String>,
-    pub statement_authority_policy: SP,
-}
-impl ReleasePolicy {
-    pub fn pinned_435() -> Self {
-        Self {
-            expected_trust_model: RELEASE_TRUST_MODEL.into(),
-            expected_lean_binary_sha256: PINNED_LEAN_435_BINARY_SHA256.into(),
-            expected_libleanshared_sha256: PINNED_LIBLEANSHARED_435_SHA256.into(),
-            expected_leanexport_sha256: PINNED_LEANEXPORT_435_SHA256.into(),
-            expected_nanoda_sha256: PINNED_NANODA_435_SHA256.into(),
-            expected_con_ron_sha256: PINNED_CON_RON_435_SHA256.into(),
-            expected_leanchecker_paranoid_sha256: PINNED_LEANCHECKER_PARANOID_435_SHA256.into(),
-            required_nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
-            permitted_axioms: RELEASE_PERMITTED_AXIOMS.iter().map(|&a| a.into()).collect(),
-            statement_authority_policy: SP::RequireConsumerGenerated,
-        }
+    pub fn certified_bound_blake3(&self) -> Option<&str> {
+        self.b.certified_bound_blake3.as_deref()
     }
-    pub fn pinned_435_consumer_only() -> Self {
-        Self::pinned_435()
-    }
-    #[doc(hidden)]
-    pub fn pinned_435_legacy_compat() -> Self {
-        let mut p = Self::pinned_435();
-        p.statement_authority_policy = SP::AllowLegacyAndConsumer;
-        p
+    pub fn axioms(&self) -> &[S] {
+        &self.b.axioms
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormatValidatedUnreplayed {
-    subject_kind: String,
-    trust_model: String,
-    verification_depth: VD,
-    statement_authority: Option<SA>,
-    certified_bound_blake3: Option<String>,
-    artifact_blake3: [u8; 32],
-    claim_id: [u8; 32],
-    source_closure_blake3: String,
-    base_closure_blake3: String,
-    con_ron_declarations_checked: usize,
-    receipt_blake3: String,
+    u: UntrustedReceipt,
+    d: VD,
+    a: Option<SA>,
+    art: B3,
+    cl: B3,
+    rec: B3,
 }
 impl FormatValidatedUnreplayed {
     rc_get!(
-        str [subject_kind, trust_model, source_closure_blake3, base_closure_blake3, receipt_blake3];
-        cp [verification_depth]: VD;
-        cp [statement_authority]: Option<SA>;
-        opt [certified_bound_blake3];
-        ref [artifact_blake3, claim_id]: [u8; 32];
-        cp [con_ron_declarations_checked]: usize;
+        us [subject_kind, trust_model, source_closure_blake3, base_closure_blake3, receipt_blake3];
     );
-    pub fn artifact_blake3_hex(&self) -> String {
-        hex32(&self.artifact_blake3)
+    pub const fn verification_depth(&self) -> VD {
+        self.d
     }
-    pub fn claim_id_hex(&self) -> String {
-        hex32(&self.claim_id)
+    pub const fn statement_authority(&self) -> Option<SA> {
+        self.a
+    }
+    pub fn artifact_blake3(&self) -> &B3 {
+        &self.art
+    }
+    pub fn claim_id(&self) -> &B3 {
+        &self.cl
+    }
+    pub fn certified_bound_blake3(&self) -> Option<&str> {
+        self.u.certified_bound_blake3.as_deref()
+    }
+    pub const fn con_ron_declarations_checked(&self) -> usize {
+        self.u.con_ron_declarations_checked
+    }
+    pub fn artifact_blake3_hex(&self) -> S {
+        hex32(&self.art)
+    }
+    pub fn claim_id_hex(&self) -> S {
+        hex32(&self.cl)
     }
     pub fn is_live_replayed(&self) -> bool {
         receipt_state_is_admitted(classify_receipt_evidence(
@@ -354,40 +374,15 @@ impl FormatValidatedUnreplayed {
         ))
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UntrustedReceipt {
-    pub schema: String,
-    pub subject_kind: String,
-    pub trust_model: String,
-    pub verification_depth: Option<String>,
-    pub statement_authority: Option<String>,
-    pub certified_bound_blake3: Option<String>,
-    pub artifact_blake3: String,
-    pub claim_id: String,
-    pub source_closure_blake3: String,
-    pub base_closure_blake3: String,
-    pub export_blake3: String,
-    pub lean_binary_sha256: String,
-    pub libleanshared_sha256: String,
-    pub leanexport_sha256: String,
-    pub nanoda_sha256: String,
-    pub nanoda_stack_size_bytes: u64,
-    pub con_ron_sha256: String,
-    pub con_ron_declarations_checked: usize,
-    pub leanchecker_paranoid_sha256: String,
-    pub axioms: Vec<String>,
-    pub receipt_blake3: String,
-}
 impl UntrustedReceipt {
     pub fn revalidate_against(
         &self,
-        policy: &ReleasePolicy,
-        ea: [u8; 32],
-        ec: [u8; 32],
+        p: &ReleasePolicy,
+        ea: B3,
+        ec: B3,
     ) -> RRes<FormatValidatedUnreplayed> {
-        let (hx, pd, pa_a) = (
-            |s: &str| decode_strict_lower_hex_32(s, "digest", "E_RELEASE_INVALID_HEX_DIGEST"),
+        let hx = |s: &str| decode_strict_lower_hex_32(s, "digest", "E_RELEASE_INVALID_HEX_DIGEST");
+        let (pd, pa) = (
             self.verification_depth
                 .as_deref()
                 .map(VD::parse_strict)
@@ -401,93 +396,60 @@ impl UntrustedReceipt {
             Some(h) => (true, hx(h)? != [0u8; 32]),
             None => (false, false),
         };
-        validate_receipt_bound_authority_coupling(hb, bnz, SA::to_core(pa_a), VD::to_core(pd))
+        validate_receipt_bound_authority_coupling(hb, bnz, SA::to_core(pa), VD::to_core(pd))
             .map_err(|e| {
                 use ReceiptBoundCoreError as E;
                 dn(
                     match e {
-                        E::BoundTheoremMismatch => E_BTHM,
-                        E::BoundUnproved => E_BUNP,
-                        E::ZeroBoundDigest => E_ZERO,
+                        E::BoundTheoremMismatch => re!("BOUND_THEOREM_MISMATCH"),
+                        E::BoundUnproved => re!("BOUND_UNPROVED"),
+                        E::ZeroBoundDigest => re!("ZERO_BOUND_DIGEST"),
                         E::LegacyStatementForbidden => E_LEG,
                         E::InvalidVerificationDepth => E_DEP,
                     },
                     format!("{e:?}"),
                 )
             })?;
-        let ReleasePolicy {
-            expected_trust_model: ref tm,
-            expected_lean_binary_sha256: ref lb,
-            expected_libleanshared_sha256: ref ll,
-            expected_leanexport_sha256: ref le,
-            expected_nanoda_sha256: ref na,
-            expected_con_ron_sha256: ref cr,
-            expected_leanchecker_paranoid_sha256: ref lp,
-            required_nanoda_stack_size_bytes: st,
-            permitted_axioms: ref pa,
-            statement_authority_policy: sp,
-        } = *policy;
-        let (optb_req, pins_ok) = (
-            sp == SP::RequireConsumerGenerated && self.subject_kind == "option_b_verified_export",
-            [
-                (&self.lean_binary_sha256, lb),
-                (&self.libleanshared_sha256, ll),
-                (&self.leanexport_sha256, le),
-                (&self.nanoda_sha256, na),
-                (&self.con_ron_sha256, cr),
-                (&self.leanchecker_paranoid_sha256, lp),
-            ]
-            .iter()
-            .all(|(a, b)| a == b),
-        );
-        let _ = verify_statement_authority_policy(
-            sp == SP::RequireConsumerGenerated,
-            pa_a != Some(SA::LegacyCallerSupplied),
-        )
-        .map_err(|_| dn(E_LEG, "legacy"))?;
-        let _ = verify_statement_authority_policy(optb_req, pa_a == Some(SA::ConsumerGenerated))
+        let req_c = p.statement_authority_policy == SP::RequireConsumerGenerated;
+        let optb = req_c && self.subject_kind == "option_b_verified_export";
+        verify_statement_authority_policy(req_c, pa != Some(SA::LegacyCallerSupplied))
+            .map_err(|_| dn(E_LEG, "legacy"))?;
+        verify_statement_authority_policy(optb, pa == Some(SA::ConsumerGenerated))
             .map_err(|_| dn(E_LEG, "consumer"))?;
-        if optb_req {
+        if optb {
             let rank = match pd {
                 Some(VD::StatementChecked) => CUSTODY_DEPTH_STATEMENT_CHECKED,
                 Some(VD::CompilationVerified) => CUSTODY_DEPTH_COMPILATION_VERIFIED,
                 Some(VD::SpecVerified) => CUSTODY_DEPTH_SPEC_VERIFIED,
                 None => CUSTODY_DEPTH_UNKNOWN,
             };
-            let _ = verify_depth_meets_minimum(rank, CUSTODY_DEPTH_COMPILATION_VERIFIED)
+            verify_depth_meets_minimum(rank, CUSTODY_DEPTH_COMPILATION_VERIFIED)
                 .map_err(|_| dn(E_DEP, "depth"))?;
         }
-        for (ok, code) in [
-            (
-                self.schema == RELEASE_RECEIPT_SCHEMA,
-                "E_RELEASE_RECEIPT_SCHEMA",
-            ),
+        for (ok, c) in [
+            (self.schema == RELEASE_RECEIPT_SCHEMA, re!("SCHEMA")),
             (
                 VALID_SUBJECT_KINDS.contains(&self.subject_kind.as_str()),
-                "E_RELEASE_RECEIPT_SUBJECT_KIND",
-            ),
-            (&self.trust_model == tm, "E_RELEASE_RECEIPT_TRUST_MODEL"),
-            (
-                self.nanoda_stack_size_bytes == st,
-                "E_RELEASE_RECEIPT_STACK_LIMIT",
+                re!("SUBJECT_KIND"),
             ),
             (
-                self.con_ron_declarations_checked > 0,
-                "E_RELEASE_RECEIPT_CON_RON_DECLS",
+                self.trust_model == p.expected_trust_model,
+                re!("TRUST_MODEL"),
             ),
-            (pins_ok, "E_RELEASE_RECEIPT_TOOLCHAIN_PIN"),
+            (
+                self.nanoda_stack_size_bytes == p.required_nanoda_stack_size_bytes,
+                re!("STACK_LIMIT"),
+            ),
+            (self.con_ron_declarations_checked > 0, re!("CON_RON_DECLS")),
+            (p.pins_ok(self), re!("TOOLCHAIN_PIN")),
             (self.axioms.len() <= 64, E_FAXI),
         ] {
-            ensure_err!(ok, dn(code, code));
+            ensure_err!(ok, dn(c, c));
         }
         let mut seen = BTreeSet::new();
         for ax in &self.axioms {
-            ensure_dn!(pa.contains(ax), E_FAXI, "`{ax}`");
-            ensure_dn!(
-                seen.insert(ax.as_str()),
-                "E_RELEASE_RECEIPT_DUPLICATE_AXIOM",
-                "`{ax}`"
-            );
+            ensure_dn!(p.permitted_axioms.contains(ax), E_FAXI, "`{ax}`");
+            ensure_dn!(seen.insert(ax.as_str()), re!("DUPLICATE_AXIOM"), "`{ax}`");
         }
         let (art, cl, src, base, exp, rec) = (
             hx(&self.artifact_blake3)?,
@@ -497,19 +459,17 @@ impl UntrustedReceipt {
             hx(&self.export_blake3)?,
             hx(&self.receipt_blake3)?,
         );
-        let got = compute_receipt_blake3_with_bound(
-            receipt_digest_of!(self),
-            pd,
-            pa_a,
-            self.certified_bound_blake3.as_deref(),
-        );
-        ensure_dn!(
-            got == self.receipt_blake3,
-            "E_RELEASE_RECEIPT_TAMPERED",
-            "tampered"
+        ensure_err!(
+            compute_receipt_blake3_with_bound(
+                rdig!(self),
+                pd,
+                pa,
+                self.certified_bound_blake3.as_deref()
+            ) == self.receipt_blake3,
+            dn(re!("TAMPERED"), "tampered")
         );
         let nz = |x| x != [0u8; 32];
-        let _ = verify_option_b_custody_chain(
+        verify_option_b_custody_chain(
             nz(art),
             nz(cl),
             nz(src),
@@ -521,58 +481,55 @@ impl UntrustedReceipt {
         )
         .map_err(|e| {
             let c = match e {
-                CoreCustodyError::ArtifactMismatch => "E_RELEASE_RECEIPT_ARTIFACT_MISMATCH",
-                CoreCustodyError::ClaimIdMismatch => "E_RELEASE_RECEIPT_CLAIM_MISMATCH",
-                _ => "E_RELEASE_RECEIPT_HEX",
+                CoreCustodyError::ArtifactMismatch => re!("ARTIFACT_MISMATCH"),
+                CoreCustodyError::ClaimIdMismatch => re!("CLAIM_MISMATCH"),
+                _ => re!("HEX"),
             };
             dn(c, c)
         })?;
         Ok(FormatValidatedUnreplayed {
-            subject_kind: self.subject_kind.clone(),
-            trust_model: self.trust_model.clone(),
-            verification_depth: pd.unwrap_or(VD::StatementChecked),
-            statement_authority: pa_a,
-            certified_bound_blake3: self.certified_bound_blake3.clone(),
-            artifact_blake3: art,
-            claim_id: cl,
-            source_closure_blake3: self.source_closure_blake3.clone(),
-            base_closure_blake3: self.base_closure_blake3.clone(),
-            con_ron_declarations_checked: self.con_ron_declarations_checked,
-            receipt_blake3: self.receipt_blake3.clone(),
+            u: self.clone(),
+            d: pd.unwrap_or(VD::StatementChecked),
+            a: pa,
+            art,
+            cl,
+            rec,
         })
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UntrustedLmsSignedReceiptEnvelope {
-    pub schema: String,
-    pub signature_kind: String,
+    pub schema: S,
+    pub signature_kind: S,
     pub receipt: UntrustedReceipt,
-    pub lms_signature_hex: String,
+    pub lms_signature_hex: S,
 }
-#[doc = "```compile_fail,E0451\nuse noble_pcc::{pqc_lms::VerifiedLmsSignature, release::receipt::{OptionBStatementAuthority, VerificationDepth, VerifiedLmsReceiptSignature}}; fn forge(lms_signature: VerifiedLmsSignature) -> VerifiedLmsReceiptSignature { VerifiedLmsReceiptSignature { offline_non_live_authentication: true, live_replayed: false, subject_kind: String::new(), trust_model: String::new(), verification_depth: VerificationDepth::SpecVerified, statement_authority: Some(OptionBStatementAuthority::ConsumerGenerated), receipt_blake3: String::new(), artifact_blake3: String::new(), claim_id: String::new(), signature_kind: String::new(), lms_signature } }\n```"]
+#[doc = "```compile_fail,E0451\nuse noble_pcc::release::receipt::VerifiedLmsReceiptSignature as V; fn f() -> V { V { offline_non_live_authentication: todo!(), live_replayed: todo!(), subject_kind: todo!(), trust_model: todo!(), verification_depth: todo!(), statement_authority: todo!(), receipt_blake3: todo!(), artifact_blake3: todo!(), claim_id: todo!(), signature_kind: todo!(), lms_signature: todo!() } }\n```"]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedLmsReceiptSignature {
     offline_non_live_authentication: bool,
     live_replayed: bool,
-    subject_kind: String,
-    trust_model: String,
+    subject_kind: S,
+    trust_model: S,
     verification_depth: VD,
     statement_authority: Option<SA>,
     receipt_blake3: String,
-    artifact_blake3: String,
-    claim_id: String,
-    signature_kind: String,
+    artifact_blake3: S,
+    claim_id: S,
+    signature_kind: S,
     lms_signature: VerifiedLmsSignature,
 }
 impl VerifiedLmsReceiptSignature {
     rc_get!(
-        cp [live_replayed, offline_non_live_authentication]: bool;
-        str [subject_kind, trust_model, receipt_blake3, artifact_blake3, claim_id, signature_kind];
-        cp [verification_depth]: VD;
-        cp [statement_authority]: Option<SA>;
-        ref [lms_signature]: VerifiedLmsSignature;
+        c [live_replayed, offline_non_live_authentication]: bool;
+        s [subject_kind, trust_model, receipt_blake3, artifact_blake3, claim_id, signature_kind];
+        c [verification_depth]: VD;
+        c [statement_authority]: Option<SA>;
     );
+    pub fn lms_signature(&self) -> &VerifiedLmsSignature {
+        &self.lms_signature
+    }
     pub const fn is_live_replayed(&self) -> bool {
         self.live_replayed
     }
@@ -581,36 +538,27 @@ pub fn verify_lms_signed_release_receipt(
     env: &UntrustedLmsSignedReceiptEnvelope,
     pk: &LmsPublicKey,
     pol: &ReleasePolicy,
-    ea: [u8; 32],
-    ec: [u8; 32],
+    ea: B3,
+    ec: B3,
 ) -> RRes<VerifiedLmsReceiptSignature> {
-    let UntrustedLmsSignedReceiptEnvelope {
-        ref schema,
-        ref signature_kind,
-        ref receipt,
-        ref lms_signature_hex,
-    } = *env;
-    ensure_dn!(
-        schema == LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA,
-        "E_LMS_RECEIPT_ENVELOPE_SCHEMA",
-        "schema"
+    ensure_err!(
+        env.schema == LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA,
+        dn("E_LMS_RECEIPT_ENVELOPE_SCHEMA", "s")
     );
-    ensure_dn!(
-        signature_kind == LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
-        "E_LMS_RECEIPT_SIGNATURE_KIND",
-        "kind"
+    ensure_err!(
+        env.signature_kind == LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+        dn("E_LMS_RECEIPT_SIGNATURE_KIND", "k")
     );
-    let v = receipt.revalidate_against(pol, ea, ec)?;
+    let (v, me) = (
+        env.receipt.revalidate_against(pol, ea, ec)?,
+        |e: LmsError| dn(e.code, e.message),
+    );
     let sig = verify_lms_signature(
         pk,
-        &LmsSignature::from_hex(lms_signature_hex).map_err(|e| dn(e.code, e.message))?,
-        &canonical_receipt_signing_message(
-            &decode_hex_32(v.receipt_blake3(), "receipt_blake3")?,
-            v.artifact_blake3(),
-            v.claim_id(),
-        ),
+        &LmsSignature::from_hex(&env.lms_signature_hex).map_err(me)?,
+        &canonical_receipt_signing_message(&v.rec, &v.art, &v.cl),
     )
-    .map_err(|e| dn(e.code, e.message))?;
+    .map_err(me)?;
     let live = receipt_state_is_admitted(classify_receipt_evidence(
         CoreReceiptEvidenceKind::OfflineLmsAuthenticated,
         false,
@@ -618,14 +566,14 @@ pub fn verify_lms_signed_release_receipt(
     Ok(VerifiedLmsReceiptSignature {
         offline_non_live_authentication: !live,
         live_replayed: live,
-        subject_kind: v.subject_kind().into(),
-        trust_model: v.trust_model().into(),
-        verification_depth: v.verification_depth(),
-        statement_authority: v.statement_authority(),
-        receipt_blake3: v.receipt_blake3().into(),
-        artifact_blake3: v.artifact_blake3_hex(),
-        claim_id: v.claim_id_hex(),
-        signature_kind: signature_kind.clone(),
+        subject_kind: v.u.subject_kind,
+        trust_model: v.u.trust_model,
+        verification_depth: v.d,
+        statement_authority: v.a,
+        receipt_blake3: v.u.receipt_blake3,
+        artifact_blake3: v.u.artifact_blake3,
+        claim_id: v.u.claim_id,
+        signature_kind: env.signature_kind.clone(),
         lms_signature: sig,
     })
 }

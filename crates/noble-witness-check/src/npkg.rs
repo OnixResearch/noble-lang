@@ -1,7 +1,7 @@
 use crate::{
     axioms_permitted, b3_bytes, b3_hex,
     bound::CertifiedExecutionBound,
-    dec32, from_json,
+    chk, from_json, h32, hex32, need,
     package_so::{
         audit_so_exported_symbols, extract_single_wx_clean_pf_x, hash_len_prefixed_strs,
         verify_package_so_base, AUTHENTICATED_UNREPLAYED_STATUS,
@@ -9,7 +9,7 @@ use crate::{
     parse_json, parse_lms_pubkey_hex, req_all, req_wc, wc_getters, werr, WRes, WitnessCheckError,
 };
 use noble_pcc::{
-    pqc_lms::{encode_hex, LmsPublicKey},
+    pqc_lms::LmsPublicKey,
     release::{ReleasePolicy, UntrustedReceipt},
 };
 pub use noble_verify_core::npkg_core::{
@@ -48,12 +48,25 @@ pub const SYMBOL_RECEIPT_BUNDLE_SCHEMA: &str = "noble-symbol-receipt-bundle/v1";
 pub const SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN: &str = "noble-symbol-receipt-bundle-digest/v1";
 const MAX_PUBKEY_JSON_BYTES: u64 = 64 << 10;
 const MAX_PINNED_SPEC_MANIFEST_BYTES: u64 = 1 << 20;
-const E_EXEC_MM: &str = "E_NPKG_EXEC_TEXT_MISMATCH";
-const E_ISA_MISS: &str = "E_NPKG_ISA_SLICE_NOT_FOUND";
-const E_SYMTAB: &str = "E_NPKG_SYMTAB_MISMATCH";
+macro_rules! ne {
+    ($s:literal) => {
+        concat!("E_NPKG_", $s)
+    };
+}
+macro_rules! sr {
+    ($s:literal) => {
+        concat!("E_WITNESS_SYMBOL_RECEIPT_", $s)
+    };
+}
+const E_EXEC_MM: &str = ne!("EXEC_TEXT_MISMATCH");
+const E_ISA_MISS: &str = ne!("ISA_SLICE_NOT_FOUND");
+const E_SYMTAB: &str = ne!("SYMTAB_MISMATCH");
 const E_LIVE_REQ: &str = "E_WITNESS_LIVE_REPLAY_REQUIRED";
-type SymMap = BTreeMap<String, ([u8; 32], usize, u64)>;
-type BoundMeta = Option<(String, String, String, CertifiedExecutionBound)>;
+type S = String;
+type B3 = [u8; 32];
+type StrMap = BTreeMap<S, S>;
+type SymMap = BTreeMap<S, (B3, usize, u64)>;
+type BoundMeta = Option<(S, S, S, CertifiedExecutionBound)>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageSoLiveReplayConfig {
     pub symbol_exports_dir: Option<std::path::PathBuf>,
@@ -124,71 +137,72 @@ pub fn compute_symbol_receipt_bundle_blake3(
     abi_id: &str,
     so_blake3: &str,
     entries: &[SymbolReceiptDigestInput<'_>],
-) -> String {
+) -> S {
     let (mut sorted, mut h) = (entries.to_vec(), blake3::Hasher::new());
     sorted.sort_by(|a, b| a.symbol_name.cmp(b.symbol_name));
     h.update(SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN.as_bytes());
     h.update(&[0]);
     hash_len_prefixed_strs(&mut h, &[schema, spec_id, contract_id, abi_id, so_blake3]);
     h.update(&(sorted.len() as u64).to_le_bytes());
-    for SymbolReceiptDigestInput {
-        symbol_name: sn,
-        spec_id: es,
-        abi_id: ea,
-        artifact_blake3: ab,
-        stmt_blake3: sb,
-        claim_id: ci,
-        independent_kernel_verified: ikv,
-        release_receipt_blake3: rrb,
-        lms_receipt_signature_hex: sig,
-    } in sorted
-    {
-        hash_len_prefixed_strs(&mut h, &[sn, es, ea, ab, sb, ci, rrb, sig.unwrap_or("")]);
-        h.update(&[u8::from(ikv)]);
+    for e in sorted {
+        hash_len_prefixed_strs(
+            &mut h,
+            &[
+                e.symbol_name,
+                e.spec_id,
+                e.abi_id,
+                e.artifact_blake3,
+                e.stmt_blake3,
+                e.claim_id,
+                e.release_receipt_blake3,
+                e.lms_receipt_signature_hex.unwrap_or(""),
+            ],
+        );
+        h.update(&[e.independent_kernel_verified as u8]);
     }
     h.finalize().to_hex().to_string()
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UntrustedWitnessSymbolEntry {
-    symbol_name: String,
-    spec_id: String,
-    abi_id: String,
-    artifact_blake3: String,
-    stmt_blake3: String,
-    claim_id: String,
+    symbol_name: S,
+    spec_id: S,
+    abi_id: S,
+    artifact_blake3: S,
+    stmt_blake3: S,
+    claim_id: S,
     independent_kernel_verified: bool,
-    release_receipt_blake3: String,
+    release_receipt_blake3: S,
     release_receipt: UntrustedReceipt,
-    lms_receipt_signature_hex: Option<String>,
-    option_b_export_path: Option<String>,
+    lms_receipt_signature_hex: Option<S>,
+    option_b_export_path: Option<S>,
     option_b_export: Option<serde_json::Value>,
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UntrustedWitnessBundle {
-    schema: String,
-    spec_id: String,
-    contract_id: String,
-    abi_id: String,
-    so_blake3: String,
-    bundle_blake3: String,
-    signature_kind: String,
-    lms_signature_hex: String,
+    schema: S,
+    spec_id: S,
+    contract_id: S,
+    abi_id: S,
+    so_blake3: S,
+    bundle_blake3: S,
+    signature_kind: S,
+    lms_signature_hex: S,
     symbols: Vec<UntrustedWitnessSymbolEntry>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedNpkgSymbol {
-    pub(crate) name: String,
+    pub(crate) name: S,
     pub(crate) offset: u32,
     pub(crate) size: u32,
     pub(crate) stack_bound: u32,
-    pub(crate) isa: String,
+    pub(crate) isa: S,
     pub(crate) vaddr: u64,
-    pub(crate) slice_blake3: String,
+    pub(crate) slice_blake3: S,
 }
 impl VerifiedNpkgSymbol {
-    pub(crate) fn from_flat(s: &NpkgFlatSymbolEntry, vaddr: u64, b3: &[u8; 32]) -> Self {
+    pub(crate) fn from_flat(s: &NpkgFlatSymbolEntry, vaddr: u64, b3: &B3) -> Self {
         Self {
             name: s.name().into(),
             offset: s.exec_offset(),
@@ -196,7 +210,7 @@ impl VerifiedNpkgSymbol {
             stack_bound: s.stack_bound_bytes(),
             isa: s.isa().into(),
             vaddr,
-            slice_blake3: encode_hex(b3),
+            slice_blake3: hex32(b3),
         }
     }
     wc_getters!(
@@ -205,7 +219,7 @@ impl VerifiedNpkgSymbol {
         copy [vaddr]: u64;
     );
 }
-#[doc = "```compile_fail,E0451\nuse noble_witness_check::VerifiedNpkgWitness; fn forge() -> VerifiedNpkgWitness { VerifiedNpkgWitness { schema: \"\", status: \"\", verification_depth: None, code_bound: None, auth_mode: \"\", authenticated: false, admitted: false, verified: false, live_replayed: false, independent_kernel_verified: false, unverified_text_bytes: 0, uncovered_text_bytes: 0, wx_clean: false, npkg_blake3: String::new(), header_blake3: String::new(), spec_id: String::new(), contract_id: String::new(), abi_id: String::new(), artifact_blake3: String::new(), so_blake3: String::new(), exec_text_blake3: String::new(), exec_text_off: 0, exec_text_len: 0, exported_symbol_count: 0, authenticated_symbol_count: 0, replayed_symbol_count: 0, verified_symbol_count: 0, symbols: Vec::new(), execution_model: None, exec_fn: None, peak_stack_fn: None, proven_execution_bound: None, pinned_spec_ids: None, target_isa: None } }\n```"]
+#[doc = "```compile_fail,E0451\nuse noble_witness_check::VerifiedNpkgWitness as W; fn f() -> W { W { schema: todo!(), status: todo!(), verification_depth: todo!(), code_bound: todo!(), auth_mode: todo!(), authenticated: todo!(), admitted: todo!(), verified: todo!(), live_replayed: todo!(), independent_kernel_verified: todo!(), unverified_text_bytes: todo!(), uncovered_text_bytes: todo!(), wx_clean: todo!(), npkg_blake3: todo!(), header_blake3: todo!(), spec_id: todo!(), contract_id: todo!(), abi_id: todo!(), artifact_blake3: todo!(), so_blake3: todo!(), exec_text_blake3: todo!(), exec_text_off: todo!(), exec_text_len: todo!(), exported_symbol_count: todo!(), authenticated_symbol_count: todo!(), replayed_symbol_count: todo!(), verified_symbol_count: todo!(), symbols: todo!(), execution_model: todo!(), exec_fn: todo!(), peak_stack_fn: todo!(), proven_execution_bound: todo!(), pinned_spec_ids: todo!(), target_isa: todo!() } }\n```"]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedNpkgWitness {
     schema: &'static str,
@@ -224,13 +238,13 @@ pub struct VerifiedNpkgWitness {
     uncovered_text_bytes: u64,
     wx_clean: bool,
     npkg_blake3: String,
-    header_blake3: String,
-    spec_id: String,
-    contract_id: String,
-    abi_id: String,
-    artifact_blake3: String,
-    so_blake3: String,
-    exec_text_blake3: String,
+    header_blake3: S,
+    spec_id: S,
+    contract_id: S,
+    abi_id: S,
+    artifact_blake3: S,
+    so_blake3: S,
+    exec_text_blake3: S,
     exec_text_off: u64,
     exec_text_len: u64,
     exported_symbol_count: usize,
@@ -238,37 +252,25 @@ pub struct VerifiedNpkgWitness {
     replayed_symbol_count: usize,
     verified_symbol_count: usize,
     symbols: Vec<VerifiedNpkgSymbol>,
-    execution_model: Option<String>,
-    exec_fn: Option<String>,
-    peak_stack_fn: Option<String>,
+    execution_model: Option<S>,
+    exec_fn: Option<S>,
+    peak_stack_fn: Option<S>,
     proven_execution_bound: Option<CertifiedExecutionBound>,
-    pinned_spec_ids: Option<BTreeMap<String, String>>,
+    pinned_spec_ids: Option<StrMap>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    target_isa: Option<String>,
+    target_isa: Option<S>,
 }
 impl VerifiedNpkgWitness {
     wc_getters!(
         copy [schema, status, auth_mode]: &'static str;
         copy [verification_depth]: Option<&'static str>;
         copy [code_bound]: Option<bool>;
-        copy [
-            authenticated, admitted, verified, live_replayed, independent_kernel_verified, wx_clean
-        ]: bool;
+        copy [authenticated, admitted, verified, live_replayed, independent_kernel_verified, wx_clean]: bool;
         copy [unverified_text_bytes, uncovered_text_bytes, exec_text_off, exec_text_len]: u64;
-        copy [
-            exported_symbol_count, authenticated_symbol_count, replayed_symbol_count,
-            verified_symbol_count
-        ]: usize;
-        str [
-            npkg_blake3, header_blake3, spec_id, contract_id, abi_id, artifact_blake3, so_blake3,
-            exec_text_blake3
-        ];
+        copy [exported_symbol_count, authenticated_symbol_count, replayed_symbol_count, verified_symbol_count]: usize;
+        str [npkg_blake3, header_blake3, spec_id, contract_id, abi_id, artifact_blake3, exec_text_blake3];
         slice [symbols: VerifiedNpkgSymbol];
         opt_str [execution_model, exec_fn, peak_stack_fn, target_isa];
-        opt_ref [
-            proven_execution_bound: CertifiedExecutionBound,
-            pinned_spec_ids: BTreeMap<String, String>
-        ];
     );
     pub const fn unverified_symbol_bytes(&self) -> u64 {
         self.unverified_text_bytes
@@ -278,86 +280,75 @@ impl VerifiedNpkgWitness {
 pub(crate) fn uncovered_span_bytes(len: u64, spans: impl Iterator<Item = (u32, u32)>) -> u64 {
     let mut r: Vec<_> = spans
         .map(|(o, s)| {
-            let st = u64::from(o).min(len);
-            (st, st.saturating_add(u64::from(s)).min(len))
+            let a = (o as u64).min(len);
+            (a, a.saturating_add(s as u64).min(len))
         })
         .collect();
     r.sort_unstable();
-    let (mut cov, mut reach) = (0u64, 0u64);
+    let (mut cov, mut hi) = (0u64, 0u64);
     for (s, e) in r {
-        let lo = s.max(reach);
-        if e > lo {
-            cov += e - lo;
-        }
-        reach = reach.max(e);
+        cov += e.saturating_sub(s.max(hi));
+        hi = hi.max(e);
     }
     len.saturating_sub(cov)
 }
 pub(crate) fn verify_v3_pinned_spec_policy(
-    pinned: &PinnedSpecPolicy,
+    p: &PinnedSpecPolicy,
     s: &NpkgV3StructuralView<'_>,
     syms: &[VerifiedNpkgSymbol],
-    sym_specs: &BTreeMap<String, [u8; 32]>,
-) -> WRes<Option<BTreeMap<String, String>>> {
-    verify_pinned_artifacts(syms, pinned)?;
-    if s.witness_slice().is_empty()
-        && pinned
-            .check_policy(s.abi_id(), s.contract_id(), false)
-            .is_ok()
-    {
+    specs: &BTreeMap<S, B3>,
+) -> WRes<Option<StrMap>> {
+    verify_pinned_artifacts(syms, p)?;
+    if s.witness_slice().is_empty() && p.check_policy(s.abi_id(), s.contract_id(), false).is_ok() {
         return Ok(None);
     }
-    pinned.check_policy(s.abi_id(), s.contract_id(), true)?;
-    pinned.check_bundle(&encode_hex(s.proof_table_blake3()))?;
+    p.check_policy(s.abi_id(), s.contract_id(), true)?;
+    p.check_bundle(&hex32(s.proof_table_blake3()))?;
     let exp = syms
         .iter()
-        .map(|sym| {
+        .map(|x| {
             Ok((
-                sym.name().into(),
-                (
-                    dec32!(sym.slice_blake3(), "slice_blake3"),
-                    sym.size() as usize,
-                    sym.vaddr(),
-                ),
+                x.name.clone(),
+                (h32(&x.slice_blake3)?, x.size as usize, x.vaddr),
             ))
         })
         .collect::<WRes<SymMap>>()?;
-    Ok(Some(verify_pinned_spec_coverage(&exp, sym_specs, pinned)?))
+    Ok(Some(verify_pinned_spec_coverage(&exp, specs, p)?))
 }
 fn build_witness(
     nb: &[u8],
-    hdrs: [&[u8; 32]; 7],
-    exec: (u64, u64),
-    status: &'static str,
-    depth: Option<&'static str>,
-    code_bound: Option<bool>,
-    auth_mode: &'static str,
-    flags: (bool, bool, bool),
+    hdrs: [&B3; 7],
+    ex: (u64, u64),
+    st: &'static str,
+    dep: Option<&'static str>,
+    cb: Option<bool>,
+    am: &'static str,
+    fl: (bool, bool, bool),
     unv: (u64, u64),
-    counts: (usize, usize),
-    symbols: Vec<VerifiedNpkgSymbol>,
+    cnt: (usize, usize),
+    syms: Vec<VerifiedNpkgSymbol>,
     bm: BoundMeta,
-    pinned_spec_ids: Option<BTreeMap<String, String>>,
-    target_isa: Option<String>,
+    psi: Option<StrMap>,
+    isa: Option<S>,
 ) -> VerifiedNpkgWitness {
-    let (n, (em, ef, pf, cb)) = (
-        symbols.len(),
+    let (n, (em, ef, pf, pb)) = (
+        syms.len(),
         bm.map_or((None, None, None, None), |(a, b, c, d)| {
             (Some(a), Some(b), Some(c), Some(d))
         }),
     );
-    let [hb, sp, ct, ab, ar, so, ex] = hdrs.map(|h| encode_hex(h));
+    let [hb, sp, ct, ab, ar, so, xb] = hdrs.map(hex32);
     VerifiedNpkgWitness {
         schema: NPKG_WITNESS_SCHEMA,
-        status,
-        verification_depth: depth,
-        code_bound,
-        auth_mode,
+        status: st,
+        verification_depth: dep,
+        code_bound: cb,
+        auth_mode: am,
         authenticated: true,
-        admitted: flags.0,
-        verified: flags.0,
-        live_replayed: flags.1,
-        independent_kernel_verified: flags.2,
+        admitted: fl.0,
+        verified: fl.0,
+        live_replayed: fl.1,
+        independent_kernel_verified: fl.2,
         unverified_text_bytes: unv.0,
         uncovered_text_bytes: unv.1,
         wx_clean: true,
@@ -368,20 +359,20 @@ fn build_witness(
         abi_id: ab,
         artifact_blake3: ar,
         so_blake3: so,
-        exec_text_blake3: ex,
-        exec_text_off: exec.0,
-        exec_text_len: exec.1,
+        exec_text_blake3: xb,
+        exec_text_off: ex.0,
+        exec_text_len: ex.1,
         exported_symbol_count: n,
         authenticated_symbol_count: n,
-        replayed_symbol_count: counts.0,
-        verified_symbol_count: counts.1,
-        symbols,
+        replayed_symbol_count: cnt.0,
+        verified_symbol_count: cnt.1,
+        symbols: syms,
         execution_model: em,
         exec_fn: ef,
         peak_stack_fn: pf,
-        proven_execution_bound: cb,
-        pinned_spec_ids,
-        target_isa,
+        proven_execution_bound: pb,
+        pinned_spec_ids: psi,
+        target_isa: isa,
     }
 }
 fn uncovered_flat(len: u64, syms: &[NpkgFlatSymbolEntry]) -> u64 {
@@ -390,20 +381,22 @@ fn uncovered_flat(len: u64, syms: &[NpkgFlatSymbolEntry]) -> u64 {
 pub(crate) fn mint_v3_replayed_witness(
     nb: &[u8],
     s: &NpkgV3StructuralView<'_>,
-    view: &NpkgV3SpecVerifiedView<'_>,
-    auth_mode: &'static str,
-    ind_ok: bool,
-    symbols: Vec<VerifiedNpkgSymbol>,
-    pinned: Option<BTreeMap<String, String>>,
-    isa: Option<String>,
+    v: &NpkgV3SpecVerifiedView<'_>,
+    am: &'static str,
+    ind: bool,
+    syms: Vec<VerifiedNpkgSymbol>,
+    psi: Option<StrMap>,
+    isa: Option<S>,
     bm: BoundMeta,
 ) -> VerifiedNpkgWitness {
-    let (n, sb, cb) = (symbols.len(), view.statement_bound(), view.code_bound());
-    let sv = sb && cb;
-    let out = uncovered_span_bytes(
+    let (n, sb, cb, xl) = (
+        syms.len(),
+        v.statement_bound(),
+        v.code_bound(),
         s.exec_text_len(),
-        symbols.iter().map(|x| (x.offset, x.size)),
     );
+    let sv = sb && cb;
+    let out = uncovered_span_bytes(xl, syms.iter().map(|x| (x.offset, x.size)));
     build_witness(
         nb,
         [
@@ -415,146 +408,125 @@ pub(crate) fn mint_v3_replayed_witness(
             s.artifact_blake3(),
             s.exec_text_blake3(),
         ],
-        (s.exec_text_off(), s.exec_text_len()),
+        (s.exec_text_off(), xl),
         crate::npkg_v3::v3_status(sv, sb, "verified_live_replayed"),
         sv.then_some(crate::npkg_v3::NPKG_SPEC_VERIFIED_STATUS),
         Some(cb),
-        auth_mode,
-        (sv, true, ind_ok),
-        (
-            if sv { out } else { s.exec_text_len() },
-            uncovered_flat(s.exec_text_len(), s.symbols()),
-        ),
+        am,
+        (sv, true, ind),
+        (if sv { out } else { xl }, uncovered_flat(xl, s.symbols())),
         (n, if sv { n } else { 0 }),
-        symbols,
+        syms,
         bm.filter(|_| sv),
-        pinned,
+        psi,
         isa,
     )
 }
-fn map_core_npkg_err(
-    NpkgCoreError {
-        kind,
-        code: _,
-        message,
-    }: NpkgCoreError,
-) -> WitnessCheckError {
+fn map_core_npkg_err(err: NpkgCoreError) -> WitnessCheckError {
+    macro_rules! mk {
+        ($($v:pat => $c:ident),+ $(,)?) => {
+            match err.kind { $($v => concat!("E_NPKG_", stringify!($c)),)+ }
+        };
+    }
+    use K::*;
     werr(
-        match kind {
-            K::TooShort => "E_NPKG_TOO_SHORT",
-            K::TooLarge => "E_NPKG_TOO_LARGE",
-            K::BadMagic => "E_NPKG_BAD_MAGIC",
-            K::BadVersion => "E_NPKG_BAD_VERSION",
-            K::UnknownFlags => "E_NPKG_UNKNOWN_FLAGS",
-            K::NonZeroReserved => "E_NPKG_NONZERO_RESERVED",
-            K::FlagMismatch => "E_NPKG_FLAG_MISMATCH",
-            K::LengthMismatch => "E_NPKG_LENGTH_MISMATCH",
-            K::HeaderHashMismatch => "E_NPKG_HEADER_HASH_MISMATCH",
-            K::BadSymtab => "E_NPKG_BAD_SYMTAB_ENTRY_SIZE",
-            K::SectionOob => "E_NPKG_SECTION_OOB",
-            K::Unaligned => "E_NPKG_UNALIGNED_SECTION",
-            K::Overlap => "E_NPKG_OVERLAP",
-            K::PaddingTamper => "E_NPKG_NONZERO_PADDING",
-            K::SectionHashMismatch => "E_NPKG_SECTION_HASH_MISMATCH",
-            K::ArtifactHashMismatch => "E_NPKG_ARTIFACT_HASH_MISMATCH",
-            K::BadSymbol | K::SymbolForged => "E_NPKG_BAD_SYMBOL",
-            K::DuplicateSymbol => "E_NPKG_DUPLICATE_SYMBOL",
-            K::UnknownIsa => "E_NPKG_UNKNOWN_ISA",
-            K::InvalidFat => "E_NPKG_INVALID_FAT",
-            K::DuplicateIsaProfile => "E_NPKG_DUPLICATE_ISA",
-            K::SliceHashMismatch => "E_NPKG_SLICE_HASH_MISMATCH",
-            K::SpecIdMismatch => "E_NPKG_IDENTITY_MISMATCH",
-            K::ExecTextHashMismatch => E_EXEC_MM,
-            K::LmsSignatureInvalid => "E_NPKG_APPROVAL_INVALID",
-        },
-        message,
+        mk!(
+            TooShort => TOO_SHORT,
+            TooLarge => TOO_LARGE,
+            BadMagic => BAD_MAGIC,
+            BadVersion => BAD_VERSION,
+            UnknownFlags => UNKNOWN_FLAGS,
+            NonZeroReserved => NONZERO_RESERVED,
+            FlagMismatch => FLAG_MISMATCH,
+            LengthMismatch => LENGTH_MISMATCH,
+            HeaderHashMismatch => HEADER_HASH_MISMATCH,
+            BadSymtab => BAD_SYMTAB_ENTRY_SIZE,
+            SectionOob => SECTION_OOB,
+            Unaligned => UNALIGNED_SECTION,
+            Overlap => OVERLAP,
+            PaddingTamper => NONZERO_PADDING,
+            SectionHashMismatch => SECTION_HASH_MISMATCH,
+            ArtifactHashMismatch => ARTIFACT_HASH_MISMATCH,
+            BadSymbol | SymbolForged => BAD_SYMBOL,
+            DuplicateSymbol => DUPLICATE_SYMBOL,
+            UnknownIsa => UNKNOWN_ISA,
+            InvalidFat => INVALID_FAT,
+            DuplicateIsaProfile => DUPLICATE_ISA,
+            SliceHashMismatch => SLICE_HASH_MISMATCH,
+            SpecIdMismatch => IDENTITY_MISMATCH,
+            ExecTextHashMismatch => EXEC_TEXT_MISMATCH,
+            LmsSignatureInvalid => APPROVAL_INVALID,
+        ),
+        err.message,
     )
+}
+fn utf8_json<'a>(b: &'a [u8], c: &'static str) -> WRes<(&'a str, serde_json::Value)> {
+    let s = std::str::from_utf8(b).map_err(|e| werr(c, format!("{e}")))?;
+    Ok((s, parse_json(s, c, c)?))
 }
 fn resolve_json<'a>(
     emb: &'a [u8],
     ov: Option<&'a str>,
-    lbl: &'static str,
     mm: &'static str,
     inv: &'static str,
 ) -> WRes<Option<&'a str>> {
-    let e = (!emb.is_empty())
-        .then(|| -> WRes<_> {
-            let s = std::str::from_utf8(emb).map_err(|e| werr(inv, format!("UTF-8: {e}")))?;
-            Ok((s, parse_json(s, inv, lbl)?))
-        })
-        .transpose()?;
-    let o = ov.map(|s| Ok((s, parse_json(s, inv, lbl)?))).transpose()?;
+    let e = (!emb.is_empty()).then(|| utf8_json(emb, inv)).transpose()?;
+    let o = ov.map(|s| Ok((s, parse_json(s, inv, inv)?))).transpose()?;
     match (e, o) {
-        (Some((_, ev)), Some((os, ov))) => {
-            req_wc!(ev == ov, mm, lbl);
-            Ok(Some(os))
+        (Some((_, a)), Some((s, b))) => {
+            chk(a == b, mm)?;
+            Ok(Some(s))
         }
         (Some((s, _)), None) | (None, Some((s, _))) => Ok(Some(s)),
         (None, None) => Ok(None),
     }
 }
-pub fn parse_lms_pubkey_json(raw_json: &str) -> Result<LmsPublicKey, WitnessCheckError> {
-    let (pe, mut found) = ("E_WITNESS_INVALID_PUBKEY_JSON", None::<&str>);
-    let val = parse_json(raw_json, pe, "pubkey")?;
-    let obj = val.as_object().ok_or_else(|| werr(pe, "not object"))?;
+pub fn parse_lms_pubkey_json(raw: &str) -> WRes<LmsPublicKey> {
+    let (pe, mut fd) = ("E_WITNESS_INVALID_PUBKEY_JSON", None::<&str>);
+    let v = parse_json(raw, pe, "pk")?;
+    let o = need(v.as_object(), pe)?;
     for k in ["lms_pubkey_hex", "pubkey_hex", "public_key_hex"] {
-        if let Some(fv) = obj.get(k) {
-            let t = fv.as_str().ok_or_else(|| werr(pe, k))?.trim();
-            req_wc!(found.is_none_or(|p| p == t), pe, "aliases");
-            found = Some(t);
+        if let Some(fv) = o.get(k) {
+            let t = need(fv.as_str(), pe)?.trim();
+            chk(fd.is_none_or(|p| p == t), pe)?;
+            fd = Some(t);
         }
     }
-    parse_lms_pubkey_hex(found.ok_or_else(|| werr(pe, "missing pubkey"))?)
+    parse_lms_pubkey_hex(need(fd, pe)?)
 }
 fn verify_keyless_witness_bundle(
-    raw_json: &str,
+    raw: &str,
     cv: &NpkgStructuralView<'_>,
-    actual_so: [u8; 32],
+    aso: B3,
     exported: &SymMap,
     pinned: &PinnedSpecPolicy,
     req_rep: bool,
-) -> WRes<BTreeMap<String, String>> {
-    let (sr_miss, sr_sig, sr_parse) = (
-        "E_WITNESS_SYMBOL_RECEIPT_MISSING",
-        "E_WITNESS_SYMBOL_RECEIPT_SIGNATURE_UNSUPPORTED",
-        "E_WITNESS_SYMBOL_RECEIPT_PARSE",
-    );
-    let UntrustedWitnessBundle {
-        schema: sc,
-        spec_id: sp,
-        contract_id: ct,
-        abi_id: ab,
-        so_blake3: sb,
-        bundle_blake3: bb,
-        signature_kind: sk,
-        lms_signature_hex: ls,
-        symbols: syms,
-    } = from_json(
-        parse_json(raw_json, "E_NPKG_WITNESS_INVALID", "witness")?,
-        sr_parse,
-        "witness",
+) -> WRes<StrMap> {
+    let b: UntrustedWitnessBundle = from_json(
+        parse_json(raw, ne!("WITNESS_INVALID"), "w")?,
+        sr!("PARSE"),
+        "w",
     )?;
     let (pol, mut sym_specs) = (ReleasePolicy::pinned_435(), BTreeMap::new());
-    dec32!(check bb);
+    h32(&b.bundle_blake3)?;
     req_all(&[
+        (b.schema == SYMBOL_RECEIPT_BUNDLE_SCHEMA, sr!("SCHEMA")),
+        (!b.symbols.is_empty(), sr!("MISSING")),
         (
-            sc == SYMBOL_RECEIPT_BUNDLE_SCHEMA,
-            "E_WITNESS_SYMBOL_RECEIPT_SCHEMA",
-            "schema",
+            b.signature_kind == "none" && b.lms_signature_hex.is_empty(),
+            sr!("SIGNATURE_UNSUPPORTED"),
         ),
-        (!syms.is_empty(), sr_miss, "0"),
-        (sk == "none" && ls.is_empty(), sr_sig, "keyless"),
         (
-            dec32!(sp) == *cv.spec_id()
-                && dec32!(ct) == *cv.contract_id()
-                && dec32!(ab) == *cv.abi_id()
-                && dec32!(sb) == actual_so
-                && (cv.is_fat_multi_isa() || *cv.artifact_blake3() == actual_so),
-            "E_NPKG_IDENTITY_MISMATCH",
-            "id",
+            h32(&b.spec_id)? == *cv.spec_id()
+                && h32(&b.contract_id)? == *cv.contract_id()
+                && h32(&b.abi_id)? == *cv.abi_id()
+                && h32(&b.so_blake3)? == aso
+                && (cv.is_fat_multi_isa() || *cv.artifact_blake3() == aso),
+            ne!("IDENTITY_MISMATCH"),
         ),
     ])?;
-    let inputs: Vec<_> = syms
+    let ins: Vec<_> = b
+        .symbols
         .iter()
         .map(|s| SymbolReceiptDigestInput {
             symbol_name: &s.symbol_name,
@@ -568,86 +540,77 @@ fn verify_keyless_witness_bundle(
             lms_receipt_signature_hex: s.lms_receipt_signature_hex.as_deref(),
         })
         .collect();
-    let rec = compute_symbol_receipt_bundle_blake3(&sc, &sp, &ct, &ab, &sb, &inputs);
-    req_wc!(rec == bb, "E_WITNESS_SYMBOL_RECEIPT_TAMPERED", "bundle");
+    let rec = compute_symbol_receipt_bundle_blake3(
+        &b.schema,
+        &b.spec_id,
+        &b.contract_id,
+        &b.abi_id,
+        &b.so_blake3,
+        &ins,
+    );
+    chk(rec == b.bundle_blake3, sr!("TAMPERED"))?;
     pinned.check_bundle(&rec)?;
-    for e in &syms {
-        req_wc!(
+    for e in &b.symbols {
+        chk(
             sym_specs.len() < NPKG_MAX_SYMBOLS as usize,
-            "E_NPKG_TOO_MANY_SYMBOLS",
-            "cap"
-        );
-        req_wc!(
+            ne!("TOO_MANY_SYMBOLS"),
+        )?;
+        chk(
             sym_specs
-                .insert(e.symbol_name.clone(), dec32!(&e.spec_id, "spec_id"))
+                .insert(e.symbol_name.clone(), h32(&e.spec_id)?)
                 .is_none(),
-            "E_WITNESS_SYMBOL_RECEIPT_DUPLICATE",
-            "dup"
-        );
+            sr!("DUPLICATE"),
+        )?;
     }
     let vmap = verify_pinned_spec_coverage(exported, &sym_specs, pinned)?;
-    req_wc!(
+    chk(
         !req_rep
-            || syms
+            || b.symbols
                 .iter()
                 .all(|s| pinned.stmt_pin(&s.symbol_name).is_some()),
-        "E_NPKG_PINNED_STMT_MISSING",
-        "stmt"
-    );
-    for UntrustedWitnessSymbolEntry {
-        symbol_name: sn,
-        spec_id: _,
-        abi_id: sabi,
-        artifact_blake3: art,
-        stmt_blake3: st,
-        claim_id: clh,
-        independent_kernel_verified: ikv,
-        release_receipt_blake3: rrb,
-        release_receipt: rr,
-        lms_receipt_signature_hex: lsig,
-        option_b_export_path: ep,
-        option_b_export: ex,
-    } in syms
-    {
-        let _ = (ep, ex);
-        req_wc!(!sn.trim().is_empty(), sr_parse, "empty");
-        dec32!(check rrb);
-        let (&(slice_b3, _, _), stmt_b3, cl) = (
-            exported
-                .get(&sn)
-                .ok_or_else(|| werr("E_WITNESS_SYMBOL_RECEIPT_EXTRA", "extra"))?,
-            dec32!(st),
-            dec32!(clh),
+        ne!("PINNED_STMT_MISSING"),
+    )?;
+    for e in b.symbols {
+        let _ = (&e.option_b_export_path, &e.option_b_export);
+        let sn = e.symbol_name.as_str();
+        chk(!sn.trim().is_empty(), sr!("PARSE"))?;
+        h32(&e.release_receipt_blake3)?;
+        let (&(sb3, _, _), st, cl) = (
+            need(exported.get(sn), sr!("EXTRA"))?,
+            h32(&e.stmt_blake3)?,
+            h32(&e.claim_id)?,
         );
         req_all(&[
-            (ikv, "E_WITNESS_SYMBOL_RECEIPT_UNVERIFIED", "unverified"),
+            (e.independent_kernel_verified, sr!("UNVERIFIED")),
             (
-                !lsig.as_deref().is_some_and(|s| !s.is_empty()),
-                sr_sig,
-                "lms",
+                e.lms_receipt_signature_hex
+                    .as_deref()
+                    .unwrap_or("")
+                    .is_empty(),
+                sr!("SIGNATURE_UNSUPPORTED"),
             ),
             (
-                pinned.stmt_pin(&sn).is_none_or(|p| p == stmt_b3),
-                "E_NPKG_PINNED_STMT_MISMATCH",
-                "stmt",
+                pinned.stmt_pin(sn).is_none_or(|p| p == st),
+                ne!("PINNED_STMT_MISMATCH"),
             ),
             (
-                axioms_permitted(&rr.axioms),
+                axioms_permitted(&e.release_receipt.axioms),
                 "E_RELEASE_RECEIPT_FORBIDDEN_AXIOM",
-                "axiom",
             ),
             (
-                dec32!(sabi) == *cv.abi_id()
-                    && dec32!(art) == slice_b3
-                    && rr.revalidate_against(&pol, slice_b3, cl)?.receipt_blake3() == rrb,
-                "E_WITNESS_SYMBOL_RECEIPT_MISMATCH",
-                "receipt",
+                h32(&e.abi_id)? == *cv.abi_id()
+                    && h32(&e.artifact_blake3)? == sb3
+                    && e.release_receipt
+                        .revalidate_against(&pol, sb3, cl)?
+                        .receipt_blake3()
+                        == e.release_receipt_blake3,
+                sr!("MISMATCH"),
             ),
         ])?;
     }
     req_all(&[
-        (sym_specs.len() == exported.len(), sr_miss, "missing"),
-        (!req_rep, E_LIVE_REQ, "legacy live replay retired"),
+        (sym_specs.len() == exported.len(), sr!("MISSING")),
+        (!req_rep, E_LIVE_REQ),
     ])?;
     Ok(vmap)
 }
@@ -659,72 +622,65 @@ fn build_symbols_for_slice(
     raw_pay: Option<&[u8]>,
 ) -> WRes<(Vec<VerifiedNpkgSymbol>, SymMap)> {
     let (mut syms, mut exported, mut seen, mut spans) =
-        (Vec::new(), BTreeMap::new(), BTreeSet::new(), Vec::new());
+        (vec![], BTreeMap::new(), BTreeSet::new(), vec![]);
     for sym in flat.iter().filter(|s| fisa.is_none_or(|r| s.isa() == r)) {
-        req_wc!(
+        let n = sym.name();
+        chk(
             syms.len() < NPKG_MAX_SYMBOLS as usize,
-            "E_NPKG_TOO_MANY_SYMBOLS",
-            "cap"
-        );
-        req_wc!(seen.insert(sym.name()), "E_NPKG_DUPLICATE_SYMBOL", "dup");
+            ne!("TOO_MANY_SYMBOLS"),
+        )?;
+        chk(seen.insert(n), ne!("DUPLICATE_SYMBOL"))?;
         let (s, sz) = (sym.exec_offset() as usize, sym.size_bytes() as usize);
-        let e = s
-            .checked_add(sz)
-            .filter(|&end| end <= ex.len())
-            .ok_or_else(|| {
-                werr(
-                    if fisa.is_some() {
-                        "E_NPKG_BAD_SYMBOL"
-                    } else {
-                        E_SYMTAB
-                    },
-                    "OOB",
-                )
-            })?;
+        let e = need(
+            s.checked_add(sz).filter(|&end| end <= ex.len()),
+            if fisa.is_some() {
+                ne!("BAD_SYMBOL")
+            } else {
+                E_SYMTAB
+            },
+        )?;
         let sb3 = b3_bytes(&ex[s..e]);
         let vaddr = if let Some((em, tva)) = elf_exp {
-            let &(eb3, esz, ev) = em
-                .get(sym.name())
-                .ok_or_else(|| werr(E_SYMTAB, ".dynsym"))?;
-            req_wc!(
-                tva.is_none_or(|tv| Some(u64::from(sym.exec_offset())) == ev.checked_sub(tv))
+            let &(eb3, esz, ev) = need(em.get(n), E_SYMTAB)?;
+            chk(
+                tva.is_none_or(|tv| Some(sym.exec_offset() as u64) == ev.checked_sub(tv))
                     && sz == esz,
                 E_SYMTAB,
-                "span"
-            );
-            req_wc!(sb3 == eb3, E_EXEC_MM, "PF_X");
+            )?;
+            chk(sb3 == eb3, E_EXEC_MM)?;
             ev
         } else {
             spans.push((s, e));
-            u64::from(sym.exec_offset())
+            sym.exec_offset() as u64
         };
-        exported.insert(sym.name().into(), (sb3, sz, vaddr));
+        exported.insert(n.into(), (sb3, sz, vaddr));
         syms.push(VerifiedNpkgSymbol::from_flat(sym, vaddr, &sb3));
     }
-    req_wc!(
+    chk(
         !syms.is_empty(),
         if fisa.is_some() { E_ISA_MISS } else { E_SYMTAB },
-        "0"
-    );
+    )?;
     if let Some((em, _)) = elf_exp {
-        req_wc!(seen.len() == em.len(), E_SYMTAB, "count");
+        chk(seen.len() == em.len(), E_SYMTAB)?;
     } else if let Some(pay) = raw_pay {
-        spans.sort_unstable();
-        let (base, max_e) = (spans[0].0, spans.iter().map(|&(_, e)| e).max().unwrap_or(0));
-        req_wc!(&ex[base..max_e] == pay, E_EXEC_MM, "NFAT");
-        let mut cur = base;
-        for (s, e) in spans {
-            req_wc!(s <= cur, "E_WITNESS_UNVERIFIED_EXEC_BYTES", "gap");
-            cur = cur.max(e);
-        }
-        req_wc!(cur == max_e, "E_WITNESS_UNVERIFIED_EXEC_BYTES", "tail");
+        let (base, max_e) = spans
+            .iter()
+            .fold((usize::MAX, 0), |(lo, hi), &(s, e)| (lo.min(s), hi.max(e)));
+        chk(&ex[base..max_e] == pay, E_EXEC_MM)?;
+        chk(
+            uncovered_span_bytes(
+                (max_e - base) as u64,
+                spans
+                    .iter()
+                    .map(|&(s, e)| ((s - base) as u32, (e - s) as u32)),
+            ) == 0,
+            "E_WITNESS_UNVERIFIED_EXEC_BYTES",
+        )?;
     }
     syms.sort_by_key(|s| s.offset);
     Ok((syms, exported))
 }
-pub fn verify_npkg_bytes(
-    req: &NpkgVerifyRequest<'_>,
-) -> Result<VerifiedNpkgWitness, WitnessCheckError> {
+pub fn verify_npkg_bytes(req: &NpkgVerifyRequest<'_>) -> WRes<VerifiedNpkgWitness> {
     verify_npkg_bytes_with_policy_for_isa(
         &NpkgVerifyPolicyRequest {
             npkg_bytes: req.npkg_bytes,
@@ -738,62 +694,51 @@ pub fn verify_npkg_bytes(
 }
 pub fn verify_npkg_bytes_with_policy_for_isa(
     req: &NpkgVerifyPolicyRequest<'_>,
-    target_isa: Option<&str>,
-) -> Result<VerifiedNpkgWitness, WitnessCheckError> {
-    let (im, mm) = ("E_NPKG_INVALID_METADATA", "E_NPKG_METADATA_ID_MISMATCH");
-    let NpkgVerifyPolicyRequest {
-        npkg_bytes: nb,
-        ref auth,
-        manifest_override_json: mov,
-        symbol_receipts_override_json: sov,
-        replay_policy: ref rp,
-    } = *req;
+    tisa: Option<&str>,
+) -> WRes<VerifiedNpkgWitness> {
+    let (im, mm, nb) = (
+        ne!("INVALID_METADATA"),
+        ne!("METADATA_ID_MISMATCH"),
+        req.npkg_bytes,
+    );
     let cv = verify_npkg_structural_bytes(nb).map_err(map_core_npkg_err)?;
-    req_wc!(
+    chk(
         (cv.symtab_count() == 0 || cv.symtab_off() == NPKG_HEADER_SIZE as u64)
             && cv.metadata_off().is_multiple_of(NPKG_SECTION_ALIGN)
             && (cv.witness_len() == 0 || cv.witness_off().is_multiple_of(NPKG_SECTION_ALIGN))
             && (cv.approval_len() == 0 || cv.approval_off().is_multiple_of(NPKG_SECTION_ALIGN)),
-        "E_NPKG_UNALIGNED_SECTION",
-        "align"
-    );
-    let mv = parse_json(
-        std::str::from_utf8(cv.metadata_slice()).map_err(|e| werr(im, format!("{e}")))?,
-        im,
-        "meta",
+        ne!("UNALIGNED_SECTION"),
     )?;
+    let (_, mv) = utf8_json(cv.metadata_slice(), im)?;
     for (f, exp) in [
         ("spec_id", cv.spec_id()),
         ("contract_id", cv.contract_id()),
         ("abi_id", cv.abi_id()),
     ] {
-        let s = mv[f].as_str().ok_or_else(|| werr(im, f))?;
-        req_wc!(s == encode_hex(exp), mm, f);
+        chk(need(mv[f].as_str(), im)? == hex32(exp), mm)?;
     }
-    let (tva, wj) = (
+    let (tva, wj, ex) = (
         match mv.get("text_vaddr") {
             None | Some(serde_json::Value::Null) => None,
-            Some(v) => Some(v.as_u64().ok_or_else(|| werr(im, "text_vaddr"))?),
+            Some(v) => Some(need(v.as_u64(), im)?),
         },
         resolve_json(
             cv.witness_slice(),
-            sov,
-            "witness",
-            "E_NPKG_WITNESS_MISMATCH",
-            "E_NPKG_WITNESS_INVALID",
+            req.symbol_receipts_override_json,
+            ne!("WITNESS_MISMATCH"),
+            ne!("WITNESS_INVALID"),
         )?,
+        cv.exec_text_slice(),
     );
-    let ex = cv.exec_text_slice();
     let (sp, aso, syms, exported, oisa) = if cv.is_fat_multi_isa() {
-        let risa = target_isa.ok_or_else(|| werr("E_NPKG_TARGET_ISA_REQUIRED", "target_isa"))?;
-        let prof = NpkgCoreIsaProfile::parse_strict(risa).ok_or_else(|| werr(E_ISA_MISS, "isa"))?;
-        let sl = cv
-            .fat_slices()
-            .iter()
-            .find(|s| s.isa_profile() == prof)
-            .ok_or_else(|| werr(E_ISA_MISS, "slice"))?;
+        let risa = need(tisa, ne!("TARGET_ISA_REQUIRED"))?;
+        let prof = need(NpkgCoreIsaProfile::parse_strict(risa), E_ISA_MISS)?;
+        let sl = need(
+            cv.fat_slices().iter().find(|s| s.isa_profile() == prof),
+            E_ISA_MISS,
+        )?;
         let p = sl.payload_slice();
-        let em = (!matches!(*auth, NpkgAuthPolicy::PinnedSpecZeroKey(_))
+        let em = (!matches!(req.auth, NpkgAuthPolicy::PinnedSpecZeroKey(_))
             || p.starts_with(b"\x7fELF"))
         .then(|| audit_so_exported_symbols(p))
         .transpose()?;
@@ -809,29 +754,26 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
         let pay = cv.payload_slice();
         req_all(&[
             (
-                target_isa.is_none_or(|r| {
+                tisa.is_none_or(|r| {
                     !cv.symbols().is_empty() && cv.symbols().iter().all(|s| s.isa() == r)
                 }),
                 E_ISA_MISS,
-                "isa",
             ),
             (
                 (cv.flags() & FLAG_ELF_DYN) != 0,
-                "E_NPKG_UNSUPPORTED_ELF_KIND",
-                "ET_DYN",
+                ne!("UNSUPPORTED_ELF_KIND"),
             ),
             (
                 (cv.flags() & FLAG_HAS_EXEC_TEXT) != 0 && !ex.is_empty(),
                 E_EXEC_MM,
-                "empty",
             ),
         ])?;
         noble_pcc_elf_core::elf64_loader::parse_elf64_header(pay)
             .map_err(|e| werr("E_WITNESS_ELF_HEADER", format!("{e:?}")))?;
         let (_, _, seg, pf_x) = extract_single_wx_clean_pf_x(pay, E_EXEC_MM)?;
         req_all(&[
-            (ex == pf_x, E_EXEC_MM, "PF_X"),
-            (tva.is_none_or(|tv| tv == seg.p_vaddr), mm, "text_vaddr"),
+            (ex == pf_x, E_EXEC_MM),
+            (tva.is_none_or(|tv| tv == seg.p_vaddr), mm),
         ])?;
         let exp = audit_so_exported_symbols(pay)?;
         let (syms, _) = build_symbols_for_slice(
@@ -841,49 +783,46 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
             Some((&exp, Some(seg.p_vaddr))),
             None,
         )?;
-        (pay, b3_bytes(pay), syms, exp, target_isa.map(str::to_owned))
+        (pay, b3_bytes(pay), syms, exp, tisa.map(str::to_owned))
     };
-    let (req_rep, (pk_opt, pin_opt)) = (
-        matches!(rp, NpkgReplayPolicy::RequireLiveReplay(_)),
-        auth.split(),
+    let (rr, (pk_o, pin_o)) = (
+        matches!(req.replay_policy, NpkgReplayPolicy::RequireLiveReplay(_)),
+        req.auth.split(),
     );
     let ra = || {
         resolve_json(
             cv.approval_slice(),
-            mov,
-            "approval",
-            "E_NPKG_APPROVAL_MISMATCH",
-            "E_NPKG_APPROVAL_INVALID",
+            req.manifest_override_json,
+            ne!("APPROVAL_MISMATCH"),
+            ne!("APPROVAL_INVALID"),
         )
     };
     let cp = |p: &PinnedSpecPolicy| -> WRes {
         verify_pinned_artifacts(&syms, p)?;
         p.check_policy(cv.abi_id(), cv.contract_id(), wj.is_some())
     };
-    let (auth_mode, psi) = if let Some(pk) = pk_opt {
-        req_wc!(!req_rep, E_LIVE_REQ, "legacy live replay retired");
-        let mj = ra()?.ok_or_else(|| werr("E_NPKG_MISSING_APPROVAL", "approval"))?;
+    let (am, psi) = if let Some(pk) = pk_o {
+        chk(!rr, E_LIVE_REQ)?;
+        let mj = need(ra()?, ne!("MISSING_APPROVAL"))?;
         let (_, inp, _, _, _) = verify_package_so_base(sp, mj, pk, None)?;
         req_all(&[
             (
                 *cv.spec_id() == inp.spec_id
                     && *cv.contract_id() == inp.contract_id
                     && *cv.abi_id() == inp.abi_id,
-                "E_NPKG_IDENTITY_MISMATCH",
-                "id",
+                ne!("IDENTITY_MISMATCH"),
             ),
             (
                 aso == inp.so_blake3
                     && (cv.is_fat_multi_isa() || *cv.artifact_blake3() == inp.so_blake3),
-                "E_NPKG_ARTIFACT_HASH_MISMATCH",
-                "artifact",
+                ne!("ARTIFACT_HASH_MISMATCH"),
             ),
         ])?;
-        if let Some(p) = pin_opt {
+        if let Some(p) = pin_o {
             cp(p)?;
         }
         (
-            if pin_opt.is_some() {
+            if pin_o.is_some() {
                 NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC
             } else {
                 NPKG_AUTH_MODE_LMS_PUBKEY
@@ -891,8 +830,8 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
             None,
         )
     } else {
-        let p = pin_opt.ok_or_else(|| werr("E_NPKG_AUTH_REQUIRED", "auth"))?;
-        if mov.is_some() {
+        let p = need(pin_o, ne!("AUTH_REQUIRED"))?;
+        if req.manifest_override_json.is_some() {
             let _ = ra()?;
         }
         cp(p)?;
@@ -900,15 +839,16 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
             NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY,
             match wj {
                 Some(raw) => Some(verify_keyless_witness_bundle(
-                    raw, &cv, aso, &exported, p, req_rep,
+                    raw, &cv, aso, &exported, p, rr,
                 )?),
                 None => {
-                    req_wc!(!req_rep, E_LIVE_REQ, "live replay requires v3");
+                    chk(!rr, E_LIVE_REQ)?;
                     None
                 }
             },
         )
     };
+    let xl = cv.exec_text_len();
     Ok(build_witness(
         nb,
         [
@@ -920,16 +860,13 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
             &aso,
             cv.exec_text_blake3(),
         ],
-        (cv.exec_text_off(), cv.exec_text_len()),
+        (cv.exec_text_off(), xl),
         NPKG_STATIC_UNREPLAYED_STATUS,
         None,
         None,
-        auth_mode,
+        am,
         (false, false, false),
-        (
-            cv.exec_text_len(),
-            uncovered_flat(cv.exec_text_len(), cv.symbols()),
-        ),
+        (xl, uncovered_flat(xl, cv.symbols())),
         (0, 0),
         syms,
         None,
