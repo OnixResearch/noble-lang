@@ -1,0 +1,37 @@
+= Wave 17: First Real Reflective Store-Node Promotion (BLAKE3 Streaming -> call_sw), Verus Reflective Core (3,227), & Sub-860 KB Zero-Clone TCB
+:scope: noble
+:date: 2026-12-25
+:status: verified
+
+== 1. Summary
+
+Wave 17 executes Noble's **first real end-to-end reflective store-node promotion** surfaced by upstream `vein@77484781` + `noble store reflect`, shifts reflective dependency-cut ablation, subtractive promotion gain, and `$ why` provenance invariants left into Verus SMT proofs wired live into `noble-store-core`, and drives the honest, `rustfmt`-clean unverified Rust TCB strictly below **860,000 non-whitespace code bytes** with **0 Vein clone clusters** and **0 line-packing violations**.
+
+== 2. Delivered Tracks
+
+1. **First Real Reflective Store-Node Promotion (`kernels/crypto/blake3_streaming_tree_store.nssa` + `noble store promote`):**
+   - Promoted Vein's #2 discovered crypto clone (duplicated BLAKE3 compression rounds inside `kernels/crypto/blake3_streaming_tree.nssa`) into store-composed `kernels/crypto/blake3_streaming_tree_store.nssa`, calling `call_sw @noble_blake3_compress#aff195191750a5b2f1b5ff39289a24b01f630c40eb6c40bed047b161074cdb28(%comp_ctx, %comp_io, %comp_op, %c0)` across disjoint 128-byte callee extents (`@pre writable_const 0 2304`, `@pre writable_const 1 4096`, `sw_imports().len() == 1`).
+   - Exact subtractive savings vs. `kernels/crypto/blake3_streaming_tree.nssa`: **`-9,375` real `non_ws_bytes`** (`21,489 -> 12,114`, **`-43.6%`**) and **`-508` lines** (`1,152 -> 644`), leaving `blake3_streaming_tree.nssa` intact as the leaf baseline for `fips_acvp_streaming_proof` (`3/3` PASS).
+   - Added `ReflectivePromotionReceipt`, `compute_promotion_receipt_blake3`, and `verify_promotion_receipt_integrity` in `crates/noble-store-core/src/reflective_ablation.rs`, plus live `noble store promote` in `crates/noble-tools/src/bin/noble.rs` (fail-closed `E_PROMOTE_CALLEE_HASH_MISMATCH`, `E_PROMOTE_NO_SUBTRACTIVE_GAIN`, `E_PROMOTE_DIFFERENTIAL_MISMATCH`).
+   - Verified 100% bit-for-bit parity against BOTH `blake3_streaming_tree.nssa` AND Rust `blake3::Hasher` across 13 deterministic vectors (`0..4096 B`, 256-byte XOF, split streaming, and error paths) with persisted `promotions/<spec_id>.json` and `provenance/<spec_id>.json` roundtripping through `noble spec why` (`store_reflective_promotion_e2e`: `2/2` PASS).
+
+2. **Verus-Verified `#![no_std]` Reflective Promotion Core (`crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs`):**
+   - Added `verify_dependency_cut_ablation`, `verify_reflective_promotion_gain`, and `verify_why_provenance_record` plus 15 universal refutation/soundness proof lemmas and 3 non-forgeable private-field witnesses (`VerifiedDepCutAblationWitness`, `VerifiedPromotionGainWitness`, `VerifiedWhyProvenanceWitness`; zero `Default`/`Clone`/`Copy`/`Deserialize`, `+6` `compile_fail,E0451` proofs -> **`92`** total, `+3` Gate 17 `TypeTripwire`s -> **`57`** total).
+   - Wired all 3 Verus verifiers **live** into `crates/noble-store-core/src/reflective_ablation.rs` (`verify_ablation_receipt_integrity`, `verify_promotion_receipt_integrity`, `verify_why_provenance_integrity`), minting Verus-verified witnesses directly at the store boundary (`noble-store-core --doc`: `13/13` PASS).
+   - Pinned all `35` new production obligations, `30` `spec_fn`s, and `3` `pub const`s in `xtask/src/verify_verus.rs` and `scripts/verus-reviewed-properties.json`: **`3,109 + 118 = 3,227` Verus verified items (`0` errors, `1,062/1,062` named obligations, `860` `spec_fn`s, `509` `pub const`s)**.
+
+3. **Sub-860 KB Honest Zero-Clone Unverified Rust TCB (`-40,416` real `non_ws_bytes`, `-1,257` prod LOC):**
+   - `noble-verify-core` (`lean_kernel_nostd.rs`, `option_b_dag.rs`, `npkg_v3_core.rs`, `linked_admission.rs`, `evidence.rs`): **`-23,098` `non_ws_bytes`** / `-680` prod LOC (`263,873 -> 240,775`).
+   - `noble-pcc` (`option_b_sandbox.rs`, `elf_view.rs`, `receipt.rs`, `check.rs`): **`-12,966` `non_ws_bytes`** / `-360` prod LOC (`278,901 -> 265,935`, strictly `< 267,500`; Base85-encoded pin digests preserving literal `PINNED_OPTB_PERMITTED_AXIOM_PINS` for `docs/tcb.lock`).
+   - `noble-witness-check` (`npkg.rs`, `package_so.rs`, `lib.rs`): **`-4,480` `non_ws_bytes`** / `-217` prod LOC.
+   - Combined 4-crate TCB Vein scorecard: **`matches=0, clusters=0, type_clusters=0, line_packing_violations=0, max_code_line_length_observed=157, ratchet=PASS`**.
+
+== 3. Subtractive Hardening Scorecard (Wave 17)
+
+- **Choke point collapsed:** `unverified_tcb_non_ws_bytes`: `897,475 -> 857,059` (`-40,416` real `non_ws_bytes`, `-58.9%` vs. `2,083,103` baseline `7cf777f1`); `unverified_tcb_prod_loc`: `39,786 -> 38,529` (`-1,257` LOC); `noble_pcc_non_ws_bytes`: `278,901 -> 265,935` (`-12,966`); `noble_pcc_prod_loc`: `11,562 -> 11,202` (`-360`); `vein_clone_clusters`: `0 -> 0`; `blake3_streaming_tree` -> `blake3_streaming_tree_store`: `21,489 -> 12,114` non-ws bytes (`-9,375`, `-43.6%`).
+- **Invariant shifted left:** Runtime reflective ablation / subtractive promotion gain / `$ why` provenance checks -> Verus `#![no_std]` SMT proofs (`reflective_promotion_core`, `3,227` total Verus verified, `0` errors) + 3 private-field witnesses (`+6` `E0451` `compile_fail` proofs `86 -> 92`, `+3` Gate 17 `TypeTripwire`s `54 -> 57`) wired live into `noble-store-core`.
+- **Ratchet locked:** `docs/ratchet-ledger.json` (`v2`) + `xtask/src/hygiene.rs` + `docs/tcb-rule-ledger.json` (`unverified_tcb_non_ws_bytes <= 860,000`, `unverified_tcb_prod_loc <= 38,580`, `noble_pcc_non_ws_bytes <= 267,500`, `noble_pcc_prod_loc <= 11,240`, `compile_fail_proofs_min >= 92`, `type_tripwires_min >= 57`, `tcb_line_packing_violations == 0`, 16/16 discrete ratchets at ideal, `bedrock_loc_firewalls` tightened across 4 `noble-verify-core` files).
+- **Net TCB diff:** `-40,416` honest `non_ws_bytes` (`-1,257` prod LOC) removed from the unverified Rust TCB; `+1,375` Verus-verified `#![no_std]` proof LOC in `noble-pcc-elf-core` (`+39` Verus items, `0` errors).
+- **Next highest-leverage target:** Promote the next disjoint Vein crypto/parser `.nssa` candidates (ML-KEM/ML-DSA/ChaCha20-Poly1305/SHA-3) into hashed `call_sw` store nodes with live Option B triple-kernel proofs, and shift remaining `lean_kernel_nostd.rs` (`85.6 KB`) / `option_b_dag.rs` (`60.5 KB`) / `option_b_sandbox.rs` (`61.7 KB`) logic into Verus `noble-pcc-elf-core` to drive unverified TCB below `800,000` non-ws bytes.
+
+Upstream Friction: none

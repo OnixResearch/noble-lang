@@ -18,7 +18,7 @@ use alloc::{
 };
 use core::fmt;
 
-use noble_pcc_elf_core::tcb_parsers::reflective_promotion_core::{
+use noble_verify_ext::reflective_promotion_core::{
     verify_dependency_cut_ablation, verify_reflective_promotion_gain, verify_why_provenance_record,
     CoreReflectiveError, VerifiedDepCutAblationWitness, VerifiedPromotionGainWitness,
     VerifiedWhyProvenanceWitness,

@@ -1349,12 +1349,12 @@
     },
     {
       "path": "crates/noble-verify-core/src/evidence.rs",
-      "max_prod_loc": 1339,
+      "max_prod_loc": 1255,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/lean_kernel_nostd.rs",
-      "max_prod_loc": 4685,
+      "max_prod_loc": 4215,
       "tier": "verify_core_bedrock"
     },
     {
@@ -1364,7 +1364,7 @@
     },
     {
       "path": "crates/noble-verify-core/src/linked_admission.rs",
-      "max_prod_loc": 1477,
+      "max_prod_loc": 1420,
       "tier": "verify_core_bedrock"
     },
     {
@@ -1374,7 +1374,7 @@
     },
     {
       "path": "crates/noble-verify-core/src/option_b_dag.rs",
-      "max_prod_loc": 3216,
+      "max_prod_loc": 3190,
       "tier": "verify_core_bedrock"
     },
     {
