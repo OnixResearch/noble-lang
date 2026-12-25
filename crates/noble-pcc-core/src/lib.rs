@@ -14,7 +14,7 @@ pub mod firewall_http_core;
 pub mod gossip_peer_core;
 pub mod hss_state_core;
 #[cfg(not(verus_keep_ghost))]
-pub use noble_pcc_elf_core::{admission_core, binary_delta_core, blake3_core, bound_dominance_core, dag_scc_core, elf64_loader, extent_math, interval_math, lean_kernel_arena_core, lean_kernel_ind_core, lean_kernel_level_core, lean_kernel_whnf_core, linked_window_core, meta_audit_core, nld1_nfat_core, npkg_header_core, npkg_v3_manifest_core, npkg_v3_seal_core, nssa_merkle_core, optb_stmt_core, option_b_ndjson_core, option_b_receipt_core, ouroboros_binding_core, pqc_lms_core, receipt_admit_core, ssa_definit_core, store_link_core, tcb_parsers, text_early_cutoff, vc_cert_checker_core, wx_hotswap_core};
+pub use noble_pcc_elf_core::{admission_core, binary_delta_core, blake3_core, bound_dominance_core, dag_scc_core, elf64_loader, extent_math, interval_math, lean_kernel_arena_core, lean_kernel_ind_core, lean_kernel_level_core, lean_kernel_whnf_core, linked_window_core, meta_audit_core, nld1_nfat_core, npkg_header_core, npkg_v3_manifest_core, npkg_v3_seal_core, nssa_merkle_core, optb_stmt_core, option_b_base_stage_core, option_b_ndjson_core, option_b_receipt_core, ouroboros_binding_core, pqc_lms_core, receipt_admit_core, ssa_definit_core, store_link_core, tcb_parsers, text_early_cutoff, vc_cert_checker_core, wx_hotswap_core};
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/admission_core.rs"] pub mod admission_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/binary_delta_core.rs"] pub mod binary_delta_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/blake3_core.rs"] pub mod blake3_core;
@@ -37,6 +37,7 @@ pub mod mesh_proto;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/npkg_v3_seal_core.rs"] pub mod npkg_v3_seal_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/nssa_merkle_core.rs"] pub mod nssa_merkle_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/optb_stmt_core.rs"] pub mod optb_stmt_core;
+#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/option_b_base_stage_core.rs"] pub mod option_b_base_stage_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/option_b_ndjson_core.rs"] pub mod option_b_ndjson_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/option_b_receipt_core.rs"] pub mod option_b_receipt_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/ouroboros_binding_core.rs"] pub mod ouroboros_binding_core;

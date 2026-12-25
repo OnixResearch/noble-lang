@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 2870;
+pub const MIN_VERIFIED_COUNT: u64 = 2905;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -450,6 +450,19 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::artifact_blake3",
     "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::export_blake3",
     "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::base_closure_blake3",
+    "lib::option_b_base_stage_core::verify_base_stage_digest_nonzero",
+    "lib::option_b_base_stage_core::verify_base_stage_permissions",
+    "lib::option_b_base_stage_core::verify_staged_lean_path_order",
+    "lib::option_b_base_stage_core::verify_base_stage_module_count",
+    "lib::option_b_base_stage_core::verify_base_stage_policy_witness",
+    "lib::option_b_base_stage_core::lemma_base_stage_exact_mode_bit_invariants",
+    "lib::option_b_base_stage_core::lemma_base_stage_writable_or_world_perms_rejected",
+    "lib::option_b_base_stage_core::lemma_lean_path_wrong_order_or_raw_leak_rejected",
+    "lib::option_b_base_stage_core::lemma_base_stage_zero_closure_or_bad_count_rejected",
+    "lib::option_b_base_stage_core::VerifiedBaseStagePolicyWitness::dir_mode",
+    "lib::option_b_base_stage_core::VerifiedBaseStagePolicyWitness::file_mode",
+    "lib::option_b_base_stage_core::VerifiedBaseStagePolicyWitness::module_count",
+    "lib::option_b_base_stage_core::VerifiedBaseStagePolicyWitness::closure_blake3",
     "lib::text_early_cutoff::Blake3HasherNoStd::default",
     "lib::text_early_cutoff::Blake3HasherNoStd::new",
     "lib::text_early_cutoff::Blake3HasherNoStd::update",

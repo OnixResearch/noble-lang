@@ -1942,6 +1942,134 @@
       "sha256": "33e86ab57d5ff6493c0f71430e376aa046b300b661256f215e91353873502a8d",
       "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
     },
+    "lib::option_b_base_stage_core::BASE_STAGE_DIGEST_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BASE_STAGE_DIGEST_BYTES: usize = 32usize;",
+      "sha256": "5286b71470bb35c0f6e70a9ec732d4d4a29f6c66837aa77c77759a8d8ca43fe6",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::BASE_STAGE_DIR_MODE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BASE_STAGE_DIR_MODE: u32 = 0o500u32;",
+      "sha256": "edff587165902b974ffefe2999c18948d1009232ae9175bf67d341c82534e53f",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::BASE_STAGE_FILE_MODE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BASE_STAGE_FILE_MODE: u32 = 0o400u32;",
+      "sha256": "75ee23f9658bc0ff0bde91b356cc70cbf8cd415ea4aae03b4889f7d1950aef6f",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::BASE_STAGE_LEAN_PATH_ENTRIES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BASE_STAGE_LEAN_PATH_ENTRIES: usize = 2usize;",
+      "sha256": "4dedd9eb8ad2ea06b3a191a3fbdef78dbd9b8670a632a573c700fabd01c11191",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::BASE_STAGE_MAX_MODULES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BASE_STAGE_MAX_MODULES: usize = 64usize;",
+      "sha256": "de5125b1f49db8b6b67f75ab7fbf329b551f007b407f6864755ac5c32079c9df",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::BASE_STAGE_OUT_OLEAN_IDX": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BASE_STAGE_OUT_OLEAN_IDX: usize = 0usize;",
+      "sha256": "ed1f5542bdf00bb5b0819fb52f7f332f28ee165b90b01090c486c6bbe8d7c463",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::BASE_STAGE_STAGED_BASE_IDX": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BASE_STAGE_STAGED_BASE_IDX: usize = 1usize;",
+      "sha256": "aa5f8d919a64803cb59e94645c2964c05d1cbf4f5e6710c25f8a3dccec381241",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::ERR_BASE_STAGE_BAD_DIR_MODE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_BASE_STAGE_BAD_DIR_MODE: u32 = 1u32;",
+      "sha256": "8c27eead6f1a1c0c942120c92f66c73161e6601ed3e93cfe8c12abd4e1f0a905",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::ERR_BASE_STAGE_BAD_FILE_MODE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_BASE_STAGE_BAD_FILE_MODE: u32 = 2u32;",
+      "sha256": "814cb7bf63fa5580f17e63037101613dd9bfc029e2c6ec90457b3bf04c4cadbc",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::ERR_BASE_STAGE_RAW_DIR_LEAKED": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_BASE_STAGE_RAW_DIR_LEAKED: u32 = 6u32;",
+      "sha256": "72094e1dc90cbe762518ec37249cc21b6781f137fd3a58fad325952904a52895",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::ERR_BASE_STAGE_TOO_MANY_MODULES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_BASE_STAGE_TOO_MANY_MODULES: u32 = 8u32;",
+      "sha256": "7d0c5afbff44e2a03fee3e9f136ef72ec74e71dc1eea86ef4f5d15494ab63f42",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::ERR_BASE_STAGE_WRONG_ENTRY_COUNT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_BASE_STAGE_WRONG_ENTRY_COUNT: u32 = 5u32;",
+      "sha256": "0b8367fe7c143941d42893795daed02dc7f61a48dfa69a328206ed5cab004c08",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::ERR_BASE_STAGE_WRONG_OUT_IDX": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_BASE_STAGE_WRONG_OUT_IDX: u32 = 3u32;",
+      "sha256": "3937e007359813b9a614646a2c7a358ee91382be9f73d79039b490c77c20d14a",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::ERR_BASE_STAGE_WRONG_STAGED_IDX": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_BASE_STAGE_WRONG_STAGED_IDX: u32 = 4u32;",
+      "sha256": "4a277859ef81ff8c666f67e2a2044889f9eeeb0754b7e9fbedecbe51ea53cc38",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::ERR_BASE_STAGE_ZERO_CLOSURE_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_BASE_STAGE_ZERO_CLOSURE_DIGEST: u32 = 9u32;",
+      "sha256": "7235a49affe275985703ee1ba9b2d7b3f79ca2f0cff7e566c19d55675e44c458",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::ERR_BASE_STAGE_ZERO_MODULES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_BASE_STAGE_ZERO_MODULES: u32 = 7u32;",
+      "sha256": "b3d9c18d6950debfb311640a0a14496e25e8bc7427ef4c4b88df27f42658bea2",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
     "lib::option_b_ndjson_core::MAX_NDJSON_LINE_BYTES": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -10224,6 +10352,183 @@
       "signature": "pub fn verify_optb_base_decl_frame_digest( kind_bytes: &[u8], name_bytes: &[u8], body_digest: &[u8; 32], expected_digest: &[u8; 32], ) -> Result<(), OptBStmtCoreError>",
       "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
     },
+    "lib::option_b_base_stage_core::VerifiedBaseStagePolicyWitness::closure_blake3": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_stage_witness_closure_blake3(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7b84c67dc64505ab8cb7841cb9b4c0d8d1cd8d835b658dc46d279439a0a47a93",
+      "signature": "pub const fn closure_blake3(&self) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::VerifiedBaseStagePolicyWitness::dir_mode": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_stage_witness_dir_mode(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d73d241bba192fc8edff721b9bbe43d18cc1c6b4516d47010c0457358b00fec3",
+      "signature": "pub const fn dir_mode(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::VerifiedBaseStagePolicyWitness::file_mode": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_stage_witness_file_mode(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "277de0add95629c652094765af9aeacc74cc13bf833f4da96e17fa5a843400ab",
+      "signature": "pub const fn file_mode(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::VerifiedBaseStagePolicyWitness::module_count": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_stage_witness_module_count(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7536e7e9166a4a50c2f92c583249d7de9b59ca11ec94e4ea5f50e0e61fcbd901",
+      "signature": "pub const fn module_count(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::lemma_base_stage_exact_mode_bit_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "(dir_mode & 0o222u32) == 0u32, (dir_mode & 0o077u32) == 0u32, (dir_mode & 0o7000u32) == 0u32, (dir_mode & 0o500u32) == 0o500u32, (file_mode & 0o333u32) == 0u32, (file_mode & 0o077u32) == 0u32, (file_mode & 0o7000u32) == 0u32, (file_mode & 0o400u32) == 0o400u32,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_stage_perms_private_ro(dir_mode, file_mode),"
+      ],
+      "sha256": "651d88a98818be5786e76fa615f35632acdf35803238610fbcc594955fff4fb4",
+      "signature": "pub proof fn lemma_base_stage_exact_mode_bit_invariants(dir_mode: u32, file_mode: u32)",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::lemma_base_stage_writable_or_world_perms_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage_perms_private_ro(dir_mode, file_mode), !spec_base_stage_policy_witness_valid( dir_mode, file_mode, out_idx, staged_idx, entry_count, raw_dir_leaked, module_count, closure_blake3, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "(dir_mode & 0o222u32) != 0u32 || (dir_mode & 0o077u32) != 0u32 || (dir_mode & 0o7000u32) != 0u32 || (file_mode & 0o333u32) != 0u32 || (file_mode & 0o077u32) != 0u32 || (file_mode & 0o7000u32) != 0u32,"
+      ],
+      "sha256": "fc7be2754518e65c465103458fbec4b36eae0d87854093178130b486eccda2d3",
+      "signature": "pub proof fn lemma_base_stage_writable_or_world_perms_rejected( dir_mode: u32, file_mode: u32, out_idx: usize, staged_idx: usize, entry_count: usize, raw_dir_leaked: bool, module_count: usize, closure_blake3: [u8; 32], )",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::lemma_base_stage_zero_closure_or_bad_count_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_base_stage_policy_witness_valid( dir_mode, file_mode, out_idx, staged_idx, entry_count, raw_dir_leaked, module_count, closure_blake3, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_digest32_all_zero(closure_blake3@) || module_count == 0usize || module_count > BASE_STAGE_MAX_MODULES,"
+      ],
+      "sha256": "8d1840efaa72c2a3da8ca34b2a9248a1da653869897a034de2629f6ebfa04cfc",
+      "signature": "pub proof fn lemma_base_stage_zero_closure_or_bad_count_rejected( dir_mode: u32, file_mode: u32, out_idx: usize, staged_idx: usize, entry_count: usize, raw_dir_leaked: bool, module_count: usize, closure_blake3: [u8; 32], )",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::lemma_lean_path_wrong_order_or_raw_leak_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_lean_path_order_strict(out_idx, staged_idx, entry_count, raw_dir_leaked), !spec_base_stage_policy_witness_valid( dir_mode, file_mode, out_idx, staged_idx, entry_count, raw_dir_leaked, module_count, closure_blake3, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "out_idx != BASE_STAGE_OUT_OLEAN_IDX || staged_idx != BASE_STAGE_STAGED_BASE_IDX || staged_idx <= out_idx || entry_count != BASE_STAGE_LEAN_PATH_ENTRIES || raw_dir_leaked,"
+      ],
+      "sha256": "94eec79e5f35b608a1beecf93f1ea3d46ebc5e67a586266a66c343eb75f235a2",
+      "signature": "pub proof fn lemma_lean_path_wrong_order_or_raw_leak_rejected( dir_mode: u32, file_mode: u32, out_idx: usize, staged_idx: usize, entry_count: usize, raw_dir_leaked: bool, module_count: usize, closure_blake3: [u8; 32], )",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::verify_base_stage_digest_nonzero": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_digest32_nonzero(d@), match res { Ok(()) => spec_digest32_nonzero(d@), Err(code) => { code == ERR_BASE_STAGE_ZERO_CLOSURE_DIGEST && !spec_digest32_nonzero(d@) && spec_digest32_all_zero(d@) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0c52e265a2463ffe2f220fcf67d5b8e51d613d9a82327109318e0f4501450fad",
+      "signature": "pub fn verify_base_stage_digest_nonzero(d: &[u8; 32]) -> Result<(), u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::verify_base_stage_module_count": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_module_count_valid(module_count), match res { Ok(()) => module_count > 0usize && module_count <= BASE_STAGE_MAX_MODULES, Err(code) => { !spec_module_count_valid(module_count) && ( (code == ERR_BASE_STAGE_ZERO_MODULES && module_count == 0usize) || (code == ERR_BASE_STAGE_TOO_MANY_MODULES && module_count > BASE_STAGE_MAX_MODULES) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3c84b51bce820f822806c19fafe00f96f7e4c2be3afd7c07139101b50f0c65e8",
+      "signature": "pub fn verify_base_stage_module_count(module_count: usize) -> Result<(), u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::verify_base_stage_permissions": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_stage_perms_private_ro(dir_mode, file_mode), match res { Ok(()) => { dir_mode == BASE_STAGE_DIR_MODE && file_mode == BASE_STAGE_FILE_MODE && (dir_mode & 0o222u32) == 0u32 && (dir_mode & 0o077u32) == 0u32 && (file_mode & 0o333u32) == 0u32 && (file_mode & 0o077u32) == 0u32 }, Err(code) => { !spec_stage_perms_private_ro(dir_mode, file_mode) && ( (code == ERR_BASE_STAGE_BAD_DIR_MODE && dir_mode != BASE_STAGE_DIR_MODE) || (code == ERR_BASE_STAGE_BAD_FILE_MODE && dir_mode == BASE_STAGE_DIR_MODE && file_mode != BASE_STAGE_FILE_MODE) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "fb49ce7e459501cd3bc7429cef1da0e3fe62741d2df0a96c9c8c04b8909c2757",
+      "signature": "pub fn verify_base_stage_permissions(dir_mode: u32, file_mode: u32) -> Result<(), u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::verify_base_stage_policy_witness": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_base_stage_policy_witness_valid( dir_mode, file_mode, out_idx, staged_idx, entry_count, raw_dir_leaked, module_count, closure_blake3, ), match res { Ok(w) => { spec_stage_perms_private_ro(dir_mode, file_mode) && spec_lean_path_order_strict( out_idx, staged_idx, entry_count, raw_dir_leaked, ) && spec_module_count_valid(module_count) && spec_digest32_nonzero(closure_blake3@) && spec_stage_witness_dir_mode(w) == dir_mode && spec_stage_witness_dir_mode(w) == BASE_STAGE_DIR_MODE && spec_stage_witness_file_mode(w) == file_mode && spec_stage_witness_file_mode(w) == BASE_STAGE_FILE_MODE && spec_stage_witness_module_count(w) == module_count && spec_stage_witness_module_count(w) > 0usize && spec_stage_witness_module_count(w) <= BASE_STAGE_MAX_MODULES && spec_stage_witness_closure_blake3(w) == closure_blake3 && spec_digest32_nonzero(spec_stage_witness_closure_blake3(w)@) }, Err(code) => { !spec_base_stage_policy_witness_valid( dir_mode, file_mode, out_idx, staged_idx, entry_count, raw_dir_leaked, module_count, closure_blake3, ) && ( (code == ERR_BASE_STAGE_BAD_DIR_MODE && dir_mode != BASE_STAGE_DIR_MODE) || (code == ERR_BASE_STAGE_BAD_FILE_MODE && dir_mode == BASE_STAGE_DIR_MODE && file_mode != BASE_STAGE_FILE_MODE) || (code == ERR_BASE_STAGE_WRONG_OUT_IDX && spec_stage_perms_private_ro(dir_mode, file_mode) && out_idx != BASE_STAGE_OUT_OLEAN_IDX) || (code == ERR_BASE_STAGE_WRONG_STAGED_IDX && spec_stage_perms_private_ro(dir_mode, file_mode) && out_idx == BASE_STAGE_OUT_OLEAN_IDX && staged_idx != BASE_STAGE_STAGED_BASE_IDX) || (code == ERR_BASE_STAGE_WRONG_ENTRY_COUNT && spec_stage_perms_private_ro(dir_mode, file_mode) && out_idx == BASE_STAGE_OUT_OLEAN_IDX && staged_idx == BASE_STAGE_STAGED_BASE_IDX && entry_count != BASE_STAGE_LEAN_PATH_ENTRIES) || (code == ERR_BASE_STAGE_RAW_DIR_LEAKED && spec_stage_perms_private_ro(dir_mode, file_mode) && out_idx == BASE_STAGE_OUT_OLEAN_IDX && staged_idx == BASE_STAGE_STAGED_BASE_IDX && entry_count == BASE_STAGE_LEAN_PATH_ENTRIES && raw_dir_leaked) || (code == ERR_BASE_STAGE_ZERO_MODULES && spec_stage_perms_private_ro(dir_mode, file_mode) && spec_lean_path_order_strict( out_idx, staged_idx, entry_count, raw_dir_leaked, ) && module_count == 0usize) || (code == ERR_BASE_STAGE_TOO_MANY_MODULES && spec_stage_perms_private_ro(dir_mode, file_mode) && spec_lean_path_order_strict( out_idx, staged_idx, entry_count, raw_dir_leaked, ) && module_count > BASE_STAGE_MAX_MODULES) || (code == ERR_BASE_STAGE_ZERO_CLOSURE_DIGEST && spec_stage_perms_private_ro(dir_mode, file_mode) && spec_lean_path_order_strict( out_idx, staged_idx, entry_count, raw_dir_leaked, ) && spec_module_count_valid(module_count) && !spec_digest32_nonzero(closure_blake3@)) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "bac06536f274a3d98c54021b04faf4397901db4a92e7646668329e23a365344f",
+      "signature": "pub fn verify_base_stage_policy_witness( dir_mode: u32, file_mode: u32, out_idx: usize, staged_idx: usize, entry_count: usize, raw_dir_leaked: bool, module_count: usize, closure_blake3: [u8; 32], ) -> Result<VerifiedBaseStagePolicyWitness, u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::verify_staged_lean_path_order": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_lean_path_order_strict( out_idx, staged_idx, entry_count, raw_dir_leaked, ), match res { Ok(()) => { out_idx == BASE_STAGE_OUT_OLEAN_IDX && staged_idx == BASE_STAGE_STAGED_BASE_IDX && out_idx < staged_idx && entry_count == BASE_STAGE_LEAN_PATH_ENTRIES && !raw_dir_leaked }, Err(code) => { !spec_lean_path_order_strict( out_idx, staged_idx, entry_count, raw_dir_leaked, ) && ( (code == ERR_BASE_STAGE_WRONG_OUT_IDX && out_idx != BASE_STAGE_OUT_OLEAN_IDX) || (code == ERR_BASE_STAGE_WRONG_STAGED_IDX && out_idx == BASE_STAGE_OUT_OLEAN_IDX && staged_idx != BASE_STAGE_STAGED_BASE_IDX) || (code == ERR_BASE_STAGE_WRONG_ENTRY_COUNT && out_idx == BASE_STAGE_OUT_OLEAN_IDX && staged_idx == BASE_STAGE_STAGED_BASE_IDX && entry_count != BASE_STAGE_LEAN_PATH_ENTRIES) || (code == ERR_BASE_STAGE_RAW_DIR_LEAKED && out_idx == BASE_STAGE_OUT_OLEAN_IDX && staged_idx == BASE_STAGE_STAGED_BASE_IDX && entry_count == BASE_STAGE_LEAN_PATH_ENTRIES && raw_dir_leaked) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "4b538833e0d554a61eebfa2d699fa50f96e3e4181bb1048bfaed9ae93e7b876c",
+      "signature": "pub fn verify_staged_lean_path_order( out_idx: usize, staged_idx: usize, entry_count: usize, raw_dir_leaked: bool, ) -> Result<(), u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
     "lib::option_b_ndjson_core::VerifiedNdjsonLineFrame::line_len": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_verified_ndjson_line_len(*self)))]"
@@ -18479,6 +18784,66 @@
       "definition": "pub open spec fn spec_parse_residual_assumption(raw: Seq<u8>) -> Option<CoreResidualAssumption> { if spec_bytes_eq(raw, RESID_CPU_BYTES@) { Some(CoreResidualAssumption::PhysicalCpuSilicon) } else if spec_bytes_eq(raw, RESID_SIDE_BYTES@) { Some(CoreResidualAssumption::MicroarchitecturalSideChannels) } else if spec_bytes_eq(raw, RESID_HOST_BYTES@) { Some(CoreResidualAssumption::HostLinuxKernelAndSandbox) } else if spec_bytes_eq(raw, RESID_VERIFIER_BYTES@) { Some(CoreResidualAssumption::PinnedExternalVerifierBinaries) } else if spec_bytes_eq(raw, RESID_WASM_BYTES@) { Some(CoreResidualAssumption::HostWasmJitOutsideLeanTcb) } else if spec_bytes_eq(raw, RESID_FPGA_BYTES@) { Some(CoreResidualAssumption::FpgaPlaceRouteBitstreamTooling) } else if spec_bytes_eq(raw, RESID_PVH_BYTES@) { Some(CoreResidualAssumption::PvhLoaderAndMmuHardware) } else { None } }",
       "sha256": "e9d8a956bb78bdb7090a086c6ba093471da51e41f0e3d3663bb53657852ff6c3",
       "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::option_b_base_stage_core::spec_base_stage_policy_witness_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_base_stage_policy_witness_valid( dir_mode: u32, file_mode: u32, out_idx: usize, staged_idx: usize, entry_count: usize, raw_dir_leaked: bool, module_count: usize, closure_blake3: [u8; 32], ) -> bool { spec_stage_perms_private_ro(dir_mode, file_mode) && spec_lean_path_order_strict(out_idx, staged_idx, entry_count, raw_dir_leaked) && spec_module_count_valid(module_count) && spec_digest32_nonzero(closure_blake3@) }",
+      "sha256": "a1e60c9467f69a490e0bfbd781cd12b6cd7e24fb3ecef3ad55640e8d3b1440ca",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::spec_digest32_all_zero": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_digest32_all_zero(d: Seq<u8>) -> bool { d.len() == BASE_STAGE_DIGEST_BYTES as int && (forall|k: int| 0 <= k < BASE_STAGE_DIGEST_BYTES as int ==> #[trigger] d[k] == 0u8) }",
+      "sha256": "69de2f3b1489dcc8475e3df86081ba639be48d04fdbaa09f6196d33152194f65",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::spec_digest32_nonzero": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_digest32_nonzero(d: Seq<u8>) -> bool { d.len() == BASE_STAGE_DIGEST_BYTES as int && exists|k: int| 0 <= k < BASE_STAGE_DIGEST_BYTES as int && #[trigger] d[k] != 0u8 }",
+      "sha256": "58f761c32f0ffc7150424f60579a929304d0ad1ab826dc027801d38f92251f80",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::spec_lean_path_order_strict": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_lean_path_order_strict( out_idx: usize, staged_idx: usize, entry_count: usize, raw_dir_leaked: bool, ) -> bool { out_idx == BASE_STAGE_OUT_OLEAN_IDX && staged_idx == BASE_STAGE_STAGED_BASE_IDX && entry_count == BASE_STAGE_LEAN_PATH_ENTRIES && !raw_dir_leaked }",
+      "sha256": "fe5024816fe6e6a0e5fe9fca17b74d5af43f8f1afafa90866f802179eb220a29",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::spec_module_count_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_module_count_valid(module_count: usize) -> bool { module_count > 0usize && module_count <= BASE_STAGE_MAX_MODULES }",
+      "sha256": "a19e6d6bdbb9fb542ee16ccabcac242a6062c3d39c8f2951c8bdc076925c98d1",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::spec_stage_perms_private_ro": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_stage_perms_private_ro(dir_mode: u32, file_mode: u32) -> bool { dir_mode == BASE_STAGE_DIR_MODE && file_mode == BASE_STAGE_FILE_MODE }",
+      "sha256": "f2fd6debe5a1d34fe033245e93ad22ce0d8e0d32b667b29ed89f2b785670cc38",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::spec_stage_witness_closure_blake3": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_stage_witness_closure_blake3(w: VerifiedBaseStagePolicyWitness) -> [u8; 32] { w.closure_blake3 }",
+      "sha256": "f760835be6bf6822278ae538c0aea812499336f6e65f84abba95118b6c31f488",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::spec_stage_witness_dir_mode": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_stage_witness_dir_mode(w: VerifiedBaseStagePolicyWitness) -> u32 { w.dir_mode }",
+      "sha256": "2d74877d2adb1e3dba3291c40165a437350b5c9496df9b161b0926fda7d7e385",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::spec_stage_witness_file_mode": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_stage_witness_file_mode(w: VerifiedBaseStagePolicyWitness) -> u32 { w.file_mode }",
+      "sha256": "c707f4d257c03ea070701a8c63f0f2ab1f6014bca5a7ff5bfd64f3fafa31ab31",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
+    },
+    "lib::option_b_base_stage_core::spec_stage_witness_module_count": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_stage_witness_module_count(w: VerifiedBaseStagePolicyWitness) -> usize { w.module_count }",
+      "sha256": "da1ee723898f21c4d0d6d2ff967d39e9bd05cfde2b3cab338318177433938326",
+      "source": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs"
     },
     "lib::option_b_ndjson_core::spec_is_ascii_hex_digit": {
       "attributes": [],
