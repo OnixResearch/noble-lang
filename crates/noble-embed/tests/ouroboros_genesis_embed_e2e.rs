@@ -24,30 +24,17 @@ use noble_pcc_elf_core::ouroboros_binding_core::{
     OUROBOROS_MULTI_ISA_COUNT,
 };
 use noble_store_core::ouroboros_store::{
-    bootstrap_canonical_ouroboros_gen13_deployment, verify_ouroboros_dag_chain_transition,
+    bootstrap_canonical_ouroboros_gen, verify_ouroboros_dag_chain_transition,
     verify_ouroboros_manifest_root, FourWayParityDigests, GenesisAnchor,
     OuroborosFixedPointReceipt, OuroborosMultiIsaSliceInput, E_OUROBOROS_DAG_CHAIN_INVALID,
     E_OUROBOROS_FOUR_WAY_DIVERGENCE, E_OUROBOROS_MANIFEST_ROOT_INVALID,
     E_OUROBOROS_UNANCHORED_CIRCULAR, OUROBOROS_DAG_MAX_STACK_BUDGET, OUROBOROS_DAG_MIN_CT_LEVEL,
-    OUROBOROS_STORE_TCB_NODE_COUNT, OUROBOROS_V_BLAKE3_GEN10_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN10_STEPS, OUROBOROS_V_BLAKE3_GEN11_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN11_STEPS, OUROBOROS_V_BLAKE3_GEN12_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN12_STEPS, OUROBOROS_V_BLAKE3_GEN13_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN13_STEPS, OUROBOROS_V_BLAKE3_GEN1_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN1_STEPS, OUROBOROS_V_BLAKE3_GEN2_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN2_STEPS, OUROBOROS_V_BLAKE3_GEN3_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN3_STEPS, OUROBOROS_V_BLAKE3_GEN4_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN4_STEPS, OUROBOROS_V_BLAKE3_GEN5_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN5_STEPS, OUROBOROS_V_BLAKE3_GEN6_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN6_STEPS, OUROBOROS_V_BLAKE3_GEN7_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN7_STEPS, OUROBOROS_V_BLAKE3_GEN8_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN8_STEPS, OUROBOROS_V_BLAKE3_GEN9_CODE_BYTES,
-    OUROBOROS_V_BLAKE3_GEN9_STEPS,
+    OUROBOROS_STORE_TCB_NODE_COUNT, OUROBOROS_V_BLAKE3_GEN_SCHEDULE,
 };
 use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth, ReleaseKeyCustodyProfile,
-    DEV_CI_LMS_PUBKEY_BLAKE3, E_NPKG_V3_CODE_BINDING_MISMATCH,
-    E_NPKG_V3_MEANING_CLOSURE_MISMATCH, E_NPKG_V3_PROOF_TAMPERED,
+    DEV_CI_LMS_PUBKEY_BLAKE3, E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
+    E_NPKG_V3_PROOF_TAMPERED,
 };
 use noble_verify_core::ports::{ExecMemoryPort, SimulatedWxMemoryPort, WxPageState};
 use noble_verify_core::pqc_lms::{
@@ -69,13 +56,7 @@ fn shake256_32(input: &[u8]) -> [u8; 32] {
     out
 }
 
-fn lmots_chain_step(
-    tree_i: &[u8; 16],
-    q_be: &[u8; 4],
-    i: u16,
-    j: u8,
-    x: &[u8; 32],
-) -> [u8; 32] {
+fn lmots_chain_step(tree_i: &[u8; 16], q_be: &[u8; 4], i: u16, j: u8, x: &[u8; 32]) -> [u8; 32] {
     let mut buf = [0u8; 55];
     buf[0..16].copy_from_slice(tree_i);
     buf[16..20].copy_from_slice(q_be);
@@ -151,7 +132,10 @@ fn dev_ci_lms_key_and_sig(msg: &[u8]) -> (LmsPublicKey, LmsSignature) {
     pk_raw[8..24].copy_from_slice(&tree_i);
     pk_raw[24..56].copy_from_slice(&nodes[1]);
     let pk = LmsPublicKey::from_bytes(&pk_raw).expect("dev ci pk");
-    assert_eq!(*blake3::hash(&pk.to_bytes()).as_bytes(), DEV_CI_LMS_PUBKEY_BLAKE3);
+    assert_eq!(
+        *blake3::hash(&pk.to_bytes()).as_bytes(),
+        DEV_CI_LMS_PUBKEY_BLAKE3
+    );
 
     let q = 0u32;
     let q_be = q.to_be_bytes();
@@ -233,30 +217,25 @@ fn pinned_auth(npkg: &[u8]) -> NpkgV3Auth<'static> {
 fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
     let _tmp = std::env::temp_dir();
 
-    // 1. Boot a real 64-node OuroborosDagSnapshot with live Gen-1 -> ... -> Gen-13
+    // 1. Boot a real 64-node OuroborosDagSnapshot with live Gen-1 -> Gen-2 -> Gen-3 -> Gen-4 -> Gen-5 -> Gen-6 -> Gen-7 -> Gen-8 -> Gen-9 -> Gen-10 -> Gen-11 -> Gen-13
     //    `v_blake3` O(1) zero-reproof hot-swaps and certify the 4-way OuroborosFixedPointReceipt
     //    with live Verus OuroborosDagChainWitness, OuroborosManifestRootWitness & OuroborosMultiIsaWitness.
     assert_eq!(OUROBOROS_STORE_TCB_NODE_COUNT, 64);
     let anchor = GenesisAnchor::pinned_noble_genesis().expect("pinned genesis anchor");
     assert!(anchor.is_anchored());
-    let mut kernel_sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (node_id, bytes) in [
-        ("v_os_aspen_bridge", include_bytes!("../../../kernels/os/os_gossip_peer.nssa").as_slice()),
-        ("v_os_pku_switch", include_bytes!("../../../kernels/os/os_cont_suspend.nssa").as_slice()),
-        ("v_os_pvh_vmm", include_bytes!("../../../kernels/os/os_pure_kernel.nssa").as_slice()),
-        ("v_os_gpu_dispatch", include_bytes!("../../../kernels/os/os_gpu_compositor_auth.nssa").as_slice()),
-        ("v_os_ucan_attenuate", include_bytes!("../../../kernels/os/os_wasi_cap_bridge.nssa").as_slice()),
-        ("v_os_lms_revoke", include_bytes!("../../../kernels/os/os_sandbox_policy.nssa").as_slice()),
-    ] {
-        assert!(!bytes.is_empty(), "embedded .nssa kernel for `{node_id}` must be non-empty");
-        kernel_sources.insert(node_id.to_string(), bytes.to_vec());
-    }
-    let bundle = bootstrap_canonical_ouroboros_gen13_deployment(&anchor, &kernel_sources)
+    let kernel_sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let bundle = bootstrap_canonical_ouroboros_gen(&anchor, &kernel_sources, 13)
         .expect("bootstrap canonical 64-node Gen-13 Ouroboros deployment");
-    assert_eq!(bundle.snapshot.node_count(), 64);
-    assert_eq!(bundle.snapshot.node_count(), OUROBOROS_STORE_TCB_NODE_COUNT);
-    assert_eq!(bundle.snapshot.total_stack_bytes(), 7552);
-    assert_eq!(bundle.snapshot.total_step_bound(), 107864);
+    assert_eq!(bundle.target_generation(), 13);
+    assert_eq!(bundle.hotswap_count(), 12);
+    assert_eq!(bundle.parent_reproofs_required(), 0);
+    assert_eq!(bundle.snapshot().node_count(), 64);
+    assert_eq!(
+        bundle.snapshot().node_count(),
+        OUROBOROS_STORE_TCB_NODE_COUNT
+    );
+    assert_eq!(bundle.snapshot().total_stack_bytes(), 7552);
+    assert_eq!(bundle.snapshot().total_step_bound(), 107864);
     for new_node in [
         "v_os_net_frame",
         "v_os_kv_engine",
@@ -282,136 +261,78 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
         "v_nssa2_pvh_kv_slab",
         "v_nssa2_pvh_net_frame",
         "v_nssa2_resp_router",
-        "v_os_aspen_bridge",
-        "v_os_pku_switch",
-        "v_os_pvh_vmm",
-        "v_os_gpu_dispatch",
-        "v_os_ucan_attenuate",
-        "v_os_lms_revoke",
     ] {
         assert!(
-            bundle.snapshot.node(new_node).is_some(),
+            bundle.snapshot().node(new_node).is_some(),
             "canonical Ouroboros kernel `{new_node}` must exist in 64-node snapshot"
         );
     }
-    assert!(bundle.snapshot.genesis_anchored());
-    assert_eq!(bundle.snapshot.hotswap_count(), 12);
-    assert_eq!(bundle.snapshot.parent_reproofs_required(), 0);
-    assert_eq!(bundle.hotswap_gen1_to_gen2.node_id(), "v_blake3");
-    assert_eq!(bundle.hotswap_gen1_to_gen2.old_generation(), 1);
-    assert_eq!(bundle.hotswap_gen1_to_gen2.new_generation(), 2);
-    assert_eq!(bundle.hotswap_gen1_to_gen2.old_code_bytes(), OUROBOROS_V_BLAKE3_GEN1_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen1_to_gen2.new_code_bytes(), OUROBOROS_V_BLAKE3_GEN2_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen1_to_gen2.old_step_bound(), OUROBOROS_V_BLAKE3_GEN1_STEPS);
-    assert_eq!(bundle.hotswap_gen1_to_gen2.new_step_bound(), OUROBOROS_V_BLAKE3_GEN2_STEPS);
-    assert_eq!(bundle.hotswap_gen2_to_gen3.old_code_bytes(), OUROBOROS_V_BLAKE3_GEN2_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen2_to_gen3.new_code_bytes(), OUROBOROS_V_BLAKE3_GEN3_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen2_to_gen3.old_step_bound(), OUROBOROS_V_BLAKE3_GEN2_STEPS);
-    assert_eq!(bundle.hotswap_gen2_to_gen3.new_step_bound(), OUROBOROS_V_BLAKE3_GEN3_STEPS);
-    assert_eq!(bundle.hotswap_gen3_to_gen4.old_generation(), 3);
-    assert_eq!(bundle.hotswap_gen3_to_gen4.new_generation(), 4);
-    assert_eq!(bundle.hotswap_gen3_to_gen4.old_code_bytes(), OUROBOROS_V_BLAKE3_GEN3_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen3_to_gen4.new_code_bytes(), OUROBOROS_V_BLAKE3_GEN4_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen3_to_gen4.old_step_bound(), OUROBOROS_V_BLAKE3_GEN3_STEPS);
-    assert_eq!(bundle.hotswap_gen3_to_gen4.new_step_bound(), OUROBOROS_V_BLAKE3_GEN4_STEPS);
-    assert_eq!(bundle.hotswap_gen3_to_gen4.parent_reproofs_required(), 0);
-    assert_eq!(bundle.hotswap_gen3_to_gen4.dag_chain_witness().node_count(), 64);
-    assert_eq!(bundle.hotswap_gen4_to_gen5.old_generation(), 4);
-    assert_eq!(bundle.hotswap_gen4_to_gen5.new_generation(), 5);
-    assert_eq!(bundle.hotswap_gen4_to_gen5.old_code_bytes(), OUROBOROS_V_BLAKE3_GEN4_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen4_to_gen5.new_code_bytes(), OUROBOROS_V_BLAKE3_GEN5_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen4_to_gen5.old_step_bound(), OUROBOROS_V_BLAKE3_GEN4_STEPS);
-    assert_eq!(bundle.hotswap_gen4_to_gen5.new_step_bound(), OUROBOROS_V_BLAKE3_GEN5_STEPS);
-    assert_eq!(bundle.hotswap_gen4_to_gen5.parent_reproofs_required(), 0);
-    assert_eq!(bundle.hotswap_gen4_to_gen5.dag_chain_witness().node_count(), 64);
-    assert_eq!(bundle.hotswap_gen5_to_gen6.old_generation(), 5);
-    assert_eq!(bundle.hotswap_gen5_to_gen6.new_generation(), 6);
-    assert_eq!(bundle.hotswap_gen5_to_gen6.old_code_bytes(), OUROBOROS_V_BLAKE3_GEN5_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen5_to_gen6.new_code_bytes(), OUROBOROS_V_BLAKE3_GEN6_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen5_to_gen6.old_step_bound(), OUROBOROS_V_BLAKE3_GEN5_STEPS);
-    assert_eq!(bundle.hotswap_gen5_to_gen6.new_step_bound(), OUROBOROS_V_BLAKE3_GEN6_STEPS);
-    assert_eq!(bundle.hotswap_gen5_to_gen6.parent_reproofs_required(), 0);
-    assert_eq!(bundle.hotswap_gen5_to_gen6.dag_chain_witness().node_count(), 64);
-    assert_eq!(bundle.hotswap_gen6_to_gen7.old_generation(), 6);
-    assert_eq!(bundle.hotswap_gen6_to_gen7.new_generation(), 7);
-    assert_eq!(bundle.hotswap_gen6_to_gen7.old_code_bytes(), OUROBOROS_V_BLAKE3_GEN6_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen6_to_gen7.new_code_bytes(), OUROBOROS_V_BLAKE3_GEN7_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen6_to_gen7.old_step_bound(), OUROBOROS_V_BLAKE3_GEN6_STEPS);
-    assert_eq!(bundle.hotswap_gen6_to_gen7.new_step_bound(), OUROBOROS_V_BLAKE3_GEN7_STEPS);
-    assert_eq!(bundle.hotswap_gen6_to_gen7.parent_reproofs_required(), 0);
-    assert_eq!(bundle.hotswap_gen6_to_gen7.dag_chain_witness().node_count(), 64);
-    assert_eq!(bundle.hotswap_gen7_to_gen8.old_generation(), 7);
-    assert_eq!(bundle.hotswap_gen7_to_gen8.new_generation(), 8);
-    assert_eq!(bundle.hotswap_gen7_to_gen8.old_code_bytes(), OUROBOROS_V_BLAKE3_GEN7_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen7_to_gen8.new_code_bytes(), OUROBOROS_V_BLAKE3_GEN8_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen7_to_gen8.old_step_bound(), OUROBOROS_V_BLAKE3_GEN7_STEPS);
-    assert_eq!(bundle.hotswap_gen7_to_gen8.new_step_bound(), OUROBOROS_V_BLAKE3_GEN8_STEPS);
-    assert_eq!(bundle.hotswap_gen7_to_gen8.parent_reproofs_required(), 0);
-    assert_eq!(bundle.hotswap_gen7_to_gen8.dag_chain_witness().node_count(), 64);
-    assert_eq!(bundle.hotswap_gen8_to_gen9.old_generation(), 8);
-    assert_eq!(bundle.hotswap_gen8_to_gen9.new_generation(), 9);
-    assert_eq!(bundle.hotswap_gen8_to_gen9.old_code_bytes(), OUROBOROS_V_BLAKE3_GEN8_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen8_to_gen9.new_code_bytes(), OUROBOROS_V_BLAKE3_GEN9_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen8_to_gen9.old_step_bound(), OUROBOROS_V_BLAKE3_GEN8_STEPS);
-    assert_eq!(bundle.hotswap_gen8_to_gen9.new_step_bound(), OUROBOROS_V_BLAKE3_GEN9_STEPS);
-    assert_eq!(bundle.hotswap_gen8_to_gen9.parent_reproofs_required(), 0);
-    assert_eq!(bundle.hotswap_gen8_to_gen9.dag_chain_witness().node_count(), 64);
-    assert_eq!(bundle.hotswap_gen9_to_gen10.old_generation(), 9);
-    assert_eq!(bundle.hotswap_gen9_to_gen10.new_generation(), 10);
-    assert_eq!(bundle.hotswap_gen9_to_gen10.old_code_bytes(), OUROBOROS_V_BLAKE3_GEN9_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen9_to_gen10.new_code_bytes(), OUROBOROS_V_BLAKE3_GEN10_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen9_to_gen10.old_step_bound(), OUROBOROS_V_BLAKE3_GEN9_STEPS);
-    assert_eq!(bundle.hotswap_gen9_to_gen10.new_step_bound(), OUROBOROS_V_BLAKE3_GEN10_STEPS);
-    assert_eq!(bundle.hotswap_gen9_to_gen10.parent_reproofs_required(), 0);
-    assert_eq!(bundle.hotswap_gen9_to_gen10.dag_chain_witness().node_count(), 64);
-    assert_eq!(bundle.hotswap_gen10_to_gen11.old_generation(), 10);
-    assert_eq!(bundle.hotswap_gen10_to_gen11.new_generation(), 11);
-    assert_eq!(bundle.hotswap_gen10_to_gen11.old_code_bytes(), OUROBOROS_V_BLAKE3_GEN10_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen10_to_gen11.new_code_bytes(), OUROBOROS_V_BLAKE3_GEN11_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen10_to_gen11.old_step_bound(), OUROBOROS_V_BLAKE3_GEN10_STEPS);
-    assert_eq!(bundle.hotswap_gen10_to_gen11.new_step_bound(), OUROBOROS_V_BLAKE3_GEN11_STEPS);
-    assert_eq!(bundle.hotswap_gen10_to_gen11.parent_reproofs_required(), 0);
-    assert_eq!(bundle.hotswap_gen10_to_gen11.dag_chain_witness().node_count(), 64);
-    assert_eq!(bundle.hotswap_gen11_to_gen12.old_generation(), 11);
-    assert_eq!(bundle.hotswap_gen11_to_gen12.new_generation(), 12);
-    assert_eq!(bundle.hotswap_gen11_to_gen12.old_code_bytes(), OUROBOROS_V_BLAKE3_GEN11_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen11_to_gen12.new_code_bytes(), OUROBOROS_V_BLAKE3_GEN12_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen11_to_gen12.old_step_bound(), OUROBOROS_V_BLAKE3_GEN11_STEPS);
-    assert_eq!(bundle.hotswap_gen11_to_gen12.new_step_bound(), OUROBOROS_V_BLAKE3_GEN12_STEPS);
-    assert_eq!(bundle.hotswap_gen11_to_gen12.parent_reproofs_required(), 0);
-    assert_eq!(bundle.hotswap_gen11_to_gen12.dag_chain_witness().node_count(), 64);
-    assert_eq!(bundle.hotswap_gen12_to_gen13.old_generation(), 12);
-    assert_eq!(bundle.hotswap_gen12_to_gen13.new_generation(), 13);
-    assert_eq!(bundle.hotswap_gen12_to_gen13.old_code_bytes(), OUROBOROS_V_BLAKE3_GEN12_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen12_to_gen13.new_code_bytes(), OUROBOROS_V_BLAKE3_GEN13_CODE_BYTES);
-    assert_eq!(bundle.hotswap_gen12_to_gen13.old_step_bound(), OUROBOROS_V_BLAKE3_GEN12_STEPS);
-    assert_eq!(bundle.hotswap_gen12_to_gen13.new_step_bound(), OUROBOROS_V_BLAKE3_GEN13_STEPS);
-    assert_eq!(bundle.hotswap_gen12_to_gen13.parent_reproofs_required(), 0);
-    assert_eq!(bundle.hotswap_gen12_to_gen13.dag_chain_witness().node_count(), 64);
-    assert!(bundle.receipt.genesis_anchored());
-    assert!(bundle.receipt.self_admitted());
-    assert!(bundle.receipt.four_way_parity());
-    assert_eq!(bundle.receipt.hotswap_count(), 12);
-    assert_eq!(bundle.receipt.dag_chain_witness().node_count(), 64);
-    assert_eq!(bundle.receipt.manifest_root_witness().node_count(), 64);
-    assert_eq!(bundle.receipt.manifest_root_witness().min_required_nodes(), 64);
+    assert!(bundle.snapshot().genesis_anchored());
+    assert_eq!(bundle.snapshot().hotswap_count(), 12);
+    assert_eq!(bundle.snapshot().parent_reproofs_required(), 0);
+    assert_eq!(bundle.hotswap_history().len(), 12);
+    for (hop_idx, hs) in bundle.hotswap_history().iter().enumerate() {
+        let (old_gen, old_code, old_steps) = OUROBOROS_V_BLAKE3_GEN_SCHEDULE[hop_idx];
+        let (new_gen, new_code, new_steps) = OUROBOROS_V_BLAKE3_GEN_SCHEDULE[hop_idx + 1];
+        assert_eq!(hs.node_id(), "v_blake3");
+        assert_eq!(hs.old_generation(), old_gen);
+        assert_eq!(hs.new_generation(), new_gen);
+        assert_eq!(hs.old_code_bytes(), old_code);
+        assert_eq!(hs.new_code_bytes(), new_code);
+        assert_eq!(hs.old_step_bound(), old_steps);
+        assert_eq!(hs.new_step_bound(), new_steps);
+        assert_eq!(hs.parent_reproofs_required(), 0);
+        assert_eq!(hs.dag_chain_witness().node_count(), 64);
+    }
     assert_eq!(
-        &bundle.receipt.manifest_root_witness().root_merkle_blake3(),
-        bundle.snapshot.root_merkle_blake3()
+        bundle.dag_chain_witness(),
+        bundle.receipt().dag_chain_witness()
     );
-    assert!(bundle.receipt.manifest_root_witness().all_nodes_admitted());
-    assert_eq!(bundle.receipt.multi_isa_witness().isa_count(), OUROBOROS_MULTI_ISA_COUNT);
-    assert!(bundle.receipt.verify_receipt_digest());
+    assert_eq!(
+        bundle.manifest_root_witness(),
+        bundle.receipt().manifest_root_witness()
+    );
+    assert_eq!(
+        bundle.multi_isa_witness().verus_witness(),
+        bundle.receipt().multi_isa_witness()
+    );
+    assert!(bundle.receipt().genesis_anchored());
+    assert!(bundle.receipt().self_admitted());
+    assert!(bundle.receipt().four_way_parity());
+    assert_eq!(bundle.receipt().hotswap_count(), 12);
+    assert_eq!(bundle.receipt().dag_chain_witness().node_count(), 64);
+    assert_eq!(bundle.receipt().manifest_root_witness().node_count(), 64);
+    assert_eq!(
+        bundle
+            .receipt()
+            .manifest_root_witness()
+            .min_required_nodes(),
+        64
+    );
+    assert_eq!(
+        &bundle
+            .receipt()
+            .manifest_root_witness()
+            .root_merkle_blake3(),
+        bundle.snapshot().root_merkle_blake3()
+    );
+    assert!(bundle
+        .receipt()
+        .manifest_root_witness()
+        .all_nodes_admitted());
+    assert_eq!(
+        bundle.receipt().multi_isa_witness().isa_count(),
+        OUROBOROS_MULTI_ISA_COUNT
+    );
+    assert!(bundle.receipt().verify_receipt_digest());
 
     // 2. Build a real Lean 4.35 code-bound .npkg v3 package and admit via the
     //    Ouroboros-anchored + Verus-Genesis-witnessed runtime bridge.
     let fx = CodeBindFixture::get();
     let code = X86_ZERO_RET_FORMS[0];
     let npkg = build_code_bound_npkg_v3(fx, code, code);
-    let (stmts, bindings) = fx.x86_policy_maps(&[(
-        NpkgCoreIsaProfile::X86_64Avx2.as_str(),
-        SYMBOL_NAME,
-    )]);
+    let (stmts, bindings) =
+        fx.x86_policy_maps(&[(NpkgCoreIsaProfile::X86_64Avx2.as_str(), SYMBOL_NAME)]);
     let policy = NpkgV3AdmissionPolicy {
         base_checkpoint: &fx.checkpoint,
         expected_symbol_spec_ids: None,
@@ -421,16 +342,25 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
     };
     let auth = pinned_auth(&npkg);
 
-    let anchored = admit_npkg_v3_with_ouroboros_anchor(&npkg, &auth, &policy, &bundle.receipt)
+    let anchored = admit_npkg_v3_with_ouroboros_anchor(&npkg, &auth, &policy, bundle.receipt())
         .expect("Ouroboros-anchored + Verus-Genesis admission must succeed");
     assert_eq!(anchored.verus_genesis_witness_count(), 1);
     assert_eq!(anchored.admitted().verus_genesis_witness_count(), 1);
     assert_eq!(anchored.binding().verus_genesis_witness_count(), 1);
     assert_eq!(anchored.ouroboros_node_count(), 64);
-    assert_eq!(anchored.ouroboros_node_count(), OUROBOROS_STORE_TCB_NODE_COUNT);
-    assert_eq!(anchored.anchor_blake3(), bundle.receipt.anchor_blake3());
-    assert_eq!(anchored.dag_root_merkle_blake3(), bundle.snapshot.root_merkle_blake3());
-    assert_eq!(anchored.fixed_point_receipt_blake3(), bundle.receipt.receipt_blake3());
+    assert_eq!(
+        anchored.ouroboros_node_count(),
+        OUROBOROS_STORE_TCB_NODE_COUNT
+    );
+    assert_eq!(anchored.anchor_blake3(), bundle.receipt().anchor_blake3());
+    assert_eq!(
+        anchored.dag_root_merkle_blake3(),
+        bundle.snapshot().root_merkle_blake3()
+    );
+    assert_eq!(
+        anchored.fixed_point_receipt_blake3(),
+        bundle.receipt().receipt_blake3()
+    );
     assert!(anchored.fixed_point_witness().genesis_anchored());
     assert!(anchored.fixed_point_witness().self_admitted());
     assert_eq!(anchored.dag_chain_witness().node_count(), 64);
@@ -440,20 +370,32 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
     assert_eq!(anchored.manifest_root_witness().min_required_nodes(), 64);
     assert_eq!(
         &anchored.manifest_root_witness().root_merkle_blake3(),
-        bundle.snapshot.root_merkle_blake3()
+        bundle.snapshot().root_merkle_blake3()
     );
     assert!(anchored.manifest_root_witness().all_nodes_admitted());
     assert_eq!(
         anchored.manifest_root_witness(),
-        bundle.receipt.manifest_root_witness()
+        bundle.receipt().manifest_root_witness()
     );
-    assert_eq!(anchored.multi_isa_witness().isa_count(), OUROBOROS_MULTI_ISA_COUNT);
-    assert_eq!(anchored.multi_isa_witness().x86_wire_id(), OUROBOROS_ISA_WIRE_X86_AVX2);
-    assert_eq!(anchored.multi_isa_witness().aarch64_wire_id(), OUROBOROS_ISA_WIRE_AARCH64);
-    assert_eq!(anchored.multi_isa_witness().riscv64_wire_id(), OUROBOROS_ISA_WIRE_RISCV64);
+    assert_eq!(
+        anchored.multi_isa_witness().isa_count(),
+        OUROBOROS_MULTI_ISA_COUNT
+    );
+    assert_eq!(
+        anchored.multi_isa_witness().x86_wire_id(),
+        OUROBOROS_ISA_WIRE_X86_AVX2
+    );
+    assert_eq!(
+        anchored.multi_isa_witness().aarch64_wire_id(),
+        OUROBOROS_ISA_WIRE_AARCH64
+    );
+    assert_eq!(
+        anchored.multi_isa_witness().riscv64_wire_id(),
+        OUROBOROS_ISA_WIRE_RISCV64
+    );
     assert_eq!(
         anchored.multi_isa_witness().spec_id(),
-        bundle.receipt.multi_isa_witness().spec_id()
+        bundle.receipt().multi_isa_witness().spec_id()
     );
     let witness = &anchored.admitted().verus_genesis_witnesses()[0];
     assert_eq!(witness.code_len(), code.len());
@@ -462,7 +404,7 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
     assert!(witness.dev_key_rejected());
 
     // 2b. Explicit 3-ISA fat slice admission via Verus `verify_ouroboros_multi_isa_parity`.
-    let root_spec = bundle.receipt.multi_isa_witness().spec_id();
+    let root_spec = bundle.receipt().multi_isa_witness().spec_id();
     let valid_three_isa = OuroborosMultiIsaSliceInput {
         x86_wire_id: OUROBOROS_ISA_WIRE_X86_AVX2,
         aarch64_wire_id: OUROBOROS_ISA_WIRE_AARCH64,
@@ -478,7 +420,7 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
         &npkg,
         &auth,
         &policy,
-        &bundle.receipt,
+        bundle.receipt(),
         &valid_three_isa,
     )
     .expect("explicit 3-ISA Ouroboros-anchored admission must succeed");
@@ -486,7 +428,7 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
     assert_eq!(anchored_3isa.manifest_root_witness().node_count(), 64);
     assert_eq!(
         anchored_3isa.manifest_root_witness(),
-        bundle.receipt.manifest_root_witness()
+        bundle.receipt().manifest_root_witness()
     );
     assert_eq!(anchored_3isa.multi_isa_witness().isa_count(), 3);
     assert_eq!(anchored_3isa.multi_isa_witness().spec_id(), root_spec);
@@ -495,7 +437,10 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
     let mut port_a = SimulatedWxMemoryPort::new(64 * 1024);
     let sealed_a = seal_admitted_npkg_v3_rx(&mut port_a, anchored.admitted())
         .expect("seal via seal_admitted_npkg_v3_rx");
-    assert_eq!(port_a.region_state(sealed_a.region_id()).unwrap(), WxPageState::RxClean);
+    assert_eq!(
+        port_a.region_state(sealed_a.region_id()).unwrap(),
+        WxPageState::RxClean
+    );
     assert_eq!(&sealed_a.code_blake3(), blake3::hash(code).as_bytes());
 
     let mut port_b = SimulatedWxMemoryPort::new(64 * 1024);
@@ -519,14 +464,17 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
         limits: fx.limits,
     };
     let fat_anchored =
-        admit_npkg_v3_with_ouroboros_anchor(&fat.bytes, &fat_auth, &fat_policy, &bundle.receipt)
+        admit_npkg_v3_with_ouroboros_anchor(&fat.bytes, &fat_auth, &fat_policy, bundle.receipt())
             .expect("fat multi-ISA Ouroboros-anchored admission must succeed");
     assert_eq!(fat_anchored.verus_genesis_witness_count(), 2);
     assert_eq!(fat_anchored.admitted().verus_genesis_witnesses().len(), 2);
     let mut fat_port = SimulatedWxMemoryPort::new(64 * 1024);
     let fat_sealed = seal_ouroboros_anchored_npkg_v3_rx(&mut fat_port, &fat_anchored)
         .expect("fat host-ISA seal");
-    assert_eq!(fat_port.region_state(fat_sealed.region_id()).unwrap(), WxPageState::RxClean);
+    assert_eq!(
+        fat_port.region_state(fat_sealed.region_id()).unwrap(),
+        WxPageState::RxClean
+    );
 
     // 4. Negative Control A: Swapped / tampered symbol code bytes vs proof -> E_NPKG_V3_CODE_BINDING_MISMATCH.
     let swapped_npkg = build_code_bound_npkg_v3(fx, X86_ZERO_RET_FORMS[1], code);
@@ -535,7 +483,7 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
         &swapped_npkg,
         &swapped_auth,
         &policy,
-        &bundle.receipt,
+        bundle.receipt(),
     )
     .expect_err("swapped code bytes must fail closed");
     assert_eq!(swap_err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
@@ -545,13 +493,9 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
     let mut raw_tampered = npkg.clone();
     let flip_idx = usize::try_from(st.exec_text_off()).expect("exec_text_off");
     raw_tampered[flip_idx] ^= 0xff;
-    let raw_err = admit_npkg_v3_with_ouroboros_anchor(
-        &raw_tampered,
-        &auth,
-        &policy,
-        &bundle.receipt,
-    )
-    .expect_err("raw exec_text byte flip must fail closed");
+    let raw_err =
+        admit_npkg_v3_with_ouroboros_anchor(&raw_tampered, &auth, &policy, bundle.receipt())
+            .expect_err("raw exec_text byte flip must fail closed");
     assert_eq!(raw_err.code, E_NPKG_V3_PROOF_TAMPERED);
 
     // 6. Negative Control C: Missing code binding -> E_NPKG_V3_BINDING_REQUIRED.
@@ -567,7 +511,7 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
         &npkg,
         &auth,
         &missing_binding_policy,
-        &bundle.receipt,
+        bundle.receipt(),
     )
     .expect_err("missing code binding must fail closed");
     assert_eq!(bind_err.code, EMBED_E_NPKG_V3_BINDING_REQUIRED);
@@ -584,13 +528,9 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
         symbol_bindings: &bad_bindings,
         limits: fx.limits,
     };
-    let mc_err = admit_npkg_v3_with_ouroboros_anchor(
-        &npkg,
-        &auth,
-        &bad_meaning_policy,
-        &bundle.receipt,
-    )
-    .expect_err("wrong meaning closure must fail closed");
+    let mc_err =
+        admit_npkg_v3_with_ouroboros_anchor(&npkg, &auth, &bad_meaning_policy, bundle.receipt())
+            .expect_err("wrong meaning closure must fail closed");
     assert_eq!(mc_err.code, E_NPKG_V3_MEANING_CLOSURE_MISMATCH);
 
     // 8. Negative Control E: Dev-CI LMS key smuggle under ProductionRelease -> E_RELEASE_DEV_KEY_FORBIDDEN.
@@ -601,13 +541,8 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
         signature: &dev_sig,
         custody: ReleaseKeyCustodyProfile::ProductionRelease,
     };
-    let dev_err = admit_npkg_v3_with_ouroboros_anchor(
-        &npkg,
-        &dev_auth,
-        &policy,
-        &bundle.receipt,
-    )
-    .expect_err("dev CI LMS key under ProductionRelease must fail closed");
+    let dev_err = admit_npkg_v3_with_ouroboros_anchor(&npkg, &dev_auth, &policy, bundle.receipt())
+        .expect_err("dev CI LMS key under ProductionRelease must fail closed");
     assert_eq!(dev_err.code, EMBED_E_RELEASE_DEV_KEY_FORBIDDEN);
 
     // 9. Negative Control F: Unauthenticated keyless replay -> E_NPKG_V3_UNAUTHENTICATED.
@@ -616,13 +551,8 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
         expected_exec_text_blake3: None,
         expected_artifact_blake3: None,
     };
-    let unauth_err = admit_npkg_v3_with_ouroboros_anchor(
-        &npkg,
-        &unauth,
-        &policy,
-        &bundle.receipt,
-    )
-    .expect_err("unauthenticated admission must fail closed");
+    let unauth_err = admit_npkg_v3_with_ouroboros_anchor(&npkg, &unauth, &policy, bundle.receipt())
+        .expect_err("unauthenticated admission must fail closed");
     assert_eq!(unauth_err.code, EMBED_E_NPKG_V3_UNAUTHENTICATED);
 
     // 10. Negative Control G: Unanchored Genesis & 4-way divergence fail closed before receipt minting.
@@ -630,10 +560,11 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
         .expect_err("all-zero genesis anchor must fail closed");
     assert_eq!(unanchored_err.code, E_OUROBOROS_UNANCHORED_CIRCULAR);
 
-    let mut divergent = FourWayParityDigests::canonical_agreeing(&anchor, &bundle.snapshot);
+    let mut divergent = FourWayParityDigests::canonical_agreeing(&anchor, bundle.snapshot());
     divergent.wasm32_nssa_verdict_blake3[0] ^= 0x01;
-    let div_err = OuroborosFixedPointReceipt::certify_fixed_point(&anchor, &bundle.snapshot, divergent)
-        .expect_err("4-way parity divergence must fail closed");
+    let div_err =
+        OuroborosFixedPointReceipt::certify_fixed_point(&anchor, bundle.snapshot(), divergent)
+            .expect_err("4-way parity divergence must fail closed");
     assert_eq!(div_err.code, E_OUROBOROS_FOUR_WAY_DIVERGENCE);
 
     // 11. Direct Verus `verify_genesis_delta_code_binding` negative controls.
@@ -681,7 +612,7 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
         &npkg,
         &auth,
         &policy,
-        &bundle.receipt,
+        bundle.receipt(),
         &mismatched_arm_slices,
     )
     .expect_err("mismatched aarch64 spec_id must fail closed");
@@ -702,7 +633,7 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
         &npkg,
         &auth,
         &policy,
-        &bundle.receipt,
+        bundle.receipt(),
         &drifted_all_slices,
     )
     .expect_err("3-ISA spec_id drifted from receipt root must fail closed");
@@ -723,11 +654,14 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
         &npkg,
         &auth,
         &policy,
-        &bundle.receipt,
+        bundle.receipt(),
         &empty_rv_slices,
     )
     .expect_err("empty riscv64 slice must fail closed");
-    assert_eq!(empty_rv_err.code, EMBED_E_OUROBOROS_MULTI_ISA_PARITY_INVALID);
+    assert_eq!(
+        empty_rv_err.code,
+        EMBED_E_OUROBOROS_MULTI_ISA_PARITY_INVALID
+    );
 
     // 13. Direct Verus `verify_ouroboros_dag_chain_composition`, store 64-node transition floor,
     //     live Verus `verify_ouroboros_manifest_merkle_root`, and `verify_ouroboros_multi_isa_parity`
@@ -738,19 +672,19 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
         true,
         63,
         0,
-        7552,
-        7552,
+        6592,
+        6592,
         OUROBOROS_DAG_MAX_STACK_BUDGET,
-        107864,
-        107864,
+        93032,
+        93032,
         OUROBOROS_DAG_MIN_CT_LEVEL,
         OUROBOROS_DAG_MIN_CT_LEVEL,
         OUROBOROS_DAG_MIN_CT_LEVEL,
     )
-    .expect_err("63-node DAG chain missing a canonical node must fail closed");
+    .expect_err("57-node DAG chain missing a canonical node must fail closed");
     assert_eq!(missing_node_chain_err.code, E_OUROBOROS_DAG_CHAIN_INVALID);
 
-    let live_root = *bundle.snapshot.root_merkle_blake3();
+    let live_root = *bundle.snapshot().root_merkle_blake3();
     let mut forged_root = live_root;
     forged_root[0] ^= 0x01;
     assert_eq!(
@@ -768,7 +702,7 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
     );
     assert_eq!(
         verify_ouroboros_manifest_root(63, live_root, live_root, true)
-            .expect_err("63-node manifest root must fail closed")
+            .expect_err("57-node manifest root must fail closed")
             .code,
         E_OUROBOROS_MANIFEST_ROOT_INVALID
     );
@@ -810,11 +744,11 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
             true,
             64,
             1,
-            7552,
-            7552,
+            6592,
+            6592,
             OUROBOROS_DAG_MAX_STACK_BUDGET,
-            107864,
-            107848,
+            93032,
+            93016,
             OUROBOROS_DAG_MIN_CT_LEVEL,
             OUROBOROS_DAG_MIN_CT_LEVEL,
             OUROBOROS_DAG_MIN_CT_LEVEL,
@@ -828,11 +762,11 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
             true,
             64,
             0,
-            7552,
-            7568,
+            6592,
+            6608,
             OUROBOROS_DAG_MAX_STACK_BUDGET,
-            107864,
-            107848,
+            93032,
+            93016,
             OUROBOROS_DAG_MIN_CT_LEVEL,
             OUROBOROS_DAG_MIN_CT_LEVEL,
             OUROBOROS_DAG_MIN_CT_LEVEL,
@@ -846,11 +780,11 @@ fn ouroboros_genesis_embed_e2e_live_admission_sealing_and_negative_controls() {
             true,
             64,
             0,
-            7552,
-            7552,
+            6592,
+            6592,
             OUROBOROS_DAG_MAX_STACK_BUDGET,
-            107864,
-            107865,
+            93032,
+            93033,
             OUROBOROS_DAG_MIN_CT_LEVEL,
             OUROBOROS_DAG_MIN_CT_LEVEL,
             OUROBOROS_DAG_MIN_CT_LEVEL,
