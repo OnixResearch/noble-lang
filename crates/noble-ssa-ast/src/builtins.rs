@@ -14,11 +14,5 @@ const BUILTIN_LEAVES: &[(K, &str, usize, usize, [&str; 3])] = &[
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuiltinCalleeResolver; impl BuiltinCalleeResolver { pub const fn with_builtin_proved_kernels() -> Self { Self } }
 impl CalleeLookup for BuiltinCalleeResolver {
-    fn resolve_builtin(&self, sel: &str, expected_arity: usize, callee_idx: usize) -> Result<ResolvedBuiltinCallee, AstError> {
-        let q = sel.trim().to_ascii_lowercase(); ensure!((8..=64).contains(&q.len()) && q.bytes().all(|b| b.is_ascii_hexdigit()), AstError::new("E_CALL_UNKNOWN_HASH", format!("invalid callee hash `{sel}`")));
-        let mut it = BUILTIN_LEAVES.iter().filter(|m| m.4.iter().any(|h| h.starts_with(&q)));
-        let &(builtin_kind, name, arity, static_stack_bytes, [ssa, raw, _]) = it.next().ok_or_else(|| AstError::new("E_CALL_UNKNOWN_HASH", format!("unknown built-in `{sel}`")))?;
-        ensure!(it.next().is_none(), AstError::new("E_CALL_AMBIGUOUS_HASH", format!("ambiguous built-in prefix `{sel}`"))); ensure!(arity == expected_arity, AstError::new("E_CALL_ARITY_MISMATCH", format!("`{name}` expects {arity} args, got {expected_arity}")));
-        Ok(ResolvedBuiltinCallee { callee_idx, builtin_kind, canonical_name: name.to_string(), arity, static_stack_bytes, ssa_blake3: Blake3Hex::parse(ssa)?, raw_text_blake3: Blake3Hex::parse(raw)? })
-    }
+    fn resolve_builtin(&self, sel: &str, expected_arity: usize, callee_idx: usize) -> Result<ResolvedBuiltinCallee, AstError> { let q = sel.trim().to_ascii_lowercase(); ensure!((8..=64).contains(&q.len()) && q.bytes().all(|b| b.is_ascii_hexdigit()), AstError::new("E_CALL_UNKNOWN_HASH", format!("invalid callee hash `{sel}`"))); let mut it = BUILTIN_LEAVES.iter().filter(|m| m.4.iter().any(|h| h.starts_with(&q))); let &(builtin_kind, name, arity, static_stack_bytes, [ssa, raw, _]) = it.next().ok_or_else(|| AstError::new("E_CALL_UNKNOWN_HASH", format!("unknown built-in `{sel}`")))?; ensure!(it.next().is_none(), AstError::new("E_CALL_AMBIGUOUS_HASH", format!("ambiguous built-in prefix `{sel}`"))); ensure!(arity == expected_arity, AstError::new("E_CALL_ARITY_MISMATCH", format!("`{name}` expects {arity} args, got {expected_arity}"))); Ok(ResolvedBuiltinCallee { callee_idx, builtin_kind, canonical_name: name.to_string(), arity, static_stack_bytes, ssa_blake3: Blake3Hex::parse(ssa)?, raw_text_blake3: Blake3Hex::parse(raw)? }) }
 }
