@@ -6,6 +6,7 @@ pub mod cap_trampoline_core;
 pub mod elf_so_audit_core;
 pub mod export_dag_parse_core;
 pub mod lean_kernel_policy_core;
+pub mod linked_admission_core;
 pub mod nssa_parser_core;
 pub mod option_b_custody_core;
 pub mod reflective_promotion_core;
