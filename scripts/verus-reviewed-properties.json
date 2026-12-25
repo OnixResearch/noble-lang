@@ -2190,6 +2190,270 @@
       "sha256": "fcda2d2e55f88cc893f3814adeb5c57cc864f990e855c4d6c807c82ed2263b55",
       "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
     },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_BAD_AS_CAP": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_BAD_AS_CAP: u32 = 11u32;",
+      "sha256": "65993141250521f68aa3040a6b6ab181313d935faea5ee262d9b47109222a297",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_BAD_CPU_CAP": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_BAD_CPU_CAP: u32 = 10u32;",
+      "sha256": "f03ea54ca48f7b5e1f1b11837157c5932b993bf6007d4c258c605d311f1b4cb0",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_BAD_EXPORT_CAP": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_BAD_EXPORT_CAP: u32 = 15u32;",
+      "sha256": "c68a561e888a73f8e356accef7521a8cedf2ce4a5f7c9649420372a3bee08883",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_BAD_NPROC_CAP": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_BAD_NPROC_CAP: u32 = 12u32;",
+      "sha256": "1520d4a7d7eea650af4ab68d9873f5af385fb182e1529d7783100ac6f040a7bd",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_BAD_TMPFS_CAP": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_BAD_TMPFS_CAP: u32 = 13u32;",
+      "sha256": "b5e06b782d30244ac5eafa93cbf3f163fb0c9e1940e39d0b79fe62b773794c26",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_BAD_WALL_TIMEOUT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_BAD_WALL_TIMEOUT: u32 = 14u32;",
+      "sha256": "1f6506a39eb5c398856408f806889e416467b9d7f0ada4716837f5995a84a1c9",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_CAPS_NOT_DROPPED": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_CAPS_NOT_DROPPED: u32 = 3u32;",
+      "sha256": "8bca8536fda7d5113203493b5ba3638aa8f762558a3849833a34550b830ee07d",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_ENV_NOT_CLEAN": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_ENV_NOT_CLEAN: u32 = 4u32;",
+      "sha256": "c5f807e1f11b423fa2fcef641ef46a8413a3ce4c8fd5340d361d381edb3bac5d",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_MANDATORY_MOUNT_MISSING": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_MANDATORY_MOUNT_MISSING: u32 = 9u32;",
+      "sha256": "b3553934bc22a9d72a7116ad23e96fd0539ece1b2752bfaffd34aaefea8f042c",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_MOUNT_RO_RW_OVERLAP": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_MOUNT_RO_RW_OVERLAP: u32 = 7u32;",
+      "sha256": "5a0addfe5ac901c3a3f5625a02ed3ee0af4142e1d07575544768f1e26634da1a",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_NETWORK_ENABLED": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_NETWORK_ENABLED: u32 = 1u32;",
+      "sha256": "d29ab4883dec7d2b65c8162a8b713c706e0357921c883c937c32ed6df9859d91",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_PROTECTED_MOUNT_WRITABLE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_PROTECTED_MOUNT_WRITABLE: u32 = 8u32;",
+      "sha256": "75babb8f453630f1a6d546d1795245c78113cd6a5267d3abc5231bdc04fdfbb2",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_SECCOMP_INACTIVE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_SECCOMP_INACTIVE: u32 = 5u32;",
+      "sha256": "cfc5a9735a3a4af792016a20ab23c9ef711537e05afdd417f1d1dc23ac180afe",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_UNKNOWN_MOUNT_BIT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_UNKNOWN_MOUNT_BIT: u32 = 6u32;",
+      "sha256": "79989994582e841c6de572c8d5043f7d551b3de214395c6269b3593557eacb39",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_USERNS_ENABLED": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_USERNS_ENABLED: u32 = 2u32;",
+      "sha256": "9949cf568da56ce4f9b130677cb0bb6636cd63ac7f6ecc0f2d3bc18d6dffc92c",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::ERR_SANDBOX_ZERO_CUSTODY_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_SANDBOX_ZERO_CUSTODY_DIGEST: u32 = 16u32;",
+      "sha256": "f53f33360d0fcaac32de0e696054bf24188ca5e3e277e4b869e771d4f7cf507f",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_DIGEST_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_DIGEST_BYTES: usize = 32usize;",
+      "sha256": "f2752eb9a242b380322f92d02e0d022cfb0add0862c5b25344a0b7e2a04b0de9",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MAX_ADDRESS_SPACE_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MAX_ADDRESS_SPACE_BYTES: u64 = 68_719_476_736u64;",
+      "sha256": "a9f772a373a8a144d73a574ab75c2161d1ed4d14ae4079e5c01a6309da47b11c",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MAX_CPU_SECONDS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MAX_CPU_SECONDS: u64 = 3_600u64;",
+      "sha256": "dcffcf6edd7683759c4bf706d33fe23cb43dd1c7cd50412ef1e38840b0af3669",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MAX_EXPORT_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MAX_EXPORT_BYTES: usize = 536_870_912usize;",
+      "sha256": "e1f90de92299636d8d1c0e37eff099e940ee70aeee861fd3490e393dec19fa2b",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MAX_NPROC": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MAX_NPROC: u64 = 65_536u64;",
+      "sha256": "88c1aa5f74527b0faf4245864bd10e7ca72163884aff25351675ba1b34808c9e",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MAX_OUT_TMPFS_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MAX_OUT_TMPFS_BYTES: u64 = 4_294_967_296u64;",
+      "sha256": "2531117ea78037417e6ff978e563cdebf334590d3a5445fb3b62f52d4bcbca76",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MAX_SECCOMP_BPF_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MAX_SECCOMP_BPF_BYTES: usize = 65_536usize;",
+      "sha256": "9a40702b966f684dc73aaf763e00391cf1e1a4158d17853379443164ffe940c9",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MAX_WALL_TIMEOUT_MS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MAX_WALL_TIMEOUT_MS: u64 = 3_600_000u64;",
+      "sha256": "0dc7fbf30424cc6b9c0799504e5acaefed87d73f38e547a3fe3e2b8ff06e480d",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MAX_WORK_TMPFS_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MAX_WORK_TMPFS_BYTES: u64 = 4_294_967_296u64;",
+      "sha256": "f28e3a561edcec13b54e228edf2845deb967c850ecc79b059d4672ea88854feb",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MOUNT_BASE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MOUNT_BASE: u32 = 0x02u32;",
+      "sha256": "8c0e20696ef703077051d910628d618cbb50fe7f26b21aeb1edaab1f03b3266c",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MOUNT_IN": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MOUNT_IN: u32 = 0x04u32;",
+      "sha256": "c03e54f8569eeb7695f635b3aeb737e49c7b7724a523b6c435aea7114e5b0416",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MOUNT_NIX_STORE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MOUNT_NIX_STORE: u32 = 0x01u32;",
+      "sha256": "49f2f4da560657b6c5a3b88eb46a5e38d7915e67cde72e9c81a7e96ab92379da",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MOUNT_OUT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MOUNT_OUT: u32 = 0x10u32;",
+      "sha256": "7d3c71ee40092d41c207dbaf07cc45f3c9f9246563649040b94ec32f04fbebd6",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MOUNT_PROTECTED_RO_MASK": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MOUNT_PROTECTED_RO_MASK: u32 = 0x07u32;",
+      "sha256": "c5cfb5b2e3d3d588d2fd71ad5bfd979626d156d5f3a851b5590d5480586b1d10",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MOUNT_TMP": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MOUNT_TMP: u32 = 0x20u32;",
+      "sha256": "5668bac3b9d973122d6294e686a41b158d7eed2dd06b95ca24d1566525c48f06",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MOUNT_VALID_MASK": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MOUNT_VALID_MASK: u32 = 0x3Fu32;",
+      "sha256": "4a729efb3362a81c60fbf325968552aab700ddc056f79dff84e5b1cb175e3d59",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::SANDBOX_MOUNT_WORK": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SANDBOX_MOUNT_WORK: u32 = 0x08u32;",
+      "sha256": "c844032c0bc767ae433d830fc526fbb5752cc9ee77b9b7d70597fb7723c9e4da",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
     "lib::ouroboros_binding_core::OUROBOROS_DAG_MIN_NODES": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -10922,6 +11186,276 @@
       "signature": "pub fn verify_option_b_triple_kernel_quorum( nanoda_stack_bytes: u64, nanoda_decls: u64, con_ron_passed: bool, con_ron_decls: u64, paranoid_passed: bool, axiom_count: usize, ) -> Result<(), u32>",
       "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
     },
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::address_space_bytes_cap": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_sandbox_witness_address_space(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "877a95864bef390ff806157184fc22cd31b57bd21511beafca003b9e62247690",
+      "signature": "pub const fn address_space_bytes_cap(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::cpu_seconds_cap": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_sandbox_witness_cpu_seconds(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "4c032e352ae162d2d60ea70744c9ef079379b193ee3b71f13ea32f004e2e447f",
+      "signature": "pub const fn cpu_seconds_cap(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::custody_blake3": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_sandbox_witness_custody_blake3(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0c1c7f03147c893251f6e3f09e99631137f07a2aef5cc4e34e43a162079b110b",
+      "signature": "pub const fn custody_blake3(&self) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::max_export_bytes": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_sandbox_witness_max_export_bytes(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "592f6f7f3246c6961d3046d627e63a15de3463858e9505678f80627314a4278d",
+      "signature": "pub const fn max_export_bytes(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::nproc_cap": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_sandbox_witness_nproc(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "399806b504cb95c616b4312ccdb671cced1e5e64526a3dd0d7f211de028beffc",
+      "signature": "pub const fn nproc_cap(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::out_tmpfs_bytes_cap": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_sandbox_witness_out_tmpfs(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d1bf8e76354019cfd1e7f78f755c8e755e187839e29d759b203b5a6c6be702a0",
+      "signature": "pub const fn out_tmpfs_bytes_cap(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::ro_mount_mask": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_sandbox_witness_ro_mount_mask(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "43fa0d12278d32c87ac7f2dd6bd5d8308dada200272c5f542bc105a7e3b59813",
+      "signature": "pub const fn ro_mount_mask(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::rw_mount_mask": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_sandbox_witness_rw_mount_mask(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6e24f2f4cc837ec95cceaccdffa2ecec56e05c0928025656f4c3eaf96b4a58ae",
+      "signature": "pub const fn rw_mount_mask(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::wall_timeout_ms": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_sandbox_witness_wall_timeout_ms(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b47b249b09a60dbaa07025504b86c81ae9fe4e48ae4aef2178118dc4b69d87f7",
+      "signature": "pub const fn wall_timeout_ms(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::work_tmpfs_bytes_cap": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_sandbox_witness_work_tmpfs(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "afa9b54b71e172fb9bd889f5e7fdd99489bc4d9a048e1c69c2eef80481b9eeab",
+      "signature": "pub const fn work_tmpfs_bytes_cap(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::lemma_sandbox_mount_bit_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "(ro_mount_mask & rw_mount_mask) == 0u32, (rw_mount_mask & SANDBOX_MOUNT_NIX_STORE) == 0u32, (rw_mount_mask & SANDBOX_MOUNT_BASE) == 0u32, (rw_mount_mask & SANDBOX_MOUNT_IN) == 0u32, (ro_mount_mask & SANDBOX_MOUNT_TMP) == 0u32, (ro_mount_mask & !SANDBOX_MOUNT_VALID_MASK) == 0u32, (rw_mount_mask & !SANDBOX_MOUNT_VALID_MASK) == 0u32,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_sandbox_mounts_disjoint(ro_mount_mask, rw_mount_mask, has_staged_base),"
+      ],
+      "sha256": "f7f1f6d9d066dde884fd4989f903e08a4087ed3be868fbf1c0c7b81218c5780c",
+      "signature": "pub proof fn lemma_sandbox_mount_bit_invariants( ro_mount_mask: u32, rw_mount_mask: u32, has_staged_base: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::lemma_sandbox_network_or_seccomp_bypass_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_sandbox_isolation_strict( network_disabled, userns_disabled, caps_dropped_all, env_cleared, forbidden_env_count, seccomp_active, seccomp_bpf_len, ), !spec_sandbox_policy_witness_valid( network_disabled, userns_disabled, caps_dropped_all, env_cleared, forbidden_env_count, seccomp_active, seccomp_bpf_len, ro_mount_mask, rw_mount_mask, has_staged_base, cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, custody_blake3, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!network_disabled || !userns_disabled || !caps_dropped_all || !env_cleared || forbidden_env_count != 0usize || !seccomp_active || seccomp_bpf_len == 0usize || seccomp_bpf_len > SANDBOX_MAX_SECCOMP_BPF_BYTES,"
+      ],
+      "sha256": "35b8707246d21ad7bfadd1052a8d1587d1522d17f6ad1d1d408f59ecdca53774",
+      "signature": "pub proof fn lemma_sandbox_network_or_seccomp_bypass_rejected( network_disabled: bool, userns_disabled: bool, caps_dropped_all: bool, env_cleared: bool, forbidden_env_count: usize, seccomp_active: bool, seccomp_bpf_len: usize, ro_mount_mask: u32, rw_mount_mask: u32, has_staged_base: bool, cpu_seconds_cap: u64, address_space_bytes_cap: u64, nproc_cap: u64, work_tmpfs_bytes_cap: u64, out_tmpfs_bytes_cap: u64, wall_timeout_ms: u64, max_export_bytes: usize, custody_blake3: [u8; 32], )",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::lemma_sandbox_rw_overlap_or_protected_write_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_sandbox_mounts_disjoint(ro_mount_mask, rw_mount_mask, has_staged_base), !spec_sandbox_policy_witness_valid( network_disabled, userns_disabled, caps_dropped_all, env_cleared, forbidden_env_count, seccomp_active, seccomp_bpf_len, ro_mount_mask, rw_mount_mask, has_staged_base, cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, custody_blake3, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "(ro_mount_mask & rw_mount_mask) != 0u32 || (rw_mount_mask & SANDBOX_MOUNT_PROTECTED_RO_MASK) != 0u32 || (ro_mount_mask & SANDBOX_MOUNT_NIX_STORE) == 0u32 || (rw_mount_mask & SANDBOX_MOUNT_TMP) == 0u32 || ((ro_mount_mask | rw_mount_mask) & !SANDBOX_MOUNT_VALID_MASK) != 0u32 || (has_staged_base && (ro_mount_mask & SANDBOX_MOUNT_BASE) == 0u32),"
+      ],
+      "sha256": "39a2110b145ade7cea7722f3d3354b97d489caebfe33650ae102ad809d929033",
+      "signature": "pub proof fn lemma_sandbox_rw_overlap_or_protected_write_rejected( network_disabled: bool, userns_disabled: bool, caps_dropped_all: bool, env_cleared: bool, forbidden_env_count: usize, seccomp_active: bool, seccomp_bpf_len: usize, ro_mount_mask: u32, rw_mount_mask: u32, has_staged_base: bool, cpu_seconds_cap: u64, address_space_bytes_cap: u64, nproc_cap: u64, work_tmpfs_bytes_cap: u64, out_tmpfs_bytes_cap: u64, wall_timeout_ms: u64, max_export_bytes: usize, custody_blake3: [u8; 32], )",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::lemma_sandbox_unbounded_or_zero_limits_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_sandbox_limits_bounded( cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, ), !spec_sandbox_policy_witness_valid( network_disabled, userns_disabled, caps_dropped_all, env_cleared, forbidden_env_count, seccomp_active, seccomp_bpf_len, ro_mount_mask, rw_mount_mask, has_staged_base, cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, custody_blake3, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "cpu_seconds_cap == 0u64 || cpu_seconds_cap > SANDBOX_MAX_CPU_SECONDS || address_space_bytes_cap == 0u64 || address_space_bytes_cap > SANDBOX_MAX_ADDRESS_SPACE_BYTES || nproc_cap == 0u64 || nproc_cap > SANDBOX_MAX_NPROC || work_tmpfs_bytes_cap == 0u64 || work_tmpfs_bytes_cap > SANDBOX_MAX_WORK_TMPFS_BYTES || out_tmpfs_bytes_cap == 0u64 || out_tmpfs_bytes_cap > SANDBOX_MAX_OUT_TMPFS_BYTES || wall_timeout_ms == 0u64 || wall_timeout_ms > SANDBOX_MAX_WALL_TIMEOUT_MS || max_export_bytes == 0usize || max_export_bytes > SANDBOX_MAX_EXPORT_BYTES,"
+      ],
+      "sha256": "22e5628296edd9c83f31caa9ce0784785ebe5c6e18d8e84e3e2cbdce50e42fd1",
+      "signature": "pub proof fn lemma_sandbox_unbounded_or_zero_limits_rejected( network_disabled: bool, userns_disabled: bool, caps_dropped_all: bool, env_cleared: bool, forbidden_env_count: usize, seccomp_active: bool, seccomp_bpf_len: usize, ro_mount_mask: u32, rw_mount_mask: u32, has_staged_base: bool, cpu_seconds_cap: u64, address_space_bytes_cap: u64, nproc_cap: u64, work_tmpfs_bytes_cap: u64, out_tmpfs_bytes_cap: u64, wall_timeout_ms: u64, max_export_bytes: usize, custody_blake3: [u8; 32], )",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::lemma_sandbox_zero_custody_digest_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_sandbox_digest32_nonzero(custody_blake3@), !spec_sandbox_policy_witness_valid( network_disabled, userns_disabled, caps_dropped_all, env_cleared, forbidden_env_count, seccomp_active, seccomp_bpf_len, ro_mount_mask, rw_mount_mask, has_staged_base, cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, custody_blake3, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_sandbox_digest32_all_zero(custody_blake3@),"
+      ],
+      "sha256": "1c0b62ec4d4c1f26f3f91d09391baf2146e67b21d3b701946905bcaaa76e247f",
+      "signature": "pub proof fn lemma_sandbox_zero_custody_digest_rejected( network_disabled: bool, userns_disabled: bool, caps_dropped_all: bool, env_cleared: bool, forbidden_env_count: usize, seccomp_active: bool, seccomp_bpf_len: usize, ro_mount_mask: u32, rw_mount_mask: u32, has_staged_base: bool, cpu_seconds_cap: u64, address_space_bytes_cap: u64, nproc_cap: u64, work_tmpfs_bytes_cap: u64, out_tmpfs_bytes_cap: u64, wall_timeout_ms: u64, max_export_bytes: usize, custody_blake3: [u8; 32], )",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::verify_sandbox_custody_digest_nonzero": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_sandbox_digest32_nonzero(d@), match res { Ok(()) => spec_sandbox_digest32_nonzero(d@), Err(code) => { code == ERR_SANDBOX_ZERO_CUSTODY_DIGEST && !spec_sandbox_digest32_nonzero(d@) && spec_sandbox_digest32_all_zero(d@) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "2fd1455e18549ef5bf74568510b4faaf369048f6c34a919e254c44d8f98d7c94",
+      "signature": "pub fn verify_sandbox_custody_digest_nonzero(d: &[u8; 32]) -> Result<(), u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::verify_sandbox_isolation_flags": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_sandbox_isolation_strict( network_disabled, userns_disabled, caps_dropped_all, env_cleared, forbidden_env_count, seccomp_active, seccomp_bpf_len, ), match res { Ok(()) => { network_disabled && userns_disabled && caps_dropped_all && env_cleared && forbidden_env_count == 0usize && seccomp_active && seccomp_bpf_len > 0usize && seccomp_bpf_len <= SANDBOX_MAX_SECCOMP_BPF_BYTES }, Err(code) => { !spec_sandbox_isolation_strict( network_disabled, userns_disabled, caps_dropped_all, env_cleared, forbidden_env_count, seccomp_active, seccomp_bpf_len, ) && ( code == ERR_SANDBOX_NETWORK_ENABLED || code == ERR_SANDBOX_USERNS_ENABLED || code == ERR_SANDBOX_CAPS_NOT_DROPPED || code == ERR_SANDBOX_ENV_NOT_CLEAN || code == ERR_SANDBOX_SECCOMP_INACTIVE ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "2012419ded088e75fd5c9c58b75b597299063a1afaaaf531815b9a18a14085d9",
+      "signature": "pub fn verify_sandbox_isolation_flags( network_disabled: bool, userns_disabled: bool, caps_dropped_all: bool, env_cleared: bool, forbidden_env_count: usize, seccomp_active: bool, seccomp_bpf_len: usize, ) -> Result<(), u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::verify_sandbox_mount_disjointness": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_sandbox_mounts_disjoint( ro_mount_mask, rw_mount_mask, has_staged_base, ), match res { Ok(()) => { (ro_mount_mask & rw_mount_mask) == 0u32 && (rw_mount_mask & SANDBOX_MOUNT_NIX_STORE) == 0u32 && (rw_mount_mask & SANDBOX_MOUNT_BASE) == 0u32 && (rw_mount_mask & SANDBOX_MOUNT_IN) == 0u32 && (ro_mount_mask & SANDBOX_MOUNT_TMP) == 0u32 }, Err(code) => { !spec_sandbox_mounts_disjoint( ro_mount_mask, rw_mount_mask, has_staged_base, ) && ( code == ERR_SANDBOX_UNKNOWN_MOUNT_BIT || code == ERR_SANDBOX_MOUNT_RO_RW_OVERLAP || code == ERR_SANDBOX_PROTECTED_MOUNT_WRITABLE || code == ERR_SANDBOX_MANDATORY_MOUNT_MISSING ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d398bd8d762eac607d348ab26cef73bed92bbda285eba2f13b5394d547c89899",
+      "signature": "pub fn verify_sandbox_mount_disjointness( ro_mount_mask: u32, rw_mount_mask: u32, has_staged_base: bool, ) -> Result<(), u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::verify_sandbox_policy_witness": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_sandbox_policy_witness_valid( network_disabled, userns_disabled, caps_dropped_all, env_cleared, forbidden_env_count, seccomp_active, seccomp_bpf_len, ro_mount_mask, rw_mount_mask, has_staged_base, cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, custody_blake3, ), match res { Ok(w) => { spec_sandbox_policy_witness_valid( network_disabled, userns_disabled, caps_dropped_all, env_cleared, forbidden_env_count, seccomp_active, seccomp_bpf_len, ro_mount_mask, rw_mount_mask, has_staged_base, cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, custody_blake3, ) && spec_sandbox_witness_cpu_seconds(w) == cpu_seconds_cap && spec_sandbox_witness_address_space(w) == address_space_bytes_cap && spec_sandbox_witness_nproc(w) == nproc_cap && spec_sandbox_witness_work_tmpfs(w) == work_tmpfs_bytes_cap && spec_sandbox_witness_out_tmpfs(w) == out_tmpfs_bytes_cap && spec_sandbox_witness_wall_timeout_ms(w) == wall_timeout_ms && spec_sandbox_witness_max_export_bytes(w) == max_export_bytes && spec_sandbox_witness_ro_mount_mask(w) == ro_mount_mask && spec_sandbox_witness_rw_mount_mask(w) == rw_mount_mask && (spec_sandbox_witness_ro_mount_mask(w) & spec_sandbox_witness_rw_mount_mask(w)) == 0u32 && spec_sandbox_witness_custody_blake3(w) == custody_blake3 && spec_sandbox_digest32_nonzero(spec_sandbox_witness_custody_blake3(w)@) }, Err(code) => { !spec_sandbox_policy_witness_valid( network_disabled, userns_disabled, caps_dropped_all, env_cleared, forbidden_env_count, seccomp_active, seccomp_bpf_len, ro_mount_mask, rw_mount_mask, has_staged_base, cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, custody_blake3, ) && code >= ERR_SANDBOX_NETWORK_ENABLED && code <= ERR_SANDBOX_ZERO_CUSTODY_DIGEST }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d7d863682428e11f79643b2b0edd3ad8cd00ef6a1671d58ccef3fa6746e4efb2",
+      "signature": "pub fn verify_sandbox_policy_witness( network_disabled: bool, userns_disabled: bool, caps_dropped_all: bool, env_cleared: bool, forbidden_env_count: usize, seccomp_active: bool, seccomp_bpf_len: usize, ro_mount_mask: u32, rw_mount_mask: u32, has_staged_base: bool, cpu_seconds_cap: u64, address_space_bytes_cap: u64, nproc_cap: u64, work_tmpfs_bytes_cap: u64, out_tmpfs_bytes_cap: u64, wall_timeout_ms: u64, max_export_bytes: usize, custody_blake3: [u8; 32], ) -> Result<VerifiedSandboxPolicyWitness, u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::verify_sandbox_resource_limits": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_sandbox_limits_bounded( cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, ), match res { Ok(()) => spec_sandbox_limits_bounded( cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, ), Err(code) => { !spec_sandbox_limits_bounded( cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, ) && ( code == ERR_SANDBOX_BAD_CPU_CAP || code == ERR_SANDBOX_BAD_AS_CAP || code == ERR_SANDBOX_BAD_NPROC_CAP || code == ERR_SANDBOX_BAD_TMPFS_CAP || code == ERR_SANDBOX_BAD_WALL_TIMEOUT || code == ERR_SANDBOX_BAD_EXPORT_CAP ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "4eef9b398a515a392887d963e7e6dcceb43b6e5c38fe47576ee7ed79e9fab4e5",
+      "signature": "pub fn verify_sandbox_resource_limits( cpu_seconds_cap: u64, address_space_bytes_cap: u64, nproc_cap: u64, work_tmpfs_bytes_cap: u64, out_tmpfs_bytes_cap: u64, wall_timeout_ms: u64, max_export_bytes: usize, ) -> Result<(), u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
     "lib::ouroboros_binding_core::GenesisCodeBoundWitness::code_len": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_genesis_witness_code_len(*self)))]"
@@ -19024,6 +19558,102 @@
       "definition": "pub open spec fn spec_triple_kernel_quorum( nanoda_stack: u64, nanoda_decls: u64, con_ron_passed: bool, con_ron_decls: u64, paranoid_passed: bool, axiom_count: usize, ) -> bool { nanoda_stack == OPTB_RECEIPT_NANODA_STACK_BYTES && nanoda_decls > 0u64 && con_ron_passed && con_ron_decls > 0u64 && paranoid_passed && axiom_count <= OPTB_RECEIPT_MAX_AXIOMS }",
       "sha256": "53dacbfeeae32bb0b5f8ef11fd06f3f4f17b0af5f30517490da89f022fbfc85b",
       "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_digest32_all_zero": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_sandbox_digest32_all_zero(d: Seq<u8>) -> bool { d.len() == SANDBOX_DIGEST_BYTES as int && (forall|k: int| 0 <= k < SANDBOX_DIGEST_BYTES as int ==> #[trigger] d[k] == 0u8) }",
+      "sha256": "e5fe08d248a523e54b2b58b5c29b19eeb6d69dadac0eab8f5020425fe05a76f0",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_digest32_nonzero": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_sandbox_digest32_nonzero(d: Seq<u8>) -> bool { d.len() == SANDBOX_DIGEST_BYTES as int && exists|k: int| 0 <= k < SANDBOX_DIGEST_BYTES as int && #[trigger] d[k] != 0u8 }",
+      "sha256": "65cf94988d4ade1fc558f30841a3e5ce9caf1246960d766dd9f50d288b673081",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_isolation_strict": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_sandbox_isolation_strict( network_disabled: bool, userns_disabled: bool, caps_dropped_all: bool, env_cleared: bool, forbidden_env_count: usize, seccomp_active: bool, seccomp_bpf_len: usize, ) -> bool { network_disabled && userns_disabled && caps_dropped_all && env_cleared && forbidden_env_count == 0usize && seccomp_active && seccomp_bpf_len > 0usize && seccomp_bpf_len <= SANDBOX_MAX_SECCOMP_BPF_BYTES }",
+      "sha256": "ad52f09d5757ea4d3e54c8c55e8943b4253dc3bc1df03bcb2f8e2e76085f6395",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_limits_bounded": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_sandbox_limits_bounded( cpu_seconds_cap: u64, address_space_bytes_cap: u64, nproc_cap: u64, work_tmpfs_bytes_cap: u64, out_tmpfs_bytes_cap: u64, wall_timeout_ms: u64, max_export_bytes: usize, ) -> bool { cpu_seconds_cap > 0u64 && cpu_seconds_cap <= SANDBOX_MAX_CPU_SECONDS && address_space_bytes_cap > 0u64 && address_space_bytes_cap <= SANDBOX_MAX_ADDRESS_SPACE_BYTES && nproc_cap > 0u64 && nproc_cap <= SANDBOX_MAX_NPROC && work_tmpfs_bytes_cap > 0u64 && work_tmpfs_bytes_cap <= SANDBOX_MAX_WORK_TMPFS_BYTES && out_tmpfs_bytes_cap > 0u64 && out_tmpfs_bytes_cap <= SANDBOX_MAX_OUT_TMPFS_BYTES && wall_timeout_ms > 0u64 && wall_timeout_ms <= SANDBOX_MAX_WALL_TIMEOUT_MS && max_export_bytes > 0usize && max_export_bytes <= SANDBOX_MAX_EXPORT_BYTES }",
+      "sha256": "8b1cdf90e8c0099e0a8408c0de8db918c8f54db26e8e902a4ae5decc6cffdeeb",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_mounts_disjoint": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_sandbox_mounts_disjoint( ro_mount_mask: u32, rw_mount_mask: u32, has_staged_base: bool, ) -> bool { ((ro_mount_mask | rw_mount_mask) & !SANDBOX_MOUNT_VALID_MASK) == 0u32 && (ro_mount_mask & rw_mount_mask) == 0u32 && (rw_mount_mask & SANDBOX_MOUNT_PROTECTED_RO_MASK) == 0u32 && (ro_mount_mask & SANDBOX_MOUNT_NIX_STORE) != 0u32 && (rw_mount_mask & SANDBOX_MOUNT_TMP) != 0u32 && (!has_staged_base || (ro_mount_mask & SANDBOX_MOUNT_BASE) != 0u32) }",
+      "sha256": "39d12e7114e08c9ce20b2dc736f549b9057f4db018dc753b5bb7128b9d8ffb51",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_policy_witness_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_sandbox_policy_witness_valid( network_disabled: bool, userns_disabled: bool, caps_dropped_all: bool, env_cleared: bool, forbidden_env_count: usize, seccomp_active: bool, seccomp_bpf_len: usize, ro_mount_mask: u32, rw_mount_mask: u32, has_staged_base: bool, cpu_seconds_cap: u64, address_space_bytes_cap: u64, nproc_cap: u64, work_tmpfs_bytes_cap: u64, out_tmpfs_bytes_cap: u64, wall_timeout_ms: u64, max_export_bytes: usize, custody_blake3: [u8; 32], ) -> bool { spec_sandbox_isolation_strict( network_disabled, userns_disabled, caps_dropped_all, env_cleared, forbidden_env_count, seccomp_active, seccomp_bpf_len, ) && spec_sandbox_mounts_disjoint(ro_mount_mask, rw_mount_mask, has_staged_base) && spec_sandbox_limits_bounded( cpu_seconds_cap, address_space_bytes_cap, nproc_cap, work_tmpfs_bytes_cap, out_tmpfs_bytes_cap, wall_timeout_ms, max_export_bytes, ) && spec_sandbox_digest32_nonzero(custody_blake3@) }",
+      "sha256": "7bb68e3827fe1195d364a183ea3e9df6e81b847fe8a7968a3de733d131f23a0c",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_witness_address_space": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_sandbox_witness_address_space(w: VerifiedSandboxPolicyWitness) -> u64 { w.address_space_bytes_cap }",
+      "sha256": "13c8668ad4243538584eb1bfded17f201dadd0ef0605a404b96bced892603735",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_witness_cpu_seconds": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_sandbox_witness_cpu_seconds(w: VerifiedSandboxPolicyWitness) -> u64 { w.cpu_seconds_cap }",
+      "sha256": "cc475efd11d0f4f2eeeba7b22b26910c66f4bb50fdf6dc1e2ef18fa59950d766",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_witness_custody_blake3": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_sandbox_witness_custody_blake3(w: VerifiedSandboxPolicyWitness) -> [u8; 32] { w.custody_blake3 }",
+      "sha256": "d600fe29e0ecdc9b8969dbe53bccb461338a02a309017e8b450194a13884d2dc",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_witness_max_export_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_sandbox_witness_max_export_bytes(w: VerifiedSandboxPolicyWitness) -> usize { w.max_export_bytes }",
+      "sha256": "bd2a92d48584dff8fec6886762e71778a3a54c8260e958e9400493f0bce08020",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_witness_nproc": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_sandbox_witness_nproc(w: VerifiedSandboxPolicyWitness) -> u64 { w.nproc_cap }",
+      "sha256": "3e55e42e20b1578e834c72eb72346c1e79a1f72531bd6746f0ea15b160c4d8cd",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_witness_out_tmpfs": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_sandbox_witness_out_tmpfs(w: VerifiedSandboxPolicyWitness) -> u64 { w.out_tmpfs_bytes_cap }",
+      "sha256": "19ef0ed76aa2752633f4180a2e95fbd62108ff2761f47906e336f0d3b5c3e6d3",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_witness_ro_mount_mask": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_sandbox_witness_ro_mount_mask(w: VerifiedSandboxPolicyWitness) -> u32 { w.ro_mount_mask }",
+      "sha256": "fa4a9290feef77a1bd1c2062e24eadd0bd0965c01210fa900a56517b26d7b326",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_witness_rw_mount_mask": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_sandbox_witness_rw_mount_mask(w: VerifiedSandboxPolicyWitness) -> u32 { w.rw_mount_mask }",
+      "sha256": "1b3f0022db835409925428d88c4a3346343e3838ae7da614ee9a506b0b0818da",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_witness_wall_timeout_ms": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_sandbox_witness_wall_timeout_ms(w: VerifiedSandboxPolicyWitness) -> u64 { w.wall_timeout_ms }",
+      "sha256": "715eed0441538855592aa63f41fd5719b4c1b29f4f5b1c3ea5cc09f4e4437e8c",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
+    },
+    "lib::option_b_sandbox_policy_core::spec_sandbox_witness_work_tmpfs": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_sandbox_witness_work_tmpfs(w: VerifiedSandboxPolicyWitness) -> u64 { w.work_tmpfs_bytes_cap }",
+      "sha256": "e16e68ca5247227b06b4b5abcfa2ab3588eb1331db4c71b85a04ac009b0a6e5e",
+      "source": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs"
     },
     "lib::ouroboros_binding_core::spec_dag_chain_witness_genesis_anchored": {
       "attributes": [],

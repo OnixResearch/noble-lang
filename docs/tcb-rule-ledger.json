@@ -54,6 +54,10 @@
         {
           "path": "crates/noble-pcc/src/release/base_olean_stage.rs",
           "symbol": "BaseOleanClosure"
+        },
+        {
+          "path": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs",
+          "symbol": "verify_base_stage_policy_witness"
         }
       ],
       "positive_tests": [
@@ -81,6 +85,10 @@
         {
           "path": "crates/noble-pcc/src/release/base_olean_stage.rs",
           "symbol": "BaseOleanStageMode"
+        },
+        {
+          "path": "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs",
+          "symbol": "verify_staged_lean_path_order"
         }
       ],
       "positive_tests": [
@@ -688,6 +696,14 @@
         {
           "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",
           "symbol": "elaborate_and_export_in_sandbox"
+        },
+        {
+          "path": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs",
+          "symbol": "verify_sandbox_policy_witness"
+        },
+        {
+          "path": "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs",
+          "symbol": "VerifiedSandboxPolicyWitness"
         },
         {
           "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",

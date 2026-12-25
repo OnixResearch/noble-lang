@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 2905;
+pub const MIN_VERIFIED_COUNT: u64 = 2955;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -463,6 +463,26 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::option_b_base_stage_core::VerifiedBaseStagePolicyWitness::file_mode",
     "lib::option_b_base_stage_core::VerifiedBaseStagePolicyWitness::module_count",
     "lib::option_b_base_stage_core::VerifiedBaseStagePolicyWitness::closure_blake3",
+    "lib::option_b_sandbox_policy_core::verify_sandbox_custody_digest_nonzero",
+    "lib::option_b_sandbox_policy_core::verify_sandbox_isolation_flags",
+    "lib::option_b_sandbox_policy_core::verify_sandbox_mount_disjointness",
+    "lib::option_b_sandbox_policy_core::verify_sandbox_resource_limits",
+    "lib::option_b_sandbox_policy_core::verify_sandbox_policy_witness",
+    "lib::option_b_sandbox_policy_core::lemma_sandbox_mount_bit_invariants",
+    "lib::option_b_sandbox_policy_core::lemma_sandbox_network_or_seccomp_bypass_rejected",
+    "lib::option_b_sandbox_policy_core::lemma_sandbox_rw_overlap_or_protected_write_rejected",
+    "lib::option_b_sandbox_policy_core::lemma_sandbox_unbounded_or_zero_limits_rejected",
+    "lib::option_b_sandbox_policy_core::lemma_sandbox_zero_custody_digest_rejected",
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::cpu_seconds_cap",
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::address_space_bytes_cap",
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::nproc_cap",
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::work_tmpfs_bytes_cap",
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::out_tmpfs_bytes_cap",
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::wall_timeout_ms",
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::max_export_bytes",
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::ro_mount_mask",
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::rw_mount_mask",
+    "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::custody_blake3",
     "lib::text_early_cutoff::Blake3HasherNoStd::default",
     "lib::text_early_cutoff::Blake3HasherNoStd::new",
     "lib::text_early_cutoff::Blake3HasherNoStd::update",
