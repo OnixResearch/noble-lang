@@ -1,0 +1,154 @@
+// Ouroboros Phase 2 Track 4: Pure Noble SSA CLI/Daemon Capability Shell State Machine Kernel
+// (`noble_cap_shell_step`).
+//
+// Parses an untrusted CLI/daemon request frame from `%io[0..%in_len)` and emits a deterministic
+// typed `EffectRequest` header into `%ctx[0..128)` for execution by the ultra-thin `#![no_std]`
+// host capability trampoline (`tools/noble-execd/src/cap_trampoline.rs`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ctx    : u8* (512 B, writable) — typed EffectRequest output header [0..128)
+//   rsi = %io     : u8* (512 B, writable) — incoming CLI/daemon request frame [0..%in_len)
+//   rdx = %op     : i64                   — 1 = STEP_REQUEST; any other value -> -44
+//   rcx = %in_len : i64                   — incoming frame length (4..=512, equals 4 + path_len)
+//   rax = result  : i64                   — 0 on valid typed effect, negative fail-closed code:
+//                                           -1 = bad frame/path length
+//                                           -2 = unknown verb_tag
+//                                           -3 = path traversal / forbidden char
+//                                           -44 = bad %op
+//
+// Incoming `%io[0..%in_len)` frame layout:
+//   [0]           verb_tag : u8 (1=StoreRead -> CapRead(1), 2=StoreStatus -> CapStat(3),
+//                                3=Stage1Dispatch -> CapSealStage1(4), 4=EmitReport -> CapWriteOut(2))
+//   [1..3)        cap_slot : u16 LE
+//   [3]           path_len : u8 (<= 64)
+//   [4..4+len)    key/path : ASCII relative bytes; rejects `..` (0x2e, 0x2e), leading `/` (0x2f),
+//                            NUL (0x00), backslash `\` (0x5c), and non-ASCII (>= 0x80)
+//
+// Outgoing `%ctx[0..128)` typed EffectRequest layout (always cleared fail-closed on entry):
+//   [0..8)        effect_op : u64 LE (1=CapRead, 2=CapWriteOut, 3=CapStat, 4=CapSealStage1,
+//                                     5=ExitOk, 6=DenyForbidden)
+//   [8..16)       cap_slot  : u64 LE (0 on deny)
+//   [16..24)      arg_len   : u64 LE (0 on deny)
+//   [24..88)      key bytes : validated sanitized key bytes (zeroed on deny, zero-padded on allow)
+//   [88..128)     reserved  : zeroed
+@pre writable_const 0 512
+@pre writable_const 1 512
+fn noble_cap_shell_step(buf.u8 %ctx, buf.u8 %io, %op: i64, %in_len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c6 = const 6
+  %c8 = const 8
+  %c13 = const 13
+  %c16 = const 16
+  %c24 = const 24
+  %c64 = const 64
+  %c512 = const 512
+
+  // Fail-closed header reset: DenyForbidden (6), slot=0, arg_len=0, and zero %ctx[24..128).
+  buf.store.u64 %ctx, %c0, %c6
+  buf.store.u64 %ctx, %c8, %c0
+  buf.store.u64 %ctx, %c16, %c0
+  for %z in 0..%c13 {
+    %z_sh = i64.shl %z, %c3
+    %z_off = i64.add %c24, %z_sh
+    buf.store.u64 %ctx, %z_off, %c0
+  }
+
+  let mut %rc = const -44
+
+  %op_ok = i64.eq %op, %c1
+  if %op_ok {
+    %rc = const -1
+    %len_lo = i64.ule %c4, %in_len
+    %len_hi = i64.ule %in_len, %c512
+    %len_ok = i64.and %len_lo, %len_hi
+    if %len_ok {
+      %verb = buf.load.u8 %io, %c0
+      %slot_lo = buf.load.u8 %io, %c1
+      %slot_hi = buf.load.u8 %io, %c2
+      %slot_hi_s = i64.shl %slot_hi, %c8
+      %cap_slot = i64.or %slot_lo, %slot_hi_s
+      %path_len = buf.load.u8 %io, %c3
+
+      %pl_ok = i64.ule %path_len, %c64
+      %need_len = i64.add %c4, %path_len
+      %exact_len = i64.eq %need_len, %in_len
+      %frame_ok = i64.and %pl_ok, %exact_len
+      if %frame_ok {
+        let mut %eff_op = copy %c0
+        %is_v1 = i64.eq %verb, %c1
+        if %is_v1 {
+          %eff_op = copy %c1
+        } else {
+        }
+        %is_v2 = i64.eq %verb, %c2
+        if %is_v2 {
+          %eff_op = copy %c3
+        } else {
+        }
+        %is_v3 = i64.eq %verb, %c3
+        if %is_v3 {
+          %eff_op = copy %c4
+        } else {
+        }
+        %is_v4 = i64.eq %verb, %c4
+        if %is_v4 {
+          %eff_op = copy %c2
+        } else {
+        }
+
+        %verb_ok = i64.ne %eff_op, %c0
+        if %verb_ok {
+          // Validate all path bytes in %io[4..4+path_len):
+          // Reject NUL (0x00), backslash (0x5c), non-ASCII (>= 0x80),
+          // leading `/` (0x2f at i==0), and any `..` (0x2e, 0x2e).
+          let mut %bad = copy %c0
+          let mut %prev_dot = copy %c0
+          for %i in 0..%path_len {
+            %in_off = i64.add %c4, %i
+            %ch = buf.load.u8 %io, %in_off
+            %is_nul = i64.eq %ch, %c0
+            %bad = i64.or %bad, %is_nul
+            %is_bslash = i64.eq %ch, 92
+            %bad = i64.or %bad, %is_bslash
+            %is_non_ascii = i64.and %ch, 128
+            %bad = i64.or %bad, %is_non_ascii
+            %is_first = i64.eq %i, %c0
+            %is_slash = i64.eq %ch, 47
+            %lead_slash = i64.and %is_first, %is_slash
+            %bad = i64.or %bad, %lead_slash
+            %is_dot = i64.eq %ch, 46
+            %is_dd = i64.and %is_dot, %prev_dot
+            %bad = i64.or %bad, %is_dd
+            %prev_dot = copy %is_dot
+          }
+
+          if %bad {
+            %rc = const -3
+          } else {
+            for %j in 0..%path_len {
+              %src_off = i64.add %c4, %j
+              %dst_off = i64.add %c24, %j
+              %b = buf.load.u8 %io, %src_off
+              buf.store.u8 %ctx, %dst_off, %b
+            }
+            buf.store.u64 %ctx, %c0, %eff_op
+            buf.store.u64 %ctx, %c8, %cap_slot
+            buf.store.u64 %ctx, %c16, %path_len
+            %rc = copy %c0
+          }
+        } else {
+          %rc = const -2
+        }
+      } else {
+      }
+    } else {
+    }
+  } else {
+  }
+
+  ret %rc
+}
