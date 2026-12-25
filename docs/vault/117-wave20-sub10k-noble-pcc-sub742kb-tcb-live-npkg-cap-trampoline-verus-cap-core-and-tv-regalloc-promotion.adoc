@@ -1,0 +1,30 @@
+= Wave 20: Sub-10K `noble-pcc`, Sub-742 KB Unverified TCB (`0` Clones), Live Stage-0 `.npkg` v3 Capability Trampoline, Verus `cap_trampoline_core` (`3,347` Verified), & Vein #8 `tv_cfg_regalloc` Promotion
+:scope: noble
+:milestone: wave20-sub10k-pcc-live-cap-trampoline-and-tv-regalloc-promotion
+
+== Summary
+
+Wave 20 crossed the **`noble_pcc_prod_loc < 10,000`** milestone (`10,206 -> 9,748`, `-458` prod LOC) and subtracted **`-33,191` genuine `non_ws_bytes`** (`772,213 -> 739,022`, `-64.5%` vs. `2,083,103` baseline `7cf777f1`) across 17 unverified TCB files with **`0/0/0` Vein clones** and **`0` line-packing violations**, while landing three major Ouroboros / Verus / reflective-store advances:
+
+1. **Live Stage-0 `.npkg` v3 Capability Trampoline (`tools/noble-execd/src/cap_trampoline_npkg.rs`):**
+   * Introduced non-forgeable linear `Stage0AdmittedShellStepKernel<'a, P>` (`+1` Gate 17 `TypeTripwire`, `+2` `compile_fail` proofs `E0451`/`E0599`) executing Lean-4.35-proved, code-bound `.npkg` v3 packages of `kernels/os/noble_cap_shell_step.nssa` (`superopt` `473 B` & `regalloc` `630 B`) live on host x86-64 silicon inside `PROT_NONE`-bracketed W^X RX + hardware `PROT_READ` `%io` under `Stage1DispatchPolicy::StrictNpkgV3Only` (`0` unverified Rust fallback).
+   * Full positive + adversarial live E2E (`tools/noble-execd/tests/cap_trampoline_npkg_v3_live_e2e.rs`, `2/2` PASS): all 4 positive capability ops + bit-identical `%ctx` parity, adversarial confinement (`0` host calls), 1-bit code tamper (`E_NPKG_V3_CODE_BINDING_MISMATCH`, `0` RX pages), `%io` mutation (`E_STAGE1_TCB_IO_MUTATED`), wrong-symbol (`E_CAP_NPKG_SYMBOL_MISMATCH`), and revoked RX (`E_STAGE1_TCB_SEAL_STATE_INVALID`).
+2. **Verus `#![no_std]` `tcb_parsers::cap_trampoline_core` (`3,347` Verified, Wired Live):**
+   * Added `crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs` (`+40` Verus items: `3,229 + 118 = 3,347` verified, `0` errors, `1,159/1,159` obligations, `+3` Gate 17 `TypeTripwire`s -> `69`, `+6 E0451` -> `118`), proving grant-table admission (`VerifiedCapGrantWitness`), typed effect authorization (`VerifiedCapEffectWitness`), and 6-invariant path/key confinement (`VerifiedCapKeyWitness`).
+   * Wired live into `tools/noble-execd/src/cap_trampoline.rs` (zero-POSIX `--no-default-features` clean, `6/6` `noble-execd --doc` PASS).
+3. **Vein #8 Verifier Store-Node Promotion (`tv_cfg_regalloc` -> `tv_cfg_entail_check`):**
+   * Promoted 5 copies of the edge-entailment verification loop in `kernels/verify/tv_cfg_regalloc.nssa` into `kernels/verify/tv_cfg_entail_check.nssa` (`ssa_blake3 = 66f2d61d6bd4a9439a4b70f18bd9177973fd1506cf7630b05ef12b36ac8d34cb`) + `kernels/verify/tv_cfg_regalloc_store.nssa` (`5x call_sw`, **`-2,349` real `non_ws_bytes`**, `22,649 -> 20,300`, `-124` lines).
+   * Added `--profile tv-regalloc` in `crates/noble-tools/src/bin/noble.rs` and `crates/noble-tools/tests/store_tv_regalloc_promotion_e2e.rs` (full `-1..-9` parity + tamper/gain/receipt negative controls).
+4. **Sub-10K `noble-pcc` & Sub-742 KB Unverified TCB (`0` Clones, `0` Line-Packing):**
+   * `noble-verify-core` + `noble-ssa-ast` (8 files): `-23,004` xtask `non_ws_bytes`, `-1,653` prod LOC (`lean_kernel_nostd.rs` `3,777 -> 3,236`, `option_b_dag.rs` `2,746 -> 2,343`, `npkg_core.rs` `933 -> 841`, `binary_delta_export.rs` `965 -> 813`, `parser.rs` `846 -> 752`, `delta_verify.rs` `762 -> 682`, `resource_bound.rs` `731 -> 602`, `witness_envelope.rs` `661 -> 501`).
+   * `noble-pcc` + `noble-witness-check` (9 files): `-10,187` xtask `non_ws_bytes`, `-717` prod LOC (`noble_pcc_prod_loc` `10,206 -> 9,748`, `noble_pcc_non_ws_bytes` `237,935 -> 233,751`, `npkg.rs` `876 -> 787`, `option_b.rs` `533 -> 470`, `npkg_v3.rs` `570 -> 463`).
+
+== Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** `unverified_tcb_non_ws_bytes: 772,213 -> 739,022` (`-33,191` real non-ws bytes; `-64.5%` vs. `7cf777f1` baseline), `unverified_tcb_prod_loc: 35,235 -> 32,865` (`-2,370` prod LOC), `noble_pcc_prod_loc: 10,206 -> 9,748` (breaks `< 10,000`), `noble_pcc_non_ws_bytes: 237,935 -> 233,751`, `tv_cfg_regalloc` non-ws bytes `22,649 -> 20,300` (`-2,349`), `vein_clones: 0/0/0`, `line_packing: 0`.
+* **Invariant shifted left:** Capability trampoline grant admission, typed effect authorization, and 6-invariant path confinement -> Verus `#![no_std]` `cap_trampoline_core` private-field witnesses (`3,347` verified, `0` errors) wired live into `noble-execd::cap_trampoline`, plus non-forgeable linear `Stage0AdmittedShellStepKernel` executing `.npkg` v3 `noble_cap_shell_step.nssa` live on host x86-64 silicon (`compile_fail_proofs_min: 110 -> 118`, `type_tripwires_min: 65 -> 69`).
+* **Ratchet locked:** `docs/ratchet-ledger.json` (`noble_pcc_prod_loc <= 9,800`, `noble_pcc_non_ws_bytes <= 235,500`, `unverified_tcb_prod_loc <= 32,920`, `unverified_tcb_non_ws_bytes <= 742,000`, `compile_fail_proofs_min >= 118`, `type_tripwires_min >= 69`), `xtask/src/hygiene.rs`, `xtask/src/verify_verus.rs` (`MIN_VERIFIED_COUNT = 3220`, `1,159` obligations), `xtask/src/admission_gate.rs`, and `docs/tcb-rule-ledger.json` (`bedrock_loc_firewalls`).
+* **Net TCB diff:** `-2,370` honest un-minified `rustfmt` unverified Rust TCB prod LOC / `-33,191` real `non_ws_bytes` across 17 TCB files (`0/0/0` Vein clones, `0` line-packing violations).
+* **Next highest-leverage target:** Wave 21 — eliminate all remaining standalone `.so` verification/packaging paths (`verify-package-so`, `package_so.rs`, `SubprocessPackageSoVerifier`, `crypto_so.rs`, and `noble-embed` boundary `.so` helpers) so `.npkg` v3 is the sole executable container across Noble.
+
+Upstream Friction: none
