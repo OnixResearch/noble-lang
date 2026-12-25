@@ -1,0 +1,644 @@
+// Official BLAKE3 Full Streaming Tree & XOF Kernel — Store-Composed (`call_sw` -> `noble_blake3_compress`).
+//
+// First reflective store-node promotion in Pure Noble SSA (`.nssa`): replaces the duplicated
+// inline 7-round BLAKE3 compression core with a single content-addressed `call_sw` edge to
+// `noble_blake3_compress` (`kernels/crypto/blake3_compress.nssa`) bound by its exact
+// alpha-normalized `ssa_blake3` digest.
+//
+// Implements the complete BLAKE3 streaming state machine (BLAKE3 Spec §2 & §5.1):
+//   - Chunk chaining with exact `CHUNK_START (1)` and `CHUNK_END (2)` flags
+//   - Binary Merkle CV stack (`54 x 32 B` entries, supporting arbitrary inputs up to 2^64 B)
+//     with exact `PARENT (4)` subtree merging whenever `total_chunks` has trailing zeros
+//   - Exact `ROOT (8)` flag placement at tree finalization
+//   - Arbitrary-length streaming (`OP_UPDATE` in chunks up to 4096 B per call)
+//   - Arbitrary multi-block XOF output extraction (`OP_XOF_BLOCK` for any 64-bit counter)
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn blake3_streaming_tree_store_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64
+//   %ctx : writable 2304 B (streaming BLAKE3 hasher state + disjoint callee scratch)
+//     [0..32)       key[0..7]            (8 x u32 LE = BLAKE3 IV)
+//     [32..64)      chunk_cv[0..7]       (8 x u32 LE running chunk CV)
+//     [64..72)      chunk_counter        (u64 LE)
+//     [72..136)     block_buf[0..64)     (current block buffer, zero-padded past block_len)
+//     [136..140)    block_len            (u32 LE, 0..=64)
+//     [140..144)    blocks_compressed    (u32 LE, 0..=15)
+//     [144..148)    cv_stack_len         (u32 LE, 0..=54)
+//     [148..152)    base_flags           (u32 LE, 0 for standard hash)
+//     [152..156)    finalized            (u32 LE, 0 = streaming, 1 = root ready)
+//     [160..192)    root_cv[0..7]        (8 x u32 LE saved root output CV)
+//     [192..256)    root_block[0..15]    (16 x u32 LE saved root output block)
+//     [256..260)    root_block_len       (u32 LE)
+//     [260..264)    root_flags           (u32 LE, includes ROOT = 8)
+//     [288..2016)   cv_stack[0..54]      (54 x 32 B binary Merkle CV stack)
+//     [2048..2176)  comp_ctx             (128 B disjoint callee `%ctx` for `noble_blake3_compress`)
+//     [2176..2304)  comp_io              (128 B disjoint callee `%io` for `noble_blake3_compress`)
+//   %io  : writable 4096 B
+//     Op 1 (INIT):      initializes %ctx; returns 0
+//     Op 2 (UPDATE):    ingests %len bytes (0 <= %len <= 4096) from %io[0..%len); returns %len
+//     Op 3 (FINALIZE):  collapses Merkle CV stack to ROOT, writes XOF block 0 to %io[0..64); returns 64
+//     Op 4 (XOF_BLOCK): writes 64-byte XOF block at counter %len to %io[0..64); returns 64
+//   Invalid state or %len returns -22; unknown %op returns -44.
+@pre writable_const 0 2304
+@pre writable_const 1 4096
+fn blake3_streaming_tree_store_exec(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c15 = const 15
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c44 = const 44
+  %c48 = const 48
+  %c54 = const 54
+  %c56 = const 56
+  %c64 = const 64
+  %c72 = const 72
+  %c136 = const 136
+  %c140 = const 140
+  %c144 = const 144
+  %c148 = const 148
+  %c152 = const 152
+  %c160 = const 160
+  %c168 = const 168
+  %c176 = const 176
+  %c184 = const 184
+  %c192 = const 192
+  %c256 = const 256
+  %c260 = const 260
+  %c288 = const 288
+  %c2048 = const 2048
+  %c2176 = const 2176
+  %c2240 = const 2240
+  %c4096 = const 4096
+  %m63 = const 63
+  %m2047 = const 2047
+  %m4095 = const 4095
+
+  // Official BLAKE3 IV[0..7] packed as 4 x u64 LE pairs
+  %iv01 = const 0xbb67ae856a09e667
+  %iv23 = const 0xa54ff53a3c6ef372
+  %iv45 = const 0x9b05688c510e527f
+  %iv67 = const 0x5be0cd191f83d9ab
+
+  // Disjoint sub-buffer pointers within `%ctx` (zero overlap or aliasing)
+  %p_blk = i64.add %ctx, %c72
+  %p_root_blk = i64.add %ctx, %c192
+  %p_stack = i64.add %ctx, %c288
+  %comp_ctx = i64.add %ctx, %c2048
+  %comp_io = i64.add %ctx, %c2176
+  %comp_out = i64.add %ctx, %c2240
+
+  let mut %rc = -44
+  let mut %run_loop = 0
+  let mut %mode = 0
+  let mut %max_iters = 0
+
+  let mut %pos = 0
+  let mut %cur_ctr = 0
+  let mut %cur_blen = 0
+  let mut %cur_bc = 0
+  let mut %cur_slen = 0
+  let mut %base_flags = 0
+  let mut %total_chunks = 0
+  let mut %err = 0
+  let mut %done = 0
+
+  let mut %pend0 = 0
+  let mut %pend1 = 0
+  let mut %pend2 = 0
+  let mut %pend3 = 0
+
+  let mut %out_cv0 = 0
+  let mut %out_cv1 = 0
+  let mut %out_cv2 = 0
+  let mut %out_cv3 = 0
+  let mut %out_m0 = 0
+  let mut %out_m1 = 0
+  let mut %out_m2 = 0
+  let mut %out_m3 = 0
+  let mut %out_m4 = 0
+  let mut %out_m5 = 0
+  let mut %out_m6 = 0
+  let mut %out_m7 = 0
+  let mut %out_ctr = 0
+  let mut %out_blen = 0
+  let mut %out_flags = 0
+
+  %is_op1 = i64.eq %op, %c1
+  %is_op2 = i64.eq %op, %c2
+  %is_op3 = i64.eq %op, %c3
+  %is_op4 = i64.eq %op, %c4
+
+  // Op 1: INIT
+  if %is_op1 {
+    buf.store.u64 %ctx, %c0, %iv01
+    buf.store.u64 %ctx, %c8, %iv23
+    buf.store.u64 %ctx, %c16, %iv45
+    buf.store.u64 %ctx, %c24, %iv67
+
+    buf.store.u64 %ctx, %c32, %iv01
+    buf.store.u64 %ctx, %c40, %iv23
+    buf.store.u64 %ctx, %c48, %iv45
+    buf.store.u64 %ctx, %c56, %iv67
+
+    buf.store.u64 %ctx, %c64, %c0
+    buf.store.u64 %p_blk, %c0, %c0
+    buf.store.u64 %p_blk, %c8, %c0
+    buf.store.u64 %p_blk, %c16, %c0
+    buf.store.u64 %p_blk, %c24, %c0
+    buf.store.u64 %p_blk, %c32, %c0
+    buf.store.u64 %p_blk, %c40, %c0
+    buf.store.u64 %p_blk, %c48, %c0
+    buf.store.u64 %p_blk, %c56, %c0
+
+    buf.store.u32 %ctx, %c136, %c0
+    buf.store.u32 %ctx, %c140, %c0
+    buf.store.u32 %ctx, %c144, %c0
+    buf.store.u32 %ctx, %c148, %c0
+    buf.store.u32 %ctx, %c152, %c0
+    %rc = copy %c0
+  } else {
+  }
+
+  // Op 2: UPDATE (%len bytes in %io[0..%len))
+  if %is_op2 {
+    %fin2 = buf.load.u32 %ctx, %c152
+    %cur_ctr = buf.load.u64 %ctx, %c64
+    %cur_blen = buf.load.u32 %ctx, %c136
+    %cur_bc = buf.load.u32 %ctx, %c140
+    %cur_slen = buf.load.u32 %ctx, %c144
+    %base_flags = buf.load.u32 %ctx, %c148
+
+    %b_arg = i64.ugt %len, %c4096
+    %b_fin = i64.ne %fin2, %c0
+    %b_bl = i64.ugt %cur_blen, %c64
+    %b_bc = i64.ugt %cur_bc, %c15
+    %b_sl = i64.ugt %cur_slen, %c54
+    %b2_a = i64.or %b_arg, %b_fin
+    %b2_b = i64.or %b_bl, %b_bc
+    %b2_c = i64.or %b2_a, %b2_b
+    %b2_any = i64.or %b2_c, %b_sl
+    if %b2_any {
+      %rc = const -22
+    } else {
+      %mode = copy %c1
+      %max_iters = copy %c256
+      %run_loop = copy %c1
+      %rc = copy %len
+    }
+  } else {
+  }
+
+  // Op 3: FINALIZE (collapse Merkle CV stack to ROOT + output XOF block 0)
+  if %is_op3 {
+    %fin3 = buf.load.u32 %ctx, %c152
+    %cur_ctr = buf.load.u64 %ctx, %c64
+    %cur_blen = buf.load.u32 %ctx, %c136
+    %cur_bc = buf.load.u32 %ctx, %c140
+    %cur_slen = buf.load.u32 %ctx, %c144
+    %base_flags = buf.load.u32 %ctx, %c148
+
+    %b3_fin = i64.ne %fin3, %c0
+    %b3_bl = i64.ugt %cur_blen, %c64
+    %b3_bc = i64.ugt %cur_bc, %c15
+    %b3_sl = i64.ugt %cur_slen, %c54
+    %b3_a = i64.or %b3_fin, %b3_bl
+    %b3_b = i64.or %b3_bc, %b3_sl
+    %b3_any = i64.or %b3_a, %b3_b
+    if %b3_any {
+      %rc = const -22
+    } else {
+      %out_cv0 = buf.load.u64 %ctx, %c32
+      %out_cv1 = buf.load.u64 %ctx, %c40
+      %out_cv2 = buf.load.u64 %ctx, %c48
+      %out_cv3 = buf.load.u64 %ctx, %c56
+
+      %out_m0 = buf.load.u64 %p_blk, %c0
+      %out_m1 = buf.load.u64 %p_blk, %c8
+      %out_m2 = buf.load.u64 %p_blk, %c16
+      %out_m3 = buf.load.u64 %p_blk, %c24
+      %out_m4 = buf.load.u64 %p_blk, %c32
+      %out_m5 = buf.load.u64 %p_blk, %c40
+      %out_m6 = buf.load.u64 %p_blk, %c48
+      %out_m7 = buf.load.u64 %p_blk, %c56
+
+      %out_ctr = copy %cur_ctr
+      %out_blen = copy %cur_blen
+      %is_bc0 = i64.eq %cur_bc, %c0
+      %f3_start = i64.mul %is_bc0, %c1
+      %f3_a = i64.or %base_flags, %f3_start
+      %out_flags = i64.or %f3_a, %c2
+
+      %mode = copy %c3
+      %max_iters = copy %c64
+      %run_loop = copy %c1
+    }
+  } else {
+  }
+
+  // Op 4: XOF_BLOCK (extract 64-byte output block at counter %len)
+  if %is_op4 {
+    %fin4 = buf.load.u32 %ctx, %c152
+    %not_fin4 = i64.ne %fin4, %c1
+    if %not_fin4 {
+      %rc = const -22
+    } else {
+      %mode = copy %c4
+      %max_iters = copy %c1
+      %run_loop = copy %c1
+    }
+  } else {
+  }
+
+  // Unified BLAKE3 state-machine delegating compression to store node `noble_blake3_compress`
+  if %run_loop {
+    for %step in 0..%max_iters {
+      break_if %done
+
+      let mut %do_compress = 0
+      let mut %post_action = 0
+
+      // Mode 1: UPDATE byte ingestion & full-block flush
+      %is_m1 = i64.eq %mode, %c1
+      if %is_m1 {
+        %pos_done = i64.uge %pos, %len
+        if %pos_done {
+          %done = copy %c1
+        } else {
+          %blk_not_full = i64.ult %cur_blen, %c64
+          if %blk_not_full {
+            for %cp in 0..%c64 {
+              %cp_p = i64.uge %pos, %len
+              %cp_b = i64.uge %cur_blen, %c64
+              %cp_stop = i64.or %cp_p, %cp_b
+              break_if %cp_stop
+
+              %pos_m = i64.and %pos, %m4095
+              %byte_in = buf.load.u8 %io, %pos_m
+              %bl_m = i64.and %cur_blen, %m63
+              buf.store.u8 %p_blk, %bl_m, %byte_in
+              %pos = i64.add %pos, %c1
+              %cur_blen = i64.add %cur_blen, %c1
+            }
+            %pos_after = i64.uge %pos, %len
+            if %pos_after {
+              %done = copy %c1
+            } else {
+            }
+          } else {
+            // Full 64-byte block buffered AND more input bytes remain -> stage into comp_ctx/comp_io
+            %w1_0 = buf.load.u64 %ctx, %c32
+            %w1_1 = buf.load.u64 %ctx, %c40
+            %w1_2 = buf.load.u64 %ctx, %c48
+            %w1_3 = buf.load.u64 %ctx, %c56
+            buf.store.u64 %comp_ctx, %c0, %w1_0
+            buf.store.u64 %comp_ctx, %c8, %w1_1
+            buf.store.u64 %comp_ctx, %c16, %w1_2
+            buf.store.u64 %comp_ctx, %c24, %w1_3
+
+            %m1_0 = buf.load.u64 %p_blk, %c0
+            %m1_1 = buf.load.u64 %p_blk, %c8
+            %m1_2 = buf.load.u64 %p_blk, %c16
+            %m1_3 = buf.load.u64 %p_blk, %c24
+            %m1_4 = buf.load.u64 %p_blk, %c32
+            %m1_5 = buf.load.u64 %p_blk, %c40
+            %m1_6 = buf.load.u64 %p_blk, %c48
+            %m1_7 = buf.load.u64 %p_blk, %c56
+            buf.store.u64 %comp_io, %c0, %m1_0
+            buf.store.u64 %comp_io, %c8, %m1_1
+            buf.store.u64 %comp_io, %c16, %m1_2
+            buf.store.u64 %comp_io, %c24, %m1_3
+            buf.store.u64 %comp_io, %c32, %m1_4
+            buf.store.u64 %comp_io, %c40, %m1_5
+            buf.store.u64 %comp_io, %c48, %m1_6
+            buf.store.u64 %comp_io, %c56, %m1_7
+
+            buf.store.u64 %comp_ctx, %c32, %cur_ctr
+            buf.store.u32 %comp_ctx, %c40, %c64
+            %is_first_blk = i64.eq %cur_bc, %c0
+            %is_last_blk = i64.eq %cur_bc, %c15
+            %fs1 = i64.mul %is_first_blk, %c1
+            %fe1 = i64.mul %is_last_blk, %c2
+            %ft1 = i64.or %base_flags, %fs1
+            %fl1 = i64.or %ft1, %fe1
+            buf.store.u32 %comp_ctx, %c44, %fl1
+            %do_compress = copy %c1
+            %post_action = copy %c1
+          }
+        }
+      } else {
+      }
+
+      // Mode 2: UPDATE binary Merkle CV stack parent merge loop
+      %is_m2 = i64.eq %mode, %c2
+      if %is_m2 {
+        %tc_lsb = i64.and %total_chunks, %c1
+        %tc_even = i64.eq %tc_lsb, %c0
+        %has_st2 = i64.ugt %cur_slen, %c0
+        %do_merge2 = i64.and %tc_even, %has_st2
+        if %do_merge2 {
+          %cur_slen = i64.sub %cur_slen, %c1
+          %total_chunks = i64.shr %total_chunks, %c1
+
+          %st2_base = i64.shl %cur_slen, %c5
+          %st2_0 = i64.and %st2_base, %m2047
+          %st2_1_raw = i64.add %st2_base, %c8
+          %st2_1 = i64.and %st2_1_raw, %m2047
+          %st2_2_raw = i64.add %st2_base, %c16
+          %st2_2 = i64.and %st2_2_raw, %m2047
+          %st2_3_raw = i64.add %st2_base, %c24
+          %st2_3 = i64.and %st2_3_raw, %m2047
+
+          %sm2_0 = buf.load.u64 %p_stack, %st2_0
+          %sm2_1 = buf.load.u64 %p_stack, %st2_1
+          %sm2_2 = buf.load.u64 %p_stack, %st2_2
+          %sm2_3 = buf.load.u64 %p_stack, %st2_3
+          buf.store.u64 %comp_io, %c0, %sm2_0
+          buf.store.u64 %comp_io, %c8, %sm2_1
+          buf.store.u64 %comp_io, %c16, %sm2_2
+          buf.store.u64 %comp_io, %c24, %sm2_3
+          buf.store.u64 %comp_io, %c32, %pend0
+          buf.store.u64 %comp_io, %c40, %pend1
+          buf.store.u64 %comp_io, %c48, %pend2
+          buf.store.u64 %comp_io, %c56, %pend3
+
+          %k2_0 = buf.load.u64 %ctx, %c0
+          %k2_1 = buf.load.u64 %ctx, %c8
+          %k2_2 = buf.load.u64 %ctx, %c16
+          %k2_3 = buf.load.u64 %ctx, %c24
+          buf.store.u64 %comp_ctx, %c0, %k2_0
+          buf.store.u64 %comp_ctx, %c8, %k2_1
+          buf.store.u64 %comp_ctx, %c16, %k2_2
+          buf.store.u64 %comp_ctx, %c24, %k2_3
+          buf.store.u64 %comp_ctx, %c32, %c0
+          buf.store.u32 %comp_ctx, %c40, %c64
+          %fl2 = i64.or %base_flags, %c4
+          buf.store.u32 %comp_ctx, %c44, %fl2
+          %do_compress = copy %c1
+          %post_action = copy %c2
+        } else {
+          // Push pending CV onto cv_stack and start next chunk
+          %st_full = i64.uge %cur_slen, %c54
+          if %st_full {
+            %err = copy %c1
+            %rc = const -22
+            %done = copy %c1
+          } else {
+            %ps_base = i64.shl %cur_slen, %c5
+            %ps_0 = i64.and %ps_base, %m2047
+            %ps_1_raw = i64.add %ps_base, %c8
+            %ps_1 = i64.and %ps_1_raw, %m2047
+            %ps_2_raw = i64.add %ps_base, %c16
+            %ps_2 = i64.and %ps_2_raw, %m2047
+            %ps_3_raw = i64.add %ps_base, %c24
+            %ps_3 = i64.and %ps_3_raw, %m2047
+
+            buf.store.u64 %p_stack, %ps_0, %pend0
+            buf.store.u64 %p_stack, %ps_1, %pend1
+            buf.store.u64 %p_stack, %ps_2, %pend2
+            buf.store.u64 %p_stack, %ps_3, %pend3
+            %cur_slen = i64.add %cur_slen, %c1
+
+            // Reset chunk state for chunk_counter + 1
+            %rk0 = buf.load.u64 %ctx, %c0
+            %rk1 = buf.load.u64 %ctx, %c8
+            %rk2 = buf.load.u64 %ctx, %c16
+            %rk3 = buf.load.u64 %ctx, %c24
+            buf.store.u64 %ctx, %c32, %rk0
+            buf.store.u64 %ctx, %c40, %rk1
+            buf.store.u64 %ctx, %c48, %rk2
+            buf.store.u64 %ctx, %c56, %rk3
+
+            %cur_ctr = i64.add %cur_ctr, %c1
+            %cur_bc = copy %c0
+            %cur_blen = copy %c0
+            %mode = copy %c1
+          }
+        }
+      } else {
+      }
+
+      // Mode 3: FINALIZE Merkle stack collapse + ROOT XOF block 0
+      %is_m3 = i64.eq %mode, %c3
+      if %is_m3 {
+        buf.store.u64 %comp_ctx, %c0, %out_cv0
+        buf.store.u64 %comp_ctx, %c8, %out_cv1
+        buf.store.u64 %comp_ctx, %c16, %out_cv2
+        buf.store.u64 %comp_ctx, %c24, %out_cv3
+        buf.store.u64 %comp_io, %c0, %out_m0
+        buf.store.u64 %comp_io, %c8, %out_m1
+        buf.store.u64 %comp_io, %c16, %out_m2
+        buf.store.u64 %comp_io, %c24, %out_m3
+        buf.store.u64 %comp_io, %c32, %out_m4
+        buf.store.u64 %comp_io, %c40, %out_m5
+        buf.store.u64 %comp_io, %c48, %out_m6
+        buf.store.u64 %comp_io, %c56, %out_m7
+        buf.store.u32 %comp_ctx, %c40, %out_blen
+
+        %has_st3 = i64.ugt %cur_slen, %c0
+        if %has_st3 {
+          buf.store.u64 %comp_ctx, %c32, %out_ctr
+          buf.store.u32 %comp_ctx, %c44, %out_flags
+          %do_compress = copy %c1
+          %post_action = copy %c3
+        } else {
+          // Stack empty: commit ROOT output node to %ctx and emit XOF block 0
+          %root_f = i64.or %out_flags, %c8
+          buf.store.u64 %ctx, %c160, %out_cv0
+          buf.store.u64 %ctx, %c168, %out_cv1
+          buf.store.u64 %ctx, %c176, %out_cv2
+          buf.store.u64 %ctx, %c184, %out_cv3
+
+          buf.store.u64 %p_root_blk, %c0, %out_m0
+          buf.store.u64 %p_root_blk, %c8, %out_m1
+          buf.store.u64 %p_root_blk, %c16, %out_m2
+          buf.store.u64 %p_root_blk, %c24, %out_m3
+          buf.store.u64 %p_root_blk, %c32, %out_m4
+          buf.store.u64 %p_root_blk, %c40, %out_m5
+          buf.store.u64 %p_root_blk, %c48, %out_m6
+          buf.store.u64 %p_root_blk, %c56, %out_m7
+
+          buf.store.u32 %ctx, %c256, %out_blen
+          buf.store.u32 %ctx, %c260, %root_f
+          buf.store.u32 %ctx, %c152, %c1
+
+          buf.store.u64 %comp_ctx, %c32, %c0
+          buf.store.u32 %comp_ctx, %c44, %root_f
+          %do_compress = copy %c1
+          %post_action = copy %c4
+        }
+      } else {
+      }
+
+      // Mode 4: XOF_BLOCK output extraction at counter %len
+      %is_m4 = i64.eq %mode, %c4
+      if %is_m4 {
+        %r4_0 = buf.load.u64 %ctx, %c160
+        %r4_1 = buf.load.u64 %ctx, %c168
+        %r4_2 = buf.load.u64 %ctx, %c176
+        %r4_3 = buf.load.u64 %ctx, %c184
+        buf.store.u64 %comp_ctx, %c0, %r4_0
+        buf.store.u64 %comp_ctx, %c8, %r4_1
+        buf.store.u64 %comp_ctx, %c16, %r4_2
+        buf.store.u64 %comp_ctx, %c24, %r4_3
+
+        %rm4_0 = buf.load.u64 %p_root_blk, %c0
+        %rm4_1 = buf.load.u64 %p_root_blk, %c8
+        %rm4_2 = buf.load.u64 %p_root_blk, %c16
+        %rm4_3 = buf.load.u64 %p_root_blk, %c24
+        %rm4_4 = buf.load.u64 %p_root_blk, %c32
+        %rm4_5 = buf.load.u64 %p_root_blk, %c40
+        %rm4_6 = buf.load.u64 %p_root_blk, %c48
+        %rm4_7 = buf.load.u64 %p_root_blk, %c56
+        buf.store.u64 %comp_io, %c0, %rm4_0
+        buf.store.u64 %comp_io, %c8, %rm4_1
+        buf.store.u64 %comp_io, %c16, %rm4_2
+        buf.store.u64 %comp_io, %c24, %rm4_3
+        buf.store.u64 %comp_io, %c32, %rm4_4
+        buf.store.u64 %comp_io, %c40, %rm4_5
+        buf.store.u64 %comp_io, %c48, %rm4_6
+        buf.store.u64 %comp_io, %c56, %rm4_7
+
+        buf.store.u64 %comp_ctx, %c32, %len
+        %r4_blen = buf.load.u32 %ctx, %c256
+        %r4_flags = buf.load.u32 %ctx, %c260
+        buf.store.u32 %comp_ctx, %c40, %r4_blen
+        buf.store.u32 %comp_ctx, %c44, %r4_flags
+        %do_compress = copy %c1
+        %post_action = copy %c4
+      } else {
+      }
+
+      // Single content-addressed `call_sw` to store node `noble_blake3_compress`
+      if %do_compress {
+        %is_pa4 = i64.eq %post_action, %c4
+        %comp_op = i64.sub %c2, %is_pa4
+        %comp_rc = call_sw @noble_blake3_compress#aff195191750a5b2f1b5ff39289a24b01f630c40eb6c40bed047b161074cdb28(%comp_ctx, %comp_io, %comp_op, %c0)
+
+        %o0 = buf.load.u64 %comp_out, %c0
+        %o1 = buf.load.u64 %comp_out, %c8
+        %o2 = buf.load.u64 %comp_out, %c16
+        %o3 = buf.load.u64 %comp_out, %c24
+
+        // Post-action 1: UPDATE chunk block completed
+        %is_pa1 = i64.eq %post_action, %c1
+        if %is_pa1 {
+          buf.store.u64 %p_blk, %c0, %c0
+          buf.store.u64 %p_blk, %c8, %c0
+          buf.store.u64 %p_blk, %c16, %c0
+          buf.store.u64 %p_blk, %c24, %c0
+          buf.store.u64 %p_blk, %c32, %c0
+          buf.store.u64 %p_blk, %c40, %c0
+          buf.store.u64 %p_blk, %c48, %c0
+          buf.store.u64 %p_blk, %c56, %c0
+          %cur_blen = copy %c0
+
+          %chunk_cont = i64.ult %cur_bc, %c15
+          if %chunk_cont {
+            buf.store.u64 %ctx, %c32, %o0
+            buf.store.u64 %ctx, %c40, %o1
+            buf.store.u64 %ctx, %c48, %o2
+            buf.store.u64 %ctx, %c56, %o3
+            %cur_bc = i64.add %cur_bc, %c1
+          } else {
+            %pend0 = copy %o0
+            %pend1 = copy %o1
+            %pend2 = copy %o2
+            %pend3 = copy %o3
+            %total_chunks = i64.add %cur_ctr, %c1
+            %mode = copy %c2
+          }
+        } else {
+        }
+
+        // Post-action 2: UPDATE parent merge step completed
+        %is_pa2 = i64.eq %post_action, %c2
+        if %is_pa2 {
+          %pend0 = copy %o0
+          %pend1 = copy %o1
+          %pend2 = copy %o2
+          %pend3 = copy %o3
+        } else {
+        }
+
+        // Post-action 3: FINALIZE parent merge step completed
+        %is_pa3 = i64.eq %post_action, %c3
+        if %is_pa3 {
+          %cur_slen = i64.sub %cur_slen, %c1
+          %st3_base = i64.shl %cur_slen, %c5
+          %st3_0 = i64.and %st3_base, %m2047
+          %st3_1_raw = i64.add %st3_base, %c8
+          %st3_1 = i64.and %st3_1_raw, %m2047
+          %st3_2_raw = i64.add %st3_base, %c16
+          %st3_2 = i64.and %st3_2_raw, %m2047
+          %st3_3_raw = i64.add %st3_base, %c24
+          %st3_3 = i64.and %st3_3_raw, %m2047
+
+          %out_m0 = buf.load.u64 %p_stack, %st3_0
+          %out_m1 = buf.load.u64 %p_stack, %st3_1
+          %out_m2 = buf.load.u64 %p_stack, %st3_2
+          %out_m3 = buf.load.u64 %p_stack, %st3_3
+          %out_m4 = copy %o0
+          %out_m5 = copy %o1
+          %out_m6 = copy %o2
+          %out_m7 = copy %o3
+
+          %out_cv0 = buf.load.u64 %ctx, %c0
+          %out_cv1 = buf.load.u64 %ctx, %c8
+          %out_cv2 = buf.load.u64 %ctx, %c16
+          %out_cv3 = buf.load.u64 %ctx, %c24
+          %out_ctr = copy %c0
+          %out_blen = copy %c64
+          %out_flags = i64.or %base_flags, %c4
+        } else {
+        }
+
+        // Post-action 4: Write full 64-byte XOF block out[0..15] to %io[0..64)
+        if %is_pa4 {
+          %o4 = buf.load.u64 %comp_out, %c32
+          %o5 = buf.load.u64 %comp_out, %c40
+          %o6 = buf.load.u64 %comp_out, %c48
+          %o7 = buf.load.u64 %comp_out, %c56
+
+          buf.store.u64 %io, %c0, %o0
+          buf.store.u64 %io, %c8, %o1
+          buf.store.u64 %io, %c16, %o2
+          buf.store.u64 %io, %c24, %o3
+          buf.store.u64 %io, %c32, %o4
+          buf.store.u64 %io, %c40, %o5
+          buf.store.u64 %io, %c48, %o6
+          buf.store.u64 %io, %c56, %o7
+          %rc = copy %c64
+          %done = copy %c1
+        } else {
+        }
+      } else {
+      }
+    }
+
+    // Persist updated streaming counters back to %ctx
+    %no_err = i64.eq %err, %c0
+    %save_upd = i64.and %is_op2, %no_err
+    if %save_upd {
+      buf.store.u64 %ctx, %c64, %cur_ctr
+      buf.store.u32 %ctx, %c136, %cur_blen
+      buf.store.u32 %ctx, %c140, %cur_bc
+      buf.store.u32 %ctx, %c144, %cur_slen
+    } else {
+    }
+    %save_fin = i64.and %is_op3, %no_err
+    if %save_fin {
+      buf.store.u32 %ctx, %c144, %cur_slen
+    } else {
+    }
+  } else {
+  }
+
+  ret %rc
+}

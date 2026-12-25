@@ -253,6 +253,9 @@ fn print_usage() {
            store reflect --kernels-dir <DIR> --store-dir <DIR> [--max-candidates <N>] [--json]\n\
                Discover disjoint repeated .nssa store-promotion candidates (via vein or built-in AST fallback),\n\
                write BLAKE3-signed ReflectiveWhyProvenance records, and emit ReflectiveDiscoveryReport.\n\
+           store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--json]\n\
+               Verify a subtractive call_sw store-node promotion (exact callee ssa_blake3 binding, positive\n\
+               non-ws byte reduction, and 100% differential parity) and persist receipt + `$ why` provenance.\n\
          \n\
          Unified workflow & sibling-binary dispatchers (strict Command::new forwarding, never sh -c):\n\
            build [args...]          -> unified 4-layer cached build (or noble-lower passthrough)\n\
@@ -517,6 +520,10 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
             }
             Some("reflect") => {
                 cmd_store_reflect(&rest[1..])?;
+                Ok(0)
+            }
+            Some("promote") => {
+                cmd_store_promote(&rest[1..])?;
                 Ok(0)
             }
             _ => cmd_dispatch(
@@ -11630,6 +11637,1068 @@ fn emit_spec_why_output(
                 record.counterexample_if_removed
             );
             println!("  provenance_blake3        : {}", record.provenance_blake3);
+        }
+    }
+    Ok(())
+}
+
+struct PromoteCalleeResolver<'a> {
+    callee: &'a noble_ssa_ast::StoreWorldSsaProgram,
+}
+
+impl noble_ssa_ast::CalleeLookup for PromoteCalleeResolver<'_> {
+    fn resolve_builtin(
+        &self,
+        hash_selector: &str,
+        _arity: usize,
+        _callee_idx: usize,
+    ) -> Result<noble_ssa_ast::ResolvedBuiltinCallee, noble_ssa_ast::AstError> {
+        Err(noble_ssa_ast::AstError::new(
+            "E_PROMOTE_UNSUPPORTED_BUILTIN",
+            format!("unexpected builtin call `#{hash_selector}` during store promote"),
+        ))
+    }
+
+    fn resolve_sw(
+        &self,
+        hash_selector: &str,
+        arity: usize,
+        callee_idx: usize,
+    ) -> Result<noble_ssa_ast::ResolvedSwTarget, noble_ssa_ast::AstError> {
+        let sel = hash_selector.trim();
+        if sel != self.callee.ssa_blake3() {
+            return Err(noble_ssa_ast::AstError::new(
+                "E_PROMOTE_CALLEE_HASH_MISMATCH",
+                format!(
+                    "promoted call_sw target `#{sel}` does not match callee `{}` ssa_blake3 `{}`",
+                    self.callee.fn_name(),
+                    self.callee.ssa_blake3()
+                ),
+            ));
+        }
+        if arity != self.callee.arity() {
+            return Err(noble_ssa_ast::AstError::new(
+                "E_SW_CALLEE_ARITY_MISMATCH",
+                format!(
+                    "promoted call_sw to `{}` passes {arity} args, callee expects {}",
+                    self.callee.fn_name(),
+                    self.callee.arity()
+                ),
+            ));
+        }
+        Ok(noble_ssa_ast::ResolvedSwTarget::V2Import(
+            noble_ssa_ast::ResolvedSwImport {
+                callee_idx,
+                diagnostic_label: self.callee.fn_name().to_string(),
+                import_id_hex: self.callee.ssa_blake3_hex().clone(),
+                depth: self.callee.depth(),
+                arity: self.callee.arity(),
+                static_stack_bytes: self.callee.static_stack_bound_bytes(),
+                entry_pre: self.callee.entry_pre().clone(),
+            },
+        ))
+    }
+}
+
+struct PromoteMemRegion {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl PromoteMemRegion {
+    fn new(base: u64, len: usize) -> Self {
+        Self {
+            base,
+            bytes: vec![0u8; len],
+        }
+    }
+
+    fn contains_range(&self, addr: u64, len: u64) -> bool {
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        let reg_len = u64::try_from(self.bytes.len()).unwrap_or(u64::MAX);
+        let Some(reg_end) = self.base.checked_add(reg_len) else {
+            return false;
+        };
+        addr >= self.base && end <= reg_end
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromoteLoopFlow {
+    Continue,
+    Break,
+}
+
+fn promote_mem_read(
+    regions: &[PromoteMemRegion],
+    addr: u64,
+    len: usize,
+) -> Result<[u8; 8], CliError> {
+    let len_u64 = u64::try_from(len)
+        .map_err(|_| CliError::fail("E_PROMOTE_EVAL_OOB", "load width overflow"))?;
+    let end = addr
+        .checked_add(len_u64)
+        .ok_or_else(|| CliError::fail("E_PROMOTE_EVAL_OOB", "load address overflow"))?;
+    for reg in regions {
+        let reg_len = u64::try_from(reg.bytes.len()).unwrap_or(u64::MAX);
+        if let Some(reg_end) = reg.base.checked_add(reg_len) {
+            if addr >= reg.base && end <= reg_end {
+                let off = usize::try_from(addr - reg.base)
+                    .map_err(|_| CliError::fail("E_PROMOTE_EVAL_OOB", "offset overflow"))?;
+                let slice = reg
+                    .bytes
+                    .get(off..off + len)
+                    .ok_or_else(|| CliError::fail("E_PROMOTE_EVAL_OOB", "read slice OOB"))?;
+                let mut out = [0u8; 8];
+                out[..len].copy_from_slice(slice);
+                return Ok(out);
+            }
+        }
+    }
+    Err(CliError::fail(
+        "E_PROMOTE_EVAL_OOB",
+        format!("out-of-bounds {len}-byte load at 0x{addr:x}"),
+    ))
+}
+
+fn promote_mem_write(
+    regions: &mut [PromoteMemRegion],
+    addr: u64,
+    data: &[u8],
+) -> Result<(), CliError> {
+    let len = data.len();
+    let len_u64 = u64::try_from(len)
+        .map_err(|_| CliError::fail("E_PROMOTE_EVAL_OOB", "store width overflow"))?;
+    let end = addr
+        .checked_add(len_u64)
+        .ok_or_else(|| CliError::fail("E_PROMOTE_EVAL_OOB", "store address overflow"))?;
+    for reg in regions {
+        let reg_len = u64::try_from(reg.bytes.len()).unwrap_or(u64::MAX);
+        if let Some(reg_end) = reg.base.checked_add(reg_len) {
+            if addr >= reg.base && end <= reg_end {
+                let off = usize::try_from(addr - reg.base)
+                    .map_err(|_| CliError::fail("E_PROMOTE_EVAL_OOB", "offset overflow"))?;
+                let dst = reg
+                    .bytes
+                    .get_mut(off..off + len)
+                    .ok_or_else(|| CliError::fail("E_PROMOTE_EVAL_OOB", "write slice OOB"))?;
+                dst.copy_from_slice(data);
+                return Ok(());
+            }
+        }
+    }
+    Err(CliError::fail(
+        "E_PROMOTE_EVAL_OOB",
+        format!("out-of-bounds {len}-byte store at 0x{addr:x}"),
+    ))
+}
+
+fn promote_eval_binop(op: noble_ssa_ast::ScalarBinOp, a: u64, b: u64) -> u64 {
+    use noble_ssa_ast::ScalarBinOp;
+    match op {
+        ScalarBinOp::Add => a.wrapping_add(b),
+        ScalarBinOp::Sub => a.wrapping_sub(b),
+        ScalarBinOp::Mul => a.wrapping_mul(b),
+        ScalarBinOp::Band => a & b,
+        ScalarBinOp::Bor => a | b,
+        ScalarBinOp::Bxor => a ^ b,
+        ScalarBinOp::Shl => a.wrapping_shl(u32::from((b & 63).to_le_bytes()[0])),
+        ScalarBinOp::Shr => a.wrapping_shr(u32::from((b & 63).to_le_bytes()[0])),
+        ScalarBinOp::Eq => u64::from(a == b),
+        ScalarBinOp::Ne => u64::from(a != b),
+        ScalarBinOp::Ult => u64::from(a < b),
+        ScalarBinOp::Ule => u64::from(a <= b),
+        ScalarBinOp::Slt => u64::from((a as i64) < (b as i64)),
+        ScalarBinOp::Sle => u64::from((a as i64) <= (b as i64)),
+    }
+}
+
+fn promote_eval_stmt(
+    stmt: &noble_ssa_ast::StoreWorldStmt,
+    slots: &mut [u64],
+    regions: &mut [PromoteMemRegion],
+    callees: &BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram>,
+    depth: usize,
+) -> Result<PromoteLoopFlow, CliError> {
+    use noble_ssa_ast::StoreWorldStmt;
+    const MAX_PROMOTE_CALL_DEPTH: usize = 64;
+    const MAX_PROMOTE_LOOP_ITERS: u64 = 1_000_000;
+
+    let read_slot = |slots: &[u64], idx: usize| -> Result<u64, CliError> {
+        slots
+            .get(idx)
+            .copied()
+            .ok_or_else(|| CliError::fail("E_PROMOTE_EVAL_SLOT", format!("slot {idx} OOB")))
+    };
+    let write_slot = |slots: &mut [u64], idx: usize, val: u64| -> Result<(), CliError> {
+        let cell = slots
+            .get_mut(idx)
+            .ok_or_else(|| CliError::fail("E_PROMOTE_EVAL_SLOT", format!("slot {idx} OOB")))?;
+        *cell = val;
+        Ok(())
+    };
+
+    match stmt {
+        StoreWorldStmt::Nop => Ok(PromoteLoopFlow::Continue),
+        StoreWorldStmt::SetConst { dst, imm } => {
+            write_slot(slots, *dst, *imm)?;
+            Ok(PromoteLoopFlow::Continue)
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            let v = read_slot(slots, *src)?;
+            write_slot(slots, *dst, v)?;
+            Ok(PromoteLoopFlow::Continue)
+        }
+        StoreWorldStmt::BinOp { op, dst, lhs, rhs } => {
+            let a = read_slot(slots, *lhs)?;
+            let b = read_slot(slots, *rhs)?;
+            write_slot(slots, *dst, promote_eval_binop(*op, a, b))?;
+            Ok(PromoteLoopFlow::Continue)
+        }
+        StoreWorldStmt::Load {
+            rc: _,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            let addr = read_slot(slots, *base)?.wrapping_add(read_slot(slots, *idx)?);
+            let raw = promote_mem_read(regions, addr, width.byte_len())?;
+            write_slot(slots, *dst, u64::from_le_bytes(raw))?;
+            Ok(PromoteLoopFlow::Continue)
+        }
+        StoreWorldStmt::LoadBE {
+            rc: _,
+            width,
+            dst,
+            base,
+            idx,
+        } => {
+            let n = width.byte_len();
+            let addr = read_slot(slots, *base)?.wrapping_add(read_slot(slots, *idx)?);
+            let raw = promote_mem_read(regions, addr, n)?;
+            let mut acc = 0u64;
+            for b in &raw[..n] {
+                acc = (acc << 8) | u64::from(*b);
+            }
+            write_slot(slots, *dst, acc)?;
+            Ok(PromoteLoopFlow::Continue)
+        }
+        StoreWorldStmt::Store {
+            rc: _,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            let n = width.byte_len();
+            let addr = read_slot(slots, *base)?.wrapping_add(read_slot(slots, *idx)?);
+            let le = read_slot(slots, *val)?.to_le_bytes();
+            promote_mem_write(regions, addr, &le[..n])?;
+            Ok(PromoteLoopFlow::Continue)
+        }
+        StoreWorldStmt::StoreBE {
+            rc: _,
+            width,
+            base,
+            idx,
+            val,
+        } => {
+            let n = width.byte_len();
+            let addr = read_slot(slots, *base)?.wrapping_add(read_slot(slots, *idx)?);
+            let be = read_slot(slots, *val)?.to_be_bytes();
+            promote_mem_write(regions, addr, &be[8 - n..8])?;
+            Ok(PromoteLoopFlow::Continue)
+        }
+        StoreWorldStmt::Call {
+            dst: _,
+            callee_idx: _,
+            callee_hash,
+            args: _,
+        } => Err(CliError::fail(
+            "E_PROMOTE_UNSUPPORTED_BUILTIN",
+            format!("differential evaluator does not support builtin call `#{callee_hash}`"),
+        )),
+        StoreWorldStmt::CallSW {
+            dst,
+            callee_idx: _,
+            callee_hash,
+            args,
+        } => {
+            if depth >= MAX_PROMOTE_CALL_DEPTH {
+                return Err(CliError::fail(
+                    "E_PROMOTE_EVAL_DEPTH",
+                    "call_sw recursion depth limit exceeded",
+                ));
+            }
+            let callee = callees.get(callee_hash.as_str()).copied().ok_or_else(|| {
+                CliError::fail(
+                    "E_PROMOTE_CALLEE_HASH_MISMATCH",
+                    format!("call_sw callee `#{callee_hash}` missing from in-memory callee store"),
+                )
+            })?;
+            let mut call_args = [0u64; 4];
+            for (idx, slot_idx) in args.iter().take(4).enumerate() {
+                call_args[idx] = read_slot(slots, *slot_idx)?;
+            }
+            // Enforce callee writable_const bounds & strict pairwise disjointness (zero aliasing).
+            let mut spans: Vec<(u64, u64)> =
+                Vec::with_capacity(callee.entry_pre().writable_const.len());
+            for &(arg_idx, extent_len) in &callee.entry_pre().writable_const {
+                let ptr = *call_args.get(arg_idx).ok_or_else(|| {
+                    CliError::fail("E_PROMOTE_EVAL_OOB", "callee writable arg out of bounds")
+                })?;
+                if !regions.iter().any(|r| r.contains_range(ptr, extent_len)) {
+                    return Err(CliError::fail(
+                        "E_PROMOTE_EVAL_OOB",
+                        format!(
+                            "callee `{}` writable arg {arg_idx} [0x{ptr:x}..+{extent_len}) escapes caller regions",
+                            callee.fn_name()
+                        ),
+                    ));
+                }
+                let end = ptr.checked_add(extent_len).ok_or_else(|| {
+                    CliError::fail("E_PROMOTE_EVAL_OOB", "callee writable range overflow")
+                })?;
+                for &(prev_start, prev_end) in &spans {
+                    if ptr < prev_end && prev_start < end {
+                        return Err(CliError::fail(
+                            "E_PROMOTE_ALIAS_VIOLATION",
+                            format!(
+                                "callee `{}` writable args overlap: [0x{ptr:x}..0x{end:x}) vs [0x{prev_start:x}..0x{prev_end:x})",
+                                callee.fn_name()
+                            ),
+                        ));
+                    }
+                }
+                spans.push((ptr, end));
+            }
+            let rv = promote_eval_prog(callee, call_args, regions, callees, depth + 1)?;
+            write_slot(slots, *dst, rv)?;
+            Ok(PromoteLoopFlow::Continue)
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            if read_slot(slots, *cond)? != 0 {
+                promote_eval_stmt(then_body, slots, regions, callees, depth)
+            } else {
+                promote_eval_stmt(else_body, slots, regions, callees, depth)
+            }
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            let cnt = read_slot(slots, *count_slot)?;
+            if cnt > MAX_PROMOTE_LOOP_ITERS {
+                return Err(CliError::fail(
+                    "E_PROMOTE_EVAL_LOOP_CAP",
+                    format!("for loop trip count {cnt} exceeds cap {MAX_PROMOTE_LOOP_ITERS}"),
+                ));
+            }
+            write_slot(slots, *iter_slot, 0)?;
+            for i in 0..cnt {
+                match promote_eval_stmt(body, slots, regions, callees, depth)? {
+                    PromoteLoopFlow::Continue => {
+                        write_slot(slots, *iter_slot, i.wrapping_add(1))?;
+                    }
+                    PromoteLoopFlow::Break => break,
+                }
+            }
+            Ok(PromoteLoopFlow::Continue)
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            if read_slot(slots, *cond_slot)? != 0 {
+                Ok(PromoteLoopFlow::Break)
+            } else {
+                Ok(PromoteLoopFlow::Continue)
+            }
+        }
+        StoreWorldStmt::Pair(a, b) => match promote_eval_stmt(a, slots, regions, callees, depth)? {
+            PromoteLoopFlow::Continue => promote_eval_stmt(b, slots, regions, callees, depth),
+            PromoteLoopFlow::Break => Ok(PromoteLoopFlow::Break),
+        },
+    }
+}
+
+fn promote_eval_prog(
+    prog: &noble_ssa_ast::StoreWorldSsaProgram,
+    args: [u64; 4],
+    regions: &mut [PromoteMemRegion],
+    callees: &BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram>,
+    depth: usize,
+) -> Result<u64, CliError> {
+    if prog.num_slots() < prog.arity().max(4) || prog.ret_slot() >= prog.num_slots() {
+        return Err(CliError::fail(
+            "E_PROMOTE_EVAL_LAYOUT",
+            format!("invalid slot layout in `{}`", prog.fn_name()),
+        ));
+    }
+    let mut slots = vec![0u64; prog.num_slots()];
+    let n = prog.arity().min(4);
+    slots[..n].copy_from_slice(&args[..n]);
+    match promote_eval_stmt(prog.body(), &mut slots, regions, callees, depth)? {
+        PromoteLoopFlow::Continue => Ok(slots[prog.ret_slot()]),
+        PromoteLoopFlow::Break => Err(CliError::fail(
+            "E_PROMOTE_EVAL_BREAK",
+            "break_if escaped top-level StoreWorld body",
+        )),
+    }
+}
+
+fn count_nssa_lines_and_non_ws_bytes(src: &str) -> (u64, u64) {
+    let mut lines: u64 = 0;
+    let mut non_ws: u64 = 0;
+    for line in src.lines() {
+        lines = lines.saturating_add(1);
+        let code = match line.find("//") {
+            Some(pos) => &line[..pos],
+            None => line,
+        };
+        let count = code
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .count();
+        non_ws = non_ws.saturating_add(u64::try_from(count).unwrap_or(0));
+    }
+    (lines, non_ws)
+}
+
+fn promoted_source_calls_exact_callee(
+    promoted_src: &str,
+    callee_name: &str,
+    callee_ssa_blake3: &str,
+) -> bool {
+    let needle = format!("call_sw @{callee_name}#{callee_ssa_blake3}(");
+    promoted_src.lines().any(|line| {
+        let code = match line.find("//") {
+            Some(pos) => &line[..pos],
+            None => line,
+        };
+        code.contains(&needle)
+    })
+}
+
+fn blake3_kat_bytes(len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        out.push(u8::try_from(i % 251).unwrap_or(0));
+    }
+    out
+}
+
+fn run_blake3_streaming_differential_suite(
+    original: &noble_ssa_ast::StoreWorldSsaProgram,
+    promoted: &noble_ssa_ast::StoreWorldSsaProgram,
+    callees: &BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram>,
+) -> Result<u64, CliError> {
+    const CTX_BASE: u64 = 0x1000_0000;
+    const IO_BASE: u64 = 0x2000_0000;
+    const OP_INIT: u64 = 1;
+    const OP_UPDATE: u64 = 2;
+    const OP_FINALIZE: u64 = 3;
+    const OP_XOF_BLOCK: u64 = 4;
+
+    let orig_ctx_len = original
+        .entry_pre()
+        .writable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 0)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(2048))
+        .unwrap_or(2048);
+    let prom_ctx_len = promoted
+        .entry_pre()
+        .writable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 0)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(2304))
+        .unwrap_or(2304);
+    let io_len = original
+        .entry_pre()
+        .writable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 1)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(4096))
+        .unwrap_or(4096);
+    let cmp_ctx_len = orig_ctx_len.min(prom_ctx_len);
+    let empty_callees: BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram> = BTreeMap::new();
+
+    let assert_step_parity = |label: &str,
+                              op: u64,
+                              arg: u64,
+                              orig_regions: &mut [PromoteMemRegion],
+                              prom_regions: &mut [PromoteMemRegion]|
+     -> Result<u64, CliError> {
+        let orig_rc =
+            promote_eval_prog(original, [CTX_BASE, IO_BASE, op, arg], orig_regions, &empty_callees, 0)?;
+        let prom_rc =
+            promote_eval_prog(promoted, [CTX_BASE, IO_BASE, op, arg], prom_regions, callees, 0)?;
+        if orig_rc != prom_rc {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!(
+                    "{label} op={op} arg={arg}: return mismatch (original={orig_rc}, promoted={prom_rc})"
+                ),
+            ));
+        }
+        if orig_regions[0].bytes[..cmp_ctx_len] != prom_regions[0].bytes[..cmp_ctx_len] {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label} op={op} arg={arg}: ctx state buffer [0..{cmp_ctx_len}) diverged"),
+            ));
+        }
+        if orig_regions[1].bytes[..io_len] != prom_regions[1].bytes[..io_len] {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label} op={op} arg={arg}: io buffer [0..{io_len}) diverged"),
+            ));
+        }
+        Ok(prom_rc)
+    };
+
+    let mut vectors_checked: u64 = 0;
+
+    // 1. Official BLAKE3 KAT lengths + 256-byte XOF parity vs BOTH original and Rust `blake3`.
+    for len in [0usize, 1, 63, 64, 65, 1024, 1025, 2048, 4096] {
+        let msg = blake3_kat_bytes(len);
+        let mut orig_regions = [
+            PromoteMemRegion::new(CTX_BASE, orig_ctx_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+        let mut prom_regions = [
+            PromoteMemRegion::new(CTX_BASE, prom_ctx_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+
+        let label = format!("blake3_kat_len_{len}");
+        let init_rc =
+            assert_step_parity(&label, OP_INIT, 0, &mut orig_regions, &mut prom_regions)?;
+        if init_rc != 0 {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: OP_INIT expected 0, got {init_rc}"),
+            ));
+        }
+
+        orig_regions[1].bytes[..len].copy_from_slice(&msg);
+        prom_regions[1].bytes[..len].copy_from_slice(&msg);
+        let len_u64 = u64::try_from(len).unwrap_or(0);
+        let upd_rc = assert_step_parity(
+            &label,
+            OP_UPDATE,
+            len_u64,
+            &mut orig_regions,
+            &mut prom_regions,
+        )?;
+        if upd_rc != len_u64 {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: OP_UPDATE expected {len_u64}, got {upd_rc}"),
+            ));
+        }
+
+        let fin_rc =
+            assert_step_parity(&label, OP_FINALIZE, 0, &mut orig_regions, &mut prom_regions)?;
+        if fin_rc != 64 {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: OP_FINALIZE expected 64, got {fin_rc}"),
+            ));
+        }
+
+        let mut got_xof = [0u8; 256];
+        got_xof[..64].copy_from_slice(&prom_regions[1].bytes[..64]);
+        for blk_ctr in 0u64..4 {
+            let xof_rc = assert_step_parity(
+                &label,
+                OP_XOF_BLOCK,
+                blk_ctr,
+                &mut orig_regions,
+                &mut prom_regions,
+            )?;
+            if xof_rc != 64 {
+                return Err(CliError::fail(
+                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                    format!("{label}: OP_XOF_BLOCK({blk_ctr}) expected 64, got {xof_rc}"),
+                ));
+            }
+            let off = usize::try_from(blk_ctr).unwrap_or(0) * 64;
+            got_xof[off..off + 64].copy_from_slice(&prom_regions[1].bytes[..64]);
+        }
+
+        let mut expected_xof = [0u8; 256];
+        let mut ref_hasher = blake3::Hasher::new();
+        ref_hasher.update(&msg);
+        ref_hasher.finalize_xof().fill(&mut expected_xof);
+        if got_xof != expected_xof {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: 256-byte XOF diverged from reference rust blake3::Hasher"),
+            ));
+        }
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    // 2. Irregular split-streaming across 64 B and 1024 B chunk boundaries.
+    {
+        let split_sizes: [usize; 9] = [0, 1, 63, 1, 959, 1, 1023, 1, 1024];
+        let total_len: usize = split_sizes.iter().sum();
+        let msg = blake3_kat_bytes(total_len);
+        let mut orig_regions = [
+            PromoteMemRegion::new(CTX_BASE, orig_ctx_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+        let mut prom_regions = [
+            PromoteMemRegion::new(CTX_BASE, prom_ctx_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+        let _ = assert_step_parity(
+            "blake3_split_stream",
+            OP_INIT,
+            0,
+            &mut orig_regions,
+            &mut prom_regions,
+        )?;
+        let mut off = 0usize;
+        for sz in split_sizes {
+            orig_regions[1].bytes[..sz].copy_from_slice(&msg[off..off + sz]);
+            prom_regions[1].bytes[..sz].copy_from_slice(&msg[off..off + sz]);
+            let sz_u64 = u64::try_from(sz).unwrap_or(0);
+            let _ = assert_step_parity(
+                "blake3_split_stream",
+                OP_UPDATE,
+                sz_u64,
+                &mut orig_regions,
+                &mut prom_regions,
+            )?;
+            off += sz;
+        }
+        let _ = assert_step_parity(
+            "blake3_split_stream",
+            OP_FINALIZE,
+            0,
+            &mut orig_regions,
+            &mut prom_regions,
+        )?;
+        let expected = blake3::hash(&msg);
+        if &prom_regions[1].bytes[..32] != expected.as_bytes() {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                "blake3_split_stream: 32-byte digest diverged from reference rust blake3::hash",
+            ));
+        }
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    // 3. Negative error-path parity (unknown op, XOF before finalize, oversized UPDATE len).
+    {
+        let mut orig_regions = [
+            PromoteMemRegion::new(CTX_BASE, orig_ctx_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+        let mut prom_regions = [
+            PromoteMemRegion::new(CTX_BASE, prom_ctx_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+        let _ = assert_step_parity("blake3_err_init", OP_INIT, 0, &mut orig_regions, &mut prom_regions)?;
+        for (label, op, arg) in [
+            ("blake3_err_unknown_op", 99u64, 0u64),
+            ("blake3_err_xof_unfinalized", OP_XOF_BLOCK, 0u64),
+            ("blake3_err_update_oob", OP_UPDATE, 4097u64),
+        ] {
+            let _ = assert_step_parity(label, op, arg, &mut orig_regions, &mut prom_regions)?;
+            vectors_checked = vectors_checked.saturating_add(1);
+        }
+    }
+
+    Ok(vectors_checked)
+}
+
+fn run_generic_store_differential_suite(
+    original: &noble_ssa_ast::StoreWorldSsaProgram,
+    promoted: &noble_ssa_ast::StoreWorldSsaProgram,
+    callees: &BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram>,
+) -> Result<u64, CliError> {
+    let empty_callees: BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram> = BTreeMap::new();
+    let mut vectors_checked: u64 = 0;
+
+    for vec_idx in 0u64..8 {
+        let mut orig_regions = Vec::new();
+        let mut prom_regions = Vec::new();
+        let mut args = [0u64; 4];
+
+        for arg_idx in 0..original.arity().min(4) {
+            let orig_sz = original
+                .entry_pre()
+                .writable_const
+                .iter()
+                .chain(original.entry_pre().readable_const.iter())
+                .find(|&&(i, _)| i == arg_idx)
+                .map(|&(_, s)| s);
+            let prom_sz = promoted
+                .entry_pre()
+                .writable_const
+                .iter()
+                .chain(promoted.entry_pre().readable_const.iter())
+                .find(|&&(i, _)| i == arg_idx)
+                .map(|&(_, s)| s);
+            if let Some(osz) = orig_sz {
+                let base = 0x1000_0000u64.saturating_add((arg_idx as u64 + 1) * 0x0100_0000);
+                let olen = usize::try_from(osz).unwrap_or(64).min(65_536);
+                let plen = usize::try_from(prom_sz.unwrap_or(osz))
+                    .unwrap_or(olen)
+                    .max(olen)
+                    .min(65_536);
+                let mut oreg = PromoteMemRegion::new(base, olen);
+                let mut preg = PromoteMemRegion::new(base, plen);
+                for (j, byte) in oreg.bytes.iter_mut().enumerate() {
+                    let v = u8::try_from((vec_idx.wrapping_mul(37).wrapping_add(j as u64)) & 0xff)
+                        .unwrap_or(0);
+                    *byte = v;
+                    preg.bytes[j] = v;
+                }
+                orig_regions.push(oreg);
+                prom_regions.push(preg);
+                args[arg_idx] = base;
+            } else {
+                let (lo, hi) = original
+                    .entry_pre()
+                    .arg_bounds
+                    .iter()
+                    .find(|&&(i, _, _)| i == arg_idx)
+                    .map(|&(_, lo, hi)| (lo, hi))
+                    .unwrap_or((0, 64));
+                let span = hi.saturating_sub(lo).saturating_add(1);
+                args[arg_idx] = lo.saturating_add(vec_idx % span.max(1));
+            }
+        }
+
+        let orig_rc = promote_eval_prog(original, args, &mut orig_regions, &empty_callees, 0)?;
+        let prom_rc = promote_eval_prog(promoted, args, &mut prom_regions, callees, 0)?;
+        if orig_rc != prom_rc {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!(
+                    "generic vector {vec_idx}: return mismatch (original={orig_rc}, promoted={prom_rc})"
+                ),
+            ));
+        }
+        for (idx, (oreg, preg)) in orig_regions.iter().zip(prom_regions.iter()).enumerate() {
+            let cmp_len = oreg.bytes.len().min(preg.bytes.len());
+            if oreg.bytes[..cmp_len] != preg.bytes[..cmp_len] {
+                return Err(CliError::fail(
+                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                    format!("generic vector {vec_idx}: buffer region {idx} diverged"),
+                ));
+            }
+        }
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    Ok(vectors_checked)
+}
+
+fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
+    use noble_store_core::reflective_ablation::{
+        compute_candidate_spec_id, compute_promotion_receipt_blake3, compute_why_provenance_blake3,
+        verify_promotion_receipt_integrity, verify_why_provenance_integrity,
+        ReflectivePromotionReceipt, ReflectiveWhyProvenance, ACTION_PROMOTE_STORE_NODE,
+        REFLECTIVE_PROMOTION_RECEIPT_SCHEMA_V1, REFLECTIVE_WHY_PROVENANCE_SCHEMA_V1,
+    };
+
+    let mut original_path: Option<PathBuf> = None;
+    let mut promoted_path: Option<PathBuf> = None;
+    let mut callee_path: Option<PathBuf> = None;
+    let mut store_dir: Option<PathBuf> = None;
+    let mut format = OutputFormat::Text;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--original" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--original requires a .nssa file path"))?;
+                set_unique_path(&mut original_path, "--original", val, "noble store promote")?;
+                i += 2;
+            }
+            "--promoted" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--promoted requires a .nssa file path"))?;
+                set_unique_path(&mut promoted_path, "--promoted", val, "noble store promote")?;
+                i += 2;
+            }
+            "--callee" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--callee requires a .nssa file path"))?;
+                set_unique_path(&mut callee_path, "--callee", val, "noble store promote")?;
+                i += 2;
+            }
+            "--store-dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--store-dir requires a directory path"))?;
+                set_unique_path(&mut store_dir, "--store-dir", val, "noble store promote")?;
+                i += 2;
+            }
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "usage: noble store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--json]"
+                );
+                return Ok(());
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--original=") {
+                    set_unique_path(&mut original_path, "--original", val, "noble store promote")?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--promoted=") {
+                    set_unique_path(&mut promoted_path, "--promoted", val, "noble store promote")?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--callee=") {
+                    set_unique_path(&mut callee_path, "--callee", val, "noble store promote")?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--store-dir=") {
+                    set_unique_path(&mut store_dir, "--store-dir", val, "noble store promote")?;
+                    i += 1;
+                } else {
+                    return Err(CliError::usage(format!(
+                        "unknown argument `{other}` for `noble store promote`"
+                    )));
+                }
+            }
+        }
+    }
+
+    let original_path = original_path.ok_or_else(|| {
+        CliError::usage("`noble store promote` requires `--original <ORIG.nssa>`")
+    })?;
+    let promoted_path = promoted_path.ok_or_else(|| {
+        CliError::usage("`noble store promote` requires `--promoted <PROMOTED.nssa>`")
+    })?;
+    let callee_path = callee_path.ok_or_else(|| {
+        CliError::usage("`noble store promote` requires `--callee <CALLEE.nssa>`")
+    })?;
+    let store_dir = store_dir.ok_or_else(|| {
+        CliError::usage("`noble store promote` requires `--store-dir <DIR>`")
+    })?;
+
+    let original_bytes =
+        read_regular_file_bounded(&original_path, MAX_GUARD_NSSA_BYTES, "original .nssa")?;
+    let promoted_bytes =
+        read_regular_file_bounded(&promoted_path, MAX_GUARD_NSSA_BYTES, "promoted .nssa")?;
+    let callee_bytes =
+        read_regular_file_bounded(&callee_path, MAX_GUARD_NSSA_BYTES, "callee .nssa")?;
+
+    let original_src = String::from_utf8(original_bytes).map_err(|e| {
+        CliError::fail("E_PROMOTE_UTF8", format!("original .nssa is not UTF-8: {e}"))
+    })?;
+    let promoted_src = String::from_utf8(promoted_bytes).map_err(|e| {
+        CliError::fail("E_PROMOTE_UTF8", format!("promoted .nssa is not UTF-8: {e}"))
+    })?;
+    let callee_src = String::from_utf8(callee_bytes).map_err(|e| {
+        CliError::fail("E_PROMOTE_UTF8", format!("callee .nssa is not UTF-8: {e}"))
+    })?;
+
+    // 1. Parse all 3 `.nssa` files via `noble-ssa-ast` (`parse_store_world_ssa`).
+    let callee_prog = noble_ssa_ast::parse_store_world_ssa(&callee_src).map_err(|e| {
+        CliError::fail(
+            "E_PROMOTE_PARSE",
+            format!("failed parsing callee `{}`: {e}", callee_path.display()),
+        )
+    })?;
+    let original_prog = noble_ssa_ast::parse_store_world_ssa(&original_src).map_err(|e| {
+        CliError::fail(
+            "E_PROMOTE_PARSE",
+            format!("failed parsing original `{}`: {e}", original_path.display()),
+        )
+    })?;
+    let resolver = PromoteCalleeResolver {
+        callee: &callee_prog,
+    };
+    let promoted_prog =
+        noble_ssa_ast::parse_store_world_ssa_with_resolver(&promoted_src, &resolver).map_err(
+            |e| {
+                if e.code == "E_PROMOTE_CALLEE_HASH_MISMATCH"
+                    || e.code == "E_SW_CALLEE_UNKNOWN_HASH"
+                {
+                    CliError::fail(
+                        "E_PROMOTE_CALLEE_HASH_MISMATCH",
+                        format!(
+                            "promoted `{}` callee hash mismatch: {}",
+                            promoted_path.display(),
+                            e.message
+                        ),
+                    )
+                } else {
+                    CliError::fail(
+                        "E_PROMOTE_PARSE",
+                        format!("failed parsing promoted `{}`: {e}", promoted_path.display()),
+                    )
+                }
+            },
+        )?;
+
+    // 2. Verify `promoted` explicitly imports `call_sw @<callee_name>#<exact_callee_ssa_blake3>`.
+    let callee_name = callee_prog.fn_name();
+    let callee_ssa_blake3 = callee_prog.ssa_blake3();
+    let has_exact_import = promoted_prog
+        .sw_imports()
+        .iter()
+        .any(|imp| imp.import_id_hex.as_str() == callee_ssa_blake3);
+    if !has_exact_import
+        || !promoted_source_calls_exact_callee(&promoted_src, callee_name, callee_ssa_blake3)
+    {
+        return Err(CliError::fail(
+            "E_PROMOTE_CALLEE_HASH_MISMATCH",
+            format!(
+                "promoted `{}` must import `call_sw @{callee_name}#{callee_ssa_blake3}(...)`",
+                promoted_path.display()
+            ),
+        ));
+    }
+
+    // 3. Verify strictly positive real non-whitespace byte savings.
+    let (original_lines, original_non_ws_bytes) = count_nssa_lines_and_non_ws_bytes(&original_src);
+    let (promoted_lines, promoted_non_ws_bytes) = count_nssa_lines_and_non_ws_bytes(&promoted_src);
+    if promoted_non_ws_bytes >= original_non_ws_bytes {
+        return Err(CliError::fail(
+            "E_PROMOTE_NO_SUBTRACTIVE_GAIN",
+            format!(
+                "promoted non-ws bytes ({promoted_non_ws_bytes}) must be strictly smaller than original ({original_non_ws_bytes})"
+            ),
+        ));
+    }
+    let saved_non_ws_bytes = original_non_ws_bytes.saturating_sub(promoted_non_ws_bytes);
+    let saved_lines = original_lines.saturating_sub(promoted_lines);
+
+    // 4. Evaluate BOTH original and promoted backed by an in-memory callee store containing `callee`.
+    let mut callee_store: BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram> = BTreeMap::new();
+    callee_store.insert(callee_ssa_blake3.to_string(), &callee_prog);
+
+    let differential_vectors_checked = if callee_name == "noble_blake3_compress" {
+        run_blake3_streaming_differential_suite(&original_prog, &promoted_prog, &callee_store)?
+    } else {
+        run_generic_store_differential_suite(&original_prog, &promoted_prog, &callee_store)?
+    };
+
+    // 5. Build, verify, and atomically persist ReflectivePromotionReceipt + ReflectiveWhyProvenance.
+    let spec_id = compute_candidate_spec_id(callee_name, callee_ssa_blake3);
+    let mut receipt = ReflectivePromotionReceipt {
+        schema: REFLECTIVE_PROMOTION_RECEIPT_SCHEMA_V1.to_string(),
+        spec_id: spec_id.clone(),
+        callee_name: callee_name.to_string(),
+        callee_ssa_blake3: callee_ssa_blake3.to_string(),
+        original_caller_path: original_path.display().to_string(),
+        promoted_caller_path: promoted_path.display().to_string(),
+        original_non_ws_bytes,
+        promoted_non_ws_bytes,
+        saved_non_ws_bytes,
+        original_lines,
+        promoted_lines,
+        saved_lines,
+        differential_vectors_checked,
+        differential_parity_passed: true,
+        receipt_blake3: String::new(),
+    };
+    receipt.receipt_blake3 = compute_promotion_receipt_blake3(&receipt);
+    verify_promotion_receipt_integrity(&receipt).map_err(|e| {
+        CliError::fail(
+            e.code,
+            format!("internal promotion receipt self-check failed: {}", e.message),
+        )
+    })?;
+
+    reject_symlink_if_exists(&store_dir, "store dir")?;
+    let promotions_dir = store_dir.join("promotions");
+    let provenance_dir = store_dir.join("provenance");
+    reject_symlink_if_exists(&promotions_dir, "store promotions dir")?;
+    reject_symlink_if_exists(&provenance_dir, "store provenance dir")?;
+
+    let receipt_path = promotions_dir.join(format!("{spec_id}.json"));
+    let receipt_bytes = serde_json::to_vec_pretty(&receipt)
+        .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+    write_file_atomic_checked(&receipt_path, &receipt_bytes)?;
+
+    let mut prov = ReflectiveWhyProvenance {
+        schema: REFLECTIVE_WHY_PROVENANCE_SCHEMA_V1.to_string(),
+        spec_id: spec_id.clone(),
+        candidate_name: callee_name.to_string(),
+        created_utc: format_utc_timestamp_now(),
+        motivating_friction: format!(
+            "Verified reflective store-node promotion of `{}` -> `{}` via call_sw @{callee_name}#{callee_ssa_blake3} (saved {saved_lines} lines / {saved_non_ws_bytes} non-ws bytes; differential parity passed across {differential_vectors_checked} vectors)",
+            original_path.display(),
+            promoted_path.display()
+        ),
+        required_invariant: format!(
+            "Exact alpha-normalized call_sw binding to `{callee_name}` (`ssa_blake3={callee_ssa_blake3}`), strictly disjoint callee writable extents, positive subtractive non-ws byte reduction ({original_non_ws_bytes} -> {promoted_non_ws_bytes}), and 100% bit-for-bit output/state parity across {differential_vectors_checked} deterministic differential vectors."
+        ),
+        copies: 2,
+        est_removable_lines: saved_lines,
+        est_removable_non_ws_bytes: saved_non_ws_bytes,
+        rejected_alternatives: vec![
+            "Inline copy-paste of compression core across streaming kernels (bloats proof surface and risks silent drift)".to_string(),
+            "Untrusted macro or preprocessor expansion outside the .nssa waist (breaks alpha-normalized call_sw BLAKE3 identity)".to_string(),
+        ],
+        ablation_witness_blake3: receipt.receipt_blake3.clone(),
+        counterexample_if_removed: format!(
+            "Mutating or removing store node `{callee_name}` (`{callee_ssa_blake3}`) fails closed with E_PROMOTE_CALLEE_HASH_MISMATCH / E_SW_STORE_MISSING_DEPENDENCY and forfeits {saved_non_ws_bytes} non-ws bytes ({saved_lines} lines) of verified subtractive savings."
+        ),
+        recommended_action: ACTION_PROMOTE_STORE_NODE.to_string(),
+        provenance_blake3: String::new(),
+    };
+    prov.provenance_blake3 = compute_why_provenance_blake3(&prov);
+    verify_why_provenance_integrity(&prov).map_err(|e| {
+        CliError::fail(
+            e.code,
+            format!("internal promotion provenance self-check failed: {}", e.message),
+        )
+    })?;
+
+    let prov_path = provenance_dir.join(format!("{spec_id}.json"));
+    let prov_bytes = serde_json::to_vec_pretty(&prov)
+        .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+    write_file_atomic_checked(&prov_path, &prov_bytes)?;
+
+    match format {
+        OutputFormat::Json => {
+            let rendered = serde_json::to_string_pretty(&receipt)
+                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+            println!("{rendered}");
+        }
+        OutputFormat::Text => {
+            println!(
+                "NOBLE STORE PROMOTE (VERIFIED): callee={} ssa_blake3={}",
+                receipt.callee_name, receipt.callee_ssa_blake3
+            );
+            println!(
+                "  subtractive savings : -{} non-ws bytes ({} -> {}), -{} lines ({} -> {})",
+                receipt.saved_non_ws_bytes,
+                receipt.original_non_ws_bytes,
+                receipt.promoted_non_ws_bytes,
+                receipt.saved_lines,
+                receipt.original_lines,
+                receipt.promoted_lines
+            );
+            println!(
+                "  differential parity : passed ({} vectors)",
+                receipt.differential_vectors_checked
+            );
+            println!("  spec_id             : {}", receipt.spec_id);
+            println!("  receipt_blake3      : {}", receipt.receipt_blake3);
+            println!("  receipt_path        : {}", receipt_path.display());
+            println!("  provenance_path     : {}", prov_path.display());
         }
     }
     Ok(())
