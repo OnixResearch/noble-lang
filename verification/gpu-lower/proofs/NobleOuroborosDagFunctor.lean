@@ -9566,4 +9566,331 @@ theorem neg_ouroboros_reflective_extraction_spec_drift_refuted
     simp only [allNodesCodeBound, hBndFalse, Bool.false_and, Bool.and_false]
 
 
+/-! ============================================================================
+    SECTION 18: Ouroboros Phase 2 — Stage-0 -> Stage-1 Rust-to-`.npkg`-v3
+                TCB Cutover Soundness & Strict Monotonic Contraction
+    ============================================================================ -/
+
+/-! ### 18.1 Pure Stage-1 Cutover Predicates, Decision Gate & Contraction Helpers -/
+
+/-- Remaining unverified Rust TCB byte footprint after cutting over `rustDeleted` bytes
+    into Stage-0-admitted `.npkg` v3 store nodes. -/
+def unverifiedAfterCutover (rustBefore rustDeleted : Nat) : Nat :=
+  rustBefore - rustDeleted
+
+/-- Fold a sequential list of Stage-1 Rust byte deletions over an initial unverified
+    Rust TCB byte footprint `rustBefore`. -/
+def unverifiedAfterSeqCutovers (rustBefore : Nat) : List Nat → Nat
+  | [] => rustBefore
+  | d :: rest => unverifiedAfterSeqCutovers (unverifiedAfterCutover rustBefore d) rest
+
+/-- Total deleted unverified Rust bytes across a sequential cutover list. -/
+def sumCutoverDeletions : List Nat → Nat
+  | [] => 0
+  | d :: rest => d + sumCutoverDeletions rest
+
+/-- Admission predicate for a Stage-0 -> Stage-1 Rust-to-`.npkg`-v3 TCB cutover:
+    1. Strictly deletes positive unverified Rust bytes (`rustDeleted > 0 ∧ rustDeleted ≤ rustBefore`),
+    2. Never invokes an unverified Rust fallback path (`rustFallbackUsed = false`),
+    3. Routes execution strictly to an `NLD1` code-bound Stage-1 `.npkg` v3 store node
+       (`nodeCodeBound stage1Node = true`),
+    4. Matches the pinned immutable specification identity (`nodeSpecId stage1Node = expectedSpec`),
+    5. Never drops below the irreducible Stage-0 Genesis floor
+       (`stage0Bytes ≤ rustBefore - rustDeleted`). -/
+def Stage1CutoverAdmitted
+    (stage0Bytes rustBefore rustDeleted : Nat)
+    (rustFallbackUsed : Bool)
+    (stage1Node : OuroborosNode)
+    (expectedSpec : Nat) : Prop :=
+  rustDeleted > 0 ∧
+  rustDeleted ≤ rustBefore ∧
+  rustFallbackUsed = false ∧
+  nodeCodeBound stage1Node = true ∧
+  nodeSpecId stage1Node = expectedSpec ∧
+  stage0Bytes ≤ rustBefore - rustDeleted
+
+/-- Computable fail-closed Boolean decision gate for Stage-0 -> Stage-1 TCB cutover,
+    proved biconditionally equivalent to `Stage1CutoverAdmitted`. -/
+def checkStage1CutoverGate
+    (stage0Bytes rustBefore rustDeleted : Nat)
+    (rustFallbackUsed : Bool)
+    (stage1Node : OuroborosNode)
+    (expectedSpec : Nat) : Bool :=
+  decide (rustDeleted > 0) &&
+  decide (rustDeleted ≤ rustBefore) &&
+  (!rustFallbackUsed) &&
+  nodeCodeBound stage1Node &&
+  decide (nodeSpecId stage1Node = expectedSpec) &&
+  decide (stage0Bytes ≤ rustBefore - rustDeleted)
+
+/-- Sequential Stage-1 cutover admissibility across an arbitrary chain of `k` cutovers:
+    each step satisfies `Stage1CutoverAdmitted` against the updated unverified Rust TCB
+    footprint, terminating above the irreducible Stage-0 Genesis floor `stage0Bytes`. -/
+def SeqStage1CutoversAdmitted
+    (stage0Bytes rustBefore : Nat) :
+    List Nat → List Bool → List OuroborosNode → List Nat → Prop
+  | [], [], [], [] =>
+      stage0Bytes ≤ rustBefore
+  | d :: dRest, fb :: fbRest, n :: nRest, s :: sRest =>
+      Stage1CutoverAdmitted stage0Bytes rustBefore d fb n s ∧
+      SeqStage1CutoversAdmitted stage0Bytes (unverifiedAfterCutover rustBefore d)
+        dRest fbRest nRest sRest
+  | _, _, _, _ => False
+
+private theorem checkStage1CutoverGate_eq_true_iff
+    (stage0Bytes rustBefore rustDeleted : Nat)
+    (rustFallbackUsed : Bool)
+    (stage1Node : OuroborosNode)
+    (expectedSpec : Nat) :
+    checkStage1CutoverGate stage0Bytes rustBefore rustDeleted
+        rustFallbackUsed stage1Node expectedSpec = true ↔
+      Stage1CutoverAdmitted stage0Bytes rustBefore rustDeleted
+        rustFallbackUsed stage1Node expectedSpec := by
+  unfold checkStage1CutoverGate Stage1CutoverAdmitted
+  constructor
+  · intro h
+    simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨⟨⟨hPos, hLe⟩, hFb⟩, hBnd⟩, hSpec⟩, hFloor⟩
+    exact ⟨hPos, hLe, hFb, hBnd, hSpec, hFloor⟩
+  · intro h
+    rcases h with ⟨hPos, hLe, hFb, hBnd, hSpec, hFloor⟩
+    simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq]
+    exact ⟨⟨⟨⟨⟨hPos, hLe⟩, hFb⟩, hBnd⟩, hSpec⟩, hFloor⟩
+
+private theorem unverifiedAfterSeqCutovers_eq_sub_sum
+    (rustBefore : Nat) (deletions : List Nat) :
+    unverifiedAfterSeqCutovers rustBefore deletions =
+      rustBefore - sumCutoverDeletions deletions := by
+  induction deletions generalizing rustBefore with
+  | nil =>
+    simp only [unverifiedAfterSeqCutovers, sumCutoverDeletions, Nat.sub_zero]
+  | cons d rest ih =>
+    simp only [unverifiedAfterSeqCutovers, unverifiedAfterCutover, sumCutoverDeletions]
+    rw [ih (rustBefore - d), Nat.sub_sub]
+
+private theorem repeatNode_length (k : Nat) (n : OuroborosNode) :
+    (repeatNode k n).length = k := by
+  induction k with
+  | zero => rfl
+  | succ m ih =>
+    simp only [repeatNode, List.length_cons, ih]
+
+/-! ### 18.2 Theorem 1 — Single-Step Stage-1 Cutover Soundness, Subtractivity & World Isolation -/
+
+/-- **Section 18 Theorem 1 (Stage-0-Admitted Stage-1 TCB Cutover Soundness & Subtractivity)**:
+    1. `checkStage1CutoverGate` is biconditionally equivalent to `Stage1CutoverAdmitted`.
+    2. Whenever `Stage1CutoverAdmitted` holds:
+       (a) `unverifiedAfterCutover rustBefore rustDeleted < rustBefore` (strict unverified
+           Rust TCB contraction),
+       (b) `stage0Bytes ≤ unverifiedAfterCutover rustBefore rustDeleted` (respects the
+           irreducible Stage-0 Genesis floor),
+       (c) `allNodesCodeBound [stage1Node] = true` (`NLD1` code-bound Stage-1 store node),
+       (d) dependency-cut world isolation holds across any two CAS store worlds `W1`, `W2`
+           agreeing on `stage1Deps` (via Section 17's `ouroboros_world_dependency_cut_invariant`). -/
+theorem stage0_admitted_stage1_tcb_cutover_sound_and_subtractive
+    (stage0Bytes rustBefore rustDeleted : Nat)
+    (rustFallbackUsed : Bool)
+    (stage1Node : OuroborosNode)
+    (expectedSpec : Nat)
+    (W1 W2 : StoreWorldMap)
+    (stage1Deps : List String)
+    (seed : Nat) :
+    (checkStage1CutoverGate stage0Bytes rustBefore rustDeleted
+        rustFallbackUsed stage1Node expectedSpec = true ↔
+      Stage1CutoverAdmitted stage0Bytes rustBefore rustDeleted
+        rustFallbackUsed stage1Node expectedSpec) ∧
+    (Stage1CutoverAdmitted stage0Bytes rustBefore rustDeleted
+        rustFallbackUsed stage1Node expectedSpec →
+      unverifiedAfterCutover rustBefore rustDeleted < rustBefore ∧
+      stage0Bytes ≤ unverifiedAfterCutover rustBefore rustDeleted ∧
+      allNodesCodeBound [stage1Node] = true ∧
+      (WorldsAgreeOn W1 W2 stage1Deps →
+        resolveWorldDeps W1 stage1Deps = resolveWorldDeps W2 stage1Deps ∧
+        resolveWorldTarget seed W1 stage1Deps = resolveWorldTarget seed W2 stage1Deps)) := by
+  refine ⟨checkStage1CutoverGate_eq_true_iff
+            stage0Bytes rustBefore rustDeleted rustFallbackUsed stage1Node expectedSpec, ?_⟩
+  intro hAdm
+  rcases hAdm with ⟨hPos, hLe, _hFb, hBnd, _hSpec, hFloor⟩
+  refine ⟨?_, hFloor, ?_, ?_⟩
+  · unfold unverifiedAfterCutover
+    omega
+  · simp only [allNodesCodeBound, hBnd, Bool.and_true]
+  · exact (ouroboros_world_dependency_cut_invariant W1 W2 stage1Deps seed).1
+
+/-! ### 18.3 Theorem 2 — Sequential Stage-1 Cutover Strict Monotonic TCB Contraction -/
+
+/-- **Section 18 Theorem 2 (Sequential Stage-1 TCB Cutover Strict Monotonic Contraction)**:
+    Universally quantified over ANY sequence of `k` valid Stage-0-admitted Stage-1 cutovers
+    (`SeqStage1CutoversAdmitted stage0Bytes rustBefore deletions fallbacks stage1Nodes expectedSpecs`):
+    1. `unverifiedAfterSeqCutovers rustBefore deletions ≤ rustBefore`,
+    2. Whenever `deletions ≠ []`, contraction is strict:
+       `unverifiedAfterSeqCutovers rustBefore deletions < rustBefore`,
+    3. At EVERY individual step `i < deletions.length`, the unverified Rust TCB contracts
+       strictly monotonically:
+       `unverifiedAfterSeqCutovers rustBefore (deletions.take (i + 1)) < unverifiedAfterSeqCutovers rustBefore (deletions.take i)`,
+    4. The remaining unverified Rust TCB never violates the Stage-0 Genesis floor:
+       `stage0Bytes ≤ unverifiedAfterSeqCutovers rustBefore deletions`,
+    5. Every Stage-1 `.npkg` v3 store node in `stage1Nodes` is code-bound:
+       `allNodesCodeBound stage1Nodes = true`. -/
+theorem stage1_tcb_cutover_seq_monotone_contraction
+    (stage0Bytes rustBefore : Nat)
+    (deletions : List Nat)
+    (fallbacks : List Bool)
+    (stage1Nodes : List OuroborosNode)
+    (expectedSpecs : List Nat)
+    (hSeq : SeqStage1CutoversAdmitted stage0Bytes rustBefore
+              deletions fallbacks stage1Nodes expectedSpecs) :
+    unverifiedAfterSeqCutovers rustBefore deletions ≤ rustBefore ∧
+    (deletions ≠ [] → unverifiedAfterSeqCutovers rustBefore deletions < rustBefore) ∧
+    (∀ i : Nat, i < deletions.length →
+      unverifiedAfterSeqCutovers rustBefore (deletions.take (i + 1)) <
+        unverifiedAfterSeqCutovers rustBefore (deletions.take i)) ∧
+    stage0Bytes ≤ unverifiedAfterSeqCutovers rustBefore deletions ∧
+    allNodesCodeBound stage1Nodes = true := by
+  induction deletions generalizing rustBefore fallbacks stage1Nodes expectedSpecs with
+  | nil =>
+    cases fallbacks with
+    | cons _ _ => exact False.elim hSeq
+    | nil =>
+      cases stage1Nodes with
+      | cons _ _ => exact False.elim hSeq
+      | nil =>
+        cases expectedSpecs with
+        | cons _ _ => exact False.elim hSeq
+        | nil =>
+          refine ⟨Nat.le_refl rustBefore, ?_, ?_, hSeq, rfl⟩
+          · intro hNe
+            exact False.elim (hNe rfl)
+          · intro i hi
+            simp only [List.length_nil] at hi
+            omega
+  | cons d dRest ih =>
+    cases fallbacks with
+    | nil => exact False.elim hSeq
+    | cons fb fbRest =>
+      cases stage1Nodes with
+      | nil => exact False.elim hSeq
+      | cons n nRest =>
+        cases expectedSpecs with
+        | nil => exact False.elim hSeq
+        | cons s sRest =>
+          rcases hSeq with ⟨hHead, hTail⟩
+          rcases hHead with ⟨hPos, hLe, _hFb, hBnd, _hSpec, _hFloor⟩
+          have hStepLt : unverifiedAfterCutover rustBefore d < rustBefore := by
+            unfold unverifiedAfterCutover
+            omega
+          rcases ih (unverifiedAfterCutover rustBefore d) fbRest nRest sRest hTail with
+            ⟨hTailLe, _hTailStrict, hTailStep, hTailFloor, hTailBnd⟩
+          refine ⟨?_, ?_, ?_, hTailFloor, ?_⟩
+          · simp only [unverifiedAfterSeqCutovers]
+            omega
+          · intro _
+            simp only [unverifiedAfterSeqCutovers]
+            omega
+          · intro i hi
+            cases i with
+            | zero =>
+              simp only [List.take_succ_cons, List.take_zero, unverifiedAfterSeqCutovers]
+              exact hStepLt
+            | succ j =>
+              simp only [List.length_cons] at hi
+              have hj : j < dRest.length := by omega
+              simp only [List.take_succ_cons, unverifiedAfterSeqCutovers]
+              exact hTailStep j hj
+          · simp only [allNodesCodeBound, hBnd, hTailBnd, Bool.and_self]
+
+/-! ### 18.4 Theorem 3 — Fail-Closed Refutation of Unadmitted Cutover or Rust Fallback -/
+
+/-- **Section 18 Theorem 3 (Refutation 29 — Unadmitted Stage-1 Cutover or Rust Fallback Rejected)**:
+    Universally quantified over ANY parameters, if EITHER `rustFallbackUsed = true` OR
+    `nodeCodeBound stage1Node = false` OR `nodeSpecId stage1Node ≠ expectedSpec` OR
+    `rustDeleted = 0`, then:
+    1. `¬ Stage1CutoverAdmitted stage0Bytes rustBefore rustDeleted rustFallbackUsed stage1Node expectedSpec`,
+    2. `checkStage1CutoverGate stage0Bytes rustBefore rustDeleted rustFallbackUsed stage1Node expectedSpec = false`. -/
+theorem neg_unadmitted_stage1_cutover_or_rust_fallback_rejected
+    (stage0Bytes rustBefore rustDeleted : Nat)
+    (rustFallbackUsed : Bool)
+    (stage1Node : OuroborosNode)
+    (expectedSpec : Nat)
+    (hBad : rustFallbackUsed = true ∨
+            nodeCodeBound stage1Node = false ∨
+            nodeSpecId stage1Node ≠ expectedSpec ∨
+            rustDeleted = 0) :
+    ¬ Stage1CutoverAdmitted stage0Bytes rustBefore rustDeleted
+        rustFallbackUsed stage1Node expectedSpec ∧
+    checkStage1CutoverGate stage0Bytes rustBefore rustDeleted
+        rustFallbackUsed stage1Node expectedSpec = false := by
+  have hNotAdm :
+      ¬ Stage1CutoverAdmitted stage0Bytes rustBefore rustDeleted
+          rustFallbackUsed stage1Node expectedSpec := by
+    intro hAdm
+    rcases hAdm with ⟨hPos, _hLe, hFbFalse, hBndTrue, hSpecEq, _hFloor⟩
+    rcases hBad with hFbTrue | hBndFalse | hSpecNe | hZero
+    · rw [hFbTrue] at hFbFalse
+      exact Bool.noConfusion hFbFalse
+    · rw [hBndFalse] at hBndTrue
+      exact Bool.noConfusion hBndTrue
+    · exact hSpecNe hSpecEq
+    · omega
+  refine ⟨hNotAdm, ?_⟩
+  cases hGate : checkStage1CutoverGate stage0Bytes rustBefore rustDeleted
+      rustFallbackUsed stage1Node expectedSpec with
+  | false => rfl
+  | true =>
+    exact False.elim (hNotAdm
+      ((checkStage1CutoverGate_eq_true_iff
+          stage0Bytes rustBefore rustDeleted rustFallbackUsed stage1Node expectedSpec).mp hGate))
+
+/-! ### 18.5 Theorem 4 — Closed Stage-0 Genesis TCB Bound Independent of Store DAG Size -/
+
+/-- **Section 18 Theorem 4 (Stage-0 Genesis Closed TCB Bound Independent of Store DAG Size)**:
+    Once all `totalStage1Rust` bytes above the irreducible Stage-0 Genesis floor `stage0Bytes`
+    (`rustBefore = stage0Bytes + totalStage1Rust`) are cut over into Stage-0-admitted
+    code-bound `.npkg` v3 store nodes:
+    1. The remaining unverified runtime TCB equals **exactly `stage0Bytes`**,
+    2. Whenever `totalStage1Rust > 0`, the cutover satisfies both `Stage1CutoverAdmitted` and
+       `checkStage1CutoverGate ... = true`,
+    3. For ANY sequential decomposition `deletions : List Nat` whose deleted bytes sum to
+       `totalStage1Rust`, `unverifiedAfterSeqCutovers rustBefore deletions = stage0Bytes`,
+    4. Universally for EVERY store DAG size `N : Nat`, `repeatNode N stage1Node` has exact
+       length `N` and `allNodesCodeBound (repeatNode N stage1Node) = true`, while the
+       remaining unverified runtime TCB remains **identically `stage0Bytes`** regardless of `N`. -/
+theorem stage0_genesis_closed_tcb_bound_independent_of_store_dag_size
+    (stage0Bytes totalStage1Rust rustBefore : Nat)
+    (stage1Node : OuroborosNode)
+    (expectedSpec : Nat)
+    (hDecomp : rustBefore = stage0Bytes + totalStage1Rust)
+    (hCodeBound : nodeCodeBound stage1Node = true)
+    (hSpec : nodeSpecId stage1Node = expectedSpec) :
+    unverifiedAfterCutover rustBefore totalStage1Rust = stage0Bytes ∧
+    (totalStage1Rust > 0 →
+      Stage1CutoverAdmitted stage0Bytes rustBefore totalStage1Rust false stage1Node expectedSpec ∧
+      checkStage1CutoverGate stage0Bytes rustBefore totalStage1Rust false stage1Node expectedSpec = true) ∧
+    (∀ deletions : List Nat,
+      sumCutoverDeletions deletions = totalStage1Rust →
+      unverifiedAfterSeqCutovers rustBefore deletions = stage0Bytes) ∧
+    (∀ N : Nat,
+      (repeatNode N stage1Node).length = N ∧
+      allNodesCodeBound (repeatNode N stage1Node) = true ∧
+      unverifiedAfterCutover rustBefore totalStage1Rust = stage0Bytes) := by
+  have hExact : unverifiedAfterCutover rustBefore totalStage1Rust = stage0Bytes := by
+    unfold unverifiedAfterCutover
+    omega
+  refine ⟨hExact, ?_, ?_, ?_⟩
+  · intro hPos
+    have hAdm :
+        Stage1CutoverAdmitted stage0Bytes rustBefore totalStage1Rust false stage1Node expectedSpec := by
+      refine ⟨hPos, ?_, rfl, hCodeBound, hSpec, ?_⟩ <;> omega
+    exact ⟨hAdm,
+      (checkStage1CutoverGate_eq_true_iff
+          stage0Bytes rustBefore totalStage1Rust false stage1Node expectedSpec).mpr hAdm⟩
+  · intro deletions hSum
+    rw [unverifiedAfterSeqCutovers_eq_sub_sum, hSum]
+    omega
+  · intro N
+    exact ⟨repeatNode_length N stage1Node,
+           allNodesCodeBound_repeatNode N stage1Node hCodeBound,
+           hExact⟩
+
+
 end NobleOuroborosDagFunctor
