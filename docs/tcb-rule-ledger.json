@@ -1124,7 +1124,7 @@
   "bedrock_loc_firewalls": [
     {
       "path": "crates/noble-pcc/src/release/base_olean_stage.rs",
-      "max_prod_loc": 762,
+      "max_prod_loc": 692,
       "tier": "option_b_bedrock"
     },
     {
@@ -1134,17 +1134,17 @@
     },
     {
       "path": "crates/noble-pcc/src/release/option_b_stmt_builder.rs",
-      "max_prod_loc": 1044,
+      "max_prod_loc": 957,
       "tier": "option_b_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/release/spec_manifest.rs",
-      "max_prod_loc": 368,
+      "max_prod_loc": 322,
       "tier": "option_b_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/release/boundary_ledger.rs",
-      "max_prod_loc": 753,
+      "max_prod_loc": 774,
       "tier": "option_b_bedrock"
     },
     {
@@ -1229,7 +1229,7 @@
     },
     {
       "path": "crates/noble-pcc/src/pcc_elf/elf_view.rs",
-      "max_prod_loc": 1658,
+      "max_prod_loc": 1327,
       "tier": "pcc_core_bedrock"
     },
     {
@@ -1349,12 +1349,12 @@
     },
     {
       "path": "crates/noble-verify-core/src/evidence.rs",
-      "max_prod_loc": 1548,
+      "max_prod_loc": 1339,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/lean_kernel_nostd.rs",
-      "max_prod_loc": 5801,
+      "max_prod_loc": 4685,
       "tier": "verify_core_bedrock"
     },
     {
@@ -1364,7 +1364,7 @@
     },
     {
       "path": "crates/noble-verify-core/src/linked_admission.rs",
-      "max_prod_loc": 1788,
+      "max_prod_loc": 1477,
       "tier": "verify_core_bedrock"
     },
     {
@@ -1379,22 +1379,22 @@
     },
     {
       "path": "crates/noble-verify-core/src/pilot_binding.rs",
-      "max_prod_loc": 641,
+      "max_prod_loc": 521,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/ports.rs",
-      "max_prod_loc": 523,
+      "max_prod_loc": 441,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/pqc_lms.rs",
-      "max_prod_loc": 601,
+      "max_prod_loc": 515,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/recipe.rs",
-      "max_prod_loc": 364,
+      "max_prod_loc": 413,
       "tier": "verify_core_bedrock"
     },
     {
@@ -1404,17 +1404,17 @@
     },
     {
       "path": "crates/noble-verify-core/src/resource_bound.rs",
-      "max_prod_loc": 826,
+      "max_prod_loc": 739,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/store_linked.rs",
-      "max_prod_loc": 606,
+      "max_prod_loc": 528,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/witness_envelope.rs",
-      "max_prod_loc": 680,
+      "max_prod_loc": 669,
       "tier": "verify_core_bedrock"
     }
   ],

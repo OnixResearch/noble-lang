@@ -3870,6 +3870,142 @@
       "sha256": "eb8ec2bd5770882c371098cb7c7fa916f4a0be503601c2bdd619a8f9fdc294e3",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_interp_core.rs"
     },
+    "lib::tcb_parsers::wasm_t2_admit_core::REQUIRED_MASK_HOST_JIT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const REQUIRED_MASK_HOST_JIT: u32 = 0x07u32;",
+      "sha256": "faa2984618f512eb7914f798d66821dde1e85977200eb31618206f3f22f6f5e1",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::REQUIRED_MASK_VERIFIED_INTERP": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const REQUIRED_MASK_VERIFIED_INTERP: u32 = 0x03u32;",
+      "sha256": "4fe201e9cbcd3183c66412c4d5becc993da8eb525576aab5177a80bd75565ed4",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::RESIDUAL_BROWSER_WASM_JIT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const RESIDUAL_BROWSER_WASM_JIT: u32 = 1u32 << 2;",
+      "sha256": "d39695f2af77d4691f6cec47f61872658e7284ef8353480a58fb9eaa8e3a153b",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::RESIDUAL_PHYSICAL_CPU_SILICON": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const RESIDUAL_PHYSICAL_CPU_SILICON: u32 = 1u32 << 0;",
+      "sha256": "6356e3e3bccb3697dbde261fcdc979225f31a8045fdc3fed1ac034fd43d4fd49",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::RESIDUAL_PINNED_VERIFIER_BINARIES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const RESIDUAL_PINNED_VERIFIER_BINARIES: u32 = 1u32 << 1;",
+      "sha256": "0ab79bd036e2b7d1d81ec1c12c4d7c4bf7229976b1bb101dab513a955482481b",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::WASM_HEADER_MIN_LEN": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const WASM_HEADER_MIN_LEN: usize = 8usize;",
+      "sha256": "c283579f6de10fd3948500b3831e7d5862c1cd580d3f48a5f73eabb0ae8a6d88",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::WASM_MAGIC_0": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const WASM_MAGIC_0: u8 = 0x00u8;",
+      "sha256": "1a015e23c8959cdfb42fe932d74f38f857e8c1c616c1f950d4f8cb18f3ba82fb",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::WASM_MAGIC_1": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const WASM_MAGIC_1: u8 = 0x61u8;",
+      "sha256": "55bb5baee0ce2fef2b4a4864ac94e16c9bf65e22d2c6e4cdbf4563115b39e64a",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::WASM_MAGIC_2": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const WASM_MAGIC_2: u8 = 0x73u8;",
+      "sha256": "41f4b858c116222ca165a6c4e01da26ee2069c63855c0daed0cfba986dbc2231",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::WASM_MAGIC_3": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const WASM_MAGIC_3: u8 = 0x6du8;",
+      "sha256": "c9682af91a6d07cc6f13b24fbb5b57ce8a5e5c82e89d50ebccd1a26941b02ce0",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::WASM_MAX_MODULE_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const WASM_MAX_MODULE_BYTES: usize = 16usize * 1024usize * 1024usize;",
+      "sha256": "8692de12b0b1199f8273ebeed1f2c06b7af1ecf8324d7b189a2a47416ab23d29",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::WASM_T2_TIER_HOST_JIT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const WASM_T2_TIER_HOST_JIT: u8 = 2u8;",
+      "sha256": "9066278083e8790abde90586e7443962f36b2342e239767302b6f5c4a1592a6d",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::WASM_T2_TIER_VERIFIED_INTERP": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const WASM_T2_TIER_VERIFIED_INTERP: u8 = 1u8;",
+      "sha256": "5a8300ad45bb41ceec945a21e2bc7b058a89724847f3b0c8f06a22559681423e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::WASM_VERSION_0": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const WASM_VERSION_0: u8 = 0x01u8;",
+      "sha256": "2f8ad1c03d437d8406dc222c00577674121410ddb022a8d073439692b78616f8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::WASM_VERSION_1": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const WASM_VERSION_1: u8 = 0x00u8;",
+      "sha256": "38f4f0fca1abb312217bc44e166c52c3e4254f7b1d31a6ee0eee4acc708113ec",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::WASM_VERSION_2": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const WASM_VERSION_2: u8 = 0x00u8;",
+      "sha256": "57756e796f9d2bb405e66f7ad84f5b0f4c678cfd8838f3ec4281f7b9c4c24af3",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::WASM_VERSION_3": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const WASM_VERSION_3: u8 = 0x00u8;",
+      "sha256": "04df7431dbaaa3f7a5bf81a580b5de75970957c499a9625460331b80e8c4378e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
     "lib::text_early_cutoff::PINNED_SPEC_MANIFEST_SCHEMA_V2": {
       "attributes": [],
       "declaration": "pub const PINNED_SPEC_MANIFEST_SCHEMA_V2: &str = \"noble-pinned-spec-manifest/v2\";",
@@ -15598,6 +15734,481 @@
       "signature": "pub fn wasm_mem_store_u8( mem: &mut [u8], addr: u32, offset: u32, val: u8, ) -> Result<(), WasmInterpError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_interp_core.rs"
     },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2AdmitWitness::custody": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures *res == spec_admit_witness_custody(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "50bac703bdc77a392fabb06f9eebffd07675b6f63946bb54fceb83cefc2fa1b0",
+      "signature": "pub const fn custody(&self) -> &VerifiedWasmT2CustodyWitness",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2AdmitWitness::disclosure_mask": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_disclosure_witness_mask(spec_admit_witness_disclosures(*self))) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "345d108fb29d7dc527d8a928b2e989c1c441724c6b9bc7d31ce07815e24e2886",
+      "signature": "pub const fn disclosure_mask(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2AdmitWitness::disclosures": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures *res == spec_admit_witness_disclosures(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3786cba3dd0d43c7b1f46b9d397447d9b7c6e796fc09093d2540301910623091",
+      "signature": "pub const fn disclosures(&self) -> &VerifiedWasmT2DisclosureWitness",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2AdmitWitness::header": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures *res == spec_admit_witness_header(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8d6a3a78fb84069f90a6f2365140021f79032c64b0d02cc8da8cefbfc71e3be4",
+      "signature": "pub const fn header(&self) -> &VerifiedWasmT2HeaderWitness",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2AdmitWitness::host_jit_outside_lean_tcb": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == (spec_disclosure_witness_tier(spec_admit_witness_disclosures(*self)) == WASM_T2_TIER_HOST_JIT)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6989a52c5f1a5cd41ba2d70679ddbdf29a6276d1a4fc25d474d8cc21480e798b",
+      "signature": "pub const fn host_jit_outside_lean_tcb(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2AdmitWitness::lms_verified": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_lms_verified(spec_admit_witness_custody(*self))) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b9991776b4a94c9b945d88c7c2262540a92a92f62351a66490ac075d6f8530b9",
+      "signature": "pub const fn lms_verified(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2AdmitWitness::module_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_header_witness_module_len(spec_admit_witness_header(*self))) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "944173a688801c75986c2e1af00ad9e34e748c56104f016dcc6162a1b1a8f59f",
+      "signature": "pub const fn module_len(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2AdmitWitness::non_dev_ci_pubkey": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_non_dev_ci_pubkey(spec_admit_witness_custody(*self))) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e2367b864b6033a29f5db6a127929e9855bd6ad4983f07a9ccb7bbfb630d3b00",
+      "signature": "pub const fn non_dev_ci_pubkey(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2AdmitWitness::required_mask": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_disclosure_witness_required_mask(spec_admit_witness_disclosures(*self))) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "2db584ddbe8e680d10f19da97fbb84ae4604df2e27d839d628712a2aa3a40853",
+      "signature": "pub const fn required_mask(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2AdmitWitness::tier": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_disclosure_witness_tier(spec_admit_witness_disclosures(*self))) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "46296c31b3fcf93c685b3eeee31303b9f6c261bc9689b82b32131443c4c10010",
+      "signature": "pub const fn tier(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2CustodyWitness::lms_verified": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_lms_verified(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5779d363bc68029eda45c19d3a81150d890dbcd178b3fb2f7267cf03cabe2774",
+      "signature": "pub const fn lms_verified(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2CustodyWitness::module_digest_nonzero": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_module_digest_nonzero(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "317bb4b68d5dabdd0faab31f7dc478cbb2a3945c081328f3d2ff985fff1f814e",
+      "signature": "pub const fn module_digest_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2CustodyWitness::non_dev_ci_pubkey": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_non_dev_ci_pubkey(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "456b3168254b5d5ac4fecf9a861bc50445bfa2181ce44b5840e4a354987f5aef",
+      "signature": "pub const fn non_dev_ci_pubkey(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2CustodyWitness::pubkey_nonzero": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_pubkey_nonzero(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "20458e8a3b4c3de76c0d9fa8f71edeeb7c43a14bfc03b386e2cb3f5e676d4353",
+      "signature": "pub const fn pubkey_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2CustodyWitness::spec_digest_nonzero": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_spec_digest_nonzero(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "efe515ef4df6f31a19bc436167def2a680e5d8aaaa3d72374fa0b0b965603ceb",
+      "signature": "pub const fn spec_digest_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2DisclosureWitness::disclosure_mask": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_disclosure_witness_mask(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "c373a6a1531c0f4035ee24fdc2d7b75caa33876b4e8c3a90851c1af9f25017f1",
+      "signature": "pub const fn disclosure_mask(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2DisclosureWitness::host_jit_outside_lean_tcb": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == (spec_disclosure_witness_tier(*self) == WASM_T2_TIER_HOST_JIT)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f191b9e350959e14a41bee73eb8950aaafd7fc7caf3f4424ae0b669c6258f16a",
+      "signature": "pub const fn host_jit_outside_lean_tcb(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2DisclosureWitness::required_mask": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_disclosure_witness_required_mask(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "110b0e0853485a88e62f78326e8ba3b1c0d6b5f841aa847b83597f4cfd1ea5c2",
+      "signature": "pub const fn required_mask(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2DisclosureWitness::tier": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_disclosure_witness_tier(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b7698734a8c44f46a8b43a96c7c8fafb02b8061d4185416c4cabcc8e6b0ca403",
+      "signature": "pub const fn tier(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2HeaderWitness::module_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_header_witness_module_len(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3bfb416d7d1f0357ff40fea132817d7ad693274f885d168ecd5a18b8b96cac07",
+      "signature": "pub const fn module_len(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::lemma_host_jit_cannot_omit_browser_wasm_jit": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_wasm_t2_disclosures_valid(WASM_T2_TIER_HOST_JIT, disclosure_mask),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "(disclosure_mask & RESIDUAL_BROWSER_WASM_JIT) == 0u32,"
+      ],
+      "sha256": "f70bc4178dbc52bed08ace77cd9e583b6a5eb7dc30e9a0bb04a82d49e22ab208",
+      "signature": "pub proof fn lemma_host_jit_cannot_omit_browser_wasm_jit(disclosure_mask: u32)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::lemma_host_jit_valid_disclosures_imply_all_three_bits": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "(disclosure_mask & RESIDUAL_PHYSICAL_CPU_SILICON) == RESIDUAL_PHYSICAL_CPU_SILICON, (disclosure_mask & RESIDUAL_PINNED_VERIFIER_BINARIES) == RESIDUAL_PINNED_VERIFIER_BINARIES, (disclosure_mask & RESIDUAL_BROWSER_WASM_JIT) == RESIDUAL_BROWSER_WASM_JIT, spec_wasm_t2_disclosures_valid(WASM_T2_TIER_VERIFIED_INTERP, disclosure_mask),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_wasm_t2_disclosures_valid(WASM_T2_TIER_HOST_JIT, disclosure_mask),"
+      ],
+      "sha256": "eb1c468deaf048f203fea53a1f199512f530d663bff2049e4689e6b95f357814",
+      "signature": "pub proof fn lemma_host_jit_valid_disclosures_imply_all_three_bits(disclosure_mask: u32)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::lemma_residual_mask_hierarchy": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "RESIDUAL_PHYSICAL_CPU_SILICON == 0x01u32, RESIDUAL_PINNED_VERIFIER_BINARIES == 0x02u32, RESIDUAL_BROWSER_WASM_JIT == 0x04u32, (RESIDUAL_PHYSICAL_CPU_SILICON | RESIDUAL_PINNED_VERIFIER_BINARIES) == REQUIRED_MASK_VERIFIED_INTERP, (REQUIRED_MASK_VERIFIED_INTERP | RESIDUAL_BROWSER_WASM_JIT) == REQUIRED_MASK_HOST_JIT, (REQUIRED_MASK_HOST_JIT & REQUIRED_MASK_VERIFIED_INTERP) == REQUIRED_MASK_VERIFIED_INTERP, (REQUIRED_MASK_VERIFIED_INTERP & RESIDUAL_BROWSER_WASM_JIT) == 0u32, (REQUIRED_MASK_HOST_JIT & RESIDUAL_BROWSER_WASM_JIT) == RESIDUAL_BROWSER_WASM_JIT, (REQUIRED_MASK_VERIFIED_INTERP & REQUIRED_MASK_HOST_JIT) != REQUIRED_MASK_HOST_JIT,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f8431ea695e42d7b6920a5c7389f1e93f39e63a02eddd066df83eb5d1de09d71",
+      "signature": "pub proof fn lemma_residual_mask_hierarchy()",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::lemma_wasm_t2_admission_rejects_any_failed_gate": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_wasm_t2_admission_valid( bytes, tier, disclosure_mask, module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!spec_wasm_t2_header_valid(bytes) || !spec_wasm_t2_disclosures_valid(tier, disclosure_mask) || !spec_wasm_t2_custody_valid( module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ),"
+      ],
+      "sha256": "83fb79d49613fd32c8bca444f0a3b93559809fd058392a7944875ae60fd119a1",
+      "signature": "pub proof fn lemma_wasm_t2_admission_rejects_any_failed_gate( bytes: Seq<u8>, tier: u8, disclosure_mask: u32, module_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_nonzero: bool, is_dev_ci_pubkey: bool, lms_verified: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::lemma_wasm_t2_custody_valid_implies_all_five_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, !is_dev_ci_pubkey, lms_verified,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_wasm_t2_custody_valid( module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ),"
+      ],
+      "sha256": "c5125b2d1919edca40c02b106e965e8977d071f516b6f0e1b6e87d501e16751b",
+      "signature": "pub proof fn lemma_wasm_t2_custody_valid_implies_all_five_invariants( module_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_nonzero: bool, is_dev_ci_pubkey: bool, lms_verified: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::lemma_wasm_t2_custody_zero_digest_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_wasm_t2_digests_nonzero(module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero), !spec_wasm_t2_custody_valid( module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!module_digest_nonzero || !spec_digest_nonzero || !pubkey_nonzero,"
+      ],
+      "sha256": "6b223701839d6165cc6522b4485201ba894d78004ed647aa5b7e1602fbd648c9",
+      "signature": "pub proof fn lemma_wasm_t2_custody_zero_digest_rejected( module_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_nonzero: bool, is_dev_ci_pubkey: bool, lms_verified: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::lemma_wasm_t2_dev_ci_pubkey_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_wasm_t2_custody_valid( module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "is_dev_ci_pubkey,"
+      ],
+      "sha256": "58b43827b781d45f5b91cc70e18c96c5c4dd4f805a63acecd3b45b63294b2a1e",
+      "signature": "pub proof fn lemma_wasm_t2_dev_ci_pubkey_rejected( module_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_nonzero: bool, is_dev_ci_pubkey: bool, lms_verified: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::lemma_wasm_t2_disclosures_invalid_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_wasm_t2_disclosures_valid(tier, disclosure_mask),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!spec_wasm_t2_tier_valid(tier) || ((disclosure_mask & spec_required_disclosure_mask(tier)) != spec_required_disclosure_mask(tier)),"
+      ],
+      "sha256": "3b92a62a023964e121cb44a0046016a28faa6eb5bda4da7e0c06d3e41a8a9409",
+      "signature": "pub proof fn lemma_wasm_t2_disclosures_invalid_rejected(tier: u8, disclosure_mask: u32)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::lemma_wasm_t2_header_invalid_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_wasm_t2_header_valid(bytes),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "bytes.len() < WASM_HEADER_MIN_LEN || bytes.len() > WASM_MAX_MODULE_BYTES || !spec_wasm_magic_ok(bytes) || !spec_wasm_version_ok(bytes),"
+      ],
+      "sha256": "700f97543ca3e8e503f243b0461d79dd9f66fdc8c6447bad072a1edfdf42394d",
+      "signature": "pub proof fn lemma_wasm_t2_header_invalid_rejected(bytes: Seq<u8>)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::lemma_wasm_t2_header_valid_implies_exact_prefix": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "bytes.len() >= WASM_HEADER_MIN_LEN, bytes.len() <= WASM_MAX_MODULE_BYTES, bytes[0] == WASM_MAGIC_0, bytes[1] == WASM_MAGIC_1, bytes[2] == WASM_MAGIC_2, bytes[3] == WASM_MAGIC_3, bytes[4] == WASM_VERSION_0, bytes[5] == WASM_VERSION_1, bytes[6] == WASM_VERSION_2, bytes[7] == WASM_VERSION_3,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_wasm_t2_header_valid(bytes),"
+      ],
+      "sha256": "f15d7ac7ca44437323d474021192bf6a2191f392d36754fa2d3baa980bcd1fcd",
+      "signature": "pub proof fn lemma_wasm_t2_header_valid_implies_exact_prefix(bytes: Seq<u8>)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::lemma_wasm_t2_unverified_lms_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_wasm_t2_custody_valid( module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!lms_verified,"
+      ],
+      "sha256": "bc7b818703daf69c9c87c98864b4e6f9efe2ebcd5305139f5839e84e48566471",
+      "signature": "pub proof fn lemma_wasm_t2_unverified_lms_rejected( module_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_nonzero: bool, is_dev_ci_pubkey: bool, lms_verified: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::verify_wasm_t2_admission": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_wasm_t2_admission_valid( bytes@, tier, disclosure_mask, module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ), match res { Ok(w) => { spec_wasm_t2_admission_valid( bytes@, tier, disclosure_mask, module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ) && spec_header_witness_module_len(spec_admit_witness_header(w)) == bytes@.len() && spec_disclosure_witness_tier(spec_admit_witness_disclosures(w)) == tier && spec_disclosure_witness_mask(spec_admit_witness_disclosures(w)) == disclosure_mask && spec_disclosure_witness_required_mask(spec_admit_witness_disclosures(w)) == spec_required_disclosure_mask(tier) && spec_custody_witness_module_digest_nonzero(spec_admit_witness_custody(w)) && spec_custody_witness_spec_digest_nonzero(spec_admit_witness_custody(w)) && spec_custody_witness_pubkey_nonzero(spec_admit_witness_custody(w)) && spec_custody_witness_non_dev_ci_pubkey(spec_admit_witness_custody(w)) && spec_custody_witness_lms_verified(spec_admit_witness_custody(w)) }, Err(err) => { !spec_wasm_t2_admission_valid( bytes@, tier, disclosure_mask, module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ) && ( (!spec_wasm_t2_header_valid(bytes@) && (err == CoreWasmT2Error::ModuleTooShort || err == CoreWasmT2Error::ModuleTooLarge || err == CoreWasmT2Error::BadWasmMagic || err == CoreWasmT2Error::BadWasmVersion)) || (spec_wasm_t2_header_valid(bytes@) && !spec_wasm_t2_disclosures_valid(tier, disclosure_mask) && (err == CoreWasmT2Error::InvalidExecutionTier || err == CoreWasmT2Error::MissingMandatoryResidualDisclosure)) || (spec_wasm_t2_header_valid(bytes@) && spec_wasm_t2_disclosures_valid(tier, disclosure_mask) && !spec_wasm_t2_custody_valid( module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ) && (err == CoreWasmT2Error::ZeroModuleDigest || err == CoreWasmT2Error::ZeroSpecDigest || err == CoreWasmT2Error::ZeroPubkeyDigest || err == CoreWasmT2Error::DevCiPubkeyForbidden || err == CoreWasmT2Error::LmsSignatureNotVerified)) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "57c957ef5cc23a501b8112b63a81ba779b844b4e6ca47190bdad873498e65e3c",
+      "signature": "pub fn verify_wasm_t2_admission( bytes: &[u8], tier: u8, disclosure_mask: u32, module_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_nonzero: bool, is_dev_ci_pubkey: bool, lms_verified: bool, ) -> Result<VerifiedWasmT2AdmitWitness, CoreWasmT2Error>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::verify_wasm_t2_custody": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_wasm_t2_custody_valid( module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ), match res { Ok(w) => { spec_wasm_t2_custody_valid( module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ) && spec_custody_witness_module_digest_nonzero(w) && spec_custody_witness_spec_digest_nonzero(w) && spec_custody_witness_pubkey_nonzero(w) && spec_custody_witness_non_dev_ci_pubkey(w) && spec_custody_witness_lms_verified(w) }, Err(err) => { !spec_wasm_t2_custody_valid( module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ) && ( (err == CoreWasmT2Error::ZeroModuleDigest && !module_digest_nonzero) || (err == CoreWasmT2Error::ZeroSpecDigest && module_digest_nonzero && !spec_digest_nonzero) || (err == CoreWasmT2Error::ZeroPubkeyDigest && module_digest_nonzero && spec_digest_nonzero && !pubkey_nonzero) || (err == CoreWasmT2Error::DevCiPubkeyForbidden && module_digest_nonzero && spec_digest_nonzero && pubkey_nonzero && is_dev_ci_pubkey) || (err == CoreWasmT2Error::LmsSignatureNotVerified && module_digest_nonzero && spec_digest_nonzero && pubkey_nonzero && !is_dev_ci_pubkey && !lms_verified) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "566667969417356538eba6c3f055b71c03a6306293e574f355b3f69af94e91b9",
+      "signature": "pub fn verify_wasm_t2_custody( module_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_nonzero: bool, is_dev_ci_pubkey: bool, lms_verified: bool, ) -> Result<VerifiedWasmT2CustodyWitness, CoreWasmT2Error>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::verify_wasm_t2_disclosures": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_wasm_t2_disclosures_valid(tier, disclosure_mask), match res { Ok(w) => { spec_wasm_t2_disclosures_valid(tier, disclosure_mask) && spec_disclosure_witness_tier(w) == tier && spec_disclosure_witness_mask(w) == disclosure_mask && spec_disclosure_witness_required_mask(w) == spec_required_disclosure_mask(tier) && ((disclosure_mask & spec_disclosure_witness_required_mask(w)) == spec_disclosure_witness_required_mask(w)) }, Err(err) => { !spec_wasm_t2_disclosures_valid(tier, disclosure_mask) && ( (err == CoreWasmT2Error::InvalidExecutionTier && !spec_wasm_t2_tier_valid(tier)) || (err == CoreWasmT2Error::MissingMandatoryResidualDisclosure && spec_wasm_t2_tier_valid(tier) && ((disclosure_mask & spec_required_disclosure_mask(tier)) != spec_required_disclosure_mask(tier))) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d231ac1f39bc35c1d21e8241007e633641d9b9e97db877d3774d31d450045ba6",
+      "signature": "pub fn verify_wasm_t2_disclosures( tier: u8, disclosure_mask: u32, ) -> Result<VerifiedWasmT2DisclosureWitness, CoreWasmT2Error>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::verify_wasm_t2_header": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_wasm_t2_header_valid(bytes@), match res { Ok(w) => { spec_wasm_t2_header_valid(bytes@) && spec_header_witness_module_len(w) == bytes@.len() && spec_header_witness_module_len(w) >= WASM_HEADER_MIN_LEN && spec_header_witness_module_len(w) <= WASM_MAX_MODULE_BYTES && bytes@[0] == WASM_MAGIC_0 && bytes@[1] == WASM_MAGIC_1 && bytes@[2] == WASM_MAGIC_2 && bytes@[3] == WASM_MAGIC_3 && bytes@[4] == WASM_VERSION_0 && bytes@[5] == WASM_VERSION_1 && bytes@[6] == WASM_VERSION_2 && bytes@[7] == WASM_VERSION_3 }, Err(err) => { !spec_wasm_t2_header_valid(bytes@) && ( (err == CoreWasmT2Error::ModuleTooShort && bytes@.len() < WASM_HEADER_MIN_LEN) || (err == CoreWasmT2Error::ModuleTooLarge && bytes@.len() > WASM_MAX_MODULE_BYTES) || (err == CoreWasmT2Error::BadWasmMagic && bytes@.len() >= WASM_HEADER_MIN_LEN && bytes@.len() <= WASM_MAX_MODULE_BYTES && !spec_wasm_magic_ok(bytes@)) || (err == CoreWasmT2Error::BadWasmVersion && bytes@.len() >= WASM_HEADER_MIN_LEN && bytes@.len() <= WASM_MAX_MODULE_BYTES && spec_wasm_magic_ok(bytes@) && !spec_wasm_version_ok(bytes@)) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5b656c781e33b9bdaabd9b267e4da3f0929048d2169c11e52b53ee25f982df35",
+      "signature": "pub fn verify_wasm_t2_header(bytes: &[u8]) -> Result<VerifiedWasmT2HeaderWitness, CoreWasmT2Error>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
     "lib::text_early_cutoff::Blake3HasherNoStd::default": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -21543,6 +22154,132 @@
       "definition": "pub open spec fn spec_targets_in_bounds(targets: Seq<WasmCtrlTarget>, ops_len: int) -> bool { ops_len <= targets.len() && (forall|i: int| 0 <= i < ops_len ==> (#[trigger] targets[i]).end_pc < ops_len && (!targets[i].has_else || targets[i].else_pc < ops_len)) }",
       "sha256": "b67fe60e4fd779402d4734d2d4a237868e5ba7be4e01d798b2b24fd2a1d75743",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_interp_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_admit_witness_custody": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_admit_witness_custody( w: VerifiedWasmT2AdmitWitness, ) -> VerifiedWasmT2CustodyWitness { w.custody }",
+      "sha256": "fd8e24ccb7ceb74f651b67558ec38a2d4e4c28a1157c4193344bd7cf811ccbc5",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_admit_witness_disclosures": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_admit_witness_disclosures( w: VerifiedWasmT2AdmitWitness, ) -> VerifiedWasmT2DisclosureWitness { w.disclosures }",
+      "sha256": "7e3e5c92f09c2a2bbff6917323a3f3a944e4c08dfd972ecde53476d61c63a0f0",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_admit_witness_header": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_admit_witness_header( w: VerifiedWasmT2AdmitWitness, ) -> VerifiedWasmT2HeaderWitness { w.header }",
+      "sha256": "7a7598d9b3b4352c4333a3a61231b6ad46fe12dec31cb3da5cf0f64f47f09e48",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_custody_witness_lms_verified": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_custody_witness_lms_verified(w: VerifiedWasmT2CustodyWitness) -> bool { w.lms_verified }",
+      "sha256": "fd512b422ba6cefd6f678f5ebc5195fde344d4292bdf32b150427683d0be6ea2",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_custody_witness_module_digest_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_custody_witness_module_digest_nonzero( w: VerifiedWasmT2CustodyWitness, ) -> bool { w.module_digest_nonzero }",
+      "sha256": "cd8fa2e9605156f225b97a7c82618e7985345bdb3363952d63efdc86b31c871c",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_custody_witness_non_dev_ci_pubkey": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_custody_witness_non_dev_ci_pubkey(w: VerifiedWasmT2CustodyWitness) -> bool { w.non_dev_ci_pubkey }",
+      "sha256": "1caa342c62e0137cb715b004ea6be9d8e7a843f42c51fd9de58ef05eec2ef6e0",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_custody_witness_pubkey_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_custody_witness_pubkey_nonzero(w: VerifiedWasmT2CustodyWitness) -> bool { w.pubkey_nonzero }",
+      "sha256": "e2479afcb8f2c0d4cc4a3ff790e7353d1b67a923f736be0eedfbf8931ba7658d",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_custody_witness_spec_digest_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_custody_witness_spec_digest_nonzero( w: VerifiedWasmT2CustodyWitness, ) -> bool { w.spec_digest_nonzero }",
+      "sha256": "bcf5ccc99c4751868b17d3af222cc50789e194050d13e95cd0aa48e8c95e4ad5",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_disclosure_witness_mask": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_disclosure_witness_mask(w: VerifiedWasmT2DisclosureWitness) -> u32 { w.disclosure_mask }",
+      "sha256": "cabafb03b8353d37f75ce8311cb401b43ee8ab22326c1cb2459dc366a9027b05",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_disclosure_witness_required_mask": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_disclosure_witness_required_mask(w: VerifiedWasmT2DisclosureWitness) -> u32 { w.required_mask }",
+      "sha256": "6469d0670c431bf7c6069817c493a56423758015cd9453ea299b86411b320f57",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_disclosure_witness_tier": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_disclosure_witness_tier(w: VerifiedWasmT2DisclosureWitness) -> u8 { w.tier }",
+      "sha256": "6dee408f4bde7d566f47e939219b8faf3adf14ad4e30883cac672d00e934f773",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_header_witness_module_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_header_witness_module_len(w: VerifiedWasmT2HeaderWitness) -> usize { w.module_len }",
+      "sha256": "3770ce2fa5724d0d02b27c859cf2a93406bc6a750858638031ee8fb1e3b3df64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_required_disclosure_mask": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_required_disclosure_mask(tier: u8) -> u32 { if tier == WASM_T2_TIER_VERIFIED_INTERP { REQUIRED_MASK_VERIFIED_INTERP } else if tier == WASM_T2_TIER_HOST_JIT { REQUIRED_MASK_HOST_JIT } else { 0u32 } }",
+      "sha256": "fbb928732fcf2bdfecf769d4eb9ceb45229178f0ada7943e9b08a87bade601c7",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_wasm_magic_ok": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_wasm_magic_ok(bytes: Seq<u8>) -> bool { bytes.len() >= WASM_HEADER_MIN_LEN && bytes[0] == WASM_MAGIC_0 && bytes[1] == WASM_MAGIC_1 && bytes[2] == WASM_MAGIC_2 && bytes[3] == WASM_MAGIC_3 }",
+      "sha256": "d79d580e6596d3d9ce91da57299a6c007782196ffb9294f270cc2d5840d637b3",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_wasm_t2_admission_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_wasm_t2_admission_valid( bytes: Seq<u8>, tier: u8, disclosure_mask: u32, module_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_nonzero: bool, is_dev_ci_pubkey: bool, lms_verified: bool, ) -> bool { spec_wasm_t2_header_valid(bytes) && spec_wasm_t2_disclosures_valid(tier, disclosure_mask) && spec_wasm_t2_custody_valid( module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero, is_dev_ci_pubkey, lms_verified, ) }",
+      "sha256": "c38b15243ed098bc0dceae7314623c13c7ada70db64638d74b39e98d08ec965a",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_wasm_t2_custody_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_wasm_t2_custody_valid( module_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_nonzero: bool, is_dev_ci_pubkey: bool, lms_verified: bool, ) -> bool { spec_wasm_t2_digests_nonzero(module_digest_nonzero, spec_digest_nonzero, pubkey_nonzero) && !is_dev_ci_pubkey && lms_verified }",
+      "sha256": "ba481295fdaddfd61610cba9b709e3ec93c3794ce18d770135b0aef22b1aac2c",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_wasm_t2_digests_nonzero": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_wasm_t2_digests_nonzero( module_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_nonzero: bool, ) -> bool { module_digest_nonzero && spec_digest_nonzero && pubkey_nonzero }",
+      "sha256": "de809f33f98c630b7566baedbb3840054b2b2b5c1dd36b7bad01b343cfbdca1e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_wasm_t2_disclosures_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_wasm_t2_disclosures_valid(tier: u8, disclosure_mask: u32) -> bool { spec_wasm_t2_tier_valid(tier) && ((disclosure_mask & spec_required_disclosure_mask(tier)) == spec_required_disclosure_mask(tier)) }",
+      "sha256": "95b1107d43f2b4a460b12b65dd093b0f680f6ed4f6d68a6d926f1d18b734e963",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_wasm_t2_header_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_wasm_t2_header_valid(bytes: Seq<u8>) -> bool { bytes.len() >= WASM_HEADER_MIN_LEN && bytes.len() <= WASM_MAX_MODULE_BYTES && spec_wasm_magic_ok(bytes) && spec_wasm_version_ok(bytes) }",
+      "sha256": "4ff04b95bb2831474c63231a1d664641e84180677b3ffd16336b710d28320662",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_wasm_t2_tier_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_wasm_t2_tier_valid(tier: u8) -> bool { tier == WASM_T2_TIER_VERIFIED_INTERP || tier == WASM_T2_TIER_HOST_JIT }",
+      "sha256": "bbc55ceff898a91e78c5b0c39efcf6208544154f29698d3ee8165554c1c322cd",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
+    },
+    "lib::tcb_parsers::wasm_t2_admit_core::spec_wasm_version_ok": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_wasm_version_ok(bytes: Seq<u8>) -> bool { bytes.len() >= WASM_HEADER_MIN_LEN && bytes[4] == WASM_VERSION_0 && bytes[5] == WASM_VERSION_1 && bytes[6] == WASM_VERSION_2 && bytes[7] == WASM_VERSION_3 }",
+      "sha256": "140afbbc99c9ed35669f78595fcd4d14093fdaa3110f6543e6d4fac69c8a02aa",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs"
     },
     "lib::text_early_cutoff::spec_is_zero32": {
       "attributes": [],
