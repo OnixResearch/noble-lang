@@ -2,6 +2,7 @@
 //! and Triple-Kernel Release Admission Cores (`noble-pcc-elf-core::tcb_parsers`).
 
 pub mod base_olean_stage_core;
+pub mod cap_trampoline_core;
 pub mod elf_so_audit_core;
 pub mod export_dag_parse_core;
 pub mod lean_kernel_policy_core;
