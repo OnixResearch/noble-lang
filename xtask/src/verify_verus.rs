@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 2840;
+pub const MIN_VERIFIED_COUNT: u64 = 2870;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -435,6 +435,21 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::npkg_v3_manifest_core::VerifiedManifestEntryWitness::max_entries",
     "lib::npkg_v3_manifest_core::VerifiedManifestEntryWitness::symbol_digest",
     "lib::npkg_v3_manifest_core::VerifiedManifestEntryWitness::meaning_digest",
+    "lib::option_b_receipt_core::verify_option_b_digest_nonzero",
+    "lib::option_b_receipt_core::verify_option_b_triple_kernel_quorum",
+    "lib::option_b_receipt_core::verify_option_b_custody_digests",
+    "lib::option_b_receipt_core::verify_option_b_receipt_witness",
+    "lib::option_b_receipt_core::lemma_receipt_wrong_nanoda_stack_rejected",
+    "lib::option_b_receipt_core::lemma_receipt_missing_kernel_quorum_rejected",
+    "lib::option_b_receipt_core::lemma_receipt_excess_axioms_rejected",
+    "lib::option_b_receipt_core::lemma_receipt_zero_custody_digest_rejected",
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::nanoda_stack_bytes",
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::nanoda_decls",
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::con_ron_decls",
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::axiom_count",
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::artifact_blake3",
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::export_blake3",
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::base_closure_blake3",
     "lib::text_early_cutoff::Blake3HasherNoStd::default",
     "lib::text_early_cutoff::Blake3HasherNoStd::new",
     "lib::text_early_cutoff::Blake3HasherNoStd::update",

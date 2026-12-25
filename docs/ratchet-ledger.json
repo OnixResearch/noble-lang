@@ -29,8 +29,8 @@
     }
   },
   "proof_floors": {
-    "compile_fail_proofs_min": 52,
-    "type_tripwires_min": 25,
-    "ouroboros_store_tcb_nodes_min": 46
+    "compile_fail_proofs_min": 60,
+    "type_tripwires_min": 30,
+    "ouroboros_store_tcb_nodes_min": 52
   }
 }

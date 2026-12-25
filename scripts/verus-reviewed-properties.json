@@ -1958,6 +1958,110 @@
       "sha256": "482d001acd5c87e624dc0a2b37bf053df0c570e8f4aa8cb459dbe8184b849209",
       "source": "crates/noble-pcc-elf-core/src/option_b_ndjson_core.rs"
     },
+    "lib::option_b_receipt_core::ERR_RECEIPT_CON_RON_FAILED": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_RECEIPT_CON_RON_FAILED: u32 = 3u32;",
+      "sha256": "4ef765d3298c4d4d06afc37854288417ee9c03e0f15f3ef03e0662912dd02137",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::ERR_RECEIPT_EXCESS_AXIOMS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_RECEIPT_EXCESS_AXIOMS: u32 = 6u32;",
+      "sha256": "ce2040a92fd126f94f64f8645af9ac042f141ff13a1ae654a363977afc23eda4",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::ERR_RECEIPT_PARANOID_FAILED": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_RECEIPT_PARANOID_FAILED: u32 = 5u32;",
+      "sha256": "a3b7ebf58ca29f6cd7b2e7cea56a36f19324d95e7b61243d4dfa9e460f883c1a",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::ERR_RECEIPT_WRONG_NANODA_STACK": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_RECEIPT_WRONG_NANODA_STACK: u32 = 1u32;",
+      "sha256": "eb5f9a2c4f4b131f44c2f74f65bf331208c5e70a98e0ce8ad3c387c711ed8e0c",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::ERR_RECEIPT_ZERO_ARTIFACT_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_RECEIPT_ZERO_ARTIFACT_DIGEST: u32 = 8u32;",
+      "sha256": "4cad676ef877dcf0f10d0024ffced070574139cc5760358c0f056575c988fb29",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::ERR_RECEIPT_ZERO_BASE_CLOSURE_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_RECEIPT_ZERO_BASE_CLOSURE_DIGEST: u32 = 10u32;",
+      "sha256": "e044ce752d3a70cbb22323576331561e2f517f7c879611a388d5d3a3520bb3a5",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::ERR_RECEIPT_ZERO_CON_RON_DECLS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_RECEIPT_ZERO_CON_RON_DECLS: u32 = 4u32;",
+      "sha256": "808380dccddd632fd49c1c42ce19bd7ed30ac8bb64fab3476e32afefa3a48af4",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::ERR_RECEIPT_ZERO_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_RECEIPT_ZERO_DIGEST: u32 = 7u32;",
+      "sha256": "84d04de138f603474aee9e056b57dd49d47b6f9133a5a92e81a45fd95da6d0c9",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::ERR_RECEIPT_ZERO_EXPORT_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_RECEIPT_ZERO_EXPORT_DIGEST: u32 = 9u32;",
+      "sha256": "57fec3a1835a69f0deb827909c1e15a0b426f8e0b35aacc60d45ef268fc757d3",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::ERR_RECEIPT_ZERO_NANODA_DECLS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ERR_RECEIPT_ZERO_NANODA_DECLS: u32 = 2u32;",
+      "sha256": "aaa9e42712a5e62f8e44d6f856a183dbbdca5c510e0e1d7c6a40d81d08ea84a5",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::OPTB_RECEIPT_DIGEST_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_RECEIPT_DIGEST_BYTES: usize = 32usize;",
+      "sha256": "5c39edd02c1a7d6f9863929f30e7584a16e8471d07108e9253fafa6942ab5b54",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::OPTB_RECEIPT_MAX_AXIOMS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_RECEIPT_MAX_AXIOMS: usize = 3usize;",
+      "sha256": "1e50e6f2763e681b7290186edfb20d272224256dc226e55ec369af9a506f3459",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::OPTB_RECEIPT_NANODA_STACK_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_RECEIPT_NANODA_STACK_BYTES: u64 = 8_388_608u64;",
+      "sha256": "fcda2d2e55f88cc893f3814adeb5c57cc864f990e855c4d6c807c82ed2263b55",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
     "lib::ouroboros_binding_core::OUROBOROS_DAG_MIN_NODES": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -10310,6 +10414,209 @@
       "signature": "pub fn verify_ndjson_line_frame( line: &[u8], max_line_bytes: usize, ) -> Result<VerifiedNdjsonLineFrame, NdjsonCoreError>",
       "source": "crates/noble-pcc-elf-core/src/option_b_ndjson_core.rs"
     },
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::artifact_blake3": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_receipt_witness_artifact_blake3(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1c090f2bd46d24f3f41e3948270e365ab813cc5c5d597a78db0999def184af68",
+      "signature": "pub const fn artifact_blake3(&self) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::axiom_count": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_receipt_witness_axiom_count(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8f3310ca11a1312c677b7a7e5738238fcf80b0233a50495695610ecee488f05f",
+      "signature": "pub const fn axiom_count(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::base_closure_blake3": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_receipt_witness_base_closure_blake3(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b76a1badb17242c0614f997d4dfa2c7f23be1cb9e9369dd30b48bf9340ac668c",
+      "signature": "pub const fn base_closure_blake3(&self) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::con_ron_decls": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_receipt_witness_con_ron_decls(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "cbb072fd9ef8592873b045f5031068ae13cf5108fccc32106574c23f225000be",
+      "signature": "pub const fn con_ron_decls(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::export_blake3": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_receipt_witness_export_blake3(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b20544131a92d481256b99a7264eb149c35e7c06f6f7d7f4587c78236b715d77",
+      "signature": "pub const fn export_blake3(&self) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::nanoda_decls": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_receipt_witness_nanoda_decls(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8dafe70f2f0feb3c6676278902d28afd3ad94eec128d4cd960d88d2ccdb04320",
+      "signature": "pub const fn nanoda_decls(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::VerifiedOptionBReceiptWitness::nanoda_stack_bytes": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_receipt_witness_nanoda_stack_bytes(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7622207fb87463891812d43867b6da4576e7aeb2ea5e6fe159ed4af2835497d3",
+      "signature": "pub const fn nanoda_stack_bytes(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::lemma_receipt_excess_axioms_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_triple_kernel_quorum( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, ), !spec_option_b_receipt_witness_valid( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, artifact_blake3, export_blake3, base_closure_blake3, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "axiom_count > OPTB_RECEIPT_MAX_AXIOMS,"
+      ],
+      "sha256": "913a59a2822997c9ef218ef0ee82c2f0388ab8113d0a59c26609e69a2705153f",
+      "signature": "pub proof fn lemma_receipt_excess_axioms_rejected( nanoda_stack_bytes: u64, nanoda_decls: u64, con_ron_passed: bool, con_ron_decls: u64, paranoid_passed: bool, axiom_count: usize, artifact_blake3: [u8; 32], export_blake3: [u8; 32], base_closure_blake3: [u8; 32], )",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::lemma_receipt_missing_kernel_quorum_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_triple_kernel_quorum( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, ), !spec_option_b_receipt_witness_valid( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, artifact_blake3, export_blake3, base_closure_blake3, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "nanoda_decls == 0u64 || !con_ron_passed || con_ron_decls == 0u64 || !paranoid_passed,"
+      ],
+      "sha256": "18fdf5372ae89c0d733e75a20ef106bcc19b5074508f5d8b48409cf74a2641d8",
+      "signature": "pub proof fn lemma_receipt_missing_kernel_quorum_rejected( nanoda_stack_bytes: u64, nanoda_decls: u64, con_ron_passed: bool, con_ron_decls: u64, paranoid_passed: bool, axiom_count: usize, artifact_blake3: [u8; 32], export_blake3: [u8; 32], base_closure_blake3: [u8; 32], )",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::lemma_receipt_wrong_nanoda_stack_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_triple_kernel_quorum( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, ), !spec_option_b_receipt_witness_valid( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, artifact_blake3, export_blake3, base_closure_blake3, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "nanoda_stack_bytes != OPTB_RECEIPT_NANODA_STACK_BYTES,"
+      ],
+      "sha256": "09ad1aab821528a5c03731ef6519daaf8dce18e619246fbab539f88beb67e87c",
+      "signature": "pub proof fn lemma_receipt_wrong_nanoda_stack_rejected( nanoda_stack_bytes: u64, nanoda_decls: u64, con_ron_passed: bool, con_ron_decls: u64, paranoid_passed: bool, axiom_count: usize, artifact_blake3: [u8; 32], export_blake3: [u8; 32], base_closure_blake3: [u8; 32], )",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::lemma_receipt_zero_custody_digest_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_custody_digests_valid( artifact_blake3@, export_blake3@, base_closure_blake3@, ), !spec_option_b_receipt_witness_valid( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, artifact_blake3, export_blake3, base_closure_blake3, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_digest32_all_zero(artifact_blake3@) || spec_digest32_all_zero(export_blake3@) || spec_digest32_all_zero(base_closure_blake3@),"
+      ],
+      "sha256": "96d770e2472c521681275f92d433cc08425651dfd1e0f66976dfe4432cade7d7",
+      "signature": "pub proof fn lemma_receipt_zero_custody_digest_rejected( nanoda_stack_bytes: u64, nanoda_decls: u64, con_ron_passed: bool, con_ron_decls: u64, paranoid_passed: bool, axiom_count: usize, artifact_blake3: [u8; 32], export_blake3: [u8; 32], base_closure_blake3: [u8; 32], )",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::verify_option_b_custody_digests": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_custody_digests_valid( artifact_blake3@, export_blake3@, base_closure_blake3@, ), match res { Ok(()) => { spec_digest32_nonzero(artifact_blake3@) && spec_digest32_nonzero(export_blake3@) && spec_digest32_nonzero(base_closure_blake3@) }, Err(code) => { !spec_custody_digests_valid( artifact_blake3@, export_blake3@, base_closure_blake3@, ) && ( (code == ERR_RECEIPT_ZERO_ARTIFACT_DIGEST && !spec_digest32_nonzero(artifact_blake3@) && spec_digest32_all_zero(artifact_blake3@)) || (code == ERR_RECEIPT_ZERO_EXPORT_DIGEST && spec_digest32_nonzero(artifact_blake3@) && !spec_digest32_nonzero(export_blake3@) && spec_digest32_all_zero(export_blake3@)) || (code == ERR_RECEIPT_ZERO_BASE_CLOSURE_DIGEST && spec_digest32_nonzero(artifact_blake3@) && spec_digest32_nonzero(export_blake3@) && !spec_digest32_nonzero(base_closure_blake3@) && spec_digest32_all_zero(base_closure_blake3@)) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1acb16900adeb64e9cda9f65e03635a85694eaa930633ac1163888dd806afe00",
+      "signature": "pub fn verify_option_b_custody_digests( artifact_blake3: &[u8; 32], export_blake3: &[u8; 32], base_closure_blake3: &[u8; 32], ) -> Result<(), u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::verify_option_b_digest_nonzero": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_digest32_nonzero(d@), match res { Ok(()) => spec_digest32_nonzero(d@), Err(code) => { code == ERR_RECEIPT_ZERO_DIGEST && !spec_digest32_nonzero(d@) && spec_digest32_all_zero(d@) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "2a4f187a88d7e8ccdce4937be97921571f2912061393c3d02485f3c566a0553e",
+      "signature": "pub fn verify_option_b_digest_nonzero(d: &[u8; 32]) -> Result<(), u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::verify_option_b_receipt_witness": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_option_b_receipt_witness_valid( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, artifact_blake3, export_blake3, base_closure_blake3, ), match res { Ok(w) => { spec_triple_kernel_quorum( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, ) && spec_custody_digests_valid( artifact_blake3@, export_blake3@, base_closure_blake3@, ) && spec_receipt_witness_nanoda_stack_bytes(w) == nanoda_stack_bytes && spec_receipt_witness_nanoda_stack_bytes(w) == OPTB_RECEIPT_NANODA_STACK_BYTES && spec_receipt_witness_nanoda_decls(w) == nanoda_decls && spec_receipt_witness_nanoda_decls(w) > 0u64 && spec_receipt_witness_con_ron_decls(w) == con_ron_decls && spec_receipt_witness_con_ron_decls(w) > 0u64 && spec_receipt_witness_axiom_count(w) == axiom_count && spec_receipt_witness_axiom_count(w) <= OPTB_RECEIPT_MAX_AXIOMS && spec_receipt_witness_artifact_blake3(w) == artifact_blake3 && spec_receipt_witness_export_blake3(w) == export_blake3 && spec_receipt_witness_base_closure_blake3(w) == base_closure_blake3 && spec_digest32_nonzero(spec_receipt_witness_artifact_blake3(w)@) && spec_digest32_nonzero(spec_receipt_witness_export_blake3(w)@) && spec_digest32_nonzero(spec_receipt_witness_base_closure_blake3(w)@) }, Err(code) => { !spec_option_b_receipt_witness_valid( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, artifact_blake3, export_blake3, base_closure_blake3, ) && ( (code == ERR_RECEIPT_WRONG_NANODA_STACK && nanoda_stack_bytes != OPTB_RECEIPT_NANODA_STACK_BYTES) || (code == ERR_RECEIPT_ZERO_NANODA_DECLS && nanoda_stack_bytes == OPTB_RECEIPT_NANODA_STACK_BYTES && nanoda_decls == 0u64) || (code == ERR_RECEIPT_CON_RON_FAILED && nanoda_stack_bytes == OPTB_RECEIPT_NANODA_STACK_BYTES && nanoda_decls > 0u64 && !con_ron_passed) || (code == ERR_RECEIPT_ZERO_CON_RON_DECLS && nanoda_stack_bytes == OPTB_RECEIPT_NANODA_STACK_BYTES && nanoda_decls > 0u64 && con_ron_passed && con_ron_decls == 0u64) || (code == ERR_RECEIPT_PARANOID_FAILED && nanoda_stack_bytes == OPTB_RECEIPT_NANODA_STACK_BYTES && nanoda_decls > 0u64 && con_ron_passed && con_ron_decls > 0u64 && !paranoid_passed) || (code == ERR_RECEIPT_EXCESS_AXIOMS && nanoda_stack_bytes == OPTB_RECEIPT_NANODA_STACK_BYTES && nanoda_decls > 0u64 && con_ron_passed && con_ron_decls > 0u64 && paranoid_passed && axiom_count > OPTB_RECEIPT_MAX_AXIOMS) || (code == ERR_RECEIPT_ZERO_ARTIFACT_DIGEST && spec_triple_kernel_quorum( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, ) && !spec_digest32_nonzero(artifact_blake3@)) || (code == ERR_RECEIPT_ZERO_EXPORT_DIGEST && spec_triple_kernel_quorum( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, ) && spec_digest32_nonzero(artifact_blake3@) && !spec_digest32_nonzero(export_blake3@)) || (code == ERR_RECEIPT_ZERO_BASE_CLOSURE_DIGEST && spec_triple_kernel_quorum( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, ) && spec_digest32_nonzero(artifact_blake3@) && spec_digest32_nonzero(export_blake3@) && !spec_digest32_nonzero(base_closure_blake3@)) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9d45bd5f1a1ddc477ba3d90a6f1f4b9e0b5934e354122e41dc67acaa18d8b827",
+      "signature": "pub fn verify_option_b_receipt_witness( nanoda_stack_bytes: u64, nanoda_decls: u64, con_ron_passed: bool, con_ron_decls: u64, paranoid_passed: bool, axiom_count: usize, artifact_blake3: [u8; 32], export_blake3: [u8; 32], base_closure_blake3: [u8; 32], ) -> Result<VerifiedOptionBReceiptWitness, u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::verify_option_b_triple_kernel_quorum": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_triple_kernel_quorum( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, ), match res { Ok(()) => { nanoda_stack_bytes == OPTB_RECEIPT_NANODA_STACK_BYTES && nanoda_decls > 0u64 && con_ron_passed && con_ron_decls > 0u64 && paranoid_passed && axiom_count <= OPTB_RECEIPT_MAX_AXIOMS }, Err(code) => { !spec_triple_kernel_quorum( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, ) && ( (code == ERR_RECEIPT_WRONG_NANODA_STACK && nanoda_stack_bytes != OPTB_RECEIPT_NANODA_STACK_BYTES) || (code == ERR_RECEIPT_ZERO_NANODA_DECLS && nanoda_stack_bytes == OPTB_RECEIPT_NANODA_STACK_BYTES && nanoda_decls == 0u64) || (code == ERR_RECEIPT_CON_RON_FAILED && nanoda_stack_bytes == OPTB_RECEIPT_NANODA_STACK_BYTES && nanoda_decls > 0u64 && !con_ron_passed) || (code == ERR_RECEIPT_ZERO_CON_RON_DECLS && nanoda_stack_bytes == OPTB_RECEIPT_NANODA_STACK_BYTES && nanoda_decls > 0u64 && con_ron_passed && con_ron_decls == 0u64) || (code == ERR_RECEIPT_PARANOID_FAILED && nanoda_stack_bytes == OPTB_RECEIPT_NANODA_STACK_BYTES && nanoda_decls > 0u64 && con_ron_passed && con_ron_decls > 0u64 && !paranoid_passed) || (code == ERR_RECEIPT_EXCESS_AXIOMS && nanoda_stack_bytes == OPTB_RECEIPT_NANODA_STACK_BYTES && nanoda_decls > 0u64 && con_ron_passed && con_ron_decls > 0u64 && paranoid_passed && axiom_count > OPTB_RECEIPT_MAX_AXIOMS) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6de1eca89ff7ccc4fd63f732619e91d06b1c1a57dba1707b028c67cf0b88a312",
+      "signature": "pub fn verify_option_b_triple_kernel_quorum( nanoda_stack_bytes: u64, nanoda_decls: u64, con_ron_passed: bool, con_ron_decls: u64, paranoid_passed: bool, axiom_count: usize, ) -> Result<(), u32>",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
     "lib::ouroboros_binding_core::GenesisCodeBoundWitness::code_len": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_genesis_witness_code_len(*self)))]"
@@ -18280,6 +18587,78 @@
       "definition": "pub closed spec fn spec_verified_ndjson_object_start(f: VerifiedNdjsonLineFrame) -> usize { f.object_start }",
       "sha256": "b2603db4a8e04082de57e3bfad22c38ac30641a4a8cb66cc09b732ea2ead07f9",
       "source": "crates/noble-pcc-elf-core/src/option_b_ndjson_core.rs"
+    },
+    "lib::option_b_receipt_core::spec_custody_digests_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_custody_digests_valid( artifact_blake3: Seq<u8>, export_blake3: Seq<u8>, base_closure_blake3: Seq<u8>, ) -> bool { spec_digest32_nonzero(artifact_blake3) && spec_digest32_nonzero(export_blake3) && spec_digest32_nonzero(base_closure_blake3) }",
+      "sha256": "1e6d37caeaf294b222240a9cb868b06d8265e31b0cab29c057deec97ad5fcecf",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::spec_digest32_all_zero": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_digest32_all_zero(d: Seq<u8>) -> bool { d.len() == OPTB_RECEIPT_DIGEST_BYTES as int && (forall|k: int| 0 <= k < OPTB_RECEIPT_DIGEST_BYTES as int ==> #[trigger] d[k] == 0u8) }",
+      "sha256": "2cdd939728deabd382019e1d9e643c51a1979c81efa44f1152fd4b70fe60cb3e",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::spec_digest32_nonzero": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_digest32_nonzero(d: Seq<u8>) -> bool { d.len() == OPTB_RECEIPT_DIGEST_BYTES as int && exists|k: int| 0 <= k < OPTB_RECEIPT_DIGEST_BYTES as int && #[trigger] d[k] != 0u8 }",
+      "sha256": "f2562eb6c497e656ebbaec301177f8f769baacac3b37344f15cd37fca8e14ad1",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::spec_option_b_receipt_witness_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_option_b_receipt_witness_valid( nanoda_stack_bytes: u64, nanoda_decls: u64, con_ron_passed: bool, con_ron_decls: u64, paranoid_passed: bool, axiom_count: usize, artifact_blake3: [u8; 32], export_blake3: [u8; 32], base_closure_blake3: [u8; 32], ) -> bool { spec_triple_kernel_quorum( nanoda_stack_bytes, nanoda_decls, con_ron_passed, con_ron_decls, paranoid_passed, axiom_count, ) && spec_custody_digests_valid( artifact_blake3@, export_blake3@, base_closure_blake3@, ) }",
+      "sha256": "0a110868f93077e5831339aa18118484a20600139fd2d9646a4e4f74bde4216a",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::spec_receipt_witness_artifact_blake3": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_receipt_witness_artifact_blake3( w: VerifiedOptionBReceiptWitness, ) -> [u8; 32] { w.artifact_blake3 }",
+      "sha256": "29146cfcb9e519b5815b63e2937f039a72f79ed977273e210c1a0e4cec47d6ac",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::spec_receipt_witness_axiom_count": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_receipt_witness_axiom_count( w: VerifiedOptionBReceiptWitness, ) -> usize { w.axiom_count }",
+      "sha256": "3946fcdd91430c91dea1a619dd2223667ae6527d131a3c64e54a745c894a0e83",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::spec_receipt_witness_base_closure_blake3": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_receipt_witness_base_closure_blake3( w: VerifiedOptionBReceiptWitness, ) -> [u8; 32] { w.base_closure_blake3 }",
+      "sha256": "b980bb0596415846409e55be9c1ecb579c203ebd3f6e3f139c2c60f7056c54bd",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::spec_receipt_witness_con_ron_decls": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_receipt_witness_con_ron_decls( w: VerifiedOptionBReceiptWitness, ) -> u64 { w.con_ron_decls }",
+      "sha256": "34a5281cbd5e42033927521ed7787ef95f7e06785b2ec6edf06b15c96d9c7a78",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::spec_receipt_witness_export_blake3": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_receipt_witness_export_blake3( w: VerifiedOptionBReceiptWitness, ) -> [u8; 32] { w.export_blake3 }",
+      "sha256": "e3abca5dfe1fa44a34087da17a01845a464ebed2467bd3185fdae1c2a0a5bca7",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::spec_receipt_witness_nanoda_decls": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_receipt_witness_nanoda_decls( w: VerifiedOptionBReceiptWitness, ) -> u64 { w.nanoda_decls }",
+      "sha256": "fbb9584067f5593c06b80a72fc5b813240590c86637f8376a8178dab7c9bc46b",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::spec_receipt_witness_nanoda_stack_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_receipt_witness_nanoda_stack_bytes( w: VerifiedOptionBReceiptWitness, ) -> u64 { w.nanoda_stack_bytes }",
+      "sha256": "88a714f75fead593b68f8a86861937be59930750236e1b6579955237033386c2",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
+    },
+    "lib::option_b_receipt_core::spec_triple_kernel_quorum": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_triple_kernel_quorum( nanoda_stack: u64, nanoda_decls: u64, con_ron_passed: bool, con_ron_decls: u64, paranoid_passed: bool, axiom_count: usize, ) -> bool { nanoda_stack == OPTB_RECEIPT_NANODA_STACK_BYTES && nanoda_decls > 0u64 && con_ron_passed && con_ron_decls > 0u64 && paranoid_passed && axiom_count <= OPTB_RECEIPT_MAX_AXIOMS }",
+      "sha256": "53dacbfeeae32bb0b5f8ef11fd06f3f4f17b0af5f30517490da89f022fbfc85b",
+      "source": "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs"
     },
     "lib::ouroboros_binding_core::spec_dag_chain_witness_genesis_anchored": {
       "attributes": [],

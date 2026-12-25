@@ -512,6 +512,41 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         must_not_contain: &["pub "],
         why: "AdmissionCapability must keep private fields so callers cannot forge admission capabilities outside authorize()",
     },
+    TypeTripwire {
+        file: "crates/noble-pcc/src/release/receipt.rs",
+        item: "pub struct ReleaseReceipt",
+        must_contain: &["receipt_blake3: String"],
+        must_not_contain: &["pub "],
+        why: "ReleaseReceipt must keep private fields so external callers cannot forge Option B receipts",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc/src/release/check.rs",
+        item: "pub struct ReleaseEvidence",
+        must_contain: &["export_blake3: [u8; 32],"],
+        must_not_contain: &["pub "],
+        why: "ReleaseEvidence must keep private fields so external callers cannot forge triple-kernel evidence",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc/src/release/option_b_sandbox.rs",
+        item: "pub struct VerifiedOptionBExport",
+        must_contain: &["base_closure_blake3: [u8; 32],"],
+        must_not_contain: &["pub "],
+        why: "VerifiedOptionBExport must keep private fields so external callers cannot forge verified Option B exports",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc/src/release/spec_manifest.rs",
+        item: "pub struct VerifiedSpecProfileManifest",
+        must_contain: &["manifest_blake3_bytes: [u8; 32],"],
+        must_not_contain: &["pub "],
+        why: "VerifiedSpecProfileManifest must keep private fields so external callers cannot forge LMS-verified manifests",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc/src/release/base_olean_stage.rs",
+        item: "pub struct VerifiedBaseOleanStage",
+        must_contain: &["staged_dir: EphemeralPrivateDir,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedBaseOleanStage must keep private fields so external callers cannot forge staged base .olean closures",
+    },
 ];
 
 pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
@@ -541,6 +576,14 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof { file: "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs", code: "E0451", min: 1 },
     CompileFailProof { file: "crates/noble-pcc-elf-core/src/ssa_definit_core.rs", code: "E0451", min: 1 },
     CompileFailProof { file: "crates/noble-pcc-elf-core/src/npkg_v3_manifest_core.rs", code: "E0451", min: 1 },
+    CompileFailProof { file: "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs", code: "E0451", min: 1 },
+    CompileFailProof { file: "crates/noble-witness-check/src/npkg/pinned.rs", code: "E0451", min: 1 },
+    CompileFailProof { file: "crates/noble-pcc/src/release/receipt.rs", code: "E0451", min: 1 },
+    CompileFailProof { file: "crates/noble-pcc/src/release/receipt.rs", code: "E0277", min: 1 },
+    CompileFailProof { file: "crates/noble-pcc/src/release/check.rs", code: "E0451", min: 1 },
+    CompileFailProof { file: "crates/noble-pcc/src/release/option_b_sandbox.rs", code: "E0451", min: 1 },
+    CompileFailProof { file: "crates/noble-pcc/src/release/spec_manifest.rs", code: "E0451", min: 1 },
+    CompileFailProof { file: "crates/noble-pcc/src/release/base_olean_stage.rs", code: "E0451", min: 1 },
     CompileFailProof { file: "tools/noble-execd/src/admit.rs", code: "E0451", min: 1 },
     CompileFailProof { file: "tools/noble-execd/src/admit.rs", code: "E0599", min: 1 },
 ];

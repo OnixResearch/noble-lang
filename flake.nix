@@ -4122,7 +4122,7 @@ ${verifyModuleCalls}
         modules = [
           {
             name = "NobleOuroborosDagFunctor";
-            minDecls = 450;
+            minDecls = 485;
             theorems = [
               "NobleOuroborosDagFunctor.dagSpecIds_append"
               "NobleOuroborosDagFunctor.dagTotalStack_append"
@@ -4196,6 +4196,12 @@ ${verifyModuleCalls}
               "NobleOuroborosDagFunctor.ouroboros_46node_manifest_fixed_point"
               "NobleOuroborosDagFunctor.neg_ouroboros_manifest_bad_ver_or_dup_id_refuted"
               "NobleOuroborosDagFunctor.neg_ouroboros_46node_missing_node_refuted"
+              "NobleOuroborosDagFunctor.ouroboros_52node_store_dag_blake3_hotswap_exact"
+              "NobleOuroborosDagFunctor.ouroboros_verus_receipt_quorum_shiftleft_equiv"
+              "NobleOuroborosDagFunctor.ouroboros_gen11_multi_isa_chain_sound"
+              "NobleOuroborosDagFunctor.ouroboros_52node_manifest_fixed_point"
+              "NobleOuroborosDagFunctor.neg_ouroboros_receipt_bad_stack_or_quorum_refuted"
+              "NobleOuroborosDagFunctor.neg_ouroboros_52node_missing_node_refuted"
             ];
           }
         ];
