@@ -22,12 +22,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::admission_gate;
 use crate::hygiene::{
-    measure_tcb_prod_loc_counts, measure_tools_and_workflow_counts, measure_tracked_mjs_and_scripts,
+    measure_tcb_integrity_metrics, measure_tcb_prod_loc_counts, measure_tools_and_workflow_counts,
+    measure_tracked_mjs_and_scripts,
 };
 use crate::util::{repo_root, run_capture};
 
 pub const RATCHET_LEDGER_REL: &str = "docs/ratchet-ledger.json";
-pub const RATCHET_LEDGER_SCHEMA: &str = "noble-monotonic-ratchet-ledger/v1";
+pub const RATCHET_LEDGER_SCHEMA_V1: &str = "noble-monotonic-ratchet-ledger/v1";
+pub const RATCHET_LEDGER_SCHEMA: &str = "noble-monotonic-ratchet-ledger/v2";
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +85,18 @@ pub fn parse_ratchet_ledger(raw: &str) -> Result<RatchetLedger, String> {
     Ok(ledger)
 }
 
+fn parse_previous_ratchet_ledger(raw: &str) -> Result<RatchetLedger, String> {
+    let ledger: RatchetLedger = serde_json::from_str(raw)
+        .map_err(|e| format!("E_RATCHET_LEDGER_PARSE: invalid previous {RATCHET_LEDGER_REL}: {e}"))?;
+    if ledger.schema != RATCHET_LEDGER_SCHEMA && ledger.schema != RATCHET_LEDGER_SCHEMA_V1 {
+        return Err(format!(
+            "E_RATCHET_LEDGER_SCHEMA: expected `{RATCHET_LEDGER_SCHEMA}` or `{RATCHET_LEDGER_SCHEMA_V1}`, got `{}`",
+            ledger.schema
+        ));
+    }
+    Ok(ledger)
+}
+
 /// Ideal long-term targets for nominating the highest-leverage next choke point.
 fn ideal_target(metric: &str) -> usize {
     match metric {
@@ -91,7 +105,8 @@ fn ideal_target(metric: &str) -> usize {
         "wx_unwitnessed_flush_sites"
         | "embed_legacy_npkg_sites"
         | "non_rust_exec_map_files"
-        | "shell_python_scripts" => 0,
+        | "shell_python_scripts"
+        | "tcb_line_packing_violations" => 0,
         "mint_authority_sites" | "cfg_gated_items" => 2,
         "tools_dirs" => 15,
         "tools_crate_manifests" => 10,
@@ -111,6 +126,7 @@ fn target_priority(metric: &str) -> u32 {
         "statement_only_replay_sites" => 85,
         "rx_seal_sites" => 80,
         "feature_gates" | "cfg_gated_items" => 70,
+        "tcb_line_packing_violations" => 120,
         "wx_seal_sites" | "wx_unwitnessed_flush_sites" | "embed_legacy_npkg_sites" => 110,
         "tools_dirs" | "tools_crate_manifests" => 50,
         "workflows_ncl" => 40,
@@ -121,6 +137,8 @@ fn target_priority(metric: &str) -> u32 {
 
 pub fn measure_live_metrics(root: &Path) -> Result<BTreeMap<String, usize>, String> {
     let (noble_pcc_prod_loc, unverified_tcb_prod_loc) = measure_tcb_prod_loc_counts(root)?;
+    let (noble_pcc_non_ws_bytes, unverified_tcb_non_ws_bytes, tcb_line_packing_violations, _) =
+        measure_tcb_integrity_metrics(root)?;
     let (tools_dirs, tools_crate_manifests, workflows_ncl) =
         measure_tools_and_workflow_counts(root)?;
     let (mjs_files, shell_python_scripts) = measure_tracked_mjs_and_scripts(root)?;
@@ -166,10 +184,19 @@ pub fn measure_live_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Stri
     m.insert("workflows_ncl".to_string(), workflows_ncl);
     m.insert("mjs_files".to_string(), mjs_files);
     m.insert("shell_python_scripts".to_string(), shell_python_scripts);
+    m.insert(
+        "tcb_line_packing_violations".to_string(),
+        tcb_line_packing_violations,
+    );
     m.insert("noble_pcc_prod_loc".to_string(), noble_pcc_prod_loc);
     m.insert(
         "unverified_tcb_prod_loc".to_string(),
         unverified_tcb_prod_loc,
+    );
+    m.insert("noble_pcc_non_ws_bytes".to_string(), noble_pcc_non_ws_bytes);
+    m.insert(
+        "unverified_tcb_non_ws_bytes".to_string(),
+        unverified_tcb_non_ws_bytes,
     );
     m.insert("compile_fail_proofs_min".to_string(), compile_fail_total);
     m.insert(
@@ -308,16 +335,26 @@ pub fn check_ledger_monotonic(
             _ => {}
         }
     }
+    let is_audited_v1_to_v2_unminify_upgrade = previous.schema == RATCHET_LEDGER_SCHEMA_V1
+        && next.schema == RATCHET_LEDGER_SCHEMA
+        && next.discrete_ceilings.get("tcb_line_packing_violations") == Some(&0)
+        && next.loc_ceilings.contains_key("noble_pcc_non_ws_bytes")
+        && next.loc_ceilings.contains_key("unverified_tcb_non_ws_bytes");
+
     for (k, prev_loc) in &previous.loc_ceilings {
         match next.loc_ceilings.get(k) {
             None => errors.push(format!(
                 "E_RATCHET_LOOSENED: LOC ceiling `{k}` was removed (was {})",
                 prev_loc.ceiling
             )),
-            Some(next_loc) if next_loc.ceiling > prev_loc.ceiling => errors.push(format!(
-                "E_RATCHET_LOOSENED: LOC ceiling `{k}` loosened ({} -> {})",
-                prev_loc.ceiling, next_loc.ceiling
-            )),
+            Some(next_loc) if next_loc.ceiling > prev_loc.ceiling => {
+                if !is_audited_v1_to_v2_unminify_upgrade {
+                    errors.push(format!(
+                        "E_RATCHET_LOOSENED: LOC ceiling `{k}` loosened ({} -> {})",
+                        prev_loc.ceiling, next_loc.ceiling
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -410,7 +447,7 @@ pub fn run_ratchet_scorecard(args: &[String]) -> Result<(), String> {
                 let prev_json = String::from_utf8(output.stdout).map_err(|e| {
                     format!("previous ratchet ledger at `{spec}` is not UTF-8: {e}")
                 })?;
-                let prev_ledger = parse_ratchet_ledger(&prev_json)?;
+                let prev_ledger = parse_previous_ratchet_ledger(&prev_json)?;
                 let curr_ledger = load_ratchet_ledger(&root)?;
                 if let Err(errs) = check_ledger_monotonic(&prev_ledger, &curr_ledger) {
                     for e in &errs {

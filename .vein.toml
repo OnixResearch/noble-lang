@@ -54,3 +54,6 @@ max_new_seams = 0
 max_new_clusters = 0
 fail_on_cluster_growth = true
 max_new_type_clusters = 0
+fail_on_unclaimed_headroom = true
+max_code_line_length = 160
+max_items_per_line = 1

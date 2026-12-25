@@ -1,6 +1,6 @@
 {
-  "schema": "noble-monotonic-ratchet-ledger/v1",
-  "description": "Single canonical zero-headroom monotonic ratchet ledger for Noble TCB choke points, sprawl ceilings, and compile-time forgery proof floors (enforced by Gate 22, pre-commit, and CI monotonicity checks).",
+  "schema": "noble-monotonic-ratchet-ledger/v2",
+  "description": "Single canonical zero-headroom monotonic ratchet ledger for Noble TCB choke points, un-minified rustfmt LOC, ungameable non-whitespace code bytes, zero line-packing violations, and compile-time forgery proof floors (enforced by Gate 10, Gate 22, Vein, Octet, and CI monotonicity checks).",
   "discrete_ceilings": {
     "wx_seal_sites": 1,
     "wx_unwitnessed_flush_sites": 0,
@@ -16,16 +16,25 @@
     "tools_crate_manifests": 9,
     "workflows_ncl": 12,
     "mjs_files": 0,
-    "shell_python_scripts": 0
+    "shell_python_scripts": 0,
+    "tcb_line_packing_violations": 0
   },
   "loc_ceilings": {
     "noble_pcc_prod_loc": {
-      "ceiling": 339,
-      "max_unclaimed_headroom": 50
+      "ceiling": 13580,
+      "max_unclaimed_headroom": 100
     },
     "unverified_tcb_prod_loc": {
-      "ceiling": 1535,
-      "max_unclaimed_headroom": 50
+      "ceiling": 45880,
+      "max_unclaimed_headroom": 100
+    },
+    "noble_pcc_non_ws_bytes": {
+      "ceiling": 315000,
+      "max_unclaimed_headroom": 4096
+    },
+    "unverified_tcb_non_ws_bytes": {
+      "ceiling": 1036000,
+      "max_unclaimed_headroom": 8192
     }
   },
   "proof_floors": {

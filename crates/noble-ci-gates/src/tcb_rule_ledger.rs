@@ -500,16 +500,20 @@ fn extract_rust_const_int(src: &str, const_name: &str) -> Option<u64> {
 }
 
 fn contains_axiom_pin_pair(src: &str, axiom: &str, pin: &str) -> bool {
-    let needle = format!("(\"{axiom}\"");
+    let quoted_axiom = format!("\"{axiom}\"");
+    let quoted_pin = format!("\"{pin}\"");
     let mut start = 0usize;
-    while let Some(pos) = src[start..].find(&needle) {
-        let after_first = &src[start + pos + needle.len()..];
-        let after_ws = after_first.trim_start();
-        if let Some(after_comma) = after_ws.strip_prefix(',') {
-            let after_ws2 = after_comma.trim_start();
-            let expected_tail = format!("\"{pin}\")");
-            if after_ws2.starts_with(&expected_tail) {
-                return true;
+    while let Some(pos) = src[start..].find('(') {
+        let after_open = src[start + pos + 1..].trim_start();
+        if let Some(after_axiom) = after_open.strip_prefix(&quoted_axiom) {
+            if let Some(after_comma) = after_axiom.trim_start().strip_prefix(',') {
+                if let Some(after_pin) = after_comma.trim_start().strip_prefix(&quoted_pin) {
+                    let tail = after_pin.trim_start();
+                    let after_opt_comma = tail.strip_prefix(',').map_or(tail, str::trim_start);
+                    if after_opt_comma.starts_with(')') {
+                        return true;
+                    }
+                }
             }
         }
         start += pos + 1;

@@ -120,6 +120,10 @@ pub const REQUIRED_LEAN_THEOREMS: &[&str] = &[
     "ouroboros_64node_manifest_fixed_point",
     "neg_ouroboros_sandbox_isolation_or_mount_overlap_refuted",
     "neg_ouroboros_64node_missing_node_refuted",
+    "ouroboros_parametric_any_dag_hotswap_preserves_root",
+    "ouroboros_parametric_kgen_chain_monotone_sound",
+    "ouroboros_parametric_manifest_coverage_complete",
+    "neg_ouroboros_parametric_generation_rollback_refuted",
 ];
 
 pub const REQUIRED_VERUS_FUNCTIONS: &[&str] = &[

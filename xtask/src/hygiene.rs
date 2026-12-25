@@ -12,8 +12,11 @@ use crate::util::{git_ls_files, repo_root, run_capture, run_status, walk_files};
 use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
-pub(crate) const PCC_PROD_LOC_CEILING: usize = 339;
-pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 1_535;
+pub(crate) const PCC_PROD_LOC_CEILING: usize = 13_580;
+pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 45_880;
+pub const TCB_MAX_CODE_LINE_LEN: usize = 160;
+pub const PCC_NON_WS_BYTES_CEILING: usize = 315_000;
+pub const UNVERIFIED_TCB_NON_WS_BYTES_CEILING: usize = 1_036_000;
 const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-verify-core/src",
     "crates/noble-ssa-ast/src",
@@ -1408,6 +1411,187 @@ pub(crate) fn measure_tools_and_workflow_counts(
     Ok((top_dirs, crate_manifests, workflow_ncls))
 }
 
+fn count_top_level_items_on_code_line(code_line: &str) -> usize {
+    let trimmed = code_line.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let mut prev_tok = "";
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let tok = &trimmed[start..i];
+            let after = trimmed[i..].trim_start();
+            let is_item = match tok {
+                "struct" | "enum" | "trait" => true,
+                "fn" => {
+                    // Ignore `fn(` function-pointer types; require an identifier after `fn`.
+                    after.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                }
+                "impl" => {
+                    // Ignore `impl Trait` inside parameter/return/generic positions.
+                    prev_tok.is_empty() || prev_tok == ";" || prev_tok == "}"
+                }
+                _ => false,
+            };
+            if is_item && prev_tok != "r#" {
+                count += 1;
+            }
+            prev_tok = tok;
+        } else if bytes[i] == b';' || bytes[i] == b'}' {
+            prev_tok = if bytes[i] == b';' { ";" } else { "}" };
+            i += 1;
+        } else if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else {
+            prev_tok = "sym";
+            i += 1;
+        }
+    }
+    count
+}
+
+fn measure_file_tcb_integrity(src: &str) -> (usize, usize, usize) {
+    let classes = rust_byte_classes(src);
+    let bytes = src.as_bytes();
+    let mut non_ws_bytes = 0usize;
+    let mut violations = 0usize;
+    let mut max_code_len = 0usize;
+
+    let mut line_start = 0usize;
+    let mut in_doc_attr = false;
+    let mut doc_bracket_depth = 0usize;
+    while line_start <= bytes.len() {
+        let mut line_end = line_start;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let line_str = &src[line_start..line_end];
+        let trimmed = line_str.trim();
+
+        let mut is_doc_line = false;
+        if in_doc_attr {
+            is_doc_line = true;
+            for idx in line_start..line_end {
+                if classes[idx] == ByteClass::Code {
+                    if bytes[idx] == b'[' {
+                        doc_bracket_depth += 1;
+                    } else if bytes[idx] == b']' {
+                        doc_bracket_depth = doc_bracket_depth.saturating_sub(1);
+                        if doc_bracket_depth == 0 {
+                            in_doc_attr = false;
+                        }
+                    }
+                }
+            }
+        } else if trimmed.starts_with("#[doc") || trimmed.starts_with("#![doc") {
+            is_doc_line = true;
+            doc_bracket_depth = 0;
+            for idx in line_start..line_end {
+                if classes[idx] == ByteClass::Code {
+                    if bytes[idx] == b'[' {
+                        doc_bracket_depth += 1;
+                    } else if bytes[idx] == b']' {
+                        doc_bracket_depth = doc_bracket_depth.saturating_sub(1);
+                    }
+                }
+            }
+            if doc_bracket_depth > 0 {
+                in_doc_attr = true;
+            }
+        }
+
+        if !is_doc_line {
+            let mut has_code = false;
+            let mut has_literal = false;
+            let mut code_only = String::new();
+            for idx in line_start..line_end {
+                match classes[idx] {
+                    ByteClass::Code => {
+                        let b = bytes[idx];
+                        if !b.is_ascii_whitespace() {
+                            non_ws_bytes += 1;
+                            has_code = true;
+                        }
+                        code_only.push(b as char);
+                    }
+                    ByteClass::Literal => {
+                        let b = bytes[idx];
+                        if !b.is_ascii_whitespace() {
+                            non_ws_bytes += 1;
+                        }
+                        has_literal = true;
+                        code_only.push(' ');
+                    }
+                    ByteClass::Comment => {
+                        code_only.push(' ');
+                    }
+                }
+            }
+            if has_code {
+                let eff_len = line_str.trim_end().chars().count();
+                if !has_literal {
+                    if eff_len > max_code_len {
+                        max_code_len = eff_len;
+                    }
+                    if eff_len > TCB_MAX_CODE_LINE_LEN {
+                        violations += 1;
+                    }
+                }
+                if count_top_level_items_on_code_line(&code_only) >= 2 {
+                    violations += 1;
+                }
+            }
+        }
+
+        if line_end == bytes.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+
+    (non_ws_bytes, violations, max_code_len)
+}
+
+pub(crate) fn measure_tcb_integrity_metrics(
+    root: &Path,
+) -> Result<(usize, usize, usize, usize), String> {
+    let mut pcc_non_ws = 0usize;
+    let mut total_non_ws = 0usize;
+    let mut total_violations = 0usize;
+    let mut max_code_line = 0usize;
+
+    for &rel_dir in UNVERIFIED_TCB_CRATE_SRC_DIRS {
+        let dir = root.join(rel_dir);
+        let mut files = Vec::new();
+        walk_files(&dir, &mut files)?;
+        for file in files {
+            if file.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let src = fs::read_to_string(&file)
+                .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+            let (nw, v, ml) = measure_file_tcb_integrity(&src);
+            if rel_dir == "crates/noble-pcc/src" {
+                pcc_non_ws = pcc_non_ws.saturating_add(nw);
+            }
+            total_non_ws = total_non_ws.saturating_add(nw);
+            total_violations = total_violations.saturating_add(v);
+            if ml > max_code_line {
+                max_code_line = ml;
+            }
+        }
+    }
+
+    Ok((pcc_non_ws, total_non_ws, total_violations, max_code_line))
+}
+
 fn gate10_pcc_prod_loc(root: &Path) -> Result<String, String> {
     let (pcc_prod_loc, pcc_total_loc, pcc_files) =
         measure_crate_src_prod_loc(root, "crates/noble-pcc/src")?;
@@ -1434,8 +1618,26 @@ fn gate10_pcc_prod_loc(root: &Path) -> Result<String, String> {
     let unverified_total =
         check_unverified_tcb_prod_loc_ceiling(&per_crate, UNVERIFIED_TCB_PROD_LOC_CEILING)?;
 
+    let (pcc_non_ws, unverified_non_ws, line_packing_violations, max_code_line) =
+        measure_tcb_integrity_metrics(root)?;
+    if line_packing_violations > 0 {
+        return Err(format!(
+            "E_TCB_LINE_PACKING_GAMING: detected {line_packing_violations} horizontally-packed or >{TCB_MAX_CODE_LINE_LEN}-char code line(s) in unverified TCB crates (max_code_line={max_code_line}); run rustfmt — line-packing is forbidden"
+        ));
+    }
+    if pcc_non_ws > PCC_NON_WS_BYTES_CEILING {
+        return Err(format!(
+            "E_TCB_NON_WS_BYTES_REGRESSION: noble-pcc non_ws_bytes={pcc_non_ws} > ceiling={PCC_NON_WS_BYTES_CEILING}"
+        ));
+    }
+    if unverified_non_ws > UNVERIFIED_TCB_NON_WS_BYTES_CEILING {
+        return Err(format!(
+            "E_TCB_NON_WS_BYTES_REGRESSION: unverified_tcb_non_ws_bytes={unverified_non_ws} > ceiling={UNVERIFIED_TCB_NON_WS_BYTES_CEILING}"
+        ));
+    }
+
     Ok(format!(
-        "10/20 Unverified Rust TCB production-LOC downward ceiling ratchets clean ({pcc_summary}; unverified_tcb_prod_loc={unverified_total} <= {UNVERIFIED_TCB_PROD_LOC_CEILING})"
+        "10/20 Unverified Rust TCB production-LOC, non-ws-byte & anti-line-packing ratchets clean ({pcc_summary}; unverified_tcb_prod_loc={unverified_total} <= {UNVERIFIED_TCB_PROD_LOC_CEILING}; non_ws_bytes={unverified_non_ws} <= {UNVERIFIED_TCB_NON_WS_BYTES_CEILING}; line_packing=0, max_code_line={max_code_line} <= {TCB_MAX_CODE_LINE_LEN})"
     ))
 }
 
