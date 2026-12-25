@@ -2103,7 +2103,7 @@ fn tv_wave16_attn_score_arch61_and_batched_moe_arch62_arch63_nssa_gpu() {
         GpuEvalBuffer::zeroed_words(batch * top_k * inter),
         GpuEvalBuffer::from_u32(&eids_all),
     ];
-    eval_nssa_gpu(&prog_62, [batch as u32, (inter as u32).div_ceil(8), top_k as u32], [inter as u32, hidden as u32, top_k as u32, 0], &mut b62).expect("62");
+    eval_nssa_gpu(&prog_62, [batch as u32, (inter as u32).div_ceil(16), top_k as u32], [inter as u32, hidden as u32, top_k as u32, 0], &mut b62).expect("62");
     assert_eq!(b62[7].to_f32().iter().map(|f| f.to_bits()).collect::<Vec<_>>(), ref_mid.iter().map(|f| f.to_bits()).collect::<Vec<_>>());
 
     let mut b63 = vec![
