@@ -1,0 +1,203 @@
+// Stage-1 TCB Policy Gate: CIC Kernel Replay Budget, Overlay/Axiom Isolation,
+// and Code-Bound Delta-Binding Admission Policy Verifier.
+//
+// Pure first-order Noble SSA (`.nssa`) mirror of Verus-verified
+// `crates/noble-pcc-elf-core/src/tcb_parsers/lean_kernel_policy_core.rs`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ctx : u8* (256 B, writable; receives 4 verified witness u64 words in [0..32) on success; zeroed on error)
+//   rsi = %io  : u8* (256 B, read-only input POD record in [0..128); never written by kernel)
+//   rdx = %op  : i64 (0 = replay budget, 1 = overlay/axiom isolation, 2 = delta-binding admission)
+//   rcx = %len : i64 (input byte length, must be in [32, 256])
+//   rax = rc   : i64 (0 = ADMIT, exact negative error code matching CoreCicPolicyError on denial)
+//
+// Input POD layouts in `%io[0..32)` (little-endian) & exact error codes:
+//   op == 0 (verify_cic_replay_budget_policy):
+//     [ 0.. 8) fuel: u64                (1 <= fuel <= 16_777_216;  0 -> -1 ZeroFuel, > max -> -2 FuelExceeded)
+//     [ 8..16) arena_nodes: u64         (1 <= nodes <= 1_048_576;  0 -> -3 ZeroArenaNodes, > max -> -4 ArenaNodesExceeded)
+//     [16..20) max_whnf_depth: u32      (1 <= depth <= 4096;       0 -> -5 ZeroWhnfDepth, > max -> -6 WhnfDepthExceeded)
+//     [20..24) max_universe_level: u32  (level <= 64;              > max -> -7 UniverseLevelExceeded)
+//   op == 1 (verify_cic_overlay_axiom_policy):
+//     [ 0.. 4) root_is_monomorphic_thm: u32 (== 1; else -10 NonMonomorphicRoot)
+//     [ 4.. 8) has_sorry: u32               (== 0; else -11 ForbiddenSorryAxiom)
+//     [ 8..12) has_native_axiom: u32        (== 0; else -12 ForbiddenNativeAxiom)
+//     [12..16) observed_axiom_mask: u32     ((mask & 0x07) == mask; else -13 UnpermittedAxiomBit)
+//     [16..20) base_closure_nonzero: u32    (== 1; else -14 ZeroBaseClosureDigest)
+//     [20..24) overlay_root_nonzero: u32    (== 1; else -15 ZeroOverlayRootDigest)
+//     [24..28) overlay_shadows_base: u32    (== 0; else -16 OverlayShadowsBase)
+//   op == 2 (verify_cic_delta_binding_policy):
+//     [ 0.. 8) code_len: u64                (1 <= code_len <= 16_777_216; 0 -> -20 EmptyCodeBytes, > max -> -21 CodeBytesExceeded)
+//     [ 8..12) expected_code_nonzero: u32   (== 1; else -22 ZeroExpectedCodeDigest)
+//     [12..16) meaning_closure_nonzero: u32 (== 1; else -23 ZeroMeaningClosureDigest)
+//     [16..20) code_digest_eq: u32          (== 1; else -24 CodeDigestMismatch)
+//     [20..24) meaning_closure_eq: u32      (== 1; else -25 MeaningClosureMismatch)
+//     [24..28) statement_eq: u32            (== 1; else -26 StatementMismatch)
+//   any other op (or invalid %len):
+//     returns -44
+@pre writable_const 0 256
+@pre writable_const 1 256
+fn tcb_cic_policy_gate(buf.u8 %ctx, buf.u8 %io, %op: i64, %len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c32 = const 32
+  %c64 = const 64
+  %c256 = const 256
+  %c4096 = const 4096
+  %max_arena = const 1048576
+  %max_16m = const 16777216
+
+  let mut %rc = -44
+  let mut %w0 = 0
+  let mut %w1 = 0
+  let mut %w2 = 0
+  let mut %w3 = 0
+
+  let mut %valid_op = 0
+  let mut %err_base = 0
+  let mut %f1 = 0
+  let mut %f2 = 0
+  let mut %f3 = 0
+  let mut %f4 = 0
+  let mut %f5 = 0
+  let mut %f6 = 0
+  let mut %f7 = 0
+  let mut %cand0 = 0
+  let mut %cand1 = 0
+  let mut %cand2 = 0
+  let mut %cand3 = 0
+
+  %len_ge = i64.uge %len, %c32
+  %len_le = i64.ule %len, %c256
+  %len_ok = i64.and %len_ge, %len_le
+
+  if %len_ok {
+    %is_op0 = i64.eq %op, %c0
+    if %is_op0 {
+      %fuel = buf.load.u64 %io, %c0
+      %arena = buf.load.u64 %io, %c8
+      %whnf = buf.load.u32 %io, %c16
+      %univ = buf.load.u32 %io, %c20
+
+      %valid_op = const 1
+      %err_base = const 0
+      %f1 = i64.eq %fuel, %c0
+      %f2 = i64.ugt %fuel, %max_16m
+      %f3 = i64.eq %arena, %c0
+      %f4 = i64.ugt %arena, %max_arena
+      %f5 = i64.eq %whnf, %c0
+      %f6 = i64.ugt %whnf, %c4096
+      %f7 = i64.ugt %univ, %c64
+      %cand0 = copy %fuel
+      %cand1 = copy %arena
+      %cand2 = copy %whnf
+      %cand3 = copy %univ
+    } else {
+      %is_op1 = i64.eq %op, %c1
+      if %is_op1 {
+        %root_mono = buf.load.u32 %io, %c0
+        %has_sorry = buf.load.u32 %io, %c4
+        %has_native = buf.load.u32 %io, %c8
+        %axiom_mask = buf.load.u32 %io, %c12
+        %base_nz = buf.load.u32 %io, %c16
+        %overlay_nz = buf.load.u32 %io, %c20
+        %shadows = buf.load.u32 %io, %c24
+        %mask_kept = i64.and %axiom_mask, %c7
+
+        %valid_op = const 1
+        %err_base = const -9
+        %f1 = i64.ne %root_mono, %c1
+        %f2 = i64.ne %has_sorry, %c0
+        %f3 = i64.ne %has_native, %c0
+        %f4 = i64.ne %mask_kept, %axiom_mask
+        %f5 = i64.ne %base_nz, %c1
+        %f6 = i64.ne %overlay_nz, %c1
+        %f7 = i64.ne %shadows, %c0
+        %cand0 = copy %axiom_mask
+        %cand1 = copy %base_nz
+        %cand2 = copy %overlay_nz
+        %cand3 = copy %root_mono
+      } else {
+        %is_op2 = i64.eq %op, %c2
+        if %is_op2 {
+          %code_len = buf.load.u64 %io, %c0
+          %exp_nz = buf.load.u32 %io, %c8
+          %mean_nz = buf.load.u32 %io, %c12
+          %code_eq = buf.load.u32 %io, %c16
+          %mean_eq = buf.load.u32 %io, %c20
+          %stmt_eq = buf.load.u32 %io, %c24
+
+          %valid_op = const 1
+          %err_base = const -19
+          %f1 = i64.eq %code_len, %c0
+          %f2 = i64.ugt %code_len, %max_16m
+          %f3 = i64.ne %exp_nz, %c1
+          %f4 = i64.ne %mean_nz, %c1
+          %f5 = i64.ne %code_eq, %c1
+          %f6 = i64.ne %mean_eq, %c1
+          %f7 = i64.ne %stmt_eq, %c1
+          %cand0 = copy %code_len
+          %cand1 = copy %code_eq
+          %cand2 = copy %mean_eq
+          %cand3 = copy %stmt_eq
+        } else {
+        }
+      }
+    }
+  } else {
+  }
+
+  // Single unified priority-encoded fail-closed policy selector across all 3 CIC gates.
+  if %valid_op {
+    if %f1 {
+      %rc = i64.sub %err_base, %c1
+    } else {
+      if %f2 {
+        %rc = i64.sub %err_base, %c2
+      } else {
+        if %f3 {
+          %rc = i64.sub %err_base, %c3
+        } else {
+          if %f4 {
+            %rc = i64.sub %err_base, %c4
+          } else {
+            if %f5 {
+              %rc = i64.sub %err_base, %c5
+            } else {
+              if %f6 {
+                %rc = i64.sub %err_base, %c6
+              } else {
+                if %f7 {
+                  %rc = i64.sub %err_base, %c7
+                } else {
+                  %rc = const 0
+                  %w0 = copy %cand0
+                  %w1 = copy %cand1
+                  %w2 = copy %cand2
+                  %w3 = copy %cand3
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  } else {
+  }
+
+  buf.store.u64 %ctx, %c0, %w0
+  buf.store.u64 %ctx, %c8, %w1
+  buf.store.u64 %ctx, %c16, %w2
+  buf.store.u64 %ctx, %c24, %w3
+  ret %rc
+}

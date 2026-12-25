@@ -33,3 +33,6 @@ noble-verify-core = { path = "../noble-verify-core" }
 noble-verify-ext = { path = "../noble-verify-ext" }
 noble-verified-cores = { path = "../noble-verified-cores" }
 noble-witness-check = { path = "../noble-witness-check" }
+
+[dev-dependencies]
+noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }

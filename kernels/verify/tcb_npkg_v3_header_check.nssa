@@ -1,0 +1,239 @@
+// Stage-1 TCB Wire Container Verifier: `.npkg` v3 Header, `NPTB` Proof-Table Bijection,
+// Disjoint Section Layout, and Gap-Free Sorted RX Symbol Extents.
+//
+// Pure first-order Noble SSA (`.nssa`) mirror of `crates/noble-pcc-elf-core/src/npkg_header_core/v3.rs`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ctx     : u8* ( 256 B, writable; on success [0..8)=sym_count, [8..16)=total_rx_bytes; zeroed on error)
+//   rsi = %io      : u8* (4096 B, read-only input wire buffer; never written by kernel)
+//   rdx = %op      : i64 (0 = allow any subset of {x86_64=1, aarch64=2, riscv64=4}; nonzero = explicit allowed host ISA mask ⊆ 0x07)
+//   rcx = %pkg_len : i64 (wire byte length in [0, 4096])
+//   rax = decision : i64 (0 = VALID, negative = fail-closed denial code)
+//
+// Wire Header Layout in `%io[0..%pkg_len)` (56-byte fixed header):
+//   [ 0.. 4) magic           : u32 LE = "NPK3" (0x334b504e)
+//   [ 4.. 8) version         : u32 LE = 3
+//   [ 8..12) isa_mask        : u32 LE (non-zero subset of allowed host mask ⊆ 0x07)
+//   [12..16) sym_count       : u32 LE (1 <= sym_count <= 256)
+//   [16..20) proof_count     : u32 LE (must equal sym_count)
+//   [20..24) reserved        : u32 LE
+//   [24..32) sym_table_off   : u64 LE (>= 56; sym_count * 16 B table of (exec_off: u64, exec_len: u64))
+//   [32..40) nptb_off        : u64 LE (>= 56; 16 B NPTB header: "NPTB\x01\x00\x00\x00" + entry_count: u32 + reserved: u32)
+//   [40..48) exec_region_off : u64 LE (>= 56; start of contiguous RX region)
+//   [48..56) exec_region_len : u64 LE (> 0; exec_region_off + exec_region_len <= %pkg_len)
+//
+// Fail-closed error codes:
+//   -10 = bad magic (not "NPK3"; rejects "NPK1", "NPK2", "NSTO", etc.)
+//   -11 = bad format version (!= 3)
+//   -12 = invalid target ISA mask or disallowed host ISA bit
+//   -13 = symbol count out of bounds (0 or > 256)
+//   -14 = NPTB proof-table bijection mismatch (count != sym_count, bad NPTB magic, or nonzero reserved)
+//   -15 = header/section extent out of bounds, u64 overflow, or section overlap
+//   -16 = symbol RX extent empty, out of exec_region, unsorted, overlapping, or unverified RX gap
+@pre writable_const 0 256
+@pre writable_const 1 4096
+fn tcb_npkg_v3_header_check(buf.u8 %ctx, buf.u8 %io, %op: i64, %pkg_len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c3 = const 3
+  %c4 = const 4
+  %c7 = const 7
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %c56 = const 56
+  %c256 = const 256
+  %c4096 = const 4096
+  %magic_npk3 = const 0x334b504e
+  %magic_nptb = const 0x000000014254504e
+
+  let mut %err = 0
+  let mut %out_syms = 0
+  let mut %out_rx = 0
+
+  %len_lt4 = i64.ult %pkg_len, %c4
+  %len_gt_max = i64.ugt %pkg_len, %c4096
+  %len_bad_min = i64.or %len_lt4, %len_gt_max
+  if %len_bad_min {
+    %err = const -15
+  } else {
+    %magic = buf.load.u32 %io, %c0
+    %magic_ne = i64.ne %magic, %magic_npk3
+    if %magic_ne {
+      %err = const -10
+    } else {
+      %hdr_short = i64.ult %pkg_len, %c56
+      if %hdr_short {
+        %err = const -15
+      } else {
+        %version = buf.load.u32 %io, %c4
+        %ver_ne = i64.ne %version, %c3
+        if %ver_ne {
+          %err = const -11
+        } else {
+          // Determine allowed host ISA mask (default 0x07 when op == 0).
+          let mut %allowed_isa = 7
+          %op_nz = i64.ne %op, %c0
+          if %op_nz {
+            %op_masked = i64.and %op, %c7
+            %op_clean = i64.eq %op_masked, %op
+            if %op_clean {
+              %allowed_isa = copy %op
+            } else {
+              %err = const -12
+            }
+          } else {
+          }
+
+          %isa_mask = buf.load.u32 %io, %c8
+          %isa_zero = i64.eq %isa_mask, %c0
+          %isa_and = i64.and %isa_mask, %allowed_isa
+          %isa_outside = i64.ne %isa_and, %isa_mask
+          %isa_bad = i64.or %isa_zero, %isa_outside
+          %err_zero0 = i64.eq %err, %c0
+          %isa_fail = i64.and %err_zero0, %isa_bad
+          if %isa_fail {
+            %err = const -12
+          } else {
+          }
+
+          %ok_after_isa = i64.eq %err, %c0
+          if %ok_after_isa {
+            %sym_count = buf.load.u32 %io, %c12
+            %sym_zero = i64.eq %sym_count, %c0
+            %sym_over = i64.ugt %sym_count, %c256
+            %sym_bad = i64.or %sym_zero, %sym_over
+            if %sym_bad {
+              %err = const -13
+            } else {
+              %proof_count = buf.load.u32 %io, %c16
+              %proof_ne = i64.ne %proof_count, %sym_count
+              if %proof_ne {
+                %err = const -14
+              } else {
+                // Validate section extents, zero u64 overflow, bounds <= pkg_len, and pairwise disjointness.
+                %sym_off = buf.load.u64 %io, 24
+                %nptb_off = buf.load.u64 %io, 32
+                %exec_off = buf.load.u64 %io, 40
+                %exec_len = buf.load.u64 %io, 48
+
+                %sym_bytes = i64.shl %sym_count, %c4
+                %sym_end = i64.add %sym_off, %sym_bytes
+                %sym_no_ovf = i64.uge %sym_end, %sym_off
+                %sym_ge_hdr = i64.uge %sym_off, %c56
+                %sym_le_pkg = i64.ule %sym_end, %pkg_len
+                %sym_ok0 = i64.and %sym_no_ovf, %sym_ge_hdr
+                %sym_ok = i64.and %sym_ok0, %sym_le_pkg
+
+                %nptb_end = i64.add %nptb_off, %c16
+                %nptb_no_ovf = i64.uge %nptb_end, %nptb_off
+                %nptb_ge_hdr = i64.uge %nptb_off, %c56
+                %nptb_le_pkg = i64.ule %nptb_end, %pkg_len
+                %nptb_ok0 = i64.and %nptb_no_ovf, %nptb_ge_hdr
+                %nptb_ok = i64.and %nptb_ok0, %nptb_le_pkg
+
+                %exec_nz = i64.ne %exec_len, %c0
+                %exec_end = i64.add %exec_off, %exec_len
+                %exec_no_ovf = i64.uge %exec_end, %exec_off
+                %exec_ge_hdr = i64.uge %exec_off, %c56
+                %exec_le_pkg = i64.ule %exec_end, %pkg_len
+                %exec_ok0 = i64.and %exec_nz, %exec_no_ovf
+                %exec_ok1 = i64.and %exec_ge_hdr, %exec_le_pkg
+                %exec_ok = i64.and %exec_ok0, %exec_ok1
+
+                %d_sn0 = i64.ule %sym_end, %nptb_off
+                %d_sn1 = i64.ule %nptb_end, %sym_off
+                %disj_sn = i64.or %d_sn0, %d_sn1
+
+                %d_se0 = i64.ule %sym_end, %exec_off
+                %d_se1 = i64.ule %exec_end, %sym_off
+                %disj_se = i64.or %d_se0, %d_se1
+
+                %d_ne0 = i64.ule %nptb_end, %exec_off
+                %d_ne1 = i64.ule %exec_end, %nptb_off
+                %disj_ne = i64.or %d_ne0, %d_ne1
+
+                %sec_ok0 = i64.and %sym_ok, %nptb_ok
+                %sec_ok1 = i64.and %exec_ok, %disj_sn
+                %sec_ok2 = i64.and %disj_se, %disj_ne
+                %sec_ok3 = i64.and %sec_ok0, %sec_ok1
+                %sec_ok = i64.and %sec_ok3, %sec_ok2
+
+                if %sec_ok {
+                  // Validate embedded NPTB proof-table header magic & exact 1-to-1 bijection.
+                  %nptb_hdr_magic = buf.load.u64 %io, %nptb_off
+                  %nptb_cnt_off = i64.add %nptb_off, %c8
+                  %nptb_cnt = buf.load.u32 %io, %nptb_cnt_off
+                  %nptb_res_off = i64.add %nptb_off, %c12
+                  %nptb_res = buf.load.u32 %io, %nptb_res_off
+
+                  %nptb_mag_ok = i64.eq %nptb_hdr_magic, %magic_nptb
+                  %nptb_cnt_ok = i64.eq %nptb_cnt, %sym_count
+                  %nptb_res_ok = i64.eq %nptb_res, %c0
+                  %nptb_hdr0 = i64.and %nptb_mag_ok, %nptb_cnt_ok
+                  %nptb_hdr_ok = i64.and %nptb_hdr0, %nptb_res_ok
+
+                  if %nptb_hdr_ok {
+                    // Walk symbol table: verify non-empty, overflow-free, strictly contiguous,
+                    // sorted, overlap-free, and gap-free coverage of [exec_off, exec_end).
+                    let mut %cursor = 0
+                    %cursor = copy %exec_off
+                    let mut %total_rx = 0
+
+                    for %i in 0..%sym_count {
+                      %entry_rel = i64.shl %i, %c4
+                      %entry_off = i64.add %sym_off, %entry_rel
+                      %s_off = buf.load.u64 %io, %entry_off
+                      %s_len_off = i64.add %entry_off, %c8
+                      %s_len = buf.load.u64 %io, %s_len_off
+
+                      %s_nz = i64.ne %s_len, %c0
+                      %s_end = i64.add %s_off, %s_len
+                      %s_no_ovf = i64.uge %s_end, %s_off
+                      %s_contig = i64.eq %s_off, %cursor
+                      %s_in_exec = i64.ule %s_end, %exec_end
+
+                      %e_ok0 = i64.and %s_nz, %s_no_ovf
+                      %e_ok1 = i64.and %s_contig, %s_in_exec
+                      %e_ok = i64.and %e_ok0, %e_ok1
+
+                      if %e_ok {
+                        %cursor = copy %s_end
+                        %total_rx = i64.add %total_rx, %s_len
+                      } else {
+                        %err = const -16
+                      }
+                      %failed = i64.ne %err, %c0
+                      break_if %failed
+                    }
+
+                    %loop_ok = i64.eq %err, %c0
+                    if %loop_ok {
+                      %full_cov = i64.eq %cursor, %exec_end
+                      if %full_cov {
+                        %out_syms = copy %sym_count
+                        %out_rx = copy %total_rx
+                      } else {
+                        %err = const -16
+                      }
+                    } else {
+                    }
+                  } else {
+                    %err = const -14
+                  }
+                } else {
+                  %err = const -15
+                }
+              }
+            }
+          } else {
+          }
+        }
+      }
+    }
+  }
+
+  buf.store.u64 %ctx, %c0, %out_syms
+  buf.store.u64 %ctx, %c8, %out_rx
+  ret %err
+}

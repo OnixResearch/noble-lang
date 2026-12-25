@@ -223,6 +223,7 @@ dependencies = [
  "blake3",
  "noble-lower",
  "noble-pcc",
+ "noble-pcc-elf-core",
  "noble-spec-dossier",
  "noble-ssa-ast",
  "noble-store-core",

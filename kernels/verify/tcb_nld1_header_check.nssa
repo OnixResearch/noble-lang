@@ -1,0 +1,212 @@
+// Stage-1 TCB Wire Verifier: `NLD1` Binary-Delta Proof Stream Header & Canonical Bounded ULEB128 Checker.
+//
+// Pure first-order Noble SSA (`.nssa`) mirror of `crates/noble-pcc-elf-core/src/binary_delta_core.rs`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ctx     : u8* ( 256 B, writable; on success [0..8)=section_count, [8..16)=node_count, [16..24)=payload_off; zeroed on error)
+//   rsi = %io      : u8* (4096 B, read-only input NLD1 header stream; never written by kernel)
+//   rdx = %op      : i64 (0 = framing allows header_end + payload_len <= buf_len; 1 = exact header_end + payload_len == buf_len)
+//   rcx = %buf_len : i64 (wire byte length in [0, 4096])
+//   rax = decision : i64 (0 = VALID, negative = fail-closed denial code)
+//
+// Wire Header Layout in `%io[0..%buf_len)`:
+//   [ 0.. 4) magic               : [u8; 4] = "NLD1" (0x31444c4e u32 LE)
+//   [ 4.. 6) version             : u16 LE = 1 (NLD1_VERSION)
+//   [ 6.. 8) flags               : u16 LE = 0 (reserved flags must be zero)
+//   [ 8..40) base_closure_blake3 : [u8; 32] (must be non-zero)
+//   [40..  ) ULEB128 #0          : section_count (canonical <= 10 B, 1 <= section_count <= 1_048_576)
+//            ULEB128 #1          : node_count    (canonical <= 10 B, node_count <= 1_048_576)
+//            ULEB128 #2          : payload_len   (canonical <= 10 B, header_end + payload_len <= %buf_len, zero u64 overflow)
+//
+// Fail-closed error codes:
+//   -20 = bad magic (not "NLD1")
+//   -21 = buffer length below minimum header / > 4096, unsupported version (!= 1), or non-zero flags
+//   -22 = ULEB128 decode failure (truncated, > 10 continuation bytes, 64-bit shift overflow, or non-canonical trailing zero)
+//   -23 = section_count == 0 or section_count / node_count > 1_048_576
+//   -24 = all-zero 32-byte base-closure BLAKE3 digest
+//   -25 = payload framing overflow or header_end + payload_len exceeds %buf_len (or trailing bytes when op == 1)
+@pre writable_const 0 256
+@pre writable_const 1 4096
+fn tcb_nld1_header_check(buf.u8 %ctx, buf.u8 %io, %op: i64, %buf_len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c7 = const 7
+  %c8 = const 8
+  %c9 = const 9
+  %c10 = const 10
+  %c16 = const 16
+  %c40 = const 40
+  %c4096 = const 4096
+  %mask_7f = const 0x7f
+  %mask_80 = const 0x80
+  %mask_fe = const 0xfe
+  %max_count = const 1048576
+  %magic_nld1 = const 0x31444c4e
+
+  let mut %err = 0
+  let mut %out_sections = 0
+  let mut %out_nodes = 0
+  let mut %out_payload_off = 0
+
+  %len_lt4 = i64.ult %buf_len, %c4
+  %len_gt_max = i64.ugt %buf_len, %c4096
+  %len_bad_min = i64.or %len_lt4, %len_gt_max
+  if %len_bad_min {
+    %err = const -21
+  } else {
+    %magic = buf.load.u32 %io, %c0
+    %magic_ne = i64.ne %magic, %magic_nld1
+    if %magic_ne {
+      %err = const -20
+    } else {
+      // Minimum fixed prefix (40 B) must be present before reading version, flags, digest, and ULEB128s.
+      %hdr_short = i64.ult %buf_len, %c40
+      if %hdr_short {
+        %err = const -21
+      } else {
+        %version = buf.load.u16 %io, %c4
+        %flags = buf.load.u16 %io, 6
+        %ver_ne = i64.ne %version, %c1
+        %flg_nz = i64.ne %flags, %c0
+        %vf_bad = i64.or %ver_ne, %flg_nz
+        if %vf_bad {
+          %err = const -21
+        } else {
+          // Decode 3 sequential canonical bounded u64 ULEB128 values starting at offset 40:
+          // field 0 = section_count, field 1 = node_count, field 2 = payload_len.
+          let mut %cursor = 40
+          let mut %section_count = 0
+          let mut %node_count = 0
+          let mut %payload_len = 0
+
+          for %field in 0..%c3 {
+            let mut %acc = 0
+            let mut %shift = 0
+            let mut %done = 0
+
+            for %step in 0..%c10 {
+              %at_eof = i64.uge %cursor, %buf_len
+              if %at_eof {
+                %err = const -22
+              } else {
+                %b = buf.load.u8 %io, %cursor
+                %cursor = i64.add %cursor, %c1
+
+                // 10th byte (step == 9): only bit 0 may be set ((b & 0xfe) == 0);
+                // rejects both continuation bit (0x80 => >10 bytes) and u64 value overflow.
+                %is_last = i64.eq %step, %c9
+                %hi_bits = i64.and %b, %mask_fe
+                %hi_nz = i64.ne %hi_bits, %c0
+                %ovf10 = i64.and %is_last, %hi_nz
+
+                // Multi-byte canonical check: trailing 0x00 byte on step > 0 is non-canonical.
+                %step_gt0 = i64.ugt %step, %c0
+                %b_zero = i64.eq %b, %c0
+                %non_canon = i64.and %step_gt0, %b_zero
+
+                %bad_byte = i64.or %ovf10, %non_canon
+                if %bad_byte {
+                  %err = const -22
+                } else {
+                  %low7 = i64.and %b, %mask_7f
+                  %part = i64.shl %low7, %shift
+                  %acc = i64.or %acc, %part
+                  %cont = i64.and %b, %mask_80
+                  %is_end = i64.eq %cont, %c0
+                  if %is_end {
+                    %done = const 1
+                  } else {
+                    %shift = i64.add %shift, %c7
+                  }
+                }
+              }
+              %step_err = i64.ne %err, %c0
+              %stop_inner = i64.or %done, %step_err
+              break_if %stop_inner
+            }
+
+            %not_done = i64.eq %done, %c0
+            %no_err_yet = i64.eq %err, %c0
+            %unterminated = i64.and %not_done, %no_err_yet
+            if %unterminated {
+              %err = const -22
+            } else {
+            }
+
+            %field_err = i64.ne %err, %c0
+            break_if %field_err
+
+            %is_f0 = i64.eq %field, %c0
+            if %is_f0 {
+              %section_count = copy %acc
+            } else {
+              %is_f1 = i64.eq %field, %c1
+              if %is_f1 {
+                %node_count = copy %acc
+              } else {
+                %payload_len = copy %acc
+              }
+            }
+          }
+
+          %uleb_ok = i64.eq %err, %c0
+          if %uleb_ok {
+            %sec_zero = i64.eq %section_count, %c0
+            %sec_over = i64.ugt %section_count, %max_count
+            %nod_over = i64.ugt %node_count, %max_count
+            %cnt_bad0 = i64.or %sec_zero, %sec_over
+            %cnt_bad = i64.or %cnt_bad0, %nod_over
+            if %cnt_bad {
+              %err = const -23
+            } else {
+              // Check 32-byte base-closure BLAKE3 digest in %io[8..40) is non-zero.
+              %d0 = buf.load.u64 %io, %c8
+              %d1 = buf.load.u64 %io, %c16
+              %d2 = buf.load.u64 %io, 24
+              %d3 = buf.load.u64 %io, 32
+              %d01 = i64.or %d0, %d1
+              %d23 = i64.or %d2, %d3
+              %d_all = i64.or %d01, %d23
+              %d_zero = i64.eq %d_all, %c0
+              if %d_zero {
+                %err = const -24
+              } else {
+                // Exact payload-length framing check: header_end + payload_len <= buf_len (zero u64 overflow).
+                %header_end = copy %cursor
+                %frame_end = i64.add %header_end, %payload_len
+                %no_ovf = i64.uge %frame_end, %header_end
+                %fits = i64.ule %frame_end, %buf_len
+                %base_frame_ok = i64.and %no_ovf, %fits
+
+                %exact_mode = i64.eq %op, %c1
+                %is_exact = i64.eq %frame_end, %buf_len
+                %exact_fail = i64.and %exact_mode, %base_frame_ok
+                %exact_mismatch = i64.eq %is_exact, %c0
+                %trailing_bad = i64.and %exact_fail, %exact_mismatch
+
+                %frame_bad0 = i64.eq %base_frame_ok, %c0
+                %frame_bad = i64.or %frame_bad0, %trailing_bad
+                if %frame_bad {
+                  %err = const -25
+                } else {
+                  %out_sections = copy %section_count
+                  %out_nodes = copy %node_count
+                  %out_payload_off = copy %header_end
+                }
+              }
+            }
+          } else {
+          }
+        }
+      }
+    }
+  }
+
+  buf.store.u64 %ctx, %c0, %out_sections
+  buf.store.u64 %ctx, %c8, %out_nodes
+  buf.store.u64 %ctx, %c16, %out_payload_off
+  ret %err
+}
