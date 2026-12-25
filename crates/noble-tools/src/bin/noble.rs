@@ -10834,7 +10834,11 @@ fn parse_vein_span(val: &Value) -> Option<(noble_store_core::reflective_ablation
     use noble_store_core::reflective_ablation::StorePromotionCandidateSpan;
 
     let path = val["path"].as_str()?.replace('\\', "/");
-    let symbol = val["symbol"].as_str().unwrap_or("block").to_string();
+    let symbol = val["unit_name"]
+        .as_str()
+        .or_else(|| val["symbol"].as_str())
+        .unwrap_or("block")
+        .to_string();
     let start_line = val["start_line"].as_u64()?;
     let end_line = val["end_line"].as_u64()?;
     let digest = val["blake3"]
@@ -10860,14 +10864,13 @@ fn discover_candidates_via_vein(
 ) -> Option<Vec<RawReflectionGroup>> {
     use noble_store_core::reflective_ablation::{spans_overlap, StorePromotionCandidateSpan};
 
-    // Try `--emit-store-promotions` first if supported by vein, else standard `--blocks --json`.
+    // Try `--emit-store-promotions` first (vein-store-promotions/v1), else standard `--blocks --json`.
     let output = Command::new(vein_bin)
         .arg("--emit-store-promotions")
         .arg("--no-cache")
         .arg("--lang")
         .arg("noble")
         .arg("--blocks")
-        .arg("--json")
         .arg(kernels_dir)
         .output()
         .ok()
@@ -10889,10 +10892,17 @@ fn discover_candidates_via_vein(
     let mut groups: Vec<RawReflectionGroup> = Vec::new();
     let mut seen_cluster_keys: BTreeSet<String> = BTreeSet::new();
 
-    if let Some(clusters) = parsed["clusters"].as_array() {
+    if let Some(clusters) = parsed["candidates"]
+        .as_array()
+        .or_else(|| parsed["clusters"].as_array())
+    {
         for cluster in clusters {
             let exact_kind = cluster["exact_kind"]
                 .as_str()
+                .or_else(|| {
+                    (parsed["schema"].as_str() == Some("vein-store-promotions/v1"))
+                        .then_some("vein-store-promotions/v1")
+                })
                 .unwrap_or("near-clone")
                 .to_string();
             let members = match cluster["members"].as_array() {

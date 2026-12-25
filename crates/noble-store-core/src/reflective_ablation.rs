@@ -249,7 +249,8 @@ pub fn classify_store_promotion_action(
 ) -> &'static str {
     let exact_or_param = match_kind == "exact-normalized-ast"
         || match_kind == "literal-parameterized"
-        || match_kind == "ast-block-clone";
+        || match_kind == "ast-block-clone"
+        || match_kind == "vein-store-promotions/v1";
     if copies >= 2 && exact_or_param && est_removable_lines >= 2 && est_removable_non_ws_bytes >= 24
     {
         ACTION_PROMOTE_STORE_NODE
