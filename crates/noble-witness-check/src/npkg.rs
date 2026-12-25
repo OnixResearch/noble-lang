@@ -182,7 +182,15 @@ pub struct VerifiedNpkgSymbol {
     pub(crate) slice_blake3: String,
 }
 impl VerifiedNpkgSymbol {
-    wc_getters!(str name: &str; copy offset: u32; copy size: u32; copy stack_bound: u32; str isa: &str; copy vaddr: u64; str slice_blake3: &str;);
+    wc_getters!(
+        str name: &str;
+        copy offset: u32;
+        copy size: u32;
+        copy stack_bound: u32;
+        str isa: &str;
+        copy vaddr: u64;
+        str slice_blake3: &str;
+    );
 }
 #[doc = "```compile_fail,E0451\nuse noble_witness_check::VerifiedNpkgWitness; fn forge() -> VerifiedNpkgWitness { VerifiedNpkgWitness { schema: \"\", status: \"\", verification_depth: None, code_bound: None, auth_mode: \"\", authenticated: false, admitted: false, verified: false, live_replayed: false, independent_kernel_verified: false, unverified_text_bytes: 0, uncovered_text_bytes: 0, wx_clean: false, npkg_blake3: String::new(), header_blake3: String::new(), spec_id: String::new(), contract_id: String::new(), abi_id: String::new(), artifact_blake3: String::new(), so_blake3: String::new(), exec_text_blake3: String::new(), exec_text_off: 0, exec_text_len: 0, exported_symbol_count: 0, authenticated_symbol_count: 0, replayed_symbol_count: 0, verified_symbol_count: 0, symbols: Vec::new(), execution_model: None, exec_fn: None, peak_stack_fn: None, proven_execution_bound: None, pinned_spec_ids: None, target_isa: None } }\n```"]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -226,7 +234,42 @@ pub struct VerifiedNpkgWitness {
     target_isa: Option<String>,
 }
 impl VerifiedNpkgWitness {
-    wc_getters!(copy schema: &'static str; copy status: &'static str; copy verification_depth: Option<&'static str>; copy code_bound: Option<bool>; copy auth_mode: &'static str; copy authenticated: bool; copy admitted: bool; copy verified: bool; copy live_replayed: bool; copy independent_kernel_verified: bool; copy unverified_text_bytes: u64; copy uncovered_text_bytes: u64; copy wx_clean: bool; str npkg_blake3: &str; str header_blake3: &str; str spec_id: &str; str contract_id: &str; str abi_id: &str; str artifact_blake3: &str; str so_blake3: &str; str exec_text_blake3: &str; copy exec_text_off: u64; copy exec_text_len: u64; copy exported_symbol_count: usize; copy authenticated_symbol_count: usize; copy replayed_symbol_count: usize; copy verified_symbol_count: usize; slice symbols: VerifiedNpkgSymbol; opt_str execution_model: &str; opt_str exec_fn: &str; opt_str peak_stack_fn: &str; opt_ref proven_execution_bound: CertifiedExecutionBound; opt_ref pinned_spec_ids: BTreeMap<String, String>; opt_str target_isa: &str;);
+    wc_getters!(
+        copy schema: &'static str;
+        copy status: &'static str;
+        copy verification_depth: Option<&'static str>;
+        copy code_bound: Option<bool>;
+        copy auth_mode: &'static str;
+        copy authenticated: bool;
+        copy admitted: bool;
+        copy verified: bool;
+        copy live_replayed: bool;
+        copy independent_kernel_verified: bool;
+        copy unverified_text_bytes: u64;
+        copy uncovered_text_bytes: u64;
+        copy wx_clean: bool;
+        str npkg_blake3: &str;
+        str header_blake3: &str;
+        str spec_id: &str;
+        str contract_id: &str;
+        str abi_id: &str;
+        str artifact_blake3: &str;
+        str so_blake3: &str;
+        str exec_text_blake3: &str;
+        copy exec_text_off: u64;
+        copy exec_text_len: u64;
+        copy exported_symbol_count: usize;
+        copy authenticated_symbol_count: usize;
+        copy replayed_symbol_count: usize;
+        copy verified_symbol_count: usize;
+        slice symbols: VerifiedNpkgSymbol;
+        opt_str execution_model: &str;
+        opt_str exec_fn: &str;
+        opt_str peak_stack_fn: &str;
+        opt_ref proven_execution_bound: CertifiedExecutionBound;
+        opt_ref pinned_spec_ids: BTreeMap<String, String>;
+        opt_str target_isa: &str;
+    );
     pub const fn unverified_symbol_bytes(&self) -> u64 {
         self.unverified_text_bytes
             .saturating_sub(self.uncovered_text_bytes)

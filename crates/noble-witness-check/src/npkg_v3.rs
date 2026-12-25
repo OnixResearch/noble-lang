@@ -57,7 +57,20 @@ pub struct VerifiedNpkgV3SymbolProof {
     steps_used: u64,
 }
 impl VerifiedNpkgV3SymbolProof {
-    wc_getters!(str symbol_name: &str; str isa_profile: &str; str target_root: &str; str spec_id: &str; str artifact_blake3: &str; str nld1_blake3: &str; copy delta_checked_decls: usize; copy delta_checked_theorems: usize; slice axioms_used: String; slice target_axioms_used: String; opt_str meaning_closure_blake3: &str; copy steps_used: u64;);
+    wc_getters!(
+        str symbol_name: &str;
+        str isa_profile: &str;
+        str target_root: &str;
+        str spec_id: &str;
+        str artifact_blake3: &str;
+        str nld1_blake3: &str;
+        copy delta_checked_decls: usize;
+        copy delta_checked_theorems: usize;
+        slice axioms_used: String;
+        slice target_axioms_used: String;
+        opt_str meaning_closure_blake3: &str;
+        copy steps_used: u64;
+    );
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedNpkgV3Witness {
@@ -86,7 +99,31 @@ pub struct VerifiedNpkgV3Witness {
     symbol_proofs: Vec<VerifiedNpkgV3SymbolProof>,
 }
 impl VerifiedNpkgV3Witness {
-    wc_getters!(copy schema: &'static str; copy status: &'static str; copy statement_bound: bool; copy code_bound: bool; copy authenticated: bool; copy admitted: bool; copy verified: bool; copy spec_verified: bool; copy live_replayed: bool; copy independent_kernel_verified: bool; str npkg_blake3: &str; str header_blake3: &str; str proof_table_blake3: &str; str spec_id: &str; str contract_id: &str; str abi_id: &str; str artifact_blake3: &str; str exec_text_blake3: &str; copy exported_symbol_count: usize; copy replayed_symbol_count: usize; copy verified_symbol_count: usize; str base_closure_blake3: &str; slice symbol_proofs: VerifiedNpkgV3SymbolProof;);
+    wc_getters!(
+        copy schema: &'static str;
+        copy status: &'static str;
+        copy statement_bound: bool;
+        copy code_bound: bool;
+        copy authenticated: bool;
+        copy admitted: bool;
+        copy verified: bool;
+        copy spec_verified: bool;
+        copy live_replayed: bool;
+        copy independent_kernel_verified: bool;
+        str npkg_blake3: &str;
+        str header_blake3: &str;
+        str proof_table_blake3: &str;
+        str spec_id: &str;
+        str contract_id: &str;
+        str abi_id: &str;
+        str artifact_blake3: &str;
+        str exec_text_blake3: &str;
+        copy exported_symbol_count: usize;
+        copy replayed_symbol_count: usize;
+        copy verified_symbol_count: usize;
+        str base_closure_blake3: &str;
+        slice symbol_proofs: VerifiedNpkgV3SymbolProof;
+    );
 }
 #[derive(Clone, Debug)]
 pub struct NpkgReleaseCliOptions {

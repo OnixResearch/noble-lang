@@ -176,7 +176,21 @@ pub struct VerifiedSpecProfileManifest {
     target_theorem_ast_blake3_bytes: [u8; 32],
 }
 impl VerifiedSpecProfileManifest {
-    getters!(str schema: &str; slice allowed_sw_imports: SwImportId; copy max_stack_bytes: u64; copy max_unverified_rx_bytes: u64; copy hardening_policy: HardeningPolicy; ref lms_signature: VerifiedLmsSignature; str manifest_blake3_hex => manifest_blake3: &str; ref manifest_blake3 => manifest_blake3_bytes: [u8; 32]; ref spec_id => spec_id_bytes: [u8; 32]; ref contract_id => contract_id_bytes: [u8; 32]; ref abi_id => abi_id_bytes: [u8; 32]; ref semantics_closure_blake3 => semantics_closure_blake3_bytes: [u8; 32]; ref target_theorem_ast_blake3 => target_theorem_ast_blake3_bytes: [u8; 32];);
+    getters!(
+        str schema: &str;
+        slice allowed_sw_imports: SwImportId;
+        copy max_stack_bytes: u64;
+        copy max_unverified_rx_bytes: u64;
+        copy hardening_policy: HardeningPolicy;
+        ref lms_signature: VerifiedLmsSignature;
+        str manifest_blake3_hex => manifest_blake3: &str;
+        ref manifest_blake3 => manifest_blake3_bytes: [u8; 32];
+        ref spec_id => spec_id_bytes: [u8; 32];
+        ref contract_id => contract_id_bytes: [u8; 32];
+        ref abi_id => abi_id_bytes: [u8; 32];
+        ref semantics_closure_blake3 => semantics_closure_blake3_bytes: [u8; 32];
+        ref target_theorem_ast_blake3 => target_theorem_ast_blake3_bytes: [u8; 32];
+    );
 }
 pub fn parse_untrusted_spec_profile_manifest_json(
     raw: &str,

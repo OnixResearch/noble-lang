@@ -90,7 +90,18 @@ pub struct VerifiedOptionBExportWitness {
     proven_execution_bound: Option<CertifiedExecutionBound>,
 }
 impl VerifiedOptionBExportWitness {
-    wc_getters!(copy status: &'static str; copy admitted: bool; copy verification_mode: &'static str; copy verification_depth: VerificationDepth; copy live_replayed: bool; copy independent_kernel_verified: bool; str target_theorem: &str; str export_blake3: &str; str target_theorem_ast_blake3: &str; opt_ref proven_execution_bound: CertifiedExecutionBound;);
+    wc_getters!(
+        copy status: &'static str;
+        copy admitted: bool;
+        copy verification_mode: &'static str;
+        copy verification_depth: VerificationDepth;
+        copy live_replayed: bool;
+        copy independent_kernel_verified: bool;
+        str target_theorem: &str;
+        str export_blake3: &str;
+        str target_theorem_ast_blake3: &str;
+        opt_ref proven_execution_bound: CertifiedExecutionBound;
+    );
 }
 fn parse_ssa_checked(src: &str, exp_hex: &str) -> Result<StoreWorldSsaProgram, WitnessCheckError> {
     let parsed = parse_store_world_ssa_with_resolver(
@@ -369,7 +380,23 @@ fn bind_ssa_def(
         return Ok(());
     }
     let before = defs.len();
-    for cn in refs.iter().filter(|cn| dag.get_decl_by_str(cn).filter(|d| d.kind == ExportDeclKind::Def).and_then(|d| dag.strip_mdata_id(d.type_expr).ok()).is_some_and(|c| matches!(dag.get_expr(c), Some(ExportExpr::Const { name, us: _ }) if dag.names().matches_dotted_str(*name, type_const)))) { defs.push(OptionBExpectedDef { name: cn.clone(), expected: OptionBExpectedDefValue::ExactDefValueAst(ast.clone()) }); }
+    for cn in refs.iter().filter(|cn| {
+        dag.get_decl_by_str(cn)
+            .filter(|d| d.kind == ExportDeclKind::Def)
+            .and_then(|d| dag.strip_mdata_id(d.type_expr).ok())
+            .is_some_and(|c| {
+                matches!(
+                    dag.get_expr(c),
+                    Some(ExportExpr::Const { name, us: _ })
+                        if dag.names().matches_dotted_str(*name, type_const)
+                )
+            })
+    }) {
+        defs.push(OptionBExpectedDef {
+            name: cn.clone(),
+            expected: OptionBExpectedDefValue::ExactDefValueAst(ast.clone()),
+        });
+    }
     req_wc!(
         defs.len() > before,
         "E_OPTB_BINDING_MISMATCH",

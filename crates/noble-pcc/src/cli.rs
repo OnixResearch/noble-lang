@@ -226,9 +226,15 @@ fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_json::V
     match kind {
         VerifyLmsEnvelopeKind::Raw => {
             let env: UntrustedRawLmsEnvelope = serde_json::from_value(jv).map_err(de("raw LMS"))?;
-            Ok(
-                serde_json::json!({"status": "verified", "verified": true, "kind": kind.as_str(), "lms_signature": verify_lms_signature(&pk, &LmsSignature::from_hex(&env.sig_hex).map_err(lms_e)?, &decode_hex(&env.msg_hex).map_err(lms_e)?).map_err(lms_e)?}),
-            )
+            let sig = LmsSignature::from_hex(&env.sig_hex).map_err(lms_e)?;
+            let msg = decode_hex(&env.msg_hex).map_err(lms_e)?;
+            let verified_sig = verify_lms_signature(&pk, &sig, &msg).map_err(lms_e)?;
+            Ok(serde_json::json!({
+                "status": "verified",
+                "verified": true,
+                "kind": kind.as_str(),
+                "lms_signature": verified_sig,
+            }))
         }
         VerifyLmsEnvelopeKind::Approval => {
             let ap: UntrustedLmsDossierApproval =
@@ -248,9 +254,14 @@ fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_json::V
                 dec(a, &ap.abi_id, "abi_id")?,
             )
             .map_err(|e| PccElfError::new(e.code, e.message))?;
-            Ok(
-                serde_json::json!({"status": "verified", "verified": true, "kind": kind.as_str(), "all_expected_pins_supplied": all, "pinned_fields": pf, "approval": v}),
-            )
+            Ok(serde_json::json!({
+                "status": "verified",
+                "verified": true,
+                "kind": kind.as_str(),
+                "all_expected_pins_supplied": all,
+                "pinned_fields": pf,
+                "approval": v,
+            }))
         }
         VerifyLmsEnvelopeKind::Receipt => {
             let env: UntrustedLmsSignedReceiptEnvelope =
@@ -264,9 +275,18 @@ fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_json::V
                 dec(cl, &env.receipt.claim_id, "claim_id")?,
             )
             .map_err(PccElfError::from)?;
-            Ok(
-                serde_json::json!({"status": "verified", "verified": true, "kind": kind.as_str(), "live_replayed": v.is_live_replayed(), "offline_non_live_authentication": v.offline_non_live_authentication(), "verification_depth": v.verification_depth().as_str(), "statement_authority": v.statement_authority().map(|a| a.as_str()), "all_expected_pins_supplied": all, "pinned_fields": pf, "receipt_signature": v}),
-            )
+            Ok(serde_json::json!({
+                "status": "verified",
+                "verified": true,
+                "kind": kind.as_str(),
+                "live_replayed": v.is_live_replayed(),
+                "offline_non_live_authentication": v.offline_non_live_authentication(),
+                "verification_depth": v.verification_depth().as_str(),
+                "statement_authority": v.statement_authority().map(|a| a.as_str()),
+                "all_expected_pins_supplied": all,
+                "pinned_fields": pf,
+                "receipt_signature": v,
+            }))
         }
     }
 }
@@ -408,10 +428,14 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
     let rest = &args[2..];
     match sub {
         "propagate-hash" => {
-            println!(
-                "{}",
-                serde_json::json!({"status": "error", "verified": false, "code": "E_USAGE", "error": "workspace-mutating `propagate-hash` is not part of trusted `noble-pcc`; invoke `noble-lower propagate-hash` instead"})
-            );
+            let payload = serde_json::json!({
+                "status": "error",
+                "verified": false,
+                "code": "E_USAGE",
+                "error": "workspace-mutating `propagate-hash` is not part of trusted `noble-pcc`; \
+                          invoke `noble-lower propagate-hash` instead",
+            });
+            println!("{payload}");
             std::process::exit(2);
         }
         "certify-sw-base" | "verify-leaf-pcc" | "verify-release-profile" => cli_exit_json(

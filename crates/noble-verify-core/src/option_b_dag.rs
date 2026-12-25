@@ -886,7 +886,16 @@ pub enum ExportDeclKind {
     Ctor,
     Rec,
 }
-impl_str_enum!(ExportDeclKind, as_str { Axiom => "axiom", Def => "def", Thm => "thm", Opaque => "opaque", Quot => "quot", Ind => "ind", Ctor => "ctor", Rec => "rec" });
+impl_str_enum!(ExportDeclKind, as_str {
+    Axiom => "axiom",
+    Def => "def",
+    Thm => "thm",
+    Opaque => "opaque",
+    Quot => "quot",
+    Ind => "ind",
+    Ctor => "ctor",
+    Rec => "rec",
+});
 impl ExportDeclKind {
     pub(crate) const fn tag(self) -> u8 {
         self as u8
@@ -906,7 +915,12 @@ pub enum QuotKind {
     Lift,
     Ind,
 }
-impl_str_enum!(QuotKind, expected_name { Type => "Quot", Ctor => "Quot.mk", Lift => "Quot.lift", Ind => "Quot.ind" });
+impl_str_enum!(QuotKind, expected_name {
+    Type => "Quot",
+    Ctor => "Quot.mk",
+    Lift => "Quot.lift",
+    Ind => "Quot.ind",
+});
 impl QuotKind {
     pub(crate) const fn tag(self) -> u8 {
         self as u8
@@ -1275,7 +1289,89 @@ pub(crate) fn validate_ind_block_decls(
         let md = decls
             .get(&mn)
             .ok_or_else(|| format!("ind member 0x{mn:x} missing"))?;
-        descs.push(match &md.detail { ExportDeclDetail::Ind { num_params: _, num_indices: _, all, ctors: _, is_rec: _, is_reflexive: _, num_nested: _ } => { let s = all_pool.len(); all_pool.extend_from_slice(all); IndBlockMemberDesc { kind: IndBlockMemberKind::Ind, name: mn, induct: mn, all_start: s, all_len: all.len(), listed_in_parent_ctors: false } } ExportDeclDetail::Rec { all, num_params: _, num_indices: _, num_motives: _, num_minors: _, rules: _, k: _ } => { let s = all_pool.len(); all_pool.extend_from_slice(all); IndBlockMemberDesc { kind: IndBlockMemberKind::Rec, name: mn, induct: 0, all_start: s, all_len: all.len(), listed_in_parent_ctors: false } } ExportDeclDetail::Ctor { induct, cidx: _, num_params: _, num_fields: _ } => IndBlockMemberDesc { kind: IndBlockMemberKind::Ctor, name: mn, induct: *induct, all_start: 0, all_len: 0, listed_in_parent_ctors: decls.get(induct).is_some_and(|pd| matches!(&pd.detail, ExportDeclDetail::Ind { num_params: _, num_indices: _, all: _, ctors, is_rec: _, is_reflexive: _, num_nested: _ } if ctors.contains(&mn))) }, ExportDeclDetail::Axiom | ExportDeclDetail::Def { hints: _ } | ExportDeclDetail::Thm | ExportDeclDetail::Opaque | ExportDeclDetail::Quot { quot_kind: _ } => IndBlockMemberDesc { kind: IndBlockMemberKind::NonInductive, name: mn, induct: 0, all_start: 0, all_len: 0, listed_in_parent_ctors: false } });
+        descs.push(match &md.detail {
+            ExportDeclDetail::Ind {
+                num_params: _,
+                num_indices: _,
+                all,
+                ctors: _,
+                is_rec: _,
+                is_reflexive: _,
+                num_nested: _,
+            } => {
+                let s = all_pool.len();
+                all_pool.extend_from_slice(all);
+                IndBlockMemberDesc {
+                    kind: IndBlockMemberKind::Ind,
+                    name: mn,
+                    induct: mn,
+                    all_start: s,
+                    all_len: all.len(),
+                    listed_in_parent_ctors: false,
+                }
+            }
+            ExportDeclDetail::Rec {
+                all,
+                num_params: _,
+                num_indices: _,
+                num_motives: _,
+                num_minors: _,
+                rules: _,
+                k: _,
+            } => {
+                let s = all_pool.len();
+                all_pool.extend_from_slice(all);
+                IndBlockMemberDesc {
+                    kind: IndBlockMemberKind::Rec,
+                    name: mn,
+                    induct: 0,
+                    all_start: s,
+                    all_len: all.len(),
+                    listed_in_parent_ctors: false,
+                }
+            }
+            ExportDeclDetail::Ctor {
+                induct,
+                cidx: _,
+                num_params: _,
+                num_fields: _,
+            } => {
+                let listed = decls.get(induct).is_some_and(|pd| {
+                    matches!(
+                        &pd.detail,
+                        ExportDeclDetail::Ind {
+                            num_params: _,
+                            num_indices: _,
+                            all: _,
+                            ctors,
+                            is_rec: _,
+                            is_reflexive: _,
+                            num_nested: _,
+                        } if ctors.contains(&mn)
+                    )
+                });
+                IndBlockMemberDesc {
+                    kind: IndBlockMemberKind::Ctor,
+                    name: mn,
+                    induct: *induct,
+                    all_start: 0,
+                    all_len: 0,
+                    listed_in_parent_ctors: listed,
+                }
+            }
+            ExportDeclDetail::Axiom
+            | ExportDeclDetail::Def { hints: _ }
+            | ExportDeclDetail::Thm
+            | ExportDeclDetail::Opaque
+            | ExportDeclDetail::Quot { quot_kind: _ } => IndBlockMemberDesc {
+                kind: IndBlockMemberKind::NonInductive,
+                name: mn,
+                induct: 0,
+                all_start: 0,
+                all_len: 0,
+                listed_in_parent_ctors: false,
+            },
+        });
     }
     validate_ind_block_membership(block_types, &descs, &all_pool)
         .map_err(|e| format!("Verus ind block failed ({e:?})"))
@@ -2193,7 +2289,14 @@ fn decode_u8_in_env<E: AstEnvView + ?Sized>(
     }
     art_err("unable to decode UInt8")
 }
-impl_getters!(ExportDag { cref names: ExportNameArena, cref decls: BTreeMap<u32, ExportDecl>, ref decl_order: [u32], cref axioms: BTreeSet<u32>, copy top_level_decl_count: usize, copy raw_blake3: [u8; 32] });
+impl_getters!(ExportDag {
+    cref names: ExportNameArena,
+    cref decls: BTreeMap<u32, ExportDecl>,
+    ref decl_order: [u32],
+    cref axioms: BTreeSet<u32>,
+    copy top_level_decl_count: usize,
+    copy raw_blake3: [u8; 32],
+});
 impl ExportDag {
     pub fn new_empty() -> Self {
         Self {
@@ -2984,7 +3087,17 @@ pub struct OptionBNoStdAuditReport {
     verified_base_decls: usize,
     value_bound_defs: usize,
 }
-impl_getters!(OptionBNoStdAuditReport { copy export_blake3: [u8; 32], ref format_version: str, ref theorem_name: str, copy theorem_type_blake3: [u8; 32], copy decl_count: usize, copy top_level_decl_count: usize, ref axioms: [String], copy verified_base_decls: usize, copy value_bound_defs: usize });
+impl_getters!(OptionBNoStdAuditReport {
+    copy export_blake3: [u8; 32],
+    ref format_version: str,
+    ref theorem_name: str,
+    copy theorem_type_blake3: [u8; 32],
+    copy decl_count: usize,
+    copy top_level_decl_count: usize,
+    ref axioms: [String],
+    copy verified_base_decls: usize,
+    copy value_bound_defs: usize,
+});
 mod axiom_witness {
     use super::{check_axiom_name_and_type_pin_sound, ExportDagParseCoreError};
     use alloc::string::String;
@@ -3360,18 +3473,42 @@ fn check_decl_structural_integrity(
                 "invalid Ind"
             );
             for &sib in all {
-                req_optb!(
-                    matches!(dag.decls.get(&sib), Some(sd) if sd.level_params == *level_params && matches!(&sd.detail, ExportDeclDetail::Ind { num_params: snp, num_indices: _, all: sall, ctors: _, is_rec: _, is_reflexive: _, num_nested: sn } if snp == num_params && sall == all && sn == num_nested && (*sn == 0 || dag.is_pinned_lean435_nested_decl(sib)))),
-                    E_NOSTD_OPTB_PARSE_INVALID,
-                    "Ind sibling mismatch"
+                let sib_ok = matches!(
+                    dag.decls.get(&sib),
+                    Some(sd) if sd.level_params == *level_params
+                        && matches!(
+                            &sd.detail,
+                            ExportDeclDetail::Ind {
+                                num_params: snp,
+                                num_indices: _,
+                                all: sall,
+                                ctors: _,
+                                is_rec: _,
+                                is_reflexive: _,
+                                num_nested: sn,
+                            } if snp == num_params
+                                && sall == all
+                                && sn == num_nested
+                                && (*sn == 0 || dag.is_pinned_lean435_nested_decl(sib))
+                        )
                 );
+                req_optb!(sib_ok, E_NOSTD_OPTB_PARSE_INVALID, "Ind sibling mismatch");
             }
             for (ci, &cn) in ctors.iter().enumerate() {
-                req_optb!(
-                    matches!(dag.decls.get(&cn), Some(cd) if cd.level_params == *level_params && matches!(cd.detail, ExportDeclDetail::Ctor { induct, cidx, num_params: cnp, num_fields: _ } if induct == dn && cidx == ci as u64 && cnp == *num_params)),
-                    E_NOSTD_OPTB_PARSE_INVALID,
-                    "Ind ctor mismatch"
+                let ctor_ok = matches!(
+                    dag.decls.get(&cn),
+                    Some(cd) if cd.level_params == *level_params
+                        && matches!(
+                            cd.detail,
+                            ExportDeclDetail::Ctor {
+                                induct,
+                                cidx,
+                                num_params: cnp,
+                                num_fields: _,
+                            } if induct == dn && cidx == ci as u64 && cnp == *num_params
+                        )
                 );
+                req_optb!(ctor_ok, E_NOSTD_OPTB_PARSE_INVALID, "Ind ctor mismatch");
             }
             Ok(())
         }
@@ -3381,12 +3518,28 @@ fn check_decl_structural_integrity(
             num_params,
             num_fields: _,
         } => {
-            req_optb!(
-                value_expr.is_none()
-                    && matches!(dag.decls.get(induct), Some(id) if *level_params == id.level_params && matches!(&id.detail, ExportDeclDetail::Ind { num_params: inp, num_indices: _, all: _, ctors: ic, is_rec: _, is_reflexive: _, num_nested: _ } if *num_params == *inp && usize::try_from(*cidx).ok().and_then(|i| ic.get(i)) == Some(&dn))),
-                E_NOSTD_OPTB_PARSE_INVALID,
-                "forged Ctor"
-            );
+            let ctor_ok = value_expr.is_none()
+                && matches!(
+                    dag.decls.get(induct),
+                    Some(id) if *level_params == id.level_params
+                        && matches!(
+                            &id.detail,
+                            ExportDeclDetail::Ind {
+                                num_params: inp,
+                                num_indices: _,
+                                all: _,
+                                ctors: ic,
+                                is_rec: _,
+                                is_reflexive: _,
+                                num_nested: _,
+                            } if *num_params == *inp
+                                && usize::try_from(*cidx)
+                                    .ok()
+                                    .and_then(|i| ic.get(i))
+                                    == Some(&dn)
+                        )
+                );
+            req_optb!(ctor_ok, E_NOSTD_OPTB_PARSE_INVALID, "forged Ctor");
             Ok(())
         }
         ExportDeclDetail::Rec {
@@ -3401,23 +3554,46 @@ fn check_decl_structural_integrity(
             let Some(&first_id) = all.first() else {
                 return Err(perr("rec empty all"));
             };
-            req_optb!(
-                value_expr.is_none()
-                    && matches!(dag.decls.get(&first_id), Some(fi) if matches!(&fi.detail, ExportDeclDetail::Ind { num_params: inp, num_indices: _, all: iall, ctors: _, is_rec: _, is_reflexive: _, num_nested: inest } if num_params == inp && iall == all && (*inest == 0 || (dag.is_pinned_lean435_nested_decl(dn) && dag.is_pinned_lean435_nested_decl(first_id))))),
-                E_NOSTD_OPTB_PARSE_INVALID,
-                "rec metadata mismatch"
-            );
+            let rec_ok = value_expr.is_none()
+                && matches!(
+                    dag.decls.get(&first_id),
+                    Some(fi) if matches!(
+                        &fi.detail,
+                        ExportDeclDetail::Ind {
+                            num_params: inp,
+                            num_indices: _,
+                            all: iall,
+                            ctors: _,
+                            is_rec: _,
+                            is_reflexive: _,
+                            num_nested: inest,
+                        } if num_params == inp
+                            && iall == all
+                            && (*inest == 0
+                                || (dag.is_pinned_lean435_nested_decl(dn)
+                                    && dag.is_pinned_lean435_nested_decl(first_id)))
+                    )
+                );
+            req_optb!(rec_ok, E_NOSTD_OPTB_PARSE_INVALID, "rec metadata mismatch");
             for &ExportRecRule {
                 ctor,
                 nfields,
                 rhs: _,
             } in rules
             {
-                req_optb!(
-                    matches!(dag.decls.get(&ctor), Some(cd) if matches!(cd.detail, ExportDeclDetail::Ctor { induct: _, cidx: _, num_params: _, num_fields: cnf } if nfields == cnf)),
-                    E_NOSTD_OPTB_PARSE_INVALID,
-                    "rec rule mismatch"
+                let rule_ok = matches!(
+                    dag.decls.get(&ctor),
+                    Some(cd) if matches!(
+                        cd.detail,
+                        ExportDeclDetail::Ctor {
+                            induct: _,
+                            cidx: _,
+                            num_params: _,
+                            num_fields: cnf,
+                        } if nfields == cnf
+                    )
                 );
+                req_optb!(rule_ok, E_NOSTD_OPTB_PARSE_INVALID, "rec rule mismatch");
             }
             Ok(())
         }

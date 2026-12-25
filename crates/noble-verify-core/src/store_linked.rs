@@ -25,11 +25,76 @@ const _: () = assert!(
         && STORE_MAX_BASE_SLOTS == 64
         && STORE_WX_PAGE_SIZE_4K == 4096
 );
-define_kind_enum!(StoreDagErrorKind { SecondaryContainerForbidden => E_SECONDARY_CONTAINER_FORBIDDEN, NpkgV3StructuralInvalid => "E_STORE_DAG_NPKG_V3_INVALID", UnadmittedNodeForbidden => "E_STORE_DAG_UNADMITTED_NODE_FORBIDDEN", DepTableInvalid => "E_STORE_DAG_NDEP_INVALID", DepCountExceedsMax => "E_STORE_DAG_DEP_COUNT_EXCEEDS_MAX", ZeroEntries => "E_STORE_DAG_ZERO_ENTRIES", EntryCountExceedsMax => "E_STORE_DAG_ENTRY_COUNT_EXCEEDS_MAX", CodeTooShortForTrampolines => "E_STORE_DAG_CODE_TOO_SHORT", BodyBeforeTrampolines => "E_STORE_DAG_BODY_BEFORE_TRAMPOLINES", BadBodyAlignment => "E_STORE_DAG_BAD_BODY_ALIGNMENT", DuplicateContractId => "E_STORE_DAG_DUPLICATE_CONTRACT_ID", TrampolineOutOfBounds => "E_STORE_DAG_TRAMPOLINE_OOB", BadTrampolineOpcode => "E_STORE_DAG_BAD_TRAMPOLINE_OPCODE", TrampolineTargetMismatch => "E_STORE_DAG_TRAMPOLINE_TARGET_MISMATCH", BadTrampolinePadding => "E_STORE_DAG_BAD_TRAMPOLINE_PADDING", TrampolineDisplacementOverflow => "E_STORE_DAG_TRAMPOLINE_DISP_OVERFLOW", BaseTableExceedsMax => "E_STORE_DAG_BASE_TABLE_FULL", NullOrEmptyBaseRegion => "E_STORE_DAG_NULL_OR_EMPTY_BASE", UnalignedBaseAddress => "E_STORE_DAG_UNALIGNED_BASE", BaseRegionOverflow => "E_STORE_DAG_BASE_OVERFLOW", BaseRegionsOverlap => "E_STORE_DAG_BASE_OVERLAP", InvalidBaseSlotIndex => "E_STORE_DAG_INVALID_BASE_SLOT", InvalidEntrySlotIndex => "E_STORE_DAG_INVALID_ENTRY_SLOT", SlotAddressOverflow => "E_STORE_DAG_SLOT_ADDR_OVERFLOW", HotswapEntryCountShrank => "E_STORE_DAG_HOTSWAP_ENTRY_COUNT_SHRANK", HotswapContractMismatch => "E_STORE_DAG_HOTSWAP_CONTRACT_MISMATCH", HotswapCapEscalation => "E_STORE_DAG_HOTSWAP_CAP_ESCALATION", HotswapStackWidened => "E_STORE_DAG_HOTSWAP_STACK_WIDENED", HotswapIsaMismatch => "E_STORE_DAG_HOTSWAP_ISA_MISMATCH", ArtifactPinMismatch => "E_STORE_DAG_ARTIFACT_PIN_MISMATCH", CodePinMismatch => "E_STORE_DAG_CODE_PIN_MISMATCH", IsaPinMismatch => "E_STORE_DAG_ISA_PIN_MISMATCH", LayoutOverflow => "E_STORE_DAG_LAYOUT_OVERFLOW" });
-macro_rules! map_core_kind { ($e:expr; $($v:ident),+ $(,)?) => { match $e { $(StoreDagCoreError::$v => Self::$v,)+ } }; }
+define_kind_enum!(StoreDagErrorKind {
+    SecondaryContainerForbidden => E_SECONDARY_CONTAINER_FORBIDDEN,
+    NpkgV3StructuralInvalid => "E_STORE_DAG_NPKG_V3_INVALID",
+    UnadmittedNodeForbidden => "E_STORE_DAG_UNADMITTED_NODE_FORBIDDEN",
+    DepTableInvalid => "E_STORE_DAG_NDEP_INVALID",
+    DepCountExceedsMax => "E_STORE_DAG_DEP_COUNT_EXCEEDS_MAX",
+    ZeroEntries => "E_STORE_DAG_ZERO_ENTRIES",
+    EntryCountExceedsMax => "E_STORE_DAG_ENTRY_COUNT_EXCEEDS_MAX",
+    CodeTooShortForTrampolines => "E_STORE_DAG_CODE_TOO_SHORT",
+    BodyBeforeTrampolines => "E_STORE_DAG_BODY_BEFORE_TRAMPOLINES",
+    BadBodyAlignment => "E_STORE_DAG_BAD_BODY_ALIGNMENT",
+    DuplicateContractId => "E_STORE_DAG_DUPLICATE_CONTRACT_ID",
+    TrampolineOutOfBounds => "E_STORE_DAG_TRAMPOLINE_OOB",
+    BadTrampolineOpcode => "E_STORE_DAG_BAD_TRAMPOLINE_OPCODE",
+    TrampolineTargetMismatch => "E_STORE_DAG_TRAMPOLINE_TARGET_MISMATCH",
+    BadTrampolinePadding => "E_STORE_DAG_BAD_TRAMPOLINE_PADDING",
+    TrampolineDisplacementOverflow => "E_STORE_DAG_TRAMPOLINE_DISP_OVERFLOW",
+    BaseTableExceedsMax => "E_STORE_DAG_BASE_TABLE_FULL",
+    NullOrEmptyBaseRegion => "E_STORE_DAG_NULL_OR_EMPTY_BASE",
+    UnalignedBaseAddress => "E_STORE_DAG_UNALIGNED_BASE",
+    BaseRegionOverflow => "E_STORE_DAG_BASE_OVERFLOW",
+    BaseRegionsOverlap => "E_STORE_DAG_BASE_OVERLAP",
+    InvalidBaseSlotIndex => "E_STORE_DAG_INVALID_BASE_SLOT",
+    InvalidEntrySlotIndex => "E_STORE_DAG_INVALID_ENTRY_SLOT",
+    SlotAddressOverflow => "E_STORE_DAG_SLOT_ADDR_OVERFLOW",
+    HotswapEntryCountShrank => "E_STORE_DAG_HOTSWAP_ENTRY_COUNT_SHRANK",
+    HotswapContractMismatch => "E_STORE_DAG_HOTSWAP_CONTRACT_MISMATCH",
+    HotswapCapEscalation => "E_STORE_DAG_HOTSWAP_CAP_ESCALATION",
+    HotswapStackWidened => "E_STORE_DAG_HOTSWAP_STACK_WIDENED",
+    HotswapIsaMismatch => "E_STORE_DAG_HOTSWAP_ISA_MISMATCH",
+    ArtifactPinMismatch => "E_STORE_DAG_ARTIFACT_PIN_MISMATCH",
+    CodePinMismatch => "E_STORE_DAG_CODE_PIN_MISMATCH",
+    IsaPinMismatch => "E_STORE_DAG_ISA_PIN_MISMATCH",
+    LayoutOverflow => "E_STORE_DAG_LAYOUT_OVERFLOW",
+});
+macro_rules! map_core_kind {
+    ($e:expr; $($v:ident),+ $(,)?) => {
+        match $e {
+            $(StoreDagCoreError::$v => Self::$v,)+
+        }
+    };
+}
 impl StoreDagErrorKind {
     pub const fn from_core(err: StoreDagCoreError) -> Self {
-        map_core_kind!(err; ZeroEntries, EntryCountExceedsMax, CodeTooShortForTrampolines, BodyBeforeTrampolines, BadBodyAlignment, DuplicateContractId, TrampolineOutOfBounds, BadTrampolineOpcode, TrampolineTargetMismatch, BadTrampolinePadding, TrampolineDisplacementOverflow, BaseTableExceedsMax, NullOrEmptyBaseRegion, UnalignedBaseAddress, BaseRegionOverflow, BaseRegionsOverlap, InvalidBaseSlotIndex, InvalidEntrySlotIndex, SlotAddressOverflow, HotswapEntryCountShrank, HotswapContractMismatch, HotswapCapEscalation, HotswapStackWidened)
+        map_core_kind!(
+            err;
+            ZeroEntries,
+            EntryCountExceedsMax,
+            CodeTooShortForTrampolines,
+            BodyBeforeTrampolines,
+            BadBodyAlignment,
+            DuplicateContractId,
+            TrampolineOutOfBounds,
+            BadTrampolineOpcode,
+            TrampolineTargetMismatch,
+            BadTrampolinePadding,
+            TrampolineDisplacementOverflow,
+            BaseTableExceedsMax,
+            NullOrEmptyBaseRegion,
+            UnalignedBaseAddress,
+            BaseRegionOverflow,
+            BaseRegionsOverlap,
+            InvalidBaseSlotIndex,
+            InvalidEntrySlotIndex,
+            SlotAddressOverflow,
+            HotswapEntryCountShrank,
+            HotswapContractMismatch,
+            HotswapCapEscalation,
+            HotswapStackWidened,
+        )
     }
 }
 define_kind_error!(StoreDagError, StoreDagErrorKind);
@@ -52,8 +117,17 @@ pub struct StoreCasEntryView {
     contract_id: [u8; 32],
     core_record: StoreCasEntryRecord,
 }
-impl_getters!(StoreCasEntryView { copy contract_id: [u8; 32], copy core_record: StoreCasEntryRecord });
-delegate_getters!(StoreCasEntryView => core_record { copy slot_index: u32, copy body_offset: u32, copy body_len: u32, copy stack_bound_bytes: u32, copy cap_mask: u64 });
+impl_getters!(StoreCasEntryView {
+    copy contract_id: [u8; 32],
+    copy core_record: StoreCasEntryRecord,
+});
+delegate_getters!(StoreCasEntryView => core_record {
+    copy slot_index: u32,
+    copy body_offset: u32,
+    copy body_len: u32,
+    copy stack_bound_bytes: u32,
+    copy cap_mask: u64,
+});
 #[doc = "```compile_fail,E0451\nuse noble_verify_core::{npkg_core::NpkgCoreIsaProfile, store_linked::StoreCasNode}; fn forge() -> StoreCasNode { StoreCasNode { isa: NpkgCoreIsaProfile::X86_64Baseline, artifact_blake3: [0u8; 32], code_blake3: [0u8; 32], code_len: 16, proof_admitted: true, deps: Vec::new(), entries: Vec::new() } }\n```"]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreCasNode {
@@ -65,7 +139,14 @@ pub struct StoreCasNode {
     deps: Vec<StoreDepRecord>,
     entries: Vec<StoreCasEntryView>,
 }
-impl_getters!(StoreCasNode { copy isa: NpkgCoreIsaProfile, copy artifact_blake3: [u8; 32], copy code_blake3: [u8; 32], copy code_len: u64, ref deps: [StoreDepRecord], ref entries: [StoreCasEntryView] });
+impl_getters!(StoreCasNode {
+    copy isa: NpkgCoreIsaProfile,
+    copy artifact_blake3: [u8; 32],
+    copy code_blake3: [u8; 32],
+    copy code_len: u64,
+    ref deps: [StoreDepRecord],
+    ref entries: [StoreCasEntryView],
+});
 impl StoreCasNode {
     pub const fn is_proof_admitted(&self) -> bool {
         self.proof_admitted
@@ -322,7 +403,13 @@ pub struct BaseTableSlot {
     node: StoreCasNode,
     region: StoreBaseRegion,
 }
-impl_getters!(BaseTableSlot { copy dep_idx: usize, copy base_addr: u64, copy generation: u64, cref node: StoreCasNode, copy region: StoreBaseRegion });
+impl_getters!(BaseTableSlot {
+    copy dep_idx: usize,
+    copy base_addr: u64,
+    copy generation: u64,
+    cref node: StoreCasNode,
+    copy region: StoreBaseRegion,
+});
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ArtifactBaseTableCore {
     slots: Vec<BaseTableSlot>,

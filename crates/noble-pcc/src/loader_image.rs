@@ -43,7 +43,16 @@ pub struct VerifiedLmsDossierApproval {
     lms_signature: VerifiedLmsSignature,
 }
 impl VerifiedLmsDossierApproval {
-    getters!(str dossier_blake3: &str; str spec_id: &str; str contract_id: &str; str abi_id: &str; str approved_by: &str; str approved_at_utc: &str; str signature_kind: &str; ref lms_signature: VerifiedLmsSignature;);
+    getters!(
+        str dossier_blake3: &str;
+        str spec_id: &str;
+        str contract_id: &str;
+        str abi_id: &str;
+        str approved_by: &str;
+        str approved_at_utc: &str;
+        str signature_kind: &str;
+        ref lms_signature: VerifiedLmsSignature;
+    );
 }
 pub fn verify_lms_signed_dossier_approval(
     approval: &UntrustedLmsDossierApproval,
@@ -131,7 +140,14 @@ pub struct RxRange {
     range_blake3: [u8; 32],
 }
 impl RxRange {
-    getters!(copy image_blake3: [u8; 32]; copy image_generation: u64; copy vaddr: u64; copy file_offset: u64; copy len: u64; copy range_blake3: [u8; 32];);
+    getters!(
+        copy image_blake3: [u8; 32];
+        copy image_generation: u64;
+        copy vaddr: u64;
+        copy file_offset: u64;
+        copy len: u64;
+        copy range_blake3: [u8; 32];
+    );
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

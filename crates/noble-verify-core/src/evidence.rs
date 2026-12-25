@@ -49,7 +49,11 @@ pub struct TheoremRef {
     theorem_name: String,
     statement_blake3: [u8; 32],
 }
-impl_getters!(TheoremRef { ref module: str, ref theorem_name: str, copy statement_blake3: [u8; 32] });
+impl_getters!(TheoremRef {
+    ref module: str,
+    ref theorem_name: str,
+    copy statement_blake3: [u8; 32],
+});
 impl TheoremRef {
     pub fn new(
         module: impl Into<String>,
@@ -179,7 +183,11 @@ impl VerifiedTheoremRef {
         self.replay_digest_blake3
     }
 }
-delegate_getters!(VerifiedTheoremRef => theorem_ref { fn module: &str, fn theorem_name: &str, const statement_blake3: [u8; 32] });
+delegate_getters!(VerifiedTheoremRef => theorem_ref {
+    fn module: &str,
+    fn theorem_name: &str,
+    const statement_blake3: [u8; 32],
+});
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PropertyStatus<T> {
     Established(T),
@@ -299,7 +307,10 @@ pub enum LeakagePolicyKind {
     ConstantTimeControlAndAddress,
     ConstantTimeFullMicroarchFence,
 }
-impl_str_enum!(LeakagePolicyKind, as_str { ConstantTimeControlAndAddress => "ct_control_and_address", ConstantTimeFullMicroarchFence => "ct_full_microarch_fence" });
+impl_str_enum!(LeakagePolicyKind, as_str {
+    ConstantTimeControlAndAddress => "ct_control_and_address",
+    ConstantTimeFullMicroarchFence => "ct_full_microarch_fence",
+});
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StackInitialStateAssumption {
     ArbitraryStackMem0,
@@ -493,7 +504,11 @@ pub enum AdmittedTargetModel {
     X86_64RegAllocLinked,
     X86_64NativeAdmitted,
 }
-impl_str_enum!(AdmittedTargetModel, as_str { X86_64StoreWorld => "x86_64_store_world", X86_64RegAllocLinked => "x86_64_regalloc_linked", X86_64NativeAdmitted => "x86_64_native_admitted" });
+impl_str_enum!(AdmittedTargetModel, as_str {
+    X86_64StoreWorld => "x86_64_store_world",
+    X86_64RegAllocLinked => "x86_64_regalloc_linked",
+    X86_64NativeAdmitted => "x86_64_native_admitted",
+});
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BridgeTransferredProperty {
     ReturnValue,
@@ -505,7 +520,16 @@ pub enum BridgeTransferredProperty {
     ResourceAccounting,
     Leakage,
 }
-impl_str_enum!(BridgeTransferredProperty, as_str { ReturnValue => "return_value", AccessSafety => "access_safety", AbiRestoration => "abi_restoration", Termination => "termination", SpecAgreement => "spec_agreement", FinalMemory => "final_memory", ResourceAccounting => "resource_accounting", Leakage => "leakage" });
+impl_str_enum!(BridgeTransferredProperty, as_str {
+    ReturnValue => "return_value",
+    AccessSafety => "access_safety",
+    AbiRestoration => "abi_restoration",
+    Termination => "termination",
+    SpecAgreement => "spec_agreement",
+    FinalMemory => "final_memory",
+    ResourceAccounting => "resource_accounting",
+    Leakage => "leakage",
+});
 impl BridgeTransferredProperty {
     pub const fn required_for_profile(profile: ReleaseProfile) -> &'static [Self] {
         const ALL: [BridgeTransferredProperty; 8] = [
@@ -533,7 +557,12 @@ pub struct TrustedBridgeRule {
     bridge_theorem_digest: [u8; 32],
     transferred_properties: BTreeSet<BridgeTransferredProperty>,
 }
-impl_getters!(TrustedBridgeRule { copy source_model: BridgedSourceModel, copy target_model: AdmittedTargetModel, copy bridge_theorem_digest: [u8; 32], ref transferred_properties: BTreeSet<BridgeTransferredProperty> });
+impl_getters!(TrustedBridgeRule {
+    copy source_model: BridgedSourceModel,
+    copy target_model: AdmittedTargetModel,
+    copy bridge_theorem_digest: [u8; 32],
+    ref transferred_properties: BTreeSet<BridgeTransferredProperty>,
+});
 impl TrustedBridgeRule {
     pub fn new(
         source_model: BridgedSourceModel,
@@ -834,7 +863,13 @@ pub struct ResearchEvidence {
     adapter_meta: AdapterSoundnessMeta,
     properties: EstablishedProperties,
 }
-impl_getters!(ResearchEvidence { ref identities: EvidenceIdentities, ref execution_model: ExecutionModel, copy proof_scope: ProofScope, ref adapter_meta: AdapterSoundnessMeta, ref properties: EstablishedProperties });
+impl_getters!(ResearchEvidence {
+    ref identities: EvidenceIdentities,
+    ref execution_model: ExecutionModel,
+    copy proof_scope: ProofScope,
+    ref adapter_meta: AdapterSoundnessMeta,
+    ref properties: EstablishedProperties,
+});
 impl ResearchEvidence {
     pub fn new(
         identities: EvidenceIdentities,
@@ -1027,7 +1062,18 @@ pub enum ReleaseProfile {
     CallableCallee,
     SecretHandlingExecution,
 }
-impl_str_enum!(ReleaseProfile, as_str, parse_err parse_strict : AdmissionPolicyError, E_EVIDENCE_INVALID_IDENTIFIER, "release profile" { CompilationVerified => "compilation_verified", SpecVerified => "spec_verified", CallableCallee => "callable_callee", SecretHandlingExecution => "secret_handling_execution" });
+impl_str_enum!(
+    ReleaseProfile,
+    as_str,
+    parse_err parse_strict : AdmissionPolicyError,
+    E_EVIDENCE_INVALID_IDENTIFIER,
+    "release profile" {
+        CompilationVerified => "compilation_verified",
+        SpecVerified => "spec_verified",
+        CallableCallee => "callable_callee",
+        SecretHandlingExecution => "secret_handling_execution",
+    }
+);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsumerAdmissionPolicy {
     pub admitted_models: BTreeSet<AdmittedTargetModel>,
@@ -1400,7 +1446,16 @@ pub struct AdmissionCapability {
     proven_bound: ProvenBound,
     capability_blake3: [u8; 32],
 }
-impl_getters!(AdmissionCapability { copy profile: ReleaseProfile, ref identities: EvidenceIdentities, ref execution_model: ExecutionModel, copy proof_scope: ProofScope, ref adapter_meta: AdapterSoundnessMeta, ref properties: EstablishedProperties, ref proven_bound: ProvenBound, copy capability_blake3: [u8; 32] });
+impl_getters!(AdmissionCapability {
+    copy profile: ReleaseProfile,
+    ref identities: EvidenceIdentities,
+    ref execution_model: ExecutionModel,
+    copy proof_scope: ProofScope,
+    ref adapter_meta: AdapterSoundnessMeta,
+    ref properties: EstablishedProperties,
+    ref proven_bound: ProvenBound,
+    copy capability_blake3: [u8; 32],
+});
 impl AdmissionCapability {
     #[doc = "```compile_fail,E0308\nuse noble_verify_core::evidence::{AdmissionCapability, ConsumerAdmissionPolicy, ReleaseProfile, ResearchEvidence, TheoremRef}; fn reject_raw(p: &ConsumerAdmissionPolicy, e: &ResearchEvidence, raw: &TheoremRef) { let _ = AdmissionCapability::from_verified_replay(p, e, ReleaseProfile::CompilationVerified, raw); }\n```"]
     pub fn from_verified_replay(
@@ -1427,7 +1482,28 @@ impl AdmissionCapability {
         policy.authorize(evidence, required_profile)
     }
 }
-macro_rules! cap_wrapper { ($name:ident, $field:ident) => { #[derive(Clone, Debug, PartialEq, Eq)] pub struct $name { cap: AdmissionCapability, $field: [u8; 32] } impl_getters!($name { copy $field: [u8; 32] }); delegate_getters!($name => cap { const profile: ReleaseProfile, fn identities: &EvidenceIdentities, fn execution_model: &ExecutionModel, const proof_scope: ProofScope, fn adapter_meta: &AdapterSoundnessMeta, fn properties: &EstablishedProperties, fn proven_bound: &ProvenBound, const capability_blake3: [u8; 32] }); }; }
+macro_rules! cap_wrapper {
+    ($name:ident, $field:ident) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct $name {
+            cap: AdmissionCapability,
+            $field: [u8; 32],
+        }
+        impl_getters!($name {
+            copy $field: [u8; 32],
+        });
+        delegate_getters!($name => cap {
+            const profile: ReleaseProfile,
+            fn identities: &EvidenceIdentities,
+            fn execution_model: &ExecutionModel,
+            const proof_scope: ProofScope,
+            fn adapter_meta: &AdapterSoundnessMeta,
+            fn properties: &EstablishedProperties,
+            fn proven_bound: &ProvenBound,
+            const capability_blake3: [u8; 32],
+        });
+    };
+}
 cap_wrapper!(AdmissionSlotBinding, slot_binding_blake3);
 impl AdmissionSlotBinding {
     pub fn from_capability(cap: &AdmissionCapability) -> Result<Self, AdmissionPolicyError> {

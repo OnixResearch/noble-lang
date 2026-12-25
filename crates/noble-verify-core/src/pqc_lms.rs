@@ -218,7 +218,12 @@ pub struct LmsPublicKey {
     tree_i: [u8; 16],
     root: [u8; 32],
 }
-impl_getters!(LmsPublicKey { copy tree_height: LmsTreeHeight, copy lmots_type: u32, cref tree_i: [u8; 16], cref root: [u8; 32] });
+impl_getters!(LmsPublicKey {
+    copy tree_height: LmsTreeHeight,
+    copy lmots_type: u32,
+    cref tree_i: [u8; 16],
+    cref root: [u8; 32],
+});
 impl_hex_wire!(LmsPublicKey, pubkey);
 impl LmsPublicKey {
     fn from_core(pk: pqc_lms_core::CoreLmsPubkey) -> Self {
@@ -266,7 +271,12 @@ pub struct LmsSignature {
     y: [[u8; 32]; LMOTS_P],
     path: LmsAuthPath,
 }
-impl_getters!(LmsSignature { copy q: u32, copy lmots_type: u32, cref c: [u8; 32], cref y: [[u8; 32]; LMOTS_P] });
+impl_getters!(LmsSignature {
+    copy q: u32,
+    copy lmots_type: u32,
+    cref c: [u8; 32],
+    cref y: [[u8; 32]; LMOTS_P],
+});
 impl_hex_wire!(LmsSignature);
 impl LmsSignature {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, LmsError> {
@@ -327,7 +337,17 @@ pub struct VerifiedLmsSignature {
     message_blake3: String,
     signature_blake3: String,
 }
-impl_getters!(VerifiedLmsSignature { ref algorithm: str, copy lms_type: u32, copy lmots_type: u32, copy leaf_index_q: u32, ref tree_i_hex: str, ref root_hex: str, ref pubkey_blake3: str, ref message_blake3: str, ref signature_blake3: str });
+impl_getters!(VerifiedLmsSignature {
+    ref algorithm: str,
+    copy lms_type: u32,
+    copy lmots_type: u32,
+    copy leaf_index_q: u32,
+    ref tree_i_hex: str,
+    ref root_hex: str,
+    ref pubkey_blake3: str,
+    ref message_blake3: str,
+    ref signature_blake3: str,
+});
 fn mint_verified_lms(
     pk: &LmsPublicKey,
     leaf_index_q: u32,
@@ -402,7 +422,12 @@ pub struct HssSignature {
     child_pk: LmsPublicKey,
     msg_sig: LmsSignature,
 }
-impl_getters!(HssSignature { copy nsp: u32, cref signed_pub_key_sig: LmsSignature, cref child_pk: LmsPublicKey, cref msg_sig: LmsSignature });
+impl_getters!(HssSignature {
+    copy nsp: u32,
+    cref signed_pub_key_sig: LmsSignature,
+    cref child_pk: LmsPublicKey,
+    cref msg_sig: LmsSignature,
+});
 impl_hex_wire!(HssSignature);
 impl HssSignature {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, PqcLmsError> {
@@ -461,7 +486,19 @@ pub struct VerifiedHssAudit {
     level0_verification: VerifiedLmsSignature,
     level1_verification: VerifiedLmsSignature,
 }
-impl_getters!(VerifiedHssAudit { ref algorithm: str, copy levels: u32, copy tree_height: LmsTreeHeight, copy level0_leaf_q: u32, copy level1_leaf_q: u32, ref root_pubkey_blake3: str, ref child_pubkey_blake3: str, ref message_blake3: str, ref signature_blake3: str, cref level0_verification: VerifiedLmsSignature, cref level1_verification: VerifiedLmsSignature });
+impl_getters!(VerifiedHssAudit {
+    ref algorithm: str,
+    copy levels: u32,
+    copy tree_height: LmsTreeHeight,
+    copy level0_leaf_q: u32,
+    copy level1_leaf_q: u32,
+    ref root_pubkey_blake3: str,
+    ref child_pubkey_blake3: str,
+    ref message_blake3: str,
+    ref signature_blake3: str,
+    cref level0_verification: VerifiedLmsSignature,
+    cref level1_verification: VerifiedLmsSignature,
+});
 pub fn verify_hss_signature(
     root_pk: &HssPublicKey,
     msg: &[u8],

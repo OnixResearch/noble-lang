@@ -51,7 +51,18 @@ pub enum ResourceUnit {
     SourceSteps,
     StackBytes,
 }
-impl_str_enum!(ResourceUnit, as_str, parse_err parse_strict : ResourceBoundError, E_BOUND_JSON_INVALID, "resource unit" { InclusiveNativeInstructions => "inclusive_native_instructions", RegionFragments => "region_fragments", SourceSteps => "source_steps", StackBytes => "stack_bytes" });
+impl_str_enum!(
+    ResourceUnit,
+    as_str,
+    parse_err parse_strict : ResourceBoundError,
+    E_BOUND_JSON_INVALID,
+    "resource unit" {
+        InclusiveNativeInstructions => "inclusive_native_instructions",
+        RegionFragments => "region_fragments",
+        SourceSteps => "source_steps",
+        StackBytes => "stack_bytes",
+    }
+);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AccountingRule {
     InclusiveNativeInsnCount,
@@ -59,7 +70,12 @@ pub enum AccountingRule {
     SourceStepFuel,
     StaticPeakStackBytes,
 }
-impl_str_enum!(AccountingRule, as_str { InclusiveNativeInsnCount => "inclusive_native_insn_count", RegionFragmentExecutions => "region_fragment_executions", SourceStepFuel => "source_step_fuel", StaticPeakStackBytes => "static_peak_stack_bytes" });
+impl_str_enum!(AccountingRule, as_str {
+    InclusiveNativeInsnCount => "inclusive_native_insn_count",
+    RegionFragmentExecutions => "region_fragment_executions",
+    SourceStepFuel => "source_step_fuel",
+    StaticPeakStackBytes => "static_peak_stack_bytes",
+});
 impl AccountingRule {
     pub const fn expected_unit(self) -> ResourceUnit {
         match self {
@@ -326,7 +342,13 @@ impl BoundExpr {
                 var_b,
                 offset,
             } => {
-                let _ = write!(out, "{{\"op\":\"affine2\",\"coeff_a\":\"{coeff_a}\",\"var_a\":{},\"coeff_b\":\"{coeff_b}\",\"var_b\":{},\"offset\":\"{offset}\"}}", escape_json_string(var_a), escape_json_string(var_b));
+                let _ = write!(
+                    out,
+                    "{{\"op\":\"affine2\",\"coeff_a\":\"{coeff_a}\",\"var_a\":{},\
+                     \"coeff_b\":\"{coeff_b}\",\"var_b\":{},\"offset\":\"{offset}\"}}",
+                    escape_json_string(var_a),
+                    escape_json_string(var_b)
+                );
             }
             Self::Add(l, r) => bin("add", l, r),
             Self::Mul(l, r) => bin("mul", l, r),
@@ -429,7 +451,14 @@ pub struct ProvenBound {
     accounting_rule: AccountingRule,
     theorem_ref: String,
 }
-impl_getters!(ProvenBound { copy unit: ResourceUnit, ref input_domain: InputDomain, ref expr: BoundExpr, ref execution_model: ExecutionModel, copy accounting_rule: AccountingRule, ref theorem_ref: str });
+impl_getters!(ProvenBound {
+    copy unit: ResourceUnit,
+    ref input_domain: InputDomain,
+    ref expr: BoundExpr,
+    ref execution_model: ExecutionModel,
+    copy accounting_rule: AccountingRule,
+    ref theorem_ref: str,
+});
 impl ProvenBound {
     pub fn new(
         unit: ResourceUnit,

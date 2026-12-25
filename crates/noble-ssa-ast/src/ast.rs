@@ -81,7 +81,18 @@ impl AsRef<str> for Blake3Hex {
         &self.0
     }
 }
-macro_rules! impl_eq_str { ($($t:ty => |$s:ident, $o:ident| $e:expr),+) => { $(impl PartialEq<$t> for Blake3Hex { fn eq(&self, $o: &$t) -> bool { let $s = &self.0; $e } })+ }; }
+macro_rules! impl_eq_str {
+    ($($t:ty => |$s:ident, $o:ident| $e:expr),+) => {
+        $(
+            impl PartialEq<$t> for Blake3Hex {
+                fn eq(&self, $o: &$t) -> bool {
+                    let $s = &self.0;
+                    $e
+                }
+            }
+        )+
+    };
+}
 impl_eq_str!(str => |s, o| s == o, &str => |s, o| s == *o, String => |s, o| s == o);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ByteOrder {
@@ -134,7 +145,45 @@ impl ScalarBinOp {
         self as u8
     }
 }
-macro_rules! define_mem_width { ($($name:ident),+) => { $(#[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum $name { U8 = 1, U16 = 2, U32 = 3, U64 = 4 } impl $name { pub(crate) fn parse_tok(w: &str) -> Option<Self> { match w { "u8" => Some(Self::U8), "u16" => Some(Self::U16), "u32" => Some(Self::U32), "u64" => Some(Self::U64), _ => None } } pub const fn lean_ctor(self) -> &'static str { match self { Self::U8 => ".u8", Self::U16 => ".u16", Self::U32 => ".u32", Self::U64 => ".u64" } } pub const fn canonical_tag(self) -> u8 { self as u8 } pub const fn byte_len(self) -> usize { 1usize << (self as u8 - 1) } })+ }; }
+macro_rules! define_mem_width {
+    ($($name:ident),+) => {
+        $(
+            #[repr(u8)]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum $name {
+                U8 = 1,
+                U16 = 2,
+                U32 = 3,
+                U64 = 4,
+            }
+            impl $name {
+                pub(crate) fn parse_tok(w: &str) -> Option<Self> {
+                    match w {
+                        "u8" => Some(Self::U8),
+                        "u16" => Some(Self::U16),
+                        "u32" => Some(Self::U32),
+                        "u64" => Some(Self::U64),
+                        _ => None,
+                    }
+                }
+                pub const fn lean_ctor(self) -> &'static str {
+                    match self {
+                        Self::U8 => ".u8",
+                        Self::U16 => ".u16",
+                        Self::U32 => ".u32",
+                        Self::U64 => ".u64",
+                    }
+                }
+                pub const fn canonical_tag(self) -> u8 {
+                    self as u8
+                }
+                pub const fn byte_len(self) -> usize {
+                    1usize << (self as u8 - 1)
+                }
+            }
+        )+
+    };
+}
 define_mem_width!(LoadWidth, StoreWidth);
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

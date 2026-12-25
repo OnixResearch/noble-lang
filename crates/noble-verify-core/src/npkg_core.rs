@@ -43,7 +43,34 @@ const _: () = assert!(
         && NFAT_PAYLOAD_MAGIC[0] == NFAT_MAGIC[0]
         && NFAT_PAYLOAD_MAGIC[7] == NFAT_MAGIC[7]
 );
-define_kind_enum!(NpkgCoreErrorKind { TooShort => "E_NPKG_CORE_TOO_SHORT", TooLarge => "E_NPKG_CORE_TOO_LARGE", BadMagic => "E_NPKG_CORE_BAD_MAGIC", BadVersion => "E_NPKG_CORE_BAD_VERSION", UnknownFlags => "E_NPKG_CORE_UNKNOWN_FLAGS", NonZeroReserved => "E_NPKG_CORE_NONZERO_RESERVED", FlagMismatch => "E_NPKG_CORE_FLAG_MISMATCH", LengthMismatch => "E_NPKG_CORE_LENGTH_MISMATCH", HeaderHashMismatch => "E_NPKG_CORE_HEADER_HASH_MISMATCH", BadSymtab => "E_NPKG_CORE_BAD_SYMTAB", SectionOob => "E_NPKG_CORE_SECTION_OOB", Unaligned => "E_NPKG_CORE_UNALIGNED", Overlap => "E_NPKG_CORE_OVERLAP", PaddingTamper => "E_NPKG_CORE_PADDING_TAMPER", SectionHashMismatch => "E_NPKG_CORE_SECTION_HASH_MISMATCH", ArtifactHashMismatch => "E_NPKG_CORE_ARTIFACT_HASH_MISMATCH", BadSymbol => "E_NPKG_CORE_BAD_SYMBOL", SymbolForged => "E_NPKG_CORE_SYMBOL_FORGED", DuplicateSymbol => "E_NPKG_CORE_DUPLICATE_SYMBOL", UnknownIsa => "E_NPKG_CORE_UNKNOWN_ISA", InvalidFat => "E_NPKG_CORE_INVALID_FAT", DuplicateIsaProfile => "E_NPKG_CORE_DUPLICATE_ISA_PROFILE", SliceHashMismatch => "E_NPKG_CORE_SLICE_HASH_MISMATCH", SpecIdMismatch => "E_NPKG_CORE_SPEC_ID_MISMATCH", ExecTextHashMismatch => "E_NPKG_CORE_EXEC_TEXT_HASH_MISMATCH", LmsSignatureInvalid => "E_NPKG_CORE_LMS_SIGNATURE_INVALID" });
+define_kind_enum!(NpkgCoreErrorKind {
+    TooShort => "E_NPKG_CORE_TOO_SHORT",
+    TooLarge => "E_NPKG_CORE_TOO_LARGE",
+    BadMagic => "E_NPKG_CORE_BAD_MAGIC",
+    BadVersion => "E_NPKG_CORE_BAD_VERSION",
+    UnknownFlags => "E_NPKG_CORE_UNKNOWN_FLAGS",
+    NonZeroReserved => "E_NPKG_CORE_NONZERO_RESERVED",
+    FlagMismatch => "E_NPKG_CORE_FLAG_MISMATCH",
+    LengthMismatch => "E_NPKG_CORE_LENGTH_MISMATCH",
+    HeaderHashMismatch => "E_NPKG_CORE_HEADER_HASH_MISMATCH",
+    BadSymtab => "E_NPKG_CORE_BAD_SYMTAB",
+    SectionOob => "E_NPKG_CORE_SECTION_OOB",
+    Unaligned => "E_NPKG_CORE_UNALIGNED",
+    Overlap => "E_NPKG_CORE_OVERLAP",
+    PaddingTamper => "E_NPKG_CORE_PADDING_TAMPER",
+    SectionHashMismatch => "E_NPKG_CORE_SECTION_HASH_MISMATCH",
+    ArtifactHashMismatch => "E_NPKG_CORE_ARTIFACT_HASH_MISMATCH",
+    BadSymbol => "E_NPKG_CORE_BAD_SYMBOL",
+    SymbolForged => "E_NPKG_CORE_SYMBOL_FORGED",
+    DuplicateSymbol => "E_NPKG_CORE_DUPLICATE_SYMBOL",
+    UnknownIsa => "E_NPKG_CORE_UNKNOWN_ISA",
+    InvalidFat => "E_NPKG_CORE_INVALID_FAT",
+    DuplicateIsaProfile => "E_NPKG_CORE_DUPLICATE_ISA_PROFILE",
+    SliceHashMismatch => "E_NPKG_CORE_SLICE_HASH_MISMATCH",
+    SpecIdMismatch => "E_NPKG_CORE_SPEC_ID_MISMATCH",
+    ExecTextHashMismatch => "E_NPKG_CORE_EXEC_TEXT_HASH_MISMATCH",
+    LmsSignatureInvalid => "E_NPKG_CORE_LMS_SIGNATURE_INVALID",
+});
 define_kind_error!(NpkgCoreError, NpkgCoreErrorKind);
 #[inline]
 fn cerr(k: NpkgCoreErrorKind, m: impl Into<String>) -> NpkgCoreError {
@@ -105,7 +132,14 @@ pub enum NpkgCoreIsaProfile {
     Wasm32 = 5,
     Riscv64 = 6,
 }
-impl_str_enum!(NpkgCoreIsaProfile, as_str, parse_opt parse_strict { X86_64Avx512Vl => "x86_64-avx512vl", X86_64Avx2 => "x86_64-avx2", X86_64Baseline => "x86_64-baseline", Aarch64Neon => "aarch64-neon", Wasm32 => "wasm32", Riscv64 => "riscv64" });
+impl_str_enum!(NpkgCoreIsaProfile, as_str, parse_opt parse_strict {
+    X86_64Avx512Vl => "x86_64-avx512vl",
+    X86_64Avx2 => "x86_64-avx2",
+    X86_64Baseline => "x86_64-baseline",
+    Aarch64Neon => "aarch64-neon",
+    Wasm32 => "wasm32",
+    Riscv64 => "riscv64",
+});
 impl NpkgCoreIsaProfile {
     pub const fn wire_id(self) -> u32 {
         self as u32
@@ -285,7 +319,13 @@ pub struct NpkgFlatSymbolEntry {
     pub(crate) stack_bound_bytes: u32,
     pub(crate) isa: String,
 }
-impl_getters!(NpkgFlatSymbolEntry { ref name: str, copy exec_offset: u32, copy size_bytes: u32, copy stack_bound_bytes: u32, ref isa: str });
+impl_getters!(NpkgFlatSymbolEntry {
+    ref name: str,
+    copy exec_offset: u32,
+    copy size_bytes: u32,
+    copy stack_bound_bytes: u32,
+    ref isa: str,
+});
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpkgFatSliceRecord<'a> {
     pub(crate) isa_profile: NpkgCoreIsaProfile,
@@ -294,7 +334,13 @@ pub struct NpkgFatSliceRecord<'a> {
     pub(crate) artifact_blake3: [u8; 32],
     pub(crate) payload_slice: &'a [u8],
 }
-impl_getters!(NpkgFatSliceRecord<'a> { copy isa_profile: NpkgCoreIsaProfile, copy payload_offset: u64, copy payload_size_bytes: u64, cref artifact_blake3: [u8; 32], copy payload_slice: &'a [u8] });
+impl_getters!(NpkgFatSliceRecord<'a> {
+    copy isa_profile: NpkgCoreIsaProfile,
+    copy payload_offset: u64,
+    copy payload_size_bytes: u64,
+    cref artifact_blake3: [u8; 32],
+    copy payload_slice: &'a [u8],
+});
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpkgStructuralView<'a> {
     format: NpkgContainerFormat,
@@ -304,9 +350,48 @@ pub struct NpkgStructuralView<'a> {
     symbols: Vec<NpkgFlatSymbolEntry>,
     fat_slices: Vec<NpkgFatSliceRecord<'a>>,
 }
-impl_getters!(NpkgStructuralView<'a> { copy format: NpkgContainerFormat, copy elf_kind: NpkgElfKind, ref symbols: [NpkgFlatSymbolEntry], ref fat_slices: [NpkgFatSliceRecord<'a>] });
-delegate_getters!(NpkgStructuralView<'a> => h { copy version: u32, copy flags: u32, cref spec_id: [u8; 32], cref contract_id: [u8; 32], cref abi_id: [u8; 32], cref artifact_blake3: [u8; 32], cref header_blake3: [u8; 32], cref symtab_blake3: [u8; 32], cref metadata_blake3: [u8; 32], cref payload_blake3: [u8; 32], cref exec_text_blake3: [u8; 32], cref witness_blake3: [u8; 32], cref approval_blake3: [u8; 32], copy symtab_off: u64, copy symtab_count: u32, copy metadata_off: u64, copy metadata_len: u64, copy payload_off: u64, copy payload_len: u64, copy exec_text_off: u64, copy exec_text_len: u64, copy witness_off: u64, copy witness_len: u64, copy approval_off: u64, copy approval_len: u64, copy total_file_len: u64 });
-delegate_getters!(NpkgStructuralView<'a> => s { copy symtab_slice => symtab: &'a [u8], copy metadata_slice => metadata: &'a [u8], copy payload_slice => payload: &'a [u8], copy exec_text_slice => exec_text: &'a [u8], copy witness_slice => witness: &'a [u8], copy approval_slice => approval: &'a [u8] });
+impl_getters!(NpkgStructuralView<'a> {
+    copy format: NpkgContainerFormat,
+    copy elf_kind: NpkgElfKind,
+    ref symbols: [NpkgFlatSymbolEntry],
+    ref fat_slices: [NpkgFatSliceRecord<'a>],
+});
+delegate_getters!(NpkgStructuralView<'a> => h {
+    copy version: u32,
+    copy flags: u32,
+    cref spec_id: [u8; 32],
+    cref contract_id: [u8; 32],
+    cref abi_id: [u8; 32],
+    cref artifact_blake3: [u8; 32],
+    cref header_blake3: [u8; 32],
+    cref symtab_blake3: [u8; 32],
+    cref metadata_blake3: [u8; 32],
+    cref payload_blake3: [u8; 32],
+    cref exec_text_blake3: [u8; 32],
+    cref witness_blake3: [u8; 32],
+    cref approval_blake3: [u8; 32],
+    copy symtab_off: u64,
+    copy symtab_count: u32,
+    copy metadata_off: u64,
+    copy metadata_len: u64,
+    copy payload_off: u64,
+    copy payload_len: u64,
+    copy exec_text_off: u64,
+    copy exec_text_len: u64,
+    copy witness_off: u64,
+    copy witness_len: u64,
+    copy approval_off: u64,
+    copy approval_len: u64,
+    copy total_file_len: u64,
+});
+delegate_getters!(NpkgStructuralView<'a> => s {
+    copy symtab_slice => symtab: &'a [u8],
+    copy metadata_slice => metadata: &'a [u8],
+    copy payload_slice => payload: &'a [u8],
+    copy exec_text_slice => exec_text: &'a [u8],
+    copy witness_slice => witness: &'a [u8],
+    copy approval_slice => approval: &'a [u8],
+});
 impl<'a> NpkgStructuralView<'a> {
     pub const fn is_fat_multi_isa(&self) -> bool {
         self.format.is_fat_multi_isa()
@@ -354,8 +439,35 @@ pub struct NpkgContainerView<'a> {
     structure: NpkgStructuralView<'a>,
     auth_verdict: NpkgAuthVerdict,
 }
-impl_getters!(NpkgContainerView<'a> { cref structure: NpkgStructuralView<'a>, cref auth_verdict: NpkgAuthVerdict });
-delegate_getters!(NpkgContainerView<'a> => structure { const format: NpkgContainerFormat, const version: u32, const flags: u32, const elf_kind: NpkgElfKind, const is_fat_multi_isa: bool, const spec_id: &[u8; 32], const contract_id: &[u8; 32], const abi_id: &[u8; 32], const artifact_blake3: &[u8; 32], const header_blake3: &[u8; 32], const exec_text_blake3: &[u8; 32], const exec_text_off: u64, const exec_text_len: u64, const payload_off: u64, const payload_len: u64, const symtab_slice: &'a [u8], const metadata_slice: &'a [u8], const payload_slice: &'a [u8], const exec_text_slice: &'a [u8], const witness_slice: &'a [u8], const approval_slice: &'a [u8], fn symbols: &[NpkgFlatSymbolEntry], fn fat_slices: &[NpkgFatSliceRecord<'a>] });
+impl_getters!(NpkgContainerView<'a> {
+    cref structure: NpkgStructuralView<'a>,
+    cref auth_verdict: NpkgAuthVerdict,
+});
+delegate_getters!(NpkgContainerView<'a> => structure {
+    const format: NpkgContainerFormat,
+    const version: u32,
+    const flags: u32,
+    const elf_kind: NpkgElfKind,
+    const is_fat_multi_isa: bool,
+    const spec_id: &[u8; 32],
+    const contract_id: &[u8; 32],
+    const abi_id: &[u8; 32],
+    const artifact_blake3: &[u8; 32],
+    const header_blake3: &[u8; 32],
+    const exec_text_blake3: &[u8; 32],
+    const exec_text_off: u64,
+    const exec_text_len: u64,
+    const payload_off: u64,
+    const payload_len: u64,
+    const symtab_slice: &'a [u8],
+    const metadata_slice: &'a [u8],
+    const payload_slice: &'a [u8],
+    const exec_text_slice: &'a [u8],
+    const witness_slice: &'a [u8],
+    const approval_slice: &'a [u8],
+    fn symbols: &[NpkgFlatSymbolEntry],
+    fn fat_slices: &[NpkgFatSliceRecord<'a>],
+});
 pub(crate) fn read_arr_with<const N: usize, E>(
     b: &[u8],
     off: usize,

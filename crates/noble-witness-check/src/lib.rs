@@ -73,7 +73,36 @@ pub const ALLOWED_WRAPPER_RECEIPT_SCHEMAS: &[&str] = &[
     PCC_LEAF_RECEIPT_SCHEMA,
     PCC_LINKED_RECEIPT_SCHEMA,
 ];
-macro_rules! wc_getters { ($($k:ident $n:ident : $t:ty);* $(;)?) => { $( wc_getters!(@1 $k $n : $t); )* }; (@1 copy $n:ident : $t:ty) => { pub const fn $n(&self) -> $t { self.$n } }; (@1 str $n:ident : $t:ty) => { pub fn $n(&self) -> &str { &self.$n } }; (@1 opt_str $n:ident : $t:ty) => { pub fn $n(&self) -> Option<&str> { self.$n.as_deref() } }; (@1 opt_ref $n:ident : $t:ty) => { pub fn $n(&self) -> Option<&$t> { self.$n.as_ref() } }; (@1 slice $n:ident : $t:ty) => { pub fn $n(&self) -> &[$t] { &self.$n } }; }
+macro_rules! wc_getters {
+    ($($k:ident $n:ident : $t:ty);* $(;)?) => {
+        $( wc_getters!(@1 $k $n : $t); )*
+    };
+    (@1 copy $n:ident : $t:ty) => {
+        pub const fn $n(&self) -> $t {
+            self.$n
+        }
+    };
+    (@1 str $n:ident : $t:ty) => {
+        pub fn $n(&self) -> &str {
+            &self.$n
+        }
+    };
+    (@1 opt_str $n:ident : $t:ty) => {
+        pub fn $n(&self) -> Option<&str> {
+            self.$n.as_deref()
+        }
+    };
+    (@1 opt_ref $n:ident : $t:ty) => {
+        pub fn $n(&self) -> Option<&$t> {
+            self.$n.as_ref()
+        }
+    };
+    (@1 slice $n:ident : $t:ty) => {
+        pub fn $n(&self) -> &[$t] {
+            &self.$n
+        }
+    };
+}
 macro_rules! req_wc {
     ($c:expr, $code:expr, $msg:expr) => {
         if !$c {
@@ -191,7 +220,14 @@ pub struct VerifiedManifestWitness {
     lms_pubkey_blake3: String,
 }
 impl VerifiedManifestWitness {
-    wc_getters!(str spec_id: &str; str contract_id: &str; str abi_id: &str; str manifest_blake3: &str; copy obligations_count: usize; copy lms_leaf_index_q: u32;);
+    wc_getters!(
+        str spec_id: &str;
+        str contract_id: &str;
+        str abi_id: &str;
+        str manifest_blake3: &str;
+        copy obligations_count: usize;
+        copy lms_leaf_index_q: u32;
+    );
 }
 pub fn verify_lms_manifest_json(
     raw_json: &str,
@@ -265,7 +301,20 @@ pub struct VerifiedReceiptWitness {
     manifest_binding: Option<VerifiedManifestReceiptBinding>,
 }
 impl VerifiedReceiptWitness {
-    wc_getters!(copy status: &'static str; copy admitted: bool; copy verification_mode: &'static str; copy claimed_verification_depth: VerificationDepth; copy live_replayed: bool; copy independent_kernel_verified: bool; copy all_expected_pins_supplied: bool; str claim_id: &str; str artifact_blake3: &str; str receipt_blake3: &str; opt_str certified_bound_blake3: &str; copy lms_envelope_authenticated: bool;);
+    wc_getters!(
+        copy status: &'static str;
+        copy admitted: bool;
+        copy verification_mode: &'static str;
+        copy claimed_verification_depth: VerificationDepth;
+        copy live_replayed: bool;
+        copy independent_kernel_verified: bool;
+        copy all_expected_pins_supplied: bool;
+        str claim_id: &str;
+        str artifact_blake3: &str;
+        str receipt_blake3: &str;
+        opt_str certified_bound_blake3: &str;
+        copy lms_envelope_authenticated: bool;
+    );
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -511,7 +560,12 @@ pub struct SelfDisclosure {
     pinned_option_b_store_world_closure_blake3: String,
 }
 impl SelfDisclosure {
-    wc_getters!(copy forbid_unsafe_code: bool; copy zero_compiler_deps: bool; copy pinned_nanoda_stack_size_bytes: u64; copy pinned_lms_algorithm: &'static str;);
+    wc_getters!(
+        copy forbid_unsafe_code: bool;
+        copy zero_compiler_deps: bool;
+        copy pinned_nanoda_stack_size_bytes: u64;
+        copy pinned_lms_algorithm: &'static str;
+    );
     pub const fn pinned_lean_binary_sha256(&self) -> &'static str {
         self.pinned_toolchain.lean_binary_sha256
     }

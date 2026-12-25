@@ -10,7 +10,11 @@ macro_rules! ensure {
     };
 }
 pub(crate) use ensure;
-macro_rules! pub_err_codes { ($($name:ident),* $(,)?) => { $(pub const $name: &str = stringify!($name);)* }; }
+macro_rules! pub_err_codes {
+    ($($name:ident),* $(,)?) => {
+        $(pub const $name: &str = stringify!($name);)*
+    };
+}
 pub(crate) use pub_err_codes;
 macro_rules! define_coded_error {
     ($name:ident) => {
@@ -66,13 +70,146 @@ macro_rules! define_kind_error {
     };
 }
 pub(crate) use define_kind_error;
-macro_rules! define_kind_enum { ($name:ident { $($variant:ident => $code:expr),* $(,)? }) => { #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum $name { $($variant),* } impl $name { pub const fn code(self) -> &'static str { match self { $(Self::$variant => $code),* } } } }; }
+macro_rules! define_kind_enum {
+    ($name:ident { $($variant:ident => $code:expr),* $(,)? }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name {
+            $($variant),*
+        }
+        impl $name {
+            pub const fn code(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code),*
+                }
+            }
+        }
+    };
+}
 pub(crate) use define_kind_enum;
-macro_rules! impl_str_enum { ($name:ident, $method:ident { $($variant:ident => $s:expr),* $(,)? }) => { impl $name { pub const fn $method(self) -> &'static str { match self { $(Self::$variant => $s),* } } } }; ($name:ident, $method:ident, parse_opt $parse:ident { $($variant:ident => $s:expr),* $(,)? }) => { impl $name { pub const fn $method(self) -> &'static str { match self { $(Self::$variant => $s),* } } pub fn $parse(raw: &str) -> Option<Self> { match raw { $($s => Some(Self::$variant),)* _ => None } } } }; ($name:ident, $method:ident, parse_err $parse:ident : $err:ty, $code:expr, $lbl:literal { $($variant:ident => $s:literal),* $(,)? }) => { impl $name { pub const fn $method(self) -> &'static str { match self { $(Self::$variant => $s),* } } pub fn $parse(raw: &str) -> Result<Self, $err> { match raw { $($s => Ok(Self::$variant),)* o => Err(<$err>::new($code, alloc::format!("unknown {} `{o}`", $lbl))) } } } }; }
+macro_rules! impl_str_enum {
+    ($name:ident, $method:ident { $($variant:ident => $s:expr),* $(,)? }) => {
+        impl $name {
+            pub const fn $method(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $s),*
+                }
+            }
+        }
+    };
+    ($name:ident, $method:ident, parse_opt $parse:ident { $($variant:ident => $s:expr),* $(,)? }) => {
+        impl $name {
+            pub const fn $method(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $s),*
+                }
+            }
+            pub fn $parse(raw: &str) -> Option<Self> {
+                match raw {
+                    $($s => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+    (
+        $name:ident,
+        $method:ident,
+        parse_err $parse:ident : $err:ty,
+        $code:expr,
+        $lbl:literal
+        { $($variant:ident => $s:literal),* $(,)? }
+    ) => {
+        impl $name {
+            pub const fn $method(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $s),*
+                }
+            }
+            pub fn $parse(raw: &str) -> Result<Self, $err> {
+                match raw {
+                    $($s => Ok(Self::$variant),)*
+                    o => Err(<$err>::new($code, alloc::format!("unknown {} `{o}`", $lbl))),
+                }
+            }
+        }
+    };
+}
 pub(crate) use impl_str_enum;
-macro_rules! impl_getters { (@one copy $f:ident : $t:ty) => { pub const fn $f(&self) -> $t { self.$f } }; (@one cref $f:ident : $t:ty) => { pub const fn $f(&self) -> &$t { &self.$f } }; (@one ref $f:ident : $t:ty) => { pub fn $f(&self) -> &$t { &self.$f } }; (@one opt $f:ident : $t:ty) => { pub fn $f(&self) -> Option<&$t> { self.$f.as_ref() } }; ($ty:ident $(<$lt:lifetime>)? { $($kind:ident $f:ident : $ret:ty),* $(,)? }) => { impl $(<$lt>)? $ty $(<$lt>)? { $($crate::recipe::impl_getters!(@one $kind $f : $ret);)* } }; }
+macro_rules! impl_getters {
+    (@one copy $f:ident : $t:ty) => {
+        pub const fn $f(&self) -> $t {
+            self.$f
+        }
+    };
+    (@one cref $f:ident : $t:ty) => {
+        pub const fn $f(&self) -> &$t {
+            &self.$f
+        }
+    };
+    (@one ref $f:ident : $t:ty) => {
+        pub fn $f(&self) -> &$t {
+            &self.$f
+        }
+    };
+    (@one opt $f:ident : $t:ty) => {
+        pub fn $f(&self) -> Option<&$t> {
+            self.$f.as_ref()
+        }
+    };
+    ($ty:ident $(<$lt:lifetime>)? { $($kind:ident $f:ident : $ret:ty),* $(,)? }) => {
+        impl $(<$lt>)? $ty $(<$lt>)? {
+            $($crate::recipe::impl_getters!(@one $kind $f : $ret);)*
+        }
+    };
+}
 pub(crate) use impl_getters;
-macro_rules! delegate_getters { (@one const $s:ident $m:ident : $r:ty) => { pub const fn $m(&self) -> $r { self.$s.$m() } }; (@one fn $s:ident $m:ident : $r:ty) => { pub fn $m(&self) -> $r { self.$s.$m() } }; (@one copy $s:ident $m:ident => $f:ident : $r:ty) => { pub const fn $m(&self) -> $r { self.$s.$f } }; (@one cref $s:ident $m:ident => $f:ident : $r:ty) => { pub const fn $m(&self) -> &$r { &self.$s.$f } }; (@one copy $s:ident $f:ident : $r:ty) => { pub const fn $f(&self) -> $r { self.$s.$f } }; (@one cref $s:ident $f:ident : $r:ty) => { pub const fn $f(&self) -> &$r { &self.$s.$f } }; (@one ref $s:ident $f:ident : $r:ty) => { pub fn $f(&self) -> &$r { &self.$s.$f } }; (@one opt $s:ident $f:ident : $r:ty) => { pub fn $f(&self) -> Option<&$r> { self.$s.$f.as_ref() } }; ($ty:ident $(<$lt:lifetime>)? => $sub:ident { $($kind:ident $m:ident $(=> $f:ident)? : $ret:ty),* $(,)? }) => { impl $(<$lt>)? $ty $(<$lt>)? { $($crate::recipe::delegate_getters!(@one $kind $sub $m $(=> $f)? : $ret);)* } }; }
+macro_rules! delegate_getters {
+    (@one const $s:ident $m:ident : $r:ty) => {
+        pub const fn $m(&self) -> $r {
+            self.$s.$m()
+        }
+    };
+    (@one fn $s:ident $m:ident : $r:ty) => {
+        pub fn $m(&self) -> $r {
+            self.$s.$m()
+        }
+    };
+    (@one copy $s:ident $m:ident => $f:ident : $r:ty) => {
+        pub const fn $m(&self) -> $r {
+            self.$s.$f
+        }
+    };
+    (@one cref $s:ident $m:ident => $f:ident : $r:ty) => {
+        pub const fn $m(&self) -> &$r {
+            &self.$s.$f
+        }
+    };
+    (@one copy $s:ident $f:ident : $r:ty) => {
+        pub const fn $f(&self) -> $r {
+            self.$s.$f
+        }
+    };
+    (@one cref $s:ident $f:ident : $r:ty) => {
+        pub const fn $f(&self) -> &$r {
+            &self.$s.$f
+        }
+    };
+    (@one ref $s:ident $f:ident : $r:ty) => {
+        pub fn $f(&self) -> &$r {
+            &self.$s.$f
+        }
+    };
+    (@one opt $s:ident $f:ident : $r:ty) => {
+        pub fn $f(&self) -> Option<&$r> {
+            self.$s.$f.as_ref()
+        }
+    };
+    ($ty:ident $(<$lt:lifetime>)? => $sub:ident { $($kind:ident $m:ident $(=> $f:ident)? : $ret:ty),* $(,)? }) => {
+        impl $(<$lt>)? $ty $(<$lt>)? {
+            $($crate::recipe::delegate_getters!(@one $kind $sub $m $(=> $f)? : $ret);)*
+        }
+    };
+}
 pub(crate) use delegate_getters;
 pub(crate) fn blake3_bytes(data: &[u8]) -> [u8; 32] {
     *blake3::hash(data).as_bytes()

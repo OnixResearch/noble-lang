@@ -41,7 +41,12 @@ pub struct ConsumerParsedNssa {
     arity: usize,
     num_slots: usize,
 }
-impl_getters!(ConsumerParsedNssa { ref fn_name: str, copy ssa_blake3: [u8; 32], copy arity: usize, copy num_slots: usize });
+impl_getters!(ConsumerParsedNssa {
+    ref fn_name: str,
+    copy ssa_blake3: [u8; 32],
+    copy arity: usize,
+    copy num_slots: usize,
+});
 impl ConsumerParsedNssa {
     pub fn new(
         fn_name: impl Into<String>,
@@ -95,7 +100,14 @@ pub struct ValidatedImageBinding {
     fragment_starts: Vec<u64>,
     binding_blake3: [u8; 32],
 }
-impl_getters!(ValidatedImageBinding { copy artifact_blake3: [u8; 32], copy extent_len: u64, copy fragment_count: usize, copy epilogue_offset: u64, ref fragment_starts: [u64], copy binding_blake3: [u8; 32] });
+impl_getters!(ValidatedImageBinding {
+    copy artifact_blake3: [u8; 32],
+    copy extent_len: u64,
+    copy fragment_count: usize,
+    copy epilogue_offset: u64,
+    ref fragment_starts: [u64],
+    copy binding_blake3: [u8; 32],
+});
 impl ValidatedImageBinding {
     pub fn check(
         loader_rx_bytes: &[u8],
@@ -547,7 +559,16 @@ pub struct ConsumerPilotStatement {
     statement_blake3: [u8; 32],
     authority_token: ConsumerAuthorityToken,
 }
-impl_getters!(ConsumerPilotStatement { ref fn_name: str, ref lowering: str, copy ssa_blake3: [u8; 32], copy spec_id: Option<[u8; 32]>, copy frame_bytes: u64, ref image_binding: ValidatedImageBinding, copy statement_blake3: [u8; 32], copy authority_token: ConsumerAuthorityToken });
+impl_getters!(ConsumerPilotStatement {
+    ref fn_name: str,
+    ref lowering: str,
+    copy ssa_blake3: [u8; 32],
+    copy spec_id: Option<[u8; 32]>,
+    copy frame_bytes: u64,
+    ref image_binding: ValidatedImageBinding,
+    copy statement_blake3: [u8; 32],
+    copy authority_token: ConsumerAuthorityToken,
+});
 impl ConsumerPilotStatement {
     pub fn build(
         parser: &dyn NssaSourceParserPort,

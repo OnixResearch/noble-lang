@@ -12,7 +12,19 @@ use core::fmt;
 use noble_pcc_elf_core::wx_hotswap_core::{
     wx_mark_tlb_flushed_checked, WxHotswapError, WxPageSlot,
 };
-macro_rules! unit_adapter { ($($t:ident),+ $(,)?) => { $(#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct $t; impl $t { pub const fn new() -> Self { Self } })+ }; }
+macro_rules! unit_adapter {
+    ($($t:ident),+ $(,)?) => {
+        $(
+            #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+            pub struct $t;
+            impl $t {
+                pub const fn new() -> Self {
+                    Self
+                }
+            }
+        )+
+    };
+}
 unit_adapter!(RustHashKernel, RustLmsVerifier, RustNpkgVerifier);
 pub trait HashKernelPort {
     fn blake3_256(&self, data: &[u8]) -> [u8; 32];
@@ -109,7 +121,17 @@ impl fmt::Display for ProofKernelError {
         }
     }
 }
-macro_rules! impl_pk_from { ($($v:ident($t:ty)),+) => { $(impl From<$t> for ProofKernelError { fn from(e: $t) -> Self { Self::$v(e) } })+ }; }
+macro_rules! impl_pk_from {
+    ($($v:ident($t:ty)),+) => {
+        $(
+            impl From<$t> for ProofKernelError {
+                fn from(e: $t) -> Self {
+                    Self::$v(e)
+                }
+            }
+        )+
+    };
+}
 impl_pk_from!(
     OptionBAudit(OptionBNoStdError),
     KernelCheck(NoStdKernelError),
@@ -131,7 +153,21 @@ pub struct CheckedExportReceipt {
     expr_nodes_allocated: usize,
     kernel_id: &'static str,
 }
-impl_getters!(CheckedExportReceipt { copy export_blake3: [u8; 32], ref theorem_name: str, copy theorem_type_blake3: [u8; 32], ref format_version: str, copy checked_decls: usize, copy checked_theorems: usize, copy checked_defs: usize, copy verified_base_decls: usize, copy value_bound_defs: usize, ref axioms: [String], copy steps_used: u64, copy expr_nodes_allocated: usize, copy kernel_id: &'static str });
+impl_getters!(CheckedExportReceipt {
+    copy export_blake3: [u8; 32],
+    ref theorem_name: str,
+    copy theorem_type_blake3: [u8; 32],
+    ref format_version: str,
+    copy checked_decls: usize,
+    copy checked_theorems: usize,
+    copy checked_defs: usize,
+    copy verified_base_decls: usize,
+    copy value_bound_defs: usize,
+    ref axioms: [String],
+    copy steps_used: u64,
+    copy expr_nodes_allocated: usize,
+    copy kernel_id: &'static str,
+});
 pub trait ProofKernelPort {
     fn verify_option_b_export(
         &self,
@@ -252,7 +288,12 @@ pub struct IcacheFlushWitness {
     code_blake3: [u8; 32],
     barrier_kind: IcacheBarrierKind,
 }
-impl_getters!(IcacheFlushWitness { copy region_id: ExecRegionId, copy byte_len: usize, copy code_blake3: [u8; 32], copy barrier_kind: IcacheBarrierKind });
+impl_getters!(IcacheFlushWitness {
+    copy region_id: ExecRegionId,
+    copy byte_len: usize,
+    copy code_blake3: [u8; 32],
+    copy barrier_kind: IcacheBarrierKind,
+});
 #[cfg_attr(
     not(feature = "audited-os-exec-port"),
     doc = "```compile_fail,E0599\nuse noble_verify_core::ports::{ExecRegionId, IcacheBarrierKind, SealedExecRegion}; fn forge(r: ExecRegionId) { let _ = SealedExecRegion::from_audited_os_seal(r, 4, 4096, [0u8; 32], IcacheBarrierKind::X86_64SerializingBarrier); }\n```"
@@ -265,7 +306,13 @@ pub struct SealedExecRegion {
     code_blake3: [u8; 32],
     icache_flush_witness: IcacheFlushWitness,
 }
-impl_getters!(SealedExecRegion { copy region_id: ExecRegionId, copy byte_len: usize, copy page_aligned_len: usize, copy code_blake3: [u8; 32], cref icache_flush_witness: IcacheFlushWitness });
+impl_getters!(SealedExecRegion {
+    copy region_id: ExecRegionId,
+    copy byte_len: usize,
+    copy page_aligned_len: usize,
+    copy code_blake3: [u8; 32],
+    cref icache_flush_witness: IcacheFlushWitness,
+});
 impl SealedExecRegion {
     #[cfg(feature = "audited-os-exec-port")]
     pub fn from_audited_os_seal(

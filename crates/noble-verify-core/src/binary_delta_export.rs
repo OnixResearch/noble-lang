@@ -251,8 +251,21 @@ pub struct BinaryDeltaExport {
     exprs: Vec<DeltaExpr>,
     decls: Vec<DeltaDecl>,
 }
-impl_getters!(BinaryDeltaExport { cref header: BinaryDeltaHeader, copy wire_bytes_len: usize, ref strings: [String], ref names: [DeltaNameEntry], ref levels: [DeltaLevel], ref exprs: [DeltaExpr], ref decls: [DeltaDecl] });
-delegate_getters!(BinaryDeltaExport => header { copy base_closure_blake3: [u8; 32], copy base_decl_count: u32, copy delta_decl_count: u32, copy delta_payload_blake3: [u8; 32] });
+impl_getters!(BinaryDeltaExport {
+    cref header: BinaryDeltaHeader,
+    copy wire_bytes_len: usize,
+    ref strings: [String],
+    ref names: [DeltaNameEntry],
+    ref levels: [DeltaLevel],
+    ref exprs: [DeltaExpr],
+    ref decls: [DeltaDecl],
+});
+delegate_getters!(BinaryDeltaExport => header {
+    copy base_closure_blake3: [u8; 32],
+    copy base_decl_count: u32,
+    copy delta_decl_count: u32,
+    copy delta_payload_blake3: [u8; 32],
+});
 impl BinaryDeltaExport {
     pub fn display_name(&self, mut idx: u32) -> String {
         let (mut ch, mut g, mut out) = (Vec::with_capacity(8), 0usize, String::new());
@@ -951,7 +964,12 @@ pub struct PinnedBaseProfile {
     base_closure_blake3: [u8; 32],
     base_decl_count: u32,
 }
-impl_getters!(PinnedBaseProfile { ref profile_id: SemProfileId, copy min_producer_version: ProducerLeanVersion, copy base_closure_blake3: [u8; 32], copy base_decl_count: u32 });
+impl_getters!(PinnedBaseProfile {
+    ref profile_id: SemProfileId,
+    copy min_producer_version: ProducerLeanVersion,
+    copy base_closure_blake3: [u8; 32],
+    copy base_decl_count: u32,
+});
 impl PinnedBaseProfile {
     pub fn new(
         profile_id: SemProfileId,
@@ -982,7 +1000,10 @@ pub struct BaseProfileAllowlist {
     table_digest_blake3: [u8; 32],
 }
 pub type BaseClosureProfileTable = BaseProfileAllowlist;
-impl_getters!(BaseProfileAllowlist { ref profiles: [PinnedBaseProfile], copy table_digest_blake3: [u8; 32] });
+impl_getters!(BaseProfileAllowlist {
+    ref profiles: [PinnedBaseProfile],
+    copy table_digest_blake3: [u8; 32],
+});
 impl BaseProfileAllowlist {
     pub fn new(mut profiles: Vec<PinnedBaseProfile>) -> Result<Self, BinaryDeltaError> {
         ensure!(

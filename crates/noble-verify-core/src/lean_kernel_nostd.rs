@@ -142,7 +142,12 @@ pub struct RecordingUnfoldObserver {
     total_unfolds: u64,
     dropped_events: u64,
 }
-impl_getters!(RecordingUnfoldObserver { copy max_events: usize, copy total_unfolds: u64, copy dropped_events: u64, ref events: [DeltaUnfoldEvent] });
+impl_getters!(RecordingUnfoldObserver {
+    copy max_events: usize,
+    copy total_unfolds: u64,
+    copy dropped_events: u64,
+    ref events: [DeltaUnfoldEvent],
+});
 impl RecordingUnfoldObserver {
     pub fn with_capacity_limit(max_events: usize) -> Self {
         Self {
@@ -218,7 +223,15 @@ pub struct NoStdKernelReport {
     steps_used: u64,
     expr_nodes_allocated: usize,
 }
-impl_getters!(NoStdKernelReport { copy checked_decls: usize, copy checked_theorems: usize, copy checked_defs: usize, copy steps_used: u64, copy expr_nodes_allocated: usize, ref target_root: str, ref axioms_used: [String] });
+impl_getters!(NoStdKernelReport {
+    copy checked_decls: usize,
+    copy checked_theorems: usize,
+    copy checked_defs: usize,
+    copy steps_used: u64,
+    copy expr_nodes_allocated: usize,
+    ref target_root: str,
+    ref axioms_used: [String],
+});
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct KLevelId(u32);
 mod cic_witnesses {
@@ -227,12 +240,72 @@ mod cic_witnesses {
         check_prop_large_elim_sound, check_rec_k_flag_exact, check_sort_no_girard_self_typing,
         IndCoreError, KLevelId, LeanKernelLevelError,
     };
-    macro_rules! cic_witness { ($name:ident, $field:ident : $fty:ty, $err:ty, ($($arg:ident : $aty:ty),*), $check:expr, $val:expr) => { #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(super) struct $name { $field: $fty } impl $name { pub(super) const fn verify($($arg: $aty),*) -> Result<Self, $err> { match $check { Ok(()) => Ok(Self { $field: $val }), Err(e) => Err(e) } } pub(super) const fn $field(self) -> $fty { self.$field } } }; }
-    cic_witness!(VerifiedRecKFlag, k_flag: bool, IndCoreError, (ip: bool, bic: usize, cc: usize, scz: bool, dk: bool), check_rec_k_flag_exact(ip, bic, cc, scz, dk), dk);
-    cic_witness!(VerifiedIndRecMetadata, is_rec: bool, IndCoreError, (dir: bool, sm: bool, nest: bool, hrc: bool), check_ind_is_rec_and_siblings_exact(dir, sm, nest, hrc), dir);
-    cic_witness!(VerifiedLargeElimProof, elim_into_prop: bool, IndCoreError, (ip: bool, eip: bool, bic: usize, cc: usize, cfa: bool), check_prop_large_elim_sound(ip, eip, bic, cc, cfa), eip);
-    cic_witness!(VerifiedPiSortTyping, sort_level: KLevelId, LeanKernelLevelError, (dp: bool, cp: bool, rp: bool, rm: bool, sl: KLevelId), check_pi_sort_predicativity_sound(dp, cp, rp, rm), sl);
-    cic_witness!(VerifiedSortTyping, type_level: KLevelId, LeanKernelLevelError, (sl: KLevelId, tl: KLevelId), check_sort_no_girard_self_typing(sl.0, tl.0), tl);
+    macro_rules! cic_witness {
+        (
+            $name:ident,
+            $field:ident : $fty:ty,
+            $err:ty,
+            ($($arg:ident : $aty:ty),*),
+            $check:expr,
+            $val:expr
+        ) => {
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub(super) struct $name {
+                $field: $fty,
+            }
+            impl $name {
+                pub(super) const fn verify($($arg: $aty),*) -> Result<Self, $err> {
+                    match $check {
+                        Ok(()) => Ok(Self { $field: $val }),
+                        Err(e) => Err(e),
+                    }
+                }
+                pub(super) const fn $field(self) -> $fty {
+                    self.$field
+                }
+            }
+        };
+    }
+    cic_witness!(
+        VerifiedRecKFlag,
+        k_flag: bool,
+        IndCoreError,
+        (ip: bool, bic: usize, cc: usize, scz: bool, dk: bool),
+        check_rec_k_flag_exact(ip, bic, cc, scz, dk),
+        dk
+    );
+    cic_witness!(
+        VerifiedIndRecMetadata,
+        is_rec: bool,
+        IndCoreError,
+        (dir: bool, sm: bool, nest: bool, hrc: bool),
+        check_ind_is_rec_and_siblings_exact(dir, sm, nest, hrc),
+        dir
+    );
+    cic_witness!(
+        VerifiedLargeElimProof,
+        elim_into_prop: bool,
+        IndCoreError,
+        (ip: bool, eip: bool, bic: usize, cc: usize, cfa: bool),
+        check_prop_large_elim_sound(ip, eip, bic, cc, cfa),
+        eip
+    );
+    cic_witness!(
+        VerifiedPiSortTyping,
+        sort_level: KLevelId,
+        LeanKernelLevelError,
+        (dp: bool, cp: bool, rp: bool, rm: bool, sl: KLevelId),
+        check_pi_sort_predicativity_sound(dp, cp, rp, rm),
+        sl
+    );
+    cic_witness!(
+        VerifiedSortTyping,
+        type_level: KLevelId,
+        LeanKernelLevelError,
+        (sl: KLevelId, tl: KLevelId),
+        check_sort_no_girard_self_typing(sl.0, tl.0),
+        tl
+    );
 }
 use cic_witnesses::{
     VerifiedIndRecMetadata, VerifiedLargeElimProof, VerifiedPiSortTyping, VerifiedRecKFlag,
@@ -2186,7 +2259,13 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             return Ok(None);
         };
         let (mh, ma) = self.whnf_decompose(args[major_idx], d + 1)?;
-        let is_qc = matches!(*self.exprs.get(mh), KExpr::Const { name, us: _ } if self.dag.get_decl(name).is_some_and(|d| matches!(d.detail, ExportDeclDetail::Quot { quot_kind: QuotKind::Ctor })));
+        let is_qc = matches!(
+            *self.exprs.get(mh),
+            KExpr::Const { name, us: _ }
+                if self.dag.get_decl(name).is_some_and(|d| {
+                    matches!(d.detail, ExportDeclDetail::Quot { quot_kind: QuotKind::Ctor })
+                })
+        );
         let Some(QuotReductionLayout {
             f_idx,
             major_idx: _,
@@ -3364,7 +3443,62 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             }
             self.consume_step()?;
             let nd = d + 1;
-            match *self.exprs.get(e) { KExpr::Const { name, us: _ } => if targets.contains(&name) || ind_all.is_some_and(|ball| matches!(self.dag.get_decl(name), Some(ExportDecl { detail: ExportDeclDetail::Rec { all: rall, num_params: _, num_indices: _, num_motives: _, num_minors: _, rules: _, k: _ }, name: _, kind: _, level_params: _, type_expr: _, value_expr: _ }) if rall.iter().any(|r| ball.contains(r)))) { return Ok(true); } KExpr::Proj { type_name, idx: _, struct_expr } => { if targets.contains(&type_name) { return Ok(true); } wl.push((struct_expr, nd)); } KExpr::App(f, a) | KExpr::Lam { name: _, ty: f, body: a } | KExpr::ForallE { name: _, ty: f, body: a } => wl.extend([(a, nd), (f, nd)]), KExpr::LetE { name: _, ty, val, body } => wl.extend([(body, nd), (val, nd), (ty, nd)]), KExpr::BVar(_) | KExpr::FVar(_) | KExpr::Sort(_) | KExpr::Lit(_) => {} }
+            match *self.exprs.get(e) {
+                KExpr::Const { name, us: _ } => {
+                    let is_rec_for_ind = ind_all.is_some_and(|ball| {
+                        matches!(
+                            self.dag.get_decl(name),
+                            Some(ExportDecl {
+                                detail: ExportDeclDetail::Rec {
+                                    all: rall,
+                                    num_params: _,
+                                    num_indices: _,
+                                    num_motives: _,
+                                    num_minors: _,
+                                    rules: _,
+                                    k: _,
+                                },
+                                name: _,
+                                kind: _,
+                                level_params: _,
+                                type_expr: _,
+                                value_expr: _,
+                            }) if rall.iter().any(|r| ball.contains(r))
+                        )
+                    });
+                    if targets.contains(&name) || is_rec_for_ind {
+                        return Ok(true);
+                    }
+                }
+                KExpr::Proj {
+                    type_name,
+                    idx: _,
+                    struct_expr,
+                } => {
+                    if targets.contains(&type_name) {
+                        return Ok(true);
+                    }
+                    wl.push((struct_expr, nd));
+                }
+                KExpr::App(f, a)
+                | KExpr::Lam {
+                    name: _,
+                    ty: f,
+                    body: a,
+                }
+                | KExpr::ForallE {
+                    name: _,
+                    ty: f,
+                    body: a,
+                } => wl.extend([(a, nd), (f, nd)]),
+                KExpr::LetE {
+                    name: _,
+                    ty,
+                    val,
+                    body,
+                } => wl.extend([(body, nd), (val, nd), (ty, nd)]),
+                KExpr::BVar(_) | KExpr::FVar(_) | KExpr::Sort(_) | KExpr::Lit(_) => {}
+            }
         }
         Ok(false)
     }
@@ -3550,7 +3684,10 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 .dag
                 .lookup_dotted_view(nm)
                 .ok_or_else(|| kerr(E_KERNEL_INVALID_QUOT, format!("missing `{nm}`")))?;
-            req_k!(c.dag.get_decl(qnm).is_some_and(|qd| matches!(qd.detail, ExportDeclDetail::Quot { quot_kind } if quot_kind == ek)), E_KERNEL_INVALID_QUOT, format!("bad `{nm}`"));
+            let quot_ok = c.dag.get_decl(qnm).is_some_and(
+                |qd| matches!(qd.detail, ExportDeclDetail::Quot { quot_kind } if quot_kind == ek),
+            );
+            req_k!(quot_ok, E_KERNEL_INVALID_QUOT, format!("bad `{nm}`"));
             Ok(qnm)
         };
         let exp_ty = match qk {
@@ -4998,7 +5135,25 @@ fn build_reachable_topo_order_multi(
         else {
             continue;
         };
-        let Some(&p) = all.first().filter(|_| all.contains(&nm) && all.iter().all(|&s| matches!(dag.get_decl(s).map(|d| &d.detail), Some(ExportDeclDetail::Ind { num_params: _, num_indices: _, all: sa, ctors: _, is_rec: _, is_reflexive: _, num_nested: _ }) if sa == all))) else { continue };
+        let Some(&p) = all.first().filter(|_| {
+            all.contains(&nm)
+                && all.iter().all(|&s| {
+                    matches!(
+                        dag.get_decl(s).map(|d| &d.detail),
+                        Some(ExportDeclDetail::Ind {
+                            num_params: _,
+                            num_indices: _,
+                            all: sa,
+                            ctors: _,
+                            is_rec: _,
+                            is_reflexive: _,
+                            num_nested: _,
+                        }) if sa == all
+                    )
+                })
+        }) else {
+            continue;
+        };
         let (ball, ms) = ind_bp.entry(p).or_insert_with(|| (all.clone(), Vec::new()));
         req_k!(ball == all, E_KERNEL_INVALID_IND, "inconsistent SCC");
         for &a in all {
@@ -5228,7 +5383,14 @@ pub struct BaseEnvCheckpoint {
     checked_defs: usize,
     steps_used: u64,
 }
-impl_getters!(BaseEnvCheckpoint { copy closure_blake3: [u8; 32], copy checked_theorems: usize, copy checked_defs: usize, copy steps_used: u64, ref base_decl_names: BTreeSet<String>, ref axioms_used: [String] });
+impl_getters!(BaseEnvCheckpoint {
+    copy closure_blake3: [u8; 32],
+    copy checked_theorems: usize,
+    copy checked_defs: usize,
+    copy steps_used: u64,
+    ref base_decl_names: BTreeSet<String>,
+    ref axioms_used: [String],
+});
 impl BaseEnvCheckpoint {
     pub fn base_decl_count(&self) -> usize {
         self.base_decl_names.len()
@@ -5289,7 +5451,20 @@ pub struct BinaryDeltaKernelReport {
     total_expr_nodes_in_env: usize,
     delta_wire_bytes: usize,
 }
-impl_getters!(BinaryDeltaKernelReport { copy meaning_closure_blake3: Option<[u8; 32]>, copy base_closure_blake3: [u8; 32], copy delta_payload_blake3: [u8; 32], copy base_decl_count: usize, copy delta_checked_decls: usize, copy delta_checked_theorems: usize, copy delta_checked_defs: usize, copy steps_used: u64, copy delta_expr_nodes_allocated: usize, copy total_expr_nodes_in_env: usize, copy delta_wire_bytes: usize, ref axioms_used: [String] });
+impl_getters!(BinaryDeltaKernelReport {
+    copy meaning_closure_blake3: Option<[u8; 32]>,
+    copy base_closure_blake3: [u8; 32],
+    copy delta_payload_blake3: [u8; 32],
+    copy base_decl_count: usize,
+    copy delta_checked_decls: usize,
+    copy delta_checked_theorems: usize,
+    copy delta_checked_defs: usize,
+    copy steps_used: u64,
+    copy delta_expr_nodes_allocated: usize,
+    copy total_expr_nodes_in_env: usize,
+    copy delta_wire_bytes: usize,
+    ref axioms_used: [String],
+});
 impl BinaryDeltaKernelReport {
     pub fn target_axioms_used(&self) -> Option<&[String]> {
         self.target_axioms_used.as_deref()

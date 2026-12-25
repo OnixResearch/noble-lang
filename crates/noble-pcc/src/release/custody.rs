@@ -85,7 +85,26 @@ struct PinnedToolchainInner {
     leanchecker_paranoid_blake3: String,
     leanchecker_paranoid_sha256: String,
 }
-macro_rules! tc_getters { ($($k:ident $n:ident);* $(;)?) => { $( tc_getters!(@1 $k $n); )* }; (@1 path $n:ident) => { pub fn $n(&self) -> &Path { &self.inner.$n } }; (@1 str $n:ident) => { pub fn $n(&self) -> &str { &self.inner.$n } }; (@1 u64 $n:ident) => { pub fn $n(&self) -> u64 { self.inner.$n } }; }
+macro_rules! tc_getters {
+    ($($k:ident $n:ident);* $(;)?) => {
+        $( tc_getters!(@1 $k $n); )*
+    };
+    (@1 path $n:ident) => {
+        pub fn $n(&self) -> &Path {
+            &self.inner.$n
+        }
+    };
+    (@1 str $n:ident) => {
+        pub fn $n(&self) -> &str {
+            &self.inner.$n
+        }
+    };
+    (@1 u64 $n:ident) => {
+        pub fn $n(&self) -> u64 {
+            self.inner.$n
+        }
+    };
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedToolchain {
     inner: Box<PinnedToolchainInner>,
@@ -252,5 +271,26 @@ impl PinnedToolchain {
             lean_bin, trust, env,
         )?))
     }
-    tc_getters!(path lean_bin; str lean_binary_blake3; str lean_binary_sha256; str libleanshared_blake3; str libleanshared_sha256; str libinit_shared_blake3; str libinit_shared_sha256; path leanexport_bin; str leanexport_blake3; str leanexport_sha256; path nanoda_bin; str nanoda_blake3; str nanoda_sha256; u64 nanoda_stack_bytes; path con_ron_bin; str con_ron_blake3; str con_ron_sha256; path leanchecker_paranoid_bin; str leanchecker_paranoid_blake3; str leanchecker_paranoid_sha256;);
+    tc_getters!(
+        path lean_bin;
+        str lean_binary_blake3;
+        str lean_binary_sha256;
+        str libleanshared_blake3;
+        str libleanshared_sha256;
+        str libinit_shared_blake3;
+        str libinit_shared_sha256;
+        path leanexport_bin;
+        str leanexport_blake3;
+        str leanexport_sha256;
+        path nanoda_bin;
+        str nanoda_blake3;
+        str nanoda_sha256;
+        u64 nanoda_stack_bytes;
+        path con_ron_bin;
+        str con_ron_blake3;
+        str con_ron_sha256;
+        path leanchecker_paranoid_bin;
+        str leanchecker_paranoid_blake3;
+        str leanchecker_paranoid_sha256;
+    );
 }

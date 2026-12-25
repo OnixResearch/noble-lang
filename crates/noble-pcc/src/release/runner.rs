@@ -232,7 +232,19 @@ pub(super) fn write_nanoda_8mb_config(
     export_path: &Path,
     err_code: &'static str,
 ) -> Result<(), ReleaseDenial> {
-    let cfg = serde_json::json!({"export_file_path": export_path.display().to_string(), "use_stdin": false, "num_threads": 1, "stack_size_bytes": RELEASE_NANODA_STACK_BYTES, "permitted_axioms": RELEASE_PERMITTED_AXIOMS, "unpermitted_axiom_hard_error": true, "unsafe_permit_all_axioms": false, "nat_extension": true, "string_extension": true, "print_success_message": true, "pp_to_stdout": true});
+    let cfg = serde_json::json!({
+        "export_file_path": export_path.display().to_string(),
+        "use_stdin": false,
+        "num_threads": 1,
+        "stack_size_bytes": RELEASE_NANODA_STACK_BYTES,
+        "permitted_axioms": RELEASE_PERMITTED_AXIOMS,
+        "unpermitted_axiom_hard_error": true,
+        "unsafe_permit_all_axioms": false,
+        "nat_extension": true,
+        "string_extension": true,
+        "print_success_message": true,
+        "pp_to_stdout": true,
+    });
     fs::write(
         cfg_path,
         serde_json::to_vec_pretty(&cfg)

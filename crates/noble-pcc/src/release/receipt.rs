@@ -61,9 +61,56 @@ macro_rules! receipt_digest_of {
         }
     };
 }
-macro_rules! receipt_str_enum { ($ty:ident, $core:ident, $err:literal, $lbl:literal, [$( $(#[$m:meta])* $v:ident => $s:literal ),+ $(,)?]) => { #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)] #[serde(rename_all = "snake_case")] pub enum $ty { $( $(#[$m])* $v ),+ } impl $ty { pub const fn as_str(self) -> &'static str { match self { $( Self::$v => $s ),+ } } pub fn parse_strict(raw: &str) -> Result<Self, ReleaseDenial> { match raw { $( $s => Ok(Self::$v), )+ o => Err(dn($err, format!("invalid {} `{o}`", $lbl))) } } const fn to_core(opt: Option<Self>) -> $core { match opt { None => $core::None, $( Some(Self::$v) => $core::$v ),+ } } } }; }
-receipt_str_enum!(VerificationDepth, CoreVerificationDepth, "E_RELEASE_RECEIPT_VERIFICATION_DEPTH", "verification_depth", [StatementChecked => "statement_checked", CompilationVerified => "compilation_verified", SpecVerified => "spec_verified"]);
-receipt_str_enum!(OptionBStatementAuthority, CoreStatementAuthority, "E_RELEASE_RECEIPT_STATEMENT_AUTHORITY", "statement_authority", [ConsumerGenerated => "consumer_generated", #[doc(hidden)] LegacyCallerSupplied => "legacy_caller_supplied"]);
+macro_rules! receipt_str_enum {
+    ($ty:ident, $core:ident, $err:literal, $lbl:literal, [$( $(#[$m:meta])* $v:ident => $s:literal ),+ $(,)?]) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $ty {
+            $( $(#[$m])* $v ),+
+        }
+        impl $ty {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$v => $s ),+
+                }
+            }
+            pub fn parse_strict(raw: &str) -> Result<Self, ReleaseDenial> {
+                match raw {
+                    $( $s => Ok(Self::$v), )+
+                    o => Err(dn($err, format!("invalid {} `{o}`", $lbl))),
+                }
+            }
+            const fn to_core(opt: Option<Self>) -> $core {
+                match opt {
+                    None => $core::None,
+                    $( Some(Self::$v) => $core::$v ),+
+                }
+            }
+        }
+    };
+}
+receipt_str_enum!(
+    VerificationDepth,
+    CoreVerificationDepth,
+    "E_RELEASE_RECEIPT_VERIFICATION_DEPTH",
+    "verification_depth",
+    [
+        StatementChecked => "statement_checked",
+        CompilationVerified => "compilation_verified",
+        SpecVerified => "spec_verified"
+    ]
+);
+receipt_str_enum!(
+    OptionBStatementAuthority,
+    CoreStatementAuthority,
+    "E_RELEASE_RECEIPT_STATEMENT_AUTHORITY",
+    "statement_authority",
+    [
+        ConsumerGenerated => "consumer_generated",
+        #[doc(hidden)]
+        LegacyCallerSupplied => "legacy_caller_supplied"
+    ]
+);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatementAuthorityPolicy {
     AllowLegacyAndConsumer,
@@ -255,7 +302,27 @@ impl ReleaseReceipt {
         );
         Ok(r)
     }
-    getters!(copy statement_authority: Option<OptionBStatementAuthority>; opt_str certified_bound_blake3: &str; str schema: &str; str subject_kind: &str; str trust_model: &str; copy verification_depth: VerificationDepth; str artifact_blake3: &str; str claim_id: &str; str source_closure_blake3: &str; str base_closure_blake3: &str; str export_blake3: &str; str lean_binary_sha256: &str; str nanoda_sha256: &str; copy nanoda_stack_size_bytes: u64; str leanchecker_paranoid_sha256: &str; str con_ron_sha256: &str; copy con_ron_declarations_checked: usize; str receipt_blake3: &str; ref axioms: [String];);
+    getters!(
+        copy statement_authority: Option<OptionBStatementAuthority>;
+        opt_str certified_bound_blake3: &str;
+        str schema: &str;
+        str subject_kind: &str;
+        str trust_model: &str;
+        copy verification_depth: VerificationDepth;
+        str artifact_blake3: &str;
+        str claim_id: &str;
+        str source_closure_blake3: &str;
+        str base_closure_blake3: &str;
+        str export_blake3: &str;
+        str lean_binary_sha256: &str;
+        str nanoda_sha256: &str;
+        copy nanoda_stack_size_bytes: u64;
+        str leanchecker_paranoid_sha256: &str;
+        str con_ron_sha256: &str;
+        copy con_ron_declarations_checked: usize;
+        str receipt_blake3: &str;
+        ref axioms: [String];
+    );
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleasePolicy {
@@ -310,7 +377,19 @@ pub struct FormatValidatedUnreplayed {
     receipt_blake3: String,
 }
 impl FormatValidatedUnreplayed {
-    getters!(str subject_kind: &str; str trust_model: &str; copy verification_depth: VerificationDepth; copy statement_authority: Option<OptionBStatementAuthority>; opt_str certified_bound_blake3: &str; ref artifact_blake3: [u8; 32]; ref claim_id: [u8; 32]; str source_closure_blake3: &str; str base_closure_blake3: &str; copy con_ron_declarations_checked: usize; str receipt_blake3: &str;);
+    getters!(
+        str subject_kind: &str;
+        str trust_model: &str;
+        copy verification_depth: VerificationDepth;
+        copy statement_authority: Option<OptionBStatementAuthority>;
+        opt_str certified_bound_blake3: &str;
+        ref artifact_blake3: [u8; 32];
+        ref claim_id: [u8; 32];
+        str source_closure_blake3: &str;
+        str base_closure_blake3: &str;
+        copy con_ron_declarations_checked: usize;
+        str receipt_blake3: &str;
+    );
     pub fn artifact_blake3_hex(&self) -> String {
         hex32(&self.artifact_blake3)
     }
@@ -576,7 +655,19 @@ pub struct VerifiedLmsReceiptSignature {
     lms_signature: VerifiedLmsSignature,
 }
 impl VerifiedLmsReceiptSignature {
-    getters!(copy live_replayed: bool; copy offline_non_live_authentication: bool; str subject_kind: &str; str trust_model: &str; copy verification_depth: VerificationDepth; copy statement_authority: Option<OptionBStatementAuthority>; str receipt_blake3: &str; str artifact_blake3: &str; str claim_id: &str; str signature_kind: &str; ref lms_signature: VerifiedLmsSignature;);
+    getters!(
+        copy live_replayed: bool;
+        copy offline_non_live_authentication: bool;
+        str subject_kind: &str;
+        str trust_model: &str;
+        copy verification_depth: VerificationDepth;
+        copy statement_authority: Option<OptionBStatementAuthority>;
+        str receipt_blake3: &str;
+        str artifact_blake3: &str;
+        str claim_id: &str;
+        str signature_kind: &str;
+        ref lms_signature: VerifiedLmsSignature;
+    );
     pub const fn is_live_replayed(&self) -> bool {
         self.live_replayed
     }

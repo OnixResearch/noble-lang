@@ -168,7 +168,11 @@ pub enum ObserverModel {
     ControlFlowAndAddress = 1,
     FullMicroarchFence = 2,
 }
-impl_str_enum!(ObserverModel, as_str { PublicOnly => "public_only", ControlFlowAndAddress => "control_flow_and_address", FullMicroarchFence => "full_microarch_fence" });
+impl_str_enum!(ObserverModel, as_str {
+    PublicOnly => "public_only",
+    ControlFlowAndAddress => "control_flow_and_address",
+    FullMicroarchFence => "full_microarch_fence",
+});
 impl ObserverModel {
     pub const fn canonical_tag(self) -> u8 {
         self as u8
@@ -450,8 +454,35 @@ pub struct ResolvedLinkedCallee {
     callee_witness_blake3: [u8; 32],
     binding_blake3: [u8; 32],
 }
-impl_getters!(ResolvedLinkedCallee { copy static_peak_stack_bytes: u64, ref inclusive_bound: ProvenBound, ref execution_model: ExecutionModel, copy checker_digest: [u8; 32], opt callee_proven_leakage: LeakagePolicyEvidence, copy callee_witness_blake3: [u8; 32], copy binding_blake3: [u8; 32] });
-delegate_getters!(ResolvedLinkedCallee => spec { copy kind: BuiltinCalleeKind, copy arity: usize, ref lean_contract_ident: str, ref lean_linked_callee_ident: str, ref entry_precondition: EntryPreconditionBinding, copy target_offset: u64, ref placed_bytes: [u8], copy placed_bytes_blake3: [u8; 32], copy contract_id: [u8; 32], copy sw_import_id: [u8; 32], copy ssa_blake3: [u8; 32], copy memory_effect: LinkedMemoryEffect, copy abi_id: [u8; 32], ref exec_fn: ExecFnBinding, ref peak_stack_fn: PeakStackFnBinding, copy required_isa_mask: u32, opt leakage_contract: CalleeLeakageContract, opt nested_layout: NestedCalleeLayout });
+impl_getters!(ResolvedLinkedCallee {
+    copy static_peak_stack_bytes: u64,
+    ref inclusive_bound: ProvenBound,
+    ref execution_model: ExecutionModel,
+    copy checker_digest: [u8; 32],
+    opt callee_proven_leakage: LeakagePolicyEvidence,
+    copy callee_witness_blake3: [u8; 32],
+    copy binding_blake3: [u8; 32],
+});
+delegate_getters!(ResolvedLinkedCallee => spec {
+    copy kind: BuiltinCalleeKind,
+    copy arity: usize,
+    ref lean_contract_ident: str,
+    ref lean_linked_callee_ident: str,
+    ref entry_precondition: EntryPreconditionBinding,
+    copy target_offset: u64,
+    ref placed_bytes: [u8],
+    copy placed_bytes_blake3: [u8; 32],
+    copy contract_id: [u8; 32],
+    copy sw_import_id: [u8; 32],
+    copy ssa_blake3: [u8; 32],
+    copy memory_effect: LinkedMemoryEffect,
+    copy abi_id: [u8; 32],
+    ref exec_fn: ExecFnBinding,
+    ref peak_stack_fn: PeakStackFnBinding,
+    copy required_isa_mask: u32,
+    opt leakage_contract: CalleeLeakageContract,
+    opt nested_layout: NestedCalleeLayout,
+});
 impl ResolvedLinkedCallee {
     pub fn from_callee_witness(
         witness: &CallableCalleeWitness,
@@ -784,7 +815,30 @@ pub struct ValidatedLinkedGraph {
     leakage_checked: bool,
     graph_blake3: [u8; 32],
 }
-impl_getters!(ValidatedLinkedGraph { ref caller_name: str, copy caller_ssa_blake3: [u8; 32], copy caller_contract_id: [u8; 32], copy caller_abi_id: [u8; 32], copy caller_spec_id: Option<[u8; 32]>, ref execution_model: ExecutionModel, copy checker_digest: [u8; 32], copy caller_code_len: usize, copy caller_code_blake3: [u8; 32], copy linked_image_len: usize, copy linked_image_blake3: [u8; 32], ref direct_callees: [ResolvedLinkedCallee], ref transitive_topo_order: [[u8; 32]], ref verified_edges: [VerifiedCallEdge], copy effective_isa_mask: u32, copy target_isa_mask: u32, ref composed_inclusive_bound: ProvenBound, copy composed_stack_bytes: u64, ref composed_stack_bound: ProvenBound, copy max_stack_bytes: u64, copy leakage_checked: bool, copy graph_blake3: [u8; 32] });
+impl_getters!(ValidatedLinkedGraph {
+    ref caller_name: str,
+    copy caller_ssa_blake3: [u8; 32],
+    copy caller_contract_id: [u8; 32],
+    copy caller_abi_id: [u8; 32],
+    copy caller_spec_id: Option<[u8; 32]>,
+    ref execution_model: ExecutionModel,
+    copy checker_digest: [u8; 32],
+    copy caller_code_len: usize,
+    copy caller_code_blake3: [u8; 32],
+    copy linked_image_len: usize,
+    copy linked_image_blake3: [u8; 32],
+    ref direct_callees: [ResolvedLinkedCallee],
+    ref transitive_topo_order: [[u8; 32]],
+    ref verified_edges: [VerifiedCallEdge],
+    copy effective_isa_mask: u32,
+    copy target_isa_mask: u32,
+    ref composed_inclusive_bound: ProvenBound,
+    copy composed_stack_bytes: u64,
+    ref composed_stack_bound: ProvenBound,
+    copy max_stack_bytes: u64,
+    copy leakage_checked: bool,
+    copy graph_blake3: [u8; 32],
+});
 impl ValidatedLinkedGraph {
     fn compute_graph_blake3(&self) -> [u8; 32] {
         let Self {
@@ -1009,7 +1063,11 @@ pub struct ConsumerLinkedAdmissionBundle {
     linked_graph: ValidatedLinkedGraph,
     bundle_blake3: [u8; 32],
 }
-impl_getters!(ConsumerLinkedAdmissionBundle { ref capability: AdmissionCapability, ref linked_graph: ValidatedLinkedGraph, copy bundle_blake3: [u8; 32] });
+impl_getters!(ConsumerLinkedAdmissionBundle {
+    ref capability: AdmissionCapability,
+    ref linked_graph: ValidatedLinkedGraph,
+    copy bundle_blake3: [u8; 32],
+});
 impl ConsumerLinkedAdmissionBundle {
     pub fn bind(
         capability: &AdmissionCapability,

@@ -57,7 +57,17 @@ impl VerifiedLmsSignature {
             signature_blake3: v.signature_blake3().into(),
         }
     }
-    getters!(str algorithm: &str; copy lms_type: u32; copy lmots_type: u32; copy leaf_index_q: u32; str tree_i_hex: &str; str root_hex: &str; str pubkey_blake3: &str; str message_blake3: &str; str signature_blake3: &str;);
+    getters!(
+        str algorithm: &str;
+        copy lms_type: u32;
+        copy lmots_type: u32;
+        copy leaf_index_q: u32;
+        str tree_i_hex: &str;
+        str root_hex: &str;
+        str pubkey_blake3: &str;
+        str message_blake3: &str;
+        str signature_blake3: &str;
+    );
 }
 pub fn verify_lms_signature(
     pubkey: &LmsPublicKey,
@@ -89,7 +99,19 @@ pub struct VerifiedHssAudit {
     level1_verification: VerifiedLmsSignature,
 }
 impl VerifiedHssAudit {
-    getters!(str algorithm: &str; copy levels: u32; copy tree_height: LmsTreeHeight; copy level0_leaf_q: u32; copy level1_leaf_q: u32; str root_pubkey_blake3: &str; str child_pubkey_blake3: &str; str message_blake3: &str; str signature_blake3: &str; cref level0_verification: VerifiedLmsSignature; cref level1_verification: VerifiedLmsSignature;);
+    getters!(
+        str algorithm: &str;
+        copy levels: u32;
+        copy tree_height: LmsTreeHeight;
+        copy level0_leaf_q: u32;
+        copy level1_leaf_q: u32;
+        str root_pubkey_blake3: &str;
+        str child_pubkey_blake3: &str;
+        str message_blake3: &str;
+        str signature_blake3: &str;
+        cref level0_verification: VerifiedLmsSignature;
+        cref level1_verification: VerifiedLmsSignature;
+    );
 }
 pub fn verify_hss_signature(
     root_pk: &HssPublicKey,

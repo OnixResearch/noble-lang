@@ -298,13 +298,84 @@ pub struct ReleaseEvidence {
     statement_authority: Option<OptionBStatementAuthority>,
 }
 impl ReleaseEvidence {
-    getters!(ref subject: Subject; ref artifact_blake3: [u8; 32]; ref claim_id: [u8; 32]; ref source_closure_blake3: [u8; 32]; ref base_closure_blake3: [u8; 32]; str semantics_blake3: &str; str stmt_blake3: &str; str lean_module: &str; str lean_binary_sha256: &str; str libleanshared_sha256: &str; str leanexport_sha256: &str; str nanoda_sha256: &str; copy nanoda_stack_size_bytes: u64; copy nanoda_declarations_checked: usize; str con_ron_sha256: &str; copy con_ron_passed: bool; copy con_ron_ms: u64; copy con_ron_declarations_checked: usize; str leanchecker_paranoid_sha256: &str; ref export_blake3: [u8; 32]; str export_format_version: &str; copy exported_bytes: usize; ref axioms: [String]; ref verified_theorems: [String]; copy certified_max_stack_bytes: Option<u64>; copy trust_model: &'static str; copy verification_depth: VerificationDepth; copy statement_authority: Option<OptionBStatementAuthority>;);
+    getters!(
+        ref subject: Subject;
+        ref artifact_blake3: [u8; 32];
+        ref claim_id: [u8; 32];
+        ref source_closure_blake3: [u8; 32];
+        ref base_closure_blake3: [u8; 32];
+        str semantics_blake3: &str;
+        str stmt_blake3: &str;
+        str lean_module: &str;
+        str lean_binary_sha256: &str;
+        str libleanshared_sha256: &str;
+        str leanexport_sha256: &str;
+        str nanoda_sha256: &str;
+        copy nanoda_stack_size_bytes: u64;
+        copy nanoda_declarations_checked: usize;
+        str con_ron_sha256: &str;
+        copy con_ron_passed: bool;
+        copy con_ron_ms: u64;
+        copy con_ron_declarations_checked: usize;
+        str leanchecker_paranoid_sha256: &str;
+        ref export_blake3: [u8; 32];
+        str export_format_version: &str;
+        copy exported_bytes: usize;
+        ref axioms: [String];
+        ref verified_theorems: [String];
+        copy certified_max_stack_bytes: Option<u64>;
+        copy trust_model: &'static str;
+        copy verification_depth: VerificationDepth;
+        copy statement_authority: Option<OptionBStatementAuthority>;
+    );
     pub fn export_blake3_hex(&self) -> String {
         hex32(&self.export_blake3)
     }
 }
-macro_rules! optb_req { ($( $name:ident { $($(#[$m:meta])* $f:ident : $t:ty),+ $(,)? } );+ $(;)?) => { $( #[derive(Clone, Debug)] pub struct $name<'a> { $( $(#[$m])* pub $f: $t, )+ pub pinned_base: &'a OptionBPinnedBaseClosure, pub untrusted_manifest: &'a UntrustedSpecProfileManifest, pub pinned_lms_pubkey: &'a LmsPublicKey, pub admitted_sw_imports: &'a [SwImportId] } )+ }; }
-optb_req!(OptionBCertifyRequest { sandbox_policy: &'a OptionBSandboxPolicy, module_name: &'a str, untrusted_lean_source: &'a str, export_roots: &'a [&'a str], staged_base_olean_dir: Option<&'a Path>, binding: &'a OptionBTargetBinding, #[doc(hidden)] expected_theorem_ast: &'a OptionBExprAst }; OptionBExportCertifyRequest { raw_ndjson: &'a [u8], binding: &'a OptionBTargetBinding, #[doc(hidden)] expected_theorem_ast: &'a OptionBExprAst }; OptionBConsumerSsaCertifyRequest { sandbox_policy: &'a OptionBSandboxPolicy, module_name: &'a str, untrusted_lean_source: &'a str, export_roots: &'a [&'a str], staged_base_olean_dir: Option<&'a Path>, consumer_spec: ConsumerStoreWorldSpec<'a> }; OptionBExportConsumerSsaCertifyRequest { raw_ndjson: &'a [u8], consumer_spec: ConsumerStoreWorldSpec<'a> });
+macro_rules! optb_req {
+    ($( $name:ident { $($(#[$m:meta])* $f:ident : $t:ty),+ $(,)? } );+ $(;)?) => {
+        $(
+            #[derive(Clone, Debug)]
+            pub struct $name<'a> {
+                $( $(#[$m])* pub $f: $t, )+
+                pub pinned_base: &'a OptionBPinnedBaseClosure,
+                pub untrusted_manifest: &'a UntrustedSpecProfileManifest,
+                pub pinned_lms_pubkey: &'a LmsPublicKey,
+                pub admitted_sw_imports: &'a [SwImportId],
+            }
+        )+
+    };
+}
+optb_req!(
+    OptionBCertifyRequest {
+        sandbox_policy: &'a OptionBSandboxPolicy,
+        module_name: &'a str,
+        untrusted_lean_source: &'a str,
+        export_roots: &'a [&'a str],
+        staged_base_olean_dir: Option<&'a Path>,
+        binding: &'a OptionBTargetBinding,
+        #[doc(hidden)]
+        expected_theorem_ast: &'a OptionBExprAst,
+    };
+    OptionBExportCertifyRequest {
+        raw_ndjson: &'a [u8],
+        binding: &'a OptionBTargetBinding,
+        #[doc(hidden)]
+        expected_theorem_ast: &'a OptionBExprAst,
+    };
+    OptionBConsumerSsaCertifyRequest {
+        sandbox_policy: &'a OptionBSandboxPolicy,
+        module_name: &'a str,
+        untrusted_lean_source: &'a str,
+        export_roots: &'a [&'a str],
+        staged_base_olean_dir: Option<&'a Path>,
+        consumer_spec: ConsumerStoreWorldSpec<'a>,
+    };
+    OptionBExportConsumerSsaCertifyRequest {
+        raw_ndjson: &'a [u8],
+        consumer_spec: ConsumerStoreWorldSpec<'a>,
+    };
+);
 pub fn certify_option_b(
     tc: PinnedToolchain,
     ms: u64,
@@ -312,8 +383,34 @@ pub fn certify_option_b(
 ) -> Result<ReleaseReceipt, ReleaseDenial> {
     ReleaseChecker::new(tc, ms, None).certify_option_b(r)
 }
-macro_rules! certify_fns { ($( $f:ident ($($a:ident : $t:ty),+) );+ $(;)?) => { $( pub fn $f(tc: PinnedToolchain, ms: u64, $($a: $t),+) -> Result<ReleaseReceipt, ReleaseDenial> { ReleaseChecker::new(tc, ms, None).$f($($a),+) } )+ }; }
-certify_fns!(certify_option_b_export(r: OptionBExportCertifyRequest<'_>); certify_option_b_from_ssa(r: OptionBConsumerSsaCertifyRequest<'_>); certify_option_b_export_from_ssa(r: OptionBExportConsumerSsaCertifyRequest<'_>); certify_linked_option_b_from_ssa(r: OptionBConsumerSsaCertifyRequest<'_>, c: &str, g: &ValidatedLinkedGraph); certify_linked_option_b_export_from_ssa(r: OptionBExportConsumerSsaCertifyRequest<'_>, c: &str, g: &ValidatedLinkedGraph););
+macro_rules! certify_fns {
+    ($( $f:ident ($($a:ident : $t:ty),+) );+ $(;)?) => {
+        $(
+            pub fn $f(
+                tc: PinnedToolchain,
+                ms: u64,
+                $($a: $t),+
+            ) -> Result<ReleaseReceipt, ReleaseDenial> {
+                ReleaseChecker::new(tc, ms, None).$f($($a),+)
+            }
+        )+
+    };
+}
+certify_fns!(
+    certify_option_b_export(r: OptionBExportCertifyRequest<'_>);
+    certify_option_b_from_ssa(r: OptionBConsumerSsaCertifyRequest<'_>);
+    certify_option_b_export_from_ssa(r: OptionBExportConsumerSsaCertifyRequest<'_>);
+    certify_linked_option_b_from_ssa(
+        r: OptionBConsumerSsaCertifyRequest<'_>,
+        c: &str,
+        g: &ValidatedLinkedGraph
+    );
+    certify_linked_option_b_export_from_ssa(
+        r: OptionBExportConsumerSsaCertifyRequest<'_>,
+        c: &str,
+        g: &ValidatedLinkedGraph
+    );
+);
 enum ExportSrc<'a> {
     Sandbox(
         &'a OptionBSandboxPolicy,

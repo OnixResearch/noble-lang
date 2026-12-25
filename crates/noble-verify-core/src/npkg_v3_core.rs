@@ -40,8 +40,43 @@ pub const DEV_CI_LMS_PUBKEY_BLAKE3: [u8; 32] = [
 ];
 pub const DEV_CI_LMS_PUBKEY_BLAKE3_HEX: &str =
     "68b037bd70adb2f75b65676800f5b6b3623852fc8398415276368cce70f54ad8";
-macro_rules! v3_errors { ($($var:ident => $c:ident),* $(,)?) => { $(pub const $c: &str = stringify!($c);)* #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum NpkgV3ErrorKind { $($var,)* } impl NpkgV3ErrorKind { pub const fn code(self) -> &'static str { match self { $(Self::$var => $c,)* } } } }; }
-v3_errors!(LegacyUnreplayedRetired => E_NPKG_LEGACY_UNREPLAYED_RETIRED, MissingEmbeddedNld1 => E_NPKG_V3_MISSING_EMBEDDED_NLD1, UnverifiedForbidden => E_NPKG_V3_UNVERIFIED_FORBIDDEN, ProofTampered => E_NPKG_V3_PROOF_TAMPERED, ArtifactBindingMismatch => E_NPKG_V3_ARTIFACT_BINDING_MISMATCH, SpecIdMismatch => E_NPKG_V3_SPEC_ID_MISMATCH, ReplayFailed => E_NPKG_V3_REPLAY_FAILED, UnboundStatement => E_NPKG_V3_UNBOUND_STATEMENT, BindingRequired => E_NPKG_V3_BINDING_REQUIRED, CodeBindingMismatch => E_NPKG_V3_CODE_BINDING_MISMATCH, CodeNotReferenced => E_NPKG_V3_CODE_NOT_REFERENCED, MeaningClosureMismatch => E_NPKG_V3_MEANING_CLOSURE_MISMATCH, Unauthenticated => E_NPKG_V3_UNAUTHENTICATED, LmsSignatureInvalid => E_NPKG_V3_LMS_SIGNATURE_INVALID, DevKeyForbidden => E_RELEASE_DEV_KEY_FORBIDDEN, UnreplayedForbiddenByDefault => E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT, StructuralInvalid => E_NPKG_V3_STRUCTURAL_INVALID, ExecArchAbsent => E_NPKG_V3_EXEC_ARCH_ABSENT, IntegrityOnlyNotIsaRefinement => E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT);
+macro_rules! v3_errors {
+    ($($var:ident => $c:ident),* $(,)?) => {
+        $(pub const $c: &str = stringify!($c);)*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum NpkgV3ErrorKind {
+            $($var,)*
+        }
+        impl NpkgV3ErrorKind {
+            pub const fn code(self) -> &'static str {
+                match self {
+                    $(Self::$var => $c,)*
+                }
+            }
+        }
+    };
+}
+v3_errors!(
+    LegacyUnreplayedRetired => E_NPKG_LEGACY_UNREPLAYED_RETIRED,
+    MissingEmbeddedNld1 => E_NPKG_V3_MISSING_EMBEDDED_NLD1,
+    UnverifiedForbidden => E_NPKG_V3_UNVERIFIED_FORBIDDEN,
+    ProofTampered => E_NPKG_V3_PROOF_TAMPERED,
+    ArtifactBindingMismatch => E_NPKG_V3_ARTIFACT_BINDING_MISMATCH,
+    SpecIdMismatch => E_NPKG_V3_SPEC_ID_MISMATCH,
+    ReplayFailed => E_NPKG_V3_REPLAY_FAILED,
+    UnboundStatement => E_NPKG_V3_UNBOUND_STATEMENT,
+    BindingRequired => E_NPKG_V3_BINDING_REQUIRED,
+    CodeBindingMismatch => E_NPKG_V3_CODE_BINDING_MISMATCH,
+    CodeNotReferenced => E_NPKG_V3_CODE_NOT_REFERENCED,
+    MeaningClosureMismatch => E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
+    Unauthenticated => E_NPKG_V3_UNAUTHENTICATED,
+    LmsSignatureInvalid => E_NPKG_V3_LMS_SIGNATURE_INVALID,
+    DevKeyForbidden => E_RELEASE_DEV_KEY_FORBIDDEN,
+    UnreplayedForbiddenByDefault => E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
+    StructuralInvalid => E_NPKG_V3_STRUCTURAL_INVALID,
+    ExecArchAbsent => E_NPKG_V3_EXEC_ARCH_ABSENT,
+    IntegrityOnlyNotIsaRefinement => E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT,
+);
 define_kind_error!(NpkgV3Error, NpkgV3ErrorKind);
 #[inline]
 fn fail<T>(kind: NpkgV3ErrorKind, msg: impl Into<String>) -> Result<T, NpkgV3Error> {
@@ -277,7 +312,21 @@ pub struct NpkgV3ProofEntry<'a> {
     nld1_slice: &'a [u8],
     rx_bytes: &'a [u8],
 }
-impl_getters!(NpkgV3ProofEntry<'a> { copy rx_bytes: &'a [u8], copy symbol_index: usize, ref symbol_name: str, copy isa_profile: NpkgCoreIsaProfile, cref spec_id: [u8; 32], cref contract_id: [u8; 32], cref abi_id: [u8; 32], cref artifact_blake3: [u8; 32], cref nld1_blake3: [u8; 32], copy stack_bound_bytes: u32, copy verification_depth: u32, ref target_root: str, copy nld1_slice: &'a [u8] });
+impl_getters!(NpkgV3ProofEntry<'a> {
+    copy rx_bytes: &'a [u8],
+    copy symbol_index: usize,
+    ref symbol_name: str,
+    copy isa_profile: NpkgCoreIsaProfile,
+    cref spec_id: [u8; 32],
+    cref contract_id: [u8; 32],
+    cref abi_id: [u8; 32],
+    cref artifact_blake3: [u8; 32],
+    cref nld1_blake3: [u8; 32],
+    copy stack_bound_bytes: u32,
+    copy verification_depth: u32,
+    ref target_root: str,
+    copy nld1_slice: &'a [u8],
+});
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpkgV3StructuralView<'a> {
     layout: NpkgFatLayoutMode,
@@ -292,9 +341,41 @@ pub struct NpkgV3StructuralView<'a> {
     fat_slices: Vec<NpkgFatSliceRecord<'a>>,
     proof_entries: Vec<NpkgV3ProofEntry<'a>>,
 }
-impl_getters!(NpkgV3StructuralView<'a> { copy layout: NpkgFatLayoutMode, copy elf_kind: NpkgElfKind, copy verification_depth: u32, copy proof_table_off: u64, copy proof_table_len: u64, cref proof_table_blake3: [u8; 32], ref symbols: [NpkgFlatSymbolEntry], ref fat_slices: [NpkgFatSliceRecord<'a>], ref proof_entries: [NpkgV3ProofEntry<'a>] });
-delegate_getters!(NpkgV3StructuralView<'a> => h { copy version: u32, copy flags: u32, cref spec_id: [u8; 32], cref contract_id: [u8; 32], cref abi_id: [u8; 32], cref artifact_blake3: [u8; 32], cref header_blake3: [u8; 32], cref exec_text_blake3: [u8; 32], copy exec_text_off: u64, copy exec_text_len: u64, copy payload_off: u64, copy payload_len: u64, copy total_file_len: u64 });
-delegate_getters!(NpkgV3StructuralView<'a> => s { copy symtab_slice => symtab: &'a [u8], copy metadata_slice => metadata: &'a [u8], copy payload_slice => payload: &'a [u8], copy exec_text_slice => exec_text: &'a [u8], copy witness_slice => witness: &'a [u8], copy approval_slice => approval: &'a [u8], copy proof_table_slice => extra: &'a [u8] });
+impl_getters!(NpkgV3StructuralView<'a> {
+    copy layout: NpkgFatLayoutMode,
+    copy elf_kind: NpkgElfKind,
+    copy verification_depth: u32,
+    copy proof_table_off: u64,
+    copy proof_table_len: u64,
+    cref proof_table_blake3: [u8; 32],
+    ref symbols: [NpkgFlatSymbolEntry],
+    ref fat_slices: [NpkgFatSliceRecord<'a>],
+    ref proof_entries: [NpkgV3ProofEntry<'a>],
+});
+delegate_getters!(NpkgV3StructuralView<'a> => h {
+    copy version: u32,
+    copy flags: u32,
+    cref spec_id: [u8; 32],
+    cref contract_id: [u8; 32],
+    cref abi_id: [u8; 32],
+    cref artifact_blake3: [u8; 32],
+    cref header_blake3: [u8; 32],
+    cref exec_text_blake3: [u8; 32],
+    copy exec_text_off: u64,
+    copy exec_text_len: u64,
+    copy payload_off: u64,
+    copy payload_len: u64,
+    copy total_file_len: u64,
+});
+delegate_getters!(NpkgV3StructuralView<'a> => s {
+    copy symtab_slice => symtab: &'a [u8],
+    copy metadata_slice => metadata: &'a [u8],
+    copy payload_slice => payload: &'a [u8],
+    copy exec_text_slice => exec_text: &'a [u8],
+    copy witness_slice => witness: &'a [u8],
+    copy approval_slice => approval: &'a [u8],
+    copy proof_table_slice => extra: &'a [u8],
+});
 impl<'a> NpkgV3StructuralView<'a> {
     pub const fn is_fat_multi_isa(&self) -> bool {
         matches!(self.layout, NpkgFatLayoutMode::FatMultiIsa)
@@ -464,7 +545,15 @@ pub struct NpkgV3ReplayedSymbolReceipt {
     nld1_blake3: [u8; 32],
     kernel_report: BinaryDeltaKernelReport,
 }
-impl_getters!(NpkgV3ReplayedSymbolReceipt { ref symbol_name: str, copy isa_profile: NpkgCoreIsaProfile, ref target_root: str, cref spec_id: [u8; 32], cref artifact_blake3: [u8; 32], cref nld1_blake3: [u8; 32], cref kernel_report: BinaryDeltaKernelReport });
+impl_getters!(NpkgV3ReplayedSymbolReceipt {
+    ref symbol_name: str,
+    copy isa_profile: NpkgCoreIsaProfile,
+    ref target_root: str,
+    cref spec_id: [u8; 32],
+    cref artifact_blake3: [u8; 32],
+    cref nld1_blake3: [u8; 32],
+    cref kernel_report: BinaryDeltaKernelReport,
+});
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpkgV3SpecVerifiedView<'a> {
     structure: NpkgV3StructuralView<'a>,
@@ -473,7 +562,13 @@ pub struct NpkgV3SpecVerifiedView<'a> {
     statement_bound: bool,
     code_bound: bool,
 }
-impl_getters!(NpkgV3SpecVerifiedView<'a> { cref structure: NpkgV3StructuralView<'a>, cref auth_verdict: NpkgAuthVerdict, ref replayed_symbols: [NpkgV3ReplayedSymbolReceipt], copy statement_bound: bool, copy code_bound: bool });
+impl_getters!(NpkgV3SpecVerifiedView<'a> {
+    cref structure: NpkgV3StructuralView<'a>,
+    cref auth_verdict: NpkgAuthVerdict,
+    ref replayed_symbols: [NpkgV3ReplayedSymbolReceipt],
+    copy statement_bound: bool,
+    copy code_bound: bool,
+});
 impl<'a> NpkgV3SpecVerifiedView<'a> {
     pub const fn authenticated(&self) -> bool {
         !matches!(self.auth_verdict, NpkgAuthVerdict::Unauthenticated)
@@ -1284,7 +1379,10 @@ pub struct NpkgV3CodeBound<'a> {
     view: NpkgV3SpecVerifiedView<'a>,
     verus_genesis_witnesses: Vec<GenesisCodeBoundWitness>,
 }
-impl_getters!(NpkgV3CodeBound<'a> { cref view: NpkgV3SpecVerifiedView<'a>, ref verus_genesis_witnesses: [GenesisCodeBoundWitness] });
+impl_getters!(NpkgV3CodeBound<'a> {
+    cref view: NpkgV3SpecVerifiedView<'a>,
+    ref verus_genesis_witnesses: [GenesisCodeBoundWitness],
+});
 impl<'a> NpkgV3CodeBound<'a> {
     pub fn verus_genesis_witness_count(&self) -> usize {
         self.verus_genesis_witnesses.len()
@@ -1307,7 +1405,11 @@ pub struct NpkgV3Admitted<'a> {
     code_bound: NpkgV3CodeBound<'a>,
 }
 impl_getters!(NpkgV3Admitted<'a> { cref code_bound: NpkgV3CodeBound<'a> });
-delegate_getters!(NpkgV3Admitted<'a> => code_bound { const view: &NpkgV3SpecVerifiedView<'a>, fn verus_genesis_witness_count: usize, fn verus_genesis_witnesses: &[GenesisCodeBoundWitness] });
+delegate_getters!(NpkgV3Admitted<'a> => code_bound {
+    const view: &NpkgV3SpecVerifiedView<'a>,
+    fn verus_genesis_witness_count: usize,
+    fn verus_genesis_witnesses: &[GenesisCodeBoundWitness],
+});
 impl<'a> NpkgV3Admitted<'a> {
     pub fn mint_seal_permit(&self) -> Result<SealPermit, NpkgV3Error> {
         let (exec_len, exec_image_blake3) = native_exec_len_and_hash(self.view())?;
@@ -1333,7 +1435,10 @@ pub struct NpkgV3IntegrityAdmitted<'a> {
     code_bound: NpkgV3CodeBound<'a>,
 }
 impl_getters!(NpkgV3IntegrityAdmitted<'a> { cref code_bound: NpkgV3CodeBound<'a> });
-delegate_getters!(NpkgV3IntegrityAdmitted<'a> => code_bound { const view: &NpkgV3SpecVerifiedView<'a>, fn verus_genesis_witness_count: usize });
+delegate_getters!(NpkgV3IntegrityAdmitted<'a> => code_bound {
+    const view: &NpkgV3SpecVerifiedView<'a>,
+    fn verus_genesis_witness_count: usize,
+});
 impl<'a> NpkgV3IntegrityAdmitted<'a> {
     pub const fn semantics_class(&self) -> ProofSemanticsClass {
         ProofSemanticsClass::IntegrityByteBindingOnly

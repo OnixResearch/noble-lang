@@ -359,7 +359,13 @@ impl VerifiedBaseOleanStage {
     pub fn path(&self) -> &Path {
         self.staged_dir.path()
     }
-    getters!(copy closure: BaseOleanClosure; str cache_key: &str; copy source: BaseOleanStageSource; copy stage_mode: BaseOleanStageMode; ref olean_sha256: BTreeMap<String, String>;);
+    getters!(
+        copy closure: BaseOleanClosure;
+        str cache_key: &str;
+        copy source: BaseOleanStageSource;
+        copy stage_mode: BaseOleanStageMode;
+        ref olean_sha256: BTreeMap<String, String>;
+    );
     fn load_verified_from_dir_inner(
         cache_dir: &Path,
         tc: &PinnedToolchain,

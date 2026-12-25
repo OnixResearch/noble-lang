@@ -57,7 +57,13 @@ pub enum ResidualAssumption {
     WasmHostJit,
     WasmVerifiedInterpreter,
 }
-impl_str_enum!(ResidualAssumption, canonical_str { PhysicalCpuSilicon => "physical_cpu_silicon", MicroarchitecturalSideChannels => "microarchitectural_side_channels", PinnedExternalVerifierBinaries => "pinned_external_verifier_binaries", WasmHostJit => "host_wasm_jit_outside_lean_tcb", WasmVerifiedInterpreter => "wasm_verified_interpreter" });
+impl_str_enum!(ResidualAssumption, canonical_str {
+    PhysicalCpuSilicon => "physical_cpu_silicon",
+    MicroarchitecturalSideChannels => "microarchitectural_side_channels",
+    PinnedExternalVerifierBinaries => "pinned_external_verifier_binaries",
+    WasmHostJit => "host_wasm_jit_outside_lean_tcb",
+    WasmVerifiedInterpreter => "wasm_verified_interpreter",
+});
 impl ResidualAssumption {
     const BASELINE: [Self; 3] = [
         Self::PhysicalCpuSilicon,
@@ -86,7 +92,10 @@ pub enum WasmT2ExecutionMode {
     HostWasmJit,
     VerifiedWasmInterpCore,
 }
-impl_str_enum!(WasmT2ExecutionMode, as_str { HostWasmJit => "host_wasm_jit", VerifiedWasmInterpCore => "verified_wasm_interp_core" });
+impl_str_enum!(WasmT2ExecutionMode, as_str {
+    HostWasmJit => "host_wasm_jit",
+    VerifiedWasmInterpCore => "verified_wasm_interp_core",
+});
 impl WasmT2ExecutionMode {
     pub const fn host_wasm_jit_outside_lean_tcb(self) -> bool {
         matches!(self, Self::HostWasmJit)
@@ -137,8 +146,23 @@ pub struct ConsumerWasmT2Statement {
     module_summary: WasmModuleSummary,
     lean_statement_signature: String,
 }
-impl_getters!(ConsumerWasmT2Statement { ref export_name: str, copy import_policy: WasmImportAllowlistPolicy, copy execution_mode: WasmT2ExecutionMode, ref residual_assumptions: [ResidualAssumption], copy module_summary: WasmModuleSummary, ref lean_statement_signature: str });
-delegate_getters!(ConsumerWasmT2Statement => d { cref spec_id: [u8; 32], cref contract_id: [u8; 32], cref abi_id: [u8; 32], cref ssa_blake3: [u8; 32], cref wasm_raw_blake3: [u8; 32], cref artifact_blake3: [u8; 32], cref statement_blake3: [u8; 32] });
+impl_getters!(ConsumerWasmT2Statement {
+    ref export_name: str,
+    copy import_policy: WasmImportAllowlistPolicy,
+    copy execution_mode: WasmT2ExecutionMode,
+    ref residual_assumptions: [ResidualAssumption],
+    copy module_summary: WasmModuleSummary,
+    ref lean_statement_signature: str,
+});
+delegate_getters!(ConsumerWasmT2Statement => d {
+    cref spec_id: [u8; 32],
+    cref contract_id: [u8; 32],
+    cref abi_id: [u8; 32],
+    cref ssa_blake3: [u8; 32],
+    cref wasm_raw_blake3: [u8; 32],
+    cref artifact_blake3: [u8; 32],
+    cref statement_blake3: [u8; 32],
+});
 #[derive(Clone, Debug)]
 pub struct UntrustedWasmT2ReceiptInput<'a> {
     pub schema: &'a str,
@@ -170,7 +194,13 @@ pub struct VerifiedWasmT2LiveReplayToken {
     lms_pubkey_blake3: String,
     lms_signature_blake3: String,
 }
-impl_getters!(VerifiedWasmT2LiveReplayToken { cref statement_blake3: [u8; 32], cref artifact_blake3: [u8; 32], cref wasm_raw_blake3: [u8; 32], ref lms_pubkey_blake3: str, ref lms_signature_blake3: str });
+impl_getters!(VerifiedWasmT2LiveReplayToken {
+    cref statement_blake3: [u8; 32],
+    cref artifact_blake3: [u8; 32],
+    cref wasm_raw_blake3: [u8; 32],
+    ref lms_pubkey_blake3: str,
+    ref lms_signature_blake3: str,
+});
 impl VerifiedWasmT2LiveReplayToken {
     pub fn verify_lms_signature(
         stmt: &ConsumerWasmT2Statement,
@@ -199,8 +229,24 @@ pub struct AdmittedWasmT2Receipt {
     live_replayed: bool,
     nanoda_stack_size_bytes: u64,
 }
-impl_getters!(AdmittedWasmT2Receipt { cref receipt_blake3: [u8; 32], ref export_name: str, copy import_policy: WasmImportAllowlistPolicy, copy execution_mode: WasmT2ExecutionMode, ref residual_assumptions: [ResidualAssumption], copy live_replayed: bool, copy nanoda_stack_size_bytes: u64 });
-delegate_getters!(AdmittedWasmT2Receipt => d { cref spec_id: [u8; 32], cref contract_id: [u8; 32], cref abi_id: [u8; 32], cref ssa_blake3: [u8; 32], cref wasm_raw_blake3: [u8; 32], cref artifact_blake3: [u8; 32], cref statement_blake3: [u8; 32] });
+impl_getters!(AdmittedWasmT2Receipt {
+    cref receipt_blake3: [u8; 32],
+    ref export_name: str,
+    copy import_policy: WasmImportAllowlistPolicy,
+    copy execution_mode: WasmT2ExecutionMode,
+    ref residual_assumptions: [ResidualAssumption],
+    copy live_replayed: bool,
+    copy nanoda_stack_size_bytes: u64,
+});
+delegate_getters!(AdmittedWasmT2Receipt => d {
+    cref spec_id: [u8; 32],
+    cref contract_id: [u8; 32],
+    cref abi_id: [u8; 32],
+    cref ssa_blake3: [u8; 32],
+    cref wasm_raw_blake3: [u8; 32],
+    cref artifact_blake3: [u8; 32],
+    cref statement_blake3: [u8; 32],
+});
 impl AdmittedWasmT2Receipt {
     pub const fn schema(&self) -> &'static str {
         WASM_T2_RECEIPT_SCHEMA
@@ -429,7 +475,13 @@ pub fn build_consumer_wasm_t2_statement(
     for &r in &residuals {
         hash_len_cstr(&mut h, r.canonical_str());
     }
-    let lean_statement_signature = format!("theorem wasm_t2_{export_name}_certified : {WASM_T2_BOUNDARY_CONST}.tier = .T2_WASM_BYTECODE /\\ {WASM_T2_BOUNDARY_CONST}.hostWasmJitOutsideLeanTcb = {} /\\ {WASM_T2_VALIDATOR_FN} {WASM_T2_SEMANTICS_MODULE}.{} artifactBytes \"{export_name}\" coreExpr = true", execution_mode.host_wasm_jit_outside_lean_tcb(), policy_tag(import_policy));
+    let lean_statement_signature = format!(
+        "theorem wasm_t2_{export_name}_certified : {WASM_T2_BOUNDARY_CONST}.tier = .T2_WASM_BYTECODE \
+         /\\ {WASM_T2_BOUNDARY_CONST}.hostWasmJitOutsideLeanTcb = {} \
+         /\\ {WASM_T2_VALIDATOR_FN} {WASM_T2_SEMANTICS_MODULE}.{} artifactBytes \"{export_name}\" coreExpr = true",
+        execution_mode.host_wasm_jit_outside_lean_tcb(),
+        policy_tag(import_policy)
+    );
     Ok(ConsumerWasmT2Statement {
         d: WasmT2Digests {
             spec_id,

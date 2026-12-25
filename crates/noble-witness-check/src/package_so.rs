@@ -151,7 +151,24 @@ pub struct VerifiedPackageSoWitness {
     lms_pubkey_blake3: String,
 }
 impl VerifiedPackageSoWitness {
-    wc_getters!(copy status: &'static str; copy authenticated: bool; copy admitted: bool; copy verified: bool; copy live_replayed: bool; copy independent_kernel_verified: bool; copy verification_mode: &'static str; str so_blake3: &str; str artifact_blake3: &str; copy unverified_text_bytes: u64; copy verified_text_bytes: usize; copy exported_symbol_count: usize; copy authenticated_symbol_count: usize; copy replayed_symbol_count: usize; copy verified_symbol_count: usize; copy lms_leaf_index_q: u32;);
+    wc_getters!(
+        copy status: &'static str;
+        copy authenticated: bool;
+        copy admitted: bool;
+        copy verified: bool;
+        copy live_replayed: bool;
+        copy independent_kernel_verified: bool;
+        copy verification_mode: &'static str;
+        str so_blake3: &str;
+        str artifact_blake3: &str;
+        copy unverified_text_bytes: u64;
+        copy verified_text_bytes: usize;
+        copy exported_symbol_count: usize;
+        copy authenticated_symbol_count: usize;
+        copy replayed_symbol_count: usize;
+        copy verified_symbol_count: usize;
+        copy lms_leaf_index_q: u32;
+    );
 }
 pub(crate) struct AuditedSoExec {
     pub(crate) pf_x_len: usize,

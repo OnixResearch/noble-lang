@@ -1015,7 +1015,9 @@ fn open_seccomp_bpf_stdio(bpf: &Path) -> Result<Stdio, ReleaseDenial> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         if !bpf.exists() {
-            fs::write(bpf, noble_pcc_elf_core::tcb_parsers::seccomp_cbpf_core::build_sandbox_denylist_seccomp_cbpf_bytes()).map_err(|e| setup_err(format!("write bpf: {e}")))?;
+            let cbpf = noble_pcc_elf_core::tcb_parsers::seccomp_cbpf_core::
+                build_sandbox_denylist_seccomp_cbpf_bytes();
+            fs::write(bpf, cbpf).map_err(|e| setup_err(format!("write bpf: {e}")))?;
             set_mode_optb(bpf, 0o400)?;
         }
         Ok(Stdio::from(
@@ -1224,7 +1226,14 @@ pub fn elaborate_and_export_in_sandbox_sealed(
     };
     validate_sandbox_lean_path_order(c_base.is_some(), kinds)
         .map_err(|e| setup_err(format!("LEAN_PATH: {e:?}")))?;
-    let (base_bit, bpf_len) = (if c_base.is_some() { SANDBOX_MOUNT_BASE } else { 0u32 }, noble_pcc_elf_core::tcb_parsers::seccomp_cbpf_core::build_sandbox_denylist_seccomp_cbpf_bytes().len());
+    let base_bit = if c_base.is_some() {
+        SANDBOX_MOUNT_BASE
+    } else {
+        0u32
+    };
+    let bpf_len = noble_pcc_elf_core::tcb_parsers::seccomp_cbpf_core::
+        build_sandbox_denylist_seccomp_cbpf_bytes()
+    .len();
     let w1 = verify_sandbox_policy_witness(
         true,
         true,
@@ -1358,7 +1367,28 @@ pub fn elaborate_and_export_in_sandbox_sealed(
     set_mode_optb(&olean_path, BASE_STAGE_FILE_MODE)?;
     set_mode_optb(&work_dir, BASE_STAGE_DIR_MODE)?;
     let mut cmd2 = mk_bwrap();
-    cmd2.arg("--ro-bind").arg(&work_dir).arg("/work").arg("--size").arg(w2.out_tmpfs_bytes_cap().to_string()).args(["--tmpfs", "/out", "--"]).arg(prlimit_bin).args(prl((w2.max_export_bytes() as u64).saturating_add(1).max(64 << 20))).arg(shell_bin).args(["-eu", "-c", "exec </dev/null; exp_bin=\"$1\"; cat_bin=\"$2\"; mod=\"$3\"; shift 3; \"$exp_bin\" \"$mod\" -- \"$@\" > /out/export.ndjson; \"$cat_bin\" /out/export.ndjson", "optb-export"]).arg(&c_exp).arg(cat_bin).arg(mod_name).args(roots);
+    let fsize_cap = (w2.max_export_bytes() as u64)
+        .saturating_add(1)
+        .max(64 << 20);
+    let export_script = concat!(
+        "exec </dev/null; exp_bin=\"$1\"; cat_bin=\"$2\"; mod=\"$3\"; shift 3; ",
+        "\"$exp_bin\" \"$mod\" -- \"$@\" > /out/export.ndjson; ",
+        "\"$cat_bin\" /out/export.ndjson",
+    );
+    cmd2.arg("--ro-bind")
+        .arg(&work_dir)
+        .arg("/work")
+        .arg("--size")
+        .arg(w2.out_tmpfs_bytes_cap().to_string())
+        .args(["--tmpfs", "/out", "--"])
+        .arg(prlimit_bin)
+        .args(prl(fsize_cap))
+        .arg(shell_bin)
+        .args(["-eu", "-c", export_script, "optb-export"])
+        .arg(&c_exp)
+        .arg(cat_bin)
+        .arg(mod_name)
+        .args(roots);
     Ok(SealedSandboxExport {
         sealed: run_bwrap_stage(
             cmd2,
@@ -2440,7 +2470,17 @@ pub struct VerifiedOptionBExport {
 }
 impl VerifiedOptionBExport {
     sealed_export_delegates!(export_byte_len);
-    getters!(copy base_closure_blake3: [u8; 32]; copy target_theorem_ast_blake3: [u8; 32]; copy dag_decl_count: usize; copy dag_top_level_decl_count: usize; str format_version: &str; slice axioms: String; ref binding: OptionBTargetBinding; copy verification_depth: VerificationDepth; copy statement_authority: OptionBStatementAuthority;);
+    getters!(
+        copy base_closure_blake3: [u8; 32];
+        copy target_theorem_ast_blake3: [u8; 32];
+        copy dag_decl_count: usize;
+        copy dag_top_level_decl_count: usize;
+        str format_version: &str;
+        slice axioms: String;
+        ref binding: OptionBTargetBinding;
+        copy verification_depth: VerificationDepth;
+        copy statement_authority: OptionBStatementAuthority;
+    );
 }
 fn map_dag_err(err: OptionBNoStdError) -> ReleaseDenial {
     deny(
@@ -2771,7 +2811,24 @@ fn verify_dag_axioms_pins_and_namespaces(
     Ok(ctx)
 }
 fn ensure_has_artifact_byte_binding(b: &OptionBTargetBinding) -> Result<(), ReleaseDenial> {
-    validate_artifact_byte_binding(b.expected_defs.iter().any(|d| matches!(d.expected, OptionBExpectedDefValue::ByteListMatchingBlake3 { is_chunked_list: _, expected_blake3, expected_len: _ } if expected_blake3 == b.artifact_blake3))).map(|_| ()).map_err(|_| deny("E_OPTB_MISSING_ARTIFACT_BYTE_DEF", "missing ByteListMatchingBlake3 matching artifact_blake3"))
+    let has_matching_def = b.expected_defs.iter().any(|d| {
+        matches!(
+            d.expected,
+            OptionBExpectedDefValue::ByteListMatchingBlake3 {
+                is_chunked_list: _,
+                expected_blake3,
+                expected_len: _,
+            } if expected_blake3 == b.artifact_blake3
+        )
+    });
+    validate_artifact_byte_binding(has_matching_def)
+        .map(|_| ())
+        .map_err(|_| {
+            deny(
+                "E_OPTB_MISSING_ARTIFACT_BYTE_DEF",
+                "missing ByteListMatchingBlake3 matching artifact_blake3",
+            )
+        })
 }
 pub(super) enum Statement<'a> {
     External(&'a OptionBTargetBinding, &'a OptionBExprAst),
@@ -3143,7 +3200,18 @@ pub struct OptionBReplayVerdict {
     statement_authority: OptionBStatementAuthority,
 }
 impl OptionBReplayVerdict {
-    getters!(copy export_blake3: [u8; 32]; copy nanoda_declarations_checked: usize; copy nanoda_stack_size_bytes: u64; copy con_ron_declarations_checked: usize; copy leanchecker_paranoid_passed: bool; copy trust_model: &'static str; slice axioms: String; ref binding: OptionBTargetBinding; copy verification_depth: VerificationDepth; copy statement_authority: OptionBStatementAuthority;);
+    getters!(
+        copy export_blake3: [u8; 32];
+        copy nanoda_declarations_checked: usize;
+        copy nanoda_stack_size_bytes: u64;
+        copy con_ron_declarations_checked: usize;
+        copy leanchecker_paranoid_passed: bool;
+        copy trust_model: &'static str;
+        slice axioms: String;
+        ref binding: OptionBTargetBinding;
+        copy verification_depth: VerificationDepth;
+        copy statement_authority: OptionBStatementAuthority;
+    );
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConRonJobs(u8);

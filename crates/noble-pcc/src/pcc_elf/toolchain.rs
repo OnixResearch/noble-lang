@@ -563,34 +563,26 @@ pub fn resolve_and_verify_independent_kernel_tools_with_env(
                 sha,
             ))
         };
-    let [(leanexport_bin, leanexport_blake3, leanexport_sha256), (nanoda_bin, nanoda_blake3, nanoda_sha256), (con_ron_bin, con_ron_blake3, con_ron_sha256), (leanchecker_paranoid_bin, leanchecker_paranoid_blake3, leanchecker_paranoid_sha256)] =
-        [
-            (
-                "leanexport",
-                PINNED_LEANEXPORT_435_BLAKE3,
-                PINNED_LEANEXPORT_435_SHA256,
-            ),
-            (
-                "nanoda_bin",
-                PINNED_NANODA_435_BLAKE3,
-                PINNED_NANODA_435_SHA256,
-            ),
-            (
-                "con-ron",
-                PINNED_CON_RON_435_BLAKE3,
-                PINNED_CON_RON_435_SHA256,
-            ),
-            (
-                "leanchecker-paranoid",
-                PINNED_LEANCHECKER_PARANOID_435_BLAKE3,
-                PINNED_LEANCHECKER_PARANOID_435_SHA256,
-            ),
-        ]
-        .map(|(n, b, s)| vt(n, b, s))
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?
-        .try_into()
-        .map_err(|_| elf_err("E_PCC_INDEPENDENT_KERNEL_FAILED", "tool count"))?;
+    let (leanexport_bin, leanexport_blake3, leanexport_sha256) = vt(
+        "leanexport",
+        PINNED_LEANEXPORT_435_BLAKE3,
+        PINNED_LEANEXPORT_435_SHA256,
+    )?;
+    let (nanoda_bin, nanoda_blake3, nanoda_sha256) = vt(
+        "nanoda_bin",
+        PINNED_NANODA_435_BLAKE3,
+        PINNED_NANODA_435_SHA256,
+    )?;
+    let (con_ron_bin, con_ron_blake3, con_ron_sha256) = vt(
+        "con-ron",
+        PINNED_CON_RON_435_BLAKE3,
+        PINNED_CON_RON_435_SHA256,
+    )?;
+    let (leanchecker_paranoid_bin, leanchecker_paranoid_blake3, leanchecker_paranoid_sha256) = vt(
+        "leanchecker-paranoid",
+        PINNED_LEANCHECKER_PARANOID_435_BLAKE3,
+        PINNED_LEANCHECKER_PARANOID_435_SHA256,
+    )?;
     Ok(VerifiedIndependentKernelTools {
         leanexport_bin,
         leanexport_blake3,

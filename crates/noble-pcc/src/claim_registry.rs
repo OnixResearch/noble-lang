@@ -359,7 +359,12 @@ impl ClaimRegistry {
         use std::fmt::Write as _;
         let mut out = String::new();
         for kind in ClaimKind::all() {
-            let _ = writeln!(out, "=== {}\n\n|===\n| Claim ID | Entry Symbol | Observation Model | Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions", kind.tag());
+            let _ = writeln!(
+                out,
+                "=== {}\n\n|===\n| Claim ID | Entry Symbol | Observation Model | \
+                 Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions",
+                kind.tag()
+            );
             for (r, prov) in self.records.values().filter(|(r, _)| r.kind == kind) {
                 let _ = writeln!(
                     out,

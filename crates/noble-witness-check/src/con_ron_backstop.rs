@@ -124,10 +124,20 @@ pub fn reconstruct_ndjson_from_base_and_nld1(
             &mut out,
             match e {
                 DeltaNameEntry::Str { parent, str_idx } => {
-                    json!({"in": id, "str": {"pre": *nids.get(parent as usize).ok_or_else(|| rerr("name parent OOB".into()))?, "str": delta.strings().get(str_idx as usize).ok_or_else(|| rerr("str OOB".into()))?}})
+                    let pre = *nids
+                        .get(parent as usize)
+                        .ok_or_else(|| rerr("name parent OOB".into()))?;
+                    let s = delta
+                        .strings()
+                        .get(str_idx as usize)
+                        .ok_or_else(|| rerr("str OOB".into()))?;
+                    json!({ "in": id, "str": { "pre": pre, "str": s } })
                 }
                 DeltaNameEntry::Num { parent, val } => {
-                    json!({"in": id, "num": {"pre": *nids.get(parent as usize).ok_or_else(|| rerr("num parent OOB".into()))?, "i": val}})
+                    let pre = *nids
+                        .get(parent as usize)
+                        .ok_or_else(|| rerr("num parent OOB".into()))?;
+                    json!({ "in": id, "num": { "pre": pre, "i": val } })
                 }
             },
         )?;
@@ -154,10 +164,17 @@ pub fn reconstruct_ndjson_from_base_and_nld1(
         lids.push(id);
     }
     for ex in delta.exprs() {
-        let (id, bnd) = (
-            nie,
-            |k: &str, n: u32, b: u8, ty: u32, body: u32| json!({"ie": nie, k: {"name": nids[n as usize], "type": eids[ty as usize], "body": eids[body as usize], "binderInfo": bi(b)}}),
-        );
+        let (id, bnd) = (nie, |k: &str, n: u32, b: u8, ty: u32, body: u32| {
+            json!({
+                "ie": nie,
+                k: {
+                    "name": nids[n as usize],
+                    "type": eids[ty as usize],
+                    "body": eids[body as usize],
+                    "binderInfo": bi(b),
+                },
+            })
+        });
         let rec = match *ex {
             DeltaExpr::BVar(v) => json!({"ie": id, "bvar": v}),
             DeltaExpr::Sort(l) => json!({"ie": id, "sort": lids[l as usize]}),
@@ -188,7 +205,16 @@ pub fn reconstruct_ndjson_from_base_and_nld1(
                 body,
                 nondep,
             } => {
-                json!({"ie": id, "letE": {"name": nids[decl_name as usize], "type": eids[ty as usize], "value": eids[val as usize], "body": eids[body as usize], "nondep": nondep}})
+                json!({
+                    "ie": id,
+                    "letE": {
+                        "name": nids[decl_name as usize],
+                        "type": eids[ty as usize],
+                        "value": eids[val as usize],
+                        "body": eids[body as usize],
+                        "nondep": nondep,
+                    },
+                })
             }
             DeltaExpr::Proj {
                 type_name,
@@ -227,16 +253,61 @@ pub fn reconstruct_ndjson_from_base_and_nld1(
                 json!({"axiom": {"name": nm, "levelParams": lps, "type": ty}})
             }
             DeltaDeclDetail::Def { hints } => {
-                json!({"def": {"name": nm, "levelParams": lps, "type": ty, "value": val_of("def")?, "hints": match hints { ReducibilityHint::Opaque => json!("opaque"), ReducibilityHint::Abbrev => json!("abbrev"), ReducibilityHint::Regular(h) => json!({"regular": h}) }, "safety": "safe", "all": [nm]}})
+                let hints_json = match hints {
+                    ReducibilityHint::Opaque => json!("opaque"),
+                    ReducibilityHint::Abbrev => json!("abbrev"),
+                    ReducibilityHint::Regular(h) => json!({ "regular": h }),
+                };
+                json!({
+                    "def": {
+                        "name": nm,
+                        "levelParams": lps,
+                        "type": ty,
+                        "value": val_of("def")?,
+                        "hints": hints_json,
+                        "safety": "safe",
+                        "all": [nm],
+                    },
+                })
             }
             DeltaDeclDetail::Thm => {
-                json!({"thm": {"name": nm, "levelParams": lps, "type": ty, "value": val_of("thm")?, "all": [nm]}})
+                json!({
+                    "thm": {
+                        "name": nm,
+                        "levelParams": lps,
+                        "type": ty,
+                        "value": val_of("thm")?,
+                        "all": [nm],
+                    },
+                })
             }
             DeltaDeclDetail::Opaque => {
-                json!({"opaque": {"name": nm, "levelParams": lps, "type": ty, "value": val_of("opaque")?, "isUnsafe": false, "all": [nm]}})
+                json!({
+                    "opaque": {
+                        "name": nm,
+                        "levelParams": lps,
+                        "type": ty,
+                        "value": val_of("opaque")?,
+                        "isUnsafe": false,
+                        "all": [nm],
+                    },
+                })
             }
             DeltaDeclDetail::Quot { quot_kind } => {
-                json!({"quot": {"name": nm, "levelParams": lps, "type": ty, "kind": match quot_kind { QuotKind::Type => "type", QuotKind::Ctor => "ctor", QuotKind::Lift => "lift", QuotKind::Ind => "ind" }}})
+                let kind_str = match quot_kind {
+                    QuotKind::Type => "type",
+                    QuotKind::Ctor => "ctor",
+                    QuotKind::Lift => "lift",
+                    QuotKind::Ind => "ind",
+                };
+                json!({
+                    "quot": {
+                        "name": nm,
+                        "levelParams": lps,
+                        "type": ty,
+                        "kind": kind_str,
+                    },
+                })
             }
             DeltaDeclDetail::Ind {
                 num_params: _,
@@ -268,7 +339,19 @@ pub fn reconstruct_ndjson_from_base_and_nld1(
                             num_nested,
                         } if all.contains(&o.name) => {
                             emitted[j] = true;
-                            types.push(json!({"name": onm, "levelParams": olps, "type": oty, "numParams": num_params, "numIndices": num_indices, "all": mn(oa), "ctors": mn(oc), "numNested": num_nested, "isRec": is_rec, "isUnsafe": false, "isReflexive": is_reflexive}));
+                            types.push(json!({
+                                "name": onm,
+                                "levelParams": olps,
+                                "type": oty,
+                                "numParams": num_params,
+                                "numIndices": num_indices,
+                                "all": mn(oa),
+                                "ctors": mn(oc),
+                                "numNested": num_nested,
+                                "isRec": is_rec,
+                                "isUnsafe": false,
+                                "isReflexive": is_reflexive,
+                            }));
                         }
                         DeltaDeclDetail::Ctor {
                             induct,
@@ -277,7 +360,16 @@ pub fn reconstruct_ndjson_from_base_and_nld1(
                             num_fields,
                         } if all.contains(induct) => {
                             emitted[j] = true;
-                            ctors.push(json!({"name": onm, "levelParams": olps, "type": oty, "induct": nids[*induct as usize], "cidx": cidx, "numParams": num_params, "numFields": num_fields, "isUnsafe": false}));
+                            ctors.push(json!({
+                                "name": onm,
+                                "levelParams": olps,
+                                "type": oty,
+                                "induct": nids[*induct as usize],
+                                "cidx": cidx,
+                                "numParams": num_params,
+                                "numFields": num_fields,
+                                "isUnsafe": false,
+                            }));
                         }
                         DeltaDeclDetail::Rec {
                             all: ra,
@@ -289,7 +381,29 @@ pub fn reconstruct_ndjson_from_base_and_nld1(
                             k,
                         } if ra == all => {
                             emitted[j] = true;
-                            recs.push(json!({"name": onm, "levelParams": olps, "type": oty, "all": mn(ra), "numParams": num_params, "numIndices": num_indices, "numMotives": num_motives, "numMinors": num_minors, "rules": rules.iter().map(|r| json!({"ctor": nids[r.ctor as usize], "nfields": r.nfields, "rhs": eids[r.rhs as usize]})).collect::<Vec<_>>(), "k": k, "isUnsafe": false}));
+                            let rules_json: Vec<_> = rules
+                                .iter()
+                                .map(|r| {
+                                    json!({
+                                        "ctor": nids[r.ctor as usize],
+                                        "nfields": r.nfields,
+                                        "rhs": eids[r.rhs as usize],
+                                    })
+                                })
+                                .collect();
+                            recs.push(json!({
+                                "name": onm,
+                                "levelParams": olps,
+                                "type": oty,
+                                "all": mn(ra),
+                                "numParams": num_params,
+                                "numIndices": num_indices,
+                                "numMotives": num_motives,
+                                "numMinors": num_minors,
+                                "rules": rules_json,
+                                "k": k,
+                                "isUnsafe": false,
+                            }));
                         }
                         _ => {}
                     }

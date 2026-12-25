@@ -552,7 +552,12 @@ fn write_rw(
              rule_id,
          },
          o| {
-            let _ = write!(o, "{{\"offset\":{offset},\"original_len\":{original_len},\"rewritten_len\":{rewritten_len},\"rule_id\":{}}}", escape_json_string(rule_id));
+            let _ = write!(
+                o,
+                "{{\"offset\":{offset},\"original_len\":{original_len},\
+                 \"rewritten_len\":{rewritten_len},\"rule_id\":{}}}",
+                escape_json_string(rule_id)
+            );
         },
     );
     out.push('}');

@@ -25,7 +25,16 @@ fn tc_env() -> ToolchainSearchEnv {
     }
 }
 fn exit_err(status: &str, code: &str, msg: &str, ec: i32) -> ! {
-    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"status": status, "verified": false, "error_code": code, "error": msg})).unwrap_or_default());
+    let payload = serde_json::json!({
+        "status": status,
+        "verified": false,
+        "error_code": code,
+        "error": msg,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&payload).unwrap_or_default()
+    );
     std::process::exit(ec);
 }
 fn handle<T: serde::Serialize>(res: Result<T, WitnessCheckError>) {
@@ -48,7 +57,12 @@ fn handle<T: serde::Serialize>(res: Result<T, WitnessCheckError>) {
 }
 fn main() {
     let (args, usage): (Vec<String>, _) = (std::env::args().collect(), || {
-        eprintln!("noble-witness-check {} — Standalone Out-of-Tree Noble PCC Witness Checker\nSubcommands: verify-lms-manifest | verify-receipt | verify-package-so | verify-npkg | verify-option-b-export | self-disclosure", env!("CARGO_PKG_VERSION"))
+        eprintln!(
+            "noble-witness-check {} — Standalone Out-of-Tree Noble PCC Witness Checker\n\
+             Subcommands: verify-lms-manifest | verify-receipt | verify-package-so | \
+             verify-npkg | verify-option-b-export | self-disclosure",
+            env!("CARGO_PKG_VERSION")
+        )
     });
     let Some(sub) = args.get(1).map(String::as_str) else {
         usage();

@@ -386,7 +386,12 @@ impl ClaimBoundLedgerContext {
     ) -> Result<Self, ReleaseDenial> {
         Self::bind_inner(r, Some(m), ctx, false)
     }
-    getters!(ref identity: FourLayerIdentity; copy verification_tier: VerificationTier; ref proven: ProvenObligation; slice declared_axioms: String;);
+    getters!(
+        ref identity: FourLayerIdentity;
+        copy verification_tier: VerificationTier;
+        ref proven: ProvenObligation;
+        slice declared_axioms: String;
+    );
     fn bind_inner(
         r: &ReleaseReceipt,
         manifest: Option<&VerifiedSpecProfileManifest>,
@@ -761,7 +766,14 @@ pub struct OfflineBoundaryAuditReport {
     note: String,
 }
 impl OfflineBoundaryAuditReport {
-    getters!(str schema: &str; str status: &str; copy all_expected_pins_supplied: bool; str receipt_blake3: &str; str artifact_blake3: &str; str claim_id: &str;);
+    getters!(
+        str schema: &str;
+        str status: &str;
+        copy all_expected_pins_supplied: bool;
+        str receipt_blake3: &str;
+        str artifact_blake3: &str;
+        str claim_id: &str;
+    );
     pub const fn is_admitted(&self) -> bool {
         self.admitted
     }
@@ -802,5 +814,28 @@ pub fn audit_untrusted_receipt_offline(
             .into_iter()
             .collect(),
     );
-    Ok(OfflineBoundaryAuditReport { schema: OFFLINE_BOUNDARY_AUDIT_SCHEMA.into(), status: "format_validated_unreplayed".into(), admitted: false, live_replayed: v.is_live_replayed(), all_expected_pins_supplied: exp_art.is_some() && exp_cl.is_some(), pinned_fields: pf, subject_kind: v.subject_kind().into(), trust_model: v.trust_model().into(), artifact_blake3: v.artifact_blake3_hex(), claim_id: v.claim_id_hex(), receipt_blake3: v.receipt_blake3().into(), source_closure_blake3: v.source_closure_blake3().into(), base_closure_blake3: v.base_closure_blake3().into(), nanoda_stack_size_bytes: r.nanoda_stack_size_bytes, con_ron_declarations_checked: v.con_ron_declarations_checked(), permitted_axioms: compiled_in_permitted_axiom_entries(), declared_axioms, vermilion_core, note: "Offline UntrustedReceipt revalidation only (admitted=false, live_replayed=false); admitted noble-boundary-ledger/v1 ledgers require live triple-kernel ReleaseReceipt.".into() })
+    Ok(OfflineBoundaryAuditReport {
+        schema: OFFLINE_BOUNDARY_AUDIT_SCHEMA.into(),
+        status: "format_validated_unreplayed".into(),
+        admitted: false,
+        live_replayed: v.is_live_replayed(),
+        all_expected_pins_supplied: exp_art.is_some() && exp_cl.is_some(),
+        pinned_fields: pf,
+        subject_kind: v.subject_kind().into(),
+        trust_model: v.trust_model().into(),
+        artifact_blake3: v.artifact_blake3_hex(),
+        claim_id: v.claim_id_hex(),
+        receipt_blake3: v.receipt_blake3().into(),
+        source_closure_blake3: v.source_closure_blake3().into(),
+        base_closure_blake3: v.base_closure_blake3().into(),
+        nanoda_stack_size_bytes: r.nanoda_stack_size_bytes,
+        con_ron_declarations_checked: v.con_ron_declarations_checked(),
+        permitted_axioms: compiled_in_permitted_axiom_entries(),
+        declared_axioms,
+        vermilion_core,
+        note:
+            "Offline UntrustedReceipt revalidation only (admitted=false, live_replayed=false); \
+               admitted noble-boundary-ledger/v1 ledgers require live triple-kernel ReleaseReceipt."
+                .into(),
+    })
 }
