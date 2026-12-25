@@ -1,6 +1,16 @@
 #![forbid(unsafe_code)]
-use crate::{evidence::ExecutionModel, recipe::*, witness_envelope::mini_json::*};
-use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
+use crate::{
+    evidence::ExecutionModel,
+    recipe::*,
+    witness_envelope::{mini_json::*, w_arr},
+};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
+    vec::Vec,
+};
 use core::fmt::Write as _;
 use noble_pcc_elf_core::admission_core::{
     checked_bound_add_u64, checked_bound_eval_affine, checked_bound_mul_u64, AdmissionCoreError,
@@ -23,107 +33,87 @@ pub_err_codes!(
     E_BOUND_MAX_DEPTH,
     E_BOUND_JSON_INVALID
 );
-define_coded_error!(ResourceBoundError);
-#[inline]
-fn berr(code: &'static str, msg: impl Into<String>) -> ResourceBoundError {
-    ResourceBoundError::new(code, msg)
+const E_PH: &str = E_BOUND_PLACEHOLDER_FORBIDDEN;
+const E_OV: &str = E_BOUND_OVERFLOW;
+const E_UV: &str = E_BOUND_UNKNOWN_VAR;
+const E_ID: &str = E_BOUND_INVALID_DOMAIN;
+const E_OD: &str = E_BOUND_OUT_OF_DOMAIN;
+const E_JS: &str = E_BOUND_JSON_INVALID;
+define_coded_error!(ResourceBoundError, fn berr);
+use ResourceBoundError as RBE;
+macro_rules! bchk {
+    ($cond:expr, $c:expr, $m:expr) => {
+        ensure!($cond, berr($c, $m))
+    };
 }
-impl JsonErrMap for ResourceBoundError {
-    fn from_json(err: MiniJsonError) -> Self {
-        match err {
-            MiniJsonError::IntegerOverflow(m) => berr(E_BOUND_OVERFLOW, m),
-            MiniJsonError::DepthExceeded => berr(E_BOUND_MAX_DEPTH, "BoundExpr depth"),
-            MiniJsonError::DuplicateKey(k) => berr(E_BOUND_JSON_INVALID, format!("dup `{k}`")),
-            MiniJsonError::Syntax(m) => berr(E_BOUND_JSON_INVALID, m),
-        }
-    }
-    fn missing(k: &str, op: &str) -> Self {
-        berr(E_BOUND_JSON_INVALID, format!("missing `{k}` in `{op}`"))
-    }
-    fn unknown(k: &str, op: &str) -> Self {
-        berr(E_BOUND_JSON_INVALID, format!("unknown `{k}` in `{op}`"))
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ResourceUnit {
-    InclusiveNativeInstructions,
-    RegionFragments,
-    SourceSteps,
-    StackBytes,
-}
-impl_str_enum!(
-    ResourceUnit,
-    as_str,
-    parse_err parse_strict : ResourceBoundError,
-    E_BOUND_JSON_INVALID,
+impl_json_err_map!(RBE, dup: E_JS, depth: E_BOUND_MAX_DEPTH, ovf: E_OV, syn: E_JS, miss: E_JS, unk: E_JS);
+str_enum! {
+    pub enum ResourceUnit,
+    parse RBE,
+    E_JS,
     "resource unit" {
         InclusiveNativeInstructions => "inclusive_native_instructions",
         RegionFragments => "region_fragments",
         SourceSteps => "source_steps",
         StackBytes => "stack_bytes",
     }
-);
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum AccountingRule {
-    InclusiveNativeInsnCount,
-    RegionFragmentExecutions,
-    SourceStepFuel,
-    StaticPeakStackBytes,
 }
-impl_str_enum!(AccountingRule, as_str {
-    InclusiveNativeInsnCount => "inclusive_native_insn_count",
-    RegionFragmentExecutions => "region_fragment_executions",
-    SourceStepFuel => "source_step_fuel",
-    StaticPeakStackBytes => "static_peak_stack_bytes",
-});
-impl AccountingRule {
-    pub const fn expected_unit(self) -> ResourceUnit {
-        match self {
-            Self::InclusiveNativeInsnCount => ResourceUnit::InclusiveNativeInstructions,
-            Self::RegionFragmentExecutions => ResourceUnit::RegionFragments,
-            Self::SourceStepFuel => ResourceUnit::SourceSteps,
-            Self::StaticPeakStackBytes => ResourceUnit::StackBytes,
-        }
+str_enum! {
+    pub enum AccountingRule {
+        InclusiveNativeInsnCount => "inclusive_native_insn_count",
+        RegionFragmentExecutions => "region_fragment_executions",
+        SourceStepFuel => "source_step_fuel",
+        StaticPeakStackBytes => "static_peak_stack_bytes",
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct InputParamRange {
-    pub min: u64,
-    pub max: Option<u64>,
+impl AccountingRule {
+    pub const fn expected_unit(self) -> ResourceUnit {
+        const U: [ResourceUnit; 4] = [
+            ResourceUnit::InclusiveNativeInstructions,
+            ResourceUnit::RegionFragments,
+            ResourceUnit::SourceSteps,
+            ResourceUnit::StackBytes,
+        ];
+        U[self as usize]
+    }
+}
+pub_structs! {
+    #[derive(Copy, PartialOrd, Ord, Hash)]
+    pub struct InputParamRange {
+        min: u64,
+        max: Option<u64>,
+    }
+    pub struct InputDomain {
+        name: String,
+        params: BTreeMap<String, InputParamRange>,
+    }
 }
 impl InputParamRange {
-    pub fn validate(&self, p: &str) -> Result<(), ResourceBoundError> {
-        ensure!(
+    pub fn validate(&self, p: &str) -> Result<(), RBE> {
+        bchk!(
             is_ascii_alnum_us(p) && !(self.min == u64::MAX && self.max.is_none()),
-            berr(E_BOUND_INVALID_DOMAIN, format!("bad param `{p}`"))
+            E_ID,
+            format!("param `{p}`")
         );
-        if let Some(max) = self.max {
-            ensure!(
-                max != u64::MAX,
-                berr(E_BOUND_PLACEHOLDER_FORBIDDEN, "u64::MAX")
-            );
-            ensure!(self.min <= max, berr(E_BOUND_INVALID_DOMAIN, "min > max"));
+        if let Some(m) = self.max {
+            bchk!(m != u64::MAX, E_PH, "u64::MAX");
+            bchk!(self.min <= m, E_ID, "min > max");
         }
         Ok(())
     }
-    pub const fn contains(&self, val: u64) -> bool {
-        val >= self.min
+    pub const fn contains(&self, v: u64) -> bool {
+        v >= self.min
             && match self.max {
-                Some(max) => val <= max,
+                Some(m) => v <= m,
                 None => true,
             }
     }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InputDomain {
-    pub name: String,
-    pub params: BTreeMap<String, InputParamRange>,
 }
 impl InputDomain {
     pub fn new(
         name: impl Into<String>,
         params: BTreeMap<String, InputParamRange>,
-    ) -> Result<Self, ResourceBoundError> {
+    ) -> Result<Self, RBE> {
         let d = Self {
             name: name.into(),
             params,
@@ -131,20 +121,17 @@ impl InputDomain {
         d.validate()?;
         Ok(d)
     }
-    pub fn validate(&self) -> Result<(), ResourceBoundError> {
-        ensure!(
-            !self.name.is_empty(),
-            berr(E_BOUND_OUT_OF_DOMAIN, "empty domain")
-        );
+    pub fn validate(&self) -> Result<(), RBE> {
+        bchk!(!self.name.is_empty(), E_OD, "empty");
         self.params.iter().try_for_each(|(k, r)| r.validate(k))
     }
-    pub fn check_point(&self, env: &BTreeMap<String, u64>) -> Result<(), ResourceBoundError> {
+    pub fn check_point(&self, env: &BTreeMap<String, u64>) -> Result<(), RBE> {
         for (p, r) in &self.params {
             let v = env
                 .get(p)
                 .copied()
-                .ok_or_else(|| berr(E_BOUND_UNKNOWN_VAR, format!("missing `{p}`")))?;
-            ensure!(r.contains(v), berr(E_BOUND_OUT_OF_DOMAIN, "OOD"));
+                .ok_or_else(|| berr(E_UV, format!("missing `{p}`")))?;
+            bchk!(r.contains(v), E_OD, "OOD");
         }
         Ok(())
     }
@@ -170,131 +157,112 @@ pub enum BoundExpr {
     Mul(Box<BoundExpr>, Box<BoundExpr>),
     Max(Box<BoundExpr>, Box<BoundExpr>),
 }
-fn check_depth(d: usize) -> Result<(), ResourceBoundError> {
-    ensure!(
-        d <= MAX_BOUND_EXPR_DEPTH,
-        berr(E_BOUND_MAX_DEPTH, "depth exceeded")
-    );
+use BoundExpr as B;
+fn chk_d(d: usize) -> Result<(), RBE> {
+    bchk!(d <= MAX_BOUND_EXPR_DEPTH, E_BOUND_MAX_DEPTH, "depth");
     Ok(())
 }
-fn lookup_var(env: &BTreeMap<String, u64>, n: &str) -> Result<u64, ResourceBoundError> {
+fn lookup(env: &BTreeMap<String, u64>, n: &str) -> Result<u64, RBE> {
     env.get(n)
         .copied()
-        .ok_or_else(|| berr(E_BOUND_UNKNOWN_VAR, format!("unbound `{n}`")))
+        .ok_or_else(|| berr(E_UV, format!("unbound `{n}`")))
 }
-fn validate_var_ident(n: &str) -> Result<(), ResourceBoundError> {
-    ensure!(
-        is_ascii_alnum_us(n),
-        berr(E_BOUND_UNKNOWN_VAR, format!("bad var `{n}`"))
-    );
+fn chk_var(n: &str) -> Result<(), RBE> {
+    bchk!(is_ascii_alnum_us(n), E_UV, format!("var `{n}`"));
     Ok(())
 }
-fn no_u64_max(vals: &[u64]) -> Result<(), ResourceBoundError> {
-    ensure!(
-        vals.iter().all(|&v| v != u64::MAX),
-        berr(E_BOUND_PLACEHOLDER_FORBIDDEN, "u64::MAX")
-    );
+fn no_max(vals: &[u64]) -> Result<(), RBE> {
+    bchk!(vals.iter().all(|&v| v != u64::MAX), E_PH, "u64::MAX");
     Ok(())
 }
 impl BoundExpr {
-    pub fn validate_no_placeholder(&self) -> Result<(), ResourceBoundError> {
+    pub fn validate_no_placeholder(&self) -> Result<(), RBE> {
         self.visit(0, &|e| match e {
-            Self::Const(v) => no_u64_max(&[*v]),
-            Self::Var(n) => validate_var_ident(n),
-            Self::Linear { coeff, var, offset } => {
-                validate_var_ident(var)?;
-                no_u64_max(&[*coeff, *offset])
+            B::Const(v) => no_max(&[*v]),
+            B::Var(n) => chk_var(n),
+            B::Linear { coeff, var, offset } => {
+                chk_var(var)?;
+                no_max(&[*coeff, *offset])
             }
-            Self::Affine2 {
+            B::Affine2 {
                 coeff_a,
                 var_a,
                 coeff_b,
                 var_b,
                 offset,
             } => {
-                validate_var_ident(var_a)?;
-                validate_var_ident(var_b)?;
-                no_u64_max(&[*coeff_a, *coeff_b, *offset])
+                chk_var(var_a)?;
+                chk_var(var_b)?;
+                no_max(&[*coeff_a, *coeff_b, *offset])
             }
-            Self::Add(_, _) | Self::Mul(_, _) | Self::Max(_, _) | Self::Sum(_) => Ok(()),
+            B::Add(_, _) | B::Mul(_, _) | B::Max(_, _) | B::Sum(_) => Ok(()),
         })
     }
-    pub fn validate_vars_declared(&self, dom: &InputDomain) -> Result<(), ResourceBoundError> {
-        let chk = |n: &str| {
-            ensure!(
+    pub fn validate_vars_declared(&self, dom: &InputDomain) -> Result<(), RBE> {
+        let c = |n: &str| {
+            bchk!(
                 dom.params.contains_key(n),
-                berr(E_BOUND_UNDECLARED_VAR, format!("undeclared `{n}`"))
+                E_BOUND_UNDECLARED_VAR,
+                format!("undeclared `{n}`")
             );
             Ok(())
         };
         self.visit(0, &|e| match e {
-            Self::Var(v)
-            | Self::Linear {
+            B::Var(v)
+            | B::Linear {
                 coeff: _,
                 var: v,
                 offset: _,
-            } => chk(v),
-            Self::Affine2 {
+            } => c(v),
+            B::Affine2 {
                 coeff_a: _,
                 var_a,
                 coeff_b: _,
                 var_b,
                 offset: _,
             } => {
-                chk(var_a)?;
-                chk(var_b)
+                c(var_a)?;
+                c(var_b)
             }
             _ => Ok(()),
         })
     }
-    fn visit(
-        &self,
-        d: usize,
-        f: &impl Fn(&Self) -> Result<(), ResourceBoundError>,
-    ) -> Result<(), ResourceBoundError> {
-        check_depth(d)?;
+    fn visit(&self, d: usize, f: &impl Fn(&Self) -> Result<(), RBE>) -> Result<(), RBE> {
+        chk_d(d)?;
         f(self)?;
         match self {
-            Self::Add(l, r) | Self::Mul(l, r) | Self::Max(l, r) => {
+            B::Add(l, r) | B::Mul(l, r) | B::Max(l, r) => {
                 l.visit(d + 1, f)?;
                 r.visit(d + 1, f)
             }
-            Self::Sum(ts) => ts.iter().try_for_each(|t| t.visit(d + 1, f)),
+            B::Sum(ts) => ts.iter().try_for_each(|t| t.visit(d + 1, f)),
             _ => Ok(()),
         }
     }
-    pub fn eval_u64(&self, env: &BTreeMap<String, u64>) -> Result<u64, ResourceBoundError> {
-        self.eval_recursive(env, 0)
+    pub fn eval_u64(&self, env: &BTreeMap<String, u64>) -> Result<u64, RBE> {
+        self.eval_rec(env, 0)
     }
     pub fn to_canonical_json(&self) -> String {
-        let mut out = String::new();
-        self.write_json(&mut out);
-        out
+        let mut o = String::new();
+        self.write_json(&mut o);
+        o
     }
-    pub fn from_canonical_json(raw: &str) -> Result<Self, ResourceBoundError> {
-        parse_bound_expr_val(
-            &parse_strict_json(raw).map_err(ResourceBoundError::from_json)?,
-            0,
-        )
+    pub fn from_canonical_json(raw: &str) -> Result<Self, RBE> {
+        parse_expr(&parse_strict_json(raw).map_err(RBE::from_json)?, 0)
     }
-    fn eval_recursive(
-        &self,
-        env: &BTreeMap<String, u64>,
-        d: usize,
-    ) -> Result<u64, ResourceBoundError> {
-        check_depth(d)?;
-        let (add, mul) = (
-            |a, b| checked_bound_add_u64(a, b).map_err(|e| map_bound_core_err(e, "add")),
-            |a, b| checked_bound_mul_u64(a, b).map_err(|e| map_bound_core_err(e, "mul")),
-        );
+    fn eval_rec(&self, env: &BTreeMap<String, u64>, d: usize) -> Result<u64, RBE> {
+        chk_d(d)?;
+        let add = |a, b| checked_bound_add_u64(a, b).map_err(|e| map_core(e, "add"));
+        let mul = |a, b| checked_bound_mul_u64(a, b).map_err(|e| map_core(e, "mul"));
+        let rec = |e: &Self| e.eval_rec(env, d + 1);
         match self {
-            Self::Const(v) => Ok(*v),
-            Self::Var(n) => lookup_var(env, n),
-            Self::Linear { coeff, var, offset } => {
-                checked_bound_eval_affine(*coeff, lookup_var(env, var)?, *offset)
-                    .map_err(|e| map_bound_core_err(e, "affine"))
+            B::Const(v) => Ok(*v),
+            B::Var(n) => lookup(env, n),
+            B::Linear { coeff, var, offset } => {
+                checked_bound_eval_affine(*coeff, lookup(env, var)?, *offset)
+                    .map_err(|e| map_core(e, "affine"))
             }
-            Self::Affine2 {
+            B::Affine2 {
                 coeff_a,
                 var_a,
                 coeff_b,
@@ -302,40 +270,41 @@ impl BoundExpr {
                 offset,
             } => add(
                 add(
-                    mul(*coeff_a, lookup_var(env, var_a)?)?,
-                    mul(*coeff_b, lookup_var(env, var_b)?)?,
+                    mul(*coeff_a, lookup(env, var_a)?)?,
+                    mul(*coeff_b, lookup(env, var_b)?)?,
                 )?,
                 *offset,
             ),
-            Self::Add(l, r) => add(l.eval_recursive(env, d + 1)?, r.eval_recursive(env, d + 1)?),
-            Self::Mul(l, r) => mul(l.eval_recursive(env, d + 1)?, r.eval_recursive(env, d + 1)?),
-            Self::Sum(ts) => ts
-                .iter()
-                .try_fold(0u64, |acc, t| add(acc, t.eval_recursive(env, d + 1)?)),
-            Self::Max(l, r) => Ok(l
-                .eval_recursive(env, d + 1)?
-                .max(r.eval_recursive(env, d + 1)?)),
+            B::Add(l, r) => add(rec(l)?, rec(r)?),
+            B::Mul(l, r) => mul(rec(l)?, rec(r)?),
+            B::Sum(ts) => ts.iter().try_fold(0u64, |a, t| add(a, rec(t)?)),
+            B::Max(l, r) => Ok(rec(l)?.max(rec(r)?)),
         }
     }
-    fn write_json(&self, out: &mut String) {
+    fn write_json(&self, o: &mut String) {
+        let esc = escape_json_string;
         let mut bin = |op: &str, l: &Self, r: &Self| {
-            let _ = write!(out, "{{\"op\":\"{op}\",\"lhs\":");
-            l.write_json(out);
-            out.push_str(",\"rhs\":");
-            r.write_json(out);
-            out.push('}');
+            let _ = write!(o, "{{\"op\":\"{op}\",\"lhs\":");
+            l.write_json(o);
+            o.push_str(",\"rhs\":");
+            r.write_json(o);
+            o.push('}');
         };
         match self {
-            Self::Const(v) => {
-                let _ = write!(out, "{{\"op\":\"const\",\"value\":\"{v}\"}}");
+            B::Const(v) => {
+                let _ = write!(o, "{{\"op\":\"const\",\"value\":\"{v}\"}}");
             }
-            Self::Var(n) => {
-                let _ = write!(out, "{{\"op\":\"var\",\"var\":{}}}", escape_json_string(n));
+            B::Var(n) => {
+                let _ = write!(o, "{{\"op\":\"var\",\"var\":{}}}", esc(n));
             }
-            Self::Linear { coeff, var, offset } => {
-                let _ = write!(out, "{{\"op\":\"linear\",\"coeff\":\"{coeff}\",\"var\":{},\"offset\":\"{offset}\"}}", escape_json_string(var));
+            B::Linear { coeff, var, offset } => {
+                let _ = write!(
+                    o,
+                    "{{\"op\":\"linear\",\"coeff\":\"{coeff}\",\"var\":{},\"offset\":\"{offset}\"}}",
+                    esc(var)
+                );
             }
-            Self::Affine2 {
+            B::Affine2 {
                 coeff_a,
                 var_a,
                 coeff_b,
@@ -343,122 +312,101 @@ impl BoundExpr {
                 offset,
             } => {
                 let _ = write!(
-                    out,
+                    o,
                     "{{\"op\":\"affine2\",\"coeff_a\":\"{coeff_a}\",\"var_a\":{},\
                      \"coeff_b\":\"{coeff_b}\",\"var_b\":{},\"offset\":\"{offset}\"}}",
-                    escape_json_string(var_a),
-                    escape_json_string(var_b)
+                    esc(var_a),
+                    esc(var_b)
                 );
             }
-            Self::Add(l, r) => bin("add", l, r),
-            Self::Mul(l, r) => bin("mul", l, r),
-            Self::Max(l, r) => bin("max", l, r),
-            Self::Sum(ts) => {
-                out.push_str("{\"op\":\"sum\",\"terms\":[");
-                for (i, t) in ts.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    t.write_json(out);
-                }
-                out.push_str("]}");
+            B::Add(l, r) => bin("add", l, r),
+            B::Mul(l, r) => bin("mul", l, r),
+            B::Max(l, r) => bin("max", l, r),
+            B::Sum(ts) => {
+                o.push_str("{\"op\":\"sum\",\"terms\":");
+                w_arr(ts, o, Self::write_json);
+                o.push('}');
             }
         }
     }
 }
-fn map_bound_core_err(err: AdmissionCoreError, msg: &str) -> ResourceBoundError {
+fn map_core(err: AdmissionCoreError, msg: &str) -> RBE {
     berr(
         if matches!(
             err,
             AdmissionCoreError::PlaceholderSentinel | AdmissionCoreError::BoundPlaceholderForbidden
         ) {
-            E_BOUND_PLACEHOLDER_FORBIDDEN
+            E_PH
         } else {
-            E_BOUND_OVERFLOW
+            E_OV
         },
         msg,
     )
 }
-fn req_var(o: StrictObj<'_>, key: &str) -> Result<String, ResourceBoundError> {
+fn req_var(o: StrictObj<'_>, key: &str) -> Result<String, RBE> {
     let v = o.string(key)?;
-    validate_var_ident(&v)?;
+    chk_var(&v)?;
     Ok(v)
 }
-fn parse_bound_expr_val(val: &JsonValue, d: usize) -> Result<BoundExpr, ResourceBoundError> {
-    check_depth(d)?;
-    let raw = val.as_object().map_err(ResourceBoundError::from_json)?;
-    let op = StrictObj(raw, "root").str_ref::<ResourceBoundError>("op")?;
+fn parse_expr(val: &JsonValue, d: usize) -> Result<B, RBE> {
+    chk_d(d)?;
+    let raw = val.as_object().map_err(RBE::from_json)?;
+    let op = StrictObj(raw, "root").str_ref::<RBE>("op")?;
     let o = StrictObj(raw, op);
-    match op {
-        "const" => {
-            o.check_keys::<ResourceBoundError>(&["op", "value"])?;
-            Ok(BoundExpr::Const(o.u64("value")?))
-        }
-        "var" => {
-            o.check_keys::<ResourceBoundError>(&["op", "var"])?;
-            Ok(BoundExpr::Var(req_var(o, "var")?))
-        }
-        "linear" => {
-            o.check_keys::<ResourceBoundError>(&["op", "coeff", "var", "offset"])?;
-            Ok(BoundExpr::Linear {
-                coeff: o.u64("coeff")?,
-                var: req_var(o, "var")?,
-                offset: o.u64("offset")?,
-            })
-        }
-        "affine2" => {
-            o.check_keys::<ResourceBoundError>(&[
-                "op", "coeff_a", "var_a", "coeff_b", "var_b", "offset",
-            ])?;
-            Ok(BoundExpr::Affine2 {
-                coeff_a: o.u64("coeff_a")?,
-                var_a: req_var(o, "var_a")?,
-                coeff_b: o.u64("coeff_b")?,
-                var_b: req_var(o, "var_b")?,
-                offset: o.u64("offset")?,
-            })
-        }
+    let allowed: &[&str] = match op {
+        "const" => &["op", "value"],
+        "var" => &["op", "var"],
+        "linear" => &["op", "coeff", "var", "offset"],
+        "affine2" => &["op", "coeff_a", "var_a", "coeff_b", "var_b", "offset"],
+        "add" | "mul" | "max" => &["op", "lhs", "rhs"],
+        "sum" => &["op", "terms"],
+        x => return Err(berr(E_JS, format!("op `{x}`"))),
+    };
+    o.check_keys::<RBE>(allowed)?;
+    Ok(match op {
+        "const" => B::Const(o.u64("value")?),
+        "var" => B::Var(req_var(o, "var")?),
+        "linear" => B::Linear {
+            coeff: o.u64("coeff")?,
+            var: req_var(o, "var")?,
+            offset: o.u64("offset")?,
+        },
+        "affine2" => B::Affine2 {
+            coeff_a: o.u64("coeff_a")?,
+            var_a: req_var(o, "var_a")?,
+            coeff_b: o.u64("coeff_b")?,
+            var_b: req_var(o, "var_b")?,
+            offset: o.u64("offset")?,
+        },
         "add" | "mul" | "max" => {
-            o.check_keys::<ResourceBoundError>(&["op", "lhs", "rhs"])?;
             let (l, r) = (
-                Box::new(parse_bound_expr_val(o.req("lhs")?, d + 1)?),
-                Box::new(parse_bound_expr_val(o.req("rhs")?, d + 1)?),
+                Box::new(parse_expr(o.req("lhs")?, d + 1)?),
+                Box::new(parse_expr(o.req("rhs")?, d + 1)?),
             );
-            Ok(match op {
-                "add" => BoundExpr::Add(l, r),
-                "mul" => BoundExpr::Mul(l, r),
-                _ => BoundExpr::Max(l, r),
-            })
+            match op {
+                "add" => B::Add(l, r),
+                "mul" => B::Mul(l, r),
+                _ => B::Max(l, r),
+            }
         }
-        "sum" => {
-            o.check_keys::<ResourceBoundError>(&["op", "terms"])?;
-            Ok(BoundExpr::Sum(
-                o.arr("terms")?
-                    .iter()
-                    .map(|i| parse_bound_expr_val(i, d + 1))
-                    .collect::<Result<Vec<_>, _>>()?,
-            ))
-        }
-        other => Err(berr(E_BOUND_JSON_INVALID, format!("unknown op `{other}`"))),
+        _ => B::Sum(
+            o.arr("terms")?
+                .iter()
+                .map(|i| parse_expr(i, d + 1))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+    })
+}
+sealed_record! {
+    pub struct ProvenBound {
+        copy unit: ResourceUnit,
+        ref input_domain: InputDomain,
+        ref expr: BoundExpr,
+        ref execution_model: ExecutionModel,
+        copy accounting_rule: AccountingRule,
+        ref theorem_ref: String => str,
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProvenBound {
-    unit: ResourceUnit,
-    input_domain: InputDomain,
-    expr: BoundExpr,
-    execution_model: ExecutionModel,
-    accounting_rule: AccountingRule,
-    theorem_ref: String,
-}
-impl_getters!(ProvenBound {
-    copy unit: ResourceUnit,
-    ref input_domain: InputDomain,
-    ref expr: BoundExpr,
-    ref execution_model: ExecutionModel,
-    copy accounting_rule: AccountingRule,
-    ref theorem_ref: str,
-});
 impl ProvenBound {
     pub fn new(
         unit: ResourceUnit,
@@ -467,15 +415,17 @@ impl ProvenBound {
         execution_model: ExecutionModel,
         accounting_rule: AccountingRule,
         theorem_ref: impl Into<String>,
-    ) -> Result<Self, ResourceBoundError> {
+    ) -> Result<Self, RBE> {
         let theorem_ref = theorem_ref.into();
-        ensure!(
+        bchk!(
             !theorem_ref.is_empty(),
-            berr(E_BOUND_MISSING_THEOREM_REF, "theorem_ref empty")
+            E_BOUND_MISSING_THEOREM_REF,
+            "empty"
         );
-        ensure!(
+        bchk!(
             accounting_rule.expected_unit() == unit,
-            berr(E_BOUND_ACCOUNTING_UNIT_MISMATCH, "rule/unit mismatch")
+            E_BOUND_ACCOUNTING_UNIT_MISMATCH,
+            "unit"
         );
         input_domain.validate()?;
         expr.validate_no_placeholder()?;
@@ -489,7 +439,7 @@ impl ProvenBound {
             theorem_ref,
         })
     }
-    pub fn eval_u64(&self, env: &BTreeMap<String, u64>) -> Result<u64, ResourceBoundError> {
+    pub fn eval_u64(&self, env: &BTreeMap<String, u64>) -> Result<u64, RBE> {
         self.input_domain.check_point(env)?;
         self.expr.eval_u64(env)
     }
@@ -502,20 +452,18 @@ impl ProvenBound {
             accounting_rule,
             theorem_ref,
         } = self;
-        let mut h = hash_domain(PROVEN_BOUND_DIGEST_DOMAIN);
-        hash_len_str(&mut h, unit.as_str());
-        hash_len_str(&mut h, accounting_rule.as_str());
-        h.update(&execution_model.digest_blake3());
-        hash_len_str(&mut h, name);
-        hash_u64(&mut h, params.len() as u64);
+        let mut h = H::dom(PROVEN_BOUND_DIGEST_DOMAIN);
+        h.ls(unit.as_str())
+            .ls(accounting_rule.as_str())
+            .u(&execution_model.digest_blake3())
+            .ls(name)
+            .u64(params.len() as u64);
         for (k, InputParamRange { min, max }) in params {
-            hash_len_str(&mut h, k);
-            hash_u64(&mut h, *min);
-            hash_opt(&mut h, max.as_ref(), |h, &m| hash_u64(h, m));
+            h.ls(k).u64(*min).opt(max.as_ref(), |h, &m| {
+                h.u64(m);
+            });
         }
-        hash_len_str(&mut h, &expr.to_canonical_json());
-        hash_len_str(&mut h, theorem_ref);
-        *h.finalize().as_bytes()
+        h.ls(&expr.to_canonical_json()).ls(theorem_ref).fin()
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -551,24 +499,20 @@ pub enum BoundOrder {
 pub fn compare_bounds(
     lhs: &ProvenBound,
     rhs: &ProvenBound,
-    domain_points: &[BTreeMap<String, u64>],
-) -> Result<BoundOrder, ResourceBoundError> {
-    ensure!(
-        lhs.unit() == rhs.unit(),
-        berr(E_BOUND_UNIT_MISMATCH, "unit mismatch")
-    );
-    ensure!(
+    pts: &[BTreeMap<String, u64>],
+) -> Result<BoundOrder, RBE> {
+    bchk!(lhs.unit() == rhs.unit(), E_BOUND_UNIT_MISMATCH, "unit");
+    bchk!(
         lhs.accounting_rule() == rhs.accounting_rule(),
-        berr(E_BOUND_ACCOUNTING_MISMATCH, "rule mismatch")
+        E_BOUND_ACCOUNTING_MISMATCH,
+        "rule"
     );
-    ensure!(
+    bchk!(
         lhs.input_domain() == rhs.input_domain(),
-        berr(E_BOUND_DOMAIN_MISMATCH, "domain mismatch")
+        E_BOUND_DOMAIN_MISMATCH,
+        "domain"
     );
-    ensure!(
-        !domain_points.is_empty(),
-        berr(E_BOUND_EMPTY_DOMAIN, "need >= 1 point")
-    );
+    bchk!(!pts.is_empty(), E_BOUND_EMPTY_DOMAIN, "empty");
     let (mut fl, mut fr) = (None, None);
     let mut rec = |pt: &BTreeMap<String, u64>, lv: u64, rv: u64| {
         if lv < rv && fl.is_none() {
@@ -578,21 +522,19 @@ pub fn compare_bounds(
         }
         fl.is_some() && fr.is_some()
     };
-    for pt in domain_points {
+    for pt in pts {
         let _ = rec(pt, lhs.eval_u64(pt)?, rhs.eval_u64(pt)?);
     }
-    let (dom, all_b) = (
-        lhs.input_domain(),
-        lhs.input_domain().params.values().all(|r| r.max.is_some()),
-    );
-    for pt in &synthesize_boundary_and_crossing_points(dom, lhs.expr(), rhs.expr()) {
+    let dom = lhs.input_domain();
+    let all_b = dom.params.values().all(|r| r.max.is_some());
+    for pt in &synth_points(dom, lhs.expr(), rhs.expr()) {
         match (lhs.eval_u64(pt), rhs.eval_u64(pt)) {
             (Ok(lv), Ok(rv)) => {
                 if rec(pt, lv, rv) {
                     break;
                 }
             }
-            (Err(e), _) | (_, Err(e)) if !all_b && e.code == E_BOUND_OVERFLOW => continue,
+            (Err(e), _) | (_, Err(e)) if !all_b && e.code == E_OV => continue,
             (Err(e), _) | (_, Err(e)) => return Err(e),
         }
     }
@@ -600,9 +542,9 @@ pub fn compare_bounds(
         (None, None) => BoundOrder::EqualOnDomain,
         (Some(_), None) => BoundOrder::LhsStrictlyTighter,
         (None, Some(_)) => BoundOrder::RhsStrictlyTighter,
-        (Some((pt1, l1, r1)), Some((pt2, l2, r2))) => BoundOrder::IncomparableCrossing {
-            lhs_smaller_at: pt1,
-            rhs_smaller_at: pt2,
+        (Some((p1, l1, r1)), Some((p2, l2, r2))) => BoundOrder::IncomparableCrossing {
+            lhs_smaller_at: p1,
+            rhs_smaller_at: p2,
             lhs_at_first: l1,
             rhs_at_first: r1,
             lhs_at_second: l2,
@@ -623,51 +565,42 @@ fn poly_add(p: &mut PolyU128, m: Monomial, c: u128, mt: usize) -> Option<()> {
     *e = e.checked_add(c)?;
     Some(())
 }
-fn poly_var(p: &mut PolyU128, v: &str, c: u128, mt: usize) -> Option<()> {
-    poly_add(p, Monomial::from([(String::from(v), 1)]), c, mt)
+fn poly_aff(p: &mut PolyU128, off: u64, ts: &[(&str, u64)], mt: usize) -> Option<()> {
+    poly_add(p, Monomial::new(), u128::from(off), mt)?;
+    ts.iter().try_for_each(|&(v, c)| {
+        poly_add(p, Monomial::from([(String::from(v), 1)]), u128::from(c), mt)
+    })
 }
 fn poly_merge(dst: &mut PolyU128, src: PolyU128, mt: usize) -> Option<()> {
     src.into_iter()
         .try_for_each(|(m, c)| poly_add(dst, m, c, mt))
 }
-pub(crate) fn try_to_poly_u128(
-    expr: &BoundExpr,
-    d: usize,
-    md: usize,
-    mt: usize,
-) -> Option<PolyU128> {
+pub(crate) fn try_to_poly_u128(expr: &B, d: usize, md: usize, mt: usize) -> Option<PolyU128> {
     if d > md {
         return None;
     }
-    let mut out = PolyU128::new();
+    let mut o = PolyU128::new();
     match expr {
-        BoundExpr::Const(c) => poly_add(&mut out, Monomial::new(), u128::from(*c), mt)?,
-        BoundExpr::Var(v) => poly_var(&mut out, v, 1, mt)?,
-        BoundExpr::Linear { coeff, var, offset } => {
-            poly_add(&mut out, Monomial::new(), u128::from(*offset), mt)?;
-            poly_var(&mut out, var, u128::from(*coeff), mt)?;
-        }
-        BoundExpr::Affine2 {
+        B::Const(c) => poly_aff(&mut o, *c, &[], mt)?,
+        B::Var(v) => poly_aff(&mut o, 0, &[(v, 1)], mt)?,
+        B::Linear { coeff, var, offset } => poly_aff(&mut o, *offset, &[(var, *coeff)], mt)?,
+        B::Affine2 {
             coeff_a,
             var_a,
             coeff_b,
             var_b,
             offset,
         } => {
-            poly_add(&mut out, Monomial::new(), u128::from(*offset), mt)?;
-            poly_var(&mut out, var_a, u128::from(*coeff_a), mt)?;
-            poly_var(&mut out, var_b, u128::from(*coeff_b), mt)?;
+            poly_aff(&mut o, *offset, &[(var_a, *coeff_a), (var_b, *coeff_b)], mt)?;
         }
-        BoundExpr::Add(a, b) => {
-            out = try_to_poly_u128(a, d + 1, md, mt)?;
-            poly_merge(&mut out, try_to_poly_u128(b, d + 1, md, mt)?, mt)?;
+        B::Add(a, b) => {
+            o = try_to_poly_u128(a, d + 1, md, mt)?;
+            poly_merge(&mut o, try_to_poly_u128(b, d + 1, md, mt)?, mt)?;
         }
-        BoundExpr::Sum(xs) => {
-            for x in xs {
-                poly_merge(&mut out, try_to_poly_u128(x, d + 1, md, mt)?, mt)?;
-            }
-        }
-        BoundExpr::Mul(a, b) => {
+        B::Sum(xs) => xs
+            .iter()
+            .try_for_each(|x| poly_merge(&mut o, try_to_poly_u128(x, d + 1, md, mt)?, mt))?,
+        B::Mul(a, b) => {
             let (pa, pb) = (
                 try_to_poly_u128(a, d + 1, md, mt)?,
                 try_to_poly_u128(b, d + 1, md, mt)?,
@@ -680,16 +613,16 @@ pub(crate) fn try_to_poly_u128(
                         let e = m.entry(v.clone()).or_insert(0);
                         *e = e.checked_add(deg)?;
                     }
-                    poly_add(&mut out, m, prod, mt)?;
+                    poly_add(&mut o, m, prod, mt)?;
                 }
             }
         }
-        BoundExpr::Max(_, _) => return None,
+        B::Max(_, _) => return None,
     }
-    Some(out)
+    Some(o)
 }
 pub(crate) fn try_extract_affine_u128(poly: &PolyU128) -> Option<(u128, BTreeMap<String, u128>)> {
-    let (mut c0, mut coeffs) = (0u128, BTreeMap::new());
+    let (mut c0, mut cs) = (0u128, BTreeMap::new());
     for (m, &c) in poly {
         if m.is_empty() {
             c0 = c0.checked_add(c)?;
@@ -698,15 +631,15 @@ pub(crate) fn try_extract_affine_u128(poly: &PolyU128) -> Option<(u128, BTreeMap
             if deg != 1 {
                 return None;
             }
-            let e = coeffs.entry(v.clone()).or_insert(0u128);
+            let e = cs.entry(v.clone()).or_insert(0u128);
             *e = e.checked_add(c)?;
         } else {
             return None;
         }
     }
-    Some((c0, coeffs))
+    Some((c0, cs))
 }
-fn try_extract_affine_i128(expr: &BoundExpr) -> Option<(BTreeMap<String, i128>, i128)> {
+fn extract_aff_i128(expr: &B) -> Option<(BTreeMap<String, i128>, i128)> {
     let (c0, umap) =
         try_extract_affine_u128(&try_to_poly_u128(expr, 0, MAX_BOUND_EXPR_DEPTH, 128)?)?;
     Some((
@@ -716,43 +649,32 @@ fn try_extract_affine_i128(expr: &BoundExpr) -> Option<(BTreeMap<String, i128>, 
         i128::try_from(c0).ok()?,
     ))
 }
-fn param_probe_values(r: InputParamRange) -> Vec<u64> {
-    let mut vals = Vec::new();
-    let mut push = |v: u64| {
-        if r.contains(v) && !vals.contains(&v) {
-            vals.push(v);
-        }
-    };
-    push(r.min);
+fn probe_vals(r: InputParamRange) -> Vec<u64> {
+    let mut s = BTreeSet::from([r.min]);
     match r.max {
-        Some(m) => {
-            push(r.min.saturating_add((m - r.min) / 2));
-            push(m);
-        }
-        None => {
-            for d in [1u64, 10, 100, 10_000] {
-                if let Some(v) = r.min.checked_add(d).filter(|&v| v < u64::MAX) {
-                    push(v);
-                }
-            }
-        }
+        Some(m) => s.extend([r.min.saturating_add((m - r.min) / 2), m]),
+        None => s.extend(
+            [1u64, 10, 100, 10_000]
+                .into_iter()
+                .filter_map(|d| r.min.checked_add(d).filter(|&v| v < u64::MAX)),
+        ),
     }
-    vals
+    s.into_iter().filter(|&v| r.contains(v)).collect()
 }
-fn synthesize_boundary_and_crossing_points(
-    dom: &InputDomain,
-    lhs: &BoundExpr,
-    rhs: &BoundExpr,
-) -> Vec<BTreeMap<String, u64>> {
+fn synth_points(dom: &InputDomain, lhs: &B, rhs: &B) -> Vec<BTreeMap<String, u64>> {
     if dom.params.is_empty() {
         return alloc::vec![BTreeMap::new()];
     }
-    let (mut points, mut anchors) = (
+    let probes: Vec<_> = dom
+        .params
+        .iter()
+        .map(|(n, &r)| (n, r, probe_vals(r)))
+        .collect();
+    let (mut pts, mut anchors) = (
         Vec::new(),
         [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
     );
-    for (n, r) in &dom.params {
-        let p = param_probe_values(*r);
+    for &(n, _, ref p) in &probes {
         for (a, v) in anchors
             .iter_mut()
             .zip([p[0], p[p.len() / 2], *p.last().unwrap_or(&p[0])])
@@ -760,28 +682,25 @@ fn synthesize_boundary_and_crossing_points(
             a.insert(n.clone(), v);
         }
     }
-    let mut push_pt = |pt: BTreeMap<String, u64>| {
-        if !points.contains(&pt) {
-            points.push(pt);
+    pts.extend(anchors.iter().cloned());
+    let mut add = |a: &BTreeMap<String, u64>, n: &str, v: u64| {
+        let mut pt = a.clone();
+        pt.insert(String::from(n), v);
+        if !pts.contains(&pt) {
+            pts.push(pt);
         }
     };
-    for a in &anchors {
-        push_pt(a.clone());
-    }
-    for (n, r) in &dom.params {
+    for &(n, _, ref p) in &probes {
         for a in &anchors {
-            for v in param_probe_values(*r) {
-                let mut pt = a.clone();
-                pt.insert(n.clone(), v);
-                push_pt(pt);
+            for &v in p {
+                add(a, n, v);
             }
         }
     }
-    if let (Some((lc, lo)), Some((rc, ro))) =
-        (try_extract_affine_i128(lhs), try_extract_affine_i128(rhs))
-    {
-        for (n, r) in &dom.params {
-            let da = lc.get(n).copied().unwrap_or(0) - rc.get(n).copied().unwrap_or(0);
+    if let (Some((lc, lo)), Some((rc, ro))) = (extract_aff_i128(lhs), extract_aff_i128(rhs)) {
+        let get = |m: &BTreeMap<String, i128>, k: &str| m.get(k).copied().unwrap_or(0);
+        for &(n, r, _) in &probes {
+            let da = get(&lc, n) - get(&rc, n);
             if da == 0 {
                 continue;
             }
@@ -790,11 +709,7 @@ fn synthesize_boundary_and_crossing_points(
                     a.iter()
                         .filter(|&(k, _)| k != n)
                         .try_fold(o, |acc, (k, &v)| {
-                            cs.get(k)
-                                .copied()
-                                .unwrap_or(0)
-                                .checked_mul(i128::from(v))?
-                                .checked_add(acc)
+                            get(cs, k).checked_mul(i128::from(v))?.checked_add(acc)
                         })
                 };
                 let Some(db) = rest(&rc, ro).and_then(|rr| rr.checked_sub(rest(&lc, lo)?)) else {
@@ -804,9 +719,7 @@ fn synthesize_boundary_and_crossing_points(
                     if let Ok(xf) = u64::try_from(db.unsigned_abs() / da.unsigned_abs()) {
                         for c in [xf.saturating_sub(1), xf, xf.saturating_add(1)] {
                             if r.contains(c) {
-                                let mut pt = a.clone();
-                                pt.insert(n.clone(), c);
-                                push_pt(pt);
+                                add(a, n, c);
                             }
                         }
                     }
@@ -814,5 +727,5 @@ fn synthesize_boundary_and_crossing_points(
             }
         }
     }
-    points
+    pts
 }

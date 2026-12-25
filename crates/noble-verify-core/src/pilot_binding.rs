@@ -7,8 +7,10 @@ use alloc::{
     vec::Vec,
 };
 use noble_pcc_elf_core::elf64_loader::*;
-pub const VALIDATED_IMAGE_BINDING_DIGEST_DOMAIN: &str = "noble-validated-image-binding-digest/v1";
-pub const PILOT_STATEMENT_DIGEST_DOMAIN: &str = "noble-native-refine-pilot-stmt/v1";
+pub_strs!(
+    VALIDATED_IMAGE_BINDING_DIGEST_DOMAIN = "noble-validated-image-binding-digest/v1",
+    PILOT_STATEMENT_DIGEST_DOMAIN = "noble-native-refine-pilot-stmt/v1",
+);
 pub_err_codes!(
     E_PILOT_SOURCE_AUTHORITY_MISMATCH,
     E_PILOT_SOURCE_PARSE_FAILED,
@@ -24,41 +26,39 @@ pub_err_codes!(
     E_ELF_DYNAMIC_FORBIDDEN,
     E_ELF_PVH_PHYSICAL_INVALID
 );
+const EM: &str = E_IMAGE_LOADER_BYTES_MISMATCH;
+const EU: &str = E_IMAGE_UNDECODABLE_INSTRUCTION;
+const EJ: &str = E_IMAGE_INVALID_JUMP_TARGET;
+const EX: &str = E_IMAGE_EXTRA_EXEC_BYTES;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElfBindingMode {
     StaticPvhExec,
     DynamicSharedObject,
 }
-define_coded_error!(PilotBindingError);
-#[inline]
-fn perr(code: &'static str, msg: impl Into<String>) -> PilotBindingError {
-    PilotBindingError::new(code, msg)
+define_coded_error!(PilotBindingError, fn perr);
+use PilotBindingError as PE;
+macro_rules! pchk {
+    ($cond:expr, $c:expr, $m:expr) => {
+        ensure!($cond, perr($c, $m))
+    };
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConsumerParsedNssa {
-    fn_name: String,
-    ssa_blake3: [u8; 32],
-    arity: usize,
-    num_slots: usize,
+sealed_record! {
+    pub struct ConsumerParsedNssa {
+        ref fn_name: String => str,
+        copy ssa_blake3: [u8; 32],
+        copy arity: usize,
+        copy num_slots: usize,
+    }
 }
-impl_getters!(ConsumerParsedNssa {
-    ref fn_name: str,
-    copy ssa_blake3: [u8; 32],
-    copy arity: usize,
-    copy num_slots: usize,
-});
 impl ConsumerParsedNssa {
     pub fn new(
         fn_name: impl Into<String>,
         ssa_blake3: [u8; 32],
         arity: usize,
         num_slots: usize,
-    ) -> Result<Self, PilotBindingError> {
+    ) -> Result<Self, PE> {
         let fn_name = fn_name.into();
-        ensure!(
-            !fn_name.is_empty(),
-            perr(E_PILOT_SOURCE_PARSE_FAILED, "empty fn_name")
-        );
+        pchk!(!fn_name.is_empty(), E_PILOT_SOURCE_PARSE_FAILED, "empty");
         Ok(Self {
             fn_name,
             ssa_blake3,
@@ -68,255 +68,180 @@ impl ConsumerParsedNssa {
     }
 }
 pub trait NssaSourceParserPort {
-    fn parse_and_hash_nssa(
-        &self,
-        source_utf8: &str,
-    ) -> Result<ConsumerParsedNssa, PilotBindingError>;
+    fn parse_and_hash_nssa(&self, source_utf8: &str) -> Result<ConsumerParsedNssa, PE>;
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HintFragment {
-    pub offset: u64,
-    pub len: u64,
-    pub bytes: Vec<u8>,
-    pub jump_targets: Vec<u64>,
+pub_structs! {
+    pub struct HintFragment {
+        offset: u64,
+        len: u64,
+        bytes: Vec<u8>,
+        jump_targets: Vec<u64>,
+    }
+    pub struct LocationHints {
+        lowering: String,
+        claimed_fn_name: String,
+        claimed_ssa_blake3: [u8; 32],
+        claimed_text_blake3: [u8; 32],
+        claimed_text_bytes: u64,
+        epilogue_offset: u64,
+        frame_bytes: u64,
+        fragments: Vec<HintFragment>,
+    }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocationHints {
-    pub lowering: String,
-    pub claimed_fn_name: String,
-    pub claimed_ssa_blake3: [u8; 32],
-    pub claimed_text_blake3: [u8; 32],
-    pub claimed_text_bytes: u64,
-    pub epilogue_offset: u64,
-    pub frame_bytes: u64,
-    pub fragments: Vec<HintFragment>,
+sealed_record! {
+    pub struct ValidatedImageBinding {
+        copy artifact_blake3: [u8; 32],
+        copy extent_len: u64,
+        copy fragment_count: usize,
+        copy epilogue_offset: u64,
+        ref fragment_starts: Vec<u64> => [u64],
+        copy binding_blake3: [u8; 32],
+    }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ValidatedImageBinding {
-    artifact_blake3: [u8; 32],
-    extent_len: u64,
-    fragment_count: usize,
-    epilogue_offset: u64,
-    fragment_starts: Vec<u64>,
-    binding_blake3: [u8; 32],
+fn pvh_err_code(e: ElfCoreError, empty_sh_with_off: bool) -> &'static str {
+    use ElfCoreError as E;
+    match e {
+        E::StaticPvhRequiresEtExec => E_ELF_NOT_ET_EXEC,
+        E::ForbiddenDynamicPhdr | E::ForbiddenRelocOrDynamicShdr | E::ExecutableGnuStack => {
+            E_ELF_DYNAMIC_FORBIDDEN
+        }
+        E::ShdrTableOutOfBounds if empty_sh_with_off => E_ELF_DYNAMIC_FORBIDDEN,
+        _ => EM,
+    }
 }
-impl_getters!(ValidatedImageBinding {
-    copy artifact_blake3: [u8; 32],
-    copy extent_len: u64,
-    copy fragment_count: usize,
-    copy epilogue_offset: u64,
-    ref fragment_starts: [u64],
-    copy binding_blake3: [u8; 32],
-});
 impl ValidatedImageBinding {
     pub fn check(
-        loader_rx_bytes: &[u8],
-        claimed_extent_len: u64,
+        rx: &[u8],
+        extent_len: u64,
         fragments: &[HintFragment],
         epilogue_offset: u64,
-    ) -> Result<Self, PilotBindingError> {
-        let loader_len = loader_rx_bytes.len() as u64;
-        ensure!(
-            claimed_extent_len != 0,
-            perr(E_IMAGE_LOADER_BYTES_MISMATCH, "zero extent")
-        );
-        ensure!(
-            loader_len <= claimed_extent_len,
-            perr(E_IMAGE_EXTRA_EXEC_BYTES, "loader > claimed")
-        );
-        ensure!(
-            loader_len == claimed_extent_len,
-            perr(E_IMAGE_LOADER_BYTES_MISMATCH, "loader < claimed")
-        );
-        ensure!(
-            !fragments.is_empty(),
-            perr(E_IMAGE_UNDECODABLE_GAP, "empty fragments")
-        );
-        let (mut seen, mut starts, mut order_end, mut prev_end) = (
+    ) -> Result<Self, PE> {
+        let len = rx.len() as u64;
+        pchk!(extent_len != 0, EM, "zero extent");
+        pchk!(len <= extent_len, EX, "loader > claimed");
+        pchk!(len == extent_len, EM, "loader < claimed");
+        pchk!(!fragments.is_empty(), E_IMAGE_UNDECODABLE_GAP, "empty");
+        let (mut seen, mut starts, mut oend, mut pend) = (
             BTreeSet::new(),
             Vec::with_capacity(fragments.len()),
             0u64,
             0u64,
         );
-        for (
-            i,
-            HintFragment {
-                offset,
-                len,
-                bytes,
-                jump_targets: _,
-            },
-        ) in fragments.iter().enumerate()
-        {
-            ensure!(
-                *len != 0 && bytes.len() as u64 == *len,
-                perr(E_IMAGE_LOADER_BYTES_MISMATCH, "fragment len mismatch")
+        for (i, f) in fragments.iter().enumerate() {
+            pchk!(f.len != 0 && f.bytes.len() as u64 == f.len, EM, "frag len");
+            pchk!(seen.insert(f.offset), E_IMAGE_FRAGMENT_DUPLICATE, "dup off");
+            let end = f
+                .offset
+                .checked_add(f.len)
+                .ok_or_else(|| perr(EX, "off ovf"))?;
+            pchk!(end <= extent_len, EX, "frag > extent");
+            pchk!(
+                i == 0 || f.offset >= oend,
+                E_IMAGE_FRAGMENT_DISPLACED,
+                "order"
             );
-            ensure!(
-                seen.insert(*offset),
-                perr(E_IMAGE_FRAGMENT_DUPLICATE, "dup fragment offset")
-            );
-            let end = offset
-                .checked_add(*len)
-                .ok_or_else(|| perr(E_IMAGE_EXTRA_EXEC_BYTES, "offset overflow"))?;
-            ensure!(
-                end <= claimed_extent_len,
-                perr(E_IMAGE_EXTRA_EXEC_BYTES, "fragment > extent")
-            );
-            ensure!(
-                i == 0 || *offset >= order_end,
-                perr(E_IMAGE_FRAGMENT_DISPLACED, "fragment out of order")
-            );
-            starts.push(*offset);
-            order_end = end;
+            starts.push(f.offset);
+            oend = end;
         }
-        for (
-            i,
-            HintFragment {
-                offset,
-                len,
-                bytes,
-                jump_targets: _,
-            },
-        ) in fragments.iter().enumerate()
-        {
+        for (i, f) in fragments.iter().enumerate() {
             let (su, eu) = (
-                usize::try_from(*offset)
-                    .map_err(|_| perr(E_IMAGE_LOADER_BYTES_MISMATCH, "off OOB"))?,
-                usize::try_from(offset + len)
-                    .map_err(|_| perr(E_IMAGE_LOADER_BYTES_MISMATCH, "end OOB"))?,
+                usize::try_from(f.offset).map_err(|_| perr(EM, "off OOB"))?,
+                usize::try_from(f.offset + f.len).map_err(|_| perr(EM, "end OOB"))?,
             );
-            let slice = loader_rx_bytes
-                .get(su..eu)
-                .ok_or_else(|| perr(E_IMAGE_LOADER_BYTES_MISMATCH, "fragment OOB"))?;
-            if *offset > prev_end {
-                let pu = usize::try_from(prev_end).unwrap_or(usize::MAX);
-                ensure!(
-                    slice == bytes.as_slice()
-                        || loader_rx_bytes.get(pu..pu.saturating_add(bytes.len()))
-                            != Some(bytes.as_slice()),
-                    perr(
-                        E_IMAGE_FRAGMENT_DISPLACED,
-                        format!("fragment[{i}] displaced")
-                    )
+            let sl = rx.get(su..eu).ok_or_else(|| perr(EM, "frag OOB"))?;
+            if f.offset > pend {
+                let pu = usize::try_from(pend).unwrap_or(usize::MAX);
+                pchk!(
+                    sl == f.bytes.as_slice()
+                        || rx.get(pu..pu.saturating_add(f.bytes.len())) != Some(f.bytes.as_slice()),
+                    E_IMAGE_FRAGMENT_DISPLACED,
+                    format!("frag[{i}] displaced")
                 );
                 return Err(perr(E_IMAGE_UNDECODABLE_GAP, "gap"));
             }
-            ensure!(
-                slice == bytes.as_slice(),
-                perr(E_IMAGE_LOADER_BYTES_MISMATCH, "fragment bytes disagree")
-            );
-            prev_end = offset + len;
+            pchk!(sl == f.bytes.as_slice(), EM, "bytes");
+            pend = f.offset + f.len;
         }
-        ensure!(
-            prev_end == claimed_extent_len,
-            perr(E_IMAGE_UNDECODABLE_GAP, "trailing gap")
-        );
-        ensure!(
-            seen.contains(&epilogue_offset),
-            perr(E_IMAGE_INVALID_JUMP_TARGET, "bad epilogue")
-        );
+        pchk!(pend == extent_len, E_IMAGE_UNDECODABLE_GAP, "trailing");
+        pchk!(seen.contains(&epilogue_offset), EJ, "epilogue");
         for (i, f) in fragments.iter().enumerate() {
             for t in &f.jump_targets {
-                ensure!(
-                    seen.contains(t),
-                    perr(E_IMAGE_INVALID_JUMP_TARGET, "bad target")
-                );
+                pchk!(seen.contains(t), EJ, "target");
             }
-            for t in decode_x86_64_fragment_and_targets(i, f.offset, &f.bytes)? {
-                ensure!(
-                    seen.contains(&t),
-                    perr(E_IMAGE_INVALID_JUMP_TARGET, "bad branch")
-                );
-                ensure!(
+            for t in decode_frag_targets(i, f.offset, &f.bytes)? {
+                pchk!(seen.contains(&t), EJ, "branch");
+                pchk!(
                     f.jump_targets.contains(&t),
-                    perr(E_IMAGE_UNDECLARED_BRANCH_TARGET, "undeclared branch")
+                    E_IMAGE_UNDECLARED_BRANCH_TARGET,
+                    "undeclared"
                 );
             }
         }
-        let (artifact_blake3, mut h) = (
-            blake3_bytes(loader_rx_bytes),
-            hash_domain(VALIDATED_IMAGE_BINDING_DIGEST_DOMAIN),
-        );
-        h.update(&artifact_blake3);
-        for v in [claimed_extent_len, epilogue_offset, starts.len() as u64] {
-            hash_u64(&mut h, v);
-        }
-        for &off in &starts {
-            hash_u64(&mut h, off);
-        }
+        let artifact_blake3 = blake3_bytes(rx);
+        let binding_blake3 = H::dom(VALIDATED_IMAGE_BINDING_DIGEST_DOMAIN)
+            .u(&artifact_blake3)
+            .u64s(&[extent_len, epilogue_offset, starts.len() as u64])
+            .u64s(&starts)
+            .fin();
         Ok(Self {
             artifact_blake3,
-            extent_len: claimed_extent_len,
+            extent_len,
             fragment_count: fragments.len(),
             epilogue_offset,
             fragment_starts: starts,
-            binding_blake3: *h.finalize().as_bytes(),
+            binding_blake3,
         })
     }
     pub fn check_from_elf64(
-        elf_bytes: &[u8],
-        slot_vaddr: u64,
-        claimed_extent_len: u64,
-        fragments: &[HintFragment],
-        epilogue_offset: u64,
-    ) -> Result<Self, PilotBindingError> {
+        elf: &[u8],
+        vaddr: u64,
+        len: u64,
+        frags: &[HintFragment],
+        epilogue: u64,
+    ) -> Result<Self, PE> {
         Self::check_from_elf64_with_mode(
-            elf_bytes,
-            slot_vaddr,
-            claimed_extent_len,
-            fragments,
-            epilogue_offset,
+            elf,
+            vaddr,
+            len,
+            frags,
+            epilogue,
             ElfBindingMode::StaticPvhExec,
         )
     }
     pub fn check_from_elf64_with_mode(
-        elf_bytes: &[u8],
-        slot_vaddr: u64,
-        claimed_extent_len: u64,
-        fragments: &[HintFragment],
-        epilogue_offset: u64,
+        elf: &[u8],
+        vaddr: u64,
+        len: u64,
+        frags: &[HintFragment],
+        epilogue: u64,
         mode: ElfBindingMode,
-    ) -> Result<Self, PilotBindingError> {
-        let (mis, is_pvh) = (
-            |m: &str| perr(E_IMAGE_LOADER_BYTES_MISMATCH, m),
-            matches!(mode, ElfBindingMode::StaticPvhExec),
-        );
-        let hdr = parse_elf64_header(elf_bytes)
-            .map_err(|e| perr(E_IMAGE_LOADER_BYTES_MISMATCH, format!("ELF64: {e:?}")))?;
-        if is_pvh {
-            validate_static_pvh_phdr_and_shdr(elf_bytes, &hdr).map_err(|e| {
+    ) -> Result<Self, PE> {
+        let mis = |m: &str| perr(EM, m);
+        let fmis = |p: &str, e: ElfCoreError| perr(EM, format!("{p}: {e:?}"));
+        let pvh = matches!(mode, ElfBindingMode::StaticPvhExec);
+        let hdr = parse_elf64_header(elf).map_err(|e| fmis("ELF64", e))?;
+        if pvh {
+            validate_static_pvh_phdr_and_shdr(elf, &hdr).map_err(|e| {
                 perr(
-                    match e {
-                        ElfCoreError::StaticPvhRequiresEtExec => E_ELF_NOT_ET_EXEC,
-                        ElfCoreError::ForbiddenDynamicPhdr
-                        | ElfCoreError::ForbiddenRelocOrDynamicShdr
-                        | ElfCoreError::ExecutableGnuStack => E_ELF_DYNAMIC_FORBIDDEN,
-                        ElfCoreError::ShdrTableOutOfBounds
-                            if hdr.e_shnum == 0 && hdr.e_shoff != 0 =>
-                        {
-                            E_ELF_DYNAMIC_FORBIDDEN
-                        }
-                        _ => E_IMAGE_LOADER_BYTES_MISMATCH,
-                    },
+                    pvh_err_code(e, hdr.e_shnum == 0 && hdr.e_shoff != 0),
                     format!("PVH: {e:?}"),
                 )
             })?;
         } else {
-            ensure!(hdr.e_type == ET_DYN, mis("expected ET_DYN"));
+            ensure!(hdr.e_type == ET_DYN, mis("ET_DYN"));
         }
-        let mut pt_loads = Vec::new();
+        let mut pts = Vec::new();
         for i in 0..usize::from(hdr.e_phnum) {
             let ph = usize::try_from(hdr.e_phoff)
                 .ok()
                 .and_then(|b| b.checked_add(i.checked_mul(usize::from(ELF64_PHENTSIZE))?))
-                .ok_or_else(|| mis("phdr overflow"))?;
-            if read_u32_le(elf_bytes, ph).ok_or_else(|| mis("trunc phdr"))? != PT_LOAD {
+                .ok_or_else(|| mis("phdr"))?;
+            if read_u32_le(elf, ph).ok_or_else(|| mis("phdr"))? != PT_LOAD {
                 continue;
             }
-            let r64 = |off| read_u64_le(elf_bytes, ph + off).ok_or_else(|| mis("trunc PT_LOAD"));
-            pt_loads.push(PtLoadEntry {
-                p_flags: read_u32_le(elf_bytes, ph + 4).ok_or_else(|| mis("trunc PT_LOAD"))?,
+            let r64 = |o| read_u64_le(elf, ph + o).ok_or_else(|| mis("PT_LOAD"));
+            pts.push(PtLoadEntry {
+                p_flags: read_u32_le(elf, ph + 4).ok_or_else(|| mis("PT_LOAD"))?,
                 p_offset: r64(8)?,
                 p_vaddr: r64(16)?,
                 p_paddr: r64(24)?,
@@ -324,157 +249,133 @@ impl ValidatedImageBinding {
                 p_memsz: r64(40)?,
             });
         }
-        validate_pt_load_geometry(&pt_loads, elf_bytes.len() as u64)
-            .map_err(|e| perr(E_IMAGE_LOADER_BYTES_MISMATCH, format!("PT_LOAD: {e:?}")))?;
-        if is_pvh {
-            validate_pvh_physical_placement(&pt_loads)
+        validate_pt_load_geometry(&pts, elf.len() as u64).map_err(|e| fmis("PT_LOAD", e))?;
+        if pvh {
+            validate_pvh_physical_placement(&pts)
                 .map_err(|e| perr(E_ELF_PVH_PHYSICAL_INVALID, format!("PVH: {e:?}")))?;
         }
-        let seg = pt_loads[find_containing_pt_load(
-            &pt_loads,
-            slot_vaddr,
-            claimed_extent_len,
-            PF_R | PF_X,
-            PF_W,
-        )
-        .map_err(|e| perr(E_IMAGE_LOADER_BYTES_MISMATCH, format!("RX: {e:?}")))?];
-        let seg_rel = slot_vaddr
-            .checked_sub(seg.p_vaddr)
-            .ok_or_else(|| mis("vaddr underflow"))?;
+        let seg = pts[find_containing_pt_load(&pts, vaddr, len, PF_R | PF_X, PF_W)
+            .map_err(|e| fmis("RX", e))?];
+        let rel = vaddr.checked_sub(seg.p_vaddr).ok_or_else(|| mis("vaddr"))?;
         ensure!(
-            seg_rel
-                .checked_add(claimed_extent_len)
-                .ok_or_else(|| perr(E_IMAGE_EXTRA_EXEC_BYTES, "extent ovf"))?
-                <= seg.p_filesz,
-            mis("RX past p_filesz")
+            rel.checked_add(len).ok_or_else(|| perr(EX, "ext"))? <= seg.p_filesz,
+            mis("RX>filesz")
         );
         let fs = seg
             .p_offset
-            .checked_add(seg_rel)
+            .checked_add(rel)
             .and_then(|v| usize::try_from(v).ok())
-            .ok_or_else(|| mis("file off ovf"))?;
-        let fe = usize::try_from(claimed_extent_len)
+            .ok_or_else(|| mis("foff"))?;
+        let fe = usize::try_from(len)
             .ok()
             .and_then(|l| fs.checked_add(l))
-            .ok_or_else(|| mis("file end ovf"))?;
+            .ok_or_else(|| mis("fend"))?;
         Self::check(
-            elf_bytes.get(fs..fe).ok_or_else(|| mis("ELF OOB"))?,
-            claimed_extent_len,
-            fragments,
-            epilogue_offset,
+            elf.get(fs..fe).ok_or_else(|| mis("OOB"))?,
+            len,
+            frags,
+            epilogue,
         )
     }
 }
 fn decode_modrm(bytes: &[u8], pos: usize) -> Result<(u8, usize), &'static str> {
-    let modrm = *bytes.get(pos).ok_or("trunc ModRM")?;
-    let (mb, rm, mut extra) = (modrm >> 6, modrm & 7, 0usize);
+    let r = *bytes.get(pos).ok_or("ModRM")?;
+    let (mb, rm, mut ex) = (r >> 6, r & 7, 0usize);
     if mb != 3 {
         let eff = if rm == 4 {
-            extra += 1;
-            *bytes.get(pos + 1).ok_or("trunc SIB")? & 7
+            ex += 1;
+            *bytes.get(pos + 1).ok_or("SIB")? & 7
         } else {
             rm
         };
-        extra += if (mb == 0 && eff == 5) || mb == 2 {
-            4
-        } else if mb == 1 {
-            1
-        } else {
-            0
+        ex += match (mb, eff) {
+            (0, 5) | (2, _) => 4,
+            (1, _) => 1,
+            _ => 0,
         };
     }
     if pos
         .checked_add(1)
-        .and_then(|v| v.checked_add(extra))
-        .ok_or("ModRM ovf")?
+        .and_then(|v| v.checked_add(ex))
+        .ok_or("ovf")?
         > bytes.len()
     {
-        return Err("trunc ModRM disp");
+        return Err("disp");
     }
-    Ok((modrm, 1 + extra))
+    Ok((r, 1 + ex))
 }
-fn decode_rel_branch(
+fn decode_branch(
     bytes: &[u8],
     pos: usize,
     pc: u64,
-    disp_bytes: usize,
+    db: usize,
     rex: Option<u8>,
     lbl: &str,
-) -> Result<(usize, Option<u64>), PilotBindingError> {
-    let undec = |m: &str| perr(E_IMAGE_UNDECODABLE_INSTRUCTION, format!("x86-64@{pc}: {m}"));
+) -> Result<(usize, Option<u64>), PE> {
+    let undec = |m: &str| perr(EU, format!("x86-64@{pc}: {m}"));
     ensure!(rex.is_none(), undec(lbl));
-    let disp = if disp_bytes == 1 {
-        i64::from(*bytes.get(pos).ok_or_else(|| undec("trunc rel8"))? as i8)
+    let disp = if db == 1 {
+        i64::from(*bytes.get(pos).ok_or_else(|| undec("rel8"))? as i8)
     } else {
-        i64::from(read_u32_le(bytes, pos).ok_or_else(|| undec("trunc rel32"))? as i32)
+        i64::from(read_u32_le(bytes, pos).ok_or_else(|| undec("rel32"))? as i32)
     };
     let end = pc
-        .checked_add((pos + disp_bytes) as u64)
-        .ok_or_else(|| undec("pc ovf"))?;
-    Ok((
-        pos + disp_bytes,
-        Some(
-            (if disp >= 0 {
-                end.checked_add(disp as u64)
-            } else {
-                end.checked_sub(disp.unsigned_abs())
-            })
-            .ok_or_else(|| perr(E_IMAGE_INVALID_JUMP_TARGET, "branch ovf"))?,
-        ),
-    ))
+        .checked_add((pos + db) as u64)
+        .ok_or_else(|| undec("pc"))?;
+    let tgt = end
+        .checked_add_signed(disp)
+        .ok_or_else(|| perr(EJ, "branch"))?;
+    Ok((pos + db, Some(tgt)))
 }
-fn decode_x86_64_one(bytes: &[u8], pc: u64) -> Result<(usize, Option<u64>), PilotBindingError> {
-    let undec = |m: &str| perr(E_IMAGE_UNDECODABLE_INSTRUCTION, format!("x86-64@{pc}: {m}"));
-    let ok_len = |len: usize| {
-        if len > bytes.len() {
-            Err(undec("trunc imm"))
-        } else {
-            Ok((len, None))
-        }
+fn decode_one(bytes: &[u8], pc: u64) -> Result<(usize, Option<u64>), PE> {
+    let undec = |m: &str| perr(EU, format!("x86-64@{pc}: {m}"));
+    let ok = |n: usize| {
+        (n <= bytes.len())
+            .then_some((n, None))
+            .ok_or_else(|| undec("imm"))
     };
-    let (modrm_ok, modrm_len) = (
-        |p: usize, chk: fn(u8) -> bool, msg: &'static str, extra: fn(u8) -> usize| {
-            let (rm, m) = decode_modrm(bytes, p).map_err(undec)?;
-            ensure!(chk(rm), undec(msg));
-            ok_len(p + m + extra(rm))
-        },
-        |p: usize, extra: usize| {
-            let (_, m) = decode_modrm(bytes, p).map_err(undec)?;
-            ok_len(p + m + extra)
-        },
-    );
-    ensure!(!bytes.is_empty(), undec("empty insn"));
-    let (mut pos, has_66) = (usize::from(bytes[0] == 0x66), bytes[0] == 0x66);
+    let mok = |p, chk: fn(u8) -> bool, msg: &'static str, ex: fn(u8) -> usize| {
+        let (rm, m) = decode_modrm(bytes, p).map_err(undec)?;
+        ensure!(chk(rm), undec(msg));
+        ok(p + m + ex(rm))
+    };
+    let mlen = |p, ex| {
+        let (_, m) = decode_modrm(bytes, p).map_err(undec)?;
+        ok(p + m + ex)
+    };
+    ensure!(!bytes.is_empty(), undec("empty"));
+    let has_66 = bytes[0] == 0x66;
+    let mut p = usize::from(has_66);
     let rex = bytes
-        .get(pos)
+        .get(p)
         .copied()
         .filter(|b| (0x40..=0x4f).contains(b))
-        .inspect(|_| pos += 1);
-    let (rex_w, op) = (
+        .inspect(|_| p += 1);
+    let (rw, op) = (
         rex.is_some_and(|r| (r & 8) != 0),
-        *bytes.get(pos).ok_or_else(|| undec("trunc op"))?,
+        *bytes.get(p).ok_or_else(|| undec("op"))?,
     );
-    pos += 1;
+    p += 1;
     if has_66 {
-        ensure!(!rex_w, undec("0x66+REX.W"));
+        ensure!(!rw, undec("66+REX.W"));
         return match op {
-            0x90 if rex.is_none() => ok_len(pos),
-            0x89 | 0x8b => modrm_len(pos, 0),
-            0xb8..=0xbf => ok_len(pos + 2),
-            _ => Err(undec("bad 0x66 op")),
+            0x90 if rex.is_none() => ok(p),
+            0x89 | 0x8b => mlen(p, 0),
+            0xb8..=0xbf => ok(p + 2),
+            _ => Err(undec("66 op")),
         };
     }
     match op {
-        0x90 | 0xc3 | 0x50..=0x5f | 0x98 | 0x99 => ok_len(pos),
+        0x90 | 0xc3 | 0x50..=0x5f | 0x98 | 0x99 => ok(p),
         0xcc => {
             ensure!(rex.is_none(), undec("int3+REX"));
-            ok_len(pos)
+            ok(p)
         }
-        0xeb | 0x70..=0x7f => decode_rel_branch(bytes, pos, pc, 1, rex, "rel8"),
-        0xe8 | 0xe9 => decode_rel_branch(bytes, pos, pc, 4, rex, "rel32"),
-        0xb8..=0xbf => ok_len(pos + if rex_w { 8 } else { 4 }),
-        0x04 | 0x0c | 0x14 | 0x1c | 0x24 | 0x2c | 0x34 | 0x3c | 0xa8 => ok_len(pos + 1),
-        0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d | 0xa9 => ok_len(pos + 4),
+        0xeb | 0x70..=0x7f => decode_branch(bytes, p, pc, 1, rex, "rel8"),
+        0xe8 | 0xe9 => decode_branch(bytes, p, pc, 4, rex, "rel32"),
+        0xb8..=0xbf => ok(p + if rw { 8 } else { 4 }),
+        0x04 | 0x0c | 0x14 | 0x1c | 0x24 | 0x2c | 0x34 | 0x3c | 0xa8 => ok(p + 1),
+        0x05 | 0x0d | 0x15 | 0x1d | 0x25 | 0x2d | 0x35 | 0x3d | 0xa9 => ok(p + 4),
         0x00..=0x03
         | 0x08..=0x0b
         | 0x10..=0x13
@@ -486,61 +387,51 @@ fn decode_x86_64_one(bytes: &[u8], pc: u64) -> Result<(usize, Option<u64>), Pilo
         | 0x63
         | 0x84
         | 0x85
-        | 0x88..=0x8b => modrm_len(pos, 0),
-        0x8d => modrm_ok(pos, |rm| (rm >> 6) != 3, "lea mod=3", |_| 0),
-        0x80 | 0x83 | 0x6b => modrm_len(pos, 1),
-        0x81 | 0x69 => modrm_len(pos, 4),
-        0xc6 | 0xc7 => modrm_ok(
-            pos,
-            |rm| ((rm >> 3) & 7) == 0,
-            "mov imm",
+        | 0x88..=0x8b => mlen(p, 0),
+        0x8d => mok(p, |r| (r >> 6) != 3, "lea", |_| 0),
+        0x80 | 0x83 | 0x6b => mlen(p, 1),
+        0x81 | 0x69 => mlen(p, 4),
+        0xc6 | 0xc7 => mok(
+            p,
+            |r| ((r >> 3) & 7) == 0,
+            "mov",
             if op == 0xc6 { |_| 1 } else { |_| 4 },
         ),
-        0xc0 | 0xc1 | 0xd0..=0xd3 => modrm_ok(
-            pos,
-            |rm| matches!((rm >> 3) & 7, 0 | 1 | 4 | 5 | 7),
+        0xc0 | 0xc1 | 0xd0..=0xd3 => mok(
+            p,
+            |r| matches!((r >> 3) & 7, 0 | 1 | 4 | 5 | 7),
             "shift",
             if op <= 0xc1 { |_| 1 } else { |_| 0 },
         ),
-        0xf6 | 0xf7 => modrm_ok(
-            pos,
-            |rm| ((rm >> 3) & 7) != 1,
+        0xf6 | 0xf7 => mok(
+            p,
+            |r| ((r >> 3) & 7) != 1,
             "Grp3",
             if op == 0xf6 {
-                |rm| usize::from(((rm >> 3) & 7) == 0)
+                |r| usize::from(((r >> 3) & 7) == 0)
             } else {
-                |rm| if ((rm >> 3) & 7) == 0 { 4 } else { 0 }
+                |r| if ((r >> 3) & 7) == 0 { 4 } else { 0 }
             },
         ),
-        0xff => modrm_ok(pos, |rm| matches!((rm >> 3) & 7, 0 | 1), "0xFF", |_| 0),
-        0x0f => match *bytes.get(pos).ok_or_else(|| undec("trunc 0x0F"))? {
-            0x80..=0x8f => decode_rel_branch(bytes, pos + 1, pc, 4, rex, "jcc32"),
-            0x40..=0x4f | 0x90..=0x9f | 0xaf | 0xb6 | 0xb7 | 0xbe | 0xbf => modrm_len(pos + 1, 0),
-            0xc8..=0xcf => ok_len(pos + 1),
-            0x1f => modrm_ok(pos + 1, |rm| ((rm >> 3) & 7) == 0, "0x0F 0x1F", |_| 0),
-            _ => Err(undec("bad 0x0F")),
+        0xff => mok(p, |r| matches!((r >> 3) & 7, 0 | 1), "FF", |_| 0),
+        0x0f => match *bytes.get(p).ok_or_else(|| undec("0F"))? {
+            0x80..=0x8f => decode_branch(bytes, p + 1, pc, 4, rex, "jcc32"),
+            0x40..=0x4f | 0x90..=0x9f | 0xaf | 0xb6 | 0xb7 | 0xbe | 0xbf => mlen(p + 1, 0),
+            0xc8..=0xcf => ok(p + 1),
+            0x1f => mok(p + 1, |r| ((r >> 3) & 7) == 0, "0F1F", |_| 0),
+            _ => Err(undec("0F")),
         },
-        _ => Err(undec("bad op")),
+        _ => Err(undec("op")),
     }
 }
-fn decode_x86_64_fragment_and_targets(
-    fi: usize,
-    foff: u64,
-    bytes: &[u8],
-) -> Result<Vec<u64>, PilotBindingError> {
+fn decode_frag_targets(fi: usize, foff: u64, bytes: &[u8]) -> Result<Vec<u64>, PE> {
     let (mut rel, mut tgts) = (0usize, Vec::new());
     while rel < bytes.len() {
-        let pc = foff.checked_add(rel as u64).ok_or_else(|| {
-            perr(
-                E_IMAGE_UNDECODABLE_INSTRUCTION,
-                format!("frag[{fi}] pc ovf"),
-            )
-        })?;
-        let (len, bt) = decode_x86_64_one(&bytes[rel..], pc)?;
-        ensure!(
-            len != 0 && rel + len <= bytes.len(),
-            perr(E_IMAGE_UNDECODABLE_INSTRUCTION, "frag boundary")
-        );
+        let pc = foff
+            .checked_add(rel as u64)
+            .ok_or_else(|| perr(EU, format!("f[{fi}] pc")))?;
+        let (len, bt) = decode_one(&bytes[rel..], pc)?;
+        pchk!(len != 0 && rel + len <= bytes.len(), EU, "frag");
         if let Some(t) = bt {
             tgts.push(t);
         }
@@ -548,36 +439,27 @@ fn decode_x86_64_fragment_and_targets(
     }
     Ok(tgts)
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConsumerPilotStatement {
-    fn_name: String,
-    lowering: String,
-    ssa_blake3: [u8; 32],
-    spec_id: Option<[u8; 32]>,
-    frame_bytes: u64,
-    image_binding: ValidatedImageBinding,
-    statement_blake3: [u8; 32],
-    authority_token: ConsumerAuthorityToken,
+sealed_record! {
+    pub struct ConsumerPilotStatement {
+        ref fn_name: String => str,
+        ref lowering: String => str,
+        copy ssa_blake3: [u8; 32],
+        copy spec_id: Option<[u8; 32]>,
+        copy frame_bytes: u64,
+        ref image_binding: ValidatedImageBinding,
+        copy statement_blake3: [u8; 32],
+        copy authority_token: ConsumerAuthorityToken,
+    }
 }
-impl_getters!(ConsumerPilotStatement {
-    ref fn_name: str,
-    ref lowering: str,
-    copy ssa_blake3: [u8; 32],
-    copy spec_id: Option<[u8; 32]>,
-    copy frame_bytes: u64,
-    ref image_binding: ValidatedImageBinding,
-    copy statement_blake3: [u8; 32],
-    copy authority_token: ConsumerAuthorityToken,
-});
 impl ConsumerPilotStatement {
     pub fn build(
         parser: &dyn NssaSourceParserPort,
-        nssa_source: &str,
+        src: &str,
         hints: &LocationHints,
-        loader_rx_bytes: &[u8],
-        claimed_extent_len: u64,
+        rx: &[u8],
+        extent_len: u64,
         spec_id: Option<[u8; 32]>,
-    ) -> Result<Self, PilotBindingError> {
+    ) -> Result<Self, PE> {
         let (
             parsed,
             LocationHints {
@@ -590,30 +472,28 @@ impl ConsumerPilotStatement {
                 frame_bytes,
                 fragments,
             },
-        ) = (parser.parse_and_hash_nssa(nssa_source)?, hints);
-        ensure!(
+        ) = (parser.parse_and_hash_nssa(src)?, hints);
+        pchk!(
             *claimed_ssa_blake3 == parsed.ssa_blake3() && claimed_fn_name == parsed.fn_name(),
-            perr(E_PILOT_SOURCE_AUTHORITY_MISMATCH, "hint source mismatch")
+            E_PILOT_SOURCE_AUTHORITY_MISMATCH,
+            "source"
         );
-        let image_binding = ValidatedImageBinding::check(
-            loader_rx_bytes,
-            claimed_extent_len,
-            fragments,
-            *epilogue_offset,
-        )?;
-        ensure!(
+        let image_binding =
+            ValidatedImageBinding::check(rx, extent_len, fragments, *epilogue_offset)?;
+        pchk!(
             *claimed_text_bytes == image_binding.extent_len()
                 && *claimed_text_blake3 == image_binding.artifact_blake3(),
-            perr(E_IMAGE_LOADER_BYTES_MISMATCH, "hint text mismatch")
+            EM,
+            "text"
         );
-        let mut h = hash_domain(PILOT_STATEMENT_DIGEST_DOMAIN);
-        hash_len_str(&mut h, parsed.fn_name());
-        hash_len_str(&mut h, lowering);
-        h.update(&parsed.ssa_blake3());
-        hash_opt_32(&mut h, spec_id.as_ref());
-        hash_u64(&mut h, *frame_bytes);
-        h.update(&image_binding.binding_blake3());
-        let statement_blake3 = *h.finalize().as_bytes();
+        let statement_blake3 = H::dom(PILOT_STATEMENT_DIGEST_DOMAIN)
+            .ls(parsed.fn_name())
+            .ls(lowering)
+            .u(&parsed.ssa_blake3())
+            .opt32(spec_id.as_ref())
+            .u64(*frame_bytes)
+            .u(&image_binding.binding_blake3())
+            .fin();
         let authority_token = ConsumerAuthorityToken::mint_consumer_owned(statement_blake3)
             .map_err(|e| perr(E_PILOT_SOURCE_AUTHORITY_MISMATCH, e.message))?;
         Ok(Self {

@@ -18,9 +18,7 @@ macro_rules! unit_adapter {
             #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
             pub struct $t;
             impl $t {
-                pub const fn new() -> Self {
-                    Self
-                }
+                pub const fn new() -> Self { Self }
             }
         )+
     };
@@ -31,11 +29,11 @@ pub trait HashKernelPort {
     fn shake256_xof(&self, data: &[u8], out: &mut [u8]);
 }
 impl HashKernelPort for RustHashKernel {
-    fn blake3_256(&self, data: &[u8]) -> [u8; 32] {
-        blake3_bytes(data)
+    fn blake3_256(&self, d: &[u8]) -> [u8; 32] {
+        blake3_bytes(d)
     }
-    fn shake256_xof(&self, data: &[u8], out: &mut [u8]) {
-        shake256(data, out);
+    fn shake256_xof(&self, d: &[u8], out: &mut [u8]) {
+        shake256(d, out);
     }
 }
 pub trait LmsVerifierPort {
@@ -45,21 +43,11 @@ pub trait LmsVerifierPort {
         -> Result<(), LmsError>;
 }
 impl LmsVerifierPort for RustLmsVerifier {
-    fn verify_lms(
-        &self,
-        pk: &LmsPublicKey,
-        msg: &[u8],
-        sig: &LmsSignature,
-    ) -> Result<(), LmsError> {
-        verify_lms_signature(pk, sig, msg).map(|_| ())
+    fn verify_lms(&self, pk: &LmsPublicKey, m: &[u8], s: &LmsSignature) -> Result<(), LmsError> {
+        verify_lms_signature(pk, s, m).map(|_| ())
     }
-    fn verify_hss(
-        &self,
-        pk: &HssPublicKey,
-        msg: &[u8],
-        sig: &HssSignature,
-    ) -> Result<(), LmsError> {
-        verify_hss_signature(pk, msg, sig).map(|_| ())
+    fn verify_hss(&self, pk: &HssPublicKey, m: &[u8], s: &HssSignature) -> Result<(), LmsError> {
+        verify_hss_signature(pk, m, s).map(|_| ())
     }
 }
 pub trait NpkgVerifierPort {
@@ -72,10 +60,10 @@ pub trait NpkgVerifierPort {
 impl NpkgVerifierPort for RustNpkgVerifier {
     fn verify_container<'a>(
         &self,
-        bytes: &'a [u8],
-        auth: &NpkgCoreAuth<'_>,
+        b: &'a [u8],
+        a: &NpkgCoreAuth<'_>,
     ) -> Result<NpkgContainerView<'a>, NpkgCoreError> {
-        verify_npkg_container_bytes(bytes, auth)
+        verify_npkg_container_bytes(b, a)
     }
 }
 pub trait ArtifactByteSourcePort {
@@ -96,85 +84,62 @@ pub_err_codes!(
     E_EXEC_MEM_OS_SYSCALL_FAILED
 );
 define_coded_error!(ZeroTrustSandboxError);
-define_coded_error!(ExecMemoryError);
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProofKernelError {
+define_coded_error!(ExecMemoryError, fn emerr);
+use ExecMemoryError as EME;
+macro_rules! echk {
+    ($cond:expr, $c:expr, $m:expr) => {
+        ensure!($cond, emerr($c, $m))
+    };
+}
+macro_rules! pk_error {
+    ($($v:ident($t:ty)),+ $(,)?) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum ProofKernelError { $($v($t),)+ }
+        impl ProofKernelError {
+            pub const fn code(&self) -> &'static str {
+                match self { $(Self::$v(e) => e.code,)+ }
+            }
+        }
+        impl fmt::Display for ProofKernelError {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self { $(Self::$v(e) => write!(f, "{e}"),)+ }
+            }
+        }
+        $(impl From<$t> for ProofKernelError {
+            fn from(e: $t) -> Self { Self::$v(e) }
+        })+
+    };
+}
+pk_error!(
     OptionBAudit(OptionBNoStdError),
     KernelCheck(NoStdKernelError),
     Sandbox(ZeroTrustSandboxError),
-}
-impl ProofKernelError {
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::OptionBAudit(e) => e.code,
-            Self::KernelCheck(e) => e.code,
-            Self::Sandbox(e) => e.code,
-        }
-    }
-}
-impl fmt::Display for ProofKernelError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::OptionBAudit(e) => write!(f, "{e}"),
-            Self::KernelCheck(e) => write!(f, "{e}"),
-            Self::Sandbox(e) => write!(f, "{e}"),
-        }
-    }
-}
-macro_rules! impl_pk_from {
-    ($($v:ident($t:ty)),+) => {
-        $(
-            impl From<$t> for ProofKernelError {
-                fn from(e: $t) -> Self {
-                    Self::$v(e)
-                }
-            }
-        )+
-    };
-}
-impl_pk_from!(
-    OptionBAudit(OptionBNoStdError),
-    KernelCheck(NoStdKernelError),
-    Sandbox(ZeroTrustSandboxError)
 );
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckedExportReceipt {
-    export_blake3: [u8; 32],
-    theorem_name: String,
-    theorem_type_blake3: [u8; 32],
-    format_version: String,
-    checked_decls: usize,
-    checked_theorems: usize,
-    checked_defs: usize,
-    verified_base_decls: usize,
-    value_bound_defs: usize,
-    axioms: Vec<String>,
-    steps_used: u64,
-    expr_nodes_allocated: usize,
-    kernel_id: &'static str,
+use ProofKernelError as PKE;
+sealed_record! {
+    pub struct CheckedExportReceipt {
+        copy export_blake3: [u8; 32],
+        ref theorem_name: String => str,
+        copy theorem_type_blake3: [u8; 32],
+        ref format_version: String => str,
+        copy checked_decls: usize,
+        copy checked_theorems: usize,
+        copy checked_defs: usize,
+        copy verified_base_decls: usize,
+        copy value_bound_defs: usize,
+        ref axioms: Vec<String> => [String],
+        copy steps_used: u64,
+        copy expr_nodes_allocated: usize,
+        copy kernel_id: &'static str,
+    }
 }
-impl_getters!(CheckedExportReceipt {
-    copy export_blake3: [u8; 32],
-    ref theorem_name: str,
-    copy theorem_type_blake3: [u8; 32],
-    ref format_version: str,
-    copy checked_decls: usize,
-    copy checked_theorems: usize,
-    copy checked_defs: usize,
-    copy verified_base_decls: usize,
-    copy value_bound_defs: usize,
-    ref axioms: [String],
-    copy steps_used: u64,
-    copy expr_nodes_allocated: usize,
-    copy kernel_id: &'static str,
-});
 pub trait ProofKernelPort {
     fn verify_option_b_export(
         &self,
-        raw_ndjson: &[u8],
+        raw: &[u8],
         binding: &NoStdOptionBBinding,
         limits: &KernelCheckLimits,
-    ) -> Result<CheckedExportReceipt, ProofKernelError>;
+    ) -> Result<CheckedExportReceipt, PKE>;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoStdLeanKernel {
@@ -188,68 +153,54 @@ impl Default for NoStdLeanKernel {
 impl ProofKernelPort for NoStdLeanKernel {
     fn verify_option_b_export(
         &self,
-        raw_ndjson: &[u8],
-        binding: &NoStdOptionBBinding,
-        limits: &KernelCheckLimits,
-    ) -> Result<CheckedExportReceipt, ProofKernelError> {
-        Self::verify_option_b_export(self, raw_ndjson, binding, limits)
+        raw: &[u8],
+        b: &NoStdOptionBBinding,
+        l: &KernelCheckLimits,
+    ) -> Result<CheckedExportReceipt, PKE> {
+        Self::verify_option_b_export(self, raw, b, l)
     }
 }
 impl NoStdLeanKernel {
     pub const fn new() -> Self {
-        Self {
-            eval_mode: KernelEvalMode::Standard,
-        }
+        Self::with_eval_mode(KernelEvalMode::Standard)
     }
     pub const fn with_eval_mode(eval_mode: KernelEvalMode) -> Self {
         Self { eval_mode }
     }
     pub const fn plain_way_no_memo() -> Self {
-        Self {
-            eval_mode: KernelEvalMode::PlainWayNoMemo,
-        }
+        Self::with_eval_mode(KernelEvalMode::PlainWayNoMemo)
     }
     pub const fn eval_mode(&self) -> KernelEvalMode {
         self.eval_mode
     }
     pub fn verify_option_b_export(
         &self,
-        raw_ndjson: &[u8],
-        binding: &NoStdOptionBBinding,
-        limits: &KernelCheckLimits,
-    ) -> Result<CheckedExportReceipt, ProofKernelError> {
-        self.verify_option_b_export_with_observer(
-            raw_ndjson,
-            binding,
-            limits,
-            &mut NoOpUnfoldObserver,
-        )
+        raw: &[u8],
+        b: &NoStdOptionBBinding,
+        l: &KernelCheckLimits,
+    ) -> Result<CheckedExportReceipt, PKE> {
+        self.verify_option_b_export_with_observer(raw, b, l, &mut NoOpUnfoldObserver)
     }
     pub fn verify_option_b_export_with_observer<O: UnfoldObserver>(
         &self,
-        raw_ndjson: &[u8],
-        binding: &NoStdOptionBBinding,
-        limits: &KernelCheckLimits,
-        observer: &mut O,
-    ) -> Result<CheckedExportReceipt, ProofKernelError> {
-        let (dag, audit) = audit_option_b_export_nostd(raw_ndjson, binding)?;
-        let k = check_export_dag_kernel_with_observer(
-            &dag,
-            &binding.theorem_name,
-            limits,
-            self.eval_mode,
-            observer,
-        )?;
+        raw: &[u8],
+        b: &NoStdOptionBBinding,
+        l: &KernelCheckLimits,
+        obs: &mut O,
+    ) -> Result<CheckedExportReceipt, PKE> {
+        let (dag, a) = audit_option_b_export_nostd(raw, b)?;
+        let k =
+            check_export_dag_kernel_with_observer(&dag, &b.theorem_name, l, self.eval_mode, obs)?;
         Ok(CheckedExportReceipt {
-            export_blake3: audit.export_blake3(),
-            theorem_name: audit.theorem_name().to_string(),
-            theorem_type_blake3: audit.theorem_type_blake3(),
-            format_version: audit.format_version().to_string(),
+            export_blake3: a.export_blake3(),
+            theorem_name: a.theorem_name().to_string(),
+            theorem_type_blake3: a.theorem_type_blake3(),
+            format_version: a.format_version().to_string(),
             checked_decls: k.checked_decls(),
             checked_theorems: k.checked_theorems(),
             checked_defs: k.checked_defs(),
-            verified_base_decls: audit.verified_base_decls(),
-            value_bound_defs: audit.value_bound_defs(),
+            verified_base_decls: a.verified_base_decls(),
+            value_bound_defs: a.value_bound_defs(),
             axioms: k.axioms_used().to_vec(),
             steps_used: k.steps_used(),
             expr_nodes_allocated: k.expr_nodes_allocated(),
@@ -262,6 +213,7 @@ pub enum WxPageState {
     RwNx,
     RxClean,
 }
+use WxPageState as S;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExecRegionId(u64);
 impl ExecRegionId {
@@ -294,26 +246,35 @@ impl_getters!(IcacheFlushWitness {
     copy code_blake3: [u8; 32],
     copy barrier_kind: IcacheBarrierKind,
 });
-#[cfg_attr(
-    not(feature = "audited-os-exec-port"),
-    doc = "```compile_fail,E0599\nuse noble_verify_core::ports::{ExecRegionId, IcacheBarrierKind, SealedExecRegion}; fn forge(r: ExecRegionId) { let _ = SealedExecRegion::from_audited_os_seal(r, 4, 4096, [0u8; 32], IcacheBarrierKind::X86_64SerializingBarrier); }\n```"
-)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SealedExecRegion {
-    region_id: ExecRegionId,
-    byte_len: usize,
-    page_aligned_len: usize,
-    code_blake3: [u8; 32],
-    icache_flush_witness: IcacheFlushWitness,
+sealed_record! {
+    #[cfg_attr(
+        not(feature = "audited-os-exec-port"),
+        doc = "```compile_fail,E0599\nuse noble_verify_core::ports::{ExecRegionId, IcacheBarrierKind, SealedExecRegion}; fn forge(r: ExecRegionId) { let _ = SealedExecRegion::from_audited_os_seal(r, 4, 4096, [0u8; 32], IcacheBarrierKind::X86_64SerializingBarrier); }\n```"
+    )]
+    #[derive(Copy)]
+    pub struct SealedExecRegion {
+        copy region_id: ExecRegionId,
+        copy byte_len: usize,
+        copy page_aligned_len: usize,
+        copy code_blake3: [u8; 32],
+        cref icache_flush_witness: IcacheFlushWitness,
+    }
 }
-impl_getters!(SealedExecRegion {
-    copy region_id: ExecRegionId,
-    copy byte_len: usize,
-    copy page_aligned_len: usize,
-    copy code_blake3: [u8; 32],
-    cref icache_flush_witness: IcacheFlushWitness,
-});
 impl SealedExecRegion {
+    fn mk(r: ExecRegionId, len: usize, pal: usize, b3: [u8; 32], bk: IcacheBarrierKind) -> Self {
+        Self {
+            region_id: r,
+            byte_len: len,
+            page_aligned_len: pal,
+            code_blake3: b3,
+            icache_flush_witness: IcacheFlushWitness {
+                region_id: r,
+                byte_len: len,
+                code_blake3: b3,
+                barrier_kind: bk,
+            },
+        }
+    }
     #[cfg(feature = "audited-os-exec-port")]
     pub fn from_audited_os_seal(
         region_id: ExecRegionId,
@@ -321,27 +282,24 @@ impl SealedExecRegion {
         page_aligned_len: usize,
         code_blake3: [u8; 32],
         barrier_kind: IcacheBarrierKind,
-    ) -> Result<Self, ExecMemoryError> {
-        ensure!(
+    ) -> Result<Self, EME> {
+        echk!(
             !matches!(barrier_kind, IcacheBarrierKind::Simulated),
-            ExecMemoryError::new(E_EXEC_MEM_WX_FORBIDDEN, "requires real HW barrier")
+            E_EXEC_MEM_WX_FORBIDDEN,
+            "HW"
         );
-        ensure!(
+        echk!(
             byte_len != 0 && page_aligned_len >= byte_len,
-            ExecMemoryError::new(E_EXEC_MEM_ZERO_SIZE, "bad seal sizes")
+            E_EXEC_MEM_ZERO_SIZE,
+            "sizes"
         );
-        Ok(Self {
+        Ok(Self::mk(
             region_id,
             byte_len,
             page_aligned_len,
             code_blake3,
-            icache_flush_witness: IcacheFlushWitness {
-                region_id,
-                byte_len,
-                code_blake3,
-                barrier_kind,
-            },
-        })
+            barrier_kind,
+        ))
     }
 }
 /// ```compile_fail,E0308
@@ -359,23 +317,15 @@ pub fn wx_mark_tlb_flushed_with_witness(
     )
 }
 pub trait ExecMemoryPort {
-    fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, ExecMemoryError>;
-    fn write_code(
-        &mut self,
-        region: ExecRegionId,
-        offset: usize,
-        bytes: &[u8],
-    ) -> Result<(), ExecMemoryError>;
-    fn seal_rx_and_flush(
-        &mut self,
-        region: ExecRegionId,
-    ) -> Result<SealedExecRegion, ExecMemoryError>;
-    fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError>;
+    fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, EME>;
+    fn write_code(&mut self, region: ExecRegionId, offset: usize, bytes: &[u8]) -> Result<(), EME>;
+    fn seal_rx_and_flush(&mut self, region: ExecRegionId) -> Result<SealedExecRegion, EME>;
+    fn region_state(&self, region: ExecRegionId) -> Result<S, EME>;
 }
 #[derive(Debug)]
-struct SimulatedWxRegion {
-    state: WxPageState,
-    requested_len: usize,
+struct SimRegion {
+    state: S,
+    len: usize,
     pages: Vec<u8>,
 }
 #[derive(Debug)]
@@ -384,13 +334,10 @@ pub struct SimulatedWxMemoryPort {
     max_total_bytes: usize,
     allocated_bytes: usize,
     next_id: u64,
-    regions: BTreeMap<ExecRegionId, SimulatedWxRegion>,
+    regions: BTreeMap<ExecRegionId, SimRegion>,
 }
-fn unknown_region(r: ExecRegionId) -> ExecMemoryError {
-    ExecMemoryError::new(
-        E_EXEC_MEM_UNKNOWN_REGION,
-        format!("unknown region {}", r.raw()),
-    )
+fn unk(r: ExecRegionId) -> EME {
+    emerr(E_EXEC_MEM_UNKNOWN_REGION, format!("unknown {}", r.raw()))
 }
 impl SimulatedWxMemoryPort {
     pub const DEFAULT_PAGE_SIZE: usize = 4096;
@@ -406,110 +353,81 @@ impl SimulatedWxMemoryPort {
     pub const fn allocated_bytes(&self) -> usize {
         self.allocated_bytes
     }
-    pub fn read_sealed_bytes(&self, region: ExecRegionId) -> Result<&[u8], ExecMemoryError> {
-        let e = self
-            .regions
-            .get(&region)
-            .ok_or_else(|| unknown_region(region))?;
-        match e.state {
-            WxPageState::RxClean => Ok(&e.pages[..e.requested_len]),
-            WxPageState::RwNx => Err(ExecMemoryError::new(
-                E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN,
-                "region not sealed",
-            )),
-        }
+    fn get(&self, r: ExecRegionId) -> Result<&SimRegion, EME> {
+        self.regions.get(&r).ok_or_else(|| unk(r))
+    }
+    fn get_mut(&mut self, r: ExecRegionId) -> Result<&mut SimRegion, EME> {
+        self.regions.get_mut(&r).ok_or_else(|| unk(r))
+    }
+    pub fn read_sealed_bytes(&self, r: ExecRegionId) -> Result<&[u8], EME> {
+        let e = self.get(r)?;
+        echk!(
+            matches!(e.state, S::RxClean),
+            E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN,
+            "unsealed"
+        );
+        Ok(&e.pages[..e.len])
     }
 }
 impl ExecMemoryPort for SimulatedWxMemoryPort {
-    fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, ExecMemoryError> {
-        ensure!(
-            byte_len != 0,
-            ExecMemoryError::new(E_EXEC_MEM_ZERO_SIZE, "zero alloc")
-        );
-        let cap_err = |m: &str| ExecMemoryError::new(E_EXEC_MEM_CAPACITY_EXCEEDED, m);
-        let aligned = match byte_len % self.page_size {
-            0 => byte_len,
-            rem => byte_len
-                .checked_add(self.page_size - rem)
-                .ok_or_else(|| cap_err("align overflow"))?,
+    fn alloc_rw_pages(&mut self, len: usize) -> Result<ExecRegionId, EME> {
+        echk!(len != 0, E_EXEC_MEM_ZERO_SIZE, "zero");
+        let cap = |m: &str| emerr(E_EXEC_MEM_CAPACITY_EXCEEDED, m);
+        let aligned = match len % self.page_size {
+            0 => len,
+            r => len
+                .checked_add(self.page_size - r)
+                .ok_or_else(|| cap("align"))?,
         };
-        let new_total = self
+        let total = self
             .allocated_bytes
             .checked_add(aligned)
-            .ok_or_else(|| cap_err("alloc overflow"))?;
-        ensure!(new_total <= self.max_total_bytes, cap_err("pool exceeded"));
+            .ok_or_else(|| cap("ovf"))?;
+        ensure!(total <= self.max_total_bytes, cap("pool"));
         let id = ExecRegionId(self.next_id);
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or_else(|| cap_err("id overflow"))?;
-        self.allocated_bytes = new_total;
+        self.next_id = self.next_id.checked_add(1).ok_or_else(|| cap("id"))?;
+        self.allocated_bytes = total;
         self.regions.insert(
             id,
-            SimulatedWxRegion {
-                state: WxPageState::RwNx,
-                requested_len: byte_len,
+            SimRegion {
+                state: S::RwNx,
+                len,
                 pages: vec![0u8; aligned],
             },
         );
         Ok(id)
     }
-    fn write_code(
-        &mut self,
-        region: ExecRegionId,
-        offset: usize,
-        bytes: &[u8],
-    ) -> Result<(), ExecMemoryError> {
-        let e = self
-            .regions
-            .get_mut(&region)
-            .ok_or_else(|| unknown_region(region))?;
-        ensure!(
-            !matches!(e.state, WxPageState::RxClean),
-            ExecMemoryError::new(E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN, "write on RxClean")
+    fn write_code(&mut self, r: ExecRegionId, off: usize, bytes: &[u8]) -> Result<(), EME> {
+        let e = self.get_mut(r)?;
+        echk!(
+            !matches!(e.state, S::RxClean),
+            E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN,
+            "RxClean"
         );
-        let end = offset
+        let end = off
             .checked_add(bytes.len())
-            .ok_or_else(|| ExecMemoryError::new(E_EXEC_MEM_OUT_OF_BOUNDS, "write overflow"))?;
-        ensure!(
-            end <= e.requested_len,
-            ExecMemoryError::new(E_EXEC_MEM_OUT_OF_BOUNDS, "write OOB")
-        );
-        e.pages[offset..end].copy_from_slice(bytes);
+            .ok_or_else(|| emerr(E_EXEC_MEM_OUT_OF_BOUNDS, "ovf"))?;
+        echk!(end <= e.len, E_EXEC_MEM_OUT_OF_BOUNDS, "OOB");
+        e.pages[off..end].copy_from_slice(bytes);
         Ok(())
     }
-    fn seal_rx_and_flush(
-        &mut self,
-        region: ExecRegionId,
-    ) -> Result<SealedExecRegion, ExecMemoryError> {
-        let e = self
-            .regions
-            .get_mut(&region)
-            .ok_or_else(|| unknown_region(region))?;
-        ensure!(
-            !matches!(e.state, WxPageState::RxClean),
-            ExecMemoryError::new(E_EXEC_MEM_ALREADY_SEALED, "already sealed")
+    fn seal_rx_and_flush(&mut self, r: ExecRegionId) -> Result<SealedExecRegion, EME> {
+        let e = self.get_mut(r)?;
+        echk!(
+            !matches!(e.state, S::RxClean),
+            E_EXEC_MEM_ALREADY_SEALED,
+            "sealed"
         );
-        e.state = WxPageState::RxClean;
-        let code_blake3 = blake3_bytes(&e.pages[..e.requested_len]);
-        Ok(SealedExecRegion {
-            region_id: region,
-            byte_len: e.requested_len,
-            page_aligned_len: e.pages.len(),
-            code_blake3,
-            icache_flush_witness: IcacheFlushWitness {
-                region_id: region,
-                byte_len: e.requested_len,
-                code_blake3,
-                barrier_kind: IcacheBarrierKind::Simulated,
-            },
-        })
+        e.state = S::RxClean;
+        Ok(SealedExecRegion::mk(
+            r,
+            e.len,
+            e.pages.len(),
+            blake3_bytes(&e.pages[..e.len]),
+            IcacheBarrierKind::Simulated,
+        ))
     }
-    fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError> {
-        Ok(self
-            .regions
-            .get(&region)
-            .ok_or_else(|| unknown_region(region))?
-            .state)
+    fn region_state(&self, r: ExecRegionId) -> Result<S, EME> {
+        Ok(self.get(r)?.state)
     }
 }

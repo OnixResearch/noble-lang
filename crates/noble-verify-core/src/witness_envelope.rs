@@ -6,9 +6,11 @@ use alloc::{
     vec::Vec,
 };
 use core::fmt::Write as _;
-use mini_json::*;
-pub const WITNESS_ENVELOPE_SCHEMA_V1: &str = "noble-witness-envelope/v1";
-pub const WITNESS_ENVELOPE_DIGEST_DOMAIN: &str = "noble-witness-envelope-digest/v1";
+use mini_json::{escape_json_string as esc, *};
+pub_strs!(
+    WITNESS_ENVELOPE_SCHEMA_V1 = "noble-witness-envelope/v1",
+    WITNESS_ENVELOPE_DIGEST_DOMAIN = "noble-witness-envelope-digest/v1",
+);
 pub const MAX_STRICT_JSON_DEPTH: usize = 32;
 pub_err_codes!(
     E_WITNESS_UNSUPPORTED_VERSION,
@@ -17,7 +19,8 @@ pub_err_codes!(
     E_WITNESS_MISSING_FIELD,
     E_WITNESS_INVALID_VALUE
 );
-define_coded_error!(WitnessEnvelopeError);
+define_coded_error!(WitnessEnvelopeError, fn werr_e);
+use WitnessEnvelopeError as WE;
 pub mod mini_json {
     use super::MAX_STRICT_JSON_DEPTH;
     use crate::{
@@ -38,6 +41,7 @@ pub mod mini_json {
         IntegerOverflow(String),
         DepthExceeded,
     }
+    use MiniJsonError as M;
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum JsonValue {
         Null,
@@ -47,132 +51,151 @@ pub mod mini_json {
         Array(Vec<JsonValue>),
         Object(BTreeMap<String, JsonValue>),
     }
+    macro_rules! jv_as {
+        ($($m:ident : $r:ty => $v:ident $l:literal),+ $(,)?) => {
+            $(pub fn $m(&self) -> Result<$r, M> {
+                match self {
+                    Self::$v(x) => Ok(x),
+                    _ => Err(M::Syntax(concat!("expected ", $l).into())),
+                }
+            })+
+        };
+    }
     impl JsonValue {
-        pub fn as_object(&self) -> Result<&BTreeMap<String, JsonValue>, MiniJsonError> {
-            match self {
-                Self::Object(m) => Ok(m),
-                _ => Err(MiniJsonError::Syntax("expected object".into())),
-            }
-        }
-        pub fn as_array(&self) -> Result<&[JsonValue], MiniJsonError> {
-            match self {
-                Self::Array(a) => Ok(a),
-                _ => Err(MiniJsonError::Syntax("expected array".into())),
-            }
-        }
-        pub fn as_str(&self) -> Result<&str, MiniJsonError> {
-            match self {
-                Self::Str(s) => Ok(s.as_str()),
-                _ => Err(MiniJsonError::Syntax("expected string".into())),
-            }
-        }
-        pub fn as_u64_strict(&self) -> Result<u64, MiniJsonError> {
+        jv_as!(
+            as_object: &BTreeMap<String, JsonValue> => Object "object",
+            as_array: &[JsonValue] => Array "array",
+            as_str: &str => Str "string",
+        );
+        pub fn as_u64_strict(&self) -> Result<u64, M> {
             match self {
                 Self::IntRaw(s) | Self::Str(s) => parse_u64_decimal_strict(s),
-                _ => Err(MiniJsonError::Syntax("expected u64".into())),
+                _ => Err(M::Syntax("expected u64".into())),
             }
         }
-        pub fn as_u32_strict(&self) -> Result<u32, MiniJsonError> {
+        pub fn as_u32_strict(&self) -> Result<u32, M> {
             let v = self.as_u64_strict()?;
-            u32::try_from(v).map_err(|_| MiniJsonError::IntegerOverflow(format!("`{v}` > u32")))
+            u32::try_from(v).map_err(|_| M::IntegerOverflow(format!("`{v}`>u32")))
         }
     }
-    pub fn parse_u64_decimal_strict(raw: &str) -> Result<u64, MiniJsonError> {
+    pub fn parse_u64_decimal_strict(raw: &str) -> Result<u64, M> {
         parse_strict_u64_decimal(raw.as_bytes()).map_err(|e| match e {
             StrictJsonCoreError::NegativeInteger | StrictJsonCoreError::IntegerOverflow => {
-                MiniJsonError::IntegerOverflow(format!("`{raw}` OOB"))
+                M::IntegerOverflow(format!("`{raw}` OOB"))
             }
-            _ => MiniJsonError::Syntax(format!("bad decimal `{raw}` ({e:?})")),
+            _ => M::Syntax(format!("decimal `{raw}` ({e:?})")),
         })
     }
     pub fn escape_json_string(s: &str) -> String {
-        let mut out = String::with_capacity(s.len().saturating_add(2));
-        out.push('"');
+        let mut o = String::with_capacity(s.len().saturating_add(2));
+        o.push('"');
         for ch in s.chars() {
             match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                c => out.push(c),
+                '"' => o.push_str("\\\""),
+                '\\' => o.push_str("\\\\"),
+                '\n' => o.push_str("\\n"),
+                '\r' => o.push_str("\\r"),
+                '\t' => o.push_str("\\t"),
+                c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+                c => o.push(c),
             }
         }
-        out.push('"');
-        out
+        o.push('"');
+        o
     }
-    fn map_cur(err: OptionBNoStdError) -> MiniJsonError {
+    fn map_cur(err: OptionBNoStdError) -> M {
         err.message
             .split("DuplicateKey: duplicate JSON key `")
             .nth(1)
             .and_then(|r| r.strip_suffix('`'))
             .map_or_else(
-                || MiniJsonError::Syntax(err.message.clone()),
-                |k| MiniJsonError::DuplicateKey(k.to_string()),
+                || M::Syntax(err.message.clone()),
+                |k| M::DuplicateKey(k.to_string()),
             )
     }
-    fn parse_val(cur: &mut NdjsonCursor<'_>, d: usize) -> Result<JsonValue, MiniJsonError> {
+    fn parse_val(cur: &mut NdjsonCursor<'_>, d: usize) -> Result<JsonValue, M> {
+        use JsonValue as J;
         cur.skip_ws();
-        match cur
-            .peek()
-            .ok_or_else(|| MiniJsonError::Syntax("unexpected EOF".into()))?
-        {
+        let nd = || check_json_depth(d, MAX_STRICT_JSON_DEPTH).map_err(|_| M::DepthExceeded);
+        match cur.peek().ok_or_else(|| M::Syntax("EOF".into()))? {
             b'{' => {
-                let n = check_json_depth(d, MAX_STRICT_JSON_DEPTH)
-                    .map_err(|_| MiniJsonError::DepthExceeded)?;
-                let mut m = BTreeMap::new();
+                let (n, mut m) = (nd()?, BTreeMap::new());
                 cur.parse_object_with(n, &map_cur, |c, k| {
                     m.insert(k.to_string(), parse_val(c, n)?);
                     Ok(())
                 })?;
-                Ok(JsonValue::Object(m))
+                Ok(J::Object(m))
             }
             b'[' => {
-                let n = check_json_depth(d, MAX_STRICT_JSON_DEPTH)
-                    .map_err(|_| MiniJsonError::DepthExceeded)?;
-                let mut a = Vec::new();
+                let (n, mut a) = (nd()?, Vec::new());
                 cur.parse_array_with(n, &map_cur, |c, _| {
                     a.push(parse_val(c, n)?);
                     Ok(())
                 })?;
-                Ok(JsonValue::Array(a))
+                Ok(J::Array(a))
             }
             b'"' => cur
                 .parse_string_cow()
-                .map(|s| JsonValue::Str(s.into_owned()))
+                .map(|s| J::Str(s.into_owned()))
                 .map_err(map_cur),
-            b't' | b'f' => cur.parse_bool().map(JsonValue::Bool).map_err(map_cur),
-            b'n' => cur.parse_null().map(|()| JsonValue::Null).map_err(map_cur),
+            b't' | b'f' => cur.parse_bool().map(J::Bool).map_err(map_cur),
+            b'n' => cur.parse_null().map(|()| J::Null).map_err(map_cur),
             b'-' | b'0'..=b'9' => cur
                 .parse_int_raw_token()
-                .map(|s| JsonValue::IntRaw(s.to_string()))
-                .map_err(|e| MiniJsonError::Syntax(format!("bad int: {e:?}"))),
-            b => Err(MiniJsonError::Syntax(format!("unexpected 0x{b:02x}"))),
+                .map(|s| J::IntRaw(s.to_string()))
+                .map_err(|e| M::Syntax(format!("int: {e:?}"))),
+            b => Err(M::Syntax(format!("0x{b:02x}"))),
         }
     }
-    pub fn parse_strict_json(input: &str) -> Result<JsonValue, MiniJsonError> {
+    pub fn parse_strict_json(input: &str) -> Result<JsonValue, M> {
         let dup = match validate_strict_json_document(input.as_bytes(), MAX_STRICT_JSON_DEPTH) {
             Ok(()) => false,
-            Err(StrictJsonCoreError::DepthExceeded) => return Err(MiniJsonError::DepthExceeded),
+            Err(StrictJsonCoreError::DepthExceeded) => return Err(M::DepthExceeded),
             Err(StrictJsonCoreError::DuplicateKey) => true,
-            Err(e) => return Err(MiniJsonError::Syntax(format!("strict JSON: {e:?}"))),
+            Err(e) => return Err(M::Syntax(format!("JSON: {e:?}"))),
         };
         let mut cur = NdjsonCursor::new(input, 1);
-        let value = parse_val(&mut cur, 0)?;
+        let v = parse_val(&mut cur, 0)?;
         cur.expect_eof().map_err(map_cur)?;
         if dup {
-            return Err(MiniJsonError::DuplicateKey(String::new()));
+            return Err(M::DuplicateKey(String::new()));
         }
-        Ok(value)
+        Ok(v)
     }
     pub(crate) trait JsonErrMap: Sized {
-        fn from_json(err: MiniJsonError) -> Self;
+        fn from_json(err: M) -> Self;
         fn missing(key: &str, ctx: &str) -> Self;
         fn unknown(key: &str, ctx: &str) -> Self;
     }
+    macro_rules! impl_json_err_map {
+        ($ty:ty, dup: $dup:expr, depth: $dep:expr, ovf: $ovf:expr, syn: $syn:expr, miss: $miss:expr, unk: $unk:expr) => {
+            impl $crate::witness_envelope::mini_json::JsonErrMap for $ty {
+                fn from_json(err: $crate::witness_envelope::mini_json::MiniJsonError) -> Self {
+                    use $crate::witness_envelope::mini_json::MiniJsonError as J;
+                    match err {
+                        J::DuplicateKey(k) => Self::new($dup, alloc::format!("dup `{k}`")),
+                        J::DepthExceeded => Self::new($dep, "depth"),
+                        J::IntegerOverflow(m) => Self::new($ovf, m),
+                        J::Syntax(m) => Self::new($syn, m),
+                    }
+                }
+                fn missing(k: &str, c: &str) -> Self {
+                    Self::new($miss, alloc::format!("missing `{k}` in {c}"))
+                }
+                fn unknown(k: &str, c: &str) -> Self {
+                    Self::new($unk, alloc::format!("unknown `{k}` in {c}"))
+                }
+            }
+        };
+    }
+    pub(crate) use impl_json_err_map;
     #[derive(Clone, Copy)]
     pub(crate) struct StrictObj<'a>(pub &'a BTreeMap<String, JsonValue>, pub &'a str);
+    macro_rules! obj_get {
+        ($($m:ident : $r:ty => $f:path),+ $(,)?) => {
+            $(pub(crate) fn $m<E: JsonErrMap>(self, k: &str) -> Result<$r, E> { self.get_as(k, $f) })+
+        };
+    }
     impl<'a> StrictObj<'a> {
         pub(crate) fn from_val<E: JsonErrMap>(
             v: &'a JsonValue,
@@ -192,24 +215,18 @@ pub mod mini_json {
         pub(crate) fn get_as<T, E: JsonErrMap>(
             self,
             k: &str,
-            f: fn(&'a JsonValue) -> Result<T, MiniJsonError>,
+            f: fn(&'a JsonValue) -> Result<T, M>,
         ) -> Result<T, E> {
             f(self.req(k)?).map_err(E::from_json)
         }
-        pub(crate) fn str_ref<E: JsonErrMap>(self, k: &str) -> Result<&'a str, E> {
-            self.get_as(k, JsonValue::as_str)
-        }
+        obj_get!(
+            str_ref: &'a str => JsonValue::as_str,
+            u64: u64 => JsonValue::as_u64_strict,
+            u32: u32 => JsonValue::as_u32_strict,
+            arr: &'a [JsonValue] => JsonValue::as_array,
+        );
         pub(crate) fn string<E: JsonErrMap>(self, k: &str) -> Result<String, E> {
             self.str_ref(k).map(str::to_string)
-        }
-        pub(crate) fn u64<E: JsonErrMap>(self, k: &str) -> Result<u64, E> {
-            self.get_as(k, JsonValue::as_u64_strict)
-        }
-        pub(crate) fn u32<E: JsonErrMap>(self, k: &str) -> Result<u32, E> {
-            self.get_as(k, JsonValue::as_u32_strict)
-        }
-        pub(crate) fn arr<E: JsonErrMap>(self, k: &str) -> Result<&'a [JsonValue], E> {
-            self.get_as(k, JsonValue::as_array)
         }
         pub(crate) fn opt_with<T, E: JsonErrMap>(
             self,
@@ -223,28 +240,16 @@ pub mod mini_json {
         }
     }
 }
-impl JsonErrMap for WitnessEnvelopeError {
-    fn from_json(err: MiniJsonError) -> Self {
-        match err {
-            MiniJsonError::DuplicateKey(k) => {
-                Self::new(E_WITNESS_DUPLICATE_FIELD, format!("dup field `{k}`"))
-            }
-            MiniJsonError::DepthExceeded => {
-                Self::new(E_WITNESS_INVALID_VALUE, "JSON depth exceeded")
-            }
-            MiniJsonError::IntegerOverflow(m) | MiniJsonError::Syntax(m) => {
-                Self::new(E_WITNESS_INVALID_VALUE, m)
-            }
-        }
-    }
-    fn missing(k: &str, ctx: &str) -> Self {
-        Self::new(E_WITNESS_MISSING_FIELD, format!("missing `{k}` in {ctx}"))
-    }
-    fn unknown(k: &str, ctx: &str) -> Self {
-        Self::new(E_WITNESS_UNKNOWN_FIELD, format!("unknown `{k}` in {ctx}"))
-    }
-}
-fn w_arr<T>(items: &[T], out: &mut String, mut f: impl FnMut(&T, &mut String)) {
+impl_json_err_map!(
+    WE,
+    dup: E_WITNESS_DUPLICATE_FIELD,
+    depth: E_WITNESS_INVALID_VALUE,
+    ovf: E_WITNESS_INVALID_VALUE,
+    syn: E_WITNESS_INVALID_VALUE,
+    miss: E_WITNESS_MISSING_FIELD,
+    unk: E_WITNESS_UNKNOWN_FIELD
+);
+pub(crate) fn w_arr<T>(items: &[T], out: &mut String, mut f: impl FnMut(&T, &mut String)) {
     out.push('[');
     for (i, x) in items.iter().enumerate() {
         if i > 0 {
@@ -261,25 +266,25 @@ fn w_opt<T>(out: &mut String, lbl: &str, opt: &Option<T>, f: fn(&T, &mut String)
         Some(v) => f(v, out),
     }
 }
-fn check_schema(s: &str) -> Result<(), WitnessEnvelopeError> {
+fn chk_schema(s: &str) -> Result<(), WE> {
     ensure!(
         s == WITNESS_ENVELOPE_SCHEMA_V1,
-        WitnessEnvelopeError::new(E_WITNESS_UNSUPPORTED_VERSION, format!("bad schema `{s}`"))
+        werr_e(E_WITNESS_UNSUPPORTED_VERSION, format!("schema `{s}`"))
     );
     Ok(())
 }
-fn check_ne(s: &str, msg: &'static str) -> Result<(), WitnessEnvelopeError> {
-    ensure!(
-        !s.is_empty(),
-        WitnessEnvelopeError::new(E_WITNESS_INVALID_VALUE, msg)
-    );
+fn chk_ne(s: &str, m: &'static str) -> Result<(), WE> {
+    ensure!(!s.is_empty(), werr_e(E_WITNESS_INVALID_VALUE, m));
     Ok(())
 }
-fn parse_arr<T>(
+fn obj<'a>(v: &'a JsonValue, ks: &[&str], ctx: &'a str) -> Result<StrictObj<'a>, WE> {
+    StrictObj::from_val(v, ks, ctx)
+}
+fn p_arr<T>(
     o: StrictObj<'_>,
     k: &str,
-    f: impl Fn(&JsonValue) -> Result<T, WitnessEnvelopeError>,
-) -> Result<Vec<T>, WitnessEnvelopeError> {
+    f: impl Fn(&JsonValue) -> Result<T, WE>,
+) -> Result<Vec<T>, WE> {
     o.arr(k)?.iter().map(f).collect()
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,58 +295,52 @@ pub enum SlotLocationKind {
     Folded,
     Dead,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SlotWitnessEntry {
-    pub slot: u32,
-    pub location: SlotLocationKind,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AllocationWitness {
-    pub frame_bytes: u64,
-    pub saved_callee_regs: Vec<String>,
-    pub slots: Vec<SlotWitnessEntry>,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RewriteSite {
-    pub offset: u64,
-    pub original_len: u32,
-    pub rewritten_len: u32,
-    pub rule_id: String,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RewriteWitness {
-    pub pass_name: String,
-    pub rewritten_sites: Vec<RewriteSite>,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CalleeDependencyEntry {
-    pub symbol: String,
-    pub artifact_blake3_hex: String,
-    pub call_offset: u64,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DependencyWitness {
-    pub callees: Vec<CalleeDependencyEntry>,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FragmentLayoutEntry {
-    pub offset: u64,
-    pub len: u64,
-    pub jump_targets: Vec<u64>,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LayoutWitness {
-    pub text_bytes: u64,
-    pub epilogue_offset: u64,
-    pub fragments: Vec<FragmentLayoutEntry>,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WitnessEnvelopeV1 {
-    pub schema: String,
-    pub allocation: Option<AllocationWitness>,
-    pub rewrite: Option<RewriteWitness>,
-    pub dependency: Option<DependencyWitness>,
-    pub layout: Option<LayoutWitness>,
+use SlotLocationKind as SL;
+pub_structs! {
+    pub struct SlotWitnessEntry {
+        slot: u32,
+        location: SlotLocationKind,
+    }
+    pub struct AllocationWitness {
+        frame_bytes: u64,
+        saved_callee_regs: Vec<String>,
+        slots: Vec<SlotWitnessEntry>,
+    }
+    pub struct RewriteSite {
+        offset: u64,
+        original_len: u32,
+        rewritten_len: u32,
+        rule_id: String,
+    }
+    pub struct RewriteWitness {
+        pass_name: String,
+        rewritten_sites: Vec<RewriteSite>,
+    }
+    pub struct CalleeDependencyEntry {
+        symbol: String,
+        artifact_blake3_hex: String,
+        call_offset: u64,
+    }
+    pub struct DependencyWitness {
+        callees: Vec<CalleeDependencyEntry>,
+    }
+    pub struct FragmentLayoutEntry {
+        offset: u64,
+        len: u64,
+        jump_targets: Vec<u64>,
+    }
+    pub struct LayoutWitness {
+        text_bytes: u64,
+        epilogue_offset: u64,
+        fragments: Vec<FragmentLayoutEntry>,
+    }
+    pub struct WitnessEnvelopeV1 {
+        schema: String,
+        allocation: Option<AllocationWitness>,
+        rewrite: Option<RewriteWitness>,
+        dependency: Option<DependencyWitness>,
+        layout: Option<LayoutWitness>,
+    }
 }
 impl WitnessEnvelopeV1 {
     pub fn new(
@@ -358,7 +357,7 @@ impl WitnessEnvelopeV1 {
             layout,
         }
     }
-    pub fn validate(&self) -> Result<(), WitnessEnvelopeError> {
+    pub fn validate(&self) -> Result<(), WE> {
         let Self {
             schema,
             allocation,
@@ -366,44 +365,43 @@ impl WitnessEnvelopeV1 {
             dependency,
             layout,
         } = self;
-        check_schema(schema)?;
+        chk_schema(schema)?;
         if let Some(a) = allocation {
-            for r in &a.saved_callee_regs {
-                check_ne(r, "empty saved_callee_regs")?;
-            }
-            for e in &a.slots {
-                if let SlotLocationKind::Reg(ref reg) = e.location {
-                    check_ne(reg, "empty slot reg")?;
-                }
-            }
+            a.saved_callee_regs
+                .iter()
+                .try_for_each(|r| chk_ne(r, "empty reg"))?;
+            a.slots.iter().try_for_each(|e| match e.location {
+                SL::Reg(ref r) => chk_ne(r, "empty slot reg"),
+                _ => Ok(()),
+            })?;
         }
         if let Some(rw) = rewrite {
-            check_ne(&rw.pass_name, "empty pass_name")?;
-            for s in &rw.rewritten_sites {
-                check_ne(&s.rule_id, "empty rule_id")?;
-            }
+            chk_ne(&rw.pass_name, "empty pass")?;
+            rw.rewritten_sites
+                .iter()
+                .try_for_each(|s| chk_ne(&s.rule_id, "empty rule"))?;
         }
-        if let Some(dep) = dependency {
+        if let Some(d) = dependency {
             ensure!(
-                dep.callees
+                d.callees
                     .iter()
                     .all(|c| !c.symbol.is_empty() && c.artifact_blake3_hex.len() == 64),
-                WitnessEnvelopeError::new(E_WITNESS_INVALID_VALUE, "bad callee entry")
+                werr_e(E_WITNESS_INVALID_VALUE, "callee")
             );
         }
-        if let Some(lay) = layout {
+        if let Some(l) = layout {
             ensure!(
-                lay.fragments.iter().all(|f| f.len != 0),
-                WitnessEnvelopeError::new(E_WITNESS_INVALID_VALUE, "zero fragment")
+                l.fragments.iter().all(|f| f.len != 0),
+                werr_e(E_WITNESS_INVALID_VALUE, "zero frag")
             );
         }
         Ok(())
     }
-    pub fn digest_blake3(&self) -> Result<[u8; 32], WitnessEnvelopeError> {
+    pub fn digest_blake3(&self) -> Result<[u8; 32], WE> {
         self.validate()?;
-        let mut h = hash_domain(WITNESS_ENVELOPE_DIGEST_DOMAIN);
-        hash_len_str(&mut h, &self.to_canonical_json());
-        Ok(*h.finalize().as_bytes())
+        Ok(H::dom(WITNESS_ENVELOPE_DIGEST_DOMAIN)
+            .ls(&self.to_canonical_json())
+            .fin())
     }
     pub fn to_canonical_json(&self) -> String {
         let Self {
@@ -413,35 +411,35 @@ impl WitnessEnvelopeV1 {
             dependency,
             layout,
         } = self;
-        let mut out = format!("{{\"schema\":{}", escape_json_string(schema));
-        w_opt(&mut out, ",\"allocation\":", allocation, write_alloc);
-        w_opt(&mut out, ",\"rewrite\":", rewrite, write_rw);
-        w_opt(&mut out, ",\"dependency\":", dependency, write_dep);
-        w_opt(&mut out, ",\"layout\":", layout, write_lay);
-        out.push('}');
-        out
+        let mut o = format!("{{\"schema\":{}", esc(schema));
+        w_opt(&mut o, ",\"allocation\":", allocation, w_alloc);
+        w_opt(&mut o, ",\"rewrite\":", rewrite, w_rw);
+        w_opt(&mut o, ",\"dependency\":", dependency, w_dep);
+        w_opt(&mut o, ",\"layout\":", layout, w_lay);
+        o.push('}');
+        o
     }
-    pub fn from_strict_json(raw: &str) -> Result<Self, WitnessEnvelopeError> {
-        let root = parse_strict_json(raw).map_err(WitnessEnvelopeError::from_json)?;
-        let o = StrictObj::from_val(
+    pub fn from_strict_json(raw: &str) -> Result<Self, WE> {
+        let root = parse_strict_json(raw).map_err(WE::from_json)?;
+        let o = obj(
             &root,
             &["schema", "allocation", "rewrite", "dependency", "layout"],
-            "witness envelope",
+            "envelope",
         )?;
         let schema = o.string("schema")?;
-        check_schema(&schema)?;
+        chk_schema(&schema)?;
         let env = Self {
             schema,
-            allocation: o.opt_with("allocation", parse_alloc)?,
-            rewrite: o.opt_with("rewrite", parse_rw)?,
-            dependency: o.opt_with("dependency", parse_dep)?,
-            layout: o.opt_with("layout", parse_lay)?,
+            allocation: o.opt_with("allocation", p_alloc)?,
+            rewrite: o.opt_with("rewrite", p_rw)?,
+            dependency: o.opt_with("dependency", p_dep)?,
+            layout: o.opt_with("layout", p_lay)?,
         };
         env.validate()?;
         Ok(env)
     }
 }
-fn write_alloc(
+fn w_alloc(
     AllocationWitness {
         frame_bytes,
         saved_callee_regs,
@@ -453,84 +451,75 @@ fn write_alloc(
         out,
         "{{\"frame_bytes\":{frame_bytes},\"saved_callee_regs\":"
     );
-    w_arr(saved_callee_regs, out, |r, o| {
-        o.push_str(&escape_json_string(r))
-    });
+    w_arr(saved_callee_regs, out, |r, o| o.push_str(&esc(r)));
     out.push_str(",\"slots\":");
     w_arr(slots, out, |SlotWitnessEntry { slot, location }, o| {
         let _ = write!(o, "{{\"slot\":{slot},\"kind\":");
         match location {
-            SlotLocationKind::Reg(r) => {
-                let _ = write!(o, "\"reg\",\"reg\":{}}}", escape_json_string(r));
+            SL::Reg(r) => {
+                let _ = write!(o, "\"reg\",\"reg\":{}}}", esc(r));
             }
-            SlotLocationKind::Stack { rbp_offset } => {
+            SL::Stack { rbp_offset } => {
                 let _ = write!(o, "\"stack\",\"rbp_offset\":{rbp_offset}}}");
             }
-            SlotLocationKind::Const(v) => {
+            SL::Const(v) => {
                 let _ = write!(o, "\"const\",\"value\":{v}}}");
             }
-            SlotLocationKind::Folded => o.push_str("\"folded\"}"),
-            SlotLocationKind::Dead => o.push_str("\"dead\"}"),
+            SL::Folded => o.push_str("\"folded\"}"),
+            SL::Dead => o.push_str("\"dead\"}"),
         }
     });
     out.push('}');
 }
-fn parse_alloc(val: &JsonValue) -> Result<AllocationWitness, WitnessEnvelopeError> {
-    let o = StrictObj::from_val(
+fn p_alloc(val: &JsonValue) -> Result<AllocationWitness, WE> {
+    let o = obj(
         val,
         &["frame_bytes", "saved_callee_regs", "slots"],
         "allocation",
     )?;
-    let saved_callee_regs = parse_arr(o, "saved_callee_regs", |i| {
-        i.as_str()
-            .map(str::to_string)
-            .map_err(WitnessEnvelopeError::from_json)
+    let regs = p_arr(o, "saved_callee_regs", |i| {
+        i.as_str().map(str::to_string).map_err(WE::from_json)
     })?;
-    let slots = parse_arr(o, "slots", |item| {
-        let s = StrictObj(
-            item.as_object().map_err(WitnessEnvelopeError::from_json)?,
-            "slot",
-        );
-        let (slot, kind) = (s.u32("slot")?, s.str_ref("kind")?);
-        let location = match kind {
+    let slots = p_arr(o, "slots", |i| {
+        let s = StrictObj(i.as_object().map_err(WE::from_json)?, "slot");
+        let (slot, k) = (s.u32("slot")?, s.str_ref("kind")?);
+        let loc = match k {
             "reg" => {
                 s.check_keys(&["slot", "kind", "reg"])?;
-                SlotLocationKind::Reg(s.string("reg")?)
+                SL::Reg(s.string("reg")?)
             }
             "stack" => {
                 s.check_keys(&["slot", "kind", "rbp_offset"])?;
-                SlotLocationKind::Stack {
+                SL::Stack {
                     rbp_offset: s.u32("rbp_offset")?,
                 }
             }
             "const" => {
                 s.check_keys(&["slot", "kind", "value"])?;
-                SlotLocationKind::Const(s.u64("value")?)
+                SL::Const(s.u64("value")?)
             }
             "folded" | "dead" => {
                 s.check_keys(&["slot", "kind"])?;
-                if kind == "folded" {
-                    SlotLocationKind::Folded
+                if k == "folded" {
+                    SL::Folded
                 } else {
-                    SlotLocationKind::Dead
+                    SL::Dead
                 }
             }
-            other => {
-                return Err(WitnessEnvelopeError::new(
-                    E_WITNESS_INVALID_VALUE,
-                    format!("bad slot kind `{other}`"),
-                ))
-            }
+            x => return Err(werr_e(E_WITNESS_INVALID_VALUE, format!("slot `{x}`"))),
         };
-        Ok(SlotWitnessEntry { slot, location })
+        Ok(SlotWitnessEntry {
+            slot,
+            location: loc,
+        })
     })?;
     Ok(AllocationWitness {
         frame_bytes: o.u64("frame_bytes")?,
-        saved_callee_regs,
+        saved_callee_regs: regs,
         slots,
     })
 }
-fn write_rw(
+fn w_rw(
     RewriteWitness {
         pass_name,
         rewritten_sites,
@@ -540,7 +529,7 @@ fn write_rw(
     let _ = write!(
         out,
         "{{\"pass_name\":{},\"rewritten_sites\":",
-        escape_json_string(pass_name)
+        esc(pass_name)
     );
     w_arr(
         rewritten_sites,
@@ -556,21 +545,21 @@ fn write_rw(
                 o,
                 "{{\"offset\":{offset},\"original_len\":{original_len},\
                  \"rewritten_len\":{rewritten_len},\"rule_id\":{}}}",
-                escape_json_string(rule_id)
+                esc(rule_id)
             );
         },
     );
     out.push('}');
 }
-fn parse_rw(val: &JsonValue) -> Result<RewriteWitness, WitnessEnvelopeError> {
-    let o = StrictObj::from_val(val, &["pass_name", "rewritten_sites"], "rewrite")?;
+fn p_rw(val: &JsonValue) -> Result<RewriteWitness, WE> {
+    let o = obj(val, &["pass_name", "rewritten_sites"], "rewrite")?;
     Ok(RewriteWitness {
         pass_name: o.string("pass_name")?,
-        rewritten_sites: parse_arr(o, "rewritten_sites", |i| {
-            let s = StrictObj::from_val(
+        rewritten_sites: p_arr(o, "rewritten_sites", |i| {
+            let s = obj(
                 i,
                 &["offset", "original_len", "rewritten_len", "rule_id"],
-                "rewrite site",
+                "site",
             )?;
             Ok(RewriteSite {
                 offset: s.u64("offset")?,
@@ -581,7 +570,7 @@ fn parse_rw(val: &JsonValue) -> Result<RewriteWitness, WitnessEnvelopeError> {
         })?,
     })
 }
-fn write_dep(DependencyWitness { callees }: &DependencyWitness, out: &mut String) {
+fn w_dep(DependencyWitness { callees }: &DependencyWitness, out: &mut String) {
     out.push_str("{\"callees\":");
     w_arr(
         callees,
@@ -595,18 +584,18 @@ fn write_dep(DependencyWitness { callees }: &DependencyWitness, out: &mut String
             let _ = write!(
                 o,
                 "{{\"symbol\":{},\"artifact_blake3_hex\":{},\"call_offset\":{call_offset}}}",
-                escape_json_string(symbol),
-                escape_json_string(artifact_blake3_hex)
+                esc(symbol),
+                esc(artifact_blake3_hex)
             );
         },
     );
     out.push('}');
 }
-fn parse_dep(val: &JsonValue) -> Result<DependencyWitness, WitnessEnvelopeError> {
-    let o = StrictObj::from_val(val, &["callees"], "dependency")?;
+fn p_dep(val: &JsonValue) -> Result<DependencyWitness, WE> {
+    let o = obj(val, &["callees"], "dependency")?;
     Ok(DependencyWitness {
-        callees: parse_arr(o, "callees", |i| {
-            let c = StrictObj::from_val(
+        callees: p_arr(o, "callees", |i| {
+            let c = obj(
                 i,
                 &["symbol", "artifact_blake3_hex", "call_offset"],
                 "callee",
@@ -619,7 +608,7 @@ fn parse_dep(val: &JsonValue) -> Result<DependencyWitness, WitnessEnvelopeError>
         })?,
     })
 }
-fn write_lay(
+fn w_lay(
     LayoutWitness {
         text_bytes,
         epilogue_offset,
@@ -649,8 +638,8 @@ fn write_lay(
     );
     out.push('}');
 }
-fn parse_lay(val: &JsonValue) -> Result<LayoutWitness, WitnessEnvelopeError> {
-    let o = StrictObj::from_val(
+fn p_lay(val: &JsonValue) -> Result<LayoutWitness, WE> {
+    let o = obj(
         val,
         &["text_bytes", "epilogue_offset", "fragments"],
         "layout",
@@ -658,13 +647,13 @@ fn parse_lay(val: &JsonValue) -> Result<LayoutWitness, WitnessEnvelopeError> {
     Ok(LayoutWitness {
         text_bytes: o.u64("text_bytes")?,
         epilogue_offset: o.u64("epilogue_offset")?,
-        fragments: parse_arr(o, "fragments", |i| {
-            let f = StrictObj::from_val(i, &["offset", "len", "jump_targets"], "fragment")?;
+        fragments: p_arr(o, "fragments", |i| {
+            let f = obj(i, &["offset", "len", "jump_targets"], "fragment")?;
             Ok(FragmentLayoutEntry {
                 offset: f.u64("offset")?,
                 len: f.u64("len")?,
-                jump_targets: parse_arr(f, "jump_targets", |t| {
-                    t.as_u64_strict().map_err(WitnessEnvelopeError::from_json)
+                jump_targets: p_arr(f, "jump_targets", |t| {
+                    t.as_u64_strict().map_err(WE::from_json)
                 })?,
             })
         })?,
