@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-//! Minimal `#![no_std]` + `alloc` caller-import compatibility check plus crate-internal macros/hash helpers.
 use alloc::{format, string::String};
 pub const E_RECIPE_INVALID_DIGEST: &str = "E_RECIPE_INVALID_DIGEST"; pub const E_RECIPE_STALE_CALLER_CONTRACT: &str = "E_RECIPE_STALE_CALLER_CONTRACT";
 macro_rules! ensure { ($cond:expr, $err:expr) => { if !($cond) { return Err($err); } }; } pub(crate) use ensure;
