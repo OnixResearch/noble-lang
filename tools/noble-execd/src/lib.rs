@@ -59,3 +59,5 @@ pub const SOCKET_ENV_VAR: &str = "NOBLE_EXECD_SOCKET";
 pub const DAEMON_SCHEMA: &str = "noble-execd-rpc/v2";
 
 pub mod cap_trampoline;
+#[cfg(feature = "posix-host")]
+pub mod cap_trampoline_npkg;

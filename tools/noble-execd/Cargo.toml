@@ -18,6 +18,7 @@ unsafe_code = "forbid"
 default = ["posix-host"]
 posix-host = [
     "dep:noble-ca-fabric",
+    "dep:noble-embed",
     "dep:noble-store-core",
     "dep:noble-witness-check",
     "dep:noble-pcc",
@@ -55,9 +56,15 @@ name = "ca_fabric_eval_e2e"
 path = "tests/ca_fabric_eval_e2e.rs"
 required-features = ["posix-host"]
 
+[[test]]
+name = "cap_trampoline_npkg_v3_live_e2e"
+path = "tests/cap_trampoline_npkg_v3_live_e2e.rs"
+required-features = ["posix-host"]
+
 [dependencies]
 noble-verified-cores = { path = "../../crates/noble-verified-cores" }
 noble-ca-fabric = { path = "../noble-ca-fabric", default-features = false, optional = true }
+noble-embed = { path = "../../crates/noble-embed", optional = true }
 noble-store-core = { path = "../../crates/noble-store-core", optional = true }
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
