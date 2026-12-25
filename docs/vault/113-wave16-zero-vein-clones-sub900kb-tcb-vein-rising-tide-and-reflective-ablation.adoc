@@ -1,0 +1,45 @@
+= Wave 16: Zero Vein Clones (`0/0/0`) & Sub-900 KB Honest TCB, Rising-Tide Vein `.nssa` Reflection, Formal `W₁|_{D(f)} = W₂|_{D(f)}` Lean §17, and Live Store Ablation & `$ why` Provenance
+:scope: noble
+
+== 1. Summary
+
+Wave 16 closed two milestones simultaneously with **zero unverified TCB bloat**:
+
+1. **Zero-Clone, Sub-900 KB Honest Unverified TCB:** Collapsed the final 4 Vein clusters (`111 -> 27 -> 4 -> 0` clusters, `125 -> 0` matches, `1 -> 0` type clusters across all 60 TCB files) and cut another **`-22,280` real non-whitespace bytes** (`919,755 -> 897,475`, down **`-56.9%`** from `2,083,103` baseline `7cf777f1`, and **`39,786` honest `rustfmt` LOC** — under `40,000` LOC with `0` line-packing violations).
+2. **End-to-End Reflective Store-Node Discovery & Dependency-Cut Ablation Loop (Rising-Tide Upstream + Formal Proofs + Live CLI + Lattice DAG):** Fixed same-file nested-span false positives and added `--emit-store-promotions` (`vein-store-promotions/v1`) + `.nssa` block-local `$bN` SSA register renumbering upstream in `OnixResearch/vein`, formally proved `W₁|_{D(f)} = W₂|_{D(f)} ⇒ f(W₁) = f(W₂)` and reflective store-node extraction preservation in Lean 4.35 (`NobleOuroborosDagFunctor.lean` §17, `94 -> 98` theorems), implemented live `noble store ablate`, `noble store reflect`, and `noble spec why` with BLAKE3 provenance integrity, and wired them into `workflows/noble-self-dogfood-100x-rsi.ncl`.
+
+== 2. Rising-Tide Upstream Fix (`OnixResearch/vein`)
+
+* **`OnixResearch/vein` (`77484781809dff50845359ee274874590b633aa6`, pushed to `origin/main` & installed live):**
+  - Fixed same-file nested/overlapping span self-containment false positives (`spans_overlap_same_file`, `allow_nested_same_file_seams: false` by default) in `vein-core/{index.rs,cluster.rs,config.rs}`.
+  - Added block-local `$b0, $b1, ...` SSA register renumbering in `vein-core/src/lang/nssa.rs::extract_nssa_sub_blocks` so identical `.nssa` sub-blocks match across kernels regardless of earlier local register bindings.
+  - Added `--emit-store-promotions` (`vein-core/src/store_promotions.rs`, `schema: "vein-store-promotions/v1"`), surfacing **197 genuine disjoint `.nssa` store-node promotion candidates** across Noble's 122 kernels with `0` nested overlaps (including 5× duplicated Keccak-f[1600] across `keccak_f1600.nssa` + `lms_verify.nssa` saving `10,804` non-ws bytes, and 2× duplicated BLAKE3 compression across `blake3_compress.nssa` + `blake3_streaming_tree.nssa` saving `6,063` non-ws bytes).
+  - Verified: `663/663` `vein-core`, `157/157` `vein-cli`, `21/21` targeted CLI suites (incl. new `wave50_store_promotions_and_disjoint_spans`), `0` clippy warnings.
+
+== 3. Noble Commits & Receipts
+
+=== 3.1 Formal Lean 4.35 Section 17 (`512876a1`, `94 -> 98` Theorems)
+* Appended Section 17 to `verification/gpu-lower/proofs/NobleOuroborosDagFunctor.lean` (`EXHAUSTIVE_OK checked=816`, `flake.nix` `minDecls = 810`), proving 4 universal theorems depending ONLY on `[propext, Quot.sound]`:
+  - `ouroboros_world_dependency_cut_invariant` (`W₁|_{D(f)} = W₂|_{D(f)} ⇒ resolveWorldDeps W1 D = resolveWorldDeps W2 D`, plus arbitrary insert/delete/mutate outside `D(f)`)
+  - `neg_ouroboros_world_required_dep_removed_refuted`
+  - `ouroboros_reflective_store_extraction_preserves_root`
+  - `neg_ouroboros_reflective_extraction_spec_drift_refuted`
+* Verified across all 4 checkers: Lean 4.35 (`checked=816`, `0` forbidden axioms), `nanoda_bin` under strict `ulimit -s 8192` (`3,767` decls), `con-ron --verified --jobs=1` (`3,401` decls), and `leanchecker-paranoid --fresh`.
+
+=== 3.2 Pure `#![no_std]` `reflective_ablation`, Live CLI & Lattice DAG (`4641738b`, `75b84b67`, `8d6cb104`)
+* Added `#![no_std]` `crates/noble-store-core/src/reflective_ablation.rs` (`ReflectiveWhyProvenance`, `DependencyCutAblationReceipt`, `ReflectiveDiscoveryReport`, BLAKE3 integrity verification) with zero unverified TCB bytes added (`14/14` `store_core_zero_unwired_modules` PASS).
+* Wired `noble store ablate`, `noble store reflect` (natively consuming `vein@77484781`'s `vein-store-promotions/v1`), and `noble spec why` in `crates/noble-tools/src/bin/noble.rs` + live E2E tests in `crates/noble-tools/tests/store_reflective_ablation_e2e.rs` (`2/2` PASS).
+* Wired Node 9 (`ablate_dep_cut_invariant`) and Node 10 (`reflect_mine_store_promotions`) into `workflows/noble-self-dogfood-100x-rsi.ncl` (`workflows_ncl = 12` unchanged; `nickel typecheck`, `lattice import`, and `check-tools-wiring` `10` workflow nodes / `10` CLI commands PASS).
+
+=== 3.3 Zero-Clone, Sub-900 KB Honest Unverified TCB (`c92297f9`)
+* Collapsed all 4 remaining Vein clusters across `npkg_v3_core.rs`, `option_b_dag.rs`, `release_receipt_wire.rs`, and `wasm_t2.rs`, plus deduplicated `binary_delta_export.rs` and `npkg_core.rs` for **`-22,280` real `non_ws_bytes`** (`919,755 -> 897,475`) and **`-638` real `rustfmt` LOC** (`40,424 -> 39,786`), achieving **`clusters = 0`, `matches = 0`, `type_clusters = 0`, `line_packing_violations = 0`** across all 60 TCB files.
+
+== 4. Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** Vein clone clusters across all 60 unverified TCB files `4 -> 0` (`111 -> 0`, `-100%`, matches `125 -> 0`, `type_clusters: 1 -> 0`); `SealPermit` literal construction collapsed `3 -> 1` single site in `npkg_v3_core.rs` (`mint_code_bound_seal_permit` + `upgrade_permit`).
+* **Invariant shifted left:** Dependency-cut isolation (`W₁|_{D(f)} = W₂|_{D(f)} ⇒ f(W₁) = f(W₂)`) and reflective store-node extraction preservation proved in Lean 4.35 (`[propext, Quot.sound]`, 4 checkers PASS) and enforced live by `noble store ablate` + `noble store reflect` + `noble spec why` inside `workflows/noble-self-dogfood-100x-rsi.ncl`.
+* **Ratchet locked:** `docs/ratchet-ledger.json` (`v2`: `unverified_tcb_non_ws_bytes: 923,500 -> 901,000`, `unverified_tcb_prod_loc: 40,480 -> 39,840`), `xtask/src/{hygiene.rs,ouroboros_gate.rs,tools_wiring.rs}`, `flake.nix` (`minDecls = 810`, `98` theorems), and `docs/tcb-rule-ledger.json`.
+* **Net TCB diff:** **`-22,280` real non-whitespace bytes** (`919,755 -> 897,475`, **`-56.9%`** vs. `2,083,103` baseline `7cf777f1`) and **`-638` real `rustfmt` LOC** (`40,424 -> 39,786`) deleted from the 4 unverified TCB crates (`0` line-packing violations, `0` Vein clones, `0` warnings).
+* **Next highest-leverage target:** Execute Noble's first **real reflective store-node promotion** surfaced by `noble store reflect`: extract the 5× duplicated Keccak-f[1600] permutation loop (`keccak_f1600.nssa` + `lms_verify.nssa`, `10,804` removable non-ws bytes) and 2× duplicated BLAKE3 compression loop (`blake3_compress.nssa` + `blake3_streaming_tree.nssa`, `6,063` removable non-ws bytes) into shared `call_sw` store callees verified by Lean 4.35 + `noble store ablate` + `noble spec why`.
+
+Upstream Friction: OnixResearch/vein: nested same-file span false positives, missing `--emit-store-promotions` manifest, and missing sub-block `.nssa` `$bN` renumbering -> 77484781809dff50845359ee274874590b633aa6
