@@ -3462,6 +3462,62 @@
       "sha256": "2770b6e7b9794205e4a3e2f90e91f50f228be93af53e415fb268b4f246a1da01",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/nssa_parser_core.rs"
     },
+    "lib::tcb_parsers::option_b_custody_core::CON_RON_JOBS_MAX": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CON_RON_JOBS_MAX: u8 = 8u8;",
+      "sha256": "cace7da9711cc0ce3526674b55f73f008864cee8553d78fc6ad6406c2655b503",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::CON_RON_JOBS_MIN": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CON_RON_JOBS_MIN: u8 = 1u8;",
+      "sha256": "fb1eaacd9b1e5d8e44d487161b8127a90f9642c46589ac9e970333f59987f3d8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::CUSTODY_DEPTH_COMPILATION_VERIFIED": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CUSTODY_DEPTH_COMPILATION_VERIFIED: u8 = 2u8;",
+      "sha256": "227f15381f25a93d3de8a3ca8225dcab5ac8f2d0d904f7aab1ad4092929fbfe9",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::CUSTODY_DEPTH_SPEC_VERIFIED": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CUSTODY_DEPTH_SPEC_VERIFIED: u8 = 3u8;",
+      "sha256": "1975cc6375909633367e121a66462e2d68ebfac1a80b820c098b7f5a22653cf2",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::CUSTODY_DEPTH_STATEMENT_CHECKED": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CUSTODY_DEPTH_STATEMENT_CHECKED: u8 = 1u8;",
+      "sha256": "e6933576746d400b86632a60bd3f5bbf6e408b3b488596d3e78b78c89ef16fc2",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::CUSTODY_DEPTH_UNKNOWN": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CUSTODY_DEPTH_UNKNOWN: u8 = 0u8;",
+      "sha256": "bc10971e77144ca6a35f0b3002da60d8d593b9e6ed17dce2c99718c213c9c37d",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::CUSTODY_DIGEST_FIELD_COUNT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CUSTODY_DIGEST_FIELD_COUNT: usize = 6usize;",
+      "sha256": "4c38c96ab6a7682cd4bc83123a1e21ce7fb9e410c6af8fd3575fbb93609527e5",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
     "lib::tcb_parsers::release_checker_core::PERMITTED_AXIOM_CLASSICAL_CHOICE": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -14391,6 +14447,369 @@
       "signature": "pub fn validate_utf8_bytes(bytes: &[u8]) -> Result<(), NssaParserCoreError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/nssa_parser_core.rs"
     },
+    "lib::tcb_parsers::option_b_custody_core::CustodyDepthRank::as_u8": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_custody_depth_rank_u8(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b0131b62ca6b5f46115c6e1a2dae8a756fbd1e1c959a0c40c065a38d4c6d1fc9",
+      "signature": "pub const fn as_u8(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::VerifiedConRonJobsWitness::jobs": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_con_ron_jobs_witness_jobs(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "94710ede6dab5a8e451a60a28b41c495cf72f37dea771e1f36b8799e39123f86",
+      "signature": "pub const fn jobs(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::VerifiedDepthWitness::observed_rank": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_depth_witness_observed_rank(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "efed1d6244f7f47a33cffbf1982f9ecb83b1b2d3cd554a3df5269f566ffd3be2",
+      "signature": "pub const fn observed_rank(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::VerifiedDepthWitness::required_rank": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_depth_witness_required_rank(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "573ddc0530cd603a9396f5a783f0cf9046c13fb5613b32a63d205ec80ee36f82",
+      "signature": "pub const fn required_rank(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::artifact_matches_expected": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_artifact_matches_expected(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "074fd69f62db744b22ade8a23217f4e646f77c95846d814faefd56c17a3245bf",
+      "signature": "pub const fn artifact_matches_expected(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::artifact_nonzero": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_artifact_nonzero(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "389ec3755c90590f77cf1ce9ebc84cf8f076518c8888fc56f7b11632915e0224",
+      "signature": "pub const fn artifact_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::base_nonzero": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_base_nonzero(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "edf9e54254791cf610834c5d40b267d0346179b279d23d14d438d701ecac991a",
+      "signature": "pub const fn base_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::claim_matches_expected": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_claim_matches_expected(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3476789699e1fa3bef38df0675660c225f5678c35afb29f40496c2913573abfb",
+      "signature": "pub const fn claim_matches_expected(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::claim_nonzero": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_claim_nonzero(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "701df5b4c55d1bdfd5a1a54f9f1cfb6e7ea4ddb34e783f312cf8d147ff162877",
+      "signature": "pub const fn claim_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::export_nonzero": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_export_nonzero(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "df4f02c3bd7b60891958778c50ea71a5bdb3bf2aa11cdca91110ccf1c26686b2",
+      "signature": "pub const fn export_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::receipt_nonzero": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_receipt_nonzero(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "aa250f428430a853eae6006edb6e2b98e18de1391118920a033c41980636cc91",
+      "signature": "pub const fn receipt_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::source_nonzero": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_custody_witness_source_nonzero(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "cc7908bda174292ace3877abc9bf0d5381f66d86233719515b80be98ba85cd5e",
+      "signature": "pub const fn source_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::VerifiedStatementAuthorityWitness::is_consumer_generated": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_authority_witness_is_consumer_generated(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "eef37e6e5a5f5bf2c2bd0b5faeba83ec9aff64e39327acf971e1c8e6bbf6042b",
+      "signature": "pub const fn is_consumer_generated(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::VerifiedStatementAuthorityWitness::require_consumer": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_authority_witness_require_consumer(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "fd41f5d25073b73c71619e90e3bb792e2756d3d15035fd10202d93086bf1d835",
+      "signature": "pub const fn require_consumer(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::depth_rank": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_depth_rank(depth), (res != CUSTODY_DEPTH_UNKNOWN) <==> spec_depth_rank_known(depth), res == CUSTODY_DEPTH_UNKNOWN || (res >= CUSTODY_DEPTH_STATEMENT_CHECKED && res <= CUSTODY_DEPTH_SPEC_VERIFIED && res == depth), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "36d2960f356415a2c8787f2c8adb571db56ad6332534397ac4d0916b4394c25d",
+      "signature": "pub const fn depth_rank(depth: u8) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::lemma_con_ron_jobs_out_of_bounds_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_con_ron_jobs_valid(jobs),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "jobs == 0u8 || jobs > CON_RON_JOBS_MAX,"
+      ],
+      "sha256": "15bf0cc4f552bbcb2583d2b1baa3eb9279e39c520b07fd8ac10870d25da0f045",
+      "signature": "pub proof fn lemma_con_ron_jobs_out_of_bounds_rejected(jobs: u8)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::lemma_custody_pin_mismatch_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_custody_pins_matched(artifact_matches_expected, claim_matches_expected), !spec_option_b_custody_chain_valid( artifact_nonzero, claim_nonzero, source_nonzero, base_nonzero, export_nonzero, receipt_nonzero, artifact_matches_expected, claim_matches_expected, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!artifact_matches_expected || !claim_matches_expected,"
+      ],
+      "sha256": "b7afca6a720806404b06e6b6b59cfa928452ffa71ba3c5bd789ed034a381de8f",
+      "signature": "pub proof fn lemma_custody_pin_mismatch_rejected( artifact_nonzero: bool, claim_nonzero: bool, source_nonzero: bool, base_nonzero: bool, export_nonzero: bool, receipt_nonzero: bool, artifact_matches_expected: bool, claim_matches_expected: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::lemma_custody_valid_chain_implies_all_eight_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "artifact_nonzero, claim_nonzero, source_nonzero, base_nonzero, export_nonzero, receipt_nonzero, artifact_matches_expected, claim_matches_expected,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_option_b_custody_chain_valid( artifact_nonzero, claim_nonzero, source_nonzero, base_nonzero, export_nonzero, receipt_nonzero, artifact_matches_expected, claim_matches_expected, ),"
+      ],
+      "sha256": "e2875cd95009fbc0da63823c211be8c63d42dd8b614afa74ab82663728dc104f",
+      "signature": "pub proof fn lemma_custody_valid_chain_implies_all_eight_invariants( artifact_nonzero: bool, claim_nonzero: bool, source_nonzero: bool, base_nonzero: bool, export_nonzero: bool, receipt_nonzero: bool, artifact_matches_expected: bool, claim_matches_expected: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::lemma_custody_zero_digest_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_custody_all_six_digests_nonzero( artifact_nonzero, claim_nonzero, source_nonzero, base_nonzero, export_nonzero, receipt_nonzero, ), !spec_option_b_custody_chain_valid( artifact_nonzero, claim_nonzero, source_nonzero, base_nonzero, export_nonzero, receipt_nonzero, artifact_matches_expected, claim_matches_expected, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!artifact_nonzero || !claim_nonzero || !source_nonzero || !base_nonzero || !export_nonzero || !receipt_nonzero,"
+      ],
+      "sha256": "9aad4cce7f52a70e47ee4ff623201e3617ed5f9a2b0c750faa4497cfe425a6fc",
+      "signature": "pub proof fn lemma_custody_zero_digest_rejected( artifact_nonzero: bool, claim_nonzero: bool, source_nonzero: bool, base_nonzero: bool, export_nonzero: bool, receipt_nonzero: bool, artifact_matches_expected: bool, claim_matches_expected: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::lemma_depth_meets_minimum_reflexive_and_transitive": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_depth_rank_known(a) ==> spec_depth_meets_minimum(a, a), (spec_depth_meets_minimum(a, b) && spec_depth_meets_minimum(b, c)) ==> spec_depth_meets_minimum(a, c),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ac0d85470661c05b227ff780649908881ae35273244c6de3eaeb003f22f08f3e",
+      "signature": "pub proof fn lemma_depth_meets_minimum_reflexive_and_transitive(a: u8, b: u8, c: u8)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::lemma_depth_rank_strict_total_order": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_custody_depth_rank_u8(CustodyDepthRank::StatementChecked) == CUSTODY_DEPTH_STATEMENT_CHECKED, spec_custody_depth_rank_u8(CustodyDepthRank::CompilationVerified) == CUSTODY_DEPTH_COMPILATION_VERIFIED, spec_custody_depth_rank_u8(CustodyDepthRank::SpecVerified) == CUSTODY_DEPTH_SPEC_VERIFIED, spec_custody_depth_rank_u8(CustodyDepthRank::StatementChecked) < spec_custody_depth_rank_u8(CustodyDepthRank::CompilationVerified), spec_custody_depth_rank_u8(CustodyDepthRank::CompilationVerified) < spec_custody_depth_rank_u8(CustodyDepthRank::SpecVerified), spec_depth_rank_known(CUSTODY_DEPTH_STATEMENT_CHECKED), spec_depth_rank_known(CUSTODY_DEPTH_COMPILATION_VERIFIED), spec_depth_rank_known(CUSTODY_DEPTH_SPEC_VERIFIED), !spec_depth_rank_known(CUSTODY_DEPTH_UNKNOWN), forall|d: u8| d == 0u8 || d > CUSTODY_DEPTH_SPEC_VERIFIED ==> #[trigger] spec_depth_rank(d) == CUSTODY_DEPTH_UNKNOWN,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "cbccd5c50e9a05048e85ee2443324bb9d1be14f2f34907b60b77f4977ed5b27c",
+      "signature": "pub proof fn lemma_depth_rank_strict_total_order()",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::lemma_depth_regression_or_unknown_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_depth_meets_minimum(observed_rank, required_rank),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!spec_depth_rank_known(observed_rank) || !spec_depth_rank_known(required_rank) || spec_depth_rank(observed_rank) < spec_depth_rank(required_rank),"
+      ],
+      "sha256": "5222e6653bbc6952bfeeef517afe93ca0d3d4f6b0c976fe32dec8a118f70667f",
+      "signature": "pub proof fn lemma_depth_regression_or_unknown_rejected(observed_rank: u8, required_rank: u8)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::lemma_legacy_statement_authority_rejected_when_consumer_required": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_statement_authority_allowed(require_consumer, is_consumer_generated),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "require_consumer && !is_consumer_generated,"
+      ],
+      "sha256": "f9748aa5ccb8909fef7837cae3ccab8364c9d226ee7cc3053368b4fc4f8172ca",
+      "signature": "pub proof fn lemma_legacy_statement_authority_rejected_when_consumer_required( require_consumer: bool, is_consumer_generated: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::verify_con_ron_jobs": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_con_ron_jobs_valid(jobs), match res { Ok(w) => { spec_con_ron_jobs_valid(jobs) && spec_con_ron_jobs_witness_jobs(w) == jobs && spec_con_ron_jobs_witness_jobs(w) >= CON_RON_JOBS_MIN && spec_con_ron_jobs_witness_jobs(w) <= CON_RON_JOBS_MAX }, Err(err) => { err == CoreCustodyError::InvalidConRonJobs && !spec_con_ron_jobs_valid(jobs) && (jobs == 0u8 || jobs > CON_RON_JOBS_MAX) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0e00a0ed254aaf7ab2116bfa611b7a64a3dc293aa1268550af0e773e0539a36e",
+      "signature": "pub fn verify_con_ron_jobs(jobs: u8) -> Result<VerifiedConRonJobsWitness, CoreCustodyError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::verify_depth_meets_minimum": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_depth_meets_minimum(observed_rank, required_rank), match res { Ok(w) => { spec_depth_meets_minimum(observed_rank, required_rank) && spec_depth_witness_observed_rank(w) == spec_depth_rank(observed_rank) && spec_depth_witness_required_rank(w) == spec_depth_rank(required_rank) && spec_depth_witness_observed_rank(w) >= spec_depth_witness_required_rank(w) && spec_depth_witness_observed_rank(w) >= CUSTODY_DEPTH_STATEMENT_CHECKED && spec_depth_witness_observed_rank(w) <= CUSTODY_DEPTH_SPEC_VERIFIED && spec_depth_witness_required_rank(w) >= CUSTODY_DEPTH_STATEMENT_CHECKED && spec_depth_witness_required_rank(w) <= CUSTODY_DEPTH_SPEC_VERIFIED }, Err(err) => { err == CoreCustodyError::DepthRegression && !spec_depth_meets_minimum(observed_rank, required_rank) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8fb0b005ed8cc0bcd54510e4d0ea7d74d399873feeb6df023316ecba0380aaa5",
+      "signature": "pub fn verify_depth_meets_minimum( observed_rank: u8, required_rank: u8, ) -> Result<VerifiedDepthWitness, CoreCustodyError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::verify_option_b_custody_chain": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_option_b_custody_chain_valid( artifact_nonzero, claim_nonzero, source_nonzero, base_nonzero, export_nonzero, receipt_nonzero, artifact_matches_expected, claim_matches_expected, ), match res { Ok(w) => { spec_option_b_custody_chain_valid( artifact_nonzero, claim_nonzero, source_nonzero, base_nonzero, export_nonzero, receipt_nonzero, artifact_matches_expected, claim_matches_expected, ) && spec_custody_witness_artifact_nonzero(w) && spec_custody_witness_claim_nonzero(w) && spec_custody_witness_source_nonzero(w) && spec_custody_witness_base_nonzero(w) && spec_custody_witness_export_nonzero(w) && spec_custody_witness_receipt_nonzero(w) && spec_custody_witness_artifact_matches_expected(w) && spec_custody_witness_claim_matches_expected(w) }, Err(err) => { !spec_option_b_custody_chain_valid( artifact_nonzero, claim_nonzero, source_nonzero, base_nonzero, export_nonzero, receipt_nonzero, artifact_matches_expected, claim_matches_expected, ) && ( (err == CoreCustodyError::ZeroArtifactDigest && !artifact_nonzero) || (err == CoreCustodyError::ZeroClaimId && artifact_nonzero && !claim_nonzero) || (err == CoreCustodyError::ZeroSourceClosure && artifact_nonzero && claim_nonzero && !source_nonzero) || (err == CoreCustodyError::ZeroBaseClosure && artifact_nonzero && claim_nonzero && source_nonzero && !base_nonzero) || (err == CoreCustodyError::ZeroExportDigest && artifact_nonzero && claim_nonzero && source_nonzero && base_nonzero && !export_nonzero) || (err == CoreCustodyError::ZeroReceiptDigest && artifact_nonzero && claim_nonzero && source_nonzero && base_nonzero && export_nonzero && !receipt_nonzero) || (err == CoreCustodyError::ArtifactMismatch && spec_custody_all_six_digests_nonzero( artifact_nonzero, claim_nonzero, source_nonzero, base_nonzero, export_nonzero, receipt_nonzero, ) && !artifact_matches_expected) || (err == CoreCustodyError::ClaimIdMismatch && spec_custody_all_six_digests_nonzero( artifact_nonzero, claim_nonzero, source_nonzero, base_nonzero, export_nonzero, receipt_nonzero, ) && artifact_matches_expected && !claim_matches_expected) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "2b3ddd843e1612aa9860c2d993f61eeebfd04b5ca074963d8409e9a5e9922e82",
+      "signature": "pub fn verify_option_b_custody_chain( artifact_nonzero: bool, claim_nonzero: bool, source_nonzero: bool, base_nonzero: bool, export_nonzero: bool, receipt_nonzero: bool, artifact_matches_expected: bool, claim_matches_expected: bool, ) -> Result<VerifiedOptionBCustodyWitness, CoreCustodyError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::verify_statement_authority_policy": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_statement_authority_allowed( require_consumer, is_consumer_generated, ), match res { Ok(w) => { spec_statement_authority_allowed(require_consumer, is_consumer_generated) && (!require_consumer || is_consumer_generated) && spec_authority_witness_require_consumer(w) == require_consumer && spec_authority_witness_is_consumer_generated(w) == is_consumer_generated }, Err(err) => { err == CoreCustodyError::LegacyAuthorityForbidden && require_consumer && !is_consumer_generated && !spec_statement_authority_allowed( require_consumer, is_consumer_generated, ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f6dae53c80198f0cd524bef7436addb4b75c9e07c6d15c5c36c2176385c5914b",
+      "signature": "pub fn verify_statement_authority_policy( require_consumer: bool, is_consumer_generated: bool, ) -> Result<VerifiedStatementAuthorityWitness, CoreCustodyError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
     "lib::tcb_parsers::release_checker_core::check_no_olean_cache_configured": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> !has_warm_olean_cache, res.is_err() ==> res == Err(ReleaseCheckerCoreError::OleanCacheForbidden), ))]"
@@ -20854,6 +21273,138 @@
       "definition": "pub open spec fn spec_sum_usize(arr: Seq<usize>, n: int) -> nat decreases (if n > 0 { n as nat } else { 0nat }), { if n <= 0 { 0nat } else { spec_sum_usize(arr, n - 1) + (arr[n - 1] as nat) } }",
       "sha256": "1f5e25c01d6963c56d8578e86aa150cb619fd581e3c037ee756fbc5a1817f46a",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/nssa_parser_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_authority_witness_is_consumer_generated": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_authority_witness_is_consumer_generated( w: VerifiedStatementAuthorityWitness, ) -> bool { w.is_consumer_generated }",
+      "sha256": "23ac73f28a257c04fb6b2baf71a8cb1f51fc644ebfa10f800492c03cfe1837cb",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_authority_witness_require_consumer": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_authority_witness_require_consumer( w: VerifiedStatementAuthorityWitness, ) -> bool { w.require_consumer }",
+      "sha256": "ff3c3506bd5d346d33424448c7945604358ab91c16f5799e084e196fa8b1fab1",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_con_ron_jobs_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_con_ron_jobs_valid(jobs: u8) -> bool { jobs >= CON_RON_JOBS_MIN && jobs <= CON_RON_JOBS_MAX }",
+      "sha256": "fb3b88290793c59fdef06ab559e091d2d051a9b1ff3a1ce5da393c349e0942b7",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_con_ron_jobs_witness_jobs": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_con_ron_jobs_witness_jobs(w: VerifiedConRonJobsWitness) -> u8 { w.jobs }",
+      "sha256": "f048e0f678c302021fc45e55dcb1a583e0d72abb6a8f593ef4f1d110299a8b06",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_custody_all_six_digests_nonzero": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_custody_all_six_digests_nonzero( artifact_nonzero: bool, claim_nonzero: bool, source_nonzero: bool, base_nonzero: bool, export_nonzero: bool, receipt_nonzero: bool, ) -> bool { artifact_nonzero && claim_nonzero && source_nonzero && base_nonzero && export_nonzero && receipt_nonzero }",
+      "sha256": "1af7a8300a2cf273812571b2fb4f5d2c945f85a7f25031f344c5999c2562c7a2",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_custody_depth_rank_u8": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_custody_depth_rank_u8(d: CustodyDepthRank) -> u8 { match d { CustodyDepthRank::StatementChecked => CUSTODY_DEPTH_STATEMENT_CHECKED, CustodyDepthRank::CompilationVerified => CUSTODY_DEPTH_COMPILATION_VERIFIED, CustodyDepthRank::SpecVerified => CUSTODY_DEPTH_SPEC_VERIFIED, } }",
+      "sha256": "2902332f93e5e7171cd528f0ca82005c6b4c775181c356b797291905d4c6f573",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_custody_pins_matched": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_custody_pins_matched( artifact_matches_expected: bool, claim_matches_expected: bool, ) -> bool { artifact_matches_expected && claim_matches_expected }",
+      "sha256": "73590f30644ade8e3619b93b29f1ea5d271d8fd7b9ae79a2967a0c58a0909dd4",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_custody_witness_artifact_matches_expected": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_custody_witness_artifact_matches_expected( w: VerifiedOptionBCustodyWitness, ) -> bool { w.artifact_matches_expected }",
+      "sha256": "6f800b7c9ed22cd3d1960a72a9fc6a5f50020f30b2d621cd6ebde3ac5d93b922",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_custody_witness_artifact_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_custody_witness_artifact_nonzero(w: VerifiedOptionBCustodyWitness) -> bool { w.artifact_nonzero }",
+      "sha256": "6862f0fd4ba632467ba019d07d7009710d689436ed721429928b3b3cb1879740",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_custody_witness_base_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_custody_witness_base_nonzero(w: VerifiedOptionBCustodyWitness) -> bool { w.base_nonzero }",
+      "sha256": "7a7e82e0ac9b50d5090b1216e931da7b33ee4d9309aaf014d86bb297fa5f556e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_custody_witness_claim_matches_expected": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_custody_witness_claim_matches_expected( w: VerifiedOptionBCustodyWitness, ) -> bool { w.claim_matches_expected }",
+      "sha256": "a0b2136459beaf9ee2b9f4af74beaa0d38601b81ffabb31f9b1a0304a0d5ee78",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_custody_witness_claim_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_custody_witness_claim_nonzero(w: VerifiedOptionBCustodyWitness) -> bool { w.claim_nonzero }",
+      "sha256": "7ee3167e50bab6f3f39f676e7186f2eb86af8891df2e4977a20e6168878ae7da",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_custody_witness_export_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_custody_witness_export_nonzero(w: VerifiedOptionBCustodyWitness) -> bool { w.export_nonzero }",
+      "sha256": "d371ba4cc332359d6ace3015117965047f5bf5dae3ce5426e13d94cd8247bc77",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_custody_witness_receipt_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_custody_witness_receipt_nonzero(w: VerifiedOptionBCustodyWitness) -> bool { w.receipt_nonzero }",
+      "sha256": "43895f0331c268461c863e9544eeee0279f2a2c1bf15d983b71009c3056ea958",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_custody_witness_source_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_custody_witness_source_nonzero(w: VerifiedOptionBCustodyWitness) -> bool { w.source_nonzero }",
+      "sha256": "9cb9d213f72f550eea96d7c4bef7f640ebc6d53caed276e6a5ddffcb5cbcb398",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_depth_meets_minimum": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_depth_meets_minimum(observed_rank: u8, required_rank: u8) -> bool { spec_depth_rank_known(observed_rank) && spec_depth_rank_known(required_rank) && spec_depth_rank(observed_rank) >= spec_depth_rank(required_rank) }",
+      "sha256": "92fa770db3d63870ab2dc09bfba84e7cddaf1d5cddd3d4ae71628bcbe7415c2e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_depth_rank": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_depth_rank(depth: u8) -> u8 { if depth == CUSTODY_DEPTH_STATEMENT_CHECKED { CUSTODY_DEPTH_STATEMENT_CHECKED } else if depth == CUSTODY_DEPTH_COMPILATION_VERIFIED { CUSTODY_DEPTH_COMPILATION_VERIFIED } else if depth == CUSTODY_DEPTH_SPEC_VERIFIED { CUSTODY_DEPTH_SPEC_VERIFIED } else { CUSTODY_DEPTH_UNKNOWN } }",
+      "sha256": "e0ebb123ad1ab680a26651557d89d9df2fc889d6637299a1ae2a07cdc4b03ea9",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_depth_rank_known": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_depth_rank_known(rank: u8) -> bool { spec_depth_rank(rank) != CUSTODY_DEPTH_UNKNOWN }",
+      "sha256": "e64598391389e0a9a8391b1f4b5b30b218b269fd8781c0e84653676eb1140a1f",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_depth_witness_observed_rank": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_depth_witness_observed_rank(w: VerifiedDepthWitness) -> u8 { w.observed_rank }",
+      "sha256": "49f4edd8848d60e0c0ec45a929133ea1ee531ac81102f79981600b1d743cb6f4",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_depth_witness_required_rank": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_depth_witness_required_rank(w: VerifiedDepthWitness) -> u8 { w.required_rank }",
+      "sha256": "5070a6f77a5c681d8e38fe57ad361a9d8ef997b2806fca0ec11db78dc14a32ce",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_option_b_custody_chain_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_option_b_custody_chain_valid( artifact_nonzero: bool, claim_nonzero: bool, source_nonzero: bool, base_nonzero: bool, export_nonzero: bool, receipt_nonzero: bool, artifact_matches_expected: bool, claim_matches_expected: bool, ) -> bool { spec_custody_all_six_digests_nonzero( artifact_nonzero, claim_nonzero, source_nonzero, base_nonzero, export_nonzero, receipt_nonzero, ) && spec_custody_pins_matched(artifact_matches_expected, claim_matches_expected) }",
+      "sha256": "174337cde907d589809821ade4e199aa7c9b2cc0f0ba38450652e9caba1b72d7",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::option_b_custody_core::spec_statement_authority_allowed": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_statement_authority_allowed( require_consumer: bool, is_consumer_generated: bool, ) -> bool { !require_consumer || is_consumer_generated }",
+      "sha256": "a3e4ce015f9af3ce43f94d602b26dee7e32606ce9a24134044e40034948fb103",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
     },
     "lib::tcb_parsers::release_checker_core::spec_bytes_eq": {
       "attributes": [],

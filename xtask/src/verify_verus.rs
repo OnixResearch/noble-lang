@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 2955;
+pub const MIN_VERIFIED_COUNT: u64 = 2995;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -483,6 +483,33 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::ro_mount_mask",
     "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::rw_mount_mask",
     "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::custody_blake3",
+    "lib::tcb_parsers::option_b_custody_core::CustodyDepthRank::as_u8",
+    "lib::tcb_parsers::option_b_custody_core::VerifiedConRonJobsWitness::jobs",
+    "lib::tcb_parsers::option_b_custody_core::VerifiedDepthWitness::observed_rank",
+    "lib::tcb_parsers::option_b_custody_core::VerifiedDepthWitness::required_rank",
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::artifact_matches_expected",
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::artifact_nonzero",
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::base_nonzero",
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::claim_matches_expected",
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::claim_nonzero",
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::export_nonzero",
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::receipt_nonzero",
+    "lib::tcb_parsers::option_b_custody_core::VerifiedOptionBCustodyWitness::source_nonzero",
+    "lib::tcb_parsers::option_b_custody_core::VerifiedStatementAuthorityWitness::is_consumer_generated",
+    "lib::tcb_parsers::option_b_custody_core::VerifiedStatementAuthorityWitness::require_consumer",
+    "lib::tcb_parsers::option_b_custody_core::depth_rank",
+    "lib::tcb_parsers::option_b_custody_core::lemma_con_ron_jobs_out_of_bounds_rejected",
+    "lib::tcb_parsers::option_b_custody_core::lemma_custody_pin_mismatch_rejected",
+    "lib::tcb_parsers::option_b_custody_core::lemma_custody_valid_chain_implies_all_eight_invariants",
+    "lib::tcb_parsers::option_b_custody_core::lemma_custody_zero_digest_rejected",
+    "lib::tcb_parsers::option_b_custody_core::lemma_depth_meets_minimum_reflexive_and_transitive",
+    "lib::tcb_parsers::option_b_custody_core::lemma_depth_rank_strict_total_order",
+    "lib::tcb_parsers::option_b_custody_core::lemma_depth_regression_or_unknown_rejected",
+    "lib::tcb_parsers::option_b_custody_core::lemma_legacy_statement_authority_rejected_when_consumer_required",
+    "lib::tcb_parsers::option_b_custody_core::verify_con_ron_jobs",
+    "lib::tcb_parsers::option_b_custody_core::verify_depth_meets_minimum",
+    "lib::tcb_parsers::option_b_custody_core::verify_option_b_custody_chain",
+    "lib::tcb_parsers::option_b_custody_core::verify_statement_authority_policy",
     "lib::text_early_cutoff::Blake3HasherNoStd::default",
     "lib::text_early_cutoff::Blake3HasherNoStd::new",
     "lib::text_early_cutoff::Blake3HasherNoStd::update",
