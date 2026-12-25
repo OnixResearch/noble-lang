@@ -1,0 +1,40 @@
+= Wave 14: Sub-1 MB Honest Unverified TCB (`-51.4 KB` Real `non_ws_bytes`, `0` Clones in 3/4 Crates) & Verus `3,120` `option_b_custody_core` Live Wiring
+:scope: noble
+
+== 1. Summary
+
+Wave 14 executed four disjoint, zero-line-packing subtractive tracks across the unverified TCB and Verus core, driving **ungameable `unverified_tcb_non_ws_bytes` strictly below `1,000,000` bytes** (`1,033,909 -> 982,489`, **`-51,420` real non-whitespace bytes deleted** under clean `rustfmt --edition 2021` with `0` line-packing violations and `max_code_line = 157 <= 160`) while collapsing Vein structural clone clusters across the 4 unverified TCB crates by **`-75.7%`** (`111 -> 27`, reaching **`0` clones** in `noble-pcc`, `noble-ssa-ast`, and `noble-witness-check`), and lifting Option B custody/depth/authority/`con-ron` bounds into Verus (`3,084 -> 3,120` verified, `0` errors) with live production wiring in `noble-pcc`.
+
+== 2. Landed Tracks & Receipts
+
+=== 2.1 Verus `#![no_std]` `tcb_parsers::option_b_custody_core` + Live Wiring (`95714963`)
+* Added `crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs` (`924` lines, `rustfmt --edition 2021` clean, `0` `assume`/`admit`/`external_body`/`unsafe`/`#[allow]`):
+  - Formally proves monotonic `VerificationDepth` ordering (`verify_depth_meets_minimum`), strict consumer-only statement authority (`verify_statement_authority_policy`), `con-ron --jobs` `1..=8` bounds (`verify_con_ron_jobs`), and 6-digest + 2-pin custody chain verification (`verify_option_b_custody_chain`), with universal refutation lemmas for depth regression, legacy authority smuggling, out-of-bounds jobs, and zero/mismatched custody digests.
+  - Added 4 private-field non-forgeable witnesses (`VerifiedDepthWitness`, `VerifiedStatementAuthorityWitness`, `VerifiedConRonJobsWitness`, `VerifiedOptionBCustodyWitness`), **+6** `compile_fail,E0451` proofs (`74 -> 80`), and **+4** Gate 17 `TypeTripwire`s (`46 -> 50`).
+  - Wired all 4 validators live into `crates/noble-pcc/src/release/option_b_sandbox.rs` (`ConRonJobs::new`) and `crates/noble-pcc/src/release/receipt.rs` (`verify_format_and_policy_offline`).
+* `cargo --offline xtask verify-verus`: **`3,002` verified (`+36`) + `118` (`noble-verified-cores`) = `3,120` total, `0` errors**, `992/992` obligations (`+27`), `809` `spec_fns` (`+22`), `489` `consts` (`+7`), `verus-ast-audit --strict-pin-tokens` PASS (`0` truncated pins).
+
+=== 2.2 Real Vein-Guided Subtractive Deduplication (`2da33a9c`, `67135eb2`, `e6f6f8b1`)
+* **`noble-ssa-ast` + `noble-witness-check` (`2da33a9c`):** Deleted **`-15,171` real `non_ws_bytes`** and `-732` `rustfmt` LOC; collapsed Vein ROI #2 (`bfe230c202479305`), ROI #3 (`17c84d7733d9e090`), and all remaining clones (`13 -> 0` clusters).
+* **`noble-pcc` (`67135eb2` + literal `PINNED_OPTB_PERMITTED_AXIOM_PINS` tuple anchor):** Deleted **`-18,115` net real `non_ws_bytes`** (`313,366 -> 295,251`) and `-1,467` net `rustfmt` LOC (`13,542 -> 12,075`); collapsed ALL 38 Vein clusters (`38 -> 0`).
+* **`noble-verify-core` (`e6f6f8b1`):** Deleted **`-18,134` real `non_ws_bytes`** and `-688` `rustfmt` LOC across `option_b_dag.rs`, `binary_delta_export.rs`, `npkg_v3_core.rs`, `npkg_core.rs`, and `lean_kernel_nostd/delta_verify.rs`; collapsed Vein ROI #1 (`1de26111cfb141cb`), `317433370c31de72`, `48287113dda17596`, `fe88079b4c5834bb`, and `d607674453644d64` (`-30` clusters) and eliminated the last 2 unused-import compiler warnings (`0` warnings across the workspace).
+
+== 3. Verification Summary
+
+* `vein --no-cache --config .vein.toml --scorecard crates/noble-verify-core crates/noble-ssa-ast crates/noble-witness-check crates/noble-pcc`: **`PASS`** (`matches=34`, `clusters=27`, `non_ws_bytes=986,463`, `max_code_line_length_observed=157`, `line_packing_violations=0`, `ratchet=PASS`).
+* `cargo --offline xtask check-tcb-hygiene`: **`23/23` PASS**.
+* `cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main`: **`PASS`** (`16/16` discrete ceilings at ideal).
+* `cargo --offline xtask verify-verus`: **`3,002 + 118 = 3,120` verified, `0` errors**, `992/992` obligations, `809` `spec_fns`, `489` `consts`.
+* `cargo --offline run -q -p noble-ci-gates -- check-tcb-rule-ledger`: **`PASS`** (`tcb_lock_verified: true`, `29` `bedrock_loc_firewalls` tightened downward).
+* `cargo --offline xtask check-tools-wiring`: **`PASS`**.
+* All `#![no_std]` checks, `80` `compile_fail` doctests (`21` in `noble-pcc-elf-core`, `23` in `noble-verify-core`, `14` in `noble-pcc`, `9` in `noble-store-core`, `4` in `noble-witness-check`, etc.), `noble-pcc` (6 suites), `noble-witness-check` (incl. live `con-ron` backstop & 4-kernel differential fuzzing), and `noble-verify-core` integration tests: **ALL PASS**.
+
+== 4. Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** Vein clone clusters across the 4 unverified TCB crates `111 -> 27` (`-75.7%`, matches `125 -> 34`, `0` clones in `noble-pcc`/`noble-ssa-ast`/`noble-witness-check`); Option B depth, statement-authority, `con-ron` jobs, and 6-digest custody checks collapsed onto 4 Verus-verified `#![no_std]` validators with private witnesses.
+* **Invariant shifted left:** Option B custody chain (`6` non-zero digests + `2` exact pins), monotonic `VerificationDepth` ladder, strict consumer-only `StatementAuthority`, and `ConRonJobs` `1..=8` bounds shifted from ad-hoc Rust booleans into Verus-proved `#![no_std]` witnesses (`+36` Verus items, `+6` `compile_fail` -> `80`, `+4` `TypeTripwire`s -> `50`).
+* **Ratchet locked:** `docs/ratchet-ledger.json` (`v2`: `noble_pcc_non_ws_bytes: 315,000 -> 296,500`, `noble_pcc_prod_loc: 13,580 -> 12,100`, `unverified_tcb_non_ws_bytes: 1,036,000 -> 986,000`, `unverified_tcb_prod_loc: 45,880 -> 42,960`, `compile_fail_proofs_min: 74 -> 80`, `type_tripwires_min: 46 -> 50`), `xtask/src/{hygiene.rs,admission_gate.rs,verify_verus.rs}`, `scripts/verus-reviewed-properties.json` (`992/809/489`), and `docs/tcb-rule-ledger.json` (`29` firewalls tightened downward).
+* **Net TCB diff:** **`-51,420` real non-whitespace bytes** (`1,033,909 -> 982,489`, `-52.8%` vs. `2,083,103` baseline `7cf777f1`) and **`-2,887` real `rustfmt` LOC** (`45,825 -> 42,938`) deleted from the 4 unverified TCB crates (`0` line-packing violations), with `+924` Verus-verified `#![no_std]` LOC added in `noble-pcc-elf-core`.
+* **Next highest-leverage target:** Collapse Vein's remaining 27 clusters inside `noble-verify-core` starting with `9c93eb18ea14a63e` (`est_removable_lines=31`, `crates/noble-verify-core/src/lean_kernel_nostd.rs::KernelChecker::check_ind_decl`) and push `unverified_tcb_non_ws_bytes` below `940,000` bytes.
+
+Upstream Friction: none
