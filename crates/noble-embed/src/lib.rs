@@ -1,20 +1,19 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
-//! `noble-embed` — `inlean`-Inspired Hash-Addressed Rust Consumer Boundary Crate.
+//! `noble-embed` — Hash-Addressed Rust Consumer Boundary Crate.
 //!
 //! Binds foreign Rust call sites strictly to content-addressed 4-layer behavioral identity
-//! (`contract_id`, `abi_id`, `artifact_blake3`, and REQUIRED caller-pinned NIST SP 800-208
-//! `LMS_SHAKE_M32_H5` public key), never trusting human filenames, C symbol names, or
-//! self-asserted manifest keys as identity.
+//! (`contract_id`, `abi_id`, `artifact_blake3`, and caller-pinned cryptographic admission)
+//! exclusively through `.npkg` v3 (`npkg_v3`) and `stage1_store_boot` containers — never
+//! standalone `.so` files, human filenames, C symbol names, or self-asserted manifest keys.
 //!
 //! Security & TCB Invariants:
 //! - `#![cfg_attr(not(feature = "std"), no_std)]` + `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `..` struct wildcards in digest,
 //!   binding, serialization-check, or admission functions.
 //! - Strict JSON parsing rejects duplicate keys at ANY nesting level (`E_EMBED_DUPLICATE_JSON_KEY`),
 //!   unknown fields (`#[serde(deny_unknown_fields)]`), and `#[serde(default)]` on security fields.
-//! - [`VerifiedContractBinding`] has strictly PRIVATE fields, `Serialize` ONLY (**ZERO
-//!   `Deserialize`**, **ZERO `Default`**), and is minted SOLELY by
-//!   [`load_admitted_boundary_package_pinned`] after:
+//! - Embedded `boundary-package/v1` approval envelopes inside `.npkg` containers are verified
+//!   strictly crate-internally (`pub(crate)`) with ZERO public standalone `.so` loading API:
 //!   1. Strict JSON + manifest MAC + `impl_cert_blake3` + `export_aliases` verification,
 //!   2. Loader-view ELF64 `ET_DYN` W^X + `unverified_text_bytes == 0` enforcement (exact certified
 //!      symbol body + bounded `<= 63` B trailing `0xCC`/`0x90` alignment padding ONLY),
@@ -30,18 +29,13 @@ extern crate alloc;
 extern crate std;
 
 #[cfg(feature = "std")]
-use alloc::{
-    borrow::ToOwned,
-    collections::BTreeMap,
-    format,
-    string::ToString,
-};
+use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::ToString};
 use alloc::{string::String, vec::Vec};
 use core::fmt;
 
+pub mod baremetal_hotswap;
 #[cfg(feature = "std")]
 mod loader_view;
-pub mod baremetal_hotswap;
 pub use baremetal_hotswap::{
     BareMetalAdmissionLoader, BareMetalHotSwapReceipt, BareMetalHotswapError,
     BareMetalHotswapErrorKind, BareMetalWxDispatcher, ManagedWxSlot, VerifiedBareMetalCodeImage,
@@ -91,18 +85,23 @@ use noble_pcc::release::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Canonical boundary package manifest schema accepted by `noble-embed`.
-pub const BOUNDARY_PACKAGE_SCHEMA: &str = "boundary-package/v1";
+/// Canonical boundary package manifest schema accepted internally inside `.npkg` approvals.
+#[cfg(feature = "std")]
+pub(crate) const BOUNDARY_PACKAGE_SCHEMA: &str = "boundary-package/v1";
 
 /// Pre-certification status (ALWAYS REJECTED by `noble-embed`).
-pub const UNVERIFIED_BUILD_ARTIFACT_STATUS: &str = "unverified-build-artifact";
+#[cfg(feature = "std")]
+const UNVERIFIED_BUILD_ARTIFACT_STATUS: &str = "unverified-build-artifact";
 
-/// Only admission status accepted by `noble-embed` (must additionally pass full cryptographic
-/// `noble-pcc` triple-kernel `ReleaseReceipt` revalidation AND caller-pinned LMS authentication).
-pub const TRIPLE_KERNEL_ADMITTED_STATUS: &str = "triple-kernel-admitted";
+/// Only admission status accepted for embedded `boundary-package/v1` approvals (must additionally
+/// pass full cryptographic `noble-pcc` triple-kernel `ReleaseReceipt` revalidation AND
+/// caller-pinned LMS authentication).
+#[cfg(feature = "std")]
+const TRIPLE_KERNEL_ADMITTED_STATUS: &str = "triple-kernel-admitted";
 
 /// Canonical domain separator for `impl_cert_blake3`.
-pub const IMPL_CERT_DOMAIN: &str = "noble-impl-cert/v1";
+#[cfg(feature = "std")]
+const IMPL_CERT_DOMAIN: &str = "noble-impl-cert/v1";
 
 /// Canonical domain separator for LMS-authenticated boundary package envelopes.
 pub const BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN: &str = "noble-lms-boundary-package/v1";
@@ -249,7 +248,9 @@ impl<'de> serde::de::Visitor<'de> for StrictJsonValueSeed<'_> {
             dup_key: self.dup_key,
         })? {
             if vec.len() >= MAX_JSON_SEQ_LEN {
-                return Err(serde::de::Error::custom("JSON array exceeds maximum length"));
+                return Err(serde::de::Error::custom(
+                    "JSON array exceeds maximum length",
+                ));
             }
             vec.push(elem);
         }
@@ -314,16 +315,18 @@ pub(crate) fn parse_strict_json_object(raw: &str) -> Result<serde_json::Value, E
     Ok(val)
 }
 
-/// Compile-time or caller-supplied content-addressed pin for a foreign Rust consumer call site.
+/// Crate-internal content-addressed pin for verifying `boundary-package/v1` approvals embedded
+/// inside `.npkg` containers.
 ///
 /// `lms_pubkey_hex` is REQUIRED (non-optional) so unauthenticated admission is a compile-time
 /// impossibility.
+#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ContractPin<'a> {
-    pub contract_id: &'a str,
-    pub abi_id: Option<&'a str>,
-    pub artifact_blake3: Option<&'a str>,
-    pub lms_pubkey_hex: &'a str,
+pub(crate) struct ContractPin<'a> {
+    pub(crate) contract_id: &'a str,
+    pub(crate) abi_id: Option<&'a str>,
+    pub(crate) artifact_blake3: Option<&'a str>,
+    pub(crate) lms_pubkey_hex: &'a str,
 }
 
 /// All 11 fields cryptographically bound by the `"noble-lms-boundary-package/v1"` LMS signature.
@@ -345,7 +348,9 @@ pub struct BoundaryPackageSigningInputs {
 /// Compute the canonical domain-separated `"noble-lms-boundary-package/v1"` signing message
 /// (fixed 368 bytes, strictly `<= LMS_MAX_MSG_BYTES`) binding ALL 11 package identity and
 /// proof fields with ZERO `..` wildcards.
-pub fn canonical_boundary_package_signing_message(inputs: &BoundaryPackageSigningInputs) -> Vec<u8> {
+pub fn canonical_boundary_package_signing_message(
+    inputs: &BoundaryPackageSigningInputs,
+) -> Vec<u8> {
     let BoundaryPackageSigningInputs {
         spec_id,
         contract_id,
@@ -392,103 +397,31 @@ pub fn canonical_boundary_package_signing_message(inputs: &BoundaryPackageSignin
     msg
 }
 
-/// Authenticated consumer binding minted SOLELY by [`load_admitted_boundary_package_pinned`].
+/// Crate-internal authenticated binding minted SOLELY by `load_admitted_boundary_package_pinned`
+/// when verifying a `boundary-package/v1` approval embedded inside an `.npkg` container.
 ///
 /// - Strictly PRIVATE fields
 /// - `Serialize` ONLY (**ZERO `Deserialize`**, **ZERO `Default`**)
 /// - Always carries a verified caller-pinned SP 800-208 LMS public key and leaf index `q`.
+#[cfg(feature = "std")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct VerifiedContractBinding {
-    schema: String,
-    admission_status: String,
+pub(crate) struct VerifiedContractBinding {
     spec_id: String,
-    contract_id: String,
-    abi_id: String,
-    impl_cert_blake3: String,
-    artifact_blake3: String,
-    symbol_text_blake3: String,
-    ssa_blake3: String,
-    merkle_v2_blake3: String,
-    release_receipt_blake3: String,
-    claim_id_hex: String,
-    export_alias: String,
-    symbol_vaddr: u64,
-    symbol_text_len: usize,
-    static_stack_bound_bytes: usize,
     lms_authenticated_pubkey_hex: String,
     lms_leaf_index_q: u32,
 }
 
+#[cfg(feature = "std")]
 impl VerifiedContractBinding {
-    pub fn schema(&self) -> &str {
-        &self.schema
-    }
-
-    pub fn admission_status(&self) -> &str {
-        &self.admission_status
-    }
-
-    pub fn spec_id(&self) -> &str {
+    pub(crate) fn spec_id(&self) -> &str {
         &self.spec_id
     }
 
-    pub fn contract_id(&self) -> &str {
-        &self.contract_id
-    }
-
-    pub fn abi_id(&self) -> &str {
-        &self.abi_id
-    }
-
-    pub fn impl_cert_blake3(&self) -> &str {
-        &self.impl_cert_blake3
-    }
-
-    pub fn artifact_blake3(&self) -> &str {
-        &self.artifact_blake3
-    }
-
-    pub fn symbol_text_blake3(&self) -> &str {
-        &self.symbol_text_blake3
-    }
-
-    pub fn ssa_blake3(&self) -> &str {
-        &self.ssa_blake3
-    }
-
-    pub fn merkle_v2_blake3(&self) -> &str {
-        &self.merkle_v2_blake3
-    }
-
-    pub fn release_receipt_blake3(&self) -> &str {
-        &self.release_receipt_blake3
-    }
-
-    pub fn claim_id_hex(&self) -> &str {
-        &self.claim_id_hex
-    }
-
-    pub fn export_alias(&self) -> &str {
-        &self.export_alias
-    }
-
-    pub const fn symbol_vaddr(&self) -> u64 {
-        self.symbol_vaddr
-    }
-
-    pub const fn symbol_text_len(&self) -> usize {
-        self.symbol_text_len
-    }
-
-    pub const fn static_stack_bound_bytes(&self) -> usize {
-        self.static_stack_bound_bytes
-    }
-
-    pub fn lms_authenticated_pubkey_hex(&self) -> &str {
+    pub(crate) fn lms_authenticated_pubkey_hex(&self) -> &str {
         &self.lms_authenticated_pubkey_hex
     }
 
-    pub const fn lms_leaf_index_q(&self) -> u32 {
+    pub(crate) const fn lms_leaf_index_q(&self) -> u32 {
         self.lms_leaf_index_q
     }
 }
@@ -741,12 +674,13 @@ fn inspect_so_loader_view(
         ));
     }
 
-    let loader_img = LoaderImage::<DynamicCarrier>::from_bytes(so_bytes.to_vec(), 0).map_err(|e| {
-        EmbedError::new(
-            "E_EMBED_LOADER_IMAGE",
-            format!("LoaderImage<DynamicCarrier> rejected .so: {e}"),
-        )
-    })?;
+    let loader_img =
+        LoaderImage::<DynamicCarrier>::from_bytes(so_bytes.to_vec(), 0).map_err(|e| {
+            EmbedError::new(
+                "E_EMBED_LOADER_IMAGE",
+                format!("LoaderImage<DynamicCarrier> rejected .so: {e}"),
+            )
+        })?;
 
     // A `.dynsym` section header gets noble-pcc's section-versus-loader cross-check. Without one
     // (the release packer writes only `.text` and `.shstrtab`), `fn_name` is resolved through
@@ -807,10 +741,16 @@ fn inspect_so_loader_view(
         ));
     }
     let exec_filesz = usize::try_from(exec_seg.p_filesz).map_err(|_| {
-        EmbedError::new("E_EMBED_UNVERIFIED_EXEC_BYTES", "PF_X p_filesz overflows usize")
+        EmbedError::new(
+            "E_EMBED_UNVERIFIED_EXEC_BYTES",
+            "PF_X p_filesz overflows usize",
+        )
     })?;
     let exec_off = usize::try_from(exec_seg.p_offset).map_err(|_| {
-        EmbedError::new("E_EMBED_UNVERIFIED_EXEC_BYTES", "PF_X p_offset overflows usize")
+        EmbedError::new(
+            "E_EMBED_UNVERIFIED_EXEC_BYTES",
+            "PF_X p_offset overflows usize",
+        )
     })?;
     if exec_filesz < extracted_bytes.len() {
         return Err(EmbedError::new(
@@ -1017,13 +957,14 @@ fn compute_impl_cert_blake3(
     h.finalize().to_hex().to_string()
 }
 
-/// Full content-addressed consumer admission pinned to `contract_id`, optional `abi_id`,
-/// optional `artifact_blake3` (`.so` BLAKE3), and REQUIRED caller-pinned SP 800-208 LMS
-/// public key (`pin.lms_pubkey_hex`).
+/// Crate-internal verifier for `boundary-package/v1` approvals embedded inside `.npkg` containers,
+/// pinned to `contract_id`, optional `abi_id`, optional `artifact_blake3`, and REQUIRED
+/// caller-pinned SP 800-208 LMS public key (`pin.lms_pubkey_hex`).
 ///
+/// Strictly `pub(crate)` — ZERO public standalone `.so` loading API.
 /// Exhaustively destructures every manifest, receipt, and LMS envelope field (ZERO `..` wildcards).
 #[cfg(feature = "std")]
-pub fn load_admitted_boundary_package_pinned(
+pub(crate) fn load_admitted_boundary_package_pinned(
     manifest_json: &str,
     so_bytes: &[u8],
     pin: &ContractPin<'_>,
@@ -1493,84 +1434,8 @@ pub fn load_admitted_boundary_package_pinned(
     }
 
     Ok(VerifiedContractBinding {
-        schema,
-        admission_status,
         spec_id,
-        contract_id,
-        abi_id,
-        impl_cert_blake3: recomputed_impl_cert,
-        artifact_blake3: actual_so_b3,
-        symbol_text_blake3: actual_sym_b3_hex,
-        ssa_blake3,
-        merkle_v2_blake3,
-        release_receipt_blake3: validated.receipt_blake3().to_string(),
-        claim_id_hex,
-        export_alias: fn_name,
-        symbol_vaddr,
-        symbol_text_len,
-        static_stack_bound_bytes,
         lms_authenticated_pubkey_hex: pinned_pk_canonical,
         lms_leaf_index_q: verified_lms.leaf_index_q(),
     })
 }
-
-/// `inlean`-inspired declarative macro binding a foreign Rust call site strictly to a
-/// compile-time-pinned `contract_id` + `abi_id` + `artifact_blake3` + **REQUIRED**
-/// SP 800-208 `lms_pubkey_hex`.
-///
-/// Unauthenticated bindings without `lms_pubkey_hex` are statically impossible.
-#[cfg(feature = "std")]
-#[macro_export]
-macro_rules! noble_bind_contract {
-    (
-        $vis:vis mod $mod_name:ident {
-            contract_id: $contract_id:expr,
-            abi_id: $abi_id:expr,
-            artifact_blake3: $artifact_blake3:expr,
-            lms_pubkey_hex: $lms_pubkey_hex:expr $(,)?
-        }
-    ) => {
-        $vis mod $mod_name {
-            pub const CONTRACT_ID: &str = $contract_id;
-            pub const ABI_ID: &str = $abi_id;
-            pub const ARTIFACT_BLAKE3: &str = $artifact_blake3;
-            pub const LMS_PUBKEY_HEX: &str = $lms_pubkey_hex;
-
-            const _: () = {
-                assert!(
-                    CONTRACT_ID.len() == 64,
-                    "noble_bind_contract!: contract_id must be 64 hex chars"
-                );
-                assert!(
-                    ABI_ID.len() == 64,
-                    "noble_bind_contract!: abi_id must be 64 hex chars"
-                );
-                assert!(
-                    ARTIFACT_BLAKE3.len() == 64,
-                    "noble_bind_contract!: artifact_blake3 must be 64 hex chars"
-                );
-                assert!(
-                    LMS_PUBKEY_HEX.len() == 112,
-                    "noble_bind_contract!: lms_pubkey_hex must be 112 hex chars"
-                );
-            };
-
-            pub const fn pin() -> $crate::ContractPin<'static> {
-                $crate::ContractPin {
-                    contract_id: CONTRACT_ID,
-                    abi_id: Some(ABI_ID),
-                    artifact_blake3: Some(ARTIFACT_BLAKE3),
-                    lms_pubkey_hex: LMS_PUBKEY_HEX,
-                }
-            }
-
-            pub fn load(
-                manifest_json: &str,
-                so_bytes: &[u8],
-            ) -> Result<$crate::VerifiedContractBinding, $crate::EmbedError> {
-                $crate::load_admitted_boundary_package_pinned(manifest_json, so_bytes, &pin())
-            }
-        }
-    };
-}
-
