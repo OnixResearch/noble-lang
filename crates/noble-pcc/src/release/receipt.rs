@@ -26,6 +26,11 @@ use noble_pcc_elf_core::{
         classify_receipt_evidence, receipt_state_is_admitted, validate_proven_bound_non_forgery,
         CoreReceiptEvidenceKind, ProvenBoundNonForgeryError, ProvenBoundNonForgeryInput,
     },
+    tcb_parsers::option_b_custody_core::{
+        verify_depth_meets_minimum, verify_option_b_custody_chain,
+        verify_statement_authority_policy, CoreCustodyError, CUSTODY_DEPTH_COMPILATION_VERIFIED,
+        CUSTODY_DEPTH_SPEC_VERIFIED, CUSTODY_DEPTH_STATEMENT_CHECKED, CUSTODY_DEPTH_UNKNOWN,
+    },
 };
 pub use noble_verify_core::release_receipt_wire::{
     compute_certified_bound_blake3, compute_proven_bound_commitment, ReceiptDigestInput,
@@ -499,22 +504,24 @@ impl UntrustedReceipt {
             .iter()
             .all(|(a, b)| a == b),
         );
+        let _ = verify_statement_authority_policy(
+            sp == SP::RequireConsumerGenerated,
+            pa_a != Some(SA::LegacyCallerSupplied),
+        )
+        .map_err(|_| dn(E_LEG, "forbids legacy statement_authority"))?;
+        let _ = verify_statement_authority_policy(optb_req, pa_a == Some(SA::ConsumerGenerated))
+            .map_err(|_| dn(E_LEG, "Option B requires consumer_generated"))?;
+        if optb_req {
+            let obs_rank = match pd {
+                Some(VD::StatementChecked) => CUSTODY_DEPTH_STATEMENT_CHECKED,
+                Some(VD::CompilationVerified) => CUSTODY_DEPTH_COMPILATION_VERIFIED,
+                Some(VD::SpecVerified) => CUSTODY_DEPTH_SPEC_VERIFIED,
+                None => CUSTODY_DEPTH_UNKNOWN,
+            };
+            let _ = verify_depth_meets_minimum(obs_rank, CUSTODY_DEPTH_COMPILATION_VERIFIED)
+                .map_err(|_| dn(E_DEP, "Option B requires compilation/spec depth"))?;
+        }
         for (ok, code, msg) in [
-            (
-                sp != SP::RequireConsumerGenerated || pa_a != Some(SA::LegacyCallerSupplied),
-                E_LEG,
-                "forbids legacy statement_authority",
-            ),
-            (
-                !optb_req || pa_a == Some(SA::ConsumerGenerated),
-                E_LEG,
-                "Option B requires consumer_generated",
-            ),
-            (
-                !optb_req || matches!(pd, Some(VD::CompilationVerified | VD::SpecVerified)),
-                E_DEP,
-                "Option B requires compilation/spec depth",
-            ),
             (
                 self.schema == RELEASE_RECEIPT_SCHEMA,
                 "E_RELEASE_RECEIPT_SCHEMA",
@@ -562,18 +569,14 @@ impl UntrustedReceipt {
                 "dup `{ax}`"
             );
         }
-        let (art, cl) = (
+        let (art, cl, src, base, exp, rec) = (
             hx(&self.artifact_blake3, "artifact_blake3")?,
             hx(&self.claim_id, "claim_id")?,
+            hx(&self.source_closure_blake3, "source_closure_blake3")?,
+            hx(&self.base_closure_blake3, "base_closure_blake3")?,
+            hx(&self.export_blake3, "export_blake3")?,
+            hx(&self.receipt_blake3, "receipt_blake3")?,
         );
-        for (h, f) in [
-            (&self.source_closure_blake3, "source_closure_blake3"),
-            (&self.base_closure_blake3, "base_closure_blake3"),
-            (&self.export_blake3, "export_blake3"),
-            (&self.receipt_blake3, "receipt_blake3"),
-        ] {
-            let _ = hx(h, f)?;
-        }
         let got = compute_receipt_blake3_with_bound(
             receipt_digest_of!(self),
             pd,
@@ -586,16 +589,26 @@ impl UntrustedReceipt {
             "receipt_blake3 `{}` != `{got}`",
             self.receipt_blake3
         );
-        ensure_dn!(
+        let _custody_w = verify_option_b_custody_chain(
+            art != [0u8; 32],
+            cl != [0u8; 32],
+            src != [0u8; 32],
+            base != [0u8; 32],
+            exp != [0u8; 32],
+            rec != [0u8; 32],
             art == ea,
-            "E_RELEASE_RECEIPT_ARTIFACT_MISMATCH",
-            "artifact_blake3 mismatch"
-        );
-        ensure_dn!(
             cl == ec,
-            "E_RELEASE_RECEIPT_CLAIM_MISMATCH",
-            "claim_id mismatch"
-        );
+        )
+        .map_err(|e| match e {
+            CoreCustodyError::ArtifactMismatch => dn(
+                "E_RELEASE_RECEIPT_ARTIFACT_MISMATCH",
+                "artifact_blake3 mismatch",
+            ),
+            CoreCustodyError::ClaimIdMismatch => {
+                dn("E_RELEASE_RECEIPT_CLAIM_MISMATCH", "claim_id mismatch")
+            }
+            _ => dn("E_RELEASE_RECEIPT_HEX", "zero custody digest"),
+        })?;
         Ok(FormatValidatedUnreplayed {
             subject_kind: self.subject_kind.clone(),
             trust_model: self.trust_model.clone(),

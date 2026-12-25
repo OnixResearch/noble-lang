@@ -1432,7 +1432,6 @@ BitVec c0d32588abb9a940fd060cb45e99cb0266afce05f303761bcdf2ee196057a80b
 Bool 50fe9bbc19e652adade4e56f1940d8d1b02c5013c4efb81a72e5a5ba7d539ac1
 ByteArray 1a16d8237d778329917bf9fa69cbedffd44383918cfa11ebd6b770e2c99fce2a
 Char eafb94f98bb9dbec460a3fb0be7d8349aa75b936eabfda346d74786e2fe46744
-Classical.choice f80d0ef30cc631cfc657a812c49d073954afbe264276404b6cba35279cecc59e
 Decidable 7f5dab14d59be41c38643432ac52dd678a197e78930a5e1abd9067d1cc937723
 Div 273c99b15fd8eb4139932d3e707d4aa8fcc47124fee6e3885093eaf6f8f675b0
 Empty bd1f9ac873d5f250f08c9bc811d0ff1d3d7bc25a5f9f59c4e7eb4fffae0e809b
@@ -1472,7 +1471,6 @@ Or 446d9a1e86a29552af8ca33dbb8eabe6e6c4eeb97916e4a5e702077d5087e75c
 PUnit 3f59ba81f4936db933c34589724ac7c4e2eaefea1a527cadb537b7744f306e88
 Prod 54c90dc6558f560a214ba0362e95b044057fc9d6bb188c6e27c662d3f5eab85a
 Quot adb7e745394fc0b3939052eeacc2da87b0c0859a325a4b460addb711727215d4
-Quot.sound 336782249e69f94a59b8ce5b0764cf5586d2bad7d9e178c273aa0836f04c003c
 String 14b9b78e8ed55206dcd9c74211ff941b7564eca32f4de2a7a9c8c8e95244e4cc
 Sub b404bc786199177b16b37dd53d77e2181366769797180c6a4425ddf4ac451e95
 Sub.sub 0252c7bf85edc46c07c446357fa3f3a7b0833af99535d746b4d14230ecf4c1e4
@@ -1497,7 +1495,6 @@ instLTNat ed0b483a8ebe77793c67be0a2f6fcd110e83726c7afd5fbd59979d2677f4a7bc
 instMulNat 24bd05c4c15e2e3d3104beb69aed68d7c5aef0319437ef72abffa776deaf87ea
 instOfNatNat 5d9866ee98abdd0ad2d4ec2c6c4b59c13ad03b450dbe0139f70c403e66adde05
 instSubNat 00ea689b6ebd50371a92855e29204f434dfde04843148146247caeaf2b3d9c68
-propext 77115c3787d8c188655c50822fc428375203c68a7994b0518b4647d1bda5c3b9
 @BitVec
 instAdd 65ebca1a5380ad21ce1c8b5cc5ee71592f02565e4dff004991f4c09cda0ffc3a
 ofNat 418d4535fd218d44fb9dfaa983f4f5a49de976f970e5281e15259450e5208ba5
@@ -1550,6 +1547,20 @@ seqSWStmts 84cefe319d9504195ba80abc03e30a6dc2b04e483e82bf1bce16e7b9b4a3bb47
 spanAuthorized c074ab75b0a919314ae59a6044dd7d45e97c5e566d4efe2df2437fea53453ccf
 writeU64 7de0a0eb2b1f46a09f00e3eb376c14402d6c8493d29e12ee2f98529d00628e69
 ";
+const PINNED_OPTB_PERMITTED_AXIOM_PINS: [(&str, &str); 3] = [
+    (
+        "propext",
+        "77115c3787d8c188655c50822fc428375203c68a7994b0518b4647d1bda5c3b9",
+    ),
+    (
+        "Classical.choice",
+        "f80d0ef30cc631cfc657a812c49d073954afbe264276404b6cba35279cecc59e",
+    ),
+    (
+        "Quot.sound",
+        "336782249e69f94a59b8ce5b0764cf5586d2bad7d9e178c273aa0836f04c003c",
+    ),
+];
 const PINNED_OPTB_NOBLE_BASE_DEFS_ALLOWED_DECLS: &str = "
 NobleBaseDefs.evalStoreWorldStmt.eq_13 ded978538288b02e0c45861038dc82206b462c109861c31a29cf120ded78bfea
 @Aarch64Blake3ByteProof
@@ -1614,6 +1625,17 @@ impl OptionBPinnedBaseClosure {
             required_decl_digests: parse_tbl(req).into_iter().collect(),
             allowed_base_decl_digests: parse_tbl(PINNED_OPTB_LEAN435_CORE_PRELUDE_DECLS)
                 .into_iter()
+                .chain(PINNED_OPTB_PERMITTED_AXIOM_PINS.into_iter().map(|(k, h)| {
+                    let r =
+                        noble_pcc_elf_core::tcb_parsers::export_dag_parse_core::decode_hex32_nostd(
+                            h.as_bytes(),
+                        );
+                    assert!(
+                        r.is_ok(),
+                        "compiled-in Option B axiom pin must be 64 hex chars"
+                    );
+                    (k.to_string(), r.unwrap_or([0u8; 32]))
+                }))
                 .chain(parse_tbl(extra))
                 .collect(),
             protected_namespace_prefixes: OPTB_PROTECTED_NOBLE_NAMESPACES
@@ -2367,16 +2389,15 @@ impl OptionBReplayVerdict {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConRonJobs(u8);
 impl ConRonJobs {
-    pub const MIN: u8 = 1;
-    pub const MAX: u8 = 8;
+    pub const MIN: u8 = noble_pcc_elf_core::tcb_parsers::option_b_custody_core::CON_RON_JOBS_MIN;
+    pub const MAX: u8 = noble_pcc_elf_core::tcb_parsers::option_b_custody_core::CON_RON_JOBS_MAX;
     pub const fn get(self) -> u8 {
         self.0
     }
     pub fn new(jobs: u8) -> RRes<Self> {
-        (Self::MIN..=Self::MAX)
-            .contains(&jobs)
-            .then_some(Self(jobs))
-            .ok_or_else(|| deny(E_POL, format!("con-ron --jobs must be 1..=8, got {jobs}")))
+        let w = noble_pcc_elf_core::tcb_parsers::option_b_custody_core::verify_con_ron_jobs(jobs)
+            .map_err(|_| deny(E_POL, format!("con-ron --jobs must be 1..=8, got {jobs}")))?;
+        Ok(Self(w.jobs()))
     }
     pub fn auto_safe() -> Self {
         let cpus = thread::available_parallelism()
