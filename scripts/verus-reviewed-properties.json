@@ -3398,6 +3398,78 @@
       "sha256": "bce2bcd4aa8e7affed489482e0d2878c16af5c8b75341cc6265be4fc0c17bc4d",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/base_olean_stage_core.rs"
     },
+    "lib::tcb_parsers::cap_trampoline_core::CAP_ALL_OPS_MASK": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CAP_ALL_OPS_MASK: u8 = 0x0Fu8;",
+      "sha256": "fe5993297f7a5b44b8da7771f21da2afd7a0d04007b2c67baf0364513ca2ed5b",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::CAP_MAX_GRANTS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CAP_MAX_GRANTS: u64 = 16u64;",
+      "sha256": "c8d0f351768c6fac05d0ecbc92a0d8bd2c77e73577da7a370738b4193d17c124",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::CAP_MAX_KEY_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CAP_MAX_KEY_BYTES: u64 = 64u64;",
+      "sha256": "ffd8a5cf00206a582b2b9f8cb30da0098053856e04f498e1bdb2b4459c0d4ce8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::CAP_OP_DENY_FORBIDDEN": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CAP_OP_DENY_FORBIDDEN: u64 = 6u64;",
+      "sha256": "ce85a326092f5b82958d3eb5be662c234a0ad9284ec8d9f9d26ac5bbf142c251",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::CAP_OP_EXIT_OK": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CAP_OP_EXIT_OK: u64 = 5u64;",
+      "sha256": "aba6d6b54ae2f5ed79dc8aed76507ec26dbd5c2fca94b347f1e19746763936f0",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::CAP_OP_READ": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CAP_OP_READ: u64 = 1u64;",
+      "sha256": "d9017e1df62ace068bd77a00cf5dd85a2cb921f8657e18caac1e3434ead0b0f9",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::CAP_OP_SEAL_STAGE1": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CAP_OP_SEAL_STAGE1: u64 = 4u64;",
+      "sha256": "2806937d207e6bd858a44d0446c774bc219ab69c651078239a7d5d1974faad1d",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::CAP_OP_STAT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CAP_OP_STAT: u64 = 3u64;",
+      "sha256": "074c0f61563915ba4cd55d2ce3d728e34cdd8710418a34e2fabe240b6f324935",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::CAP_OP_WRITE_OUT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CAP_OP_WRITE_OUT: u64 = 2u64;",
+      "sha256": "bf873181c41bddfdd7c58968dbe83fe8d3ab6985225b7775533ebc10de641d11",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
     "lib::tcb_parsers::elf_so_audit_core::ELF_SO_MAX_EXPORTED_SYMBOLS": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -14243,6 +14315,432 @@
       "signature": "pub fn validate_staged_lean_path_order( entries: &[LeanPathEntryKind], ) -> Result<(), BaseOleanStageCoreError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/base_olean_stage_core.rs"
     },
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapEffectWitness::arg_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_cap_effect_witness_arg_len(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "c830b123422be0f452f98869f59acb9298a07758e96ea0e11123247067fe9c81",
+      "signature": "pub const fn arg_len(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapEffectWitness::effect_op": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_cap_effect_witness_effect_op(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "421753c829b47d6439610b466f3043e3a4ddedf2a756f28ea7ae83ee5cc5bae9",
+      "signature": "pub const fn effect_op(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapEffectWitness::requires_host_grant": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_cap_effect_witness_requires_host_grant(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b7eca5deedb67bcfe32e3f772e98256f3097ebf11fd124ebb354cc05941092dc",
+      "signature": "pub const fn requires_host_grant(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapEffectWitness::slot": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_cap_effect_witness_slot(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e2ed9230192d7df1d88622241aea1e1740fb84c467b4adfa0ecd357ae620f26c",
+      "signature": "pub const fn slot(&self) -> u16",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapGrantWitness::active_grants_after": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_cap_grant_witness_active_grants_after(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8cf7e77f41d67e6341798863d92c641be091b62bb79a14b3edf9dd11e75a48d2",
+      "signature": "pub const fn active_grants_after(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapGrantWitness::ops_mask": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_cap_grant_witness_ops_mask(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6d5d32a2793108bf22396ab7a7fb3d8b81ca1f34305d842b3dd97a06ca1398e3",
+      "signature": "pub const fn ops_mask(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapGrantWitness::slot": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_cap_grant_witness_slot(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "37b6d0136c6d9a34ce9d09c91b776d5ca4ec1c2675dbb2022d11c8fcad989e43",
+      "signature": "pub const fn slot(&self) -> u16",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapKeyWitness::confined_relative_ascii": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_cap_key_witness_confined_relative_ascii(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5be23cbdc90efc738888879f544ed80555dcbefc177c67180233a35b8a422eda",
+      "signature": "pub const fn confined_relative_ascii(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapKeyWitness::key_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_cap_key_witness_key_len(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b3b9863c7de76e45579e4f0686bf1298f19b489c909425aa810ddb3ac1620109",
+      "signature": "pub const fn key_len(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_effect_arg_len_exceeded_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_effect_authorization_valid(effect_op, slot_found, granted_ops_mask, arg_len),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "arg_len > CAP_MAX_KEY_BYTES,"
+      ],
+      "sha256": "7dd55b6cc65fd8fc598e1acb7dc54356c233558942f4959e5bde250fdc7f6f7d",
+      "signature": "pub proof fn lemma_cap_effect_arg_len_exceeded_rejected( effect_op: u64, slot_found: bool, granted_ops_mask: u8, arg_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_effect_authorization_valid_implies_all_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_cap_effect_op_known(effect_op), arg_len <= CAP_MAX_KEY_BYTES, spec_cap_effect_requires_host_grant(effect_op) ==> ( slot_found && (granted_ops_mask & spec_cap_effect_required_bit(effect_op)) != 0u8 ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_cap_effect_authorization_valid(effect_op, slot_found, granted_ops_mask, arg_len),"
+      ],
+      "sha256": "384a48baad43f139dfe376d6192a87dfe038804d901191f5c8b516a3334ff719",
+      "signature": "pub proof fn lemma_cap_effect_authorization_valid_implies_all_invariants( effect_op: u64, slot_found: bool, granted_ops_mask: u8, arg_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_effect_terminal_op_needs_no_host_grant": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_cap_effect_op_known(effect_op), !spec_cap_effect_requires_host_grant(effect_op), spec_cap_effect_authorization_valid(effect_op, false, 0u8, arg_len),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_cap_effect_is_terminal(effect_op), arg_len <= CAP_MAX_KEY_BYTES,"
+      ],
+      "sha256": "be3378e0426ff6007a36728a21ccf622b87e220e068dc231f42dbc47dc6ac7b3",
+      "signature": "pub proof fn lemma_cap_effect_terminal_op_needs_no_host_grant(effect_op: u64, arg_len: u64)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_effect_ungranted_slot_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_effect_authorization_valid(effect_op, slot_found, granted_ops_mask, arg_len),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_cap_effect_requires_host_grant(effect_op), !slot_found,"
+      ],
+      "sha256": "390f97caedbc23dde9f8c739f6e7d065e782791226488380e0801097481c92a2",
+      "signature": "pub proof fn lemma_cap_effect_ungranted_slot_rejected( effect_op: u64, slot_found: bool, granted_ops_mask: u8, arg_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_effect_unknown_op_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_effect_authorization_valid(effect_op, slot_found, granted_ops_mask, arg_len),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!spec_cap_effect_op_known(effect_op),"
+      ],
+      "sha256": "8de06ea8606a51eb8c47d8dede0f2559482926ee3c36b32d687ade3ede18745b",
+      "signature": "pub proof fn lemma_cap_effect_unknown_op_rejected( effect_op: u64, slot_found: bool, granted_ops_mask: u8, arg_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_effect_unpermitted_bit_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_effect_authorization_valid(effect_op, slot_found, granted_ops_mask, arg_len),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_cap_effect_requires_host_grant(effect_op), (granted_ops_mask & spec_cap_effect_required_bit(effect_op)) == 0u8,"
+      ],
+      "sha256": "cbaa75cbb1b91d91cac66085fd2bd8f01eff05519a0b9790f0f5be5b0c2f38b2",
+      "signature": "pub proof fn lemma_cap_effect_unpermitted_bit_rejected( effect_op: u64, slot_found: bool, granted_ops_mask: u8, arg_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_grant_admission_valid_implies_all_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "ops_mask != 0u8, (ops_mask & !CAP_ALL_OPS_MASK) == 0u8, active_grants < CAP_MAX_GRANTS, active_grants + 1u64 <= CAP_MAX_GRANTS, !slot_already_granted,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_cap_grant_admission_valid(ops_mask, active_grants, slot_already_granted),"
+      ],
+      "sha256": "4854a5e7f8e7b4557f63c0260293e80c8cab9eeacc15dfd881caea4df0063011",
+      "signature": "pub proof fn lemma_cap_grant_admission_valid_implies_all_invariants( ops_mask: u8, active_grants: u64, slot_already_granted: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_grant_duplicate_slot_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_grant_admission_valid(ops_mask, active_grants, slot_already_granted),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "slot_already_granted,"
+      ],
+      "sha256": "6b845eb91ffb46919e03ea890133b913bf5a874e34a1a3b017aeb69435693b53",
+      "signature": "pub proof fn lemma_cap_grant_duplicate_slot_rejected( ops_mask: u8, active_grants: u64, slot_already_granted: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_grant_empty_ops_mask_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_ops_mask_valid(ops_mask), !spec_cap_grant_admission_valid(ops_mask, active_grants, slot_already_granted),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "ops_mask == 0u8,"
+      ],
+      "sha256": "3e86e3955c929e24efdbf4295935bc0771175ba3c5b65b43d1359708b5ef5f6c",
+      "signature": "pub proof fn lemma_cap_grant_empty_ops_mask_rejected( ops_mask: u8, active_grants: u64, slot_already_granted: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_grant_table_full_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_grant_admission_valid(ops_mask, active_grants, slot_already_granted),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "active_grants >= CAP_MAX_GRANTS,"
+      ],
+      "sha256": "8bc2922e7b4bb20e38844c7dc027333d7d7326f35c378676915ac3205f6e8cf6",
+      "signature": "pub proof fn lemma_cap_grant_table_full_rejected( ops_mask: u8, active_grants: u64, slot_already_granted: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_grant_unknown_ops_bits_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_ops_mask_valid(ops_mask), !spec_cap_grant_admission_valid(ops_mask, active_grants, slot_already_granted),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "(ops_mask & !CAP_ALL_OPS_MASK) != 0u8,"
+      ],
+      "sha256": "cf053c00f42c510e1f4f70f880f814980560f03f99cc34fbce91ac599ea1647e",
+      "signature": "pub proof fn lemma_cap_grant_unknown_ops_bits_rejected( ops_mask: u8, active_grants: u64, slot_already_granted: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_backslash_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_key_confinement_valid( key_len, has_leading_slash, has_dotdot, has_nul, has_backslash, has_non_ascii, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "has_backslash,"
+      ],
+      "sha256": "f4fb17ff883a7648f0d3f149b8a0e4616f057827a041e9653a631786a276e3e8",
+      "signature": "pub proof fn lemma_cap_key_backslash_rejected( key_len: u64, has_leading_slash: bool, has_dotdot: bool, has_nul: bool, has_backslash: bool, has_non_ascii: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_confinement_valid_implies_all_six_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "key_len <= CAP_MAX_KEY_BYTES, !has_leading_slash, !has_dotdot, !has_nul, !has_backslash, !has_non_ascii,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_cap_key_confinement_valid( key_len, has_leading_slash, has_dotdot, has_nul, has_backslash, has_non_ascii, ),"
+      ],
+      "sha256": "ed6d204a78af9882fbb514c31c92c86a95cfa8299e019f75d081a46abacbb9f1",
+      "signature": "pub proof fn lemma_cap_key_confinement_valid_implies_all_six_invariants( key_len: u64, has_leading_slash: bool, has_dotdot: bool, has_nul: bool, has_backslash: bool, has_non_ascii: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_dotdot_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_key_confinement_valid( key_len, has_leading_slash, has_dotdot, has_nul, has_backslash, has_non_ascii, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "has_dotdot,"
+      ],
+      "sha256": "60b2f6b44a1282b7b6049983a802015be76ab0330150bbffa5a6d221eefbe1c5",
+      "signature": "pub proof fn lemma_cap_key_dotdot_rejected( key_len: u64, has_leading_slash: bool, has_dotdot: bool, has_nul: bool, has_backslash: bool, has_non_ascii: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_leading_slash_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_key_confinement_valid( key_len, has_leading_slash, has_dotdot, has_nul, has_backslash, has_non_ascii, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "has_leading_slash,"
+      ],
+      "sha256": "c11c8c37d35432722afca7295f66d44501933f0911666eb982674c144d9d7c05",
+      "signature": "pub proof fn lemma_cap_key_leading_slash_rejected( key_len: u64, has_leading_slash: bool, has_dotdot: bool, has_nul: bool, has_backslash: bool, has_non_ascii: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_length_exceeded_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_key_confinement_valid( key_len, has_leading_slash, has_dotdot, has_nul, has_backslash, has_non_ascii, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "key_len > CAP_MAX_KEY_BYTES,"
+      ],
+      "sha256": "d45c6e458435bf70fff68b9a51ebc70de0e3f309de23c90b94379ba200dff5cb",
+      "signature": "pub proof fn lemma_cap_key_length_exceeded_rejected( key_len: u64, has_leading_slash: bool, has_dotdot: bool, has_nul: bool, has_backslash: bool, has_non_ascii: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_non_ascii_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_key_confinement_valid( key_len, has_leading_slash, has_dotdot, has_nul, has_backslash, has_non_ascii, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "has_non_ascii,"
+      ],
+      "sha256": "ace2e0c50a21a7ad2438eb95f859ed29ecd7a47ecbaec5c45e3fd9bec2b8fcd6",
+      "signature": "pub proof fn lemma_cap_key_non_ascii_rejected( key_len: u64, has_leading_slash: bool, has_dotdot: bool, has_nul: bool, has_backslash: bool, has_non_ascii: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_nul_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_cap_key_confinement_valid( key_len, has_leading_slash, has_dotdot, has_nul, has_backslash, has_non_ascii, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "has_nul,"
+      ],
+      "sha256": "a4055e68479e24264c48cf02bdf6709e920bfdf2bf4a446fb0e28a56f7f12b4d",
+      "signature": "pub proof fn lemma_cap_key_nul_rejected( key_len: u64, has_leading_slash: bool, has_dotdot: bool, has_nul: bool, has_backslash: bool, has_non_ascii: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::verify_cap_effect_authorization": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_cap_effect_authorization_valid( effect_op, slot_found, granted_ops_mask, arg_len, ), match res { Ok(w) => { spec_cap_effect_authorization_valid( effect_op, slot_found, granted_ops_mask, arg_len, ) && spec_cap_effect_witness_effect_op(w) == effect_op && spec_cap_effect_op_known(spec_cap_effect_witness_effect_op(w)) && spec_cap_effect_witness_slot(w) == slot && spec_cap_effect_witness_arg_len(w) == arg_len && spec_cap_effect_witness_arg_len(w) <= CAP_MAX_KEY_BYTES && spec_cap_effect_witness_requires_host_grant(w) == spec_cap_effect_requires_host_grant(effect_op) && (spec_cap_effect_witness_requires_host_grant(w) ==> ( slot_found && (granted_ops_mask & spec_cap_effect_required_bit(effect_op)) != 0u8 )) }, Err(err) => { !spec_cap_effect_authorization_valid( effect_op, slot_found, granted_ops_mask, arg_len, ) && ( (err == CoreCapTrampolineError::UnknownEffectOp && !spec_cap_effect_op_known(effect_op)) || (err == CoreCapTrampolineError::KeyLengthExceeded && spec_cap_effect_op_known(effect_op) && arg_len > CAP_MAX_KEY_BYTES) || (err == CoreCapTrampolineError::SlotNotGranted && spec_cap_effect_requires_host_grant(effect_op) && arg_len <= CAP_MAX_KEY_BYTES && !slot_found) || (err == CoreCapTrampolineError::EffectOpNotPermitted && spec_cap_effect_requires_host_grant(effect_op) && arg_len <= CAP_MAX_KEY_BYTES && slot_found && (granted_ops_mask & spec_cap_effect_required_bit(effect_op)) == 0u8) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0327e9fb6a0c4b0d8d40ece100a648ba5989398c1dc8a75783861814e4be8bff",
+      "signature": "pub fn verify_cap_effect_authorization( effect_op: u64, slot: u16, slot_found: bool, granted_ops_mask: u8, arg_len: u64, ) -> Result<VerifiedCapEffectWitness, CoreCapTrampolineError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::verify_cap_grant_admission": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_cap_grant_admission_valid( ops_mask, active_grants, slot_already_granted, ), match res { Ok(w) => { spec_cap_grant_admission_valid( ops_mask, active_grants, slot_already_granted, ) && spec_cap_grant_witness_slot(w) == slot && spec_cap_grant_witness_ops_mask(w) == ops_mask && spec_cap_ops_mask_valid(spec_cap_grant_witness_ops_mask(w)) && spec_cap_grant_witness_active_grants_after(w) == active_grants + 1u64 && spec_cap_grant_witness_active_grants_after(w) >= 1u64 && spec_cap_grant_witness_active_grants_after(w) <= CAP_MAX_GRANTS }, Err(err) => { !spec_cap_grant_admission_valid( ops_mask, active_grants, slot_already_granted, ) && ( (err == CoreCapTrampolineError::EmptyOpsMask && ops_mask == 0u8) || (err == CoreCapTrampolineError::UnknownOpsBits && ops_mask != 0u8 && (ops_mask & !CAP_ALL_OPS_MASK) != 0u8) || (err == CoreCapTrampolineError::GrantTableFull && spec_cap_ops_mask_valid(ops_mask) && active_grants >= CAP_MAX_GRANTS) || (err == CoreCapTrampolineError::DuplicateCapSlot && spec_cap_ops_mask_valid(ops_mask) && active_grants < CAP_MAX_GRANTS && slot_already_granted) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "dca1a9472143b1c4520cec03a69fff534521906470b42ee3530bbd14a6dacdaa",
+      "signature": "pub fn verify_cap_grant_admission( slot: u16, ops_mask: u8, active_grants: u64, slot_already_granted: bool, ) -> Result<VerifiedCapGrantWitness, CoreCapTrampolineError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::verify_cap_key_confinement": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_cap_key_confinement_valid( key_len, has_leading_slash, has_dotdot, has_nul, has_backslash, has_non_ascii, ), match res { Ok(w) => { spec_cap_key_confinement_valid( key_len, has_leading_slash, has_dotdot, has_nul, has_backslash, has_non_ascii, ) && spec_cap_key_witness_key_len(w) == key_len && spec_cap_key_witness_key_len(w) <= CAP_MAX_KEY_BYTES && spec_cap_key_witness_confined_relative_ascii(w) }, Err(err) => { !spec_cap_key_confinement_valid( key_len, has_leading_slash, has_dotdot, has_nul, has_backslash, has_non_ascii, ) && ( (err == CoreCapTrampolineError::KeyLengthExceeded && key_len > CAP_MAX_KEY_BYTES) || (err == CoreCapTrampolineError::LeadingSlashForbidden && key_len <= CAP_MAX_KEY_BYTES && has_leading_slash) || (err == CoreCapTrampolineError::PathTraversalForbidden && key_len <= CAP_MAX_KEY_BYTES && !has_leading_slash && has_dotdot) || (err == CoreCapTrampolineError::NulByteForbidden && key_len <= CAP_MAX_KEY_BYTES && !has_leading_slash && !has_dotdot && has_nul) || (err == CoreCapTrampolineError::BackslashForbidden && key_len <= CAP_MAX_KEY_BYTES && !has_leading_slash && !has_dotdot && !has_nul && has_backslash) || (err == CoreCapTrampolineError::NonAsciiForbidden && key_len <= CAP_MAX_KEY_BYTES && !has_leading_slash && !has_dotdot && !has_nul && !has_backslash && has_non_ascii) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9ccbd69a07bf75ea9549799bda8dbf2ba583041572e37cf974f061db853917e5",
+      "signature": "pub fn verify_cap_key_confinement( key_len: u64, has_leading_slash: bool, has_dotdot: bool, has_nul: bool, has_backslash: bool, has_non_ascii: bool, ) -> Result<VerifiedCapKeyWitness, CoreCapTrampolineError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
     "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCoverageWitness::exported_symbol_count": {
       "attributes": [
         "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_elf_so_coverage_witness_exported_symbol_count(*self)) )]"
@@ -23306,6 +23804,108 @@
       "definition": "pub open spec fn spec_valid_staged_lean_path(entries: Seq<LeanPathEntryKind>) -> bool { entries.len() >= 1 && entries[0] == LeanPathEntryKind::OutOleanDir && (forall|i: int| 1 <= i < entries.len() ==> #[trigger] entries[i] == LeanPathEntryKind::StagedBaseDir) }",
       "sha256": "96c80afe9097d65c02183e82d64eddc8c34ab3da9ff6489a9fcca0c80b72b624",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/base_olean_stage_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_effect_authorization_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_cap_effect_authorization_valid( effect_op: u64, slot_found: bool, granted_ops_mask: u8, arg_len: u64, ) -> bool { spec_cap_effect_op_known(effect_op) && arg_len <= CAP_MAX_KEY_BYTES && ( spec_cap_effect_is_terminal(effect_op) || ( spec_cap_effect_requires_host_grant(effect_op) && slot_found && (granted_ops_mask & spec_cap_effect_required_bit(effect_op)) != 0u8 ) ) }",
+      "sha256": "d5966cb499d93f975049163c64e5eac3bde7a643aeccef3e49ca7dc67e07e773",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_effect_is_terminal": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_cap_effect_is_terminal(effect_op: u64) -> bool { effect_op == CAP_OP_EXIT_OK || effect_op == CAP_OP_DENY_FORBIDDEN }",
+      "sha256": "ce92cc1745b90719ff748c807880b903020e5538bd363ad5ddbf0f744c0fe731",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_effect_op_known": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_cap_effect_op_known(effect_op: u64) -> bool { spec_cap_effect_requires_host_grant(effect_op) || spec_cap_effect_is_terminal(effect_op) }",
+      "sha256": "c03fd7b2d695208c5f212af2771a8bb7b78d8013f67505acc468a6d2565202bf",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_effect_required_bit": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_cap_effect_required_bit(effect_op: u64) -> u8 { if effect_op == CAP_OP_READ { 0x01u8 } else if effect_op == CAP_OP_WRITE_OUT { 0x02u8 } else if effect_op == CAP_OP_STAT { 0x04u8 } else if effect_op == CAP_OP_SEAL_STAGE1 { 0x08u8 } else { 0u8 } }",
+      "sha256": "0da0b5d26bfd3a18fc4d38fac3991a77b9e938a67979c4e2ad48aabe8d4fba58",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_effect_requires_host_grant": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_cap_effect_requires_host_grant(effect_op: u64) -> bool { effect_op == CAP_OP_READ || effect_op == CAP_OP_WRITE_OUT || effect_op == CAP_OP_STAT || effect_op == CAP_OP_SEAL_STAGE1 }",
+      "sha256": "d0a66e6384b041e258f80b28f47bd4a8a3a0c741dd8344b581b707ff4d9f3c65",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_effect_witness_arg_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_cap_effect_witness_arg_len(w: VerifiedCapEffectWitness) -> u64 { w.arg_len }",
+      "sha256": "31100b29c0c22a7cfefbbf116d6cfa720acbd76da38a66f10bc352e8ae11d45c",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_effect_witness_effect_op": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_cap_effect_witness_effect_op(w: VerifiedCapEffectWitness) -> u64 { w.effect_op }",
+      "sha256": "2eb29b5cf262f734174f21d269cc82fe6945bc8bfda6dd2379d88ebbe72ae0cc",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_effect_witness_requires_host_grant": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_cap_effect_witness_requires_host_grant( w: VerifiedCapEffectWitness, ) -> bool { w.requires_host_grant }",
+      "sha256": "5fb279f685de0540b3c934d552f2614a6988e447cbe562722acc7d091fb36a43",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_effect_witness_slot": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_cap_effect_witness_slot(w: VerifiedCapEffectWitness) -> u16 { w.slot }",
+      "sha256": "035bf40c43c477cc4c7302a076c1ae2a7379b1d4f37706f34dbd90ccf97d2719",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_grant_admission_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_cap_grant_admission_valid( ops_mask: u8, active_grants: u64, slot_already_granted: bool, ) -> bool { spec_cap_ops_mask_valid(ops_mask) && active_grants < CAP_MAX_GRANTS && !slot_already_granted }",
+      "sha256": "c0a650d5649c397c5eb20ba987cb798256dfcd824789e574733d929853f411e7",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_grant_witness_active_grants_after": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_cap_grant_witness_active_grants_after(w: VerifiedCapGrantWitness) -> u64 { w.active_grants_after }",
+      "sha256": "e1c11629ec0fc52b7bf7b5d4b372122b7168e74e97974d748a72596b8d34cc5b",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_grant_witness_ops_mask": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_cap_grant_witness_ops_mask(w: VerifiedCapGrantWitness) -> u8 { w.ops_mask }",
+      "sha256": "2ebb49afadad4a64d5c90e3b6a2022744f64f24ab11914a7cd7880bf50a8ce00",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_grant_witness_slot": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_cap_grant_witness_slot(w: VerifiedCapGrantWitness) -> u16 { w.slot }",
+      "sha256": "1862b51edf6c0cfb5595f5a2cd5140cda29b5fcdcf41702a7adb3aae2733a08a",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_key_confinement_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_cap_key_confinement_valid( key_len: u64, has_leading_slash: bool, has_dotdot: bool, has_nul: bool, has_backslash: bool, has_non_ascii: bool, ) -> bool { key_len <= CAP_MAX_KEY_BYTES && !has_leading_slash && !has_dotdot && !has_nul && !has_backslash && !has_non_ascii }",
+      "sha256": "8367152c1c1fd703520bc4d351b8aececc0335d02548555080002dc1fb4ee18b",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_key_witness_confined_relative_ascii": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_cap_key_witness_confined_relative_ascii(w: VerifiedCapKeyWitness) -> bool { w.confined_relative_ascii }",
+      "sha256": "a7bafb6461c758963f7da0e562d7ca38dd3e1210a265b4ef564fcee289c67760",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_key_witness_key_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_cap_key_witness_key_len(w: VerifiedCapKeyWitness) -> u64 { w.key_len }",
+      "sha256": "f57383eca14e85476844e0d9ed7ef2c832838f5246dd59d9e780b2489ebeae53",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
+    },
+    "lib::tcb_parsers::cap_trampoline_core::spec_cap_ops_mask_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_cap_ops_mask_valid(ops_mask: u8) -> bool { ops_mask != 0u8 && (ops_mask & !CAP_ALL_OPS_MASK) == 0u8 }",
+      "sha256": "26bf78191fb6d77569c1b35d71e315f4c40ba2bc08b8bf90193ae382d410274c",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs"
     },
     "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_coverage_witness_exported_symbol_count": {
       "attributes": [],

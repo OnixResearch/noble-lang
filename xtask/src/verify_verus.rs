@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 3180;
+pub const MIN_VERIFIED_COUNT: u64 = 3220;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -484,6 +484,36 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::rw_mount_mask",
     "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::custody_blake3",
     "lib::tcb_parsers::option_b_custody_core::CustodyDepthRank::as_u8",
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapEffectWitness::arg_len",
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapEffectWitness::effect_op",
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapEffectWitness::requires_host_grant",
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapEffectWitness::slot",
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapGrantWitness::active_grants_after",
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapGrantWitness::ops_mask",
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapGrantWitness::slot",
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapKeyWitness::confined_relative_ascii",
+    "lib::tcb_parsers::cap_trampoline_core::VerifiedCapKeyWitness::key_len",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_effect_arg_len_exceeded_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_effect_authorization_valid_implies_all_invariants",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_effect_terminal_op_needs_no_host_grant",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_effect_ungranted_slot_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_effect_unknown_op_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_effect_unpermitted_bit_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_grant_admission_valid_implies_all_invariants",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_grant_duplicate_slot_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_grant_empty_ops_mask_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_grant_table_full_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_grant_unknown_ops_bits_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_backslash_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_confinement_valid_implies_all_six_invariants",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_dotdot_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_leading_slash_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_length_exceeded_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_non_ascii_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::lemma_cap_key_nul_rejected",
+    "lib::tcb_parsers::cap_trampoline_core::verify_cap_effect_authorization",
+    "lib::tcb_parsers::cap_trampoline_core::verify_cap_grant_admission",
+    "lib::tcb_parsers::cap_trampoline_core::verify_cap_key_confinement",
     "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCoverageWitness::exported_symbol_count",
     "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCoverageWitness::trailing_padding_bytes",
     "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCoverageWitness::unverified_text_bytes",
