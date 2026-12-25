@@ -8114,4 +8114,559 @@ theorem neg_ouroboros_64node_missing_node_refuted
     · have hNe : entries.length ≠ 64 := by omega
       simp only [decide_eq_false hNe, Bool.false_and]
 
+
+/-! ============================================================================
+    SECTION 16: Universal Parametric Ouroboros Store DAG, k-Generation Monotone
+                Chain, Manifest Coverage Completeness, & Rollback Refutation
+                (Arbitrary DAG Size `N` & Arbitrary Generation Count `K`)
+    ============================================================================ -/
+
+/-! ### 15.1 Universal Parametric Any-DAG Zero-Reproof Hot-Swap & Merkle-Root Determinism -/
+
+/-- Extract the ordered Store DAG contract list `(specId, stackBytes, stepBound, ctLevel)`
+    from an arbitrary-size parametric Store DAG node entry list
+    `((specId, stackBytes, stepBound, ctLevel), digest)`. -/
+def parametricDagContracts :
+    List ((Nat × Nat × Nat × Nat) × Nat) → List (Nat × Nat × Nat × Nat)
+  | [] => []
+  | (c, _) :: rest => c :: parametricDagContracts rest
+
+/-- Extract the ordered admitted `.npkg` v3 node digests from an arbitrary-size
+    parametric Store DAG node entry list. -/
+def parametricDagDigests :
+    List ((Nat × Nat × Nat × Nat) × Nat) → List Nat
+  | [] => []
+  | (_, d) :: rest => d :: parametricDagDigests rest
+
+/-- Deterministic Merkle root of an arbitrary-size parametric Store DAG node list,
+    seeded by domain tag `seed`. -/
+def parametricDagMerkleRoot
+    (seed : Nat) (nodes : List ((Nat × Nat × Nat × Nat) × Nat)) : Nat :=
+  merkleFoldDigests seed (parametricDagDigests nodes)
+
+/-- Parametric leaf hot-swap interface contract: `newNode` matches `oldNode`'s immutable
+    `specId`, does not widen stack, does not increase instruction steps, does not weaken
+    constant-time level, and carries a non-zero `.npkg` v3 content digest. -/
+def ParametricLeafContractMatch
+    (oldNode newNode : (Nat × Nat × Nat × Nat) × Nat) : Prop :=
+  newNode.1.1 = oldNode.1.1 ∧
+  newNode.1.2.1 ≤ oldNode.1.2.1 ∧
+  newNode.1.2.2.1 ≤ oldNode.1.2.2.1 ∧
+  newNode.1.2.2.2 ≥ oldNode.1.2.2.2 ∧
+  newNode.2 > 0
+
+private theorem parametricDagContracts_append
+    (g1 g2 : List ((Nat × Nat × Nat × Nat) × Nat)) :
+    parametricDagContracts (g1 ++ g2) =
+      parametricDagContracts g1 ++ parametricDagContracts g2 := by
+  induction g1 with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨c, d⟩
+    simp only [List.cons_append, parametricDagContracts, ih]
+
+private theorem parametricDagDigests_append
+    (g1 g2 : List ((Nat × Nat × Nat × Nat) × Nat)) :
+    parametricDagDigests (g1 ++ g2) =
+      parametricDagDigests g1 ++ parametricDagDigests g2 := by
+  induction g1 with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨c, d⟩
+    simp only [List.cons_append, parametricDagDigests, ih]
+
+private theorem merkleFoldDigests_append
+    (seed : Nat) (xs ys : List Nat) :
+    merkleFoldDigests seed (xs ++ ys) =
+      merkleFoldDigests (merkleFoldDigests seed xs) ys := by
+  induction xs generalizing seed with
+  | nil => rfl
+  | cons x rest ih =>
+    simp only [List.cons_append, merkleFoldDigests, ih]
+
+private theorem parametricLeafContractMatch_refines
+    (oldNode newNode : (Nat × Nat × Nat × Nat) × Nat)
+    (hMatch : ParametricLeafContractMatch oldNode newNode) :
+    SubgraphRefines [oldNode.1] [newNode.1] := by
+  rcases oldNode with ⟨⟨os, ostk, ostp, oct⟩, od⟩
+  rcases newNode with ⟨⟨ns, nstk, nstp, nct⟩, nd⟩
+  rcases hMatch with ⟨hSpec, hStk, hStp, hCt, _hDigPos⟩
+  dsimp only at hSpec hStk hStp hCt
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · simp only [dagSpecIds, hSpec]
+  · simp only [dagTotalStack]
+    omega
+  · simp only [dagTotalSteps]
+    omega
+  · simpa only [dagMinCt] using hCt
+
+/-- **Universal Parametric Any-DAG Zero-Reproof Hot-Swap & Merkle-Root Determinism Theorem**:
+    Universally quantified over ANY Store DAG node list `nodes = pref ++ [oldNode] ++ suff`
+    of arbitrary size `N` and ANY replacement leaf `newNode` satisfying
+    `ParametricLeafContractMatch oldNode newNode`:
+    1. Exact compositional Merkle-root update determinism:
+       `parametricDagMerkleRoot seed (pref ++ [newNode] ++ suff) = merkleFoldDigests (merkleFoldStep (parametricDagMerkleRoot seed pref) newNode.2) (parametricDagDigests suff)`,
+    2. Identical digest implies identically unchanged Merkle root (`newNode.2 = oldNode.2 → ...`),
+    3. Strict non-trivial updated Merkle root (`parametricDagMerkleRoot seed ... > seed`),
+    4. Exact cardinality, `specId` sequence, ABI stack cap, step non-regression, and minimum CT
+       level preservation for ANY DAG size `N`,
+    5. Exact ZERO parent re-proofs (`ValidZeroReproofHop ... 0` and `multiGenTotalReproofs = 0`),
+    6. Strict leaf step reduction lifts directly to strict root DAG step reduction. -/
+theorem ouroboros_parametric_any_dag_hotswap_preserves_root
+    (nodes pref suff : List ((Nat × Nat × Nat × Nat) × Nat))
+    (oldNode newNode : (Nat × Nat × Nat × Nat) × Nat)
+    (seed abiCap reqCt : Nat)
+    (hDecomp : nodes = pref ++ [oldNode] ++ suff)
+    (hStackOld : dagTotalStack (parametricDagContracts nodes) ≤ abiCap)
+    (hCtOld : dagMinCt (parametricDagContracts nodes) ≥ reqCt)
+    (hMatch : ParametricLeafContractMatch oldNode newNode) :
+    parametricDagMerkleRoot seed (pref ++ [newNode] ++ suff) =
+      merkleFoldDigests
+        (merkleFoldStep (parametricDagMerkleRoot seed pref) newNode.2)
+        (parametricDagDigests suff) ∧
+    (newNode.2 = oldNode.2 →
+      parametricDagMerkleRoot seed (pref ++ [newNode] ++ suff) =
+        parametricDagMerkleRoot seed nodes) ∧
+    parametricDagMerkleRoot seed (pref ++ [newNode] ++ suff) > seed ∧
+    (pref ++ [newNode] ++ suff).length = nodes.length ∧
+    dagSpecIds (parametricDagContracts (pref ++ [newNode] ++ suff)) =
+      dagSpecIds (parametricDagContracts nodes) ∧
+    dagTotalStack (parametricDagContracts (pref ++ [newNode] ++ suff)) ≤ abiCap ∧
+    dagTotalSteps (parametricDagContracts (pref ++ [newNode] ++ suff)) ≤
+      dagTotalSteps (parametricDagContracts nodes) ∧
+    dagMinCt (parametricDagContracts (pref ++ [newNode] ++ suff)) ≥ reqCt ∧
+    ValidZeroReproofHop
+      (parametricDagContracts nodes)
+      (parametricDagContracts (pref ++ [newNode] ++ suff)) 0 ∧
+    multiGenTotalReproofs
+      [(parametricDagContracts (pref ++ [newNode] ++ suff), 0)] = 0 ∧
+    (newNode.1.2.2.1 < oldNode.1.2.2.1 →
+      dagTotalSteps (parametricDagContracts (pref ++ [newNode] ++ suff)) <
+        dagTotalSteps (parametricDagContracts nodes)) := by
+  have hMerkleDet :
+      ∀ leaf : (Nat × Nat × Nat × Nat) × Nat,
+        parametricDagMerkleRoot seed (pref ++ [leaf] ++ suff) =
+          merkleFoldDigests
+            (merkleFoldStep (parametricDagMerkleRoot seed pref) leaf.2)
+            (parametricDagDigests suff) := by
+    intro leaf
+    rcases leaf with ⟨c, d⟩
+    unfold parametricDagMerkleRoot
+    rw [parametricDagDigests_append, parametricDagDigests_append]
+    rw [merkleFoldDigests_append, merkleFoldDigests_append]
+    rfl
+  have hNewRootDet := hMerkleDet newNode
+  have hSameDig :
+      newNode.2 = oldNode.2 →
+        parametricDagMerkleRoot seed (pref ++ [newNode] ++ suff) =
+          parametricDagMerkleRoot seed nodes := by
+    intro hDigEq
+    rw [hDecomp, hNewRootDet, hMerkleDet oldNode, hDigEq]
+  have hRootGtSeed : parametricDagMerkleRoot seed (pref ++ [newNode] ++ suff) > seed := by
+    rw [hNewRootDet]
+    have hPrefGe : seed ≤ parametricDagMerkleRoot seed pref :=
+      merkleFoldDigests_ge_seed seed (parametricDagDigests pref)
+    have hStepGt :
+        parametricDagMerkleRoot seed pref <
+          merkleFoldStep (parametricDagMerkleRoot seed pref) newNode.2 := by
+      unfold merkleFoldStep
+      omega
+    have hSuffGe :=
+      merkleFoldDigests_ge_seed
+        (merkleFoldStep (parametricDagMerkleRoot seed pref) newNode.2)
+        (parametricDagDigests suff)
+    exact Nat.lt_of_lt_of_le (Nat.lt_of_le_of_lt hPrefGe hStepGt) hSuffGe
+  have hLenEq : (pref ++ [newNode] ++ suff).length = nodes.length := by
+    rw [hDecomp]
+    simp only [List.length_append, List.length_singleton]
+  have hOldContracts :
+      parametricDagContracts nodes =
+        parametricDagContracts pref ++ [oldNode.1] ++ parametricDagContracts suff := by
+    rw [hDecomp, parametricDagContracts_append, parametricDagContracts_append]
+    rfl
+  have hNewContracts :
+      parametricDagContracts (pref ++ [newNode] ++ suff) =
+        parametricDagContracts pref ++ [newNode.1] ++ parametricDagContracts suff := by
+    rw [parametricDagContracts_append, parametricDagContracts_append]
+    rfl
+  have hRef : SubgraphRefines [oldNode.1] [newNode.1] :=
+    parametricLeafContractMatch_refines oldNode newNode hMatch
+  have hSwap :=
+    dag_subgraph_hotswap_preserves_root
+      (parametricDagContracts pref) [oldNode.1] [newNode.1] (parametricDagContracts suff)
+      abiCap reqCt
+      (by rw [← hOldContracts]; exact hStackOld)
+      (by rw [← hOldContracts]; exact hCtOld)
+      hRef
+  rw [← hOldContracts, ← hNewContracts] at hSwap
+  have hZeroHop :
+      ValidZeroReproofHop
+        (parametricDagContracts nodes)
+        (parametricDagContracts (pref ++ [newNode] ++ suff)) 0 :=
+    ⟨rfl, parametricDagContracts pref, [oldNode.1], [newNode.1], parametricDagContracts suff,
+     hOldContracts, hNewContracts, hRef⟩
+  have hStrictLift :
+      newNode.1.2.2.1 < oldNode.1.2.2.1 →
+        dagTotalSteps (parametricDagContracts (pref ++ [newNode] ++ suff)) <
+          dagTotalSteps (parametricDagContracts nodes) := by
+    intro hLt
+    rw [hOldContracts, hNewContracts]
+    apply dag_subgraph_hotswap_strict_speedup
+    rcases oldNode with ⟨⟨os, ostk, ostp, oct⟩, od⟩
+    rcases newNode with ⟨⟨ns, nstk, nstp, nct⟩, nd⟩
+    dsimp only at hLt
+    simp only [dagTotalSteps]
+    omega
+  exact ⟨hNewRootDet, hSameDig, hRootGtSeed, hLenEq,
+         hSwap.2.2.2, hSwap.1, hSwap.2.1, hSwap.2.2.1,
+         hZeroHop, rfl, hStrictLift⟩
+
+/-! ### 15.2 Universal Parametric k-Generation Strictly Step-Reducing Monotone Chain -/
+
+/-- Cumulative parent re-proof count across `k` consecutive hot-swap hops `0, 1, ..., k - 1`. -/
+def sumReproofs (reproofsAt : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | k + 1 => sumReproofs reproofsAt k + reproofsAt k
+
+/-- Universal `k`-step strictly step-reducing Ouroboros hot-swap chain starting at generation `g0`:
+    1. Generation `0` starts at `g0`, anchored at positive Genesis code-binding root `genesisRoot`,
+       with `chainDigestAt 0 = genesisRoot` and `codeBoundAt 0 = true`.
+    2. Every hop `i -> i + 1` (`i < k`) increments generation (`genId (i + 1) = genId i + 1`),
+       satisfies `ValidZeroReproofHop` (`reproofsAt i = 0`), strictly reduces total DAG steps
+       (`dagTotalSteps (dagAt (i + 1)) < dagTotalSteps (dagAt i)`), preserves the Genesis
+       code-binding root (`genesisRootAt (i + 1) = genesisRootAt i`), advances the Verus DAG-chain
+       digest via `dagChainDigestStep`, and preserves `codeBoundAt (i + 1) = true`. -/
+def ParametricStrictKGenChain
+    (g0 k : Nat)
+    (genId : Nat → Nat)
+    (dagAt : Nat → List (Nat × Nat × Nat × Nat))
+    (reproofsAt : Nat → Nat)
+    (genesisRoot : Nat)
+    (genesisRootAt chainDigestAt genRootAt : Nat → Nat)
+    (codeBoundAt : Nat → Bool) : Prop :=
+  genId 0 = g0 ∧
+  genesisRoot > 0 ∧
+  genesisRootAt 0 = genesisRoot ∧
+  chainDigestAt 0 = genesisRoot ∧
+  codeBoundAt 0 = true ∧
+  (∀ i : Nat, i < k →
+    genId (i + 1) = genId i + 1 ∧
+    ValidZeroReproofHop (dagAt i) (dagAt (i + 1)) (reproofsAt i) ∧
+    dagTotalSteps (dagAt (i + 1)) < dagTotalSteps (dagAt i) ∧
+    genesisRootAt (i + 1) = genesisRootAt i ∧
+    genRootAt (i + 1) > 0 ∧
+    chainDigestAt (i + 1) = dagChainDigestStep (chainDigestAt i) (genRootAt (i + 1)) ∧
+    codeBoundAt (i + 1) = true)
+
+private theorem parametric_kgen_chain_ind
+    (g0 k : Nat)
+    (genId : Nat → Nat)
+    (dagAt : Nat → List (Nat × Nat × Nat × Nat))
+    (reproofsAt : Nat → Nat)
+    (genesisRoot : Nat)
+    (genesisRootAt chainDigestAt genRootAt : Nat → Nat)
+    (codeBoundAt : Nat → Bool)
+    (hChain : ParametricStrictKGenChain g0 k genId dagAt reproofsAt
+                genesisRoot genesisRootAt chainDigestAt genRootAt codeBoundAt) :
+    genId k = g0 + k ∧
+    SubgraphRefines (dagAt 0) (dagAt k) ∧
+    dagTotalSteps (dagAt k) + k ≤ dagTotalSteps (dagAt 0) ∧
+    (∀ i j : Nat, i < j → j ≤ k → dagTotalSteps (dagAt j) < dagTotalSteps (dagAt i)) ∧
+    genesisRootAt k = genesisRoot ∧
+    codeBoundAt k = true ∧
+    genesisRoot ≤ chainDigestAt k ∧
+    (k > 0 → genesisRoot < chainDigestAt k) ∧
+    sumReproofs reproofsAt k = 0 := by
+  induction k with
+  | zero =>
+    rcases hChain with ⟨hGen0, _hGenPos, hRoot0, hDig0, hCb0, _hSteps⟩
+    refine ⟨?_, subgraph_refines_refl (dagAt 0), ?_, ?_, hRoot0, hCb0, ?_, ?_, rfl⟩
+    · omega
+    · omega
+    · intro i j hLt hLe
+      omega
+    · rw [hDig0]
+      exact Nat.le_refl genesisRoot
+    · intro hPos
+      omega
+  | succ n ih =>
+    rcases hChain with ⟨hGen0, hGenPos, hRoot0, hDig0, hCb0, hSteps⟩
+    have hPrevChain :
+        ParametricStrictKGenChain g0 n genId dagAt reproofsAt
+          genesisRoot genesisRootAt chainDigestAt genRootAt codeBoundAt :=
+      ⟨hGen0, hGenPos, hRoot0, hDig0, hCb0, fun i hi => hSteps i (Nat.lt_succ_of_lt hi)⟩
+    rcases ih hPrevChain with
+      ⟨hGenN, hRefN, hDropN, hPairN, hRootN, hCbN, hDigGeN, _hDigGtN, hReproofN⟩
+    rcases hSteps n (Nat.lt_succ_self n) with
+      ⟨hGenStep, hHopStep, hStepLt, hRootStep, _hGenRootPos, hDigStep, hCbStep⟩
+    rcases valid_zero_reproof_hop_refines hHopStep with ⟨hRefStep, hReproofZero⟩
+    have hDigGt : genesisRoot < chainDigestAt (n + 1) := by
+      have hStepDigLt : chainDigestAt n < dagChainDigestStep (chainDigestAt n) (genRootAt (n + 1)) := by
+        unfold dagChainDigestStep
+        omega
+      rw [hDigStep]
+      exact Nat.lt_of_le_of_lt hDigGeN hStepDigLt
+    have hPairNext :
+        ∀ i j : Nat, i < j → j ≤ n + 1 → dagTotalSteps (dagAt j) < dagTotalSteps (dagAt i) := by
+      intro i j hLt hLe
+      cases Nat.eq_or_lt_of_le hLe with
+      | inl hEq =>
+        subst hEq
+        cases Nat.eq_or_lt_of_le (Nat.le_of_lt_succ hLt) with
+        | inl hIEq =>
+          subst hIEq
+          exact hStepLt
+        | inr hILt =>
+          have hMid := hPairN i n hILt (Nat.le_refl n)
+          omega
+      | inr hLtSucc =>
+        exact hPairN i j hLt (Nat.le_of_lt_succ hLtSucc)
+    refine ⟨by omega,
+            subgraph_refines_trans (dagAt 0) (dagAt n) (dagAt (n + 1)) hRefN hRefStep,
+            by omega,
+            hPairNext,
+            hRootStep.trans hRootN,
+            hCbStep,
+            Nat.le_of_lt hDigGt,
+            fun _ => hDigGt,
+            ?_⟩
+    simp only [sumReproofs, hReproofN, hReproofZero]
+
+/-- **Universal Parametric k-Generation Strictly Monotone Chain Soundness Theorem**:
+    Universally quantified over ANY starting generation `g0 : Nat` and ANY generation count
+    `k : Nat` (proved by induction on `k`):
+    Any `k`-step strictly step-reducing Ouroboros hot-swap chain starting at `g0`:
+    1. Reaches exact target generation `genId k = g0 + k`,
+    2. Preserves exact root `specId` sequence, `dagTotalStack ≤ abiCap`, and `dagMinCt ≥ reqCt`,
+    3. Strictly decreases step count quantitatively (`dagTotalSteps (dagAt k) + k ≤ dagTotalSteps (dagAt 0)`),
+       strictly reduces steps for any `k > 0`, and strictly decreases steps across every pair
+       `0 ≤ i < j ≤ k`,
+    4. Preserves the exact Genesis code-binding root (`genesisRootAt k = genesisRoot`,
+       `codeBoundAt k = true`) and advances the Verus DAG-chain digest strictly (`genesisRoot < chainDigestAt k` for `k > 0`),
+    5. Requires ZERO cumulative parent re-proofs across all `k` hops (`sumReproofs reproofsAt k = 0`). -/
+theorem ouroboros_parametric_kgen_chain_monotone_sound
+    (g0 k abiCap reqCt : Nat)
+    (genId : Nat → Nat)
+    (dagAt : Nat → List (Nat × Nat × Nat × Nat))
+    (reproofsAt : Nat → Nat)
+    (genesisRoot : Nat)
+    (genesisRootAt chainDigestAt genRootAt : Nat → Nat)
+    (codeBoundAt : Nat → Bool)
+    (hStack0 : dagTotalStack (dagAt 0) ≤ abiCap)
+    (hCt0 : dagMinCt (dagAt 0) ≥ reqCt)
+    (hChain : ParametricStrictKGenChain g0 k genId dagAt reproofsAt
+                genesisRoot genesisRootAt chainDigestAt genRootAt codeBoundAt) :
+    genId k = g0 + k ∧
+    dagSpecIds (dagAt k) = dagSpecIds (dagAt 0) ∧
+    dagTotalStack (dagAt k) ≤ abiCap ∧
+    dagMinCt (dagAt k) ≥ reqCt ∧
+    dagTotalSteps (dagAt k) + k ≤ dagTotalSteps (dagAt 0) ∧
+    (k > 0 → dagTotalSteps (dagAt k) < dagTotalSteps (dagAt 0)) ∧
+    (∀ i j : Nat, i < j → j ≤ k → dagTotalSteps (dagAt j) < dagTotalSteps (dagAt i)) ∧
+    genesisRootAt k = genesisRoot ∧
+    codeBoundAt k = true ∧
+    genesisRoot ≤ chainDigestAt k ∧
+    (k > 0 → genesisRoot < chainDigestAt k) ∧
+    sumReproofs reproofsAt k = 0 := by
+  rcases parametric_kgen_chain_ind g0 k genId dagAt reproofsAt
+      genesisRoot genesisRootAt chainDigestAt genRootAt codeBoundAt hChain with
+    ⟨hGen, ⟨hSpec, hStk, _hStp, hCt⟩, hDrop, hPair, hRoot, hCb, hDigGe, hDigGt, hReproofs⟩
+  exact ⟨hGen, hSpec, Nat.le_trans hStk hStack0, Nat.le_trans hCt0 hCt,
+         hDrop, fun hPos => by omega, hPair, hRoot, hCb, hDigGe, hDigGt, hReproofs⟩
+
+/-! ### 15.3 Universal Parametric Manifest Coverage Completeness & Soundness -/
+
+/-- Executable check verifying that a manifest entry list contains `reqId` paired with a
+    non-zero `.npkg` v3 node digest (`d > 0`). -/
+def manifestHasNonZeroEntry : List (Nat × Nat) → Nat → Bool
+  | [], _ => false
+  | (s, d) :: rest, reqId =>
+      (decide (s = reqId) && decide (d > 0)) || manifestHasNonZeroEntry rest reqId
+
+/-- Executable universal parametric manifest coverage check over arbitrary required-ID list
+    `requiredIds` and arbitrary manifest entry list `entries`: returns `true` iff every
+    required node ID is present in `entries` with a non-zero `.npkg` v3 digest. -/
+def checkParametricManifestCoverage : List Nat → List (Nat × Nat) → Bool
+  | [], _ => true
+  | reqId :: rest, entries =>
+      manifestHasNonZeroEntry entries reqId && checkParametricManifestCoverage rest entries
+
+private theorem mem_manifestSpecIds_iff (entries : List (Nat × Nat)) (reqId : Nat) :
+    reqId ∈ manifestSpecIds entries ↔ ∃ d : Nat, (reqId, d) ∈ entries := by
+  induction entries with
+  | nil =>
+    constructor
+    · intro h
+      cases h
+    · intro ⟨_, h⟩
+      cases h
+  | cons hd tl ih =>
+    rcases hd with ⟨s, d⟩
+    constructor
+    · intro h
+      cases h with
+      | head => exact ⟨d, List.mem_cons_self ..⟩
+      | tail _ hTl =>
+        rcases ih.mp hTl with ⟨d', hMem⟩
+        exact ⟨d', List.mem_cons_of_mem _ hMem⟩
+    · intro ⟨d', hMem⟩
+      cases hMem with
+      | head => exact List.mem_cons_self ..
+      | tail _ hTl => exact List.mem_cons_of_mem _ (ih.mpr ⟨d', hTl⟩)
+
+private theorem listAllPresentNat_eq_true_iff (req present : List Nat) :
+    listAllPresentNat req present = true ↔ ∀ r ∈ req, r ∈ present := by
+  induction req with
+  | nil =>
+    constructor
+    · intro _ r hr
+      cases hr
+    · intro _
+      rfl
+  | cons r rest ih =>
+    constructor
+    · intro h x hx
+      simp only [listAllPresentNat, Bool.and_eq_true] at h
+      cases hx with
+      | head => exact (listContainsNat_eq_true_iff present r).mp h.1
+      | tail _ hTl => exact ih.mp h.2 x hTl
+    · intro hAll
+      exact listAllPresentNat_eq_true_of_subset (r :: rest) present hAll
+
+private theorem manifestHasNonZeroEntry_eq_true_iff
+    (entries : List (Nat × Nat)) (reqId : Nat) :
+    manifestHasNonZeroEntry entries reqId = true ↔
+      ∃ d : Nat, (reqId, d) ∈ entries ∧ d > 0 := by
+  induction entries with
+  | nil =>
+    constructor
+    · intro h
+      exact Bool.noConfusion h
+    · intro ⟨_, hMem, _⟩
+      cases hMem
+  | cons hd tl ih =>
+    rcases hd with ⟨s, d⟩
+    constructor
+    · intro h
+      simp only [manifestHasNonZeroEntry, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
+      rcases h with ⟨hEq, hPos⟩ | hRest
+      · subst hEq
+        exact ⟨d, List.mem_cons_self .., hPos⟩
+      · rcases ih.mp hRest with ⟨d', hMem, hPos⟩
+        exact ⟨d', List.mem_cons_of_mem _ hMem, hPos⟩
+    · intro ⟨d', hMem, hPos⟩
+      simp only [manifestHasNonZeroEntry, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+      cases hMem with
+      | head => exact Or.inl ⟨rfl, hPos⟩
+      | tail _ hTl => exact Or.inr (ih.mpr ⟨d', hTl, hPos⟩)
+
+private theorem checkParametricManifestCoverage_eq_true_iff
+    (requiredIds : List Nat) (entries : List (Nat × Nat)) :
+    checkParametricManifestCoverage requiredIds entries = true ↔
+      ∀ reqId ∈ requiredIds, ∃ d : Nat, (reqId, d) ∈ entries ∧ d > 0 := by
+  induction requiredIds with
+  | nil =>
+    constructor
+    · intro _ reqId hMem
+      cases hMem
+    · intro _
+      rfl
+  | cons r rest ih =>
+    constructor
+    · intro h reqId hMem
+      simp only [checkParametricManifestCoverage, Bool.and_eq_true] at h
+      cases hMem with
+      | head => exact (manifestHasNonZeroEntry_eq_true_iff entries r).mp h.1
+      | tail _ hTl => exact ih.mp h.2 reqId hTl
+    · intro hAll
+      simp only [checkParametricManifestCoverage, Bool.and_eq_true]
+      exact ⟨(manifestHasNonZeroEntry_eq_true_iff entries r).mpr (hAll r (List.mem_cons_self ..)),
+             ih.mpr (fun x hx => hAll x (List.mem_cons_of_mem _ hx))⟩
+
+/-- **Universal Parametric Manifest Coverage Completeness & Soundness Theorem**:
+    Universally quantified over ANY required node-ID list `requiredIds : List Nat` and ANY
+    manifest entry list `entries : List (Nat × Nat)`:
+    1. `checkParametricManifestCoverage requiredIds entries = true` iff EVERY required node ID
+       is present in `entries` with a strictly non-zero digest (`d > 0`),
+    2. Fail-closed refutation: `checkParametricManifestCoverage requiredIds entries = false`
+       iff some required node ID is absent or has no non-zero digest entry,
+    3. Compatibility bridge: whenever `listAllPresentNat requiredIds (manifestSpecIds entries) = true`
+       and `manifestEntriesDigestsNonZero entries = true`, `checkParametricManifestCoverage`
+       unconditionally returns `true`. -/
+theorem ouroboros_parametric_manifest_coverage_complete
+    (requiredIds : List Nat)
+    (entries : List (Nat × Nat)) :
+    (checkParametricManifestCoverage requiredIds entries = true ↔
+      ∀ reqId ∈ requiredIds, ∃ d : Nat, (reqId, d) ∈ entries ∧ d > 0) ∧
+    (checkParametricManifestCoverage requiredIds entries = false ↔
+      ¬ ∀ reqId ∈ requiredIds, ∃ d : Nat, (reqId, d) ∈ entries ∧ d > 0) ∧
+    (listAllPresentNat requiredIds (manifestSpecIds entries) = true →
+      manifestEntriesDigestsNonZero entries = true →
+      checkParametricManifestCoverage requiredIds entries = true) := by
+  have hIff := checkParametricManifestCoverage_eq_true_iff requiredIds entries
+  refine ⟨hIff, ?_, ?_⟩
+  · constructor
+    · intro hFalse hAll
+      have hTrue := hIff.mpr hAll
+      rw [hFalse] at hTrue
+      exact Bool.noConfusion hTrue
+    · intro hNotAll
+      cases hVal : checkParametricManifestCoverage requiredIds entries with
+      | false => rfl
+      | true => exact False.elim (hNotAll (hIff.mp hVal))
+  · intro hAllPres hAllNonZero
+    apply hIff.mpr
+    intro reqId hReq
+    have hInIds : reqId ∈ manifestSpecIds entries :=
+      (listAllPresentNat_eq_true_iff requiredIds (manifestSpecIds entries)).mp hAllPres reqId hReq
+    rcases (mem_manifestSpecIds_iff entries reqId).mp hInIds with ⟨d, hMem⟩
+    have hPos : d > 0 := (manifestEntriesDigestsNonZero_iff entries).mp hAllNonZero (reqId, d) hMem
+    exact ⟨d, hMem, hPos⟩
+
+/-! ### 15.4 Universal Constructive Refutation of Generation Rollback & Replay -/
+
+/-- Executable strict monotonic generation-advance validator: accepts a transition
+    `gCur -> gNext` iff `gCur < gNext` (rejecting both rollback `gNext < gCur` and
+    replay `gNext = gCur`). -/
+def checkGenerationMonotoneAdvance (gCur gNext : Nat) : Bool :=
+  decide (gCur < gNext)
+
+/-- Executable Ouroboros generation-upgrade gate combining strict generation monotonicity
+    (`gCur < gNext`), non-zero Genesis root, non-widening stack, non-regressing steps,
+    non-weakening constant-time level, and `NLD1` code-binding (`codeBound = true`). -/
+def checkGenerationUpgradeTransition
+    (gCur gNext genesisRoot oldStack newStack oldSteps newSteps oldCt newCt : Nat)
+    (codeBound : Bool) : Bool :=
+  checkGenerationMonotoneAdvance gCur gNext &&
+  decide (genesisRoot > 0) &&
+  decide (newStack ≤ oldStack) &&
+  decide (newSteps ≤ oldSteps) &&
+  decide (oldCt ≤ newCt) &&
+  codeBound
+
+/-- Refutation 26 (Universal Parametric Rollback & Replay Refutation):
+    Universally quantified over ALL `gCur gNext : Nat` with `gNext ≤ gCur`, any generation
+    rollback (`gNext < gCur`) or replay (`gNext = gCur`) unconditionally evaluates
+    `checkGenerationMonotoneAdvance gCur gNext` to `false`, refutes `gCur < gNext`, AND
+    evaluates the full `checkGenerationUpgradeTransition` gate to `false` regardless of all
+    other witness fields. -/
+theorem neg_ouroboros_parametric_generation_rollback_refuted
+    (gCur gNext : Nat)
+    (hRollbackOrReplay : gNext ≤ gCur) :
+    checkGenerationMonotoneAdvance gCur gNext = false ∧
+    ¬ (gCur < gNext) ∧
+    (∀ (genesisRoot oldStack newStack oldSteps newSteps oldCt newCt : Nat)
+       (codeBound : Bool),
+      checkGenerationUpgradeTransition gCur gNext genesisRoot
+        oldStack newStack oldSteps newSteps oldCt newCt codeBound = false) := by
+  have hNotLt : ¬ (gCur < gNext) := by omega
+  have hAdvFalse : checkGenerationMonotoneAdvance gCur gNext = false := by
+    unfold checkGenerationMonotoneAdvance
+    exact decide_eq_false hNotLt
+  refine ⟨hAdvFalse, hNotLt, ?_⟩
+  intro genesisRoot oldStack newStack oldSteps newSteps oldCt newCt codeBound
+  unfold checkGenerationUpgradeTransition
+  simp only [hAdvFalse, Bool.false_and]
+
+
 end NobleOuroborosDagFunctor
