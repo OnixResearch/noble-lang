@@ -1,6 +1,7 @@
 // Noble SSA GPU Kernel — arch_id = 49 (Wave 29 v2): 2-Row 16-Lane uvec4 High-BW Unquantized BF16 GEMV
 // 4 rows/WG (1 SIMDgroup = 2 half-warps x 2 rows sharing X loads), LocalSize (32, 1, 1), Grid (1, N.div_ceil(4), 1)
-// PushConstants: [N, K, add_res, dst_off] (K multiple of 8).
+// PushConstants: [N, K, add_res | (act_mode << 8), dst_off] (K multiple of 8).
+// act_mode: 0 = linear, 1 = tanh(sum), 2 = sigmoid(sum) (Wave 30: enables fast 2-row uvec4 B=1 RWKV-7 LoRAs!).
 // Keeps full WG grid count (same N.div_ceil(4) grid as v1 so small MoE routers stay parallel on 76 cores)
 // while doubling weight loads to 128-bit uvec4 (256B coalesced bursts) and halving X loads via 2-row reuse!
 
@@ -14,7 +15,7 @@ gpu_kernel @noble_bf16_gemv_vec4 local_size(32, 1, 1) {
 
     %n_val   = pc.u32 0
     %k_val   = pc.u32 1
-    %add_res = pc.u32 2
+    %pc2     = pc.u32 2
     %dst_off = pc.u32 3
 
     %c0      = const.u32 0
@@ -25,8 +26,17 @@ gpu_kernel @noble_bf16_gemv_vec4 local_size(32, 1, 1) {
     %c8      = const.u32 8
     %c15     = const.u32 15
     %c16     = const.u32 16
+    %c_ff    = const.u32 0xFF
     %c_hi    = const.u32 0xFFFF0000
     %cf0     = const.f32 0.0
+    %cf1     = const.f32 1.0
+    %cf2     = const.f32 2.0
+    %cf_n2   = const.f32 -2.0
+    %cf_n80  = const.f32 -80.0
+    %cf_80   = const.f32 80.0
+
+    %add_res  = u32.and %pc2, %c_ff
+    %act_mode = u32.shr %pc2, %c8
 
     %lane      = u32.and %lx, %c15
     %hw        = u32.shr %lx, %c4
@@ -152,23 +162,72 @@ gpu_kernel @noble_bf16_gemv_vec4 local_size(32, 1, 1) {
 
         %is_l0 = u32.eq %lane, %c0
         if %is_l0 {
-            %y_idx0 = u32.add %dst_off, %rr0
-            %do_res = u32.ne %add_res, %c0
-            if %do_res {
-                %y_old0 = buf.load %y[%y_idx0]
-                %y_new0 = f32.add %y_old0, %sum0
-                buf.store %y[%y_idx0], %y_new0
-            } else {
-                buf.store %y[%y_idx0], %sum0
-            }
-            if %ok1 {
-                %y_idx1 = u32.add %dst_off, %rr1
+            %has_act = u32.ne %act_mode, %c0
+            %do_res  = u32.ne %add_res, %c0
+            %y_idx0  = u32.add %dst_off, %rr0
+            if %has_act {
+                %is_tanh = u32.eq %act_mode, %c1
+                %is_sig  = u32.eq %act_mode, %c2
+                %ns0     = f32.neg %sum0
+                %c0s     = f32.clamp %ns0, %cf_n80, %cf_80
+                %e0s     = f32.exp %c0s
+                %d0s     = f32.add %cf1, %e0s
+                %sg0     = f32.div %cf1, %d0s
+                %n20     = f32.mul %sum0, %cf_n2
+                %c20     = f32.clamp %n20, %cf_n80, %cf_80
+                %e20     = f32.exp %c20
+                %d20     = f32.add %cf1, %e20
+                %q20     = f32.div %cf2, %d20
+                %th0     = f32.sub %q20, %cf1
+                %v0a     = select %is_tanh, %th0, %sum0
+                %val0    = select %is_sig, %sg0, %v0a
                 if %do_res {
-                    %y_old1 = buf.load %y[%y_idx1]
-                    %y_new1 = f32.add %y_old1, %sum1
-                    buf.store %y[%y_idx1], %y_new1
+                    %ya_old0 = buf.load %y[%y_idx0]
+                    %ya_new0 = f32.add %ya_old0, %val0
+                    buf.store %y[%y_idx0], %ya_new0
                 } else {
-                    buf.store %y[%y_idx1], %sum1
+                    buf.store %y[%y_idx0], %val0
+                }
+                if %ok1 {
+                    %ns1  = f32.neg %sum1
+                    %c1s  = f32.clamp %ns1, %cf_n80, %cf_80
+                    %e1s  = f32.exp %c1s
+                    %d1s  = f32.add %cf1, %e1s
+                    %sg1  = f32.div %cf1, %d1s
+                    %n21  = f32.mul %sum1, %cf_n2
+                    %c21  = f32.clamp %n21, %cf_n80, %cf_80
+                    %e21  = f32.exp %c21
+                    %d21  = f32.add %cf1, %e21
+                    %q21  = f32.div %cf2, %d21
+                    %th1  = f32.sub %q21, %cf1
+                    %v1a  = select %is_tanh, %th1, %sum1
+                    %val1 = select %is_sig, %sg1, %v1a
+                    %ya_idx1 = u32.add %dst_off, %rr1
+                    if %do_res {
+                        %ya_old1 = buf.load %y[%ya_idx1]
+                        %ya_new1 = f32.add %ya_old1, %val1
+                        buf.store %y[%ya_idx1], %ya_new1
+                    } else {
+                        buf.store %y[%ya_idx1], %val1
+                    }
+                }
+            } else {
+                if %do_res {
+                    %y_old0 = buf.load %y[%y_idx0]
+                    %y_new0 = f32.add %y_old0, %sum0
+                    buf.store %y[%y_idx0], %y_new0
+                } else {
+                    buf.store %y[%y_idx0], %sum0
+                }
+                if %ok1 {
+                    %y_idx1 = u32.add %dst_off, %rr1
+                    if %do_res {
+                        %y_old1 = buf.load %y[%y_idx1]
+                        %y_new1 = f32.add %y_old1, %sum1
+                        buf.store %y[%y_idx1], %y_new1
+                    } else {
+                        buf.store %y[%y_idx1], %sum1
+                    }
                 }
             }
         }

@@ -1,8 +1,10 @@
 // Noble SSA GPU Kernel -- arch_id = 83: Wave 22 Fused Batched RWKV-7 Token-Shift Lerp
 // Computes ALL 6 TimeMix lerps (`xr, xw, xk, xv, xa, xg`) or 1 ChannelMix lerp (`xk`) in ONE dispatch
 // while updating per-slot `x_prev[b, d] = x[b, d]` in-place!
-// Grid: (ceil(H/256), 1, B), LocalSize: (256, 1, 1)
-// PushConstants: [H, n_out (6 or 1), b_stride_elems (B * H), 0]
+// Grid:
+//   - chunk_len == 0: (ceil(H/256), 1, B), 1 token per wg_id.z
+//   - chunk_len >  0: (ceil(H/256), 1, 1), Wave 30 register-resident sequential chunked prefill on slot 0!
+// LocalSize: (256, 1, 1), PushConstants: [H, n_out (6 or 1), b_stride_elems (B * H), chunk_len]
 
 gpu_kernel @noble_rwkv7_token_shift_lerp_batch local_size(256, 1, 1) {
     @buf(0) %x      : buf<f32>
@@ -10,11 +12,12 @@ gpu_kernel @noble_rwkv7_token_shift_lerp_batch local_size(256, 1, 1) {
     @buf(2) %mu     : buf<u32>
     @buf(3) %out    : buf<f32>
 
-    %d        = gpu.gid.x
-    %b_idx    = gpu.wg_id.z
-    %h_dim    = pc.u32 0
-    %n_out    = pc.u32 1
-    %b_stride = pc.u32 2
+    %d         = gpu.gid.x
+    %b_idx     = gpu.wg_id.z
+    %h_dim     = pc.u32 0
+    %n_out     = pc.u32 1
+    %b_stride  = pc.u32 2
+    %chunk_len = pc.u32 3
 
     %c0   = const.u32 0
     %c1   = const.u32 1
@@ -23,30 +26,65 @@ gpu_kernel @noble_rwkv7_token_shift_lerp_batch local_size(256, 1, 1) {
 
     %ok = u32.ult %d, %h_dim
     if %ok {
-        %b_off = u32.mul %b_idx, %h_dim
-        %idx   = u32.add %b_off, %d
-        %xv    = buf.load %x[%idx]
-        %xp    = buf.load %x_prev[%idx]
-        %xx    = f32.sub %xp, %xv
-        buf.store %x_prev[%idx], %xv
+        %is_seq = u32.ne %chunk_len, %c0
+        if %is_seq {
+            // Wave 30: Register-resident sequential chunked prefill on slot 0 (1x x_prev load & store!)
+            %xp_init = buf.load %x_prev[%d]
+            for (%t: u32 = %c0, %xp_cur: f32 = %xp_init) bounded u32.ult %t, %chunk_len {
+                %t_off = u32.mul %t, %h_dim
+                %t_idx = u32.add %t_off, %d
+                %txv   = buf.load %x[%t_idx]
+                %txx   = f32.sub %xp_cur, %txv
 
-        for (%m: u32 = %c0) bounded u32.ult %m, %n_out {
-            %mu_base = u32.mul %m, %h_dim
-            %mu_el   = u32.add %mu_base, %d
-            %mu_w    = u32.shr %mu_el, %c1
-            %mp      = buf.load %mu[%mu_w]
-            %par     = u32.and %mu_el, %c1
-            %ish     = u32.ne %par, %c0
-            %mlo     = u32.shl %mp, %c16
-            %mhi     = u32.and %mp, %c_hi
-            %mb      = select %ish, %mhi, %mlo
-            %mf      = u32.bitcast_f32 %mb
-            %lerp    = f32.fma %xx, %mf, %xv
-            %o_slice = u32.mul %m, %b_stride
-            %o_idx   = u32.add %o_slice, %idx
-            buf.store %out[%o_idx], %lerp
-            %m_n     = u32.add %m, %c1
-            next (%m_n)
+                for (%tm: u32 = %c0) bounded u32.ult %tm, %n_out {
+                    %tmu_base = u32.mul %tm, %h_dim
+                    %tmu_el   = u32.add %tmu_base, %d
+                    %tmu_w    = u32.shr %tmu_el, %c1
+                    %tmp      = buf.load %mu[%tmu_w]
+                    %tpar     = u32.and %tmu_el, %c1
+                    %tish     = u32.ne %tpar, %c0
+                    %tmlo     = u32.shl %tmp, %c16
+                    %tmhi     = u32.and %tmp, %c_hi
+                    %tmb      = select %tish, %tmhi, %tmlo
+                    %tmf      = u32.bitcast_f32 %tmb
+                    %tlerp    = f32.fma %txx, %tmf, %txv
+                    %to_slice = u32.mul %tm, %b_stride
+                    %to_idx   = u32.add %to_slice, %t_idx
+                    buf.store %out[%to_idx], %tlerp
+                    %tm_n     = u32.add %tm, %c1
+                    next (%tm_n)
+                }
+
+                %t_n = u32.add %t, %c1
+                next (%t_n, %txv)
+            }
+            buf.store %x_prev[%d], %xp_cur
+        } else {
+            %b_off = u32.mul %b_idx, %h_dim
+            %idx   = u32.add %b_off, %d
+            %xv    = buf.load %x[%idx]
+            %xp    = buf.load %x_prev[%idx]
+            %xx    = f32.sub %xp, %xv
+            buf.store %x_prev[%idx], %xv
+
+            for (%m: u32 = %c0) bounded u32.ult %m, %n_out {
+                %mu_base = u32.mul %m, %h_dim
+                %mu_el   = u32.add %mu_base, %d
+                %mu_w    = u32.shr %mu_el, %c1
+                %mp      = buf.load %mu[%mu_w]
+                %par     = u32.and %mu_el, %c1
+                %ish     = u32.ne %par, %c0
+                %mlo     = u32.shl %mp, %c16
+                %mhi     = u32.and %mp, %c_hi
+                %mb      = select %ish, %mhi, %mlo
+                %mf      = u32.bitcast_f32 %mb
+                %lerp    = f32.fma %xx, %mf, %xv
+                %o_slice = u32.mul %m, %b_stride
+                %o_idx   = u32.add %o_slice, %idx
+                buf.store %out[%o_idx], %lerp
+                %m_n     = u32.add %m, %c1
+                next (%m_n)
+            }
         }
     }
 }

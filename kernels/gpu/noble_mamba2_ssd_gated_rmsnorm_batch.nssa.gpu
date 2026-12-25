@@ -3,7 +3,8 @@
 //   - mode = 0: Fused single-dispatch (Grid: (n_groups, 1, B)) — backward-compatible TV reference
 //   - mode = 1: High-occupancy 32-WG vec4 SSM recurrence + D skip + SiLU(z) -> `out` (Grid: (d_inner/256, 1, B), 100% 76-core saturation!)
 //   - mode = 2: L2-resident Grouped RMSNorm in-place on `out` (Grid: (n_groups, 1, B), < 3us!)
-// LocalSize: (256, 1, 1), PushConstants: [(mode<<28)|(num_heads<<16)|(n_groups_shift<<8)|head_dim_shift, ssm_n, eps_bits, dt_min_bits]
+//   - mode = 3: Wave 30 Register-Resident Sequential Chunked Prefill on slot 0 (Grid: (d_inner/256, 1, 1), C <= 16 in pc[1]>>16, 16x less SSM state BW!)
+// LocalSize: (256, 1, 1), PushConstants: [(mode<<28)|(num_heads<<16)|(n_groups_shift<<8)|head_dim_shift, ssm_n|(chunk_len<<16), eps_bits, dt_min_bits]
 
 gpu_kernel @noble_mamba2_ssd_gated_rmsnorm_batch local_size(256, 1, 1) {
     @buf(0) %in_proj   : buf<f32>
@@ -13,14 +14,15 @@ gpu_kernel @noble_mamba2_ssd_gated_rmsnorm_batch local_size(256, 1, 1) {
     @buf(4) %ssm_state : buf<vec4>
     @buf(5) %out       : buf<f32>
     @wg %wg_bc : wg<f32>[256]
-    @wg %wg_y  : wg<f32>[1024]
+    @wg %wg_y  : wg<f32>[4096]
     @wg %wg_ss : wg<f32>[8]
+    @wg %wg_dt : wg<f32>[256]
 
     %wg_x    = gpu.wg_id.x
     %b_idx   = gpu.wg_id.z
     %tid     = gpu.lid.x
     %cfg0    = pc.u32 0
-    %ssm_n   = pc.u32 1
+    %pc1     = pc.u32 1
     %eps_f   = pc.f32 2
     %dt_min  = pc.f32 3
 
@@ -31,11 +33,14 @@ gpu_kernel @noble_mamba2_ssd_gated_rmsnorm_batch local_size(256, 1, 1) {
     %c5      = const.u32 5
     %c8      = const.u32 8
     %c16     = const.u32 16
+    %c24     = const.u32 24
     %c28     = const.u32 28
     %c31     = const.u32 31
+    %c128    = const.u32 128
     %c256    = const.u32 256
     %c_byte  = const.u32 0xFF
     %c_nhm   = const.u32 0xFFF
+    %c_lo16  = const.u32 0xFFFF
     %c_hi    = const.u32 0xFFFF0000
     %cf0     = const.f32 0.0
     %cf1     = const.f32 1.0
@@ -43,6 +48,10 @@ gpu_kernel @noble_mamba2_ssd_gated_rmsnorm_batch local_size(256, 1, 1) {
     %cf_n80  = const.f32 -80.0
     %cf_80   = const.f32 80.0
 
+    %ssm_n     = u32.and %pc1, %c_lo16
+    %cl_sh     = u32.shr %pc1, %c16
+    %chunk_len = u32.and %cl_sh, %c_byte
+    %t_off     = u32.shr %pc1, %c24
     %mode      = u32.shr %cfg0, %c28
     %nh_sh     = u32.shr %cfg0, %c16
     %num_heads = u32.and %nh_sh, %c_nhm
@@ -70,7 +79,188 @@ gpu_kernel @noble_mamba2_ssd_gated_rmsnorm_batch local_size(256, 1, 1) {
 
     %is_m1 = u32.eq %mode, %c1
     %is_m2 = u32.eq %mode, %c2
+    %is_m3 = u32.eq %mode, %c3
 
+    if %is_m3 {
+        // Wave 30 Mode 3: Register-resident sequential chunked prefill on slot 0 (chunk_len <= 16, head_dim >= 32)
+        // Outer loop over nv = 0..ssm_v4 loads each vec4 of ssm_state ONCE into 4 registers, runs all C steps
+        // in registers accumulating y[t] into 16 KiB wg_y[t*256 + tid], and writes ssm_state ONCE (16x less state BW!).
+        %ch3_base = u32.shl %wg_x, %c8
+        %ch3      = u32.add %ch3_base, %tid
+        %h3       = u32.shr %ch3, %hd_shift
+        %h3_base  = u32.shr %ch3_base, %hd_shift
+        %h3_loc   = u32.sub %h3, %h3_base
+        %hpw_sh   = u32.sub %c8, %hd_shift
+        %h_per_wg = u32.shl %c1, %hpw_sh
+        %hpw_mask = u32.sub %h_per_wg, %c1
+
+        for (%gi3: u32 = %c0, %gr3: u32 = %c0) bounded u32.ult %gi3, %n_groups {
+            %g3_hi  = u32.add %gi3, %c1
+            %g3_lim = u32.mul %g3_hi, %grp_elems
+            %in_g3  = u32.uge %ch3_base, %g3_lim
+            %g3_inc = select %in_g3, %c1, %c0
+            %gr3_n  = u32.add %gr3, %g3_inc
+            %gi3_n  = u32.add %gi3, %c1
+            next (%gi3_n, %gr3_n)
+        }
+        %grp3_n = u32.mul %gr3, %ssm_n
+
+        // Precompute da[t, hl] (wg_dt[0..128]) & dt[t, hl] (wg_dt[128..256]) ONCE across all (t, hl) pairs!
+        %pre_tot = u32.mul %chunk_len, %h_per_wg
+        %is_pre  = u32.ult %tid, %pre_tot
+        if %is_pre {
+            %t_pre  = u32.shr %tid, %hpw_sh
+            %t_pabs = u32.add %t_off, %t_pre
+            %hl_pre = u32.and %tid, %hpw_mask
+            %h_pre  = u32.add %h3_base, %hl_pre
+            %in3_b  = u32.mul %t_pabs, %proj_str
+            %dt3_i0 = u32.add %in3_b, %p_tmp
+            %dt3_i  = u32.add %dt3_i0, %h_pre
+            %dt3_r  = buf.load %in_proj[%dt3_i]
+            %a3_neg = buf.load %params[%h_pre]
+            %dtb3_i = u32.add %num_heads, %h_pre
+            %dt3_b  = buf.load %params[%dtb3_i]
+
+            %z3_dt  = f32.add %dt3_r, %dt3_b
+            %b3_big = f32.ogt %z3_dt, %cf20
+            %z3_cl  = f32.clamp %z3_dt, %cf_n80, %cf20
+            %ez3    = f32.exp %z3_cl
+            %ep3_1  = f32.add %cf1, %ez3
+            %sp3_sm = f32.log %ep3_1
+            %sp3    = select %b3_big, %z3_dt, %sp3_sm
+            %dt3_v  = f32.max %sp3, %dt_min
+            %dt3_a  = f32.mul %dt3_v, %a3_neg
+            %da3_cl = f32.clamp %dt3_a, %cf_n80, %cf_80
+            %da3_v  = f32.exp %da3_cl
+
+            wg.store %wg_dt[%tid], %da3_v
+            %dt3_w  = u32.add %c128, %tid
+            wg.store %wg_dt[%dt3_w], %dt3_v
+        }
+
+        // Zero wg_y[t*256 + tid] for t in 0..chunk_len
+        for (%tz: u32 = %c0) bounded u32.ult %tz, %chunk_len {
+            %tz_b = u32.shl %tz, %c8
+            %tz_i = u32.add %tz_b, %tid
+            wg.store %wg_y[%tz_i], %cf0
+            %tz_n = u32.add %tz, %c1
+            next (%tz_n)
+        }
+        gpu.barrier.wg
+
+        %ch3_st = u32.mul %ch3, %ssm_v4
+        for (%nv3: u32 = %c0) bounded u32.ult %nv3, %ssm_v4 {
+            %si3   = u32.add %ch3_st, %nv3
+            %sv3_v = buf.load %ssm_state[%si3]
+            %h3_0  = vec.extract %sv3_v, 0
+            %h3_1  = vec.extract %sv3_v, 1
+            %h3_2  = vec.extract %sv3_v, 2
+            %h3_3  = vec.extract %sv3_v, 3
+
+            %nb3_0 = u32.shl %nv3, %c2
+            %nb3_1 = u32.add %nb3_0, %c1
+            %nb3_2 = u32.add %nb3_0, %c2
+            %nb3_3 = u32.add %nb3_0, %c3
+            %b3_off0 = u32.add %d_inner, %grp3_n
+            %b3_rel0 = u32.add %b3_off0, %nb3_0
+            %b3_rel1 = u32.add %b3_off0, %nb3_1
+            %b3_rel2 = u32.add %b3_off0, %nb3_2
+            %b3_rel3 = u32.add %b3_off0, %nb3_3
+            %c3_rel0 = u32.add %b3_rel0, %gn_tot
+            %c3_rel1 = u32.add %b3_rel1, %gn_tot
+            %c3_rel2 = u32.add %b3_rel2, %gn_tot
+            %c3_rel3 = u32.add %b3_rel3, %gn_tot
+
+            for (%t3: u32 = %c0, %s3_0: f32 = %h3_0, %s3_1: f32 = %h3_1, %s3_2: f32 = %h3_2, %s3_3: f32 = %h3_3) bounded u32.ult %t3, %chunk_len {
+                %dt3_s0 = u32.shl %t3, %hpw_sh
+                %dt3_si = u32.add %dt3_s0, %h3_loc
+                %da3_t  = wg.load %wg_dt[%dt3_si]
+                %dt3_s1 = u32.add %c128, %dt3_si
+                %dt3_t  = wg.load %wg_dt[%dt3_s1]
+
+                %t3_abs  = u32.add %t_off, %t3
+                %x3_base = u32.mul %t3_abs, %conv_dim
+                %x3_i    = u32.add %x3_base, %ch3
+                %x3_v    = buf.load %xbc[%x3_i]
+                %dtx3    = f32.mul %dt3_t, %x3_v
+
+                %bi3_0 = u32.add %x3_base, %b3_rel0
+                %bi3_1 = u32.add %x3_base, %b3_rel1
+                %bi3_2 = u32.add %x3_base, %b3_rel2
+                %bi3_3 = u32.add %x3_base, %b3_rel3
+                %bv3_0 = buf.load %xbc[%bi3_0]
+                %bv3_1 = buf.load %xbc[%bi3_1]
+                %bv3_2 = buf.load %xbc[%bi3_2]
+                %bv3_3 = buf.load %xbc[%bi3_3]
+
+                %ci3_0 = u32.add %x3_base, %c3_rel0
+                %ci3_1 = u32.add %x3_base, %c3_rel1
+                %ci3_2 = u32.add %x3_base, %c3_rel2
+                %ci3_3 = u32.add %x3_base, %c3_rel3
+                %cv3_0 = buf.load %xbc[%ci3_0]
+                %cv3_1 = buf.load %xbc[%ci3_1]
+                %cv3_2 = buf.load %xbc[%ci3_2]
+                %cv3_3 = buf.load %xbc[%ci3_3]
+
+                %sd3_0 = f32.mul %s3_0, %da3_t
+                %sn3_0 = f32.fma %dtx3, %bv3_0, %sd3_0
+                %sd3_1 = f32.mul %s3_1, %da3_t
+                %sn3_1 = f32.fma %dtx3, %bv3_1, %sd3_1
+                %sd3_2 = f32.mul %s3_2, %da3_t
+                %sn3_2 = f32.fma %dtx3, %bv3_2, %sd3_2
+                %sd3_3 = f32.mul %s3_3, %da3_t
+                %sn3_3 = f32.fma %dtx3, %bv3_3, %sd3_3
+
+                %wy3_b = u32.shl %t3, %c8
+                %wy3_i = u32.add %wy3_b, %tid
+                %ac3_o = wg.load %wg_y[%wy3_i]
+                %pa3_0 = f32.fma %sn3_0, %cv3_0, %ac3_o
+                %pa3_1 = f32.fma %sn3_1, %cv3_1, %pa3_0
+                %pa3_2 = f32.fma %sn3_2, %cv3_2, %pa3_1
+                %ac3_n = f32.fma %sn3_3, %cv3_3, %pa3_2
+                wg.store %wg_y[%wy3_i], %ac3_n
+
+                %t3_n  = u32.add %t3, %c1
+                next (%t3_n, %sn3_0, %sn3_1, %sn3_2, %sn3_3)
+            }
+
+            %sn3_v = vec4.make %s3_0, %s3_1, %s3_2, %s3_3
+            buf.store %ssm_state[%si3], %sn3_v
+            %nv3_n = u32.add %nv3, %c1
+            next (%nv3_n)
+        }
+
+        // Epilogue: add D*x + multiply SiLU(z) -> out[t*d_inner + ch3] for all t in 0..chunk_len
+        %d3_i0 = u32.shl %num_heads, %c1
+        %d3_i  = u32.add %d3_i0, %h3
+        %d3_sk = buf.load %params[%d3_i]
+        for (%te: u32 = %c0) bounded u32.ult %te, %chunk_len {
+            %te_abs = u32.add %t_off, %te
+            %wye_b  = u32.shl %te, %c8
+            %wye_i  = u32.add %wye_b, %tid
+            %ye_ac  = wg.load %wg_y[%wye_i]
+            %xe_b   = u32.mul %te_abs, %conv_dim
+            %xe_i   = u32.add %xe_b, %ch3
+            %xe_v   = buf.load %xbc[%xe_i]
+            %ye_ssm = f32.fma %d3_sk, %xe_v, %ye_ac
+
+            %ze_b   = u32.mul %te_abs, %proj_str
+            %ze_i   = u32.add %ze_b, %ch3
+            %ze_v   = buf.load %in_proj[%ze_i]
+            %nze    = f32.neg %ze_v
+            %nze_cl = f32.clamp %nze, %cf_n80, %cf_80
+            %enze   = f32.exp %nze_cl
+            %ze_den = f32.add %cf1, %enze
+            %siluze = f32.div %ze_v, %ze_den
+            %yge    = f32.mul %ye_ssm, %siluze
+
+            %oe_b   = u32.mul %te_abs, %d_inner
+            %oe_i   = u32.add %oe_b, %ch3
+            buf.store %out[%oe_i], %yge
+            %te_n   = u32.add %te, %c1
+            next (%te_n)
+        }
+    } else {
     if %is_m1 {
         // High-occupancy 32-WG vec4 SSM recurrence + D skip + SiLU(z) -> out[b, ch]
         %ch_base = u32.shl %wg_x, %c8
@@ -397,5 +587,6 @@ gpu_kernel @noble_mamba2_ssd_gated_rmsnorm_batch local_size(256, 1, 1) {
                 next (%o_n)
             }
         }
+    }
     }
 }
