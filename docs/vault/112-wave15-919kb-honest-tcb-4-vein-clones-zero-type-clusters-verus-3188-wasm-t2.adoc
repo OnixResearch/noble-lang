@@ -1,0 +1,39 @@
+= Wave 15: 919 KB Honest Unverified TCB (`-62.7 KB` Real `non_ws_bytes`, `4` Vein Clones / `0` Type Clusters) & Verus `3,188` (`1,027` Obligations) `wasm_t2_admit_core`
+:scope: noble
+
+== 1. Summary
+
+Wave 15 executed four disjoint, zero-line-packing subtractive tracks across `lean_kernel_nostd`, `noble-verify-core`, `noble-pcc`, and Verus `noble-pcc-elf-core`, cutting another **`-62,731` real non-whitespace bytes** (`982,489 -> 919,758`, down **`-55.8%`** from `2,083,103` baseline `7cf777f1`) and **`-2,513` real `rustfmt` lines** (`42,938 -> 40,425`) under clean `rustfmt --edition 2021` (`0` line-packing violations, `max_code_line = 157 <= 160`), collapsing Vein clones across ALL 4 unverified TCB crates to **`4` clusters / `6` matches / `0` type clusters** (`-96.4%` from `111` clusters in Wave 13), and crossing **`1,027` named production Verus obligations** (`3,070 + 118 = 3,188` verified, `0` errors) with live `T2_PORTABLE_BYTECODE` WASM admission wired into `noble-verify-core/src/wasm_t2.rs`.
+
+== 2. Landed Tracks & Receipts
+
+=== 2.1 Verus `#![no_std]` `tcb_parsers::wasm_t2_admit_core` + Live Wiring (`e4345bef`, `e1f9fadb`)
+* Added `crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs` (`1,177` lines, `rustfmt --edition 2021` clean, `0` `assume`/`admit`/`external_body`/`unsafe`/`#[allow]`):
+  - Formally proves exact 8-byte WASM magic/version header (`verify_wasm_t2_header`), mandatory `ResidualAssumption` disclosure completeness (`verify_wasm_t2_disclosures`: `HostJit` can never omit `BrowserWasmJit`), non-zero digest custody + `DEV_CI_LMS_PUBKEY` firewall + verified LMS signature (`verify_wasm_t2_custody`), and composite admission (`verify_wasm_t2_admission`) with 11 universal refutation lemmas.
+  - Added 4 private-field non-forgeable witnesses (`VerifiedWasmT2HeaderWitness`, `VerifiedWasmT2DisclosureWitness`, `VerifiedWasmT2CustodyWitness`, `VerifiedWasmT2AdmitWitness`), **+6** `compile_fail,E0451` proofs (`80 -> 86`), and **+4** Gate 17 `TypeTripwire`s (`50 -> 54`).
+  - Wired all 4 validators live into `crates/noble-verify-core/src/wasm_t2.rs` (`validate_wasm_binary_for_t2`, `validate_residual_set`, `VerifiedWasmT2LiveReplayToken::verify_lms_signature`, `admit_wasm_t2_with_token`) and collapsed `ResidualAssumption::mandatory_for_host_jit` / `mandatory_for_verified_interp` clone.
+* `cargo --offline xtask verify-verus`: **`3,070` verified (`+68`) + `118` (`noble-verified-cores`) = `3,188` total, `0` errors**, **`1,027/1,027` named production obligations (`+35`)**, `830` `spec_fns` (`+21`), `506` `consts` (`+17`), strict `verus-ast-audit` PASS (`0` truncated pins).
+
+=== 2.2 Real Vein-Guided Subtractive Deduplication (`755104fc`, `69df458b`, `b2198ea3`)
+* **`noble-verify-core/src/lean_kernel_nostd.rs` (`755104fc`):** Deleted **`-19,330` real `non_ws_bytes`** (`118,645 -> 99,315`) and `-1,116` `rustfmt` LOC (`5,793 -> 4,677`); collapsed ALL 7 remaining Vein clusters in `lean_kernel_nostd.rs` (`7 -> 0`); full 4-kernel differential fuzzing + 120-case mutation storm + `con-ron` online backstop PASS.
+* **`noble-pcc` (`69df458b`):** Deleted **`-16,824` real `non_ws_bytes`** across `build.rs`, `pcc_elf/elf_view.rs` (`-8,330` nws by delegating interval merging & `PT_DYNAMIC` containment to Verus `interval_math`), `option_b_stmt_builder.rs`, `base_olean_stage.rs`, `boundary_ledger.rs`, and `spec_manifest.rs`; collapsed the final `build.rs` Vein cluster (`0` clones across ALL of `noble-pcc`); `noble_pcc_non_ws_bytes: 295,251 -> 278,901`.
+* **`noble-verify-core` 9 modules (`b2198ea3`):** Deleted **`-28,900` real `non_ws_bytes`** and `-935` `rustfmt` LOC across `linked_admission.rs` (`-10,028`), `evidence.rs` (`-7,814`), `resource_bound.rs` (`-2,922`), `pilot_binding.rs` (`-2,808`), `store_linked.rs` (`-2,540`), `pqc_lms.rs` (`-2,085`), `ports.rs` (`-1,538`), `witness_envelope.rs` (`-1,462`), and shared `recipe.rs` macros/hasher (`+2,297`); collapsed ALL Vein clones in those 9 files AND reduced structural `type_clusters` from **`1 -> 0`**.
+
+== 3. Verification Summary
+
+* `vein --no-cache --config .vein.toml --scorecard crates/noble-verify-core crates/noble-ssa-ast crates/noble-witness-check crates/noble-pcc`: **`PASS`** (`matches=6`, `clusters=4`, `type_clusters=0`, `non_ws_bytes=923,258`, `max_code_line_length_observed=157`, `line_packing_violations=0`, `ratchet=PASS`).
+* `cargo --offline xtask verify-verus`: **`3,070 + 118 = 3,188` verified, `0` errors**, `1,027/1,027` obligations, `830` `spec_fns`, `506` `consts`.
+* `cargo --offline xtask check-tcb-hygiene`: **`23/23` PASS**.
+* `cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main`: **`PASS`** (`16/16` discrete ceilings at ideal).
+* `cargo --offline run -q -p noble-ci-gates -- check-tcb-rule-ledger`: **`PASS`** (`tcb_lock_verified: true`).
+* `cargo --offline xtask check-tools-wiring`: **`PASS`**.
+
+== 4. Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** Vein clone clusters across the 4 unverified TCB crates `27 -> 4` (`111 -> 4`, `-96.4%`, matches `125 -> 6`, **`type_clusters: 1 -> 0`**); `elf_view.rs` interval merging collapsed onto Verus `interval_math`; WASM T2 admission collapsed onto Verus `wasm_t2_admit_core`.
+* **Invariant shifted left:** WASM T2 magic/version header, mandatory `HostJit`/`VerifiedInterp` residual disclosure completeness, and non-dev-key LMS custody shifted from ad-hoc Rust checks into Verus-proved `#![no_std]` private witnesses (`+68` Verus -> `3,188`, `1,027` obligations, `+6` `compile_fail` -> `86`, `+4` `TypeTripwire`s -> `54`).
+* **Ratchet locked:** `docs/ratchet-ledger.json` (`v2`: `noble_pcc_non_ws_bytes: 296,500 -> 280,500`, `noble_pcc_prod_loc: 12,100 -> 11,600`, `unverified_tcb_non_ws_bytes: 986,000 -> 923,500`, `unverified_tcb_prod_loc: 42,960 -> 40,480`, `compile_fail_proofs_min: 80 -> 86`, `type_tripwires_min: 50 -> 54`), `xtask/src/{hygiene.rs,admission_gate.rs,verify_verus.rs}`, `scripts/verus-reviewed-properties.json` (`1,027/830/506`), and `docs/tcb-rule-ledger.json`.
+* **Net TCB diff:** **`-62,731` real non-whitespace bytes** (`982,489 -> 919,758`, `-55.8%` vs. `2,083,103` baseline `7cf777f1`) and **`-2,513` real `rustfmt` LOC** (`42,938 -> 40,425`) deleted from the 4 unverified TCB crates (`0` line-packing violations, `0` warnings), with `+1,177` Verus-verified `#![no_std]` LOC in `noble-pcc-elf-core`.
+* **Next highest-leverage target:** Build Wave 16's zero-TCB Reflective Store-Node Discovery & Dependency-Cut Ablation loop (`NobleOuroborosDagFunctor.lean` §17 `W₁|_{D(f)} = W₂|_{D(f)}`, `noble store ablate`, `noble store reflect`, and `workflows/noble-self-dogfood-100x-rsi.ncl` wiring) and collapse the last 4 Vein clusters (`4 -> 0`) to push `unverified_tcb_non_ws_bytes` under `900,000` bytes.
+
+Upstream Friction: none
