@@ -15,13 +15,15 @@ pub mod gossip_peer_core;
 pub mod hss_state_core;
 #[cfg(not(verus_keep_ghost))]
 pub use noble_pcc_elf_core::{
-    admission_core, blake3_core, bound_dominance_core, dag_scc_core, elf64_loader, extent_math,
-    interval_math, lean_kernel_arena_core, lean_kernel_ind_core, lean_kernel_level_core,
-    lean_kernel_whnf_core, linked_window_core, meta_audit_core, nld1_nfat_core, npkg_header_core,
-    nssa_merkle_core, optb_stmt_core, ouroboros_binding_core, pqc_lms_core, receipt_admit_core, store_link_core,
-    tcb_parsers, text_early_cutoff, vc_cert_checker_core, wx_hotswap_core,
+    admission_core, binary_delta_core, blake3_core, bound_dominance_core, dag_scc_core,
+    elf64_loader, extent_math, interval_math, lean_kernel_arena_core, lean_kernel_ind_core,
+    lean_kernel_level_core, lean_kernel_whnf_core, linked_window_core, meta_audit_core,
+    nld1_nfat_core, npkg_header_core, nssa_merkle_core, optb_stmt_core, ouroboros_binding_core,
+    pqc_lms_core, receipt_admit_core, store_link_core, tcb_parsers, text_early_cutoff,
+    vc_cert_checker_core, wx_hotswap_core,
 };
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/admission_core.rs"] pub mod admission_core;
+#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/binary_delta_core.rs"] pub mod binary_delta_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/blake3_core.rs"] pub mod blake3_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/bound_dominance_core.rs"] pub mod bound_dominance_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/dag_scc_core.rs"] pub mod dag_scc_core;

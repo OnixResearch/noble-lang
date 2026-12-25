@@ -57,7 +57,10 @@ fn map_ouroboros_err(err: OuroborosBindingError) -> AdmitError {
         | OuroborosBindingError::CtLevelBelowMinimum | OuroborosBindingError::StepBoundRegressed
         | OuroborosBindingError::NotSelfAdmitted | OuroborosBindingError::Stage0NonZeroRc
         | OuroborosBindingError::VerusSelfNonZeroRc | OuroborosBindingError::X86NonZeroRc
-        | OuroborosBindingError::WasmNonZeroRc | OuroborosBindingError::CrossIsaDigestDivergence => AdmitErrorKind::ReplayFailed,
+        | OuroborosBindingError::WasmNonZeroRc | OuroborosBindingError::CrossIsaDigestDivergence
+        | OuroborosBindingError::ManifestMinNodesZero | OuroborosBindingError::ManifestInsufficientNodes
+        | OuroborosBindingError::ManifestNodeCountMismatch | OuroborosBindingError::ManifestNodesNotAdmitted
+        | OuroborosBindingError::ManifestMerkleRootMismatch => AdmitErrorKind::ReplayFailed,
     };
     AdmitError::new(kind, format!("ouroboros_binding_core: {err:?}"))
 }

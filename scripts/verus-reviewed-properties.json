@@ -104,6 +104,68 @@
       "sha256": "b4f9b0bc04fe6581fe4fdc477a99fc0cb6bfb1f8b714a8714e1f54c4bf5bb213",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
+    "lib::binary_delta_core::MAX_NLD1_SECTIONS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const MAX_NLD1_SECTIONS: u32 = 64u32;",
+      "sha256": "2000354b363c4f205ff1f2574f33d3d2c60333a75e18275391e11076cbb61107",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::MAX_NLD1_WIRE_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const MAX_NLD1_WIRE_BYTES: u64 = 16u64 * 1024u64 * 1024u64;",
+      "sha256": "40bdfd9f7881e8d3e353fc051551feba6f047957e68242ddf619adbb8e2eb1c6",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::MIN_NLD1_SECTIONS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const MIN_NLD1_SECTIONS: u32 = 1u32;",
+      "sha256": "10b20c7a530c8b3777d024dd39059fff8f43a3bed12ee737d282f782d49ca40f",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::NLD1_HEADER_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const NLD1_HEADER_BYTES: u64 = 96u64;",
+      "sha256": "7798606bfde020b56ee36eac7a1158bd5132523aa7359432aadb99b5ab7829f7",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::NLD1_MAGIC": {
+      "attributes": [],
+      "declaration": "pub const NLD1_MAGIC: [u8; 4] = [0x4eu8, 0x4cu8, 0x44u8, 0x31u8];",
+      "sha256": "d0cfbd3b0d89ac283d797cbbed515cf94491849e95a5f185427bc7569ebc8682",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::NLD1_VERSION": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const NLD1_VERSION: u16 = 1u16;",
+      "sha256": "b3639e6845fd2542bb21d156a922c9662492de8ae1b56ca36fac2810f463207f",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::ULEB128_MAX_BYTES_U32": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ULEB128_MAX_BYTES_U32: usize = 5usize;",
+      "sha256": "e5784586b1caf1b58edd7293b978cfe3a046350f8a0073b5240d651940a0194d",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::ULEB128_MAX_BYTES_U64": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ULEB128_MAX_BYTES_U64: usize = 10usize;",
+      "sha256": "ab8d2c9b5d94c2e38ef590843494df61a6d502df1b04027d41b22e33ac253567",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
     "lib::blake3_core::BLAKE3_BLOCK_LEN": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -3342,6 +3404,155 @@
       "sha256": "6a1b6e3f2d50c72adbad7b7e09b4d5bc4ec7ded6a3ef791baa4536648884eafb",
       "signature": "pub fn validate_stack_bound_against_evidence( input: &StackBoundEvidenceInput, ) -> Result<(), ReceiptBoundCoreError>",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
+    },
+    "lib::binary_delta_core::VerifiedNld1Header::flags": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_verified_nld1_flags(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1f2b7bc5e5b3e07c5384ae49d7c2e504d624b80b69c514ea96428e189595dc4d",
+      "signature": "pub const fn flags(&self) -> u16",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::VerifiedNld1Header::header_len": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_verified_nld1_header_len(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b2512cd8da17334404fd061841926f305ae279990ebf3b69282932d41ec2f926",
+      "signature": "pub const fn header_len(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::VerifiedNld1Header::payload_len": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_verified_nld1_payload_len(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d1c7c2bf300d309c20531ccc3f2e2cfeda62286bc40a8869620507fc6e56a189",
+      "signature": "pub const fn payload_len(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::VerifiedNld1Header::section_count": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_verified_nld1_section_count(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9943bd6a887814f08f88d34a87c8259d4188873b3d053654cae90dbba8262b6a",
+      "signature": "pub const fn section_count(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::VerifiedNld1Header::total_bytes": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_verified_nld1_total_bytes(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "88310dc96fa029f9fe4a8bbaef528189d3458943d1a1694e7b9717dbb1b167fc",
+      "signature": "pub const fn total_bytes(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::VerifiedNld1Header::version": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_verified_nld1_version(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "253234230125f5535b15622df9ba1b2788020ba096d44afb3c93062ba37fa67d",
+      "signature": "pub const fn version(&self) -> u16",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::decode_uleb128_bounded": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_uleb128_valid_at(bytes@, offset as int, max_bytes as int), match res { Ok((val, next_offset)) => 1usize <= max_bytes && max_bytes <= ULEB128_MAX_BYTES_U64 && next_offset > offset && next_offset <= bytes@.len() && next_offset - offset <= max_bytes && next_offset - offset <= ULEB128_MAX_BYTES_U64 && spec_uleb128_valid_len( bytes@, offset as int, max_bytes as int, (next_offset - offset) as int, ) && val as nat == spec_uleb128_prefix_val( bytes@, offset as int, (next_offset - offset) as nat, ), Err(_) => !spec_uleb128_valid_at(bytes@, offset as int, max_bytes as int), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "790d829b7e2c7274d9e2303e30a1cb4acc72ec3578fa158ae0acac7beaecac3b",
+      "signature": "pub fn decode_uleb128_bounded( bytes: &[u8], offset: usize, max_bytes: usize, ) -> Result<(u64, usize), Nld1CoreError>",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::lemma_nld1_bad_magic_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_nld1_header_envelope_valid( magic, version, flags, section_count, payload_len, total_bytes, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "magic.len() != 4 || magic[0] != 0x4eu8 || magic[1] != 0x4cu8 || magic[2] != 0x44u8 || magic[3] != 0x31u8,"
+      ],
+      "sha256": "1cf1f46e4b7912091de602f643af59901ded2cf5a1ab7e66d907d6e1853cbefd",
+      "signature": "pub proof fn lemma_nld1_bad_magic_rejected( magic: Seq<u8>, version: u16, flags: u16, section_count: u32, payload_len: u64, total_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::lemma_nld1_truncated_payload_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_nld1_header_envelope_valid( magic, version, flags, section_count, payload_len, total_bytes, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "(total_bytes as int) < (NLD1_HEADER_BYTES as int) + (payload_len as int),"
+      ],
+      "sha256": "b168e6a00b25084b659f5b1a494bc475af79c10da87c73d476806d59b281ee13",
+      "signature": "pub proof fn lemma_nld1_truncated_payload_rejected( magic: Seq<u8>, version: u16, flags: u16, section_count: u32, payload_len: u64, total_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::lemma_uleb128_overflow_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_uleb128_valid_at(bytes, offset, max_bytes),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "max_bytes > ULEB128_MAX_BYTES_U64 as int || (1 <= max_bytes <= ULEB128_MAX_BYTES_U64 as int && 0 <= offset && offset + max_bytes <= bytes.len() && (forall|k: int| 0 <= k < max_bytes ==> (#[trigger] bytes[offset + k] & 0x80u8) != 0u8)) || (max_bytes == ULEB128_MAX_BYTES_U64 as int && 0 <= offset && offset + 10 <= bytes.len() && (forall|k: int| 0 <= k < 9 ==> (#[trigger] bytes[offset + k] & 0x80u8) != 0u8) && (bytes[offset + 9] & 0xfe_u8) != 0u8),"
+      ],
+      "sha256": "1f61835c6fa0882b9d39bd6c75661856a282e292b080babf1707f15f6d9d45cb",
+      "signature": "pub proof fn lemma_uleb128_overflow_rejected( bytes: Seq<u8>, offset: int, max_bytes: int, )",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::verify_nld1_header_envelope": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nld1_header_envelope_valid( magic@, version, flags, section_count, payload_len, total_bytes, ), match res { Ok(h) => spec_nld1_header_envelope_valid( magic@, version, flags, section_count, payload_len, total_bytes, ) && spec_verified_nld1_version(h) == NLD1_VERSION && spec_verified_nld1_flags(h) == 0u16 && spec_verified_nld1_section_count(h) == section_count && spec_verified_nld1_header_len(h) == NLD1_HEADER_BYTES && spec_verified_nld1_payload_len(h) == payload_len && spec_verified_nld1_total_bytes(h) == total_bytes && (spec_verified_nld1_header_len(h) as int) + (spec_verified_nld1_payload_len(h) as int) == spec_verified_nld1_total_bytes(h) as int, Err(_) => !spec_nld1_header_envelope_valid( magic@, version, flags, section_count, payload_len, total_bytes, ), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a17aa2dd3e270aa8e18fd130cc7ffe0515a3073c38165cce80687df14f72f565",
+      "signature": "pub fn verify_nld1_header_envelope( magic: &[u8; 4], version: u16, flags: u16, section_count: u32, payload_len: u64, total_bytes: u64, ) -> Result<VerifiedNld1Header, Nld1CoreError>",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
     },
     "lib::blake3_core::Blake3CoreHasher::default": {
       "attributes": [
@@ -9580,6 +9791,58 @@
       "signature": "pub const fn self_admitted(&self) -> bool",
       "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
     },
+    "lib::ouroboros_binding_core::OuroborosManifestRootWitness::all_nodes_admitted": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_manifest_root_witness_all_nodes_admitted(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "4227e09cb30bedc3c75dae78ae203f94f1fc429628f8ebe361b0248af505d386",
+      "signature": "pub const fn all_nodes_admitted(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::OuroborosManifestRootWitness::min_required_nodes": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_manifest_root_witness_min_required_nodes(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8788fca66b73b1daddbf522beb433a85cbb62866f4179e9864919a1dcd0ebe49",
+      "signature": "pub const fn min_required_nodes(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::OuroborosManifestRootWitness::node_count": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_manifest_root_witness_node_count(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "85b6c3a779fcde1e1fd228da13d242d756dde3de08c63a5191102b43434f8b9e",
+      "signature": "pub const fn node_count(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::OuroborosManifestRootWitness::root_merkle_blake3": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_manifest_root_witness_root(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a96d2f6b179293feca8fa6016f51cf83178b7a7ac6a40926d87e9d6bc00512e5",
+      "signature": "pub const fn root_merkle_blake3(&self) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
     "lib::ouroboros_binding_core::OuroborosMultiIsaWitness::aarch64_wire_id": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_multi_isa_witness_aarch64_wire_id(*self)))]"
@@ -9747,6 +10010,21 @@
       "requires": [],
       "sha256": "4d880d9e85ade65bd8311ad9e5d81b8753be8fea61a7dc889cdbd15999d4dab9",
       "signature": "pub fn ct_bytes_eq(a: &[u8], b: &[u8]) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::lemma_ouroboros_manifest_missing_node_refuted": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_ouroboros_manifest_merkle_root_ok( expected_node_count, actual_node_count, min_required_nodes, computed_root, claimed_root, all_nodes_admitted, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "actual_node_count < expected_node_count || actual_node_count < min_required_nodes || min_required_nodes == 0u32,"
+      ],
+      "sha256": "361d94640f7fc8ccf3042c0993556d4e1f236d695a46d53fd79cbba9bcfcb9b9",
+      "signature": "pub proof fn lemma_ouroboros_manifest_missing_node_refuted( expected_node_count: u32, actual_node_count: u32, min_required_nodes: u32, computed_root: Seq<u8>, claimed_root: Seq<u8>, all_nodes_admitted: bool, )",
       "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
     },
     "lib::ouroboros_binding_core::lemma_ouroboros_step_refinement_transitive": {
@@ -9947,6 +10225,19 @@
       "requires": [],
       "sha256": "ffad81b3e45224b86a3158f79a74294766abf362313373944b51600368615c88",
       "signature": "pub fn verify_ouroboros_four_way_fixedpoint( genesis_anchored: bool, self_admitted: bool, stage0_rc: i64, verus_self_rc: i64, x86_rc: i64, wasm_rc: i64, x86_digest: u64, wasm_digest: u64, ) -> Result<OuroborosFixedPointWitness, OuroborosBindingError>",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::verify_ouroboros_manifest_merkle_root": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_ouroboros_manifest_merkle_root_ok( expected_node_count, actual_node_count, min_required_nodes, computed_root@, claimed_root@, all_nodes_admitted, ), match res { Ok(w) => spec_ouroboros_manifest_merkle_root_ok( expected_node_count, actual_node_count, min_required_nodes, computed_root@, claimed_root@, all_nodes_admitted, ) && spec_manifest_root_witness_node_count(w) == actual_node_count && spec_manifest_root_witness_node_count(w) == expected_node_count && spec_manifest_root_witness_min_required_nodes(w) == min_required_nodes && spec_manifest_root_witness_root(w) == computed_root && spec_manifest_root_witness_all_nodes_admitted(w), Err(_) => !spec_ouroboros_manifest_merkle_root_ok( expected_node_count, actual_node_count, min_required_nodes, computed_root@, claimed_root@, all_nodes_admitted, ), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "4e94c9f684817bec92a115ba419982e34655b1355cce780e42a6a0483867770d",
+      "signature": "pub fn verify_ouroboros_manifest_merkle_root( expected_node_count: u32, actual_node_count: u32, min_required_nodes: u32, computed_root: [u8; 32], claimed_root: [u8; 32], all_nodes_admitted: bool, ) -> Result<OuroborosManifestRootWitness, OuroborosBindingError>",
       "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
     },
     "lib::ouroboros_binding_core::verify_ouroboros_multi_isa_parity": {
@@ -14449,6 +14740,78 @@
       "sha256": "33fef1008fea2ab35dea31e4f32920d398de5b45f3c9687a9fc0dbab60726d71",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
+    "lib::binary_delta_core::spec_nld1_header_envelope_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_nld1_header_envelope_valid( magic: Seq<u8>, version: u16, flags: u16, section_count: u32, payload_len: u64, total_bytes: u64, ) -> bool { spec_nld1_magic_ok(magic) && version == NLD1_VERSION && flags == 0u16 && section_count >= MIN_NLD1_SECTIONS && section_count <= MAX_NLD1_SECTIONS && (NLD1_HEADER_BYTES as int) + (payload_len as int) <= u64::MAX as int && (NLD1_HEADER_BYTES as int) + (payload_len as int) == total_bytes as int && total_bytes <= MAX_NLD1_WIRE_BYTES }",
+      "sha256": "6683c3e6cb6502c0389c91a20eaebd585f5deee81044ef635b3505debf799520",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::spec_nld1_magic_ok": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_nld1_magic_ok(magic: Seq<u8>) -> bool { magic.len() == 4 && magic[0] == 0x4eu8 && magic[1] == 0x4cu8 && magic[2] == 0x44u8 && magic[3] == 0x31u8 }",
+      "sha256": "ba20056b4c9da3cb26ebfaf1d534280fa7ecd935b15a8f027a60edaeb49fb00f",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::spec_pow2": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_pow2(e: nat) -> nat decreases e, { if e == 0 { 1nat } else { 2nat * spec_pow2((e - 1) as nat) } }",
+      "sha256": "71db43e127f2ad3613547834c0a1a4b463469fedf1732cf32e2a70884c2c91af",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::spec_uleb128_prefix_val": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_uleb128_prefix_val(bytes: Seq<u8>, offset: int, count: nat) -> nat decreases count, { if count == 0 { 0nat } else { let prev = (count - 1) as nat; let b = bytes[offset + (prev as int)]; spec_uleb128_prefix_val(bytes, offset, prev) + (((b & 0x7fu8) as nat) * spec_pow2(prev * 7nat)) } }",
+      "sha256": "a28bf7195d5d7f2e15683a76a1680b45bc4c7c659b4e685fede2a1fb324bca0e",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::spec_uleb128_valid_at": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_uleb128_valid_at( bytes: Seq<u8>, offset: int, max_bytes: int, ) -> bool { exists|len: int| spec_uleb128_valid_len(bytes, offset, max_bytes, len) }",
+      "sha256": "f52c44c60a0c1293f4a0c1d771fc7887ba4d5106cd7012effd0836e0652f7d00",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::spec_uleb128_valid_len": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_uleb128_valid_len( bytes: Seq<u8>, offset: int, max_bytes: int, len: int, ) -> bool { 1 <= max_bytes <= ULEB128_MAX_BYTES_U64 as int && 1 <= len <= max_bytes && 0 <= offset && offset + len <= bytes.len() && (forall|k: int| 0 <= k < len - 1 ==> (#[trigger] bytes[offset + k] & 0x80u8) != 0u8) && (bytes[offset + len - 1] & 0x80u8) == 0u8 && (len > 1 ==> bytes[offset + len - 1] != 0u8) && (len == ULEB128_MAX_BYTES_U64 as int ==> (bytes[offset + len - 1] & 0xfe_u8) == 0u8) }",
+      "sha256": "99c353db134cf70d038abbd12be5448c4fb70a5d33eaa7db91b1ce824a423106",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::spec_verified_nld1_flags": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_verified_nld1_flags(h: VerifiedNld1Header) -> u16 { h.flags }",
+      "sha256": "4f06c1687ae388bb43c9bbe8ef7c63f82dcba3a280fb22e0a69d89cf541d1349",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::spec_verified_nld1_header_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_verified_nld1_header_len(h: VerifiedNld1Header) -> u64 { h.header_len }",
+      "sha256": "f276738198d33b9a76a39769054d16fc7d340463ce9a3f0004d6669beeb94fef",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::spec_verified_nld1_payload_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_verified_nld1_payload_len(h: VerifiedNld1Header) -> u64 { h.payload_len }",
+      "sha256": "043b96c52ef7984f3031c1ccdef328d01e4f7a566a991bbcaf6178d2bc1c118b",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::spec_verified_nld1_section_count": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_verified_nld1_section_count(h: VerifiedNld1Header) -> u32 { h.section_count }",
+      "sha256": "4339b8db5b909d340150ede0fbfc50fdde56b41ecaacc6d2b58c5a1656ebd188",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::spec_verified_nld1_total_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_verified_nld1_total_bytes(h: VerifiedNld1Header) -> u64 { h.total_bytes }",
+      "sha256": "59705e71208741329c3bfe20c186196f3dfe472a42847b44187cab2b6ffcabd7",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
+    "lib::binary_delta_core::spec_verified_nld1_version": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_verified_nld1_version(h: VerifiedNld1Header) -> u16 { h.version }",
+      "sha256": "f524e7cc2ce280889e803c10509bb65141a7ec3273e927f9e30a78c04dc734dd",
+      "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
+    },
     "lib::blake3_core::spec_blake3_compress": {
       "attributes": [
         "#[verifier::opaque]"
@@ -16897,6 +17260,30 @@
       "sha256": "720dc23f5b20dafffdf4f8e121f3eaa253bc8d6efe9b47e2350ff7fcedea2023",
       "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
     },
+    "lib::ouroboros_binding_core::spec_manifest_root_witness_all_nodes_admitted": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_manifest_root_witness_all_nodes_admitted( w: OuroborosManifestRootWitness, ) -> bool { w.all_nodes_admitted }",
+      "sha256": "d95f19645e21f6e35edd873311db1354ad6c5399162fc530b9944dcce3e8dbb7",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_manifest_root_witness_min_required_nodes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_manifest_root_witness_min_required_nodes( w: OuroborosManifestRootWitness, ) -> u32 { w.min_required_nodes }",
+      "sha256": "df8619188cbb5b3bfcd22280cd51b59895ccb3646ad4e6e93e9b08be61309d46",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_manifest_root_witness_node_count": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_manifest_root_witness_node_count(w: OuroborosManifestRootWitness) -> u32 { w.node_count }",
+      "sha256": "0ea288937b0b0f3ef07680ef1884661ba8f52aa38ee87a4e42e3fd724984cc8c",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_manifest_root_witness_root": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_manifest_root_witness_root(w: OuroborosManifestRootWitness) -> [u8; 32] { w.root_merkle_blake3 }",
+      "sha256": "8bd65e68d9bf4e0f45a2744ff705b44f8e95f4a615cea194b4f6c2ffbaace476",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
     "lib::ouroboros_binding_core::spec_multi_isa_witness_aarch64_wire_id": {
       "attributes": [],
       "definition": "pub closed spec fn spec_multi_isa_witness_aarch64_wire_id(w: OuroborosMultiIsaWitness) -> u32 { w.aarch64_wire_id }",
@@ -16937,6 +17324,12 @@
       "attributes": [],
       "definition": "pub open spec fn spec_ouroboros_four_way_fixedpoint_ok( genesis_anchored: bool, self_admitted: bool, stage0_rc: i64, verus_self_rc: i64, x86_rc: i64, wasm_rc: i64, x86_digest: u64, wasm_digest: u64, ) -> bool { genesis_anchored && self_admitted && stage0_rc == 0i64 && verus_self_rc == 0i64 && x86_rc == 0i64 && wasm_rc == 0i64 && x86_digest == wasm_digest }",
       "sha256": "ae603c962e3a75af07217f5f9e95e4a5af850a85fb9c5b3ed13983c4e8df7c12",
+      "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
+    },
+    "lib::ouroboros_binding_core::spec_ouroboros_manifest_merkle_root_ok": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_ouroboros_manifest_merkle_root_ok( expected_node_count: u32, actual_node_count: u32, min_required_nodes: u32, computed_root: Seq<u8>, claimed_root: Seq<u8>, all_nodes_admitted: bool, ) -> bool { min_required_nodes > 0u32 && actual_node_count >= min_required_nodes && actual_node_count == expected_node_count && all_nodes_admitted && computed_root == claimed_root }",
+      "sha256": "7a493ba595fc76c9e77a8463a1d7422333597a6e580ac0e5a1a25c9ef7e0ef50",
       "source": "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs"
     },
     "lib::ouroboros_binding_core::spec_ouroboros_multi_isa_parity_ok": {

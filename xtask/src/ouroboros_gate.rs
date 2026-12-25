@@ -50,7 +50,7 @@ pub const FLAKE_OUROBOROS_LEAN_MODULE: &str = "NobleOuroborosDagFunctor";
 
 pub const WORKFLOW_DDC_BOOTSTRAP_REL: &str = "workflows/noble-ddc-bootstrap.ncl";
 
-pub const OUROBOROS_STORE_TCB_NODES_MIN: usize = 22;
+pub const OUROBOROS_STORE_TCB_NODES_MIN: usize = 26;
 pub const OUROBOROS_COMPILE_FAIL_MIN: usize = 8;
 
 pub const REQUIRED_LEAN_THEOREMS: &[&str] = &[
@@ -72,6 +72,12 @@ pub const REQUIRED_LEAN_THEOREMS: &[&str] = &[
     "ouroboros_22node_manifest_fixed_point",
     "neg_ouroboros_shell_shim_bypass_refuted",
     "neg_ouroboros_22node_missing_node_refuted",
+    "ouroboros_26node_store_dag_blake3_hotswap_exact",
+    "ouroboros_verus_nld1_shiftleft_equiv",
+    "ouroboros_gen6_multi_isa_chain_sound",
+    "ouroboros_26node_manifest_fixed_point",
+    "neg_ouroboros_nld1_bad_magic_refuted",
+    "neg_ouroboros_26node_missing_node_refuted",
 ];
 
 pub const REQUIRED_VERUS_FUNCTIONS: &[&str] = &[
@@ -80,12 +86,14 @@ pub const REQUIRED_VERUS_FUNCTIONS: &[&str] = &[
     "verify_ouroboros_four_way_fixedpoint",
     "verify_ouroboros_dag_chain_composition",
     "verify_ouroboros_multi_isa_parity",
+    "verify_ouroboros_manifest_merkle_root",
 ];
 
 pub const REQUIRED_VERUS_TYPES: &[&str] = &[
     "GenesisCodeBoundWitness",
     "OuroborosDagChainWitness",
     "OuroborosMultiIsaWitness",
+    "OuroborosManifestRootWitness",
 ];
 
 pub const REQUIRED_PCC_SELF_SYMBOL: &str = "canonical_admit_code_bound_genesis";

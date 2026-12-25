@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 2412;
+pub const MIN_VERIFIED_COUNT: u64 = 2700;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -365,6 +365,23 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::ouroboros_binding_core::OuroborosMultiIsaWitness::riscv64_wire_id",
     "lib::ouroboros_binding_core::OuroborosMultiIsaWitness::spec_id",
     "lib::ouroboros_binding_core::OuroborosMultiIsaWitness::x86_wire_id",
+    "lib::ouroboros_binding_core::verify_ouroboros_manifest_merkle_root",
+    "lib::ouroboros_binding_core::lemma_ouroboros_manifest_missing_node_refuted",
+    "lib::ouroboros_binding_core::OuroborosManifestRootWitness::node_count",
+    "lib::ouroboros_binding_core::OuroborosManifestRootWitness::min_required_nodes",
+    "lib::ouroboros_binding_core::OuroborosManifestRootWitness::root_merkle_blake3",
+    "lib::ouroboros_binding_core::OuroborosManifestRootWitness::all_nodes_admitted",
+    "lib::binary_delta_core::verify_nld1_header_envelope",
+    "lib::binary_delta_core::decode_uleb128_bounded",
+    "lib::binary_delta_core::lemma_nld1_bad_magic_rejected",
+    "lib::binary_delta_core::lemma_nld1_truncated_payload_rejected",
+    "lib::binary_delta_core::lemma_uleb128_overflow_rejected",
+    "lib::binary_delta_core::VerifiedNld1Header::version",
+    "lib::binary_delta_core::VerifiedNld1Header::flags",
+    "lib::binary_delta_core::VerifiedNld1Header::section_count",
+    "lib::binary_delta_core::VerifiedNld1Header::header_len",
+    "lib::binary_delta_core::VerifiedNld1Header::payload_len",
+    "lib::binary_delta_core::VerifiedNld1Header::total_bytes",
     "lib::text_early_cutoff::Blake3HasherNoStd::default",
     "lib::text_early_cutoff::Blake3HasherNoStd::new",
     "lib::text_early_cutoff::Blake3HasherNoStd::update",
