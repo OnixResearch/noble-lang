@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Pure `#![no_std]` + `alloc` `.npkg` v3 Container, Mandatory `NLD1` Proof-Table, `NoStdLeanKernel` CIC Replay & Dev-Key Firewall.
+//! `.npkg` v3 container, `NLD1` proof-table, CIC replay & dev-key firewall.
 use crate::{
     binary_delta_export::{decode_binary_delta_export_with_limit, MAX_DELTA_WIRE_BYTES},
     lean_kernel_nostd::*,
@@ -78,19 +78,40 @@ v3_errors!(
     IntegrityOnlyNotIsaRefinement => E_NPKG_V3_INTEGRITY_ONLY_NOT_ISA_REFINEMENT,
 );
 define_kind_error!(NpkgV3Error, NpkgV3ErrorKind);
+type V3Res<T> = Result<T, NpkgV3Error>;
+type View<'a> = NpkgV3SpecVerifiedView<'a>;
+type SView<'a> = NpkgV3StructuralView<'a>;
+type SymMap<V> = BTreeMap<(String, String), V>;
+use CoreNpkgCustodyProfile as Cc;
+use NpkgCoreIsaProfile as Isa;
+use NpkgElfKind as Ek;
+use NpkgFatLayoutMode as Lay;
+use NpkgV3ErrorKind as K;
+use ReleaseKeyCustodyProfile as Rk;
+use SealPermitProvenance as Prov;
+macro_rules! v3err {
+    ($k:expr, $m:expr) => {
+        NpkgV3Error::new($k, $m)
+    };
+}
 #[inline]
-fn fail<T>(kind: NpkgV3ErrorKind, msg: impl Into<String>) -> Result<T, NpkgV3Error> {
-    Err(NpkgV3Error::new(kind, msg))
+fn fail<T>(kind: K, msg: impl Into<String>) -> V3Res<T> {
+    Err(v3err!(kind, msg))
 }
 #[inline]
 fn serr(msg: impl Into<String>) -> NpkgV3Error {
-    NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, msg)
+    v3err!(K::StructuralInvalid, msg)
 }
 macro_rules! req_v3 {
     ($c:expr, $k:expr, $m:expr) => {
         if !$c {
             return fail($k, $m);
         }
+    };
+}
+macro_rules! req_s {
+    ($c:expr, $m:expr) => {
+        req_v3!($c, K::StructuralInvalid, $m)
     };
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,29 +129,24 @@ pub enum ReleaseAdmissionMode {
     RequireSpecVerifiedReplay,
     AllowUnreplayedAuthOnly,
 }
-pub fn is_dev_ci_lms_pubkey_bytes(b: &[u8]) -> bool {
-    crate::pqc_lms::is_dev_ci_lms_pubkey_bytes(b)
-}
-pub fn is_dev_ci_hss_pubkey_bytes(b: &[u8]) -> bool {
-    crate::pqc_lms::is_dev_ci_hss_pubkey_bytes(b)
-}
+pub use crate::pqc_lms::{is_dev_ci_hss_pubkey_bytes, is_dev_ci_lms_pubkey_bytes};
 pub fn is_dev_ci_lms_pubkey(pk: &LmsPublicKey) -> bool {
     is_dev_ci_lms_pubkey_bytes(&pk.to_bytes())
 }
 pub fn is_dev_ci_hss_pubkey(pk: &HssPublicKey) -> bool {
     is_dev_ci_hss_pubkey_bytes(&pk.to_bytes())
 }
-fn auth_custody_and_dev_key(auth: &NpkgV3Auth<'_>) -> (CoreNpkgCustodyProfile, bool) {
+fn auth_custody_and_dev_key(auth: &NpkgV3Auth<'_>) -> (Cc, bool) {
     let to_c = |p| match p {
-        ReleaseKeyCustodyProfile::ProductionRelease => CoreNpkgCustodyProfile::Production,
-        ReleaseKeyCustodyProfile::DevTestOnly => CoreNpkgCustodyProfile::DevTestOnly,
+        Rk::ProductionRelease => Cc::Production,
+        Rk::DevTestOnly => Cc::DevTestOnly,
     };
     match auth {
         NpkgV3Auth::ProofReplayWithOptionalPins {
             expected_spec_id: _,
             expected_exec_text_blake3: _,
             expected_artifact_blake3: _,
-        } => (CoreNpkgCustodyProfile::Production, false),
+        } => (Cc::Production, false),
         NpkgV3Auth::PinnedLmsSignatureV3 {
             pubkey,
             signature: _,
@@ -150,7 +166,6 @@ fn auth_custody_and_dev_key(auth: &NpkgV3Auth<'_>) -> (CoreNpkgCustodyProfile, b
 }
 fn map_custody_binding_err(err: NpkgV3CustodyBindingError) -> NpkgV3Error {
     use NpkgV3CustodyBindingError as E;
-    use NpkgV3ErrorKind as K;
     let (k, m) = match err {
         E::LegacyContainerRetired => (K::LegacyUnreplayedRetired, "legacy .npkg v1/v2 retired"),
         E::UnsupportedFutureVersion => (K::StructuralInvalid, "bad .npkg version"),
@@ -159,16 +174,16 @@ fn map_custody_binding_err(err: NpkgV3CustodyBindingError) -> NpkgV3Error {
         E::InsufficientStatements => (K::UnboundStatement, "statements incomplete"),
         E::InsufficientCodeBindings => (K::BindingRequired, "bindings incomplete"),
     };
-    NpkgV3Error::new(k, m)
+    v3err!(k, m)
 }
 pub fn enforce_release_lms_key_custody(
     pubkey: &LmsPublicKey,
     profile: ReleaseKeyCustodyProfile,
-) -> Result<(), NpkgV3Error> {
+) -> V3Res<()> {
     req_v3!(
         !(matches!(profile, ReleaseKeyCustodyProfile::ProductionRelease)
             && is_dev_ci_lms_pubkey(pubkey)),
-        NpkgV3ErrorKind::DevKeyForbidden,
+        K::DevKeyForbidden,
         "CI dev LMS key forbidden"
     );
     Ok(())
@@ -176,29 +191,29 @@ pub fn enforce_release_lms_key_custody(
 pub fn enforce_release_hss_key_custody(
     pubkey: &HssPublicKey,
     profile: ReleaseKeyCustodyProfile,
-) -> Result<(), NpkgV3Error> {
+) -> V3Res<()> {
     enforce_release_lms_key_custody(pubkey.top_pk(), profile)
 }
-pub fn enforce_single_executable_container_magic(bytes: &[u8]) -> Result<(), NpkgV3Error> {
+pub fn enforce_single_executable_container_magic(bytes: &[u8]) -> V3Res<()> {
     validate_single_executable_container_magic(bytes)
         .map_err(|_| serr("E_SECONDARY_CONTAINER_FORBIDDEN: only .npkg v3"))
 }
-pub fn reject_legacy_v1_v2_container(b: &[u8]) -> Result<(), NpkgV3Error> {
+pub fn reject_legacy_v1_v2_container(b: &[u8]) -> V3Res<()> {
     if b.len() >= 12 {
         let (m, v) = (&b[0..8], read_u32_le(b, 8).unwrap_or(0));
         req_v3!(
             !((m == NPKG_MAGIC && v == NPKG_VERSION)
                 || (m == NPKG_MAGIC_V2 && v == NPKG_VERSION_V2)),
-            NpkgV3ErrorKind::LegacyUnreplayedRetired,
+            K::LegacyUnreplayedRetired,
             format!("legacy .npkg v{v} retired")
         );
     }
     Ok(())
 }
-pub fn enforce_default_spec_verified_mode(mode: ReleaseAdmissionMode) -> Result<(), NpkgV3Error> {
+pub fn enforce_default_spec_verified_mode(mode: ReleaseAdmissionMode) -> V3Res<()> {
     req_v3!(
         matches!(mode, ReleaseAdmissionMode::AllowUnreplayedAuthOnly),
-        NpkgV3ErrorKind::UnreplayedForbiddenByDefault,
+        K::UnreplayedForbiddenByDefault,
         "unreplayed auth forbidden"
     );
     Ok(())
@@ -210,67 +225,26 @@ pub fn compute_v3_ext_header_blake3(ext_hdr_64: &[u8; 64]) -> [u8; 32] {
         ext_hdr_64,
     ])
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NpkgLmsSigningInputsV3 {
-    pub spec_id: [u8; 32],
-    pub contract_id: [u8; 32],
-    pub abi_id: [u8; 32],
-    pub artifact_blake3: [u8; 32],
-    pub exec_text_blake3: [u8; 32],
-    pub metadata_blake3: [u8; 32],
-    pub symtab_blake3: [u8; 32],
-    pub witness_blake3: [u8; 32],
-    pub approval_blake3: [u8; 32],
-    pub proof_table_blake3: [u8; 32],
-    pub layout: NpkgFatLayoutMode,
-    pub elf_kind: NpkgElfKind,
-    pub version: u32,
-    pub verification_depth: u32,
-}
+def_lms_inputs!(NpkgLmsSigningInputsV3 {
+    approval_blake3: [u8; 32],
+    proof_table_blake3: [u8; 32],
+    layout: Lay,
+    elf_kind: Ek,
+    version: u32,
+    verification_depth: u32,
+});
 pub fn canonical_npkg_lms_signing_message_v3(i: &NpkgLmsSigningInputsV3) -> Vec<u8> {
-    let NpkgLmsSigningInputsV3 {
-        spec_id,
-        contract_id,
-        abi_id,
-        artifact_blake3,
-        exec_text_blake3,
-        metadata_blake3,
-        symtab_blake3,
-        witness_blake3,
-        approval_blake3,
-        proof_table_blake3,
-        layout,
-        elf_kind,
-        version,
-        verification_depth,
-    } = i;
-    let (v, d) = (version.to_le_bytes(), verification_depth.to_le_bytes());
-    build_npkg_lms_msg(
+    npkg_lms_msg!(
+        i,
+        NpkgLmsSigningInputsV3,
         NPKG_LMS_SIGNING_DOMAIN_V3,
+        [approval_blake3, proof_table_blake3],
+        [layout, elf_kind, version, verification_depth],
         &[
-            spec_id,
-            contract_id,
-            abi_id,
-            artifact_blake3,
-            exec_text_blake3,
-            metadata_blake3,
-            symtab_blake3,
-            witness_blake3,
-            approval_blake3,
-            proof_table_blake3,
-        ],
-        &[
-            layout.wire_byte(),
-            elf_kind.wire_byte(),
-            v[0],
-            v[1],
-            v[2],
-            v[3],
-            d[0],
-            d[1],
-            d[2],
-            d[3],
-        ],
+            &[layout.wire_byte(), elf_kind.wire_byte()],
+            &version.to_le_bytes(),
+            &verification_depth.to_le_bytes(),
+        ]
     )
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,6 +301,14 @@ impl_getters!(NpkgV3ProofEntry<'a> {
     ref target_root: str,
     copy nld1_slice: &'a [u8],
 });
+impl NpkgV3ProofEntry<'_> {
+    fn symbol_key(&self) -> (String, String) {
+        (
+            self.isa_profile.as_str().to_owned(),
+            self.symbol_name.clone(),
+        )
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpkgV3StructuralView<'a> {
     layout: NpkgFatLayoutMode,
@@ -388,45 +370,34 @@ impl<'a> NpkgV3StructuralView<'a> {
         i.approval_blake3 = blake3_bytes(b"");
         canonical_npkg_lms_signing_message_v3(&i)
     }
-    pub fn native_exec_image(&self) -> Result<Cow<'a, [u8]>, NpkgV3Error> {
+    pub fn native_exec_image(&self) -> V3Res<Cow<'a, [u8]>> {
         self.exec_image_for_arch(
-            NpkgExecArch::native().ok_or_else(|| {
-                NpkgV3Error::new(NpkgV3ErrorKind::ExecArchAbsent, "no native arch")
-            })?,
+            NpkgExecArch::native().ok_or_else(|| v3err!(K::ExecArchAbsent, "no native arch"))?,
         )
     }
     pub fn lms_signing_inputs_v3(&self) -> NpkgLmsSigningInputsV3 {
-        let h = &self.h;
-        NpkgLmsSigningInputsV3 {
-            spec_id: h.spec_id,
-            contract_id: h.contract_id,
-            abi_id: h.abi_id,
-            artifact_blake3: h.artifact_blake3,
-            exec_text_blake3: h.exec_text_blake3,
-            metadata_blake3: h.metadata_blake3,
-            symtab_blake3: h.symtab_blake3,
-            witness_blake3: h.witness_blake3,
-            approval_blake3: h.approval_blake3,
+        lms_inputs_from_hdr!(NpkgLmsSigningInputsV3, self.h, {
+            approval_blake3: self.h.approval_blake3,
             proof_table_blake3: self.proof_table_blake3,
             layout: self.layout,
             elf_kind: self.elf_kind,
-            version: h.version,
+            version: self.h.version,
             verification_depth: self.verification_depth,
-        }
+        })
     }
-    pub fn exec_image_for_arch(&self, arch: NpkgExecArch) -> Result<Cow<'a, [u8]>, NpkgV3Error> {
+    pub fn exec_image_for_arch(&self, arch: NpkgExecArch) -> V3Res<Cow<'a, [u8]>> {
         let flags: Vec<bool> = self
             .symbols
             .iter()
             .map(|s| {
                 Ok(NpkgExecArch::of_profile(
-                    NpkgCoreIsaProfile::parse_relaxed(s.isa()).ok_or_else(|| serr("bad ISA"))?,
+                    Isa::parse_relaxed(s.isa()).ok_or_else(|| serr("bad ISA"))?,
                 ) == Some(arch))
             })
-            .collect::<Result<_, NpkgV3Error>>()?;
+            .collect::<V3Res<_>>()?;
         req_v3!(
             flags.iter().any(|&m| m),
-            NpkgV3ErrorKind::ExecArchAbsent,
+            K::ExecArchAbsent,
             format!("no `{}` sym", arch.as_str())
         );
         if flags.iter().all(|&m| m) {
@@ -448,6 +419,11 @@ pub enum NpkgExecArch {
     Aarch64,
     Riscv64,
 }
+impl_str_enum!(NpkgExecArch, as_str {
+    X86_64 => "x86_64",
+    Aarch64 => "aarch64",
+    Riscv64 => "riscv64",
+});
 impl NpkgExecArch {
     pub const fn native() -> Option<Self> {
         if cfg!(target_arch = "x86_64") {
@@ -460,38 +436,26 @@ impl NpkgExecArch {
             None
         }
     }
-    pub const fn of_profile(p: NpkgCoreIsaProfile) -> Option<Self> {
+    pub const fn of_profile(p: Isa) -> Option<Self> {
         match p {
-            NpkgCoreIsaProfile::X86_64Avx512Vl
-            | NpkgCoreIsaProfile::X86_64Avx2
-            | NpkgCoreIsaProfile::X86_64Baseline => Some(Self::X86_64),
-            NpkgCoreIsaProfile::Aarch64Neon => Some(Self::Aarch64),
-            NpkgCoreIsaProfile::Riscv64 => Some(Self::Riscv64),
-            NpkgCoreIsaProfile::Wasm32 => None,
+            Isa::X86_64Avx512Vl | Isa::X86_64Avx2 | Isa::X86_64Baseline => Some(Self::X86_64),
+            Isa::Aarch64Neon => Some(Self::Aarch64),
+            Isa::Riscv64 => Some(Self::Riscv64),
+            Isa::Wasm32 => None,
+        }
+    }
+    const fn meta(self) -> (TargetIsa, u16, u8) {
+        match self {
+            Self::X86_64 => (TargetIsa::X86_64, EM_X86_64, 0xCC),
+            Self::Aarch64 => (TargetIsa::Aarch64, EM_AARCH64, 0x00),
+            Self::Riscv64 => (TargetIsa::Riscv64, EM_RISCV, 0x00),
         }
     }
     pub const fn trap_fill_byte(self) -> u8 {
-        match self {
-            Self::X86_64 => 0xCC,
-            Self::Aarch64 | Self::Riscv64 => 0x00,
-        }
-    }
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::X86_64 => "x86_64",
-            Self::Aarch64 => "aarch64",
-            Self::Riscv64 => "riscv64",
-        }
-    }
-    const fn elf_machine(self) -> u16 {
-        match self {
-            Self::X86_64 => EM_X86_64,
-            Self::Aarch64 => EM_AARCH64,
-            Self::Riscv64 => EM_RISCV,
-        }
+        self.meta().2
     }
 }
-fn sym_rx_range(sym: &NpkgFlatSymbolEntry, max_len: usize) -> Result<Range<usize>, NpkgV3Error> {
+fn sym_rx_range(sym: &NpkgFlatSymbolEntry, max_len: usize) -> V3Res<Range<usize>> {
     let (s, l) = (
         usize::try_from(sym.exec_offset()).map_err(|_| serr("sym off ovf"))?,
         usize::try_from(sym.size_bytes()).map_err(|_| serr("sym len ovf"))?,
@@ -502,9 +466,9 @@ fn sym_rx_range(sym: &NpkgFlatSymbolEntry, max_len: usize) -> Result<Range<usize
 #[derive(Clone)]
 pub struct NpkgV3ReplayPolicy<'a> {
     pub base_checkpoint: &'a BaseEnvCheckpoint,
-    pub expected_symbol_spec_ids: Option<&'a BTreeMap<(String, String), [u8; 32]>>,
-    pub expected_statements: Option<&'a BTreeMap<(String, String), OptionBNoStdExprAst>>,
-    pub symbol_bindings: Option<&'a BTreeMap<(String, String), DeltaCodeBinding>>,
+    pub expected_symbol_spec_ids: Option<&'a SymMap<[u8; 32]>>,
+    pub expected_statements: Option<&'a SymMap<OptionBNoStdExprAst>>,
+    pub symbol_bindings: Option<&'a SymMap<DeltaCodeBinding>>,
     pub limits: KernelCheckLimits,
 }
 #[doc = "```compile_fail,E0063\nuse noble_verify_core::{npkg_v3_core::NpkgV3AdmissionPolicy, BaseEnvCheckpoint, KernelCheckLimits, OptionBNoStdExprAst}; fn f(c: &BaseEnvCheckpoint, s: &std::collections::BTreeMap<(String, String), OptionBNoStdExprAst>) { let _ = NpkgV3AdmissionPolicy { base_checkpoint: c, expected_symbol_spec_ids: None, expected_statements: s, limits: KernelCheckLimits::default_nostd() }; }\n```"]
@@ -589,16 +553,19 @@ impl<'a> NpkgV3SpecVerifiedView<'a> {
         self.replayed_symbols.len()
     }
 }
-fn hdr_u32(b: &[u8], off: usize) -> Result<u32, NpkgV3Error> {
-    read_u32_le(b, off).ok_or_else(|| serr("trunc v3"))
+macro_rules! h32 {
+    ($b:expr, $o:expr) => {
+        read_u32_le($b, $o).ok_or_else(|| serr("trunc v3"))
+    };
 }
-fn hdr_u64(b: &[u8], off: usize) -> Result<u64, NpkgV3Error> {
-    read_u64_le(b, off).ok_or_else(|| serr("trunc v3"))
+macro_rules! h64 {
+    ($b:expr, $o:expr) => {
+        read_u64_le($b, $o).ok_or_else(|| serr("trunc v3"))
+    };
 }
 fn map_v3_core_err(err: NpkgV3CoreError, ctx: &'static str) -> NpkgV3Error {
     use NpkgV3CoreError as E;
-    use NpkgV3ErrorKind as K;
-    NpkgV3Error::new(
+    v3err!(
         match err {
             E::UnverifiedDepthForbidden => K::UnverifiedForbidden,
             E::MissingProofTableFlag
@@ -608,60 +575,55 @@ fn map_v3_core_err(err: NpkgV3CoreError, ctx: &'static str) -> NpkgV3Error {
             E::ProofPaddingTamper => K::ProofTampered,
             _ => K::StructuralInvalid,
         },
-        format!("{ctx} ({err:?})"),
+        format!("{ctx} ({err:?})")
     )
 }
-pub fn verify_npkg_v3_structural_bytes<'a>(
-    b: &'a [u8],
-) -> Result<NpkgV3StructuralView<'a>, NpkgV3Error> {
-    use NpkgV3ErrorKind as K;
+pub fn verify_npkg_v3_structural_bytes<'a>(b: &'a [u8]) -> V3Res<SView<'a>> {
     reject_legacy_v1_v2_container(b)?;
-    let file_len_u64 = u64::try_from(b.len()).map_err(|_| serr("len ovf"))?;
-    req_v3!(
-        b.len() >= NPKG_V3_HEADER_SIZE_USIZE && file_len_u64 <= NPKG_MAX_FILE_BYTES,
-        K::StructuralInvalid,
+    let flen = u64::try_from(b.len()).map_err(|_| serr("len ovf"))?;
+    req_s!(
+        b.len() >= NPKG_V3_HEADER_SIZE_USIZE && flen <= NPKG_MAX_FILE_BYTES,
         "bad v3 len"
     );
     let h = parse_npkg_base_header(b, || serr("trunc v3 hdr"))?;
-    req_v3!(
+    req_s!(
         h.magic == NPKG_MAGIC_V3
             && h.version == NPKG_VERSION_V3
             && (h.flags & !NPKG_V3_KNOWN_FLAGS_MASK) == 0,
-        K::StructuralInvalid,
-        "bad v3 magic/ver/flags"
+        "bad v3 hdr"
     );
-    let (ext_hdr_64, pt_off, pt_len, pt_count, pt_esz, verification_depth, v3_res, pt_blake3) = (
+    let (ext64, pt_off, pt_len, pt_cnt, pt_esz, vdepth, res, pt_b3) = (
         read_arr_with::<64, _>(b, NPKG_HEADER_SIZE, || serr("trunc v3"))?,
-        hdr_u64(b, 512)?,
-        hdr_u64(b, 520)?,
-        hdr_u32(b, 528)?,
-        hdr_u32(b, 532)?,
-        hdr_u32(b, 536)?,
-        hdr_u32(b, 540)?,
+        h64!(b, 512)?,
+        h64!(b, 520)?,
+        h32!(b, 528)?,
+        h32!(b, 532)?,
+        h32!(b, 536)?,
+        h32!(b, 540)?,
         read_arr_with::<32, _>(b, 544, || serr("trunc v3"))?,
     );
-    req_v3!(
-        h.reserved_zero == 0 && v3_res == 0 && h.total_file_len == file_len_u64,
-        K::StructuralInvalid,
+    req_s!(
+        h.reserved_zero == 0 && res == 0 && h.total_file_len == flen,
         "bad reserved/len"
     );
     req_v3!(
-        ct_root_eq(&compute_v3_ext_header_blake3(&ext_hdr_64), &h.slot_448)
+        ct_root_eq(&compute_v3_ext_header_blake3(&ext64), &h.slot_448)
             && ct_root_eq(
                 &blake3_bytes(&b[0..NPKG_HEADER_HASH_COVERED]),
                 &h.header_blake3
             ),
         K::ProofTampered,
-        "hdr/ext hash mismatch"
+        "hdr/ext hash"
     );
-    let elf_kind = decode_elf_kind_from_flags(h.flags, || serr("need ELF_EXEC xor ELF_DYN"))?;
+    let ek = decode_elf_kind_from_flags(h.flags, || serr("need ELF_EXEC xor ELF_DYN"))?;
     h.check_section_flags_and_sizes(true)
         .map_err(|_| serr("bad section hdr"))?;
+    let me = |e| map_v3_core_err(e, "v3");
     validate_npkg_v3_section_layout(
         h.version,
         h.flags,
-        verification_depth,
-        file_len_u64,
+        vdepth,
+        flen,
         h.symtab_count,
         h.payload_off,
         h.payload_len,
@@ -669,154 +631,145 @@ pub fn verify_npkg_v3_structural_bytes<'a>(
         h.exec_text_len,
         pt_off,
         pt_len,
-        pt_count,
+        pt_cnt,
         pt_esz,
     )
-    .map_err(|e| map_v3_core_err(e, "layout"))?;
+    .map_err(me)?;
     let s = verify_common_npkg_sections(
         b,
         &h,
         NPKG_V3_HEADER_SIZE_USIZE,
-        Some((pt_off, pt_len, pt_blake3, "proof_table")),
-        serr,
-        |p, n| serr(format!("{p}/{n} overlap")),
-        |byte, off| NpkgV3Error::new(K::ProofTampered, format!("pad 0x{byte:02x}@{off}")),
-        |_| NpkgV3Error::new(K::ProofTampered, "v3 section hash"),
-        || NpkgV3Error::new(K::ProofTampered, "v3 artifact hash"),
+        Some((pt_off, pt_len, pt_b3, "proof_table")),
+        |c, m| {
+            v3err!(
+                if c < 2 {
+                    K::StructuralInvalid
+                } else {
+                    K::ProofTampered
+                },
+                m
+            )
+        },
     )?;
-    let layout = NpkgFatLayoutMode::from_is_fat_flag(h.flags);
-    let (symbols, profs) =
+    let layout = Lay::from_is_fat_flag(h.flags);
+    let (syms, profs) =
         decode_npkg_symtab(s.symtab, &h, NPKG_V3_HEADER_SIZE, layout, true, |_, m| {
             serr(m)
         })?;
-    let (sbounds, isas): (Vec<_>, Vec<_>) = symbols
+    let (sb, isas): (Vec<_>, Vec<_>) = syms
         .iter()
         .zip(&profs)
         .map(|(sym, &p)| (sym.stack_bound_bytes(), p.wire_id()))
         .unzip();
-    verify_v3_exec_text_coverage_and_padding(s.exec_text, &symbols, &profs)?;
+    verify_v3_exec_text_coverage_and_padding(s.exec_text, &syms, &profs)?;
     let fat_slices = match layout {
-        NpkgFatLayoutMode::SingleIsa => {
+        Lay::SingleIsa => {
             req_v3!(
-                verify_or_borrow_isa_code(s.payload, elf_kind, profs[0])?.as_ref() == s.exec_text,
+                verify_or_borrow_isa_code(s.payload, ek, profs[0])?.as_ref() == s.exec_text,
                 K::ArtifactBindingMismatch,
                 "payload != exec_text"
             );
             Vec::new()
         }
-        NpkgFatLayoutMode::FatMultiIsa => {
-            decode_v3_nfat_directory(s.payload, elf_kind, s.exec_text, &symbols, &profs)?
-        }
+        Lay::FatMultiIsa => decode_v3_nfat_directory(s.payload, ek, s.exec_text, &syms, &profs)?,
     };
-    let (n, pt_hdr) = (
-        symbols.len(),
-        parse_npkg_v3_proof_table_header(s.extra, h.symtab_count)
-            .map_err(|e| map_v3_core_err(e, "pt hdr"))?,
+    let (n, ph) = (
+        syms.len(),
+        parse_npkg_v3_proof_table_header(s.extra, h.symtab_count).map_err(me)?,
     );
-    let (mut geoms, mut raw_entries, mut proof_entries) = (
+    let (mut geoms, mut raw, mut pes) = (
         Vec::with_capacity(n),
         Vec::with_capacity(n),
         Vec::with_capacity(n),
+    );
+    let (ph_b, pe_b) = (
+        NPKG_PROOF_TABLE_HEADER_BYTES as usize,
+        NPKG_PROOF_ENTRY_BYTES as usize,
     );
     for idx in 0..n {
-        let e = &s.extra
-            [(NPKG_PROOF_TABLE_HEADER_BYTES as usize) + idx * (NPKG_PROOF_ENTRY_BYTES as usize)..]
-            [..NPKG_PROOF_ENTRY_BYTES as usize];
-        req_v3!(
-            hdr_u32(e, 188)? == 0,
-            K::StructuralInvalid,
-            "pt reserved != 0"
-        );
+        let e = &s.extra[ph_b + idx * pe_b..][..pe_b];
+        req_s!(h32!(e, 188)? == 0, "pt reserved != 0");
         geoms.push(NpkgV3ProofEntryGeom {
-            nld1_off: hdr_u64(e, 160)?,
-            nld1_len: hdr_u64(e, 168)?,
-            stack_bound_bytes: hdr_u32(e, 176)?,
-            isa_wire_id: hdr_u32(e, 180)?,
-            verification_depth: hdr_u32(e, 184)?,
+            nld1_off: h64!(e, 160)?,
+            nld1_len: h64!(e, 168)?,
+            stack_bound_bytes: h32!(e, 176)?,
+            isa_wire_id: h32!(e, 180)?,
+            verification_depth: h32!(e, 184)?,
         });
-        let r32 = |o| read_arr_with::<32, _>(e, o, || serr("trunc pt"));
-        raw_entries.push((
-            r32(0)?,
-            r32(32)?,
-            r32(64)?,
-            r32(96)?,
-            r32(128)?,
+        let mut hs = [[0u8; 32]; 5];
+        for (j, slot) in hs.iter_mut().enumerate() {
+            *slot = read_arr_with(e, j * 32, || serr("trunc pt"))?;
+        }
+        raw.push((
+            hs,
             decode_nul_padded_with(&e[192..256], "target_root", serr)?,
         ));
     }
-    validate_npkg_v3_proof_bijection(pt_len, pt_hdr.dir_end, &geoms, &sbounds, &isas)
-        .map_err(|e| map_v3_core_err(e, "bijection"))?;
-    validate_npkg_v3_proof_table_zero_gaps(s.extra, pt_hdr.dir_end, &geoms)
-        .map_err(|e| map_v3_core_err(e, "zero gaps"))?;
-    for (idx, ((geom, (es, ec, ea, eart, enld, target_root)), (sym, &profile))) in geoms
+    validate_npkg_v3_proof_bijection(pt_len, ph.dir_end, &geoms, &sb, &isas).map_err(me)?;
+    validate_npkg_v3_proof_table_zero_gaps(s.extra, ph.dir_end, &geoms).map_err(me)?;
+    for (idx, ((g, ([es, ec, ea, eart, enld], tr)), (sym, &prof))) in geoms
         .into_iter()
-        .zip(raw_entries)
-        .zip(symbols.iter().zip(&profs))
+        .zip(raw)
+        .zip(syms.iter().zip(&profs))
         .enumerate()
     {
-        let rx_bytes = &s.exec_text[sym_rx_range(sym, s.exec_text.len())?];
+        let rx = &s.exec_text[sym_rx_range(sym, s.exec_text.len())?];
         req_v3!(
             ct_root_eq(&ec, &h.contract_id)
                 && ct_root_eq(&ea, &h.abi_id)
-                && ct_root_eq(&blake3_bytes(rx_bytes), &eart),
+                && ct_root_eq(&blake3_bytes(rx), &eart),
             K::ArtifactBindingMismatch,
-            "pt binding mismatch"
+            "pt binding"
         );
-        let nld1_slice = checked_slice_with(s.extra, geom.nld1_off, geom.nld1_len, "nld1", serr)?;
+        let ns = checked_slice_with(s.extra, g.nld1_off, g.nld1_len, "nld1", serr)?;
         req_v3!(
-            ct_root_eq(&blake3_bytes(nld1_slice), &enld),
+            ct_root_eq(&blake3_bytes(ns), &enld),
             K::ProofTampered,
-            "NLD1 hash mismatch"
+            "NLD1 hash"
         );
-        let _ = decode_binary_delta_export_with_limit(nld1_slice, MAX_DELTA_WIRE_BYTES)
-            .map_err(|e| NpkgV3Error::new(K::ProofTampered, format!("bad NLD1: {e}")))?;
-        proof_entries.push(NpkgV3ProofEntry {
+        let _ = decode_binary_delta_export_with_limit(ns, MAX_DELTA_WIRE_BYTES)
+            .map_err(|e| v3err!(K::ProofTampered, format!("bad NLD1: {e}")))?;
+        pes.push(NpkgV3ProofEntry {
             symbol_index: idx,
             symbol_name: sym.name().to_owned(),
-            isa_profile: profile,
+            isa_profile: prof,
             spec_id: es,
             contract_id: ec,
             abi_id: ea,
             artifact_blake3: eart,
             nld1_blake3: enld,
-            stack_bound_bytes: geom.stack_bound_bytes,
-            verification_depth: geom.verification_depth,
-            target_root,
-            nld1_slice,
-            rx_bytes,
+            stack_bound_bytes: g.stack_bound_bytes,
+            verification_depth: g.verification_depth,
+            target_root: tr,
+            nld1_slice: ns,
+            rx_bytes: rx,
         });
     }
     Ok(NpkgV3StructuralView {
         layout,
-        elf_kind,
-        verification_depth,
+        elf_kind: ek,
+        verification_depth: vdepth,
         proof_table_off: pt_off,
         proof_table_len: pt_len,
-        proof_table_blake3: pt_blake3,
+        proof_table_blake3: pt_b3,
         h,
         s,
-        symbols,
+        symbols: syms,
         fat_slices,
-        proof_entries,
+        proof_entries: pes,
     })
 }
-fn verify_v3_gap_padding_for_isa(
-    gap: &[u8],
-    gap_offset: usize,
-    isa: NpkgCoreIsaProfile,
-) -> Result<(), NpkgV3Error> {
+fn verify_v3_gap_padding_for_isa(gap: &[u8], gap_offset: usize, isa: Isa) -> V3Res<()> {
     if gap.is_empty() || gap.iter().all(|&b| b == 0) {
         return Ok(());
     }
     let ok = match isa {
-        NpkgCoreIsaProfile::X86_64Baseline
-        | NpkgCoreIsaProfile::X86_64Avx2
-        | NpkgCoreIsaProfile::X86_64Avx512Vl => {
+        Isa::X86_64Baseline | Isa::X86_64Avx2 | Isa::X86_64Avx512Vl => {
             gap.iter().all(|&b| matches!(b, 0x00 | 0x90 | 0xcc))
         }
-        NpkgCoreIsaProfile::Wasm32 => false,
-        NpkgCoreIsaProfile::Aarch64Neon | NpkgCoreIsaProfile::Riscv64 => {
-            let nop = if matches!(isa, NpkgCoreIsaProfile::Aarch64Neon) {
+        Isa::Wasm32 => false,
+        Isa::Aarch64Neon | Isa::Riscv64 => {
+            let nop = if matches!(isa, Isa::Aarch64Neon) {
                 [0x1f, 0x20, 0x03, 0xd5]
             } else {
                 [0x13, 0x00, 0x00, 0x00]
@@ -826,40 +779,35 @@ fn verify_v3_gap_padding_for_isa(
                 && gap.chunks_exact(4).all(|c| c == [0, 0, 0, 0] || c == nop)
         }
     };
-    req_v3!(ok, NpkgV3ErrorKind::ProofTampered, "bad exec_text gap");
+    req_v3!(ok, K::ProofTampered, "bad exec_text gap");
     Ok(())
 }
 fn verify_v3_exec_text_coverage_and_padding(
-    exec_text: &[u8],
-    symbols: &[NpkgFlatSymbolEntry],
-    profs: &[NpkgCoreIsaProfile],
-) -> Result<(), NpkgV3Error> {
-    req_v3!(
-        !symbols.is_empty() && symbols.len() == profs.len(),
-        NpkgV3ErrorKind::StructuralInvalid,
+    et: &[u8],
+    syms: &[NpkgFlatSymbolEntry],
+    profs: &[Isa],
+) -> V3Res<()> {
+    req_s!(
+        !syms.is_empty() && syms.len() == profs.len(),
         "missing syms"
     );
-    let mut intervals: Vec<_> = symbols
+    let mut ivs: Vec<_> = syms
         .iter()
         .zip(profs)
         .map(|(s, &p)| {
-            let r = sym_rx_range(s, exec_text.len())?;
+            let r = sym_rx_range(s, et.len())?;
             Ok((r.start, r.end, p))
         })
-        .collect::<Result<_, NpkgV3Error>>()?;
-    intervals.sort_by_key(|&(s, e, _)| (s, e));
+        .collect::<V3Res<_>>()?;
+    ivs.sort_by_key(|&(s, e, _)| (s, e));
     let (mut cur, mut prev) = (0usize, None);
-    for &(start, end, p) in &intervals {
-        req_v3!(
-            start >= cur,
-            NpkgV3ErrorKind::StructuralInvalid,
-            "overlapping syms"
-        );
+    for &(start, end, p) in &ivs {
+        req_s!(start >= cur, "overlapping syms");
         verify_v3_gap_padding_for_isa(
-            &exec_text[cur..start],
+            &et[cur..start],
             cur,
             match prev {
-                Some(pp) if pp != p => NpkgCoreIsaProfile::Wasm32,
+                Some(pp) if pp != p => Isa::Wasm32,
                 _ => p,
             },
         )?;
@@ -867,42 +815,37 @@ fn verify_v3_exec_text_coverage_and_padding(
         prev = Some(p);
     }
     if let Some(last) = prev {
-        verify_v3_gap_padding_for_isa(&exec_text[cur..], cur, last)?;
+        verify_v3_gap_padding_for_isa(&et[cur..], cur, last)?;
     }
     Ok(())
 }
-fn verify_v3_elf64_payload_for_isa(
-    elf_bytes: &[u8],
-    elf_kind: NpkgElfKind,
-    isa_profile: NpkgCoreIsaProfile,
-) -> Result<Vec<u8>, NpkgV3Error> {
-    let target_isa = match isa_profile {
-        NpkgCoreIsaProfile::X86_64Avx512Vl
-        | NpkgCoreIsaProfile::X86_64Avx2
-        | NpkgCoreIsaProfile::X86_64Baseline => TargetIsa::X86_64,
-        NpkgCoreIsaProfile::Aarch64Neon => TargetIsa::Aarch64,
-        NpkgCoreIsaProfile::Riscv64 => TargetIsa::Riscv64,
-        NpkgCoreIsaProfile::Wasm32 => return Err(serr("wasm32 != ELF64")),
-    };
-    let hdr = parse_elf64_header_for_isa(elf_bytes, target_isa)
-        .map_err(|e| serr(format!("ELF64: {e:?}")))?;
-    req_v3!(
+fn verify_v3_elf64_payload_for_isa(eb: &[u8], ek: Ek, isa: Isa) -> V3Res<Vec<u8>> {
+    fn es<E: core::fmt::Debug>(e: E) -> NpkgV3Error {
+        serr(format!("ELF64: {e:?}"))
+    }
+    let (ti, cs) = (
+        NpkgExecArch::of_profile(isa)
+            .ok_or_else(|| serr("wasm32 != ELF64"))?
+            .meta()
+            .0,
+        |o, l| checked_slice_with(eb, o, l, "elf", serr),
+    );
+    let hdr = parse_elf64_header_for_isa(eb, ti).map_err(es)?;
+    req_s!(
         hdr.e_type
-            == match elf_kind {
-                NpkgElfKind::Exec => ET_EXEC,
-                NpkgElfKind::Dyn => ET_DYN,
+            == if matches!(ek, Ek::Exec) {
+                ET_EXEC
+            } else {
+                ET_DYN
             }
             && hdr.e_phnum != 0,
-        NpkgV3ErrorKind::StructuralInvalid,
         "bad ELF64 hdr"
     );
-    validate_isa_entry_point(target_isa, hdr.e_entry)
-        .map_err(|e| serr(format!("e_entry: {e:?}")))?;
-    if matches!(elf_kind, NpkgElfKind::Exec) {
-        validate_static_pvh_phdr_and_shdr(elf_bytes, &hdr)
-            .map_err(|e| serr(format!("PVH: {e:?}")))?;
+    validate_isa_entry_point(ti, hdr.e_entry).map_err(es)?;
+    if matches!(ek, Ek::Exec) {
+        validate_static_pvh_phdr_and_shdr(eb, &hdr).map_err(es)?;
     }
-    let (phoff, mut pt_loads, mut pt_dynamic, mut entry_ok) = (
+    let (phoff, mut ls, mut dynp, mut eok) = (
         usize::try_from(hdr.e_phoff).map_err(|_| serr("e_phoff"))?,
         Vec::new(),
         None,
@@ -913,53 +856,43 @@ fn verify_v3_elf64_payload_for_isa(
             .checked_mul(usize::from(ELF64_PHENTSIZE))
             .and_then(|o| phoff.checked_add(o))
             .ok_or_else(|| serr("phdr ovf"))?;
-        let (p_type, p_flags) = (hdr_u32(elf_bytes, base)?, hdr_u32(elf_bytes, base + 4)?);
-        req_v3!(
-            p_type != PT_INTERP
-                && p_type != PT_TLS
-                && !(p_type == PT_GNU_STACK && (p_flags & PF_X) != 0),
-            NpkgV3ErrorKind::StructuralInvalid,
+        let (pt, pf) = (h32!(eb, base)?, h32!(eb, base + 4)?);
+        req_s!(
+            pt != PT_INTERP && pt != PT_TLS && !(pt == PT_GNU_STACK && (pf & PF_X) != 0),
             "forbidden phdr"
         );
-        if p_type != PT_DYNAMIC && p_type != PT_LOAD {
+        if pt != PT_DYNAMIC && pt != PT_LOAD {
             continue;
         }
-        let (p_offset, p_vaddr, p_paddr, p_filesz, p_memsz) = (
-            hdr_u64(elf_bytes, base + 8)?,
-            hdr_u64(elf_bytes, base + 16)?,
-            hdr_u64(elf_bytes, base + 24)?,
-            hdr_u64(elf_bytes, base + 32)?,
-            hdr_u64(elf_bytes, base + 40)?,
-        );
-        if p_type == PT_DYNAMIC {
-            req_v3!(
-                !matches!(elf_kind, NpkgElfKind::Exec)
-                    && pt_dynamic.is_none()
+        let mut q = [0u64; 5];
+        for (j, slot) in q.iter_mut().enumerate() {
+            *slot = h64!(eb, base + 8 + j * 8)?;
+        }
+        let [p_offset, p_vaddr, p_paddr, p_filesz, p_memsz] = q;
+        if pt == PT_DYNAMIC {
+            req_s!(
+                !matches!(ek, Ek::Exec)
+                    && dynp.is_none()
                     && p_filesz == p_memsz
                     && p_filesz != 0
                     && (p_filesz % 16) == 0,
-                NpkgV3ErrorKind::StructuralInvalid,
                 "bad PT_DYNAMIC"
             );
-            pt_dynamic = Some((p_offset, p_vaddr, p_filesz));
+            dynp = Some((p_offset, p_vaddr, p_filesz));
         } else {
-            req_v3!(
-                (p_flags & (PF_W | PF_X)) != (PF_W | PF_X),
-                NpkgV3ErrorKind::StructuralInvalid,
-                "W^X violation"
-            );
+            req_s!((pf & (PF_W | PF_X)) != (PF_W | PF_X), "W^X violation");
             if hdr.e_entry != 0
-                && (p_flags & PF_X) != 0
+                && (pf & PF_X) != 0
                 && p_vaddr
                     .checked_add(p_filesz)
                     .ok_or_else(|| serr("PF_X ovf"))?
-                    .gt(&hdr.e_entry)
+                    > hdr.e_entry
                 && hdr.e_entry >= p_vaddr
             {
-                entry_ok = true;
+                eok = true;
             }
-            pt_loads.push(PtLoadEntry {
-                p_flags,
+            ls.push(PtLoadEntry {
+                p_flags: pf,
                 p_offset,
                 p_vaddr,
                 p_paddr,
@@ -968,119 +901,91 @@ fn verify_v3_elf64_payload_for_isa(
             });
         }
     }
-    req_v3!(
-        !pt_loads.is_empty(),
-        NpkgV3ErrorKind::StructuralInvalid,
-        "zero PT_LOAD"
-    );
-    pt_loads.sort_by_key(|s| s.p_vaddr);
-    validate_pt_load_geometry(
-        &pt_loads,
-        u64::try_from(elf_bytes.len()).map_err(|_| serr("ELF size"))?,
-    )
-    .map_err(|e| serr(format!("PT_LOAD: {e:?}")))?;
-    match elf_kind {
-        NpkgElfKind::Exec => {
-            validate_pvh_physical_placement(&pt_loads).map_err(|e| serr(format!("PVH: {e:?}")))?
-        }
-        NpkgElfKind::Dyn => validate_dynamic_carrier_header_and_pt_loads(&hdr, &pt_loads)
-            .map_err(|e| serr(format!("dyn: {e:?}")))?,
+    req_s!(!ls.is_empty(), "zero PT_LOAD");
+    ls.sort_by_key(|s| s.p_vaddr);
+    validate_pt_load_geometry(&ls, u64::try_from(eb.len()).map_err(|_| serr("ELF size"))?)
+        .map_err(es)?;
+    match ek {
+        Ek::Exec => validate_pvh_physical_placement(&ls).map_err(es)?,
+        Ek::Dyn => validate_dynamic_carrier_header_and_pt_loads(&hdr, &ls).map_err(es)?,
     }
-    req_v3!(
-        hdr.e_entry == 0 || entry_ok,
-        NpkgV3ErrorKind::StructuralInvalid,
-        "e_entry outside PF_X"
-    );
-    if let Some((doff, dv, dsz)) = pt_dynamic {
+    req_s!(hdr.e_entry == 0 || eok, "e_entry outside PF_X");
+    if let Some((doff, dv, dsz)) = dynp {
         let (ds, dve) = (
-            checked_slice_with(elf_bytes, doff, dsz, "pt_dyn", serr)?,
-            dv.checked_add(dsz).ok_or_else(|| serr("dyn vaddr ovf"))?,
+            cs(doff, dsz)?,
+            dv.checked_add(dsz).ok_or_else(|| serr("dyn ovf"))?,
         );
-        let seg = pt_loads
+        let seg = ls
             .iter()
-            .filter(|s| (s.p_flags & PF_X) == 0)
             .find(|s| {
-                s.p_vaddr
-                    .checked_add(s.p_filesz)
-                    .is_some_and(|ve| dv >= s.p_vaddr && dve <= ve)
+                (s.p_flags & PF_X) == 0
+                    && s.p_vaddr <= dv
+                    && s.p_vaddr
+                        .checked_add(s.p_filesz)
+                        .is_some_and(|ve| dve <= ve)
             })
             .ok_or_else(|| serr("PT_DYNAMIC unmapped"))?;
-        req_v3!(
-            checked_slice_with(
-                elf_bytes,
+        req_s!(
+            cs(
                 seg.p_offset
                     .checked_add(dv - seg.p_vaddr)
                     .ok_or_else(|| serr("dyn map ovf"))?,
-                dsz,
-                "pt_dyn_map",
-                serr
+                dsz
             )? == ds,
-            NpkgV3ErrorKind::StructuralInvalid,
             "PT_DYNAMIC split-view"
         );
         let (mut saw_null, mut off) = (false, 0usize);
         while off + 16 <= ds.len() {
-            let (dt, v) = (hdr_u64(ds, off)? as i64, hdr_u64(ds, off + 8)?);
+            let (dt, v) = (h64!(ds, off)? as i64, h64!(ds, off + 8)?);
             if dt == 0 {
                 saw_null = true;
                 break;
             }
-            req_v3!(
+            req_s!(
                 matches!(dt, 4 | 5 | 6 | 10 | 14 | 0x6fff_fef5) || (dt == 11 && v == 24),
-                NpkgV3ErrorKind::StructuralInvalid,
                 "bad dyn tag"
             );
             off += 16;
         }
-        req_v3!(
-            saw_null,
-            NpkgV3ErrorKind::StructuralInvalid,
-            "missing DT_NULL"
-        );
+        req_s!(saw_null, "missing DT_NULL");
     }
-    let exec_segs: Vec<&PtLoadEntry> = pt_loads
-        .iter()
-        .filter(|s| (s.p_flags & PF_X) != 0)
-        .collect();
-    req_v3!(
-        exec_segs.len() == 1
-            && exec_segs[0].p_filesz == exec_segs[0].p_memsz
-            && exec_segs[0].p_filesz != 0,
-        NpkgV3ErrorKind::StructuralInvalid,
+    let exec: Vec<&PtLoadEntry> = ls.iter().filter(|s| (s.p_flags & PF_X) != 0).collect();
+    req_s!(
+        exec.len() == 1 && exec[0].p_filesz == exec[0].p_memsz && exec[0].p_filesz != 0,
         "need 1 PF_X PT_LOAD"
     );
-    Ok(checked_slice_with(
-        elf_bytes,
-        exec_segs[0].p_offset,
-        exec_segs[0].p_filesz,
-        "elf_pf_x",
-        serr,
-    )?
-    .to_vec())
+    Ok(cs(exec[0].p_offset, exec[0].p_filesz)?.to_vec())
 }
 fn decode_v3_nfat_directory<'a>(
     payload: &'a [u8],
-    elf_kind: NpkgElfKind,
-    exec_text: &[u8],
-    symbols: &[NpkgFlatSymbolEntry],
-    profs: &[NpkgCoreIsaProfile],
-) -> Result<Vec<NpkgFatSliceRecord<'a>>, NpkgV3Error> {
+    ek: Ek,
+    et: &[u8],
+    syms: &[NpkgFlatSymbolEntry],
+    profs: &[Isa],
+) -> V3Res<Vec<NpkgFatSliceRecord<'a>>> {
     let hdr = parse_nfat_header(payload).map_err(|e| serr(format!("NFAT: {e:?}")))?;
-    let (records, mut covered) = (
+    let (recs, mut cov) = (
         decode_nfat_entries_with_hdr(
             payload,
             hdr.slice_count,
             hdr.dir_end,
             |e, c| serr(format!("NFAT {c}: {e:?}")),
-            |_| serr("bad ISA wire_id"),
-            serr,
-            |_| NpkgV3Error::new(NpkgV3ErrorKind::ProofTampered, "fat slice hash"),
+            |c, m| {
+                v3err!(
+                    if c == 2 {
+                        K::ProofTampered
+                    } else {
+                        K::StructuralInvalid
+                    },
+                    m
+                )
+            },
         )?,
         BTreeSet::new(),
     );
-    for rec in &records {
+    for rec in &recs {
         let isa = rec.isa_profile();
-        let Some((lo, hi)) = symbols.iter().zip(profs).filter(|(_, &p)| p == isa).fold(
+        let Some((lo, hi)) = syms.iter().zip(profs).filter(|(_, &p)| p == isa).fold(
             None::<(usize, usize)>,
             |acc, (sym, _)| {
                 let (lo, hi) = (
@@ -1090,38 +995,35 @@ fn decode_v3_nfat_directory<'a>(
                 Some(acc.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))))
             },
         ) else {
-            return fail(
-                NpkgV3ErrorKind::ArtifactBindingMismatch,
-                "orphan NFAT slice",
-            );
+            return fail(K::ArtifactBindingMismatch, "orphan NFAT");
         };
-        let bound = verify_or_borrow_isa_code(rec.payload_slice(), elf_kind, isa)?;
-        let end = lo.checked_add(bound.len()).ok_or_else(|| {
-            NpkgV3Error::new(NpkgV3ErrorKind::ArtifactBindingMismatch, "NFAT ovf")
-        })?;
-        let cross = symbols.iter().zip(profs).any(|(sym, &p)| {
+        let bound = verify_or_borrow_isa_code(rec.payload_slice(), ek, isa)?;
+        let end = lo
+            .checked_add(bound.len())
+            .ok_or_else(|| v3err!(K::ArtifactBindingMismatch, "NFAT ovf"))?;
+        let cross = syms.iter().zip(profs).any(|(sym, &p)| {
             let s = sym.exec_offset() as usize;
             p != isa && s < end && s.saturating_add(sym.size_bytes() as usize) > lo
         });
         req_v3!(
-            end >= hi && end <= exec_text.len() && bound.as_ref() == &exec_text[lo..end] && !cross,
-            NpkgV3ErrorKind::ArtifactBindingMismatch,
+            end >= hi && end <= et.len() && bound.as_ref() == &et[lo..end] && !cross,
+            K::ArtifactBindingMismatch,
             "NFAT != exec_text"
         );
-        covered.insert(isa);
+        cov.insert(isa);
     }
     req_v3!(
-        profs.iter().all(|p| covered.contains(p)),
-        NpkgV3ErrorKind::ArtifactBindingMismatch,
-        "missing NFAT slice"
+        profs.iter().all(|p| cov.contains(p)),
+        K::ArtifactBindingMismatch,
+        "missing NFAT"
     );
-    Ok(records)
+    Ok(recs)
 }
 fn verify_or_borrow_isa_code<'a>(
     bytes: &'a [u8],
     elf_kind: NpkgElfKind,
-    isa: NpkgCoreIsaProfile,
-) -> Result<Cow<'a, [u8]>, NpkgV3Error> {
+    isa: Isa,
+) -> V3Res<Cow<'a, [u8]>> {
     if bytes.starts_with(&ELF_MAGIC) {
         Ok(Cow::Owned(verify_v3_elf64_payload_for_isa(
             bytes, elf_kind, isa,
@@ -1130,89 +1032,83 @@ fn verify_or_borrow_isa_code<'a>(
         Ok(Cow::Borrowed(bytes))
     }
 }
-pub fn verify_npkg_v3_auth(
-    structure: &NpkgV3StructuralView<'_>,
-    auth: &NpkgV3Auth<'_>,
-) -> Result<NpkgAuthVerdict, NpkgV3Error> {
-    use NpkgV3ErrorKind as K;
-    match auth {
-        NpkgV3Auth::ProofReplayWithOptionalPins {
+fn verify_optional_pins(
+    s: &SView<'_>,
+    spec: Option<[u8; 32]>,
+    exec: Option<[u8; 32]>,
+    art: Option<[u8; 32]>,
+) -> V3Res<NpkgAuthVerdict> {
+    [
+        (s.spec_id(), spec, K::SpecIdMismatch),
+        (s.exec_text_blake3(), exec, K::ArtifactBindingMismatch),
+        (s.artifact_blake3(), art, K::ArtifactBindingMismatch),
+    ]
+    .into_iter()
+    .try_for_each(|(act, exp, k)| {
+        req_v3!(exp.is_none_or(|e| ct_root_eq(act, &e)), k, "pin mismatch");
+        Ok(())
+    })?;
+    Ok(if exec.is_some() && art.is_some() {
+        NpkgAuthVerdict::KeylessBlake3Pin
+    } else {
+        NpkgAuthVerdict::Unauthenticated
+    })
+}
+pub fn verify_npkg_v3_auth(st: &SView<'_>, auth: &NpkgV3Auth<'_>) -> V3Res<NpkgAuthVerdict> {
+    use NpkgV3Auth as A;
+    let lms = |pk, sig, cust, msg: &[u8]| -> V3Res<NpkgAuthVerdict> {
+        enforce_release_lms_key_custody(pk, cust)?;
+        verify_lms_signature(pk, sig, msg)
+            .map(NpkgAuthVerdict::LmsVerified)
+            .map_err(|e| v3err!(K::LmsSignatureInvalid, format!("LMS v3: {e}")))
+    };
+    match *auth {
+        A::ProofReplayWithOptionalPins {
             expected_spec_id,
             expected_exec_text_blake3,
             expected_artifact_blake3,
+        } => verify_optional_pins(
+            st,
+            expected_spec_id,
+            expected_exec_text_blake3,
+            expected_artifact_blake3,
+        ),
+        A::PinnedLmsSignatureV3 {
+            pubkey,
+            signature,
+            custody,
+        } => lms(
+            pubkey,
+            signature,
+            custody,
+            &st.canonical_lms_signing_message_v3(),
+        ),
+        A::PinnedEmbeddedLmsSignatureV3 {
+            pubkey,
+            signature,
+            custody,
         } => {
-            for (act, exp, k) in [
-                (structure.spec_id(), *expected_spec_id, K::SpecIdMismatch),
-                (
-                    structure.exec_text_blake3(),
-                    *expected_exec_text_blake3,
-                    K::ArtifactBindingMismatch,
-                ),
-                (
-                    structure.artifact_blake3(),
-                    *expected_artifact_blake3,
-                    K::ArtifactBindingMismatch,
-                ),
-            ] {
-                req_v3!(exp.is_none_or(|e| ct_root_eq(act, &e)), k, "pin mismatch");
-            }
-            Ok(
-                if expected_exec_text_blake3.is_some() && expected_artifact_blake3.is_some() {
-                    NpkgAuthVerdict::KeylessBlake3Pin
-                } else {
-                    NpkgAuthVerdict::Unauthenticated
-                },
+            req_v3!(
+                !st.approval_slice().is_empty(),
+                K::LmsSignatureInvalid,
+                "need approval"
+            );
+            lms(
+                pubkey,
+                signature,
+                custody,
+                &st.canonical_embedded_lms_signing_message_v3(),
             )
         }
-        NpkgV3Auth::PinnedLmsSignatureV3 {
-            pubkey,
-            signature,
-            custody,
-        }
-        | NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
+        A::PinnedHssSignatureV3 {
             pubkey,
             signature,
             custody,
         } => {
-            enforce_release_lms_key_custody(pubkey, *custody)?;
-            let emb = matches!(
-                auth,
-                NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
-                    pubkey: _,
-                    signature: _,
-                    custody: _
-                }
-            );
-            req_v3!(
-                !emb || !structure.approval_slice().is_empty(),
-                K::LmsSignatureInvalid,
-                "embedded LMS needs approval"
-            );
-            let msg = if emb {
-                structure.canonical_embedded_lms_signing_message_v3()
-            } else {
-                structure.canonical_lms_signing_message_v3()
-            };
-            Ok(NpkgAuthVerdict::LmsVerified(
-                verify_lms_signature(pubkey, signature, &msg).map_err(|e| {
-                    NpkgV3Error::new(K::LmsSignatureInvalid, format!("LMS v3: {e}"))
-                })?,
-            ))
-        }
-        NpkgV3Auth::PinnedHssSignatureV3 {
-            pubkey,
-            signature,
-            custody,
-        } => {
-            enforce_release_hss_key_custody(pubkey, *custody)?;
-            Ok(NpkgAuthVerdict::HssVerified(
-                verify_hss_signature(
-                    pubkey,
-                    &structure.canonical_lms_signing_message_v3(),
-                    signature,
-                )
-                .map_err(|e| NpkgV3Error::new(K::LmsSignatureInvalid, format!("HSS v3: {e}")))?,
-            ))
+            enforce_release_hss_key_custody(pubkey, custody)?;
+            verify_hss_signature(pubkey, &st.canonical_lms_signing_message_v3(), signature)
+                .map(NpkgAuthVerdict::HssVerified)
+                .map_err(|e| v3err!(K::LmsSignatureInvalid, format!("HSS v3: {e}")))
         }
     }
 }
@@ -1220,123 +1116,126 @@ pub fn verify_npkg_v3_and_replay_nld1<'a>(
     npkg_bytes: &'a [u8],
     auth: &NpkgV3Auth<'_>,
     rp: &NpkgV3ReplayPolicy<'_>,
-) -> Result<NpkgV3SpecVerifiedView<'a>, NpkgV3Error> {
-    use NpkgV3ErrorKind as K;
+) -> V3Res<View<'a>> {
+    let NpkgV3ReplayPolicy {
+        base_checkpoint: cp,
+        expected_symbol_spec_ids: specs,
+        expected_statements: stmts,
+        symbol_bindings: binds,
+        limits,
+    } = *rp;
     let (structure, kernel) = (
         verify_npkg_v3_structural_bytes(npkg_bytes)?,
         NoStdLeanKernel::new(),
     );
-    let (auth_verdict, mut replayed_symbols) = (
+    let (auth_verdict, mut reps) = (
         verify_npkg_v3_auth(&structure, auth)?,
         Vec::with_capacity(structure.proof_entries().len()),
     );
     for entry in structure.proof_entries() {
-        let key = (
-            entry.isa_profile().as_str().to_owned(),
-            entry.symbol_name().to_owned(),
-        );
-        if let Some(specs) = rp.expected_symbol_spec_ids {
+        let NpkgV3ProofEntry {
+            symbol_index: _,
+            ref symbol_name,
+            isa_profile,
+            spec_id,
+            contract_id: _,
+            abi_id: _,
+            artifact_blake3,
+            nld1_blake3,
+            stack_bound_bytes: _,
+            verification_depth: _,
+            ref target_root,
+            nld1_slice,
+            rx_bytes,
+        } = *entry;
+        let key = entry.symbol_key();
+        if let Some(sp) = specs {
             req_v3!(
-                specs
-                    .get(&key)
-                    .is_some_and(|exp| ct_root_eq(entry.spec_id(), exp)),
+                sp.get(&key).is_some_and(|e| ct_root_eq(&spec_id, e)),
                 K::SpecIdMismatch,
-                "symbol spec_id mismatch"
+                "spec_id mismatch"
             );
         }
         req_v3!(
-            !rp.base_checkpoint
-                .base_decl_names()
-                .contains(entry.target_root()),
+            !cp.base_decl_names().contains(target_root.as_str()),
             K::MissingEmbeddedNld1,
             "target_root in base"
         );
-        let (expected_stmt, binding) = (
-            rp.expected_statements.and_then(|m| m.get(&key).cloned()),
-            rp.symbol_bindings.and_then(|m| m.get(&key)),
+        let (estmt, bind) = (
+            stmts.and_then(|m| m.get(&key).cloned()),
+            binds.and_then(|m| m.get(&key)),
         );
         req_v3!(
-            rp.expected_statements.is_none() || expected_stmt.is_some(),
+            stmts.is_none() || estmt.is_some(),
             K::UnboundStatement,
-            "missing expected_statement"
+            "missing stmt"
         );
         req_v3!(
-            rp.symbol_bindings.is_none() || binding.is_some(),
+            binds.is_none() || bind.is_some(),
             K::BindingRequired,
-            "missing symbol_binding"
+            "missing binding"
         );
         req_v3!(
-            binding.is_none() || expected_stmt.is_some(),
+            bind.is_none() || estmt.is_some(),
             K::UnboundStatement,
-            "binding needs statement"
+            "binding needs stmt"
         );
         let policy = DeltaVerifyPolicy {
-            target_root: Some(entry.target_root().to_owned()),
-            expected_statement: expected_stmt,
+            target_root: Some(target_root.clone()),
+            expected_statement: estmt,
             max_wire_bytes: MAX_DELTA_WIRE_BYTES,
-            limits: rp.limits,
+            limits,
         };
-        let report = match binding {
-            Some(b) => kernel.verify_binary_delta_export_with_code_binding(
-                rp.base_checkpoint,
-                entry.nld1_slice(),
-                &policy,
-                b,
-                entry.rx_bytes(),
-            ),
-            None => {
-                kernel.verify_binary_delta_export(rp.base_checkpoint, entry.nld1_slice(), &policy)
-            }
+        let report = match bind {
+            Some(b) => kernel
+                .verify_binary_delta_export_with_code_binding(cp, nld1_slice, &policy, b, rx_bytes),
+            None => kernel.verify_binary_delta_export(cp, nld1_slice, &policy),
         }
         .map_err(|e| {
-            NpkgV3Error::new(
+            v3err!(
                 match e.code {
                     E_DELTA_CODE_BINDING_MISMATCH => K::CodeBindingMismatch,
                     E_DELTA_CODE_NOT_REFERENCED => K::CodeNotReferenced,
                     E_DELTA_MEANING_CLOSURE_MISMATCH => K::MeaningClosureMismatch,
                     _ => K::ReplayFailed,
                 },
-                format!(
-                    "CIC replay `{}@{}`: {e}",
-                    entry.symbol_name(),
-                    entry.isa_profile().as_str()
-                ),
+                format!("CIC `{symbol_name}@{}`: {e}", isa_profile.as_str())
             )
         })?;
         req_v3!(
-            binding.is_none() || report.meaning_closure_blake3().is_some(),
+            bind.is_none() || report.meaning_closure_blake3().is_some(),
             K::CodeBindingMismatch,
-            "missing meaning closure"
+            "missing closure"
         );
         req_v3!(
             report.delta_checked_decls() > 0 && report.delta_checked_theorems() > 0,
             K::MissingEmbeddedNld1,
-            "zero delta theorems"
+            "0 delta thms"
         );
-        replayed_symbols.push(NpkgV3ReplayedSymbolReceipt {
-            symbol_name: entry.symbol_name().to_owned(),
-            isa_profile: entry.isa_profile(),
-            target_root: entry.target_root().to_owned(),
-            spec_id: *entry.spec_id(),
-            artifact_blake3: *entry.artifact_blake3(),
-            nld1_blake3: *entry.nld1_blake3(),
+        reps.push(NpkgV3ReplayedSymbolReceipt {
+            symbol_name: symbol_name.clone(),
+            isa_profile,
+            target_root: target_root.clone(),
+            spec_id,
+            artifact_blake3,
+            nld1_blake3,
             kernel_report: report,
         });
     }
     req_v3!(
-        replayed_symbols.len() == structure.symbols().len() && !replayed_symbols.is_empty(),
+        reps.len() == structure.symbols().len() && !reps.is_empty(),
         K::MissingEmbeddedNld1,
         "incomplete replay"
     );
     Ok(NpkgV3SpecVerifiedView {
         structure,
         auth_verdict,
-        code_bound: rp.symbol_bindings.is_some()
-            && replayed_symbols
+        code_bound: binds.is_some()
+            && reps
                 .iter()
                 .all(|r| r.kernel_report().meaning_closure_blake3().is_some()),
-        replayed_symbols,
-        statement_bound: rp.expected_statements.is_some(),
+        replayed_symbols: reps,
+        statement_bound: stmts.is_some(),
     })
 }
 pub const fn npkg_v3_auth_is_unauthenticated(auth: &NpkgV3Auth<'_>) -> bool {
@@ -1349,24 +1248,11 @@ pub const fn npkg_v3_auth_is_unauthenticated(auth: &NpkgV3Auth<'_>) -> bool {
         _ => false,
     }
 }
-fn native_exec_len_and_hash(
-    view: &NpkgV3SpecVerifiedView<'_>,
-) -> Result<(usize, [u8; 32]), NpkgV3Error> {
-    let img = view.structure().native_exec_image()?;
-    Ok((img.len(), blake3_bytes(img.as_ref())))
-}
 fn statement_is_integrity_only_nonempty(stmt: &OptionBNoStdExprAst) -> bool {
     stmt.visit_consts(
         usize::MAX,
         || (),
-        |n, is_proj| {
-            Ok(!is_proj && {
-                let s = n.rsplit('.').next().unwrap_or(n);
-                s == "dogfoodCodeNonEmpty"
-                    || s == "quineCodeNonEmpty"
-                    || s.ends_with("CodeNonEmpty")
-            })
-        },
+        |n, p| Ok(!p && n.rsplit('.').next().unwrap_or(n).ends_with("CodeNonEmpty")),
     )
     .unwrap_or(false)
 }
@@ -1384,15 +1270,19 @@ impl_getters!(NpkgV3CodeBound<'a> {
     ref verus_genesis_witnesses: [GenesisCodeBoundWitness],
 });
 impl<'a> NpkgV3CodeBound<'a> {
+    fn lh(&self) -> V3Res<(usize, [u8; 32])> {
+        let img = self.view.structure().native_exec_image()?;
+        Ok((img.len(), blake3_bytes(img.as_ref())))
+    }
     pub fn verus_genesis_witness_count(&self) -> usize {
         self.verus_genesis_witnesses.len()
     }
-    pub fn mint_code_bound_seal_permit(&self) -> Result<SealPermit, NpkgV3Error> {
-        let (exec_len, exec_image_blake3) = native_exec_len_and_hash(&self.view)?;
+    pub fn mint_code_bound_seal_permit(&self) -> V3Res<SealPermit> {
+        let (exec_len, exec_image_blake3) = self.lh()?;
         Ok(SealPermit {
             exec_len,
             exec_image_blake3,
-            provenance: SealPermitProvenance::CodeBoundOnly,
+            provenance: Prov::CodeBoundOnly,
         })
     }
 }
@@ -1411,12 +1301,12 @@ delegate_getters!(NpkgV3Admitted<'a> => code_bound {
     fn verus_genesis_witnesses: &[GenesisCodeBoundWitness],
 });
 impl<'a> NpkgV3Admitted<'a> {
-    pub fn mint_seal_permit(&self) -> Result<SealPermit, NpkgV3Error> {
-        let (exec_len, exec_image_blake3) = native_exec_len_and_hash(self.view())?;
+    pub fn mint_seal_permit(&self) -> V3Res<SealPermit> {
+        let (exec_len, exec_image_blake3) = self.code_bound.lh()?;
         Ok(SealPermit {
             exec_len,
             exec_image_blake3,
-            provenance: SealPermitProvenance::Admitted,
+            provenance: Prov::Admitted,
         })
     }
 }
@@ -1443,12 +1333,12 @@ impl<'a> NpkgV3IntegrityAdmitted<'a> {
     pub const fn semantics_class(&self) -> ProofSemanticsClass {
         ProofSemanticsClass::IntegrityByteBindingOnly
     }
-    pub fn mint_integrity_seal_permit(&self) -> Result<SealPermit, NpkgV3Error> {
-        let (exec_len, exec_image_blake3) = native_exec_len_and_hash(self.view())?;
+    pub fn mint_integrity_seal_permit(&self) -> V3Res<SealPermit> {
+        let (exec_len, exec_image_blake3) = self.code_bound.lh()?;
         Ok(SealPermit {
             exec_len,
             exec_image_blake3,
-            provenance: SealPermitProvenance::IntegrityBindingOnly,
+            provenance: Prov::IntegrityBindingOnly,
         })
     }
 }
@@ -1475,10 +1365,10 @@ impl SealPermit {
         self.provenance
     }
     pub const fn is_admitted(&self) -> bool {
-        matches!(self.provenance, SealPermitProvenance::Admitted)
+        matches!(self.provenance, Prov::Admitted)
     }
     pub const fn is_integrity_admitted(&self) -> bool {
-        matches!(self.provenance, SealPermitProvenance::IntegrityBindingOnly)
+        matches!(self.provenance, Prov::IntegrityBindingOnly)
     }
     pub fn matches_staged_bytes(&self, staged_code: &[u8]) -> bool {
         let Self {
@@ -1489,15 +1379,25 @@ impl SealPermit {
         staged_code.len() == *exec_len && ct_root_eq(&blake3_bytes(staged_code), exec_image_blake3)
     }
 }
-pub fn verify_npkg_v3_and_replay_code_bound<'a>(
-    npkg_bytes: &'a [u8],
+fn map_ouroboros_err(e: OuroborosBindingError) -> NpkgV3Error {
+    use OuroborosBindingError as O;
+    v3err!(
+        match e {
+            O::NonNpkgV3Container => K::StructuralInvalid,
+            O::CodeDefNotReferenced => K::CodeNotReferenced,
+            O::MeaningClosureMismatch => K::MeaningClosureMismatch,
+            O::DevKeyNotRejected => K::DevKeyForbidden,
+            _ => K::CodeBindingMismatch,
+        },
+        format!("ouroboros: {e:?}")
+    )
+}
+fn check_v3_custody(
+    view: &View<'_>,
     auth: &NpkgV3Auth<'_>,
     policy: &NpkgV3AdmissionPolicy<'_>,
-) -> Result<NpkgV3CodeBound<'a>, NpkgV3Error> {
-    let (view, (custody, is_dev_key)) = (
-        verify_npkg_v3_and_replay_nld1(npkg_bytes, auth, &policy.replay_policy())?,
-        auth_custody_and_dev_key(auth),
-    );
+) -> V3Res<(Cc, bool)> {
+    let (custody, is_dev_key) = auth_custody_and_dev_key(auth);
     verify_npkg_v3_custody_and_binding_counts(
         view.structure().version(),
         custody,
@@ -1507,151 +1407,130 @@ pub fn verify_npkg_v3_and_replay_code_bound<'a>(
         policy.symbol_bindings.len(),
     )
     .map_err(map_custody_binding_err)?;
+    Ok((custody, is_dev_key))
+}
+pub fn verify_npkg_v3_and_replay_code_bound<'a>(
+    npkg_bytes: &'a [u8],
+    auth: &NpkgV3Auth<'_>,
+    policy: &NpkgV3AdmissionPolicy<'_>,
+) -> Result<NpkgV3CodeBound<'a>, NpkgV3Error> {
+    let view = verify_npkg_v3_and_replay_nld1(npkg_bytes, auth, &policy.replay_policy())?;
+    let (custody, is_dev_key) = check_v3_custody(&view, auth, policy)?;
     req_v3!(
         view.statement_bound(),
-        NpkgV3ErrorKind::UnboundStatement,
+        K::UnboundStatement,
         "missing statement binding"
     );
     req_v3!(
         view.code_bound(),
-        NpkgV3ErrorKind::BindingRequired,
+        K::BindingRequired,
         "missing code binding"
     );
-    let (dev_key_ok, mut verus_genesis_witnesses) = (
-        !(matches!(custody, CoreNpkgCustodyProfile::Production) && is_dev_key),
+    let (dev_key_ok, mut wits) = (
+        !(matches!(custody, Cc::Production) && is_dev_key),
         Vec::with_capacity(view.structure().proof_entries().len()),
     );
-    for (entry, replayed) in view
+    for (entry, rep) in view
         .structure()
         .proof_entries()
         .iter()
         .zip(view.replayed_symbols())
     {
-        let key = (
-            entry.isa_profile().as_str().to_owned(),
-            entry.symbol_name().to_owned(),
-        );
-        let binding = policy.symbol_bindings.get(&key).ok_or_else(|| {
-            NpkgV3Error::new(NpkgV3ErrorKind::BindingRequired, "missing symbol_binding")
-        })?;
-        let observed_mc = replayed
+        let binding = policy
+            .symbol_bindings
+            .get(&entry.symbol_key())
+            .ok_or_else(|| v3err!(K::BindingRequired, "missing binding"))?;
+        let obs = rep
             .kernel_report()
             .meaning_closure_blake3()
-            .ok_or_else(|| {
-                NpkgV3Error::new(
-                    NpkgV3ErrorKind::CodeBindingMismatch,
-                    "missing meaning closure",
-                )
-            })?;
-        verus_genesis_witnesses.push(
+            .ok_or_else(|| v3err!(K::CodeBindingMismatch, "missing closure"))?;
+        wits.push(
             verify_genesis_delta_code_binding(
                 npkg_bytes,
                 entry.rx_bytes(),
                 entry.rx_bytes(),
                 true,
-                &observed_mc,
+                &obs,
                 &binding.meaning_closure_blake3,
                 dev_key_ok,
             )
-            .map_err(|e| {
-                NpkgV3Error::new(
-                    match e {
-                        OuroborosBindingError::NonNpkgV3Container => {
-                            NpkgV3ErrorKind::StructuralInvalid
-                        }
-                        OuroborosBindingError::CodeDefNotReferenced => {
-                            NpkgV3ErrorKind::CodeNotReferenced
-                        }
-                        OuroborosBindingError::MeaningClosureMismatch => {
-                            NpkgV3ErrorKind::MeaningClosureMismatch
-                        }
-                        OuroborosBindingError::DevKeyNotRejected => {
-                            NpkgV3ErrorKind::DevKeyForbidden
-                        }
-                        _ => NpkgV3ErrorKind::CodeBindingMismatch,
-                    },
-                    format!("ouroboros: {e:?}"),
-                )
-            })?,
+            .map_err(map_ouroboros_err)?,
         );
     }
     req_v3!(
-        verus_genesis_witnesses.len() == view.structure().symbols().len()
-            && !verus_genesis_witnesses.is_empty(),
-        NpkgV3ErrorKind::CodeBindingMismatch,
+        wits.len() == view.structure().symbols().len() && !wits.is_empty(),
+        K::CodeBindingMismatch,
         "incomplete Genesis witnesses"
     );
     Ok(NpkgV3CodeBound {
         view,
-        verus_genesis_witnesses,
+        verus_genesis_witnesses: wits,
     })
 }
-fn check_admitted_postconditions(
-    cb: &NpkgV3CodeBound<'_>,
+fn pre_admit_check(
     auth: &NpkgV3Auth<'_>,
-    policy: &NpkgV3AdmissionPolicy<'_>,
-) -> Result<(), NpkgV3Error> {
-    let (custody, is_dev_key) = auth_custody_and_dev_key(auth);
-    verify_npkg_v3_custody_and_binding_counts(
-        cb.view().structure().version(),
-        custody,
-        is_dev_key,
-        cb.view().structure().symbols().len(),
-        policy.expected_statements.len(),
-        policy.symbol_bindings.len(),
-    )
-    .map_err(map_custody_binding_err)?;
+    p: &NpkgV3AdmissionPolicy<'_>,
+    allow_int: bool,
+) -> V3Res<()> {
+    req_v3!(
+        !npkg_v3_auth_is_unauthenticated(auth),
+        K::Unauthenticated,
+        "unauth v3"
+    );
+    req_v3!(
+        allow_int
+            || !p
+                .expected_statements
+                .values()
+                .any(statement_is_integrity_only_nonempty),
+        K::IntegrityOnlyNotIsaRefinement,
+        "integrity-only `*CodeNonEmpty` needs verify_npkg_v3_and_admit_integrity_only"
+    );
+    Ok(())
+}
+fn post_admit_check<'a>(
+    cb: NpkgV3CodeBound<'a>,
+    auth: &NpkgV3Auth<'_>,
+    p: &NpkgV3AdmissionPolicy<'_>,
+) -> V3Res<NpkgV3CodeBound<'a>> {
+    let _ = check_v3_custody(cb.view(), auth, p)?;
     req_v3!(
         cb.view().authenticated()
             && cb.view().admitted()
             && cb.verus_genesis_witness_count() == cb.view().structure().symbols().len()
             && cb.verus_genesis_witness_count() >= 1,
-        NpkgV3ErrorKind::Unauthenticated,
-        "unauthenticated replay"
+        K::Unauthenticated,
+        "unauth replay"
     );
-    Ok(())
+    Ok(cb)
 }
 pub fn verify_npkg_v3_and_admit<'a>(
     npkg_bytes: &'a [u8],
     auth: &NpkgV3Auth<'_>,
     policy: &NpkgV3AdmissionPolicy<'_>,
 ) -> Result<NpkgV3Admitted<'a>, NpkgV3Error> {
-    req_v3!(
-        !npkg_v3_auth_is_unauthenticated(auth),
-        NpkgV3ErrorKind::Unauthenticated,
-        "unauthenticated v3 admission"
-    );
-    req_v3!(
-        !policy
-            .expected_statements
-            .values()
-            .any(statement_is_integrity_only_nonempty),
-        NpkgV3ErrorKind::IntegrityOnlyNotIsaRefinement,
-        "integrity-only `*CodeNonEmpty` requires verify_npkg_v3_and_admit_integrity_only"
-    );
-    let code_bound = verify_npkg_v3_and_replay_code_bound(npkg_bytes, auth, policy)?;
-    check_admitted_postconditions(&code_bound, auth, policy)?;
-    Ok(NpkgV3Admitted { code_bound })
+    pre_admit_check(auth, policy, false)?;
+    let cb = verify_npkg_v3_and_replay_code_bound(npkg_bytes, auth, policy)?;
+    Ok(NpkgV3Admitted {
+        code_bound: post_admit_check(cb, auth, policy)?,
+    })
 }
 pub fn verify_npkg_v3_and_admit_integrity_only<'a>(
     npkg_bytes: &'a [u8],
     auth: &NpkgV3Auth<'_>,
     policy: &NpkgV3AdmissionPolicy<'_>,
-) -> Result<NpkgV3IntegrityAdmitted<'a>, NpkgV3Error> {
-    req_v3!(
-        !npkg_v3_auth_is_unauthenticated(auth),
-        NpkgV3ErrorKind::Unauthenticated,
-        "unauthenticated v3 admission"
-    );
-    let code_bound = verify_npkg_v3_and_replay_code_bound(npkg_bytes, auth, policy)?;
-    check_admitted_postconditions(&code_bound, auth, policy)?;
-    Ok(NpkgV3IntegrityAdmitted { code_bound })
+) -> V3Res<NpkgV3IntegrityAdmitted<'a>> {
+    pre_admit_check(auth, policy, true)?;
+    let cb = verify_npkg_v3_and_replay_code_bound(npkg_bytes, auth, policy)?;
+    Ok(NpkgV3IntegrityAdmitted {
+        code_bound: post_admit_check(cb, auth, policy)?,
+    })
 }
 fn seal_slot_with_verified_permit(
     staged: WxPageSlot,
     permit: &SealPermit,
     staged_code: &[u8],
-    allowed: SealPermitProvenance,
+    allowed: Prov,
 ) -> Result<WxPageSlot, WxHotswapError> {
     wx_seal_rx_after_verify(
         staged,
@@ -1666,32 +1545,21 @@ pub fn wx_seal_rx_with_permit(
     permit: &SealPermit,
     staged_code: &[u8],
 ) -> Result<WxPageSlot, WxHotswapError> {
-    seal_slot_with_verified_permit(staged, permit, staged_code, SealPermitProvenance::Admitted)
+    seal_slot_with_verified_permit(staged, permit, staged_code, Prov::Admitted)
 }
-pub fn wx_seal_rx_with_code_bound_permit(
-    staged: WxPageSlot,
-    permit: &SealPermit,
-    staged_code: &[u8],
-) -> Result<WxPageSlot, WxHotswapError> {
-    seal_slot_with_verified_permit(
-        staged,
-        permit,
-        staged_code,
-        SealPermitProvenance::CodeBoundOnly,
-    )
+macro_rules! def_wx_seal_fn {
+    ($name:ident, $prov:ident) => {
+        pub fn $name(
+            staged: WxPageSlot,
+            permit: &SealPermit,
+            staged_code: &[u8],
+        ) -> Result<WxPageSlot, WxHotswapError> {
+            seal_slot_with_verified_permit(staged, permit, staged_code, Prov::$prov)
+        }
+    };
 }
-pub fn wx_seal_rx_with_integrity_permit(
-    staged: WxPageSlot,
-    permit: &SealPermit,
-    staged_code: &[u8],
-) -> Result<WxPageSlot, WxHotswapError> {
-    seal_slot_with_verified_permit(
-        staged,
-        permit,
-        staged_code,
-        SealPermitProvenance::IntegrityBindingOnly,
-    )
-}
+def_wx_seal_fn!(wx_seal_rx_with_code_bound_permit, CodeBoundOnly);
+def_wx_seal_fn!(wx_seal_rx_with_integrity_permit, IntegrityBindingOnly);
 #[doc = "```compile_fail,E0308\nuse noble_pcc_elf_core::wx_hotswap_core::wx_begin_stage; use noble_verify_core::npkg_v3_core::{wx_seal_rx_for_admitted, NpkgV3CodeBound}; fn f(cb: &NpkgV3CodeBound<'_>, c: &[u8]) { let _ = wx_seal_rx_for_admitted(wx_begin_stage(0x1000, 1, c.len() as u64, 1).unwrap(), cb, c); }\n```"]
 pub fn wx_seal_rx_for_admitted(
     staged: WxPageSlot,
@@ -1712,8 +1580,9 @@ pub fn stage_and_seal_exec_port_with_permit<M: ExecMemoryPort>(
     permit: &SealPermit,
     staged_code: &[u8],
 ) -> Result<SealedExecRegion, ExecMemoryError> {
+    let em = |m: &str| ExecMemoryError::new(E_NPKG_V3_UNAUTHENTICATED, m);
     let (h_isa, s_isa) = NpkgExecArch::native().map_or((0u16, 1u16), |a| {
-        let id = a.elf_machine();
+        let id = a.meta().1;
         (id, id)
     });
     let w = verify_npkg_v3_seal_preconditions(
@@ -1726,23 +1595,15 @@ pub fn stage_and_seal_exec_port_with_permit<M: ExecMemoryPort>(
         blake3_bytes(staged_code),
         true,
     )
-    .map_err(|e| {
-        ExecMemoryError::new(
-            E_NPKG_V3_UNAUTHENTICATED,
-            format!("SealPermit mismatch ({e:?})"),
-        )
-    })?;
-    ensure!(
-        w.exec_len() == permit.exec_len(),
-        ExecMemoryError::new(E_NPKG_V3_UNAUTHENTICATED, "SealPermit mismatch")
-    );
+    .map_err(|e| ExecMemoryError::new(E_NPKG_V3_UNAUTHENTICATED, format!("SealPermit ({e:?})")))?;
+    ensure!(w.exec_len() == permit.exec_len(), em("SealPermit mismatch"));
     let region = mem.alloc_rw_pages(w.exec_len())?;
     mem.write_code(region, 0, staged_code)?;
     let sealed = mem.seal_rx_and_flush(region)?;
     ensure!(
         sealed.byte_len() == w.exec_len()
             && verify_sealed_rx_digest_parity(&w.digest(), &sealed.code_blake3()).is_ok(),
-        ExecMemoryError::new(E_NPKG_V3_UNAUTHENTICATED, "sealed RX diverged")
+        em("sealed RX diverged")
     );
     Ok(sealed)
 }
@@ -1751,7 +1612,7 @@ pub fn verify_npkg_v3_structural_only_unadmitted<'a>(
     auth: &NpkgV3Auth<'_>,
     base_checkpoint: &BaseEnvCheckpoint,
     limits: KernelCheckLimits,
-) -> Result<NpkgV3SpecVerifiedView<'a>, NpkgV3Error> {
+) -> V3Res<NpkgV3SpecVerifiedView<'a>> {
     verify_npkg_v3_and_replay_nld1(
         npkg_bytes,
         auth,
