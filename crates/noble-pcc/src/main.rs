@@ -4,7 +4,6 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("--version") if args.len() == 2 => println!("noble-pcc 0.1.0"), Some("--help" | "-h") if args.len() == 2 => usage(),
         Some(sub @ ("check-linkset" | "admit-linkset" | "list-contracts" | "verify-linked-pcc" | "verify-store-world-pcc" | "verify-store-world-regalloc-pcc")) => { println!("{}", serde_json::json!({"status": "error", "verified": false, "error_code": "E_USAGE", "error": format!("legacy Option A `{sub}` was archived on the `legacy` branch")})); std::process::exit(2); }
-        _ if noble_pcc::cli::try_dispatch_pcc_cli(&args) => {}
-        _ => { usage(); std::process::exit(2); }
+        _ if noble_pcc::cli::try_dispatch_pcc_cli(&args) => {} _ => { usage(); std::process::exit(2); }
     }
 }

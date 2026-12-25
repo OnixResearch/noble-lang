@@ -4,8 +4,7 @@ macro_rules! pub_codes { ($($n:ident),* $(,)?) => { $(pub const $n: &str = strin
 macro_rules! ensure_err { ($cond:expr, $err:expr) => { if !($cond) { return Err($err); } }; }
 macro_rules! getters {
     ($($k:ident $n:ident $(=> $f:ident)? : $t:ty);* $(;)?) => { $( getters!(@1 $k $n $(=> $f)? : $t); )* };
-    (@1 copy $n:ident : $t:ty) => { pub const fn $n(&self) -> $t { self.$n } };
-    (@1 cref $n:ident : $t:ty) => { pub const fn $n(&self) -> &$t { &self.$n } };
+    (@1 copy $n:ident : $t:ty) => { pub const fn $n(&self) -> $t { self.$n } }; (@1 cref $n:ident : $t:ty) => { pub const fn $n(&self) -> &$t { &self.$n } };
     (@1 ref $n:ident : $t:ty) => { pub fn $n(&self) -> &$t { &self.$n } }; (@1 ref $n:ident => $f:ident : $t:ty) => { pub fn $n(&self) -> &$t { &self.$f } };
     (@1 str $n:ident : $t:ty) => { pub fn $n(&self) -> &str { &self.$n } }; (@1 str $n:ident => $f:ident : $t:ty) => { pub fn $n(&self) -> &str { &self.$f } };
     (@1 opt_str $n:ident : $t:ty) => { pub fn $n(&self) -> Option<&str> { self.$n.as_deref() } }; (@1 slice $n:ident : $t:ty) => { pub fn $n(&self) -> &[$t] { &self.$n } };
