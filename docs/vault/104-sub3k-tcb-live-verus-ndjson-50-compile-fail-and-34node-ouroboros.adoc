@@ -1,0 +1,75 @@
+= Vault #104: Sub-3k Unverified Rust TCB (2,846 LOC, -95.5%), Live Verus NDJSON Wiring (2,787/892), 50 compile_fail Proofs & 34-Node Ouroboros Store
+:scope: noble
+:status: verified
+:date: 2026-12-25
+:milestone: wave8-sub3k-tcb-live-verus-ndjson-50-compile-fail-and-34node-ouroboros
+
+== 1. Summary & Architectural Outcome
+
+Wave 8 of the Ouroboros Self-Hosting + Subtractive TCB Hardening Mega Swarm smashed through **sub-3,000 LOC total unverified Rust TCB (`2,846` LOC, `-95.5%` / `-61,079` LOC vs. baseline `7cf777f1`)**, wired Verus `option_b_ndjson_core` **live into `noble-verify-core/src/option_b_dag.rs`**, shifted `.npkg` v3 W^X seal preconditions, host-ISA matching, symbol bounds, and post-seal RX digest parity into **Verus `#![no_std]` `npkg_v3_seal_core.rs` (`2,787` verified, `892/892` pinned obligations, `0` errors)**, hit **`50` locked `compile_fail` proofs** (`51/51` live doctests), and expanded Noble's self-hosted Ouroboros store to **34 real on-disk `.nssa` kernels** (now including Noble's 4 foundational Pure Noble OS engines) backed by **60 triple-kernel Lean 4.35 theorems**:
+
+1. **Sub-3k Unverified Rust TCB (`3,672 -> 2,846` LOC, `-95.5%` / `-61,079` LOC vs. Baseline `7cf777f1`):**
+   - `crates/noble-verify-core/src`: `1,902 -> 1,443` LOC (**`-95.9%`** vs. baseline `35,050`, live-wired onto Verus `binary_delta_core` + `option_b_ndjson_core`)
+   - `crates/noble-pcc/src`: `917 -> 734` LOC (**`-95.4%`** vs. baseline `15,972`, ceiling `755`)
+   - `crates/noble-ssa-ast/src`: `450 -> 357` LOC (**`-88.6%`** vs. baseline `3,143`)
+   - `crates/noble-witness-check/src`: `403 -> 312` LOC (**`-96.9%`** vs. baseline `9,934`)
+   - Tightened `44` more per-file bedrock LOC firewalls in `docs/tcb-rule-ledger.json` (`lean_kernel_nostd.rs` `221` LOC, `option_b_dag.rs` `140` LOC, `option_b_sandbox.rs` `122` LOC, `elf_view.rs` `73` LOC).
+2. **Live Verus NDJSON Wiring + Verus `npkg_v3_seal_core.rs` (`2,764 -> 2,787` verified, `878 -> 892` obligations, `0` errors):**
+   - Delegated NDJSON line framing, bounded RFC 8259 string-escape scanning, and duplicate-key checks in `crates/noble-verify-core/src/option_b_dag.rs` directly to Verus `noble_pcc_elf_core::option_b_ndjson_core::{verify_ndjson_line_frame, scan_json_string_literal_bounded, check_unique_key_not_present}`.
+   - Added Verus `#![no_std]` `crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs` (`verify_npkg_v3_seal_preconditions`, `verify_npkg_v3_symbol_in_exec_bounds`, `verify_sealed_rx_digest_parity`, private-field `VerifiedSealPreconditionWitness` with `compile_fail,E0451`, + 4 constructive refutation lemmas).
+3. **34-Node OS+TCB Ouroboros Store + Gen-8 Hot-Swap + 60-Theorem Lean Functor:**
+   - Expanded `ouroboros_store.rs` `30 -> 34` real on-disk `.nssa` kernels adding Noble's 4 foundational Pure Noble OS engines (`v_os_linear_ring`, `v_os_cafs_engine`, `v_os_sip_exec`, `v_os_mesh_proto`), Gen-1 → Gen-8 zero-reproof hot-swap (`hotswap_count == 7`, `parent_reproofs_required == 0`), and Section 10 (`54 -> 60` exported theorems) in `NobleOuroborosDagFunctor.lean`.
+
+== 2. Delivered Wave-8 Slices (6 Commits on `main`)
+
+. **`db19392f` — Verus `npkg_v3_seal_core.rs` (`+23` Verified Items, `9/9` `noble-pcc-elf-core` `compile_fail` Doctests):**
+  - Formally verified `.npkg` v3 host-ISA matching, checked page alignment, symbol-range containment, post-seal RX digest parity, private-field `VerifiedSealPreconditionWitness`, and 4 refutation lemmas (`0` errors, `0` assume/admit/external_body/unsafe/allow, `noble-pcc-elf-core/src/lib.rs` kept at `28 <= 28` lines).
+. **`862e82b4` — Lean 4.35 `NobleOuroborosDagFunctor.lean` Section 10 (`54 -> 60` Exported Theorems):**
+  - Added `ouroboros_34node_store_dag_blake3_hotswap_exact`, `ouroboros_verus_seal_precond_shiftleft_equiv`, `ouroboros_gen8_multi_isa_chain_sound`, `ouroboros_34node_manifest_fixed_point`, `neg_ouroboros_seal_wrong_isa_or_oob_sym_refuted`, and `neg_ouroboros_34node_missing_node_refuted`.
+  - Verified live by Lean 4.35 (`60/60` theorems, `316` decls strictly `⊆ [Classical.choice, Quot.sound, propext]`), `nanoda_bin` 8 MiB (`3,777` decls, `0` errors), `con-ron --verified --jobs=1` (`3,411` decls), and `leanchecker-paranoid --fresh`.
+. **`abc9f7e8` — 34-Node OS+TCB Ouroboros Store + Gen-8 Zero-Reproof Hot-Swap:**
+  - Expanded `OUROBOROS_STORE_TCB_NODE_COUNT` `30 -> 34` (`28` Verifier Waist + `6` Validators) adding `v_os_linear_ring` (`kernels/os/os_linear_ring.nssa`), `v_os_cafs_engine` (`kernels/os/os_cafs_engine.nssa`), `v_os_sip_exec` (`kernels/os/os_sip_exec.nssa`), and `v_os_mesh_proto` (`kernels/os/os_mesh_proto.nssa`), plus `OuroborosGen8BootstrapBundle` (`hotswap_count == 7`, `parent_reproofs_required == 0`, Verus `OuroborosDagChainWitness` + `OuroborosMultiIsaWitness` + `OuroborosManifestRootWitness` across all 34 nodes).
+. **`a607c9a9` — Subtractive Collapse of `noble-pcc` (`734` LOC) & `noble-witness-check` (`312` LOC) (`-274` Prod LOC):**
+  - Cut `option_b_sandbox.rs` (`161 -> 122`), `elf_view.rs` (`104 -> 73`), `base_olean_stage.rs` (`60 -> 42`), `check.rs` (`49 -> 36`), `npkg.rs` (`71 -> 54`), `package_so.rs` (`77 -> 55`), and collapsed the `loader_image.rs::lerr` clone (`0` function/method Vein clones in both crates; `37/37` + `30/30` tests green).
+. **`e19e211f` — Live Verus `option_b_ndjson_core` Wiring + `noble-verify-core` (`1,443`) & `noble-ssa-ast` (`357`) (`-552` Prod LOC):**
+  - Delegated `option_b_dag.rs` NDJSON framing, RFC 8259 string-escape scanning, and duplicate-key rejection directly to Verus `option_b_ndjson_core`, driving `option_b_dag.rs` `226 -> 140` and `lean_kernel_nostd.rs` `354 -> 221` while preserving `#![no_std]`, `23/23` `compile_fail` doctests, and `100%` of tests.
+. **Wave-8 Ratchet Lock Commit:**
+  - Wired `npkg_v3_seal_core` module parity into `crates/noble-pcc-core/src/lib.rs`, pinned all 14 new Verus obligations in `xtask/src/verify_verus.rs` (`MIN_VERIFIED_COUNT = 2780`) + `scripts/verus-reviewed-properties.json`, locked `compile_fail_proofs_min: 50`, `PCC_PROD_LOC_CEILING = 755`, `UNVERIFIED_TCB_PROD_LOC_CEILING = 2_870`, `OUROBOROS_STORE_TCB_NODES_MIN = 34`, `60` theorems in `flake.nix` (`minDecls = 3405`), `44` tightened bedrock firewalls in `docs/tcb-rule-ledger.json`, `docs/ratchet-ledger.json`, `docs/SCOPE_CARD.md`, and `README.md`.
+
+== 3. Cumulative Subtractive Hardening Scorecard (`7cf777f1` -> Wave 8)
+
+[cols="3,1,1,1,1",options="header"]
+|===
+| Metric | Baseline (`7cf777f1`) | Wave 7 (`7eda3eee`) | Wave 8 (Current) | Ceiling / Floor
+
+| `unverified_tcb_prod_loc` | `63,925` | `3,672` | **`2,846` (`-95.5%`)** | `<= 2,870`
+| `crates/noble-verify-core/src` | `35,050` | `1,902` | **`1,443` (`-95.9%`)** | locked in TCB sum + rule ledger
+| `crates/noble-pcc/src` | `15,972` | `917` | **`734` (`-95.4%`)** | `<= 755`
+| `crates/noble-ssa-ast/src` | `3,143` | `450` | **`357` (`-88.6%`)** | locked in TCB sum + rule ledger
+| `crates/noble-witness-check/src` | `9,934` | `403` | **`312` (`-96.9%`)** | locked in TCB sum + rule ledger
+| `compile_fail_proofs_min` | `28` | `49` | **`50`** (`51` live doctests) | `>= 50`
+| `ouroboros_store_tcb_nodes_min` | `0` | `30` | **`34`** | `>= 34`
+| Verus Verified Items / Pinned Obligations | `2,598 / 801` | `2,764 / 878` | **`2,787 / 892`** (`+118` cores) | `>= 2,780` (`0` errors)
+| Lean 4.35 `NobleOuroborosDagFunctor` Theorems | `0` | `54` | **`60`** (`3,777` `nanoda` decls) | `60` in `flake.nix`
+| All 15 Discrete Choke Points (`scripts`, `non_rust_exec`, `mjs`, `W^X`, `RX`, `mprotect`, etc.) | `>90` combined | `15/15 IDEAL` | **`15/15 IDEAL`** | zero-headroom locked
+|===
+
+== 4. Verification Receipts
+
+* **Verus (`cargo --offline xtask verify-verus`):** **PASS** — `2,787` verified (`0` errors) + `118` `noble-verified-cores` (`0` errors), `13` pinned closure artifacts, `892/892` named production obligations, `892` reviewed-property pins, `728` `spec_fns`, `406` `consts`, `0` truncated pins.
+* **Hygiene & Ratchets:** `cargo --offline xtask check-tcb-hygiene` (**23/23 PASS** — Gate 17 `50` `compile_fail` proofs & `0` non-Rust `PROT_EXEC`, Gate 22 `all discrete choke points at ideal`, Gate 23 `lean_theorems=36, verus_symbols=11, store_nodes=34 >= 34`), `cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main` (**PASS**), `cargo --offline xtask check-tools-wiring` (**PASS**), `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger` (**PASS**, `31/31` rules, `80/80` symbols, `110/110` tests, `59/59` firewalls).
+* **Lean 4.35 Triple-Kernel (`NobleOuroborosDagFunctor.lean`):** **PASS** — `60/60` exported theorems (`316` decls strictly `⊆ [Classical.choice, Quot.sound, propext]`), `nanoda_bin` 8 MiB (`3,777` decls, `0` errors), `con-ron --verified --jobs=1` (`3,411` decls), `leanchecker-paranoid --fresh`.
+* **`#![no_std]` Checks:** `noble-verify-core`, `noble-ssa-ast`, `noble-store-core`, `noble-pcc-elf-core`, `noble-pcc-core` — **5/5 PASS**.
+* **Non-Forgery `compile_fail` Doctests:** `noble-verify-core` (`23/23`), `noble-store-core` (`9/9`), `noble-embed` (`8/8`), `noble-pcc-elf-core` (`9/9`), `tools/noble-execd` (`2/2`) — **51/51 PASS**.
+* **Integration, Conformance & Red-Team Suites:** `noble-ssa-ast` (`6/6`), `noble-verify-core` (`11/11`), `ouroboros_self_host_e2e` (`2/2`), `ouroboros_genesis_embed_e2e` (`1/1`), `noble-witness-check` (`37/37`), `noble-pcc` (`30/30`), `noble-pack` (`16/16`), `noble-verify-abi` (`8/8`), `noble-execd` (`14/14`), and live `noble ouroboros bootstrap/verify` (`node_count=34`, `kernel_sources_loaded_from_disk=34`, `cas_blob_count=35`, `status="ouroboros_verified"`, `four_way_parity=true`, `self_admitted=true`, `parent_reproofs_required=0`).
+* **Vein TCB Subtractive Scorecard:** `matches=83, clusters=61, type_clusters=1` (largest remaining clone across all 4 TCB crates is `4` lines).
+
+== 5. Required Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** `unverified_tcb_prod_loc: 3,672 -> 2,846` (`noble-pcc: 917 -> 734`, `noble-verify-core: 1,902 -> 1,443`, `noble-ssa-ast: 450 -> 357`, `noble-witness-check: 403 -> 312`), `compile_fail_proofs_min: 49 -> 50`, `ouroboros_store_tcb_nodes: 30 -> 34`.
+* **Invariant shifted left:** Live-wired `noble-verify-core/src/option_b_dag.rs` onto Verus `option_b_ndjson_core`; proved `.npkg` v3 host-ISA matching, symbol-range bounds, W^X seal preconditions, and post-seal RX digest parity in Verus `npkg_v3_seal_core.rs` (`2,787` verified, `892/892` obligations); hit `50` locked `compile_fail` proofs and `60` triple-kernel Lean 4.35 theorems.
+* **Ratchet locked:** `xtask/src/{admission_gate.rs,hygiene.rs,ouroboros_gate.rs,verify_verus.rs}`, `scripts/verus-reviewed-properties.json`, `docs/ratchet-ledger.json` (`unverified_tcb_prod_loc <= 2,870`, `noble_pcc_prod_loc <= 755`, `compile_fail_proofs_min >= 50`, `ouroboros_store_tcb_nodes_min >= 34`), `docs/tcb-rule-ledger.json` (`44` firewalls tightened), `flake.nix` (`60` theorems), `docs/SCOPE_CARD.md`, and `README.md`.
+* **Net TCB diff:** `-826` unverified Rust TCB prod LOC in Wave 8 (`-61,079` LOC / `-95.5%` cumulative from `7cf777f1`), while adding `+23` Verus-verified `#![no_std]` proofs (`2,787` total, `0` errors).
+* **Next highest-leverage target:** Wire `noble-verify-core/src/npkg_v3_core.rs` (`stage_and_seal_exec_port_with_permit`) live onto Verus `npkg_v3_seal_core::{verify_npkg_v3_seal_preconditions, verify_npkg_v3_symbol_in_exec_bounds, verify_sealed_rx_digest_parity}` and verify remaining Pure Noble OS kernels in the Ouroboros store (`34 -> 40+` nodes) while driving `unverified_tcb_prod_loc` toward the irreducible `< 2,500` LOC boundary.
+
+Upstream Friction: none
