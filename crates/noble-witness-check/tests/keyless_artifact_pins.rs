@@ -532,3 +532,49 @@ fn keyless_witness_requires_consumer_statement_pins() {
     assert_eq!(code, Some(1), "{v}");
     assert_eq!(v["error_code"], "E_NPKG_PINNED_STMT_MISMATCH");
 }
+
+#[test]
+fn all_zero_artifact_blake3_rejected_by_verus_manifest_core() {
+    let rel = release();
+    let zero_hex = "0".repeat(64);
+
+    // Receipts-mode pinned-spec-manifest v2 with all-zero artifact_blake3 fails closed.
+    let mut zero_art = v2_pins(&rel);
+    zero_art["symbols"][OPEN]["artifact_blake3"] = serde_json::json!(zero_hex);
+    let err = parse_pinned_spec_manifest_json(&zero_art.to_string())
+        .expect_err("all-zero artifact_blake3 must be rejected");
+    assert_eq!(err.code, "E_NPKG_PINNED_SPEC_INVALID");
+    let (code, v) = verify_cli(&rel.bytes, &[], Some(&zero_art));
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error_code"], "E_NPKG_PINNED_SPEC_INVALID");
+
+    // BytesOnly-mode pinned-spec-manifest v2 with all-zero artifact_blake3 also fails closed.
+    let bytes_only_zero = serde_json::json!({
+        "schema": "noble-pinned-spec-manifest/v2",
+        "witness": "none",
+        "symbols": {
+            OPEN: {
+                "artifact_blake3": zero_hex,
+                "exec_offset": 0,
+            }
+        }
+    });
+    let err = parse_pinned_spec_manifest_json(&bytes_only_zero.to_string())
+        .expect_err("all-zero bytes-only artifact_blake3 must be rejected");
+    assert_eq!(err.code, "E_NPKG_PINNED_SPEC_INVALID");
+}
+
+#[test]
+fn all_zero_spec_id_in_receipts_mode_rejected_by_verus_manifest_core() {
+    let rel = release();
+    let zero_hex = "0".repeat(64);
+
+    let mut zero_spec = v2_pins(&rel);
+    zero_spec["symbols"][OPEN]["spec_id"] = serde_json::json!(zero_hex);
+    let err = parse_pinned_spec_manifest_json(&zero_spec.to_string())
+        .expect_err("all-zero spec_id in receipts mode must be rejected");
+    assert_eq!(err.code, "E_NPKG_PINNED_SPEC_INVALID");
+    let (code, v) = verify_cli(&rel.bytes, &[], Some(&zero_spec));
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error_code"], "E_NPKG_PINNED_SPEC_INVALID");
+}
