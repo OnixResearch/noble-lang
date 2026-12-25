@@ -1,0 +1,172 @@
+// RFC 3629 Strict UTF-8 Codepoint Validator — Leaf Store Node (`noble_utf8_validate_core`).
+//
+// Standalone content-addressed StoreWorld `.nssa` leaf kernel factored out of the
+// duplicated RFC 3629 multi-byte UTF-8 validation DFAs across `kernels/parse/utf8_validate_simd.nssa`,
+// `kernels/stdlib/utf8_validate.nssa`, and `kernels/stdlib/json_scan_validate.nssa`
+// (Vein #9/#10 reflective store-node promotion).
+//
+// Rejects ALL RFC 3629 hostile & malformed UTF-8 sequences fail-closed:
+//   - Stray continuation bytes (`0x80..0xBF`) and overlong 2-byte leads (`0xC0..0xC1`)
+//   - Overlong 3-byte sequences (`0xE0 0x80..0x9F`)
+//   - UTF-16 surrogates U+D800..U+DFFF (`0xED 0xA0..0xBF`)
+//   - Overlong 4-byte sequences (`0xF0 0x80..0x8F`)
+//   - Codepoints > U+10FFFF (`0xF4 0x90..0xBF`, `0xF5..0xFF`)
+//   - Invalid continuation bytes (outside `0x80..0xBF`) at byte index 1, 2, or 3
+//   - Truncated multi-byte sequences at end-of-buffer (`%in_len`)
+//   - Out-of-range length (`%in_len > 65536` unsigned) or `%start_pos >= %in_len`
+//
+// ABI (System V AMD64, StoreWorld 4-arg, strictly read-only):
+//   rdi = %ctx       : u8* (64 B readable; never mutated or accessed by this pure leaf)
+//   rsi = %io        : u8* (65536 B readable input buffer; strictly read-only, never reads past %in_len)
+//   rdx = %start_pos : i64 (0 <= %start_pos < %in_len <= 65536 unsigned)
+//   rcx = %in_len    : i64 (total readable input length in bytes; 0 <= %in_len <= 65536 unsigned)
+//   rax              : i64 ( >= 0 : valid UTF-8 sequence; returns next byte offset (%start_pos + 1..=4),
+//                              -1 : bad args (%in_len > 65536 unsigned or %start_pos >= %in_len),
+//                              -2 : truncated multi-byte sequence at EOF (%in_len),
+//                              -4 : invalid lead byte at %start_pos + 0,
+//                              -5 : invalid 2nd byte at %start_pos + 1,
+//                              -6 : invalid 3rd byte at %start_pos + 2,
+//                              -7 : invalid 4th byte at %start_pos + 3)
+@pre readable_const 0 64
+@pre readable_const 1 65536
+fn noble_utf8_validate_core(buf.u8 %ctx, buf.u8 %io, %start_pos: i64, %in_len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c65536 = const 65536
+
+  // RFC 3629 byte range boundaries
+  %c_80 = const 128
+  %c_90 = const 144
+  %c_a0 = const 160
+  %c_c0 = const 192
+  %c_c2 = const 194
+  %c_e0 = const 224
+  %c_ed = const 237
+  %c_f0 = const 240
+  %c_f4 = const 244
+
+  let mut %rc = -1
+  %len_ok = i64.ule %in_len, %c65536
+  %pos_ok = i64.ult %start_pos, %in_len
+  %args_ok = i64.and %len_ok, %pos_ok
+  if %args_ok {
+    %b0 = buf.load.u8 %io, %start_pos
+    %is_ascii = i64.ult %b0, %c_80
+    if %is_ascii {
+      %rc = i64.add %start_pos, %c1
+    } else {
+      let mut %seq_len = 0
+      let mut %lo1 = 128
+      let mut %hi1 = 192
+
+      %lt_c2 = i64.ult %b0, %c_c2
+      if %lt_c2 {
+        %rc = const -4
+      } else {
+        %lt_e0 = i64.ult %b0, %c_e0
+        if %lt_e0 {
+          %seq_len = copy %c2
+        } else {
+          %lt_f0 = i64.ult %b0, %c_f0
+          if %lt_f0 {
+            %seq_len = copy %c3
+            %is_e0 = i64.eq %b0, %c_e0
+            if %is_e0 {
+              %lo1 = copy %c_a0
+            } else {
+              %is_ed = i64.eq %b0, %c_ed
+              if %is_ed {
+                %hi1 = copy %c_a0
+              } else {
+              }
+            }
+          } else {
+            %le_f4 = i64.ule %b0, %c_f4
+            if %le_f4 {
+              %seq_len = copy %c4
+              %is_f0 = i64.eq %b0, %c_f0
+              if %is_f0 {
+                %lo1 = copy %c_90
+              } else {
+                %is_f4 = i64.eq %b0, %c_f4
+                if %is_f4 {
+                  %hi1 = copy %c_90
+                } else {
+                }
+              }
+            } else {
+              %rc = const -4
+            }
+          }
+        }
+      }
+
+      %has_seq = i64.ult %c0, %seq_len
+      if %has_seq {
+        // Validate 2nd byte b1 in [%lo1, %hi1)
+        %p1 = i64.add %start_pos, %c1
+        %has_b1 = i64.ult %p1, %in_len
+        if %has_b1 {
+          %b1 = buf.load.u8 %io, %p1
+          %b1_ge = i64.ule %lo1, %b1
+          %b1_lt = i64.ult %b1, %hi1
+          %b1_ok = i64.and %b1_ge, %b1_lt
+          if %b1_ok {
+            %is_len2 = i64.eq %seq_len, %c2
+            if %is_len2 {
+              %rc = i64.add %start_pos, %c2
+            } else {
+              // Validate 3rd byte b2 in [0x80, 0xC0)
+              %p2 = i64.add %start_pos, %c2
+              %has_b2 = i64.ult %p2, %in_len
+              if %has_b2 {
+                %b2 = buf.load.u8 %io, %p2
+                %b2_ge = i64.ule %c_80, %b2
+                %b2_lt = i64.ult %b2, %c_c0
+                %b2_ok = i64.and %b2_ge, %b2_lt
+                if %b2_ok {
+                  %is_len3 = i64.eq %seq_len, %c3
+                  if %is_len3 {
+                    %rc = i64.add %start_pos, %c3
+                  } else {
+                    // Validate 4th byte b3 in [0x80, 0xC0)
+                    %p3 = i64.add %start_pos, %c3
+                    %has_b3 = i64.ult %p3, %in_len
+                    if %has_b3 {
+                      %b3 = buf.load.u8 %io, %p3
+                      %b3_ge = i64.ule %c_80, %b3
+                      %b3_lt = i64.ult %b3, %c_c0
+                      %b3_ok = i64.and %b3_ge, %b3_lt
+                      if %b3_ok {
+                        %rc = i64.add %start_pos, %c4
+                      } else {
+                        %rc = const -7
+                      }
+                    } else {
+                      %rc = const -2
+                    }
+                  }
+                } else {
+                  %rc = const -6
+                }
+              } else {
+                %rc = const -2
+              }
+            }
+          } else {
+            %rc = const -5
+          }
+        } else {
+          %rc = const -2
+        }
+      } else {
+      }
+    }
+  } else {
+  }
+
+  ret %rc
+}

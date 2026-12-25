@@ -12409,6 +12409,7 @@ enum PromoteDifferentialProfile {
     Auto,
     Blake3Streaming,
     LmsVerify,
+    JsonUtf8,
     Generic,
 }
 
@@ -12416,6 +12417,7 @@ enum PromoteDifferentialProfile {
 enum ResolvedPromoteProfile {
     Blake3Streaming,
     LmsVerify,
+    JsonUtf8,
     Generic,
 }
 
@@ -12425,9 +12427,10 @@ impl PromoteDifferentialProfile {
             "auto" => Ok(Self::Auto),
             "blake3-streaming" => Ok(Self::Blake3Streaming),
             "lms-verify" => Ok(Self::LmsVerify),
+            "json-utf8" => Ok(Self::JsonUtf8),
             "generic" => Ok(Self::Generic),
             other => Err(CliError::usage(format!(
-                "unknown --profile `{other}` for `noble store promote` (expected auto, blake3-streaming, lms-verify, or generic)"
+                "unknown --profile `{other}` for `noble store promote` (expected auto, blake3-streaming, lms-verify, json-utf8, or generic)"
             ))),
         }
     }
@@ -12437,10 +12440,12 @@ impl PromoteDifferentialProfile {
             Self::Auto => match callee_name {
                 "noble_blake3_compress" => ResolvedPromoteProfile::Blake3Streaming,
                 "noble_keccak_f1600_perm" => ResolvedPromoteProfile::LmsVerify,
+                "noble_utf8_validate_core" => ResolvedPromoteProfile::JsonUtf8,
                 _ => ResolvedPromoteProfile::Generic,
             },
             Self::Blake3Streaming => ResolvedPromoteProfile::Blake3Streaming,
             Self::LmsVerify => ResolvedPromoteProfile::LmsVerify,
+            Self::JsonUtf8 => ResolvedPromoteProfile::JsonUtf8,
             Self::Generic => ResolvedPromoteProfile::Generic,
         }
     }
@@ -12834,6 +12839,363 @@ fn run_lms_verify_differential_suite(
     Ok(vectors_checked)
 }
 
+fn run_json_utf8_differential_suite(
+    original: &noble_ssa_ast::StoreWorldSsaProgram,
+    promoted: &noble_ssa_ast::StoreWorldSsaProgram,
+    callees: &BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram>,
+) -> Result<u64, CliError> {
+    const CTX_BASE: u64 = 0x1000_0000;
+    const IO_BASE: u64 = 0x2000_0000;
+    const OP_VALIDATE: u64 = 1;
+
+    let orig_ctx_len = original
+        .entry_pre()
+        .writable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 0)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(128))
+        .unwrap_or(128);
+    let prom_ctx_len = promoted
+        .entry_pre()
+        .writable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 0)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(128))
+        .unwrap_or(128);
+    let io_len = original
+        .entry_pre()
+        .writable_const
+        .iter()
+        .chain(original.entry_pre().readable_const.iter())
+        .find(|&&(idx, _)| idx == 1)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(65_536))
+        .unwrap_or(65_536);
+    let cmp_ctx_len = orig_ctx_len.min(prom_ctx_len);
+    let empty_callees: BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram> = BTreeMap::new();
+
+    struct JsonUtf8Vector<'a> {
+        label: &'a str,
+        op: u64,
+        len_override: Option<u64>,
+        bytes: &'a [u8],
+        expected_rc: i64,
+        check_rust_refs: bool,
+        expect_utf8_ok: bool,
+        expect_serde_ok: bool,
+    }
+
+    let vectors: [JsonUtf8Vector<'_>; 21] = [
+        JsonUtf8Vector {
+            label: "valid_ascii_string",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: br#""hello, noble world!""#,
+            expected_rc: 0,
+            check_rust_refs: true,
+            expect_utf8_ok: true,
+            expect_serde_ok: true,
+        },
+        JsonUtf8Vector {
+            label: "valid_utf8_2byte",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: "\"caf\u{00E9} \u{00DF} \u{03A9} \u{07FF}\"".as_bytes(),
+            expected_rc: 0,
+            check_rust_refs: true,
+            expect_utf8_ok: true,
+            expect_serde_ok: true,
+        },
+        JsonUtf8Vector {
+            label: "valid_utf8_3byte_boundaries",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: "\"\u{0800} \u{20AC} \u{4E2D}\u{6587} \u{D7FF} \u{E000} \u{FFFF}\"".as_bytes(),
+            expected_rc: 0,
+            check_rust_refs: true,
+            expect_utf8_ok: true,
+            expect_serde_ok: true,
+        },
+        JsonUtf8Vector {
+            label: "valid_utf8_4byte_boundaries",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: "\"\u{10000} \u{1F600} \u{1F680} \u{10FFFF}\"".as_bytes(),
+            expected_rc: 0,
+            check_rust_refs: true,
+            expect_utf8_ok: true,
+            expect_serde_ok: true,
+        },
+        JsonUtf8Vector {
+            label: "valid_escaped_quotes_and_unicode",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: br#""quote:\" slash:\\ solidus:\/ ctrl:\b\f\n\r\t hex:\u0041\u03B1\u20AC""#,
+            expected_rc: 0,
+            check_rust_refs: true,
+            expect_utf8_ok: true,
+            expect_serde_ok: true,
+        },
+        JsonUtf8Vector {
+            label: "valid_nested_objects_arrays_numbers_bools",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: "{\"k\u{00E9}y\":[0,-0,42,-3.14159,1e+10,-2.5E-4,true,false,null,{}],\"\u{1F680}\":{\"nested\":[[],{\"ok\":true}]}}".as_bytes(),
+            expected_rc: 0,
+            check_rust_refs: true,
+            expect_utf8_ok: true,
+            expect_serde_ok: true,
+        },
+        JsonUtf8Vector {
+            label: "valid_rfc8259_whitespace_and_literals",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: b" \t\r\n[ true , false , null , \"\" , {} ]\r\n\t ",
+            expected_rc: 0,
+            check_rust_refs: true,
+            expect_utf8_ok: true,
+            expect_serde_ok: true,
+        },
+        JsonUtf8Vector {
+            label: "reject_overlong_2byte_c0_af",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: b"\"a\xC0\xAFb\"",
+            expected_rc: -4,
+            check_rust_refs: true,
+            expect_utf8_ok: false,
+            expect_serde_ok: false,
+        },
+        JsonUtf8Vector {
+            label: "reject_stray_continuation_80",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: b"\"a\x80b\"",
+            expected_rc: -4,
+            check_rust_refs: true,
+            expect_utf8_ok: false,
+            expect_serde_ok: false,
+        },
+        JsonUtf8Vector {
+            label: "reject_overlong_3byte_e0_9f_bf",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: b"\"\xE0\x9F\xBF\"",
+            expected_rc: -4,
+            check_rust_refs: true,
+            expect_utf8_ok: false,
+            expect_serde_ok: false,
+        },
+        JsonUtf8Vector {
+            label: "reject_utf16_surrogate_ed_a0_80",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: b"\"\xED\xA0\x80\"",
+            expected_rc: -4,
+            check_rust_refs: true,
+            expect_utf8_ok: false,
+            expect_serde_ok: false,
+        },
+        JsonUtf8Vector {
+            label: "reject_overlong_4byte_f0_8f_bf_bf",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: b"\"\xF0\x8F\xBF\xBF\"",
+            expected_rc: -4,
+            check_rust_refs: true,
+            expect_utf8_ok: false,
+            expect_serde_ok: false,
+        },
+        JsonUtf8Vector {
+            label: "reject_above_u10ffff_f4_90_80_80",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: b"\"\xF4\x90\x80\x80\"",
+            expected_rc: -4,
+            check_rust_refs: true,
+            expect_utf8_ok: false,
+            expect_serde_ok: false,
+        },
+        JsonUtf8Vector {
+            label: "reject_invalid_lead_f5",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: b"\"\xF5\x80\x80\x80\"",
+            expected_rc: -4,
+            check_rust_refs: true,
+            expect_utf8_ok: false,
+            expect_serde_ok: false,
+        },
+        JsonUtf8Vector {
+            label: "reject_truncated_3byte_before_quote",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: b"\"\xE2\x82\"",
+            expected_rc: -4,
+            check_rust_refs: true,
+            expect_utf8_ok: false,
+            expect_serde_ok: false,
+        },
+        JsonUtf8Vector {
+            label: "reject_truncated_4byte_at_eof",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: b"\"\xF0\x9F\x98",
+            expected_rc: -2,
+            check_rust_refs: true,
+            expect_utf8_ok: false,
+            expect_serde_ok: false,
+        },
+        JsonUtf8Vector {
+            label: "reject_trailing_garbage",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: br#"{"a":1} trailing"#,
+            expected_rc: -3,
+            check_rust_refs: true,
+            expect_utf8_ok: true,
+            expect_serde_ok: false,
+        },
+        JsonUtf8Vector {
+            label: "reject_malformed_trailing_comma",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: b"[1, 2, ]",
+            expected_rc: -3,
+            check_rust_refs: true,
+            expect_utf8_ok: true,
+            expect_serde_ok: false,
+        },
+        JsonUtf8Vector {
+            label: "reject_malformed_leading_zero_number",
+            op: OP_VALIDATE,
+            len_override: None,
+            bytes: b"01",
+            expected_rc: -5,
+            check_rust_refs: true,
+            expect_utf8_ok: true,
+            expect_serde_ok: false,
+        },
+        JsonUtf8Vector {
+            label: "reject_unknown_op_99",
+            op: 99,
+            len_override: None,
+            bytes: b"{}",
+            expected_rc: -44,
+            check_rust_refs: false,
+            expect_utf8_ok: true,
+            expect_serde_ok: true,
+        },
+        JsonUtf8Vector {
+            label: "reject_oversized_len_65537",
+            op: OP_VALIDATE,
+            len_override: Some(65_537),
+            bytes: b"{}",
+            expected_rc: -1,
+            check_rust_refs: false,
+            expect_utf8_ok: true,
+            expect_serde_ok: true,
+        },
+    ];
+
+    let mut vectors_checked: u64 = 0;
+    for vec_case in &vectors {
+        if vec_case.check_rust_refs {
+            let rust_utf8_ok = std::str::from_utf8(vec_case.bytes).is_ok();
+            let rust_serde_ok = serde_json::from_slice::<serde_json::Value>(vec_case.bytes).is_ok();
+            if rust_utf8_ok != vec_case.expect_utf8_ok {
+                return Err(CliError::fail(
+                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                    format!(
+                        "{}: Rust str::from_utf8 expectation mismatch (got {rust_utf8_ok}, expected {})",
+                        vec_case.label, vec_case.expect_utf8_ok
+                    ),
+                ));
+            }
+            if rust_serde_ok != vec_case.expect_serde_ok {
+                return Err(CliError::fail(
+                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                    format!(
+                        "{}: Rust serde_json expectation mismatch (got {rust_serde_ok}, expected {})",
+                        vec_case.label, vec_case.expect_serde_ok
+                    ),
+                ));
+            }
+            if (vec_case.expected_rc == 0) != rust_serde_ok {
+                return Err(CliError::fail(
+                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                    format!(
+                        "{}: expected_rc={} disagrees with Rust serde_json={rust_serde_ok}",
+                        vec_case.label, vec_case.expected_rc
+                    ),
+                ));
+            }
+        }
+
+        let mut orig_regions = [
+            PromoteMemRegion::new(CTX_BASE, orig_ctx_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+        let mut prom_regions = [
+            PromoteMemRegion::new(CTX_BASE, prom_ctx_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+
+        // Fill trailing %io beyond payload with 0xA5 sentinel to prove neither kernel reads past %len.
+        orig_regions[1].bytes.fill(0xA5);
+        let copy_len = vec_case.bytes.len().min(io_len);
+        orig_regions[1].bytes[..copy_len].copy_from_slice(&vec_case.bytes[..copy_len]);
+        let io_snapshot = orig_regions[1].bytes.clone();
+        prom_regions[1].bytes.copy_from_slice(&io_snapshot);
+
+        let len_arg = vec_case
+            .len_override
+            .unwrap_or_else(|| u64::try_from(vec_case.bytes.len()).unwrap_or(0));
+        let orig_rc = promote_eval_prog(
+            original,
+            [CTX_BASE, IO_BASE, vec_case.op, len_arg],
+            &mut orig_regions,
+            &empty_callees,
+            0,
+        )?;
+        let prom_rc = promote_eval_prog(
+            promoted,
+            [CTX_BASE, IO_BASE, vec_case.op, len_arg],
+            &mut prom_regions,
+            callees,
+            0,
+        )?;
+
+        let expected_u64 = vec_case.expected_rc as u64;
+        if orig_rc != expected_u64 || prom_rc != expected_u64 {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!(
+                    "{}: return mismatch (expected={}, original={}, promoted={})",
+                    vec_case.label, vec_case.expected_rc, orig_rc as i64, prom_rc as i64
+                ),
+            ));
+        }
+        if orig_regions[0].bytes[..cmp_ctx_len] != prom_regions[0].bytes[..cmp_ctx_len] {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!(
+                    "{}: ctx state buffer [0..{cmp_ctx_len}) diverged",
+                    vec_case.label
+                ),
+            ));
+        }
+        if orig_regions[1].bytes != io_snapshot || prom_regions[1].bytes != io_snapshot {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{}: read-only io buffer was mutated", vec_case.label),
+            ));
+        }
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    Ok(vectors_checked)
+}
+
 fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     use noble_store_core::reflective_ablation::{
         compute_candidate_spec_id, compute_promotion_receipt_blake3, compute_why_provenance_blake3,
@@ -12898,7 +13260,7 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: noble store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--profile <auto|blake3-streaming|lms-verify|generic>] [--json]"
+                    "usage: noble store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--profile <auto|blake3-streaming|lms-verify|json-utf8|generic>] [--json]"
                 );
                 return Ok(());
             }
@@ -13048,6 +13410,9 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
         ResolvedPromoteProfile::LmsVerify => {
             run_lms_verify_differential_suite(&original_prog, &promoted_prog, &callee_store)?
         }
+        ResolvedPromoteProfile::JsonUtf8 => {
+            run_json_utf8_differential_suite(&original_prog, &promoted_prog, &callee_store)?
+        }
         ResolvedPromoteProfile::Generic => {
             run_generic_store_differential_suite(&original_prog, &promoted_prog, &callee_store)?
         }
@@ -13103,6 +13468,13 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
             5u64,
             vec![
                 "Inline 3x duplication of 24-round Keccak-f[1600] permutation loops and FIPS 202 tables inside lms_verify.nssa (bloats proof surface and duplicates keccak_f1600.nssa)".to_string(),
+                "Untrusted macro or preprocessor expansion outside the .nssa waist (breaks alpha-normalized call_sw BLAKE3 identity)".to_string(),
+            ],
+        ),
+        ResolvedPromoteProfile::JsonUtf8 => (
+            3u64,
+            vec![
+                "Inline duplication of the RFC 3629 multi-byte UTF-8 validation DFA across utf8_validate_simd.nssa, utf8_validate.nssa, and json_scan_validate.nssa (bloats proof surface and risks subtle surrogate/overlong drift)".to_string(),
                 "Untrusted macro or preprocessor expansion outside the .nssa waist (breaks alpha-normalized call_sw BLAKE3 identity)".to_string(),
             ],
         ),
