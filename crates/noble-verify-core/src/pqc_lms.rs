@@ -21,8 +21,8 @@ const _: () = assert!(
         && LMS_PUBKEY_BYTES == cl::LMS_PUBKEY_BYTES
         && LMS_SIGNATURE_BYTES == cl::LMS_SIGNATURE_BYTES
 );
+pub const LMS_ALGORITHM_LABEL: &str = "LMS_SHAKE_M32_H5+LMOTS_SHAKE_N32_W8";
 pub_strs!(
-    LMS_ALGORITHM_LABEL = "LMS_SHAKE_M32_H5+LMOTS_SHAKE_N32_W8",
     LMS_DOSSIER_APPROVAL_SIGNATURE_KIND = "lms_shake_m32_h5_cnsa2",
     HSS_DOSSIER_APPROVAL_SIGNATURE_KIND_H5 = "hss_l2_lms_shake_m32_h5_cnsa2",
     HSS_DOSSIER_APPROVAL_SIGNATURE_KIND_H10 = "hss_l2_lms_shake_m32_h10_cnsa2",
