@@ -6,74 +6,65 @@ use std::{
     fmt::Display,
     fs,
     num::Wrapping as W,
-    path::{Path, PathBuf},
+    path::{Path, PathBuf as Pb},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
 include!(concat!(env!("OUT_DIR"), "/verifier_pins.rs"));
-pub const NOBLE_TOOLCHAIN_DIR_ENV: &str = "NOBLE_TOOLCHAIN_DIR";
-pub const DEFAULT_PROOF_DIR: &str = "verification/gpu-lower/proofs";
+pub const NOBLE_TOOLCHAIN_DIR_ENV: SS = "NOBLE_TOOLCHAIN_DIR";
+pub const DEFAULT_PROOF_DIR: SS = "verification/gpu-lower/proofs";
 pub const DEFAULT_LEAN_TIMEOUT_MS: u64 = 30_000;
-const E_UA: &str = "E_PCC_LEAN_UNANCHORED_PATH";
-const E_UN: &str = "E_PCC_LEAN_UNAVAILABLE";
-const E_IND: &str = "E_PCC_INDEPENDENT_KERNEL_FAILED";
-const E_TMP: &str = "E_PCC_TEMP_IO";
-const PFX435: &str = PINNED_LEAN_435_STORE_PREFIX;
-const NIX: &str = "/nix/store/";
+macro_rules! cs {
+    ($($n:ident = $v:expr),+ $(,)?) => { $(const $n: SS = $v;)+ };
+}
+cs!(
+    E_UA = "E_PCC_LEAN_UNANCHORED_PATH",
+    E_UN = "E_PCC_LEAN_UNAVAILABLE",
+    E_IND = "E_PCC_INDEPENDENT_KERNEL_FAILED",
+    E_TMP = "E_PCC_TEMP_IO",
+    PFX435 = PINNED_LEAN_435_STORE_PREFIX,
+    NIX = "/nix/store/"
+);
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+type S = String;
+type SS = &'static str;
+type O<T> = Option<T>;
 type Env = ToolchainSearchEnv;
 type Opt = LeanTrustOptions;
 type Vlt = VerifiedLeanToolchain;
 type Vik = VerifiedIndependentKernelTools;
-fn er<T, E: Display>(r: Result<T, E>, c: &str, p: &Path) -> ElfRes<T> {
+fn er<T, E: Display>(r: Result<T, E>, c: SS, p: &Path) -> ElfRes<T> {
     r.map_err(|e| elf_err(c, format!("`{}`: {e}", p.display())))
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LeanTrustOptions {
-    pub expected_lean_blake3: Option<String>,
-    pub expected_libleanshared_blake3: Option<String>,
-    pub expected_lean_sha256: Option<String>,
-    pub expected_libleanshared_sha256: Option<String>,
-    pub allow_unpinned_lean: bool,
-    pub allow_unpinned_semantics: bool,
-    pub expected_source_closure: Option<String>,
-    pub expected_olean_blake3: BTreeMap<String, String>,
-    pub require_pinned_oleans: bool,
-    pub allow_unpinned_base_cache: bool,
+macro_rules! pstruct {
+    ($(#[$m:meta])* $n:ident { $($($f:ident),+ : $t:ty;)+ }) => {
+        $(#[$m])* pub struct $n { $($(pub $f: $t,)+)+ }
+    };
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ToolchainSearchEnv {
-    pub toolchain_dir: Option<PathBuf>,
-    pub path_dirs: Vec<PathBuf>,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedLeanToolchain {
-    pub lean_bin: PathBuf,
-    pub lean_binary_blake3: String,
-    pub lean_binary_sha256: String,
-    pub libleanshared_path: Option<PathBuf>,
-    pub libleanshared_blake3: String,
-    pub libleanshared_sha256: String,
-    pub libinit_shared_path: Option<PathBuf>,
-    pub libinit_shared_blake3: String,
-    pub libinit_shared_sha256: String,
-    pub nix_store_anchored: bool,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedIndependentKernelTools {
-    pub leanexport_bin: PathBuf,
-    pub leanexport_blake3: String,
-    pub leanexport_sha256: String,
-    pub nanoda_bin: PathBuf,
-    pub nanoda_blake3: String,
-    pub nanoda_sha256: String,
-    pub con_ron_bin: PathBuf,
-    pub con_ron_blake3: String,
-    pub con_ron_sha256: String,
-    pub leanchecker_paranoid_bin: PathBuf,
-    pub leanchecker_paranoid_blake3: String,
-    pub leanchecker_paranoid_sha256: String,
-}
+pstruct!(#[derive(Clone, Debug, Default, PartialEq, Eq)] LeanTrustOptions {
+    expected_lean_blake3, expected_libleanshared_blake3, expected_lean_sha256,
+        expected_libleanshared_sha256, expected_source_closure: O<S>;
+    allow_unpinned_lean, allow_unpinned_semantics, require_pinned_oleans,
+        allow_unpinned_base_cache: bool;
+    expected_olean_blake3: BTreeMap<S, S>;
+});
+pstruct!(#[derive(Clone, Debug, Default, PartialEq, Eq)] ToolchainSearchEnv {
+    toolchain_dir: O<Pb>;
+    path_dirs: Vec<Pb>;
+});
+pstruct!(#[derive(Clone, Debug, PartialEq, Eq)] VerifiedLeanToolchain {
+    lean_bin: Pb;
+    lean_binary_blake3, lean_binary_sha256, libleanshared_blake3, libleanshared_sha256,
+        libinit_shared_blake3, libinit_shared_sha256: S;
+    libleanshared_path, libinit_shared_path: O<Pb>;
+    nix_store_anchored: bool;
+});
+pstruct!(#[derive(Clone, Debug, PartialEq, Eq)] VerifiedIndependentKernelTools {
+    leanexport_bin, nanoda_bin, con_ron_bin, leanchecker_paranoid_bin: Pb;
+    leanexport_blake3, leanexport_sha256, nanoda_blake3, nanoda_sha256,
+        con_ron_blake3, con_ron_sha256, leanchecker_paranoid_blake3,
+        leanchecker_paranoid_sha256: S;
+});
 #[cfg(unix)]
 pub fn set_mode_checked(p: &Path, m: u32) -> ElfRes<()> {
     er(
@@ -83,7 +74,7 @@ pub fn set_mode_checked(p: &Path, m: u32) -> ElfRes<()> {
     )
 }
 #[cfg(not(unix))]
-pub fn set_mode_checked(_p: &Path, _m: u32) -> ElfRes<()> {
+pub fn set_mode_checked(_: &Path, _: u32) -> ElfRes<()> {
     Ok(())
 }
 pub fn apply_scrubbed_lean_env_with_paths(
@@ -114,35 +105,46 @@ pub fn apply_scrubbed_lean_env_with_paths(
         }
     }
 }
+const fn rt(n: u128, e: u32) -> u32 {
+    let (mut a, mut b) = (0u128, 1 << 36);
+    while a < b {
+        let m = (a + b + 1) / 2;
+        if m.pow(e) <= n << (32 * e) {
+            a = m;
+        } else {
+            b = m - 1;
+        }
+    }
+    a as u32
+}
+const SHA_HK: ([u32; 8], [u32; 64]) = {
+    let (mut h, mut k, mut p, mut i) = ([0; 8], [0; 64], 2u128, 0);
+    while i < 64 {
+        let mut d = 2;
+        while d * d <= p && p % d != 0 {
+            d += 1;
+        }
+        if d * d > p {
+            k[i] = rt(p, 3);
+            if i < 8 {
+                h[i] = rt(p, 2);
+            }
+            i += 1;
+        }
+        p += 1;
+    }
+    (h, k)
+};
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let (mut h, mut out) = (
-        [
-            0x6a09e667u32,
-            0xbb67ae85,
-            0x3c6ef372,
-            0xa54ff53a,
-            0x510e527f,
-            0x9b05688c,
-            0x1f83d9ab,
-            0x5be0cd19,
-        ]
-        .map(W),
-        [0u8; 32],
-    );
-    let r = |x: W<u32>, n| W(x.0.rotate_right(n));
-    let comp = |st: &mut [W<u32>; 8], blk: &[u8]| {
+    let (mut h, mut out, r) = (SHA_HK.0.map(W), [0u8; 32], |x: W<u32>, a, b, c| {
+        W(x.0.rotate_right(a) ^ x.0.rotate_right(b) ^ x.0.rotate_right(c))
+    });
+    let (rem, mut t) = (data.chunks_exact(64).remainder(), [0u8; 128]);
+    let n = if rem.len() < 56 { 64 } else { 128 };
+    t[..rem.len()].copy_from_slice(rem);
+    t[rem.len()] = 0x80;
+    t[n - 8..n].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
+    for blk in data.chunks_exact(64).chain(t[..n].chunks_exact(64)) {
         let mut w = [W(0u32); 64];
         for (i, c) in blk.chunks_exact(4).enumerate() {
             w[i] = W(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
@@ -150,37 +152,29 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         for i in 16..64 {
             let (a, b) = (w[i - 15], w[i - 2]);
             w[i] = w[i - 16]
-                + (r(a, 7) ^ r(a, 18) ^ (a >> 3))
+                + (W(a.0.rotate_right(7) ^ a.0.rotate_right(18)) ^ (a >> 3))
                 + w[i - 7]
-                + (r(b, 17) ^ r(b, 19) ^ (b >> 10));
+                + (W(b.0.rotate_right(17) ^ b.0.rotate_right(19)) ^ (b >> 10));
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *st;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
         for i in 0..64 {
-            let t1 = hh + (r(e, 6) ^ r(e, 11) ^ r(e, 25)) + ((e & f) ^ ((!e) & g)) + W(K[i]) + w[i];
-            let t2 = (r(a, 2) ^ r(a, 13) ^ r(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+            let t1 = hh + r(e, 6, 11, 25) + ((e & f) ^ ((!e) & g)) + W(SHA_HK.1[i]) + w[i];
+            let t2 = r(a, 2, 13, 22) + ((a & b) ^ (a & c) ^ (b & c));
             (hh, g, f, e, d, c, b, a) = (g, f, e, d + t1, c, b, a, t1 + t2);
         }
-        for (dst, add) in st.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *dst += add;
         }
-    };
-    let (rem, mut t) = (data.chunks_exact(64).remainder(), [0u8; 128]);
-    let n = if rem.len() < 56 { 64 } else { 128 };
-    t[..rem.len()].copy_from_slice(rem);
-    t[rem.len()] = 0x80;
-    t[n - 8..n].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
-    for b in data.chunks_exact(64).chain(t[..n].chunks_exact(64)) {
-        comp(&mut h, b);
     }
     for (i, w) in h.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&w.0.to_be_bytes());
     }
     out
 }
-pub fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_hex(data: &[u8]) -> S {
     bytes_to_hex(&sha256_bytes(data))
 }
-pub fn hash_file_blake3_hex(p: &Path) -> ElfRes<String> {
+pub fn hash_file_blake3_hex(p: &Path) -> ElfRes<S> {
     let mut h = blake3::Hasher::new();
     er(
         h.update_reader(&mut er(fs::File::open(p), E_UN, p)?),
@@ -189,10 +183,10 @@ pub fn hash_file_blake3_hex(p: &Path) -> ElfRes<String> {
     )?;
     Ok(h.finalize().to_hex().to_string())
 }
-pub fn hash_file_sha256_hex(p: &Path) -> ElfRes<String> {
+pub fn hash_file_sha256_hex(p: &Path) -> ElfRes<S> {
     Ok(sha256_hex(&er(fs::read(p), E_UN, p)?))
 }
-pub fn normalize_hash_64_hex(raw: &str, flag: &str) -> ElfRes<String> {
+pub fn normalize_hash_64_hex(raw: &str, flag: &str) -> ElfRes<S> {
     let t = raw.trim().to_ascii_lowercase();
     ensure_elf!(
         t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -201,24 +195,18 @@ pub fn normalize_hash_64_hex(raw: &str, flag: &str) -> ElfRes<String> {
     );
     Ok(t)
 }
-pub fn resolve_portable_tool_path(
-    tool: &str,
-    explicit: Option<&Path>,
-    sibling: Option<&Path>,
-    env: &Env,
-) -> PathBuf {
+pub fn resolve_portable_tool_path(tool: &str, exp: O<&Path>, sib: O<&Path>, env: &Env) -> Pb {
     let ne = |p: &Path| !p.as_os_str().is_empty();
-    if let Some(p) = explicit
-        .filter(|p| ne(p) && !(tool == "lean" && *p == Path::new(PINNED_LEAN_435_BINARY_PATH)))
+    if let Some(p) =
+        exp.filter(|p| ne(p) && !(tool == "lean" && *p == Path::new(PINNED_LEAN_435_BINARY_PATH)))
     {
-        return p.to_path_buf();
+        return p.into();
     }
     if let Some(d) = env.toolchain_dir.as_deref().filter(|d| ne(d)) {
         return d.join("bin").join(tool);
     }
-    let ex = |p: &PathBuf| p.symlink_metadata().is_ok();
-    sibling
-        .and_then(Path::parent)
+    let ex = |p: &Pb| p.symlink_metadata().is_ok();
+    sib.and_then(Path::parent)
         .map(|d| d.join(tool))
         .filter(ex)
         .or_else(|| {
@@ -230,10 +218,10 @@ pub fn resolve_portable_tool_path(
         })
         .unwrap_or_else(|| Path::new(PFX435).join("bin").join(tool))
 }
-pub fn resolve_default_lean_bin(env: &Env) -> PathBuf {
+pub fn resolve_default_lean_bin(env: &Env) -> Pb {
     resolve_portable_tool_path("lean", None, None, env)
 }
-fn verify_relocated(path: &Path, lbl: &str) -> ElfRes<PathBuf> {
+fn verify_relocated(path: &Path, lbl: &str) -> ElfRes<Pb> {
     let reg = |p: &Path| -> ElfRes<fs::Metadata> {
         let m = er(fs::symlink_metadata(p), E_UA, p)?;
         let ft = m.file_type();
@@ -249,7 +237,7 @@ fn verify_relocated(path: &Path, lbl: &str) -> ElfRes<PathBuf> {
     );
     reg(path)?;
     let abs = if path.is_absolute() {
-        path.to_path_buf()
+        path.into()
     } else {
         er(fs::canonicalize(path), E_UA, path)?
     };
@@ -282,7 +270,7 @@ fn verify_relocated(path: &Path, lbl: &str) -> ElfRes<PathBuf> {
     }
     Ok(abs)
 }
-pub fn verify_nix_store_anchored_path(p: &Path, pfx: &str, lbl: &str) -> ElfRes<PathBuf> {
+pub fn verify_nix_store_anchored_path(p: &Path, pfx: &str, lbl: &str) -> ElfRes<Pb> {
     let (i435, s) = (pfx == PFX435, p.to_string_lossy());
     if i435 && !s.starts_with(NIX) {
         return verify_relocated(p, lbl);
@@ -296,12 +284,12 @@ pub fn verify_nix_store_anchored_path(p: &Path, pfx: &str, lbl: &str) -> ElfRes<
 fn verify_digests(
     p: &Path,
     lbl: &str,
-    code: &str,
-    eb3: Option<&str>,
-    esha: Option<&str>,
+    code: SS,
+    eb3: O<&str>,
+    esha: O<&str>,
     pb3: &str,
     psha: &str,
-) -> ElfRes<(String, String)> {
+) -> ElfRes<(S, S)> {
     let me = |e: super::PccElfError| elf_err(code, e.message);
     let b3 = hash_file_blake3_hex(p).map_err(me)?;
     let sha = if b3 == pb3 {
@@ -309,9 +297,9 @@ fn verify_digests(
     } else {
         hash_file_sha256_hex(p).map_err(me)?
     };
-    for (alg, act, exp_opt) in [("BLAKE3", &b3, eb3), ("SHA-256", &sha, esha)] {
-        if let Some(exp) = exp_opt {
-            ensure_elf!(act == exp, code, "{lbl} {alg} {act} != {exp}");
+    for (act, exp_o) in [(&b3, eb3), (&sha, esha)] {
+        if let Some(exp) = exp_o {
+            ensure_elf!(act == exp, code, "{lbl}");
         }
     }
     Ok((b3, sha))
@@ -319,14 +307,14 @@ fn verify_digests(
 fn verify_sibling_so(
     paths: &[&Path],
     so: &str,
-    code: &str,
-    eb3: Option<&str>,
-    esha: Option<&str>,
+    code: SS,
+    eb3: O<&str>,
+    esha: O<&str>,
     pb3: &str,
     psha: &str,
-    anchor: Option<&str>,
-) -> ElfRes<(Option<PathBuf>, String, String)> {
-    let mut ex = Vec::new();
+    anchor: O<&str>,
+) -> ElfRes<(O<Pb>, S, S)> {
+    let mut ex = vec![];
     for p in paths {
         if let Some(c) = p
             .parent()
@@ -337,27 +325,20 @@ fn verify_sibling_so(
             ex.push(c);
         }
     }
-    let (pinned, mut vb3, mut vsha) = (
-        eb3.is_some() || esha.is_some(),
-        String::new(),
-        String::new(),
-    );
+    let (pin, mut vb3, mut vsha) = (eb3.is_some() || esha.is_some(), S::new(), S::new());
     if ex.is_empty() {
-        ensure_elf!(!pinned, code, "missing {so}");
+        ensure_elf!(!pin, code, "{so}");
         return Ok((None, vb3, vsha));
     }
-    if pinned {
-        for lp in &ex {
-            (vb3, vsha) = verify_digests(lp, so, code, eb3, esha, pb3, psha)?;
-        }
-    } else {
-        (vb3, vsha) = verify_digests(&ex[0], so, code, None, None, pb3, psha).unwrap_or_default();
+    for lp in if pin { &ex[..] } else { &ex[..1] } {
+        let r = verify_digests(lp, so, code, eb3, esha, pb3, psha);
+        (vb3, vsha) = if pin { r? } else { r.unwrap_or_default() };
     }
-    let first = ex.swap_remove(0);
+    let f = ex.swap_remove(0);
     Ok((
         Some(match anchor {
-            Some(pfx) => verify_nix_store_anchored_path(&first, pfx, so)?,
-            None => first,
+            Some(pfx) => verify_nix_store_anchored_path(&f, pfx, so)?,
+            None => f,
         }),
         vb3,
         vsha,
@@ -374,12 +355,12 @@ pub fn resolve_and_verify_lean_toolchain_with_env(lb: &Path, t: &Opt, env: &Env)
         PINNED_LIBLEANSHARED_435_BLAKE3,
         PINNED_LIBINIT_SHARED_435_BLAKE3,
     );
-    let oh = |v: &Option<String>, fl| {
+    let oh = |v: &O<S>, fl| {
         v.as_deref()
             .map(|e| normalize_hash_64_hex(e, &format!("--expected-{fl}")))
             .transpose()
     };
-    ensure_elf!(res.exists(), E_UN, "missing `{}`", res.display());
+    ensure_elf!(res.exists(), E_UN, "{}", res.display());
     let (els, elbs) = (
         oh(&t.expected_lean_sha256, "lean-sha256")?,
         oh(&t.expected_libleanshared_sha256, "libleanshared-sha256")?,
@@ -448,9 +429,9 @@ pub fn resolve_and_verify_independent_kernel_tools_with_env(
     env: &Env,
 ) -> ElfRes<Vik> {
     let unp = t.allow_unpinned_lean;
-    let vt = |nm: &str, eb3: &str, esha: &str| -> ElfRes<(PathBuf, String, String)> {
+    let vt = |nm: &str, eb3: &str, esha: &str| -> ElfRes<(Pb, S, S)> {
         let p = resolve_portable_tool_path(nm, None, Some(lb), env);
-        ensure_elf!(p.is_file(), E_IND, "missing `{}`", p.display());
+        ensure_elf!(p.is_file(), E_IND, "{}", p.display());
         let (b3, sha) = verify_digests(&p, nm, E_IND, (!unp).then_some(eb3), None, eb3, esha)?;
         Ok((
             if unp {
@@ -462,7 +443,7 @@ pub fn resolve_and_verify_independent_kernel_tools_with_env(
             sha,
         ))
     };
-    let [(a0, a1, a2), (b0, b1, b2), (c0, c1, c2), (d0, d1, d2)] = [
+    let (a, b, c, d) = (
         vt(
             "leanexport",
             PINNED_LEANEXPORT_435_BLAKE3,
@@ -483,20 +464,20 @@ pub fn resolve_and_verify_independent_kernel_tools_with_env(
             PINNED_LEANCHECKER_PARANOID_435_BLAKE3,
             PINNED_LEANCHECKER_PARANOID_435_SHA256,
         )?,
-    ];
+    );
     Ok(Vik {
-        leanexport_bin: a0,
-        leanexport_blake3: a1,
-        leanexport_sha256: a2,
-        nanoda_bin: b0,
-        nanoda_blake3: b1,
-        nanoda_sha256: b2,
-        con_ron_bin: c0,
-        con_ron_blake3: c1,
-        con_ron_sha256: c2,
-        leanchecker_paranoid_bin: d0,
-        leanchecker_paranoid_blake3: d1,
-        leanchecker_paranoid_sha256: d2,
+        leanexport_bin: a.0,
+        leanexport_blake3: a.1,
+        leanexport_sha256: a.2,
+        nanoda_bin: b.0,
+        nanoda_blake3: b.1,
+        nanoda_sha256: b.2,
+        con_ron_bin: c.0,
+        con_ron_blake3: c.1,
+        con_ron_sha256: c.2,
+        leanchecker_paranoid_bin: d.0,
+        leanchecker_paranoid_blake3: d.1,
+        leanchecker_paranoid_sha256: d.2,
     })
 }
 #[cfg(unix)]
@@ -512,13 +493,13 @@ pub fn current_effective_uid() -> ElfRes<u32> {
     }
     fs::metadata("/proc/self")
         .map(|m| m.uid())
-        .map_err(|e| elf_err("E_PCC_CACHE_IO", format!("euid: {e}")))
+        .map_err(|e| elf_err("E_PCC_CACHE_IO", format!("{e}")))
 }
 #[cfg(not(unix))]
 pub fn current_effective_uid() -> ElfRes<u32> {
     Ok(0)
 }
-pub fn create_unique_private_sandbox_root(parent: &Path, pfx: &str) -> ElfRes<PathBuf> {
+pub fn create_unique_private_sandbox_root(parent: &Path, pfx: &str) -> ElfRes<Pb> {
     for a in 0u64..16 {
         let (cand, mut b) = (
             parent.join(format!(
@@ -541,5 +522,5 @@ pub fn create_unique_private_sandbox_root(parent: &Path, pfx: &str) -> ElfRes<Pa
             Err(e) => bail_elf!(E_TMP, "{}: {e}", cand.display()),
         }
     }
-    bail_elf!(E_TMP, "nonce exhausted {}", parent.display())
+    bail_elf!(E_TMP, "{}", parent.display())
 }

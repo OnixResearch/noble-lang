@@ -21,40 +21,31 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
     fs,
-    io::{BufRead as _, BufReader, BufWriter, Cursor, Read, Write},
+    io::{BufRead as _, BufReader, Cursor, Read, Write},
     iter::once,
     mem::replace,
-    path::{Path, PathBuf},
+    path::{Path, PathBuf as Pb},
     process::{Command, Stdio},
     sync::Arc,
     thread,
 };
-type S = String;
-type B3 = [u8; 32];
-type Set = BTreeSet<u32>;
-type Bnd = OptionBTargetBinding;
-type Voe = VerifiedOptionBExport;
-type Sef = SealedExportFile;
-type Sa = OptionBStatementAuthority;
-type Pbc = OptionBPinnedBaseClosure;
-type Vd = VerificationDepth;
-type Pol = OptionBSandboxPolicy;
-type Ver = OptionBReplayVerdict;
-type Val = OptionBExpectedDefValue;
-type Dk = ExportDeclKind;
-type Eph = EphemeralPrivateDir;
-type Pr = PreflightReport;
-type Dag = ExportDag;
-type Ptc = PinnedToolchain;
-type Sse = SealedSandboxExport;
-type Seb = SandboxExportBytes;
-type Ast = OptionBExprAst;
+macro_rules! ta { ($($a:ident = $t:ty),+) => { $(type $a = $t;)+ }; }
+type O<T> = Option<T>;
+type V<T> = Vec<T>;
+ta!(
+    S = String, SS = &'static str, B3 = [u8; 32], Set = BTreeSet<u32>,
+    Bnd = OptionBTargetBinding, Voe = VerifiedOptionBExport, Sef = SealedExportFile,
+    Sa = OptionBStatementAuthority, Pbc = OptionBPinnedBaseClosure, Vd = VerificationDepth,
+    Pol = OptionBSandboxPolicy, Ver = OptionBReplayVerdict, Val = OptionBExpectedDefValue,
+    Dk = ExportDeclKind, Eph = EphemeralPrivateDir, Pr = PreflightReport, Dag = ExportDag,
+    Ptc = PinnedToolchain, Sse = SealedSandboxExport, Seb = SandboxExportBytes, Ast = OptionBExprAst
+);
 pub type OptionBSandboxError = ReleaseDenial;
 pub type OptionBExprAst = OptionBNoStdExprAst;
-pub const OPTB_PREFLIGHT_DIGEST_DOMAIN: &str = "noble-optb-preflight/v1";
+pub const OPTB_PREFLIGHT_DIGEST_DOMAIN: SS = "noble-optb-preflight/v1";
 pub const MAX_OPTB_NDJSON_LINE_BYTES: usize = 16 << 20;
 macro_rules! bdef {
-    ($($n:ident = $s:literal),+ $(,)?) => { $(pub const $n: &str = concat!("noble_optb_", $s);)+ };
+    ($($n:ident = $s:literal),+ $(,)?) => { $(pub const $n: SS = concat!("noble_optb_", $s);)+ };
 }
 bdef!(
     OPTB_BINDING_DEF_SPEC_ID = "spec_id",
@@ -63,8 +54,8 @@ bdef!(
     OPTB_BINDING_DEF_CANDIDATE_SSA = "candidate_ssa_blake3",
     OPTB_BINDING_DEF_ARTIFACT = "artifact_blake3"
 );
-pub const PINNED_PERMITTED_AXIOM_MERKLE_PINS: [(&str, &str); 3] = NOSTD_PINNED_PERMITTED_AXIOM_PINS;
-pub const E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX: &str = "E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX";
+pub const PINNED_PERMITTED_AXIOM_MERKLE_PINS: [(SS, SS); 3] = NOSTD_PINNED_PERMITTED_AXIOM_PINS;
+pub const E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX: SS = "E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX";
 pub_codes!(
     E_OPTB_UNBOUND_NONBASE_CONST,
     E_OPTB_EXPECTED_DEF_VALUE_MISMATCH,
@@ -77,17 +68,20 @@ macro_rules! oe {
         concat!("E_OPTB_", $s)
     };
 }
-const E_SET: &str = oe!("SANDBOX_SETUP_FAILED");
-const E_ESC: &str = oe!("SANDBOX_ESCAPE_OR_FAILED");
-const E_RLIM: &str = oe!("SANDBOX_RESOURCE_LIMIT");
-const E_EXP: &str = oe!("EXPORT_INVALID");
-const E_BIND: &str = oe!("BINDING_MISMATCH");
-const E_UNPIN: &str = oe!("UNPINNED_BASE_DECL");
-const E_SEAL: &str = oe!("SEALED_EXPORT_TAMPERED");
-const E_CROSS: &str = oe!("FORBIDDEN_CROSSING_ARTIFACT");
-const E_POL: &str = oe!("INVALID_POLICY");
-const E_QUOTA: &str = oe!("EXPORT_QUOTA_EXCEEDED");
-const E_PROP: &str = oe!("PROPOSITION_MISMATCH");
+macro_rules! cs { ($($n:ident = $s:literal),+ $(,)?) => { $(const $n: SS = oe!($s);)+ }; }
+cs!(
+    E_SET = "SANDBOX_SETUP_FAILED",
+    E_ESC = "SANDBOX_ESCAPE_OR_FAILED",
+    E_RLIM = "SANDBOX_RESOURCE_LIMIT",
+    E_EXP = "EXPORT_INVALID",
+    E_BIND = "BINDING_MISMATCH",
+    E_UNPIN = "UNPINNED_BASE_DECL",
+    E_SEAL = "SEALED_EXPORT_TAMPERED",
+    E_CROSS = "FORBIDDEN_CROSSING_ARTIFACT",
+    E_POL = "INVALID_POLICY",
+    E_QUOTA = "EXPORT_QUOTA_EXCEEDED",
+    E_PROP = "PROPOSITION_MISMATCH"
+);
 macro_rules! ob_get {
     (c [$($n:ident),+]: $t:ty; $($r:tt)*) => { $(pub const fn $n(&self) -> $t { self.$n })+ ob_get!($($r)*); };
     (r [$($n:ident),+]: $t:ty; $($r:tt)*) => { $(pub fn $n(&self) -> &$t { &self.$n })+ ob_get!($($r)*); };
@@ -96,23 +90,23 @@ macro_rules! ob_get {
 fn has_w(l: &str, w: &str) -> bool {
     l.split(' ').any(|x| x == w)
 }
-fn ok(c: bool, e: &'static str, m: &str) -> RRes<()> {
+fn ok(c: bool, e: SS, m: &str) -> RRes<()> {
     c.then_some(()).ok_or_else(|| dn(e, m))
 }
-fn er<T, E: Display>(r: Result<T, E>, c: &'static str, w: &str) -> RRes<T> {
+fn er<T, E: Display>(r: Result<T, E>, c: SS, w: &str) -> RRes<T> {
     r.map_err(|e| dn(c, format!("{w}: {e}")))
 }
 fn ms<T, E: Display>(r: Result<T, E>, w: &str) -> RRes<T> {
     er(r, E_SET, w)
 }
-fn op<T>(o: Option<T>, c: &'static str, w: &str) -> RRes<T> {
+fn op<T>(o: O<T>, c: SS, w: &str) -> RRes<T> {
     o.ok_or_else(|| dn(c, w))
 }
 pub(super) fn set_mode_optb(p: &Path, m: u32) -> RRes<()> {
     set_mode_checked(p, m).map_err(|e| dn(E_SET, e.message))
 }
 #[derive(Debug)]
-pub(super) struct EphemeralPrivateDir(PathBuf);
+pub(super) struct EphemeralPrivateDir(Pb);
 impl Drop for Eph {
     fn drop(&mut self) {
         safe_remove_private_tree(&self.0);
@@ -127,7 +121,7 @@ impl Eph {
             .map_err(|e| dn(E_SET, e.message))?;
         fs::canonicalize(&d).map(Self).map_err(|e| {
             safe_remove_private_tree(&d);
-            dn(E_SET, format!("canon: {e}"))
+            dn(E_SET, format!("{e}"))
         })
     }
     pub(super) fn path(&self) -> &Path {
@@ -139,24 +133,24 @@ pub(super) fn safe_remove_private_tree(root: &Path) {
         if let Ok(m) = fs::symlink_metadata(p) {
             if !m.is_dir() {
                 let _ = fs::remove_file(p);
-            } else {
-                let _ = set_mode_checked(p, 0o700);
-                if d < 256 {
-                    if let Ok(es) = fs::read_dir(p) {
-                        es.flatten().for_each(|e| rm(&e.path(), d + 1));
-                    }
-                }
-                let _ = fs::remove_dir(p);
+                return;
             }
+            let _ = set_mode_checked(p, 0o700);
+            if d < 256 {
+                if let Ok(es) = fs::read_dir(p) {
+                    es.flatten().for_each(|e| rm(&e.path(), d + 1));
+                }
+            }
+            let _ = fs::remove_dir(p);
         }
     }
     rm(root, 0);
 }
-pub(super) fn create_private_subdir(parent: &Path, name: &str, mode: u32) -> RRes<PathBuf> {
-    let (d, mut b) = (parent.join(name), fs::DirBuilder::new());
+pub(super) fn create_private_subdir(par: &Path, nm: &str, mode: u32) -> RRes<Pb> {
+    let (d, mut b) = (par.join(nm), fs::DirBuilder::new());
     #[cfg(unix)]
     b.mode(mode);
-    ms(b.create(&d), "mkdir")?;
+    ms(b.create(&d), "mk")?;
     Ok(d)
 }
 fn chk_ident(n: &str) -> RRes<()> {
@@ -171,34 +165,31 @@ fn chk_ident(n: &str) -> RRes<()> {
         n,
     )
 }
-fn canonicalize_preserving_multicall_name(path: &Path) -> RRes<PathBuf> {
+fn canonicalize_preserving_multicall_name(path: &Path) -> RRes<Pb> {
     let mut c = path.to_path_buf();
     for _ in 0..16 {
-        if !ms(fs::symlink_metadata(&c), "lstat")?
-            .file_type()
-            .is_symlink()
-        {
+        if !ms(fs::symlink_metadata(&c), "l")?.file_type().is_symlink() {
             break;
         }
         let n = c
             .parent()
             .unwrap_or(Path::new("/"))
-            .join(ms(fs::read_link(&c), "readlink")?);
+            .join(ms(fs::read_link(&c), "rl")?);
         if matches!(
             n.file_name().and_then(|x| x.to_str()),
             Some("coreutils" | "busybox")
         ) {
             return Ok(
-                ms(fs::canonicalize(op(c.parent(), E_SET, "parent")?), "canon")?.join(op(
+                ms(fs::canonicalize(op(c.parent(), E_SET, "p")?), "c")?.join(op(
                     c.file_name(),
                     E_SET,
-                    "name",
+                    "n",
                 )?),
             );
         }
         c = n;
     }
-    ms(fs::canonicalize(&c), "canon")
+    ms(fs::canonicalize(&c), "c")
 }
 #[doc = "```compile_fail,E0451\nuse noble_pcc::release::option_b_sandbox::OptionBSandboxPolicy as P; fn f() -> P { P { cpu_seconds_cap: todo!(), wall_timeout_ms: todo!(), max_export_bytes: todo!(), caps: todo!(), diag: todo!(), bins: todo!() } }\n```"]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,7 +199,7 @@ pub struct OptionBSandboxPolicy {
     max_export_bytes: usize,
     caps: [u64; 4],
     diag: usize,
-    bins: [PathBuf; 4],
+    bins: [Pb; 4],
 }
 impl Pol {
     pub fn default_hardened() -> RRes<Self> {
@@ -228,33 +219,33 @@ impl Pol {
             ],
         })
     }
-    fn chk(self) -> RRes<Self> {
-        verify_sandbox_resource_limits(
-            self.cpu_seconds_cap,
-            self.caps[0],
-            self.caps[1],
-            self.caps[2],
-            self.caps[3],
-            self.wall_timeout_ms,
-            self.max_export_bytes,
-        )
-        .map_err(|c| dn(E_POL, format!("limits ({c})")))?;
-        Ok(self)
-    }
-    pub fn with_quotas(&self, cpu: u64, as_b: u64, wall_ms: u64, max_exp: usize) -> RRes<Self> {
+    fn upd(&self, f: impl FnOnce(&mut Self)) -> RRes<Self> {
         let mut o = self.clone();
-        (
+        f(&mut o);
+        verify_sandbox_resource_limits(
             o.cpu_seconds_cap,
             o.caps[0],
+            o.caps[1],
+            o.caps[2],
+            o.caps[3],
             o.wall_timeout_ms,
             o.max_export_bytes,
-        ) = (cpu, as_b, wall_ms, max_exp);
-        o.chk()
+        )
+        .map_err(|c| dn(E_POL, format!("{c}")))?;
+        Ok(o)
+    }
+    pub fn with_quotas(&self, cpu: u64, as_b: u64, wall_ms: u64, max_exp: usize) -> RRes<Self> {
+        self.upd(|o| {
+            (
+                o.cpu_seconds_cap,
+                o.caps[0],
+                o.wall_timeout_ms,
+                o.max_export_bytes,
+            ) = (cpu, as_b, wall_ms, max_exp);
+        })
     }
     pub fn with_hardened_limits(&self, nproc: u64, work: u64, out: u64) -> RRes<Self> {
-        let mut o = self.clone();
-        (o.caps[1], o.caps[2], o.caps[3]) = (nproc, work, out);
-        o.chk()
+        self.upd(|o| (o.caps[1], o.caps[2], o.caps[3]) = (nproc, work, out))
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -277,169 +268,138 @@ impl Pr {
 #[derive(Clone, Copy)]
 enum Ctx {
     No,
-    Opt((usize, usize)),
+    Opt(usize),
     Imp,
     Open(bool),
 }
-struct Sc<'a>(&'a str, usize, usize, usize);
-fn rej(t: &str, (l, c): (usize, usize)) -> OptionBSandboxError {
+fn rej(s: &str, t: &str, i: usize) -> OptionBSandboxError {
+    let p = &s[..i];
+    let l = p.bytes().filter(|&b| b == b'\n').count() + 1;
+    let c = p.rsplit('\n').next().map_or(0, |r| r.chars().count()) + 1;
     dn(
         E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX,
         format!("`{t}` at line {l}, column {c}"),
     )
 }
-impl<'a> Sc<'a> {
-    fn t(&self) -> &'a str {
-        &self.0[self.1..]
-    }
-    fn p(&self) -> (usize, usize) {
-        (self.2, self.3)
-    }
-    fn n(&mut self) -> Option<char> {
-        let ch = self.t().chars().next()?;
-        self.1 += ch.len_utf8();
-        if ch == '\n' {
-            (self.2, self.3) = (self.2 + 1, 1);
-        } else {
-            self.3 += 1;
+fn is_id(s: &str, i: usize, st: bool) -> bool {
+    s.get(i..)
+        .and_then(|x| x.chars().next())
+        .is_some_and(|c| match c {
+            '«' => st,
+            '_' => true,
+            '\'' | '?' => !st,
+            '!' => !st && s.as_bytes().get(i + 1) != Some(&b'"'),
+            _ if st => c.is_alphabetic(),
+            _ => c.is_alphanumeric(),
+        })
+}
+fn scan_str(s: &str, i: &mut usize, interp: bool) -> RRes<bool> {
+    let (p, mut cs) = (*i, s[*i..].char_indices());
+    while let Some((o, c)) = cs.next() {
+        if c == '"' || (interp && c == '{') {
+            *i += o + 1;
+            return Ok(c == '{');
         }
-        Some(ch)
-    }
-    fn a(&mut self, n: usize) {
-        let e = self.1 + n;
-        while self.1 < e {
-            self.n();
+        if c == '\\' && cs.next().is_none() {
+            break;
         }
     }
-    fn e(&mut self, p: &[u8]) -> bool {
-        self.t()
-            .as_bytes()
-            .starts_with(p)
-            .then(|| self.a(p.len()))
-            .is_some()
+    Err(rej(s, "\"", p))
+}
+fn scan_seg<'a>(s: &'a str, i: &mut usize) -> RRes<&'a str> {
+    if s[*i..].starts_with('«') {
+        let p = *i;
+        *i += '«'.len_utf8();
+        let st = *i;
+        let rel = s[*i..].find('»').ok_or_else(|| rej(s, "«", p))?;
+        *i += rel + '»'.len_utf8();
+        return Ok(&s[st..st + rel]);
     }
-    fn id(&self, i: usize, st: bool) -> bool {
-        self.0
-            .get(i..)
-            .and_then(|s| s.chars().next())
-            .is_some_and(|c| match c {
-                '«' => st,
-                '_' => true,
-                '\'' | '?' => !st,
-                '!' => !st && self.0.as_bytes().get(i + 1) != Some(&b'"'),
-                _ if st => c.is_alphabetic(),
-                _ => c.is_alphanumeric(),
-            })
+    let st = *i;
+    *i += s[st..].chars().next().map_or(0, char::len_utf8);
+    while is_id(s, *i, false) {
+        *i += s[*i..].chars().next().map_or(0, char::len_utf8);
     }
-    fn ss(&mut self, i: bool) -> RRes<bool> {
-        let p = self.p();
-        while let Some(c) = self.n() {
-            if c == '"' {
-                return Ok(false);
-            }
-            if i && c == '{' {
-                return Ok(true);
-            }
-            if c == '\\' && self.n().is_none() {
-                break;
-            }
-        }
-        Err(rej("\"", p))
-    }
-    fn rs(&mut self) -> RRes<bool> {
-        let r = &self.t()[1..];
-        let h = r.bytes().take_while(|&b| b == b'#').count();
-        if r.as_bytes().get(h) != Some(&b'"') {
-            return Ok(false);
-        }
-        let (p, end) = (self.p(), format!("\"{}", "#".repeat(h)));
-        self.a(h + 2);
-        let i = self.t().find(&end).ok_or_else(|| rej("r\"", p))?;
-        self.a(i + end.len());
-        Ok(true)
-    }
-    fn ch(&mut self) -> bool {
-        let mut cs = self.t()[1..].chars();
-        match cs.next() {
-            Some('\\') => cs.next().and_then(|e| {
-                let s = cs.as_str();
-                let k = s
-                    .bytes()
-                    .take(match e {
-                        'x' => 2,
-                        'u' => 4,
-                        _ => 0,
-                    })
-                    .take_while(u8::is_ascii_hexdigit)
-                    .count();
-                (s.as_bytes().get(k) == Some(&b'\'')).then_some(3 + e.len_utf8() + k)
-            }),
-            Some(f) if !matches!(f, '\n' | '\'') && cs.next() == Some('\'') => {
-                Some(2 + f.len_utf8())
-            }
-            _ => None,
-        }
-        .inspect(|&k| self.a(k))
-        .is_some()
-    }
-    fn sg(&mut self) -> RRes<&'a str> {
-        if self.t().starts_with('«') {
-            let p = self.p();
-            self.n();
-            let s = self.1;
-            let rel = self.t().find('»').ok_or_else(|| rej("«", p))?;
-            self.a(rel + '»'.len_utf8());
-            return Ok(&self.0[s..s + rel]);
-        }
-        let s = self.1;
-        self.n();
-        while self.id(self.1, false) {
-            self.n();
-        }
-        Ok(&self.0[s..self.1])
-    }
+    Ok(&s[st..*i])
 }
 pub fn preflight_check_option_b_lean_source(s: &str) -> RRes<Pr> {
-    let (mut x, mut ea, mut ad, mut ctx, mut ib, mut sg) =
-        (Sc(s, 0, 1, 1), false, 0usize, Ctx::No, vec![], vec![]);
+    let (bs, mut i, mut ea, mut ad, mut ctx, mut ib, mut sg) =
+        (s.as_bytes(), 0usize, false, 0usize, Ctx::No, vec![], vec![]);
     macro_rules! rf {
         ($b:expr, $t:expr, $p:expr) => {
             if $b {
-                return Err(rej(&$t, $p));
+                return Err(rej(s, &$t, $p));
             }
         };
     }
-    while let Some(&ch) = x.t().as_bytes().first() {
-        let p = x.p();
+    while let Some(&ch) = bs.get(i) {
+        let (p, t) = (i, &s[i..]);
         if ch.is_ascii_whitespace() {
-            x.n();
-        } else if x.e(b"--") {
-            while x.n().is_some_and(|c| c != '\n') {}
-        } else if x.e(b"/-") {
+            i += 1;
+        } else if t.starts_with("--") {
+            i += t.find('\n').map_or(t.len(), |k| k + 1);
+        } else if t.starts_with("/-") {
+            i += 2;
             let mut d = 1usize;
-            while x.1 < x.0.len() && d > 0 {
-                if x.e(b"/-") {
+            while i < bs.len() && d > 0 {
+                if s[i..].starts_with("/-") {
+                    i += 2;
                     d += 1;
-                } else if x.e(b"-/") {
+                } else if s[i..].starts_with("-/") {
+                    i += 2;
                     d -= 1;
                 } else {
-                    x.n();
+                    i += s[i..].chars().next().map_or(1, char::len_utf8);
                 }
             }
             rf!(d != 0, "/-", p);
-        } else if (ch == b'"' && {
-            x.n();
-            x.ss(false)?;
-            true
-        }) || (ch == b'r' && x.rs()?)
-            || (ch == b'\'' && x.ch())
-        {
+        } else if ch == b'"' {
+            i += 1;
+            scan_str(s, &mut i, false)?;
+            (ea, ctx) = (false, Ctx::No);
+        } else if ch == b'r' && {
+            let r = &t[1..];
+            let h = r.bytes().take_while(|&b| b == b'#').count();
+            if r.as_bytes().get(h) == Some(&b'"') {
+                let end = format!("\"{}", "#".repeat(h));
+                i += h + 2;
+                let k = s[i..].find(&end).ok_or_else(|| rej(s, "r\"", p))?;
+                i += k + end.len();
+                true
+            } else {
+                false
+            }
+        } {
+            (ea, ctx) = (false, Ctx::No);
+        } else if ch == b'\'' && {
+            let mut cs = t[1..].chars();
+            let k = match cs.next() {
+                Some('\\') => cs.next().and_then(|e| {
+                    let u = cs.as_str();
+                    let k = u
+                        .bytes()
+                        .take(match e {
+                            'x' => 2,
+                            'u' => 4,
+                            _ => 0,
+                        })
+                        .take_while(u8::is_ascii_hexdigit)
+                        .count();
+                    (u.as_bytes().get(k) == Some(&b'\'')).then_some(3 + e.len_utf8() + k)
+                }),
+                Some(f) if !matches!(f, '\n' | '\'') && cs.next() == Some('\'') => {
+                    Some(2 + f.len_utf8())
+                }
+                _ => None,
+            };
+            k.inspect(|&k| i += k).is_some()
+        } {
             (ea, ctx) = (false, Ctx::No);
         } else if matches!(ch, b'#' | b'+') {
-            x.n();
+            i += 1;
             (ea, ctx) = (false, Ctx::No);
-            if x.id(x.1, true) {
-                let (sv, g) = ((x.1, x.2, x.3), x.sg()?);
+            if is_id(s, i, true) {
+                let (sv, g) = (i, scan_seg(s, &mut i)?);
                 rf!(
                     ch == b'#' && matches!(g, "eval" | "check_failure"),
                     format!("#{g}"),
@@ -447,11 +407,11 @@ pub fn preflight_check_option_b_lean_source(s: &str) -> RRes<Pr> {
                 );
                 if ch == b'+' {
                     rf!(g == "native", "+native", p);
-                    (x.1, x.2, x.3) = sv;
+                    i = sv;
                 }
             }
         } else if matches!(ch, b'@' | b'[' | b']' | b'{' | b'}') {
-            x.n();
+            i += 1;
             ctx = Ctx::No;
             let w = replace(&mut ea, ch == b'@');
             match ch {
@@ -465,7 +425,7 @@ pub fn preflight_check_option_b_lean_source(s: &str) -> RRes<Pr> {
                 b'}' => match ib.last_mut() {
                     Some(0) => {
                         ib.pop();
-                        if x.ss(true)? {
+                        if scan_str(s, &mut i, true)? {
                             ib.push(0);
                         }
                     }
@@ -474,15 +434,15 @@ pub fn preflight_check_option_b_lean_source(s: &str) -> RRes<Pr> {
                 },
                 _ => {}
             }
-        } else if x.id(x.1, true) {
+        } else if is_id(s, i, true) {
             sg.clear();
-            sg.push(x.sg()?);
-            while x.t().starts_with('.') && x.id(x.1 + 1, true) {
-                x.n();
-                sg.push(x.sg()?);
+            sg.push(scan_seg(s, &mut i)?);
+            while bs.get(i) == Some(&b'.') && is_id(s, i + 1, true) {
+                i += 1;
+                sg.push(scan_seg(s, &mut i)?);
             }
             let (td, rs) = (
-                x.t().starts_with('.'),
+                bs.get(i) == Some(&b'.'),
                 sg.iter().take_while(|&&z| z == "_root_").count(),
             );
             let (nm, j) = (&sg[rs..], || sg.join("."));
@@ -514,8 +474,7 @@ pub fn preflight_check_option_b_lean_source(s: &str) -> RRes<Pr> {
                 rf!(
                     (ad > 0 && has_w("extern csimp command_elab term_elab macro tactic simproc elab app_unexpander delab", z))
                         || has_w("sorry sorryAx admit native_decide bv_decide implemented_by ofReduceBool ofReduceNat trustCompiler run_cmd run_tac initialize", z),
-                    j(),
-                    p
+                    j(), p
                 );
             }
             ea = false;
@@ -524,8 +483,7 @@ pub fn preflight_check_option_b_lean_source(s: &str) -> RRes<Pr> {
                     rf!(
                         (*w == "IO" && (td || rs > 0))
                             || has_w("axiom unsafe partial opaque macro macro_rules elab elab_rules syntax declare_syntax_cat", w),
-                        if rs == 0 && *w == "IO" { "IO.".into() } else { j() },
-                        p
+                        if rs == 0 && *w == "IO" { "IO.".into() } else { j() }, p
                     );
                     if rs == 0 {
                         ea = *w == "attribute";
@@ -548,11 +506,15 @@ pub fn preflight_check_option_b_lean_source(s: &str) -> RRes<Pr> {
                     p
                 ),
             }
-            if x.e(b"!\"") && x.ss(true)? {
-                ib.push(0);
+            if s[i..].starts_with("!\"") {
+                i += 2;
+                if scan_str(s, &mut i, true)? {
+                    ib.push(0);
+                }
             }
         } else {
-            let c = x.n();
+            let c = t.chars().next();
+            i += c.map_or(1, char::len_utf8);
             ea = false;
             if !(matches!(c, Some('(' | ')' | ',' | '→' | '-' | '>'))
                 && matches!(ctx, Ctx::Open(_)))
@@ -561,7 +523,7 @@ pub fn preflight_check_option_b_lean_source(s: &str) -> RRes<Pr> {
             }
         }
     }
-    rf!(!ib.is_empty(), "s!\"", x.p());
+    rf!(!ib.is_empty(), "s!\"", i);
     let mut h = crate::HashBuf::new(OPTB_PREFLIGHT_DIGEST_DOMAIN);
     h.lstr(s);
     let d = h.bytes();
@@ -575,10 +537,10 @@ pub fn preflight_check_option_b_lean_source(s: &str) -> RRes<Pr> {
 #[derive(Clone, Debug)]
 pub struct SealedExportFile {
     _dir: Arc<Eph>,
-    path: PathBuf,
+    path: Pb,
     export_blake3: B3,
     byte_len: u64,
-    id: Option<(u64, u64)>,
+    id: O<(u64, u64)>,
 }
 impl PartialEq for Sef {
     fn eq(&self, o: &Self) -> bool {
@@ -587,8 +549,8 @@ impl PartialEq for Sef {
 }
 impl Eq for Sef {}
 impl Sef {
-    fn audit_meta(p: &Path, len: u64, id: Option<(u64, u64)>) -> RRes<fs::Metadata> {
-        let m = er(fs::symlink_metadata(p), E_SEAL, "lstat")?;
+    fn audit_meta(p: &Path, len: u64, id: O<(u64, u64)>) -> RRes<fs::Metadata> {
+        let m = er(fs::symlink_metadata(p), E_SEAL, "l")?;
         let ft = m.file_type();
         let mut ok = !ft.is_symlink() && ft.is_file() && m.len() == len;
         #[cfg(unix)]
@@ -597,45 +559,39 @@ impl Sef {
         }
         #[cfg(not(unix))]
         let _ = id;
-        op(ok.then_some(m), E_SEAL, "audit")
+        op(ok.then_some(m), E_SEAL, "a")
     }
     pub fn path_verified(&self) -> RRes<&Path> {
         Self::audit_meta(&self.path, self.byte_len, self.id)?;
         Ok(&self.path)
     }
     pub fn open_verified(&self) -> RRes<fs::File> {
-        er(fs::File::open(self.path_verified()?), E_SEAL, "open")
+        er(fs::File::open(self.path_verified()?), E_SEAL, "o")
     }
     ob_get!(c [export_blake3]: B3; c [byte_len]: u64;);
     pub(super) fn from_reader<R: Read>(mut r: R, max: usize) -> RRes<Self> {
         let dir = Eph::create("sealed-export")?;
         let path = dir.path().join("export.ndjson");
-        let f = ms(
+        let mut f = ms(
             fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&path),
-            "sealed",
+            "s",
         )?;
-        let (mut w, mut h, mut n, mut buf) = (
-            BufWriter::with_capacity(64 << 10, f),
-            blake3::Hasher::new(),
-            0u64,
-            vec![0u8; 64 << 10],
-        );
+        let (mut h, mut n, mut buf) = (blake3::Hasher::new(), 0u64, vec![0u8; 64 << 10]);
         loop {
-            let k = er(r.read(&mut buf), E_ESC, "stream")?;
+            let k = er(r.read(&mut buf), E_ESC, "s")?;
             if k == 0 {
                 break;
             }
             n = n.saturating_add(k as u64);
-            ensure_dn!(n <= max as u64, E_QUOTA, ">{max}B");
+            ensure_dn!(n <= max as u64, E_QUOTA, ">{max}");
             h.update(&buf[..k]);
-            er(w.write_all(&buf[..k]), E_ESC, "stream")?;
+            er(f.write_all(&buf[..k]), E_ESC, "s")?;
         }
-        ms(w.flush(), "flush")?;
-        drop(w);
-        ok(n != 0, E_EXP, "empty")?;
+        drop(f);
+        ok(n != 0, E_EXP, "e")?;
         set_mode_optb(&path, 0o400)?;
         set_mode_optb(dir.path(), 0o500)?;
         let _m = Self::audit_meta(&path, n, None)?;
@@ -674,19 +630,19 @@ impl Sse {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxExportBytes {
-    raw_ndjson: Vec<u8>,
+    raw_ndjson: V<u8>,
     export_blake3: B3,
 }
 impl Seb {
     ob_get!(r [raw_ndjson]: [u8]; c [export_blake3]: B3;);
 }
-fn audit_single_file(d: &Path, exp: &str, max: u64, se: &'static str, l: &str) -> RRes<PathBuf> {
+fn audit_single_file(d: &Path, exp: &str, max: u64, se: SS, l: &str) -> RRes<Pb> {
     let mut fd = None;
     for e in er(fs::read_dir(d), E_CROSS, l)? {
         ok(fd.is_none(), E_CROSS, l)?;
         let e = er(e, E_CROSS, l)?;
         let p = e.path();
-        let m = er(fs::symlink_metadata(&p), E_CROSS, "lstat")?;
+        let m = er(fs::symlink_metadata(&p), E_CROSS, "l")?;
         let ft = m.file_type();
         ok(
             !ft.is_symlink() && ft.is_file() && e.file_name().to_str() == Some(exp),
@@ -696,24 +652,24 @@ fn audit_single_file(d: &Path, exp: &str, max: u64, se: &'static str, l: &str) -
         ensure_dn!(m.len() <= max, se, ">{max}");
         fd = Some(p);
     }
-    fd.ok_or_else(|| dn(E_ESC, format!("{l} missing `{exp}`")))
+    op(fd, E_ESC, exp)
 }
-pub fn validate_crossing_output_dir(d: &Path, max: usize) -> RRes<Vec<u8>> {
+pub fn validate_crossing_output_dir(d: &Path, max: usize) -> RRes<V<u8>> {
     let (p, mut raw) = (
-        audit_single_file(d, "export.ndjson", max as u64, E_QUOTA, "crossing")?,
+        audit_single_file(d, "export.ndjson", max as u64, E_QUOTA, "c")?,
         vec![],
     );
     er(
-        er(fs::File::open(&p), E_CROSS, "open")?
+        er(fs::File::open(&p), E_CROSS, "o")?
             .take(max as u64 + 1)
             .read_to_end(&mut raw),
         E_CROSS,
-        "read",
+        "r",
     )?;
     ensure_dn!(raw.len() <= max, E_QUOTA, ">{max}");
-    op((!raw.is_empty()).then_some(raw), E_EXP, "empty")
+    op((!raw.is_empty()).then_some(raw), E_EXP, "e")
 }
-fn is_rlim(ec: Option<i32>, d: &str) -> bool {
+fn is_rlim(ec: O<i32>, d: &str) -> bool {
     matches!(ec, Some(134 | 137 | 139 | 152 | 153)) || {
         let l = d.to_ascii_lowercase();
         "out of memory|cannot allocate memory|std::bad_alloc|memory allocation|cpu time limit|\
@@ -728,18 +684,18 @@ fn open_bpf(bpf: &Path) -> RRes<Stdio> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         if !bpf.exists() {
-            ms(fs::write(bpf, seccomp_bpf()), "bpf")?;
+            ms(fs::write(bpf, seccomp_bpf()), "b")?;
             set_mode_optb(bpf, 0o400)?;
         }
-        Ok(Stdio::from(ms(fs::File::open(bpf), "bpf")?))
+        Ok(Stdio::from(ms(fs::File::open(bpf), "b")?))
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
         let _ = bpf;
-        Err(dn(oe!("SECCOMP_UNSUPPORTED"), "linux x86_64 required"))
+        Err(dn(oe!("SECCOMP_UNSUPPORTED"), "linux x86_64"))
     }
 }
-fn jopt<T>(h: &mut Option<thread::JoinHandle<T>>) {
+fn jopt<T>(h: &mut O<thread::JoinHandle<T>>) {
     if let Some(x) = h.take() {
         let _ = x.join();
     }
@@ -750,9 +706,9 @@ fn run_bwrap_stage(
     el: &mut u64,
     wall: u64,
     me: usize,
-    cap: Option<usize>,
-    l: &'static str,
-) -> RRes<Option<Sef>> {
+    cap: O<usize>,
+    l: SS,
+) -> RRes<O<Sef>> {
     let mut ch = ms(
         cmd.stdin(open_bpf(bpf)?)
             .stdout(Stdio::piped())
@@ -761,16 +717,16 @@ fn run_bwrap_stage(
         l,
     )?;
     let (so, se) = (
-        op(ch.stdout.take(), E_SET, "stdout")?,
-        op(ch.stderr.take(), E_SET, "stderr")?,
+        op(ch.stdout.take(), E_SET, "o")?,
+        op(ch.stderr.take(), E_SET, "e")?,
     );
-    let mut oh = Some(thread::spawn(move || -> RRes<(Option<Sef>, Vec<u8>)> {
+    let mut oh = Some(thread::spawn(move || -> RRes<(O<Sef>, V<u8>)> {
         if let Some(m) = cap {
             return Ok((Some(Sef::from_reader(so, m)?), vec![]));
         }
         let mut b = vec![];
         er(so.take(me as u64 + 1).read_to_end(&mut b), E_ESC, l)?;
-        ensure_dn!(b.len() <= me, E_RLIM, "{l} >{me}");
+        ensure_dn!(b.len() <= me, E_RLIM, ">{me}");
         Ok((None, b))
     }));
     let mut eh = Some(spawn_bounded_reader(se, me));
@@ -778,20 +734,12 @@ fn run_bwrap_stage(
         jopt(&mut oh);
         jopt(&mut eh);
     })?;
-    let eb = join_bounded_pipe(
-        op(eh.take(), E_ESC, "stderr")?,
-        E_ESC,
-        E_RLIM,
-        l,
-        "stderr",
-        me,
-    )
-    .inspect_err(|_| jopt(&mut oh))?;
-    let res = op(oh.take(), E_ESC, "stdout")?
+    let eb = join_bounded_pipe(op(eh.take(), E_ESC, "e")?, E_ESC, E_RLIM, l, "e", me)
+        .inspect_err(|_| jopt(&mut oh))?;
+    let res = op(oh.take(), E_ESC, "o")?
         .join()
         .map_err(|_| dn(E_ESC, l))?;
-    let u = String::from_utf8_lossy;
-    let fail = |d: S| {
+    let (u, fail) = (S::from_utf8_lossy, |d: S| {
         dn(
             if is_rlim(st.code(), &d) {
                 E_RLIM
@@ -800,7 +748,7 @@ fn run_bwrap_stage(
             },
             format!("{l} ({:?}): {d}", st.code()),
         )
-    };
+    });
     match (cap.is_some(), st.success(), res) {
         (_, true, Ok((s, _))) => Ok(s),
         (true, _, Err(d)) if d.code == E_QUOTA => Err(d),
@@ -815,41 +763,41 @@ pub fn elaborate_and_export_in_sandbox_sealed(
     mn: &str,
     src: &str,
     roots: &[&str],
-    base: Option<&Path>,
+    base: O<&Path>,
 ) -> RRes<Sse> {
     let pre = preflight_check_option_b_lean_source(src)?;
     chk_ident(mn)?;
     ok(
         !mn.contains('.') && !roots.is_empty(),
         oe!("INVALID_IDENTIFIER"),
-        "mod/roots",
+        "m",
     )?;
     roots.iter().try_for_each(|r| chk_ident(r))?;
     let (cl, ce, cb, eph) = (
-        ms(fs::canonicalize(tc.lean_bin()), "lean")?,
-        ms(fs::canonicalize(tc.leanexport_bin()), "leanexport")?,
-        base.map(|d| ms(fs::canonicalize(d), "base")).transpose()?,
+        ms(fs::canonicalize(tc.lean_bin()), "l")?,
+        ms(fs::canonicalize(tc.leanexport_bin()), "e")?,
+        base.map(|d| ms(fs::canonicalize(d), "b")).transpose()?,
         Eph::create("sandbox")?,
     );
     let (bd, ind, wkd) = (
-        op(cl.parent(), E_SET, "parent")?,
+        op(cl.parent(), E_SET, "p")?,
         create_private_subdir(eph.path(), "input", 0o700)?,
         create_private_subdir(eph.path(), "work", 0o700)?,
     );
     let (sr, ml, mo, dm, fm) = (
-        op(bd.parent(), E_SET, "sysroot")?,
+        op(bd.parent(), E_SET, "s")?,
         format!("{mn}.lean"),
         format!("{mn}.olean"),
         BASE_STAGE_DIR_MODE,
         BASE_STAGE_FILE_MODE,
     );
     let sf = ind.join(&ml);
-    er(verify_base_stage_permissions(dm, fm), E_SET, "perms")?;
-    ms(fs::write(&sf, src.as_bytes()), "stage")?;
+    er(verify_base_stage_permissions(dm, fm), E_SET, "p")?;
+    ms(fs::write(&sf, src.as_bytes()), "s")?;
     set_mode_optb(&sf, fm)?;
     set_mode_optb(&ind, dm)?;
     let hb = cb.is_some();
-    let (lp, ks): (&str, &[Lpk]) = if hb {
+    let (lp, ks): (SS, &[Lpk]) = if hb {
         ("/base:/work", &[Lpk::StagedBaseDir, Lpk::OutOleanDir])
     } else {
         ("/work", &[Lpk::OutOleanDir])
@@ -883,18 +831,11 @@ pub fn elaborate_and_export_in_sandbox_sealed(
         chk(SANDBOX_MOUNT_IN, SANDBOX_MOUNT_WORK, "s1")?,
         chk(SANDBOX_MOUNT_WORK, SANDBOX_MOUNT_OUT, "s2")?,
     );
-    let wc = w1.work_tmpfs_bytes_cap();
-    let (bpf, tc_s, mut ems) = (
-        eph.path().join("seccomp.bpf"),
-        wc.clamp(1 << 20, 64 << 20).to_string(),
-        0,
-    );
-    let mk = |rs: &Path, rd: &str, fsz: u64, rw: Option<&Path>, oc: Option<u64>| {
+    let (wc, bpf, mut ems) = (w1.work_tmpfs_bytes_cap(), eph.path().join("seccomp.bpf"), 0);
+    let tc_s = wc.clamp(1 << 20, 64 << 20);
+    let mk = |rs: &Path, rd: &str, fsz: u64, rw: O<&Path>, oc: O<u64>| {
         let (mut c, sp) = (Command::new(&p.bins[0]), str::split_whitespace);
-        c.env_clear().args(sp(
-            "--unshare-all --unshare-user --disable-userns --assert-userns-disabled --cap-drop ALL \
---die-with-parent --new-session --seccomp 0 --ro-bind /nix/store /nix/store",
-        ));
+        c.env_clear().args(sp("--unshare-all --unshare-user --disable-userns --assert-userns-disabled --cap-drop ALL --die-with-parent --new-session --seccomp 0 --ro-bind /nix/store /nix/store"));
         for (fl, dir, dst) in [
             ("--ro-bind", cb.as_deref(), "/base"),
             ("--bind", rw, "/work"),
@@ -903,44 +844,34 @@ pub fn elaborate_and_export_in_sandbox_sealed(
                 c.arg(fl).arg(d).arg(dst);
             }
         }
-        c.args(sp("--proc /proc --dev /dev --size"))
-            .arg(&tc_s)
-            .args(sp(
-                "--tmpfs /tmp --chdir /work --setenv HOME /tmp --setenv TMPDIR /tmp --setenv PATH",
-            ))
-            .arg(bd)
-            .args(["--setenv", "LEAN_SYSROOT"])
-            .arg(sr)
-            .args(["--setenv", "LEAN_PATH", lp, "--ro-bind"])
-            .arg(rs)
-            .arg(rd);
+        c.args(sp(&format!(
+            "--proc /proc --dev /dev --size {tc_s} --tmpfs /tmp --chdir /work \
+             --setenv HOME /tmp --setenv TMPDIR /tmp --setenv PATH"
+        )))
+        .arg(bd)
+        .args(["--setenv", "LEAN_SYSROOT"])
+        .arg(sr)
+        .args(["--setenv", "LEAN_PATH", lp, "--ro-bind"])
+        .arg(rs)
+        .arg(rd);
         if let Some(sz) = oc {
-            c.args(["--size", &sz.to_string(), "--tmpfs", "/out"]);
+            c.args(sp(&format!("--size {sz} --tmpfs /out")));
         }
-        let f = |k, v| format!("--{k}={v}");
-        c.arg("--").arg(&p.bins[1]).args([
-            f("cpu", w1.cpu_seconds_cap()),
-            f("as", w1.address_space_bytes_cap()),
-            f("fsize", fsz),
-            f("nproc", w1.nproc_cap()),
-            "--nofile=256".into(),
-            "--".into(),
-        ]);
+        c.arg("--").arg(&p.bins[1]).args(sp(&format!(
+            "--cpu={} --as={} --fsize={fsz} --nproc={} --nofile=256 --",
+            w1.cpu_seconds_cap(),
+            w1.address_space_bytes_cap(),
+            w1.nproc_cap()
+        )));
         c
     };
     let mut run = |c, t, cap, l| run_bwrap_stage(c, &bpf, &mut ems, t, p.diag, cap, l);
     let mut c1 = mk(&ind, "/in", wc, Some(&wkd), None);
-    c1.arg(&cl).args([
-        "-j",
-        "1",
-        "-R",
-        "/in",
-        "-o",
-        &format!("/work/{mo}"),
-        &format!("/in/{ml}"),
-    ]);
-    run(c1, w1.wall_timeout_ms(), None, "stage-1")?;
-    set_mode_optb(&audit_single_file(&wkd, &mo, wc, E_RLIM, "stage-1")?, fm)?;
+    c1.arg(&cl).args(str::split_whitespace(&format!(
+        "-j 1 -R /in -o /work/{mo} /in/{ml}"
+    )));
+    run(c1, w1.wall_timeout_ms(), None, "s1")?;
+    set_mode_optb(&audit_single_file(&wkd, &mo, wc, E_RLIM, "s1")?, fm)?;
     set_mode_optb(&wkd, dm)?;
     let w2m = w2.max_export_bytes();
     let mut c2 = mk(
@@ -950,24 +881,9 @@ pub fn elaborate_and_export_in_sandbox_sealed(
         None,
         Some(w2.out_tmpfs_bytes_cap()),
     );
-    c2.arg(&p.bins[2])
-        .args([
-            "-eu",
-            "-c",
-            "exec </dev/null; e=$1; c=$2; m=$3; shift 3; \
-\"$e\" \"$m\" -- \"$@\" >/out/export.ndjson; \"$c\" /out/export.ndjson",
-            "optb-export",
-        ])
-        .arg(&ce)
-        .arg(&p.bins[3])
-        .arg(mn)
-        .args(roots);
+    c2.arg(&p.bins[2]).args(["-eu", "-c", "exec </dev/null; e=$1; c=$2; m=$3; shift 3; \"$e\" \"$m\" -- \"$@\" >/out/export.ndjson; \"$c\" /out/export.ndjson", "e"]).arg(&ce).arg(&p.bins[3]).arg(mn).args(roots);
     Ok(Sse {
-        sealed: op(
-            run(c2, w2.wall_timeout_ms(), Some(w2m), "stage-2")?,
-            E_ESC,
-            "no export",
-        )?,
+        sealed: op(run(c2, w2.wall_timeout_ms(), Some(w2m), "s2")?, E_ESC, "e")?,
     })
 }
 pub fn elaborate_and_export_in_sandbox(
@@ -976,15 +892,15 @@ pub fn elaborate_and_export_in_sandbox(
     mn: &str,
     src: &str,
     roots: &[&str],
-    base: Option<&Path>,
+    base: O<&Path>,
 ) -> RRes<Seb> {
     let s = elaborate_and_export_in_sandbox_sealed(p, tc, mn, src, roots, base)?;
     let mut raw_ndjson =
-        Vec::with_capacity(usize::try_from(s.byte_len()).map_err(|_| dn(E_SEAL, "ovf"))?);
+        V::with_capacity(usize::try_from(s.byte_len()).map_err(|_| dn(E_SEAL, "o"))?);
     er(
         s.sealed.open_verified()?.read_to_end(&mut raw_ndjson),
         E_SEAL,
-        "read",
+        "r",
     )?;
     Ok(Seb {
         raw_ndjson,
@@ -1025,7 +941,7 @@ pub struct OptionBTargetBinding {
     pub candidate_ssa_blake3: B3,
     pub artifact_blake3: B3,
     pub theorem_name: S,
-    pub expected_defs: Vec<OptionBExpectedDef>,
+    pub expected_defs: V<OptionBExpectedDef>,
 }
 const PK: &[u8] = b"!#$%&'()*+,-/:;<=>?[]^`{|}~JYZ";
 const PV: &str = "StoreWorld X86_64 inst _sound Sem EntryPreSat Noble Nat _frame_preserving \
@@ -1045,207 +961,77 @@ const EXTRA_PRE: &str = "AndOp Classical ,Eq GetElem HAnd HEq HOr HPow H^Left H^
 Inhabi[d Init = =16 =32 =64 =8 Lean Neg OrOp PEmpty PLift PYd PSigma PSum Pow Quotient ^Left \
 ^Right Sigma Std Sum ULift USize XorOp $Add) $,EqBitV} $HAnd $HOr $HPow $H^Left $H^Right $HXor \
 $LE= $LT= $Neg= | |BitV} propext";
-const SW_REQ: &str = "
-#<&.<AbiInitZ[ E-?:jr=#Mg71qD35?+_W.`O?%_VC^MdKhZRJ/D4#
-@(<&
-< eQ7:olK&oJANh8Am9(FAO[(.K4DFo<,l8'VbnIYA
-<Range DP'rBrC^Yl/;(%:Zbp2i[:(.rFU?p]H'hMwiUDNc
-memFramePreserved -)]#BC35P3sq`xAcn&'2Ifo+LDR@]C9`-CQ9qLcK
-@#~&
-~Z[ t3FYq`2`.QY7e#K$#^,uLp=.^Xn?I/>Zs&BBZL&P
-CallerSavedHavoc '0()f7eD$S2bhSk:fOcx6:NKIZN)rCuZSPqo,xh&
--edC> bK*9hGZ6db8v*8c(3-&.(+nC(;V-V6R)K4^UeG?N
-Zck<Disjoint N/lix`W3sK9J3bW0iPlqN:Ha(.SUwL;8OT0Z:O;9
-init~Z[ ^X>Pn])rRvAG<6r+*d<wT/D;QZe(qrkLD;JYN^sw
-@#!&
-SW' YJD0L6eSc_^HY$0mSccJcZw@[^8DJ+'=Zfj;M8pt
-!EntryPre G1KvDS(=#c;MVRFqN5TR52)qrm`tk1+:O(7W#%wq
-!Yg V7(LJ8v^,MFc)E`g9$#ZRbGxfr8Pt+'NB&;:>KPB
-!] UT8U#m$hrpXW9;Q)I7-:ISI,rMV1RI-UXC*?]BmR
-eval!Yg 8Qo^70LhWGX)Nep9D`?ISfc8)<(cqCsc`Ob:/xKt
-swS[pBound <C.h>0*b[OR''5ep*M6x)q.UQb8`/.Ud35LIS0>B
+const SW_REQ: SS = "
+#<&.<AbiInitZ[ E-?:jr=#Mg71qD35?+_W.`O?%_VC^MdKhZRJ/D4# @(<& < eQ7:olK&oJANh8Am9(FAO[(.K4DFo<,l8'VbnIYA <Range DP'rBrC^Yl/;(%:Zbp2i[:(.rFU?p]H'hMwiUDNc
+memFramePreserved -)]#BC35P3sq`xAcn&'2Ifo+LDR@]C9`-CQ9qLcK @#~& ~Z[ t3FYq`2`.QY7e#K$#^,uLp=.^Xn?I/>Zs&BBZL&P CallerSavedHavoc
+'0()f7eD$S2bhSk:fOcx6:NKIZN)rCuZSPqo,xh& -edC> bK*9hGZ6db8v*8c(3-&.(+nC(;V-V6R)K4^UeG?N Zck<Disjoint N/lix`W3sK9J3bW0iPlqN:Ha(.SUwL;8OT0Z:O;9 init~Z[
+^X>Pn])rRvAG<6r+*d<wT/D;QZe(qrkLD;JYN^sw @#!& SW' YJD0L6eSc_^HY$0mSccJcZw@[^8DJ+'=Zfj;M8pt !EntryPre G1KvDS(=#c;MVRFqN5TR52)qrm`tk1+:O(7W#%wq !Yg
+V7(LJ8v^,MFc)E`g9$#ZRbGxfr8Pt+'NB&;:>KPB !] UT8U#m$hrpXW9;Q)I7-:ISI,rMV1RI-UXC*?]BmR eval!Yg 8Qo^70LhWGX)Nep9D`?ISfc8)<(cqCsc`Ob:/xKt swS[pBound
+<C.h>0*b[OR''5ep*M6x)q.UQb8`/.Ud35LIS0>B
 ";
-const SW_ALLOW: &str = "
-#<&.empty< .+6xug.&D=2D#V;>Jd2/]$]DYOl)8B9^1@Rr58ov
-@(OptionBTactics
-(NonVacuous `cd2?%_iefuH>U-77QKpqhR]eQ:7jkoh=lEi'epF
-noble_nonvacuous_of_witness )#q0m4B%K)t)`Cq*OoRpDZV):iNm(Ae4LTf],B9#
-@(Rfc8439&
-chacha20Block @PjfC:ddahFRLCSR,?VHD=6uNlC;n^k_9,C(vNTI
-rfc232Exp}[dBlock -M'xegW=h#[c6ju6[f?3ctul[5.'-V<<5GD#$H-,
-rfc232Key ]u.$$5i#bXDX=>6;Fj(%%wT)4c,xqs$iw-(<Ah;a
-rfc232Nonce j%3+q3^MJpj%<(j5;xsPuW&990m$8S[SR$`FI`)`
-rfc8439_2_3_2_chacha20_block_v}tor M'PEKF(lhft1@O2`*]a(q1t)XW_-Rul=(@B>?f&U
-@#~&
-by[sEq* $=%5@qj(HPGZP)9M2*fp;eVfK7K[V`T0penZ&16d
-by[s_eq_avx512_c>% jLeG/m)w8'e61..fk*#R<_drvpt.qTV?:$ukY,Vt
-by[s_eq_avx512/ YH<IvN,IP3s==OdXHV7GJOR-)-c$wuO-'g*mix[N
-fnv1a* 2-=A9Vv^=`C*-;O@A<o&o?R<CKs6*`SaU*i0ulvF
-fnv1a_hash_u8_c>% Ik5kO*00mRW/%j@6/3h7*lR2i/=6wKI+=X2-12_`
-fnv1a_hash_u8/ gO]II&t)jkLjvK93ER,u<-7g^:GXdmZl2-E(L,rk
-{_c>% WTR%DC]/.Rc$F>Rn(3q)ItdTf0=i^L1iUn5JWF[b
-{/ quW:Fga%LPm7mlRHKVwE[?X7s?4tv8[OE<SB$B7g
-rfc1071_cksum_u8_c>% BYJ`oUYTLamDcG-;cS2?I'd<372BQjFX2FWuiaTY
-rfc1071_cksum_u8/ bo+^F)pM?'fJEgNJ<EH/dbM17oO=DHNnL*gKxtBw
-rfc1071* '96FG7KVPCBT+%(s.s)WKdN:]Z#kSm#HJd1W)l=_
-@#ContractSwap&
-by[ClassScannerContract r8vF64sYk[&&g2@TZ*ZL%ru`c<Hdk`fd[p^[HXF<
-by[ClassScanner* ,D_)]lQO#tX,aI$)2A.=f98KIAL#v=Df]w,anZP8
-ex}K1Avx2C> G/erQ1Q`^Rk($^Si4K40N4bMVZN@Yccd<:R?HQ?C
-ex}K1Avx2PeakZck l*>=;'?s#2+c?_QM])@?b?LHqJbg>IeAg;DsD@`m
-k1_avx2_c>% *x+JwZ`o1%i7Y.$(QLtIXFU/w$Il<+(/(w6_Rtc%
-k1_avx2/ c(fGoEvnc4t@[J#Hw+#7@h=bRFL=JsIs`7`+EcKm
-@#!&
-Ex}!-ed ^NE],>Gg-gDEfm6:&sT%V9s$rOGm)s`p_o9,6(<6
-Ex}!-edWithRes l&>QboWmaDi>/TG>,We@f17C[eWwD_bQqcNqwS31
-SWYgSafe `gS>m=ft2.3v,^t67e@]hITZf7'TuFMt:10'atS9
-SW]Safe lhGCAi'=qc,e2kZK80?OWqUH6p#k*^Qk4R_<pL[W
-ch}kSW' oBF6uLne)>3wWEana%6w_kqBeEPhv6iN7<GgGoBd
-ch}kSW'% 3<mdN:KwaenEs`]q)_7cnm8H?X[8fwgsX]gVh41M
-ch}kSW'%_full EX.d3+wf)_'-WWjYnQSDqx7umd8+=,O2U7%>LLX/
-? ,QlAX(MaXJ_v;h_^8tiBcIPFpjSR*((9i*x*uI+)
-?WithC>s Y<G-g9q]wD[:Y8f-]O3ZF0[-5jn<1+KX7k%np+G*
-?WithC>s% lEGC@BF.(cgr8x+#ICkiL$'lJjH_=d9[gox#M%6q
-?% Xq/]j,^)7utha8THD'FA4G.+Of'6M51j=p8c8tWi
-eval!]_preserves_unwrit[n W$'XejRt@$@glOm6Ot5[8JA%%biepx;s4`J;`Gq)
-swInclusiveS[pBound r$P`/[K.dR310j]C[YrW9<7@u`&#]ThZKh8btxs&
-swZticZckBound t2%4k4rPN^tDB9ceqK2KlOvJg5m-jJ-HM0n>?b8_
-` dRGpX``F*<nd9UcR[=jk=ksr7OqE-;34Smf3c<JX
-`_inclusive% T-<1)K[cYP3oV5kIw?)PSx$_52Pm'$RWgLFeT9C0
-`% pcPsm_=9SM*/YnsqAL<5W;m:e^KX92VekChlldmB
-@#!&.SW]Safe
-eq_11 UH8:b-p*v+bcO^])1mbH(LgpW[<'rTNDhOSrcS&?
-eq_13 LJ^k+Qm(,K7v`vlA2p4niR_D;].SD0<p=Rm,hccD
-@#!&.eval!]
-eq_11 UEYV(1JXiluBE''S04ursZx_[1^5[@WonpF1@OVv
-eq_13 Z7k<;>VmvSW?mw)CU:D$F)Y$8&[w?VCs4xZbPSww
+const SW_ALLOW: SS = "
+#<&.empty< .+6xug.&D=2D#V;>Jd2/]$]DYOl)8B9^1@Rr58ov @(OptionBTactics (NonVacuous `cd2?%_iefuH>U-77QKpqhR]eQ:7jkoh=lEi'epF noble_nonvacuous_of_witness
+)#q0m4B%K)t)`Cq*OoRpDZV):iNm(Ae4LTf],B9# @(Rfc8439& chacha20Block @PjfC:ddahFRLCSR,?VHD=6uNlC;n^k_9,C(vNTI rfc232Exp}[dBlock
+-M'xegW=h#[c6ju6[f?3ctul[5.'-V<<5GD#$H-, rfc232Key ]u.$$5i#bXDX=>6;Fj(%%wT)4c,xqs$iw-(<Ah;a rfc232Nonce j%3+q3^MJpj%<(j5;xsPuW&990m$8S[SR$`FI`)`
+rfc8439_2_3_2_chacha20_block_v}tor M'PEKF(lhft1@O2`*]a(q1t)XW_-Rul=(@B>?f&U @#~& by[sEq* $=%5@qj(HPGZP)9M2*fp;eVfK7K[V`T0penZ&16d by[s_eq_avx512_c>%
+jLeG/m)w8'e61..fk*#R<_drvpt.qTV?:$ukY,Vt by[s_eq_avx512/ YH<IvN,IP3s==OdXHV7GJOR-)-c$wuO-'g*mix[N fnv1a* 2-=A9Vv^=`C*-;O@A<o&o?R<CKs6*`SaU*i0ulvF
+fnv1a_hash_u8_c>% Ik5kO*00mRW/%j@6/3h7*lR2i/=6wKI+=X2-12_` fnv1a_hash_u8/ gO]II&t)jkLjvK93ER,u<-7g^:GXdmZl2-E(L,rk {_c>%
+WTR%DC]/.Rc$F>Rn(3q)ItdTf0=i^L1iUn5JWF[b {/ quW:Fga%LPm7mlRHKVwE[?X7s?4tv8[OE<SB$B7g rfc1071_cksum_u8_c>% BYJ`oUYTLamDcG-;cS2?I'd<372BQjFX2FWuiaTY
+rfc1071_cksum_u8/ bo+^F)pM?'fJEgNJ<EH/dbM17oO=DHNnL*gKxtBw rfc1071* '96FG7KVPCBT+%(s.s)WKdN:]Z#kSm#HJd1W)l=_ @#ContractSwap& by[ClassScannerContract
+r8vF64sYk[&&g2@TZ*ZL%ru`c<Hdk`fd[p^[HXF< by[ClassScanner* ,D_)]lQO#tX,aI$)2A.=f98KIAL#v=Df]w,anZP8 ex}K1Avx2C> G/erQ1Q`^Rk($^Si4K40N4bMVZN@Yccd<:R?HQ?C
+ex}K1Avx2PeakZck l*>=;'?s#2+c?_QM])@?b?LHqJbg>IeAg;DsD@`m k1_avx2_c>% *x+JwZ`o1%i7Y.$(QLtIXFU/w$Il<+(/(w6_Rtc% k1_avx2/
+c(fGoEvnc4t@[J#Hw+#7@h=bRFL=JsIs`7`+EcKm @#!& Ex}!-ed ^NE],>Gg-gDEfm6:&sT%V9s$rOGm)s`p_o9,6(<6 Ex}!-edWithRes l&>QboWmaDi>/TG>,We@f17C[eWwD_bQqcNqwS31
+SWYgSafe `gS>m=ft2.3v,^t67e@]hITZf7'TuFMt:10'atS9 SW]Safe lhGCAi'=qc,e2kZK80?OWqUH6p#k*^Qk4R_<pL[W ch}kSW' oBF6uLne)>3wWEana%6w_kqBeEPhv6iN7<GgGoBd
+ch}kSW'% 3<mdN:KwaenEs`]q)_7cnm8H?X[8fwgsX]gVh41M ch}kSW'%_full EX.d3+wf)_'-WWjYnQSDqx7umd8+=,O2U7%>LLX/ ? ,QlAX(MaXJ_v;h_^8tiBcIPFpjSR*((9i*x*uI+)
+?WithC>s Y<G-g9q]wD[:Y8f-]O3ZF0[-5jn<1+KX7k%np+G* ?WithC>s% lEGC@BF.(cgr8x+#ICkiL$'lJjH_=d9[gox#M%6q ?% Xq/]j,^)7utha8THD'FA4G.+Of'6M51j=p8c8tWi
+eval!]_preserves_unwrit[n W$'XejRt@$@glOm6Ot5[8JA%%biepx;s4`J;`Gq) swInclusiveS[pBound r$P`/[K.dR310j]C[YrW9<7@u`&#]ThZKh8btxs& swZticZckBound
+t2%4k4rPN^tDB9ceqK2KlOvJg5m-jJ-HM0n>?b8_ ` dRGpX``F*<nd9UcR[=jk=ksr7OqE-;34Smf3c<JX `_inclusive% T-<1)K[cYP3oV5kIw?)PSx$_52Pm'$RWgLFeT9C0 `%
+pcPsm_=9SM*/YnsqAL<5W;m:e^KX92VekChlldmB @#!&.SW]Safe eq_11 UH8:b-p*v+bcO^])1mbH(LgpW[<'rTNDhOSrcS&? eq_13 LJ^k+Qm(,K7v`vlA2p4niR_D;].SD0<p=Rm,hccD
+@#!&.eval!] eq_11 UEYV(1JXiluBE''S04ursZx_[1^5[@WonpF1@OVv eq_13 Z7k<;>VmvSW?mw)CU:D$F)Y$8&[w?VCs4xZbPSww
 ";
-const CORE_PRE: &str = "
-Add d;tI'X4m+:A;e&3V?68:2udfs[m]K<Jg8.F5;hNr
-And ,x%mXr#u)vXKUA-ku5W)76luKa'-wR^V,pS,8UUf
-A: /sBEC:RhFCWQbtE1PNd&=A-@ZjMukp&B=dpCC5,b
-A:.a: WTBiE9$9h@</S8&&-,>']`DTB8iC)sTNF>P&X99Z
-Array M888jrKQYU@*LZX`%A^t5dA?TLX*VvRVgWc-Ycjf
-BEq 7](EBC]jmA8lZ@DQd=<f4=@_$NwG7:+`daQTk#E<
-BEq.beq GLKW8YSmFOnDZx=^@SdV?7)o`D<.KoOW5b*4-8>`
-BitV} avdVfZ3@4su>>_=AECw>D#;Lcr+m0Vf3<;AAuv;9
-Bool =%]uv+>Ql#ZoUUa+,om'[WlVdc<*4UGrm01K:fVP
-By[Array +CavOK>W=pQdJs%E#7rFh5hnPP=?0Ri#iXZdh/m0
-Char oOJkCOq0W19NFCda5wY,Yfem3oI+'2F23%A2DAe8
-, KsM+khZRX@5-Qm&ZC^nhOCaniR8wX9`r]pUecg7t
-Div /Vpj'AhH^35Mo&[G0*AYu7>U%urY8v<p<4>t$Cm9
-Empty `fY`dH6MkZq=PmZ(aaQx6d['NAb<M@nPetFZt%xQ
-Eq R^.'2IaoJ/ra=2*ECRW]i2]2=%BhuWoNH]I1c@AL
-Exists %MAC4GveipeUhH3Pf_WC`VStWno6QqS+M/,8W`hv
-False 3KNC&;]B_%rDf-O1P7[mFQ[PM-kd.^[2v`K9]0s$
-Fin p*?WTRHi0mrS-hv.jB.5L2La]^/WlaRpBx-OL1$T
-GE.ge 3:)B;mxM(vku$)G[sb:TbrPt2nD-.V>H:l6Kd1oY
-GT.gt bDuQ/lvP'^O&aB)YwG-44@el1Y(bI;;5_?[`N=-$
-HAdd.hAdd #JrOY[i*/nZ0aPp_:uZc?X3eE^X*&Z_JYPo9?3#<
-HA: W,^1..s7>k<'ltL^ZQ'4$^FSnk&S?[e$xV,2,FIW
-HA:.hA: )X_Ja&NX(R.R0`&=q86.+m,6F;`D>/mVBj&*YxLc
-HDiv WA_d2&&(3Z0iFRm*Bi.9Q4It<54Qq^&;+P[JX70b
-HDiv.hDiv 9'fICP<tr3F$pw+m3EA@N'`0AJ82C4:#56._@:fk
-HMod.hMod +`)Lh5*)]7g#a%v97JkrP2l2b?$0Zq)p,)1>n-nS
-HMul 48a>OfVI5ldm.jw0,f,Y]9oU/:IgvDJ_gQL0g`vH
-HMul.hMul FIQW$/BWOf6JA`c^3]`oQYJ;4F)&Ej]=r;CDAdXf
-HSub uwSP#dchG<'QQ?GbZSTV=/n)/-[;sBpQ9.%DXXcK
-HSub.hSub EkoENAIk_=TKlXjB*=JRi3u_7:-@(<IqJr?01'``
-Iff oVSMx/DUb>)L86p&`RTElNM'e&<6^&f3;NMW8Dg9
-LE /1th.R,EdMI27)a8Ac)(T9Om4Sh;sF*r@R&DM3';
-LE.le K-kimNR0^(]Kj*)Z7=^a9_*rb[9S:9h(RT;QcH)S
-LT ;h,f;^4Li6DuX^3p];&mIDWmsq4vRhU%ZwD3Y-+t
-LT.lt ^`>ldXcFP7-F4);<DAu-o]+lo#[Soe=&4MHbFkhZ
-List _HET6)KD_TeCOTI-bQs/J0k6_ZFxqLf:Qr]-m:T'
-<bership e]sZujp+w+6DbgO)_N#pNk>DHu`rYV7K92E.R;xk
-Mod FeP#@W1CC6PZbk/9J%>MAD/<n>HO1*Q)DP]?0jl&
-Mul p':u]C/q$'EGRRgnXHWEiBoDe+C0$9_n@,l_wBY9
-) a:GgN`I/b_G3o,q)Qq)O>>1?1]&pi*CX00eN@lM=
-Ne Fw/ie0>pSYWvJGTpt$kM2N*4q%pXxG2Otvbt41&?
-Nonempty ,8%A2M<DJwq1DcUaPe7mK89x=I-R943.YJ7/0CL:
-Not rt8_iAhOE'Pf3F*0<K;6#ew-^$RY^RKd]</^f]wx
-Of) Kw(O-_pcwOP=@6s>-nEkm7rGLks_d=U<`ZAiUOpC
-Of).of) kln*7+/*GRGZ9cg^ITQT-Hb^JGk2eFVM_ZCVl;)e
-Option 8L[cPS.`aG4I#XWN]Aep>AUnQLIir?t`NIZH+$2U
-Or 8xCC8N:)u4[Fi7@`:luUn1A_xIr%L=n7np<<o$6?
-PUnit 7A[TMrVQ0(3Y+[>Gb?Dmls/#w+J*ve^7[T<<IA^D
-Yd >87Vk>ME1i-_UKg1vY[1$e6[H`.8MG/fVYGs&2'm
-Quot ZjgKa5F^IvRG:`3ZOY_J[h[v`32T?A&Ll2)GfOrG
-String )[3`7Pq'%5jwDb9(f_*9Hb)m824<J*YS>2H=HMVl
-Sub ]lq&gBB9s[*<1I@6d7p()6xGUSRa/I8pa^`ZB63t
-Sub.sub #cK*TN&fis%M2*kL$xX7[b.$6Ru91b^,b4rp0C/V
-Subtype '&ftvQ:>CYc1GD7DXFDli&;[p5xX:D=kvlmgMbFs
-True O&<;t9wY,>`L4/M#0B2F8i.J6CQJP%4x`(vU,0gj
-U=16 ]Q<KU[X$pBU``-K[ek4V5FsO(qV-1]rmV8kC4$A$
-U=32 &33BP2;V7$Q&6m)hVC$V$=m3Ir_`o1&1:'I8cbFc
-U=64 TU0F3,`#tB4ZPKYHjq`$'aw/[CctX/(axx&2O:gt
-U=8 `8_:-he;8-K`@8Lj2pf3Zpg.[HJkpb`fpvJ[0AG[
-Unit A(ltUqB[bP3lbR<L[^W[G$7YZ[89Zes8VbfZHva-
-$BEqOf,Eq AKU`=^sSKT3q_bQ3b9QBBjpP[CN$Il7HYK#-tp$]
-$,EqBool 9PljFK#0tY&q%[j8?K/aANI*Y'4:rZ;8Nc7c`ehx
-$,Eq) LZ;mZaRT=Rb<5a`Y7i=i-0Ysx@;<-4Kdr'CgC[.H
-$HAdd mQ+8$p-Qplbf[8la/q4xi3dFYMU2:^R]u;tQ9Tt5
-$HA:OfA: D_PAQdq4q71FApR`4JIF([s8*1TSRUL]M@%#<9Ld
-$HDiv -uFa]VFc4SN&)ge^3',hT`cn]qP/gxRBdUZH_$Y;
-$HMod +7G-a$FnZC,C?`MW1=v?1](4gm&0t^6P`4JZWO'Y
-$HMul nfQOvK5PFPF`7:]rLj/pW]72#.%CV_=%NH7lf,xg
-$HSub R_I;bigkIIWTascL4e1@jkd>q%XmBX/x+TTZ+wJA
-$LE) e(]>I@3V3b8r.aH;3Z1&bC@6h*ud1j;ISVfQducb
-$LT) p2fJIPnVab6F4C:27r+K'[Lh>JOt5d?gR^-IR'iI
-$Mul) .hZD$b/UcY2d.7#TgHhAcPL_eRY1(QZ:i+BkSOb$
-|) A)r8oT(i&Ogd^X9EhKsK5p`uY'FFm)sE)=PD#)qq
-$Sub) #<$8hFU:n,+Prh_05OFT<(Z#B8RR+B.afex0p;F;
-@BitV}
-$Add CdBLY=k3wqf7bdKcW9bM2,72_<(e4eQqAI]j*6,D
-of) 8(h=muA90jtmpUbMEql6Ucw?qG;1Lk)g`+BmYMLZ
-to) sloV@]0@$:Xn6VM,.W_Ev8e:vlgmdW#oKMT<$p:_
-@List
-a: ,A+6K%Yfu>&gH4WFJ^3l3Qi)XaqX$qKLJ#@*3dUd
-flat[n np:*%$2rTCBO<<1H_Dlc7eo11UrusI2D9m-9ej=w
-$A: d$X.5mkdpT*LQ)M-CkS]ij[ZC^p/'uXY`wh9gBh<
-@)
-add 2*O9+#*HfG[PV:joH.+r`v#@kO7=nV;]FJg1?ULo
-div MH&YnE%<-S1R0=HFHg:sF%P&J6mZETt&]-=l4_ph
-$Div qhtC^$A+nfS/s(s<Wnc&.bNaZrC4rtg4EH/-5CEF
-$Mod Fd%@(>.-.mUAKGicVdEbWm>NM./A<CE(>.*@3Irq
-mul a@B$ibPkGKB9TrgCQQ:s.TSx7m09uw3qi6N<?8;,
-sub qAh[>Ogfkt*V<g=LFP0#p8(&R[qi5.RO4U.)lVFx
-@U=16
-| V>w<IU,CVgJ<WIlq0wD@<iIqB^VOxZb*YbO]&c'Y
-of) d&AK$QDWq.E,oR__?;0Y&>rSe*=xbm+7@x'WH.'-
-@U=32
-| 2,LRO1PY9b/^J:hq=]M]nrD)+RkDSsi1vXVY6LNr
-of) [6[oK/bABHhSu>X7tw[JZP1&jC)8=EZBKYbUKKlM
-@U=64
-| J/9;<p[u&cT8NxI@uW-vDnH4=QaF_$Lx=b7imcGl
-of) DcAc->Q2,0qT]EU1_fU=]xsCdc7G2fcIx,t<v[3`
-@U=8
-| 5+-v+7(T(3K)[m%Hjd=/8_v1=AGjxx0nFj7BF%X/
-of) [b&c7/VZoM(#4DHXPlX#D:Sb[H%]0-ADvV.OV]89
+const CORE_PRE: SS = "
+Add d;tI'X4m+:A;e&3V?68:2udfs[m]K<Jg8.F5;hNr And ,x%mXr#u)vXKUA-ku5W)76luKa'-wR^V,pS,8UUf A: /sBEC:RhFCWQbtE1PNd&=A-@ZjMukp&B=dpCC5,b A:.a:
+WTBiE9$9h@</S8&&-,>']`DTB8iC)sTNF>P&X99Z Array M888jrKQYU@*LZX`%A^t5dA?TLX*VvRVgWc-Ycjf BEq 7](EBC]jmA8lZ@DQd=<f4=@_$NwG7:+`daQTk#E< BEq.beq
+GLKW8YSmFOnDZx=^@SdV?7)o`D<.KoOW5b*4-8>` BitV} avdVfZ3@4su>>_=AECw>D#;Lcr+m0Vf3<;AAuv;9 Bool =%]uv+>Ql#ZoUUa+,om'[WlVdc<*4UGrm01K:fVP By[Array
++CavOK>W=pQdJs%E#7rFh5hnPP=?0Ri#iXZdh/m0 Char oOJkCOq0W19NFCda5wY,Yfem3oI+'2F23%A2DAe8 , KsM+khZRX@5-Qm&ZC^nhOCaniR8wX9`r]pUecg7t Div
+/Vpj'AhH^35Mo&[G0*AYu7>U%urY8v<p<4>t$Cm9 Empty `fY`dH6MkZq=PmZ(aaQx6d['NAb<M@nPetFZt%xQ Eq R^.'2IaoJ/ra=2*ECRW]i2]2=%BhuWoNH]I1c@AL Exists
+%MAC4GveipeUhH3Pf_WC`VStWno6QqS+M/,8W`hv False 3KNC&;]B_%rDf-O1P7[mFQ[PM-kd.^[2v`K9]0s$ Fin p*?WTRHi0mrS-hv.jB.5L2La]^/WlaRpBx-OL1$T GE.ge
+3:)B;mxM(vku$)G[sb:TbrPt2nD-.V>H:l6Kd1oY GT.gt bDuQ/lvP'^O&aB)YwG-44@el1Y(bI;;5_?[`N=-$ HAdd.hAdd #JrOY[i*/nZ0aPp_:uZc?X3eE^X*&Z_JYPo9?3#< HA:
+W,^1..s7>k<'ltL^ZQ'4$^FSnk&S?[e$xV,2,FIW HA:.hA: )X_Ja&NX(R.R0`&=q86.+m,6F;`D>/mVBj&*YxLc HDiv WA_d2&&(3Z0iFRm*Bi.9Q4It<54Qq^&;+P[JX70b HDiv.hDiv
+9'fICP<tr3F$pw+m3EA@N'`0AJ82C4:#56._@:fk HMod.hMod +`)Lh5*)]7g#a%v97JkrP2l2b?$0Zq)p,)1>n-nS HMul 48a>OfVI5ldm.jw0,f,Y]9oU/:IgvDJ_gQL0g`vH HMul.hMul
+FIQW$/BWOf6JA`c^3]`oQYJ;4F)&Ej]=r;CDAdXf HSub uwSP#dchG<'QQ?GbZSTV=/n)/-[;sBpQ9.%DXXcK HSub.hSub EkoENAIk_=TKlXjB*=JRi3u_7:-@(<IqJr?01'`` Iff
+oVSMx/DUb>)L86p&`RTElNM'e&<6^&f3;NMW8Dg9 LE /1th.R,EdMI27)a8Ac)(T9Om4Sh;sF*r@R&DM3'; LE.le K-kimNR0^(]Kj*)Z7=^a9_*rb[9S:9h(RT;QcH)S LT
+;h,f;^4Li6DuX^3p];&mIDWmsq4vRhU%ZwD3Y-+t LT.lt ^`>ldXcFP7-F4);<DAu-o]+lo#[Soe=&4MHbFkhZ List _HET6)KD_TeCOTI-bQs/J0k6_ZFxqLf:Qr]-m:T' <bership
+e]sZujp+w+6DbgO)_N#pNk>DHu`rYV7K92E.R;xk Mod FeP#@W1CC6PZbk/9J%>MAD/<n>HO1*Q)DP]?0jl& Mul p':u]C/q$'EGRRgnXHWEiBoDe+C0$9_n@,l_wBY9 )
+a:GgN`I/b_G3o,q)Qq)O>>1?1]&pi*CX00eN@lM= Ne Fw/ie0>pSYWvJGTpt$kM2N*4q%pXxG2Otvbt41&? Nonempty ,8%A2M<DJwq1DcUaPe7mK89x=I-R943.YJ7/0CL: Not
+rt8_iAhOE'Pf3F*0<K;6#ew-^$RY^RKd]</^f]wx Of) Kw(O-_pcwOP=@6s>-nEkm7rGLks_d=U<`ZAiUOpC Of).of) kln*7+/*GRGZ9cg^ITQT-Hb^JGk2eFVM_ZCVl;)e Option
+8L[cPS.`aG4I#XWN]Aep>AUnQLIir?t`NIZH+$2U Or 8xCC8N:)u4[Fi7@`:luUn1A_xIr%L=n7np<<o$6? PUnit 7A[TMrVQ0(3Y+[>Gb?Dmls/#w+J*ve^7[T<<IA^D Yd
+>87Vk>ME1i-_UKg1vY[1$e6[H`.8MG/fVYGs&2'm Quot ZjgKa5F^IvRG:`3ZOY_J[h[v`32T?A&Ll2)GfOrG String )[3`7Pq'%5jwDb9(f_*9Hb)m824<J*YS>2H=HMVl Sub
+]lq&gBB9s[*<1I@6d7p()6xGUSRa/I8pa^`ZB63t Sub.sub #cK*TN&fis%M2*kL$xX7[b.$6Ru91b^,b4rp0C/V Subtype '&ftvQ:>CYc1GD7DXFDli&;[p5xX:D=kvlmgMbFs True
+O&<;t9wY,>`L4/M#0B2F8i.J6CQJP%4x`(vU,0gj U=16 ]Q<KU[X$pBU``-K[ek4V5FsO(qV-1]rmV8kC4$A$ U=32 &33BP2;V7$Q&6m)hVC$V$=m3Ir_`o1&1:'I8cbFc U=64
+TU0F3,`#tB4ZPKYHjq`$'aw/[CctX/(axx&2O:gt U=8 `8_:-he;8-K`@8Lj2pf3Zpg.[HJkpb`fpvJ[0AG[ Unit A(ltUqB[bP3lbR<L[^W[G$7YZ[89Zes8VbfZHva- $BEqOf,Eq
+AKU`=^sSKT3q_bQ3b9QBBjpP[CN$Il7HYK#-tp$] $,EqBool 9PljFK#0tY&q%[j8?K/aANI*Y'4:rZ;8Nc7c`ehx $,Eq) LZ;mZaRT=Rb<5a`Y7i=i-0Ysx@;<-4Kdr'CgC[.H $HAdd
+mQ+8$p-Qplbf[8la/q4xi3dFYMU2:^R]u;tQ9Tt5 $HA:OfA: D_PAQdq4q71FApR`4JIF([s8*1TSRUL]M@%#<9Ld $HDiv -uFa]VFc4SN&)ge^3',hT`cn]qP/gxRBdUZH_$Y; $HMod
++7G-a$FnZC,C?`MW1=v?1](4gm&0t^6P`4JZWO'Y $HMul nfQOvK5PFPF`7:]rLj/pW]72#.%CV_=%NH7lf,xg $HSub R_I;bigkIIWTascL4e1@jkd>q%XmBX/x+TTZ+wJA $LE)
+e(]>I@3V3b8r.aH;3Z1&bC@6h*ud1j;ISVfQducb $LT) p2fJIPnVab6F4C:27r+K'[Lh>JOt5d?gR^-IR'iI $Mul) .hZD$b/UcY2d.7#TgHhAcPL_eRY1(QZ:i+BkSOb$ |)
+A)r8oT(i&Ogd^X9EhKsK5p`uY'FFm)sE)=PD#)qq $Sub) #<$8hFU:n,+Prh_05OFT<(Z#B8RR+B.afex0p;F; @BitV} $Add CdBLY=k3wqf7bdKcW9bM2,72_<(e4eQqAI]j*6,D of)
+8(h=muA90jtmpUbMEql6Ucw?qG;1Lk)g`+BmYMLZ to) sloV@]0@$:Xn6VM,.W_Ev8e:vlgmdW#oKMT<$p:_ @List a: ,A+6K%Yfu>&gH4WFJ^3l3Qi)XaqX$qKLJ#@*3dUd flat[n
+np:*%$2rTCBO<<1H_Dlc7eo11UrusI2D9m-9ej=w $A: d$X.5mkdpT*LQ)M-CkS]ij[ZC^p/'uXY`wh9gBh< @) add 2*O9+#*HfG[PV:joH.+r`v#@kO7=nV;]FJg1?ULo div
+MH&YnE%<-S1R0=HFHg:sF%P&J6mZETt&]-=l4_ph $Div qhtC^$A+nfS/s(s<Wnc&.bNaZrC4rtg4EH/-5CEF $Mod Fd%@(>.-.mUAKGicVdEbWm>NM./A<CE(>.*@3Irq mul
+a@B$ibPkGKB9TrgCQQ:s.TSx7m09uw3qi6N<?8;, sub qAh[>Ogfkt*V<g=LFP0#p8(&R[qi5.RO4U.)lVFx @U=16 | V>w<IU,CVgJ<WIlq0wD@<iIqB^VOxZb*YbO]&c'Y of)
+d&AK$QDWq.E,oR__?;0Y&>rSe*=xbm+7@x'WH.'- @U=32 | 2,LRO1PY9b/^J:hq=]M]nrD)+RkDSsi1vXVY6LNr of) [6[oK/bABHhSu>X7tw[JZP1&jC)8=EZBKYbUKKlM @U=64 |
+J/9;<p[u&cT8NxI@uW-vDnH4=QaF_$Lx=b7imcGl of) DcAc->Q2,0qT]EU1_fU=]xsCdc7G2fcIx,t<v[3` @U=8 | 5+-v+7(T(3K)[m%Hjd=/8_v1=AGjxx0nFj7BF%X/ of)
+[b&c7/VZoM(#4DHXPlX#D:Sb[H%]0-ADvV.OV]89
 ";
-const NBD_REQ: &str = "
-@(BaseDefs
-CtLeakEvent Kh'<Qv5BoN0bP>`lYxcnVpbv.MWq4Ilg;=OgdX@K
-CtS}retIndependent *jYHY8udECQw4f8s1,ncNKdt#-]B8P4m@dM,#[3=
-CtTrace q:k<uN_u.C0;gwFa*7jpSKa22LD99?,G_jWjXNCb
-' (6PNF.q>s45669_g.mpEsdZLqS?a,.>8>Vj_[%N8
-< 35HCN7@NrKjq-M<r0Kv&[?eG9UNq.>?g;qOEo7b<
-<AbiInitZ[ ABs*Qv'j4R^#<4Damm=daD:s;@TJnUK75NBl)2Hm
-<Range ,vK8pY.<mwGS0p2v-_L6PFOT$PwlYf;x%3LAvmi+
-SW' 'mXYCRj^1(2/j-/&8l4PlEIB<Nlo5inn&@9:)oH=
-Zck<Disjoint K*6<GC6tSInm`69)'6dAo?T[hdcVV2_dV0%YWKkK
-!EntryPre BP:xU.'6H>'eB]pQq?SFVSK<><K/ktF::=AaTisK
-!Yg [dlMN5(o_jE+=BN$KJp&nojujA4;_6)XkII]i>oh
-!] jUvJOZUTH?GpJ>'<YQ4qHSYnQUap`wiYTaY/lgBs
-cond< <;ec72*aP%Mjd`T'd#'gT/Ql(Q8.7-6X#-Y=8^k8
-eval!Yg HYfrS2L@cf_Nqojldr49@'_xhRZq.;DFVx32fx[F
-linkTableWellFormed %KFlf<vv_ZG1Q#2MqAwCUl1I.ea;suks]t?af/Pk
-memFramePreserved @SrIA(Kg^2*5OL.hu^t2>H[/Y7)igMYT,C?nH-o+
-mk-Env iS%.0c&cVY]g%2Y1]n2134&/Y]3_^9cA`eo<3`91
-readU64 G>m#u;W%KC)t03I3#fc0]^FFr-?kqE=ORhE^(+JD
-seqSW]s M^2SQUYv>t@ItqC$82c,bS]g-7*aPjf7.VT^'n8)
-spanAuthorized al]Y$[f1Ms;)+NN9.>:^o&Si>F.3)aqmBro=dljs
-wri[U64 KIjgd0m'8TV+gs=4i)2q1Us,*g^k,@2<7[0#-Nw(
+const NBD_REQ: SS = "
+@(BaseDefs CtLeakEvent Kh'<Qv5BoN0bP>`lYxcnVpbv.MWq4Ilg;=OgdX@K CtS}retIndependent *jYHY8udECQw4f8s1,ncNKdt#-]B8P4m@dM,#[3= CtTrace
+q:k<uN_u.C0;gwFa*7jpSKa22LD99?,G_jWjXNCb ' (6PNF.q>s45669_g.mpEsdZLqS?a,.>8>Vj_[%N8 < 35HCN7@NrKjq-M<r0Kv&[?eG9UNq.>?g;qOEo7b< <AbiInitZ[
+ABs*Qv'j4R^#<4Damm=daD:s;@TJnUK75NBl)2Hm <Range ,vK8pY.<mwGS0p2v-_L6PFOT$PwlYf;x%3LAvmi+ SW' 'mXYCRj^1(2/j-/&8l4PlEIB<Nlo5inn&@9:)oH= Zck<Disjoint
+K*6<GC6tSInm`69)'6dAo?T[hdcVV2_dV0%YWKkK !EntryPre BP:xU.'6H>'eB]pQq?SFVSK<><K/ktF::=AaTisK !Yg [dlMN5(o_jE+=BN$KJp&nojujA4;_6)XkII]i>oh !]
+jUvJOZUTH?GpJ>'<YQ4qHSYnQUap`wiYTaY/lgBs cond< <;ec72*aP%Mjd`T'd#'gT/Ql(Q8.7-6X#-Y=8^k8 eval!Yg HYfrS2L@cf_Nqojldr49@'_xhRZq.;DFVx32fx[F
+linkTableWellFormed %KFlf<vv_ZG1Q#2MqAwCUl1I.ea;suks]t?af/Pk memFramePreserved @SrIA(Kg^2*5OL.hu^t2>H[/Y7)igMYT,C?nH-o+ mk-Env
+iS%.0c&cVY]g%2Y1]n2134&/Y]3_^9cA`eo<3`91 readU64 G>m#u;W%KC)t03I3#fc0]^FFr-?kqE=ORhE^(+JD seqSW]s M^2SQUYv>t@ItqC$82c,bS]g-7*aPjf7.VT^'n8)
+spanAuthorized al]Y$[f1Ms;)+NN9.>:^o&Si>F.3)aqmBro=dljs wri[U64 KIjgd0m'8TV+gs=4i)2q1Us,*g^k,@2<7[0#-Nw(
 ";
 const PINNED_OPTB_PERMITTED_AXIOM_PINS: [(&str, &str); 3] = [
     (
@@ -1261,16 +1047,10 @@ const PINNED_OPTB_PERMITTED_AXIOM_PINS: [(&str, &str); 3] = [
         "336782249e69f94a59b8ce5b0764cf5586d2bad7d9e178c273aa0836f04c003c",
     ),
 ];
-const NBD_ALLOW: &str = "
-(BaseDefs.eval!].eq_13 kX#/RLu&Yc&t7pa5:D,0EKVlgSvpoP0H1X;p>JF4
-@A;By[Yof
-a;Ct+ gAPQD;`E457KHcIsOmkdYx+Xs/0w5=E3q+tA5:EY
-a;Op1+ U=dH#dx;gLDHcof^TPbMXewoOVHU=,Q=9L]qsqie
-a;Op2+ /#>6qdaAG/`bxoCb=2YJHvxnU/X-p?Q5wta@I:??
-@(Refl}tiveParseBy[Yof
-parseGa[1Ex}+ cL[UAdt1DUhGAHF+J)w)V++>AG;$*'`*B+uJFlDn
-parseGa[2Ex}+ v/7FgEDvjF3J=mV^%0T:?:v+'cO<4xTKnY_8`M/+
-parseGa[sCt+ 2NWMq3.rFP41`Ws/?&R[,*lv+70D@_:c[)YMB@YM
+const NBD_ALLOW: SS = "
+(BaseDefs.eval!].eq_13 kX#/RLu&Yc&t7pa5:D,0EKVlgSvpoP0H1X;p>JF4 @A;By[Yof a;Ct+ gAPQD;`E457KHcIsOmkdYx+Xs/0w5=E3q+tA5:EY a;Op1+
+U=dH#dx;gLDHcof^TPbMXewoOVHU=,Q=9L]qsqie a;Op2+ /#>6qdaAG/`bxoCb=2YJHvxnU/X-p?Q5wta@I:?? @(Refl}tiveParseBy[Yof parseGa[1Ex}+
+cL[UAdt1DUhGAHF+J)w)V++>AG;$*'`*B+uJFlDn parseGa[2Ex}+ v/7FgEDvjF3J=mV^%0T:?:v+'cO<4xTKnY_8`M/+ parseGa[sCt+ 2NWMq3.rFP41`Ws/?&R[,*lv+70D@_:c[)YMB@YM
 ";
 fn dec85(s: &str) -> B3 {
     let (b, mut out) = (s.as_bytes(), [0u8; 32]);
@@ -1288,10 +1068,10 @@ fn dec85(s: &str) -> B3 {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptionBPinnedBaseClosure {
-    id: &'static str,
+    id: SS,
     req: BTreeMap<S, B3>,
     allow: BTreeMap<S, B3>,
-    ns: Vec<S>,
+    ns: V<S>,
 }
 impl Pbc {
     pub fn compiled_in_noble_base_defs() -> Self {
@@ -1305,25 +1085,25 @@ impl Pbc {
     pub fn compiled_in_store_world() -> Self {
         Self::from_pins("compiled-in-store-world/v2", SW_REQ, SW_ALLOW, &[])
     }
-    fn from_pins(id: &'static str, req: &'static str, extra: &'static str, ens: &[&str]) -> Self {
-        let parse = |tbl: &'static str| {
-            let mut pfx = S::new();
-            tbl.lines().filter(|l| !l.is_empty()).filter_map(move |l| {
-                if let Some(ns) = l.strip_prefix('@') {
+    fn from_pins(id: SS, req: SS, extra: SS, ens: &[&str]) -> Self {
+        let parse = |tbl: SS| {
+            let (mut pfx, mut it, mut o) = (S::new(), tbl.split_whitespace(), vec![]);
+            while let Some(t) = it.next() {
+                if let Some(ns) = t.strip_prefix('@') {
                     pfx = xpin(ns);
-                    return None;
+                } else if let Some(d) = it.next() {
+                    let k = xpin(t);
+                    o.push((
+                        if pfx.is_empty() {
+                            k
+                        } else {
+                            format!("{pfx}.{k}")
+                        },
+                        dec85(d),
+                    ));
                 }
-                let (k, d) = l.split_once(' ')?;
-                let k = xpin(k);
-                Some((
-                    if pfx.is_empty() {
-                        k
-                    } else {
-                        format!("{pfx}.{k}")
-                    },
-                    dec85(d),
-                ))
-            })
+            }
+            o.into_iter()
         };
         Self {
             id,
@@ -1356,7 +1136,7 @@ impl Pbc {
         }
         h.bytes()
     }
-    pub const fn closure_id(&self) -> &'static str {
+    pub const fn closure_id(&self) -> SS {
         self.id
     }
     pub fn protected_namespace_prefixes(&self) -> &[S] {
@@ -1378,7 +1158,7 @@ pub struct VerifiedOptionBExport {
     dag_decl_count: usize,
     dag_top_level_decl_count: usize,
     format_version: S,
-    axioms: Vec<S>,
+    axioms: V<S>,
     binding: Bnd,
     verification_depth: Vd,
     statement_authority: Sa,
@@ -1386,28 +1166,24 @@ pub struct VerifiedOptionBExport {
 impl Voe {
     sef_del!();
     ob_get!(
-        c [base_closure_blake3, target_theorem_ast_blake3]: B3;
-        c [dag_decl_count, dag_top_level_decl_count]: usize;
-        r [axioms]: [S];
-        r [binding]: Bnd;
-        c [verification_depth]: Vd;
-        c [statement_authority]: Sa;
+        c [base_closure_blake3, target_theorem_ast_blake3]: B3; c [dag_decl_count, dag_top_level_decl_count]: usize;
+        r [axioms]: [S]; r [binding]: Bnd; c [verification_depth]: Vd; c [statement_authority]: Sa;
     );
     pub fn format_version(&self) -> &str {
         &self.format_version
     }
 }
 fn me<T>(r: Result<T, OptionBNoStdError>) -> RRes<T> {
-    r.map_err(|err| {
+    r.map_err(|e| {
         dn(
-            match err.code {
+            match e.code {
                 E_NOSTD_OPTB_PARSE_INVALID | E_NOSTD_OPTB_INVALID_NAT_LIT => E_EXP,
                 E_NOSTD_OPTB_BASE_DIGEST_MISMATCH => E_UNPIN,
                 E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH => E_BIND,
                 E_NOSTD_OPTB_STMT_MISMATCH => E_PROP,
                 o => o,
             },
-            err.message,
+            e.message,
         )
     })
 }
@@ -1415,7 +1191,7 @@ fn parse_dag<R: Read>(reader: R) -> RRes<Dag> {
     let (mut dag, mut r, mut buf, mut ln, mut any) = (
         Dag::new_empty(),
         BufReader::with_capacity(64 << 10, reader),
-        Vec::with_capacity(4096),
+        V::with_capacity(4096),
         0usize,
         false,
     );
@@ -1426,7 +1202,7 @@ fn parse_dag<R: Read>(reader: R) -> RRes<Dag> {
                 .take(MAX_OPTB_NDJSON_LINE_BYTES as u64 + 1)
                 .read_until(b'\n', &mut buf),
             E_EXP,
-            "line",
+            "l",
         )? > 0
     } {
         ln += 1;
@@ -1437,9 +1213,9 @@ fn parse_dag<R: Read>(reader: R) -> RRes<Dag> {
         );
         any |= me(dag.ingest_ndjson_line(&buf, ln))?;
     }
-    op(any.then_some(dag), E_EXP, "empty")
+    op(any.then_some(dag), E_EXP, "e")
 }
-fn req_decl<'a>(dag: &'a Dag, nm: &str, want: Option<Dk>) -> RRes<(u32, &'a ExportDecl)> {
+fn req_decl<'a>(dag: &'a Dag, nm: &str, want: O<Dk>) -> RRes<(u32, &'a ExportDecl)> {
     let (miss, poly) = if want == Some(Dk::Thm) {
         (oe!("THEOREM_MISSING"), oe!("POLYMORPHIC_THEOREM"))
     } else {
@@ -1453,7 +1229,7 @@ fn req_decl<'a>(dag: &'a Dag, nm: &str, want: Option<Dk>) -> RRes<(u32, &'a Expo
                 .filter(|d| want.is_none_or(|w| d.kind == w))
                 .map(|d| (k, d))
         })
-        .ok_or_else(|| dn(miss, format!("missing `{nm}`")))?;
+        .ok_or_else(|| dn(miss, nm))?;
     op(d.level_params.is_empty().then_some((k, d)), poly, nm)
 }
 fn req_def<'a>(dag: &'a Dag, nm: &str) -> RRes<(u32, &'a ExportDecl, u64)> {
@@ -1466,9 +1242,9 @@ fn in_prelude(dag: &Dag, id: u32) -> bool {
         .split(' ')
         .chain(
             CORE_PRE
-                .lines()
-                .take_while(|l| !l.starts_with('@'))
-                .filter_map(|l| l.split(' ').next().filter(|s| !s.is_empty())),
+                .split_whitespace()
+                .step_by(2)
+                .take_while(|t| !t.starts_with('@')),
         )
         .any(|s| {
             xpin(s)
@@ -1497,8 +1273,8 @@ pub fn compute_pinned_base_decl_digest(raw: &[u8], nm: &str) -> RRes<B3> {
 fn is_c(e: &Ast, s: &str) -> bool {
     matches!(e, Ast::Const(n) if n == s)
 }
-fn spine(mut e: &Ast) -> (&Ast, Vec<&Ast>) {
-    let mut a = Vec::with_capacity(16);
+fn spine(mut e: &Ast) -> (&Ast, V<&Ast>) {
+    let mut a = V::with_capacity(16);
     while let Ast::App(f, x) = e {
         if a.len() >= 2048 {
             break;
@@ -1509,7 +1285,7 @@ fn spine(mut e: &Ast) -> (&Ast, Vec<&Ast>) {
     a.reverse();
     (e, a)
 }
-fn eq_sides(mut e: &Ast) -> Option<(&Ast, &Ast)> {
+fn eq_sides(mut e: &Ast) -> O<(&Ast, &Ast)> {
     while let Ast::ForallE { ty: _, body } = e {
         e = body;
     }
@@ -1572,7 +1348,7 @@ fn companion_bound<'a>(ast: &'a Ast, pr: &Ast, d: &Dag, au: &Set) -> Set {
             Ast::Const("List.nil".into()),
             Ast::Const("X86_64CallLinkSem.LinkEntry".into()),
         );
-        let chk = |e: &'a Ast, nm: &str, ar| -> Option<(&'a str, &'a Ast)> {
+        let chk = |e: &'a Ast, nm: &str, ar| -> O<(&'a str, &'a Ast)> {
             let (l, r) = eq_sides(e)?;
             let ((lh, la), (rh, ra)) = (spine(l), spine(r));
             match la.first() {
@@ -1623,7 +1399,7 @@ fn verify_dag_pins(d: &Dag, pb: &Pbc) -> RRes<ExportDeclDigestCtx> {
             let ko = ns.lookup_dotted(nm).filter(|k| ds.contains_key(k));
             let act = ko.map_or(Ok(z), &mut dig)?;
             validate_pinned_base_decl_digest(req, ko.is_some(), &act, exp)
-                .map_err(|e| dn(E_UNPIN, format!("base `{nm}`: {e:?}")))?;
+                .map_err(|e| dn(E_UNPIN, format!("{nm}: {e:?}")))?;
         }
     }
     for &k in ds.keys() {
@@ -1639,13 +1415,16 @@ fn ensure_art_def(b: &Bnd) -> RRes<()> {
     let ok = b.expected_defs.iter().any(|d| {
         matches!(
             d.expected,
-            Val::ByteListMatchingBlake3 { is_chunked_list: _, expected_blake3, expected_len: _ }
-                if expected_blake3 == b.artifact_blake3
+            Val::ByteListMatchingBlake3 {
+                is_chunked_list: _,
+                expected_blake3: h,
+                expected_len: _,
+            } if h == b.artifact_blake3
         )
     });
     validate_artifact_byte_binding(ok)
         .map(|_| ())
-        .map_err(|_| dn(oe!("MISSING_ARTIFACT_BYTE_DEF"), "art"))
+        .map_err(|_| dn(oe!("MISSING_ARTIFACT_BYTE_DEF"), "a"))
 }
 pub(super) enum Statement<'a> {
     External(&'a Bnd, &'a Ast),
@@ -1663,7 +1442,7 @@ pub(super) fn audit_parsed_dag(d: &Dag, s: &Sef, st: Statement<'_>, pb: &Pbc) ->
     };
     ensure_art_def(b)?;
     let (fv, bs, ns, ds) = (
-        op(d.format_version(), E_EXP, "ver")?.into(),
+        op(d.format_version(), E_EXP, "v")?.into(),
         verify_dag_pins(d, pb)?.authorized,
         d.names(),
         d.decls(),
@@ -1696,12 +1475,7 @@ pub(super) fn audit_parsed_dag(d: &Dag, s: &Sef, st: Statement<'_>, pb: &Pbc) ->
                 .into_iter()
                 .filter(|x| !bs.contains(x) && ds.contains_key(x))
             {
-                ensure_dn!(
-                    !in_prelude(d, p),
-                    E_UNPIN,
-                    "prelude `{}` in `{l}`",
-                    ns.display(p)
-                );
+                ensure_dn!(!in_prelude(d, p), E_UNPIN, "{} in {l}", ns.display(p));
                 for n in once(p).chain(d.inductive_siblings(p).into_iter().flatten().copied()) {
                     if vi.insert(n) {
                         if let Some(x) = ds.get(&n) {
@@ -1733,18 +1507,26 @@ pub(super) fn audit_parsed_dag(d: &Dag, s: &Sef, st: Statement<'_>, pb: &Pbc) ->
     let (mut vb, mut ev, mut sd) = (BTreeSet::new(), vec![], vec![]);
     for OptionBExpectedDef { name, expected } in &b.expected_defs {
         let n = name.as_str();
+        let mut add = |k, rs: &[u64], id: O<u64>, co| -> RRes<()> {
+            cp(rs, n)?;
+            if let Some(k) = k {
+                vb.insert(k);
+            }
+            if let Some(id) = id {
+                ev.push((n, id, co));
+            }
+            Ok(())
+        };
         match expected {
             Val::ExactDefValueAst(a) => {
                 let (k, x, v) = req_def(d, n)?;
                 ex(v, a).map_err(|e| {
                     dn(
                         E_OPTB_EXPECTED_DEF_VALUE_MISMATCH,
-                        format!("`{n}`: {}", e.message),
+                        format!("{n}: {}", e.message),
                     )
                 })?;
-                cp(&[x.type_expr, v], n)?;
-                vb.insert(k);
-                ev.push((n, v, false));
+                add(Some(k), &[x.type_expr, v], Some(v), false)?;
             }
             Val::ByteListMatchingBlake3 {
                 is_chunked_list: c,
@@ -1752,26 +1534,26 @@ pub(super) fn audit_parsed_dag(d: &Dag, s: &Sef, st: Statement<'_>, pb: &Pbc) ->
                 expected_len: l,
             } => {
                 let (k, x, v) = req_def(d, n)?;
-                cp(&[x.type_expr, v], n)?;
-                use ByteListLayout as Bl;
                 let dec = me(d.decode_bytes_def_with_base(
                     n,
-                    if *c { Bl::ChunkedListU8 } else { Bl::FlatU8 },
+                    if *c {
+                        ByteListLayout::ChunkedListU8
+                    } else {
+                        ByteListLayout::FlatU8
+                    },
                     &bs,
                 ))?;
+                add(Some(k), &[x.type_expr, v], None, false)?;
                 ok(
                     dec.len() == *l && *blake3::hash(&dec).as_bytes() == *h,
                     E_BIND,
                     n,
                 )?;
-                vb.insert(k);
             }
             Val::CompanionTheoremAst(a) => {
                 let (k, ct) = req_decl(d, n, Some(Dk::Thm))?;
                 ex(ct.type_expr, a)?;
-                cp(&[ct.type_expr], n)?;
-                vb.insert(k);
-                ev.push((n, ct.type_expr, false));
+                add(Some(k), &[ct.type_expr], Some(ct.type_expr), false)?;
                 vb.extend(companion_bound(a, pr, d, &bs));
             }
             Val::BehavioralSpecAstDigest {
@@ -1792,16 +1574,14 @@ pub(super) fn audit_parsed_dag(d: &Dag, s: &Sef, st: Statement<'_>, pb: &Pbc) ->
                             E_BIND,
                             n,
                         )?;
-                        cp(&[x.type_expr, v], n)?;
+                        add(Some(k), &[x.type_expr, v], Some(v), false)?;
                         cd(v)?;
-                        vb.insert(k);
-                        ev.extend([(n, v, false), (n, x.type_expr, false)]);
+                        ev.push((n, x.type_expr, false));
                         sd.push((n, k));
                     }
                     (Dk::Thm, _) if !cn => {
-                        cp(&[x.type_expr], n)?;
+                        add(None, &[x.type_expr], Some(x.type_expr), true)?;
                         cd(x.type_expr)?;
-                        ev.push((n, x.type_expr, true));
                     }
                     _ => return Err(dn(E_BIND, n)),
                 }
@@ -1814,7 +1594,7 @@ pub(super) fn audit_parsed_dag(d: &Dag, s: &Sef, st: Statement<'_>, pb: &Pbc) ->
             ensure_dn!(
                 vb.contains(&x),
                 E_OPTB_UNBOUND_NONBASE_CONST,
-                "{ow} -> `{}`",
+                "{ow}->{}",
                 ns.display(x)
             );
         }
@@ -1846,11 +1626,11 @@ pub(super) fn audit_parsed_dag(d: &Dag, s: &Sef, st: Statement<'_>, pb: &Pbc) ->
         binding: b.clone(),
     })
 }
-pub fn verify_option_b_export_file(sealed: &Sef, b: &Bnd, p: &Ast, pb: &Pbc) -> RRes<Voe> {
+pub fn verify_option_b_export_file(s: &Sef, b: &Bnd, p: &Ast, pb: &Pbc) -> RRes<Voe> {
     ensure_art_def(b)?;
     audit_parsed_dag(
-        &parse_dag(sealed.open_verified()?)?,
-        sealed,
+        &parse_dag(s.open_verified()?)?,
+        s,
         Statement::External(b, p),
         pb,
     )
@@ -1879,23 +1659,18 @@ pub struct OptionBReplayVerdict {
     nanoda_stack_size_bytes: u64,
     con_ron_declarations_checked: usize,
     leanchecker_paranoid_passed: bool,
-    axioms: Vec<S>,
+    axioms: V<S>,
     binding: Bnd,
     verification_depth: Vd,
     statement_authority: Sa,
 }
 impl Ver {
     ob_get!(
-        c [export_blake3]: B3;
-        c [nanoda_declarations_checked, con_ron_declarations_checked]: usize;
-        c [nanoda_stack_size_bytes]: u64;
-        c [leanchecker_paranoid_passed]: bool;
-        r [axioms]: [S];
-        r [binding]: Bnd;
-        c [verification_depth]: Vd;
-        c [statement_authority]: Sa;
+        c [export_blake3]: B3; c [nanoda_declarations_checked, con_ron_declarations_checked]: usize;
+        c [nanoda_stack_size_bytes]: u64; c [leanchecker_paranoid_passed]: bool;
+        r [axioms]: [S]; r [binding]: Bnd; c [verification_depth]: Vd; c [statement_authority]: Sa;
     );
-    pub const fn trust_model(&self) -> &'static str {
+    pub const fn trust_model(&self) -> SS {
         RELEASE_TRUST_MODEL
     }
 }
@@ -1910,7 +1685,7 @@ impl ConRonJobs {
     pub fn new(j: u8) -> RRes<Self> {
         Ok(Self(
             verify_con_ron_jobs(j)
-                .map_err(|_| dn(E_POL, format!("jobs 1..=8, got {j}")))?
+                .map_err(|_| dn(E_POL, format!("{j}")))?
                 .jobs(),
         ))
     }
@@ -1949,15 +1724,14 @@ pub fn run_pinned_con_ron_ndjson_bytes(
         MAX_RELEASE_DIAG_OUTPUT_BYTES,
     );
     let a = er(
-        verify_nix_store_anchored_path(bin, PINNED_LEAN_435_STORE_PREFIX, "con-ron"),
+        verify_nix_store_anchored_path(bin, PINNED_LEAN_435_STORE_PREFIX, "c"),
         eu,
-        "con-ron",
+        "c",
     )?;
     ok(
-        er(fs::metadata(&a), eu, "stat")?.is_file()
-            && er(hash_file_sha256_hex(&a), eu, "sha256")? == sha,
+        er(fs::metadata(&a), eu, "m")?.is_file() && er(hash_file_sha256_hex(&a), eu, "h")? == sha,
         eu,
-        "pin",
+        "p",
     )?;
     let eph = Eph::create("con-ron")?;
     let f = eph.path().join("export.ndjson");
@@ -1965,12 +1739,9 @@ pub fn run_pinned_con_ron_ndjson_bytes(
     set_mode_optb(&f, 0o400)?;
     let mut c = Command::new(&a);
     c.args(["--verified", "--jobs=1"]).arg(&f).env_clear();
-    let n = classify_con_ron_outcome(
-        &run_pinned_cmd_bounded(c, ms.max(1_000), "con-ron", lim, lim)?,
-        l,
-    )
-    .map_err(|e| dn(ec, e.message))?;
-    ensure_dn!(n == exp, ec, "{n} != {exp}");
+    let n = classify_con_ron_outcome(&run_pinned_cmd_bounded(c, ms.max(1_000), "c", lim, lim)?, l)
+        .map_err(|e| dn(ec, e.message))?;
+    ensure_dn!(n == exp, ec, "{n}!={exp}");
     Ok((n, sha.into()))
 }
 pub fn replay_option_b_export_triple_kernel_with_jobs(
@@ -1993,8 +1764,8 @@ pub fn replay_option_b_export_triple_kernel_with_jobs(
     );
     let cfg = eph.path().join("nanoda_8mb.json");
     write_nanoda_8mb_config(&cfg, pv()?, erio)?;
-    let chk = |g: usize, e: usize, c: &'static str| {
-        ensure_dn!(g == e, c, "{g} != {e}");
+    let chk = |g: usize, e: usize, c: SS| {
+        ensure_dn!(g == e, c, "{g}!={e}");
         Ok(g)
     };
     let run = |sub, bin: &Path, args: &[&str], p: &Path| {
@@ -2004,51 +1775,50 @@ pub fn replay_option_b_export_triple_kernel_with_jobs(
     };
     let ok_o = |o: &SubprocessOutcome| o.success && o.exit_code == Some(0);
     let [nc, cc, _] = thread::scope(|s| -> RRes<[usize; 3]> {
-        let nh = s.spawn(|| -> RRes<usize> {
-            pv()?;
-            let o = run("nanoda", tc.nanoda_bin(), &[], &cfg)?;
-            ensure_dn!(ok_o(&o), en, "`{l}`: {}\n{}", o.stdout, o.stderr);
-            chk(
-                op(parse_nanoda_checked_count(&o.stdout), en, "sentinel")?,
-                ed,
-                en,
-            )
-        });
-        let ch = s.spawn(|| -> RRes<usize> {
-            chk(
-                classify_con_ron_outcome(
-                    &run("con_ron", tc.con_ron_bin(), &["--verified", &ja], pv()?)?,
+        let hs = [
+            s.spawn(|| {
+                pv()?;
+                let o = run("nanoda", tc.nanoda_bin(), &[], &cfg)?;
+                ensure_dn!(ok_o(&o), en, "{l}: {}\n{}", o.stdout, o.stderr);
+                chk(op(parse_nanoda_checked_count(&o.stdout), en, "s")?, ed, en)
+            }),
+            s.spawn(|| {
+                chk(
+                    classify_con_ron_outcome(
+                        &run("con_ron", tc.con_ron_bin(), &["--verified", &ja], pv()?)?,
+                        l,
+                    )?,
+                    et,
+                    oe!("CON_RON_FAILED"),
+                )
+            }),
+            s.spawn(|| {
+                let o = run(
+                    "paranoid",
+                    tc.leanchecker_paranoid_bin(),
+                    &["--fresh", "--from-export", "--verbose"],
+                    pv()?,
+                )?;
+                let cb = format!("{}\n{}", o.stdout, o.stderr).to_ascii_lowercase();
+                ok(
+                    ok_o(&o)
+                        && o.stdout
+                            .lines()
+                            .any(|x| x.trim() == "Lean default kernel accepts the solution")
+                        && !"rejects the solution|(kernel)|unknown constant|uncaught exception|error:"
+                            .split('|')
+                            .any(|b| cb.contains(b)),
+                    oe!("PARANOID_FAILED"),
                     l,
-                )?,
-                et,
-                oe!("CON_RON_FAILED"),
-            )
-        });
-        let ph = s.spawn(|| -> RRes<usize> {
-            let o = run(
-                "paranoid",
-                tc.leanchecker_paranoid_bin(),
-                &["--fresh", "--from-export", "--verbose"],
-                pv()?,
-            )?;
-            let cb = format!("{}\n{}", o.stdout, o.stderr).to_ascii_lowercase();
-            ok(
-                ok_o(&o)
-                    && o.stdout
-                        .lines()
-                        .any(|x| x.trim() == "Lean default kernel accepts the solution")
-                    && !"rejects the solution|(kernel)|unknown constant|uncaught exception|error:"
-                        .split('|')
-                        .any(|b| cb.contains(b)),
-                oe!("PARANOID_FAILED"),
-                l,
-            )?;
-            Ok(0)
-        });
-        let j = |h: thread::ScopedJoinHandle<'_, RRes<usize>>, t| {
-            h.join().unwrap_or_else(|_| Err(dn(erio, t)))
-        };
-        Ok([j(nh, "nanoda")?, j(ch, "con-ron")?, j(ph, "paranoid")?])
+                )?;
+                Ok(0)
+            }),
+        ];
+        let mut out = [0usize; 3];
+        for (slot, h) in out.iter_mut().zip(hs) {
+            *slot = h.join().unwrap_or_else(|_| Err(dn(erio, "j")))?;
+        }
+        Ok(out)
     })?;
     validate_triple_kernel_quorum(&TripleKernelQuorumInput {
         nanoda_passed: true,
