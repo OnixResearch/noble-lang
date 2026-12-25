@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 2700;
+pub const MIN_VERIFIED_COUNT: u64 = 2750;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -382,6 +382,20 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::binary_delta_core::VerifiedNld1Header::header_len",
     "lib::binary_delta_core::VerifiedNld1Header::payload_len",
     "lib::binary_delta_core::VerifiedNld1Header::total_bytes",
+    "lib::option_b_ndjson_core::verify_ndjson_line_frame",
+    "lib::option_b_ndjson_core::scan_json_string_literal_bounded",
+    "lib::option_b_ndjson_core::check_unique_key_not_present",
+    "lib::option_b_ndjson_core::is_ascii_hex_digit",
+    "lib::option_b_ndjson_core::is_simple_json_escape",
+    "lib::option_b_ndjson_core::key_hash_eq_32",
+    "lib::option_b_ndjson_core::lemma_ndjson_non_object_rejected",
+    "lib::option_b_ndjson_core::lemma_ndjson_oversized_or_nul_rejected",
+    "lib::option_b_ndjson_core::lemma_json_unescaped_ctrl_rejected",
+    "lib::option_b_ndjson_core::lemma_duplicate_key_hash_rejected",
+    "lib::option_b_ndjson_core::VerifiedNdjsonLineFrame::line_len",
+    "lib::option_b_ndjson_core::VerifiedNdjsonLineFrame::max_line_bytes",
+    "lib::option_b_ndjson_core::VerifiedNdjsonLineFrame::object_start",
+    "lib::option_b_ndjson_core::VerifiedNdjsonLineFrame::object_end",
     "lib::text_early_cutoff::Blake3HasherNoStd::default",
     "lib::text_early_cutoff::Blake3HasherNoStd::new",
     "lib::text_early_cutoff::Blake3HasherNoStd::update",

@@ -1108,102 +1108,102 @@
   "bedrock_loc_firewalls": [
     {
       "path": "crates/noble-pcc/src/release/base_olean_stage.rs",
-      "max_prod_loc": 84,
+      "max_prod_loc": 68,
       "tier": "option_b_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/release/option_b_sandbox.rs",
-      "max_prod_loc": 229,
+      "max_prod_loc": 169,
       "tier": "option_b_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/release/option_b_stmt_builder.rs",
-      "max_prod_loc": 87,
+      "max_prod_loc": 71,
       "tier": "option_b_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/release/spec_manifest.rs",
-      "max_prod_loc": 46,
-      "tier": "option_b_bedrock"
-    },
-    {
-      "path": "crates/noble-pcc/src/release/boundary_ledger.rs",
-      "max_prod_loc": 88,
-      "tier": "option_b_bedrock"
-    },
-    {
-      "path": "crates/noble-pcc/src/release/boundary_ledger/probe.rs",
       "max_prod_loc": 38,
       "tier": "option_b_bedrock"
     },
     {
+      "path": "crates/noble-pcc/src/release/boundary_ledger.rs",
+      "max_prod_loc": 68,
+      "tier": "option_b_bedrock"
+    },
+    {
+      "path": "crates/noble-pcc/src/release/boundary_ledger/probe.rs",
+      "max_prod_loc": 28,
+      "tier": "option_b_bedrock"
+    },
+    {
       "path": "crates/noble-pcc/src/release/receipt.rs",
-      "max_prod_loc": 65,
+      "max_prod_loc": 56,
       "tier": "option_b_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/release/custody.rs",
-      "max_prod_loc": 44,
+      "max_prod_loc": 38,
       "tier": "option_b_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/release/runner.rs",
-      "max_prod_loc": 36,
+      "max_prod_loc": 31,
       "tier": "option_b_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/pqc_lms.rs",
-      "max_prod_loc": 23,
+      "max_prod_loc": 19,
       "tier": "option_b_bedrock"
     },
     {
       "path": "crates/noble-witness-check/src/lib.rs",
-      "max_prod_loc": 68,
+      "max_prod_loc": 49,
       "tier": "witness_check_bedrock"
     },
     {
       "path": "crates/noble-witness-check/src/main.rs",
-      "max_prod_loc": 27,
-      "tier": "witness_check_bedrock"
-    },
-    {
-      "path": "crates/noble-witness-check/src/npkg.rs",
-      "max_prod_loc": 122,
-      "tier": "witness_check_bedrock"
-    },
-    {
-      "path": "crates/noble-witness-check/src/npkg/cli.rs",
       "max_prod_loc": 26,
       "tier": "witness_check_bedrock"
     },
     {
+      "path": "crates/noble-witness-check/src/npkg.rs",
+      "max_prod_loc": 79,
+      "tier": "witness_check_bedrock"
+    },
+    {
+      "path": "crates/noble-witness-check/src/npkg/cli.rs",
+      "max_prod_loc": 23,
+      "tier": "witness_check_bedrock"
+    },
+    {
       "path": "crates/noble-witness-check/src/npkg/pinned.rs",
-      "max_prod_loc": 36,
+      "max_prod_loc": 28,
       "tier": "witness_check_bedrock"
     },
     {
       "path": "crates/noble-witness-check/src/option_b.rs",
-      "max_prod_loc": 61,
+      "max_prod_loc": 50,
       "tier": "witness_check_bedrock"
     },
     {
       "path": "crates/noble-witness-check/src/option_b/certification.rs",
-      "max_prod_loc": 19,
+      "max_prod_loc": 18,
       "tier": "witness_check_bedrock"
     },
     {
       "path": "crates/noble-witness-check/src/package_so.rs",
-      "max_prod_loc": 101,
+      "max_prod_loc": 85,
       "tier": "witness_check_bedrock"
     },
     {
       "path": "crates/noble-witness-check/src/package_so/envelope.rs",
-      "max_prod_loc": 37,
+      "max_prod_loc": 30,
       "tier": "witness_check_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/release/check.rs",
-      "max_prod_loc": 81,
+      "max_prod_loc": 57,
       "tier": "pcc_core_bedrock"
     },
     {
@@ -1213,17 +1213,17 @@
     },
     {
       "path": "crates/noble-pcc/src/pcc_elf/elf_view.rs",
-      "max_prod_loc": 152,
+      "max_prod_loc": 112,
       "tier": "pcc_core_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/pcc_elf/toolchain.rs",
-      "max_prod_loc": 79,
+      "max_prod_loc": 59,
       "tier": "pcc_core_bedrock"
     },
     {
       "path": "crates/noble-pcc/src/loader_image.rs",
-      "max_prod_loc": 52,
+      "max_prod_loc": 45,
       "tier": "pcc_core_bedrock"
     },
     {
@@ -1288,32 +1288,32 @@
     },
     {
       "path": "crates/noble-pcc/src/strict_json.rs",
-      "max_prod_loc": 27,
+      "max_prod_loc": 23,
       "tier": "pcc_core_bedrock"
     },
     {
       "path": "crates/noble-ssa-ast/src/lib.rs",
-      "max_prod_loc": 21,
+      "max_prod_loc": 16,
       "tier": "ssa_ast_bedrock"
     },
     {
       "path": "crates/noble-ssa-ast/src/ast.rs",
-      "max_prod_loc": 101,
+      "max_prod_loc": 82,
       "tier": "ssa_ast_bedrock"
     },
     {
       "path": "crates/noble-ssa-ast/src/merkle.rs",
-      "max_prod_loc": 143,
+      "max_prod_loc": 129,
       "tier": "ssa_ast_bedrock"
     },
     {
       "path": "crates/noble-ssa-ast/src/parser.rs",
-      "max_prod_loc": 165,
+      "max_prod_loc": 128,
       "tier": "ssa_ast_bedrock"
     },
     {
       "path": "crates/noble-ssa-ast/src/pcc_types.rs",
-      "max_prod_loc": 27,
+      "max_prod_loc": 22,
       "tier": "ssa_ast_bedrock"
     },
     {
@@ -1323,82 +1323,82 @@
     },
     {
       "path": "crates/noble-ssa-ast/src/roles.rs",
-      "max_prod_loc": 136,
+      "max_prod_loc": 96,
       "tier": "ssa_ast_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/binary_delta_export.rs",
-      "max_prod_loc": 133,
+      "max_prod_loc": 125,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/evidence.rs",
-      "max_prod_loc": 179,
+      "max_prod_loc": 150,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/lean_kernel_nostd.rs",
-      "max_prod_loc": 545,
+      "max_prod_loc": 362,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/lib.rs",
-      "max_prod_loc": 22,
+      "max_prod_loc": 17,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/linked_admission.rs",
-      "max_prod_loc": 224,
+      "max_prod_loc": 169,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/npkg_core.rs",
-      "max_prod_loc": 149,
+      "max_prod_loc": 116,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/option_b_dag.rs",
-      "max_prod_loc": 350,
+      "max_prod_loc": 234,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/pilot_binding.rs",
-      "max_prod_loc": 98,
+      "max_prod_loc": 83,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/ports.rs",
-      "max_prod_loc": 82,
+      "max_prod_loc": 67,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/pqc_lms.rs",
-      "max_prod_loc": 88,
+      "max_prod_loc": 53,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/recipe.rs",
-      "max_prod_loc": 59,
+      "max_prod_loc": 28,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/release_receipt_wire.rs",
-      "max_prod_loc": 50,
+      "max_prod_loc": 40,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/resource_bound.rs",
-      "max_prod_loc": 120,
+      "max_prod_loc": 94,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/store_linked.rs",
-      "max_prod_loc": 75,
+      "max_prod_loc": 56,
       "tier": "verify_core_bedrock"
     },
     {
       "path": "crates/noble-verify-core/src/witness_envelope.rs",
-      "max_prod_loc": 97,
+      "max_prod_loc": 86,
       "tier": "verify_core_bedrock"
     }
   ],

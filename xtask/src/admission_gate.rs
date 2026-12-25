@@ -537,6 +537,7 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof { file: "crates/noble-store-core/src/ouroboros_store.rs", code: "E0277", min: 2 },
     CompileFailProof { file: "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs", code: "E0451", min: 6 },
     CompileFailProof { file: "crates/noble-pcc-elf-core/src/binary_delta_core.rs", code: "E0451", min: 1 },
+    CompileFailProof { file: "crates/noble-pcc-elf-core/src/option_b_ndjson_core.rs", code: "E0451", min: 1 },
     CompileFailProof { file: "tools/noble-execd/src/admit.rs", code: "E0451", min: 1 },
     CompileFailProof { file: "tools/noble-execd/src/admit.rs", code: "E0599", min: 1 },
 ];
