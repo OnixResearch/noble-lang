@@ -3398,6 +3398,30 @@
       "sha256": "bce2bcd4aa8e7affed489482e0d2878c16af5c8b75341cc6265be4fc0c17bc4d",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/base_olean_stage_core.rs"
     },
+    "lib::tcb_parsers::elf_so_audit_core::ELF_SO_MAX_EXPORTED_SYMBOLS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ELF_SO_MAX_EXPORTED_SYMBOLS: u64 = 4096u64;",
+      "sha256": "4f3d9358e62847252a0ac4cee81562c06a122d426f5a3c59159c2ea284fb73be",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::ELF_SO_MAX_TRAILING_PADDING_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ELF_SO_MAX_TRAILING_PADDING_BYTES: u64 = 63u64;",
+      "sha256": "f9d5176b671860301da60183b7ecfe60120a684dfda764748d86b6c9d7a7af69",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::ELF_SO_REQUIRED_EXEC_PT_LOAD": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ELF_SO_REQUIRED_EXEC_PT_LOAD: u64 = 1u64;",
+      "sha256": "5252dc9c93d3971fbda5c6919ac04e537039a034c642e802546adefae3a0bad5",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
     "lib::tcb_parsers::export_dag_parse_core::EXPORT_DAG_MAX_JSON_DEPTH": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -14219,6 +14243,471 @@
       "signature": "pub fn validate_staged_lean_path_order( entries: &[LeanPathEntryKind], ) -> Result<(), BaseOleanStageCoreError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/base_olean_stage_core.rs"
     },
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCoverageWitness::exported_symbol_count": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_elf_so_coverage_witness_exported_symbol_count(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6200e634806ea7bedc96a8acdd8db9e1539345cc9aa2277ca50ac2629ce5dd47",
+      "signature": "pub const fn exported_symbol_count(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCoverageWitness::trailing_padding_bytes": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_elf_so_coverage_witness_trailing_padding_bytes(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d4e55a39dec363d6495ff010c15af155cd8421816b9e6da908315bec61a963c4",
+      "signature": "pub const fn trailing_padding_bytes(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCoverageWitness::unverified_text_bytes": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_elf_so_coverage_witness_unverified_text_bytes(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1484946f5e445ac67e51fb7130872754c344c974e7f369a9ce8d5dd8a8ff0fba",
+      "signature": "pub const fn unverified_text_bytes(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCoverageWitness::verified_symbol_count": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_elf_so_coverage_witness_verified_symbol_count(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "111b042206580ec82500089417c7b464e722ca70749c6933ffdc9a449373d368",
+      "signature": "pub const fn verified_symbol_count(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCustodyWitness::artifact_digest_nonzero": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_elf_so_custody_witness_artifact_digest_nonzero(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "4ebb9c39361bd341a5caec665643717a51ea6afb984a27d7680ec0fbc3cc5390",
+      "signature": "pub const fn artifact_digest_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCustodyWitness::lms_verified": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_elf_so_custody_witness_lms_verified(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b8720fda439d436ab9d9adb9fefb8618ab6332428a34a99adb3602532a9c08a5",
+      "signature": "pub const fn lms_verified(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCustodyWitness::so_digest_nonzero": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_elf_so_custody_witness_so_digest_nonzero(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "630ca4066a6edada148909f004ce1230e1b796dd9b767f15f594213b7a5ac7d0",
+      "signature": "pub const fn so_digest_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCustodyWitness::static_only_no_dlopen": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_elf_so_custody_witness_static_only_no_dlopen(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b9b383f52e343be36bb01a8b38b107e1353726b85ed914a3a0a1ab268d87cc72",
+      "signature": "pub const fn static_only_no_dlopen(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoWxWitness::dt_needed_count": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_elf_so_wx_witness_dt_needed_count(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "04e66e7514f75086e9dcc95036dffd185eef2417766bb0556f244e60701175a8",
+      "signature": "pub const fn dt_needed_count(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoWxWitness::exec_pt_load_count": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_elf_so_wx_witness_exec_pt_load_count(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a2df40311306db0a435be26453b7839865cd64f030fd23bff46a9eb59c3c2d40",
+      "signature": "pub const fn exec_pt_load_count(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoWxWitness::static_no_interp": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_elf_so_wx_witness_static_no_interp(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "bbcf12d13d855707d3c925ba3789c7313fecd4587fd6d2c82742d33cc66533df",
+      "signature": "pub const fn static_no_interp(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoWxWitness::wx_clean": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_elf_so_wx_witness_wx_clean(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "72bfa51d191492f5f7fc73e1fb5dc396fe3988ebed1854a94bc2f8904867d166",
+      "signature": "pub const fn wx_clean(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_coverage_abs_or_ifunc_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_symbol_gap_valid( exported_symbol_count, verified_symbol_count, has_abs_or_ifunc, trailing_padding_bytes, unverified_text_bytes, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "has_abs_or_ifunc,"
+      ],
+      "sha256": "e767baf823859637e4463416ef1c8084cadcd1d9adf0a884cef52da7697fa8d2",
+      "signature": "pub proof fn lemma_elf_so_coverage_abs_or_ifunc_rejected( exported_symbol_count: u64, verified_symbol_count: u64, has_abs_or_ifunc: bool, trailing_padding_bytes: u64, unverified_text_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_coverage_invalid_exported_count_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_exported_symbols_in_range(exported_symbol_count), !spec_elf_so_symbol_gap_valid( exported_symbol_count, verified_symbol_count, has_abs_or_ifunc, trailing_padding_bytes, unverified_text_bytes, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "exported_symbol_count == 0u64 || exported_symbol_count > ELF_SO_MAX_EXPORTED_SYMBOLS,"
+      ],
+      "sha256": "8608187e138609ecd91fc3eed604a4d1f0a481e86b082e5cfa84a751f15a9927",
+      "signature": "pub proof fn lemma_elf_so_coverage_invalid_exported_count_rejected( exported_symbol_count: u64, verified_symbol_count: u64, has_abs_or_ifunc: bool, trailing_padding_bytes: u64, unverified_text_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_coverage_padding_gap_exceeded_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_padding_within_bound(trailing_padding_bytes), !spec_elf_so_symbol_gap_valid( exported_symbol_count, verified_symbol_count, has_abs_or_ifunc, trailing_padding_bytes, unverified_text_bytes, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "trailing_padding_bytes > ELF_SO_MAX_TRAILING_PADDING_BYTES,"
+      ],
+      "sha256": "3c7e7eeacdaff26b876c70f1ac6492798ef60bbf6e00b7f6dd9350afc198db99",
+      "signature": "pub proof fn lemma_elf_so_coverage_padding_gap_exceeded_rejected( exported_symbol_count: u64, verified_symbol_count: u64, has_abs_or_ifunc: bool, trailing_padding_bytes: u64, unverified_text_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_coverage_symbol_gap_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_symbol_gap_valid( exported_symbol_count, verified_symbol_count, has_abs_or_ifunc, trailing_padding_bytes, unverified_text_bytes, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "verified_symbol_count != exported_symbol_count,"
+      ],
+      "sha256": "cc98a912fb695f6a35e06ab73004801daa09f753489aae98f0b5f8eef2cdc944",
+      "signature": "pub proof fn lemma_elf_so_coverage_symbol_gap_rejected( exported_symbol_count: u64, verified_symbol_count: u64, has_abs_or_ifunc: bool, trailing_padding_bytes: u64, unverified_text_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_coverage_unverified_text_nonzero_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_symbol_gap_valid( exported_symbol_count, verified_symbol_count, has_abs_or_ifunc, trailing_padding_bytes, unverified_text_bytes, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "unverified_text_bytes != 0u64,"
+      ],
+      "sha256": "f904564d317e235f1a4a653fb45cc1baadf51205df2f29cd70b0fff08f55746a",
+      "signature": "pub proof fn lemma_elf_so_coverage_unverified_text_nonzero_rejected( exported_symbol_count: u64, verified_symbol_count: u64, has_abs_or_ifunc: bool, trailing_padding_bytes: u64, unverified_text_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_custody_dynamic_load_not_disabled_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_envelope_custody_valid( so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, lms_verified, admitted, static_only_no_dlopen, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!static_only_no_dlopen,"
+      ],
+      "sha256": "27c9ef7f6192426309103da9eac470cb1512a4cc1a42b8b4f2e1d485236b2731",
+      "signature": "pub proof fn lemma_elf_so_custody_dynamic_load_not_disabled_rejected( so_digest_nonzero: bool, artifact_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_digest_nonzero: bool, lms_verified: bool, admitted: bool, static_only_no_dlopen: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_custody_lms_unverified_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_envelope_custody_valid( so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, lms_verified, admitted, static_only_no_dlopen, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!lms_verified,"
+      ],
+      "sha256": "e2b35132d23eb5059e15b5c448ec00325ae3c215e71c836c8d74a866db79c7ac",
+      "signature": "pub proof fn lemma_elf_so_custody_lms_unverified_rejected( so_digest_nonzero: bool, artifact_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_digest_nonzero: bool, lms_verified: bool, admitted: bool, static_only_no_dlopen: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_custody_not_admitted_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_envelope_custody_valid( so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, lms_verified, admitted, static_only_no_dlopen, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!admitted,"
+      ],
+      "sha256": "7e01ac99d5b427cb0244c409d7468c21430919a643532e7ff3e7b04a48c37874",
+      "signature": "pub proof fn lemma_elf_so_custody_not_admitted_rejected( so_digest_nonzero: bool, artifact_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_digest_nonzero: bool, lms_verified: bool, admitted: bool, static_only_no_dlopen: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_custody_zero_digest_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_custody_digests_nonzero( so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, ), !spec_elf_so_envelope_custody_valid( so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, lms_verified, admitted, static_only_no_dlopen, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!so_digest_nonzero || !artifact_digest_nonzero || !spec_digest_nonzero || !pubkey_digest_nonzero,"
+      ],
+      "sha256": "a92208dc355062c04658c6a44bd50f01397691cc8f72084bf32bb635ef256eaa",
+      "signature": "pub proof fn lemma_elf_so_custody_zero_digest_rejected( so_digest_nonzero: bool, artifact_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_digest_nonzero: bool, lms_verified: bool, admitted: bool, static_only_no_dlopen: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_envelope_custody_valid_implies_all_seven_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, lms_verified, admitted, static_only_no_dlopen,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_elf_so_envelope_custody_valid( so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, lms_verified, admitted, static_only_no_dlopen, ),"
+      ],
+      "sha256": "89606c5d5474719fe23d39c891a9e6d1d4df16d0582d5cf3570f7d14134625a6",
+      "signature": "pub proof fn lemma_elf_so_envelope_custody_valid_implies_all_seven_invariants( so_digest_nonzero: bool, artifact_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_digest_nonzero: bool, lms_verified: bool, admitted: bool, static_only_no_dlopen: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_segment_wx_valid_implies_all_six_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "exec_pt_load_count == ELF_SO_REQUIRED_EXEC_PT_LOAD, wx_clean, !has_pt_interp, !exec_gnu_stack, dt_needed_count == 0u64, exec_memsz_eq_filesz,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_elf_so_segment_wx_valid( exec_pt_load_count, wx_clean, has_pt_interp, exec_gnu_stack, dt_needed_count, exec_memsz_eq_filesz, ),"
+      ],
+      "sha256": "a176f5e40bb859d5a132c4391af944713dad161a3e1ecfe26340a738ccae69f5",
+      "signature": "pub proof fn lemma_elf_so_segment_wx_valid_implies_all_six_invariants( exec_pt_load_count: u64, wx_clean: bool, has_pt_interp: bool, exec_gnu_stack: bool, dt_needed_count: u64, exec_memsz_eq_filesz: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_symbol_gap_valid_implies_full_zero_gap_coverage": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "1u64 <= exported_symbol_count && exported_symbol_count <= ELF_SO_MAX_EXPORTED_SYMBOLS, verified_symbol_count == exported_symbol_count, verified_symbol_count >= 1u64, !has_abs_or_ifunc, trailing_padding_bytes <= ELF_SO_MAX_TRAILING_PADDING_BYTES, unverified_text_bytes == 0u64,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_elf_so_symbol_gap_valid( exported_symbol_count, verified_symbol_count, has_abs_or_ifunc, trailing_padding_bytes, unverified_text_bytes, ),"
+      ],
+      "sha256": "a937750d88dcd0b68dd34846e78395c02a03617d6d40c9947e34d75a6326e16b",
+      "signature": "pub proof fn lemma_elf_so_symbol_gap_valid_implies_full_zero_gap_coverage( exported_symbol_count: u64, verified_symbol_count: u64, has_abs_or_ifunc: bool, trailing_padding_bytes: u64, unverified_text_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_wx_dt_needed_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_segment_wx_valid( exec_pt_load_count, wx_clean, has_pt_interp, exec_gnu_stack, dt_needed_count, exec_memsz_eq_filesz, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "dt_needed_count != 0u64,"
+      ],
+      "sha256": "4707c905204bf4c5cddc1262af74a77e95058210b849b8b5e874ba263061c89c",
+      "signature": "pub proof fn lemma_elf_so_wx_dt_needed_rejected( exec_pt_load_count: u64, wx_clean: bool, has_pt_interp: bool, exec_gnu_stack: bool, dt_needed_count: u64, exec_memsz_eq_filesz: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_wx_exec_gnu_stack_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_segment_wx_valid( exec_pt_load_count, wx_clean, has_pt_interp, exec_gnu_stack, dt_needed_count, exec_memsz_eq_filesz, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "exec_gnu_stack,"
+      ],
+      "sha256": "2d98e5c408502685d203f2058effa93db7731c1b4951a524d5d0b08d7a3b3b6a",
+      "signature": "pub proof fn lemma_elf_so_wx_exec_gnu_stack_rejected( exec_pt_load_count: u64, wx_clean: bool, has_pt_interp: bool, exec_gnu_stack: bool, dt_needed_count: u64, exec_memsz_eq_filesz: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_wx_memsz_filesz_mismatch_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_segment_wx_valid( exec_pt_load_count, wx_clean, has_pt_interp, exec_gnu_stack, dt_needed_count, exec_memsz_eq_filesz, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!exec_memsz_eq_filesz,"
+      ],
+      "sha256": "7e14d50ebe7d3369b750eb774524e56f8525b2fe5ff0c5b613370d4fd93214dc",
+      "signature": "pub proof fn lemma_elf_so_wx_memsz_filesz_mismatch_rejected( exec_pt_load_count: u64, wx_clean: bool, has_pt_interp: bool, exec_gnu_stack: bool, dt_needed_count: u64, exec_memsz_eq_filesz: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_wx_pt_interp_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_segment_wx_valid( exec_pt_load_count, wx_clean, has_pt_interp, exec_gnu_stack, dt_needed_count, exec_memsz_eq_filesz, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "has_pt_interp,"
+      ],
+      "sha256": "18813d58fe9f17085edb1b9c1a815742cf48c019e241dbe3084f012f94cd8133",
+      "signature": "pub proof fn lemma_elf_so_wx_pt_interp_rejected( exec_pt_load_count: u64, wx_clean: bool, has_pt_interp: bool, exec_gnu_stack: bool, dt_needed_count: u64, exec_memsz_eq_filesz: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_wx_writable_exec_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_segment_wx_valid( exec_pt_load_count, wx_clean, has_pt_interp, exec_gnu_stack, dt_needed_count, exec_memsz_eq_filesz, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!wx_clean,"
+      ],
+      "sha256": "90604afc1f70c9da2420895c90ca2a1c39628660e41a6294b9bd5d74ed03dbb7",
+      "signature": "pub proof fn lemma_elf_so_wx_writable_exec_rejected( exec_pt_load_count: u64, wx_clean: bool, has_pt_interp: bool, exec_gnu_stack: bool, dt_needed_count: u64, exec_memsz_eq_filesz: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_wx_wrong_exec_pt_load_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_elf_so_segment_wx_valid( exec_pt_load_count, wx_clean, has_pt_interp, exec_gnu_stack, dt_needed_count, exec_memsz_eq_filesz, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "exec_pt_load_count != ELF_SO_REQUIRED_EXEC_PT_LOAD,"
+      ],
+      "sha256": "0dcb53c5b59988597d1cf00ba7d11d0293067f69f04191468b48bb34a201ba19",
+      "signature": "pub proof fn lemma_elf_so_wx_wrong_exec_pt_load_rejected( exec_pt_load_count: u64, wx_clean: bool, has_pt_interp: bool, exec_gnu_stack: bool, dt_needed_count: u64, exec_memsz_eq_filesz: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::verify_elf_so_envelope_custody": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_elf_so_envelope_custody_valid( so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, lms_verified, admitted, static_only_no_dlopen, ), match res { Ok(w) => { spec_elf_so_envelope_custody_valid( so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, lms_verified, admitted, static_only_no_dlopen, ) && spec_elf_so_custody_witness_so_digest_nonzero(w) && spec_elf_so_custody_witness_artifact_digest_nonzero(w) && spec_elf_so_custody_witness_lms_verified(w) && spec_elf_so_custody_witness_static_only_no_dlopen(w) }, Err(err) => { !spec_elf_so_envelope_custody_valid( so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, lms_verified, admitted, static_only_no_dlopen, ) && ( (err == CoreElfSoAuditError::ZeroSoDigest && !so_digest_nonzero) || (err == CoreElfSoAuditError::ZeroArtifactDigest && so_digest_nonzero && !artifact_digest_nonzero) || (err == CoreElfSoAuditError::ZeroSpecDigest && so_digest_nonzero && artifact_digest_nonzero && !spec_digest_nonzero) || (err == CoreElfSoAuditError::ZeroPubkeyDigest && so_digest_nonzero && artifact_digest_nonzero && spec_digest_nonzero && !pubkey_digest_nonzero) || (err == CoreElfSoAuditError::LmsNotVerified && spec_elf_so_custody_digests_nonzero( so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, ) && !lms_verified) || (err == CoreElfSoAuditError::PackageNotAdmitted && spec_elf_so_custody_digests_nonzero( so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, ) && lms_verified && !admitted) || (err == CoreElfSoAuditError::DynamicLoadNotDisabled && spec_elf_so_custody_digests_nonzero( so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, ) && lms_verified && admitted && !static_only_no_dlopen) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7e92d03fa92d081b15f731daef71e3b637be7068e2cb589caf475c17f0a33cc0",
+      "signature": "pub fn verify_elf_so_envelope_custody( so_digest_nonzero: bool, artifact_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_digest_nonzero: bool, lms_verified: bool, admitted: bool, static_only_no_dlopen: bool, ) -> Result<VerifiedElfSoCustodyWitness, CoreElfSoAuditError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::verify_elf_so_segment_wx_policy": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_elf_so_segment_wx_valid( exec_pt_load_count, wx_clean, has_pt_interp, exec_gnu_stack, dt_needed_count, exec_memsz_eq_filesz, ), match res { Ok(w) => { spec_elf_so_segment_wx_valid( exec_pt_load_count, wx_clean, has_pt_interp, exec_gnu_stack, dt_needed_count, exec_memsz_eq_filesz, ) && spec_elf_so_wx_witness_exec_pt_load_count(w) == ELF_SO_REQUIRED_EXEC_PT_LOAD && spec_elf_so_wx_witness_wx_clean(w) && spec_elf_so_wx_witness_dt_needed_count(w) == 0u64 && spec_elf_so_wx_witness_static_no_interp(w) }, Err(err) => { !spec_elf_so_segment_wx_valid( exec_pt_load_count, wx_clean, has_pt_interp, exec_gnu_stack, dt_needed_count, exec_memsz_eq_filesz, ) && ( (err == CoreElfSoAuditError::WrongExecPtLoadCount && exec_pt_load_count != ELF_SO_REQUIRED_EXEC_PT_LOAD) || (err == CoreElfSoAuditError::WritableExecSegment && exec_pt_load_count == ELF_SO_REQUIRED_EXEC_PT_LOAD && !wx_clean) || (err == CoreElfSoAuditError::ForbiddenPtInterp && exec_pt_load_count == ELF_SO_REQUIRED_EXEC_PT_LOAD && wx_clean && has_pt_interp) || (err == CoreElfSoAuditError::ExecutableGnuStack && exec_pt_load_count == ELF_SO_REQUIRED_EXEC_PT_LOAD && wx_clean && !has_pt_interp && exec_gnu_stack) || (err == CoreElfSoAuditError::ForbiddenDtNeeded && exec_pt_load_count == ELF_SO_REQUIRED_EXEC_PT_LOAD && wx_clean && !has_pt_interp && !exec_gnu_stack && dt_needed_count != 0u64) || (err == CoreElfSoAuditError::ExecMemszFileszMismatch && exec_pt_load_count == ELF_SO_REQUIRED_EXEC_PT_LOAD && wx_clean && !has_pt_interp && !exec_gnu_stack && dt_needed_count == 0u64 && !exec_memsz_eq_filesz) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5209bd72f0e15c7f4c8c6d0ce8c4b933da4b377b361d8ead060281278d4bec6e",
+      "signature": "pub fn verify_elf_so_segment_wx_policy( exec_pt_load_count: u64, wx_clean: bool, has_pt_interp: bool, exec_gnu_stack: bool, dt_needed_count: u64, exec_memsz_eq_filesz: bool, ) -> Result<VerifiedElfSoWxWitness, CoreElfSoAuditError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::verify_elf_so_symbol_gap_policy": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_elf_so_symbol_gap_valid( exported_symbol_count, verified_symbol_count, has_abs_or_ifunc, trailing_padding_bytes, unverified_text_bytes, ), match res { Ok(w) => { spec_elf_so_symbol_gap_valid( exported_symbol_count, verified_symbol_count, has_abs_or_ifunc, trailing_padding_bytes, unverified_text_bytes, ) && spec_elf_so_coverage_witness_exported_symbol_count(w) == exported_symbol_count && spec_elf_so_coverage_witness_exported_symbol_count(w) >= 1u64 && spec_elf_so_coverage_witness_exported_symbol_count(w) <= ELF_SO_MAX_EXPORTED_SYMBOLS && spec_elf_so_coverage_witness_verified_symbol_count(w) == verified_symbol_count && spec_elf_so_coverage_witness_verified_symbol_count(w) == spec_elf_so_coverage_witness_exported_symbol_count(w) && spec_elf_so_coverage_witness_trailing_padding_bytes(w) == trailing_padding_bytes && spec_elf_so_coverage_witness_trailing_padding_bytes(w) <= ELF_SO_MAX_TRAILING_PADDING_BYTES && spec_elf_so_coverage_witness_unverified_text_bytes(w) == 0u64 }, Err(err) => { !spec_elf_so_symbol_gap_valid( exported_symbol_count, verified_symbol_count, has_abs_or_ifunc, trailing_padding_bytes, unverified_text_bytes, ) && ( (err == CoreElfSoAuditError::ZeroExportedSymbols && exported_symbol_count == 0u64) || (err == CoreElfSoAuditError::TooManyExportedSymbols && exported_symbol_count > ELF_SO_MAX_EXPORTED_SYMBOLS) || (err == CoreElfSoAuditError::SymbolVerificationGap && spec_elf_so_exported_symbols_in_range(exported_symbol_count) && verified_symbol_count != exported_symbol_count) || (err == CoreElfSoAuditError::ForbiddenAbsOrIfuncSymbol && spec_elf_so_exported_symbols_in_range(exported_symbol_count) && verified_symbol_count == exported_symbol_count && has_abs_or_ifunc) || (err == CoreElfSoAuditError::PaddingGapExceeded && spec_elf_so_exported_symbols_in_range(exported_symbol_count) && verified_symbol_count == exported_symbol_count && !has_abs_or_ifunc && trailing_padding_bytes > ELF_SO_MAX_TRAILING_PADDING_BYTES) || (err == CoreElfSoAuditError::UnverifiedTextNonZero && spec_elf_so_exported_symbols_in_range(exported_symbol_count) && verified_symbol_count == exported_symbol_count && !has_abs_or_ifunc && spec_elf_so_padding_within_bound(trailing_padding_bytes) && unverified_text_bytes != 0u64) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8f5dc55d8bbe31afe8aaf77b58c8d3cf6557f45727bf0388f6c314abb88faa1e",
+      "signature": "pub fn verify_elf_so_symbol_gap_policy( exported_symbol_count: u64, verified_symbol_count: u64, has_abs_or_ifunc: bool, trailing_padding_bytes: u64, unverified_text_bytes: u64, ) -> Result<VerifiedElfSoCoverageWitness, CoreElfSoAuditError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
     "lib::tcb_parsers::export_dag_parse_core::check_axiom_name_and_type_pin_sound": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_axiom_name_and_type_pin_sound( is_permitted_name, type_digest_matches_pinned_spec, ), !is_permitted_name ==> res == Err(ExportDagParseCoreError::InvalidRecordEnvelope), (is_permitted_name && !type_digest_matches_pinned_spec) ==> res == Err(ExportDagParseCoreError::InvalidHexDigest), ))]"
@@ -22817,6 +23306,114 @@
       "definition": "pub open spec fn spec_valid_staged_lean_path(entries: Seq<LeanPathEntryKind>) -> bool { entries.len() >= 1 && entries[0] == LeanPathEntryKind::OutOleanDir && (forall|i: int| 1 <= i < entries.len() ==> #[trigger] entries[i] == LeanPathEntryKind::StagedBaseDir) }",
       "sha256": "96c80afe9097d65c02183e82d64eddc8c34ab3da9ff6489a9fcca0c80b72b624",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/base_olean_stage_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_coverage_witness_exported_symbol_count": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_elf_so_coverage_witness_exported_symbol_count( w: VerifiedElfSoCoverageWitness, ) -> u64 { w.exported_symbol_count }",
+      "sha256": "f970096816b23637a30bd4bec7b64b031ed5934d828322f7bcd86ceb5fd86ce5",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_coverage_witness_trailing_padding_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_elf_so_coverage_witness_trailing_padding_bytes( w: VerifiedElfSoCoverageWitness, ) -> u64 { w.trailing_padding_bytes }",
+      "sha256": "f8ff003f2ce6dd10daaf24f253f61bb994a1309a4fea4d8fce8b01b14fe529e2",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_coverage_witness_unverified_text_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_elf_so_coverage_witness_unverified_text_bytes( w: VerifiedElfSoCoverageWitness, ) -> u64 { w.unverified_text_bytes }",
+      "sha256": "7e62970fe4c6117eec70f814e61cbf74f857a57d83c38cae3fc63be52c53e15b",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_coverage_witness_verified_symbol_count": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_elf_so_coverage_witness_verified_symbol_count( w: VerifiedElfSoCoverageWitness, ) -> u64 { w.verified_symbol_count }",
+      "sha256": "09bc1fc4256c46a74c26f8119575463431005e530031f0ac242236fa4e38cc0f",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_custody_digests_nonzero": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_elf_so_custody_digests_nonzero( so_digest_nonzero: bool, artifact_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_digest_nonzero: bool, ) -> bool { so_digest_nonzero && artifact_digest_nonzero && spec_digest_nonzero && pubkey_digest_nonzero }",
+      "sha256": "395a8c82fde44b860ed2ff3ae36b4733b89a1b2e192916e3e50eeeef54a0f840",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_custody_witness_artifact_digest_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_elf_so_custody_witness_artifact_digest_nonzero( w: VerifiedElfSoCustodyWitness, ) -> bool { w.artifact_digest_nonzero }",
+      "sha256": "d9b05994d5a44c2cda99550dde7765d60ba835459026aec2aefd13d9e397efeb",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_custody_witness_lms_verified": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_elf_so_custody_witness_lms_verified( w: VerifiedElfSoCustodyWitness, ) -> bool { w.lms_verified }",
+      "sha256": "32c79fa41901915cf2b913d5d73512f6bdc95c7e34015e3956ecbf338421ca07",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_custody_witness_so_digest_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_elf_so_custody_witness_so_digest_nonzero( w: VerifiedElfSoCustodyWitness, ) -> bool { w.so_digest_nonzero }",
+      "sha256": "eb60383ce286890fcac1377d9f5ed88d5a87a74cf9f39e1425638a8c7d310b16",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_custody_witness_static_only_no_dlopen": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_elf_so_custody_witness_static_only_no_dlopen( w: VerifiedElfSoCustodyWitness, ) -> bool { w.static_only_no_dlopen }",
+      "sha256": "e92784e1e0237e6f3ec209a2dd5596f42472db6612e5970c1672ad68dbe83581",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_envelope_custody_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_elf_so_envelope_custody_valid( so_digest_nonzero: bool, artifact_digest_nonzero: bool, spec_digest_nonzero: bool, pubkey_digest_nonzero: bool, lms_verified: bool, admitted: bool, static_only_no_dlopen: bool, ) -> bool { spec_elf_so_custody_digests_nonzero( so_digest_nonzero, artifact_digest_nonzero, spec_digest_nonzero, pubkey_digest_nonzero, ) && lms_verified && admitted && static_only_no_dlopen }",
+      "sha256": "9838fb5abed1eb24ff5e272060316f2d2d4e2b11b99f34fe88b549098dba1dc0",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_exported_symbols_in_range": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_elf_so_exported_symbols_in_range(exported_symbol_count: u64) -> bool { exported_symbol_count >= 1u64 && exported_symbol_count <= ELF_SO_MAX_EXPORTED_SYMBOLS }",
+      "sha256": "73389748a7b946e6b300ce8cdefaf38192a3309d2a00ea219cc4415ff30aa5d1",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_padding_within_bound": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_elf_so_padding_within_bound(trailing_padding_bytes: u64) -> bool { trailing_padding_bytes <= ELF_SO_MAX_TRAILING_PADDING_BYTES }",
+      "sha256": "8d4ec4d386198e034274efd250275667882e5e5bc3913e38c90222bfb3bbcb55",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_segment_wx_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_elf_so_segment_wx_valid( exec_pt_load_count: u64, wx_clean: bool, has_pt_interp: bool, exec_gnu_stack: bool, dt_needed_count: u64, exec_memsz_eq_filesz: bool, ) -> bool { exec_pt_load_count == ELF_SO_REQUIRED_EXEC_PT_LOAD && wx_clean && !has_pt_interp && !exec_gnu_stack && dt_needed_count == 0u64 && exec_memsz_eq_filesz }",
+      "sha256": "9b061f1f59e0eb135dc2ee6e1216d2944eafee079a146e6e85bda7c076b1ed64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_symbol_gap_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_elf_so_symbol_gap_valid( exported_symbol_count: u64, verified_symbol_count: u64, has_abs_or_ifunc: bool, trailing_padding_bytes: u64, unverified_text_bytes: u64, ) -> bool { spec_elf_so_exported_symbols_in_range(exported_symbol_count) && verified_symbol_count == exported_symbol_count && !has_abs_or_ifunc && spec_elf_so_padding_within_bound(trailing_padding_bytes) && unverified_text_bytes == 0u64 }",
+      "sha256": "8f3c343b4150b0b413316d7515cdbddd5ccea36130b7c5216d77a83dd2577698",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_wx_witness_dt_needed_count": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_elf_so_wx_witness_dt_needed_count(w: VerifiedElfSoWxWitness) -> u64 { w.dt_needed_count }",
+      "sha256": "fbc23173825ce792c8a5e9d956bf6b97093980ad6dd8709d5373b6ab0df686db",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_wx_witness_exec_pt_load_count": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_elf_so_wx_witness_exec_pt_load_count( w: VerifiedElfSoWxWitness, ) -> u64 { w.exec_pt_load_count }",
+      "sha256": "878fb92da18548758c2eea8ae959d77ce46a544e5509ae3b05aa40646ef10099",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_wx_witness_static_no_interp": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_elf_so_wx_witness_static_no_interp(w: VerifiedElfSoWxWitness) -> bool { w.static_no_interp }",
+      "sha256": "1d5b6899a70be584cfcbb9fafce7acdf4f2a609edc768d5bfeb7bccfc62e15cd",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_so_audit_core::spec_elf_so_wx_witness_wx_clean": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_elf_so_wx_witness_wx_clean(w: VerifiedElfSoWxWitness) -> bool { w.wx_clean }",
+      "sha256": "7ef08ec217a24aab38b3b2643c5f01a3dfc8403f8a6afbdc6c8ecbf0654316c1",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
     },
     "lib::tcb_parsers::export_dag_parse_core::spec_axiom_name_and_type_pin_sound": {
       "attributes": [],

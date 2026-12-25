@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 3145;
+pub const MIN_VERIFIED_COUNT: u64 = 3180;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -484,6 +484,39 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::rw_mount_mask",
     "lib::option_b_sandbox_policy_core::VerifiedSandboxPolicyWitness::custody_blake3",
     "lib::tcb_parsers::option_b_custody_core::CustodyDepthRank::as_u8",
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCoverageWitness::exported_symbol_count",
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCoverageWitness::trailing_padding_bytes",
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCoverageWitness::unverified_text_bytes",
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCoverageWitness::verified_symbol_count",
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCustodyWitness::artifact_digest_nonzero",
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCustodyWitness::lms_verified",
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCustodyWitness::so_digest_nonzero",
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoCustodyWitness::static_only_no_dlopen",
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoWxWitness::dt_needed_count",
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoWxWitness::exec_pt_load_count",
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoWxWitness::static_no_interp",
+    "lib::tcb_parsers::elf_so_audit_core::VerifiedElfSoWxWitness::wx_clean",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_coverage_abs_or_ifunc_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_coverage_invalid_exported_count_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_coverage_padding_gap_exceeded_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_coverage_symbol_gap_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_coverage_unverified_text_nonzero_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_custody_dynamic_load_not_disabled_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_custody_lms_unverified_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_custody_not_admitted_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_custody_zero_digest_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_envelope_custody_valid_implies_all_seven_invariants",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_segment_wx_valid_implies_all_six_invariants",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_symbol_gap_valid_implies_full_zero_gap_coverage",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_wx_dt_needed_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_wx_exec_gnu_stack_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_wx_memsz_filesz_mismatch_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_wx_pt_interp_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_wx_writable_exec_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::lemma_elf_so_wx_wrong_exec_pt_load_rejected",
+    "lib::tcb_parsers::elf_so_audit_core::verify_elf_so_envelope_custody",
+    "lib::tcb_parsers::elf_so_audit_core::verify_elf_so_segment_wx_policy",
+    "lib::tcb_parsers::elf_so_audit_core::verify_elf_so_symbol_gap_policy",
     "lib::tcb_parsers::lean_kernel_policy_core::VerifiedCicBudgetWitness::arena_nodes",
     "lib::tcb_parsers::lean_kernel_policy_core::VerifiedCicBudgetWitness::fuel",
     "lib::tcb_parsers::lean_kernel_policy_core::VerifiedCicBudgetWitness::max_universe_level",
