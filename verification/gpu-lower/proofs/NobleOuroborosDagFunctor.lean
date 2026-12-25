@@ -7279,4 +7279,839 @@ theorem neg_ouroboros_58node_missing_node_refuted
     · have hNe : entries.length ≠ 58 := by omega
       simp only [decide_eq_false hNe, Bool.false_and]
 
+/-! ============================================================================
+    SECTION 15: 64-Node Sovereign-OS+PQC+Fleet+Data+Graph+NSSA2+TCB Ouroboros Store DAG,
+                Live Verus `option_b_base_stage_core` + `option_b_sandbox_policy_core`
+                Shift-Left Equivalence, Gen-13 Multi-ISA Chain (12 Hops) with
+                Verus DAG-Chain & 64-Node Manifest-Root Witness Binding, &
+                Self-Verified 64-Node Manifest Merkle Fixed Point
+    ============================================================================ -/
+
+/-! ### 15.1 Canonical 64-Node Sovereign-OS+TCB Ouroboros Store DAG
+         (Over Real x86-64 BLAKE3 Bytes) -/
+
+/-- Node 59 (`v_os_aspen_bridge`): self-hosted Sovereign OS Aspen quorum gossip bridge
+    engine node (`64 B` stack, `512` steps, `CT=2`). -/
+def ouroborosNodeOsAspenBridge : Nat × Nat × Nat × Nat := (59, 64, 512, 2)
+
+/-- Node 60 (`v_os_pku_switch`): self-hosted Sovereign OS PKU domain context-switch
+    engine node (`48 B` stack, `384` steps, `CT=2`). -/
+def ouroborosNodeOsPkuSwitch : Nat × Nat × Nat × Nat := (60, 48, 384, 2)
+
+/-- Node 61 (`v_os_pvh_vmm`): self-hosted Sovereign OS PVH microVM VMM engine node
+    (`64 B` stack, `768` steps, `CT=2`). -/
+def ouroborosNodeOsPvhVmm : Nat × Nat × Nat × Nat := (61, 64, 768, 2)
+
+/-- Node 62 (`v_os_gpu_dispatch`): self-hosted Sovereign OS GPU compositor & dispatch
+    engine node (`64 B` stack, `640` steps, `CT=2`). -/
+def ouroborosNodeOsGpuDispatch : Nat × Nat × Nat × Nat := (62, 64, 640, 2)
+
+/-- Node 63 (`v_os_ucan_attenuate`): self-hosted Sovereign OS UCAN capability attenuation
+    engine node (`48 B` stack, `448` steps, `CT=2`). -/
+def ouroborosNodeOsUcanAttenuate : Nat × Nat × Nat × Nat := (63, 48, 448, 2)
+
+/-- Node 64 (`v_os_lms_revoke`): self-hosted Sovereign OS LMS revocation & sandbox policy
+    engine node (`48 B` stack, `384` steps, `CT=2`). -/
+def ouroborosNodeOsLmsRevoke : Nat × Nat × Nat × Nat := (64, 48, 384, 2)
+
+/-- The 6 Wave-13 Sovereign OS store nodes (`v_os_aspen_bridge`, `v_os_pku_switch`,
+    `v_os_pvh_vmm`, `v_os_gpu_dispatch`, `v_os_ucan_attenuate`, `v_os_lms_revoke`):
+    cumulative frame = `336 B`, steps = `3136`, min CT = `2`. -/
+def ouroborosWave13Nodes : List (Nat × Nat × Nat × Nat) :=
+  [ouroborosNodeOsAspenBridge,
+   ouroborosNodeOsPkuSwitch,
+   ouroborosNodeOsPvhVmm,
+   ouroborosNodeOsGpuDispatch,
+   ouroborosNodeOsUcanAttenuate,
+   ouroborosNodeOsLmsRevoke]
+
+/-- The 63 untouched suffix nodes of the 64-node Ouroboros Store DAG
+    (`v_lms_hss` .. `v_os_lms_revoke`):
+    cumulative frame = `5008 + 336 = 5344 B`, steps = `29204 + 3136 = 32340`, min CT = `2`. -/
+def ouroboros64NodeStoreDagSuffix : List (Nat × Nat × Nat × Nat) :=
+  ouroboros58NodeStoreDagSuffix ++ ouroborosWave13Nodes
+
+/-- Full 64-node Canonical Sovereign-OS+TCB Ouroboros Store DAG
+    (Gen-1, using 473 B AVX2 `v_blake3`):
+    length = `64`, stack = `5352 B ≤ 8192 B`, steps = `32808`, min CT = `2`. -/
+def ouroboros64NodeStoreDagGen1 : List (Nat × Nat × Nat × Nat) :=
+  ouroborosNodeBlake3Gen1 :: ouroboros64NodeStoreDagSuffix
+
+/-- Full 64-node Canonical Sovereign-OS+TCB Ouroboros Store DAG
+    (Gen-2, hot-swapped 427 B AVX-512 EVEX `v_blake3`):
+    length = `64`, stack = `5352 B ≤ 8192 B`, steps = `32710`, min CT = `2` (`-98` steps). -/
+def ouroboros64NodeStoreDagGen2 : List (Nat × Nat × Nat × Nat) :=
+  ouroborosNodeBlake3Gen2 :: ouroboros64NodeStoreDagSuffix
+
+/-- **Concrete 64-Node Canonical Sovereign-OS+TCB Ouroboros Store DAG Hot-Swap
+    Theorem (Over Real x86-64 Bytes)**:
+    Expanding the 58-node Ouroboros Store DAG with all 6 Wave-13 Sovereign OS engines
+    `v_os_aspen_bridge`, `v_os_pku_switch`, `v_os_pvh_vmm`, `v_os_gpu_dispatch`,
+    `v_os_ucan_attenuate`, and `v_os_lms_revoke` (`64` nodes total) and hot-swapping
+    `v_blake3` Gen-1 (`473 B` AVX2 `blake3CompressV1Chunks`, 468 steps, 8 B stack)
+    -> Gen-2 (`427 B` AVX-512 EVEX `blake3CompressFastChunks`, 370 steps, 8 B stack) preserves:
+    1. `StoreNativeCasNodeAdmitted` (`.npkg` v3 ONLY, zero byte repacking) on BOTH Gen-1 and Gen-2
+       real x86-64 machine bytes,
+    2. `ComposedParentRefinesSpec` over the `5344 B` 63-node store parent frame (`≤ 8192 B` two-page
+       ABI cap, `CT ≥ 2`) with ZERO parent re-proof,
+    3. Exact 64-node cardinality (`length = 64`) and exact identity of all 63 untouched nodes
+       (`tail` identical, `tail.length = 63`),
+    4. `dagTotalStack ouroboros64NodeStoreDagGen2 ≤ 8192` (`5352 ≤ 8192`),
+    5. `dagMinCt ouroboros64NodeStoreDagGen2 ≥ 2`,
+    6. Exact 64-node `specId` sequence `[1..64]` and exact BLAKE3 Merkle-root fold preservation
+       across all domain seeds `seed : Nat`,
+    7. Exact `-98` step speedup (`32808 -> 32710`) and `ValidZeroReproofHop ... 0`. -/
+theorem ouroboros_64node_store_dag_blake3_hotswap_exact :
+    StoreNativeCasNodeAdmitted npkgV3WireMagic
+      NobleBlake3FastByteProof.blake3CompressV1Chunks.flatten
+      NobleBlake3FastByteProof.blake3CompressV1Chunks.flatten
+      true true true true false ∧
+    StoreNativeCasNodeAdmitted npkgV3WireMagic
+      NobleBlake3FastByteProof.blake3CompressFastChunks.flatten
+      NobleBlake3FastByteProof.blake3CompressFastChunks.flatten
+      true true true true false ∧
+    ComposedParentRefinesSpec 5344 8192 2 NobleBlake3FastByteProof.blake3CompressV1Chunks 8 468 2 ∧
+    ComposedParentRefinesSpec 5344 8192 2 NobleBlake3FastByteProof.blake3CompressFastChunks 8 370 2 ∧
+    ouroboros64NodeStoreDagGen1.length = 64 ∧
+    ouroboros64NodeStoreDagGen2.length = 64 ∧
+    ouroboros64NodeStoreDagGen2.tail = ouroboros64NodeStoreDagGen1.tail ∧
+    ouroboros64NodeStoreDagGen2.tail.length = 63 ∧
+    dagTotalStack ouroboros64NodeStoreDagGen2 ≤ 8192 ∧
+    dagMinCt ouroboros64NodeStoreDagGen2 ≥ 2 ∧
+    dagSpecIds ouroboros64NodeStoreDagGen2 = dagSpecIds ouroboros64NodeStoreDagGen1 ∧
+    (∀ seed : Nat,
+      merkleFoldDigests seed (dagSpecIds ouroboros64NodeStoreDagGen2) =
+      merkleFoldDigests seed (dagSpecIds ouroboros64NodeStoreDagGen1)) ∧
+    dagTotalSteps ouroboros64NodeStoreDagGen2 + 98 = dagTotalSteps ouroboros64NodeStoreDagGen1 ∧
+    dagTotalSteps ouroboros64NodeStoreDagGen2 < dagTotalSteps ouroboros64NodeStoreDagGen1 ∧
+    ValidZeroReproofHop ouroboros64NodeStoreDagGen1 ouroboros64NodeStoreDagGen2 0 := by
+  have hParentV1 : ComposedParentRefinesSpec 5344 8192 2
+      NobleBlake3FastByteProof.blake3CompressV1Chunks 8 468 2 :=
+    build_composed_parent_from_leaf 5344 8192 2
+      NobleBlake3FastByteProof.blake3CompressV1Chunks 8 468 2
+      blake3_v1_satisfies_leaf_contract (by decide) (by decide)
+  have hSwapParent := blake3_v1_to_fast_evex_zero_reproof_hotswap 5344 8192 2 hParentV1
+  have hSubRef : SubgraphRefines [ouroborosNodeBlake3Gen1] [ouroborosNodeBlake3Gen2] :=
+    ⟨rfl, by decide, by decide, by decide⟩
+  have hDagSwap :=
+    dag_subgraph_hotswap_preserves_root
+      [] [ouroborosNodeBlake3Gen1] [ouroborosNodeBlake3Gen2] ouroboros64NodeStoreDagSuffix
+      8192 2 (by decide) (by decide) hSubRef
+  have hMerklePres :
+      ∀ seed : Nat,
+        merkleFoldDigests seed (dagSpecIds ouroboros64NodeStoreDagGen2) =
+        merkleFoldDigests seed (dagSpecIds ouroboros64NodeStoreDagGen1) := by
+    intro seed
+    exact congrArg (merkleFoldDigests seed) hDagSwap.2.2.2
+  have hSpeedup :=
+    dag_subgraph_hotswap_strict_speedup
+      [] [ouroborosNodeBlake3Gen1] [ouroborosNodeBlake3Gen2] ouroboros64NodeStoreDagSuffix
+      (by decide)
+  have hHop : ValidZeroReproofHop ouroboros64NodeStoreDagGen1 ouroboros64NodeStoreDagGen2 0 :=
+    ⟨rfl, [], [ouroborosNodeBlake3Gen1], [ouroborosNodeBlake3Gen2], ouroboros64NodeStoreDagSuffix,
+     rfl, rfl, hSubRef⟩
+  exact ⟨⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+         ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+         hParentV1,
+         hSwapParent.1,
+         rfl,
+         rfl,
+         rfl,
+         rfl,
+         hDagSwap.1,
+         hDagSwap.2.2.1,
+         hDagSwap.2.2.2,
+         hMerklePres,
+         by decide,
+         hSpeedup,
+         hHop⟩
+
+/-! ### 15.2 Live Verus `option_b_base_stage_core` + `option_b_sandbox_policy_core`
+         Isolation, Mount Disjointness & Bounded Resource Quota Shift-Left Equivalence -/
+
+/-- Hard upper bound on sandbox CPU seconds (`SANDBOX_MAX_CPU_SECONDS = 3600`). -/
+def optbSandboxMaxCpuSecs : Nat := 3600
+
+/-- Hard upper bound on sandbox virtual address space (`SANDBOX_MAX_ADDRESS_SPACE_BYTES = 64 GiB`). -/
+def optbSandboxMaxMemBytes : Nat := 68719476736
+
+/-- Hard upper bound on sandbox tmpfs size (`SANDBOX_MAX_WORK_TMPFS_BYTES = 4 GiB`). -/
+def optbSandboxMaxTmpfsBytes : Nat := 4294967296
+
+/-- Hard upper bound on sandbox wall-clock timeout (`SANDBOX_MAX_WALL_TIMEOUT_MS = 3600000`). -/
+def optbSandboxMaxWallMs : Nat := 3600000
+
+/-- Hard upper bound on cBPF seccomp program bytes (`SANDBOX_MAX_SECCOMP_BPF_BYTES = 65536`). -/
+def optbSandboxMaxSeccompBytes : Nat := 65536
+
+/-- Executable boolean Option B sandbox policy validator mirroring
+    `noble-pcc-elf-core::option_b_sandbox_policy_core`:
+    1. Network disabled, userns disabled, caps dropped, env cleared, `forbiddenEnvCount = 0`,
+    2. Seccomp filter active with `1 ≤ seccompBpfLen ≤ 65536`,
+    3. `bwrap` RO/RW bind-mounts strictly disjoint (`roRwDisjoint = true`),
+    4. Bounded positive CPU, memory, tmpfs, and wall-timeout quotas,
+    5. Non-zero receipt custody BLAKE3 digest (`custodyDigest > 0`). -/
+def checkOptionBSandboxPolicy
+    (networkDisabled usernsDisabled capsDroppedAll envCleared seccompActive roRwDisjoint : Bool)
+    (forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap tmpfsBytesCap wallMsCap custodyDigest : Nat) : Bool :=
+  networkDisabled &&
+  usernsDisabled &&
+  capsDroppedAll &&
+  envCleared &&
+  decide (forbiddenEnvCount = 0) &&
+  seccompActive &&
+  decide (1 ≤ seccompBpfLen) &&
+  decide (seccompBpfLen ≤ optbSandboxMaxSeccompBytes) &&
+  roRwDisjoint &&
+  decide (1 ≤ cpuSecCap) &&
+  decide (cpuSecCap ≤ optbSandboxMaxCpuSecs) &&
+  decide (1 ≤ memBytesCap) &&
+  decide (memBytesCap ≤ optbSandboxMaxMemBytes) &&
+  decide (1 ≤ tmpfsBytesCap) &&
+  decide (tmpfsBytesCap ≤ optbSandboxMaxTmpfsBytes) &&
+  decide (1 ≤ wallMsCap) &&
+  decide (wallMsCap ≤ optbSandboxMaxWallMs) &&
+  decide (custodyDigest > 0)
+
+/-- Verus-verified `option_b_sandbox_policy_core` isolation, disjoint-mount, bounded-quota,
+    and non-zero receipt custody predicate. -/
+def VerusOptionBSandboxPolicyValid
+    (networkDisabled usernsDisabled capsDroppedAll envCleared seccompActive roRwDisjoint : Bool)
+    (forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap tmpfsBytesCap wallMsCap custodyDigest : Nat) : Prop :=
+  networkDisabled = true ∧
+  usernsDisabled = true ∧
+  capsDroppedAll = true ∧
+  envCleared = true ∧
+  forbiddenEnvCount = 0 ∧
+  seccompActive = true ∧
+  1 ≤ seccompBpfLen ∧
+  seccompBpfLen ≤ optbSandboxMaxSeccompBytes ∧
+  roRwDisjoint = true ∧
+  1 ≤ cpuSecCap ∧
+  cpuSecCap ≤ optbSandboxMaxCpuSecs ∧
+  1 ≤ memBytesCap ∧
+  memBytesCap ≤ optbSandboxMaxMemBytes ∧
+  1 ≤ tmpfsBytesCap ∧
+  tmpfsBytesCap ≤ optbSandboxMaxTmpfsBytes ∧
+  1 ≤ wallMsCap ∧
+  wallMsCap ≤ optbSandboxMaxWallMs ∧
+  custodyDigest > 0
+
+private theorem checkOptionBSandboxPolicy_eq_true_iff
+    (networkDisabled usernsDisabled capsDroppedAll envCleared seccompActive roRwDisjoint : Bool)
+    (forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap tmpfsBytesCap wallMsCap custodyDigest : Nat) :
+    checkOptionBSandboxPolicy networkDisabled usernsDisabled capsDroppedAll envCleared
+      seccompActive roRwDisjoint forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap
+      tmpfsBytesCap wallMsCap custodyDigest = true ↔
+      VerusOptionBSandboxPolicyValid networkDisabled usernsDisabled capsDroppedAll envCleared
+        seccompActive roRwDisjoint forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap
+        tmpfsBytesCap wallMsCap custodyDigest := by
+  unfold checkOptionBSandboxPolicy VerusOptionBSandboxPolicyValid
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  constructor
+  · intro h
+    rcases h with
+      ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hNet, hUns⟩, hCap⟩, hEnv⟩, hFEnv⟩, hSec⟩, hSecLo⟩, hSecHi⟩,
+        hDisj⟩, hCpuLo⟩, hCpuHi⟩, hMemLo⟩, hMemHi⟩, hTmpLo⟩, hTmpHi⟩, hWallLo⟩, hWallHi⟩, hDig⟩
+    exact ⟨hNet, hUns, hCap, hEnv, hFEnv, hSec, hSecLo, hSecHi, hDisj,
+           hCpuLo, hCpuHi, hMemLo, hMemHi, hTmpLo, hTmpHi, hWallLo, hWallHi, hDig⟩
+  · intro h
+    rcases h with
+      ⟨hNet, hUns, hCap, hEnv, hFEnv, hSec, hSecLo, hSecHi, hDisj,
+       hCpuLo, hCpuHi, hMemLo, hMemHi, hTmpLo, hTmpHi, hWallLo, hWallHi, hDig⟩
+    exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hNet, hUns⟩, hCap⟩, hEnv⟩, hFEnv⟩, hSec⟩, hSecLo⟩, hSecHi⟩,
+            hDisj⟩, hCpuLo⟩, hCpuHi⟩, hMemLo⟩, hMemHi⟩, hTmpLo⟩, hTmpHi⟩, hWallLo⟩, hWallHi⟩, hDig⟩
+
+/-- Combined formal admission predicate coupling live Verus `option_b_base_stage_core`
+    and live Verus `option_b_sandbox_policy_core` shift-left witnesses with `.npkg` v3
+    zero-repack admission. -/
+def VerusOptionBSandboxPolicyShiftLeftAdmitted
+    (unverifiedTcbLocBefore unverifiedTcbLocAfter shiftedVerusLoc : Nat)
+    (dirMode fileMode outOleanIdx stagedBaseIdx leanPathEntryCount : Nat)
+    (moduleCount digestBytes baseClosureDigest : Nat)
+    (rawDirLeaked : Bool)
+    (networkDisabled usernsDisabled capsDroppedAll envCleared seccompActive roRwDisjoint : Bool)
+    (forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap tmpfsBytesCap wallMsCap custodyDigest : Nat)
+    (verusBaseStageWired verusSandboxPolicyWired : Bool)
+    (wireMagic admittedExecBytes slotExecBytes : List UInt8)
+    (proofReplayed storePresent digestMatch dagLinked revoked codeBound : Bool) : Prop :=
+  shiftedVerusLoc > 0 ∧
+  unverifiedTcbLocAfter + shiftedVerusLoc ≤ unverifiedTcbLocBefore ∧
+  VerusOptionBBaseStageValid dirMode fileMode outOleanIdx stagedBaseIdx leanPathEntryCount
+    moduleCount digestBytes baseClosureDigest rawDirLeaked ∧
+  VerusOptionBSandboxPolicyValid networkDisabled usernsDisabled capsDroppedAll envCleared
+    seccompActive roRwDisjoint forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap
+    tmpfsBytesCap wallMsCap custodyDigest ∧
+  verusBaseStageWired = true ∧
+  verusSandboxPolicyWired = true ∧
+  StoreNativeCasNodeAdmitted wireMagic admittedExecBytes slotExecBytes
+    proofReplayed storePresent digestMatch dagLinked revoked ∧
+  codeBound = true
+
+/-- **Live Verus `option_b_base_stage_core` + `option_b_sandbox_policy_core` Shift-Left
+    Equivalence Theorem**:
+    Wiring Verus-verified `option_b_base_stage_core` AND `option_b_sandbox_policy_core`
+    live inside `noble-pcc`'s base-stage and sandbox runners:
+    1. Is logically equivalent (`↔`) to exact `.npkg` v3
+       `StoreNativeCasNodeAdmitted ∧ codeBound = true` admission soundness,
+    2. Agrees identically with BOTH executable boolean checkers (`checkOptionBBaseStage`
+       and `checkOptionBSandboxPolicy`),
+    3. Strictly shrinks unverified TCB (`unverifiedTcbLocAfter < unverifiedTcbLocBefore`),
+    4. Preserves exact `.npkg` v3 wire magic and zero-repack executable byte identity,
+    5. Universally enforces network-disabled, clean env, disjoint RO/RW bind mounts,
+       active seccomp cBPF, bounded CPU/memory/tmpfs/timeout limits, non-zero custody digest,
+       and `0o500`/`0o400` private RO base staging on every admitted package. -/
+theorem ouroboros_verus_sandbox_policy_shiftleft_equiv
+    (unverifiedTcbLocBefore unverifiedTcbLocAfter shiftedVerusLoc : Nat)
+    (dirMode fileMode outOleanIdx stagedBaseIdx leanPathEntryCount : Nat)
+    (moduleCount digestBytes baseClosureDigest : Nat)
+    (rawDirLeaked : Bool)
+    (networkDisabled usernsDisabled capsDroppedAll envCleared seccompActive roRwDisjoint : Bool)
+    (forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap tmpfsBytesCap wallMsCap custodyDigest : Nat)
+    (wireMagic admittedExecBytes slotExecBytes : List UInt8)
+    (proofReplayed storePresent digestMatch dagLinked revoked codeBound : Bool)
+    (hShiftedPos : shiftedVerusLoc > 0)
+    (hTcbDrop : unverifiedTcbLocAfter + shiftedVerusLoc ≤ unverifiedTcbLocBefore)
+    (hStageValid :
+      VerusOptionBBaseStageValid dirMode fileMode outOleanIdx stagedBaseIdx leanPathEntryCount
+        moduleCount digestBytes baseClosureDigest rawDirLeaked)
+    (hSandboxValid :
+      VerusOptionBSandboxPolicyValid networkDisabled usernsDisabled capsDroppedAll envCleared
+        seccompActive roRwDisjoint forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap
+        tmpfsBytesCap wallMsCap custodyDigest) :
+    (VerusOptionBSandboxPolicyShiftLeftAdmitted unverifiedTcbLocBefore unverifiedTcbLocAfter shiftedVerusLoc
+      dirMode fileMode outOleanIdx stagedBaseIdx leanPathEntryCount
+      moduleCount digestBytes baseClosureDigest rawDirLeaked
+      networkDisabled usernsDisabled capsDroppedAll envCleared seccompActive roRwDisjoint
+      forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap tmpfsBytesCap wallMsCap custodyDigest
+      true true
+      wireMagic admittedExecBytes slotExecBytes
+      proofReplayed storePresent digestMatch dagLinked revoked codeBound ↔
+      (StoreNativeCasNodeAdmitted wireMagic admittedExecBytes slotExecBytes
+        proofReplayed storePresent digestMatch dagLinked revoked ∧
+       codeBound = true)) ∧
+    checkOptionBBaseStage dirMode fileMode outOleanIdx stagedBaseIdx leanPathEntryCount
+      moduleCount digestBytes baseClosureDigest rawDirLeaked = true ∧
+    checkOptionBSandboxPolicy networkDisabled usernsDisabled capsDroppedAll envCleared
+      seccompActive roRwDisjoint forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap
+      tmpfsBytesCap wallMsCap custodyDigest = true ∧
+    unverifiedTcbLocAfter < unverifiedTcbLocBefore ∧
+    (VerusOptionBSandboxPolicyShiftLeftAdmitted unverifiedTcbLocBefore unverifiedTcbLocAfter shiftedVerusLoc
+      dirMode fileMode outOleanIdx stagedBaseIdx leanPathEntryCount
+      moduleCount digestBytes baseClosureDigest rawDirLeaked
+      networkDisabled usernsDisabled capsDroppedAll envCleared seccompActive roRwDisjoint
+      forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap tmpfsBytesCap wallMsCap custodyDigest
+      true true
+      wireMagic admittedExecBytes slotExecBytes
+      proofReplayed storePresent digestMatch dagLinked revoked codeBound →
+      wireMagic = npkgV3WireMagic ∧ slotExecBytes = admittedExecBytes) := by
+  have hStrictShrink : unverifiedTcbLocAfter < unverifiedTcbLocBefore := by omega
+  have hStageTrue :
+      checkOptionBBaseStage dirMode fileMode outOleanIdx stagedBaseIdx leanPathEntryCount
+        moduleCount digestBytes baseClosureDigest rawDirLeaked = true :=
+    (checkOptionBBaseStage_eq_true_iff dirMode fileMode outOleanIdx stagedBaseIdx
+      leanPathEntryCount moduleCount digestBytes baseClosureDigest rawDirLeaked).mpr hStageValid
+  have hSandboxTrue :
+      checkOptionBSandboxPolicy networkDisabled usernsDisabled capsDroppedAll envCleared
+        seccompActive roRwDisjoint forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap
+        tmpfsBytesCap wallMsCap custodyDigest = true :=
+    (checkOptionBSandboxPolicy_eq_true_iff networkDisabled usernsDisabled capsDroppedAll envCleared
+      seccompActive roRwDisjoint forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap
+      tmpfsBytesCap wallMsCap custodyDigest).mpr hSandboxValid
+  refine ⟨?_, hStageTrue, hSandboxTrue, hStrictShrink, ?_⟩
+  · constructor
+    · intro h
+      exact ⟨h.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2⟩
+    · intro ⟨hCas, hCb⟩
+      exact ⟨hShiftedPos, hTcbDrop, hStageValid, hSandboxValid, rfl, rfl, hCas, hCb⟩
+  · intro h
+    exact store_native_cas_zero_repack_bytes_eq
+      wireMagic admittedExecBytes slotExecBytes
+      proofReplayed storePresent digestMatch dagLinked revoked h.2.2.2.2.2.2.1
+
+/-! ### 15.3 Gen-1 -> Gen-2 -> ... -> Gen-13 Multi-ISA Chain (`hotswap_count = 12`) &
+         Live Verus DAG-Chain + 64-Node Manifest-Root Witness Binding -/
+
+/-- Verus DAG-chain and 64-node manifest-root witness binding predicate across the 13-generation
+    (12-hop, `hotswap_count = 12`) chain `Gen-1 -> ... -> Gen-13` anchored at Genesis digest
+    `genesisDigest`, binding `root13` directly to the deterministic Merkle fold over all
+    64 admitted `.npkg` v3 store manifest node digests. -/
+def VerusGen13DagChainDigestBound
+    (genesisDigest root1 root2 root3 root4 root5 root6 root7 root8 root9 root10 root11 root12 root13 : Nat)
+    (d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 verusWitnessDigest : Nat)
+    (manifestRoot manifestSeed : Nat)
+    (manifestEntries : List (Nat × Nat))
+    (wireMagic : List UInt8) (codeBound : Bool) : Prop :=
+  genesisDigest > 0 ∧
+  root1 > 0 ∧ root2 > 0 ∧ root3 > 0 ∧ root4 > 0 ∧ root5 > 0 ∧ root6 > 0 ∧
+  root7 > 0 ∧ root8 > 0 ∧ root9 > 0 ∧ root10 > 0 ∧ root11 > 0 ∧ root12 > 0 ∧ root13 > 0 ∧
+  d1 = dagChainDigestStep genesisDigest root1 ∧
+  d2 = dagChainDigestStep d1 root2 ∧
+  d3 = dagChainDigestStep d2 root3 ∧
+  d4 = dagChainDigestStep d3 root4 ∧
+  d5 = dagChainDigestStep d4 root5 ∧
+  d6 = dagChainDigestStep d5 root6 ∧
+  d7 = dagChainDigestStep d6 root7 ∧
+  d8 = dagChainDigestStep d7 root8 ∧
+  d9 = dagChainDigestStep d8 root9 ∧
+  d10 = dagChainDigestStep d9 root10 ∧
+  d11 = dagChainDigestStep d10 root11 ∧
+  d12 = dagChainDigestStep d11 root12 ∧
+  d13 = dagChainDigestStep d12 root13 ∧
+  verusWitnessDigest = d13 ∧
+  manifestSeed > 0 ∧
+  manifestEntries.length = 64 ∧
+  manifestRoot = merkleFoldDigests manifestSeed (manifestNodeDigests manifestEntries) ∧
+  root13 = manifestRoot ∧
+  SingleContainerWireMagic wireMagic ∧
+  codeBound = true
+
+/-- **Gen-13 Multi-Generation Multi-ISA Chain (`hotswap_count = 12`) & Verus DAG-Chain +
+    64-Node Manifest-Root Witness Binding Soundness Theorem**:
+    Composing a 13-generation (12-hop, `hotswap_count = 12`) iterative hot-swap chain
+    `Gen-1 -> ... -> Gen-13` with Gen-13 3-ISA (`x86_64`, `aarch64`, `riscv64`) fat `.npkg` v3
+    admission and live Verus DAG-chain + 64-node manifest-root witness binding preserves
+    identical root `specId`s, bounded stack, non-widened CT, monotonic step non-regression,
+    ZERO parent re-proofs across all 12 hops, 3-ISA parity, and strict non-circular Verus
+    digest chain progression. -/
+theorem ouroboros_gen13_multi_isa_chain_sound
+    (g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 g13 : List (Nat × Nat × Nat × Nat))
+    (r12 r23 r34 r45 r56 r67 r78 r89 r910 r1011 r1112 r1213 abiCap reqCt initialSteps : Nat)
+    (specId : Nat)
+    (G0Sound : Prop)
+    (admits : Nat → Nat → Bool)
+    (specSound : Nat → Prop)
+    (x86SpecId armSpecId rvSpecId : Nat)
+    (x86WireId armWireId rvWireId : Nat)
+    (x86Magic armMagic rvMagic : List UInt8)
+    (x86Slice armSlice rvSlice : List UInt8)
+    (codeBound : Bool)
+    (genesisDigest root1 root2 root3 root4 root5 root6 root7 root8 root9 root10 root11 root12 root13 : Nat)
+    (d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 verusWitnessDigest : Nat)
+    (manifestRoot manifestSeed : Nat)
+    (manifestEntries : List (Nat × Nat))
+    (hStack1 : dagTotalStack g1 ≤ abiCap)
+    (hCt1 : dagMinCt g1 ≥ reqCt)
+    (hSteps1 : dagTotalSteps g1 ≤ initialSteps)
+    (hChain13 : MultiGenHotswapChain g1
+                  [(g2, r12), (g3, r23), (g4, r34), (g5, r45), (g6, r56),
+                   (g7, r67), (g8, r78), (g9, r89), (g10, r910), (g11, r1011),
+                   (g12, r1112), (g13, r1213)])
+    (hFat13 : MultiIsaFatSliceAdmitted 13 specId G0Sound admits specSound
+                x86SpecId armSpecId rvSpecId x86WireId armWireId rvWireId
+                x86Magic armMagic rvMagic x86Slice armSlice rvSlice codeBound)
+    (hVerusBind : VerusGen13DagChainDigestBound genesisDigest
+                    root1 root2 root3 root4 root5 root6 root7 root8 root9 root10 root11 root12 root13
+                    d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 verusWitnessDigest
+                    manifestRoot manifestSeed manifestEntries x86Magic codeBound) :
+    (dagSpecIds g13 = dagSpecIds g1 ∧
+     dagTotalStack g13 ≤ abiCap ∧
+     dagMinCt g13 ≥ reqCt ∧
+     dagTotalSteps g13 ≤ dagTotalSteps g12 ∧
+     dagTotalSteps g12 ≤ dagTotalSteps g11 ∧
+     dagTotalSteps g11 ≤ dagTotalSteps g10 ∧
+     dagTotalSteps g10 ≤ dagTotalSteps g9 ∧
+     dagTotalSteps g9 ≤ dagTotalSteps g8 ∧
+     dagTotalSteps g8 ≤ dagTotalSteps g7 ∧
+     dagTotalSteps g7 ≤ dagTotalSteps g6 ∧
+     dagTotalSteps g6 ≤ dagTotalSteps g5 ∧
+     dagTotalSteps g5 ≤ dagTotalSteps g4 ∧
+     dagTotalSteps g4 ≤ dagTotalSteps g3 ∧
+     dagTotalSteps g3 ≤ dagTotalSteps g2 ∧
+     dagTotalSteps g2 ≤ dagTotalSteps g1 ∧
+     dagTotalSteps g13 ≤ initialSteps ∧
+     [(g2, r12), (g3, r23), (g4, r34), (g5, r45), (g6, r56),
+      (g7, r67), (g8, r78), (g9, r89), (g10, r910), (g11, r1011),
+      (g12, r1112), (g13, r1213)].length = 12 ∧
+     r12 = 0 ∧ r23 = 0 ∧ r34 = 0 ∧ r45 = 0 ∧ r56 = 0 ∧
+     r67 = 0 ∧ r78 = 0 ∧ r89 = 0 ∧ r910 = 0 ∧ r1011 = 0 ∧ r1112 = 0 ∧ r1213 = 0 ∧
+     multiGenTotalReproofs
+       [(g2, r12), (g3, r23), (g4, r34), (g5, r45), (g6, r56),
+        (g7, r67), (g8, r78), (g9, r89), (g10, r910), (g11, r1011),
+        (g12, r1112), (g13, r1213)] = 0) ∧
+    (specSound specId ∧
+     (x86SpecId = armSpecId ∧ armSpecId = rvSpecId ∧ x86SpecId = specId) ∧
+     (x86WireId ≠ armWireId ∧ x86WireId ≠ rvWireId ∧ armWireId ≠ rvWireId) ∧
+     (x86Magic = npkgV3WireMagic ∧ armMagic = npkgV3WireMagic ∧ rvMagic = npkgV3WireMagic) ∧
+     (x86Slice ≠ [] ∧ armSlice ≠ [] ∧ rvSlice ≠ []) ∧
+     codeBound = true) ∧
+    (verusWitnessDigest =
+       dagChainDigestStep
+         (dagChainDigestStep
+           (dagChainDigestStep
+             (dagChainDigestStep
+               (dagChainDigestStep
+                 (dagChainDigestStep
+                   (dagChainDigestStep
+                     (dagChainDigestStep
+                       (dagChainDigestStep
+                         (dagChainDigestStep
+                           (dagChainDigestStep
+                             (dagChainDigestStep
+                               (dagChainDigestStep genesisDigest root1) root2) root3) root4) root5)
+                         root6)
+                       root7)
+                     root8)
+                   root9)
+                 root10)
+               root11)
+             root12)
+         manifestRoot ∧
+     manifestRoot = merkleFoldDigests manifestSeed (manifestNodeDigests manifestEntries) ∧
+     manifestRoot > manifestSeed ∧
+     genesisDigest < d1 ∧ d1 < d2 ∧ d2 < d3 ∧ d3 < d4 ∧ d4 < d5 ∧ d5 < d6 ∧
+     d6 < d7 ∧ d7 < d8 ∧ d8 < d9 ∧ d9 < d10 ∧ d10 < d11 ∧ d11 < d12 ∧ d12 < d13 ∧
+     verusWitnessDigest = d13) := by
+  have hMulti :=
+    ouroboros_multi_gen_chain_sound g1
+      [(g2, r12), (g3, r23), (g4, r34), (g5, r45), (g6, r56),
+       (g7, r67), (g8, r78), (g9, r89), (g10, r910), (g11, r1011),
+       (g12, r1112), (g13, r1213)]
+      abiCap reqCt initialSteps hStack1 hCt1 hSteps1 hChain13
+  rcases hChain13 with
+    ⟨hHop12, hHop23, hHop34, hHop45, hHop56, hHop67, hHop78, hHop89, hHop910,
+     hHop1011, hHop1112, hHop1213, _hNil⟩
+  rcases valid_zero_reproof_hop_refines hHop12 with ⟨hRef12, hR12⟩
+  rcases valid_zero_reproof_hop_refines hHop23 with ⟨hRef23, hR23⟩
+  rcases valid_zero_reproof_hop_refines hHop34 with ⟨hRef34, hR34⟩
+  rcases valid_zero_reproof_hop_refines hHop45 with ⟨hRef45, hR45⟩
+  rcases valid_zero_reproof_hop_refines hHop56 with ⟨hRef56, hR56⟩
+  rcases valid_zero_reproof_hop_refines hHop67 with ⟨hRef67, hR67⟩
+  rcases valid_zero_reproof_hop_refines hHop78 with ⟨hRef78, hR78⟩
+  rcases valid_zero_reproof_hop_refines hHop89 with ⟨hRef89, hR89⟩
+  rcases valid_zero_reproof_hop_refines hHop910 with ⟨hRef910, hR910⟩
+  rcases valid_zero_reproof_hop_refines hHop1011 with ⟨hRef1011, hR1011⟩
+  rcases valid_zero_reproof_hop_refines hHop1112 with ⟨hRef1112, hR1112⟩
+  rcases valid_zero_reproof_hop_refines hHop1213 with ⟨hRef1213, hR1213⟩
+  have hFatSound :=
+    ouroboros_multi_isa_fat_dag_sound 13 specId G0Sound admits specSound
+      x86SpecId armSpecId rvSpecId x86WireId armWireId rvWireId
+      x86Magic armMagic rvMagic x86Slice armSlice rvSlice codeBound hFat13
+  rcases hVerusBind with
+    ⟨_hGenPos, _hR1Pos, _hR2Pos, _hR3Pos, _hR4Pos, _hR5Pos, _hR6Pos,
+     _hR7Pos, _hR8Pos, _hR9Pos, _hR10Pos, _hR11Pos, _hR12Pos, _hR13Pos,
+     hD1, hD2, hD3, hD4, hD5, hD6, hD7, hD8, hD9, hD10, hD11, hD12, hD13, hWit,
+     _hSeedPos, hEntriesLen, hManifestRootEq, hRoot13Eq, _hMagic, _hCb⟩
+  have hFoldEq :
+      verusWitnessDigest =
+        dagChainDigestStep
+          (dagChainDigestStep
+            (dagChainDigestStep
+              (dagChainDigestStep
+                (dagChainDigestStep
+                  (dagChainDigestStep
+                    (dagChainDigestStep
+                      (dagChainDigestStep
+                        (dagChainDigestStep
+                          (dagChainDigestStep
+                            (dagChainDigestStep
+                              (dagChainDigestStep
+                                (dagChainDigestStep genesisDigest root1) root2) root3) root4) root5)
+                          root6)
+                        root7)
+                      root8)
+                    root9)
+                  root10)
+                root11)
+              root12)
+          manifestRoot := by
+    rw [hWit, hD13, hRoot13Eq, hD12, hD11, hD10, hD9, hD8, hD7, hD6, hD5, hD4, hD3, hD2, hD1]
+  have hDigLen : (manifestNodeDigests manifestEntries).length = 64 := by
+    rw [manifestNodeDigests_length, hEntriesLen]
+  have hDigNe : manifestNodeDigests manifestEntries ≠ [] := by
+    intro hNil
+    rw [hNil] at hDigLen
+    exact Nat.noConfusion hDigLen
+  have hManifestGt : manifestRoot > manifestSeed := by
+    rw [hManifestRootEq]
+    exact merkleFoldDigests_gt_seed_of_ne_nil manifestSeed (manifestNodeDigests manifestEntries) hDigNe
+  have hStepLt : ∀ a b : Nat, a < dagChainDigestStep a b := by
+    intro a b
+    unfold dagChainDigestStep
+    omega
+  refine ⟨?_, ?_, ?_⟩
+  · exact ⟨hMulti.1.1, hMulti.1.2.1, hMulti.1.2.2.1,
+           hRef1213.2.2.1, hRef1112.2.2.1, hRef1011.2.2.1, hRef910.2.2.1, hRef89.2.2.1, hRef78.2.2.1,
+           hRef67.2.2.1, hRef56.2.2.1, hRef45.2.2.1, hRef34.2.2.1, hRef23.2.2.1, hRef12.2.2.1,
+           hMulti.1.2.2.2.1, rfl,
+           hR12, hR23, hR34, hR45, hR56, hR67, hR78, hR89, hR910, hR1011, hR1112, hR1213,
+           hMulti.1.2.2.2.2⟩
+  · exact ⟨hFatSound.1, hFatSound.2.1, hFatSound.2.2.1,
+           hFatSound.2.2.2.2.1, hFatSound.2.2.2.2.2.1, hFatSound.2.2.2.2.2.2⟩
+  · exact ⟨hFoldEq, hManifestRootEq, hManifestGt,
+           by rw [hD1]; exact hStepLt genesisDigest root1,
+           by rw [hD2]; exact hStepLt d1 root2,
+           by rw [hD3]; exact hStepLt d2 root3,
+           by rw [hD4]; exact hStepLt d3 root4,
+           by rw [hD5]; exact hStepLt d4 root5,
+           by rw [hD6]; exact hStepLt d5 root6,
+           by rw [hD7]; exact hStepLt d6 root7,
+           by rw [hD8]; exact hStepLt d7 root8,
+           by rw [hD9]; exact hStepLt d8 root9,
+           by rw [hD10]; exact hStepLt d9 root10,
+           by rw [hD11]; exact hStepLt d10 root11,
+           by rw [hD12]; exact hStepLt d11 root12,
+           by rw [hD13]; exact hStepLt d12 root13,
+           hWit⟩
+
+/-! ### 15.4 Self-Verified 64-Node Store Manifest Merkle Fold Fixed-Point Closure -/
+
+/-- Exact canonical ordered list of all 64 required Sovereign-OS+TCB node `specId`s (`1..64`). -/
+def ouroboros64RequiredSpecIds : List Nat :=
+  [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+   21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+   41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+   61, 62, 63, 64]
+
+/-- Executable 64-node manifest coverage check verifying exact cardinality `64` and
+    presence of every required Sovereign-OS+TCB node `specId ∈ [1..64]`. -/
+def checkManifest64Coverage (entries : List (Nat × Nat)) : Bool :=
+  decide (entries.length = 64) &&
+  listAllPresentNat ouroboros64RequiredSpecIds (manifestSpecIds entries)
+
+/-- Self-hosted 64-node Store Manifest Fixed-Point Closure predicate. -/
+def StoreManifest64FixedPointClosure
+    (entries : List (Nat × Nat))
+    (manifestRoot seed gen : Nat)
+    (G0Sound : Prop)
+    (admits : Nat → Nat → Bool)
+    (specSound : Nat → Prop)
+    (wireMagic : List UInt8)
+    (codeBound : Bool)
+    (stage0Rc verusSelfRc x86Rc wasmRc x86Digest wasmDigest : Nat) : Prop :=
+  OuroborosFixedPoint gen G0Sound admits specSound wireMagic codeBound
+    stage0Rc verusSelfRc x86Rc wasmRc x86Digest wasmDigest ∧
+  entries.length = 64 ∧
+  (∀ reqId ∈ ouroboros64RequiredSpecIds, reqId ∈ manifestSpecIds entries) ∧
+  manifestSpecIds entries = ouroboros64RequiredSpecIds ∧
+  (∀ e ∈ entries, admits gen e.1 = true ∧ e.2 > 0) ∧
+  seed > 0 ∧
+  manifestRoot = merkleFoldDigests seed (manifestNodeDigests entries) ∧
+  x86Digest = manifestRoot
+
+/-- **Self-Verified 64-Node Store Manifest Fixed-Point Closure Theorem**:
+    Any self-hosted 64-node store manifest satisfying `StoreManifest64FixedPointClosure`
+    guarantees exact Merkle fixed-point equality, 64-node cardinality, alignment with
+    `dagSpecIds ouroboros64NodeStoreDagGen2`, Genesis soundness of all 64 nodes, strict
+    `manifestRoot > seed`, `.npkg` v3 wire uniqueness, 4-way parity, and executable v2
+    custody & 64-node coverage checks. -/
+theorem ouroboros_64node_manifest_fixed_point
+    (entries : List (Nat × Nat))
+    (manifestRoot seed gen : Nat)
+    (G0Sound : Prop)
+    (admits : Nat → Nat → Bool)
+    (specSound : Nat → Prop)
+    (wireMagic : List UInt8)
+    (codeBound : Bool)
+    (stage0Rc verusSelfRc x86Rc wasmRc x86Digest wasmDigest : Nat)
+    (hClosure : StoreManifest64FixedPointClosure entries manifestRoot seed gen
+                  G0Sound admits specSound wireMagic codeBound
+                  stage0Rc verusSelfRc x86Rc wasmRc x86Digest wasmDigest) :
+    manifestRoot = merkleFoldDigests seed (manifestNodeDigests entries) ∧
+    entries.length = 64 ∧
+    (manifestNodeDigests entries).length = 64 ∧
+    manifestSpecIds entries = dagSpecIds ouroboros64NodeStoreDagGen2 ∧
+    (∀ e ∈ entries, specSound e.1 ∧ e.2 > 0) ∧
+    manifestRoot > seed ∧
+    wireMagic = npkgV3WireMagic ∧
+    (stage0Rc = 0 ∧ verusSelfRc = 0 ∧ x86Rc = 0 ∧ wasmRc = 0) ∧
+    x86Digest = manifestRoot ∧
+    wasmDigest = manifestRoot ∧
+    manifestEntriesDigestsNonZero entries = true ∧
+    manifestEntriesStrictAsc entries = true ∧
+    checkManifest64Coverage entries = true := by
+  rcases hClosure with
+    ⟨hFp, hLen, hCov, hSpecEq, hAdmAll, _hSeedPos, hRootEq, hX86Eq⟩
+  have hFpSound :=
+    ouroboros_fixed_point_sound gen G0Sound admits specSound wireMagic codeBound
+      stage0Rc verusSelfRc x86Rc wasmRc x86Digest wasmDigest hFp
+  have hDigLen : (manifestNodeDigests entries).length = 64 := by
+    rw [manifestNodeDigests_length, hLen]
+  have hDigNe : manifestNodeDigests entries ≠ [] := by
+    intro hNil
+    rw [hNil] at hDigLen
+    exact Nat.noConfusion hDigLen
+  have hRootGt : manifestRoot > seed := by
+    rw [hRootEq]
+    exact merkleFoldDigests_gt_seed_of_ne_nil seed (manifestNodeDigests entries) hDigNe
+  have hDagSpecEq : ouroboros64RequiredSpecIds = dagSpecIds ouroboros64NodeStoreDagGen2 := rfl
+  have hNodesSound : ∀ e ∈ entries, specSound e.1 ∧ e.2 > 0 := by
+    intro e he
+    rcases hAdmAll e he with ⟨hAdm, hDigPos⟩
+    exact ⟨hFpSound.2.1 e.1 hAdm, hDigPos⟩
+  have hFourWayRc : stage0Rc = 0 ∧ verusSelfRc = 0 ∧ x86Rc = 0 ∧ wasmRc = 0 :=
+    ⟨hFpSound.2.2.2.1, hFpSound.2.2.2.2.1, hFpSound.2.2.2.2.2.1, hFpSound.2.2.2.2.2.2.1⟩
+  have hWasmEq : wasmDigest = manifestRoot :=
+    hFpSound.2.2.2.2.2.2.2.symm.trans hX86Eq
+  have hNonZeroBool : manifestEntriesDigestsNonZero entries = true :=
+    (manifestEntriesDigestsNonZero_iff entries).mpr (fun e he => (hAdmAll e he).2)
+  have hAscBool : manifestEntriesStrictAsc entries = true := by
+    rw [manifestEntriesStrictAsc_eq_keysStrictAsc, hSpecEq]
+    rfl
+  have hCovBool : checkManifest64Coverage entries = true := by
+    unfold checkManifest64Coverage
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨hLen, listAllPresentNat_eq_true_of_subset ouroboros64RequiredSpecIds (manifestSpecIds entries) hCov⟩
+  exact ⟨hRootEq, hLen, hDigLen, hSpecEq.trans hDagSpecEq, hNodesSound,
+         hRootGt, hFpSound.2.2.1, hFourWayRc, hX86Eq, hWasmEq, hNonZeroBool, hAscBool, hCovBool⟩
+
+/-! ### 15.5 Constructive Refutations (Sandbox Isolation / Mount Overlap / Unbounded Quota
+         Violation & Missing 64-Node Sovereign-OS+TCB Node) -/
+
+/-- Refutation 26: Any sandbox isolation violation (network enabled, userns enabled, caps not
+    dropped, dirty env, `forbiddenEnvCount ≠ 0`, seccomp inactive/invalid, RO/RW mount overlap,
+    zero or over-ceiling CPU/memory/tmpfs/wall-timeout cap, zero custody digest, or unwired
+    Verus sandbox/base-stage witness) unconditionally refutes
+    `VerusOptionBSandboxPolicyShiftLeftAdmitted` AND evaluates the executable checker to `false`. -/
+theorem neg_ouroboros_sandbox_isolation_or_mount_overlap_refuted
+    (unverifiedTcbLocBefore unverifiedTcbLocAfter shiftedVerusLoc : Nat)
+    (dirMode fileMode outOleanIdx stagedBaseIdx leanPathEntryCount : Nat)
+    (moduleCount digestBytes baseClosureDigest : Nat)
+    (rawDirLeaked : Bool)
+    (networkDisabled usernsDisabled capsDroppedAll envCleared seccompActive roRwDisjoint : Bool)
+    (forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap tmpfsBytesCap wallMsCap custodyDigest : Nat)
+    (verusBaseStageWired verusSandboxPolicyWired : Bool)
+    (wireMagic admittedExecBytes slotExecBytes : List UInt8)
+    (proofReplayed storePresent digestMatch dagLinked revoked codeBound : Bool)
+    (hBad : networkDisabled = false ∨
+            usernsDisabled = false ∨
+            capsDroppedAll = false ∨
+            envCleared = false ∨
+            forbiddenEnvCount ≠ 0 ∨
+            seccompActive = false ∨
+            seccompBpfLen = 0 ∨
+            seccompBpfLen > optbSandboxMaxSeccompBytes ∨
+            roRwDisjoint = false ∨
+            cpuSecCap = 0 ∨
+            cpuSecCap > optbSandboxMaxCpuSecs ∨
+            memBytesCap = 0 ∨
+            memBytesCap > optbSandboxMaxMemBytes ∨
+            tmpfsBytesCap = 0 ∨
+            tmpfsBytesCap > optbSandboxMaxTmpfsBytes ∨
+            wallMsCap = 0 ∨
+            wallMsCap > optbSandboxMaxWallMs ∨
+            custodyDigest = 0 ∨
+            verusBaseStageWired = false ∨
+            verusSandboxPolicyWired = false) :
+    ¬ VerusOptionBSandboxPolicyShiftLeftAdmitted unverifiedTcbLocBefore unverifiedTcbLocAfter shiftedVerusLoc
+        dirMode fileMode outOleanIdx stagedBaseIdx leanPathEntryCount
+        moduleCount digestBytes baseClosureDigest rawDirLeaked
+        networkDisabled usernsDisabled capsDroppedAll envCleared seccompActive roRwDisjoint
+        forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap tmpfsBytesCap wallMsCap custodyDigest
+        verusBaseStageWired verusSandboxPolicyWired
+        wireMagic admittedExecBytes slotExecBytes
+        proofReplayed storePresent digestMatch dagLinked revoked codeBound ∧
+    (checkOptionBSandboxPolicy networkDisabled usernsDisabled capsDroppedAll envCleared
+      seccompActive roRwDisjoint forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap
+      tmpfsBytesCap wallMsCap custodyDigest &&
+     verusBaseStageWired &&
+     verusSandboxPolicyWired) = false := by
+  have hBoolFalse :
+      (checkOptionBSandboxPolicy networkDisabled usernsDisabled capsDroppedAll envCleared
+        seccompActive roRwDisjoint forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap
+        tmpfsBytesCap wallMsCap custodyDigest &&
+       verusBaseStageWired &&
+       verusSandboxPolicyWired) = false := by
+    rcases hBad with
+      hNet | hUns | hCap | hEnv | hFEnv | hSec | hSecZero | hSecHi | hDisj |
+      hCpuZero | hCpuHi | hMemZero | hMemHi | hTmpZero | hTmpHi | hWallZero | hWallHi |
+      hDigZero | hNoBase | hNoSb
+    · unfold checkOptionBSandboxPolicy
+      simp only [hNet, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      simp only [hUns, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      simp only [hCap, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      simp only [hEnv, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      simp only [decide_eq_false hFEnv, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      simp only [hSec, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      have hNotGe : ¬ (1 ≤ seccompBpfLen) := by omega
+      simp only [decide_eq_false hNotGe, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      have hNotLe : ¬ (seccompBpfLen ≤ optbSandboxMaxSeccompBytes) := by omega
+      simp only [decide_eq_false hNotLe, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      simp only [hDisj, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      have hNotGe : ¬ (1 ≤ cpuSecCap) := by omega
+      simp only [decide_eq_false hNotGe, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      have hNotLe : ¬ (cpuSecCap ≤ optbSandboxMaxCpuSecs) := by omega
+      simp only [decide_eq_false hNotLe, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      have hNotGe : ¬ (1 ≤ memBytesCap) := by omega
+      simp only [decide_eq_false hNotGe, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      have hNotLe : ¬ (memBytesCap ≤ optbSandboxMaxMemBytes) := by omega
+      simp only [decide_eq_false hNotLe, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      have hNotGe : ¬ (1 ≤ tmpfsBytesCap) := by omega
+      simp only [decide_eq_false hNotGe, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      have hNotLe : ¬ (tmpfsBytesCap ≤ optbSandboxMaxTmpfsBytes) := by omega
+      simp only [decide_eq_false hNotLe, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      have hNotGe : ¬ (1 ≤ wallMsCap) := by omega
+      simp only [decide_eq_false hNotGe, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      have hNotLe : ¬ (wallMsCap ≤ optbSandboxMaxWallMs) := by omega
+      simp only [decide_eq_false hNotLe, Bool.and_false, Bool.false_and]
+    · unfold checkOptionBSandboxPolicy
+      have hNotPos : ¬ (custodyDigest > 0) := by omega
+      simp only [decide_eq_false hNotPos, Bool.and_false, Bool.false_and]
+    · simp only [hNoBase, Bool.and_false, Bool.false_and]
+    · simp only [hNoSb, Bool.and_false]
+  refine ⟨?_, hBoolFalse⟩
+  intro hAdm
+  rcases hAdm with ⟨_hSPos, _hDrop, _hStage, hSbValid, hVBase, hVSb, _hCas, _hCb⟩
+  have hSbTrue :
+      checkOptionBSandboxPolicy networkDisabled usernsDisabled capsDroppedAll envCleared
+        seccompActive roRwDisjoint forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap
+        tmpfsBytesCap wallMsCap custodyDigest = true :=
+    (checkOptionBSandboxPolicy_eq_true_iff networkDisabled usernsDisabled capsDroppedAll envCleared
+      seccompActive roRwDisjoint forbiddenEnvCount seccompBpfLen cpuSecCap memBytesCap
+      tmpfsBytesCap wallMsCap custodyDigest).mpr hSbValid
+  rw [hSbTrue, hVBase, hVSb] at hBoolFalse
+  exact Bool.noConfusion hBoolFalse
+
+/-- Refutation 27: Any store manifest missing ANY of the 64 required Sovereign-OS+TCB nodes
+    (`missingId ∈ ouroboros64RequiredSpecIds ∧ missingId ∉ manifestSpecIds entries`)
+    OR carrying fewer than 64 entries (`entries.length < 64`) unconditionally refutes
+    `StoreManifest64FixedPointClosure` AND evaluates `checkManifest64Coverage entries` to `false`. -/
+theorem neg_ouroboros_64node_missing_node_refuted
+    (entries : List (Nat × Nat))
+    (manifestRoot seed gen : Nat)
+    (G0Sound : Prop)
+    (admits : Nat → Nat → Bool)
+    (specSound : Nat → Prop)
+    (wireMagic : List UInt8)
+    (codeBound : Bool)
+    (stage0Rc verusSelfRc x86Rc wasmRc x86Digest wasmDigest : Nat)
+    (hMissing : (∃ missingId : Nat,
+                  missingId ∈ ouroboros64RequiredSpecIds ∧
+                  missingId ∉ manifestSpecIds entries) ∨
+                entries.length < 64) :
+    ¬ StoreManifest64FixedPointClosure entries manifestRoot seed gen
+        G0Sound admits specSound wireMagic codeBound
+        stage0Rc verusSelfRc x86Rc wasmRc x86Digest wasmDigest ∧
+    checkManifest64Coverage entries = false := by
+  refine ⟨?_, ?_⟩
+  · intro hClosure
+    rcases hMissing with ⟨missingId, hReq, hNotMem⟩ | hShort
+    · exact hNotMem (hClosure.2.2.1 missingId hReq)
+    · have hLen : entries.length = 64 := hClosure.2.1
+      omega
+  · unfold checkManifest64Coverage
+    rcases hMissing with ⟨missingId, hReq, hNotMem⟩ | hShort
+    · have hAllFalse :=
+        listAllPresentNat_eq_false_of_missing ouroboros64RequiredSpecIds
+          (manifestSpecIds entries) missingId hReq hNotMem
+      simp only [hAllFalse, Bool.and_false]
+    · have hNe : entries.length ≠ 64 := by omega
+      simp only [decide_eq_false hNe, Bool.false_and]
+
 end NobleOuroborosDagFunctor
