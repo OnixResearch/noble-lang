@@ -1,57 +1,65 @@
 #![forbid(unsafe_code)]
 use std::{collections::BTreeMap, env, fmt::Write as _, fs, path::PathBuf, process};
 
-const PINS_REL_PATH: &str = "../../pins/verifier-toolchain.json";
-const EXPECTED_SCHEMA: &str = "noble-verifier-toolchain-pins/v1";
-enum JsonVal {
+const PINS: &str = "../../pins/verifier-toolchain.json";
+
+enum Val {
     Str(String),
-    Obj(BTreeMap<String, JsonVal>),
+    Obj(BTreeMap<String, Val>),
 }
 
+type Obj = BTreeMap<String, Val>;
+
 struct Cur<'a>(&'a [u8], usize);
+
 impl<'a> Cur<'a> {
     fn ws(&mut self) {
         while self.0.get(self.1).is_some_and(u8::is_ascii_whitespace) {
             self.1 += 1;
         }
     }
+
     fn next(&mut self) -> Result<u8, String> {
         let &c = self
             .0
             .get(self.1)
-            .ok_or_else(|| format!("EOF at {}", self.1))?;
+            .ok_or_else(|| format!("EOF@{}", self.1))?;
         self.1 += 1;
         Ok(c)
     }
+
     fn req(&mut self, w: u8) -> Result<(), String> {
-        let g = self.next()?;
-        (g == w)
+        (self.next()? == w)
             .then_some(())
-            .ok_or_else(|| format!("expected '{}' at {}", char::from(w), self.1))
+            .ok_or_else(|| format!("want '{}' @{}", char::from(w), self.1))
     }
+
     fn str(&mut self) -> Result<String, String> {
         self.req(b'"')?;
         let mut s = String::new();
         loop {
-            match self.next()? {
-                b'"' => return Ok(s),
-                b'\\' => s.push(match self.next()? {
-                    b'"' => '"',
-                    b'\\' => '\\',
-                    b'/' => '/',
-                    b'n' => '\n',
-                    b'r' => '\r',
-                    b't' => '\t',
-                    c => return Err(format!("bad escape '\\{}'", char::from(c))),
-                }),
-                c @ 0x20..=0x7e => s.push(char::from(c)),
-                c => return Err(format!("invalid byte 0x{c:02x}")),
+            let c = self.next()?;
+            if c == b'"' {
+                return Ok(s);
+            }
+            if c == b'\\' {
+                let e = self.next()?;
+                let i = b"\"\\/nrt"
+                    .iter()
+                    .position(|&x| x == e)
+                    .ok_or_else(|| format!("bad \\{}", char::from(e)))?;
+                s.push(['"', '\\', '/', '\n', '\r', '\t'][i]);
+            } else if (0x20..=0x7e).contains(&c) {
+                s.push(char::from(c));
+            } else {
+                return Err(format!("bad 0x{c:02x}"));
             }
         }
     }
-    fn obj(&mut self) -> Result<BTreeMap<String, JsonVal>, String> {
+
+    fn obj(&mut self) -> Result<Obj, String> {
         self.req(b'{')?;
-        let mut m = BTreeMap::new();
+        let mut m = Obj::new();
         self.ws();
         if self.0.get(self.1) == Some(&b'}') {
             self.1 += 1;
@@ -64,93 +72,98 @@ impl<'a> Cur<'a> {
             self.req(b':')?;
             self.ws();
             let v = match self.0.get(self.1) {
-                Some(b'"') => JsonVal::Str(self.str()?),
-                Some(b'{') => JsonVal::Obj(self.obj()?),
-                o => return Err(format!("unexpected {o:?} at {}", self.1)),
+                Some(b'"') => Val::Str(self.str()?),
+                Some(b'{') => Val::Obj(self.obj()?),
+                _ => return Err(format!("bad@{}", self.1)),
             };
             if m.insert(k.clone(), v).is_some() {
-                return Err(format!("duplicate key `{k}`"));
+                return Err(format!("dup `{k}`"));
             }
             self.ws();
             match self.next()? {
                 b',' => {}
                 b'}' => return Ok(m),
-                c => return Err(format!("expected ',' or '}}', got '{}'", char::from(c))),
+                _ => return Err(format!("sep@{}", self.1)),
             }
         }
     }
 }
+
+fn rstr<'a>(o: &'a Obj, k: &str) -> Result<&'a str, String> {
+    match o.get(k) {
+        Some(Val::Str(s)) if !s.is_empty() => Ok(s),
+        _ => Err(format!("no `{k}`")),
+    }
+}
+
+fn robj<'a>(o: &'a Obj, k: &str) -> Result<&'a Obj, String> {
+    match o.get(k) {
+        Some(Val::Obj(m)) => Ok(m),
+        _ => Err(format!("no `{k}`")),
+    }
+}
+
+fn hex64<'a>(r: &'a str) -> Result<&'a str, String> {
+    (r.len() == 64 && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then_some(r)
+        .ok_or_else(|| format!("hex `{r}`"))
+}
+
 fn run() -> Result<(), String> {
-    println!("cargo:rerun-if-changed={PINS_REL_PATH}");
-    let (mdir, odir) = (
-        env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR")?,
-        env::var_os("OUT_DIR").ok_or("OUT_DIR")?,
-    );
-    let raw = fs::read_to_string(PathBuf::from(&mdir).join(PINS_REL_PATH))
-        .map_err(|e| format!("read pins: {e}"))?;
+    println!("cargo:rerun-if-changed={PINS}");
+    let raw = fs::read_to_string(
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR")?).join(PINS),
+    )
+    .map_err(|e| e.to_string())?;
     let mut c = Cur(raw.as_bytes(), 0);
     c.ws();
     let root = c.obj()?;
     c.ws();
-    if c.1 != c.0.len() {
-        return Err(format!("trailing bytes at {}", c.1));
+    if c.1 != c.0.len() || rstr(&root, "schema")? != "noble-verifier-toolchain-pins/v1" {
+        return Err("bad pins".into());
     }
-    fn rstr<'a>(o: &'a BTreeMap<String, JsonVal>, k: &str) -> Result<&'a str, String> {
-        match o.get(k) {
-            Some(JsonVal::Str(s)) if !s.is_empty() => Ok(s.as_str()),
-            _ => Err(format!("missing `{k}`")),
-        }
-    }
-    fn robj<'a>(
-        o: &'a BTreeMap<String, JsonVal>,
-        k: &str,
-    ) -> Result<&'a BTreeMap<String, JsonVal>, String> {
-        match o.get(k) {
-            Some(JsonVal::Obj(m)) => Ok(m),
-            _ => Err(format!("missing object `{k}`")),
-        }
-    }
-    fn hex64<'a>(r: &'a str, l: &str) -> Result<&'a str, String> {
-        (r.len() == 64 && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-            .then_some(r)
-            .ok_or_else(|| format!("bad hex64 `{l}`: `{r}`"))
-    }
-    if rstr(&root, "schema")? != EXPECTED_SCHEMA {
-        return Err("unexpected pins schema".into());
-    }
-    let (_, prefix, default_lean, bins) = (
+    let (_, pfx, def, bins) = (
         rstr(&root, "lean_version")?,
         rstr(&root, "nix_store_prefix")?,
         rstr(&root, "default_lean_bin")?,
         robj(&root, "binaries")?,
     );
-    if !prefix.starts_with("/nix/store/") || !prefix.ends_with('/') {
-        return Err(format!("invalid nix_store_prefix `{prefix}`"));
+    if !pfx.starts_with("/nix/store/") || !pfx.ends_with('/') {
+        return Err("bad prefix".into());
     }
-    let mut gen = format!("// @generated by crates/noble-pcc/build.rs from pins/verifier-toolchain.json\npub const DEFAULT_LEAN_BIN: &str = {default_lean:?};\npub const PINNED_LEAN_435_BINARY_PATH: &str = DEFAULT_LEAN_BIN;\npub const PINNED_LEAN_435_STORE_PREFIX: &str = {prefix:?};\n");
+    let mut out = format!(
+        "// @generated by crates/noble-pcc/build.rs from pins/verifier-toolchain.json\n\
+         pub const DEFAULT_LEAN_BIN: &str = {def:?};\n\
+         pub const PINNED_LEAN_435_BINARY_PATH: &str = DEFAULT_LEAN_BIN;\n\
+         pub const PINNED_LEAN_435_STORE_PREFIX: &str = {pfx:?};\n"
+    );
     for (k, cp) in [
-        ("lean", "PINNED_LEAN_435_BINARY"),
-        ("libleanshared", "PINNED_LIBLEANSHARED_435"),
-        ("libInit_shared", "PINNED_LIBINIT_SHARED_435"),
-        ("leanexport", "PINNED_LEANEXPORT_435"),
-        ("nanoda_bin", "PINNED_NANODA_435"),
-        ("con_ron", "PINNED_CON_RON_435"),
-        ("leanchecker_paranoid", "PINNED_LEANCHECKER_PARANOID_435"),
+        ("lean", "LEAN_435_BINARY"),
+        ("libleanshared", "LIBLEANSHARED_435"),
+        ("libInit_shared", "LIBINIT_SHARED_435"),
+        ("leanexport", "LEANEXPORT_435"),
+        ("nanoda_bin", "NANODA_435"),
+        ("con_ron", "CON_RON_435"),
+        ("leanchecker_paranoid", "LEANCHECKER_PARANOID_435"),
     ] {
         let e = robj(bins, k)?;
-        if k == "lean" && default_lean != format!("{prefix}{}", rstr(e, "rel_path")?) {
-            return Err("default_lean_bin != prefix+rel_path".into());
+        if k == "lean" && def != format!("{pfx}{}", rstr(e, "rel_path")?) {
+            return Err("lean path mismatch".into());
         }
         let _ = writeln!(
-            gen,
-            "pub const {cp}_BLAKE3: &str = {:?};\npub const {cp}_SHA256: &str = {:?};",
-            hex64(rstr(e, "blake3")?, k)?,
-            hex64(rstr(e, "sha256")?, k)?
+            out,
+            "pub const PINNED_{cp}_BLAKE3: &str = {:?};\npub const PINNED_{cp}_SHA256: &str = {:?};",
+            hex64(rstr(e, "blake3")?)?,
+            hex64(rstr(e, "sha256")?)?
         );
     }
-    fs::write(PathBuf::from(&odir).join("verifier_pins.rs"), gen)
-        .map_err(|e| format!("write verifier_pins.rs: {e}"))
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR")?).join("verifier_pins.rs"),
+        out,
+    )
+    .map_err(|e| e.to_string())
 }
+
 fn main() {
     if let Err(err) = run() {
         eprintln!("noble-pcc build.rs error: {err}");

@@ -1,58 +1,67 @@
 use super::{
     check::decode_hex_32,
-    custody::ReleaseDenial,
+    custody::ReleaseDenial as Den,
     dn, hex32,
     option_b_sandbox::{
-        OptionBExpectedDef, OptionBExpectedDefValue, OptionBExprAst as Ast,
-        OptionBStatementAuthority, OptionBTargetBinding,
+        OptionBExpectedDef as Def, OptionBExpectedDefValue as Val, OptionBExprAst as Ast,
+        OptionBStatementAuthority as Auth, OptionBTargetBinding as Bind,
     },
-    receipt::VerificationDepth,
+    receipt::VerificationDepth as VD,
     RRes,
 };
 use noble_pcc_elf_core::optb_stmt_core::{
     validate_consumer_statement_binding, validate_option_b_theorem_shape, CoreOptionBTheoremShape,
-    CoreProgBindingMode, CoreStatementBindingInput, OptBStmtCoreError,
+    CoreProgBindingMode, CoreStatementBindingInput, OptBStmtCoreError as CoreErr,
 };
 use noble_ssa_ast::{
     LoadWidth, MemRegionClass, ScalarBinOp, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
     StoreWorldStmt, WritableTableExtent,
 };
 use noble_verify_core::linked_admission::{
-    BuiltinCalleeKind, ResolvedLinkedCallee, ValidatedLinkedGraph,
+    BuiltinCalleeKind, ResolvedLinkedCallee, ValidatedLinkedGraph as Lg,
 };
+
 pub_codes!(
     E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED,
     E_OPTB_UNSUPPORTED_CALLEE_KIND,
     E_OPTB_STORE_WORLD_CALLEE_METADATA_REQUIRED
 );
+
 const SW: &str = "X86_64StoreWorldSem";
 const CL: &str = "X86_64CallLinkSem";
 const INIT_S: &str = "X86_64MemSem.MemAbiInitState";
+const CALL_S: &str = "X86_64CallLinkSem.CallLinkState";
 const MEM: &str = "NobleMemSem.Mem";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtifactByteListLayout {
     FlatListUInt8,
     ChunkedListOfLists,
 }
+
 impl ArtifactByteListLayout {
     pub const fn is_chunked(self) -> bool {
         matches!(self, Self::ChunkedListOfLists)
     }
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OptionBProgBindingMode {
     DirectExactDef,
     CompanionProgEq { theorem_name: String },
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BehavioralSpecPin {
     pub expected_ast_blake3: [u8; 32],
 }
+
 impl BehavioralSpecPin {
     pub fn definition_name(&self) -> String {
         format!("NobleSpec.h{}", hex32(&self.expected_ast_blake3))
     }
 }
+
 #[derive(Clone, Debug)]
 pub struct ConsumerStoreWorldSpec<'a> {
     pub parsed_ssa: &'a StoreWorldSsaProgram,
@@ -71,87 +80,143 @@ pub struct ConsumerStoreWorldSpec<'a> {
     pub nonvacuous_theorem_name: &'a str,
     pub behavioral_spec: Option<&'a BehavioralSpecPin>,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsumerBuiltObligation {
-    binding: OptionBTargetBinding,
+    binding: Bind,
     expected_theorem_ast: Ast,
-    depth: VerificationDepth,
+    depth: VD,
     pub(super) max_stack_bytes: u64,
 }
+
 impl ConsumerBuiltObligation {
-    getters!(ref binding: OptionBTargetBinding; ref expected_theorem_ast: Ast;);
-    pub const fn authority(&self) -> OptionBStatementAuthority {
-        OptionBStatementAuthority::ConsumerGenerated
+    getters!(ref binding: Bind; ref expected_theorem_ast: Ast;);
+
+    pub const fn authority(&self) -> Auth {
+        Auth::ConsumerGenerated
     }
-    pub(super) const fn depth(&self) -> VerificationDepth {
+
+    pub(super) const fn depth(&self) -> VD {
         self.depth
     }
 }
+
+type Layout = ArtifactByteListLayout;
+type Spec<'a> = ConsumerStoreWorldSpec<'a>;
+type Obl = ConsumerBuiltObligation;
+type Prog = StoreWorldSsaProgram;
+
 macro_rules! app {
     ($h:expr $(, $a:expr)* $(,)?) => {
         Ast::app_chain($h, vec![$($a),*])
     };
 }
-fn c(n: &str) -> Ast {
-    Ast::Const(n.into())
+
+macro_rules! wtag {
+    ($e:ident, $v:expr) => {
+        match $v {
+            $e::U8 => "u8",
+            $e::U16 => "u16",
+            $e::U32 => "u32",
+            $e::U64 => "u64",
+        }
+    };
 }
+
+macro_rules! sw_stmt {
+    ($k:expr $(, $a:expr)* $(,)?) => {
+        app!(sw(concat!("StoreWorldStmt.", $k)) $(, $a)*)
+    };
+}
+
+fn c(s: &str) -> Ast {
+    Ast::Const(s.into())
+}
+
 fn q(ns: &str, s: &str) -> Ast {
     c(&format!("{ns}.{s}"))
 }
+
 fn sw(s: &str) -> Ast {
     q(SW, s)
 }
+
 fn cl(s: &str) -> Ast {
     q(CL, s)
 }
+
 fn bv(i: u64) -> Ast {
     Ast::BVar(i)
 }
-fn bv64_ty() -> Ast {
-    app!(c("BitVec"), nat_lit("64"))
+
+fn nat() -> Ast {
+    c("Nat")
 }
+
+fn n(v: u64) -> Ast {
+    let d = Ast::NatVal(v.to_string());
+    app!(
+        c("OfNat.ofNat"),
+        nat(),
+        d.clone(),
+        app!(c("instOfNatNat"), d)
+    )
+}
+
+fn nu(v: usize) -> Ast {
+    n(v as u64)
+}
+
+fn b64() -> Ast {
+    app!(c("BitVec"), n(64))
+}
+
+fn bv_of(v: u64) -> Ast {
+    app!(c("BitVec.ofNat"), n(64), n(v))
+}
+
+fn prod(a: Ast, b: Ast) -> Ast {
+    app!(c("Prod"), a, b)
+}
+
+fn and(a: Ast, b: Ast) -> Ast {
+    app!(c("And"), a, b)
+}
+
 fn bool_c(b: bool) -> Ast {
     c(if b { "Bool.true" } else { "Bool.false" })
 }
+
 fn pf(pfx: &str, f: &str, d: u64) -> Ast {
     app!(q(pfx, f), bv(d))
 }
-fn exp_def(name: impl Into<String>, expected: OptionBExpectedDefValue) -> OptionBExpectedDef {
-    OptionBExpectedDef {
+
+fn ed(name: impl Into<String>, expected: Val) -> Def {
+    Def {
         name: name.into(),
         expected,
     }
 }
-fn byte_def(
-    name: impl Into<String>,
-    is_chunked_list: bool,
-    expected_blake3: [u8; 32],
-    expected_len: usize,
-) -> OptionBExpectedDef {
-    exp_def(
+
+fn ex_def(name: impl Into<String>, ast: Ast) -> Def {
+    ed(name, Val::ExactDefValueAst(ast))
+}
+
+fn cmp_def(name: impl Into<String>, ast: Ast) -> Def {
+    ed(name, Val::CompanionTheoremAst(ast))
+}
+
+fn bd(name: impl Into<String>, ch: bool, b3: [u8; 32], len: usize) -> Def {
+    ed(
         name,
-        OptionBExpectedDefValue::ByteListMatchingBlake3 {
-            is_chunked_list,
-            expected_blake3,
-            expected_len,
+        Val::ByteListMatchingBlake3 {
+            is_chunked_list: ch,
+            expected_blake3: b3,
+            expected_len: len,
         },
     )
 }
-fn nat_lit(d: &str) -> Ast {
-    let v = Ast::NatVal(d.into());
-    app!(
-        c("OfNat.ofNat"),
-        c("Nat"),
-        v.clone(),
-        app!(c("instOfNatNat"), v)
-    )
-}
-fn nu(v: usize) -> Ast {
-    nat_lit(&v.to_string())
-}
-fn n64(v: u64) -> Ast {
-    nat_lit(&v.to_string())
-}
+
 fn list_ast(ty: &Ast, xs: impl IntoIterator<Item = Ast>) -> Ast {
     let mut v: Vec<_> = xs.into_iter().collect();
     v.reverse();
@@ -160,50 +225,63 @@ fn list_ast(ty: &Ast, xs: impl IntoIterator<Item = Ast>) -> Ast {
             app!(c("List.cons"), ty.clone(), e, acc)
         })
 }
+
 fn forall_e(ty: Ast, body: Ast) -> Ast {
     Ast::ForallE {
         ty: Box::new(ty),
         body: Box::new(body),
     }
 }
+
 fn exists_e(ty: Ast, body: Ast) -> Ast {
     app!(
         c("Exists"),
         ty.clone(),
         Ast::Lam {
             ty: Box::new(ty),
-            body: Box::new(body),
+            body: Box::new(body)
         }
     )
 }
+
 fn eq_ast(ty: Ast, l: Ast, r: Ast) -> Ast {
     app!(c("Eq"), ty, l, r)
 }
-fn le_nat(l: Ast, r: Ast) -> Ast {
-    app!(c("LE.le"), c("Nat"), c("instLENat"), l, r)
+
+fn is_true(x: Ast) -> Ast {
+    eq_ast(c("Bool"), x, c("Bool.true"))
 }
+
+fn le_nat(l: Ast, r: Ast) -> Ast {
+    app!(c("LE.le"), nat(), c("instLENat"), l, r)
+}
+
 fn and_chain(xs: Vec<Ast>) -> Ast {
     let mut it = xs.into_iter().rev();
-    it.next().map_or_else(
-        || c("True"),
-        |f| it.fold(f, |acc, i| app!(c("And"), i, acc)),
-    )
+    it.next()
+        .map_or_else(|| c("True"), |f| it.fold(f, |acc, i| and(i, acc)))
 }
+
+fn mem_ranges() -> Ast {
+    app!(c("List"), c("NobleMemSem.MemRange"))
+}
+
 fn rsp_mod16_eq_8(rsp: Ast) -> Ast {
     eq_ast(
-        c("Nat"),
+        nat(),
         app!(
             c("HMod.hMod"),
-            c("Nat"),
-            c("Nat"),
-            c("Nat"),
-            app!(c("instHMod"), c("Nat"), c("Nat.instMod")),
-            app!(c("BitVec.toNat"), nat_lit("64"), rsp),
-            nat_lit("16")
+            nat(),
+            nat(),
+            nat(),
+            app!(c("instHMod"), nat(), c("Nat.instMod")),
+            app!(c("BitVec.toNat"), n(64), rsp),
+            n(16)
         ),
-        nat_lit("8"),
+        n(8),
     )
 }
+
 fn binop_tag(op: ScalarBinOp) -> &'static str {
     use ScalarBinOp as O;
     match op {
@@ -223,169 +301,113 @@ fn binop_tag(op: ScalarBinOp) -> &'static str {
         O::Sle => "sle",
     }
 }
-fn width_tag(u8_tag: bool, u16_tag: bool, u32_tag: bool) -> &'static str {
-    if u8_tag {
-        "u8"
-    } else if u16_tag {
-        "u16"
-    } else if u32_tag {
-        "u32"
-    } else {
-        "u64"
-    }
-}
+
 pub fn store_world_stmt_to_optb_ast(stmt: &StoreWorldStmt) -> RRes<Ast> {
-    let mk = |ctor: &str, a: Vec<Ast>| Ast::app_chain(sw(&format!("StoreWorldStmt.{ctor}")), a);
-    let rc_a = |r| {
-        sw(match r {
-            MemRegionClass::Ram => "MemRegionClass.ram",
-            MemRegionClass::MmioVolatile => "MemRegionClass.mmioVolatile",
-        })
-    };
-    let ld = |k, rc, w, d, b, i| {
-        let wt = width_tag(
-            matches!(w, LoadWidth::U8),
-            matches!(w, LoadWidth::U16),
-            matches!(w, LoadWidth::U32),
-        );
-        mk(
-            k,
-            vec![
-                rc_a(rc),
-                cl(&format!("LoadWidth.{wt}")),
-                nu(d),
-                nu(b),
-                nu(i),
-            ],
+    let rec = store_world_stmt_to_optb_ast;
+    let mem = |k, rc, w, a, b, d| {
+        app!(
+            sw(&format!("StoreWorldStmt.{k}")),
+            sw(match rc {
+                MemRegionClass::Ram => "MemRegionClass.ram",
+                MemRegionClass::MmioVolatile => "MemRegionClass.mmioVolatile",
+            }),
+            w,
+            nu(a),
+            nu(b),
+            nu(d)
         )
     };
-    let st = |k, rc, w, b, i, v| {
-        let wt = width_tag(
-            matches!(w, StoreWidth::U8),
-            matches!(w, StoreWidth::U16),
-            matches!(w, StoreWidth::U32),
-        );
-        mk(
-            k,
-            vec![
-                rc_a(rc),
-                sw(&format!("StoreWidth.{wt}")),
-                nu(b),
-                nu(i),
-                nu(v),
-            ],
-        )
-    };
+    let lw = |w| cl(&format!("LoadWidth.{}", wtag!(LoadWidth, w)));
+    let sw_w = |w| sw(&format!("StoreWidth.{}", wtag!(StoreWidth, w)));
     let call = |k, dst, idx, h: &str, args: &[usize]| {
-        mk(
-            k,
-            vec![
-                nu(dst),
-                nu(idx),
-                Ast::StrVal(h.into()),
-                list_ast(&c("Nat"), args.iter().copied().map(nu)),
-            ],
+        app!(
+            sw(&format!("StoreWorldStmt.{k}")),
+            nu(dst),
+            nu(idx),
+            Ast::StrVal(h.into()),
+            list_ast(&nat(), args.iter().copied().map(nu))
         )
     };
     use StoreWorldStmt as S;
     Ok(match stmt {
         S::Nop => sw("StoreWorldStmt.nop"),
-        S::Copy { dst, src } => mk("copy", vec![nu(*dst), nu(*src)]),
-        S::SetConst { dst, imm } => mk(
-            "setConst",
-            vec![nu(*dst), app!(c("BitVec.ofNat"), nat_lit("64"), n64(*imm))],
-        ),
-        S::BinOp { op, dst, lhs, rhs } => mk(
-            "binOp",
-            vec![
+        S::Copy { dst: d, src: s } => sw_stmt!("copy", nu(*d), nu(*s)),
+        S::SetConst { dst: d, imm: i } => sw_stmt!("setConst", nu(*d), bv_of(*i)),
+        S::BinOp {
+            op,
+            dst: d,
+            lhs: l,
+            rhs: r,
+        } => {
+            sw_stmt!(
+                "binOp",
                 cl(&format!("ScalarBinOp.{}", binop_tag(*op))),
-                nu(*dst),
-                nu(*lhs),
-                nu(*rhs),
-            ],
-        ),
+                nu(*d),
+                nu(*l),
+                nu(*r)
+            )
+        }
         S::Load {
             rc,
-            width,
-            dst,
-            base,
-            idx,
-        } => ld("load", *rc, *width, *dst, *base, *idx),
+            width: w,
+            dst: d,
+            base: b,
+            idx: i,
+        } => mem("load", *rc, lw(*w), *d, *b, *i),
         S::LoadBE {
             rc,
-            width,
-            dst,
-            base,
-            idx,
-        } => ld("loadBE", *rc, *width, *dst, *base, *idx),
+            width: w,
+            dst: d,
+            base: b,
+            idx: i,
+        } => mem("loadBE", *rc, lw(*w), *d, *b, *i),
         S::Store {
             rc,
-            width,
-            base,
-            idx,
-            val,
-        } => st("store", *rc, *width, *base, *idx, *val),
+            width: w,
+            base: b,
+            idx: i,
+            val: v,
+        } => mem("store", *rc, sw_w(*w), *b, *i, *v),
         S::StoreBE {
             rc,
-            width,
-            base,
-            idx,
-            val,
-        } => st("storeBE", *rc, *width, *base, *idx, *val),
+            width: w,
+            base: b,
+            idx: i,
+            val: v,
+        } => mem("storeBE", *rc, sw_w(*w), *b, *i, *v),
         S::Call {
-            dst,
-            callee_idx,
-            callee_hash,
-            args,
-        } => call("call", *dst, *callee_idx, callee_hash.as_str(), args),
+            dst: d,
+            callee_idx: i,
+            callee_hash: h,
+            args: a,
+        } => call("call", *d, *i, h.as_str(), a),
         S::CallSW {
-            dst,
-            callee_idx,
-            callee_hash,
-            args,
-        } => call("callSW", *dst, *callee_idx, callee_hash.as_str(), args),
+            dst: d,
+            callee_idx: i,
+            callee_hash: h,
+            args: a,
+        } => call("callSW", *d, *i, h.as_str(), a),
         S::IfNz {
-            cond,
-            then_body,
-            else_body,
-        } => mk(
-            "ifNz",
-            vec![
-                nu(*cond),
-                store_world_stmt_to_optb_ast(then_body)?,
-                store_world_stmt_to_optb_ast(else_body)?,
-            ],
-        ),
+            cond: c0,
+            then_body: t,
+            else_body: e0,
+        } => sw_stmt!("ifNz", nu(*c0), rec(t)?, rec(e0)?),
         S::ForLoop {
-            count_slot,
-            iter_slot,
-            body,
-        } => mk(
-            "forLoop",
-            vec![
-                nu(*count_slot),
-                nu(*iter_slot),
-                store_world_stmt_to_optb_ast(body)?,
-            ],
-        ),
-        S::Pair(s1, s2) => mk(
-            "pair",
-            vec![
-                store_world_stmt_to_optb_ast(s1)?,
-                store_world_stmt_to_optb_ast(s2)?,
-            ],
-        ),
+            count_slot: cs,
+            iter_slot: is,
+            body: b,
+        } => sw_stmt!("forLoop", nu(*cs), nu(*is), rec(b)?),
+        S::Pair(s1, s2) => sw_stmt!("pair", rec(s1)?, rec(s2)?),
         S::BreakIf { cond_slot } => {
             return Err(dn(
                 "E_OPTB_UNSUPPORTED_BREAK_IF_IN_BASE_SW",
-                format!(
-                    "BreakIf (cond_slot={cond_slot}) requires NobleBoundedBreakSem.SWBreakStmt"
-                ),
-            ))
+                format!("BreakIf ({cond_slot})"),
+            ));
         }
     })
 }
-pub fn store_world_prog_to_optb_ast(prog: &StoreWorldSsaProgram) -> RRes<Ast> {
+
+pub fn store_world_prog_to_optb_ast(prog: &Prog) -> RRes<Ast> {
     Ok(app!(
         sw("StoreWorldProg.mk"),
         nu(prog.num_slots()),
@@ -395,95 +417,74 @@ pub fn store_world_prog_to_optb_ast(prog: &StoreWorldSsaProgram) -> RRes<Ast> {
         bool_c(prog.entry_pre().has_world_token)
     ))
 }
+
 pub fn store_world_entry_pre_to_optb_ast(pre: &StoreWorldEntryPre) -> RRes<Ast> {
     let StoreWorldEntryPre {
-        readable_const,
-        writable_const,
-        readable_slices,
-        writable_tables,
-        arg_bounds,
-        has_world_token,
+        readable_const: rc,
+        writable_const: wc,
+        readable_slices: rs,
+        writable_tables: wt,
+        arg_bounds: ab,
+        has_world_token: hw,
     } = pre;
-    let nat = c("Nat");
-    let pair_ty = app!(c("Prod"), nat.clone(), nat.clone());
-    let triple_ty = app!(c("Prod"), nat.clone(), pair_ty.clone());
-    let opt_none = app!(c("Option.none"), nat.clone());
-    let mk_pair = |a, b| app!(c("Prod.mk"), nat.clone(), nat.clone(), a, b);
-    let mk_triple = |a, b, d| app!(c("Prod.mk"), nat.clone(), pair_ty.clone(), a, mk_pair(b, d));
-    let wt_elems = writable_tables
+    let pty = prod(nat(), nat());
+    let tty = prod(nat(), pty.clone());
+    let none = app!(c("Option.none"), nat());
+    let p2 = |a, b| app!(c("Prod.mk"), nat(), nat(), a, b);
+    let p3 = |a, b, d| app!(c("Prod.mk"), nat(), pty.clone(), a, p2(b, d));
+    let plist = |xs: &[(usize, u64)]| list_ast(&pty, xs.iter().map(|&(a, b)| p2(nu(a), n(b))));
+    let wts = wt
         .iter()
         .map(|t| {
             let WritableTableExtent {
-                ptr_arg,
-                cap_arg,
+                ptr_arg: p,
+                cap_arg: ca,
                 elem_stride: _,
-                max_cap,
+                max_cap: mc,
             } = *t;
-            let sh = t.stride_shift().map_err(|e| {
-                dn(
-                    "E_OPTB_INVALID_ENTRY_PRE",
-                    format!("bad writable table stride: {e}"),
-                )
-            })?;
+            let sh = t
+                .stride_shift()
+                .map_err(|e| dn("E_OPTB_INVALID_ENTRY_PRE", e.to_string()))?;
             Ok(app!(
                 cl("TableExtentSpec.mk"),
-                nu(ptr_arg),
-                nu(cap_arg),
+                nu(p),
+                nu(ca),
                 nu(sh),
-                n64(max_cap),
-                opt_none.clone(),
-                opt_none.clone()
+                n(mc),
+                none.clone(),
+                none.clone()
             ))
         })
         .collect::<RRes<Vec<_>>>()?;
     Ok(app!(
         sw("StoreWorldEntryPre.mk"),
-        list_ast(
-            &pair_ty,
-            readable_const.iter().map(|&(a, b)| mk_pair(nu(a), n64(b)))
-        ),
-        list_ast(
-            &pair_ty,
-            writable_const.iter().map(|&(a, b)| mk_pair(nu(a), n64(b)))
-        ),
-        list_ast(
-            &triple_ty,
-            readable_slices
-                .iter()
-                .map(|&(a, b, d)| mk_triple(nu(a), nu(b), n64(d)))
-        ),
-        list_ast(&cl("TableExtentSpec"), wt_elems),
-        list_ast(
-            &triple_ty,
-            arg_bounds
-                .iter()
-                .map(|&(a, lo, hi)| mk_triple(nu(a), n64(lo), n64(hi)))
-        ),
-        bool_c(*has_world_token)
+        plist(rc),
+        plist(wc),
+        list_ast(&tty, rs.iter().map(|&(a, b, d)| p3(nu(a), nu(b), n(d)))),
+        list_ast(&cl("TableExtentSpec"), wts),
+        list_ast(&tty, ab.iter().map(|&(a, lo, hi)| p3(nu(a), n(lo), n(hi)))),
+        bool_c(*hw)
     ))
 }
-pub fn build_store_world_pcc_sound_stmt_ast(
-    p: &str,
-    e: &str,
-    a: &str,
-    l: ArtifactByteListLayout,
-    s: u64,
-) -> Ast {
-    build_sw_stmt_ast_inner(p, e, a, a, l, s, None)
+
+pub fn build_store_world_pcc_sound_stmt_ast(p: &str, e: &str, a: &str, l: Layout, s: u64) -> Ast {
+    sw_stmt_inner(p, e, a, a, l, s, None)
 }
+
 pub fn build_store_world_linked_pcc_sound_stmt_ast(
     p: &str,
     e: &str,
     ca: &str,
     a: &str,
-    l: ArtifactByteListLayout,
+    l: Layout,
     s: u64,
-    g: &ValidatedLinkedGraph,
+    g: &Lg,
 ) -> Ast {
-    build_sw_stmt_ast_inner(p, e, ca, a, l, s, Some(g))
+    sw_stmt_inner(p, e, ca, a, l, s, Some(g))
 }
-fn linked_table_asts(g: Option<&ValidatedLinkedGraph>) -> (Ast, Ast, bool) {
-    let d = g.map_or(&[][..], ValidatedLinkedGraph::direct_callees);
+
+fn linked_tables(g: Option<&Lg>) -> (Ast, Ast, bool) {
+    let d = g.map_or(&[][..], Lg::direct_callees);
     (
         list_ast(
             &cl("LinkedCallee"),
@@ -501,6 +502,7 @@ fn linked_table_asts(g: Option<&ValidatedLinkedGraph>) -> (Ast, Ast, bool) {
         !d.is_empty(),
     )
 }
+
 fn chunks_ast(def: &str, chunked: bool) -> Ast {
     if chunked {
         c(def)
@@ -508,42 +510,40 @@ fn chunks_ast(def: &str, chunked: bool) -> Ast {
         list_ast(&app!(c("List"), c("UInt8")), [c(def)])
     }
 }
-fn build_sw_stmt_ast_inner(
-    prog_def: &str,
-    entry_pre_def: &str,
-    caller_def: &str,
-    artifact_def: &str,
-    layout: ArtifactByteListLayout,
-    max_stack_bytes: u64,
-    linked_graph: Option<&ValidatedLinkedGraph>,
+
+fn sw_stmt_inner(
+    prog: &str,
+    pre: &str,
+    caller: &str,
+    art: &str,
+    layout: Layout,
+    max_s: u64,
+    graph: Option<&Lg>,
 ) -> Ast {
-    let (callees, links, is_linked) = linked_table_asts(linked_graph);
-    let (b64, nat, mem) = (bv64_ty(), c("Nat"), c(MEM));
-    let init_f = |f, k| pf(INIT_S, f, k);
-    let post_f = |f, k| pf("X86_64CallLinkSem.CallLinkState", f, k);
+    let (callees, links, linked) = linked_tables(graph);
     let (d, init_d, ch) = (
-        u64::from(is_linked),
-        11u64 + u64::from(is_linked),
+        u64::from(linked),
+        11 + u64::from(linked),
         layout.is_chunked(),
     );
-    let art_expr = if ch {
-        app!(c("List.flatten"), c("UInt8"), c(artifact_def))
+    let ifld = |f, k| pf(INIT_S, f, k);
+    let pfld = |f, k| pf(CALL_S, f, k);
+    let eq64 = |l, r| eq_ast(b64(), l, r);
+    let bound = |nm, i| le_nat(bv(i), app!(sw(nm), c(prog), links.clone(), bv(init_d)));
+    let art_e = if ch {
+        app!(c("List.flatten"), c("UInt8"), c(art))
     } else {
-        c(artifact_def)
+        c(art)
     };
-    let validator_conj = eq_ast(
-        c("Bool"),
-        app!(
-            sw("validateStoreWorldLinked"),
-            c(prog_def),
-            callees.clone(),
-            chunks_ast(caller_def, ch),
-            chunks_ast(artifact_def, ch)
-        ),
-        c("Bool.true"),
-    );
-    let mut exec_args = vec![art_expr, callees, bv(2 + d), bv(1 + d)];
-    if is_linked {
+    let val_conj = is_true(app!(
+        sw("validateStoreWorldLinked"),
+        c(prog),
+        callees.clone(),
+        chunks_ast(caller, ch),
+        chunks_ast(art, ch)
+    ));
+    let mut exec_args = vec![art_e, callees, bv(2 + d), bv(1 + d)];
+    if linked {
         exec_args.push(bv(1));
     }
     exec_args.extend([
@@ -558,329 +558,255 @@ fn build_sw_stmt_ast_inner(
     ]);
     let mut body = vec![
         Ast::app_chain(
-            sw(if is_linked {
+            sw(if linked {
                 "ExecStoreWorldLinkedWithRes"
             } else {
                 "ExecStoreWorldLinked"
             }),
             exec_args,
         ),
-        le_nat(
-            bv(1 + d),
-            app!(sw("swStepBound"), c(prog_def), links.clone(), bv(init_d)),
-        ),
+        bound("swStepBound", 1 + d),
     ];
-    if is_linked {
-        body.push(le_nat(
-            bv(1),
-            app!(
-                sw("swInclusiveStepBound"),
-                c(prog_def),
-                links.clone(),
-                bv(init_d)
-            ),
-        ));
+    if linked {
+        body.push(bound("swInclusiveStepBound", 1));
     }
-    body.extend(
-        [
-            eq_ast(c("Bool"), post_f("halted", 0), c("Bool.true")),
+    body.extend([
+        is_true(pfld("halted", 0)),
+        eq64(
+            pfld("rax", 0),
+            app!(c("Prod.fst"), b64(), c(MEM), bv(3 + d)),
+        ),
+        forall_e(
+            b64(),
             eq_ast(
-                b64.clone(),
-                post_f("rax", 0),
-                app!(c("Prod.fst"), b64.clone(), mem.clone(), bv(3 + d)),
+                c("UInt8"),
+                app!(pfld("mem", 1), bv(0)),
+                app!(app!(c("Prod.snd"), b64(), c(MEM), bv(4 + d)), bv(0)),
             ),
-            forall_e(
-                b64.clone(),
-                eq_ast(
-                    c("UInt8"),
-                    app!(post_f("mem", 1), bv(0)),
-                    app!(
-                        app!(c("Prod.snd"), b64.clone(), mem.clone(), bv(4 + d)),
-                        bv(0)
-                    ),
-                ),
-            ),
+        ),
+        app!(
+            c("NobleMemSem.memFramePreserved"),
+            ifld("mem0", init_d),
+            pfld("mem", 0),
+            bv(10 + d)
+        ),
+    ]);
+    for (pr, ir) in [
+        ("rbx", "rbx0"),
+        ("rbp", "rbp0"),
+        ("r12", "r12_0"),
+        ("r13", "r13_0"),
+        ("r14", "r14_0"),
+        ("r15", "r15_0"),
+    ] {
+        body.push(eq64(pfld(pr, 0), ifld(ir, init_d)));
+    }
+    body.extend([
+        eq64(
+            pfld("rsp", 0),
             app!(
-                c("NobleMemSem.memFramePreserved"),
-                init_f("mem0", init_d),
-                post_f("mem", 0),
-                bv(10 + d)
+                c("HAdd.hAdd"),
+                b64(),
+                b64(),
+                b64(),
+                app!(c("instHAdd"), b64(), app!(c("BitVec.instAdd"), n(64))),
+                ifld("rsp0", init_d),
+                bv_of(8)
             ),
-        ]
-        .into_iter()
-        .chain(
-            [
-                ("rbx", "rbx0"),
-                ("rbp", "rbp0"),
-                ("r12", "r12_0"),
-                ("r13", "r13_0"),
-                ("r14", "r14_0"),
-                ("r15", "r15_0"),
-            ]
-            .map(|(pr, ir)| eq_ast(b64.clone(), post_f(pr, 0), init_f(ir, init_d))),
-        )
-        .chain([
-            eq_ast(
-                b64.clone(),
-                post_f("rsp", 0),
-                app!(
-                    c("HAdd.hAdd"),
-                    b64.clone(),
-                    b64.clone(),
-                    b64.clone(),
-                    app!(
-                        c("instHAdd"),
-                        b64.clone(),
-                        app!(c("BitVec.instAdd"), nat_lit("64"))
-                    ),
-                    init_f("rsp0", init_d),
-                    app!(c("BitVec.ofNat"), nat_lit("64"), nat_lit("8"))
-                ),
-            ),
-            eq_ast(b64.clone(), post_f("retPc", 0), init_f("retAddr", init_d)),
-            le_nat(post_f("maxStackUsed", 0), n64(max_stack_bytes)),
-        ]),
-    );
-    let exists_post = exists_e(cl("CallLinkState"), and_chain(body));
+        ),
+        eq64(pfld("retPc", 0), ifld("retAddr", init_d)),
+        le_nat(pfld("maxStackUsed", 0), n(max_s)),
+    ]);
+    let mut ev = vec![c(prog), links];
+    ev.extend(["rdi", "rsi", "rdx", "rcx", "mem0"].map(|f| ifld(f, 7)));
+    let post = exists_e(cl("CallLinkState"), and_chain(body));
     let let_spec = Ast::LetE {
-        ty: Box::new(app!(c("Prod"), b64, mem.clone())),
-        val: Box::new(app!(
-            sw("evalStoreWorldProg"),
-            c(prog_def),
-            links,
-            init_f("rdi", 7),
-            init_f("rsi", 7),
-            init_f("rdx", 7),
-            init_f("rcx", 7),
-            init_f("mem0", 7)
-        )),
+        ty: Box::new(prod(b64(), c(MEM))),
+        val: Box::new(Ast::app_chain(sw("evalStoreWorldProg"), ev)),
         body: Box::new(forall_e(
-            forall_e(nat.clone(), cl("CallerSavedHavoc")),
-            exists_e(
-                nat.clone(),
-                if is_linked {
-                    exists_e(nat.clone(), exists_post)
-                } else {
-                    exists_post
-                },
-            ),
+            forall_e(nat(), cl("CallerSavedHavoc")),
+            exists_e(nat(), if linked { exists_e(nat(), post) } else { post }),
         )),
     };
-    app!(
-        c("And"),
-        validator_conj,
+    and(
+        val_conj,
         [
             c(INIT_S),
-            app!(c("List"), c("NobleMemSem.MemRange")),
-            nat,
-            mem,
-            rsp_mod16_eq_8(init_f("rsp0", 3)),
-            le_nat(n64(max_stack_bytes), bv(2)),
+            mem_ranges(),
+            nat(),
+            c(MEM),
+            rsp_mod16_eq_8(ifld("rsp0", 3)),
+            le_nat(n(max_s), bv(2)),
             app!(
                 cl("StackMemDisjoint"),
-                init_f("rsp0", 5),
+                ifld("rsp0", 5),
                 bv(3),
-                init_f("readable", 5),
+                ifld("readable", 5),
                 bv(4)
             ),
-            app!(sw("SWEntryPreSat"), c(entry_pre_def), bv(6), bv(5)),
+            app!(sw("SWEntryPreSat"), c(pre), bv(6), bv(5)),
         ]
         .into_iter()
         .rev()
-        .fold(let_spec, |acc, ty| forall_e(ty, acc))
+        .fold(let_spec, |acc, ty| forall_e(ty, acc)),
     )
 }
-pub fn build_regalloc_linked_stmt_ast(
-    _p: &str,
-    _pl: &str,
-    _a: &str,
-    _l: ArtifactByteListLayout,
-) -> RRes<Ast> {
-    Err(map_stmt_core_err(
+
+pub fn build_regalloc_linked_stmt_ast(_p: &str, _pl: &str, _a: &str, _l: Layout) -> RRes<Ast> {
+    Err(map_stmt_err(
         validate_option_b_theorem_shape(CoreOptionBTheoremShape::RegAllocLinked)
             .err()
-            .unwrap_or(OptBStmtCoreError::RegAllocLinkedQuarantined),
+            .unwrap_or(CoreErr::RegAllocLinkedQuarantined),
     ))
 }
-fn map_stmt_core_err(err: OptBStmtCoreError) -> ReleaseDenial {
-    use OptBStmtCoreError::*;
-    let code = match err {
-        LinkedCompanionForbidden => "E_OPTB_LINKED_COMPANION_FORBIDDEN",
-        LinkedContractMismatch => "E_LINKED_CONTRACT_MISMATCH",
-        LinkedCalleeSubstitution => "E_LINKED_CALLEE_SUBSTITUTION",
-        LinkedStackBudgetExceeded => "E_LINKED_STACK_BUDGET_EXCEEDED",
-        RegAllocLinkedQuarantined => E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED,
-        InvalidIdentifier
-        | MissingArtifactByteDef
-        | ForbiddenAxiom
-        | MissingAxiomPin
-        | MissingRequiredBaseDecl
-        | PinnedDigestMismatch
-        | UnpinnedProtectedNamespaceDecl
-        | DagEdgeSliceMismatch
-        | DagRankBufTooShort
-        | DagNodeOutOfBounds
-        | DagCycleDetected
-        | DagDepthExceeded
-        | AxiomSliceMismatch
-        | ResidualAssumptionsEmpty
-        | ResidualAssumptionUnknown => "E_OPTB_INVALID_IDENTIFIER",
-    };
-    dn(code, format!("Option B statement binding denied: {err:?}"))
+
+fn map_stmt_err(err: CoreErr) -> Den {
+    use CoreErr as E;
+    dn(
+        match err {
+            E::LinkedCompanionForbidden => "E_OPTB_LINKED_COMPANION_FORBIDDEN",
+            E::LinkedContractMismatch => "E_LINKED_CONTRACT_MISMATCH",
+            E::LinkedCalleeSubstitution => "E_LINKED_CALLEE_SUBSTITUTION",
+            E::LinkedStackBudgetExceeded => "E_LINKED_STACK_BUDGET_EXCEEDED",
+            E::RegAllocLinkedQuarantined => E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED,
+            E::InvalidIdentifier
+            | E::MissingArtifactByteDef
+            | E::ForbiddenAxiom
+            | E::MissingAxiomPin
+            | E::MissingRequiredBaseDecl
+            | E::PinnedDigestMismatch
+            | E::UnpinnedProtectedNamespaceDecl
+            | E::DagEdgeSliceMismatch
+            | E::DagRankBufTooShort
+            | E::DagNodeOutOfBounds
+            | E::DagCycleDetected
+            | E::DagDepthExceeded
+            | E::AxiomSliceMismatch
+            | E::ResidualAssumptionsEmpty
+            | E::ResidualAssumptionUnknown => "E_OPTB_INVALID_IDENTIFIER",
+        },
+        format!("{err:?}"),
+    )
 }
-fn universal_result_eq(prog: &str, rhs: Ast, links: Ast) -> Ast {
+
+fn univ_res_eq(prog: &str, rhs: Ast, links: Ast) -> Ast {
     let apply = |f| Ast::app_chain(f, (0..5).rev().map(bv).collect());
     (0..4).fold(
         forall_e(
             c(MEM),
             eq_ast(
-                app!(c("Prod"), bv64_ty(), c(MEM)),
+                prod(b64(), c(MEM)),
                 apply(app!(sw("evalStoreWorldProg"), c(prog), links)),
                 apply(rhs),
             ),
         ),
-        |b, _| forall_e(bv64_ty(), b),
+        |b, _| forall_e(b64(), b),
     )
 }
-pub fn build_store_world_prog_eq_companion_ast(
-    prog_def: &str,
-    parsed: &StoreWorldSsaProgram,
-) -> RRes<Ast> {
+
+pub fn build_store_world_prog_eq_companion_ast(prog: &str, parsed: &Prog) -> RRes<Ast> {
     let (p, nil) = (
         store_world_prog_to_optb_ast(parsed)?,
         app!(c("List.nil"), cl("LinkEntry")),
     );
-    Ok(app!(
-        c("And"),
-        universal_result_eq(
-            prog_def,
+    Ok(and(
+        univ_res_eq(
+            prog,
             app!(sw("evalStoreWorldProg"), p.clone(), nil.clone()),
-            nil.clone()
+            nil.clone(),
         ),
         forall_e(
             c(INIT_S),
             eq_ast(
-                c("Nat"),
-                app!(sw("swStepBound"), c(prog_def), nil.clone(), bv(0)),
-                app!(sw("swStepBound"), p, nil, bv(0))
-            )
-        )
+                nat(),
+                app!(sw("swStepBound"), c(prog), nil.clone(), bv(0)),
+                app!(sw("swStepBound"), p, nil, bv(0)),
+            ),
+        ),
     ))
 }
-pub fn build_store_world_nonvacuous_companion_ast(
-    entry_pre_def: &str,
-    max_stack_bytes: u64,
-) -> Ast {
-    let init_f = |f, k| pf(INIT_S, f, k);
+
+pub fn build_store_world_nonvacuous_companion_ast(pre: &str, max_s: u64) -> Ast {
+    let ifld = |f, k| pf(INIT_S, f, k);
     exists_e(
         c(INIT_S),
         exists_e(
-            app!(c("List"), c("NobleMemSem.MemRange")),
+            mem_ranges(),
             and_chain(vec![
-                rsp_mod16_eq_8(init_f("rsp0", 1)),
+                rsp_mod16_eq_8(ifld("rsp0", 1)),
                 app!(
                     cl("StackMemDisjoint"),
-                    init_f("rsp0", 1),
-                    n64(max_stack_bytes),
-                    init_f("readable", 1),
+                    ifld("rsp0", 1),
+                    n(max_s),
+                    ifld("readable", 1),
                     bv(0)
                 ),
-                app!(sw("SWEntryPreSat"), c(entry_pre_def), bv(1), bv(0)),
+                app!(sw("SWEntryPreSat"), c(pre), bv(1), bv(0)),
             ]),
         ),
     )
 }
-pub fn build_consumer_store_world_obligation(
-    spec: &ConsumerStoreWorldSpec<'_>,
-) -> RRes<ConsumerBuiltObligation> {
-    build_consumer_obligation_inner(spec, None)
+
+pub fn build_consumer_store_world_obligation(spec: &Spec<'_>) -> RRes<Obl> {
+    build_obl_inner(spec, None)
 }
+
 pub fn build_consumer_linked_store_world_obligation(
-    spec: &ConsumerStoreWorldSpec<'_>,
+    spec: &Spec<'_>,
     caller_def: &str,
-    linked_graph: &ValidatedLinkedGraph,
-) -> RRes<ConsumerBuiltObligation> {
-    build_consumer_obligation_inner(spec, Some((caller_def, linked_graph)))
+    linked_graph: &Lg,
+) -> RRes<Obl> {
+    build_obl_inner(spec, Some((caller_def, linked_graph)))
 }
-fn builtin_linked_callee_ast(
-    lc: &ResolvedLinkedCallee,
-    bytes_def: &str,
-) -> RRes<(Ast, Option<(String, Ast)>)> {
+
+fn builtin_callee_ast(lc: &ResolvedLinkedCallee, bdef: &str) -> RRes<(Ast, Option<(String, Ast)>)> {
     let h = Ast::StrVal(hex32(&lc.placed_bytes_blake3()));
+    let std = |ct, ex, sn| {
+        (
+            cl(&format!("{ct}Contract")),
+            cl(&format!("exec{ex}Callee")),
+            cl(&format!("exec{ex}PeakStack")),
+            app!(cl(&format!("{sn}_callee_sound")), h.clone()),
+            None,
+        )
+    };
     use BuiltinCalleeKind as K;
     let (contract, exec, peak, sound, companion) = match lc.kind() {
-        K::Fnv1aHashU8 | K::Rfc1071CksumU8 | K::BytesEqAvx512 | K::RespIndexLfAvx512 => {
-            let (ct, ex, pk, snd) = match lc.kind() {
-                K::Fnv1aHashU8 => (
-                    "fnv1aHashU8Contract",
-                    "execFnv1aCallee",
-                    "execFnv1aPeakStack",
-                    "fnv1a_hash_u8_callee_sound",
-                ),
-                K::Rfc1071CksumU8 => (
-                    "rfc1071CksumU8Contract",
-                    "execCksumCallee",
-                    "execCksumPeakStack",
-                    "rfc1071_cksum_u8_callee_sound",
-                ),
-                K::BytesEqAvx512 => (
-                    "bytesEqAvx512Contract",
-                    "execBytesEqCallee",
-                    "execBytesEqPeakStack",
-                    "bytes_eq_avx512_callee_sound",
-                ),
-                _ => (
-                    "respIndexLfAvx512Contract",
-                    "execRespIndexCallee",
-                    "execRespIndexPeakStack",
-                    "resp_index_lf_avx512_callee_sound",
-                ),
-            };
-            (cl(ct), cl(ex), cl(pk), app!(cl(snd), h.clone()), None)
-        }
+        K::Fnv1aHashU8 => std("fnv1aHashU8", "Fnv1a", "fnv1a_hash_u8"),
+        K::Rfc1071CksumU8 => std("rfc1071CksumU8", "Cksum", "rfc1071_cksum_u8"),
+        K::BytesEqAvx512 => std("bytesEqAvx512", "BytesEq", "bytes_eq_avx512"),
+        K::RespIndexLfAvx512 => std("respIndexLfAvx512", "RespIndex", "resp_index_lf_avx512"),
         K::RespCtrlScanAvx2 => {
             let (ns, sd) = (
                 "X86_64ContractSwapSem",
                 format!("{}.sound", lc.lean_linked_callee_ident()),
             );
+            let (ct, ex) = (q(ns, "byteClassScannerContract"), q(ns, "execK1Avx2Callee"));
             (
-                q(ns, "byteClassScannerContract"),
-                q(ns, "execK1Avx2Callee"),
+                ct.clone(),
+                ex.clone(),
                 q(ns, "execK1Avx2PeakStack"),
                 c(&sd),
                 Some((
                     sd,
-                    app!(
-                        cl("CalleeSound"),
-                        q(ns, "execK1Avx2Callee"),
-                        c(bytes_def),
-                        app!(q(ns, "byteClassScannerContract"), h.clone())
-                    ),
+                    app!(cl("CalleeSound"), ex, c(bdef), app!(ct, h.clone())),
                 )),
             )
         }
-        K::MemEqU8 => {
-            return Err(dn(
-                E_OPTB_UNSUPPORTED_CALLEE_KIND,
-                "MemEqU8 unsupported in Option B",
-            ))
-        }
+        K::MemEqU8 => return Err(dn(E_OPTB_UNSUPPORTED_CALLEE_KIND, "MemEqU8")),
         K::StoreWorldCallee => {
             return Err(dn(
                 E_OPTB_STORE_WORLD_CALLEE_METADATA_REQUIRED,
-                format!(
-                    "StoreWorldCallee `{}` requires child AST",
-                    lc.lean_linked_callee_ident()
-                ),
-            ))
+                lc.lean_linked_callee_ident(),
+            ));
         }
     };
     Ok((
         app!(
             cl("LinkedCallee.mk"),
-            n64(lc.target_offset()),
+            n(lc.target_offset()),
             app!(contract, h),
-            c(bytes_def),
+            c(bdef),
             exec,
             peak,
             sound
@@ -888,11 +814,9 @@ fn builtin_linked_callee_ast(
         companion,
     ))
 }
-fn build_consumer_obligation_inner(
-    spec: &ConsumerStoreWorldSpec<'_>,
-    linked: Option<(&str, &ValidatedLinkedGraph)>,
-) -> RRes<ConsumerBuiltObligation> {
-    let ConsumerStoreWorldSpec {
+
+fn build_obl_inner(spec: &Spec<'_>, linked: Option<(&str, &Lg)>) -> RRes<Obl> {
+    let Spec {
         parsed_ssa: ssa,
         spec_id,
         contract_id,
@@ -910,117 +834,106 @@ fn build_consumer_obligation_inner(
         behavioral_spec: bspec,
     } = *spec;
     let cand_b3 = decode_hex_32(ssa.ssa_blake3(), "candidate_ssa_blake3")?;
+    let ne = |s: &str| !s.trim().is_empty();
+    let (cd, lg, ch) = (
+        linked.map(|(d, _)| d),
+        linked.map(|(_, g)| g),
+        layout.is_chunked(),
+    );
+    use OptionBProgBindingMode as M;
     let (core_mode, comp_ne) = match prog_binding_mode {
-        OptionBProgBindingMode::DirectExactDef => (CoreProgBindingMode::DirectExactDef, false),
-        OptionBProgBindingMode::CompanionProgEq { theorem_name: t } => {
-            (CoreProgBindingMode::CompanionProgEq, !t.trim().is_empty())
-        }
+        M::DirectExactDef => (CoreProgBindingMode::DirectExactDef, false),
+        M::CompanionProgEq { theorem_name: t } => (CoreProgBindingMode::CompanionProgEq, ne(t)),
     };
     let verdict = validate_consumer_statement_binding(&CoreStatementBindingInput {
-        theorem_name_nonempty: !thm.trim().is_empty(),
-        artifact_def_name_nonempty: !art_def.trim().is_empty(),
-        prog_def_name_nonempty: !prog_def.trim().is_empty(),
-        entry_pre_def_name_nonempty: !pre_def.trim().is_empty(),
-        nonvacuous_theorem_name_nonempty: !nv_thm.trim().is_empty(),
+        theorem_name_nonempty: ne(thm),
+        artifact_def_name_nonempty: ne(art_def),
+        prog_def_name_nonempty: ne(prog_def),
+        entry_pre_def_name_nonempty: ne(pre_def),
+        nonvacuous_theorem_name_nonempty: ne(nv_thm),
         prog_binding_mode: core_mode,
         companion_theorem_name_nonempty: comp_ne,
         is_linked: linked.is_some(),
-        caller_def_name_nonempty: linked.is_some_and(|(cd, _)| !cd.trim().is_empty()),
-        caller_equals_artifact_def: linked.is_some_and(|(cd, _)| cd == art_def),
-        direct_callees_empty: linked.is_none_or(|(_, g)| g.direct_callees().is_empty()),
-        caller_ssa_matches: linked.is_none_or(|(_, g)| g.caller_ssa_blake3() == cand_b3),
-        linked_image_matches: linked.is_none_or(|(_, g)| {
-            g.linked_image_blake3() == art_b3 && g.linked_image_len() == art_len
-        }),
-        caller_code_matches_artifact: linked.is_none_or(|(_, g)| {
-            g.caller_code_blake3() == art_b3 && g.caller_code_len() == art_len
-        }),
-        composed_stack_bytes: linked.map_or(0, |(_, g)| g.composed_stack_bytes()),
+        caller_def_name_nonempty: cd.is_some_and(ne),
+        caller_equals_artifact_def: cd == Some(art_def),
+        direct_callees_empty: lg.is_none_or(|g| g.direct_callees().is_empty()),
+        caller_ssa_matches: lg.is_none_or(|g| g.caller_ssa_blake3() == cand_b3),
+        linked_image_matches: lg
+            .is_none_or(|g| g.linked_image_blake3() == art_b3 && g.linked_image_len() == art_len),
+        caller_code_matches_artifact: lg
+            .is_none_or(|g| g.caller_code_blake3() == art_b3 && g.caller_code_len() == art_len),
+        composed_stack_bytes: lg.map_or(0, Lg::composed_stack_bytes),
         max_stack_bytes: max_s,
         has_behavioral_spec: bspec.is_some(),
     })
-    .map_err(map_stmt_core_err)?;
-    use OptionBExpectedDefValue as V;
+    .map_err(map_stmt_err)?;
     let mut defs = vec![
-        byte_def(art_def, layout.is_chunked(), art_b3, art_len),
-        exp_def(
-            pre_def,
-            V::ExactDefValueAst(store_world_entry_pre_to_optb_ast(ssa.entry_pre())?),
-        ),
+        bd(art_def, ch, art_b3, art_len),
+        ex_def(pre_def, store_world_entry_pre_to_optb_ast(ssa.entry_pre())?),
         match prog_binding_mode {
-            OptionBProgBindingMode::DirectExactDef => exp_def(
-                prog_def,
-                V::ExactDefValueAst(store_world_prog_to_optb_ast(ssa)?),
-            ),
-            OptionBProgBindingMode::CompanionProgEq {
-                theorem_name: eq_thm,
-            } => exp_def(
-                eq_thm.clone(),
-                V::CompanionTheoremAst(build_store_world_prog_eq_companion_ast(prog_def, ssa)?),
+            M::DirectExactDef => ex_def(prog_def, store_world_prog_to_optb_ast(ssa)?),
+            M::CompanionProgEq { theorem_name: t } => cmp_def(
+                t.clone(),
+                build_store_world_prog_eq_companion_ast(prog_def, ssa)?,
             ),
         },
-        exp_def(
+        cmp_def(
             nv_thm,
-            V::CompanionTheoremAst(build_store_world_nonvacuous_companion_ast(pre_def, max_s)),
+            build_store_world_nonvacuous_companion_ast(pre_def, max_s),
         ),
     ];
-    let translation = if let Some((caller_def, graph)) = linked {
+    if let Some((caller_def, graph)) = linked {
         if verdict.requires_caller_def {
-            defs.push(byte_def(
+            defs.push(bd(
                 caller_def,
-                layout.is_chunked(),
+                ch,
                 graph.caller_code_blake3(),
                 graph.caller_code_len(),
             ));
         }
         for lc in graph.direct_callees() {
-            let bdef = format!("{}.bytes", lc.lean_linked_callee_ident());
-            defs.push(byte_def(
+            let id = lc.lean_linked_callee_ident();
+            let bdef = format!("{id}.bytes");
+            defs.push(bd(
                 bdef.clone(),
                 false,
                 lc.placed_bytes_blake3(),
                 lc.placed_bytes().len(),
             ));
-            let (callee_ast, companion) = builtin_linked_callee_ast(lc, &bdef)?;
+            let (callee_ast, companion) = builtin_callee_ast(lc, &bdef)?;
             if let Some((sn, sty)) = companion {
-                defs.push(exp_def(sn, V::CompanionTheoremAst(sty)));
+                defs.push(cmp_def(sn, sty));
             }
-            defs.push(exp_def(
-                lc.lean_linked_callee_ident(),
-                V::ExactDefValueAst(callee_ast),
-            ));
+            defs.push(ex_def(id, callee_ast));
         }
-        build_store_world_linked_pcc_sound_stmt_ast(
-            prog_def, pre_def, caller_def, art_def, layout, max_s, graph,
-        )
-    } else {
-        build_store_world_pcc_sound_stmt_ast(prog_def, pre_def, art_def, layout, max_s)
-    };
+    }
+    let tr = sw_stmt_inner(
+        prog_def,
+        pre_def,
+        cd.unwrap_or(art_def),
+        art_def,
+        layout,
+        max_s,
+        lg,
+    );
     let (expected_theorem_ast, depth) = match bspec {
-        None => (translation, VerificationDepth::CompilationVerified),
+        None => (tr, VD::CompilationVerified),
         Some(pin) => {
-            let (name, (_, links, _)) = (
-                pin.definition_name(),
-                linked_table_asts(linked.map(|(_, g)| g)),
-            );
-            defs.push(exp_def(
+            let (name, (_, links, _)) = (pin.definition_name(), linked_tables(lg));
+            defs.push(ed(
                 name.clone(),
-                V::BehavioralSpecAstDigest {
+                Val::BehavioralSpecAstDigest {
                     expected_ast_blake3: pin.expected_ast_blake3,
                 },
             ));
             (
-                app!(
-                    c("And"),
-                    translation,
-                    universal_result_eq(prog_def, c(&name), links)
-                ),
-                VerificationDepth::SpecVerified,
+                and(tr, univ_res_eq(prog_def, c(&name), links)),
+                VD::SpecVerified,
             )
         }
     };
-    Ok(ConsumerBuiltObligation {
-        binding: OptionBTargetBinding {
+    Ok(Obl {
+        binding: Bind {
             spec_id,
             contract_id,
             abi_id,
