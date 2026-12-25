@@ -29,6 +29,7 @@ pub mod nsto_dag_linker;
 pub mod nsto_subtype_edges;
 pub mod ouroboros_store;
 pub mod proof_commit_store;
+pub mod reflective_ablation;
 pub mod spec_market;
 pub mod storage_port;
 
