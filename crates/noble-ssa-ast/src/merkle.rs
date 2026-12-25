@@ -5,17 +5,12 @@ use noble_pcc_elf_core::{nssa_merkle_core::{self, NssaMerkleCoreError, NssaMerkl
 pub use noble_pcc_elf_core::nssa_merkle_core::checked_usize_to_u32;
 use crate::ast::{ensure, AstError, Blake3Hex, CallKind, ResolvedBuiltinCallee, ResolvedSwCallee, ResolvedSwImport, StoreWorldEntryPre, StoreWorldSsaProgram, StoreWorldStmt, WritableTableExtent};
 pub const STORE_WORLD_SSA_DOMAIN: &str = "noble-pcc-store-world-ssa/v1"; pub const SW_PORTABLE_PROG_DOMAIN: &str = "noble-sw-portable-prog/v2"; pub const MERKLE_SCHEMA: &str = "noble-merkle-ssa/v1"; pub const SW_MERKLE_NODE_KIND: &str = "store_world_v2"; pub const SW_MERKLE_V2_DOMAIN: &str = "noble-merkle-ssa/v1:store-world/v2"; pub const SW_MERKLE_ENTRY_PRE_DOMAIN: &str = "noble-merkle-ssa/v1:store-world-entry-pre/v2"; pub const SW_MERKLE_BODY_DOMAIN: &str = "noble-merkle-ssa/v1:store-world-body/v2"; pub const EXPORT_ALIAS_SIDE_TABLE_SCHEMA: &str = "noble-export-alias-side-table/v1";
-pub fn blake3_domain_raw(domain: &str, data: &[u8]) -> [u8; 32] { nssa_merkle_core::blake3_domain_hash_nostd(domain.as_bytes(), data) }
-pub fn blake3_domain(domain: &str, data: &[u8]) -> String { encode_hex_bytes(&blake3_domain_raw(domain, data)) }
+pub fn blake3_domain_raw(domain: &str, data: &[u8]) -> [u8; 32] { nssa_merkle_core::blake3_domain_hash_nostd(domain.as_bytes(), data) } pub fn blake3_domain(domain: &str, data: &[u8]) -> String { encode_hex_bytes(&blake3_domain_raw(domain, data)) }
 pub fn encode_hex_bytes(bytes: &[u8]) -> String { const LUT: &[u8; 16] = b"0123456789abcdef"; bytes.iter().flat_map(|&b| [char::from(LUT[usize::from(b >> 4)]), char::from(LUT[usize::from(b & 0xf)])]).collect() }
 pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, AstError> { ensure!(hex.len().is_multiple_of(2), AstError::new("E_SW_MERKLE_HEX", format!("odd hex len {}", hex.len()))); let nib = |c: u8| decode_hex_nibble(c).map_err(|_| AstError::new("E_SW_MERKLE_HEX", format!("non-hex 0x{c:02x}"))); hex.as_bytes().chunks_exact(2).map(|c| Ok((nib(c[0])? << 4) | nib(c[1])?)).collect() }
-pub(crate) fn checked_u32(val: usize, label: &str) -> Result<u32, AstError> { checked_usize_to_u32(val).map_err(|_| AstError::new("E_SW_PARSE", format!("`{label}`={val} > u32::MAX"))) }
-fn push_u32s(vals: &[usize], label: &str, out: &mut Vec<u8>) -> Result<(), AstError> { vals.iter().try_for_each(|&v| { out.extend_from_slice(&checked_u32(v, label)?.to_le_bytes()); Ok(()) }) }
-pub(crate) fn push_u64s(vals: &[u64], out: &mut Vec<u8>) { vals.iter().for_each(|&v| out.extend_from_slice(&v.to_le_bytes())); }
-pub(crate) fn push_cstr(bytes: &[u8], out: &mut Vec<u8>) { out.extend_from_slice(bytes); out.push(0); }
-fn push_tags_u32s(tags: &[u8], vals: &[usize], out: &mut Vec<u8>) -> Result<(), AstError> { out.extend_from_slice(tags); push_u32s(vals, "stmt.slot", out) }
-pub(crate) fn push_list_with<T, E>(items: &[T], label: &str, out: &mut Vec<u8>, map_err: impl Fn(AstError) -> E, f: impl Fn(&T, &mut Vec<u8>) -> Result<(), E>) -> Result<(), E> { out.extend_from_slice(&checked_u32(items.len(), label).map_err(map_err)?.to_le_bytes()); items.iter().try_for_each(|x| f(x, out)) }
-fn push_list<T>(items: &[T], label: &str, out: &mut Vec<u8>, f: impl Fn(&T, &mut Vec<u8>) -> Result<(), AstError>) -> Result<(), AstError> { push_list_with(items, label, out, |e| e, f) }
+pub(crate) fn checked_u32(val: usize, label: &str) -> Result<u32, AstError> { checked_usize_to_u32(val).map_err(|_| AstError::new("E_SW_PARSE", format!("`{label}`={val} > u32::MAX"))) } fn push_u32s(vals: &[usize], label: &str, out: &mut Vec<u8>) -> Result<(), AstError> { vals.iter().try_for_each(|&v| { out.extend_from_slice(&checked_u32(v, label)?.to_le_bytes()); Ok(()) }) }
+pub(crate) fn push_u64s(vals: &[u64], out: &mut Vec<u8>) { vals.iter().for_each(|&v| out.extend_from_slice(&v.to_le_bytes())); } pub(crate) fn push_cstr(bytes: &[u8], out: &mut Vec<u8>) { out.extend_from_slice(bytes); out.push(0); } fn push_tags_u32s(tags: &[u8], vals: &[usize], out: &mut Vec<u8>) -> Result<(), AstError> { out.extend_from_slice(tags); push_u32s(vals, "stmt.slot", out) }
+pub(crate) fn push_list_with<T, E>(items: &[T], label: &str, out: &mut Vec<u8>, map_err: impl Fn(AstError) -> E, f: impl Fn(&T, &mut Vec<u8>) -> Result<(), E>) -> Result<(), E> { out.extend_from_slice(&checked_u32(items.len(), label).map_err(map_err)?.to_le_bytes()); items.iter().try_for_each(|x| f(x, out)) } fn push_list<T>(items: &[T], label: &str, out: &mut Vec<u8>, f: impl Fn(&T, &mut Vec<u8>) -> Result<(), AstError>) -> Result<(), AstError> { push_list_with(items, label, out, |e| e, f) }
 #[derive(Clone, Debug, PartialEq, Eq)] pub enum StoreWorldMerkleEdge { Builtin { callee_idx: usize, builtin_kind_tag: u8, callee_ssa_blake3: Blake3Hex }, SwImport { callee_idx: usize, depth: usize, arity: usize, import_id_blake3: Blake3Hex, entry_pre_blake3: Blake3Hex }, SwCallee { callee_idx: usize, depth: usize, arity: usize, callee_ssa_blake3: Blake3Hex, entry_pre_blake3: Blake3Hex } }
 impl StoreWorldMerkleEdge { pub const fn callee_idx(&self) -> usize { match self { Self::Builtin { callee_idx, builtin_kind_tag: _, callee_ssa_blake3: _ } | Self::SwImport { callee_idx, depth: _, arity: _, import_id_blake3: _, entry_pre_blake3: _ } | Self::SwCallee { callee_idx, depth: _, arity: _, callee_ssa_blake3: _, entry_pre_blake3: _ } => *callee_idx } } }
 #[derive(Clone, Debug, PartialEq, Eq)] pub struct ExportAliasSideTable { pub schema: String, pub root_export_alias: String, pub aliases: BTreeMap<String, Blake3Hex>, pub callee_diagnostic_labels: BTreeMap<usize, String>, pub source_path_hint: Option<String> }
@@ -31,14 +26,9 @@ impl StoreWorldMerkleNode {
         ensure!(encode_hex_bytes(&blake3_domain_raw(SW_MERKLE_V2_DOMAIN, &raw)) == merkle_blake3.as_str(), AstError::new("E_SW_MERKLE_DIGEST_MISMATCH", "merkle_blake3 mismatch")); Ok(())
     }
 }
-fn build_merkle_v2_header(arity: usize, num_slots: usize, ret_slot: usize, entry_pre_blake3: [u8; 32], edges: &[StoreWorldMerkleEdge], body_raw: &[u8; 32]) -> Result<Vec<u8>, AstError> {
-    let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(&nssa_merkle_core::encode_merkle_v2_header(&NssaMerkleHeaderV2 { arity: checked_u32(arity, "arity")?, num_slots: checked_u32(num_slots, "num_slots")?, ret_slot: checked_u32(ret_slot, "ret_slot")?, entry_pre_blake3, edge_count: checked_u32(edges.len(), "edges")? }));
-    for e in edges { encode_merkle_edge(e, &mut out)?; } out.extend_from_slice(body_raw); Ok(out)
-}
+fn build_merkle_v2_header(arity: usize, num_slots: usize, ret_slot: usize, entry_pre_blake3: [u8; 32], edges: &[StoreWorldMerkleEdge], body_raw: &[u8; 32]) -> Result<Vec<u8>, AstError> { let mut out = Vec::with_capacity(128); out.extend_from_slice(&nssa_merkle_core::encode_merkle_v2_header(&NssaMerkleHeaderV2 { arity: checked_u32(arity, "arity")?, num_slots: checked_u32(num_slots, "num_slots")?, ret_slot: checked_u32(ret_slot, "ret_slot")?, entry_pre_blake3, edge_count: checked_u32(edges.len(), "edges")? })); for e in edges { encode_merkle_edge(e, &mut out)?; } out.extend_from_slice(body_raw); Ok(out) }
 pub(crate) fn encode_entry_pre_canonical(entry_pre: &StoreWorldEntryPre, buf: &mut Vec<u8>) -> Result<(), AstError> {
-    let StoreWorldEntryPre { readable_const, writable_const, readable_slices, writable_tables, arg_bounds, has_world_token } = entry_pre;
-    buf.push(u8::from(*has_world_token));
+    let StoreWorldEntryPre { readable_const, writable_const, readable_slices, writable_tables, arg_bounds, has_world_token } = entry_pre; buf.push(u8::from(*has_world_token));
     for (items, lbl) in [(readable_const, "readable_const"), (writable_const, "writable_const")] { push_list(items, lbl, buf, |&(a, n), o| { push_u32s(&[a], lbl, o)?; push_u64s(&[n], o); Ok(()) })?; }
     push_list(readable_slices, "readable_slices", buf, |&(p, l, m), o| { push_u32s(&[p, l], "readable_slices", o)?; push_u64s(&[m], o); Ok(()) })?;
     push_list(writable_tables, "writable_tables", buf, |&WritableTableExtent { ptr_arg, cap_arg, elem_stride, max_cap }, o| { push_u32s(&[ptr_arg, cap_arg], "writable_tables", o)?; push_u64s(&[elem_stride, max_cap], o); Ok(()) })?;
@@ -60,25 +50,18 @@ fn encode_call_site(kind: CallKind, dst: usize, idx: usize, hash: &Blake3Hex, ar
             match mode {
                 StmtCallMode::Canonical => push_cstr(hash.as_bytes(), out),
                 StmtCallMode::Portable { callees: _, sw_callees, sw_imports } => { let (t, h) = sw_imports.iter().find(|c| c.callee_idx == idx).map(|i| (2u8, &i.import_id_hex)).or_else(|| sw_callees.iter().find(|c| c.callee_idx == idx).map(|c| (1u8, &c.ssa_blake3))).ok_or_else(|| AstError::new("E_SW_PARSE", format!("unknown call_sw {idx}")))?; out.push(t); push_cstr(h.as_bytes(), out); }
-                StmtCallMode::MerkleV2 { edges_by_idx } => match edges_by_idx.get(&idx) {
-                    Some(StoreWorldMerkleEdge::SwImport { callee_idx: _, depth: _, arity: _, import_id_blake3, entry_pre_blake3: _ }) => { ensure!(hash == import_id_blake3, AstError::new("E_SW_MERKLE_CALLEE_HASH_MISMATCH", "call_sw hash mismatch")); out.push(NSSA_TAG_EDGE_SW_IMPORT); out.extend_from_slice(&import_id_blake3.to_bytes_32()?); }
-                    Some(StoreWorldMerkleEdge::SwCallee { callee_idx: _, depth: _, arity: _, callee_ssa_blake3, entry_pre_blake3: _ }) => { out.push(NSSA_TAG_EDGE_SW_CALLEE); out.extend_from_slice(&callee_ssa_blake3.to_bytes_32()?); }
-                    _ => return Err(AstError::new("E_SW_MERKLE_UNKNOWN_CALLEE", format!("unknown call_sw {idx}"))),
-                },
+                StmtCallMode::MerkleV2 { edges_by_idx } => match edges_by_idx.get(&idx) { Some(StoreWorldMerkleEdge::SwImport { callee_idx: _, depth: _, arity: _, import_id_blake3, entry_pre_blake3: _ }) => { ensure!(hash == import_id_blake3, AstError::new("E_SW_MERKLE_CALLEE_HASH_MISMATCH", "call_sw hash mismatch")); out.push(NSSA_TAG_EDGE_SW_IMPORT); out.extend_from_slice(&import_id_blake3.to_bytes_32()?); } Some(StoreWorldMerkleEdge::SwCallee { callee_idx: _, depth: _, arity: _, callee_ssa_blake3, entry_pre_blake3: _ }) => { out.push(NSSA_TAG_EDGE_SW_CALLEE); out.extend_from_slice(&callee_ssa_blake3.to_bytes_32()?); } _ => return Err(AstError::new("E_SW_MERKLE_UNKNOWN_CALLEE", format!("unknown call_sw {idx}"))) },
             }
         }
-    }
-    push_list(args, "args", out, |&a, o| push_u32s(&[a], "arg", o))
+    } push_list(args, "args", out, |&a, o| push_u32s(&[a], "arg", o))
 }
 fn encode_stmt(stmt: &StoreWorldStmt, mode: &StmtCallMode<'_>, out: &mut Vec<u8>) -> Result<(), AstError> {
     match stmt {
-        StoreWorldStmt::Nop => out.push(0), StoreWorldStmt::SetConst { dst, imm } => { push_tags_u32s(&[1], &[*dst], out)?; push_u64s(&[*imm], out); }
-        StoreWorldStmt::Copy { dst, src } => push_tags_u32s(&[2], &[*dst, *src], out)?, StoreWorldStmt::BinOp { op, dst, lhs, rhs } => push_tags_u32s(&[3, op.canonical_tag()], &[*dst, *lhs, *rhs], out)?,
+        StoreWorldStmt::Nop => out.push(0), StoreWorldStmt::SetConst { dst, imm } => { push_tags_u32s(&[1], &[*dst], out)?; push_u64s(&[*imm], out); } StoreWorldStmt::Copy { dst, src } => push_tags_u32s(&[2], &[*dst, *src], out)?, StoreWorldStmt::BinOp { op, dst, lhs, rhs } => push_tags_u32s(&[3, op.canonical_tag()], &[*dst, *lhs, *rhs], out)?,
         StoreWorldStmt::Load { rc, width, dst: a, base: b, idx: c } => push_tags_u32s(&[4, rc.canonical_tag(), width.canonical_tag()], &[*a, *b, *c], out)?, StoreWorldStmt::LoadBE { rc, width, dst: a, base: b, idx: c } => push_tags_u32s(&[5, rc.canonical_tag(), width.canonical_tag()], &[*a, *b, *c], out)?,
         StoreWorldStmt::Store { rc, width, base: a, idx: b, val: c } => push_tags_u32s(&[6, rc.canonical_tag(), width.canonical_tag()], &[*a, *b, *c], out)?, StoreWorldStmt::StoreBE { rc, width, base: a, idx: b, val: c } => push_tags_u32s(&[7, rc.canonical_tag(), width.canonical_tag()], &[*a, *b, *c], out)?,
         StoreWorldStmt::Call { dst, callee_idx, callee_hash, args } => encode_call_site(CallKind::Builtin, *dst, *callee_idx, callee_hash, args, mode, out)?, StoreWorldStmt::CallSW { dst, callee_idx, callee_hash, args } => encode_call_site(CallKind::StoreWorld, *dst, *callee_idx, callee_hash, args, mode, out)?,
-        StoreWorldStmt::IfNz { cond, then_body, else_body } => { push_tags_u32s(&[9], &[*cond], out)?; encode_stmt(then_body, mode, out)?; encode_stmt(else_body, mode, out)?; }
-        StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => { push_tags_u32s(&[10], &[*count_slot, *iter_slot], out)?; encode_stmt(body, mode, out)?; }
+        StoreWorldStmt::IfNz { cond, then_body, else_body } => { push_tags_u32s(&[9], &[*cond], out)?; encode_stmt(then_body, mode, out)?; encode_stmt(else_body, mode, out)?; } StoreWorldStmt::ForLoop { count_slot, iter_slot, body } => { push_tags_u32s(&[10], &[*count_slot, *iter_slot], out)?; encode_stmt(body, mode, out)?; }
         StoreWorldStmt::BreakIf { cond_slot } => push_tags_u32s(&[13], &[*cond_slot], out)?, StoreWorldStmt::Pair(a, b) => { out.push(11); encode_stmt(a, mode, out)?; encode_stmt(b, mode, out)?; }
     } Ok(())
 }
