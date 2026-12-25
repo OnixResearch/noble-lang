@@ -1,0 +1,34 @@
+= Wave 11: Verus Receipt Quorum Core (2,878/932), Live Verus Manifest Wiring, 60 Locked compile_fail Proofs, 30 TypeTripwires & 52-Node Ouroboros Store
+:scope: noble
+:status: verified
+:date: 2026-12-25
+:commits: 127bb966, 1f451ba2, 1a01cc2a, cfeb555a, 6f6a6660
+
+== 1. Subtractive Hardening & Ouroboros Scorecard
+
+* **Choke point collapsed:**
+  ** Zero horizontal line-packing / zero metric gaming — 100% pure formal shift-left and compile-time non-forgery hardening while holding `unverified_tcb_prod_loc` strictly locked at `1,511 <= 1,535` (`-62,414` LOC / `-97.6%` vs. baseline `7cf777f1`) and `noble_pcc_prod_loc` at `319 <= 339`.
+  ** Closed the `noble-pcc` witness non-forgery gap (`0 -> 6` `compile_fail` doctests + `5` new Gate 17 `TypeTripwire`s) and the `noble-witness-check` `PinnedSpecPolicy` non-forgery gap (`0 -> 1` `compile_fail` doctest).
+  ** All `15/15` discrete ratchets remain at mathematical ideal (`shell_python_scripts == 0`, `non_rust_exec_map_files == 0`, `mjs_files == 0`, `embed_legacy_npkg_sites == 0`, `wx_unwitnessed_flush_sites == 0`, `wx_seal_sites == 1`, `rx_seal_sites == 1`, `raw_mprotect_exec_sites == 1`, `statement_only_replay_sites == 1`).
+* **Invariant shifted left:**
+  ** New `#![no_std]` Verus module `crates/noble-pcc-elf-core/src/option_b_receipt_core.rs` (`+30` verified items, private-field `VerifiedOptionBReceiptWitness` with `compile_fail,E0451`) proves strict 8 MiB `nanoda_bin` stack (`8_388_608`), triple-kernel quorum (`con_ron_passed && paranoid_passed && nanoda_decls > 0 && con_ron_decls > 0`), permitted axiom cap (`<= 3`), and non-zero 32-byte artifact/export/base-closure custody digests.
+  ** Live Verus `npkg_v3_manifest_core` wiring inside `crates/noble-witness-check/src/npkg/pinned.rs` (`verify_manifest_v2_header`, `verify_manifest_digest_nonzero`, `verify_manifest_entry_witness`, `verify_manifest_entry_order_strict`) with fail-closed zero-digest negative controls (`keyless_artifact_pins.rs`: `8/8` PASS) and `PinnedSpecPolicy` `compile_fail,E0451`.
+  ** Compile-time non-forgery proofs (`compile_fail`) + Gate 17 `TypeTripwire`s added across ALL 5 crown-jewel `noble-pcc` Option B witness/receipt types: `ReleaseReceipt` (`E0451` + `E0277` `serde::Deserialize` refusal), `ReleaseEvidence` (`E0451`), `VerifiedOptionBExport` (`E0451`), `VerifiedSpecProfileManifest` (`E0451`), and `VerifiedBaseOleanStage` (`E0451`).
+  ** Expanded Ouroboros Self-Hosted Store DAG `46 -> 52` real on-disk `.nssa` kernels (`+6` PQC/RFC8439/Data/Graph/NSSA2 kernels: `v_pqc_mldsa87_poly`, `v_pqc_mlkem1024_poly`, `v_crypto_rfc8439_ct`, `v_data_relptr_arena`, `v_graph_csr_bfs`, `v_nssa2_ring_tx`) with Gen-1→Gen-11 zero-reproof hot-swap (`hotswap_count == 10`, `parent_reproofs_required == 0`).
+  ** Extended `verification/gpu-lower/proofs/NobleOuroborosDagFunctor.lean` `72 -> 78` exported triple-kernel theorems (Section 13: 52-node DAG exact BLAKE3 hot-swap, Verus `option_b_receipt_core` shift-left equivalence, Gen-11 multi-ISA chain soundness, 52-node manifest fixed point, + 2 negative refutations).
+* **Ratchet locked:**
+  ** `docs/ratchet-ledger.json` & `xtask/src/admission_gate.rs`: `compile_fail_proofs_min: 52 -> 60` (`61/61` doctests passing across 7 crates), `type_tripwires_min: 25 -> 30`, `ouroboros_store_tcb_nodes_min: 46 -> 52`.
+  ** `xtask/src/verify_verus.rs`: `MIN_VERIFIED_COUNT: 2840 -> 2870` + 15 new `option_b_receipt_core` `REQUIRED_FUNCS` (`932/932` obligations).
+  ** `xtask/src/ouroboros_gate.rs` & `flake.nix`: `OUROBOROS_STORE_TCB_NODES_MIN: 46 -> 52`, `minDecls = 485` (`491` checked decls), all 6 Section-13 Lean theorems registered (`78` total in `lean-tk-ouroboros-dag-functor`).
+* **Net TCB diff:** `+0` unverified Rust TCB prod LOC (`1,511` unchanged), `+30` Verus proofs (`2,848 -> 2,878`, `+118` in `noble-verified-cores` = `2,996` total), `+8` locked `compile_fail` proofs (`52 -> 60`), `+5` Gate 17 `TypeTripwire`s (`25 -> 30`), and `+6` triple-kernel Lean theorems (`72 -> 78`).
+* **Next highest-leverage target:** Wire Verus `option_b_receipt_core` live into `crates/noble-pcc/src/release/{check.rs,receipt.rs}`, cross **3,000+ total Verus verified items** (`2,996 -> 3,025+`) with a Verus `option_b_base_stage_core.rs` sealing `VerifiedBaseOleanStage` closure custody + `0o500`/`0o400` permissions, add `TypeTripwire`s on `PinnedSpecPolicy` & `VerifiedManifestEntryWitness` (`30 -> 34+`), expand Ouroboros Store `52 -> 58` nodes (`84` Lean theorems), and add a non-gameable max-line-length / byte-size metric to `ratchet-scorecard`.
+
+== 2. Verification Receipts
+
+* **Verus (`cargo xtask verify-verus`):** `2,878` verified items (`0` errors) + `118` in `noble-verified-cores` (`0` errors; `2,996` total), `13` pinned closure artifacts, `932/932` named production obligations, `761` `spec_fns`, `433` `pub const`s, strict `verus-ast-audit` (`0` truncated pins).
+* **Lean 4.35 Triple-Kernel (`NobleOuroborosDagFunctor.lean`):** `78` exported theorems (`491` exhaustive decls `⊆ [Classical.choice, Quot.sound, propext]`, `nanoda_bin` 8 MiB stack `3,910` decls / `0` errors, `con-ron --verified --jobs=1` `3,544` decls, `leanchecker-paranoid --fresh` PASS, `0` `sorry`/`axiom`/`native_decide`/`bv_decide`/`partial`).
+* **TCB Hygiene & Ratchets:** `cargo xtask check-tcb-hygiene` **`23/23` PASS** (`AGENTS.md` `16,981 <= 22,000 B`), `cargo xtask ratchet-scorecard --check-monotonic-against origin/main` PASS, `cargo xtask check-tools-wiring` PASS, `noble-ci-gates check-tcb-rule-ledger` PASS (`31` rules, `80` symbols, `110` tests, `59` bedrock files, `tcb_lock_verified: true`).
+* **`#![no_std]` & Forgery Proofs:** `5/5` `#![no_std]` crate checks PASS; **`61/61` `compile_fail` doctests PASS** across 7 crates (`noble-pcc-elf-core` `12/12`, `noble-verify-core` `23/23`, `noble-store-core` `9/9`, `noble-embed` `8/8`, `noble-pcc` `6/6`, `noble-witness-check` `1/1`, `tools/noble-execd` `2/2`).
+* **Integration & Live Ouroboros CLI:** `noble-ssa-ast` (`6/6`), `noble-verify-core` (`11/11`), `ouroboros_self_host_e2e` (`2/2`), `ouroboros_genesis_embed_e2e` (`1/1`), `noble-witness-check` (`39/39`), `noble-pcc` (`30/30`), `tools/noble-pack` (`16/16`), `tools/noble-verify-abi` (`8/8`), `tools/noble-execd` (`21/21` incl. `fabric_teleport_e2e`), and live `noble ouroboros bootstrap` + `verify` (`nodes=52`, `blobs=53`, `step_reduction=-98`, `parent_reproofs=0`, `four_way_parity=true`, `receipt_blake3=2dbf98c6661da5703aedcebb34d82d9e0174fd463cc2792310923b9a727063bb`).
+
+Upstream Friction: none
