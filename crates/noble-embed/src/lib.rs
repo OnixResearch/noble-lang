@@ -64,6 +64,12 @@ pub use spec_hotswap::{
     SpecHotSwapReceipt, SpecRollbackReceipt,
 };
 pub mod shared_ring_io;
+pub mod stage1_store_boot;
+pub use stage1_store_boot::{
+    admit_stage1_tcb_kernel, Stage1AdmittedKernelHandle, Stage1BootPackage, Stage1CallArgs,
+    Stage1DispatchPolicy, Stage1HotSwapReceipt, Stage1SealedExec4ArgPort,
+    Stage1SelfHostedTcbRegistry, Stage1TcbRole, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
+};
 
 #[cfg(feature = "std")]
 use loader_view::{has_dynsym_section, sole_export_text};

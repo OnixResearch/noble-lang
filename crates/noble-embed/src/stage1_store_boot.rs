@@ -1,0 +1,879 @@
+#![forbid(unsafe_code)]
+//! Stage-0 -> Stage-1 Self-Hosted `.npkg` v3 TCB Store Bootloader & Sealed RX Dispatch.
+//!
+//! Boots formally proved Stage-1 `.nssa` TCB kernels (`lms_ct_root_eq`, `blake3_compress`,
+//! `keccak_f1600_perm`, `npkg_v3_header_check`, `nld1_header_check`, `cic_policy_gate`,
+//! `utf8_validate`) strictly from `.npkg` v3 packages admitted and RX-sealed through Stage 0's
+//! single audited [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
+//! [`crate::npkg_v3::seal_admitted_npkg_v3_rx`] funnels.
+//!
+//! Security & TCB Invariants:
+//! - `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`,
+//!   ZERO `#[cfg(test)]`, ZERO `..` struct wildcards, ZERO `_ =>` enum wildcards.
+//! - [`Stage1DispatchPolicy`] has ONLY `StrictNpkgV3Only` — silent fallback to unverified Rust
+//!   is unrepresentable at compile time.
+//! - [`Stage1AdmittedKernelHandle`] and [`Stage1HotSwapReceipt`] have strictly private fields,
+//!   ZERO `Default`, ZERO `Clone`, ZERO `Copy`, and ZERO `Deserialize`.
+
+use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::String};
+use core::fmt;
+
+use noble_verify_core::npkg_v3_core::{
+    NpkgExecArch, NpkgV3AdmissionPolicy, NpkgV3Auth, E_NPKG_V3_EXEC_ARCH_ABSENT,
+    E_NPKG_V3_MEANING_CLOSURE_MISMATCH, E_NPKG_V3_UNAUTHENTICATED,
+};
+use noble_verify_core::ports::{ExecMemoryPort, SealedExecRegion, WxPageState};
+use noble_verify_core::pqc_lms::ct_root_eq;
+
+use crate::npkg_v3::{
+    seal_admitted_npkg_v3_rx, verify_npkg_v3_embed_admitted, VerifiedNpkgV3EmbedBinding,
+};
+use crate::spec_hotswap::RevocableExecMemoryPort;
+use crate::EmbedError;
+
+/// Returned when a Stage-1 TCB role is queried or dispatched without prior Stage-0 admission.
+pub const E_STAGE1_TCB_KERNEL_NOT_ADMITTED: &str = "E_STAGE1_TCB_KERNEL_NOT_ADMITTED";
+
+/// Returned when `install_verified` is called for a role that already has an active kernel.
+pub const E_STAGE1_TCB_ROLE_ALREADY_INSTALLED: &str = "E_STAGE1_TCB_ROLE_ALREADY_INSTALLED";
+
+/// Returned when a hot-swap targets a role that has no active admitted kernel yet.
+pub const E_STAGE1_TCB_ROLE_NOT_INSTALLED_FOR_HOTSWAP: &str =
+    "E_STAGE1_TCB_ROLE_NOT_INSTALLED_FOR_HOTSWAP";
+
+/// Returned when the requested Stage-1 symbol is absent for the host ISA in the `.npkg` v3.
+pub const E_STAGE1_TCB_SYMBOL_NOT_FOUND: &str = "E_STAGE1_TCB_SYMBOL_NOT_FOUND";
+
+/// Returned when multiple host-ISA symbols match the requested Stage-1 symbol name.
+pub const E_STAGE1_TCB_SYMBOL_AMBIGUOUS: &str = "E_STAGE1_TCB_SYMBOL_AMBIGUOUS";
+
+/// Returned when the admitted symbol byte range is empty or exceeds the sealed RX region.
+pub const E_STAGE1_TCB_SYMBOL_OOB: &str = "E_STAGE1_TCB_SYMBOL_OOB";
+
+/// Returned when the replayed symbol report lacks a non-zero meaning closure digest.
+pub const E_STAGE1_TCB_MEANING_CLOSURE_MISSING: &str = "E_STAGE1_TCB_MEANING_CLOSURE_MISSING";
+
+/// Returned when a sealed RX region is not in `WxPageState::RxClean` or its digest diverges.
+pub const E_STAGE1_TCB_SEAL_STATE_INVALID: &str = "E_STAGE1_TCB_SEAL_STATE_INVALID";
+
+/// Returned when revoking the replaced RX region fails during an atomic hot-swap.
+pub const E_STAGE1_TCB_REVOKE_FAILED: &str = "E_STAGE1_TCB_REVOKE_FAILED";
+
+/// Closed set of Stage-1 self-hosted TCB kernel roles dispatched from `.npkg` v3 packages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Stage1TcbRole {
+    LmsCtRootEq,
+    Blake3Compress,
+    KeccakF1600Perm,
+    NpkgV3HeaderCheck,
+    Nld1HeaderCheck,
+    CicPolicyGate,
+    Utf8Validate,
+}
+
+impl Stage1TcbRole {
+    /// Exhaustive list of all Stage-1 TCB kernel roles.
+    pub const ALL: [Self; 7] = [
+        Self::LmsCtRootEq,
+        Self::Blake3Compress,
+        Self::KeccakF1600Perm,
+        Self::NpkgV3HeaderCheck,
+        Self::Nld1HeaderCheck,
+        Self::CicPolicyGate,
+        Self::Utf8Validate,
+    ];
+
+    /// Canonical machine-readable identifier for this Stage-1 TCB role.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LmsCtRootEq => "lms_ct_root_eq",
+            Self::Blake3Compress => "blake3_compress",
+            Self::KeccakF1600Perm => "keccak_f1600_perm",
+            Self::NpkgV3HeaderCheck => "npkg_v3_header_check",
+            Self::Nld1HeaderCheck => "nld1_header_check",
+            Self::CicPolicyGate => "cic_policy_gate",
+            Self::Utf8Validate => "utf8_validate",
+        }
+    }
+
+    /// Canonical default `.nssa` symbol export name for this Stage-1 TCB role.
+    pub const fn default_symbol_name(self) -> &'static str {
+        match self {
+            Self::LmsCtRootEq => "lms_ct_root_eq_exec",
+            Self::Blake3Compress => "blake3_compress_exec",
+            Self::KeccakF1600Perm => "keccak_f1600_perm_exec",
+            Self::NpkgV3HeaderCheck => "npkg_v3_header_check_exec",
+            Self::Nld1HeaderCheck => "nld1_header_check_exec",
+            Self::CicPolicyGate => "cic_policy_gate_exec",
+            Self::Utf8Validate => "utf8_validate_exec",
+        }
+    }
+}
+
+impl fmt::Display for Stage1TcbRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Closed dispatch policy for Stage-1 self-hosted TCB execution.
+///
+/// Intentionally has ONLY `StrictNpkgV3Only`: no `FallbackToRust` variant exists anywhere,
+/// making silent fallback to unverified Rust unrepresentable at compile time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage1DispatchPolicy {
+    StrictNpkgV3Only,
+}
+
+impl Stage1DispatchPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StrictNpkgV3Only => "strict-npkg-v3-only",
+        }
+    }
+
+    pub const fn allows_rust_fallback(self) -> bool {
+        match self {
+            Self::StrictNpkgV3Only => false,
+        }
+    }
+}
+
+/// Arguments for a StoreWorld 4-arg Stage-1 TCB kernel invocation:
+/// `fn(buf0: &mut [u8], buf1: &mut [u8], op: i64, arg: i64) -> i64`.
+#[derive(Debug)]
+pub struct Stage1CallArgs<'a> {
+    pub buf0: &'a mut [u8],
+    pub buf1: &'a mut [u8],
+    pub op: i64,
+    pub arg: i64,
+}
+
+/// Package & policy bundle for one-shot Stage-0 admission, RX sealing, and Stage-1 dispatch.
+pub struct Stage1BootPackage<'a> {
+    pub role: Stage1TcbRole,
+    pub symbol_name: &'a str,
+    pub npkg_bytes: &'a [u8],
+    pub auth: &'a NpkgV3Auth<'a>,
+    pub policy: &'a NpkgV3AdmissionPolicy<'a>,
+}
+
+/// Hexagonal execution port extending [`ExecMemoryPort`] to invoke a Stage-0-sealed `RxClean`
+/// 4-arg StoreWorld kernel: `fn(buf0: &mut [u8], buf1: &mut [u8], op: i64, arg: i64) -> i64`.
+///
+/// Unifying the [`ExecMemoryPort`] and dispatch port makes passing a `SealedExecRegion` from one
+/// memory port into a different executor impossible. Implementations receive only a Stage-0-minted
+/// [`SealedExecRegion`] and verified symbol bounds.
+pub trait Stage1SealedExec4ArgPort: ExecMemoryPort {
+    fn invoke_sealed_4arg(
+        &self,
+        region: SealedExecRegion,
+        symbol_offset: usize,
+        symbol_size: usize,
+        args: &mut Stage1CallArgs<'_>,
+    ) -> Result<i64, EmbedError>;
+}
+
+/// Private-field, non-forgeable, linear handle to a Stage-0-admitted and RX-sealed Stage-1 TCB
+/// kernel.
+///
+/// Minted SOLELY by [`admit_stage1_tcb_kernel`] after:
+/// 1. Full Stage-0 `.npkg` v3 admission via [`verify_npkg_v3_embed_admitted`] (`NoStdLeanKernel`
+///    `NLD1` replay, consumer statement + code binding + meaning closure + authentication + Verus
+///    `GenesisCodeBoundWitness`), and
+/// 2. Host-ISA W^X RX sealing via [`seal_admitted_npkg_v3_rx`].
+///
+/// Zero public fields, zero `Default`, zero `Clone`, zero `Copy`, and zero `Deserialize`.
+///
+/// ```compile_fail,E0451
+/// # use noble_embed::npkg_v3::VerifiedNpkgV3EmbedBinding;
+/// # use noble_embed::stage1_store_boot::{
+/// #     Stage1AdmittedKernelHandle, Stage1DispatchPolicy, Stage1TcbRole,
+/// # };
+/// # use noble_verify_core::ports::SealedExecRegion;
+/// # fn forge(
+/// #     binding: VerifiedNpkgV3EmbedBinding,
+/// #     sealed_region: SealedExecRegion,
+/// # ) -> Stage1AdmittedKernelHandle {
+/// Stage1AdmittedKernelHandle {
+///     role: Stage1TcbRole::LmsCtRootEq,
+///     symbol_name: String::from("lms_ct_root_eq_exec"),
+///     package_blake3: [0u8; 32],
+///     exec_text_blake3: [0u8; 32],
+///     meaning_closure_blake3: [0u8; 32],
+///     policy: Stage1DispatchPolicy::StrictNpkgV3Only,
+///     binding,
+///     sealed_region,
+///     symbol_exec_offset: 0,
+///     symbol_size_bytes: 3,
+///     stack_bound_bytes: 0,
+///     symbol_spec_id: [0u8; 32],
+///     symbol_artifact_blake3: [0u8; 32],
+///     verus_genesis_witness_count: 1,
+/// }
+/// # }
+/// ```
+///
+/// ```compile_fail,E0451
+/// # use noble_embed::stage1_store_boot::{Stage1AdmittedKernelHandle, Stage1TcbRole};
+/// # fn retarget_role(handle: Stage1AdmittedKernelHandle) -> Stage1AdmittedKernelHandle {
+/// Stage1AdmittedKernelHandle {
+///     role: Stage1TcbRole::Blake3Compress,
+///     ..handle
+/// }
+/// # }
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use noble_embed::stage1_store_boot::Stage1AdmittedKernelHandle;
+/// # fn dup(handle: Stage1AdmittedKernelHandle) -> Stage1AdmittedKernelHandle {
+/// handle.clone()
+/// # }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stage1AdmittedKernelHandle {
+    role: Stage1TcbRole,
+    symbol_name: String,
+    package_blake3: [u8; 32],
+    exec_text_blake3: [u8; 32],
+    meaning_closure_blake3: [u8; 32],
+    policy: Stage1DispatchPolicy,
+    binding: VerifiedNpkgV3EmbedBinding,
+    sealed_region: SealedExecRegion,
+    symbol_exec_offset: usize,
+    symbol_size_bytes: usize,
+    stack_bound_bytes: u32,
+    symbol_spec_id: [u8; 32],
+    symbol_artifact_blake3: [u8; 32],
+    verus_genesis_witness_count: usize,
+}
+
+impl Stage1AdmittedKernelHandle {
+    pub const fn role(&self) -> Stage1TcbRole {
+        self.role
+    }
+
+    pub fn symbol_name(&self) -> &str {
+        &self.symbol_name
+    }
+
+    pub const fn package_blake3(&self) -> &[u8; 32] {
+        &self.package_blake3
+    }
+
+    pub const fn exec_text_blake3(&self) -> &[u8; 32] {
+        &self.exec_text_blake3
+    }
+
+    pub const fn meaning_closure_blake3(&self) -> &[u8; 32] {
+        &self.meaning_closure_blake3
+    }
+
+    pub const fn policy(&self) -> Stage1DispatchPolicy {
+        self.policy
+    }
+
+    pub const fn binding(&self) -> &VerifiedNpkgV3EmbedBinding {
+        &self.binding
+    }
+
+    pub const fn sealed_region(&self) -> SealedExecRegion {
+        self.sealed_region
+    }
+
+    pub const fn symbol_exec_offset(&self) -> usize {
+        self.symbol_exec_offset
+    }
+
+    pub const fn symbol_size_bytes(&self) -> usize {
+        self.symbol_size_bytes
+    }
+
+    pub const fn stack_bound_bytes(&self) -> u32 {
+        self.stack_bound_bytes
+    }
+
+    pub const fn symbol_spec_id(&self) -> &[u8; 32] {
+        &self.symbol_spec_id
+    }
+
+    pub const fn symbol_artifact_blake3(&self) -> &[u8; 32] {
+        &self.symbol_artifact_blake3
+    }
+
+    pub const fn verus_genesis_witness_count(&self) -> usize {
+        self.verus_genesis_witness_count
+    }
+}
+
+/// Private-field receipt minted by [`Stage1SelfHostedTcbRegistry::hot_swap_verified`] and
+/// [`Stage1SelfHostedTcbRegistry::hot_swap_verified_and_revoke`].
+///
+/// Zero public fields, zero `Default`, zero `Clone`, zero `Copy`, and zero `Deserialize`.
+///
+/// ```compile_fail,E0451
+/// # use noble_embed::stage1_store_boot::{Stage1HotSwapReceipt, Stage1TcbRole};
+/// # use noble_verify_core::ports::SealedExecRegion;
+/// # fn forge_receipt(r: SealedExecRegion) -> Stage1HotSwapReceipt {
+/// Stage1HotSwapReceipt {
+///     role: Stage1TcbRole::LmsCtRootEq,
+///     old_symbol_name: String::new(),
+///     new_symbol_name: String::new(),
+///     old_package_blake3: [0u8; 32],
+///     new_package_blake3: [0u8; 32],
+///     old_exec_text_blake3: [0u8; 32],
+///     new_exec_text_blake3: [0u8; 32],
+///     old_sealed_region: r,
+///     new_sealed_region: r,
+///     old_region_revoked: true,
+///     generation: 2,
+/// }
+/// # }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stage1HotSwapReceipt {
+    role: Stage1TcbRole,
+    old_symbol_name: String,
+    new_symbol_name: String,
+    old_package_blake3: [u8; 32],
+    new_package_blake3: [u8; 32],
+    old_exec_text_blake3: [u8; 32],
+    new_exec_text_blake3: [u8; 32],
+    old_sealed_region: SealedExecRegion,
+    new_sealed_region: SealedExecRegion,
+    old_region_revoked: bool,
+    generation: u64,
+}
+
+impl Stage1HotSwapReceipt {
+    pub const fn role(&self) -> Stage1TcbRole {
+        self.role
+    }
+
+    pub fn old_symbol_name(&self) -> &str {
+        &self.old_symbol_name
+    }
+
+    pub fn new_symbol_name(&self) -> &str {
+        &self.new_symbol_name
+    }
+
+    pub const fn old_package_blake3(&self) -> &[u8; 32] {
+        &self.old_package_blake3
+    }
+
+    pub const fn new_package_blake3(&self) -> &[u8; 32] {
+        &self.new_package_blake3
+    }
+
+    pub const fn old_exec_text_blake3(&self) -> &[u8; 32] {
+        &self.old_exec_text_blake3
+    }
+
+    pub const fn new_exec_text_blake3(&self) -> &[u8; 32] {
+        &self.new_exec_text_blake3
+    }
+
+    pub const fn old_sealed_region(&self) -> SealedExecRegion {
+        self.old_sealed_region
+    }
+
+    pub const fn new_sealed_region(&self) -> SealedExecRegion {
+        self.new_sealed_region
+    }
+
+    pub const fn old_region_revoked(&self) -> bool {
+        self.old_region_revoked
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+struct MatchedStage1Symbol {
+    exec_offset: usize,
+    size_bytes: usize,
+    stack_bound_bytes: u32,
+    spec_id: [u8; 32],
+    artifact_blake3: [u8; 32],
+    meaning_closure_blake3: [u8; 32],
+}
+
+/// Admits and RX-seals a Stage-1 TCB kernel strictly through Stage 0's audited `.npkg` v3 funnel
+/// ([`verify_npkg_v3_embed_admitted`] + [`seal_admitted_npkg_v3_rx`]).
+///
+/// Fails closed BEFORE allocating or sealing any executable memory if:
+/// - Stage-0 admission rejects the container (tamper, missing statement/binding, meaning mismatch,
+///   unauthenticated input, dev-CI key under production custody, or legacy container),
+/// - `symbol_name` is absent or ambiguous for the host ISA,
+/// - `symbol_name` lacks a verified non-zero meaning closure matching `policy.symbol_bindings`, or
+/// - `symbol_name`'s byte range is empty or out of bounds.
+pub fn admit_stage1_tcb_kernel<M: ExecMemoryPort>(
+    mem: &mut M,
+    role: Stage1TcbRole,
+    symbol_name: &str,
+    npkg_bytes: &[u8],
+    auth: &NpkgV3Auth<'_>,
+    policy: &NpkgV3AdmissionPolicy<'_>,
+) -> Result<Stage1AdmittedKernelHandle, EmbedError> {
+    let (binding, admitted) = verify_npkg_v3_embed_admitted(npkg_bytes, auth, policy)?;
+    let view = admitted.view();
+    let structure = view.structure();
+    let verus_genesis_witness_count = admitted.verus_genesis_witness_count();
+
+    if !binding.admitted()
+        || !binding.spec_verified()
+        || !binding.statement_bound()
+        || !binding.code_bound()
+        || !binding.authenticated()
+        || verus_genesis_witness_count < 1
+        || verus_genesis_witness_count != structure.symbols().len()
+    {
+        return Err(EmbedError::new(
+            E_NPKG_V3_UNAUTHENTICATED,
+            "Stage-0 .npkg v3 admission binding is incomplete or lacks full Verus witness coverage",
+        ));
+    }
+
+    let host_arch = NpkgExecArch::native().ok_or_else(|| {
+        EmbedError::new(
+            E_NPKG_V3_EXEC_ARCH_ABSENT,
+            "host architecture is not a supported native .npkg v3 target",
+        )
+    })?;
+
+    let mut matched: Option<MatchedStage1Symbol> = None;
+    for (sym, rep) in structure.symbols().iter().zip(view.replayed_symbols()) {
+        if sym.name() != symbol_name {
+            continue;
+        }
+        if NpkgExecArch::of_profile(rep.isa_profile()) != Some(host_arch) {
+            continue;
+        }
+        if matched.is_some() {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_SYMBOL_AMBIGUOUS,
+                format!(
+                    "multiple host-ISA entries match Stage-1 symbol `{symbol_name}` for role `{role}`"
+                ),
+            ));
+        }
+
+        let obs_meaning = rep
+            .kernel_report()
+            .meaning_closure_blake3()
+            .ok_or_else(|| {
+                EmbedError::new(
+                    E_STAGE1_TCB_MEANING_CLOSURE_MISSING,
+                    format!("replayed Stage-1 symbol `{symbol_name}` lacks meaning_closure_blake3"),
+                )
+            })?;
+        let zero = [0u8; 32];
+        if ct_root_eq(&obs_meaning, &zero) {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_MEANING_CLOSURE_MISSING,
+                format!("replayed Stage-1 symbol `{symbol_name}` has all-zero meaning closure"),
+            ));
+        }
+        let binding_key = (
+            rep.isa_profile().as_str().to_owned(),
+            String::from(symbol_name),
+        );
+        let expected_binding = policy.symbol_bindings.get(&binding_key).ok_or_else(|| {
+            EmbedError::new(
+                E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
+                format!("consumer policy missing code binding for Stage-1 symbol `{symbol_name}`"),
+            )
+        })?;
+        if !ct_root_eq(&obs_meaning, &expected_binding.meaning_closure_blake3) {
+            return Err(EmbedError::new(
+                E_NPKG_V3_MEANING_CLOSURE_MISMATCH,
+                format!(
+                    "Stage-1 symbol `{symbol_name}` meaning closure disagreed with consumer pin"
+                ),
+            ));
+        }
+
+        let sym_off = usize::try_from(sym.exec_offset()).map_err(|_| {
+            EmbedError::new(E_STAGE1_TCB_SYMBOL_OOB, "Stage-1 symbol offset overflow")
+        })?;
+        let sym_size = usize::try_from(sym.size_bytes()).map_err(|_| {
+            EmbedError::new(E_STAGE1_TCB_SYMBOL_OOB, "Stage-1 symbol size overflow")
+        })?;
+        let sym_end = sym_off.checked_add(sym_size).ok_or_else(|| {
+            EmbedError::new(E_STAGE1_TCB_SYMBOL_OOB, "Stage-1 symbol range overflow")
+        })?;
+        if sym_size == 0 || sym_end > structure.exec_text_slice().len() {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_SYMBOL_OOB,
+                format!(
+                    "Stage-1 symbol `{symbol_name}` range [{sym_off}..{sym_end}) exceeds exec_text ({})",
+                    structure.exec_text_slice().len()
+                ),
+            ));
+        }
+
+        matched = Some(MatchedStage1Symbol {
+            exec_offset: sym_off,
+            size_bytes: sym_size,
+            stack_bound_bytes: sym.stack_bound_bytes(),
+            spec_id: *rep.spec_id(),
+            artifact_blake3: *rep.artifact_blake3(),
+            meaning_closure_blake3: obs_meaning,
+        });
+    }
+
+    let MatchedStage1Symbol {
+        exec_offset: symbol_exec_offset,
+        size_bytes: symbol_size_bytes,
+        stack_bound_bytes,
+        spec_id: symbol_spec_id,
+        artifact_blake3: symbol_artifact_blake3,
+        meaning_closure_blake3,
+    } = matched.ok_or_else(|| {
+        EmbedError::new(
+            E_STAGE1_TCB_SYMBOL_NOT_FOUND,
+            format!(
+                "admitted .npkg v3 has no host-ISA symbol `{symbol_name}` for Stage-1 role `{role}`"
+            ),
+        )
+    })?;
+
+    let native_image = structure
+        .native_exec_image()
+        .map_err(|e| EmbedError::new(e.code, e.message))?;
+    let expected_native_blake3 = *blake3::hash(&native_image).as_bytes();
+    let sealed_region = seal_admitted_npkg_v3_rx(mem, &admitted)?;
+
+    let region_state = mem
+        .region_state(sealed_region.region_id())
+        .map_err(|e| EmbedError::new(E_STAGE1_TCB_SEAL_STATE_INVALID, e.message))?;
+    if !matches!(region_state, WxPageState::RxClean) {
+        return Err(EmbedError::new(
+            E_STAGE1_TCB_SEAL_STATE_INVALID,
+            "Stage-1 sealed RX region is not in WxPageState::RxClean",
+        ));
+    }
+    let sym_end = symbol_exec_offset
+        .checked_add(symbol_size_bytes)
+        .ok_or_else(|| EmbedError::new(E_STAGE1_TCB_SYMBOL_OOB, "Stage-1 symbol end overflow"))?;
+    if sym_end > sealed_region.byte_len()
+        || !ct_root_eq(&sealed_region.code_blake3(), &expected_native_blake3)
+    {
+        return Err(EmbedError::new(
+            E_STAGE1_TCB_SEAL_STATE_INVALID,
+            "Stage-1 sealed RX region length or digest disagreed with admitted native image",
+        ));
+    }
+
+    let package_blake3 = *binding.npkg_blake3();
+    let exec_text_blake3 = *binding.exec_text_blake3();
+
+    Ok(Stage1AdmittedKernelHandle {
+        role,
+        symbol_name: String::from(symbol_name),
+        package_blake3,
+        exec_text_blake3,
+        meaning_closure_blake3,
+        policy: Stage1DispatchPolicy::StrictNpkgV3Only,
+        binding,
+        sealed_region,
+        symbol_exec_offset,
+        symbol_size_bytes,
+        stack_bound_bytes,
+        symbol_spec_id,
+        symbol_artifact_blake3,
+        verus_genesis_witness_count,
+    })
+}
+
+/// Fail-closed Stage-1 self-hosted TCB kernel registry backed exclusively by Stage-0-admitted
+/// [`Stage1AdmittedKernelHandle`]s.
+///
+/// Every lookup or dispatch for an unadmitted role fails closed with
+/// [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] — zero unverified Rust fallback exists.
+#[derive(Debug)]
+pub struct Stage1SelfHostedTcbRegistry {
+    policy: Stage1DispatchPolicy,
+    kernels: BTreeMap<Stage1TcbRole, Stage1AdmittedKernelHandle>,
+    generations: BTreeMap<Stage1TcbRole, u64>,
+}
+
+impl Default for Stage1SelfHostedTcbRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Stage1SelfHostedTcbRegistry {
+    /// Creates an empty Stage-1 registry under [`Stage1DispatchPolicy::StrictNpkgV3Only`].
+    pub const fn new() -> Self {
+        Self {
+            policy: Stage1DispatchPolicy::StrictNpkgV3Only,
+            kernels: BTreeMap::new(),
+            generations: BTreeMap::new(),
+        }
+    }
+
+    pub const fn policy(&self) -> Stage1DispatchPolicy {
+        self.policy
+    }
+
+    pub fn installed_count(&self) -> usize {
+        self.kernels.len()
+    }
+
+    pub fn is_role_admitted(&self, role: Stage1TcbRole) -> bool {
+        self.kernels.contains_key(&role)
+    }
+
+    pub fn role_generation(&self, role: Stage1TcbRole) -> Option<u64> {
+        self.generations.get(&role).copied()
+    }
+
+    /// Installs a Stage-0-admitted [`Stage1AdmittedKernelHandle`] for its declared role.
+    ///
+    /// Rejects duplicate installation with [`E_STAGE1_TCB_ROLE_ALREADY_INSTALLED`]; active roles
+    /// must be replaced explicitly through [`Self::hot_swap_verified`] or
+    /// [`Self::hot_swap_verified_and_revoke`].
+    pub fn install_verified(
+        &mut self,
+        handle: Stage1AdmittedKernelHandle,
+    ) -> Result<(), EmbedError> {
+        match handle.policy {
+            Stage1DispatchPolicy::StrictNpkgV3Only => {}
+        }
+        if !handle.binding.admitted() || !handle.binding.spec_verified() {
+            return Err(EmbedError::new(
+                E_NPKG_V3_UNAUTHENTICATED,
+                "refusing to install non-admitted Stage-1 kernel handle",
+            ));
+        }
+        let role = handle.role;
+        if self.kernels.contains_key(&role) {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_ROLE_ALREADY_INSTALLED,
+                format!(
+                    "Stage-1 role `{role}` is already installed; use hot_swap_verified to replace"
+                ),
+            ));
+        }
+        let _ = self.kernels.insert(role, handle);
+        let _ = self.generations.insert(role, 1);
+        Ok(())
+    }
+
+    /// Atomically replaces an already-installed Stage-1 role with a freshly Stage-0-admitted
+    /// handle and returns a [`Stage1HotSwapReceipt`] carrying the displaced [`SealedExecRegion`].
+    pub fn hot_swap_verified(
+        &mut self,
+        handle: Stage1AdmittedKernelHandle,
+    ) -> Result<Stage1HotSwapReceipt, EmbedError> {
+        match handle.policy {
+            Stage1DispatchPolicy::StrictNpkgV3Only => {}
+        }
+        if !handle.binding.admitted() || !handle.binding.spec_verified() {
+            return Err(EmbedError::new(
+                E_NPKG_V3_UNAUTHENTICATED,
+                "refusing to hot-swap non-admitted Stage-1 kernel handle",
+            ));
+        }
+        let role = handle.role;
+        let cur_gen = self.generations.get(&role).copied().ok_or_else(|| {
+            EmbedError::new(
+                E_STAGE1_TCB_ROLE_NOT_INSTALLED_FOR_HOTSWAP,
+                format!("Stage-1 role `{role}` is not installed; install_verified first"),
+            )
+        })?;
+        let next_gen = cur_gen.checked_add(1).ok_or_else(|| {
+            EmbedError::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                "Stage-1 role generation overflow",
+            )
+        })?;
+        let new_symbol_name = handle.symbol_name.clone();
+        let new_package_blake3 = handle.package_blake3;
+        let new_exec_text_blake3 = handle.exec_text_blake3;
+        let new_sealed_region = handle.sealed_region;
+
+        let old = self.kernels.insert(role, handle).ok_or_else(|| {
+            EmbedError::new(
+                E_STAGE1_TCB_ROLE_NOT_INSTALLED_FOR_HOTSWAP,
+                format!("Stage-1 role `{role}` disappeared before hot-swap"),
+            )
+        })?;
+        let _ = self.generations.insert(role, next_gen);
+
+        Ok(Stage1HotSwapReceipt {
+            role,
+            old_symbol_name: old.symbol_name,
+            new_symbol_name,
+            old_package_blake3: old.package_blake3,
+            new_package_blake3,
+            old_exec_text_blake3: old.exec_text_blake3,
+            new_exec_text_blake3,
+            old_sealed_region: old.sealed_region,
+            new_sealed_region,
+            old_region_revoked: false,
+            generation: next_gen,
+        })
+    }
+
+    /// Atomically replaces an installed Stage-1 role AND immediately revokes the displaced RX
+    /// region to `GuardUnmapped` via [`RevocableExecMemoryPort`].
+    ///
+    /// Verifies the replacement region is `WxPageState::RxClean` and revokes the old region
+    /// before mutating the registry so any error leaves the incumbent intact.
+    pub fn hot_swap_verified_and_revoke<M: RevocableExecMemoryPort>(
+        &mut self,
+        mem: &mut M,
+        handle: Stage1AdmittedKernelHandle,
+    ) -> Result<Stage1HotSwapReceipt, EmbedError> {
+        match handle.policy {
+            Stage1DispatchPolicy::StrictNpkgV3Only => {}
+        }
+        if !handle.binding.admitted() || !handle.binding.spec_verified() {
+            return Err(EmbedError::new(
+                E_NPKG_V3_UNAUTHENTICATED,
+                "refusing to hot-swap non-admitted Stage-1 kernel handle",
+            ));
+        }
+        let role = handle.role;
+        let old_region = self
+            .kernels
+            .get(&role)
+            .ok_or_else(|| {
+                EmbedError::new(
+                    E_STAGE1_TCB_ROLE_NOT_INSTALLED_FOR_HOTSWAP,
+                    format!("Stage-1 role `{role}` is not installed; install_verified first"),
+                )
+            })?
+            .sealed_region;
+        let cur_gen = self.generations.get(&role).copied().ok_or_else(|| {
+            EmbedError::new(
+                E_STAGE1_TCB_ROLE_NOT_INSTALLED_FOR_HOTSWAP,
+                format!("Stage-1 role `{role}` generation missing"),
+            )
+        })?;
+        let next_gen = cur_gen.checked_add(1).ok_or_else(|| {
+            EmbedError::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                "Stage-1 role generation overflow",
+            )
+        })?;
+        let new_state = mem
+            .region_state(handle.sealed_region.region_id())
+            .map_err(|e| EmbedError::new(E_STAGE1_TCB_SEAL_STATE_INVALID, e.message))?;
+        if !matches!(new_state, WxPageState::RxClean) {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                "replacement Stage-1 kernel region is not WxPageState::RxClean",
+            ));
+        }
+
+        mem.revoke_rx_region(old_region)
+            .map_err(|e| EmbedError::new(E_STAGE1_TCB_REVOKE_FAILED, e.message))?;
+
+        let new_symbol_name = handle.symbol_name.clone();
+        let new_package_blake3 = handle.package_blake3;
+        let new_exec_text_blake3 = handle.exec_text_blake3;
+        let new_sealed_region = handle.sealed_region;
+
+        let old = self.kernels.insert(role, handle).ok_or_else(|| {
+            EmbedError::new(
+                E_STAGE1_TCB_ROLE_NOT_INSTALLED_FOR_HOTSWAP,
+                format!("Stage-1 role `{role}` disappeared before atomic swap"),
+            )
+        })?;
+        let _ = self.generations.insert(role, next_gen);
+
+        Ok(Stage1HotSwapReceipt {
+            role,
+            old_symbol_name: old.symbol_name,
+            new_symbol_name,
+            old_package_blake3: old.package_blake3,
+            new_package_blake3,
+            old_exec_text_blake3: old.exec_text_blake3,
+            new_exec_text_blake3,
+            old_sealed_region: old.sealed_region,
+            new_sealed_region,
+            old_region_revoked: true,
+            generation: next_gen,
+        })
+    }
+
+    /// Looks up the Stage-0-admitted handle for `role`, failing closed with
+    /// [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if the role was never admitted.
+    pub fn lookup_verified(
+        &self,
+        role: Stage1TcbRole,
+    ) -> Result<&Stage1AdmittedKernelHandle, EmbedError> {
+        match self.policy {
+            Stage1DispatchPolicy::StrictNpkgV3Only => {}
+        }
+        self.kernels.get(&role).ok_or_else(|| {
+            EmbedError::new(
+                E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
+                format!("Stage-1 TCB role `{role}` is not Stage-0-admitted (zero Rust fallback)"),
+            )
+        })
+    }
+
+    /// Dispatches a Stage-0-admitted, `WxPageState::RxClean` 4-arg StoreWorld kernel via `mem`.
+    ///
+    /// Fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if `role` is not installed, or
+    /// [`E_STAGE1_TCB_SEAL_STATE_INVALID`] if its sealed RX region is no longer `RxClean`.
+    pub fn execute_admitted_4arg<M: Stage1SealedExec4ArgPort>(
+        &self,
+        role: Stage1TcbRole,
+        mem: &M,
+        args: &mut Stage1CallArgs<'_>,
+    ) -> Result<i64, EmbedError> {
+        let handle = self.lookup_verified(role)?;
+        match handle.policy {
+            Stage1DispatchPolicy::StrictNpkgV3Only => {}
+        }
+        if !handle.binding.admitted() || !handle.binding.spec_verified() {
+            return Err(EmbedError::new(
+                E_NPKG_V3_UNAUTHENTICATED,
+                "Stage-1 kernel handle is not spec_verified/admitted",
+            ));
+        }
+        let region_state = mem
+            .region_state(handle.sealed_region.region_id())
+            .map_err(|e| EmbedError::new(E_STAGE1_TCB_SEAL_STATE_INVALID, e.message))?;
+        if !matches!(region_state, WxPageState::RxClean) {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                format!("Stage-1 role `{role}` sealed RX region is not WxPageState::RxClean"),
+            ));
+        }
+        mem.invoke_sealed_4arg(
+            handle.sealed_region,
+            handle.symbol_exec_offset,
+            handle.symbol_size_bytes,
+            args,
+        )
+    }
+
+    /// Admits, RX-seals, installs, and immediately dispatches a Stage-1 TCB kernel in one
+    /// fail-closed Stage-0 -> Stage-1 boot call.
+    pub fn seal_and_dispatch_4arg<M: Stage1SealedExec4ArgPort>(
+        &mut self,
+        mem: &mut M,
+        pkg: &Stage1BootPackage<'_>,
+        args: &mut Stage1CallArgs<'_>,
+    ) -> Result<i64, EmbedError> {
+        let Stage1BootPackage {
+            role,
+            symbol_name,
+            npkg_bytes,
+            auth,
+            policy,
+        } = *pkg;
+        let handle = admit_stage1_tcb_kernel(mem, role, symbol_name, npkg_bytes, auth, policy)?;
+        self.install_verified(handle)?;
+        self.execute_admitted_4arg(role, mem, args)
+    }
+}
