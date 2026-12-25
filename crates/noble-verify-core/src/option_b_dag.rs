@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 //! Pure `#![no_std]` + `alloc` Option B C1 AST/DAG parser and verifier.
-use crate::{pqc_lms::encode_hex, recipe::*};
+use crate::{
+    pqc_lms::encode_hex,
+    recipe::{blake3_slices as b3s, *},
+};
 use alloc::{
     borrow::Cow,
     boxed::Box,
@@ -20,7 +23,13 @@ use noble_pcc_elf_core::{
         check_unique_key_not_present, scan_json_string_literal_bounded, verify_ndjson_line_frame,
         NdjsonCoreError, MAX_NDJSON_LINE_BYTES,
     },
-    tcb_parsers::{export_dag_parse_core::*, strict_json_core::*},
+    tcb_parsers::{
+        export_dag_parse_core::{
+            check_export_dag_axiom_whitelist_complete as chk_axw,
+            check_export_dag_decl_kind_and_binding as chk_dkb, ExportDagParseCoreError as Pce, *,
+        },
+        strict_json_core::*,
+    },
 };
 pub_strs!(
     OPTB_BASE_DECL_DIGEST_DOMAIN = "noble-pcc-optb-base-decl/v1",
@@ -107,6 +116,7 @@ type DMap = BMap<u64, B3>;
 type Lvl = OptionBNoStdLevelAst;
 type Ast = OptionBNoStdExprAst;
 type Ex = ExportExpr;
+type Elit = ExportLit;
 type Ed = ExportDecl;
 type Ek = ExportDeclKind;
 type Edd = ExportDeclDetail;
@@ -118,6 +128,22 @@ type Bi = BinderInfo;
 type Bl = ByteListLayout;
 type Cur<'a> = NdjsonCursor<'a>;
 type Ctx = ExportDeclDigestCtx;
+type Dag = ExportDag;
+type Bet = ByteEvalTerm;
+type Bee = ByteEvalEnv;
+type Dhm = DeclDetailHashMode;
+type Edv = OptionBNoStdExpectedDefValue;
+type Edf = OptionBNoStdExpectedDef;
+type Vpa = VerifiedPinnedAxiom;
+type Apd = AxiomPinnedExportDag;
+type Rr = ExportRecRule;
+type Ar = OptionBNoStdAuditReport;
+type Bd = NoStdOptionBBinding;
+type Bh = blake3::Hasher;
+use collect_expr_deps_in_env as cdeps;
+use compute_transitive_decl_digest_in_env as tdig_env;
+use strip_mdata_in_env as smdata;
+use verify_exact_ast_in_env as vast;
 const LVL_DOM: &[u8] = b"noble-pcc-optb-level/v1\0";
 const EXPR_DOM: &[u8] = b"noble-pcc-optb-expr/v2\0";
 const E_P: &str = E_NOSTD_OPTB_PARSE_INVALID;
@@ -162,6 +188,9 @@ fn po<T>(v: Option<T>, m: &str) -> R<T> {
 }
 fn pm<T, E>(r: Result<T, E>, m: &str) -> R<T> {
     r.map_err(|_| perr!(m))
+}
+fn pos(ks: &[&str], k: &str) -> Option<usize> {
+    ks.iter().position(|&x| x == k)
 }
 pub fn is_canonical_decimal_nat(s: &str) -> bool {
     is_canonical_nat_val_bytes(s.as_bytes())
@@ -245,6 +274,21 @@ impl<'a> Cur<'a> {
         check_ndjson_record_eof(self.b, self.p).map_err(|_| self.err("trailing tokens"))?;
         self.p = self.b.len();
         Ok(())
+    }
+    fn u(&mut self) -> R<u64> {
+        self.parse_u64()
+    }
+    fn sc(&mut self) -> R<Cow<'a, str>> {
+        self.parse_string_cow()
+    }
+    fn obj<F: FnMut(&mut Self, &str) -> R<()>>(&mut self, d: usize, f: F) -> R<usize> {
+        self.parse_object(d, f)
+    }
+    fn arr<F: FnMut(&mut Self, usize) -> R<()>>(&mut self, d: usize, f: F) -> R<usize> {
+        self.parse_array(d, f)
+    }
+    fn uv(&mut self, d: usize) -> R<Vec<u64>> {
+        self.parse_u64_vec(d)
     }
     fn skip_digits(&mut self, m: &str) -> R<()> {
         ensure!(self.peek().is_some_and(|b| b.is_ascii_digit()), self.err(m));
@@ -376,7 +420,6 @@ impl<'a> Cur<'a> {
             !(check_export_json_depth(d).is_err() && d > J_MAX),
             m(self.err("JSON depth"))
         );
-        self.skip_ws();
         self.expect_byte(op).map_err(m)?;
         self.skip_ws();
         if self.peek() == Some(cl) {
@@ -409,7 +452,7 @@ impl<'a> Cur<'a> {
     ) -> Result<usize, E> {
         let mut seen: Vec<B3> = Vec::with_capacity(6);
         self.delim(d, b'{', b'}', m, |c, _| {
-            let k = c.parse_string_cow().map_err(m)?;
+            let k = c.sc().map_err(m)?;
             let kh = blake3_bytes(k.as_bytes());
             check_unique_key_not_present(&seen, &kh)
                 .map_err(|_| m(c.err(&format!("DuplicateKey: duplicate JSON key `{k}`"))))?;
@@ -434,9 +477,9 @@ impl<'a> Cur<'a> {
     }
     pub fn parse_u64_pair(&mut self, d: usize) -> R<(u64, u64)> {
         let mut p = [0u64; 2];
-        let n = self.parse_array(d, |c, i| {
+        let n = self.arr(d, |c, i| {
             ensure!(i < 2, c.err("expected pair"));
-            p[i] = c.parse_u64()?;
+            p[i] = c.u()?;
             Ok(())
         })?;
         ensure!(n == 2, self.err("expected pair"));
@@ -444,8 +487,8 @@ impl<'a> Cur<'a> {
     }
     pub fn parse_u64_vec(&mut self, d: usize) -> R<Vec<u64>> {
         let mut out = Vec::new();
-        self.parse_array(d, |c, _| {
-            out.push(c.parse_u64()?);
+        self.arr(d, |c, _| {
+            out.push(c.u()?);
             Ok(())
         })?;
         Ok(out)
@@ -455,9 +498,9 @@ impl<'a> Cur<'a> {
         self.skip_ws();
         let nd = d + 1;
         match self.peek() {
-            Some(b'{') => self.parse_object(nd, |c, _| c.skip_value(nd)).map(|_| ()),
-            Some(b'[') => self.parse_array(nd, |c, _| c.skip_value(nd)).map(|_| ()),
-            Some(b'"') => self.parse_string_cow().map(|_| ()),
+            Some(b'{') => self.obj(nd, |c, _| c.skip_value(nd)).map(|_| ()),
+            Some(b'[') => self.arr(nd, |c, _| c.skip_value(nd)).map(|_| ()),
+            Some(b'"') => self.sc().map(|_| ()),
             Some(b't' | b'f') => self.parse_bool().map(|_| ()),
             Some(b'n') => self.parse_null(),
             Some(b'-' | b'0'..=b'9') => {
@@ -479,7 +522,7 @@ impl<'a> Cur<'a> {
 const SEG_STR: u8 = 1;
 const SEG_NUM: u8 = 2;
 #[derive(Clone, Copy, Debug, Default)]
-struct NameEntry {
+struct Ne {
     p: u32,
     k: u8,
     d: u16,
@@ -487,11 +530,11 @@ struct NameEntry {
     l: u32,
     n: u64,
 }
-fn fnv1a_name_key(p: u32, k: u8, bytes: &[u8]) -> u64 {
+fn fnv_key(p: u32, k: u8, bs: &[u8]) -> u64 {
     p.to_le_bytes()
         .into_iter()
         .chain(core::iter::once(k))
-        .chain(bytes.iter().copied())
+        .chain(bs.iter().copied())
         .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
             (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
         })
@@ -507,7 +550,7 @@ pub(crate) fn cmp_name_seg(ka: u8, sa: &str, na: u64, kb: u8, sb: &str, nb: u64)
 }
 #[derive(Clone, Debug)]
 pub struct ExportNameArena {
-    es: Vec<NameEntry>,
+    es: Vec<Ne>,
     sb: Vec<u8>,
     it: Vec<u32>,
     ds: Vec<u32>,
@@ -516,17 +559,17 @@ pub struct ExportNameArena {
 impl Na {
     fn new() -> Self {
         Self {
-            es: vec![NameEntry::default()],
+            es: vec![Ne::default()],
             sb: Vec::new(),
             it: vec![u32::MAX; 1024],
             ds: vec![0],
             sp: BMap::new(),
         }
     }
-    fn ent(&self, id: u32) -> NameEntry {
+    fn ent(&self, id: u32) -> Ne {
         self.es[id as usize]
     }
-    fn seg(&self, e: NameEntry) -> &str {
+    fn seg(&self, e: Ne) -> &str {
         core::str::from_utf8(&self.sb[e.o as usize..(e.o + e.l) as usize]).unwrap_or("")
     }
     fn rehash(&mut self) {
@@ -538,7 +581,7 @@ impl Na {
             } else {
                 &e.n.to_le_bytes()
             };
-            let mut s = (fnv1a_name_key(e.p, e.k, kb) as usize) & mask;
+            let mut s = (fnv_key(e.p, e.k, kb) as usize) & mask;
             while t[s] != u32::MAX {
                 s = (s + 1) & mask;
             }
@@ -550,7 +593,7 @@ impl Na {
     }
     fn probe(&self, p: u32, k: u8, b: &[u8], nv: u64) -> (usize, Option<u32>) {
         let mask = self.it.len() - 1;
-        let mut s = (fnv1a_name_key(p, k, b) as usize) & mask;
+        let mut s = (fnv_key(p, k, b) as usize) & mask;
         loop {
             let c = self.it[s];
             if c == u32::MAX {
@@ -586,7 +629,7 @@ impl Na {
             (0, 0)
         };
         let id = pm(u32::try_from(self.es.len()), "name count ovf")?;
-        self.es.push(NameEntry { p, k, d, o, l, n });
+        self.es.push(Ne { p, k, d, o, l, n });
         let (s, _) = self.probe(p, k, kb, n);
         self.it[s] = id;
         Ok(id)
@@ -678,7 +721,7 @@ impl Na {
         }
         ca.len().cmp(&cb.len())
     }
-    pub fn hash_into(&self, canon: u32, h: &mut blake3::Hasher) {
+    pub fn hash_into(&self, canon: u32, h: &mut Bh) {
         let ch = self.chain(canon);
         hash_u64(h, ch.len() as u64);
         for id in ch {
@@ -718,7 +761,7 @@ pub enum ExportLevel {
     Param(u32),
 }
 #[derive(Clone, Copy, Debug)]
-struct LevelRec {
+struct Lr {
     l: El,
     d: B3,
     n: u32,
@@ -777,7 +820,7 @@ pub enum ExportExpr {
         body: u64,
         nondep: bool,
     },
-    Lit(ExportLit),
+    Lit(Elit),
     Proj {
         type_name: u32,
         idx: u64,
@@ -788,7 +831,7 @@ pub enum ExportExpr {
     },
 }
 #[derive(Clone, Debug)]
-struct ExprRec {
+struct Er {
     e: Ex,
     d: B3,
 }
@@ -796,12 +839,12 @@ const CH_SH: usize = 16;
 const CH_SZ: usize = 1 << CH_SH;
 const MAX_DENSE_E: u64 = 16_777_216;
 #[derive(Clone, Debug, Default)]
-struct ChunkedExprMap {
-    dn: Vec<Arc<Vec<Option<ExprRec>>>>,
-    sp: BMap<u64, ExprRec>,
+struct Cem {
+    dn: Vec<Arc<Vec<Option<Er>>>>,
+    sp: BMap<u64, Er>,
 }
-impl ChunkedExprMap {
-    fn get(&self, id: &u64) -> Option<&ExprRec> {
+impl Cem {
+    fn get(&self, id: &u64) -> Option<&Er> {
         if *id < MAX_DENSE_E {
             if let Some(r) = self
                 .dn
@@ -814,7 +857,7 @@ impl ChunkedExprMap {
         }
         self.sp.get(id)
     }
-    fn insert(&mut self, id: u64, rec: ExprRec) -> Option<ExprRec> {
+    fn insert(&mut self, id: u64, rec: Er) -> Option<Er> {
         let (ci, si) = ((id as usize) >> CH_SH, (id as usize) & (CH_SZ - 1));
         if id >= MAX_DENSE_E || ci > self.dn.len() {
             return self.sp.insert(id, rec);
@@ -838,14 +881,8 @@ pub enum ExportDeclKind {
     Rec,
 }
 impl_str_enum!(ExportDeclKind, as_str {
-    Axiom => "axiom",
-    Def => "def",
-    Thm => "thm",
-    Opaque => "opaque",
-    Quot => "quot",
-    Ind => "ind",
-    Ctor => "ctor",
-    Rec => "rec",
+    Axiom => "axiom", Def => "def", Thm => "thm", Opaque => "opaque",
+    Quot => "quot", Ind => "ind", Ctor => "ctor", Rec => "rec",
 });
 impl Ek {
     pub(crate) const fn tag(self) -> u8 {
@@ -867,16 +904,10 @@ pub enum QuotKind {
     Ind,
 }
 impl_str_enum!(QuotKind, expected_name {
-    Type => "Quot",
-    Ctor => "Quot.mk",
-    Lift => "Quot.lift",
-    Ind => "Quot.ind",
+    Type => "Quot", Ctor => "Quot.mk", Lift => "Quot.lift", Ind => "Quot.ind",
 });
 impl_str_enum!(QuotKind, tag_str, parse_opt parse_opt {
-    Type => "type",
-    Ctor => "ctor",
-    Lift => "lift",
-    Ind => "ind",
+    Type => "type", Ctor => "ctor", Lift => "lift", Ind => "ind",
 });
 impl Qk {
     pub(crate) const fn tag(self) -> u8 {
@@ -885,11 +916,7 @@ impl Qk {
 }
 pub_structs! {
     #[derive(Copy)]
-    pub struct ExportRecRule {
-        ctor: u32,
-        nfields: u64,
-        rhs: u64,
-    }
+    pub struct ExportRecRule { ctor: u32, nfields: u64, rhs: u64 }
     pub struct ExportDecl {
         name: u32,
         kind: Ek,
@@ -931,7 +958,7 @@ pub enum ExportDeclDetail {
         num_indices: u64,
         num_motives: u64,
         num_minors: u64,
-        rules: Vec<ExportRecRule>,
+        rules: Vec<Rr>,
         k: bool,
     },
 }
@@ -939,39 +966,39 @@ impl Edd {
     pub(crate) fn as_ind(&self) -> Option<(u64, &[u32], &[u32], u64)> {
         match self {
             Self::Ind {
-                num_params,
+                num_params: p,
                 num_indices: _,
                 all,
                 ctors,
                 is_rec: _,
                 is_reflexive: _,
-                num_nested,
-            } => Some((*num_params, all, ctors, *num_nested)),
+                num_nested: n,
+            } => Some((*p, all, ctors, *n)),
             _ => None,
         }
     }
     pub(crate) fn as_ctor(&self) -> Option<(u32, u64, u64, u64)> {
         match self {
             Self::Ctor {
-                induct,
-                cidx,
-                num_params,
-                num_fields,
-            } => Some((*induct, *cidx, *num_params, *num_fields)),
+                induct: i,
+                cidx: c,
+                num_params: p,
+                num_fields: f,
+            } => Some((*i, *c, *p, *f)),
             _ => None,
         }
     }
-    pub(crate) fn as_rec(&self) -> Option<(&[u32], u64, &[ExportRecRule])> {
+    pub(crate) fn as_rec(&self) -> Option<(&[u32], u64, &[Rr])> {
         match self {
             Self::Rec {
                 all,
-                num_params,
+                num_params: p,
                 num_indices: _,
                 num_motives: _,
                 num_minors: _,
                 rules,
                 k: _,
-            } => Some((all, *num_params, rules)),
+            } => Some((all, *p, rules)),
             _ => None,
         }
     }
@@ -979,8 +1006,8 @@ impl Edd {
 #[derive(Clone, Debug)]
 pub struct ExportDag {
     names: Na,
-    lv: BMap<u64, LevelRec>,
-    ex: ChunkedExprMap,
+    lv: BMap<u64, Lr>,
+    ex: Cem,
     decls: BMap<u32, Ed>,
     decl_order: Vec<u32>,
     sibs: BMap<u32, Vec<u32>>,
@@ -999,13 +1026,13 @@ fn res_n(ns: &Na, id: u64, ctx: &str, ln: usize) -> R<u32> {
 fn res_ns(ns: &Na, ids: &[u64], ctx: &str, ln: usize) -> R<Vec<u32>> {
     ids.iter().map(|&id| res_n(ns, id, ctx, ln)).collect()
 }
-fn lk_lvl(lv: &BMap<u64, LevelRec>, nid: u64, rid: u64, ln: usize) -> R<LevelRec> {
+fn lk_lvl(lv: &BMap<u64, Lr>, nid: u64, rid: u64, ln: usize) -> R<Lr> {
     let r = lv.get(&rid).copied();
     check_export_dag_node_acyclic_ref(nid, rid, r.is_some())
         .map_err(|_| perr!(format!("bad level {rid} L{ln}")))?;
     req_f(r, "dangling level", ln)
 }
-fn lk_edig(ex: &ChunkedExprMap, nid: u64, rid: u64, ln: usize) -> R<B3> {
+fn lk_edig(ex: &Cem, nid: u64, rid: u64, ln: usize) -> R<B3> {
     let r = ex.get(&rid);
     check_export_dag_node_acyclic_ref(nid, rid, r.is_some())
         .map_err(|_| perr!(format!("bad expr {rid} L{ln}")))?;
@@ -1019,11 +1046,11 @@ fn ins_decl(ds: &mut BMap<u32, Ed>, ord: &mut Vec<u32>, ns: &Na, nm: u32, d: Ed)
     ord.push(nm);
     Ok(())
 }
-fn parse_u64s<const N: usize>(cur: &mut Cur<'_>, d: usize, keys: [&str; N]) -> R<[Option<u64>; N]> {
+fn parse_u64s<const N: usize>(cur: &mut Cur<'_>, d: usize, ks: [&str; N]) -> R<[Option<u64>; N]> {
     let mut vs = [None; N];
-    cur.parse_object(d, |fc, fk| match keys.iter().position(|&k| k == fk) {
+    cur.obj(d, |fc, fk| match pos(&ks, fk) {
         Some(p) => {
-            vs[p] = Some(fc.parse_u64()?);
+            vs[p] = Some(fc.u()?);
             Ok(())
         }
         None => fc.skip_value(d + 1),
@@ -1038,9 +1065,9 @@ fn parse_u64_and<T>(
     mut f: impl FnMut(&mut Cur<'_>) -> R<T>,
 ) -> R<(Option<u64>, Option<T>)> {
     let (mut a, mut b) = (None, None);
-    cur.parse_object(d, |fc, fk| match fk {
+    cur.obj(d, |fc, fk| match fk {
         k if k == k1 => {
-            a = Some(fc.parse_u64()?);
+            a = Some(fc.u()?);
             Ok(())
         }
         k if k == k2 => {
@@ -1054,7 +1081,7 @@ fn parse_u64_and<T>(
 fn parse_hints(c: &mut Cur<'_>, d: usize) -> R<Rh> {
     c.skip_ws();
     match c.peek() {
-        Some(b'"') => match c.parse_string_cow()?.as_ref() {
+        Some(b'"') => match c.sc()?.as_ref() {
             "abbrev" => Ok(Rh::Abbrev),
             "opaque" => Ok(Rh::Opaque),
             s => Err(c.err(&format!("bad hints `{s}`"))),
@@ -1071,19 +1098,16 @@ fn parse_hints(c: &mut Cur<'_>, d: usize) -> R<Rh> {
 }
 #[derive(Default)]
 struct DeclF {
-    // [isUnsafe, isRec, isReflexive, k]
     b: [bool; 4],
     ok: bool,
-    // [name, type, value, induct]
     o: [Option<u64>; 4],
-    // [numParams, numIndices, numFields, numMotives, numMinors, numNested, cidx]
     n: [u64; 7],
     lp: Option<Vec<u64>>,
     h: Option<Rh>,
     q: Option<Qk>,
     all: Vec<u64>,
     cs: Vec<u64>,
-    rs: Vec<ExportRecRule>,
+    rs: Vec<Rr>,
 }
 impl DeclF {
     fn field(&mut self, c: &mut Cur<'_>, k: &str, ns: &Na, d: usize, ln: usize) -> R<()> {
@@ -1099,32 +1123,32 @@ impl DeclF {
         ];
         const BK: [&str; 4] = ["isUnsafe", "isRec", "isReflexive", "k"];
         let d1 = d + 1;
-        if let Some(i) = OK.iter().position(|&x| x == k) {
-            self.o[i] = Some(c.parse_u64()?);
+        if let Some(i) = pos(&OK, k) {
+            self.o[i] = Some(c.u()?);
             return Ok(());
         }
-        if let Some(i) = NK.iter().position(|&x| x == k) {
-            self.n[i] = c.parse_u64()?;
+        if let Some(i) = pos(&NK, k) {
+            self.n[i] = c.u()?;
             return Ok(());
         }
-        if let Some(i) = BK.iter().position(|&x| x == k) {
+        if let Some(i) = pos(&BK, k) {
             self.b[i] = c.parse_bool()?;
             return Ok(());
         }
         match k {
-            "safety" => self.ok = c.parse_string_cow()?.as_ref() == "safe",
-            "levelParams" => self.lp = Some(c.parse_u64_vec(d1)?),
+            "safety" => self.ok = c.sc()?.as_ref() == "safe",
+            "levelParams" => self.lp = Some(c.uv(d1)?),
             "hints" => self.h = Some(parse_hints(c, d1)?),
             "kind" => {
-                let s = c.parse_string_cow()?;
+                let s = c.sc()?;
                 self.q = Some(Qk::parse_opt(&s).ok_or_else(|| c.err("bad quot"))?);
             }
-            "all" => self.all = c.parse_u64_vec(d1)?,
-            "ctors" => self.cs = c.parse_u64_vec(d1)?,
+            "all" => self.all = c.uv(d1)?,
+            "ctors" => self.cs = c.uv(d1)?,
             "rules" => {
-                c.parse_array(d1, |rc, _| {
+                c.arr(d1, |rc, _| {
                     let [r1, nf, rhs] = parse_u64s(rc, d + 2, ["ctor", "nfields", "rhs"])?;
-                    self.rs.push(ExportRecRule {
+                    self.rs.push(Rr {
                         ctor: res_n(ns, req_f(r1, "rec.ctor", ln)?, "rec.ctor", ln)?,
                         nfields: req_f(nf, "rec.nf", ln)?,
                         rhs: req_f(rhs, "rec.rhs", ln)?,
@@ -1142,7 +1166,7 @@ impl DeclF {
             req_f(self.lp, "levelParams", ln)?,
             hv.then_some(self.o[2]).flatten(),
         );
-        check_export_dag_decl_kind_and_binding(
+        chk_dkb(
             kind.tag(),
             self.b[0],
             self.ok,
@@ -1158,8 +1182,7 @@ impl DeclF {
             req_f(self.o[1], "type", ln)?,
             rns(&lps, ks)?,
         );
-        let [num_params, num_indices, num_fields, num_motives, num_minors, num_nested, cidx] =
-            self.n;
+        let [np, ni, nf, nmo, nmi, nn, cidx] = self.n;
         let detail = match kind {
             Ek::Axiom => Edd::Axiom,
             Ek::Def => Edd::Def {
@@ -1171,26 +1194,26 @@ impl DeclF {
                 quot_kind: req_f(self.q, "quot kind", ln)?,
             },
             Ek::Ind => Edd::Ind {
-                num_params,
-                num_indices,
+                num_params: np,
+                num_indices: ni,
                 all: rns(&self.all, "ind.all")?,
                 ctors: rns(&self.cs, "ind.ctors")?,
                 is_rec: self.b[1],
                 is_reflexive: self.b[2],
-                num_nested,
+                num_nested: nn,
             },
             Ek::Ctor => Edd::Ctor {
                 induct: rn(req_f(self.o[3], "ctor.ind", ln)?, "ctor.ind")?,
                 cidx,
-                num_params,
-                num_fields,
+                num_params: np,
+                num_fields: nf,
             },
             Ek::Rec => Edd::Rec {
                 all: rns(&self.all, "rec.all")?,
-                num_params,
-                num_indices,
-                num_motives,
-                num_minors,
+                num_params: np,
+                num_indices: ni,
+                num_motives: nmo,
+                num_minors: nmi,
                 rules: self.rs,
                 k: self.b[3],
             },
@@ -1209,7 +1232,7 @@ impl DeclF {
     }
     fn parse(cur: &mut Cur<'_>, kind: Ek, ns: &Na, hv: bool, d: usize) -> R<(u32, Ed)> {
         let (ln, mut f) = (cur.ln, Self::default());
-        cur.parse_object(d, |c, k| f.field(c, k, ns, d, ln))?;
+        cur.obj(d, |c, k| f.field(c, k, ns, d, ln))?;
         f.finish(kind, ns, hv, ln)
     }
 }
@@ -1227,10 +1250,10 @@ impl Ctx {
 #[derive(Clone)]
 pub(crate) struct ByteEvalEnv {
     vi: u64,
-    ve: Option<Rc<ByteEvalEnv>>,
-    p: Option<Rc<ByteEvalEnv>>,
+    ve: Option<Rc<Bee>>,
+    p: Option<Rc<Bee>>,
 }
-pub(crate) type ByteEvalTerm = (u64, Option<Rc<ByteEvalEnv>>);
+pub(crate) type ByteEvalTerm = (u64, Option<Rc<Bee>>);
 pub(crate) fn validate_ind_block_decls(
     ds: &BMap<u32, Ed>,
     bt: &[u32],
@@ -1281,7 +1304,7 @@ pub(crate) trait AstEnvView {
     fn name_matches_dotted(&self, name: u32, expected: &str) -> bool;
     fn lookup_dotted_view(&self, dotted: &str) -> Option<u32>;
     fn display_name_view(&self, name: u32) -> String;
-    fn hash_name_view(&self, name: u32, h: &mut blake3::Hasher);
+    fn hash_name_view(&self, name: u32, h: &mut Bh);
     fn cmp_names_view(&self, a: u32, b: u32) -> Ordering;
     fn cached_expr_digest_view(&self, id: u64) -> Option<B3>;
     fn level_matches_nat_view(&self, mut id: u64, mut rem: u64) -> bool {
@@ -1298,7 +1321,7 @@ pub(crate) trait AstEnvView {
         self.get_level_view(id) == Some(El::Zero)
     }
 }
-impl AstEnvView for ExportDag {
+impl AstEnvView for Dag {
     fn get_level_view(&self, id: u64) -> Option<El> {
         self.get_level(id)
     }
@@ -1320,7 +1343,7 @@ impl AstEnvView for ExportDag {
     fn display_name_view(&self, n: u32) -> String {
         self.names.display(n)
     }
-    fn hash_name_view(&self, n: u32, h: &mut blake3::Hasher) {
+    fn hash_name_view(&self, n: u32, h: &mut Bh) {
         self.names.hash_into(n, h);
     }
     fn cmp_names_view(&self, a: u32, b: u32) -> Ordering {
@@ -1333,18 +1356,14 @@ impl AstEnvView for ExportDag {
         self.level_nat_val(id) == Some(exp)
     }
 }
-fn hash_lvl(
-    lvl: El,
-    mut ld: impl FnMut(u64) -> R<B3>,
-    hn: impl Fn(u32, &mut blake3::Hasher),
-) -> R<B3> {
+fn hash_lvl(lvl: El, mut ld: impl FnMut(u64) -> R<B3>, hn: impl Fn(u32, &mut Bh)) -> R<B3> {
     Ok(match lvl {
-        El::Zero => blake3_slices(&[LVL_DOM, b"zero"]),
-        El::Succ(a) => blake3_slices(&[LVL_DOM, b"succ:", &ld(a)?]),
-        El::Max(a, b) => blake3_slices(&[LVL_DOM, b"max:", &ld(a)?, &ld(b)?]),
-        El::IMax(a, b) => blake3_slices(&[LVL_DOM, b"imax:", &ld(a)?, &ld(b)?]),
+        El::Zero => b3s(&[LVL_DOM, b"zero"]),
+        El::Succ(a) => b3s(&[LVL_DOM, b"succ:", &ld(a)?]),
+        El::Max(a, b) => b3s(&[LVL_DOM, b"max:", &ld(a)?, &ld(b)?]),
+        El::IMax(a, b) => b3s(&[LVL_DOM, b"imax:", &ld(a)?, &ld(b)?]),
         El::Param(nm) => {
-            let mut h = blake3::Hasher::new();
+            let mut h = Bh::new();
             hash_slices(&mut h, &[LVL_DOM, b"param:"]);
             hn(nm, &mut h);
             *h.finalize().as_bytes()
@@ -1356,19 +1375,19 @@ fn hash_expr<C>(
     ctx: &mut C,
     mut hl: impl FnMut(&mut C, u64) -> R<B3>,
     mut he: impl FnMut(&mut C, u64) -> R<B3>,
-    hn: impl Fn(u32, &mut blake3::Hasher),
+    hn: impl Fn(u32, &mut Bh),
 ) -> R<B3> {
     macro_rules! b2 {
         ($t:expr, $a:expr, $b:expr) => {
-            blake3_slices(&[EXPR_DOM, $t, &he(ctx, *$a)?, &he(ctx, *$b)?])
+            b3s(&[EXPR_DOM, $t, &he(ctx, *$a)?, &he(ctx, *$b)?])
         };
     }
     Ok(match expr {
         Ex::MData { inner } => he(ctx, *inner)?,
-        Ex::BVar(v) => blake3_slices(&[EXPR_DOM, b"bvar:", &v.to_le_bytes()]),
-        Ex::Sort(l) => blake3_slices(&[EXPR_DOM, b"sort:", &hl(ctx, *l)?]),
+        Ex::BVar(v) => b3s(&[EXPR_DOM, b"bvar:", &v.to_le_bytes()]),
+        Ex::Sort(l) => b3s(&[EXPR_DOM, b"sort:", &hl(ctx, *l)?]),
         Ex::Const { name, us } => {
-            let mut h = blake3::Hasher::new();
+            let mut h = Bh::new();
             hash_slices(&mut h, &[EXPR_DOM, b"const:"]);
             hn(*name, &mut h);
             hash_u64(&mut h, us.len() as u64);
@@ -1399,7 +1418,7 @@ fn hash_expr<C>(
             val,
             body,
             nondep: _,
-        } => blake3_slices(&[
+        } => b3s(&[
             EXPR_DOM,
             b"let:",
             &he(ctx, *ty)?,
@@ -1407,34 +1426,34 @@ fn hash_expr<C>(
             &he(ctx, *body)?,
         ]),
         Ex::Proj {
-            type_name,
+            type_name: tn,
             idx,
-            struct_expr,
+            struct_expr: se,
         } => {
-            let (sh, mut h) = (he(ctx, *struct_expr)?, blake3::Hasher::new());
+            let (sh, mut h) = (he(ctx, *se)?, Bh::new());
             hash_slices(&mut h, &[EXPR_DOM, b"proj:"]);
-            hn(*type_name, &mut h);
+            hn(*tn, &mut h);
             hash_u64(&mut h, *idx);
             h.update(&sh);
             *h.finalize().as_bytes()
         }
         Ex::Lit(lit) => {
             let (t, s): (&[u8], &str) = match lit {
-                ExportLit::NatVal(s) => (b"nat:", s),
-                ExportLit::StrVal(s) => (b"str:", s),
+                Elit::NatVal(s) => (b"nat:", s),
+                Elit::StrVal(s) => (b"str:", s),
             };
-            blake3_slices(&[EXPR_DOM, t, &(s.len() as u64).to_le_bytes(), s.as_bytes()])
+            b3s(&[EXPR_DOM, t, &(s.len() as u64).to_le_bytes(), s.as_bytes()])
         }
     })
 }
 pub(crate) struct DeclHasher<'a, E: AstEnvView + ?Sized> {
     pub(crate) env: &'a E,
-    pub(crate) h: blake3::Hasher,
+    pub(crate) h: Bh,
     lm: &'a mut DMap,
     em: &'a mut DMap,
 }
 impl<'a, E: AstEnvView + ?Sized> DeclHasher<'a, E> {
-    pub(crate) fn new(env: &'a E, h: blake3::Hasher, lm: &'a mut DMap, em: &'a mut DMap) -> Self {
+    pub(crate) fn new(env: &'a E, h: Bh, lm: &'a mut DMap, em: &'a mut DMap) -> Self {
         Self { env, h, lm, em }
     }
     fn u(&mut self, b: &[u8]) {
@@ -1456,7 +1475,7 @@ impl<'a, E: AstEnvView + ?Sized> DeclHasher<'a, E> {
         let d = expr_merkle(self.env, id, self.lm, self.em, 0)?;
         self.u(&d);
         if let Some(ds) = deps.as_deref_mut() {
-            collect_expr_deps_in_env(self.env, id, false, ds)?;
+            cdeps(self.env, id, false, ds)?;
         }
         Ok(())
     }
@@ -1469,18 +1488,18 @@ impl<'a, E: AstEnvView + ?Sized> DeclHasher<'a, E> {
     ) -> R<()> {
         let Ed {
             name: _,
-            kind,
-            ref level_params,
-            type_expr,
-            value_expr,
+            kind: k,
+            level_params: ref lps,
+            type_expr: te,
+            value_expr: ve,
             detail: _,
         } = *d;
         hash_cstr(&mut self.h, dom);
-        hash_cstr(&mut self.h, kind.as_str());
+        hash_cstr(&mut self.h, k.as_str());
         self.nm(id);
-        self.names(level_params);
-        self.expr(type_expr, deps)?;
-        match value_expr {
+        self.names(lps);
+        self.expr(te, deps)?;
+        match ve {
             Some(v) => {
                 self.u(&[1]);
                 self.expr(v, deps)?;
@@ -1497,15 +1516,17 @@ impl<'a, E: AstEnvView + ?Sized> DeclHasher<'a, E> {
     pub(crate) fn detail(
         &mut self,
         det: &Edd,
-        mode: DeclDetailHashMode,
+        mode: Dhm,
         deps: &mut Option<&mut BSet<u32>>,
     ) -> R<()> {
-        use DeclDetailHashMode as M;
-        let (mc, optb) = (matches!(mode, M::MeaningClosure), matches!(mode, M::OptB));
+        let (mc, optb) = (
+            matches!(mode, Dhm::MeaningClosure),
+            matches!(mode, Dhm::OptB),
+        );
         let tag = |o: &'static [u8], n: &'static [u8], m: &'static [u8]| match mode {
-            M::OptB => o,
-            M::MeaningClosure => m,
-            M::Nld1Closure => n,
+            Dhm::OptB => o,
+            Dhm::MeaningClosure => m,
+            Dhm::Nld1Closure => n,
         };
         match det {
             Edd::Axiom => self.u(tag(b"detail:none\0", b"detail:axiom\0", b"axiom")),
@@ -1527,66 +1548,66 @@ impl<'a, E: AstEnvView + ?Sized> DeclHasher<'a, E> {
                     hash_u32(&mut self.h, v);
                 }
             }
-            Edd::Quot { quot_kind } => {
+            Edd::Quot { quot_kind: q } => {
                 self.u(tag(b"detail:quot\0", b"detail:quot\0", b"quot"));
                 if optb {
-                    hash_cstr(&mut self.h, quot_kind.tag_str());
+                    hash_cstr(&mut self.h, q.tag_str());
                 } else {
-                    self.u(&[quot_kind.tag()]);
+                    self.u(&[q.tag()]);
                 }
             }
             Edd::Ind {
-                num_params,
-                num_indices,
+                num_params: np,
+                num_indices: ni,
                 all,
-                ctors,
-                is_rec,
-                is_reflexive,
-                num_nested,
+                ctors: cs,
+                is_rec: ir,
+                is_reflexive: iref,
+                num_nested: nn,
             } => {
                 self.u(if mc { b"ind" } else { b"detail:ind\0" });
-                self.u64s(&[*num_params, *num_indices]);
+                self.u64s(&[*np, *ni]);
                 if mc {
                     self.names(all);
-                    self.names(ctors);
+                    self.names(cs);
                 }
-                self.u(&[u8::from(*is_rec), u8::from(*is_reflexive)]);
-                self.u64(*num_nested);
+                self.u(&[u8::from(*ir), u8::from(*iref)]);
+                self.u64(*nn);
                 if !mc {
                     self.names(all);
-                    self.names(ctors);
+                    self.names(cs);
                 }
             }
             Edd::Ctor {
-                induct,
-                cidx,
-                num_params,
-                num_fields,
+                induct: i,
+                cidx: c,
+                num_params: p,
+                num_fields: f,
             } => {
                 self.u(if mc { b"ctor" } else { b"detail:ctor\0" });
-                self.nm(*induct);
-                self.u64s(&[*cidx, *num_params, *num_fields]);
+                self.nm(*i);
+                self.u64s(&[*c, *p, *f]);
             }
             Edd::Rec {
                 all,
-                num_params,
-                num_indices,
-                num_motives,
-                num_minors,
-                rules,
+                num_params: np,
+                num_indices: ni,
+                num_motives: nmo,
+                num_minors: nmi,
+                rules: rs,
                 k,
             } => {
                 self.u(if mc { b"rec" } else { b"detail:rec\0" });
                 if mc {
                     self.names(all);
                 }
-                self.u64s(&[*num_params, *num_indices, *num_motives, *num_minors]);
+                self.u64s(&[*np, *ni, *nmo, *nmi]);
                 self.u(&[u8::from(*k)]);
                 if !mc {
                     self.names(all);
                 }
-                self.u64(rules.len() as u64);
-                for &ExportRecRule { ctor, nfields, rhs } in rules {
+                self.u64(rs.len() as u64);
+                for &Rr { ctor, nfields, rhs } in rs {
                     self.nm(ctor);
                     self.u64(nfields);
                     self.expr(rhs, deps)?;
@@ -1595,7 +1616,7 @@ impl<'a, E: AstEnvView + ?Sized> DeclHasher<'a, E> {
         }
         Ok(())
     }
-    pub(crate) fn full(&mut self, dom: &str, id: u32, d: &Ed, mode: DeclDetailHashMode) -> R<()> {
+    pub(crate) fn full(&mut self, dom: &str, id: u32, d: &Ed, mode: Dhm) -> R<()> {
         self.header(dom, id, d, &mut None)?;
         self.detail(&d.detail, mode, &mut None)
     }
@@ -1672,11 +1693,11 @@ pub(crate) fn compute_transitive_decl_digest_in_env<E: AstEnvView + ?Sized>(
     ctx.authorized.insert(nm);
     let mut deps = BSet::new();
     let mut h = {
-        let mut dh = DeclHasher::new(env, blake3::Hasher::new(), lm, em);
+        let mut dh = DeclHasher::new(env, Bh::new(), lm, em);
         let mut od = Some(&mut deps);
         dh.header(OPTB_BASE_DECL_DIGEST_DOMAIN, nm, decl, &mut od)?;
         if det {
-            dh.detail(&decl.detail, DeclDetailHashMode::OptB, &mut od)?;
+            dh.detail(&decl.detail, Dhm::OptB, &mut od)?;
         }
         if let Some(sibs) = env.inductive_siblings_view(nm) {
             for &sib in sibs {
@@ -1699,7 +1720,7 @@ pub(crate) fn compute_transitive_decl_digest_in_env<E: AstEnvView + ?Sized>(
                     dh.names(slps);
                     dh.expr(*sty, &mut od)?;
                     if det {
-                        dh.detail(sdet, DeclDetailHashMode::OptB, &mut od)?;
+                        dh.detail(sdet, Dhm::OptB, &mut od)?;
                     }
                 }
             }
@@ -1720,8 +1741,7 @@ pub(crate) fn compute_transitive_decl_digest_in_env<E: AstEnvView + ?Sized>(
     hash_u64(&mut h, ord.len() as u64);
     for dep in ord {
         if env.get_decl_view(dep).is_some() {
-            let (dd, dc) =
-                compute_transitive_decl_digest_in_env(env, dep, ctx, lm, em, depth + 1, det)?;
+            let (dd, dc) = tdig_env(env, dep, ctx, lm, em, depth + 1, det)?;
             cyc |= dc;
             h.update(b"dep:");
             env.hash_name_view(dep, &mut h);
@@ -1753,9 +1773,9 @@ impl<'a, E: AstEnvView + ?Sized, F: Fn(u32, &str) -> R<()>> ByteEval<'a, E, F> {
     fn expr(&self, id: u64) -> Option<&Ex> {
         self.env.get_expr_view(id)
     }
-    fn res(&self, mut id: u64, mut le: Option<Rc<ByteEvalEnv>>, lets: bool) -> R<ByteEvalTerm> {
+    fn res(&self, mut id: u64, mut le: Option<Rc<Bee>>, lets: bool) -> R<Bet> {
         for _ in 0..=D_MAX {
-            id = strip_mdata_in_env(self.env, id);
+            id = smdata(self.env, id);
             let e = self.expr(id);
             if let Some(Ex::BVar(idx)) = e {
                 let mut s = usize::try_from(*idx).map_err(|_| aerr!("BVar ovf"))?;
@@ -1774,7 +1794,7 @@ impl<'a, E: AstEnvView + ?Sized, F: Fn(u32, &str) -> R<()>> ByteEval<'a, E, F> {
                 nondep: _,
             }) = e.filter(|_| lets)
             {
-                le = Some(Rc::new(ByteEvalEnv {
+                le = Some(Rc::new(Bee {
                     vi: *val,
                     ve: le.clone(),
                     p: le,
@@ -1786,7 +1806,7 @@ impl<'a, E: AstEnvView + ?Sized, F: Fn(u32, &str) -> R<()>> ByteEval<'a, E, F> {
         }
         Err(aerr!("lexical depth"))
     }
-    fn spine(&self, t: ByteEvalTerm, lets: bool) -> R<(u64, Vec<ByteEvalTerm>)> {
+    fn spine(&self, t: Bet, lets: bool) -> R<(u64, Vec<Bet>)> {
         let (mut id, mut le, mut a) = (t.0, t.1, Vec::with_capacity(8));
         for _ in 0..=D_MAX {
             (id, le) = self.res(id, le, lets)?;
@@ -1806,7 +1826,7 @@ impl<'a, E: AstEnvView + ?Sized, F: Fn(u32, &str) -> R<()>> ByteEval<'a, E, F> {
             _ => None,
         }
     }
-    fn expect(&self, t: &ByteEvalTerm, exp: &str, ar: usize, lets: bool) -> R<Vec<ByteEvalTerm>> {
+    fn expect(&self, t: &Bet, exp: &str, ar: usize, lets: bool) -> R<Vec<Bet>> {
         let (hd, a) = self.spine(t.clone(), lets)?;
         let Some(Ex::Const { name, us }) = self.expr(hd) else {
             return Err(aerr!(format!("expected `{exp}`")));
@@ -1822,24 +1842,24 @@ impl<'a, E: AstEnvView + ?Sized, F: Fn(u32, &str) -> R<()>> ByteEval<'a, E, F> {
         self.chk(*name, exp)?;
         Ok(a)
     }
-    fn exp(&self, t: &ByteEvalTerm, n: &str, a: usize) -> R<Vec<ByteEvalTerm>> {
+    fn exp(&self, t: &Bet, n: &str, a: usize) -> R<Vec<Bet>> {
         self.expect(t, n, a, !self.strict)
     }
-    fn velem(&self, t: &ByteEvalTerm, l: Bl, lets: bool) -> R<()> {
+    fn velem(&self, t: &Bet, l: Bl, lets: bool) -> R<()> {
         match l {
             Bl::FlatU8 => self.expect(t, "UInt8", 0, lets).map(|_| ()),
             Bl::ChunkedListU8 => self.vlist(t, Bl::FlatU8, lets),
         }
     }
-    pub(crate) fn vlist(&self, t: &ByteEvalTerm, l: Bl, lets: bool) -> R<()> {
+    pub(crate) fn vlist(&self, t: &Bet, l: Bl, lets: bool) -> R<()> {
         let a = self.expect(t, "List", 1, lets)?;
         self.velem(&a[0], l, lets)
     }
-    fn nat(&self, t: &ByteEvalTerm) -> R<String> {
+    fn nat(&self, t: &Bet) -> R<String> {
         let az = !self.strict;
         let (nid, _) = self.res(t.0, t.1.clone(), az)?;
         match self.expr(nid) {
-            Some(Ex::Lit(ExportLit::NatVal(s))) if is_canonical_decimal_nat(s) => Ok(s.clone()),
+            Some(Ex::Lit(Elit::NatVal(s))) if is_canonical_decimal_nat(s) => Ok(s.clone()),
             Some(Ex::Const { name, us: _ }) if az && self.is(*name, "Nat.zero") => {
                 self.chk(*name, "Nat.zero")?;
                 Ok("0".to_string())
@@ -1861,7 +1881,7 @@ impl<'a, E: AstEnvView + ?Sized, F: Fn(u32, &str) -> R<()>> ByteEval<'a, E, F> {
         let (lets, mut out, mut st, mut n) = (
             !self.strict,
             Vec::new(),
-            vec![((root, None::<Rc<ByteEvalEnv>>), layout)],
+            vec![((root, None::<Rc<Bee>>), layout)],
             0usize,
         );
         while let Some((raw, cl)) = st.pop() {
@@ -1878,7 +1898,7 @@ impl<'a, E: AstEnvView + ?Sized, F: Fn(u32, &str) -> R<()>> ByteEval<'a, E, F> {
                 }) = self.expr(id)
                 {
                     self.vlist(&(*ty, None), cl, false)?;
-                    let b = Some(Rc::new(ByteEvalEnv {
+                    let b = Some(Rc::new(Bee {
                         vi: *val,
                         ve: le.clone(),
                         p: le,
@@ -1942,12 +1962,12 @@ impl<'a, E: AstEnvView + ?Sized, F: Fn(u32, &str) -> R<()>> ByteEval<'a, E, F> {
         }
         Ok(out)
     }
-    fn dec_u8(&self, mut c: ByteEvalTerm) -> R<u8> {
+    fn dec_u8(&self, mut c: Bet) -> R<u8> {
         let lets = !self.strict;
         for step in 0..16 {
             c = self.res(c.0, c.1, lets)?;
             if lets || step > 0 {
-                if let Some(Ex::Lit(ExportLit::NatVal(s))) = self.expr(c.0) {
+                if let Some(Ex::Lit(Elit::NatVal(s))) = self.expr(c.0) {
                     return s.parse().map_err(|_| aerr!("byte OOB"));
                 }
             }
@@ -1995,7 +2015,7 @@ impl<'a, E: AstEnvView + ?Sized, F: Fn(u32, &str) -> R<()>> ByteEval<'a, E, F> {
                 let (wh, wa) = self.spine(a[0].clone(), true)?;
                 if wa.is_empty() {
                     req_a!(
-                        matches!(self.expr(wh), Some(Ex::Lit(ExportLit::NatVal(s))) if s == "8"),
+                        matches!(self.expr(wh), Some(Ex::Lit(Elit::NatVal(s))) if s == "8"),
                         "BitVec width != 8"
                     );
                 } else {
@@ -2033,19 +2053,19 @@ impl_getters!(ExportDag {
     copy top_level_decl_count: usize,
     copy raw_blake3: B3,
 });
-impl ExportDag {
+impl Dag {
     pub fn new_empty() -> Self {
         Self {
             names: Na::new(),
             lv: BMap::from([(
                 0,
-                LevelRec {
+                Lr {
                     l: El::Zero,
-                    d: blake3_slices(&[LVL_DOM, b"zero"]),
+                    d: b3s(&[LVL_DOM, b"zero"]),
                     n: 0,
                 },
             )]),
-            ex: ChunkedExprMap::default(),
+            ex: Cem::default(),
             decls: BMap::new(),
             decl_order: Vec::new(),
             sibs: BMap::new(),
@@ -2118,7 +2138,7 @@ impl ExportDag {
             ("ctor", Ek::Ctor, false),
             ("rec", Ek::Rec, false),
         ];
-        let tk = cur.parse_object(0, |c, k| {
+        let tk = cur.obj(0, |c, k| {
             if let Some(&(_, dk, hv)) = DK.iter().find(|&&(s, _, _)| s == k) {
                 dm = true;
                 let (nm, d) = DeclF::parse(c, dk, ns, hv, 1)?;
@@ -2133,30 +2153,29 @@ impl ExportDag {
                 "meta" => {
                     hm = true;
                     let mut v = None;
-                    c.parse_object(1, |mc, mk| {
+                    c.obj(1, |mc, mk| {
                         if mk != "format" {
                             return mc.skip_value(2);
                         }
-                        mc.parse_object(2, |fc, fk| {
+                        mc.obj(2, |fc, fk| {
                             if fk != "version" {
                                 return fc.skip_value(3);
                             }
-                            v = Some(fc.parse_string_cow()?.into_owned());
+                            v = Some(fc.sc()?.into_owned());
                             Ok(())
                         })
                         .map(|_| ())
                     })?;
                     *fver = Some(rq!(v, "meta.format.version"));
                 }
-                "in" => nid = Some(c.parse_u64()?),
-                "il" => lid = Some(c.parse_u64()?),
-                "ie" => eid = Some(c.parse_u64()?),
-                "bvar" => ee = Some(Ex::BVar(c.parse_u64()?)),
-                "sort" => ee = Some(Ex::Sort(c.parse_u64()?)),
+                "in" => nid = Some(c.u()?),
+                "il" => lid = Some(c.u()?),
+                "ie" => eid = Some(c.u()?),
+                "bvar" => ee = Some(Ex::BVar(c.u()?)),
+                "sort" => ee = Some(Ex::Sort(c.u()?)),
                 "str" => {
-                    let (pre, tail) = parse_u64_and(c, 1, "pre", "str", |x| {
-                        Ok(x.parse_string_cow()?.into_owned())
-                    })?;
+                    let (pre, tail) =
+                        parse_u64_and(c, 1, "pre", "str", |x| Ok(x.sc()?.into_owned()))?;
                     let (pid, ts) = (rq!(pre, "str.pre"), rq!(tail, "str.str"));
                     let popt = ns.get_by_export_id(pid);
                     check_parent_ref_strictly_prior(nid.unwrap_or(0), pid, popt.is_some())
@@ -2177,11 +2196,11 @@ impl ExportDag {
                     )?);
                 }
                 "succ" | "max" | "imax" | "param" => {
-                    let cur_id = lid.unwrap_or(0);
+                    let cid = lid.unwrap_or(0);
                     let (l, n) = match k {
                         "succ" => {
-                            let a = c.parse_u64()?;
-                            let nv = lk_lvl(lv, cur_id, a, ln)?.n;
+                            let a = c.u()?;
+                            let nv = lk_lvl(lv, cid, a, ln)?.n;
                             (
                                 El::Succ(a),
                                 if nv < u32::MAX - 1 { nv + 1 } else { u32::MAX },
@@ -2198,20 +2217,20 @@ impl ExportDag {
                                 u32::MAX,
                             )
                         }
-                        _ => (El::Param(res_n(ns, c.parse_u64()?, "param", ln)?), u32::MAX),
+                        _ => (El::Param(res_n(ns, c.u()?, "param", ln)?), u32::MAX),
                     };
-                    lrec = Some(LevelRec {
+                    lrec = Some(Lr {
                         l,
                         d: hash_lvl(
                             l,
-                            |r| Ok(lk_lvl(lv, cur_id, r, ln)?.d),
+                            |r| Ok(lk_lvl(lv, cid, r, ln)?.d),
                             |x, h| ns.hash_into(x, h),
                         )?,
                         n,
                     });
                 }
                 "const" => {
-                    let (n, u) = parse_u64_and(c, 1, "name", "us", |x| x.parse_u64_vec(2))?;
+                    let (n, u) = parse_u64_and(c, 1, "name", "us", |x| x.uv(2))?;
                     ee = Some(Ex::Const {
                         name: res_n(ns, rq!(n, "const.name"), "const", ln)?,
                         us: rq!(u, "const.us"),
@@ -2232,26 +2251,26 @@ impl ExportDag {
                 }
                 "lam" | "forallE" | "letE" => {
                     let (mut u, mut bi, mut nd) = ([None; 4], Bi::Default, false);
-                    c.parse_object(1, |xc, xk| match xk {
-                        "name" | "type" | "value" | "body" => {
-                            let p = ["name", "type", "value", "body"]
-                                .iter()
-                                .position(|&x| x == xk)
-                                .unwrap_or(0);
-                            u[p] = Some(xc.parse_u64()?);
-                            Ok(())
+                    c.obj(1, |xc, xk| {
+                        match pos(&["name", "type", "value", "body"], xk) {
+                            Some(p) => {
+                                u[p] = Some(xc.u()?);
+                                Ok(())
+                            }
+                            None => match xk {
+                                "binderInfo" => {
+                                    let s = xc.sc()?;
+                                    bi = Bi::parse_opt(&s)
+                                        .ok_or_else(|| perr!(format!("bad binderInfo `{s}`")))?;
+                                    Ok(())
+                                }
+                                "nondep" => {
+                                    nd = xc.parse_bool()?;
+                                    Ok(())
+                                }
+                                _ => xc.skip_value(2),
+                            },
                         }
-                        "binderInfo" => {
-                            let s = xc.parse_string_cow()?;
-                            bi = Bi::parse_opt(&s)
-                                .ok_or_else(|| perr!(format!("bad binderInfo `{s}`")))?;
-                            Ok(())
-                        }
-                        "nondep" => {
-                            nd = xc.parse_bool()?;
-                            Ok(())
-                        }
-                        _ => xc.skip_value(2),
                     })?;
                     let (ty, body, bn) = (
                         rq!(u[1], k),
@@ -2292,7 +2311,7 @@ impl ExportDag {
                     });
                 }
                 "natVal" | "strVal" => {
-                    let (s, is_n) = (c.parse_string_cow()?.into_owned(), k == "natVal");
+                    let (s, is_n) = (c.sc()?.into_owned(), k == "natVal");
                     if is_n {
                         req_o!(
                             is_canonical_decimal_nat(&s),
@@ -2301,22 +2320,22 @@ impl ExportDag {
                         );
                     }
                     ee = Some(Ex::Lit(if is_n {
-                        ExportLit::NatVal(s)
+                        Elit::NatVal(s)
                     } else {
-                        ExportLit::StrVal(s)
+                        Elit::StrVal(s)
                     }));
                 }
                 "inductive" => {
                     dm = true;
                     let (mut blk, mut bt, mut bm, mut f) =
                         (false, Vec::new(), Vec::new(), DeclF::default());
-                    c.parse_object(1, |ic, ik| match ik {
+                    c.obj(1, |ic, ik| match ik {
                         "types" | "recs" | "ctors" => ic
-                            .parse_array(2, |ac, _| {
+                            .arr(2, |ac, _| {
                                 if ik == "ctors" {
                                     ac.skip_ws();
                                     if ac.peek() != Some(b'{') {
-                                        f.cs.push(ac.parse_u64()?);
+                                        f.cs.push(ac.u()?);
                                         return Ok(());
                                     }
                                 }
@@ -2338,15 +2357,8 @@ impl ExportDag {
                         _ => f.field(ic, ik, ns, 1, ln),
                     })?;
                     if blk {
-                        check_export_dag_decl_kind_and_binding(
-                            Ek::Ind.tag(),
-                            f.b[0],
-                            false,
-                            false,
-                            0,
-                            false,
-                        )
-                        .map_err(|_| perr!(format!("unsafe ind L{ln}")))?;
+                        chk_dkb(Ek::Ind.tag(), f.b[0], false, false, 0, false)
+                            .map_err(|_| perr!(format!("unsafe ind L{ln}")))?;
                         validate_ind_block_decls(ds, &bt, &bm)
                             .map_err(|m| perr!(format!("{m} L{ln}")))?;
                         for t in bt {
@@ -2383,7 +2395,7 @@ impl ExportDag {
                     |n, h| ns.hash_into(n, h),
                 )?;
                 req_p!(
-                    tk == 2 && ex.insert(i, ExprRec { e, d }).is_none(),
+                    tk == 2 && ex.insert(i, Er { e, d }).is_none(),
                     format!("bad/dup ie {i}")
                 );
             }
@@ -2403,7 +2415,7 @@ impl ExportDag {
         self.ex.get(&id).map(|r| &r.e)
     }
     pub fn strip_mdata_id(&self, id: u64) -> R<u64> {
-        Ok(strip_mdata_in_env(self, id))
+        Ok(smdata(self, id))
     }
     pub fn get_decl(&self, name: u32) -> Option<&Ed> {
         self.decls.get(&name)
@@ -2430,7 +2442,7 @@ impl ExportDag {
     }
     pub fn expr_references_const(&self, root: u64, target: &str) -> R<bool> {
         let mut deps = BSet::new();
-        collect_expr_deps_in_env(self, root, false, &mut deps)?;
+        cdeps(self, root, false, &mut deps)?;
         Ok(self
             .names
             .lookup_dotted(target)
@@ -2453,10 +2465,10 @@ impl ExportDag {
         self.dec_bytes(Some((d.type_expr, true)), vid, l, auth)
     }
     pub fn collect_expr_deps_public(&self, root: u64, out: &mut BSet<u32>) -> R<()> {
-        collect_expr_deps_in_env(self, root, false, out)
+        cdeps(self, root, false, out)
     }
     pub fn verify_exact_ast_public(&self, id: u64, exp: &Ast, ec: &'static str) -> R<()> {
-        verify_exact_ast_in_env(self, id, exp, ec, 0)
+        vast(self, id, exp, ec, 0)
     }
     pub fn decode_bytes_expr_public(&self, root: u64, l: Bl, auth: &BSet<u32>) -> R<Vec<u8>> {
         self.dec_bytes(None, root, l, auth)
@@ -2470,7 +2482,7 @@ impl ExportDag {
         Ok(())
     }
     fn fresh_dig(&self, id: u32) -> R<B3> {
-        Ok(compute_transitive_decl_digest_in_env(
+        Ok(tdig_env(
             self,
             id,
             &mut Ctx::new(),
@@ -2487,7 +2499,7 @@ impl ExportDag {
         ctx: &mut Ctx,
         depth: usize,
     ) -> R<(B3, bool)> {
-        compute_transitive_decl_digest_in_env(
+        tdig_env(
             self,
             name,
             ctx,
@@ -2511,13 +2523,8 @@ impl ExportDag {
             "nested requires Ind/Ctor/Rec"
         );
         let (mut lm, mut em) = (BMap::new(), BMap::new());
-        let mut dh = DeclHasher::new(self, blake3::Hasher::new(), &mut lm, &mut em);
-        dh.full(
-            PINNED_NESTED_DETAIL_DOMAIN,
-            did,
-            d,
-            DeclDetailHashMode::OptB,
-        )?;
+        let mut dh = DeclHasher::new(self, Bh::new(), &mut lm, &mut em);
+        dh.full(PINNED_NESTED_DETAIL_DOMAIN, did, d, Dhm::OptB)?;
         Ok(dh.finish())
     }
     pub(crate) fn is_pinned_lean435_nested_decl(&self, did: u32) -> bool {
@@ -2612,14 +2619,14 @@ impl Ast {
                     st.extend([ty.as_ref(), val.as_ref(), body.as_ref()])
                 }
                 Self::Proj {
-                    type_name,
+                    type_name: tn,
                     idx: _,
-                    struct_expr,
+                    struct_expr: se,
                 } => {
-                    if f(type_name, true)? {
+                    if f(tn, true)? {
                         return Ok(true);
                     }
-                    st.push(struct_expr);
+                    st.push(se);
                 }
                 Self::BVar(_) | Self::Sort(_) | Self::NatVal(_) | Self::StrVal(_) => {}
             }
@@ -2642,14 +2649,11 @@ pub enum OptionBNoStdExpectedDefValue {
     },
 }
 pub_structs! {
-    pub struct OptionBNoStdExpectedDef {
-        name: String,
-        expected: OptionBNoStdExpectedDefValue,
-    }
+    pub struct OptionBNoStdExpectedDef { name: String, expected: Edv }
     pub struct NoStdOptionBBinding {
         theorem_name: String,
         expected_statement: Ast,
-        expected_defs: Vec<OptionBNoStdExpectedDef>,
+        expected_defs: Vec<Edf>,
         pinned_base_decls: BMap<String, B3>,
         protected_namespaces: Vec<String>,
         max_export_bytes: usize,
@@ -2669,7 +2673,7 @@ sealed_record! {
     }
 }
 mod axiom_witness {
-    use super::{check_axiom_name_and_type_pin_sound, ExportDagParseCoreError};
+    use super::{check_axiom_name_and_type_pin_sound, Pce};
     use crate::recipe::sealed_record;
     use alloc::string::String;
     sealed_record! {
@@ -2679,22 +2683,17 @@ mod axiom_witness {
         }
     }
     impl VerifiedPinnedAxiom {
-        pub fn verify(
-            name: String,
-            digest: [u8; 32],
-            ok_name: bool,
-            ok_pin: bool,
-        ) -> Result<Self, ExportDagParseCoreError> {
-            check_axiom_name_and_type_pin_sound(ok_name, ok_pin)?;
+        pub fn verify(name: String, digest: [u8; 32], ok_n: bool, ok_p: bool) -> Result<Self, Pce> {
+            check_axiom_name_and_type_pin_sound(ok_n, ok_p)?;
             Ok(Self { name, digest })
         }
     }
 }
 pub use axiom_witness::VerifiedPinnedAxiom;
-fn chk_ax(nm: String, act: B3, ok_n: bool, ok_p: bool) -> R<VerifiedPinnedAxiom> {
-    match VerifiedPinnedAxiom::verify(nm.clone(), act, ok_n, ok_p) {
+fn chk_ax(nm: String, act: B3, ok_n: bool, ok_p: bool) -> R<Vpa> {
+    match Vpa::verify(nm.clone(), act, ok_n, ok_p) {
         Ok(w) => Ok(w),
-        Err(ExportDagParseCoreError::InvalidRecordEnvelope) => Err(oerr(
+        Err(Pce::InvalidRecordEnvelope) => Err(oerr(
             E_NOSTD_OPTB_FORBIDDEN_AXIOM,
             format!("forbidden axiom `{nm}`"),
         )),
@@ -2706,19 +2705,19 @@ fn chk_ax(nm: String, act: B3, ok_n: bool, ok_p: bool) -> R<VerifiedPinnedAxiom>
 }
 #[derive(Clone, Debug)]
 pub struct AxiomPinnedExportDag {
-    dag: ExportDag,
+    dag: Dag,
     verified_axioms: Vec<String>,
-    verified_axiom_witnesses: Vec<VerifiedPinnedAxiom>,
+    verified_axiom_witnesses: Vec<Vpa>,
 }
 impl_getters!(AxiomPinnedExportDag {
-    cref dag: ExportDag,
+    cref dag: Dag,
     ref verified_axioms: [String],
-    ref verified_axiom_witnesses: [VerifiedPinnedAxiom],
+    ref verified_axiom_witnesses: [Vpa],
 });
-impl AxiomPinnedExportDag {
+impl Apd {
     pub fn parse_and_pin_axioms(raw: &[u8], max_bytes: usize) -> R<Self> {
         let (dag, mut ctx, mut mask, mut wits) = (
-            ExportDag::parse_ndjson(raw, max_bytes)?,
+            Dag::parse_ndjson(raw, max_bytes)?,
             Ctx::new(),
             0u8,
             Vec::new(),
@@ -2731,7 +2730,7 @@ impl AxiomPinnedExportDag {
             let (act, bit) = match pin {
                 Some(&(_, hex)) => {
                     let p = decode_hex32_strict(hex)?;
-                    let (a, _) = compute_transitive_decl_digest_in_env(
+                    let (a, _) = tdig_env(
                         &dag,
                         ax,
                         &mut ctx,
@@ -2740,10 +2739,7 @@ impl AxiomPinnedExportDag {
                         0,
                         false,
                     )?;
-                    (
-                        a,
-                        check_export_dag_axiom_whitelist_complete(nm.as_bytes(), &a, &p).ok(),
-                    )
+                    (a, chk_axw(nm.as_bytes(), &a, &p).ok())
                 }
                 None => ([0u8; 32], None),
             };
@@ -2764,7 +2760,7 @@ impl AxiomPinnedExportDag {
             verified_axiom_witnesses: wits,
         })
     }
-    pub fn into_dag(self) -> ExportDag {
+    pub fn into_dag(self) -> Dag {
         self.dag
     }
 }
@@ -2785,7 +2781,7 @@ pub(crate) fn collect_expr_deps_in_env<E: AstEnvView + ?Sized>(
 ) -> R<()> {
     let (mut st, mut vis) = (vec![root], BSet::new());
     while let Some(raw) = st.pop() {
-        let id = strip_mdata_in_env(env, raw);
+        let id = smdata(env, raw);
         if !vis.insert(id) {
             continue;
         }
@@ -2803,8 +2799,8 @@ pub(crate) fn collect_expr_deps_in_env<E: AstEnvView + ?Sized>(
             }
             Ex::Lit(lit) if lit_t => {
                 deps.extend(env.lookup_dotted_view(match lit {
-                    ExportLit::NatVal(_) => "Nat",
-                    ExportLit::StrVal(_) => "String",
+                    Elit::NatVal(_) => "Nat",
+                    Elit::StrVal(_) => "String",
                 }));
             }
             _ => {}
@@ -2813,11 +2809,11 @@ pub(crate) fn collect_expr_deps_in_env<E: AstEnvView + ?Sized>(
     }
     Ok(())
 }
-fn lvl_match<E: AstEnvView + ?Sized>(env: &E, id: u64, exp: &Lvl, depth: usize) -> bool {
-    if depth > D_MAX {
+fn lvl_match<E: AstEnvView + ?Sized>(env: &E, id: u64, exp: &Lvl, d: usize) -> bool {
+    if d > D_MAX {
         return false;
     }
-    let nd = depth + 1;
+    let nd = d + 1;
     match (env.get_level_view(id), exp) {
         (Some(El::Zero), Lvl::Zero) => true,
         (Some(El::Succ(a)), Lvl::Succ(e)) => lvl_match(env, a, e, nd),
@@ -2841,7 +2837,7 @@ pub(crate) fn verify_exact_ast_in_env<E: AstEnvView + ?Sized>(
         };
     }
     re!(depth <= D_MAX, "AST depth exceeded");
-    let id = strip_mdata_in_env(env, id);
+    let id = smdata(env, id);
     let (act, nd, mut kids) = (
         env.get_expr_view(id)
             .ok_or_else(|| oerr(ec, format!("dangling expr 0x{id:x}")))?,
@@ -2851,8 +2847,8 @@ pub(crate) fn verify_exact_ast_in_env<E: AstEnvView + ?Sized>(
     match (act, exp) {
         (Ex::BVar(a), Ast::BVar(e)) if a == e => {}
         (Ex::Sort(l), Ast::Sort(e)) if env.level_matches_nat_view(*l, *e) => {}
-        (Ex::Lit(ExportLit::NatVal(a)), Ast::NatVal(e)) if a == e => {}
-        (Ex::Lit(ExportLit::StrVal(a)), Ast::StrVal(e)) if a == e => {}
+        (Ex::Lit(Elit::NatVal(a)), Ast::NatVal(e)) if a == e => {}
+        (Ex::Lit(Elit::StrVal(a)), Ast::StrVal(e)) if a == e => {}
         (Ex::Const { name, us: _ }, Ast::Const(e)) => {
             re!(env.name_matches_dotted(*name, e), "const")
         }
@@ -2924,11 +2920,11 @@ pub(crate) fn verify_exact_ast_in_env<E: AstEnvView + ?Sized>(
         _ => return Err(oerr(ec, format!("AST mismatch at depth {depth}"))),
     }
     for (cid, ce) in kids.into_iter().flatten() {
-        verify_exact_ast_in_env(env, cid, ce, ec, nd)?;
+        vast(env, cid, ce, ec, nd)?;
     }
     Ok(())
 }
-fn res_mono<'a>(dag: &'a ExportDag, nm: &str, k: Ek, ec: &'static str) -> R<(u32, &'a Ed, u64)> {
+fn res_mono<'a>(dag: &'a Dag, nm: &str, k: Ek, ec: &'static str) -> R<(u32, &'a Ed, u64)> {
     let ks = k.as_str();
     let miss = || oerr(ec, format!("missing {ks} `{nm}`"));
     let key = dag.names.lookup_dotted(nm).ok_or_else(miss)?;
@@ -2937,7 +2933,7 @@ fn res_mono<'a>(dag: &'a ExportDag, nm: &str, k: Ek, ec: &'static str) -> R<(u32
         .get(&key)
         .filter(|d| d.kind == k)
         .ok_or_else(miss)?;
-    check_export_dag_decl_kind_and_binding(
+    chk_dkb(
         d.kind.tag(),
         false,
         true,
@@ -2953,28 +2949,28 @@ fn res_mono<'a>(dag: &'a ExportDag, nm: &str, k: Ek, ec: &'static str) -> R<(u32
             .ok_or_else(|| oerr(ec, format!("{ks} no value")))?,
     ))
 }
-fn chk_decl(dag: &ExportDag, decl: &Ed) -> R<()> {
+fn chk_decl(dag: &Dag, decl: &Ed) -> R<()> {
     let Ed {
         name: dn,
         kind: _,
-        ref level_params,
+        level_params: ref lps,
         type_expr: _,
         value_expr: ve,
-        ref detail,
+        detail: ref det,
     } = *decl;
     let lpc = pm(
-        check_export_dag_level_param_count_and_unique(level_params, D_MAX),
+        check_export_dag_level_param_count_and_unique(lps, D_MAX),
         "bad levelParams",
     )?;
     let (get, pin) = (
         |id| dag.decls.get(&id),
         |id| dag.is_pinned_lean435_nested_decl(id),
     );
-    match detail {
-        Edd::Quot { quot_kind } => pm(
+    match det {
+        Edd::Quot { quot_kind: q } => pm(
             check_quot_decl_header_and_arity(
-                quot_kind.tag(),
-                dag.names.matches_dotted_str(dn, quot_kind.expected_name()),
+                q.tag(),
+                dag.names.matches_dotted_str(dn, q.expected_name()),
                 lpc,
                 ve.is_some(),
             ),
@@ -2996,7 +2992,7 @@ fn chk_decl(dag: &ExportDag, decl: &Ed) -> R<()> {
             for &sib in all {
                 req_p!(
                     get(sib).is_some_and(|sd| {
-                        sd.level_params == *level_params
+                        sd.level_params == *lps
                             && sd.detail.as_ind().is_some_and(|(snp, sall, _, sn)| {
                                 snp == *np
                                     && sall == all.as_slice()
@@ -3010,7 +3006,7 @@ fn chk_decl(dag: &ExportDag, decl: &Ed) -> R<()> {
             for (ci, &cn) in ctors.iter().enumerate() {
                 req_p!(
                     get(cn).is_some_and(|cd| {
-                        cd.level_params == *level_params
+                        cd.level_params == *lps
                             && cd.detail.as_ctor().is_some_and(|(i, cidx, cnp, _)| {
                                 i == dn && cidx == ci as u64 && cnp == *np
                             })
@@ -3029,7 +3025,7 @@ fn chk_decl(dag: &ExportDag, decl: &Ed) -> R<()> {
             req_p!(
                 ve.is_none()
                     && get(*induct).is_some_and(|id| {
-                        *level_params == id.level_params
+                        *lps == id.level_params
                             && id.detail.as_ind().is_some_and(|(inp, _, ic, _)| {
                                 *np == inp
                                     && usize::try_from(*cidx).ok().and_then(|i| ic.get(i))
@@ -3053,15 +3049,13 @@ fn chk_decl(dag: &ExportDag, decl: &Ed) -> R<()> {
             req_p!(
                 ve.is_none()
                     && get(first).and_then(|fi| fi.detail.as_ind()).is_some_and(
-                        |(inp, iall, _, n)| {
-                            *np == inp
-                                && iall == all.as_slice()
-                                && (n == 0 || (pin(dn) && pin(first)))
-                        }
+                        |(inp, iall, _, n)| *np == inp
+                            && iall == all.as_slice()
+                            && (n == 0 || (pin(dn) && pin(first)))
                     ),
                 "rec metadata mismatch"
             );
-            for &ExportRecRule {
+            for &Rr {
                 ctor,
                 nfields,
                 rhs: _,
@@ -3079,48 +3073,40 @@ fn chk_decl(dag: &ExportDag, decl: &Ed) -> R<()> {
         Edd::Axiom | Edd::Def { hints: _ } | Edd::Thm | Edd::Opaque => Ok(()),
     }
 }
-pub fn audit_option_b_export_nostd(
-    raw: &[u8],
-    binding: &NoStdOptionBBinding,
-) -> R<(ExportDag, OptionBNoStdAuditReport)> {
-    use OptionBNoStdExpectedDefValue as Dv;
-    let NoStdOptionBBinding {
-        ref theorem_name,
-        ref expected_statement,
-        ref expected_defs,
-        ref pinned_base_decls,
-        ref protected_namespaces,
-        max_export_bytes,
+pub fn audit_option_b_export_nostd(raw: &[u8], binding: &Bd) -> R<(Dag, Ar)> {
+    let Bd {
+        theorem_name: ref tn,
+        expected_statement: ref es,
+        expected_defs: ref eds,
+        pinned_base_decls: ref pbd,
+        protected_namespaces: ref pns,
+        max_export_bytes: meb,
     } = *binding;
-    let pinned = AxiomPinnedExportDag::parse_and_pin_axioms(raw, max_export_bytes)?;
+    let pinned = Apd::parse_and_pin_axioms(raw, meb)?;
     let (axioms, dag) = (pinned.verified_axioms().to_vec(), pinned.into_dag());
-    let format_version = po(dag.format_version(), "missing meta.format.version")?.to_string();
-    let (mut ctx, mut lm, mut em, mut verified_base_decls) =
-        (Ctx::new(), BMap::new(), BMap::new(), 0usize);
-    let mut tdig = |id| {
-        compute_transitive_decl_digest_in_env(&dag, id, &mut ctx, &mut lm, &mut em, 0, false)
-            .map(|r| r.0)
-    };
+    let fv = po(dag.format_version(), "missing meta.format.version")?.to_string();
+    let (mut ctx, mut lm, mut em, mut vbd) = (Ctx::new(), BMap::new(), BMap::new(), 0usize);
+    let mut tdig = |id| tdig_env(&dag, id, &mut ctx, &mut lm, &mut em, 0, false).map(|r| r.0);
     for &ax in &dag.axioms {
         let nm = dag.names.display(ax);
-        if let Some(exp) = pinned_base_decls.get(&nm) {
+        if let Some(exp) = pbd.get(&nm) {
             let act = tdig(ax)?;
             let _ = chk_ax(
                 nm.clone(),
                 act,
                 NOSTD_PERMITTED_AXIOMS.contains(&nm.as_str()),
-                check_export_dag_axiom_whitelist_complete(nm.as_bytes(), &act, exp).is_ok(),
+                chk_axw(nm.as_bytes(), &act, exp).is_ok(),
             )?;
         }
     }
-    for (dn, exp) in pinned_base_decls {
+    for (dn, exp) in pbd {
         let key = dag
             .names
             .lookup_dotted(dn)
             .filter(|k| dag.decls.contains_key(k))
             .ok_or_else(|| berr!(format!("base `{dn}` missing")))?;
         ensure!(tdig(key)? == *exp, berr!(format!("base `{dn}` mismatch")));
-        verified_base_decls += 1;
+        vbd += 1;
     }
     let Ctx {
         visiting: _,
@@ -3129,10 +3115,7 @@ pub fn audit_option_b_export_nostd(
     } = ctx;
     for (&did, decl) in &dag.decls {
         ensure!(
-            !(protected_namespaces
-                .iter()
-                .any(|p| dag.names.in_protected_namespace(did, p))
-                && !auth.contains(&did)),
+            !(pns.iter().any(|p| dag.names.in_protected_namespace(did, p)) && !auth.contains(&did)),
             berr!(format!(
                 "unpinned protected decl `{}`",
                 dag.names.display(did)
@@ -3141,36 +3124,30 @@ pub fn audit_option_b_export_nostd(
         chk_decl(&dag, decl)?;
     }
     let res = |n: &str, k, c| res_mono(&dag, n, k, c);
-    let (_, thm, _) = res(theorem_name, Ek::Thm, E_NOSTD_OPTB_THEOREM_MISSING)?;
-    verify_exact_ast_in_env(
-        &dag,
-        thm.type_expr,
-        expected_statement,
-        E_NOSTD_OPTB_STMT_MISMATCH,
-        0,
-    )?;
-    let (theorem_type_blake3, mut vb, mut evs) = (
+    let (_, thm, _) = res(tn, Ek::Thm, E_NOSTD_OPTB_THEOREM_MISSING)?;
+    vast(&dag, thm.type_expr, es, E_NOSTD_OPTB_STMT_MISMATCH, 0)?;
+    let (ttb, mut vb, mut evs) = (
         dag.expr_merkle_digest(thm.type_expr)?,
         BSet::new(),
-        Vec::with_capacity(expected_defs.len()),
+        Vec::with_capacity(eds.len()),
     );
-    for OptionBNoStdExpectedDef { name, expected } in expected_defs {
+    for Edf { name, expected } in eds {
         let key = match expected {
-            Dv::ExactDefValueAst(ast) => {
+            Edv::ExactDefValueAst(ast) => {
                 let (k, _, v) = res(name, Ek::Def, E_D)?;
-                verify_exact_ast_in_env(&dag, v, ast, E_D, 0)?;
+                vast(&dag, v, ast, E_D, 0)?;
                 evs.push(v);
                 k
             }
-            Dv::ByteListMatchingBlake3 {
+            Edv::ByteListMatchingBlake3 {
                 layout,
-                expected_blake3,
-                expected_len,
+                expected_blake3: eb,
+                expected_len: el,
             } => {
                 let (k, d, v) = res(name, Ek::Def, E_A)?;
                 let dec = dag.dec_bytes(Some((d.type_expr, false)), v, *layout, &auth)?;
                 req_a!(
-                    dec.len() == *expected_len && blake3_bytes(&dec) == *expected_blake3,
+                    dec.len() == *el && blake3_bytes(&dec) == *eb,
                     format!("artifact `{name}` mismatch")
                 );
                 k
@@ -3180,7 +3157,7 @@ pub fn audit_option_b_export_nostd(
     }
     for eid in core::iter::once(thm.type_expr).chain(evs) {
         let mut deps = BSet::new();
-        collect_expr_deps_in_env(&dag, eid, false, &mut deps)?;
+        cdeps(&dag, eid, false, &mut deps)?;
         for dep in deps {
             req_o!(
                 auth.contains(&dep) || vb.contains(&dep),
@@ -3189,19 +3166,18 @@ pub fn audit_option_b_export_nostd(
             );
         }
     }
-    let (export_blake3, decl_count, top_level_decl_count) =
-        (dag.raw_blake3, dag.decls.len(), dag.top_level_decl_count);
+    let (eb3, dc, top) = (dag.raw_blake3, dag.decls.len(), dag.top_level_decl_count);
     Ok((
         dag,
-        OptionBNoStdAuditReport {
-            export_blake3,
-            format_version,
-            theorem_name: theorem_name.clone(),
-            theorem_type_blake3,
-            decl_count,
-            top_level_decl_count,
+        Ar {
+            export_blake3: eb3,
+            format_version: fv,
+            theorem_name: tn.clone(),
+            theorem_type_blake3: ttb,
+            decl_count: dc,
+            top_level_decl_count: top,
             axioms,
-            verified_base_decls,
+            verified_base_decls: vbd,
             value_bound_defs: vb.len(),
         },
     ))

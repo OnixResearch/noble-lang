@@ -7,7 +7,7 @@ use crate::{
         MAX_DELTA_WIRE_BYTES,
     },
     option_b_dag::*,
-    recipe::{define_coded_error, impl_getters},
+    recipe::{define_coded_error, impl_getters, pub_structs, sealed_record},
 };
 use alloc::{
     collections::{BTreeMap as Map, BTreeSet as Set},
@@ -16,13 +16,12 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use core::cmp::Ordering as Ord;
 use noble_pcc_elf_core::{
     dag_scc_core::{is_valid_struct_proj_target, validate_quot_eq_single_ctor},
     lean_kernel_arena_core::*,
     lean_kernel_ind_core::{driver::*, *},
-    lean_kernel_level_core::{
-        is_definitely_nonzero as verus_level_is_definitely_nonzero, level_leq as verus_level_leq, *,
-    },
+    lean_kernel_level_core::{is_definitely_nonzero as vl_nz, level_leq as vl_leq, *},
     lean_kernel_whnf_core::*,
     tcb_parsers::export_dag_parse_core::{
         check_export_dag_level_param_count_and_unique, ExportDagParseCoreError,
@@ -30,7 +29,6 @@ use noble_pcc_elf_core::{
 };
 use ExportDeclDetail as DD;
 use ExportDeclKind as DK;
-
 macro_rules! req_k {
     ($c:expr, $k:expr, $m:expr) => {
         if !($c) {
@@ -38,7 +36,6 @@ macro_rules! req_k {
         }
     };
 }
-
 macro_rules! kcodes {
     ($($a:ident = $c:ident),* $(,)?) => {
         $(
@@ -47,7 +44,6 @@ macro_rules! kcodes {
         )*
     };
 }
-
 kcodes!(
     E_UNK = E_KERNEL_UNKNOWN_CONST,
     E_CYC = E_KERNEL_CYCLIC_DECL,
@@ -72,7 +68,6 @@ kcodes!(
     E_ALLOC = E_KERNEL_ALLOC_EXCEEDED,
     E_DLIM = E_KERNEL_DECL_LIMIT_EXCEEDED,
 );
-
 const NAT_OPS: [(&str, CoreNatBuiltinOp); 8] = [
     ("Nat.add", CoreNatBuiltinOp::Add),
     ("Nat.sub", CoreNatBuiltinOp::Sub),
@@ -83,29 +78,54 @@ const NAT_OPS: [(&str, CoreNatBuiltinOp); 8] = [
     ("Nat.beq", CoreNatBuiltinOp::Beq),
     ("Nat.ble", CoreNatBuiltinOp::Ble),
 ];
-
-type KRes<T> = Result<T, NoStdKernelError>;
+type Ne = NoStdKernelError;
+type KRes<T> = Result<T, Ne>;
 type IndB = (u32, EId, EId);
 type Caches = [Map<EId, EId>; 3];
-
+type B3 = [u8; 32];
+type Kl = KernelCheckLimits;
+type Em = KernelEvalMode;
+type Uc = DeltaUnfoldContext;
+type Bcp = BaseEnvCheckpoint;
+type Bcr<'a> = BaseCheckpointRoots<'a>;
+type Dvp = DeltaVerifyPolicy;
+type Bdr = BinaryDeltaKernelReport;
+type Nkr = NoStdKernelReport;
+type Vs = VerifiedDeclSummary;
+type Mk = MemoCacheKind;
+type Or<'s> = OffsetRewrite<'s>;
+type Qk = QuotKind;
+type Dcp<'a> = DeclCheckPayload<'a>;
+type Kes<'a> = KernelEnvSource<'a>;
+type Deo = DeltaEnvOverlay;
 #[inline]
-const fn memo_idx(k: MemoCacheKind) -> usize {
+const fn memo_idx(k: Mk) -> usize {
     match k {
-        MemoCacheKind::ClosedWhnf => 0,
-        MemoCacheKind::CheckedType => 1,
-        MemoCacheKind::InferredType => 2,
+        Mk::ClosedWhnf => 0,
+        Mk::CheckedType => 1,
+        Mk::InferredType => 2,
     }
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KernelCheckLimits {
-    pub max_steps: u64,
-    pub max_depth: usize,
-    pub max_expr_nodes: usize,
-    pub max_decls: usize,
+pub_structs! {
+    #[derive(Copy)]
+    pub struct KernelCheckLimits {
+        max_steps: u64,
+        max_depth: usize,
+        max_expr_nodes: usize,
+        max_decls: usize,
+    }
+    pub struct DeltaUnfoldEvent {
+        decl_name: String,
+        context: Uc,
+    }
+    pub struct DeltaVerifyPolicy {
+        target_root: Option<String>,
+        expected_statement: Option<OptionBNoStdExprAst>,
+        max_wire_bytes: usize,
+        limits: Kl,
+    }
 }
-
-impl KernelCheckLimits {
+impl Kl {
     pub const fn default_nostd() -> Self {
         Self {
             max_steps: 4_000_000,
@@ -115,69 +135,48 @@ impl KernelCheckLimits {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelEvalMode {
     Standard,
     PlainWayNoMemo,
 }
-
-impl KernelEvalMode {
+impl Em {
     pub const fn uses_memos_and_fastpaths(self) -> bool {
         matches!(self, Self::Standard)
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeltaUnfoldContext {
     Whnf,
     DefEqLeft,
     DefEqRight,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeltaUnfoldEvent {
-    pub decl_name: String,
-    pub context: DeltaUnfoldContext,
-}
-
 pub trait UnfoldObserver {
     const IS_NOOP: bool = false;
-    fn on_delta_unfold(&mut self, decl_name: &str, context: DeltaUnfoldContext);
+    fn on_delta_unfold(&mut self, decl_name: &str, context: Uc);
 }
-
 impl<O: UnfoldObserver> UnfoldObserver for &mut O {
     const IS_NOOP: bool = O::IS_NOOP;
     #[inline]
-    fn on_delta_unfold(&mut self, d: &str, c: DeltaUnfoldContext) {
+    fn on_delta_unfold(&mut self, d: &str, c: Uc) {
         (**self).on_delta_unfold(d, c);
     }
 }
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NoOpUnfoldObserver;
-
 impl UnfoldObserver for NoOpUnfoldObserver {
     const IS_NOOP: bool = true;
     #[inline(always)]
-    fn on_delta_unfold(&mut self, _: &str, _: DeltaUnfoldContext) {}
+    fn on_delta_unfold(&mut self, _: &str, _: Uc) {}
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordingUnfoldObserver {
-    events: Vec<DeltaUnfoldEvent>,
-    max_events: usize,
-    total_unfolds: u64,
-    dropped_events: u64,
+sealed_record! {
+    pub struct RecordingUnfoldObserver {
+        ref events: Vec<DeltaUnfoldEvent> => [DeltaUnfoldEvent],
+        copy max_events: usize,
+        copy total_unfolds: u64,
+        copy dropped_events: u64,
+    }
 }
-
-impl_getters!(RecordingUnfoldObserver {
-    copy max_events: usize,
-    copy total_unfolds: u64,
-    copy dropped_events: u64,
-    ref events: [DeltaUnfoldEvent],
-});
-
 impl RecordingUnfoldObserver {
     pub fn with_capacity_limit(max_events: usize) -> Self {
         Self {
@@ -191,159 +190,112 @@ impl RecordingUnfoldObserver {
         self.events.iter().map(|ev| ev.decl_name.clone()).collect()
     }
 }
-
 impl UnfoldObserver for RecordingUnfoldObserver {
     const IS_NOOP: bool = false;
-    fn on_delta_unfold(&mut self, decl_name: &str, context: DeltaUnfoldContext) {
+    fn on_delta_unfold(&mut self, dn: &str, ctx: Uc) {
         self.total_unfolds = self.total_unfolds.saturating_add(1);
         if self.events.len() < self.max_events {
             self.events.push(DeltaUnfoldEvent {
-                decl_name: decl_name.to_string(),
-                context,
+                decl_name: dn.to_string(),
+                context: ctx,
             });
         } else {
             self.dropped_events = self.dropped_events.saturating_add(1);
         }
     }
 }
-
 #[inline]
 pub fn guard_delta_unfold_observed<O: UnfoldObserver>(
     o: &mut O,
     dn: &str,
-    ctx: DeltaUnfoldContext,
+    ctx: Uc,
     is_def: bool,
     has_val: bool,
     lps: usize,
     us: usize,
 ) -> Result<bool, WhnfCoreError> {
-    let should = guard_delta_unfold(is_def, has_val, lps, us)?;
-    if should && !O::IS_NOOP {
+    let sh = guard_delta_unfold(is_def, has_val, lps, us)?;
+    if sh && !O::IS_NOOP {
         o.on_delta_unfold(dn, ctx);
     }
-    Ok(should)
+    Ok(sh)
 }
-
 define_coded_error!(NoStdKernelError);
-
 #[inline]
-pub(super) fn kerr(code: &'static str, msg: impl Into<String>) -> NoStdKernelError {
-    NoStdKernelError::new(code, msg)
+pub(super) fn kerr(code: &'static str, msg: impl Into<String>) -> Ne {
+    Ne::new(code, msg)
 }
-
 #[inline]
 fn kfail<T>(code: &'static str, msg: impl Into<String>) -> KRes<T> {
     Err(kerr(code, msg))
 }
-
 trait KErrExt<T>: Sized {
     fn into_opt(self) -> Option<T>;
     #[inline]
-    fn kmap(self, code: &'static str, msg: &str) -> KRes<T> {
-        self.into_opt().ok_or_else(|| kerr(code, msg))
+    fn km(self, c: &'static str, m: &str) -> KRes<T> {
+        self.into_opt().ok_or_else(|| kerr(c, m))
     }
 }
-
 impl<T> KErrExt<T> for Option<T> {
     #[inline]
     fn into_opt(self) -> Option<T> {
         self
     }
 }
-
 impl<T, E> KErrExt<T> for Result<T, E> {
     #[inline]
     fn into_opt(self) -> Option<T> {
         self.ok()
     }
 }
-
 #[inline]
-fn to_usize(v: u64, code: &'static str) -> KRes<usize> {
-    usize::try_from(v).kmap(code, "u64 ovf")
+fn to_us(v: u64, c: &'static str) -> KRes<usize> {
+    usize::try_from(v).km(c, "u64 ovf")
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NoStdKernelReport {
-    target_root: String,
-    checked_decls: usize,
-    checked_theorems: usize,
-    checked_defs: usize,
-    axioms_used: Vec<String>,
-    steps_used: u64,
-    expr_nodes_allocated: usize,
+sealed_record! {
+    pub struct NoStdKernelReport {
+        ref target_root: String => str,
+        copy checked_decls: usize,
+        copy checked_theorems: usize,
+        copy checked_defs: usize,
+        ref axioms_used: Vec<String> => [String],
+        copy steps_used: u64,
+        copy expr_nodes_allocated: usize,
+    }
 }
-
-impl_getters!(NoStdKernelReport {
-    copy checked_decls: usize,
-    copy checked_theorems: usize,
-    copy checked_defs: usize,
-    copy steps_used: u64,
-    copy expr_nodes_allocated: usize,
-    ref target_root: str,
-    ref axioms_used: [String],
-});
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct LId(u32);
-
-mod cic_witnesses {
+mod cic_w {
     use super::{
         check_ind_is_rec_and_siblings_exact, check_pi_sort_predicativity_sound,
         check_prop_large_elim_sound, check_rec_k_flag_exact, check_sort_no_girard_self_typing,
         IndCoreError, LId, LeanKernelLevelError,
     };
-    macro_rules! cic_witness {
-        ($n:ident, $f:ident: $ft:ty, $e:ty, ($($a:ident: $at:ty),*), $c:expr, $v:expr) => {
-            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-            pub(super) struct $n {
-                $f: $ft,
-            }
+    macro_rules! cw {
+        ($n:ident, $t:ty, $e:ty, ($($a:ident: $at:ty),*), $c:expr, $v:expr) => {
+            #[derive(Clone, Copy)]
+            pub(super) struct $n($t);
             impl $n {
-                pub(super) const fn verify($($a: $at),*) -> Result<Self, $e> {
+                pub(super) const fn ver($($a: $at),*) -> Result<Self, $e> {
                     match $c {
-                        Ok(()) => Ok(Self { $f: $v }),
+                        Ok(()) => Ok(Self($v)),
                         Err(e) => Err(e),
                     }
                 }
-                pub(super) const fn $f(self) -> $ft {
-                    self.$f
+                pub(super) const fn v(self) -> $t {
+                    self.0
                 }
             }
         };
     }
-    cic_witness!(
-        VerifiedRecKFlag, k_flag: bool, IndCoreError,
-        (ip: bool, bic: usize, cc: usize, scz: bool, dk: bool),
-        check_rec_k_flag_exact(ip, bic, cc, scz, dk), dk
-    );
-    cic_witness!(
-        VerifiedIndRecMetadata, is_rec: bool, IndCoreError,
-        (dir: bool, sm: bool, nest: bool, hrc: bool),
-        check_ind_is_rec_and_siblings_exact(dir, sm, nest, hrc), dir
-    );
-    cic_witness!(
-        VerifiedLargeElimProof, elim_into_prop: bool, IndCoreError,
-        (ip: bool, eip: bool, bic: usize, cc: usize, cfa: bool),
-        check_prop_large_elim_sound(ip, eip, bic, cc, cfa), eip
-    );
-    cic_witness!(
-        VerifiedPiSortTyping, sort_level: LId, LeanKernelLevelError,
-        (dp: bool, cp: bool, rp: bool, rm: bool, sl: LId),
-        check_pi_sort_predicativity_sound(dp, cp, rp, rm), sl
-    );
-    cic_witness!(
-        VerifiedSortTyping, type_level: LId, LeanKernelLevelError,
-        (sl: LId, tl: LId),
-        check_sort_no_girard_self_typing(sl.0, tl.0), tl
-    );
+    cw!(VRk, bool, IndCoreError, (ip: bool, b: usize, c: usize, s: bool, d: bool), check_rec_k_flag_exact(ip, b, c, s, d), d);
+    cw!(VIm, bool, IndCoreError, (d: bool, s: bool, n: bool, h: bool), check_ind_is_rec_and_siblings_exact(d, s, n, h), d);
+    cw!(VLe, bool, IndCoreError, (ip: bool, e: bool, b: usize, c: usize, f: bool), check_prop_large_elim_sound(ip, e, b, c, f), e);
+    cw!(VPs, LId, LeanKernelLevelError, (dp: bool, cp: bool, rp: bool, rm: bool, s: LId), check_pi_sort_predicativity_sound(dp, cp, rp, rm), s);
+    cw!(VSt, LId, LeanKernelLevelError, (s: LId, t: LId), check_sort_no_girard_self_typing(s.0, t.0), t);
 }
-use cic_witnesses::{
-    VerifiedIndRecMetadata, VerifiedLargeElimProof, VerifiedPiSortTyping, VerifiedRecKFlag,
-    VerifiedSortTyping,
-};
-
-fn map_level_err(err: LeanKernelLevelError) -> NoStdKernelError {
+use cic_w::{VIm, VLe, VPs, VRk, VSt};
+fn mle(err: LeanKernelLevelError) -> Ne {
     use LeanKernelLevelError as E;
     match err {
         E::FuelExhausted
@@ -354,132 +306,116 @@ fn map_level_err(err: LeanKernelLevelError) -> NoStdKernelError {
         _ => kerr(E_CYC, "lvl overlay"),
     }
 }
-
-fn layered_slot<'a, T>(base: Option<&'a [T]>, delta: &'a [T], id: u32) -> &'a T {
-    let bl = base.map_or(0, <[T]>::len);
-    match check_checkpoint_and_expr_bounds(bl, delta.len(), id)
+fn lslot<'a, T>(b: Option<&'a [T]>, d: &'a [T], id: u32) -> &'a T {
+    let bl = b.map_or(0, <[T]>::len);
+    match check_checkpoint_and_expr_bounds(bl, d.len(), id)
         .and_then(|t| resolve_layered_expr_slot(id, bl, t.saturating_sub(bl)))
     {
-        Ok(ArenaSlotLocation::Base(i)) => base.map_or_else(|| &delta[i], |b| &b[i]),
-        Ok(ArenaSlotLocation::Delta(i)) => &delta[i],
-        Err(_) => &delta[id as usize],
+        Ok(ArenaSlotLocation::Base(i)) => b.map_or_else(|| &d[i], |x| &x[i]),
+        Ok(ArenaSlotLocation::Delta(i)) => &d[i],
+        Err(_) => &d[id as usize],
     }
 }
-
-struct FrozenLevelArena {
-    nodes: Vec<LevelNode>,
-    intern: Map<LevelNode, LId>,
+struct FLA {
+    n: Vec<LevelNode>,
+    i: Map<LevelNode, LId>,
 }
-
-struct KLevelArena<'base> {
-    base: Option<&'base FrozenLevelArena>,
-    nodes: Vec<LevelNode>,
-    intern: Map<LevelNode, LId>,
-    max_nodes: usize,
+struct LA<'b> {
+    b: Option<&'b FLA>,
+    n: Vec<LevelNode>,
+    i: Map<LevelNode, LId>,
+    m: usize,
 }
-
-impl<'base> KLevelArena<'base> {
-    fn new(base: Option<&'base FrozenLevelArena>, max_nodes: usize) -> Self {
-        match base {
+impl<'b> LA<'b> {
+    fn new(b: Option<&'b FLA>, m: usize) -> Self {
+        match b {
             Some(_) => Self {
-                base,
-                nodes: Vec::with_capacity(32),
-                intern: Map::new(),
-                max_nodes,
+                b,
+                n: Vec::with_capacity(32),
+                i: Map::new(),
+                m,
             },
             None => {
                 let z = level_node_zero();
                 Self {
-                    base: None,
-                    nodes: vec![z],
-                    intern: Map::from([(z, LId(0))]),
-                    max_nodes,
+                    b: None,
+                    n: vec![z],
+                    i: Map::from([(z, LId(0))]),
+                    m,
                 }
             }
         }
     }
-    fn freeze(self) -> FrozenLevelArena {
-        FrozenLevelArena {
-            nodes: self.nodes,
-            intern: self.intern,
+    fn frz(self) -> FLA {
+        FLA {
+            n: self.n,
+            i: self.i,
         }
     }
-    fn base_slice(&self) -> &[LevelNode] {
-        self.base.map_or(&[], |b| b.nodes.as_slice())
+    fn bs(&self) -> &[LevelNode] {
+        self.b.map_or(&[], |b| b.n.as_slice())
     }
     fn get(&self, id: LId) -> LevelNode {
-        *layered_slot(self.base.map(|b| b.nodes.as_slice()), &self.nodes, id.0)
+        *lslot(self.b.map(|b| b.n.as_slice()), &self.n, id.0)
     }
-    fn alloc(&mut self, node: LevelNode) -> KRes<LId> {
+    fn al(&mut self, nd: LevelNode) -> KRes<LId> {
         if let Some(&id) = self
-            .base
-            .and_then(|b| b.intern.get(&node))
-            .or_else(|| self.intern.get(&node))
+            .b
+            .and_then(|b| b.i.get(&nd))
+            .or_else(|| self.i.get(&nd))
         {
             return Ok(id);
         }
-        let id =
-            check_arena_alloc_capacity(self.base_slice().len(), self.nodes.len(), self.max_nodes)
-                .kmap(E_ALLOC, "lvl cap")?;
-        self.nodes.push(node);
-        self.intern.insert(node, LId(id));
+        let id = check_arena_alloc_capacity(self.bs().len(), self.n.len(), self.m)
+            .km(E_ALLOC, "lvl cap")?;
+        self.n.push(nd);
+        self.i.insert(nd, LId(id));
         Ok(LId(id))
     }
-    fn succ(&mut self, a: LId) -> KRes<LId> {
-        self.alloc(level_node_succ(a.0))
+    fn sc(&mut self, a: LId) -> KRes<LId> {
+        self.al(level_node_succ(a.0))
     }
-    fn param(&mut self, p: u32) -> KRes<LId> {
-        self.alloc(level_node_param(p))
+    fn pm(&mut self, p: u32) -> KRes<LId> {
+        self.al(level_node_param(p))
     }
-    fn add_off(&mut self, mut b: LId, off: u32) -> KRes<LId> {
-        for _ in 0..off {
-            b = self.succ(b)?;
+    fn off(&mut self, mut b: LId, o: u32) -> KRes<LId> {
+        for _ in 0..o {
+            b = self.sc(b)?;
         }
         Ok(b)
     }
-    fn is_nz(&self, id: LId, d: usize) -> bool {
-        verus_level_is_definitely_nonzero(
-            self.base_slice(),
-            &self.nodes,
-            id.0,
-            65usize.saturating_sub(d) as u32,
-        )
-        .unwrap_or(false)
+    fn nz(&self, id: LId, d: usize) -> bool {
+        vl_nz(self.bs(), &self.n, id.0, 65usize.saturating_sub(d) as u32).unwrap_or(false)
     }
-    fn mk_max(&mut self, a: LId, b: LId) -> KRes<LId> {
-        match classify_max_rule(self.base_slice(), &self.nodes, a.0, b.0, 256)
-            .map_err(map_level_err)?
-        {
-            MaxReduction::First => Ok(a),
-            MaxReduction::Second => Ok(b),
-            MaxReduction::KeepMax => self.alloc(level_node_max(a.0, b.0)),
-            MaxReduction::ShiftCommon {
-                base_a,
-                rem_a,
-                base_b,
-                rem_b,
-                common,
+    fn max(&mut self, a: LId, b: LId) -> KRes<LId> {
+        use MaxReduction as M;
+        match classify_max_rule(self.bs(), &self.n, a.0, b.0, 256).map_err(mle)? {
+            M::First => Ok(a),
+            M::Second => Ok(b),
+            M::KeepMax => self.al(level_node_max(a.0, b.0)),
+            M::ShiftCommon {
+                base_a: ba,
+                rem_a: ra,
+                base_b: bb,
+                rem_b: rb,
+                common: c,
             } => {
-                let (ar, br) = (
-                    self.add_off(LId(base_a), rem_a)?,
-                    self.add_off(LId(base_b), rem_b)?,
-                );
-                let m = self.mk_max(ar, br)?;
-                self.add_off(m, common)
+                let (ar, br) = (self.off(LId(ba), ra)?, self.off(LId(bb), rb)?);
+                let m = self.max(ar, br)?;
+                self.off(m, c)
             }
         }
     }
-    fn mk_imax(&mut self, a: LId, b: LId) -> KRes<LId> {
-        match classify_imax_rule(self.base_slice(), &self.nodes, a.0, b.0, 256)
-            .map_err(map_level_err)?
-        {
-            IMaxReduction::Zero => Ok(LId(0)),
-            IMaxReduction::Second => Ok(b),
-            IMaxReduction::MaxOfBoth => self.mk_max(a, b),
-            IMaxReduction::KeepIMax => self.alloc(level_node_imax(a.0, b.0)),
+    fn imax(&mut self, a: LId, b: LId) -> KRes<LId> {
+        use IMaxReduction as I;
+        match classify_imax_rule(self.bs(), &self.n, a.0, b.0, 256).map_err(mle)? {
+            I::Zero => Ok(LId(0)),
+            I::Second => Ok(b),
+            I::MaxOfBoth => self.max(a, b),
+            I::KeepIMax => self.al(level_node_imax(a.0, b.0)),
         }
     }
-    fn find_imax_param(&self, id: LId, d: usize) -> Option<u32> {
+    fn ip(&self, id: LId, d: usize) -> Option<u32> {
         use LevelNodeKind as K;
         if d > 64 {
             return None;
@@ -487,96 +423,87 @@ impl<'base> KLevelArena<'base> {
         let LevelNode { kind, a, b } = self.get(id);
         match kind {
             K::Zero | K::Param => None,
-            K::Succ => self.find_imax_param(LId(a), d + 1),
-            K::Max => self
-                .find_imax_param(LId(a), d + 1)
-                .or_else(|| self.find_imax_param(LId(b), d + 1)),
+            K::Succ => self.ip(LId(a), d + 1),
+            K::Max => self.ip(LId(a), d + 1).or_else(|| self.ip(LId(b), d + 1)),
             K::IMax => match self.get(LId(b)) {
                 LevelNode {
                     kind: K::Param,
                     a: p,
                     b: _,
                 } => Some(p),
-                _ => self
-                    .find_imax_param(LId(b), d + 1)
-                    .or_else(|| self.find_imax_param(LId(a), d + 1)),
+                _ => self.ip(LId(b), d + 1).or_else(|| self.ip(LId(a), d + 1)),
             },
         }
     }
-    fn is_leq(&mut self, a: LId, b: LId, bal: i64, d: usize) -> KRes<bool> {
+    fn leq(&mut self, a: LId, b: LId, bal: i64, d: usize) -> KRes<bool> {
         req_k!(d <= 96, E_DEPTH, "lvl cmp");
         if a == b && bal >= 0 {
             return Ok(true);
         }
-        if let Some(p) = self
-            .find_imax_param(a, 0)
-            .or_else(|| self.find_imax_param(b, 0))
-        {
+        if let Some(p) = self.ip(a, 0).or_else(|| self.ip(b, 0)) {
             let (a0, b0) = (
                 self.inst(a, &[p], &[LId(0)], 0)?,
                 self.inst(b, &[p], &[LId(0)], 0)?,
             );
-            if !self.is_leq(a0, b0, bal, d + 1)? {
+            if !self.leq(a0, b0, bal, d + 1)? {
                 return Ok(false);
             }
-            let pn = self.param(p)?;
-            let sp = self.succ(pn)?;
+            let pn = self.pm(p)?;
+            let sp = self.sc(pn)?;
             let (a1, b1) = (self.inst(a, &[p], &[sp], 0)?, self.inst(b, &[p], &[sp], 0)?);
-            return self.is_leq(a1, b1, bal, d + 1);
+            return self.leq(a1, b1, bal, d + 1);
         }
-        verus_level_leq(
-            self.base_slice(),
-            &self.nodes,
+        vl_leq(
+            self.bs(),
+            &self.n,
             a.0,
             b.0,
             bal,
             97usize.saturating_sub(d) as u32,
         )
-        .map_err(map_level_err)
+        .map_err(mle)
     }
-    fn is_eq(&mut self, a: LId, b: LId) -> KRes<bool> {
-        Ok(a == b || (self.is_leq(a, b, 0, 0)? && self.is_leq(b, a, 0, 0)?))
+    fn eq(&mut self, a: LId, b: LId) -> KRes<bool> {
+        Ok(a == b || (self.leq(a, b, 0, 0)? && self.leq(b, a, 0, 0)?))
     }
-    fn is_zero(&mut self, a: LId) -> KRes<bool> {
-        if self.find_imax_param(a, 0).is_none() {
-            is_strict_prop_sort(self.base_slice(), &self.nodes, a.0, 97).map_err(map_level_err)
+    fn z(&mut self, a: LId) -> KRes<bool> {
+        if self.ip(a, 0).is_none() {
+            is_strict_prop_sort(self.bs(), &self.n, a.0, 97).map_err(mle)
         } else {
-            self.is_eq(a, LId(0))
+            self.eq(a, LId(0))
         }
     }
-    fn inst(&mut self, id: LId, params: &[u32], args: &[LId], d: usize) -> KRes<LId> {
+    fn inst(&mut self, id: LId, ps: &[u32], args: &[LId], d: usize) -> KRes<LId> {
         use LevelNodeKind as K;
-        req_k!(params.len() == args.len(), E_UNIV, "lvl arity");
-        if params.is_empty() {
+        req_k!(ps.len() == args.len(), E_UNIV, "lvl arity");
+        if ps.is_empty() {
             return Ok(id);
         }
         req_k!(d <= 128, E_DEPTH, "lvl depth");
         let LevelNode { kind, a, b } = self.get(id);
         match kind {
             K::Zero => Ok(id),
-            K::Param => Ok(params.iter().position(|&p| p == a).map_or(id, |i| args[i])),
+            K::Param => Ok(ps.iter().position(|&p| p == a).map_or(id, |i| args[i])),
             K::Succ => {
-                let na = self.inst(LId(a), params, args, d + 1)?;
-                self.succ(na)
+                let na = self.inst(LId(a), ps, args, d + 1)?;
+                self.sc(na)
             }
             K::Max | K::IMax => {
                 let (na, nb) = (
-                    self.inst(LId(a), params, args, d + 1)?,
-                    self.inst(LId(b), params, args, d + 1)?,
+                    self.inst(LId(a), ps, args, d + 1)?,
+                    self.inst(LId(b), ps, args, d + 1)?,
                 );
                 if matches!(kind, K::Max) {
-                    self.mk_max(na, nb)
+                    self.max(na, nb)
                 } else {
-                    self.mk_imax(na, nb)
+                    self.imax(na, nb)
                 }
             }
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct EId(u32);
-
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum KE {
     BVar(u32),
@@ -591,26 +518,22 @@ enum KE {
     Str(String),
     Proj(u32, u64, EId),
 }
-
 #[inline]
-const fn splitmix64(mut x: u64) -> u64 {
+const fn sm64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
 }
-
 #[inline]
 const fn mix(s: u64, v: u64) -> u64 {
-    splitmix64(s ^ splitmix64(v))
+    sm64(s ^ sm64(v))
 }
-
-fn mix_u32s(seed: u64, vals: &[u32]) -> u64 {
-    vals.iter().fold(seed, |h, &v| mix(h, u64::from(v)))
+fn mix32(s: u64, vs: &[u32]) -> u64 {
+    vs.iter().fold(s, |h, &v| mix(h, u64::from(v)))
 }
-
-fn hash_str(seed: u64, s: &str) -> u64 {
-    splitmix64(
+fn hstr(seed: u64, s: &str) -> u64 {
+    sm64(
         s.as_bytes()
             .iter()
             .fold(mix(seed, s.len() as u64), |h, &b| {
@@ -618,8 +541,7 @@ fn hash_str(seed: u64, s: &str) -> u64 {
             }),
     )
 }
-
-fn hash_ke(e: &KE) -> u64 {
+fn hke(e: &KE) -> u64 {
     match e {
         KE::BVar(i) => mix(0x101, u64::from(*i)),
         KE::FVar(i) => mix(0x202, u64::from(*i)),
@@ -629,28 +551,25 @@ fn hash_ke(e: &KE) -> u64 {
             .fold(mix(mix(0x404, u64::from(*n)), us.len() as u64), |h, u| {
                 mix(h, u64::from(u.0))
             }),
-        KE::App(f, a) => mix_u32s(0x505, &[f.0, a.0]),
-        KE::Lam(t, b) => mix_u32s(0x606, &[t.0, b.0]),
-        KE::Pi(t, b) => mix_u32s(0x707, &[t.0, b.0]),
-        KE::Let(t, v, b) => mix_u32s(0x808, &[t.0, v.0, b.0]),
-        KE::Nat(s) => hash_str(0x909, s),
-        KE::Str(s) => hash_str(0xa0a, s),
+        KE::App(f, a) => mix32(0x505, &[f.0, a.0]),
+        KE::Lam(t, b) => mix32(0x606, &[t.0, b.0]),
+        KE::Pi(t, b) => mix32(0x707, &[t.0, b.0]),
+        KE::Let(t, v, b) => mix32(0x808, &[t.0, v.0, b.0]),
+        KE::Nat(s) => hstr(0x909, s),
+        KE::Str(s) => hstr(0xa0a, s),
         KE::Proj(tn, idx, s) => mix(mix(mix(0xb0b, u64::from(*tn)), *idx), u64::from(s.0)),
     }
 }
-
 #[inline]
-fn chk_sentinel(idx: usize) -> KRes<u32> {
+fn chk_sent(idx: usize) -> KRes<u32> {
     req_k!(idx < (HASHCONS_EMPTY_SLOT as usize), E_ALLOC, "sentinel");
     Ok(idx as u32)
 }
-
-struct KExprHashIndex {
-    slots: Vec<u32>,
-    max_probes: usize,
+struct Hi {
+    s: Vec<u32>,
+    mp: usize,
 }
-
-impl KExprHashIndex {
+impl Hi {
     fn new(cap: usize) -> Self {
         let len = if cap == 0 {
             0
@@ -660,154 +579,141 @@ impl KExprHashIndex {
                 .unwrap_or(HASHCONS_MIN_TABLE_CAP)
         };
         Self {
-            slots: vec![HASHCONS_EMPTY_SLOT; len],
-            max_probes: HASHCONS_MAX_PROBES,
+            s: vec![HASHCONS_EMPTY_SLOT; len],
+            mp: HASHCONS_MAX_PROBES,
         }
     }
     fn probe(
-        slots: &[u32],
-        max_probes: usize,
-        hash: u64,
-        mut on_occ: impl FnMut(u32) -> KRes<Option<EId>>,
+        s: &[u32],
+        mp: usize,
+        h: u64,
+        mut f: impl FnMut(u32) -> KRes<Option<EId>>,
     ) -> KRes<(usize, Option<EId>)> {
-        let (len, mut slot) = (
-            slots.len(),
-            open_addr_initial_slot(hash, slots.len()).kmap(E_ALLOC, "hash0")?,
+        let (len, mut sl) = (
+            s.len(),
+            open_addr_initial_slot(h, s.len()).km(E_ALLOC, "hash0")?,
         );
-        for _ in 0..max_probes.min(len) {
-            let e = slots[slot];
+        for _ in 0..mp.min(len) {
+            let e = s[sl];
             if e == HASHCONS_EMPTY_SLOT {
-                return Ok((slot, None));
+                return Ok((sl, None));
             }
-            if let Some(hit) = on_occ(e)? {
-                return Ok((slot, Some(hit)));
+            if let Some(hit) = f(e)? {
+                return Ok((sl, Some(hit)));
             }
-            slot = open_addr_advance_slot(slot, len).kmap(E_ALLOC, "slot")?;
+            sl = open_addr_advance_slot(sl, len).km(E_ALLOC, "slot")?;
         }
         kfail(E_ALLOC, "probe cap")
     }
-    fn lookup(&self, nodes: &[KExprNode], bl: usize, expr: &KE, hash: u64) -> KRes<Option<EId>> {
-        if self.slots.is_empty() {
+    fn lk(&self, ns: &[EN], bl: usize, e: &KE, h: u64) -> KRes<Option<EId>> {
+        if self.s.is_empty() {
             return Ok(None);
         }
-        Ok(Self::probe(&self.slots, self.max_probes, hash, |entry| {
-            let li = entry as usize;
-            req_k!(li < nodes.len(), E_ALLOC, "hash OOB");
-            if nodes[li].expr == *expr {
-                let gid = bl.checked_add(li).kmap(E_ALLOC, "gid")?;
-                return Ok(Some(EId(chk_sentinel(gid)?)));
+        Ok(Self::probe(&self.s, self.mp, h, |ent| {
+            let li = ent as usize;
+            req_k!(li < ns.len(), E_ALLOC, "hash OOB");
+            if ns[li].e == *e {
+                return Ok(Some(EId(chk_sent(bl.checked_add(li).km(E_ALLOC, "gid")?)?)));
             }
             Ok(None)
         })?
         .1)
     }
-    fn reserve(&mut self, nodes: &[KExprNode], hash: u64, max_nodes: usize) -> KRes<usize> {
-        if open_addr_should_grow(nodes.len(), self.slots.len()) {
-            let max_cap = max_nodes
+    fn res(&mut self, ns: &[EN], h: u64, max: usize) -> KRes<usize> {
+        if open_addr_should_grow(ns.len(), self.s.len()) {
+            let mc = max
                 .saturating_mul(2)
                 .max(HASHCONS_MIN_TABLE_CAP)
                 .checked_next_power_of_two()
-                .kmap(E_ALLOC, "hcap")?;
-            let next_cap = if self.slots.is_empty() {
-                HASHCONS_MIN_TABLE_CAP.min(max_cap)
+                .km(E_ALLOC, "hcap")?;
+            let nc = if self.s.is_empty() {
+                HASHCONS_MIN_TABLE_CAP.min(mc)
             } else {
-                self.slots
-                    .len()
-                    .checked_mul(2)
-                    .kmap(E_ALLOC, "hgrow")?
-                    .min(max_cap)
+                self.s.len().checked_mul(2).km(E_ALLOC, "hgrow")?.min(mc)
             };
-            req_k!(
-                next_cap > self.slots.len() && nodes.len() < next_cap,
-                E_ALLOC,
-                "hcap"
-            );
-            let mut ns = vec![HASHCONS_EMPTY_SLOT; next_cap];
-            for (idx, n) in nodes.iter().enumerate() {
-                let v = chk_sentinel(idx)?;
-                let s = Self::probe(&ns, self.max_probes, hash_ke(&n.expr), |_| Ok(None))?.0;
-                ns[s] = v;
+            req_k!(nc > self.s.len() && ns.len() < nc, E_ALLOC, "hcap");
+            let mut nxt = vec![HASHCONS_EMPTY_SLOT; nc];
+            for (i, n) in ns.iter().enumerate() {
+                let v = chk_sent(i)?;
+                let sl = Self::probe(&nxt, self.mp, hke(&n.e), |_| Ok(None))?.0;
+                nxt[sl] = v;
             }
-            self.slots = ns;
+            self.s = nxt;
         }
-        Ok(Self::probe(&self.slots, self.max_probes, hash, |_| Ok(None))?.0)
+        Ok(Self::probe(&self.s, self.mp, h, |_| Ok(None))?.0)
     }
 }
-
-struct KExprNode {
-    expr: KE,
-    loose_bvar_range: u32,
-    has_fvar: bool,
+struct EN {
+    e: KE,
+    lbr: u32,
+    fv: bool,
 }
-
-struct FrozenExprArena {
-    nodes: Vec<KExprNode>,
-    intern: KExprHashIndex,
+struct FEA {
+    nodes: Vec<EN>,
+    it: Hi,
 }
-
-struct KExprArena<'base> {
-    base: Option<&'base FrozenExprArena>,
-    nodes: Vec<KExprNode>,
-    intern: KExprHashIndex,
-    max_nodes: usize,
+struct EA<'b> {
+    b: Option<&'b FEA>,
+    nodes: Vec<EN>,
+    it: Hi,
+    m: usize,
 }
-
-impl<'base> KExprArena<'base> {
-    fn new(base: Option<&'base FrozenExprArena>, max_nodes: usize) -> Self {
+impl<'b> EA<'b> {
+    fn new(b: Option<&'b FEA>, m: usize) -> Self {
         Self {
-            base,
-            nodes: Vec::with_capacity(if base.is_some() { 128 } else { 256 }),
-            intern: KExprHashIndex::new(HASHCONS_MIN_TABLE_CAP),
-            max_nodes,
+            b,
+            nodes: Vec::with_capacity(if b.is_some() { 128 } else { 256 }),
+            it: Hi::new(HASHCONS_MIN_TABLE_CAP),
+            m,
         }
     }
-    fn freeze(self) -> FrozenExprArena {
-        FrozenExprArena {
+    fn frz(self) -> FEA {
+        FEA {
             nodes: self.nodes,
-            intern: self.intern,
+            it: self.it,
         }
     }
     fn base_len(&self) -> usize {
-        self.base.map_or(0, |b| b.nodes.len())
+        self.b.map_or(0, |b| b.nodes.len())
     }
     fn len(&self) -> usize {
         let bl = self.base_len();
         check_checkpoint_base_le_total(bl, self.nodes.len())
             .unwrap_or_else(|_| bl.saturating_add(self.nodes.len()))
     }
-    fn node(&self, id: EId) -> &KExprNode {
-        layered_slot(self.base.map(|b| b.nodes.as_slice()), &self.nodes, id.0)
+    fn nd(&self, id: EId) -> &EN {
+        lslot(self.b.map(|b| b.nodes.as_slice()), &self.nodes, id.0)
     }
     fn meta(&self, id: EId) -> ExprMeta {
-        let n = self.node(id);
+        let n = self.nd(id);
         ExprMeta {
-            loose_bvar_range: n.loose_bvar_range,
-            has_fvar: n.has_fvar,
+            loose_bvar_range: n.lbr,
+            has_fvar: n.fv,
         }
     }
     fn get(&self, id: EId) -> &KE {
-        &self.node(id).expr
+        &self.nd(id).e
     }
-    fn alloc(&mut self, expr: KE) -> KRes<EId> {
+    fn al(&mut self, e: KE) -> KRes<EId> {
         use ExprNodeKind as NK;
-        let hash = hash_ke(&expr);
-        if let Some(b) = self.base {
-            if let Some(ex) = b.intern.lookup(&b.nodes, 0, &expr, hash)? {
-                return Ok(ex);
+        let h = hke(&e);
+        if let Some(b) = self.b {
+            if let Some(x) = b.it.lk(&b.nodes, 0, &e, h)? {
+                return Ok(x);
             }
         }
-        let (bl, max) = (self.base_len(), self.max_nodes);
-        if let Some(ex) = self.intern.lookup(&self.nodes, bl, &expr, hash)? {
-            return Ok(ex);
+        let (bl, max) = (self.base_len(), self.m);
+        if let Some(x) = self.it.lk(&self.nodes, bl, &e, h)? {
+            return Ok(x);
         }
-        let id = check_arena_alloc_capacity(bl, self.nodes.len(), max).kmap(E_ALLOC, "expr cap")?;
-        let li = chk_sentinel(self.nodes.len())?;
+        let id = check_arena_alloc_capacity(bl, self.nodes.len(), max).km(E_ALLOC, "expr cap")?;
+        let li = chk_sent(self.nodes.len())?;
         req_k!(id != HASHCONS_EMPTY_SLOT, E_ALLOC, "sentinel");
         let z = ExprMeta {
             loose_bvar_range: 0,
             has_fvar: false,
         };
-        let (k, bv, c1, c2, c3) = match &expr {
+        let (k, bv, c1, c2, c3) = match &e {
             KE::BVar(i) => (NK::BVar, *i, z, z, z),
             KE::FVar(_) => (NK::FVar, 0, z, z, z),
             KE::Sort(_) => (NK::Sort, 0, z, z, z),
@@ -821,55 +727,47 @@ impl<'base> KExprArena<'base> {
             KE::Proj(_, _, s) => (NK::Proj, 0, self.meta(*s), z, z),
         };
         let ExprMeta {
-            loose_bvar_range,
-            has_fvar,
-        } = compute_expr_meta(k, bv, c1, c2, c3).kmap(E_ALLOC, "meta ovf")?;
-        let slot = self.intern.reserve(&self.nodes, hash, max)?;
-        self.nodes.push(KExprNode {
-            expr,
-            loose_bvar_range,
-            has_fvar,
-        });
-        self.intern.slots[slot] = li;
+            loose_bvar_range: lbr,
+            has_fvar: fv,
+        } = compute_expr_meta(k, bv, c1, c2, c3).km(E_ALLOC, "meta ovf")?;
+        let sl = self.it.res(&self.nodes, h, max)?;
+        self.nodes.push(EN { e, lbr, fv });
+        self.it.s[sl] = li;
         Ok(EId(id))
     }
-    fn bind(&mut self, is_lam: bool, t: EId, b: EId) -> KRes<EId> {
-        self.alloc(if is_lam { KE::Lam(t, b) } else { KE::Pi(t, b) })
+    fn bind(&mut self, lam: bool, t: EId, b: EId) -> KRes<EId> {
+        self.al(if lam { KE::Lam(t, b) } else { KE::Pi(t, b) })
     }
     fn apps(&mut self, mut f: EId, args: &[EId]) -> KRes<EId> {
         for &a in args {
-            f = self.alloc(KE::App(f, a))?;
+            f = self.al(KE::App(f, a))?;
         }
         Ok(f)
     }
-    fn decompose_app(&self, mut e: EId) -> (EId, Vec<EId>) {
-        let mut args = Vec::new();
-        while let KE::App(f, a) = *self.get(e) {
-            args.push(a);
+    fn decomp(&self, mut e: EId) -> (EId, Vec<EId>) {
+        let mut a = Vec::new();
+        while let KE::App(f, x) = *self.get(e) {
+            a.push(x);
             e = f;
         }
-        args.reverse();
-        (e, args)
+        a.reverse();
+        (e, a)
     }
 }
-
 #[derive(Clone, Copy)]
-struct LocalDecl {
+struct LD {
     id: u32,
     ty: EId,
     val: Option<EId>,
 }
-
 #[inline]
-fn is_canon_nat(s: &str) -> bool {
+fn is_cnat(s: &str) -> bool {
     is_canonical_decimal_nat_bytes(s.as_bytes())
 }
-
 const DELTA_NAME_BIT: u32 = 1u32 << 31;
 const DELTA_ID_BIT: u64 = 1u64 << 63;
-
-fn dec_decimal_str(s: &str) -> Option<String> {
-    if !is_canon_nat(s) || s == "0" {
+fn dec_dec(s: &str) -> Option<String> {
+    if !is_cnat(s) || s == "0" {
         return None;
     }
     let mut d: Vec<u8> = s.bytes().collect();
@@ -885,34 +783,31 @@ fn dec_decimal_str(s: &str) -> Option<String> {
         None => "0".into(),
     })
 }
-
-fn split_delta_segs(s: &str) -> Vec<(u8, &str, u64)> {
+fn split_dsegs(s: &str) -> Vec<(u8, &str, u64)> {
     if s.is_empty() {
         Vec::new()
     } else {
         s.split('.')
             .map(|seg| {
                 seg.strip_prefix('#')
-                    .filter(|n| is_canon_nat(n))
+                    .filter(|n| is_cnat(n))
                     .and_then(|n| n.parse::<u64>().ok())
                     .map_or((1, seg, 0), |v| (2, "", v))
             })
             .collect()
     }
 }
-
 #[derive(Clone, Copy)]
 enum KernelEnvSource<'a> {
     FullDag(&'a ExportDag),
     DeltaOverlay {
-        checkpoint: &'a BaseEnvCheckpoint,
-        overlay: &'a DeltaEnvOverlay,
+        checkpoint: &'a Bcp,
+        overlay: &'a Deo,
     },
 }
-
-impl<'a> KernelEnvSource<'a> {
+impl<'a> Kes<'a> {
     #[inline]
-    fn delta(self) -> Option<(&'a BaseEnvCheckpoint, &'a DeltaEnvOverlay)> {
+    fn delta(self) -> Option<(&'a Bcp, &'a Deo)> {
         match self {
             Self::FullDag(_) => None,
             Self::DeltaOverlay {
@@ -921,7 +816,7 @@ impl<'a> KernelEnvSource<'a> {
             } => Some((checkpoint, overlay)),
         }
     }
-    fn base_dag(self) -> &'a ExportDag {
+    fn bd(self) -> &'a ExportDag {
         match self {
             Self::FullDag(d) => d,
             Self::DeltaOverlay {
@@ -930,7 +825,7 @@ impl<'a> KernelEnvSource<'a> {
             } => &checkpoint.base_dag,
         }
     }
-    fn delta_name(self, n: u32) -> Option<&'a str> {
+    fn dname(self, n: u32) -> Option<&'a str> {
         let (_, ov) = self.delta().filter(|_| (n & DELTA_NAME_BIT) != 0)?;
         Some(
             ov.delta_names
@@ -942,12 +837,12 @@ impl<'a> KernelEnvSource<'a> {
         if let Some((_, ov)) = self.delta().filter(|_| (id & DELTA_ID_BIT) != 0) {
             ov.exprs.get(usize::try_from(id & !DELTA_ID_BIT).ok()?)
         } else {
-            self.base_dag().get_expr(id)
+            self.bd().get_expr(id)
         }
     }
     fn get_decl(self, n: u32) -> Option<&'a ExportDecl> {
         match self.delta() {
-            None => self.base_dag().get_decl(n),
+            None => self.bd().get_decl(n),
             Some((cp, ov)) => ov.decls.get(&n).or_else(|| {
                 cp.verified_base_decl_ids
                     .contains(&n)
@@ -956,20 +851,20 @@ impl<'a> KernelEnvSource<'a> {
             }),
         }
     }
-    fn is_base_only(self, n: u32) -> bool {
+    fn base_only(self, n: u32) -> bool {
         self.delta().is_none_or(|(cp, ov)| {
             !ov.decls.contains_key(&n) && cp.verified_base_decl_ids.contains(&n)
         })
     }
-    fn is_pinned_lean435_nested_decl(self, n: u32) -> bool {
-        self.is_base_only(n) && self.base_dag().is_pinned_lean435_nested_decl(n)
+    fn pin_nest(self, n: u32) -> bool {
+        self.base_only(n) && self.bd().is_pinned_lean435_nested_decl(n)
     }
-    fn collect_expr_const_deps(self, root_id: u64, deps: &mut Set<u32>) -> KRes<()> {
-        collect_expr_deps_in_env(&self, root_id, false, deps).map_err(|e| kerr(E_UNK, e.message))
+    fn collect_expr_const_deps(self, r: u64, deps: &mut Set<u32>) -> KRes<()> {
+        collect_expr_deps_in_env(&self, r, false, deps).map_err(|e| kerr(E_UNK, e.message))
     }
-    fn compute_transitive_decl_digest_by_id(self, id: u32) -> KRes<[u8; 32]> {
-        if self.is_base_only(id) {
-            let bd = self.base_dag();
+    fn compute_transitive_decl_digest_by_id(self, id: u32) -> KRes<B3> {
+        if self.base_only(id) {
+            let bd = self.bd();
             bd.compute_transitive_decl_digest(&bd.names().display(id))
                 .map_err(|e| kerr(e.code, e.message))
         } else {
@@ -986,26 +881,22 @@ impl<'a> KernelEnvSource<'a> {
             .0)
         }
     }
-    fn compute_transitive_decl_digest(self, name: &str) -> Result<[u8; 32], OptionBNoStdError> {
-        let id = self.lookup_dotted_view(name).ok_or_else(|| {
-            OptionBNoStdError::new(
-                E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
-                format!("absent `{name}`"),
-            )
+    fn tdig_str(self, nm: &str) -> Result<B3, OptionBNoStdError> {
+        let id = self.lookup_dotted_view(nm).ok_or_else(|| {
+            OptionBNoStdError::new(E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, format!("absent `{nm}`"))
         })?;
         self.compute_transitive_decl_digest_by_id(id)
             .map_err(|e| OptionBNoStdError::new(e.code, e.message))
     }
 }
-
-impl AstEnvView for KernelEnvSource<'_> {
+impl AstEnvView for Kes<'_> {
     fn get_level_view(&self, id: u64) -> Option<ExportLevel> {
         if let Some((_, ov)) = self.delta().filter(|_| (id & DELTA_ID_BIT) != 0) {
             ov.levels
                 .get(usize::try_from(id & !DELTA_ID_BIT).ok()?)
                 .copied()
         } else {
-            self.base_dag().get_level(id)
+            self.bd().get_level(id)
         }
     }
     fn get_expr_view(&self, id: u64) -> Option<&ExportExpr> {
@@ -1016,7 +907,7 @@ impl AstEnvView for KernelEnvSource<'_> {
     }
     fn inductive_siblings_view(&self, n: u32) -> Option<&[u32]> {
         match self.delta() {
-            None => self.base_dag().inductive_siblings(n),
+            None => self.bd().inductive_siblings(n),
             Some((cp, ov)) => ov
                 .inductive_siblings
                 .get(&n)
@@ -1030,28 +921,26 @@ impl AstEnvView for KernelEnvSource<'_> {
         }
     }
     fn name_matches_dotted(&self, n: u32, e: &str) -> bool {
-        self.delta_name(n).map_or_else(
-            || self.base_dag().names().matches_dotted_str(n, e),
-            |s| s == e,
-        )
+        self.dname(n)
+            .map_or_else(|| self.bd().names().matches_dotted_str(n, e), |s| s == e)
     }
     fn lookup_dotted_view(&self, d: &str) -> Option<u32> {
         match self.delta() {
-            None => self.base_dag().names().lookup_dotted(d),
+            None => self.bd().names().lookup_dotted(d),
             Some((cp, ov)) => cp
                 .lookup_name_by_display(d)
                 .or_else(|| ov.delta_name_by_display.get(d).copied()),
         }
     }
     fn display_name_view(&self, n: u32) -> String {
-        self.delta_name(n)
-            .map_or_else(|| self.base_dag().names().display(n), ToString::to_string)
+        self.dname(n)
+            .map_or_else(|| self.bd().names().display(n), ToString::to_string)
     }
     fn hash_name_view(&self, n: u32, h: &mut blake3::Hasher) {
-        if let Some(disp) = self.delta_name(n) {
-            let segs = split_delta_segs(disp);
-            h.update(&(segs.len() as u64).to_le_bytes());
-            for (k, s, v) in segs {
+        if let Some(d) = self.dname(n) {
+            let ss = split_dsegs(d);
+            h.update(&(ss.len() as u64).to_le_bytes());
+            for (k, s, v) in ss {
                 h.update(&[k]);
                 if k == 2 {
                     h.update(&v.to_le_bytes());
@@ -1062,32 +951,31 @@ impl AstEnvView for KernelEnvSource<'_> {
             }
             return;
         }
-        self.base_dag().names().hash_into(n, h);
+        self.bd().names().hash_into(n, h);
     }
-    fn cmp_names_view(&self, a: u32, b: u32) -> core::cmp::Ordering {
+    fn cmp_names_view(&self, a: u32, b: u32) -> Ord {
         if a == b {
-            return core::cmp::Ordering::Equal;
+            return Ord::Equal;
         }
         if self.delta().is_none() || ((a | b) & DELTA_NAME_BIT) == 0 {
-            return self.base_dag().names().cmp_names(a, b);
+            return self.bd().names().cmp_names(a, b);
         }
         let (da, db) = (self.display_name_view(a), self.display_name_view(b));
-        let (sa, sb) = (split_delta_segs(&da), split_delta_segs(&db));
+        let (sa, sb) = (split_dsegs(&da), split_dsegs(&db));
         for (&(ka, xa, na), &(kb, xb, nb)) in sa.iter().zip(&sb) {
             let o = cmp_name_seg(ka, xa, na, kb, xb, nb);
-            if o != core::cmp::Ordering::Equal {
+            if o != Ord::Equal {
                 return o;
             }
         }
         sa.len().cmp(&sb.len())
     }
-    fn cached_expr_digest_view(&self, id: u64) -> Option<[u8; 32]> {
+    fn cached_expr_digest_view(&self, id: u64) -> Option<B3> {
         (self.delta().is_none() || (id & DELTA_ID_BIT) == 0)
-            .then(|| self.base_dag().expr_merkle_digest(id).ok())
+            .then(|| self.bd().expr_merkle_digest(id).ok())
             .flatten()
     }
 }
-
 struct DeltaEnvOverlay {
     delta_names: Vec<String>,
     delta_name_by_display: Map<String, u32>,
@@ -1097,94 +985,81 @@ struct DeltaEnvOverlay {
     decl_order: Vec<u32>,
     inductive_siblings: Map<u32, Vec<u32>>,
 }
-
 struct KernelChecker<'a, O: UnfoldObserver = NoOpUnfoldObserver> {
-    dag: KernelEnvSource<'a>,
-    limits: KernelCheckLimits,
-    eval_mode: KernelEvalMode,
-    observer: O,
+    g: Kes<'a>,
+    lim: Kl,
+    em: Em,
+    obs: O,
     steps: u64,
-    levels: KLevelArena<'a>,
-    exprs: KExprArena<'a>,
-    base_lmap: Option<&'a Map<u64, LId>>,
-    base_emap: Option<&'a Map<u64, EId>>,
-    lmap: Map<u64, LId>,
-    emap: Map<u64, EId>,
-    lctx: Vec<LocalDecl>,
-    next_fvar: u32,
-    base_caches: Option<&'a Caches>,
-    closed_caches: Caches,
-    decl_caches: Caches,
-    deq_cache: Set<(EId, EId)>,
-    n_nat: Option<u32>,
-    n_zero: Option<u32>,
-    n_succ: Option<u32>,
-    n_str: Option<u32>,
-    n_true: Option<u32>,
-    n_false: Option<u32>,
-    nat_pin_ok: Option<bool>,
-    string_pin_ok: Option<bool>,
-    nat_op_pin_ok: [Option<bool>; 8],
-    env_epoch: u64,
-    base_env_epoch: u64,
+    lv: LA<'a>,
+    exprs: EA<'a>,
+    blm: Option<&'a Map<u64, LId>>,
+    bem: Option<&'a Map<u64, EId>>,
+    lm: Map<u64, LId>,
+    emp: Map<u64, EId>,
+    lc: Vec<LD>,
+    nfv: u32,
+    bc: Option<&'a Caches>,
+    cc: Caches,
+    dc: Caches,
+    dq: Set<(EId, EId)>,
+    ns: [Option<u32>; 6],
+    bp: [Option<bool>; 2],
+    op: [Option<bool>; 8],
+    ep: u64,
+    bep: u64,
 }
-
 #[derive(Clone, Copy)]
 enum OffsetRewrite<'s> {
-    Inst(&'s [EId]),
-    Abs(u32),
+    I(&'s [EId]),
+    A(u32),
 }
-
-struct IndRef<'a> {
-    decl: &'a ExportDecl,
+struct IR<'a> {
+    d: &'a ExportDecl,
     np: u64,
     ni: u64,
     all: &'a [u32],
-    ctors: &'a [u32],
+    cs: &'a [u32],
     rec: bool,
     refl: bool,
     nn: u64,
 }
-
-struct CtorRef<'a> {
-    decl: &'a ExportDecl,
+struct CR<'a> {
+    d: &'a ExportDecl,
     ind: u32,
-    cidx: u64,
+    ci: u64,
     np: u64,
     nf: u64,
 }
-
-fn lookup_ecache<V: Copy>(base: Option<&Map<u64, V>>, delta: &Map<u64, V>, id: u64) -> Option<V> {
+fn lk_ec<V: Copy>(b: Option<&Map<u64, V>>, d: &Map<u64, V>, id: u64) -> Option<V> {
     ((id & DELTA_ID_BIT) == 0)
-        .then(|| base.and_then(|m| m.get(&id).copied()))
+        .then(|| b.and_then(|m| m.get(&id).copied()))
         .flatten()
-        .or_else(|| delta.get(&id).copied())
+        .or_else(|| d.get(&id).copied())
 }
-
 #[inline]
-fn ind_is_struct(i: &IndRef<'_>) -> bool {
-    is_valid_struct_proj_target(i.rec, i.ni, i.ctors.len(), i.all.len(), i.nn)
+fn is_st(i: &IR<'_>) -> bool {
+    is_valid_struct_proj_target(i.rec, i.ni, i.cs.len(), i.all.len(), i.nn)
 }
-
 #[inline]
-fn opt_step(e: EId, ok: bool, cand: Option<EId>) -> (EId, bool) {
+fn ostep(e: EId, ok: bool, c: Option<EId>) -> (EId, bool) {
     if ok {
-        cand.map_or((e, false), |v| (v, true))
+        c.map_or((e, false), |v| (v, true))
     } else {
         (e, false)
     }
 }
 impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
     fn from_parts(
-        env: KernelEnvSource<'a>,
-        limits: KernelCheckLimits,
-        eval_mode: KernelEvalMode,
-        observer: O,
-        cp: Option<&'a BaseEnvCheckpoint>,
+        env: Kes<'a>,
+        lim: Kl,
+        em: Em,
+        obs: O,
+        cp: Option<&'a Bcp>,
         ov_len: usize,
     ) -> Self {
-        let nat_op_pin_ok = cp.map_or([None; 8], |c| c.nat_op_pin_ok.map(|v| v.then_some(true)));
-        let (base_env_epoch, env_epoch) = match cp {
+        let op = cp.map_or([None; 8], |c| c.nat_op_pin_ok.map(|v| v.then_some(true)));
+        let (bep, ep) = match cp {
             Some(c) => {
                 let b = c.closure_blake3;
                 let be = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
@@ -1195,120 +1070,125 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             }
             None => (0, 1),
         };
-        let lk = |s| env.lookup_dotted_view(s);
+        let ns = [
+            "Nat",
+            "Nat.zero",
+            "Nat.succ",
+            "String",
+            "Bool.true",
+            "Bool.false",
+        ]
+        .map(|s| env.lookup_dotted_view(s));
         Self {
-            dag: env,
-            limits,
-            eval_mode,
-            observer,
+            g: env,
+            lim,
+            em,
+            obs,
             steps: 0,
-            levels: KLevelArena::new(cp.map(|c| &c.levels), limits.max_expr_nodes),
-            exprs: KExprArena::new(cp.map(|c| &c.exprs), limits.max_expr_nodes),
-            base_lmap: cp.map(|c| &c.export_level_map),
-            base_emap: cp.map(|c| &c.export_expr_map),
-            lmap: Map::new(),
-            emap: Map::new(),
-            lctx: Vec::with_capacity(64),
-            next_fvar: 1,
-            base_caches: cp
-                .filter(|_| eval_mode.uses_memos_and_fastpaths())
+            lv: LA::new(cp.map(|c| &c.levels), lim.max_expr_nodes),
+            exprs: EA::new(cp.map(|c| &c.exprs), lim.max_expr_nodes),
+            blm: cp.map(|c| &c.export_level_map),
+            bem: cp.map(|c| &c.export_expr_map),
+            lm: Map::new(),
+            emp: Map::new(),
+            lc: Vec::with_capacity(64),
+            nfv: 1,
+            bc: cp
+                .filter(|_| em.uses_memos_and_fastpaths())
                 .map(|c| &c.closed_caches),
-            closed_caches: Default::default(),
-            decl_caches: Default::default(),
-            deq_cache: Set::new(),
-            n_nat: lk("Nat"),
-            n_zero: lk("Nat.zero"),
-            n_succ: lk("Nat.succ"),
-            n_str: lk("String"),
-            n_true: lk("Bool.true"),
-            n_false: lk("Bool.false"),
-            nat_pin_ok: cp.and_then(|c| c.nat_pin_ok.then_some(true)),
-            string_pin_ok: cp.and_then(|c| c.string_pin_ok.then_some(true)),
-            nat_op_pin_ok,
-            env_epoch,
-            base_env_epoch,
+            cc: Default::default(),
+            dc: Default::default(),
+            dq: Set::new(),
+            ns,
+            bp: [
+                cp.and_then(|c| c.nat_pin_ok.then_some(true)),
+                cp.and_then(|c| c.string_pin_ok.then_some(true)),
+            ],
+            op,
+            ep,
+            bep,
         }
     }
     #[inline]
     fn fast(&self) -> bool {
-        self.eval_mode.uses_memos_and_fastpaths()
+        self.em.uses_memos_and_fastpaths()
     }
     #[inline]
     fn get(&self, id: EId) -> &KE {
         self.exprs.get(id)
     }
     #[inline]
-    fn alloc(&mut self, e: KE) -> KRes<EId> {
-        self.exprs.alloc(e)
+    fn al(&mut self, e: KE) -> KRes<EId> {
+        self.exprs.al(e)
     }
     #[inline]
-    fn app(&mut self, f: EId, a: EId) -> KRes<EId> {
-        self.alloc(KE::App(f, a))
+    fn ap(&mut self, f: EId, a: EId) -> KRes<EId> {
+        self.al(KE::App(f, a))
     }
     #[inline]
-    fn apps(&mut self, f: EId, args: &[EId]) -> KRes<EId> {
-        self.exprs.apps(f, args)
+    fn aps(&mut self, f: EId, a: &[EId]) -> KRes<EId> {
+        self.exprs.apps(f, a)
     }
     #[inline]
-    fn apps1(&mut self, f: EId, args: &[EId], last: EId) -> KRes<EId> {
-        let r = self.apps(f, args)?;
-        self.app(r, last)
+    fn ap1(&mut self, f: EId, a: &[EId], l: EId) -> KRes<EId> {
+        let r = self.aps(f, a)?;
+        self.ap(r, l)
     }
     #[inline]
-    fn cnst(&mut self, n: u32, us: Vec<LId>) -> KRes<EId> {
-        self.alloc(KE::Const(n, us))
+    fn cn(&mut self, n: u32, us: Vec<LId>) -> KRes<EId> {
+        self.al(KE::Const(n, us))
     }
     #[inline]
-    fn cnst_apps(&mut self, n: u32, us: Vec<LId>, args: &[EId]) -> KRes<EId> {
-        let c = self.cnst(n, us)?;
-        self.apps(c, args)
+    fn cna(&mut self, n: u32, us: Vec<LId>, a: &[EId]) -> KRes<EId> {
+        let c = self.cn(n, us)?;
+        self.aps(c, a)
     }
     #[inline]
-    fn sort(&mut self, l: LId) -> KRes<EId> {
-        self.alloc(KE::Sort(l))
+    fn sr(&mut self, l: LId) -> KRes<EId> {
+        self.al(KE::Sort(l))
     }
     #[inline]
-    fn proj(&mut self, tn: u32, idx: u64, se: EId) -> KRes<EId> {
-        self.alloc(KE::Proj(tn, idx, se))
+    fn pj(&mut self, tn: u32, idx: u64, se: EId) -> KRes<EId> {
+        self.al(KE::Proj(tn, idx, se))
     }
     #[inline]
-    fn disp(&self, n: u32) -> String {
-        self.dag.display_name_view(n)
+    fn dp(&self, n: u32) -> String {
+        self.g.display_name_view(n)
     }
     #[inline]
-    fn decomp(&self, e: EId) -> (EId, Vec<EId>) {
-        self.exprs.decompose_app(e)
+    fn dc(&self, e: EId) -> (EId, Vec<EId>) {
+        self.exprs.decomp(e)
     }
     #[inline]
-    fn lookup_local(&self, id: u32) -> Option<LocalDecl> {
-        self.lctx.iter().rev().find(|ld| ld.id == id).copied()
+    fn loc(&self, id: u32) -> Option<LD> {
+        self.lc.iter().rev().find(|ld| ld.id == id).copied()
     }
     #[inline]
-    fn cache_key(&self, e: EId, kind: MemoCacheKind, env_epoch: u64) -> ClosedTermCacheKey {
+    fn ck(&self, e: EId, k: Mk, ep: u64) -> ClosedTermCacheKey {
         ClosedTermCacheKey {
-            env_epoch,
+            env_epoch: ep,
             univ_context_hash: 0,
             expr_id: e.0,
-            kind,
+            kind: k,
         }
     }
-    fn get_ind_opt(&self, n: u32) -> Option<IndRef<'a>> {
-        let d = self.dag.get_decl(n)?;
+    fn indo(&self, n: u32) -> Option<IR<'a>> {
+        let d = self.g.get_decl(n)?;
         match d.detail {
             DD::Ind {
                 num_params: np,
                 num_indices: ni,
                 ref all,
-                ref ctors,
+                ctors: ref cs,
                 is_rec: rec,
                 is_reflexive: refl,
                 num_nested: nn,
-            } => Some(IndRef {
-                decl: d,
+            } => Some(IR {
+                d,
                 np,
                 ni,
                 all,
-                ctors,
+                cs,
                 rec,
                 refl,
                 nn,
@@ -1316,69 +1196,63 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             _ => None,
         }
     }
-    fn get_ctor_opt(&self, n: u32) -> Option<CtorRef<'a>> {
-        let d = self.dag.get_decl(n)?;
-        let (ind, cidx, np, nf) = d.detail.as_ctor()?;
-        Some(CtorRef {
-            decl: d,
-            ind,
-            cidx,
-            np,
-            nf,
-        })
+    fn ctoro(&self, n: u32) -> Option<CR<'a>> {
+        let d = self.g.get_decl(n)?;
+        let (ind, ci, np, nf) = d.detail.as_ctor()?;
+        Some(CR { d, ind, ci, np, nf })
     }
-    fn get_ind(&self, n: u32, code: &'static str) -> KRes<IndRef<'a>> {
-        self.get_ind_opt(n).kmap(code, "bad Ind")
+    fn ind(&self, n: u32, c: &'static str) -> KRes<IR<'a>> {
+        self.indo(n).km(c, "bad Ind")
     }
     #[inline]
-    fn budget(&self) -> DriverBudgetState {
+    fn bud(&self) -> DriverBudgetState {
         DriverBudgetState {
             steps: self.steps,
-            max_steps: self.limits.max_steps,
-            max_depth: self.limits.max_depth,
+            max_steps: self.lim.max_steps,
+            max_depth: self.lim.max_depth,
         }
     }
     #[inline]
-    fn ax_code(&self) -> &'static str {
-        if self.dag.delta().is_some() {
+    fn axc(&self) -> &'static str {
+        if self.g.delta().is_some() {
             E_DELTA_FORBIDDEN_AXIOM
         } else {
             E_FAX
         }
     }
     #[inline]
-    fn is_delta_decl(&self, n: u32) -> bool {
-        self.dag
+    fn isd(&self, n: u32) -> bool {
+        self.g
             .delta()
             .is_some_and(|(_, ov)| ov.decls.contains_key(&n))
     }
     #[inline]
-    fn map_drv(&self, err: DriverCoreError) -> NoStdKernelError {
-        map_driver_core_err(err, &self.limits, self.ax_code(), false)
+    fn mdrv(&self, e: DriverCoreError) -> Ne {
+        map_driver_core_err(e, &self.lim, self.axc(), false)
     }
     #[inline]
-    fn consume_step(&mut self) -> KRes<()> {
-        self.steps = consume_fuel(self.steps, self.limits.max_steps).kmap(E_FUEL, "fuel")?;
+    fn stp(&mut self) -> KRes<()> {
+        self.steps = consume_fuel(self.steps, self.lim.max_steps).km(E_FUEL, "fuel")?;
         Ok(())
     }
     #[inline]
-    fn check_depth(&self, d: usize) -> KRes<()> {
-        check_depth_bound(d, self.limits.max_depth).kmap(E_DEPTH, "depth")
+    fn chkd(&self, d: usize) -> KRes<()> {
+        check_depth_bound(d, self.lim.max_depth).km(E_DEPTH, "depth")
     }
     #[inline]
-    fn step_depth(&mut self, d: usize) -> KRes<()> {
-        self.check_depth(d)?;
-        self.consume_step()
+    fn sd(&mut self, d: usize) -> KRes<()> {
+        self.chkd(d)?;
+        self.stp()
     }
     #[inline]
-    fn check_budget(&mut self, d: usize) -> KRes<()> {
-        self.steps = check_driver_depth_and_step(self.budget(), d)
-            .map_err(|e| self.map_drv(e))?
+    fn cbud(&mut self, d: usize) -> KRes<()> {
+        self.steps = check_driver_depth_and_step(self.bud(), d)
+            .map_err(|e| self.mdrv(e))?
             .steps;
         Ok(())
     }
     #[inline]
-    fn lookup_closed_memo(&self, e: EId, kind: MemoCacheKind) -> Option<EId> {
+    fn lcm(&self, e: EId, k: Mk) -> Option<EId> {
         if !self.fast() {
             return None;
         }
@@ -1389,156 +1263,132 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         if !is_expr_closed_for_memo(lbr, fv) {
             return None;
         }
-        let (q, ix) = (self.cache_key(e, kind, self.env_epoch), memo_idx(kind));
+        let (q, ix) = (self.ck(e, k, self.ep), memo_idx(k));
         [
-            (Some(&self.closed_caches[ix]), self.env_epoch, false),
-            (self.base_caches.map(|b| &b[ix]), self.base_env_epoch, true),
+            (Some(&self.cc[ix]), self.ep, false),
+            (self.bc.map(|b| &b[ix]), self.bep, true),
         ]
         .into_iter()
         .find_map(|(m, ep, ab)| {
-            m.and_then(|map| map.get(&e).copied()).filter(|_| {
-                decide_memo_lookup(
-                    self.cache_key(e, kind, ep),
-                    q,
-                    lbr,
-                    fv,
-                    ab,
-                    self.base_env_epoch,
-                )
-            })
+            m.and_then(|mp| mp.get(&e).copied())
+                .filter(|_| decide_memo_lookup(self.ck(e, k, ep), q, lbr, fv, ab, self.bep))
         })
     }
-    fn is_pinned_builtin(&mut self, is_str: bool) -> bool {
-        let slot = if is_str {
-            self.string_pin_ok
-        } else {
-            self.nat_pin_ok
-        };
-        if let Some(c) = slot {
+    fn pbi(&mut self, s: bool) -> bool {
+        let i = usize::from(s);
+        if let Some(c) = self.bp[i] {
             return c;
         }
-        let (nm, ctors, rec, dot, vf): (
-            Option<u32>,
-            usize,
-            bool,
-            &str,
-            fn(bool, &[u8; 32]) -> bool,
-        ) = if is_str {
-            (self.n_str, 1, false, "String", verify_pinned_string_digest)
+        let (nm, cs, rec, dot, vf): (Option<u32>, usize, bool, &str, fn(bool, &B3) -> bool) = if s {
+            (self.ns[3], 1, false, "String", verify_pinned_string_digest)
         } else {
-            (self.n_nat, 2, true, "Nat", verify_pinned_nat_digest)
+            (self.ns[0], 2, true, "Nat", verify_pinned_nat_digest)
         };
-        let sok = nm.and_then(|id| self.get_ind_opt(id)).is_some_and(|i| {
-            i.decl.level_params.is_empty()
-                && i.np == 0
-                && i.ni == 0
-                && !i.refl
-                && i.nn == 0
-                && i.ctors.len() == ctors
-                && i.rec == rec
+        let sok = nm.and_then(|id| self.indo(id)).is_some_and(|x| {
+            x.d.level_params.is_empty()
+                && x.np == 0
+                && x.ni == 0
+                && !x.refl
+                && x.nn == 0
+                && x.cs.len() == cs
+                && x.rec == rec
         });
-        let ok = self
-            .dag
-            .compute_transitive_decl_digest(dot)
-            .is_ok_and(|d| vf(sok, &d));
-        if is_str {
-            self.string_pin_ok = Some(ok);
-        } else {
-            self.nat_pin_ok = Some(ok);
-        }
+        let ok = self.g.tdig_str(dot).is_ok_and(|d| vf(sok, &d));
+        self.bp[i] = Some(ok);
         ok
     }
-    fn is_pinned_nat_op(&mut self, oi: usize) -> bool {
-        if !self.is_pinned_builtin(false) {
+    fn pno(&mut self, oi: usize) -> bool {
+        if !self.pbi(false) {
             return false;
         }
-        if let Some(c) = self.nat_op_pin_ok[oi] {
+        if let Some(c) = self.op[oi] {
             return c;
         }
         let ok = self
-            .dag
-            .compute_transitive_decl_digest(NAT_OPS[oi].0)
+            .g
+            .tdig_str(NAT_OPS[oi].0)
             .is_ok_and(|d| verify_pinned_nat_op_digest(oi as u8, true, &d));
-        self.nat_op_pin_ok[oi] = Some(ok);
+        self.op[oi] = Some(ok);
         ok
     }
-    fn imp_l(&mut self, eid: u64, allowed: Option<&Set<u32>>, d: usize) -> KRes<LId> {
-        self.step_depth(d)?;
-        if allowed.is_none() {
-            if let Some(k) = lookup_ecache(self.base_lmap, &self.lmap, eid) {
+    fn il(&mut self, eid: u64, alw: Option<&Set<u32>>, d: usize) -> KRes<LId> {
+        self.sd(d)?;
+        if alw.is_none() {
+            if let Some(k) = lk_ec(self.blm, &self.lm, eid) {
                 return Ok(k);
             }
         }
-        let raw = self.dag.get_level_view(eid).kmap(E_UNK, "dangling lvl")?;
+        let raw = self.g.get_level_view(eid).km(E_UNK, "dangling lvl")?;
         let nd = d + 1;
         let kid = match raw {
             ExportLevel::Zero => LId(0),
             ExportLevel::Succ(a) => {
-                let ka = self.imp_l(a, allowed, nd)?;
-                self.levels.succ(ka)?
+                let ka = self.il(a, alw, nd)?;
+                self.lv.sc(ka)?
             }
             ExportLevel::Max(a, b) | ExportLevel::IMax(a, b) => {
-                let (ka, kb) = (self.imp_l(a, allowed, nd)?, self.imp_l(b, allowed, nd)?);
+                let (ka, kb) = (self.il(a, alw, nd)?, self.il(b, alw, nd)?);
                 if matches!(raw, ExportLevel::Max(_, _)) {
-                    self.levels.mk_max(ka, kb)?
+                    self.lv.max(ka, kb)?
                 } else {
-                    self.levels.mk_imax(ka, kb)?
+                    self.lv.imax(ka, kb)?
                 }
             }
             ExportLevel::Param(nm) => {
-                req_k!(allowed.is_none_or(|a| a.contains(&nm)), E_ULP, "unbound lp");
-                self.levels.param(nm)?
+                req_k!(alw.is_none_or(|a| a.contains(&nm)), E_ULP, "unbound lp");
+                self.lv.pm(nm)?
             }
         };
-        if allowed.is_none() {
-            self.lmap.insert(eid, kid);
+        if alw.is_none() {
+            self.lm.insert(eid, kid);
         }
         Ok(kid)
     }
-    fn validate_expr_lps(&mut self, root_id: u64, allowed: &Set<u32>) -> KRes<()> {
-        let (mut stack, mut vis) = (vec![root_id], Set::new());
-        while let Some(id) = stack.pop() {
+    fn vlps(&mut self, r: u64, alw: &Set<u32>) -> KRes<()> {
+        let (mut st, mut vis) = (vec![r], Set::new());
+        while let Some(id) = st.pop() {
             if !vis.insert(id) {
                 continue;
             }
-            self.consume_step()?;
-            let expr = self.dag.get_expr(id).kmap(E_UNK, "dangling expr")?;
-            match expr {
+            self.stp()?;
+            let e = self.g.get_expr(id).km(E_UNK, "dangling expr")?;
+            match e {
                 ExportExpr::Sort(l) => {
-                    self.imp_l(*l, Some(allowed), 0)?;
+                    self.il(*l, Some(alw), 0)?;
                 }
-                ExportExpr::Const { name: _, us } => us
-                    .iter()
-                    .try_for_each(|&u| self.imp_l(u, Some(allowed), 0).map(|_| ()))?,
-                ExportExpr::Lit(ExportLit::NatVal(s)) if !is_canon_nat(s) => {
-                    return kfail(E_NAT, "bad natVal");
+                ExportExpr::Const { name: _, us } => {
+                    us.iter()
+                        .try_for_each(|&u| self.il(u, Some(alw), 0).map(|_| ()))?;
                 }
-                _ => push_export_expr_children(expr, &mut stack),
+                ExportExpr::Lit(ExportLit::NatVal(s)) if !is_cnat(s) => {
+                    return kfail(E_NAT, "bad natVal")
+                }
+                _ => push_export_expr_children(e, &mut st),
             }
         }
         Ok(())
     }
-    fn imp_e(&mut self, eid: u64, d: usize) -> KRes<EId> {
+    fn ie(&mut self, eid: u64, d: usize) -> KRes<EId> {
         use ExportExpr as EE;
-        self.step_depth(d)?;
-        if let Some(k) = lookup_ecache(self.base_emap, &self.emap, eid) {
+        self.sd(d)?;
+        if let Some(k) = lk_ec(self.bem, &self.emp, eid) {
             return Ok(k);
         }
-        let expr = self.dag.get_expr(eid).kmap(E_UNK, "dangling expr")?;
+        let expr = self.g.get_expr(eid).km(E_UNK, "dangling expr")?;
         let nd = d + 1;
         let kid = match expr {
-            EE::MData { inner } => self.imp_e(*inner, nd)?,
-            EE::BVar(i) => self.alloc(KE::BVar(u32::try_from(*i).kmap(E_BVAR, "BVar")?))?,
+            EE::MData { inner } => self.ie(*inner, nd)?,
+            EE::BVar(i) => self.al(KE::BVar(u32::try_from(*i).km(E_BVAR, "BVar")?))?,
             EE::Sort(l) => {
-                let kl = self.imp_l(*l, None, nd)?;
-                self.sort(kl)?
+                let kl = self.il(*l, None, nd)?;
+                self.sr(kl)?
             }
             EE::Const { name, us } => {
                 let kus = us
                     .iter()
-                    .map(|&u| self.imp_l(u, None, nd))
+                    .map(|&u| self.il(u, None, nd))
                     .collect::<KRes<Vec<_>>>()?;
-                self.cnst(*name, kus)?
+                self.cn(*name, kus)?
             }
             EE::App {
                 fn_expr: a,
@@ -1556,8 +1406,8 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 ty: a,
                 body: b,
             } => {
-                let (x, y) = (self.imp_e(*a, nd)?, self.imp_e(*b, nd)?);
-                let node = match expr {
+                let (x, y) = (self.ie(*a, nd)?, self.ie(*b, nd)?);
+                self.al(match expr {
                     EE::App {
                         fn_expr: _,
                         arg_expr: _,
@@ -1569,8 +1419,7 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                         body: _,
                     } => KE::Lam(x, y),
                     _ => KE::Pi(x, y),
-                };
-                self.alloc(node)?
+                })?
             }
             EE::LetE {
                 decl_name: _,
@@ -1579,103 +1428,98 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 body,
                 nondep: _,
             } => {
-                let (kt, kv, kb) = (
-                    self.imp_e(*ty, nd)?,
-                    self.imp_e(*val, nd)?,
-                    self.imp_e(*body, nd)?,
-                );
-                self.alloc(KE::Let(kt, kv, kb))?
+                let (t, v, b) = (self.ie(*ty, nd)?, self.ie(*val, nd)?, self.ie(*body, nd)?);
+                self.al(KE::Let(t, v, b))?
             }
             EE::Lit(ExportLit::NatVal(s)) => {
-                req_k!(is_canon_nat(s), E_NAT, "bad natVal");
-                self.alloc(KE::Nat(s.clone()))?
+                req_k!(is_cnat(s), E_NAT, "bad natVal");
+                self.al(KE::Nat(s.clone()))?
             }
-            EE::Lit(ExportLit::StrVal(s)) => self.alloc(KE::Str(s.clone()))?,
+            EE::Lit(ExportLit::StrVal(s)) => self.al(KE::Str(s.clone()))?,
             EE::Proj {
-                type_name,
+                type_name: tn,
                 idx,
-                struct_expr,
+                struct_expr: se,
             } => {
-                let ks = self.imp_e(*struct_expr, nd)?;
-                self.proj(*type_name, *idx, ks)?
+                let ks = self.ie(*se, nd)?;
+                self.pj(*tn, *idx, ks)?
             }
         };
-        self.emap.insert(eid, kid);
+        self.emp.insert(eid, kid);
         Ok(kid)
     }
-    fn inst1(&mut self, e: EId, val: EId) -> KRes<EId> {
-        self.rewrite_offset(e, OffsetRewrite::Inst(&[val]), 0, 0, &mut Map::new())
+    fn i1(&mut self, e: EId, v: EId) -> KRes<EId> {
+        self.rwo(e, Or::I(&[v]), 0, 0, &mut Map::new())
     }
-    fn abs1(&mut self, e: EId, fid: u32, d: usize) -> KRes<EId> {
-        self.rewrite_offset(e, OffsetRewrite::Abs(fid), 0, d, &mut Map::new())
+    fn a1(&mut self, e: EId, fid: u32, d: usize) -> KRes<EId> {
+        self.rwo(e, Or::A(fid), 0, d, &mut Map::new())
     }
-    fn rebuild_children(
+    fn reb(
         &mut self,
-        orig: EId,
-        kexpr: KE,
+        o: EId,
+        k: KE,
         mut f: impl FnMut(&mut Self, EId, bool) -> KRes<EId>,
     ) -> KRes<EId> {
-        match kexpr {
+        match k {
             KE::App(a, b) | KE::Lam(a, b) | KE::Pi(a, b) => {
-                let bump = !matches!(kexpr, KE::App(_, _));
-                let (na, nb) = (f(self, a, false)?, f(self, b, bump)?);
+                let (na, nb) = (f(self, a, false)?, f(self, b, !matches!(k, KE::App(_, _)))?);
                 if (na, nb) == (a, b) {
-                    return Ok(orig);
+                    return Ok(o);
                 }
-                let node = match kexpr {
+                self.al(match k {
                     KE::App(_, _) => KE::App(na, nb),
                     KE::Lam(_, _) => KE::Lam(na, nb),
                     _ => KE::Pi(na, nb),
-                };
-                self.alloc(node)
+                })
             }
             KE::Let(t, v, b) => {
                 let (nt, nv, nb) = (f(self, t, false)?, f(self, v, false)?, f(self, b, true)?);
                 if (nt, nv, nb) == (t, v, b) {
-                    Ok(orig)
+                    Ok(o)
                 } else {
-                    self.alloc(KE::Let(nt, nv, nb))
+                    self.al(KE::Let(nt, nv, nb))
                 }
             }
-            KE::Proj(tn, idx, s) => {
+            KE::Proj(tn, i, s) => {
                 let ns = f(self, s, false)?;
                 if ns == s {
-                    Ok(orig)
+                    Ok(o)
                 } else {
-                    self.proj(tn, idx, ns)
+                    self.pj(tn, i, ns)
                 }
             }
             KE::BVar(_) | KE::FVar(_) | KE::Sort(_) | KE::Const(_, _) | KE::Nat(_) | KE::Str(_) => {
-                Ok(orig)
+                Ok(o)
             }
         }
     }
-    fn rewrite_bvar(&mut self, e: EId, idx: u32, mode: OffsetRewrite<'_>, off: u32) -> KRes<EId> {
-        match mode {
-            OffsetRewrite::Inst(s) => match classify_instantiate_rev_bvar(idx, off, s.len())
-                .kmap(E_ALLOC, "BVar subst")?
-            {
-                SubstBVarAction::KeepBound => {
-                    check_bvar_within_depth(idx, off).kmap(E_BVAR, "BVar > off")?;
-                    Ok(e)
+    fn rbv(&mut self, e: EId, i: u32, m: Or<'_>, off: u32) -> KRes<EId> {
+        use SubstBVarAction as S;
+        match m {
+            Or::I(s) => {
+                match classify_instantiate_rev_bvar(i, off, s.len()).km(E_ALLOC, "BVar subst")? {
+                    S::KeepBound => {
+                        check_bvar_within_depth(i, off).km(E_BVAR, "BVar > off")?;
+                        Ok(e)
+                    }
+                    S::ReplaceWithSubst { subst_pos: p } => Ok(s[p]),
+                    S::ShiftDown { new_idx: n } => self.al(KE::BVar(n)),
                 }
-                SubstBVarAction::ReplaceWithSubst { subst_pos } => Ok(s[subst_pos]),
-                SubstBVarAction::ShiftDown { new_idx } => self.alloc(KE::BVar(new_idx)),
-            },
-            OffsetRewrite::Abs(_) => {
-                let sh = shift_bvar_up_for_abstract(idx, off).kmap(E_ALLOC, "BVar shift")?;
-                if sh == idx {
+            }
+            Or::A(_) => {
+                let sh = shift_bvar_up_for_abstract(i, off).km(E_ALLOC, "BVar shift")?;
+                if sh == i {
                     Ok(e)
                 } else {
-                    self.alloc(KE::BVar(sh))
+                    self.al(KE::BVar(sh))
                 }
             }
         }
     }
-    fn rewrite_offset(
+    fn rwo(
         &mut self,
         e: EId,
-        mode: OffsetRewrite<'_>,
+        m: Or<'_>,
         off: u32,
         d: usize,
         memo: &mut Map<(EId, u32), EId>,
@@ -1685,34 +1529,34 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             has_fvar: fv,
         } = self.exprs.meta(e);
         if self.fast() {
-            let skip = match mode {
-                OffsetRewrite::Inst(s) => can_skip_instantiate(lbr, off, s.len()),
-                OffsetRewrite::Abs(_) => can_skip_abstract_fvar(fv, lbr, off),
+            let sk = match m {
+                Or::I(s) => can_skip_instantiate(lbr, off, s.len()),
+                Or::A(_) => can_skip_abstract_fvar(fv, lbr, off),
             };
-            if skip {
+            if sk {
                 return Ok(e);
             }
             if let Some(&c) = memo.get(&(e, off)) {
                 return Ok(c);
             }
-        } else if matches!(mode, OffsetRewrite::Inst(s) if s.is_empty()) {
+        } else if matches!(m, Or::I(s) if s.is_empty()) {
             return Ok(e);
         }
-        self.check_budget(d)?;
+        self.cbud(d)?;
         let nd = d + 1;
         let res = match self.get(e).clone() {
-            KE::BVar(idx) => self.rewrite_bvar(e, idx, mode, off)?,
-            KE::FVar(id) => match mode {
-                OffsetRewrite::Abs(fid) if id == fid => self.alloc(KE::BVar(off))?,
+            KE::BVar(i) => self.rbv(e, i, m, off)?,
+            KE::FVar(id) => match m {
+                Or::A(fid) if id == fid => self.al(KE::BVar(off))?,
                 _ => e,
             },
-            other => self.rebuild_children(e, other, |c, child, bump| {
-                let noff = if bump {
-                    checked_next_binder_offset(off).kmap(E_DEPTH, "off")?
+            o => self.reb(e, o, |c, ch, bump| {
+                let no = if bump {
+                    checked_next_binder_offset(off).km(E_DEPTH, "off")?
                 } else {
                     off
                 };
-                c.rewrite_offset(child, mode, noff, nd, memo)
+                c.rwo(ch, m, no, nd, memo)
             })?,
         };
         if self.fast() && memo.len() < 65_536 {
@@ -1720,177 +1564,165 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         }
         Ok(res)
     }
-    fn inst_lvls(&mut self, e: EId, params: &[u32], args: &[LId], d: usize) -> KRes<EId> {
-        req_k!(params.len() == args.len(), E_UNIV, "expr lvl arity");
-        if params.is_empty() {
+    fn ilv(&mut self, e: EId, ps: &[u32], args: &[LId], d: usize) -> KRes<EId> {
+        req_k!(ps.len() == args.len(), E_UNIV, "expr lvl arity");
+        if ps.is_empty() {
             return Ok(e);
         }
-        self.step_depth(d)?;
+        self.sd(d)?;
         let nd = d + 1;
         match self.get(e).clone() {
             KE::Sort(l) => {
-                let nl = self.levels.inst(l, params, args, 0)?;
+                let nl = self.lv.inst(l, ps, args, 0)?;
                 if nl == l {
                     Ok(e)
                 } else {
-                    self.sort(nl)
+                    self.sr(nl)
                 }
             }
-            KE::Const(name, us) => {
+            KE::Const(nm, us) => {
                 let (mut ch, mut nus) = (false, Vec::with_capacity(us.len()));
                 for u in us {
-                    let nu = self.levels.inst(u, params, args, 0)?;
+                    let nu = self.lv.inst(u, ps, args, 0)?;
                     ch |= nu != u;
                     nus.push(nu);
                 }
                 if !ch {
                     Ok(e)
                 } else {
-                    self.cnst(name, nus)
+                    self.cn(nm, nus)
                 }
             }
-            other => {
-                self.rebuild_children(e, other, |c, child, _| c.inst_lvls(child, params, args, nd))
-            }
+            o => self.reb(e, o, |c, ch, _| c.ilv(ch, ps, args, nd)),
         }
     }
-    fn push_local(&mut self, ty: EId, val: Option<EId>) -> KRes<(u32, EId)> {
-        let id = self.next_fvar;
-        self.next_fvar = self.next_fvar.checked_add(1).kmap(E_ALLOC, "FVar")?;
-        self.lctx.push(LocalDecl { id, ty, val });
-        Ok((id, self.alloc(KE::FVar(id))?))
+    fn ploc(&mut self, ty: EId, val: Option<EId>) -> KRes<(u32, EId)> {
+        let id = self.nfv;
+        self.nfv = self.nfv.checked_add(1).km(E_ALLOC, "FVar")?;
+        self.lc.push(LD { id, ty, val });
+        Ok((id, self.al(KE::FVar(id))?))
     }
-    fn saved<T>(&mut self, f: impl FnOnce(&mut Self) -> KRes<T>) -> KRes<T> {
-        let n = self.lctx.len();
+    fn svd<T>(&mut self, f: impl FnOnce(&mut Self) -> KRes<T>) -> KRes<T> {
+        let n = self.lc.len();
         let r = f(self);
-        self.lctx.truncate(n);
+        self.lc.truncate(n);
         r
     }
-    fn with_local<T>(
+    fn wloc<T>(
         &mut self,
         ty: EId,
         val: Option<EId>,
         f: impl FnOnce(&mut Self, u32, EId) -> KRes<T>,
     ) -> KRes<T> {
-        self.saved(|c| {
-            let (fid, fv) = c.push_local(ty, val)?;
+        self.svd(|c| {
+            let (fid, fv) = c.ploc(ty, val)?;
             f(c, fid, fv)
         })
     }
-    fn open_pi(&mut self, cur: EId, code: &'static str, d: usize) -> KRes<(EId, EId)> {
-        let w = self.whnf(cur, d)?;
+    fn opi(&mut self, cur: EId, c: &'static str, d: usize) -> KRes<(EId, EId)> {
+        let w = self.wh(cur, d)?;
         match *self.get(w) {
-            KE::Pi(ty, body) => Ok((ty, body)),
-            _ => kfail(code, "need Pi"),
+            KE::Pi(t, b) => Ok((t, b)),
+            _ => kfail(c, "need Pi"),
         }
     }
-    fn alloc_lps(&mut self, lps: &[u32]) -> KRes<Vec<LId>> {
-        lps.iter().map(|&lp| self.levels.param(lp)).collect()
+    fn alps(&mut self, lps: &[u32]) -> KRes<Vec<LId>> {
+        lps.iter().map(|&lp| self.lv.pm(lp)).collect()
     }
-    fn eval_nat_u128(&mut self, e: EId, d: usize) -> KRes<Option<u128>> {
-        let w = self.whnf(e, d + 1)?;
+    fn enat(&mut self, e: EId, d: usize) -> KRes<Option<u128>> {
+        let w = self.wh(e, d + 1)?;
         match self.get(w).clone() {
-            KE::Nat(s) => Ok(is_canon_nat(&s).then(|| s.parse::<u128>().ok()).flatten()),
-            KE::Const(n, us) if us.is_empty() && Some(n) == self.n_zero => Ok(Some(0)),
-            KE::App(f, a) if matches!(self.get(f), KE::Const(n, us) if us.is_empty() && Some(*n) == self.n_succ) => {
-                Ok(self.eval_nat_u128(a, d + 1)?.and_then(|n| n.checked_add(1)))
+            KE::Nat(s) => Ok(is_cnat(&s).then(|| s.parse::<u128>().ok()).flatten()),
+            KE::Const(n, us) if us.is_empty() && Some(n) == self.ns[1] => Ok(Some(0)),
+            KE::App(f, a) if matches!(self.get(f), KE::Const(n, us) if us.is_empty() && Some(*n) == self.ns[2]) => {
+                Ok(self.enat(a, d + 1)?.and_then(|n| n.checked_add(1)))
             }
             _ => Ok(None),
         }
     }
-    fn try_reduce_nat_op(&mut self, name: u32, args: &[EId], d: usize) -> KRes<Option<EId>> {
-        if args.len() != 2 {
+    fn rnop(&mut self, nm: u32, a: &[EId], d: usize) -> KRes<Option<EId>> {
+        if a.len() != 2 {
             return Ok(None);
         }
         let Some(oi) = NAT_OPS
             .iter()
-            .position(|&(nm, _)| self.dag.name_matches_dotted(name, nm))
+            .position(|&(x, _)| self.g.name_matches_dotted(nm, x))
         else {
             return Ok(None);
         };
-        if !self.is_pinned_nat_op(oi) {
+        if !self.pno(oi) {
             return Ok(None);
         }
-        let (Some(a), Some(b)) = (
-            self.eval_nat_u128(args[0], d + 1)?,
-            self.eval_nat_u128(args[1], d + 1)?,
-        ) else {
+        let (Some(x), Some(y)) = (self.enat(a[0], d + 1)?, self.enat(a[1], d + 1)?) else {
             return Ok(None);
         };
-        match eval_pinned_nat_builtin(NAT_OPS[oi].1, true, a, b) {
-            NatBuiltinOutcome::BoolVal(flag) => {
-                let bn = if flag { self.n_true } else { self.n_false };
-                bn.map(|n| self.cnst(n, Vec::new())).transpose()
-            }
-            NatBuiltinOutcome::NatVal(v) => Ok(Some(self.alloc(KE::Nat(v.to_string()))?)),
+        match eval_pinned_nat_builtin(NAT_OPS[oi].1, true, x, y) {
+            NatBuiltinOutcome::BoolVal(fl) => self.ns[if fl { 4 } else { 5 }]
+                .map(|n| self.cn(n, Vec::new()))
+                .transpose(),
+            NatBuiltinOutcome::NatVal(v) => Ok(Some(self.al(KE::Nat(v.to_string()))?)),
             NatBuiltinOutcome::FallbackToCic => Ok(None),
         }
     }
-    fn expand_nat_lit(&mut self, e: EId) -> KRes<Option<EId>> {
+    fn enlit(&mut self, e: EId) -> KRes<Option<EId>> {
         let KE::Nat(s) = self.get(e).clone() else {
             return Ok(None);
         };
-        let c = is_canon_nat(&s);
-        match guard_nat_lit_expand(c, c && self.is_pinned_builtin(false)) {
+        let c = is_cnat(&s);
+        match guard_nat_lit_expand(c, c && self.pbi(false)) {
             Err(_) => return kfail(E_NAT, "bad natVal"),
             Ok(false) => return Ok(None),
             Ok(true) => {}
         }
         if s == "0" {
-            return self.n_zero.map(|z| self.cnst(z, Vec::new())).transpose();
+            return self.ns[1].map(|z| self.cn(z, Vec::new())).transpose();
         }
-        let (Some(succ), Some(prev)) = (self.n_succ, dec_decimal_str(&s)) else {
+        let (Some(sc), Some(pr)) = (self.ns[2], dec_dec(&s)) else {
             return Ok(None);
         };
-        let (sc, pe) = (self.cnst(succ, Vec::new())?, self.alloc(KE::Nat(prev))?);
-        Ok(Some(self.app(sc, pe)?))
+        let (s_e, p_e) = (self.cn(sc, Vec::new())?, self.al(KE::Nat(pr))?);
+        Ok(Some(self.ap(s_e, p_e)?))
     }
-    fn expand_struct_ctor(&mut self, ind_name: u32, major: EId, d: usize) -> KRes<Option<EId>> {
-        let Some(ind) = self.get_ind_opt(ind_name) else {
+    fn esct(&mut self, inm: u32, maj: EId, d: usize) -> KRes<Option<EId>> {
+        let Some(ind) = self.indo(inm) else {
             return Ok(None);
         };
-        let is_st = ind_is_struct(&ind);
-        let Some(ctor) = is_st.then(|| self.get_ctor_opt(ind.ctors[0])).flatten() else {
+        let st = is_st(&ind);
+        let Some(c) = st.then(|| self.ctoro(ind.cs[0])).flatten() else {
             return Ok(None);
         };
-        let mty_w = self.infer_whnf(major, false, d + 1)?;
-        let (major_prop, (th, targs)) = (self.is_prop_type(mty_w, d)?, self.decomp(mty_w));
-        let KE::Const(tind, tus) = self.get(th).clone() else {
+        let mw = self.iw(maj, false, d + 1)?;
+        let (mp, (th, ta)) = (self.iprop(mw, d)?, self.dc(mw));
+        let KE::Const(ti, tus) = self.get(th).clone() else {
             return Ok(None);
         };
-        if !guard_struct_eta_expand(is_st, major_prop, tind == ind_name, targs.len(), ind.np) {
+        if !guard_struct_eta_expand(st, mp, ti == inm, ta.len(), ind.np) {
             return Ok(None);
         }
-        let mut res = self.cnst_apps(ind.ctors[0], tus, &targs)?;
-        for idx in 0..ctor.nf {
-            let p = self.proj(ind_name, idx, major)?;
-            res = self.app(res, p)?;
+        let mut r = self.cna(ind.cs[0], tus, &ta)?;
+        for i in 0..c.nf {
+            let p = self.pj(inm, i, maj)?;
+            r = self.ap(r, p)?;
         }
-        Ok(Some(res))
+        Ok(Some(r))
     }
-    fn apply_rec_rhs(
+    fn arr(
         &mut self,
         rd: &'a ExportDecl,
-        rhs_id: u64,
-        rec_us: &[LId],
-        prefix: &[EId],
-        fields: &[EId],
-        tail: &[EId],
+        rhs: u64,
+        us: &[LId],
+        p: &[EId],
+        f: &[EId],
+        t: &[EId],
         d: usize,
     ) -> KRes<EId> {
-        let rr = self.imp_e(rhs_id, d)?;
-        let rhs = self.inst_lvls(rr, &rd.level_params, rec_us, d)?;
-        let out = self.apps(rhs, prefix)?;
-        let out = self.apps(out, fields)?;
-        self.apps(out, tail)
+        let rr = self.ie(rhs, d)?;
+        let r = self.ilv(rr, &rd.level_params, us, d)?;
+        let o = self.aps(r, p)?;
+        let o = self.aps(o, f)?;
+        self.aps(o, t)
     }
-    fn try_reduce_rec(
-        &mut self,
-        rd: &'a ExportDecl,
-        rec_us: &[LId],
-        args: &[EId],
-        d: usize,
-    ) -> KRes<Option<EId>> {
+    fn rrec(&mut self, rd: &'a ExportDecl, us: &[LId], a: &[EId], d: usize) -> KRes<Option<EId>> {
         let DD::Rec {
             ref all,
             num_params: np,
@@ -1904,37 +1736,37 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             return Ok(None);
         };
         let Some(RecReductionLayout {
-            pm_end,
-            major_idx,
-            tail_start,
+            pm_end: pe,
+            major_idx: mi,
+            tail_start: ts,
         }) = compute_rec_reduction_layout(
             np,
             nm,
             nmin,
             ni,
-            args.len(),
+            a.len(),
             rd.level_params.len(),
-            rec_us.len(),
+            us.len(),
         )
-        .kmap(E_UNIV, "rec univ")?
+        .km(E_UNIV, "rec univ")?
         else {
             return Ok(None);
         };
-        let vm = check_inductive_recursor_major_bounds(np, nm, nmin, ni, args.len())
-            .kmap(E_REC, "rec major")?;
-        req_k!(vm == major_idx, E_REC, "rec major");
-        let (major_raw, nd) = (args[vm], d + 1);
+        let vm = check_inductive_recursor_major_bounds(np, nm, nmin, ni, a.len())
+            .km(E_REC, "rec major")?;
+        req_k!(vm == mi, E_REC, "rec major");
+        let (mraw, nd) = (a[vm], d + 1);
         if k && rules.len() == 1 && rules[0].nfields == 0 && all.len() == 1 {
-            let mty_w = self.infer_whnf(major_raw, false, nd)?;
-            if let KE::Const(iname, ius) = self.get(self.decomp(mty_w).0).clone() {
-                if iname == all[0]
+            let mw = self.iw(mraw, false, nd)?;
+            if let KE::Const(inm, ius) = self.get(self.dc(mw).0).clone() {
+                if inm == all[0]
                     && self
-                        .dag
+                        .g
                         .get_decl(rules[0].ctor)
                         .is_some_and(|cd| cd.level_params.len() == ius.len())
                 {
-                    let capp = self.cnst_apps(rules[0].ctor, ius, &args[..np as usize])?;
-                    let cty = self.infer(capp, false, nd)?;
+                    let ca = self.cna(rules[0].ctor, ius, &a[..np as usize])?;
+                    let ct = self.inf(ca, false, nd)?;
                     if guard_k_like_reduction(
                         k,
                         rules.len(),
@@ -1942,31 +1774,31 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                         all.len(),
                         true,
                         true,
-                        self.def_eq(cty, mty_w, nd)?,
+                        self.deq(ct, mw, nd)?,
                     ) {
-                        return Ok(Some(self.apply_rec_rhs(
+                        return Ok(Some(self.arr(
                             rd,
                             rules[0].rhs,
-                            rec_us,
-                            &args[..pm_end],
+                            us,
+                            &a[..pe],
                             &[],
-                            &args[tail_start..],
+                            &a[ts..],
                             nd,
                         )?));
                     }
                 }
             }
         }
-        let mut major = self.whnf(major_raw, nd)?;
-        if let Some(exp) = self.expand_nat_lit(major)? {
-            major = exp;
+        let mut maj = self.wh(mraw, nd)?;
+        if let Some(ex) = self.enlit(maj)? {
+            maj = ex;
         }
-        let (mut mh, mut ma) = self.decomp(major);
+        let (mut mh, mut ma) = self.dc(maj);
         if !matches!(self.get(mh), KE::Const(n, _) if rules.iter().any(|r| r.ctor == *n))
             && all.len() == 1
         {
-            if let Some(eta) = self.expand_struct_ctor(all[0], major, nd)? {
-                (mh, ma) = self.decomp(eta);
+            if let Some(et) = self.esct(all[0], maj, nd)? {
+                (mh, ma) = self.dc(et);
             }
         }
         let KE::Const(cn, _) = *self.get(mh) else {
@@ -1978,88 +1810,81 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         let Some((fs, fe)) = validate_iota_ctor_args(np, rule.nfields, ma.len()) else {
             return Ok(None);
         };
-        Ok(Some(self.apply_rec_rhs(
+        Ok(Some(self.arr(
             rd,
             rule.rhs,
-            rec_us,
-            &args[..pm_end],
+            us,
+            &a[..pe],
             &ma[fs..fe],
-            &args[tail_start..],
+            &a[ts..],
             nd,
         )?))
     }
-    fn try_reduce_quot(&mut self, qk: QuotKind, args: &[EId], d: usize) -> KRes<Option<EId>> {
+    fn rq(&mut self, qk: Qk, a: &[EId], d: usize) -> KRes<Option<EId>> {
         let cqk = match qk {
-            QuotKind::Type => CoreQuotKind::Type,
-            QuotKind::Ctor => CoreQuotKind::Ctor,
-            QuotKind::Lift => CoreQuotKind::Lift,
-            QuotKind::Ind => CoreQuotKind::Ind,
+            Qk::Type => CoreQuotKind::Type,
+            Qk::Ctor => CoreQuotKind::Ctor,
+            Qk::Lift => CoreQuotKind::Lift,
+            Qk::Ind => CoreQuotKind::Ind,
         };
         let Some(QuotReductionLayout {
             f_idx: _,
-            major_idx,
+            major_idx: mi,
             tail_start: _,
-        }) = guard_quot_reduction(cqk, args.len(), true, 3)
+        }) = guard_quot_reduction(cqk, a.len(), true, 3)
         else {
             return Ok(None);
         };
-        let (mh, ma) = self.whnf_app(args[major_idx], d + 1)?;
-        let is_qc = matches!(
+        let (mh, ma) = self.wa(a[mi], d + 1)?;
+        let iqc = matches!(
             *self.get(mh),
-            KE::Const(n, _)
-                if self.dag.get_decl(n).is_some_and(|d| {
-                    matches!(d.detail, DD::Quot { quot_kind: QuotKind::Ctor })
-                })
+            KE::Const(n, _) if self.g.get_decl(n).is_some_and(|d| matches!(d.detail, DD::Quot { quot_kind: Qk::Ctor }))
         );
         let Some(QuotReductionLayout {
-            f_idx,
+            f_idx: fi,
             major_idx: _,
-            tail_start,
-        }) = guard_quot_reduction(cqk, args.len(), is_qc, ma.len())
+            tail_start: ts,
+        }) = guard_quot_reduction(cqk, a.len(), iqc, ma.len())
         else {
             return Ok(None);
         };
-        let out = self.app(args[f_idx], ma[2])?;
-        Ok(Some(self.apps(out, &args[tail_start..])?))
+        let o = self.ap(a[fi], ma[2])?;
+        Ok(Some(self.aps(o, &a[ts..])?))
     }
-    fn whnf_app(&mut self, e: EId, d: usize) -> KRes<(EId, Vec<EId>)> {
-        let w = self.whnf(e, d)?;
-        Ok(self.decomp(w))
+    fn wa(&mut self, e: EId, d: usize) -> KRes<(EId, Vec<EId>)> {
+        let w = self.wh(e, d)?;
+        Ok(self.dc(w))
     }
-    fn infer_whnf(&mut self, e: EId, check: bool, d: usize) -> KRes<EId> {
-        let t = self.infer(e, check, d)?;
-        self.whnf(t, d)
+    fn iw(&mut self, e: EId, c: bool, d: usize) -> KRes<EId> {
+        let t = self.inf(e, c, d)?;
+        self.wh(t, d)
     }
-    fn try_reduce_proj(&mut self, tn: u32, idx: u64, se: EId, d: usize) -> KRes<Option<EId>> {
-        let (h, args) = self.whnf_app(se, d + 1)?;
+    fn rproj(&mut self, tn: u32, idx: u64, se: EId, d: usize) -> KRes<Option<EId>> {
+        let (h, a) = self.wa(se, d + 1)?;
         let KE::Const(cn, _) = *self.get(h) else {
             return Ok(None);
         };
         Ok(self
-            .get_ctor_opt(cn)
-            .and_then(|c| guard_proj_reduction(c.ind, tn, idx, c.np, c.nf, args.len()))
-            .map(|pos| args[pos]))
+            .ctoro(cn)
+            .and_then(|c| guard_proj_reduction(c.ind, tn, idx, c.np, c.nf, a.len()))
+            .map(|p| a[p]))
     }
     #[inline]
-    fn step_whnf(&mut self, d: usize, inp: WhnfStepInput) -> KRes<WhnfStepAction> {
-        let (nb, act) = whnf_driver_step(self.budget(), d, inp).map_err(|e| self.map_drv(e))?;
+    fn swh(&mut self, d: usize, inp: WhnfStepInput) -> KRes<WhnfStepAction> {
+        let (nb, act) = whnf_driver_step(self.bud(), d, inp).map_err(|e| self.mdrv(e))?;
         self.steps = nb.steps;
         Ok(act)
     }
-    fn whnf_core_app(&mut self, e: EId, d: usize) -> KRes<(EId, bool)> {
+    fn wca(&mut self, e: EId, d: usize) -> KRes<(EId, bool)> {
         use WhnfStepAction as WA;
-        let (nd, (head, args)) = (d + 1, self.decomp(e));
-        let hw = self.whnf_core(head, nd)?;
-        let (mut lc, mut lb, head_is_lam) = (0usize, hw, matches!(self.get(hw), KE::Lam(_, _)));
-        if head_is_lam {
-            let mb = if self.fast() {
-                args.len()
-            } else {
-                args.len().min(1)
-            };
+        let (nd, (hd, a)) = (d + 1, self.dc(e));
+        let hw = self.wc(hd, nd)?;
+        let (mut lc, mut lb, hl) = (0usize, hw, matches!(self.get(hw), KE::Lam(_, _)));
+        if hl {
+            let mb = if self.fast() { a.len() } else { a.len().min(1) };
             while lc < mb {
-                if let KE::Lam(_, body) = *self.get(lb) {
-                    lb = body;
+                if let KE::Lam(_, b) = *self.get(lb) {
+                    lb = b;
                     lc += 1;
                 } else {
                     break;
@@ -2070,103 +1895,93 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             KE::Const(n, us) => Some((n, us)),
             _ => None,
         };
-        let cdecl = ch.as_ref().and_then(|(n, _)| self.dag.get_decl(*n));
-        let (hr, hq, hd) = match (cdecl, ch.as_ref().is_some_and(|(_, u)| u.is_empty())) {
+        let cd = ch.as_ref().and_then(|(n, _)| self.g.get_decl(*n));
+        let (hr, hq, hd_) = match (cd, ch.as_ref().is_some_and(|(_, u)| u.is_empty())) {
             (Some(d), _) if d.detail.as_rec().is_some() => (true, false, false),
             (Some(d), _) if matches!(d.detail, DD::Quot { quot_kind: _ }) => (false, true, false),
             (Some(d), true) if matches!(d.detail, DD::Def { hints: _ }) => (false, false, true),
             _ => (false, false, false),
         };
-        let act = self.step_whnf(
+        let act = self.swh(
             d,
             WhnfStepInput::App {
-                head_is_lam,
+                head_is_lam: hl,
                 lam_chain_len: lc,
-                args_len: args.len(),
+                args_len: a.len(),
                 head_is_rec: hr,
                 head_is_quot: hq,
-                head_is_def_no_us: hd,
-                head_changed: hw != head,
+                head_is_def_no_us: hd_,
+                head_changed: hw != hd,
             },
         )?;
-        let red = match (act, ch, cdecl) {
+        let red = match (act, ch, cd) {
             (WA::ReduceBetaBatch { applied }, _, _) => {
-                let inst = self.rewrite_offset(
-                    lb,
-                    OffsetRewrite::Inst(&args[..applied]),
-                    0,
-                    nd,
-                    &mut Map::new(),
-                )?;
-                return Ok((self.apps(inst, &args[applied..])?, true));
+                let i = self.rwo(lb, Or::I(&a[..applied]), 0, nd, &mut Map::new())?;
+                return Ok((self.aps(i, &a[applied..])?, true));
             }
-            (WA::TryReduceRec, Some((_, us)), Some(decl)) => {
-                self.try_reduce_rec(decl, &us, &args, nd)?
-            }
+            (WA::TryReduceRec, Some((_, us)), Some(decl)) => self.rrec(decl, &us, &a, nd)?,
             (WA::TryReduceQuot, _, Some(decl)) => match decl.detail {
-                DD::Quot { quot_kind } => self.try_reduce_quot(quot_kind, &args, nd)?,
+                DD::Quot { quot_kind } => self.rq(quot_kind, &a, nd)?,
                 _ => None,
             },
-            (WA::TryReduceNatBuiltin, Some((n, _)), _) if self.fast() => {
-                self.try_reduce_nat_op(n, &args, nd)?
-            }
-            (WA::RebuildAppWithNewHead, _, _) => return Ok((self.apps(hw, &args)?, false)),
+            (WA::TryReduceNatBuiltin, Some((n, _)), _) if self.fast() => self.rnop(n, &a, nd)?,
+            (WA::RebuildAppWithNewHead, _, _) => return Ok((self.aps(hw, &a)?, false)),
             (WA::TryReduceRec | WA::TryReduceQuot | WA::TryReduceNatBuiltin, _, _) => None,
             _ => return Ok((e, false)),
         };
         Ok(match red {
             Some(r) => (r, true),
-            None => (if hw != head { self.apps(hw, &args)? } else { e }, false),
+            None => (if hw != hd { self.aps(hw, &a)? } else { e }, false),
         })
     }
-    fn whnf_core(&mut self, mut e: EId, d: usize) -> KRes<EId> {
+    fn wc(&mut self, mut e: EId, d: usize) -> KRes<EId> {
         use WhnfStepAction as WA;
         use WhnfStepInput as WI;
-        self.check_depth(d)?;
+        self.chkd(d)?;
         loop {
-            let (next, cont) = match self.get(e).clone() {
+            let (nx, ct) = match self.get(e).clone() {
                 KE::FVar(id) => {
-                    let lv = self.lookup_local(id).and_then(|ld| ld.val);
-                    let act = self.step_whnf(
+                    let lv = self.loc(id).and_then(|x| x.val);
+                    let a = self.swh(
                         d,
                         WI::FVar {
                             has_local_val: lv.is_some(),
                         },
                     )?;
-                    opt_step(e, matches!(act, WA::ReduceZetaFVar), lv)
+                    ostep(e, matches!(a, WA::ReduceZetaFVar), lv)
                 }
-                KE::Let(_, val, body) => {
-                    self.step_whnf(d, WI::LetE)?;
-                    (self.inst1(body, val)?, true)
+                KE::Let(_, v, b) => {
+                    self.swh(d, WI::LetE)?;
+                    (self.i1(b, v)?, true)
                 }
-                KE::Proj(tn, idx, se) => {
-                    let r = self.try_reduce_proj(tn, idx, se, d + 1)?;
-                    let act = self.step_whnf(
+                KE::Proj(tn, i, se) => {
+                    let r = self.rproj(tn, i, se, d + 1)?;
+                    let a = self.swh(
                         d,
                         WI::Proj {
                             reduced: r.is_some(),
                         },
                     )?;
-                    opt_step(e, matches!(act, WA::ReduceProj), r)
+                    ostep(e, matches!(a, WA::ReduceProj), r)
                 }
-                KE::App(_, _) => self.whnf_core_app(e, d)?,
+                KE::App(_, _) => self.wca(e, d)?,
                 _ => {
-                    self.step_whnf(d, WI::WeakHeadValue)?;
+                    self.swh(d, WI::WeakHeadValue)?;
                     (e, false)
                 }
             };
-            if !cont {
-                return Ok(next);
+            if !ct {
+                return Ok(nx);
             }
-            e = next;
+            e = nx;
         }
     }
-    fn try_unfold_def(&mut self, e: EId, ctx: DeltaUnfoldContext, d: usize) -> KRes<Option<EId>> {
-        let (h, args) = self.decomp(e);
-        let KE::Const(name, us) = self.get(h).clone() else {
+    fn udef(&mut self, e: EId, ctx: Uc, d: usize) -> KRes<Option<EId>> {
+        let (h, a) = self.dc(e);
+        let KE::Const(nm, us) = self.get(h).clone() else {
             return Ok(None);
         };
-        let Some(decl) = self.dag.get_decl(name) else {
+        let Some(decl) = self.g.get_decl(nm) else {
             return Ok(None);
         };
         let (id, hv, el, au) = (
@@ -2178,157 +1993,148 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         let ok = if O::IS_NOOP {
             guard_delta_unfold(id, hv, el, au)
         } else {
-            let dn = self.disp(name);
-            guard_delta_unfold_observed(&mut self.observer, &dn, ctx, id, hv, el, au)
+            let dn = self.dp(nm);
+            guard_delta_unfold_observed(&mut self.obs, &dn, ctx, id, hv, el, au)
         }
-        .kmap(E_UNIV, "def univ")?;
+        .km(E_UNIV, "def univ")?;
         let Some(vid) = ok.then_some(decl.value_expr).flatten() else {
             return Ok(None);
         };
         let nd = d + 1;
-        let vk = self.imp_e(vid, nd)?;
-        let vi = self.inst_lvls(vk, &decl.level_params, &us, nd)?;
-        Ok(Some(self.apps(vi, &args)?))
+        let vk = self.ie(vid, nd)?;
+        let vi = self.ilv(vk, &decl.level_params, &us, nd)?;
+        Ok(Some(self.aps(vi, &a)?))
     }
-    fn record_memo(&mut self, key: EId, meta: ExprMeta, val: EId, kind: MemoCacheKind) {
+    fn rmem(&mut self, k: EId, m: ExprMeta, v: EId, kind: Mk) {
         if !self.fast() {
             return;
         }
-        let (ix, is_chk) = (memo_idx(kind), matches!(kind, MemoCacheKind::CheckedType));
+        let (ix, ic) = (memo_idx(kind), matches!(kind, Mk::CheckedType));
         if let DriverMemoInsertDecision::CacheExpr(id) = decide_memo_insert(
-            meta.loose_bvar_range,
-            meta.has_fvar,
-            DriverMemoVerdict::VerifiedExpr(val.0),
+            m.loose_bvar_range,
+            m.has_fvar,
+            DriverMemoVerdict::VerifiedExpr(v.0),
         ) {
             let cid = EId(id);
-            self.closed_caches[ix].insert(key, cid);
-            if is_chk {
-                self.closed_caches[2].insert(key, cid);
+            self.cc[ix].insert(k, cid);
+            if ic {
+                self.cc[2].insert(k, cid);
             }
             return;
         }
-        if meta.loose_bvar_range == 0 {
-            if self.decl_caches[ix].len() < 65_536 {
-                self.decl_caches[ix].insert(key, val);
+        if m.loose_bvar_range == 0 {
+            if self.dc[ix].len() < 65_536 {
+                self.dc[ix].insert(k, v);
             }
-            if is_chk && self.decl_caches[2].len() < 65_536 {
-                self.decl_caches[2].insert(key, val);
+            if ic && self.dc[2].len() < 65_536 {
+                self.dc[2].insert(k, v);
             }
         }
     }
-    fn whnf(&mut self, orig: EId, d: usize) -> KRes<EId> {
-        let (ns, nd) = check_whnf_step_budget_and_depth(
-            self.steps,
-            self.limits.max_steps,
-            d,
-            self.limits.max_depth,
-        )
-        .map_err(|e| match e {
-            WhnfCoreError::DepthExceeded => kerr(E_DEPTH, "depth"),
-            _ => kerr(E_FUEL, "fuel"),
-        })?;
+    fn wh(&mut self, orig: EId, d: usize) -> KRes<EId> {
+        let (ns, nd) =
+            check_whnf_step_budget_and_depth(self.steps, self.lim.max_steps, d, self.lim.max_depth)
+                .map_err(|e| match e {
+                    WhnfCoreError::DepthExceeded => kerr(E_DEPTH, "depth"),
+                    _ => kerr(E_FUEL, "fuel"),
+                })?;
         self.steps = ns;
-        if let Some(c) = self.lookup_closed_memo(orig, MemoCacheKind::ClosedWhnf) {
+        if let Some(c) = self.lcm(orig, Mk::ClosedWhnf) {
             return Ok(c);
         }
-        let meta = self.exprs.meta(orig);
-        if self.fast() && meta.loose_bvar_range == 0 {
-            if let Some(&c) = self.decl_caches[0].get(&orig) {
+        let m = self.exprs.meta(orig);
+        if self.fast() && m.loose_bvar_range == 0 {
+            if let Some(&c) = self.dc[0].get(&orig) {
                 return Ok(c);
             }
         }
-        let mut e = self.whnf_core(orig, nd)?;
-        while let Some(u) = self.try_unfold_def(e, DeltaUnfoldContext::Whnf, nd)? {
-            e = self.whnf_core(u, nd)?;
+        let mut e = self.wc(orig, nd)?;
+        while let Some(u) = self.udef(e, Uc::Whnf, nd)? {
+            e = self.wc(u, nd)?;
         }
-        self.record_memo(orig, meta, e, MemoCacheKind::ClosedWhnf);
+        self.rmem(orig, m, e, Mk::ClosedWhnf);
         Ok(e)
     }
-    fn infer_whnf_sort(&mut self, ty: EId, check: bool, d: usize) -> KRes<Option<LId>> {
-        let sw = self.infer_whnf(ty, check, d + 1)?;
+    fn iws(&mut self, ty: EId, c: bool, d: usize) -> KRes<Option<LId>> {
+        let sw = self.iw(ty, c, d + 1)?;
         Ok(match *self.get(sw) {
             KE::Sort(u) => Some(u),
             _ => None,
         })
     }
-    fn ensure_sort(&mut self, ty: EId, d: usize) -> KRes<LId> {
-        self.infer_whnf_sort(ty, true, d)?.kmap(E_NTY, "need Sort")
+    fn esort(&mut self, ty: EId, d: usize) -> KRes<LId> {
+        self.iws(ty, true, d)?.km(E_NTY, "need Sort")
     }
-    fn is_prop_type(&mut self, ty: EId, d: usize) -> KRes<bool> {
-        match self.infer_whnf_sort(ty, false, d)? {
-            Some(u) => self.levels.is_zero(u),
+    fn iprop(&mut self, ty: EId, d: usize) -> KRes<bool> {
+        match self.iws(ty, false, d)? {
+            Some(u) => self.lv.z(u),
             None => Ok(false),
         }
     }
-    fn check_prop_proj_field(&mut self, s_prop: bool, fty: EId, d: usize) -> KRes<()> {
-        let is_p = !s_prop || self.is_prop_type(fty, d)?;
-        check_proj_prop_field_guard(s_prop, is_p).kmap(E_PELIM, "Prop proj")
+    fn cppf(&mut self, sp: bool, fty: EId, d: usize) -> KRes<()> {
+        let ip = !sp || self.iprop(fty, d)?;
+        check_proj_prop_field_guard(sp, ip).km(E_PELIM, "Prop proj")
     }
-    fn infer_binder_abs(
-        &mut self,
-        ty: EId,
-        val: Option<EId>,
-        body: EId,
-        check: bool,
-        nd: usize,
-    ) -> KRes<EId> {
-        self.with_local(ty, val, |c, fid, fv| {
-            let op = c.inst1(body, fv)?;
-            let bt = c.infer(op, check, nd)?;
-            c.abs1(bt, fid, nd)
+    fn iba(&mut self, ty: EId, val: Option<EId>, body: EId, ch: bool, nd: usize) -> KRes<EId> {
+        self.wloc(ty, val, |c, fid, fv| {
+            let op = c.i1(body, fv)?;
+            let bt = c.inf(op, ch, nd)?;
+            c.a1(bt, fid, nd)
         })
     }
-    fn infer_lit(&mut self, is_str: bool, nat_s: Option<&str>) -> KRes<EId> {
-        let nm = if is_str { self.n_str } else { self.n_nat };
-        let pres = nm.is_some_and(|n| self.dag.get_decl(n).is_some());
-        let pin = pres && self.is_pinned_builtin(is_str);
-        let chk = match nat_s {
-            Some(s) => check_nat_literal_typing(s.as_bytes(), pres, pin),
-            None => check_string_literal_typing(pres, pin),
+    fn ilit(&mut self, s: bool, ns: Option<&str>) -> KRes<EId> {
+        let nm = self.ns[if s { 3 } else { 0 }];
+        let pr = nm.is_some_and(|n| self.g.get_decl(n).is_some());
+        let pin = pr && self.pbi(s);
+        let chk = match ns {
+            Some(x) => check_nat_literal_typing(x.as_bytes(), pr, pin),
+            None => check_string_literal_typing(pr, pin),
         };
         if let Err(err) = chk {
-            let code = match err {
-                IndCoreError::InvalidNatLit => E_NAT,
-                _ if !pres => E_UNK,
-                _ => E_IND,
-            };
-            return kfail(code, "bad lit");
+            return kfail(
+                match err {
+                    IndCoreError::InvalidNatLit => E_NAT,
+                    _ if !pr => E_UNK,
+                    _ => E_IND,
+                },
+                "bad lit",
+            );
         }
-        self.cnst(nm.kmap(E_UNK, "no lit ty")?, Vec::new())
+        self.cn(nm.km(E_UNK, "no lit ty")?, Vec::new())
     }
-    fn infer_let(&mut self, ty: EId, val: EId, body: EId, check: bool, nd: usize) -> KRes<EId> {
-        if check {
-            self.ensure_sort(ty, nd)?;
-            let vt = self.infer(val, true, nd)?;
-            let eq = self.def_eq(vt, ty, nd)?;
-            check_let_typing(true, true, eq).kmap(E_TY, "LetE")?;
+    fn ilet(&mut self, ty: EId, val: EId, body: EId, ch: bool, nd: usize) -> KRes<EId> {
+        if ch {
+            self.esort(ty, nd)?;
+            let vt = self.inf(val, true, nd)?;
+            let eq = self.deq(vt, ty, nd)?;
+            check_let_typing(true, true, eq).km(E_TY, "LetE")?;
         }
-        let abs = self.infer_binder_abs(ty, Some(val), body, check, nd)?;
-        self.inst1(abs, val)
+        let abs = self.iba(ty, Some(val), body, ch, nd)?;
+        self.i1(abs, val)
     }
-    fn infer_proj(&mut self, tn: u32, idx: u64, se: EId, check: bool, d: usize) -> KRes<EId> {
+    fn iproj(&mut self, tn: u32, idx: u64, se: EId, ch: bool, d: usize) -> KRes<EId> {
         let (e, nd) = (E_PROJ, d + 1);
-        let stw = self.infer_whnf(se, check, nd)?;
-        let (head, targs) = self.decomp(stw);
-        let KE::Const(iname, ius) = self.get(head).clone() else {
+        let stw = self.iw(se, ch, nd)?;
+        let (hd, ta) = self.dc(stw);
+        let KE::Const(inm, ius) = self.get(hd).clone() else {
             return kfail(e, "Proj");
         };
-        let ind = self.get_ind(iname, e)?;
-        req_k!(!ind.ctors.is_empty(), e, "Proj ctor");
-        let ctor = self.get_ctor_opt(ind.ctors[0]).kmap(e, "Proj ctor")?;
+        let ind = self.ind(inm, e)?;
+        req_k!(!ind.cs.is_empty(), e, "Proj ctor");
+        let ct = self.ctoro(ind.cs[0]).km(e, "Proj ctor")?;
         check_proj_header_typing(ProjTypingInput {
-            ind_matches_type_name: iname == tn,
+            ind_matches_type_name: inm == tn,
             is_rec: ind.rec,
             num_indices: ind.ni,
-            ctors_len: ind.ctors.len(),
+            ctors_len: ind.cs.len(),
             all_len: ind.all.len(),
             num_nested: ind.nn,
-            ty_args_len: targs.len(),
+            ty_args_len: ta.len(),
             num_params: ind.np,
             proj_idx: idx,
-            num_fields: ctor.nf,
+            num_fields: ct.nf,
             ind_us_len: ius.len(),
-            ctor_lps_len: ctor.decl.level_params.len(),
+            ctor_lps_len: ct.d.level_params.len(),
         })
         .map_err(|err| {
             kerr(
@@ -2340,57 +2146,52 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 "Proj",
             )
         })?;
-        let raw = self.imp_e(ctor.decl.type_expr, nd)?;
-        let cur = self.inst_lvls(raw, &ctor.decl.level_params, &ius, nd)?;
-        let (mut cur, s_prop) = (
-            self.peel_pis(cur, &targs, e, nd)?,
-            self.is_prop_type(stw, nd)?,
-        );
+        let raw = self.ie(ct.d.type_expr, nd)?;
+        let cur = self.ilv(raw, &ct.d.level_params, &ius, nd)?;
+        let (mut cur, sp) = (self.ppis(cur, &ta, e, nd)?, self.iprop(stw, nd)?);
         for pi in 0..idx {
-            let (pt, body) = self.open_pi(cur, e, nd)?;
-            self.check_prop_proj_field(s_prop, pt, nd)?;
-            let pp = self.proj(tn, pi, se)?;
-            cur = self.inst1(body, pp)?;
+            let (pt, body) = self.opi(cur, e, nd)?;
+            self.cppf(sp, pt, nd)?;
+            let pp = self.pj(tn, pi, se)?;
+            cur = self.i1(body, pp)?;
         }
-        let (ft, _) = self.open_pi(cur, e, nd)?;
-        self.check_prop_proj_field(s_prop, ft, nd)?;
+        let (ft, _) = self.opi(cur, e, nd)?;
+        self.cppf(sp, ft, nd)?;
         Ok(ft)
     }
-    fn infer(&mut self, e: EId, check: bool, d: usize) -> KRes<EId> {
-        let mk = if check {
-            MemoCacheKind::CheckedType
+    fn inf(&mut self, e: EId, ch: bool, d: usize) -> KRes<EId> {
+        let mk = if ch {
+            Mk::CheckedType
         } else {
-            MemoCacheKind::InferredType
+            Mk::InferredType
         };
-        let meta = self.exprs.meta(e);
-        let co = self.lookup_closed_memo(e, mk);
-        let ck = self.cache_key(e, mk, self.env_epoch);
+        let m = self.exprs.meta(e);
+        let co = self.lcm(e, mk);
+        let ck = self.ck(e, mk, self.ep);
         let (nb, act) = infer_type_driver_step(
-            self.budget(),
+            self.bud(),
             d,
             InferStepInput::Enter {
                 has_cached_hit: co.is_some(),
                 cached_expr_id: co.map_or(0, |c| c.0),
                 entry_key: ck,
                 query_key: ck,
-                query_loose_bvar_range: meta.loose_bvar_range,
-                query_has_fvar: meta.has_fvar,
+                query_loose_bvar_range: m.loose_bvar_range,
+                query_has_fvar: m.has_fvar,
                 allow_base_overlay: true,
-                base_env_epoch: self.base_env_epoch,
+                base_env_epoch: self.bep,
             },
         )
-        .map_err(|err| self.map_drv(err))?;
+        .map_err(|err| self.mdrv(err))?;
         self.steps = nb.steps;
         if let InferStepAction::ReturnCached(id) = act {
             return Ok(EId(id));
         }
-        if self.fast() && meta.loose_bvar_range == 0 {
-            let hit = if check {
-                self.decl_caches[1].get(&e)
+        if self.fast() && m.loose_bvar_range == 0 {
+            let hit = if ch {
+                self.dc[1].get(&e)
             } else {
-                self.decl_caches[2]
-                    .get(&e)
-                    .or_else(|| self.decl_caches[1].get(&e))
+                self.dc[2].get(&e).or_else(|| self.dc[1].get(&e))
             };
             if let Some(&c) = hit {
                 return Ok(c);
@@ -2399,99 +2200,87 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         let nd = d + 1;
         let res = match self.get(e).clone() {
             KE::BVar(_) => return kfail(E_BVAR, "BVar"),
-            KE::FVar(id) => self.lookup_local(id).kmap(E_BVAR, "FVar")?.ty,
+            KE::FVar(id) => self.loc(id).km(E_BVAR, "FVar")?.ty,
             KE::Sort(u) => {
-                let next_d = check_sort_typing_level_bound(
+                let nx = check_sort_typing_level_bound(
                     u.0,
-                    self.levels.base_slice().len(),
-                    self.levels.nodes.len(),
-                    self.levels.max_nodes,
+                    self.lv.bs().len(),
+                    self.lv.n.len(),
+                    self.lv.m,
                 )
-                .map_err(map_level_err)?;
-                let su = self.levels.succ(u)?;
-                req_k!(self.levels.nodes.len() <= next_d, E_ALLOC, "Sort");
-                self.sort(
-                    VerifiedSortTyping::verify(u, su)
-                        .map_err(map_level_err)?
-                        .type_level(),
-                )?
+                .map_err(mle)?;
+                let su = self.lv.sc(u)?;
+                req_k!(self.lv.n.len() <= nx, E_ALLOC, "Sort");
+                self.sr(VSt::ver(u, su).map_err(mle)?.v())?
             }
-            KE::Nat(ref s) => self.infer_lit(false, Some(s))?,
-            KE::Str(_) => self.infer_lit(true, None)?,
-            KE::Const(name, us) => {
-                let decl = self.dag.get_decl(name).kmap(E_UNK, "undecl")?;
-                check_const_universe_arity(decl.level_params.len(), us.len())
-                    .kmap(E_LAR, "univ arity")?;
-                let tk = self.imp_e(decl.type_expr, nd)?;
-                self.inst_lvls(tk, &decl.level_params, &us, nd)?
+            KE::Nat(ref s) => self.ilit(false, Some(s))?,
+            KE::Str(_) => self.ilit(true, None)?,
+            KE::Const(nm, us) => {
+                let dcl = self.g.get_decl(nm).km(E_UNK, "undecl")?;
+                check_const_universe_arity(dcl.level_params.len(), us.len())
+                    .km(E_LAR, "univ arity")?;
+                let tk = self.ie(dcl.type_expr, nd)?;
+                self.ilv(tk, &dcl.level_params, &us, nd)?
             }
             KE::App(f, a) => {
-                let ftw = self.infer_whnf(f, check, nd)?;
+                let ftw = self.iw(f, ch, nd)?;
                 let KE::Pi(dom, cod) = *self.get(ftw) else {
                     return kfail(E_NFN, "not Pi");
                 };
-                let aok = !check || {
-                    let at = self.infer(a, true, nd)?;
-                    self.def_eq(at, dom, nd)?
+                let aok = !ch || {
+                    let at = self.inf(a, true, nd)?;
+                    self.deq(at, dom, nd)?
                 };
-                check_app_typing(true, check, aok).kmap(E_TY, "app arg")?;
-                self.inst1(cod, a)?
+                check_app_typing(true, ch, aok).km(E_TY, "app arg")?;
+                self.i1(cod, a)?
             }
             KE::Lam(ty, body) => {
-                if check {
-                    self.ensure_sort(ty, nd)?;
+                if ch {
+                    self.esort(ty, nd)?;
                 }
-                let abs = self.infer_binder_abs(ty, None, body, check, nd)?;
-                self.alloc(KE::Pi(ty, abs))?
+                let abs = self.iba(ty, None, body, ch, nd)?;
+                self.al(KE::Pi(ty, abs))?
             }
             KE::Pi(ty, body) => {
-                let u = self.infer_whnf_sort(ty, check, d)?;
+                let u = self.iws(ty, ch, d)?;
                 let v = if u.is_some() {
-                    self.with_local(ty, None, |c, _, fv| {
-                        let op = c.inst1(body, fv)?;
-                        c.infer_whnf_sort(op, check, d)
+                    self.wloc(ty, None, |c, _, fv| {
+                        let op = c.i1(body, fv)?;
+                        c.iws(op, ch, d)
                     })?
                 } else {
                     None
                 };
-                check_pi_typing(u.is_some(), v.is_some()).kmap(E_NTY, "Pi Sort")?;
-                let (u, v) = u.zip(v).kmap(E_NTY, "Pi Sort")?;
-                let im = self.levels.mk_imax(u, v)?;
-                let (dp, cp, rp) = (
-                    self.levels.is_zero(u)?,
-                    self.levels.is_zero(v)?,
-                    self.levels.is_zero(im)?,
-                );
-                let rm = self.levels.is_leq(v, im, 0, 0)?
-                    && (!self.levels.is_nz(v, 0) || self.levels.is_leq(u, im, 0, 0)?);
-                self.sort(
-                    VerifiedPiSortTyping::verify(dp, cp, rp, rm, im)
-                        .map_err(map_level_err)?
-                        .sort_level(),
-                )?
+                check_pi_typing(u.is_some(), v.is_some()).km(E_NTY, "Pi Sort")?;
+                let (u, v) = u.zip(v).km(E_NTY, "Pi Sort")?;
+                let im = self.lv.imax(u, v)?;
+                let (dp, cp, rp) = (self.lv.z(u)?, self.lv.z(v)?, self.lv.z(im)?);
+                let rm =
+                    self.lv.leq(v, im, 0, 0)? && (!self.lv.nz(v, 0) || self.lv.leq(u, im, 0, 0)?);
+                self.sr(VPs::ver(dp, cp, rp, rm, im).map_err(mle)?.v())?
             }
-            KE::Let(ty, val, body) => self.infer_let(ty, val, body, check, nd)?,
-            KE::Proj(tn, idx, se) => self.infer_proj(tn, idx, se, check, d)?,
+            KE::Let(ty, val, body) => self.ilet(ty, val, body, ch, nd)?,
+            KE::Proj(tn, idx, se) => self.iproj(tn, idx, se, ch, d)?,
         };
-        self.record_memo(e, meta, res, mk);
+        self.rmem(e, m, res, mk);
         Ok(res)
     }
-    fn level_list_eq(&mut self, a: &[LId], b: &[LId]) -> KRes<bool> {
+    fn lleq(&mut self, a: &[LId], b: &[LId]) -> KRes<bool> {
         if a.len() != b.len() {
             return Ok(false);
         }
         for (&x, &y) in a.iter().zip(b) {
-            if !self.levels.is_eq(x, y)? {
+            if !self.lv.eq(x, y)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
-    fn def_unfold_hint(&self, e: EId) -> Option<CoreReducibilityHint> {
-        let KE::Const(name, _) = *self.get(self.decomp(e).0) else {
+    fn uhint(&self, e: EId) -> Option<CoreReducibilityHint> {
+        let KE::Const(nm, _) = *self.get(self.dc(e).0) else {
             return None;
         };
-        match self.dag.get_decl(name)?.detail {
+        match self.g.get_decl(nm)?.detail {
             DD::Def {
                 hints: ReducibilityHint::Abbrev,
             } => Some(CoreReducibilityHint::Abbrev),
@@ -2504,39 +2293,27 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             _ => None,
         }
     }
-    fn args_def_eq(&mut self, a: &[EId], b: &[EId], d: usize) -> KRes<bool> {
+    fn adeq(&mut self, a: &[EId], b: &[EId], d: usize) -> KRes<bool> {
         if a.len() != b.len() {
             return Ok(false);
         }
         for (&x, &y) in a.iter().zip(b) {
-            if !self.def_eq(x, y, d)? {
+            if !self.deq(x, y, d)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
     #[inline]
-    fn step_def_eq(&mut self, d: usize, inp: DefEqStepInput) -> KRes<DefEqStepAction> {
-        let (nb, act) = is_def_eq_driver_step(
-            self.budget(),
-            d,
-            self.levels.base_slice(),
-            &self.levels.nodes,
-            inp,
-        )
-        .map_err(|e| self.map_drv(e))?;
+    fn sdeq(&mut self, d: usize, inp: DefEqStepInput) -> KRes<DefEqStepAction> {
+        let (nb, act) = is_def_eq_driver_step(self.bud(), d, self.lv.bs(), &self.lv.n, inp)
+            .map_err(|e| self.mdrv(e))?;
         self.steps = nb.steps;
         Ok(act)
     }
     #[inline]
-    fn fast_def_eq(
-        &mut self,
-        d: usize,
-        t: EId,
-        s: EId,
-        sort: Option<LId>,
-    ) -> KRes<DefEqStepAction> {
-        self.step_def_eq(
+    fn fdeq(&mut self, d: usize, t: EId, s: EId, sort: Option<LId>) -> KRes<DefEqStepAction> {
+        self.sdeq(
             d,
             DefEqStepInput::FastCheck {
                 lhs_id: t.0,
@@ -2550,109 +2327,104 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         )
     }
     #[inline]
-    fn check_def_eq_fuel(&mut self, t: EId, s: EId, ta: usize, sa: usize, heq: bool) -> KRes<bool> {
+    fn dfuel(&mut self, t: EId, s: EId, ta: usize, sa: usize, heq: bool) -> KRes<bool> {
         let (ns, m) = check_def_eq_fuel_and_structural_match(
             self.steps,
-            self.limits.max_steps,
+            self.lim.max_steps,
             t.0,
             s.0,
             ta,
             sa,
             heq,
         )
-        .kmap(E_FUEL, "fuel")?;
+        .km(E_FUEL, "fuel")?;
         self.steps = ns;
         Ok(m)
     }
-    fn try_proof_irrel(&mut self, t: EId, s: EId, d: usize) -> KRes<Option<bool>> {
-        let is_sp = |e: &KE| matches!(e, KE::Sort(_) | KE::Pi(_, _));
-        if is_sp(self.get(t)) || is_sp(self.get(s)) {
+    fn pirr(&mut self, t: EId, s: EId, d: usize) -> KRes<Option<bool>> {
+        let sp = |e: &KE| matches!(e, KE::Sort(_) | KE::Pi(_, _));
+        if sp(self.get(t)) || sp(self.get(s)) {
             return Ok(None);
         }
-        let (nd, tty) = (d + 1, self.infer(t, false, d + 1)?);
-        let Some(u) = self.infer_whnf_sort(tty, false, d)? else {
+        let (nd, tt) = (d + 1, self.inf(t, false, d + 1)?);
+        let Some(u) = self.iws(tt, false, d)? else {
             return Ok(None);
         };
-        match self.fast_def_eq(d, t, s, Some(u))? {
+        match self.fdeq(d, t, s, Some(u))? {
             DefEqStepAction::ReturnBool(b) => Ok(Some(b)),
             DefEqStepAction::ApplyProofIrrelCheckTypes => {
-                let sty = self.infer(s, false, nd)?;
-                Ok(Some(self.def_eq(tty, sty, nd)?))
+                let st = self.inf(s, false, nd)?;
+                Ok(Some(self.deq(tt, st, nd)?))
             }
             _ => Ok(None),
         }
     }
-    fn try_eta_struct(&mut self, cs: EId, os: EId, d: usize) -> KRes<bool> {
-        let (h, args) = self.decomp(cs);
+    fn etas(&mut self, cs: EId, os: EId, d: usize) -> KRes<bool> {
+        let (h, a) = self.dc(cs);
         let KE::Const(cn, _) = *self.get(h) else {
             return Ok(false);
         };
         let Some((c, ind)) = self
-            .get_ctor_opt(cn)
-            .and_then(|c| self.get_ind_opt(c.ind).map(|i| (c, i)))
+            .ctoro(cn)
+            .and_then(|c| self.indo(c.ind).map(|i| (c, i)))
         else {
             return Ok(false);
         };
-        let is_st = ind_is_struct(&ind);
-        if guard_struct_eta_def_eq(is_st, args.len(), c.np, c.nf, true).is_none() {
+        let st = is_st(&ind);
+        if guard_struct_eta_def_eq(st, a.len(), c.np, c.nf, true).is_none() {
             return Ok(false);
         }
         let nd = d + 1;
-        let (t1, t2) = (self.infer(cs, false, nd)?, self.infer(os, false, nd)?);
-        let Some(ps) =
-            guard_struct_eta_def_eq(is_st, args.len(), c.np, c.nf, self.def_eq(t1, t2, nd)?)
+        let (t1, t2) = (self.inf(cs, false, nd)?, self.inf(os, false, nd)?);
+        let Some(ps) = guard_struct_eta_def_eq(st, a.len(), c.np, c.nf, self.deq(t1, t2, nd)?)
         else {
             return Ok(false);
         };
         for i in 0..c.nf {
-            let p = self.proj(c.ind, i, os)?;
-            if !self.def_eq(args[ps + i as usize], p, nd)? {
+            let p = self.pj(c.ind, i, os)?;
+            if !self.deq(a[ps + i as usize], p, nd)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
-    fn def_eq(&mut self, t_in: EId, s_in: EId, d: usize) -> KRes<bool> {
-        let pair = if t_in <= s_in {
-            (t_in, s_in)
-        } else {
-            (s_in, t_in)
-        };
-        if self.fast() && self.deq_cache.contains(&pair) {
+    fn deq(&mut self, t: EId, s: EId, d: usize) -> KRes<bool> {
+        let p = if t <= s { (t, s) } else { (s, t) };
+        if self.fast() && self.dq.contains(&p) {
             return Ok(true);
         }
-        let eq = self.def_eq_uncached(t_in, s_in, d)?;
+        let eq = self.dequ(t, s, d)?;
         if eq
             && self.fast()
-            && self.deq_cache.len() < 65_536
-            && self.exprs.meta(t_in).loose_bvar_range == 0
-            && self.exprs.meta(s_in).loose_bvar_range == 0
+            && self.dq.len() < 65_536
+            && self.exprs.meta(t).loose_bvar_range == 0
+            && self.exprs.meta(s).loose_bvar_range == 0
         {
-            self.deq_cache.insert(pair);
+            self.dq.insert(p);
         }
         Ok(eq)
     }
-    fn def_eq_uncached(&mut self, t_in: EId, s_in: EId, d: usize) -> KRes<bool> {
+    fn dequ(&mut self, ti: EId, si: EId, d: usize) -> KRes<bool> {
         use DefEqStepAction as DA;
         use DefEqStepInput as DI;
         let nd = d + 1;
-        if let DA::ReturnBool(b) = self.fast_def_eq(d, t_in, s_in, None)? {
+        if let DA::ReturnBool(b) = self.fdeq(d, ti, si, None)? {
             return Ok(b);
         }
-        let (mut t, mut s, mut red) = (t_in, s_in, false);
+        let (mut t, mut s, mut red) = (ti, si, false);
         loop {
-            if red && self.check_def_eq_fuel(t, s, 0, 0, false)? {
+            if red && self.dfuel(t, s, 0, 0, false)? {
                 return Ok(true);
             }
-            if let Some(ir) = self.try_proof_irrel(t, s, nd)? {
+            if let Some(ir) = self.pirr(t, s, nd)? {
                 return Ok(ir);
             }
             if !red {
-                (t, s, red) = (self.whnf_core(t, nd)?, self.whnf_core(s, nd)?, true);
+                (t, s, red) = (self.wc(t, nd)?, self.wc(s, nd)?, true);
                 continue;
             }
             match (self.get(t).clone(), self.get(s).clone()) {
-                (KE::Sort(u1), KE::Sort(u2)) => return self.levels.is_eq(u1, u2),
+                (KE::Sort(u1), KE::Sort(u2)) => return self.lv.eq(u1, u2),
                 (KE::Nat(a), KE::Nat(b)) | (KE::Str(a), KE::Str(b)) => return Ok(a == b),
                 (KE::Nat(_), KE::Str(_)) | (KE::Str(_), KE::Nat(_)) => return Ok(false),
                 (KE::Nat(_), _) | (_, KE::Nat(_)) => {
@@ -2661,41 +2433,41 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                     } else {
                         &mut s
                     };
-                    if let Some(exp) = self.expand_nat_lit(*dst)? {
-                        *dst = exp;
+                    if let Some(ex) = self.enlit(*dst)? {
+                        *dst = ex;
                         continue;
                     }
                 }
                 (KE::Lam(t1, b1), KE::Lam(t2, b2)) | (KE::Pi(t1, b1), KE::Pi(t2, b2)) => {
-                    return Ok(self.def_eq(t1, t2, nd)?
-                        && self.with_local(t1, None, |c, _, fv| {
-                            let (o1, o2) = (c.inst1(b1, fv)?, c.inst1(b2, fv)?);
-                            c.def_eq(o1, o2, nd)
+                    return Ok(self.deq(t1, t2, nd)?
+                        && self.wloc(t1, None, |c, _, fv| {
+                            let (o1, o2) = (c.i1(b1, fv)?, c.i1(b2, fv)?);
+                            c.deq(o1, o2, nd)
                         })?);
                 }
                 (KE::Lam(ty, body), _) | (_, KE::Lam(ty, body)) => {
                     let ll = matches!(self.get(t), KE::Lam(_, _));
                     let oth = if ll { s } else { t };
-                    let oty_w = self.infer_whnf(oth, false, nd)?;
-                    let KE::Pi(odom, _) = *self.get(oty_w) else {
+                    let ow = self.iw(oth, false, nd)?;
+                    let KE::Pi(od, _) = *self.get(ow) else {
                         return Ok(false);
                     };
-                    let (d1, d2) = if ll { (ty, odom) } else { (odom, ty) };
-                    if !self.def_eq(d1, d2, nd)? {
+                    let (d1, d2) = if ll { (ty, od) } else { (od, ty) };
+                    if !self.deq(d1, d2, nd)? {
                         return Ok(false);
                     }
-                    return self.with_local(ty, None, |c, _, fv| {
-                        let (ob, oa) = (c.inst1(body, fv)?, c.app(oth, fv)?);
+                    return self.wloc(ty, None, |c, _, fv| {
+                        let (ob, oa) = (c.i1(body, fv)?, c.ap(oth, fv)?);
                         let (x, y) = if ll { (ob, oa) } else { (oa, ob) };
-                        c.def_eq(x, y, nd)
+                        c.deq(x, y, nd)
                     });
                 }
                 _ => {}
             }
             let ((lh, rh), (th, ta), (sh, sa), mut shd, mut eqa) = (
-                (self.def_unfold_hint(t), self.def_unfold_hint(s)),
-                self.decomp(t),
-                self.decomp(s),
+                (self.uhint(t), self.uhint(s)),
+                self.dc(t),
+                self.dc(s),
                 false,
                 false,
             );
@@ -2705,12 +2477,11 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 {
                     if n1 == n2 {
                         shd = true;
-                        eqa =
-                            self.level_list_eq(&u1, &u2)? && self.args_def_eq(&ta, &sa, nd + 1)?;
+                        eqa = self.lleq(&u1, &u2)? && self.adeq(&ta, &sa, nd + 1)?;
                     }
                 }
             }
-            match self.step_def_eq(
+            match self.sdeq(
                 d,
                 DI::LazyDelta {
                     same_const_head_and_arity: shd,
@@ -2722,12 +2493,12 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 DA::ReturnBool(b) => return Ok(b),
                 act @ (DA::UnfoldLeftDelta | DA::UnfoldRightDelta) => {
                     let (dst, ctx) = if matches!(act, DA::UnfoldLeftDelta) {
-                        (&mut t, DeltaUnfoldContext::DefEqLeft)
+                        (&mut t, Uc::DefEqLeft)
                     } else {
-                        (&mut s, DeltaUnfoldContext::DefEqRight)
+                        (&mut s, Uc::DefEqRight)
                     };
-                    if let Some(u) = self.try_unfold_def(*dst, ctx, nd)? {
-                        *dst = self.whnf_core(u, nd)?;
+                    if let Some(u) = self.udef(*dst, ctx, nd)? {
+                        *dst = self.wc(u, nd)?;
                         continue;
                     }
                 }
@@ -2735,88 +2506,89 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             }
             break;
         }
-        let (tw, sw) = (self.whnf(t, nd)?, self.whnf(s, nd)?);
-        let retry = self.step_def_eq(
+        let (tw, sw) = (self.wh(t, nd)?, self.wh(s, nd)?);
+        let rt = self.sdeq(
             d,
             DI::FullWhnfRetry {
                 lhs_changed: tw != t,
                 rhs_changed: sw != s,
             },
         )?;
-        if matches!(retry, DA::RetryAfterFullWhnf) {
-            return self.def_eq(tw, sw, nd);
+        if matches!(rt, DA::RetryAfterFullWhnf) {
+            return self.deq(tw, sw, nd);
         }
-        let ((th, ta), (sh, sa)) = (self.decomp(t), self.decomp(s));
+        let ((th, ta), (sh, sa)) = (self.dc(t), self.dc(s));
         let heq = ta.len() == sa.len()
             && match (self.get(th).clone(), self.get(sh).clone()) {
                 (KE::FVar(a), KE::FVar(b)) | (KE::BVar(a), KE::BVar(b)) => a == b,
-                (KE::Const(n1, u1), KE::Const(n2, u2)) => {
-                    n1 == n2 && self.level_list_eq(&u1, &u2)?
-                }
+                (KE::Const(n1, u1), KE::Const(n2, u2)) => n1 == n2 && self.lleq(&u1, &u2)?,
                 (KE::Proj(t1, i1, e1), KE::Proj(t2, i2, e2)) => {
-                    t1 == t2 && i1 == i2 && self.def_eq(e1, e2, nd)?
+                    t1 == t2 && i1 == i2 && self.deq(e1, e2, nd)?
                 }
                 _ => false,
             };
-        Ok((self.check_def_eq_fuel(t, s, ta.len(), sa.len(), heq)?
-            && self.args_def_eq(&ta, &sa, nd + 1)?)
-            || self.try_eta_struct(t, s, nd)?
-            || self.try_eta_struct(s, t, nd)?)
+        Ok(
+            (self.dfuel(t, s, ta.len(), sa.len(), heq)? && self.adeq(&ta, &sa, nd + 1)?)
+                || self.etas(t, s, nd)?
+                || self.etas(s, t, nd)?,
+        )
     }
-    fn alpha_eq(&mut self, a: EId, b: EId, d: usize) -> KRes<bool> {
-        self.step_depth(d)?;
+    fn aeq(&mut self, a: EId, b: EId, d: usize) -> KRes<bool> {
+        self.sd(d)?;
         if a == b {
             return Ok(true);
         }
-        let nd = d + 1;
-        match (self.get(a).clone(), self.get(b).clone()) {
-            (KE::BVar(x), KE::BVar(y)) | (KE::FVar(x), KE::FVar(y)) => Ok(x == y),
-            (KE::Sort(x), KE::Sort(y)) => self.levels.is_eq(x, y),
-            (KE::Const(n1, u1), KE::Const(n2, u2)) => Ok(n1 == n2 && self.level_list_eq(&u1, &u2)?),
-            (KE::App(a1, b1), KE::App(a2, b2))
-            | (KE::Lam(a1, b1), KE::Lam(a2, b2))
-            | (KE::Pi(a1, b1), KE::Pi(a2, b2)) => {
-                Ok(self.alpha_eq(a1, a2, nd)? && self.alpha_eq(b1, b2, nd)?)
+        let (nd, ps) = (
+            d + 1,
+            match (self.get(a).clone(), self.get(b).clone()) {
+                (KE::BVar(x), KE::BVar(y)) | (KE::FVar(x), KE::FVar(y)) => return Ok(x == y),
+                (KE::Sort(x), KE::Sort(y)) => return self.lv.eq(x, y),
+                (KE::Const(n1, u1), KE::Const(n2, u2)) => {
+                    return Ok(n1 == n2 && self.lleq(&u1, &u2)?);
+                }
+                (KE::Nat(x), KE::Nat(y)) | (KE::Str(x), KE::Str(y)) => return Ok(x == y),
+                (KE::App(a1, b1), KE::App(a2, b2))
+                | (KE::Lam(a1, b1), KE::Lam(a2, b2))
+                | (KE::Pi(a1, b1), KE::Pi(a2, b2)) => [Some((a1, a2)), Some((b1, b2)), None],
+                (KE::Let(t1, v1, b1), KE::Let(t2, v2, b2)) => {
+                    [Some((t1, t2)), Some((v1, v2)), Some((b1, b2))]
+                }
+                (KE::Proj(t1, i1, s1), KE::Proj(t2, i2, s2)) if t1 == t2 && i1 == i2 => {
+                    [Some((s1, s2)), None, None]
+                }
+                _ => return Ok(false),
+            },
+        );
+        for (x, y) in ps.into_iter().flatten() {
+            if !self.aeq(x, y, nd)? {
+                return Ok(false);
             }
-            (KE::Let(t1, v1, b1), KE::Let(t2, v2, b2)) => Ok(self.alpha_eq(t1, t2, nd)?
-                && self.alpha_eq(v1, v2, nd)?
-                && self.alpha_eq(b1, b2, nd)?),
-            (KE::Nat(x), KE::Nat(y)) | (KE::Str(x), KE::Str(y)) => Ok(x == y),
-            (KE::Proj(t1, i1, s1), KE::Proj(t2, i2, s2)) => {
-                Ok(t1 == t2 && i1 == i2 && self.alpha_eq(s1, s2, nd)?)
-            }
-            _ => Ok(false),
         }
+        Ok(true)
     }
-    fn mentions(
-        &mut self,
-        root: EId,
-        targets: &Set<u32>,
-        ind_all: Option<&[u32]>,
-        depth: usize,
-    ) -> KRes<bool> {
-        let (mut vis, mut wl) = (Set::new(), vec![(root, depth)]);
+    fn mnt(&mut self, r: EId, tgts: &Set<u32>, iall: Option<&[u32]>, depth: usize) -> KRes<bool> {
+        let (mut vis, mut wl) = (Set::new(), vec![(r, depth)]);
         while let Some((e, d)) = wl.pop() {
-            self.check_depth(d)?;
+            self.chkd(d)?;
             if !vis.insert(e) {
                 continue;
             }
-            self.consume_step()?;
+            self.stp()?;
             let nd = d + 1;
             match *self.get(e) {
-                KE::Const(name, _) => {
-                    let is_rec = ind_all.is_some_and(|ball| {
-                        self.dag
-                            .get_decl(name)
+                KE::Const(nm, _) => {
+                    let ir = iall.is_some_and(|ba| {
+                        self.g
+                            .get_decl(nm)
                             .and_then(|d| d.detail.as_rec())
-                            .is_some_and(|(rall, _, _)| rall.iter().any(|r| ball.contains(r)))
+                            .is_some_and(|(ra, _, _)| ra.iter().any(|r| ba.contains(r)))
                     });
-                    if targets.contains(&name) || is_rec {
+                    if tgts.contains(&nm) || ir {
                         return Ok(true);
                     }
                 }
                 KE::Proj(tn, _, s) => {
-                    if targets.contains(&tn) {
+                    if tgts.contains(&tn) {
                         return Ok(true);
                     }
                     wl.push((s, nd));
@@ -2828,269 +2600,240 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         }
         Ok(false)
     }
-    fn mk_binders(&mut self, binders: &[IndB], mut body: EId, is_lam: bool) -> KRes<EId> {
-        for &(fid, _, dom) in binders.iter().rev() {
-            let abs = self.abs1(body, fid, 0)?;
-            body = self.exprs.bind(is_lam, dom, abs)?;
+    fn mkb(&mut self, bs: &[IndB], mut body: EId, lam: bool) -> KRes<EId> {
+        for &(fid, _, dom) in bs.iter().rev() {
+            let abs = self.a1(body, fid, 0)?;
+            body = self.exprs.bind(lam, dom, abs)?;
         }
         Ok(body)
     }
-    fn mk_pis(&mut self, tys: &[EId], mut body: EId) -> KRes<EId> {
+    fn mkp(&mut self, tys: &[EId], mut body: EId) -> KRes<EId> {
         for &ty in tys.iter().rev() {
-            body = self.alloc(KE::Pi(ty, body))?;
+            body = self.al(KE::Pi(ty, body))?;
         }
         Ok(body)
     }
-    fn run_decl_drv(
-        &mut self,
-        d: &ExportDecl,
-        payload: DeclCheckPayload<'_>,
-    ) -> Result<VerifiedDeclSummary, DriverCoreError> {
+    fn rdd(&mut self, d: &ExportDecl, pay: Dcp<'_>) -> Result<Vs, DriverCoreError> {
         let (nb, s) = check_decl_driver(
-            self.budget(),
-            self.levels.base_slice(),
-            &self.levels.nodes,
+            self.bud(),
+            self.lv.bs(),
+            &self.lv.n,
             DeclCheckInput {
                 decl_name: d.name,
                 level_params_unique: true,
                 level_params_len: d.level_params.len(),
                 expr_level_params_valid: true,
-                payload,
+                payload: pay,
             },
         )?;
         self.steps = nb.steps;
         Ok(s)
     }
-    fn run_decl(
-        &mut self,
-        d: &ExportDecl,
-        payload: DeclCheckPayload<'_>,
-    ) -> KRes<VerifiedDeclSummary> {
-        self.run_decl_drv(d, payload).map_err(|e| self.map_drv(e))
+    fn rd(&mut self, d: &ExportDecl, pay: Dcp<'_>) -> KRes<Vs> {
+        self.rdd(d, pay).map_err(|e| self.mdrv(e))
     }
-    fn levels_match_lps(&mut self, us: &[LId], lps: &[u32]) -> KRes<bool> {
-        let exp = self.alloc_lps(lps)?;
-        self.level_list_eq(us, &exp)
+    fn lmlps(&mut self, us: &[LId], lps: &[u32]) -> KRes<bool> {
+        let e = self.alps(lps)?;
+        self.lleq(us, &e)
     }
-    fn is_pinned_nested(&self, n: u32, nn: u64) -> bool {
-        nn != 0 && self.dag.is_pinned_lean435_nested_decl(n)
+    fn pnest(&self, n: u32, nn: u64) -> bool {
+        nn != 0 && self.g.pin_nest(n)
     }
-    fn check_param_tele(
-        &mut self,
-        mut cur: EId,
-        params: &[IndB],
-        check_sort: bool,
-        code: &'static str,
-    ) -> KRes<EId> {
-        for &(_, pfv, pdom) in params {
-            let (dom, body) = self.open_pi(cur, code, 0)?;
-            if check_sort {
-                self.ensure_sort(dom, 0)?;
+    fn cpt(&mut self, mut cur: EId, ps: &[IndB], cs: bool, c: &'static str) -> KRes<EId> {
+        for &(_, pfv, pdom) in ps {
+            let (dom, body) = self.opi(cur, c, 0)?;
+            if cs {
+                self.esort(dom, 0)?;
             }
-            req_k!(self.def_eq(dom, pdom, 0)?, code, "param");
-            cur = self.inst1(body, pfv)?;
+            req_k!(self.deq(dom, pdom, 0)?, c, "param");
+            cur = self.i1(body, pfv)?;
         }
         Ok(cur)
     }
-    fn peel_pis(&mut self, mut cur: EId, args: &[EId], code: &'static str, d: usize) -> KRes<EId> {
-        for &arg in args {
-            let (_, body) = self.open_pi(cur, code, d)?;
-            cur = self.inst1(body, arg)?;
+    fn ppis(&mut self, mut cur: EId, a: &[EId], c: &'static str, d: usize) -> KRes<EId> {
+        for &x in a {
+            let (_, body) = self.opi(cur, c, d)?;
+            cur = self.i1(body, x)?;
         }
         Ok(cur)
     }
-    fn push_binder(&mut self, ty: EId, bs: &mut Vec<IndB>, fvs: &mut Vec<EId>) -> KRes<EId> {
-        let (fid, fv) = self.push_local(ty, None)?;
+    fn pb(&mut self, ty: EId, bs: &mut Vec<IndB>, fvs: &mut Vec<EId>) -> KRes<EId> {
+        let (fid, fv) = self.ploc(ty, None)?;
         bs.push((fid, fv, ty));
         fvs.push(fv);
         Ok(fv)
     }
-    fn open_pis(
+    fn opis(
         &mut self,
         mut cur: EId,
-        count: usize,
-        ensure_sorts: bool,
-        code: &'static str,
+        n: usize,
+        es: bool,
+        c: &'static str,
     ) -> KRes<(Vec<IndB>, Vec<EId>, EId)> {
-        let (mut bs, mut fvs) = (Vec::with_capacity(count), Vec::with_capacity(count));
-        for _ in 0..count {
-            let (dom, body) = self.open_pi(cur, code, 0)?;
-            if ensure_sorts {
-                self.ensure_sort(dom, 0)?;
+        let (mut bs, mut fvs) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for _ in 0..n {
+            let (dom, body) = self.opi(cur, c, 0)?;
+            if es {
+                self.esort(dom, 0)?;
             }
-            let fv = self.push_binder(dom, &mut bs, &mut fvs)?;
-            cur = self.inst1(body, fv)?;
+            let fv = self.pb(dom, &mut bs, &mut fvs)?;
+            cur = self.i1(body, fv)?;
         }
         Ok((bs, fvs, cur))
     }
-    fn open_ind_params_lvl(
-        &mut self,
-        ind_decl: &ExportDecl,
-        code: &'static str,
-    ) -> KRes<(Vec<IndB>, Vec<EId>, LId)> {
+    fn oipl(&mut self, id: &ExportDecl, c: &'static str) -> KRes<(Vec<IndB>, Vec<EId>, LId)> {
         let DD::Ind {
-            num_params,
-            num_indices,
+            num_params: np,
+            num_indices: ni,
             all: _,
             ctors: _,
             is_rec: _,
             is_reflexive: _,
             num_nested: _,
-        } = ind_decl.detail
+        } = id.detail
         else {
-            return kfail(code, "not Ind");
+            return kfail(c, "not Ind");
         };
-        let (np, ni) = (to_usize(num_params, code)?, to_usize(num_indices, code)?);
-        req_k!(
-            np.saturating_add(ni) <= self.limits.max_depth,
-            code,
-            "ind arity"
-        );
-        let root = self.imp_e(ind_decl.type_expr, 0)?;
-        let (params, pfvs, cur) = self.open_pis(root, np, true, code)?;
-        let lvl = self.saved(|c| {
-            let (_, _, mut t) = c.open_pis(cur, ni, true, code)?;
-            t = c.whnf(t, 0)?;
-            match *c.get(t) {
+        let (np, ni) = (to_us(np, c)?, to_us(ni, c)?);
+        req_k!(np.saturating_add(ni) <= self.lim.max_depth, c, "ind arity");
+        let rt = self.ie(id.type_expr, 0)?;
+        let (ps, pfvs, cur) = self.opis(rt, np, true, c)?;
+        let lvl = self.svd(|ch| {
+            let (_, _, mut t) = ch.opis(cur, ni, true, c)?;
+            t = ch.wh(t, 0)?;
+            match *ch.get(t) {
                 KE::Sort(u) => Ok(u),
-                _ => kfail(code, "ind Sort"),
+                _ => kfail(c, "ind Sort"),
             }
         })?;
-        Ok((params, pfvs, lvl))
+        Ok((ps, pfvs, lvl))
     }
-    fn req_quot_c(&mut self, nm: &str, ek: QuotKind, u: LId) -> KRes<EId> {
-        let qnm = self.dag.lookup_dotted_view(nm).kmap(E_QUOT, "no Quot")?;
+    fn rqc(&mut self, nm: &str, ek: Qk, u: LId) -> KRes<EId> {
+        let q = self.g.lookup_dotted_view(nm).km(E_QUOT, "no Quot")?;
         let ok = self
-            .dag
-            .get_decl(qnm)
+            .g
+            .get_decl(q)
             .is_some_and(|qd| matches!(qd.detail, DD::Quot { quot_kind } if quot_kind == ek));
         req_k!(ok, E_QUOT, "bad Quot");
-        self.cnst(qnm, vec![u])
+        self.cn(q, vec![u])
     }
-    fn check_quot_decl(&mut self, decl: &ExportDecl, qk: QuotKind, ty_k: EId) -> KRes<()> {
+    fn cquot(&mut self, decl: &ExportDecl, qk: Qk, tk: EId) -> KRes<()> {
         let e = E_QUOT;
         check_quot_decl_header_and_arity(
             qk.tag(),
-            self.dag.name_matches_dotted(decl.name, qk.expected_name()),
+            self.g.name_matches_dotted(decl.name, qk.expected_name()),
             decl.level_params.len(),
             decl.value_expr.is_some(),
         )
-        .kmap(e, "bad Quot")?;
-        self.ensure_sort(ty_k, 0)?;
-        let (prop, u) = (self.sort(LId(0))?, self.levels.param(decl.level_params[0])?);
-        let su = self.sort(u)?;
+        .km(e, "bad Quot")?;
+        self.esort(tk, 0)?;
+        let (prop, u) = (self.sr(LId(0))?, self.lv.pm(decl.level_params[0])?);
+        let su = self.sr(u)?;
         let mut b = [EId(0); 5];
         for i in 0..5 {
-            b[i] = self.alloc(KE::BVar(i as u32))?;
+            b[i] = self.al(KE::BVar(i as u32))?;
         }
         let [b0, b1, b2, b3, b4] = b;
-        let r_ty = self.mk_pis(&[b0, b1], prop)?;
-        let exp_ty = match qk {
-            QuotKind::Type => self.mk_pis(&[su, r_ty], su)?,
-            QuotKind::Ctor => {
-                let qc = self.req_quot_c("Quot", QuotKind::Type, u)?;
-                let r = self.apps(qc, &[b2, b1])?;
-                self.mk_pis(&[su, r_ty, b1], r)?
+        let rt = self.mkp(&[b0, b1], prop)?;
+        let exp = match qk {
+            Qk::Type => self.mkp(&[su, rt], su)?,
+            Qk::Ctor => {
+                let qc = self.rqc("Quot", Qk::Type, u)?;
+                let r = self.aps(qc, &[b2, b1])?;
+                self.mkp(&[su, rt, b1], r)?
             }
-            QuotKind::Lift => {
-                let qc = self.req_quot_c("Quot", QuotKind::Type, u)?;
-                let eq_nm = self.dag.lookup_dotted_view("Eq").kmap(e, "no Eq")?;
-                let eq = self.get_ind(eq_nm, e)?;
-                let rnm = validate_quot_eq_single_ctor(eq.ctors).kmap(e, "Eq ctor")?;
-                let refl = self.get_ctor_opt(rnm).kmap(e, "Eq.refl")?;
+            Qk::Lift => {
+                let qc = self.rqc("Quot", Qk::Type, u)?;
+                let eq_nm = self.g.lookup_dotted_view("Eq").km(e, "no Eq")?;
+                let eq = self.ind(eq_nm, e)?;
+                let rnm = validate_quot_eq_single_ctor(eq.cs).km(e, "Eq ctor")?;
+                let rf = self.ctoro(rnm).km(e, "Eq.refl")?;
                 req_k!(
-                    eq.decl.value_expr.is_none()
-                        && eq.decl.level_params.len() == 1
+                    eq.d.value_expr.is_none()
+                        && eq.d.level_params.len() == 1
                         && eq.np == 2
                         && eq.ni == 1
                         && eq.all == [eq_nm]
                         && !eq.rec
                         && !eq.refl
                         && eq.nn == 0
-                        && self.dag.name_matches_dotted(rnm, "Eq.refl")
-                        && refl.decl.value_expr.is_none()
-                        && refl.decl.level_params.len() == 1
-                        && refl.ind == eq_nm
-                        && refl.cidx == 0
-                        && refl.np == 2
-                        && refl.nf == 0,
+                        && self.g.name_matches_dotted(rnm, "Eq.refl")
+                        && rf.d.value_expr.is_none()
+                        && rf.d.level_params.len() == 1
+                        && rf.ind == eq_nm
+                        && rf.ci == 0
+                        && rf.np == 2
+                        && rf.nf == 0,
                     e,
                     "bad Eq"
                 );
                 let (etk, ueq, rtk, ur) = (
-                    self.imp_e(eq.decl.type_expr, 0)?,
-                    self.levels.param(eq.decl.level_params[0])?,
-                    self.imp_e(refl.decl.type_expr, 0)?,
-                    self.levels.param(refl.decl.level_params[0])?,
+                    self.ie(eq.d.type_expr, 0)?,
+                    self.lv.pm(eq.d.level_params[0])?,
+                    self.ie(rf.d.type_expr, 0)?,
+                    self.lv.pm(rf.d.level_params[0])?,
                 );
                 let (sueq, sur, era) = (
-                    self.sort(ueq)?,
-                    self.sort(ur)?,
-                    self.cnst_apps(eq_nm, vec![ur], &[b1, b0, b0])?,
+                    self.sr(ueq)?,
+                    self.sr(ur)?,
+                    self.cna(eq_nm, vec![ur], &[b1, b0, b0])?,
                 );
-                let (exp_eq, exp_r) = (
-                    self.mk_pis(&[sueq, b0, b1], prop)?,
-                    self.mk_pis(&[sur, b0], era)?,
+                let (eeq, erf) = (self.mkp(&[sueq, b0, b1], prop)?, self.mkp(&[sur, b0], era)?);
+                req_k!(self.aeq(etk, eeq, 0)? && self.aeq(rtk, erf, 0)?, e, "Eq ty");
+                let vl = self.lv.pm(decl.level_params[1])?;
+                let (sv, ft, rab, fa, fb) = (
+                    self.sr(vl)?,
+                    self.mkp(&[b2], b1)?,
+                    self.aps(b4, &[b1, b0])?,
+                    self.ap(b3, b2)?,
+                    self.ap(b3, b1)?,
                 );
-                req_k!(
-                    self.alpha_eq(etk, exp_eq, 0)? && self.alpha_eq(rtk, exp_r, 0)?,
-                    e,
-                    "Eq ty"
-                );
-                let vl = self.levels.param(decl.level_params[1])?;
-                let (sv, fty, rab, fa, fb) = (
-                    self.sort(vl)?,
-                    self.mk_pis(&[b2], b1)?,
-                    self.apps(b4, &[b1, b0])?,
-                    self.app(b3, b2)?,
-                    self.app(b3, b1)?,
-                );
-                let eqf = self.cnst_apps(eq_nm, vec![vl], &[b4, fa, fb])?;
-                let (hty, qty) = (self.mk_pis(&[b3, b4, rab], eqf)?, self.apps(qc, &[b4, b3])?);
-                self.mk_pis(&[su, r_ty, sv, fty, hty, qty], b3)?
+                let eqf = self.cna(eq_nm, vec![vl], &[b4, fa, fb])?;
+                let (ht, qt) = (self.mkp(&[b3, b4, rab], eqf)?, self.aps(qc, &[b4, b3])?);
+                self.mkp(&[su, rt, sv, ft, ht, qt], b3)?
             }
-            QuotKind::Ind => {
-                let qc = self.req_quot_c("Quot", QuotKind::Type, u)?;
-                let qmc = self.req_quot_c("Quot.mk", QuotKind::Ctor, u)?;
+            Qk::Ind => {
+                let qc = self.rqc("Quot", Qk::Type, u)?;
+                let qmc = self.rqc("Quot.mk", Qk::Ctor, u)?;
                 let (q10, qma, q32, bq) = (
-                    self.apps(qc, &[b1, b0])?,
-                    self.apps(qmc, &[b3, b2, b0])?,
-                    self.apps(qc, &[b3, b2])?,
-                    self.app(b2, b0)?,
+                    self.aps(qc, &[b1, b0])?,
+                    self.aps(qmc, &[b3, b2, b0])?,
+                    self.aps(qc, &[b3, b2])?,
+                    self.ap(b2, b0)?,
                 );
-                let (bty, bqm) = (self.mk_pis(&[q10], prop)?, self.app(b1, qma)?);
-                let mty = self.mk_pis(&[b2], bqm)?;
-                self.mk_pis(&[su, r_ty, bty, mty, q32], bq)?
+                let (bt, bqm) = (self.mkp(&[q10], prop)?, self.ap(b1, qma)?);
+                let mt = self.mkp(&[b2], bqm)?;
+                self.mkp(&[su, rt, bt, mt, q32], bq)?
             }
         };
-        req_k!(self.alpha_eq(ty_k, exp_ty, 0)?, e, "quot ty");
+        req_k!(self.aeq(tk, exp, 0)?, e, "quot ty");
         Ok(())
     }
-    fn ctor_mentions_ind(&mut self, c: &CtorRef<'_>, iall: &Set<u32>) -> KRes<bool> {
-        self.saved(|ch| {
-            let cur = ch.imp_e(c.decl.type_expr, 0)?;
-            let np = usize::try_from(c.np).unwrap_or(0).min(ch.limits.max_depth);
-            let Ok((_, _, cur)) = ch.open_pis(cur, np, false, E_REC) else {
+    fn cmi(&mut self, c: &CR<'_>, iall: &Set<u32>) -> KRes<bool> {
+        self.svd(|ch| {
+            let cur = ch.ie(c.d.type_expr, 0)?;
+            let np = usize::try_from(c.np).unwrap_or(0).min(ch.lim.max_depth);
+            let Ok((_, _, cur)) = ch.opis(cur, np, false, E_REC) else {
                 return Ok(false);
             };
-            let nf = usize::try_from(c.nf).unwrap_or(0).min(ch.limits.max_depth);
-            let Ok((fs, _, _)) = ch.open_pis(cur, nf, false, E_REC) else {
+            let nf = usize::try_from(c.nf).unwrap_or(0).min(ch.lim.max_depth);
+            let Ok((fs, _, _)) = ch.opis(cur, nf, false, E_REC) else {
                 return Ok(false);
             };
-            for &(_, _, fty) in &fs {
-                let wf = ch.whnf(fty, 0)?;
-                if ch.mentions(wf, iall, None, 0)? {
+            for &(_, _, ft) in &fs {
+                let wf = ch.wh(ft, 0)?;
+                if ch.mnt(wf, iall, None, 0)? {
                     return Ok(true);
                 }
             }
             Ok(false)
         })
     }
-    fn collect_block_sibs(&self, sib: u32, excl: Option<&Set<u32>>, out: &mut Set<u32>) {
-        if let Some(s) = self.get_ind_opt(sib) {
-            out.extend(s.ctors.iter().copied());
+    fn cbs(&self, sib: u32, excl: Option<&Set<u32>>, out: &mut Set<u32>) {
+        if let Some(s) = self.indo(sib) {
+            out.extend(s.cs.iter().copied());
         }
-        if let Some(ms) = self.dag.inductive_siblings_view(sib) {
+        if let Some(ms) = self.g.inductive_siblings_view(sib) {
             out.extend(
                 ms.iter()
                     .copied()
@@ -3098,138 +2841,108 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             );
         }
     }
-    fn check_ind_decl(&mut self, decl: &ExportDecl, ty_k: EId) -> KRes<VerifiedDeclSummary> {
+    fn cind(&mut self, d: &ExportDecl, tk: EId) -> KRes<Vs> {
         let e = E_IND;
         let DD::Ind {
             num_params: np,
             num_indices: _,
             ref all,
-            ref ctors,
-            is_rec,
+            ctors: ref cs,
+            is_rec: ir,
             is_reflexive: _,
             num_nested: nn,
-        } = decl.detail
+        } = d.detail
         else {
             return kfail(e, "not Ind");
         };
-        let (is_delta, is_pin) = (
-            self.is_delta_decl(decl.name),
-            self.is_pinned_nested(decl.name, nn),
-        );
-        validate_ind_all_mutual_scc(
-            decl.name,
-            all,
-            decl.value_expr.is_some(),
-            nn,
-            is_rec,
-            is_delta,
-            is_pin,
-        )
-        .kmap(e, "ind SCC")?;
-        let (mut block_names, mut sib_match, mut seen, mut has_rec) =
-            (Set::new(), true, Set::new(), false);
+        let (isd, ipn) = (self.isd(d.name), self.pnest(d.name, nn));
+        validate_ind_all_mutual_scc(d.name, all, d.value_expr.is_some(), nn, ir, isd, ipn)
+            .km(e, "ind SCC")?;
+        let (mut bn, mut sm, mut seen, mut hrec) = (Set::new(), true, Set::new(), false);
         for &sib in all {
-            block_names.insert(sib);
-            let s = self.get_ind(sib, e)?;
-            let sp = self.is_pinned_nested(sib, s.nn);
-            sib_match &= s.rec == is_rec;
+            bn.insert(sib);
+            let s = self.ind(sib, e)?;
+            let sp = self.pnest(sib, s.nn);
+            sm &= s.rec == ir;
             req_k!(
-                s.decl.level_params == decl.level_params
+                s.d.level_params == d.level_params
                     && s.np == np
                     && s.all == all.as_slice()
                     && s.nn == nn
-                    && verify_nested_inductive_admission(
-                        s.nn,
-                        s.rec,
-                        self.is_delta_decl(sib),
-                        sp,
-                        sp
-                    )
-                    .is_ok(),
+                    && verify_nested_inductive_admission(s.nn, s.rec, self.isd(sib), sp, sp)
+                        .is_ok(),
                 e,
                 "sib"
             );
-            self.collect_block_sibs(sib, None, &mut block_names);
+            self.cbs(sib, None, &mut bn);
         }
-        req_k!(
-            !self.mentions(ty_k, &block_names, Some(all), 0)?,
-            e,
-            "self ref"
-        );
-        self.ensure_sort(ty_k, 0)?;
-        self.saved(|ch| {
-            let (params, _, ilvl) = ch.open_ind_params_lvl(decl, e)?;
-            for &sib in all.iter().filter(|&&s| s != decl.name) {
-                let s = ch.get_ind(sib, e)?;
-                let ni = to_usize(s.ni, e)?;
-                ch.saved(|c2| {
-                    let sr = c2.imp_e(s.decl.type_expr, 0)?;
-                    let sc = c2.check_param_tele(sr, &params, false, e)?;
-                    let (_, _, mut t) = c2.open_pis(sc, ni, false, e)?;
-                    t = c2.whnf(t, 0)?;
+        req_k!(!self.mnt(tk, &bn, Some(all), 0)?, e, "self ref");
+        self.esort(tk, 0)?;
+        self.svd(|ch| {
+            let (ps, _, il) = ch.oipl(d, e)?;
+            for &sib in all.iter().filter(|&&s| s != d.name) {
+                let s = ch.ind(sib, e)?;
+                let ni = to_us(s.ni, e)?;
+                ch.svd(|c2| {
+                    let sr = c2.ie(s.d.type_expr, 0)?;
+                    let sc = c2.cpt(sr, &ps, false, e)?;
+                    let (_, _, mut t) = c2.opis(sc, ni, false, e)?;
+                    t = c2.wh(t, 0)?;
                     match *c2.exprs.get(t) {
-                        KE::Sort(su) if c2.levels.is_eq(su, ilvl)? => Ok(()),
+                        KE::Sort(su) if c2.lv.eq(su, il)? => Ok(()),
                         _ => kfail(e, "sib sort"),
                     }
                 })?;
             }
             Ok(())
         })?;
-        for (i, &cn) in ctors.iter().enumerate() {
-            let c = self.get_ctor_opt(cn).kmap(e, "ctor")?;
+        for (i, &cn) in cs.iter().enumerate() {
+            let c = self.ctoro(cn).km(e, "ctor")?;
             req_k!(
                 seen.insert(cn)
-                    && c.ind == decl.name
-                    && c.cidx == i as u64
+                    && c.ind == d.name
+                    && c.ci == i as u64
                     && c.np == np
-                    && c.decl.level_params == decl.level_params,
+                    && c.d.level_params == d.level_params,
                 e,
                 "ctor meta"
             );
         }
-        if sib_match && is_rec && nn == 0 {
+        if sm && ir && nn == 0 {
             let iall: Set<u32> = all.iter().copied().collect();
             'scan: for &sib in all {
-                for &cn in self.get_ind_opt(sib).map_or(&[][..], |s| s.ctors) {
-                    if let Some(c) = self.get_ctor_opt(cn) {
-                        if self.ctor_mentions_ind(&c, &iall)? {
-                            has_rec = true;
+                for &cn in self.indo(sib).map_or(&[][..], |s| s.cs) {
+                    if let Some(c) = self.ctoro(cn) {
+                        if self.cmi(&c, &iall)? {
+                            hrec = true;
                             break 'scan;
                         }
                     }
                 }
             }
         }
-        let vrec =
-            VerifiedIndRecMetadata::verify(is_rec, sib_match, nn != 0, has_rec).kmap(e, "isRec")?;
-        self.run_decl(
-            decl,
-            DeclCheckPayload::Ind {
-                self_name: decl.name,
+        let vr = VIm::ver(ir, sm, nn != 0, hrec).km(e, "isRec")?;
+        self.rd(
+            d,
+            Dcp::Ind {
+                self_name: d.name,
                 all,
-                has_value_expr: decl.value_expr.is_some(),
+                has_value_expr: d.value_expr.is_some(),
                 num_nested: nn,
-                is_rec: vrec.is_rec(),
-                is_delta_decl: is_delta,
-                is_pinned_nested: is_pin,
+                is_rec: vr.v(),
+                is_delta_decl: isd,
+                is_pinned_nested: ipn,
                 ty_is_sort: true,
             },
         )
     }
-    fn check_strict_pos(
-        &mut self,
-        fty: EId,
-        ind_block: &Set<u32>,
-        pfvs: &[EId],
-        ind_lps: &[u32],
-        d: usize,
-    ) -> KRes<bool> {
+    fn csp(&mut self, ft: EId, ib: &Set<u32>, pfvs: &[EId], ilps: &[u32], d: usize) -> KRes<bool> {
         let e = E_CTOR;
-        self.check_budget(d)?;
+        self.cbud(d)?;
         let nd = d + 1;
-        let Some(w) = (if self.mentions(fty, ind_block, None, 0)? {
-            let w = self.whnf(fty, nd)?;
-            self.mentions(w, ind_block, None, 0)?.then_some(w)
+        let Some(w) = (if self.mnt(ft, ib, None, 0)? {
+            let w = self.wh(ft, nd)?;
+            self.mnt(w, ib, None, 0)?.then_some(w)
         } else {
             None
         }) else {
@@ -3238,30 +2951,30 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             );
         };
         if let KE::Pi(dom, body) = *self.get(w) {
-            let dm = self.mentions(dom, ind_block, None, 0)?;
+            let dm = self.mnt(dom, ib, None, 0)?;
             check_strictly_positive_step(StrictPosOccurrence::ForallArrow {
                 dom_mentions_ind: dm,
             })
-            .kmap(e, "non-pos arrow")?;
-            return self.with_local(dom, None, |c, _, fv| {
-                let op = c.inst1(body, fv)?;
-                c.check_strict_pos(op, ind_block, pfvs, ind_lps, nd)
+            .km(e, "non-pos arrow")?;
+            return self.wloc(dom, None, |c, _, fv| {
+                let op = c.i1(body, fv)?;
+                c.csp(op, ib, pfvs, ilps, nd)
             });
         }
-        let (head, args) = self.decomp(w);
-        let KE::Const(iname, us) = self.get(head).clone() else {
+        let (hd, a) = self.dc(w);
+        let KE::Const(inm, us) = self.get(hd).clone() else {
             return kfail(e, "non-pos head");
         };
-        req_k!(ind_block.contains(&iname), e, "non-pos Ind");
-        let tgt = self.get_ind(iname, e)?;
-        let all_us = self.levels_match_lps(&us, ind_lps)?;
-        let all_p = args.len() >= pfvs.len()
+        req_k!(ib.contains(&inm), e, "non-pos Ind");
+        let tgt = self.ind(inm, e)?;
+        let aus = self.lmlps(&us, ilps)?;
+        let ap = a.len() >= pfvs.len()
             && (pfvs.len() as u64) == tgt.np
-            && self.args_def_eq(&args[..pfvs.len()], pfvs, nd)?;
-        let mut any_i = false;
-        for &a in args.get(pfvs.len()..).unwrap_or(&[]) {
-            if self.mentions(a, ind_block, None, 0)? {
-                any_i = true;
+            && self.adeq(&a[..pfvs.len()], pfvs, nd)?;
+        let mut ai = false;
+        for &x in a.get(pfvs.len()..).unwrap_or(&[]) {
+            if self.mnt(x, ib, None, 0)? {
+                ai = true;
                 break;
             }
         }
@@ -3269,112 +2982,99 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             head_is_const: true,
             head_in_ind_all: true,
             us_len: us.len(),
-            ind_lps_len: ind_lps.len(),
-            all_us_eq_params: all_us,
-            args_len: args.len(),
+            ind_lps_len: ilps.len(),
+            all_us_eq_params: aus,
+            args_len: a.len(),
             target_num_params: tgt.np,
             target_num_indices: tgt.ni,
             param_fvs_len: pfvs.len(),
-            all_params_def_eq: all_p,
-            any_index_mentions_ind: any_i,
+            all_params_def_eq: ap,
+            any_index_mentions_ind: ai,
         })
-        .kmap(e, "strict pos")
+        .km(e, "strict pos")
     }
-    fn check_ctor_decl(&mut self, decl: &ExportDecl, ty_k: EId) -> KRes<VerifiedDeclSummary> {
+    fn cctor(&mut self, d: &ExportDecl, tk: EId) -> KRes<Vs> {
         let e = E_CTOR;
-        let (induct, cidx, np, nfields) = decl.detail.as_ctor().kmap(e, "not Ctor")?;
-        let ind = self.get_ind(induct, e)?;
-        let (cpin, ipin, is_delta) = (
-            self.is_pinned_nested(decl.name, ind.nn),
-            self.is_pinned_nested(induct, ind.nn),
-            self.is_delta_decl(decl.name),
+        let (inm, cidx, np, nfields) = d.detail.as_ctor().km(e, "not Ctor")?;
+        let ind = self.ind(inm, e)?;
+        let (cpin, ipin, isd) = (
+            self.pnest(d.name, ind.nn),
+            self.pnest(inm, ind.nn),
+            self.isd(d.name),
         );
-        let (nf, is_pin_nested) = validate_ctor_telescope_and_metadata(
-            decl.value_expr.is_some(),
-            decl.name,
+        let (nf, ipn) = validate_ctor_telescope_and_metadata(
+            d.value_expr.is_some(),
+            d.name,
             cidx,
             np,
             nfields,
-            &decl.level_params,
+            &d.level_params,
             ind.np,
-            ind.ctors,
-            &ind.decl.level_params,
+            ind.cs,
+            &ind.d.level_params,
             ind.rec,
-            self.limits.max_depth,
+            self.lim.max_depth,
             ind.nn,
-            is_delta,
+            isd,
             cpin,
             ipin,
         )
-        .kmap(e, "ctor meta")?;
-        let (iblock, mut forb): (Set<u32>, Set<u32>) =
-            (ind.all.iter().copied().collect(), Set::from([decl.name]));
+        .km(e, "ctor meta")?;
+        let (ib, mut fb): (Set<u32>, Set<u32>) =
+            (ind.all.iter().copied().collect(), Set::from([d.name]));
         for &sib in ind.all {
-            self.collect_block_sibs(sib, Some(&iblock), &mut forb);
+            self.cbs(sib, Some(&ib), &mut fb);
         }
-        req_k!(
-            !self.mentions(ty_k, &forb, Some(ind.all), 0)?,
-            e,
-            "self ref"
-        );
-        self.ensure_sort(ty_k, 0)?;
-        self.saved(|ch| {
-            let (ip, pfvs, ilvl) = ch.open_ind_params_lvl(ind.decl, e)?;
-            let (iprop, mut cur) = (
-                ch.levels.is_zero(ilvl)?,
-                ch.check_param_tele(ty_k, &ip, true, e)?,
-            );
+        req_k!(!self.mnt(tk, &fb, Some(ind.all), 0)?, e, "self ref");
+        self.esort(tk, 0)?;
+        self.svd(|ch| {
+            let (ip, pfvs, il) = ch.oipl(ind.d, e)?;
+            let (ipr, mut cur) = (ch.lv.z(il)?, ch.cpt(tk, &ip, true, e)?);
             for _ in 0..nf {
-                let (fty, body) = ch.open_pi(cur, e, 0)?;
-                let fs = ch.ensure_sort(fty, 0)?;
-                req_k!(iprop || ch.levels.is_leq(fs, ilvl, 0, 0)?, e, "field univ");
+                let (ft, body) = ch.opi(cur, e, 0)?;
+                let fs = ch.esort(ft, 0)?;
+                req_k!(ipr || ch.lv.leq(fs, il, 0, 0)?, e, "field univ");
                 req_k!(
-                    !(is_pin_nested
-                        || ch.check_strict_pos(fty, &iblock, &pfvs, &ind.decl.level_params, 0)?)
-                        || ind.rec,
+                    !(ipn || ch.csp(ft, &ib, &pfvs, &ind.d.level_params, 0)?) || ind.rec,
                     e,
                     "non-rec Ind"
                 );
-                let (_, fv) = ch.push_local(fty, None)?;
-                cur = ch.inst1(body, fv)?;
+                let (_, fv) = ch.ploc(ft, None)?;
+                cur = ch.i1(body, fv)?;
             }
-            let (rh, ra) = ch.whnf_app(cur, 0)?;
+            let (rh, ra) = ch.wa(cur, 0)?;
             let KE::Const(rnm, rus) = ch.get(rh).clone() else {
                 return kfail(e, "ctor ret");
             };
             req_k!(
-                rnm == induct
-                    && ch.levels_match_lps(&rus, &ind.decl.level_params)?
+                rnm == inm
+                    && ch.lmlps(&rus, &ind.d.level_params)?
                     && ra.len() == pfvs.len().saturating_add(ind.ni as usize),
                 e,
                 "ctor ret"
             );
-            req_k!(
-                ch.args_def_eq(&ra[..pfvs.len()], &pfvs, 0)?,
-                e,
-                "ctor param"
-            );
+            req_k!(ch.adeq(&ra[..pfvs.len()], &pfvs, 0)?, e, "ctor param");
             for &ia in &ra[pfvs.len()..] {
-                req_k!(!ch.mentions(ia, &iblock, None, 0)?, e, "ctor idx");
+                req_k!(!ch.mnt(ia, &ib, None, 0)?, e, "ctor idx");
             }
             Ok(())
         })?;
-        self.run_decl(
-            decl,
-            DeclCheckPayload::Ctor {
-                has_value_expr: decl.value_expr.is_some(),
-                ctor_name: decl.name,
+        self.rd(
+            d,
+            Dcp::Ctor {
+                has_value_expr: d.value_expr.is_some(),
+                ctor_name: d.name,
                 cidx,
                 ctor_num_params: np,
                 ctor_num_fields: nfields,
-                ctor_lps: &decl.level_params,
+                ctor_lps: &d.level_params,
                 ind_num_params: ind.np,
-                ind_ctors: ind.ctors,
-                ind_lps: &ind.decl.level_params,
+                ind_ctors: ind.cs,
+                ind_lps: &ind.d.level_params,
                 ind_is_rec: ind.rec,
-                max_depth: self.limits.max_depth,
+                max_depth: self.lim.max_depth,
                 num_nested: ind.nn,
-                is_delta_decl: is_delta,
+                is_delta_decl: isd,
                 ctor_pinned_nested: cpin,
                 ind_pinned_nested: ipin,
                 ty_is_sort: true,
@@ -3382,34 +3082,34 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             },
         )
     }
-    fn ind_subsingleton_elim(&mut self, ind: &IndRef<'a>) -> KRes<bool> {
-        if ind.all.len() != 1 || ind.nn != 0 || ind.ctors.len() > 1 {
+    fn isse(&mut self, ind: &IR<'a>) -> KRes<bool> {
+        if ind.all.len() != 1 || ind.nn != 0 || ind.cs.len() > 1 {
             return Ok(false);
         }
-        let Some(&c0) = ind.ctors.first() else {
+        let Some(&c0) = ind.cs.first() else {
             return Ok(true);
         };
-        let Some(c) = self.get_ctor_opt(c0) else {
+        let Some(c) = self.ctoro(c0) else {
             return Ok(false);
         };
         if c.nf == 0 {
             return Ok(true);
         }
-        self.saved(|ch| {
-            let (ip, pfvs, _) = ch.open_ind_params_lvl(ind.decl, E_REC)?;
-            let cr = ch.imp_e(c.decl.type_expr, 0)?;
-            let Ok(cur) = ch.peel_pis(cr, &pfvs, E_REC, 0) else {
+        self.svd(|ch| {
+            let (ip, pfvs, _) = ch.oipl(ind.d, E_REC)?;
+            let cr = ch.ie(c.d.type_expr, 0)?;
+            let Ok(cur) = ch.ppis(cr, &pfvs, E_REC, 0) else {
                 return Ok(false);
             };
             let nf = usize::try_from(c.nf).unwrap_or(usize::MAX);
-            let Ok((fs, _, cur)) = ch.open_pis(cur, nf, false, E_REC) else {
+            let Ok((fs, _, cur)) = ch.opis(cur, nf, false, E_REC) else {
                 return Ok(false);
             };
-            let (_, ra) = ch.whnf_app(cur, 0)?;
-            let ridx = ra.get(ip.len()..).unwrap_or(&[]);
-            for &(fid, _, fty) in &fs {
-                if !ch.is_prop_type(fty, 0)?
-                    && !ridx
+            let (_, ra) = ch.wa(cur, 0)?;
+            let ri = ra.get(ip.len()..).unwrap_or(&[]);
+            for &(fid, _, ft) in &fs {
+                if !ch.iprop(ft, 0)?
+                    && !ri
                         .iter()
                         .any(|&a| matches!(*ch.get(a), KE::FVar(id) if id == fid))
                 {
@@ -3419,47 +3119,47 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             Ok(true)
         })
     }
-    fn open_rec_ctor_fields(&mut self, cnm: u32, pfvs: &[EId]) -> KRes<(Vec<IndB>, Vec<EId>, EId)> {
-        let c = self.get_ctor_opt(cnm).kmap(E_REC, "rec ctor")?;
-        let nf = to_usize(c.nf, E_REC)?;
-        let cc = self.imp_e(c.decl.type_expr, 0)?;
-        let cc = self.peel_pis(cc, pfvs, E_REC, 0)?;
-        self.open_pis(cc, nf, false, E_REC)
+    fn orcf(&mut self, cnm: u32, pfvs: &[EId]) -> KRes<(Vec<IndB>, Vec<EId>, EId)> {
+        let c = self.ctoro(cnm).km(E_REC, "rec ctor")?;
+        let nf = to_us(c.nf, E_REC)?;
+        let cc = self.ie(c.d.type_expr, 0)?;
+        let cc = self.ppis(cc, pfvs, E_REC, 0)?;
+        self.opis(cc, nf, false, E_REC)
     }
-    fn collect_rec_ihs<T>(
+    fn crihs<T>(
         &mut self,
         fb: &[IndB],
-        iblock: &Set<u32>,
-        plen: usize,
-        mut build: impl FnMut(&mut Self, &[IndB], u32, &[EId], EId) -> KRes<T>,
+        ib: &Set<u32>,
+        pl: usize,
+        mut bld: impl FnMut(&mut Self, &[IndB], u32, &[EId], EId) -> KRes<T>,
     ) -> KRes<Vec<T>> {
         let mut out = Vec::new();
-        for &(_, fv, fty) in fb {
-            if !self.mentions(fty, iblock, None, 0)? {
+        for &(_, fv, ft) in fb {
+            if !self.mnt(ft, ib, None, 0)? {
                 continue;
             }
-            out.push(self.saved(|c3| {
-                let (mut ex, mut efvs, mut cur) = (Vec::new(), Vec::new(), fty);
+            out.push(self.svd(|c3| {
+                let (mut ex, mut efvs, mut cur) = (Vec::new(), Vec::new(), ft);
                 loop {
-                    cur = c3.whnf(cur, 0)?;
+                    cur = c3.wh(cur, 0)?;
                     let KE::Pi(dom, body) = *c3.get(cur) else {
                         break;
                     };
-                    let lf = c3.push_binder(dom, &mut ex, &mut efvs)?;
-                    cur = c3.inst1(body, lf)?;
+                    let lf = c3.pb(dom, &mut ex, &mut efvs)?;
+                    cur = c3.i1(body, lf)?;
                 }
-                let (fh, fa) = c3.decomp(cur);
+                let (fh, fa) = c3.dc(cur);
                 let KE::Const(rin, _) = *c3.get(fh) else {
                     return kfail(E_REC, "rec field");
                 };
-                let af = c3.apps(fv, &efvs)?;
-                let idxs = fa.get(plen..).kmap(E_REC, "rec field")?;
-                build(c3, &ex, rin, idxs, af)
+                let af = c3.aps(fv, &efvs)?;
+                let idxs = fa.get(pl..).km(E_REC, "rec field")?;
+                bld(c3, &ex, rin, idxs, af)
             })?);
         }
         Ok(out)
     }
-    fn build_ind_major_pi(
+    fn bimp(
         &mut self,
         id: &ExportDecl,
         inm: u32,
@@ -3468,26 +3168,21 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         pfvs: &[EId],
         rf: impl FnOnce(&mut Self, &[EId], EId) -> KRes<EId>,
     ) -> KRes<EId> {
-        self.saved(|c2| {
-            let cur = c2.imp_e(id.type_expr, 0)?;
-            let cur = c2.peel_pis(cur, pfvs, E_REC, 0)?;
-            let (mut tail, ifvs, _) = c2.open_pis(cur, to_usize(nidx, E_REC)?, false, E_REC)?;
-            let ip = c2.cnst_apps(inm, ilps.to_vec(), pfvs)?;
-            let mty = c2.apps(ip, &ifvs)?;
-            let (mid, mfv) = c2.push_local(mty, None)?;
+        self.svd(|c2| {
+            let cur = c2.ie(id.type_expr, 0)?;
+            let cur = c2.ppis(cur, pfvs, E_REC, 0)?;
+            let (mut tail, ifvs, _) = c2.opis(cur, to_us(nidx, E_REC)?, false, E_REC)?;
+            let ip = c2.cna(inm, ilps.to_vec(), pfvs)?;
+            let mty = c2.aps(ip, &ifvs)?;
+            let (mid, mfv) = c2.ploc(mty, None)?;
             let ret = rf(c2, &ifvs, mfv)?;
             tail.push((mid, mfv, mty));
-            c2.mk_binders(&tail, ret, false)
+            c2.mkb(&tail, ret, false)
         })
     }
-    fn check_rec_decl(
-        &mut self,
-        decl: &ExportDecl,
-        ty_k: EId,
-        allowed_lps: &Set<u32>,
-    ) -> KRes<VerifiedDeclSummary> {
+    fn crec(&mut self, d: &ExportDecl, tk: EId, alps: &Set<u32>) -> KRes<Vs> {
         let e = E_REC;
-        req_k!(decl.value_expr.is_none(), e, "rec val");
+        req_k!(d.value_expr.is_none(), e, "rec val");
         let DD::Rec {
             ref all,
             num_params: np,
@@ -3496,61 +3191,56 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             num_minors: nmin,
             ref rules,
             k,
-        } = decl.detail
+        } = d.detail
         else {
             return kfail(e, "not Rec");
         };
         req_k!(!all.is_empty(), e, "rec all");
-        let (rpin, ppin) = (
-            self.dag.is_pinned_lean435_nested_decl(decl.name),
-            self.dag.is_pinned_lean435_nested_decl(all[0]),
-        );
+        let (rpin, ppin) = (self.g.pin_nest(d.name), self.g.pin_nest(all[0]));
         if rpin
             && ppin
-            && verify_nested_inductive_admission(1, true, self.is_delta_decl(decl.name), rpin, ppin)
-                .is_ok()
+            && verify_nested_inductive_admission(1, true, self.isd(d.name), rpin, ppin).is_ok()
         {
-            self.ensure_sort(ty_k, 0)?;
+            self.esort(tk, 0)?;
             for r in rules {
-                self.validate_expr_lps(r.rhs, allowed_lps)?;
-                let rk = self.imp_e(r.rhs, 0)?;
-                self.infer(rk, true, 0)?;
+                self.vlps(r.rhs, alps)?;
+                let rk = self.ie(r.rhs, 0)?;
+                self.inf(rk, true, 0)?;
             }
-            self.check_budget(0)?;
-            return Ok(VerifiedDeclSummary {
-                name: decl.name,
+            self.cbud(0)?;
+            return Ok(Vs {
+                name: d.name,
                 kind: DriverDeclKind::Rec,
                 permitted_axiom_bit: 0,
-                is_monomorphic: decl.level_params.is_empty(),
+                is_monomorphic: d.level_params.is_empty(),
                 type_is_strict_prop: false,
                 value_matches_type: false,
                 kind_obligations_verified: true,
             });
         }
-        let rns = self.disp(decl.name);
+        let rns = self.dp(d.name);
         let tidx = all
             .iter()
-            .position(|&nm| rns == format!("{}.rec", self.disp(nm)))
-            .kmap(e, "rec name")?;
+            .position(|&x| rns == format!("{}.rec", self.dp(x)))
+            .km(e, "rec name")?;
         let (tinm, mut tmin) = (all[tidx], 0u64);
-        let tgt = self.get_ind(tinm, e)?;
+        let tgt = self.ind(tinm, e)?;
         req_k!(tgt.nn == 0 && tgt.all == all.as_slice(), e, "rec all");
         for &snm in all {
-            let s = self.get_ind(snm, e)?;
+            let s = self.ind(snm, e)?;
             req_k!(s.np == tgt.np && s.nn == 0, e, "rec sib");
-            tmin = tmin.saturating_add(s.ctors.len() as u64);
+            tmin = tmin.saturating_add(s.cs.len() as u64);
         }
-        let ilvl = self.saved(|c| Ok(c.open_ind_params_lvl(tgt.decl, e)?.2))?;
-        let (iprop, idnz, sub_ok, k_single) = (
-            self.levels.is_zero(ilvl)?,
-            self.levels.is_nz(ilvl, 0),
-            self.ind_subsingleton_elim(&tgt)?,
-            tgt.ctors.len() == 1 && self.get_ctor_opt(tgt.ctors[0]).is_some_and(|c| c.nf == 0),
+        let il = self.svd(|c| Ok(c.oipl(tgt.d, e)?.2))?;
+        let (ipr, idnz, sub, ks) = (
+            self.lv.z(il)?,
+            self.lv.nz(il, 0),
+            self.isse(&tgt)?,
+            tgt.cs.len() == 1 && self.ctoro(tgt.cs[0]).is_some_and(|c| c.nf == 0),
         );
-        let vk = VerifiedRecKFlag::verify(iprop, all.len(), tgt.ctors.len(), k_single, k)
-            .kmap(e, "k flag")?;
+        let vk = VRk::ver(ipr, all.len(), tgt.cs.len(), ks, k).km(e, "k flag")?;
         let rinp = RecTelescopeInput {
-            has_value_expr: decl.value_expr.is_some(),
+            has_value_expr: d.value_expr.is_some(),
             all_len: all.len(),
             num_params: np,
             ind_num_params: tgt.np,
@@ -3560,36 +3250,35 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
             num_minors: nmin,
             total_minors: tmin,
             rules_len: rules.len(),
-            target_ctors_len: tgt.ctors.len(),
-            ind_is_prop: iprop,
-            can_large_elim: idnz || sub_ok,
-            k_flag: vk.k_flag(),
-            k_single_ctor_zero_fields: k_single,
+            target_ctors_len: tgt.cs.len(),
+            ind_is_prop: ipr,
+            can_large_elim: idnz || sub,
+            k_flag: vk.v(),
+            k_single_ctor_zero_fields: ks,
         };
-        let emode =
-            validate_rec_telescope_and_elim(rinp, &decl.level_params, &tgt.decl.level_params)
-                .map_err(|err| {
-                    kerr(
-                        if matches!(err, IndCoreError::IllegalPropElim) {
-                            E_PELIM
-                        } else {
-                            e
-                        },
-                        "rec tele",
-                    )
-                })?;
-        let vle = VerifiedLargeElimProof::verify(
+        let emode = validate_rec_telescope_and_elim(rinp, &d.level_params, &tgt.d.level_params)
+            .map_err(|err| {
+                kerr(
+                    if matches!(err, IndCoreError::IllegalPropElim) {
+                        E_PELIM
+                    } else {
+                        e
+                    },
+                    "rec tele",
+                )
+            })?;
+        let vle = VLe::ver(
             !idnz,
             matches!(emode, RecElimMode::PropOnly),
             all.len(),
-            tgt.ctors.len(),
-            sub_ok,
+            tgt.cs.len(),
+            sub,
         )
-        .kmap(E_PELIM, "large elim")?;
-        let elvl = if vle.elim_into_prop() {
+        .km(E_PELIM, "large elim")?;
+        let elvl = if vle.v() {
             LId(0)
         } else {
-            self.levels.param(decl.level_params[0])?
+            self.lv.pm(d.level_params[0])?
         };
         for (
             &ec,
@@ -3598,169 +3287,155 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 nfields,
                 rhs: _,
             },
-        ) in tgt.ctors.iter().zip(rules)
+        ) in tgt.cs.iter().zip(rules)
         {
             req_k!(
-                ctor == ec && self.get_ctor_opt(ctor).kmap(e, "rule")?.nf == nfields,
+                ctor == ec && self.ctoro(ctor).km(e, "rule")?.nf == nfields,
                 e,
                 "rec rule"
             );
         }
-        self.ensure_sort(ty_k, 0)?;
-        let (ilpsk, rlpsk, iblock) = (
-            self.alloc_lps(&tgt.decl.level_params)?,
-            self.alloc_lps(&decl.level_params)?,
+        self.esort(tk, 0)?;
+        let (ilpsk, rlpsk, ib) = (
+            self.alps(&tgt.d.level_params)?,
+            self.alps(&d.level_params)?,
             all.iter().copied().collect::<Set<u32>>(),
         );
-        let (exp_ty, exp_rhss) = self.saved(|ch| {
-            let (pb, pfvs, _) = ch.open_ind_params_lvl(tgt.decl, e)?;
-            let (mut mb, mut mfvs, es, mut mnb, mut mnfvs, mut tspecs) = (
+        let (ety, erhss) = self.svd(|ch| {
+            let (pb, pfvs, _) = ch.oipl(tgt.d, e)?;
+            let (mut mb, mut mfvs, es, mut mnb, mut mnfvs, mut tsp) = (
                 Vec::with_capacity(all.len()),
                 Vec::with_capacity(all.len()),
-                ch.sort(elvl)?,
+                ch.sr(elvl)?,
                 Vec::new(),
                 Vec::new(),
-                Vec::with_capacity(tgt.ctors.len()),
+                Vec::with_capacity(tgt.cs.len()),
             );
             for &snm in all {
-                let s = ch.get_ind(snm, e)?;
-                let mt =
-                    ch.build_ind_major_pi(s.decl, snm, s.ni, &ilpsk, &pfvs, |_, _, _| Ok(es))?;
-                ch.push_binder(mt, &mut mb, &mut mfvs)?;
+                let s = ch.ind(snm, e)?;
+                let mt = ch.bimp(s.d, snm, s.ni, &ilpsk, &pfvs, |_, _, _| Ok(es))?;
+                ch.pb(mt, &mut mb, &mut mfvs)?;
             }
             for (sidx, &snm) in all.iter().enumerate() {
-                for &cnm in ch.get_ind(snm, e)?.ctors {
-                    let mty = ch.saved(|c2| {
-                        let (fb, ffvs, cc) = c2.open_rec_ctor_fields(cnm, &pfvs)?;
-                        let ihts = c2.collect_rec_ihs(
-                            &fb,
-                            &iblock,
-                            pfvs.len(),
-                            |c3, ex, rin, ridx, af| {
-                                let mi = all.iter().position(|&a| a == rin).kmap(e, "rec OOB")?;
-                                let b = c3.apps1(mfvs[mi], ridx, af)?;
-                                c3.mk_binders(ex, b, false)
-                            },
-                        )?;
+                for &cnm in ch.ind(snm, e)?.cs {
+                    let mty = ch.svd(|c2| {
+                        let (fb, ffvs, cc) = c2.orcf(cnm, &pfvs)?;
+                        let ihts = c2.crihs(&fb, &ib, pfvs.len(), |c3, ex, rin, ridx, af| {
+                            let mi = all.iter().position(|&a| a == rin).km(e, "rec OOB")?;
+                            let b = c3.ap1(mfvs[mi], ridx, af)?;
+                            c3.mkb(ex, b, false)
+                        })?;
                         let mut ihb = Vec::with_capacity(ihts.len());
                         for iht in ihts {
-                            let (iid, ifv) = c2.push_local(iht, None)?;
+                            let (iid, ifv) = c2.ploc(iht, None)?;
                             ihb.push((iid, ifv, iht));
                         }
-                        let (_, ra) = c2.whnf_app(cc, 0)?;
-                        let ridx = ra.get(pfvs.len()..).kmap(e, "ctor ret")?;
-                        let cp = c2.cnst_apps(cnm, ilpsk.clone(), &pfvs)?;
-                        let ca = c2.apps(cp, &ffvs)?;
-                        let mr = c2.apps1(mfvs[sidx], ridx, ca)?;
-                        let wih = c2.mk_binders(&ihb, mr, false)?;
-                        c2.mk_binders(&fb, wih, false)
+                        let (_, ra) = c2.wa(cc, 0)?;
+                        let ridx = ra.get(pfvs.len()..).km(e, "ctor ret")?;
+                        let cp = c2.cna(cnm, ilpsk.clone(), &pfvs)?;
+                        let ca = c2.aps(cp, &ffvs)?;
+                        let mr = c2.ap1(mfvs[sidx], ridx, ca)?;
+                        let wih = c2.mkb(&ihb, mr, false)?;
+                        c2.mkb(&fb, wih, false)
                     })?;
-                    let fv = ch.push_binder(mty, &mut mnb, &mut mnfvs)?;
+                    let fv = ch.pb(mty, &mut mnb, &mut mnfvs)?;
                     if sidx == tidx {
-                        tspecs.push((fv, cnm));
+                        tsp.push((fv, cnm));
                     }
                 }
             }
-            let suf =
-                ch.build_ind_major_pi(tgt.decl, tinm, tgt.ni, &ilpsk, &pfvs, |c2, idxs, mfv| {
-                    c2.apps1(mfvs[tidx], idxs, mfv)
-                })?;
+            let suf = ch.bimp(tgt.d, tinm, tgt.ni, &ilpsk, &pfvs, |c2, idxs, mfv| {
+                c2.ap1(mfvs[tidx], idxs, mfv)
+            })?;
             let pref: Vec<IndB> = pb.iter().chain(&mb).chain(&mnb).copied().collect();
-            let ety = ch.mk_binders(&pref, suf, false)?;
-            let erhs = tspecs
+            let ety = ch.mkb(&pref, suf, false)?;
+            let erhs = tsp
                 .iter()
                 .map(|&(mfv, cnm)| {
-                    let inner = ch.saved(|c2| {
-                        let (fb, ffvs, _) = c2.open_rec_ctor_fields(cnm, &pfvs)?;
-                        let iht = c2.collect_rec_ihs(
-                            &fb,
-                            &iblock,
-                            pfvs.len(),
-                            |c3, ex, rin, ridx, af| {
-                                let rcn = if rin == tinm {
-                                    decl.name
-                                } else {
-                                    c3.dag
-                                        .lookup_dotted_view(&format!("{}.rec", c3.disp(rin)))
-                                        .kmap(e, "no sib rec")?
-                                };
-                                let mut rc = c3.cnst(rcn, rlpsk.clone())?;
-                                for sl in [&pfvs[..], &mfvs[..], &mnfvs[..], ridx] {
-                                    rc = c3.apps(rc, sl)?;
-                                }
-                                let rc = c3.app(rc, af)?;
-                                c3.mk_binders(ex, rc, true)
-                            },
-                        )?;
-                        let ba = c2.apps(mfv, &ffvs)?;
-                        let ba = c2.apps(ba, &iht)?;
-                        c2.mk_binders(&fb, ba, true)
+                    let inner = ch.svd(|c2| {
+                        let (fb, ffvs, _) = c2.orcf(cnm, &pfvs)?;
+                        let iht = c2.crihs(&fb, &ib, pfvs.len(), |c3, ex, rin, ridx, af| {
+                            let rcn = if rin == tinm {
+                                d.name
+                            } else {
+                                c3.g.lookup_dotted_view(&format!("{}.rec", c3.dp(rin)))
+                                    .km(e, "no sib rec")?
+                            };
+                            let mut rc = c3.cn(rcn, rlpsk.clone())?;
+                            for sl in [&pfvs[..], &mfvs[..], &mnfvs[..], ridx] {
+                                rc = c3.aps(rc, sl)?;
+                            }
+                            let rc = c3.ap(rc, af)?;
+                            c3.mkb(ex, rc, true)
+                        })?;
+                        let ba = c2.aps(mfv, &ffvs)?;
+                        let ba = c2.aps(ba, &iht)?;
+                        c2.mkb(&fb, ba, true)
                     })?;
-                    ch.mk_binders(&pref, inner, true)
+                    ch.mkb(&pref, inner, true)
                 })
                 .collect::<KRes<Vec<_>>>()?;
             Ok((ety, erhs))
         })?;
-        req_k!(self.def_eq(ty_k, exp_ty, 0)?, e, "rec ty");
+        req_k!(self.deq(tk, ety, 0)?, e, "rec ty");
         let pmc = np.saturating_add(nm).saturating_add(nmin) as usize;
-        for (rule, &erhs) in rules.iter().zip(&exp_rhss) {
-            self.validate_expr_lps(rule.rhs, allowed_lps)?;
-            let rk = self.imp_e(rule.rhs, 0)?;
-            self.infer(rk, true, 0)?;
-            req_k!(self.def_eq(rk, erhs, 0)?, e, "rec rhs");
-            let lam_ok = self.saved(|ch| {
+        for (rule, &erhs) in rules.iter().zip(&erhss) {
+            self.vlps(rule.rhs, alps)?;
+            let rk = self.ie(rule.rhs, 0)?;
+            self.inf(rk, true, 0)?;
+            req_k!(self.deq(rk, erhs, 0)?, e, "rec rhs");
+            let lok = self.svd(|ch| {
                 let (mut ca, mut ce) = (rk, erhs);
                 for _ in 0..pmc.saturating_add(rule.nfields as usize) {
                     let (&KE::Lam(t1, b1), &KE::Lam(t2, b2)) = (ch.get(ca), ch.get(ce)) else {
                         return Ok(false);
                     };
-                    if !ch.def_eq(t1, t2, 0)? {
+                    if !ch.deq(t1, t2, 0)? {
                         return Ok(false);
                     }
-                    let (_, fv) = ch.push_local(t1, None)?;
-                    (ca, ce) = (ch.inst1(b1, fv)?, ch.inst1(b2, fv)?);
+                    let (_, fv) = ch.ploc(t1, None)?;
+                    (ca, ce) = (ch.i1(b1, fv)?, ch.i1(b2, fv)?);
                 }
-                ch.alpha_eq(ca, ce, 0)
+                ch.aeq(ca, ce, 0)
             })?;
-            req_k!(lam_ok, e, "rec alpha");
+            req_k!(lok, e, "rec alpha");
         }
-        self.run_decl(
-            decl,
-            DeclCheckPayload::Rec {
+        self.rd(
+            d,
+            Dcp::Rec {
                 inp: rinp,
-                rec_lps: &decl.level_params,
-                ind_lps: &tgt.decl.level_params,
+                rec_lps: &d.level_params,
+                ind_lps: &tgt.d.level_params,
                 ty_is_sort: true,
                 rules_verified: true,
             },
         )
     }
-    fn check_decl(&mut self, decl: &ExportDecl) -> KRes<VerifiedDeclSummary> {
-        use DeclCheckPayload as P;
+    fn cdecl(&mut self, d: &ExportDecl) -> KRes<Vs> {
         use DriverCoreError as DE;
-        for m in &mut self.decl_caches {
+        for m in &mut self.dc {
             m.clear();
         }
-        self.deq_cache.clear();
+        self.dq.clear();
         let lpc = check_export_dag_level_param_count_and_unique(
-            &decl.level_params,
-            self.limits.max_depth.max(MAX_NOSTD_EXPR_DEPTH),
+            &d.level_params,
+            self.lim.max_depth.max(MAX_NOSTD_EXPR_DEPTH),
         )
-        .kmap(E_ULP, "bad lps")?;
-        let allowed: Set<u32> = decl.level_params[..lpc].iter().copied().collect();
-        self.validate_expr_lps(decl.type_expr, &allowed)?;
-        if let Some(v) = decl.value_expr {
-            self.validate_expr_lps(v, &allowed)?;
+        .km(E_ULP, "bad lps")?;
+        let alw: Set<u32> = d.level_params[..lpc].iter().copied().collect();
+        self.vlps(d.type_expr, &alw)?;
+        if let Some(v) = d.value_expr {
+            self.vlps(v, &alw)?;
         }
-        let ty_k = self.imp_e(decl.type_expr, 0)?;
-        match decl.kind {
+        let tk = self.ie(d.type_expr, 0)?;
+        match d.kind {
             DK::Axiom => {
-                let (den, anm) = (self.ax_code(), self.disp(decl.name));
+                let (den, anm) = (self.axc(), self.dp(d.name));
                 let dig = self
-                    .dag
-                    .compute_transitive_decl_digest_by_id(decl.name)
+                    .g
+                    .compute_transitive_decl_digest_by_id(d.name)
                     .map_err(|e| kerr(den, e.message))?;
-                self.ensure_sort(ty_k, 0)?;
+                self.esort(tk, 0)?;
                 let pin = NOSTD_PINNED_PERMITTED_AXIOM_PINS
                     .iter()
                     .find(|&&(a, _)| a == anm);
@@ -3780,9 +3455,9 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                         },
                     )
                 })?;
-                self.run_decl_drv(
-                    decl,
-                    P::Axiom {
+                self.rdd(
+                    d,
+                    Dcp::Axiom {
                         ax_name_bytes: vax.name().as_bytes(),
                         actual_digest: vax.digest(),
                         ty_is_sort: true,
@@ -3790,74 +3465,73 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
                 )
                 .map_err(|e| match e {
                     DE::ForgedAxiomDigest | DE::ForbiddenAxiom => kerr(den, "bad ax"),
-                    o => self.map_drv(o),
+                    o => self.mdrv(o),
                 })
             }
             DK::Thm | DK::Def | DK::Opaque => {
-                let tl = self.ensure_sort(ty_k, 0)?;
-                if decl.kind == DK::Thm {
-                    req_k!(self.levels.is_zero(tl)?, E_TNP, "not Prop");
+                let tl = self.esort(tk, 0)?;
+                if d.kind == DK::Thm {
+                    req_k!(self.lv.z(tl)?, E_TNP, "not Prop");
                 }
-                let vk = self.imp_e(decl.value_expr.kmap(E_TY, "no val")?, 0)?;
-                let vt = self.infer(vk, true, 0)?;
-                let eq = self.def_eq(vt, ty_k, 0)?;
-                let pay = match decl.kind {
-                    DK::Thm => P::Thm {
+                let vk = self.ie(d.value_expr.km(E_TY, "no val")?, 0)?;
+                let vt = self.inf(vk, true, 0)?;
+                let eq = self.deq(vt, tk, 0)?;
+                let pay = match d.kind {
+                    DK::Thm => Dcp::Thm {
                         ty_is_sort: true,
                         ty_sort_level: tl.0,
                         level_fuel: 256,
                         has_value_expr: true,
                         val_ty_def_eq_ty: eq,
                     },
-                    DK::Opaque => P::Opaque {
+                    DK::Opaque => Dcp::Opaque {
                         ty_is_sort: true,
                         has_value_expr: true,
                         val_ty_def_eq_ty: eq,
                     },
-                    _ => P::Def {
+                    _ => Dcp::Def {
                         ty_is_sort: true,
                         has_value_expr: true,
                         val_ty_def_eq_ty: eq,
                     },
                 };
-                self.run_decl_drv(decl, pay).map_err(|e| match e {
+                self.rdd(d, pay).map_err(|e| match e {
                     DE::TheoremNotProp => kerr(E_TNP, "not Prop"),
                     DE::TypeMismatch => kerr(E_TY, "val mismatch"),
-                    o => self.map_drv(o),
+                    o => self.mdrv(o),
                 })
             }
             DK::Quot => {
-                let DD::Quot { quot_kind } = decl.detail else {
+                let DD::Quot { quot_kind: qk } = d.detail else {
                     return kfail(E_QUOT, "not Quot");
                 };
-                self.check_quot_decl(decl, quot_kind, ty_k)?;
-                let dqk = match quot_kind {
-                    QuotKind::Type => DriverQuotKind::Type,
-                    QuotKind::Ctor => DriverQuotKind::Ctor,
-                    QuotKind::Lift => DriverQuotKind::Lift,
-                    QuotKind::Ind => DriverQuotKind::Ind,
-                };
-                self.run_decl(
-                    decl,
-                    P::Quot {
-                        quot_kind: dqk,
-                        has_value_expr: decl.value_expr.is_some(),
+                self.cquot(d, qk, tk)?;
+                self.rd(
+                    d,
+                    Dcp::Quot {
+                        quot_kind: match qk {
+                            Qk::Type => DriverQuotKind::Type,
+                            Qk::Ctor => DriverQuotKind::Ctor,
+                            Qk::Lift => DriverQuotKind::Lift,
+                            Qk::Ind => DriverQuotKind::Ind,
+                        },
+                        has_value_expr: d.value_expr.is_some(),
                         quot_eq_single_ctor_valid: true,
                         ty_is_sort: true,
                         quot_shape_valid: true,
                     },
                 )
             }
-            DK::Ind => self.check_ind_decl(decl, ty_k),
-            DK::Ctor => self.check_ctor_decl(decl, ty_k),
-            DK::Rec => self.check_rec_decl(decl, ty_k, &allowed),
+            DK::Ind => self.cind(d, tk),
+            DK::Ctor => self.cctor(d, tk),
+            DK::Rec => self.crec(d, tk, &alw),
         }
     }
-    fn check_decl_with_ctx(&mut self, decl: &ExportDecl, scope: &str) -> KRes<VerifiedDeclSummary> {
-        self.check_decl(decl).map_err(|mut e| {
+    fn check_decl_with_ctx(&mut self, decl: &ExportDecl, scope: &str) -> KRes<Vs> {
+        self.cdecl(decl).map_err(|mut e| {
             e.message = format!(
                 "in {scope} `{}` ({}): {}",
-                self.disp(decl.name),
+                self.dp(decl.name),
                 decl.kind.as_str(),
                 e.message
             );
@@ -3865,74 +3539,67 @@ impl<'a, O: UnfoldObserver> KernelChecker<'a, O> {
         })
     }
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum VisitState {
-    Unvisited,
-    Visiting,
-    Visited,
+enum VS {
+    U,
+    I,
+    D,
 }
-
-pub(super) fn push_decl_detail_edges(
-    detail: &ExportDeclDetail,
-    decls: &mut Vec<u32>,
-    exprs: &mut Vec<u64>,
-) {
-    if let Some((_, all, ctors, _)) = detail.as_ind() {
-        decls.extend(all.iter().chain(ctors).copied());
-    } else if let Some((induct, _, _, _)) = detail.as_ctor() {
-        decls.push(induct);
-    } else if let Some((all, _, rules)) = detail.as_rec() {
-        decls.extend(all.iter().copied());
+pub(super) fn push_decl_detail_edges(det: &DD, ds: &mut Vec<u32>, es: &mut Vec<u64>) {
+    if let Some((_, all, cs, _)) = det.as_ind() {
+        ds.extend(all.iter().chain(cs).copied());
+    } else if let Some((ind, _, _, _)) = det.as_ctor() {
+        ds.push(ind);
+    } else if let Some((all, _, rs)) = det.as_rec() {
+        ds.extend(all.iter().copied());
         for &ExportRecRule {
             ctor,
             nfields: _,
             rhs,
-        } in rules
+        } in rs
         {
-            decls.push(ctor);
-            exprs.push(rhs);
+            ds.push(ctor);
+            es.push(rhs);
         }
     }
 }
-
 pub(super) fn collect_scc_block_deps<E: AstEnvView + ?Sized>(
     env: &E,
     rep: u32,
     rep_of: &Map<u32, u32>,
     bm: &Map<u32, Vec<u32>>,
-    skip_dep: impl Fn(u32) -> bool,
-    has_local: impl Fn(u32) -> bool,
-    require_all_ind: bool,
+    skip: impl Fn(u32) -> bool,
+    has_l: impl Fn(u32) -> bool,
+    all_ind: bool,
 ) -> KRes<Vec<u32>> {
     let ms = bm.get(&rep).cloned().unwrap_or_else(|| vec![rep]);
-    let is_im = |m: u32| {
+    let im = |m: u32| {
         env.get_decl_view(m)
             .is_some_and(|d| matches!(d.kind, DK::Ind | DK::Ctor | DK::Rec))
     };
     let is_ind = !ms.is_empty()
-        && if require_all_ind {
-            ms.iter().all(|&m| is_im(m))
+        && if all_ind {
+            ms.iter().all(|&m| im(m))
         } else {
-            ms.iter().any(|&m| is_im(m))
+            ms.iter().any(|&m| im(m))
         };
-    let (mut raw, mut extra_d, mut extra_e) = (Set::new(), Vec::new(), Vec::new());
+    let (mut raw, mut xd, mut xe) = (Set::new(), Vec::new(), Vec::new());
     for &m in &ms {
-        let decl = env.get_decl_view(m).kmap(E_UNK, "decl missing")?;
-        extra_e.push(decl.type_expr);
-        extra_e.extend(decl.value_expr);
-        push_decl_detail_edges(&decl.detail, &mut extra_d, &mut extra_e);
+        let d = env.get_decl_view(m).km(E_UNK, "decl missing")?;
+        xe.push(d.type_expr);
+        xe.extend(d.value_expr);
+        push_decl_detail_edges(&d.detail, &mut xd, &mut xe);
     }
-    raw.extend(extra_d);
-    for e in extra_e {
+    raw.extend(xd);
+    for e in xe {
         collect_expr_deps_in_env(env, e, true, &mut raw).map_err(|err| kerr(E_UNK, err.message))?;
     }
     let (mut dr, mut seen) = (Vec::with_capacity(raw.len()), Set::new());
     for dep in raw {
-        if skip_dep(dep) {
+        if skip(dep) {
             continue;
         }
-        req_k!(has_local(dep), E_UNK, "undecl dep");
+        req_k!(has_l(dep), E_UNK, "undecl dep");
         let drep = *rep_of.get(&dep).unwrap_or(&dep);
         if drep == rep {
             req_k!(is_ind, E_CYC, "self-cyclic");
@@ -3944,58 +3611,55 @@ pub(super) fn collect_scc_block_deps<E: AstEnvView + ?Sized>(
     }
     Ok(dr)
 }
-
 pub(super) fn run_topo_dfs<F: FnMut(u32) -> KRes<Vec<u32>>, D: Fn(u32) -> String>(
     roots: &[u32],
     rep_of: &Map<u32, u32>,
     bm: &Map<u32, Vec<u32>>,
-    max_decls: usize,
-    mut collect_deps: F,
+    max_d: usize,
+    mut cdeps: F,
     disp: D,
 ) -> KRes<Vec<Vec<u32>>> {
     let (mut st, mut out, mut tot) = (Map::new(), Vec::new(), 0usize);
     for &rn in roots {
         let rr = *rep_of.get(&rn).unwrap_or(&rn);
-        if st.get(&rr).copied().unwrap_or(VisitState::Unvisited) == VisitState::Visited {
+        if st.get(&rr).copied().unwrap_or(VS::U) == VS::D {
             continue;
         }
-        let rdeps = collect_deps(rr)?;
-        st.insert(rr, VisitState::Visiting);
+        let rdeps = cdeps(rr)?;
+        st.insert(rr, VS::I);
         let mut stk = vec![(rr, rdeps, 0usize)];
-        while let Some((rep, deps, next)) = stk.last_mut() {
-            if *next < deps.len() {
-                let nr = deps[*next];
-                *next += 1;
-                match st.get(&nr).copied().unwrap_or(VisitState::Unvisited) {
-                    VisitState::Visited => continue,
-                    VisitState::Visiting => return kfail(E_CYC, format!("cyclic `{}`", disp(nr))),
-                    VisitState::Unvisited => {
-                        let nd = collect_deps(nr)?;
-                        st.insert(nr, VisitState::Visiting);
+        while let Some((rep, deps, nx)) = stk.last_mut() {
+            if *nx < deps.len() {
+                let nr = deps[*nx];
+                *nx += 1;
+                match st.get(&nr).copied().unwrap_or(VS::U) {
+                    VS::D => continue,
+                    VS::I => return kfail(E_CYC, format!("cyclic `{}`", disp(nr))),
+                    VS::U => {
+                        let nd = cdeps(nr)?;
+                        st.insert(nr, VS::I);
                         stk.push((nr, nd, 0));
                     }
                 }
             } else {
                 let done = *rep;
                 stk.pop();
-                st.insert(done, VisitState::Visited);
+                st.insert(done, VS::D);
                 let ms = bm.get(&done).cloned().unwrap_or_else(|| vec![done]);
                 tot = tot.saturating_add(ms.len());
-                req_k!(tot <= max_decls, E_DLIM, "decl limit");
+                req_k!(tot <= max_d, E_DLIM, "decl limit");
                 out.push(ms);
             }
         }
     }
     Ok(out)
 }
-
 pub(super) fn push_unique(v: &mut Vec<u32>, x: u32) {
     if !v.contains(&x) {
         v.push(x);
     }
 }
-
-pub(super) fn scc_kind_rank(k: Option<ExportDeclKind>) -> u8 {
+pub(super) fn scc_kind_rank(k: Option<DK>) -> u8 {
     match k {
         Some(DK::Ind) => 0,
         Some(DK::Ctor) => 1,
@@ -4003,81 +3667,73 @@ pub(super) fn scc_kind_rank(k: Option<ExportDeclKind>) -> u8 {
         _ => 3,
     }
 }
-
 pub(super) fn map_driver_core_err(
     err: DriverCoreError,
-    limits: &KernelCheckLimits,
-    ax_code: &'static str,
+    lim: &Kl,
+    ax: &'static str,
     dm: bool,
-) -> NoStdKernelError {
+) -> Ne {
     use DriverCoreError as E;
     let d = |c| if dm { c } else { E_TY };
-    let code = match err {
-        E::DepthExceeded => E_DEPTH,
-        E::FuelExhausted | E::InvalidLimits => E_FUEL,
-        E::UniverseArityMismatch => E_UNIV,
-        E::InvalidNatLit => E_NAT,
-        E::UnboundBVar => E_BVAR,
-        E::UnknownConst => E_UNK,
-        E::NotAType => E_NTY,
-        E::NotAFunction => E_NFN,
-        E::TheoremNotProp => E_TNP,
-        E::ForbiddenAxiom | E::ForgedAxiomDigest => ax_code,
-        E::InvalidProj => E_PROJ,
-        E::IllegalPropElim => E_PELIM,
-        E::InvalidQuot => E_QUOT,
-        E::InvalidInd => E_IND,
-        E::UnpinnedNestedInductive => {
-            if dm {
-                E_DELTA_UNPINNED_NESTED_INDUCTIVE
-            } else {
-                E_IND
-            }
-        }
-        E::UnpinnedLiteralType => {
-            if dm {
-                E_NAT
-            } else {
-                E_IND
-            }
-        }
-        E::InvalidCtor | E::NonStrictlyPositive => E_CTOR,
-        E::InvalidRec => E_REC,
-        E::DuplicateLevelParam => E_ULP,
-        E::ArenaCapacityExceeded => E_ALLOC,
-        E::DeclLimitExceeded => E_DLIM,
-        E::DeltaBaseHashMismatch | E::DeltaBaseCountMismatch => d(E_DELTA_BASE_CLOSURE_MISMATCH),
-        E::DeltaDuplicateDecl => d(E_DELTA_DUPLICATE_DECL),
-        E::DeltaShadowsBaseDecl => d(E_DELTA_SHADOWS_BASE_DECL),
-        E::StatementBindingInvalid => d(E_NOSTD_OPTB_STMT_MISMATCH),
-        E::DeltaDagCycle => d(E_CYC),
-        E::TypeMismatch | E::InvalidDecl => E_TY,
-    };
     kerr(
-        code,
-        format!(
-            "driver({err:?}, s={}, d={})",
-            limits.max_steps, limits.max_depth
-        ),
+        match err {
+            E::DepthExceeded => E_DEPTH,
+            E::FuelExhausted | E::InvalidLimits => E_FUEL,
+            E::UniverseArityMismatch => E_UNIV,
+            E::InvalidNatLit => E_NAT,
+            E::UnboundBVar => E_BVAR,
+            E::UnknownConst => E_UNK,
+            E::NotAType => E_NTY,
+            E::NotAFunction => E_NFN,
+            E::TheoremNotProp => E_TNP,
+            E::ForbiddenAxiom | E::ForgedAxiomDigest => ax,
+            E::InvalidProj => E_PROJ,
+            E::IllegalPropElim => E_PELIM,
+            E::InvalidQuot => E_QUOT,
+            E::InvalidInd => E_IND,
+            E::UnpinnedNestedInductive => {
+                if dm {
+                    E_DELTA_UNPINNED_NESTED_INDUCTIVE
+                } else {
+                    E_IND
+                }
+            }
+            E::UnpinnedLiteralType => {
+                if dm {
+                    E_NAT
+                } else {
+                    E_IND
+                }
+            }
+            E::InvalidCtor | E::NonStrictlyPositive => E_CTOR,
+            E::InvalidRec => E_REC,
+            E::DuplicateLevelParam => E_ULP,
+            E::ArenaCapacityExceeded => E_ALLOC,
+            E::DeclLimitExceeded => E_DLIM,
+            E::DeltaBaseHashMismatch | E::DeltaBaseCountMismatch => {
+                d(E_DELTA_BASE_CLOSURE_MISMATCH)
+            }
+            E::DeltaDuplicateDecl => d(E_DELTA_DUPLICATE_DECL),
+            E::DeltaShadowsBaseDecl => d(E_DELTA_SHADOWS_BASE_DECL),
+            E::StatementBindingInvalid => d(E_NOSTD_OPTB_STMT_MISMATCH),
+            E::DeltaDagCycle => d(E_CYC),
+            E::TypeMismatch | E::InvalidDecl => E_TY,
+        },
+        format!("driver({err:?}, s={}, d={})", lim.max_steps, lim.max_depth),
     )
 }
-
-fn build_reachable_topo_multi(
-    dag: &ExportDag,
-    roots: &[u32],
-    limits: &KernelCheckLimits,
-) -> KRes<Vec<Vec<u32>>> {
+fn topo_multi(dag: &ExportDag, roots: &[u32], lim: &Kl) -> KRes<Vec<Vec<u32>>> {
     req_k!(!roots.is_empty(), E_UNK, "no roots");
     for &rn in roots {
-        dag.get_decl(rn).kmap(E_UNK, "root absent")?;
+        dag.get_decl(rn).km(E_UNK, "root absent")?;
     }
-    let (mut rep_of, mut bm, mut ind_bp): (
+    let (mut rep, mut bm, mut ibp): (
         Map<u32, u32>,
         Map<u32, Vec<u32>>,
         Map<u32, (Vec<u32>, Vec<u32>)>,
     ) = (Map::new(), Map::new(), Map::new());
     for &nm in dag.decl_order() {
-        let Some((_, all, ctors, _)) = dag.get_decl(nm).and_then(|d| d.detail.as_ind()) else {
+        let Some((_, all, cs, _)) = dag.get_decl(nm).and_then(|d| d.detail.as_ind()) else {
             continue;
         };
         let Some(&p) = all.first().filter(|_| {
@@ -4090,18 +3746,16 @@ fn build_reachable_topo_multi(
         }) else {
             continue;
         };
-        let (ball, ms) = ind_bp
-            .entry(p)
-            .or_insert_with(|| (all.to_vec(), Vec::new()));
+        let (ball, ms) = ibp.entry(p).or_insert_with(|| (all.to_vec(), Vec::new()));
         req_k!(ball.as_slice() == all, E_IND, "SCC");
         for &a in all {
             push_unique(ms, a);
         }
-        for &c in ctors {
+        for &c in cs {
             if dag
                 .get_decl(c)
                 .and_then(|d| d.detail.as_ctor())
-                .is_some_and(|(induct, _, _, _)| induct == nm)
+                .is_some_and(|(i, _, _, _)| i == nm)
             {
                 push_unique(ms, c);
             }
@@ -4111,17 +3765,17 @@ fn build_reachable_topo_multi(
         if let Some((all, _, _)) = dag.get_decl(nm).and_then(|d| d.detail.as_rec()) {
             if let Some((_, ms)) = all
                 .first()
-                .and_then(|p| ind_bp.get_mut(p))
+                .and_then(|p| ibp.get_mut(p))
                 .filter(|(b, _)| b.as_slice() == all)
             {
                 push_unique(ms, nm);
             }
         }
     }
-    for (p, (ball, mut ms)) in ind_bp {
+    for (p, (ball, mut ms)) in ibp {
         ms.sort_by_key(|&m| scc_kind_rank(dag.get_decl(m).map(|d| d.kind)));
         for &m in &ms {
-            let md = dag.get_decl(m).kmap(E_IND, "SCC")?;
+            let md = dag.get_decl(m).km(E_IND, "SCC")?;
             let ok = md
                 .detail
                 .as_ind()
@@ -4134,26 +3788,26 @@ fn build_reachable_topo_multi(
                     .detail
                     .as_ctor()
                     .is_some_and(|(i, _, _, _)| ball.contains(&i));
-            req_k!(ok && rep_of.insert(m, p).is_none(), E_IND, "SCC");
+            req_k!(ok && rep.insert(m, p).is_none(), E_IND, "SCC");
         }
         bm.insert(p, ms);
     }
     for &nm in dag.decl_order() {
-        if !rep_of.contains_key(&nm) {
-            rep_of.insert(nm, nm);
+        if !rep.contains_key(&nm) {
+            rep.insert(nm, nm);
             bm.insert(nm, vec![nm]);
         }
     }
     run_topo_dfs(
         roots,
-        &rep_of,
+        &rep,
         &bm,
-        limits.max_decls,
-        |rep| {
+        lim.max_decls,
+        |r| {
             collect_scc_block_deps(
                 dag,
-                rep,
-                &rep_of,
+                r,
+                &rep,
                 &bm,
                 |_| false,
                 |d| dag.get_decl(d).is_some(),
@@ -4163,90 +3817,59 @@ fn build_reachable_topo_multi(
         |id| dag.names().display(id),
     )
 }
-
-fn tally_decl_kind(
-    kind: DK,
-    disp: impl FnOnce() -> String,
-    thms: &mut usize,
-    defs: &mut usize,
-    axs: &mut Set<String>,
+fn tally_dk(
+    k: DK,
+    dp: impl FnOnce() -> String,
+    th: &mut usize,
+    df: &mut usize,
+    ax: &mut Set<String>,
 ) {
-    match kind {
-        DK::Thm => *thms += 1,
-        DK::Def | DK::Opaque => *defs += 1,
+    match k {
+        DK::Thm => *th += 1,
+        DK::Def | DK::Opaque => *df += 1,
         DK::Axiom => {
-            axs.insert(disp());
+            ax.insert(dp());
         }
         _ => {}
     }
 }
-
-fn ordered_permitted_axioms(axs: &Set<String>) -> Vec<String> {
+fn ord_axs(ax: &Set<String>) -> Vec<String> {
     NOSTD_PERMITTED_AXIOMS
         .iter()
-        .filter(|&&a| axs.contains(a))
+        .filter(|&&a| ax.contains(a))
         .map(|&a| a.to_string())
         .collect()
 }
-
-pub(super) fn axioms_from_mask(mask: u8) -> Vec<String> {
+pub(super) fn axioms_from_mask(m: u8) -> Vec<String> {
     NOSTD_PERMITTED_AXIOMS
         .iter()
-        .filter(|&&a| permitted_axiom_bit(a).is_some_and(|b| (mask & b) != 0))
+        .filter(|&&a| permitted_axiom_bit(a).is_some_and(|b| (m & b) != 0))
         .map(|&a| a.to_string())
         .collect()
 }
-
-pub fn check_export_dag_kernel(
-    dag: &ExportDag,
-    target_root: &str,
-    limits: &KernelCheckLimits,
-) -> Result<NoStdKernelReport, NoStdKernelError> {
-    check_export_dag_kernel_with_mode(dag, target_root, limits, KernelEvalMode::Standard)
+pub fn check_export_dag_kernel(dag: &ExportDag, r: &str, l: &Kl) -> KRes<Nkr> {
+    check_export_dag_kernel_with_mode(dag, r, l, Em::Standard)
 }
-
-pub fn check_export_dag_kernel_with_mode(
-    dag: &ExportDag,
-    target_root: &str,
-    limits: &KernelCheckLimits,
-    eval_mode: KernelEvalMode,
-) -> Result<NoStdKernelReport, NoStdKernelError> {
-    check_export_dag_kernel_with_observer(
-        dag,
-        target_root,
-        limits,
-        eval_mode,
-        &mut NoOpUnfoldObserver,
-    )
+pub fn check_export_dag_kernel_with_mode(dag: &ExportDag, r: &str, l: &Kl, m: Em) -> KRes<Nkr> {
+    check_export_dag_kernel_with_observer(dag, r, l, m, &mut NoOpUnfoldObserver)
 }
-
 pub fn check_export_dag_kernel_with_observer<O: UnfoldObserver>(
     dag: &ExportDag,
-    target_root: &str,
-    limits: &KernelCheckLimits,
-    eval_mode: KernelEvalMode,
-    observer: &mut O,
-) -> Result<NoStdKernelReport, NoStdKernelError> {
-    validate_limits(limits)?;
-    let rn = dag
-        .names()
-        .lookup_dotted(target_root)
-        .kmap(E_UNK, "root absent")?;
-    let topo = build_reachable_topo_multi(dag, &[rn], limits)?;
-    let mut ch = KernelChecker::from_parts(
-        KernelEnvSource::FullDag(dag),
-        *limits,
-        eval_mode,
-        observer,
-        None,
-        0,
-    );
+    root: &str,
+    l: &Kl,
+    m: Em,
+    o: &mut O,
+) -> KRes<Nkr> {
+    validate_limits(l)?;
+    let rn = dag.names().lookup_dotted(root).km(E_UNK, "root absent")?;
+    let topo = topo_multi(dag, &[rn], l)?;
+    let mut ch = KernelChecker::from_parts(Kes::FullDag(dag), *l, m, o, None, 0);
     let (mut cd, mut ct, mut cdf, mut axs) = (0, 0, 0, Set::new());
     for &nm in topo.iter().flatten() {
-        let d = dag.get_decl(nm).kmap(E_UNK, "decl missing")?;
+        let d = dag.get_decl(nm).km(E_UNK, "decl missing")?;
         ch.check_decl_with_ctx(d, "decl")?;
         cd += 1;
-        tally_decl_kind(
+        tally_dk(
             d.kind,
             || dag.names().display(nm),
             &mut ct,
@@ -4254,25 +3877,23 @@ pub fn check_export_dag_kernel_with_observer<O: UnfoldObserver>(
             &mut axs,
         );
     }
-    Ok(NoStdKernelReport {
-        target_root: target_root.to_string(),
+    Ok(Nkr {
+        target_root: root.to_string(),
         checked_decls: cd,
         checked_theorems: ct,
         checked_defs: cdf,
-        axioms_used: ordered_permitted_axioms(&axs),
+        axioms_used: ord_axs(&axs),
         steps_used: ch.steps,
         expr_nodes_allocated: ch.exprs.len(),
     })
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BaseCheckpointRoots<'a> {
     AllDeclsInDag,
     ReachableFrom(&'a [&'a str]),
 }
-
 pub struct BaseEnvCheckpoint {
-    closure_blake3: [u8; 32],
+    closure_blake3: B3,
     base_decl_names: Set<String>,
     verified_base_decl_ids: Set<u32>,
     sorted_base_decl_ids: Vec<u32>,
@@ -4280,8 +3901,8 @@ pub struct BaseEnvCheckpoint {
     base_axiom_masks: Map<u32, u8>,
     extra_base_names: Map<String, u32>,
     base_dag: ExportDag,
-    levels: FrozenLevelArena,
-    exprs: FrozenExprArena,
+    levels: FLA,
+    exprs: FEA,
     export_level_map: Map<u64, LId>,
     export_expr_map: Map<u64, EId>,
     closed_caches: Caches,
@@ -4293,17 +3914,15 @@ pub struct BaseEnvCheckpoint {
     checked_defs: usize,
     steps_used: u64,
 }
-
 impl_getters!(BaseEnvCheckpoint {
-    copy closure_blake3: [u8; 32],
+    copy closure_blake3: B3,
     copy checked_theorems: usize,
     copy checked_defs: usize,
     copy steps_used: u64,
     ref base_decl_names: Set<String>,
     ref axioms_used: [String],
 });
-
-impl BaseEnvCheckpoint {
+impl Bcp {
     pub fn base_decl_count(&self) -> usize {
         self.base_decl_names.len()
     }
@@ -4321,22 +3940,13 @@ impl BaseEnvCheckpoint {
         }
     }
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeltaVerifyPolicy {
-    pub target_root: Option<String>,
-    pub expected_statement: Option<OptionBNoStdExprAst>,
-    pub max_wire_bytes: usize,
-    pub limits: KernelCheckLimits,
-}
-
-impl DeltaVerifyPolicy {
+impl Dvp {
     pub const fn default_nostd() -> Self {
         Self {
             target_root: None,
             expected_statement: None,
             max_wire_bytes: MAX_DELTA_WIRE_BYTES,
-            limits: KernelCheckLimits::default_nostd(),
+            limits: Kl::default_nostd(),
         }
     }
     pub fn for_target_root(r: impl Into<String>) -> Self {
@@ -4345,41 +3955,25 @@ impl DeltaVerifyPolicy {
         p
     }
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BinaryDeltaKernelReport {
-    base_closure_blake3: [u8; 32],
-    delta_payload_blake3: [u8; 32],
-    target_root: Option<String>,
-    base_decl_count: usize,
-    delta_checked_decls: usize,
-    delta_checked_theorems: usize,
-    delta_checked_defs: usize,
-    axioms_used: Vec<String>,
-    target_axioms_used: Option<Vec<String>>,
-    meaning_closure_blake3: Option<[u8; 32]>,
-    steps_used: u64,
-    delta_expr_nodes_allocated: usize,
-    total_expr_nodes_in_env: usize,
-    delta_wire_bytes: usize,
+sealed_record! {
+    pub struct BinaryDeltaKernelReport {
+        copy base_closure_blake3: B3,
+        copy delta_payload_blake3: B3,
+        raw target_root: Option<String>,
+        copy base_decl_count: usize,
+        copy delta_checked_decls: usize,
+        copy delta_checked_theorems: usize,
+        copy delta_checked_defs: usize,
+        ref axioms_used: Vec<String> => [String],
+        raw target_axioms_used: Option<Vec<String>>,
+        copy meaning_closure_blake3: Option<B3>,
+        copy steps_used: u64,
+        copy delta_expr_nodes_allocated: usize,
+        copy total_expr_nodes_in_env: usize,
+        copy delta_wire_bytes: usize,
+    }
 }
-
-impl_getters!(BinaryDeltaKernelReport {
-    copy meaning_closure_blake3: Option<[u8; 32]>,
-    copy base_closure_blake3: [u8; 32],
-    copy delta_payload_blake3: [u8; 32],
-    copy base_decl_count: usize,
-    copy delta_checked_decls: usize,
-    copy delta_checked_theorems: usize,
-    copy delta_checked_defs: usize,
-    copy steps_used: u64,
-    copy delta_expr_nodes_allocated: usize,
-    copy total_expr_nodes_in_env: usize,
-    copy delta_wire_bytes: usize,
-    ref axioms_used: [String],
-});
-
-impl BinaryDeltaKernelReport {
+impl Bdr {
     pub fn target_axioms_used(&self) -> Option<&[String]> {
         self.target_axioms_used.as_deref()
     }
@@ -4387,53 +3981,37 @@ impl BinaryDeltaKernelReport {
         self.target_root.as_deref()
     }
 }
-
-fn validate_limits(limits: &KernelCheckLimits) -> KRes<()> {
-    let KernelCheckLimits {
+fn validate_limits(l: &Kl) -> KRes<()> {
+    let Kl {
         max_steps,
         max_depth,
         max_expr_nodes,
         max_decls,
-    } = *limits;
+    } = *l;
     validate_driver_limits(DriverLimits {
         max_steps,
         max_depth,
         max_expr_nodes,
         max_decls,
     })
-    .kmap(E_FUEL, "bad limits")
+    .km(E_FUEL, "bad limits")
 }
-
-fn chk_no_dbit(val: u64, bit: u64) -> KRes<()> {
-    req_k!((val & bit) == 0, E_ALLOC, "delta bit");
+fn no_dbit(v: u64, b: u64) -> KRes<()> {
+    req_k!((v & b) == 0, E_ALLOC, "delta bit");
     Ok(())
 }
-
-fn permitted_axiom_bit(name: &str) -> Option<u8> {
-    match name {
+fn permitted_axiom_bit(nm: &str) -> Option<u8> {
+    match nm {
         "propext" => Some(AXIOM_BIT_PROPEXT),
         "Classical.choice" => Some(AXIOM_BIT_CLASSICAL_CHOICE),
         "Quot.sound" => Some(AXIOM_BIT_QUOT_SOUND),
         _ => None,
     }
 }
-
-pub fn checkpoint_base_env(
-    n: &[u8],
-    r: BaseCheckpointRoots<'_>,
-    m: usize,
-    l: &KernelCheckLimits,
-) -> Result<BaseEnvCheckpoint, NoStdKernelError> {
-    checkpoint_base_env_with_mode(n, r, m, l, KernelEvalMode::Standard)
+pub fn checkpoint_base_env(n: &[u8], r: Bcr<'_>, m: usize, l: &Kl) -> KRes<Bcp> {
+    checkpoint_base_env_with_mode(n, r, m, l, Em::Standard)
 }
-
-pub fn checkpoint_base_env_with_mode(
-    n: &[u8],
-    r: BaseCheckpointRoots<'_>,
-    m: usize,
-    l: &KernelCheckLimits,
-    em: KernelEvalMode,
-) -> Result<BaseEnvCheckpoint, NoStdKernelError> {
+pub fn checkpoint_base_env_with_mode(n: &[u8], r: Bcr<'_>, m: usize, l: &Kl, em: Em) -> KRes<Bcp> {
     checkpoint_base_dag_with_mode(
         ExportDag::parse_ndjson(n, m).map_err(|e| kerr(e.code, e.message))?,
         r,
@@ -4441,111 +4019,93 @@ pub fn checkpoint_base_env_with_mode(
         em,
     )
 }
-
-pub fn checkpoint_base_dag(
-    d: ExportDag,
-    r: BaseCheckpointRoots<'_>,
-    l: &KernelCheckLimits,
-) -> Result<BaseEnvCheckpoint, NoStdKernelError> {
-    checkpoint_base_dag_with_mode(d, r, l, KernelEvalMode::Standard)
+pub fn checkpoint_base_dag(d: ExportDag, r: Bcr<'_>, l: &Kl) -> KRes<Bcp> {
+    checkpoint_base_dag_with_mode(d, r, l, Em::Standard)
 }
-
-pub fn checkpoint_base_dag_with_mode(
-    base_dag: ExportDag,
-    roots: BaseCheckpointRoots<'_>,
-    limits: &KernelCheckLimits,
-    eval_mode: KernelEvalMode,
-) -> Result<BaseEnvCheckpoint, NoStdKernelError> {
-    validate_limits(limits)?;
+pub fn checkpoint_base_dag_with_mode(bd: ExportDag, roots: Bcr<'_>, lim: &Kl, em: Em) -> KRes<Bcp> {
+    validate_limits(lim)?;
     let rids: Vec<u32> = match roots {
-        BaseCheckpointRoots::AllDeclsInDag => {
-            req_k!(!base_dag.decl_order().is_empty(), E_UNK, "empty DAG");
-            base_dag.decl_order().to_vec()
+        Bcr::AllDeclsInDag => {
+            req_k!(!bd.decl_order().is_empty(), E_UNK, "empty DAG");
+            bd.decl_order().to_vec()
         }
-        BaseCheckpointRoots::ReachableFrom(rs) => {
+        Bcr::ReachableFrom(rs) => {
             req_k!(!rs.is_empty(), E_UNK, "no roots");
             rs.iter()
-                .map(|&r| base_dag.names().lookup_dotted(r).kmap(E_UNK, "root absent"))
+                .map(|&r| bd.names().lookup_dotted(r).km(E_UNK, "root absent"))
                 .collect::<KRes<_>>()?
         }
     };
-    let topo = build_reachable_topo_multi(&base_dag, &rids, limits)?;
-    let (mut v_ids, mut b_names, mut extra, mut axs, mut c_thms, mut c_defs) =
+    let topo = topo_multi(&bd, &rids, lim)?;
+    let (mut vids, mut bnames, mut extra, mut axs, mut cth, mut cdf) =
         (Set::new(), Set::new(), Map::new(), Set::new(), 0, 0);
     let (lvls, exps, lmap, emap, cc, np, sp, ops, steps) = {
-        let mut ch = KernelChecker::from_parts(
-            KernelEnvSource::FullDag(&base_dag),
-            *limits,
-            eval_mode,
-            NoOpUnfoldObserver,
-            None,
-            0,
-        );
+        let mut ch =
+            KernelChecker::from_parts(Kes::FullDag(&bd), *lim, em, NoOpUnfoldObserver, None, 0);
         for &nm in topo.iter().flatten() {
-            let d = base_dag.get_decl(nm).kmap(E_UNK, "base missing")?;
-            chk_no_dbit(d.type_expr, DELTA_ID_BIT)?;
+            let d = bd.get_decl(nm).km(E_UNK, "base missing")?;
+            no_dbit(d.type_expr, DELTA_ID_BIT)?;
             if let Some(v) = d.value_expr {
-                chk_no_dbit(v, DELTA_ID_BIT)?;
+                no_dbit(v, DELTA_ID_BIT)?;
             }
             ch.check_decl_with_ctx(d, "base decl")?;
-            v_ids.insert(nm);
+            vids.insert(nm);
             for &id in core::iter::once(&nm).chain(&d.level_params) {
-                chk_no_dbit(id as u64, DELTA_NAME_BIT as u64)?;
-                let s = base_dag.names().display(id);
-                if base_dag.names().lookup_dotted(&s).is_none() {
+                no_dbit(id as u64, DELTA_NAME_BIT as u64)?;
+                let s = bd.names().display(id);
+                if bd.names().lookup_dotted(&s).is_none() {
                     extra.insert(s, id);
                 }
             }
-            let disp = base_dag.names().display(nm);
-            tally_decl_kind(d.kind, || disp.clone(), &mut c_thms, &mut c_defs, &mut axs);
-            b_names.insert(disp);
+            let dp = bd.names().display(nm);
+            tally_dk(d.kind, || dp.clone(), &mut cth, &mut cdf, &mut axs);
+            bnames.insert(dp);
         }
-        for &eid in ch.lmap.keys().chain(ch.emap.keys()) {
-            chk_no_dbit(eid, DELTA_ID_BIT)?;
+        for &eid in ch.lm.keys().chain(ch.emp.keys()) {
+            no_dbit(eid, DELTA_ID_BIT)?;
         }
         let (np, sp) = (
-            ch.n_nat.is_some_and(|n| v_ids.contains(&n)) && ch.is_pinned_builtin(false),
-            ch.n_str.is_some_and(|s| v_ids.contains(&s)) && ch.is_pinned_builtin(true),
+            ch.ns[0].is_some_and(|n| vids.contains(&n)) && ch.pbi(false),
+            ch.ns[3].is_some_and(|s| vids.contains(&s)) && ch.pbi(true),
         );
         let mut ops = [false; 8];
         if np {
             for (i, &(nm, _)) in NAT_OPS.iter().enumerate() {
-                ops[i] = base_dag
+                ops[i] = bd
                     .names()
                     .lookup_dotted(nm)
-                    .is_some_and(|id| v_ids.contains(&id))
-                    && ch.is_pinned_nat_op(i);
+                    .is_some_and(|id| vids.contains(&id))
+                    && ch.pno(i);
             }
         }
         (
-            ch.levels.freeze(),
-            ch.exprs.freeze(),
-            ch.lmap,
-            ch.emap,
-            ch.closed_caches,
+            ch.lv.frz(),
+            ch.exprs.frz(),
+            ch.lm,
+            ch.emp,
+            ch.cc,
             np,
             sp,
             ops,
             ch.steps,
         )
     };
-    let closure_blake3 =
-        compute_base_closure_blake3(&base_dag, &b_names).map_err(|e| kerr(e.code, e.message))?;
-    let axioms_used = ordered_permitted_axioms(&axs);
-    let base_permitted_axiom_mask = axioms_used
+    let cb3 = compute_base_closure_blake3(&bd, &bnames).map_err(|e| kerr(e.code, e.message))?;
+    let aused = ord_axs(&axs);
+    let bmask = aused
         .iter()
         .fold(0u8, |m, a| m | permitted_axiom_bit(a).unwrap_or(0));
-    let sorted_base_decl_ids = v_ids.iter().copied().collect();
-    let base_axiom_masks = compute_base_axiom_masks(&base_dag, &topo, &v_ids)?;
-    Ok(BaseEnvCheckpoint {
-        closure_blake3,
-        base_decl_names: b_names,
-        verified_base_decl_ids: v_ids,
-        sorted_base_decl_ids,
-        base_permitted_axiom_mask,
-        base_axiom_masks,
+    let sids = vids.iter().copied().collect();
+    let bam = base_ax_masks(&bd, &topo, &vids)?;
+    Ok(Bcp {
+        closure_blake3: cb3,
+        base_decl_names: bnames,
+        verified_base_decl_ids: vids,
+        sorted_base_decl_ids: sids,
+        base_permitted_axiom_mask: bmask,
+        base_axiom_masks: bam,
         extra_base_names: extra,
-        base_dag,
+        base_dag: bd,
         levels: lvls,
         exprs: exps,
         export_level_map: lmap,
@@ -4554,22 +4114,17 @@ pub fn checkpoint_base_dag_with_mode(
         nat_pin_ok: np,
         string_pin_ok: sp,
         nat_op_pin_ok: ops,
-        axioms_used,
-        checked_theorems: c_thms,
-        checked_defs: c_defs,
+        axioms_used: aused,
+        checked_theorems: cth,
+        checked_defs: cdf,
         steps_used: steps,
     })
 }
-
-fn compute_base_axiom_masks(
-    dag: &ExportDag,
-    topo: &[Vec<u32>],
-    verified: &Set<u32>,
-) -> KRes<Map<u32, u8>> {
-    let (mut masks, mut dc): (Map<u32, u8>, Map<u32, Vec<u32>>) = (Map::new(), Map::new());
-    for block in topo {
-        for &d in block {
-            let decl = dag.get_decl(d).kmap(E_UNK, "base missing")?;
+fn base_ax_masks(dag: &ExportDag, topo: &[Vec<u32>], ver: &Set<u32>) -> KRes<Map<u32, u8>> {
+    let (mut ms, mut dc): (Map<u32, u8>, Map<u32, Vec<u32>>) = (Map::new(), Map::new());
+    for blk in topo {
+        for &d in blk {
+            let decl = dag.get_decl(d).km(E_UNK, "base missing")?;
             let mut raw = Set::new();
             for eid in core::iter::once(decl.type_expr).chain(decl.value_expr) {
                 collect_expr_deps_in_env(dag, eid, false, &mut raw)
@@ -4577,41 +4132,40 @@ fn compute_base_axiom_masks(
             }
             let deps: Vec<u32> = raw
                 .into_iter()
-                .filter(|dep| *dep != d && verified.contains(dep))
+                .filter(|x| *x != d && ver.contains(x))
                 .collect();
             let sm = if decl.kind == DK::Axiom {
-                permitted_axiom_bit(&dag.names().display(d)).kmap(E_FAX, "bad ax")?
+                permitted_axiom_bit(&dag.names().display(d)).km(E_FAX, "bad ax")?
             } else {
                 0
             };
             let init = deps
                 .iter()
-                .fold(sm, |m, dep| m | masks.get(dep).copied().unwrap_or(0));
-            masks.insert(d, init);
+                .fold(sm, |m, x| m | ms.get(x).copied().unwrap_or(0));
+            ms.insert(d, init);
             dc.insert(d, deps);
         }
-        if block.len() <= 1 {
+        if blk.len() <= 1 {
             continue;
         }
-        while block.iter().fold(false, |ch, &d| {
+        while blk.iter().fold(false, |ch, &d| {
             let m = dc
                 .get(&d)
                 .map_or(&[][..], Vec::as_slice)
                 .iter()
-                .fold(masks.get(&d).copied().unwrap_or(0), |a, dep| {
-                    a | masks.get(dep).copied().unwrap_or(0)
+                .fold(ms.get(&d).copied().unwrap_or(0), |a, x| {
+                    a | ms.get(x).copied().unwrap_or(0)
                 });
-            if masks.get(&d) != Some(&m) {
-                masks.insert(d, m);
+            if ms.get(&d) != Some(&m) {
+                ms.insert(d, m);
                 true
             } else {
                 ch
             }
         }) {}
     }
-    Ok(masks)
+    Ok(ms)
 }
-
 mod delta_verify;
 pub use delta_verify::{
     derive_delta_meaning_closure_blake3, verify_binary_delta_export,
@@ -4620,58 +4174,30 @@ pub use delta_verify::{
     DeltaCodeBinding, DELTA_MEANING_CLOSURE_DOMAIN, E_DELTA_CODE_BINDING_MISMATCH,
     E_DELTA_CODE_NOT_REFERENCED, E_DELTA_MEANING_CLOSURE_MISMATCH,
 };
-
-impl crate::ports::NoStdLeanKernel {
-    pub fn checkpoint_base_env(
-        &self,
-        n: &[u8],
-        r: BaseCheckpointRoots<'_>,
-        m: usize,
-        l: &KernelCheckLimits,
-    ) -> Result<BaseEnvCheckpoint, NoStdKernelError> {
-        checkpoint_base_env_with_mode(n, r, m, l, self.eval_mode())
-    }
-    pub fn checkpoint_base_dag(
-        &self,
-        d: ExportDag,
-        r: BaseCheckpointRoots<'_>,
-        l: &KernelCheckLimits,
-    ) -> Result<BaseEnvCheckpoint, NoStdKernelError> {
-        checkpoint_base_dag_with_mode(d, r, l, self.eval_mode())
-    }
-    pub fn verify_binary_delta_export(
-        &self,
-        b: &BaseEnvCheckpoint,
-        d: &[u8],
-        p: &DeltaVerifyPolicy,
-    ) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
-        verify_binary_delta_export_with_mode(b, d, p, self.eval_mode())
-    }
-    pub fn verify_binary_delta_export_with_observer<O: UnfoldObserver>(
-        &self,
-        b: &BaseEnvCheckpoint,
-        d: &[u8],
-        p: &DeltaVerifyPolicy,
-        o: &mut O,
-    ) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
-        verify_binary_delta_export_with_observer(b, d, p, self.eval_mode(), o)
-    }
-    pub fn verify_binary_delta_export_with_code_binding(
-        &self,
-        b: &BaseEnvCheckpoint,
-        d: &[u8],
-        p: &DeltaVerifyPolicy,
-        bd: &DeltaCodeBinding,
-        c: &[u8],
-    ) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
-        verify_binary_delta_export_with_code_binding(b, d, p, self.eval_mode(), bd, c)
-    }
-    pub fn verify_delta_against_base_checkpoint(
-        &self,
-        b: &BaseEnvCheckpoint,
-        d: &[u8],
-        p: &DeltaVerifyPolicy,
-    ) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
-        self.verify_binary_delta_export(b, d, p)
-    }
+macro_rules! fwd_k {
+    ($($m:ident $(<$g:ident: $b:path>)? ($($a:ident : $t:ty),*) -> $r:ty => $f:ident ($($p:ident),* ; $($q:ident),*));+ $(;)?) => {
+        impl crate::ports::NoStdLeanKernel {
+            $(pub fn $m$(<$g: $b>)?(&self, $($a: $t),*) -> KRes<$r> {
+                $f($($p,)* self.eval_mode() $(, $q)*)
+            })+
+        }
+    };
 }
+fwd_k!(
+    checkpoint_base_env(n: &[u8], r: Bcr<'_>, m: usize, l: &Kl) -> Bcp
+        => checkpoint_base_env_with_mode(n, r, m, l ; );
+    checkpoint_base_dag(d: ExportDag, r: Bcr<'_>, l: &Kl) -> Bcp
+        => checkpoint_base_dag_with_mode(d, r, l ; );
+    verify_binary_delta_export(b: &Bcp, d: &[u8], p: &Dvp) -> Bdr
+        => verify_binary_delta_export_with_mode(b, d, p ; );
+    verify_binary_delta_export_with_observer<O: UnfoldObserver>(
+        b: &Bcp, d: &[u8], p: &Dvp, o: &mut O
+    ) -> Bdr
+        => verify_binary_delta_export_with_observer(b, d, p ; o);
+    verify_binary_delta_export_with_code_binding(
+        b: &Bcp, d: &[u8], p: &Dvp, bd: &DeltaCodeBinding, c: &[u8]
+    ) -> Bdr
+        => verify_binary_delta_export_with_code_binding(b, d, p ; bd, c);
+    verify_delta_against_base_checkpoint(b: &Bcp, d: &[u8], p: &Dvp) -> Bdr
+        => verify_binary_delta_export_with_mode(b, d, p ; );
+);
