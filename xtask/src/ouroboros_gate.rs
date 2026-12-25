@@ -50,7 +50,7 @@ pub const FLAKE_OUROBOROS_LEAN_MODULE: &str = "NobleOuroborosDagFunctor";
 
 pub const WORKFLOW_DDC_BOOTSTRAP_REL: &str = "workflows/noble-ddc-bootstrap.ncl";
 
-pub const OUROBOROS_STORE_TCB_NODES_MIN: usize = 34;
+pub const OUROBOROS_STORE_TCB_NODES_MIN: usize = 40;
 pub const OUROBOROS_COMPILE_FAIL_MIN: usize = 8;
 
 pub const REQUIRED_LEAN_THEOREMS: &[&str] = &[
@@ -90,6 +90,12 @@ pub const REQUIRED_LEAN_THEOREMS: &[&str] = &[
     "ouroboros_34node_manifest_fixed_point",
     "neg_ouroboros_seal_wrong_isa_or_oob_sym_refuted",
     "neg_ouroboros_34node_missing_node_refuted",
+    "ouroboros_40node_store_dag_blake3_hotswap_exact",
+    "ouroboros_verus_ssa_definit_shiftleft_equiv",
+    "ouroboros_gen9_multi_isa_chain_sound",
+    "ouroboros_40node_manifest_fixed_point",
+    "neg_ouroboros_ssa_uninit_or_interleaved_abi_refuted",
+    "neg_ouroboros_40node_missing_node_refuted",
 ];
 
 pub const REQUIRED_VERUS_FUNCTIONS: &[&str] = &[

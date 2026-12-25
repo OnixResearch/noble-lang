@@ -20,17 +20,17 @@
   },
   "loc_ceilings": {
     "noble_pcc_prod_loc": {
-      "ceiling": 755,
+      "ceiling": 524,
       "max_unclaimed_headroom": 50
     },
     "unverified_tcb_prod_loc": {
-      "ceiling": 2870,
+      "ceiling": 2240,
       "max_unclaimed_headroom": 50
     }
   },
   "proof_floors": {
-    "compile_fail_proofs_min": 50,
+    "compile_fail_proofs_min": 51,
     "type_tripwires_min": 25,
-    "ouroboros_store_tcb_nodes_min": 34
+    "ouroboros_store_tcb_nodes_min": 40
   }
 }

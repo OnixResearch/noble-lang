@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 2780;
+pub const MIN_VERIFIED_COUNT: u64 = 2810;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -410,6 +410,18 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::page_size",
     "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::aligned_len",
     "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::digest",
+    "lib::ssa_definit_core::verify_ssa_buffers_first_abi",
+    "lib::ssa_definit_core::verify_ssa_definit_step",
+    "lib::ssa_definit_core::verify_ssa_branch_definit_join",
+    "lib::ssa_definit_core::lemma_ssa_interleaved_abi_rejected",
+    "lib::ssa_definit_core::lemma_ssa_uninitialized_read_rejected",
+    "lib::ssa_definit_core::lemma_ssa_branch_only_init_not_in_join",
+    "lib::ssa_definit_core::lemma_ssa_nesting_overflow_rejected",
+    "lib::ssa_definit_core::VerifiedSsaDefInitWitness::joined_mask",
+    "lib::ssa_definit_core::VerifiedSsaDefInitWitness::then_mask",
+    "lib::ssa_definit_core::VerifiedSsaDefInitWitness::else_mask",
+    "lib::ssa_definit_core::VerifiedSsaDefInitWitness::nesting_depth",
+    "lib::ssa_definit_core::VerifiedSsaDefInitWitness::max_nesting",
     "lib::text_early_cutoff::Blake3HasherNoStd::default",
     "lib::text_early_cutoff::Blake3HasherNoStd::new",
     "lib::text_early_cutoff::Blake3HasherNoStd::update",

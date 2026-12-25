@@ -2638,6 +2638,22 @@
       "sha256": "44b8baf9a884fb7e841f85937ae0c26ef6483c2f64d5d10f81c1da68458b76a7",
       "source": "crates/noble-pcc-core/src/sip_loader.rs"
     },
+    "lib::ssa_definit_core::MAX_SSA_NESTING_DEPTH": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const MAX_SSA_NESTING_DEPTH: u8 = 64u8;",
+      "sha256": "19afe40b4aff6fa58fdbaa50083a39bd87678c392e3aba44a1cee9aa00822464",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::SSA_MASK_SLOTS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SSA_MASK_SLOTS: u8 = 64u8;",
+      "sha256": "44b9dcb62c555cb947541de2e6c459aa1dec53baa05a6b971ac0acee0efd581e",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
     "lib::store_link_core::STORE_A64_BRK0": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -11959,6 +11975,170 @@
       "signature": "pub fn validate_sip_contract(c: &SipContract) -> Result<(), SipLoaderError>",
       "source": "crates/noble-pcc-core/src/sip_loader.rs"
     },
+    "lib::ssa_definit_core::VerifiedSsaDefInitWitness::else_mask": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_ssa_witness_else_mask(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "df0e8aa1b3d470862b0fd98d7b1f7c901a498fc0144e5601cb82bf690659cac2",
+      "signature": "pub const fn else_mask(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::VerifiedSsaDefInitWitness::joined_mask": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_ssa_witness_joined_mask(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "426e8f97102e7dde2b5c0ac3796182346ca2761e2def79492b5b8601344cc1d8",
+      "signature": "pub const fn joined_mask(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::VerifiedSsaDefInitWitness::max_nesting": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_ssa_witness_max_nesting(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ba190a62017d48bbc000151180c41b1d5733d5d950e3ea1e093074cb12c3f2f0",
+      "signature": "pub const fn max_nesting(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::VerifiedSsaDefInitWitness::nesting_depth": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_ssa_witness_nesting_depth(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ee3d8a2c8778d23469e0d51d9136706673ddc237b92662750b44e8e814da6912",
+      "signature": "pub const fn nesting_depth(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::VerifiedSsaDefInitWitness::then_mask": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_ssa_witness_then_mask(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "76eb2edf4487978e9ba667dce345c20323cf50dc6e0d2fb361fe51f6c0d5cbed",
+      "signature": "pub const fn then_mask(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::lemma_ssa_branch_only_init_not_in_join": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_mask_has_slot(then_mask & else_mask, slot),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "slot < SSA_MASK_SLOTS, spec_mask_has_slot(then_mask, slot) != spec_mask_has_slot(else_mask, slot),"
+      ],
+      "sha256": "2ee00d8169d7172704448fd5f1244c8c833c1544a1e642a6899c1fc41bf77fed",
+      "signature": "pub proof fn lemma_ssa_branch_only_init_not_in_join( then_mask: u64, else_mask: u64, slot: u8, )",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::lemma_ssa_interleaved_abi_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_buffers_first_abi(param_is_buf), forall|buf_count: int| !#[trigger] spec_buffers_first_prefix(param_is_buf, buf_count),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "0 <= scalar_idx < buf_idx < param_is_buf.len(), !param_is_buf[scalar_idx], param_is_buf[buf_idx],"
+      ],
+      "sha256": "becdfa177221721541f57bce5eb6b54bd5680af4a7f72c4132d3aa128937401b",
+      "signature": "pub proof fn lemma_ssa_interleaved_abi_rejected( param_is_buf: Seq<bool>, scalar_idx: int, buf_idx: int, )",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::lemma_ssa_nesting_overflow_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_ssa_branch_join_valid(nesting_depth, max_nesting),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "nesting_depth > max_nesting || max_nesting > MAX_SSA_NESTING_DEPTH,"
+      ],
+      "sha256": "e979dbc1ed252005bda4178ff211f0ea30fa4561dbf22b887451ad15bf471d7c",
+      "signature": "pub proof fn lemma_ssa_nesting_overflow_rejected( nesting_depth: u8, max_nesting: u8, )",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::lemma_ssa_uninitialized_read_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "(read_mask & !def_mask) != 0u64, !spec_ssa_definit_step_valid(def_mask, read_mask, write_slot),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "uninit_slot < SSA_MASK_SLOTS, spec_mask_has_slot(read_mask, uninit_slot), !spec_mask_has_slot(def_mask, uninit_slot),"
+      ],
+      "sha256": "7c306b14ee54f9bc33099b32b95157f59910267565d4b7813bbd041ac3cfc3a1",
+      "signature": "pub proof fn lemma_ssa_uninitialized_read_rejected( def_mask: u64, read_mask: u64, write_slot: u8, uninit_slot: u8, )",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::verify_ssa_branch_definit_join": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_ssa_branch_join_valid(nesting_depth, max_nesting), match res { Ok(w) => { max_nesting <= MAX_SSA_NESTING_DEPTH && nesting_depth <= max_nesting && nesting_depth <= MAX_SSA_NESTING_DEPTH && spec_ssa_witness_joined_mask(w) == (then_mask & else_mask) && spec_ssa_witness_then_mask(w) == then_mask && spec_ssa_witness_else_mask(w) == else_mask && spec_ssa_witness_nesting_depth(w) == nesting_depth && spec_ssa_witness_max_nesting(w) == max_nesting && (spec_ssa_witness_joined_mask(w) & !then_mask) == 0u64 && (spec_ssa_witness_joined_mask(w) & !else_mask) == 0u64 && (forall|s: u8| s < SSA_MASK_SLOTS ==> ( #[trigger] spec_mask_has_slot(spec_ssa_witness_joined_mask(w), s) <==> (spec_mask_has_slot(then_mask, s) && spec_mask_has_slot(else_mask, s)) )) }, Err(SsaDefInitCoreError::InvalidMaxNesting) => { max_nesting > MAX_SSA_NESTING_DEPTH }, Err(SsaDefInitCoreError::NestingDepthExceeded) => { max_nesting <= MAX_SSA_NESTING_DEPTH && nesting_depth > max_nesting }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "2ff33f8868184d3c5ace9e81f7105ea77cb99a9c42996631b960d790ca02b43b",
+      "signature": "pub fn verify_ssa_branch_definit_join( then_mask: u64, else_mask: u64, nesting_depth: u8, max_nesting: u8, ) -> Result<VerifiedSsaDefInitWitness, SsaDefInitCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::verify_ssa_buffers_first_abi": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_buffers_first_abi(param_is_buf@), match res { Ok(buf_count) => { buf_count <= param_is_buf@.len() && spec_buffers_first_abi(param_is_buf@) && spec_buffers_first_prefix(param_is_buf@, buf_count as int) }, Err(SsaDefInitCoreError::InterleavedAbiParams) => { !spec_buffers_first_abi(param_is_buf@) && (exists|scalar_idx: int, buf_idx: int| 0 <= scalar_idx < buf_idx < param_is_buf@.len() && !#[trigger] param_is_buf@[scalar_idx] && #[trigger] param_is_buf@[buf_idx]) }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "cb8bd3d288cd1eb9d6bfc6f30a5638bd0fdf6679496abe3fd642d2acc500b173",
+      "signature": "pub fn verify_ssa_buffers_first_abi(param_is_buf: &[bool]) -> Result<usize, SsaDefInitCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::verify_ssa_definit_step": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_ssa_definit_step_valid(def_mask, read_mask, write_slot), match res { Ok(next_mask) => { (read_mask & !def_mask) == 0u64 && write_slot < SSA_MASK_SLOTS && next_mask == (def_mask | (1u64 << (write_slot as u64))) && (forall|s: u8| s < SSA_MASK_SLOTS && #[trigger] spec_mask_has_slot(read_mask, s) ==> spec_mask_has_slot(def_mask, s)) && spec_mask_has_slot(next_mask, write_slot) && (forall|s: u8| s < SSA_MASK_SLOTS && #[trigger] spec_mask_has_slot(def_mask, s) ==> spec_mask_has_slot(next_mask, s)) && (forall|s: u8| s < SSA_MASK_SLOTS && s != write_slot ==> #[trigger] spec_mask_has_slot(next_mask, s) == spec_mask_has_slot(def_mask, s)) }, Err(SsaDefInitCoreError::UninitializedRegisterRead) => { (read_mask & !def_mask) != 0u64 && (exists|s: u8| s < SSA_MASK_SLOTS && #[trigger] spec_mask_has_slot(read_mask, s) && !spec_mask_has_slot(def_mask, s)) }, Err(SsaDefInitCoreError::WriteSlotOutOfRange) => { (read_mask & !def_mask) == 0u64 && write_slot >= SSA_MASK_SLOTS }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b9258ecb62a25b9e15b4873082019da13cc65996a8ed1b8827806cd40a7eca26",
+      "signature": "pub fn verify_ssa_definit_step( def_mask: u64, read_mask: u64, write_slot: u8, ) -> Result<u64, SsaDefInitCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
     "lib::store_link_core::check_entry_hotswap_subsumption": {
       "attributes": [
         "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_entry_subsumes(new_entry, old_entry), match res { Ok(()) => spec_entry_subsumes(new_entry, old_entry), Err(StoreDagCoreError::HotswapContractMismatch) => { !spec_contract_id_eq(new_entry.contract_id, old_entry.contract_id) }, Err(StoreDagCoreError::HotswapCapEscalation) => { (new_entry.cap_mask & !old_entry.cap_mask) != 0u64 }, Err(StoreDagCoreError::HotswapStackWidened) => { new_entry.stack_bound_bytes > old_entry.stack_bound_bytes }, Err(_) => false, }, ) )]"
@@ -18667,6 +18847,66 @@
       "definition": "pub open spec fn spec_valid_migration_trace(trace: Seq<SipRunState>) -> bool { forall|i: int| #![trigger trace[i]] 0 <= i < trace.len() - 1 ==> spec_migration_step_allowed(trace[i], trace[i + 1]) }",
       "sha256": "8929c483ec4cb9bde215d607293b784687d0bf04787221503a42fa042befc2ce",
       "source": "crates/noble-pcc-core/src/sip_loader.rs"
+    },
+    "lib::ssa_definit_core::spec_buffers_first_abi": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_buffers_first_abi(param_is_buf: Seq<bool>) -> bool { forall|i: int, j: int| 0 <= i < j < param_is_buf.len() && !#[trigger] param_is_buf[i] ==> !#[trigger] param_is_buf[j] }",
+      "sha256": "67ea45e5835c41d760794fec03d5d2da023f4ac881e534cd2a873496536a8ac4",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::spec_buffers_first_prefix": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_buffers_first_prefix(param_is_buf: Seq<bool>, buf_count: int) -> bool { 0 <= buf_count <= param_is_buf.len() && (forall|i: int| 0 <= i < buf_count ==> #[trigger] param_is_buf[i]) && (forall|j: int| buf_count <= j < param_is_buf.len() ==> !#[trigger] param_is_buf[j]) }",
+      "sha256": "59345fcf37c0c3b9f1fde8a697eb21213756fd72728a818b2ad6b18c1babeeab",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::spec_mask_has_slot": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_mask_has_slot(mask: u64, slot: u8) -> bool { slot < SSA_MASK_SLOTS && ((mask >> (slot as u64)) & 1u64) != 0u64 }",
+      "sha256": "b7219bd177fc8e5dec3ab806f9fc0525db9db25af56f06abec6b366604afc64f",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::spec_ssa_branch_join_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_ssa_branch_join_valid(nesting_depth: u8, max_nesting: u8) -> bool { max_nesting <= MAX_SSA_NESTING_DEPTH && nesting_depth <= max_nesting }",
+      "sha256": "41ce0334b1bf165f6038945bcb7b9050a92485fa04f7c7210876244e13694500",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::spec_ssa_definit_step_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_ssa_definit_step_valid(def_mask: u64, read_mask: u64, write_slot: u8) -> bool { (read_mask & !def_mask) == 0u64 && write_slot < SSA_MASK_SLOTS }",
+      "sha256": "8319c0e6464cfd6278fc89c4a284d44562ec07f0262f2116a8b85d38388a07f2",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::spec_ssa_witness_else_mask": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_ssa_witness_else_mask(w: VerifiedSsaDefInitWitness) -> u64 { w.else_mask }",
+      "sha256": "f6ace76a5317cd5bffdc384bc1f527d84a57ef3ec4b4b9c1d62003899c5f4f79",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::spec_ssa_witness_joined_mask": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_ssa_witness_joined_mask(w: VerifiedSsaDefInitWitness) -> u64 { w.joined_mask }",
+      "sha256": "02af0c89f56f2a58f961020d44b03dcbab8ae6259aa226637ab4c03cfbd04823",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::spec_ssa_witness_max_nesting": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_ssa_witness_max_nesting(w: VerifiedSsaDefInitWitness) -> u8 { w.max_nesting }",
+      "sha256": "7c2c4f54080188a70d39e235fbad7521b577d8e1fc767b59253d402f0067b77c",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::spec_ssa_witness_nesting_depth": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_ssa_witness_nesting_depth(w: VerifiedSsaDefInitWitness) -> u8 { w.nesting_depth }",
+      "sha256": "cb5e2607e1989b2a937765d3fcff167dbbf1ec5a6744eb2481d3b12f329e58c9",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
+    },
+    "lib::ssa_definit_core::spec_ssa_witness_then_mask": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_ssa_witness_then_mask(w: VerifiedSsaDefInitWitness) -> u64 { w.then_mask }",
+      "sha256": "d11f0a53777a82bca0b139579a16a2702867b5d0333382d294119799f61c3975",
+      "source": "crates/noble-pcc-elf-core/src/ssa_definit_core.rs"
     },
     "lib::store_link_core::spec_a64_trampoline_valid": {
       "attributes": [],

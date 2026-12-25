@@ -20,7 +20,8 @@ pub use noble_pcc_elf_core::{
     lean_kernel_level_core, lean_kernel_whnf_core, linked_window_core, meta_audit_core,
     nld1_nfat_core, npkg_header_core, npkg_v3_seal_core, nssa_merkle_core, optb_stmt_core,
     option_b_ndjson_core, ouroboros_binding_core, pqc_lms_core, receipt_admit_core,
-    store_link_core, tcb_parsers, text_early_cutoff, vc_cert_checker_core, wx_hotswap_core,
+    ssa_definit_core, store_link_core, tcb_parsers, text_early_cutoff, vc_cert_checker_core,
+    wx_hotswap_core,
 };
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/admission_core.rs"] pub mod admission_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/binary_delta_core.rs"] pub mod binary_delta_core;
@@ -49,6 +50,7 @@ pub mod mesh_proto;
 pub mod pvh_pt_audit;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/receipt_admit_core.rs"] pub mod receipt_admit_core;
 pub mod sip_loader;
+#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/ssa_definit_core.rs"] pub mod ssa_definit_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/store_link_core.rs"] pub mod store_link_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/tcb_parsers/mod.rs"] pub mod tcb_parsers;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/text_early_cutoff.rs"] pub mod text_early_cutoff;
