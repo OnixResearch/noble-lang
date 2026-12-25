@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! Standalone Out-of-Tree PCC Witness Checker CLI (`noble-witness-check`).
-use std::{fs, path::PathBuf};
-use noble_pcc::{cli::cli_arg_val_checked, pcc_elf::{ToolchainSearchEnv, NOBLE_TOOLCHAIN_DIR_ENV}};
+use std::{fs, path::PathBuf}; use noble_pcc::{cli::cli_arg_val_checked, pcc_elf::{ToolchainSearchEnv, NOBLE_TOOLCHAIN_DIR_ENV}};
 use noble_witness_check::{check_flag_allowlist, npkg::run_verify_npkg_cli_with_env, option_b::run_verify_option_b_export_cli, parse_lms_pubkey_hex, run_verify_package_so_cli, self_disclosure, verify_lms_manifest_json, verify_receipt_json, ReceiptCheckOptions, WitnessCheckError};
 fn tc_env() -> ToolchainSearchEnv { ToolchainSearchEnv { toolchain_dir: std::env::var_os(NOBLE_TOOLCHAIN_DIR_ENV).filter(|v| !v.is_empty()).map(PathBuf::from), path_dirs: std::env::var_os("PATH").map(|v| std::env::split_paths(&v).filter(|d| !d.as_os_str().is_empty()).collect()).unwrap_or_default() } }
 fn exit_err(status: &str, code: &str, msg: &str, ec: i32) -> ! { println!("{}", serde_json::to_string_pretty(&serde_json::json!({"status": status, "verified": false, "error_code": code, "error": msg})).unwrap_or_default()); std::process::exit(ec); }

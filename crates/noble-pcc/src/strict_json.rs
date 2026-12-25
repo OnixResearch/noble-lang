@@ -1,12 +1,8 @@
 //! Strict JSON object decoder (`R35 P2-1`): rejects duplicate keys, non-object roots, and trailing tokens.
-use std::fmt;
-use serde::de::{self, DeserializeOwned, DeserializeSeed, Visitor};
-use serde_json::{Map, Number, Value};
-#[derive(Clone, Debug, PartialEq, Eq)] pub enum StrictJsonError { DuplicateKey(String), NonObjectRoot, Syntax(String) }
+use std::fmt; use serde::de::{self, DeserializeOwned, DeserializeSeed, Visitor}; use serde_json::{Map, Number, Value};
+#[derive(Clone, Debug, PartialEq, Eq)] pub enum StrictJsonError { DuplicateKey(String), NonObjectRoot, Syntax(String) } impl std::error::Error for StrictJsonError {}
 impl fmt::Display for StrictJsonError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { match self { Self::DuplicateKey(k) => write!(f, "duplicate JSON object key `{k}`"), Self::NonObjectRoot => f.write_str("root JSON value must be an object (positional array structs are forbidden)"), Self::Syntax(m) => f.write_str(m) } } }
-impl std::error::Error for StrictJsonError {}
-struct Seed<'a>(&'a mut Option<String>);
-impl<'de> DeserializeSeed<'de> for Seed<'_> { type Value = Value; fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> { d.deserialize_any(self) } }
+struct Seed<'a>(&'a mut Option<String>); impl<'de> DeserializeSeed<'de> for Seed<'_> { type Value = Value; fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> { d.deserialize_any(self) } }
 impl<'de> Visitor<'de> for Seed<'_> {
     type Value = Value; fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("valid JSON without duplicate keys") }
     fn visit_bool<E>(self, v: bool) -> Result<Value, E> { Ok(Value::Bool(v)) } fn visit_i64<E>(self, v: i64) -> Result<Value, E> { Ok(Value::Number(v.into())) } fn visit_u64<E>(self, v: u64) -> Result<Value, E> { Ok(Value::Number(v.into())) } fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> { Number::from_f64(v).map(Value::Number).ok_or_else(|| E::custom("non-finite JSON float")) }
