@@ -757,6 +757,20 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         must_not_contain: &["pub "],
         why: "VerifiedLmsReceiptSignature must keep private fields so external callers cannot forge offline LMS receipt authentications",
     },
+    TypeTripwire {
+        file: "crates/noble-embed/src/stage1_store_boot.rs",
+        item: "pub struct Stage1AdmittedKernelHandle",
+        must_contain: &["role: Stage1TcbRole,", "policy: Stage1DispatchPolicy,", "sealed_region: SealedExecRegion,"],
+        must_not_contain: &["pub "],
+        why: "Stage1AdmittedKernelHandle must keep private fields so external callers cannot forge Stage-0-admitted Stage-1 TCB kernel handles",
+    },
+    TypeTripwire {
+        file: "tools/noble-execd/src/cap_trampoline.rs",
+        item: "pub struct GrantedCapHandle",
+        must_contain: &["slot: u16,", "ops_mask: u8,"],
+        must_not_contain: &["pub "],
+        why: "GrantedCapHandle must keep private fields so external callers cannot forge capability-trampoline host grants",
+    },
 ];
 
 pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
@@ -808,6 +822,9 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof { file: "crates/noble-witness-check/src/option_b.rs", code: "E0451", min: 1 },
     CompileFailProof { file: "tools/noble-execd/src/admit.rs", code: "E0451", min: 1 },
     CompileFailProof { file: "tools/noble-execd/src/admit.rs", code: "E0599", min: 1 },
+    CompileFailProof { file: "crates/noble-embed/src/stage1_store_boot.rs", code: "E0451", min: 3 },
+    CompileFailProof { file: "crates/noble-embed/src/stage1_store_boot.rs", code: "E0599", min: 1 },
+    CompileFailProof { file: "tools/noble-execd/src/cap_trampoline.rs", code: "E0451", min: 2 },
 ];
 
 /// Proof/permit types and the ONLY functions allowed to build each with a struct literal.

@@ -12,11 +12,11 @@ use crate::util::{git_ls_files, repo_root, run_capture, run_status, walk_files};
 use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
-pub(crate) const PCC_PROD_LOC_CEILING: usize = 11_240;
-pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 38_580;
+pub(crate) const PCC_PROD_LOC_CEILING: usize = 10_660;
+pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 36_850;
 pub const TCB_MAX_CODE_LINE_LEN: usize = 160;
-pub const PCC_NON_WS_BYTES_CEILING: usize = 267_500;
-pub const UNVERIFIED_TCB_NON_WS_BYTES_CEILING: usize = 860_000;
+pub const PCC_NON_WS_BYTES_CEILING: usize = 253_500;
+pub const UNVERIFIED_TCB_NON_WS_BYTES_CEILING: usize = 819_500;
 const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-verify-core/src",
     "crates/noble-ssa-ast/src",

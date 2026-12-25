@@ -472,12 +472,13 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
                 }
                 return Err(perr(ln, format!("bad after `}}`: `{line}`")));
             }
-            rc!(
-                nmc::check_stmt_after_ret(top, ret.is_some()).is_ok(),
-                "E_SW_UNREACHABLE_AFTER_RET",
-                ln,
-                format!("after `ret`: `{line}`")
-            );
+            if nmc::check_stmt_after_ret(top, ret.is_some()).is_err() {
+                return Err(coded_err(
+                    "E_SW_UNREACHABLE_AFTER_RET",
+                    ln,
+                    format!("after `ret`: `{line}`"),
+                ));
+            }
             if let Some(a) = line.strip_prefix("ret ") {
                 rp!(top, ln, "`ret` only top level");
                 ret = Some(self.op(a, ln, &mut st)?);

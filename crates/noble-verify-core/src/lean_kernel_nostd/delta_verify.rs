@@ -304,11 +304,9 @@ fn build_overlay(cp: &Bcp, delta: &BinaryDeltaExport, max_decls: usize) -> KRes<
             max_decls,
         )
         .map_err(|err| map_lvl_err(err, &disp))?;
-        req_k!(
-            dd.kind != DK::Axiom || classify_permitted_axiom_name(disp.as_bytes()).is_some(),
-            E_DELTA_FORBIDDEN_AXIOM,
-            format!("ax `{disp}`")
-        );
+        if dd.kind == DK::Axiom && classify_permitted_axiom_name(disp.as_bytes()).is_none() {
+            return kfail(E_DELTA_FORBIDDEN_AXIOM, format!("ax `{disp}`"));
+        }
         let det = match dd.detail {
             Dd::Axiom => DD::Axiom,
             Dd::Def { hints } => DD::Def { hints },
