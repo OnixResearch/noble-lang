@@ -1,0 +1,133 @@
+// Self-Hosted Native CFG Register-Allocation Edge Entailment & Rank Verifier —
+// Leaf Store Node (`noble_tv_cfg_entail_check`).
+//
+// Standalone content-addressed StoreWorld `.nssa` leaf kernel factored out of the
+// 5 duplicated entry-equation entailment verification loops in
+// `kernels/verify/tv_cfg_regalloc.nssa` (Vein #8 verifier store-node promotion).
+//
+// Enforces fail-closed:
+//   1. Successor block index bounds: `%succ_idx < 32` (`-1`).
+//   2. Optional inserted-block strict rank decrease when `%cur_rank < 0x100000000`:
+//      if successor `origin_kind == 1` (inserted), requires `succ.origin_rank < %cur_rank` (`-2`),
+//      forbidding inserted-block cycles. Pass `%cur_rank >= 0x100000000` to skip the
+//      inserted-rank check (entry contract and `fromSrc` edges).
+//   3. Entry-equation span bounds: `eq_start + eq_len` overflow-free and `<= 512` (`-1`).
+//   4. Per-equation location bounds (`loc < 46`, else `-1`) and exact abstract environment
+//      entailment: `abs_env[loc] == (val_tag, val_data)` for every equation in
+//      `entry_eqs[eq_start .. eq_start + eq_len]` (else `-9`).
+//   5. Strictly read-only on `%witness` and zero writes to `%work` (matching `tv_cfg_regalloc.nssa`'s
+//      exact 32,768 B `%witness` / 4,096 B `%work` buffer layout).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %witness  : u8* (32,768 B readable, matching `tv_cfg_regalloc.nssa`)
+//   rsi = %work     : u8* ( 4,096 B writable buffer holding `abs_env[0..46]` at `[0..736)`; untouched)
+//   rdx = %succ_idx : i64 (target successor block index, must be `< 32`)
+//   rcx = %cur_rank : i64 (`< 0x100000000` => enforce inserted-block `succ.rank < cur_rank`;
+//                          `>= 0x100000000` => skip rank check, entailment only)
+//   rax = status    : i64 ( 0 = valid / all entry equations entailed,
+//                          -1 = invalid successor index / span / location bounds,
+//                          -2 = inserted-block rank cycle (`succ.origin_kind == 1 && succ.rank >= cur_rank`),
+//                          -9 = entry-equation entailment mismatch)
+@pre readable_const 0 32768
+@pre writable_const 1 4096
+fn noble_tv_cfg_entail_check(buf.u8 %witness, buf.u8 %work, %succ_idx: i64, %cur_rank: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c24 = const 24
+  %c28 = const 28
+  %c32 = const 32
+  %c46 = const 46
+  %c512 = const 512
+  %c1088 = const 1088
+  %c2112 = const 2112
+  %c20800 = const 20800
+  %rank_off = const 0x100000000
+
+  let mut %rc = 0
+  let mut %stop = 0
+
+  %succ_ok = i64.ult %succ_idx, %c32
+  if %succ_ok {
+    // Optional inserted-block rank decrease check (`%cur_rank < 2^32`).
+    %chk_rank = i64.ult %cur_rank, %rank_off
+    if %chk_rank {
+      %tb_off = i64.shl %succ_idx, %c5
+      %tb = i64.add %c1088, %tb_off
+      %ok_a = i64.add %tb, %c24
+      %nt_okind = buf.load.u16 %witness, %ok_a
+      %is_ins = i64.eq %nt_okind, %c1
+      if %is_ins {
+        %rk_a = i64.add %tb, %c28
+        %nt_orank = buf.load.u32 %witness, %rk_a
+        %rk_lt = i64.ult %nt_orank, %cur_rank
+        if %rk_lt {
+        } else {
+          %rc = const -2
+          %stop = copy %c1
+        }
+      } else {
+      }
+    } else {
+    }
+
+    // Check `entails(abs_env, entry_eqs[succ_idx])`.
+    %run_ent = i64.eq %stop, %c0
+    if %run_ent {
+      %sp_off = i64.shl %succ_idx, %c3
+      %sp_b = i64.add %c2112, %sp_off
+      %eq_st = buf.load.u32 %witness, %sp_b
+      %sp_b4 = i64.add %sp_b, %c4
+      %eq_ln = buf.load.u32 %witness, %sp_b4
+      %eq_end = i64.add %eq_st, %eq_ln
+      %eq_ovf = i64.uge %eq_end, %eq_st
+      %eq_bnd = i64.ule %eq_end, %c512
+      %ln_bnd = i64.ule %eq_ln, %c512
+      %span_ok0 = i64.and %eq_ovf, %eq_bnd
+      %span_ok = i64.and %span_ok0, %ln_bnd
+      if %span_ok {
+        for %ek in 0..%eq_ln {
+          break_if %stop
+          %ei = i64.add %eq_st, %ek
+          %eo = i64.shl %ei, %c4
+          %eb = i64.add %c20800, %eo
+          %rloc = buf.load.u32 %witness, %eb
+          %loc_ok = i64.ult %rloc, %c46
+          if %loc_ok {
+            %eb4 = i64.add %eb, %c4
+            %rtag = buf.load.u32 %witness, %eb4
+            %eb8 = i64.add %eb, %c8
+            %rval = buf.load.u64 %witness, %eb8
+
+            %ao = i64.shl %rloc, %c4
+            %atag = buf.load.u64 %work, %ao
+            %ao8 = i64.add %ao, %c8
+            %aval = buf.load.u64 %work, %ao8
+
+            %tm = i64.eq %atag, %rtag
+            %vm = i64.eq %aval, %rval
+            %em = i64.and %tm, %vm
+            if %em {
+            } else {
+              %rc = const -9
+              %stop = copy %c1
+            }
+          } else {
+            %rc = const -1
+            %stop = copy %c1
+          }
+        }
+      } else {
+        %rc = const -1
+      }
+    } else {
+    }
+  } else {
+    %rc = const -1
+  }
+
+  ret %rc
+}

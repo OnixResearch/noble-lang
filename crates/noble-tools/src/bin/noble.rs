@@ -12410,6 +12410,7 @@ enum PromoteDifferentialProfile {
     Blake3Streaming,
     LmsVerify,
     JsonUtf8,
+    TvRegalloc,
     Generic,
 }
 
@@ -12418,6 +12419,7 @@ enum ResolvedPromoteProfile {
     Blake3Streaming,
     LmsVerify,
     JsonUtf8,
+    TvRegalloc,
     Generic,
 }
 
@@ -12428,9 +12430,10 @@ impl PromoteDifferentialProfile {
             "blake3-streaming" => Ok(Self::Blake3Streaming),
             "lms-verify" => Ok(Self::LmsVerify),
             "json-utf8" => Ok(Self::JsonUtf8),
+            "tv-regalloc" => Ok(Self::TvRegalloc),
             "generic" => Ok(Self::Generic),
             other => Err(CliError::usage(format!(
-                "unknown --profile `{other}` for `noble store promote` (expected auto, blake3-streaming, lms-verify, json-utf8, or generic)"
+                "unknown --profile `{other}` for `noble store promote` (expected auto, blake3-streaming, lms-verify, json-utf8, tv-regalloc, or generic)"
             ))),
         }
     }
@@ -12441,11 +12444,13 @@ impl PromoteDifferentialProfile {
                 "noble_blake3_compress" => ResolvedPromoteProfile::Blake3Streaming,
                 "noble_keccak_f1600_perm" => ResolvedPromoteProfile::LmsVerify,
                 "noble_utf8_validate_core" => ResolvedPromoteProfile::JsonUtf8,
+                "noble_tv_cfg_entail_check" => ResolvedPromoteProfile::TvRegalloc,
                 _ => ResolvedPromoteProfile::Generic,
             },
             Self::Blake3Streaming => ResolvedPromoteProfile::Blake3Streaming,
             Self::LmsVerify => ResolvedPromoteProfile::LmsVerify,
             Self::JsonUtf8 => ResolvedPromoteProfile::JsonUtf8,
+            Self::TvRegalloc => ResolvedPromoteProfile::TvRegalloc,
             Self::Generic => ResolvedPromoteProfile::Generic,
         }
     }
@@ -13196,6 +13201,545 @@ fn run_json_utf8_differential_suite(
     Ok(vectors_checked)
 }
 
+fn run_tv_regalloc_differential_suite(
+    original: &noble_ssa_ast::StoreWorldSsaProgram,
+    promoted: &noble_ssa_ast::StoreWorldSsaProgram,
+    callees: &BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram>,
+) -> Result<u64, CliError> {
+    const WITNESS_BASE: u64 = 0x1000_0000;
+    const WORK_BASE: u64 = 0x2000_0000;
+    const CFG_MAGIC: u64 = 0x4346_4752_4156_3031;
+    const CFG_BUF_LEN: usize = 32_768;
+    const CFG_MIN_LEN: u64 = 28_992;
+
+    const REG_RAX: u16 = 0;
+    const REG_RCX: u16 = 1;
+    const REG_RDX: u16 = 2;
+    const REG_RBX: u16 = 3;
+    const REG_RSI: u16 = 4;
+    const REG_RDI: u16 = 5;
+    const REG_R8: u16 = 6;
+    const REG_R9: u16 = 7;
+    const REG_R10: u16 = 8;
+    const REG_R11: u16 = 9;
+    const REG_R12: u16 = 10;
+    const REG_R13: u16 = 11;
+    const REG_R14: u16 = 12;
+    const REG_R15: u16 = 13;
+    const CALLEE_SAVED_REGS: [u16; 5] = [REG_RBX, REG_R12, REG_R13, REG_R14, REG_R15];
+    const ABI_ARG_REGS: [u16; 6] = [REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9];
+
+    #[derive(Clone, Copy)]
+    struct SrcOp {
+        kind: u16,
+        bin_op: u16,
+        dst: u32,
+        lhs: u32,
+        rhs: u32,
+        imm: u64,
+    }
+    #[derive(Clone, Copy)]
+    struct SrcBlk {
+        ops_start: u32,
+        ops_len: u32,
+        term_kind: u16,
+        cmp_op: u16,
+        lhs_or_ret: u32,
+        rhs: u32,
+        then_or_jmp: u32,
+        else_blk: u32,
+        reserved: u32,
+    }
+    #[derive(Clone, Copy)]
+    struct TgtOp {
+        kind: u16,
+        bin_op: u16,
+        dst_or_slot: u16,
+        src1: u16,
+        src2_or_dst2: u16,
+        par_src2: u16,
+        reserved: u32,
+        imm: u64,
+    }
+    #[derive(Clone, Copy)]
+    struct TgtBlk {
+        ops_start: u32,
+        ops_len: u32,
+        term_kind: u16,
+        cmp_op: u16,
+        lhs_reg: u16,
+        rhs_reg: u16,
+        then_or_jmp: u32,
+        else_blk: u32,
+        origin_kind: u16,
+        origin_src: u16,
+        origin_rank: u32,
+    }
+    #[derive(Clone, Copy)]
+    struct LocEq {
+        loc_id: u32,
+        val_tag: u32,
+        val_data: u64,
+    }
+    struct Witness {
+        arity: u64,
+        src_entry: u64,
+        tgt_entry: u64,
+        peak_stack_bytes: u64,
+        src_blocks: Vec<SrcBlk>,
+        tgt_blocks: Vec<TgtBlk>,
+        entry_spans: Vec<(u32, u32)>,
+        src_ops: Vec<SrcOp>,
+        tgt_ops: Vec<TgtOp>,
+        entry_eqs: Vec<LocEq>,
+    }
+
+    let put_u16 = |buf: &mut [u8], off: usize, v: u16| {
+        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    };
+    let put_u32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let put_u64 = |buf: &mut [u8], off: usize, v: u64| {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    };
+
+    let encode = |w: &Witness| -> Vec<u8> {
+        let mut buf = vec![0u8; CFG_BUF_LEN];
+        put_u64(&mut buf, 0, CFG_MAGIC);
+        put_u64(&mut buf, 8, w.arity);
+        put_u64(&mut buf, 16, w.src_entry);
+        put_u64(&mut buf, 24, w.tgt_entry);
+        put_u64(
+            &mut buf,
+            32,
+            u64::try_from(w.src_blocks.len()).unwrap_or(0),
+        );
+        put_u64(
+            &mut buf,
+            40,
+            u64::try_from(w.tgt_blocks.len()).unwrap_or(0),
+        );
+        put_u64(&mut buf, 48, w.peak_stack_bytes);
+        let counts = u64::try_from(w.src_ops.len()).unwrap_or(0)
+            | (u64::try_from(w.tgt_ops.len()).unwrap_or(0) << 16)
+            | (u64::try_from(w.entry_eqs.len()).unwrap_or(0) << 32);
+        put_u64(&mut buf, 56, counts);
+        for (i, sb) in w.src_blocks.iter().enumerate() {
+            let b = 64 + i * 32;
+            put_u32(&mut buf, b, sb.ops_start);
+            put_u32(&mut buf, b + 4, sb.ops_len);
+            put_u16(&mut buf, b + 8, sb.term_kind);
+            put_u16(&mut buf, b + 10, sb.cmp_op);
+            put_u32(&mut buf, b + 12, sb.lhs_or_ret);
+            put_u32(&mut buf, b + 16, sb.rhs);
+            put_u32(&mut buf, b + 20, sb.then_or_jmp);
+            put_u32(&mut buf, b + 24, sb.else_blk);
+            put_u32(&mut buf, b + 28, sb.reserved);
+        }
+        for (i, tb) in w.tgt_blocks.iter().enumerate() {
+            let b = 1088 + i * 32;
+            put_u32(&mut buf, b, tb.ops_start);
+            put_u32(&mut buf, b + 4, tb.ops_len);
+            put_u16(&mut buf, b + 8, tb.term_kind);
+            put_u16(&mut buf, b + 10, tb.cmp_op);
+            put_u16(&mut buf, b + 12, tb.lhs_reg);
+            put_u16(&mut buf, b + 14, tb.rhs_reg);
+            put_u32(&mut buf, b + 16, tb.then_or_jmp);
+            put_u32(&mut buf, b + 20, tb.else_blk);
+            put_u16(&mut buf, b + 24, tb.origin_kind);
+            put_u16(&mut buf, b + 26, tb.origin_src);
+            put_u32(&mut buf, b + 28, tb.origin_rank);
+        }
+        for (i, &(st, ln)) in w.entry_spans.iter().enumerate() {
+            let b = 2112 + i * 8;
+            put_u32(&mut buf, b, st);
+            put_u32(&mut buf, b + 4, ln);
+        }
+        for (i, op) in w.src_ops.iter().enumerate() {
+            let b = 2368 + i * 24;
+            put_u16(&mut buf, b, op.kind);
+            put_u16(&mut buf, b + 2, op.bin_op);
+            put_u32(&mut buf, b + 4, op.dst);
+            put_u32(&mut buf, b + 8, op.lhs);
+            put_u32(&mut buf, b + 12, op.rhs);
+            put_u64(&mut buf, b + 16, op.imm);
+        }
+        for (i, op) in w.tgt_ops.iter().enumerate() {
+            let b = 8512 + i * 24;
+            put_u16(&mut buf, b, op.kind);
+            put_u16(&mut buf, b + 2, op.bin_op);
+            put_u16(&mut buf, b + 4, op.dst_or_slot);
+            put_u16(&mut buf, b + 6, op.src1);
+            put_u16(&mut buf, b + 8, op.src2_or_dst2);
+            put_u16(&mut buf, b + 10, op.par_src2);
+            put_u32(&mut buf, b + 12, op.reserved);
+            put_u64(&mut buf, b + 16, op.imm);
+        }
+        for (i, eq) in w.entry_eqs.iter().enumerate() {
+            let b = 20_800 + i * 16;
+            put_u32(&mut buf, b, eq.loc_id);
+            put_u32(&mut buf, b + 4, eq.val_tag);
+            put_u64(&mut buf, b + 8, eq.val_data);
+        }
+        buf
+    };
+
+    let cs_eqs = || -> Vec<LocEq> {
+        CALLEE_SAVED_REGS
+            .iter()
+            .map(|&r| LocEq {
+                loc_id: u32::from(r),
+                val_tag: 2,
+                val_data: u64::from(r),
+            })
+            .collect()
+    };
+
+    let build_split_loop = || -> Witness {
+        let mut eqs = Vec::new();
+        let mut spans = Vec::new();
+        let s0 = u32::try_from(eqs.len()).unwrap_or(0);
+        eqs.push(LocEq { loc_id: u32::from(REG_RDI), val_tag: 1, val_data: 0 });
+        eqs.push(LocEq { loc_id: u32::from(REG_RSI), val_tag: 1, val_data: 1 });
+        eqs.extend(cs_eqs());
+        spans.push((s0, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s0)));
+
+        let s1 = u32::try_from(eqs.len()).unwrap_or(0);
+        eqs.push(LocEq { loc_id: 14, val_tag: 1, val_data: 0 });
+        eqs.push(LocEq { loc_id: 15, val_tag: 1, val_data: 1 });
+        eqs.extend(cs_eqs());
+        spans.push((s1, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s1)));
+
+        let s2 = u32::try_from(eqs.len()).unwrap_or(0);
+        eqs.push(LocEq { loc_id: u32::from(REG_RAX), val_tag: 1, val_data: 2 });
+        eqs.push(LocEq { loc_id: 14, val_tag: 1, val_data: 0 });
+        eqs.push(LocEq { loc_id: 15, val_tag: 1, val_data: 1 });
+        eqs.extend(cs_eqs());
+        spans.push((s2, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s2)));
+
+        let s3 = u32::try_from(eqs.len()).unwrap_or(0);
+        eqs.push(LocEq { loc_id: u32::from(REG_RAX), val_tag: 1, val_data: 2 });
+        eqs.push(LocEq { loc_id: 14, val_tag: 1, val_data: 0 });
+        eqs.push(LocEq { loc_id: 15, val_tag: 1, val_data: 1 });
+        eqs.extend(cs_eqs());
+        spans.push((s3, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s3)));
+
+        let s4 = u32::try_from(eqs.len()).unwrap_or(0);
+        eqs.push(LocEq { loc_id: u32::from(REG_RAX), val_tag: 1, val_data: 2 });
+        eqs.extend(cs_eqs());
+        spans.push((s4, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s4)));
+
+        Witness {
+            arity: 2,
+            src_entry: 0,
+            tgt_entry: 0,
+            peak_stack_bytes: 16,
+            src_blocks: vec![
+                SrcBlk { ops_start: 0, ops_len: 1, term_kind: 0, cmp_op: 0, lhs_or_ret: 0, rhs: 0, then_or_jmp: 1, else_blk: 0, reserved: 0 },
+                SrcBlk { ops_start: 1, ops_len: 0, term_kind: 1, cmp_op: 2, lhs_or_ret: 2, rhs: 0, then_or_jmp: 2, else_blk: 3, reserved: 0 },
+                SrcBlk { ops_start: 1, ops_len: 1, term_kind: 0, cmp_op: 0, lhs_or_ret: 0, rhs: 0, then_or_jmp: 1, else_blk: 0, reserved: 0 },
+                SrcBlk { ops_start: 2, ops_len: 0, term_kind: 2, cmp_op: 0, lhs_or_ret: 2, rhs: 0, then_or_jmp: 0, else_blk: 0, reserved: 0 },
+            ],
+            tgt_blocks: vec![
+                TgtBlk { ops_start: 0, ops_len: 2, term_kind: 0, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 1, else_blk: 0, origin_kind: 1, origin_src: 0, origin_rank: 1 },
+                TgtBlk { ops_start: 2, ops_len: 1, term_kind: 0, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 2, else_blk: 0, origin_kind: 0, origin_src: 0, origin_rank: 0 },
+                TgtBlk { ops_start: 3, ops_len: 1, term_kind: 1, cmp_op: 2, lhs_reg: REG_RAX, rhs_reg: REG_RCX, then_or_jmp: 3, else_blk: 4, origin_kind: 0, origin_src: 1, origin_rank: 0 },
+                TgtBlk { ops_start: 4, ops_len: 2, term_kind: 0, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 2, else_blk: 0, origin_kind: 0, origin_src: 2, origin_rank: 0 },
+                TgtBlk { ops_start: 6, ops_len: 0, term_kind: 2, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 0, else_blk: 0, origin_kind: 0, origin_src: 3, origin_rank: 0 },
+            ],
+            entry_spans: spans,
+            src_ops: vec![
+                SrcOp { kind: 0, bin_op: 0, dst: 2, lhs: 0, rhs: 0, imm: 0 },
+                SrcOp { kind: 2, bin_op: 0, dst: 2, lhs: 2, rhs: 1, imm: 0 },
+            ],
+            tgt_ops: vec![
+                TgtOp { kind: 2, bin_op: 0, dst_or_slot: 0, src1: REG_RDI, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 2, bin_op: 0, dst_or_slot: 1, src1: REG_RSI, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 1, bin_op: 0, dst_or_slot: REG_RAX, src1: 0, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 3, bin_op: 0, dst_or_slot: REG_RCX, src1: 0, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 3, bin_op: 0, dst_or_slot: REG_RDX, src1: 1, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 4, bin_op: 0, dst_or_slot: REG_RAX, src1: REG_RAX, src2_or_dst2: REG_RDX, par_src2: 0, reserved: 0, imm: 0 },
+            ],
+            entry_eqs: eqs,
+        }
+    };
+
+    let build_parcopy_cs = || -> Witness {
+        let mut eqs = Vec::new();
+        let mut spans = Vec::new();
+        let s0 = u32::try_from(eqs.len()).unwrap_or(0);
+        eqs.push(LocEq { loc_id: u32::from(REG_RDI), val_tag: 1, val_data: 0 });
+        eqs.push(LocEq { loc_id: u32::from(REG_RSI), val_tag: 1, val_data: 1 });
+        eqs.extend(cs_eqs());
+        spans.push((s0, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s0)));
+
+        let s1 = u32::try_from(eqs.len()).unwrap_or(0);
+        eqs.push(LocEq { loc_id: u32::from(REG_RBX), val_tag: 1, val_data: 0 });
+        eqs.push(LocEq { loc_id: u32::from(REG_R12), val_tag: 1, val_data: 1 });
+        eqs.push(LocEq { loc_id: 14, val_tag: 2, val_data: u64::from(REG_RBX) });
+        eqs.push(LocEq { loc_id: 15, val_tag: 2, val_data: u64::from(REG_R12) });
+        eqs.push(LocEq { loc_id: u32::from(REG_R13), val_tag: 2, val_data: u64::from(REG_R13) });
+        eqs.push(LocEq { loc_id: u32::from(REG_R14), val_tag: 2, val_data: u64::from(REG_R14) });
+        eqs.push(LocEq { loc_id: u32::from(REG_R15), val_tag: 2, val_data: u64::from(REG_R15) });
+        spans.push((s1, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s1)));
+
+        let s2 = u32::try_from(eqs.len()).unwrap_or(0);
+        eqs.push(LocEq { loc_id: u32::from(REG_R10), val_tag: 1, val_data: 1 });
+        eqs.push(LocEq { loc_id: u32::from(REG_R11), val_tag: 1, val_data: 0 });
+        eqs.push(LocEq { loc_id: 14, val_tag: 2, val_data: u64::from(REG_RBX) });
+        eqs.push(LocEq { loc_id: 15, val_tag: 2, val_data: u64::from(REG_R12) });
+        eqs.push(LocEq { loc_id: u32::from(REG_R13), val_tag: 2, val_data: u64::from(REG_R13) });
+        eqs.push(LocEq { loc_id: u32::from(REG_R14), val_tag: 2, val_data: u64::from(REG_R14) });
+        eqs.push(LocEq { loc_id: u32::from(REG_R15), val_tag: 2, val_data: u64::from(REG_R15) });
+        spans.push((s2, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s2)));
+
+        Witness {
+            arity: 2,
+            src_entry: 0,
+            tgt_entry: 0,
+            peak_stack_bytes: 16,
+            src_blocks: vec![SrcBlk {
+                ops_start: 0, ops_len: 1, term_kind: 2, cmp_op: 0, lhs_or_ret: 2, rhs: 0, then_or_jmp: 0, else_blk: 0, reserved: 0,
+            }],
+            tgt_blocks: vec![
+                TgtBlk { ops_start: 0, ops_len: 3, term_kind: 0, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 1, else_blk: 0, origin_kind: 1, origin_src: 0, origin_rank: 2 },
+                TgtBlk { ops_start: 3, ops_len: 1, term_kind: 0, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 2, else_blk: 0, origin_kind: 1, origin_src: 0, origin_rank: 1 },
+                TgtBlk { ops_start: 4, ops_len: 3, term_kind: 2, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 0, else_blk: 0, origin_kind: 0, origin_src: 0, origin_rank: 0 },
+            ],
+            entry_spans: spans,
+            src_ops: vec![SrcOp { kind: 2, bin_op: 5, dst: 2, lhs: 0, rhs: 1, imm: 0 }],
+            tgt_ops: vec![
+                TgtOp { kind: 2, bin_op: 0, dst_or_slot: 0, src1: REG_RBX, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 2, bin_op: 0, dst_or_slot: 1, src1: REG_R12, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 5, bin_op: 0, dst_or_slot: REG_RBX, src1: REG_RDI, src2_or_dst2: REG_R12, par_src2: REG_RSI, reserved: 0, imm: 0 },
+                TgtOp { kind: 5, bin_op: 0, dst_or_slot: REG_R10, src1: REG_R12, src2_or_dst2: REG_R11, par_src2: REG_RBX, reserved: 0, imm: 0 },
+                TgtOp { kind: 4, bin_op: 5, dst_or_slot: REG_RAX, src1: REG_R11, src2_or_dst2: REG_R10, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 3, bin_op: 0, dst_or_slot: REG_RBX, src1: 0, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 3, bin_op: 0, dst_or_slot: REG_R12, src1: 1, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
+            ],
+            entry_eqs: eqs,
+        }
+    };
+
+    let build_6arg_ops = || -> Witness {
+        let mut eqs = Vec::new();
+        for (i, &r) in ABI_ARG_REGS.iter().enumerate() {
+            eqs.push(LocEq {
+                loc_id: u32::from(r),
+                val_tag: 1,
+                val_data: u64::try_from(i).unwrap_or(0),
+            });
+        }
+        eqs.extend(cs_eqs());
+        let len0 = u32::try_from(eqs.len()).unwrap_or(0);
+        Witness {
+            arity: 6,
+            src_entry: 0,
+            tgt_entry: 0,
+            peak_stack_bytes: 0,
+            src_blocks: vec![SrcBlk {
+                ops_start: 0, ops_len: 5, term_kind: 2, cmp_op: 0, lhs_or_ret: 10, rhs: 0, then_or_jmp: 0, else_blk: 0, reserved: 0,
+            }],
+            tgt_blocks: vec![TgtBlk {
+                ops_start: 0, ops_len: 6, term_kind: 2, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 0, else_blk: 0, origin_kind: 0, origin_src: 0, origin_rank: 0,
+            }],
+            entry_spans: vec![(0, len0)],
+            src_ops: vec![
+                SrcOp { kind: 2, bin_op: 0, dst: 6, lhs: 0, rhs: 1, imm: 0 },
+                SrcOp { kind: 2, bin_op: 2, dst: 7, lhs: 2, rhs: 3, imm: 0 },
+                SrcOp { kind: 2, bin_op: 5, dst: 8, lhs: 4, rhs: 5, imm: 0 },
+                SrcOp { kind: 2, bin_op: 3, dst: 9, lhs: 6, rhs: 7, imm: 0 },
+                SrcOp { kind: 1, bin_op: 0, dst: 10, lhs: 9, rhs: 0, imm: 0 },
+            ],
+            tgt_ops: vec![
+                TgtOp { kind: 4, bin_op: 0, dst_or_slot: REG_R10, src1: REG_RDI, src2_or_dst2: REG_RSI, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 4, bin_op: 2, dst_or_slot: REG_R11, src1: REG_RDX, src2_or_dst2: REG_RCX, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 4, bin_op: 5, dst_or_slot: REG_R8, src1: REG_R8, src2_or_dst2: REG_R9, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 4, bin_op: 3, dst_or_slot: REG_R10, src1: REG_R10, src2_or_dst2: REG_R11, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 0, bin_op: 0, dst_or_slot: REG_RDX, src1: REG_R10, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp { kind: 0, bin_op: 0, dst_or_slot: REG_RAX, src1: REG_RDX, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
+            ],
+            entry_eqs: eqs,
+        }
+    };
+
+    let append_eq_to_block = |w: &mut Witness, blk_idx: usize, extra: LocEq| {
+        let (st, ln) = w.entry_spans[blk_idx];
+        let st_u = usize::try_from(st).unwrap_or(0);
+        let ln_u = usize::try_from(ln).unwrap_or(0);
+        let mut copy = w.entry_eqs[st_u..st_u + ln_u].to_vec();
+        copy.push(extra);
+        let new_st = u32::try_from(w.entry_eqs.len()).unwrap_or(0);
+        let new_ln = u32::try_from(copy.len()).unwrap_or(0);
+        w.entry_eqs.extend(copy);
+        w.entry_spans[blk_idx] = (new_st, new_ln);
+    };
+
+    let mut cases: Vec<(&str, Vec<u8>, u64, u64, i64)> = Vec::new();
+    let pos_loop = encode(&build_split_loop());
+    cases.push(("cfg_pos_split_loop_spill", pos_loop.clone(), CFG_MIN_LEN, 0, 0));
+    cases.push(("cfg_pos_parcopy_cs_spill", encode(&build_parcopy_cs()), CFG_MIN_LEN, 0, 0));
+    cases.push(("cfg_pos_6arg_all_ops", encode(&build_6arg_ops()), CFG_MIN_LEN, 0, 0));
+
+    // -1: bad magic, truncated length, non-zero flags
+    let mut bad_magic = pos_loop.clone();
+    put_u64(&mut bad_magic, 0, 0xDEAD_BEEF);
+    cases.push(("cfg_neg_bad_magic", bad_magic, CFG_MIN_LEN, 0, -1));
+    cases.push(("cfg_neg_trunc_len", pos_loop.clone(), CFG_MIN_LEN - 1, 0, -1));
+    cases.push(("cfg_neg_nonzero_flags", pos_loop, CFG_MIN_LEN, 1, -1));
+
+    // -2: duplicate entry loc, invalid savedCs register
+    let mut dup_loc = build_6arg_ops();
+    dup_loc.entry_eqs.push(LocEq { loc_id: u32::from(REG_RDI), val_tag: 1, val_data: 0 });
+    dup_loc.entry_spans[0].1 = dup_loc.entry_spans[0].1.saturating_add(1);
+    cases.push(("cfg_neg_dup_entry_loc", encode(&dup_loc), CFG_MIN_LEN, 0, -2));
+
+    let mut bad_cs = build_6arg_ops();
+    bad_cs.entry_eqs.push(LocEq { loc_id: u32::from(REG_RAX), val_tag: 2, val_data: u64::from(REG_RAX) });
+    bad_cs.entry_spans[0].1 = bad_cs.entry_spans[0].1.saturating_add(1);
+    cases.push(("cfg_neg_bad_saved_cs_reg", encode(&bad_cs), CFG_MIN_LEN, 0, -2));
+
+    // -3: entry contract violation (arbitrary stackMem0) -> Site 1 call_sw fail
+    let mut sm0 = build_6arg_ops();
+    sm0.entry_eqs.push(LocEq { loc_id: 14, val_tag: 3, val_data: 0 });
+    sm0.entry_spans[0].1 = sm0.entry_spans[0].1.saturating_add(1);
+    cases.push(("cfg_neg_entry_stackmem0", encode(&sm0), CFG_MIN_LEN, 0, -3));
+
+    // -4: uninitialized reload
+    let mut uninit_rl = build_split_loop();
+    uninit_rl.tgt_ops[3].src1 = 2;
+    uninit_rl.peak_stack_bytes = 24;
+    cases.push(("cfg_neg_uninit_reload", encode(&uninit_rl), CFG_MIN_LEN, 0, -4));
+
+    // -5: peak stack exceeded
+    let mut ov_stk = build_split_loop();
+    ov_stk.peak_stack_bytes = 8;
+    cases.push(("cfg_neg_peak_stack_exceeded", encode(&ov_stk), CFG_MIN_LEN, 0, -5));
+
+    // -6: binOp in inserted block
+    let mut ins_alu = build_split_loop();
+    ins_alu.tgt_ops[0] = TgtOp { kind: 4, bin_op: 0, dst_or_slot: REG_RAX, src1: REG_RDI, src2_or_dst2: REG_RSI, par_src2: 0, reserved: 0, imm: 0 };
+    cases.push(("cfg_neg_binop_in_inserted", encode(&ins_alu), CFG_MIN_LEN, 0, -6));
+
+    // -7: parCopy2 interference
+    let mut par_int = build_parcopy_cs();
+    par_int.tgt_ops[2].src2_or_dst2 = REG_RBX;
+    cases.push(("cfg_neg_parcopy_interference", encode(&par_int), CFG_MIN_LEN, 0, -7));
+
+    // -8: callee-saved clobber at ret
+    let mut cs_clob = build_parcopy_cs();
+    cs_clob.tgt_blocks[2].ops_len = 2;
+    cases.push(("cfg_neg_callee_saved_clobber", encode(&cs_clob), CFG_MIN_LEN, 0, -8));
+
+    // -9: inserted rank cycle (Site 2 rank check -> -2 -> -9)
+    let mut rk_cyc = build_parcopy_cs();
+    rk_cyc.tgt_blocks[1].origin_rank = 2;
+    cases.push(("cfg_neg_inserted_rank_cycle", encode(&rk_cyc), CFG_MIN_LEN, 0, -9));
+
+    // -9: broken inserted edge entailment (Site 2 entailment fail)
+    let mut bad_ins_ent = build_split_loop();
+    append_eq_to_block(&mut bad_ins_ent, 1, LocEq { loc_id: u32::from(REG_R10), val_tag: 3, val_data: 77 });
+    cases.push(("cfg_neg_inserted_edge_entail_fail", encode(&bad_ins_ent), CFG_MIN_LEN, 0, -9));
+
+    // -9: broken fromSrc jmp edge entailment (Site 3 entailment fail)
+    let mut bad_jmp_ent = build_split_loop();
+    append_eq_to_block(&mut bad_jmp_ent, 2, LocEq { loc_id: u32::from(REG_R10), val_tag: 3, val_data: 123 });
+    cases.push(("cfg_neg_jmp_edge_entail_fail", encode(&bad_jmp_ent), CFG_MIN_LEN, 0, -9));
+
+    // -9: broken fromSrc branch then edge entailment (Site 4 entailment fail)
+    let mut bad_br_then = build_split_loop();
+    append_eq_to_block(&mut bad_br_then, 3, LocEq { loc_id: u32::from(REG_R10), val_tag: 3, val_data: 99 });
+    cases.push(("cfg_neg_branch_then_entail_fail", encode(&bad_br_then), CFG_MIN_LEN, 0, -9));
+
+    // -9: broken fromSrc branch else edge entailment (Site 5 entailment fail)
+    let mut bad_br_else = build_split_loop();
+    append_eq_to_block(&mut bad_br_else, 4, LocEq { loc_id: u32::from(REG_R10), val_tag: 3, val_data: 88 });
+    cases.push(("cfg_neg_branch_else_entail_fail", encode(&bad_br_else), CFG_MIN_LEN, 0, -9));
+
+    let witness_len = original
+        .entry_pre()
+        .readable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 0)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(CFG_BUF_LEN))
+        .unwrap_or(CFG_BUF_LEN);
+    let orig_work_len = original
+        .entry_pre()
+        .writable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 1)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(4096))
+        .unwrap_or(4096);
+    let prom_work_len = promoted
+        .entry_pre()
+        .writable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 1)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(4096))
+        .unwrap_or(4096);
+    let cmp_work_len = orig_work_len.min(prom_work_len);
+    let empty_callees: BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram> = BTreeMap::new();
+
+    let mut vectors_checked: u64 = 0;
+    for (label, witness_bytes, len_arg, flags, expected_rc) in &cases {
+        let mut orig_regions = [
+            PromoteMemRegion::new(WITNESS_BASE, witness_len),
+            PromoteMemRegion::new(WORK_BASE, orig_work_len),
+        ];
+        let mut prom_regions = [
+            PromoteMemRegion::new(WITNESS_BASE, witness_len),
+            PromoteMemRegion::new(WORK_BASE, prom_work_len),
+        ];
+        let copy_len = witness_bytes.len().min(witness_len);
+        orig_regions[0].bytes[..copy_len].copy_from_slice(&witness_bytes[..copy_len]);
+        let witness_snapshot = orig_regions[0].bytes.clone();
+        prom_regions[0].bytes.copy_from_slice(&witness_snapshot);
+        orig_regions[1].bytes.fill(0xCC);
+        prom_regions[1].bytes.fill(0xCC);
+
+        let orig_rc = promote_eval_prog(
+            original,
+            [WITNESS_BASE, WORK_BASE, *len_arg, *flags],
+            &mut orig_regions,
+            &empty_callees,
+            0,
+        )?;
+        let prom_rc = promote_eval_prog(
+            promoted,
+            [WITNESS_BASE, WORK_BASE, *len_arg, *flags],
+            &mut prom_regions,
+            callees,
+            0,
+        )?;
+        let expected_u64 = *expected_rc as u64;
+        if orig_rc != expected_u64 || prom_rc != expected_u64 {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!(
+                    "{label}: return mismatch (expected={expected_rc}, original={}, promoted={})",
+                    orig_rc as i64, prom_rc as i64
+                ),
+            ));
+        }
+        if orig_regions[1].bytes[..cmp_work_len] != prom_regions[1].bytes[..cmp_work_len] {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: %work scratch/audit buffer [0..{cmp_work_len}) diverged"),
+            ));
+        }
+        if orig_regions[0].bytes != witness_snapshot || prom_regions[0].bytes != witness_snapshot {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: read-only %witness buffer was mutated"),
+            ));
+        }
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    Ok(vectors_checked)
+}
+
 fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     use noble_store_core::reflective_ablation::{
         compute_candidate_spec_id, compute_promotion_receipt_blake3, compute_why_provenance_blake3,
@@ -13260,7 +13804,7 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: noble store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--profile <auto|blake3-streaming|lms-verify|json-utf8|generic>] [--json]"
+                    "usage: noble store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--profile <auto|blake3-streaming|lms-verify|json-utf8|tv-regalloc|generic>] [--json]"
                 );
                 return Ok(());
             }
@@ -13413,6 +13957,9 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
         ResolvedPromoteProfile::JsonUtf8 => {
             run_json_utf8_differential_suite(&original_prog, &promoted_prog, &callee_store)?
         }
+        ResolvedPromoteProfile::TvRegalloc => {
+            run_tv_regalloc_differential_suite(&original_prog, &promoted_prog, &callee_store)?
+        }
         ResolvedPromoteProfile::Generic => {
             run_generic_store_differential_suite(&original_prog, &promoted_prog, &callee_store)?
         }
@@ -13475,6 +14022,13 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
             3u64,
             vec![
                 "Inline duplication of the RFC 3629 multi-byte UTF-8 validation DFA across utf8_validate_simd.nssa, utf8_validate.nssa, and json_scan_validate.nssa (bloats proof surface and risks subtle surrogate/overlong drift)".to_string(),
+                "Untrusted macro or preprocessor expansion outside the .nssa waist (breaks alpha-normalized call_sw BLAKE3 identity)".to_string(),
+            ],
+        ),
+        ResolvedPromoteProfile::TvRegalloc => (
+            5u64,
+            vec![
+                "Inline 5x duplication of entry-equation entailment and inserted-block rank verification loops inside tv_cfg_regalloc.nssa (bloats verifier proof surface and risks silent edge-entailment drift)".to_string(),
                 "Untrusted macro or preprocessor expansion outside the .nssa waist (breaks alpha-normalized call_sw BLAKE3 identity)".to_string(),
             ],
         ),
