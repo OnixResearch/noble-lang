@@ -25,7 +25,7 @@
       "max_unclaimed_headroom": 100
     },
     "unverified_tcb_prod_loc": {
-      "ceiling": 40480,
+      "ceiling": 39840,
       "max_unclaimed_headroom": 100
     },
     "noble_pcc_non_ws_bytes": {
@@ -33,7 +33,7 @@
       "max_unclaimed_headroom": 4096
     },
     "unverified_tcb_non_ws_bytes": {
-      "ceiling": 923500,
+      "ceiling": 901000,
       "max_unclaimed_headroom": 8192
     }
   },

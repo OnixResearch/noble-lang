@@ -34,6 +34,9 @@ pub const REQUIRED_WORKFLOW_COMMANDS: &[&str] = &[
     "rsi-eval",
     "rsi-market-hotswap",
     "distill-feedback",
+    "store ablate",
+    "store reflect",
+    "spec why",
 ];
 
 pub const REQUIRED_WORKFLOW_NODES: &[&str] = &[
@@ -43,6 +46,8 @@ pub const REQUIRED_WORKFLOW_NODES: &[&str] = &[
     "execd_pku_eval_and_market_hotswap",
     "condition_pareto_and_soundness",
     "promote_hotswap_and_distill_hints",
+    "ablate_dep_cut_invariant",
+    "reflect_mine_store_promotions",
     "fail_closed_rsi_denied",
     "merge_self_rsi_receipt",
 ];

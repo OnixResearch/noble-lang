@@ -124,6 +124,10 @@ pub const REQUIRED_LEAN_THEOREMS: &[&str] = &[
     "ouroboros_parametric_kgen_chain_monotone_sound",
     "ouroboros_parametric_manifest_coverage_complete",
     "neg_ouroboros_parametric_generation_rollback_refuted",
+    "ouroboros_world_dependency_cut_invariant",
+    "neg_ouroboros_world_required_dep_removed_refuted",
+    "ouroboros_reflective_store_extraction_preserves_root",
+    "neg_ouroboros_reflective_extraction_spec_drift_refuted",
 ];
 
 pub const REQUIRED_VERUS_FUNCTIONS: &[&str] = &[
