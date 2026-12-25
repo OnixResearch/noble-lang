@@ -1,8 +1,10 @@
 // Noble SSA GPU Kernel -- arch_id = 79: Wave 22 Fused Batched Mamba-2 Causal Conv1d (K=4) + Bias + SiLU
 // Reads xBC slice directly from `in_proj[b * proj_stride + xbc_offset + ch]`, shifts per-slot
 // `conv_state[b, ch, 0..3]` in-place, applies BF16 depthwise conv1d + bias + SiLU -> `xbc_out[b, ch]`.
-// Grid: (ceil(conv_dim/64), 1, B), LocalSize: (64, 1, 1)
-// PushConstants: [conv_dim, proj_stride, xbc_offset, 0]
+// Grid:
+//   - chunk_len == 0: (ceil(conv_dim/64), 1, B), 1 token per wg_id.z
+//   - chunk_len >  0: (ceil(conv_dim/64), 1, 1), Wave 30 register-resident sequential chunked prefill on slot 0!
+// LocalSize: (64, 1, 1), PushConstants: [conv_dim, proj_stride, xbc_offset, chunk_len]
 
 gpu_kernel @noble_mamba2_conv1d_silu_batch local_size(64, 1, 1) {
     @buf(0) %in_proj    : buf<f32>
@@ -16,6 +18,7 @@ gpu_kernel @noble_mamba2_conv1d_silu_batch local_size(64, 1, 1) {
     %conv_dim    = pc.u32 0
     %proj_stride = pc.u32 1
     %xbc_off     = pc.u32 2
+    %chunk_len   = pc.u32 3
 
     %c0     = const.u32 0
     %c1     = const.u32 1
@@ -27,21 +30,7 @@ gpu_kernel @noble_mamba2_conv1d_silu_batch local_size(64, 1, 1) {
 
     %ok = u32.ult %ch, %conv_dim
     if %ok {
-        %p_base = u32.mul %b_idx, %proj_stride
-        %p_xbc  = u32.add %p_base, %xbc_off
-        %in_idx = u32.add %p_xbc, %ch
-        %x_new  = buf.load %in_proj[%in_idx]
-
-        %s_base = u32.mul %b_idx, %conv_dim
-        %s_idx  = u32.add %s_base, %ch
-        %st     = buf.load %conv_state[%s_idx]
-        %s0     = vec.extract %st, 1
-        %s1     = vec.extract %st, 2
-        %s2     = vec.extract %st, 3
-        %st_new = vec4.make %s0, %s1, %s2, %x_new
-        buf.store %conv_state[%s_idx], %st_new
-
-        // Unpack 4 BF16 conv weights from uvec2[ch]
+        // Unpack 4 BF16 conv weights + BF16 bias[ch] ONCE into registers!
         %wv   = buf.load %conv_w[%ch]
         %w01  = vec.extract %wv, 0
         %w23  = vec.extract %wv, 1
@@ -54,7 +43,6 @@ gpu_kernel @noble_mamba2_conv1d_silu_batch local_size(64, 1, 1) {
         %wm3  = u32.and %w23, %c_hi
         %wf3  = u32.bitcast_f32 %wm3
 
-        // Unpack BF16 conv bias[ch]
         %bp_i = u32.shr %ch, %c1
         %bp   = buf.load %conv_b[%bp_i]
         %par  = u32.and %ch, %c1
@@ -64,18 +52,69 @@ gpu_kernel @noble_mamba2_conv1d_silu_batch local_size(64, 1, 1) {
         %bb   = select %is_h, %bhi, %blo
         %bf   = u32.bitcast_f32 %bb
 
-        %a0   = f32.fma %s0, %wf0, %bf
-        %a1   = f32.fma %s1, %wf1, %a0
-        %a2   = f32.fma %s2, %wf2, %a1
-        %acc  = f32.fma %x_new, %wf3, %a2
+        %is_seq = u32.ne %chunk_len, %c0
+        if %is_seq {
+            // Wave 30: Register-resident sequential chunked prefill on slot 0 (1x conv_state load & store!)
+            %st_init = buf.load %conv_state[%ch]
+            %si_x    = vec.extract %st_init, 0
+            %si_0    = vec.extract %st_init, 1
+            %si_1    = vec.extract %st_init, 2
+            %si_2    = vec.extract %st_init, 3
 
-        // SiLU(acc) = acc / (1 + exp(-acc))
-        %nacc = f32.neg %acc
-        %ncl  = f32.clamp %nacc, %cf_n80, %cf_80
-        %en   = f32.exp %ncl
-        %den  = f32.add %cf1, %en
-        %silu = f32.div %acc, %den
+            for (%t: u32 = %c0, %rx: f32 = %si_x, %r0: f32 = %si_0, %r1: f32 = %si_1, %r2: f32 = %si_2) bounded u32.ult %t, %chunk_len {
+                %tp_base = u32.mul %t, %proj_stride
+                %tp_xbc  = u32.add %tp_base, %xbc_off
+                %tin_i   = u32.add %tp_xbc, %ch
+                %tx_new  = buf.load %in_proj[%tin_i]
 
-        buf.store %xbc_out[%s_idx], %silu
+                %ta0     = f32.fma %r0, %wf0, %bf
+                %ta1     = f32.fma %r1, %wf1, %ta0
+                %ta2     = f32.fma %r2, %wf2, %ta1
+                %tacc    = f32.fma %tx_new, %wf3, %ta2
+
+                %tnacc   = f32.neg %tacc
+                %tncl    = f32.clamp %tnacc, %cf_n80, %cf_80
+                %ten     = f32.exp %tncl
+                %tden    = f32.add %cf1, %ten
+                %tsilu   = f32.div %tacc, %tden
+
+                %to_base = u32.mul %t, %conv_dim
+                %to_idx  = u32.add %to_base, %ch
+                buf.store %xbc_out[%to_idx], %tsilu
+
+                %t_n     = u32.add %t, %c1
+                next (%t_n, %r0, %r1, %r2, %tx_new)
+            }
+            %st_fin = vec4.make %rx, %r0, %r1, %r2
+            buf.store %conv_state[%ch], %st_fin
+        } else {
+            %p_base = u32.mul %b_idx, %proj_stride
+            %p_xbc  = u32.add %p_base, %xbc_off
+            %in_idx = u32.add %p_xbc, %ch
+            %x_new  = buf.load %in_proj[%in_idx]
+
+            %s_base = u32.mul %b_idx, %conv_dim
+            %s_idx  = u32.add %s_base, %ch
+            %st     = buf.load %conv_state[%s_idx]
+            %s0     = vec.extract %st, 1
+            %s1     = vec.extract %st, 2
+            %s2     = vec.extract %st, 3
+            %st_new = vec4.make %s0, %s1, %s2, %x_new
+            buf.store %conv_state[%s_idx], %st_new
+
+            %a0   = f32.fma %s0, %wf0, %bf
+            %a1   = f32.fma %s1, %wf1, %a0
+            %a2   = f32.fma %s2, %wf2, %a1
+            %acc  = f32.fma %x_new, %wf3, %a2
+
+            // SiLU(acc) = acc / (1 + exp(-acc))
+            %nacc = f32.neg %acc
+            %ncl  = f32.clamp %nacc, %cf_n80, %cf_80
+            %en   = f32.exp %ncl
+            %den  = f32.add %cf1, %en
+            %silu = f32.div %acc, %den
+
+            buf.store %xbc_out[%s_idx], %silu
+        }
     }
 }
