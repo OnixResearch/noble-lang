@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use noble_tools::crypto_so::{
-    blake3_hex, build_lib_noble_crypto, extract_lean_chunks_from_source,
+    blake3_hex, build_lib_noble_crypto, extract_lean_chunks_from_source, run_verify_and_smoke,
     verify_so_matches_lean_proofs, BuildCryptoOptions,
 };
 use noble_tools::evidence_transport::{
@@ -833,4 +833,113 @@ fn evidence_transport_positive_and_all_fail_closed_controls() {
     let drift_err = load_transport_evidence(&ev_dir, &m_ev, &fake_witness, &pubkey_path)
         .expect_err("rederived drift must fail");
     assert!(drift_err.contains("differs from the rederived trusted-CLI receipt"));
+}
+
+#[test]
+fn crypto_so_npkg_only_verify_and_inspect_chunks_and_noble_cli_routing() {
+    let root = repo_root();
+    let tmp = TempDirGuard::new("noble-npkg-only-routing");
+    let removed_subcmd = ["verify", "package", "so"].join("-");
+
+    // 1. Standalone .so stage is rejected by run_verify_and_smoke and CLI --so-dir is removed
+    let stage_err = run_verify_and_smoke(&root, &removed_subcmd, None, None, None)
+        .expect_err("removed standalone .so stage must fail closed");
+    assert!(
+        stage_err.contains("verify-npkg"),
+        "expected verify-npkg guidance, got: {stage_err}"
+    );
+
+    let tools_bin = env!("CARGO_BIN_EXE_noble-tools");
+    let so_dir_out = Command::new(tools_bin)
+        .args([
+            "crypto-so",
+            "verify-and-smoke",
+            "--so-dir",
+            &tmp.path().to_string_lossy(),
+        ])
+        .output()
+        .expect("run crypto-so verify-and-smoke --so-dir");
+    assert!(
+        !so_dir_out.status.success(),
+        "--so-dir must be rejected after standalone .so removal"
+    );
+
+    // 2. `crypto-so inspect-chunks` remains intact (used by xtask/src/bench_misc.rs)
+    let inspect_out = Command::new(tools_bin)
+        .args(["crypto-so", "inspect-chunks"])
+        .current_dir(&root)
+        .output()
+        .expect("run crypto-so inspect-chunks");
+    assert!(
+        inspect_out.status.success(),
+        "inspect-chunks failed: {}",
+        String::from_utf8_lossy(&inspect_out.stderr)
+    );
+    let inspect_json: Value =
+        serde_json::from_slice(&inspect_out.stdout).expect("parse inspect-chunks JSON");
+    assert_eq!(inspect_json["kernel_count"], 14);
+    assert_eq!(
+        inspect_json["kernels"].as_array().map(Vec::len),
+        Some(14)
+    );
+
+    // 3. `noble verify` / `noble prove` forward `verify-npkg` to `noble-witness-check`
+    //    but NEVER forward the removed standalone `.so` subcommand.
+    let fake_bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&fake_bin_dir).expect("mkdir fake bin");
+    let fake_witness = fake_bin_dir.join("noble-witness-check");
+    fs::write(&fake_witness, "#!/bin/sh\necho \"WITNESS:$*\"\n").expect("write fake witness");
+    fs::set_permissions(&fake_witness, fs::Permissions::from_mode(0o755)).expect("chmod witness");
+    let fake_pcc = fake_bin_dir.join("noble-pcc");
+    fs::write(&fake_pcc, "#!/bin/sh\necho \"PCC:$*\"\n").expect("write fake pcc");
+    fs::set_permissions(&fake_pcc, fs::Permissions::from_mode(0o755)).expect("chmod pcc");
+
+    let noble_bin = env!("CARGO_BIN_EXE_noble");
+    let ok_npkg = Command::new(noble_bin)
+        .args([
+            "--bin-dir",
+            &fake_bin_dir.to_string_lossy(),
+            "verify",
+            "verify-npkg",
+            "--help",
+        ])
+        .output()
+        .expect("run noble verify verify-npkg");
+    assert!(ok_npkg.status.success());
+    assert!(
+        String::from_utf8_lossy(&ok_npkg.stdout).contains("WITNESS:verify-npkg --help"),
+        "verify-npkg must forward to noble-witness-check"
+    );
+
+    let bad_verify = Command::new(noble_bin)
+        .args([
+            "--bin-dir",
+            &fake_bin_dir.to_string_lossy(),
+            "verify",
+            &removed_subcmd,
+        ])
+        .output()
+        .expect("run noble verify removed subcmd");
+    assert!(
+        !bad_verify.status.success(),
+        "removed standalone .so verify subcmd must not succeed"
+    );
+    assert!(
+        !String::from_utf8_lossy(&bad_verify.stdout).contains("WITNESS:"),
+        "removed standalone .so verify subcmd must NOT forward to noble-witness-check"
+    );
+
+    let prove_out = Command::new(noble_bin)
+        .args([
+            "--bin-dir",
+            &fake_bin_dir.to_string_lossy(),
+            "prove",
+            &removed_subcmd,
+        ])
+        .output()
+        .expect("run noble prove removed subcmd");
+    assert!(
+        !String::from_utf8_lossy(&prove_out.stdout).contains("WITNESS:"),
+        "removed standalone .so prove subcmd must NOT forward to noble-witness-check"
+    );
 }

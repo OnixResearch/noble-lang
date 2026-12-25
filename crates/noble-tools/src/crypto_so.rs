@@ -2111,209 +2111,6 @@ fn run_parser_negative_controls() -> Result<(), String> {
     Ok(())
 }
 
-fn patch_first_symbol_to_ifunc(elf: &[u8]) -> Result<Vec<u8>, String> {
-    let mut mutated = elf.to_vec();
-    let phoff = u64_to_usize_checked(read_u64_le(&mutated, 32)?, "e_phoff")?;
-    let phentsize = read_u16_le(&mutated, 54)? as usize;
-    let phnum = read_u16_le(&mutated, 56)? as usize;
-    let mut dyn_off = None;
-    let mut dyn_size = 0usize;
-    for i in 0..phnum {
-        let b = phoff
-            .checked_add(i.checked_mul(phentsize).ok_or("E_ELF_OOB: phdr overflow")?)
-            .ok_or("E_ELF_OOB: phdr base overflow")?;
-        if read_u32_le(&mutated, b)? == 2 {
-            dyn_off = Some(u64_to_usize_checked(read_u64_le(&mutated, b + 8)?, "p_offset")?);
-            dyn_size = u64_to_usize_checked(read_u64_le(&mutated, b + 32)?, "p_filesz")?;
-            break;
-        }
-    }
-    let dyn_off = dyn_off.ok_or("PT_DYNAMIC not found")?;
-    let mut symtab_off = None;
-    for off in (0..dyn_size).step_by(16) {
-        let entry = dyn_off.checked_add(off).ok_or("E_ELF_OOB: dyn overflow")?;
-        if read_i64_le(&mutated, entry)? == 6 {
-            symtab_off = Some(u64_to_usize_checked(
-                read_u64_le(&mutated, entry + 8)?,
-                "DT_SYMTAB",
-            )?);
-            break;
-        }
-    }
-    let symtab_off = symtab_off.ok_or("DT_SYMTAB not found")?;
-    let target = symtab_off
-        .checked_add(28)
-        .ok_or("E_ELF_OOB: symtab target overflow")?;
-    let slot = mutated
-        .get_mut(target)
-        .ok_or("E_ELF_OOB: symtab target OOB")?;
-    *slot = (1 << 4) | 10;
-    Ok(mutated)
-}
-
-fn run_verify_package_so_auth_gate(
-    repo_root: &Path,
-    so_path: &Path,
-    manifest: &Value,
-    elf: &[u8],
-    scratch_dir: &Path,
-    witness_bin: &Path,
-    signer: &TestLmsSigner,
-) -> Result<(Value, PathBuf, String), String> {
-    let pubkey_hex = signer.public_key_hex();
-    let envelope =
-        build_boundary_package_envelope_v2(signer, 0, manifest, &OptionalBoundaryEvidence::default())?;
-    let env_path = scratch_dir.join("lms-envelope.json");
-    fs::write(
-        &env_path,
-        format!("{}\n", serde_json::to_string_pretty(&envelope).map_err(|e| e.to_string())?),
-    )
-    .map_err(|e| e.to_string())?;
-
-    let pos = Command::new(witness_bin)
-        .args([
-            "verify-package-so",
-            "--so",
-            &so_path.to_string_lossy(),
-            "--manifest",
-            &env_path.to_string_lossy(),
-            "--lms-pubkey-hex",
-            &pubkey_hex,
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !pos.status.success() {
-        return Err(format!(
-            "verify-package-so positive failed: {}\n{}",
-            String::from_utf8_lossy(&pos.stdout),
-            String::from_utf8_lossy(&pos.stderr),
-        ));
-    }
-    let pos_verdict: Value = serde_json::from_slice(&pos.stdout).map_err(|e| e.to_string())?;
-    assert_authenticated_unreplayed_verdict(
-        &pos_verdict,
-        &ExpectedVerdict {
-            abi_id: manifest["abi_id"].as_str(),
-            npkg_blake3: None,
-            exported_symbol_count: manifest["kernel_count"].as_u64(),
-        },
-    )?;
-
-    let req_replay = Command::new(witness_bin)
-        .args([
-            "verify-package-so",
-            "--so",
-            &so_path.to_string_lossy(),
-            "--manifest",
-            &env_path.to_string_lossy(),
-            "--lms-pubkey-hex",
-            &pubkey_hex,
-            "--require-replayed",
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if req_replay.status.success() {
-        return Err("--require-replayed MUST fail closed without evidence".to_string());
-    }
-    let rr_out = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&req_replay.stdout),
-        String::from_utf8_lossy(&req_replay.stderr)
-    );
-    if !rr_out.contains("E_WITNESS_LIVE_REPLAY_REQUIRED") {
-        return Err(format!("expected E_WITNESS_LIVE_REPLAY_REQUIRED, got: {rr_out}"));
-    }
-
-    let tampered_path = scratch_dir.join("libnoble_crypto_tampered.so");
-    let mut tampered = elf.to_vec();
-    tampered[0x1000] ^= 0x01;
-    fs::write(&tampered_path, &tampered).map_err(|e| e.to_string())?;
-    let neg = Command::new(witness_bin)
-        .args([
-            "verify-package-so",
-            "--so",
-            &tampered_path.to_string_lossy(),
-            "--manifest",
-            &env_path.to_string_lossy(),
-            "--lms-pubkey-hex",
-            &pubkey_hex,
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
-    let neg_out = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&neg.stdout),
-        String::from_utf8_lossy(&neg.stderr)
-    );
-    if neg.status.success() || !neg_out.contains("E_WITNESS_SO_DIGEST_MISMATCH") {
-        return Err(format!("1-bit tampered .so must fail with E_WITNESS_SO_DIGEST_MISMATCH: {neg_out}"));
-    }
-
-    let ifunc_elf = patch_first_symbol_to_ifunc(elf)?;
-    let ifunc_path = scratch_dir.join("libnoble_crypto_ifunc.so");
-    fs::write(&ifunc_path, &ifunc_elf).map_err(|e| e.to_string())?;
-    let ifunc_aud = verify_so_matches_lean_proofs(repo_root, &ifunc_elf, manifest);
-    if !ifunc_aud.as_ref().is_err_and(|e| e.contains("E_ELF_FORBIDDEN_IFUNC")) {
-        return Err(format!("expected E_ELF_FORBIDDEN_IFUNC, got {ifunc_aud:?}"));
-    }
-    let mut ifunc_manifest = manifest.clone();
-    ifunc_manifest["so_blake3"] = json!(blake3_hex(&ifunc_elf));
-    let ifunc_env = build_boundary_package_envelope_v2(
-        signer,
-        2,
-        &ifunc_manifest,
-        &OptionalBoundaryEvidence::default(),
-    )?;
-    let ifunc_env_path = scratch_dir.join("lms-envelope-ifunc.json");
-    fs::write(
-        &ifunc_env_path,
-        format!("{}\n", serde_json::to_string_pretty(&ifunc_env).map_err(|e| e.to_string())?),
-    )
-    .map_err(|e| e.to_string())?;
-    let ifunc_run = Command::new(witness_bin)
-        .args([
-            "verify-package-so",
-            "--so",
-            &ifunc_path.to_string_lossy(),
-            "--manifest",
-            &ifunc_env_path.to_string_lossy(),
-            "--lms-pubkey-hex",
-            &pubkey_hex,
-        ])
-        .output()
-        .map_err(|e| e.to_string())?;
-    let ifunc_out = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&ifunc_run.stdout),
-        String::from_utf8_lossy(&ifunc_run.stderr)
-    );
-    if ifunc_run.status.success() || !ifunc_out.contains("E_WITNESS_ELF_IFUNC_FORBIDDEN") {
-        return Err(format!(
-            "re-signed IFUNC .so must fail with E_WITNESS_ELF_IFUNC_FORBIDDEN: {ifunc_out}"
-        ));
-    }
-
-    let receipt = json!({
-        "schema": "noble-crypto-so-verify-package-auth-receipt/v2",
-        "passed": true,
-        "evidence_tier": AUTHENTICATED_BYTES_TIER,
-        "semantic_admission": false,
-        "positive_verdict": pos_verdict,
-        "negative_controls": {
-            "require_replayed_rejected": true,
-            "require_replayed_error_code": "E_WITNESS_LIVE_REPLAY_REQUIRED",
-            "one_bit_pf_x_tamper_rejected": true,
-            "one_bit_pf_x_error_code": "E_WITNESS_SO_DIGEST_MISMATCH",
-            "dynsym_ifunc_elf_auditor_rejected": true,
-            "dynsym_ifunc_resigned_witness_check_rejected": true,
-            "dynsym_ifunc_resigned_witness_check_error_code": "E_WITNESS_ELF_IFUNC_FORBIDDEN",
-        },
-        "skipped": ["symbol_receipt_positive", "live_replay_positive"],
-        "skip_reason": "receipt and replay evidence require an independent --evidence-dir",
-    });
-    Ok((receipt, env_path, pubkey_hex))
-}
-
 fn compile_npkg_zero_copy_kats_bin(repo_root: &Path, scratch_dir: &Path) -> Result<PathBuf, String> {
     let clang = find_clang_bin()?;
     let src = repo_root.join("tools/noble-crypto-so/npkg_zero_copy_kats.c");
@@ -2967,44 +2764,26 @@ pub fn run_iroh_hotswap_e2e(
 pub fn run_verify_and_smoke(
     repo_root: &Path,
     stage: &str,
-    so_dir: Option<&Path>,
     out_json: Option<&Path>,
     evidence_dir: Option<&Path>,
     independent_pubkey_json: Option<&Path>,
 ) -> Result<Value, String> {
-    if !matches!(stage, "all" | "verify-package-so") || (stage != "all" && evidence_dir.is_some()) {
-        return Err("Expected --stage all or verify-package-so; independent evidence requires all".to_string());
+    if stage != "all" {
+        return Err(
+            "Expected --stage all; standalone .so verification has been removed in favor of .npkg v3 (verify-npkg)"
+                .to_string(),
+        );
     }
     if evidence_dir.is_some() != independent_pubkey_json.is_some() {
-        return Err("--evidence-dir and --independent-pubkey-json must be supplied together".to_string());
+        return Err(
+            "--evidence-dir and --independent-pubkey-json must be supplied together".to_string(),
+        );
     }
 
     let scratch_dir = make_temp_dir("noble-crypto-so")?;
     let result = (|| -> Result<Value, String> {
         let signer = TestLmsSigner::dev_ci_default();
         let witness_bin = find_witness_check_bin(repo_root)?;
-
-        if stage == "verify-package-so" {
-            let so_dir = so_dir.ok_or("--stage verify-package-so requires --so-dir <DIR>")?;
-            let so_path = so_dir.join("libnoble_crypto.so");
-            let manifest_path = so_dir.join("noble-crypto-manifest.json");
-            let elf = fs::read(&so_path).map_err(|e| e.to_string())?;
-            let manifest: Value =
-                serde_json::from_slice(&fs::read(&manifest_path).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-            run_parser_negative_controls()?;
-            verify_so_matches_lean_proofs(repo_root, &elf, &manifest)?;
-            let (verdict, _, _) = run_verify_package_so_auth_gate(
-                repo_root,
-                &so_path,
-                &manifest,
-                &elf,
-                &scratch_dir,
-                &witness_bin,
-                &signer,
-            )?;
-            return Ok(verdict);
-        }
 
         run_parser_negative_controls()?;
         let built = build_lib_noble_crypto(
@@ -3025,20 +2804,31 @@ pub fn run_verify_and_smoke(
             return Err("unexpected manifest invariants in verify-and-smoke".to_string());
         }
 
-        let (verify_gate, env_path, pubkey_hex) = run_verify_package_so_auth_gate(
-            repo_root,
-            &built.so_path,
-            manifest,
-            &built.elf,
-            &scratch_dir,
-            &witness_bin,
+        let pubkey_hex = signer.public_key_hex();
+        let envelope = build_boundary_package_envelope_v2(
             &signer,
+            0,
+            manifest,
+            &OptionalBoundaryEvidence::default(),
         )?;
+        let env_path = scratch_dir.join("lms-envelope.json");
+        fs::write(
+            &env_path,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&envelope).map_err(|e| e.to_string())?
+            ),
+        )
+        .map_err(|e| e.to_string())?;
 
         let pubkey_json_path = scratch_dir.join("lms-pubkey.json");
         fs::write(
             &pubkey_json_path,
-            format!("{}\n", serde_json::to_string_pretty(&json!({ "lms_pubkey_hex": pubkey_hex })).unwrap_or_default()),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&json!({ "lms_pubkey_hex": pubkey_hex }))
+                    .unwrap_or_default()
+            ),
         )
         .map_err(|e| e.to_string())?;
 
@@ -3080,10 +2870,74 @@ pub fn run_verify_and_smoke(
             },
         )?;
 
+        let req_replay = Command::new(&witness_bin)
+            .args([
+                "verify-npkg",
+                "--npkg",
+                &npkg.npkg_path.to_string_lossy(),
+                "--pubkey-json",
+                &pubkey_json_path.to_string_lossy(),
+                "--require-replayed",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if req_replay.status.success() {
+            return Err(
+                "verify-npkg --require-replayed MUST fail closed without evidence".to_string(),
+            );
+        }
+        let rr_out = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&req_replay.stdout),
+            String::from_utf8_lossy(&req_replay.stderr)
+        );
+        if !rr_out.contains("E_WITNESS_LIVE_REPLAY_REQUIRED") {
+            return Err(format!(
+                "expected E_WITNESS_LIVE_REPLAY_REQUIRED, got: {rr_out}"
+            ));
+        }
+
+        let tampered_npkg_path = scratch_dir.join("libnoble_crypto_tampered.npkg");
+        let mut tampered_npkg = npkg.npkg_bytes.clone();
+        let exec_off = npkg.pack_info["exec_text_off"].as_u64().unwrap_or(4096) as usize;
+        let tamper_slot = tampered_npkg
+            .get_mut(exec_off)
+            .ok_or_else(|| format!("E_NPKG_TAMPER_OFFSET_OOB: exec_text_off={exec_off}"))?;
+        *tamper_slot ^= 0x01;
+        fs::write(&tampered_npkg_path, &tampered_npkg).map_err(|e| e.to_string())?;
+        let tamper_run = Command::new(&witness_bin)
+            .args([
+                "verify-npkg",
+                "--npkg",
+                &tampered_npkg_path.to_string_lossy(),
+                "--pubkey-json",
+                &pubkey_json_path.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let tamper_out = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&tamper_run.stdout),
+            String::from_utf8_lossy(&tamper_run.stderr)
+        );
+        if tamper_run.status.success() {
+            return Err(format!(
+                "1-bit tampered .npkg must fail closed in verify-npkg: {tamper_out}"
+            ));
+        }
+        let tamper_err_code =
+            extract_e_code(&tamper_out).unwrap_or_else(|| "E_WITNESS_REJECTED".to_string());
+
         let pins_path = scratch_dir.join("spec-pins.json");
         let pins = build_spec_pins_manifest(manifest, None, "none")?;
-        fs::write(&pins_path, format!("{}\n", serde_json::to_string_pretty(&pins).unwrap_or_default()))
-            .map_err(|e| e.to_string())?;
+        fs::write(
+            &pins_path,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&pins).unwrap_or_default()
+            ),
+        )
+        .map_err(|e| e.to_string())?;
         let keyless_run = Command::new(&witness_bin)
             .args([
                 "verify-npkg",
@@ -3111,6 +2965,21 @@ pub fn run_verify_and_smoke(
                 exported_symbol_count: manifest["kernel_count"].as_u64(),
             },
         )?;
+
+        let verify_npkg_gate = json!({
+            "schema": "noble-crypto-npkg-verify-auth-receipt/v3",
+            "passed": true,
+            "evidence_tier": AUTHENTICATED_BYTES_TIER,
+            "semantic_admission": false,
+            "static_verdict": static_verdict,
+            "keyless_verdict": keyless_verdict,
+            "negative_controls": {
+                "require_replayed_rejected": true,
+                "require_replayed_error_code": "E_WITNESS_LIVE_REPLAY_REQUIRED",
+                "one_bit_exec_tamper_rejected": true,
+                "one_bit_exec_tamper_error_code": tamper_err_code,
+            },
+        });
 
         let evidence_gate = if let (Some(ed), Some(pk)) = (evidence_dir, independent_pubkey_json) {
             let ev = load_transport_evidence(ed, manifest, &witness_bin, pk)?;
@@ -3171,11 +3040,11 @@ pub fn run_verify_and_smoke(
             run_iroh_hotswap_e2e(repo_root, true, Some(&scratch_dir.join("iroh-e2e")))?;
 
         Ok(json!({
-            "schema": "noble-crypto-so-verify-and-smoke/v2",
+            "schema": "noble-crypto-npkg-verify-and-smoke/v3",
             "manifest": manifest,
             "evidence_tier": if evidence_gate.is_some() { "STATEMENT_CHECKED" } else { AUTHENTICATED_BYTES_TIER },
             "semantic_admission": false,
-            "verify_package_so_gate": verify_gate,
+            "verify_npkg_gate": verify_npkg_gate,
             "evidence_gate": evidence_gate,
             "npkg_zero_copy_kats": kat_receipt,
             "zen5_fuzz": fuzz_receipt,
@@ -3280,7 +3149,6 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
         }
         "verify-and-smoke" => {
             let mut stage = "all".to_string();
-            let mut so_dir: Option<PathBuf> = None;
             let mut out_json: Option<PathBuf> = None;
             let mut evidence_dir: Option<PathBuf> = None;
             let mut independent_pubkey: Option<PathBuf> = None;
@@ -3290,10 +3158,6 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
                     "--stage" => {
                         i += 1;
                         stage = args.get(i).ok_or("--stage needs value")?.clone();
-                    }
-                    "--so-dir" => {
-                        i += 1;
-                        so_dir = Some(PathBuf::from(args.get(i).ok_or("--so-dir needs value")?));
                     }
                     "--out-json" => {
                         i += 1;
@@ -3316,7 +3180,6 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
             let _ = run_verify_and_smoke(
                 repo_root,
                 &stage,
-                so_dir.as_deref(),
                 out_json.as_deref(),
                 evidence_dir.as_deref(),
                 independent_pubkey.as_deref(),

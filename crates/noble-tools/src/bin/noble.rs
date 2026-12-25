@@ -322,7 +322,6 @@ fn should_passthrough_verify(rest: &[String]) -> bool {
                 | "verify-receipt"
                 | "verify-option-b-export"
                 | "verify-lms-manifest"
-                | "verify-package-so"
         )
     )
 }
@@ -8285,7 +8284,6 @@ fn cmd_dispatch_prove(explicit_bin_dir: Option<&Path>, args: &[String]) -> Resul
             "verify-option-b-export"
             | "verify-lms-manifest"
             | "verify-receipt"
-            | "verify-package-so"
             | "verify-npkg",
         ) => cmd_dispatch(
             SiblingBinary::NobleWitnessCheck,
