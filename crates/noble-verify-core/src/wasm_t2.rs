@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use crate::{pqc_lms::*, recipe::*};
+use crate::{npkg_v3_core::DEV_CI_LMS_PUBKEY_BLAKE3, pqc_lms::*, recipe::*};
 use alloc::{
     collections::BTreeSet,
     format,
@@ -7,7 +7,14 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use noble_pcc_elf_core::tcb_parsers::wasm_interp_core::*;
+use noble_pcc_elf_core::tcb_parsers::{
+    wasm_interp_core::*,
+    wasm_t2_admit_core::{
+        verify_wasm_t2_admission, verify_wasm_t2_custody, verify_wasm_t2_disclosures,
+        verify_wasm_t2_header, RESIDUAL_BROWSER_WASM_JIT, RESIDUAL_PHYSICAL_CPU_SILICON,
+        RESIDUAL_PINNED_VERIFIER_BINARIES, WASM_T2_TIER_HOST_JIT, WASM_T2_TIER_VERIFIED_INTERP,
+    },
+};
 pub const WASM_T2_TIER_CANONICAL: &str = "T2_PORTABLE_BYTECODE";
 pub const WASM_T2_SEMANTICS_MODULE: &str = "NobleCoreWasmModuleSem";
 pub const WASM_T2_VALIDATOR_FN: &str = "NobleCoreWasmModuleSem.validateWasmModule";
@@ -70,22 +77,41 @@ impl ResidualAssumption {
         Self::MicroarchitecturalSideChannels,
         Self::PinnedExternalVerifierBinaries,
     ];
-    pub fn mandatory_for_host_jit() -> [Self; 4] {
+    const fn with_mode(extra: Self) -> [Self; 4] {
         [
             Self::PhysicalCpuSilicon,
             Self::MicroarchitecturalSideChannels,
             Self::PinnedExternalVerifierBinaries,
-            Self::WasmHostJit,
+            extra,
         ]
+    }
+    pub fn mandatory_for_host_jit() -> [Self; 4] {
+        Self::with_mode(Self::WasmHostJit)
     }
     pub fn mandatory_for_verified_interp() -> [Self; 4] {
-        [
-            Self::PhysicalCpuSilicon,
-            Self::MicroarchitecturalSideChannels,
-            Self::PinnedExternalVerifierBinaries,
-            Self::WasmVerifiedInterpreter,
-        ]
+        Self::with_mode(Self::WasmVerifiedInterpreter)
     }
+}
+const fn wasm_t2_verus_tier(mode: WasmT2ExecutionMode) -> u8 {
+    match mode {
+        WasmT2ExecutionMode::HostWasmJit => WASM_T2_TIER_HOST_JIT,
+        WasmT2ExecutionMode::VerifiedWasmInterpCore => WASM_T2_TIER_VERIFIED_INTERP,
+    }
+}
+fn wasm_t2_disclosure_mask(declared: &[ResidualAssumption]) -> u32 {
+    let mut mask = 0u32;
+    for r in declared {
+        match r {
+            ResidualAssumption::PhysicalCpuSilicon => mask |= RESIDUAL_PHYSICAL_CPU_SILICON,
+            ResidualAssumption::PinnedExternalVerifierBinaries => {
+                mask |= RESIDUAL_PINNED_VERIFIER_BINARIES
+            }
+            ResidualAssumption::WasmHostJit => mask |= RESIDUAL_BROWSER_WASM_JIT,
+            ResidualAssumption::MicroarchitecturalSideChannels
+            | ResidualAssumption::WasmVerifiedInterpreter => {}
+        }
+    }
+    mask
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WasmT2ExecutionMode {
@@ -209,6 +235,14 @@ impl VerifiedWasmT2LiveReplayToken {
     ) -> Result<Self, WasmT2AdmissionError> {
         let v = verify_lms_signature(pubkey, sig, &wasm_t2_lms_signing_message(stmt))
             .map_err(|e| werr(E_WASM_T2_LMS_AUTH_FAILED, format!("WASM T2 LMS: {e}")))?;
+        let _custody_w = verify_wasm_t2_custody(
+            stmt.d.wasm_raw_blake3 != [0u8; 32],
+            stmt.d.spec_id != [0u8; 32],
+            !v.pubkey_blake3().is_empty(),
+            v.pubkey_blake3() == encode_hex(&DEV_CI_LMS_PUBKEY_BLAKE3),
+            true,
+        )
+        .map_err(|e| werr(E_WASM_T2_LMS_AUTH_FAILED, format!("WASM T2 custody: {e:?}")))?;
         Ok(Self {
             statement_blake3: stmt.d.statement_blake3,
             artifact_blake3: stmt.d.artifact_blake3,
@@ -333,6 +367,9 @@ fn validate_residual_set(
         set.contains(&req),
         werr(code, format!("mode requires `{}`", req.canonical_str()))
     );
+    let _disc_w =
+        verify_wasm_t2_disclosures(wasm_t2_verus_tier(mode), wasm_t2_disclosure_mask(declared))
+            .map_err(|e| werr(code, format!("Verus T2 disclosure gate: {e:?}")))?;
     Ok(set.into_iter().collect())
 }
 pub fn compute_wasm_t2_receipt_blake3(
@@ -409,6 +446,8 @@ pub fn validate_wasm_binary_for_t2(
     export_name: &str,
 ) -> Result<WasmModuleSummary, WasmT2AdmissionError> {
     validate_wasm_export_name_ident(export_name)?;
+    let _hdr_w = verify_wasm_t2_header(wasm_bytes)
+        .map_err(|e| werr(E_WASM_T2_INVALID_MODULE, format!("WASM T2 header: {e:?}")))?;
     let summary = validate_wasm_module_core(wasm_bytes, import_policy)
         .map_err(|e| map_interp_err(e, "module"))?;
     for cidx in 0..summary.code_count as usize {
@@ -629,6 +668,17 @@ pub fn admit_wasm_t2_with_token(
             && ct_root_eq(token.wasm_raw_blake3(), stmt.wasm_raw_blake3()),
         werr(E_WASM_T2_BINDING_MISMATCH, "token mismatch")
     );
+    let _admit_w = verify_wasm_t2_admission(
+        wasm_bytes,
+        wasm_t2_verus_tier(stmt.execution_mode()),
+        wasm_t2_disclosure_mask(stmt.residual_assumptions()),
+        re_raw != [0u8; 32],
+        *stmt.spec_id() != [0u8; 32],
+        !token.lms_pubkey_blake3().is_empty(),
+        token.lms_pubkey_blake3() == encode_hex(&DEV_CI_LMS_PUBKEY_BLAKE3),
+        true,
+    )
+    .map_err(|e| werr(E_WASM_T2_BINDING_MISMATCH, format!("WASM T2 admit: {e:?}")))?;
     Ok(build_receipt(
         stmt,
         true,
