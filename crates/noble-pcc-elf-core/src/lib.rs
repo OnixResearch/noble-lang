@@ -15,7 +15,7 @@ pub mod lean_kernel_whnf_core;
 pub mod linked_window_core;
 pub mod meta_audit_core;
 pub mod nld1_nfat_core;
-pub mod npkg_header_core;
+pub mod npkg_header_core; pub mod npkg_v3_seal_core;
 pub mod nssa_merkle_core;
 pub mod optb_stmt_core; pub mod option_b_ndjson_core; pub mod ouroboros_binding_core;
 pub mod pqc_lms_core;
