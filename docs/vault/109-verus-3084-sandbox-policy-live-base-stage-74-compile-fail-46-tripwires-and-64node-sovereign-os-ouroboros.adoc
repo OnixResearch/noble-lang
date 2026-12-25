@@ -1,0 +1,32 @@
+= Wave 13: 3,084 Verus Verified Items (Sandbox Policy Core), Live Base-Stage & Sandbox Wiring, 74 Locked compile_fail Proofs, 46 TypeTripwires, 64-Node Sovereign-OS Ouroboros Store & 90 Triple-Kernel Lean Theorems
+:scope: noble
+:status: verified
+:date: 2026-12-25
+:commits: b0c2293e, 213b5699, c0b67bcb, 63c86493, 29495b48
+
+== 1. Subtractive Hardening & Ouroboros Scorecard
+
+* **Choke point collapsed:**
+  ** Reached **`3,084` total verified Verus items (`2,966 + 118 = 3,084`, `+56` verified, `0` errors)** while keeping `unverified_tcb_prod_loc` strictly unchanged at **`1,511 <= 1,535`** (`-62,414` LOC / `-97.6%` vs. baseline `7cf777f1`) and `noble_pcc_prod_loc` at **`319 <= 339`** (`+0` net unverified prod LOC, zero extra horizontal line-packing).
+  ** Sealed 8 additional witness & policy types with Gate 17 `TypeTripwire`s (`38 -> 46`) and added 5 new `compile_fail` non-forgery proofs (`69 -> 74` locked, `75/75` doctests passing across 7 crates): `PinnedSpecPolicy`, `VerifiedManifestEntryWitness`, `VerifiedOptionBReceiptWitness`, `VerifiedBaseStagePolicyWitness`, `VerifiedSandboxPolicyWitness` (`E0451` + `E0277`), `OptionBSandboxPolicy`, `OptionBReplayVerdict`, and `VerifiedLmsReceiptSignature`.
+  ** All `15/15` discrete ratchets remain at mathematical ideal (`shell_python_scripts == 0`, `non_rust_exec_map_files == 0`, `mjs_files == 0`, `embed_legacy_npkg_sites == 0`, `wx_unwitnessed_flush_sites == 0`, `wx_seal_sites == 1`, `rx_seal_sites == 1`, `raw_mprotect_exec_sites == 1`, `statement_only_replay_sites == 1`).
+* **Invariant shifted left:**
+  ** New `#![no_std]` Verus module `crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs` (`+56` verified items, private-field non-forgeable `VerifiedSandboxPolicyWitness` with `compile_fail,E0451` + `compile_fail,E0277`) proves Option B sandbox isolation (network disabled, nested userns disabled, all caps dropped, env cleared with zero forbidden vars, active bounded cBPF seccomp filter), bit-vector `bwrap` RO/RW bind-mount disjointness (`(ro & rw) == 0`, `/nix/store`, `/base`, `/in` strictly non-writable), bounded positive CPU/memory/nproc/tmpfs/wall-timeout/export limits, and non-zero 32-byte receipt custody BLAKE3 digest.
+  ** Wired Verus `option_b_base_stage_core` (`verify_base_stage_policy_witness`, `verify_base_stage_permissions`, `verify_staged_lean_path_order`) AND `option_b_sandbox_policy_core` (`verify_sandbox_policy_witness`, `verify_sandbox_resource_limits`) LIVE inside `crates/noble-pcc/src/release/base_olean_stage.rs` and `crates/noble-pcc/src/release/option_b_sandbox.rs`, registered in `docs/tcb-rule-ledger.json` (`INV-02`, `INV-03`, `OPTB-02`).
+  ** Expanded Ouroboros Self-Hosted Store DAG `58 -> 64` real on-disk `.nssa` kernels (`+6` Sovereign OS engines: `v_os_aspen_bridge`, `v_os_pku_switch`, `v_os_pvh_vmm`, `v_os_gpu_dispatch`, `v_os_ucan_attenuate`, `v_os_lms_revoke`, embedded via pure `include_bytes!` in `ouroboros_self_host_e2e.rs` and `ouroboros_genesis_embed_e2e.rs`) with Gen-1→Gen-13 zero-reproof hot-swap (`hotswap_count == 12`, `parent_reproofs_required == 0`, `v_blake3` Gen-13 `240 B / 192 steps`, `total_stack_bytes == 7,552`, `total_step_bound == 107,864`).
+  ** Extended `verification/gpu-lower/proofs/NobleOuroborosDagFunctor.lean` `84 -> 90` exported triple-kernel theorems (Section 15: 64-node Sovereign-OS+TCB DAG exact BLAKE3 hot-swap, live Verus `option_b_base_stage_core` + `option_b_sandbox_policy_core` shift-left equivalence, Gen-13 multi-ISA chain soundness, 64-node manifest fixed point, + 2 negative refutations).
+* **Ratchet locked:**
+  ** `docs/ratchet-ledger.json` & `xtask/src/admission_gate.rs`: `compile_fail_proofs_min: 69 -> 74` (`75/75` doctests passing across 7 crates), `type_tripwires_min: 38 -> 46`, `ouroboros_store_tcb_nodes_min: 58 -> 64`.
+  ** `xtask/src/verify_verus.rs`: `MIN_VERIFIED_COUNT: 2905 -> 2955` + 20 new `option_b_sandbox_policy_core` `REQUIRED_FUNCS` (`965/965` obligations, `787` `spec_fns`, `482` `pub const`s).
+  ** `xtask/src/ouroboros_gate.rs` & `flake.nix`: `OUROBOROS_STORE_TCB_NODES_MIN: 58 -> 64`, `minDecls = 565` (`573` checked decls), all 6 Section-15 Lean theorems registered (`90` total in `lean-tk-ouroboros-dag-functor`).
+* **Net TCB diff:** `+0` unverified Rust TCB prod LOC (`1,511`), `+56` Verus proofs (`2,910 -> 2,966`, `3,084` total incl. `noble-verified-cores`), `+5` locked `compile_fail` proofs (`69 -> 74`), `+8` Gate 17 `TypeTripwire`s (`38 -> 46`), `+6` real `.nssa` Ouroboros Store Sovereign-OS nodes (`58 -> 64`), and `+6` triple-kernel Lean theorems (`84 -> 90`).
+* **Next highest-leverage target:** Shift remaining Option B manifest/custody & boundary-ledger checks into `#![no_std]` Verus cores (`>3,120` total Verus), add a non-gameable byte-size metric to `ratchet-scorecard`, seal remaining witness structs with Gate 17 `TypeTripwire`s (`46 -> 50+`), and expand Ouroboros Store `64 -> 70` nodes (`96` Lean theorems).
+
+== 2. Verification Receipts
+
+* **Verus (`cargo xtask verify-verus`):** **`2,966` verified items (`0` errors) + `118` in `noble-verified-cores` (`0` errors) = `3,084` total**, `13` pinned closure artifacts, `965/965` named production obligations, `787` `spec_fns`, `482` `pub const`s, strict `verus-ast-audit` (`0` truncated pins).
+* **Lean 4.35 Triple-Kernel (`NobleOuroborosDagFunctor.lean`):** `90` exported theorems (`573` exhaustive decls `⊆ [Classical.choice, Quot.sound, propext]`, `nanoda_bin` 8 MiB stack `3,992` decls / `0` errors, `con-ron --verified --jobs=1` `3,626` decls, `leanchecker-paranoid --fresh --from-export` PASS, `0` `sorry`/`axiom`/`native_decide`/`bv_decide`/`partial`).
+* **TCB Hygiene & Ratchets:** `cargo xtask check-tcb-hygiene` **`23/23` PASS**, `cargo xtask ratchet-scorecard --check-monotonic-against origin/main` PASS, `noble-ci-gates check-tcb-rule-ledger` PASS (`31` rules, `84` symbols, `110` tests, `59` bedrock files, `tcb_lock_verified: true`).
+* **Forgery Proofs & Integration Suites:** **`75/75` `compile_fail` doctests PASS** across 7 crates (`noble-pcc-elf-core` `15/15`, `noble-verify-core` `23/23`, `noble-store-core` `9/9`, `noble-embed` `8/8`, `noble-pcc` `14/14`, `noble-witness-check` `4/4`, `tools/noble-execd` `2/2`); `ouroboros_self_host_e2e` (`2/2`), `ouroboros_genesis_embed_e2e` (`1/1`), `noble-witness-check` (all unit + `con_ron_online_backstop_e2e`), `noble-embed`, `noble-verify-core`, `noble-pcc` (`option_b_facade`) PASS.
+
+Upstream Friction: none
