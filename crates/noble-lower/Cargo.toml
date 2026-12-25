@@ -20,10 +20,6 @@ path = "src/main.rs"
 name = "noble-synth-check"
 path = "src/bin/noble_synth_check.rs"
 
-[[bin]]
-name = "noble-package"
-path = "src/bin/noble_package.rs"
-
 [dependencies]
 noble-isa-lap = { path = "../noble-isa-lap" }
 noble-ssa = { path = "../noble-ssa" }

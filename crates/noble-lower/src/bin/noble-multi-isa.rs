@@ -2996,18 +2996,6 @@ struct TransferLedger {
 }
 
 impl TransferLedger {
-    #[cfg(test)]
-    fn in_memory() -> Self {
-        Self {
-            state: TransferLedgerState {
-                domain: MIGRATION_AUTH_DOMAIN.to_string(),
-                max_epoch: 0,
-                consumed_transfer_ids: BTreeSet::new(),
-            },
-            backing_path: None,
-        }
-    }
-
     fn open(path: &Path) -> Result<Self, String> {
         if path.exists() {
             let raw = fs::read_to_string(path)

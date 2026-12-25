@@ -39,7 +39,6 @@ pub mod nssa_gpu_spirv;
 pub mod nssa_gpu_templates;
 pub mod nssa_gpu_vcgen;
 pub mod opt_path_groupoid;
-pub mod package_so;
 pub mod pcc_mem;
 pub mod proof_scope;
 pub mod propagate_hash;
@@ -80,8 +79,8 @@ pub use noble_ssa::{
     affine_check, ir, nssa_call_ir, nssa_merkle, nssa_module, pcc_ssa, ssa_surface,
 };
 
-pub mod nssa_fast_codegen;
 pub mod adler32_avx512;
 pub mod blake3_superopt_x86;
 pub mod levenshtein_superopt;
 pub mod literal_find_avx512;
+pub mod nssa_fast_codegen;

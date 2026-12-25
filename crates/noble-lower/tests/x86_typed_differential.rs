@@ -3217,7 +3217,6 @@ fn lap_zero_raw_x86_emitter_sites() {
         "src/bp_o1_dispatch.rs",
         "src/emit_kernels.rs",
         "src/unikernel.rs",
-        "src/package_so.rs",
         "src/lower_noble_native.rs",
         "src/pure_noble_os/mod.rs",
         "src/pure_noble_os/layout.rs",
@@ -3229,7 +3228,6 @@ fn lap_zero_raw_x86_emitter_sites() {
         "src/pure_noble_os/os_images.rs",
         "src/pure_noble_os/composed_root.rs",
         "src/pure_noble_os/r5_composed.rs",
-        "src/pure_noble_os/tests.rs",
     ] {
         let src = std::fs::read_to_string(manifest_dir.join(rel))
             .unwrap_or_else(|e| panic!("read {rel}: {e}"));
@@ -3289,18 +3287,7 @@ fn lap_zero_raw_x86_emitter_sites() {
         );
     }
 
-    // 6. package_so.rs: zero raw x86 emit_bytes / extend_from_slice(&[0x..]) in production code
-    let pkg_src = std::fs::read_to_string(manifest_dir.join("src/package_so.rs"))
-        .expect("read package_so.rs");
-    let pkg_prod = &pkg_src[..pkg_src.find("#[cfg(test)]").unwrap_or(pkg_src.len())];
-    for forbidden in ["emit_bytes(", "extend_from_slice(&[0x"] {
-        assert!(
-            !pkg_prod.contains(forbidden),
-            "package_so.rs production code must contain ZERO `{forbidden}`"
-        );
-    }
-
-    // 7. Re-assert the 6 Step-7A emitters remain raw-free
+    // 6. Re-assert the 6 Step-7A emitters remain raw-free
     for (rel, forbiddens) in [
         (
             "src/store_world_regalloc.rs",
@@ -3338,7 +3325,7 @@ fn lap_zero_raw_x86_emitter_sites() {
         }
     }
 
-    // 8. pure_noble_os/ submodules: zero raw x86-64 a.emit(&[...]) / emit_u* emitter sites
+    // 7. pure_noble_os/ submodules: zero raw x86-64 a.emit(&[...]) / emit_u* emitter sites
     for rel in [
         "src/pure_noble_os/asm_bridge.rs",
         "src/pure_noble_os/asm_nos.rs",
