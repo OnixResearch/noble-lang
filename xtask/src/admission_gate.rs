@@ -813,6 +813,13 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         must_not_contain: &["pub "],
         why: "GrantedCapHandle must keep private fields so external callers cannot forge capability-trampoline host grants",
     },
+    TypeTripwire {
+        file: "tools/noble-execd/src/cap_trampoline_npkg.rs",
+        item: "pub struct Stage0AdmittedShellStepKernel",
+        must_contain: &["handle: Stage1AdmittedKernelHandle,", "port: &'a P,"],
+        must_not_contain: &["pub "],
+        why: "Stage0AdmittedShellStepKernel must keep private fields so external callers cannot forge Stage-0-admitted .npkg v3 shell step kernels",
+    },
 ];
 
 pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
@@ -869,6 +876,8 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof { file: "crates/noble-embed/src/stage1_store_boot.rs", code: "E0451", min: 3 },
     CompileFailProof { file: "crates/noble-embed/src/stage1_store_boot.rs", code: "E0599", min: 1 },
     CompileFailProof { file: "tools/noble-execd/src/cap_trampoline.rs", code: "E0451", min: 2 },
+    CompileFailProof { file: "tools/noble-execd/src/cap_trampoline_npkg.rs", code: "E0451", min: 1 },
+    CompileFailProof { file: "tools/noble-execd/src/cap_trampoline_npkg.rs", code: "E0599", min: 1 },
 ];
 
 /// Proof/permit types and the ONLY functions allowed to build each with a struct literal.

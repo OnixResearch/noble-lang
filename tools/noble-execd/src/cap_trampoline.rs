@@ -9,21 +9,22 @@
 use alloc::format;
 use alloc::vec::Vec;
 
+use noble_pcc_core::tcb_parsers::cap_trampoline_core as cap_core;
+
 use crate::error::Failure;
 
 pub const SHELL_CTX_BYTES: usize = 512;
 pub const SHELL_IO_BYTES: usize = 512;
 pub const EFFECT_HEADER_BYTES: usize = 128;
-pub const MAX_EFFECT_ARG_LEN: usize = 64;
-pub const MAX_CAP_GRANTS: usize = 64;
+pub const MAX_EFFECT_ARG_LEN: usize = cap_core::CAP_MAX_KEY_BYTES as usize;
+pub const MAX_CAP_GRANTS: usize = cap_core::CAP_MAX_GRANTS as usize;
 pub const KERNEL_OP_STEP: i64 = 1;
 
 pub const CAP_OP_READ_BIT: u8 = 1 << 0;
 pub const CAP_OP_WRITE_OUT_BIT: u8 = 1 << 1;
 pub const CAP_OP_STAT_BIT: u8 = 1 << 2;
 pub const CAP_OP_SEAL_STAGE1_BIT: u8 = 1 << 3;
-pub const CAP_OP_ALL_BITS: u8 =
-    CAP_OP_READ_BIT | CAP_OP_WRITE_OUT_BIT | CAP_OP_STAT_BIT | CAP_OP_SEAL_STAGE1_BIT;
+pub const CAP_OP_ALL_BITS: u8 = cap_core::CAP_ALL_OPS_MASK;
 
 pub const E_CAP_UNKNOWN_EFFECT_OP: &str = "E_CAP_UNKNOWN_EFFECT_OP";
 pub const E_CAP_PERMISSION_DENIED: &str = "E_CAP_PERMISSION_DENIED";
@@ -45,16 +46,27 @@ impl CapEffectOp {
     /// Strict fail-closed decoder from `%ctx[0..8)` little-endian `u64`.
     pub fn from_u64(raw: u64) -> Result<Self, Failure> {
         match raw {
-            1 => Ok(Self::CapRead),
-            2 => Ok(Self::CapWriteOut),
-            3 => Ok(Self::CapStat),
-            4 => Ok(Self::CapSealStage1),
-            5 => Ok(Self::ExitOk),
-            6 => Ok(Self::DenyForbidden),
+            cap_core::CAP_OP_READ => Ok(Self::CapRead),
+            cap_core::CAP_OP_WRITE_OUT => Ok(Self::CapWriteOut),
+            cap_core::CAP_OP_STAT => Ok(Self::CapStat),
+            cap_core::CAP_OP_SEAL_STAGE1 => Ok(Self::CapSealStage1),
+            cap_core::CAP_OP_EXIT_OK => Ok(Self::ExitOk),
+            cap_core::CAP_OP_DENY_FORBIDDEN => Ok(Self::DenyForbidden),
             other => Err(Failure::new(
                 E_CAP_UNKNOWN_EFFECT_OP,
                 format!("unknown capability effect opcode {other}"),
             )),
+        }
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        match self {
+            Self::CapRead => cap_core::CAP_OP_READ,
+            Self::CapWriteOut => cap_core::CAP_OP_WRITE_OUT,
+            Self::CapStat => cap_core::CAP_OP_STAT,
+            Self::CapSealStage1 => cap_core::CAP_OP_SEAL_STAGE1,
+            Self::ExitOk => cap_core::CAP_OP_EXIT_OK,
+            Self::DenyForbidden => cap_core::CAP_OP_DENY_FORBIDDEN,
         }
     }
 
@@ -121,19 +133,16 @@ impl CapGrantTable {
     }
 
     pub fn grant(&mut self, slot: u16, ops_mask: u8) -> Result<(), Failure> {
-        if ops_mask == 0 || (ops_mask & !CAP_OP_ALL_BITS) != 0 {
-            return Err(Failure::new(
-                E_CAP_INVALID_GRANT,
-                format!("invalid ops_mask 0x{ops_mask:02x}"),
-            ));
-        }
-        if self.handles.len() >= MAX_CAP_GRANTS || self.handles.iter().any(|h| h.slot == slot) {
-            return Err(Failure::new(
-                E_CAP_INVALID_GRANT,
-                format!("grant full or duplicate slot {slot}"),
-            ));
-        }
-        self.handles.push(GrantedCapHandle { slot, ops_mask });
+        let dup = self.handles.iter().any(|h| h.slot == slot);
+        let w =
+            cap_core::verify_cap_grant_admission(slot, ops_mask, self.handles.len() as u64, dup)
+                .map_err(|e| {
+                    Failure::new(E_CAP_INVALID_GRANT, format!("cap grant rejected: {e:?}"))
+                })?;
+        self.handles.push(GrantedCapHandle {
+            slot: w.slot(),
+            ops_mask: w.ops_mask(),
+        });
         Ok(())
     }
 
@@ -146,13 +155,21 @@ impl CapGrantTable {
     }
 
     pub fn authorize(&self, slot: u16, op: CapEffectOp) -> Result<&GrantedCapHandle, Failure> {
-        let Some(h) = self.handles.iter().find(|h| h.slot == slot) else {
-            return Err(Failure::new(E_CAP_PERMISSION_DENIED, "ungranted cap slot"));
-        };
-        if !h.permits(op) {
-            return Err(Failure::new(E_CAP_PERMISSION_DENIED, "cap bit denied"));
+        let found = self.handles.iter().find(|h| h.slot == slot);
+        let mask = found.map_or(0, |h| h.ops_mask);
+        let w =
+            cap_core::verify_cap_effect_authorization(op.as_u64(), slot, found.is_some(), mask, 0)
+                .map_err(|e| match e {
+                    cap_core::CoreCapTrampolineError::SlotNotGranted
+                    | cap_core::CoreCapTrampolineError::EffectOpNotPermitted => {
+                        Failure::new(E_CAP_PERMISSION_DENIED, format!("cap denied: {e:?}"))
+                    }
+                    other => malformed(&format!("cap effect invalid: {other:?}")),
+                })?;
+        if !w.requires_host_grant() {
+            return Err(Failure::new(E_CAP_PERMISSION_DENIED, "non-host cap effect"));
         }
-        Ok(h)
+        found.ok_or_else(|| Failure::new(E_CAP_PERMISSION_DENIED, "ungranted cap slot"))
     }
 }
 
@@ -257,6 +274,22 @@ pub fn run_cap_trampoline_step<K: ShellStepKernel, H: CapabilityHost>(
     dispatch_authorized(host, handle, effect_op, slot, arg)
 }
 
+fn verify_confined_key(key: &[u8]) -> Result<(), Failure> {
+    let w = cap_core::verify_cap_key_confinement(
+        key.len() as u64,
+        key.first() == Some(&b'/'),
+        key.windows(2).any(|w| w == b".."),
+        key.contains(&0),
+        key.contains(&b'\\'),
+        key.iter().any(|b| *b >= 0x80),
+    )
+    .map_err(|e| malformed(&format!("unconfined cap key: {e:?}")))?;
+    if !w.confined_relative_ascii() {
+        return Err(malformed("key not confined"));
+    }
+    Ok(())
+}
+
 fn dispatch_authorized<H: CapabilityHost>(
     host: &mut H,
     handle: &GrantedCapHandle,
@@ -264,6 +297,12 @@ fn dispatch_authorized<H: CapabilityHost>(
     slot: u16,
     arg: &[u8],
 ) -> Result<CapStepOutcome, Failure> {
+    if matches!(
+        effect_op,
+        CapEffectOp::CapRead | CapEffectOp::CapStat | CapEffectOp::CapSealStage1
+    ) {
+        verify_confined_key(arg)?;
+    }
     match effect_op {
         CapEffectOp::CapRead => Ok(CapStepOutcome::Read {
             slot,

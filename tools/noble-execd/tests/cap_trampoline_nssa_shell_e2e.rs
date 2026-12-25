@@ -948,13 +948,17 @@ fn cap_trampoline_rejects_adversarial_nssa_inputs_and_spoofed_effects() {
         E_CAP_INVALID_GRANT
     );
     let mut cap_table = CapGrantTable::empty();
-    for slot in 0u16..64u16 {
+    let max_grants = noble_execd::cap_trampoline::MAX_CAP_GRANTS as u16;
+    for slot in 0u16..max_grants {
         cap_table
             .grant(slot, CAP_OP_READ_BIT)
             .expect("grant within capacity");
     }
     assert_eq!(
-        cap_table.grant(64, CAP_OP_READ_BIT).unwrap_err().code(),
+        cap_table
+            .grant(max_grants, CAP_OP_READ_BIT)
+            .unwrap_err()
+            .code(),
         E_CAP_INVALID_GRANT
     );
 
