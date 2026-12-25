@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 2810;
+pub const MIN_VERIFIED_COUNT: u64 = 2840;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -422,6 +422,19 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::ssa_definit_core::VerifiedSsaDefInitWitness::else_mask",
     "lib::ssa_definit_core::VerifiedSsaDefInitWitness::nesting_depth",
     "lib::ssa_definit_core::VerifiedSsaDefInitWitness::max_nesting",
+    "lib::npkg_v3_manifest_core::verify_manifest_v2_header",
+    "lib::npkg_v3_manifest_core::verify_manifest_digest_nonzero",
+    "lib::npkg_v3_manifest_core::verify_manifest_entry_order_strict",
+    "lib::npkg_v3_manifest_core::verify_manifest_entry_witness",
+    "lib::npkg_v3_manifest_core::lemma_manifest_wrong_version_rejected",
+    "lib::npkg_v3_manifest_core::lemma_manifest_zero_digest_rejected",
+    "lib::npkg_v3_manifest_core::lemma_manifest_duplicate_or_unsorted_id_rejected",
+    "lib::npkg_v3_manifest_core::lemma_manifest_entry_count_overflow_rejected",
+    "lib::npkg_v3_manifest_core::VerifiedManifestEntryWitness::version",
+    "lib::npkg_v3_manifest_core::VerifiedManifestEntryWitness::entry_index",
+    "lib::npkg_v3_manifest_core::VerifiedManifestEntryWitness::max_entries",
+    "lib::npkg_v3_manifest_core::VerifiedManifestEntryWitness::symbol_digest",
+    "lib::npkg_v3_manifest_core::VerifiedManifestEntryWitness::meaning_digest",
     "lib::text_early_cutoff::Blake3HasherNoStd::default",
     "lib::text_early_cutoff::Blake3HasherNoStd::new",
     "lib::text_early_cutoff::Blake3HasherNoStd::update",

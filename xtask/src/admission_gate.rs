@@ -540,6 +540,7 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof { file: "crates/noble-pcc-elf-core/src/option_b_ndjson_core.rs", code: "E0451", min: 1 },
     CompileFailProof { file: "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs", code: "E0451", min: 1 },
     CompileFailProof { file: "crates/noble-pcc-elf-core/src/ssa_definit_core.rs", code: "E0451", min: 1 },
+    CompileFailProof { file: "crates/noble-pcc-elf-core/src/npkg_v3_manifest_core.rs", code: "E0451", min: 1 },
     CompileFailProof { file: "tools/noble-execd/src/admit.rs", code: "E0451", min: 1 },
     CompileFailProof { file: "tools/noble-execd/src/admit.rs", code: "E0599", min: 1 },
 ];
