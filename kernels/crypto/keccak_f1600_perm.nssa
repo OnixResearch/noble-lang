@@ -1,0 +1,386 @@
+// FIPS 202 Keccak-f[1600] 24-Round Permutation Leaf Store Node.
+//
+// Standalone content-addressed StoreWorld `.nssa` leaf kernel factored out of the
+// duplicated 24-round Keccak-f[1600] loops in `lms_verify.nssa` and `keccak_f1600.nssa`
+// (Vein #1 reflective store-node promotion).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   fn noble_keccak_f1600_perm(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64
+//   %ctx : writable 864 B (matches `lms_verify.nssa` and `keccak_f1600.nssa` prefix layout)
+//     [0..200)   25 x u64 LE Keccak-f[1600] state lanes A[0..24]
+//     [200..240) 5 x u64 LE theta C[0..4]
+//     [240..280) 5 x u64 LE theta D[0..4]
+//     [288..480) 24 x u64 LE iota round constants RC[0..23]
+//     [480..672) 24 x u64 LE rho+pi destination byte offsets PI_OFF[0..23]
+//     [672..864) 24 x u64 LE rho rotation counts RHO_ROT[0..23]
+//   %io  : disjoint 200 B extent (never mutated by this leaf)
+//   Operations (%op):
+//     op 0: Populate FIPS 202 tables (RC, PI_OFF, RHO_ROT) into %ctx[288..864); returns 0.
+//     op 1: Run 24-round Keccak-f[1600] permutation in-place on %ctx[0..200) using
+//           tables in %ctx[288..864); returns 200.
+//     op 2: Populate tables into %ctx[288..864) AND run 24-round permutation in-place
+//           on %ctx[0..200); returns 200.
+//     Any other %op returns -44 with zero memory mutation.
+@pre writable_const 0 864
+@pre writable_const 1 200
+fn noble_keccak_f1600_perm(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c5 = const 5
+  %c24 = const 24
+  %c40 = const 40
+  %c63 = const 63
+  %c64 = const 64
+  %c80 = const 80
+  %c120 = const 120
+  %c160 = const 160
+  %c200 = const 200
+  %c240 = const 240
+  %c255 = const 255
+  %c288 = const 288
+  %c480 = const 480
+  %c672 = const 672
+  %all1 = const -1
+
+  %t0 = const 0
+  %t8 = const 8
+  %t16 = const 16
+  %t24 = const 24
+  %t32 = const 32
+
+  %p_c = i64.add %ctx, %c200
+  %p_d = i64.add %ctx, %c240
+  %p_rc = i64.add %ctx, %c288
+  %p_pi = i64.add %ctx, %c480
+  %p_rot = i64.add %ctx, %c672
+
+  %is_op0 = i64.eq %op, %c0
+  %is_op1 = i64.eq %op, %c1
+  %is_op2 = i64.eq %op, %c2
+  %do_init = i64.or %is_op0, %is_op2
+  %do_perm = i64.or %is_op1, %is_op2
+
+  let mut %rc = -44
+  if %is_op0 {
+    %rc = copy %c0
+  } else {
+    if %do_perm {
+      %rc = copy %c200
+    } else {
+    }
+  }
+
+  if %do_init {
+    %t40 = const 40
+    %t48 = const 48
+    %t56 = const 56
+    %t64 = const 64
+    %t72 = const 72
+    %t80 = const 80
+    %t88 = const 88
+    %t96 = const 96
+    %t104 = const 104
+    %t112 = const 112
+    %t120 = const 120
+    %t128 = const 128
+    %t136 = const 136
+    %t144 = const 144
+    %t152 = const 152
+    %t160 = const 160
+    %t168 = const 168
+    %t176 = const 176
+    %t184 = const 184
+
+    %rc0 = const 0x0000000000000001
+    %rc1 = const 0x0000000000008082
+    %rc2 = const 0x800000000000808a
+    %rc3 = const 0x8000000080008000
+    %rc4 = const 0x000000000000808b
+    %rc5 = const 0x0000000080000001
+    %rc6 = const 0x8000000080008081
+    %rc7 = const 0x8000000000008009
+    %rc8 = const 0x000000000000008a
+    %rc9 = const 0x0000000000000088
+    %rc10 = const 0x0000000080008009
+    %rc11 = const 0x000000008000000a
+    %rc12 = const 0x000000008000808b
+    %rc13 = const 0x800000000000008b
+    %rc14 = const 0x8000000000008089
+    %rc15 = const 0x8000000000008003
+    %rc16 = const 0x8000000000008002
+    %rc17 = const 0x8000000000000080
+    %rc18 = const 0x000000000000800a
+    %rc19 = const 0x800000008000000a
+    %rc20 = const 0x8000000080008081
+    %rc21 = const 0x8000000000008080
+    %rc22 = const 0x0000000080000001
+    %rc23 = const 0x8000000080008008
+
+    buf.store.u64 %p_rc, %t0, %rc0
+    buf.store.u64 %p_rc, %t8, %rc1
+    buf.store.u64 %p_rc, %t16, %rc2
+    buf.store.u64 %p_rc, %t24, %rc3
+    buf.store.u64 %p_rc, %t32, %rc4
+    buf.store.u64 %p_rc, %t40, %rc5
+    buf.store.u64 %p_rc, %t48, %rc6
+    buf.store.u64 %p_rc, %t56, %rc7
+    buf.store.u64 %p_rc, %t64, %rc8
+    buf.store.u64 %p_rc, %t72, %rc9
+    buf.store.u64 %p_rc, %t80, %rc10
+    buf.store.u64 %p_rc, %t88, %rc11
+    buf.store.u64 %p_rc, %t96, %rc12
+    buf.store.u64 %p_rc, %t104, %rc13
+    buf.store.u64 %p_rc, %t112, %rc14
+    buf.store.u64 %p_rc, %t120, %rc15
+    buf.store.u64 %p_rc, %t128, %rc16
+    buf.store.u64 %p_rc, %t136, %rc17
+    buf.store.u64 %p_rc, %t144, %rc18
+    buf.store.u64 %p_rc, %t152, %rc19
+    buf.store.u64 %p_rc, %t160, %rc20
+    buf.store.u64 %p_rc, %t168, %rc21
+    buf.store.u64 %p_rc, %t176, %rc22
+    buf.store.u64 %p_rc, %t184, %rc23
+
+    %pi0 = const 80
+    %pi1 = const 56
+    %pi2 = const 88
+    %pi3 = const 136
+    %pi4 = const 144
+    %pi5 = const 24
+    %pi6 = const 40
+    %pi7 = const 128
+    %pi8 = const 64
+    %pi9 = const 168
+    %pi10 = const 192
+    %pi11 = const 32
+    %pi12 = const 120
+    %pi13 = const 184
+    %pi14 = const 152
+    %pi15 = const 104
+    %pi16 = const 96
+    %pi17 = const 16
+    %pi18 = const 160
+    %pi19 = const 112
+    %pi20 = const 176
+    %pi21 = const 72
+    %pi22 = const 48
+    %pi23 = const 8
+
+    buf.store.u64 %p_pi, %t0, %pi0
+    buf.store.u64 %p_pi, %t8, %pi1
+    buf.store.u64 %p_pi, %t16, %pi2
+    buf.store.u64 %p_pi, %t24, %pi3
+    buf.store.u64 %p_pi, %t32, %pi4
+    buf.store.u64 %p_pi, %t40, %pi5
+    buf.store.u64 %p_pi, %t48, %pi6
+    buf.store.u64 %p_pi, %t56, %pi7
+    buf.store.u64 %p_pi, %t64, %pi8
+    buf.store.u64 %p_pi, %t72, %pi9
+    buf.store.u64 %p_pi, %t80, %pi10
+    buf.store.u64 %p_pi, %t88, %pi11
+    buf.store.u64 %p_pi, %t96, %pi12
+    buf.store.u64 %p_pi, %t104, %pi13
+    buf.store.u64 %p_pi, %t112, %pi14
+    buf.store.u64 %p_pi, %t120, %pi15
+    buf.store.u64 %p_pi, %t128, %pi16
+    buf.store.u64 %p_pi, %t136, %pi17
+    buf.store.u64 %p_pi, %t144, %pi18
+    buf.store.u64 %p_pi, %t152, %pi19
+    buf.store.u64 %p_pi, %t160, %pi20
+    buf.store.u64 %p_pi, %t168, %pi21
+    buf.store.u64 %p_pi, %t176, %pi22
+    buf.store.u64 %p_pi, %t184, %pi23
+
+    %r0 = const 1
+    %r1 = const 3
+    %r2 = const 6
+    %r3 = const 10
+    %r4 = const 15
+    %r5 = const 21
+    %r6 = const 28
+    %r7 = const 36
+    %r8 = const 45
+    %r9 = const 55
+    %r10 = const 2
+    %r11 = const 14
+    %r12 = const 27
+    %r13 = const 41
+    %r14 = const 56
+    %r15 = const 8
+    %r16 = const 25
+    %r17 = const 43
+    %r18 = const 62
+    %r19 = const 18
+    %r20 = const 39
+    %r21 = const 61
+    %r22 = const 20
+    %r23 = const 44
+
+    buf.store.u64 %p_rot, %t0, %r0
+    buf.store.u64 %p_rot, %t8, %r1
+    buf.store.u64 %p_rot, %t16, %r2
+    buf.store.u64 %p_rot, %t24, %r3
+    buf.store.u64 %p_rot, %t32, %r4
+    buf.store.u64 %p_rot, %t40, %r5
+    buf.store.u64 %p_rot, %t48, %r6
+    buf.store.u64 %p_rot, %t56, %r7
+    buf.store.u64 %p_rot, %t64, %r8
+    buf.store.u64 %p_rot, %t72, %r9
+    buf.store.u64 %p_rot, %t80, %r10
+    buf.store.u64 %p_rot, %t88, %r11
+    buf.store.u64 %p_rot, %t96, %r12
+    buf.store.u64 %p_rot, %t104, %r13
+    buf.store.u64 %p_rot, %t112, %r14
+    buf.store.u64 %p_rot, %t120, %r15
+    buf.store.u64 %p_rot, %t128, %r16
+    buf.store.u64 %p_rot, %t136, %r17
+    buf.store.u64 %p_rot, %t144, %r18
+    buf.store.u64 %p_rot, %t152, %r19
+    buf.store.u64 %p_rot, %t160, %r20
+    buf.store.u64 %p_rot, %t168, %r21
+    buf.store.u64 %p_rot, %t176, %r22
+    buf.store.u64 %p_rot, %t184, %r23
+  } else {
+  }
+
+  if %do_perm {
+    // 24-round FIPS 202 Keccak-f[1600] permutation on %ctx[0..200).
+    for %rnd in 0..%c24 {
+      // 1. Theta: C[x] = A[x] ^ A[x+5] ^ A[x+10] ^ A[x+15] ^ A[x+20]
+      for %x in 0..%c5 {
+        %xo = i64.shl %x, %c3
+        %xo0 = i64.and %xo, %c255
+        %xo1_r = i64.add %xo0, %c40
+        %xo1 = i64.and %xo1_r, %c255
+        %xo2_r = i64.add %xo0, %c80
+        %xo2 = i64.and %xo2_r, %c255
+        %xo3_r = i64.add %xo0, %c120
+        %xo3 = i64.and %xo3_r, %c255
+        %xo4_r = i64.add %xo0, %c160
+        %xo4 = i64.and %xo4_r, %c255
+        %a0 = buf.load.u64 %ctx, %xo0
+        %a1 = buf.load.u64 %ctx, %xo1
+        %a2 = buf.load.u64 %ctx, %xo2
+        %a3 = buf.load.u64 %ctx, %xo3
+        %a4 = buf.load.u64 %ctx, %xo4
+        %k01 = i64.xor %a0, %a1
+        %k23 = i64.xor %a2, %a3
+        %k03 = i64.xor %k01, %k23
+        %cx = i64.xor %k03, %a4
+        buf.store.u64 %p_c, %xo0, %cx
+      }
+      %cc0 = buf.load.u64 %p_c, %t0
+      %cc1 = buf.load.u64 %p_c, %t8
+      %cc2 = buf.load.u64 %p_c, %t16
+      %cc3 = buf.load.u64 %p_c, %t24
+      %cc4 = buf.load.u64 %p_c, %t32
+      %l1 = i64.shl %cc1, %c1
+      %r1s = i64.shr %cc1, %c63
+      %rot1 = i64.or %l1, %r1s
+      %dd0 = i64.xor %cc4, %rot1
+      %l2 = i64.shl %cc2, %c1
+      %r2s = i64.shr %cc2, %c63
+      %rot2 = i64.or %l2, %r2s
+      %dd1 = i64.xor %cc0, %rot2
+      %l3 = i64.shl %cc3, %c1
+      %r3s = i64.shr %cc3, %c63
+      %rot3 = i64.or %l3, %r3s
+      %dd2 = i64.xor %cc1, %rot3
+      %l4 = i64.shl %cc4, %c1
+      %r4s = i64.shr %cc4, %c63
+      %rot4 = i64.or %l4, %r4s
+      %dd3 = i64.xor %cc2, %rot4
+      %l0 = i64.shl %cc0, %c1
+      %r0s = i64.shr %cc0, %c63
+      %rot0 = i64.or %l0, %r0s
+      %dd4 = i64.xor %cc3, %rot0
+      buf.store.u64 %p_d, %t0, %dd0
+      buf.store.u64 %p_d, %t8, %dd1
+      buf.store.u64 %p_d, %t16, %dd2
+      buf.store.u64 %p_d, %t24, %dd3
+      buf.store.u64 %p_d, %t32, %dd4
+      for %y in 0..%c5 {
+        %y5 = i64.mul %y, %c40
+        for %x in 0..%c5 {
+          %xo = i64.shl %x, %c3
+          %xom = i64.and %xo, %c63
+          %dv = buf.load.u64 %p_d, %xom
+          %lo_r = i64.add %y5, %xo
+          %lo = i64.and %lo_r, %c255
+          %av = buf.load.u64 %ctx, %lo
+          %av2 = i64.xor %av, %dv
+          buf.store.u64 %ctx, %lo, %av2
+        }
+      }
+
+      // 2. Rho + Pi: 24-step in-place cycle starting at lane 1 (offset 8)
+      let mut %cur = buf.load.u64 %ctx, %t8
+      for %step in 0..%c24 {
+        %so_r = i64.shl %step, %c3
+        %so = i64.and %so_r, %c255
+        %dst_r = buf.load.u64 %p_pi, %so
+        %dst = i64.and %dst_r, %c255
+        %rot = buf.load.u64 %p_rot, %so
+        %rsub = i64.sub %c64, %rot
+        %nxt = buf.load.u64 %ctx, %dst
+        %rl = i64.shl %cur, %rot
+        %rr = i64.shr %cur, %rsub
+        %rotv = i64.or %rl, %rr
+        buf.store.u64 %ctx, %dst, %rotv
+        %cur = copy %nxt
+      }
+
+      // 3. Chi: A[y, x] ^= (~A[y, x+1]) & A[y, x+2]
+      for %y in 0..%c5 {
+        %yb = i64.mul %y, %c40
+        %y0 = i64.and %yb, %c255
+        %y1_r = i64.add %yb, %t8
+        %y1 = i64.and %y1_r, %c255
+        %y2_r = i64.add %yb, %t16
+        %y2 = i64.and %y2_r, %c255
+        %y3_r = i64.add %yb, %t24
+        %y3 = i64.and %y3_r, %c255
+        %y4_r = i64.add %yb, %t32
+        %y4 = i64.and %y4_r, %c255
+        %v0 = buf.load.u64 %ctx, %y0
+        %v1 = buf.load.u64 %ctx, %y1
+        %v2 = buf.load.u64 %ctx, %y2
+        %v3 = buf.load.u64 %ctx, %y3
+        %v4 = buf.load.u64 %ctx, %y4
+        %n0 = i64.xor %v0, %all1
+        %n1 = i64.xor %v1, %all1
+        %n2 = i64.xor %v2, %all1
+        %n3 = i64.xor %v3, %all1
+        %n4 = i64.xor %v4, %all1
+        %c_0 = i64.and %n1, %v2
+        %w0 = i64.xor %v0, %c_0
+        %c_1 = i64.and %n2, %v3
+        %w1 = i64.xor %v1, %c_1
+        %c_2 = i64.and %n3, %v4
+        %w2 = i64.xor %v2, %c_2
+        %c_3 = i64.and %n4, %v0
+        %w3 = i64.xor %v3, %c_3
+        %c_4 = i64.and %n0, %v1
+        %w4 = i64.xor %v4, %c_4
+        buf.store.u64 %ctx, %y0, %w0
+        buf.store.u64 %ctx, %y1, %w1
+        buf.store.u64 %ctx, %y2, %w2
+        buf.store.u64 %ctx, %y3, %w3
+        buf.store.u64 %ctx, %y4, %w4
+      }
+
+      // 4. Iota: A[0] ^= RC[rnd]
+      %ro_r = i64.shl %rnd, %c3
+      %ro = i64.and %ro_r, %c255
+      %rcon = buf.load.u64 %p_rc, %ro
+      %a0_cur = buf.load.u64 %ctx, %t0
+      %a0_new = i64.xor %a0_cur, %rcon
+      buf.store.u64 %ctx, %t0, %a0_new
+    }
+  } else {
+  }
+
+  ret %rc
+}

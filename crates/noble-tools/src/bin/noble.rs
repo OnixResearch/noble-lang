@@ -12404,6 +12404,436 @@ fn run_generic_store_differential_suite(
     Ok(vectors_checked)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromoteDifferentialProfile {
+    Auto,
+    Blake3Streaming,
+    LmsVerify,
+    Generic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedPromoteProfile {
+    Blake3Streaming,
+    LmsVerify,
+    Generic,
+}
+
+impl PromoteDifferentialProfile {
+    fn parse(raw: &str) -> Result<Self, CliError> {
+        match raw.trim() {
+            "auto" => Ok(Self::Auto),
+            "blake3-streaming" => Ok(Self::Blake3Streaming),
+            "lms-verify" => Ok(Self::LmsVerify),
+            "generic" => Ok(Self::Generic),
+            other => Err(CliError::usage(format!(
+                "unknown --profile `{other}` for `noble store promote` (expected auto, blake3-streaming, lms-verify, or generic)"
+            ))),
+        }
+    }
+
+    fn resolve(self, callee_name: &str) -> ResolvedPromoteProfile {
+        match self {
+            Self::Auto => match callee_name {
+                "noble_blake3_compress" => ResolvedPromoteProfile::Blake3Streaming,
+                "noble_keccak_f1600_perm" => ResolvedPromoteProfile::LmsVerify,
+                _ => ResolvedPromoteProfile::Generic,
+            },
+            Self::Blake3Streaming => ResolvedPromoteProfile::Blake3Streaming,
+            Self::LmsVerify => ResolvedPromoteProfile::LmsVerify,
+            Self::Generic => ResolvedPromoteProfile::Generic,
+        }
+    }
+}
+
+fn run_lms_verify_differential_suite(
+    original: &noble_ssa_ast::StoreWorldSsaProgram,
+    promoted: &noble_ssa_ast::StoreWorldSsaProgram,
+    callees: &BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram>,
+) -> Result<u64, CliError> {
+    use noble_tools::lms_signer::{decode_hex as lms_decode_hex, TestLmsSigner};
+    use noble_verify_core::pqc_lms::{
+        verify_lms_signature, LmsPublicKey, LmsSignature, E_LMS_BAD_PUBKEY_TYPE,
+        E_LMS_BAD_SIG_TYPE, E_LMS_MSG_TOO_LONG, E_LMS_OOB_LEAF, E_LMS_ROOT_MISMATCH,
+        LMS_PUBKEY_BYTES, LMS_SIGNATURE_BYTES,
+    };
+
+    const CTX_BASE: u64 = 0x1000_0000;
+    const IO_BASE: u64 = 0x2000_0000;
+    const OP_VERIFY: u64 = 1;
+    const SIG_OFFSET: usize = 64;
+    const MSG_OFFSET: usize = 1536;
+
+    let orig_ctx_len = original
+        .entry_pre()
+        .writable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 0)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(4096))
+        .unwrap_or(4096);
+    let prom_ctx_len = promoted
+        .entry_pre()
+        .writable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 0)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(4096))
+        .unwrap_or(4096);
+    let io_len = original
+        .entry_pre()
+        .writable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 1)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(4096))
+        .unwrap_or(4096);
+    let cmp_ctx_len = orig_ctx_len.min(prom_ctx_len);
+    let empty_callees: BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram> = BTreeMap::new();
+
+    let signer = TestLmsSigner::dev_ci_default();
+    let pk_bytes = lms_decode_hex(&signer.public_key_hex()).map_err(|e| {
+        CliError::fail(
+            "E_PROMOTE_LMS_SETUP",
+            format!("decode LMS pubkey failed: {e}"),
+        )
+    })?;
+    if pk_bytes.len() != LMS_PUBKEY_BYTES {
+        return Err(CliError::fail(
+            "E_PROMOTE_LMS_SETUP",
+            format!("unexpected LMS pubkey length {}", pk_bytes.len()),
+        ));
+    }
+
+    let sign_vec = |q: u32, nonce_seed: u8, msg: &[u8]| -> Result<Vec<u8>, CliError> {
+        let mut nonce = [0u8; 32];
+        for (idx, b) in nonce.iter_mut().enumerate() {
+            *b = nonce_seed.wrapping_add(u8::try_from(idx).unwrap_or(0));
+        }
+        let sig_bytes = lms_decode_hex(&signer.sign_hex(q, &nonce, msg)).map_err(|e| {
+            CliError::fail("E_PROMOTE_LMS_SETUP", format!("decode LMS sig failed: {e}"))
+        })?;
+        if sig_bytes.len() != LMS_SIGNATURE_BYTES {
+            return Err(CliError::fail(
+                "E_PROMOTE_LMS_SETUP",
+                format!("unexpected LMS sig length {}", sig_bytes.len()),
+            ));
+        }
+        Ok(sig_bytes)
+    };
+
+    let run_case = |label: &str,
+                    op: u64,
+                    msg_len_arg: u64,
+                    pk_raw: &[u8],
+                    sig_raw: &[u8],
+                    msg: &[u8],
+                    expected_rc: i64|
+     -> Result<(), CliError> {
+        let mut orig_regions = [
+            PromoteMemRegion::new(CTX_BASE, orig_ctx_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+        let mut prom_regions = [
+            PromoteMemRegion::new(CTX_BASE, prom_ctx_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+
+        orig_regions[1].bytes[..pk_raw.len()].copy_from_slice(pk_raw);
+        orig_regions[1].bytes[SIG_OFFSET..SIG_OFFSET + sig_raw.len()].copy_from_slice(sig_raw);
+        let copy_msg_len = msg.len().min(1024);
+        orig_regions[1].bytes[MSG_OFFSET..MSG_OFFSET + copy_msg_len]
+            .copy_from_slice(&msg[..copy_msg_len]);
+        let io_snapshot = orig_regions[1].bytes.clone();
+        prom_regions[1].bytes.copy_from_slice(&io_snapshot);
+
+        let orig_rc = promote_eval_prog(
+            original,
+            [CTX_BASE, IO_BASE, op, msg_len_arg],
+            &mut orig_regions,
+            &empty_callees,
+            0,
+        )?;
+        let prom_rc = promote_eval_prog(
+            promoted,
+            [CTX_BASE, IO_BASE, op, msg_len_arg],
+            &mut prom_regions,
+            callees,
+            0,
+        )?;
+        let expected_u64 = expected_rc as u64;
+        if orig_rc != expected_u64 || prom_rc != expected_u64 {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!(
+                    "{label}: return mismatch (expected={expected_rc}, original={}, promoted={})",
+                    orig_rc as i64, prom_rc as i64
+                ),
+            ));
+        }
+        if orig_regions[0].bytes[..cmp_ctx_len] != prom_regions[0].bytes[..cmp_ctx_len] {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: ctx scratch buffer [0..{cmp_ctx_len}) diverged"),
+            ));
+        }
+        if orig_regions[1].bytes != io_snapshot || prom_regions[1].bytes != io_snapshot {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: read-only io buffer was mutated"),
+            ));
+        }
+        Ok(())
+    };
+
+    let mut vectors_checked: u64 = 0;
+
+    // 1. Valid SP 800-208 signatures across multiple leaf indices and message lengths (including multi-block > 136 B).
+    let msg_short = b"noble-wave18-lms-leaf-0".to_vec();
+    let msg_multiblock: Vec<u8> = (0..200usize)
+        .map(|i| u8::try_from((i * 29 + 7) & 0xff).unwrap_or(0))
+        .collect();
+    let msg_empty: Vec<u8> = Vec::new();
+    let valid_cases: [(&str, u32, u8, &[u8]); 3] = [
+        ("lms_valid_q0_short", 0, 0x11, &msg_short),
+        ("lms_valid_q19_multiblock", 19, 0x53, &msg_multiblock),
+        ("lms_valid_q31_empty", 31, 0x97, &msg_empty),
+    ];
+
+    let mut base_sig_q0 = Vec::new();
+    for (label, q, nonce_seed, msg) in valid_cases {
+        let sig_bytes = sign_vec(q, nonce_seed, msg)?;
+        let pk = LmsPublicKey::from_bytes(&pk_bytes).map_err(|e| {
+            CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: pqc_lms pubkey parse failed: {e}"),
+            )
+        })?;
+        let sig = LmsSignature::from_bytes(&sig_bytes).map_err(|e| {
+            CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: pqc_lms sig parse failed: {e}"),
+            )
+        })?;
+        let verified = verify_lms_signature(&pk, &sig, msg).map_err(|e| {
+            CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: pqc_lms reference rejected valid signature: {e}"),
+            )
+        })?;
+        if verified.leaf_index_q() != q {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!(
+                    "{label}: pqc_lms leaf index mismatch ({} != {q})",
+                    verified.leaf_index_q()
+                ),
+            ));
+        }
+        let msg_len_u64 = u64::try_from(msg.len()).unwrap_or(0);
+        run_case(label, OP_VERIFY, msg_len_u64, &pk_bytes, &sig_bytes, msg, 0)?;
+        if q == 0 {
+            base_sig_q0 = sig_bytes;
+        }
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    // 2. Forged signature (1-bit flip in y[0]) -> -33 & E_LMS_ROOT_MISMATCH.
+    {
+        let mut forged_sig = base_sig_q0.clone();
+        forged_sig[40] ^= 0x01;
+        let pk = LmsPublicKey::from_bytes(&pk_bytes).map_err(|e| {
+            CliError::fail("E_PROMOTE_DIFFERENTIAL_MISMATCH", format!("forged pk: {e}"))
+        })?;
+        let sig = LmsSignature::from_bytes(&forged_sig).map_err(|e| {
+            CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("forged sig parse: {e}"),
+            )
+        })?;
+        match verify_lms_signature(&pk, &sig, &msg_short) {
+            Err(e) if e.code == E_LMS_ROOT_MISMATCH => {}
+            other => {
+                return Err(CliError::fail(
+                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                    format!("lms_forged_sig: expected E_LMS_ROOT_MISMATCH, got {other:?}"),
+                ));
+            }
+        }
+        run_case(
+            "lms_forged_sig",
+            OP_VERIFY,
+            u64::try_from(msg_short.len()).unwrap_or(0),
+            &pk_bytes,
+            &forged_sig,
+            &msg_short,
+            -33,
+        )?;
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    // 3. Tampered message (1-bit flip in msg[0]) -> -33 & E_LMS_ROOT_MISMATCH.
+    {
+        let mut bad_msg = msg_short.clone();
+        bad_msg[0] ^= 0x80;
+        let pk = LmsPublicKey::from_bytes(&pk_bytes).map_err(|e| {
+            CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("tampered msg pk: {e}"),
+            )
+        })?;
+        let sig = LmsSignature::from_bytes(&base_sig_q0).map_err(|e| {
+            CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("tampered msg sig: {e}"),
+            )
+        })?;
+        match verify_lms_signature(&pk, &sig, &bad_msg) {
+            Err(e) if e.code == E_LMS_ROOT_MISMATCH => {}
+            other => {
+                return Err(CliError::fail(
+                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                    format!("lms_tampered_msg: expected E_LMS_ROOT_MISMATCH, got {other:?}"),
+                ));
+            }
+        }
+        run_case(
+            "lms_tampered_msg",
+            OP_VERIFY,
+            u64::try_from(bad_msg.len()).unwrap_or(0),
+            &pk_bytes,
+            &base_sig_q0,
+            &bad_msg,
+            -33,
+        )?;
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    // 4. Bad pubkey typecode -> -2 & E_LMS_BAD_PUBKEY_TYPE.
+    {
+        let mut bad_pk = pk_bytes.clone();
+        bad_pk[3] ^= 0x01;
+        match LmsPublicKey::from_bytes(&bad_pk) {
+            Err(e) if e.code == E_LMS_BAD_PUBKEY_TYPE => {}
+            other => {
+                return Err(CliError::fail(
+                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                    format!("lms_bad_pubkey_type: expected E_LMS_BAD_PUBKEY_TYPE, got {other:?}"),
+                ));
+            }
+        }
+        run_case(
+            "lms_bad_pubkey_type",
+            OP_VERIFY,
+            u64::try_from(msg_short.len()).unwrap_or(0),
+            &bad_pk,
+            &base_sig_q0,
+            &msg_short,
+            -2,
+        )?;
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    // 5. Bad signature typecode -> -3 & E_LMS_BAD_SIG_TYPE.
+    {
+        let mut bad_sig = base_sig_q0.clone();
+        bad_sig[7] ^= 0x01;
+        match LmsSignature::from_bytes(&bad_sig) {
+            Err(e) if e.code == E_LMS_BAD_SIG_TYPE => {}
+            other => {
+                return Err(CliError::fail(
+                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                    format!("lms_bad_sig_type: expected E_LMS_BAD_SIG_TYPE, got {other:?}"),
+                ));
+            }
+        }
+        run_case(
+            "lms_bad_sig_type",
+            OP_VERIFY,
+            u64::try_from(msg_short.len()).unwrap_or(0),
+            &pk_bytes,
+            &bad_sig,
+            &msg_short,
+            -3,
+        )?;
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    // 6. Out-of-range leaf index q = 32 (>= 2^5) -> -4 & E_LMS_OOB_LEAF.
+    {
+        let mut oob_sig = base_sig_q0.clone();
+        oob_sig[0..4].copy_from_slice(&32u32.to_be_bytes());
+        match LmsSignature::from_bytes(&oob_sig) {
+            Err(e) if e.code == E_LMS_OOB_LEAF => {}
+            other => {
+                return Err(CliError::fail(
+                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                    format!("lms_oob_leaf_q32: expected E_LMS_OOB_LEAF, got {other:?}"),
+                ));
+            }
+        }
+        run_case(
+            "lms_oob_leaf_q32",
+            OP_VERIFY,
+            u64::try_from(msg_short.len()).unwrap_or(0),
+            &pk_bytes,
+            &oob_sig,
+            &msg_short,
+            -4,
+        )?;
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    // 7. Oversized msg_len = 1025 (> 1024) -> -1 & E_LMS_MSG_TOO_LONG.
+    {
+        let oversized = vec![0x5au8; 1025];
+        let pk = LmsPublicKey::from_bytes(&pk_bytes).map_err(|e| {
+            CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("oversized pk: {e}"),
+            )
+        })?;
+        let sig = LmsSignature::from_bytes(&base_sig_q0).map_err(|e| {
+            CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("oversized sig: {e}"),
+            )
+        })?;
+        match verify_lms_signature(&pk, &sig, &oversized) {
+            Err(e) if e.code == E_LMS_MSG_TOO_LONG => {}
+            other => {
+                return Err(CliError::fail(
+                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                    format!("lms_oversized_msg: expected E_LMS_MSG_TOO_LONG, got {other:?}"),
+                ));
+            }
+        }
+        run_case(
+            "lms_oversized_msg",
+            OP_VERIFY,
+            1025,
+            &pk_bytes,
+            &base_sig_q0,
+            &oversized,
+            -1,
+        )?;
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    // 8. Unknown op = 99 (!= 1) -> -44.
+    {
+        run_case(
+            "lms_unknown_op",
+            99,
+            u64::try_from(msg_short.len()).unwrap_or(0),
+            &pk_bytes,
+            &base_sig_q0,
+            &msg_short,
+            -44,
+        )?;
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    Ok(vectors_checked)
+}
+
 fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     use noble_store_core::reflective_ablation::{
         compute_candidate_spec_id, compute_promotion_receipt_blake3, compute_why_provenance_blake3,
@@ -12416,6 +12846,7 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     let mut promoted_path: Option<PathBuf> = None;
     let mut callee_path: Option<PathBuf> = None;
     let mut store_dir: Option<PathBuf> = None;
+    let mut profile: Option<PromoteDifferentialProfile> = None;
     let mut format = OutputFormat::Text;
 
     let mut i = 0usize;
@@ -12449,13 +12880,25 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
                 set_unique_path(&mut store_dir, "--store-dir", val, "noble store promote")?;
                 i += 2;
             }
+            "--profile" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--profile requires a profile name"))?;
+                if profile.is_some() {
+                    return Err(CliError::usage(
+                        "duplicate `--profile` option for `noble store promote`",
+                    ));
+                }
+                profile = Some(PromoteDifferentialProfile::parse(val)?);
+                i += 2;
+            }
             "--json" => {
                 format = OutputFormat::Json;
                 i += 1;
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: noble store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--json]"
+                    "usage: noble store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--profile <auto|blake3-streaming|lms-verify|generic>] [--json]"
                 );
                 return Ok(());
             }
@@ -12471,6 +12914,14 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
                     i += 1;
                 } else if let Some(val) = other.strip_prefix("--store-dir=") {
                     set_unique_path(&mut store_dir, "--store-dir", val, "noble store promote")?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--profile=") {
+                    if profile.is_some() {
+                        return Err(CliError::usage(
+                            "duplicate `--profile` option for `noble store promote`",
+                        ));
+                    }
+                    profile = Some(PromoteDifferentialProfile::parse(val)?);
                     i += 1;
                 } else {
                     return Err(CliError::usage(format!(
@@ -12587,10 +13038,19 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     let mut callee_store: BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram> = BTreeMap::new();
     callee_store.insert(callee_ssa_blake3.to_string(), &callee_prog);
 
-    let differential_vectors_checked = if callee_name == "noble_blake3_compress" {
-        run_blake3_streaming_differential_suite(&original_prog, &promoted_prog, &callee_store)?
-    } else {
-        run_generic_store_differential_suite(&original_prog, &promoted_prog, &callee_store)?
+    let resolved_profile = profile
+        .unwrap_or(PromoteDifferentialProfile::Auto)
+        .resolve(callee_name);
+    let differential_vectors_checked = match resolved_profile {
+        ResolvedPromoteProfile::Blake3Streaming => {
+            run_blake3_streaming_differential_suite(&original_prog, &promoted_prog, &callee_store)?
+        }
+        ResolvedPromoteProfile::LmsVerify => {
+            run_lms_verify_differential_suite(&original_prog, &promoted_prog, &callee_store)?
+        }
+        ResolvedPromoteProfile::Generic => {
+            run_generic_store_differential_suite(&original_prog, &promoted_prog, &callee_store)?
+        }
     };
 
     // 5. Build, verify, and atomically persist ReflectivePromotionReceipt + ReflectiveWhyProvenance.
@@ -12631,6 +13091,30 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
         .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
     write_file_atomic_checked(&receipt_path, &receipt_bytes)?;
 
+    let (provenance_copies, rejected_alternatives) = match resolved_profile {
+        ResolvedPromoteProfile::Blake3Streaming => (
+            2u64,
+            vec![
+                "Inline copy-paste of compression core across streaming kernels (bloats proof surface and risks silent drift)".to_string(),
+                "Untrusted macro or preprocessor expansion outside the .nssa waist (breaks alpha-normalized call_sw BLAKE3 identity)".to_string(),
+            ],
+        ),
+        ResolvedPromoteProfile::LmsVerify => (
+            5u64,
+            vec![
+                "Inline 3x duplication of 24-round Keccak-f[1600] permutation loops and FIPS 202 tables inside lms_verify.nssa (bloats proof surface and duplicates keccak_f1600.nssa)".to_string(),
+                "Untrusted macro or preprocessor expansion outside the .nssa waist (breaks alpha-normalized call_sw BLAKE3 identity)".to_string(),
+            ],
+        ),
+        ResolvedPromoteProfile::Generic => (
+            2u64,
+            vec![
+                "Inline copy-paste of repeated kernel core across callers (bloats proof surface and risks silent drift)".to_string(),
+                "Untrusted macro or preprocessor expansion outside the .nssa waist (breaks alpha-normalized call_sw BLAKE3 identity)".to_string(),
+            ],
+        ),
+    };
+
     let mut prov = ReflectiveWhyProvenance {
         schema: REFLECTIVE_WHY_PROVENANCE_SCHEMA_V1.to_string(),
         spec_id: spec_id.clone(),
@@ -12644,13 +13128,10 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
         required_invariant: format!(
             "Exact alpha-normalized call_sw binding to `{callee_name}` (`ssa_blake3={callee_ssa_blake3}`), strictly disjoint callee writable extents, positive subtractive non-ws byte reduction ({original_non_ws_bytes} -> {promoted_non_ws_bytes}), and 100% bit-for-bit output/state parity across {differential_vectors_checked} deterministic differential vectors."
         ),
-        copies: 2,
+        copies: provenance_copies,
         est_removable_lines: saved_lines,
         est_removable_non_ws_bytes: saved_non_ws_bytes,
-        rejected_alternatives: vec![
-            "Inline copy-paste of compression core across streaming kernels (bloats proof surface and risks silent drift)".to_string(),
-            "Untrusted macro or preprocessor expansion outside the .nssa waist (breaks alpha-normalized call_sw BLAKE3 identity)".to_string(),
-        ],
+        rejected_alternatives,
         ablation_witness_blake3: receipt.receipt_blake3.clone(),
         counterexample_if_removed: format!(
             "Mutating or removing store node `{callee_name}` (`{callee_ssa_blake3}`) fails closed with E_PROMOTE_CALLEE_HASH_MISMATCH / E_SW_STORE_MISSING_DEPENDENCY and forfeits {saved_non_ws_bytes} non-ws bytes ({saved_lines} lines) of verified subtractive savings."
