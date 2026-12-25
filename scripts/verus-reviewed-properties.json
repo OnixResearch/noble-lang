@@ -3518,6 +3518,30 @@
       "sha256": "4c38c96ab6a7682cd4bc83123a1e21ce7fb9e410c6af8fd3575fbb93609527e5",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
     },
+    "lib::tcb_parsers::reflective_promotion_core::PROMOTION_MAX_STACK_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PROMOTION_MAX_STACK_BYTES: u64 = 4096u64;",
+      "sha256": "6616fbfac80e8d01b6d56c70f1451ffddf128d20d4b51189340740f455a6b871",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::PROMOTION_MIN_COPIES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PROMOTION_MIN_COPIES: u64 = 2u64;",
+      "sha256": "7f5396c58b458f0e60f252eaa997e7edd932850e38908f95556d9704683860c1",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::PROMOTION_MIN_REMOVABLE_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PROMOTION_MIN_REMOVABLE_BYTES: u64 = 1u64;",
+      "sha256": "05239ba28fe251ece8e15f84e6f1a46cc265fda701d797450214dadfbb866536",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
     "lib::tcb_parsers::release_checker_core::PERMITTED_AXIOM_CLASSICAL_CHOICE": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -14946,6 +14970,491 @@
       "signature": "pub fn verify_statement_authority_policy( require_consumer: bool, is_consumer_generated: bool, ) -> Result<VerifiedStatementAuthorityWitness, CoreCustodyError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
     },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedDepCutAblationWitness::irrelevant_cache_hit": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_dep_cut_witness_irrelevant_cache_hit(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7883b814a523956651a26aa2e99e20b77929c71571f5b7031ab5d8d9ddfef71b",
+      "signature": "pub const fn irrelevant_cache_hit(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedDepCutAblationWitness::irrelevant_lean_stripped": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_dep_cut_witness_irrelevant_lean_stripped(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e1abc3d6e0483df74cd1f7a3debbf2b2f8d0c0d4a863555853791bf2eb961610",
+      "signature": "pub const fn irrelevant_lean_stripped(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedDepCutAblationWitness::irrelevant_output_eq": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_dep_cut_witness_irrelevant_output_eq(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "01a7ebc2c61322c4302ce01c015643ad09762b2a492cd0e1e1cfbd75dcf8676a",
+      "signature": "pub const fn irrelevant_output_eq(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedDepCutAblationWitness::receipt_nonzero": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_dep_cut_witness_receipt_nonzero(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "aa23cc001392297277b5cebbe5a426ab9e1a3f84f43337c91c6860800bda86b7",
+      "signature": "pub const fn receipt_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedDepCutAblationWitness::required_missing_rejected": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_dep_cut_witness_required_missing_rejected(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "fc02436d36bcadff1098d728d1273d46155d2a4c610d944a040ead036331941c",
+      "signature": "pub const fn required_missing_rejected(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedDepCutAblationWitness::required_tamper_rejected": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_dep_cut_witness_required_tamper_rejected(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "25ac918795773d2827d85f1097dd1e4e64378c2e859a5b454770c5111a594c2b",
+      "signature": "pub const fn required_tamper_rejected(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedDepCutAblationWitness::spec_nonzero": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_dep_cut_witness_spec_nonzero(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "24410570a9434bea6e40e2ff90d7cbea50b4e768f5ba9f15f83a725fc8c83eb8",
+      "signature": "pub const fn spec_nonzero(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedPromotionGainWitness::ct_level_after": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_promotion_witness_ct_level_after(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f023e025aeb66f38911b5d4678ff8d126ca5d9ebe0b93840bbc7c12aa63ab5e9",
+      "signature": "pub const fn ct_level_after(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedPromotionGainWitness::ct_level_before": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_promotion_witness_ct_level_before(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "de60572bec147cd2dca0d1a2a3feea4c55a98c947defc197061da3f3843d321c",
+      "signature": "pub const fn ct_level_before(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedPromotionGainWitness::original_non_ws_bytes": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_promotion_witness_original_bytes(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "affe2217897b3c2642538f16bc90dfacf5ab3505b04e043efa08c6b6a62ac9b3",
+      "signature": "pub const fn original_non_ws_bytes(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedPromotionGainWitness::promoted_non_ws_bytes": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_promotion_witness_promoted_bytes(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "56cf33cf15a77740444dc40d5390512d6e144b91128f2490d1d13042711005dc",
+      "signature": "pub const fn promoted_non_ws_bytes(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedPromotionGainWitness::saved_non_ws_bytes": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_promotion_witness_saved_bytes(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3d1589bb8063e9a98ce85fac1a2082ab8cb111dd03fc44529ab3dd2c46d1755c",
+      "signature": "pub const fn saved_non_ws_bytes(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedPromotionGainWitness::stack_after_bytes": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_promotion_witness_stack_after_bytes(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7a2795711d5c734bfe68062b462a47ef5b03e94746e1c2e82675d04b2685be98",
+      "signature": "pub const fn stack_after_bytes(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedWhyProvenanceWitness::copies": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_why_witness_copies(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0c31c25dd81b9d486173c951d3fd10181f58ba351a1716d9b2d5a5b59aaa6ca0",
+      "signature": "pub const fn copies(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedWhyProvenanceWitness::est_removable_non_ws_bytes": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_why_witness_est_removable_bytes(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0503deb610a9e6df70557ebabe2bdf32c8884e85c74ee2ec5f23c34d106b9cba",
+      "signature": "pub const fn est_removable_non_ws_bytes(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedWhyProvenanceWitness::has_counterexample_if_removed": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_why_witness_has_counterexample_if_removed(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e07028d55ddc5b73c79ce6dd7d2ceaf8f4300eaad3b594c0c07ce91884ae91c3",
+      "signature": "pub const fn has_counterexample_if_removed(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::VerifiedWhyProvenanceWitness::has_motivating_friction": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_why_witness_has_motivating_friction(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7146601a7410e81d372bdd096d479f28c94bada9b4d728a6798aede7f7d9a702",
+      "signature": "pub const fn has_motivating_friction(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_dep_cut_ablation_valid_implies_all_seven_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_nonzero, receipt_nonzero, irrelevant_cache_hit, irrelevant_lean_stripped, irrelevant_output_eq, required_tamper_rejected, required_missing_rejected,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_dep_cut_ablation_valid( spec_nonzero, receipt_nonzero, irrelevant_cache_hit, irrelevant_lean_stripped, irrelevant_output_eq, required_tamper_rejected, required_missing_rejected, ),"
+      ],
+      "sha256": "e4d49e4fb1d7aae4c5c83b90150b34d90ba21b8697293ae9c11dbb75c039ba77",
+      "signature": "pub proof fn lemma_dep_cut_ablation_valid_implies_all_seven_invariants( spec_nonzero: bool, receipt_nonzero: bool, irrelevant_cache_hit: bool, irrelevant_lean_stripped: bool, irrelevant_output_eq: bool, required_tamper_rejected: bool, required_missing_rejected: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_dep_cut_irrelevant_input_failure_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_dep_cut_irrelevant_isolated( irrelevant_cache_hit, irrelevant_lean_stripped, irrelevant_output_eq, ), !spec_dep_cut_ablation_valid( spec_nonzero, receipt_nonzero, irrelevant_cache_hit, irrelevant_lean_stripped, irrelevant_output_eq, required_tamper_rejected, required_missing_rejected, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!irrelevant_cache_hit || !irrelevant_lean_stripped || !irrelevant_output_eq,"
+      ],
+      "sha256": "86ae3a0a1b0ed3788ffa3a08607a16856c9c1577e8b57ad4023f792acda6ef69",
+      "signature": "pub proof fn lemma_dep_cut_irrelevant_input_failure_rejected( spec_nonzero: bool, receipt_nonzero: bool, irrelevant_cache_hit: bool, irrelevant_lean_stripped: bool, irrelevant_output_eq: bool, required_tamper_rejected: bool, required_missing_rejected: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_dep_cut_required_dep_failure_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_dep_cut_required_enforced(required_tamper_rejected, required_missing_rejected), !spec_dep_cut_ablation_valid( spec_nonzero, receipt_nonzero, irrelevant_cache_hit, irrelevant_lean_stripped, irrelevant_output_eq, required_tamper_rejected, required_missing_rejected, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!required_tamper_rejected || !required_missing_rejected,"
+      ],
+      "sha256": "90933e76c7a424931b387b0939e8efe45cd7d9eeee8907f71f76be08945abcff",
+      "signature": "pub proof fn lemma_dep_cut_required_dep_failure_rejected( spec_nonzero: bool, receipt_nonzero: bool, irrelevant_cache_hit: bool, irrelevant_lean_stripped: bool, irrelevant_output_eq: bool, required_tamper_rejected: bool, required_missing_rejected: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_dep_cut_zero_digest_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_dep_cut_digests_nonzero(spec_nonzero, receipt_nonzero), !spec_dep_cut_ablation_valid( spec_nonzero, receipt_nonzero, irrelevant_cache_hit, irrelevant_lean_stripped, irrelevant_output_eq, required_tamper_rejected, required_missing_rejected, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!spec_nonzero || !receipt_nonzero,"
+      ],
+      "sha256": "71e0a95957da30678194b6f0aa9d6f8355d4067ee25696a89a5027f3ba7ab44f",
+      "signature": "pub proof fn lemma_dep_cut_zero_digest_rejected( spec_nonzero: bool, receipt_nonzero: bool, irrelevant_cache_hit: bool, irrelevant_lean_stripped: bool, irrelevant_output_eq: bool, required_tamper_rejected: bool, required_missing_rejected: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_promotion_byte_bloat_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_promotion_strictly_subtractive(original_non_ws_bytes, promoted_non_ws_bytes), spec_promotion_saved_bytes(original_non_ws_bytes, promoted_non_ws_bytes) <= 0, !spec_promotion_gain_valid( spec_nonzero, callee_nonzero, receipt_nonzero, original_non_ws_bytes, promoted_non_ws_bytes, differential_parity_passed, ct_level_before, ct_level_after, stack_after_bytes, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "promoted_non_ws_bytes >= original_non_ws_bytes,"
+      ],
+      "sha256": "588e0cf786c6c0c0173291f098a91608eb8f71cddfe9a8813372aabf30b70e19",
+      "signature": "pub proof fn lemma_promotion_byte_bloat_rejected( spec_nonzero: bool, callee_nonzero: bool, receipt_nonzero: bool, original_non_ws_bytes: u64, promoted_non_ws_bytes: u64, differential_parity_passed: bool, ct_level_before: u8, ct_level_after: u8, stack_after_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_promotion_ct_downgrade_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_promotion_ct_non_downgraded(ct_level_before, ct_level_after), !spec_promotion_gain_valid( spec_nonzero, callee_nonzero, receipt_nonzero, original_non_ws_bytes, promoted_non_ws_bytes, differential_parity_passed, ct_level_before, ct_level_after, stack_after_bytes, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "ct_level_after < ct_level_before,"
+      ],
+      "sha256": "601c1a4d335e2b639f3fb9b52de4899cdabbd77ba38a51acff310cc72b619be2",
+      "signature": "pub proof fn lemma_promotion_ct_downgrade_rejected( spec_nonzero: bool, callee_nonzero: bool, receipt_nonzero: bool, original_non_ws_bytes: u64, promoted_non_ws_bytes: u64, differential_parity_passed: bool, ct_level_before: u8, ct_level_after: u8, stack_after_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_promotion_differential_parity_failed_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_promotion_gain_valid( spec_nonzero, callee_nonzero, receipt_nonzero, original_non_ws_bytes, promoted_non_ws_bytes, differential_parity_passed, ct_level_before, ct_level_after, stack_after_bytes, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!differential_parity_passed,"
+      ],
+      "sha256": "6735c006a4cede8c33effa9000e51b93a1fe3a26d98c9d9c6ba5ca5bf2112a83",
+      "signature": "pub proof fn lemma_promotion_differential_parity_failed_rejected( spec_nonzero: bool, callee_nonzero: bool, receipt_nonzero: bool, original_non_ws_bytes: u64, promoted_non_ws_bytes: u64, differential_parity_passed: bool, ct_level_before: u8, ct_level_after: u8, stack_after_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_promotion_gain_valid_implies_exact_savings_and_bounds": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_nonzero, callee_nonzero, receipt_nonzero, promoted_non_ws_bytes < original_non_ws_bytes, spec_promotion_saved_bytes(original_non_ws_bytes, promoted_non_ws_bytes) >= 1, (promoted_non_ws_bytes as int) + spec_promotion_saved_bytes(original_non_ws_bytes, promoted_non_ws_bytes) == (original_non_ws_bytes as int), differential_parity_passed, ct_level_after >= ct_level_before, stack_after_bytes <= PROMOTION_MAX_STACK_BYTES,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_promotion_gain_valid( spec_nonzero, callee_nonzero, receipt_nonzero, original_non_ws_bytes, promoted_non_ws_bytes, differential_parity_passed, ct_level_before, ct_level_after, stack_after_bytes, ),"
+      ],
+      "sha256": "7424e1f0723e101d7d7fb936eb2c440c548b2239c50851e61ac39f3ad5d8c00d",
+      "signature": "pub proof fn lemma_promotion_gain_valid_implies_exact_savings_and_bounds( spec_nonzero: bool, callee_nonzero: bool, receipt_nonzero: bool, original_non_ws_bytes: u64, promoted_non_ws_bytes: u64, differential_parity_passed: bool, ct_level_before: u8, ct_level_after: u8, stack_after_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_promotion_stack_overflow_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_promotion_stack_within_bound(stack_after_bytes), !spec_promotion_gain_valid( spec_nonzero, callee_nonzero, receipt_nonzero, original_non_ws_bytes, promoted_non_ws_bytes, differential_parity_passed, ct_level_before, ct_level_after, stack_after_bytes, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "stack_after_bytes > PROMOTION_MAX_STACK_BYTES,"
+      ],
+      "sha256": "0b76a685f2e0f9407866b17356a27319b6e1f442da365300a436412aa6c307c3",
+      "signature": "pub proof fn lemma_promotion_stack_overflow_rejected( spec_nonzero: bool, callee_nonzero: bool, receipt_nonzero: bool, original_non_ws_bytes: u64, promoted_non_ws_bytes: u64, differential_parity_passed: bool, ct_level_before: u8, ct_level_after: u8, stack_after_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_promotion_zero_digest_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_promotion_digests_nonzero(spec_nonzero, callee_nonzero, receipt_nonzero), !spec_promotion_gain_valid( spec_nonzero, callee_nonzero, receipt_nonzero, original_non_ws_bytes, promoted_non_ws_bytes, differential_parity_passed, ct_level_before, ct_level_after, stack_after_bytes, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!spec_nonzero || !callee_nonzero || !receipt_nonzero,"
+      ],
+      "sha256": "fb2260680ebda56d5d6d44e37389d8e2d9c1833ed489a4b35e7b796ac34dcda7",
+      "signature": "pub proof fn lemma_promotion_zero_digest_rejected( spec_nonzero: bool, callee_nonzero: bool, receipt_nonzero: bool, original_non_ws_bytes: u64, promoted_non_ws_bytes: u64, differential_parity_passed: bool, ct_level_before: u8, ct_level_after: u8, stack_after_bytes: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_why_insufficient_copies_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_why_provenance_valid( spec_nonzero, provenance_nonzero, copies, est_removable_non_ws_bytes, has_motivating_friction, has_counterexample_if_removed, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "copies < PROMOTION_MIN_COPIES,"
+      ],
+      "sha256": "941e9b2e9e9627bfcc55b6477a59cd4168e4b55d3eb3ac90749bf126d8dde7df",
+      "signature": "pub proof fn lemma_why_insufficient_copies_rejected( spec_nonzero: bool, provenance_nonzero: bool, copies: u64, est_removable_non_ws_bytes: u64, has_motivating_friction: bool, has_counterexample_if_removed: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_why_missing_evidence_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_why_evidence_complete(has_motivating_friction, has_counterexample_if_removed), !spec_why_provenance_valid( spec_nonzero, provenance_nonzero, copies, est_removable_non_ws_bytes, has_motivating_friction, has_counterexample_if_removed, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!has_motivating_friction || !has_counterexample_if_removed,"
+      ],
+      "sha256": "4403d2ef654f2d8394959e682a3388b12078e15eb6a76ab0ff67a965c9039433",
+      "signature": "pub proof fn lemma_why_missing_evidence_rejected( spec_nonzero: bool, provenance_nonzero: bool, copies: u64, est_removable_non_ws_bytes: u64, has_motivating_friction: bool, has_counterexample_if_removed: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_why_non_subtractive_bytes_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_why_provenance_valid( spec_nonzero, provenance_nonzero, copies, est_removable_non_ws_bytes, has_motivating_friction, has_counterexample_if_removed, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "est_removable_non_ws_bytes < PROMOTION_MIN_REMOVABLE_BYTES,"
+      ],
+      "sha256": "8f057d3da0a025f8dd81081c227c8675f0978b67a3fc3a10a0bf962d5c3bd0f2",
+      "signature": "pub proof fn lemma_why_non_subtractive_bytes_rejected( spec_nonzero: bool, provenance_nonzero: bool, copies: u64, est_removable_non_ws_bytes: u64, has_motivating_friction: bool, has_counterexample_if_removed: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_why_provenance_valid_implies_all_six_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_nonzero, provenance_nonzero, copies >= PROMOTION_MIN_COPIES, est_removable_non_ws_bytes >= PROMOTION_MIN_REMOVABLE_BYTES, has_motivating_friction, has_counterexample_if_removed,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_why_provenance_valid( spec_nonzero, provenance_nonzero, copies, est_removable_non_ws_bytes, has_motivating_friction, has_counterexample_if_removed, ),"
+      ],
+      "sha256": "a65fdfd1925dc6541e383e260cc694b5902572315669d273a47020eec967fcac",
+      "signature": "pub proof fn lemma_why_provenance_valid_implies_all_six_invariants( spec_nonzero: bool, provenance_nonzero: bool, copies: u64, est_removable_non_ws_bytes: u64, has_motivating_friction: bool, has_counterexample_if_removed: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::lemma_why_zero_digest_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_why_digests_nonzero(spec_nonzero, provenance_nonzero), !spec_why_provenance_valid( spec_nonzero, provenance_nonzero, copies, est_removable_non_ws_bytes, has_motivating_friction, has_counterexample_if_removed, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!spec_nonzero || !provenance_nonzero,"
+      ],
+      "sha256": "ea953ca52d206a8e3a1c3efe9085d1a117d1c42e05ba00e9054c133a12d52f29",
+      "signature": "pub proof fn lemma_why_zero_digest_rejected( spec_nonzero: bool, provenance_nonzero: bool, copies: u64, est_removable_non_ws_bytes: u64, has_motivating_friction: bool, has_counterexample_if_removed: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::verify_dependency_cut_ablation": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_dep_cut_ablation_valid( spec_nonzero, receipt_nonzero, irrelevant_cache_hit, irrelevant_lean_stripped, irrelevant_output_eq, required_tamper_rejected, required_missing_rejected, ), match res { Ok(w) => { spec_dep_cut_ablation_valid( spec_nonzero, receipt_nonzero, irrelevant_cache_hit, irrelevant_lean_stripped, irrelevant_output_eq, required_tamper_rejected, required_missing_rejected, ) && spec_dep_cut_witness_spec_nonzero(w) && spec_dep_cut_witness_receipt_nonzero(w) && spec_dep_cut_witness_irrelevant_cache_hit(w) && spec_dep_cut_witness_irrelevant_lean_stripped(w) && spec_dep_cut_witness_irrelevant_output_eq(w) && spec_dep_cut_witness_required_tamper_rejected(w) && spec_dep_cut_witness_required_missing_rejected(w) }, Err(err) => { !spec_dep_cut_ablation_valid( spec_nonzero, receipt_nonzero, irrelevant_cache_hit, irrelevant_lean_stripped, irrelevant_output_eq, required_tamper_rejected, required_missing_rejected, ) && ( (err == CoreReflectiveError::ZeroSpecDigest && !spec_nonzero) || (err == CoreReflectiveError::ZeroReceiptDigest && spec_nonzero && !receipt_nonzero) || (err == CoreReflectiveError::IrrelevantAblationCacheMiss && spec_nonzero && receipt_nonzero && !irrelevant_cache_hit) || (err == CoreReflectiveError::IrrelevantAblationLeanNotStripped && spec_nonzero && receipt_nonzero && irrelevant_cache_hit && !irrelevant_lean_stripped) || (err == CoreReflectiveError::IrrelevantAblationOutputDiverged && spec_nonzero && receipt_nonzero && irrelevant_cache_hit && irrelevant_lean_stripped && !irrelevant_output_eq) || (err == CoreReflectiveError::RequiredDepTamperNotRejected && spec_nonzero && receipt_nonzero && irrelevant_cache_hit && irrelevant_lean_stripped && irrelevant_output_eq && !required_tamper_rejected) || (err == CoreReflectiveError::RequiredDepMissingNotRejected && spec_nonzero && receipt_nonzero && irrelevant_cache_hit && irrelevant_lean_stripped && irrelevant_output_eq && required_tamper_rejected && !required_missing_rejected) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "24f3cfdcbecfdb8006647e12d32ba27b322c829b178aa8a662641bf3950b899c",
+      "signature": "pub fn verify_dependency_cut_ablation( spec_nonzero: bool, receipt_nonzero: bool, irrelevant_cache_hit: bool, irrelevant_lean_stripped: bool, irrelevant_output_eq: bool, required_tamper_rejected: bool, required_missing_rejected: bool, ) -> Result<VerifiedDepCutAblationWitness, CoreReflectiveError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::verify_reflective_promotion_gain": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_promotion_gain_valid( spec_nonzero, callee_nonzero, receipt_nonzero, original_non_ws_bytes, promoted_non_ws_bytes, differential_parity_passed, ct_level_before, ct_level_after, stack_after_bytes, ), match res { Ok(w) => { spec_promotion_gain_valid( spec_nonzero, callee_nonzero, receipt_nonzero, original_non_ws_bytes, promoted_non_ws_bytes, differential_parity_passed, ct_level_before, ct_level_after, stack_after_bytes, ) && spec_promotion_witness_original_bytes(w) == original_non_ws_bytes && spec_promotion_witness_promoted_bytes(w) == promoted_non_ws_bytes && (spec_promotion_witness_saved_bytes(w) as int) == spec_promotion_saved_bytes( original_non_ws_bytes, promoted_non_ws_bytes, ) && spec_promotion_witness_saved_bytes(w) > 0u64 && (spec_promotion_witness_promoted_bytes(w) as int) + (spec_promotion_witness_saved_bytes(w) as int) == (spec_promotion_witness_original_bytes(w) as int) && spec_promotion_witness_ct_level_before(w) == ct_level_before && spec_promotion_witness_ct_level_after(w) == ct_level_after && spec_promotion_witness_ct_level_after(w) >= spec_promotion_witness_ct_level_before(w) && spec_promotion_witness_stack_after_bytes(w) == stack_after_bytes && spec_promotion_witness_stack_after_bytes(w) <= PROMOTION_MAX_STACK_BYTES }, Err(err) => { !spec_promotion_gain_valid( spec_nonzero, callee_nonzero, receipt_nonzero, original_non_ws_bytes, promoted_non_ws_bytes, differential_parity_passed, ct_level_before, ct_level_after, stack_after_bytes, ) && ( (err == CoreReflectiveError::ZeroSpecDigest && !spec_nonzero) || (err == CoreReflectiveError::ZeroCalleeDigest && spec_nonzero && !callee_nonzero) || (err == CoreReflectiveError::ZeroReceiptDigest && spec_nonzero && callee_nonzero && !receipt_nonzero) || (err == CoreReflectiveError::NotStrictlySubtractive && spec_promotion_digests_nonzero( spec_nonzero, callee_nonzero, receipt_nonzero, ) && promoted_non_ws_bytes >= original_non_ws_bytes) || (err == CoreReflectiveError::DifferentialParityFailed && spec_promotion_digests_nonzero( spec_nonzero, callee_nonzero, receipt_nonzero, ) && spec_promotion_strictly_subtractive( original_non_ws_bytes, promoted_non_ws_bytes, ) && !differential_parity_passed) || (err == CoreReflectiveError::CtLevelDowngraded && spec_promotion_digests_nonzero( spec_nonzero, callee_nonzero, receipt_nonzero, ) && spec_promotion_strictly_subtractive( original_non_ws_bytes, promoted_non_ws_bytes, ) && differential_parity_passed && ct_level_after < ct_level_before) || (err == CoreReflectiveError::StackBoundExceeded && spec_promotion_digests_nonzero( spec_nonzero, callee_nonzero, receipt_nonzero, ) && spec_promotion_strictly_subtractive( original_non_ws_bytes, promoted_non_ws_bytes, ) && differential_parity_passed && spec_promotion_ct_non_downgraded( ct_level_before, ct_level_after, ) && stack_after_bytes > PROMOTION_MAX_STACK_BYTES) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "53ca0434af81b408d6717fb196e2c2c8b542b377685b4afaa201f429cd67796c",
+      "signature": "pub fn verify_reflective_promotion_gain( spec_nonzero: bool, callee_nonzero: bool, receipt_nonzero: bool, original_non_ws_bytes: u64, promoted_non_ws_bytes: u64, differential_parity_passed: bool, ct_level_before: u8, ct_level_after: u8, stack_after_bytes: u64, ) -> Result<VerifiedPromotionGainWitness, CoreReflectiveError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::verify_why_provenance_record": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_why_provenance_valid( spec_nonzero, provenance_nonzero, copies, est_removable_non_ws_bytes, has_motivating_friction, has_counterexample_if_removed, ), match res { Ok(w) => { spec_why_provenance_valid( spec_nonzero, provenance_nonzero, copies, est_removable_non_ws_bytes, has_motivating_friction, has_counterexample_if_removed, ) && spec_why_witness_copies(w) == copies && spec_why_witness_copies(w) >= PROMOTION_MIN_COPIES && spec_why_witness_est_removable_bytes(w) == est_removable_non_ws_bytes && spec_why_witness_est_removable_bytes(w) >= PROMOTION_MIN_REMOVABLE_BYTES && spec_why_witness_has_motivating_friction(w) && spec_why_witness_has_counterexample_if_removed(w) }, Err(err) => { !spec_why_provenance_valid( spec_nonzero, provenance_nonzero, copies, est_removable_non_ws_bytes, has_motivating_friction, has_counterexample_if_removed, ) && ( (err == CoreReflectiveError::ZeroSpecDigest && !spec_nonzero) || (err == CoreReflectiveError::ZeroReceiptDigest && spec_nonzero && !provenance_nonzero) || (err == CoreReflectiveError::InsufficientCopies && spec_why_digests_nonzero(spec_nonzero, provenance_nonzero) && copies < PROMOTION_MIN_COPIES) || (err == CoreReflectiveError::NotStrictlySubtractive && spec_why_digests_nonzero(spec_nonzero, provenance_nonzero) && copies >= PROMOTION_MIN_COPIES && est_removable_non_ws_bytes < PROMOTION_MIN_REMOVABLE_BYTES) || (err == CoreReflectiveError::MissingWhyEvidence && spec_why_digests_nonzero(spec_nonzero, provenance_nonzero) && copies >= PROMOTION_MIN_COPIES && est_removable_non_ws_bytes >= PROMOTION_MIN_REMOVABLE_BYTES && (!has_motivating_friction || !has_counterexample_if_removed)) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1677e4b098be770b8c5145a204e447c65d4bc87a35ce6968f8d7c861a3b4495a",
+      "signature": "pub fn verify_why_provenance_record( spec_nonzero: bool, provenance_nonzero: bool, copies: u64, est_removable_non_ws_bytes: u64, has_motivating_friction: bool, has_counterexample_if_removed: bool, ) -> Result<VerifiedWhyProvenanceWitness, CoreReflectiveError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
     "lib::tcb_parsers::release_checker_core::check_no_olean_cache_configured": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> !has_warm_olean_cache, res.is_err() ==> res == Err(ReleaseCheckerCoreError::OleanCacheForbidden), ))]"
@@ -22016,6 +22525,186 @@
       "definition": "pub open spec fn spec_statement_authority_allowed( require_consumer: bool, is_consumer_generated: bool, ) -> bool { !require_consumer || is_consumer_generated }",
       "sha256": "a3e4ce015f9af3ce43f94d602b26dee7e32606ce9a24134044e40034948fb103",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_dep_cut_ablation_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_dep_cut_ablation_valid( spec_nonzero: bool, receipt_nonzero: bool, irrelevant_cache_hit: bool, irrelevant_lean_stripped: bool, irrelevant_output_eq: bool, required_tamper_rejected: bool, required_missing_rejected: bool, ) -> bool { spec_dep_cut_digests_nonzero(spec_nonzero, receipt_nonzero) && spec_dep_cut_irrelevant_isolated( irrelevant_cache_hit, irrelevant_lean_stripped, irrelevant_output_eq, ) && spec_dep_cut_required_enforced(required_tamper_rejected, required_missing_rejected) }",
+      "sha256": "6e2e193f7aeaddc7b02fe90732ecc52072cb688f135db550477aa2f6817be064",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_dep_cut_digests_nonzero": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_dep_cut_digests_nonzero(spec_nonzero: bool, receipt_nonzero: bool) -> bool { spec_nonzero && receipt_nonzero }",
+      "sha256": "7d5fded9d78e4232559af3d8c66c3e45380bc070452b152f413f9c785e780ad0",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_dep_cut_irrelevant_isolated": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_dep_cut_irrelevant_isolated( irrelevant_cache_hit: bool, irrelevant_lean_stripped: bool, irrelevant_output_eq: bool, ) -> bool { irrelevant_cache_hit && irrelevant_lean_stripped && irrelevant_output_eq }",
+      "sha256": "2b9af79627614c773c671dac5fe280fc3c39cb4cbd14b3da58568c17359d19ac",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_dep_cut_required_enforced": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_dep_cut_required_enforced( required_tamper_rejected: bool, required_missing_rejected: bool, ) -> bool { required_tamper_rejected && required_missing_rejected }",
+      "sha256": "5bb04ea2ac1ba46c53eac96e08341b2abeee09986bd3d2c8220a8f524d63354c",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_dep_cut_witness_irrelevant_cache_hit": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_dep_cut_witness_irrelevant_cache_hit( w: VerifiedDepCutAblationWitness, ) -> bool { w.irrelevant_cache_hit }",
+      "sha256": "695c52608160259cb4465307b0026fdcaae2d848efa86a26e240aee0ee44ee1a",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_dep_cut_witness_irrelevant_lean_stripped": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_dep_cut_witness_irrelevant_lean_stripped( w: VerifiedDepCutAblationWitness, ) -> bool { w.irrelevant_lean_stripped }",
+      "sha256": "e48226063223f38f74ac7da607ab190378706fbe2576a959b379d3e2978f19d3",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_dep_cut_witness_irrelevant_output_eq": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_dep_cut_witness_irrelevant_output_eq( w: VerifiedDepCutAblationWitness, ) -> bool { w.irrelevant_output_eq }",
+      "sha256": "690f3b565d40f4bc0f641fdaa08424e2335f61c0d14e3f9595bc2c29aefaf7eb",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_dep_cut_witness_receipt_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_dep_cut_witness_receipt_nonzero(w: VerifiedDepCutAblationWitness) -> bool { w.receipt_nonzero }",
+      "sha256": "acefc0f8d3f604f54960be9d761a67949d888460983075f77d35010545a11db4",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_dep_cut_witness_required_missing_rejected": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_dep_cut_witness_required_missing_rejected( w: VerifiedDepCutAblationWitness, ) -> bool { w.required_missing_rejected }",
+      "sha256": "d931f8b932e7d906bc72b028201c8f1dd8094e03dc26dddd9bce753ae21c3419",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_dep_cut_witness_required_tamper_rejected": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_dep_cut_witness_required_tamper_rejected( w: VerifiedDepCutAblationWitness, ) -> bool { w.required_tamper_rejected }",
+      "sha256": "3435e760af282065ade6895a6ae7089dd304aacca69bcb6546f74e41b64396e6",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_dep_cut_witness_spec_nonzero": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_dep_cut_witness_spec_nonzero(w: VerifiedDepCutAblationWitness) -> bool { w.spec_nonzero }",
+      "sha256": "95d5804b634d14adc656585ef89711211604fd1bdb9bc955fc8e0efd70aa3b6e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_promotion_ct_non_downgraded": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_promotion_ct_non_downgraded(ct_level_before: u8, ct_level_after: u8) -> bool { ct_level_after >= ct_level_before }",
+      "sha256": "f76a0fbab205ccd545fa4e078b0bc36705a682803f406ddf069ddaa097f55d25",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_promotion_digests_nonzero": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_promotion_digests_nonzero( spec_nonzero: bool, callee_nonzero: bool, receipt_nonzero: bool, ) -> bool { spec_nonzero && callee_nonzero && receipt_nonzero }",
+      "sha256": "7e36c9e6c42627f992069a468b03eacd00d51e53ffde5e9ab6265bd349d641a1",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_promotion_gain_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_promotion_gain_valid( spec_nonzero: bool, callee_nonzero: bool, receipt_nonzero: bool, original_non_ws_bytes: u64, promoted_non_ws_bytes: u64, differential_parity_passed: bool, ct_level_before: u8, ct_level_after: u8, stack_after_bytes: u64, ) -> bool { spec_promotion_digests_nonzero(spec_nonzero, callee_nonzero, receipt_nonzero) && spec_promotion_strictly_subtractive(original_non_ws_bytes, promoted_non_ws_bytes) && differential_parity_passed && spec_promotion_ct_non_downgraded(ct_level_before, ct_level_after) && spec_promotion_stack_within_bound(stack_after_bytes) }",
+      "sha256": "86f4a45602b51136d942601de7cfe6ff2d6a2f4736c7b9ec8338cb988ad061b6",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_promotion_saved_bytes": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_promotion_saved_bytes( original_non_ws_bytes: u64, promoted_non_ws_bytes: u64, ) -> int { (original_non_ws_bytes as int) - (promoted_non_ws_bytes as int) }",
+      "sha256": "00df6a37a96eb9203b45f5186614df5c82e1724a95708ff3320b24f7ff43acc6",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_promotion_stack_within_bound": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_promotion_stack_within_bound(stack_after_bytes: u64) -> bool { stack_after_bytes <= PROMOTION_MAX_STACK_BYTES }",
+      "sha256": "523467825ea035a878aedbe8d6d9c2cda2f75fe6251c83a8d3db2cad22b5e0c3",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_promotion_strictly_subtractive": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_promotion_strictly_subtractive( original_non_ws_bytes: u64, promoted_non_ws_bytes: u64, ) -> bool { promoted_non_ws_bytes < original_non_ws_bytes }",
+      "sha256": "b48d6e56e0ed3fde07b82168d85edddc6a221dd896cf5383b776236463221800",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_promotion_witness_ct_level_after": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_promotion_witness_ct_level_after(w: VerifiedPromotionGainWitness) -> u8 { w.ct_level_after }",
+      "sha256": "8999895b86c93119777bf907f0f0710ffce5f4b5f8d6479b381730a2a79b40d2",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_promotion_witness_ct_level_before": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_promotion_witness_ct_level_before(w: VerifiedPromotionGainWitness) -> u8 { w.ct_level_before }",
+      "sha256": "d6c9054ffca907260464980126e42d3caac01cbed332e787e0cf0431f9ac984e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_promotion_witness_original_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_promotion_witness_original_bytes(w: VerifiedPromotionGainWitness) -> u64 { w.original_non_ws_bytes }",
+      "sha256": "2971110fac52fd3f3306303bbb148e7ee766f150fef017dd8798d93c906adc91",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_promotion_witness_promoted_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_promotion_witness_promoted_bytes(w: VerifiedPromotionGainWitness) -> u64 { w.promoted_non_ws_bytes }",
+      "sha256": "bdea77c06e99220d053b257538146c0c354af1ea24a6c2469ab4aa86a5169f57",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_promotion_witness_saved_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_promotion_witness_saved_bytes(w: VerifiedPromotionGainWitness) -> u64 { w.saved_non_ws_bytes }",
+      "sha256": "d2d3c6cba01aac92a7b32e802354cb0de1f73b26fdf4ad62a25d1674827f8b18",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_promotion_witness_stack_after_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_promotion_witness_stack_after_bytes(w: VerifiedPromotionGainWitness) -> u64 { w.stack_after_bytes }",
+      "sha256": "b67ce5111a6232edc2367c61ff15ffec4673f76d359c073065ed646372f8296c",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_why_digests_nonzero": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_why_digests_nonzero(spec_nonzero: bool, provenance_nonzero: bool) -> bool { spec_nonzero && provenance_nonzero }",
+      "sha256": "a57321529c0f0323b391049655526fde469efb756c869ce5d95741e17dc30e6a",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_why_evidence_complete": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_why_evidence_complete( has_motivating_friction: bool, has_counterexample_if_removed: bool, ) -> bool { has_motivating_friction && has_counterexample_if_removed }",
+      "sha256": "9fe80d44ecf9487ebba5d92befc5abc6f18c6c2f0d88c0c00cba6d9d2b4e2f52",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_why_provenance_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_why_provenance_valid( spec_nonzero: bool, provenance_nonzero: bool, copies: u64, est_removable_non_ws_bytes: u64, has_motivating_friction: bool, has_counterexample_if_removed: bool, ) -> bool { spec_why_digests_nonzero(spec_nonzero, provenance_nonzero) && copies >= PROMOTION_MIN_COPIES && est_removable_non_ws_bytes >= PROMOTION_MIN_REMOVABLE_BYTES && spec_why_evidence_complete(has_motivating_friction, has_counterexample_if_removed) }",
+      "sha256": "34d66cb2089230b988d171285d97603b987d9e8f06914961fd238c62b64cb7af",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_why_witness_copies": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_why_witness_copies(w: VerifiedWhyProvenanceWitness) -> u64 { w.copies }",
+      "sha256": "41f3bd59c08f1da484ed22ac7dd4ff23299ceea99b45efe816114065236a06db",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_why_witness_est_removable_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_why_witness_est_removable_bytes(w: VerifiedWhyProvenanceWitness) -> u64 { w.est_removable_non_ws_bytes }",
+      "sha256": "e3b78347b932177e0fd8e176efe18e52aa133b651620ee00939c55b44b1f165f",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_why_witness_has_counterexample_if_removed": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_why_witness_has_counterexample_if_removed( w: VerifiedWhyProvenanceWitness, ) -> bool { w.has_counterexample_if_removed }",
+      "sha256": "abc65447294f20cc59d4daf49fea44f89c014d021b3c23c461c13fd10452d88e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
+    },
+    "lib::tcb_parsers::reflective_promotion_core::spec_why_witness_has_motivating_friction": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_why_witness_has_motivating_friction(w: VerifiedWhyProvenanceWitness) -> bool { w.has_motivating_friction }",
+      "sha256": "d0a8d4cd2e2f73e23bfd9afb7e11c16685b2c194a56369dcdb95c588e6992d79",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs"
     },
     "lib::tcb_parsers::release_checker_core::spec_bytes_eq": {
       "attributes": [],
