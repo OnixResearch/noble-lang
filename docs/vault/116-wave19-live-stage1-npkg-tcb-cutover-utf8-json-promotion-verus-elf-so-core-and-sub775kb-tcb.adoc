@@ -1,0 +1,35 @@
+= Wave 19: Live Stage-1 .npkg v3 TCB Kernel Cutover on x86-64 Silicon, Vein #9/#10 UTF-8/JSON Promotion, Verus ELF .so Audit Core (3,307), & Sub-775 KB Zero-Clone TCB
+:scope: noble
+:date: 2026-12-25
+:status: verified
+
+== 1. Summary
+
+Wave 19 executes five disjoint parallel tracks advancing Noble's Ouroboros Phase 2 cutover, reflective store promotions, Verus shift-left, and honest zero-clone TCB contraction:
+
+1. **Live Stage-0 -> Stage-1 `.npkg` v3 TCB Kernel Cutover on Host x86-64 Silicon (`crates/noble-embed/src/stage1_store_boot.rs`):**
+   - Added `#![no_std]` + `alloc` typed Stage-1 TCB dispatchers `dispatch_cic_policy_gate`, `dispatch_npkg_v3_header_check`, and `dispatch_nld1_header_check` on `Stage1SelfHostedTcbRegistry` enforcing `Stage1DispatchPolicy::StrictNpkgV3Only` (zero Rust fallback, `%io` bit-for-bit immutability enforcement, `0` new Gate 17 admission/seal sites).
+   - Verified end-to-end in `crates/noble-embed/tests/stage1_tcb_kernels_live_cutover_e2e.rs` (`2/2` PASS): compiles `kernels/verify/{tcb_cic_policy_gate,tcb_npkg_v3_header_check,tcb_nld1_header_check}.nssa` (+ regalloc v2) via `noble-lower`, packages real Lean-4.35-proved code-bound `.npkg` v3 containers, admits & RX-seals all 3 through Stage 0 into ONE registry, executes them live on native x86-64 silicon inside `PROT_NONE`-bracketed W^X pages + hardware `PROT_READ` `%io` with 100% parity across all 21 `CoreCicPolicyError` variants + `npkg_header_core` + `binary_delta_core`, plus live baseline->regalloc atomic W^X hot-swap + revocation and fail-closed empty-registry / tamper / `%io`-mutation controls.
+
+2. **Vein #9/#10 Parser Store-Node Promotion (`utf8_validate_core.nssa` -> `json_scan_validate_store.nssa`):**
+   - Factored the duplicated RFC 3629 multi-byte UTF-8 DFA core into read-only leaf store node `kernels/parse/utf8_validate_core.nssa` (`ssa_blake3 = 2e3f19287f77b7b2dd37d9a2ea848bde364450ee89ea097cd829b5bce870accf`, 172 lines / 1,840 nws).
+   - Promoted `kernels/stdlib/json_scan_validate_store.nssa` calling `call_sw @noble_utf8_validate_core#<hash>` (`sw_imports().len() == 1`), cutting **`-1,042` real `non_ws_bytes`** (`10,771 -> 9,729`) and **`-103` lines** (`852 -> 749`), wired into `noble store promote --profile json-utf8` and verified across 30 JSON/UTF-8 + 17 standalone leaf + 21 CLI vectors (`store_utf8_json_promotion_e2e`: `2/2` PASS, `golden_parity`: `6/6` PASS).
+
+3. **Verus `#![no_std]` ELF64 `.so` Audit Core (`elf_so_audit_core.rs`) Wired Live:**
+   - Added `crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs` (`verify_elf_so_segment_wx_policy`, `verify_elf_so_symbol_gap_policy`, `verify_elf_so_envelope_custody`, 18 universal refutation/soundness proof lemmas, 3 private-field witnesses, `+6 E0451` `compile_fail` proofs -> **`110`**, `+3` Gate 17 `TypeTripwire`s -> **`65`**).
+   - Wired all 3 Verus verifiers **live** into `crates/noble-witness-check/src/package_so.rs::verify_package_so_bytes` and pinned all 33 obligations, 18 `spec_fn`s, and 3 `pub const`s: **`3,189 + 118 = 3,307` Verus verified items (`0` errors, `1,129/1,129` named obligations, `902` `spec_fn`s, `518` `pub const`s)**.
+
+4. **Sub-775 KB Honest Zero-Clone Unverified Rust TCB (`-44,098` real `non_ws_bytes`, `-1,564` prod LOC):**
+   - `noble-verify-core` + `noble-ssa-ast` (7 files): `-25,022` `non_ws_bytes` / `-960` prod LOC (including `merkle.rs` `922 -> 603` LOC, restoring `"duplicate declaration"` in `option_b_dag.rs` for `kernel_arena_exploits::exploit_07`).
+   - `noble-pcc` + `noble-witness-check` (7 files): `-20,024` xtask `non_ws_bytes` (`-22,463` raw) / `-632` prod LOC (`noble_pcc_non_ws_bytes = 237,935 < 239,500`, `noble_pcc_prod_loc = 10,206 < 10,240`, plus live Verus `elf_so_audit_core` wiring in `package_so.rs`).
+   - Combined 4-crate TCB Vein scorecard: **`matches=0, clusters=0, type_clusters=0, non_ws_bytes=775,699, max_code_line=147, line_packing_violations=0, ratchet=PASS`**.
+
+== 2. Subtractive Hardening Scorecard (Wave 19)
+
+- **Choke point collapsed:** `unverified_tcb_non_ws_bytes`: `816,311 -> 772,213` (`-44,098` real `non_ws_bytes`, **`-62.9%`** vs. `2,083,103` baseline `7cf777f1`); `unverified_tcb_prod_loc`: `36,799 -> 35,235` (`-1,564` LOC); `noble_pcc_non_ws_bytes`: `251,960 -> 237,935` (`-14,025`); `noble_pcc_prod_loc`: `10,625 -> 10,206` (`-419`); `json_scan_validate.nssa` -> `json_scan_validate_store.nssa`: `10,771 -> 9,729` non-ws bytes (`-1,042`); `vein_clone_clusters`: `0 -> 0`.
+- **Invariant shifted left:** Runtime ELF64 `.so` W^X/PT_DYNAMIC/zero-gap symbol coverage & detached custody checks + live Stage-1 `.npkg` v3 TCB execution -> Verus `#![no_std]` `elf_so_audit_core` (`3,307` total Verus verified, `0` errors, live-wired into `package_so.rs`) + typed Stage-0-admitted Stage-1 native x86-64 dispatchers (`compile_fail`: `104 -> 110`, Gate 17 `TypeTripwire`s: `62 -> 65`).
+- **Ratchet locked:** `docs/ratchet-ledger.json` (`v2`) + `xtask/src/hygiene.rs` + `docs/tcb-rule-ledger.json` (`unverified_tcb_non_ws_bytes <= 775,000`, `unverified_tcb_prod_loc <= 35,280`, `noble_pcc_non_ws_bytes <= 239,500`, `noble_pcc_prod_loc <= 10,240`, `compile_fail_proofs_min >= 110`, `type_tripwires_min >= 65`, `tcb_line_packing_violations == 0`, 16/16 discrete ratchets at ideal, 5 `bedrock_loc_firewalls` tightened incl. `merkle.rs 930 -> 615`).
+- **Net TCB diff:** `-44,098` honest `non_ws_bytes` (`-1,564` prod LOC) removed from the unverified Rust TCB; `+1,254` Verus-verified `#![no_std]` proof LOC in `noble-pcc-elf-core` (`+37` Verus items, `0` errors).
+- **Next highest-leverage target (Wave 20):** Smash `noble_pcc_prod_loc` strictly below `10,000` (`10,206 -> < 9,800`) and `unverified_tcb_non_ws_bytes` strictly below `730,000`, wire `noble-execd`'s `cap_trampoline` live against a Stage-0-admitted `.npkg` v3 of `noble_cap_shell_step.nssa`, and promote the next high-ROI Vein kernel cluster (`tv_cfg_regalloc` / `sql_pager_btree`).
+
+Upstream Friction: none

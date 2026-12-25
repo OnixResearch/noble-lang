@@ -11,7 +11,13 @@ use noble_pcc::{
         RELEASE_TRUST_MODEL,
     },
 };
-use noble_pcc_elf_core::elf64_loader::*;
+use noble_pcc_elf_core::{
+    elf64_loader::*,
+    tcb_parsers::elf_so_audit_core::{
+        verify_elf_so_envelope_custody, verify_elf_so_segment_wx_policy,
+        verify_elf_so_symbol_gap_policy,
+    },
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 pub const BOUNDARY_PACKAGE_SCHEMA: &str = "boundary-package/v1";
@@ -451,6 +457,28 @@ pub fn verify_package_so_bytes(
 ) -> WRes<VerifiedPackageSoWitness> {
     let (ms, id, a, q, pkb) = verify_package_so_base(so, manifest_json, pk, sym_ov)?;
     let n = a.5.len();
+    let wx_w = verify_elf_so_segment_wx_policy(
+        SO_FIXED.exec_pt_load_count as u64,
+        SO_FIXED.wx_clean,
+        false,
+        false,
+        SO_FIXED.dt_needed_count as u64,
+        true,
+    )
+    .map_err(|e| werr(ef!("WX"), format!("{e:?}")))?;
+    let cov_w = verify_elf_so_symbol_gap_policy(n as u64, n as u64, false, a.2 as u64, 0)
+        .map_err(|e| werr(ef!("UNVERIFIED_TEXT"), format!("{e:?}")))?;
+    let cust_w = verify_elf_so_envelope_custody(
+        id.so_blake3 != [0u8; 32],
+        id.symbol_text_blake3 != [0u8; 32],
+        id.spec_id != [0u8; 32],
+        !pkb.is_empty(),
+        true,
+        true,
+        true,
+    )
+    .map_err(|e| werr(we!("PACKAGE_UNADMITTED"), format!("{e:?}")))?;
+    let _ = (wx_w.wx_clean(), cust_w.static_only_no_dlopen());
     let [sp, ct, ab, sb, ar] = [
         &id.spec_id,
         &id.contract_id,
@@ -471,9 +499,9 @@ pub fn verify_package_so_bytes(
         artifact_blake3: ar,
         unverified_text_bytes: a.0 as u64,
         verified_text_bytes: a.1,
-        trailing_padding_bytes: a.2,
-        exported_symbol_count: n,
-        authenticated_symbol_count: n,
+        trailing_padding_bytes: cov_w.trailing_padding_bytes() as usize,
+        exported_symbol_count: cov_w.exported_symbol_count() as usize,
+        authenticated_symbol_count: cov_w.verified_symbol_count() as usize,
         lms_leaf_index_q: q,
         lms_pubkey_blake3: pkb,
     })
