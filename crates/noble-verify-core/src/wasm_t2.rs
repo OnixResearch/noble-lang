@@ -15,17 +15,19 @@ use noble_pcc_elf_core::tcb_parsers::{
         RESIDUAL_PINNED_VERIFIER_BINARIES, WASM_T2_TIER_HOST_JIT, WASM_T2_TIER_VERIFIED_INTERP,
     },
 };
-pub const WASM_T2_TIER_CANONICAL: &str = "T2_PORTABLE_BYTECODE";
-pub const WASM_T2_SEMANTICS_MODULE: &str = "NobleCoreWasmModuleSem";
-pub const WASM_T2_VALIDATOR_FN: &str = "NobleCoreWasmModuleSem.validateWasmModule";
-pub const WASM_T2_SOUNDNESS_THEOREM: &str = "NobleCoreWasmModuleSem.validateWasmModule_sound";
-pub const WASM_T2_BOUNDARY_CONST: &str = "NobleCoreWasmModuleSem.canonicalWasmT2Boundary";
-pub const WASM_T2_ARTIFACT_DOMAIN: &str = "noble-wasm-module-artifact/v1";
-pub const WASM_T2_STATEMENT_DOMAIN: &str = "noble-wasm-t2-statement/v1";
-pub const WASM_T2_RECEIPT_DOMAIN: &str = "noble-wasm-t2-receipt/v1";
-pub const WASM_T2_RECEIPT_SCHEMA: &str = "noble-wasm-t2-receipt/v1";
-pub const WASM_T2_STRUCTURAL_ONLY_MODE: &str = "structural_only_unverified";
-pub const WASM_T2_LIVE_REPLAYED_MODE: &str = "triple_kernel_live_replayed";
+pub_strs!(
+    WASM_T2_TIER_CANONICAL = "T2_PORTABLE_BYTECODE",
+    WASM_T2_SEMANTICS_MODULE = "NobleCoreWasmModuleSem",
+    WASM_T2_VALIDATOR_FN = "NobleCoreWasmModuleSem.validateWasmModule",
+    WASM_T2_SOUNDNESS_THEOREM = "NobleCoreWasmModuleSem.validateWasmModule_sound",
+    WASM_T2_BOUNDARY_CONST = "NobleCoreWasmModuleSem.canonicalWasmT2Boundary",
+    WASM_T2_ARTIFACT_DOMAIN = "noble-wasm-module-artifact/v1",
+    WASM_T2_STATEMENT_DOMAIN = "noble-wasm-t2-statement/v1",
+    WASM_T2_RECEIPT_DOMAIN = "noble-wasm-t2-receipt/v1",
+    WASM_T2_RECEIPT_SCHEMA = "noble-wasm-t2-receipt/v1",
+    WASM_T2_STRUCTURAL_ONLY_MODE = "structural_only_unverified",
+    WASM_T2_LIVE_REPLAYED_MODE = "triple_kernel_live_replayed",
+);
 pub const WASM_T2_LMS_SIGN_DOMAIN: &[u8] = b"noble-wasm-t2-lms-auth/v1\0";
 pub const WASM_T2_NANODA_STACK_BYTES: u64 = 8_388_608;
 pub const WASM_T2_PERMITTED_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
@@ -51,10 +53,31 @@ pub_err_codes!(
     E_WASM_T2_UNSUPPORTED_EXEC_MODE,
     E_WASM_T2_EXECUTION_FAILED
 );
-define_coded_error!(WasmT2AdmissionError);
-#[inline]
-fn werr(code: &'static str, msg: impl Into<String>) -> WasmT2AdmissionError {
-    WasmT2AdmissionError::new(code, msg)
+define_coded_error!(WasmT2AdmissionError, fn werr);
+type R<T> = Result<T, WasmT2AdmissionError>;
+type B3 = [u8; 32];
+type Stmt = ConsumerWasmT2Statement;
+type Rcpt = AdmittedWasmT2Receipt;
+type Spec<'a> = ConsumerWasmT2Spec<'a>;
+type Untr<'a> = UntrustedWasmT2ReceiptInput<'a>;
+type Tok = VerifiedWasmT2LiveReplayToken;
+type Dig = WasmT2Digests;
+use ResidualAssumption as Ra;
+use WasmImportAllowlistPolicy as Pol;
+use WasmInterpError as Ie;
+use WasmT2ExecutionMode as Em;
+const E_BIND: &str = E_WASM_T2_BINDING_MISMATCH;
+const E_EXEC: &str = E_WASM_T2_EXECUTION_FAILED;
+const TIER: &str = WASM_T2_TIER_CANONICAL;
+const SEM: &str = WASM_T2_SEMANTICS_MODULE;
+const THM: &str = WASM_T2_SOUNDNESS_THEOREM;
+const BND: &str = WASM_T2_BOUNDARY_CONST;
+const SCH: &str = WASM_T2_RECEIPT_SCHEMA;
+const N_STK: u64 = WASM_T2_NANODA_STACK_BYTES;
+macro_rules! wreq {
+    ($c:expr, $k:expr, $m:expr) => {
+        ensure!($c, werr($k, $m))
+    };
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ResidualAssumption {
@@ -71,18 +94,18 @@ impl_str_enum!(ResidualAssumption, canonical_str {
     WasmHostJit => "host_wasm_jit_outside_lean_tcb",
     WasmVerifiedInterpreter => "wasm_verified_interpreter",
 });
-impl ResidualAssumption {
+impl Ra {
     const BASELINE: [Self; 3] = [
         Self::PhysicalCpuSilicon,
         Self::MicroarchitecturalSideChannels,
         Self::PinnedExternalVerifierBinaries,
     ];
-    const fn with_mode(extra: Self) -> [Self; 4] {
+    const fn with_mode(x: Self) -> [Self; 4] {
         [
             Self::PhysicalCpuSilicon,
             Self::MicroarchitecturalSideChannels,
             Self::PinnedExternalVerifierBinaries,
-            extra,
+            x,
         ]
     }
     pub fn mandatory_for_host_jit() -> [Self; 4] {
@@ -92,207 +115,147 @@ impl ResidualAssumption {
         Self::with_mode(Self::WasmVerifiedInterpreter)
     }
 }
-const fn wasm_t2_verus_tier(mode: WasmT2ExecutionMode) -> u8 {
-    match mode {
-        WasmT2ExecutionMode::HostWasmJit => WASM_T2_TIER_HOST_JIT,
-        WasmT2ExecutionMode::VerifiedWasmInterpCore => WASM_T2_TIER_VERIFIED_INTERP,
+const fn v_tier(m: Em) -> u8 {
+    match m {
+        Em::HostWasmJit => WASM_T2_TIER_HOST_JIT,
+        Em::VerifiedWasmInterpCore => WASM_T2_TIER_VERIFIED_INTERP,
     }
 }
-fn wasm_t2_disclosure_mask(declared: &[ResidualAssumption]) -> u32 {
-    let mut mask = 0u32;
-    for r in declared {
-        match r {
-            ResidualAssumption::PhysicalCpuSilicon => mask |= RESIDUAL_PHYSICAL_CPU_SILICON,
-            ResidualAssumption::PinnedExternalVerifierBinaries => {
-                mask |= RESIDUAL_PINNED_VERIFIER_BINARIES
-            }
-            ResidualAssumption::WasmHostJit => mask |= RESIDUAL_BROWSER_WASM_JIT,
-            ResidualAssumption::MicroarchitecturalSideChannels
-            | ResidualAssumption::WasmVerifiedInterpreter => {}
-        }
+const fn ra_bit(r: Ra) -> u32 {
+    match r {
+        Ra::PhysicalCpuSilicon => RESIDUAL_PHYSICAL_CPU_SILICON,
+        Ra::PinnedExternalVerifierBinaries => RESIDUAL_PINNED_VERIFIER_BINARIES,
+        Ra::WasmHostJit => RESIDUAL_BROWSER_WASM_JIT,
+        Ra::MicroarchitecturalSideChannels | Ra::WasmVerifiedInterpreter => 0,
     }
-    mask
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WasmT2ExecutionMode {
-    HostWasmJit,
-    VerifiedWasmInterpCore,
+fn disc_mask(d: &[Ra]) -> u32 {
+    d.iter().fold(0u32, |m, &r| m | ra_bit(r))
 }
-impl_str_enum!(WasmT2ExecutionMode, as_str {
+str_enum!(pub enum WasmT2ExecutionMode {
     HostWasmJit => "host_wasm_jit",
     VerifiedWasmInterpCore => "verified_wasm_interp_core",
 });
-impl WasmT2ExecutionMode {
+impl Em {
     pub const fn host_wasm_jit_outside_lean_tcb(self) -> bool {
         matches!(self, Self::HostWasmJit)
     }
 }
+macro_rules! def_digests {
+    ([$($f:ident),+] => $a:ident, $b:ident) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct WasmT2Digests { $($f: B3,)+ }
+        impl Dig {
+            fn tuple(&self) -> [&B3; 7] { [$(&self.$f,)+] }
+        }
+        delegate_getters!($a => d { $(cref $f: B3,)+ });
+        delegate_getters!($b => d { $(cref $f: B3,)+ });
+    };
+}
+def_digests!(
+    [spec_id, contract_id, abi_id, ssa_blake3, wasm_raw_blake3, artifact_blake3, statement_blake3]
+    => ConsumerWasmT2Statement, AdmittedWasmT2Receipt
+);
 #[derive(Clone, Debug)]
 pub struct ConsumerWasmT2Spec<'a> {
-    pub spec_id: [u8; 32],
-    pub contract_id: [u8; 32],
-    pub abi_id: [u8; 32],
-    pub ssa_blake3: [u8; 32],
+    pub spec_id: B3,
+    pub contract_id: B3,
+    pub abi_id: B3,
+    pub ssa_blake3: B3,
     pub export_name: &'a str,
     pub wasm_bytes: &'a [u8],
-    pub import_policy: WasmImportAllowlistPolicy,
-    pub execution_mode: WasmT2ExecutionMode,
-    pub declared_residuals: &'a [ResidualAssumption],
+    pub import_policy: Pol,
+    pub execution_mode: Em,
+    pub declared_residuals: &'a [Ra],
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WasmT2Digests {
-    spec_id: [u8; 32],
-    contract_id: [u8; 32],
-    abi_id: [u8; 32],
-    ssa_blake3: [u8; 32],
-    wasm_raw_blake3: [u8; 32],
-    artifact_blake3: [u8; 32],
-    statement_blake3: [u8; 32],
-}
-impl WasmT2Digests {
-    fn tuple(&self) -> [&[u8; 32]; 7] {
-        [
-            &self.spec_id,
-            &self.contract_id,
-            &self.abi_id,
-            &self.ssa_blake3,
-            &self.wasm_raw_blake3,
-            &self.artifact_blake3,
-            &self.statement_blake3,
-        ]
+sealed_record! {
+    pub struct ConsumerWasmT2Statement {
+        raw d: Dig,
+        ref export_name: String => str,
+        copy import_policy: Pol,
+        copy execution_mode: Em,
+        ref residual_assumptions: Vec<Ra> => [Ra],
+        copy module_summary: WasmModuleSummary,
+        ref lean_statement_signature: String => str,
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConsumerWasmT2Statement {
-    d: WasmT2Digests,
-    export_name: String,
-    import_policy: WasmImportAllowlistPolicy,
-    execution_mode: WasmT2ExecutionMode,
-    residual_assumptions: Vec<ResidualAssumption>,
-    module_summary: WasmModuleSummary,
-    lean_statement_signature: String,
-}
-impl_getters!(ConsumerWasmT2Statement {
-    ref export_name: str,
-    copy import_policy: WasmImportAllowlistPolicy,
-    copy execution_mode: WasmT2ExecutionMode,
-    ref residual_assumptions: [ResidualAssumption],
-    copy module_summary: WasmModuleSummary,
-    ref lean_statement_signature: str,
-});
-delegate_getters!(ConsumerWasmT2Statement => d {
-    cref spec_id: [u8; 32],
-    cref contract_id: [u8; 32],
-    cref abi_id: [u8; 32],
-    cref ssa_blake3: [u8; 32],
-    cref wasm_raw_blake3: [u8; 32],
-    cref artifact_blake3: [u8; 32],
-    cref statement_blake3: [u8; 32],
-});
 #[derive(Clone, Debug)]
 pub struct UntrustedWasmT2ReceiptInput<'a> {
     pub schema: &'a str,
     pub verification_tier: &'a str,
     pub semantics_module: &'a str,
     pub soundness_theorem: &'a str,
-    pub spec_id: [u8; 32],
-    pub contract_id: [u8; 32],
-    pub abi_id: [u8; 32],
-    pub ssa_blake3: [u8; 32],
-    pub wasm_raw_blake3: [u8; 32],
-    pub artifact_blake3: [u8; 32],
-    pub statement_blake3: [u8; 32],
+    pub spec_id: B3,
+    pub contract_id: B3,
+    pub abi_id: B3,
+    pub ssa_blake3: B3,
+    pub wasm_raw_blake3: B3,
+    pub artifact_blake3: B3,
+    pub statement_blake3: B3,
     pub export_name: &'a str,
-    pub residual_assumptions: &'a [ResidualAssumption],
+    pub residual_assumptions: &'a [Ra],
     pub axioms: &'a [&'a str],
     pub nanoda_passed: bool,
     pub nanoda_stack_size_bytes: u64,
     pub con_ron_passed: bool,
     pub leanchecker_paranoid_passed: bool,
     pub live_replayed: bool,
-    pub receipt_blake3: Option<[u8; 32]>,
+    pub receipt_blake3: Option<B3>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedWasmT2LiveReplayToken {
-    statement_blake3: [u8; 32],
-    artifact_blake3: [u8; 32],
-    wasm_raw_blake3: [u8; 32],
-    lms_pubkey_blake3: String,
-    lms_signature_blake3: String,
+sealed_record! {
+    pub struct VerifiedWasmT2LiveReplayToken {
+        cref statement_blake3: B3,
+        cref artifact_blake3: B3,
+        cref wasm_raw_blake3: B3,
+        ref lms_pubkey_blake3: String => str,
+        ref lms_signature_blake3: String => str,
+    }
 }
-impl_getters!(VerifiedWasmT2LiveReplayToken {
-    cref statement_blake3: [u8; 32],
-    cref artifact_blake3: [u8; 32],
-    cref wasm_raw_blake3: [u8; 32],
-    ref lms_pubkey_blake3: str,
-    ref lms_signature_blake3: str,
-});
-impl VerifiedWasmT2LiveReplayToken {
-    pub fn verify_lms_signature(
-        stmt: &ConsumerWasmT2Statement,
-        pubkey: &LmsPublicKey,
-        sig: &LmsSignature,
-    ) -> Result<Self, WasmT2AdmissionError> {
-        let v = verify_lms_signature(pubkey, sig, &wasm_t2_lms_signing_message(stmt))
+impl Tok {
+    pub fn verify_lms_signature(s: &Stmt, pk: &LmsPublicKey, sig: &LmsSignature) -> R<Self> {
+        let v = verify_lms_signature(pk, sig, &wasm_t2_lms_signing_message(s))
             .map_err(|e| werr(E_WASM_T2_LMS_AUTH_FAILED, format!("WASM T2 LMS: {e}")))?;
-        let _custody_w = verify_wasm_t2_custody(
-            stmt.d.wasm_raw_blake3 != [0u8; 32],
-            stmt.d.spec_id != [0u8; 32],
+        let _w = verify_wasm_t2_custody(
+            nz32(&s.d.wasm_raw_blake3),
+            nz32(&s.d.spec_id),
             !v.pubkey_blake3().is_empty(),
             v.pubkey_blake3() == encode_hex(&DEV_CI_LMS_PUBKEY_BLAKE3),
             true,
         )
         .map_err(|e| werr(E_WASM_T2_LMS_AUTH_FAILED, format!("WASM T2 custody: {e:?}")))?;
         Ok(Self {
-            statement_blake3: stmt.d.statement_blake3,
-            artifact_blake3: stmt.d.artifact_blake3,
-            wasm_raw_blake3: stmt.d.wasm_raw_blake3,
+            statement_blake3: s.d.statement_blake3,
+            artifact_blake3: s.d.artifact_blake3,
+            wasm_raw_blake3: s.d.wasm_raw_blake3,
             lms_pubkey_blake3: v.pubkey_blake3().to_string(),
             lms_signature_blake3: v.signature_blake3().to_string(),
         })
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdmittedWasmT2Receipt {
-    d: WasmT2Digests,
-    receipt_blake3: [u8; 32],
-    export_name: String,
-    import_policy: WasmImportAllowlistPolicy,
-    execution_mode: WasmT2ExecutionMode,
-    residual_assumptions: Vec<ResidualAssumption>,
-    live_replayed: bool,
-    nanoda_stack_size_bytes: u64,
+sealed_record! {
+    pub struct AdmittedWasmT2Receipt {
+        raw d: Dig,
+        cref receipt_blake3: B3,
+        ref export_name: String => str,
+        copy import_policy: Pol,
+        copy execution_mode: Em,
+        ref residual_assumptions: Vec<Ra> => [Ra],
+        copy live_replayed: bool,
+        copy nanoda_stack_size_bytes: u64,
+    }
 }
-impl_getters!(AdmittedWasmT2Receipt {
-    cref receipt_blake3: [u8; 32],
-    ref export_name: str,
-    copy import_policy: WasmImportAllowlistPolicy,
-    copy execution_mode: WasmT2ExecutionMode,
-    ref residual_assumptions: [ResidualAssumption],
-    copy live_replayed: bool,
-    copy nanoda_stack_size_bytes: u64,
-});
-delegate_getters!(AdmittedWasmT2Receipt => d {
-    cref spec_id: [u8; 32],
-    cref contract_id: [u8; 32],
-    cref abi_id: [u8; 32],
-    cref ssa_blake3: [u8; 32],
-    cref wasm_raw_blake3: [u8; 32],
-    cref artifact_blake3: [u8; 32],
-    cref statement_blake3: [u8; 32],
-});
-impl AdmittedWasmT2Receipt {
+impl Rcpt {
     pub const fn schema(&self) -> &'static str {
-        WASM_T2_RECEIPT_SCHEMA
+        SCH
     }
     pub const fn verification_tier(&self) -> &'static str {
-        WASM_T2_TIER_CANONICAL
+        TIER
     }
     pub const fn semantics_module(&self) -> &'static str {
-        WASM_T2_SEMANTICS_MODULE
+        SEM
     }
     pub const fn soundness_theorem(&self) -> &'static str {
-        WASM_T2_SOUNDNESS_THEOREM
+        THM
     }
     pub const fn verification_mode(&self) -> &'static str {
         if self.live_replayed {
@@ -311,120 +274,98 @@ impl AdmittedWasmT2Receipt {
         self.live_replayed
     }
 }
-fn map_interp_err(err: WasmInterpError, ctx: &str) -> WasmT2AdmissionError {
-    werr(
-        match err {
-            WasmInterpError::UnauthorizedImport => E_WASM_T2_ROGUE_IMPORT,
-            WasmInterpError::Uleb128Overflow | WasmInterpError::Sleb128Overflow => {
-                E_WASM_T2_ULEB128_OVERFLOW
-            }
-            WasmInterpError::UnguardedI32WrapI64 => E_WASM_T2_UNGUARDED_WRAP,
-            WasmInterpError::ExportNotFound => E_WASM_T2_EXPORT_NOT_FOUND,
-            _ => E_WASM_T2_INVALID_MODULE,
-        },
-        format!("{ctx}: {err:?}"),
-    )
-}
-pub fn compute_wasm_t2_artifact_blake3(ssa_blake3: &[u8; 32], wasm_bytes: &[u8]) -> [u8; 32] {
-    let mut h = hash_domain(WASM_T2_ARTIFACT_DOMAIN);
-    hash_cstr(&mut h, WASM_T2_TIER_CANONICAL);
-    hash_cstr(&mut h, &encode_hex(ssa_blake3));
-    hash_u64(&mut h, wasm_bytes.len() as u64);
-    h.update(wasm_bytes);
-    *h.finalize().as_bytes()
-}
-const fn policy_tag(policy: WasmImportAllowlistPolicy) -> &'static str {
-    match policy {
-        WasmImportAllowlistPolicy::DenyAll => "pureNoImportPolicy",
-        WasmImportAllowlistPolicy::EnvMemoryOnly => "envMemoryOnlyPolicy",
+fn mi<T>(res: Result<T, Ie>, ctx: &str) -> R<T> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(e) => Err(werr(
+            match e {
+                Ie::UnauthorizedImport => E_WASM_T2_ROGUE_IMPORT,
+                Ie::Uleb128Overflow | Ie::Sleb128Overflow => E_WASM_T2_ULEB128_OVERFLOW,
+                Ie::UnguardedI32WrapI64 => E_WASM_T2_UNGUARDED_WRAP,
+                Ie::ExportNotFound => E_WASM_T2_EXPORT_NOT_FOUND,
+                _ => E_WASM_T2_INVALID_MODULE,
+            },
+            format!("{ctx}: {e:?}"),
+        )),
     }
 }
-fn validate_residual_set(
-    mode: WasmT2ExecutionMode,
-    declared: &[ResidualAssumption],
-) -> Result<Vec<ResidualAssumption>, WasmT2AdmissionError> {
-    let set: BTreeSet<_> = declared.iter().copied().collect();
-    for b in ResidualAssumption::BASELINE {
-        ensure!(
+pub fn compute_wasm_t2_artifact_blake3(ssa: &B3, wb: &[u8]) -> B3 {
+    H::dom(WASM_T2_ARTIFACT_DOMAIN)
+        .cs(TIER)
+        .cs(&encode_hex(ssa))
+        .u64(wb.len() as u64)
+        .u(wb)
+        .fin()
+}
+const fn pol_tag(p: Pol) -> &'static str {
+    match p {
+        Pol::DenyAll => "pureNoImportPolicy",
+        Pol::EnvMemoryOnly => "envMemoryOnlyPolicy",
+    }
+}
+fn chk_res(m: Em, dec: &[Ra]) -> R<Vec<Ra>> {
+    let set: BTreeSet<_> = dec.iter().copied().collect();
+    for b in Ra::BASELINE {
+        wreq!(
             set.contains(&b),
-            werr(
-                E_WASM_T2_MISSING_BASELINE_RESIDUAL,
-                format!("missing `{}`", b.canonical_str())
-            )
+            E_WASM_T2_MISSING_BASELINE_RESIDUAL,
+            format!("missing `{}`", b.canonical_str())
         );
     }
-    let (req, code) = match mode {
-        WasmT2ExecutionMode::HostWasmJit => (
-            ResidualAssumption::WasmHostJit,
-            E_WASM_T2_MISSING_HOST_JIT_RESIDUAL,
-        ),
-        WasmT2ExecutionMode::VerifiedWasmInterpCore => (
-            ResidualAssumption::WasmVerifiedInterpreter,
+    let (req, code) = match m {
+        Em::HostWasmJit => (Ra::WasmHostJit, E_WASM_T2_MISSING_HOST_JIT_RESIDUAL),
+        Em::VerifiedWasmInterpCore => (
+            Ra::WasmVerifiedInterpreter,
             E_WASM_T2_MISSING_VERIFIED_INTERP_RESIDUAL,
         ),
     };
-    ensure!(
+    wreq!(
         set.contains(&req),
-        werr(code, format!("mode requires `{}`", req.canonical_str()))
+        code,
+        format!("mode requires `{}`", req.canonical_str())
     );
-    let _disc_w =
-        verify_wasm_t2_disclosures(wasm_t2_verus_tier(mode), wasm_t2_disclosure_mask(declared))
-            .map_err(|e| werr(code, format!("Verus T2 disclosure gate: {e:?}")))?;
+    let _w = verify_wasm_t2_disclosures(v_tier(m), disc_mask(dec))
+        .map_err(|e| werr(code, format!("Verus T2 disclosure gate: {e:?}")))?;
     Ok(set.into_iter().collect())
 }
-pub fn compute_wasm_t2_receipt_blake3(
-    stmt: &ConsumerWasmT2Statement,
-    live_replayed: bool,
-) -> [u8; 32] {
-    let mut h = hash_domain(WASM_T2_RECEIPT_DOMAIN);
-    for s in [
-        WASM_T2_RECEIPT_SCHEMA,
-        WASM_T2_TIER_CANONICAL,
-        WASM_T2_SEMANTICS_MODULE,
-        WASM_T2_SOUNDNESS_THEOREM,
-    ] {
-        hash_cstr(&mut h, s);
+pub fn compute_wasm_t2_receipt_blake3(s: &Stmt, live: bool) -> B3 {
+    let mut h = H::dom(WASM_T2_RECEIPT_DOMAIN);
+    for x in [SCH, TIER, SEM, THM] {
+        h.cs(x);
     }
-    for d in stmt.d.tuple() {
-        h.update(d);
+    for d in s.d.tuple() {
+        h.u(d);
     }
-    hash_len_cstr(&mut h, stmt.export_name());
-    h.update(&[u8::from(live_replayed)]);
-    hash_u64(&mut h, WASM_T2_NANODA_STACK_BYTES);
-    *h.finalize().as_bytes()
+    h.ls(s.export_name())
+        .b(0)
+        .b(u8::from(live))
+        .u64(N_STK)
+        .fin()
 }
-pub fn wasm_t2_lms_signing_message(stmt: &ConsumerWasmT2Statement) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(280);
-    msg.extend_from_slice(WASM_T2_LMS_SIGN_DOMAIN);
-    for s in [WASM_T2_TIER_CANONICAL, WASM_T2_SEMANTICS_MODULE] {
-        msg.extend_from_slice(s.as_bytes());
-        msg.push(0);
+pub fn wasm_t2_lms_signing_message(s: &Stmt) -> Vec<u8> {
+    let mut m = Vec::with_capacity(280);
+    m.extend_from_slice(WASM_T2_LMS_SIGN_DOMAIN);
+    for x in [TIER, SEM] {
+        m.extend_from_slice(x.as_bytes());
+        m.push(0);
     }
-    for d in stmt.d.tuple() {
-        msg.extend_from_slice(d);
+    for d in s.d.tuple() {
+        m.extend_from_slice(d);
     }
-    msg
+    m
 }
-pub fn validate_wasm_export_name_ident(export_name: &str) -> Result<(), WasmT2AdmissionError> {
-    ensure!(
-        !export_name.is_empty(),
-        werr(E_WASM_T2_EXPORT_NOT_FOUND, "empty export")
-    );
-    ensure!(
-        export_name.len() <= 128 && is_ascii_alnum_us(export_name),
-        werr(
-            E_WASM_T2_INVALID_EXPORT_NAME,
-            format!("invalid `{export_name}`")
-        )
+pub fn validate_wasm_export_name_ident(en: &str) -> R<()> {
+    wreq!(!en.is_empty(), E_WASM_T2_EXPORT_NOT_FOUND, "empty export");
+    wreq!(
+        en.len() <= 128 && is_ascii_alnum_us(en),
+        E_WASM_T2_INVALID_EXPORT_NAME,
+        format!("invalid `{en}`")
     );
     Ok(())
 }
-fn decode_and_guard_ops(
-    expr: &[u8],
-    ctx: &str,
-) -> Result<(Vec<WasmCoreOp>, Vec<WasmCtrlTarget>, usize), WasmT2AdmissionError> {
+fn dec_guard(expr: &[u8], ctx: &str) -> R<(Vec<WasmCoreOp>, Vec<WasmCtrlTarget>, usize)> {
     let cap = expr.len().saturating_add(16);
-    let (mut ops, mut targets) = (
+    let (mut ops, mut ts) = (
         vec![WasmCoreOp::Nop; cap],
         vec![
             WasmCtrlTarget {
@@ -435,147 +376,108 @@ fn decode_and_guard_ops(
             cap
         ],
     );
-    let n =
-        decode_wasm_body_ops(expr, &mut ops, &mut targets).map_err(|e| map_interp_err(e, ctx))?;
-    check_guarded_i32_wrap_i64_ops(&ops, n).map_err(|e| map_interp_err(e, ctx))?;
-    Ok((ops, targets, n))
+    let n = mi(decode_wasm_body_ops(expr, &mut ops, &mut ts), ctx)?;
+    mi(check_guarded_i32_wrap_i64_ops(&ops, n), ctx)?;
+    Ok((ops, ts, n))
 }
-pub fn validate_wasm_binary_for_t2(
-    wasm_bytes: &[u8],
-    import_policy: WasmImportAllowlistPolicy,
-    export_name: &str,
-) -> Result<WasmModuleSummary, WasmT2AdmissionError> {
-    validate_wasm_export_name_ident(export_name)?;
-    let _hdr_w = verify_wasm_t2_header(wasm_bytes)
+pub fn validate_wasm_binary_for_t2(wb: &[u8], pol: Pol, en: &str) -> R<WasmModuleSummary> {
+    validate_wasm_export_name_ident(en)?;
+    let _w = verify_wasm_t2_header(wb)
         .map_err(|e| werr(E_WASM_T2_INVALID_MODULE, format!("WASM T2 header: {e:?}")))?;
-    let summary = validate_wasm_module_core(wasm_bytes, import_policy)
-        .map_err(|e| map_interp_err(e, "module"))?;
-    for cidx in 0..summary.code_count as usize {
-        let (cs, ce) = lookup_code_body_span_core(wasm_bytes, import_policy, cidx)
-            .map_err(|e| map_interp_err(e, "code span"))?;
-        let body = &wasm_bytes[cs..ce];
-        let _ = decode_and_guard_ops(
-            &body[skip_code_body_locals_prefix(body).map_err(|e| map_interp_err(e, "locals"))?..],
+    let sum = mi(validate_wasm_module_core(wb, pol), "module")?;
+    for i in 0..sum.code_count as usize {
+        let (cs, ce) = mi(lookup_code_body_span_core(wb, pol, i), "code span")?;
+        let body = &wb[cs..ce];
+        let _ = dec_guard(
+            &body[mi(skip_code_body_locals_prefix(body), "locals")?..],
             "body",
         )?;
     }
-    find_exported_func_core(wasm_bytes, import_policy, export_name.as_bytes())
-        .map_err(|e| map_interp_err(e, "export"))?;
-    Ok(summary)
+    mi(find_exported_func_core(wb, pol, en.as_bytes()), "export")?;
+    Ok(sum)
 }
-pub fn build_consumer_wasm_t2_statement(
-    spec: &ConsumerWasmT2Spec<'_>,
-) -> Result<ConsumerWasmT2Statement, WasmT2AdmissionError> {
-    let ConsumerWasmT2Spec {
+pub fn build_consumer_wasm_t2_statement(spec: &Spec<'_>) -> R<Stmt> {
+    let Spec {
         spec_id,
         contract_id,
         abi_id,
         ssa_blake3,
-        export_name,
-        wasm_bytes,
-        import_policy,
-        execution_mode,
-        declared_residuals,
+        export_name: en,
+        wasm_bytes: wb,
+        import_policy: pol,
+        execution_mode: mode,
+        declared_residuals: dr,
     } = *spec;
-    let ((residuals, module_summary), (wasm_raw_blake3, artifact_blake3)) = (
-        (
-            validate_residual_set(execution_mode, declared_residuals)?,
-            validate_wasm_binary_for_t2(wasm_bytes, import_policy, export_name)?,
-        ),
-        (
-            blake3_bytes(wasm_bytes),
-            compute_wasm_t2_artifact_blake3(&ssa_blake3, wasm_bytes),
-        ),
+    let (ras, sum) = (
+        chk_res(mode, dr)?,
+        validate_wasm_binary_for_t2(wb, pol, en)?,
     );
-    let mut h = hash_domain(WASM_T2_STATEMENT_DOMAIN);
-    for s in [
-        WASM_T2_TIER_CANONICAL,
-        WASM_T2_SEMANTICS_MODULE,
-        WASM_T2_SOUNDNESS_THEOREM,
-        WASM_T2_BOUNDARY_CONST,
-    ] {
-        hash_cstr(&mut h, s);
+    let (raw, art) = (
+        blake3_bytes(wb),
+        compute_wasm_t2_artifact_blake3(&ssa_blake3, wb),
+    );
+    let mut h = H::dom(WASM_T2_STATEMENT_DOMAIN);
+    for x in [TIER, SEM, THM, BND] {
+        h.cs(x);
     }
-    hash_slices(
-        &mut h,
-        &[
-            &spec_id,
-            &contract_id,
-            &abi_id,
-            &ssa_blake3,
-            &wasm_raw_blake3,
-            &artifact_blake3,
-        ],
+    h.bs(&[&spec_id, &contract_id, &abi_id, &ssa_blake3, &raw, &art])
+        .ls(en)
+        .b(0)
+        .cs(pol_tag(pol))
+        .cs(mode.as_str())
+        .list(&ras, |h, r| {
+            h.ls(r.canonical_str()).b(0);
+        });
+    let sig = format!(
+        "theorem wasm_t2_{en}_certified : {BND}.tier = .T2_WASM_BYTECODE \
+         /\\ {BND}.hostWasmJitOutsideLeanTcb = {} \
+         /\\ {WASM_T2_VALIDATOR_FN} {SEM}.{} artifactBytes \"{en}\" coreExpr = true",
+        mode.host_wasm_jit_outside_lean_tcb(),
+        pol_tag(pol)
     );
-    hash_len_cstr(&mut h, export_name);
-    hash_cstr(&mut h, policy_tag(import_policy));
-    hash_cstr(&mut h, execution_mode.as_str());
-    hash_u64(&mut h, residuals.len() as u64);
-    for &r in &residuals {
-        hash_len_cstr(&mut h, r.canonical_str());
-    }
-    let lean_statement_signature = format!(
-        "theorem wasm_t2_{export_name}_certified : {WASM_T2_BOUNDARY_CONST}.tier = .T2_WASM_BYTECODE \
-         /\\ {WASM_T2_BOUNDARY_CONST}.hostWasmJitOutsideLeanTcb = {} \
-         /\\ {WASM_T2_VALIDATOR_FN} {WASM_T2_SEMANTICS_MODULE}.{} artifactBytes \"{export_name}\" coreExpr = true",
-        execution_mode.host_wasm_jit_outside_lean_tcb(),
-        policy_tag(import_policy)
-    );
-    Ok(ConsumerWasmT2Statement {
-        d: WasmT2Digests {
+    Ok(Stmt {
+        d: Dig {
             spec_id,
             contract_id,
             abi_id,
             ssa_blake3,
-            wasm_raw_blake3,
-            artifact_blake3,
-            statement_blake3: *h.finalize().as_bytes(),
+            wasm_raw_blake3: raw,
+            artifact_blake3: art,
+            statement_blake3: h.fin(),
         },
-        export_name: export_name.to_string(),
-        import_policy,
-        execution_mode,
-        residual_assumptions: residuals,
-        module_summary,
-        lean_statement_signature,
+        export_name: en.to_string(),
+        import_policy: pol,
+        execution_mode: mode,
+        residual_assumptions: ras,
+        module_summary: sum,
+        lean_statement_signature: sig,
     })
 }
-fn recheck_wasm_bytes(
-    stmt: &ConsumerWasmT2Statement,
-    wasm_bytes: &[u8],
-) -> Result<([u8; 32], [u8; 32]), WasmT2AdmissionError> {
-    let _ = validate_wasm_binary_for_t2(wasm_bytes, stmt.import_policy(), stmt.export_name())?;
+fn recheck(s: &Stmt, wb: &[u8]) -> R<(B3, B3)> {
+    let _ = validate_wasm_binary_for_t2(wb, s.import_policy(), s.export_name())?;
     Ok((
-        blake3_bytes(wasm_bytes),
-        compute_wasm_t2_artifact_blake3(stmt.ssa_blake3(), wasm_bytes),
+        blake3_bytes(wb),
+        compute_wasm_t2_artifact_blake3(s.ssa_blake3(), wb),
     ))
 }
-fn build_receipt(
-    stmt: &ConsumerWasmT2Statement,
-    live_replayed: bool,
-    residual_assumptions: Vec<ResidualAssumption>,
-    nanoda_stack_size_bytes: u64,
-) -> AdmittedWasmT2Receipt {
-    AdmittedWasmT2Receipt {
-        d: stmt.d,
-        receipt_blake3: compute_wasm_t2_receipt_blake3(stmt, live_replayed),
-        export_name: stmt.export_name.clone(),
-        import_policy: stmt.import_policy,
-        execution_mode: stmt.execution_mode,
-        residual_assumptions,
-        live_replayed,
-        nanoda_stack_size_bytes,
+fn mk_rcpt(s: &Stmt, live: bool, ras: Vec<Ra>, nstk: u64) -> Rcpt {
+    Rcpt {
+        d: s.d,
+        receipt_blake3: compute_wasm_t2_receipt_blake3(s, live),
+        export_name: s.export_name.clone(),
+        import_policy: s.import_policy,
+        execution_mode: s.execution_mode,
+        residual_assumptions: ras,
+        live_replayed: live,
+        nanoda_stack_size_bytes: nstk,
     }
 }
-pub fn admit_wasm_t2_receipt(
-    stmt: &ConsumerWasmT2Statement,
-    wasm_bytes: &[u8],
-    untrusted: &UntrustedWasmT2ReceiptInput<'_>,
-) -> Result<AdmittedWasmT2Receipt, WasmT2AdmissionError> {
-    let UntrustedWasmT2ReceiptInput {
+pub fn admit_wasm_t2_receipt(s: &Stmt, wb: &[u8], u: &Untr<'_>) -> R<Rcpt> {
+    let Untr {
         schema,
-        verification_tier,
-        semantics_module,
-        soundness_theorem,
+        verification_tier: vt,
+        semantics_module: sm,
+        soundness_theorem: st,
         spec_id,
         contract_id,
         abi_id,
@@ -583,34 +485,29 @@ pub fn admit_wasm_t2_receipt(
         wasm_raw_blake3,
         artifact_blake3,
         statement_blake3,
-        export_name,
-        residual_assumptions,
+        export_name: en,
+        residual_assumptions: ra,
         axioms,
-        nanoda_passed,
-        nanoda_stack_size_bytes,
-        con_ron_passed,
-        leanchecker_paranoid_passed,
-        live_replayed,
-        receipt_blake3,
-    } = *untrusted;
-    ensure!(
-        schema == WASM_T2_RECEIPT_SCHEMA,
-        werr(E_WASM_T2_BINDING_MISMATCH, format!("bad schema `{schema}`"))
+        nanoda_passed: np,
+        nanoda_stack_size_bytes: nstk,
+        con_ron_passed: cp,
+        leanchecker_paranoid_passed: lp,
+        live_replayed: lr,
+        receipt_blake3: rb,
+    } = *u;
+    wreq!(schema == SCH, E_BIND, format!("bad schema `{schema}`"));
+    wreq!(
+        vt == TIER,
+        E_WASM_T2_TIER_FORBIDDEN,
+        format!("bad tier `{vt}`")
     );
-    ensure!(
-        verification_tier == WASM_T2_TIER_CANONICAL,
-        werr(
-            E_WASM_T2_TIER_FORBIDDEN,
-            format!("bad tier `{verification_tier}`")
-        )
+    wreq!(
+        sm == SEM && st == THM,
+        E_WASM_T2_SEMANTICS_MISMATCH,
+        "semantics mismatch"
     );
-    ensure!(
-        semantics_module == WASM_T2_SEMANTICS_MODULE
-            && soundness_theorem == WASM_T2_SOUNDNESS_THEOREM,
-        werr(E_WASM_T2_SEMANTICS_MISMATCH, "semantics mismatch")
-    );
-    let (re_raw, re_art) = recheck_wasm_bytes(stmt, wasm_bytes)?;
-    ensure!(
+    let (rr, ra3) = recheck(s, wb)?;
+    wreq!(
         [
             &spec_id,
             &contract_id,
@@ -619,117 +516,102 @@ pub fn admit_wasm_t2_receipt(
             &wasm_raw_blake3,
             &artifact_blake3,
             &statement_blake3
-        ] == stmt.d.tuple()
-            && wasm_raw_blake3 == re_raw
-            && artifact_blake3 == re_art
-            && export_name == stmt.export_name(),
-        werr(E_WASM_T2_BINDING_MISMATCH, "receipt digest mismatch")
+        ] == s.d.tuple()
+            && wasm_raw_blake3 == rr
+            && artifact_blake3 == ra3
+            && en == s.export_name(),
+        E_BIND,
+        "receipt digest mismatch"
     );
-    let residuals = validate_residual_set(stmt.execution_mode(), residual_assumptions)?;
-    ensure!(
-        residuals.as_slice() == stmt.residual_assumptions(),
-        werr(E_WASM_T2_RESIDUAL_MISMATCH, "residual mismatch")
+    let ras = chk_res(s.execution_mode(), ra)?;
+    wreq!(
+        ras.as_slice() == s.residual_assumptions(),
+        E_WASM_T2_RESIDUAL_MISMATCH,
+        "residual mismatch"
     );
     for &ax in axioms {
-        ensure!(
+        wreq!(
             ax != "sorryAx" && WASM_T2_PERMITTED_AXIOMS.contains(&ax),
-            werr(E_WASM_T2_FORBIDDEN_AXIOM, format!("bad axiom `{ax}`"))
+            E_WASM_T2_FORBIDDEN_AXIOM,
+            format!("bad axiom `{ax}`")
         );
     }
-    ensure!(
-        nanoda_stack_size_bytes == WASM_T2_NANODA_STACK_BYTES
-            && nanoda_passed
-            && con_ron_passed
-            && leanchecker_paranoid_passed,
-        werr(E_WASM_T2_KERNEL_GATE_FAILED, "triple-kernel gate failed")
+    wreq!(
+        nstk == N_STK && np && cp && lp,
+        E_WASM_T2_KERNEL_GATE_FAILED,
+        "triple-kernel gate failed"
     );
-    ensure!(
-        receipt_blake3.is_none_or(|c| c == compute_wasm_t2_receipt_blake3(stmt, live_replayed)),
-        werr(E_WASM_T2_RECEIPT_DIGEST_MISMATCH, "receipt_blake3 mismatch")
+    wreq!(
+        rb.is_none_or(|c| c == compute_wasm_t2_receipt_blake3(s, lr)),
+        E_WASM_T2_RECEIPT_DIGEST_MISMATCH,
+        "receipt_blake3 mismatch"
     );
-    Ok(build_receipt(
-        stmt,
-        false,
-        residuals,
-        nanoda_stack_size_bytes,
-    ))
+    Ok(mk_rcpt(s, false, ras, nstk))
 }
-pub fn admit_wasm_t2_with_token(
-    stmt: &ConsumerWasmT2Statement,
-    wasm_bytes: &[u8],
-    token: &VerifiedWasmT2LiveReplayToken,
-) -> Result<AdmittedWasmT2Receipt, WasmT2AdmissionError> {
-    let (re_raw, re_art) = recheck_wasm_bytes(stmt, wasm_bytes)?;
-    ensure!(
-        ct_root_eq(&re_raw, stmt.wasm_raw_blake3())
-            && ct_root_eq(&re_art, stmt.artifact_blake3())
-            && ct_root_eq(token.statement_blake3(), stmt.statement_blake3())
-            && ct_root_eq(token.artifact_blake3(), stmt.artifact_blake3())
-            && ct_root_eq(token.wasm_raw_blake3(), stmt.wasm_raw_blake3()),
-        werr(E_WASM_T2_BINDING_MISMATCH, "token mismatch")
+pub fn admit_wasm_t2_with_token(s: &Stmt, wb: &[u8], tok: &Tok) -> R<Rcpt> {
+    let (rr, ra) = recheck(s, wb)?;
+    wreq!(
+        ct_root_eq(&rr, s.wasm_raw_blake3())
+            && ct_root_eq(&ra, s.artifact_blake3())
+            && ct_root_eq(tok.statement_blake3(), s.statement_blake3())
+            && ct_root_eq(tok.artifact_blake3(), s.artifact_blake3())
+            && ct_root_eq(tok.wasm_raw_blake3(), s.wasm_raw_blake3()),
+        E_BIND,
+        "token mismatch"
     );
-    let _admit_w = verify_wasm_t2_admission(
-        wasm_bytes,
-        wasm_t2_verus_tier(stmt.execution_mode()),
-        wasm_t2_disclosure_mask(stmt.residual_assumptions()),
-        re_raw != [0u8; 32],
-        *stmt.spec_id() != [0u8; 32],
-        !token.lms_pubkey_blake3().is_empty(),
-        token.lms_pubkey_blake3() == encode_hex(&DEV_CI_LMS_PUBKEY_BLAKE3),
+    let _w = verify_wasm_t2_admission(
+        wb,
+        v_tier(s.execution_mode()),
+        disc_mask(s.residual_assumptions()),
+        nz32(&rr),
+        nz32(s.spec_id()),
+        !tok.lms_pubkey_blake3().is_empty(),
+        tok.lms_pubkey_blake3() == encode_hex(&DEV_CI_LMS_PUBKEY_BLAKE3),
         true,
     )
-    .map_err(|e| werr(E_WASM_T2_BINDING_MISMATCH, format!("WASM T2 admit: {e:?}")))?;
-    Ok(build_receipt(
-        stmt,
-        true,
-        stmt.residual_assumptions().to_vec(),
-        WASM_T2_NANODA_STACK_BYTES,
-    ))
+    .map_err(|e| werr(E_BIND, format!("WASM T2 admit: {e:?}")))?;
+    Ok(mk_rcpt(s, true, s.residual_assumptions().to_vec(), N_STK))
 }
 pub fn execute_admitted_wasm_t2_verified(
-    admitted: &AdmittedWasmT2Receipt,
-    wasm_bytes: &[u8],
+    adm: &Rcpt,
+    wb: &[u8],
     args: &[WasmCoreVal],
     mem: &mut [u8],
-    mem_pages: u32,
+    pages: u32,
     fuel: u64,
-) -> Result<WasmExecOutcome, WasmT2AdmissionError> {
-    ensure!(
-        admitted.admitted() && admitted.independent_kernel_verified(),
-        werr(
-            E_WASM_T2_UNVERIFIED_EXEC_FORBIDDEN,
-            "unverified exec forbidden"
-        )
+) -> R<WasmExecOutcome> {
+    wreq!(
+        adm.admitted() && adm.independent_kernel_verified(),
+        E_WASM_T2_UNVERIFIED_EXEC_FORBIDDEN,
+        "unverified exec forbidden"
     );
-    ensure!(
-        admitted.execution_mode() == WasmT2ExecutionMode::VerifiedWasmInterpCore,
-        werr(
-            E_WASM_T2_UNSUPPORTED_EXEC_MODE,
-            "requires VerifiedWasmInterpCore"
-        )
+    wreq!(
+        adm.execution_mode() == Em::VerifiedWasmInterpCore,
+        E_WASM_T2_UNSUPPORTED_EXEC_MODE,
+        "requires VerifiedWasmInterpCore"
     );
-    ensure!(
-        blake3_bytes(wasm_bytes) == *admitted.wasm_raw_blake3(),
-        werr(E_WASM_T2_BINDING_MISMATCH, "wasm_bytes mismatch")
+    wreq!(
+        blake3_bytes(wb) == *adm.wasm_raw_blake3(),
+        E_BIND,
+        "wasm_bytes mismatch"
     );
-    ensure!(
-        (mem_pages as u64).checked_mul(WASM_CORE_PAGE_SIZE) == Some(mem.len() as u64),
-        werr(E_WASM_T2_EXECUTION_FAILED, "mem len mismatch")
+    wreq!(
+        (pages as u64).checked_mul(WASM_CORE_PAGE_SIZE) == Some(mem.len() as u64),
+        E_EXEC,
+        "mem len mismatch"
     );
-    let meta = find_exported_func_core(
-        wasm_bytes,
-        admitted.import_policy(),
-        admitted.export_name().as_bytes(),
-    )
-    .map_err(|e| map_interp_err(e, "exec export"))?;
-    let (body, mut locals) = (
-        &wasm_bytes[meta.code_body_start..meta.code_body_end],
+    let meta = mi(
+        find_exported_func_core(wb, adm.import_policy(), adm.export_name().as_bytes()),
+        "exec export",
+    )?;
+    let (body, mut locs) = (
+        &wb[meta.code_body_start..meta.code_body_end],
         vec![WasmCoreVal::I64(0); 2048],
     );
-    let (num_locals, expr_off) = init_func_locals_from_body(&meta, body, args, &mut locals)
-        .map_err(|e| werr(E_WASM_T2_EXECUTION_FAILED, format!("{e:?}")))?;
-    let ((ops, targets, ops_len), mut val_stack, mut ctrl_stack) = (
-        decode_and_guard_ops(&body[expr_off..], "exec")?,
+    let (nloc, off) = init_func_locals_from_body(&meta, body, args, &mut locs)
+        .map_err(|e| werr(E_EXEC, format!("{e:?}")))?;
+    let ((ops, ts, n), mut vs, mut cs) = (
+        dec_guard(&body[off..], "exec")?,
         vec![WasmCoreVal::I64(0); 256],
         vec![
             WasmCtrlFrame {
@@ -738,23 +620,23 @@ pub fn execute_admitted_wasm_t2_verified(
                 end_pc: 0,
                 stack_height: 0,
                 has_result: false,
-                result_is_i64: false
+                result_is_i64: false,
             };
             128
         ],
     );
     exec_wasm_ops_bounded(
         &ops,
-        &targets,
-        ops_len,
-        &mut locals,
-        num_locals,
-        &mut val_stack,
-        &mut ctrl_stack,
+        &ts,
+        n,
+        &mut locs,
+        nloc,
+        &mut vs,
+        &mut cs,
         mem,
-        mem_pages,
+        pages,
         fuel,
         matches!(meta.result_type, WasmCoreValType::I64),
     )
-    .map_err(|e| werr(E_WASM_T2_EXECUTION_FAILED, format!("{e:?}")))
+    .map_err(|e| werr(E_EXEC, format!("{e:?}")))
 }

@@ -5,37 +5,52 @@ use noble_pcc_elf_core::{
     elf64_loader::*, nld1_nfat_core::*, npkg_header_core::*,
     npkg_v3_seal_core::verify_npkg_v3_symbol_in_exec_bounds,
 };
-pub const NPKG_MAGIC: [u8; 8] = *b"NPKG\x01\x00\x00\x00";
-pub const NPKG_MAGIC_V2: [u8; 8] = *b"NPKG\x02\x00\x00\x00";
-pub const NPKG_VERSION: u32 = 1;
-pub const NPKG_VERSION_V2: u32 = 2;
-pub const NPKG_HEADER_SIZE: usize = 512;
-pub const NPKG_HEADER_HASH_COVERED: usize = 480;
-pub const NPKG_PAGE_SIZE: u64 = 4096;
-pub const NPKG_SYMTAB_ENTRY_SIZE: usize = 128;
-pub const NPKG_SYM_NAME_MAX: usize = 64;
-pub const NPKG_SYM_ISA_MAX: usize = 48;
-pub const NPKG_MAX_SYMBOLS: u32 = 4096;
-pub const NPKG_MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
-pub const NPKG_MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
-pub const NPKG_MAX_ISA_SLICES: usize = 16;
-pub const NPKG_FLAG_HAS_EXEC_TEXT: u32 = 1 << 0;
-pub const NPKG_FLAG_HAS_WITNESS: u32 = 1 << 1;
-pub const NPKG_FLAG_HAS_APPROVAL: u32 = 1 << 2;
-pub const NPKG_FLAG_ELF_EXEC: u32 = 1 << 3;
-pub const NPKG_FLAG_ELF_DYN: u32 = 1 << 4;
-pub const NPKG_FLAG_FAT_MULTI_ISA: u32 = 1 << 5;
-pub const NPKG_KNOWN_FLAGS_MASK: u32 = NPKG_FLAG_HAS_EXEC_TEXT
-    | NPKG_FLAG_HAS_WITNESS
-    | NPKG_FLAG_HAS_APPROVAL
-    | NPKG_FLAG_ELF_EXEC
-    | NPKG_FLAG_ELF_DYN
-    | NPKG_FLAG_FAT_MULTI_ISA;
-pub const NFAT_PAYLOAD_MAGIC: [u8; 8] = *b"NFAT\x01\x00\x00\x00";
-pub const NFAT_PAYLOAD_HEADER_SIZE: usize = 16;
-pub const NFAT_SLICE_RECORD_SIZE: usize = 64;
-pub const NPKG_LMS_SIGNING_DOMAIN: &str = "noble-lms-npkg/v1";
-pub const NPKG_LMS_SIGNING_DOMAIN_V2: &str = "noble-lms-npkg/v2";
+macro_rules! pub_consts {
+    ($t:ty: $($n:ident = $v:expr),* $(,)?) => {
+        $(pub const $n: $t = $v;)*
+    };
+}
+pub_consts!([u8; 8]:
+    NPKG_MAGIC = *b"NPKG\x01\x00\x00\x00",
+    NPKG_MAGIC_V2 = *b"NPKG\x02\x00\x00\x00",
+    NFAT_PAYLOAD_MAGIC = *b"NFAT\x01\x00\x00\x00",
+);
+pub_consts!(u32:
+    NPKG_VERSION = 1,
+    NPKG_VERSION_V2 = 2,
+    NPKG_MAX_SYMBOLS = 4096,
+    NPKG_FLAG_HAS_EXEC_TEXT = 1 << 0,
+    NPKG_FLAG_HAS_WITNESS = 1 << 1,
+    NPKG_FLAG_HAS_APPROVAL = 1 << 2,
+    NPKG_FLAG_ELF_EXEC = 1 << 3,
+    NPKG_FLAG_ELF_DYN = 1 << 4,
+    NPKG_FLAG_FAT_MULTI_ISA = 1 << 5,
+    NPKG_KNOWN_FLAGS_MASK = NPKG_FLAG_HAS_EXEC_TEXT
+        | NPKG_FLAG_HAS_WITNESS
+        | NPKG_FLAG_HAS_APPROVAL
+        | NPKG_FLAG_ELF_EXEC
+        | NPKG_FLAG_ELF_DYN
+        | NPKG_FLAG_FAT_MULTI_ISA,
+);
+pub_consts!(usize:
+    NPKG_HEADER_SIZE = 512,
+    NPKG_HEADER_HASH_COVERED = 480,
+    NPKG_SYMTAB_ENTRY_SIZE = 128,
+    NPKG_SYM_NAME_MAX = 64,
+    NPKG_SYM_ISA_MAX = 48,
+    NPKG_MAX_ISA_SLICES = 16,
+    NFAT_PAYLOAD_HEADER_SIZE = 16,
+    NFAT_SLICE_RECORD_SIZE = 64,
+);
+pub_consts!(u64:
+    NPKG_PAGE_SIZE = 4096,
+    NPKG_MAX_METADATA_BYTES = 16 * 1024 * 1024,
+    NPKG_MAX_FILE_BYTES = 256 * 1024 * 1024,
+);
+pub_strs!(
+    NPKG_LMS_SIGNING_DOMAIN = "noble-lms-npkg/v1",
+    NPKG_LMS_SIGNING_DOMAIN_V2 = "noble-lms-npkg/v2",
+);
 const _: () = assert!(
     NFAT_PAYLOAD_HEADER_SIZE == NFAT_HEADER_BYTES
         && NFAT_SLICE_RECORD_SIZE == NFAT_RECORD_BYTES
@@ -43,46 +58,61 @@ const _: () = assert!(
         && NFAT_PAYLOAD_MAGIC[0] == NFAT_MAGIC[0]
         && NFAT_PAYLOAD_MAGIC[7] == NFAT_MAGIC[7]
 );
-define_kind_enum!(NpkgCoreErrorKind {
-    TooShort => "E_NPKG_CORE_TOO_SHORT",
-    TooLarge => "E_NPKG_CORE_TOO_LARGE",
-    BadMagic => "E_NPKG_CORE_BAD_MAGIC",
-    BadVersion => "E_NPKG_CORE_BAD_VERSION",
-    UnknownFlags => "E_NPKG_CORE_UNKNOWN_FLAGS",
-    NonZeroReserved => "E_NPKG_CORE_NONZERO_RESERVED",
-    FlagMismatch => "E_NPKG_CORE_FLAG_MISMATCH",
-    LengthMismatch => "E_NPKG_CORE_LENGTH_MISMATCH",
-    HeaderHashMismatch => "E_NPKG_CORE_HEADER_HASH_MISMATCH",
-    BadSymtab => "E_NPKG_CORE_BAD_SYMTAB",
-    SectionOob => "E_NPKG_CORE_SECTION_OOB",
-    Unaligned => "E_NPKG_CORE_UNALIGNED",
-    Overlap => "E_NPKG_CORE_OVERLAP",
-    PaddingTamper => "E_NPKG_CORE_PADDING_TAMPER",
-    SectionHashMismatch => "E_NPKG_CORE_SECTION_HASH_MISMATCH",
-    ArtifactHashMismatch => "E_NPKG_CORE_ARTIFACT_HASH_MISMATCH",
-    BadSymbol => "E_NPKG_CORE_BAD_SYMBOL",
-    SymbolForged => "E_NPKG_CORE_SYMBOL_FORGED",
-    DuplicateSymbol => "E_NPKG_CORE_DUPLICATE_SYMBOL",
-    UnknownIsa => "E_NPKG_CORE_UNKNOWN_ISA",
-    InvalidFat => "E_NPKG_CORE_INVALID_FAT",
-    DuplicateIsaProfile => "E_NPKG_CORE_DUPLICATE_ISA_PROFILE",
-    SliceHashMismatch => "E_NPKG_CORE_SLICE_HASH_MISMATCH",
-    SpecIdMismatch => "E_NPKG_CORE_SPEC_ID_MISMATCH",
-    ExecTextHashMismatch => "E_NPKG_CORE_EXEC_TEXT_HASH_MISMATCH",
-    LmsSignatureInvalid => "E_NPKG_CORE_LMS_SIGNATURE_INVALID",
-});
+macro_rules! core_errs {
+    ($($v:ident => $c:ident),* $(,)?) => {
+        define_kind_enum!(NpkgCoreErrorKind {
+            $($v => concat!("E_NPKG_CORE_", stringify!($c))),*
+        });
+    };
+}
+core_errs!(
+    TooShort => TOO_SHORT,
+    TooLarge => TOO_LARGE,
+    BadMagic => BAD_MAGIC,
+    BadVersion => BAD_VERSION,
+    UnknownFlags => UNKNOWN_FLAGS,
+    NonZeroReserved => NONZERO_RESERVED,
+    FlagMismatch => FLAG_MISMATCH,
+    LengthMismatch => LENGTH_MISMATCH,
+    HeaderHashMismatch => HEADER_HASH_MISMATCH,
+    BadSymtab => BAD_SYMTAB,
+    SectionOob => SECTION_OOB,
+    Unaligned => UNALIGNED,
+    Overlap => OVERLAP,
+    PaddingTamper => PADDING_TAMPER,
+    SectionHashMismatch => SECTION_HASH_MISMATCH,
+    ArtifactHashMismatch => ARTIFACT_HASH_MISMATCH,
+    BadSymbol => BAD_SYMBOL,
+    SymbolForged => SYMBOL_FORGED,
+    DuplicateSymbol => DUPLICATE_SYMBOL,
+    UnknownIsa => UNKNOWN_ISA,
+    InvalidFat => INVALID_FAT,
+    DuplicateIsaProfile => DUPLICATE_ISA_PROFILE,
+    SliceHashMismatch => SLICE_HASH_MISMATCH,
+    SpecIdMismatch => SPEC_ID_MISMATCH,
+    ExecTextHashMismatch => EXEC_TEXT_HASH_MISMATCH,
+    LmsSignatureInvalid => LMS_SIGNATURE_INVALID,
+);
 define_kind_error!(NpkgCoreError, NpkgCoreErrorKind);
 type CoreRes<T> = Result<T, NpkgCoreError>;
+type B3 = [u8; 32];
+type Fmt = NpkgContainerFormat;
+type Ek = NpkgElfKind;
+type Verd = NpkgAuthVerdict;
+type Sym = NpkgFlatSymbolEntry;
+type Fat<'a> = NpkgFatSliceRecord<'a>;
+type Hdr = RawNpkgBaseHeader;
 use NpkgCoreErrorKind as K;
 use NpkgCoreIsaProfile as Isa;
 use NpkgFatLayoutMode as Lay;
-#[inline]
-fn cerr(k: K, m: impl Into<String>) -> NpkgCoreError {
-    NpkgCoreError::new(k, m)
+macro_rules! cerr {
+    ($k:expr, $m:expr) => {
+        NpkgCoreError::new($k, $m)
+    };
 }
 macro_rules! req_c {
     ($c:expr, $k:expr, $m:expr) => {
-        ensure!($c, cerr($k, $m))
+        ensure!($c, cerr!($k, $m))
     };
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,44 +121,42 @@ pub enum NpkgContainerFormat {
     FatMultiIsaV1,
     FatMultiIsaV2,
 }
-impl NpkgContainerFormat {
-    pub const fn layout_mode(self) -> NpkgFatLayoutMode {
+impl Fmt {
+    pub const fn layout_mode(self) -> Lay {
         match self {
-            Self::SingleIsaV1 => NpkgFatLayoutMode::SingleIsa,
-            Self::FatMultiIsaV1 | Self::FatMultiIsaV2 => NpkgFatLayoutMode::FatMultiIsa,
+            Self::SingleIsaV1 => Lay::SingleIsa,
+            Self::FatMultiIsaV1 | Self::FatMultiIsaV2 => Lay::FatMultiIsa,
         }
     }
     pub const fn is_fat_multi_isa(self) -> bool {
         !matches!(self, Self::SingleIsaV1)
     }
 }
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NpkgFatLayoutMode {
-    SingleIsa = 0,
-    FatMultiIsa = 1,
+macro_rules! u8_wire_enum {
+    ($(pub enum $ty:ident { $($v:ident = $n:literal),+ $(,)? })+) => {
+        $(
+            #[repr(u8)]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum $ty { $($v = $n),+ }
+            impl $ty {
+                pub const fn wire_byte(self) -> u8 {
+                    self as u8
+                }
+            }
+        )+
+    };
 }
-impl NpkgFatLayoutMode {
-    pub const fn wire_byte(self) -> u8 {
-        self as u8
-    }
-    pub const fn from_is_fat_flag(flag_bits: u32) -> Self {
-        if (flag_bits & NPKG_FLAG_FAT_MULTI_ISA) != 0 {
+u8_wire_enum! {
+    pub enum NpkgFatLayoutMode { SingleIsa = 0, FatMultiIsa = 1 }
+    pub enum NpkgElfKind { Exec = 0, Dyn = 1 }
+}
+impl Lay {
+    pub const fn from_is_fat_flag(f: u32) -> Self {
+        if (f & NPKG_FLAG_FAT_MULTI_ISA) != 0 {
             Self::FatMultiIsa
         } else {
             Self::SingleIsa
         }
-    }
-}
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NpkgElfKind {
-    Exec = 0,
-    Dyn = 1,
-}
-impl NpkgElfKind {
-    pub const fn wire_byte(self) -> u8 {
-        self as u8
     }
 }
 #[repr(u32)]
@@ -149,7 +177,7 @@ impl_str_enum!(NpkgCoreIsaProfile, as_str, parse_opt parse_strict {
     Wasm32 => "wasm32",
     Riscv64 => "riscv64",
 });
-impl NpkgCoreIsaProfile {
+impl Isa {
     pub const fn wire_id(self) -> u32 {
         self as u32
     }
@@ -168,60 +196,30 @@ impl NpkgCoreIsaProfile {
             None
         }
     }
-    pub(crate) fn parse_relaxed(raw: &str) -> Option<Self> {
-        if let Some(p) = Self::parse_strict(raw) {
+    pub(crate) fn parse_relaxed(r: &str) -> Option<Self> {
+        if let Some(p) = Self::parse_strict(r) {
             return Some(p);
         }
-        if raw == "x86_64" || raw.starts_with("x86_64+") {
-            return Some(if raw.contains("avx512") {
+        if r == "x86_64" || r.starts_with("x86_64+") {
+            return Some(if r.contains("avx512") {
                 Self::X86_64Avx512Vl
-            } else if raw.contains("avx2") {
+            } else if r.contains("avx2") {
                 Self::X86_64Avx2
             } else {
                 Self::X86_64Baseline
             });
         }
-        if raw == "aarch64" || raw.starts_with("aarch64+") {
+        if r == "aarch64" || r.starts_with("aarch64+") {
             return Some(Self::Aarch64Neon);
         }
-        (raw == "riscv64" || raw.starts_with("riscv64+") || raw.starts_with("riscv64-"))
+        (r == "riscv64" || r.starts_with("riscv64+") || r.starts_with("riscv64-"))
             .then_some(Self::Riscv64)
     }
 }
-macro_rules! def_lms_inputs {
-    ($name:ident { $($f:ident : $t:ty),* $(,)? }) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub struct $name {
-            pub spec_id: [u8; 32],
-            pub contract_id: [u8; 32],
-            pub abi_id: [u8; 32],
-            pub artifact_blake3: [u8; 32],
-            pub exec_text_blake3: [u8; 32],
-            pub metadata_blake3: [u8; 32],
-            pub symtab_blake3: [u8; 32],
-            pub witness_blake3: [u8; 32],
-            $(pub $f: $t,)*
-        }
-    };
-}
-pub(crate) use def_lms_inputs;
-macro_rules! npkg_lms_msg {
-    ($i:expr, $ty:ident, $dom:expr, [$($xd:ident),*], [$($xt:ident),*], $tail:expr) => {{
-        let $ty {
-            spec_id,
-            contract_id,
-            abi_id,
-            artifact_blake3,
-            exec_text_blake3,
-            metadata_blake3,
-            symtab_blake3,
-            witness_blake3,
-            $($xd,)*
-            $($xt,)*
-        } = $i;
-        build_npkg_lms_msg(
-            $dom,
-            &[
+macro_rules! with_lms_base {
+    ($cb:ident $(, $($a:tt)*)?) => {
+        $cb! {
+            [
                 spec_id,
                 contract_id,
                 abi_id,
@@ -229,52 +227,74 @@ macro_rules! npkg_lms_msg {
                 exec_text_blake3,
                 metadata_blake3,
                 symtab_blake3,
-                witness_blake3,
-                $($xd,)*
-            ],
-            $tail,
-        )
-    }};
-}
-pub(crate) use npkg_lms_msg;
-macro_rules! lms_inputs_from_hdr {
-    ($ty:ident, $h:expr, { $($f:ident : $v:expr),* $(,)? }) => {
-        $ty {
-            spec_id: $h.spec_id,
-            contract_id: $h.contract_id,
-            abi_id: $h.abi_id,
-            artifact_blake3: $h.artifact_blake3,
-            exec_text_blake3: $h.exec_text_blake3,
-            metadata_blake3: $h.metadata_blake3,
-            symtab_blake3: $h.symtab_blake3,
-            witness_blake3: $h.witness_blake3,
-            $($f: $v,)*
+                witness_blake3
+            ]
+            $(, $($a)*)?
         }
     };
 }
+pub(crate) use with_lms_base;
+macro_rules! def_lms_inputs_inner {
+    ([$($b:ident),+], $name:ident { $($f:ident : $t:ty),* $(,)? }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct $name {
+            $(pub $b: [u8; 32],)+
+            $(pub $f: $t,)*
+        }
+    };
+}
+pub(crate) use def_lms_inputs_inner;
+macro_rules! def_lms_inputs {
+    ($($t:tt)*) => {
+        $crate::npkg_core::with_lms_base!(def_lms_inputs_inner, $($t)*);
+    };
+}
+pub(crate) use def_lms_inputs;
+macro_rules! npkg_lms_msg_inner {
+    ([$($b:ident),+], $i:expr, $ty:ident, $dom:expr, [$($xd:ident),*], [$($xt:ident),*], $tail:expr) => {{
+        let $ty { $($b,)+ $($xd,)* $($xt,)* } = $i;
+        build_npkg_lms_msg($dom, &[$($b,)+ $($xd,)*], $tail)
+    }};
+}
+pub(crate) use npkg_lms_msg_inner;
+macro_rules! npkg_lms_msg {
+    ($($t:tt)*) => {
+        $crate::npkg_core::with_lms_base!(npkg_lms_msg_inner, $($t)*)
+    };
+}
+pub(crate) use npkg_lms_msg;
+macro_rules! lms_inputs_from_hdr_inner {
+    ([$($b:ident),+], $ty:ident, $h:expr, { $($f:ident : $v:expr),* $(,)? }) => {
+        $ty { $($b: $h.$b,)+ $($f: $v,)* }
+    };
+}
+pub(crate) use lms_inputs_from_hdr_inner;
+macro_rules! lms_inputs_from_hdr {
+    ($($t:tt)*) => {
+        $crate::npkg_core::with_lms_base!(lms_inputs_from_hdr_inner, $($t)*)
+    };
+}
 pub(crate) use lms_inputs_from_hdr;
-def_lms_inputs!(NpkgLmsSigningInputs {
-    layout: NpkgFatLayoutMode
-});
+def_lms_inputs!(NpkgLmsSigningInputs { layout: Lay });
 def_lms_inputs!(NpkgLmsSigningInputsV2 {
-    approval_blake3: [u8; 32],
-    layout: NpkgFatLayoutMode,
-    elf_kind: NpkgElfKind,
+    approval_blake3: B3,
+    layout: Lay,
+    elf_kind: Ek,
     version: u32,
 });
-pub(crate) fn build_npkg_lms_msg(domain: &str, digests: &[&[u8; 32]], tail: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn build_npkg_lms_msg(dom: &str, digs: &[&B3], tail: &[&[u8]]) -> Vec<u8> {
     let tlen: usize = tail.iter().map(|s| s.len()).sum();
-    let mut msg = Vec::with_capacity(domain.len() + 1 + digests.len() * 33 + tlen);
-    msg.extend_from_slice(domain.as_bytes());
-    msg.push(0);
-    for d in digests {
-        msg.extend_from_slice(*d);
-        msg.push(0);
+    let mut m = Vec::with_capacity(dom.len() + 1 + digs.len() * 33 + tlen);
+    m.extend_from_slice(dom.as_bytes());
+    m.push(0);
+    for d in digs {
+        m.extend_from_slice(*d);
+        m.push(0);
     }
     for s in tail {
-        msg.extend_from_slice(s);
+        m.extend_from_slice(s);
     }
-    msg
+    m
 }
 pub fn canonical_npkg_lms_signing_message(i: &NpkgLmsSigningInputs) -> Vec<u8> {
     npkg_lms_msg!(
@@ -302,9 +322,9 @@ pub fn canonical_npkg_lms_signing_message_v2(i: &NpkgLmsSigningInputsV2) -> Vec<
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NpkgCoreAuth<'a> {
     KeylessBlake3Pin {
-        expected_spec_id: [u8; 32],
-        expected_exec_text_blake3: [u8; 32],
-        expected_artifact_blake3: Option<[u8; 32]>,
+        expected_spec_id: B3,
+        expected_exec_text_blake3: B3,
+        expected_artifact_blake3: Option<B3>,
     },
     PinnedLmsSignature {
         pubkey: &'a LmsPublicKey,
@@ -330,86 +350,110 @@ pub enum NpkgAuthVerdict {
     LmsVerified(VerifiedLmsSignature),
     HssVerified(VerifiedHssAudit),
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NpkgFlatSymbolEntry {
-    pub(crate) name: String,
-    pub(crate) exec_offset: u32,
-    pub(crate) size_bytes: u32,
-    pub(crate) stack_bound_bytes: u32,
-    pub(crate) isa: String,
+sealed_record! {
+    pub struct NpkgFlatSymbolEntry {
+        ref name: String => str,
+        copy exec_offset: u32,
+        copy size_bytes: u32,
+        copy stack_bound_bytes: u32,
+        ref isa: String => str,
+    }
 }
-impl_getters!(NpkgFlatSymbolEntry {
-    ref name: str,
-    copy exec_offset: u32,
-    copy size_bytes: u32,
-    copy stack_bound_bytes: u32,
-    ref isa: str,
-});
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpkgFatSliceRecord<'a> {
-    pub(crate) isa_profile: NpkgCoreIsaProfile,
+    pub(crate) isa_profile: Isa,
     pub(crate) payload_offset: u64,
     pub(crate) payload_size_bytes: u64,
-    pub(crate) artifact_blake3: [u8; 32],
+    pub(crate) artifact_blake3: B3,
     pub(crate) payload_slice: &'a [u8],
 }
 impl_getters!(NpkgFatSliceRecord<'a> {
-    copy isa_profile: NpkgCoreIsaProfile,
+    copy isa_profile: Isa,
     copy payload_offset: u64,
     copy payload_size_bytes: u64,
-    cref artifact_blake3: [u8; 32],
+    cref artifact_blake3: B3,
     copy payload_slice: &'a [u8],
 });
+macro_rules! delegate_npkg_common {
+    ($ty:ident <$lt:lifetime>) => {
+        delegate_getters!($ty<$lt> => h {
+            copy version: u32,
+            copy flags: u32,
+            cref spec_id: [u8; 32],
+            cref contract_id: [u8; 32],
+            cref abi_id: [u8; 32],
+            cref artifact_blake3: [u8; 32],
+            cref header_blake3: [u8; 32],
+            cref exec_text_blake3: [u8; 32],
+            copy exec_text_off: u64,
+            copy exec_text_len: u64,
+            copy payload_off: u64,
+            copy payload_len: u64,
+            copy total_file_len: u64,
+        });
+        delegate_getters!($ty<$lt> => s {
+            copy symtab_slice => symtab: &$lt [u8],
+            copy metadata_slice => metadata: &$lt [u8],
+            copy payload_slice => payload: &$lt [u8],
+            copy exec_text_slice => exec_text: &$lt [u8],
+            copy witness_slice => witness: &$lt [u8],
+            copy approval_slice => approval: &$lt [u8],
+        });
+    };
+    (@fwd $ty:ident <$lt:lifetime> => $sub:ident) => {
+        delegate_getters!($ty<$lt> => $sub {
+            const version: u32,
+            const flags: u32,
+            const spec_id: &[u8; 32],
+            const contract_id: &[u8; 32],
+            const abi_id: &[u8; 32],
+            const artifact_blake3: &[u8; 32],
+            const header_blake3: &[u8; 32],
+            const exec_text_blake3: &[u8; 32],
+            const exec_text_off: u64,
+            const exec_text_len: u64,
+            const payload_off: u64,
+            const payload_len: u64,
+            const symtab_slice: &$lt [u8],
+            const metadata_slice: &$lt [u8],
+            const payload_slice: &$lt [u8],
+            const exec_text_slice: &$lt [u8],
+            const witness_slice: &$lt [u8],
+            const approval_slice: &$lt [u8],
+        });
+    };
+}
+pub(crate) use delegate_npkg_common;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpkgStructuralView<'a> {
-    format: NpkgContainerFormat,
-    elf_kind: NpkgElfKind,
-    h: RawNpkgBaseHeader,
+    format: Fmt,
+    elf_kind: Ek,
+    h: Hdr,
     s: CommonNpkgSlices<'a>,
-    symbols: Vec<NpkgFlatSymbolEntry>,
-    fat_slices: Vec<NpkgFatSliceRecord<'a>>,
+    symbols: Vec<Sym>,
+    fat_slices: Vec<Fat<'a>>,
 }
 impl_getters!(NpkgStructuralView<'a> {
-    copy format: NpkgContainerFormat,
-    copy elf_kind: NpkgElfKind,
-    ref symbols: [NpkgFlatSymbolEntry],
-    ref fat_slices: [NpkgFatSliceRecord<'a>],
+    copy format: Fmt,
+    copy elf_kind: Ek,
+    ref symbols: [Sym],
+    ref fat_slices: [Fat<'a>],
 });
+delegate_npkg_common!(NpkgStructuralView<'a>);
 delegate_getters!(NpkgStructuralView<'a> => h {
-    copy version: u32,
-    copy flags: u32,
-    cref spec_id: [u8; 32],
-    cref contract_id: [u8; 32],
-    cref abi_id: [u8; 32],
-    cref artifact_blake3: [u8; 32],
-    cref header_blake3: [u8; 32],
-    cref symtab_blake3: [u8; 32],
-    cref metadata_blake3: [u8; 32],
-    cref payload_blake3: [u8; 32],
-    cref exec_text_blake3: [u8; 32],
-    cref witness_blake3: [u8; 32],
-    cref approval_blake3: [u8; 32],
+    cref symtab_blake3: B3,
+    cref metadata_blake3: B3,
+    cref payload_blake3: B3,
+    cref witness_blake3: B3,
+    cref approval_blake3: B3,
     copy symtab_off: u64,
     copy symtab_count: u32,
     copy metadata_off: u64,
     copy metadata_len: u64,
-    copy payload_off: u64,
-    copy payload_len: u64,
-    copy exec_text_off: u64,
-    copy exec_text_len: u64,
     copy witness_off: u64,
     copy witness_len: u64,
     copy approval_off: u64,
     copy approval_len: u64,
-    copy total_file_len: u64,
-});
-delegate_getters!(NpkgStructuralView<'a> => s {
-    copy symtab_slice => symtab: &'a [u8],
-    copy metadata_slice => metadata: &'a [u8],
-    copy payload_slice => payload: &'a [u8],
-    copy exec_text_slice => exec_text: &'a [u8],
-    copy witness_slice => witness: &'a [u8],
-    copy approval_slice => approval: &'a [u8],
 });
 impl<'a> NpkgStructuralView<'a> {
     pub const fn is_fat_multi_isa(&self) -> bool {
@@ -438,185 +482,133 @@ impl<'a> NpkgStructuralView<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpkgContainerView<'a> {
     structure: NpkgStructuralView<'a>,
-    auth_verdict: NpkgAuthVerdict,
+    auth_verdict: Verd,
 }
 impl_getters!(NpkgContainerView<'a> {
     cref structure: NpkgStructuralView<'a>,
-    cref auth_verdict: NpkgAuthVerdict,
+    cref auth_verdict: Verd,
 });
+delegate_npkg_common!(@fwd NpkgContainerView<'a> => structure);
 delegate_getters!(NpkgContainerView<'a> => structure {
-    const format: NpkgContainerFormat,
-    const version: u32,
-    const flags: u32,
-    const elf_kind: NpkgElfKind,
+    const format: Fmt,
+    const elf_kind: Ek,
     const is_fat_multi_isa: bool,
-    const spec_id: &[u8; 32],
-    const contract_id: &[u8; 32],
-    const abi_id: &[u8; 32],
-    const artifact_blake3: &[u8; 32],
-    const header_blake3: &[u8; 32],
-    const exec_text_blake3: &[u8; 32],
-    const exec_text_off: u64,
-    const exec_text_len: u64,
-    const payload_off: u64,
-    const payload_len: u64,
-    const symtab_slice: &'a [u8],
-    const metadata_slice: &'a [u8],
-    const payload_slice: &'a [u8],
-    const exec_text_slice: &'a [u8],
-    const witness_slice: &'a [u8],
-    const approval_slice: &'a [u8],
-    fn symbols: &[NpkgFlatSymbolEntry],
-    fn fat_slices: &[NpkgFatSliceRecord<'a>],
+    fn symbols: &[Sym],
+    fn fat_slices: &[Fat<'a>],
 });
 pub(crate) fn read_arr_with<const N: usize, E>(
     b: &[u8],
-    off: usize,
+    o: usize,
     mk: impl FnOnce() -> E,
 ) -> Result<[u8; N], E> {
     let mut out = [0u8; N];
-    out.copy_from_slice(
-        off.checked_add(N)
-            .and_then(|e| b.get(off..e))
-            .ok_or_else(mk)?,
-    );
+    out.copy_from_slice(o.checked_add(N).and_then(|e| b.get(o..e)).ok_or_else(mk)?);
     Ok(out)
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RawNpkgBaseHeader {
-    pub magic: [u8; 8],
-    pub version: u32,
-    pub flags: u32,
-    pub spec_id: [u8; 32],
-    pub contract_id: [u8; 32],
-    pub abi_id: [u8; 32],
-    pub artifact_blake3: [u8; 32],
-    pub symtab_off: u64,
-    pub symtab_count: u32,
-    pub symtab_entry_size: u32,
-    pub metadata_off: u64,
-    pub metadata_len: u64,
-    pub payload_off: u64,
-    pub payload_len: u64,
-    pub exec_text_off: u64,
-    pub exec_text_len: u64,
-    pub witness_off: u64,
-    pub witness_len: u64,
-    pub approval_off: u64,
-    pub approval_len: u64,
-    pub total_file_len: u64,
-    pub reserved_zero: u64,
-    pub symtab_blake3: [u8; 32],
-    pub metadata_blake3: [u8; 32],
-    pub payload_blake3: [u8; 32],
-    pub exec_text_blake3: [u8; 32],
-    pub witness_blake3: [u8; 32],
-    pub approval_blake3: [u8; 32],
-    pub slot_448: [u8; 32],
-    pub header_blake3: [u8; 32],
+macro_rules! define_raw_hdr {
+    (@t a8) => { [u8; 8] };
+    (@t a32) => { B3 };
+    (@t u32) => { u32 };
+    (@t u64) => { u64 };
+    (@r a8 $b:expr, $o:literal, $mk:expr) => { read_arr_with::<8, _>($b, $o, &$mk)? };
+    (@r a32 $b:expr, $o:literal, $mk:expr) => { read_arr_with::<32, _>($b, $o, &$mk)? };
+    (@r u32 $b:expr, $o:literal, $mk:expr) => { read_u32_le($b, $o).ok_or_else(&$mk)? };
+    (@r u64 $b:expr, $o:literal, $mk:expr) => { read_u64_le($b, $o).ok_or_else(&$mk)? };
+    ($($f:ident : $k:ident @ $off:literal),* $(,)?) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub(crate) struct RawNpkgBaseHeader {
+            $(pub $f: define_raw_hdr!(@t $k),)*
+        }
+        pub(crate) fn parse_npkg_base_header<E>(b: &[u8], mk: impl Fn() -> E) -> Result<Hdr, E> {
+            Ok(Hdr { $($f: define_raw_hdr!(@r $k b, $off, mk),)* })
+        }
+    };
 }
-pub(crate) fn parse_npkg_base_header<E>(
-    b: &[u8],
-    mk: impl Fn() -> E,
-) -> Result<RawNpkgBaseHeader, E> {
-    let (u32a, u64a, a32) = (
-        |o| read_u32_le(b, o).ok_or_else(&mk),
-        |o| read_u64_le(b, o).ok_or_else(&mk),
-        |o| read_arr_with::<32, _>(b, o, &mk),
-    );
-    Ok(RawNpkgBaseHeader {
-        magic: read_arr_with(b, 0, &mk)?,
-        version: u32a(8)?,
-        flags: u32a(12)?,
-        spec_id: a32(16)?,
-        contract_id: a32(48)?,
-        abi_id: a32(80)?,
-        artifact_blake3: a32(112)?,
-        symtab_off: u64a(144)?,
-        symtab_count: u32a(152)?,
-        symtab_entry_size: u32a(156)?,
-        metadata_off: u64a(160)?,
-        metadata_len: u64a(168)?,
-        payload_off: u64a(176)?,
-        payload_len: u64a(184)?,
-        exec_text_off: u64a(192)?,
-        exec_text_len: u64a(200)?,
-        witness_off: u64a(208)?,
-        witness_len: u64a(216)?,
-        approval_off: u64a(224)?,
-        approval_len: u64a(232)?,
-        total_file_len: u64a(240)?,
-        reserved_zero: u64a(248)?,
-        symtab_blake3: a32(256)?,
-        metadata_blake3: a32(288)?,
-        payload_blake3: a32(320)?,
-        exec_text_blake3: a32(352)?,
-        witness_blake3: a32(384)?,
-        approval_blake3: a32(416)?,
-        slot_448: a32(448)?,
-        header_blake3: a32(480)?,
-    })
-}
+define_raw_hdr!(
+    magic: a8 @ 0,
+    version: u32 @ 8,
+    flags: u32 @ 12,
+    spec_id: a32 @ 16,
+    contract_id: a32 @ 48,
+    abi_id: a32 @ 80,
+    artifact_blake3: a32 @ 112,
+    symtab_off: u64 @ 144,
+    symtab_count: u32 @ 152,
+    symtab_entry_size: u32 @ 156,
+    metadata_off: u64 @ 160,
+    metadata_len: u64 @ 168,
+    payload_off: u64 @ 176,
+    payload_len: u64 @ 184,
+    exec_text_off: u64 @ 192,
+    exec_text_len: u64 @ 200,
+    witness_off: u64 @ 208,
+    witness_len: u64 @ 216,
+    approval_off: u64 @ 224,
+    approval_len: u64 @ 232,
+    total_file_len: u64 @ 240,
+    reserved_zero: u64 @ 248,
+    symtab_blake3: a32 @ 256,
+    metadata_blake3: a32 @ 288,
+    payload_blake3: a32 @ 320,
+    exec_text_blake3: a32 @ 352,
+    witness_blake3: a32 @ 384,
+    approval_blake3: a32 @ 416,
+    slot_448: a32 @ 448,
+    header_blake3: a32 @ 480,
+);
 pub(crate) fn checked_slice_with<'a, E>(
-    bytes: &'a [u8],
+    b: &'a [u8],
     off: u64,
     len: u64,
-    name: &'static str,
+    nm: &'static str,
     mk: impl Fn(String) -> E,
 ) -> Result<&'a [u8], E> {
     if len == 0 {
         return if off != 0 {
-            Err(mk(format!("empty `{name}` off {off}")))
+            Err(mk(format!("empty `{nm}` off {off}")))
         } else {
             Ok(&[])
         };
     }
-    let s = usize::try_from(off).map_err(|_| mk(format!("{name} off ovf")))?;
-    bytes
-        .get(
-            s..usize::try_from(len)
-                .ok()
-                .and_then(|n| s.checked_add(n))
-                .ok_or_else(|| mk(format!("{name} span ovf")))?,
-        )
-        .ok_or_else(|| mk(format!("{name} OOB")))
+    let s = usize::try_from(off).map_err(|_| mk(format!("{nm} off ovf")))?;
+    b.get(
+        s..usize::try_from(len)
+            .ok()
+            .and_then(|n| s.checked_add(n))
+            .ok_or_else(|| mk(format!("{nm} span ovf")))?,
+    )
+    .ok_or_else(|| mk(format!("{nm} OOB")))
 }
 pub(crate) fn decode_nul_padded_with<E>(
-    slice: &[u8],
-    field: &'static str,
+    sl: &[u8],
+    f: &'static str,
     mk: impl Fn(String) -> E,
 ) -> Result<String, E> {
-    let nul = slice
+    let nul = sl
         .iter()
         .position(|&b| b == 0)
-        .ok_or_else(|| mk(format!("{field} missing NUL")))?;
+        .ok_or_else(|| mk(format!("{f} missing NUL")))?;
     ensure!(
-        nul != 0 && slice[nul..].iter().all(|&b| b == 0),
-        mk(format!("{field} bad NUL pad"))
+        nul != 0 && sl[nul..].iter().all(|&b| b == 0),
+        mk(format!("{f} bad NUL pad"))
     );
-    core::str::from_utf8(&slice[..nul])
+    core::str::from_utf8(&sl[..nul])
         .map(ToOwned::to_owned)
-        .map_err(|e| mk(format!("{field} bad UTF-8: {e}")))
+        .map_err(|e| mk(format!("{f} bad UTF-8: {e}")))
 }
-pub(crate) fn decode_elf_kind_from_flags<E>(
-    flags: u32,
-    mk: impl FnOnce() -> E,
-) -> Result<NpkgElfKind, E> {
-    match (
-        (flags & NPKG_FLAG_ELF_EXEC) != 0,
-        (flags & NPKG_FLAG_ELF_DYN) != 0,
-    ) {
-        (true, false) => Ok(NpkgElfKind::Exec),
-        (false, true) => Ok(NpkgElfKind::Dyn),
+pub(crate) fn decode_elf_kind_from_flags<E>(f: u32, mk: impl FnOnce() -> E) -> Result<Ek, E> {
+    match ((f & NPKG_FLAG_ELF_EXEC) != 0, (f & NPKG_FLAG_ELF_DYN) != 0) {
+        (true, false) => Ok(Ek::Exec),
+        (false, true) => Ok(Ek::Dyn),
         _ => Err(mk()),
     }
 }
-impl RawNpkgBaseHeader {
-    pub(crate) fn check_section_flags_and_sizes(&self, nz_syms: bool) -> Result<(), u8> {
+impl Hdr {
+    pub(crate) fn check_section_flags_and_sizes(&self, nz: bool) -> Result<(), u8> {
         ensure!(
             usize::try_from(self.symtab_entry_size).ok() == Some(NPKG_SYMTAB_ENTRY_SIZE)
                 && self.symtab_count <= NPKG_MAX_SYMBOLS
-                && (!nz_syms || self.symtab_count != 0),
+                && (!nz || self.symtab_count != 0),
             0
         );
         ensure!(
@@ -651,15 +643,15 @@ pub(crate) struct CommonNpkgSlices<'a> {
 }
 pub(crate) fn verify_common_npkg_sections<'a, E>(
     b: &'a [u8],
-    h: &RawNpkgBaseHeader,
-    hdr_sz: usize,
-    extra: Option<(u64, u64, [u8; 32], &'static str)>,
+    h: &Hdr,
+    hsz: usize,
+    extra: Option<(u64, u64, B3, &'static str)>,
     mk: impl Fn(u8, String) -> E,
 ) -> Result<CommonNpkgSlices<'a>, E> {
     let slen = u64::from(h.symtab_count)
         .checked_mul(u64::from(h.symtab_entry_size))
         .ok_or_else(|| mk(0, "symtab_len ovf".into()))?;
-    let specs = [
+    let sp = [
         (h.symtab_off, slen, h.symtab_blake3, "symtab"),
         (
             h.metadata_off,
@@ -682,30 +674,29 @@ pub(crate) fn verify_common_npkg_sections<'a, E>(
             "approval",
         ),
     ];
-    let (mut regs, mut sl) = (vec![(0usize, hdr_sz, "header")], [&b""[..]; 7]);
-    for (i, &(off, len, _, name)) in specs.iter().chain(extra.iter()).enumerate() {
-        sl[i] = checked_slice_with(b, off, len, name, |m| mk(0, m))?;
-        if len > 0 {
-            regs.push((off as usize, off as usize + len as usize, name));
+    let (mut regs, mut sl) = (vec![(0usize, hsz, "header")], [&b""[..]; 7]);
+    for (i, &(o, l, _, nm)) in sp.iter().chain(extra.iter()).enumerate() {
+        sl[i] = checked_slice_with(b, o, l, nm, |m| mk(0, m))?;
+        if l > 0 {
+            regs.push((o as usize, o as usize + l as usize, nm));
         }
     }
     regs.sort_by_key(|&(s, e, _)| (s, e));
     let (mut cur, mut prev) = (0usize, "start");
-    for &(s, e, name) in regs
+    for &(s, e, nm) in regs
         .iter()
         .chain(core::iter::once(&(b.len(), b.len(), "end")))
     {
-        ensure!(s >= cur, mk(1, format!("{prev}/{name} overlap")));
-        if let Some((rel, &byte)) = b[cur..s].iter().enumerate().find(|&(_, &x)| x != 0) {
-            return Err(mk(2, format!("pad 0x{byte:02x}@{}", cur + rel)));
+        ensure!(s >= cur, mk(1, format!("{prev}/{nm} overlap")));
+        if let Some((rel, &by)) = b[cur..s].iter().enumerate().find(|&(_, &x)| x != 0) {
+            return Err(mk(2, format!("pad 0x{by:02x}@{}", cur + rel)));
         }
-        cur = e;
-        prev = name;
+        (cur, prev) = (e, nm);
     }
-    for (i, &(_, _, exp, name)) in specs.iter().chain(extra.iter()).enumerate() {
+    for (i, &(_, _, exp, nm)) in sp.iter().chain(extra.iter()).enumerate() {
         ensure!(
             ct_root_eq(&blake3_bytes(sl[i]), &exp),
-            mk(3, format!("{name} hash"))
+            mk(3, format!("{nm} hash"))
         );
     }
     ensure!(
@@ -723,46 +714,46 @@ pub(crate) fn verify_common_npkg_sections<'a, E>(
     })
 }
 pub(crate) fn decode_npkg_symtab<E>(
-    symtab: &[u8],
-    h: &RawNpkgBaseHeader,
-    hdr_len: u64,
-    layout: Lay,
+    st: &[u8],
+    h: &Hdr,
+    hlen: u64,
+    lay: Lay,
     strict: bool,
     mk: impl Fn(u8, String) -> E,
-) -> Result<(Vec<NpkgFlatSymbolEntry>, Vec<Isa>), E> {
+) -> Result<(Vec<Sym>, Vec<Isa>), E> {
     let (n, elen) = (
         h.symtab_count as usize,
         usize::try_from(h.exec_text_len).map_err(|_| mk(1, "exec_text_len ovf".into()))?,
     );
-    let (mut syms, mut profs, mut s1, mut sf) = (
+    let (mut syms, mut ps, mut s1, mut sf) = (
         Vec::with_capacity(n),
         Vec::with_capacity(n),
         BTreeSet::new(),
         BTreeSet::new(),
     );
-    for idx in 0..n {
-        let e = &symtab[idx * NPKG_SYMTAB_ENTRY_SIZE..(idx + 1) * NPKG_SYMTAB_ENTRY_SIZE];
+    for i in 0..n {
+        let e = &st[i * NPKG_SYMTAB_ENTRY_SIZE..(i + 1) * NPKG_SYMTAB_ENTRY_SIZE];
         let name = decode_nul_padded_with(&e[0..NPKG_SYM_NAME_MAX], "sym.name", |m| mk(0, m))?;
-        let (off, size, stack, res) = (
+        let (off, sz, stk, res) = (
             read_u32_le(e, 64).unwrap_or(0),
             read_u32_le(e, 68).unwrap_or(0),
             read_u32_le(e, 72).unwrap_or(0),
             read_u32_le(e, 76).unwrap_or(1),
         );
-        ensure!(res == 0 && size != 0, mk(0, "bad symtab".into()));
+        ensure!(res == 0 && sz != 0, mk(0, "bad symtab".into()));
         let oob = || mk(1, format!("`{name}` OOB"));
         validate_npkg_header_geometry(
             h.total_file_len,
-            hdr_len,
+            hlen,
             h.exec_text_off,
             h.exec_text_len,
             u64::from(off),
-            u64::from(size),
+            u64::from(sz),
         )
         .map_err(|_| oob())?;
         let (ou, su) = (
             usize::try_from(off).map_err(|_| oob())?,
-            usize::try_from(size).map_err(|_| oob())?,
+            usize::try_from(sz).map_err(|_| oob())?,
         );
         verify_npkg_v3_symbol_in_exec_bounds(ou, su, elen).map_err(|_| oob())?;
         let isa = decode_nul_padded_with(&e[80..80 + NPKG_SYM_ISA_MAX], "sym.isa", |m| mk(0, m))?;
@@ -773,10 +764,10 @@ pub(crate) fn decode_npkg_symtab<E>(
             Some(Isa::Aarch64Neon) if strict => Some(TargetIsa::Aarch64),
             _ => None,
         } {
-            validate_isa_code_slice(ti, u64::from(off), u64::from(size), h.exec_text_len)
+            validate_isa_code_slice(ti, u64::from(off), u64::from(sz), h.exec_text_len)
                 .map_err(|_| mk(2, "sym misaligned".into()))?;
         }
-        match layout {
+        match lay {
             Lay::FatMultiIsa => {
                 ensure!(Isa::parse_strict(&isa).is_some(), mk(3, "bad ISA".into()));
                 ensure!(
@@ -786,78 +777,67 @@ pub(crate) fn decode_npkg_symtab<E>(
             }
             Lay::SingleIsa => {
                 ensure!(
-                    !strict || profs.first().is_none_or(|&fp| Some(fp) == prof),
+                    !strict || ps.first().is_none_or(|&fp| Some(fp) == prof),
                     mk(3, "mixed ISA".into())
                 );
                 ensure!(s1.insert(name.clone()), mk(4, "dup sym".into()));
             }
         }
-        profs.extend(prof);
-        syms.push(NpkgFlatSymbolEntry {
+        ps.extend(prof);
+        syms.push(Sym {
             name,
             exec_offset: off,
-            size_bytes: size,
-            stack_bound_bytes: stack,
+            size_bytes: sz,
+            stack_bound_bytes: stk,
             isa,
         });
     }
-    Ok((syms, profs))
+    Ok((syms, ps))
 }
 pub(crate) fn decode_nfat_entries_with_hdr<'a, E>(
-    payload: &'a [u8],
-    slice_count: u32,
-    dir_end: usize,
-    mk_nfat: impl Fn(NfatCoreError, &'static str) -> E,
-    mk_err: impl Fn(u8, String) -> E,
-) -> Result<Vec<NpkgFatSliceRecord<'a>>, E> {
-    let count = usize::try_from(slice_count).map_err(|_| mk_err(0, "fat count".into()))?;
-    let (mut entries, mut meta) = (Vec::with_capacity(count), Vec::with_capacity(count));
-    for idx in 0..count {
-        let entry = parse_nfat_slice_record(payload, idx, slice_count)
-            .map_err(|e| mk_nfat(e, "fat rec"))?;
-        meta.push((
-            Isa::from_wire_id(entry.isa_wire_id)
-                .ok_or_else(|| mk_err(1, format!("bad wire_id={}", entry.isa_wire_id)))?,
-            read_arr_with::<32, _>(
-                payload,
-                NFAT_HEADER_BYTES + idx * NFAT_RECORD_BYTES + 32,
-                || mk_err(0, "trunc fat".into()),
-            )?,
+    pay: &'a [u8],
+    cnt: u32,
+    dend: usize,
+    mn: impl Fn(NfatCoreError, &'static str) -> E,
+    me: impl Fn(u8, String) -> E,
+) -> Result<Vec<Fat<'a>>, E> {
+    let n = usize::try_from(cnt).map_err(|_| me(0, "fat count".into()))?;
+    let (mut es, mut mt) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for i in 0..n {
+        let e = parse_nfat_slice_record(pay, i, cnt).map_err(|x| mn(x, "fat rec"))?;
+        mt.push((
+            Isa::from_wire_id(e.isa_wire_id)
+                .ok_or_else(|| me(1, format!("bad wire_id={}", e.isa_wire_id)))?,
+            read_arr_with::<32, _>(pay, NFAT_HEADER_BYTES + i * NFAT_RECORD_BYTES + 32, || {
+                me(0, "trunc fat".into())
+            })?,
         ));
-        entries.push(entry);
+        es.push(e);
     }
-    verify_nfat_slice_table_and_zero_gaps(
-        payload,
-        dir_end,
-        &entries,
-        NFAT_SLICE_ALIGN_8,
-        payload.len() as u64,
-    )
-    .map_err(|e| mk_nfat(e, "fat gaps"))?;
-    entries
-        .into_iter()
-        .zip(meta)
-        .map(|(entry, (isa_profile, rec_b3))| {
-            let slice =
-                checked_slice_with(payload, entry.offset, entry.len, "fat", |m| mk_err(0, m))?;
+    verify_nfat_slice_table_and_zero_gaps(pay, dend, &es, NFAT_SLICE_ALIGN_8, pay.len() as u64)
+        .map_err(|x| mn(x, "fat gaps"))?;
+    es.into_iter()
+        .zip(mt)
+        .map(|(e, (isa, b3))| {
+            let sl = checked_slice_with(pay, e.offset, e.len, "fat", |m| me(0, m))?;
             ensure!(
-                ct_root_eq(&blake3_bytes(slice), &rec_b3),
-                mk_err(2, format!("{} hash", isa_profile.as_str()))
+                ct_root_eq(&blake3_bytes(sl), &b3),
+                me(2, format!("{} hash", isa.as_str()))
             );
-            Ok(NpkgFatSliceRecord {
-                isa_profile,
-                payload_offset: entry.offset,
-                payload_size_bytes: entry.len,
-                artifact_blake3: rec_b3,
-                payload_slice: slice,
+            Ok(Fat {
+                isa_profile: isa,
+                payload_offset: e.offset,
+                payload_size_bytes: e.len,
+                artifact_blake3: b3,
+                payload_slice: sl,
             })
         })
         .collect()
 }
-fn map_nfat_core_err(err: NfatCoreError, ctx: &'static str) -> NpkgCoreError {
+fn map_nfat_err(e: NfatCoreError, ctx: &'static str) -> NpkgCoreError {
     use NfatCoreError as F;
-    cerr(
-        match err {
+    cerr!(
+        match e {
             F::EmptySlice | F::SliceOverflow | F::SliceExceedsPayload => K::SectionOob,
             F::SliceOverlapsDirectory | F::SliceOrderOrOverlap => K::Overlap,
             F::SliceMisaligned => K::Unaligned,
@@ -865,12 +845,12 @@ fn map_nfat_core_err(err: NfatCoreError, ctx: &'static str) -> NpkgCoreError {
             F::NonZeroPaddingByte => K::PaddingTamper,
             _ => K::InvalidFat,
         },
-        format!("{ctx} ({err:?})"),
+        format!("{ctx} ({e:?})")
     )
 }
-fn map_hdr_core_err(e: NpkgHeaderCoreError) -> NpkgCoreError {
+fn map_hdr_err(e: NpkgHeaderCoreError) -> NpkgCoreError {
     use NpkgHeaderCoreError as E;
-    cerr(
+    cerr!(
         match e {
             E::InvalidHeaderLen | E::HeaderExceedsFile => K::TooShort,
             E::PayloadOverlapsHeader | E::ExecTextOverlapsHeader | E::PayloadExecTextOverlap => {
@@ -878,15 +858,14 @@ fn map_hdr_core_err(e: NpkgHeaderCoreError) -> NpkgCoreError {
             }
             _ => K::SectionOob,
         },
-        format!("npkg geom ({e:?})"),
+        format!("npkg geom ({e:?})")
     )
 }
 pub fn verify_npkg_structural_bytes<'a>(b: &'a [u8]) -> CoreRes<NpkgStructuralView<'a>> {
-    use NpkgContainerFormat as Fmt;
     req_c!(b.len() >= NPKG_HEADER_SIZE, K::TooShort, "too short");
-    let flen = u64::try_from(b.len()).map_err(|_| cerr(K::TooLarge, "size ovf"))?;
+    let flen = u64::try_from(b.len()).map_err(|_| cerr!(K::TooLarge, "size ovf"))?;
     req_c!(flen <= NPKG_MAX_FILE_BYTES, K::TooLarge, "exceeds max");
-    let h = parse_npkg_base_header(b, || cerr(K::TooShort, "trunc hdr"))?;
+    let h = parse_npkg_base_header(b, || cerr!(K::TooShort, "trunc hdr"))?;
     let lay = Lay::from_is_fat_flag(h.flags);
     let format = match (h.magic, h.version, lay) {
         (m, v, Lay::SingleIsa) if m == NPKG_MAGIC && v == NPKG_VERSION => Fmt::SingleIsaV1,
@@ -895,12 +874,12 @@ pub fn verify_npkg_structural_bytes<'a>(b: &'a [u8]) -> CoreRes<NpkgStructuralVi
             Fmt::FatMultiIsaV2
         }
         (m, v, Lay::SingleIsa) if m == NPKG_MAGIC_V2 && v == NPKG_VERSION_V2 => {
-            return Err(cerr(K::FlagMismatch, "v2 needs FAT"))
+            return Err(cerr!(K::FlagMismatch, "v2 needs FAT"))
         }
         (m, v, _) if m == NPKG_MAGIC || m == NPKG_MAGIC_V2 => {
-            return Err(cerr(K::BadVersion, format!("bad ver {v}")))
+            return Err(cerr!(K::BadVersion, format!("bad ver {v}")))
         }
-        _ => return Err(cerr(K::BadMagic, "bad magic")),
+        _ => return Err(cerr!(K::BadMagic, "bad magic")),
     };
     req_c!(
         (h.flags & !NPKG_KNOWN_FLAGS_MASK) == 0,
@@ -908,12 +887,12 @@ pub fn verify_npkg_structural_bytes<'a>(b: &'a [u8]) -> CoreRes<NpkgStructuralVi
         "unknown flags"
     );
     req_c!(
-        h.reserved_zero == 0 && h.slot_448 == [0u8; 32],
+        h.reserved_zero == 0 && !nz32(&h.slot_448),
         K::NonZeroReserved,
         "reserved != 0"
     );
     let elf_kind =
-        decode_elf_kind_from_flags(h.flags, || cerr(K::FlagMismatch, "ELF_EXEC xor DYN"))?;
+        decode_elf_kind_from_flags(h.flags, || cerr!(K::FlagMismatch, "ELF_EXEC xor DYN"))?;
     req_c!(h.total_file_len == flen, K::LengthMismatch, "len mismatch");
     req_c!(
         ct_root_eq(
@@ -923,24 +902,24 @@ pub fn verify_npkg_structural_bytes<'a>(b: &'a [u8]) -> CoreRes<NpkgStructuralVi
         K::HeaderHashMismatch,
         "hdr hash"
     );
-    const HDR_E: [K; 4] = [K::BadSymtab, K::SectionOob, K::Unaligned, K::FlagMismatch];
-    const SEC_E: [K; 5] = [
+    const HE: [K; 4] = [K::BadSymtab, K::SectionOob, K::Unaligned, K::FlagMismatch];
+    const SE: [K; 5] = [
         K::SectionOob,
         K::Overlap,
         K::PaddingTamper,
         K::SectionHashMismatch,
         K::ArtifactHashMismatch,
     ];
-    const SYM_E: [K; 5] = [
+    const SY: [K; 5] = [
         K::BadSymbol,
         K::SymbolForged,
         K::Unaligned,
         K::UnknownIsa,
         K::DuplicateSymbol,
     ];
-    const FAT_E: [K; 3] = [K::SectionOob, K::UnknownIsa, K::SliceHashMismatch];
+    const FE: [K; 3] = [K::SectionOob, K::UnknownIsa, K::SliceHashMismatch];
     h.check_section_flags_and_sizes(false)
-        .map_err(|c| cerr(HDR_E[c as usize], "bad section hdr"))?;
+        .map_err(|c| cerr!(HE[c as usize], "bad section hdr"))?;
     validate_npkg_file_sections_disjoint(
         flen,
         NPKG_HEADER_SIZE as u64,
@@ -949,35 +928,35 @@ pub fn verify_npkg_structural_bytes<'a>(b: &'a [u8]) -> CoreRes<NpkgStructuralVi
         h.exec_text_off,
         h.exec_text_len,
     )
-    .map_err(map_hdr_core_err)?;
+    .map_err(map_hdr_err)?;
     let s = verify_common_npkg_sections(b, &h, NPKG_HEADER_SIZE, None, |c, m| {
-        cerr(SEC_E[c as usize], m)
+        cerr!(SE[c as usize], m)
     })?;
     let (symbols, _) =
         decode_npkg_symtab(s.symtab, &h, NPKG_HEADER_SIZE as u64, lay, false, |c, m| {
-            cerr(SYM_E[c as usize], m)
+            cerr!(SY[c as usize], m)
         })?;
     let fat_slices = match lay {
         Lay::SingleIsa => Vec::new(),
         Lay::FatMultiIsa => {
-            let hdr = parse_nfat_header(s.payload).map_err(|e| map_nfat_core_err(e, "fat hdr"))?;
-            let recs = decode_nfat_entries_with_hdr(
+            let hdr = parse_nfat_header(s.payload).map_err(|e| map_nfat_err(e, "fat hdr"))?;
+            let rs = decode_nfat_entries_with_hdr(
                 s.payload,
                 hdr.slice_count,
                 hdr.dir_end,
-                map_nfat_core_err,
-                |c, m| cerr(FAT_E[c as usize], m),
+                map_nfat_err,
+                |c, m| cerr!(FE[c as usize], m),
             )?;
-            recs.iter()
+            rs.iter()
                 .filter(|r| {
                     r.isa_profile == Isa::Riscv64 && r.payload_slice.starts_with(&ELF_MAGIC)
                 })
                 .try_for_each(|r| {
                     parse_elf64_header_for_isa(r.payload_slice, TargetIsa::Riscv64)
                         .map(|_| ())
-                        .map_err(|e| cerr(K::UnknownIsa, format!("rv64 ELF: {e:?}")))
+                        .map_err(|e| cerr!(K::UnknownIsa, format!("rv64 ELF: {e:?}")))
                 })?;
-            recs
+            rs
         }
     };
     Ok(NpkgStructuralView {
@@ -990,12 +969,12 @@ pub fn verify_npkg_structural_bytes<'a>(b: &'a [u8]) -> CoreRes<NpkgStructuralVi
     })
 }
 pub fn verify_npkg_container_bytes<'a>(
-    npkg_bytes: &'a [u8],
+    b: &'a [u8],
     auth: &NpkgCoreAuth<'_>,
 ) -> CoreRes<NpkgContainerView<'a>> {
     use NpkgCoreAuth as A;
-    let st = verify_npkg_structural_bytes(npkg_bytes)?;
-    let msg = |v2: bool| {
+    let st = verify_npkg_structural_bytes(b)?;
+    let msg = |v2| {
         if v2 {
             st.canonical_lms_signing_message_v2()
         } else {
@@ -1004,13 +983,13 @@ pub fn verify_npkg_container_bytes<'a>(
     };
     let lms = |pk, sig, v2| {
         verify_lms_signature(pk, sig, &msg(v2))
-            .map(NpkgAuthVerdict::LmsVerified)
-            .map_err(|e| cerr(K::LmsSignatureInvalid, format!("LMS: {e}")))
+            .map(Verd::LmsVerified)
+            .map_err(|e| cerr!(K::LmsSignatureInvalid, format!("LMS: {e}")))
     };
     let hss = |pk, sig, v2| {
         verify_hss_signature(pk, &msg(v2), sig)
-            .map(NpkgAuthVerdict::HssVerified)
-            .map_err(|e| cerr(K::LmsSignatureInvalid, format!("HSS: {e}")))
+            .map(Verd::HssVerified)
+            .map_err(|e| cerr!(K::LmsSignatureInvalid, format!("HSS: {e}")))
     };
     let auth_verdict = match auth {
         A::KeylessBlake3Pin {
@@ -1036,7 +1015,7 @@ pub fn verify_npkg_container_bytes<'a>(
                 req_c!(e.is_none_or(|x| ct_root_eq(a, x)), k, "pin mismatch");
                 Ok(())
             })?;
-            NpkgAuthVerdict::KeylessBlake3Pin
+            Verd::KeylessBlake3Pin
         }
         A::PinnedLmsSignature { pubkey, signature } => lms(pubkey, signature, false)?,
         A::PinnedLmsSignatureV2 { pubkey, signature } => lms(pubkey, signature, true)?,
