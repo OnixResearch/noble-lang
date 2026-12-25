@@ -18,6 +18,11 @@ use alloc::{
 };
 use core::fmt;
 
+use noble_pcc_elf_core::tcb_parsers::reflective_promotion_core::{
+    verify_dependency_cut_ablation, verify_reflective_promotion_gain, verify_why_provenance_record,
+    CoreReflectiveError, VerifiedDepCutAblationWitness, VerifiedPromotionGainWitness,
+    VerifiedWhyProvenanceWitness,
+};
 use serde::{Deserialize, Serialize};
 
 /// Canonical schema identifier for reflective `$ why` provenance records.
@@ -217,6 +222,10 @@ fn is_valid_lower_hex64(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn is_nonzero_lower_hex64(value: &str) -> bool {
+    is_valid_lower_hex64(value) && value.bytes().any(|b| b != b'0')
+}
+
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -366,10 +375,11 @@ pub fn compute_why_provenance_blake3(record: &ReflectiveWhyProvenance) -> String
     hasher.finalize().to_hex().as_str().to_string()
 }
 
-/// Fail-closed integrity check for a [`ReflectiveWhyProvenance`] record.
+/// Fail-closed integrity check for a [`ReflectiveWhyProvenance`] record, minting a
+/// Verus-verified [`VerifiedWhyProvenanceWitness`].
 pub fn verify_why_provenance_integrity(
     record: &ReflectiveWhyProvenance,
-) -> Result<(), ReflectiveAblationError> {
+) -> Result<VerifiedWhyProvenanceWitness, ReflectiveAblationError> {
     if record.schema != REFLECTIVE_WHY_PROVENANCE_SCHEMA_V1 {
         return Err(ReflectiveAblationError::new(
             E_WHY_PROVENANCE_SCHEMA_INVALID,
@@ -394,12 +404,6 @@ pub fn verify_why_provenance_integrity(
         return Err(ReflectiveAblationError::new(
             E_WHY_PROVENANCE_EMPTY_FIELD,
             "reflective why provenance contains an empty required text field",
-        ));
-    }
-    if record.copies == 0 {
-        return Err(ReflectiveAblationError::new(
-            E_WHY_PROVENANCE_EMPTY_FIELD,
-            "reflective why provenance `copies` must be >= 1",
         ));
     }
     if record.recommended_action != ACTION_PROMOTE_STORE_NODE
@@ -441,7 +445,37 @@ pub fn verify_why_provenance_integrity(
             ),
         ));
     }
-    Ok(())
+    verify_why_provenance_record(
+        is_nonzero_lower_hex64(&record.spec_id),
+        is_nonzero_lower_hex64(&record.provenance_blake3),
+        record.copies,
+        record.est_removable_non_ws_bytes,
+        !record.motivating_friction.trim().is_empty(),
+        !record.counterexample_if_removed.trim().is_empty(),
+    )
+    .map_err(|err| {
+        let code = match err {
+            CoreReflectiveError::ZeroSpecDigest | CoreReflectiveError::ZeroReceiptDigest => {
+                E_WHY_PROVENANCE_HEX_INVALID
+            }
+            CoreReflectiveError::InsufficientCopies
+            | CoreReflectiveError::NotStrictlySubtractive
+            | CoreReflectiveError::MissingWhyEvidence
+            | CoreReflectiveError::ZeroCalleeDigest
+            | CoreReflectiveError::IrrelevantAblationCacheMiss
+            | CoreReflectiveError::IrrelevantAblationLeanNotStripped
+            | CoreReflectiveError::IrrelevantAblationOutputDiverged
+            | CoreReflectiveError::RequiredDepTamperNotRejected
+            | CoreReflectiveError::RequiredDepMissingNotRejected
+            | CoreReflectiveError::DifferentialParityFailed
+            | CoreReflectiveError::CtLevelDowngraded
+            | CoreReflectiveError::StackBoundExceeded => E_WHY_PROVENANCE_EMPTY_FIELD,
+        };
+        ReflectiveAblationError::new(
+            code,
+            format!("Verus reflective_promotion_core rejected $ why provenance: {err:?}"),
+        )
+    })
 }
 
 /// Compute the canonical 64-char lowercase BLAKE3 digest for a [`DependencyCutAblationReceipt`].
@@ -507,10 +541,11 @@ pub fn compute_ablation_receipt_blake3(receipt: &DependencyCutAblationReceipt) -
     hasher.finalize().to_hex().as_str().to_string()
 }
 
-/// Fail-closed integrity check for a [`DependencyCutAblationReceipt`].
+/// Fail-closed integrity check for a [`DependencyCutAblationReceipt`], minting a
+/// Verus-verified [`VerifiedDepCutAblationWitness`].
 pub fn verify_ablation_receipt_integrity(
     receipt: &DependencyCutAblationReceipt,
-) -> Result<(), ReflectiveAblationError> {
+) -> Result<VerifiedDepCutAblationWitness, ReflectiveAblationError> {
     if receipt.schema != STORE_ABLATION_RECEIPT_SCHEMA_V1 {
         return Err(ReflectiveAblationError::new(
             E_ABLATION_RECEIPT_INVALID,
@@ -536,7 +571,27 @@ pub fn verify_ablation_receipt_integrity(
             ),
         ));
     }
-    Ok(())
+    if !receipt.invariant_holds {
+        return Err(ReflectiveAblationError::new(
+            E_ABLATION_RECEIPT_INVALID,
+            "ablation receipt invariant_holds is false",
+        ));
+    }
+    verify_dependency_cut_ablation(
+        is_nonzero_lower_hex64(&receipt.spec_id),
+        is_nonzero_lower_hex64(&receipt.receipt_blake3),
+        receipt.irrelevant_ablation_cache_hit,
+        receipt.irrelevant_ablation_lean_stripped,
+        receipt.irrelevant_ablation_output_eq,
+        receipt.required_dep_tamper_rejected,
+        receipt.required_dep_missing_rejected,
+    )
+    .map_err(|err| {
+        ReflectiveAblationError::new(
+            E_ABLATION_RECEIPT_INVALID,
+            format!("Verus reflective_promotion_core rejected ablation receipt: {err:?}"),
+        )
+    })
 }
 
 /// Compute the canonical 64-char lowercase BLAKE3 digest for a [`ReflectiveDiscoveryReport`].
@@ -674,10 +729,11 @@ pub fn compute_promotion_receipt_blake3(receipt: &ReflectivePromotionReceipt) ->
     hasher.finalize().to_hex().as_str().to_string()
 }
 
-/// Fail-closed integrity check for a [`ReflectivePromotionReceipt`].
+/// Fail-closed integrity check for a [`ReflectivePromotionReceipt`], minting a
+/// Verus-verified [`VerifiedPromotionGainWitness`].
 pub fn verify_promotion_receipt_integrity(
     receipt: &ReflectivePromotionReceipt,
-) -> Result<(), ReflectiveAblationError> {
+) -> Result<VerifiedPromotionGainWitness, ReflectiveAblationError> {
     if receipt.schema != REFLECTIVE_PROMOTION_RECEIPT_SCHEMA_V1 {
         return Err(ReflectiveAblationError::new(
             E_PROMOTION_RECEIPT_SCHEMA_INVALID,
@@ -705,12 +761,40 @@ pub fn verify_promotion_receipt_integrity(
             "promotion receipt contains an empty required text field",
         ));
     }
-    if receipt.promoted_non_ws_bytes >= receipt.original_non_ws_bytes
-        || receipt.saved_non_ws_bytes
-            != receipt
-                .original_non_ws_bytes
-                .saturating_sub(receipt.promoted_non_ws_bytes)
-        || receipt.saved_non_ws_bytes == 0
+    let witness = verify_reflective_promotion_gain(
+        is_nonzero_lower_hex64(&receipt.spec_id),
+        is_nonzero_lower_hex64(&receipt.callee_ssa_blake3),
+        is_nonzero_lower_hex64(&receipt.receipt_blake3),
+        receipt.original_non_ws_bytes,
+        receipt.promoted_non_ws_bytes,
+        receipt.differential_vectors_checked > 0 && receipt.differential_parity_passed,
+        0,
+        0,
+        0,
+    )
+    .map_err(|err| {
+        let code = match err {
+            CoreReflectiveError::ZeroSpecDigest
+            | CoreReflectiveError::ZeroCalleeDigest
+            | CoreReflectiveError::ZeroReceiptDigest => E_PROMOTION_RECEIPT_HEX_INVALID,
+            CoreReflectiveError::DifferentialParityFailed => E_PROMOTION_RECEIPT_PARITY_FAILED,
+            CoreReflectiveError::NotStrictlySubtractive
+            | CoreReflectiveError::CtLevelDowngraded
+            | CoreReflectiveError::StackBoundExceeded
+            | CoreReflectiveError::IrrelevantAblationCacheMiss
+            | CoreReflectiveError::IrrelevantAblationLeanNotStripped
+            | CoreReflectiveError::IrrelevantAblationOutputDiverged
+            | CoreReflectiveError::RequiredDepTamperNotRejected
+            | CoreReflectiveError::RequiredDepMissingNotRejected
+            | CoreReflectiveError::InsufficientCopies
+            | CoreReflectiveError::MissingWhyEvidence => E_PROMOTION_RECEIPT_SAVINGS_INVALID,
+        };
+        ReflectiveAblationError::new(
+            code,
+            format!("Verus reflective_promotion_core rejected promotion receipt: {err:?}"),
+        )
+    })?;
+    if receipt.saved_non_ws_bytes != witness.saved_non_ws_bytes()
         || receipt.promoted_lines > receipt.original_lines
         || receipt.saved_lines
             != receipt
@@ -730,12 +814,6 @@ pub fn verify_promotion_receipt_integrity(
             ),
         ));
     }
-    if receipt.differential_vectors_checked == 0 || !receipt.differential_parity_passed {
-        return Err(ReflectiveAblationError::new(
-            E_PROMOTION_RECEIPT_PARITY_FAILED,
-            "promotion receipt requires differential_vectors_checked > 0 and differential_parity_passed == true",
-        ));
-    }
     let expected = compute_promotion_receipt_blake3(receipt);
     if !constant_time_str_eq(&expected, &receipt.receipt_blake3) {
         return Err(ReflectiveAblationError::new(
@@ -746,5 +824,5 @@ pub fn verify_promotion_receipt_integrity(
             ),
         ));
     }
-    Ok(())
+    Ok(witness)
 }
