@@ -3,7 +3,7 @@
 //! 1. Live 3-Node Multi-Hop Iroh QUIC Gossip (`A <-> B <-> C`, A & C never share addresses)
 //! 2. Byzantine Gossip Quarantine (tampered/forged-cost floods rejected & never re-gossiped)
 //! 3. Daemon Crash/Restart Persistence (deterministic EndpointId, slots, docs, peers) & Pinned-Slot GC
-//! 4. Native `verify-package-so --require-replayed` Subprocess Adapter (positive + all fail-closed controls)
+//! 4. Native `verify-npkg --require-replayed` Subprocess Adapter (positive + all fail-closed controls)
 //! 5. CLI `daemon` + `gc` subcommand live subprocess smoke test.
 
 use std::fs;
@@ -26,7 +26,9 @@ use noble_iroh_store::gossip_mesh::{
     send_gossip_message, GossipMeshConfig, GossipMeshNode, GossipWireMessage, PeerExchangePolicy,
     MAX_GOSSIP_HOPS,
 };
-use noble_iroh_store::witness_adapter::{PackageSoWitnessConfig, SubprocessPackageSoVerifier};
+use noble_iroh_store::witness_adapter::{
+    NpkgPubkeySource, NpkgWitnessConfig, SubprocessNpkgVerifier, NPKG_WITNESS_SCHEMA,
+};
 use noble_verify_core::evidence::{
     AdapterSoundnessMeta, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
     EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities, ExecutionModel,
@@ -54,8 +56,12 @@ fn temp_dir(label: &str) -> PathBuf {
 struct StrictTagVerifier;
 
 fn make_test_theorem_ref(name: &str) -> TheoremRef {
-    TheoremRef::new("DaemonTest", name, *blake3::hash(name.as_bytes()).as_bytes())
-        .expect("theorem ref")
+    TheoremRef::new(
+        "DaemonTest",
+        name,
+        *blake3::hash(name.as_bytes()).as_bytes(),
+    )
+    .expect("theorem ref")
 }
 
 fn make_test_research_evidence(
@@ -112,7 +118,9 @@ fn make_test_research_evidence(
         EstablishedProperties {
             return_value: PropertyStatus::Established(make_test_theorem_ref("ret")),
             final_memory: CallerVisibleMemoryObligations {
-                output_bytes_match_source: PropertyStatus::Established(make_test_theorem_ref("out")),
+                output_bytes_match_source: PropertyStatus::Established(make_test_theorem_ref(
+                    "out",
+                )),
                 preservation_outside_write_footprint: PropertyStatus::Established(
                     make_test_theorem_ref("pres"),
                 ),
@@ -137,7 +145,12 @@ fn make_test_research_evidence(
     (ev, stack_b)
 }
 
-fn mint_test_receipt(bundle: &ImplBundle, step_bound: u64, stack_bytes: u64, note: &str) -> AdmissionVerdict {
+fn mint_test_receipt(
+    bundle: &ImplBundle,
+    step_bound: u64,
+    stack_bytes: u64,
+    note: &str,
+) -> AdmissionVerdict {
     let checker_digest = *blake3::hash(b"daemon-test-triple-kernel").as_bytes();
     let (evidence, stack_b) =
         make_test_research_evidence(bundle, checker_digest, Some(step_bound), stack_bytes);
@@ -207,7 +220,13 @@ impl AdmissionVerifierPort for StrictTagVerifier {
     }
 }
 
-fn make_bundle(abi_id: &AbiId, step_bound: u64, stack_bytes: u64, artifact: &[u8], witness: &str) -> ImplBundle {
+fn make_bundle(
+    abi_id: &AbiId,
+    step_bound: u64,
+    stack_bytes: u64,
+    artifact: &[u8],
+    witness: &str,
+) -> ImplBundle {
     ImplBundle::build(ImplBundleParams {
         spec_id: SpecId::from_digest(Blake3Hex32::of_bytes(b"wave15-spec")),
         contract_id: ContractId::from_digest(Blake3Hex32::of_bytes(b"wave15-contract")),
@@ -293,18 +312,30 @@ async fn live_three_node_multihop_iroh_quic_gossip_propagates_and_hotswaps() {
     assert_eq!(node_b.known_peers().unwrap().len(), 2);
 
     // A publishes verified v1 (step_bound=120, stack=64) -> A -> B -> C over real Iroh QUIC!
-    let v1 = make_bundle(&abi_id, 120, 64, b"\x55\x48\x89\xe5\x5d\xc3", "LIVE_TRIPLE_KERNEL_REPLAY_OK");
+    let v1 = make_bundle(
+        &abi_id,
+        120,
+        64,
+        b"\x55\x48\x89\xe5\x5d\xc3",
+        "LIVE_TRIPLE_KERNEL_REPLAY_OK",
+    );
     node_a
         .publish_and_gossip(AuthorId::parse("node-a").unwrap(), &v1)
         .await
         .expect("A publish v1");
 
     // Both B and C must have verified and atomically committed v1!
-    let b_slot_v1 = node_b.current_slot(&abi_id).unwrap().expect("B admitted v1");
+    let b_slot_v1 = node_b
+        .current_slot(&abi_id)
+        .unwrap()
+        .expect("B admitted v1");
     assert_eq!(b_slot_v1.artifact_blake3(), v1.artifact_blake3());
     assert_eq!(b_slot_v1.proven_step_bound_at_min(), 120);
 
-    let c_slot_v1 = node_c.current_slot(&abi_id).unwrap().expect("C admitted v1 via B");
+    let c_slot_v1 = node_c
+        .current_slot(&abi_id)
+        .unwrap()
+        .expect("C admitted v1 via B");
     assert_eq!(c_slot_v1.artifact_blake3(), v1.artifact_blake3());
     assert_eq!(c_slot_v1.proven_step_bound_at_min(), 120);
     assert!(node_b.stats().unwrap().announces_forwarded >= 1);
@@ -318,13 +349,22 @@ async fn live_three_node_multihop_iroh_quic_gossip_propagates_and_hotswaps() {
     );
 
     // A publishes faster verified v2 (step_bound=40, stack=32) -> propagates A -> B -> C and hot-swaps!
-    let v2 = make_bundle(&abi_id, 40, 32, b"\x31\xc0\xc3", "LIVE_TRIPLE_KERNEL_REPLAY_OK");
+    let v2 = make_bundle(
+        &abi_id,
+        40,
+        32,
+        b"\x31\xc0\xc3",
+        "LIVE_TRIPLE_KERNEL_REPLAY_OK",
+    );
     node_a
         .publish_and_gossip(AuthorId::parse("node-a").unwrap(), &v2)
         .await
         .expect("A publish v2");
 
-    let c_slot_v2 = node_c.current_slot(&abi_id).unwrap().expect("C hot-swapped v2");
+    let c_slot_v2 = node_c
+        .current_slot(&abi_id)
+        .unwrap()
+        .expect("C hot-swapped v2");
     assert_eq!(c_slot_v2.artifact_blake3(), v2.artifact_blake3());
     assert_eq!(c_slot_v2.proven_step_bound_at_min(), 40);
 
@@ -396,18 +436,37 @@ async fn byzantine_gossip_quarantine_blocks_tampered_and_forged_cost_and_allows_
     .expect("bind M");
     let m_handle = node_m.spawn_accept_loop();
 
-    node_a.connect_and_hello(node_b.endpoint_addr()).await.unwrap();
-    node_c.connect_and_hello(node_b.endpoint_addr()).await.unwrap();
-    node_m.connect_and_hello(node_b.endpoint_addr()).await.unwrap();
+    node_a
+        .connect_and_hello(node_b.endpoint_addr())
+        .await
+        .unwrap();
+    node_c
+        .connect_and_hello(node_b.endpoint_addr())
+        .await
+        .unwrap();
+    node_m
+        .connect_and_hello(node_b.endpoint_addr())
+        .await
+        .unwrap();
 
     // Step 1: Honest v1 (step_bound=200) propagates A -> B -> C.
-    let v1 = make_bundle(&abi_id, 200, 128, b"\x55\x5d\xc3", "LIVE_TRIPLE_KERNEL_REPLAY_OK");
+    let v1 = make_bundle(
+        &abi_id,
+        200,
+        128,
+        b"\x55\x5d\xc3",
+        "LIVE_TRIPLE_KERNEL_REPLAY_OK",
+    );
     let v1_blob_hash = node_a
         .publish_and_gossip(AuthorId::parse("honest-a").unwrap(), &v1)
         .await
         .expect("A publish v1");
     assert_eq!(
-        node_c.current_slot(&abi_id).unwrap().unwrap().proven_step_bound_at_min(),
+        node_c
+            .current_slot(&abi_id)
+            .unwrap()
+            .unwrap()
+            .proven_step_bound_at_min(),
         200
     );
     let c_received_before_attack = node_c.stats().unwrap().announces_received;
@@ -426,8 +485,12 @@ async fn byzantine_gossip_quarantine_blocks_tampered_and_forged_cost_and_allows_
         stack_bytes: 8,
         hop_ttl: MAX_GOSSIP_HOPS,
     };
-    let attack1_res = send_gossip_message(node_m.endpoint(), node_b.endpoint_addr(), &evil_announce).await;
-    assert!(attack1_res.is_err(), "B must reject unverifiable bundle fail-closed");
+    let attack1_res =
+        send_gossip_message(node_m.endpoint(), node_b.endpoint_addr(), &evil_announce).await;
+    assert!(
+        attack1_res.is_err(),
+        "B must reject unverifiable bundle fail-closed"
+    );
     assert!(
         node_b.is_quarantined(&evil_hash, &abi_id).unwrap(),
         "B must quarantine evil bundle hash"
@@ -443,9 +506,16 @@ async fn byzantine_gossip_quarantine_blocks_tampered_and_forged_cost_and_allows_
         stack_bytes: 128,
         hop_ttl: MAX_GOSSIP_HOPS,
     };
-    let attack2_res =
-        send_gossip_message(node_m.endpoint(), node_b.endpoint_addr(), &forged_cost_announce).await;
-    assert!(attack2_res.is_err(), "B must reject forged-cost gossip announce");
+    let attack2_res = send_gossip_message(
+        node_m.endpoint(),
+        node_b.endpoint_addr(),
+        &forged_cost_announce,
+    )
+    .await;
+    assert!(
+        attack2_res.is_err(),
+        "B must reject forged-cost gossip announce"
+    );
 
     // Verify B quarantined both and NEVER forwarded either to C!
     assert!(node_b.stats().unwrap().announces_quarantined >= 2);
@@ -456,26 +526,48 @@ async fn byzantine_gossip_quarantine_blocks_tampered_and_forged_cost_and_allows_
     );
     assert!(!node_c.blobs().contains_blob(&evil_hash).unwrap());
     assert_eq!(
-        node_b.current_slot(&abi_id).unwrap().unwrap().artifact_blake3(),
+        node_b
+            .current_slot(&abi_id)
+            .unwrap()
+            .unwrap()
+            .artifact_blake3(),
         v1.artifact_blake3()
     );
     assert_eq!(
-        node_c.current_slot(&abi_id).unwrap().unwrap().artifact_blake3(),
+        node_c
+            .current_slot(&abi_id)
+            .unwrap()
+            .unwrap()
+            .artifact_blake3(),
         v1.artifact_blake3()
     );
 
     // Step 4: Honest better bundle v2 (step_bound=50) from A still propagates and upgrades C!
-    let v2 = make_bundle(&abi_id, 50, 32, b"\x31\xc0\xc3", "LIVE_TRIPLE_KERNEL_REPLAY_OK");
+    let v2 = make_bundle(
+        &abi_id,
+        50,
+        32,
+        b"\x31\xc0\xc3",
+        "LIVE_TRIPLE_KERNEL_REPLAY_OK",
+    );
     node_a
         .publish_and_gossip(AuthorId::parse("honest-a").unwrap(), &v2)
         .await
         .expect("A publish v2");
     assert_eq!(
-        node_b.current_slot(&abi_id).unwrap().unwrap().proven_step_bound_at_min(),
+        node_b
+            .current_slot(&abi_id)
+            .unwrap()
+            .unwrap()
+            .proven_step_bound_at_min(),
         50
     );
     assert_eq!(
-        node_c.current_slot(&abi_id).unwrap().unwrap().proven_step_bound_at_min(),
+        node_c
+            .current_slot(&abi_id)
+            .unwrap()
+            .unwrap()
+            .proven_step_bound_at_min(),
         50
     );
 
@@ -527,13 +619,23 @@ async fn daemon_crash_restart_persistence_restores_identity_slots_peers_and_gcs_
     assert_eq!(rec1.valid_committed_slots.len(), 0);
     let original_id = node1.endpoint_id();
 
-    let active_bundle = make_bundle(&abi_id, 77, 48, b"\x48\x31\xc0\xc3", "LIVE_TRIPLE_KERNEL_REPLAY_OK");
+    let active_bundle = make_bundle(
+        &abi_id,
+        77,
+        48,
+        b"\x48\x31\xc0\xc3",
+        "LIVE_TRIPLE_KERNEL_REPLAY_OK",
+    );
     let active_blob_hash = node1
         .publish_and_gossip(AuthorId::parse("self").unwrap(), &active_bundle)
         .await
         .expect("publish active bundle");
     assert_eq!(
-        node1.current_slot(&abi_id).unwrap().unwrap().artifact_blake3(),
+        node1
+            .current_slot(&abi_id)
+            .unwrap()
+            .unwrap()
+            .artifact_blake3(),
         active_bundle.artifact_blake3()
     );
 
@@ -541,7 +643,10 @@ async fn daemon_crash_restart_persistence_restores_identity_slots_peers_and_gcs_
     let orphan_payload = b"orphan-blob-not-pinned-by-slot-or-doc".to_vec();
     let orphan_hash = node1.blobs().put_blob(&orphan_payload).unwrap();
     let stale_blob_tmp = node1.layout().blobs_dir().join(".stale.blob.tmp.4194305.1");
-    let stale_slot_tmp = node1.layout().slots_dir().join(".stale.slot.json.tmp.4194305.2");
+    let stale_slot_tmp = node1
+        .layout()
+        .slots_dir()
+        .join(".stale.slot.json.tmp.4194305.2");
     fs::write(&stale_blob_tmp, b"partial-blob").unwrap();
     fs::write(&stale_slot_tmp, b"partial-slot").unwrap();
 
@@ -562,8 +667,15 @@ async fn daemon_crash_restart_persistence_restores_identity_slots_peers_and_gcs_
     .expect("restart node2");
 
     // Verify deterministic EndpointId, recovered committed slot, persisted doc & peer book!
-    assert_eq!(node2.endpoint_id(), original_id, "EndpointId must survive restart");
-    assert_eq!(rec2.orphan_tmps_removed, 1, "startup recovery must sweep stale slot tmp");
+    assert_eq!(
+        node2.endpoint_id(),
+        original_id,
+        "EndpointId must survive restart"
+    );
+    assert_eq!(
+        rec2.orphan_tmps_removed, 1,
+        "startup recovery must sweep stale slot tmp"
+    );
     assert_eq!(rec2.valid_committed_slots.len(), 1);
     assert_eq!(
         rec2.valid_committed_slots[0].artifact_blake3,
@@ -575,7 +687,10 @@ async fn daemon_crash_restart_persistence_restores_identity_slots_peers_and_gcs_
     );
     assert_eq!(node2.known_peers().unwrap().len(), 1);
     assert_eq!(node2.known_peers().unwrap()[0].id, peer_x_addr.id);
-    assert_eq!(node2.docs().list_impls_for_abi(&abi_id, 16).unwrap().len(), 1);
+    assert_eq!(
+        node2.docs().list_impls_for_abi(&abi_id, 16).unwrap().len(),
+        1
+    );
 
     // Run pinned-slot GC: must retain active blob and delete ONLY the orphan blob + stale blob tmp!
     let gc = node2.run_gc().expect("run gc");
@@ -596,7 +711,10 @@ async fn daemon_crash_restart_persistence_restores_identity_slots_peers_and_gcs_
         .get_blob(&active_blob_hash, 4 * 1024 * 1024)
         .unwrap();
     let recovered_bundle = ImplBundle::from_wire_bytes(&recovered_wire).unwrap();
-    assert_eq!(recovered_bundle.artifact_blake3(), active_bundle.artifact_blake3());
+    assert_eq!(
+        recovered_bundle.artifact_blake3(),
+        active_bundle.artifact_blake3()
+    );
 
     node2.close().await;
     peer_x_handle.abort();
@@ -604,85 +722,94 @@ async fn daemon_crash_restart_persistence_restores_identity_slots_peers_and_gcs_
     let _ = fs::remove_dir_all(&work);
 }
 
-fn make_tagged_so_bundle(abi_id: &AbiId, mode: &str) -> ImplBundle {
+fn make_tagged_npkg_bundle(abi_id: &AbiId, mode: &str) -> ImplBundle {
     make_bundle(
         abi_id,
         60,
         32,
         format!("MODE:{mode}:").as_bytes(),
-        "pkg-so-witness",
+        "npkg-witness",
     )
 }
 
 #[test]
-fn package_so_subprocess_verifier_positive_and_fail_closed_negative_controls() {
-    let work = temp_dir("package-so-verifier");
-    let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-package-so"));
+fn npkg_subprocess_verifier_positive_and_fail_closed_negative_controls() {
+    let work = temp_dir("npkg-verifier");
+    let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-npkg"));
 
     // Write a mock checker that validates exact CLI flags and reads expected identity from --manifest JSON.
-    let checker_path = work.join("mock-pkg-so.sh");
-    let script = r#"#!/usr/bin/env bash
+    let checker_path = work.join("mock-npkg.sh");
+    let hdr_hex = Blake3Hex32::of_bytes(b"npkg-hdr").to_hex();
+    let art_hex = Blake3Hex32::of_bytes(b"npkg-art").to_hex();
+    let so_hex = Blake3Hex32::of_bytes(b"npkg-so").to_hex();
+    let txt_hex = Blake3Hex32::of_bytes(b"npkg-txt").to_hex();
+    let script = format!(
+        r#"#!/usr/bin/env bash
 set -euo pipefail
 SUB="$1"; shift
-if [ "$SUB" != "verify-package-so" ]; then
+if [ "$SUB" != "verify-npkg" ]; then
   exit 2
 fi
-SO_PATH=""
+NPKG_PATH=""
 MANIFEST=""
 SYM_RCPTS=""
 SYM_DIR=""
+PUBKEY_HEX=""
 REQ_REPLAYED=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --so) SO_PATH="$2"; shift 2 ;;
+    --npkg) NPKG_PATH="$2"; shift 2 ;;
     --manifest) MANIFEST="$2"; shift 2 ;;
     --symbol-receipts) SYM_RCPTS="$2"; shift 2 ;;
     --symbol-exports-dir) SYM_DIR="$2"; shift 2 ;;
+    --pubkey-hex) PUBKEY_HEX="$2"; shift 2 ;;
     --require-replayed) REQ_REPLAYED=1; shift 1 ;;
     *) shift 1 ;;
   esac
 done
-if [ "$REQ_REPLAYED" -ne 1 ] || [ -z "$SO_PATH" ] || [ -z "$MANIFEST" ] || [ -z "$SYM_RCPTS" ] || [ -z "$SYM_DIR" ]; then
+if [ "$REQ_REPLAYED" -ne 1 ] || [ -z "$NPKG_PATH" ] || [ -z "$MANIFEST" ] || [ -z "$SYM_RCPTS" ] || [ -z "$SYM_DIR" ] || [ -z "$PUBKEY_HEX" ]; then
   exit 3
 fi
-extract_field() {
+extract_field() {{
   sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$MANIFEST"
-}
-SO_HEX="$(extract_field so_blake3)"
+}}
+NPKG_HEX="$(extract_field npkg_blake3)"
 SPEC_HEX="$(extract_field spec_id)"
 CONTRACT_HEX="$(extract_field contract_id)"
 ABI_HEX="$(extract_field abi_id)"
-MODE="$(cat -- "$SO_PATH" | cut -d: -f2)"
+MODE="$(cat -- "$NPKG_PATH" | cut -d: -f2)"
 case "$MODE" in
   OK)
-    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","proven_execution_bound":{"unit":"inclusive_native_instructions","expr_json":"{\\"op\\":\\"const\\",\\"value\\":\\"60\\"}","execution_model":"x86_64_store_world","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound","theorem_digest":"%s"},"execution_model":"x86_64_store_world","exec_fn":"ExecStoreWorldLinked","peak_stack_fn":"peakStack","verification_mode":"live_option_b_dual_kernel_replayed","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true,"bundle_blake3":"%s"}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX" "$SO_HEX" "$SO_HEX"
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr_hex}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art_hex}","so_blake3":"{so_hex}","exec_text_blake3":"{txt_hex}","exec_text_off":4096,"exec_text_len":4096,"static_stack_bound_bytes":32,"proven_execution_bound":{{"unit":"inclusive_native_instructions","expr_json":"{{\\"op\\":\\"const\\",\\"value\\":\\"60\\"}}","execution_model":"x86_64_store_world","accounting_rule":"inclusive_native_insn_count","theorem_ref":"NobleCert.step_bound","theorem_digest":"%s"}},"execution_model":"x86_64_store_world","exec_fn":"ExecStoreWorldLinked","peak_stack_fn":"peakStack","exported_symbol_count":3,"verified_symbol_count":3,"symbol_receipts":{{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$NPKG_HEX" "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$NPKG_HEX"
     exit 0
     ;;
   OFFLINE)
-    printf '{"status":"offline_symbol_receipts_format_validated","admitted":false,"verified":false,"live_replayed":false,"independent_kernel_verified":false,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":false}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
+    printf '{{"schema":"{schema}","status":"verified_static_unreplayed","admitted":false,"verified":false,"live_replayed":false,"independent_kernel_verified":false,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr_hex}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art_hex}","so_blake3":"{so_hex}","exec_text_blake3":"{txt_hex}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":3,"verified_symbol_count":3,"symbol_receipts":{{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":false}}}}\n' "$NPKG_HEX" "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX"
     exit 0
     ;;
   NOT_REPLAYED)
-    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":false,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":false}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":false,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr_hex}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art_hex}","so_blake3":"{so_hex}","exec_text_blake3":"{txt_hex}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":3,"verified_symbol_count":3,"symbol_receipts":{{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":false}}}}\n' "$NPKG_HEX" "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX"
     exit 0
     ;;
   UNVERIFIED_TEXT)
-    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":64,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":64,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr_hex}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art_hex}","so_blake3":"{so_hex}","exec_text_blake3":"{txt_hex}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":3,"verified_symbol_count":3,"symbol_receipts":{{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$NPKG_HEX" "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX"
     exit 0
     ;;
   MISMATCH_HASH)
-    printf '{"status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"0000000000000000000000000000000000000000000000000000000000000000","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX"
+    printf '{{"schema":"{schema}","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"0000000000000000000000000000000000000000000000000000000000000000","header_blake3":"{hdr_hex}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art_hex}","so_blake3":"{so_hex}","exec_text_blake3":"{txt_hex}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":3,"verified_symbol_count":3,"symbol_receipts":{{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX"
     exit 0
     ;;
   DUP_KEY)
-    printf '{"status":"rejected","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"spec_id":"%s","contract_id":"%s","abi_id":"%s","so_blake3":"%s","symbol_receipts":{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}\n' "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX" "$SO_HEX"
+    printf '{{"schema":"{schema}","status":"rejected","status":"verified_live_replayed","verification_depth":"spec_verified","admitted":true,"verified":true,"live_replayed":true,"independent_kernel_verified":true,"unverified_text_bytes":0,"wx_clean":true,"npkg_blake3":"%s","header_blake3":"{hdr_hex}","spec_id":"%s","contract_id":"%s","abi_id":"%s","artifact_blake3":"{art_hex}","so_blake3":"{so_hex}","exec_text_blake3":"{txt_hex}","exec_text_off":4096,"exec_text_len":4096,"exported_symbol_count":3,"verified_symbol_count":3,"symbol_receipts":{{"exported_symbol_count":3,"verified_symbol_count":3,"all_exported_symbols_bound":true,"live_replayed":true}}}}\n' "$NPKG_HEX" "$SPEC_HEX" "$CONTRACT_HEX" "$ABI_HEX"
     exit 0
     ;;
   *)
     exit 1
     ;;
 esac
-"#;
+"#,
+        schema = NPKG_WITNESS_SCHEMA,
+    );
     fs::write(&checker_path, script).unwrap();
     let mut perms = fs::metadata(&checker_path).unwrap().permissions();
     perms.set_mode(0o755);
@@ -700,34 +827,41 @@ esac
             "spec_id": b.spec_id().to_hex(),
             "contract_id": b.contract_id().to_hex(),
             "abi_id": b.abi_id().to_hex(),
-            "so_blake3": b.artifact_blake3().to_hex(),
+            "npkg_blake3": b.artifact_blake3().to_hex(),
             "static_stack_bound_bytes": stack_bytes,
         });
         fs::write(&manifest_path, serde_json::to_vec(&json).unwrap()).unwrap();
     };
 
-    let verifier = SubprocessPackageSoVerifier::new(PackageSoWitnessConfig {
+    let verifier = SubprocessNpkgVerifier::new(NpkgWitnessConfig {
         binary_path: checker_path,
-        manifest_path: manifest_path.clone(),
-        lms_pubkey_hex: "00".repeat(32),
-        symbol_receipts_path: receipts_path.clone(),
-        symbol_exports_dir: exports_dir.clone(),
+        pubkey: NpkgPubkeySource::PubkeyHex("00".repeat(32)),
+        manifest_path: Some(manifest_path.clone()),
+        symbol_receipts_path: Some(receipts_path.clone()),
+        symbol_exports_dir: Some(exports_dir.clone()),
         lean_bin: None,
         nanoda_bin: None,
         con_ron_bin: None,
         leanchecker_paranoid_bin: None,
+        base_ndjson_path: None,
+        base_closure_blake3: None,
+        admission_policy_path: None,
+        require_con_ron: false,
         timeout_ms: 10_000,
         staging_dir: staging_dir.clone(),
     });
 
     // Positive control: verified_live_replayed + all symbols bound + 0 unverified text -> admitted!
-    let ok_bundle = make_tagged_so_bundle(&abi_id, "OK");
+    let ok_bundle = make_tagged_npkg_bundle(&abi_id, "OK");
     write_manifest(&ok_bundle, 32);
     let mut engine = WorldStoreSyncEngine::new();
     engine.subscribe(abi_id.clone());
     let mut slots = AtomicFsSlotTable::new(work.join("slots")).unwrap();
     let ok_swap = engine.verify_and_admit_bundle(ok_bundle.clone(), &verifier, &mut slots);
-    assert!(ok_swap.is_ok(), "live replayed verify-package-so must admit: {ok_swap:?}");
+    assert!(
+        ok_swap.is_ok(),
+        "live replayed verify-npkg must admit: {ok_swap:?}"
+    );
     assert_eq!(
         slots.current_slot(&abi_id).unwrap().artifact_blake3(),
         ok_bundle.artifact_blake3()
@@ -738,11 +872,11 @@ esac
         ("OFFLINE", "E_UNREPLAYED_STATUS"),
         ("NOT_REPLAYED", "E_WITNESS_NOT_ADMITTED"),
         ("UNVERIFIED_TEXT", "E_WITNESS_UNVERIFIED_TEXT_BYTES"),
-        ("MISMATCH_HASH", "E_WITNESS_SO_HASH_MISMATCH"),
+        ("MISMATCH_HASH", "E_WITNESS_NPKG_HASH_MISMATCH"),
         ("DUP_KEY", "E_WITNESS_JSON_STRUCTURE"),
     ];
     for (mode, expected_code) in neg_cases {
-        let bad_bundle = make_tagged_so_bundle(&abi_id, mode);
+        let bad_bundle = make_tagged_npkg_bundle(&abi_id, mode);
         write_manifest(&bad_bundle, 32);
         let verdict = verifier.verify_bundle(&bad_bundle);
         assert!(
@@ -753,31 +887,39 @@ esac
 
     // Real noble-witness-check binary fail-closed negative control if available in Cargo target dir.
     let candidate_bins: Vec<PathBuf> = [
-        std::env::var_os("CARGO_TARGET_DIR").map(|d| PathBuf::from(d).join("release/noble-witness-check")),
-        Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/noble-witness-check")),
+        std::env::var_os("CARGO_TARGET_DIR")
+            .map(|d| PathBuf::from(d).join("release/noble-witness-check")),
+        Some(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/release/noble-witness-check"),
+        ),
     ]
     .into_iter()
     .flatten()
     .collect();
     if let Some(real_witness_bin) = candidate_bins.into_iter().find(|p| p.is_file()) {
-        let real_verifier = SubprocessPackageSoVerifier::new(PackageSoWitnessConfig {
+        let real_verifier = SubprocessNpkgVerifier::new(NpkgWitnessConfig {
             binary_path: real_witness_bin,
-            manifest_path: manifest_path.clone(),
-            lms_pubkey_hex: "00".repeat(32),
-            symbol_receipts_path: receipts_path,
-            symbol_exports_dir: exports_dir,
+            pubkey: NpkgPubkeySource::PubkeyHex("00".repeat(32)),
+            manifest_path: Some(manifest_path.clone()),
+            symbol_receipts_path: Some(receipts_path),
+            symbol_exports_dir: Some(exports_dir),
             lean_bin: None,
             nanoda_bin: None,
             con_ron_bin: None,
             leanchecker_paranoid_bin: None,
+            base_ndjson_path: None,
+            base_closure_blake3: None,
+            admission_policy_path: None,
+            require_con_ron: false,
             timeout_ms: 10_000,
             staging_dir,
         });
-        let bogus_so_bundle = make_bundle(&abi_id, 10, 16, b"not-a-valid-elf-so", "witness");
-        let verdict = real_verifier.verify_bundle(&bogus_so_bundle);
+        let bogus_npkg_bundle = make_bundle(&abi_id, 10, 16, b"not-a-valid-npkg", "witness");
+        let verdict = real_verifier.verify_bundle(&bogus_npkg_bundle);
         assert!(
             matches!(verdict, AdmissionVerdict::Rejected { ref code, .. } if code == "E_WITNESS_NONZERO_EXIT"),
-            "real noble-witness-check must fail closed on bogus .so, got {verdict:?}"
+            "real noble-witness-check must fail closed on bogus .npkg, got {verdict:?}"
         );
     }
 
@@ -792,7 +934,13 @@ fn cli_daemon_ready_shutdown_and_gc_receipt_smoke() {
     let bundle_path = work.join("v1.bundle.json");
     let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"abi-cli-daemon"));
 
-    let v1 = make_bundle(&abi_id, 90, 64, b"\x31\xc0\xc3", "LIVE_TRIPLE_KERNEL_REPLAY_OK");
+    let v1 = make_bundle(
+        &abi_id,
+        90,
+        64,
+        b"\x31\xc0\xc3",
+        "LIVE_TRIPLE_KERNEL_REPLAY_OK",
+    );
     fs::write(&bundle_path, v1.to_wire_bytes().unwrap()).unwrap();
 
     let bin = env!("CARGO_BIN_EXE_noble-iroh-store");
@@ -862,18 +1010,21 @@ fn cli_daemon_ready_shutdown_and_gc_receipt_smoke() {
     assert_eq!(gc_val["status"], "gc_complete");
     assert_eq!(gc_val["retained_blobs"], 1);
     assert_eq!(gc_val["deleted_blobs"], 1);
-    assert_eq!(gc_val["reclaimed_bytes"], b"cli-gc-orphan-blob".len() as u64);
+    assert_eq!(
+        gc_val["reclaimed_bytes"],
+        b"cli-gc-orphan-blob".len() as u64
+    );
     assert!(!blobs.contains_blob(&orphan_hash).unwrap());
 
     let _ = fs::remove_dir_all(&work);
 }
 
-struct BoundAwarePackageSoVerifier;
+struct BoundAwareNpkgVerifier;
 
-impl AdmissionVerifierPort for BoundAwarePackageSoVerifier {
+impl AdmissionVerifierPort for BoundAwareNpkgVerifier {
     fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
-        if bundle.witness_payload() == "PACKAGE_SO_BOUNDLESS" {
-            let checker_digest = *blake3::hash(b"package-so-checker").as_bytes();
+        if bundle.witness_payload() == "NPKG_BOUNDLESS" {
+            let checker_digest = *blake3::hash(b"npkg-checker").as_bytes();
             let (research, _) = make_test_research_evidence(
                 bundle,
                 checker_digest,
@@ -882,7 +1033,7 @@ impl AdmissionVerifierPort for BoundAwarePackageSoVerifier {
             );
             return AdmissionVerdict::ResearchOnly {
                 code: "E_ADMISSION_BOUND_REQUIRED".to_string(),
-                reason: "package-so lacks certified execution-bound proof".to_string(),
+                reason: "npkg lacks certified execution-bound proof".to_string(),
                 evidence: Box::new(research),
             };
         }
@@ -890,18 +1041,18 @@ impl AdmissionVerifierPort for BoundAwarePackageSoVerifier {
             bundle,
             bundle.claimed_step_bound(),
             bundle.claimed_stack_bytes(),
-            "package-so-live-verified",
+            "npkg-live-verified",
         )
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn audit_w15_p1_a_and_p2_a_package_so_gossip_admits_bounded_rejects_boundless_and_gc_preserves_live_slot_tmp() {
+async fn audit_w15_p1_a_and_p2_a_npkg_gossip_admits_bounded_rejects_boundless_and_gc_preserves_live_slot_tmp(
+) {
     let dir_a = temp_dir("p1a-node-a");
     let dir_b = temp_dir("p1a-node-b");
     let abi_id = AbiId::parse_hex(&"ab".repeat(32)).unwrap();
-    let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> =
-        Arc::new(BoundAwarePackageSoVerifier);
+    let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> = Arc::new(BoundAwareNpkgVerifier);
 
     let (node_a, _) = GossipMeshNode::open_and_bind(
         GossipMeshConfig {
@@ -932,27 +1083,27 @@ async fn audit_w15_p1_a_and_p2_a_package_so_gossip_admits_bounded_rejects_boundl
     node_b.gossip_round().await.expect("node_b gossip round");
     node_a.gossip_round().await.expect("node_a gossip round");
 
-    // Step 6: A boundless package-so bundle (ResearchOnly) MUST NOT install on peer B!
-    let boundless_pkg = make_bundle(&abi_id, 16, 64, b"\x90\x90\xc3", "PACKAGE_SO_BOUNDLESS");
+    // Step 6: A boundless npkg bundle (ResearchOnly) MUST NOT install on peer B!
+    let boundless_pkg = make_bundle(&abi_id, 16, 64, b"\x90\x90\xc3", "NPKG_BOUNDLESS");
     let _ = node_a
         .publish_and_gossip(AuthorId::parse("node-a").unwrap(), &boundless_pkg)
         .await;
     assert!(
         node_b.current_slot(&abi_id).unwrap().is_none(),
-        "boundless ResearchOnly package-so MUST NOT be admitted to a slot over gossip"
+        "boundless ResearchOnly npkg MUST NOT be admitted to a slot over gossip"
     );
 
-    // Real finite-bound package-so bundle IS admitted cleanly on peer B!
-    let pkg = make_bundle(&abi_id, 128, 256, b"\x90\xc3", "PACKAGE_SO_LIVE");
+    // Real finite-bound npkg bundle IS admitted cleanly on peer B!
+    let pkg = make_bundle(&abi_id, 128, 256, b"\x90\xc3", "NPKG_LIVE");
     node_a
         .publish_and_gossip(AuthorId::parse("node-a").unwrap(), &pkg)
         .await
-        .expect("publish_and_gossip package-so bundle");
+        .expect("publish_and_gossip npkg bundle");
 
     let b_slot = node_b
         .current_slot(&abi_id)
         .unwrap()
-        .expect("peer B must admit honest bounded package-so bundle over gossip");
+        .expect("peer B must admit honest bounded npkg bundle over gossip");
     assert_eq!(b_slot.artifact_blake3(), pkg.artifact_blake3());
     assert_eq!(b_slot.proven_step_bound_at_min(), 128);
 

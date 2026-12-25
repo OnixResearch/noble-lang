@@ -1,12 +1,11 @@
 #![forbid(unsafe_code)]
 //! Subprocess boundary adapters bridging `AdmissionVerifierPort` to `noble-witness-check`.
 //!
-//! Supports all three live-replayed subprocess verification modes:
+//! Supports both live-replayed subprocess verification modes:
 //! 1. `SubprocessNpkgVerifier` (`verify-npkg --require-replayed`)
-//! 2. `SubprocessPackageSoVerifier` (`verify-package-so --require-replayed`)
-//! 3. `SubprocessWitnessVerifier` (`verify-option-b-export --nonvacuous-theorem ... --live-replay`)
+//! 2. `SubprocessWitnessVerifier` (`verify-option-b-export --nonvacuous-theorem ... --live-replay`)
 //!
-//! Structural Step 6 guarantees across ALL THREE adapters:
+//! Structural Step 6 guarantees across BOTH adapters:
 //! - ZERO `u64::MAX` step-bound placeholders.
 //! - Every adapter routes strictly through `ConsumerAdmissionPolicy::authorize` ->
 //!   `AdmissionCapability` -> `AdmissionReceipt::from_capability`.
@@ -29,8 +28,8 @@ use noble_verify_core::evidence::{
     AdapterSoundnessMeta, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
     EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities, ExecutionModel,
     ProofScope, PropertyStatus, ReleaseProfile, ResearchEvidence, ResourceObserverKind,
-    SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef,
-    E_ADMISSION_BOUND_REQUIRED, E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
+    SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef, E_ADMISSION_BOUND_REQUIRED,
+    E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
 };
 use noble_verify_core::release_receipt_wire::{
     ReleaseReceiptWireV2, RELEASE_RECEIPT_DIGEST_DOMAIN, RELEASE_RECEIPT_SCHEMA,
@@ -86,7 +85,7 @@ const CHECKER_TOOLCHAIN_DIGEST_DOMAIN: &[u8] = b"noble-checker-toolchain-digest/
 /// Permitted canonical Lean axioms (zero `sorryAx`, zero `Lean.ofReduceBool`).
 const PERMITTED_LEAN_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 
-/// Default pinned checker digest for `.npkg` / `.so` subprocess adapters when caller does not
+/// Default pinned checker digest for `.npkg` subprocess adapters when caller does not
 /// supply a custom pin.
 pub fn default_witness_checker_digest() -> [u8; 32] {
     *blake3::hash(b"noble-witness-check-pinned-adapter/v1").as_bytes()
@@ -135,10 +134,7 @@ impl AdapterAvailability {
     pub const fn is_available(self) -> bool {
         match self {
             Self::Available => true,
-            Self::Quarantined {
-                code: _,
-                reason: _,
-            } => false,
+            Self::Quarantined { code: _, reason: _ } => false,
         }
     }
 
@@ -151,8 +147,8 @@ impl AdapterAvailability {
 pub const MAX_WITNESS_STDOUT_BYTES: usize = 1024 * 1024;
 /// Hard cap on stderr bytes read from a `noble-witness-check` subprocess (256 KiB).
 pub const MAX_WITNESS_STDERR_BYTES: usize = 256 * 1024;
-/// Hard cap on LMS-signed manifest bytes read in `verify-package-so` / Option B mode (256 KiB).
-const MAX_PACKAGE_SO_MANIFEST_BYTES: usize = 256 * 1024;
+/// Hard cap on LMS-signed manifest bytes read in Option B mode (256 KiB).
+const MAX_OPTION_B_MANIFEST_BYTES: usize = 256 * 1024;
 /// Hard cap on `--pubkey-json` file bytes read in `verify-npkg` mode (16 KiB).
 const MAX_NPKG_PUBKEY_JSON_BYTES: usize = 16 * 1024;
 /// Hard cap on out-of-band Option B Lean 4.35 NDJSON export files (128 MiB).
@@ -195,22 +191,6 @@ pub struct WitnessCheckConfig {
     pub admission_policy: ConsumerAdmissionPolicy,
     pub required_profile: ReleaseProfile,
     pub lean_bin: Option<PathBuf>,
-    pub timeout_ms: u64,
-    pub staging_dir: PathBuf,
-}
-
-/// Configuration for invoking out-of-tree `noble-witness-check verify-package-so --require-replayed`.
-#[derive(Debug, Clone)]
-pub struct PackageSoWitnessConfig {
-    pub binary_path: PathBuf,
-    pub manifest_path: PathBuf,
-    pub lms_pubkey_hex: String,
-    pub symbol_receipts_path: PathBuf,
-    pub symbol_exports_dir: PathBuf,
-    pub lean_bin: Option<PathBuf>,
-    pub nanoda_bin: Option<PathBuf>,
-    pub con_ron_bin: Option<PathBuf>,
-    pub leanchecker_paranoid_bin: Option<PathBuf>,
     pub timeout_ms: u64,
     pub staging_dir: PathBuf,
 }
@@ -294,50 +274,6 @@ struct NpkgStdoutWire {
     exec_fn: Option<String>,
     peak_stack_fn: Option<String>,
     isa_required: Option<IsaTarget>,
-}
-
-/// Untrusted JSON nested `symbol_receipts` summary parsed from `verify-package-so` stdout.
-#[derive(Debug, Deserialize)]
-struct PackageSoSymbolReceiptsWire {
-    exported_symbol_count: usize,
-    verified_symbol_count: Option<usize>,
-    replayed_symbol_count: Option<usize>,
-    all_exported_symbols_bound: bool,
-    live_replayed: bool,
-    bundle_blake3: Option<String>,
-}
-
-/// Untrusted JSON output wire struct parsed from `noble-witness-check verify-package-so` stdout.
-#[derive(Debug, Deserialize)]
-struct PackageSoStdoutWire {
-    status: String,
-    verification_depth: Option<String>,
-    admitted: bool,
-    verified: bool,
-    live_replayed: bool,
-    independent_kernel_verified: bool,
-    unverified_text_bytes: u64,
-    wx_clean: bool,
-    spec_id: String,
-    contract_id: String,
-    abi_id: String,
-    so_blake3: String,
-    static_stack_bound_bytes: Option<u64>,
-    verification_mode: Option<String>,
-    symbol_receipts: Option<PackageSoSymbolReceiptsWire>,
-    proven_step_bound: Option<u64>,
-    proven_execution_bound: Option<CertifiedBoundWire>,
-    execution_model: Option<String>,
-    exec_fn: Option<String>,
-    peak_stack_fn: Option<String>,
-    isa_required: Option<IsaTarget>,
-}
-
-/// Minimal field subset extracted from the LMS-signed package manifest BEFORE handing
-/// an immutable staged copy to `noble-witness-check verify-package-so`.
-#[derive(Debug, Deserialize)]
-struct PackageSoManifestStackWire {
-    static_stack_bound_bytes: u64,
 }
 
 /// Minimal field subset extracted from the LMS-signed `SpecProfileManifest` BEFORE handing
@@ -810,54 +746,43 @@ fn authorize_adapter_evidence(input: AdapterAuthorizationInput<'_>) -> Admission
             .map_err(|e| (e.code.to_string(), e.message))
     };
 
-    let (
-        t_entry,
-        t_ret,
-        t_out,
-        t_pres,
-        t_frame,
-        t_ss,
-        t_rs,
-        t_rd,
-        t_spec,
-        t_term,
-        t_acc,
-        t_abi,
-    ) = match (
-        mk_thm("entry_nonvacuous"),
-        mk_thm("return_value"),
-        mk_thm("output_bytes"),
-        mk_thm("preservation"),
-        mk_thm("private_frame"),
-        mk_thm("stack_safety"),
-        mk_thm("return_slot"),
-        mk_thm("region_disjoint"),
-        mk_thm("spec_agreement"),
-        mk_thm("termination"),
-        mk_thm("access_safety"),
-        mk_thm("abi_restoration"),
-    ) {
-        (
-            Ok(a),
-            Ok(b),
-            Ok(c),
-            Ok(d),
-            Ok(e),
-            Ok(f),
-            Ok(g),
-            Ok(h),
-            Ok(i),
-            Ok(j),
-            Ok(k),
-            Ok(l),
-        ) => (a, b, c, d, e, f, g, h, i, j, k, l),
-        _ => {
-            return AdmissionVerdict::Rejected {
-                code: "E_THEOREM_REF_INVALID".to_string(),
-                reason: "failed constructing TheoremRef from non-zero statement digest".to_string(),
-            };
-        }
-    };
+    let (t_entry, t_ret, t_out, t_pres, t_frame, t_ss, t_rs, t_rd, t_spec, t_term, t_acc, t_abi) =
+        match (
+            mk_thm("entry_nonvacuous"),
+            mk_thm("return_value"),
+            mk_thm("output_bytes"),
+            mk_thm("preservation"),
+            mk_thm("private_frame"),
+            mk_thm("stack_safety"),
+            mk_thm("return_slot"),
+            mk_thm("region_disjoint"),
+            mk_thm("spec_agreement"),
+            mk_thm("termination"),
+            mk_thm("access_safety"),
+            mk_thm("abi_restoration"),
+        ) {
+            (
+                Ok(a),
+                Ok(b),
+                Ok(c),
+                Ok(d),
+                Ok(e),
+                Ok(f),
+                Ok(g),
+                Ok(h),
+                Ok(i),
+                Ok(j),
+                Ok(k),
+                Ok(l),
+            ) => (a, b, c, d, e, f, g, h, i, j, k, l),
+            _ => {
+                return AdmissionVerdict::Rejected {
+                    code: "E_THEOREM_REF_INVALID".to_string(),
+                    reason: "failed constructing TheoremRef from non-zero statement digest"
+                        .to_string(),
+                };
+            }
+        };
 
     let spec_bytes = *spec_id.as_digest().as_bytes();
     let exec_evidence = match proven_step_bound {
@@ -1000,26 +925,6 @@ impl SubprocessWitnessVerifier {
     }
 }
 
-/// Real subprocess verifier calling `noble-witness-check verify-package-so --require-replayed`.
-#[derive(Debug, Clone)]
-pub struct SubprocessPackageSoVerifier {
-    config: PackageSoWitnessConfig,
-}
-
-impl SubprocessPackageSoVerifier {
-    pub fn new(config: PackageSoWitnessConfig) -> Self {
-        Self { config }
-    }
-
-    pub const fn availability() -> AdapterAvailability {
-        AdapterAvailability::Available
-    }
-
-    pub const fn status(&self) -> AdapterAvailability {
-        Self::availability()
-    }
-}
-
 /// Real subprocess verifier calling `noble-witness-check verify-npkg --require-replayed`.
 #[derive(Debug, Clone)]
 pub struct SubprocessNpkgVerifier {
@@ -1053,7 +958,10 @@ fn cleanup_staged_file(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("failed removing staged file `{}`: {e}", path.display())),
+        Err(e) => Err(format!(
+            "failed removing staged file `{}`: {e}",
+            path.display()
+        )),
     }
 }
 
@@ -1363,10 +1271,7 @@ pub fn parse_option_b_certification_output(
         proven_stack_bytes: manifest_wire.max_stack_bytes,
         exec_fn: config.expected_exec_fn.clone(),
         peak_stack_fn_name: config.peak_stack_fn_name.clone(),
-        entry_precondition: format!(
-            "{} ({})",
-            config.entry_pre_def, config.nonvacuous_theorem
-        ),
+        entry_precondition: format!("{} ({})", config.entry_pre_def, config.nonvacuous_theorem),
         target_offset: 0,
         transitive_deps: config.transitive_deps.clone(),
         checker_digest,
@@ -1393,12 +1298,12 @@ fn mint_adapter_authority(
     policy: &ConsumerAdmissionPolicy,
     statement_blake3: [u8; 32],
 ) -> Result<noble_verify_core::evidence::ConsumerAuthorityToken, AdmissionVerdict> {
-    policy.mint_verified_authority(statement_blake3).map_err(|e| {
-        AdmissionVerdict::Rejected {
+    policy
+        .mint_verified_authority(statement_blake3)
+        .map_err(|e| AdmissionVerdict::Rejected {
             code: e.code.to_string(),
             reason: e.message,
-        }
-    })
+        })
 }
 
 fn build_research_only_verdict(input: MissingMetadataResearchInput<'_>) -> AdmissionVerdict {
@@ -1552,7 +1457,11 @@ fn validate_required_checker_metadata_and_bound(
         }
     };
 
-    let parsed_model = match execution_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let parsed_model = match execution_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw_model) => match parse_execution_model_strict(raw_model) {
             Ok(m) => Some(m),
             Err(reason) => {
@@ -1684,302 +1593,6 @@ fn validate_required_checker_metadata_and_bound(
     }))
 }
 
-/// Strictly validate exit code + stdout JSON from `noble-witness-check verify-package-so --require-replayed`
-/// and route strictly through `ConsumerAdmissionPolicy::authorize` -> `AdmissionCapability`.
-///
-/// - ZERO `u64::MAX` placeholders!
-/// - When the checker record lacks a certified execution bound, returns
-///   `AdmissionVerdict::ResearchOnly` (`E_ADMISSION_BOUND_REQUIRED`), refusing slot admission!
-pub fn parse_package_so_witness_output(
-    exit_code: Option<i32>,
-    stdout: &[u8],
-    bundle: &ImplBundle,
-    verified_manifest_stack_bytes: u64,
-) -> AdmissionVerdict {
-    if exit_code != Some(0) {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_NONZERO_EXIT".to_string(),
-            reason: format!(
-                "noble-witness-check verify-package-so exited with {:?}",
-                exit_code
-            ),
-        };
-    }
-
-    if let Err(err) = reject_duplicate_json_keys(stdout) {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_JSON_STRUCTURE".to_string(),
-            reason: err.to_string(),
-        };
-    }
-
-    let parsed: PackageSoStdoutWire = match serde_json::from_slice(stdout) {
-        Ok(v) => v,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_JSON_PARSE".to_string(),
-                reason: format!("failed to parse verify-package-so JSON: {err}"),
-            };
-        }
-    };
-
-    let PackageSoStdoutWire {
-        status,
-        verification_depth,
-        admitted,
-        verified,
-        live_replayed,
-        independent_kernel_verified,
-        unverified_text_bytes,
-        wx_clean,
-        spec_id,
-        contract_id,
-        abi_id,
-        so_blake3,
-        static_stack_bound_bytes,
-        verification_mode,
-        symbol_receipts,
-        proven_step_bound,
-        proven_execution_bound,
-        execution_model,
-        exec_fn,
-        peak_stack_fn,
-        isa_required,
-    } = parsed;
-
-    if status == "offline_symbol_receipts_format_validated"
-        || status == "format_validated_unreplayed"
-        || status == "authenticated_unreplayed"
-    {
-        return AdmissionVerdict::Rejected {
-            code: "E_UNREPLAYED_STATUS".to_string(),
-            reason: format!("offline/unreplayed status `{status}` cannot be admitted"),
-        };
-    }
-
-    let is_statement_checked_unadmitted =
-        status == "statement_checked_unadmitted" && live_replayed && independent_kernel_verified;
-    let is_certified_live_replayed = status == "verified_live_replayed"
-        && verification_depth.as_deref() == Some("spec_verified")
-        && admitted
-        && verified
-        && live_replayed
-        && independent_kernel_verified;
-
-    if !is_statement_checked_unadmitted && !is_certified_live_replayed {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_NOT_ADMITTED".to_string(),
-            reason: format!(
-                "verify-package-so did not grant live-replayed admission (status={status}, admitted={admitted}, verified={verified}, live_replayed={live_replayed}, independent_kernel_verified={independent_kernel_verified})"
-            ),
-        };
-    }
-
-    if unverified_text_bytes != 0 {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_UNVERIFIED_TEXT_BYTES".to_string(),
-            reason: format!(
-                "verify-package-so reported non-zero unverified_text_bytes={unverified_text_bytes}"
-            ),
-        };
-    }
-
-    if !wx_clean {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_WX_VIOLATION".to_string(),
-            reason: "verify-package-so reported wx_clean=false".to_string(),
-        };
-    }
-
-    let checked_so_hash = match Blake3Hex32::parse_hex(&so_blake3) {
-        Ok(h) => h,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_BAD_ARTIFACT_HASH".to_string(),
-                reason: err.to_string(),
-            };
-        }
-    };
-    if &checked_so_hash != bundle.artifact_blake3() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_SO_HASH_MISMATCH".to_string(),
-            reason: format!(
-                "checker so_blake3 `{}` != bundle artifact_blake3 `{}`",
-                checked_so_hash.to_hex(),
-                bundle.artifact_blake3().to_hex()
-            ),
-        };
-    }
-
-    let checked_spec = match SpecId::parse_hex(&spec_id) {
-        Ok(s) => s,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_SPEC_MISMATCH".to_string(),
-                reason: format!("invalid checker spec_id `{spec_id}`: {err}"),
-            };
-        }
-    };
-    if &checked_spec != bundle.spec_id() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_SPEC_MISMATCH".to_string(),
-            reason: "checker spec_id != bundle spec_id".to_string(),
-        };
-    }
-
-    let checked_contract = match ContractId::parse_hex(&contract_id) {
-        Ok(c) => c,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_CONTRACT_MISMATCH".to_string(),
-                reason: format!("invalid checker contract_id `{contract_id}`: {err}"),
-            };
-        }
-    };
-    if &checked_contract != bundle.contract_id() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_CONTRACT_MISMATCH".to_string(),
-            reason: "checker contract_id != bundle contract_id".to_string(),
-        };
-    }
-
-    let checked_abi = match AbiId::parse_hex(&abi_id) {
-        Ok(a) => a,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_ABI_MISMATCH".to_string(),
-                reason: format!("invalid checker abi_id `{abi_id}`: {err}"),
-            };
-        }
-    };
-    if &checked_abi != bundle.abi_id() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_ABI_MISMATCH".to_string(),
-            reason: "checker abi_id != bundle abi_id".to_string(),
-        };
-    }
-
-    let Some(PackageSoSymbolReceiptsWire {
-        exported_symbol_count,
-        verified_symbol_count,
-        replayed_symbol_count,
-        all_exported_symbols_bound,
-        live_replayed: sr_live_replayed,
-        bundle_blake3: sr_bundle_blake3,
-    }) = symbol_receipts
-    else {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE".to_string(),
-            reason: "verify-package-so output missing symbol_receipts summary".to_string(),
-        };
-    };
-
-    let symbol_count_ok = if is_certified_live_replayed {
-        verified_symbol_count == Some(exported_symbol_count)
-    } else {
-        replayed_symbol_count == Some(exported_symbol_count)
-    };
-    if !all_exported_symbols_bound || exported_symbol_count == 0 || !symbol_count_ok || !sr_live_replayed
-    {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE".to_string(),
-            reason: format!(
-                "symbol_receipts not fully bound & live replayed (bound={all_exported_symbols_bound}, exported={exported_symbol_count}, verified={verified_symbol_count:?}, replayed={replayed_symbol_count:?}, sr_live_replayed={sr_live_replayed})"
-            ),
-        };
-    }
-
-    if let Some(stdout_stack) = static_stack_bound_bytes {
-        if stdout_stack != verified_manifest_stack_bytes {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_STACK_BOUND_MISMATCH".to_string(),
-                reason: format!(
-                    "checker static_stack_bound_bytes ({stdout_stack}) != verified manifest stack bound ({verified_manifest_stack_bytes})"
-                ),
-            };
-        }
-    }
-
-    let checker = default_witness_checker_digest();
-    let policy = match ConsumerAdmissionPolicy::strict(checker) {
-        Ok(p) => p,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: e.code.to_string(),
-                reason: e.message,
-            };
-        }
-    };
-    let stmt_b3 = *blake3::hash(stdout).as_bytes();
-
-    let ValidatedCheckerMetadata {
-        model,
-        bound,
-        theorem_digest: bound_theorem_digest,
-        exec_fn: validated_exec_fn,
-        peak_stack_fn: validated_peak_stack_fn,
-    } = match validate_required_checker_metadata_and_bound(
-        RequiredCheckerMetadataRaw {
-            proven_execution_bound,
-            proven_step_bound,
-            execution_model,
-            exec_fn,
-            peak_stack_fn,
-            is_statement_checked_unadmitted,
-        },
-        bundle,
-        checked_spec.clone(),
-        checked_so_hash.clone(),
-        checker,
-        stmt_b3,
-        &policy,
-    ) {
-        CheckerMetadataOutcome::Valid(v) => *v,
-        CheckerMetadataOutcome::Verdict(verdict) => return verdict,
-    };
-
-    let Some(mode_str) = verification_mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return AdmissionVerdict::Rejected {
-            code: E_ADMISSION_MISSING_CHECKER_METADATA.to_string(),
-            reason: "verify-package-so admitted output missing explicit checker-emitted `verification_mode`"
-                .to_string(),
-        };
-    };
-    let sr_b3 = sr_bundle_blake3.unwrap_or_else(|| "unreported".to_string());
-    let verified_count = verified_symbol_count.unwrap_or(0);
-    let bound_thm_hex = blake3::Hash::from_bytes(bound_theorem_digest).to_hex();
-    let summary = format!(
-        "noble-witness-check:verify-package-so:{mode_str}:syms={verified_count}/{exported_symbol_count}:stack={verified_manifest_stack_bytes}:bundle={sr_b3}:bound_thm={bound_thm_hex}"
-    );
-
-    authorize_adapter_evidence(AdapterAuthorizationInput {
-        bundle,
-        policy: &policy,
-        required_profile: ReleaseProfile::CallableCallee,
-        spec_id: checked_spec,
-        contract_id: checked_contract,
-        abi_id: checked_abi,
-        artifact_blake3: checked_so_hash,
-        required_isa: isa_required.unwrap_or_else(|| bundle.isa_required()),
-        execution_model: model,
-        proven_step_bound: Some(bound),
-        proven_stack_bytes: verified_manifest_stack_bytes,
-        exec_fn: validated_exec_fn,
-        peak_stack_fn_name: validated_peak_stack_fn,
-        entry_precondition: "PackageSo.lms_manifest_entry_pre".to_string(),
-        target_offset: 0,
-        transitive_deps: Vec::new(),
-        checker_digest: checker,
-        statement_blake3: stmt_b3,
-        spec_verified: true,
-        checker_summary: summary,
-    })
-}
-
 fn max_stack_from_npkg_symbols(symbols: &Option<serde_json::Value>) -> Option<u64> {
     let arr = symbols.as_ref()?.as_array()?;
     let mut max_stack: Option<u64> = None;
@@ -2012,7 +1625,10 @@ pub fn parse_npkg_witness_output(
     if exit_code != Some(0) {
         return AdmissionVerdict::Rejected {
             code: "E_WITNESS_NONZERO_EXIT".to_string(),
-            reason: format!("noble-witness-check verify-npkg exited with {:?}", exit_code),
+            reason: format!(
+                "noble-witness-check verify-npkg exited with {:?}",
+                exit_code
+            ),
         };
     }
 
@@ -2107,8 +1723,11 @@ pub fn parse_npkg_witness_output(
 
     // Audit F7: a certified verdict leaves unverified only the bytes outside every symbol
     // span; a statement-only replay verifies no byte, so all of exec_text stays unverified.
-    let expected_unverified =
-        if is_certified_live_replayed { uncovered_text_bytes } else { exec_text_len };
+    let expected_unverified = if is_certified_live_replayed {
+        uncovered_text_bytes
+    } else {
+        exec_text_len
+    };
     if uncovered_text_bytes > exec_text_len || unverified_text_bytes != expected_unverified {
         return AdmissionVerdict::Rejected {
             code: "E_WITNESS_UNVERIFIED_TEXT_BYTES".to_string(),
@@ -2377,7 +1996,7 @@ impl AdmissionVerifierPort for SubprocessWitnessVerifier {
         // Read the LMS-signed manifest ONCE into memory (zero TOCTOU) and stage those exact bytes.
         let manifest_bytes = match read_regular_file_nofollow(
             &self.config.manifest_path,
-            MAX_PACKAGE_SO_MANIFEST_BYTES,
+            MAX_OPTION_B_MANIFEST_BYTES,
         ) {
             Ok(bytes) => bytes,
             Err(ReadRegularFileError::SymlinkAttack(msg)) => {
@@ -2552,135 +2171,6 @@ impl AdmissionVerifierPort for SubprocessWitnessVerifier {
     }
 }
 
-impl AdmissionVerifierPort for SubprocessPackageSoVerifier {
-    fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
-        let staging_dir = match prepare_staging_dir(&self.config.staging_dir) {
-            Ok(d) => d,
-            Err(reason) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_STAGING_DIR".to_string(),
-                    reason,
-                };
-            }
-        };
-
-        let manifest_bytes = match read_regular_file_nofollow(
-            &self.config.manifest_path,
-            MAX_PACKAGE_SO_MANIFEST_BYTES,
-        ) {
-            Ok(bytes) => bytes,
-            Err(ReadRegularFileError::SymlinkAttack(msg)) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_WITNESS_MANIFEST_SYMLINK".to_string(),
-                    reason: msg,
-                };
-            }
-            Err(ReadRegularFileError::Other) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_WITNESS_MANIFEST_READ".to_string(),
-                    reason: format!(
-                        "failed reading package-so manifest `{}`",
-                        self.config.manifest_path.display()
-                    ),
-                };
-            }
-        };
-        if let Err(err) = reject_duplicate_json_keys(&manifest_bytes) {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_MANIFEST_JSON".to_string(),
-                reason: err.to_string(),
-            };
-        }
-        let manifest_stack: PackageSoManifestStackWire = match serde_json::from_slice(&manifest_bytes) {
-            Ok(m) => m,
-            Err(err) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_WITNESS_MANIFEST_JSON".to_string(),
-                    reason: format!("package-so manifest missing static_stack_bound_bytes: {err}"),
-                };
-            }
-        };
-        let verified_manifest_stack_bytes = manifest_stack.static_stack_bound_bytes;
-
-        let seq = NEXT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-        let so_path = staging_dir.join(format!(
-            "candidate-{}-{}-{seq}.so",
-            std::process::id(),
-            bundle.bundle_blake3().to_hex()
-        ));
-        let staged_manifest_path = staging_dir.join(format!(
-            "candidate-{}-{}-{seq}.manifest.json",
-            std::process::id(),
-            bundle.bundle_blake3().to_hex()
-        ));
-
-        if let Err(reason) = write_new_nofollow_temp_mode(&so_path, bundle.artifact_bytes(), None) {
-            return AdmissionVerdict::Rejected {
-                code: "E_STAGING_WRITE".to_string(),
-                reason,
-            };
-        }
-        if let Err(reason) =
-            write_new_nofollow_temp_mode(&staged_manifest_path, &manifest_bytes, None)
-        {
-            let _ = cleanup_staged_file(&so_path);
-            return AdmissionVerdict::Rejected {
-                code: "E_STAGING_WRITE".to_string(),
-                reason,
-            };
-        }
-
-        let mut cmd = Command::new(&self.config.binary_path);
-        cmd.arg("verify-package-so")
-            .arg("--so")
-            .arg(&so_path)
-            .arg("--manifest")
-            .arg(&staged_manifest_path)
-            .arg("--lms-pubkey-hex")
-            .arg(&self.config.lms_pubkey_hex)
-            .arg("--symbol-receipts")
-            .arg(&self.config.symbol_receipts_path)
-            .arg("--symbol-exports-dir")
-            .arg(&self.config.symbol_exports_dir)
-            .arg("--require-replayed")
-            .arg("--timeout-ms")
-            .arg(self.config.timeout_ms.to_string());
-
-        if let Some(lean_bin) = &self.config.lean_bin {
-            cmd.arg("--lean-bin").arg(lean_bin);
-        }
-        if let Some(nanoda_bin) = &self.config.nanoda_bin {
-            cmd.arg("--nanoda-bin").arg(nanoda_bin);
-        }
-        if let Some(con_ron_bin) = &self.config.con_ron_bin {
-            cmd.arg("--con-ron-bin").arg(con_ron_bin);
-        }
-        if let Some(paranoid_bin) = &self.config.leanchecker_paranoid_bin {
-            cmd.arg("--leanchecker-paranoid-bin").arg(paranoid_bin);
-        }
-
-        let output_res = run_bounded_subprocess(&mut cmd, self.config.timeout_ms);
-        let so_cleanup = cleanup_staged_file(&so_path);
-        let manifest_cleanup = cleanup_staged_file(&staged_manifest_path);
-        if let Err(cleanup_err) = so_cleanup.and(manifest_cleanup) {
-            return AdmissionVerdict::Rejected {
-                code: "E_STAGING_CLEANUP".to_string(),
-                reason: cleanup_err,
-            };
-        }
-
-        match output_res {
-            Ok(out) => parse_package_so_witness_output(
-                out.exit_code,
-                &out.stdout,
-                bundle,
-                verified_manifest_stack_bytes,
-            ),
-            Err(err) => reject_subprocess_error(err, "noble-witness-check verify-package-so"),
-        }
-    }
-}
-
 impl AdmissionVerifierPort for SubprocessNpkgVerifier {
     fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
         let staging_dir = match prepare_staging_dir(&self.config.staging_dir) {
@@ -2707,22 +2197,22 @@ impl AdmissionVerifierPort for SubprocessNpkgVerifier {
             }
             NpkgPubkeySource::PubkeyHex(_) => None,
             NpkgPubkeySource::PubkeyJson(pk_path) => {
-                let pk_bytes =
-                    match read_regular_file_nofollow(pk_path, MAX_NPKG_PUBKEY_JSON_BYTES) {
-                        Ok(bytes) => bytes,
-                        Err(ReadRegularFileError::SymlinkAttack(msg)) => {
-                            return AdmissionVerdict::Rejected {
-                                code: "E_WITNESS_PUBKEY_SYMLINK".to_string(),
-                                reason: msg,
-                            };
-                        }
-                        Err(ReadRegularFileError::Other) => {
-                            return AdmissionVerdict::Rejected {
-                                code: "E_WITNESS_PUBKEY_READ".to_string(),
-                                reason: format!("failed reading pubkey JSON `{}`", pk_path.display()),
-                            };
-                        }
-                    };
+                let pk_bytes = match read_regular_file_nofollow(pk_path, MAX_NPKG_PUBKEY_JSON_BYTES)
+                {
+                    Ok(bytes) => bytes,
+                    Err(ReadRegularFileError::SymlinkAttack(msg)) => {
+                        return AdmissionVerdict::Rejected {
+                            code: "E_WITNESS_PUBKEY_SYMLINK".to_string(),
+                            reason: msg,
+                        };
+                    }
+                    Err(ReadRegularFileError::Other) => {
+                        return AdmissionVerdict::Rejected {
+                            code: "E_WITNESS_PUBKEY_READ".to_string(),
+                            reason: format!("failed reading pubkey JSON `{}`", pk_path.display()),
+                        };
+                    }
+                };
                 if let Err(err) = reject_duplicate_json_keys(&pk_bytes) {
                     return AdmissionVerdict::Rejected {
                         code: "E_WITNESS_PUBKEY_JSON".to_string(),
@@ -2834,4 +2324,3 @@ impl AdmissionVerifierPort for SubprocessNpkgVerifier {
         }
     }
 }
-

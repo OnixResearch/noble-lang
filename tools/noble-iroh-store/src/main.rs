@@ -33,20 +33,19 @@ use noble_iroh_store::gossip_mesh::{
 };
 use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
 use noble_iroh_store::mantle_adapter::{MantleFsStore, MantleStoreConfig};
-use noble_iroh_store::spec_resolver::{
-    CandidateSource, SpecCandidateDecision, SpecCandidateSource, SpecIdentity,
-    SpecResolutionRequest, SpecResolver,
-};
-use noble_iroh_store::store_bridge::{export_store_bridge, StoreBridgeExportReport};
 use noble_iroh_store::mantle_compat::{
     compare_candidate_against_persisted_incumbent, MantleCrunchBridgeExport, MantlePayloadKind,
     MantleStoreBackend, DEFAULT_CASTORE_CHUNK_BYTES, MAX_BRIDGE_EXPORT_BYTES,
 };
+use noble_iroh_store::spec_resolver::{
+    CandidateSource, SpecCandidateDecision, SpecCandidateSource, SpecIdentity,
+    SpecResolutionRequest, SpecResolver,
+};
 use noble_iroh_store::storage_port::SlotStoragePort;
+use noble_iroh_store::store_bridge::{export_store_bridge, StoreBridgeExportReport};
 use noble_iroh_store::witness_adapter::{
-    default_witness_checker_digest, NpkgPubkeySource, NpkgWitnessConfig, PackageSoWitnessConfig,
-    SubprocessNpkgVerifier, SubprocessPackageSoVerifier, SubprocessWitnessVerifier,
-    WitnessCheckConfig,
+    default_witness_checker_digest, NpkgPubkeySource, NpkgWitnessConfig, SubprocessNpkgVerifier,
+    SubprocessWitnessVerifier, WitnessCheckConfig,
 };
 use noble_verify_core::evidence::{ConsumerAdmissionPolicy, ExecutionModel, ReleaseProfile};
 use noble_verify_core::resource_bound::{
@@ -82,7 +81,6 @@ fn print_usage() {
            ouroboros-verify     Fail-closed audit of a deployed Ouroboros Store dir (--store-dir <DIR>) re-verifying all .npkg v3 CAS blobs, DAG Merkle root, cross-ISA manifest, and 4-way fixed-point receipt\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
-           package-so   `noble-witness-check verify-package-so --require-replayed`\n\
            option-b     `noble-witness-check verify-option-b-export --nonvacuous-theorem ... --live-replay` (consumer-owned certification)\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -213,7 +211,10 @@ fn cmd_inspect_slot(args: &[String]) -> Result<(), String> {
         "artifact_len": bundle.artifact_bytes().len(),
         "witness_len": bundle.witness_payload().len()
     });
-    println!("{}", serde_json::to_string_pretty(&info).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&info).unwrap_or_default()
+    );
     Ok(())
 }
 
@@ -242,7 +243,10 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
         "doc_key": bundle.doc_key().to_key_string(),
         "blob_hash": blob_hash.to_hex()
     });
-    println!("{}", serde_json::to_string_pretty(&info).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&info).unwrap_or_default()
+    );
 
     let accept_handle = node.spawn_accept_loop();
     wait_for_shutdown_signal().await;
@@ -252,7 +256,7 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
 }
 
 async fn cmd_sync(_args: &[String]) -> Result<(), String> {
-    Err("legacy `sync` subcommand removed; use `pull`, `watch-sync`, or `admit` with `--verify-mode option-b|npkg|package-so`".to_string())
+    Err("legacy `sync` subcommand removed; use `pull`, `watch-sync`, or `admit` with `--verify-mode option-b|npkg`".to_string())
 }
 
 fn parse_peer_addr(raw: &str) -> Result<iroh::EndpointAddr, String> {
@@ -268,18 +272,15 @@ fn parse_peer_addr(raw: &str) -> Result<iroh::EndpointAddr, String> {
         return serde_json::from_str(content.trim())
             .map_err(|e| format!("invalid peer EndpointAddr JSON in `{trimmed}`: {e}"));
     }
-    let id: iroh::EndpointId = trimmed
-        .parse()
-        .map_err(|e| {
-            format!("invalid --peer (expected EndpointAddr JSON, JSON file, or EndpointId): {e}")
-        })?;
+    let id: iroh::EndpointId = trimmed.parse().map_err(|e| {
+        format!("invalid --peer (expected EndpointAddr JSON, JSON file, or EndpointId): {e}")
+    })?;
     Ok(iroh::EndpointAddr::new(id))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerifyMode {
     Npkg,
-    PackageSo,
     OptionB,
 }
 
@@ -287,7 +288,6 @@ impl VerifyMode {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Npkg => "npkg",
-            Self::PackageSo => "package-so",
             Self::OptionB => "option-b",
         }
     }
@@ -297,17 +297,15 @@ fn parse_verify_mode(args: &[String]) -> Result<VerifyMode, String> {
     let mode = opt_flag(args, "--verify-mode").unwrap_or_else(|| "npkg".to_string());
     match mode.as_str() {
         "npkg" => Ok(VerifyMode::Npkg),
-        "package-so" => Ok(VerifyMode::PackageSo),
         "option-b" => Ok(VerifyMode::OptionB),
         other => Err(format!(
-            "unsupported --verify-mode `{other}` (expected `npkg`, `package-so`, or `option-b`)"
+            "unsupported --verify-mode `{other}` (expected `npkg` or `option-b`)"
         )),
     }
 }
 
 enum CliVerifier {
     Npkg(SubprocessNpkgVerifier),
-    PackageSo(SubprocessPackageSoVerifier),
     OptionB(Box<SubprocessWitnessVerifier>),
 }
 
@@ -315,13 +313,15 @@ impl AdmissionVerifierPort for CliVerifier {
     fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
         match self {
             Self::Npkg(v) => v.verify_bundle(bundle),
-            Self::PackageSo(v) => v.verify_bundle(bundle),
             Self::OptionB(v) => v.verify_bundle(bundle),
         }
     }
 }
 
-fn build_cli_verifier(args: &[String], default_staging: PathBuf) -> Result<(VerifyMode, CliVerifier), String> {
+fn build_cli_verifier(
+    args: &[String],
+    default_staging: PathBuf,
+) -> Result<(VerifyMode, CliVerifier), String> {
     let mode = parse_verify_mode(args)?;
     let verifier = match mode {
         VerifyMode::Npkg => {
@@ -378,45 +378,6 @@ fn build_cli_verifier(args: &[String], default_staging: PathBuf) -> Result<(Veri
                 staging_dir,
             }))
         }
-        VerifyMode::PackageSo => {
-            let binary_path = PathBuf::from(
-                opt_flag(args, "--witness-bin")
-                    .or_else(|| opt_flag(args, "--witness-check-bin"))
-                    .unwrap_or_else(|| "noble-witness-check".to_string()),
-            );
-            let manifest_path = PathBuf::from(req_flag(args, "--manifest")?);
-            let lms_pubkey_hex = req_flag(args, "--lms-pubkey-hex")?;
-            let symbol_receipts_path = PathBuf::from(req_flag(args, "--symbol-receipts")?);
-            let symbol_exports_dir = PathBuf::from(req_flag(args, "--symbol-exports-dir")?);
-            let lean_bin = opt_flag(args, "--lean-bin").map(PathBuf::from);
-            let nanoda_bin = opt_flag(args, "--nanoda-bin").map(PathBuf::from);
-            let con_ron_bin = opt_flag(args, "--con-ron-bin").map(PathBuf::from);
-            let leanchecker_paranoid_bin =
-                opt_flag(args, "--leanchecker-paranoid-bin").map(PathBuf::from);
-            let timeout_ms: u64 = opt_flag(args, "--timeout-ms")
-                .unwrap_or_else(|| "60000".to_string())
-                .parse()
-                .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
-            let staging_dir = opt_flag(args, "--staging-dir")
-                .map(PathBuf::from)
-                .unwrap_or(default_staging);
-
-            CliVerifier::PackageSo(SubprocessPackageSoVerifier::new(
-                PackageSoWitnessConfig {
-                    binary_path,
-                    manifest_path,
-                    lms_pubkey_hex,
-                    symbol_receipts_path,
-                    symbol_exports_dir,
-                    lean_bin,
-                    nanoda_bin,
-                    con_ron_bin,
-                    leanchecker_paranoid_bin,
-                    timeout_ms,
-                    staging_dir,
-                },
-            ))
-        }
         VerifyMode::OptionB => {
             let binary_path = PathBuf::from(
                 opt_flag(args, "--witness-bin")
@@ -440,8 +401,8 @@ fn build_cli_verifier(args: &[String], default_staging: PathBuf) -> Result<(Veri
                 Some(s) => parse_isa(&s)?,
                 None => IsaTarget::X86_64Baseline,
             };
-            let expected_exec_fn = opt_flag(args, "--exec-fn")
-                .unwrap_or_else(|| "ExecStoreWorldLinked".to_string());
+            let expected_exec_fn =
+                opt_flag(args, "--exec-fn").unwrap_or_else(|| "ExecStoreWorldLinked".to_string());
             let peak_stack_fn_name = opt_flag(args, "--peak-stack-fn")
                 .unwrap_or_else(|| "peakStackSWLinkedCalleeInclusiveFn".to_string());
             let certified_proven_bound = match opt_flag(args, "--proven-step-bound") {
@@ -449,8 +410,9 @@ fn build_cli_verifier(args: &[String], default_staging: PathBuf) -> Result<(Veri
                     let steps: u64 = raw
                         .parse()
                         .map_err(|e| format!("invalid --proven-step-bound: {e}"))?;
-                    let dom = InputDomain::new("cli_const_domain", std::collections::BTreeMap::new())
-                        .map_err(|e| e.to_string())?;
+                    let dom =
+                        InputDomain::new("cli_const_domain", std::collections::BTreeMap::new())
+                            .map_err(|e| e.to_string())?;
                     let pb = ProvenBound::new(
                         ResourceUnit::InclusiveNativeInstructions,
                         dom,
@@ -487,34 +449,36 @@ fn build_cli_verifier(args: &[String], default_staging: PathBuf) -> Result<(Veri
                 .unwrap_or(default_staging);
 
             let ndjson_export_path = opt_flag(args, "--ndjson").map(PathBuf::from);
-            CliVerifier::OptionB(Box::new(SubprocessWitnessVerifier::new(WitnessCheckConfig {
-                binary_path,
-                manifest_path,
-                lms_pubkey_hex,
-                ssa_path,
-                ndjson_export_path,
-                target_theorem,
-                prog_def,
-                entry_pre_def,
-                nonvacuous_theorem,
-                artifact_def,
-                artifact_chunked,
-                candidate_ssa_blake3,
-                expected_prop_merkle,
-                spec_def,
-                spec_ast_blake3,
-                required_isa,
-                expected_exec_fn,
-                peak_stack_fn_name,
-                expected_execution_model: ExecutionModel::X86_64StoreWorld,
-                certified_proven_bound,
-                transitive_deps: Vec::new(),
-                admission_policy,
-                required_profile,
-                lean_bin,
-                timeout_ms,
-                staging_dir,
-            })))
+            CliVerifier::OptionB(Box::new(SubprocessWitnessVerifier::new(
+                WitnessCheckConfig {
+                    binary_path,
+                    manifest_path,
+                    lms_pubkey_hex,
+                    ssa_path,
+                    ndjson_export_path,
+                    target_theorem,
+                    prog_def,
+                    entry_pre_def,
+                    nonvacuous_theorem,
+                    artifact_def,
+                    artifact_chunked,
+                    candidate_ssa_blake3,
+                    expected_prop_merkle,
+                    spec_def,
+                    spec_ast_blake3,
+                    required_isa,
+                    expected_exec_fn,
+                    peak_stack_fn_name,
+                    expected_execution_model: ExecutionModel::X86_64StoreWorld,
+                    certified_proven_bound,
+                    transitive_deps: Vec::new(),
+                    admission_policy,
+                    required_profile,
+                    lean_bin,
+                    timeout_ms,
+                    staging_dir,
+                },
+            )))
         }
     };
     Ok((mode, verifier))
@@ -620,8 +584,8 @@ fn cmd_admit(args: &[String]) -> Result<(), String> {
 }
 
 fn write_status_file(path: &Path, value: &serde_json::Value) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|e| format!("serialize daemon status: {e}"))?;
+    let bytes =
+        serde_json::to_vec_pretty(value).map_err(|e| format!("serialize daemon status: {e}"))?;
     write_file_atomic_nofollow(path, &bytes).map_err(|e| e.to_string())
 }
 
@@ -838,7 +802,8 @@ fn cmd_gc(args: &[String]) -> Result<(), String> {
     let layout = DataDirLayout::open(data_dir).map_err(|e| e.to_string())?;
     let blobs = DiskBlobStore::open(layout.blobs_dir().to_path_buf()).map_err(|e| e.to_string())?;
     let docs = DiskDocIndex::open(layout.docs_dir().to_path_buf()).map_err(|e| e.to_string())?;
-    let slots = AtomicFsSlotTable::new(layout.slots_dir().to_path_buf()).map_err(|e| e.to_string())?;
+    let slots =
+        AtomicFsSlotTable::new(layout.slots_dir().to_path_buf()).map_err(|e| e.to_string())?;
 
     let report = gc_unreferenced_blobs(&layout, &blobs, &docs, &slots, &slots.list_slots())
         .map_err(|e| e.to_string())?;
@@ -1053,7 +1018,9 @@ async fn cmd_resolve_spec(args: &[String]) -> Result<(), String> {
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     if outcome.resolved.is_none() {
-        return Err("no verified implementation resolved for the requested caller identity".to_string());
+        return Err(
+            "no verified implementation resolved for the requested caller identity".to_string(),
+        );
     }
     Ok(())
 }
@@ -1127,8 +1094,8 @@ fn parse_mantle_store_config(args: &[String]) -> Result<MantleStoreConfig, Strin
     let backend = MantleStoreBackend::parse_str(&backend_raw).map_err(|e| e.to_string())?;
     let logical_prefix =
         opt_flag(args, "--logical-prefix").unwrap_or_else(|| "/crunch/store".to_string());
-    let trust_policy_id =
-        opt_flag(args, "--trust-policy-id").unwrap_or_else(|| "mantle-default-trust-v1".to_string());
+    let trust_policy_id = opt_flag(args, "--trust-policy-id")
+        .unwrap_or_else(|| "mantle-default-trust-v1".to_string());
     let owner_scope =
         opt_flag(args, "--owner-scope").unwrap_or_else(|| "noble-zero-trust-slot".to_string());
     Ok(MantleStoreConfig {
@@ -1196,11 +1163,8 @@ fn cmd_mantle_put_chunked(args: &[String]) -> Result<(), String> {
     };
     let max_payload = usize::try_from(noble_iroh_store::mantle_compat::MAX_CASTORE_PAYLOAD_BYTES)
         .unwrap_or(usize::MAX);
-    let bytes = noble_iroh_store::fs_slot::read_regular_file_nofollow(
-        &input_path,
-        max_payload,
-    )
-    .map_err(|e| noble_iroh_store::local_disk::map_read_err(&input_path, e).to_string())?;
+    let bytes = noble_iroh_store::fs_slot::read_regular_file_nofollow(&input_path, max_payload)
+        .map_err(|e| noble_iroh_store::local_disk::map_read_err(&input_path, e).to_string())?;
     let expected = noble_iroh_store::core::Blake3Hex32::of_bytes(&bytes);
     let mut store = MantleFsStore::open(config).map_err(|e| e.to_string())?;
     let report = store
@@ -1327,7 +1291,9 @@ fn cmd_mantle_admit(args: &[String]) -> Result<(), String> {
                     MantlePayloadKind::ProofBaseChunk,
                 )
                 .map_err(|e| e.to_string())?;
-            store.commit_slot_atomic(candidate).map_err(|e| e.to_string())?;
+            store
+                .commit_slot_atomic(candidate)
+                .map_err(|e| e.to_string())?;
             let interest = store
                 .read_retention_interest(bundle.abi_id())
                 .map_err(|e| e.to_string())?;
@@ -1357,9 +1323,9 @@ fn cmd_mantle_admit(args: &[String]) -> Result<(), String> {
             "mantle admission refused research-only evidence ({code}): {reason} (model={:?})",
             evidence.execution_model()
         )),
-        AdmissionVerdict::Rejected { code, reason } => {
-            Err(format!("mantle admission rejected fail-closed ({code}): {reason}"))
-        }
+        AdmissionVerdict::Rejected { code, reason } => Err(format!(
+            "mantle admission rejected fail-closed ({code}): {reason}"
+        )),
     }
 }
 
@@ -1368,7 +1334,9 @@ fn cmd_mantle_export_bridge(args: &[String]) -> Result<(), String> {
     let out_path = PathBuf::from(req_flag(args, "--out")?);
     let store = MantleFsStore::open(config).map_err(|e| e.to_string())?;
     let export = store.export_crunch_bridge().map_err(|e| e.to_string())?;
-    let bytes = export.to_canonical_json_bytes().map_err(|e| e.to_string())?;
+    let bytes = export
+        .to_canonical_json_bytes()
+        .map_err(|e| e.to_string())?;
     write_file_atomic_nofollow(&out_path, &bytes).map_err(|e| e.to_string())?;
     let out = serde_json::json!({
         "status": "mantle_bridge_exported",
@@ -1391,11 +1359,9 @@ fn cmd_mantle_verify_bridge(args: &[String]) -> Result<(), String> {
             .or_else(|| opt_flag(args, "--input"))
             .ok_or_else(|| "missing required flag `--in`".to_string())?,
     );
-    let raw = noble_iroh_store::fs_slot::read_regular_file_nofollow(
-        &in_path,
-        MAX_BRIDGE_EXPORT_BYTES,
-    )
-    .map_err(|e| noble_iroh_store::local_disk::map_read_err(&in_path, e).to_string())?;
+    let raw =
+        noble_iroh_store::fs_slot::read_regular_file_nofollow(&in_path, MAX_BRIDGE_EXPORT_BYTES)
+            .map_err(|e| noble_iroh_store::local_disk::map_read_err(&in_path, e).to_string())?;
     let export = MantleCrunchBridgeExport::from_json_bytes(&raw).map_err(|e| e.to_string())?;
     let store = MantleFsStore::open(config).map_err(|e| e.to_string())?;
     store
@@ -1415,8 +1381,8 @@ fn cmd_mantle_verify_bridge(args: &[String]) -> Result<(), String> {
 }
 
 fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let lmeta = fs::symlink_metadata(path)
-        .map_err(|e| format!("stat `{}`: {e}", path.display()))?;
+    let lmeta =
+        fs::symlink_metadata(path).map_err(|e| format!("stat `{}`: {e}", path.display()))?;
     if lmeta.file_type().is_symlink() {
         return Err(format!(
             "refusing symlink input `{}` (regular file required)",
@@ -1499,7 +1465,10 @@ fn cmd_bao_encode(args: &[String]) -> Result<(), String> {
         "chunk_count": stream.chunk_count,
         "out": out_path.display().to_string()
     });
-    println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).unwrap_or_default()
+    );
     Ok(())
 }
 
@@ -1528,7 +1497,10 @@ fn cmd_bao_verify(args: &[String]) -> Result<(), String> {
         "verified_bytes": verified.len(),
         "chunk_count": verified_chunk_count
     });
-    println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).unwrap_or_default()
+    );
     Ok(())
 }
 
@@ -1549,11 +1521,11 @@ fn cmd_foundry_run_inner(args: &[String]) -> Result<(), String> {
     let repo_root = PathBuf::from(opt_flag(args, "--repo-root").unwrap_or_else(|| ".".to_string()));
     let requested_rounds: Option<usize> = match opt_flag(args, "--rounds") {
         Some(raw) => {
-            let r: usize = raw
-                .parse()
-                .map_err(|e| format!("invalid --rounds: {e}"))?;
+            let r: usize = raw.parse().map_err(|e| format!("invalid --rounds: {e}"))?;
             if r > MAX_FOUNDRY_ROUNDS {
-                return Err(format!("--rounds ({r}) must be in 0..={MAX_FOUNDRY_ROUNDS}"));
+                return Err(format!(
+                    "--rounds ({r}) must be in 0..={MAX_FOUNDRY_ROUNDS}"
+                ));
             }
             Some(r)
         }
@@ -1696,10 +1668,8 @@ struct IrohRsiTempDir(PathBuf);
 impl IrohRsiTempDir {
     fn create(tag: &str) -> Result<Self, String> {
         let seq = noble_iroh_store::fs_slot::next_atomic_write_seq();
-        let dir = std::env::temp_dir().join(format!(
-            "noble-iroh-rsi-{tag}-{}-{seq}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("noble-iroh-rsi-{tag}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)
             .map_err(|e| format!("create ephemeral dir `{}`: {e}", dir.display()))?;
@@ -1731,7 +1701,10 @@ fn iroh_rsi_probe_lean_bin_dir() -> Result<PathBuf, String> {
             }
         }
     }
-    Err("Lean 4.35 toolchain (`lean` + `leanexport`) not found in NOBLE_LEAN_BIN_DIR or PATH".to_string())
+    Err(
+        "Lean 4.35 toolchain (`lean` + `leanexport`) not found in NOBLE_LEAN_BIN_DIR or PATH"
+            .to_string(),
+    )
 }
 
 fn iroh_rsi_x86_nop_padded(len: usize) -> Vec<u8> {
@@ -1751,7 +1724,9 @@ fn iroh_rsi_x86_module_src(semantics: &str, code_lit: &str, with_theorem: bool) 
     src.push_str(semantics);
     src.push_str(&format!("\ndef x86Code : List UInt8 := {code_lit}\n"));
     if with_theorem {
-        src.push_str("\ntheorem x86_code_returns_zero : x86ZeroRet x86Code = some 0 := by decide\n");
+        src.push_str(
+            "\ntheorem x86_code_returns_zero : x86ZeroRet x86Code = some 0 := by decide\n",
+        );
     }
     src.push_str("\nend NobleCodeBind\n");
     src
@@ -1862,12 +1837,12 @@ struct IrohRsiProofKit {
 
 impl IrohRsiProofKit {
     fn build_live(work_dir: &Path) -> Result<Self, String> {
-        use noble_verify_ext::encode_delta_from_text_export;
         use noble_verify_core::lean_kernel_nostd::{
             checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
             KernelCheckLimits,
         };
         use noble_verify_core::option_b_dag::ByteListLayout;
+        use noble_verify_ext::encode_delta_from_text_export;
 
         let lean_dir = iroh_rsi_probe_lean_bin_dir()?;
         let limits = KernelCheckLimits {
@@ -1936,7 +1911,9 @@ impl IrohRsiProofKit {
             let mut handles = Vec::with_capacity(modules.len());
             for (name, src) in &modules {
                 let lean_ref = &lean_dir;
-                handles.push(scope.spawn(move || iroh_rsi_compile_lean(lean_ref, work_dir, name, src)));
+                handles.push(
+                    scope.spawn(move || iroh_rsi_compile_lean(lean_ref, work_dir, name, src)),
+                );
             }
             for h in handles {
                 match h.join() {
@@ -2187,11 +2164,7 @@ impl IrohRsiH5Signer {
             .map_err(|e| format!("canonical revocation message: {e}"))?;
         let sig = self.sign(q, c, &msg)?;
         let pk = self.public_key()?;
-        Ok(
-            noble_ca_fabric::revocation::SignedPolicyRevocation::from_lms_parts(
-                payload, &pk, &sig,
-            ),
-        )
+        Ok(noble_ca_fabric::revocation::SignedPolicyRevocation::from_lms_parts(payload, &pk, &sig))
     }
 }
 
@@ -2270,9 +2243,7 @@ fn iroh_rsi_build_candidate_stream_and_signing_msg(
         FrozenSpecId, PerfMetric, TargetIsa,
     };
     use noble_verify_core::npkg_core::{NpkgElfKind, NpkgFatLayoutMode};
-    use noble_verify_core::npkg_v3_core::{
-        verify_npkg_v3_structural_bytes,
-    };
+    use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
     use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 
     let payload = iroh_rsi_build_bound_x86_64_elf64(code, payload_tag);
@@ -2307,28 +2278,29 @@ fn iroh_rsi_build_candidate_stream_and_signing_msg(
     let stream = encode_bao_stream(&npkg).map_err(|e| format!("encode_bao_stream failed: {e}"))?;
 
     let exec_text_len = structural.exec_text_len();
-    let code_bytes = u32::try_from(exec_text_len)
-        .map_err(|_| "exec_text_len exceeds u32".to_string())?;
+    let code_bytes =
+        u32::try_from(exec_text_len).map_err(|_| "exec_text_len exceeds u32".to_string())?;
     let callee_contract_id = callee_contract
         .canonical_contract_id()
         .map_err(|e| format!("canonicalize callee_contract: {e}"))?;
-    let signing_msg = canonical_candidate_signing_message_from_parts(CanonicalCandidateSigningParts {
-        spec_id: FrozenSpecId::from_bytes(*structural.spec_id()),
-        contract_id: structural.contract_id(),
-        abi_id: structural.abi_id(),
-        artifact_blake3: structural.artifact_blake3(),
-        exec_text_blake3: structural.exec_text_blake3(),
-        proof_table_blake3: structural.proof_table_blake3(),
-        exec_text_len,
-        target_isa: TargetIsa::X86_64,
-        perf: PerfMetric {
-            consumer_measured_latency_ns: consumer_perf.consumer_measured_latency_ns,
-            code_bytes,
-            peak_stack_bytes: consumer_perf.peak_stack_bytes,
-        },
-        fuel_bound,
-        callee_contract_id: &callee_contract_id,
-    });
+    let signing_msg =
+        canonical_candidate_signing_message_from_parts(CanonicalCandidateSigningParts {
+            spec_id: FrozenSpecId::from_bytes(*structural.spec_id()),
+            contract_id: structural.contract_id(),
+            abi_id: structural.abi_id(),
+            artifact_blake3: structural.artifact_blake3(),
+            exec_text_blake3: structural.exec_text_blake3(),
+            proof_table_blake3: structural.proof_table_blake3(),
+            exec_text_len,
+            target_isa: TargetIsa::X86_64,
+            perf: PerfMetric {
+                consumer_measured_latency_ns: consumer_perf.consumer_measured_latency_ns,
+                code_bytes,
+                peak_stack_bytes: consumer_perf.peak_stack_bytes,
+            },
+            fuel_bound,
+            callee_contract_id: &callee_contract_id,
+        });
     let artifact_blake3 = *structural.artifact_blake3();
     Ok((stream, signing_msg, artifact_blake3))
 }
@@ -2460,9 +2432,7 @@ fn cmd_rsi_market_hotswap(args: &[String]) -> Result<(), String> {
                 idx = idx.saturating_add(2);
             }
             other => {
-                return Err(format!(
-                    "unknown `rsi-market-hotswap` argument `{other}`"
-                ));
+                return Err(format!("unknown `rsi-market-hotswap` argument `{other}`"));
             }
         }
     }
@@ -2998,9 +2968,7 @@ fn cmd_rsi_market_hotswap(args: &[String]) -> Result<(), String> {
         || rollback_receipt.active_rx_region_count != 1
         || rollback_receipt.fallback_artifact_blake3_hex != encode_hex(&r1_artifact)
     {
-        return Err(format!(
-            "unexpected rollback receipt: {rollback_receipt:?}"
-        ));
+        return Err(format!("unexpected rollback receipt: {rollback_receipt:?}"));
     }
 
     let fresh_r2_sig = prod_signer.sign(7, [0x09u8; 32], &r2_msg)?;
@@ -3113,8 +3081,6 @@ fn cmd_export_store_bridge(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-
-
 fn load_ouroboros_kernel_sources(
     explicit_repo_root: Option<&Path>,
 ) -> Result<(std::collections::BTreeMap<String, Vec<u8>>, usize), String> {
@@ -3162,7 +3128,11 @@ fn load_ouroboros_kernel_sources(
 }
 
 fn validate_strict_hex64_name(hex_str: &str) -> Result<(), String> {
-    if hex_str.len() != 64 || !hex_str.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if hex_str.len() != 64
+        || !hex_str
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(format!("invalid CAS blob hex key `{hex_str}`"));
     }
     Ok(())
@@ -3183,8 +3153,7 @@ fn cmd_ouroboros_bootstrap(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let blobs_dir = store_dir.join("blobs");
-    fs::create_dir_all(&blobs_dir)
-        .map_err(|e| format!("create `{}`: {e}", blobs_dir.display()))?;
+    fs::create_dir_all(&blobs_dir).map_err(|e| format!("create `{}`: {e}", blobs_dir.display()))?;
 
     for (hex_key, blob_bytes) in &bundle.cas_blobs {
         validate_strict_hex64_name(hex_key)?;
@@ -3252,8 +3221,8 @@ fn cmd_ouroboros_verify(args: &[String]) -> Result<(), String> {
 
     let receipt_raw = fs::read_to_string(&receipt_path)
         .map_err(|e| format!("read `{}`: {e}", receipt_path.display()))?;
-    let receipt_disk: OuroborosReceiptWire = serde_json::from_str(&receipt_raw)
-        .map_err(|e| format!("parse ouroboros receipt: {e}"))?;
+    let receipt_disk: OuroborosReceiptWire =
+        serde_json::from_str(&receipt_raw).map_err(|e| format!("parse ouroboros receipt: {e}"))?;
     if receipt_disk != manifest.receipt {
         return Err(
             "E_OUROBOROS_MANIFEST_TAMPERED: ouroboros-receipt.json disagrees with ouroboros-manifest.json"

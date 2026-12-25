@@ -26,7 +26,6 @@
   - **Zero-trust quarantine:** Every announced bundle is fetched over QUIC, BLAKE3-verified, cost-claim checked, and verified across `AdmissionVerifierPort` before being stored, committed to `AtomicFsSlotTable`, or forwarded to peers; tampered, unverifiable, or forged-cost bundles are quarantined and never re-gossiped.
 - **Subprocess Verifier Adapters (`src/witness_adapter.rs`)**:
   - `SubprocessNpkgVerifier` (**DEFAULT** `--verify-mode npkg`): invokes the real `noble-witness-check verify-npkg --npkg <STAGED_NPKG> (--pubkey-json <PUBKEY> | --pubkey-hex <HEX>) --require-replayed` across the OS process boundary. For live `.npkg` v3 admission, pass `--base-ndjson <BASE.ndjson> --admission-policy-json <POLICY.json> --require-con-ron` (consumer-owned `expected_statements`, `symbol_bindings`, `expected_symbol_spec_ids`, and certified bound metadata), routing through `verify_npkg_v3_and_admit` + Aeneas `con-ron --verified --jobs=1` to emit `status == "verified_live_replayed"`, `verification_depth == "spec_verified"`, `code_bound == true`, `admitted == true`, `verified == true`, `live_replayed == true`, `independent_kernel_verified == true`, and `unverified_text_bytes == 0`. Without `--admission-policy-json`, `verify-npkg` emits `replayed_unbound_unadmitted` (`admitted == false`) and fails closed.
-  - `SubprocessPackageSoVerifier` (`--verify-mode package-so`): invokes `noble-witness-check verify-package-so --require-replayed` across the OS process boundary, requiring `status == "verified_live_replayed"`, `admitted == true`, `verified == true`, `live_replayed == true`, `independent_kernel_verified == true`, `unverified_text_bytes == 0`, `wx_clean == true`, `so_blake3 == bundle.artifact_blake3`, and 100% bound multi-symbol receipts (`exported_symbol_count > 0 && exported_symbol_count == verified_symbol_count`).
   - `SubprocessWitnessVerifier` (`--verify-mode option-b`): invokes consumer-owned Option B certification (`verify-option-b-export --nonvacuous-theorem ... --live-replay`) accepting only `statement_authority == "consumer_generated"` v2 `ReleaseReceipt`s.
 - **Autonomous Foundry (`foundry-run`) & Market Demo (`rsi-market-hotswap`)**:
   - `foundry-run --standard blake3 --rounds 1 --repo-root .` runs the real code-bound BLAKE3 ISA-refinement Foundry loop (`473 B` x86-64 AVX2 V1 baseline -> `427 B` x86-64 AVX-512 EVEX Fast winner against `NobleBlake3NpkgV3Contract.Blake3Op1RefinesStd` and `blake3.standard.json`), verifying `standards_lib_blake3` and `standard_spec_theorem_blake3` against on-disk `NobleStandardsSpecLib.lean` and rejecting all 7 adversarial attacks fail-closed. Standards without code-bound ISA-refinement proofs refuse fail-closed with `E_FOUNDRY_NO_CODE_BOUND_PROOFS`.
@@ -61,7 +60,7 @@ noble-iroh-store serve --bundle bundle.json --author peer-a
 
 # Legacy Option B `sync` subcommand is QUARANTINED / UNAVAILABLE (fails closed with
 # `E_STORE_OPTION_B_ADAPTER_QUARANTINED`); use `pull`, `admit`, or `daemon` with
-# `--verify-mode npkg` (default) or `--verify-mode package-so` instead.
+# `--verify-mode npkg` (default, `.npkg` v3 only) or `--verify-mode option-b` instead.
 ```
 
 ## Verification
