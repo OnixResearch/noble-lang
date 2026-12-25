@@ -3,7 +3,9 @@ use super::{bytes_to_hex, elf_err, ElfRes};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::{
     collections::BTreeMap,
+    fmt::Display,
     fs,
+    num::Wrapping as W,
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
@@ -16,7 +18,16 @@ const E_UA: &str = "E_PCC_LEAN_UNANCHORED_PATH";
 const E_UN: &str = "E_PCC_LEAN_UNAVAILABLE";
 const E_IND: &str = "E_PCC_INDEPENDENT_KERNEL_FAILED";
 const E_TMP: &str = "E_PCC_TEMP_IO";
+const PFX435: &str = PINNED_LEAN_435_STORE_PREFIX;
+const NIX: &str = "/nix/store/";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+type Env = ToolchainSearchEnv;
+type Opt = LeanTrustOptions;
+type Vlt = VerifiedLeanToolchain;
+type Vik = VerifiedIndependentKernelTools;
+fn er<T, E: Display>(r: Result<T, E>, c: &str, p: &Path) -> ElfRes<T> {
+    r.map_err(|e| elf_err(c, format!("`{}`: {e}", p.display())))
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeanTrustOptions {
     pub expected_lean_blake3: Option<String>,
@@ -65,39 +76,41 @@ pub struct VerifiedIndependentKernelTools {
 }
 #[cfg(unix)]
 pub fn set_mode_checked(p: &Path, m: u32) -> ElfRes<()> {
-    fs::set_permissions(p, fs::Permissions::from_mode(m))
-        .map_err(|e| elf_err(E_TMP, format!("chmod 0o{m:o} `{}`: {e}", p.display())))
+    er(
+        fs::set_permissions(p, fs::Permissions::from_mode(m)),
+        E_TMP,
+        p,
+    )
 }
 #[cfg(not(unix))]
 pub fn set_mode_checked(_p: &Path, _m: u32) -> ElfRes<()> {
     Ok(())
 }
 pub fn apply_scrubbed_lean_env_with_paths(
-    cmd: &mut Command,
-    lean_bin: &Path,
+    c: &mut Command,
+    lb: &Path,
     cwd: &Path,
-    home: &Path,
-    tmp: &Path,
-    lean_path_dirs: &[&Path],
+    h: &Path,
+    t: &Path,
+    lp: &[&Path],
 ) {
-    cmd.current_dir(cwd)
+    c.current_dir(cwd)
         .env_clear()
         .env(
             "PATH",
-            lean_bin
-                .parent()
+            lb.parent()
                 .map_or_else(|| "/usr/bin:/bin".into(), |d| d.display().to_string()),
         )
-        .env("HOME", home)
-        .env("TMPDIR", tmp)
+        .env("HOME", h)
+        .env("TMPDIR", t)
         .env("LANG", "C.UTF-8")
         .env("LEAN_ABORT_ON_PANIC", "1");
-    if let Some(sysroot) = lean_bin.parent().and_then(Path::parent) {
-        cmd.env("LEAN_SYSROOT", sysroot);
+    if let Some(sr) = lb.parent().and_then(Path::parent) {
+        c.env("LEAN_SYSROOT", sr);
     }
-    if !lean_path_dirs.is_empty() {
-        if let Ok(j) = std::env::join_paths(lean_path_dirs.iter().copied()) {
-            cmd.env("LEAN_PATH", j);
+    if !lp.is_empty() {
+        if let Ok(j) = std::env::join_paths(lp.iter().copied()) {
+            c.env("LEAN_PATH", j);
         }
     }
 }
@@ -114,7 +127,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let (mut h, mut out, compress) = (
+    let (mut h, mut out) = (
         [
             0x6a09e667u32,
             0xbb67ae85,
@@ -124,52 +137,43 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
             0x9b05688c,
             0x1f83d9ab,
             0x5be0cd19,
-        ],
+        ]
+        .map(W),
         [0u8; 32],
-        |st: &mut [u32; 8], blk: &[u8]| {
-            let mut w = [0u32; 64];
-            for (i, c) in blk.chunks_exact(4).take(16).enumerate() {
-                w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
-            }
-            for i in 16..64 {
-                let (a, b) = (w[i - 15], w[i - 2]);
-                w[i] = w[i - 16]
-                    .wrapping_add(a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3))
-                    .wrapping_add(w[i - 7])
-                    .wrapping_add(b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10));
-            }
-            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *st;
-            for i in 0..64 {
-                let (t1, t2) = (
-                    hh.wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
-                        .wrapping_add((e & f) ^ ((!e) & g))
-                        .wrapping_add(K[i])
-                        .wrapping_add(w[i]),
-                    (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
-                        .wrapping_add((a & b) ^ (a & c) ^ (b & c)),
-                );
-                (hh, g, f, e, d, c, b, a) =
-                    (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
-            }
-            for (dst, add) in st.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-                *dst = dst.wrapping_add(add);
-            }
-        },
     );
-    let mut chunks = data.chunks_exact(64);
-    for ch in &mut chunks {
-        compress(&mut h, ch);
-    }
-    let (rem, mut tail) = (chunks.remainder(), [0u8; 128]);
-    let tlen = if rem.len() + 9 <= 64 { 64 } else { 128 };
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    tail[tlen - 8..tlen].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
-    for blk in tail[..tlen].chunks_exact(64) {
-        compress(&mut h, blk);
+    let r = |x: W<u32>, n| W(x.0.rotate_right(n));
+    let comp = |st: &mut [W<u32>; 8], blk: &[u8]| {
+        let mut w = [W(0u32); 64];
+        for (i, c) in blk.chunks_exact(4).enumerate() {
+            w[i] = W(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+        }
+        for i in 16..64 {
+            let (a, b) = (w[i - 15], w[i - 2]);
+            w[i] = w[i - 16]
+                + (r(a, 7) ^ r(a, 18) ^ (a >> 3))
+                + w[i - 7]
+                + (r(b, 17) ^ r(b, 19) ^ (b >> 10));
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *st;
+        for i in 0..64 {
+            let t1 = hh + (r(e, 6) ^ r(e, 11) ^ r(e, 25)) + ((e & f) ^ ((!e) & g)) + W(K[i]) + w[i];
+            let t2 = (r(a, 2) ^ r(a, 13) ^ r(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+            (hh, g, f, e, d, c, b, a) = (g, f, e, d + t1, c, b, a, t1 + t2);
+        }
+        for (dst, add) in st.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst += add;
+        }
+    };
+    let (rem, mut t) = (data.chunks_exact(64).remainder(), [0u8; 128]);
+    let n = if rem.len() < 56 { 64 } else { 128 };
+    t[..rem.len()].copy_from_slice(rem);
+    t[rem.len()] = 0x80;
+    t[n - 8..n].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
+    for b in data.chunks_exact(64).chain(t[..n].chunks_exact(64)) {
+        comp(&mut h, b);
     }
     for (i, w) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.0.to_be_bytes());
     }
     out
 }
@@ -178,122 +182,99 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 pub fn hash_file_blake3_hex(p: &Path) -> ElfRes<String> {
     let mut h = blake3::Hasher::new();
-    h.update_reader(
-        &mut fs::File::open(p)
-            .map_err(|e| elf_err(E_UN, format!("open `{}`: {e}", p.display())))?,
-    )
-    .map_err(|e| elf_err(E_UN, format!("read `{}`: {e}", p.display())))?;
+    er(
+        h.update_reader(&mut er(fs::File::open(p), E_UN, p)?),
+        E_UN,
+        p,
+    )?;
     Ok(h.finalize().to_hex().to_string())
 }
 pub fn hash_file_sha256_hex(p: &Path) -> ElfRes<String> {
-    Ok(sha256_hex(&fs::read(p).map_err(|e| {
-        elf_err(E_UN, format!("read `{}`: {e}", p.display()))
-    })?))
+    Ok(sha256_hex(&er(fs::read(p), E_UN, p)?))
 }
 pub fn normalize_hash_64_hex(raw: &str, flag: &str) -> ElfRes<String> {
     let t = raw.trim().to_ascii_lowercase();
     ensure_elf!(
         t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()),
         "E_USAGE",
-        "invalid {flag} `{raw}`"
+        "{flag}"
     );
     Ok(t)
 }
 pub fn resolve_portable_tool_path(
     tool: &str,
     explicit: Option<&Path>,
-    sibling_lean: Option<&Path>,
-    env: &ToolchainSearchEnv,
+    sibling: Option<&Path>,
+    env: &Env,
 ) -> PathBuf {
-    if let Some(p) = explicit.filter(|p| {
-        !(p.as_os_str().is_empty()
-            || (tool == "lean" && *p == Path::new(PINNED_LEAN_435_BINARY_PATH)))
-    }) {
+    let ne = |p: &Path| !p.as_os_str().is_empty();
+    if let Some(p) = explicit
+        .filter(|p| ne(p) && !(tool == "lean" && *p == Path::new(PINNED_LEAN_435_BINARY_PATH)))
+    {
         return p.to_path_buf();
     }
-    if let Some(d) = env
-        .toolchain_dir
-        .as_deref()
-        .filter(|d| !d.as_os_str().is_empty())
-    {
+    if let Some(d) = env.toolchain_dir.as_deref().filter(|d| ne(d)) {
         return d.join("bin").join(tool);
     }
-    sibling_lean
+    let ex = |p: &PathBuf| p.symlink_metadata().is_ok();
+    sibling
         .and_then(Path::parent)
         .map(|d| d.join(tool))
-        .filter(|p| p.symlink_metadata().is_ok())
+        .filter(ex)
         .or_else(|| {
             env.path_dirs
                 .iter()
-                .filter(|d| !d.as_os_str().is_empty())
+                .filter(|d| ne(d))
                 .map(|d| d.join(tool))
-                .find(|p| p.symlink_metadata().is_ok())
+                .find(ex)
         })
-        .unwrap_or_else(|| {
-            Path::new(PINNED_LEAN_435_STORE_PREFIX)
-                .join("bin")
-                .join(tool)
-        })
+        .unwrap_or_else(|| Path::new(PFX435).join("bin").join(tool))
 }
-pub fn resolve_default_lean_bin(env: &ToolchainSearchEnv) -> PathBuf {
+pub fn resolve_default_lean_bin(env: &Env) -> PathBuf {
     resolve_portable_tool_path("lean", None, None, env)
 }
-fn verify_hygienic_relocated_tool_path(path: &Path, label: &str) -> ElfRes<PathBuf> {
-    let (ua, chk_reg) = (
-        |m: String| elf_err(E_UA, m),
-        |p: &Path| -> ElfRes<fs::Metadata> {
-            let m = fs::symlink_metadata(p)
-                .map_err(|e| elf_err(E_UA, format!("stat {label} `{}`: {e}", p.display())))?;
-            ensure_elf!(
-                !m.file_type().is_symlink() && m.file_type().is_file(),
-                E_UA,
-                "refusing symlink/non-regular {label} `{}`",
-                p.display()
-            );
-            Ok(m)
-        },
-    );
+fn verify_relocated(path: &Path, lbl: &str) -> ElfRes<PathBuf> {
+    let reg = |p: &Path| -> ElfRes<fs::Metadata> {
+        let m = er(fs::symlink_metadata(p), E_UA, p)?;
+        let ft = m.file_type();
+        ensure_elf!(!ft.is_symlink() && ft.is_file(), E_UA, "{lbl}");
+        Ok(m)
+    };
     ensure_elf!(
         !path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir)),
         E_UA,
-        "refusing {label} `{}` with `..`",
-        path.display()
+        "`..`"
     );
-    let _ = chk_reg(path)?;
-    let abs = match path.is_absolute() {
-        true => path.to_path_buf(),
-        false => fs::canonicalize(path)
-            .map_err(|e| ua(format!("canonicalize {label} `{}`: {e}", path.display())))?,
+    reg(path)?;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        er(fs::canonicalize(path), E_UA, path)?
     };
-    let fmeta = chk_reg(&abs)?;
+    let fm = reg(&abs)?;
     #[cfg(unix)]
     {
-        let (euid, strict_d, mut d, mut cur) = (
+        let (euid, sd, mut d, mut cur) = (
             current_effective_uid()?,
-            if label.ends_with(".so") { 3usize } else { 2 },
+            if lbl.ends_with(".so") { 3usize } else { 2 },
             0usize,
             abs.parent(),
         );
-        ensure_elf!(
-            (fmeta.mode() & 0o022) == 0 && (fmeta.uid() == 0 || fmeta.uid() == euid),
-            E_UA,
-            "refusing writable/foreign {label} `{}`",
-            abs.display()
-        );
+        let own = |u| u == 0 || u == euid;
+        ensure_elf!((fm.mode() & 0o022) == 0 && own(fm.uid()), E_UA, "{lbl}");
         while let Some(dir) = cur {
             d += 1;
-            let dm = fs::symlink_metadata(dir)
-                .map_err(|e| ua(format!("stat ancestor `{}`: {e}", dir.display())))?;
+            let dm = er(fs::symlink_metadata(dir), E_UA, dir)?;
+            let (ft, uid, md) = (dm.file_type(), dm.uid(), dm.mode());
             ensure_elf!(
-                !dm.file_type().is_symlink()
-                    && dm.file_type().is_dir()
-                    && (dm.uid() == 0 || dm.uid() == euid)
-                    && ((dm.mode() & 0o022) == 0
-                        || (d > strict_d && dm.uid() == 0 && (dm.mode() & 0o1000) != 0)),
+                !ft.is_symlink()
+                    && ft.is_dir()
+                    && own(uid)
+                    && ((md & 0o022) == 0 || (d > sd && uid == 0 && (md & 0o1000) != 0)),
                 E_UA,
-                "refusing unsafe dir `{}`",
+                "{}",
                 dir.display()
             );
             cur = dir.parent();
@@ -301,292 +282,221 @@ fn verify_hygienic_relocated_tool_path(path: &Path, label: &str) -> ElfRes<PathB
     }
     Ok(abs)
 }
-pub fn verify_nix_store_anchored_path(
-    path: &Path,
-    expected_prefix: &str,
-    label: &str,
-) -> ElfRes<PathBuf> {
-    if expected_prefix == PINNED_LEAN_435_STORE_PREFIX
-        && !path.to_string_lossy().starts_with("/nix/store/")
-    {
-        return verify_hygienic_relocated_tool_path(path, label);
+pub fn verify_nix_store_anchored_path(p: &Path, pfx: &str, lbl: &str) -> ElfRes<PathBuf> {
+    let (i435, s) = (pfx == PFX435, p.to_string_lossy());
+    if i435 && !s.starts_with(NIX) {
+        return verify_relocated(p, lbl);
     }
-    let req = if expected_prefix == PINNED_LEAN_435_STORE_PREFIX {
-        "/nix/store/"
-    } else {
-        expected_prefix
-    };
-    ensure_elf!(
-        path.to_string_lossy().starts_with(req),
-        E_UA,
-        "unanchored {label} `{}` outside `{req}`",
-        path.display()
-    );
-    let canon = fs::canonicalize(path).map_err(|e| {
-        elf_err(
-            E_UA,
-            format!("canonicalize {label} `{}`: {e}", path.display()),
-        )
-    })?;
-    ensure_elf!(
-        canon.to_string_lossy().starts_with(req),
-        E_UA,
-        "canonical {label} `{}` outside `{req}`",
-        canon.display()
-    );
+    let req = if i435 { NIX } else { pfx };
+    ensure_elf!(s.starts_with(req), E_UA, "{lbl}");
+    let canon = er(fs::canonicalize(p), E_UA, p)?;
+    ensure_elf!(canon.to_string_lossy().starts_with(req), E_UA, "{lbl}");
     Ok(canon)
 }
-fn verify_pinned_file_digests(
-    path: &Path,
-    label: &str,
-    err_code: &str,
-    exp_b3: Option<&str>,
-    exp_sha: Option<&str>,
-    pinned_b3: &str,
-    pinned_sha: &str,
+fn verify_digests(
+    p: &Path,
+    lbl: &str,
+    code: &str,
+    eb3: Option<&str>,
+    esha: Option<&str>,
+    pb3: &str,
+    psha: &str,
 ) -> ElfRes<(String, String)> {
-    let b3 = hash_file_blake3_hex(path).map_err(|e| elf_err(err_code, e.message))?;
-    let sha = if b3 == pinned_b3 {
-        pinned_sha.into()
+    let me = |e: super::PccElfError| elf_err(code, e.message);
+    let b3 = hash_file_blake3_hex(p).map_err(me)?;
+    let sha = if b3 == pb3 {
+        psha.into()
     } else {
-        hash_file_sha256_hex(path).map_err(|e| elf_err(err_code, e.message))?
+        hash_file_sha256_hex(p).map_err(me)?
     };
-    for (alg, act, exp_opt) in [("BLAKE3", &b3, exp_b3), ("SHA-256", &sha, exp_sha)] {
+    for (alg, act, exp_opt) in [("BLAKE3", &b3, eb3), ("SHA-256", &sha, esha)] {
         if let Some(exp) = exp_opt {
-            ensure_elf!(
-                act == exp,
-                err_code,
-                "unauthenticated {label} `{}`: {alg} {act} != {exp}",
-                path.display()
-            );
+            ensure_elf!(act == exp, code, "{lbl} {alg} {act} != {exp}");
         }
     }
     Ok((b3, sha))
 }
 fn verify_sibling_so(
-    lean_paths: &[&Path],
-    so_name: &str,
-    err_code: &str,
-    exp_b3: Option<&str>,
-    exp_sha: Option<&str>,
-    pin_b3: &str,
-    pin_sha: &str,
-    anchor_pfx: Option<&str>,
+    paths: &[&Path],
+    so: &str,
+    code: &str,
+    eb3: Option<&str>,
+    esha: Option<&str>,
+    pb3: &str,
+    psha: &str,
+    anchor: Option<&str>,
 ) -> ElfRes<(Option<PathBuf>, String, String)> {
-    let mut existing = Vec::new();
-    for p in lean_paths {
+    let mut ex = Vec::new();
+    for p in paths {
         if let Some(c) = p
             .parent()
             .and_then(Path::parent)
-            .map(|r| r.join("lib").join("lean").join(so_name))
-            .filter(|c| c.exists() && !existing.contains(c))
+            .map(|r| r.join("lib/lean").join(so))
+            .filter(|c| c.exists() && !ex.contains(c))
         {
-            existing.push(c);
+            ex.push(c);
         }
     }
-    let (label, pinned, mut vb3, mut vsha) = (
-        format!("sibling {so_name}"),
-        exp_b3.is_some() || exp_sha.is_some(),
+    let (pinned, mut vb3, mut vsha) = (
+        eb3.is_some() || esha.is_some(),
         String::new(),
         String::new(),
     );
-    if existing.is_empty() {
-        ensure_elf!(!pinned, err_code, "missing {label}");
+    if ex.is_empty() {
+        ensure_elf!(!pinned, code, "missing {so}");
         return Ok((None, vb3, vsha));
     }
     if pinned {
-        for lp in &existing {
-            (vb3, vsha) =
-                verify_pinned_file_digests(lp, &label, err_code, exp_b3, exp_sha, pin_b3, pin_sha)?;
+        for lp in &ex {
+            (vb3, vsha) = verify_digests(lp, so, code, eb3, esha, pb3, psha)?;
         }
     } else {
-        (vb3, vsha) =
-            verify_pinned_file_digests(&existing[0], &label, err_code, None, None, pin_b3, pin_sha)
-                .unwrap_or_default();
+        (vb3, vsha) = verify_digests(&ex[0], so, code, None, None, pb3, psha).unwrap_or_default();
     }
-    let first = existing.swap_remove(0);
+    let first = ex.swap_remove(0);
     Ok((
-        Some(match anchor_pfx {
-            Some(pfx) => verify_nix_store_anchored_path(&first, pfx, so_name)?,
+        Some(match anchor {
+            Some(pfx) => verify_nix_store_anchored_path(&first, pfx, so)?,
             None => first,
         }),
         vb3,
         vsha,
     ))
 }
-pub fn resolve_and_verify_lean_toolchain(
-    lean_bin: &Path,
-    trust: &LeanTrustOptions,
-) -> ElfRes<VerifiedLeanToolchain> {
-    resolve_and_verify_lean_toolchain_with_env(lean_bin, trust, &ToolchainSearchEnv::default())
+pub fn resolve_and_verify_lean_toolchain(lb: &Path, t: &Opt) -> ElfRes<Vlt> {
+    resolve_and_verify_lean_toolchain_with_env(lb, t, &Env::default())
 }
-pub fn resolve_and_verify_lean_toolchain_with_env(
-    lean_bin: &Path,
-    trust: &LeanTrustOptions,
-    env: &ToolchainSearchEnv,
-) -> ElfRes<VerifiedLeanToolchain> {
-    let (resolved, opt_hex) = (
-        resolve_portable_tool_path("lean", Some(lean_bin), None, env),
-        |v: &Option<String>, fl| {
-            v.as_deref()
-                .map(|e| normalize_hash_64_hex(e, fl))
-                .transpose()
-        },
-    );
-    ensure_elf!(
-        resolved.exists(),
-        E_UN,
-        "Lean executable `{}` does not exist",
-        resolved.display()
-    );
-    let (exp_lean_sha, exp_lib_sha) = (
-        opt_hex(&trust.expected_lean_sha256, "--expected-lean-sha256")?,
-        opt_hex(
-            &trust.expected_libleanshared_sha256,
-            "--expected-libleanshared-sha256",
-        )?,
-    );
-    let exp_lean_b3 =
-        opt_hex(&trust.expected_lean_blake3, "--expected-lean-blake3")?.or_else(|| {
-            (exp_lean_sha.is_none() && !trust.allow_unpinned_lean)
-                .then(|| PINNED_LEAN_435_BINARY_BLAKE3.into())
-        });
-    let (lean_binary_blake3, lean_binary_sha256) = verify_pinned_file_digests(
-        &resolved,
-        "Lean binary",
-        "E_PCC_LEAN_BINARY_MISMATCH",
-        exp_lean_b3.as_deref(),
-        exp_lean_sha.as_deref(),
+pub fn resolve_and_verify_lean_toolchain_with_env(lb: &Path, t: &Opt, env: &Env) -> ElfRes<Vlt> {
+    let (res, unp, pb3, sb3p, ib3p) = (
+        resolve_portable_tool_path("lean", Some(lb), None, env),
+        t.allow_unpinned_lean,
         PINNED_LEAN_435_BINARY_BLAKE3,
+        PINNED_LIBLEANSHARED_435_BLAKE3,
+        PINNED_LIBINIT_SHARED_435_BLAKE3,
+    );
+    let oh = |v: &Option<String>, fl| {
+        v.as_deref()
+            .map(|e| normalize_hash_64_hex(e, &format!("--expected-{fl}")))
+            .transpose()
+    };
+    ensure_elf!(res.exists(), E_UN, "missing `{}`", res.display());
+    let (els, elbs) = (
+        oh(&t.expected_lean_sha256, "lean-sha256")?,
+        oh(&t.expected_libleanshared_sha256, "libleanshared-sha256")?,
+    );
+    let (el0, es0) = (&t.expected_lean_blake3, &t.expected_lean_sha256);
+    let elb = oh(el0, "lean-blake3")?.or_else(|| (els.is_none() && !unp).then(|| pb3.into()));
+    let (lb3, lsha) = verify_digests(
+        &res,
+        "lean",
+        "E_PCC_LEAN_BINARY_MISMATCH",
+        elb.as_deref(),
+        els.as_deref(),
+        pb3,
         PINNED_LEAN_435_BINARY_SHA256,
     )?;
-    let using_435 = (trust.expected_lean_blake3.is_none() && trust.expected_lean_sha256.is_none())
-        || lean_binary_blake3 == PINNED_LEAN_435_BINARY_BLAKE3;
-    let (anchor_pfx, pin435) = (
-        (!trust.allow_unpinned_lean).then_some(if using_435 {
-            PINNED_LEAN_435_STORE_PREFIX
-        } else {
-            "/nix/store/"
-        }),
-        !trust.allow_unpinned_lean && using_435,
+    let u435 = (el0.is_none() && es0.is_none()) || lb3 == pb3;
+    let (apfx, p435) = (
+        (!unp).then_some(if u435 { PFX435 } else { NIX }),
+        !unp && u435,
     );
-    let exp_lib_b3 = opt_hex(
-        &trust.expected_libleanshared_blake3,
-        "--expected-libleanshared-blake3",
-    )?
-    .or_else(|| (exp_lib_sha.is_none() && pin435).then(|| PINNED_LIBLEANSHARED_435_BLAKE3.into()));
-    let canon_lean = fs::canonicalize(&resolved).ok();
-    let mut lean_cands = vec![resolved.as_path()];
-    lean_cands.extend(canon_lean.as_deref());
-    let (libleanshared_path, libleanshared_blake3, libleanshared_sha256) = verify_sibling_so(
-        &lean_cands,
+    let elbb = oh(&t.expected_libleanshared_blake3, "libleanshared-blake3")?
+        .or_else(|| (elbs.is_none() && p435).then(|| sb3p.into()));
+    let canon = fs::canonicalize(&res).ok();
+    let mut cands = vec![res.as_path()];
+    cands.extend(canon.as_deref());
+    let (sp, sb3, ssha) = verify_sibling_so(
+        &cands,
         "libleanshared.so",
         "E_PCC_LIBLEANSHARED_MISMATCH",
-        exp_lib_b3.as_deref(),
-        exp_lib_sha.as_deref(),
-        PINNED_LIBLEANSHARED_435_BLAKE3,
+        elbb.as_deref(),
+        elbs.as_deref(),
+        sb3p,
         PINNED_LIBLEANSHARED_435_SHA256,
-        anchor_pfx,
+        apfx,
     )?;
-    let final_lean = match anchor_pfx {
-        Some(pfx) => verify_nix_store_anchored_path(&resolved, pfx, "lean")?,
-        None => resolved,
+    let lean_bin = match apfx {
+        Some(pfx) => verify_nix_store_anchored_path(&res, pfx, "lean")?,
+        None => res,
     };
-    let (libinit_shared_path, libinit_shared_blake3, libinit_shared_sha256) = verify_sibling_so(
-        &[final_lean.as_path()],
+    let (ip, ib3, isha) = verify_sibling_so(
+        &[lean_bin.as_path()],
         "libInit_shared.so",
         "E_PCC_LIBINIT_SHARED_MISMATCH",
-        pin435.then_some(PINNED_LIBINIT_SHARED_435_BLAKE3),
+        p435.then_some(ib3p),
         None,
-        PINNED_LIBINIT_SHARED_435_BLAKE3,
+        ib3p,
         PINNED_LIBINIT_SHARED_435_SHA256,
-        pin435.then_some(PINNED_LEAN_435_STORE_PREFIX),
+        p435.then_some(PFX435),
     )?;
-    Ok(VerifiedLeanToolchain {
-        lean_bin: final_lean,
-        lean_binary_blake3,
-        lean_binary_sha256,
-        libleanshared_path,
-        libleanshared_blake3,
-        libleanshared_sha256,
-        libinit_shared_path,
-        libinit_shared_blake3,
-        libinit_shared_sha256,
-        nix_store_anchored: anchor_pfx.is_some(),
+    Ok(Vlt {
+        lean_bin,
+        lean_binary_blake3: lb3,
+        lean_binary_sha256: lsha,
+        libleanshared_path: sp,
+        libleanshared_blake3: sb3,
+        libleanshared_sha256: ssha,
+        libinit_shared_path: ip,
+        libinit_shared_blake3: ib3,
+        libinit_shared_sha256: isha,
+        nix_store_anchored: apfx.is_some(),
     })
 }
 pub fn resolve_and_verify_independent_kernel_tools_with_env(
-    lean_bin: &Path,
-    trust: &LeanTrustOptions,
-    env: &ToolchainSearchEnv,
-) -> ElfRes<VerifiedIndependentKernelTools> {
-    let vt = |name: &str, eb3: &str, esha: &str| -> ElfRes<(PathBuf, String, String)> {
-        let p = resolve_portable_tool_path(name, None, Some(lean_bin), env);
-        ensure_elf!(
-            p.is_file(),
-            E_IND,
-            "missing required tool `{}`",
-            p.display()
-        );
-        let (b3, sha) = verify_pinned_file_digests(
-            &p,
-            name,
-            E_IND,
-            (!trust.allow_unpinned_lean).then_some(eb3),
-            None,
-            eb3,
-            esha,
-        )?;
+    lb: &Path,
+    t: &Opt,
+    env: &Env,
+) -> ElfRes<Vik> {
+    let unp = t.allow_unpinned_lean;
+    let vt = |nm: &str, eb3: &str, esha: &str| -> ElfRes<(PathBuf, String, String)> {
+        let p = resolve_portable_tool_path(nm, None, Some(lb), env);
+        ensure_elf!(p.is_file(), E_IND, "missing `{}`", p.display());
+        let (b3, sha) = verify_digests(&p, nm, E_IND, (!unp).then_some(eb3), None, eb3, esha)?;
         Ok((
-            if !trust.allow_unpinned_lean {
-                verify_nix_store_anchored_path(&p, PINNED_LEAN_435_STORE_PREFIX, name)?
-            } else {
+            if unp {
                 p
+            } else {
+                verify_nix_store_anchored_path(&p, PFX435, nm)?
             },
             b3,
             sha,
         ))
     };
-    let [(le_b, le_3, le_s), (na_b, na_3, na_s), (cr_b, cr_3, cr_s), (pa_b, pa_3, pa_s)] = [
-        (
+    let [(a0, a1, a2), (b0, b1, b2), (c0, c1, c2), (d0, d1, d2)] = [
+        vt(
             "leanexport",
             PINNED_LEANEXPORT_435_BLAKE3,
             PINNED_LEANEXPORT_435_SHA256,
-        ),
-        (
+        )?,
+        vt(
             "nanoda_bin",
             PINNED_NANODA_435_BLAKE3,
             PINNED_NANODA_435_SHA256,
-        ),
-        (
+        )?,
+        vt(
             "con-ron",
             PINNED_CON_RON_435_BLAKE3,
             PINNED_CON_RON_435_SHA256,
-        ),
-        (
+        )?,
+        vt(
             "leanchecker-paranoid",
             PINNED_LEANCHECKER_PARANOID_435_BLAKE3,
             PINNED_LEANCHECKER_PARANOID_435_SHA256,
-        ),
-    ]
-    .map(|(n, b3, sh)| vt(n, b3, sh))
-    .into_iter()
-    .collect::<ElfRes<Vec<_>>>()?
-    .try_into()
-    .unwrap_or_else(|_| unreachable!());
-    Ok(VerifiedIndependentKernelTools {
-        leanexport_bin: le_b,
-        leanexport_blake3: le_3,
-        leanexport_sha256: le_s,
-        nanoda_bin: na_b,
-        nanoda_blake3: na_3,
-        nanoda_sha256: na_s,
-        con_ron_bin: cr_b,
-        con_ron_blake3: cr_3,
-        con_ron_sha256: cr_s,
-        leanchecker_paranoid_bin: pa_b,
-        leanchecker_paranoid_blake3: pa_3,
-        leanchecker_paranoid_sha256: pa_s,
+        )?,
+    ];
+    Ok(Vik {
+        leanexport_bin: a0,
+        leanexport_blake3: a1,
+        leanexport_sha256: a2,
+        nanoda_bin: b0,
+        nanoda_blake3: b1,
+        nanoda_sha256: b2,
+        con_ron_bin: c0,
+        con_ron_blake3: c1,
+        con_ron_sha256: c2,
+        leanchecker_paranoid_bin: d0,
+        leanchecker_paranoid_blake3: d1,
+        leanchecker_paranoid_sha256: d2,
     })
 }
 #[cfg(unix)]
@@ -602,17 +512,17 @@ pub fn current_effective_uid() -> ElfRes<u32> {
     }
     fs::metadata("/proc/self")
         .map(|m| m.uid())
-        .map_err(|e| elf_err("E_PCC_CACHE_IO", format!("unable to determine euid: {e}")))
+        .map_err(|e| elf_err("E_PCC_CACHE_IO", format!("euid: {e}")))
 }
 #[cfg(not(unix))]
 pub fn current_effective_uid() -> ElfRes<u32> {
     Ok(0)
 }
-pub fn create_unique_private_sandbox_root(parent: &Path, prefix: &str) -> ElfRes<PathBuf> {
-    for attempt in 0u64..16 {
+pub fn create_unique_private_sandbox_root(parent: &Path, pfx: &str) -> ElfRes<PathBuf> {
+    for a in 0u64..16 {
         let (cand, mut b) = (
             parent.join(format!(
-                "{prefix}_{}_{}_{attempt}",
+                "{pfx}_{}_{}_{a}",
                 std::process::id(),
                 TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
             )),
@@ -628,8 +538,8 @@ pub fn create_unique_private_sandbox_root(parent: &Path, prefix: &str) -> ElfRes
                 return Ok(cand);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => bail_elf!(E_TMP, "create sandbox root {}: {e}", cand.display()),
+            Err(e) => bail_elf!(E_TMP, "{}: {e}", cand.display()),
         }
     }
-    bail_elf!(E_TMP, "exhausted nonce attempts under {}", parent.display())
+    bail_elf!(E_TMP, "nonce exhausted {}", parent.display())
 }
