@@ -1,0 +1,52 @@
+= Rising-Tide Anti-Gaming (Vein + Octet + Gate 10/22 v2), Honest Un-Minified TCB, Parametric 64-Node Ouroboros, and Live CAS `.npkg` v3 Execution
+:scope: noble
+
+== 1. Honest Audit Finding & Why This Wave Happened
+
+An honest self-audit of prior TCB reduction waves uncovered two structural flaws that had to be permanently fixed at both the tooling layer (upstream `OnixResearch/vein` and `OnixResearch/octet`) and inside `OnixResearch/noble-lang`:
+
+1. **Line-packing / horizontal minification gaming:** Because Gate 10 previously counted only `\n`-delimited lines (`prod_loc`), earlier shrink passes had packed 59 `.rs` files across the 4 unverified TCB crates onto 3,000–8,000-character lines, making `unverified_tcb_prod_loc` report a misleading `-97.6%` drop (`63,925 -> 1,511`) while true non-whitespace code bytes had dropped `-50.4%` (`2,083,103 -> 1,033,909`).
+2. **Copy-paste Ouroboros wave boilerplate & mock vs. live store execution:** `crates/noble-store-core/src/ouroboros_store.rs` had accumulated repetitive per-generation `OuroborosGen4..Gen13BootstrapBundle` types and functions, `NobleOuroborosDagFunctor.lean` lacked universal `∀ N-node` / `∀ K-gen` parametric theorems, and the `noble` CLI lacked a single live end-to-end command that compiles real `.nssa` -> x86-64 -> code-bound `NLD1` -> `.npkg` v3 into a CAS store, hits alpha-normalized early-cutoff cache without invoking `lean`, seals through the single linear `SealPermit` W^X funnel, and executes real x86-64 machine code on host silicon.
+
+== 2. Rising-Tide Upstream Anti-Gaming Enforcement
+
+Per the Cross-Repo Rising-Tide Mandate, the anti-gaming fix landed upstream first so horizontal minification can never recur across any repository using Vein or Octet:
+
+* **`OnixResearch/vein` (`51684ce7fff877284e8a05bc7bd6d8fe14776300`):** Added `[ratchet]` config keys `max_code_line_length` (`E_VEIN_LINE_PACKING`), `max_items_per_line` (`E_VEIN_MULTI_ITEM_LINE`), and `max_non_ws_bytes` (`E_VEIN_NON_WS_BYTES_CEILING`), a string/comment/doc-aware `LineIntegrityScanner`, and `non_ws_bytes`, `max_code_line_length_observed`, and `line_packing_violations` enforcement in `vein --scorecard` (`658/658` `vein-core`, `157/157` `vein-cli`, `15/15` ratchet tests PASS; `0` clippy warnings).
+* **`OnixResearch/octet` (`6606baab835c7fc6905985f0cff3e183b96b01c7`):** Added `SourceIntegrityPolicy` (`max_code_line_chars` -> `E_OCTET_LINE_PACKING`, `forbid_multi_item_lines` -> `E_OCTET_MULTI_ITEM_LINE`, `max_non_ws_bytes` + `fail_on_unclaimed_headroom` -> `E_OCTET_NON_WS_BYTES_EXCEEDED` / `E_OCTET_NON_WS_HEADROOM_UNCLAIMED`), `check_source_integrity_monotonicity`, Nickel contracts, and self-dogfooding on Octet (`372/372` `octet-standards` tests PASS; `0` clippy warnings).
+
+== 3. Noble Wave-13 Changes & Receipts
+
+=== 3.1 Un-Minified TCB + Ungameable `v2` Non-Whitespace-Byte Ratchets (`f8e05bfa`, `4cec7848`, `054a9cad`)
+* Formatted all 60 files across `noble-verify-core`, `noble-ssa-ast`, `noble-witness-check`, and `noble-pcc` (including `noble-pcc/build.rs` and preserving `fe489e5e`'s live Verus `option_b_base_stage_core` + `option_b_sandbox_policy_core` wiring and `74` `compile_fail` proofs) with `rustfmt --edition 2021` and clean macro/string wrapping to **`0` line-packing violations** (`max_code_line_length_observed = 156 <= 160`).
+* Upgraded `xtask/src/hygiene.rs` (Gate 10), `xtask/src/ratchet.rs` (Gate 22), `.vein.toml`, and `docs/ratchet-ledger.json` to schema **`noble-monotonic-ratchet-ledger/v2`**, locking:
+  - `tcb_line_packing_violations = 0` (`max_code_line <= 160`, hard error `E_TCB_LINE_PACKING_GAMING`)
+  - `noble_pcc_prod_loc = 13,542 <= 13,580` and **`noble_pcc_non_ws_bytes = 313,366 <= 315,000`**
+  - `unverified_tcb_prod_loc = 45,825 <= 45,880` and **`unverified_tcb_non_ws_bytes = 1,033,909 <= 1,036,000`** (genuine **`-50.4%`** reduction in non-whitespace code bytes vs. `2,083,103` baseline `7cf777f1`)
+  - Preserved all proof floors: `compile_fail_proofs_min = 74`, `type_tripwires_min = 46`, `ouroboros_store_tcb_nodes_min = 64`, `Verus = 3,084` (`2,966 + 118`, `965/965` obligations, `0` errors).
+* Updated `crates/noble-ci-gates/src/tcb_rule_ledger.rs` (`contains_axiom_pin_pair`) to handle multi-line `rustfmt` tuple formatting and synced all 47 un-minified `bedrock_loc_firewalls` in `docs/tcb-rule-ledger.json` (`check-tcb-rule-ledger` PASS, `tcb_lock_verified: true`).
+
+=== 3.2 Parametric 64-Node Ouroboros Engine & Universal Lean Section 16 (`1d22554d`, `e6002269`)
+* Collapsed all copy-pasted `OuroborosGen4..Gen13BootstrapBundle` structs and `bootstrap_canonical_ouroboros_gen4..13_deployment` functions in `crates/noble-store-core/src/ouroboros_store.rs` into ONE parametric `OuroborosGenDeploymentBundle` + `bootstrap_canonical_ouroboros_gen(anchor, sources, target_gen)` covering all **64** Sovereign-OS nodes and Gen-1..Gen-13 (**`-3,144` net real `rustfmt` LOC deleted**: `+2,566 / -5,710`, `9/9` `noble-store-core --doc` `compile_fail` PASS, `2/2` `ouroboros_self_host_e2e` PASS, `1/1` `ouroboros_genesis_embed_e2e` PASS).
+* Appended **Section 16** to `verification/gpu-lower/proofs/NobleOuroborosDagFunctor.lean` (`90 -> 94` theorems, `EXHAUSTIVE_OK checked=662`, `flake.nix` `minDecls = 655`), proving four universal parametric theorems for arbitrary `N`-node DAGs and `K`-generation chains:
+  - `ouroboros_parametric_any_dag_hotswap_preserves_root`
+  - `ouroboros_parametric_kgen_chain_monotone_sound`
+  - `ouroboros_parametric_manifest_coverage_complete`
+  - `neg_ouroboros_parametric_generation_rollback_refuted`
+* Verified across all 4 checkers: Lean 4.35 (`0` forbidden axioms), `nanoda_bin` under strict `ulimit -s 8192` (`3,786` declarations, `0` errors), `con-ron --verified --jobs=1` (`3,420` declarations), and `leanchecker-paranoid --fresh` (`PASS`).
+
+=== 3.3 Real Live CAS `.npkg` v3 Store Execution (`e47d6d66`)
+* Added `noble store exec-live` (`crates/noble-tools/src/bin/noble.rs`) and `crates/noble-tools/tests/store_live_exec_e2e.rs` (`2/2` PASS):
+  - Cold path: lowers real `.nssa` to x86-64 machine code, produces a code-bound `NLD1` proof + `.npkg` v3 package keyed by alpha-normalized `spec_id` in the CAS store, replays unconditionally via `#![no_std]` `NoStdLeanKernel`, seals via the single linear `SealPermit` W^X funnel, and executes live host x86-64 bytes checking all 6 System V AMD64 callee-saved registers and `NobleMemSem` parity.
+  - Warm / alpha-renamed / comment-edited path: hits the CAS store by alpha-normalized `spec_id` with `lean` stripped from `PATH` (zero recompilation, zero Lean invocation), still enforces full replay + W^X sealing + live x86-64 execution.
+  - Negative control: flipping 1 byte of the persisted CAS `.npkg` v3 blob on disk fails closed with `E_STORE_BLOB_TAMPERED` before sealing or execution.
+
+== 4. Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** `tcb_line_packing_violations: 128 (observed post-rustfmt) / 59 packed files -> 0` (max code line `156 <= 160`); Ouroboros per-gen bootstrap duplication `10 wave structs/fns -> 1` parametric engine (`-3,144` real `rustfmt` LOC).
+* **Invariant shifted left:** Ungameable source integrity (`non_ws_bytes`, `max_code_line <= 160`, `max_items_per_line <= 1`) shifted into three independent machine-checked layers (`vein@51684ce7`, `octet@6606baab`, and Noble Gate 10 + Gate 22 `v2`); Ouroboros soundness generalized from fixed `N`-node instances to universal `∀ N-node` / `∀ K-gen` Lean 4.35 proofs (`90 -> 94` theorems).
+* **Ratchet locked:** `docs/ratchet-ledger.json` (`v2`: `tcb_line_packing_violations: 0`, `noble_pcc_non_ws_bytes: 315,000`, `unverified_tcb_non_ws_bytes: 1,036,000`, `noble_pcc_prod_loc: 13,580`, `unverified_tcb_prod_loc: 45,880`, `compile_fail_proofs_min: 74`, `type_tripwires_min: 46`, `ouroboros_store_tcb_nodes_min: 64`), `xtask/src/{hygiene.rs,ratchet.rs,ouroboros_gate.rs}`, `.vein.toml`, `flake.nix` (`minDecls = 655`), and `docs/tcb-rule-ledger.json` (`check-tcb-hygiene` `23/23` PASS, `ratchet-scorecard --check-monotonic-against origin/main` PASS, `vein --scorecard` `ratchet=PASS`).
+* **Net TCB diff:** Un-minifying 60 files restored honest `rustfmt` line counts (`1,511 -> 45,825` prod LOC) while holding real non-whitespace TCB bytes strictly at `1,033,909` (`-50.4%` vs. `2,083,103` baseline `7cf777f1`), and deleted `-3,144` real `rustfmt` LOC from `noble-store-core` / Ouroboros E2E tests.
+* **Next highest-leverage target:** Collapse Vein's top real clone cluster `1de26111cfb141cb` (`est_removable_lines=76`, `noble-verify-core/src/option_b_dag.rs::NdjsonCursor::parse_string_cow`) and reduce `unverified_tcb_non_ws_bytes` strictly below `1,000,000` bytes under `rustfmt` formatting.
+
+Upstream Friction: OnixResearch/vein: lacked line-packing & non_ws_bytes anti-gaming gates -> 51684ce7fff877284e8a05bc7bd6d8fe14776300; OnixResearch/octet: lacked SourceIntegrityPolicy anti-minification contracts -> 6606baab835c7fc6905985f0cff3e183b96b01c7
