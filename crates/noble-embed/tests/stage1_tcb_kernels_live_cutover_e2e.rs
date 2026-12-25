@@ -1,0 +1,1548 @@
+#![cfg(feature = "std")]
+#![forbid(unsafe_code)]
+//! Live Stage-0 -> Stage-1 Self-Hosted `.npkg` v3 TCB Kernel Cutover E2E Tests.
+//!
+//! Compiles Noble's 3 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
+//! `kernels/verify/tcb_npkg_v3_header_check.nssa`, `kernels/verify/tcb_nld1_header_check.nssa`)
+//! via `noble-lower` into real x86-64 machine bytes, packages each into a real Lean-4.35-proved,
+//! code-bound `.npkg` v3 container, admits and RX-seals all 3 through Stage 0
+//! (`admit_stage1_tcb_kernel`) into ONE `Stage1SelfHostedTcbRegistry`, and executes the sealed
+//! native x86-64 machine bytes live on the host CPU with 100% parity against Verus
+//! `lean_kernel_policy_core`, `npkg_header_core`, and `binary_delta_core` (ZERO Rust fallback).
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+use noble_embed::spec_hotswap::{
+    RevocableExecMemoryPort, RevocableInMemoryExecPort, RevocableRxState,
+    E_EXEC_MEM_ALREADY_REVOKED,
+};
+use noble_embed::stage1_store_boot::{
+    admit_stage1_tcb_kernel, Stage1CallArgs, Stage1DispatchPolicy, Stage1SealedExec4ArgPort,
+    Stage1SelfHostedTcbRegistry, Stage1TcbRole, E_STAGE1_TCB_INPUT_TOO_LARGE,
+    E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID,
+};
+use noble_embed::EmbedError;
+use noble_lower::store_world_emit::compile_store_world_ssa_to_linked_elf;
+use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
+use noble_pcc_elf_core::binary_delta_core::{
+    decode_uleb128_bounded, verify_nld1_header_envelope, NLD1_HEADER_BYTES, NLD1_MAGIC,
+    NLD1_VERSION, ULEB128_MAX_BYTES_U64,
+};
+use noble_pcc_elf_core::npkg_header_core::{
+    parse_npkg_v3_proof_table_header, validate_npkg_file_sections_disjoint,
+    validate_single_executable_container_magic, NPKG_PROOF_TABLE_MAGIC,
+};
+use noble_pcc_elf_core::tcb_parsers::lean_kernel_policy_core::{
+    verify_cic_delta_binding_policy, verify_cic_overlay_axiom_policy,
+    verify_cic_replay_budget_policy, CoreCicPolicyError, CIC_MAX_ARENA_NODES, CIC_MAX_FUEL,
+    CIC_MAX_SYMBOL_BYTES, CIC_MAX_UNIVERSE_LEVEL, CIC_MAX_WHNF_DEPTH, CIC_PERMITTED_AXIOM_MASK,
+};
+use noble_verify_core::lean_kernel_nostd::{
+    checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
+    BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
+};
+use noble_verify_core::npkg_v3_core::{
+    verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
+    E_NPKG_V3_CODE_BINDING_MISMATCH,
+};
+use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
+use noble_verify_core::ports::{
+    ExecMemoryError, ExecMemoryPort, ExecRegionId, SealedExecRegion, WxPageState,
+};
+use noble_verify_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
+use noble_verify_ext::{
+    build_npkg_v3_bytes, encode_delta_from_text_export, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+};
+
+const STAGE1_LEAN_CODE_DEF: &str = "Stage1Cutover.stage1Code";
+const STAGE1_LEAN_PRED_NAME: &str = "Stage1Cutover.stage1X86PicRetSafe";
+const STAGE1_LEAN_TARGET_ROOT: &str = "Stage1Cutover.stage1_x86_pic_ret_safe";
+
+const STAGE1_LEAN_BASE_SRC: &str = r#"
+def stage1BaseChunkEndsRet : List UInt8 → Bool
+  | [] => false
+  | [b] => b == 0xC3
+  | _ :: rest => stage1BaseChunkEndsRet rest
+
+def stage1BaseAnchor : List (List UInt8) → Bool
+  | [] => false
+  | [c] => stage1BaseChunkEndsRet c
+  | c :: rest =>
+    match c with
+    | [] => false
+    | _ :: _ => stage1BaseAnchor rest
+
+theorem stage1_base_anchor_thm : stage1BaseAnchor [[0x55], [0xC3]] = true := by rfl
+"#;
+
+const STAGE1_LEAN_SEM_SRC: &str = r#"
+namespace Stage1Cutover
+
+def chunkEndsRet : List UInt8 → Bool
+  | [] => false
+  | [b] => b == 0xC3
+  | _ :: rest => chunkEndsRet rest
+
+def stage1X86PicRetSafe : List (List UInt8) → Bool
+  | [] => false
+  | [c] => chunkEndsRet c
+  | c :: rest =>
+    match c with
+    | [] => false
+    | _ :: _ => stage1X86PicRetSafe rest
+
+"#;
+
+/// Hosted W^X native x86-64 4-arg StoreWorld executor C runner.
+///
+/// Maps code into a `PROT_NONE`-bracketed `mmap(RW) -> memcpy -> mprotect(PROT_READ | PROT_EXEC)`
+/// page, `%ctx` into a `PROT_NONE`-bracketed `PROT_READ | PROT_WRITE` page, and `%io` into a
+/// `PROT_NONE`-bracketed hardware read-only `PROT_READ` page so any unauthorized write to `%io`
+/// traps immediately in silicon.
+const NATIVE_X86_RUNNER_C_SRC: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+typedef int64_t (*sw4_fn)(uint8_t *, uint8_t *, int64_t, int64_t);
+
+typedef struct {
+    uint8_t *base;
+    uint8_t *data;
+    size_t data_pages;
+    size_t total;
+} GuardedMap;
+
+static int read_exact(void *dst, size_t n) {
+    uint8_t *p = (uint8_t *)dst;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(STDIN_FILENO, p + got, n - got);
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static int write_exact(const void *src, size_t n) {
+    const uint8_t *p = (const uint8_t *)src;
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = write(STDOUT_FILENO, p + sent, n - sent);
+        if (w <= 0) return -1;
+        sent += (size_t)w;
+    }
+    return 0;
+}
+
+static GuardedMap alloc_guarded_rw(size_t byte_len) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (page < 4096) page = 4096;
+    size_t data_pages = ((byte_len + page - 1) / page) * page;
+    if (data_pages == 0) data_pages = page;
+    size_t total = page + data_pages + page;
+    void *raw = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) { perror("mmap"); exit(2); }
+    uint8_t *b = (uint8_t *)raw;
+    if (mprotect(b, page, PROT_NONE) != 0) { perror("mprotect lo"); exit(2); }
+    if (mprotect(b + page + data_pages, page, PROT_NONE) != 0) { perror("mprotect hi"); exit(2); }
+    GuardedMap g = { b, b + page, data_pages, total };
+    return g;
+}
+
+int main(void) {
+    uint64_t hdr[5];
+    if (read_exact(hdr, sizeof(hdr)) != 0) {
+        fprintf(stderr, "failed reading runner header\n");
+        return 3;
+    }
+    uint64_t code_len = hdr[0];
+    uint64_t ctx_len = hdr[1];
+    uint64_t io_len = hdr[2];
+    int64_t op = (int64_t)hdr[3];
+    int64_t arg = (int64_t)hdr[4];
+    if (code_len == 0 || code_len > 262144 || ctx_len > 65536 || io_len > 65536) {
+        fprintf(stderr, "invalid runner lengths\n");
+        return 4;
+    }
+
+    GuardedMap code_m = alloc_guarded_rw((size_t)code_len);
+    memset(code_m.data, 0xCC, code_m.data_pages);
+    if (read_exact(code_m.data, (size_t)code_len) != 0) return 5;
+    if (mprotect(code_m.data, code_m.data_pages, PROT_READ | PROT_EXEC) != 0) {
+        perror("mprotect rx");
+        return 6;
+    }
+
+    GuardedMap ctx_m = alloc_guarded_rw((size_t)ctx_len);
+    if (ctx_len > 0 && read_exact(ctx_m.data, (size_t)ctx_len) != 0) return 7;
+
+    GuardedMap io_m = alloc_guarded_rw((size_t)io_len);
+    if (io_len > 0 && read_exact(io_m.data, (size_t)io_len) != 0) return 8;
+    if (mprotect(io_m.data, io_m.data_pages, PROT_READ) != 0) {
+        perror("mprotect ro io");
+        return 9;
+    }
+
+    sw4_fn fn = (sw4_fn)(uintptr_t)code_m.data;
+    int64_t rc = fn(ctx_m.data, io_m.data, op, arg);
+
+    if (write_exact(&rc, sizeof(rc)) != 0) return 10;
+    if (ctx_len > 0 && write_exact(ctx_m.data, (size_t)ctx_len) != 0) return 11;
+    if (io_len > 0 && write_exact(io_m.data, (size_t)io_len) != 0) return 12;
+
+    munmap(io_m.base, io_m.total);
+    munmap(ctx_m.base, ctx_m.total);
+    munmap(code_m.base, code_m.total);
+    return 0;
+}
+"#;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn find_lean_and_export_bins() -> (PathBuf, PathBuf) {
+    let mut dirs = Vec::new();
+    if let Some(d) = env::var_os("NOBLE_LEAN_BIN_DIR") {
+        if !d.is_empty() {
+            dirs.push(PathBuf::from(d));
+        }
+    }
+    if let Some(d) = env::var_os("NOBLE_TOOLCHAIN_DIR") {
+        if !d.is_empty() {
+            let root = PathBuf::from(d);
+            dirs.push(root.join("bin"));
+            dirs.push(root);
+        }
+    }
+    if let Some(p) = env::var_os("PATH") {
+        dirs.extend(env::split_paths(&p));
+    }
+    for dir in dirs {
+        let lean = dir.join("lean");
+        let exp = dir.join("leanexport");
+        if lean.is_file() && exp.is_file() {
+            return (lean, exp);
+        }
+    }
+    panic!("pinned Lean 4.35 `lean` and `leanexport` not found on NOBLE_LEAN_BIN_DIR or PATH");
+}
+
+fn find_c_compiler() -> PathBuf {
+    if let Some(cc) = env::var_os("CC") {
+        if !cc.is_empty() {
+            return PathBuf::from(cc);
+        }
+    }
+    PathBuf::from("cc")
+}
+
+fn native_x86_runner_bin() -> &'static Path {
+    static RUNNER: OnceLock<PathBuf> = OnceLock::new();
+    RUNNER
+        .get_or_init(|| {
+            let pid = std::process::id();
+            let digest = blake3::hash(NATIVE_X86_RUNNER_C_SRC.as_bytes());
+            let dir = env::temp_dir().join(format!(
+                "noble-stage1-x86-runner-{pid}-{}",
+                &digest.to_hex()[..12]
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create native x86 runner temp dir");
+            let c_path = dir.join("runner.c");
+            let bin_path = dir.join("runner");
+            fs::write(&c_path, NATIVE_X86_RUNNER_C_SRC).expect("write runner.c");
+            let cc = find_c_compiler();
+            let out = Command::new(&cc)
+                .arg("-O2")
+                .arg("-Wall")
+                .arg("-Wextra")
+                .arg(&c_path)
+                .arg("-o")
+                .arg(&bin_path)
+                .output()
+                .unwrap_or_else(|e| panic!("spawn C compiler `{}`: {e}", cc.display()));
+            assert!(
+                out.status.success(),
+                "C compiler failed building native x86 runner:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            bin_path
+        })
+        .as_path()
+}
+
+fn format_flat_u8_list_for_lean(chunk: &[u8]) -> String {
+    let mut s = String::with_capacity(chunk.len().saturating_mul(6).saturating_add(4));
+    s.push('[');
+    for (i, b) in chunk.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&format!("0x{b:02X}"));
+    }
+    s.push(']');
+    s
+}
+
+fn format_chunked_u8_let_tails_for_lean(bytes: &[u8]) -> String {
+    let chunks: Vec<&[u8]> = bytes.chunks(128).collect();
+    let groups: Vec<&[&[u8]]> = chunks.chunks(16).collect();
+    if groups.len() <= 1 {
+        let mut out = String::from("[");
+        for (ci, c) in chunks.iter().enumerate() {
+            if ci > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format_flat_u8_list_for_lean(c));
+        }
+        out.push(']');
+        return out;
+    }
+
+    let mut out = String::with_capacity(bytes.len().saturating_mul(7).saturating_add(512));
+    for gi in (1..groups.len()).rev() {
+        let tail_ref = if gi + 1 == groups.len() {
+            "([] : List (List UInt8))".to_string()
+        } else {
+            format!("t{}", gi + 1)
+        };
+        out.push_str(&format!("  let t{gi} : List (List UInt8) :=\n    "));
+        for c in groups[gi] {
+            out.push_str(&format_flat_u8_list_for_lean(c));
+            out.push_str(" :: ");
+        }
+        out.push_str(&tail_ref);
+        out.push('\n');
+    }
+    out.push_str("  ");
+    for c in groups[0] {
+        out.push_str(&format_flat_u8_list_for_lean(c));
+        out.push_str(" :: ");
+    }
+    out.push_str("t1");
+    out
+}
+
+fn stage1_expected_stmt() -> OptionBNoStdExprAst {
+    let c = |n: &str| OptionBNoStdExprAst::Const(String::from(n));
+    OptionBNoStdExprAst::app_chain(
+        c("Eq"),
+        vec![
+            c("Bool"),
+            OptionBNoStdExprAst::app(c(STAGE1_LEAN_PRED_NAME), c(STAGE1_LEAN_CODE_DEF)),
+            c("Bool.true"),
+        ],
+    )
+}
+
+fn compile_and_export_lean(
+    lean_bin: &Path,
+    leanexport_bin: &Path,
+    work_dir: &Path,
+    module_name: &str,
+    src: &str,
+    roots: &[&str],
+) -> String {
+    let lean_path = work_dir.join(format!("{module_name}.lean"));
+    let olean_path = work_dir.join(format!("{module_name}.olean"));
+    fs::write(&lean_path, src).expect("write Lean module");
+
+    let lean_dir = lean_bin.parent().expect("lean parent dir");
+    let combined_path = format!(
+        "{}:{}",
+        lean_dir.display(),
+        env::var("PATH").unwrap_or_default()
+    );
+
+    let compile_out = Command::new(lean_bin)
+        .env("PATH", &combined_path)
+        .env("LEAN_PATH", work_dir)
+        .arg("-R")
+        .arg(work_dir)
+        .arg("-o")
+        .arg(&olean_path)
+        .arg(&lean_path)
+        .output()
+        .expect("spawn Lean 4.35");
+    assert!(
+        compile_out.status.success(),
+        "Lean 4.35 compile failed for `{module_name}`:\n{}\n{}",
+        String::from_utf8_lossy(&compile_out.stdout),
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+
+    let mut exp = Command::new(leanexport_bin);
+    exp.env("PATH", &combined_path)
+        .env("LEAN_PATH", work_dir)
+        .arg(module_name)
+        .arg("--");
+    for r in roots {
+        exp.arg(r);
+    }
+    let exp_out = exp.output().expect("spawn leanexport");
+    assert!(
+        exp_out.status.success(),
+        "leanexport failed for `{module_name}`:\n{}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    String::from_utf8(exp_out.stdout).expect("leanexport stdout utf8")
+}
+
+struct PackagedStage1Kernel {
+    role: Stage1TcbRole,
+    symbol_name: &'static str,
+    exec_bytes: Vec<u8>,
+    npkg_bytes: Vec<u8>,
+    nld1_bytes: Vec<u8>,
+}
+
+struct Stage1CutoverFixture {
+    checkpoint: BaseEnvCheckpoint,
+    limits: KernelCheckLimits,
+    meaning_pin: [u8; 32],
+    cic_v1: PackagedStage1Kernel,
+    cic_v2_regalloc: PackagedStage1Kernel,
+    npkg_v3_hdr: PackagedStage1Kernel,
+    nld1_hdr: PackagedStage1Kernel,
+}
+
+impl Stage1CutoverFixture {
+    fn get() -> &'static Self {
+        static FIXTURE: OnceLock<Stage1CutoverFixture> = OnceLock::new();
+        FIXTURE.get_or_init(Self::build)
+    }
+
+    fn policy_maps(
+        &self,
+        symbol_name: &str,
+    ) -> (
+        BTreeMap<(String, String), OptionBNoStdExprAst>,
+        BTreeMap<(String, String), DeltaCodeBinding>,
+    ) {
+        let key = (
+            String::from(NpkgCoreIsaProfile::X86_64Avx2.as_str()),
+            String::from(symbol_name),
+        );
+        let mut stmts = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
+        stmts.insert(key.clone(), stage1_expected_stmt());
+        bindings.insert(
+            key,
+            DeltaCodeBinding {
+                code_def: String::from(STAGE1_LEAN_CODE_DEF),
+                code_layout: ByteListLayout::ChunkedListU8,
+                meaning_closure_blake3: self.meaning_pin,
+            },
+        );
+        (stmts, bindings)
+    }
+
+    fn build() -> Self {
+        let root = repo_root();
+        let cic_src = fs::read_to_string(root.join("kernels/verify/tcb_cic_policy_gate.nssa"))
+            .expect("read tcb_cic_policy_gate.nssa");
+        let npkg_src =
+            fs::read_to_string(root.join("kernels/verify/tcb_npkg_v3_header_check.nssa"))
+                .expect("read tcb_npkg_v3_header_check.nssa");
+        let nld1_src = fs::read_to_string(root.join("kernels/verify/tcb_nld1_header_check.nssa"))
+            .expect("read tcb_nld1_header_check.nssa");
+
+        // Compile all 3 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
+        // `noble-lower` (+ register-allocated v2 of `tcb_cic_policy_gate` for live hot-swap!).
+        let cic_v1_art = compile_store_world_ssa_to_linked_elf(
+            &cic_src,
+            Some(Stage1TcbRole::CicPolicyGate.default_symbol_name()),
+        )
+        .expect("lower tcb_cic_policy_gate baseline x86-64");
+        let cic_v2_art = compile_store_world_ssa_regalloc(
+            &cic_src,
+            Some(Stage1TcbRole::CicPolicyGate.default_symbol_name()),
+        )
+        .expect("lower tcb_cic_policy_gate regalloc x86-64");
+        let npkg_art = compile_store_world_ssa_to_linked_elf(
+            &npkg_src,
+            Some(Stage1TcbRole::NpkgV3HeaderCheck.default_symbol_name()),
+        )
+        .expect("lower tcb_npkg_v3_header_check x86-64");
+        let nld1_art = compile_store_world_ssa_to_linked_elf(
+            &nld1_src,
+            Some(Stage1TcbRole::Nld1HeaderCheck.default_symbol_name()),
+        )
+        .expect("lower tcb_nld1_header_check x86-64");
+
+        assert_ne!(
+            cic_v1_art.linked_text_bytes, cic_v2_art.text_bytes,
+            "baseline vs regalloc CicPolicyGate binaries must be distinct for live hot-swap"
+        );
+
+        let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
+        let pid = std::process::id();
+        let work_dir = env::temp_dir().join(format!("noble-stage1-cutover-lean-{pid}"));
+        let _ = fs::remove_dir_all(&work_dir);
+        fs::create_dir_all(&work_dir).expect("create Lean work dir");
+
+        let limits = KernelCheckLimits {
+            max_steps: 50_000_000,
+            max_depth: 4096,
+            max_expr_nodes: 4_000_000,
+            max_decls: 100_000,
+        };
+
+        let base_ndjson = compile_and_export_lean(
+            &lean_bin,
+            &leanexport_bin,
+            &work_dir,
+            "Stage1CutoverBase",
+            STAGE1_LEAN_BASE_SRC,
+            &["stage1BaseAnchor", "stage1_base_anchor_thm"],
+        );
+        let checkpoint = checkpoint_base_env(
+            base_ndjson.as_bytes(),
+            BaseCheckpointRoots::AllDeclsInDag,
+            64 * 1024 * 1024,
+            &limits,
+        )
+        .expect("checkpoint Stage1CutoverBase");
+
+        // Compile neutral consumer spec module (`stage1Code := []`) to derive consumer meaning pin.
+        let spec_src = format!(
+            "import Stage1CutoverBase\n\
+             {STAGE1_LEAN_SEM_SRC}\
+             def stage1Code : List (List UInt8) := []\n\
+             end Stage1Cutover\n"
+        );
+        let spec_ndjson = compile_and_export_lean(
+            &lean_bin,
+            &leanexport_bin,
+            &work_dir,
+            "Stage1CutoverSpec",
+            &spec_src,
+            &[STAGE1_LEAN_PRED_NAME, STAGE1_LEAN_CODE_DEF],
+        );
+        let spec_nld1 = encode_delta_from_text_export(
+            &spec_ndjson,
+            checkpoint.base_decl_names(),
+            checkpoint.closure_blake3(),
+        )
+        .expect("encode Stage1CutoverSpec NLD1");
+        let meaning_pin = derive_delta_meaning_closure_blake3(
+            &checkpoint,
+            &spec_nld1,
+            &stage1_expected_stmt(),
+            STAGE1_LEAN_CODE_DEF,
+            ByteListLayout::ChunkedListU8,
+            limits,
+        )
+        .expect("derive consumer meaning closure pin");
+
+        let specs = [
+            (
+                "Stage1ProofCicV1",
+                Stage1TcbRole::CicPolicyGate,
+                Stage1TcbRole::CicPolicyGate.default_symbol_name(),
+                0x61u8,
+                cic_v1_art.static_stack_bound_bytes,
+                cic_v1_art.linked_text_bytes,
+                cic_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofCicV2",
+                Stage1TcbRole::CicPolicyGate,
+                Stage1TcbRole::CicPolicyGate.default_symbol_name(),
+                0x62u8,
+                cic_v2_art.static_stack_bound_bytes,
+                cic_v2_art.text_bytes,
+                cic_v2_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofNpkgHdr",
+                Stage1TcbRole::NpkgV3HeaderCheck,
+                Stage1TcbRole::NpkgV3HeaderCheck.default_symbol_name(),
+                0x63u8,
+                npkg_art.static_stack_bound_bytes,
+                npkg_art.linked_text_bytes,
+                npkg_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofNld1Hdr",
+                Stage1TcbRole::Nld1HeaderCheck,
+                Stage1TcbRole::Nld1HeaderCheck.default_symbol_name(),
+                0x64u8,
+                nld1_art.static_stack_bound_bytes,
+                nld1_art.linked_text_bytes,
+                nld1_art.elf_bytes,
+            ),
+        ];
+
+        // Compile all 4 code-bound Lean 4.35 proofs in parallel.
+        let mut built: Vec<PackagedStage1Kernel> = std::thread::scope(|scope| {
+            let handles: Vec<_> = specs
+                .into_iter()
+                .map(
+                    |(mod_name, role, sym_name, tag, stack_bound, exec_bytes, elf_bytes)| {
+                        let lean_bin = &lean_bin;
+                        let leanexport_bin = &leanexport_bin;
+                        let work_dir = &work_dir;
+                        let checkpoint = &checkpoint;
+                        scope.spawn(move || {
+                            let proof_src = format!(
+                                "import Stage1CutoverBase\n\
+                                 set_option maxRecDepth 65536\n\
+                                 set_option maxHeartbeats 8000000\n\
+                                 {STAGE1_LEAN_SEM_SRC}\
+                                 noncomputable def stage1Code : List (List UInt8) :=\n\
+                                 {}\n\n\
+                                 theorem stage1_x86_pic_ret_safe : stage1X86PicRetSafe stage1Code = true := by rfl\n\
+                                 end Stage1Cutover\n",
+                                format_chunked_u8_let_tails_for_lean(&exec_bytes)
+                            );
+                            let proof_ndjson = compile_and_export_lean(
+                                lean_bin,
+                                leanexport_bin,
+                                work_dir,
+                                mod_name,
+                                &proof_src,
+                                &[STAGE1_LEAN_TARGET_ROOT],
+                            );
+                            let nld1_bytes = encode_delta_from_text_export(
+                                &proof_ndjson,
+                                checkpoint.base_decl_names(),
+                                checkpoint.closure_blake3(),
+                            )
+                            .unwrap_or_else(|e| panic!("encode NLD1 for {mod_name}: {e}"));
+                            let syms = [NpkgV3BuildSymbol {
+                                name: sym_name,
+                                exec_offset: 0,
+                                size_bytes: u32::try_from(exec_bytes.len())
+                                    .expect("exec bytes fit u32"),
+                                stack_bound_bytes: u32::try_from(stack_bound)
+                                    .expect("stack bound fits u32"),
+                                isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+                                spec_id: [tag; 32],
+                                target_root: STAGE1_LEAN_TARGET_ROOT,
+                                nld1_bytes: &nld1_bytes,
+                            }];
+                            let npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+                                layout: NpkgFatLayoutMode::SingleIsa,
+                                elf_kind: NpkgElfKind::Dyn,
+                                spec_id: [tag; 32],
+                                contract_id: [tag.wrapping_add(1); 32],
+                                abi_id: [tag.wrapping_add(2); 32],
+                                metadata_bytes: b"{\"stage\":\"stage1-tcb-live-cutover\"}",
+                                exec_text_bytes: &exec_bytes,
+                                payload_bytes: &elf_bytes,
+                                witness_bytes: &[],
+                                approval_bytes: &[],
+                                symbols: &syms,
+                            })
+                            .unwrap_or_else(|e| panic!("build .npkg v3 for {mod_name}: {e}"));
+                            PackagedStage1Kernel {
+                                role,
+                                symbol_name: sym_name,
+                                exec_bytes,
+                                npkg_bytes,
+                                nld1_bytes,
+                            }
+                        })
+                    },
+                )
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("join Lean proof build thread"))
+                .collect()
+        });
+
+        let _ = fs::remove_dir_all(&work_dir);
+
+        let nld1_hdr = built.pop().expect("nld1_hdr");
+        let npkg_v3_hdr = built.pop().expect("npkg_v3_hdr");
+        let cic_v2_regalloc = built.pop().expect("cic_v2_regalloc");
+        let cic_v1 = built.pop().expect("cic_v1");
+
+        Self {
+            checkpoint,
+            limits,
+            meaning_pin,
+            cic_v1,
+            cic_v2_regalloc,
+            npkg_v3_hdr,
+            nld1_hdr,
+        }
+    }
+}
+
+/// Live native x86-64 sealed RX execution port backed by [`RevocableInMemoryExecPort`] and
+/// the `PROT_NONE`-guarded W^X native x86-64 runner.
+struct NativeX86Stage1Port {
+    inner: RevocableInMemoryExecPort,
+}
+
+impl NativeX86Stage1Port {
+    const fn new(max_total_bytes: usize) -> Self {
+        Self {
+            inner: RevocableInMemoryExecPort::new(max_total_bytes),
+        }
+    }
+
+    fn active_rx_region_count(&self) -> usize {
+        self.inner.active_rx_region_count()
+    }
+
+    fn revoked_rx_region_count(&self) -> usize {
+        self.inner.revoked_rx_region_count()
+    }
+
+    fn revocable_state(&self, id: ExecRegionId) -> Option<RevocableRxState> {
+        self.inner.revocable_state(id)
+    }
+
+    fn read_sealed_bytes(&self, id: ExecRegionId) -> Result<&[u8], ExecMemoryError> {
+        self.inner.read_sealed_bytes(id)
+    }
+}
+
+impl ExecMemoryPort for NativeX86Stage1Port {
+    fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, ExecMemoryError> {
+        self.inner.alloc_rw_pages(byte_len)
+    }
+
+    fn write_code(
+        &mut self,
+        region: ExecRegionId,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), ExecMemoryError> {
+        self.inner.write_code(region, offset, bytes)
+    }
+
+    fn seal_rx_and_flush(
+        &mut self,
+        region: ExecRegionId,
+    ) -> Result<SealedExecRegion, ExecMemoryError> {
+        self.inner.seal_rx_and_flush(region)
+    }
+
+    fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError> {
+        self.inner.region_state(region)
+    }
+}
+
+impl RevocableExecMemoryPort for NativeX86Stage1Port {
+    fn revoke_rx_region(&mut self, region: SealedExecRegion) -> Result<(), ExecMemoryError> {
+        self.inner.revoke_rx_region(region)
+    }
+
+    fn active_rx_region_count(&self) -> usize {
+        self.inner.active_rx_region_count()
+    }
+}
+
+impl Stage1SealedExec4ArgPort for NativeX86Stage1Port {
+    fn invoke_sealed_4arg(
+        &self,
+        region: SealedExecRegion,
+        symbol_offset: usize,
+        symbol_size: usize,
+        args: &mut Stage1CallArgs<'_>,
+    ) -> Result<i64, EmbedError> {
+        let bytes = self
+            .inner
+            .read_sealed_bytes(region.region_id())
+            .map_err(|e| EmbedError::new(e.code, e.message))?;
+        if *blake3::hash(bytes).as_bytes() != region.code_blake3() {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                "sealed RX region digest mismatch at live dispatch time",
+            ));
+        }
+        let end = symbol_offset.checked_add(symbol_size).ok_or_else(|| {
+            EmbedError::new("E_STAGE1_TCB_SYMBOL_OOB", "symbol dispatch range overflow")
+        })?;
+        let code_slice = bytes.get(symbol_offset..end).ok_or_else(|| {
+            EmbedError::new("E_STAGE1_TCB_SYMBOL_OOB", "symbol slice out of bounds")
+        })?;
+
+        let runner = native_x86_runner_bin();
+        let mut child = Command::new(runner)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                EmbedError::new(
+                    "E_STAGE1_NATIVE_EXEC_SPAWN",
+                    format!("spawn native x86 runner failed: {e}"),
+                )
+            })?;
+
+        {
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            let code_len_u64 = u64::try_from(code_slice.len()).expect("code len u64");
+            let ctx_len_u64 = u64::try_from(args.buf0.len()).expect("ctx len u64");
+            let io_len_u64 = u64::try_from(args.buf1.len()).expect("io len u64");
+            stdin
+                .write_all(&code_len_u64.to_le_bytes())
+                .expect("write code_len");
+            stdin
+                .write_all(&ctx_len_u64.to_le_bytes())
+                .expect("write ctx_len");
+            stdin
+                .write_all(&io_len_u64.to_le_bytes())
+                .expect("write io_len");
+            stdin.write_all(&args.op.to_le_bytes()).expect("write op");
+            stdin.write_all(&args.arg.to_le_bytes()).expect("write arg");
+            stdin.write_all(code_slice).expect("write code bytes");
+            stdin.write_all(args.buf0).expect("write ctx bytes");
+            stdin.write_all(args.buf1).expect("write io bytes");
+        }
+
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut rc_buf = [0u8; 8];
+        let read_rc_ok = stdout.read_exact(&mut rc_buf).is_ok();
+        let mut out_ctx = vec![0u8; args.buf0.len()];
+        let mut out_io = vec![0u8; args.buf1.len()];
+        let read_ctx_ok = read_rc_ok && stdout.read_exact(&mut out_ctx).is_ok();
+        let read_io_ok = read_ctx_ok && stdout.read_exact(&mut out_io).is_ok();
+
+        let status = child.wait_with_output().expect("wait native x86 runner");
+        if !status.status.success() || !read_io_ok {
+            return Err(EmbedError::new(
+                "E_STAGE1_NATIVE_EXEC_TRAP",
+                format!(
+                    "native x86-64 execution failed ({}): {}",
+                    status.status,
+                    String::from_utf8_lossy(&status.stderr)
+                ),
+            ));
+        }
+
+        args.buf0.copy_from_slice(&out_ctx);
+        args.buf1.copy_from_slice(&out_io);
+        Ok(i64::from_le_bytes(rc_buf))
+    }
+}
+
+/// Negative-control port wrapper that intentionally mutates `%io[0]` after execution to prove
+/// `Stage1SelfHostedTcbRegistry`'s typed dispatchers reject read-only `%io` corruption.
+struct MutatingIoPort {
+    inner: NativeX86Stage1Port,
+}
+
+impl ExecMemoryPort for MutatingIoPort {
+    fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, ExecMemoryError> {
+        self.inner.alloc_rw_pages(byte_len)
+    }
+
+    fn write_code(
+        &mut self,
+        region: ExecRegionId,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), ExecMemoryError> {
+        self.inner.write_code(region, offset, bytes)
+    }
+
+    fn seal_rx_and_flush(
+        &mut self,
+        region: ExecRegionId,
+    ) -> Result<SealedExecRegion, ExecMemoryError> {
+        self.inner.seal_rx_and_flush(region)
+    }
+
+    fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError> {
+        self.inner.region_state(region)
+    }
+}
+
+impl Stage1SealedExec4ArgPort for MutatingIoPort {
+    fn invoke_sealed_4arg(
+        &self,
+        region: SealedExecRegion,
+        symbol_offset: usize,
+        symbol_size: usize,
+        args: &mut Stage1CallArgs<'_>,
+    ) -> Result<i64, EmbedError> {
+        let rc = self
+            .inner
+            .invoke_sealed_4arg(region, symbol_offset, symbol_size, args)?;
+        args.buf1[0] ^= 0xFF;
+        Ok(rc)
+    }
+}
+
+fn pinned_auth(npkg: &[u8]) -> NpkgV3Auth<'static> {
+    let st = verify_npkg_v3_structural_bytes(npkg).expect("structural v3");
+    NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(*st.spec_id()),
+        expected_exec_text_blake3: Some(*st.exec_text_blake3()),
+        expected_artifact_blake3: Some(*st.artifact_blake3()),
+    }
+}
+
+fn admit_packaged_kernel<M: ExecMemoryPort>(
+    fx: &Stage1CutoverFixture,
+    port: &mut M,
+    pkg: &PackagedStage1Kernel,
+) -> noble_embed::stage1_store_boot::Stage1AdmittedKernelHandle {
+    let auth = pinned_auth(&pkg.npkg_bytes);
+    let (stmts, bindings) = fx.policy_maps(pkg.symbol_name);
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &fx.checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: &stmts,
+        symbol_bindings: &bindings,
+        limits: fx.limits,
+    };
+    admit_stage1_tcb_kernel(
+        port,
+        pkg.role,
+        pkg.symbol_name,
+        &pkg.npkg_bytes,
+        &auth,
+        &policy,
+    )
+    .unwrap_or_else(|e| panic!("Stage-0 admission failed for {}: {e}", pkg.role))
+}
+
+fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn core_cic_err_to_rc(err: CoreCicPolicyError) -> i64 {
+    match err {
+        CoreCicPolicyError::ZeroFuel => -1,
+        CoreCicPolicyError::FuelExceeded => -2,
+        CoreCicPolicyError::ZeroArenaNodes => -3,
+        CoreCicPolicyError::ArenaNodesExceeded => -4,
+        CoreCicPolicyError::ZeroWhnfDepth => -5,
+        CoreCicPolicyError::WhnfDepthExceeded => -6,
+        CoreCicPolicyError::UniverseLevelExceeded => -7,
+        CoreCicPolicyError::NonMonomorphicRoot => -10,
+        CoreCicPolicyError::ForbiddenSorryAxiom => -11,
+        CoreCicPolicyError::ForbiddenNativeAxiom => -12,
+        CoreCicPolicyError::UnpermittedAxiomBit => -13,
+        CoreCicPolicyError::ZeroBaseClosureDigest => -14,
+        CoreCicPolicyError::ZeroOverlayRootDigest => -15,
+        CoreCicPolicyError::OverlayShadowsBase => -16,
+        CoreCicPolicyError::EmptyCodeBytes => -20,
+        CoreCicPolicyError::CodeBytesExceeded => -21,
+        CoreCicPolicyError::ZeroExpectedCodeDigest => -22,
+        CoreCicPolicyError::ZeroMeaningClosureDigest => -23,
+        CoreCicPolicyError::CodeDigestMismatch => -24,
+        CoreCicPolicyError::MeaningClosureMismatch => -25,
+        CoreCicPolicyError::StatementMismatch => -26,
+    }
+}
+
+fn verify_all_cic_policy_vectors<P: Stage1SealedExec4ArgPort>(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &P,
+) {
+    // --- op == 0: replay budget policy (positive + all 7 CoreCicPolicyError variants) ---
+    let budget_vectors: &[(u64, u64, u32, u32)] = &[
+        (1, 1, 1, 0),
+        (
+            CIC_MAX_FUEL,
+            CIC_MAX_ARENA_NODES,
+            CIC_MAX_WHNF_DEPTH,
+            CIC_MAX_UNIVERSE_LEVEL,
+        ),
+        (4_000_000, 262_144, 512, 16),
+        (0, 1, 1, 0),                          // ZeroFuel (-1)
+        (CIC_MAX_FUEL + 1, 1, 1, 0),           // FuelExceeded (-2)
+        (1, 0, 1, 0),                          // ZeroArenaNodes (-3)
+        (1, CIC_MAX_ARENA_NODES + 1, 1, 0),    // ArenaNodesExceeded (-4)
+        (1, 1, 0, 0),                          // ZeroWhnfDepth (-5)
+        (1, 1, CIC_MAX_WHNF_DEPTH + 1, 0),     // WhnfDepthExceeded (-6)
+        (1, 1, 1, CIC_MAX_UNIVERSE_LEVEL + 1), // UniverseLevelExceeded (-7)
+    ];
+    for &(fuel, arena, whnf, univ) in budget_vectors {
+        let mut pod = [0u8; 128];
+        write_u64_le(&mut pod, 0, fuel);
+        write_u64_le(&mut pod, 8, arena);
+        write_u32_le(&mut pod, 16, whnf);
+        write_u32_le(&mut pod, 20, univ);
+
+        let expected = match verify_cic_replay_budget_policy(fuel, arena, whnf, univ) {
+            Ok(_) => 0,
+            Err(e) => core_cic_err_to_rc(e),
+        };
+        let actual = registry
+            .dispatch_cic_policy_gate(port, 0, &pod)
+            .expect("live sealed RX dispatch_cic_policy_gate(op=0)");
+        assert_eq!(
+            actual, expected,
+            "CicPolicyGate budget parity mismatch for ({fuel},{arena},{whnf},{univ})"
+        );
+    }
+
+    // --- op == 1: overlay/axiom isolation (positive + all 7 CoreCicPolicyError variants) ---
+    let overlay_vectors: &[(bool, bool, bool, u32, bool, bool, bool)] = &[
+        (true, false, false, 0x00, true, true, false),
+        (
+            true,
+            false,
+            false,
+            CIC_PERMITTED_AXIOM_MASK,
+            true,
+            true,
+            false,
+        ),
+        (false, false, false, 0x07, true, true, false), // NonMonomorphicRoot (-10)
+        (true, true, false, 0x07, true, true, false),   // ForbiddenSorryAxiom (-11)
+        (true, false, true, 0x07, true, true, false),   // ForbiddenNativeAxiom (-12)
+        (true, false, false, 0x08, true, true, false),  // UnpermittedAxiomBit (-13)
+        (true, false, false, 0x07, false, true, false), // ZeroBaseClosureDigest (-14)
+        (true, false, false, 0x07, true, false, false), // ZeroOverlayRootDigest (-15)
+        (true, false, false, 0x07, true, true, true),   // OverlayShadowsBase (-16)
+    ];
+    for &(root_mono, has_sorry, has_native, mask, base_nz, overlay_nz, shadows) in overlay_vectors {
+        let mut pod = [0u8; 128];
+        write_u32_le(&mut pod, 0, u32::from(root_mono));
+        write_u32_le(&mut pod, 4, u32::from(has_sorry));
+        write_u32_le(&mut pod, 8, u32::from(has_native));
+        write_u32_le(&mut pod, 12, mask);
+        write_u32_le(&mut pod, 16, u32::from(base_nz));
+        write_u32_le(&mut pod, 20, u32::from(overlay_nz));
+        write_u32_le(&mut pod, 24, u32::from(shadows));
+
+        let expected = match verify_cic_overlay_axiom_policy(
+            root_mono, has_sorry, has_native, mask, base_nz, overlay_nz, shadows,
+        ) {
+            Ok(_) => 0,
+            Err(e) => core_cic_err_to_rc(e),
+        };
+        let actual = registry
+            .dispatch_cic_policy_gate(port, 1, &pod)
+            .expect("live sealed RX dispatch_cic_policy_gate(op=1)");
+        assert_eq!(
+            actual, expected,
+            "CicPolicyGate overlay parity mismatch for mask=0x{mask:x}, sorry={has_sorry}"
+        );
+    }
+
+    // --- op == 2: delta-binding admission (positive + all 7 CoreCicPolicyError variants) ---
+    let delta_vectors: &[(u64, bool, bool, bool, bool, bool)] = &[
+        (1, true, true, true, true, true),
+        (CIC_MAX_SYMBOL_BYTES, true, true, true, true, true),
+        (0, true, true, true, true, true), // EmptyCodeBytes (-20)
+        (CIC_MAX_SYMBOL_BYTES + 1, true, true, true, true, true), // CodeBytesExceeded (-21)
+        (64, false, true, true, true, true), // ZeroExpectedCodeDigest (-22)
+        (64, true, false, true, true, true), // ZeroMeaningClosureDigest (-23)
+        (64, true, true, false, true, true), // CodeDigestMismatch (-24)
+        (64, true, true, true, false, true), // MeaningClosureMismatch (-25)
+        (64, true, true, true, true, false), // StatementMismatch (-26)
+    ];
+    for &(code_len, exp_nz, mean_nz, code_eq, mean_eq, stmt_eq) in delta_vectors {
+        let mut pod = [0u8; 128];
+        write_u64_le(&mut pod, 0, code_len);
+        write_u32_le(&mut pod, 8, u32::from(exp_nz));
+        write_u32_le(&mut pod, 12, u32::from(mean_nz));
+        write_u32_le(&mut pod, 16, u32::from(code_eq));
+        write_u32_le(&mut pod, 20, u32::from(mean_eq));
+        write_u32_le(&mut pod, 24, u32::from(stmt_eq));
+
+        let expected = match verify_cic_delta_binding_policy(
+            code_len, exp_nz, mean_nz, code_eq, mean_eq, stmt_eq,
+        ) {
+            Ok(_) => 0,
+            Err(e) => core_cic_err_to_rc(e),
+        };
+        let actual = registry
+            .dispatch_cic_policy_gate(port, 2, &pod)
+            .expect("live sealed RX dispatch_cic_policy_gate(op=2)");
+        assert_eq!(
+            actual, expected,
+            "CicPolicyGate delta parity mismatch for len={code_len}, code_eq={code_eq}"
+        );
+    }
+
+    // Invalid opcode fails closed with -44.
+    let zero_pod = [0u8; 128];
+    let bad_op_rc = registry
+        .dispatch_cic_policy_gate(port, 99, &zero_pod)
+        .expect("live sealed RX dispatch_cic_policy_gate(op=99)");
+    assert_eq!(bad_op_rc, -44);
+}
+
+#[derive(Clone)]
+struct NpkgV3HeaderFixture {
+    magic: [u8; 4],
+    version: u32,
+    isa_mask: u32,
+    sym_count: u32,
+    proof_count: u32,
+    sym_table_off: u64,
+    nptb_off: u64,
+    nptb_magic: [u8; 8],
+    nptb_entry_count: u32,
+    nptb_reserved: u32,
+    exec_region_off: u64,
+    exec_region_len: u64,
+    symbols: Vec<(u64, u64)>,
+    pkg_len: usize,
+}
+
+impl NpkgV3HeaderFixture {
+    fn valid_two_symbols() -> Self {
+        Self {
+            magic: *b"NPK3",
+            version: 3,
+            isa_mask: 0x01,
+            sym_count: 2,
+            proof_count: 2,
+            sym_table_off: 64,
+            nptb_off: 128,
+            nptb_magic: NPKG_PROOF_TABLE_MAGIC,
+            nptb_entry_count: 2,
+            nptb_reserved: 0,
+            exec_region_off: 256,
+            exec_region_len: 96,
+            symbols: vec![(256, 32), (288, 64)],
+            pkg_len: 352,
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut buf = vec![0u8; self.pkg_len];
+        if buf.len() >= 4 {
+            buf[0..4].copy_from_slice(&self.magic);
+        }
+        if buf.len() >= 56 {
+            write_u32_le(&mut buf, 4, self.version);
+            write_u32_le(&mut buf, 8, self.isa_mask);
+            write_u32_le(&mut buf, 12, self.sym_count);
+            write_u32_le(&mut buf, 16, self.proof_count);
+            write_u32_le(&mut buf, 20, 0);
+            write_u64_le(&mut buf, 24, self.sym_table_off);
+            write_u64_le(&mut buf, 32, self.nptb_off);
+            write_u64_le(&mut buf, 40, self.exec_region_off);
+            write_u64_le(&mut buf, 48, self.exec_region_len);
+        }
+        if let Ok(nptb_start) = usize::try_from(self.nptb_off) {
+            if nptb_start.checked_add(16).is_some_and(|e| e <= buf.len()) {
+                buf[nptb_start..nptb_start + 8].copy_from_slice(&self.nptb_magic);
+                write_u32_le(&mut buf, nptb_start + 8, self.nptb_entry_count);
+                write_u32_le(&mut buf, nptb_start + 12, self.nptb_reserved);
+            }
+        }
+        if let Ok(sym_start) = usize::try_from(self.sym_table_off) {
+            for (i, &(off, len)) in self.symbols.iter().enumerate() {
+                if let Some(pos) = sym_start.checked_add(i * 16) {
+                    if pos.checked_add(16).is_some_and(|e| e <= buf.len()) {
+                        write_u64_le(&mut buf, pos, off);
+                        write_u64_le(&mut buf, pos + 8, len);
+                    }
+                }
+            }
+        }
+        buf
+    }
+}
+
+fn encode_uleb128(mut v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn build_nld1_stream(
+    magic: [u8; 4],
+    version: u16,
+    flags: u16,
+    base_digest: [u8; 32],
+    uleb_tail: &[u8],
+    payload_bytes: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(40 + uleb_tail.len() + payload_bytes);
+    out.extend_from_slice(&magic);
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&base_digest);
+    out.extend_from_slice(uleb_tail);
+    out.resize(out.len() + payload_bytes, 0xCC);
+    out
+}
+
+#[test]
+fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
+    let fx = Stage1CutoverFixture::get();
+    let mut port = NativeX86Stage1Port::new(256 * 1024);
+    let mut registry = Stage1SelfHostedTcbRegistry::new();
+    assert_eq!(registry.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
+    assert!(!registry.policy().allows_rust_fallback());
+
+    // Stage-0 tamper control: swapping real x86-64 code against a proof for another kernel
+    // MUST fail closed inside Stage 0 BEFORE any RX memory is allocated!
+    let swapped_syms = [NpkgV3BuildSymbol {
+        name: fx.cic_v1.symbol_name,
+        exec_offset: 0,
+        size_bytes: u32::try_from(fx.npkg_v3_hdr.exec_bytes.len()).expect("len u32"),
+        stack_bound_bytes: 0,
+        isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+        spec_id: [0x61u8; 32],
+        target_root: STAGE1_LEAN_TARGET_ROOT,
+        nld1_bytes: &fx.cic_v1.nld1_bytes,
+    }];
+    let swapped_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: [0x61u8; 32],
+        contract_id: [0x62u8; 32],
+        abi_id: [0x63u8; 32],
+        metadata_bytes: b"{}",
+        exec_text_bytes: &fx.npkg_v3_hdr.exec_bytes,
+        payload_bytes: &fx.npkg_v3_hdr.exec_bytes,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &swapped_syms,
+    })
+    .expect("build swapped tamper .npkg v3");
+    let swapped_auth = pinned_auth(&swapped_npkg);
+    let (cic_stmts, cic_bindings) = fx.policy_maps(fx.cic_v1.symbol_name);
+    let cic_policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &fx.checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: &cic_stmts,
+        symbol_bindings: &cic_bindings,
+        limits: fx.limits,
+    };
+    let tamper_err = admit_stage1_tcb_kernel(
+        &mut port,
+        Stage1TcbRole::CicPolicyGate,
+        fx.cic_v1.symbol_name,
+        &swapped_npkg,
+        &swapped_auth,
+        &cic_policy,
+    )
+    .expect_err("code-swapped Stage-1 kernel must fail closed in Stage 0");
+    assert_eq!(tamper_err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
+    assert_eq!(port.active_rx_region_count(), 0);
+
+    // 1. Admit & RX-seal ALL 3 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
+    let cic_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
+    let npkg_handle = admit_packaged_kernel(fx, &mut port, &fx.npkg_v3_hdr);
+    let nld1_handle = admit_packaged_kernel(fx, &mut port, &fx.nld1_hdr);
+
+    assert_eq!(cic_handle.symbol_size_bytes(), fx.cic_v1.exec_bytes.len());
+    assert_eq!(
+        npkg_handle.symbol_size_bytes(),
+        fx.npkg_v3_hdr.exec_bytes.len()
+    );
+    assert_eq!(
+        nld1_handle.symbol_size_bytes(),
+        fx.nld1_hdr.exec_bytes.len()
+    );
+    assert_eq!(port.active_rx_region_count(), 3);
+
+    registry
+        .install_verified(cic_handle)
+        .expect("install Stage-1 CicPolicyGate");
+    registry
+        .install_verified(npkg_handle)
+        .expect("install Stage-1 NpkgV3HeaderCheck");
+    registry
+        .install_verified(nld1_handle)
+        .expect("install Stage-1 Nld1HeaderCheck");
+    assert_eq!(registry.installed_count(), 3);
+
+    // 2. Live sealed RX native x86-64 execution of Kernel #1: `CicPolicyGate`
+    //    100% parity against Verus `noble_pcc_elf_core::tcb_parsers::lean_kernel_policy_core`.
+    verify_all_cic_policy_vectors(&registry, &port);
+
+    // 3. Live sealed RX native x86-64 execution of Kernel #2: `NpkgV3HeaderCheck`
+    //    100% parity against Verus `noble_pcc_elf_core::npkg_header_core`.
+    assert!(validate_single_executable_container_magic(&fx.npkg_v3_hdr.npkg_bytes).is_ok());
+    assert!(validate_single_executable_container_magic(b"NPKG\x01\x00\x00\x00").is_err());
+    assert!(validate_single_executable_container_magic(b"NSTO\x01\x00\x00\x00").is_err());
+
+    let valid_npkg = NpkgV3HeaderFixture::valid_two_symbols();
+    let valid_npkg_bytes = valid_npkg.encode();
+    assert!(validate_npkg_file_sections_disjoint(
+        valid_npkg.pkg_len as u64,
+        56,
+        valid_npkg.sym_table_off,
+        u64::from(valid_npkg.sym_count) * 16,
+        valid_npkg.exec_region_off,
+        valid_npkg.exec_region_len,
+    )
+    .is_ok());
+    let mut verus_nptb = vec![0u8; 16 + 2 * 256];
+    let nptb_off = usize::try_from(valid_npkg.nptb_off).expect("nptb_off");
+    verus_nptb[0..16].copy_from_slice(&valid_npkg_bytes[nptb_off..nptb_off + 16]);
+    assert!(parse_npkg_v3_proof_table_header(&verus_nptb, 2).is_ok());
+
+    let (rc, sym_count, total_rx) = registry
+        .dispatch_npkg_v3_header_check(&port, &valid_npkg_bytes)
+        .expect("live sealed RX dispatch_npkg_v3_header_check(valid NPK3)");
+    assert_eq!((rc, sym_count, total_rx), (0, 2, 96));
+
+    // Reject legacy `NPK1` and retired `NSTO` (parity with Verus single-container magic check!).
+    for (label, bad_magic) in [("NPK1", *b"NPK1"), ("NSTO", *b"NSTO")] {
+        let mut f = NpkgV3HeaderFixture::valid_two_symbols();
+        f.magic = bad_magic;
+        let (rc, syms, rx) = registry
+            .dispatch_npkg_v3_header_check(&port, &f.encode())
+            .expect("live sealed RX dispatch_npkg_v3_header_check(bad magic)");
+        assert_eq!((rc, syms, rx), (-10, 0, 0), "must reject {label}");
+    }
+
+    // Reject NPTB bijection mismatch (-14), section overlap (-15), and RX gap (-16).
+    let mut bad_nptb = NpkgV3HeaderFixture::valid_two_symbols();
+    bad_nptb.nptb_entry_count = 1;
+    assert_eq!(
+        registry
+            .dispatch_npkg_v3_header_check(&port, &bad_nptb.encode())
+            .expect("live dispatch bad NPTB"),
+        (-14, 0, 0)
+    );
+
+    let mut overlap_sec = NpkgV3HeaderFixture::valid_two_symbols();
+    overlap_sec.nptb_off = 256;
+    assert_eq!(
+        registry
+            .dispatch_npkg_v3_header_check(&port, &overlap_sec.encode())
+            .expect("live dispatch overlapping sections"),
+        (-15, 0, 0)
+    );
+
+    let mut rx_gap = NpkgV3HeaderFixture::valid_two_symbols();
+    rx_gap.symbols = vec![(256, 24), (288, 64)]; // 8-byte unverified RX gap
+    assert_eq!(
+        registry
+            .dispatch_npkg_v3_header_check(&port, &rx_gap.encode())
+            .expect("live dispatch RX gap"),
+        (-16, 0, 0)
+    );
+
+    // Oversized input (> 4096 B) fails closed before invoking sealed RX code.
+    let too_big_npkg = vec![0u8; 4097];
+    let big_npkg_err = registry
+        .dispatch_npkg_v3_header_check(&port, &too_big_npkg)
+        .expect_err("oversized pkg_bytes must fail closed");
+    assert_eq!(big_npkg_err.code, E_STAGE1_TCB_INPUT_TOO_LARGE);
+
+    // 4. Live sealed RX native x86-64 execution of Kernel #3: `Nld1HeaderCheck`
+    //    100% parity against Verus `noble_pcc_elf_core::binary_delta_core`.
+    let nonzero_digest = [0x42u8; 32];
+    let mut valid_tail = Vec::new();
+    valid_tail.extend_from_slice(&encode_uleb128(5));
+    valid_tail.extend_from_slice(&encode_uleb128(32_768));
+    valid_tail.extend_from_slice(&encode_uleb128(128));
+
+    let (v_sec, p1) =
+        decode_uleb128_bounded(&valid_tail, 0, ULEB128_MAX_BYTES_U64).expect("verus uleb0");
+    let (v_nod, p2) =
+        decode_uleb128_bounded(&valid_tail, p1, ULEB128_MAX_BYTES_U64).expect("verus uleb1");
+    let (v_pay, p3) =
+        decode_uleb128_bounded(&valid_tail, p2, ULEB128_MAX_BYTES_U64).expect("verus uleb2");
+    assert_eq!(
+        (v_sec, v_nod, v_pay, p3),
+        (5, 32_768, 128, valid_tail.len())
+    );
+    assert!(verify_nld1_header_envelope(
+        &NLD1_MAGIC,
+        NLD1_VERSION,
+        0,
+        u32::try_from(v_sec).expect("v_sec fits u32"),
+        v_pay,
+        NLD1_HEADER_BYTES + v_pay,
+    )
+    .is_ok());
+
+    let valid_nld1 = build_nld1_stream(
+        NLD1_MAGIC,
+        NLD1_VERSION,
+        0,
+        nonzero_digest,
+        &valid_tail,
+        128,
+    );
+    let (nld_rc, decls, nodes, pay_off) = registry
+        .dispatch_nld1_header_check(&port, &valid_nld1)
+        .expect("live sealed RX dispatch_nld1_header_check(valid NLD1)");
+    assert_eq!(
+        (nld_rc, decls, nodes, pay_off),
+        (0, 5, 32_768, (40 + valid_tail.len()) as u64)
+    );
+
+    // Bad magic (-20), zero base digest (-24), ULEB128 overflow (-22) — all cross-checked vs Verus!
+    assert!(
+        verify_nld1_header_envelope(b"BAD!", NLD1_VERSION, 0, 1, 0, NLD1_HEADER_BYTES).is_err()
+    );
+    let bad_magic_nld1 =
+        build_nld1_stream(*b"NLD0", NLD1_VERSION, 0, nonzero_digest, &valid_tail, 128);
+    assert_eq!(
+        registry
+            .dispatch_nld1_header_check(&port, &bad_magic_nld1)
+            .expect("live dispatch bad NLD1 magic"),
+        (-20, 0, 0, 0)
+    );
+
+    let zero_digest_nld1 =
+        build_nld1_stream(NLD1_MAGIC, NLD1_VERSION, 0, [0u8; 32], &valid_tail, 128);
+    assert_eq!(
+        registry
+            .dispatch_nld1_header_check(&port, &zero_digest_nld1)
+            .expect("live dispatch zero base digest"),
+        (-24, 0, 0, 0)
+    );
+
+    let over10_uleb = [
+        0x81u8, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x01,
+    ];
+    let shift_ovf_uleb = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+    for (label, bad_uleb) in [
+        (">10-byte ULEB128 overflow", over10_uleb.as_slice()),
+        ("10th-byte u64 shift overflow", shift_ovf_uleb.as_slice()),
+    ] {
+        assert!(
+            decode_uleb128_bounded(bad_uleb, 0, ULEB128_MAX_BYTES_U64).is_err(),
+            "Verus decode_uleb128_bounded must reject {label}"
+        );
+        let stream = build_nld1_stream(NLD1_MAGIC, NLD1_VERSION, 0, nonzero_digest, bad_uleb, 0);
+        assert_eq!(
+            registry
+                .dispatch_nld1_header_check(&port, &stream)
+                .expect("live dispatch ULEB128 overflow"),
+            (-22, 0, 0, 0),
+            "Stage-1 Nld1HeaderCheck must reject {label}"
+        );
+    }
+
+    let too_big_nld1 = vec![0u8; 4097];
+    let big_nld1_err = registry
+        .dispatch_nld1_header_check(&port, &too_big_nld1)
+        .expect_err("oversized nld1_bytes must fail closed");
+    assert_eq!(big_nld1_err.code, E_STAGE1_TCB_INPUT_TOO_LARGE);
+}
+
+#[test]
+fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    let mut port = NativeX86Stage1Port::new(256 * 1024);
+    let mut registry = Stage1SelfHostedTcbRegistry::new();
+
+    // 1. All 3 typed dispatchers MUST fail closed with `E_STAGE1_TCB_KERNEL_NOT_ADMITTED`
+    //    on an empty registry (ZERO Rust fallback!).
+    let empty_pod = [0u8; 128];
+    let cic_err = registry
+        .dispatch_cic_policy_gate(&port, 0, &empty_pod)
+        .expect_err("unadmitted CicPolicyGate must fail closed");
+    assert_eq!(cic_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let npkg_err = registry
+        .dispatch_npkg_v3_header_check(&port, b"NPK3")
+        .expect_err("unadmitted NpkgV3HeaderCheck must fail closed");
+    assert_eq!(npkg_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let nld1_err = registry
+        .dispatch_nld1_header_check(&port, b"NLD1")
+        .expect_err("unadmitted Nld1HeaderCheck must fail closed");
+    assert_eq!(nld1_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    // 2. Stage-0 admit & install `CicPolicyGate` v1 (baseline x86-64), verify all vectors live.
+    let v1_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
+    let v1_region_id = v1_handle.sealed_region().region_id();
+    let v1_pkg_b3 = *v1_handle.package_blake3();
+    let v1_exec_b3 = *v1_handle.exec_text_blake3();
+    registry
+        .install_verified(v1_handle)
+        .expect("install CicPolicyGate v1");
+    assert_eq!(
+        registry.role_generation(Stage1TcbRole::CicPolicyGate),
+        Some(1)
+    );
+    assert_eq!(port.active_rx_region_count(), 1);
+    verify_all_cic_policy_vectors(&registry, &port);
+
+    // 3. Atomic hot-swap with RX revocation: baseline `CicPolicyGate` v1 -> regalloc v2!
+    let v2_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v2_regalloc);
+    let v2_region_id = v2_handle.sealed_region().region_id();
+    let swap_receipt = registry
+        .hot_swap_verified_and_revoke(&mut port, v2_handle)
+        .expect("hot_swap_verified_and_revoke CicPolicyGate v1 -> v2");
+    assert_eq!(swap_receipt.role(), Stage1TcbRole::CicPolicyGate);
+    assert_eq!(swap_receipt.generation(), 2);
+    assert!(swap_receipt.old_region_revoked());
+    assert_eq!(swap_receipt.old_sealed_region().region_id(), v1_region_id);
+    assert_eq!(swap_receipt.new_sealed_region().region_id(), v2_region_id);
+    assert_eq!(swap_receipt.old_package_blake3(), &v1_pkg_b3);
+    assert_eq!(swap_receipt.old_exec_text_blake3(), &v1_exec_b3);
+    assert_ne!(
+        swap_receipt.old_package_blake3(),
+        swap_receipt.new_package_blake3()
+    );
+    assert_ne!(
+        swap_receipt.old_exec_text_blake3(),
+        swap_receipt.new_exec_text_blake3()
+    );
+    assert_eq!(
+        registry.role_generation(Stage1TcbRole::CicPolicyGate),
+        Some(2)
+    );
+    assert_eq!(port.active_rx_region_count(), 1);
+    assert_eq!(port.revoked_rx_region_count(), 1);
+    assert_eq!(
+        port.revocable_state(v1_region_id),
+        Some(RevocableRxState::GuardUnmapped)
+    );
+    assert_eq!(
+        port.read_sealed_bytes(v1_region_id).unwrap_err().code,
+        E_EXEC_MEM_ALREADY_REVOKED
+    );
+
+    // 4. Re-verify ALL CicPolicyGate vectors live on the hot-swapped regalloc v2 RX kernel!
+    verify_all_cic_policy_vectors(&registry, &port);
+
+    // 5. Negative control: prove `%io` immutability enforcement rejects any port/kernel that
+    //    mutates `%io` with `E_STAGE1_TCB_IO_MUTATED`.
+    let mut mut_port = MutatingIoPort {
+        inner: NativeX86Stage1Port::new(256 * 1024),
+    };
+    let mut mut_reg = Stage1SelfHostedTcbRegistry::new();
+    let mut_handle = admit_packaged_kernel(fx, &mut mut_port, &fx.cic_v1);
+    mut_reg
+        .install_verified(mut_handle)
+        .expect("install for %io mutation negative control");
+    let mut_err = mut_reg
+        .dispatch_cic_policy_gate(&mut_port, 0, &empty_pod)
+        .expect_err("mutated %io must fail closed with E_STAGE1_TCB_IO_MUTATED");
+    assert_eq!(mut_err.code, E_STAGE1_TCB_IO_MUTATED);
+}

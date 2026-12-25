@@ -25,6 +25,7 @@ noble-verified-cores = { path = "../noble-verified-cores" }
 
 [dev-dependencies]
 noble-code-bind-fixture = { path = "../noble-code-bind-fixture" }
+noble-lower = { path = "../noble-lower" }
 
 [[example]]
 name = "verify_release_bundle"

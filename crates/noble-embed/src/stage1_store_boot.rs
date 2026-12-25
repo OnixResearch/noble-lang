@@ -15,7 +15,7 @@
 //! - [`Stage1AdmittedKernelHandle`] and [`Stage1HotSwapReceipt`] have strictly private fields,
 //!   ZERO `Default`, ZERO `Clone`, ZERO `Copy`, and ZERO `Deserialize`.
 
-use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::String};
+use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::String, vec};
 use core::fmt;
 
 use noble_verify_core::npkg_v3_core::{
@@ -58,6 +58,15 @@ pub const E_STAGE1_TCB_SEAL_STATE_INVALID: &str = "E_STAGE1_TCB_SEAL_STATE_INVAL
 
 /// Returned when revoking the replaced RX region fails during an atomic hot-swap.
 pub const E_STAGE1_TCB_REVOKE_FAILED: &str = "E_STAGE1_TCB_REVOKE_FAILED";
+
+/// Returned when a Stage-1 TCB kernel violates its read-only `%io` immutability contract.
+pub const E_STAGE1_TCB_IO_MUTATED: &str = "E_STAGE1_TCB_IO_MUTATED";
+
+/// Returned when a Stage-1 TCB wire input exceeds the kernel's `@pre` 4096-byte buffer cap.
+pub const E_STAGE1_TCB_INPUT_TOO_LARGE: &str = "E_STAGE1_TCB_INPUT_TOO_LARGE";
+
+/// Maximum `%io` wire buffer length accepted by Stage-1 header verification kernels.
+pub const STAGE1_WIRE_IO_MAX_BYTES: usize = 4096;
 
 /// Closed set of Stage-1 self-hosted TCB kernel roles dispatched from `.npkg` v3 packages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -876,4 +885,167 @@ impl Stage1SelfHostedTcbRegistry {
         self.install_verified(handle)?;
         self.execute_admitted_4arg(role, mem, args)
     }
+
+    /// Dispatches the Stage-0-admitted `CicPolicyGate` `.nssa` kernel (`tcb_cic_policy_gate`)
+    /// over a 128-byte POD policy record staged into `%io[0..128)`.
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] when
+    /// [`Stage1TcbRole::CicPolicyGate`] has not been Stage-0-admitted (ZERO Rust fallback),
+    /// verifies read-only `%io` immutability after sealed RX execution, and returns the kernel's
+    /// `i64` verdict (`0` = ADMIT, exact negative `CoreCicPolicyError` / `-44` code on denial).
+    pub fn dispatch_cic_policy_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        op: i64,
+        req_pod_128: &[u8; 128],
+    ) -> Result<i64, EmbedError> {
+        let _ = self.lookup_verified(Stage1TcbRole::CicPolicyGate)?;
+        let mut ctx = [0u8; 256];
+        let mut io = [0u8; 256];
+        io[..128].copy_from_slice(req_pod_128);
+        let mut args = Stage1CallArgs {
+            buf0: &mut ctx,
+            buf1: &mut io,
+            op,
+            arg: 128,
+        };
+        let rc = self.execute_admitted_4arg(Stage1TcbRole::CicPolicyGate, port, &mut args)?;
+        verify_stage1_io_immutable(&io, req_pod_128)?;
+        Ok(rc)
+    }
+
+    /// Dispatches the Stage-0-admitted `NpkgV3HeaderCheck` `.nssa` kernel
+    /// (`tcb_npkg_v3_header_check`) over `pkg_bytes` (`<= 4096` bytes).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted
+    /// (ZERO Rust fallback) or [`E_STAGE1_TCB_INPUT_TOO_LARGE`] if `pkg_bytes.len() > 4096`,
+    /// verifies read-only `%io` immutability, and returns `(rc, sym_count, total_rx_bytes)`
+    /// decoded from `%ctx[0..16)`.
+    pub fn dispatch_npkg_v3_header_check<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        pkg_bytes: &[u8],
+    ) -> Result<(i64, u64, u64), EmbedError> {
+        let _ = self.lookup_verified(Stage1TcbRole::NpkgV3HeaderCheck)?;
+        if pkg_bytes.len() > STAGE1_WIRE_IO_MAX_BYTES {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_INPUT_TOO_LARGE,
+                format!(
+                    "Stage-1 npkg_v3_header_check input length {} exceeds {} bytes",
+                    pkg_bytes.len(),
+                    STAGE1_WIRE_IO_MAX_BYTES
+                ),
+            ));
+        }
+        let pkg_len_i64 = i64::try_from(pkg_bytes.len()).map_err(|_| {
+            EmbedError::new(
+                E_STAGE1_TCB_INPUT_TOO_LARGE,
+                "Stage-1 npkg_v3_header_check length overflow",
+            )
+        })?;
+        let mut ctx = [0u8; 256];
+        let mut io = vec![0u8; STAGE1_WIRE_IO_MAX_BYTES];
+        io[..pkg_bytes.len()].copy_from_slice(pkg_bytes);
+        let mut args = Stage1CallArgs {
+            buf0: &mut ctx,
+            buf1: &mut io,
+            op: 0,
+            arg: pkg_len_i64,
+        };
+        let rc = self.execute_admitted_4arg(Stage1TcbRole::NpkgV3HeaderCheck, port, &mut args)?;
+        verify_stage1_io_immutable(&io, pkg_bytes)?;
+        let sym_count = decode_stage1_ctx_u64_le(&ctx, 0)?;
+        let total_rx_bytes = decode_stage1_ctx_u64_le(&ctx, 8)?;
+        Ok((rc, sym_count, total_rx_bytes))
+    }
+
+    /// Dispatches the Stage-0-admitted `Nld1HeaderCheck` `.nssa` kernel (`tcb_nld1_header_check`)
+    /// over `nld1_bytes` (`<= 4096` bytes).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted
+    /// (ZERO Rust fallback) or [`E_STAGE1_TCB_INPUT_TOO_LARGE`] if `nld1_bytes.len() > 4096`,
+    /// verifies read-only `%io` immutability, and returns
+    /// `(rc, decl_count, node_count, payload_off)` decoded from `%ctx[0..24)`.
+    pub fn dispatch_nld1_header_check<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        nld1_bytes: &[u8],
+    ) -> Result<(i64, u64, u64, u64), EmbedError> {
+        let _ = self.lookup_verified(Stage1TcbRole::Nld1HeaderCheck)?;
+        if nld1_bytes.len() > STAGE1_WIRE_IO_MAX_BYTES {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_INPUT_TOO_LARGE,
+                format!(
+                    "Stage-1 nld1_header_check input length {} exceeds {} bytes",
+                    nld1_bytes.len(),
+                    STAGE1_WIRE_IO_MAX_BYTES
+                ),
+            ));
+        }
+        let nld1_len_i64 = i64::try_from(nld1_bytes.len()).map_err(|_| {
+            EmbedError::new(
+                E_STAGE1_TCB_INPUT_TOO_LARGE,
+                "Stage-1 nld1_header_check length overflow",
+            )
+        })?;
+        let mut ctx = [0u8; 256];
+        let mut io = vec![0u8; STAGE1_WIRE_IO_MAX_BYTES];
+        io[..nld1_bytes.len()].copy_from_slice(nld1_bytes);
+        let mut args = Stage1CallArgs {
+            buf0: &mut ctx,
+            buf1: &mut io,
+            op: 0,
+            arg: nld1_len_i64,
+        };
+        let rc = self.execute_admitted_4arg(Stage1TcbRole::Nld1HeaderCheck, port, &mut args)?;
+        verify_stage1_io_immutable(&io, nld1_bytes)?;
+        let decl_count = decode_stage1_ctx_u64_le(&ctx, 0)?;
+        let node_count = decode_stage1_ctx_u64_le(&ctx, 8)?;
+        let payload_off = decode_stage1_ctx_u64_le(&ctx, 16)?;
+        Ok((rc, decl_count, node_count, payload_off))
+    }
+}
+
+fn verify_stage1_io_immutable(io: &[u8], expected_prefix: &[u8]) -> Result<(), EmbedError> {
+    let prefix = io.get(..expected_prefix.len()).ok_or_else(|| {
+        EmbedError::new(
+            E_STAGE1_TCB_IO_MUTATED,
+            "Stage-1 %io buffer shorter than staged input prefix",
+        )
+    })?;
+    let tail = io.get(expected_prefix.len()..).ok_or_else(|| {
+        EmbedError::new(
+            E_STAGE1_TCB_IO_MUTATED,
+            "Stage-1 %io buffer tail slice out of bounds",
+        )
+    })?;
+    if prefix != expected_prefix || tail.iter().any(|&b| b != 0) {
+        return Err(EmbedError::new(
+            E_STAGE1_TCB_IO_MUTATED,
+            "Stage-1 TCB kernel violated read-only %io immutability contract",
+        ));
+    }
+    Ok(())
+}
+
+fn decode_stage1_ctx_u64_le(ctx: &[u8; 256], offset: usize) -> Result<u64, EmbedError> {
+    let end = offset.checked_add(8).ok_or_else(|| {
+        EmbedError::new(
+            E_STAGE1_TCB_SEAL_STATE_INVALID,
+            "Stage-1 %ctx u64 offset overflow",
+        )
+    })?;
+    let slice = ctx.get(offset..end).ok_or_else(|| {
+        EmbedError::new(
+            E_STAGE1_TCB_SEAL_STATE_INVALID,
+            "Stage-1 %ctx u64 slice out of bounds",
+        )
+    })?;
+    let bytes: [u8; 8] = slice.try_into().map_err(|_| {
+        EmbedError::new(
+            E_STAGE1_TCB_SEAL_STATE_INVALID,
+            "Stage-1 %ctx u64 length mismatch",
+        )
+    })?;
+    Ok(u64::from_le_bytes(bytes))
 }
