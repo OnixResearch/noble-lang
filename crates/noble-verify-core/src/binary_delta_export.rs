@@ -1,17 +1,8 @@
 #![forbid(unsafe_code)]
 use crate::{
-    npkg_core::read_arr_with,
-    option_b_dag::{
-        is_canonical_decimal_nat, Dhm, ExportDag, ExportDeclKind, QuotKind, ReducibilityHint, DH,
-        OPTB_BASE_DECL_DIGEST_DOMAIN,
-    },
+    npkg_core::{pub_consts, read_arr_with},
+    option_b_dag::{t::*, *},
     recipe::*,
-};
-use alloc::{
-    collections::{BTreeMap as M, BTreeSet as S},
-    format,
-    string::{String, ToString},
-    vec::Vec,
 };
 use core::fmt;
 use noble_pcc_elf_core::{
@@ -22,11 +13,6 @@ use noble_pcc_elf_core::{
     dag_scc_core::is_valid_delta_str_segment,
     nld1_nfat_core::{self as cn, *},
 };
-macro_rules! pub_consts {
-    ($($t:ty: $($n:ident = $v:expr),+ $(,)?);+ $(;)?) => {
-        $($(pub const $n: $t = $v;)+)+
-    };
-}
 pub const NLD1_MAGIC: [u8; 4] = *b"NLD1";
 pub_strs!(
     NLD1_SCHEMA_ID = "noble-lean-delta/v1",
@@ -109,63 +95,54 @@ const _: () = assert!(
         && HINT_TAG_REGULAR == 2
         && BINDER_INST_IMPLICIT == 3
 );
-pub_err_codes!(
-    E_DELTA_INVALID_MAGIC,
-    E_DELTA_UNSUPPORTED_VERSION,
-    E_DELTA_INVALID_FLAGS,
-    E_DELTA_TRUNCATED,
-    E_DELTA_TRAILING_BYTES,
-    E_DELTA_PAYLOAD_HASH_MISMATCH,
-    E_DELTA_LIMIT_EXCEEDED,
-    E_DELTA_INVALID_TAG,
-    E_DELTA_INVALID_UTF8,
-    E_DELTA_INVALID_INDEX,
-    E_DELTA_INVALID_NAT_LIT,
-    E_DELTA_DUPLICATE_DECL,
+pub_codes!(
+    E_DELTA_INVALID_MAGIC => EM,
+    E_DELTA_UNSUPPORTED_VERSION => EU,
+    E_DELTA_INVALID_FLAGS => EF,
+    E_DELTA_TRUNCATED => ER,
+    E_DELTA_TRAILING_BYTES => EL,
+    E_DELTA_PAYLOAD_HASH_MISMATCH => EH,
+    E_DELTA_LIMIT_EXCEEDED => EX,
+    E_DELTA_INVALID_TAG => ET,
+    E_DELTA_INVALID_UTF8 => E8,
+    E_DELTA_INVALID_INDEX => EI,
+    E_DELTA_INVALID_NAT_LIT => EN,
+    E_DELTA_DUPLICATE_DECL => ED,
     E_DELTA_SHADOWS_BASE_DECL,
-    E_DELTA_BASE_CLOSURE_MISMATCH,
+    E_DELTA_BASE_CLOSURE_MISMATCH => EB,
     E_DELTA_FORBIDDEN_AXIOM,
     E_DELTA_UNPINNED_NESTED_INDUCTIVE,
-    E_DELTA_DEPTH_EXCEEDED,
-    E_DELTA_ENCODE_FAILED,
-    E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION,
-    E_NLD1_INVALID_PROFILE_ID,
-    E_NLD1_DUPLICATE_BASE_PROFILE,
-    E_NLD1_UNKNOWN_BASE_PROFILE,
-    E_NLD1_PROFILE_TABLE_EMPTY,
-    E_NLD1_PROFILE_TABLE_LIMIT_EXCEEDED
+    E_DELTA_DEPTH_EXCEEDED => EP,
+    E_DELTA_ENCODE_FAILED => EE,
+    E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION => EV,
+    E_NLD1_INVALID_PROFILE_ID => EIP,
+    E_NLD1_DUPLICATE_BASE_PROFILE => EDP,
+    E_NLD1_UNKNOWN_BASE_PROFILE => EUP,
+    E_NLD1_PROFILE_TABLE_EMPTY => EEP,
+    E_NLD1_PROFILE_TABLE_LIMIT_EXCEEDED => ELP,
 );
 define_coded_error!(BinaryDeltaError, fn derr);
-type R<T> = Result<T, BinaryDeltaError>;
-type B3 = [u8; 32];
+type R<T = ()> = Result<T, BinaryDeltaError>;
 type Dn = DeltaNameEntry;
-type Dl = DeltaLevel;
-type De = DeltaExpr;
 type Dd = DeltaDeclDetail;
-type Ek = ExportDeclKind;
-type Rh = ReducibilityHint;
-type Qk = QuotKind;
 type Ver = ProducerLeanVersion;
 type Prof = PinnedBaseProfile;
 type Exp = BinaryDeltaExport;
-const E_MAG: &str = E_DELTA_INVALID_MAGIC;
-const E_UV: &str = E_DELTA_UNSUPPORTED_VERSION;
-const E_FLG: &str = E_DELTA_INVALID_FLAGS;
-const E_TRL: &str = E_DELTA_TRAILING_BYTES;
-const E_TAG: &str = E_DELTA_INVALID_TAG;
-const E_LIM: &str = E_DELTA_LIMIT_EXCEEDED;
-const E_TR: &str = E_DELTA_TRUNCATED;
-const E_ENC: &str = E_DELTA_ENCODE_FAILED;
-const E_DUP: &str = E_DELTA_DUPLICATE_DECL;
-const E_U8: &str = E_DELTA_INVALID_UTF8;
-const E_VER: &str = E_NLD1_UNSUPPORTED_DOWNGRADE_VERSION;
-macro_rules! req_d {
-    ($c:expr, $k:expr, $m:expr) => {
-        ensure!($c, derr($k, $m))
+fn de(k: &'static str) -> BinaryDeltaError {
+    derr(k, "")
+}
+macro_rules! oe {
+    ($v:expr, $k:expr) => {
+        $v.ok_or_else(|| de($k))
     };
 }
-fn cap<T>(n: u32, rem: usize) -> Vec<T> {
-    Vec::with_capacity((n as usize).min(rem))
+macro_rules! rk {
+    ($c:expr, $k:expr) => {
+        ensure!($c, de($k))
+    };
+}
+fn cap<T>(n: u32, rem: U) -> V<T> {
+    V::with_capacity((n as U).min(rem))
 }
 pub_structs! {
     #[derive(Copy)]
@@ -182,116 +159,74 @@ pub_structs! {
         delta_payload_blake3: B3,
     }
     #[derive(Copy)]
-    pub struct DeltaRecRule {
-        ctor: u32,
-        nfields: u64,
-        rhs: u32,
-    }
+    pub struct DeltaRecRule { ctor: u32, nfields: u64, rhs: u32 }
     pub struct DeltaDecl {
         name: u32,
         kind: Ek,
-        level_params: Vec<u32>,
+        level_params: V3,
         type_expr: u32,
-        value_expr: Option<u32>,
+        value_expr: O<u32>,
         detail: Dd,
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DeltaNameEntry {
-    Str { parent: u32, str_idx: u32 },
-    Num { parent: u32, val: u64 },
+der_c! {
+    #[derive(PartialOrd, Ord)]
+    pub enum DeltaNameEntry { Str { parent: u32, str_idx: u32 }, Num { parent: u32, val: u64 } }
+    #[derive(PartialOrd, Ord)]
+    pub enum DeltaLevel { Succ(u32), Max(u32, u32), IMax(u32, u32), Param(u32) }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DeltaLevel {
-    Succ(u32),
-    Max(u32, u32),
-    IMax(u32, u32),
-    Param(u32),
-}
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DeltaExpr {
-    BVar(u64),
-    Sort(u32),
-    Const {
-        name: u32,
-        us: Vec<u32>,
-    },
-    App {
-        fn_expr: u32,
-        arg_expr: u32,
-    },
-    Lam {
-        binder_name: u32,
-        binder_info: u8,
-        ty: u32,
-        body: u32,
-    },
-    ForallE {
-        binder_name: u32,
-        binder_info: u8,
-        ty: u32,
-        body: u32,
-    },
-    LetE {
-        decl_name: u32,
-        ty: u32,
-        val: u32,
-        body: u32,
-        nondep: bool,
-    },
-    NatLit(u32),
-    StrLit(u32),
-    Proj {
-        type_name: u32,
-        idx: u64,
-        struct_expr: u32,
-    },
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DeltaDeclDetail {
-    Axiom,
-    Def {
-        hints: Rh,
-    },
-    Thm,
-    Opaque,
-    Quot {
-        quot_kind: Qk,
-    },
-    Ind {
-        num_params: u64,
-        num_indices: u64,
-        all: Vec<u32>,
-        ctors: Vec<u32>,
-        is_rec: bool,
-        is_reflexive: bool,
-        num_nested: u64,
-    },
-    Ctor {
-        induct: u32,
-        cidx: u64,
-        num_params: u64,
-        num_fields: u64,
-    },
-    Rec {
-        all: Vec<u32>,
-        num_params: u64,
-        num_indices: u64,
-        num_motives: u64,
-        num_minors: u64,
-        rules: Vec<DeltaRecRule>,
-        k: bool,
-    },
+der_eq! {
+    #[derive(PartialOrd, Ord)]
+    pub enum DeltaExpr {
+        BVar(u64),
+        Sort(u32),
+        Const { name: u32, us: V3 },
+        App { fn_expr: u32, arg_expr: u32 },
+        Lam { binder_name: u32, binder_info: u8, ty: u32, body: u32 },
+        ForallE { binder_name: u32, binder_info: u8, ty: u32, body: u32 },
+        LetE { decl_name: u32, ty: u32, val: u32, body: u32, nondep: B },
+        NatLit(u32),
+        StrLit(u32),
+        Proj { type_name: u32, idx: u64, struct_expr: u32 },
+    }
+    pub enum DeltaDeclDetail {
+        Axiom,
+        Def { hints: Rh },
+        Thm,
+        Opaque,
+        Quot { quot_kind: Qk },
+        Ind {
+            num_params: u64,
+            num_indices: u64,
+            all: V3,
+            ctors: V3,
+            is_rec: B,
+            is_reflexive: B,
+            num_nested: u64,
+        },
+        Ctor { induct: u32, cidx: u64, num_params: u64, num_fields: u64 },
+        Rec {
+            all: V3,
+            num_params: u64,
+            num_indices: u64,
+            num_motives: u64,
+            num_minors: u64,
+            rules: V<DeltaRecRule>,
+            k: B,
+        },
+    }
+    #[derive(PartialOrd, Ord)]
+    pub struct SemProfileId(String);
 }
 sealed_record! {
     pub struct BinaryDeltaExport {
         cref header: BinaryDeltaHeader,
-        copy wire_bytes_len: usize,
-        ref strings: Vec<String> => [String],
-        ref names: Vec<Dn> => [Dn],
-        ref levels: Vec<Dl> => [Dl],
-        ref exprs: Vec<De> => [De],
-        ref decls: Vec<DeltaDecl> => [DeltaDecl],
+        copy wire_bytes_len: U,
+        ref strings: V<String> => [String],
+        ref names: V<Dn> => [Dn],
+        ref levels: V<DeltaLevel> => [DeltaLevel],
+        ref exprs: V<DeltaExpr> => [DeltaExpr],
+        ref decls: V<DeltaDecl> => [DeltaDecl],
     }
 }
 delegate_getters!(BinaryDeltaExport => header {
@@ -303,9 +238,9 @@ delegate_getters!(BinaryDeltaExport => header {
 impl Exp {
     pub fn display_name(&self, mut idx: u32) -> String {
         use DeltaNameEntry::*;
-        let (mut ch, mut out) = (Vec::with_capacity(8), String::new());
+        let (mut ch, mut out) = (V::with_capacity(8), String::new());
         for _ in 0..=MAX_DELTA_RECURSION_DEPTH {
-            let Some(&e) = idx.checked_sub(1).and_then(|j| self.names.get(j as usize)) else {
+            let Some(&e) = idx.checked_sub(1).and_then(|j| self.names.get(j as U)) else {
                 break;
             };
             ch.push(e);
@@ -318,11 +253,9 @@ impl Exp {
                 out.push('.');
             }
             match e {
-                Str { parent: _, str_idx } => out.push_str(
-                    self.strings
-                        .get(str_idx as usize)
-                        .map_or("", String::as_str),
-                ),
+                Str { parent: _, str_idx } => {
+                    out.push_str(self.strings.get(str_idx as U).map_or("", String::as_str))
+                }
                 Num { parent: _, val } => {
                     out.push('#');
                     out.push_str(&val.to_string());
@@ -350,218 +283,168 @@ pub fn compute_base_closure_blake3(dag: &ExportDag, base_names: &S<String>) -> R
     );
     hash_u64(&mut dh.h, base_names.len() as u64);
     for ns in base_names {
-        let nm = n2i
-            .get(ns)
-            .copied()
-            .ok_or_else(|| derr(E_ENC, format!("base `{ns}` absent")))?;
-        let d = dag
-            .get_decl(nm)
-            .ok_or_else(|| derr(E_ENC, "base missing"))?;
+        let nm = oe!(n2i.get(ns).copied(), EE)?;
+        let d = oe!(dag.get_decl(nm), EE)?;
         dh.full(OPTB_BASE_DECL_DIGEST_DOMAIN, d.name, d, Dhm::Nld1Closure)
-            .map_err(|e| derr(E_ENC, e.message))?;
+            .map_err(|e| derr(EE, e.message))?;
     }
     Ok(dh.finish())
 }
 pub fn compute_payload_blake3(hdr64: &[u8], pay: &[u8]) -> B3 {
     blake3_slices(&[NLD1_PAYLOAD_DIGEST_DOMAIN.as_bytes(), &[0], hdr64, pay])
 }
-pub fn is_valid_name_segment(s: &str) -> bool {
+pub fn is_valid_name_segment(s: &str) -> B {
     is_valid_delta_str_segment(s.as_bytes())
 }
-fn map_nld1(e: Nld1CoreError) -> BinaryDeltaError {
-    use Nld1CoreError as E;
-    derr(
-        match e {
-            E::WireTooLarge
-            | E::DeclCountExceedsMax
-            | E::StringTableExceedsMax
-            | E::NameTableExceedsMax
-            | E::LevelTableExceedsMax
-            | E::ExprTableExceedsMax => E_LIM,
-            E::TruncatedHeader
-            | E::SectionOverflow
-            | E::SectionOutOfBounds
-            | E::SectionNotContiguous
-            | E::TruncatedPayload => E_TR,
-            E::BadMagic => E_MAG,
-            E::UnsupportedVersion => E_UV,
-            E::NonZeroFlags => E_FLG,
-            E::LengthNotExhausted | E::TrailingBytes => E_TRL,
-        },
-        format!("NLD1:{e:?}"),
-    )
+fn mn<T>(r: Result<T, Nld1CoreError>) -> R<T> {
+    use Nld1CoreError::*;
+    r.map_err(|e| {
+        de(match e {
+            WireTooLarge
+            | DeclCountExceedsMax
+            | StringTableExceedsMax
+            | NameTableExceedsMax
+            | LevelTableExceedsMax
+            | ExprTableExceedsMax => EX,
+            TruncatedHeader | SectionOverflow | SectionOutOfBounds | SectionNotContiguous
+            | TruncatedPayload => ER,
+            BadMagic => EM,
+            UnsupportedVersion => EU,
+            NonZeroFlags => EF,
+            LengthNotExhausted | TrailingBytes => EL,
+        })
+    })
 }
-fn map_bd(e: BdCoreError) -> BinaryDeltaError {
-    use BdCoreError as E;
-    derr(
-        match e {
-            E::BadMagic => E_MAG,
-            E::UnsupportedVersion => E_UV,
-            E::NonZeroFlags => E_FLG,
-            E::WireTooLarge | E::SectionCountExceedsMax | E::HeaderPayloadOverflow => E_LIM,
-            E::TruncatedHeader
-            | E::TruncatedPayload
-            | E::OffsetOutOfBounds
-            | E::Uleb128Truncated => E_TR,
-            E::TrailingBytes => E_TRL,
-            E::ZeroSections | E::InvalidMaxBytes | E::Uleb128Overflow | E::Uleb128NonCanonical => {
-                E_TAG
-            }
-        },
-        format!("NLD1c:{e:?}"),
-    )
+fn mb<T>(r: Result<T, BdCoreError>) -> R<T> {
+    use BdCoreError::*;
+    r.map_err(|e| {
+        de(match e {
+            BadMagic => EM,
+            UnsupportedVersion => EU,
+            NonZeroFlags => EF,
+            WireTooLarge | SectionCountExceedsMax | HeaderPayloadOverflow => EX,
+            TruncatedHeader | TruncatedPayload | OffsetOutOfBounds | Uleb128Truncated => ER,
+            TrailingBytes => EL,
+            ZeroSections | InvalidMaxBytes | Uleb128Overflow | Uleb128NonCanonical => ET,
+        })
+    })
 }
 struct Cur<'a> {
     b: &'a [u8],
-    p: usize,
+    p: U,
 }
 impl<'a> Cur<'a> {
-    fn rem(&self) -> usize {
-        self.b.len().saturating_sub(self.p)
+    im! {
+        c;
+        rem() -> U => c.b.len().saturating_sub(c.p);
     }
-    fn sl(&mut self, len: usize) -> R<&'a [u8]> {
-        let end = validate_nld1_cursor_advance(self.p, len, self.b.len()).map_err(map_nld1)?;
-        let s = self.b.get(self.p..end).ok_or_else(|| derr(E_TR, "EOF"))?;
+    fn sl(&mut self, len: U) -> R<&'a [u8]> {
+        let end = mn(validate_nld1_cursor_advance(self.p, len, self.b.len()))?;
+        let s = oe!(self.b.get(self.p..end), ER)?;
         self.p = end;
         Ok(s)
     }
-    fn u8(&mut self) -> R<u8> {
-        self.sl(1).map(|s| s[0])
-    }
-    fn tag<T: Copy>(&mut self, ts: &[T], m: &str) -> R<T> {
-        ts.get(self.u8()? as usize)
-            .copied()
-            .ok_or_else(|| derr(E_TAG, m))
-    }
-    fn bool(&mut self) -> R<bool> {
-        self.tag(&[false, true], "bool")
-    }
-    fn vi(&mut self, mb: usize) -> R<u64> {
-        let (v, nx) = decode_uleb128_bounded(self.b, self.p, mb).map_err(map_bd)?;
+    fn vi(&mut self, mb_: U) -> R<u64> {
+        let (v, nx) = mb(decode_uleb128_bounded(self.b, self.p, mb_))?;
         self.p = nx;
         Ok(v)
     }
-    fn v32(&mut self) -> R<u32> {
-        u32::try_from(self.vi(ULEB128_MAX_BYTES_U32)?).map_err(|_| derr(E_TAG, "u32 ovf"))
+    im! {
+        mut c;
+        u8() -> R<u8> => c.sl(1).map(|s| s[0]);
+        bool() -> R<B> => c.tag(&[false, true]);
+        v32() -> R<u32> => u32::try_from(c.vi(ULEB128_MAX_BYTES_U32)?).map_err(|_| de(ET));
+        v64() -> R<u64> => c.vi(ULEB128_MAX_BYTES_U64);
+        idx(min: u32, max: u32, ex: B) -> R<u32> => { let i = c.v32()?; rk!(i >= min && if ex { i < max } else { i <= max }, EI); Ok(i) };
+        lt(m: u32) -> R<u32> => c.idx(0, m, true);
+        le(m: u32) -> R<u32> => c.idx(0, m, false);
+        nz(m: u32) -> R<u32> => c.idx(1, m, false);
+        p(m: u32) -> R<(u32, u32)> => Ok((c.lt(m)?, c.lt(m)?));
+        nzs(m: u32) -> R<V3> => c.vec(|x| x.nz(m));
     }
-    fn v64(&mut self) -> R<u64> {
-        self.vi(ULEB128_MAX_BYTES_U64)
+    fn tag<T: Copy>(&mut self, ts: &[T]) -> R<T> {
+        oe!(ts.get(self.u8()? as U).copied(), ET)
     }
-    fn v64s<const N: usize>(&mut self) -> R<[u64; N]> {
+    fn v64s<const N: U>(&mut self) -> R<[u64; N]> {
         let mut out = [0u64; N];
         for s in &mut out {
             *s = self.v64()?;
         }
         Ok(out)
     }
-    fn vec<T>(&mut self, mut f: impl FnMut(&mut Self) -> R<T>) -> R<Vec<T>> {
-        let len = self.v32()? as usize;
-        req_d!(len <= MAX_DELTA_LIST_ITEMS, E_LIM, "list");
+    fn vec<T>(&mut self, mut f: impl FnMut(&mut Self) -> R<T>) -> R<V<T>> {
+        let len = self.v32()? as U;
+        rk!(len <= MAX_DELTA_LIST_ITEMS, EX);
         (0..len).map(|_| f(self)).collect()
     }
-    fn idx(&mut self, min: u32, max: u32, ex: bool) -> R<u32> {
-        let i = self.v32()?;
-        req_d!(
-            i >= min && if ex { i < max } else { i <= max },
-            E_DELTA_INVALID_INDEX,
-            "OOB"
-        );
-        Ok(i)
-    }
-    fn lt(&mut self, max: u32) -> R<u32> {
-        self.idx(0, max, true)
-    }
-    fn le(&mut self, max: u32) -> R<u32> {
-        self.idx(0, max, false)
-    }
-    fn nz(&mut self, max: u32) -> R<u32> {
-        self.idx(1, max, false)
-    }
-    fn p(&mut self, max: u32) -> R<(u32, u32)> {
-        Ok((self.lt(max)?, self.lt(max)?))
-    }
-    fn nzs(&mut self, max: u32) -> R<Vec<u32>> {
-        self.vec(|c| c.nz(max))
-    }
-    fn tbl<T>(&self, n: u32) -> (usize, Vec<T>, Vec<u16>) {
+    fn tbl<T>(&self, n: u32) -> (U, V<T>, V<u16>) {
         (self.p, cap(n, self.rem()), cap(n, self.rem()))
     }
 }
-fn chk_d(d: usize) -> R<u16> {
-    req_d!(
-        d <= MAX_DELTA_RECURSION_DEPTH,
-        E_DELTA_DEPTH_EXCEEDED,
-        "depth"
-    );
+fn chk_d(d: U) -> R<u16> {
+    rk!(d <= MAX_DELTA_RECURSION_DEPTH, EP);
     Ok(d as u16)
 }
-fn d1(ds: &[u16], i: u32) -> usize {
-    i.checked_sub(1).map_or(0, |j| usize::from(ds[j as usize]))
+fn d1(ds: &[u16], i: u32) -> U {
+    i.checked_sub(1).map_or(0, |j| U::from(ds[j as U]))
 }
 pub fn decode_binary_delta_export(b: &[u8]) -> R<Exp> {
     decode_binary_delta_export_with_limit(b, MAX_DELTA_WIRE_BYTES)
 }
-pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: usize) -> R<Exp> {
-    use {DeltaExpr::*, DeltaLevel::*, DeltaNameEntry::*};
-    let env = parse_nld1_header_envelope(b, max_b).map_err(map_nld1)?;
-    let hdr = verify_nld1_header_envelope(
+pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: U) -> R<Exp> {
+    use {Dd as D, DeltaExpr::*, DeltaLevel::*, DeltaNameEntry::*, ExportDeclKind::*};
+    let env = mn(parse_nld1_header_envelope(b, max_b))?;
+    let hdr = mb(verify_nld1_header_envelope(
         &[b[0], b[1], b[2], b[3]],
         env.version,
         env.flags,
         5,
         env.payload_len as u64,
         env.total_len as u64,
-    )
-    .map_err(map_bd)?;
-    let (poff, tlen, nl, ll, el) = (
-        hdr.header_len() as usize,
-        hdr.total_bytes() as usize,
+    ))?;
+    let (poff, tlen, nl, ll, el, he) = (
+        hdr.header_len() as U,
+        hdr.total_bytes() as U,
         env.name_table_len,
         env.level_table_len,
         env.expr_table_len,
+        || de(ER),
     );
-    let he = || derr(E_TR, "hdr");
     let (bcb, dpb) = (
         read_arr_with(b, 8, he)?,
         read_arr_with(b, NLD1_HEADER_PREFIX_BYTES, he)?,
     );
-    req_d!(
+    rk!(
         compute_payload_blake3(&b[..NLD1_HEADER_PREFIX_BYTES], &b[poff..tlen]) == dpb,
-        E_DELTA_PAYLOAD_HASH_MISMATCH,
-        "hash"
+        EH
     );
-    validate_nld1_table_bounds(env).map_err(map_nld1)?;
+    mn(validate_nld1_table_bounds(env))?;
     let mut c = Cur { b, p: poff };
     let mut strings = cap(env.string_table_len, c.rem());
     for _ in 0..env.string_table_len {
-        let slen = c.v32()? as usize;
-        req_d!(slen <= MAX_DELTA_STRING_BYTES, E_LIM, "str");
+        let slen = c.v32()? as U;
+        rk!(slen <= MAX_DELTA_STRING_BYTES, EX);
         strings.push(
             core::str::from_utf8(c.sl(slen)?)
-                .map_err(|_| derr(E_U8, "UTF-8"))?
+                .map_err(|_| de(E8))?
                 .to_string(),
         );
     }
-    let sl = strings.len() as u32;
-    let (se, mut names, mut nd) = c.tbl(nl);
+    let (sl, (se, mut names, mut nd)) = (strings.len() as u32, c.tbl(nl));
     for i in 1..=nl {
         let (t, parent) = (c.u8()?, c.lt(i)?);
         nd.push(chk_d(d1(&nd, parent) + 1)?);
         names.push(match t {
             1 => {
                 let str_idx = c.lt(sl)?;
-                req_d!(
-                    is_valid_name_segment(&strings[str_idx as usize]),
-                    E_U8,
-                    "seg"
-                );
+                rk!(is_valid_name_segment(&strings[str_idx as U]), E8);
                 Str { parent, str_idx }
             }
             2 => Num {
                 parent,
                 val: c.v64()?,
             },
-            _ => return Err(derr(E_TAG, "name")),
+            _ => return Err(de(ET)),
         });
     }
     let (ne1, mut levels, mut ld) = c.tbl(ll);
@@ -579,14 +462,14 @@ pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: usize) -> R<Exp> {
                 )
             }
             4 => (Param(c.nz(nl)?), 1),
-            _ => return Err(derr(E_TAG, "level")),
+            _ => return Err(de(ET)),
         };
         ld.push(chk_d(d)?);
         levels.push(l);
     }
     let (le, mut exprs, mut ed) = c.tbl(el);
     for i in 0..el {
-        let d0 = |x: u32| usize::from(ed[x as usize]);
+        let d0 = |x: u32| U::from(ed[x as U]);
         let (e, d) = match c.u8()? {
             0 => (BVar(c.v64()?), 1),
             1 => (Sort(c.le(ll)?), 1),
@@ -603,7 +486,7 @@ pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: usize) -> R<Exp> {
             }
             t @ (4 | 5) => {
                 let (binder_name, binder_info) = (c.le(nl)?, c.u8()?);
-                req_d!(binder_info <= 3, E_TAG, "binder");
+                rk!(binder_info <= 3, ET);
                 let (ty, body) = c.p(i)?;
                 (
                     if t == 4 {
@@ -640,11 +523,7 @@ pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: usize) -> R<Exp> {
             }
             7 => {
                 let si = c.lt(sl)?;
-                req_d!(
-                    is_canonical_decimal_nat(&strings[si as usize]),
-                    E_DELTA_INVALID_NAT_LIT,
-                    "nat"
-                );
+                rk!(is_canonical_decimal_nat(&strings[si as U]), EN);
                 (NatLit(si), 1)
             }
             8 => (StrLit(c.lt(sl)?), 1),
@@ -659,58 +538,49 @@ pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: usize) -> R<Exp> {
                     d0(struct_expr) + 1,
                 )
             }
-            _ => return Err(derr(E_TAG, "expr")),
+            _ => return Err(de(ET)),
         };
         ed.push(chk_d(d)?);
         exprs.push(e);
     }
-    const KS: [Ek; 8] = [
-        Ek::Axiom,
-        Ek::Def,
-        Ek::Thm,
-        Ek::Opaque,
-        Ek::Quot,
-        Ek::Ind,
-        Ek::Ctor,
-        Ek::Rec,
-    ];
-    const QS: [Qk; 4] = [Qk::Type, Qk::Ctor, Qk::Lift, Qk::Ind];
     let (ee, mut decls, mut sn) = (c.p, cap(env.delta_decl_count, c.rem()), S::new());
     for _ in 0..env.delta_decl_count {
-        let kind = c.tag(&KS, "decl")?;
-        let name = c.nz(nl)?;
-        req_d!(sn.insert(name), E_DUP, "dup");
+        let (kind, name) = (
+            c.tag(&[Axiom, Def, Thm, Opaque, Quot, Ind, Ctor, Rec])?,
+            c.nz(nl)?,
+        );
+        rk!(sn.insert(name), ED);
         let (level_params, type_expr) = (c.nzs(nl)?, c.lt(el)?);
         let (value_expr, detail) = match kind {
-            Ek::Axiom => (None, Dd::Axiom),
-            Ek::Thm | Ek::Opaque => (
+            Axiom => (None, D::Axiom),
+            Thm | Opaque => (
                 Some(c.lt(el)?),
-                if kind == Ek::Thm { Dd::Thm } else { Dd::Opaque },
+                if kind == Thm { D::Thm } else { D::Opaque },
             ),
-            Ek::Def => (
+            Def => (
                 Some(c.lt(el)?),
-                Dd::Def {
+                D::Def {
                     hints: match c.u8()? {
                         0 => Rh::Opaque,
                         1 => Rh::Abbrev,
                         2 => Rh::Regular(c.v32()?),
-                        _ => return Err(derr(E_TAG, "hint")),
+                        _ => return Err(de(ET)),
                     },
                 },
             ),
-            Ek::Quot => (
+            Quot => (
                 None,
-                Dd::Quot {
-                    quot_kind: c.tag(&QS, "quot")?,
+                D::Quot {
+                    quot_kind: c.tag(&[Qk::Type, Qk::Ctor, Qk::Lift, Qk::Ind])?,
                 },
             ),
-            Ek::Ind => {
+            Ind => {
                 let ([num_params, num_indices], all, ctors, f) =
                     (c.v64s()?, c.nzs(nl)?, c.nzs(nl)?, c.u8()?);
-                req_d!(f <= 3, E_TAG, "ind");
+                rk!(f <= 3, ET);
                 (
                     None,
-                    Dd::Ind {
+                    D::Ind {
                         num_params,
                         num_indices,
                         all,
@@ -721,11 +591,11 @@ pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: usize) -> R<Exp> {
                     },
                 )
             }
-            Ek::Ctor => {
+            Ctor => {
                 let (induct, [cidx, num_params, num_fields]) = (c.nz(nl)?, c.v64s()?);
                 (
                     None,
-                    Dd::Ctor {
+                    D::Ctor {
                         induct,
                         cidx,
                         num_params,
@@ -733,7 +603,7 @@ pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: usize) -> R<Exp> {
                     },
                 )
             }
-            Ek::Rec => {
+            Rec => {
                 let (all, [num_params, num_indices, num_motives, num_minors], k) =
                     (c.nzs(nl)?, c.v64s()?, c.bool()?);
                 let rules = c.vec(|x| {
@@ -745,7 +615,7 @@ pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: usize) -> R<Exp> {
                 })?;
                 (
                     None,
-                    Dd::Rec {
+                    D::Rec {
                         all,
                         num_params,
                         num_indices,
@@ -766,8 +636,12 @@ pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: usize) -> R<Exp> {
             detail,
         });
     }
-    validate_nld1_contiguous_sections(poff, tlen, &[se, ne1, le, ee, c.p]).map_err(map_nld1)?;
-    validate_nld1_stream_exhaustion(c.p, tlen).map_err(map_nld1)?;
+    mn(validate_nld1_contiguous_sections(
+        poff,
+        tlen,
+        &[se, ne1, le, ee, c.p],
+    ))?;
+    mn(validate_nld1_stream_exhaustion(c.p, tlen))?;
     let dec = Exp {
         header: BinaryDeltaHeader {
             version: hdr.version(),
@@ -789,21 +663,20 @@ pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: usize) -> R<Exp> {
         decls,
     };
     let mut sd = S::new();
-    for d in &dec.decls {
-        req_d!(sd.insert(dec.display_name(d.name)), E_DUP, "dup name");
-    }
+    rk!(
+        dec.decls
+            .iter()
+            .all(|d| sd.insert(dec.display_name(d.name))),
+        ED
+    );
     Ok(dec)
 }
 sealed_record! {
     #[derive(Copy, PartialOrd, Ord)]
-    pub struct ProducerLeanVersion {
-        copy major: u16,
-        copy minor: u16,
-        copy patch: u16,
-    }
+    pub struct ProducerLeanVersion { copy major: u16, copy minor: u16, copy patch: u16 }
 }
-fn ensure_ver(a: Ver, r: Ver, ctx: &str) -> R<()> {
-    req_d!(a >= r, E_VER, format!("{ctx}: {a} < {r}"));
+fn ck_ver(a: Ver, r: Ver) -> R {
+    rk!(a >= r, EV);
     Ok(())
 }
 impl Ver {
@@ -818,50 +691,44 @@ impl Ver {
             minor,
             patch,
         };
-        ensure_ver(v, Self::LEAN_4_35_0, "ver")?;
+        ck_ver(v, Self::LEAN_4_35_0)?;
         Ok(v)
     }
     pub fn parse_strict(raw: &str) -> R<Self> {
         let (mut ps, mut ns) = (raw.split('.'), [0u16; 3]);
         for s in &mut ns {
-            *s = ps
-                .next()
-                .filter(|x| is_canonical_decimal_nat(x))
-                .and_then(|x| x.parse().ok())
-                .ok_or_else(|| derr(E_VER, "bad ver"))?;
+            *s = oe!(
+                ps.next()
+                    .filter(|x| is_canonical_decimal_nat(x))
+                    .and_then(|x| x.parse().ok()),
+                EV
+            )?;
         }
-        req_d!(ps.next().is_none(), E_VER, "bad ver");
+        rk!(ps.next().is_none(), EV);
         Self::new(ns[0], ns[1], ns[2])
     }
-    pub fn meets_minimum(self, min: Self) -> bool {
-        self >= min
-    }
+    im! { val v; pub meets_minimum(min: Self) -> B => v >= min; }
 }
 impl fmt::Display for Ver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SemProfileId(String);
 impl SemProfileId {
     pub fn new(raw: impl Into<String>) -> R<Self> {
         let s = raw.into();
-        req_d!(
+        rk!(
             !s.is_empty()
                 && s.len() <= MAX_SEM_PROFILE_ID_BYTES
                 && !s.contains("..")
                 && s.bytes().all(
                     |b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b':' | b'/' | b'-')
                 ),
-            E_NLD1_INVALID_PROFILE_ID,
-            "bad SemProfileId"
+            EIP
         );
         Ok(Self(s))
     }
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+    im! { s; pub as_str() -> &str => &s.0; }
 }
 impl fmt::Display for SemProfileId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -883,12 +750,8 @@ impl Prof {
         base_closure_blake3: B3,
         base_decl_count: u32,
     ) -> R<Self> {
-        req_d!(
-            nz32(&base_closure_blake3),
-            E_DELTA_BASE_CLOSURE_MISMATCH,
-            "zero closure"
-        );
-        ensure_ver(min_producer_version, Ver::LEAN_4_35_0, "min_ver")?;
+        rk!(nz32(&base_closure_blake3), EB);
+        ck_ver(min_producer_version, Ver::LEAN_4_35_0)?;
         Ok(Self {
             profile_id,
             min_producer_version,
@@ -899,19 +762,15 @@ impl Prof {
 }
 sealed_record! {
     pub struct BaseProfileAllowlist {
-        ref profiles: Vec<Prof> => [Prof],
+        ref profiles: V<Prof> => [Prof],
         copy table_digest_blake3: B3,
     }
 }
 pub type BaseClosureProfileTable = BaseProfileAllowlist;
 impl BaseProfileAllowlist {
-    pub fn new(mut ps: Vec<Prof>) -> R<Self> {
-        req_d!(!ps.is_empty(), E_NLD1_PROFILE_TABLE_EMPTY, "empty");
-        req_d!(
-            ps.len() <= MAX_BASE_PROFILE_ALLOWLIST_ENTRIES,
-            E_NLD1_PROFILE_TABLE_LIMIT_EXCEEDED,
-            "cap"
-        );
+    pub fn new(mut ps: V<Prof>) -> R<Self> {
+        rk!(!ps.is_empty(), EEP);
+        rk!(ps.len() <= MAX_BASE_PROFILE_ALLOWLIST_ENTRIES, ELP);
         ps.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
         let (mut si, mut sc, mut h) = (
             S::new(),
@@ -920,11 +779,10 @@ impl BaseProfileAllowlist {
         );
         h.u64(ps.len() as u64);
         for p in &ps {
-            req_d!(
+            rk!(
                 si.insert(p.profile_id.as_str())
                     && sc.insert((p.base_closure_blake3, p.base_decl_count)),
-                E_NLD1_DUPLICATE_BASE_PROFILE,
-                "dup"
+                EDP
             );
             h.ls(p.profile_id.as_str());
             let v = p.min_producer_version;
@@ -938,28 +796,18 @@ impl BaseProfileAllowlist {
             table_digest_blake3: h.fin(),
         })
     }
-    pub fn get_by_profile_id(&self, id: &SemProfileId) -> Option<&Prof> {
-        self.profiles
-            .binary_search_by(|p| p.profile_id.cmp(id))
-            .ok()
-            .map(|i| &self.profiles[i])
-    }
-    pub fn admit_delta(&self, d: &Exp, ver: Ver) -> R<&Prof> {
-        ensure_ver(ver, Ver::LEAN_4_35_0, "producer")?;
-        let p = self
-            .profiles
-            .iter()
-            .find(|p| {
-                p.base_closure_blake3 == d.base_closure_blake3()
-                    && p.base_decl_count == d.base_decl_count()
-            })
-            .ok_or_else(|| derr(E_NLD1_UNKNOWN_BASE_PROFILE, "unknown base"))?;
-        ensure_ver(ver, p.min_producer_version, "min")?;
-        Ok(p)
-    }
-    pub fn admit_wire_bytes(&self, w: &[u8], ver: Ver) -> R<(Exp, &Prof)> {
-        let d = decode_binary_delta_export(w)?;
-        let p = self.admit_delta(&d, ver)?;
-        Ok((d, p))
+    im! {
+        s;
+        pub get_by_profile_id(id: &SemProfileId) -> O<&Prof> => s.profiles.binary_search_by(|p| p.profile_id.cmp(id)).ok().map(|i| &s.profiles[i]);
+        pub admit_delta(d: &Exp, ver: Ver) -> R<&Prof> => {
+            ck_ver(ver, Ver::LEAN_4_35_0)?;
+            let p = oe!(
+                s.profiles.iter().find(|p| p.base_closure_blake3 == d.base_closure_blake3() && p.base_decl_count == d.base_decl_count()),
+                EUP
+            )?;
+            ck_ver(ver, p.min_producer_version)?;
+            Ok(p)
+        };
+        pub admit_wire_bytes(w: &[u8], ver: Ver) -> R<(Exp, &Prof)> => { let d = decode_binary_delta_export(w)?; let p = s.admit_delta(&d, ver)?; Ok((d, p)) };
     }
 }
