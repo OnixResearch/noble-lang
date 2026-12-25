@@ -1584,6 +1584,22 @@
       "sha256": "7d6e15e5de25db2cfe0a9f884f4b9e599289658496ff462a643984b7207cc4de",
       "source": "crates/noble-pcc-elf-core/src/npkg_header_core/v3.rs"
     },
+    "lib::npkg_v3_seal_core::MIN_SEAL_PAGE_SIZE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const MIN_SEAL_PAGE_SIZE: usize = 4096usize;",
+      "sha256": "70471ca630c8754310b9ca7c12c9af37e5e2d615e380619c89a0ca1b22e2a5d0",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::SEAL_DIGEST_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SEAL_DIGEST_BYTES: usize = 32usize;",
+      "sha256": "93b353275029ff2840b0951482de986cbff0e108e48fe5f91f97360b1177caed",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
     "lib::nssa_merkle_core::NSSA_DEF_INIT_WORDS": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -9025,6 +9041,196 @@
       "sha256": "97f5795866bae4a0b8dfa5bef294760f2ea0e02945f223084c89c6e1e90c9cf3",
       "signature": "pub fn validate_npkg_v2_slice_entry( slice_off: u64, slice_len: u64, payload_len: u64, entry_off: u64, exec_len: u64, ) -> Result<ValidatedNpkgSliceEntry, NpkgHeaderCoreError>",
       "source": "crates/noble-pcc-elf-core/src/npkg_header_core.rs"
+    },
+    "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::aligned_len": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_seal_witness_aligned_len(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "951c49bd4e417662de4ef4d0d14eeba49c739619bedfc288e120b709d2088bea",
+      "signature": "pub const fn aligned_len(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::digest": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_seal_witness_digest(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d5e6948d78891dcacc79bc63d71484f70c454c64e04245f37b175f551ab17b24",
+      "signature": "pub const fn digest(&self) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::exec_len": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_seal_witness_exec_len(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "89f0bdd60da5e5665bf22861525c551941bc9cc8733058437beb52bc7e1ccd4b",
+      "signature": "pub const fn exec_len(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::host_isa_id": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_seal_witness_host_isa_id(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "10f9024a59f8e1c1709258bf5dbce8384d58a8e0c1adc7a8adc8e6bc044d8e86",
+      "signature": "pub const fn host_isa_id(&self) -> u16",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::max_exec_bytes": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_seal_witness_max_exec_bytes(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "27c834968936af7ad1e2f39940dd7f53f0f608783dcffc01db6182931fc4a88a",
+      "signature": "pub const fn max_exec_bytes(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::page_size": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_seal_witness_page_size(*self)))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "78a203a957c65c78e21db3221572ec1a0e7634b1faafc8e43c7ca54025012087",
+      "signature": "pub const fn page_size(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::lemma_seal_post_digest_tamper_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_sealed_rx_digest_parity(expected_digest, sealed_digest), expected_digest != sealed_digest,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "expected_digest.len() == SEAL_DIGEST_BYTES as int, sealed_digest.len() == SEAL_DIGEST_BYTES as int, 0 <= tamper_idx < SEAL_DIGEST_BYTES as int, expected_digest[tamper_idx] != sealed_digest[tamper_idx],"
+      ],
+      "sha256": "1a4adc17da3517b007de7206090783410da6f8575409f82a1496e5398ff5a875",
+      "signature": "pub proof fn lemma_seal_post_digest_tamper_rejected( expected_digest: Seq<u8>, sealed_digest: Seq<u8>, tamper_idx: int, )",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::lemma_seal_symbol_oob_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_npkg_v3_symbol_in_exec_bounds(sym_off, sym_len, exec_len),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "sym_len == 0usize || (sym_off as int) + (sym_len as int) > usize::MAX as int || (sym_off as int) + (sym_len as int) > exec_len as int,"
+      ],
+      "sha256": "69045189ae5b4f7564a54151353072b0b9a7fd96a63f2e499dcc80498d0e3d7c",
+      "signature": "pub proof fn lemma_seal_symbol_oob_rejected( sym_off: usize, sym_len: usize, exec_len: usize, )",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::lemma_seal_unadmitted_or_zero_len_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_npkg_v3_seal_preconditions_valid( host_isa_id, slice_isa_id, exec_len, max_exec_bytes, page_size, expected_digest, observed_digest, has_proof_admission, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!has_proof_admission || exec_len == 0usize || max_exec_bytes == 0usize || exec_len > max_exec_bytes,"
+      ],
+      "sha256": "316973f90470c8a2f9212814a74d09bc00909c54a3faacd64e480ab07b2a0804",
+      "signature": "pub proof fn lemma_seal_unadmitted_or_zero_len_rejected( host_isa_id: u16, slice_isa_id: u16, exec_len: usize, max_exec_bytes: usize, page_size: usize, expected_digest: [u8; 32], observed_digest: [u8; 32], has_proof_admission: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::lemma_seal_wrong_host_isa_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_npkg_v3_seal_preconditions_valid( host_isa_id, slice_isa_id, exec_len, max_exec_bytes, page_size, expected_digest, observed_digest, has_proof_admission, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "host_isa_id != slice_isa_id,"
+      ],
+      "sha256": "e82b9f0304497fc66ffdd059d65903bda97c7c5684659f313747a1d9465d4036",
+      "signature": "pub proof fn lemma_seal_wrong_host_isa_rejected( host_isa_id: u16, slice_isa_id: u16, exec_len: usize, max_exec_bytes: usize, page_size: usize, expected_digest: [u8; 32], observed_digest: [u8; 32], has_proof_admission: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::seal_digest_eq_32": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res <==> (a@ == b@), res <==> (forall|k: int| 0 <= k < 32 ==> #[trigger] a@[k] == b@[k]), !res ==> (exists|k: int| 0 <= k < 32 && #[trigger] a@[k] != b@[k]), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8b08bc2436d40bc0c2185a93f313608d8c288872b25d49b01532851dd42c0a57",
+      "signature": "pub fn seal_digest_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::verify_npkg_v3_seal_preconditions": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_npkg_v3_seal_preconditions_valid( host_isa_id, slice_isa_id, exec_len, max_exec_bytes, page_size, expected_digest, observed_digest, has_proof_admission, ), match res { Ok(w) => { has_proof_admission && host_isa_id == slice_isa_id && max_exec_bytes > 0usize && exec_len > 0usize && exec_len <= max_exec_bytes && spec_is_valid_seal_page_size(page_size) && expected_digest@ == observed_digest@ && (forall|k: int| 0 <= k < 32 ==> #[trigger] expected_digest@[k] == observed_digest@[k]) && spec_seal_witness_host_isa_id(w) == host_isa_id && spec_seal_witness_host_isa_id(w) == slice_isa_id && spec_seal_witness_exec_len(w) == exec_len && spec_seal_witness_max_exec_bytes(w) == max_exec_bytes && spec_seal_witness_page_size(w) == page_size && spec_seal_witness_aligned_len(w) as int == spec_round_up_to_page(exec_len as int, page_size as int) && spec_seal_witness_aligned_len(w) >= exec_len && (spec_seal_witness_aligned_len(w) as int) < (exec_len as int) + (page_size as int) && (spec_seal_witness_aligned_len(w) as int) % (page_size as int) == 0 && spec_seal_witness_digest(w) == expected_digest && spec_seal_witness_digest(w)@ == observed_digest@ }, Err(NpkgV3SealCoreError::MissingProofAdmission) => !has_proof_admission, Err(NpkgV3SealCoreError::HostIsaMismatch) => { has_proof_admission && host_isa_id != slice_isa_id }, Err(NpkgV3SealCoreError::InvalidMaxExecBytes) => { has_proof_admission && host_isa_id == slice_isa_id && max_exec_bytes == 0usize }, Err(NpkgV3SealCoreError::EmptyExecImage) => { has_proof_admission && host_isa_id == slice_isa_id && max_exec_bytes > 0usize && exec_len == 0usize }, Err(NpkgV3SealCoreError::ExecExceedsMaxBytes) => { has_proof_admission && host_isa_id == slice_isa_id && max_exec_bytes > 0usize && exec_len > max_exec_bytes }, Err(NpkgV3SealCoreError::PageSizeBelowMin) => { has_proof_admission && host_isa_id == slice_isa_id && max_exec_bytes > 0usize && exec_len > 0usize && exec_len <= max_exec_bytes && page_size < MIN_SEAL_PAGE_SIZE }, Err(NpkgV3SealCoreError::PageSizeNotPowerOfTwo) => { has_proof_admission && host_isa_id == slice_isa_id && max_exec_bytes > 0usize && exec_len > 0usize && exec_len <= max_exec_bytes && page_size >= MIN_SEAL_PAGE_SIZE && !spec_is_valid_seal_page_size(page_size) }, Err(NpkgV3SealCoreError::AlignedLenOverflow) => { has_proof_admission && host_isa_id == slice_isa_id && max_exec_bytes > 0usize && exec_len > 0usize && exec_len <= max_exec_bytes && spec_is_valid_seal_page_size(page_size) && spec_round_up_to_page(exec_len as int, page_size as int) > usize::MAX as int }, Err(NpkgV3SealCoreError::PreSealDigestMismatch) => { has_proof_admission && host_isa_id == slice_isa_id && max_exec_bytes > 0usize && exec_len > 0usize && exec_len <= max_exec_bytes && spec_is_valid_seal_page_size(page_size) && spec_round_up_to_page(exec_len as int, page_size as int) <= usize::MAX as int && expected_digest@ != observed_digest@ }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d72af3ffc59f6d955ac99593c777d863a5c4bea2a98be099a5f21e2681aeadcb",
+      "signature": "pub fn verify_npkg_v3_seal_preconditions( host_isa_id: u16, slice_isa_id: u16, exec_len: usize, max_exec_bytes: usize, page_size: usize, expected_digest: [u8; 32], observed_digest: [u8; 32], has_proof_admission: bool, ) -> Result<VerifiedSealPreconditionWitness, NpkgV3SealCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::verify_npkg_v3_symbol_in_exec_bounds": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_npkg_v3_symbol_in_exec_bounds(sym_off, sym_len, exec_len), match res { Ok(sym_end) => { sym_len > 0usize && sym_end as int == (sym_off as int) + (sym_len as int) && sym_off < sym_end && sym_end <= exec_len && (forall|addr: int| #[trigger] spec_in_exec_span(addr, sym_off as int, sym_end as int) ==> spec_in_exec_span(addr, 0, exec_len as int)) }, Err(NpkgV3SealCoreError::EmptySymbol) => sym_len == 0usize, Err(NpkgV3SealCoreError::SymbolEndOverflow) => { sym_len > 0usize && (sym_off as int) + (sym_len as int) > usize::MAX as int }, Err(NpkgV3SealCoreError::SymbolOutOfExecBounds) => { sym_len > 0usize && (sym_off as int) + (sym_len as int) <= usize::MAX as int && (sym_off as int) + (sym_len as int) > exec_len as int }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "54cc23a888246df57d290c180b7d1e7950827e045e9d74d2da7bed61e85e66c9",
+      "signature": "pub fn verify_npkg_v3_symbol_in_exec_bounds( sym_off: usize, sym_len: usize, exec_len: usize, ) -> Result<usize, NpkgV3SealCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::verify_sealed_rx_digest_parity": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_sealed_rx_digest_parity(expected_digest@, sealed_digest@), res.is_ok() <==> (expected_digest@ == sealed_digest@), match res { Ok(()) => { expected_digest@ == sealed_digest@ && (forall|k: int| 0 <= k < 32 ==> #[trigger] expected_digest@[k] == sealed_digest@[k]) }, Err(NpkgV3SealCoreError::PostSealDigestMismatch) => { expected_digest@ != sealed_digest@ && (exists|k: int| 0 <= k < 32 && #[trigger] expected_digest@[k] != sealed_digest@[k]) }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e5f4f1949214614fe1276a6c1ba12c4b73257369ebf859b334ff208d6865a93c",
+      "signature": "pub fn verify_sealed_rx_digest_parity( expected_digest: &[u8; 32], sealed_digest: &[u8; 32], ) -> Result<(), NpkgV3SealCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
     },
     "lib::nssa_merkle_core::blake3_domain_hash_nostd": {
       "attributes": [
@@ -17249,6 +17455,78 @@
       "definition": "pub open spec fn spec_spans_disjoint(a_start: int, a_end: int, b_start: int, b_end: int) -> bool { a_end <= b_start || b_end <= a_start }",
       "sha256": "78abd86eb61e53e1726033d83c1063fae563777f00f54f0cef71fb1384235ad1",
       "source": "crates/noble-pcc-elf-core/src/npkg_header_core/v3.rs"
+    },
+    "lib::npkg_v3_seal_core::spec_in_exec_span": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_in_exec_span(addr: int, lo: int, hi: int) -> bool { lo <= addr && addr < hi }",
+      "sha256": "ad1ca12ae0523b1b0223faedcf983611b51578d67b8757583c1642a8674dee95",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::spec_is_valid_seal_page_size": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_is_valid_seal_page_size(page_size: usize) -> bool { page_size >= MIN_SEAL_PAGE_SIZE && (page_size & sub(page_size, 1usize)) == 0usize }",
+      "sha256": "5ad29d8e63b218748810d3928e0bf88911c77e623b0f3bb620ab55cd2bd6f93c",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::spec_npkg_v3_seal_preconditions_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_npkg_v3_seal_preconditions_valid( host_isa_id: u16, slice_isa_id: u16, exec_len: usize, max_exec_bytes: usize, page_size: usize, expected_digest: [u8; 32], observed_digest: [u8; 32], has_proof_admission: bool, ) -> bool { has_proof_admission && host_isa_id == slice_isa_id && max_exec_bytes > 0usize && exec_len > 0usize && exec_len <= max_exec_bytes && spec_is_valid_seal_page_size(page_size) && spec_round_up_to_page(exec_len as int, page_size as int) <= usize::MAX as int && expected_digest@ == observed_digest@ }",
+      "sha256": "e9b1cdd4e0600143f2e6515ca3997c7029bbf52967e7ed8890ec9f09fdfc68bd",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::spec_npkg_v3_symbol_in_exec_bounds": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_npkg_v3_symbol_in_exec_bounds( sym_off: usize, sym_len: usize, exec_len: usize, ) -> bool { sym_len > 0usize && (sym_off as int) + (sym_len as int) <= usize::MAX as int && (sym_off as int) + (sym_len as int) <= exec_len as int }",
+      "sha256": "4566c7b2da59422cbb00b185aacc5cccccc9350213532b1b417940208f020d54",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::spec_round_up_to_page": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_round_up_to_page(exec_len: int, page_size: int) -> int { if page_size <= 0 { 0 } else if exec_len % page_size == 0 { exec_len } else { exec_len + (page_size - (exec_len % page_size)) } }",
+      "sha256": "db70045c5e40801e8fbda170149ecb77243e2ddeb811cc7c5a0056539366c2b4",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::spec_seal_witness_aligned_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_seal_witness_aligned_len(w: VerifiedSealPreconditionWitness) -> usize { w.aligned_len }",
+      "sha256": "ffbed844ab955fe235c824313664cb99db61b87ab5e020d72de771f541b4ff5b",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::spec_seal_witness_digest": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_seal_witness_digest(w: VerifiedSealPreconditionWitness) -> [u8; 32] { w.digest }",
+      "sha256": "fcbec8c4d201d30954bc0e3fd76563450ff994edb1c4035726a0e5dbe4428771",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::spec_seal_witness_exec_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_seal_witness_exec_len(w: VerifiedSealPreconditionWitness) -> usize { w.exec_len }",
+      "sha256": "29860ce3554f3f10dd3607a175d54c973c9943c80df5d3e946bb08f4acfe807f",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::spec_seal_witness_host_isa_id": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_seal_witness_host_isa_id(w: VerifiedSealPreconditionWitness) -> u16 { w.host_isa_id }",
+      "sha256": "88dd46fed600a43db63699b2454b812be2f13d82a8f94df868a3811abc2447e6",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::spec_seal_witness_max_exec_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_seal_witness_max_exec_bytes(w: VerifiedSealPreconditionWitness) -> usize { w.max_exec_bytes }",
+      "sha256": "38d83bd7cb304594f97150063126a851ca64fc5148ec9f47496e2206b017f773",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::spec_seal_witness_page_size": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_seal_witness_page_size(w: VerifiedSealPreconditionWitness) -> usize { w.page_size }",
+      "sha256": "2bb71166e8cc99ff1393f05de9a40fd9570b3a786e090af3352bf5bc49eb3bff",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
+    },
+    "lib::npkg_v3_seal_core::spec_sealed_rx_digest_parity": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_sealed_rx_digest_parity( expected_digest: Seq<u8>, sealed_digest: Seq<u8>, ) -> bool { expected_digest.len() == SEAL_DIGEST_BYTES as int && sealed_digest.len() == SEAL_DIGEST_BYTES as int && expected_digest == sealed_digest }",
+      "sha256": "fcfc8f9a244ebae313710276bfd83dfc80852b8c541cdb4659552b8311173876",
+      "source": "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs"
     },
     "lib::nssa_merkle_core::spec_atom_bytes": {
       "attributes": [],

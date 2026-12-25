@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 2750;
+pub const MIN_VERIFIED_COUNT: u64 = 2780;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -396,6 +396,20 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::option_b_ndjson_core::VerifiedNdjsonLineFrame::max_line_bytes",
     "lib::option_b_ndjson_core::VerifiedNdjsonLineFrame::object_start",
     "lib::option_b_ndjson_core::VerifiedNdjsonLineFrame::object_end",
+    "lib::npkg_v3_seal_core::verify_npkg_v3_seal_preconditions",
+    "lib::npkg_v3_seal_core::verify_npkg_v3_symbol_in_exec_bounds",
+    "lib::npkg_v3_seal_core::verify_sealed_rx_digest_parity",
+    "lib::npkg_v3_seal_core::seal_digest_eq_32",
+    "lib::npkg_v3_seal_core::lemma_seal_wrong_host_isa_rejected",
+    "lib::npkg_v3_seal_core::lemma_seal_unadmitted_or_zero_len_rejected",
+    "lib::npkg_v3_seal_core::lemma_seal_symbol_oob_rejected",
+    "lib::npkg_v3_seal_core::lemma_seal_post_digest_tamper_rejected",
+    "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::host_isa_id",
+    "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::exec_len",
+    "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::max_exec_bytes",
+    "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::page_size",
+    "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::aligned_len",
+    "lib::npkg_v3_seal_core::VerifiedSealPreconditionWitness::digest",
     "lib::text_early_cutoff::Blake3HasherNoStd::default",
     "lib::text_early_cutoff::Blake3HasherNoStd::new",
     "lib::text_early_cutoff::Blake3HasherNoStd::update",
