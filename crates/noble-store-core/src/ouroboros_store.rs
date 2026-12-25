@@ -1,22 +1,23 @@
 #![forbid(unsafe_code)]
 //! Self-Hosted Ouroboros Noble Store DAG (`#![no_std]` + `alloc`).
 //!
-//! Models and enforces the canonical 26-node Self-Hosted Ouroboros Noble Store DAG
-//! (`20` Verifier Waist nodes + `6` Self-Hosted Compiler/Store Validator nodes) strictly
+//! Models and enforces the canonical 30-node Self-Hosted Ouroboros Noble Store DAG
+//! (`24` Verifier Waist nodes + `6` Self-Hosted Compiler/Store Validator nodes) strictly
 //! over `.npkg` v3 (`NPKG\x03\x00\x00\x00`) content-addressed envelopes with:
 //! - Sealed, private-field, non-forgeable, non-cloneable witness types (`GenesisAnchor`,
 //!   `OuroborosStoreNode`, `OuroborosDagSnapshot`, `OuroborosHotSwapReceipt`,
 //!   `OuroborosStoreMultiIsaParityWitness`, `OuroborosFixedPointReceipt`) with ZERO `pub`
 //!   fields, ZERO `pub fn new()`, ZERO `Default`, and ZERO `Deserialize`.
 //! - Live Verus-verified `verify_ouroboros_dag_chain_composition` (`OuroborosDagChainWitness`),
-//!   `verify_ouroboros_multi_isa_parity` (`OuroborosMultiIsaWitness`), DAG acyclicity
+//!   `verify_ouroboros_multi_isa_parity` (`OuroborosMultiIsaWitness`),
+//!   `verify_ouroboros_manifest_merkle_root` (`OuroborosManifestRootWitness`), DAG acyclicity
 //!   (`validate_store_dep_graph_acyclic`), CT non-widening (`check_dag_ct_non_widening`),
 //!   inclusive stack composition (`check_dag_inclusive_stack_composition`), and zero-reproof
 //!   leaf hot-swap (`check_zero_reproof_leaf_hotswap`).
 //! - Multi-generation O(1) zero-reproof subgraph hot-swap (`v_blake3` Gen-1
 //!   `473 B / 468 steps` -> Gen-2 `427 B / 370 steps` -> Gen-3 `398 B / 352 steps` ->
-//!   Gen-4 `384 B / 336 steps` -> Gen-5 `368 B / 320 steps` -> Gen-6 `352 B / 304 steps`
-//!   with `parent_reproofs_required == 0`).
+//!   Gen-4 `384 B / 336 steps` -> Gen-5 `368 B / 320 steps` -> Gen-6 `352 B / 304 steps` ->
+//!   Gen-7 `336 B / 288 steps` with `parent_reproofs_required == 0`).
 //! - Cross-ISA fat manifest coverage (`x86_64`, `aarch64`, `riscv64`) backed by Verus
 //!   `OuroborosMultiIsaWitness` and 4-way fixed-point receipt certification across Stage0 C89,
 //!   Verus `noble-pcc-self`, x86-64 `.nssa`, and `wasm32` `.nssa`.
@@ -62,16 +63,19 @@
 //!
 //! 3. External code cannot forge [`OuroborosFixedPointReceipt`] (`E0451`):
 //! ```compile_fail,E0451
-//! # use noble_verify_ext::ouroboros_binding_core::{OuroborosDagChainWitness, OuroborosMultiIsaWitness};
+//! # use noble_verify_ext::ouroboros_binding_core::{
+//! #     OuroborosDagChainWitness, OuroborosManifestRootWitness, OuroborosMultiIsaWitness,
+//! # };
 //! # use noble_store_core::ouroboros_store::OuroborosFixedPointReceipt;
 //! fn forge_receipt(
 //!     dag_chain_witness: OuroborosDagChainWitness,
 //!     multi_isa_witness: OuroborosMultiIsaWitness,
+//!     manifest_root_witness: OuroborosManifestRootWitness,
 //! ) -> OuroborosFixedPointReceipt {
 //!     OuroborosFixedPointReceipt {
 //!         anchor_blake3: [0x11u8; 32],
 //!         dag_root_merkle_blake3: [0x22u8; 32],
-//!         node_count: 26,
+//!         node_count: 30,
 //!         genesis_anchored: true,
 //!         self_admitted: true,
 //!         four_way_parity: true,
@@ -79,14 +83,15 @@
 //!         verus_verdict_blake3: [0x33u8; 32],
 //!         x86_64_nssa_verdict_blake3: [0x33u8; 32],
 //!         wasm32_nssa_verdict_blake3: [0x33u8; 32],
-//!         total_stack_bytes: 1504,
-//!         total_step_bound: 17928,
+//!         total_stack_bytes: 1984,
+//!         total_step_bound: 24632,
 //!         min_ct_level: 2,
 //!         parent_reproofs_required: 0,
-//!         hotswap_count: 5,
+//!         hotswap_count: 6,
 //!         supported_isas: ["x86_64", "aarch64", "riscv64"],
 //!         dag_chain_witness,
 //!         multi_isa_witness,
+//!         manifest_root_witness,
 //!         receipt_blake3: [0x44u8; 32],
 //!     }
 //! }
@@ -95,9 +100,14 @@
 //! 4. External code cannot forge [`OuroborosDagSnapshot`] (`E0451`):
 //! ```compile_fail,E0451
 //! # use std::collections::BTreeMap;
-//! # use noble_verify_ext::ouroboros_binding_core::OuroborosDagChainWitness;
+//! # use noble_verify_ext::ouroboros_binding_core::{
+//! #     OuroborosDagChainWitness, OuroborosManifestRootWitness,
+//! # };
 //! # use noble_store_core::ouroboros_store::OuroborosDagSnapshot;
-//! fn forge_dag(dag_chain_witness: OuroborosDagChainWitness) -> OuroborosDagSnapshot {
+//! fn forge_dag(
+//!     dag_chain_witness: OuroborosDagChainWitness,
+//!     manifest_root_witness: OuroborosManifestRootWitness,
+//! ) -> OuroborosDagSnapshot {
 //!     OuroborosDagSnapshot {
 //!         anchor_blake3: [0x11u8; 32],
 //!         genesis_anchored: true,
@@ -111,6 +121,7 @@
 //!         hotswap_count: 0,
 //!         supported_isas: ["x86_64", "aarch64", "riscv64"],
 //!         dag_chain_witness,
+//!         manifest_root_witness,
 //!     }
 //! }
 //! ```
@@ -184,8 +195,9 @@ use alloc::{
 use core::fmt;
 
 use noble_verify_ext::ouroboros_binding_core::{
-    verify_ouroboros_dag_chain_composition, verify_ouroboros_multi_isa_parity,
-    OuroborosDagChainError, OuroborosDagChainWitness, OuroborosMultiIsaError,
+    verify_ouroboros_dag_chain_composition, verify_ouroboros_manifest_merkle_root,
+    verify_ouroboros_multi_isa_parity, OuroborosBindingError, OuroborosDagChainError,
+    OuroborosDagChainWitness, OuroborosManifestRootWitness, OuroborosMultiIsaError,
     OuroborosMultiIsaWitness, OUROBOROS_ISA_WIRE_AARCH64, OUROBOROS_ISA_WIRE_RISCV64,
     OUROBOROS_ISA_WIRE_X86_AVX2,
 };
@@ -199,9 +211,10 @@ use noble_verify_core::store_linked::{validate_store_dep_graph_acyclic, StoreDep
 use serde::{Deserialize, Serialize};
 
 /// Exact canonical node count of the Self-Hosted Ouroboros Noble Store DAG.
-pub const OUROBOROS_STORE_TCB_NODE_COUNT: usize = 26;
-/// Number of Verifier Waist nodes (`19` verifier waist sub-nodes + `v_admit_root`).
-pub const OUROBOROS_VERIFIER_WAIST_NODE_COUNT: usize = 20;
+pub const OUROBOROS_STORE_TCB_NODE_COUNT: usize = 30;
+const OUROBOROS_STORE_TCB_NODE_COUNT_U32: u32 = 30;
+/// Number of Verifier Waist nodes (`23` verifier waist sub-nodes + `v_admit_root`).
+pub const OUROBOROS_VERIFIER_WAIST_NODE_COUNT: usize = 24;
 /// Number of Self-Hosted Compiler/Store Validator nodes anchored by `v_admit_root`.
 pub const OUROBOROS_VALIDATOR_NODE_COUNT: usize = 6;
 
@@ -235,7 +248,11 @@ pub const OUROBOROS_V_BLAKE3_GEN5_STEPS: u64 = 320;
 pub const OUROBOROS_V_BLAKE3_GEN6_CODE_BYTES: u32 = 352;
 pub const OUROBOROS_V_BLAKE3_GEN6_STEPS: u64 = 304;
 
-/// Maximum inclusive stack budget across the 26-node Ouroboros Store DAG.
+/// Gen-7 `v_blake3` AVX-512VL+VPTERNLOGD+VPROLD+K-mask superoptimized code size and proven step bound (`-16 B`, `-16 steps` vs Gen-6).
+pub const OUROBOROS_V_BLAKE3_GEN7_CODE_BYTES: u32 = 336;
+pub const OUROBOROS_V_BLAKE3_GEN7_STEPS: u64 = 288;
+
+/// Maximum inclusive stack budget across the 30-node Ouroboros Store DAG.
 pub const OUROBOROS_DAG_MAX_STACK_BUDGET: u64 = 65_536;
 
 /// Minimum required constant-time security level across all Ouroboros Store DAG nodes.
@@ -269,10 +286,11 @@ pub const E_OUROBOROS_FOUR_WAY_DIVERGENCE: &str = "E_OUROBOROS_FOUR_WAY_DIVERGEN
 pub const E_OUROBOROS_GENERATION_REGRESSION: &str = "E_OUROBOROS_GENERATION_REGRESSION";
 pub const E_OUROBOROS_DAG_TOPOLOGY_INVALID: &str = "E_OUROBOROS_DAG_TOPOLOGY_INVALID";
 pub const E_OUROBOROS_MANIFEST_TAMPERED: &str = "E_OUROBOROS_MANIFEST_TAMPERED";
+pub const E_OUROBOROS_MANIFEST_ROOT_INVALID: &str = "E_OUROBOROS_MANIFEST_ROOT_INVALID";
 pub const E_OUROBOROS_DAG_CHAIN_INVALID: &str = "E_OUROBOROS_DAG_CHAIN_INVALID";
 pub const E_OUROBOROS_MULTI_ISA_PARITY_INVALID: &str = "E_OUROBOROS_MULTI_ISA_PARITY_INVALID";
 
-/// Closed role classification for every node in the 26-node Ouroboros Store DAG.
+/// Closed role classification for every node in the 30-node Ouroboros Store DAG.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OuroborosNodeRole {
     VerifierWaistLeaf,
@@ -303,8 +321,8 @@ pub struct OuroborosCanonicalNodeSpec {
     pub gen1_ct_level: u8,
 }
 
-/// Canonical 26-node Self-Hosted Ouroboros Noble Store DAG topology:
-/// - 20 Verifier Waist Nodes: `v_blake3`, `v_lms_hss`, `v_elf_npkg_parse`, `v_nld1_bind`,
+/// Canonical 30-node Self-Hosted Ouroboros Noble Store DAG topology:
+/// - 24 Verifier Waist Nodes: `v_blake3`, `v_lms_hss`, `v_elf_npkg_parse`, `v_nld1_bind`,
 ///   `v_cic_kernel`, `v_blake3_tree` (depends on `v_blake3`), `v_lms_ct_eq` (depends on
 ///   `v_lms_hss`), `v_blake3_compress` (depends on `v_blake3`), `v_lms_verify` (depends on
 ///   `v_lms_hss` and `v_lms_ct_eq`), `v_mantle_seal` (depends on `v_elf_npkg_parse`),
@@ -314,8 +332,11 @@ pub struct OuroborosCanonicalNodeSpec {
 ///   `v_mantle_seal` and `v_mldsa87_verify`), `v_mlkem1024_ct` (depends on `v_lms_ct_eq`),
 ///   `v_poly1305_mac` (depends on `v_aead_chacha20`), `v_aspen_quorum` (depends on
 ///   `v_mlkem1024_ct` and `v_rising_tide_gate`), `v_mcp_egress` (depends on
-///   `v_agent_eval_admit` and `v_poly1305_mac`), and `v_admit_root` (depends on all 19
-///   verifier waist sub-nodes).
+///   `v_agent_eval_admit` and `v_poly1305_mac`), `v_keccak_f1600` (depends on `v_blake3`),
+///   `v_chacha20_block` (depends on `v_aead_chacha20`), `v_rescue_guard` (depends on
+///   `v_aspen_quorum` and `v_rising_tide_gate`), `v_os_cap_arena` (depends on `v_cic_kernel`
+///   and `v_agent_eval_admit`), and `v_admit_root` (depends on all 23 verifier waist
+///   sub-nodes).
 /// - 6 Self-Hosted Compiler/Store Validator Nodes: `noble_alpha_hash_prep`,
 ///   `tv_cfg_regalloc`, `tv_peephole_equiv`, `tv_dag_link`, `tv_autovec_equiv`,
 ///   `noble_hygiene_scan` (each anchored by `v_admit_root`).
@@ -394,6 +415,10 @@ pub const OUROBOROS_CANONICAL_NODES: [OuroborosCanonicalNodeSpec; OUROBOROS_STOR
             "v_poly1305_mac",
             "v_aspen_quorum",
             "v_mcp_egress",
+            "v_keccak_f1600",
+            "v_chacha20_block",
+            "v_rescue_guard",
+            "v_os_cap_arena",
         ],
         gen1_code_bytes: 320,
         gen1_stack_bytes: 32,
@@ -600,12 +625,53 @@ pub const OUROBOROS_CANONICAL_NODES: [OuroborosCanonicalNodeSpec; OUROBOROS_STOR
         gen1_step_bound: 2400,
         gen1_ct_level: 2,
     },
+    OuroborosCanonicalNodeSpec {
+        node_id: "v_keccak_f1600",
+        role: OuroborosNodeRole::VerifierWaistLeaf,
+        kernel_rel_path: "kernels/crypto/keccak_f1600.nssa",
+        parent_deps: &["v_blake3"],
+        gen1_code_bytes: 2304,
+        gen1_stack_bytes: 192,
+        gen1_step_bound: 2880,
+        gen1_ct_level: 2,
+    },
+    OuroborosCanonicalNodeSpec {
+        node_id: "v_chacha20_block",
+        role: OuroborosNodeRole::VerifierWaistLeaf,
+        kernel_rel_path: "kernels/crypto/chacha20_block.nssa",
+        parent_deps: &["v_aead_chacha20"],
+        gen1_code_bytes: 1024,
+        gen1_stack_bytes: 96,
+        gen1_step_bound: 1280,
+        gen1_ct_level: 2,
+    },
+    OuroborosCanonicalNodeSpec {
+        node_id: "v_rescue_guard",
+        role: OuroborosNodeRole::VerifierWaistLeaf,
+        kernel_rel_path: "kernels/fleet/onixos_rescue_guard.nssa",
+        parent_deps: &["v_aspen_quorum", "v_rising_tide_gate"],
+        gen1_code_bytes: 768,
+        gen1_stack_bytes: 64,
+        gen1_step_bound: 640,
+        gen1_ct_level: 2,
+    },
+    OuroborosCanonicalNodeSpec {
+        node_id: "v_os_cap_arena",
+        role: OuroborosNodeRole::VerifierWaistLeaf,
+        kernel_rel_path: "kernels/os/os_cap_arena.nssa",
+        parent_deps: &["v_cic_kernel", "v_agent_eval_admit"],
+        gen1_code_bytes: 2727,
+        gen1_stack_bytes: 128,
+        gen1_step_bound: 1920,
+        gen1_ct_level: 2,
+    },
 ];
 
 const _: () = assert!(
     OUROBOROS_VERIFIER_WAIST_NODE_COUNT + OUROBOROS_VALIDATOR_NODE_COUNT
         == OUROBOROS_STORE_TCB_NODE_COUNT
 );
+const _: () = assert!(OUROBOROS_STORE_TCB_NODE_COUNT_U32 as usize == OUROBOROS_STORE_TCB_NODE_COUNT);
 const _: () = assert!(OUROBOROS_V_BLAKE3_GEN2_CODE_BYTES < OUROBOROS_V_BLAKE3_GEN1_CODE_BYTES);
 const _: () = assert!(OUROBOROS_V_BLAKE3_GEN2_STEPS < OUROBOROS_V_BLAKE3_GEN1_STEPS);
 const _: () = assert!(OUROBOROS_V_BLAKE3_GEN3_CODE_BYTES < OUROBOROS_V_BLAKE3_GEN2_CODE_BYTES);
@@ -616,6 +682,8 @@ const _: () = assert!(OUROBOROS_V_BLAKE3_GEN5_CODE_BYTES < OUROBOROS_V_BLAKE3_GE
 const _: () = assert!(OUROBOROS_V_BLAKE3_GEN5_STEPS < OUROBOROS_V_BLAKE3_GEN4_STEPS);
 const _: () = assert!(OUROBOROS_V_BLAKE3_GEN6_CODE_BYTES < OUROBOROS_V_BLAKE3_GEN5_CODE_BYTES);
 const _: () = assert!(OUROBOROS_V_BLAKE3_GEN6_STEPS < OUROBOROS_V_BLAKE3_GEN5_STEPS);
+const _: () = assert!(OUROBOROS_V_BLAKE3_GEN7_CODE_BYTES < OUROBOROS_V_BLAKE3_GEN6_CODE_BYTES);
+const _: () = assert!(OUROBOROS_V_BLAKE3_GEN7_STEPS < OUROBOROS_V_BLAKE3_GEN6_STEPS);
 
 /// Look up a canonical node specification by ID.
 pub fn canonical_node_spec(node_id: &str) -> Option<&'static OuroborosCanonicalNodeSpec> {
@@ -638,6 +706,7 @@ pub enum OuroborosStoreErrorKind {
     GenerationRegression,
     DagTopologyInvalid,
     ManifestTampered,
+    ManifestRootInvalid,
     DagChainInvalid,
     MultiIsaParityInvalid,
 }
@@ -656,10 +725,81 @@ impl OuroborosStoreErrorKind {
             Self::GenerationRegression => E_OUROBOROS_GENERATION_REGRESSION,
             Self::DagTopologyInvalid => E_OUROBOROS_DAG_TOPOLOGY_INVALID,
             Self::ManifestTampered => E_OUROBOROS_MANIFEST_TAMPERED,
+            Self::ManifestRootInvalid => E_OUROBOROS_MANIFEST_ROOT_INVALID,
             Self::DagChainInvalid => E_OUROBOROS_DAG_CHAIN_INVALID,
             Self::MultiIsaParityInvalid => E_OUROBOROS_MULTI_ISA_PARITY_INVALID,
         }
     }
+}
+
+fn map_verus_manifest_root_err(err: OuroborosBindingError) -> OuroborosStoreError {
+    let kind = match err {
+        OuroborosBindingError::ManifestMinNodesZero
+        | OuroborosBindingError::ManifestInsufficientNodes
+        | OuroborosBindingError::ManifestNodeCountMismatch
+        | OuroborosBindingError::ManifestNodesNotAdmitted
+        | OuroborosBindingError::ManifestMerkleRootMismatch => {
+            OuroborosStoreErrorKind::ManifestRootInvalid
+        }
+        OuroborosBindingError::UnanchoredCircularBootstrap => {
+            OuroborosStoreErrorKind::UnanchoredCircular
+        }
+        OuroborosBindingError::NonNpkgV3Container => OuroborosStoreErrorKind::NonNpkgV3Container,
+        OuroborosBindingError::EmptyShippedCode
+        | OuroborosBindingError::CodeDefNotReferenced
+        | OuroborosBindingError::CodeBytesMismatch
+        | OuroborosBindingError::MeaningClosureMismatch
+        | OuroborosBindingError::DevKeyNotRejected => OuroborosStoreErrorKind::UnboundCode,
+        OuroborosBindingError::GenerationNotMonotone => {
+            OuroborosStoreErrorKind::GenerationRegression
+        }
+        OuroborosBindingError::SpecIdMismatch => OuroborosStoreErrorKind::SpecIdMismatch,
+        OuroborosBindingError::StackWidened | OuroborosBindingError::StackExceedsAbiCap => {
+            OuroborosStoreErrorKind::StackWidening
+        }
+        OuroborosBindingError::CtLevelDowngraded | OuroborosBindingError::CtLevelBelowMinimum => {
+            OuroborosStoreErrorKind::CtDowngrade
+        }
+        OuroborosBindingError::StepBoundRegressed => OuroborosStoreErrorKind::StepRegression,
+        OuroborosBindingError::NotSelfAdmitted
+        | OuroborosBindingError::Stage0NonZeroRc
+        | OuroborosBindingError::VerusSelfNonZeroRc
+        | OuroborosBindingError::X86NonZeroRc
+        | OuroborosBindingError::WasmNonZeroRc
+        | OuroborosBindingError::CrossIsaDigestDivergence => {
+            OuroborosStoreErrorKind::FourWayDivergence
+        }
+    };
+    OuroborosStoreError::fail(
+        kind,
+        format!("Verus verify_ouroboros_manifest_merkle_root rejected manifest root: {err:?}"),
+    )
+}
+
+/// Fail-closed wrapper around Verus `verify_ouroboros_manifest_merkle_root` enforcing the
+/// full canonical 30-node Ouroboros Store DAG node floor (`expected_node_count == 30`,
+/// `min_required_nodes == 30`) and non-zero constant-time Merkle root equality.
+pub fn verify_ouroboros_manifest_root(
+    actual_node_count: u32,
+    computed_root: [u8; 32],
+    claimed_root: [u8; 32],
+    all_nodes_admitted: bool,
+) -> Result<OuroborosManifestRootWitness, OuroborosStoreError> {
+    if is_all_zero(&computed_root) || is_all_zero(&claimed_root) {
+        return Err(OuroborosStoreError::fail(
+            OuroborosStoreErrorKind::ManifestRootInvalid,
+            "Ouroboros manifest Merkle root cannot be all-zero",
+        ));
+    }
+    verify_ouroboros_manifest_merkle_root(
+        OUROBOROS_STORE_TCB_NODE_COUNT_U32,
+        actual_node_count,
+        OUROBOROS_STORE_TCB_NODE_COUNT_U32,
+        computed_root,
+        claimed_root,
+        all_nodes_admitted,
+    )
+    .map_err(map_verus_manifest_root_err)
 }
 
 fn map_verus_dag_chain_err(err: OuroborosDagChainError) -> OuroborosStoreError {
@@ -705,7 +845,7 @@ fn map_verus_multi_isa_err(err: OuroborosMultiIsaError) -> OuroborosStoreError {
 }
 
 /// Fail-closed wrapper around Verus `verify_ouroboros_dag_chain_composition` enforcing the
-/// full canonical 26-node Ouroboros Store DAG node floor (`node_count == 26 >= 14`).
+/// full canonical 30-node Ouroboros Store DAG node floor (`node_count == 30 >= 14`).
 pub fn verify_ouroboros_dag_chain_transition(
     genesis_anchored: bool,
     all_npkg_v3: bool,
@@ -1416,7 +1556,8 @@ impl OuroborosHotSwapReceipt {
     }
 }
 
-/// Sealed, Verus-acyclicity- and Verus-DAG-chain-validated 26-node Self-Hosted Ouroboros Store DAG snapshot.
+/// Sealed, Verus-acyclicity-, Verus-DAG-chain-, and Verus-manifest-root-validated 30-node
+/// Self-Hosted Ouroboros Store DAG snapshot.
 ///
 /// Private fields, ZERO `pub fn new()`, ZERO `Default`, ZERO `Deserialize`, ZERO `Clone`.
 #[derive(Debug, PartialEq, Eq)]
@@ -1433,10 +1574,11 @@ pub struct OuroborosDagSnapshot {
     hotswap_count: u32,
     supported_isas: [&'static str; 3],
     dag_chain_witness: OuroborosDagChainWitness,
+    manifest_root_witness: OuroborosManifestRootWitness,
 }
 
 impl OuroborosDagSnapshot {
-    /// Assemble and validate the exact 26-node Self-Hosted Ouroboros Store DAG.
+    /// Assemble and validate the exact 30-node Self-Hosted Ouroboros Store DAG.
     pub fn assemble(
         anchor: &GenesisAnchor,
         input_nodes: Vec<OuroborosStoreNode>,
@@ -1615,6 +1757,12 @@ impl OuroborosDagSnapshot {
             min_ct_level,
             OUROBOROS_DAG_MIN_CT_LEVEL,
         )?;
+        let manifest_root_witness = verify_ouroboros_manifest_root(
+            node_count_u32,
+            root_merkle_blake3,
+            root_merkle_blake3,
+            all_npkg_v3 && all_code_bound,
+        )?;
 
         Ok(Self {
             anchor_blake3: *anchor.anchor_blake3(),
@@ -1629,6 +1777,7 @@ impl OuroborosDagSnapshot {
             hotswap_count: derived_hotswap_count,
             supported_isas: OUROBOROS_SUPPORTED_ISAS,
             dag_chain_witness,
+            manifest_root_witness,
         })
     }
 
@@ -1892,6 +2041,20 @@ impl OuroborosDagSnapshot {
                 return Err(err);
             }
         };
+        let verus_manifest_root_for_snapshot = match verify_ouroboros_manifest_root(
+            node_count_u32,
+            new_root_merkle_blake3,
+            new_root_merkle_blake3,
+            all_npkg_v3 && all_code_bound,
+        ) {
+            Ok(w) => w,
+            Err(err) => {
+                if let Some(prev) = previous_node {
+                    self.nodes.insert(target_id, prev);
+                }
+                return Err(err);
+            }
+        };
 
         let next_hotswap_count = self.hotswap_count.checked_add(1).ok_or_else(|| {
             if let Some(prev) = previous_node {
@@ -1910,6 +2073,7 @@ impl OuroborosDagSnapshot {
         self.parent_reproofs_required = 0;
         self.hotswap_count = next_hotswap_count;
         self.dag_chain_witness = verus_chain_for_snapshot;
+        self.manifest_root_witness = verus_manifest_root_for_snapshot;
 
         let mut rh = blake3::Hasher::new();
         rh.update(OUROBOROS_HOTSWAP_RECEIPT_DOMAIN);
@@ -2085,6 +2249,10 @@ impl OuroborosDagSnapshot {
     pub const fn dag_chain_witness(&self) -> &OuroborosDagChainWitness {
         &self.dag_chain_witness
     }
+
+    pub const fn manifest_root_witness(&self) -> &OuroborosManifestRootWitness {
+        &self.manifest_root_witness
+    }
 }
 
 /// Independent verdict digests from the 4 cross-checked Ouroboros verifier implementations:
@@ -2156,6 +2324,7 @@ fn compute_fixed_point_receipt_blake3(receipt: &OuroborosFixedPointReceipt) -> [
         supported_isas,
         dag_chain_witness,
         multi_isa_witness,
+        manifest_root_witness,
         receipt_blake3: _,
     } = receipt;
 
@@ -2195,6 +2364,10 @@ fn compute_fixed_point_receipt_blake3(receipt: &OuroborosFixedPointReceipt) -> [
     h.update(&multi_isa_witness.x86_wire_id().to_le_bytes());
     h.update(&multi_isa_witness.aarch64_wire_id().to_le_bytes());
     h.update(&multi_isa_witness.riscv64_wire_id().to_le_bytes());
+    h.update(&manifest_root_witness.node_count().to_le_bytes());
+    h.update(&manifest_root_witness.min_required_nodes().to_le_bytes());
+    h.update(&manifest_root_witness.root_merkle_blake3());
+    h.update(&[u8::from(manifest_root_witness.all_nodes_admitted())]);
     *h.finalize().as_bytes()
 }
 
@@ -2202,8 +2375,10 @@ fn compute_fixed_point_receipt_blake3(receipt: &OuroborosFixedPointReceipt) -> [
 /// - `genesis_anchored == true`
 /// - `self_admitted == true`
 /// - `four_way_parity == true` across Stage0 C89 / Verus / x86-64 `.nssa` / `wasm32` `.nssa`
-/// - Live Verus [`OuroborosDagChainWitness`] (`node_count == 26`, `parent_reproofs_required == 0`)
+/// - Live Verus [`OuroborosDagChainWitness`] (`node_count == 30`, `parent_reproofs_required == 0`)
 /// - Live Verus [`OuroborosMultiIsaWitness`] (`x86_64` / `aarch64` / `riscv64` 3-ISA parity)
+/// - Live Verus [`OuroborosManifestRootWitness`] (`node_count == 30`, `min_required_nodes == 30`,
+///   `all_nodes_admitted == true`, constant-time Merkle root equality)
 /// - deterministic `receipt_blake3`
 ///
 /// Private fields, ZERO `pub fn new()`, ZERO `Default`, ZERO `Deserialize`, ZERO `Clone`.
@@ -2227,6 +2402,7 @@ pub struct OuroborosFixedPointReceipt {
     supported_isas: [&'static str; 3],
     dag_chain_witness: OuroborosDagChainWitness,
     multi_isa_witness: OuroborosMultiIsaWitness,
+    manifest_root_witness: OuroborosManifestRootWitness,
     receipt_blake3: [u8; 32],
 }
 
@@ -2370,6 +2546,19 @@ impl OuroborosFixedPointReceipt {
             ));
         }
 
+        let manifest_root_witness = verify_ouroboros_manifest_root(
+            node_count_u32,
+            *snapshot.root_merkle_blake3(),
+            *snapshot.root_merkle_blake3(),
+            true,
+        )?;
+        if &manifest_root_witness != snapshot.manifest_root_witness() {
+            return Err(OuroborosStoreError::fail(
+                OuroborosStoreErrorKind::ManifestRootInvalid,
+                "recomputed Verus OuroborosManifestRootWitness disagreed with snapshot witness",
+            ));
+        }
+
         let parity_witness = snapshot.verify_multi_isa_fat_parity(anchor, slices)?;
         let OuroborosStoreMultiIsaParityWitness {
             anchor_blake3: _,
@@ -2397,6 +2586,7 @@ impl OuroborosFixedPointReceipt {
             supported_isas: *snapshot.supported_isas(),
             dag_chain_witness,
             multi_isa_witness,
+            manifest_root_witness,
             receipt_blake3: [0u8; 32],
         };
         receipt.receipt_blake3 = compute_fixed_point_receipt_blake3(&receipt);
@@ -2478,6 +2668,10 @@ impl OuroborosFixedPointReceipt {
 
     pub const fn multi_isa_witness(&self) -> &OuroborosMultiIsaWitness {
         &self.multi_isa_witness
+    }
+
+    pub const fn manifest_root_witness(&self) -> &OuroborosManifestRootWitness {
+        &self.manifest_root_witness
     }
 
     pub const fn receipt_blake3(&self) -> &[u8; 32] {
@@ -2644,8 +2838,9 @@ pub struct OuroborosGen5BootstrapBundle {
 
 /// Complete Gen-1 -> Gen-2 -> Gen-3 -> Gen-4 -> Gen-5 -> Gen-6 live deployment bundle returned by
 /// [`bootstrap_canonical_ouroboros_gen6_deployment`] with live Verus
-/// [`OuroborosDagChainWitness`]es at every hot-swap transition and live Verus
-/// [`OuroborosStoreMultiIsaParityWitness`] over (`x86_64`, `aarch64`, `riscv64`) across all 26 nodes.
+/// [`OuroborosDagChainWitness`]es at every hot-swap transition, live Verus
+/// [`OuroborosManifestRootWitness`], and live Verus [`OuroborosStoreMultiIsaParityWitness`] over
+/// (`x86_64`, `aarch64`, `riscv64`) across all 30 nodes.
 #[derive(Debug)]
 pub struct OuroborosGen6BootstrapBundle {
     pub snapshot: OuroborosDagSnapshot,
@@ -2654,6 +2849,26 @@ pub struct OuroborosGen6BootstrapBundle {
     pub hotswap_gen3_to_gen4: OuroborosHotSwapReceipt,
     pub hotswap_gen4_to_gen5: OuroborosHotSwapReceipt,
     pub hotswap_gen5_to_gen6: OuroborosHotSwapReceipt,
+    pub multi_isa_parity: OuroborosStoreMultiIsaParityWitness,
+    pub receipt: OuroborosFixedPointReceipt,
+    pub cas_blobs: BTreeMap<String, Vec<u8>>,
+    pub manifest: OuroborosStoreManifestWire,
+}
+
+/// Complete Gen-1 -> Gen-2 -> Gen-3 -> Gen-4 -> Gen-5 -> Gen-6 -> Gen-7 live deployment bundle
+/// returned by [`bootstrap_canonical_ouroboros_gen7_deployment`] with live Verus
+/// [`OuroborosDagChainWitness`]es at every hot-swap transition (`hotswap_count == 6`,
+/// `parent_reproofs_required == 0`), live Verus [`OuroborosManifestRootWitness`], and live Verus
+/// [`OuroborosStoreMultiIsaParityWitness`] over (`x86_64`, `aarch64`, `riscv64`) across all 30 nodes.
+#[derive(Debug)]
+pub struct OuroborosGen7BootstrapBundle {
+    pub snapshot: OuroborosDagSnapshot,
+    pub hotswap_gen1_to_gen2: OuroborosHotSwapReceipt,
+    pub hotswap_gen2_to_gen3: OuroborosHotSwapReceipt,
+    pub hotswap_gen3_to_gen4: OuroborosHotSwapReceipt,
+    pub hotswap_gen4_to_gen5: OuroborosHotSwapReceipt,
+    pub hotswap_gen5_to_gen6: OuroborosHotSwapReceipt,
+    pub hotswap_gen6_to_gen7: OuroborosHotSwapReceipt,
     pub multi_isa_parity: OuroborosStoreMultiIsaParityWitness,
     pub receipt: OuroborosFixedPointReceipt,
     pub cas_blobs: BTreeMap<String, Vec<u8>>,
@@ -3087,13 +3302,14 @@ pub fn bootstrap_canonical_ouroboros_gen5_deployment(
     })
 }
 
-/// Bootstrap the canonical 26-node Self-Hosted Ouroboros Store DAG and execute the full
+/// Bootstrap the canonical 30-node Self-Hosted Ouroboros Store DAG and execute the full
 /// iterative 6-generation zero-reproof hot-swap sequence:
 /// Gen-1 (`473 B / 468 steps`) -> Gen-2 (`427 B / 370 steps`) -> Gen-3 (`398 B / 352 steps`)
 /// -> Gen-4 (`384 B / 336 steps`) -> Gen-5 (`368 B / 320 steps`) -> Gen-6 (`352 B / 304 steps`)
 /// with `hotswap_count == 5`, `parent_reproofs_required == 0`, strict step reduction at every
-/// generation, live Verus [`OuroborosDagChainWitness`]es across all 26 nodes, and live Verus
-/// [`OuroborosMultiIsaWitness`] 3-ISA (`x86_64`, `aarch64`, `riscv64`) fat parity verification.
+/// generation, live Verus [`OuroborosDagChainWitness`]es across all 30 nodes, live Verus
+/// [`OuroborosManifestRootWitness`], and live Verus [`OuroborosMultiIsaWitness`] 3-ISA
+/// (`x86_64`, `aarch64`, `riscv64`) fat parity verification.
 pub fn bootstrap_canonical_ouroboros_gen6_deployment(
     anchor: &GenesisAnchor,
     kernel_sources: &BTreeMap<String, Vec<u8>>,
@@ -3125,6 +3341,53 @@ pub fn bootstrap_canonical_ouroboros_gen6_deployment(
         hotswap_gen3_to_gen4: base.hotswap_gen3_to_gen4,
         hotswap_gen4_to_gen5: base.hotswap_gen4_to_gen5,
         hotswap_gen5_to_gen6,
+        multi_isa_parity,
+        receipt,
+        cas_blobs: base.cas_blobs,
+        manifest,
+    })
+}
+
+/// Bootstrap the canonical 30-node Self-Hosted Ouroboros Store DAG and execute the full
+/// iterative 7-generation zero-reproof hot-swap sequence:
+/// Gen-1 (`473 B / 468 steps`) -> Gen-2 (`427 B / 370 steps`) -> Gen-3 (`398 B / 352 steps`)
+/// -> Gen-4 (`384 B / 336 steps`) -> Gen-5 (`368 B / 320 steps`) -> Gen-6 (`352 B / 304 steps`)
+/// -> Gen-7 (`336 B / 288 steps`) with `hotswap_count == 6`, `parent_reproofs_required == 0`,
+/// strict step reduction at every generation, live Verus [`OuroborosDagChainWitness`]es across
+/// all 30 nodes, live Verus [`OuroborosManifestRootWitness`], and live Verus
+/// [`OuroborosMultiIsaWitness`] 3-ISA (`x86_64`, `aarch64`, `riscv64`) fat parity verification.
+pub fn bootstrap_canonical_ouroboros_gen7_deployment(
+    anchor: &GenesisAnchor,
+    kernel_sources: &BTreeMap<String, Vec<u8>>,
+) -> Result<OuroborosGen7BootstrapBundle, OuroborosStoreError> {
+    let mut base = bootstrap_canonical_ouroboros_gen6_deployment(anchor, kernel_sources)?;
+    let (gen7_node, gen7_envelope) = build_v_blake3_generation_node(
+        kernel_sources,
+        7,
+        OUROBOROS_V_BLAKE3_GEN7_CODE_BYTES,
+        OUROBOROS_V_BLAKE3_GEN7_STEPS,
+    )?;
+    base.cas_blobs
+        .insert(encode_hex(gen7_node.cas_blob_blake3()), gen7_envelope);
+
+    let hotswap_gen6_to_gen7 = base.snapshot.hotswap_node_zero_reproof(anchor, gen7_node)?;
+    let (multi_isa_parity, receipt) =
+        certify_three_isa_and_receipt(anchor, &base.snapshot, "Gen-7")?;
+    let manifest = build_wire_manifest_and_receipt(
+        anchor,
+        &base.snapshot,
+        &hotswap_gen6_to_gen7,
+        &receipt,
+    )?;
+
+    Ok(OuroborosGen7BootstrapBundle {
+        snapshot: base.snapshot,
+        hotswap_gen1_to_gen2: base.hotswap_gen1_to_gen2,
+        hotswap_gen2_to_gen3: base.hotswap_gen2_to_gen3,
+        hotswap_gen3_to_gen4: base.hotswap_gen3_to_gen4,
+        hotswap_gen4_to_gen5: base.hotswap_gen4_to_gen5,
+        hotswap_gen5_to_gen6: base.hotswap_gen5_to_gen6,
+        hotswap_gen6_to_gen7,
         multi_isa_parity,
         receipt,
         cas_blobs: base.cas_blobs,
@@ -3277,10 +3540,22 @@ pub fn verify_ouroboros_manifest_and_blobs(
     let snapshot = OuroborosDagSnapshot::assemble(&anchor, verified_nodes)?;
 
     let claimed_root = parse_hex32_field("root_merkle_blake3", root_merkle_blake3)?;
-    if !ct_root_eq(snapshot.root_merkle_blake3(), &claimed_root) {
+    let snapshot_node_count_u32 = u32::try_from(snapshot.node_count()).map_err(|_| {
+        OuroborosStoreError::fail(
+            OuroborosStoreErrorKind::ManifestRootInvalid,
+            "Ouroboros snapshot node_count overflowed u32",
+        )
+    })?;
+    let verified_manifest_root = verify_ouroboros_manifest_root(
+        snapshot_node_count_u32,
+        *snapshot.root_merkle_blake3(),
+        claimed_root,
+        true,
+    )?;
+    if &verified_manifest_root != snapshot.manifest_root_witness() {
         return Err(OuroborosStoreError::fail(
-            OuroborosStoreErrorKind::ManifestTampered,
-            "manifest root_merkle_blake3 disagrees with recomputed DAG Merkle root",
+            OuroborosStoreErrorKind::ManifestRootInvalid,
+            "recomputed Verus OuroborosManifestRootWitness disagreed with snapshot witness",
         ));
     }
     if snapshot.topological_order() != topological_order.as_slice()
@@ -3339,12 +3614,22 @@ pub fn verify_ouroboros_manifest_and_blobs(
         parse_hex32_field("receipt.anchor_blake3", receipt_anchor_blake3)?;
     let receipt_root_parsed =
         parse_hex32_field("receipt.dag_root_merkle_blake3", receipt_dag_root_blake3)?;
-    if !ct_root_eq(anchor.anchor_blake3(), &receipt_anchor_parsed)
-        || !ct_root_eq(snapshot.root_merkle_blake3(), &receipt_root_parsed)
-    {
+    if !ct_root_eq(anchor.anchor_blake3(), &receipt_anchor_parsed) {
         return Err(OuroborosStoreError::fail(
             OuroborosStoreErrorKind::ManifestTampered,
-            "manifest receipt anchor or DAG root disagrees with recomputed digests",
+            "manifest receipt anchor disagrees with recomputed GenesisAnchor digest",
+        ));
+    }
+    let receipt_root_witness = verify_ouroboros_manifest_root(
+        snapshot_node_count_u32,
+        *snapshot.root_merkle_blake3(),
+        receipt_root_parsed,
+        *receipt_self_admitted,
+    )?;
+    if &receipt_root_witness != snapshot.manifest_root_witness() {
+        return Err(OuroborosStoreError::fail(
+            OuroborosStoreErrorKind::ManifestRootInvalid,
+            "manifest receipt dag_root_merkle_blake3 disagreed with Verus OuroborosManifestRootWitness",
         ));
     }
 

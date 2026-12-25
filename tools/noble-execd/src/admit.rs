@@ -324,12 +324,17 @@ pub const E_EXECD_OUROBOROS_ANCHOR_INVALID: &str = "E_EXECD_OUROBOROS_ANCHOR_INV
 /// `verify_ouroboros_dag_chain_composition` (`OuroborosDagChainWitness`).
 pub const E_EXECD_OUROBOROS_DAG_CHAIN_INVALID: &str = "E_EXECD_OUROBOROS_DAG_CHAIN_INVALID";
 /// Fail-closed error code returned when Ouroboros-anchored daemon admission fails Verus
+/// `verify_ouroboros_manifest_merkle_root` (`OuroborosManifestRootWitness`).
+pub const E_EXECD_OUROBOROS_MANIFEST_ROOT_INVALID: &str =
+    "E_EXECD_OUROBOROS_MANIFEST_ROOT_INVALID";
+/// Fail-closed error code returned when Ouroboros-anchored daemon admission fails Verus
 /// `verify_ouroboros_multi_isa_parity` (`OuroborosMultiIsaWitness`).
 pub const E_EXECD_OUROBOROS_MULTI_ISA_INVALID: &str = "E_EXECD_OUROBOROS_MULTI_ISA_INVALID";
 
 /// Sealed, linear, private-field Ouroboros-anchored daemon admission carrying live Verus
-/// `OuroborosFixedPointWitness`, `OuroborosDagChainWitness`, `OuroborosMultiIsaWitness`,
-/// and per-symbol `GenesisCodeBoundWitness` coverage (`VerifiedAdmission`).
+/// `OuroborosFixedPointWitness`, `OuroborosDagChainWitness`, `OuroborosManifestRootWitness`,
+/// `OuroborosMultiIsaWitness`, and per-symbol `GenesisCodeBoundWitness` coverage
+/// (`VerifiedAdmission`).
 ///
 /// Minted SOLELY by [`verify_npkg_v3_bytes_for_daemon_ouroboros_anchored`]. Zero public fields,
 /// zero `pub fn new()`, zero `Default`, zero `Deserialize`, and zero `Clone`.
@@ -337,18 +342,21 @@ pub const E_EXECD_OUROBOROS_MULTI_ISA_INVALID: &str = "E_EXECD_OUROBOROS_MULTI_I
 /// ```compile_fail,E0451
 /// # use noble_execd::admit::{OuroborosAnchoredDaemonAdmission, VerifiedAdmission};
 /// # use noble_pcc_core::ouroboros_binding_core::{
-/// #     OuroborosDagChainWitness, OuroborosFixedPointWitness, OuroborosMultiIsaWitness,
+/// #     OuroborosDagChainWitness, OuroborosFixedPointWitness, OuroborosManifestRootWitness,
+/// #     OuroborosMultiIsaWitness,
 /// # };
 /// # fn forge(
 /// #     admission: VerifiedAdmission,
 /// #     fixed_point_witness: OuroborosFixedPointWitness,
 /// #     dag_chain_witness: OuroborosDagChainWitness,
+/// #     manifest_root_witness: OuroborosManifestRootWitness,
 /// #     multi_isa_witness: OuroborosMultiIsaWitness,
 /// # ) -> OuroborosAnchoredDaemonAdmission {
 /// OuroborosAnchoredDaemonAdmission {
 ///     admission,
 ///     fixed_point_witness,
 ///     dag_chain_witness,
+///     manifest_root_witness,
 ///     multi_isa_witness,
 ///     anchor_blake3: [0u8; 32],
 ///     dag_root_merkle_blake3: [0u8; 32],
@@ -368,6 +376,7 @@ pub struct OuroborosAnchoredDaemonAdmission {
     admission: VerifiedAdmission,
     fixed_point_witness: noble_pcc_core::ouroboros_binding_core::OuroborosFixedPointWitness,
     dag_chain_witness: noble_pcc_core::ouroboros_binding_core::OuroborosDagChainWitness,
+    manifest_root_witness: noble_pcc_core::ouroboros_binding_core::OuroborosManifestRootWitness,
     multi_isa_witness: noble_pcc_core::ouroboros_binding_core::OuroborosMultiIsaWitness,
     anchor_blake3: [u8; 32],
     dag_root_merkle_blake3: [u8; 32],
@@ -389,6 +398,12 @@ impl OuroborosAnchoredDaemonAdmission {
         &self,
     ) -> &noble_pcc_core::ouroboros_binding_core::OuroborosDagChainWitness {
         &self.dag_chain_witness
+    }
+
+    pub const fn manifest_root_witness(
+        &self,
+    ) -> &noble_pcc_core::ouroboros_binding_core::OuroborosManifestRootWitness {
+        &self.manifest_root_witness
     }
 
     pub const fn multi_isa_witness(
@@ -415,8 +430,8 @@ fn digest_prefix_u64(d: &[u8; 32]) -> u64 {
 }
 
 /// Fail-closed Ouroboros-anchored `.npkg` v3 daemon admission enforcing LIVE Verus
-/// `OuroborosDagChainWitness`, `OuroborosMultiIsaWitness`, `OuroborosFixedPointWitness`,
-/// AND per-symbol `GenesisCodeBoundWitness`es before returning
+/// `OuroborosDagChainWitness`, `OuroborosManifestRootWitness`, `OuroborosMultiIsaWitness`,
+/// `OuroborosFixedPointWitness`, AND per-symbol `GenesisCodeBoundWitness`es before returning
 /// [`OuroborosAnchoredDaemonAdmission`].
 ///
 /// Delegates `.npkg` v3 replay strictly through the single Gate-17-registered
@@ -458,7 +473,7 @@ pub fn verify_npkg_v3_bytes_for_daemon_ouroboros_anchored<'a>(
     if !receipt_ok {
         return Err(crate::error::Failure::new(
             E_EXECD_OUROBOROS_ANCHOR_INVALID,
-            "OuroborosFixedPointReceipt failed genesis-anchor, 18-node, 4-way parity, or digest check",
+            "OuroborosFixedPointReceipt failed genesis-anchor, 30-node, 4-way parity, or digest check",
         ));
     }
 
@@ -528,6 +543,38 @@ pub fn verify_npkg_v3_bytes_for_daemon_ouroboros_anchored<'a>(
         ));
     }
 
+    let expected_node_count_u32 = u32::try_from(
+        noble_store_core::ouroboros_store::OUROBOROS_STORE_TCB_NODE_COUNT,
+    )
+    .map_err(|_| {
+        crate::error::Failure::new(
+            E_EXECD_OUROBOROS_MANIFEST_ROOT_INVALID,
+            "OUROBOROS_STORE_TCB_NODE_COUNT overflowed u32",
+        )
+    })?;
+    let manifest_root_witness =
+        noble_pcc_core::ouroboros_binding_core::verify_ouroboros_manifest_merkle_root(
+            expected_node_count_u32,
+            node_count_u32,
+            expected_node_count_u32,
+            *ouroboros_receipt.dag_root_merkle_blake3(),
+            ouroboros_receipt.manifest_root_witness().root_merkle_blake3(),
+            ouroboros_receipt.self_admitted()
+                && ouroboros_receipt.manifest_root_witness().all_nodes_admitted(),
+        )
+        .map_err(|err| {
+            crate::error::Failure::new(
+                E_EXECD_OUROBOROS_MANIFEST_ROOT_INVALID,
+                format!("Verus verify_ouroboros_manifest_merkle_root rejected receipt: {err:?}"),
+            )
+        })?;
+    if &manifest_root_witness != ouroboros_receipt.manifest_root_witness() {
+        return Err(crate::error::Failure::new(
+            E_EXECD_OUROBOROS_MANIFEST_ROOT_INVALID,
+            "recomputed Verus OuroborosManifestRootWitness disagreed with OuroborosFixedPointReceipt",
+        ));
+    }
+
     let multi_isa_witness =
         noble_pcc_core::ouroboros_binding_core::verify_ouroboros_multi_isa_parity(
             ouroboros_receipt.genesis_anchored(),
@@ -570,6 +617,7 @@ pub fn verify_npkg_v3_bytes_for_daemon_ouroboros_anchored<'a>(
             admission,
             fixed_point_witness,
             dag_chain_witness,
+            manifest_root_witness,
             multi_isa_witness,
             anchor_blake3: *ouroboros_receipt.anchor_blake3(),
             dag_root_merkle_blake3: *ouroboros_receipt.dag_root_merkle_blake3(),

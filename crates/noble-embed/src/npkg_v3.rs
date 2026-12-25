@@ -16,13 +16,15 @@ use alloc::vec::Vec;
 
 use noble_pcc_elf_core::ouroboros_binding_core::{
     verify_ouroboros_dag_chain_composition, verify_ouroboros_four_way_fixedpoint,
-    verify_ouroboros_multi_isa_parity, OuroborosDagChainWitness, OuroborosFixedPointWitness,
+    verify_ouroboros_manifest_merkle_root, verify_ouroboros_multi_isa_parity,
+    OuroborosDagChainWitness, OuroborosFixedPointWitness, OuroborosManifestRootWitness,
     OuroborosMultiIsaWitness,
 };
 use noble_store_core::ouroboros_store::{
     OuroborosFixedPointReceipt, OuroborosMultiIsaSliceInput, E_OUROBOROS_DAG_CHAIN_INVALID,
-    E_OUROBOROS_MULTI_ISA_PARITY_INVALID, OUROBOROS_DAG_MAX_STACK_BUDGET,
-    OUROBOROS_DAG_MIN_CT_LEVEL, OUROBOROS_STORE_TCB_NODE_COUNT, OUROBOROS_SUPPORTED_ISAS,
+    E_OUROBOROS_MANIFEST_ROOT_INVALID, E_OUROBOROS_MULTI_ISA_PARITY_INVALID,
+    OUROBOROS_DAG_MAX_STACK_BUDGET, OUROBOROS_DAG_MIN_CT_LEVEL, OUROBOROS_STORE_TCB_NODE_COUNT,
+    OUROBOROS_SUPPORTED_ISAS,
 };
 use noble_verify_core::npkg_v3_core::{
     enforce_default_spec_verified_mode, verify_npkg_v3_and_admit, NpkgV3AdmissionPolicy,
@@ -49,6 +51,7 @@ pub const EMBED_E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT: &str =
 pub const E_OUROBOROS_ANCHOR_INVALID: &str = "E_OUROBOROS_ANCHOR_INVALID";
 pub const EMBED_E_OUROBOROS_ANCHOR_INVALID: &str = E_OUROBOROS_ANCHOR_INVALID;
 pub const EMBED_E_OUROBOROS_DAG_CHAIN_INVALID: &str = E_OUROBOROS_DAG_CHAIN_INVALID;
+pub const EMBED_E_OUROBOROS_MANIFEST_ROOT_INVALID: &str = E_OUROBOROS_MANIFEST_ROOT_INVALID;
 pub const EMBED_E_OUROBOROS_MULTI_ISA_PARITY_INVALID: &str = E_OUROBOROS_MULTI_ISA_PARITY_INVALID;
 
 /// Closed release admission policy for `noble-embed`.
@@ -248,9 +251,10 @@ pub fn verify_npkg_v3_and_seal_rx<M: ExecMemoryPort>(
 }
 
 /// Sealed, linear, private-field runtime `.npkg` v3 admission anchored to a Verus-verified
-/// [`OuroborosFixedPointWitness`], Verus [`OuroborosDagChainWitness`] (from a live 18-node
-/// [`OuroborosFixedPointReceipt`]), Verus [`OuroborosMultiIsaWitness`] (`x86_64`/`aarch64`/`riscv64`),
-/// AND per-symbol Verus `GenesisCodeBoundWitness`es inside [`NpkgV3Admitted`].
+/// [`OuroborosFixedPointWitness`], Verus [`OuroborosDagChainWitness`] (from a live 30-node
+/// [`OuroborosFixedPointReceipt`]), Verus [`OuroborosManifestRootWitness`], Verus
+/// [`OuroborosMultiIsaWitness`] (`x86_64`/`aarch64`/`riscv64`), AND per-symbol Verus
+/// `GenesisCodeBoundWitness`es inside [`NpkgV3Admitted`].
 ///
 /// Minted SOLELY by [`admit_npkg_v3_with_ouroboros_anchor`] /
 /// [`admit_npkg_v3_with_ouroboros_anchor_and_multi_isa`]. Zero public fields, zero `Default`,
@@ -259,7 +263,8 @@ pub fn verify_npkg_v3_and_seal_rx<M: ExecMemoryPort>(
 /// ```compile_fail,E0451
 /// # use noble_embed::npkg_v3::{OuroborosAnchoredNpkgV3, VerifiedNpkgV3EmbedBinding};
 /// # use noble_pcc_elf_core::ouroboros_binding_core::{
-/// #     OuroborosDagChainWitness, OuroborosFixedPointWitness, OuroborosMultiIsaWitness,
+/// #     OuroborosDagChainWitness, OuroborosFixedPointWitness, OuroborosManifestRootWitness,
+/// #     OuroborosMultiIsaWitness,
 /// # };
 /// # use noble_verify_core::npkg_v3_core::NpkgV3Admitted;
 /// # fn forge<'a>(
@@ -267,6 +272,7 @@ pub fn verify_npkg_v3_and_seal_rx<M: ExecMemoryPort>(
 /// #     admitted: NpkgV3Admitted<'a>,
 /// #     fixed_point_witness: OuroborosFixedPointWitness,
 /// #     dag_chain_witness: OuroborosDagChainWitness,
+/// #     manifest_root_witness: OuroborosManifestRootWitness,
 /// #     multi_isa_witness: OuroborosMultiIsaWitness,
 /// # ) -> OuroborosAnchoredNpkgV3<'a> {
 /// OuroborosAnchoredNpkgV3 {
@@ -274,11 +280,12 @@ pub fn verify_npkg_v3_and_seal_rx<M: ExecMemoryPort>(
 ///     admitted,
 ///     fixed_point_witness,
 ///     dag_chain_witness,
+///     manifest_root_witness,
 ///     multi_isa_witness,
 ///     anchor_blake3: [0u8; 32],
 ///     dag_root_merkle_blake3: [0u8; 32],
 ///     fixed_point_receipt_blake3: [0u8; 32],
-///     ouroboros_node_count: 18,
+///     ouroboros_node_count: 30,
 ///     verus_genesis_witness_count: 1,
 /// }
 /// # }
@@ -296,6 +303,7 @@ pub struct OuroborosAnchoredNpkgV3<'a> {
     admitted: NpkgV3Admitted<'a>,
     fixed_point_witness: OuroborosFixedPointWitness,
     dag_chain_witness: OuroborosDagChainWitness,
+    manifest_root_witness: OuroborosManifestRootWitness,
     multi_isa_witness: OuroborosMultiIsaWitness,
     anchor_blake3: [u8; 32],
     dag_root_merkle_blake3: [u8; 32],
@@ -309,6 +317,7 @@ impl<'a> OuroborosAnchoredNpkgV3<'a> {
     pub const fn admitted(&self) -> &NpkgV3Admitted<'a> { &self.admitted }
     pub const fn fixed_point_witness(&self) -> &OuroborosFixedPointWitness { &self.fixed_point_witness }
     pub const fn dag_chain_witness(&self) -> &OuroborosDagChainWitness { &self.dag_chain_witness }
+    pub const fn manifest_root_witness(&self) -> &OuroborosManifestRootWitness { &self.manifest_root_witness }
     pub const fn multi_isa_witness(&self) -> &OuroborosMultiIsaWitness { &self.multi_isa_witness }
     pub const fn anchor_blake3(&self) -> &[u8; 32] { &self.anchor_blake3 }
     pub const fn dag_root_merkle_blake3(&self) -> &[u8; 32] { &self.dag_root_merkle_blake3 }
@@ -323,7 +332,14 @@ fn digest_prefix_u64(d: &[u8; 32]) -> u64 {
 
 fn verify_receipt_verus_fixed_point_and_dag_chain(
     ouroboros_receipt: &OuroborosFixedPointReceipt,
-) -> Result<(OuroborosFixedPointWitness, OuroborosDagChainWitness), EmbedError> {
+) -> Result<
+    (
+        OuroborosFixedPointWitness,
+        OuroborosDagChainWitness,
+        OuroborosManifestRootWitness,
+    ),
+    EmbedError,
+> {
     let zero = [0u8; 32];
     let receipt_ok = ouroboros_receipt.genesis_anchored()
         && ouroboros_receipt.self_admitted()
@@ -403,17 +419,47 @@ fn verify_receipt_verus_fixed_point_and_dag_chain(
             "recomputed Verus OuroborosDagChainWitness disagreed with OuroborosFixedPointReceipt",
         ));
     }
-    Ok((fixed_point_witness, dag_chain_witness))
+
+    let expected_node_count_u32 = u32::try_from(OUROBOROS_STORE_TCB_NODE_COUNT).map_err(|_| {
+        EmbedError::new(
+            EMBED_E_OUROBOROS_MANIFEST_ROOT_INVALID,
+            "OUROBOROS_STORE_TCB_NODE_COUNT overflowed u32",
+        )
+    })?;
+    let manifest_root_witness = verify_ouroboros_manifest_merkle_root(
+        expected_node_count_u32,
+        node_count_u32,
+        expected_node_count_u32,
+        *ouroboros_receipt.dag_root_merkle_blake3(),
+        ouroboros_receipt.manifest_root_witness().root_merkle_blake3(),
+        ouroboros_receipt.self_admitted()
+            && ouroboros_receipt.manifest_root_witness().all_nodes_admitted(),
+    )
+    .map_err(|err| {
+        EmbedError::new(
+            EMBED_E_OUROBOROS_MANIFEST_ROOT_INVALID,
+            alloc::format!(
+                "Verus verify_ouroboros_manifest_merkle_root rejected receipt: {err:?}"
+            ),
+        )
+    })?;
+    if &manifest_root_witness != ouroboros_receipt.manifest_root_witness() {
+        return Err(EmbedError::new(
+            EMBED_E_OUROBOROS_MANIFEST_ROOT_INVALID,
+            "recomputed Verus OuroborosManifestRootWitness disagreed with OuroborosFixedPointReceipt",
+        ));
+    }
+    Ok((fixed_point_witness, dag_chain_witness, manifest_root_witness))
 }
 
-/// Admits a `.npkg` v3 container strictly anchored to a verified 18-node
+/// Admits a `.npkg` v3 container strictly anchored to a verified 30-node
 /// [`OuroborosFixedPointReceipt`] and live Verus `ouroboros_binding_core` witnesses
-/// (`OuroborosFixedPointWitness`, `OuroborosDagChainWitness`, `OuroborosMultiIsaWitness`,
-/// and per-symbol `GenesisCodeBoundWitness`es).
+/// (`OuroborosFixedPointWitness`, `OuroborosDagChainWitness`, `OuroborosManifestRootWitness`,
+/// `OuroborosMultiIsaWitness`, and per-symbol `GenesisCodeBoundWitness`es).
 ///
 /// 1. Verifies `genesis_anchored() && self_admitted() && four_way_parity() && verify_receipt_digest()`
-///    and mints live Verus [`OuroborosFixedPointWitness`], [`OuroborosDagChainWitness`], and
-///    [`OuroborosMultiIsaWitness`].
+///    and mints live Verus [`OuroborosFixedPointWitness`], [`OuroborosDagChainWitness`],
+///    [`OuroborosManifestRootWitness`], and [`OuroborosMultiIsaWitness`].
 /// 2. Delegates admission strictly through the existing Gate-17-registered
 ///    [`verify_npkg_v3_embed_admitted`] funnel (which runs Verus `verify_genesis_delta_code_binding`
 ///    for every admitted symbol) and verifies `verus_genesis_witness_count() >= 1`.
@@ -448,10 +494,10 @@ pub fn admit_npkg_v3_with_ouroboros_anchor<'a>(
     )
 }
 
-/// Admits a `.npkg` v3 container strictly anchored to a verified 18-node
+/// Admits a `.npkg` v3 container strictly anchored to a verified 30-node
 /// [`OuroborosFixedPointReceipt`] AND explicit 3-ISA (`x86_64`, `aarch64`, `riscv64`) fat code
-/// slices verified LIVE via Verus `verify_ouroboros_multi_isa_parity` and
-/// `verify_ouroboros_dag_chain_composition`.
+/// slices verified LIVE via Verus `verify_ouroboros_multi_isa_parity`,
+/// `verify_ouroboros_manifest_merkle_root`, and `verify_ouroboros_dag_chain_composition`.
 pub fn admit_npkg_v3_with_ouroboros_anchor_and_multi_isa<'a>(
     npkg_bytes: &'a [u8],
     auth: &NpkgV3Auth<'_>,
@@ -471,7 +517,7 @@ pub fn admit_npkg_v3_with_ouroboros_anchor_and_multi_isa<'a>(
         riscv64_spec_id,
     } = multi_isa_slices;
 
-    let (fixed_point_witness, dag_chain_witness) =
+    let (fixed_point_witness, dag_chain_witness, manifest_root_witness) =
         verify_receipt_verus_fixed_point_and_dag_chain(ouroboros_receipt)?;
 
     let multi_isa_witness = verify_ouroboros_multi_isa_parity(
@@ -518,6 +564,7 @@ pub fn admit_npkg_v3_with_ouroboros_anchor_and_multi_isa<'a>(
         admitted,
         fixed_point_witness,
         dag_chain_witness,
+        manifest_root_witness,
         multi_isa_witness,
         anchor_blake3: *ouroboros_receipt.anchor_blake3(),
         dag_root_merkle_blake3: *ouroboros_receipt.dag_root_merkle_blake3(),
