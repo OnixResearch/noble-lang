@@ -1,4 +1,4 @@
-use crate::{package_so::*, *};
+use crate::*;
 use noble_pcc::{
     pqc_lms::LmsPublicKey,
     release::{ReleasePolicy, UntrustedReceipt},
@@ -14,6 +14,16 @@ use serde_json::Value as Jv;
 use std::{
     collections::{BTreeMap as Bm, BTreeSet},
     path::PathBuf as Pb,
+};
+pub(crate) mod approval;
+use approval::{
+    audit_so_exported_symbols, extract_single_wx_clean_pf_x, hash_len_prefixed_strs,
+    verify_npkg_approval_and_payload, AUTHENTICATED_UNREPLAYED_STATUS,
+};
+pub use approval::{
+    canonical_boundary_package_signing_message, BoundaryPackageSigningInputs,
+    UntrustedBoundaryPackageLmsEnvelope, VerifiedNpkgApprovalWitness,
+    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA,
 };
 mod cli;
 pub use cli::{run_verify_npkg_cli, run_verify_npkg_cli_with_env};
@@ -720,15 +730,15 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
     let (am, psi) = match (pk_o, pin_o) {
         (Some(pk), _) => {
             chk(!rr, E_LR)?;
-            let (_, inp, _, _, _) =
-                verify_package_so_base(sp, need(ra()?, ne!("MISSING_APPROVAL"))?, pk, None)?;
+            let ap =
+                verify_npkg_approval_and_payload(sp, need(ra()?, ne!("MISSING_APPROVAL"))?, pk)?;
             req_all(&[
                 (
-                    *sp0 == inp.spec_id && *ct0 == inp.contract_id && *ab0 == inp.abi_id,
+                    sp0 == ap.spec_id() && ct0 == ap.contract_id() && ab0 == ap.abi_id(),
                     E_ID,
                 ),
                 (
-                    aso == inp.so_blake3 && (fat || *ar0 == inp.so_blake3),
+                    aso == *ap.so_blake3() && (fat || ar0 == ap.so_blake3()),
                     ne!("ARTIFACT_HASH_MISMATCH"),
                 ),
             ])?;

@@ -44,7 +44,7 @@ fn main() {
     let usage = || {
         eprintln!(
             "noble-witness-check {} — Standalone Out-of-Tree Noble PCC Witness Checker\n\
-             Subcommands: verify-lms-manifest | verify-receipt | verify-package-so | \
+             Subcommands: verify-lms-manifest | verify-receipt | \
              verify-npkg | verify-option-b-export | self-disclosure",
             env!("CARGO_PKG_VERSION")
         )
@@ -65,7 +65,6 @@ fn main() {
     match sub {
         "verify-lms-manifest" => handle(run_verify_lms_manifest_cli(rest)),
         "verify-receipt" => handle(run_verify_receipt_cli(rest)),
-        "verify-package-so" => handle(run_verify_package_so_cli(rest)),
         "verify-npkg" => handle(run_verify_npkg_cli_with_env(rest, &tc_env())),
         "verify-option-b-export" => handle(run_verify_option_b_export_cli(rest, &tc_env())),
         "self-disclosure" if rest.is_empty() => handle(Ok(self_disclosure())),

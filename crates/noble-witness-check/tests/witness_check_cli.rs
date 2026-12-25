@@ -35,19 +35,15 @@ use noble_pcc_elf_core::elf64_loader::{
     EV_CURRENT, PF_R, PF_W, PF_X,
 };
 use noble_witness_check::{
-    canonical_boundary_package_signing_message, compute_impl_cert_blake3,
-    compute_optb_theorem_ast_blake3_from_ndjson, self_disclosure, verify_lms_manifest_json,
-    verify_option_b_export_standalone, verify_option_b_export_with_binding,
-    verify_package_so_bytes, verify_receipt_json, BoundaryPackageSigningInputs,
-    OptionBStandaloneRequest, ReceiptCheckOptions, UntrustedBoundaryPackageLmsEnvelope,
-    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_SCHEMA,
+    canonical_boundary_package_signing_message, compute_optb_theorem_ast_blake3_from_ndjson,
+    self_disclosure, verify_lms_manifest_json, verify_npkg_bytes,
+    verify_option_b_export_standalone, verify_option_b_export_with_binding, verify_receipt_json,
+    BoundaryPackageSigningInputs, NpkgReplayPolicy, NpkgVerifyRequest, OptionBStandaloneRequest,
+    ReceiptCheckOptions, UntrustedBoundaryPackageLmsEnvelope,
+    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, FLAG_ELF_DYN, FLAG_HAS_APPROVAL, FLAG_HAS_EXEC_TEXT,
+    NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC, NPKG_PAGE_SIZE,
+    NPKG_STATIC_UNREPLAYED_STATUS, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION,
     OFFLINE_FORMAT_VALIDATED_STATUS, OFFLINE_STRUCTURAL_MODE, SELF_DISCLOSURE_SCHEMA,
-    TRIPLE_KERNEL_ADMITTED_STATUS, UNVERIFIED_BUILD_ARTIFACT_STATUS,
-};
-use noble_witness_check::package_so::{
-    canonical_boundary_package_signing_message_v2, AUTHENTICATED_UNREPLAYED_STATUS,
-    BoundaryPackageSigningInputsV2, UntrustedBoundaryPackageLmsEnvelopeV2,
-    BOUNDARY_PACKAGE_LMS_ENVELOPE_V2_SCHEMA,
 };
 
 const LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
@@ -516,44 +512,148 @@ fn sign_boundary_lms_envelope(
     }
 }
 
-fn sign_boundary_lms_envelope_v2(
+fn sign_boundary_lms_envelope_v2_json(
     signer: &TestLmsSigner,
     q: u32,
     so_bytes: &[u8],
     code_bytes: &[u8],
     static_stack_bound_bytes: u64,
-) -> UntrustedBoundaryPackageLmsEnvelopeV2 {
-    let inputs = BoundaryPackageSigningInputsV2 {
-        spec_id: *blake3::hash(b"pkg-v2-spec").as_bytes(),
-        contract_id: *blake3::hash(b"pkg-v2-contract").as_bytes(),
-        abi_id: *blake3::hash(b"pkg-v2-abi").as_bytes(),
-        dossier_blake3: None,
-        so_blake3: *blake3::hash(so_bytes).as_bytes(),
-        impl_cert_blake3: None,
-        merkle_v2_blake3: None,
-        static_stack_bound_bytes,
-        receipt_blake3: None,
-        symbol_text_blake3: *blake3::hash(code_bytes).as_bytes(),
-        claim_id: None,
-    };
-    let msg = canonical_boundary_package_signing_message_v2(&inputs);
-    let sig = signer.sign(q, [0x43u8; 32], &msg);
-    UntrustedBoundaryPackageLmsEnvelopeV2 {
-        schema: BOUNDARY_PACKAGE_LMS_ENVELOPE_V2_SCHEMA.to_string(),
-        signature_kind: LMS_DOSSIER_APPROVAL_SIGNATURE_KIND.to_string(),
-        spec_id: encode_hex(&inputs.spec_id),
-        contract_id: encode_hex(&inputs.contract_id),
-        abi_id: encode_hex(&inputs.abi_id),
-        dossier_blake3: None,
-        so_blake3: encode_hex(&inputs.so_blake3),
-        impl_cert_blake3: None,
-        merkle_v2_blake3: None,
-        static_stack_bound_bytes: inputs.static_stack_bound_bytes,
-        receipt_blake3: None,
-        symbol_text_blake3: encode_hex(&inputs.symbol_text_blake3),
-        claim_id: None,
-        lms_signature_hex: sig.to_hex(),
+) -> serde_json::Value {
+    let spec_id = *blake3::hash(b"pkg-v2-spec").as_bytes();
+    let contract_id = *blake3::hash(b"pkg-v2-contract").as_bytes();
+    let abi_id = *blake3::hash(b"pkg-v2-abi").as_bytes();
+    let so_b3 = *blake3::hash(so_bytes).as_bytes();
+    let sym_b3 = *blake3::hash(code_bytes).as_bytes();
+    let mut msg = b"noble-lms-boundary-package/v2".to_vec();
+    for opt in [Some(spec_id), Some(contract_id), Some(abi_id), None, Some(so_b3), None, None] {
+        match opt {
+            Some(b) => {
+                msg.push(1);
+                msg.extend_from_slice(&b);
+            }
+            None => msg.push(0),
+        }
     }
+    msg.push(0);
+    msg.extend_from_slice(&static_stack_bound_bytes.to_le_bytes());
+    for opt in [None, Some(sym_b3), None] {
+        match opt {
+            Some(b) => {
+                msg.push(1);
+                msg.extend_from_slice(&b);
+            }
+            None => msg.push(0),
+        }
+    }
+    let sig = signer.sign(q, [0x43u8; 32], &msg);
+    serde_json::json!({
+        "schema": "noble-lms-boundary-package-envelope/v2",
+        "signature_kind": LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+        "spec_id": encode_hex(&spec_id),
+        "contract_id": encode_hex(&contract_id),
+        "abi_id": encode_hex(&abi_id),
+        "dossier_blake3": null,
+        "so_blake3": encode_hex(&so_b3),
+        "impl_cert_blake3": null,
+        "merkle_v2_blake3": null,
+        "static_stack_bound_bytes": static_stack_bound_bytes,
+        "receipt_blake3": null,
+        "symbol_text_blake3": encode_hex(&sym_b3),
+        "claim_id": null,
+        "lms_signature_hex": sig.to_hex(),
+    })
+}
+
+fn wrap_so_as_npkg(
+    so_bytes: &[u8],
+    exec_text: &[u8],
+    syms: &[(&str, u32, u32)],
+    spec_id: [u8; 32],
+    contract_id: [u8; 32],
+    abi_id: [u8; 32],
+    approval_json: &str,
+) -> Vec<u8> {
+    let align_up = |v: usize, a: usize| (v + a - 1) & !(a - 1);
+    let mut symtab = Vec::with_capacity(syms.len() * NPKG_SYMTAB_ENTRY_SIZE);
+    for &(name, off, sz) in syms {
+        let mut ent = [0u8; NPKG_SYMTAB_ENTRY_SIZE];
+        ent[..name.len()].copy_from_slice(name.as_bytes());
+        ent[64..68].copy_from_slice(&off.to_le_bytes());
+        ent[68..72].copy_from_slice(&sz.to_le_bytes());
+        ent[72..76].copy_from_slice(&256u32.to_le_bytes());
+        ent[80..86].copy_from_slice(b"x86_64");
+        symtab.extend_from_slice(&ent);
+    }
+    let meta = serde_json::to_vec(&serde_json::json!({
+        "schema": "npkg-metadata/v1",
+        "spec_id": encode_hex(&spec_id),
+        "contract_id": encode_hex(&contract_id),
+        "abi_id": encode_hex(&abi_id),
+        "text_vaddr": 0x1000u64,
+    }))
+    .expect("meta json");
+    let app = approval_json.as_bytes();
+    let mut out = vec![0u8; NPKG_HEADER_SIZE];
+    let sym_off = out.len();
+    out.extend_from_slice(&symtab);
+    let meta_off = align_up(out.len(), 8);
+    out.resize(meta_off, 0);
+    out.extend_from_slice(&meta);
+    let page = usize::try_from(NPKG_PAGE_SIZE).expect("page");
+    let ex_off = align_up(out.len(), page);
+    out.resize(ex_off, 0);
+    out.extend_from_slice(exec_text);
+    let pay_off = align_up(out.len(), page);
+    out.resize(pay_off, 0);
+    out.extend_from_slice(so_bytes);
+    let app_off = align_up(out.len(), 8);
+    out.resize(app_off, 0);
+    out.extend_from_slice(app);
+    let flags = FLAG_HAS_EXEC_TEXT | FLAG_HAS_APPROVAL | FLAG_ELF_DYN;
+    let so_b3 = *blake3::hash(so_bytes).as_bytes();
+    out[0..8].copy_from_slice(&NPKG_MAGIC);
+    out[8..12].copy_from_slice(&NPKG_VERSION.to_le_bytes());
+    out[12..16].copy_from_slice(&flags.to_le_bytes());
+    out[16..48].copy_from_slice(&spec_id);
+    out[48..80].copy_from_slice(&contract_id);
+    out[80..112].copy_from_slice(&abi_id);
+    out[112..144].copy_from_slice(&so_b3);
+    out[144..152].copy_from_slice(&(sym_off as u64).to_le_bytes());
+    out[152..156].copy_from_slice(&u32::try_from(syms.len()).expect("syms").to_le_bytes());
+    out[156..160].copy_from_slice(&u32::try_from(NPKG_SYMTAB_ENTRY_SIZE).expect("ent").to_le_bytes());
+    out[160..168].copy_from_slice(&(meta_off as u64).to_le_bytes());
+    out[168..176].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+    out[176..184].copy_from_slice(&(pay_off as u64).to_le_bytes());
+    out[184..192].copy_from_slice(&(so_bytes.len() as u64).to_le_bytes());
+    out[192..200].copy_from_slice(&(ex_off as u64).to_le_bytes());
+    out[200..208].copy_from_slice(&(exec_text.len() as u64).to_le_bytes());
+    out[224..232].copy_from_slice(&(app_off as u64).to_le_bytes());
+    out[232..240].copy_from_slice(&(app.len() as u64).to_le_bytes());
+    let total_len = out.len() as u64;
+    out[240..248].copy_from_slice(&total_len.to_le_bytes());
+    out[256..288].copy_from_slice(blake3::hash(&symtab).as_bytes());
+    out[288..320].copy_from_slice(blake3::hash(&meta).as_bytes());
+    out[320..352].copy_from_slice(&so_b3);
+    out[352..384].copy_from_slice(blake3::hash(exec_text).as_bytes());
+    out[384..416].copy_from_slice(blake3::hash(b"").as_bytes());
+    out[416..448].copy_from_slice(blake3::hash(app).as_bytes());
+    let hdr_b3 = *blake3::hash(&out[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+    out[480..512].copy_from_slice(&hdr_b3);
+    out
+}
+
+fn verify_wrapped_npkg(
+    npkg_bytes: &[u8],
+    pubkey: &LmsPublicKey,
+    manifest_override_json: Option<&str>,
+) -> Result<noble_witness_check::VerifiedNpkgWitness, noble_witness_check::WitnessCheckError> {
+    verify_npkg_bytes(&NpkgVerifyRequest {
+        npkg_bytes,
+        pubkey,
+        manifest_override_json,
+        symbol_receipts_override_json: None,
+        replay_policy: NpkgReplayPolicy::StaticUnreplayed,
+    })
 }
 
 #[test]
@@ -834,194 +934,39 @@ fn verify_receipt_positive_and_corrupted_negative_controls() {
 }
 
 #[test]
-fn verify_package_so_positive_and_tamper_negative_controls() {
-    let signer = TestLmsSigner::from_seed([0x44u8; 16], *blake3::hash(b"so-kp").as_bytes());
-    let wrong_signer = TestLmsSigner::from_seed([0x55u8; 16], *blake3::hash(b"wrong-so-kp").as_bytes());
-    let pubkey = signer.public_key();
-    let pk_hex = pubkey.to_hex();
+fn verify_package_so_subcommand_removed_fail_closed() {
+    let bare = run_cli(&["verify-package-so"]);
+    assert_eq!(bare.status.code(), Some(2));
+    let bj = parse_stdout_json(&bare);
+    assert_eq!(bj["status"], "error");
+    assert_eq!(bj["verified"], false);
+    assert_eq!(bj["error_code"], "E_USAGE");
+    assert!(
+        bj["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown subcommand `verify-package-so`"),
+        "unexpected error: {bj}"
+    );
 
-    let code: &[u8] = &[0x48, 0x31, 0xC0, 0xC3]; // xor rax, rax; ret
-    let so_bytes = build_synthetic_so("test_kernel", code, &[0xCC, 0xCC, 0x90, 0xCC], false, false);
-    let code_b3 = *blake3::hash(code).as_bytes();
-    let claim = *blake3::hash(b"pkg-claim").as_bytes();
-    let src_cl = *blake3::hash(b"pkg-src-closure").as_bytes();
-    let rcpt = build_valid_v2_receipt_json("store_world_regalloc", code_b3, claim, src_cl, src_cl);
-    let rcpt_b3_hex = rcpt["receipt_blake3"].as_str().expect("rcpt digest");
-    let mut rcpt_b3 = [0u8; 32];
-    for i in 0..32 {
-        rcpt_b3[i] = u8::from_str_radix(&rcpt_b3_hex[2 * i..2 * i + 2], 16).expect("hex");
-    }
-
-    let abi_hex = encode_hex(blake3::hash(b"pkg-abi").as_bytes());
-    let so_hex = encode_hex(blake3::hash(&so_bytes).as_bytes());
-    let sym_hex = encode_hex(&code_b3);
-    let ssa_hex = encode_hex(blake3::hash(b"pkg-ssa").as_bytes());
-    let mv2_hex = encode_hex(blake3::hash(b"pkg-merkle-v2").as_bytes());
-    let impl_cert_hex = compute_impl_cert_blake3(&abi_hex, &so_hex, &sym_hex, &ssa_hex, &mv2_hex, rcpt_b3_hex);
-    let mut impl_cert_b3 = [0u8; 32];
-    for i in 0..32 {
-        impl_cert_b3[i] = u8::from_str_radix(&impl_cert_hex[2 * i..2 * i + 2], 16).expect("hex");
-    }
-
-    let lms_env = sign_boundary_lms_envelope(&signer, 4, &so_bytes, code, rcpt_b3, claim, impl_cert_b3);
-    let lms_env_json = serde_json::to_string_pretty(&lms_env).expect("json");
-
-    // 1. Positive detached LMS boundary envelope (without & with --symbol)
-    let w_no_sym = verify_package_so_bytes(&so_bytes, &lms_env_json, &pubkey, None).expect("valid so + detached envelope");
-    assert!(w_no_sym.authenticated());
-    assert!(!w_no_sym.admitted());
-    assert!(!w_no_sym.verified());
-    assert_eq!(w_no_sym.status(), AUTHENTICATED_UNREPLAYED_STATUS);
-    assert_eq!(w_no_sym.exported_symbol_count(), 1);
-    assert_eq!(w_no_sym.authenticated_symbol_count(), 1);
-    assert_eq!(w_no_sym.replayed_symbol_count(), 0);
-    assert_eq!(w_no_sym.verified_symbol_count(), 0);
-    assert_eq!(w_no_sym.unverified_text_bytes(), (code.len() + 4) as u64);
-    assert_eq!(w_no_sym.verified_text_bytes(), code.len());
-    assert_eq!(w_no_sym.artifact_blake3(), sym_hex);
-    let w_sym = verify_package_so_bytes(&so_bytes, &lms_env_json, &pubkey, Some("test_kernel")).expect("valid so + symbol");
-    assert_eq!(w_sym.unverified_text_bytes(), (code.len() + 4) as u64);
-
-    // 2. Positive full `boundary-package/v1` manifest via CLI
-    let full_manifest = serde_json::json!({
-        "schema": BOUNDARY_PACKAGE_SCHEMA,
-        "admission_status": TRIPLE_KERNEL_ADMITTED_STATUS,
-        "trust_role": "pcc-certified-boundary-package",
-        "fn_name": "test_kernel",
-        "so_filename": "test_kernel.so",
-        "header_filename": "test_kernel.h",
-        "alloc_map_filename": "test_kernel.alloc.json",
-        "spec_id": lms_env.spec_id,
-        "contract_id": lms_env.contract_id,
-        "abi_id": abi_hex,
-        "dossier_blake3": lms_env.dossier_blake3,
-        "ssa_blake3": ssa_hex,
-        "merkle_v2_blake3": mv2_hex,
-        "so_blake3": so_hex,
-        "so_size_bytes": so_bytes.len(),
-        "symbol_vaddr": 0x1000,
-        "symbol_text_len": code.len(),
-        "symbol_text_blake3": sym_hex,
-        "alloc_map_blake3": encode_hex(blake3::hash(b"alloc").as_bytes()),
-        "header_blake3": encode_hex(blake3::hash(b"hdr").as_bytes()),
-        "static_stack_bound_bytes": 256,
-        "frame_bytes": 64,
-        "saved_callee_regs": ["rbx"],
-        "elf_security": {
-            "elf_type": "ET_DYN",
-            "wx_clean": true,
-            "pt_load_count": 2,
-            "dt_needed_count": 0,
-            "dt_init_present": false,
-            "dt_fini_present": false,
-            "dt_textrel_present": false,
-            "dt_reloc_present": false
-        },
-        "impl_cert_blake3": impl_cert_hex,
-        "pcc_admission": {
-            "receipt_schema": RELEASE_RECEIPT_SCHEMA,
-            "subject_kind": "store_world_regalloc",
-            "trust_model": RELEASE_TRUST_MODEL,
-            "nanoda_stack_size_bytes": RELEASE_NANODA_STACK_BYTES,
-            "stmt_blake3": encode_hex(blake3::hash(b"stmt").as_bytes()),
-            "semantics_blake3": encode_hex(&src_cl),
-            "pcc_receipt_filename": "receipt.json",
-            "pcc_receipt_blake3": rcpt_b3_hex,
-            "release_receipt_blake3": rcpt_b3_hex,
-            "release_receipt": rcpt,
-            "lms_envelope_filename": "lms.json",
-            "lms_envelope_blake3": encode_hex(blake3::hash(lms_env_json.as_bytes()).as_bytes()),
-            "lms_pubkey_hex": pk_hex,
-            "lms_leaf_index_q": 4,
-            "lms_envelope": lms_env
-        },
-        "payload_blake3": encode_hex(blake3::hash(b"payload").as_bytes()),
-        "keyed_mac_blake3": encode_hex(blake3::hash(b"mac").as_bytes()),
-        "export_aliases": { "test_kernel": impl_cert_hex }
-    });
-    let dir = TempDir::new("pkg-so");
-    let so_path = dir.write("test_kernel.so", &so_bytes);
-    let mf_path = dir.write("boundary-manifest.json", serde_json::to_string_pretty(&full_manifest).expect("json").as_bytes());
-    let out = run_cli(&[
+    let with_args = run_cli(&[
         "verify-package-so",
-        "--so", so_path.to_str().expect("utf8"),
-        "--manifest", mf_path.to_str().expect("utf8"),
-        "--lms-pubkey-hex", &pk_hex,
+        "--so",
+        "lib.so",
+        "--manifest",
+        "env.json",
+        "--lms-pubkey-hex",
+        &"00".repeat(56),
     ]);
-    assert_eq!(out.status.code(), Some(0));
-    let j = parse_stdout_json(&out);
-    assert_eq!(j["status"], AUTHENTICATED_UNREPLAYED_STATUS);
-    assert_eq!(j["authenticated"], true);
-    assert_eq!(j["admitted"], false);
-    assert_eq!(j["verified"], false);
-    assert_eq!(j["verification_mode"], OFFLINE_STRUCTURAL_MODE);
-    assert_eq!(j["live_replayed"], false);
-    assert_eq!(j["static_only_no_dlopen"], true);
-    assert_eq!(j["unverified_text_bytes"], code.len() + 4);
-    assert_eq!(j["independent_kernel_verified"], false);
-    assert_eq!(j["exported_symbol_count"], 1);
-    assert_eq!(j["authenticated_symbol_count"], 1);
-    assert_eq!(j["replayed_symbol_count"], 0);
-    assert_eq!(j["verified_symbol_count"], 0);
+    assert_eq!(with_args.status.code(), Some(2));
+    assert_eq!(parse_stdout_json(&with_args)["error_code"], "E_USAGE");
 
-    // 3. Tamper 1 byte in `.so` `.text` -> E_WITNESS_SO_DIGEST_MISMATCH
-    let mut tampered_so = so_bytes.clone();
-    tampered_so[0x1000] ^= 0x01;
-    assert_eq!(verify_package_so_bytes(&tampered_so, &lms_env_json, &pubkey, None).expect_err("tampered .so").code, "E_WITNESS_SO_DIGEST_MISMATCH");
-
-    // 4. Extra `PF_X` `PT_LOAD` segment (even if signed into so_blake3!) -> E_WITNESS_UNVERIFIED_EXEC_BYTES
-    let extra_px_so = build_synthetic_so("test_kernel", code, &[0xCC, 0xCC], true, false);
-    let extra_env = sign_boundary_lms_envelope(&signer, 5, &extra_px_so, code, rcpt_b3, claim, impl_cert_b3);
-    assert_eq!(
-        verify_package_so_bytes(&extra_px_so, &serde_json::to_string(&extra_env).expect("json"), &pubkey, None)
-            .expect_err("extra PF_X segment")
-            .code,
-        "E_WITNESS_UNVERIFIED_EXEC_BYTES"
-    );
-
-    // 5. W^X violation (`PF_W | PF_X`) -> E_WITNESS_LOADER_IMAGE
-    let wx_so = build_synthetic_so("test_kernel", code, &[0xCC], false, true);
-    let wx_env = sign_boundary_lms_envelope(&signer, 6, &wx_so, code, rcpt_b3, claim, impl_cert_b3);
-    assert_eq!(
-        verify_package_so_bytes(&wx_so, &serde_json::to_string(&wx_env).expect("json"), &pubkey, None)
-            .expect_err("W^X violation")
-            .code,
-        "E_WITNESS_LOADER_IMAGE"
-    );
-
-    // 6. Unadmitted `unverified-build-artifact` manifest -> E_WITNESS_PACKAGE_UNADMITTED
-    let mut unadm = full_manifest.clone();
-    unadm["admission_status"] = serde_json::json!(UNVERIFIED_BUILD_ARTIFACT_STATUS);
-    assert_eq!(verify_package_so_bytes(&so_bytes, &unadm.to_string(), &pubkey, None).expect_err("unadmitted").code, "E_WITNESS_PACKAGE_UNADMITTED");
-
-    // 7. Non-0xCC/0x90 trailing unverified instruction byte in PF_X -> E_WITNESS_UNVERIFIED_EXEC_BYTES
-    let trailing_code_so = build_synthetic_so("test_kernel", code, &[0xCC, 0xC3], false, false);
-    let trailing_env = sign_boundary_lms_envelope(&signer, 7, &trailing_code_so, code, rcpt_b3, claim, impl_cert_b3);
-    assert_eq!(
-        verify_package_so_bytes(&trailing_code_so, &serde_json::to_string(&trailing_env).expect("json"), &pubkey, Some("test_kernel"))
-            .expect_err("non-padding trailing byte")
-            .code,
-        "E_WITNESS_UNVERIFIED_EXEC_BYTES"
-    );
-
-    // 8. Wrong LMS pubkey -> E_LMS_ROOT_MISMATCH
-    assert_eq!(verify_package_so_bytes(&so_bytes, &lms_env_json, &wrong_signer.public_key(), None).expect_err("wrong pubkey").code, "E_LMS_ROOT_MISMATCH");
-
-    // 9. Duplicate JSON key in manifest -> E_WITNESS_DUPLICATE_JSON_KEY & non-ELF -> E_WITNESS_ELF_HEADER
-    let dup_env = lms_env_json.replacen("\"static_stack_bound_bytes\": 256,", "\"static_stack_bound_bytes\": 256, \"static_stack_bound_bytes\": 256,", 1);
-    assert_eq!(verify_package_so_bytes(&so_bytes, &dup_env, &pubkey, None).expect_err("dup key").code, "E_WITNESS_DUPLICATE_JSON_KEY");
-    let non_elf = b"NOT_AN_ELF_BINARY_AT_ALL_0123456789";
-    let non_elf_env = sign_boundary_lms_envelope(&signer, 8, non_elf, code, rcpt_b3, claim, impl_cert_b3);
-    assert_eq!(verify_package_so_bytes(non_elf, &serde_json::to_string(&non_elf_env).expect("json"), &pubkey, None).expect_err("non-elf").code, "E_WITNESS_ELF_HEADER");
-
-    // 10. P2-1: pcc_admission.receipt_schema != RELEASE_RECEIPT_SCHEMA -> E_RELEASE_RECEIPT_SCHEMA
-    let mut bad_rcpt_schema = full_manifest.clone();
-    bad_rcpt_schema["pcc_admission"]["receipt_schema"] = serde_json::json!("noble-pcc-release-receipt/v1");
-    assert_eq!(
-        verify_package_so_bytes(&so_bytes, &bad_rcpt_schema.to_string(), &pubkey, None)
-            .expect_err("legacy pcc_admission.receipt_schema")
-            .code,
-        "E_RELEASE_RECEIPT_SCHEMA"
+    let help = run_cli(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let help_err = String::from_utf8_lossy(&help.stderr);
+    assert!(
+        !help_err.contains("verify-package-so"),
+        "--help must not advertise removed verify-package-so: {help_err}"
     );
 }
 
@@ -1030,40 +975,87 @@ fn lms_envelope_v2_optional_fields_authenticate_without_invented_receipts() {
     let signer = TestLmsSigner::from_seed([0x46u8; 16], *blake3::hash(b"pkg-v2-kp").as_bytes());
     let pubkey = signer.public_key();
     let code: &[u8] = &[0x48, 0x31, 0xC0, 0xC3];
-    let so_bytes = build_synthetic_so("v2_kernel", code, &[0xCC, 0xCC], false, false);
+    let pad: &[u8] = &[0xCC, 0xCC];
+    let so_bytes = build_synthetic_so("v2_kernel", code, pad, false, false);
+    let exec_text = &so_bytes[0x1000..0x1000 + code.len() + pad.len()];
+    let spec_id = *blake3::hash(b"pkg-v2-spec").as_bytes();
+    let contract_id = *blake3::hash(b"pkg-v2-contract").as_bytes();
+    let abi_id = *blake3::hash(b"pkg-v2-abi").as_bytes();
 
-    let envelope = sign_boundary_lms_envelope_v2(&signer, 3, &so_bytes, code, 512);
+    let envelope = sign_boundary_lms_envelope_v2_json(&signer, 3, &so_bytes, code, 512);
     let envelope_json = serde_json::to_string_pretty(&envelope).expect("v2 envelope json");
-    let w = verify_package_so_bytes(&so_bytes, &envelope_json, &pubkey, None)
-        .expect("v2 envelope with absent Layer-3 fields MUST authenticate bytes");
+    let npkg = wrap_so_as_npkg(
+        &so_bytes,
+        exec_text,
+        &[("v2_kernel", 0, code.len() as u32)],
+        spec_id,
+        contract_id,
+        abi_id,
+        &envelope_json,
+    );
+    let w = verify_wrapped_npkg(&npkg, &pubkey, None)
+        .expect("v2 envelope with absent Layer-3 fields MUST authenticate .npkg bytes");
     assert!(w.authenticated());
     assert!(!w.admitted());
     assert!(!w.verified());
-    assert_eq!(w.status(), AUTHENTICATED_UNREPLAYED_STATUS);
-    assert_eq!(w.unverified_text_bytes(), (code.len() + 2) as u64);
+    assert_eq!(w.status(), NPKG_STATIC_UNREPLAYED_STATUS);
+    assert_eq!(w.unverified_text_bytes(), exec_text.len() as u64);
     assert_eq!(w.verified_symbol_count(), 0);
-    assert_eq!(w.artifact_blake3(), encode_hex(blake3::hash(code).as_bytes()));
+    assert_eq!(w.exported_symbol_count(), 1);
+    assert_eq!(w.authenticated_symbol_count(), 1);
 
     // Absent optional field is distinct from a present zero digest: flipping null -> 32 zero bytes
     // without re-signing MUST fail signature verification.
     let mut zero_claim = envelope.clone();
-    zero_claim.claim_id = Some("00".repeat(32));
+    zero_claim["claim_id"] = serde_json::json!("00".repeat(32));
+    let npkg_zero_claim = wrap_so_as_npkg(
+        &so_bytes,
+        exec_text,
+        &[("v2_kernel", 0, code.len() as u32)],
+        spec_id,
+        contract_id,
+        abi_id,
+        &serde_json::to_string(&zero_claim).expect("json"),
+    );
     assert!(
-        verify_package_so_bytes(&so_bytes, &serde_json::to_string(&zero_claim).expect("json"), &pubkey, None).is_err(),
+        verify_wrapped_npkg(&npkg_zero_claim, &pubkey, None).is_err(),
         "inventing an absent claim_id must break the v2 signature"
     );
 
     // Unknown fields and an unbound .so digest fail closed.
-    let mut unknown = serde_json::to_value(&envelope).expect("value");
+    let mut unknown = envelope.clone();
     unknown["receipt_count"] = serde_json::json!(1);
+    let npkg_unknown = wrap_so_as_npkg(
+        &so_bytes,
+        exec_text,
+        &[("v2_kernel", 0, code.len() as u32)],
+        spec_id,
+        contract_id,
+        abi_id,
+        &unknown.to_string(),
+    );
     assert_eq!(
-        verify_package_so_bytes(&so_bytes, &unknown.to_string(), &pubkey, None).expect_err("unknown field").code,
+        verify_wrapped_npkg(&npkg_unknown, &pubkey, None)
+            .expect_err("unknown field")
+            .code,
         "E_WITNESS_PACKAGE_PARSE"
     );
     let mut wrong_so = so_bytes.clone();
     wrong_so[0x1000] ^= 0x01;
+    let wrong_exec = &wrong_so[0x1000..0x1000 + code.len() + pad.len()];
+    let npkg_wrong_so = wrap_so_as_npkg(
+        &wrong_so,
+        wrong_exec,
+        &[("v2_kernel", 0, code.len() as u32)],
+        spec_id,
+        contract_id,
+        abi_id,
+        &envelope_json,
+    );
     assert_eq!(
-        verify_package_so_bytes(&wrong_so, &envelope_json, &pubkey, None).expect_err("wrong so digest").code,
+        verify_wrapped_npkg(&npkg_wrong_so, &pubkey, None)
+            .expect_err("wrong so digest")
+            .code,
         "E_WITNESS_SO_DIGEST_MISMATCH"
     );
 }
@@ -1073,10 +1065,26 @@ fn p1_2_pt_dynamic_mapped_view_and_forbidden_tags_fail_closed() {
     let signer = TestLmsSigner::from_seed([0x51u8; 16], *blake3::hash(b"p1-2-so-kp").as_bytes());
     let pubkey = signer.public_key();
     let code: &[u8] = &[0x48, 0x31, 0xC0, 0xC3];
+    let pad: &[u8] = &[0xCC, 0xCC, 0x90, 0xCC];
     let claim = *blake3::hash(b"p1-2-claim").as_bytes();
     let rcpt_b3 = *blake3::hash(b"p1-2-rcpt").as_bytes();
     let impl_cert_b3 = *blake3::hash(b"p1-2-impl").as_bytes();
-    let base_so = build_synthetic_so("test_kernel", code, &[0xCC, 0xCC, 0x90, 0xCC], false, false);
+    let spec_id = *blake3::hash(b"pkg-spec").as_bytes();
+    let contract_id = *blake3::hash(b"pkg-contract").as_bytes();
+    let abi_id = *blake3::hash(b"pkg-abi").as_bytes();
+    let base_so = build_synthetic_so("test_kernel", code, pad, false, false);
+    let exec_len = code.len() + pad.len();
+    let wrap = |so: &[u8], env: &UntrustedBoundaryPackageLmsEnvelope| {
+        wrap_so_as_npkg(
+            so,
+            &so[0x1000..0x1000 + exec_len],
+            &[("test_kernel", 0, code.len() as u32)],
+            spec_id,
+            contract_id,
+            abi_id,
+            &serde_json::to_string(env).expect("json"),
+        )
+    };
 
     // Helper: find PT_DYNAMIC phdr offset in `base_so` (index 2 in phdrs: LOAD0, LOAD1, DYNAMIC, GNU_STACK)
     let dyn_ph_off = ELF64_EHDR_SIZE + 2 * usize::from(ELF64_PHENTSIZE);
@@ -1090,11 +1098,8 @@ fn p1_2_pt_dynamic_mapped_view_and_forbidden_tags_fail_closed() {
     // (a) Exact #84 P1-2 exploit: split PT_DYNAMIC p_offset (unmapped clean {DT_NULL} at 0x2800)
     //     vs PT_DYNAMIC p_vaddr (mapped inside PT_LOAD at 0x700 containing {DT_NEEDED, DT_INIT, DT_RELA})
     let mut split_so = base_so.clone();
-    // Write clean { DT_NULL } at unmapped file offset 0x2800
     split_so[0x2800..0x2900].fill(0);
-    // Point PT_DYNAMIC.p_offset to 0x2800 while keeping PT_DYNAMIC.p_vaddr = 0x700
     split_so[dyn_ph_off + 8..dyn_ph_off + 16].copy_from_slice(&0x2800u64.to_le_bytes());
-    // Write malicious { DT_NEEDED, DT_INIT, DT_RELA, DT_NULL } at mapped vaddr 0x700
     for (i, (tag, val)) in [(1i64, 1u64), (12, 0x1000), (7, 0x800), (0, 0)].iter().enumerate() {
         let p = 0x700 + i * 16;
         split_so[p..p + 8].copy_from_slice(&tag.to_le_bytes());
@@ -1102,7 +1107,7 @@ fn p1_2_pt_dynamic_mapped_view_and_forbidden_tags_fail_closed() {
     }
     let split_env = sign_boundary_lms_envelope(&signer, 1, &split_so, code, rcpt_b3, claim, impl_cert_b3);
     assert_eq!(
-        verify_package_so_bytes(&split_so, &serde_json::to_string(&split_env).expect("json"), &pubkey, None)
+        verify_wrapped_npkg(&wrap(&split_so, &split_env), &pubkey, None)
             .expect_err("split PT_DYNAMIC p_offset vs p_vaddr must fail closed")
             .code,
         "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH"
@@ -1113,7 +1118,7 @@ fn p1_2_pt_dynamic_mapped_view_and_forbidden_tags_fail_closed() {
     memsz_so[dyn_ph_off + 40..dyn_ph_off + 48].copy_from_slice(&0x120u64.to_le_bytes());
     let memsz_env = sign_boundary_lms_envelope(&signer, 2, &memsz_so, code, rcpt_b3, claim, impl_cert_b3);
     assert_eq!(
-        verify_package_so_bytes(&memsz_so, &serde_json::to_string(&memsz_env).expect("json"), &pubkey, None)
+        verify_wrapped_npkg(&wrap(&memsz_so, &memsz_env), &pubkey, None)
             .expect_err("PT_DYNAMIC memsz != filesz must fail closed")
             .code,
         "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH"
@@ -1124,14 +1129,13 @@ fn p1_2_pt_dynamic_mapped_view_and_forbidden_tags_fail_closed() {
     unmapped_so[dyn_ph_off + 16..dyn_ph_off + 24].copy_from_slice(&0x9000u64.to_le_bytes());
     let unmapped_env = sign_boundary_lms_envelope(&signer, 3, &unmapped_so, code, rcpt_b3, claim, impl_cert_b3);
     assert_eq!(
-        verify_package_so_bytes(&unmapped_so, &serde_json::to_string(&unmapped_env).expect("json"), &pubkey, None)
+        verify_wrapped_npkg(&wrap(&unmapped_so, &unmapped_env), &pubkey, None)
             .expect_err("unmapped PT_DYNAMIC p_vaddr must fail closed")
             .code,
         "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH"
     );
 
-    // (b) Forbidden dynamic tags: DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, DT_JMPREL, DT_RELR,
-    //     DT_RELRSZ, DT_FLAGS(DF_TEXTREL), DT_AUXILIARY, DT_FILTER, DT_AUDIT, DT_DEPAUDIT
+    // (b) Forbidden dynamic tags
     let forbidden_cases: &[(i64, u64, &str)] = &[
         (32, 0x780, "DT_PREINIT_ARRAY"),
         (33, 8, "DT_PREINIT_ARRAYSZ"),
@@ -1148,7 +1152,6 @@ fn p1_2_pt_dynamic_mapped_view_and_forbidden_tags_fail_closed() {
     ];
     for (idx, &(tag, val, label)) in forbidden_cases.iter().enumerate() {
         let mut bad_so = base_so.clone();
-        // Overwrite entry 5 (currently DT_NULL) with forbidden tag, and put DT_NULL at entry 6
         let p = 0x700 + 5 * 16;
         bad_so[p..p + 8].copy_from_slice(&tag.to_le_bytes());
         bad_so[p + 8..p + 16].copy_from_slice(&val.to_le_bytes());
@@ -1156,21 +1159,20 @@ fn p1_2_pt_dynamic_mapped_view_and_forbidden_tags_fail_closed() {
         bad_so[p_null..p_null + 16].fill(0);
         let q = u32::try_from(4 + idx).expect("small q");
         let env = sign_boundary_lms_envelope(&signer, q, &bad_so, code, rcpt_b3, claim, impl_cert_b3);
-        let err = verify_package_so_bytes(&bad_so, &serde_json::to_string(&env).expect("json"), &pubkey, None)
+        let err = verify_wrapped_npkg(&wrap(&bad_so, &env), &pubkey, None)
             .expect_err(&format!("{label} must fail closed"));
         assert_eq!(err.code, "E_WITNESS_ELF_DYNAMIC_FORBIDDEN", "{label} got wrong error: {err}");
     }
 
     // (c) Forbidden PT_INTERP program header -> E_WITNESS_ELF_INTERP_FORBIDDEN
     let mut interp_so = base_so.clone();
-    // Append a 5th phdr of type PT_INTERP (3) right after PT_GNU_STACK (space available up to 0x400)
     let interp_ph_off = ELF64_EHDR_SIZE + 4 * usize::from(ELF64_PHENTSIZE);
     interp_so[interp_ph_off..interp_ph_off + 4].copy_from_slice(&3u32.to_le_bytes());
     interp_so[interp_ph_off + 4..interp_ph_off + 8].copy_from_slice(&PF_R.to_le_bytes());
     interp_so[56..58].copy_from_slice(&5u16.to_le_bytes());
     let interp_env = sign_boundary_lms_envelope(&signer, 20, &interp_so, code, rcpt_b3, claim, impl_cert_b3);
     assert_eq!(
-        verify_package_so_bytes(&interp_so, &serde_json::to_string(&interp_env).expect("json"), &pubkey, None)
+        verify_wrapped_npkg(&wrap(&interp_so, &interp_env), &pubkey, None)
             .expect_err("PT_INTERP must fail closed")
             .code,
         "E_WITNESS_ELF_INTERP_FORBIDDEN"
@@ -1181,13 +1183,8 @@ fn p1_2_pt_dynamic_mapped_view_and_forbidden_tags_fail_closed() {
     exec_stack_so[gnu_stack_ph_off + 4..gnu_stack_ph_off + 8]
         .copy_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes());
     let exec_stack_env = sign_boundary_lms_envelope(&signer, 21, &exec_stack_so, code, rcpt_b3, claim, impl_cert_b3);
-    let exec_stack_err = verify_package_so_bytes(
-        &exec_stack_so,
-        &serde_json::to_string(&exec_stack_env).expect("json"),
-        &pubkey,
-        None,
-    )
-    .expect_err("executable PT_GNU_STACK must fail closed");
+    let exec_stack_err = verify_wrapped_npkg(&wrap(&exec_stack_so, &exec_stack_env), &pubkey, None)
+        .expect_err("executable PT_GNU_STACK must fail closed");
     assert!(
         exec_stack_err.code == "E_WITNESS_ELF_EXEC_STACK_FORBIDDEN"
             || (exec_stack_err.code == "E_WITNESS_LOADER_IMAGE"
@@ -1741,32 +1738,45 @@ fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
     let claim = *blake3::hash(b"p1-3-claim").as_bytes();
     let rcpt = *blake3::hash(b"p1-3-rcpt").as_bytes();
     let cert = *blake3::hash(b"p1-3-cert").as_bytes();
+    let spec_id = *blake3::hash(b"pkg-spec").as_bytes();
+    let contract_id = *blake3::hash(b"pkg-contract").as_bytes();
+    let abi_id = *blake3::hash(b"pkg-abi").as_bytes();
     let sym_a: &[u8] = &[0x48, 0x31, 0xC0, 0xC3]; // xor rax, rax; ret
     let sym_b: &[u8] = &[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]; // mov eax, 42; ret
+    let wrap = |so: &[u8], text: &[u8], gap_len: usize, env_json: &str| {
+        wrap_so_as_npkg(
+            so,
+            text,
+            &[
+                ("sym_a", 0, sym_a.len() as u32),
+                ("sym_b", (sym_a.len() + gap_len) as u32, sym_b.len() as u32),
+            ],
+            spec_id,
+            contract_id,
+            abi_id,
+            env_json,
+        )
+    };
 
-    // 1. Multi-symbol .so positive pass (detached full-PF_X AND per-symbol --symbol override)
+    // 1. Multi-symbol .npkg positive pass (exercises live Verus elf_so_audit_core checks)
     let (good_so, good_text) = build_multisymbol_so(
         &[("sym_a", sym_a, 0x12, None), ("sym_b", sym_b, 0x12, None)],
         &[0xCC; 12],
     );
     let env_all = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 1, &good_so, &good_text, rcpt, claim, cert)).expect("json");
-    let w_all = verify_package_so_bytes(&good_so, &env_all, &pubkey, None).expect("multi-symbol detached pass");
+    let w_all = verify_wrapped_npkg(&wrap(&good_so, &good_text, 12, &env_all), &pubkey, None)
+        .expect("multi-symbol .npkg detached pass");
     assert_eq!(w_all.unverified_text_bytes(), good_text.len() as u64);
-    assert_eq!(w_all.verified_text_bytes(), good_text.len());
+    assert_eq!(w_all.exported_symbol_count(), 2);
+    assert_eq!(w_all.authenticated_symbol_count(), 2);
 
-    let env_b = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 2, &good_so, sym_b, rcpt, claim, cert)).expect("json");
-    let w_b = verify_package_so_bytes(&good_so, &env_b, &pubkey, Some("sym_b")).expect("multi-symbol --symbol sym_b pass");
-    assert_eq!(w_b.unverified_text_bytes(), good_text.len() as u64);
-    assert_eq!(w_b.verified_text_bytes(), sym_b.len());
-
-    // Wrong symbol digest and missing symbol fail closed
+    // Wrong symbol_text_blake3 in LMS approval fails closed
+    let env_wrong = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 2, &good_so, sym_b, rcpt, claim, cert)).expect("json");
     assert_eq!(
-        verify_package_so_bytes(&good_so, &env_b, &pubkey, Some("sym_a")).expect_err("wrong symbol hash").code,
+        verify_wrapped_npkg(&wrap(&good_so, &good_text, 12, &env_wrong), &pubkey, None)
+            .expect_err("wrong PF_X text hash")
+            .code,
         "E_WITNESS_SO_TEXT_MISMATCH"
-    );
-    assert_eq!(
-        verify_package_so_bytes(&good_so, &env_b, &pubkey, Some("nonexistent")).expect_err("missing symbol").code,
-        "E_WITNESS_SYMBOL_EXTRACT"
     );
 
     // 2. STT_GNU_IFUNC (st_info = STB_GLOBAL | STT_GNU_IFUNC = 0x1A) MUST fail closed
@@ -1776,12 +1786,9 @@ fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
     );
     let env_ifunc = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 3, &ifunc_so, &ifunc_text, rcpt, claim, cert)).expect("json");
     assert_eq!(
-        verify_package_so_bytes(&ifunc_so, &env_ifunc, &pubkey, None).expect_err("IFUNC must fail closed").code,
-        "E_WITNESS_ELF_IFUNC_FORBIDDEN"
-    );
-    let env_ifunc_a = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 4, &ifunc_so, sym_a, rcpt, claim, cert)).expect("json");
-    assert_eq!(
-        verify_package_so_bytes(&ifunc_so, &env_ifunc_a, &pubkey, Some("sym_a")).expect_err("IFUNC with --symbol must fail closed").code,
+        verify_wrapped_npkg(&wrap(&ifunc_so, &ifunc_text, 12, &env_ifunc), &pubkey, None)
+            .expect_err("IFUNC must fail closed")
+            .code,
         "E_WITNESS_ELF_IFUNC_FORBIDDEN"
     );
 
@@ -1798,7 +1805,9 @@ fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
         );
         let env_oob = serde_json::to_string(&sign_boundary_lms_envelope(&signer, q, &oob_so, &oob_text, rcpt, claim, cert)).expect("json");
         assert_eq!(
-            verify_package_so_bytes(&oob_so, &env_oob, &pubkey, None).expect_err(label).code,
+            verify_wrapped_npkg(&wrap(&oob_so, &oob_text, 12, &env_oob), &pubkey, None)
+                .expect_err(label)
+                .code,
             "E_WITNESS_ELF_SYMBOL_BOUNDS",
             "case `{label}`"
         );
@@ -1811,7 +1820,9 @@ fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
     );
     let env_bad_gap = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 9, &bad_gap_so, &bad_gap_text, rcpt, claim, cert)).expect("json");
     assert_eq!(
-        verify_package_so_bytes(&bad_gap_so, &env_bad_gap, &pubkey, None).expect_err("non-padding byte in PF_X gap").code,
+        verify_wrapped_npkg(&wrap(&bad_gap_so, &bad_gap_text, 4, &env_bad_gap), &pubkey, None)
+            .expect_err("non-padding byte in PF_X gap")
+            .code,
         "E_WITNESS_UNVERIFIED_EXEC_BYTES"
     );
 
@@ -1821,7 +1832,9 @@ fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
     );
     let env_wide_gap = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 10, &wide_gap_so, &wide_gap_text, rcpt, claim, cert)).expect("json");
     assert_eq!(
-        verify_package_so_bytes(&wide_gap_so, &env_wide_gap, &pubkey, None).expect_err(">63 B padding gap in PF_X").code,
+        verify_wrapped_npkg(&wrap(&wide_gap_so, &wide_gap_text, 64, &env_wide_gap), &pubkey, None)
+            .expect_err(">63 B padding gap in PF_X")
+            .code,
         "E_WITNESS_UNVERIFIED_EXEC_BYTES"
     );
 }
@@ -1833,17 +1846,28 @@ fn audit_w13_p0_1_dt_gnu_hash_shadowed_ifunc_and_shn_abs_fail_closed() {
     let claim = *blake3::hash(b"audit-w13-p0-1-claim").as_bytes();
     let rcpt = *blake3::hash(b"audit-w13-p0-1-rcpt").as_bytes();
     let cert = *blake3::hash(b"audit-w13-p0-1-cert").as_bytes();
+    let spec_id = *blake3::hash(b"pkg-spec").as_bytes();
+    let contract_id = *blake3::hash(b"pkg-contract").as_bytes();
+    let abi_id = *blake3::hash(b"pkg-abi").as_bytes();
     let code_a: &[u8] = &[0x48, 0x31, 0xC0, 0xC3];
     let (base_so, base_text) = build_multisymbol_so(&[("fn_clean", code_a, 0x12, None)], &[]);
+    let wrap = |so: &[u8], env_json: &str| {
+        wrap_so_as_npkg(
+            so,
+            &base_text,
+            &[("fn_clean", 0, code_a.len() as u32)],
+            spec_id,
+            contract_id,
+            abi_id,
+            env_json,
+        )
+    };
 
     // (a) Inject DT_GNU_HASH (0x6ffffef5) + shadowed dynsym[nchain] STT_GNU_IFUNC (0x1a)
-    //     into PT_DYNAMIC (re-signing the outer LMS envelope) -> E_WITNESS_ELF_DYNAMIC_FORBIDDEN!
     let mut gnu_hash_so = base_so.clone();
-    // Locate PT_DYNAMIC phdr (entry index 2: phoff=64, phentsize=56 -> base = 64 + 2*56 = 176)
     let dyn_phdr = ELF64_EHDR_SIZE + 2 * usize::from(ELF64_PHENTSIZE);
     let dyn_off = u64::from_le_bytes(gnu_hash_so[dyn_phdr + 8..dyn_phdr + 16].try_into().expect("8")) as usize;
     let dyn_sz = u64::from_le_bytes(gnu_hash_so[dyn_phdr + 32..dyn_phdr + 40].try_into().expect("8")) as usize;
-    // Grow PT_DYNAMIC + RO PT_LOAD by 16 bytes to append DT_GNU_HASH before DT_NULL, plus a shadowed dynsym entry
     let new_dyn_sz = (dyn_sz + 16) as u64;
     gnu_hash_so[dyn_phdr + 32..dyn_phdr + 40].copy_from_slice(&new_dyn_sz.to_le_bytes());
     gnu_hash_so[dyn_phdr + 40..dyn_phdr + 48].copy_from_slice(&new_dyn_sz.to_le_bytes());
@@ -1851,19 +1875,16 @@ fn audit_w13_p0_1_dt_gnu_hash_shadowed_ifunc_and_shn_abs_fail_closed() {
     let new_ro_sz = (dyn_off + dyn_sz + 40) as u64;
     gnu_hash_so[ro_phdr + 32..ro_phdr + 40].copy_from_slice(&new_ro_sz.to_le_bytes());
     gnu_hash_so[ro_phdr + 40..ro_phdr + 48].copy_from_slice(&new_ro_sz.to_le_bytes());
-    // Overwrite old DT_NULL at dyn_off + dyn_sz - 16 with DT_GNU_HASH (0x6ffffef5)
     let gnu_hash_slot = dyn_off + dyn_sz - 16;
     let dt_gnu_hash_tag: i64 = 0x6fff_fef5;
     gnu_hash_so[gnu_hash_slot..gnu_hash_slot + 8].copy_from_slice(&dt_gnu_hash_tag.to_le_bytes());
     gnu_hash_so[gnu_hash_slot + 8..gnu_hash_slot + 16].copy_from_slice(&0x200u64.to_le_bytes());
-    // Write new DT_NULL right after
     gnu_hash_so[gnu_hash_slot + 16..gnu_hash_slot + 32].fill(0);
-    // Write a shadowed dynsym[nchain] STT_GNU_IFUNC entry immediately after PT_DYNAMIC inside RO page
     let shadow_off = dyn_off + dyn_sz + 16;
-    gnu_hash_so[shadow_off + 4] = 0x1a; // STB_GLOBAL | STT_GNU_IFUNC
+    gnu_hash_so[shadow_off + 4] = 0x1a;
     let env_gnu = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 1, &gnu_hash_so, &base_text, rcpt, claim, cert)).expect("json");
     assert_eq!(
-        verify_package_so_bytes(&gnu_hash_so, &env_gnu, &pubkey, None)
+        verify_wrapped_npkg(&wrap(&gnu_hash_so, &env_gnu), &pubkey, None)
             .expect_err("DT_GNU_HASH + shadowed IFUNC must be rejected by strict allowlist")
             .code,
         "E_WITNESS_ELF_DYNAMIC_FORBIDDEN"
@@ -1882,7 +1903,7 @@ fn audit_w13_p0_1_dt_gnu_hash_shadowed_ifunc_and_shn_abs_fail_closed() {
     shn_abs_so[dynsym_off + 24 + 6..dynsym_off + 24 + 8].copy_from_slice(&0xfff1u16.to_le_bytes());
     let env_abs = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 2, &shn_abs_so, &base_text, rcpt, claim, cert)).expect("json");
     assert_eq!(
-        verify_package_so_bytes(&shn_abs_so, &env_abs, &pubkey, None)
+        verify_wrapped_npkg(&wrap(&shn_abs_so, &env_abs), &pubkey, None)
             .expect_err("SHN_ABS st_shndx >= 0xff00 must fail closed")
             .code,
         "E_WITNESS_ELF_SYMBOL_BOUNDS"

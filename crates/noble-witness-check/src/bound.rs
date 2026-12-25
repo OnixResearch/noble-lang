@@ -49,7 +49,7 @@ impl CertifiedExecutionBound {
         for b in [&rc, &cl, &ar] {
             h.update(b);
         }
-        crate::package_so::hash_len_prefixed_strs(
+        crate::npkg::approval::hash_len_prefixed_strs(
             &mut h,
             &[unit, rule, execution_model, &expr_json, trimmed],
         );

@@ -4,7 +4,6 @@ pub mod con_ron_backstop;
 pub mod npkg;
 pub mod npkg_v3;
 pub mod option_b;
-pub mod package_so;
 pub use bound::CertifiedExecutionBound;
 pub use noble_pcc::release::receipt::VerificationDepth as WitnessVerificationDepth;
 use noble_pcc::{
@@ -27,9 +26,11 @@ use noble_pcc::{
 };
 use noble_ssa_ast::SwImportId;
 pub use npkg::{
-    compute_symbol_receipt_bundle_blake3, parse_lms_pubkey_json, run_verify_npkg_cli,
-    verify_npkg_bytes, NpkgReplayPolicy, NpkgVerifyRequest, PackageSoLiveReplayConfig,
-    SymbolReceiptDigestInput, VerifiedNpkgSymbol, VerifiedNpkgWitness, FLAG_ELF_DYN, FLAG_ELF_EXEC,
+    canonical_boundary_package_signing_message, compute_symbol_receipt_bundle_blake3,
+    parse_lms_pubkey_json, run_verify_npkg_cli, verify_npkg_bytes, BoundaryPackageSigningInputs,
+    NpkgReplayPolicy, NpkgVerifyRequest, PackageSoLiveReplayConfig, SymbolReceiptDigestInput,
+    UntrustedBoundaryPackageLmsEnvelope, VerifiedNpkgApprovalWitness, VerifiedNpkgSymbol,
+    VerifiedNpkgWitness, BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, FLAG_ELF_DYN, FLAG_ELF_EXEC,
     FLAG_HAS_APPROVAL, FLAG_HAS_EXEC_TEXT, FLAG_HAS_WITNESS, KNOWN_FLAGS_MASK,
     NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC, NPKG_PAGE_SIZE,
     NPKG_STATIC_UNREPLAYED_STATUS, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION, NPKG_WITNESS_SCHEMA,
@@ -39,13 +40,6 @@ pub use option_b::{
     compute_optb_theorem_ast_blake3_from_ndjson, verify_option_b_export_standalone,
     verify_option_b_export_with_binding, LiveReplayConfig, OptionBStandaloneRequest,
     VerifiedOptionBExportWitness,
-};
-pub use package_so::{
-    canonical_boundary_package_signing_message, compute_impl_cert_blake3,
-    run_verify_package_so_cli, verify_package_so_bytes, BoundaryPackageSigningInputs,
-    UntrustedBoundaryPackageLmsEnvelope, VerifiedPackageSoWitness,
-    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA, BOUNDARY_PACKAGE_LMS_SIGNING_DOMAIN,
-    BOUNDARY_PACKAGE_SCHEMA, TRIPLE_KERNEL_ADMITTED_STATUS, UNVERIFIED_BUILD_ARTIFACT_STATUS,
 };
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Read as _, path::Path};
@@ -109,7 +103,7 @@ macro_rules! dec_opt32 {
         crate::decode_opt_hex_32($s.as_deref(), stringify!($s))?
     };
 }
-pub(crate) use {dec32, dec_opt32, def_fixed, req_wc, wc_getters};
+pub(crate) use {dec32, dec_opt32, req_wc, wc_getters};
 pub type WitnessCheckError = ReleaseDenial;
 pub(crate) type WRes<T = ()> = Result<T, WitnessCheckError>;
 pub(crate) fn werr(code: SS, msg: impl Into<S>) -> WitnessCheckError {
