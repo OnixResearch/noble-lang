@@ -20,7 +20,7 @@ pub mod nssa_merkle_core;
 pub mod optb_stmt_core; pub mod option_b_ndjson_core; pub mod ouroboros_binding_core;
 pub mod pqc_lms_core;
 pub mod receipt_admit_core;
-pub mod store_link_core;
+pub mod ssa_definit_core; pub mod store_link_core;
 pub mod tcb_parsers;
 pub mod text_early_cutoff;
 pub mod vc_cert_checker_core;
