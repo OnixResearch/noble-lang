@@ -5,6 +5,7 @@ pub mod base_olean_stage_core;
 pub mod export_dag_parse_core;
 pub mod nssa_parser_core;
 pub mod option_b_custody_core;
+pub mod reflective_promotion_core;
 pub mod release_checker_core;
 pub mod seccomp_cbpf_core;
 pub mod strict_json_core;
