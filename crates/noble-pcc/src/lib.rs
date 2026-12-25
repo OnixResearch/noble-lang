@@ -11,6 +11,84 @@ macro_rules! ensure_err {
         }
     };
 }
+macro_rules! ensure_dn {
+    ($cond:expr, $code:expr, $($arg:tt)+) => {
+        if !($cond) {
+            return Err(crate::release::dn($code, format!($($arg)+)));
+        }
+    };
+}
+pub(crate) fn pcc_err(code: &'static str, msg: impl Into<String>) -> pcc_elf::PccElfError {
+    pcc_elf::PccElfError::new(code, msg)
+}
+pub(crate) struct HashBuf(pub(crate) blake3::Hasher);
+impl HashBuf {
+    pub(crate) fn new(domain: &str) -> Self {
+        let mut h = Self(blake3::Hasher::new());
+        h.cstr(domain);
+        h
+    }
+    pub(crate) fn raw(&mut self, b: &[u8]) {
+        self.0.update(b);
+    }
+    pub(crate) fn u64(&mut self, v: u64) {
+        self.raw(&v.to_le_bytes());
+    }
+    pub(crate) fn cstr(&mut self, s: &str) {
+        self.raw(s.as_bytes());
+        self.raw(&[0]);
+    }
+    pub(crate) fn lstr(&mut self, s: &str) {
+        self.u64(s.len() as u64);
+        self.raw(s.as_bytes());
+    }
+    pub(crate) fn lstr0(&mut self, s: &str) {
+        self.lstr(s);
+        self.raw(&[0]);
+    }
+    pub(crate) fn opt_str(&mut self, o: Option<&str>, nul: bool) {
+        match o {
+            Some(s) => {
+                self.raw(&[1]);
+                if nul {
+                    self.lstr0(s);
+                } else {
+                    self.lstr(s);
+                }
+            }
+            None => self.raw(&[0]),
+        }
+    }
+    pub(crate) fn strs(&mut self, xs: &[String], nul: bool) {
+        self.u64(xs.len() as u64);
+        for s in xs {
+            if nul {
+                self.lstr0(s);
+            } else {
+                self.lstr(s);
+            }
+        }
+    }
+    pub(crate) fn kv_map<V: AsRef<[u8]>>(
+        &mut self,
+        m: &std::collections::BTreeMap<String, V>,
+        val_nul: bool,
+    ) {
+        for (k, v) in m {
+            self.cstr(k);
+            self.raw(v.as_ref());
+            if val_nul {
+                self.raw(&[0]);
+            }
+        }
+    }
+    pub(crate) fn bytes(self) -> [u8; 32] {
+        *self.0.finalize().as_bytes()
+    }
+    pub(crate) fn hex(self) -> String {
+        self.0.finalize().to_hex().to_string()
+    }
+}
 macro_rules! getters {
     ($($k:ident $n:ident $(=> $f:ident)? : $t:ty);* $(;)?) => {
         $( getters!(@1 $k $n $(=> $f)? : $t); )*

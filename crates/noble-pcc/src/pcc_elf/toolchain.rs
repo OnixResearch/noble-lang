@@ -1,4 +1,4 @@
-use super::{bytes_to_hex, elf_err, PccElfError};
+use super::{bytes_to_hex, elf_err, ElfRes};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::{
@@ -12,6 +12,10 @@ include!(concat!(env!("OUT_DIR"), "/verifier_pins.rs"));
 pub const NOBLE_TOOLCHAIN_DIR_ENV: &str = "NOBLE_TOOLCHAIN_DIR";
 pub const DEFAULT_PROOF_DIR: &str = "verification/gpu-lower/proofs";
 pub const DEFAULT_LEAN_TIMEOUT_MS: u64 = 30_000;
+const E_UA: &str = "E_PCC_LEAN_UNANCHORED_PATH";
+const E_UN: &str = "E_PCC_LEAN_UNAVAILABLE";
+const E_IND: &str = "E_PCC_INDEPENDENT_KERNEL_FAILED";
+const E_TMP: &str = "E_PCC_TEMP_IO";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeanTrustOptions {
@@ -60,16 +64,12 @@ pub struct VerifiedIndependentKernelTools {
     pub leanchecker_paranoid_sha256: String,
 }
 #[cfg(unix)]
-pub fn set_mode_checked(p: &Path, m: u32) -> Result<(), PccElfError> {
-    fs::set_permissions(p, fs::Permissions::from_mode(m)).map_err(|e| {
-        elf_err(
-            "E_PCC_TEMP_IO",
-            format!("chmod 0o{m:o} `{}`: {e}", p.display()),
-        )
-    })
+pub fn set_mode_checked(p: &Path, m: u32) -> ElfRes<()> {
+    fs::set_permissions(p, fs::Permissions::from_mode(m))
+        .map_err(|e| elf_err(E_TMP, format!("chmod 0o{m:o} `{}`: {e}", p.display())))
 }
 #[cfg(not(unix))]
-pub fn set_mode_checked(_p: &Path, _m: u32) -> Result<(), PccElfError> {
+pub fn set_mode_checked(_p: &Path, _m: u32) -> ElfRes<()> {
     Ok(())
 }
 pub fn apply_scrubbed_lean_env_with_paths(
@@ -176,31 +176,21 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 pub fn sha256_hex(data: &[u8]) -> String {
     bytes_to_hex(&sha256_bytes(data))
 }
-pub fn hash_file_blake3_hex(p: &Path) -> Result<String, PccElfError> {
+pub fn hash_file_blake3_hex(p: &Path) -> ElfRes<String> {
     let mut h = blake3::Hasher::new();
-    h.update_reader(&mut fs::File::open(p).map_err(|e| {
-        elf_err(
-            "E_PCC_LEAN_UNAVAILABLE",
-            format!("open `{}`: {e}", p.display()),
-        )
-    })?)
-    .map_err(|e| {
-        elf_err(
-            "E_PCC_LEAN_UNAVAILABLE",
-            format!("read `{}`: {e}", p.display()),
-        )
-    })?;
+    h.update_reader(
+        &mut fs::File::open(p)
+            .map_err(|e| elf_err(E_UN, format!("open `{}`: {e}", p.display())))?,
+    )
+    .map_err(|e| elf_err(E_UN, format!("read `{}`: {e}", p.display())))?;
     Ok(h.finalize().to_hex().to_string())
 }
-pub fn hash_file_sha256_hex(p: &Path) -> Result<String, PccElfError> {
+pub fn hash_file_sha256_hex(p: &Path) -> ElfRes<String> {
     Ok(sha256_hex(&fs::read(p).map_err(|e| {
-        elf_err(
-            "E_PCC_LEAN_UNAVAILABLE",
-            format!("read `{}`: {e}", p.display()),
-        )
+        elf_err(E_UN, format!("read `{}`: {e}", p.display()))
     })?))
 }
-pub fn normalize_hash_64_hex(raw: &str, flag: &str) -> Result<String, PccElfError> {
+pub fn normalize_hash_64_hex(raw: &str, flag: &str) -> ElfRes<String> {
     let t = raw.trim().to_ascii_lowercase();
     ensure_elf!(
         t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -248,19 +238,15 @@ pub fn resolve_portable_tool_path(
 pub fn resolve_default_lean_bin(env: &ToolchainSearchEnv) -> PathBuf {
     resolve_portable_tool_path("lean", None, None, env)
 }
-fn verify_hygienic_relocated_tool_path(path: &Path, label: &str) -> Result<PathBuf, PccElfError> {
+fn verify_hygienic_relocated_tool_path(path: &Path, label: &str) -> ElfRes<PathBuf> {
     let (ua, chk_reg) = (
-        |m: String| elf_err("E_PCC_LEAN_UNANCHORED_PATH", m),
-        |p: &Path| -> Result<fs::Metadata, PccElfError> {
-            let m = fs::symlink_metadata(p).map_err(|e| {
-                elf_err(
-                    "E_PCC_LEAN_UNANCHORED_PATH",
-                    format!("stat {label} `{}`: {e}", p.display()),
-                )
-            })?;
+        |m: String| elf_err(E_UA, m),
+        |p: &Path| -> ElfRes<fs::Metadata> {
+            let m = fs::symlink_metadata(p)
+                .map_err(|e| elf_err(E_UA, format!("stat {label} `{}`: {e}", p.display())))?;
             ensure_elf!(
                 !m.file_type().is_symlink() && m.file_type().is_file(),
-                "E_PCC_LEAN_UNANCHORED_PATH",
+                E_UA,
                 "refusing symlink/non-regular {label} `{}`",
                 p.display()
             );
@@ -271,16 +257,15 @@ fn verify_hygienic_relocated_tool_path(path: &Path, label: &str) -> Result<PathB
         !path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir)),
-        "E_PCC_LEAN_UNANCHORED_PATH",
+        E_UA,
         "refusing {label} `{}` with `..`",
         path.display()
     );
     let _ = chk_reg(path)?;
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        fs::canonicalize(path)
-            .map_err(|e| ua(format!("canonicalize {label} `{}`: {e}", path.display())))?
+    let abs = match path.is_absolute() {
+        true => path.to_path_buf(),
+        false => fs::canonicalize(path)
+            .map_err(|e| ua(format!("canonicalize {label} `{}`: {e}", path.display())))?,
     };
     let fmeta = chk_reg(&abs)?;
     #[cfg(unix)]
@@ -293,7 +278,7 @@ fn verify_hygienic_relocated_tool_path(path: &Path, label: &str) -> Result<PathB
         );
         ensure_elf!(
             (fmeta.mode() & 0o022) == 0 && (fmeta.uid() == 0 || fmeta.uid() == euid),
-            "E_PCC_LEAN_UNANCHORED_PATH",
+            E_UA,
             "refusing writable/foreign {label} `{}`",
             abs.display()
         );
@@ -307,7 +292,7 @@ fn verify_hygienic_relocated_tool_path(path: &Path, label: &str) -> Result<PathB
                     && (dm.uid() == 0 || dm.uid() == euid)
                     && ((dm.mode() & 0o022) == 0
                         || (d > strict_d && dm.uid() == 0 && (dm.mode() & 0o1000) != 0)),
-                "E_PCC_LEAN_UNANCHORED_PATH",
+                E_UA,
                 "refusing unsafe dir `{}`",
                 dir.display()
             );
@@ -320,7 +305,7 @@ pub fn verify_nix_store_anchored_path(
     path: &Path,
     expected_prefix: &str,
     label: &str,
-) -> Result<PathBuf, PccElfError> {
+) -> ElfRes<PathBuf> {
     if expected_prefix == PINNED_LEAN_435_STORE_PREFIX
         && !path.to_string_lossy().starts_with("/nix/store/")
     {
@@ -333,19 +318,19 @@ pub fn verify_nix_store_anchored_path(
     };
     ensure_elf!(
         path.to_string_lossy().starts_with(req),
-        "E_PCC_LEAN_UNANCHORED_PATH",
+        E_UA,
         "unanchored {label} `{}` outside `{req}`",
         path.display()
     );
     let canon = fs::canonicalize(path).map_err(|e| {
         elf_err(
-            "E_PCC_LEAN_UNANCHORED_PATH",
+            E_UA,
             format!("canonicalize {label} `{}`: {e}", path.display()),
         )
     })?;
     ensure_elf!(
         canon.to_string_lossy().starts_with(req),
-        "E_PCC_LEAN_UNANCHORED_PATH",
+        E_UA,
         "canonical {label} `{}` outside `{req}`",
         canon.display()
     );
@@ -359,7 +344,7 @@ fn verify_pinned_file_digests(
     exp_sha: Option<&str>,
     pinned_b3: &str,
     pinned_sha: &str,
-) -> Result<(String, String), PccElfError> {
+) -> ElfRes<(String, String)> {
     let b3 = hash_file_blake3_hex(path).map_err(|e| elf_err(err_code, e.message))?;
     let sha = if b3 == pinned_b3 {
         pinned_sha.into()
@@ -387,7 +372,7 @@ fn verify_sibling_so(
     pin_b3: &str,
     pin_sha: &str,
     anchor_pfx: Option<&str>,
-) -> Result<(Option<PathBuf>, String, String), PccElfError> {
+) -> ElfRes<(Option<PathBuf>, String, String)> {
     let mut existing = Vec::new();
     for p in lean_paths {
         if let Some(c) = p
@@ -432,14 +417,14 @@ fn verify_sibling_so(
 pub fn resolve_and_verify_lean_toolchain(
     lean_bin: &Path,
     trust: &LeanTrustOptions,
-) -> Result<VerifiedLeanToolchain, PccElfError> {
+) -> ElfRes<VerifiedLeanToolchain> {
     resolve_and_verify_lean_toolchain_with_env(lean_bin, trust, &ToolchainSearchEnv::default())
 }
 pub fn resolve_and_verify_lean_toolchain_with_env(
     lean_bin: &Path,
     trust: &LeanTrustOptions,
     env: &ToolchainSearchEnv,
-) -> Result<VerifiedLeanToolchain, PccElfError> {
+) -> ElfRes<VerifiedLeanToolchain> {
     let (resolved, opt_hex) = (
         resolve_portable_tool_path("lean", Some(lean_bin), None, env),
         |v: &Option<String>, fl| {
@@ -450,7 +435,7 @@ pub fn resolve_and_verify_lean_toolchain_with_env(
     );
     ensure_elf!(
         resolved.exists(),
-        "E_PCC_LEAN_UNAVAILABLE",
+        E_UN,
         "Lean executable `{}` does not exist",
         resolved.display()
     );
@@ -534,72 +519,78 @@ pub fn resolve_and_verify_independent_kernel_tools_with_env(
     lean_bin: &Path,
     trust: &LeanTrustOptions,
     env: &ToolchainSearchEnv,
-) -> Result<VerifiedIndependentKernelTools, PccElfError> {
-    let vt =
-        |name: &str, eb3: &str, esha: &str| -> Result<(PathBuf, String, String), PccElfError> {
-            let p = resolve_portable_tool_path(name, None, Some(lean_bin), env);
-            ensure_elf!(
-                p.is_file(),
-                "E_PCC_INDEPENDENT_KERNEL_FAILED",
-                "missing required tool `{}`",
-                p.display()
-            );
-            let (b3, sha) = verify_pinned_file_digests(
-                &p,
-                name,
-                "E_PCC_INDEPENDENT_KERNEL_FAILED",
-                (!trust.allow_unpinned_lean).then_some(eb3),
-                None,
-                eb3,
-                esha,
-            )?;
-            Ok((
-                if !trust.allow_unpinned_lean {
-                    verify_nix_store_anchored_path(&p, PINNED_LEAN_435_STORE_PREFIX, name)?
-                } else {
-                    p
-                },
-                b3,
-                sha,
-            ))
-        };
-    let (leanexport_bin, leanexport_blake3, leanexport_sha256) = vt(
-        "leanexport",
-        PINNED_LEANEXPORT_435_BLAKE3,
-        PINNED_LEANEXPORT_435_SHA256,
-    )?;
-    let (nanoda_bin, nanoda_blake3, nanoda_sha256) = vt(
-        "nanoda_bin",
-        PINNED_NANODA_435_BLAKE3,
-        PINNED_NANODA_435_SHA256,
-    )?;
-    let (con_ron_bin, con_ron_blake3, con_ron_sha256) = vt(
-        "con-ron",
-        PINNED_CON_RON_435_BLAKE3,
-        PINNED_CON_RON_435_SHA256,
-    )?;
-    let (leanchecker_paranoid_bin, leanchecker_paranoid_blake3, leanchecker_paranoid_sha256) = vt(
-        "leanchecker-paranoid",
-        PINNED_LEANCHECKER_PARANOID_435_BLAKE3,
-        PINNED_LEANCHECKER_PARANOID_435_SHA256,
-    )?;
+) -> ElfRes<VerifiedIndependentKernelTools> {
+    let vt = |name: &str, eb3: &str, esha: &str| -> ElfRes<(PathBuf, String, String)> {
+        let p = resolve_portable_tool_path(name, None, Some(lean_bin), env);
+        ensure_elf!(
+            p.is_file(),
+            E_IND,
+            "missing required tool `{}`",
+            p.display()
+        );
+        let (b3, sha) = verify_pinned_file_digests(
+            &p,
+            name,
+            E_IND,
+            (!trust.allow_unpinned_lean).then_some(eb3),
+            None,
+            eb3,
+            esha,
+        )?;
+        Ok((
+            if !trust.allow_unpinned_lean {
+                verify_nix_store_anchored_path(&p, PINNED_LEAN_435_STORE_PREFIX, name)?
+            } else {
+                p
+            },
+            b3,
+            sha,
+        ))
+    };
+    let [(le_b, le_3, le_s), (na_b, na_3, na_s), (cr_b, cr_3, cr_s), (pa_b, pa_3, pa_s)] = [
+        (
+            "leanexport",
+            PINNED_LEANEXPORT_435_BLAKE3,
+            PINNED_LEANEXPORT_435_SHA256,
+        ),
+        (
+            "nanoda_bin",
+            PINNED_NANODA_435_BLAKE3,
+            PINNED_NANODA_435_SHA256,
+        ),
+        (
+            "con-ron",
+            PINNED_CON_RON_435_BLAKE3,
+            PINNED_CON_RON_435_SHA256,
+        ),
+        (
+            "leanchecker-paranoid",
+            PINNED_LEANCHECKER_PARANOID_435_BLAKE3,
+            PINNED_LEANCHECKER_PARANOID_435_SHA256,
+        ),
+    ]
+    .map(|(n, b3, sh)| vt(n, b3, sh))
+    .into_iter()
+    .collect::<ElfRes<Vec<_>>>()?
+    .try_into()
+    .unwrap_or_else(|_| unreachable!());
     Ok(VerifiedIndependentKernelTools {
-        leanexport_bin,
-        leanexport_blake3,
-        leanexport_sha256,
-        nanoda_bin,
-        nanoda_blake3,
-        nanoda_sha256,
-        con_ron_bin,
-        con_ron_blake3,
-        con_ron_sha256,
-        leanchecker_paranoid_bin,
-        leanchecker_paranoid_blake3,
-        leanchecker_paranoid_sha256,
+        leanexport_bin: le_b,
+        leanexport_blake3: le_3,
+        leanexport_sha256: le_s,
+        nanoda_bin: na_b,
+        nanoda_blake3: na_3,
+        nanoda_sha256: na_s,
+        con_ron_bin: cr_b,
+        con_ron_blake3: cr_3,
+        con_ron_sha256: cr_s,
+        leanchecker_paranoid_bin: pa_b,
+        leanchecker_paranoid_blake3: pa_3,
+        leanchecker_paranoid_sha256: pa_s,
     })
 }
 #[cfg(unix)]
-pub fn current_effective_uid() -> Result<u32, PccElfError> {
+pub fn current_effective_uid() -> ElfRes<u32> {
     if let Some(Ok(u)) = fs::read_to_string("/proc/self/status").ok().and_then(|st| {
         st.lines()
             .find_map(|l| l.strip_prefix("Uid:"))?
@@ -614,13 +605,10 @@ pub fn current_effective_uid() -> Result<u32, PccElfError> {
         .map_err(|e| elf_err("E_PCC_CACHE_IO", format!("unable to determine euid: {e}")))
 }
 #[cfg(not(unix))]
-pub fn current_effective_uid() -> Result<u32, PccElfError> {
+pub fn current_effective_uid() -> ElfRes<u32> {
     Ok(0)
 }
-pub fn create_unique_private_sandbox_root(
-    parent: &Path,
-    prefix: &str,
-) -> Result<PathBuf, PccElfError> {
+pub fn create_unique_private_sandbox_root(parent: &Path, prefix: &str) -> ElfRes<PathBuf> {
     for attempt in 0u64..16 {
         let (cand, mut b) = (
             parent.join(format!(
@@ -640,16 +628,8 @@ pub fn create_unique_private_sandbox_root(
                 return Ok(cand);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => bail_elf!(
-                "E_PCC_TEMP_IO",
-                "create sandbox root {}: {e}",
-                cand.display()
-            ),
+            Err(e) => bail_elf!(E_TMP, "create sandbox root {}: {e}", cand.display()),
         }
     }
-    bail_elf!(
-        "E_PCC_TEMP_IO",
-        "exhausted nonce attempts under {}",
-        parent.display()
-    );
+    bail_elf!(E_TMP, "exhausted nonce attempts under {}", parent.display())
 }

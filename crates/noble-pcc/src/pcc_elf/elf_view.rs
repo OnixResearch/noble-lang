@@ -1,4 +1,4 @@
-use super::{bytes_to_hex, elf_err, hash_pcc_text_bytes, PccElfError};
+use super::{bytes_to_hex, elf_err, hash_pcc_text_bytes, ElfRes, PccElfError};
 use noble_pcc_elf_core::elf64_loader::{
     elf_gnu_hash, elf_sysv_hash, find_containing_pt_load, parse_elf64_header as core_parse_ehdr,
     validate_pt_load_geometry, ElfCoreError, PtLoadEntry, ELF64_PHENTSIZE, EM_X86_64, ET_DYN,
@@ -34,6 +34,23 @@ const STT_GNU_IFUNC: u8 = 10;
 const STV_DEFAULT: u8 = 0;
 const STV_PROTECTED: u8 = 3;
 const LVM: &str = "E_PCC_LOADER_VIEW_MISMATCH";
+const E_NOT_ELF: &str = "E_PCC_NOT_ELF64";
+const E_SYM_INV: &str = "E_PCC_SYMTAB_INVALID";
+const E_BAD_HASH: &str = "E_PCC_ELF_BAD_DYNSYM_HASH";
+const E_HASH_EXT: &str = "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH";
+const E_HASH_MIS: &str = "E_PCC_ELF_HASH_LOOKUP_MISMATCH";
+const E_REL_STR: &str = "E_PCC_ELF_BAD_RELOC_STRIDE";
+const E_SYM_STR: &str = "E_PCC_ELF_BAD_SYM_STRIDE";
+const E_DYNSTR_EXT: &str = "E_PCC_ELF_DYNSTR_EXTENT_MISMATCH";
+const E_META_RD: &str = "E_PCC_ELF_METADATA_NOT_READABLE";
+const E_IFUNC: &str = "E_PCC_ELF_IFUNC_FORBIDDEN";
+const E_SYSV_CYC: &str = "E_PCC_ELF_SYSV_HASH_CYCLE";
+const E_STRTAB: &str = "E_PCC_STRTAB_MISSING";
+const E_DYNSYM: &str = "E_PCC_DYNSYM_MISSING";
+const E_RELR: &str = "E_PCC_RELR_FORBIDDEN";
+const E_DUP_TAG: &str = "E_PCC_ELF_DUPLICATE_DYNAMIC_TAG";
+const E_BAD_RELAC: &str = "E_PCC_ELF_BAD_RELACOUNT";
+const E_BAD_RELC: &str = "E_PCC_ELF_BAD_RELCOUNT";
 macro_rules! rd {
     (u16, $b:expr, $o:expr, $c:expr, $m:expr) => {
         read_u16_le($b, $o).ok_or_else(|| elf_err($c, $m))?
@@ -98,18 +115,18 @@ pub struct Elf64Parsed<'a> {
 }
 #[derive(Clone, Copy)]
 struct RawSym {
-    st_name: usize,
-    st_info: u8,
-    st_other: u8,
-    st_shndx_raw: u16,
-    st_value: u64,
-    st_size: u64,
+    nm: usize,
+    info: u8,
+    other: u8,
+    shndx: u16,
+    val: u64,
+    sz: u64,
 }
 #[derive(Clone, Copy)]
 struct ResolvedSym {
-    sym_idx: usize,
-    sec_idx: usize,
-    raw: RawSym,
+    idx: usize,
+    sec: usize,
+    r: RawSym,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Span(u64, u64);
@@ -117,13 +134,9 @@ impl Span {
     fn new(s: u64, e: u64) -> Option<Self> {
         (s < e).then_some(Self(s, e))
     }
-    fn from_len(s: u64, l: u64, lbl: &str) -> Result<Option<Self>, PccElfError> {
+    fn from_len(s: u64, l: u64) -> ElfRes<Option<Self>> {
         (l > 0)
-            .then(|| {
-                s.checked_add(l)
-                    .map(|e| Self(s, e))
-                    .ok_or_else(|| elf_err(LVM, format!("{lbl} ovf")))
-            })
+            .then(|| Ok(Self(s, ovf(s.checked_add(l), LVM)?)))
             .transpose()
     }
     fn contains(self, o: Self) -> bool {
@@ -133,24 +146,21 @@ impl Span {
         self.0 < o.1 && self.1 > o.0
     }
 }
-fn woff(base: usize, idx: usize, stride: usize, c: &str, m: &str) -> Result<usize, PccElfError> {
+fn ovf(v: Option<u64>, c: &str) -> ElfRes<u64> {
+    v.ok_or_else(|| elf_err(c, "ovf"))
+}
+fn woff(base: usize, idx: usize, stride: usize, c: &str, m: &str) -> ElfRes<usize> {
     idx.checked_mul(stride)
         .and_then(|d| base.checked_add(d))
         .ok_or_else(|| elf_err(c, m))
 }
-fn to_usize(v: u64, c: &str, m: &str) -> Result<usize, PccElfError> {
+fn to_usize(v: u64, c: &str, m: &str) -> ElfRes<usize> {
     usize::try_from(v).map_err(|_| elf_err(c, m))
 }
-fn rd32_at(d: &[u8], b: usize, i: usize, c: &str, m: &str) -> Result<u32, PccElfError> {
+fn rd32_at(d: &[u8], b: usize, i: usize, c: &str, m: &str) -> ElfRes<u32> {
     Ok(rd!(u32, d, woff(b, i, 4, c, m)?, c, m))
 }
-fn u64_slice<'a>(
-    b: &'a [u8],
-    off: u64,
-    len: u64,
-    c: &str,
-    ctx: &str,
-) -> Result<&'a [u8], PccElfError> {
+fn u64_slice<'a>(b: &'a [u8], off: u64, len: u64, c: &str, ctx: &str) -> ElfRes<&'a [u8]> {
     let (s, sz) = (to_usize(off, c, ctx)?, to_usize(len, c, ctx)?);
     b.get(
         s..s.checked_add(sz)
@@ -158,15 +168,14 @@ fn u64_slice<'a>(
     )
     .ok_or_else(|| elf_err(c, format!("{ctx} OOB")))
 }
-fn read_sym(d: &[u8], b: usize) -> Result<RawSym, PccElfError> {
-    let c = "E_PCC_SYMTAB_INVALID";
+fn read_sym(d: &[u8], b: usize) -> ElfRes<RawSym> {
     Ok(RawSym {
-        st_name: rd!(u32, d, b, c, "st_name") as usize,
-        st_info: *d.get(b + 4).ok_or_else(|| elf_err(c, "st_info"))?,
-        st_other: *d.get(b + 5).ok_or_else(|| elf_err(c, "st_other"))?,
-        st_shndx_raw: rd!(u16, d, b + 6, c, "st_shndx"),
-        st_value: rd!(u64, d, b + 8, c, "st_value"),
-        st_size: rd!(u64, d, b + 16, c, "st_size"),
+        nm: rd!(u32, d, b, E_SYM_INV, "st_name") as usize,
+        info: *d.get(b + 4).ok_or_else(|| elf_err(E_SYM_INV, "st_info"))?,
+        other: *d.get(b + 5).ok_or_else(|| elf_err(E_SYM_INV, "st_other"))?,
+        shndx: rd!(u16, d, b + 6, E_SYM_INV, "st_shndx"),
+        val: rd!(u64, d, b + 8, E_SYM_INV, "st_value"),
+        sz: rd!(u64, d, b + 16, E_SYM_INV, "st_size"),
     })
 }
 struct Strtab<'a> {
@@ -208,7 +217,7 @@ impl<'a> Strtab<'a> {
             .filter(|&id| id != usize::MAX)
             .and_then(|id| self.segs[id].1.get(off - self.segs[id].0..))
     }
-    fn req(&self, off: usize, i: usize, lbl: &str) -> Result<&'a str, PccElfError> {
+    fn req(&self, off: usize, i: usize, lbl: &str) -> ElfRes<&'a str> {
         self.opt(off).ok_or_else(|| {
             elf_err(
                 "E_PCC_ELF_INVALID_DYNSTR_NAME",
@@ -232,7 +241,21 @@ impl Budget {
             unit,
         }
     }
-    fn charge(&mut self, n: usize, lbl: &str) -> Result<(), PccElfError> {
+    fn symtab(file_len: usize) -> Self {
+        Self::new(
+            file_len / SYM_SZ,
+            "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED",
+            "symbols",
+        )
+    }
+    fn reloc(file_len: usize) -> Self {
+        Self::new(
+            file_len.saturating_mul(2),
+            "E_PCC_ELF_RELOC_BUDGET_EXCEEDED",
+            "relocs",
+        )
+    }
+    fn charge(&mut self, n: usize, lbl: &str) -> ElfRes<()> {
         self.used = self
             .used
             .checked_add(n)
@@ -264,24 +287,19 @@ impl<'a> StrtabCache<'a> {
             (sh.sh_offset as usize, sh.data.len())
         }
     }
-    fn insert(&mut self, sh: &Elf64ShdrFull<'a>, st: Strtab<'a>) -> Result<(), PccElfError> {
+    fn insert(&mut self, sh: &Elf64ShdrFull<'a>, st: Strtab<'a>) -> ElfRes<()> {
         if let Entry::Vacant(v) = self.map.entry(Self::span(sh)) {
             self.budget.charge(st.len, sh.name)?;
             v.insert(st);
         }
         Ok(())
     }
-    fn get(
-        &mut self,
-        elf: &Elf64Parsed<'a>,
-        idx: usize,
-        lbl: &str,
-    ) -> Result<&Strtab<'a>, PccElfError> {
+    fn get(&mut self, elf: &Elf64Parsed<'a>, idx: usize, lbl: &str) -> ElfRes<&Strtab<'a>> {
         let st = elf
             .sections
             .get(idx)
             .filter(|s| s.sh_type == SHT_STRTAB)
-            .ok_or_else(|| elf_err("E_PCC_STRTAB_MISSING", format!("{lbl} bad sh_link {idx}")))?;
+            .ok_or_else(|| elf_err(E_STRTAB, format!("{lbl} bad sh_link {idx}")))?;
         let sp = Self::span(st);
         Ok(match self.map.entry(sp) {
             Entry::Occupied(o) => o.into_mut(),
@@ -292,31 +310,93 @@ impl<'a> StrtabCache<'a> {
         })
     }
 }
-pub fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
-    let ne = "E_PCC_NOT_ELF64";
+fn map_hdr_core_err(e: ElfCoreError) -> PccElfError {
+    let code = match e {
+        ElfCoreError::BadVersion => "E_PCC_ELF_BAD_VERSION",
+        ElfCoreError::BadMachine => "E_PCC_UNSUPPORTED_ARCH",
+        ElfCoreError::ExtendedPhnum => "E_PCC_ELF_PN_XNUM_FORBIDDEN",
+        _ => E_NOT_ELF,
+    };
+    elf_err(code, format!("ELF64: {e:?}"))
+}
+fn ext_sh0_u32(bytes: &[u8], shoff: usize, raw: u16, sent: u16, off: usize) -> ElfRes<usize> {
+    if raw == sent {
+        Ok(rd!(u32, bytes, shoff + off, E_NOT_ELF, "sh0") as usize)
+    } else {
+        Ok(usize::from(raw))
+    }
+}
+fn parse_phdrs(
+    bytes: &[u8],
+    phoff_u64: u64,
+    phent: usize,
+    phnum: usize,
+) -> ElfRes<(Vec<Elf64Phdr>, u64)> {
+    if phnum == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    ensure_elf!(phoff_u64 != 0 && phent == PHENT, E_NOT_ELF, "bad phdr");
+    let phoff = to_usize(phoff_u64, E_NOT_ELF, "phoff")?;
+    let ph_bytes = phnum
+        .checked_mul(PHENT)
+        .ok_or_else(|| elf_err(E_NOT_ELF, "phdr ovf"))?;
+    ensure_elf!(
+        phoff
+            .checked_add(ph_bytes)
+            .is_some_and(|e| e <= bytes.len()),
+        E_NOT_ELF,
+        "phdr OOB"
+    );
+    let r32 = |o| read_u32_le(bytes, o).ok_or_else(|| elf_err(E_NOT_ELF, "ph"));
+    let r64 = |o| read_u64_le(bytes, o).ok_or_else(|| elf_err(E_NOT_ELF, "ph"));
+    let phdrs = (0..phnum)
+        .map(|i| {
+            let b = phoff + i * PHENT;
+            let ph = Elf64Phdr {
+                p_type: r32(b)?,
+                p_flags: r32(b + 4)?,
+                p_offset: r64(b + 8)?,
+                p_vaddr: r64(b + 16)?,
+                p_paddr: r64(b + 24)?,
+                p_filesz: r64(b + 32)?,
+                p_memsz: r64(b + 40)?,
+                p_align: r64(b + 48)?,
+            };
+            if matches!(ph.p_type, PT_LOAD | PT_DYNAMIC) && ph.p_filesz > 0 {
+                let _ = u64_slice(bytes, ph.p_offset, ph.p_filesz, E_NOT_ELF, "phdr")?;
+            }
+            Ok(ph)
+        })
+        .collect::<ElfRes<Vec<_>>>()?;
+    Ok((phdrs, ph_bytes as u64))
+}
+pub fn parse_elf64_full(bytes: &[u8]) -> ElfRes<Elf64Parsed<'_>> {
     ensure_elf!(
         bytes.len() >= ELF64_EHDR_SIZE
             && bytes[0..4] == ELF_MAGIC
             && bytes[4] == ELFCLASS64
             && bytes[5] == ELFDATA2LSB,
-        ne,
-        "invalid ELF64 header"
+        E_NOT_ELF,
+        "invalid ELF64"
     );
+    let r16 = |o| read_u16_le(bytes, o).ok_or_else(|| elf_err(E_NOT_ELF, "eh"));
+    let r32 = |o| read_u32_le(bytes, o).ok_or_else(|| elf_err(E_NOT_ELF, "eh"));
+    let r64 = |o| read_u64_le(bytes, o).ok_or_else(|| elf_err(E_NOT_ELF, "eh"));
     ensure_elf!(
-        bytes[6] == EV_CURRENT && rd!(u32, bytes, 20, ne, "e_version") == u32::from(EV_CURRENT),
+        bytes[6] == EV_CURRENT && r32(20)? == u32::from(EV_CURRENT),
         "E_PCC_ELF_BAD_VERSION",
         "bad ELF version"
     );
     let (e_type, e_machine, phoff_u64, shoff_u64, phent, phnum_raw, shent, shnum_raw, shstr_raw) = (
-        rd!(u16, bytes, 16, ne, "e_type"),
-        rd!(u16, bytes, 18, ne, "e_machine"),
-        rd!(u64, bytes, 32, ne, "e_phoff"),
-        rd!(u64, bytes, 40, ne, "e_shoff"),
-        rd!(u16, bytes, 54, ne, "phent") as usize,
-        rd!(u16, bytes, 56, ne, "phnum"),
-        rd!(u16, bytes, 58, ne, "shent") as usize,
-        rd!(u16, bytes, 60, ne, "shnum"),
-        rd!(u16, bytes, 62, ne, "shstrndx"),
+        r16(16)?,
+        r16(18)?,
+        r64(32)?,
+        r64(40)?,
+        r16(54)? as usize,
+        r16(56)?,
+        r16(58)? as usize,
+        r16(60)?,
+        r16(62)?,
     );
     if matches!(e_type, ET_DYN | ET_EXEC) {
         ensure_elf!(
@@ -325,98 +405,41 @@ pub fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
             "PN_XNUM"
         );
         if e_machine == EM_X86_64 && phnum_raw > 0 {
-            core_parse_ehdr(bytes).map_err(|e| {
-                elf_err(
-                    match e {
-                        ElfCoreError::BadVersion => "E_PCC_ELF_BAD_VERSION",
-                        ElfCoreError::BadMachine => "E_PCC_UNSUPPORTED_ARCH",
-                        ElfCoreError::ExtendedPhnum => "E_PCC_ELF_PN_XNUM_FORBIDDEN",
-                        _ => ne,
-                    },
-                    format!("ELF64: {e:?}"),
-                )
-            })?;
+            core_parse_ehdr(bytes).map_err(map_hdr_core_err)?;
         }
     }
     ensure_elf!(
         shoff_u64 != 0 && shent >= ELF64_SHDR_MIN_SIZE,
-        ne,
-        "bad shdr table"
+        E_NOT_ELF,
+        "bad shdr"
     );
-    let shoff = to_usize(shoff_u64, ne, "e_shoff")?;
-    let ext = |raw: u16, sent: u16, off: usize| -> Result<usize, PccElfError> {
-        Ok(if raw == sent {
-            rd!(u32, bytes, shoff + off, ne, "sh0") as usize
-        } else {
-            usize::from(raw)
-        })
-    };
+    let shoff = to_usize(shoff_u64, E_NOT_ELF, "shoff")?;
     let (shnum, shstrndx, phnum) = (
         if shnum_raw == 0 {
-            to_usize(rd!(u64, bytes, shoff + 32, ne, "sh0"), ne, "ext shnum")?
+            to_usize(r64(shoff + 32)?, E_NOT_ELF, "ext shnum")?
         } else {
             usize::from(shnum_raw)
         },
-        ext(shstr_raw, SHN_XINDEX, 40)?,
-        ext(phnum_raw, PN_XNUM, 44)?,
+        ext_sh0_u32(bytes, shoff, shstr_raw, SHN_XINDEX, 40)?,
+        ext_sh0_u32(bytes, shoff, phnum_raw, PN_XNUM, 44)?,
     );
     ensure_elf!(
-        shnum != 0 && woff(shoff, shnum, shent, ne, "shdr")? <= bytes.len() && shstrndx < shnum,
-        ne,
+        shnum != 0
+            && woff(shoff, shnum, shent, E_NOT_ELF, "shdr")? <= bytes.len()
+            && shstrndx < shnum,
+        E_NOT_ELF,
         "shdr OOB"
     );
-    let (phdrs, phdr_table_bytes) = if phnum == 0 {
-        (Vec::new(), 0)
-    } else {
-        ensure_elf!(phoff_u64 != 0 && phent == PHENT, ne, "bad phdr table");
-        let (phoff, ph_bytes) = (
-            to_usize(phoff_u64, ne, "e_phoff")?,
-            phnum
-                .checked_mul(PHENT)
-                .ok_or_else(|| elf_err(ne, "phdr ovf"))?,
-        );
-        ensure_elf!(
-            phoff
-                .checked_add(ph_bytes)
-                .is_some_and(|e| e <= bytes.len()),
-            ne,
-            "phdr OOB"
-        );
-        (
-            (0..phnum)
-                .map(|i| {
-                    let b = phoff + i * PHENT;
-                    let ph = Elf64Phdr {
-                        p_type: rd!(u32, bytes, b, ne, "ph"),
-                        p_flags: rd!(u32, bytes, b + 4, ne, "ph"),
-                        p_offset: rd!(u64, bytes, b + 8, ne, "ph"),
-                        p_vaddr: rd!(u64, bytes, b + 16, ne, "ph"),
-                        p_paddr: rd!(u64, bytes, b + 24, ne, "ph"),
-                        p_filesz: rd!(u64, bytes, b + 32, ne, "ph"),
-                        p_memsz: rd!(u64, bytes, b + 40, ne, "ph"),
-                        p_align: rd!(u64, bytes, b + 48, ne, "ph"),
-                    };
-                    if matches!(ph.p_type, PT_LOAD | PT_DYNAMIC) && ph.p_filesz > 0 {
-                        let _ = u64_slice(bytes, ph.p_offset, ph.p_filesz, ne, "phdr")?;
-                    }
-                    Ok(ph)
-                })
-                .collect::<Result<Vec<_>, PccElfError>>()?,
-            ph_bytes as u64,
-        )
-    };
+    let (phdrs, phdr_table_bytes) = parse_phdrs(bytes, phoff_u64, phent, phnum)?;
     let shstr_hdr = shoff + shstrndx * shent;
-    let (shstrtab, mut sections, mut symtab_shndx_by_symtab) = (
-        Strtab::new(u64_slice(
-            bytes,
-            rd!(u64, bytes, shstr_hdr + 24, ne, ".shstrtab"),
-            rd!(u64, bytes, shstr_hdr + 32, ne, ".shstrtab"),
-            ne,
-            ".shstrtab",
-        )?),
-        Vec::with_capacity(shnum),
-        BTreeMap::new(),
-    );
+    let shstrtab = Strtab::new(u64_slice(
+        bytes,
+        r64(shstr_hdr + 24)?,
+        r64(shstr_hdr + 32)?,
+        E_NOT_ELF,
+        ".shstrtab",
+    )?);
+    let (mut sections, mut symtab_shndx_by_symtab) = (Vec::with_capacity(shnum), BTreeMap::new());
     for index in 0..shnum {
         let b = shoff + index * shent;
         let (
@@ -431,29 +454,29 @@ pub fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
             sh_addralign,
             sh_entsize,
         ) = (
-            rd!(u32, bytes, b, ne, "sh"),
-            rd!(u32, bytes, b + 4, ne, "sh"),
-            rd!(u64, bytes, b + 8, ne, "sh"),
-            rd!(u64, bytes, b + 16, ne, "sh"),
-            rd!(u64, bytes, b + 24, ne, "sh"),
-            rd!(u64, bytes, b + 32, ne, "sh"),
-            rd!(u32, bytes, b + 40, ne, "sh"),
-            rd!(u32, bytes, b + 44, ne, "sh"),
-            rd!(u64, bytes, b + 48, ne, "sh"),
-            rd!(u64, bytes, b + 56, ne, "sh"),
+            r32(b)?,
+            r32(b + 4)?,
+            r64(b + 8)?,
+            r64(b + 16)?,
+            r64(b + 24)?,
+            r64(b + 32)?,
+            r32(b + 40)?,
+            r32(b + 44)?,
+            r64(b + 48)?,
+            r64(b + 56)?,
         );
         let name = shstrtab.opt(sh_name as usize).unwrap_or("");
         let data = if sh_type == SHT_NOBITS || sh_size == 0 {
             &bytes[0..0]
         } else {
-            u64_slice(bytes, sh_offset, sh_size, ne, name)?
+            u64_slice(bytes, sh_offset, sh_size, E_NOT_ELF, name)?
         };
         ensure_elf!(
             sh_type != SHT_SYMTAB_SHNDX
                 || symtab_shndx_by_symtab
                     .insert(sh_link as usize, index)
                     .is_none(),
-            "E_PCC_SYMTAB_INVALID",
+            E_SYM_INV,
             "dup SHT_SYMTAB_SHNDX"
         );
         sections.push(Elf64ShdrFull {
@@ -485,13 +508,13 @@ pub fn parse_elf64_full(bytes: &[u8]) -> Result<Elf64Parsed<'_>, PccElfError> {
         symtab_shndx_by_symtab,
     })
 }
-fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<[Option<u64>; 14], PccElfError> {
+fn scan_dynamic_entries(dyn_bytes: &[u8]) -> ElfRes<[Option<u64>; 14]> {
     ensure_elf!(
         dyn_bytes.len() >= DYN_SZ && dyn_bytes.len().is_multiple_of(DYN_SZ),
         LVM,
         "bad PT_DYNAMIC size"
     );
-    let (mut t, mut saw_null, dup) = ([None::<u64>; 14], false, "E_PCC_ELF_DUPLICATE_DYNAMIC_TAG");
+    let (mut t, mut saw_null) = ([None::<u64>; 14], false);
     for ch in dyn_bytes.chunks_exact(DYN_SZ) {
         let (tag, val) = (
             rd!(u64, ch, 0, LVM, "d_tag") as i64,
@@ -501,7 +524,7 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<[Option<u64>; 14], PccElfErr
             saw_null = true;
             break;
         }
-        let (slot, dc) = match tag {
+        let slot = match tag {
             1 => bail_elf!("E_PCC_DT_NEEDED_FORBIDDEN", "DT_NEEDED"),
             0x7fff_ffff | 0x7fff_fffd | 0x6fff_fefc | 0x6fff_fefb => {
                 bail_elf!("E_PCC_ELF_FORBIDDEN_DYNAMIC_DEP", "dep 0x{tag:x}")
@@ -510,47 +533,41 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<[Option<u64>; 14], PccElfErr
             30 if (val & 4) != 0 => bail_elf!("E_PCC_TEXTREL_FORBIDDEN", "DF_TEXTREL"),
             12 | 25 | 27 | 32 | 33 => bail_elf!("E_PCC_UNVERIFIED_INIT_ARRAY", "init {tag}"),
             13 | 26 | 28 => bail_elf!("E_PCC_UNVERIFIED_FINI_ARRAY", "fini {tag}"),
-            35..=37 => bail_elf!("E_PCC_RELR_FORBIDDEN", "RELR {tag}"),
+            35..=37 => bail_elf!(E_RELR, "RELR {tag}"),
             2 | 3 | 20 | 23 | 24 => bail_elf!("E_PCC_ELF_FORBIDDEN_PLT_GOT", "PLT/GOT {tag}"),
             0x6fff_fff0 | 0x6fff_fffc..=0x6fff_ffff => {
                 bail_elf!("E_PCC_ELF_UNSUPPORTED_VERSION_META", "ver 0x{tag:x}")
             }
-            4 => (0, "E_PCC_ELF_BAD_DYNSYM_HASH"),
-            0x6fff_fef5 => (1, "E_PCC_ELF_BAD_DYNSYM_HASH"),
-            6 => (2, dup),
-            5 => (3, dup),
-            10 => (4, dup),
+            4 => 0,
+            0x6fff_fef5 => 1,
+            6 => 2,
+            5 => 3,
+            10 => 4,
             11 => {
-                ensure_elf!(
-                    val == SYM_SZ as u64,
-                    "E_PCC_ELF_BAD_SYM_STRIDE",
-                    "DT_SYMENT"
-                );
-                (5, dup)
+                ensure_elf!(val == SYM_SZ as u64, E_SYM_STR, "DT_SYMENT");
+                5
             }
-            7 => (6, dup),
-            8 => (7, dup),
+            7 => 6,
+            8 => 7,
             9 => {
-                ensure_elf!(
-                    val == RELA_SZ as u64,
-                    "E_PCC_ELF_BAD_RELOC_STRIDE",
-                    "DT_RELAENT"
-                );
-                (8, dup)
+                ensure_elf!(val == RELA_SZ as u64, E_REL_STR, "DT_RELAENT");
+                8
             }
-            0x6fff_fff9 => (9, "E_PCC_ELF_BAD_RELACOUNT"),
-            17 => (10, dup),
-            18 => (11, dup),
+            0x6fff_fff9 => 9,
+            17 => 10,
+            18 => 11,
             19 => {
-                ensure_elf!(
-                    val == REL_SZ as u64,
-                    "E_PCC_ELF_BAD_RELOC_STRIDE",
-                    "DT_RELENT"
-                );
-                (12, dup)
+                ensure_elf!(val == REL_SZ as u64, E_REL_STR, "DT_RELENT");
+                12
             }
-            0x6fff_fffa => (13, "E_PCC_ELF_BAD_RELCOUNT"),
+            0x6fff_fffa => 13,
             o => bail_elf!("E_PCC_ELF_UNSUPPORTED_DYNAMIC_TAG", "tag 0x{o:x}"),
+        };
+        let dc = match slot {
+            0 | 1 => E_BAD_HASH,
+            9 => E_BAD_RELAC,
+            13 => E_BAD_RELC,
+            _ => E_DUP_TAG,
         };
         ensure_elf!(t[slot].replace(val).is_none(), dc, "dup tag 0x{tag:x}");
     }
@@ -567,15 +584,11 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<[Option<u64>; 14], PccElfErr
             "hash"
         );
         ensure_elf!(t[3].is_some(), LVM, "DT_STRTAB");
-        ensure_elf!(
-            t[4].is_some_and(|s| s > 0),
-            "E_PCC_ELF_DYNSTR_EXTENT_MISMATCH",
-            "DT_STRSZ"
-        );
+        ensure_elf!(t[4].is_some_and(|s| s > 0), E_DYNSTR_EXT, "DT_STRSZ");
     }
     for (i, abi, ce) in [
-        (6usize, RELA_SZ as u64, "E_PCC_ELF_BAD_RELACOUNT"),
-        (10, REL_SZ as u64, "E_PCC_ELF_BAD_RELCOUNT"),
+        (6usize, RELA_SZ as u64, E_BAD_RELAC),
+        (10, REL_SZ as u64, E_BAD_RELC),
     ] {
         let (a, s, e, c) = (t[i], t[i + 1], t[i + 2], t[i + 3]);
         if let Some(n) = c {
@@ -591,49 +604,34 @@ fn scan_dynamic_entries(dyn_bytes: &[u8]) -> Result<[Option<u64>; 14], PccElfErr
                 "E_PCC_ELF_INCOMPLETE_RELOC_GROUP",
                 "incomplete reloc group"
             );
-            ensure_elf!(
-                e == Some(abi),
-                "E_PCC_ELF_BAD_RELOC_STRIDE",
-                "bad reloc stride"
-            );
+            ensure_elf!(e == Some(abi), E_REL_STR, "bad reloc stride");
         }
     }
     Ok(t)
 }
-fn symtab_count(sh: &Elf64ShdrFull<'_>, lbl: &str) -> Result<usize, PccElfError> {
+fn symtab_count(sh: &Elf64ShdrFull<'_>, lbl: &str) -> ElfRes<usize> {
     ensure_elf!(
-        to_usize(sh.sh_entsize, "E_PCC_ELF_BAD_SYM_STRIDE", lbl)? == SYM_SZ
-            && sh.data.len().is_multiple_of(SYM_SZ),
-        "E_PCC_ELF_BAD_SYM_STRIDE",
+        to_usize(sh.sh_entsize, E_SYM_STR, lbl)? == SYM_SZ && sh.data.len().is_multiple_of(SYM_SZ),
+        E_SYM_STR,
         "bad {lbl} stride"
     );
     Ok(sh.data.len() / SYM_SZ)
 }
 fn is_glibc_exportable(r: RawSym) -> bool {
-    r.st_shndx_raw != 0
-        && r.st_value != 0
-        && matches!(r.st_info >> 4, STB_GLOBAL | STB_WEAK)
-        && matches!(r.st_other & 3, STV_DEFAULT | STV_PROTECTED)
+    r.shndx != 0
+        && r.val != 0
+        && matches!(r.info >> 4, STB_GLOBAL | STB_WEAK)
+        && matches!(r.other & 3, STV_DEFAULT | STV_PROTECTED)
 }
-fn check_exported_func(
-    sym: ResolvedSym,
-    fn_name: &str,
-    lbl: &str,
-    loaded: bool,
-) -> Result<(), PccElfError> {
-    let (r, bind, ty, vis) = (
-        sym.raw,
-        sym.raw.st_info >> 4,
-        sym.raw.st_info & 0xf,
-        sym.raw.st_other & 3,
-    );
+fn check_exported_func(sym: ResolvedSym, fn_name: &str, lbl: &str, loaded: bool) -> ElfRes<()> {
+    let (r, bind, ty, vis) = (sym.r, sym.r.info >> 4, sym.r.info & 0xf, sym.r.other & 3);
     if loaded && !is_glibc_exportable(r) {
         ensure_elf!(
-            !(r.st_value == 0
+            !(r.val == 0
                 && bind == STB_GLOBAL
                 && ty == STT_FUNC
                 && vis == STV_DEFAULT
-                && r.st_shndx_raw != 0),
+                && r.shndx != 0),
             "E_PCC_ELF_SYMBOL_ZERO_VADDR",
             "`{fn_name}` zero vaddr"
         );
@@ -660,7 +658,7 @@ fn find_sym<'a>(
     lbl: &str,
     mode: StrtabMode<'_, 'a>,
     budget: &mut Budget,
-) -> Result<Option<ResolvedSym>, PccElfError> {
+) -> ElfRes<Option<ResolvedSym>> {
     let (count, shndx_tbl) = (
         symtab_count(st, lbl)?,
         elf.symtab_shndx_by_symtab
@@ -674,18 +672,18 @@ fn find_sym<'a>(
     };
     let (mut hits, mut out) = (0usize, None);
     for idx in 0..count {
-        let raw = read_sym(st.data, idx * SYM_SZ)?;
+        let r = read_sym(st.data, idx * SYM_SZ)?;
         let nm = if strict {
-            Some(stab.req(raw.st_name, idx, lbl)?)
+            Some(stab.req(r.nm, idx, lbl)?)
         } else {
-            stab.opt(raw.st_name)
+            stab.opt(r.nm)
         };
         ensure_elf!(
-            (raw.st_info & 0xf) != STT_GNU_IFUNC,
+            (r.info & 0xf) != STT_GNU_IFUNC,
             if nm == Some(fn_name) {
                 "E_PCC_IFUNC_FORBIDDEN"
             } else {
-                "E_PCC_ELF_IFUNC_FORBIDDEN"
+                E_IFUNC
             },
             "IFUNC in {lbl}[{idx}]"
         );
@@ -695,28 +693,23 @@ fn find_sym<'a>(
         hits += 1;
         ensure_elf!(hits <= 1, "E_PCC_DUPLICATE_SYMBOL", "dup `{fn_name}`");
         ensure_elf!(
-            (raw.st_info >> 4) != STB_WEAK,
+            (r.info >> 4) != STB_WEAK,
             "E_PCC_WEAK_SYMBOL_FORBIDDEN",
             "weak `{fn_name}`"
         );
-        if raw.st_shndx_raw == 0 {
+        if r.shndx == 0 {
             continue;
         }
-        let sec_idx = if raw.st_shndx_raw == SHN_XINDEX {
+        let sec = if r.shndx == SHN_XINDEX {
             shndx_tbl
                 .and_then(|t| idx.checked_mul(4).and_then(|o| read_u32_le(t.data, o)))
-                .ok_or_else(|| elf_err("E_PCC_SYMTAB_INVALID", "missing SHNDX"))?
-                as usize
-        } else if raw.st_shndx_raw >= SHN_LORESERVE {
+                .ok_or_else(|| elf_err(E_SYM_INV, "missing SHNDX"))? as usize
+        } else if r.shndx >= SHN_LORESERVE {
             bail_elf!("E_PCC_SYMBOL_INVALID_SECTION", "reserved section");
         } else {
-            usize::from(raw.st_shndx_raw)
+            usize::from(r.shndx)
         };
-        out = Some(ResolvedSym {
-            sym_idx: idx,
-            sec_idx,
-            raw,
-        });
+        out = Some(ResolvedSym { idx, sec, r });
     }
     Ok(out)
 }
@@ -725,7 +718,7 @@ fn scan_other_ifuncs<'a>(
     skip: usize,
     inc_symtab: bool,
     budget: &mut Budget,
-) -> Result<(), PccElfError> {
+) -> ElfRes<()> {
     for st in elf.sections.iter().filter(|s| {
         s.index != skip && (s.sh_type == SHT_DYNSYM || (inc_symtab && s.sh_type == SHT_SYMTAB))
     }) {
@@ -733,8 +726,8 @@ fn scan_other_ifuncs<'a>(
         budget.charge(c, st.name)?;
         for i in 0..c {
             ensure_elf!(
-                (read_sym(st.data, i * SYM_SZ)?.st_info & 0xf) != STT_GNU_IFUNC,
-                "E_PCC_ELF_IFUNC_FORBIDDEN",
+                (read_sym(st.data, i * SYM_SZ)?.info & 0xf) != STT_GNU_IFUNC,
+                E_IFUNC,
                 "IFUNC in `{}`[{i}]",
                 st.name
             );
@@ -742,47 +735,43 @@ fn scan_other_ifuncs<'a>(
     }
     Ok(())
 }
-fn mapped_slice<'a>(
+#[derive(Clone, Copy)]
+struct MappedView<'a> {
     elf: &'a [u8],
-    loads: &[PtLoadEntry],
-    va: u64,
-    sz: u64,
-    lbl: &str,
-    unm: &str,
-) -> Result<&'a [u8], PccElfError> {
-    let from = |s: &PtLoadEntry| -> Option<&'a [u8]> {
-        (va >= s.p_vaddr && va.checked_add(sz)? <= s.p_vaddr.checked_add(s.p_filesz)?)
-            .then(|| {
-                usize::try_from(s.p_offset.checked_add(va - s.p_vaddr)?)
-                    .ok()
-                    .and_then(|o| elf.get(o..o.checked_add(usize::try_from(sz).ok()?)?))
-            })
-            .flatten()
-    };
-    if sz == 0 {
-        for s in loads {
-            if let Some(sl) = from(s) {
-                ensure_elf!(
-                    (s.p_flags & PF_R) != 0,
-                    "E_PCC_ELF_METADATA_NOT_READABLE",
-                    "{lbl} !PF_R"
-                );
-                return Ok(sl);
+    loads: &'a [PtLoadEntry],
+}
+impl<'a> MappedView<'a> {
+    fn slice(self, va: u64, sz: u64, lbl: &str, unm: &str) -> ElfRes<&'a [u8]> {
+        let from = |s: &PtLoadEntry| -> Option<&'a [u8]> {
+            (va >= s.p_vaddr && va.checked_add(sz)? <= s.p_vaddr.checked_add(s.p_filesz)?)
+                .then(|| {
+                    usize::try_from(s.p_offset.checked_add(va - s.p_vaddr)?)
+                        .ok()
+                        .and_then(|o| self.elf.get(o..o.checked_add(usize::try_from(sz).ok()?)?))
+                })
+                .flatten()
+        };
+        if sz == 0 {
+            for s in self.loads {
+                if let Some(sl) = from(s) {
+                    ensure_elf!((s.p_flags & PF_R) != 0, E_META_RD, "{lbl} !PF_R");
+                    return Ok(sl);
+                }
             }
+            return Err(elf_err(unm, format!("{lbl} unmapped")));
         }
-        return Err(elf_err(unm, format!("{lbl} unmapped")));
-    }
-    match find_containing_pt_load(loads, va, sz, PF_R, 0) {
-        Ok(i) => from(&loads[i]).ok_or_else(|| elf_err(unm, format!("{lbl} > filesz"))),
-        Err(ElfCoreError::SegmentFlagsMismatch)
-            if find_containing_pt_load(loads, va, sz, 0, 0)
-                .ok()
-                .and_then(|i| from(&loads[i]))
-                .is_some() =>
-        {
-            bail_elf!("E_PCC_ELF_METADATA_NOT_READABLE", "{lbl} !PF_R")
+        match find_containing_pt_load(self.loads, va, sz, PF_R, 0) {
+            Ok(i) => from(&self.loads[i]).ok_or_else(|| elf_err(unm, format!("{lbl} > filesz"))),
+            Err(ElfCoreError::SegmentFlagsMismatch)
+                if find_containing_pt_load(self.loads, va, sz, 0, 0)
+                    .ok()
+                    .and_then(|i| from(&self.loads[i]))
+                    .is_some() =>
+            {
+                bail_elf!(E_META_RD, "{lbl} !PF_R")
+            }
+            Err(_) => Err(elf_err(unm, format!("{lbl} unmapped"))),
         }
-        Err(_) => Err(elf_err(unm, format!("{lbl} unmapped"))),
     }
 }
 fn hash_sym_eq(
@@ -790,13 +779,13 @@ fn hash_sym_eq(
     dynstr: &Strtab<'_>,
     cur: usize,
     fn_name: &str,
-) -> Result<bool, PccElfError> {
+) -> ElfRes<bool> {
     let r = read_sym(
         dynsym.data,
         cur.checked_mul(SYM_SZ)
-            .ok_or_else(|| elf_err("E_PCC_SYMTAB_INVALID", "sym idx"))?,
+            .ok_or_else(|| elf_err(E_SYM_INV, "sym idx"))?,
     )?;
-    Ok(is_glibc_exportable(r) && dynstr.req(r.st_name, cur, ".dynsym")? == fn_name)
+    Ok(is_glibc_exportable(r) && dynstr.req(r.nm, cur, ".dynsym")? == fn_name)
 }
 #[derive(Clone, Copy)]
 struct SysvHash<'a> {
@@ -821,61 +810,54 @@ struct GnuHash<'a> {
     tbl: &'a [u8],
 }
 fn check_sysv_hash<'a>(
-    elf: &'a [u8],
-    loads: &[PtLoadEntry],
+    mv: MappedView<'a>,
     va: u64,
     dt_sym: u64,
     nsyms: u64,
-) -> Result<SysvHash<'a>, PccElfError> {
-    let ((bad, ext), hdr) = (
-        (
-            "E_PCC_ELF_BAD_DYNSYM_HASH",
-            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
-        ),
-        mapped_slice(elf, loads, va, 8, "DT_HASH", "E_PCC_ELF_BAD_DYNSYM_HASH")?,
+) -> ElfRes<SysvHash<'a>> {
+    let hdr = mv.slice(va, 8, "DT_HASH", E_BAD_HASH)?;
+    let (nb, nc) = (
+        rd!(u32, hdr, 0, E_BAD_HASH, "nb"),
+        rd!(u32, hdr, 4, E_BAD_HASH, "nc"),
     );
-    let (nb, nc) = (rd!(u32, hdr, 0, bad, "nb"), rd!(u32, hdr, 4, bad, "nc"));
-    ensure_elf!(nb != 0, bad, "nb==0");
-    let len = u64::from(nb)
-        .checked_add(u64::from(nc))
-        .and_then(|w| w.checked_mul(4))
-        .and_then(|b| b.checked_add(8))
-        .ok_or_else(|| elf_err(bad, "ovf"))?;
+    ensure_elf!(nb != 0, E_BAD_HASH, "nb==0");
+    let len = ovf(
+        (u64::from(nb) + u64::from(nc))
+            .checked_mul(4)
+            .and_then(|v| v.checked_add(8)),
+        E_BAD_HASH,
+    )?;
     let (tbl, chains, mut vis) = (
-        mapped_slice(elf, loads, va, len, "DT_HASH", bad)?,
-        woff(8, nb as usize, 4, bad, "chains")?,
+        mv.slice(va, len, "DT_HASH", E_BAD_HASH)?,
+        woff(8, nb as usize, 4, E_BAD_HASH, "chains")?,
         vec![false; nc as usize],
     );
     for b in 0..nb as usize {
-        let i = rd32_at(tbl, 8, b, bad, "b")?;
-        ensure_elf!((nc == 0 && i == 0) || i < nc, bad, "b OOB");
+        let i = rd32_at(tbl, 8, b, E_BAD_HASH, "b")?;
+        ensure_elf!((nc == 0 && i == 0) || i < nc, E_BAD_HASH, "b OOB");
     }
     for c in 0..nc as usize {
-        ensure_elf!(rd32_at(tbl, chains, c, bad, "c")? < nc, bad, "c OOB");
+        ensure_elf!(
+            rd32_at(tbl, chains, c, E_BAD_HASH, "c")? < nc,
+            E_BAD_HASH,
+            "c OOB"
+        );
     }
     for b in 0..nb as usize {
-        let (mut cur, mut steps) = (rd32_at(tbl, 8, b, bad, "b")? as usize, 0usize);
+        let (mut cur, mut steps) = (rd32_at(tbl, 8, b, E_BAD_HASH, "b")? as usize, 0usize);
         while cur != 0 {
-            ensure_elf!(
-                !vis[cur] && steps < nc as usize,
-                "E_PCC_ELF_SYSV_HASH_CYCLE",
-                "cycle"
-            );
+            ensure_elf!(!vis[cur] && steps < nc as usize, E_SYSV_CYC, "cycle");
             vis[cur] = true;
             steps += 1;
-            cur = rd32_at(tbl, chains, cur, bad, "c")? as usize;
+            cur = rd32_at(tbl, chains, cur, E_BAD_HASH, "c")? as usize;
         }
     }
-    ensure_elf!(u64::from(nc) == nsyms, ext, "nchain != dynsym");
-    let _ = mapped_slice(
-        elf,
-        loads,
+    ensure_elf!(u64::from(nc) == nsyms, E_HASH_EXT, "nchain != dynsym");
+    let _ = mv.slice(
         dt_sym,
-        u64::from(nc)
-            .checked_mul(SYM_SZ as u64)
-            .ok_or_else(|| elf_err(ext, "sym"))?,
+        ovf(u64::from(nc).checked_mul(SYM_SZ as u64), E_HASH_EXT)?,
         "DT_SYMTAB",
-        ext,
+        E_HASH_EXT,
     )?;
     Ok(SysvHash {
         vaddr: va,
@@ -886,86 +868,65 @@ fn check_sysv_hash<'a>(
         tbl,
     })
 }
-fn check_gnu_hash<'a>(
-    elf: &'a [u8],
-    loads: &[PtLoadEntry],
-    va: u64,
-    dt_sym: u64,
-    nsyms: u64,
-) -> Result<GnuHash<'a>, PccElfError> {
-    let ((bad, ext), hdr) = (
-        (
-            "E_PCC_ELF_BAD_DYNSYM_HASH",
-            "E_PCC_ELF_DYNSYM_HASH_EXTENT_MISMATCH",
-        ),
-        mapped_slice(
-            elf,
-            loads,
-            va,
-            16,
-            "DT_GNU_HASH",
-            "E_PCC_ELF_BAD_DYNSYM_HASH",
-        )?,
-    );
+fn check_gnu_hash<'a>(mv: MappedView<'a>, va: u64, dt_sym: u64, nsyms: u64) -> ElfRes<GnuHash<'a>> {
+    let hdr = mv.slice(va, 16, "DT_GNU_HASH", E_BAD_HASH)?;
     let (nb, so, bs, bsh) = (
-        rd!(u32, hdr, 0, bad, "nb"),
-        rd!(u32, hdr, 4, bad, "so"),
-        rd!(u32, hdr, 8, bad, "bs"),
-        rd!(u32, hdr, 12, bad, "bsh"),
+        rd!(u32, hdr, 0, E_BAD_HASH, "nb"),
+        rd!(u32, hdr, 4, E_BAD_HASH, "so"),
+        rd!(u32, hdr, 8, E_BAD_HASH, "bs"),
+        rd!(u32, hdr, 12, E_BAD_HASH, "bsh"),
     );
     ensure_elf!(
         bs != 0 && bs.is_power_of_two() && bsh < 32 && nb != 0,
-        bad,
+        E_BAD_HASH,
         "gnu hdr"
     );
-    let b_u64 = u64::from(bs)
-        .checked_mul(8)
-        .and_then(|b| b.checked_add(16))
-        .ok_or_else(|| elf_err(bad, "b"))?;
-    let c_u64 = u64::from(nb)
-        .checked_mul(4)
-        .and_then(|b| b_u64.checked_add(b))
-        .ok_or_else(|| elf_err(bad, "c"))?;
-    let pfx = mapped_slice(elf, loads, va, c_u64, "DT_GNU_HASH", bad)?;
-    ensure_elf!(u64::from(so) <= nsyms, ext, "so > nsyms");
+    let b_u64 = ovf(
+        u64::from(bs).checked_mul(8).and_then(|v| v.checked_add(16)),
+        E_BAD_HASH,
+    )?;
+    let c_u64 = ovf(
+        u64::from(nb)
+            .checked_mul(4)
+            .and_then(|v| b_u64.checked_add(v)),
+        E_BAD_HASH,
+    )?;
+    let pfx = mv.slice(va, c_u64, "DT_GNU_HASH", E_BAD_HASH)?;
+    ensure_elf!(u64::from(so) <= nsyms, E_HASH_EXT, "so > nsyms");
     let hashed = nsyms - u64::from(so);
-    let len = hashed
-        .checked_mul(4)
-        .and_then(|c| c_u64.checked_add(c))
-        .ok_or_else(|| elf_err(bad, "len"))?;
+    let len = ovf(
+        hashed.checked_mul(4).and_then(|v| c_u64.checked_add(v)),
+        E_BAD_HASH,
+    )?;
     let (tbl, _, b_rel, c_rel, mut vis) = (
-        mapped_slice(elf, loads, va, len, "DT_GNU_HASH", ext)?,
-        mapped_slice(
-            elf,
-            loads,
+        mv.slice(va, len, "DT_GNU_HASH", E_HASH_EXT)?,
+        mv.slice(
             dt_sym,
-            nsyms
-                .checked_mul(SYM_SZ as u64)
-                .ok_or_else(|| elf_err(ext, "sym"))?,
+            ovf(nsyms.checked_mul(SYM_SZ as u64), E_HASH_EXT)?,
             "DT_SYMTAB",
-            ext,
+            E_HASH_EXT,
         )?,
-        to_usize(b_u64, bad, "b")?,
-        to_usize(c_u64, bad, "c")?,
-        vec![false; to_usize(hashed, bad, "h")?],
+        to_usize(b_u64, E_BAD_HASH, "b")?,
+        to_usize(c_u64, E_BAD_HASH, "c")?,
+        vec![false; to_usize(hashed, E_BAD_HASH, "h")?],
     );
     for b in 0..nb as usize {
-        let si = rd32_at(pfx, b_rel, b, bad, "gb")?;
+        let si = rd32_at(pfx, b_rel, b, E_BAD_HASH, "gb")?;
         if si == 0 {
             continue;
         }
-        ensure_elf!(si >= so, bad, "gb < so");
-        ensure_elf!(u64::from(si) < nsyms, ext, "gb >= nsyms");
+        ensure_elf!(si >= so, E_BAD_HASH, "gb < so");
+        ensure_elf!(u64::from(si) < nsyms, E_HASH_EXT, "gb >= nsyms");
         for ci in u64::from(si - so).. {
             ensure_elf!(
                 u64::from(so).checked_add(ci).is_some_and(|c| c < nsyms),
-                ext,
+                E_HASH_EXT,
                 "no stop bit"
             );
-            let i = to_usize(ci, ext, "ci")?;
-            ensure_elf!(!vis[i], bad, "overlap");
+            let i = to_usize(ci, E_HASH_EXT, "ci")?;
+            ensure_elf!(!vis[i], E_BAD_HASH, "overlap");
             vis[i] = true;
-            if (rd32_at(tbl, c_rel, i, ext, "gc")? & 1) != 0 {
+            if (rd32_at(tbl, c_rel, i, E_HASH_EXT, "gc")? & 1) != 0 {
                 break;
             }
         }
@@ -990,24 +951,20 @@ fn check_hash_lookup(
     dynstr: &Strtab<'_>,
     fn_name: &str,
     exp: usize,
-) -> Result<(), PccElfError> {
-    let bad = "E_PCC_ELF_BAD_DYNSYM_HASH";
+) -> ElfRes<()> {
     if let Some(s) = sysv {
-        let (mut cur, mut steps, mut found) = (
-            rd32_at(
-                s.tbl,
-                8,
-                (elf_sysv_hash(fn_name.as_bytes()) % s.nb) as usize,
-                bad,
-                "h",
-            )? as usize,
-            0usize,
-            None,
-        );
+        let mut cur = rd32_at(
+            s.tbl,
+            8,
+            (elf_sysv_hash(fn_name.as_bytes()) % s.nb) as usize,
+            E_BAD_HASH,
+            "h",
+        )? as usize;
+        let (mut steps, mut found) = (0usize, None);
         while cur != 0 {
             ensure_elf!(
                 steps < s.nc as usize && cur < s.nc as usize,
-                "E_PCC_ELF_SYSV_HASH_CYCLE",
+                E_SYSV_CYC,
                 "cycle"
             );
             steps += 1;
@@ -1015,35 +972,24 @@ fn check_hash_lookup(
                 found = Some(cur);
                 break;
             }
-            cur = rd32_at(s.tbl, s.chains, cur, bad, "c")? as usize;
+            cur = rd32_at(s.tbl, s.chains, cur, E_BAD_HASH, "c")? as usize;
         }
-        ensure_elf!(
-            found == Some(exp),
-            "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
-            "DT_HASH mismatch"
-        );
+        ensure_elf!(found == Some(exp), E_HASH_MIS, "DT_HASH mismatch");
     }
     if let Some(g) = gnu {
         let (h, mut found) = (elf_gnu_hash(fn_name.as_bytes()), None);
         let mask = (1u64 << (h % 64)) | (1u64 << ((h >> g.bsh) % 64));
-        if (rd!(
-            u64,
-            g.tbl,
-            woff(
-                16,
-                ((h / 64) as usize) & (g.bs as usize - 1),
-                8,
-                "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
-                "bloom"
-            )?,
-            bad,
-            "bloom"
-        ) & mask)
-            == mask
-        {
-            let mut si = rd32_at(g.tbl, g.b_rel, (h % g.nb) as usize, bad, "gb")?;
+        let bloom_off = woff(
+            16,
+            ((h / 64) as usize) & (g.bs as usize - 1),
+            8,
+            E_HASH_MIS,
+            "bloom",
+        )?;
+        if (rd!(u64, g.tbl, bloom_off, E_BAD_HASH, "bloom") & mask) == mask {
+            let mut si = rd32_at(g.tbl, g.b_rel, (h % g.nb) as usize, E_BAD_HASH, "gb")?;
             while si != 0 && si >= g.so && u64::from(si) < g.nsyms {
-                let cv = rd32_at(g.tbl, g.c_rel, (si - g.so) as usize, bad, "gc")?;
+                let cv = rd32_at(g.tbl, g.c_rel, (si - g.so) as usize, E_BAD_HASH, "gc")?;
                 if (cv & !1) == (h & !1) && hash_sym_eq(dynsym, dynstr, si as usize, fn_name)? {
                     found = Some(si as usize);
                     break;
@@ -1051,17 +997,11 @@ fn check_hash_lookup(
                 if (cv & 1) != 0 {
                     break;
                 }
-                let Some(next) = si.checked_add(1) else {
-                    break;
-                };
+                let Some(next) = si.checked_add(1) else { break };
                 si = next;
             }
         }
-        ensure_elf!(
-            found == Some(exp),
-            "E_PCC_ELF_HASH_LOOKUP_MISMATCH",
-            "DT_GNU_HASH mismatch"
-        );
+        ensure_elf!(found == Some(exp), E_HASH_MIS, "DT_GNU_HASH mismatch");
     }
     Ok(())
 }
@@ -1086,7 +1026,7 @@ impl RelocDestPolicy {
             protected,
         }
     }
-    fn check(&self, sp: Span) -> Result<(), PccElfError> {
+    fn check(&self, sp: Span) -> ElfRes<()> {
         let i = self.writable.partition_point(|s| s.0 <= sp.0);
         ensure_elf!(
             i > 0 && self.writable[i - 1].contains(sp),
@@ -1116,10 +1056,10 @@ fn scan_reloc_table(
     pfx: Option<(u64, &'static str)>,
     budget: &mut Budget,
     lbl: &str,
-) -> Result<(), PccElfError> {
+) -> ElfRes<()> {
     ensure_elf!(
         ent == abi && tbl.len().is_multiple_of(abi),
-        "E_PCC_ELF_BAD_RELOC_STRIDE",
+        E_REL_STR,
         "bad reloc stride `{lbl}`"
     );
     let pref = match pfx {
@@ -1156,14 +1096,12 @@ fn scan_reloc_table(
                 "r_sym OOB"
             );
             ensure_elf!(
-                (read_sym(st.data, r_sym as usize * SYM_SZ)?.st_info & 0xf) != STT_GNU_IFUNC,
+                (read_sym(st.data, r_sym as usize * SYM_SZ)?.info & 0xf) != STT_GNU_IFUNC,
                 "E_PCC_ELF_RESOLVER_RELOCATION",
                 "IFUNC reloc"
             );
         }
-        let end = off
-            .checked_add(w)
-            .ok_or_else(|| elf_err("E_PCC_ELF_RELOC_OVERFLOW", lbl))?;
+        let end = ovf(off.checked_add(w), "E_PCC_ELF_RELOC_OVERFLOW")?;
         if let Some((fs, fe)) = fn_ov {
             ensure_elf!(
                 !(w > 0 && off < fe && end > fs),
@@ -1190,7 +1128,7 @@ fn scan_sec_reloc(
     fn_ov: Option<(u64, u64)>,
     pol: Option<&RelocDestPolicy>,
     budget: &mut Budget,
-) -> Result<(), PccElfError> {
+) -> ElfRes<()> {
     let abi = match r.sh_type {
         SHT_RELA => RELA_SZ,
         SHT_REL => REL_SZ,
@@ -1198,7 +1136,7 @@ fn scan_sec_reloc(
     };
     scan_reloc_table(
         r.data,
-        to_usize(r.sh_entsize, "E_PCC_ELF_BAD_RELOC_STRIDE", r.name)?,
+        to_usize(r.sh_entsize, E_REL_STR, r.name)?,
         abi,
         elf.sections
             .get(r.sh_link as usize)
@@ -1210,31 +1148,17 @@ fn scan_sec_reloc(
         r.name,
     )
 }
-fn extract_elf_inner(
-    elf: &[u8],
-    fn_name: &str,
-    max: usize,
-    loader_only: bool,
-) -> Result<ExtractedSymbolText, PccElfError> {
-    let (p, loads) = parse_and_audit_phdrs(elf, fn_name, loader_only)?;
+type SymText = ExtractedSymbolText;
+pub fn extract_elf_symbol_text(elf: &[u8], fn_name: &str) -> ElfRes<SymText> {
+    extract_elf_symbol_text_with_max_bytes(elf, fn_name, MAX_PCC_TEXT_BYTES)
+}
+pub fn extract_elf_symbol_text_with_max_bytes(elf: &[u8], f: &str, m: usize) -> ElfRes<SymText> {
+    let (p, loads) = parse_and_audit_phdrs(elf, f, false)?;
     if matches!(p.e_type, ET_DYN | ET_EXEC) {
-        extract_loader_view(elf, &p, &loads, fn_name, max)
+        extract_loader_view(elf, &p, &loads, f, m)
     } else {
-        extract_relocatable(&p, fn_name, max)
+        extract_relocatable(&p, f, m)
     }
-}
-pub fn extract_elf_symbol_text(
-    elf: &[u8],
-    fn_name: &str,
-) -> Result<ExtractedSymbolText, PccElfError> {
-    extract_elf_inner(elf, fn_name, MAX_PCC_TEXT_BYTES, false)
-}
-pub fn extract_elf_symbol_text_with_max_bytes(
-    elf: &[u8],
-    fn_name: &str,
-    max: usize,
-) -> Result<ExtractedSymbolText, PccElfError> {
-    extract_elf_inner(elf, fn_name, max, false)
 }
 fn finish_extracted(
     fn_name: &str,
@@ -1244,7 +1168,7 @@ fn finish_extracted(
     file_offset: u64,
     vaddr: u64,
     raw: &[u8],
-) -> Result<ExtractedSymbolText, PccElfError> {
+) -> ElfRes<SymText> {
     ensure_elf!(sz != 0, "E_PCC_SYMBOL_EMPTY", "empty `{fn_name}`");
     ensure_elf!(
         sz <= max as u64,
@@ -1272,16 +1196,29 @@ fn finish_extracted(
 }
 pub fn extract_elf_dynamic_symbol_text_loader_view_only(
     elf: &[u8],
-    fn_name: &str,
-    max: usize,
-) -> Result<ExtractedSymbolText, PccElfError> {
-    extract_elf_inner(elf, fn_name, max, true)
+    f: &str,
+    m: usize,
+) -> ElfRes<SymText> {
+    let (p, loads) = parse_and_audit_phdrs(elf, f, true)?;
+    extract_loader_view(elf, &p, &loads, f, m)
+}
+fn overlap_code(loads: &[PtLoadEntry]) -> &'static str {
+    if loads.windows(2).any(|w| w[1].p_vaddr < w[0].p_vaddr) {
+        return "E_PCC_ELF_PT_LOAD_UNORDERED";
+    }
+    if loads
+        .windows(2)
+        .any(|w| w[0].p_vaddr.saturating_add(w[0].p_memsz) > w[1].p_vaddr)
+    {
+        return "E_PCC_OVERLAPPING_PT_LOAD";
+    }
+    "E_PCC_ELF_PAGE_OVERLAP"
 }
 fn parse_and_audit_phdrs<'a>(
     elf_bytes: &'a [u8],
     fn_name: &str,
     loader_only: bool,
-) -> Result<(Elf64Parsed<'a>, Vec<PtLoadEntry>), PccElfError> {
+) -> ElfRes<(Elf64Parsed<'a>, Vec<PtLoadEntry>)> {
     ensure_elf!(
         !fn_name.trim().is_empty(),
         "E_PCC_INVALID_FN",
@@ -1345,23 +1282,13 @@ fn parse_and_audit_phdrs<'a>(
     ensure_elf!(stacks <= 1, "E_PCC_DUPLICATE_GNU_STACK", "dup PT_GNU_STACK");
     validate_pt_load_geometry(&loads, elf_bytes.len() as u64).map_err(|e| match e {
         ElfCoreError::SegmentWxViolation => elf_err("E_PCC_WX_SEGMENT", "W+X"),
-        ElfCoreError::SegmentFileOutOfBounds => elf_err("E_PCC_NOT_ELF64", "PT_LOAD OOB"),
+        ElfCoreError::SegmentFileOutOfBounds => elf_err(E_NOT_ELF, "PT_LOAD OOB"),
         ElfCoreError::SegmentPageCongruenceViolation => {
             elf_err("E_PCC_ELF_PAGE_CONGRUENCE", "page congruence")
         }
-        ElfCoreError::SegmentUnsortedOrPageOverlap => elf_err(
-            if loads.windows(2).any(|w| w[1].p_vaddr < w[0].p_vaddr) {
-                "E_PCC_ELF_PT_LOAD_UNORDERED"
-            } else if loads
-                .windows(2)
-                .any(|w| w[0].p_vaddr.saturating_add(w[0].p_memsz) > w[1].p_vaddr)
-            {
-                "E_PCC_OVERLAPPING_PT_LOAD"
-            } else {
-                "E_PCC_ELF_PAGE_OVERLAP"
-            },
-            "PT_LOAD layout",
-        ),
+        ElfCoreError::SegmentUnsortedOrPageOverlap => {
+            elf_err(overlap_code(&loads), "PT_LOAD layout")
+        }
         other => elf_err(LVM, format!("PT_LOAD: {other:?}")),
     })?;
     ensure_elf!(
@@ -1381,10 +1308,17 @@ fn extract_loader_view(
     loads: &[PtLoadEntry],
     fn_name: &str,
     max: usize,
-) -> Result<ExtractedSymbolText, PccElfError> {
-    let lvm = |m: &str| elf_err(LVM, m);
+) -> ElfRes<ExtractedSymbolText> {
+    let (mv, lvm, secs) = (
+        MappedView {
+            elf: elf_bytes,
+            loads,
+        },
+        |m: &str| elf_err(LVM, m),
+        &elf.sections,
+    );
     ensure_elf!(!elf.phdrs.is_empty(), LVM, "missing phdrs");
-    for s in &elf.sections {
+    for s in secs {
         if s.sh_size > 0 {
             ensure_elf!(
                 !(matches!(s.name, ".init_array" | ".preinit_array" | ".init")
@@ -1398,7 +1332,7 @@ fn extract_loader_view(
                 "fini"
             );
         }
-        ensure_elf!(s.sh_type != SHT_RELR, "E_PCC_RELR_FORBIDDEN", "SHT_RELR");
+        ensure_elf!(s.sh_type != SHT_RELR, E_RELR, "SHT_RELR");
         ensure_elf!(
             !matches!(s.sh_type, 0x6fff_fffd..=0x6fff_ffff),
             "E_PCC_ELF_UNSUPPORTED_VERSION_META",
@@ -1419,45 +1353,31 @@ fn extract_loader_view(
     ensure_elf!(dph.p_memsz == dph.p_filesz, LVM, "PT_DYNAMIC memsz!=filesz");
     let dsl = u64_slice(elf_bytes, dph.p_offset, dph.p_filesz, LVM, "PT_DYNAMIC")?;
     ensure_elf!(
-        mapped_slice(
-            elf_bytes,
-            loads,
-            dph.p_vaddr,
-            dph.p_filesz,
-            "PT_DYNAMIC",
-            LVM
-        )? == dsl,
+        mv.slice(dph.p_vaddr, dph.p_filesz, "PT_DYNAMIC", LVM)? == dsl,
         LVM,
         "PT_DYNAMIC split-view"
     );
     let di = scan_dynamic_entries(dsl)?;
-    for s in elf
-        .sections
+    for s in secs
         .iter()
         .filter(|s| s.sh_type == SHT_DYNAMIC && !s.data.is_empty())
     {
         let _ = scan_dynamic_entries(s.data)?;
     }
-    let dynsym = elf
-        .sections
+    let dynsym = secs
         .iter()
         .find(|s| s.sh_type == SHT_DYNSYM)
-        .ok_or_else(|| elf_err("E_PCC_DYNSYM_MISSING", "missing .dynsym"))?;
+        .ok_or_else(|| elf_err(E_DYNSYM, "missing .dynsym"))?;
     let (dt_sym, dt_str, dt_strsz, dynstr) = (
         di[2].ok_or_else(|| lvm("DT_SYMTAB"))?,
         di[3].ok_or_else(|| lvm("DT_STRTAB"))?,
         di[4]
             .filter(|&s| s > 0)
-            .ok_or_else(|| elf_err("E_PCC_ELF_DYNSTR_EXTENT_MISMATCH", "DT_STRSZ"))?,
-        elf.sections
-            .get(dynsym.sh_link as usize)
+            .ok_or_else(|| elf_err(E_DYNSTR_EXT, "DT_STRSZ"))?,
+        secs.get(dynsym.sh_link as usize)
             .ok_or_else(|| lvm("sh_link OOB"))?,
     );
-    ensure_elf!(
-        dynstr.sh_type == SHT_STRTAB,
-        "E_PCC_STRTAB_MISSING",
-        "not STRTAB"
-    );
+    ensure_elf!(dynstr.sh_type == SHT_STRTAB, E_STRTAB, "not STRTAB");
     ensure_elf!(
         dynsym.sh_addr == dt_sym && dynstr.sh_addr == dt_str,
         LVM,
@@ -1465,27 +1385,19 @@ fn extract_loader_view(
     );
     ensure_elf!(
         dynstr.sh_size == dt_strsz
-            && elf
-                .sections
+            && secs
                 .iter()
                 .filter(|s| s.name == ".dynstr")
                 .all(|s| s.sh_addr == dt_str && s.sh_size == dt_strsz),
-        "E_PCC_ELF_DYNSTR_EXTENT_MISMATCH",
+        E_DYNSTR_EXT,
         "DT_STRSZ"
     );
     let (nsyms, m_dynstr) = (
         symtab_count(dynsym, ".dynsym")? as u64,
-        mapped_slice(
-            elf_bytes,
-            loads,
-            dt_str,
-            dt_strsz,
-            "DT_STRTAB",
-            "E_PCC_ELF_DYNSTR_EXTENT_MISMATCH",
-        )?,
+        mv.slice(dt_str, dt_strsz, "DT_STRTAB", E_DYNSTR_EXT)?,
     );
     ensure_elf!(
-        mapped_slice(elf_bytes, loads, dt_sym, dynsym.sh_size, "DT_SYMTAB", LVM)? == dynsym.data
+        mv.slice(dt_sym, dynsym.sh_size, "DT_SYMTAB", LVM)? == dynsym.data
             && m_dynstr == dynstr.data,
         LVM,
         "section != mapped"
@@ -1497,17 +1409,13 @@ fn extract_loader_view(
     );
     let (sysv, gnu, v_dynstr, mut sym_b) = (
         di[0]
-            .map(|v| check_sysv_hash(elf_bytes, loads, v, dt_sym, nsyms))
+            .map(|v| check_sysv_hash(mv, v, dt_sym, nsyms))
             .transpose()?,
         di[1]
-            .map(|v| check_gnu_hash(elf_bytes, loads, v, dt_sym, nsyms))
+            .map(|v| check_gnu_hash(mv, v, dt_sym, nsyms))
             .transpose()?,
         Strtab::new(m_dynstr),
-        Budget::new(
-            elf.file_len / SYM_SZ,
-            "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED",
-            "symbols",
-        ),
+        Budget::symtab(elf.file_len),
     );
     let dsym = find_sym(
         elf,
@@ -1517,17 +1425,15 @@ fn extract_loader_view(
         StrtabMode::Strict(&v_dynstr),
         &mut sym_b,
     )?
-    .ok_or_else(|| elf_err("E_PCC_DYNSYM_MISSING", format!("`{fn_name}` missing")))?;
+    .ok_or_else(|| elf_err(E_DYNSYM, format!("`{fn_name}` missing")))?;
     check_exported_func(dsym, fn_name, ".dynsym", true)?;
-    check_hash_lookup(sysv, gnu, dynsym, &v_dynstr, fn_name, dsym.sym_idx)?;
+    check_hash_lookup(sysv, gnu, dynsym, &v_dynstr, fn_name, dsym.idx)?;
     let (sec, fs, fsz) = (
-        elf.sections
-            .get(dsym.sec_idx)
-            .ok_or_else(|| lvm("sec OOB"))?,
-        dsym.raw.st_value,
-        dsym.raw.st_size,
+        secs.get(dsym.sec).ok_or_else(|| lvm("sec OOB"))?,
+        dsym.r.val,
+        dsym.r.sz,
     );
-    let fe = fs.checked_add(fsz).ok_or_else(|| lvm("sym ovf"))?;
+    let fe = ovf(fs.checked_add(fsz), LVM)?;
     let eseg = find_containing_pt_load(loads, fs, fsz, PF_X, PF_W)
         .ok()
         .map(|i| loads[i])
@@ -1537,17 +1443,14 @@ fn extract_loader_view(
                 .is_some_and(|e| fs >= s.p_vaddr && fe <= e)
         })
         .ok_or_else(|| lvm("not in W^X exec PT_LOAD"))?;
-    let foff = eseg
-        .p_offset
-        .checked_add(fs - eseg.p_vaddr)
-        .ok_or_else(|| lvm("foff"))?;
+    let foff = ovf(eseg.p_offset.checked_add(fs - eseg.p_vaddr), LVM)?;
     let (lbytes, mut cache) = (
         u64_slice(elf_bytes, foff, fsz, LVM, "PT_LOAD symbol")?,
         StrtabCache::new(elf.file_len),
     );
     let result = finish_extracted(fn_name, sec, fsz, max, foff, fs, lbytes)?;
     cache.insert(dynstr, v_dynstr)?;
-    for ssec in elf.sections.iter().filter(|s| s.sh_type == SHT_SYMTAB) {
+    for ssec in secs.iter().filter(|s| s.sh_type == SHT_SYMTAB) {
         if let Some(s) = find_sym(
             elf,
             ssec,
@@ -1558,7 +1461,7 @@ fn extract_loader_view(
         )? {
             check_exported_func(s, fn_name, ssec.name, true)?;
             ensure_elf!(
-                s.raw.st_value == fs && s.raw.st_size == fsz && s.sec_idx == dsym.sec_idx,
+                s.r.val == fs && s.r.sz == fsz && s.sec == dsym.sec,
                 LVM,
                 ".symtab != .dynsym"
             );
@@ -1571,8 +1474,7 @@ fn extract_loader_view(
     ensure_elf!(
         sec.sh_offset.checked_add(srel) == Some(foff)
             && u64_slice(sec.data, srel, fsz, LVM, sec.name)? == lbytes
-            && elf
-                .sections
+            && secs
                 .iter()
                 .filter(|o| o.index != sec.index
                     && o.sh_type != SHT_NOBITS
@@ -1582,8 +1484,8 @@ fn extract_loader_view(
         LVM,
         "PT_LOAD != .text or overlap"
     );
-    let dyn_sp = Span::from_len(dph.p_vaddr, dph.p_memsz, "PT_DYNAMIC")?
-        .ok_or_else(|| lvm("empty PT_DYNAMIC"))?;
+    let dyn_sp =
+        Span::from_len(dph.p_vaddr, dph.p_memsz)?.ok_or_else(|| lvm("empty PT_DYNAMIC"))?;
     let cont = loads
         .iter()
         .find(|p| {
@@ -1605,16 +1507,12 @@ fn extract_loader_view(
     let writable: Vec<Span> = loads
         .iter()
         .filter(|p| (p.p_flags & PF_W) != 0 && (p.p_flags & PF_X) == 0)
-        .filter_map(|p| Span::from_len(p.p_vaddr, p.p_memsz, "PT_LOAD").transpose())
-        .collect::<Result<_, _>>()?;
+        .filter_map(|p| Span::from_len(p.p_vaddr, p.p_memsz).transpose())
+        .collect::<ElfRes<_>>()?;
     let (mut meta, sym_len, ph_end) = (
-        Vec::with_capacity(elf.sections.len() + 16),
-        nsyms
-            .checked_mul(SYM_SZ as u64)
-            .ok_or_else(|| lvm("DT_SYMTAB ovf"))?,
-        elf.e_phoff
-            .checked_add(elf.phdr_table_bytes)
-            .ok_or_else(|| lvm("phdr end"))?,
+        Vec::with_capacity(secs.len() + 16),
+        ovf(nsyms.checked_mul(SYM_SZ as u64), LVM)?,
+        ovf(elf.e_phoff.checked_add(elf.phdr_table_bytes), LVM)?,
     );
     for (a, l) in [
         di[6].zip(di[7]),
@@ -1627,14 +1525,13 @@ fn extract_loader_view(
     .into_iter()
     .flatten()
     .chain(
-        elf.sections
-            .iter()
+        secs.iter()
             .filter(|r| {
                 matches!(r.sh_type, SHT_RELA | SHT_REL) && (r.sh_flags & 2) != 0 && r.sh_size > 0
             })
             .map(|r| (r.sh_addr, r.sh_size)),
     ) {
-        if let Some(sp) = Span::from_len(a, l, "meta")? {
+        if let Some(sp) = Span::from_len(a, l)? {
             meta.push(sp);
         }
     }
@@ -1644,24 +1541,18 @@ fn extract_loader_view(
     ] {
         for p in loads.iter().filter(|_| f0 < f1) {
             let (sf1, mo, ms) = (
-                p.p_offset
-                    .checked_add(p.p_filesz)
-                    .ok_or_else(|| lvm("filesz"))?,
+                ovf(p.p_offset.checked_add(p.p_filesz), LVM)?,
                 p.p_offset & !PAGE_MASK,
                 p.p_vaddr & !PAGE_MASK,
             );
             if chk_r && mo <= f0 && f1 <= sf1 {
-                ensure_elf!(
-                    (p.p_flags & PF_R) != 0,
-                    "E_PCC_ELF_METADATA_NOT_READABLE",
-                    "Phdr !PF_R"
-                );
+                ensure_elf!((p.p_flags & PF_R) != 0, E_META_RD, "Phdr !PF_R");
             }
             let (os, oe) = (f0.max(mo), f1.min(sf1));
             if os < oe {
                 meta.extend(Span::new(
-                    ms.checked_add(os - mo).ok_or_else(|| lvm("va"))?,
-                    ms.checked_add(oe - mo).ok_or_else(|| lvm("va"))?,
+                    ovf(ms.checked_add(os - mo), LVM)?,
+                    ovf(ms.checked_add(oe - mo), LVM)?,
                 ));
             }
         }
@@ -1675,23 +1566,19 @@ fn extract_loader_view(
     meta.push(dyn_sp);
     let (pol, mut r_b, fn_ov) = (
         RelocDestPolicy::new(writable, meta),
-        Budget::new(
-            elf.file_len.saturating_mul(2),
-            "E_PCC_ELF_RELOC_BUDGET_EXCEEDED",
-            "relocs",
-        ),
+        Budget::reloc(elf.file_len),
         Some((fs, fe)),
     );
     for (i, abi, lbl, ce) in [
-        (6usize, RELA_SZ, "DT_RELA", "E_PCC_ELF_BAD_RELACOUNT"),
-        (10, REL_SZ, "DT_REL", "E_PCC_ELF_BAD_RELCOUNT"),
+        (6usize, RELA_SZ, "DT_RELA", E_BAD_RELAC),
+        (10, REL_SZ, "DT_REL", E_BAD_RELC),
     ] {
         if let (Some(a), Some(s)) = (di[i], di[i + 1].filter(|&s| s > 0)) {
             scan_reloc_table(
-                mapped_slice(elf_bytes, loads, a, s, lbl, LVM)?,
+                mv.slice(a, s, lbl, LVM)?,
                 to_usize(
-                    di[i + 2].ok_or_else(|| elf_err("E_PCC_ELF_BAD_RELOC_STRIDE", lbl))?,
-                    "E_PCC_ELF_BAD_RELOC_STRIDE",
+                    di[i + 2].ok_or_else(|| elf_err(E_REL_STR, lbl))?,
+                    E_REL_STR,
                     lbl,
                 )?,
                 abi,
@@ -1704,7 +1591,7 @@ fn extract_loader_view(
             )?;
         }
     }
-    for rsec in &elf.sections {
+    for rsec in secs {
         scan_sec_reloc(elf, rsec, fn_ov, Some(&pol), &mut r_b)?;
     }
     Ok(result)
@@ -1713,7 +1600,7 @@ fn extract_relocatable(
     elf: &Elf64Parsed<'_>,
     fn_name: &str,
     max: usize,
-) -> Result<ExtractedSymbolText, PccElfError> {
+) -> ElfRes<ExtractedSymbolText> {
     let symtab = elf
         .sections
         .iter()
@@ -1721,16 +1608,8 @@ fn extract_relocatable(
         .ok_or_else(|| elf_err("E_PCC_SYMTAB_MISSING", "ET_REL missing .symtab"))?;
     let (mut cache, mut sym_b, mut rel_b) = (
         StrtabCache::new(elf.file_len),
-        Budget::new(
-            elf.file_len / SYM_SZ,
-            "E_PCC_ELF_SYMTAB_BUDGET_EXCEEDED",
-            "symbols",
-        ),
-        Budget::new(
-            elf.file_len.saturating_mul(2),
-            "E_PCC_ELF_RELOC_BUDGET_EXCEEDED",
-            "relocs",
-        ),
+        Budget::symtab(elf.file_len),
+        Budget::reloc(elf.file_len),
     );
     let sym = find_sym(
         elf,
@@ -1745,24 +1624,16 @@ fn extract_relocatable(
     scan_other_ifuncs(elf, symtab.index, true, &mut sym_b)?;
     let sec = elf
         .sections
-        .get(sym.sec_idx)
+        .get(sym.sec)
         .ok_or_else(|| elf_err("E_PCC_SYMBOL_INVALID_SECTION", "sec OOB"))?;
-    let slice = u64_slice(
-        sec.data,
-        sym.raw.st_value,
-        sym.raw.st_size,
-        "E_PCC_SYMBOL_OOB",
-        fn_name,
-    )?;
+    let slice = u64_slice(sec.data, sym.r.val, sym.r.sz, "E_PCC_SYMBOL_OOB", fn_name)?;
     for r in &elf.sections {
-        ensure_elf!(r.sh_type != SHT_RELR, "E_PCC_RELR_FORBIDDEN", "SHT_RELR");
+        ensure_elf!(r.sh_type != SHT_RELR, E_RELR, "SHT_RELR");
         scan_sec_reloc(
             elf,
             r,
-            (r.sh_info as usize == sym.sec_idx).then_some((
-                sym.raw.st_value,
-                sym.raw.st_value.saturating_add(sym.raw.st_size),
-            )),
+            (r.sh_info as usize == sym.sec)
+                .then_some((sym.r.val, sym.r.val.saturating_add(sym.r.sz))),
             None,
             &mut rel_b,
         )?;
@@ -1770,12 +1641,10 @@ fn extract_relocatable(
     finish_extracted(
         fn_name,
         sec,
-        sym.raw.st_size,
+        sym.r.sz,
         max,
-        sec.sh_offset
-            .checked_add(sym.raw.st_value)
-            .ok_or_else(|| elf_err("E_PCC_SYMBOL_OOB", "foff"))?,
-        sym.raw.st_value,
+        ovf(sec.sh_offset.checked_add(sym.r.val), "E_PCC_SYMBOL_OOB")?,
+        sym.r.val,
         slice,
     )
 }

@@ -60,6 +60,7 @@ pub use receipt::{
     StatementAuthorityPolicy, UntrustedReceipt, VerificationDepth,
     CERTIFIED_BOUND_COMMITMENT_DOMAIN, RELEASE_RECEIPT_SCHEMA,
 };
+pub(crate) type RRes<T> = Result<T, ReleaseDenial>;
 pub(crate) fn dn(code: &'static str, msg: impl Into<String>) -> ReleaseDenial {
     ReleaseDenial::new(code, msg)
 }

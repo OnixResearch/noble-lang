@@ -1,6 +1,7 @@
 use crate::{
     loader_image::{verify_lms_signed_dossier_approval, UntrustedLmsDossierApproval},
-    pcc_elf::PccElfError,
+    pcc_elf::{ElfRes, PccElfError},
+    pcc_err as cli_err,
     pcc_report::{
         parse_require_kernel_spec, run_check_claim_registry, run_verify_static_pvh_entry,
         CheckClaimRegistryArgs, VerifyStaticPvhEntryArgs,
@@ -20,19 +21,15 @@ use crate::{
     },
     strict_json::{parse_strict_json_as, parse_strict_json_mapped},
 };
+use serde_json::{json, Value as Jv};
 use std::path::PathBuf;
 pub const E_CLI_UNKNOWN_FLAG: &str = "E_CLI_UNKNOWN_FLAG";
-fn cli_err(code: &'static str, msg: impl Into<String>) -> PccElfError {
-    PccElfError::new(code, msg.into())
-}
+const E_U: &str = "E_USAGE";
+const E_JP: &str = "E_LMS_JSON_PARSE";
 fn lms_e(e: LmsError) -> PccElfError {
     PccElfError::new(e.code, e.message)
 }
-fn collect_flag_vals(
-    args: &[String],
-    flag: &str,
-    singleton: bool,
-) -> Result<Vec<String>, PccElfError> {
+fn collect_flag_vals(args: &[String], flag: &str, singleton: bool) -> ElfRes<Vec<String>> {
     let (mut vals, mut i) = (Vec::new(), 0usize);
     while i < args.len() {
         if args[i] != flag {
@@ -41,41 +38,41 @@ fn collect_flag_vals(
         }
         let val = args
             .get(i + 1)
-            .ok_or_else(|| cli_err("E_USAGE", format!("{flag} requires a value")))?;
+            .ok_or_else(|| cli_err(E_U, format!("{flag} requires a value")))?;
         ensure_err!(
             !val.trim().is_empty() && !val.starts_with("--") && (!singleton || vals.is_empty()),
-            cli_err("E_USAGE", format!("bad/duplicate {flag} value `{val}`"))
+            cli_err(E_U, format!("bad/duplicate {flag} value `{val}`"))
         );
         vals.push(val.clone());
         i += 2;
     }
     Ok(vals)
 }
-pub fn cli_arg_val_checked(args: &[String], flag: &str) -> Result<Option<String>, PccElfError> {
+pub fn cli_arg_val_checked(args: &[String], flag: &str) -> ElfRes<Option<String>> {
     Ok(collect_flag_vals(args, flag, true)?.into_iter().next())
 }
 pub fn cli_has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
-pub fn parse_opt_u64_checked(args: &[String], flag: &str) -> Result<Option<u64>, PccElfError> {
+pub fn parse_opt_u64_checked(args: &[String], flag: &str) -> ElfRes<Option<u64>> {
     cli_arg_val_checked(args, flag)?
         .map(|r| {
             r.trim()
                 .parse::<u64>()
-                .map_err(|_| cli_err("E_USAGE", format!("invalid {flag} `{r}`")))
+                .map_err(|_| cli_err(E_U, format!("invalid {flag} `{r}`")))
         })
         .transpose()
 }
-fn req_cli_arg(rest: &[String], flag: &str, usage: &str) -> Result<String, PccElfError> {
-    cli_arg_val_checked(rest, flag)?.ok_or_else(|| cli_err("E_USAGE", usage))
+fn req_cli_arg(rest: &[String], flag: &str, usage: &str) -> ElfRes<String> {
+    cli_arg_val_checked(rest, flag)?.ok_or_else(|| cli_err(E_U, usage))
 }
-fn parse_u64_dec_or_hex(raw: &str, flag: &str) -> Result<u64, PccElfError> {
+fn parse_u64_dec_or_hex(raw: &str, flag: &str) -> ElfRes<u64> {
     let t = raw.trim();
     match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         Some(h) => u64::from_str_radix(h, 16),
         None => t.parse::<u64>(),
     }
-    .map_err(|_| cli_err("E_USAGE", format!("invalid {flag} `{raw}`")))
+    .map_err(|_| cli_err(E_U, format!("invalid {flag} `{raw}`")))
 }
 pub fn check_flag_allowlist(
     rest: &[String],
@@ -83,20 +80,20 @@ pub fn check_flag_allowlist(
     vf: &[&str],
     bf: &[&str],
     unknown_code: &str,
-) -> Result<(), PccElfError> {
+) -> ElfRes<()> {
     let (mut seen, mut i) = (std::collections::BTreeSet::new(), 0usize);
     while i < rest.len() {
         let t = rest[i].as_str();
         if vf.contains(&t) {
             ensure_err!(
                 i + 1 < rest.len(),
-                cli_err("E_USAGE", format!("{cmd}: `{t}` requires a value"))
+                cli_err(E_U, format!("{cmd}: `{t}` requires a value"))
             );
             i += 2;
         } else if bf.contains(&t) {
             ensure_err!(
                 seen.insert(t),
-                cli_err("E_USAGE", format!("{cmd}: duplicate flag `{t}`"))
+                cli_err(E_U, format!("{cmd}: duplicate flag `{t}`"))
             );
             i += 1;
         } else {
@@ -114,7 +111,8 @@ pub enum VerifyLmsEnvelopeKind {
     Receipt,
     Raw,
 }
-impl VerifyLmsEnvelopeKind {
+type K = VerifyLmsEnvelopeKind;
+impl K {
     fn as_str(self) -> &'static str {
         match self {
             Self::Approval => "approval",
@@ -124,7 +122,7 @@ impl VerifyLmsEnvelopeKind {
     }
 }
 struct VerifyLmsEnvelopeArgs {
-    kind: VerifyLmsEnvelopeKind,
+    kind: K,
     input_path: PathBuf,
     pubkey_hex: String,
     pins: [Option<String>; 6],
@@ -135,38 +133,24 @@ struct UntrustedRawLmsEnvelope {
     msg_hex: String,
     sig_hex: String,
 }
-const LMS_PIN_FLAGS: [(&str, VerifyLmsEnvelopeKind); 6] = [
-    ("--expected-dossier-blake3", VerifyLmsEnvelopeKind::Approval),
-    ("--expected-spec-id", VerifyLmsEnvelopeKind::Approval),
-    ("--expected-contract-id", VerifyLmsEnvelopeKind::Approval),
-    ("--expected-abi-id", VerifyLmsEnvelopeKind::Approval),
-    ("--expected-artifact-blake3", VerifyLmsEnvelopeKind::Receipt),
-    ("--expected-claim-id", VerifyLmsEnvelopeKind::Receipt),
+const LMS_PIN_FLAGS: [(&str, K); 6] = [
+    ("--expected-dossier-blake3", K::Approval),
+    ("--expected-spec-id", K::Approval),
+    ("--expected-contract-id", K::Approval),
+    ("--expected-abi-id", K::Approval),
+    ("--expected-artifact-blake3", K::Receipt),
+    ("--expected-claim-id", K::Receipt),
 ];
-fn parse_verify_lms_envelope_args(rest: &[String]) -> Result<VerifyLmsEnvelopeArgs, PccElfError> {
-    check_flag_allowlist(
-        rest,
-        "verify-lms-envelope",
-        &[
-            "--kind",
-            "--input",
-            "--pubkey-hex",
-            "--expected-dossier-blake3",
-            "--expected-spec-id",
-            "--expected-contract-id",
-            "--expected-abi-id",
-            "--expected-artifact-blake3",
-            "--expected-claim-id",
-        ],
-        &[],
-        E_CLI_UNKNOWN_FLAG,
-    )?;
+fn parse_verify_lms_envelope_args(rest: &[String]) -> ElfRes<VerifyLmsEnvelopeArgs> {
+    let mut vf = vec!["--kind", "--input", "--pubkey-hex"];
+    vf.extend(LMS_PIN_FLAGS.iter().map(|&(f, _)| f));
+    check_flag_allowlist(rest, "verify-lms-envelope", &vf, &[], E_CLI_UNKNOWN_FLAG)?;
     let (kind, mut pins): (_, [Option<String>; 6]) = (
         match req_cli_arg(rest, "--kind", "requires --kind <approval|receipt|raw>")?.trim() {
-            "approval" => VerifyLmsEnvelopeKind::Approval,
-            "receipt" => VerifyLmsEnvelopeKind::Receipt,
-            "raw" => VerifyLmsEnvelopeKind::Raw,
-            o => return Err(cli_err("E_USAGE", format!("invalid --kind `{o}`"))),
+            "approval" => K::Approval,
+            "receipt" => K::Receipt,
+            "raw" => K::Raw,
+            o => return Err(cli_err(E_U, format!("invalid --kind `{o}`"))),
         },
         Default::default(),
     );
@@ -187,7 +171,7 @@ fn parse_verify_lms_envelope_args(rest: &[String]) -> Result<VerifyLmsEnvelopeAr
         pins,
     })
 }
-fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_json::Value, PccElfError> {
+fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> ElfRes<Jv> {
     let VerifyLmsEnvelopeArgs {
         kind,
         ref input_path,
@@ -200,8 +184,8 @@ fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_json::V
             &std::fs::read_to_string(input_path).map_err(|e| {
                 cli_err("E_LMS_IO", format!("read `{}`: {e}", input_path.display()))
             })?,
-            "E_LMS_JSON_PARSE",
-            "E_LMS_JSON_PARSE",
+            E_JP,
+            E_JP,
             "LMS envelope",
             cli_err,
         )?,
@@ -211,9 +195,7 @@ fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_json::V
             decode_hex_32(opt.as_deref().unwrap_or(fb), f)
                 .map_err(|e| cli_err("E_LMS_BAD_HEX", e.message))
         },
-        |lbl: &'static str| {
-            move |e: serde_json::Error| cli_err("E_LMS_JSON_PARSE", format!("{lbl} JSON: {e}"))
-        },
+        |lbl: &'static str| move |e: serde_json::Error| cli_err(E_JP, format!("{lbl} JSON: {e}")),
         |ps: &[(&'static str, &Option<String>)]| -> (bool, Vec<&'static str>) {
             let pf: Vec<_> = ps
                 .iter()
@@ -224,19 +206,19 @@ fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_json::V
         },
     );
     match kind {
-        VerifyLmsEnvelopeKind::Raw => {
+        K::Raw => {
             let env: UntrustedRawLmsEnvelope = serde_json::from_value(jv).map_err(de("raw LMS"))?;
             let sig = LmsSignature::from_hex(&env.sig_hex).map_err(lms_e)?;
             let msg = decode_hex(&env.msg_hex).map_err(lms_e)?;
             let verified_sig = verify_lms_signature(&pk, &sig, &msg).map_err(lms_e)?;
-            Ok(serde_json::json!({
+            Ok(json!({
                 "status": "verified",
                 "verified": true,
                 "kind": kind.as_str(),
                 "lms_signature": verified_sig,
             }))
         }
-        VerifyLmsEnvelopeKind::Approval => {
+        K::Approval => {
             let ap: UntrustedLmsDossierApproval =
                 serde_json::from_value(jv).map_err(de("approval"))?;
             let (all, pf) = pnames(&[
@@ -254,7 +236,7 @@ fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_json::V
                 dec(a, &ap.abi_id, "abi_id")?,
             )
             .map_err(|e| PccElfError::new(e.code, e.message))?;
-            Ok(serde_json::json!({
+            Ok(json!({
                 "status": "verified",
                 "verified": true,
                 "kind": kind.as_str(),
@@ -263,7 +245,7 @@ fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_json::V
                 "approval": v,
             }))
         }
-        VerifyLmsEnvelopeKind::Receipt => {
+        K::Receipt => {
             let env: UntrustedLmsSignedReceiptEnvelope =
                 serde_json::from_value(jv).map_err(de("receipt envelope"))?;
             let (all, pf) = pnames(&[("artifact_blake3", art), ("claim_id", cl)]);
@@ -275,7 +257,7 @@ fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_json::V
                 dec(cl, &env.receipt.claim_id, "claim_id")?,
             )
             .map_err(PccElfError::from)?;
-            Ok(serde_json::json!({
+            Ok(json!({
                 "status": "verified",
                 "verified": true,
                 "kind": kind.as_str(),
@@ -298,7 +280,7 @@ pub struct BoundaryAuditArgs {
     pub expected_artifact_blake3: Option<String>,
     pub expected_claim_id: Option<String>,
 }
-pub fn parse_boundary_audit_args(rest: &[String]) -> Result<BoundaryAuditArgs, PccElfError> {
+pub fn parse_boundary_audit_args(rest: &[String]) -> ElfRes<BoundaryAuditArgs> {
     check_flag_allowlist(
         rest,
         "boundary-audit",
@@ -320,9 +302,7 @@ pub fn parse_boundary_audit_args(rest: &[String]) -> Result<BoundaryAuditArgs, P
         expected_claim_id: cli_arg_val_checked(rest, "--expected-claim-id")?,
     })
 }
-pub fn run_boundary_audit(
-    args: &BoundaryAuditArgs,
-) -> Result<OfflineBoundaryAuditReport, PccElfError> {
+pub fn run_boundary_audit(args: &BoundaryAuditArgs) -> ElfRes<OfflineBoundaryAuditReport> {
     let BoundaryAuditArgs {
         ref receipt_path,
         ref vermilion_report_path,
@@ -385,17 +365,17 @@ fn cli_exit_json(
     ec: i32,
 ) -> ! {
     let mut obj = serde_json::Map::from_iter([
-        ("status".into(), serde_json::json!(status)),
-        ("error_code".into(), serde_json::json!(err.code)),
-        ("error".into(), serde_json::json!(err.message)),
+        ("status".into(), json!(status)),
+        ("error_code".into(), json!(err.code)),
+        ("error".into(), json!(err.message)),
     ]);
     for &k in bool_keys {
-        obj.insert(k.into(), serde_json::json!(false));
+        obj.insert(k.into(), json!(false));
     }
     for &(k, v) in extra {
-        obj.insert(k.into(), serde_json::json!(v));
+        obj.insert(k.into(), json!(v));
     }
-    let val = serde_json::Value::Object(obj);
+    let val = Jv::Object(obj);
     if pretty {
         println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
     } else {
@@ -404,11 +384,11 @@ fn cli_exit_json(
     std::process::exit(ec);
 }
 fn cli_run<A, R: serde::Serialize>(
-    parsed: Result<A, PccElfError>,
+    parsed: ElfRes<A>,
     bk: &[&str],
     pp: bool,
     extra: impl FnOnce(&A) -> Vec<(&'static str, String)>,
-    run: impl FnOnce(&A) -> Result<R, PccElfError>,
+    run: impl FnOnce(&A) -> ElfRes<R>,
 ) -> bool {
     let a = parsed.unwrap_or_else(|e| cli_exit_json("error", bk, &[], &e, pp, 2));
     match run(&a) {
@@ -428,25 +408,38 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
     let rest = &args[2..];
     match sub {
         "propagate-hash" => {
-            let payload = serde_json::json!({
-                "status": "error",
-                "verified": false,
-                "code": "E_USAGE",
-                "error": "workspace-mutating `propagate-hash` is not part of trusted `noble-pcc`; \
-                          invoke `noble-lower propagate-hash` instead",
-            });
-            println!("{payload}");
+            println!(
+                "{}",
+                json!({
+                    "status": "error",
+                    "verified": false,
+                    "code": E_U,
+                    "error": "workspace-mutating `propagate-hash` is not part of trusted `noble-pcc`; \
+                              invoke `noble-lower propagate-hash` instead",
+                })
+            );
             std::process::exit(2);
         }
-        "certify-sw-base" | "verify-leaf-pcc" | "verify-release-profile" => cli_exit_json(
+        "check-linkset"
+        | "admit-linkset"
+        | "list-contracts"
+        | "verify-linked-pcc"
+        | "verify-store-world-pcc"
+        | "verify-store-world-regalloc-pcc"
+        | "certify-sw-base"
+        | "verify-leaf-pcc"
+        | "verify-release-profile" => cli_exit_json(
             "error",
             match sub {
                 "certify-sw-base" => &["certified"],
-                "verify-leaf-pcc" => &["verified"],
-                _ => &["passed", "admitted"],
+                "verify-release-profile" => &["passed", "admitted"],
+                _ => &["verified"],
             },
             &[],
-            &cli_err("E_USAGE", format!("legacy Option A `{sub}` CLI archived")),
+            &cli_err(
+                E_U,
+                format!("legacy Option A `{sub}` was archived on the `legacy` branch"),
+            ),
             false,
             2,
         ),
@@ -499,7 +492,7 @@ pub fn try_dispatch_pcc_cli(args: &[String]) -> bool {
                     required_kernels: collect_flag_vals(rest, "--require-kernel", false)?
                         .iter()
                         .map(|r| parse_require_kernel_spec(r))
-                        .collect::<Result<Vec<_>, _>>()?,
+                        .collect::<ElfRes<Vec<_>>>()?,
                     out_adoc_path: cli_arg_val_checked(rest, "--out-adoc")?.map(PathBuf::from),
                 })
             })(),

@@ -1,10 +1,12 @@
 use crate::{
     claim_registry::{ClaimKind, ClaimKindCounts, ClaimProvenance, ClaimRecord, ClaimRegistry},
     loader_image::{LoaderImage, StaticPvh},
+    pcc_elf::ElfRes,
+    pcc_err,
     release::check::decode_hex_32,
     strict_json::parse_strict_json_as,
 };
-use noble_ssa_ast::{bytes_to_hex, Blake3Hex, PccElfError};
+use noble_ssa_ast::{bytes_to_hex as hex, Blake3Hex, PccElfError};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -13,10 +15,7 @@ use std::{
 pub const PCC_STATIC_PVH_ENTRY_SCHEMA: &str = "noble-pcc-static-pvh-entry/v1";
 pub const E_LOADER_RANGE_BLAKE3_MISMATCH: &str = "E_LOADER_RANGE_BLAKE3_MISMATCH";
 pub const PCC_CLAIM_BUNDLE_REPORT_SCHEMA: &str = "noble-pcc-claim-bundle-report/v1";
-fn pcc_err(code: &'static str, msg: impl Into<String>) -> PccElfError {
-    PccElfError::new(code, msg.into())
-}
-fn parse_b3(raw: &str, f: &str) -> Result<[u8; 32], PccElfError> {
+fn parse_b3(raw: &str, f: &str) -> ElfRes<[u8; 32]> {
     decode_hex_32(
         Blake3Hex::parse(raw)
             .map_err(|_| pcc_err("E_USAGE", format!("invalid 64-hex `{f}`: `{raw}`")))?
@@ -49,7 +48,7 @@ pub struct StaticPvhEntryReport {
 }
 pub fn run_verify_static_pvh_entry(
     args: &VerifyStaticPvhEntryArgs,
-) -> Result<StaticPvhEntryReport, PccElfError> {
+) -> ElfRes<StaticPvhEntryReport> {
     let VerifyStaticPvhEntryArgs {
         elf_path,
         vaddr,
@@ -71,7 +70,7 @@ pub fn run_verify_static_pvh_entry(
     )
     .and_then(|img| img.rx_range(*vaddr, *len))
     .map_err(|e| PccElfError::new(e.code, e.message))?;
-    let range_blake3 = bytes_to_hex(&rx.range_blake3());
+    let range_blake3 = hex(&rx.range_blake3());
     if let Some(exp) = exp_hex {
         ensure_err!(
             range_blake3 == exp.as_str(),
@@ -90,7 +89,7 @@ pub fn run_verify_static_pvh_entry(
         schema: PCC_STATIC_PVH_ENTRY_SCHEMA.into(),
         status: "verified".into(),
         verified: true,
-        image_blake3: bytes_to_hex(&rx.image_blake3()),
+        image_blake3: hex(&rx.image_blake3()),
         image_generation: rx.image_generation(),
         vaddr: rx.vaddr(),
         file_offset: rx.file_offset(),
@@ -166,11 +165,11 @@ struct ClaimRecordJson {
 struct ClaimRegistryJsonFile {
     records: Vec<ClaimRecordJson>,
 }
-pub fn parse_require_kernel_spec(raw: &str) -> Result<ReleaseKernelQuery, PccElfError> {
+pub fn parse_require_kernel_spec(raw: &str) -> ElfRes<ReleaseKernelQuery> {
     let [s, c, a, b]: [&str; 4] = raw.split(':').collect::<Vec<_>>().try_into().map_err(|_| {
         pcc_err(
             "E_USAGE",
-            format!("--require-kernel expects 4 colon-separated digests, got `{raw}`"),
+            format!("--require-kernel expects 4 digests, got `{raw}`"),
         )
     })?;
     Ok(ReleaseKernelQuery {
@@ -180,15 +179,11 @@ pub fn parse_require_kernel_spec(raw: &str) -> Result<ReleaseKernelQuery, PccElf
         artifact_blake3: parse_b3(b, "require_kernel.artifact_blake3")?,
     })
 }
-pub fn load_claim_registry_json(path: &Path) -> Result<ClaimRegistry, PccElfError> {
+pub fn load_claim_registry_json(path: &Path) -> ElfRes<ClaimRegistry> {
     let (file, mut reg): (ClaimRegistryJsonFile, _) = (
         parse_strict_json_as(
-            &fs::read_to_string(path).map_err(|e| {
-                pcc_err(
-                    "E_IO",
-                    format!("read claim registry `{}`: {e}", path.display()),
-                )
-            })?,
+            &fs::read_to_string(path)
+                .map_err(|e| pcc_err("E_IO", format!("read `{}`: {e}", path.display())))?,
             "E_PCC_DUPLICATE_JSON_KEY",
             "E_CLAIM_REGISTRY_PARSE",
             "E_CLAIM_REGISTRY_PARSE",
@@ -240,7 +235,7 @@ pub fn load_claim_registry_json(path: &Path) -> Result<ClaimRegistry, PccElfErro
             dependencies: dependencies
                 .iter()
                 .map(|d| parse_b3(d, "claim.dependency"))
-                .collect::<Result<Vec<_>, _>>()?,
+                .collect::<ElfRes<Vec<_>>>()?,
         })
         .map_err(|e| PccElfError::new(e.code, e.message))?;
     }
@@ -249,7 +244,7 @@ pub fn load_claim_registry_json(path: &Path) -> Result<ClaimRegistry, PccElfErro
 pub fn evaluate_release_claim_bundle(
     registry: &ClaimRegistry,
     required_kernels: &[ReleaseKernelQuery],
-) -> Result<ReleaseClaimBundleReport, PccElfError> {
+) -> ElfRes<ReleaseClaimBundleReport> {
     ensure_err!(
         !required_kernels.is_empty(),
         pcc_err(
@@ -270,14 +265,14 @@ pub fn evaluate_release_claim_bundle(
             .map_err(|e| PccElfError::new(e.code, e.message))?;
         all_replayed &= j.provenance == ClaimProvenance::CheckerReplayed;
         joined_kernels.push(JoinedKernelClaimSummary {
-            source_property_claim_id: bytes_to_hex(&j.source_property_claim_id),
-            byte_refinement_claim_id: bytes_to_hex(&j.byte_refinement_claim_id),
+            source_property_claim_id: hex(&j.source_property_claim_id),
+            byte_refinement_claim_id: hex(&j.byte_refinement_claim_id),
             entry_symbol: j.entry_symbol,
-            spec_id: bytes_to_hex(&j.spec_id),
-            contract_id: bytes_to_hex(&j.contract_id),
-            abi_id: bytes_to_hex(&j.abi_id),
-            canonical_ssa_blake3: bytes_to_hex(&j.canonical_ssa_blake3),
-            artifact_blake3: bytes_to_hex(&j.artifact_blake3),
+            spec_id: hex(&j.spec_id),
+            contract_id: hex(&j.contract_id),
+            abi_id: hex(&j.abi_id),
+            canonical_ssa_blake3: hex(&j.canonical_ssa_blake3),
+            artifact_blake3: hex(&j.artifact_blake3),
             source_observation_model: j.source_observation_model,
             target_observation_model: j.target_observation_model,
             composition_theorem: j.composition_theorem,
@@ -313,9 +308,7 @@ pub fn evaluate_release_claim_bundle(
         vault_claim_table: registry.render_vault_claim_table(),
     })
 }
-pub fn run_check_claim_registry(
-    args: &CheckClaimRegistryArgs,
-) -> Result<ReleaseClaimBundleReport, PccElfError> {
+pub fn run_check_claim_registry(args: &CheckClaimRegistryArgs) -> ElfRes<ReleaseClaimBundleReport> {
     let CheckClaimRegistryArgs {
         registry_path,
         required_kernels,

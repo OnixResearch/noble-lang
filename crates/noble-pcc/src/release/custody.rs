@@ -1,8 +1,8 @@
 use crate::pcc_elf::{
     resolve_and_verify_independent_kernel_tools_with_env,
     resolve_and_verify_lean_toolchain_with_env, resolve_default_lean_bin, LeanTrustOptions,
-    PccElfError, ToolchainSearchEnv, VerifiedIndependentKernelTools, PINNED_CON_RON_435_BLAKE3,
-    PINNED_CON_RON_435_SHA256, PINNED_LEANCHECKER_PARANOID_435_BLAKE3,
+    PccElfError, ToolchainSearchEnv, VerifiedIndependentKernelTools, VerifiedLeanToolchain,
+    PINNED_CON_RON_435_BLAKE3, PINNED_CON_RON_435_SHA256, PINNED_LEANCHECKER_PARANOID_435_BLAKE3,
     PINNED_LEANCHECKER_PARANOID_435_SHA256, PINNED_LEANEXPORT_435_BLAKE3,
     PINNED_LEANEXPORT_435_SHA256, PINNED_LEAN_435_BINARY_BLAKE3, PINNED_LEAN_435_BINARY_SHA256,
     PINNED_LIBINIT_SHARED_435_BLAKE3, PINNED_LIBINIT_SHARED_435_SHA256,
@@ -64,44 +64,21 @@ pub enum CustodyMode {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PinnedToolchainInner {
-    lean_bin: PathBuf,
-    lean_binary_blake3: String,
-    lean_binary_sha256: String,
-    libleanshared_blake3: String,
-    libleanshared_sha256: String,
-    libinit_shared_blake3: String,
-    libinit_shared_sha256: String,
-    leanexport_bin: PathBuf,
-    leanexport_blake3: String,
-    leanexport_sha256: String,
-    nanoda_bin: PathBuf,
-    nanoda_blake3: String,
-    nanoda_sha256: String,
-    nanoda_stack_bytes: u64,
-    con_ron_bin: PathBuf,
-    con_ron_blake3: String,
-    con_ron_sha256: String,
-    leanchecker_paranoid_bin: PathBuf,
-    leanchecker_paranoid_blake3: String,
-    leanchecker_paranoid_sha256: String,
+    lean: VerifiedLeanToolchain,
+    tools: VerifiedIndependentKernelTools,
 }
 macro_rules! tc_getters {
-    ($($k:ident $n:ident);* $(;)?) => {
-        $( tc_getters!(@1 $k $n); )*
+    ($($k:ident $sub:ident . $n:ident);* $(;)?) => {
+        $( tc_getters!(@1 $k $sub $n); )*
     };
-    (@1 path $n:ident) => {
+    (@1 path $sub:ident $n:ident) => {
         pub fn $n(&self) -> &Path {
-            &self.inner.$n
+            &self.inner.$sub.$n
         }
     };
-    (@1 str $n:ident) => {
+    (@1 str $sub:ident $n:ident) => {
         pub fn $n(&self) -> &str {
-            &self.inner.$n
-        }
-    };
-    (@1 u64 $n:ident) => {
-        pub fn $n(&self) -> u64 {
-            self.inner.$n
+            &self.inner.$sub.$n
         }
     };
 }
@@ -164,85 +141,53 @@ impl PinnedToolchain {
         if let Some(reason) = Self::unpinned_reason(trust) {
             return Err(ReleaseDenial::new("E_RELEASE_UNPINNED_TOOLCHAIN", reason));
         }
-        let tc = resolve_and_verify_lean_toolchain_with_env(lean_bin, trust, env)
+        let lean = resolve_and_verify_lean_toolchain_with_env(lean_bin, trust, env)
             .map_err(|e| ReleaseDenial::new("E_RELEASE_TOOLCHAIN_VERIFY_FAILED", e.to_string()))?;
-        let VerifiedIndependentKernelTools {
-            leanexport_bin,
-            leanexport_blake3,
-            leanexport_sha256,
-            nanoda_bin,
-            nanoda_blake3,
-            nanoda_sha256,
-            con_ron_bin,
-            con_ron_blake3,
-            con_ron_sha256,
-            leanchecker_paranoid_bin,
-            leanchecker_paranoid_blake3,
-            leanchecker_paranoid_sha256,
-        } = resolve_and_verify_independent_kernel_tools_with_env(&tc.lean_bin, trust, env)
-            .map_err(|e| ReleaseDenial::new("E_RELEASE_INDEPENDENT_TOOLS_FAILED", e.to_string()))?;
+        let tools =
+            resolve_and_verify_independent_kernel_tools_with_env(&lean.lean_bin, trust, env)
+                .map_err(|e| {
+                    ReleaseDenial::new("E_RELEASE_INDEPENDENT_TOOLS_FAILED", e.to_string())
+                })?;
+        use noble_pcc_elf_core::tcb_parsers::release_checker_core::{
+            exact_bytes_eq, validate_pinned_toolchain_custody,
+        };
         let pins = [
-            (&tc.lean_binary_blake3, PINNED_LEAN_435_BINARY_BLAKE3),
-            (&tc.lean_binary_sha256, PINNED_LEAN_435_BINARY_SHA256),
-            (&tc.libleanshared_blake3, PINNED_LIBLEANSHARED_435_BLAKE3),
-            (&tc.libleanshared_sha256, PINNED_LIBLEANSHARED_435_SHA256),
-            (&tc.libinit_shared_blake3, PINNED_LIBINIT_SHARED_435_BLAKE3),
-            (&tc.libinit_shared_sha256, PINNED_LIBINIT_SHARED_435_SHA256),
-            (&leanexport_blake3, PINNED_LEANEXPORT_435_BLAKE3),
-            (&leanexport_sha256, PINNED_LEANEXPORT_435_SHA256),
-            (&nanoda_blake3, PINNED_NANODA_435_BLAKE3),
-            (&nanoda_sha256, PINNED_NANODA_435_SHA256),
-            (&con_ron_blake3, PINNED_CON_RON_435_BLAKE3),
-            (&con_ron_sha256, PINNED_CON_RON_435_SHA256),
+            (&lean.lean_binary_blake3, PINNED_LEAN_435_BINARY_BLAKE3),
+            (&lean.lean_binary_sha256, PINNED_LEAN_435_BINARY_SHA256),
+            (&lean.libleanshared_blake3, PINNED_LIBLEANSHARED_435_BLAKE3),
+            (&lean.libleanshared_sha256, PINNED_LIBLEANSHARED_435_SHA256),
             (
-                &leanchecker_paranoid_blake3,
+                &lean.libinit_shared_blake3,
+                PINNED_LIBINIT_SHARED_435_BLAKE3,
+            ),
+            (
+                &lean.libinit_shared_sha256,
+                PINNED_LIBINIT_SHARED_435_SHA256,
+            ),
+            (&tools.leanexport_blake3, PINNED_LEANEXPORT_435_BLAKE3),
+            (&tools.leanexport_sha256, PINNED_LEANEXPORT_435_SHA256),
+            (&tools.nanoda_blake3, PINNED_NANODA_435_BLAKE3),
+            (&tools.nanoda_sha256, PINNED_NANODA_435_SHA256),
+            (&tools.con_ron_blake3, PINNED_CON_RON_435_BLAKE3),
+            (&tools.con_ron_sha256, PINNED_CON_RON_435_SHA256),
+            (
+                &tools.leanchecker_paranoid_blake3,
                 PINNED_LEANCHECKER_PARANOID_435_BLAKE3,
             ),
             (
-                &leanchecker_paranoid_sha256,
+                &tools.leanchecker_paranoid_sha256,
                 PINNED_LEANCHECKER_PARANOID_435_SHA256,
             ),
         ]
-        .map(|(a, b)| {
-            noble_pcc_elf_core::tcb_parsers::release_checker_core::exact_bytes_eq(
-                a.as_bytes(),
-                b.as_bytes(),
-            )
-        });
-        noble_pcc_elf_core::tcb_parsers::release_checker_core::validate_pinned_toolchain_custody(
-            false,
-            tc.nix_store_anchored,
-            &pins,
-        )
-        .map_err(|e| {
+        .map(|(a, b)| exact_bytes_eq(a.as_bytes(), b.as_bytes()));
+        validate_pinned_toolchain_custody(false, lean.nix_store_anchored, &pins).map_err(|e| {
             ReleaseDenial::new(
                 "E_RELEASE_UNPINNED_TOOLCHAIN",
                 format!("compiled-in toolchain pin custody failed: {e:?}"),
             )
         })?;
         Ok(Self {
-            inner: Box::new(PinnedToolchainInner {
-                lean_bin: tc.lean_bin,
-                lean_binary_blake3: tc.lean_binary_blake3,
-                lean_binary_sha256: tc.lean_binary_sha256,
-                libleanshared_blake3: tc.libleanshared_blake3,
-                libleanshared_sha256: tc.libleanshared_sha256,
-                libinit_shared_blake3: tc.libinit_shared_blake3,
-                libinit_shared_sha256: tc.libinit_shared_sha256,
-                leanexport_bin,
-                leanexport_blake3,
-                leanexport_sha256,
-                nanoda_bin,
-                nanoda_blake3,
-                nanoda_sha256,
-                nanoda_stack_bytes: RELEASE_NANODA_STACK_BYTES,
-                con_ron_bin,
-                con_ron_blake3,
-                con_ron_sha256,
-                leanchecker_paranoid_bin,
-                leanchecker_paranoid_blake3,
-                leanchecker_paranoid_sha256,
-            }),
+            inner: Box::new(PinnedToolchainInner { lean, tools }),
         })
     }
     pub fn classify(
@@ -271,26 +216,28 @@ impl PinnedToolchain {
             lean_bin, trust, env,
         )?))
     }
+    pub fn nanoda_stack_bytes(&self) -> u64 {
+        RELEASE_NANODA_STACK_BYTES
+    }
     tc_getters!(
-        path lean_bin;
-        str lean_binary_blake3;
-        str lean_binary_sha256;
-        str libleanshared_blake3;
-        str libleanshared_sha256;
-        str libinit_shared_blake3;
-        str libinit_shared_sha256;
-        path leanexport_bin;
-        str leanexport_blake3;
-        str leanexport_sha256;
-        path nanoda_bin;
-        str nanoda_blake3;
-        str nanoda_sha256;
-        u64 nanoda_stack_bytes;
-        path con_ron_bin;
-        str con_ron_blake3;
-        str con_ron_sha256;
-        path leanchecker_paranoid_bin;
-        str leanchecker_paranoid_blake3;
-        str leanchecker_paranoid_sha256;
+        path lean.lean_bin;
+        str lean.lean_binary_blake3;
+        str lean.lean_binary_sha256;
+        str lean.libleanshared_blake3;
+        str lean.libleanshared_sha256;
+        str lean.libinit_shared_blake3;
+        str lean.libinit_shared_sha256;
+        path tools.leanexport_bin;
+        str tools.leanexport_blake3;
+        str tools.leanexport_sha256;
+        path tools.nanoda_bin;
+        str tools.nanoda_blake3;
+        str tools.nanoda_sha256;
+        path tools.con_ron_bin;
+        str tools.con_ron_blake3;
+        str tools.con_ron_sha256;
+        path tools.leanchecker_paranoid_bin;
+        str tools.leanchecker_paranoid_blake3;
+        str tools.leanchecker_paranoid_sha256;
     );
 }

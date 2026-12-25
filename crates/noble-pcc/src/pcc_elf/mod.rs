@@ -14,6 +14,7 @@ macro_rules! ensure_elf {
         }
     };
 }
+pub(crate) type ElfRes<T> = Result<T, PccElfError>;
 pub(super) fn elf_err(code: &str, msg: impl Into<String>) -> PccElfError {
     PccElfError::new(code, msg)
 }

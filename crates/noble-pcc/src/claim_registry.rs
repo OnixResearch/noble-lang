@@ -5,6 +5,10 @@ use noble_pcc_elf_core::receipt_admit_core::{
 use std::collections::{BTreeMap, BTreeSet};
 pub const CLAIM_RECORD_DOMAIN: &str = "noble-claim-record/v2";
 crate::define_string_error!(ClaimRegistryError);
+type CRes<T> = Result<T, ClaimRegistryError>;
+fn cerr(c: &'static str, m: &'static str) -> ClaimRegistryError {
+    ClaimRegistryError::new(c, m)
+}
 pub_codes!(
     E_CLAIM_ID_MISMATCH,
     E_CLAIM_MISSING_DEPENDENCY,
@@ -135,36 +139,23 @@ pub fn compute_claim_id(record: &ClaimRecord) -> [u8; 32] {
         checker_closure,
         dependencies,
     } = record;
-    let (mut h, put_s) = (blake3::Hasher::new(), |h: &mut blake3::Hasher, s: &str| {
-        h.update(&(s.len() as u64).to_le_bytes());
-        h.update(s.as_bytes());
-    });
-    h.update(CLAIM_RECORD_DOMAIN.as_bytes());
-    h.update(&[0]);
-    put_s(&mut h, kind.tag());
-    put_s(&mut h, proposition);
-    h.update(artifact_blake3);
-    put_s(&mut h, entry_symbol);
+    let mut h = crate::HashBuf::new(CLAIM_RECORD_DOMAIN);
+    h.lstr(kind.tag());
+    h.lstr(proposition);
+    h.raw(artifact_blake3);
+    h.lstr(entry_symbol);
     for b in [spec_id, contract_id, abi_id, canonical_ssa_blake3] {
-        h.update(b);
+        h.raw(b);
     }
-    put_s(&mut h, observation_model);
-    if let Some(t) = composition_theorem {
-        h.update(&[1]);
-        put_s(&mut h, t);
-    } else {
-        h.update(&[0]);
-    }
-    h.update(&(assumptions.len() as u64).to_le_bytes());
-    for a in assumptions {
-        put_s(&mut h, a);
-    }
-    put_s(&mut h, checker_closure);
-    h.update(&(dependencies.len() as u64).to_le_bytes());
+    h.lstr(observation_model);
+    h.opt_str(composition_theorem.as_deref(), false);
+    h.strs(assumptions, false);
+    h.lstr(checker_closure);
+    h.u64(dependencies.len() as u64);
     for d in dependencies {
-        h.update(d);
+        h.raw(d);
     }
-    *h.finalize().as_bytes()
+    h.bytes()
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClaimRegistry {
@@ -195,26 +186,26 @@ impl ClaimRegistry {
         }
         c
     }
-    pub fn register(&mut self, record: ClaimRecord) -> Result<(), ClaimRegistryError> {
+    pub fn register(&mut self, record: ClaimRecord) -> CRes<()> {
         ensure_err!(
             record.claim_id == compute_claim_id(&record),
-            ClaimRegistryError::new(E_CLAIM_ID_MISMATCH, "ClaimRecord.claim_id mismatch")
+            cerr(E_CLAIM_ID_MISMATCH, "ClaimRecord.claim_id mismatch")
         );
         for dep in &record.dependencies {
             ensure_err!(
                 *dep != record.claim_id,
-                ClaimRegistryError::new(E_CLAIM_CYCLE_DETECTED, "self-dependency")
+                cerr(E_CLAIM_CYCLE_DETECTED, "self-dependency")
             );
             ensure_err!(
                 self.records.contains_key(dep),
-                ClaimRegistryError::new(E_CLAIM_MISSING_DEPENDENCY, "unregistered dependency")
+                cerr(E_CLAIM_MISSING_DEPENDENCY, "unregistered dependency")
             );
         }
         let (mut stack, mut visited) = (record.dependencies.clone(), BTreeSet::new());
         while let Some(curr) = stack.pop() {
             ensure_err!(
                 curr != record.claim_id,
-                ClaimRegistryError::new(E_CLAIM_CYCLE_DETECTED, "dependency cycle")
+                cerr(E_CLAIM_CYCLE_DETECTED, "dependency cycle")
             );
             if visited.insert(curr) {
                 if let Some((n, _)) = self.records.get(&curr) {
@@ -234,7 +225,7 @@ impl ClaimRegistry {
         contract_id: [u8; 32],
         canonical_ssa_blake3: [u8; 32],
         artifact_blake3: [u8; 32],
-    ) -> Result<JoinedKernelClaim, ClaimRegistryError> {
+    ) -> CRes<JoinedKernelClaim> {
         let base = |r: &ClaimRecord| {
             r.spec_id == spec_id
                 && r.contract_id == contract_id
@@ -256,14 +247,14 @@ impl ClaimRegistry {
         );
         ensure_err!(
             !brs.is_empty(),
-            ClaimRegistryError::new(
+            cerr(
                 E_CLAIM_MISSING_BYTE_REFINEMENT,
                 "no matching ByteRefinement"
             )
         );
         ensure_err!(
             !sps.is_empty(),
-            ClaimRegistryError::new(
+            cerr(
                 E_CLAIM_MISSING_SOURCE_PROPERTY,
                 "no matching SourceProperty"
             )
@@ -343,7 +334,7 @@ impl ClaimRegistry {
             }
         }
         fallback.ok_or_else(|| {
-            ClaimRegistryError::new(
+            cerr(
                 if !meta_ok {
                     E_CLAIM_METADATA_MISMATCH
                 } else if !thm_ok {

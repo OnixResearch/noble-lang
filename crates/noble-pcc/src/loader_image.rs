@@ -30,6 +30,12 @@ pub_codes!(
 );
 pub const LMS_DOSSIER_APPROVAL_SCHEMA: &str = "noble-spec-dossier-lms-approval/v1";
 crate::define_string_error!(LoaderImageError);
+type LRes<T> = Result<T, LoaderImageError>;
+macro_rules! lerr {
+    ($c:expr, $m:expr $(,)?) => {
+        LoaderImageError::new($c, $m)
+    };
+}
 #[doc = "```compile_fail,E0451\nuse noble_pcc::{loader_image::VerifiedLmsDossierApproval, pqc_lms::VerifiedLmsSignature}; fn forge(lms_signature: VerifiedLmsSignature) -> VerifiedLmsDossierApproval { VerifiedLmsDossierApproval { dossier_blake3: String::new(), spec_id: String::new(), contract_id: String::new(), abi_id: String::new(), approved_by: String::new(), approved_at_utc: String::new(), signature_kind: String::new(), lms_signature } }\n```"]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedLmsDossierApproval {
@@ -61,7 +67,7 @@ pub fn verify_lms_signed_dossier_approval(
     exp_s: [u8; 32],
     exp_c: [u8; 32],
     exp_a: [u8; 32],
-) -> Result<VerifiedLmsDossierApproval, LoaderImageError> {
+) -> LRes<VerifiedLmsDossierApproval> {
     let UntrustedLmsDossierApproval {
         ref schema,
         ref dossier_blake3,
@@ -74,8 +80,8 @@ pub fn verify_lms_signed_dossier_approval(
         ref lms_signature_hex,
     } = *approval;
     let (inv, lmse) = (
-        |m: String| LoaderImageError::new(E_PROFILE_DOSSIER_APPROVAL_INVALID, m),
-        |e: crate::pqc_lms::LmsError| LoaderImageError::new(e.code, e.message),
+        |m: String| lerr!(E_PROFILE_DOSSIER_APPROVAL_INVALID, m),
+        |e: crate::pqc_lms::LmsError| lerr!(e.code, e.message),
     );
     ensure_err!(
         schema == LMS_DOSSIER_APPROVAL_SCHEMA
@@ -86,7 +92,7 @@ pub fn verify_lms_signed_dossier_approval(
             "invalid approval schema `{schema}`/signature_kind/metadata"
         ))
     );
-    let pin = |raw: &str, f: &str, exp: [u8; 32]| -> Result<[u8; 32], LoaderImageError> {
+    let pin = |raw: &str, f: &str, exp: [u8; 32]| -> LRes<[u8; 32]> {
         let p = decode_hex_32(raw, f).map_err(|e| inv(e.message))?;
         (p == exp)
             .then_some(p)
@@ -189,12 +195,11 @@ fn map_elf_err(err: ElfCoreError) -> LoaderImageError {
         format!("Verus ELF64 validation failed: {err:?}"),
     )
 }
-fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> Result<Vec<PtLoadEntry>, LoaderImageError> {
+fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> LRes<Vec<PtLoadEntry>> {
     let (hdr, pe) = (
-        parse_elf64_header(bytes).map_err(|e| {
-            LoaderImageError::new(E_LOADER_ELF_HEADER, format!("invalid ELF64 header: {e:?}"))
-        })?,
-        |m: &str| LoaderImageError::new(E_LOADER_PHDR_PARSE, m),
+        parse_elf64_header(bytes)
+            .map_err(|e| lerr!(E_LOADER_ELF_HEADER, format!("invalid ELF64 header: {e:?}")))?,
+        |m: &str| lerr!(E_LOADER_PHDR_PARSE, m),
     );
     if forbid_dynamic {
         validate_static_pvh_phdr_and_shdr(bytes, &hdr).map_err(map_elf_err)?;
@@ -210,7 +215,7 @@ fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> Result<Vec<PtLoadEntry>, L
         );
         ensure_err!(
             forbid_dynamic || pt != PT_GNU_STACK || (pf & PF_X) == 0,
-            LoaderImageError::new(E_LOADER_PT_LOAD_GEOMETRY, "exec PT_GNU_STACK forbidden")
+            lerr!(E_LOADER_PT_LOAD_GEOMETRY, "exec PT_GNU_STACK forbidden")
         );
         if pt == PT_LOAD {
             let r64 = |d| read_u64_le(bytes, off + d).ok_or_else(|| pe("phdr"));
@@ -228,7 +233,7 @@ fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> Result<Vec<PtLoadEntry>, L
         validate_dynamic_carrier_header_and_pt_loads(&hdr, &pt_loads).map_err(map_elf_err)?;
     }
     validate_pt_load_geometry(&pt_loads, bytes.len() as u64).map_err(|e| {
-        LoaderImageError::new(
+        lerr!(
             E_LOADER_PT_LOAD_GEOMETRY,
             format!("PT_LOAD geometry failed: {e:?}"),
         )
@@ -236,10 +241,10 @@ fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> Result<Vec<PtLoadEntry>, L
     Ok(pt_loads)
 }
 impl LoaderImage<StaticPvh> {
-    pub fn from_bytes(bytes: Vec<u8>, generation: u64) -> Result<Self, LoaderImageError> {
+    pub fn from_bytes(bytes: Vec<u8>, generation: u64) -> LRes<Self> {
         let pt = parse_phdrs(&bytes, true)?;
         validate_pvh_physical_placement(&pt).map_err(|e| {
-            LoaderImageError::new(
+            lerr!(
                 E_LOADER_PVH_PHYSICAL_PLACEMENT,
                 format!("PVH placement failed: {e:?}"),
             )
@@ -248,7 +253,7 @@ impl LoaderImage<StaticPvh> {
     }
 }
 impl LoaderImage<DynamicCarrier> {
-    pub fn from_bytes(bytes: Vec<u8>, generation: u64) -> Result<Self, LoaderImageError> {
+    pub fn from_bytes(bytes: Vec<u8>, generation: u64) -> LRes<Self> {
         let pt = parse_phdrs(&bytes, false)?;
         Ok(Self::finish(bytes, generation, pt))
     }
@@ -264,8 +269,8 @@ impl<Mode> LoaderImage<Mode> {
         }
     }
     getters!(slice bytes: u8; copy image_blake3: [u8; 32]; copy image_generation: u64; slice pt_loads: PtLoadEntry;);
-    fn checked_file_slice(&self, off: u64, len: u64) -> Result<&[u8], LoaderImageError> {
-        let nf = |m: &str| LoaderImageError::new(E_LOADER_NON_FILE_BACKED_RX, m);
+    fn checked_file_slice(&self, off: u64, len: u64) -> LRes<&[u8]> {
+        let nf = |m: &str| lerr!(E_LOADER_NON_FILE_BACKED_RX, m);
         let (s, l) = (
             usize::try_from(off).map_err(|_| nf("off ovf"))?,
             usize::try_from(len).map_err(|_| nf("len ovf"))?,
@@ -273,32 +278,32 @@ impl<Mode> LoaderImage<Mode> {
         self.bytes
             .get(s..s.checked_add(l).ok_or_else(|| nf("end ovf"))?)
             .ok_or_else(|| {
-                LoaderImageError::new(
+                lerr!(
                     E_LOADER_NON_FILE_BACKED_RX,
                     format!("RX slice [0x{s:x}..+0x{l:x}) OOB"),
                 )
             })
     }
-    pub fn rx_slice(&self, range: &RxRange) -> Result<&[u8], LoaderImageError> {
+    pub fn rx_slice(&self, range: &RxRange) -> LRes<&[u8]> {
         ensure_err!(
             range.image_blake3() == self.image_blake3
                 && range.image_generation() == self.image_generation,
-            LoaderImageError::new(
+            lerr!(
                 E_LOADER_IMAGE_MISMATCH,
                 "RxRange belongs to different LoaderImage"
             )
         );
         self.checked_file_slice(range.file_offset(), range.len())
     }
-    pub fn rx_range(&self, vaddr: u64, len: u64) -> Result<RxRange, LoaderImageError> {
+    pub fn rx_range(&self, vaddr: u64, len: u64) -> LRes<RxRange> {
         ensure_err!(
             len != 0,
-            LoaderImageError::new(E_LOADER_EMPTY_RANGE, "RX range length must be non-zero")
+            lerr!(E_LOADER_EMPTY_RANGE, "RX range length must be non-zero")
         );
         let seg =
             &self.pt_loads[find_containing_pt_load(&self.pt_loads, vaddr, len, PF_R | PF_X, PF_W)
                 .map_err(|e| {
-                    LoaderImageError::new(
+                    lerr!(
                         if matches!(e, ElfCoreError::SegmentFlagsMismatch) {
                             E_LOADER_RANGE_FLAGS_MISMATCH
                         } else {
@@ -310,12 +315,12 @@ impl<Mode> LoaderImage<Mode> {
         let delta = vaddr.saturating_sub(seg.p_vaddr);
         ensure_err!(
             delta.checked_add(len).is_some_and(|e| e <= seg.p_filesz),
-            LoaderImageError::new(E_LOADER_NON_FILE_BACKED_RX, "RX range extends into BSS")
+            lerr!(E_LOADER_NON_FILE_BACKED_RX, "RX range extends into BSS")
         );
         let file_offset = seg
             .p_offset
             .checked_add(delta)
-            .ok_or_else(|| LoaderImageError::new(E_LOADER_NON_FILE_BACKED_RX, "file_offset ovf"))?;
+            .ok_or_else(|| lerr!(E_LOADER_NON_FILE_BACKED_RX, "file_offset ovf"))?;
         Ok(RxRange {
             image_blake3: self.image_blake3,
             image_generation: self.image_generation,

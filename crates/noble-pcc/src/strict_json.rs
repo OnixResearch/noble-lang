@@ -26,30 +26,27 @@ impl<'de> DeserializeSeed<'de> for Seed<'_> {
         d.deserialize_any(self)
     }
 }
+macro_rules! visit_val {
+    ($($f:ident($t:ty) => $e:expr),+ $(,)?) => {
+        $( fn $f<E>(self, v: $t) -> Result<Value, E> { Ok($e(v)) } )+
+    };
+}
 impl<'de> Visitor<'de> for Seed<'_> {
     type Value = Value;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("valid JSON without duplicate keys")
     }
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-        Ok(Value::Bool(v))
-    }
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-        Ok(Value::Number(v.into()))
-    }
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-        Ok(Value::Number(v.into()))
-    }
+    visit_val!(
+        visit_bool(bool) => Value::Bool,
+        visit_i64(i64) => |n: i64| Value::Number(n.into()),
+        visit_u64(u64) => |n: u64| Value::Number(n.into()),
+        visit_str(&str) => |s: &str| Value::String(s.to_owned()),
+        visit_string(String) => Value::String,
+    );
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
         Number::from_f64(v)
             .map(Value::Number)
             .ok_or_else(|| E::custom("non-finite JSON float"))
-    }
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-        Ok(Value::String(v.to_owned()))
-    }
-    fn visit_string<E>(self, v: String) -> Result<Value, E> {
-        Ok(Value::String(v))
     }
     fn visit_unit<E>(self) -> Result<Value, E> {
         Ok(Value::Null)

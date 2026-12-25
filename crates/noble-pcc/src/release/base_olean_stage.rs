@@ -9,6 +9,7 @@ use super::{
         create_private_subdir, safe_remove_private_tree, set_mode_optb, EphemeralPrivateDir,
     },
     runner::run_scrubbed_tool,
+    RRes,
 };
 use crate::{pcc_elf::sha256_hex, strict_json::parse_strict_json_as};
 use noble_pcc_elf_core::{
@@ -46,7 +47,7 @@ pub const PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_RFC8439: &str =
     "36f1a7d56d035dcf0e936ed7d1f833b848c0907ca4798482883bb31f1c8949c6";
 pub const PINNED_RELEASE_SOURCE_CLOSURE_NOBLE_BASE_DEFS: &str =
     "778434c4bb56558fb3bdb7d8e6be140f3143f198fbf289477b71f9cfe184b952";
-const MAX_SINGLE_OLEAN_BYTES: u64 = 256 << 20;
+const MAX_OL: u64 = 256 << 20;
 static PUBLISH_SEQ: AtomicU64 = AtomicU64::new(1);
 const NOBLE_BASE_DEFS_MODULES: [&str; 1] = ["NobleBaseDefs"];
 const NOBLE_BASE_DEFS_WAVES: [&[&str]; 1] = [&["NobleBaseDefs"]];
@@ -144,22 +145,36 @@ pub struct VerifiedBaseOleanStage {
     stage_mode: BaseOleanStageMode,
     olean_sha256: BTreeMap<String, String>,
 }
-fn io_err(m: String) -> ReleaseDenial {
-    dn("E_OPTB_BASE_STAGE_IO", m)
+const E_IO: &str = "E_OPTB_BASE_STAGE_IO";
+const E_SYM: &str = "E_OPTB_BASE_STAGE_SYMLINK_FORBIDDEN";
+const E_MI: &str = "E_OPTB_BASE_STAGE_MANIFEST_INVALID";
+const E_CF: &str = "E_OPTB_BASE_STAGE_COMPILE_FAILED";
+const E_SM: &str = "E_OPTB_BASE_STAGE_SOURCE_MISSING";
+type SM = BaseOleanStageMode;
+type CP = BaseOleanCachePolicy;
+type Cl = BaseOleanClosure;
+fn io_err(m: impl Into<String>) -> ReleaseDenial {
+    dn(E_IO, m)
 }
-fn lstat_no_symlink(p: &Path, code: &'static str) -> Result<fs::Metadata, ReleaseDenial> {
+fn stage_key(tc: &PinnedToolchain, cl: Cl) -> String {
+    compute_base_olean_stage_cache_key(
+        tc.lean_binary_sha256(),
+        tc.libleanshared_sha256(),
+        cl.pinned_source_closure_blake3(),
+    )
+}
+fn lstat_no_symlink(p: &Path, code: &'static str) -> RRes<fs::Metadata> {
     let m =
         fs::symlink_metadata(p).map_err(|e| dn(code, format!("lstat `{}`: {e}", p.display())))?;
-    ensure_err!(
+    ensure_dn!(
         !m.file_type().is_symlink(),
-        dn(
-            "E_OPTB_BASE_STAGE_SYMLINK_FORBIDDEN",
-            format!("symlink `{}`", p.display())
-        )
+        E_SYM,
+        "symlink `{}`",
+        p.display()
     );
     Ok(m)
 }
-fn write_sealed_file(p: &Path, bytes: &[u8]) -> Result<(), ReleaseDenial> {
+fn write_sealed_file(p: &Path, bytes: &[u8]) -> RRes<()> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -180,15 +195,17 @@ fn write_sealed_file(p: &Path, bytes: &[u8]) -> Result<(), ReleaseDenial> {
     #[cfg(not(unix))]
     set_mode_optb(p, 0o400)
 }
-fn read_regular_bounded(p: &Path, max: u64, code: &'static str) -> Result<Vec<u8>, ReleaseDenial> {
+fn read_regular_bounded(p: &Path, max: u64, code: &'static str) -> RRes<Vec<u8>> {
     let _ = lstat_no_symlink(p, code)?;
     let f = fs::File::open(p).map_err(|e| dn(code, format!("open `{}`: {e}", p.display())))?;
     let fm = f
         .metadata()
         .map_err(|e| dn(code, format!("fstat `{}`: {e}", p.display())))?;
-    ensure_err!(
+    ensure_dn!(
         fm.file_type().is_file() && fm.len() <= max,
-        dn(code, format!("invalid/oversized `{}`", p.display()))
+        code,
+        "invalid/oversized `{}`",
+        p.display()
     );
     let mut buf = Vec::with_capacity(usize::try_from(fm.len()).unwrap_or(0));
     f.take(max + 1)
@@ -203,7 +220,7 @@ fn verify_and_stage_one_file(
     dst: &Path,
     exp_sha: &str,
     exp_b3: Option<&str>,
-) -> Result<(BaseOleanStageMode, String), ReleaseDenial> {
+) -> RRes<(SM, String)> {
     let (chk, audit) = (
         |p: &Path, alg, act: &str, exp| {
             (act == exp).then_some(()).ok_or_else(|| {
@@ -225,14 +242,14 @@ fn verify_and_stage_one_file(
                 m.file_type().is_file(),
                 mb,
                 m.len(),
-                MAX_SINGLE_OLEAN_BYTES,
+                MAX_OL,
             )
             .map_err(|e| {
                 dn(
                     if e == BaseOleanStageCoreError::SymlinkForbidden {
-                        "E_OPTB_BASE_STAGE_SYMLINK_FORBIDDEN"
+                        E_SYM
                     } else {
-                        "E_OPTB_BASE_STAGE_IO"
+                        E_IO
                     },
                     format!("audit `{}`: {e:?}", p.display()),
                 )
@@ -250,25 +267,25 @@ fn verify_and_stage_one_file(
                 std::io::copy(
                     &mut fs::File::open(dst)
                         .map_err(|e| io_err(format!("open: {e}")))?
-                        .take(MAX_SINGLE_OLEAN_BYTES + 1),
+                        .take(MAX_OL + 1),
                     &mut h
                 )
                 .map_err(|e| io_err(format!("read: {e}")))?
-                    <= MAX_SINGLE_OLEAN_BYTES,
-                io_err("oversized staged .olean".into())
+                    <= MAX_OL,
+                io_err("oversized staged .olean")
             );
             let a = h.finalize().to_hex().to_string();
             chk(dst, "BLAKE3", &a, exp)?;
-            return Ok((BaseOleanStageMode::ZeroCopyHardlinked, a));
+            return Ok((SM::ZeroCopyHardlinked, a));
         }
-        let b = read_regular_bounded(dst, MAX_SINGLE_OLEAN_BYTES, "E_OPTB_BASE_STAGE_IO")?;
+        let b = read_regular_bounded(dst, MAX_OL, E_IO)?;
         chk(dst, "SHA-256", &sha256_hex(&b), exp_sha)?;
         return Ok((
-            BaseOleanStageMode::ZeroCopyHardlinked,
+            SM::ZeroCopyHardlinked,
             blake3::hash(&b).to_hex().to_string(),
         ));
     }
-    let bytes = read_regular_bounded(src, MAX_SINGLE_OLEAN_BYTES, "E_OPTB_BASE_STAGE_IO")?;
+    let bytes = read_regular_bounded(src, MAX_OL, E_IO)?;
     let act_b3 = blake3::hash(&bytes).to_hex().to_string();
     if let Some(exp) = exp_b3 {
         chk(src, "BLAKE3", &act_b3, exp)?;
@@ -276,7 +293,7 @@ fn verify_and_stage_one_file(
         chk(src, "SHA-256", &sha256_hex(&bytes), exp_sha)?;
     }
     write_sealed_file(dst, &bytes)?;
-    Ok((BaseOleanStageMode::PrivateCopyFallback, act_b3))
+    Ok((SM::PrivateCopyFallback, act_b3))
 }
 pub fn compute_base_olean_stage_cache_key(
     lean_sha: &str,
@@ -291,6 +308,47 @@ pub fn compute_base_olean_stage_cache_key(
     .to_hex()
     .to_string()
 }
+fn write_sealed_map(dir: &Path, files: &BTreeMap<String, Vec<u8>>) -> RRes<()> {
+    for (f, b) in files {
+        write_sealed_file(&dir.join(f), b)?;
+    }
+    Ok(())
+}
+fn verify_stage_policy(
+    closure: BaseOleanClosure,
+) -> RRes<noble_pcc_elf_core::option_b_base_stage_core::VerifiedBaseStagePolicyWitness> {
+    let cb3 = decode_hex_32(
+        closure.pinned_source_closure_blake3(),
+        "base_closure_blake3",
+    )?;
+    verify_base_stage_policy_witness(
+        BASE_STAGE_DIR_MODE,
+        BASE_STAGE_FILE_MODE,
+        BASE_STAGE_OUT_OLEAN_IDX,
+        BASE_STAGE_STAGED_BASE_IDX,
+        BASE_STAGE_LEAN_PATH_ENTRIES,
+        false,
+        closure.modules().len(),
+        cb3,
+    )
+    .map_err(|c| {
+        dn(
+            "E_OPTB_BASE_STAGE_POLICY_INVALID",
+            format!("Verus option_b_base_stage_core rejected witness (code {c})"),
+        )
+    })
+}
+fn map_stage_manifest_err(e: BaseOleanStageCoreError) -> ReleaseDenial {
+    use BaseOleanStageCoreError as E;
+    let code = match e {
+        E::InvalidManifestSchema | E::ModuleCountMismatch => E_MI,
+        E::ToolchainMismatch => "E_OPTB_BASE_STAGE_TOOLCHAIN_MISMATCH",
+        E::ClosureMismatch => "E_OPTB_BASE_STAGE_CLOSURE_MISMATCH",
+        E::CacheKeyMismatch => "E_OPTB_BASE_STAGE_KEY_MISMATCH",
+        _ => "E_OPTB_BASE_STAGE_MANIFEST_MISMATCH",
+    };
+    dn(code, format!("manifest audit: {e:?}"))
+}
 fn compute_manifest_blake3(
     schema: &str,
     cache_key: &str,
@@ -300,33 +358,16 @@ fn compute_manifest_blake3(
     olean_sha256: &BTreeMap<String, String>,
     olean_blake3: Option<&BTreeMap<String, String>>,
 ) -> String {
-    let mut h = blake3::Hasher::new();
-    for f in [
-        BASE_OLEAN_MANIFEST_DIGEST_DOMAIN,
-        schema,
-        cache_key,
-        lean_sha,
-        liblean_sha,
-        closure_b3,
-    ] {
-        h.update(f.as_bytes());
-        h.update(&[0]);
+    let mut h = crate::HashBuf::new(BASE_OLEAN_MANIFEST_DIGEST_DOMAIN);
+    for f in [schema, cache_key, lean_sha, liblean_sha, closure_b3] {
+        h.cstr(f);
     }
-    for (tag, m) in [(None, olean_sha256)]
-        .into_iter()
-        .chain(olean_blake3.map(|b| (Some(b"blake3\0".as_slice()), b)))
-    {
-        if let Some(t) = tag {
-            h.update(t);
-        }
-        for (k, v) in m {
-            h.update(k.as_bytes());
-            h.update(&[0]);
-            h.update(v.as_bytes());
-            h.update(&[0]);
-        }
+    h.kv_map(olean_sha256, true);
+    if let Some(b) = olean_blake3 {
+        h.cstr("blake3");
+        h.kv_map(b, true);
     }
-    h.finalize().to_hex().to_string()
+    h.hex()
 }
 fn build_v2_manifest(
     cache_key: &str,
@@ -367,39 +408,33 @@ impl VerifiedBaseOleanStage {
         ref olean_sha256: BTreeMap<String, String>;
     );
     fn load_verified_from_dir_inner(
-        cache_dir: &Path,
+        dir: &Path,
         tc: &PinnedToolchain,
-        closure: BaseOleanClosure,
-        upgrade_v1: bool,
-    ) -> Result<Self, ReleaseDenial> {
-        ensure_err!(
-            lstat_no_symlink(cache_dir, "E_OPTB_BASE_STAGE_MISSING")?.is_dir(),
-            dn(
-                "E_OPTB_BASE_STAGE_MISSING",
-                format!("`{}` not a dir", cache_dir.display())
-            )
+        cl: Cl,
+        up_v1: bool,
+    ) -> RRes<Self> {
+        ensure_dn!(
+            lstat_no_symlink(dir, "E_OPTB_BASE_STAGE_MISSING")?.is_dir(),
+            "E_OPTB_BASE_STAGE_MISSING",
+            "`{}` not a dir",
+            dir.display()
         );
-        let (expected_key, expected, mut actual) = (
-            compute_base_olean_stage_cache_key(
-                tc.lean_binary_sha256(),
-                tc.libleanshared_sha256(),
-                closure.pinned_source_closure_blake3(),
-            ),
-            closure
-                .modules()
+        let (ekey, exp, mut act) = (
+            stage_key(tc, cl),
+            cl.modules()
                 .iter()
                 .map(|m| format!("{m}.olean"))
                 .chain([BASE_OLEAN_MANIFEST_FILE.into()])
                 .collect::<BTreeSet<_>>(),
             BTreeSet::new(),
         );
-        for er in fs::read_dir(cache_dir).map_err(|e| io_err(format!("read_dir: {e}")))? {
-            let entry = er.map_err(|e| io_err(format!("read_dir entry: {e}")))?;
-            let path = entry.path();
-            let Some(name) = lstat_no_symlink(&path, "E_OPTB_BASE_STAGE_IO")?
+        for er in fs::read_dir(dir).map_err(|e| io_err(format!("read_dir: {e}")))? {
+            let ent = er.map_err(|e| io_err(format!("read_dir entry: {e}")))?;
+            let path = ent.path();
+            let Some(name) = lstat_no_symlink(&path, E_IO)?
                 .file_type()
                 .is_file()
-                .then(|| entry.file_name().to_str().map(str::to_string))
+                .then(|| ent.file_name().to_str().map(str::to_string))
                 .flatten()
             else {
                 return Err(dn(
@@ -407,184 +442,113 @@ impl VerifiedBaseOleanStage {
                     format!("invalid entry `{}`", path.display()),
                 ));
             };
-            ensure_err!(
-                expected.contains(&name) && actual.len() < expected.len(),
-                dn(
-                    "E_OPTB_BASE_STAGE_EXTRA_FILE",
-                    format!("extra file `{name}`")
-                )
+            ensure_dn!(
+                exp.contains(&name) && act.len() < exp.len(),
+                "E_OPTB_BASE_STAGE_EXTRA_FILE",
+                "extra file `{name}`"
             );
-            actual.insert(name);
+            act.insert(name);
         }
-        stage_core::validate_enumerated_stage_entries(
-            expected.len(),
-            actual.len(),
-            false,
-            false,
-            false,
-        )
-        .map_err(|_| {
-            dn(
-                "E_OPTB_BASE_STAGE_MISSING_FILE",
-                "missing staged .olean or manifest",
-            )
-        })?;
-        let mi = "E_OPTB_BASE_STAGE_MANIFEST_INVALID";
-        let mbytes = read_regular_bounded(&cache_dir.join(BASE_OLEAN_MANIFEST_FILE), 1 << 20, mi)?;
+        stage_core::validate_enumerated_stage_entries(exp.len(), act.len(), false, false, false)
+            .map_err(|_| {
+                dn(
+                    "E_OPTB_BASE_STAGE_MISSING_FILE",
+                    "missing staged .olean or manifest",
+                )
+            })?;
+        let mb = read_regular_bounded(&dir.join(BASE_OLEAN_MANIFEST_FILE), 1 << 20, E_MI)?;
         let RawBaseOleanManifest {
-            schema,
-            cache_key,
-            lean_binary_sha256,
-            libleanshared_sha256,
-            base_closure_blake3,
-            olean_sha256,
-            olean_blake3,
-            manifest_blake3,
+            schema: sc,
+            cache_key: ck,
+            lean_binary_sha256: lb,
+            libleanshared_sha256: ll,
+            base_closure_blake3: bc,
+            olean_sha256: os,
+            olean_blake3: ob,
+            manifest_blake3: mbl,
         } = parse_strict_json_as(
-            std::str::from_utf8(&mbytes).map_err(|e| dn(mi, format!("UTF-8: {e}")))?,
-            mi,
-            mi,
-            mi,
+            std::str::from_utf8(&mb).map_err(|e| dn(E_MI, format!("UTF-8: {e}")))?,
+            E_MI,
+            E_MI,
+            E_MI,
             "base olean manifest",
             ReleaseDenial::new,
         )?;
         let ver =
             stage_core::validate_base_olean_manifest_integrity(&BaseOleanManifestAuditInput {
-                is_schema_v1: schema == BASE_OLEAN_MANIFEST_SCHEMA,
-                is_schema_v2: schema == BASE_OLEAN_MANIFEST_SCHEMA_V2,
-                has_blake3_map: olean_blake3.is_some(),
-                expected_module_count: closure.modules().len(),
-                sha256_map_len: olean_sha256.len(),
-                blake3_map_len: olean_blake3.as_ref().map_or(0, BTreeMap::len),
-                lean_sha256_matches: lean_binary_sha256 == tc.lean_binary_sha256(),
-                libleanshared_sha256_matches: libleanshared_sha256 == tc.libleanshared_sha256(),
-                base_closure_matches: base_closure_blake3 == closure.pinned_source_closure_blake3(),
-                cache_key_matches: cache_key == expected_key,
-                manifest_blake3_matches: manifest_blake3
-                    == compute_manifest_blake3(
-                        &schema,
-                        &cache_key,
-                        &lean_binary_sha256,
-                        &libleanshared_sha256,
-                        &base_closure_blake3,
-                        &olean_sha256,
-                        olean_blake3.as_ref(),
-                    ),
+                is_schema_v1: sc == BASE_OLEAN_MANIFEST_SCHEMA,
+                is_schema_v2: sc == BASE_OLEAN_MANIFEST_SCHEMA_V2,
+                has_blake3_map: ob.is_some(),
+                expected_module_count: cl.modules().len(),
+                sha256_map_len: os.len(),
+                blake3_map_len: ob.as_ref().map_or(0, BTreeMap::len),
+                lean_sha256_matches: lb == tc.lean_binary_sha256(),
+                libleanshared_sha256_matches: ll == tc.libleanshared_sha256(),
+                base_closure_matches: bc == cl.pinned_source_closure_blake3(),
+                cache_key_matches: ck == ekey,
+                manifest_blake3_matches: mbl
+                    == compute_manifest_blake3(&sc, &ck, &lb, &ll, &bc, &os, ob.as_ref()),
             })
-            .map_err(|e| {
-                dn(
-                    match e {
-                        BaseOleanStageCoreError::InvalidManifestSchema
-                        | BaseOleanStageCoreError::ModuleCountMismatch => mi,
-                        BaseOleanStageCoreError::ToolchainMismatch => {
-                            "E_OPTB_BASE_STAGE_TOOLCHAIN_MISMATCH"
-                        }
-                        BaseOleanStageCoreError::ClosureMismatch => {
-                            "E_OPTB_BASE_STAGE_CLOSURE_MISMATCH"
-                        }
-                        BaseOleanStageCoreError::CacheKeyMismatch => {
-                            "E_OPTB_BASE_STAGE_KEY_MISMATCH"
-                        }
-                        _ => "E_OPTB_BASE_STAGE_MANIFEST_MISMATCH",
-                    },
-                    format!("manifest audit: {e:?}"),
-                )
-            })?;
-        let staged_dir = cache_dir
+            .map_err(map_stage_manifest_err)?;
+        let sd = dir
             .parent()
             .and_then(|p| EphemeralPrivateDir::create_in(p, "base-stage").ok())
             .map_or_else(|| EphemeralPrivateDir::create("base-stage"), Ok)?;
-        let results: Vec<Result<(String, BaseOleanStageMode, String), ReleaseDenial>> =
-            thread::scope(|scope| {
-                closure
-                    .modules()
-                    .iter()
-                    .map(|&m| {
-                        let (f, sr, br, sroot) = (
-                            format!("{m}.olean"),
-                            &olean_sha256,
-                            &olean_blake3,
-                            staged_dir.path(),
-                        );
-                        scope.spawn(move || {
-                            let es = sr
-                                .get(&f)
-                                .ok_or_else(|| dn(mi, format!("missing SHA-256 `{f}`")))?;
-                            let eb = br
-                                .as_ref()
-                                .map(|mp| {
-                                    mp.get(&f)
-                                        .map(String::as_str)
-                                        .ok_or_else(|| dn(mi, format!("missing BLAKE3 `{f}`")))
-                                })
-                                .transpose()?;
-                            let (mode, b3) = verify_and_stage_one_file(
-                                &cache_dir.join(&f),
-                                &sroot.join(&f),
-                                es,
-                                eb,
-                            )?;
-                            Ok((f, mode, b3))
-                        })
+        let res: Vec<RRes<(String, SM, String)>> = thread::scope(|scope| {
+            cl.modules()
+                .iter()
+                .map(|&m| {
+                    let (f, sr, br, sroot) = (format!("{m}.olean"), &os, &ob, sd.path());
+                    scope.spawn(move || {
+                        let es = sr
+                            .get(&f)
+                            .ok_or_else(|| dn(E_MI, format!("missing SHA-256 `{f}`")))?;
+                        let eb = br
+                            .as_ref()
+                            .map(|mp| {
+                                mp.get(&f)
+                                    .map(String::as_str)
+                                    .ok_or_else(|| dn(E_MI, format!("missing BLAKE3 `{f}`")))
+                            })
+                            .transpose()?;
+                        let (mode, b3) =
+                            verify_and_stage_one_file(&dir.join(&f), &sroot.join(&f), es, eb)?;
+                        Ok((f, mode, b3))
                     })
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| Err(io_err("base stage panicked".into())))
-                    })
-                    .collect()
-            });
-        let (mut all_hl, mut b3_map) = (true, BTreeMap::new());
-        for r in results {
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(io_err("base stage panicked")))
+                })
+                .collect()
+        });
+        let (mut hl, mut b3m) = (true, BTreeMap::new());
+        for r in res {
             let (f, mode, b3) = r?;
-            all_hl &= mode == BaseOleanStageMode::ZeroCopyHardlinked;
-            b3_map.insert(f, b3);
+            hl &= mode == SM::ZeroCopyHardlinked;
+            b3m.insert(f, b3);
         }
-        let cb3 = decode_hex_32(
-            closure.pinned_source_closure_blake3(),
-            "base_closure_blake3",
-        )?;
-        let stage_w = verify_base_stage_policy_witness(
-            BASE_STAGE_DIR_MODE,
-            BASE_STAGE_FILE_MODE,
-            BASE_STAGE_OUT_OLEAN_IDX,
-            BASE_STAGE_STAGED_BASE_IDX,
-            BASE_STAGE_LEAN_PATH_ENTRIES,
-            false,
-            closure.modules().len(),
-            cb3,
-        )
-        .map_err(|c| {
-            dn(
-                "E_OPTB_BASE_STAGE_POLICY_INVALID",
-                format!("Verus option_b_base_stage_core rejected witness (code {c})"),
-            )
-        })?;
-        set_mode_optb(staged_dir.path(), stage_w.dir_mode())?;
-        if ver != BaseOleanManifestVersion::V2WithBlake3 && upgrade_v1 {
+        let sw = verify_stage_policy(cl)?;
+        set_mode_optb(sd.path(), sw.dir_mode())?;
+        if ver != BaseOleanManifestVersion::V2WithBlake3 && up_v1 {
             let is_dir = |p: &Path| {
                 fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
             };
             if let (Ok(json), Some(parent)) = (
-                serde_json::to_vec_pretty(&build_v2_manifest(
-                    &expected_key,
-                    tc,
-                    closure,
-                    &olean_sha256,
-                    b3_map,
-                )),
-                cache_dir.parent().filter(|_| is_dir(cache_dir)),
+                serde_json::to_vec_pretty(&build_v2_manifest(&ekey, tc, cl, &os, b3m)),
+                dir.parent().filter(|_| is_dir(dir)),
             ) {
                 if let Ok(td) = EphemeralPrivateDir::create_in(parent, "manifest-upgrade") {
                     let tmp = td.path().join(BASE_OLEAN_MANIFEST_FILE);
                     if write_sealed_file(&tmp, &json).is_ok()
-                        && is_dir(cache_dir)
-                        && set_mode_optb(cache_dir, 0o700).is_ok()
+                        && is_dir(dir)
+                        && set_mode_optb(dir, 0o700).is_ok()
                     {
-                        let _ = fs::rename(&tmp, cache_dir.join(BASE_OLEAN_MANIFEST_FILE))
+                        let _ = fs::rename(&tmp, dir.join(BASE_OLEAN_MANIFEST_FILE))
                             .map_err(|_| fs::remove_file(&tmp));
-                        let _ = set_mode_optb(cache_dir, stage_w.dir_mode());
+                        let _ = set_mode_optb(dir, sw.dir_mode());
                     } else {
                         let _ = fs::remove_file(&tmp);
                     }
@@ -592,126 +556,95 @@ impl VerifiedBaseOleanStage {
             }
         }
         Ok(Self {
-            staged_dir,
-            closure,
-            cache_key: expected_key,
+            staged_dir: sd,
+            closure: cl,
+            cache_key: ekey,
             source: BaseOleanStageSource::CacheHit,
-            stage_mode: if all_hl {
-                BaseOleanStageMode::ZeroCopyHardlinked
+            stage_mode: if hl {
+                SM::ZeroCopyHardlinked
             } else {
-                BaseOleanStageMode::PrivateCopyFallback
+                SM::PrivateCopyFallback
             },
-            olean_sha256,
+            olean_sha256: os,
         })
     }
-    pub fn load_or_build(
-        tc: &PinnedToolchain,
-        proof_dir: &Path,
-        closure: BaseOleanClosure,
-        policy: BaseOleanCachePolicy,
-    ) -> Result<Self, ReleaseDenial> {
-        let (cache_key, prebuilt) = (
-            compute_base_olean_stage_cache_key(
-                tc.lean_binary_sha256(),
-                tc.libleanshared_sha256(),
-                closure.pinned_source_closure_blake3(),
-            ),
-            |root: &Path, key: &str| {
-                let k = root.join(key);
-                if fs::symlink_metadata(&k).is_ok() {
-                    Some(k)
-                } else if fs::symlink_metadata(root.join(BASE_OLEAN_MANIFEST_FILE)).is_ok() {
-                    Some(root.to_path_buf())
-                } else {
-                    None
-                }
-            },
-        );
-        let publish_root = match policy {
-            BaseOleanCachePolicy::ReadOnlyPrebuilt(root) => {
+    pub fn load_or_build(tc: &PinnedToolchain, pdir: &Path, cl: Cl, pol: CP) -> RRes<Self> {
+        let (key, prebuilt) = (stage_key(tc, cl), |root: &Path, k: &str| {
+            let kp = root.join(k);
+            if fs::symlink_metadata(&kp).is_ok() {
+                Some(kp)
+            } else if fs::symlink_metadata(root.join(BASE_OLEAN_MANIFEST_FILE)).is_ok() {
+                Some(root.to_path_buf())
+            } else {
+                None
+            }
+        });
+        let proot = match pol {
+            CP::ReadOnlyPrebuilt(r) => {
                 return Self::load_verified_from_dir_inner(
-                    &prebuilt(&root, &cache_key).unwrap_or(root),
+                    &prebuilt(&r, &key).unwrap_or(r),
                     tc,
-                    closure,
+                    cl,
                     false,
-                )
+                );
             }
-            BaseOleanCachePolicy::CustomCacheRoot(root) => root,
-            BaseOleanCachePolicy::PrebuiltOrCacheRoot {
-                prebuilt_root,
+            CP::PrebuiltOrCacheRoot {
+                prebuilt_root: Some(r),
                 cache_root,
-            } => {
-                if let Some(t) = prebuilt_root.and_then(|r| prebuilt(&r, &cache_key)) {
-                    return Self::load_verified_from_dir_inner(&t, tc, closure, false);
-                }
-                cache_root
+            } => match prebuilt(&r, &key) {
+                Some(t) => return Self::load_verified_from_dir_inner(&t, tc, cl, false),
+                None => cache_root,
+            },
+            CP::PrebuiltOrCacheRoot {
+                prebuilt_root: None,
+                cache_root,
             }
+            | CP::CustomCacheRoot(cache_root) => cache_root,
         };
-        let key_dir = publish_root.join(&cache_key);
-        if fs::symlink_metadata(&key_dir).is_ok() {
-            return Self::load_verified_from_dir_inner(&key_dir, tc, closure, true);
+        let kdir = proot.join(&key);
+        if fs::symlink_metadata(&kdir).is_ok() {
+            return Self::load_verified_from_dir_inner(&kdir, tc, cl, true);
         }
-        let canon = fs::canonicalize(proof_dir).map_err(|e| {
-            dn(
-                "E_OPTB_BASE_STAGE_SOURCE_MISSING",
-                format!("canonicalize `{}`: {e}", proof_dir.display()),
-            )
-        })?;
-        let in_mem: BTreeMap<_, _> = closure
+        let canon = fs::canonicalize(pdir)
+            .map_err(|e| dn(E_SM, format!("canonicalize `{}`: {e}", pdir.display())))?;
+        let in_mem: BTreeMap<_, _> = cl
             .modules()
             .iter()
             .map(|&m| {
                 let f = format!("{m}.lean");
                 Ok((
                     f.clone(),
-                    read_regular_bounded(
-                        &canon.join(&f),
-                        MAX_SINGLE_OLEAN_BYTES,
-                        "E_OPTB_BASE_STAGE_SOURCE_MISSING",
-                    )?,
+                    read_regular_bounded(&canon.join(&f), MAX_OL, E_SM)?,
                 ))
             })
-            .collect::<Result<_, ReleaseDenial>>()?;
-        let mut ch = blake3::Hasher::new();
-        ch.update(SOURCE_CLOSURE_DOMAIN.as_bytes());
-        ch.update(&[0]);
+            .collect::<RRes<_>>()?;
+        let mut ch = crate::HashBuf::new(SOURCE_CLOSURE_DOMAIN);
         for (f, b) in &in_mem {
-            ch.update(f.as_bytes());
-            ch.update(&[0]);
-            ch.update(
-                &u64::try_from(b.len())
-                    .map_err(|_| io_err("source len ovf".into()))?
-                    .to_le_bytes(),
-            );
-            ch.update(blake3::hash(b).as_bytes());
+            ch.cstr(f);
+            ch.u64(u64::try_from(b.len()).map_err(|_| io_err("source len ovf"))?);
+            ch.raw(blake3::hash(b).as_bytes());
         }
-        let act = ch.finalize().to_hex().to_string();
-        ensure_err!(
-            act == closure.pinned_source_closure_blake3(),
-            dn(
-                "E_OPTB_BASE_STAGE_SOURCE_CLOSURE_MISMATCH",
-                format!(
-                    "source closure `{act}` != `{}`",
-                    closure.pinned_source_closure_blake3()
-                )
-            )
+        let act = ch.hex();
+        ensure_dn!(
+            act == cl.pinned_source_closure_blake3(),
+            "E_OPTB_BASE_STAGE_SOURCE_CLOSURE_MISMATCH",
+            "source closure `{act}` != `{}`",
+            cl.pinned_source_closure_blake3()
         );
         let work = EphemeralPrivateDir::create("base-build")?;
-        let (src_snap, build_out) = (
+        let (src_s, out_d) = (
             create_private_subdir(work.path(), "src_snapshot", 0o700)?,
             create_private_subdir(work.path(), "build_out", 0o700)?,
         );
         verify_base_stage_permissions(BASE_STAGE_DIR_MODE, BASE_STAGE_FILE_MODE)
             .map_err(|c| io_err(format!("Verus perms (code {c})")))?;
-        for (f, b) in &in_mem {
-            write_sealed_file(&src_snap.join(f), b)?;
-        }
-        set_mode_optb(&src_snap, BASE_STAGE_DIR_MODE)?;
-        for &wave in closure.compile_waves() {
+        write_sealed_map(&src_s, &in_mem)?;
+        set_mode_optb(&src_s, BASE_STAGE_DIR_MODE)?;
+        for &wave in cl.compile_waves() {
             for r in thread::scope(|scope| {
                 wave.iter()
                     .map(|&m| {
-                        let (sr, or, wr) = (&src_snap, &build_out, work.path());
+                        let (sr, or, wr) = (&src_s, &out_d, work.path());
                         scope.spawn(move || {
                             stage_core::validate_staged_lean_path_order(&[
                                 LeanPathEntryKind::OutOleanDir,
@@ -739,15 +672,13 @@ impl VerifiedBaseOleanStage {
                                 300_000,
                                 &format!("optb base lean {m}"),
                             )?;
-                            ensure_err!(
+                            ensure_dn!(
                                 out.success && out.exit_code == Some(0),
-                                dn(
-                                    "E_OPTB_BASE_STAGE_COMPILE_FAILED",
-                                    format!(
-                                        "lean `{m}` failed (exit {:?}): {}\n{}",
-                                        out.exit_code, out.stdout, out.stderr
-                                    )
-                                )
+                                E_CF,
+                                "lean `{m}` failed (exit {:?}): {}\n{}",
+                                out.exit_code,
+                                out.stdout,
+                                out.stderr
                             );
                             Ok(())
                         })
@@ -755,50 +686,38 @@ impl VerifiedBaseOleanStage {
                     .collect::<Vec<_>>()
                     .into_iter()
                     .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            Err(dn(
-                                "E_OPTB_BASE_STAGE_COMPILE_FAILED",
-                                "base compile panicked",
-                            ))
-                        })
+                        h.join()
+                            .unwrap_or_else(|_| Err(dn(E_CF, "base compile panicked")))
                     })
                     .collect::<Vec<_>>()
             }) {
                 r?;
             }
         }
-        let (mut oleans, mut olean_sha256, mut olean_blake3) =
-            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-        for &m in closure.modules() {
+        let (mut ol, mut osha, mut ob3) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        for &m in cl.modules() {
             let f = format!("{m}.olean");
-            let b = read_regular_bounded(
-                &build_out.join(&f),
-                MAX_SINGLE_OLEAN_BYTES,
-                "E_OPTB_BASE_STAGE_COMPILE_FAILED",
-            )?;
-            olean_sha256.insert(f.clone(), sha256_hex(&b));
-            olean_blake3.insert(f.clone(), blake3::hash(&b).to_hex().to_string());
-            oleans.insert(f, b);
+            let b = read_regular_bounded(&out_d.join(&f), MAX_OL, E_CF)?;
+            osha.insert(f.clone(), sha256_hex(&b));
+            ob3.insert(f.clone(), blake3::hash(&b).to_hex().to_string());
+            ol.insert(f, b);
         }
-        let seal_dir =
-            |dir: &Path, manifest: Option<&RawBaseOleanManifest>| -> Result<(), ReleaseDenial> {
-                for (f, b) in &oleans {
-                    write_sealed_file(&dir.join(f), b)?;
-                }
-                if let Some(m) = manifest {
-                    write_sealed_file(
-                        &dir.join(BASE_OLEAN_MANIFEST_FILE),
-                        &serde_json::to_vec_pretty(m)
-                            .map_err(|e| io_err(format!("encode manifest: {e}")))?,
-                    )?;
-                }
-                set_mode_optb(dir, 0o500)
-            };
-        fs::create_dir_all(&publish_root)
-            .map_err(|e| io_err(format!("create_dir_all `{}`: {e}", publish_root.display())))?;
-        set_mode_optb(&publish_root, 0o700)?;
-        let (tmp_dir, mut db) = (
-            publish_root.join(format!(
+        let seal_dir = |dir: &Path, manifest: Option<&RawBaseOleanManifest>| -> RRes<()> {
+            write_sealed_map(dir, &ol)?;
+            if let Some(m) = manifest {
+                write_sealed_file(
+                    &dir.join(BASE_OLEAN_MANIFEST_FILE),
+                    &serde_json::to_vec_pretty(m)
+                        .map_err(|e| io_err(format!("encode manifest: {e}")))?,
+                )?;
+            }
+            set_mode_optb(dir, 0o500)
+        };
+        fs::create_dir_all(&proot)
+            .map_err(|e| io_err(format!("create_dir_all `{}`: {e}", proot.display())))?;
+        set_mode_optb(&proot, 0o700)?;
+        let (tmp, mut db) = (
+            proot.join(format!(
                 ".staging-{}-{}",
                 std::process::id(),
                 PUBLISH_SEQ.fetch_add(1, Ordering::Relaxed)
@@ -807,57 +726,29 @@ impl VerifiedBaseOleanStage {
         );
         #[cfg(unix)]
         db.mode(0o700);
-        db.create(&tmp_dir)
-            .map_err(|e| io_err(format!("create `{}`: {e}", tmp_dir.display())))?;
-        if let Err(err) = seal_dir(
-            &tmp_dir,
-            Some(&build_v2_manifest(
-                &cache_key,
-                tc,
-                closure,
-                &olean_sha256,
-                olean_blake3,
-            )),
-        ) {
-            safe_remove_private_tree(&tmp_dir);
+        db.create(&tmp)
+            .map_err(|e| io_err(format!("create `{}`: {e}", tmp.display())))?;
+        if let Err(err) = seal_dir(&tmp, Some(&build_v2_manifest(&key, tc, cl, &osha, ob3))) {
+            safe_remove_private_tree(&tmp);
             return Err(err);
         }
-        if let Err(e) = fs::rename(&tmp_dir, &key_dir) {
-            safe_remove_private_tree(&tmp_dir);
+        if let Err(e) = fs::rename(&tmp, &kdir) {
+            safe_remove_private_tree(&tmp);
             ensure_err!(
-                fs::symlink_metadata(&key_dir).is_ok(),
-                io_err(format!("rename `{}`: {e}", key_dir.display()))
+                fs::symlink_metadata(&kdir).is_ok(),
+                io_err(format!("rename `{}`: {e}", kdir.display()))
             );
         }
-        let cb3 = decode_hex_32(
-            closure.pinned_source_closure_blake3(),
-            "base_closure_blake3",
-        )?;
-        let _stage_w = verify_base_stage_policy_witness(
-            BASE_STAGE_DIR_MODE,
-            BASE_STAGE_FILE_MODE,
-            BASE_STAGE_OUT_OLEAN_IDX,
-            BASE_STAGE_STAGED_BASE_IDX,
-            BASE_STAGE_LEAN_PATH_ENTRIES,
-            false,
-            closure.modules().len(),
-            cb3,
-        )
-        .map_err(|c| {
-            dn(
-                "E_OPTB_BASE_STAGE_POLICY_INVALID",
-                format!("Verus option_b_base_stage_core rejected witness (code {c})"),
-            )
-        })?;
-        let staged_dir = EphemeralPrivateDir::create("base-stage")?;
-        seal_dir(staged_dir.path(), None)?;
+        let _sw = verify_stage_policy(cl)?;
+        let sd = EphemeralPrivateDir::create("base-stage")?;
+        seal_dir(sd.path(), None)?;
         Ok(Self {
-            staged_dir,
-            closure,
-            cache_key,
+            staged_dir: sd,
+            closure: cl,
+            cache_key: key,
             source: BaseOleanStageSource::ColdBuilt,
-            stage_mode: BaseOleanStageMode::PrivateCopyFallback,
-            olean_sha256,
+            stage_mode: SM::PrivateCopyFallback,
+            olean_sha256: osha,
         })
     }
 }

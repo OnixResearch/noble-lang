@@ -1,9 +1,8 @@
 use super::{
-    custody::{
-        PinnedToolchain, ReleaseDenial, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS,
-    },
+    custody::{PinnedToolchain, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS},
     dn,
     option_b_sandbox::create_private_subdir,
+    RRes,
 };
 use std::{
     fs,
@@ -45,7 +44,7 @@ pub(super) fn wait_child_bounded(
     wait_code: &'static str,
     lbl: &str,
     on_abort: impl FnOnce(),
-) -> Result<ExitStatus, ReleaseDenial> {
+) -> RRes<ExitStatus> {
     loop {
         let err = match child.try_wait() {
             Ok(Some(st)) => return Ok(st),
@@ -69,7 +68,7 @@ pub(super) fn join_bounded_pipe(
     lbl: &str,
     stream: &str,
     max: usize,
-) -> Result<Vec<u8>, ReleaseDenial> {
+) -> RRes<Vec<u8>> {
     let (bytes, trunc) = h
         .join()
         .map_err(|_| dn(io, format!("{stream} reader panicked for `{lbl}`")))?
@@ -84,7 +83,7 @@ pub(super) fn run_pinned_cmd_bounded(
     lbl: &str,
     max_out: usize,
     max_err: usize,
-) -> Result<SubprocessOutcome, ReleaseDenial> {
+) -> RRes<SubprocessOutcome> {
     let (io_c, tr_c, mut child) = (
         "E_RELEASE_SUBPROCESS_IO",
         "E_RELEASE_SUBPROCESS_OUTPUT_TRUNCATED",
@@ -113,9 +112,10 @@ pub(super) fn run_pinned_cmd_bounded(
         io_c,
         &format!("pinned `{lbl}`"),
         || {
-            for h in [oh.take(), eh.take()].into_iter().flatten() {
-                let _ = h.join();
-            }
+            let _ = (
+                oh.take().map(thread::JoinHandle::join),
+                eh.take().map(thread::JoinHandle::join),
+            );
         },
     )?;
     let (out_b, err_b) = (
@@ -152,7 +152,7 @@ pub(super) fn run_scrubbed_tool(
     lean_paths: &[&Path],
     timeout_ms: u64,
     lbl: &str,
-) -> Result<SubprocessOutcome, ReleaseDenial> {
+) -> RRes<SubprocessOutcome> {
     let root = create_private_subdir(parent, sub, 0o700)?;
     let [cwd, home, tmp] = ["cwd", "home", "tmp"].map(|s| create_private_subdir(&root, s, 0o700));
     crate::pcc_elf::apply_scrubbed_lean_env_with_paths(
@@ -182,10 +182,7 @@ pub(super) fn parse_nanoda_checked_count(stdout: &str) -> Option<usize> {
             .filter(|&n| n > 0)
     })
 }
-pub(super) fn classify_con_ron_outcome(
-    out: &SubprocessOutcome,
-    mod_name: &str,
-) -> Result<usize, ReleaseDenial> {
+pub(super) fn classify_con_ron_outcome(out: &SubprocessOutcome, mod_name: &str) -> RRes<usize> {
     use noble_pcc_elf_core::tcb_parsers::release_checker_core::{
         classify_con_ron_exit_code, CoreConRonExitKind as K,
     };
@@ -231,7 +228,7 @@ pub(super) fn write_nanoda_8mb_config(
     cfg_path: &Path,
     export_path: &Path,
     err_code: &'static str,
-) -> Result<(), ReleaseDenial> {
+) -> RRes<()> {
     let cfg = serde_json::json!({
         "export_file_path": export_path.display().to_string(),
         "use_stdin": false,

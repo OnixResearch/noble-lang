@@ -1,8 +1,9 @@
 use super::{
-    dn, parse_strict_json_mapped, validate_vermilion_summary, BTreeSet, ReleaseDenial,
-    VermilionCoreBoundarySummary, E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID,
+    dn, parse_strict_json_mapped, validate_vermilion_summary, BTreeSet, RRes, ReleaseDenial,
+    VermilionCoreBoundarySummary, E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID as E_VR,
     VERMILION_CORE_PROBE_SCHEMA, VERMILION_SOLVER_PROVENANCE_STATUSES,
 };
+use serde_json::Value as Jv;
 impl VermilionCoreBoundarySummary {
     pub fn none_reported() -> Self {
         Self {
@@ -17,24 +18,18 @@ impl VermilionCoreBoundarySummary {
             audited_verified_obligations: 0,
         }
     }
-    pub fn from_vermilion_probe_json(raw_json: &str) -> Result<Self, ReleaseDenial> {
-        let (c, err) = (E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID, |m: &str| {
-            dn(E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID, m)
-        });
-        let val = parse_strict_json_mapped(raw_json, c, c, "vermilion report", ReleaseDenial::new)?;
-        fn req_str<'a>(v: &'a serde_json::Value, k: &str) -> Result<&'a str, ReleaseDenial> {
+    pub fn from_vermilion_probe_json(raw_json: &str) -> RRes<Self> {
+        let err = |m: &str| dn(E_VR, m);
+        let val =
+            parse_strict_json_mapped(raw_json, E_VR, E_VR, "vermilion report", ReleaseDenial::new)?;
+        fn req_str<'a>(v: &'a Jv, k: &str) -> RRes<&'a str> {
             v[k].as_str()
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    dn(
-                        E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID,
-                        format!("missing `{k}`"),
-                    )
-                })
+                .ok_or_else(|| dn(E_VR, format!("missing `{k}`")))
         }
-        let req_u64 = |v: &serde_json::Value, k: &str| {
+        let req_u64 = |v: &Jv, k: &str| {
             v[k].as_u64()
-                .ok_or_else(|| dn(c, format!("missing u64 `{k}`")))
+                .ok_or_else(|| dn(E_VR, format!("missing u64 `{k}`")))
         };
         ensure_err!(
             req_str(&val, "schema")? == VERMILION_CORE_PROBE_SCHEMA,
@@ -46,15 +41,16 @@ impl VermilionCoreBoundarySummary {
                 .as_bool()
                 .ok_or_else(|| err("missing `all_target_modules_fully_verified`"))?,
             match val.get("z3_used_for_lean_verified_obligations") {
-                Some(serde_json::Value::Null) => None,
-                Some(serde_json::Value::Bool(true)) => Some(true),
+                Some(Jv::Null) => None,
+                Some(Jv::Bool(true)) => Some(true),
                 _ => return Err(err("invalid `z3_used_for_lean_verified_obligations`")),
             },
         );
-        let (prov, roster, summary, modules) = (
+        let (prov, roster, summary, wcl, modules) = (
             &val["lean_verified_obligation_solver_provenance"],
             &val["module_roster"],
             &val["target_summary"],
+            &val["whole_crate_lowering"],
             val["modules"]
                 .as_array()
                 .ok_or_else(|| err("missing `modules`"))?,
@@ -70,10 +66,10 @@ impl VermilionCoreBoundarySummary {
             VERMILION_SOLVER_PROVENANCE_STATUSES.contains(&prov_st.as_str()),
             err("unrecognized solver provenance")
         );
-        let roster_set = |k: &str| -> Result<BTreeSet<String>, ReleaseDenial> {
+        let roster_set = |k: &str| -> RRes<BTreeSet<String>> {
             let arr = roster[k]
                 .as_array()
-                .ok_or_else(|| dn(c, format!("missing `module_roster.{k}`")))?;
+                .ok_or_else(|| dn(E_VR, format!("missing `module_roster.{k}`")))?;
             let names = arr
                 .iter()
                 .map(|v| {
@@ -81,7 +77,7 @@ impl VermilionCoreBoundarySummary {
                         .map(str::to_string)
                         .ok_or_else(|| err("invalid module name"))
                 })
-                .collect::<Result<BTreeSet<_>, _>>()?;
+                .collect::<RRes<BTreeSet<_>>>()?;
             (names.len() == arr.len())
                 .then_some(names)
                 .ok_or_else(|| err("duplicate roster entry"))
@@ -94,13 +90,10 @@ impl VermilionCoreBoundarySummary {
                         && status == "fully_verified_lean4_kernel_checked"
                         && val["audit_passed"] == true
                         && val["vermilion_toolchain"]["toolchain_ready"] == true
-                        && val["whole_crate_lowering"]["frontend_exit_code"] == 0
-                        && val["whole_crate_lowering"]["lowering_exit_code"] == 0
-                        && val["whole_crate_lowering"]["refused_functions"] == 0
-                        && val["whole_crate_lowering"]["lowered_functions"]
-                            .as_u64()
-                            .unwrap_or(0)
-                            > 0)),
+                        && wcl["frontend_exit_code"] == 0
+                        && wcl["lowering_exit_code"] == 0
+                        && wcl["refused_functions"] == 0
+                        && wcl["lowered_functions"].as_u64().unwrap_or(0) > 0)),
             err("incomplete whole-crate lowering, roster, or audit")
         );
         let (mut zero_smt, mut names, mut p_smt, mut p_tot, mut p_aud, mut funcs, add) = (
@@ -161,7 +154,7 @@ impl VermilionCoreBoundarySummary {
                             .values()
                             .try_fold(0u64, |n, x| n.checked_add(x.as_u64()?))
                             == Some(tot)
-                            && counts.get("smt").map_or(Some(0), |x| x.as_u64()) == Some(smt),
+                            && counts.get("smt").map_or(Some(0), Jv::as_u64) == Some(smt),
                         err("rung measurements do not cover obligations")
                     );
                     p_smt = add(p_smt, smt)?;

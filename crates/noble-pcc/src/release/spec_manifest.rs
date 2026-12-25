@@ -1,4 +1,4 @@
-use super::{check::decode_strict_lower_hex_32, custody::ReleaseDenial, dn, hex32};
+use super::{check::decode_strict_lower_hex_32, custody::ReleaseDenial, dn, hex32, RRes};
 use crate::{
     pqc_lms::{
         canonical_spec_manifest_signing_message, verify_lms_signature, LmsPublicKey, LmsSignature,
@@ -110,10 +110,11 @@ pub fn compute_spec_profile_manifest_blake3(input: &SpecProfileIdentityInput) ->
         max_unverified_rx_bytes,
         hardening_policy,
     } = *input;
-    let (mut sorted, mut h) = (allowed_sw_imports.clone(), blake3::Hasher::new());
+    let (mut sorted, mut h) = (
+        allowed_sw_imports.clone(),
+        crate::HashBuf::new(SPEC_PROFILE_MANIFEST_DIGEST_DOMAIN),
+    );
     sorted.sort_unstable();
-    h.update(SPEC_PROFILE_MANIFEST_DIGEST_DOMAIN.as_bytes());
-    h.update(&[0]);
     for b in [
         &spec_id,
         &contract_id,
@@ -121,19 +122,19 @@ pub fn compute_spec_profile_manifest_blake3(input: &SpecProfileIdentityInput) ->
         &semantics_closure_blake3,
         &target_theorem_ast_blake3,
     ] {
-        h.update(b);
-        h.update(&[0]);
+        h.raw(b);
+        h.raw(&[0]);
     }
-    h.update(&(sorted.len() as u64).to_le_bytes());
+    h.u64(sorted.len() as u64);
     for imp in &sorted {
-        h.update(imp);
+        h.raw(imp);
     }
-    h.update(&[0]);
-    h.update(&max_stack_bytes.to_le_bytes());
-    h.update(&max_unverified_rx_bytes.to_le_bytes());
-    h.update(&[0]);
-    hardening_policy.hash_into(&mut h);
-    *h.finalize().as_bytes()
+    h.raw(&[0]);
+    h.u64(max_stack_bytes);
+    h.u64(max_unverified_rx_bytes);
+    h.raw(&[0]);
+    hardening_policy.hash_into(&mut h.0);
+    h.bytes()
 }
 fn serialize_sw_import_ids<S: serde::Serializer>(
     ids: &[SwImportId],
@@ -192,9 +193,7 @@ impl VerifiedSpecProfileManifest {
         ref target_theorem_ast_blake3 => target_theorem_ast_blake3_bytes: [u8; 32];
     );
 }
-pub fn parse_untrusted_spec_profile_manifest_json(
-    raw: &str,
-) -> Result<UntrustedSpecProfileManifest, ReleaseDenial> {
+pub fn parse_untrusted_spec_profile_manifest_json(raw: &str) -> RRes<UntrustedSpecProfileManifest> {
     parse_strict_json_as(
         raw,
         E_MANIFEST_DUPLICATE_JSON_KEY,
@@ -208,7 +207,7 @@ pub fn verify_spec_profile_manifest_json(
     raw: &str,
     pubkey: &LmsPublicKey,
     imports: &[SwImportId],
-) -> Result<VerifiedSpecProfileManifest, ReleaseDenial> {
+) -> RRes<VerifiedSpecProfileManifest> {
     verify_spec_profile_manifest(
         &parse_untrusted_spec_profile_manifest_json(raw)?,
         pubkey,
@@ -219,7 +218,7 @@ pub fn verify_spec_profile_manifest(
     untrusted: &UntrustedSpecProfileManifest,
     pubkey: &LmsPublicKey,
     resolved_sw_imports: &[SwImportId],
-) -> Result<VerifiedSpecProfileManifest, ReleaseDenial> {
+) -> RRes<VerifiedSpecProfileManifest> {
     let UntrustedSpecProfileManifest {
         ref schema,
         ref spec_id,
@@ -236,28 +235,22 @@ pub fn verify_spec_profile_manifest(
         ref lms_signature_hex,
         display_metadata: _,
     } = *untrusted;
-    for (ok, code, msg) in [
-        (
-            schema == SPEC_PROFILE_MANIFEST_SCHEMA,
-            E_MANIFEST_SCHEMA_MISMATCH,
-            format!("unexpected schema `{schema}`"),
-        ),
-        (
-            signature_kind == LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
-            E_MANIFEST_SIGNATURE_KIND_MISMATCH,
-            format!("unexpected signature_kind `{signature_kind}`"),
-        ),
-        (
-            allowed_sw_imports.len() <= MAX_MANIFEST_SW_IMPORTS,
-            E_MANIFEST_TOO_MANY_SW_IMPORTS,
-            format!(
-                "allowed_sw_imports {} > {MAX_MANIFEST_SW_IMPORTS}",
-                allowed_sw_imports.len()
-            ),
-        ),
-    ] {
-        ensure_err!(ok, dn(code, msg));
-    }
+    ensure_dn!(
+        schema == SPEC_PROFILE_MANIFEST_SCHEMA,
+        E_MANIFEST_SCHEMA_MISMATCH,
+        "unexpected schema `{schema}`"
+    );
+    ensure_dn!(
+        signature_kind == LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+        E_MANIFEST_SIGNATURE_KIND_MISMATCH,
+        "unexpected signature_kind `{signature_kind}`"
+    );
+    ensure_dn!(
+        allowed_sw_imports.len() <= MAX_MANIFEST_SW_IMPORTS,
+        E_MANIFEST_TOO_MANY_SW_IMPORTS,
+        "allowed_sw_imports {} > {MAX_MANIFEST_SW_IMPORTS}",
+        allowed_sw_imports.len()
+    );
     let hx = |s: &str, f: &str| decode_strict_lower_hex_32(s, f, E_MANIFEST_INVALID_HEX);
     let [spec_id_bytes, contract_id_bytes, abi_id_bytes, semantics_closure_blake3_bytes, target_theorem_ast_blake3_bytes, claimed] =
         [
@@ -270,7 +263,7 @@ pub fn verify_spec_profile_manifest(
         ]
         .map(|(s, f)| hx(s, f))
         .into_iter()
-        .collect::<Result<Vec<_>, _>>()?
+        .collect::<RRes<Vec<_>>>()?
         .try_into()
         .unwrap_or([[0u8; 32]; 6]);
     let (mut set, mut list) = (
@@ -279,12 +272,10 @@ pub fn verify_spec_profile_manifest(
     );
     for (idx, ih) in allowed_sw_imports.iter().enumerate() {
         let raw = hx(ih, &format!("allowed_sw_imports[{idx}]"))?;
-        ensure_err!(
+        ensure_dn!(
             set.insert(raw),
-            dn(
-                E_MANIFEST_SW_IMPORT_DUPLICATE,
-                format!("duplicate SwImportId `{ih}`")
-            )
+            E_MANIFEST_SW_IMPORT_DUPLICATE,
+            "duplicate SwImportId `{ih}`"
         );
         list.push(raw);
     }
@@ -300,15 +291,11 @@ pub fn verify_spec_profile_manifest(
         max_unverified_rx_bytes,
         hardening_policy,
     });
-    ensure_err!(
+    ensure_dn!(
         recomputed == claimed,
-        dn(
-            E_MANIFEST_DIGEST_MISMATCH,
-            format!(
-                "manifest_blake3 `{manifest_blake3}` != `{}`",
-                hex32(&recomputed)
-            )
-        )
+        E_MANIFEST_DIGEST_MISMATCH,
+        "manifest_blake3 `{manifest_blake3}` != `{}`",
+        hex32(&recomputed)
     );
     let lms_signature = verify_lms_signature(
         pubkey,
@@ -349,7 +336,7 @@ pub fn verify_spec_profile_manifest(
                 )
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<RRes<Vec<_>>>()?;
     Ok(VerifiedSpecProfileManifest {
         schema: schema.clone(),
         manifest_blake3: hex32(&recomputed),
