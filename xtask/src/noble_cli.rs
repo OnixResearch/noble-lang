@@ -31,7 +31,6 @@ Commands:
   lower [args...]              Invoke untrusted `target/release/noble-lower`
   pack [args...]               Pack/inspect/verify `.npkg` (default single-file verified container format) via `tools/noble-pack`
   verify-npkg [args...]        Verify a `.npkg` container via trusted `target/release/noble-witness-check verify-npkg`
-  package [args...]            Invoke untrusted `target/release/noble-package`
   witness [args...]            Invoke `target/release/noble-witness-check`
   boundary-audit [args...]     Invoke trusted `target/release/noble-pcc boundary-audit`
   skill list                   List bundled AI agent skills (`skills/`)
@@ -532,7 +531,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "lower" => run_release_bin(&root, "noble-lower", &[], rest),
         "pack" => cmd_pack(&root, rest),
         "verify-npkg" => run_release_bin(&root, "noble-witness-check", &["verify-npkg"], rest),
-        "package" => run_release_bin(&root, "noble-package", &[], rest),
         "witness" => run_release_bin(&root, "noble-witness-check", &[], rest),
         "boundary-audit" => run_release_bin(&root, "noble-pcc", &["boundary-audit"], rest),
         "skill" => cmd_skill(&root, rest),

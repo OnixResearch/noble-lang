@@ -25,7 +25,7 @@
       "max_unclaimed_headroom": 100
     },
     "unverified_tcb_prod_loc": {
-      "ceiling": 32920,
+      "ceiling": 32650,
       "max_unclaimed_headroom": 100
     },
     "noble_pcc_non_ws_bytes": {
@@ -33,12 +33,12 @@
       "max_unclaimed_headroom": 4096
     },
     "unverified_tcb_non_ws_bytes": {
-      "ceiling": 742000,
+      "ceiling": 733000,
       "max_unclaimed_headroom": 8192
     }
   },
   "proof_floors": {
-    "compile_fail_proofs_min": 118,
+    "compile_fail_proofs_min": 119,
     "type_tripwires_min": 69,
     "ouroboros_store_tcb_nodes_min": 64
   }

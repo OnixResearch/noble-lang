@@ -1,0 +1,32 @@
+= Wave 21: Retire All Standalone `.so` Paths — `.npkg` v3 Sole Executable Container & Permanent Gate 21 Ban
+:scope: noble
+:milestone: wave21-retire-standalone-so-npkg-v3-only
+
+== Summary
+
+Wave 21 retired all remaining standalone `.so` verification, packaging, loading, and subprocess adapter surfaces across Noble (`-4,387` net LOC across 5 crates/tools, including `-8,844` real unverified TCB `non_ws_bytes` / `-268` prod LOC) and permanently banned standalone `.so` files and production entrypoints in **Gate 21** (`check-tcb-hygiene`), making **`.npkg` v3** the sole executable container format across Noble (with fail-closed `.unpkg` retained strictly for dev).
+
+1. **TCB (`crates/noble-witness-check/`):**
+   * Deleted `verify-package-so` CLI subcommand (`main.rs`), `run_verify_package_so_cli`, `verify_package_so_bytes`, `VerifiedPackageSoWitness`, `src/package_so.rs` (`-666` LOC), and `src/package_so/envelope.rs` (`-286` LOC).
+   * Extracted minimal `pub(crate)` `.npkg` internal approval/payload verifier (`src/npkg/approval.rs`) keeping Verus `elf_so_audit_core` wired live and introducing non-forgeable `VerifiedNpkgApprovalWitness` (`+2 E0451` `compile_fail` proofs, raising `compile_fail_proofs_min: 118 -> 119`, replacing `VerifiedPackageSoWitness` in Gate 17 `TypeTripwire`s).
+   * Added `verify_package_so_subcommand_removed_fail_closed` proving `noble-witness-check verify-package-so` exits fail-closed (`E_USAGE`).
+2. **Untrusted Compiler (`crates/noble-lower/`):**
+   * Deleted `src/package_so.rs` (`-2,346` LOC), `src/bin/noble_package.rs` (`-245` LOC), `[[bin]] noble-package`, and `xtask noble package` dispatch (`-2,841` net LOC).
+3. **Store Network Adapter (`tools/noble-iroh-store/`):**
+   * Deleted `SubprocessPackageSoVerifier`, `VerifyMode::PackageSo`, `--verify-mode package-so`, and all `.so` adapter tests (`-1,134` net LOC; `41/41` tests PASS exclusively on `SubprocessNpkgVerifier` / Option B).
+4. **Host Embedder (`crates/noble-embed/`):**
+   * Deleted standalone `.so` macro `noble_bind_contract!` and narrowed `load_admitted_boundary_package_pinned` / `ContractPin` / `VerifiedContractBinding` to `pub(crate)` strictly for internal `npkg.rs` approval verification (`-135` net LOC; zero public standalone `.so` loading API remains).
+5. **CLI & Tooling (`crates/noble-tools/`):**
+   * Removed `"verify-package-so"` forwarding from `noble.rs` and removed `run_verify_package_so_auth_gate` / `--stage verify-package-so` / `--so-dir` from `crypto_so.rs`, routing all `verify-and-smoke` flows strictly through `verify-npkg`. Also fixed `mcp_server.rs::parse_hygiene_loc_line` to parse Gate 10's `<= ceiling` output (`tools_integration` `7/7` PASS).
+6. **Permanent Gate 21 CI Enforcement (`xtask/src/hygiene.rs`):**
+   * Gate 21 now permanently forbids `package_so.rs` / `noble_package.rs` files (`E_STANDALONE_SO_FILE_FORBIDDEN`) and forbids `verify-package-so`, `SubprocessPackageSoVerifier`, `noble_bind_contract!`, `run_verify_package_so_cli`, `verify_package_so_bytes`, and `pub fn load_admitted_boundary_package_pinned` in production `src/` (`E_STANDALONE_SO_SYMBOL_FORBIDDEN`).
+
+== Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** Standalone `.so` packaging/verification/loading entrypoints `5 -> 0` (`.npkg` v3 sole container); `unverified_tcb_non_ws_bytes: 739,022 -> 730,178` (`-8,844` real non-ws bytes; `-64.95%` vs. `7cf777f1` baseline), `unverified_tcb_prod_loc: 32,865 -> 32,597` (`-268` prod LOC), `vein_clones: 0/0/0`, `line_packing: 0`.
+* **Invariant shifted left:** Standalone `.so` elimination -> compile-time removal + Gate 21 static ban (`E_STANDALONE_SO_FILE_FORBIDDEN` / `E_STANDALONE_SO_SYMBOL_FORBIDDEN`) + non-forgeable `VerifiedNpkgApprovalWitness` (`compile_fail_proofs_min: 118 -> 119`, `type_tripwires_min: 69`).
+* **Ratchet locked:** `xtask/src/hygiene.rs` (Gate 10 & Gate 21), `xtask/src/admission_gate.rs`, `docs/ratchet-ledger.json` (`unverified_tcb_prod_loc <= 32,650`, `unverified_tcb_non_ws_bytes <= 733,000`, `compile_fail_proofs_min >= 119`), and `docs/tcb-rule-ledger.json` (`WITNESS-04` & `bedrock_loc_firewalls`).
+* **Net TCB diff:** `-268` honest un-minified `rustfmt` unverified Rust TCB prod LOC / `-8,844` real `non_ws_bytes` (`-4,387` net LOC across workspace; `0/0/0` Vein clones, `0` line-packing).
+* **Next highest-leverage target:** Break `unverified_tcb_non_ws_bytes < 700,000` by offloading remaining `noble-verify-core` / `noble-pcc` parsing logic into Verus-verified `noble-pcc-elf-core` and advancing Stage-1 self-hosted `.nssa` TCB kernels.
+
+Upstream Friction: none

@@ -13,10 +13,10 @@ use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
 pub(crate) const PCC_PROD_LOC_CEILING: usize = 9_800;
-pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 32_920;
+pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 32_650;
 pub const TCB_MAX_CODE_LINE_LEN: usize = 160;
 pub const PCC_NON_WS_BYTES_CEILING: usize = 235_500;
-pub const UNVERIFIED_TCB_NON_WS_BYTES_CEILING: usize = 742_000;
+pub const UNVERIFIED_TCB_NON_WS_BYTES_CEILING: usize = 733_000;
 const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-verify-core/src",
     "crates/noble-ssa-ast/src",
@@ -3649,6 +3649,17 @@ const RETIRED_SECONDARY_CONTAINER_SYMBOLS: &[&str] = &[
     "noble_verify_nsto_v1_abi",
 ];
 
+const RETIRED_STANDALONE_SO_FILES: &[&str] = &["package_so.rs", "noble_package.rs"];
+
+const RETIRED_STANDALONE_SO_SRC_SYMBOLS: &[&str] = &[
+    "verify-package-so",
+    "SubprocessPackageSoVerifier",
+    "noble_bind_contract!",
+    "run_verify_package_so_cli",
+    "verify_package_so_bytes",
+    "pub fn load_admitted_boundary_package_pinned",
+];
+
 fn gate21_single_executable_container_ratchet(root: &Path) -> Result<String, String> {
     let mut violations = Vec::new();
 
@@ -3688,8 +3699,17 @@ fn gate21_single_executable_container_ratchet(root: &Path) -> Result<String, Str
             ));
         }
 
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if (rel.starts_with("crates/") || rel.starts_with("tools/"))
+            && RETIRED_STANDALONE_SO_FILES.contains(&file_name)
+        {
+            violations.push(format!(
+                "E_STANDALONE_SO_FILE_FORBIDDEN: retired standalone `.so` module present at `{rel}` (use `.npkg` v3 only)"
+            ));
+        }
+
         // 2. Scan production Rust/C/H/TS/JS/Py/Go sources under crates/, tools/, examples/ for
-        //    retired `.nsto` parser/builder/ABI symbols.
+        //    retired `.nsto` parser/builder/ABI symbols and retired standalone `.so` entrypoints.
         let is_code_dir = rel.starts_with("crates/")
             || rel.starts_with("tools/")
             || rel.starts_with("examples/");
@@ -3703,6 +3723,16 @@ fn gate21_single_executable_container_ratchet(root: &Path) -> Result<String, Str
                         violations.push(format!(
                             "E_SECONDARY_CONTAINER_SYMBOL_FORBIDDEN: `{rel}` references retired symbol `{sym}`"
                         ));
+                    }
+                }
+                let is_prod_rust_src = ext == "rs" && rel.contains("/src/");
+                if is_prod_rust_src {
+                    for sym in RETIRED_STANDALONE_SO_SRC_SYMBOLS {
+                        if src.contains(sym) {
+                            violations.push(format!(
+                                "E_STANDALONE_SO_SYMBOL_FORBIDDEN: `{rel}` references retired standalone `.so` symbol `{sym}` (use `.npkg` v3 only)"
+                            ));
+                        }
                     }
                 }
             }

@@ -986,25 +986,29 @@
     },
     {
       "rule_id": "WITNESS-04",
-      "title": "Standalone .so Boundary Package Verification (Zero W+X, Non-Exec Stack, LMS Envelope)",
+      "title": "Internal .npkg Approval & Embedded ELF Payload Audit (Zero W+X, Non-Exec Stack, LMS Envelope, Standalone .so Retired)",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
         {
-          "path": "crates/noble-witness-check/src/package_so.rs",
-          "symbol": "verify_package_so_bytes"
+          "path": "crates/noble-witness-check/src/npkg/approval.rs",
+          "symbol": "verify_npkg_approval_and_payload"
         },
         {
-          "path": "crates/noble-witness-check/src/package_so.rs",
-          "symbol": "compute_impl_cert_blake3"
+          "path": "crates/noble-witness-check/src/npkg/approval.rs",
+          "symbol": "VerifiedNpkgApprovalWitness"
         }
       ],
       "positive_tests": [
         {
           "path": "crates/noble-witness-check/tests/witness_check_cli.rs",
-          "test_name": "verify_package_so_positive_and_tamper_negative_controls"
+          "test_name": "lms_envelope_v2_optional_fields_authenticate_without_invented_receipts"
         }
       ],
       "negative_exploit_tests": [
+        {
+          "path": "crates/noble-witness-check/tests/witness_check_cli.rs",
+          "test_name": "verify_package_so_subcommand_removed_fail_closed"
+        },
         {
           "path": "crates/noble-witness-check/tests/witness_check_cli.rs",
           "test_name": "p1_2_pt_dynamic_mapped_view_and_forbidden_tags_fail_closed"
@@ -1208,13 +1212,8 @@
       "tier": "witness_check_bedrock"
     },
     {
-      "path": "crates/noble-witness-check/src/package_so.rs",
-      "max_prod_loc": 836,
-      "tier": "witness_check_bedrock"
-    },
-    {
-      "path": "crates/noble-witness-check/src/package_so/envelope.rs",
-      "max_prod_loc": 294,
+      "path": "crates/noble-witness-check/src/npkg/approval.rs",
+      "max_prod_loc": 685,
       "tier": "witness_check_bedrock"
     },
     {

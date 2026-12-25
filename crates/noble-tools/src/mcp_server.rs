@@ -1432,8 +1432,13 @@ fn parse_hygiene_loc_line(msg: &str) -> Option<(u64, u64, u64, u64)> {
         .collect::<String>()
         .parse()
         .ok()?;
-    let c_idx = rest.find("ceiling=")?;
-    let rest_c = &rest[c_idx + "ceiling=".len()..];
+    let rest_c = if let Some(c_idx) = rest.find("ceiling=") {
+        &rest[c_idx + "ceiling=".len()..]
+    } else if let Some(le_idx) = rest.find("<=") {
+        rest[le_idx + "<=".len()..].trim_start()
+    } else {
+        return None;
+    };
     let ceiling: u64 = rest_c
         .chars()
         .take_while(|c| c.is_ascii_digit())
