@@ -6,7 +6,13 @@ use crate::{
     recipe::{ensure, hash_slices, hash_u64, pub_err_codes},
 };
 use alloc::{format, string::String, vec, vec::Vec};
-use noble_pcc_elf_core::tcb_parsers::export_dag_parse_core::check_export_dag_decl_kind_and_binding;
+use noble_pcc_elf_core::tcb_parsers::{
+    export_dag_parse_core::check_export_dag_decl_kind_and_binding,
+    lean_kernel_policy_core::{
+        verify_cic_delta_binding_policy, verify_cic_overlay_axiom_policy, CIC_PERMITTED_AXIOM_MASK,
+    },
+};
+const _: () = assert!(CIC_PERMITTED_AXIOM_MASK == 0x07);
 pub_err_codes!(
     E_DELTA_CODE_BINDING_MISMATCH,
     E_DELTA_CODE_NOT_REFERENCED,
@@ -665,6 +671,18 @@ fn verify_inner<O: UnfoldObserver>(
         ch.ex.nodes.len(),
     )
     .map_err(|err| mdrv_err(err, &lim, E_DELTA_FORBIDDEN_AXIOM, true))?;
+    if td.is_some() {
+        let _ov_w = verify_cic_overlay_axiom_policy(
+            true,
+            false,
+            false,
+            u32::from(permitted_axiom_mask),
+            dhash != [0u8; 32],
+            delta.delta_payload_blake3() != [0u8; 32],
+            false,
+        )
+        .map_err(|e| kerr(E_DELTA_FORBIDDEN_AXIOM, format!("cic_ov:{e:?}")))?;
+    }
     let meaning_closure_blake3 = match req {
         Req::None => None,
         Req::Ver(
@@ -688,11 +706,20 @@ fn verify_inner<O: UnfoldObserver>(
                 *code_layout,
                 Some(code),
             )?;
-            req_k!(
+            let _db_w = verify_cic_delta_binding_policy(
+                code.len() as u64,
+                !code.is_empty(),
+                *exp != [0u8; 32],
+                true,
                 dig == *exp,
-                E_DELTA_MEANING_CLOSURE_MISMATCH,
-                format!("{} != {}", encode_hex(&dig), encode_hex(exp))
-            );
+                true,
+            )
+            .map_err(|e| {
+                kerr(
+                    E_DELTA_MEANING_CLOSURE_MISMATCH,
+                    format!("{} != {} ({e:?})", encode_hex(&dig), encode_hex(exp)),
+                )
+            })?;
             Some(dig)
         }
         Req::Der(s, cdef, lay) => {
