@@ -20,7 +20,36 @@ macro_rules! ensure {
         }
     };
 }
-pub(crate) use ensure;
+macro_rules! impl_err_display {
+    ($t:ty, |$s:ident| ($c:expr, $m:expr)) => {
+        impl fmt::Display for $t {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let $s = self;
+                write!(f, "{}: {}", $c, $m)
+            }
+        }
+        impl core::error::Error for $t {}
+    };
+}
+macro_rules! impl_str_display {
+    ($t:ty, |$s:ident| $e:expr) => {
+        impl fmt::Display for $t {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let $s = self;
+                f.write_str($e)
+            }
+        }
+    };
+}
+pub(crate) use {ensure, impl_err_display, impl_str_display};
+pub(crate) trait FromAstErr {
+    fn from_ast(e: AstError) -> Self;
+}
+impl FromAstErr for AstError {
+    fn from_ast(e: AstError) -> Self {
+        e
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AstError {
     pub code: String,
@@ -34,12 +63,7 @@ impl AstError {
         }
     }
 }
-impl fmt::Display for AstError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-impl core::error::Error for AstError {}
+impl_err_display!(AstError, |s| (&s.code, &s.message));
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Blake3Hex(String);
 impl Blake3Hex {
@@ -71,29 +95,22 @@ impl Blake3Hex {
         })
     }
 }
-impl fmt::Display for Blake3Hex {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+impl_str_display!(Blake3Hex, |s| &s.0);
 impl AsRef<str> for Blake3Hex {
     fn as_ref(&self) -> &str {
         &self.0
     }
 }
-macro_rules! impl_eq_str {
-    ($($t:ty => |$s:ident, $o:ident| $e:expr),+) => {
-        $(
-            impl PartialEq<$t> for Blake3Hex {
-                fn eq(&self, $o: &$t) -> bool {
-                    let $s = &self.0;
-                    $e
-                }
+macro_rules! eq_b3 {
+    ($($t:ty),+) => {
+        $(impl PartialEq<$t> for Blake3Hex {
+            fn eq(&self, o: &$t) -> bool {
+                self.0.as_str() == AsRef::<str>::as_ref(o)
             }
-        )+
+        })+
     };
 }
-impl_eq_str!(str => |s, o| s == o, &str => |s, o| s == *o, String => |s, o| s == o);
+eq_b3!(str, &str, String);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ByteOrder {
     LittleEndian,
@@ -124,22 +141,10 @@ pub enum ScalarBinOp {
 }
 impl ScalarBinOp {
     pub const fn lean_ctor(self) -> &'static str {
-        match self {
-            Self::Add => ".add",
-            Self::Sub => ".sub",
-            Self::Mul => ".mul",
-            Self::Band => ".band",
-            Self::Bor => ".bor",
-            Self::Bxor => ".bxor",
-            Self::Shl => ".shl",
-            Self::Shr => ".shr",
-            Self::Eq => ".eq",
-            Self::Ne => ".ne",
-            Self::Ult => ".ult",
-            Self::Ule => ".ule",
-            Self::Slt => ".slt",
-            Self::Sle => ".sle",
-        }
+        [
+            ".add", ".sub", ".mul", ".band", ".bor", ".bxor", ".shl", ".shr", ".eq", ".ne", ".ult",
+            ".ule", ".slt", ".sle",
+        ][self as usize - 1]
     }
     pub const fn canonical_tag(self) -> u8 {
         self as u8
@@ -167,12 +172,7 @@ macro_rules! define_mem_width {
                     }
                 }
                 pub const fn lean_ctor(self) -> &'static str {
-                    match self {
-                        Self::U8 => ".u8",
-                        Self::U16 => ".u16",
-                        Self::U32 => ".u32",
-                        Self::U64 => ".u64",
-                    }
+                    [".u8", ".u16", ".u32", ".u64"][self as usize - 1]
                 }
                 pub const fn canonical_tag(self) -> u8 {
                     self as u8
@@ -193,10 +193,7 @@ pub enum MemRegionClass {
 }
 impl MemRegionClass {
     pub const fn lean_ctor(self) -> &'static str {
-        match self {
-            Self::Ram => ".ram",
-            Self::MmioVolatile => ".mmioVolatile",
-        }
+        [".ram", ".mmioVolatile"][self as usize - 1]
     }
     pub const fn canonical_tag(self) -> u8 {
         self as u8
@@ -342,30 +339,20 @@ pub enum StoreWorldStmt {
     Pair(Box<StoreWorldStmt>, Box<StoreWorldStmt>),
 }
 impl StoreWorldStmt {
-    fn fold_stmts(
-        &self,
-        on_node: &impl Fn(&Self) -> usize,
-        combine: fn(usize, usize) -> usize,
-    ) -> usize {
-        let b = on_node(self);
+    fn fold_stmts(&self, f: &impl Fn(&Self) -> usize, comb: fn(usize, usize) -> usize) -> usize {
+        let b = f(self);
         match self {
             Self::IfNz {
                 cond: _,
                 then_body: x,
                 else_body: y,
             }
-            | Self::Pair(x, y) => combine(
-                b,
-                combine(
-                    x.fold_stmts(on_node, combine),
-                    y.fold_stmts(on_node, combine),
-                ),
-            ),
+            | Self::Pair(x, y) => comb(b, comb(x.fold_stmts(f, comb), y.fold_stmts(f, comb))),
             Self::ForLoop {
                 count_slot: _,
                 iter_slot: _,
                 body,
-            } => combine(b, body.fold_stmts(on_node, combine)),
+            } => comb(b, body.fold_stmts(f, comb)),
             _ => b,
         }
     }
@@ -406,29 +393,28 @@ impl StoreWorldStmt {
             &|s| match s {
                 Self::Call {
                     dst: _,
-                    callee_idx,
+                    callee_idx: i,
                     callee_hash: _,
                     args: _,
                 } => callees
                     .iter()
-                    .find(|c| c.callee_idx == *callee_idx)
+                    .find(|c| c.callee_idx == *i)
                     .map_or(0, |c| c.static_stack_bytes.saturating_add(8)),
                 Self::CallSW {
                     dst: _,
-                    callee_idx,
+                    callee_idx: i,
                     callee_hash: _,
                     args: _,
                 } => sw_callees
                     .iter()
-                    .find(|c| c.callee_idx == *callee_idx)
-                    .map(|c| c.static_stack_bytes)
-                    .or_else(|| {
+                    .map(|c| (c.callee_idx, c.static_stack_bytes))
+                    .chain(
                         sw_imports
                             .iter()
-                            .find(|c| c.callee_idx == *callee_idx)
-                            .map(|c| c.static_stack_bytes)
-                    })
-                    .map_or(0, |b| b.saturating_add(8)),
+                            .map(|c| (c.callee_idx, c.static_stack_bytes)),
+                    )
+                    .find(|&(j, _)| j == *i)
+                    .map_or(0, |(_, b)| b.saturating_add(8)),
                 _ => 0,
             },
             usize::max,
@@ -522,37 +508,19 @@ pub struct StoreWorldSsaProgram {
     pub(crate) ssa_blake3: Blake3Hex,
     pub(crate) _def_init_checked: CheckedDefInit,
 }
+macro_rules! sw_getters {
+    (copy [$($f:ident),+]; ref [$($rf:ident: $rt:ty),+]; slice [$($sf:ident: $st:ty),+];) => {
+        $(pub const fn $f(&self) -> usize { self.$f })+
+        $(pub fn $rf(&self) -> &$rt { &self.$rf })+
+        $(pub fn $sf(&self) -> &[$st] { &self.$sf })+
+    };
+}
 impl StoreWorldSsaProgram {
-    pub fn fn_name(&self) -> &str {
-        &self.fn_name
-    }
-    pub const fn arity(&self) -> usize {
-        self.arity
-    }
-    pub const fn num_slots(&self) -> usize {
-        self.num_slots
-    }
-    pub const fn frame_bytes(&self) -> usize {
-        self.frame_bytes
-    }
-    pub fn body(&self) -> &StoreWorldStmt {
-        &self.body
-    }
-    pub const fn ret_slot(&self) -> usize {
-        self.ret_slot
-    }
-    pub fn entry_pre(&self) -> &StoreWorldEntryPre {
-        &self.entry_pre
-    }
-    pub fn callees(&self) -> &[ResolvedBuiltinCallee] {
-        &self.callees
-    }
-    pub fn sw_callees(&self) -> &[ResolvedSwCallee] {
-        &self.sw_callees
-    }
-    pub fn sw_imports(&self) -> &[ResolvedSwImport] {
-        &self.sw_imports
-    }
+    sw_getters!(
+        copy [arity, num_slots, frame_bytes, ret_slot];
+        ref [fn_name: str, body: StoreWorldStmt, entry_pre: StoreWorldEntryPre];
+        slice [callees: ResolvedBuiltinCallee, sw_callees: ResolvedSwCallee, sw_imports: ResolvedSwImport];
+    );
     pub fn ssa_blake3(&self) -> &str {
         self.ssa_blake3.as_str()
     }

@@ -1,17 +1,14 @@
 use crate::{
-    cli_opt, cli_req, decode_strict_hex_32, read_text, req_wc, wc_getters, werr,
-    CertifiedExecutionBound, WitnessCheckError, EXPORT_DAG_UNREPLAYED_MODE,
-    OFFLINE_FORMAT_VALIDATED_STATUS, TRIPLE_KERNEL_LIVE_REPLAYED_MODE,
+    cli_opt, cli_read_bytes, cli_req, cli_timeout_ms, dec32, parse_lms_pubkey_hex, read_text,
+    req_wc, uerr, wc_getters, werr, CertifiedExecutionBound, WRes, WitnessCheckError,
+    EXPORT_DAG_UNREPLAYED_MODE, OFFLINE_FORMAT_VALIDATED_STATUS, TRIPLE_KERNEL_LIVE_REPLAYED_MODE,
 };
 use noble_pcc::{
     cli::{cli_has_flag, parse_opt_u64_checked},
     pcc_elf::{resolve_default_lean_bin, LeanTrustOptions, ToolchainSearchEnv},
     pqc_lms::{encode_hex, LmsPublicKey},
     release::{
-        custody::{
-            PinnedToolchain, DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS,
-            RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL,
-        },
+        custody::{PinnedToolchain, RELEASE_NANODA_STACK_BYTES, RELEASE_TRUST_MODEL},
         option_b_sandbox::{
             optb_all_consts, replay_option_b_export_triple_kernel, verify_option_b_export,
             OptionBExpectedDef, OptionBExpectedDefValue, OptionBExprAst, OptionBPinnedBaseClosure,
@@ -26,10 +23,13 @@ use noble_ssa_ast::{
     parse_store_world_ssa_with_resolver, BuiltinCalleeResolver, StoreWorldSsaProgram, SwImportId,
 };
 use noble_verify_core::option_b_dag::{ExportDag, ExportDeclKind, ExportExpr, ExportLit};
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use std::{collections::BTreeSet, path::PathBuf};
 mod certification;
 pub use certification::certify_store_world_export;
 const MAX_EXPORT_BYTES: usize = 128 << 20;
+const BM: &str = "E_OPTB_BINDING_MISMATCH";
+const MM: &str = "E_RELEASE_OPTB_MANIFEST_MISMATCH";
+const EI: &str = "E_OPTB_EXPORT_INVALID";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveReplayConfig {
     pub lean_bin: PathBuf,
@@ -91,19 +91,14 @@ pub struct VerifiedOptionBExportWitness {
 }
 impl VerifiedOptionBExportWitness {
     wc_getters!(
-        copy status: &'static str;
-        copy admitted: bool;
-        copy verification_mode: &'static str;
-        copy verification_depth: VerificationDepth;
-        copy live_replayed: bool;
-        copy independent_kernel_verified: bool;
-        str target_theorem: &str;
-        str export_blake3: &str;
-        str target_theorem_ast_blake3: &str;
-        opt_ref proven_execution_bound: CertifiedExecutionBound;
+        copy [status, verification_mode]: &'static str;
+        copy [admitted, live_replayed, independent_kernel_verified]: bool;
+        copy [verification_depth]: VerificationDepth;
+        str [target_theorem, export_blake3, target_theorem_ast_blake3];
+        opt_ref [proven_execution_bound: CertifiedExecutionBound];
     );
 }
-fn parse_ssa_checked(src: &str, exp_hex: &str) -> Result<StoreWorldSsaProgram, WitnessCheckError> {
+pub(super) fn parse_ssa_checked(src: &str, exp_hex: &str) -> WRes<StoreWorldSsaProgram> {
     let parsed = parse_store_world_ssa_with_resolver(
         src,
         &BuiltinCalleeResolver::with_builtin_proved_kernels(),
@@ -111,10 +106,25 @@ fn parse_ssa_checked(src: &str, exp_hex: &str) -> Result<StoreWorldSsaProgram, W
     .map_err(|e| werr("E_OPTB_SSA_PARSE_FAILED", format!("parse --ssa: {e:?}")))?;
     req_wc!(
         parsed.ssa_blake3() == exp_hex,
-        "E_OPTB_BINDING_MISMATCH",
+        BM,
         "parsed --ssa BLAKE3 mismatch"
     );
     Ok(parsed)
+}
+pub(super) fn verify_manifest_and_artifact(
+    req: &OptionBStandaloneRequest<'_>,
+) -> WRes<(VerifiedSpecProfileManifest, [u8; 32])> {
+    let m =
+        verify_spec_profile_manifest_json(req.manifest_json, req.pubkey, req.resolved_sw_imports)?;
+    let art = dec32!(req.expected_artifact_blake3, "artifact_blake3");
+    if let Some(hex) = req.expected_prop_merkle_blake3 {
+        req_wc!(
+            &dec32!(hex, "expected_prop_merkle") == m.target_theorem_ast_blake3(),
+            MM,
+            "expected_prop_merkle mismatch"
+        );
+    }
+    Ok((m, art))
 }
 fn collect_consts(expr: &OptionBExprAst) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
@@ -124,9 +134,9 @@ fn collect_consts(expr: &OptionBExprAst) -> BTreeSet<String> {
     });
     out
 }
-fn parse_thm_dag(raw: &[u8], thm: &str) -> Result<(ExportDag, u64), WitnessCheckError> {
+fn parse_thm_dag(raw: &[u8], thm: &str) -> WRes<(ExportDag, u64)> {
     let dag = ExportDag::parse_ndjson(raw, MAX_EXPORT_BYTES)
-        .map_err(|e| werr("E_OPTB_EXPORT_INVALID", format!("ExportDag: {e}")))?;
+        .map_err(|e| werr(EI, format!("ExportDag: {e}")))?;
     let ty = dag
         .get_decl_by_str(thm)
         .filter(|d| d.kind == ExportDeclKind::Thm)
@@ -140,63 +150,60 @@ pub fn compute_optb_theorem_ast_blake3_from_ndjson(
 ) -> Result<[u8; 32], WitnessCheckError> {
     let (dag, ty) = parse_thm_dag(raw_ndjson, target_theorem)?;
     dag.expr_merkle_digest(ty)
-        .map_err(|e| werr("E_OPTB_EXPORT_INVALID", format!("theorem type: {e}")))
+        .map_err(|e| werr(EI, format!("theorem type: {e}")))
 }
 fn materialize_dag_ast(dag: &ExportDag, id: u64, depth: usize) -> Option<OptionBExprAst> {
+    use {ExportExpr as E, OptionBExprAst as A};
     if depth > 512 {
         return None;
     }
     let b = |x: u64| materialize_dag_ast(dag, x, depth + 1).map(Box::new);
     match dag.get_expr(dag.strip_mdata_id(id).ok()?)? {
-        ExportExpr::BVar(i) => Some(OptionBExprAst::BVar(*i)),
-        ExportExpr::Sort(l) => Some(OptionBExprAst::Sort(dag.level_nat_val(*l)?)),
-        ExportExpr::Const { name, us: _ } => {
-            Some(OptionBExprAst::Const(dag.names().display(*name)))
-        }
-        ExportExpr::App { fn_expr, arg_expr } => {
-            Some(OptionBExprAst::App(b(*fn_expr)?, b(*arg_expr)?))
-        }
-        ExportExpr::Lam {
+        E::BVar(i) => Some(A::BVar(*i)),
+        E::Sort(l) => Some(A::Sort(dag.level_nat_val(*l)?)),
+        E::Const { name, us: _ } => Some(A::Const(dag.names().display(*name))),
+        E::App { fn_expr, arg_expr } => Some(A::App(b(*fn_expr)?, b(*arg_expr)?)),
+        E::Lam {
             binder_name: _,
             binder_info: _,
             ty,
             body,
-        } => Some(OptionBExprAst::Lam {
+        } => Some(A::Lam {
             ty: b(*ty)?,
             body: b(*body)?,
         }),
-        ExportExpr::ForallE {
+        E::ForallE {
             binder_name: _,
             binder_info: _,
             ty,
             body,
-        } => Some(OptionBExprAst::ForallE {
+        } => Some(A::ForallE {
             ty: b(*ty)?,
             body: b(*body)?,
         }),
-        ExportExpr::LetE {
+        E::LetE {
             decl_name: _,
             ty,
             val,
             body,
             nondep: _,
-        } => Some(OptionBExprAst::LetE {
+        } => Some(A::LetE {
             ty: b(*ty)?,
             val: b(*val)?,
             body: b(*body)?,
         }),
-        ExportExpr::Proj {
+        E::Proj {
             type_name,
             idx,
             struct_expr,
-        } => Some(OptionBExprAst::Proj {
+        } => Some(A::Proj {
             type_name: dag.names().display(*type_name),
             idx: *idx,
             struct_expr: b(*struct_expr)?,
         }),
-        ExportExpr::Lit(ExportLit::NatVal(s)) => Some(OptionBExprAst::NatVal(s.clone())),
-        ExportExpr::Lit(ExportLit::StrVal(s)) => Some(OptionBExprAst::StrVal(s.clone())),
-        ExportExpr::MData { inner } => materialize_dag_ast(dag, *inner, depth + 1),
+        E::Lit(ExportLit::NatVal(s)) => Some(A::NatVal(s.clone())),
+        E::Lit(ExportLit::StrVal(s)) => Some(A::StrVal(s.clone())),
+        E::MData { inner } => materialize_dag_ast(dag, *inner, depth + 1),
     }
 }
 fn verify_optb_with_manifest(
@@ -207,7 +214,7 @@ fn verify_optb_with_manifest(
     expected_prop: &OptionBExprAst,
     prop_consts: &BTreeSet<String>,
     live_replay: Option<&LiveReplayConfig>,
-) -> Result<VerifiedOptionBExportWitness, WitnessCheckError> {
+) -> WRes<VerifiedOptionBExportWitness> {
     let OptionBTargetBinding {
         spec_id,
         contract_id,
@@ -222,7 +229,7 @@ fn verify_optb_with_manifest(
             && m.contract_id() == &contract_id
             && m.abi_id() == &abi_id
             && m.semantics_closure_blake3() == &base.closure_blake3(),
-        "E_RELEASE_OPTB_MANIFEST_MISMATCH",
+        MM,
         "LMS manifest disagrees with binding/closure"
     );
     let mut matched_art = false;
@@ -250,92 +257,75 @@ fn verify_optb_with_manifest(
     req_wc!(
         m.target_theorem_ast_blake3() == &ve.target_theorem_ast_blake3()
             && m.semantics_closure_blake3() == &ve.base_closure_blake3(),
-        "E_RELEASE_OPTB_MANIFEST_MISMATCH",
+        MM,
         "manifest target_theorem_ast disagrees with DAG"
     );
-    let (
-        status,
-        verification_mode,
-        live_replayed,
-        trust_model,
-        nanoda_stack_size_bytes,
-        nanoda_declarations_checked,
-        con_ron_declarations_checked,
-        leanchecker_paranoid_passed,
-    ) = match live_replay
-        .map(
-            |&LiveReplayConfig {
-                 ref lean_bin,
-                 timeout_ms,
-             }|
-             -> Result<_, WitnessCheckError> {
-                let v = replay_option_b_export_triple_kernel(
-                    &ve,
-                    &PinnedToolchain::verify(lean_bin, &LeanTrustOptions::default())?,
-                    timeout_ms,
-                )?;
-                req_wc!(
-                    v.trust_model() == RELEASE_TRUST_MODEL
-                        && v.nanoda_stack_size_bytes() == RELEASE_NANODA_STACK_BYTES
-                        && v.leanchecker_paranoid_passed(),
-                    "E_OPTB_REPLAY_POLICY",
-                    "replay violated pinned policy"
-                );
-                Ok(v)
-            },
-        )
-        .transpose()?
-    {
-        Some(v) => (
-            "statement_replayed",
-            TRIPLE_KERNEL_LIVE_REPLAYED_MODE,
-            true,
-            Some(v.trust_model()),
-            Some(v.nanoda_stack_size_bytes()),
-            Some(v.nanoda_declarations_checked()),
-            Some(v.con_ron_declarations_checked()),
-            Some(v.leanchecker_paranoid_passed()),
-        ),
-        None => (
-            OFFLINE_FORMAT_VALIDATED_STATUS,
-            EXPORT_DAG_UNREPLAYED_MODE,
-            false,
-            None,
-            None,
-            None,
-            None,
-            None,
-        ),
-    };
+    let rep = live_replay
+        .map(|cfg| -> WRes<_> {
+            let v = replay_option_b_export_triple_kernel(
+                &ve,
+                &PinnedToolchain::verify(&cfg.lean_bin, &LeanTrustOptions::default())?,
+                cfg.timeout_ms,
+            )?;
+            req_wc!(
+                v.trust_model() == RELEASE_TRUST_MODEL
+                    && v.nanoda_stack_size_bytes() == RELEASE_NANODA_STACK_BYTES
+                    && v.leanchecker_paranoid_passed(),
+                "E_OPTB_REPLAY_POLICY",
+                "replay violated pinned policy"
+            );
+            Ok(v)
+        })
+        .transpose()?;
+    let (r, lr) = (rep.as_ref(), rep.is_some());
+    let [sp, ct, ab, cs, ar, ex, bc, th] = [
+        spec_id,
+        contract_id,
+        abi_id,
+        candidate_ssa_blake3,
+        artifact_blake3,
+        ve.export_blake3(),
+        ve.base_closure_blake3(),
+        ve.target_theorem_ast_blake3(),
+    ]
+    .map(|h| encode_hex(&h));
     Ok(VerifiedOptionBExportWitness {
-        status,
+        status: if lr {
+            "statement_replayed"
+        } else {
+            OFFLINE_FORMAT_VALIDATED_STATUS
+        },
         admitted: false,
         verified: false,
-        verification_mode,
+        verification_mode: if lr {
+            TRIPLE_KERNEL_LIVE_REPLAYED_MODE
+        } else {
+            EXPORT_DAG_UNREPLAYED_MODE
+        },
         verification_depth: ve.verification_depth(),
-        live_replayed,
-        independent_kernel_verified: live_replayed,
-        trust_model,
+        live_replayed: lr,
+        independent_kernel_verified: lr,
+        trust_model: r.map(|v| v.trust_model()),
         target_theorem: theorem_name.clone(),
-        spec_id: encode_hex(&spec_id),
-        contract_id: encode_hex(&contract_id),
-        abi_id: encode_hex(&abi_id),
-        candidate_ssa_blake3: encode_hex(&candidate_ssa_blake3),
-        artifact_blake3: encode_hex(&artifact_blake3),
+        spec_id: sp,
+        contract_id: ct,
+        abi_id: ab,
+        candidate_ssa_blake3: cs,
+        artifact_blake3: ar,
         manifest_blake3: m.manifest_blake3_hex().into(),
-        export_blake3: encode_hex(&ve.export_blake3()),
+        export_blake3: ex,
         base_closure_id: base.closure_id(),
-        base_closure_blake3: encode_hex(&ve.base_closure_blake3()),
-        target_theorem_ast_blake3: encode_hex(&ve.target_theorem_ast_blake3()),
+        base_closure_blake3: bc,
+        target_theorem_ast_blake3: th,
         export_format_version: ve.format_version().into(),
         dag_decl_count: ve.dag_decl_count(),
         dag_top_level_decl_count: ve.dag_top_level_decl_count(),
         axioms: ve.axioms().to_vec(),
         lms_leaf_index_q: m.lms_signature().leaf_index_q(),
-        nanoda_stack_size_bytes,
-        nanoda_declarations_checked,
-        con_ron_declarations_checked,
-        leanchecker_paranoid_passed,
+        nanoda_stack_size_bytes: r.map(|v| v.nanoda_stack_size_bytes()),
+        nanoda_declarations_checked: r.map(|v| v.nanoda_declarations_checked()),
+        con_ron_declarations_checked: r.map(|v| v.con_ron_declarations_checked()),
+        leanchecker_paranoid_passed: r.map(|v| v.leanchecker_paranoid_passed()),
         proven_execution_bound: None,
     })
 }
@@ -366,11 +356,11 @@ fn bind_ssa_def(
     thm: &str,
     ast: OptionBExprAst,
     defs: &mut Vec<OptionBExpectedDef>,
-) -> Result<(), WitnessCheckError> {
+) -> WRes {
     if let Some(name) = explicit {
         req_wc!(
             refs.contains(name),
-            "E_OPTB_BINDING_MISMATCH",
+            BM,
             format!("`{thm}` does not reference `{name}`")
         );
         defs.push(OptionBExpectedDef {
@@ -399,7 +389,7 @@ fn bind_ssa_def(
     }
     req_wc!(
         defs.len() > before,
-        "E_OPTB_BINDING_MISMATCH",
+        BM,
         format!("`{thm}` references zero `{type_const}` defs")
     );
     Ok(())
@@ -409,16 +399,16 @@ pub fn verify_option_b_export_standalone(
 ) -> Result<VerifiedOptionBExportWitness, WitnessCheckError> {
     let OptionBStandaloneRequest {
         raw_ndjson,
-        manifest_json,
-        pubkey,
-        resolved_sw_imports,
+        manifest_json: _,
+        pubkey: _,
+        resolved_sw_imports: _,
         target_theorem,
         artifact_def_name,
         artifact_len,
         artifact_chunked,
         expected_candidate_ssa_blake3,
-        expected_artifact_blake3,
-        expected_prop_merkle_blake3,
+        expected_artifact_blake3: _,
+        expected_prop_merkle_blake3: _,
         ssa_source,
         prog_def_name,
         entry_pre_def_name,
@@ -427,63 +417,35 @@ pub fn verify_option_b_export_standalone(
         require_spec_verified,
         live_replay,
     } = *req;
-    let (manifest, pinned_base) = (
-        verify_spec_profile_manifest_json(manifest_json, pubkey, resolved_sw_imports)?,
+    let ((manifest, artifact_blake3), pinned_base) = (
+        verify_manifest_and_artifact(req)?,
         OptionBPinnedBaseClosure::compiled_in_store_world(),
     );
     req_wc!(
         manifest.semantics_closure_blake3() == &pinned_base.closure_blake3(),
-        "E_RELEASE_OPTB_MANIFEST_MISMATCH",
+        MM,
         "manifest closure mismatch"
     );
     req_wc!(
         !target_theorem.trim().is_empty()
             && !artifact_def_name.trim().is_empty()
             && !((prog_def_name.is_some() || entry_pre_def_name.is_some()) && ssa_source.is_none()),
-        "E_OPTB_BINDING_MISMATCH",
+        BM,
         "bad binding flags"
     );
-    let (candidate_ssa_blake3, artifact_blake3) = (
-        decode_strict_hex_32(expected_candidate_ssa_blake3, "candidate_ssa_blake3")?,
-        decode_strict_hex_32(expected_artifact_blake3, "artifact_blake3")?,
-    );
-    if let Some(hex) = expected_prop_merkle_blake3 {
-        req_wc!(
-            &decode_strict_hex_32(hex, "expected_prop_merkle")?
-                == manifest.target_theorem_ast_blake3(),
-            "E_RELEASE_OPTB_MANIFEST_MISMATCH",
-            "expected_prop_merkle mismatch"
-        );
-    }
+    let candidate_ssa_blake3 = dec32!(expected_candidate_ssa_blake3, "candidate_ssa_blake3");
     let spec_binding = match (spec_def_name, spec_ast_blake3) {
         (Some(n), Some(h)) => {
-            req_wc!(
-                !n.trim().is_empty(),
-                "E_OPTB_BINDING_MISMATCH",
-                "--spec-def empty"
-            );
-            Some((n.to_string(), decode_strict_hex_32(h, "spec_ast_blake3")?))
+            req_wc!(!n.trim().is_empty(), BM, "--spec-def empty");
+            Some((n.to_string(), dec32!(h, "spec_ast_blake3")))
         }
         (None, None) => None,
-        _ => {
-            return Err(werr(
-                "E_OPTB_BINDING_MISMATCH",
-                "--spec-def and --spec-ast-blake3 must be paired",
-            ))
-        }
+        _ => return Err(werr(BM, "--spec-def and --spec-ast-blake3 must be paired")),
     };
-    req_wc!(
-        !raw_ndjson.is_empty(),
-        "E_OPTB_EXPORT_INVALID",
-        "export NDJSON empty"
-    );
+    req_wc!(!raw_ndjson.is_empty(), EI, "export NDJSON empty");
     let (dag, ty) = parse_thm_dag(raw_ndjson, target_theorem)?;
-    let expected_prop = materialize_dag_ast(&dag, ty, 0).ok_or_else(|| {
-        werr(
-            "E_OPTB_EXPORT_INVALID",
-            format!("materialize `{target_theorem}` failed"),
-        )
-    })?;
+    let expected_prop = materialize_dag_ast(&dag, ty, 0)
+        .ok_or_else(|| werr(EI, format!("materialize `{target_theorem}` failed")))?;
     let refs = collect_consts(&expected_prop);
     let mut expected_defs = vec![OptionBExpectedDef {
         name: artifact_def_name.into(),
@@ -495,24 +457,20 @@ pub fn verify_option_b_export_standalone(
     }];
     if let Some(ssa_src) = ssa_source {
         let parsed = parse_ssa_checked(ssa_src, expected_candidate_ssa_blake3)?;
-        bind_ssa_def(
-            &dag,
-            &refs,
-            prog_def_name,
-            "X86_64StoreWorldSem.StoreWorldProg",
-            target_theorem,
-            store_world_prog_to_optb_ast(&parsed)?,
-            &mut expected_defs,
-        )?;
-        bind_ssa_def(
-            &dag,
-            &refs,
-            entry_pre_def_name,
-            "X86_64StoreWorldSem.StoreWorldEntryPre",
-            target_theorem,
-            store_world_entry_pre_to_optb_ast(parsed.entry_pre())?,
-            &mut expected_defs,
-        )?;
+        for (nm, tc, ast) in [
+            (
+                prog_def_name,
+                "X86_64StoreWorldSem.StoreWorldProg",
+                store_world_prog_to_optb_ast(&parsed)?,
+            ),
+            (
+                entry_pre_def_name,
+                "X86_64StoreWorldSem.StoreWorldEntryPre",
+                store_world_entry_pre_to_optb_ast(parsed.entry_pre())?,
+            ),
+        ] {
+            bind_ssa_def(&dag, &refs, nm, tc, target_theorem, ast, &mut expected_defs)?;
+        }
     }
     if let Some((name, expected_ast_blake3)) = spec_binding {
         expected_defs.push(OptionBExpectedDef {
@@ -579,49 +537,35 @@ pub fn run_verify_option_b_export_cli(
             "--require-spec-verified",
         ],
     )?;
-    let (
-        raw_ndjson,
-        raw_manifest,
-        pubkey,
-        target_theorem,
-        artifact_def,
-        candidate_ssa,
-        artifact_b3,
-    ) = (
-        fs::read(cli_req(rest, cmd, "--ndjson")?)
-            .map_err(|e| werr("E_IO", format!("read ndjson: {e}")))?,
-        read_text(&cli_req(rest, cmd, "--manifest")?, "manifest")?,
-        crate::parse_lms_pubkey_hex(&cli_req(rest, cmd, "--lms-pubkey-hex")?)?,
-        cli_req(rest, cmd, "--target-theorem")?,
-        cli_req(rest, cmd, "--artifact-def")?,
-        cli_req(rest, cmd, "--candidate-ssa-blake3")?,
-        cli_req(rest, cmd, "--artifact-blake3")?,
+    let (req, opt, has) = (
+        |f| cli_req(rest, cmd, f),
+        |f| cli_opt(rest, f),
+        |f| cli_has_flag(rest, f),
     );
+    let raw_ndjson = cli_read_bytes(rest, cmd, "--ndjson", "ndjson")?;
+    let raw_manifest = read_text(&req("--manifest")?, "manifest")?;
+    let pubkey = parse_lms_pubkey_hex(&req("--lms-pubkey-hex")?)?;
     let artifact_len = usize::try_from(
         parse_opt_u64_checked(rest, "--artifact-len")
-            .map_err(|e| werr("E_USAGE", e.message))?
+            .map_err(uerr)?
             .ok_or_else(|| werr("E_USAGE", "requires --artifact-len"))?,
     )
     .map_err(|_| werr("E_USAGE", "--artifact-len overflow"))?;
     let (epm, pdef, epdef, sdef, sab3, ssa_source) = (
-        cli_opt(rest, "--expected-prop-merkle")?,
-        cli_opt(rest, "--prog-def")?,
-        cli_opt(rest, "--entry-pre-def")?,
-        cli_opt(rest, "--spec-def")?,
-        cli_opt(rest, "--spec-ast-blake3")?,
-        cli_opt(rest, "--ssa")?
-            .map(|p| read_text(&p, "ssa"))
-            .transpose()?,
+        opt("--expected-prop-merkle")?,
+        opt("--prog-def")?,
+        opt("--entry-pre-def")?,
+        opt("--spec-def")?,
+        opt("--spec-ast-blake3")?,
+        opt("--ssa")?.map(|p| read_text(&p, "ssa")).transpose()?,
     );
-    let replay_cfg = cli_has_flag(rest, "--live-replay")
-        .then(|| -> Result<_, WitnessCheckError> {
+    let replay_cfg = has("--live-replay")
+        .then(|| -> WRes<_> {
             Ok(LiveReplayConfig {
-                lean_bin: cli_opt(rest, "--lean-bin")?
+                lean_bin: opt("--lean-bin")?
                     .map(PathBuf::from)
                     .unwrap_or_else(|| resolve_default_lean_bin(tc_env)),
-                timeout_ms: parse_opt_u64_checked(rest, "--timeout-ms")
-                    .map_err(|e| werr("E_USAGE", e.message))?
-                    .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS),
+                timeout_ms: cli_timeout_ms(rest)?,
             })
         })
         .transpose()?;
@@ -630,22 +574,22 @@ pub fn run_verify_option_b_export_cli(
         manifest_json: &raw_manifest,
         pubkey: &pubkey,
         resolved_sw_imports: &[],
-        target_theorem: &target_theorem,
-        artifact_def_name: &artifact_def,
+        target_theorem: &req("--target-theorem")?,
+        artifact_def_name: &req("--artifact-def")?,
         artifact_len,
-        artifact_chunked: cli_has_flag(rest, "--artifact-chunked"),
-        expected_candidate_ssa_blake3: &candidate_ssa,
-        expected_artifact_blake3: &artifact_b3,
+        artifact_chunked: has("--artifact-chunked"),
+        expected_candidate_ssa_blake3: &req("--candidate-ssa-blake3")?,
+        expected_artifact_blake3: &req("--artifact-blake3")?,
         expected_prop_merkle_blake3: epm.as_deref(),
         ssa_source: ssa_source.as_deref(),
         prog_def_name: pdef.as_deref(),
         entry_pre_def_name: epdef.as_deref(),
         spec_def_name: sdef.as_deref(),
         spec_ast_blake3: sab3.as_deref(),
-        require_spec_verified: cli_has_flag(rest, "--require-spec-verified"),
+        require_spec_verified: has("--require-spec-verified"),
         live_replay: replay_cfg.as_ref(),
     };
-    if let Some(name) = cli_opt(rest, "--nonvacuous-theorem")? {
+    if let Some(name) = opt("--nonvacuous-theorem")? {
         serde_json::to_value(certify_store_world_export(&request, &name)?)
     } else {
         serde_json::to_value(verify_option_b_export_standalone(&request)?)

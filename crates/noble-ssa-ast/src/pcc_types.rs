@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use crate::{
-    ast::ensure,
+    ast::{ensure, impl_err_display},
     merkle::{blake3_domain, encode_hex_bytes},
 };
 use alloc::{format, string::String, vec::Vec};
@@ -38,12 +38,7 @@ impl PccElfError {
         self
     }
 }
-impl fmt::Display for PccElfError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-impl core::error::Error for PccElfError {}
+impl_err_display!(PccElfError, |s| (&s.code, &s.message));
 pub fn bytes_to_hex(bytes: &[u8]) -> String {
     encode_hex_bytes(bytes)
 }

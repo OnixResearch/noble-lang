@@ -38,7 +38,7 @@ impl CertifiedExecutionBound {
             format!("{{\"op\":\"const\",\"value\":\"{steps_const}\"}}"),
             admitted.view().structure(),
         );
-        let (rcpt_b3, claim_b3, art_b3) = (
+        let (rc, cl, ar) = (
             *s.header_blake3(),
             *s.proof_table_blake3(),
             *s.artifact_blake3(),
@@ -46,32 +46,40 @@ impl CertifiedExecutionBound {
         let mut h = blake3::Hasher::new();
         h.update(CERTIFIED_BOUND_DIGEST_DOMAIN.as_bytes());
         h.update(&[0u8]);
-        for b in [&rcpt_b3, &claim_b3, &art_b3] {
+        for b in [&rc, &cl, &ar] {
             h.update(b);
         }
         crate::package_so::hash_len_prefixed_strs(
             &mut h,
             &[unit, rule, execution_model, &expr_json, trimmed],
         );
-        Ok(Self {
-            unit,
-            expr_json: expr_json.clone(),
-            execution_model,
-            accounting_rule: rule,
-            theorem_ref: trimmed.into(),
-            theorem_digest: encode_hex(h.finalize().as_bytes()),
-            certified_bound_blake3: encode_hex(&compute_certified_bound_blake3(
-                &claim_b3,
-                &art_b3,
+        let [td, cb, rh, ch, ah] = [
+            *h.finalize().as_bytes(),
+            compute_certified_bound_blake3(
+                &cl,
+                &ar,
                 unit,
                 rule,
                 execution_model,
                 &expr_json,
                 trimmed,
-            )),
-            receipt_blake3: encode_hex(&rcpt_b3),
-            claim_id: encode_hex(&claim_b3),
-            artifact_blake3: encode_hex(&art_b3),
+            ),
+            rc,
+            cl,
+            ar,
+        ]
+        .map(|b| encode_hex(&b));
+        Ok(Self {
+            unit,
+            expr_json,
+            execution_model,
+            accounting_rule: rule,
+            theorem_ref: trimmed.into(),
+            theorem_digest: td,
+            certified_bound_blake3: cb,
+            receipt_blake3: rh,
+            claim_id: ch,
+            artifact_blake3: ah,
         })
     }
 }

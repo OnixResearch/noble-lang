@@ -1,6 +1,6 @@
 use crate::{
-    cli_opt, cli_req, decode_strict_hex_32, from_json, parse_lms_pubkey_hex, parse_strict_json,
-    read_text, req_wc, wc_getters, werr, WitnessCheckError, OFFLINE_STRUCTURAL_MODE,
+    b3_bytes, cli_opt, cli_read_bytes, cli_req, dec32, from_json, parse_json, parse_lms_pubkey_hex,
+    read_text, req_all, req_wc, wc_getters, werr, WRes, WitnessCheckError, OFFLINE_STRUCTURAL_MODE,
 };
 use noble_pcc::{
     loader_image::{DynamicCarrier, LoaderImage},
@@ -10,15 +10,9 @@ use noble_pcc::{
         RELEASE_TRUST_MODEL,
     },
 };
-use noble_pcc_elf_core::elf64_loader::{
-    elf_sysv_hash, find_containing_pt_load, parse_elf64_header, read_u16_le, read_u32_le,
-    read_u64_le, Elf64HeaderInfo, PtLoadEntry, ELF64_PHENTSIZE, ET_DYN, PF_R, PF_W, PF_X,
-};
+use noble_pcc_elf_core::elf64_loader::*;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-};
+use std::collections::{BTreeMap, BTreeSet};
 pub const BOUNDARY_PACKAGE_SCHEMA: &str = "boundary-package/v1";
 pub const UNVERIFIED_BUILD_ARTIFACT_STATUS: &str = "unverified-build-artifact";
 pub const TRIPLE_KERNEL_ADMITTED_STATUS: &str = "triple-kernel-admitted";
@@ -152,22 +146,12 @@ pub struct VerifiedPackageSoWitness {
 }
 impl VerifiedPackageSoWitness {
     wc_getters!(
-        copy status: &'static str;
-        copy authenticated: bool;
-        copy admitted: bool;
-        copy verified: bool;
-        copy live_replayed: bool;
-        copy independent_kernel_verified: bool;
-        copy verification_mode: &'static str;
-        str so_blake3: &str;
-        str artifact_blake3: &str;
-        copy unverified_text_bytes: u64;
-        copy verified_text_bytes: usize;
-        copy exported_symbol_count: usize;
-        copy authenticated_symbol_count: usize;
-        copy replayed_symbol_count: usize;
-        copy verified_symbol_count: usize;
-        copy lms_leaf_index_q: u32;
+        copy [status, verification_mode]: &'static str;
+        copy [authenticated, admitted, verified, live_replayed, independent_kernel_verified]: bool;
+        str [so_blake3, artifact_blake3];
+        copy [unverified_text_bytes]: u64;
+        copy [verified_text_bytes, exported_symbol_count, authenticated_symbol_count, replayed_symbol_count, verified_symbol_count]: usize;
+        copy [lms_leaf_index_q]: u32;
     );
 }
 pub(crate) struct AuditedSoExec {
@@ -187,30 +171,18 @@ pub(crate) struct VerifiedPackageIdentity {
     pub(crate) so_blake3: [u8; 32],
     pub(crate) symbol_text_blake3: [u8; 32],
 }
-macro_rules! rd_le {
-    ($f:ident, $b:expr, $o:expr, $c:expr) => {
-        $f($b, $o).ok_or_else(|| werr($c, "trunc ELF"))?
-    };
+fn rd<T>(v: Option<T>, c: &'static str) -> WRes<T> {
+    v.ok_or_else(|| werr(c, "trunc ELF"))
 }
-fn u_sz(v: u64, c: &'static str) -> Result<usize, WitnessCheckError> {
+fn u_sz(v: u64, c: &'static str) -> WRes<usize> {
     usize::try_from(v).map_err(|_| werr(c, "usize ovf"))
 }
-fn slice_at<'a>(
-    so: &'a [u8],
-    off: u64,
-    sz: u64,
-    c: &'static str,
-) -> Result<&'a [u8], WitnessCheckError> {
+fn slice_at<'a>(so: &'a [u8], off: u64, sz: u64, c: &'static str) -> WRes<&'a [u8]> {
     let (o, l) = (u_sz(off, c)?, u_sz(sz, c)?);
     so.get(o..o.checked_add(l).ok_or_else(|| werr(c, "ovf"))?)
         .ok_or_else(|| werr(c, "OOB"))
 }
-fn map_vaddr<'a>(
-    so: &'a [u8],
-    loads: &[PtLoadEntry],
-    va: u64,
-    sz: u64,
-) -> Result<&'a [u8], WitnessCheckError> {
+fn map_vaddr<'a>(so: &'a [u8], loads: &[PtLoadEntry], va: u64, sz: u64) -> WRes<&'a [u8]> {
     let dm = "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH";
     let seg = loads
         [find_containing_pt_load(loads, va, sz, PF_R, PF_X).map_err(|_| werr(dm, "unmapped"))?];
@@ -230,15 +202,12 @@ fn map_vaddr<'a>(
 pub(crate) fn extract_single_wx_clean_pf_x<'a>(
     so: &'a [u8],
     oob: &'static str,
-) -> Result<
-    (
-        Elf64HeaderInfo,
-        LoaderImage<DynamicCarrier>,
-        PtLoadEntry,
-        &'a [u8],
-    ),
-    WitnessCheckError,
-> {
+) -> WRes<(
+    Elf64HeaderInfo,
+    LoaderImage<DynamicCarrier>,
+    PtLoadEntry,
+    &'a [u8],
+)> {
     let ehdr = parse_elf64_header(so)
         .map_err(|e| werr("E_WITNESS_ELF_HEADER", format!("ELF64: {e:?}")))?;
     req_wc!(
@@ -248,28 +217,26 @@ pub(crate) fn extract_single_wx_clean_pf_x<'a>(
     );
     let img = LoaderImage::<DynamicCarrier>::from_bytes(so.to_vec(), 0)
         .map_err(|e| werr("E_WITNESS_LOADER_IMAGE", format!("LoaderImage: {e}")))?;
-    let execs: Vec<_> = img
+    let mut ex = img
         .pt_loads()
         .iter()
         .copied()
-        .filter(|s| (s.p_flags & PF_X) != 0)
-        .collect();
-    req_wc!(
-        execs.len() == 1,
-        oob,
-        format!("expected 1 PF_X, got {}", execs.len())
-    );
-    let seg = execs[0];
-    req_wc!(
-        (seg.p_flags & PF_W) == 0,
-        "E_WITNESS_ELF_WX_VIOLATION",
-        "W^X"
-    );
-    req_wc!(
-        seg.p_memsz == seg.p_filesz,
-        "E_WITNESS_UNVERIFIED_EXEC_BYTES",
-        "non-file-backed PF_X"
-    );
+        .filter(|s| (s.p_flags & PF_X) != 0);
+    let (Some(seg), None) = (ex.next(), ex.next()) else {
+        return Err(werr(oob, "expected exactly 1 PF_X"));
+    };
+    req_all(&[
+        (
+            (seg.p_flags & PF_W) == 0,
+            "E_WITNESS_ELF_WX_VIOLATION",
+            "W^X",
+        ),
+        (
+            seg.p_memsz == seg.p_filesz,
+            "E_WITNESS_UNVERIFIED_EXEC_BYTES",
+            "non-file-backed PF_X",
+        ),
+    ])?;
     Ok((
         ehdr,
         img,
@@ -277,37 +244,46 @@ pub(crate) fn extract_single_wx_clean_pf_x<'a>(
         slice_at(so, seg.p_offset, seg.p_filesz, oob)?,
     ))
 }
-fn read_dynstr(dynstr: &[u8], off: u32) -> Result<&str, WitnessCheckError> {
+fn read_dynstr(dynstr: &[u8], off: u32) -> WRes<&str> {
+    let se = "E_WITNESS_ELF_DYNSYM";
     let t = dynstr
         .get(off as usize..)
-        .ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "st_name OOB"))?;
-    std::str::from_utf8(
-        &t[..t
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or_else(|| werr("E_WITNESS_ELF_DYNSYM", "unterminated DT_STRTAB"))?],
-    )
-    .map_err(|_| werr("E_WITNESS_ELF_DYNSYM", "non-UTF8 DT_STRTAB"))
+        .ok_or_else(|| werr(se, "st_name OOB"))?;
+    let end = t
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| werr(se, "unterminated DT_STRTAB"))?;
+    std::str::from_utf8(&t[..end]).map_err(|_| werr(se, "non-UTF8 DT_STRTAB"))
 }
 fn audit_pt_dynamic(
     so: &[u8],
     phoff: usize,
     phnum: usize,
     loads: &[PtLoadEntry],
-) -> Result<(u64, u64, u64, u64), WitnessCheckError> {
-    let (mut pt_dyn, mut gnu_stack, mut tags, pe) =
-        (0usize, 0usize, [None::<u64>; 7], "E_WITNESS_ELF_PHDR");
+) -> WRes<(u64, u64, u64, u64)> {
+    let (mut pt_dyn, mut gnu_stack, mut tags, pe, de, dm) = (
+        0usize,
+        0usize,
+        [None::<u64>; 7],
+        "E_WITNESS_ELF_PHDR",
+        "E_WITNESS_ELF_DYNAMIC",
+        "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH",
+    );
+    let (u32le, u64le) = (
+        |b: &[u8], o: usize, c: &'static str| rd(read_u32_le(b, o), c),
+        |b: &[u8], o: usize, c: &'static str| rd(read_u64_le(b, o), c),
+    );
     for idx in 0..phnum {
         let b = idx
             .checked_mul(usize::from(ELF64_PHENTSIZE))
             .and_then(|o| phoff.checked_add(o))
             .ok_or_else(|| werr(pe, "phdr ovf"))?;
-        match rd_le!(read_u32_le, so, b, pe) {
+        match u32le(so, b, pe)? {
             3 => return Err(werr("E_WITNESS_ELF_INTERP_FORBIDDEN", "PT_INTERP")),
             7 => return Err(werr("E_WITNESS_ELF_TLS_FORBIDDEN", "PT_TLS")),
             0x6474_e551 => {
                 req_wc!(
-                    (rd_le!(read_u32_le, so, b + 4, pe) & PF_X) == 0,
+                    (u32le(so, b + 4, pe)? & PF_X) == 0,
                     "E_WITNESS_ELF_EXEC_STACK_FORBIDDEN",
                     "exec stack"
                 );
@@ -317,90 +293,86 @@ fn audit_pt_dynamic(
                 pt_dyn += 1;
                 req_wc!(pt_dyn == 1, pe, "multiple PT_DYNAMIC");
                 let (po_u, pv, pfs, pms) = (
-                    rd_le!(read_u64_le, so, b + 8, pe),
-                    rd_le!(read_u64_le, so, b + 16, pe),
-                    rd_le!(read_u64_le, so, b + 32, pe),
-                    rd_le!(read_u64_le, so, b + 40, pe),
+                    u64le(so, b + 8, pe)?,
+                    u64le(so, b + 16, pe)?,
+                    u64le(so, b + 32, pe)?,
+                    u64le(so, b + 40, pe)?,
                 );
                 req_wc!(
                     pms == pfs && pfs >= 16 && pfs.is_multiple_of(16),
-                    "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH",
+                    dm,
                     "PT_DYNAMIC size"
                 );
                 let (raw, mut saw_null) = (slice_at(so, po_u, pfs, pe)?, false);
                 req_wc!(
                     map_vaddr(so, loads, pv, pfs)? == raw,
-                    "E_WITNESS_ELF_DYNAMIC_VIEW_MISMATCH",
+                    dm,
                     "PT_DYNAMIC split-view"
                 );
                 for ch in raw.chunks_exact(16) {
-                    let (tag, val) = (
-                        rd_le!(read_u64_le, ch, 0, "E_WITNESS_ELF_DYNAMIC") as i64,
-                        rd_le!(read_u64_le, ch, 8, "E_WITNESS_ELF_DYNAMIC"),
-                    );
+                    let (tag, val) = (u64le(ch, 0, de)? as i64, u64le(ch, 8, de)?);
                     if tag == 0 {
                         saw_null = true;
                         break;
                     }
-                    let slot = match tag {
-                        4 => 0,
-                        5 => 1,
-                        6 => 2,
-                        10 => 3,
-                        11 => 4,
-                        14 => 5,
-                        30 if (val & 4) == 0 => 6,
-                        o => {
-                            return Err(werr(
-                                "E_WITNESS_ELF_DYNAMIC_FORBIDDEN",
-                                format!("tag 0x{o:x}"),
-                            ))
-                        }
+                    let slot = if let Some(p) = [4, 5, 6, 10, 11, 14].iter().position(|&t| t == tag)
+                    {
+                        p
+                    } else if tag == 30 && (val & 4) == 0 {
+                        6
+                    } else {
+                        return Err(werr(
+                            "E_WITNESS_ELF_DYNAMIC_FORBIDDEN",
+                            format!("tag 0x{tag:x}"),
+                        ));
                     };
                     req_wc!(
                         tags[slot].replace(val).is_none(),
-                        "E_WITNESS_ELF_DYNAMIC",
+                        de,
                         format!("dup tag {tag}")
                     );
                 }
-                req_wc!(saw_null, "E_WITNESS_ELF_DYNAMIC", "missing DT_NULL");
+                req_wc!(saw_null, de, "missing DT_NULL");
             }
             _ => {}
         }
     }
-    req_wc!(pt_dyn == 1, pe, "expected 1 PT_DYNAMIC");
-    req_wc!(
-        gnu_stack == 1,
-        "E_WITNESS_ELF_EXEC_STACK_FORBIDDEN",
-        "expected 1 non-exec PT_GNU_STACK"
-    );
+    req_all(&[
+        (pt_dyn == 1, pe, "expected 1 PT_DYNAMIC"),
+        (
+            gnu_stack == 1,
+            "E_WITNESS_ELF_EXEC_STACK_FORBIDDEN",
+            "expected 1 non-exec PT_GNU_STACK",
+        ),
+    ])?;
     let [Some(h), Some(st), Some(sy), Some(ssz), Some(24), _, _] = tags else {
-        return Err(werr("E_WITNESS_ELF_DYNAMIC", "missing/bad required tags"));
+        return Err(werr(de, "missing/bad required tags"));
     };
-    req_wc!(ssz > 0, "E_WITNESS_ELF_DYNAMIC", "DT_STRSZ == 0");
+    req_wc!(ssz > 0, de, "DT_STRSZ == 0");
     Ok((h, st, sy, ssz))
 }
 pub(crate) fn audit_so_exported_symbols(
     so: &[u8],
-) -> Result<BTreeMap<String, ([u8; 32], usize, u64)>, WitnessCheckError> {
+) -> WRes<BTreeMap<String, ([u8; 32], usize, u64)>> {
     Ok(audit_so_exec_zero_unverified(so, None, None)?.exported_symbols)
 }
 fn audit_so_exec_zero_unverified(
     so: &[u8],
     sym_name: Option<&str>,
     exp_b3: Option<&[u8; 32]>,
-) -> Result<AuditedSoExec, WitnessCheckError> {
-    let ((ehdr, img, seg, exec_slice), he, se) = (
-        extract_single_wx_clean_pf_x(so, "E_WITNESS_UNVERIFIED_EXEC_BYTES")?,
+) -> WRes<AuditedSoExec> {
+    let (ue, he, se, be, tm) = (
+        "E_WITNESS_UNVERIFIED_EXEC_BYTES",
         "E_WITNESS_ELF_DYNSYM_HASH",
         "E_WITNESS_ELF_DYNSYM",
+        "E_WITNESS_ELF_SYMBOL_BOUNDS",
+        "E_WITNESS_SO_TEXT_MISMATCH",
     );
-    let (loads, exec_end) = (
-        img.pt_loads(),
-        seg.p_vaddr
-            .checked_add(seg.p_filesz)
-            .ok_or_else(|| werr("E_WITNESS_UNVERIFIED_EXEC_BYTES", "PF_X ovf"))?,
-    );
+    let (ehdr, img, seg, exec_slice) = extract_single_wx_clean_pf_x(so, ue)?;
+    let (loads, va) = (img.pt_loads(), seg.p_vaddr);
+    let exec_end = va
+        .checked_add(seg.p_filesz)
+        .ok_or_else(|| werr(ue, "PF_X ovf"))?;
     let (dt_hash, dt_strtab, dt_symtab, dt_strsz) = audit_pt_dynamic(
         so,
         u_sz(ehdr.e_phoff, "E_WITNESS_ELF_PHDR")?,
@@ -411,20 +383,17 @@ fn audit_so_exec_zero_unverified(
         map_vaddr(so, loads, dt_strtab, dt_strsz)?,
         map_vaddr(so, loads, dt_hash, 8)?,
     );
-    req_wc!(dynstr.first() == Some(&0u8), se, "DT_STRTAB[0] != 0");
-    let (nb, nc) = (
-        rd_le!(read_u32_le, hh, 0, he),
-        rd_le!(read_u32_le, hh, 4, he),
+    let (u32le, u64le) = (
+        |b: &[u8], o: usize, c: &'static str| rd(read_u32_le(b, o), c),
+        |b: &[u8], o: usize| rd(read_u64_le(b, o), se),
     );
+    req_wc!(dynstr.first() == Some(&0u8), se, "DT_STRTAB[0] != 0");
+    let (nb, nc) = (u32le(hh, 0, he)?, u32le(hh, 4, he)?);
     req_wc!(nb != 0 && (2..=65_536).contains(&nc), he, "bad DT_HASH hdr");
     let words = u64::from(nb) + u64::from(nc);
     let hash_tbl = map_vaddr(so, loads, dt_hash, (words + 2) * 4)?;
     for i in 0..words as usize {
-        req_wc!(
-            rd_le!(read_u32_le, hash_tbl, i * 4 + 8, he) < nc,
-            he,
-            "DT_HASH OOB"
-        );
+        req_wc!(u32le(hash_tbl, i * 4 + 8, he)? < nc, he, "DT_HASH OOB");
     }
     let dynsym = map_vaddr(so, loads, dt_symtab, u64::from(nc) * 24)?;
     req_wc!(dynsym[..24].iter().all(|&b| b == 0), se, "dynsym[0] != 0");
@@ -438,11 +407,11 @@ fn audit_so_exec_zero_unverified(
     for idx in 1..nc {
         let b = idx as usize * 24;
         let (st_name, st_info, st_shndx, st_val, st_sz) = (
-            rd_le!(read_u32_le, dynsym, b, se),
+            u32le(dynsym, b, se)?,
             dynsym[b + 4],
-            rd_le!(read_u16_le, dynsym, b + 6, se),
-            rd_le!(read_u64_le, dynsym, b + 8, se),
-            rd_le!(read_u64_le, dynsym, b + 16, se),
+            rd(read_u16_le(dynsym, b + 6), se)?,
+            u64le(dynsym, b + 8)?,
+            u64le(dynsym, b + 16)?,
         );
         req_wc!(
             (st_info & 0xf) != 10,
@@ -450,65 +419,47 @@ fn audit_so_exec_zero_unverified(
             "IFUNC"
         );
         let sname = read_dynstr(dynstr, st_name)?;
-        req_wc!(
-            st_shndx != 0 && st_shndx < 0xff00,
-            "E_WITNESS_ELF_SYMBOL_BOUNDS",
-            "bad st_shndx"
-        );
+        req_wc!(st_shndx != 0 && st_shndx < 0xff00, be, "bad st_shndx");
         if (st_info & 0xf) != 2 {
-            req_wc!(
-                !(st_val >= seg.p_vaddr && st_val < exec_end),
-                "E_WITNESS_ELF_SYMBOL_BOUNDS",
-                "non-func in PF_X"
-            );
+            req_wc!(!(st_val >= va && st_val < exec_end), be, "non-func in PF_X");
             continue;
         }
-        let sym_end = st_val
-            .checked_add(st_sz)
-            .ok_or_else(|| werr("E_WITNESS_ELF_SYMBOL_BOUNDS", "ovf"))?;
+        let sym_end = st_val.checked_add(st_sz).ok_or_else(|| werr(be, "ovf"))?;
         req_wc!(
             (st_info >> 4) == 1
                 && !sname.is_empty()
                 && st_sz != 0
                 && st_sz <= 262_144
-                && st_val >= seg.p_vaddr
+                && st_val >= va
                 && sym_end <= exec_end,
-            "E_WITNESS_ELF_SYMBOL_BOUNDS",
+            be,
             "bad STT_FUNC"
         );
         req_wc!(seen.insert(sname), se, format!("dup `{sname}`"));
         let (mut cur, mut steps, mut hit) = (
-            rd_le!(
-                read_u32_le,
+            u32le(
                 hash_tbl,
                 (elf_sysv_hash(sname.as_bytes()) % nb) as usize * 4 + 8,
-                he
-            ),
+                he,
+            )?,
             0u32,
             None,
         );
         while cur != 0 {
             req_wc!(steps < nc && cur < nc, he, "DT_HASH cycle/OOB");
-            if read_dynstr(dynstr, rd_le!(read_u32_le, dynsym, cur as usize * 24, se))? == sname {
+            if read_dynstr(dynstr, u32le(dynsym, cur as usize * 24, se)?)? == sname {
                 hit = Some(cur);
                 break;
             }
-            cur = rd_le!(read_u32_le, hash_tbl, cur as usize * 4 + chains, he);
+            cur = u32le(hash_tbl, cur as usize * 4 + chains, he)?;
             steps += 1;
         }
         req_wc!(hit == Some(idx), he, "DT_HASH mismatch");
-        let (rs, re) = (
-            (st_val - seg.p_vaddr) as usize,
-            (sym_end - seg.p_vaddr) as usize,
-        );
+        let (rs, re) = ((st_val - va) as usize, (sym_end - va) as usize);
         ranges.push((rs, re));
         exported.insert(
             sname.into(),
-            (
-                *blake3::hash(&exec_slice[rs..re]).as_bytes(),
-                re - rs,
-                st_val,
-            ),
+            (b3_bytes(&exec_slice[rs..re]), re - rs, st_val),
         );
         if sym_name == Some(sname) {
             selected = Some((st_val, rs, re));
@@ -516,18 +467,14 @@ fn audit_so_exec_zero_unverified(
     }
     req_wc!(!ranges.is_empty(), se, "no STT_FUNC");
     ranges.sort_unstable();
-    let (mut cursor, mut total_pad, chk_pad) = (
-        0usize,
-        0usize,
-        |sl: &[u8]| -> Result<(), WitnessCheckError> {
-            req_wc!(
-                sl.len() <= 63 && sl.iter().all(|&b| matches!(b, 0xCC | 0x90)),
-                "E_WITNESS_UNVERIFIED_EXEC_BYTES",
-                "unverified PF_X bytes"
-            );
-            Ok(())
-        },
-    );
+    let (mut cursor, mut total_pad, chk_pad) = (0usize, 0usize, |sl: &[u8]| -> WRes {
+        req_wc!(
+            sl.len() <= 63 && sl.iter().all(|&b| matches!(b, 0xCC | 0x90)),
+            ue,
+            "unverified PF_X bytes"
+        );
+        Ok(())
+    });
     for (s, e) in ranges {
         if s > cursor {
             chk_pad(&exec_slice[cursor..s])?;
@@ -542,25 +489,18 @@ fn audit_so_exec_zero_unverified(
             let (sv, rs, re) = selected
                 .ok_or_else(|| werr("E_WITNESS_SYMBOL_EXTRACT", format!("`{sym}` not found")))?;
             req_wc!(
-                *blake3::hash(&exec_slice[rs..re]).as_bytes() == *exp,
-                "E_WITNESS_SO_TEXT_MISMATCH",
+                b3_bytes(&exec_slice[rs..re]) == *exp,
+                tm,
                 "symbol BLAKE3 mismatch"
             );
             (re - rs, total_pad + trailing, sv)
         }
-        (None, Some(exp)) if *blake3::hash(&exec_slice[..cursor]).as_bytes() == *exp => {
-            (cursor, trailing, seg.p_vaddr)
+        (None, Some(exp)) if b3_bytes(&exec_slice[..cursor]) == *exp => (cursor, trailing, va),
+        (None, Some(exp)) if trailing > 0 && b3_bytes(exec_slice) == *exp => {
+            (exec_slice.len(), 0, va)
         }
-        (None, Some(exp)) if trailing > 0 && *blake3::hash(exec_slice).as_bytes() == *exp => {
-            (exec_slice.len(), 0, seg.p_vaddr)
-        }
-        (None, Some(_)) => {
-            return Err(werr(
-                "E_WITNESS_SO_TEXT_MISMATCH",
-                "PF_X != artifact_blake3",
-            ))
-        }
-        (_, None) => (cursor, trailing, seg.p_vaddr),
+        (None, Some(_)) => return Err(werr(tm, "PF_X != artifact_blake3")),
+        (_, None) => (cursor, trailing, va),
     };
     Ok(AuditedSoExec {
         pf_x_len: exec_slice.len(),
@@ -581,6 +521,14 @@ pub fn verify_package_so_bytes(
     let (manifest_schema, id, audited, lms_leaf_index_q, lms_pubkey_blake3) =
         verify_package_so_base(so, manifest_json, pk, sym_ov)?;
     let n = audited.exported_symbols.len();
+    let [sp, ct, ab, sb, ar] = [
+        &id.spec_id,
+        &id.contract_id,
+        &id.abi_id,
+        &id.so_blake3,
+        &id.symbol_text_blake3,
+    ]
+    .map(|h| encode_hex(h));
     Ok(VerifiedPackageSoWitness {
         status: AUTHENTICATED_UNREPLAYED_STATUS,
         authenticated: true,
@@ -591,11 +539,11 @@ pub fn verify_package_so_bytes(
         independent_kernel_verified: false,
         static_only_no_dlopen: true,
         manifest_schema,
-        spec_id: encode_hex(&id.spec_id),
-        contract_id: encode_hex(&id.contract_id),
-        abi_id: encode_hex(&id.abi_id),
-        so_blake3: encode_hex(&id.so_blake3),
-        artifact_blake3: encode_hex(&id.symbol_text_blake3),
+        spec_id: sp,
+        contract_id: ct,
+        abi_id: ab,
+        so_blake3: sb,
+        artifact_blake3: ar,
         unverified_text_bytes: u64::try_from(audited.pf_x_len).unwrap_or(u64::MAX),
         verified_text_bytes: audited.verified_text_bytes,
         trailing_padding_bytes: audited.trailing_padding_bytes,
@@ -615,19 +563,16 @@ pub(crate) fn verify_package_so_base(
     manifest_json: &str,
     pubkey: &LmsPublicKey,
     symbol_override: Option<&str>,
-) -> Result<(String, VerifiedPackageIdentity, AuditedSoExec, u32, String), WitnessCheckError> {
-    let parsed_val = parse_strict_json(
-        manifest_json,
-        "E_WITNESS_DUPLICATE_JSON_KEY",
-        "E_WITNESS_INVALID_JSON",
-        "package manifest",
-    )?;
-    let (schema_str, actual_so_b3) = (
+) -> WRes<(String, VerifiedPackageIdentity, AuditedSoExec, u32, String)> {
+    let parsed_val = parse_json(manifest_json, "E_WITNESS_INVALID_JSON", "package manifest")?;
+    let (schema_str, actual_so_b3, pp, pu) = (
         parsed_val["schema"]
             .as_str()
             .ok_or_else(|| werr("E_WITNESS_PACKAGE_SCHEMA", "missing `schema`"))?
             .to_string(),
-        *blake3::hash(so_bytes).as_bytes(),
+        b3_bytes(so_bytes),
+        "E_WITNESS_PACKAGE_PARSE",
+        "E_WITNESS_PACKAGE_UNADMITTED",
     );
     if matches!(
         schema_str.as_str(),
@@ -692,12 +637,11 @@ pub(crate) fn verify_package_so_base(
         payload_blake3,
         keyed_mac_blake3,
         export_aliases,
-    } = from_json(parsed_val, "E_WITNESS_PACKAGE_PARSE", "boundary-package/v1")?;
-    let d = decode_strict_hex_32;
-    for (ok, c, m) in [
+    } = from_json(parsed_val, pp, "boundary-package/v1")?;
+    req_all(&[
         (
             schema == BOUNDARY_PACKAGE_SCHEMA && admission_status == TRIPLE_KERNEL_ADMITTED_STATUS,
-            "E_WITNESS_PACKAGE_UNADMITTED",
+            pu,
             "unadmitted",
         ),
         (
@@ -706,34 +650,34 @@ pub(crate) fn verify_package_so_base(
             "size",
         ),
         (
-            actual_so_b3 == d(&so_blake3, "so_blake3")?,
+            actual_so_b3 == dec32!(so_blake3),
             "E_WITNESS_SO_DIGEST_MISMATCH",
             ".so BLAKE3",
         ),
-    ] {
-        req_wc!(ok, c, m);
-    }
-    let manifest_sym_b3 = d(&symbol_text_blake3, "symbol_text_blake3")?;
+    ])?;
+    let manifest_sym_b3 = dec32!(symbol_text_blake3);
     let audited = audit_so_exec_zero_unverified(so_bytes, Some(&fn_name), Some(&manifest_sym_b3))?;
-    req_wc!(
-        symbol_override.is_none_or(|s| s == fn_name)
-            && audited.exec_vaddr == symbol_vaddr
-            && audited.verified_text_bytes == symbol_text_len,
-        "E_WITNESS_SYMBOL_MISMATCH",
-        "symbol mismatch"
-    );
-    req_wc!(
-        elf_type == "ET_DYN"
-            && wx_clean
-            && pt_load_count == audited.pt_load_count
-            && dt_needed_count == 0
-            && !dt_init_present
-            && !dt_fini_present
-            && !dt_textrel_present
-            && !dt_reloc_present,
-        "E_WITNESS_ELF_SECURITY_MISMATCH",
-        "elf_security mismatch"
-    );
+    req_all(&[
+        (
+            symbol_override.is_none_or(|s| s == fn_name)
+                && audited.exec_vaddr == symbol_vaddr
+                && audited.verified_text_bytes == symbol_text_len,
+            "E_WITNESS_SYMBOL_MISMATCH",
+            "symbol mismatch",
+        ),
+        (
+            elf_type == "ET_DYN"
+                && wx_clean
+                && pt_load_count == audited.pt_load_count
+                && dt_needed_count == 0
+                && !dt_init_present
+                && !dt_fini_present
+                && !dt_textrel_present
+                && !dt_reloc_present,
+            "E_WITNESS_ELF_SECURITY_MISMATCH",
+            "elf_security mismatch",
+        ),
+    ])?;
     let (
         Some(impl_cert_hex),
         Some(UntrustedBoundaryPccAdmission {
@@ -755,25 +699,20 @@ pub(crate) fn verify_package_so_base(
         }),
     ) = (impl_cert_blake3, pcc_admission)
     else {
-        return Err(werr(
-            "E_WITNESS_PACKAGE_UNADMITTED",
-            "missing impl_cert/pcc_admission",
-        ));
+        return Err(werr(pu, "missing impl_cert/pcc_admission"));
     };
-    for (h, f) in [
-        (&ssa_blake3, "ssa_blake3"),
-        (&alloc_map_blake3, "alloc_map_blake3"),
-        (&header_blake3, "header_blake3"),
-        (&payload_blake3, "payload_blake3"),
-        (&keyed_mac_blake3, "keyed_mac_blake3"),
-        (&stmt_blake3, "stmt_blake3"),
-        (&semantics_blake3, "semantics_blake3"),
-        (&pcc_receipt_blake3, "pcc_receipt_blake3"),
-        (&lms_envelope_blake3, "lms_envelope_blake3"),
-    ] {
-        let _ = d(h, f)?;
-    }
-    for (ok, c, m) in [
+    dec32!(
+        check ssa_blake3,
+        alloc_map_blake3,
+        header_blake3,
+        payload_blake3,
+        keyed_mac_blake3,
+        stmt_blake3,
+        semantics_blake3,
+        pcc_receipt_blake3,
+        lms_envelope_blake3
+    );
+    req_all(&[
         (
             !trust_role.trim().is_empty()
                 && !subject_kind.trim().is_empty()
@@ -787,14 +726,8 @@ pub(crate) fn verify_package_so_base(
                     &lms_envelope_filename,
                 ]
                 .iter()
-                .all(|n| {
-                    !(n.is_empty()
-                        || n.contains('/')
-                        || n.contains('\\')
-                        || n.contains("..")
-                        || n.contains('\0'))
-                }),
-            "E_WITNESS_PACKAGE_PARSE",
+                .all(|n| !n.is_empty() && ["/", "\\", "..", "\0"].iter().all(|b| !n.contains(b))),
+            pp,
             "metadata/filename",
         ),
         (
@@ -828,34 +761,34 @@ pub(crate) fn verify_package_so_base(
             "E_WITNESS_IMPL_CERT_MISMATCH",
             "impl_cert",
         ),
-    ] {
-        req_wc!(ok, c, m);
-    }
+    ])?;
     let (inputs, leaf_q, pubkey_b3) = verify_lms_boundary_envelope(&lms_envelope, pubkey)?;
-    req_wc!(
-        leaf_q == lms_leaf_index_q,
-        "E_WITNESS_LMS_LEAF_MISMATCH",
-        "leaf"
-    );
-    req_wc!(
-        inputs
-            == BoundaryPackageSigningInputs {
-                spec_id: d(&spec_id, "spec_id")?,
-                contract_id: d(&contract_id, "contract_id")?,
-                abi_id: d(&abi_id, "abi_id")?,
-                dossier_blake3: d(&dossier_blake3, "dossier_blake3")?,
-                so_blake3: actual_so_b3,
-                impl_cert_blake3: d(&impl_cert_hex, "impl_cert_blake3")?,
-                merkle_v2_blake3: d(&merkle_v2_blake3, "merkle_v2_blake3")?,
-                static_stack_bound_bytes: u64::try_from(static_stack_bound_bytes)
-                    .map_err(|_| werr("E_WITNESS_PACKAGE_PARSE", "stack"))?,
-                receipt_blake3: d(&release_receipt_blake3, "release_receipt_blake3")?,
-                symbol_text_blake3: manifest_sym_b3,
-                claim_id: inputs.claim_id
-            },
-        "E_WITNESS_LMS_BINDING_MISMATCH",
-        "LMS envelope mismatch"
-    );
+    req_all(&[
+        (
+            leaf_q == lms_leaf_index_q,
+            "E_WITNESS_LMS_LEAF_MISMATCH",
+            "leaf",
+        ),
+        (
+            inputs
+                == BoundaryPackageSigningInputs {
+                    spec_id: dec32!(spec_id),
+                    contract_id: dec32!(contract_id),
+                    abi_id: dec32!(abi_id),
+                    dossier_blake3: dec32!(dossier_blake3),
+                    so_blake3: actual_so_b3,
+                    impl_cert_blake3: dec32!(&impl_cert_hex, "impl_cert_blake3"),
+                    merkle_v2_blake3: dec32!(merkle_v2_blake3),
+                    static_stack_bound_bytes: u64::try_from(static_stack_bound_bytes)
+                        .map_err(|_| werr(pp, "stack"))?,
+                    receipt_blake3: dec32!(release_receipt_blake3),
+                    symbol_text_blake3: manifest_sym_b3,
+                    claim_id: inputs.claim_id,
+                },
+            "E_WITNESS_LMS_BINDING_MISMATCH",
+            "LMS envelope mismatch",
+        ),
+    ])?;
     let validated = from_json::<UntrustedReceipt>(
         release_receipt,
         "E_WITNESS_RECEIPT_PARSE",
@@ -872,37 +805,24 @@ pub(crate) fn verify_package_so_base(
         "E_WITNESS_RECEIPT_MISMATCH",
         "receipt mismatch"
     );
-    Ok((
-        schema_str,
-        VerifiedPackageIdentity {
-            spec_id: inputs.spec_id,
-            contract_id: inputs.contract_id,
-            abi_id: inputs.abi_id,
-            so_blake3: inputs.so_blake3,
-            symbol_text_blake3: inputs.symbol_text_blake3,
-        },
-        audited,
-        leaf_q,
-        pubkey_b3,
-    ))
+    Ok((schema_str, inputs.identity(), audited, leaf_q, pubkey_b3))
 }
 pub fn run_verify_package_so_cli(
     rest: &[String],
 ) -> Result<VerifiedPackageSoWitness, WitnessCheckError> {
+    let (cmd, req) = ("verify-package-so", |f| {
+        cli_req(rest, "verify-package-so", f)
+    });
     crate::check_flag_allowlist(
         rest,
-        "verify-package-so",
+        cmd,
         &["--so", "--manifest", "--lms-pubkey-hex", "--symbol"],
         &[],
     )?;
     verify_package_so_bytes(
-        &fs::read(cli_req(rest, "verify-package-so", "--so")?)
-            .map_err(|e| werr("E_IO", format!("read .so: {e}")))?,
-        &read_text(
-            &cli_req(rest, "verify-package-so", "--manifest")?,
-            "manifest",
-        )?,
-        &parse_lms_pubkey_hex(&cli_req(rest, "verify-package-so", "--lms-pubkey-hex")?)?,
+        &cli_read_bytes(rest, cmd, "--so", ".so")?,
+        &read_text(&req("--manifest")?, "manifest")?,
+        &parse_lms_pubkey_hex(&req("--lms-pubkey-hex")?)?,
         cli_opt(rest, "--symbol")?.as_deref(),
     )
 }

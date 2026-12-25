@@ -1,12 +1,6 @@
 #![forbid(unsafe_code)]
 use crate::{
-    ast::{
-        ensure, AstError, ByteOrder, CallKind, CalleeLookup, CheckedDefInit, EmptyCalleeResolver,
-        LoadWidth, MemRegionClass, ResolvedBuiltinCallee, ResolvedSwCallee, ResolvedSwImport,
-        ResolvedSwTarget, ScalarBinOp, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
-        StoreWorldStmt, WritableTableExtent, MAX_STORE_WORLD_SSA_BYTES, MAX_SW_NESTING_DEPTH,
-        MAX_SW_SLOTS,
-    },
+    ast::{StoreWorldStmt as S, *},
     merkle::{compute_store_world_ssa_blake3, StoreWorldHashInputs},
 };
 use alloc::{
@@ -23,24 +17,50 @@ use noble_pcc_elf_core::{
         verify_ssa_branch_definit_join, verify_ssa_buffers_first_abi, verify_ssa_definit_step,
         MAX_SSA_NESTING_DEPTH,
     },
-    tcb_parsers::nssa_parser_core::{self, NssaParserCoreError},
+    tcb_parsers::nssa_parser_core::{self, NssaParserCoreError as PE},
 };
-fn parse_err(line_no: usize, msg: impl fmt::Display) -> AstError {
-    AstError::new("E_SW_PARSE", format!("line {line_no}: {msg}"))
+type PRes<T = ()> = Result<T, AstError>;
+fn perr(ln: usize, msg: impl fmt::Display) -> AstError {
+    AstError::new("E_SW_PARSE", format!("line {ln}: {msg}"))
 }
 pub fn coded_err(code: &str, line_no: usize, msg: impl fmt::Display) -> AstError {
     AstError::new(code, format!("line {line_no}: {msg}"))
 }
-fn seq_sw_stmts_fuel(fuel: usize, stmts: &[StoreWorldStmt]) -> StoreWorldStmt {
+fn depth_err(ln: usize) -> AstError {
+    coded_err(
+        "E_SW_NESTING_TOO_DEEP",
+        ln,
+        format!("depth > {MAX_SW_NESTING_DEPTH}"),
+    )
+}
+fn strip_mem_order<'s>(s: &'s str, pfx: &str) -> Option<(ByteOrder, &'s str)> {
+    let r = s.strip_prefix(pfx)?;
+    r.strip_prefix("_be.")
+        .map(|x| (ByteOrder::BigEndian, x))
+        .or_else(|| r.strip_prefix('.').map(|x| (ByteOrder::LittleEndian, x)))
+}
+fn intern_callee<K: Ord, V>(
+    m: &mut BTreeMap<K, usize>,
+    v: &mut Vec<V>,
+    k: K,
+    item: V,
+    idx: usize,
+) -> usize {
+    *m.entry(k).or_insert_with(|| {
+        v.push(item);
+        idx
+    })
+}
+fn seq_sw_stmts_fuel(fuel: usize, stmts: &[S]) -> S {
     match stmts {
-        [] => StoreWorldStmt::Nop,
+        [] => S::Nop,
         [s] => s.clone(),
         _ if fuel == 0 => stmts[1..].iter().fold(stmts[0].clone(), |a, s| {
-            StoreWorldStmt::Pair(Box::new(a), Box::new(s.clone()))
+            S::Pair(Box::new(a), Box::new(s.clone()))
         }),
         _ => {
             let m = stmts.len() / 2;
-            StoreWorldStmt::Pair(
+            S::Pair(
                 Box::new(seq_sw_stmts_fuel(fuel - 1, &stmts[..m])),
                 Box::new(seq_sw_stmts_fuel(fuel - 1, &stmts[m..])),
             )
@@ -55,59 +75,48 @@ pub fn validate_var_name(name: &str, line_no: usize) -> Result<String, AstError>
     nssa_parser_core::validate_nssa_var_name(t.as_bytes())
         .map(|()| t.to_string())
         .map_err(|e| {
-            parse_err(
+            perr(
                 line_no,
-                if matches!(e, NssaParserCoreError::MissingVarPrefix) {
-                    format!("expected `%`, got `{t}`")
-                } else {
-                    format!("invalid var `{t}`")
+                match e {
+                    PE::MissingVarPrefix => format!("expected `%`, got `{t}`"),
+                    _ => format!("invalid var `{t}`"),
                 },
             )
         })
 }
 pub fn parse_u64_imm(tok: &str, line_no: usize) -> Result<u64, AstError> {
     nssa_parser_core::parse_nssa_u64_imm(tok.as_bytes()).map_err(|e| {
-        parse_err(
+        perr(
             line_no,
-            if matches!(e, NssaParserCoreError::LeadingPlusForbidden) {
-                format!("leading `+` in `{tok}`")
-            } else {
-                format!("invalid imm `{tok}`")
+            match e {
+                PE::LeadingPlusForbidden => format!("leading `+` in `{tok}`"),
+                _ => format!("invalid imm `{tok}`"),
             },
         )
     })
 }
-fn parse_arg_idx(tok: &str, line_no: usize) -> Result<usize, AstError> {
+fn parse_arg_idx(tok: &str, ln: usize) -> PRes<usize> {
     let s = tok.trim().replace('_', "");
     ensure!(
         !s.starts_with('-') && !s.starts_with('+'),
-        parse_err(line_no, format!("negative @pre arg `{tok}`"))
+        perr(ln, format!("negative @pre arg `{tok}`"))
     );
-    usize::try_from(parse_u64_imm(&s, line_no)?)
+    usize::try_from(parse_u64_imm(&s, ln)?)
         .ok()
         .filter(|&v| v < 4)
-        .ok_or_else(|| parse_err(line_no, format!("@pre arg `{tok}` OOB")))
+        .ok_or_else(|| perr(ln, format!("@pre arg `{tok}` OOB")))
 }
-fn check_lt_2p62(val: u64, label: &str, line_no: usize) -> Result<(), AstError> {
-    ensure!(
-        val < (1u64 << 62),
-        parse_err(line_no, format!("{label} {val} >= 2^62"))
-    );
+fn chk_lt_2p62(val: u64, lbl: &str, ln: usize) -> PRes {
+    ensure!(val < (1u64 << 62), perr(ln, format!("{lbl} {val} >= 2^62")));
     Ok(())
 }
 fn join_def_init_bits(
     then_b: NssaDefInitBitset,
     else_b: NssaDefInitBitset,
     depth: usize,
-    line_no: usize,
-) -> Result<NssaDefInitBitset, AstError> {
-    let d = u8::try_from(depth).map_err(|_| {
-        coded_err(
-            "E_SW_NESTING_TOO_DEEP",
-            line_no,
-            format!("depth > {MAX_SW_NESTING_DEPTH}"),
-        )
-    })?;
+    ln: usize,
+) -> PRes<NssaDefInitBitset> {
+    let d = u8::try_from(depth).map_err(|_| depth_err(ln))?;
     let mut out = nssa_merkle_core::def_init_empty();
     for w in 0..NSSA_DEF_INIT_WORDS {
         out.words[w] = verify_ssa_branch_definit_join(
@@ -116,13 +125,7 @@ fn join_def_init_bits(
             d,
             MAX_SSA_NESTING_DEPTH,
         )
-        .map_err(|_| {
-            coded_err(
-                "E_SW_NESTING_TOO_DEEP",
-                line_no,
-                format!("depth > {MAX_SW_NESTING_DEPTH}"),
-            )
-        })?
+        .map_err(|_| depth_err(ln))?
         .joined_mask();
     }
     Ok(out)
@@ -199,69 +202,61 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         self.next_slot += 1;
         s
     }
-    fn define_var(&mut self, name: &str, line_no: usize) -> Result<usize, AstError> {
-        let key = validate_var_name(name, line_no)?;
-        let slot = match self.slots.get(&key) {
-            Some(&s) => s,
-            None => {
-                let s = self.alloc_temp_slot();
-                self.slots.insert(key.clone(), s);
-                s
-            }
-        };
+    fn define_var(&mut self, name: &str, ln: usize) -> PRes<usize> {
+        let key = validate_var_name(name, ln)?;
+        let slot = *self.slots.entry(key.clone()).or_insert_with(|| {
+            let s = self.next_slot;
+            self.next_slot += 1;
+            s
+        });
         if slot < NSSA_MAX_SLOTS {
             let (w, b) = (slot / 64, (slot % 64) as u8);
             self.def_init_bits.words[w] =
                 verify_ssa_definit_step(self.def_init_bits.words[w], 0, b)
-                    .map_err(|_| parse_err(line_no, format!("slot {slot} > {NSSA_MAX_SLOTS}")))?;
+                    .map_err(|_| perr(ln, format!("slot {slot} > {NSSA_MAX_SLOTS}")))?;
         }
         self.defined.insert(key);
         Ok(slot)
     }
-    fn lookup_var(&self, name: &str, line_no: usize) -> Result<usize, AstError> {
-        let key = validate_var_name(name, line_no)?;
+    fn lookup_var(&self, name: &str, ln: usize) -> PRes<usize> {
+        let key = validate_var_name(name, ln)?;
+        let uninit = || coded_err("E_SW_UNINIT_VAR", ln, format!("unassigned `{name}`"));
         let slot = self
             .defined
             .contains(&key)
             .then(|| self.slots.get(&key).copied())
             .flatten()
-            .ok_or_else(|| coded_err("E_SW_UNINIT_VAR", line_no, format!("unassigned `{name}`")))?;
+            .ok_or_else(uninit)?;
         if slot < NSSA_MAX_SLOTS {
             let (w, b) = (slot / 64, (slot % 64) as u8);
-            verify_ssa_definit_step(self.def_init_bits.words[w], 1u64 << u64::from(b), b).map_err(
-                |_| coded_err("E_SW_UNINIT_VAR", line_no, format!("unassigned `{name}`")),
-            )?;
+            verify_ssa_definit_step(self.def_init_bits.words[w], 1u64 << u64::from(b), b)
+                .map_err(|_| uninit())?;
         }
         Ok(slot)
     }
-    fn resolve_operand(
-        &mut self,
-        tok: &str,
-        line_no: usize,
-        stmts: &mut Vec<StoreWorldStmt>,
-    ) -> Result<usize, AstError> {
+    fn op(&mut self, tok: &str, ln: usize, stmts: &mut Vec<S>) -> PRes<usize> {
         let t = tok.trim();
         if t.starts_with('%') {
-            return self.lookup_var(t, line_no);
+            return self.lookup_var(t, ln);
         }
-        let (imm, tmp) = (parse_u64_imm(t, line_no)?, self.alloc_temp_slot());
-        stmts.push(StoreWorldStmt::SetConst { dst: tmp, imm });
+        let (imm, tmp) = (parse_u64_imm(t, ln)?, self.alloc_temp_slot());
+        stmts.push(S::SetConst { dst: tmp, imm });
         Ok(tmp)
     }
     fn check_sw_callee(
         &self,
-        exp_arity: usize,
-        arity: usize,
+        exp: usize,
+        got: usize,
         pre: &StoreWorldEntryPre,
-        label: &str,
-        line_no: usize,
-    ) -> Result<(), AstError> {
+        lbl: &str,
+        ln: usize,
+    ) -> PRes {
         ensure!(
-            exp_arity == arity,
+            exp == got,
             coded_err(
                 "E_SW_CALLEE_ARITY_MISMATCH",
-                line_no,
-                format!("`call_sw` `{label}` arity {arity} != {exp_arity}")
+                ln,
+                format!("`call_sw` `{lbl}` arity {got} != {exp}")
             )
         );
         let is_mut = !pre.writable_const.is_empty() || !pre.writable_tables.is_empty();
@@ -272,47 +267,39 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
                         || !self.entry_pre.writable_tables.is_empty())),
             coded_err(
                 "E_SW_WRITABLE_EXTENT_ESCAPE",
-                line_no,
-                format!("mutating `call_sw` `{label}` unbacked")
+                ln,
+                format!("mutating `call_sw` `{lbl}` unbacked")
             )
         );
         Ok(())
     }
-    fn parse_pre_directive(
-        ep: &mut StoreWorldEntryPre,
-        rest: &str,
-        line_no: usize,
-    ) -> Result<(), AstError> {
+    fn parse_pre(ep: &mut StoreWorldEntryPre, rest: &str, ln: usize) -> PRes {
         let t: Vec<&str> = rest.split_whitespace().collect();
-        let &kind = t
-            .first()
-            .ok_or_else(|| parse_err(line_no, "empty `@pre`"))?;
+        let &kind = t.first().ok_or_else(|| perr(ln, "empty `@pre`"))?;
         let (req, arg, imm) = (
             |n| {
-                ensure!(
-                    t.len() == n,
-                    parse_err(line_no, format!("`@pre {kind}` expects {n}"))
-                );
+                ensure!(t.len() == n, perr(ln, format!("`@pre {kind}` expects {n}")));
                 Ok(())
             },
-            |i: usize| parse_arg_idx(t[i], line_no),
-            |i: usize| parse_u64_imm(t[i], line_no),
+            |i: usize| parse_arg_idx(t[i], ln),
+            |i: usize| parse_u64_imm(t[i], ln),
         );
         match kind {
             "readable_const" | "writable_const" => {
                 req(3)?;
                 let (a, n) = (arg(1)?, imm(2)?);
-                check_lt_2p62(n, kind, line_no)?;
-                if kind == "readable_const" {
-                    ep.readable_const.push((a, n));
+                chk_lt_2p62(n, kind, ln)?;
+                (if kind == "readable_const" {
+                    &mut ep.readable_const
                 } else {
-                    ep.writable_const.push((a, n));
-                }
+                    &mut ep.writable_const
+                })
+                .push((a, n));
             }
             "readable_slice" => {
                 req(4)?;
                 let (p, l, m) = (arg(1)?, arg(2)?, imm(3)?);
-                check_lt_2p62(m, kind, line_no)?;
+                chk_lt_2p62(m, kind, ln)?;
                 ep.readable_slices.push((p, l, m));
             }
             "writable_table" => {
@@ -329,7 +316,7 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             "arg_bounds" | "arg_bound" => {
                 req(4)?;
                 let (a, lo, hi) = (arg(1)?, imm(2)?, imm(3)?);
-                ensure!(lo <= hi, parse_err(line_no, "arg_bounds lo > hi"));
+                ensure!(lo <= hi, perr(ln, "arg_bounds lo > hi"));
                 ep.arg_bounds.push((a, lo, hi));
             }
             "has_world_token" => {
@@ -337,15 +324,15 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
                 ep.has_world_token = match t[1] {
                     "true" => true,
                     "false" => false,
-                    o => return Err(parse_err(line_no, format!("bad bool `{o}`"))),
+                    o => return Err(perr(ln, format!("bad bool `{o}`"))),
                 };
             }
-            o => return Err(parse_err(line_no, format!("unsupported `@pre` `{o}`"))),
+            o => return Err(perr(ln, format!("unsupported `@pre` `{o}`"))),
         }
         Ok(())
     }
-    fn parse_fn_header(&mut self) -> Result<(String, usize), AstError> {
-        let (line_no, header) = self
+    fn parse_fn_header(&mut self) -> PRes<(String, usize)> {
+        let (ln, header) = self
             .lines
             .get(self.pos)
             .cloned()
@@ -353,49 +340,36 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         self.pos += 1;
         let rest = header
             .strip_prefix("fn ")
-            .ok_or_else(|| parse_err(line_no, "expected `fn ...`"))?;
-        let (open, close) = (
-            rest.find('(')
-                .ok_or_else(|| parse_err(line_no, "missing `(`"))?,
-            rest.find(')')
-                .ok_or_else(|| parse_err(line_no, "missing `)`"))?,
-        );
-        ensure!(close >= open, parse_err(line_no, "malformed params"));
+            .ok_or_else(|| perr(ln, "expected `fn ...`"))?;
+        let (Some(open), Some(close)) = (rest.find('('), rest.find(')')) else {
+            return Err(perr(ln, "missing parens"));
+        };
+        ensure!(close >= open, perr(ln, "malformed params"));
         let (raw_fn, (ret_part, trailing)) = (
             rest[..open].trim(),
             rest[close + 1..]
                 .trim()
                 .split_once('{')
-                .ok_or_else(|| parse_err(line_no, "fn must end `{`"))?,
+                .ok_or_else(|| perr(ln, "fn must end `{`"))?,
         );
         nssa_parser_core::check_nssa_ident_and_nesting_depth(
             raw_fn.as_bytes(),
             self.nesting_depth,
             trailing.as_bytes(),
         )
-        .map_err(|e| {
-            if matches!(e, NssaParserCoreError::NestingDepthExceeded) {
-                coded_err(
-                    "E_SW_NESTING_TOO_DEEP",
-                    line_no,
-                    format!("depth > {MAX_SW_NESTING_DEPTH}"),
-                )
-            } else {
-                parse_err(line_no, format!("bad fn `{raw_fn}`"))
-            }
+        .map_err(|e| match e {
+            PE::NestingDepthExceeded => depth_err(ln),
+            _ => perr(ln, format!("bad fn `{raw_fn}`")),
         })?;
         ensure!(
             ret_part.trim().strip_prefix("->").map(str::trim) == Some("i64"),
-            parse_err(line_no, "must return `-> i64`")
+            perr(ln, "must return `-> i64`")
         );
         let params_str = rest[open + 1..close].trim();
-        ensure!(
-            !params_str.is_empty(),
-            parse_err(line_no, "need 1..4 params")
-        );
+        ensure!(!params_str.is_empty(), perr(ln, "need 1..4 params"));
         let (mut arity, mut is_buf) = (0usize, [false; 4]);
         for (i, raw_p) in params_str.split(',').enumerate() {
-            ensure!(i < 4, parse_err(line_no, "ABI <= 4 params"));
+            ensure!(i < 4, perr(ln, "ABI <= 4 params"));
             arity = i + 1;
             let p = raw_p.trim();
             let (buf, name) = if let Some(n) =
@@ -405,41 +379,39 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             } else if let Some((v, _)) = p.split_once(':').filter(|(_, ty)| ty.trim() == "i64") {
                 (false, v.trim())
             } else {
-                return Err(parse_err(line_no, format!("bad param `{p}`")));
+                return Err(perr(ln, format!("bad param `{p}`")));
             };
             is_buf[i] = buf;
-            let vn = validate_var_name(name, line_no)?;
+            let vn = validate_var_name(name, ln)?;
             ensure!(
                 self.slots.insert(vn.clone(), i).is_none(),
-                parse_err(line_no, format!("dup param `{vn}`"))
+                perr(ln, format!("dup param `{vn}`"))
             );
             self.defined.insert(vn);
         }
         verify_ssa_buffers_first_abi(&is_buf[..arity]).map_err(|_| {
             coded_err(
                 "E_ABI_INTERLEAVED_PARAMS",
-                line_no,
+                ln,
                 "buffer params must precede scalar params",
             )
         })?;
         nssa_parser_core::check_nssa_block_param_bounds(arity, self.nesting_depth)
-            .map_err(|_| parse_err(line_no, "bad param count"))?;
+            .map_err(|_| perr(ln, "bad param count"))?;
         self.def_init_bits = nssa_merkle_core::def_init_from_arity(arity)
-            .map_err(|_| parse_err(line_no, "bad param count"))?;
+            .map_err(|_| perr(ln, "bad param count"))?;
         Ok((raw_fn.to_string(), arity))
     }
-    fn parse_program(&mut self) -> Result<StoreWorldSsaProgram, AstError> {
-        let mut entry_pre = StoreWorldEntryPre::default();
-        while let Some((line_no, line)) = self.lines.get(self.pos).cloned() {
+    fn parse_program(mut self) -> PRes<StoreWorldSsaProgram> {
+        while let Some((ln, line)) = self.lines.get(self.pos).cloned() {
             if let Some(rest) = line.strip_prefix("@pre ") {
-                Self::parse_pre_directive(&mut entry_pre, rest.trim(), line_no)?;
+                Self::parse_pre(&mut self.entry_pre, rest.trim(), ln)?;
                 self.pos += 1;
             } else {
-                ensure!(line != "@pre", parse_err(line_no, "empty `@pre`"));
+                ensure!(line != "@pre", perr(ln, "empty `@pre`"));
                 break;
             }
         }
-        self.entry_pre = entry_pre.clone();
         let ((fn_name, arity), (stmts, ret_opt, _)) = (
             self.parse_fn_header()?,
             self.parse_block(BlockMode::TopLevel)?,
@@ -475,7 +447,7 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             frame_bytes,
             ret_slot,
             body: &body,
-            entry_pre: &entry_pre,
+            entry_pre: &self.entry_pre,
             callees: &self.callees,
             sw_callees: &self.sw_callees,
             sw_imports: &self.sw_imports,
@@ -487,25 +459,22 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             frame_bytes,
             body,
             ret_slot,
-            entry_pre,
-            callees: self.callees.clone(),
-            sw_callees: self.sw_callees.clone(),
-            sw_imports: self.sw_imports.clone(),
+            entry_pre: self.entry_pre,
+            callees: self.callees,
+            sw_callees: self.sw_callees,
+            sw_imports: self.sw_imports,
             ssa_blake3,
             _def_init_checked: CheckedDefInit,
         })
     }
-    fn parse_block(
-        &mut self,
-        mode: BlockMode,
-    ) -> Result<(Vec<StoreWorldStmt>, Option<usize>, BlockClose), AstError> {
+    fn parse_block(&mut self, mode: BlockMode) -> PRes<(Vec<S>, Option<usize>, BlockClose)> {
         let (is_top, mut stmts, mut ret_slot) = (
             mode == BlockMode::TopLevel,
             Vec::with_capacity(self.lines.len().saturating_sub(self.pos).min(64)),
             None,
         );
         while self.pos < self.lines.len() {
-            let (line_no, line) = self.lines[self.pos].clone();
+            let (ln, line) = self.lines[self.pos].clone();
             self.pos += 1;
             if line == "}" {
                 return Ok((stmts, ret_slot, BlockClose::Brace));
@@ -513,11 +482,7 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             if let Some(ab) = line.strip_prefix('}') {
                 ensure!(
                     !is_top,
-                    coded_err(
-                        "E_SW_TRAILING_SOURCE",
-                        line_no,
-                        format!("trailing `{line}`")
-                    )
+                    coded_err("E_SW_TRAILING_SOURCE", ln, format!("trailing `{line}`"))
                 );
                 if mode == BlockMode::IfThen {
                     if let Some(ae) = ab.trim().strip_prefix("else") {
@@ -526,8 +491,7 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
                         }
                         if let Some(r) = ae
                             .strip_prefix(char::is_whitespace)
-                            .map(str::trim_start)
-                            .and_then(|s| s.strip_prefix("if"))
+                            .and_then(|s| s.trim_start().strip_prefix("if"))
                             .and_then(|s| s.strip_prefix(char::is_whitespace))
                         {
                             return Ok((
@@ -535,127 +499,95 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
                                 ret_slot,
                                 BlockClose::ElseIf {
                                     rest: r.trim_start().to_string(),
-                                    line_no,
+                                    line_no: ln,
                                 },
                             ));
                         }
                     }
                 }
-                return Err(parse_err(
-                    line_no,
-                    format!("unexpected after `}}`: `{line}`"),
-                ));
+                return Err(perr(ln, format!("unexpected after `}}`: `{line}`")));
             }
             ensure!(
                 nssa_merkle_core::check_stmt_after_ret(is_top, ret_slot.is_some()).is_ok(),
                 coded_err(
                     "E_SW_UNREACHABLE_AFTER_RET",
-                    line_no,
+                    ln,
                     format!("after `ret`: `{line}`")
                 )
             );
             if let Some(arg) = line.strip_prefix("ret ") {
-                ensure!(is_top, parse_err(line_no, "`ret` only top level"));
-                ret_slot = Some(self.resolve_operand(arg, line_no, &mut stmts)?);
+                ensure!(is_top, perr(ln, "`ret` only top level"));
+                ret_slot = Some(self.op(arg, ln, &mut stmts)?);
                 continue;
             }
-            let stmt = if let Some(rest) = line.strip_prefix("for ") {
-                self.parse_for_stmt(rest, line_no, &mut stmts)?
-            } else if let Some(rest) = line.strip_prefix("if ") {
-                self.parse_if_stmt(rest, line_no, &mut stmts)?
-            } else if let Some(arg) = line.strip_prefix("break_if ") {
-                ensure!(
-                    self.loop_depth != 0,
-                    coded_err(
-                        "E_SW_BREAK_OUTSIDE_LOOP",
-                        line_no,
-                        "`break_if` outside loop"
-                    )
-                );
-                StoreWorldStmt::BreakIf {
-                    cond_slot: self.resolve_operand(arg, line_no, &mut stmts)?,
-                }
-            } else if let Some(rest) = line.strip_prefix("buf.store_be.") {
-                self.parse_mem_stmt(
-                    MemAccessKind::Store,
-                    ByteOrder::BigEndian,
-                    rest,
-                    line_no,
-                    &mut stmts,
-                )?
-            } else if let Some(rest) = line.strip_prefix("buf.store.") {
-                self.parse_mem_stmt(
-                    MemAccessKind::Store,
-                    ByteOrder::LittleEndian,
-                    rest,
-                    line_no,
-                    &mut stmts,
-                )?
-            } else {
-                let (l, r) = line
-                    .strip_prefix("let mut ")
-                    .or_else(|| line.strip_prefix("set "))
-                    .unwrap_or(&line)
-                    .split_once('=')
-                    .ok_or_else(|| parse_err(line_no, format!("unrecognized `{line}`")))?;
-                self.parse_assignment(l.trim(), r.trim(), line_no, &mut stmts)?
-            };
+            let stmt = self.parse_stmt_line(&line, ln, &mut stmts)?;
             stmts.push(stmt);
         }
         Err(AstError::new("E_SW_PARSE", "unexpected EOF before `}`"))
     }
-    fn parse_assignment(
-        &mut self,
-        lhs: &str,
-        rhs: &str,
-        line_no: usize,
-        stmts: &mut Vec<StoreWorldStmt>,
-    ) -> Result<StoreWorldStmt, AstError> {
-        if let Some(rest) = rhs.strip_prefix("call_sw ") {
-            self.parse_call_stmt(CallKind::StoreWorld, lhs, rest.trim(), line_no, stmts)
-        } else if let Some(rest) = rhs.strip_prefix("call ") {
-            self.parse_call_stmt(CallKind::Builtin, lhs, rest.trim(), line_no, stmts)
-        } else if let Some(rest) = rhs.strip_prefix("buf.load_be.") {
-            self.parse_mem_stmt(
-                MemAccessKind::Load(lhs),
-                ByteOrder::BigEndian,
-                rest,
-                line_no,
-                stmts,
-            )
-        } else if let Some(rest) = rhs.strip_prefix("buf.load.") {
-            self.parse_mem_stmt(
-                MemAccessKind::Load(lhs),
-                ByteOrder::LittleEndian,
-                rest,
-                line_no,
-                stmts,
-            )
-        } else if let Some(rest) = rhs.strip_prefix("i64.") {
-            self.parse_i64_binop(lhs, rest, line_no, stmts)
-        } else if let Some(s) = rhs
+    fn parse_stmt_line(&mut self, line: &str, ln: usize, stmts: &mut Vec<S>) -> PRes<S> {
+        if let Some(rest) = line.strip_prefix("for ") {
+            return self.parse_for_stmt(rest, ln, stmts);
+        }
+        if let Some(rest) = line.strip_prefix("if ") {
+            return self.parse_if_stmt(rest, ln, stmts);
+        }
+        if let Some(arg) = line.strip_prefix("break_if ") {
+            ensure!(
+                self.loop_depth != 0,
+                coded_err("E_SW_BREAK_OUTSIDE_LOOP", ln, "`break_if` outside loop")
+            );
+            return Ok(S::BreakIf {
+                cond_slot: self.op(arg, ln, stmts)?,
+            });
+        }
+        if let Some((ord, rest)) = strip_mem_order(line, "buf.store") {
+            return self.parse_mem_stmt(MemAccessKind::Store, ord, rest, ln, stmts);
+        }
+        let (l, r) = line
+            .strip_prefix("let mut ")
+            .or_else(|| line.strip_prefix("set "))
+            .unwrap_or(line)
+            .split_once('=')
+            .ok_or_else(|| perr(ln, format!("unrecognized `{line}`")))?;
+        self.parse_assignment(l.trim(), r.trim(), ln, stmts)
+    }
+    fn parse_assignment(&mut self, lhs: &str, rhs: &str, ln: usize, stmts: &mut Vec<S>) -> PRes<S> {
+        if let Some((k, rest)) = rhs
+            .strip_prefix("call_sw ")
+            .map(|r| (CallKind::StoreWorld, r))
+            .or_else(|| rhs.strip_prefix("call ").map(|r| (CallKind::Builtin, r)))
+        {
+            return self.parse_call_stmt(k, lhs, rest.trim(), ln, stmts);
+        }
+        if let Some((ord, rest)) = strip_mem_order(rhs, "buf.load") {
+            return self.parse_mem_stmt(MemAccessKind::Load(lhs), ord, rest, ln, stmts);
+        }
+        if let Some(rest) = rhs.strip_prefix("i64.") {
+            return self.parse_i64_binop(lhs, rest, ln, stmts);
+        }
+        if let Some(s) = rhs
             .strip_prefix("copy ")
             .or_else(|| rhs.starts_with('%').then_some(rhs))
         {
-            Ok(StoreWorldStmt::Copy {
-                src: self.lookup_var(s.trim(), line_no)?,
-                dst: self.define_var(lhs, line_no)?,
-            })
-        } else {
-            Ok(StoreWorldStmt::SetConst {
-                imm: parse_u64_imm(rhs.strip_prefix("const ").map_or(rhs, str::trim), line_no)?,
-                dst: self.define_var(lhs, line_no)?,
-            })
+            return Ok(S::Copy {
+                src: self.lookup_var(s.trim(), ln)?,
+                dst: self.define_var(lhs, ln)?,
+            });
         }
+        Ok(S::SetConst {
+            imm: parse_u64_imm(rhs.strip_prefix("const ").map_or(rhs, str::trim), ln)?,
+            dst: self.define_var(lhs, ln)?,
+        })
     }
     fn parse_call_stmt(
         &mut self,
         kind: CallKind,
         lhs: &str,
         expr: &str,
-        line_no: usize,
-        stmts: &mut Vec<StoreWorldStmt>,
-    ) -> Result<StoreWorldStmt, AstError> {
+        ln: usize,
+        stmts: &mut Vec<S>,
+    ) -> PRes<S> {
         let (kstr, miss, acode) = match kind {
             CallKind::Builtin => ("call", "E_CALL_UNKNOWN_HASH", "E_CALL_ARITY_MISMATCH"),
             CallKind::StoreWorld => (
@@ -665,12 +597,11 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             ),
         };
         let (hp, open, close) = nssa_parser_core::find_call_parens_and_hash(expr.as_bytes())
-            .map_err(|e| {
-                if matches!(e, NssaParserCoreError::MissingCallHashBinding) {
-                    coded_err(miss, line_no, format!("{kstr} missing `#<blake3>`"))
-                } else {
-                    parse_err(line_no, format!("malformed {kstr} `{expr}`"))
+            .map_err(|e| match e {
+                PE::MissingCallHashBinding => {
+                    coded_err(miss, ln, format!("{kstr} missing `#<blake3>`"))
                 }
+                _ => perr(ln, format!("malformed {kstr} `{expr}`")),
             })?;
         let raw_sel = &expr[hp + 1..open];
         let (sel, args_str, mut args) = (
@@ -686,95 +617,102 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         );
         if !args_str.is_empty() {
             for raw in args_str.split(',') {
-                ensure!(args.len() < 4, coded_err(acode, line_no, "call >4 args"));
-                args.push(self.resolve_operand(raw.trim(), line_no, stmts)?);
+                ensure!(args.len() < 4, coded_err(acode, ln, "call >4 args"));
+                args.push(self.op(raw.trim(), ln, stmts)?);
             }
         }
         let idx = self.next_callee_idx();
-        match kind {
+        let (callee_idx, callee_hash) = match kind {
             CallKind::Builtin => {
                 let r = self.resolver.resolve_builtin(sel, args.len(), idx)?;
                 let h = r.raw_text_blake3.clone();
-                let callee_idx = *self
-                    .callee_by_hash
-                    .entry(h.as_str().to_string())
-                    .or_insert_with(|| {
-                        self.callees.push(r);
-                        idx
-                    });
-                Ok(StoreWorldStmt::Call {
-                    dst: self.define_var(lhs, line_no)?,
-                    callee_idx,
-                    callee_hash: h,
-                    args,
-                })
+                (
+                    intern_callee(
+                        &mut self.callee_by_hash,
+                        &mut self.callees,
+                        h.as_str().to_string(),
+                        r,
+                        idx,
+                    ),
+                    h,
+                )
             }
             CallKind::StoreWorld => {
-                ensure!(
-                    !args.is_empty(),
-                    coded_err(acode, line_no, "call_sw 0 args")
-                );
-                let (callee_idx, callee_hash) =
-                    match self.resolver.resolve_sw(sel, args.len(), idx)? {
-                        ResolvedSwTarget::V2Import(imp) => {
-                            self.check_sw_callee(
-                                imp.arity,
-                                args.len(),
-                                &imp.entry_pre,
-                                &imp.diagnostic_label,
-                                line_no,
-                            )?;
-                            let (k, h) =
-                                (imp.import_id_hex.to_bytes_32()?, imp.import_id_hex.clone());
+                ensure!(!args.is_empty(), coded_err(acode, ln, "call_sw 0 args"));
+                match self.resolver.resolve_sw(sel, args.len(), idx)? {
+                    ResolvedSwTarget::V2Import(imp) => {
+                        self.check_sw_callee(
+                            imp.arity,
+                            args.len(),
+                            &imp.entry_pre,
+                            &imp.diagnostic_label,
+                            ln,
+                        )?;
+                        let (k, h) = (imp.import_id_hex.to_bytes_32()?, imp.import_id_hex.clone());
+                        (
+                            intern_callee(
+                                &mut self.sw_import_by_id,
+                                &mut self.sw_imports,
+                                k,
+                                imp,
+                                idx,
+                            ),
+                            h,
+                        )
+                    }
+                    ResolvedSwTarget::V1Callee(swc) => {
+                        self.check_sw_callee(
+                            swc.arity,
+                            args.len(),
+                            &swc.entry_pre,
+                            &swc.canonical_name,
+                            ln,
+                        )?;
+                        let (k, h) = (
                             (
-                                *self.sw_import_by_id.entry(k).or_insert_with(|| {
-                                    self.sw_imports.push(imp);
-                                    idx
-                                }),
-                                h,
-                            )
-                        }
-                        ResolvedSwTarget::V1Callee(swc) => {
-                            self.check_sw_callee(
-                                swc.arity,
-                                args.len(),
-                                &swc.entry_pre,
-                                &swc.canonical_name,
-                                line_no,
-                            )?;
-                            let (k, h) = (
-                                (
-                                    swc.ssa_blake3.as_str().to_string(),
-                                    swc.raw_text_blake3.as_str().to_string(),
-                                ),
-                                swc.raw_text_blake3.clone(),
-                            );
-                            (
-                                *self.sw_callee_by_hash.entry(k).or_insert_with(|| {
-                                    self.sw_callees.push(swc);
-                                    idx
-                                }),
-                                h,
-                            )
-                        }
-                    };
-                Ok(StoreWorldStmt::CallSW {
-                    dst: self.define_var(lhs, line_no)?,
-                    callee_idx,
-                    callee_hash,
-                    args,
-                })
+                                swc.ssa_blake3.as_str().to_string(),
+                                swc.raw_text_blake3.as_str().to_string(),
+                            ),
+                            swc.raw_text_blake3.clone(),
+                        );
+                        (
+                            intern_callee(
+                                &mut self.sw_callee_by_hash,
+                                &mut self.sw_callees,
+                                k,
+                                swc,
+                                idx,
+                            ),
+                            h,
+                        )
+                    }
+                }
             }
-        }
+        };
+        let dst = self.define_var(lhs, ln)?;
+        Ok(match kind {
+            CallKind::Builtin => S::Call {
+                dst,
+                callee_idx,
+                callee_hash,
+                args,
+            },
+            CallKind::StoreWorld => S::CallSW {
+                dst,
+                callee_idx,
+                callee_hash,
+                args,
+            },
+        })
     }
     fn parse_mem_stmt(
         &mut self,
         access: MemAccessKind<'_>,
         order: ByteOrder,
         rest: &str,
-        line_no: usize,
-        stmts: &mut Vec<StoreWorldStmt>,
-    ) -> Result<StoreWorldStmt, AstError> {
+        ln: usize,
+        stmts: &mut Vec<S>,
+    ) -> PRes<S> {
         let (rc, rest) = rest
             .strip_prefix("volatile.")
             .map_or((MemRegionClass::Ram, rest), |a| {
@@ -782,30 +720,31 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             });
         let (w, ops) = rest
             .split_once(char::is_whitespace)
-            .ok_or_else(|| parse_err(line_no, format!("invalid mem op `{rest}`")))?;
+            .ok_or_else(|| perr(ln, format!("invalid mem op `{rest}`")))?;
         let (p, w): (Vec<&str>, &str) = (ops.split(',').collect(), w.trim());
+        let exp = match access {
+            MemAccessKind::Load(_) => 2,
+            MemAccessKind::Store => 3,
+        };
+        ensure!(
+            p.len() == exp,
+            perr(ln, format!("buf mem op expects {exp} ops"))
+        );
+        let (base, idx) = (self.op(p[0], ln, stmts)?, self.op(p[1], ln, stmts)?);
         match access {
             MemAccessKind::Load(lhs) => {
-                ensure!(
-                    p.len() == 2,
-                    parse_err(line_no, "buf.load expects `<base>, <idx>`")
-                );
                 let width = LoadWidth::parse_tok(w)
-                    .ok_or_else(|| parse_err(line_no, format!("bad load width `{w}`")))?;
-                let (base, idx, dst) = (
-                    self.resolve_operand(p[0], line_no, stmts)?,
-                    self.resolve_operand(p[1], line_no, stmts)?,
-                    self.define_var(lhs, line_no)?,
-                );
+                    .ok_or_else(|| perr(ln, format!("bad load width `{w}`")))?;
+                let dst = self.define_var(lhs, ln)?;
                 Ok(match order {
-                    ByteOrder::BigEndian => StoreWorldStmt::LoadBE {
+                    ByteOrder::BigEndian => S::LoadBE {
                         rc,
                         width,
                         dst,
                         base,
                         idx,
                     },
-                    ByteOrder::LittleEndian => StoreWorldStmt::Load {
+                    ByteOrder::LittleEndian => S::Load {
                         rc,
                         width,
                         dst,
@@ -815,26 +754,18 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
                 })
             }
             MemAccessKind::Store => {
-                ensure!(
-                    p.len() == 3,
-                    parse_err(line_no, "buf.store expects `<base>, <idx>, <val>`")
-                );
                 let width = StoreWidth::parse_tok(w)
-                    .ok_or_else(|| parse_err(line_no, format!("bad store width `{w}`")))?;
-                let (base, idx, val) = (
-                    self.resolve_operand(p[0], line_no, stmts)?,
-                    self.resolve_operand(p[1], line_no, stmts)?,
-                    self.resolve_operand(p[2], line_no, stmts)?,
-                );
+                    .ok_or_else(|| perr(ln, format!("bad store width `{w}`")))?;
+                let val = self.op(p[2], ln, stmts)?;
                 Ok(match order {
-                    ByteOrder::BigEndian => StoreWorldStmt::StoreBE {
+                    ByteOrder::BigEndian => S::StoreBE {
                         rc,
                         width,
                         base,
                         idx,
                         val,
                     },
-                    ByteOrder::LittleEndian => StoreWorldStmt::Store {
+                    ByteOrder::LittleEndian => S::Store {
                         rc,
                         width,
                         base,
@@ -849,89 +780,73 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         &mut self,
         lhs_var: &str,
         rest: &str,
-        line_no: usize,
-        stmts: &mut Vec<StoreWorldStmt>,
-    ) -> Result<StoreWorldStmt, AstError> {
-        const OPS: &[(&str, ScalarBinOp, bool)] = &[
-            ("add", ScalarBinOp::Add, false),
-            ("sub", ScalarBinOp::Sub, false),
-            ("mul", ScalarBinOp::Mul, false),
-            ("and", ScalarBinOp::Band, false),
-            ("or", ScalarBinOp::Bor, false),
-            ("xor", ScalarBinOp::Bxor, false),
-            ("shl", ScalarBinOp::Shl, false),
-            ("shr", ScalarBinOp::Shr, false),
-            ("eq", ScalarBinOp::Eq, false),
-            ("ne", ScalarBinOp::Ne, false),
-            ("ult", ScalarBinOp::Ult, false),
-            ("ule", ScalarBinOp::Ule, false),
-            ("ugt", ScalarBinOp::Ult, true),
-            ("uge", ScalarBinOp::Ule, true),
-            ("lt", ScalarBinOp::Slt, false),
-            ("slt", ScalarBinOp::Slt, false),
-            ("le", ScalarBinOp::Sle, false),
-            ("sle", ScalarBinOp::Sle, false),
-            ("gt", ScalarBinOp::Slt, true),
-            ("sgt", ScalarBinOp::Slt, true),
-            ("ge", ScalarBinOp::Sle, true),
-            ("sge", ScalarBinOp::Sle, true),
+        ln: usize,
+        stmts: &mut Vec<S>,
+    ) -> PRes<S> {
+        use ScalarBinOp::*;
+        const FWD: &[(&str, ScalarBinOp)] = &[
+            ("add", Add),
+            ("sub", Sub),
+            ("mul", Mul),
+            ("and", Band),
+            ("or", Bor),
+            ("xor", Bxor),
+            ("shl", Shl),
+            ("shr", Shr),
+            ("eq", Eq),
+            ("ne", Ne),
+            ("ult", Ult),
+            ("ule", Ule),
+            ("lt", Slt),
+            ("slt", Slt),
+            ("le", Sle),
+            ("sle", Sle),
+        ];
+        const REV: &[(&str, ScalarBinOp)] = &[
+            ("ugt", Ult),
+            ("uge", Ule),
+            ("gt", Slt),
+            ("sgt", Slt),
+            ("ge", Sle),
+            ("sge", Sle),
         ];
         let (op_name, ops) = rest
             .split_once(char::is_whitespace)
-            .ok_or_else(|| parse_err(line_no, format!("invalid `i64.{rest}`")))?;
-        let p: Vec<&str> = ops.split(',').collect();
-        ensure!(
-            p.len() == 2,
-            parse_err(line_no, format!("`i64.{op_name}` expects 2 ops"))
-        );
-        let ((lhs, rhs), &(_, op, swap)) = (
-            (
-                self.resolve_operand(p[0], line_no, stmts)?,
-                self.resolve_operand(p[1], line_no, stmts)?,
-            ),
-            OPS.iter()
-                .find(|&&(k, _, _)| k == op_name.trim())
-                .ok_or_else(|| parse_err(line_no, format!("unsupported `i64.{op_name}`")))?,
-        );
-        let (lhs, rhs) = if swap { (rhs, lhs) } else { (lhs, rhs) };
-        Ok(StoreWorldStmt::BinOp {
+            .ok_or_else(|| perr(ln, format!("invalid `i64.{rest}`")))?;
+        let (p, k): (Vec<&str>, &str) = (ops.split(',').collect(), op_name.trim());
+        ensure!(p.len() == 2, perr(ln, format!("`i64.{k}` expects 2 ops")));
+        let (mut lhs, mut rhs) = (self.op(p[0], ln, stmts)?, self.op(p[1], ln, stmts)?);
+        let op = if let Some(&(_, op)) = FWD.iter().find(|&&(n, _)| n == k) {
+            op
+        } else if let Some(&(_, op)) = REV.iter().find(|&&(n, _)| n == k) {
+            core::mem::swap(&mut lhs, &mut rhs);
+            op
+        } else {
+            return Err(perr(ln, format!("unsupported `i64.{k}`")));
+        };
+        Ok(S::BinOp {
             op,
-            dst: self.define_var(lhs_var, line_no)?,
+            dst: self.define_var(lhs_var, ln)?,
             lhs,
             rhs,
         })
     }
-    fn with_nested_depth<T>(
-        &mut self,
-        line_no: usize,
-        f: impl FnOnce(&mut Self) -> Result<T, AstError>,
-    ) -> Result<T, AstError> {
+    fn with_nested_depth<T>(&mut self, ln: usize, f: impl FnOnce(&mut Self) -> PRes<T>) -> PRes<T> {
         self.nesting_depth = nssa_merkle_core::check_enter_nesting_depth(self.nesting_depth)
-            .map_err(|_| {
-                coded_err(
-                    "E_SW_NESTING_TOO_DEEP",
-                    line_no,
-                    format!("depth > {MAX_SW_NESTING_DEPTH}"),
-                )
-            })?;
+            .map_err(|_| depth_err(ln))?;
         let res = f(self);
         self.nesting_depth = nssa_merkle_core::exit_nesting_depth(self.nesting_depth);
         res
     }
-    fn parse_if_stmt(
-        &mut self,
-        rest: &str,
-        line_no: usize,
-        outer: &mut Vec<StoreWorldStmt>,
-    ) -> Result<StoreWorldStmt, AstError> {
-        let cond = self.resolve_operand(
+    fn parse_if_stmt(&mut self, rest: &str, ln: usize, outer: &mut Vec<S>) -> PRes<S> {
+        let cond = self.op(
             rest.strip_suffix('{')
-                .ok_or_else(|| parse_err(line_no, "`if` must end `{`"))?
+                .ok_or_else(|| perr(ln, "`if` must end `{`"))?
                 .trim(),
-            line_no,
+            ln,
             outer,
         )?;
-        self.with_nested_depth(line_no, |p| {
+        self.with_nested_depth(ln, |p| {
             let ((pre_def, pre_bits), (then_stmts, _, close)) = (
                 (p.defined.clone(), p.def_init_bits),
                 p.parse_block(BlockMode::IfThen)?,
@@ -939,72 +854,58 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             let (then_def, then_bits) = (p.defined.clone(), p.def_init_bits);
             p.defined = pre_def;
             p.def_init_bits = pre_bits;
-            let else_body = match close {
-                BlockClose::Brace => {
-                    p.def_init_bits =
-                        join_def_init_bits(then_bits, pre_bits, p.nesting_depth, line_no)?;
-                    StoreWorldStmt::Nop
-                }
-                BlockClose::ElseBrace
-                | BlockClose::ElseIf {
-                    rest: _,
-                    line_no: _,
+            let else_stmts = match close {
+                BlockClose::Brace => None,
+                BlockClose::ElseBrace => Some(p.parse_block(BlockMode::ClosedOnly)?.0),
+                BlockClose::ElseIf {
+                    rest: r,
+                    line_no: eln,
                 } => {
-                    let es = match close {
-                        BlockClose::ElseBrace => p.parse_block(BlockMode::ClosedOnly)?.0,
-                        BlockClose::ElseIf {
-                            rest: r,
-                            line_no: ln,
-                        } => {
-                            let mut v = Vec::new();
-                            let n = p.parse_if_stmt(&r, ln, &mut v)?;
-                            v.push(n);
-                            v
-                        }
-                        BlockClose::Brace => Vec::new(),
-                    };
+                    let mut v = Vec::new();
+                    let n = p.parse_if_stmt(&r, eln, &mut v)?;
+                    v.push(n);
+                    Some(v)
+                }
+            };
+            let else_body = match else_stmts {
+                None => S::Nop,
+                Some(es) => {
                     p.defined = then_def.intersection(&p.defined).cloned().collect();
-                    p.def_init_bits =
-                        join_def_init_bits(then_bits, p.def_init_bits, p.nesting_depth, line_no)?;
                     seq_sw_stmts(es)
                 }
             };
-            Ok(StoreWorldStmt::IfNz {
+            p.def_init_bits = join_def_init_bits(then_bits, p.def_init_bits, p.nesting_depth, ln)?;
+            Ok(S::IfNz {
                 cond,
                 then_body: Box::new(seq_sw_stmts(then_stmts)),
                 else_body: Box::new(else_body),
             })
         })
     }
-    fn parse_for_stmt(
-        &mut self,
-        rest: &str,
-        line_no: usize,
-        outer: &mut Vec<StoreWorldStmt>,
-    ) -> Result<StoreWorldStmt, AstError> {
+    fn parse_for_stmt(&mut self, rest: &str, ln: usize, outer: &mut Vec<S>) -> PRes<S> {
         let (iter_raw, range_raw) = rest
             .strip_suffix('{')
-            .ok_or_else(|| parse_err(line_no, "`for` must end `{`"))?
+            .ok_or_else(|| perr(ln, "`for` must end `{`"))?
             .trim()
             .split_once(" in ")
-            .ok_or_else(|| parse_err(line_no, "expected `for %i in 0..<n> {`"))?;
-        let count_slot = self.resolve_operand(
+            .ok_or_else(|| perr(ln, "expected `for %i in 0..<n> {`"))?;
+        let count_slot = self.op(
             range_raw
                 .trim()
                 .strip_prefix("0..")
-                .ok_or_else(|| parse_err(line_no, format!("`for` range `{range_raw}`")))?
+                .ok_or_else(|| perr(ln, format!("`for` range `{range_raw}`")))?
                 .trim(),
-            line_no,
+            ln,
             outer,
         )?;
         let (pre_def, pre_bits) = (self.defined.clone(), self.def_init_bits);
-        let iter_slot = self.define_var(iter_raw.trim(), line_no)?;
+        let iter_slot = self.define_var(iter_raw.trim(), ln)?;
         if iter_slot == count_slot {
             self.defined = pre_def;
             self.def_init_bits = pre_bits;
-            return Err(parse_err(line_no, "`for` iter == count"));
+            return Err(perr(ln, "`for` iter == count"));
         }
-        let (body_stmts, _, _) = self.with_nested_depth(line_no, |p| {
+        let (body_stmts, _, _) = self.with_nested_depth(ln, |p| {
             p.loop_depth += 1;
             let r = p.parse_block(BlockMode::ClosedOnly);
             p.loop_depth -= 1;
@@ -1012,8 +913,8 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         })?;
         let out_bits = self.def_init_bits;
         self.defined = pre_def;
-        self.def_init_bits = join_def_init_bits(out_bits, pre_bits, self.nesting_depth, line_no)?;
-        Ok(StoreWorldStmt::ForLoop {
+        self.def_init_bits = join_def_init_bits(out_bits, pre_bits, self.nesting_depth, ln)?;
+        Ok(S::ForLoop {
             count_slot,
             iter_slot,
             body: Box::new(seq_sw_stmts(body_stmts)),
@@ -1032,10 +933,10 @@ pub fn parse_store_world_ssa_with_resolver<R: CalleeLookup>(
     {
         return Err(AstError::new(
             match err {
-                NssaParserCoreError::TrailingSource => "E_SW_TRAILING_SOURCE",
-                NssaParserCoreError::NestingDepthExceeded => "E_SW_NESTING_TOO_DEEP",
-                NssaParserCoreError::UnreachableAfterRet => "E_SW_UNREACHABLE_AFTER_RET",
-                NssaParserCoreError::BreakOutsideLoop => "E_SW_BREAK_OUTSIDE_LOOP",
+                PE::TrailingSource => "E_SW_TRAILING_SOURCE",
+                PE::NestingDepthExceeded => "E_SW_NESTING_TOO_DEEP",
+                PE::UnreachableAfterRet => "E_SW_UNREACHABLE_AFTER_RET",
+                PE::BreakOutsideLoop => "E_SW_BREAK_OUTSIDE_LOOP",
                 _ => "E_SW_PARSE",
             },
             format!("StoreWorld .nssa Verus check failed: {err:?}"),

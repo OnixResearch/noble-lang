@@ -1,17 +1,12 @@
 #![forbid(unsafe_code)]
-use crate::{
-    ast::{ensure, Blake3Hex, StoreWorldEntryPre, StoreWorldSsaProgram},
-    merkle::{
-        blake3_domain_raw, checked_u32, compute_portable_store_world_prog_blake3,
-        encode_entry_pre_canonical, encode_hex_bytes, push_cstr, push_list_with, push_u64s,
-    },
-};
+use crate::{ast::*, merkle::*};
 use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
 use core::fmt;
 pub const SW_IMPORT_ID_DOMAIN: &str = "noble-sw-import/v2";
 pub const SW_PORTABLE_CONTRACT_DOMAIN: &str = "noble-sw-portable-contract/v2";
 pub const SW_OWNED_EFFECTS_DOMAIN: &str = "noble-sw-owned-effects/v2";
 pub const E_OS_INVALID_ROLE_RULE: &str = "E_OS_INVALID_ROLE_RULE";
+type R<T = ()> = Result<T, OsTypeError>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OsTypeError {
     InvalidRoleRule(String),
@@ -25,56 +20,36 @@ impl OsTypeError {
         m
     }
 }
-impl fmt::Display for OsTypeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code(), self.message())
+impl_err_display!(OsTypeError, |s| (s.code(), s.message()));
+impl FromAstErr for OsTypeError {
+    fn from_ast(e: AstError) -> Self {
+        Self::InvalidRoleRule(e.message)
     }
 }
-impl core::error::Error for OsTypeError {}
 fn invalid(msg: impl Into<String>) -> OsTypeError {
     OsTypeError::InvalidRoleRule(msg.into())
 }
-fn req_non_empty(s: &str, what: &str) -> Result<(), OsTypeError> {
+fn req_ne(s: &str, what: &str) -> R {
     ensure!(!s.trim().is_empty(), invalid(format!("{what} empty")));
     Ok(())
 }
-fn check_arg_idx(idx: usize, arity: usize, what: &str) -> Result<(), OsTypeError> {
+fn chk_arg(idx: usize, arity: usize, what: &str) -> R {
     ensure!(idx < arity, invalid(format!("{what} {idx} >= {arity}")));
     Ok(())
 }
-fn check_byte_len(len: u64, what: &str) -> Result<(), OsTypeError> {
+fn chk_len(len: u64, what: &str) -> R {
     ensure!(
         len != 0 && len < (1u64 << 62),
         invalid(format!("{what} len {len} OOB"))
     );
     Ok(())
 }
-fn push_len_u32(val: usize, label: &str, out: &mut Vec<u8>) -> Result<(), OsTypeError> {
-    out.extend_from_slice(
-        &checked_u32(val, label)
-            .map_err(|e| invalid(e.message))?
-            .to_le_bytes(),
-    );
-    Ok(())
-}
-fn push_str_canonical(s: &str, label: &str, out: &mut Vec<u8>) -> Result<(), OsTypeError> {
-    push_len_u32(s.len(), label, out)?;
+fn push_str(s: &str, lbl: &str, out: &mut Vec<u8>) -> R {
+    push_u32_e(&[s.len()], lbl, out)?;
     push_cstr(s.as_bytes(), out);
     Ok(())
 }
-fn enc_list<T>(
-    items: &[T],
-    label: &str,
-    out: &mut Vec<u8>,
-    f: impl Fn(&T, &mut Vec<u8>) -> Result<(), OsTypeError>,
-) -> Result<(), OsTypeError> {
-    push_list_with(items, label, out, |e| invalid(e.message), f)
-}
-fn enc_opt<T>(
-    opt: Option<&T>,
-    out: &mut Vec<u8>,
-    f: impl FnOnce(&T, &mut Vec<u8>) -> Result<(), OsTypeError>,
-) -> Result<(), OsTypeError> {
+fn enc_opt<T>(opt: Option<&T>, out: &mut Vec<u8>, f: impl FnOnce(&T, &mut Vec<u8>) -> R) -> R {
     match opt {
         None => {
             out.push(0);
@@ -88,55 +63,31 @@ fn enc_opt<T>(
 }
 fn enc_unique<T: Ord>(
     items: &[T],
-    label: &str,
+    lbl: &str,
     out: &mut Vec<u8>,
-    f: impl Fn(&T, &mut Vec<u8>) -> Result<(), OsTypeError>,
-) -> Result<(), OsTypeError> {
+    f: impl Fn(&T, &mut Vec<u8>) -> R,
+) -> R {
     let uniq: Vec<_> = items.iter().collect::<BTreeSet<_>>().into_iter().collect();
-    enc_list(&uniq, label, out, |x, o| f(x, o))
+    push_list(&uniq, lbl, out, |x, o| f(x, o))
 }
 #[derive(Clone, Copy)]
-enum ExtentAccess {
+enum EA {
     Read,
     Write,
 }
-fn entry_pre_backs(
-    pre: &StoreWorldEntryPre,
-    arg_idx: usize,
-    byte_len: u64,
-    access: ExtentAccess,
-) -> bool {
-    let w = pre
-        .writable_const
-        .iter()
-        .any(|&(a, n)| a == arg_idx && n >= byte_len);
-    match access {
-        ExtentAccess::Write => w,
-        ExtentAccess::Read => {
-            w || pre
-                .readable_const
-                .iter()
-                .any(|&(a, n)| a == arg_idx && n >= byte_len)
-        }
+fn pre_backs(pre: &StoreWorldEntryPre, idx: usize, len: u64, acc: EA) -> bool {
+    let has = |xs: &[(usize, u64)]| xs.iter().any(|&(a, n)| a == idx && n >= len);
+    match acc {
+        EA::Write => has(&pre.writable_const),
+        EA::Read => has(&pre.writable_const) || has(&pre.readable_const),
     }
 }
-fn check_buf_word(
-    pk: &[ParamContractKind],
-    idx: usize,
-    off: u64,
-    access: ExtentAccess,
-    what: &str,
-) -> Result<(), OsTypeError> {
+fn chk_word(pk: &[ParamContractKind], idx: usize, off: u64, acc: EA, what: &str) -> R {
+    use ParamContractKind as K;
     ensure!(
-        match (access, pk.get(idx)) {
-            (
-                ExtentAccess::Read,
-                Some(
-                    ParamContractKind::ReadableBuffer { byte_len }
-                    | ParamContractKind::WritableBuffer { byte_len },
-                ),
-            )
-            | (ExtentAccess::Write, Some(ParamContractKind::WritableBuffer { byte_len })) =>
+        match (acc, pk.get(idx)) {
+            (EA::Read, Some(K::ReadableBuffer { byte_len } | K::WritableBuffer { byte_len }))
+            | (EA::Write, Some(K::WritableBuffer { byte_len })) =>
                 u128::from(off).saturating_add(8) <= u128::from(*byte_len),
             _ => false,
         },
@@ -155,8 +106,7 @@ impl SwImportId {
         contract.validate_against_program(child_prog)?;
         owned_effects.validate()?;
         let (pb, cb, eb) = (
-            compute_portable_store_world_prog_blake3(child_prog)
-                .map_err(|e| invalid(format!("portable hash: {e}")))?,
+            compute_portable_store_world_prog_blake3(child_prog).map_err(OsTypeError::from_ast)?,
             contract.canonical_blake3()?,
             owned_effects.canonical_blake3()?,
         );
@@ -176,11 +126,7 @@ impl SwImportId {
         Blake3Hex::from_digest_bytes(&self.0)
     }
 }
-impl fmt::Display for SwImportId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
-    }
-}
+impl_str_display!(SwImportId, |s| &s.to_hex());
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PermitKind {
     DrawPermit,
@@ -190,13 +136,13 @@ pub enum PermitKind {
     Custom(String),
 }
 impl PermitKind {
-    fn validate(&self) -> Result<(), OsTypeError> {
+    fn validate(&self) -> R {
         if let Self::Custom(n) = self {
-            req_non_empty(n, "Custom PermitKind")?;
+            req_ne(n, "Custom PermitKind")?;
         }
         Ok(())
     }
-    fn encode_canonical(&self, out: &mut Vec<u8>) -> Result<(), OsTypeError> {
+    fn enc(&self, out: &mut Vec<u8>) -> R {
         match self {
             Self::DrawPermit => out.push(1),
             Self::SealedRecord => out.push(2),
@@ -205,7 +151,7 @@ impl PermitKind {
             Self::Custom(n) => {
                 self.validate()?;
                 out.push(5);
-                push_str_canonical(n, "permit_kind", out)?;
+                push_str(n, "permit_kind", out)?;
             }
         }
         Ok(())
@@ -227,20 +173,20 @@ pub struct ProtectedRegionSpec {
     pub writable: bool,
 }
 impl ProtectedRegionSpec {
-    fn validate(&self) -> Result<(), OsTypeError> {
-        req_non_empty(&self.region_id, "region_id")?;
-        req_non_empty(&self.authority_id, "authority_id")?;
-        check_byte_len(self.byte_len, &self.region_id)
+    fn validate(&self) -> R {
+        req_ne(&self.region_id, "region_id")?;
+        req_ne(&self.authority_id, "authority_id")?;
+        chk_len(self.byte_len, &self.region_id)
     }
-    fn encode_canonical(&self, out: &mut Vec<u8>) -> Result<(), OsTypeError> {
+    fn enc(&self, out: &mut Vec<u8>) -> R {
         let Self {
             region_id,
             authority_id,
             byte_len,
             writable,
         } = self;
-        push_str_canonical(region_id, "region_id", out)?;
-        push_str_canonical(authority_id, "authority_id", out)?;
+        push_str(region_id, "region_id", out)?;
+        push_str(authority_id, "authority_id", out)?;
         push_u64s(&[*byte_len], out);
         out.push(u8::from(*writable));
         Ok(())
@@ -255,12 +201,7 @@ pub struct MailboxWordInvariant {
 }
 impl MailboxWordInvariant {
     pub const fn exact(arg_idx: usize, byte_offset: u64, expected_val: u64) -> Self {
-        Self {
-            arg_idx,
-            byte_offset,
-            min_val: expected_val,
-            max_val: expected_val,
-        }
+        Self::in_range(arg_idx, byte_offset, expected_val, expected_val)
     }
     pub const fn in_range(arg_idx: usize, byte_offset: u64, min_val: u64, max_val: u64) -> Self {
         Self {
@@ -270,31 +211,31 @@ impl MailboxWordInvariant {
             max_val,
         }
     }
-    fn validate(&self, arity: usize, pk: &[ParamContractKind]) -> Result<(), OsTypeError> {
+    fn validate(&self, arity: usize, pk: &[ParamContractKind]) -> R {
         let Self {
             arg_idx,
             byte_offset,
             min_val,
             max_val,
         } = *self;
-        check_arg_idx(arg_idx, arity, "MailboxWordInvariant arg_idx")?;
+        chk_arg(arg_idx, arity, "MailboxWordInvariant arg_idx")?;
         ensure!(min_val <= max_val, invalid("min_val > max_val"));
-        check_buf_word(
+        chk_word(
             pk,
             arg_idx,
             byte_offset,
-            ExtentAccess::Read,
+            EA::Read,
             "MailboxWordInvariant OOB",
         )
     }
-    fn encode_canonical(&self, out: &mut Vec<u8>) -> Result<(), OsTypeError> {
+    fn enc(&self, out: &mut Vec<u8>) -> R {
         let Self {
             arg_idx,
             byte_offset,
             min_val,
             max_val,
         } = *self;
-        push_len_u32(arg_idx, "mailbox_const.arg_idx", out)?;
+        push_u32_e(&[arg_idx], "mailbox_const.arg_idx", out)?;
         push_u64s(&[byte_offset, min_val, max_val], out);
         Ok(())
     }
@@ -337,61 +278,37 @@ impl PermitProductionSpec {
         match self {
             Self::None => None,
             Self::ReturnValue {
-                authority_id,
-                permit_kind,
-                success_pred,
-                required_op_const,
-                required_mailbox_consts,
-                bound_request_arg_indices,
-            } => Some((
-                1,
-                authority_id,
-                permit_kind,
-                *success_pred,
-                None,
-                *required_op_const,
-                required_mailbox_consts,
-                bound_request_arg_indices,
-            )),
+                authority_id: a,
+                permit_kind: k,
+                success_pred: p,
+                required_op_const: op,
+                required_mailbox_consts: mb,
+                bound_request_arg_indices: br,
+            } => Some((1, a, k, *p, None, *op, mb, br)),
             Self::ReturnAndMailboxWord {
-                authority_id,
-                permit_kind,
-                success_pred,
-                io_arg_idx,
-                byte_offset,
-                required_op_const,
-                required_mailbox_consts,
-                bound_request_arg_indices,
-            } => Some((
-                2,
-                authority_id,
-                permit_kind,
-                *success_pred,
-                Some((*io_arg_idx, *byte_offset)),
-                *required_op_const,
-                required_mailbox_consts,
-                bound_request_arg_indices,
-            )),
+                authority_id: a,
+                permit_kind: k,
+                success_pred: p,
+                io_arg_idx: io,
+                byte_offset: bo,
+                required_op_const: op,
+                required_mailbox_consts: mb,
+                bound_request_arg_indices: br,
+            } => Some((2, a, k, *p, Some((*io, *bo)), *op, mb, br)),
         }
     }
-    fn validate(&self, arity: usize, pk: &[ParamContractKind]) -> Result<(), OsTypeError> {
+    fn validate(&self, arity: usize, pk: &[ParamContractKind]) -> R {
         let Some((_, auth, kind, _, io, op_c, mb_c, bound)) = self.fields() else {
             return Ok(());
         };
         if let Some((io_idx, off)) = io {
-            check_arg_idx(io_idx, arity, "io_arg_idx")?;
-            check_buf_word(
-                pk,
-                io_idx,
-                off,
-                ExtentAccess::Write,
-                "mailbox io_arg_idx OOB",
-            )?;
+            chk_arg(io_idx, arity, "io_arg_idx")?;
+            chk_word(pk, io_idx, off, EA::Write, "mailbox io_arg_idx OOB")?;
         }
-        req_non_empty(auth, "authority_id")?;
+        req_ne(auth, "authority_id")?;
         kind.validate()?;
         if let Some((a, _)) = op_c {
-            check_arg_idx(a, arity, "required_op_const")?;
+            chk_arg(a, arity, "required_op_const")?;
             ensure!(
                 matches!(pk.get(a), Some(ParamContractKind::Scalar)),
                 invalid("required_op_const must be Scalar")
@@ -400,35 +317,33 @@ impl PermitProductionSpec {
         mb_c.iter().try_for_each(|inv| inv.validate(arity, pk))?;
         bound
             .iter()
-            .try_for_each(|&idx| check_arg_idx(idx, arity, "bound_request_arg_idx"))
+            .try_for_each(|&i| chk_arg(i, arity, "bound_request_arg_idx"))
     }
-    fn encode_canonical(&self, out: &mut Vec<u8>) -> Result<(), OsTypeError> {
+    fn enc(&self, out: &mut Vec<u8>) -> R {
         let Some((tag, auth, kind, pred, io, op_c, mb_c, bound)) = self.fields() else {
             out.push(0);
             return Ok(());
         };
         out.push(tag);
-        push_str_canonical(auth, "authority_id", out)?;
-        kind.encode_canonical(out)?;
+        push_str(auth, "authority_id", out)?;
+        kind.enc(out)?;
         out.push(pred as u8);
         if let Some((io_idx, off)) = io {
-            push_len_u32(io_idx, "io_arg_idx", out)?;
+            push_u32_e(&[io_idx], "io_arg_idx", out)?;
             push_u64s(&[off], out);
         }
         enc_opt(op_c.as_ref(), out, |&(a, v), o| {
-            push_len_u32(a, "required_op_const", o)?;
+            push_u32_e(&[a], "required_op_const", o)?;
             o.extend_from_slice(&v.to_le_bytes());
             Ok(())
         })?;
-        enc_list(
+        push_list(
             mb_c,
             "required_mailbox_consts",
             out,
-            MailboxWordInvariant::encode_canonical,
+            MailboxWordInvariant::enc,
         )?;
-        enc_list(bound, "bound_req", out, |&i, o| {
-            push_len_u32(i, "bound_req", o)
-        })
+        push_u32_list(bound, "bound_req", out)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -440,46 +355,44 @@ pub struct PermitConsumptionSpec {
     pub bound_request_arg_indices: Vec<usize>,
 }
 impl PermitConsumptionSpec {
-    fn validate(&self, arity: usize, pk: &[ParamContractKind]) -> Result<(), OsTypeError> {
+    fn validate(&self, arity: usize, pk: &[ParamContractKind]) -> R {
         let Self {
-            permit_arg_idx,
-            required_kind,
-            required_authority_id,
+            permit_arg_idx: idx,
+            required_kind: rk,
+            required_authority_id: ra,
             required_authority_import_id: _,
-            bound_request_arg_indices,
+            bound_request_arg_indices: br,
         } = self;
-        req_non_empty(required_authority_id, "required_authority_id")?;
-        check_arg_idx(*permit_arg_idx, arity, "permit_arg_idx")?;
+        req_ne(ra, "required_authority_id")?;
+        chk_arg(*idx, arity, "permit_arg_idx")?;
         ensure!(
-            matches!(pk.get(*permit_arg_idx), Some(ParamContractKind::AffinePermit { kind }) if kind == required_kind),
+            matches!(pk.get(*idx), Some(ParamContractKind::AffinePermit { kind }) if kind == rk),
             invalid("param must declare matching AffinePermit")
         );
-        bound_request_arg_indices.iter().try_for_each(|&idx| {
+        br.iter().try_for_each(|&i| {
             ensure!(
-                idx < arity && idx != *permit_arg_idx,
+                i < arity && i != *idx,
                 invalid("invalid bound_request_arg_idx")
             );
             Ok(())
         })
     }
-    fn encode_canonical(&self, out: &mut Vec<u8>) -> Result<(), OsTypeError> {
+    fn enc(&self, out: &mut Vec<u8>) -> R {
         let Self {
-            permit_arg_idx,
-            required_kind,
-            required_authority_id,
-            required_authority_import_id,
-            bound_request_arg_indices,
+            permit_arg_idx: idx,
+            required_kind: rk,
+            required_authority_id: ra,
+            required_authority_import_id: ri,
+            bound_request_arg_indices: br,
         } = self;
-        push_len_u32(*permit_arg_idx, "permit_arg_idx", out)?;
-        required_kind.encode_canonical(out)?;
-        push_str_canonical(required_authority_id, "required_authority_id", out)?;
-        enc_opt(required_authority_import_id.as_ref(), out, |id, o| {
+        push_u32_e(&[*idx], "permit_arg_idx", out)?;
+        rk.enc(out)?;
+        push_str(ra, "required_authority_id", out)?;
+        enc_opt(ri.as_ref(), out, |id, o| {
             o.extend_from_slice(id.as_bytes());
             Ok(())
         })?;
-        enc_list(bound_request_arg_indices, "sink_bound_req", out, |&i, o| {
-            push_len_u32(i, "sink_bound_req", o)
-        })
+        push_u32_list(br, "sink_bound_req", out)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -491,17 +404,17 @@ pub enum ParamContractKind {
     AffinePermit { kind: PermitKind },
 }
 impl ParamContractKind {
-    fn validate(&self) -> Result<(), OsTypeError> {
+    fn validate(&self) -> R {
         match self {
             Self::Scalar => Ok(()),
             Self::ReadableBuffer { byte_len } | Self::WritableBuffer { byte_len } => {
-                check_byte_len(*byte_len, "buffer")
+                chk_len(*byte_len, "buffer")
             }
             Self::ProtectedRegion(s) => s.validate(),
             Self::AffinePermit { kind } => kind.validate(),
         }
     }
-    fn encode_canonical(&self, out: &mut Vec<u8>) -> Result<(), OsTypeError> {
+    fn enc(&self, out: &mut Vec<u8>) -> R {
         match self {
             Self::Scalar => out.push(1),
             Self::ReadableBuffer { byte_len } => {
@@ -514,11 +427,11 @@ impl ParamContractKind {
             }
             Self::ProtectedRegion(s) => {
                 out.push(4);
-                s.encode_canonical(out)?;
+                s.enc(out)?;
             }
             Self::AffinePermit { kind } => {
                 out.push(5);
-                kind.encode_canonical(out)?;
+                kind.enc(out)?;
             }
         }
         Ok(())
@@ -539,53 +452,43 @@ impl PortableSwContract {
         &self,
         child_prog: &StoreWorldSsaProgram,
     ) -> Result<(), OsTypeError> {
+        use ParamContractKind as K;
         let Self {
             spec_id: _,
-            contract_name,
+            contract_name: cn,
             arity,
-            param_kinds,
-            entry_pre,
-            produces_permit,
-            consumes_permit,
+            param_kinds: pk,
+            entry_pre: pre,
+            produces_permit: pp,
+            consumes_permit: cp,
         } = self;
-        req_non_empty(contract_name, "contract_name")?;
+        req_ne(cn, "contract_name")?;
         ensure!(
             *arity != 0
                 && *arity <= 4
                 && *arity == child_prog.arity()
-                && param_kinds.len() == *arity
-                && entry_pre == child_prog.entry_pre(),
-            invalid(format!("`{contract_name}` header/entry_pre mismatch"))
+                && pk.len() == *arity
+                && pre == child_prog.entry_pre(),
+            invalid(format!("`{cn}` header/entry_pre mismatch"))
         );
-        for (idx, pk) in param_kinds.iter().enumerate() {
-            pk.validate()?;
-            if let Some((acc, len)) = match pk {
-                ParamContractKind::ReadableBuffer { byte_len } => {
-                    Some((ExtentAccess::Read, *byte_len))
+        for (idx, k) in pk.iter().enumerate() {
+            k.validate()?;
+            if let Some((acc, len)) = match k {
+                K::ReadableBuffer { byte_len } => Some((EA::Read, *byte_len)),
+                K::WritableBuffer { byte_len } => Some((EA::Write, *byte_len)),
+                K::ProtectedRegion(s) => {
+                    Some((if s.writable { EA::Write } else { EA::Read }, s.byte_len))
                 }
-                ParamContractKind::WritableBuffer { byte_len } => {
-                    Some((ExtentAccess::Write, *byte_len))
-                }
-                ParamContractKind::ProtectedRegion(s) => Some((
-                    if s.writable {
-                        ExtentAccess::Write
-                    } else {
-                        ExtentAccess::Read
-                    },
-                    s.byte_len,
-                )),
-                ParamContractKind::Scalar | ParamContractKind::AffinePermit { kind: _ } => None,
+                K::Scalar | K::AffinePermit { kind: _ } => None,
             } {
                 ensure!(
-                    entry_pre_backs(entry_pre, idx, len, acc),
-                    invalid(format!("`{contract_name}` param {idx} unbacked"))
+                    pre_backs(pre, idx, len, acc),
+                    invalid(format!("`{cn}` param {idx} unbacked"))
                 );
             }
         }
-        produces_permit.validate(*arity, param_kinds)?;
-        consumes_permit
-            .as_ref()
-            .map_or(Ok(()), |c| c.validate(*arity, param_kinds))
+        pp.validate(*arity, pk)?;
+        cp.as_ref().map_or(Ok(()), |c| c.validate(*arity, pk))
     }
     pub fn canonical_blake3(&self) -> Result<[u8; 32], OsTypeError> {
         let Self {
@@ -599,21 +502,15 @@ impl PortableSwContract {
         } = self;
         let mut buf = Vec::with_capacity(256);
         push_cstr(spec_id.as_bytes(), &mut buf);
-        push_str_canonical(contract_name, "contract_name", &mut buf)?;
-        push_len_u32(*arity, "arity", &mut buf)?;
-        enc_list(
-            param_kinds,
-            "param_kinds",
-            &mut buf,
-            ParamContractKind::encode_canonical,
-        )?;
-        encode_entry_pre_canonical(entry_pre, &mut buf)
-            .map_err(|e| invalid(format!("entry_pre: {e}")))?;
-        produces_permit.encode_canonical(&mut buf)?;
+        push_str(contract_name, "contract_name", &mut buf)?;
+        push_u32_e(&[*arity], "arity", &mut buf)?;
+        push_list(param_kinds, "param_kinds", &mut buf, ParamContractKind::enc)?;
+        encode_entry_pre_canonical(entry_pre, &mut buf).map_err(OsTypeError::from_ast)?;
+        produces_permit.enc(&mut buf)?;
         enc_opt(
             consumes_permit.as_ref(),
             &mut buf,
-            PermitConsumptionSpec::encode_canonical,
+            PermitConsumptionSpec::enc,
         )?;
         Ok(blake3_domain_raw(SW_PORTABLE_CONTRACT_DOMAIN, &buf))
     }
@@ -644,7 +541,7 @@ impl OwnedEffectSet {
             .try_for_each(PermitKind::validate)?;
         required_authorities
             .iter()
-            .try_for_each(|a| req_non_empty(a, "required_authorities"))
+            .try_for_each(|a| req_ne(a, "required_authorities"))
     }
     pub fn canonical_blake3(&self) -> Result<[u8; 32], OsTypeError> {
         self.validate()?;
@@ -661,25 +558,19 @@ impl OwnedEffectSet {
             owned_regions,
             "owned_regions",
             &mut buf,
-            ProtectedRegionSpec::encode_canonical,
+            ProtectedRegionSpec::enc,
         )?;
-        enc_unique(
-            exported_permits,
-            "exported_permits",
-            &mut buf,
-            PermitKind::encode_canonical,
-        )?;
-        enc_unique(
-            consumed_permits,
-            "consumed_permits",
-            &mut buf,
-            PermitKind::encode_canonical,
-        )?;
+        for (xs, lbl) in [
+            (exported_permits, "exported_permits"),
+            (consumed_permits, "consumed_permits"),
+        ] {
+            enc_unique(xs, lbl, &mut buf, PermitKind::enc)?;
+        }
         enc_unique(
             required_authorities,
             "required_authorities",
             &mut buf,
-            |a, o| push_str_canonical(a, "required_authority", o),
+            |a, o| push_str(a, "required_authority", o),
         )?;
         Ok(blake3_domain_raw(SW_OWNED_EFFECTS_DOMAIN, &buf))
     }
