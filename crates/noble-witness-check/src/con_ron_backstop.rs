@@ -1,110 +1,76 @@
-use crate::{cs, npkg_v3::map_v3_err, werr, WRes, WitnessCheckError};
+use crate::{npkg_v3::map_v3_err, werr, wps_e, ws, wv, WRes, WcStr, WcVec, WitnessCheckError};
 use noble_pcc::release::option_b_sandbox::run_pinned_con_ron_ndjson_bytes;
-use noble_pcc_elf_core::tcb_parsers::witness_backstop_core::{
-    self as wbc, CoreWitnessBackstopError as Wbe,
+use noble_pcc_elf_core::tcb_parsers::{
+    wc_pin_ssa_core::{self as wps, *},
+    witness_backstop_core::MAX_RECONSTRUCTED_NDJSON_BYTES,
 };
 use noble_verify_core::{binary_delta_export::*, npkg_v3_core::*, option_b_dag::*};
 use std::path::{Path, PathBuf};
-
+pub use wps::{
+    DEFAULT_CON_RON_BACKSTOP_TIMEOUT_MS, E_CON_RON_BACKSTOP_NOT_FOUND,
+    E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, E_CON_RON_BACKSTOP_REJECTED,
+};
 type S = String;
 type U = usize;
 type O<T> = Option<T>;
 type V<T> = Vec<T>;
-
-cs!(pub
-    E_CON_RON_BACKSTOP_NOT_FOUND = "E_CON_RON_BACKSTOP_NOT_FOUND",
-    E_CON_RON_BACKSTOP_REJECTED = "E_CON_RON_BACKSTOP_REJECTED",
-    E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED = "E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED"
-);
-pub const DEFAULT_CON_RON_BACKSTOP_TIMEOUT_MS: u64 = 120_000;
-
-#[derive(Debug)]
-pub struct ConRonVerifiedAdmitted<'a>(NpkgV3Admitted<'a>, S, V<(S, U)>);
-
-impl<'a> ConRonVerifiedAdmitted<'a> {
-    pub const fn admitted(&self) -> &NpkgV3Admitted<'a> {
-        &self.0
-    }
-    pub fn into_admitted(self) -> NpkgV3Admitted<'a> {
-        self.0
-    }
-    pub fn con_ron_sha256(&self) -> &str {
-        &self.1
-    }
-    pub fn symbol_con_ron_decls(&self) -> &[(S, U)] {
-        &self.2
-    }
-}
-
+pub type ConRonVerifiedAdmitted<'a> =
+    CoreConRonVerifiedAdmitted<NpkgV3Admitted<'a>, WcStr, WcVec<(S, U)>>;
 fn rerr(m: impl std::fmt::Display) -> WitnessCheckError {
     werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, m.to_string())
 }
-
-fn wbe(e: Wbe) -> WitnessCheckError {
-    let c = e.witness_error_code();
-    werr(c, c)
-}
-
-fn find_con_ron_bin(explicit: O<&Path>) -> WRes<PathBuf> {
-    if let Some(p) = explicit {
+fn find_con_ron_bin(exp: O<&Path>) -> WRes<PathBuf> {
+    if let Some(p) = exp {
         return Ok(p.to_path_buf());
     }
-    let env = |k| {
+    let ev = |k| {
         std::env::var_os(k)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     };
-    let mut dirs: V<_> = env("NOBLE_LEAN_BIN_DIR").into_iter().collect();
-    if let Some(p) = env("NOBLE_TOOLCHAIN_DIR") {
-        dirs.extend([p.join("bin"), p]);
+    let mut ds: V<_> = ev("NOBLE_LEAN_BIN_DIR").into_iter().collect();
+    if let Some(p) = ev("NOBLE_TOOLCHAIN_DIR") {
+        ds.extend([p.join("bin"), p]);
     }
     if let Some(ps) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&ps).filter(|p| !p.as_os_str().is_empty()));
+        ds.extend(std::env::split_paths(&ps).filter(|p| !p.as_os_str().is_empty()));
     }
-    dirs.into_iter()
+    ds.into_iter()
         .map(|d| d.join("con-ron"))
         .find(|c| c.is_file())
         .ok_or_else(|| werr(E_CON_RON_BACKSTOP_NOT_FOUND, "con-ron"))
 }
-
 pub fn reconstruct_ndjson_from_base_and_nld1(base: &[u8], nld1: &[u8]) -> WRes<(V<u8>, U)> {
-    let dag = ExportDag::parse_ndjson(base, 64 << 20).map_err(rerr)?;
-    let delta = decode_binary_delta_export(nld1).map_err(rerr)?;
-    let mx = wbc::scan_ndjson_max_ids(base);
-    let cap = wbc::MAX_RECONSTRUCTED_NDJSON_BYTES as U;
-    let mut sb = vec![0u8; nld1.len().saturating_mul(8).clamp(4096, cap)];
-    let (written, top) = loop {
-        match wbc::reconstruct_nld1_delta_ndjson_into(nld1, mx, &mut sb) {
-            Ok(p) => break p,
-            Err(Wbe::SigningMsgBufferTooSmall) if sb.len() < cap => {
-                sb.resize(sb.len().saturating_mul(2).min(cap), 0);
-            }
-            Err(e) => return Err(wbe(e)),
-        }
-    };
-    let mut out = V::with_capacity(base.len().saturating_add(written).saturating_add(1));
-    out.extend_from_slice(base);
-    if !out.ends_with(b"\n") {
-        out.push(b'\n');
-    }
-    out.extend_from_slice(&sb[..written]);
-    let total = dag.top_level_decl_count().saturating_add(top as U);
-    let remap_w = wbc::verify_nld1_ndjson_remap(
-        mx[0],
-        mx[1],
-        mx[2],
-        delta.names().len() as u64,
-        delta.levels().len() as u64,
-        delta.exprs().len() as u64,
+    let (dag, dl) = (
+        ExportDag::parse_ndjson(base, 64 << 20).map_err(rerr)?,
+        decode_binary_delta_export(nld1).map_err(rerr)?,
+    );
+    let (cap, dc, bt) = (
+        MAX_RECONSTRUCTED_NDJSON_BYTES as U,
+        [
+            dl.names().len() as u64,
+            dl.levels().len() as u64,
+            dl.exprs().len() as u64,
+        ],
         dag.top_level_decl_count() as u64,
-        top,
-        total as u64,
-        out.len() as u64,
-    )
-    .map_err(wbe)?;
-    Ok((out, remap_w.total_decl_count() as U))
+    );
+    let mut sb = vec![0u8; con_ron_initial_scratch_len(nld1.len(), cap)];
+    let mut out = vec![0u8; con_ron_concat_len_core(base, sb.len()).map_err(wps_e)?];
+    loop {
+        match con_ron_reconstruct_step_core(base, nld1, dc, bt, &mut sb, &mut out, cap)
+            .map_err(wps_e)?
+        {
+            CoreReconStepOutcome::Done(n, rw) => {
+                out.truncate(n);
+                return Ok((out, rw.total_decl_count() as U));
+            }
+            CoreReconStepOutcome::Grow(nx, no) => {
+                sb.resize(nx, 0);
+                out.resize(no, 0);
+            }
+        }
+    }
 }
-
 pub fn replay_ndjson_with_pinned_con_ron(
     raw: &[u8],
     exp: U,
@@ -112,47 +78,36 @@ pub fn replay_ndjson_with_pinned_con_ron(
     to_ms: u64,
     lbl: &str,
 ) -> WRes<(U, S)> {
-    let (chk_n, sha) =
-        run_pinned_con_ron_ndjson_bytes(raw, exp, &find_con_ron_bin(ov)?, to_ms, lbl)?;
-    let w = wbc::verify_con_ron_backstop_verdict(sha.as_bytes(), chk_n as u64, exp as u64, 0, 1, 1)
-        .map_err(wbe)?;
-    if !w.con_ron_sha256_valid() {
-        return Err(werr(E_CON_RON_BACKSTOP_REJECTED, "sha256"));
-    }
+    let (n, sha) = run_pinned_con_ron_ndjson_bytes(raw, exp, &find_con_ron_bin(ov)?, to_ms, lbl)?;
+    let w =
+        verify_con_ron_single_replay_core(sha.as_bytes(), n as u64, exp as u64).map_err(wps_e)?;
     Ok((w.decls_checked() as U, sha))
 }
-
 pub(crate) fn replay_v3_symbols_with_con_ron(
     s: &NpkgV3StructuralView<'_>,
     base: &[u8],
     ov: O<&Path>,
     to_ms: u64,
-) -> WRes<(S, V<(S, U)>)> {
-    let (mut ds, mut sha, mut tot_chk, mut tot_exp) = (vec![], S::new(), 0u64, 0u64);
-    for (sym, ent) in s.symbols().iter().zip(s.proof_entries().iter()) {
+) -> WRes<(S, V<(S, U)>, VerifiedConRonBackstopCore)> {
+    let (mut ds, mut sha, mut tc, mut te) = (vec![], S::new(), 0u64, 0u64);
+    for (sym, ent) in s.symbols().iter().zip(s.proof_entries()) {
         let lbl = format!("{}@{}", sym.name(), sym.isa());
         let (full, exp) = reconstruct_ndjson_from_base_and_nld1(base, ent.nld1_slice())?;
         let (c, h) = replay_ndjson_with_pinned_con_ron(&full, exp, ov, to_ms, &lbl)?;
         sha = h;
-        tot_chk = tot_chk.saturating_add(c as u64);
-        tot_exp = tot_exp.saturating_add(exp as u64);
+        (tc, te) = con_ron_accum_totals_core(tc, te, c, exp);
         ds.push((lbl, c));
     }
-    let w = wbc::verify_con_ron_backstop_verdict(
+    let bw = verify_con_ron_batch_replay_core(
         sha.as_bytes(),
-        tot_chk,
-        tot_exp,
-        0,
+        tc,
+        te,
         s.symbols().len() as u64,
         ds.len() as u64,
     )
-    .map_err(wbe)?;
-    if !w.con_ron_sha256_valid() || w.replayed_symbol_count() != s.symbols().len() as u64 {
-        return Err(werr(E_CON_RON_BACKSTOP_REJECTED, "verus"));
-    }
-    Ok((sha, ds))
+    .map_err(wps_e)?;
+    Ok((sha, ds, bw))
 }
-
 pub fn verify_npkg_v3_with_con_ron_backstop<'a>(
     npkg: &'a [u8],
     auth: &NpkgV3Auth<'_>,
@@ -162,6 +117,11 @@ pub fn verify_npkg_v3_with_con_ron_backstop<'a>(
     to_ms: u64,
 ) -> WRes<ConRonVerifiedAdmitted<'a>> {
     let adm = verify_npkg_v3_and_admit(npkg, auth, pol).map_err(map_v3_err)?;
-    let (sha, ds) = replay_v3_symbols_with_con_ron(adm.view().structure(), base, ov, to_ms)?;
-    Ok(ConRonVerifiedAdmitted(adm, sha, ds))
+    let (sha, ds, bw) = replay_v3_symbols_with_con_ron(adm.view().structure(), base, ov, to_ms)?;
+    Ok(CoreConRonVerifiedAdmitted::from_verified_backstop(
+        adm,
+        ws(sha),
+        wv(ds),
+        &bw,
+    ))
 }

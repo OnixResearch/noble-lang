@@ -2,7 +2,9 @@
 use crate::merkle::{decode_hex_bytes, encode_hex_bytes};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::fmt;
-use noble_pcc_elf_core::tcb_parsers::{roles_ast_wc_core as rac, ssa_merkle_roles_core as smr};
+use noble_pcc_elf_core::tcb_parsers::{
+    roles_ast_wc_core as rac, ssa_merkle_roles_core as smr, wc_pin_ssa_core as wps,
+};
 pub use rac::{
     MAX_STORE_WORLD_SSA_BYTES, MAX_SW_CALL_DEPTH, MAX_SW_FRAME_BYTES, MAX_SW_NESTING_DEPTH,
     MAX_SW_SLOTS, MAX_SW_STATIC_STACK_BYTES,
@@ -16,7 +18,6 @@ type R<T> = Result<T, AstError>;
 type Bh = Blake3Hex;
 type Ep = StoreWorldEntryPre;
 type St = StoreWorldStmt;
-pub(crate) type CallKind = rac::CoreCallKind;
 pub type ResolvedBuiltinCallee = rac::CoreResolvedBuiltinCallee<S, Bh>;
 pub type ResolvedSwCallee = rac::CoreResolvedSwCallee<S, Bh, Ep>;
 pub type ResolvedSwImport = rac::CoreResolvedSwImport<S, Bh, Ep>;
@@ -74,10 +75,10 @@ impl_err_display!(AstError, |s| (&s.code, &s.message));
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Blake3Hex(S);
 impl Bh {
-    pub fn parse(raw: &str) -> R<Self> {
-        smr::validate_blake3_hex_lower(raw.as_bytes())
-            .map_err(|e| AstError::new(e.error_code(), "hex"))?;
-        Ok(Self(raw.into()))
+    pub fn parse(r: &str) -> R<Self> {
+        smr::validate_blake3_hex_lower(r.as_bytes())
+            .map(|()| Self(r.into()))
+            .map_err(|e| AstError::new(e.error_code(), "hex"))
     }
     pub fn from_digest_bytes(b: &[u8; 32]) -> Self {
         Self(encode_hex_bytes(b))
@@ -192,70 +193,53 @@ impl WritableTableExtent {
     }
 }
 impl St {
-    fn ct(&self) -> Option<(CallKind, U)> {
-        use rac::CoreCallKind as K;
+    fn walk(&self, sc: &mut U, c: &mut V<(bool, U)>) {
+        if !matches!(self, Self::Nop | Self::Pair(_, _)) {
+            *sc = sc.saturating_add(1);
+        }
         match self {
             Self::Call {
                 dst: _,
                 callee_idx: i,
                 callee_hash: _,
                 args: _,
-            } => Some((K::Builtin, *i)),
+            } => c.push((false, *i)),
             Self::CallSW {
                 dst: _,
                 callee_idx: i,
                 callee_hash: _,
                 args: _,
-            } => Some((K::StoreWorld, *i)),
-            _ => None,
-        }
-    }
-    fn fold(&self, f: &impl Fn(&Self) -> U, c: fn(U, U) -> U) -> U {
-        let b = f(self);
-        match self {
+            } => c.push((true, *i)),
             Self::IfNz {
                 cond: _,
                 then_body: x,
                 else_body: y,
             }
-            | Self::Pair(x, y) => c(b, c(x.fold(f, c), y.fold(f, c))),
+            | Self::Pair(x, y) => {
+                x.walk(sc, c);
+                y.walk(sc, c);
+            }
             Self::ForLoop {
                 count_slot: _,
                 iter_slot: _,
                 body: x,
-            } => c(b, x.fold(f, c)),
-            _ => b,
+            } => x.walk(sc, c),
+            _ => {}
         }
     }
+    fn scan(&self) -> (U, V<(bool, U)>) {
+        let (mut sc, mut cs) = (0, V::new());
+        self.walk(&mut sc, &mut cs);
+        (sc, cs)
+    }
     pub fn stmt_count(&self) -> U {
-        self.fold(
-            &|s| U::from(!matches!(s, Self::Nop | Self::Pair(_, _))),
-            U::saturating_add,
-        )
+        self.scan().0
     }
     pub fn call_count(&self) -> U {
-        self.fold(&|s| U::from(s.ct().is_some()), U::saturating_add)
+        self.scan().1.len()
     }
     pub fn max_callee_call_stack(&self, cs: &[Rbc], sc: &[Rsc], si: &[Rsi]) -> U {
-        self.fold(
-            &|s| {
-                match s.ct() {
-                    Some((CallKind::Builtin, i)) => cs
-                        .iter()
-                        .find(|c| c.callee_idx == i)
-                        .map(|c| c.static_stack_bytes),
-                    Some((CallKind::StoreWorld, i)) => sc
-                        .iter()
-                        .map(|c| (c.callee_idx, c.static_stack_bytes))
-                        .chain(si.iter().map(|c| (c.callee_idx, c.static_stack_bytes)))
-                        .find(|&(j, _)| j == i)
-                        .map(|(_, b)| b),
-                    None => None,
-                }
-                .map_or(0, rac::compute_callee_call_stack_slot_core)
-            },
-            U::max,
-        )
+        wps::compute_max_callee_stack_views_core(&self.scan().1, cs, sc, si)
     }
 }
 pub trait CalleeLookup {
@@ -292,31 +276,22 @@ impl StoreWorldSsaProgram {
     pub fn ssa_blake3(&self) -> &str {
         self.ssa_blake3.as_str()
     }
-    pub fn ssa_blake3_hex(&self) -> &Bh {
+    pub const fn ssa_blake3_hex(&self) -> &Bh {
         &self.ssa_blake3
     }
-    fn md(&self) -> U {
-        self.sw_callees
-            .iter()
-            .map(|c| c.depth)
-            .chain(self.sw_imports.iter().map(|c| c.depth))
-            .max()
-            .unwrap_or(0)
-    }
     pub fn static_stack_bound_bytes(&self) -> U {
-        let s = self;
-        let mc = s
-            .body
-            .max_callee_call_stack(&s.callees, &s.sw_callees, &s.sw_imports);
-        let nc = s.callees.len() + s.sw_callees.len() + s.sw_imports.len();
-        rac::eval_ast_stack_bound_core(
-            [s.arity, s.num_slots, s.frame_bytes, s.ret_slot],
-            [s.body.stmt_count(), s.body.call_count(), nc],
-            mc,
-            s.md(),
+        let (s, (n, cs)) = (self, self.body.scan());
+        let h = [s.arity, s.num_slots, s.frame_bytes, s.ret_slot];
+        wps::eval_ssa_prog_stack_bound_direct_core(
+            h,
+            n,
+            &cs,
+            &s.callees,
+            &s.sw_callees,
+            &s.sw_imports,
         )
     }
     pub fn depth(&self) -> U {
-        rac::compute_program_depth_core(self.md())
+        wps::eval_ssa_prog_depth_views_core(&self.sw_callees, &self.sw_imports)
     }
 }

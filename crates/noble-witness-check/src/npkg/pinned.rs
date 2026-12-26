@@ -1,27 +1,18 @@
-use super::{VerifiedNpkgSymbol, NPKG_MAX_SYMBOLS, NPKG_SYM_NAME_MAX};
-use crate::{b3_bytes, chk, cs, from_json, h32, hex32, need, oh32, parse_json, st, werr, WRes};
-use noble_pcc_elf_core::npkg_v3_manifest_core::*;
-use serde::Deserialize;
+use super::VerifiedNpkgSymbol;
+use crate::{chk, hex32, need, wps_e, WRes};
+use noble_pcc_elf_core::tcb_parsers::wc_pin_ssa_core::{self as wps, *};
 use std::collections::BTreeMap;
+pub use wps::{NPKG_PINNED_SPEC_MANIFEST_SCHEMA, NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1};
 type S = String;
 type B3 = [u8; 32];
 type O<T> = Option<T>;
 type Map<T> = BTreeMap<S, T>;
-cs!(pub
-    NPKG_PINNED_SPEC_MANIFEST_SCHEMA = "noble-pinned-spec-manifest/v2",
-    NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1 = "noble-pinned-spec-manifest/v1"
-);
-cs!(
-    INV = "E_NPKG_PINNED_SPEC_INVALID",
-    MISS = "E_NPKG_PINNED_SPEC_MISSING",
-    MM = "E_NPKG_PINNED_SPEC_MISMATCH"
-);
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PinnedSymbol(O<B3>, O<B3>, B3, u32);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WitnessPin {
-    BytesOnly,
-    Receipts(O<B3>),
+type PinnedSymbol = CorePinnedSymbol;
+type WitnessPin = CorePinnedWitnessMode;
+const I: &str = E_NPKG_PINNED_SPEC_INVALID;
+const M: &str = E_NPKG_PINNED_SPEC_MISSING;
+fn we<T>(r: Result<T, WcPinSsaError>) -> WRes<T> {
+    r.map_err(wps_e)
 }
 #[doc = "```compile_fail,E0451\nuse std::collections::BTreeMap; use noble_witness_check::npkg::PinnedSpecPolicy; fn forge() -> PinnedSpecPolicy { PinnedSpecPolicy { witness: unreachable!(), expected_abi_id: None, expected_contract_id: None, symbols: BTreeMap::new() } }\n```"]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,124 +24,51 @@ pub struct PinnedSpecPolicy {
 }
 impl PinnedSpecPolicy {
     pub(super) fn stmt_pin(&self, s: &str) -> O<B3> {
-        self.symbols.get(s).and_then(|p| p.1)
+        self.symbols.get(s).and_then(|p| p.stmt_blake3)
     }
     pub(super) fn check_bundle(&self, d: &str) -> WRes {
-        if let WitnessPin::Receipts(Some(e)) = self.witness {
-            chk(d == hex32(&e), MM)?;
-        }
-        Ok(())
+        we(verify_pinned_bundle_hex_core(self.witness, d.as_bytes()))
     }
     pub(super) fn check_policy(&self, a: &B3, c: &B3, hw: bool) -> WRes {
-        chk(
-            self.expected_abi_id.is_none_or(|v| &v == a)
-                && self.expected_contract_id.is_none_or(|v| &v == c),
-            MM,
-        )?;
-        match (self.witness, hw) {
-            (WitnessPin::Receipts(_), true) | (WitnessPin::BytesOnly, false) => Ok(()),
-            (WitnessPin::Receipts(_), false) => Err(werr(MISS, MISS)),
-            (WitnessPin::BytesOnly, true) => Err(werr("E_NPKG_UNEXPECTED_WITNESS", "unexpected")),
-        }
+        we(verify_pinned_policy_core(
+            self.witness,
+            self.expected_abi_id,
+            self.expected_contract_id,
+            a,
+            c,
+            hw,
+        ))
     }
-}
-st!(#[derive(Deserialize)] #[serde(deny_unknown_fields)] RawMan {
-    schema: S;
-    witness, symbol_receipts_blake3, abi_id, contract_id: O<S>;
-    symbols: Map<RawSym>;
-});
-st!(#[derive(Deserialize)] #[serde(deny_unknown_fields)] RawSym {
-    spec_id, stmt_blake3: O<S>;
-    artifact_blake3: S;
-    exec_offset: u32;
-});
-fn ie(c: u32) -> crate::WitnessCheckError {
-    werr(INV, format!("{c}"))
 }
 pub fn parse_pinned_spec_manifest_json(raw: &str) -> WRes<PinnedSpecPolicy> {
-    let v = parse_json(raw, INV, "pin")?;
-    chk(
-        v["schema"].as_str() != Some(NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1),
-        "E_NPKG_PINNED_SPEC_V1_REJECTED",
-    )?;
-    let RawMan {
-        schema,
-        witness,
-        symbol_receipts_blake3,
-        abi_id,
-        contract_id,
-        symbols,
-    } = from_json(v, INV, "pin")?;
-    let cnt = verify_manifest_v2_header(
-        if schema == NPKG_PINNED_SPEC_MANIFEST_SCHEMA {
-            NPKG_V3_MANIFEST_VERSION_V2
-        } else {
-            0
-        },
-        symbols.len(),
-    )
-    .map_err(|c| {
-        werr(
-            if c == ERR_MANIFEST_EMPTY_ENTRIES {
-                MISS
-            } else {
-                INV
-            },
-            format!("{c}"),
-        )
-    })?;
-    let witness = match (witness.as_deref(), symbol_receipts_blake3.as_deref()) {
-        (None, None) => WitnessPin::Receipts(None),
-        (Some("none"), None) => WitnessPin::BytesOnly,
-        (Some("symbol_receipts"), Some(h)) => WitnessPin::Receipts(Some(h32(h)?)),
-        _ => return Err(werr(INV, INV)),
-    };
-    let symbols = symbols
-        .into_iter()
-        .enumerate()
-        .map(|(i, (nm, r))| {
-            let st = oh32(r.stmt_blake3.as_deref())?;
-            chk(
-                !nm.trim().is_empty()
-                    && nm == nm.trim()
-                    && nm.len() <= NPKG_SYM_NAME_MAX
-                    && r.spec_id.is_some() == matches!(witness, WitnessPin::Receipts(_))
-                    && (st.is_none() || r.spec_id.is_some()),
-                INV,
-            )?;
-            let (sp, ab3) = (oh32(r.spec_id.as_deref())?, h32(&r.artifact_blake3)?);
-            verify_manifest_digest_nonzero(&ab3).map_err(ie)?;
-            verify_manifest_entry_witness(
-                NPKG_V3_MANIFEST_VERSION_V2,
-                i,
-                cnt,
-                ab3,
-                sp.unwrap_or(ab3),
-            )
-            .map_err(ie)?;
-            Ok((nm, PinnedSymbol(sp, st, ab3, r.exec_offset)))
+    let mut o =
+        vec![CoreParsedPinnedSymEntry::empty(); (raw.len() / 16 + 1).min(WC_PIN_MAX_SYMBOLS)];
+    let (m, w) = we(parse_pinned_spec_manifest_v2_core(raw.as_bytes(), &mut o))?;
+    chk(w.symbol_count() == m.sym_count, I)?;
+    let symbols = o[..m.sym_count]
+        .iter()
+        .map(|e| {
+            let n = &raw[e.name_start..e.name_end];
+            chk(n == n.trim(), I)?;
+            Ok((n.into(), e.sym))
         })
         .collect::<WRes<Map<_>>>()?;
-    let mut ks: Vec<B3> = symbols.keys().map(|s| b3_bytes(s.as_bytes())).collect();
-    ks.sort_unstable();
-    for p in ks.windows(2) {
-        verify_manifest_entry_order_strict(&p[0], &p[1]).map_err(ie)?;
-    }
     Ok(PinnedSpecPolicy {
-        witness,
-        expected_abi_id: oh32(abi_id.as_deref())?,
-        expected_contract_id: oh32(contract_id.as_deref())?,
+        witness: m.witness,
+        expected_abi_id: m.expected_abi_id,
+        expected_contract_id: m.expected_contract_id,
         symbols,
     })
 }
 pub(super) fn verify_pinned_artifacts(vs: &[VerifiedNpkgSymbol], p: &PinnedSpecPolicy) -> WRes {
-    chk(vs.len() == p.symbols.len(), MISS)?;
+    we(verify_pinned_artifact_count_core(vs.len(), p.symbols.len()))?;
     for s in vs {
-        let q = need(p.symbols.get(s.name()), MISS)?;
-        chk(
-            s.slice_blake3() == hex32(&q.2) && s.offset() == q.3,
-            "E_NPKG_PINNED_ARTIFACT_MISMATCH",
-        )?;
+        let q = need(p.symbols.get(s.name()), M)?;
+        we(verify_pinned_artifact_entry_core(
+            s.slice_blake3().as_bytes(),
+            s.offset(),
+            q,
+        ))?;
     }
     Ok(())
 }
@@ -159,15 +77,14 @@ pub(super) fn verify_pinned_spec_coverage(
     ss: &Map<B3>,
     p: &PinnedSpecPolicy,
 ) -> WRes<Map<S>> {
-    chk(
-        ex.len() <= NPKG_MAX_SYMBOLS as usize,
-        "E_NPKG_TOO_MANY_SYMBOLS",
-    )?;
-    chk(p.symbols.keys().all(|k| ex.contains_key(k)), MISS)?;
+    we(verify_pinned_coverage_header_core(
+        ex.len(),
+        p.symbols.keys().all(|k| ex.contains_key(k)),
+    ))?;
     ex.keys()
         .map(|k| {
-            let (q, a) = (need(p.symbols.get(k), MISS)?, need(ss.get(k), MISS)?);
-            chk(Some(*a) == q.0, MM)?;
+            let (q, a) = (need(p.symbols.get(k), M)?, need(ss.get(k), M)?);
+            we(verify_pinned_spec_entry_core(a, q))?;
             Ok((k.clone(), hex32(a)))
         })
         .collect()

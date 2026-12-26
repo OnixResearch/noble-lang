@@ -41,5 +41,6 @@ pub mod toolchain_loader_core;
 pub mod v3_delta_ev_core;
 pub mod wasm_interp_core;
 pub mod wasm_t2_admit_core;
+pub mod wc_pin_ssa_core;
 pub mod witness_backstop_core;
 pub mod witness_verify_core;

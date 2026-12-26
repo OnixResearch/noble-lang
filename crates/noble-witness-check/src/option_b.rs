@@ -4,11 +4,13 @@ use noble_pcc::{
     pqc_lms::*,
     release::{option_b_sandbox::*, spec_manifest::*, *},
 };
-use noble_pcc_elf_core::tcb_parsers::{cic_ev_wc_core::*, roles_ast_wc_core as rac};
+use noble_pcc_elf_core::tcb_parsers::{
+    cic_ev_wc_core::*, roles_ast_wc_core as rac, wc_pin_ssa_core as wps,
+};
 use noble_ssa_ast::*;
 use noble_verify_core::option_b_dag::*;
 use serde::{Serialize, Serializer};
-use std::{collections::BTreeSet as Bs, path::PathBuf as Pb};
+use std::{collections::BTreeSet as Bs, ops::Deref, path::PathBuf as Pb};
 mod certification;
 pub use certification::certify_store_world_export;
 const BM: SS = ec(E::OptbBindingMismatch);
@@ -17,19 +19,16 @@ pub type OptionBStandaloneRequest<'a> =
     CoreOptionBStandaloneRequest<'a, LmsPublicKey, SwImportId, LiveReplayConfig>;
 type Wit = VerifiedOptionBExportWitness;
 type Req<'a> = OptionBStandaloneRequest<'a>;
-type Lrc = LiveReplayConfig;
 type Ast = OptionBExprAst;
 type Bind = OptionBTargetBinding;
 type Def = OptionBExpectedDef;
 type Val = OptionBExpectedDefValue;
-type Man = VerifiedSpecProfileManifest;
-type Bc = OptionBPinnedBaseClosure;
+type Inner = wps::CoreOptbWitnessInner<WcStr>;
 /// ```compile_fail,E0451
 /// use noble_witness_check::{VerifiedOptionBExportWitness as W, WitnessVerificationDepth as D};
 /// fn forge() -> W {
 ///     W { admitted: false, independent_kernel_verified: false, export_blake3: String::new(),
-///         m: todo!(), verification_depth: D::SpecVerified, target_theorem: String::new(),
-///         target_theorem_ast_blake3: String::new(), j: String::new() }
+///         verification_depth: D::SpecVerified, inner: todo!() }
 /// }
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,25 +36,24 @@ pub struct VerifiedOptionBExportWitness {
     admitted: bool,
     independent_kernel_verified: bool,
     export_blake3: String,
-    m: rac::CoreOptbMetaCopy,
     verification_depth: VerificationDepth,
-    target_theorem: S,
-    target_theorem_ast_blake3: S,
-    j: S,
+    inner: Inner,
 }
-ser_j!(Wit, j);
+impl Deref for Wit {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.inner
+    }
+}
+ser_json_str!(Wit, |s| s.inner.json_str());
 impl Wit {
-    g!(
-        v [proven_execution_bound: O<&CertifiedExecutionBound> = None];
-        c [admitted, independent_kernel_verified]: bool;
-        c [verification_depth]: VerificationDepth;
-        s [export_blake3, target_theorem, target_theorem_ast_blake3];
-        m m [status, verification_mode]: SS;
-        m m [live_replayed]: bool;
-    );
+    pub const fn proven_execution_bound(&self) -> O<&CertifiedExecutionBound> {
+        None
+    }
+    g!(c [admitted, independent_kernel_verified]: bool; c [verification_depth]: VerificationDepth; s [export_blake3];);
 }
-fn base_sw() -> Bc {
-    Bc::compiled_in_store_world()
+fn base_sw() -> OptionBPinnedBaseClosure {
+    OptionBPinnedBaseClosure::compiled_in_store_world()
 }
 pub(super) fn parse_ssa_checked(s: &str, exp: &str) -> WRes<StoreWorldSsaProgram> {
     let p = parse_store_world_ssa_with_resolver(
@@ -66,7 +64,7 @@ pub(super) fn parse_ssa_checked(s: &str, exp: &str) -> WRes<StoreWorldSsaProgram
     chk(p.ssa_blake3() == exp, BM)?;
     Ok(p)
 }
-pub(super) fn verify_manifest_and_artifact(q: &Req<'_>) -> WRes<(Man, B3)> {
+pub(super) fn verify_manifest_and_artifact(q: &Req<'_>) -> WRes<(VerifiedSpecProfileManifest, B3)> {
     let mn = verify_spec_profile_manifest_json(q.manifest_json, q.pubkey, q.resolved_sw_imports)?;
     Ok((
         mn.clone(),
@@ -99,71 +97,69 @@ pub fn compute_optb_theorem_ast_blake3_from_ndjson(r: &[u8], t: &str) -> WRes<B3
     d.expr_merkle_digest(x).map_err(ei)
 }
 fn mat_ast(d: &ExportDag, id: u64, k: U) -> O<Ast> {
-    use {Ast as A, ExportExpr::*, ExportLit as L};
+    use {Ast as A, ExportExpr as E, ExportLit as L};
     let nk = rac::optb_mat_next_depth_core(k)?;
     let (b, n) = (
         |x| mat_ast(d, x, nk).map(Box::new),
         |x| d.names().display(x),
     );
-    Some(match d.get_expr(d.strip_mdata_id(id).ok()?)? {
-        BVar(i) => A::BVar(*i),
-        Sort(l) => A::Sort(d.level_nat_val(*l)?),
-        Const { name, us: _ } => A::Const(n(*name)),
-        App {
-            fn_expr: f,
-            arg_expr: a,
-        } => A::App(b(*f)?, b(*a)?),
-        Lam {
-            ty: t,
-            body: y,
+    let ex = d.get_expr(d.strip_mdata_id(id).ok()?)?;
+    Some(match ex {
+        E::BVar(i) => A::BVar(*i),
+        E::Sort(l) => A::Sort(d.level_nat_val(*l)?),
+        E::Const { name, us: _ } => A::Const(n(*name)),
+        E::App { fn_expr, arg_expr } => A::App(b(*fn_expr)?, b(*arg_expr)?),
+        E::Lam {
+            ty,
+            body,
             binder_name: _,
             binder_info: _,
         } => A::Lam {
-            ty: b(*t)?,
-            body: b(*y)?,
+            ty: b(*ty)?,
+            body: b(*body)?,
         },
-        ForallE {
-            ty: t,
-            body: y,
+        E::ForallE {
+            ty,
+            body,
             binder_name: _,
             binder_info: _,
         } => A::ForallE {
-            ty: b(*t)?,
-            body: b(*y)?,
+            ty: b(*ty)?,
+            body: b(*body)?,
         },
-        LetE {
-            ty: t,
-            val: v,
-            body: y,
+        E::LetE {
+            ty,
+            val,
+            body,
             decl_name: _,
             nondep: _,
         } => A::LetE {
-            ty: b(*t)?,
-            val: b(*v)?,
-            body: b(*y)?,
+            ty: b(*ty)?,
+            val: b(*val)?,
+            body: b(*body)?,
         },
-        Proj {
-            type_name: t,
+        E::Proj {
+            type_name,
             idx,
-            struct_expr: s,
+            struct_expr,
         } => A::Proj {
-            type_name: n(*t),
+            type_name: n(*type_name),
             idx: *idx,
-            struct_expr: b(*s)?,
+            struct_expr: b(*struct_expr)?,
         },
-        Lit(L::NatVal(s)) => A::NatVal(s.clone()),
-        Lit(L::StrVal(s)) => A::StrVal(s.clone()),
-        MData { inner } => return mat_ast(d, *inner, nk),
+        E::Lit(L::NatVal(s)) => A::NatVal(s.clone()),
+        E::Lit(L::StrVal(s)) => A::StrVal(s.clone()),
+        E::MData { inner } => return mat_ast(d, *inner, nk),
     })
 }
 fn vom(
     raw: &[u8],
-    mn: &Man,
-    base: &Bc,
+    mn: &VerifiedSpecProfileManifest,
+    base: &OptionBPinnedBaseClosure,
     b: &Bind,
     pr: &Ast,
     refs: &Bs<S>,
-    live: O<&Lrc>,
+    live: O<&LiveReplayConfig>,
     rs: bool,
 ) -> WRes<Wit> {
     let (bb, mt, ms) = (
@@ -199,7 +195,7 @@ fn vom(
         ve.verification_depth(),
     );
     let rep = live
-        .filter(|_| cic_optb_should_replay_live(true, mt, &ta, ms, &bc))
+        .filter(|_| wps::optb_live_replay_eligible_core(true, mt, &ta, ms, &bc))
         .map(|k| {
             replay_option_b_export_triple_kernel(
                 &ve,
@@ -221,43 +217,46 @@ fn vom(
         rj_s(&d),
         ve.axioms().iter().map(S::as_bytes).collect::<V<_>>(),
     );
-    let (v, j) = mj(4096, |o| {
-        rac::verify_wc_optb_approval_and_format_core(
+    let lb = sb([
+        &b.theorem_name,
+        mn.manifest_blake3_hex(),
+        base.closure_id(),
+        ve.format_version(),
+    ]);
+    let b6 = [
+        bi[0],
+        bi[1],
+        bi[2],
+        &b.candidate_ssa_blake3,
+        &b.artifact_blake3,
+        &eb,
+    ];
+    let (q0, cnt) = (
+        mn.lms_signature().leaf_index_q(),
+        [ve.dag_decl_count(), ve.dag_top_level_decl_count()],
+    );
+    let ((admitted, independent_kernel_verified, m), j) = mj(4096, |o| {
+        wps::wc_optb_verify_and_format_with_meta_core(
             o,
             [mt, ms],
             [&ta, &bc],
             [ro, ok, rs],
-            mn.lms_signature().leaf_index_q(),
+            q0,
             dj.as_bytes(),
-            sb([
-                &b.theorem_name,
-                mn.manifest_blake3_hex(),
-                base.closure_id(),
-                ve.format_version(),
-            ]),
-            [
-                bi[0],
-                bi[1],
-                bi[2],
-                &b.candidate_ssa_blake3,
-                &b.artifact_blake3,
-                &eb,
-            ],
-            [ve.dag_decl_count(), ve.dag_top_level_decl_count()],
+            lb,
+            b6,
+            cnt,
             &ax,
             rp,
         )
-        .map(|(v, _, n)| (v, n))
+        .map(|(a, ik, m, n)| ((a, ik, m), n))
     })?;
     Ok(Wit {
-        admitted: v.admitted(),
-        independent_kernel_verified: v.independent_kernel_verified(),
+        admitted,
+        independent_kernel_verified,
         export_blake3: hex32(&eb),
-        m: rac::CoreOptbMetaCopy::from_verdict(&v),
         verification_depth: d,
-        target_theorem: b.theorem_name.clone(),
-        target_theorem_ast_blake3: hex32(&ta),
-        j,
+        inner: Inner::from_verified(m, ws(&b.theorem_name), ws(hex32(&ta)), ws(j)),
     })
 }
 pub fn verify_option_b_export_with_binding(
@@ -267,7 +266,7 @@ pub fn verify_option_b_export_with_binding(
     imps: &[SwImportId],
     b: &Bind,
     pr: &Ast,
-    live: O<&Lrc>,
+    live: O<&LiveReplayConfig>,
 ) -> WRes<Wit> {
     vom(
         raw,
@@ -306,7 +305,7 @@ pub fn verify_option_b_export_standalone(q: &Req<'_>) -> WRes<Wit> {
             ),
         ] {
             if let Some(n) = exp {
-                chk(refs.contains(n), BM)?;
+                wps::verify_optb_explicit_def_ref_core(refs.contains(n)).map_err(wps_e)?;
                 defs.push(mk(n.into(), ast));
                 continue;
             }
@@ -321,7 +320,7 @@ pub fn verify_option_b_export_standalone(q: &Req<'_>) -> WRes<Wit> {
                     })
                     .map(|cn| mk(cn.clone(), ast.clone())),
             );
-            m(cic_optb_check_discovery_grew(defs.len(), n0))?;
+            wps::verify_optb_discovery_grew_core(defs.len(), n0).map_err(wps_e)?;
         }
     }
     if let (Some(nm), Some(expected_ast_blake3)) = (q.spec_def_name, sb3) {
@@ -332,19 +331,20 @@ pub fn verify_option_b_export_standalone(q: &Req<'_>) -> WRes<Wit> {
             },
         ));
     }
+    let bind = Bind {
+        spec_id: *mn.spec_id(),
+        contract_id: *mn.contract_id(),
+        abi_id: *mn.abi_id(),
+        candidate_ssa_blake3: cand,
+        artifact_blake3: ar,
+        theorem_name: q.target_theorem.into(),
+        expected_defs: defs,
+    };
     vom(
         q.raw_ndjson,
         &mn,
         &base,
-        &Bind {
-            spec_id: *mn.spec_id(),
-            contract_id: *mn.contract_id(),
-            abi_id: *mn.abi_id(),
-            candidate_ssa_blake3: cand,
-            artifact_blake3: ar,
-            theorem_name: q.target_theorem.into(),
-            expected_defs: defs,
-        },
+        &bind,
         &pr,
         &refs,
         q.live_replay,
@@ -368,7 +368,7 @@ pub fn run_verify_option_b_export_cli(
         parse_lms_pubkey_hex(v(2))?,
         o(1).map(|f| read_text(f, "s")).transpose()?,
     );
-    let rep = p.live_replay.then(|| Lrc {
+    let rep = p.live_replay.then(|| LiveReplayConfig {
         lean_bin: o(6)
             .map(Pb::from)
             .unwrap_or_else(|| resolve_default_lean_bin(tc)),

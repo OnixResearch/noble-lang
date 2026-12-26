@@ -1,20 +1,22 @@
 use crate::{npkg::*, *};
 use noble_pcc::pqc_lms::LmsPublicKey as PccPk;
-use noble_pcc_elf_core::tcb_parsers::cic_ev_wc_core::*;
 pub use noble_pcc_elf_core::tcb_parsers::witness_verify_core as wvc;
+use noble_pcc_elf_core::tcb_parsers::{cic_ev_wc_core::*, wc_pin_ssa_core as wps};
 use noble_verify_core::{
     lean_kernel_nostd::*,
     npkg_v3_core::*,
     pqc_lms::{LmsPublicKey as Pk, LmsSignature as Sig},
     ByteListLayout as Bl, OptionBNoStdExprAst as Ast,
 };
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::{
     collections::BTreeMap as Bm,
+    ops::Deref,
     path::{Path, PathBuf as Pb},
 };
 pub use wvc::*;
 pub type NpkgReleaseCliOptions = CoreNpkgReleaseCliOptions<Pb, S>;
+pub type VerifiedNpkgV3SymbolProof = wps::CoreVerifiedNpkgV3SymbolProof<WcStr, WcVec<WcStr>>;
 type Sm<T> = Bm<(S, S), T>;
 type Wit = VerifiedNpkgV3Witness;
 type Sp = VerifiedNpkgV3SymbolProof;
@@ -25,43 +27,29 @@ type Va<'a> = NpkgV3Auth<'a>;
 fn mv<T>(r: Result<T, NpkgV3Error>) -> WRes<T> {
     r.map_err(map_v3_err)
 }
-wit_st!(VerifiedNpkgV3SymbolProof {
-    s S: symbol_name, isa_profile, target_root, spec_id, artifact_blake3, nld1_blake3;
-    c usize: delta_checked_decls, delta_checked_theorems;
-    v S: axioms_used, target_axioms_used;
-    os S: meaning_closure_blake3;
-    c u64: steps_used;
-});
-wit_st!(VerifiedNpkgV3Witness {
-    c SS: schema, status;
-    c bool: statement_bound, code_bound, authenticated, admitted, verified, spec_verified, live_replayed, independent_kernel_verified;
-    s S: npkg_blake3, header_blake3, proof_table_blake3, spec_id, contract_id, abi_id, artifact_blake3, exec_text_blake3, base_closure_blake3;
-    c usize: exported_symbol_count, replayed_symbol_count, verified_symbol_count;
-    v Sp: symbol_proofs;
-});
-fn eval_ast(r: &str, ops: &[V3AstOp]) -> WRes<Ast> {
-    use V3AstOp as P;
-    let pe = ec(E::PolicyInvalid);
-    let mut k = V::with_capacity(m(cic_verify_v3_ast_ops_stack(ops))?);
-    for &o in ops {
-        let n = match o {
-            P::Const(a, b) => Ast::Const(r[a..b].into()),
-            P::Nat(a, b) => Ast::NatVal(r[a..b].into()),
-            P::Str(a, b) => Ast::StrVal(r[a..b].into()),
-            P::BVar(u) => Ast::BVar(u),
-            P::Sort(u) => Ast::Sort(u),
-            _ => {
-                let (b, a) = (Box::new(need(k.pop(), pe)?), Box::new(need(k.pop(), pe)?));
-                match o {
-                    P::App => Ast::App(a, b),
-                    P::Lam => Ast::Lam { ty: a, body: b },
-                    _ => Ast::ForallE { ty: a, body: b },
+wrap_wit!(VerifiedNpkgV3Witness, wps::CoreVerifiedNpkgV3Witness<WcStr, WcVec<Sp>>);
+fn eval_ast(raw: &str, ops: &[V3AstOp]) -> WRes<Ast> {
+    let mut st: V<Ast> = V::with_capacity(m(cic_verify_v3_ast_ops_stack(ops))?);
+    let pop = |st: &mut V<Ast>| nd(st.pop(), E::PolicyInvalid).map(Box::new);
+    for &op in ops {
+        let n = match op {
+            V3AstOp::Const(a, b) => Ast::Const(raw[a..b].into()),
+            V3AstOp::Nat(a, b) => Ast::NatVal(raw[a..b].into()),
+            V3AstOp::Str(a, b) => Ast::StrVal(raw[a..b].into()),
+            V3AstOp::BVar(u) => Ast::BVar(u),
+            V3AstOp::Sort(u) => Ast::Sort(u),
+            V3AstOp::App | V3AstOp::Lam | V3AstOp::Forall => {
+                let (r, l) = (pop(&mut st)?, pop(&mut st)?);
+                match op {
+                    V3AstOp::App => Ast::App(l, r),
+                    V3AstOp::Lam => Ast::Lam { ty: l, body: r },
+                    _ => Ast::ForallE { ty: l, body: r },
                 }
             }
         };
-        k.push(n);
+        st.push(n);
     }
-    need(k.pop(), pe)
+    nd(st.pop(), E::PolicyInvalid)
 }
 fn load_policy(p: &str) -> WRes<(Sm<Ast>, Sm<Dcb>, Sm<B3>, O<(SS, u64, S, S, S)>)> {
     let raw = read_bounded_utf8(p, MAX_V3_POL, "p", ec(E::PolicyInvalid))?;
@@ -85,11 +73,12 @@ fn load_policy(p: &str) -> WRes<(Sm<Ast>, Sm<Dcb>, Sm<B3>, O<(SS, u64, S, S, S)>
             sp.insert(k.clone(), d);
         }
         if let Some((ch, cd, mc)) = wc_v3_sym_binding(e) {
+            let code_layout = if ch { Bl::ChunkedListU8 } else { Bl::FlatU8 };
             bd.insert(
                 k,
                 Dcb {
                     code_def: sl(cd),
-                    code_layout: if ch { Bl::ChunkedListU8 } else { Bl::FlatU8 },
+                    code_layout,
                     meaning_closure_blake3: mc,
                 },
             );
@@ -135,85 +124,71 @@ pub fn verify_npkg_v3_with_nostd_replay(
 ) -> WRes<Wit> {
     let v = mv(verify_npkg_v3_and_replay_nld1(nb, auth, pol))?;
     let (s, h) = (v.structure(), hex32);
-    let syms: V<_> = v
+    let sp: V<_> = v
         .replayed_symbols()
         .iter()
         .map(|x| {
             let r = x.kernel_report();
-            Sp {
-                symbol_name: x.symbol_name().into(),
-                isa_profile: x.isa_profile().as_str().into(),
-                target_root: x.target_root().into(),
-                spec_id: h(x.spec_id()),
-                artifact_blake3: h(x.artifact_blake3()),
-                nld1_blake3: h(x.nld1_blake3()),
-                delta_checked_decls: r.delta_checked_decls(),
-                delta_checked_theorems: r.delta_checked_theorems(),
-                axioms_used: r.axioms_used().into(),
-                target_axioms_used: r.target_axioms_used().unwrap_or(&[]).into(),
-                meaning_closure_blake3: r.meaning_closure_blake3().map(|d| h(&d)),
-                steps_used: r.steps_used(),
-            }
+            let ss = [
+                ws(x.symbol_name()),
+                ws(x.isa_profile().as_str()),
+                ws(x.target_root()),
+                ws(h(x.spec_id())),
+                ws(h(x.artifact_blake3())),
+                ws(h(x.nld1_blake3())),
+            ];
+            let ax = [
+                wv(r.axioms_used().iter().map(ws).collect()),
+                wv(r.target_axioms_used()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(ws)
+                    .collect()),
+            ];
+            Sp::from_verified(
+                ss,
+                [r.delta_checked_decls(), r.delta_checked_theorems()],
+                ax,
+                r.meaning_closure_blake3().map(|d| ws(h(&d))),
+                r.steps_used(),
+            )
         })
         .collect();
-    let av = m(wc_v3_nostd_v(
-        [
-            v.spec_verified(),
-            v.statement_bound(),
-            v.code_bound(),
-            v.authenticated(),
-            v.admitted(),
-            v.independent_kernel_verified(),
-        ],
-        [s.symbols().len(), syms.len()],
-    ))?;
-    Ok(Wit {
-        schema: NPKG_V3_WITNESS_SCHEMA,
-        status: av.status(),
-        statement_bound: av.statement_bound(),
-        code_bound: v.code_bound(),
-        authenticated: v.authenticated(),
-        admitted: av.admitted(),
-        verified: av.verified(),
-        spec_verified: av.spec_verified(),
-        live_replayed: av.live_replayed(),
-        independent_kernel_verified: av.independent_kernel_verified(),
-        npkg_blake3: b3_hex(nb),
-        header_blake3: h(s.header_blake3()),
-        proof_table_blake3: h(s.proof_table_blake3()),
-        spec_id: h(s.spec_id()),
-        contract_id: h(s.contract_id()),
-        abi_id: h(s.abi_id()),
-        artifact_blake3: h(s.artifact_blake3()),
-        exec_text_blake3: h(s.exec_text_blake3()),
-        exported_symbol_count: av.exported_symbol_count(),
-        replayed_symbol_count: av.replayed_symbol_count(),
-        verified_symbol_count: av.verified_symbol_count(),
-        base_closure_blake3: h(&pol.base_checkpoint.closure_blake3()),
-        symbol_proofs: syms,
-    })
+    let (nb3, bc3) = (b3_bytes(nb), pol.base_checkpoint.closure_blake3());
+    let b3s = [
+        &nb3,
+        s.header_blake3(),
+        s.proof_table_blake3(),
+        s.spec_id(),
+        s.contract_id(),
+        s.abi_id(),
+        s.artifact_blake3(),
+        s.exec_text_blake3(),
+        &bc3,
+    ];
+    let fl = [
+        v.spec_verified(),
+        v.statement_bound(),
+        v.code_bound(),
+        v.authenticated(),
+        v.admitted(),
+        v.independent_kernel_verified(),
+    ];
+    let (m, j) = mj(8192 + sp.len() * 1024, |o| {
+        let (out, sp_buf) = o.split_at_mut(o.len() / 2);
+        wps::wc_v3_nostd_format_full_core(out, sp_buf, fl, b3s, s.symbols().len(), &sp)
+    })?;
+    Ok(VerifiedNpkgV3Witness(
+        wps::CoreVerifiedNpkgV3Witness::from_verified(m, b3s.map(|d| ws(h(d))), wv(sp), ws(j)),
+    ))
 }
 macro_rules! def_v3_lms {
     ($n:ident ($($a:ident : $t:ty),*) => ($st:expr, $bd:expr)) => {
-        pub fn $n(
-            n: &[u8],
-            p: &Pk,
-            g: &Sig,
-            u: Cust,
-            b: &BaseEnvCheckpoint,
-            $($a: $t),*
-        ) -> WRes<Wit> {
-            verify_npkg_v3_with_nostd_replay(
-                n,
-                &Va::PinnedLmsSignatureV3 { pubkey: p, signature: g, custody: u },
-                &NpkgV3ReplayPolicy {
-                    base_checkpoint: b,
-                    expected_symbol_spec_ids: None,
-                    expected_statements: $st,
-                    symbol_bindings: $bd,
-                    limits: Kcl::default_nostd(),
-                },
-            )
+        pub fn $n(n: &[u8], p: &Pk, g: &Sig, u: Cust, b: &BaseEnvCheckpoint, $($a: $t),*) -> WRes<Wit> {
+            let auth = Va::PinnedLmsSignatureV3 { pubkey: p, signature: g, custody: u };
+            let (expected_statements, symbol_bindings, limits) = ($st, $bd, Kcl::default_nostd());
+            let pol = NpkgV3ReplayPolicy { base_checkpoint: b, expected_symbol_spec_ids: None, expected_statements, symbol_bindings, limits };
+            verify_npkg_v3_with_nostd_replay(n, &auth, &pol)
         }
     };
 }
@@ -223,9 +198,9 @@ def_v3_lms!(verify_npkg_v3_with_lms_code_bound(s: &Sm<Ast>, d: &Sm<Dcb>) => (Som
 fn extract_sig(a: &[u8]) -> WRes<Sig> {
     m(cic_verify_v3_sig_nonempty(a))?;
     Sig::from_bytes(a).or_else(|_| {
-        let (x, y) = m(extract_v3_approval_sig_hex_from_json(a))?;
-        let s = std::str::from_utf8(&a[x..y]).map_err(|_| wve(E::ApprovalInvalid))?;
-        Sig::from_hex(s).map_err(|_| wve(E::ApprovalInvalid))
+        let (x, y) = wps::extract_v3_sig_hex_span_core(a).map_err(wps_e)?;
+        Sig::from_hex(std::str::from_utf8(&a[x..y]).map_err(|_| wve(E::ApprovalInvalid))?)
+            .map_err(|_| wve(E::ApprovalInvalid))
     })
 }
 pub(crate) fn run_verify_npkg_cli_dispatch(
@@ -280,23 +255,24 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
         .filter(|(x, _)| isa.is_none_or(|r| x.isa() == r))
     {
         sp.insert(x.name().into(), *e.spec_id());
-        sy.push(VerifiedNpkgSymbol::from_flat(
+        sy.push(sym_from_flat(
             x,
             x.exec_offset().into(),
             e.artifact_blake3(),
         ));
     }
-    m(cic_verify_v3_filtered_syms_nonempty(sy.len()))?;
+    wps::verify_v3_filtered_syms_core(sy.len()).map_err(wps_e)?;
     let vp = pin.map(|p| v3_pin(p, &s, &sy, &sp)).transpose()?.flatten();
+    let custody = if o.release_mode {
+        Cust::ProductionRelease
+    } else {
+        Cust::DevTestOnly
+    };
     let au = match ks.as_ref() {
         Some((pubkey, signature)) => Va::PinnedEmbeddedLmsSignatureV3 {
             pubkey,
             signature,
-            custody: if o.release_mode {
-                Cust::ProductionRelease
-            } else {
-                Cust::DevTestOnly
-            },
+            custody,
         },
         None => Va::ProofReplayWithOptionalPins {
             expected_spec_id: None,
@@ -306,17 +282,14 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
     };
     let (vw, bm) = if let Some(pol) = &o.admission_policy_json_path {
         let (st, bd, sx, bnd) = load_policy(pol)?;
-        let ad = mv(verify_npkg_v3_and_admit(
-            nb,
-            &au,
-            &NpkgV3AdmissionPolicy {
-                base_checkpoint: &cp,
-                expected_symbol_spec_ids: (!sx.is_empty()).then_some(&sx),
-                expected_statements: &st,
-                symbol_bindings: &bd,
-                limits: lm,
-            },
-        ))?;
+        let ap = NpkgV3AdmissionPolicy {
+            base_checkpoint: &cp,
+            expected_symbol_spec_ids: (!sx.is_empty()).then_some(&sx),
+            expected_statements: &st,
+            symbol_bindings: &bd,
+            limits: lm,
+        };
+        let ad = mv(verify_npkg_v3_and_admit(nb, &au, &ap))?;
         let bm = bnd
             .map(|(m, n, tr, ef, pf)| {
                 Ok((
@@ -343,27 +316,27 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
         )?;
         true
     };
-    let xl = s.exec_text_len();
-    let av = m(o.finish_verdict(
+    let (xl, mut sb_sp) = (s.exec_text_len(), vec![(0, 0); sy.len()]);
+    let fl = [
+        hp,
+        dv,
+        hn,
+        ft,
+        vw.statement_bound(),
+        vw.code_bound(),
+        cr,
+        vw.independent_kernel_verified(),
+        matches!(vw.auth_verdict(), Av::LmsVerified(_) | Av::HssVerified(_)),
+    ];
+    let av = m(wps::wc_v3_finish_verdict_syms_core(
+        o,
         &cb,
         io,
-        [
-            hp,
-            dv,
-            hn,
-            ft,
-            vw.statement_bound(),
-            vw.code_bound(),
-            cr,
-            vw.independent_kernel_verified(),
-            matches!(vw.auth_verdict(), Av::LmsVerified(_) | Av::HssVerified(_)),
-        ],
-        sy.len(),
-        [
-            xl,
-            uspan(xl, sy.iter().map(|x| (x.offset(), x.size()))),
-            uflat(xl, s.symbols()),
-        ],
+        fl,
+        &sy,
+        &mut sb_sp,
+        xl,
+        uflat(xl, s.symbols()),
     ))?;
     Ok(v3_wit(nb, &s, &av, sy, vp, isa.map(str::to_owned), bm))
 }
