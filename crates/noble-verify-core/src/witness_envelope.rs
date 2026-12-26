@@ -1,66 +1,54 @@
 #![forbid(unsafe_code)]
 use crate::recipe::*;
 use mini_json::{escape_json_string as esc, JsonValue as J, *};
-pub_strs!(
-    WITNESS_ENVELOPE_SCHEMA_V1 = "noble-witness-envelope/v1",
-    WITNESS_ENVELOPE_DIGEST_DOMAIN = "noble-witness-envelope-digest/v1",
-);
-pub const MAX_STRICT_JSON_DEPTH: usize = 32;
-pub_err_codes!(
-    E_WITNESS_UNSUPPORTED_VERSION,
-    E_WITNESS_DUPLICATE_FIELD,
-    E_WITNESS_UNKNOWN_FIELD,
-    E_WITNESS_MISSING_FIELD,
-    E_WITNESS_INVALID_VALUE
-);
+pub use noble_pcc_elf_core::tcb_parsers::optb_dag_env_core::*;
 define_coded_error!(WitnessEnvelopeError, fn we);
-use WitnessEnvelopeError as WE;
+use {SlotLocationTag as St, WitnessEnvelopeError as WE};
 type R<T = ()> = Result<T, WE>;
 type Swe = SlotWitnessEntry;
 type Aw = AllocationWitness;
-type Rs = RewriteSite;
 type Rw = RewriteWitness;
-type Cde = CalleeDependencyEntry;
 type Dw = DependencyWitness;
-type Fle = FragmentLayoutEntry;
 type Lw = LayoutWitness;
 const E_V: &str = E_WITNESS_INVALID_VALUE;
 pub mod mini_json {
-    use super::MAX_STRICT_JSON_DEPTH;
+    use super::*;
     use crate::{
         option_b_dag::{
-            t::{der_eq, im, String, ToString, Vec, M as Bm},
-            NdjsonCursor, OptionBNoStdError,
+            t::{der_eq, im, String, Vec, M as Bm},
+            unesc_raw,
         },
-        recipe::{check_allowed_keys, wf},
+        recipe::check_allowed_keys,
     };
-    use alloc::format;
-    use noble_pcc_elf_core::tcb_parsers::strict_json_core::*;
+    use core::marker::PhantomData as Pd;
+    use {StrictJsonErrClass as Ec, StrictJsonTok as Tk};
     der_eq! {
-        pub enum MiniJsonError {
-            Syntax(String),
-            DuplicateKey(String),
-            IntegerOverflow(String),
-            DepthExceeded,
-        }
+        pub enum MiniJsonError { Syntax(String), DuplicateKey(String), IntegerOverflow(String), DepthExceeded }
         pub enum JsonValue {
-            Null,
-            Bool(bool),
-            IntRaw(String),
-            Str(String),
-            Array(Vec<JsonValue>),
-            Object(Bm<String, JsonValue>),
+            Null, Bool(bool), IntRaw(String), Str(String), Array(Vec<JsonValue>), Object(Bm<String, JsonValue>),
         }
     }
     use {JsonValue as J, MiniJsonError as M};
     type R<T> = Result<T, M>;
+    impl From<Ec> for M {
+        fn from(c: Ec) -> Self {
+            match c {
+                Ec::Depth => Self::DepthExceeded,
+                Ec::Duplicate => Self::DuplicateKey(String::new()),
+                Ec::Overflow => Self::IntegerOverflow(String::new()),
+                Ec::Syntax => Self::Syntax(String::new()),
+            }
+        }
+    }
+    fn un(s: &str) -> R<String> {
+        unesc_raw(s, 1)
+            .map(alloc::borrow::Cow::into_owned)
+            .map_err(|e| M::Syntax(e.message))
+    }
     macro_rules! jv_as {
         ($($m:ident : $r:ty => $v:ident),+ $(,)?) => {
             $(pub fn $m(&self) -> R<$r> {
-                match self {
-                    Self::$v(x) => Ok(x),
-                    _ => Err(M::Syntax(stringify!($v).into())),
-                }
+                match self { Self::$v(x) => Ok(x), _ => Err(M::Syntax(stringify!($v).into())) }
             })+
         };
     }
@@ -72,91 +60,52 @@ pub mod mini_json {
             pub as_u32_strict() -> R<u32> => u32::try_from(j.as_u64_strict()?).map_err(|_| M::IntegerOverflow("u32".into()));
         }
     }
-    pub fn parse_u64_decimal_strict(raw: &str) -> R<u64> {
-        parse_strict_u64_decimal(raw.as_bytes()).map_err(|e| match e {
-            StrictJsonCoreError::NegativeInteger | StrictJsonCoreError::IntegerOverflow => {
-                M::IntegerOverflow(raw.into())
-            }
-            _ => M::Syntax(raw.into()),
-        })
+    pub fn parse_u64_decimal_strict(r: &str) -> R<u64> {
+        Ok(env_u64_cls(r.as_bytes())?)
     }
     pub fn escape_json_string(s: &str) -> String {
-        let mut o = String::with_capacity(s.len().saturating_add(2));
-        o.push('"');
-        for c in s.chars() {
-            match c {
-                '"' | '\\' | '\n' | '\r' | '\t' => {
-                    o.push('\\');
-                    o.push(match c {
-                        '\n' => 'n',
-                        '\r' => 'r',
-                        '\t' => 't',
-                        _ => c,
-                    });
+        let mut b = alloc::vec![0u8; env_esc_len(s.as_bytes())];
+        let n = env_esc_into(s.as_bytes(), &mut b);
+        b.truncate(n);
+        String::from_utf8(b).unwrap_or_default()
+    }
+    fn pv(sc: &mut StrictJsonScanner<'_>, src: &str, d: usize) -> R<J> {
+        match sc.next_tok(d)? {
+            Tk::Obj(nd) => {
+                let (mut m, mut sn, mut st) = (Bm::new(), Vec::new(), false);
+                while let Some(((a, b), kh, dup)) = sc.next_obj_kv(&mut st, nd, &sn)? {
+                    let k = un(&src[a..b])?;
+                    if dup {
+                        return Err(M::DuplicateKey(k));
+                    }
+                    sn.push(kh);
+                    m.insert(k, pv(sc, src, nd)?);
                 }
-                c if (c as u32) < 0x20 => wf!(&mut o, "\\u{:04x}", c as u32),
-                c => o.push(c),
-            }
-        }
-        o.push('"');
-        o
-    }
-    fn map_cur(err: OptionBNoStdError) -> M {
-        err.message
-            .split("DuplicateKey: duplicate JSON key `")
-            .nth(1)
-            .and_then(|r| r.strip_suffix('`'))
-            .map_or_else(
-                || M::Syntax(err.message.clone()),
-                |k| M::DuplicateKey(k.into()),
-            )
-    }
-    fn parse_val(c: &mut NdjsonCursor<'_>, d: usize) -> R<J> {
-        c.skip_ws();
-        let nd = || check_json_depth(d, MAX_STRICT_JSON_DEPTH).map_err(|_| M::DepthExceeded);
-        match c.peek().ok_or_else(|| M::Syntax("EOF".into()))? {
-            b'{' => {
-                let (n, mut m) = (nd()?, Bm::new());
-                c.parse_object_with(n, &map_cur, |c, k| {
-                    m.insert(k.into(), parse_val(c, n)?);
-                    Ok(())
-                })?;
                 Ok(J::Object(m))
             }
-            b'[' => {
-                let (n, mut a) = (nd()?, Vec::new());
-                c.parse_array_with(n, &map_cur, |c, _| {
-                    a.push(parse_val(c, n)?);
-                    Ok(())
-                })?;
+            Tk::Arr(nd) => {
+                let (mut a, mut st) = (Vec::new(), false);
+                while sc.next_arr_elem(&mut st, nd)? {
+                    a.push(pv(sc, src, nd)?);
+                }
                 Ok(J::Array(a))
             }
-            b'"' => c
-                .parse_string_cow()
-                .map(|s| J::Str(s.into_owned()))
-                .map_err(map_cur),
-            b't' | b'f' => c.parse_bool().map(J::Bool).map_err(map_cur),
-            b'n' => c.parse_null().map(|()| J::Null).map_err(map_cur),
-            b'-' | b'0'..=b'9' => c
-                .parse_int_raw_token()
-                .map(|s| J::IntRaw(s.into()))
-                .map_err(|e| M::Syntax(format!("{e:?}"))),
-            b => Err(M::Syntax(format!("{b:02x}"))),
+            Tk::Str(a, b) => Ok(J::Str(un(&src[a..b])?)),
+            Tk::Int(a, b) => Ok(J::IntRaw(src[a..b].into())),
+            Tk::Bool(v) => Ok(J::Bool(v)),
+            Tk::Null => Ok(J::Null),
         }
     }
-    pub fn parse_strict_json(input: &str) -> R<J> {
-        let dup = match validate_strict_json_document(input.as_bytes(), MAX_STRICT_JSON_DEPTH) {
-            Ok(()) => false,
-            Err(StrictJsonCoreError::DepthExceeded) => return Err(M::DepthExceeded),
-            Err(StrictJsonCoreError::DuplicateKey) => true,
-            Err(e) => return Err(M::Syntax(format!("{e:?}"))),
-        };
-        let mut cur = NdjsonCursor::new(input, 1);
-        let v = parse_val(&mut cur, 0)?;
-        cur.expect_eof().map_err(map_cur)?;
-        if dup {
-            return Err(M::DuplicateKey(String::new()));
+    pub fn parse_strict_json(s: &str) -> R<J> {
+        use noble_pcc_elf_core::tcb_parsers::strict_json_core as sjc;
+        if let Err(e) = sjc::validate_strict_json_document(s.as_bytes(), MAX_STRICT_JSON_DEPTH) {
+            if e != sjc::StrictJsonCoreError::DuplicateKey {
+                return Err(env_map_strict_json_err_class(e).into());
+            }
         }
+        let mut sc = StrictJsonScanner::new(s.as_bytes(), MAX_STRICT_JSON_DEPTH)?;
+        let v = pv(&mut sc, s, 0)?;
+        sc.finish()?;
         Ok(v)
     }
     pub(crate) trait JsonErrMap: Sized + From<M> {
@@ -164,66 +113,55 @@ pub mod mini_json {
         fn unknown(key: &str) -> Self;
     }
     macro_rules! impl_json_err_map {
-        ($ty:ty, dup: $dup:expr, depth: $dep:expr, ovf: $ovf:expr, syn: $syn:expr, miss: $miss:expr, unk: $unk:expr) => {
-            impl From<$crate::witness_envelope::mini_json::MiniJsonError> for $ty {
-                fn from(err: $crate::witness_envelope::mini_json::MiniJsonError) -> Self {
+        ($t:ty, dup: $du:expr, depth: $dp:expr, ovf: $ov:expr, syn: $sy:expr, miss: $ms:expr, unk: $uk:expr) => {
+            impl From<$crate::witness_envelope::mini_json::MiniJsonError> for $t {
+                fn from(e: $crate::witness_envelope::mini_json::MiniJsonError) -> Self {
                     use $crate::witness_envelope::mini_json::MiniJsonError::*;
-                    match err {
-                        DuplicateKey(k) => Self::new($dup, k),
-                        DepthExceeded => Self::new($dep, "depth"),
-                        IntegerOverflow(m) => Self::new($ovf, m),
-                        Syntax(m) => Self::new($syn, m),
+                    match e {
+                        DuplicateKey(k) => Self::new($du, k),
+                        DepthExceeded => Self::new($dp, "depth"),
+                        IntegerOverflow(m) => Self::new($ov, m),
+                        Syntax(m) => Self::new($sy, m),
                     }
                 }
             }
-            impl $crate::witness_envelope::mini_json::JsonErrMap for $ty {
+            impl $crate::witness_envelope::mini_json::JsonErrMap for $t {
                 fn missing(k: &str) -> Self {
-                    Self::new($miss, k)
+                    Self::new($ms, k)
                 }
                 fn unknown(k: &str) -> Self {
-                    Self::new($unk, k)
+                    Self::new($uk, k)
                 }
             }
         };
     }
     pub(crate) use impl_json_err_map;
-    pub(crate) struct StrictObj<'a, E>(pub &'a Bm<String, J>, core::marker::PhantomData<E>);
+    pub(crate) struct StrictObj<'a, E>(pub &'a Bm<String, J>, Pd<E>);
     impl<E> Clone for StrictObj<'_, E> {
         fn clone(&self) -> Self {
             *self
         }
     }
     impl<E> Copy for StrictObj<'_, E> {}
-    macro_rules! obj_get {
+    macro_rules! og {
         ($($m:ident : $r:ty => $f:expr),+ $(,)?) => {
-            $(pub(crate) fn $m(self, k: &str) -> Result<$r, E> { self.get_as(k, $f) })+
+            $(pub(crate) fn $m(self, k: &str) -> Result<$r, E> { Ok($f(self.req(k)?)?) })+
         };
     }
     impl<'a, E: JsonErrMap> StrictObj<'a, E> {
         pub(crate) fn new(m: &'a Bm<String, J>) -> Self {
-            Self(m, core::marker::PhantomData)
+            Self(m, Pd)
         }
         pub(crate) fn from_val(v: &'a J, ks: &[&str]) -> Result<Self, E> {
             let o = Self::new(v.as_object()?);
             o.check_keys(ks)?;
             Ok(o)
         }
-        pub(crate) fn check_keys(self, ks: &[&str]) -> Result<(), E> {
-            check_allowed_keys(self.0.keys(), ks, E::unknown)
+        im! {
+            val s;
+            pub(crate) check_keys(ks: &[&str]) -> Result<(), E> => check_allowed_keys(s.0.keys(), ks, E::unknown);
+            pub(crate) req(k: &str) -> Result<&'a J, E> => s.0.get(k).ok_or_else(|| E::missing(k));
         }
-        pub(crate) fn req(self, k: &str) -> Result<&'a J, E> {
-            self.0.get(k).ok_or_else(|| E::missing(k))
-        }
-        pub(crate) fn get_as<T>(self, k: &str, f: fn(&'a J) -> R<T>) -> Result<T, E> {
-            Ok(f(self.req(k)?)?)
-        }
-        obj_get!(
-            str_ref: &'a str => J::as_str,
-            string: String => |j| j.as_str().map(ToString::to_string),
-            u64: u64 => J::as_u64_strict,
-            u32: u32 => J::as_u32_strict,
-            arr: &'a [J] => J::as_array,
-        );
         pub(crate) fn opt_with<T>(
             self,
             k: &str,
@@ -234,30 +172,28 @@ pub mod mini_json {
                 Some(v) => Ok(Some(f(v)?)),
             }
         }
+        og!(
+            str_ref: &'a str => J::as_str,
+            string: String => |j: &'a J| j.as_str().map(String::from),
+            u64: u64 => J::as_u64_strict,
+            u32: u32 => J::as_u32_strict,
+            arr: &'a [J] => J::as_array,
+        );
     }
 }
 impl_json_err_map!(
-    WE,
-    dup: E_WITNESS_DUPLICATE_FIELD,
-    depth: E_V,
-    ovf: E_V,
-    syn: E_V,
-    miss: E_WITNESS_MISSING_FIELD,
-    unk: E_WITNESS_UNKNOWN_FIELD
+    WE, dup: E_WITNESS_DUPLICATE_FIELD, depth: E_V, ovf: E_V, syn: E_V,
+    miss: E_WITNESS_MISSING_FIELD, unk: E_WITNESS_UNKNOWN_FIELD
 );
-pub(crate) fn w_arr<T>(items: &[T], out: &mut String, mut f: impl FnMut(&T, &mut String)) {
-    out.push('[');
-    for (i, x) in items.iter().enumerate() {
+pub(crate) fn w_arr<T>(xs: &[T], o: &mut String, mut f: impl FnMut(&T, &mut String)) {
+    o.push('[');
+    for (i, x) in xs.iter().enumerate() {
         if i > 0 {
-            out.push(',');
+            o.push(',');
         }
-        f(x, out);
+        f(x, o);
     }
-    out.push(']');
-}
-fn chk_ne(s: &str) -> R {
-    ck!(!s.is_empty(), E_V);
-    Ok(())
+    o.push(']');
 }
 trait JCodec: Sized {
     fn wr(&self, o: &mut String);
@@ -266,30 +202,19 @@ trait JCodec: Sized {
         Self::rd(o.req(k)?)
     }
 }
-impl JCodec for String {
-    fn wr(&self, o: &mut String) {
-        o.push_str(&esc(self));
-    }
-    fn rd(v: &J) -> R<Self> {
-        Ok(v.as_str()?.into())
-    }
+macro_rules! jc_p {
+    ($($t:ty : |$s:ident, $o:ident| $w:expr; |$v:ident| $r:expr);+ $(;)?) => {
+        $(impl JCodec for $t {
+            fn wr(&self, $o: &mut String) { let $s = self; $w }
+            fn rd($v: &J) -> R<Self> { $r }
+        })+
+    };
 }
-impl JCodec for u64 {
-    fn wr(&self, o: &mut String) {
-        wf!(o, "{self}");
-    }
-    fn rd(v: &J) -> R<Self> {
-        Ok(v.as_u64_strict()?)
-    }
-}
-impl JCodec for u32 {
-    fn wr(&self, o: &mut String) {
-        wf!(o, "{self}");
-    }
-    fn rd(v: &J) -> R<Self> {
-        Ok(v.as_u32_strict()?)
-    }
-}
+jc_p!(
+    u64: |s, o| wf!(o, "{s}"); |v| Ok(v.as_u64_strict()?);
+    u32: |s, o| wf!(o, "{s}"); |v| Ok(v.as_u32_strict()?);
+    String: |s, o| o.push_str(&esc(s)); |v| Ok(v.as_str()?.into());
+);
 impl<T: JCodec> JCodec for V<T> {
     fn wr(&self, o: &mut String) {
         w_arr(self, o, T::wr);
@@ -315,13 +240,9 @@ impl<T: JCodec> JCodec for O<T> {
         o.opt_with(k, T::rd)
     }
 }
-der_eq! {
-    pub enum SlotLocationKind { Reg(String), Stack { rbp_offset: u32 }, Const(u64), Folded, Dead }
-}
+der_eq! { pub enum SlotLocationKind { Reg(String), Stack { rbp_offset: u32 }, Const(u64), Folded, Dead } }
 use SlotLocationKind as SL;
-pub_structs! {
-    pub struct SlotWitnessEntry { slot: u32, location: SL }
-}
+pub_structs! { pub struct SlotWitnessEntry { slot: u32, location: SL } }
 impl JCodec for Swe {
     fn wr(&self, o: &mut String) {
         let Self { slot, location } = self;
@@ -336,39 +257,25 @@ impl JCodec for Swe {
     }
     fn rd(v: &J) -> R<Self> {
         let s: StrictObj<'_, WE> = StrictObj::new(v.as_object()?);
-        let (slot, k, c) = (s.u32("slot")?, s.str_ref("kind")?, |ks| s.check_keys(ks));
-        let location = match k {
-            "reg" => {
-                c(&["slot", "kind", "reg"])?;
-                SL::Reg(s.string("reg")?)
-            }
-            "stack" => {
-                c(&["slot", "kind", "rbp_offset"])?;
-                SL::Stack {
-                    rbp_offset: s.u32("rbp_offset")?,
-                }
-            }
-            "const" => {
-                c(&["slot", "kind", "value"])?;
-                SL::Const(s.u64("value")?)
-            }
-            "folded" | "dead" => {
-                c(&["slot", "kind"])?;
-                if k == "folded" {
-                    SL::Folded
-                } else {
-                    SL::Dead
-                }
-            }
-            x => return Err(we(E_V, x)),
+        let (slot, k) = (s.u32("slot")?, s.str_ref("kind")?);
+        let (t, ks) = env_slot_tag(k.as_bytes()).map_err(|_| we(E_V, k))?;
+        s.check_keys(ks)?;
+        let location = match t {
+            St::Reg => SL::Reg(s.string("reg")?),
+            St::Stack => SL::Stack {
+                rbp_offset: s.u32("rbp_offset")?,
+            },
+            St::Const => SL::Const(s.u64("value")?),
+            St::Folded => SL::Folded,
+            St::Dead => SL::Dead,
         };
         Ok(Self { slot, location })
     }
 }
 macro_rules! jstructs {
-    ($(pub struct $ty:ident { $f0:ident : $t0:ty $(, $f:ident : $t:ty)* $(,)? })+) => {
-        pub_structs! { $(pub struct $ty { $f0: $t0 $(, $f: $t)* })+ }
-        $(impl JCodec for $ty {
+    ($(pub struct $t:ident { $f0:ident : $t0:ty $(, $f:ident : $tf:ty)* $(,)? })+) => {
+        pub_structs! { $(pub struct $t { $f0: $t0 $(, $f: $tf)* })+ }
+        $(impl JCodec for $t {
             fn wr(&self, o: &mut String) {
                 let Self { $f0 $(, $f)* } = self;
                 wf!(o, "{{\"{}\":", stringify!($f0));
@@ -378,7 +285,7 @@ macro_rules! jstructs {
             }
             fn rd(v: &J) -> R<Self> {
                 let o: StrictObj<'_, WE> = StrictObj::from_val(v, &[stringify!($f0) $(, stringify!($f))*])?;
-                Ok(Self { $f0: <$t0>::rdf(o, stringify!($f0))? $(, $f: <$t>::rdf(o, stringify!($f))?)* })
+                Ok(Self { $f0: <$t0>::rdf(o, stringify!($f0))? $(, $f: <$tf>::rdf(o, stringify!($f))?)* })
             }
         })+
     };
@@ -386,18 +293,12 @@ macro_rules! jstructs {
 jstructs! {
     pub struct AllocationWitness { frame_bytes: u64, saved_callee_regs: V<String>, slots: V<Swe> }
     pub struct RewriteSite { offset: u64, original_len: u32, rewritten_len: u32, rule_id: String }
-    pub struct RewriteWitness { pass_name: String, rewritten_sites: V<Rs> }
+    pub struct RewriteWitness { pass_name: String, rewritten_sites: V<RewriteSite> }
     pub struct CalleeDependencyEntry { symbol: String, artifact_blake3_hex: String, call_offset: u64 }
-    pub struct DependencyWitness { callees: V<Cde> }
+    pub struct DependencyWitness { callees: V<CalleeDependencyEntry> }
     pub struct FragmentLayoutEntry { offset: u64, len: u64, jump_targets: V<u64> }
-    pub struct LayoutWitness { text_bytes: u64, epilogue_offset: u64, fragments: V<Fle> }
-    pub struct WitnessEnvelopeV1 {
-        schema: String,
-        allocation: O<Aw>,
-        rewrite: O<Rw>,
-        dependency: O<Dw>,
-        layout: O<Lw>,
-    }
+    pub struct LayoutWitness { text_bytes: u64, epilogue_offset: u64, fragments: V<FragmentLayoutEntry> }
+    pub struct WitnessEnvelopeV1 { schema: String, allocation: O<Aw>, rewrite: O<Rw>, dependency: O<Dw>, layout: O<Lw> }
 }
 impl WitnessEnvelopeV1 {
     pub fn new(allocation: O<Aw>, rewrite: O<Rw>, dependency: O<Dw>, layout: O<Lw>) -> Self {
@@ -411,36 +312,28 @@ impl WitnessEnvelopeV1 {
     }
     im! {
         e;
-        pub validate() -> R => {
-            let Self { schema, allocation, rewrite, dependency, layout } = e;
-            ensure!(schema == WITNESS_ENVELOPE_SCHEMA_V1, we(E_WITNESS_UNSUPPORTED_VERSION, schema));
-            if let Some(a) = allocation {
-                a.saved_callee_regs.iter().try_for_each(|r| chk_ne(r))?;
-                a.slots.iter().try_for_each(|s| match &s.location { SL::Reg(r) => chk_ne(r), _ => Ok(()) })?;
-            }
-            if let Some(w) = rewrite {
-                chk_ne(&w.pass_name)?;
-                w.rewritten_sites.iter().try_for_each(|s| chk_ne(&s.rule_id))?;
-            }
-            if let Some(d) = dependency {
-                ck!(d.callees.iter().all(|c| !c.symbol.is_empty() && c.artifact_blake3_hex.len() == 64), E_V);
-            }
-            if let Some(l) = layout { ck!(l.fragments.iter().all(|f| f.len != 0), E_V); }
-            Ok(())
+        pub validate_witness() -> R<VerifiedWitnessEnvelopeWitness> => {
+            let Self { schema: s, allocation: a, rewrite: w, dependency: d, layout: l } = e;
+            let ne = |x: &str| env_id_ok(x.as_bytes()).is_ok();
+            let ao = a.as_ref().is_none_or(|a| {
+                a.saved_callee_regs.iter().all(|r| ne(r))
+                    && a.slots.iter().all(|x| match &x.location { SL::Reg(r) => ne(r), _ => true })
+            });
+            let wo = w.as_ref().is_none_or(|w| ne(&w.pass_name) && w.rewritten_sites.iter().all(|x| ne(&x.rule_id)));
+            let do_ = d.as_ref().is_none_or(|d| {
+                d.callees.iter().all(|c| env_callee_ok(c.symbol.as_bytes(), c.artifact_blake3_hex.as_bytes()).is_ok())
+            });
+            let lo = l.as_ref().is_none_or(|l| l.fragments.iter().all(|f| env_frag_ok(f.len).is_ok()));
+            env_custody(s.as_bytes(), [a.is_some(), w.is_some(), d.is_some(), l.is_some()], [ao, wo, do_, lo])
+                .map_err(|x| we(x.error_code(), s))
         };
-        pub digest_blake3() -> R<[u8; 32]> => {
-            e.validate()?;
-            Ok(H::dom(WITNESS_ENVELOPE_DIGEST_DOMAIN).ls(&e.to_canonical_json()).fin())
-        };
-        pub to_canonical_json() -> String => {
-            let mut o = String::new();
-            e.wr(&mut o);
-            o
-        };
+        pub validate() -> R => e.validate_witness().map(|_| ());
+        pub digest_blake3() -> R<[u8; 32]> => Ok(env_digest(&e.validate_witness()?, e.to_canonical_json().as_bytes()));
+        pub to_canonical_json() -> String => { let mut o = String::new(); e.wr(&mut o); o };
     }
     pub fn from_strict_json(raw: &str) -> R<Self> {
         let env = Self::rd(&parse_strict_json(raw)?)?;
-        env.validate()?;
+        let _w = env.validate_witness()?;
         Ok(env)
     }
 }
