@@ -1,14 +1,9 @@
 #![forbid(unsafe_code)]
 use crate::{
-    npkg_core::NpkgCoreIsaProfile,
-    npkg_v3_core::{
-        verify_npkg_v3_structural_bytes, NpkgV3Admitted, NpkgV3IntegrityAdmitted,
-        NpkgV3StructuralView,
-    },
-    pqc_lms::ct_root_eq,
-    recipe::*,
+    npkg_core::NpkgCoreIsaProfile as Isa, npkg_v3_core::*, option_b_dag::t::*,
+    pqc_lms::ct_root_eq as ceq, recipe::*,
 };
-use alloc::{format, vec::Vec};
+use alloc::format;
 pub use noble_pcc_elf_core::store_link_core::{
     validate_store_dep_graph_acyclic, StoreDepCoreError, STORE_DEP_RECORD_BYTES, STORE_MAX_DEPS,
     STORE_MAX_ENTRIES,
@@ -16,9 +11,11 @@ pub use noble_pcc_elf_core::store_link_core::{
 use noble_pcc_elf_core::{elf64_loader::read_u64_le, npkg_header_core::*, store_link_core::*};
 pub const STORE_CAS_CODE_DIGEST_DOMAIN: &[u8] = b"noble-store-cas-code/v1\0";
 pub const STORE_TABLE_DIGEST_DOMAIN: &[u8] = b"noble-store-base-table/v1\0";
-pub const E_SECONDARY_CONTAINER_FORBIDDEN: &str = "E_SECONDARY_CONTAINER_FORBIDDEN";
+pub_err_codes!(E_SECONDARY_CONTAINER_FORBIDDEN);
+const HDR: U = NPKG_DEP_TABLE_HEADER_BYTES as U;
+const DR: U = STORE_DEP_RECORD_BYTES;
 const _: () = assert!(
-    STORE_DEP_RECORD_BYTES == NPKG_DEP_RECORD_BYTES as usize
+    STORE_DEP_RECORD_BYTES == NPKG_DEP_RECORD_BYTES as U
         && STORE_TRAMPOLINE_STRIDE == 8
         && STORE_MAX_ENTRIES == 4096
         && STORE_MAX_DEPS == NPKG_MAX_DEPS
@@ -77,200 +74,163 @@ store_dag_kinds! {
         LayoutOverflow => "LAYOUT_OVERFLOW",
     }
 }
-use StoreDagError as SE;
-use StoreDagErrorKind as K;
 define_kind_error!(StoreDagError, StoreDagErrorKind);
-impl StoreDagError {
+use {
+    BaseTableSlot as Bs, StoreCasEntryView as E, StoreCasNode as N, StoreDagError as SE,
+    StoreDagErrorKind as K, StoreDepRecord as D,
+};
+type R<T = ()> = Result<T, SE>;
+impl SE {
     pub fn from_core(err: StoreDagCoreError, ctx: &str) -> Self {
         Self::new(K::from_core(err), format!("{ctx}: {err:?}"))
     }
 }
-#[inline]
-fn serr(k: K, m: impl Into<alloc::string::String>) -> SE {
-    SE::new(k, m)
-}
-macro_rules! schk {
-    ($cond:expr, $k:expr, $m:expr) => {
-        ensure!($cond, serr($k, $m))
-    };
+fn fc(l: &str) -> impl FnOnce(StoreDagCoreError) -> SE + '_ {
+    move |e| SE::from_core(e, l)
 }
 pub_structs! {
     #[derive(Copy)]
     pub struct StoreDepRecord {
-        dep_artifact_blake3: [u8; 32],
-        dep_abi_id: [u8; 32],
+        dep_artifact_blake3: B3,
+        dep_abi_id: B3,
     }
 }
 sealed_record! {
     #[derive(Copy)]
-    pub struct StoreCasEntryView {
-        copy contract_id: [u8; 32],
-        copy core_record: StoreCasEntryRecord,
-    }
+    pub struct StoreCasEntryView(
+        0 copy contract_id: B3,
+        1 copy core_record: StoreCasEntryRecord,
+    )
 }
-delegate_getters!(StoreCasEntryView => core_record {
+delegate_getters!(StoreCasEntryView => 1 {
     copy slot_index: u32,
     copy body_offset: u32,
     copy body_len: u32,
     copy stack_bound_bytes: u32,
     copy cap_mask: u64,
 });
-#[doc = "```compile_fail,E0451\nuse noble_verify_core::{npkg_core::NpkgCoreIsaProfile, store_linked::StoreCasNode}; fn forge() -> StoreCasNode { StoreCasNode { isa: NpkgCoreIsaProfile::X86_64Baseline, artifact_blake3: [0u8; 32], code_blake3: [0u8; 32], code_len: 16, proof_admitted: true, deps: Vec::new(), entries: Vec::new() } }\n```"]
+/// ```compile_fail,E0451
+/// use noble_verify_core::*;
+/// let _ = StoreCasNode { isa: todo!(), artifact_blake3: [0; 32], code_blake3: [0; 32], code_len: 1, proof_admitted: true, deps: vec![], entries: vec![] };
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreCasNode {
-    isa: NpkgCoreIsaProfile,
+    isa: Isa,
     artifact_blake3: [u8; 32],
-    code_blake3: [u8; 32],
+    code_blake3: B3,
     code_len: u64,
     proof_admitted: bool,
-    deps: Vec<StoreDepRecord>,
-    entries: Vec<StoreCasEntryView>,
+    deps: V<D>,
+    entries: V<E>,
 }
 impl_getters!(StoreCasNode {
-    copy isa: NpkgCoreIsaProfile,
-    copy artifact_blake3: [u8; 32],
-    copy code_blake3: [u8; 32],
+    copy isa: Isa,
+    copy artifact_blake3: B3,
+    copy code_blake3: B3,
     copy code_len: u64,
-    ref deps: [StoreDepRecord],
-    ref entries: [StoreCasEntryView],
+    ref deps: [D],
+    ref entries: [E],
 });
-macro_rules! admitted_ctors {
-    ($($fn_name:ident : $ty:ty),+ $(,)?) => {
-        $(pub fn $fn_name(a: &$ty, deps: Vec<StoreDepRecord>, caps: &[u64]) -> Result<Self, SE> {
+macro_rules! adm_ctors {
+    ($($f:ident : $t:ty),+) => {
+        $(pub fn $f(a: &$t, deps: V<D>, caps: &[u64]) -> R<Self> {
             Self::from_view(a.view().structure(), true, deps, caps)
         })+
     };
 }
-impl StoreCasNode {
-    pub const fn is_proof_admitted(&self) -> bool {
-        self.proof_admitted
+impl N {
+    cim!(s; pub is_proof_admitted() -> B => s.proof_admitted);
+    im! {
+        s;
+        pub entry_count() -> u32 => s.entries.len() as u32;
+        pub dep_count() -> u32 => s.deps.len() as u32;
+        pub verify_pins(art: O<&B3>, code: O<&B3>, isa: O<Isa>) -> R => {
+            use K::*;
+            ck!(art.is_none_or(|e| ceq(&s.artifact_blake3, e)), ArtifactPinMismatch);
+            ck!(code.is_none_or(|e| ceq(&s.code_blake3, e)), CodePinMismatch);
+            ck!(isa.is_none_or(|e| s.isa == e), IsaPinMismatch);
+            Ok(())
+        };
     }
-    pub fn entry_count(&self) -> u32 {
-        self.entries.len() as u32
-    }
-    pub fn dep_count(&self) -> u32 {
-        self.deps.len() as u32
-    }
-    admitted_ctors!(
+    adm_ctors!(
         from_npkg_v3_admitted: NpkgV3Admitted<'_>,
-        from_npkg_v3_integrity_admitted: NpkgV3IntegrityAdmitted<'_>,
+        from_npkg_v3_integrity_admitted: NpkgV3IntegrityAdmitted<'_>
     );
-    pub fn from_npkg_v3_structural_unadmitted(
-        bytes: &[u8],
-        deps: Vec<StoreDepRecord>,
-        caps: &[u64],
-    ) -> Result<Self, SE> {
-        enforce_single_executable_container_magic(bytes)?;
-        let v = verify_npkg_v3_structural_bytes(bytes)
-            .map_err(|e| serr(K::NpkgV3StructuralInvalid, format!("v3: {e}")))?;
-        Self::from_view(&v, false, deps, caps)
+    pub fn from_npkg_v3_structural_unadmitted(b: &[u8], deps: V<D>, caps: &[u64]) -> R<Self> {
+        enforce_single_executable_container_magic(b)?;
+        Self::from_view(
+            &verify_npkg_v3_structural_bytes(b).ek(K::NpkgV3StructuralInvalid)?,
+            false,
+            deps,
+            caps,
+        )
     }
-    fn from_view(
-        view: &NpkgV3StructuralView<'_>,
-        proof_admitted: bool,
-        deps: Vec<StoreDepRecord>,
-        caps: &[u64],
-    ) -> Result<Self, SE> {
-        let pes = view.proof_entries();
-        schk!(
-            deps.len() <= STORE_MAX_DEPS as usize,
-            K::DepCountExceedsMax,
-            "deps"
-        );
-        schk!(!pes.is_empty(), K::ZeroEntries, "zero");
-        schk!(
-            pes.len() <= STORE_MAX_ENTRIES as usize,
-            K::EntryCountExceedsMax,
-            "entries"
-        );
-        let img = view
-            .native_exec_image()
-            .map_err(|e| serr(K::NpkgV3StructuralInvalid, format!("exec: {e}")))?;
-        let code_len = (img.len() as u64)
-            .max((pes.len() as u64).saturating_mul(STORE_TRAMPOLINE_STRIDE as u64));
-        let (mut entries, mut core_entries) =
-            (Vec::with_capacity(pes.len()), Vec::with_capacity(pes.len()));
-        for (i, pe) in pes.iter().enumerate() {
-            let cid = *pe.contract_id();
-            let rec = StoreCasEntryRecord {
-                contract_id: cid_from(&cid),
-                slot_index: i as u32,
-                body_offset: 0,
-                body_len: u32::try_from(pe.rx_bytes().len())
-                    .map_err(|_| serr(K::LayoutOverflow, "rx"))?,
-                stack_bound_bytes: pe.stack_bound_bytes(),
-                cap_mask: caps.get(i).copied().unwrap_or(0),
-            };
-            core_entries.push(rec);
-            entries.push(StoreCasEntryView {
-                contract_id: cid,
-                core_record: rec,
-            });
-        }
-        validate_store_contract_ids_unique(&core_entries).map_err(|e| SE::from_core(e, "cid"))?;
+    fn from_view(v: &NpkgV3StructuralView<'_>, adm: B, deps: V<D>, caps: &[u64]) -> R<Self> {
+        use K::*;
+        let pes = v.proof_entries();
+        ck!(deps.len() <= STORE_MAX_DEPS as U, DepCountExceedsMax);
+        ck!(!pes.is_empty(), ZeroEntries);
+        ck!(pes.len() <= STORE_MAX_ENTRIES as U, EntryCountExceedsMax);
+        let img = v.native_exec_image().ek(NpkgV3StructuralInvalid)?;
+        let code_len = (img.len() as u64).max((pes.len() as u64).saturating_mul(8));
+        let ce: V<_> = pes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                Ok(StoreCasEntryRecord {
+                    contract_id: cid_from(p.contract_id()),
+                    slot_index: i as u32,
+                    body_offset: 0,
+                    body_len: u32::try_from(p.rx_bytes().len()).ek(LayoutOverflow)?,
+                    stack_bound_bytes: p.stack_bound_bytes(),
+                    cap_mask: caps.get(i).copied().unwrap_or(0),
+                })
+            })
+            .collect::<R<_>>()?;
+        validate_store_contract_ids_unique(&ce).map_err(fc("cid"))?;
         let ndep = encode_ndep_table(&deps)?;
         Ok(Self {
             isa: pes[0].isa_profile(),
             artifact_blake3: blake3_slices(&[
-                &b"noble-store-cas-node/v1\0"[..],
-                view.header_blake3(),
-                view.proof_table_blake3(),
+                b"noble-store-cas-node/v1\0",
+                v.header_blake3(),
+                v.proof_table_blake3(),
                 &ndep,
             ]),
             code_blake3: compute_store_cas_code_blake3(img.as_ref()),
             code_len,
-            proof_admitted,
+            proof_admitted: adm,
             deps,
-            entries,
+            entries: pes
+                .iter()
+                .zip(ce)
+                .map(|(p, r)| E(*p.contract_id(), r))
+                .collect(),
         })
     }
-    pub fn verify_pins(
-        &self,
-        art: Option<&[u8; 32]>,
-        code: Option<&[u8; 32]>,
-        isa: Option<NpkgCoreIsaProfile>,
-    ) -> Result<(), SE> {
-        schk!(
-            art.is_none_or(|e| ct_root_eq(&self.artifact_blake3, e)),
-            K::ArtifactPinMismatch,
-            "art"
-        );
-        schk!(
-            code.is_none_or(|e| ct_root_eq(&self.code_blake3, e)),
-            K::CodePinMismatch,
-            "code"
-        );
-        schk!(isa.is_none_or(|e| self.isa == e), K::IsaPinMismatch, "ISA");
-        Ok(())
-    }
 }
-fn magic_err(e: NpkgV3CoreError) -> K {
-    match e {
-        NpkgV3CoreError::SecondaryContainerForbidden => K::SecondaryContainerForbidden,
-        _ => K::NpkgV3StructuralInvalid,
-    }
+pub fn enforce_single_executable_container_magic(b: &[u8]) -> R {
+    validate_single_executable_container_magic(b).map_err(|e| {
+        SE::ke(match e {
+            NpkgV3CoreError::SecondaryContainerForbidden => K::SecondaryContainerForbidden,
+            _ => K::NpkgV3StructuralInvalid,
+        })
+    })
 }
-pub fn enforce_single_executable_container_magic(bytes: &[u8]) -> Result<(), SE> {
-    validate_single_executable_container_magic(bytes)
-        .map_err(|e| serr(magic_err(e), format!("container: {e:?}")))
+pub fn compute_store_cas_code_blake3(code: &[u8]) -> B3 {
+    blake3_slices(&[STORE_CAS_CODE_DIGEST_DOMAIN, code])
 }
-pub fn compute_store_cas_code_blake3(code_bytes: &[u8]) -> [u8; 32] {
-    blake3_slices(&[STORE_CAS_CODE_DIGEST_DOMAIN, code_bytes])
-}
-pub fn encode_ndep_table(deps: &[StoreDepRecord]) -> Result<Vec<u8>, SE> {
-    schk!(
-        deps.len() <= STORE_MAX_DEPS as usize,
-        K::DepCountExceedsMax,
-        "NDEP"
-    );
-    let total = (NPKG_DEP_TABLE_HEADER_BYTES as usize)
-        .checked_add(deps.len().saturating_mul(STORE_DEP_RECORD_BYTES))
-        .ok_or_else(|| serr(K::LayoutOverflow, "NDEP"))?;
-    let mut o = Vec::with_capacity(total);
+pub fn encode_ndep_table(deps: &[D]) -> R<V<u8>> {
+    use K::*;
+    ck!(deps.len() <= STORE_MAX_DEPS as U, DepCountExceedsMax);
+    let tot = HDR
+        .checked_add(deps.len().saturating_mul(DR))
+        .ek(LayoutOverflow)?;
+    let mut o = V::with_capacity(tot);
     for s in [
         &NPKG_DEP_TABLE_MAGIC[..],
         &(deps.len() as u32).to_le_bytes(),
-        &0u32.to_le_bytes(),
+        &[0; 4],
     ] {
         o.extend_from_slice(s);
     }
@@ -280,24 +240,20 @@ pub fn encode_ndep_table(deps: &[StoreDepRecord]) -> Result<Vec<u8>, SE> {
     }
     Ok(o)
 }
-pub fn decode_ndep_table(bytes: &[u8]) -> Result<Vec<StoreDepRecord>, SE> {
-    let derr = |m| serr(K::DepTableInvalid, m);
-    let hdr = parse_npkg_v3_dep_table_header(bytes).map_err(|e| derr(format!("hdr: {e:?}")))?;
-    (0..hdr.dep_count as usize)
+pub fn decode_ndep_table(b: &[u8]) -> R<V<D>> {
+    use K::DepTableInvalid as E_;
+    let hdr = parse_npkg_v3_dep_table_header(b).ek(E_)?;
+    (0..hdr.dep_count as U)
         .map(|i| {
-            let r = parse_store_dep_record(
-                bytes,
-                (NPKG_DEP_TABLE_HEADER_BYTES as usize) + i * STORE_DEP_RECORD_BYTES,
-            )
-            .map_err(|e| derr(format!("rec {i}: {e:?}")))?;
-            Ok(StoreDepRecord {
+            let r = parse_store_dep_record(b, HDR + i * DR).ek(E_)?;
+            Ok(D {
                 dep_artifact_blake3: cid_to(r.dep_artifact_blake3),
                 dep_abi_id: cid_to(r.dep_abi_id),
             })
         })
         .collect()
 }
-fn cid_from(b: &[u8; 32]) -> ContractId256 {
+fn cid_from(b: &B3) -> ContractId256 {
     let w = |i| read_u64_le(b, i).unwrap_or(0);
     ContractId256 {
         w0: w(0),
@@ -306,7 +262,7 @@ fn cid_from(b: &[u8; 32]) -> ContractId256 {
         w3: w(24),
     }
 }
-fn cid_to(c: ContractId256) -> [u8; 32] {
+fn cid_to(c: ContractId256) -> B3 {
     let mut o = [0u8; 32];
     for (i, w) in [c.w0, c.w1, c.w2, c.w3].into_iter().enumerate() {
         o[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
@@ -314,207 +270,106 @@ fn cid_to(c: ContractId256) -> [u8; 32] {
     o
 }
 pub fn check_hotswap_deps_survive(
-    slot_idx: usize,
-    old_b3: &[u8; 32],
-    new_b3: &[u8; 32],
-    new_deps: &[StoreDepRecord],
-    table_b3s: &[[u8; 32]],
+    i: U,
+    old: &B3,
+    new: &B3,
+    deps: &[D],
+    tbl: &[B3],
 ) -> Result<(), StoreDepCoreError> {
     check_hotswap_dep_not_evicted(
-        slot_idx,
-        cid_from(old_b3),
-        cid_from(new_b3),
-        &new_deps
+        i,
+        cid_from(old),
+        cid_from(new),
+        &deps
             .iter()
             .map(|d| cid_from(&d.dep_artifact_blake3))
-            .collect::<Vec<_>>(),
-        &table_b3s.iter().map(cid_from).collect::<Vec<_>>(),
+            .collect::<V<_>>(),
+        &tbl.iter().map(cid_from).collect::<V<_>>(),
     )
 }
-pub fn check_cas_node_hotswap_subsumption(
-    new_node: &StoreCasNode,
-    old_node: &StoreCasNode,
-) -> Result<(), SE> {
-    schk!(
-        new_node.isa() == old_node.isa(),
-        K::HotswapIsaMismatch,
-        "ISA"
-    );
-    let recs = |n: &StoreCasNode| {
-        n.entries()
-            .iter()
-            .map(StoreCasEntryView::core_record)
-            .collect::<Vec<_>>()
-    };
-    check_store_hotswap_subsumption(&recs(new_node), &recs(old_node))
-        .map_err(|e| SE::from_core(e, "CAS hot-swap"))
+pub fn check_cas_node_hotswap_subsumption(new: &N, old: &N) -> R {
+    ck!(new.isa == old.isa, K::HotswapIsaMismatch);
+    let recs = |n: &N| n.entries.iter().map(|e| e.1).collect::<V<_>>();
+    check_store_hotswap_subsumption(&recs(new), &recs(old)).map_err(fc("swap"))
 }
 sealed_record! {
-    pub struct BaseTableSlot {
-        copy dep_idx: usize,
-        copy base_addr: u64,
-        copy generation: u64,
-        cref node: StoreCasNode,
-        copy region: StoreBaseRegion,
-    }
+    pub struct BaseTableSlot(
+        0 copy dep_idx: U,
+        1 copy base_addr: u64,
+        2 copy generation: u64,
+        3 cref node: N,
+        4 copy region: StoreBaseRegion,
+    )
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ArtifactBaseTableCore {
-    slots: Vec<BaseTableSlot>,
-}
+pub struct ArtifactBaseTableCore(V<Bs>);
 impl ArtifactBaseTableCore {
     pub fn new() -> Self {
-        Self { slots: Vec::new() }
+        Self(V::new())
     }
-    pub fn len(&self) -> usize {
-        self.slots.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
-    pub fn slot(&self, i: usize) -> Option<&BaseTableSlot> {
-        self.slots.get(i)
-    }
-    pub fn slots(&self) -> &[BaseTableSlot] {
-        &self.slots
-    }
-    fn get_slot(&self, i: usize) -> Result<&BaseTableSlot, SE> {
-        self.slots
-            .get(i)
-            .ok_or_else(|| serr(K::InvalidBaseSlotIndex, format!("dep_idx {i}")))
-    }
-    fn regions(&self, skip: Option<usize>) -> Vec<StoreBaseRegion> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| skip != Some(i))
-            .map(|(_, s)| s.region)
-            .collect()
-    }
-    fn check_disjoint(
-        &self,
-        skip: Option<usize>,
-        base_addr: u64,
-        node: &StoreCasNode,
-        lbl: &str,
-    ) -> Result<StoreBaseRegion, SE> {
-        let reg = StoreBaseRegion {
-            base_addr,
-            code_len: node.code_len(),
-            entry_count: node.entry_count(),
+    im! {
+        s;
+        pub len() -> U => s.0.len();
+        pub is_empty() -> B => s.0.is_empty();
+        pub slot(i: U) -> O<&Bs> => s.0.get(i);
+        pub slots() -> &[Bs] => &s.0;
+        get_slot(i: U) -> R<&Bs> => s.0.get(i).ek(K::InvalidBaseSlotIndex);
+        regions(skip: O<U>) -> V<StoreBaseRegion> => s.0.iter().enumerate().filter_map(|(i, x)| (skip != Some(i)).then_some(x.4)).collect();
+        pub table_blake3() -> B3 => {
+            let mut h = H::raw(STORE_TABLE_DIGEST_DOMAIN);
+            h.u32(s.0.len() as u32);
+            for Bs(di, ba, gn, n, rg) in &s.0 {
+                h.u32(*di as u32).u64s(&[*ba, rg.code_len]).u32(rg.entry_count)
+                    .u32(n.isa.wire_id()).u64(*gn).bs(&[&n.artifact_blake3, &n.code_blake3]);
+            }
+            h.fin()
         };
-        let mut regs = self.regions(skip);
-        regs.push(reg);
-        validate_base_table_disjoint_wx(&regs).map_err(|e| SE::from_core(e, lbl))?;
-        Ok(reg)
-    }
-    pub fn register_node(&mut self, base_addr: u64, node: StoreCasNode) -> Result<usize, SE> {
-        let region = self.check_disjoint(None, base_addr, &node, "base W^X")?;
-        let dep_idx = self.slots.len();
-        self.slots.push(BaseTableSlot {
-            dep_idx,
-            base_addr,
-            generation: 1,
-            node,
-            region,
-        });
-        Ok(dep_idx)
-    }
-    pub fn resolve_slot_address(&self, dep_idx: usize, slot_idx: u32) -> Result<u64, SE> {
-        resolve_base_table_slot_addr(&self.regions(None), dep_idx, slot_idx)
-            .map_err(|e| SE::from_core(e, "slot"))
-    }
-    fn commit_swap(
-        &mut self,
-        dep_idx: usize,
-        base_addr: u64,
-        node: StoreCasNode,
-        lbl: &str,
-    ) -> Result<u64, SE> {
-        let old = self.get_slot(dep_idx)?;
-        let generation = old
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| serr(K::LayoutOverflow, "gen"))?;
-        let region = self.check_disjoint(Some(dep_idx), base_addr, &node, lbl)?;
-        validate_base_table_disjoint_wx(&[old.region, region])
-            .map_err(|e| SE::from_core(e, lbl))?;
-        self.slots[dep_idx] = BaseTableSlot {
-            dep_idx,
-            base_addr,
-            generation,
-            node,
-            region,
+        check_disjoint(skip: O<U>, addr: u64, n: &N, l: &str) -> R<StoreBaseRegion> => {
+            let reg = StoreBaseRegion { base_addr: addr, code_len: n.code_len, entry_count: n.entry_count() };
+            let mut rs = s.regions(skip);
+            rs.push(reg);
+            validate_base_table_disjoint_wx(&rs).map_err(fc(l))?;
+            Ok(reg)
         };
-        Ok(generation)
+        pub resolve_slot_address(i: U, slot: u32) -> R<u64> => {
+            resolve_base_table_slot_addr(&s.regions(None), i, slot).map_err(fc("slot"))
+        };
     }
-    pub fn hot_swap_node(&mut self, i: usize, addr: u64, node: StoreCasNode) -> Result<u64, SE> {
-        check_cas_node_hotswap_subsumption(&node, &self.get_slot(i)?.node)?;
-        self.commit_swap(i, addr, node, "hot-swap")
-    }
-    pub fn hot_swap_node_subtype(
-        &mut self,
-        i: usize,
-        addr: u64,
-        node: StoreCasNode,
-        old_cid: &[u8; 32],
-        new_cid: &[u8; 32],
-    ) -> Result<u64, SE> {
-        let old = &self.get_slot(i)?.node;
-        schk!(node.isa() == old.isa(), K::HotswapIsaMismatch, "ISA");
-        let has = |n: &StoreCasNode, c| n.entries().iter().any(|e| ct_root_eq(&e.contract_id(), c));
-        schk!(
-            has(old, old_cid) && has(&node, new_cid),
-            K::HotswapContractMismatch,
-            "cid"
-        );
-        schk!(
-            node.entry_count() >= old.entry_count(),
-            K::HotswapEntryCountShrank,
-            "shrank"
-        );
-        for (oe, ne) in old.entries().iter().zip(node.entries()) {
-            let exp = if ct_root_eq(&oe.contract_id(), old_cid) {
-                new_cid
-            } else {
-                &oe.contract_id()
-            };
-            schk!(
-                ct_root_eq(&ne.contract_id(), exp),
-                K::HotswapContractMismatch,
-                "cid"
-            );
-            schk!(
-                (ne.cap_mask() & !oe.cap_mask()) == 0,
-                K::HotswapCapEscalation,
-                "cap"
-            );
-            schk!(
-                ne.stack_bound_bytes() <= oe.stack_bound_bytes(),
-                K::HotswapStackWidened,
-                "stack"
-            );
-        }
-        self.commit_swap(i, addr, node, "subtype")
-    }
-    pub fn table_blake3(&self) -> [u8; 32] {
-        let mut h = H::raw(STORE_TABLE_DIGEST_DOMAIN);
-        h.u32(self.slots.len() as u32);
-        for BaseTableSlot {
-            dep_idx,
-            base_addr,
-            generation,
-            node,
-            region,
-        } in &self.slots
-        {
-            h.u32(*dep_idx as u32)
-                .u64s(&[*base_addr, region.code_len])
-                .u32(region.entry_count)
-                .u32(node.isa().wire_id())
-                .u64(*generation)
-                .bs(&[&node.artifact_blake3(), &node.code_blake3()]);
-        }
-        h.fin()
+    im! {
+        mut s;
+        commit_swap(i: U, addr: u64, n: N, l: &str) -> R<u64> => {
+            let old = s.get_slot(i)?;
+            let gen = old.2.checked_add(1).ek(K::LayoutOverflow)?;
+            let reg = s.check_disjoint(Some(i), addr, &n, l)?;
+            validate_base_table_disjoint_wx(&[old.4, reg]).map_err(fc(l))?;
+            s.0[i] = Bs(i, addr, gen, n, reg);
+            Ok(gen)
+        };
+        pub register_node(addr: u64, n: N) -> R<U> => {
+            let rg = s.check_disjoint(None, addr, &n, "wx")?;
+            let i = s.0.len();
+            s.0.push(Bs(i, addr, 1, n, rg));
+            Ok(i)
+        };
+        pub hot_swap_node(i: U, addr: u64, n: N) -> R<u64> => {
+            check_cas_node_hotswap_subsumption(&n, &s.get_slot(i)?.3)?;
+            s.commit_swap(i, addr, n, "swap")
+        };
+        pub hot_swap_node_subtype(i: U, addr: u64, n: N, old_c: &B3, new_c: &B3) -> R<u64> => {
+            use K::*;
+            let old = &s.get_slot(i)?.3;
+            let (oe, ne) = (&old.entries, &n.entries);
+            ck!(n.isa == old.isa, HotswapIsaMismatch);
+            let has = |es: &[E], c| es.iter().any(|e| ceq(&e.0, c));
+            ck!(has(oe, old_c) && has(ne, new_c), HotswapContractMismatch);
+            ck!(ne.len() >= oe.len(), HotswapEntryCountShrank);
+            for (o, e) in oe.iter().zip(ne) {
+                let exp = if ceq(&o.0, old_c) { new_c } else { &o.0 };
+                ck!(ceq(&e.0, exp), HotswapContractMismatch);
+                ck!((e.1.cap_mask & !o.1.cap_mask) == 0, HotswapCapEscalation);
+                ck!(e.1.stack_bound_bytes <= o.1.stack_bound_bytes, HotswapStackWidened);
+            }
+            s.commit_swap(i, addr, n, "sub")
+        };
     }
 }

@@ -1,213 +1,131 @@
 #![forbid(unsafe_code)]
-use crate::{evidence::*, recipe::*, resource_bound::*};
-use alloc::{
-    boxed::Box,
-    collections::{BTreeMap as M, BTreeSet as S},
-    format,
-    string::String,
-    vec,
-    vec::Vec,
-};
+use crate::{evidence::*, npkg_core::pub_consts, option_b_dag::t::*, recipe::*, resource_bound::*};
+use alloc::{boxed::Box, format};
 use noble_pcc_elf_core::{admission_core::*, bound_dominance_core::*, linked_window_core::*};
-macro_rules! lstrs {
-    ($($a:ident : $n:ident = $v:literal),* $(,)?) => {
-        $(pub const $n: &str = $v; const $a: &str = $n;)*
-    };
-}
-lstrs!(
-    D_CB: LINKED_CALLEE_BINDING_DIGEST_DOMAIN = "noble-linked-callee-binding/v1",
-    D_AG: LINKED_ADMISSION_DIGEST_DOMAIN = "noble-linked-admission-graph/v1",
-    D_AB: LINKED_ADMISSION_BUNDLE_DIGEST_DOMAIN = "noble-linked-admission-bundle/v1",
+pub_strs!(
+    LINKED_CALLEE_BINDING_DIGEST_DOMAIN => D_CB = "noble-linked-callee-binding/v1",
+    LINKED_ADMISSION_DIGEST_DOMAIN => D_AG = "noble-linked-admission-graph/v1",
+    LINKED_ADMISSION_BUNDLE_DIGEST_DOMAIN => D_AB = "noble-linked-admission-bundle/v1",
 );
-pub const MAX_LINKED_GRAPH_DEPTH: usize = 64;
-macro_rules! isa_bits {
-    ($($n:ident = $v:expr),+ $(,)?) => { $(pub const $n: u32 = $v;)+ };
+pub const MAX_LINKED_GRAPH_DEPTH: U = 64;
+pub_consts! {
+    u32:
+        ISA_MASK_BASELINE_X86_64 = 1,
+        ISA_MASK_POPCNT = 2,
+        ISA_MASK_AVX2 = 4,
+        ISA_MASK_BMI1 = 8,
+        ISA_MASK_BMI2 = 16,
+        ISA_MASK_AVX512F = 32,
+        ISA_MASK_AVX512BW = 64,
+        ISA_PROFILE_BASELINE_X86_64 = 1,
+        ISA_PROFILE_AVX2 = 7,
+        ISA_PROFILE_AVX512 = 127;
 }
-isa_bits!(
-    ISA_MASK_BASELINE_X86_64 = 1,
-    ISA_MASK_POPCNT = 2,
-    ISA_MASK_AVX2 = 4,
-    ISA_MASK_BMI1 = 8,
-    ISA_MASK_BMI2 = 16,
-    ISA_MASK_AVX512F = 32,
-    ISA_MASK_AVX512BW = 64,
-    ISA_PROFILE_BASELINE_X86_64 = 1,
-    ISA_PROFILE_AVX2 = 7,
-    ISA_PROFILE_AVX512 = 127,
+const IB: u32 = 1;
+const MON: &str = E_ADMISSION_MODEL_ONLY_NOT_ADMITTED;
+const OVF: &str = E_BOUND_OVERFLOW;
+pub_codes!(
+    E_LINKED_LEAKAGE_SECRET_TO_PUBLIC => S2P,
+    E_LINKED_LEAKAGE_OBSERVER_MISMATCH => OBS,
+    E_LINKED_LEAKAGE_POLICY_WEAKENED => LP,
+    E_LINKED_LEAKAGE_MISSING_CALLER_ARG_LABELS => MAL,
+    E_LINKED_LEAKAGE_MISSING_CALLEE_CONTRACT => MCC,
+    E_LINKED_LEAKAGE_UNPROVEN => UNP,
+    E_LINKED_NESTED_PLACEMENT_OUT_OF_WINDOW => NPO,
+    E_LINKED_ZERO_PEAK_STACK => ZPS,
+    E_LINKED_DEPENDENCY_CYCLE => CYC,
+    E_LINKED_MISSING_CALLEE => MC,
+    E_LINKED_PLACEMENT_MISMATCH => PM,
+    E_LINKED_CALLEE_SUBSTITUTION => SUB,
+    E_LINKED_CONTRACT_MISMATCH => CM,
+    E_LINKED_MODEL_MISMATCH => MM,
+    E_LINKED_CHECKER_MISMATCH => CK,
+    E_LINKED_ISA_INELIGIBLE => ISA,
+    E_LINKED_STACK_BUDGET_EXCEEDED => SB,
+    E_LINKED_TRANSITIVE_INCOMPATIBLE => TR,
+    E_LINKED_INVALID_IDENTIFIER => ID,
+    E_LINKED_BOUND_WRONG_UNIT => BWU,
 );
-const ISA_B: u32 = ISA_MASK_BASELINE_X86_64;
-macro_rules! lcodes {
-    ($($a:ident = $c:ident),* $(,)?) => {
-        $(pub const $c: &str = stringify!($c); const $a: &str = $c;)*
-    };
+define_coded_error!(LinkedAdmissionError);
+use {
+    BoundExpr as Be, BuiltinCalleeKind as BK, CallableCalleeWitness as Ccw,
+    CalleeLeakageContract as Clc, CallerLeakageContext as Ctx, DeclaredCallSite as Dcs,
+    ExecutionModel as Em, InputDomain as Id, LeakagePolicyEvidence as Lpe,
+    LeakagePolicyKind as Lpk, LinkedAdmissionError as E, LinkedCalleeBindingSpec as Lbs,
+    NestedCalleeLayout as Ncl, ObserverModel as Om, PeakStackFnBinding as Psf, ProvenBound as Pb,
+    ResolvedLinkedCallee as Rlc, SecrecyLabel as Sl, TheoremRef as Tr, ValidatedLinkedGraph as Vlg,
+    VerifiedCallEdge as Vce,
+};
+type R<T = ()> = Result<T, E>;
+fn k<T, I: ToEk<T>>(v: I, c: &'static str) -> R<T> {
+    v.ek(c)
 }
-lcodes!(
-    E_S2P = E_LINKED_LEAKAGE_SECRET_TO_PUBLIC,
-    E_OBS = E_LINKED_LEAKAGE_OBSERVER_MISMATCH,
-    E_LP = E_LINKED_LEAKAGE_POLICY_WEAKENED,
-    E_MAL = E_LINKED_LEAKAGE_MISSING_CALLER_ARG_LABELS,
-    E_MCC = E_LINKED_LEAKAGE_MISSING_CALLEE_CONTRACT,
-    E_UNP = E_LINKED_LEAKAGE_UNPROVEN,
-    E_NPO = E_LINKED_NESTED_PLACEMENT_OUT_OF_WINDOW,
-    E_ZPS = E_LINKED_ZERO_PEAK_STACK,
-    E_CYC = E_LINKED_DEPENDENCY_CYCLE,
-    E_MC = E_LINKED_MISSING_CALLEE,
-    E_PM = E_LINKED_PLACEMENT_MISMATCH,
-    E_SUB = E_LINKED_CALLEE_SUBSTITUTION,
-    E_CM = E_LINKED_CONTRACT_MISMATCH,
-    E_MM = E_LINKED_MODEL_MISMATCH,
-    E_CK = E_LINKED_CHECKER_MISMATCH,
-    E_ISA = E_LINKED_ISA_INELIGIBLE,
-    E_SB = E_LINKED_STACK_BUDGET_EXCEEDED,
-    E_TR = E_LINKED_TRANSITIVE_INCOMPATIBLE,
-    E_ID = E_LINKED_INVALID_IDENTIFIER,
-    E_BWU = E_LINKED_BOUND_WRONG_UNIT,
-);
-const E_OVF: &str = E_BOUND_OVERFLOW;
-const E_MON: &str = E_ADMISSION_MODEL_ONLY_NOT_ADMITTED;
-define_coded_error!(LinkedAdmissionError, fn lerr);
-type LAE = LinkedAdmissionError;
-type B3 = [u8; 32];
-type R<T> = Result<T, LAE>;
-type O<T> = Option<T>;
-type V<T> = Vec<T>;
-type Ctx = CallerLeakageContext;
-type Clc = CalleeLeakageContract;
-type Epb = EntryPreconditionBinding;
-type Efb = ExecFnBinding;
-type Dcs = DeclaredCallSite;
-type Ncl = NestedCalleeLayout;
-type Cls = CallerLinkedSpec;
-type Vce = VerifiedCallEdge;
-type Psf = PeakStackFnBinding;
-type Rlc = ResolvedLinkedCallee;
-type Vlg = ValidatedLinkedGraph;
-type Lbs = LinkedCalleeBindingSpec;
-type Lme = LinkedMemoryEffect;
-type Sl = SecrecyLabel;
-type Om = ObserverModel;
-type Lpk = LeakagePolicyKind;
-type Lpe = LeakagePolicyEvidence;
-type Em = ExecutionModel;
-type Pb = ProvenBound;
-type Be = BoundExpr;
-type Id = InputDomain;
-type Ac = AdmissionCapability;
-type Ccw = CallableCalleeWitness;
-type Asb = AdmissionSlotBinding;
-type Tr = TheoremRef;
-type Cat = ConsumerAuthorityToken;
-type Rp = ReleaseProfile;
-macro_rules! lc {
-    ($c:expr, $k:expr) => {
-        ensure!($c, lerr($k, ""))
-    };
+fn u64v(v: U, c: &'static str) -> R<u64> {
+    k(u64::try_from(v), c)
 }
-macro_rules! lo {
-    ($v:expr, $c:expr) => {
-        match $v {
-            Some(x) => x,
-            None => return Err(lerr($c, "")),
-        }
-    };
+fn usv(v: u64) -> R<U> {
+    k(U::try_from(v), PM)
 }
-fn lr<T, E>(v: Result<T, E>, c: &'static str) -> R<T> {
-    v.map_err(|_| LAE::new(c, ""))
+fn ok_id(s: &str) -> B {
+    is_ascii_graphic_ident(s)
 }
-fn pm<T>(v: O<T>) -> R<T> {
-    Ok(lo!(v, E_PM))
+fn vnp(e: &Be) -> R {
+    Ok(e.validate_no_placeholder()?)
 }
-fn u64v(v: usize, c: &'static str) -> R<u64> {
-    lr(u64::try_from(v), c)
+fn vvd(e: &Be, d: &Id) -> R {
+    Ok(e.validate_vars_declared(d)?)
 }
-fn usv(v: u64) -> R<usize> {
-    lr(usize::try_from(v), E_PM)
+fn mw(d: U, sc: &'static str) -> impl FnOnce(LinkedWindowError) -> E {
+    move |e| map_win(e, d, sc)
 }
 macro_rules! impl_from_err {
-    ($($t:ty),+ $(,)?) => {
-        $(impl From<$t> for LAE {
+    ($($t:ty),+) => {
+        $(impl From<$t> for E {
             fn from(e: $t) -> Self { Self { code: e.code, message: e.message } }
         })+
     };
 }
 impl_from_err!(ResourceBoundError, AdmissionPolicyError);
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BuiltinCalleeKind {
-    Fnv1aHashU8 = 1,
-    Rfc1071CksumU8 = 2,
-    BytesEqAvx512 = 3,
-    MemEqU8 = 4,
-    RespIndexLfAvx512 = 5,
-    RespCtrlScanAvx2 = 6,
-    StoreWorldCallee = 7,
-}
-use BuiltinCalleeKind as BK;
-pub const ALL_BUILTIN_CALLEE_KINDS: [BK; 7] = [
-    BK::Fnv1aHashU8,
-    BK::Rfc1071CksumU8,
-    BK::BytesEqAvx512,
-    BK::MemEqU8,
-    BK::RespIndexLfAvx512,
-    BK::RespCtrlScanAvx2,
-    BK::StoreWorldCallee,
-];
-macro_rules! kind_meta_fns {
-    ($($m:ident : $t:ty = $i:tt),+ $(,)?) => {
-        $(pub const fn $m(self) -> $t { Self::META[(self as usize) - 1].$i })+
+macro_rules! def_bk {
+    ($($v:ident = $n:literal => ($cn:literal, $lc:literal, $isa:expr)),+ $(,)?) => {
+        der_c! {
+            #[repr(u8)]
+            #[derive(PartialOrd, Ord, Hash)]
+            pub enum BuiltinCalleeKind { $($v = $n),+ }
+        }
+        pub const ALL_BUILTIN_CALLEE_KINDS: [BK; 7] = [$(BK::$v),+];
+        impl BK {
+            const META: [(&'static str, &'static str, u32); 7] =
+                [$(($cn, concat!("X86_64", $lc, "Contract"), $isa)),+];
+            cim! {
+                val s;
+                pub canonical_tag() -> u8 => s as u8;
+                pub canonical_name() -> &'static str => Self::META[(s as U) - 1].0;
+                pub lean_contract_ident() -> &'static str => Self::META[(s as U) - 1].1;
+                pub default_required_isa_mask() -> u32 => Self::META[(s as U) - 1].2;
+            }
+        }
     };
 }
-impl BK {
-    const META: [(&'static str, &'static str, u32); 7] = [
-        (
-            "fnv1a_hash_u8",
-            "X86_64CallLinkSem.fnv1aHashU8Contract",
-            ISA_B,
-        ),
-        (
-            "rfc1071_cksum_u8",
-            "X86_64CallLinkSem.rfc1071CksumU8Contract",
-            ISA_B,
-        ),
-        (
-            "bytes_eq_avx512",
-            "X86_64CallLinkSem.bytesEqAvx512Contract",
-            97,
-        ),
-        ("mem_eq_u8", "X86_64MemEqSem.memEqU8Contract", ISA_B),
-        (
-            "resp_index_lf_avx512",
-            "X86_64CallLinkSem.respIndexLfAvx512Contract",
-            ISA_PROFILE_AVX512,
-        ),
-        (
-            "resp_ctrl_scan_avx2",
-            "X86_64ContractSwapSem.byteClassScannerContract",
-            ISA_PROFILE_AVX2,
-        ),
-        (
-            "store_world_callee",
-            "X86_64StoreWorldSem.storeWorldToCalleeContract",
-            ISA_B,
-        ),
-    ];
-    pub const fn canonical_tag(self) -> u8 {
-        self as u8
-    }
-    kind_meta_fns!(
-        canonical_name: &'static str = 0,
-        lean_contract_ident: &'static str = 1,
-        default_required_isa_mask: u32 = 2,
-    );
-}
+def_bk!(
+    Fnv1aHashU8 = 1 => ("fnv1a_hash_u8", "CallLinkSem.fnv1aHashU8", IB),
+    Rfc1071CksumU8 = 2 => ("rfc1071_cksum_u8", "CallLinkSem.rfc1071CksumU8", IB),
+    BytesEqAvx512 = 3 => ("bytes_eq_avx512", "CallLinkSem.bytesEqAvx512", 97),
+    MemEqU8 = 4 => ("mem_eq_u8", "MemEqSem.memEqU8", IB),
+    RespIndexLfAvx512 = 5 => ("resp_index_lf_avx512", "CallLinkSem.respIndexLfAvx512", 127),
+    RespCtrlScanAvx2 = 6 => ("resp_ctrl_scan_avx2", "ContractSwapSem.byteClassScanner", 7),
+    StoreWorldCallee = 7 => ("store_world_callee", "StoreWorldSem.storeWorldToCallee", IB),
+);
 macro_rules! tagged_u8_enum {
     ($(pub enum $ty:ident { $($v:ident = $n:literal),+ $(,)? })+) => {
         $(
-            #[repr(u8)]
-            #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-            pub enum $ty { $($v = $n),+ }
+            der_c! {
+                #[repr(u8)]
+                #[derive(PartialOrd, Ord, Hash)]
+                pub enum $ty { $($v = $n),+ }
+            }
             impl $ty {
-                pub const fn canonical_tag(self) -> u8 { self as u8 }
+                cim!(val s; pub canonical_tag() -> u8 => s as u8);
             }
         )+
     };
@@ -234,16 +152,16 @@ impl_str_enum!(ObserverModel, as_str {
 const fn rank(p: Lpk) -> u8 {
     p.observer_and_rank().1
 }
-pub_structs! {
+pub_tup! {
     pub struct CallerLeakageContext {
         observer_model: Om,
         required_policy: Lpk,
-        allow_callee_declassification: bool,
+        allow_callee_declassification: B,
     }
     pub struct CalleeLeakageContract {
         arg_labels: V<Sl>,
         output_label: Sl,
-        permitted_declassification: bool,
+        permitted_declassification: B,
         observer_model: Om,
         policy_kind: Lpk,
         non_evasion_theorem: Tr,
@@ -264,7 +182,7 @@ pub_structs! {
         invocation_count: Be,
     }
     pub struct NestedCalleeLayout {
-        caller_code_len: usize,
+        caller_code_len: U,
         local_frame_bytes: u64,
         local_non_call_insns: Be,
         call_sites: V<Dcs>,
@@ -285,14 +203,14 @@ pub_structs! {
         bound_theorem_ref: String,
         caller_isa_mask: u32,
         target_isa_mask: u32,
-        caller_code_len: usize,
+        caller_code_len: U,
         linked_image_bytes: V<u8>,
         call_sites: V<Dcs>,
         leakage_context: O<Ctx>,
-        statement_authority: Cat,
+        statement_authority: ConsumerAuthorityToken,
     }
     pub struct VerifiedCallEdge {
-        depth: usize,
+        depth: U,
         call_insn_offset: u64,
         resolved_global_target: u64,
         callee_import_id: B3,
@@ -302,54 +220,45 @@ pub_structs! {
     }
 }
 macro_rules! def_spec_and_delegates {
-    ($($k:ident $f:ident : $t:ty $(=> $r:ty)?),+ $(,)?) => {
-        #[derive(Clone, Debug, PartialEq, Eq)]
-        pub struct LinkedCalleeBindingSpec { $(pub $f: $t,)+ }
+    ($($k:tt $f:ident : $t:ty $(=> $r:ty)?),+ $(,)?) => {
+        pub_tup! { pub struct LinkedCalleeBindingSpec { $($f: $t,)+ } }
         impl Rlc { $(def_spec_and_delegates!(@g $k $f : $t $(=> $r)?);)+ }
     };
-    (@g copy $f:ident : $t:ty) => { pub const fn $f(&self) -> $t { self.spec.$f } };
-    (@g ref $f:ident : $t:ty) => { pub fn $f(&self) -> &$t { &self.spec.$f } };
-    (@g ref $f:ident : $t:ty => $r:ty) => { pub fn $f(&self) -> &$r { &self.spec.$f } };
-    (@g opt $f:ident : $t:ty => $r:ty) => { pub fn $f(&self) -> O<&$r> { self.spec.$f.as_ref() } };
+    (@g c $f:ident : $t:ty) => { pub const fn $f(&self) -> $t { self.0.$f } };
+    (@g r $f:ident : $t:ty) => { pub fn $f(&self) -> &$t { &self.0.$f } };
+    (@g r $f:ident : $t:ty => $r:ty) => { pub fn $f(&self) -> &$r { &self.0.$f } };
+    (@g o $f:ident : $t:ty => $r:ty) => { pub fn $f(&self) -> O<&$r> { self.0.$f.as_ref() } };
 }
 def_spec_and_delegates!(
-    copy kind: BK,
-    copy arity: usize,
-    ref lean_contract_ident: String => str,
-    ref lean_linked_callee_ident: String => str,
-    ref entry_precondition: Epb,
-    copy target_offset: u64,
-    ref placed_bytes: V<u8> => [u8],
-    copy placed_bytes_blake3: B3,
-    copy contract_id: B3,
-    copy sw_import_id: B3,
-    copy ssa_blake3: B3,
-    copy memory_effect: Lme,
-    copy abi_id: B3,
-    ref exec_fn: Efb,
-    ref peak_stack_fn: Psf,
-    copy required_isa_mask: u32,
-    opt leakage_contract: O<Clc> => Clc,
-    opt nested_layout: O<Ncl> => Ncl,
+    c kind: BK,
+    c arity: U,
+    r lean_contract_ident: String => str,
+    r lean_linked_callee_ident: String => str,
+    r entry_precondition: EntryPreconditionBinding,
+    c target_offset: u64,
+    r placed_bytes: V<u8> => [u8],
+    c placed_bytes_blake3: B3,
+    c contract_id: B3,
+    c sw_import_id: B3,
+    c ssa_blake3: B3,
+    c memory_effect: LinkedMemoryEffect,
+    c abi_id: B3,
+    r exec_fn: ExecFnBinding,
+    r peak_stack_fn: Psf,
+    c required_isa_mask: u32,
+    o leakage_contract: O<Clc> => Clc,
+    o nested_layout: O<Ncl> => Ncl,
 );
 fn h_sl(h: &mut H, ls: &[Sl]) {
     h.list(ls, |h, l| {
         h.b(*l as u8);
     });
 }
-impl Clc {
-    fn hash_into(&self, h: &mut H) {
-        let Self {
-            arg_labels: al,
-            output_label: ol,
-            permitted_declassification: pd,
-            observer_model: om,
-            policy_kind: pk,
-            non_evasion_theorem: nt,
-        } = self;
-        h_sl(h, al);
-        h.u(&[*ol as u8, u8::from(*pd), *om as u8]);
-        nt.hash_labeled(h, pk.as_str());
+impl Hi for Clc {
+    fn hi(&self, h: &mut H) {
+        let (a, o, d, m, k, t) = self.tup();
+        h_sl(h, a);
+        h.u(&[*o as u8, u8::from(*d), *m as u8]).hl(k.as_str(), t);
     }
 }
 pub fn check_call_site_leakage_compatibility(
@@ -358,86 +267,38 @@ pub fn check_call_site_leakage_compatibility(
     ct: &Clc,
     prov: O<&Lpe>,
 ) -> R<Sl> {
-    let (
-        Ctx {
-            observer_model: co,
-            required_policy: rp,
-            allow_callee_declassification: ad,
-        },
-        Clc {
-            arg_labels: ea,
-            output_label: out,
-            permitted_declassification: pd,
-            observer_model: eo,
-            policy_kind: pk,
-            non_evasion_theorem: _,
-        },
-    ) = (cctx, ct);
-    lc!(eo == co, E_OBS);
-    lc!(cargs.len() == ea.len(), E_LP);
-    for (c, e) in cargs.iter().zip(ea) {
-        lc!(!(matches!(c, Sl::Secret) && matches!(e, Sl::Public)), E_S2P);
-    }
-    let any_s = cargs.contains(&Sl::Secret) || ea.contains(&Sl::Secret);
-    lc!(
-        !(matches!(eo, Om::PublicOnly) && any_s)
+    use Sl::*;
+    let ((co, rp, ad), (ea, out, pd, eo, pk, _)) = (cctx.tup(), ct.tup());
+    ck!(eo == co, OBS);
+    ck!(cargs.len() == ea.len(), LP);
+    ck!(!cargs.iter().zip(ea).any(|x| x == (&Secret, &Public)), S2P);
+    let any_s = cargs.contains(&Secret) || ea.contains(&Secret);
+    ck!(
+        !(*eo == Om::PublicOnly && any_s)
             && rank(*pk) >= rank(*rp)
             && !(*pd && !*ad)
-            && !(any_s && matches!(out, Sl::Public) && !*pd),
-        E_LP
+            && !(any_s && *out == Public && !*pd),
+        LP
     );
-    match prov {
-        Some(Lpe {
-            policy: p,
-            theorem_ref: _,
-        }) => lc!(rank(*p) >= rank(*pk) && rank(*p) >= rank(*rp), E_LP),
-        None if any_s || !matches!(eo, Om::PublicOnly) => return Err(lerr(E_LP, "")),
-        None => {}
+    if let Some(l) = prov {
+        ck!(rank(l.policy) >= rank(*pk).max(rank(*rp)), LP);
+    } else {
+        ck!(!any_s && *eo == Om::PublicOnly, LP);
     }
     Ok(*out)
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PeakStackFnBinding {
-    Concrete {
-        fn_name: String,
-        soundness_theorem: Tr,
-        static_peak_stack_bytes: u64,
-    },
-    FakeZeroStub,
+der_eq! {
+    pub enum PeakStackFnBinding {
+        Concrete {
+            fn_name: String,
+            soundness_theorem: Tr,
+            static_peak_stack_bytes: u64,
+        },
+        FakeZeroStub,
+    }
 }
-impl Psf {
-    fn validate(&self, k: BK, ws: u64) -> R<u64> {
-        let Self::Concrete {
-            fn_name: n,
-            soundness_theorem: _,
-            static_peak_stack_bytes: s,
-        } = self
-        else {
-            return Err(lerr(E_ZPS, ""));
-        };
-        lc!(
-            is_ascii_graphic_ident(n)
-                && !["zero", "const_zero", "fake_zero"]
-                    .iter()
-                    .any(|&b| n.eq_ignore_ascii_case(b))
-                && !(*s == 0 && (ws > 0 || matches!(k, BK::StoreWorldCallee))),
-            E_ZPS
-        );
-        lc!(*s != u64::MAX, E_OVF);
-        lc!(*s >= ws, E_SB);
-        Ok(*s)
-    }
-    pub const fn static_peak_stack_bytes(&self) -> O<u64> {
-        match self {
-            Self::Concrete {
-                fn_name: _,
-                soundness_theorem: _,
-                static_peak_stack_bytes: s,
-            } => Some(*s),
-            Self::FakeZeroStub => None,
-        }
-    }
-    fn hash_into(&self, h: &mut H) {
+impl Hi for Psf {
+    fn hi(&self, h: &mut H) {
         match self {
             Self::FakeZeroStub => {
                 h.b(0);
@@ -445,334 +306,182 @@ impl Psf {
             Self::Concrete {
                 fn_name: n,
                 soundness_theorem: t,
-                static_peak_stack_bytes: s,
+                static_peak_stack_bytes: x,
             } => {
-                h.b(1);
-                t.hash_labeled(h, n);
-                h.u64(*s);
+                h.b(1).hl(n, t).u64(*x);
             }
         }
     }
 }
+impl Psf {
+    cim!(s; pub static_peak_stack_bytes() -> O<u64> => match s {
+        Self::Concrete { fn_name: _, soundness_theorem: _, static_peak_stack_bytes: x } => Some(*x),
+        Self::FakeZeroStub => None,
+    });
+    im!(s; validate(k: BK, ws: u64) -> R<u64> => {
+        let Self::Concrete { fn_name: n, soundness_theorem: _, static_peak_stack_bytes: x } = s else {
+            return Err(E::ke(ZPS));
+        };
+        ck!(ok_id(n)
+            && !["zero", "const_zero", "fake_zero"].iter().any(|&b| n.eq_ignore_ascii_case(b))
+            && !(*x == 0 && (ws > 0 || k == BK::StoreWorldCallee)), ZPS);
+        ck!(*x != u64::MAX, OVF);
+        ck!(*x >= ws, SB);
+        Ok(*x)
+    });
+}
 sealed_record! {
-    pub struct ResolvedLinkedCallee {
-        raw spec: Lbs,
-        copy static_peak_stack_bytes: u64,
-        ref inclusive_bound: Pb,
-        ref execution_model: Em,
-        copy checker_digest: B3,
-        opt callee_proven_leakage: O<Lpe> => Lpe,
-        copy callee_witness_blake3: B3,
-        copy binding_blake3: B3,
-    }
+    pub struct ResolvedLinkedCallee(
+        0 raw spec: Lbs,
+        1 copy static_peak_stack_bytes: u64,
+        2 ref inclusive_bound: Pb,
+        3 ref execution_model: Em,
+        4 copy checker_digest: B3,
+        5 opt callee_proven_leakage: O<Lpe> => Lpe,
+        6 copy callee_witness_blake3: B3,
+        7 copy binding_blake3: B3,
+    )
 }
 impl Rlc {
     pub fn from_callee_witness(w: &Ccw, spec: Lbs) -> R<Self> {
-        let (ids, props, em, s) = (
-            w.identities(),
-            w.properties(),
-            w.execution_model().clone(),
-            &spec,
+        use {AccountingRule::*, ResourceUnit::*};
+        let (ids, props, em) = (w.identities(), w.properties(), w.execution_model().clone());
+        let (kk, ar, lc, ll, ep, to, pbs, pb3, ci, si, ss, _me, ab, ef, ps, ri, lkc, nl) =
+            spec.tup();
+        let ((ld, _, pd), cd) = (ep.tup(), ids.checker_digest);
+        ck!(!em.is_model_only(), MON);
+        ck!(nz32(&cd), CK);
+        ck!([lc, ll, ld, &ef.fn_name].iter().all(|x| ok_id(x)), ID);
+        ck!(
+            [pd, ci, si, ab].into_iter().all(nz32) && *ss == ids.source_ssa_blake3,
+            CM
         );
-        let cd = ids.checker_digest;
-        lc!(!em.is_model_only(), E_MON);
-        lc!(nz32(&cd), E_CK);
-        lc!(
-            [
-                &s.lean_contract_ident,
-                &s.lean_linked_callee_ident,
-                &s.entry_precondition.lean_def_name,
-                &s.exec_fn.fn_name,
-            ]
-            .iter()
-            .all(|x| is_ascii_graphic_ident(x)),
-            E_ID
-        );
-        lc!(
-            [
-                &s.entry_precondition.pre_digest_blake3,
-                &s.contract_id,
-                &s.sw_import_id,
-                &s.abi_id,
-            ]
-            .iter()
-            .all(|x| nz32(x))
-                && s.ssa_blake3 == ids.source_ssa_blake3,
-            E_CM
-        );
-        lc!(!s.placed_bytes.is_empty(), E_SUB);
-        pm(s.target_offset
-            .checked_add(u64v(s.placed_bytes.len(), E_OVF)?))?;
-        let b3 = blake3_bytes(&s.placed_bytes);
-        lc!(
-            b3 == s.placed_bytes_blake3 && b3 == ids.artifact_blake3,
-            E_SUB
-        );
-        let sb = lo!(props.final_memory.stack_bound.as_established(), E_ZPS);
-        let ws = eval_u64(sb.expr(), sb.input_domain(), MB::Max, E_SB)?;
+        ck!(!pbs.is_empty(), SUB);
+        k(to.checked_add(u64v(pbs.len(), OVF)?), PM)?;
+        let b3 = blake3_bytes(pbs);
+        ck!(b3 == *pb3 && b3 == ids.artifact_blake3, SUB);
+        let sb = k(props.final_memory.stack_bound.as_established(), ZPS)?;
+        let ws = eval_u64(sb.expr(), sb.input_domain(), true, SB)?;
         let (peak, ib, cpl) = (
-            s.peak_stack_fn.validate(s.kind, ws)?,
+            ps.validate(*kk, ws)?,
             w.proven_bound().clone(),
             props.leakage.clone(),
         );
-        lc!(
-            ib.unit() == ResourceUnit::InclusiveNativeInstructions
-                && ib.accounting_rule() == AccountingRule::InclusiveNativeInsnCount,
-            E_BWU
+        ck!(
+            ib.unit() == InclusiveNativeInstructions
+                && ib.accounting_rule() == InclusiveNativeInsnCount,
+            BWU
         );
-        let rq = s.kind.default_required_isa_mask();
-        lc!((s.required_isa_mask & rq) == rq, E_ISA);
-        if let Some(ref c) = s.leakage_contract {
-            lc!(
-                c.arg_labels.len() == s.arity
-                    && (!c.arg_labels.contains(&Sl::Secret) || cpl.is_some()),
-                E_LP
+        let rq = kk.default_required_isa_mask();
+        ck!((*ri & rq) == rq, ISA);
+        if let Some(c) = lkc {
+            ck!(
+                c.arg_labels.len() == *ar && (!c.arg_labels.contains(&Sl::Secret) || cpl.is_some()),
+                LP
             );
         }
-        if let Some(ref n) = s.nested_layout {
-            lc!(matches!(s.kind, BK::StoreWorldCallee), E_TR);
-            lc!(
-                n.caller_code_len != 0 && n.caller_code_len <= s.placed_bytes.len(),
-                E_PM
-            );
-            n.local_non_call_insns.validate_no_placeholder()?;
-            n.call_sites
-                .iter()
-                .try_for_each(|c| c.invocation_count.validate_no_placeholder())?;
-            if let Some(ref sub) = n.leakage_context {
-                let er = cpl.as_ref().map(|e| rank(e.policy));
-                let lt = s.leakage_contract.as_ref().map(|c| {
+        if let Some(n) = nl {
+            let (ccl, _, lnc, cs, lctx) = n.tup();
+            ck!(*kk == BK::StoreWorldCallee, TR);
+            ck!(*ccl != 0 && *ccl <= pbs.len(), PM);
+            vnp(lnc)?;
+            cs.iter().try_for_each(|c| vnp(&c.invocation_count))?;
+            if let Some(sub) = lctx {
+                let ((so, sr, sd), er) = (sub.tup(), cpl.as_ref().map(|e| rank(e.policy)));
+                let (lo, lr, ld_) = lkc.as_ref().map_or((0, 0, false), |c| {
                     (
                         c.observer_model as u8,
                         rank(c.policy_kind),
                         c.permitted_declassification,
                     )
                 });
-                let (lo_, lr_, ld) = lt.unwrap_or_default();
                 check_witness_leakage_coherence(
-                    sub.observer_model as u8,
-                    rank(sub.required_policy),
-                    sub.allow_callee_declassification,
+                    *so as u8,
+                    rank(*sr),
+                    *sd,
                     er.is_some(),
                     er.unwrap_or(0),
-                    lt.is_some(),
-                    lo_,
-                    lr_,
-                    ld,
+                    lkc.is_some(),
+                    lo,
+                    lr,
+                    ld_,
                 )
                 .map_err(map_leak)?;
             }
         }
-        let mut out = Self {
+        let mut out = Self(
             spec,
-            static_peak_stack_bytes: peak,
-            inclusive_bound: ib,
-            execution_model: em,
-            checker_digest: cd,
-            callee_proven_leakage: cpl,
-            callee_witness_blake3: w.callee_witness_blake3(),
-            binding_blake3: [0u8; 32],
-        };
-        out.binding_blake3 = out.compute_binding_blake3();
+            peak,
+            ib,
+            em,
+            cd,
+            cpl,
+            w.callee_witness_blake3(),
+            [0; 32],
+        );
+        out.7 = out.compute_binding_blake3();
         Ok(out)
     }
-    fn compute_binding_blake3(&self) -> B3 {
-        let Self {
-            spec:
-                Lbs {
-                    kind: k,
-                    arity: a,
-                    lean_contract_ident: lc,
-                    lean_linked_callee_ident: ll,
-                    entry_precondition:
-                        Epb {
-                            lean_def_name: ld,
-                            nonvacuous_theorem: nv,
-                            pre_digest_blake3: pd,
-                        },
-                    target_offset: to,
-                    placed_bytes: _,
-                    placed_bytes_blake3: pb,
-                    contract_id: ci,
-                    sw_import_id: si,
-                    ssa_blake3: ss,
-                    memory_effect: me,
-                    abi_id: ab,
-                    exec_fn:
-                        Efb {
-                            fn_name: f,
-                            soundness_theorem: st,
-                        },
-                    peak_stack_fn: ps,
-                    required_isa_mask: ri,
-                    leakage_contract: lkc,
-                    nested_layout: nl,
-                },
-            static_peak_stack_bytes: sp,
-            inclusive_bound: ib,
-            execution_model: em,
-            checker_digest: cd,
-            callee_proven_leakage: cp,
-            callee_witness_blake3: cw,
-            binding_blake3: _,
-        } = self;
-        let mut h = H::dom(D_CB);
-        h.u(&[*k as u8, *me as u8]).u64(*a as u64).ls(lc).ls(ll);
-        nv.hash_labeled(&mut h, ld);
-        h.u(pd).u64(*to).bs(&[pb, ci, si, ss, ab]);
-        st.hash_labeled(&mut h, f);
-        ps.hash_into(&mut h);
-        h.u64(*sp)
-            .bs(&[&ib.digest_blake3(), &em.digest_blake3(), cd])
-            .u32(*ri)
-            .opt(lkc.as_ref(), |h, x| x.hash_into(h))
-            .opt(
-                cp.as_ref(),
-                |h,
-                 Lpe {
-                     policy: p,
-                     theorem_ref: t,
-                 }| t.hash_labeled(h, p.as_str()),
-            )
-            .u(cw)
-            .opt(
-                nl.as_ref(),
-                |h,
-                 Ncl {
-                     caller_code_len: c,
-                     local_frame_bytes: lf,
-                     local_non_call_insns: ln,
-                     call_sites: cs,
-                     leakage_context: lx,
-                 }| {
-                    h.u64s(&[*c as u64, *lf])
-                        .ls(&ln.to_canonical_json())
-                        .opt(
-                            lx.as_ref(),
-                            |h,
-                             Ctx {
-                                 observer_model: o,
-                                 required_policy: r,
-                                 allow_callee_declassification: d,
-                             }| {
-                                h.u(&[*o as u8, u8::from(*d)]).ls(r.as_str());
-                            },
-                        )
-                        .list(
-                            cs,
-                            |h,
-                             Dcs {
-                                 call_insn_offset: o,
-                                 callee_import_id: i,
-                                 expected_contract_id: c,
-                                 expected_abi_id: a,
-                                 expected_target_offset: t,
-                                 caller_arg_labels: l,
-                                 invocation_count: n,
-                             }| {
-                                h.u64(*o)
-                                    .bs(&[i, c, a])
-                                    .u64(*t)
-                                    .opt(l.as_ref(), |h, ls| h_sl(h, ls))
-                                    .ls(&n.to_canonical_json());
-                            },
-                        );
-                },
-            )
+    im!(s; compute_binding_blake3() -> B3 => {
+        let Self(sp, spk, ib, em, cd, cp, cw, _) = s;
+        let (kk, a, lc, ll, ep, to, _, pb, ci, si, ss, me, ab, ef, ps, ri, lkc, nl) = sp.tup();
+        let ((ld, nv, pd), (f, st)) = (ep.tup(), ef.tup());
+        H::dom(D_CB)
+            .u(&[*kk as u8, *me as u8]).u64(*a as u64).ls(lc).ls(ll).hl(ld, nv)
+            .u(pd).u64(*to).bs(&[pb, ci, si, ss, ab]).hl(f, st).hi(ps)
+            .u64(*spk).bs(&[&ib.digest_blake3(), &em.digest_blake3(), cd]).u32(*ri)
+            .oh(lkc.as_ref()).oh(cp.as_ref()).u(cw)
+            .opt(nl.as_ref(), |h, n| {
+                let (c, lf, ln, cs, lx) = n.tup();
+                h.u64s(&[*c as u64, *lf]).ls(&ln.to_canonical_json())
+                    .opt(lx.as_ref(), |h, x| { let (o, r, d) = x.tup(); h.u(&[*o as u8, u8::from(*d)]).ls(r.as_str()); })
+                    .list(cs, |h, d| {
+                        let (o, i, c, a, t, l, n) = d.tup();
+                        h.u64(*o).bs(&[i, c, a]).u64(*t).opt(l.as_ref(), |h, ls| h_sl(h, ls)).ls(&n.to_canonical_json());
+                    });
+            })
             .fin()
-    }
+    });
 }
 sealed_record! {
-    pub struct ValidatedLinkedGraph {
-        ref caller_name: String => str,
-        copy caller_ssa_blake3: B3,
-        copy caller_contract_id: B3,
-        copy caller_abi_id: B3,
-        copy caller_spec_id: O<B3>,
-        ref execution_model: Em,
-        copy checker_digest: B3,
-        copy caller_code_len: usize,
-        copy caller_code_blake3: B3,
-        copy linked_image_len: usize,
-        copy linked_image_blake3: B3,
-        ref direct_callees: V<Rlc> => [Rlc],
-        ref transitive_topo_order: V<B3> => [B3],
-        ref verified_edges: V<Vce> => [Vce],
-        copy effective_isa_mask: u32,
-        copy target_isa_mask: u32,
-        ref composed_inclusive_bound: Pb,
-        copy composed_stack_bytes: u64,
-        ref composed_stack_bound: Pb,
-        copy max_stack_bytes: u64,
-        copy leakage_checked: bool,
-        copy graph_blake3: B3,
-    }
+    pub struct ValidatedLinkedGraph(
+        0 ref caller_name: String => str,
+        1 copy caller_ssa_blake3: B3,
+        2 copy caller_contract_id: B3,
+        3 copy caller_abi_id: B3,
+        4 copy caller_spec_id: O<B3>,
+        5 ref execution_model: Em,
+        6 copy checker_digest: B3,
+        7 copy caller_code_len: U,
+        8 copy caller_code_blake3: B3,
+        9 copy linked_image_len: U,
+        10 copy linked_image_blake3: B3,
+        11 ref direct_callees: V<Rlc> => [Rlc],
+        12 ref transitive_topo_order: V<B3> => [B3],
+        13 ref verified_edges: V<Vce> => [Vce],
+        14 copy effective_isa_mask: u32,
+        15 copy target_isa_mask: u32,
+        16 ref composed_inclusive_bound: Pb,
+        17 copy composed_stack_bytes: u64,
+        18 ref composed_stack_bound: Pb,
+        19 copy max_stack_bytes: u64,
+        20 copy leakage_checked: B,
+        21 copy graph_blake3: B3,
+    )
 }
 impl Vlg {
-    fn compute_graph_blake3(&self) -> B3 {
-        let Self {
-            caller_name: n,
-            caller_ssa_blake3: s,
-            caller_contract_id: c,
-            caller_abi_id: a,
-            caller_spec_id: p,
-            execution_model: m,
-            checker_digest: d,
-            caller_code_len: l,
-            caller_code_blake3: cb,
-            linked_image_len: il,
-            linked_image_blake3: ib,
-            direct_callees: dc,
-            transitive_topo_order: to,
-            verified_edges: ve,
-            effective_isa_mask: ei,
-            target_isa_mask: ti,
-            composed_inclusive_bound: ci,
-            composed_stack_bytes: cs,
-            composed_stack_bound: ct,
-            max_stack_bytes: ms,
-            leakage_checked: lc,
-            graph_blake3: _,
-        } = self;
-        H::dom(D_AG)
-            .ls(n)
-            .bs(&[s, c, a])
-            .opt32(p.as_ref())
-            .bs(&[&m.digest_blake3(), d])
-            .u64(*l as u64)
-            .u(cb)
-            .u64(*il as u64)
-            .u(ib)
-            .list(dc, |h, x| {
-                h.u(&x.binding_blake3);
+    im!(s; compute_graph_blake3() -> B3 => {
+        let Self(n, ss, c, a, p, m, d, l, cb, il, ib, dc, to, ve, ei, ti, ci, cs, ct, ms, lc, _) = s;
+        H::dom(D_AG).ls(n).bs(&[ss, c, a]).oh(p.as_ref()).bs(&[&m.digest_blake3(), d])
+            .u64(*l as u64).u(cb).u64(*il as u64).u(ib)
+            .list(dc, |h, x| { h.u(&x.7); })
+            .list(to, |h, x| { h.u(x); })
+            .list(ve, |h, e| {
+                let (d, o, t, i, c, b, kk) = e.tup();
+                h.u64s(&[*d as u64, *o, *t]).bs(&[i, c, b, &[*kk as u8]]);
             })
-            .list(to, |h, x| {
-                h.u(x);
-            })
-            .list(
-                ve,
-                |h,
-                 Vce {
-                     depth: d,
-                     call_insn_offset: o,
-                     resolved_global_target: t,
-                     callee_import_id: i,
-                     callee_contract_id: c,
-                     callee_binding_blake3: b,
-                     callee_kind: k,
-                 }| {
-                    h.u64s(&[*d as u64, *o, *t]).bs(&[i, c, b, &[*k as u8]]);
-                },
-            )
-            .u32(*ei)
-            .u32(*ti)
-            .u(&ci.digest_blake3())
-            .u64(*cs)
-            .u(&ct.digest_blake3())
-            .u64(*ms)
-            .b(u8::from(*lc))
-            .fin()
-    }
+            .u32(*ei).u32(*ti).u(&ci.digest_blake3()).u64(*cs).u(&ct.digest_blake3()).u64(*ms).fl(*lc).fin()
+    });
 }
 fn sum_terms(mut ts: V<Be>) -> Be {
     if ts.len() == 1 {
@@ -783,53 +492,32 @@ fn sum_terms(mut ts: V<Be>) -> Be {
 }
 pub struct ConsumerLinkedGraph;
 impl ConsumerLinkedGraph {
-    pub fn derive_and_bind(caller: &Cls, catalog: &M<B3, Rlc>) -> R<Vlg> {
-        let Cls {
-            caller_name: cn,
-            caller_ssa_blake3: ss,
-            caller_contract_id: ci,
-            caller_abi_id: ab,
-            caller_spec_id: sp,
-            execution_model: m,
-            checker_digest: ck,
-            caller_frame_bytes: fb,
-            max_stack_bytes: ms,
-            caller_non_call_insns: nc,
-            input_domain: dm,
-            bound_theorem_ref: tr,
-            caller_isa_mask: im,
-            target_isa_mask: tm,
-            caller_code_len: cl,
-            linked_image_bytes: ig,
-            call_sites: cs,
-            leakage_context: lx,
-            statement_authority: au,
-        } = caller;
-        lc!(
-            is_ascii_graphic_ident(cn) && is_ascii_graphic_ident(tr),
-            E_ID
-        );
-        lc!(!m.is_model_only(), E_MON);
-        lc!(nz32(ck), E_CK);
-        lc!(au.is_consumer_owned() && nz32(&au.statement_blake3()), E_CM);
-        lc!(*cl != 0 && *cl <= ig.len(), E_PM);
+    pub fn derive_and_bind(caller: &CallerLinkedSpec, catalog: &M<B3, Rlc>) -> R<Vlg> {
+        use {AccountingRule::*, ResourceUnit::*};
+        let (cn, ss, ci, ab, sp, m, chk, fb, ms, nc, dm, tr, im_, tm, cl, ig, cs, lx, au) =
+            caller.tup();
+        ck!(ok_id(cn) && ok_id(tr), ID);
+        ck!(!m.is_model_only(), MON);
+        ck!(nz32(chk), CK);
+        ck!(au.is_consumer_owned() && nz32(&au.statement_blake3()), CM);
+        ck!(*cl != 0 && *cl <= ig.len(), PM);
         dm.validate()?;
-        nc.validate_no_placeholder()?;
-        nc.validate_vars_declared(dm)?;
-        let mut ctx = DfsCtx {
-            rssa: *ss,
-            rmod: m,
-            rchk: *ck,
-            rdom: dm,
-            img: ig,
-            cat: catalog,
-            ing: S::from([*ss]),
-            vis: S::new(),
-            topo: V::new(),
-            edges: V::new(),
-            isa: *im,
-            lok: lx.is_some(),
-        };
+        vnp(nc)?;
+        vvd(nc, dm)?;
+        let mut ctx = DfsCtx(
+            *ss,
+            m,
+            *chk,
+            dm,
+            ig,
+            catalog,
+            S::from([*ss]),
+            S::new(),
+            V::new(),
+            V::new(),
+            *im_,
+            lx.is_some(),
+        );
         let (dc, ts, msk) = verify_batch(
             &mut ctx,
             Win(1, 0, *cl, ig.len()),
@@ -837,132 +525,122 @@ impl ConsumerLinkedGraph {
             cs,
             lx.as_ref(),
             None,
-            E_SB,
+            SB,
         )?;
-        lc!((*tm & ctx.isa) == ctx.isa, E_ISA);
+        ck!((*tm & ctx.10) == ctx.10, ISA);
         let ib = Pb::new(
-            ResourceUnit::InclusiveNativeInstructions,
+            InclusiveNativeInstructions,
             dm.clone(),
             sum_terms(ts),
             m.clone(),
-            AccountingRule::InclusiveNativeInsnCount,
+            InclusiveNativeInsnCount,
             tr.clone(),
         )?;
         chk_no_u64_ovf(&ib)?;
-        let sbb = check_composed_stack_budget(*fb, msk, *ms).map_err(|e| map_win(e, 1, E_SB))?;
+        let sbb = check_composed_stack_budget(*fb, msk, *ms).map_err(mw(1, SB))?;
         let sb = Pb::new(
-            ResourceUnit::StackBytes,
+            StackBytes,
             Id::new("static_linked_stack", M::new())?,
             Be::Const(sbb),
             m.clone(),
-            AccountingRule::StaticPeakStackBytes,
+            StaticPeakStackBytes,
             format!("{tr}_stack"),
         )?;
-        let mut g = Vlg {
-            caller_name: cn.clone(),
-            caller_ssa_blake3: *ss,
-            caller_contract_id: *ci,
-            caller_abi_id: *ab,
-            caller_spec_id: *sp,
-            execution_model: m.clone(),
-            checker_digest: *ck,
-            caller_code_len: *cl,
-            caller_code_blake3: blake3_bytes(&ig[..*cl]),
-            linked_image_len: ig.len(),
-            linked_image_blake3: blake3_bytes(ig),
-            direct_callees: dc,
-            transitive_topo_order: ctx.topo,
-            verified_edges: ctx.edges,
-            effective_isa_mask: ctx.isa,
-            target_isa_mask: *tm,
-            composed_inclusive_bound: ib,
-            composed_stack_bytes: sbb,
-            composed_stack_bound: sb,
-            max_stack_bytes: *ms,
-            leakage_checked: ctx.lok,
-            graph_blake3: [0u8; 32],
-        };
-        g.graph_blake3 = g.compute_graph_blake3();
+        let mut g = Vlg(
+            cn.clone(),
+            *ss,
+            *ci,
+            *ab,
+            *sp,
+            m.clone(),
+            *chk,
+            *cl,
+            blake3_bytes(&ig[..*cl]),
+            ig.len(),
+            blake3_bytes(ig),
+            dc,
+            ctx.8,
+            ctx.9,
+            ctx.10,
+            *tm,
+            ib,
+            sbb,
+            sb,
+            *ms,
+            ctx.11,
+            [0; 32],
+        );
+        g.21 = g.compute_graph_blake3();
         Ok(g)
     }
 }
 sealed_record! {
-    pub struct ConsumerLinkedAdmissionBundle {
-        ref capability: Ac,
-        ref linked_graph: Vlg,
-        copy bundle_blake3: B3,
-    }
+    pub struct ConsumerLinkedAdmissionBundle(
+        0 ref capability: AdmissionCapability,
+        1 ref linked_graph: Vlg,
+        2 copy bundle_blake3: B3,
+    )
 }
 impl ConsumerLinkedAdmissionBundle {
-    pub fn bind(cap: &Ac, g: Vlg) -> R<Self> {
-        let ids = cap.identities();
-        lc!(
-            ids.source_ssa_blake3 == g.caller_ssa_blake3
-                && g.caller_spec_id.is_none_or(|s| ids.spec_id == Some(s)),
-            E_CM
+    pub fn bind(cap: &AdmissionCapability, g: Vlg) -> R<Self> {
+        let (ids, pb) = (cap.identities(), cap.proven_bound());
+        ck!(
+            ids.source_ssa_blake3 == g.1 && g.4.is_none_or(|s| ids.spec_id == Some(s)),
+            CM
         );
-        lc!(ids.artifact_blake3 == g.linked_image_blake3, E_SUB);
-        lc!(ids.checker_digest == g.checker_digest, E_CK);
-        lc!(
-            cap.execution_model().effective_admitted_model()
-                == g.execution_model.effective_admitted_model(),
-            E_MM
+        ck!(ids.artifact_blake3 == g.10, SUB);
+        ck!(ids.checker_digest == g.6, CK);
+        ck!(cap.execution_model().eam() == g.5.eam(), MM);
+        ck!(
+            pb.unit() == ResourceUnit::InclusiveNativeInstructions
+                && pb.digest_blake3() == g.16.digest_blake3(),
+            BWU
         );
-        lc!(
-            cap.proven_bound().unit() == ResourceUnit::InclusiveNativeInstructions
-                && cap.proven_bound().digest_blake3() == g.composed_inclusive_bound.digest_blake3(),
-            E_BWU
+        ck!(
+            cap.profile() != ReleaseProfile::SecretHandlingExecution || g.20,
+            LP
         );
-        lc!(
-            !matches!(cap.profile(), Rp::SecretHandlingExecution) || g.leakage_checked,
-            E_LP
-        );
-        let bundle_blake3 = H::dom(D_AB)
-            .bs(&[&cap.capability_blake3(), &g.graph_blake3])
-            .fin();
-        Ok(Self {
-            capability: cap.clone(),
-            linked_graph: g,
-            bundle_blake3,
-        })
+        let b3 = H::dom(D_AB).bs(&[&cap.capability_blake3(), &g.21]).fin();
+        Ok(Self(cap.clone(), g, b3))
     }
-    pub fn to_slot_binding(&self) -> R<Asb> {
-        Ok(Asb::from_capability(&self.capability)?)
-    }
-    pub fn to_callable_callee_witness(&self) -> R<Ccw> {
-        Ok(Ccw::from_capability(&self.capability)?)
+    im! {
+        s;
+        pub to_slot_binding() -> R<AdmissionSlotBinding> => Ok(AdmissionSlotBinding::from_capability(&s.0)?);
+        pub to_callable_callee_witness() -> R<Ccw> => Ok(Ccw::from_capability(&s.0)?);
     }
 }
 pub fn decode_call_rel32_at(code: &[u8], o64: u64) -> R<u64> {
     let o = usv(o64)?;
-    let s = pm(o.checked_add(5).and_then(|e| code.get(o..e)))?;
-    lc!(s[0] == 0xe8, E_PM);
+    let s = k(o.checked_add(5).and_then(|e| code.get(o..e)), PM)?;
+    ck!(s[0] == 0xe8, PM);
     let d = i32::from_le_bytes([s[1], s[2], s[3], s[4]]);
-    pm(o64
-        .checked_add(5)
-        .and_then(|pc| pc.checked_add_signed(i64::from(d))))
+    k(
+        o64.checked_add(5)
+            .and_then(|pc| pc.checked_add_signed(i64::from(d))),
+        PM,
+    )
 }
 pub fn encode_call_rel32(off: u64, tgt: u64) -> R<[u8; 5]> {
-    let pc = pm(off.checked_add(5))?;
-    let l = lr(i32::try_from(i128::from(tgt) - i128::from(pc)), E_PM)?.to_le_bytes();
-    Ok([0xe8, l[0], l[1], l[2], l[3]])
+    let pc = k(off.checked_add(5), PM)?;
+    let [a, b, c, d] = k(i32::try_from(i128::from(tgt) - i128::from(pc)), PM)?.to_le_bytes();
+    Ok([0xe8, a, b, c, d])
 }
 #[derive(Clone, Copy)]
-struct Win(usize, u64, usize, usize);
-struct DfsCtx<'a> {
-    rssa: B3,
-    rmod: &'a Em,
-    rchk: B3,
-    rdom: &'a Id,
-    img: &'a [u8],
-    cat: &'a M<B3, Rlc>,
-    ing: S<B3>,
-    vis: S<B3>,
-    topo: V<B3>,
-    edges: V<Vce>,
-    isa: u32,
-    lok: bool,
-}
+struct Win(U, u64, U, U);
+struct DfsCtx<'a>(
+    B3,
+    &'a Em,
+    B3,
+    &'a Id,
+    &'a [u8],
+    &'a M<B3, Rlc>,
+    S<B3>,
+    S<B3>,
+    V<B3>,
+    V<Vce>,
+    u32,
+    B,
+);
 fn verify_batch<'a>(
     ctx: &mut DfsCtx<'a>,
     w: Win,
@@ -972,63 +650,53 @@ fn verify_batch<'a>(
     sl: O<&Ctx>,
     serr: &'static str,
 ) -> R<(V<Rlc>, V<Be>, u64)> {
-    let (mut ms, mut offs, mut seen, mut dist, mut ts) =
-        (0u64, S::new(), M::new(), V::new(), vec![lnc.clone()]);
+    let (mut ms, mut offs, mut seen, mut dist, mut ts, bx) = (
+        0u64,
+        S::new(),
+        M::new(),
+        V::new(),
+        vec![lnc.clone()],
+        Box::new,
+    );
     for site in sites {
-        lc!(offs.insert(site.call_insn_offset), E_PM);
-        let lctx = match (el, sl) {
-            (Some(e), Some(s)) => {
-                check_nested_leakage_monotonicity(
-                    e.observer_model as u8,
-                    rank(e.required_policy),
-                    e.allow_callee_declassification,
-                    s.observer_model as u8,
-                    rank(s.required_policy),
-                    s.allow_callee_declassification,
-                )
+        ck!(offs.insert(site.call_insn_offset), PM);
+        if let (Some(e), Some(s)) = (el, sl) {
+            let ((eo, er, ed), (so, sr, sd)) = (e.tup(), s.tup());
+            check_nested_leakage_monotonicity(*eo as u8, rank(*er), *ed, *so as u8, rank(*sr), *sd)
                 .map_err(map_leak)?;
-                Some(s)
-            }
-            (Some(e), None) => Some(e),
-            (None, s) => s,
-        };
-        let c = verify_edge(ctx, w, site, lctx)?;
-        if let Some(&prior) = seen.get(&c.spec.sw_import_id) {
-            lc!(w.0 == 1 || prior == c.spec.target_offset, E_PM);
+        }
+        let c = verify_edge(ctx, w, site, sl.or(el))?;
+        let (si, to) = (c.0.sw_import_id, c.0.target_offset);
+        if let Some(&prior) = seen.get(&si) {
+            ck!(w.0 == 1 || prior == to, PM);
         } else {
-            seen.insert(c.spec.sw_import_id, c.spec.target_offset);
+            seen.insert(si, to);
             dist.push(c.clone());
         }
-        for (p, cr) in &c.inclusive_bound().input_domain().params {
-            let r = lo!(ctx.rdom.params.get(p), E_TR);
-            lc!(
+        for (p, cr) in &c.2.input_domain().params {
+            let r = k(ctx.3.params.get(p), TR)?;
+            ck!(
                 r.min >= cr.min && cr.max.is_none_or(|cm| r.max.is_some_and(|m| m <= cm)),
-                E_TR
+                TR
             );
         }
         if w.0 == 1 {
-            site.invocation_count.validate_no_placeholder()?;
-            site.invocation_count.validate_vars_declared(ctx.rdom)?;
+            vnp(&site.invocation_count)?;
+            vvd(&site.invocation_count, ctx.3)?;
         }
-        let cp = Be::Add(
-            Box::new(Be::Const(1)),
-            Box::new(c.inclusive_bound().expr().clone()),
-        );
+        let cp = Be::Add(bx(Be::Const(1)), bx(c.2.expr().clone()));
         ts.push(match &site.invocation_count {
             Be::Const(1) => cp,
-            o => Be::Mul(Box::new(o.clone()), Box::new(cp)),
+            o => Be::Mul(bx(o.clone()), bx(cp)),
         });
-        ms = ms.max(
-            check_inclusive_step_sum(8, c.static_peak_stack_bytes())
-                .map_err(|e| map_win(e, w.0, serr))?,
-        );
+        ms = ms.max(check_inclusive_step_sum(8, c.1).map_err(mw(w.0, serr))?);
     }
-    let (mut ov, mut lv) = (V::with_capacity(dist.len()), V::with_capacity(dist.len()));
+    let (mut ov, mut lv) = (vec![], vec![]);
     for c in &dist {
-        ov.push(c.spec.target_offset);
-        lv.push(u64v(c.spec.placed_bytes.len(), E_OVF)?);
+        ov.push(c.0.target_offset);
+        lv.push(u64v(c.0.placed_bytes.len(), OVF)?);
     }
-    lr(prove_nested_siblings_non_overlapping(&ov, &lv), E_PM)?;
+    k(prove_nested_siblings_non_overlapping(&ov, &lv), PM)?;
     Ok((dist, ts, ms))
 }
 fn verify_edge<'a>(
@@ -1037,209 +705,154 @@ fn verify_edge<'a>(
     site: &Dcs,
     el: O<&Ctx>,
 ) -> R<&'a Rlc> {
-    let Dcs {
-        call_insn_offset: o,
-        callee_import_id: i,
-        expected_contract_id: ec,
-        expected_abi_id: ea,
-        expected_target_offset: et,
-        caller_arg_labels: al,
-        invocation_count: _,
-    } = site;
-    lc!(d <= MAX_LINKED_GRAPH_DEPTH && !ctx.ing.contains(i), E_CYC);
-    let c = lo!(ctx.cat.get(i), E_MC);
-    let sp = &c.spec;
-    lc!(
-        sp.ssa_blake3 != ctx.rssa && !ctx.ing.contains(&sp.ssa_blake3),
-        E_CYC
+    let ((o, i, ec, ea, et, al, _), d1) = (site.tup(), d == 1);
+    let e1 = |x| if d1 { x } else { TR };
+    ck!(d <= MAX_LINKED_GRAPH_DEPTH && !ctx.6.contains(i), CYC);
+    let c = k(ctx.5.get(i), MC)?;
+    let (kk, _, _, _, _, to, pbs, pb3, ci, si, ss, _, ab, _, _, ri, lkc, nl) = c.0.tup();
+    ck!(*ss != ctx.0 && !ctx.6.contains(ss), CYC);
+    ck!(si == i && ci == ec && ab == ea, CM);
+    ck!(!c.3.is_model_only(), MON);
+    ck!(c.3.eam() == ctx.1.eam(), e1(MM));
+    ck!(c.4 == ctx.2, e1(CK));
+    ck!(cl != 0 && cl <= wl, if d1 { PM } else { NPO });
+    let (bu, u, add) = (
+        usv(base)?,
+        |v| u64v(v, PM),
+        |a: U, b| k(a.checked_add(b), PM),
     );
-    lc!(
-        sp.sw_import_id == *i && sp.contract_id == *ec && sp.abi_id == *ea,
-        E_CM
-    );
-    lc!(!c.execution_model.is_model_only(), E_MON);
-    lc!(
-        c.execution_model.effective_admitted_model() == ctx.rmod.effective_admitted_model(),
-        if d == 1 { E_MM } else { E_TR }
-    );
-    lc!(
-        c.checker_digest == ctx.rchk,
-        if d == 1 { E_CK } else { E_TR }
-    );
-    lc!(cl != 0 && cl <= wl, if d > 1 { E_NPO } else { E_PM });
-    let (bu, u) = (usv(base)?, |v| u64v(v, E_PM));
-    let (we, ce) = (pm(bu.checked_add(wl))?, pm(bu.checked_add(cl))?);
-    let dec = decode_call_rel32_at(pm(ctx.img.get(bu..ce))?, *o)?;
-    lc!(
-        dec == *et && (d != 1 || dec == sp.target_offset) && dec >= u(cl)?,
-        E_PM
-    );
-    let (gt, ce64) = (pm(base.checked_add(dec))?, u(ce)?);
-    let ge = validate_callee_placement_window(
-        ce64,
-        u(ctx.img.len())?,
-        gt,
-        u(sp.placed_bytes.len())?,
-        ce64,
-        u(we)?,
-    )
-    .map_err(|e| map_win(e, d, E_SB))?;
-    let sl = pm(ctx.img.get(usv(gt)?..usv(ge)?))?;
-    lc!(
-        sl == sp.placed_bytes.as_slice() && blake3_bytes(sl) == sp.placed_bytes_blake3,
-        E_SUB
-    );
+    let (we, ce) = (add(bu, wl)?, add(bu, cl)?);
+    let dec = decode_call_rel32_at(k(ctx.4.get(bu..ce), PM)?, *o)?;
+    ck!(dec == *et && (!d1 || dec == *to) && dec >= u(cl)?, PM);
+    let (gt, ce64) = (k(base.checked_add(dec), PM)?, u(ce)?);
+    let ge =
+        validate_callee_placement_window(ce64, u(ctx.4.len())?, gt, u(pbs.len())?, ce64, u(we)?)
+            .map_err(mw(d, SB))?;
+    let sl = k(ctx.4.get(usv(gt)?..usv(ge)?), PM)?;
+    ck!(sl == pbs.as_slice() && blake3_bytes(sl) == *pb3, SUB);
     if let Some(lctx) = el {
         check_call_site_leakage_compatibility(
             lctx,
-            lo!(al.as_ref(), E_MAL),
-            lo!(sp.leakage_contract.as_ref(), E_MCC),
-            Some(lo!(c.callee_proven_leakage.as_ref(), E_UNP)),
+            k(al.as_ref(), MAL)?,
+            k(lkc.as_ref(), MCC)?,
+            Some(k(c.5.as_ref(), UNP)?),
         )?;
-        ctx.lok = true;
+        ctx.11 = true;
     } else if al.as_ref().is_some_and(|ls| ls.contains(&Sl::Secret)) {
-        return Err(lerr(
-            if sp.leakage_contract.is_none() {
-                E_S2P
-            } else {
-                E_LP
-            },
-            "",
-        ));
+        return Err(E::ke(if lkc.is_none() { S2P } else { LP }));
     }
-    ctx.isa |= sp.required_isa_mask;
-    ctx.edges.push(Vce {
+    ctx.10 |= *ri;
+    ctx.9.push(Vce {
         depth: d,
         call_insn_offset: *o,
         resolved_global_target: gt,
-        callee_import_id: sp.sw_import_id,
-        callee_contract_id: sp.contract_id,
-        callee_binding_blake3: c.binding_blake3,
-        callee_kind: sp.kind,
+        callee_import_id: *si,
+        callee_contract_id: *ci,
+        callee_binding_blake3: c.7,
+        callee_kind: *kk,
     });
-    ctx.ing.insert(sp.sw_import_id);
-    let nested = match sp.nested_layout {
-        Some(ref n) => {
+    ctx.6.insert(*si);
+    let nested = match nl {
+        Some(n) => {
+            let (ccl, lfb, lnc, cs, lctx) = n.tup();
             let (_, ts, ms) = verify_batch(
                 ctx,
-                Win(d + 1, gt, n.caller_code_len, sp.placed_bytes.len()),
-                &n.local_non_call_insns,
-                &n.call_sites,
+                Win(d + 1, gt, *ccl, pbs.len()),
+                lnc,
+                cs,
                 el,
-                n.leakage_context.as_ref(),
-                E_TR,
+                lctx.as_ref(),
+                TR,
             )?;
-            check_composed_stack_budget(n.local_frame_bytes, ms, c.static_peak_stack_bytes)
-                .map_err(|e| map_win(e, d, E_TR))?;
-            verify_nested_dom(ctx.rdom, &c.inclusive_bound, &sum_terms(ts))
+            check_composed_stack_budget(*lfb, ms, c.1).map_err(mw(d, TR))?;
+            verify_nested_dom(ctx.3, &c.2, &sum_terms(ts))
         }
         None => Ok(()),
     };
-    ctx.ing.remove(&sp.sw_import_id);
+    ctx.6.remove(si);
     nested?;
-    if ctx.vis.insert(sp.sw_import_id) {
-        ctx.topo.push(sp.sw_import_id);
+    if ctx.7.insert(*si) {
+        ctx.8.push(*si);
     }
     Ok(c)
 }
-const MAX_DOM_DEPTH: usize = 64;
-const MAX_POLY_TERMS: usize = 128;
-const MAX_CORNER_VARS: usize = 8;
-#[derive(Clone, Copy)]
-enum MB {
-    Min,
-    Max,
-}
 fn to_poly(e: &Be) -> O<PolyU128> {
-    try_to_poly_u128(e, 0, MAX_DOM_DEPTH, MAX_POLY_TERMS)
+    try_to_poly_u128(e, 0, 64, 128)
 }
-fn eval_u64(e: &Be, dom: &Id, b: MB, c: &'static str) -> R<u64> {
-    lr(u64::try_from(lo!(eval_u128(e, dom, b, 0)?, c)), c)
+fn eval_u64(e: &Be, dom: &Id, max: B, c: &'static str) -> R<u64> {
+    k(u64::try_from(k(eval_u128(e, dom, max, 0)?, c)?), c)
 }
-fn eval_u128(e: &Be, dom: &Id, b: MB, d: usize) -> R<O<u128>> {
-    lc!(d <= MAX_DOM_DEPTH, E_TR);
+fn eval_u128(e: &Be, dom: &Id, max: B, d: U) -> R<O<u128>> {
+    use Be::*;
+    ck!(d <= 64, TR);
+    let f = |x: u64| Some(u128::from(x));
     let vb = |v: &str| {
-        Ok(lo!(
-            dom.params.get(v).map(|r| match b {
-                MB::Min => Some(u128::from(r.min)),
-                MB::Max => r.max.map(u128::from),
-            }),
-            E_TR
-        ))
+        k(dom.params.get(v), TR).map(|r| if max { r.max } else { Some(r.min) }.map(u128::from))
     };
-    let op = |x: O<u128>, y: O<u128>, f: fn(u128, u128) -> O<u128>| {
-        x.zip(y)
-            .map(|(a, c)| lr(f(a, c).ok_or(()), E_OVF))
-            .transpose()
+    let op = |x: O<u128>, y: O<u128>, g: fn(u128, u128) -> O<u128>| {
+        x.zip(y).map(|(a, b)| k(g(a, b), OVF)).transpose()
     };
     let mul = |x, y| match (x, y) {
         (Some(0), _) | (_, Some(0)) => Ok(Some(0)),
         _ => op(x, y, u128::checked_mul),
     };
     let add = |x, y| op(x, y, u128::checked_add);
-    let lin = |c: u64, v: &str| mul(Some(u128::from(c)), vb(v)?);
-    let rec = |x| eval_u128(x, dom, b, d + 1);
+    let lin = |c: u64, v: &str| mul(f(c), vb(v)?);
+    let rec = |x| eval_u128(x, dom, max, d + 1);
     match e {
-        Be::Const(c) => Ok(Some(u128::from(*c))),
-        Be::Var(v) => vb(v),
-        Be::Linear { coeff, var, offset } => add(lin(*coeff, var)?, Some(u128::from(*offset))),
-        Be::Affine2 {
-            coeff_a: ca,
+        Const(c) => Ok(f(*c)),
+        Var(v) => vb(v),
+        Linear {
+            coeff: c,
+            var: v,
+            offset: o,
+        } => add(lin(*c, v)?, f(*o)),
+        Affine2 {
+            coeff_a: a,
             var_a: va,
-            coeff_b: cb,
+            coeff_b: b,
             var_b: vb_,
-            offset,
-        } => add(
-            add(lin(*ca, va)?, lin(*cb, vb_)?)?,
-            Some(u128::from(*offset)),
-        ),
-        Be::Add(x, y) => add(rec(x)?, rec(y)?),
-        Be::Sum(xs) => xs.iter().try_fold(Some(0), |a, x| add(a, rec(x)?)),
-        Be::Mul(x, y) => mul(rec(x)?, rec(y)?),
-        Be::Max(x, y) => Ok(rec(x)?.zip(rec(y)?).map(|(p, q)| p.max(q))),
+            offset: o,
+        } => add(add(lin(*a, va)?, lin(*b, vb_)?)?, f(*o)),
+        Add(x, y) => add(rec(x)?, rec(y)?),
+        Sum(xs) => xs.iter().try_fold(Some(0), |a, x| add(a, rec(x)?)),
+        Mul(x, y) => mul(rec(x)?, rec(y)?),
+        Max(x, y) => Ok(rec(x)?.zip(rec(y)?).map(|(p, q)| p.max(q))),
     }
 }
-fn eval_mono(m: &Monomial, dom: &Id, b: MB) -> O<u128> {
-    m.iter().try_fold(1u128, |acc, (v, &deg)| {
+fn eval_mono(m: &Monomial, dom: &Id, max: B) -> O<u128> {
+    m.iter().try_fold(1u128, |a, (v, &d)| {
         let r = dom.params.get(v)?;
-        let val = u128::from(match b {
-            MB::Min => r.min,
-            MB::Max => r.max?,
-        });
-        acc.checked_mul(val.checked_pow(deg)?)
+        a.checked_mul(u128::from(if max { r.max? } else { r.min }).checked_pow(d)?)
     })
 }
 fn extract_aff(poly: &PolyU128, dom: &Id) -> O<(u128, V<u128>)> {
     let (c0, map) = try_extract_affine_u128(poly)?;
-    let mut cs = vec![0u128; dom.params.len()];
+    let mut cs = vec![0; dom.params.len()];
     for (v, c) in map {
         cs[dom.params.keys().position(|k| k == &v)?] = c;
     }
     Some((c0, cs))
 }
-fn box_slices(dom: &Id) -> (V<u64>, V<u64>, V<bool>) {
-    let n = dom.params.len();
-    let (mut mn, mut mx, mut hm) = (
-        V::with_capacity(n),
-        V::with_capacity(n),
-        V::with_capacity(n),
-    );
+fn box_slices(dom: &Id) -> (V<u64>, V<u64>, V<B>) {
+    let (mut a, mut b, mut c) = (vec![], vec![], vec![]);
     for r in dom.params.values() {
-        mn.push(r.min);
-        mx.push(r.max.unwrap_or(0));
-        hm.push(r.max.is_some());
+        a.push(r.min);
+        b.push(r.max.unwrap_or(0));
+        c.push(r.max.is_some());
     }
-    (mn, mx, hm)
+    (a, b, c)
 }
-fn prove_dom(dom: &Id, decl: &Be, rec: &Be, d: usize) -> R<bool> {
-    if d > MAX_DOM_DEPTH {
+fn prove_dom(dom: &Id, decl: &Be, rec: &Be, d: U) -> R<B> {
+    if d > 64 {
         return Ok(false);
     }
+    let pd_ = |x, y| prove_dom(dom, x, y, d + 1);
     if let Be::Max(r1, r2) = rec {
-        return Ok(prove_dom(dom, decl, r1, d + 1)? && prove_dom(dom, decl, r2, d + 1)?);
+        return Ok(pd_(decl, r1)? && pd_(decl, r2)?);
     }
     if let Be::Max(d1, d2) = decl {
-        if prove_dom(dom, d1, rec, d + 1)? || prove_dom(dom, d2, rec, d + 1)? {
+        if pd_(d1, rec)? || pd_(d2, rec)? {
             return Ok(true);
         }
     }
@@ -1248,22 +861,26 @@ fn prove_dom(dom: &Id, decl: &Be, rec: &Be, d: usize) -> R<bool> {
             let (mins, maxs, hmax) = box_slices(dom);
             match prove_affine_dominates_domain(dc, &dco, rc, &rco, &mins, &maxs, &hmax) {
                 Ok(()) => return Ok(true),
-                Err(BoundDominanceError::InvalidDomainBounds) => return Err(lerr(E_TR, "")),
+                Err(BoundDominanceError::InvalidDomainBounds) => return Err(E::ke(TR)),
                 Err(_) => {}
             }
         } else {
-            let (mut sur, mut def, mut ok) = (0u128, 0u128, true);
+            let (mut sur, mut def, mut ok, g, em) = (
+                0u128,
+                0u128,
+                true,
+                |p: &PolyU128, m| p.get(m).copied().unwrap_or(0),
+                |m, b| eval_mono(m, dom, b),
+            );
             for m in pd.keys().chain(pr.keys()).collect::<S<_>>() {
-                let (dm, rm) = (
-                    pd.get(m).copied().unwrap_or(0),
-                    pr.get(m).copied().unwrap_or(0),
-                );
+                let (dm, rm) = (g(&pd, m), g(&pr, m));
                 if dm >= rm {
-                    if let Some(t) = (dm - rm).checked_mul(eval_mono(m, dom, MB::Min).unwrap_or(0))
-                    {
-                        sur = sur.saturating_add(t);
-                    }
-                } else if let Some(nd) = eval_mono(m, dom, MB::Max)
+                    sur = sur.saturating_add(
+                        (dm - rm)
+                            .checked_mul(em(m, false).unwrap_or(0))
+                            .unwrap_or(0),
+                    );
+                } else if let Some(nd) = em(m, true)
                     .and_then(|mx| (rm - dm).checked_mul(mx))
                     .and_then(|t| def.checked_add(t))
                 {
@@ -1278,78 +895,67 @@ fn prove_dom(dom: &Id, decl: &Be, rec: &Be, d: usize) -> R<bool> {
             }
         }
     }
-    Ok(eval_u128(rec, dom, MB::Max, 0)?.is_some_and(|rh| {
-        eval_u128(decl, dom, MB::Min, 0)
-            .ok()
-            .flatten()
-            .is_some_and(|dl| dl >= rh)
-    }))
+    Ok(eval_u128(rec, dom, true, 0)?
+        .zip(eval_u128(decl, dom, false, 0).ok().flatten())
+        .is_some_and(|(r, l)| l >= r))
 }
-fn chk_no_u64_ovf(b: &Pb) -> R<()> {
+fn chk_no_u64_ovf(b: &Pb) -> R {
     let dom = b.input_domain();
-    let lo_ = eval_u64(b.expr(), dom, MB::Min, E_OVF)?;
-    check_inclusive_step_sum(lo_, 0).map_err(|e| map_win(e, 1, E_SB))?;
+    let lo = eval_u64(b.expr(), dom, false, OVF)?;
+    check_inclusive_step_sum(lo, 0).map_err(mw(1, SB))?;
     let hi = if let Some((c0, cs)) = to_poly(b.expr()).and_then(|p| extract_aff(&p, dom)) {
         let (_, maxs, hmax) = box_slices(dom);
-        lr(prove_affine_no_u64_overflow(c0, &cs, &maxs, &hmax), E_OVF)?
+        k(prove_affine_no_u64_overflow(c0, &cs, &maxs, &hmax), OVF)?
     } else {
-        eval_u64(b.expr(), dom, MB::Max, E_OVF)?
+        eval_u64(b.expr(), dom, true, OVF)?
     };
-    check_inclusive_step_sum(hi, 0).map_err(|e| map_win(e, 1, E_SB))?;
+    check_inclusive_step_sum(hi, 0).map_err(mw(1, SB))?;
     Ok(())
 }
-fn verify_nested_dom(dom: &Id, decl: &Pb, rec: &Be) -> R<()> {
-    decl.expr().validate_vars_declared(dom)?;
-    rec.validate_vars_declared(dom)?;
-    lc!(prove_dom(dom, decl.expr(), rec, 0)?, E_TR);
+fn verify_nested_dom(dom: &Id, decl: &Pb, rec: &Be) -> R {
+    vvd(decl.expr(), dom)?;
+    vvd(rec, dom)?;
+    ck!(prove_dom(dom, decl.expr(), rec, 0)?, TR);
     let bnd: V<_> = dom
         .params
         .iter()
         .filter_map(|(k, r)| r.max.map(|hi| (k, r.min, hi)))
         .collect();
-    if bnd.len() == dom.params.len() && bnd.len() <= MAX_CORNER_VARS {
-        for mask in 0..(1usize << bnd.len()) {
-            let pt: M<_, _> = bnd
+    if bnd.len() == dom.params.len() && bnd.len() <= 8 {
+        for m in 0..(1usize << bnd.len()) {
+            let pt = bnd
                 .iter()
                 .enumerate()
-                .map(|(i, &(k, lo_, hi))| {
-                    (k.clone(), if ((mask >> i) & 1) == 0 { lo_ } else { hi })
-                })
+                .map(|(i, &(k, lo, hi))| (k.clone(), if (m >> i) & 1 == 0 { lo } else { hi }))
                 .collect();
-            lc!(decl.eval_u64(&pt)? >= rec.eval_u64(&pt)?, E_TR);
+            ck!(decl.eval_u64(&pt)? >= rec.eval_u64(&pt)?, TR);
         }
     }
     Ok(())
 }
-fn map_leak(err: AdmissionCoreError) -> LAE {
-    lerr(
-        if matches!(err, AdmissionCoreError::LeakageObserverMismatch) {
-            E_OBS
-        } else {
-            E_LP
-        },
-        "",
-    )
+fn map_leak(err: AdmissionCoreError) -> E {
+    E::ke(if err == AdmissionCoreError::LeakageObserverMismatch {
+        OBS
+    } else {
+        LP
+    })
 }
-fn map_win(err: LinkedWindowError, d: usize, sc: &'static str) -> LAE {
-    use LinkedWindowError as E;
-    lerr(
-        match err {
-            E::OutsideParentWindow => {
-                if d > 1 {
-                    E_NPO
-                } else {
-                    E_PM
-                }
+fn map_win(err: LinkedWindowError, d: U, sc: &'static str) -> E {
+    use LinkedWindowError::*;
+    E::ke(match err {
+        OutsideParentWindow => {
+            if d > 1 {
+                NPO
+            } else {
+                PM
             }
-            E::EmptyCallee
-            | E::InvalidWindowBounds
-            | E::TargetInsideCallerCode
-            | E::TargetEndOverflow
-            | E::TargetExceedsLinkedImage => E_PM,
-            E::StackBudgetOverflow | E::StepSumOverflow | E::StepPlaceholderSentinel => E_OVF,
-            E::StackBudgetExceeded => sc,
-        },
-        "",
-    )
+        }
+        EmptyCallee
+        | InvalidWindowBounds
+        | TargetInsideCallerCode
+        | TargetEndOverflow
+        | TargetExceedsLinkedImage => PM,
+        StackBudgetOverflow | StepSumOverflow | StepPlaceholderSentinel => OVF,
+        StackBudgetExceeded => sc,
+    })
 }
