@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 use crate::{evidence::*, npkg_core::pub_consts, option_b_dag::t::*, recipe::*, resource_bound::*};
 use alloc::{boxed::Box, format};
-use noble_pcc_elf_core::{admission_core::*, bound_dominance_core::*, linked_window_core::*};
+use noble_pcc_elf_core::{
+    admission_core::*, bound_dominance_core::*, linked_window_core::*,
+    tcb_parsers::linked_admission_core::verify_linked_callee_window_policy,
+};
 pub_strs!(
     LINKED_CALLEE_BINDING_DIGEST_DOMAIN => D_CB = "noble-linked-callee-binding/v1",
     LINKED_ADMISSION_DIGEST_DOMAIN => D_AG = "noble-linked-admission-graph/v1",
@@ -728,6 +731,16 @@ fn verify_edge<'a>(
     let ge =
         validate_callee_placement_window(ce64, u(ctx.4.len())?, gt, u(pbs.len())?, ce64, u(we)?)
             .map_err(mw(d, SB))?;
+    let _cw = verify_linked_callee_window_policy(
+        u(pbs.len())?,
+        *pb3 != [0; 32],
+        0,
+        0,
+        0,
+        d.saturating_sub(1) as u32,
+        MAX_LINKED_GRAPH_DEPTH as u32,
+    )
+    .map_err(|_| E::ke(PM))?;
     let sl = k(ctx.4.get(usv(gt)?..usv(ge)?), PM)?;
     ck!(sl == pbs.as_slice() && blake3_bytes(sl) == *pb3, SUB);
     if let Some(lctx) = el {

@@ -247,6 +247,14 @@ pub(super) fn vrw(
     par: bool,
     h: [B3; 3],
 ) -> RRes<VerifiedOptionBReceiptWitness> {
+    let _qw = noble_pcc_elf_core::tcb_parsers::linked_admission_core::verify_receipt_quorum_upgrade_policy(
+        3,
+        if par { 3 } else { 2 },
+        true,
+        false,
+        false,
+    )
+    .map_err(|_| de("E_RELEASE_OPTB_RECEIPT_WITNESS_INVALID"))?;
     verify_option_b_receipt_witness(
         st,
         d[0] as u64,

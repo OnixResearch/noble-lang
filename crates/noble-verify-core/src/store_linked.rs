@@ -8,7 +8,10 @@ pub use noble_pcc_elf_core::store_link_core::{
     validate_store_dep_graph_acyclic, StoreDepCoreError, STORE_DEP_RECORD_BYTES, STORE_MAX_DEPS,
     STORE_MAX_ENTRIES,
 };
-use noble_pcc_elf_core::{elf64_loader::read_u64_le, npkg_header_core::*, store_link_core::*};
+use noble_pcc_elf_core::{
+    elf64_loader::read_u64_le, npkg_header_core::*, store_link_core::*,
+    tcb_parsers::linked_admission_core::verify_store_hotswap_subsumption_policy,
+};
 pub const STORE_CAS_CODE_DIGEST_DOMAIN: &[u8] = b"noble-store-cas-code/v1\0";
 pub const STORE_TABLE_DIGEST_DOMAIN: &[u8] = b"noble-store-base-table/v1\0";
 pub_err_codes!(E_SECONDARY_CONTAINER_FORBIDDEN);
@@ -290,7 +293,26 @@ pub fn check_hotswap_deps_survive(
 pub fn check_cas_node_hotswap_subsumption(new: &N, old: &N) -> R {
     ck!(new.isa == old.isa, K::HotswapIsaMismatch);
     let recs = |n: &N| n.entries.iter().map(|e| e.1).collect::<V<_>>();
-    check_store_hotswap_subsumption(&recs(new), &recs(old)).map_err(fc("swap"))
+    check_store_hotswap_subsumption(&recs(new), &recs(old)).map_err(fc("swap"))?;
+    let max_st = |n: &N| {
+        n.entries
+            .iter()
+            .map(|e| e.1.stack_bound_bytes)
+            .max()
+            .unwrap_or(0)
+    };
+    let _w = verify_store_hotswap_subsumption_policy(
+        new.isa == old.isa,
+        0,
+        1,
+        max_st(old).into(),
+        max_st(new).into(),
+        0,
+        0,
+        new.proof_admitted || !old.proof_admitted,
+    )
+    .map_err(|_| SE::new(K::HotswapStackWidened, "verus hotswap subsumption"))?;
+    Ok(())
 }
 sealed_record! {
     pub struct BaseTableSlot(

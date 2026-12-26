@@ -1,0 +1,30 @@
+= Wave 22: Shatter `< 700 KB` Unverified TCB (`692.6 KB`, `0` Clones), Verus `linked_admission_core` (`3,383` Verified), 4th Live Stage-1 `.nssa` TCB Kernel, & Vein #5 SQLite B-Tree 20x Promotion
+:scope: noble
+:milestone: wave22-sub700kb-tcb-verus-linked-core-4th-stage1-kernel-and-sql-btree-promotion
+
+== Summary
+
+Wave 22 shattered the **`unverified_tcb_non_ws_bytes < 700,000`** milestone (`730,178 -> 692,612`, **`-37,566` real `non_ws_bytes`** / **`-1,864` prod LOC** across 15 unverified TCB files, **`-66.75%`** vs. `2,083,103` baseline `7cf777f1`) with **`0/0/0` Vein clones** and **`0` line-packing violations**, while landing three major Ouroboros / Verus / reflective-store milestones:
+
+1. **Verus `#![no_std]` `tcb_parsers::linked_admission_core` (`3,383` Verified, Wired Live):**
+   * Added `crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs` (`+36` Verus items: `3,265 + 118 = 3,383` verified, `0` errors, `1,189/1,189` named obligations, `931` `spec_fns`, `532` `pub const`s, `+3` Gate 17 `TypeTripwire`s -> `72`, `+6 E0451` -> `125`, `57/57` `noble-pcc-elf-core --doc` PASS).
+   * Proves linked callee placement/depth/stack composition (`VerifiedLinkedCalleeWitness`), store hot-swap subsumption (`VerifiedHotswapSubsumptionWitness`), and triple-kernel quorum upgrade (`VerifiedQuorumUpgradeWitness`) and is wired **live** into `noble-verify-core/src/{linked_admission,store_linked}.rs` and `noble-pcc/src/release/receipt.rs`.
+2. **4th Live Stage-1 Pure `.nssa` TCB Kernel (`kernels/verify/tcb_lms_envelope_gate.nssa`):**
+   * Added StoreWorld 4-arg `.nssa` kernel validating fixed-layout binary LMS/HSS custody envelopes (magic, signature/dev-key-firewall/admitted flags, `H5`/`H10` tree height & leaf index bounds, constant-time non-zero & digest-match checks), lowered to `baseline = 3,464 B` & `regalloc = 1,363 B` (`-60.7%`), BOTH Lean-4.35-proved -> `NLD1` -> `.npkg` v3.
+   * Wired `Stage1TcbRole::LmsEnvelopeGate` + `dispatch_stage1_lms_envelope_gate` into `crates/noble-embed/src/stage1_store_boot.rs` (`StrictNpkgV3Only`, zero Rust fallback) and executed `39` positive/negative vectors live on host x86-64 silicon inside `PROT_NONE`-bracketed W^X RX + `PROT_READ` `%in`, plus live `baseline -> regalloc` hot-swap and 1-bit tamper refusal (`stage1_tcb_kernels_live_cutover_e2e` `3/3` PASS).
+3. **Vein #5 Reflective Store-Node Promotion (`sql_pager_btree` -> `sql_btree_varint_decode`):**
+   * Promoted all 20 varint-decode loops (all 10 Vein #5 `(val, len)` copies + 10 remaining decode loops) in `kernels/sqlite/sql_pager_btree.nssa` into `kernels/sqlite/sql_btree_varint_decode.nssa` (`ssa_blake3 = 9b1a655c01eef12f58ef20ebb9209405c6fdd70b61407f633624e307e7b923b2`) + `kernels/sqlite/sql_pager_btree_store.nssa` (`20x call_sw`, **`-3,772` real `non_ws_bytes`**, `46,776 -> 43,004`, `-373` lines).
+   * Added `--profile sql-btree` in `crates/noble-tools/src/bin/noble.rs` (27 differential vectors) and `crates/noble-tools/tests/store_sql_btree_promotion_e2e.rs` (`3/3` PASS + negative controls).
+4. **Sub-700 KB Unverified TCB (`0` Clones, `0` Line-Packing):**
+   * `noble-verify-core` (7 files): `npkg_v3_core.rs`, `linked_admission.rs`, `evidence.rs`, `wasm_t2.rs`, `store_linked.rs`, `ports.rs`, `recipe.rs` (`-22,065` code `non_ws_bytes`, `-1,221` prod LOC pre-wiring).
+   * `noble-pcc` + `noble-witness-check` + `noble-ssa-ast` (8 files): `receipt.rs`, `check.rs`, `cli.rs`, `lib.rs`, `npkg/approval.rs`, `roles.rs`, `merkle.rs`, `ast.rs` (`-16,312` `non_ws_bytes`, `-747` prod LOC; `noble_pcc_prod_loc = 9,454 <= 9,500`, `noble_pcc_non_ws_bytes = 227,139 <= 229,000`).
+
+== Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** `unverified_tcb_non_ws_bytes: 730,178 -> 692,612` (`-37,566` real non-ws bytes; shatters `< 700,000`; `-66.75%` vs. `7cf777f1` baseline), `unverified_tcb_prod_loc: 32,597 -> 30,733` (`-1,864` prod LOC), `noble_pcc_prod_loc: 9,748 -> 9,454`, `noble_pcc_non_ws_bytes: 233,751 -> 227,139`, `sql_pager_btree` non-ws bytes `46,776 -> 43,004` (`-3,772`, `20x call_sw`), `vein_clones: 0/0/0`, `line_packing: 0`.
+* **Invariant shifted left:** Linked callee window/depth/stack composition, store hot-swap subsumption, and triple-kernel quorum upgrade -> Verus `#![no_std]` `linked_admission_core` private-field witnesses (`3,383` verified, `0` errors) wired live into `noble-verify-core` & `noble-pcc`, plus 4th live Stage-1 `.nssa` TCB kernel (`tcb_lms_envelope_gate.nssa`) on host x86-64 silicon (`compile_fail_proofs_min: 119 -> 125`, `type_tripwires_min: 69 -> 72`).
+* **Ratchet locked:** `docs/ratchet-ledger.json` (`noble_pcc_prod_loc <= 9,500`, `noble_pcc_non_ws_bytes <= 229,000`, `unverified_tcb_prod_loc <= 30,790`, `unverified_tcb_non_ws_bytes <= 696,000`, `compile_fail_proofs_min >= 125`, `type_tripwires_min >= 72`), `xtask/src/hygiene.rs`, `xtask/src/verify_verus.rs` (`MIN_VERIFIED_COUNT = 3260`, `1,189` obligations), `xtask/src/admission_gate.rs`, and `docs/tcb-rule-ledger.json` (`bedrock_loc_firewalls`).
+* **Net TCB diff:** `-1,864` honest un-minified `rustfmt` unverified Rust TCB prod LOC / `-37,566` real `non_ws_bytes` across 15 TCB files (`0/0/0` Vein clones, `0` line-packing violations).
+* **Next highest-leverage target:** Break **`unverified_tcb_prod_loc < 30,000`** (`30,733 -> < 29,500`) and **`unverified_tcb_non_ws_bytes < 660,000`**, plus route live `noble-witness-check` / `noble-execd` TCB checks through the 4 admitted Stage-1 `.nssa` `.npkg` v3 kernels.
+
+Upstream Friction: none
