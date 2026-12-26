@@ -17,6 +17,7 @@ pub mod release_checker_core;
 pub mod seccomp_cbpf_core;
 pub mod ssa_merkle_roles_core;
 pub mod stage1_boot_core;
+pub mod stmt_stage_core;
 pub mod strict_json_core;
 pub mod toolchain_loader_core;
 pub mod wasm_interp_core;
