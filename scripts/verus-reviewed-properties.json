@@ -3582,6 +3582,46 @@
       "sha256": "2a84264d619e7642cf7640c1896e9dfc742e18cdd8ab4f41bd728ebb6ada38d4",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/lean_kernel_policy_core.rs"
     },
+    "lib::tcb_parsers::linked_admission_core::LINKED_MAX_CALLEE_CODE_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const LINKED_MAX_CALLEE_CODE_BYTES: u64 = 1_048_576u64;",
+      "sha256": "bd4d6c4e90210f1e2e4eee5a18e10ae25c1088994f38ba14a974e0bfc5c0d8d3",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::LINKED_MAX_CALL_DEPTH": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const LINKED_MAX_CALL_DEPTH: u32 = 64u32;",
+      "sha256": "4a845a7e3206ac09684f5cb85f8bfce42b3acba11fed4a960089ad4bc19b9ee6",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::QUORUM_MAX_PROFILE_RANK": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const QUORUM_MAX_PROFILE_RANK: u8 = 3u8;",
+      "sha256": "80c4a2ad47849aefec047636ae4a6023b0f03a0edf5adb6f6309317da5ab1fa2",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::QUORUM_MIN_PROFILE_RANK": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const QUORUM_MIN_PROFILE_RANK: u8 = 1u8;",
+      "sha256": "5e963b88deeeab612a6327ae8aea0a1e02d95f00c09e59eacebc45d26bf6cad8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::QUORUM_REQUIRED_KERNELS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const QUORUM_REQUIRED_KERNELS: u8 = 3u8;",
+      "sha256": "40f36d5f2ad4d4c2e4950b679e804d1c7cfa4a4135d08d52595a804b43bb7add",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
     "lib::tcb_parsers::nssa_parser_core::NSSA_PARSER_MAX_ARGS": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -15935,6 +15975,432 @@
       "signature": "pub fn verify_cic_replay_budget_policy( fuel: u64, arena_nodes: u64, max_whnf_depth: u32, max_universe_level: u32, ) -> Result<VerifiedCicBudgetWitness, CoreCicPolicyError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/lean_kernel_policy_core.rs"
     },
+    "lib::tcb_parsers::linked_admission_core::VerifiedHotswapSubsumptionWitness::new_ct_level": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_hotswap_witness_new_ct_level(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f98a82d68887ce99b354c3d34892d5f4e2a22726b7acc9d7ad53095b3af6c670",
+      "signature": "pub const fn new_ct_level(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::VerifiedHotswapSubsumptionWitness::new_generation": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_hotswap_witness_new_generation(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9fa68b3d7034fa0a0ae38e9f9718fed21922e4dc13d4e7fc4c4236883e2eec89",
+      "signature": "pub const fn new_generation(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::VerifiedHotswapSubsumptionWitness::new_stack_bytes": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_hotswap_witness_new_stack_bytes(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "00e308bf89491ad60a05ebbf2148882aa65447812ade6485dc758ab643f8f89c",
+      "signature": "pub const fn new_stack_bytes(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::VerifiedLinkedCalleeWitness::call_depth_after": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_linked_callee_witness_call_depth_after(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3f0fc9cb271349cfc9680151735180a699ae50161c64d1f7cc8a0e4dfafc9917",
+      "signature": "pub const fn call_depth_after(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::VerifiedLinkedCalleeWitness::code_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_linked_callee_witness_code_len(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ef8ffc7d5e7e7ea7ad41db62dd8c6fa84ffb29019ac17fa952de9700e906bd6f",
+      "signature": "pub const fn code_len(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::VerifiedLinkedCalleeWitness::composed_stack_bytes": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_linked_callee_witness_composed_stack_bytes(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5bd5cf2ae3efe861915c4ab1f24a6a6ca6d7f5ff30b86c59c4285aa8ee4350e1",
+      "signature": "pub const fn composed_stack_bytes(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::VerifiedQuorumUpgradeWitness::independent_kernels": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_quorum_witness_independent_kernels(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "075ff9a8dcee6a07f9a0f7dd8db64720f4d68a697e869966e102b399ee4e7823",
+      "signature": "pub const fn independent_kernels(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::VerifiedQuorumUpgradeWitness::live_replayed": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_quorum_witness_live_replayed(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "76405055fe7edf576d98aed7a014eeb99d567a0f7553353e790a3604313907fa",
+      "signature": "pub const fn live_replayed(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::VerifiedQuorumUpgradeWitness::profile_rank": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_quorum_witness_profile_rank(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "211edae364aed46bb7ddc1edf5726b3e9d0dd44b785175d6e9ce8146c6a8242b",
+      "signature": "pub const fn profile_rank(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_hotswap_ct_downgrade_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_store_hotswap_subsumption_policy_valid( spec_id_eq, old_generation, new_generation, old_stack_budget, new_stack_bytes, old_ct_level, new_ct_level, new_code_bound_admitted, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "new_ct_level < old_ct_level,"
+      ],
+      "sha256": "de8d51d66391320435001cd2f943aee5a28efb008420a0015cc1713b19f95c88",
+      "signature": "pub proof fn lemma_hotswap_ct_downgrade_rejected( spec_id_eq: bool, old_generation: u64, new_generation: u64, old_stack_budget: u64, new_stack_bytes: u64, old_ct_level: u8, new_ct_level: u8, new_code_bound_admitted: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_hotswap_generation_non_monotonic_or_overflow_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_store_hotswap_subsumption_policy_valid( spec_id_eq, old_generation, new_generation, old_stack_budget, new_stack_bytes, old_ct_level, new_ct_level, new_code_bound_admitted, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "old_generation == u64::MAX || (new_generation as int) != (old_generation as int) + 1,"
+      ],
+      "sha256": "1d098f8db498fb450803405fc52e123e6f59d644b85cb3e9eb7d57d995c6273b",
+      "signature": "pub proof fn lemma_hotswap_generation_non_monotonic_or_overflow_rejected( spec_id_eq: bool, old_generation: u64, new_generation: u64, old_stack_budget: u64, new_stack_bytes: u64, old_ct_level: u8, new_ct_level: u8, new_code_bound_admitted: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_hotswap_spec_id_mismatch_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_store_hotswap_subsumption_policy_valid( spec_id_eq, old_generation, new_generation, old_stack_budget, new_stack_bytes, old_ct_level, new_ct_level, new_code_bound_admitted, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!spec_id_eq,"
+      ],
+      "sha256": "6fc6aee1a6a3cba77c4a21fe2ff609fbc3eb620309e99b140e14a285539f7d39",
+      "signature": "pub proof fn lemma_hotswap_spec_id_mismatch_rejected( spec_id_eq: bool, old_generation: u64, new_generation: u64, old_stack_budget: u64, new_stack_bytes: u64, old_ct_level: u8, new_ct_level: u8, new_code_bound_admitted: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_hotswap_stack_budget_regression_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_store_hotswap_subsumption_policy_valid( spec_id_eq, old_generation, new_generation, old_stack_budget, new_stack_bytes, old_ct_level, new_ct_level, new_code_bound_admitted, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "new_stack_bytes > old_stack_budget,"
+      ],
+      "sha256": "c7390920c3f310169433308c27760cbed64c7f24e093bc00af604b15655a9d21",
+      "signature": "pub proof fn lemma_hotswap_stack_budget_regression_rejected( spec_id_eq: bool, old_generation: u64, new_generation: u64, old_stack_budget: u64, new_stack_bytes: u64, old_ct_level: u8, new_ct_level: u8, new_code_bound_admitted: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_hotswap_unadmitted_code_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_store_hotswap_subsumption_policy_valid( spec_id_eq, old_generation, new_generation, old_stack_budget, new_stack_bytes, old_ct_level, new_ct_level, new_code_bound_admitted, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!new_code_bound_admitted,"
+      ],
+      "sha256": "29c1f5561f5b9ed9d29931958c071599c0c1e91511685139e54400ba78d726c6",
+      "signature": "pub proof fn lemma_hotswap_unadmitted_code_rejected( spec_id_eq: bool, old_generation: u64, new_generation: u64, old_stack_budget: u64, new_stack_bytes: u64, old_ct_level: u8, new_ct_level: u8, new_code_bound_admitted: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_linked_callee_call_depth_exceeded_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_linked_callee_window_policy_valid( code_len, code_digest_nonzero, caller_stack_bytes, callee_stack_bytes, max_stack_budget, call_depth, max_call_depth, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "call_depth >= max_call_depth,"
+      ],
+      "sha256": "5d9f81c43325e7acae8e62ba2ea1e23d60b7e2d858ff8aedf1263d6487e7bf7a",
+      "signature": "pub proof fn lemma_linked_callee_call_depth_exceeded_rejected( code_len: u64, code_digest_nonzero: bool, caller_stack_bytes: u64, callee_stack_bytes: u64, max_stack_budget: u64, call_depth: u32, max_call_depth: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_linked_callee_invalid_code_len_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_linked_callee_window_policy_valid( code_len, code_digest_nonzero, caller_stack_bytes, callee_stack_bytes, max_stack_budget, call_depth, max_call_depth, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "code_len == 0u64 || code_len > LINKED_MAX_CALLEE_CODE_BYTES,"
+      ],
+      "sha256": "c20b1b13f4c155bff262c19ae673a347bcbc02f729e9f75450734ab4473e014c",
+      "signature": "pub proof fn lemma_linked_callee_invalid_code_len_rejected( code_len: u64, code_digest_nonzero: bool, caller_stack_bytes: u64, callee_stack_bytes: u64, max_stack_budget: u64, call_depth: u32, max_call_depth: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_linked_callee_invalid_max_depth_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_linked_callee_window_policy_valid( code_len, code_digest_nonzero, caller_stack_bytes, callee_stack_bytes, max_stack_budget, call_depth, max_call_depth, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "max_call_depth == 0u32 || max_call_depth > LINKED_MAX_CALL_DEPTH,"
+      ],
+      "sha256": "94ceb5dbbbde7e135b41d5643d239214a3f0aa6d1a161f4aa743b6d8652594aa",
+      "signature": "pub proof fn lemma_linked_callee_invalid_max_depth_rejected( code_len: u64, code_digest_nonzero: bool, caller_stack_bytes: u64, callee_stack_bytes: u64, max_stack_budget: u64, call_depth: u32, max_call_depth: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_linked_callee_stack_budget_exceeded_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_linked_callee_window_policy_valid( code_len, code_digest_nonzero, caller_stack_bytes, callee_stack_bytes, max_stack_budget, call_depth, max_call_depth, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "caller_stack_bytes > max_stack_budget || (caller_stack_bytes as int) + (callee_stack_bytes as int) > (max_stack_budget as int),"
+      ],
+      "sha256": "85e5f530cd1151a9264f0d99d8370e9987d3db49550ee806257b39b2221f73a1",
+      "signature": "pub proof fn lemma_linked_callee_stack_budget_exceeded_rejected( code_len: u64, code_digest_nonzero: bool, caller_stack_bytes: u64, callee_stack_bytes: u64, max_stack_budget: u64, call_depth: u32, max_call_depth: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_linked_callee_window_policy_valid_implies_all_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "code_len >= 1u64, code_len <= LINKED_MAX_CALLEE_CODE_BYTES, code_digest_nonzero, (caller_stack_bytes as int) + (callee_stack_bytes as int) <= (max_stack_budget as int), (caller_stack_bytes as int) + (callee_stack_bytes as int) <= (u64::MAX as int), max_call_depth >= 1u32, max_call_depth <= LINKED_MAX_CALL_DEPTH, (call_depth as int) + 1 <= (max_call_depth as int), (call_depth as int) + 1 <= (LINKED_MAX_CALL_DEPTH as int),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_linked_callee_window_policy_valid( code_len, code_digest_nonzero, caller_stack_bytes, callee_stack_bytes, max_stack_budget, call_depth, max_call_depth, ),"
+      ],
+      "sha256": "dc2b5fc113be399074ff6c683982e59b823075bb60d18c2c095b7f29bf5ae963",
+      "signature": "pub proof fn lemma_linked_callee_window_policy_valid_implies_all_invariants( code_len: u64, code_digest_nonzero: bool, caller_stack_bytes: u64, callee_stack_bytes: u64, max_stack_budget: u64, call_depth: u32, max_call_depth: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_linked_callee_zero_code_digest_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_linked_callee_window_policy_valid( code_len, code_digest_nonzero, caller_stack_bytes, callee_stack_bytes, max_stack_budget, call_depth, max_call_depth, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!code_digest_nonzero,"
+      ],
+      "sha256": "d1a8f1d94ca0d225d222ac3bcd2ef0b929739060a8a92f848f1182bbbe68b436",
+      "signature": "pub proof fn lemma_linked_callee_zero_code_digest_rejected( code_len: u64, code_digest_nonzero: bool, caller_stack_bytes: u64, callee_stack_bytes: u64, max_stack_budget: u64, call_depth: u32, max_call_depth: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_quorum_dev_ci_key_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_receipt_quorum_upgrade_policy_valid( profile_rank, independent_kernels, live_replayed, dev_ci_key_used, unpermitted_axioms, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "dev_ci_key_used,"
+      ],
+      "sha256": "fd365f48aa60f68c0287e6cee37b0ffa724fd49cae3fbea2c9b8bd7a9adf34f8",
+      "signature": "pub proof fn lemma_quorum_dev_ci_key_rejected( profile_rank: u8, independent_kernels: u8, live_replayed: bool, dev_ci_key_used: bool, unpermitted_axioms: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_quorum_insufficient_kernels_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_receipt_quorum_upgrade_policy_valid( profile_rank, independent_kernels, live_replayed, dev_ci_key_used, unpermitted_axioms, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "independent_kernels < QUORUM_REQUIRED_KERNELS,"
+      ],
+      "sha256": "cad375aa94a28cdfeb3725f7c9b3a08f05f8dfad23e819a459dbde1e20927af8",
+      "signature": "pub proof fn lemma_quorum_insufficient_kernels_rejected( profile_rank: u8, independent_kernels: u8, live_replayed: bool, dev_ci_key_used: bool, unpermitted_axioms: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_quorum_invalid_profile_rank_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_receipt_quorum_upgrade_policy_valid( profile_rank, independent_kernels, live_replayed, dev_ci_key_used, unpermitted_axioms, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "profile_rank < QUORUM_MIN_PROFILE_RANK || profile_rank > QUORUM_MAX_PROFILE_RANK,"
+      ],
+      "sha256": "97369c496da8f588d8e05fc5ebe2e71b3b1d515c7b031f5706dffadd216cf430",
+      "signature": "pub proof fn lemma_quorum_invalid_profile_rank_rejected( profile_rank: u8, independent_kernels: u8, live_replayed: bool, dev_ci_key_used: bool, unpermitted_axioms: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_quorum_not_live_replayed_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_receipt_quorum_upgrade_policy_valid( profile_rank, independent_kernels, live_replayed, dev_ci_key_used, unpermitted_axioms, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!live_replayed,"
+      ],
+      "sha256": "83a95c0d02cf658925cbcf8c3d5d929f470e7156dd214cbb6ea0e5500a9ad338",
+      "signature": "pub proof fn lemma_quorum_not_live_replayed_rejected( profile_rank: u8, independent_kernels: u8, live_replayed: bool, dev_ci_key_used: bool, unpermitted_axioms: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_quorum_unpermitted_axioms_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_receipt_quorum_upgrade_policy_valid( profile_rank, independent_kernels, live_replayed, dev_ci_key_used, unpermitted_axioms, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "unpermitted_axioms,"
+      ],
+      "sha256": "6d95c387e01f462b6ea4ff3cf58d430c7f68cdd6122cfb47e9192d4875b6b785",
+      "signature": "pub proof fn lemma_quorum_unpermitted_axioms_rejected( profile_rank: u8, independent_kernels: u8, live_replayed: bool, dev_ci_key_used: bool, unpermitted_axioms: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_receipt_quorum_upgrade_valid_implies_all_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "profile_rank >= QUORUM_MIN_PROFILE_RANK, profile_rank <= QUORUM_MAX_PROFILE_RANK, independent_kernels >= QUORUM_REQUIRED_KERNELS, live_replayed, !dev_ci_key_used, !unpermitted_axioms,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_receipt_quorum_upgrade_policy_valid( profile_rank, independent_kernels, live_replayed, dev_ci_key_used, unpermitted_axioms, ),"
+      ],
+      "sha256": "dda52d1e3e983dc6e4b2cf73cab776342effc366d012240d8e86d5110e335fba",
+      "signature": "pub proof fn lemma_receipt_quorum_upgrade_valid_implies_all_invariants( profile_rank: u8, independent_kernels: u8, live_replayed: bool, dev_ci_key_used: bool, unpermitted_axioms: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::lemma_store_hotswap_subsumption_valid_implies_all_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_id_eq, old_generation < u64::MAX, new_generation > old_generation, (new_generation as int) == (old_generation as int) + 1, new_stack_bytes <= old_stack_budget, new_ct_level >= old_ct_level, new_code_bound_admitted,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_store_hotswap_subsumption_policy_valid( spec_id_eq, old_generation, new_generation, old_stack_budget, new_stack_bytes, old_ct_level, new_ct_level, new_code_bound_admitted, ),"
+      ],
+      "sha256": "abb43a6ddd8728ffd5bbb6b316e216015f45a47c74255ecc2ad0b34e91f67d63",
+      "signature": "pub proof fn lemma_store_hotswap_subsumption_valid_implies_all_invariants( spec_id_eq: bool, old_generation: u64, new_generation: u64, old_stack_budget: u64, new_stack_bytes: u64, old_ct_level: u8, new_ct_level: u8, new_code_bound_admitted: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::verify_linked_callee_window_policy": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_linked_callee_window_policy_valid( code_len, code_digest_nonzero, caller_stack_bytes, callee_stack_bytes, max_stack_budget, call_depth, max_call_depth, ), match res { Ok(w) => { spec_linked_callee_window_policy_valid( code_len, code_digest_nonzero, caller_stack_bytes, callee_stack_bytes, max_stack_budget, call_depth, max_call_depth, ) && spec_linked_callee_witness_code_len(w) == code_len && spec_linked_callee_witness_code_len(w) >= 1u64 && spec_linked_callee_witness_code_len(w) <= LINKED_MAX_CALLEE_CODE_BYTES && (spec_linked_callee_witness_composed_stack_bytes(w) as int) == (caller_stack_bytes as int) + (callee_stack_bytes as int) && spec_linked_callee_witness_composed_stack_bytes(w) <= max_stack_budget && (spec_linked_callee_witness_call_depth_after(w) as int) == (call_depth as int) + 1 && spec_linked_callee_witness_call_depth_after(w) >= 1u32 && spec_linked_callee_witness_call_depth_after(w) <= max_call_depth && spec_linked_callee_witness_call_depth_after(w) <= LINKED_MAX_CALL_DEPTH }, Err(err) => { !spec_linked_callee_window_policy_valid( code_len, code_digest_nonzero, caller_stack_bytes, callee_stack_bytes, max_stack_budget, call_depth, max_call_depth, ) && ( (err == CoreLinkedAdmissionError::EmptyCalleeCode && code_len == 0u64) || (err == CoreLinkedAdmissionError::CalleeCodeTooLarge && code_len > LINKED_MAX_CALLEE_CODE_BYTES) || (err == CoreLinkedAdmissionError::ZeroCodeDigest && code_len >= 1u64 && code_len <= LINKED_MAX_CALLEE_CODE_BYTES && !code_digest_nonzero) || (err == CoreLinkedAdmissionError::CallerStackExceedsBudget && code_len >= 1u64 && code_len <= LINKED_MAX_CALLEE_CODE_BYTES && code_digest_nonzero && caller_stack_bytes > max_stack_budget) || (err == CoreLinkedAdmissionError::ComposedStackBudgetExceeded && code_len >= 1u64 && code_len <= LINKED_MAX_CALLEE_CODE_BYTES && code_digest_nonzero && caller_stack_bytes <= max_stack_budget && callee_stack_bytes > max_stack_budget - caller_stack_bytes) || (err == CoreLinkedAdmissionError::InvalidMaxCallDepth && code_len >= 1u64 && code_len <= LINKED_MAX_CALLEE_CODE_BYTES && code_digest_nonzero && caller_stack_bytes <= max_stack_budget && callee_stack_bytes <= max_stack_budget - caller_stack_bytes && (max_call_depth == 0u32 || max_call_depth > LINKED_MAX_CALL_DEPTH)) || (err == CoreLinkedAdmissionError::CallDepthExceeded && code_len >= 1u64 && code_len <= LINKED_MAX_CALLEE_CODE_BYTES && code_digest_nonzero && caller_stack_bytes <= max_stack_budget && callee_stack_bytes <= max_stack_budget - caller_stack_bytes && max_call_depth >= 1u32 && max_call_depth <= LINKED_MAX_CALL_DEPTH && call_depth >= max_call_depth) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "4aad43e061b1fd1f681215ca76551e0d65d6587bf53388e6d8e55461aa625c86",
+      "signature": "pub fn verify_linked_callee_window_policy( code_len: u64, code_digest_nonzero: bool, caller_stack_bytes: u64, callee_stack_bytes: u64, max_stack_budget: u64, call_depth: u32, max_call_depth: u32, ) -> Result<VerifiedLinkedCalleeWitness, CoreLinkedAdmissionError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::verify_receipt_quorum_upgrade_policy": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_receipt_quorum_upgrade_policy_valid( profile_rank, independent_kernels, live_replayed, dev_ci_key_used, unpermitted_axioms, ), match res { Ok(w) => { spec_receipt_quorum_upgrade_policy_valid( profile_rank, independent_kernels, live_replayed, dev_ci_key_used, unpermitted_axioms, ) && spec_quorum_witness_profile_rank(w) == profile_rank && spec_quorum_witness_profile_rank(w) >= QUORUM_MIN_PROFILE_RANK && spec_quorum_witness_profile_rank(w) <= QUORUM_MAX_PROFILE_RANK && spec_quorum_witness_independent_kernels(w) == independent_kernels && spec_quorum_witness_independent_kernels(w) >= QUORUM_REQUIRED_KERNELS && spec_quorum_witness_live_replayed(w) }, Err(err) => { !spec_receipt_quorum_upgrade_policy_valid( profile_rank, independent_kernels, live_replayed, dev_ci_key_used, unpermitted_axioms, ) && ( (err == CoreLinkedAdmissionError::InvalidProfileRank && (profile_rank < QUORUM_MIN_PROFILE_RANK || profile_rank > QUORUM_MAX_PROFILE_RANK)) || (err == CoreLinkedAdmissionError::InsufficientKernelQuorum && profile_rank >= QUORUM_MIN_PROFILE_RANK && profile_rank <= QUORUM_MAX_PROFILE_RANK && independent_kernels < QUORUM_REQUIRED_KERNELS) || (err == CoreLinkedAdmissionError::NotLiveReplayed && profile_rank >= QUORUM_MIN_PROFILE_RANK && profile_rank <= QUORUM_MAX_PROFILE_RANK && independent_kernels >= QUORUM_REQUIRED_KERNELS && !live_replayed) || (err == CoreLinkedAdmissionError::DevCiKeyForbidden && profile_rank >= QUORUM_MIN_PROFILE_RANK && profile_rank <= QUORUM_MAX_PROFILE_RANK && independent_kernels >= QUORUM_REQUIRED_KERNELS && live_replayed && dev_ci_key_used) || (err == CoreLinkedAdmissionError::UnpermittedAxiomsPresent && profile_rank >= QUORUM_MIN_PROFILE_RANK && profile_rank <= QUORUM_MAX_PROFILE_RANK && independent_kernels >= QUORUM_REQUIRED_KERNELS && live_replayed && !dev_ci_key_used && unpermitted_axioms) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3a0daafdcf31a09087bd9769984f44bc466abe08617adafe60786705cc0b9b10",
+      "signature": "pub fn verify_receipt_quorum_upgrade_policy( profile_rank: u8, independent_kernels: u8, live_replayed: bool, dev_ci_key_used: bool, unpermitted_axioms: bool, ) -> Result<VerifiedQuorumUpgradeWitness, CoreLinkedAdmissionError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::verify_store_hotswap_subsumption_policy": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_store_hotswap_subsumption_policy_valid( spec_id_eq, old_generation, new_generation, old_stack_budget, new_stack_bytes, old_ct_level, new_ct_level, new_code_bound_admitted, ), match res { Ok(w) => { spec_store_hotswap_subsumption_policy_valid( spec_id_eq, old_generation, new_generation, old_stack_budget, new_stack_bytes, old_ct_level, new_ct_level, new_code_bound_admitted, ) && spec_hotswap_witness_new_generation(w) == new_generation && (spec_hotswap_witness_new_generation(w) as int) == (old_generation as int) + 1 && spec_hotswap_witness_new_generation(w) > old_generation && spec_hotswap_witness_new_stack_bytes(w) == new_stack_bytes && spec_hotswap_witness_new_stack_bytes(w) <= old_stack_budget && spec_hotswap_witness_new_ct_level(w) == new_ct_level && spec_hotswap_witness_new_ct_level(w) >= old_ct_level }, Err(err) => { !spec_store_hotswap_subsumption_policy_valid( spec_id_eq, old_generation, new_generation, old_stack_budget, new_stack_bytes, old_ct_level, new_ct_level, new_code_bound_admitted, ) && ( (err == CoreLinkedAdmissionError::SpecIdMismatch && !spec_id_eq) || (err == CoreLinkedAdmissionError::GenerationOverflow && spec_id_eq && old_generation == u64::MAX) || (err == CoreLinkedAdmissionError::NonMonotonicGeneration && spec_id_eq && old_generation < u64::MAX && (new_generation as int) != (old_generation as int) + 1) || (err == CoreLinkedAdmissionError::StackBudgetRegression && spec_id_eq && old_generation < u64::MAX && (new_generation as int) == (old_generation as int) + 1 && new_stack_bytes > old_stack_budget) || (err == CoreLinkedAdmissionError::CtLevelDowngrade && spec_id_eq && old_generation < u64::MAX && (new_generation as int) == (old_generation as int) + 1 && new_stack_bytes <= old_stack_budget && new_ct_level < old_ct_level) || (err == CoreLinkedAdmissionError::UnadmittedHotswapCode && spec_id_eq && old_generation < u64::MAX && (new_generation as int) == (old_generation as int) + 1 && new_stack_bytes <= old_stack_budget && new_ct_level >= old_ct_level && !new_code_bound_admitted) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "75a57caea2068828dc1885c6a58941d4f38b4522f707f9bc6005c756258a6a63",
+      "signature": "pub fn verify_store_hotswap_subsumption_policy( spec_id_eq: bool, old_generation: u64, new_generation: u64, old_stack_budget: u64, new_stack_bytes: u64, old_ct_level: u8, new_ct_level: u8, new_code_bound_admitted: bool, ) -> Result<VerifiedHotswapSubsumptionWitness, CoreLinkedAdmissionError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
     "lib::tcb_parsers::nssa_parser_core::check_nssa_block_param_bounds": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( param_count >= 1 && param_count <= NSSA_PARSER_MAX_ARGS && nesting_depth <= NSSA_PARSER_MAX_NESTING ), match res { Ok(()) => param_count >= 1 && param_count <= NSSA_PARSER_MAX_ARGS && nesting_depth <= NSSA_PARSER_MAX_NESTING, Err(NssaParserCoreError::TooManyArgs) => param_count == 0 || param_count > NSSA_PARSER_MAX_ARGS, Err(NssaParserCoreError::NestingDepthExceeded) => param_count >= 1 && param_count <= NSSA_PARSER_MAX_ARGS && nesting_depth > NSSA_PARSER_MAX_NESTING, Err(_) => false, } ))]"
@@ -24212,6 +24678,78 @@
       "definition": "pub open spec fn spec_cic_whnf_depth_in_range(max_whnf_depth: u32) -> bool { max_whnf_depth >= 1u32 && max_whnf_depth <= CIC_MAX_WHNF_DEPTH }",
       "sha256": "b810a67cf4fd8f689da915782b9de308cfc1bbd9152ea8ee13001b910b7ce008",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/lean_kernel_policy_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::spec_hotswap_witness_new_ct_level": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_hotswap_witness_new_ct_level( w: VerifiedHotswapSubsumptionWitness, ) -> u8 { w.new_ct_level }",
+      "sha256": "bf27c34eed09befd82fb3d53c4be8481f5527700592ebc2af6d326b9c78ed7ea",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::spec_hotswap_witness_new_generation": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_hotswap_witness_new_generation( w: VerifiedHotswapSubsumptionWitness, ) -> u64 { w.new_generation }",
+      "sha256": "7ef47cc6873928ec68f4a48107bb076eac6c2f60b57bb4ec202601576f7832c5",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::spec_hotswap_witness_new_stack_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_hotswap_witness_new_stack_bytes( w: VerifiedHotswapSubsumptionWitness, ) -> u64 { w.new_stack_bytes }",
+      "sha256": "fad7ed4b219d50569ba8308088068ce43bbf3141da9f19c9c0c82148a03a07aa",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::spec_linked_callee_window_policy_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_linked_callee_window_policy_valid( code_len: u64, code_digest_nonzero: bool, caller_stack_bytes: u64, callee_stack_bytes: u64, max_stack_budget: u64, call_depth: u32, max_call_depth: u32, ) -> bool { code_len >= 1u64 && code_len <= LINKED_MAX_CALLEE_CODE_BYTES && code_digest_nonzero && caller_stack_bytes <= max_stack_budget && callee_stack_bytes <= (max_stack_budget - caller_stack_bytes) && max_call_depth >= 1u32 && max_call_depth <= LINKED_MAX_CALL_DEPTH && call_depth < max_call_depth }",
+      "sha256": "87074538d721b4cc7d5208ce2e9c1d9e0f66d6aec03c1c59e84a9246e4602ce6",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::spec_linked_callee_witness_call_depth_after": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_linked_callee_witness_call_depth_after( w: VerifiedLinkedCalleeWitness, ) -> u32 { w.call_depth_after }",
+      "sha256": "de7e6b7b3963c7a5a068af6c8f9be40613ec01d484c0dcd04fc40982c28063e5",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::spec_linked_callee_witness_code_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_linked_callee_witness_code_len(w: VerifiedLinkedCalleeWitness) -> u64 { w.code_len }",
+      "sha256": "f8978887ed9d8a1d2a9072c6b399f7f553d292dbe5e726b13800a7283472cf0a",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::spec_linked_callee_witness_composed_stack_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_linked_callee_witness_composed_stack_bytes( w: VerifiedLinkedCalleeWitness, ) -> u64 { w.composed_stack_bytes }",
+      "sha256": "11eb85cf370384eead474d875594824c587c409ffdad34206934f74d71968182",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::spec_quorum_witness_independent_kernels": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_quorum_witness_independent_kernels(w: VerifiedQuorumUpgradeWitness) -> u8 { w.independent_kernels }",
+      "sha256": "e5889e15ade480fd73780a7f941d0609dfa1355dcc1aa06584f0aab27762ceb9",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::spec_quorum_witness_live_replayed": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_quorum_witness_live_replayed(w: VerifiedQuorumUpgradeWitness) -> bool { w.live_replayed }",
+      "sha256": "a61f77f7d50b986df4fba03d2f0489c3eef9956f04efad67d61cf053f4e59b64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::spec_quorum_witness_profile_rank": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_quorum_witness_profile_rank(w: VerifiedQuorumUpgradeWitness) -> u8 { w.profile_rank }",
+      "sha256": "6a8a35d2c6db7e1d52680d3ad1a7c1562387c4b2586cf4d4b0de6f425bbed0af",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::spec_receipt_quorum_upgrade_policy_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_receipt_quorum_upgrade_policy_valid( profile_rank: u8, independent_kernels: u8, live_replayed: bool, dev_ci_key_used: bool, unpermitted_axioms: bool, ) -> bool { profile_rank >= QUORUM_MIN_PROFILE_RANK && profile_rank <= QUORUM_MAX_PROFILE_RANK && independent_kernels >= QUORUM_REQUIRED_KERNELS && live_replayed && !dev_ci_key_used && !unpermitted_axioms }",
+      "sha256": "fd7d938916be1665bf2c7eaa2bdc683dc4ad4fb20396166a9b0e13c3db5e9366",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
+    },
+    "lib::tcb_parsers::linked_admission_core::spec_store_hotswap_subsumption_policy_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_store_hotswap_subsumption_policy_valid( spec_id_eq: bool, old_generation: u64, new_generation: u64, old_stack_budget: u64, new_stack_bytes: u64, old_ct_level: u8, new_ct_level: u8, new_code_bound_admitted: bool, ) -> bool { spec_id_eq && old_generation < u64::MAX && (new_generation as int) == (old_generation as int) + 1 && new_stack_bytes <= old_stack_budget && new_ct_level >= old_ct_level && new_code_bound_admitted }",
+      "sha256": "8d0c5284213d3be73d1900355f96accc2f1c60d5f49bad001601ab60e7de7f45",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs"
     },
     "lib::tcb_parsers::nssa_parser_core::spec_count_true": {
       "attributes": [],

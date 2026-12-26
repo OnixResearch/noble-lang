@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 3220;
+pub const MIN_VERIFIED_COUNT: u64 = 3260;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -581,6 +581,36 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::tcb_parsers::lean_kernel_policy_core::verify_cic_delta_binding_policy",
     "lib::tcb_parsers::lean_kernel_policy_core::verify_cic_overlay_axiom_policy",
     "lib::tcb_parsers::lean_kernel_policy_core::verify_cic_replay_budget_policy",
+    "lib::tcb_parsers::linked_admission_core::VerifiedHotswapSubsumptionWitness::new_ct_level",
+    "lib::tcb_parsers::linked_admission_core::VerifiedHotswapSubsumptionWitness::new_generation",
+    "lib::tcb_parsers::linked_admission_core::VerifiedHotswapSubsumptionWitness::new_stack_bytes",
+    "lib::tcb_parsers::linked_admission_core::VerifiedLinkedCalleeWitness::call_depth_after",
+    "lib::tcb_parsers::linked_admission_core::VerifiedLinkedCalleeWitness::code_len",
+    "lib::tcb_parsers::linked_admission_core::VerifiedLinkedCalleeWitness::composed_stack_bytes",
+    "lib::tcb_parsers::linked_admission_core::VerifiedQuorumUpgradeWitness::independent_kernels",
+    "lib::tcb_parsers::linked_admission_core::VerifiedQuorumUpgradeWitness::live_replayed",
+    "lib::tcb_parsers::linked_admission_core::VerifiedQuorumUpgradeWitness::profile_rank",
+    "lib::tcb_parsers::linked_admission_core::lemma_hotswap_ct_downgrade_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_hotswap_generation_non_monotonic_or_overflow_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_hotswap_spec_id_mismatch_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_hotswap_stack_budget_regression_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_hotswap_unadmitted_code_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_linked_callee_call_depth_exceeded_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_linked_callee_invalid_code_len_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_linked_callee_invalid_max_depth_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_linked_callee_stack_budget_exceeded_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_linked_callee_window_policy_valid_implies_all_invariants",
+    "lib::tcb_parsers::linked_admission_core::lemma_linked_callee_zero_code_digest_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_quorum_dev_ci_key_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_quorum_insufficient_kernels_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_quorum_invalid_profile_rank_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_quorum_not_live_replayed_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_quorum_unpermitted_axioms_rejected",
+    "lib::tcb_parsers::linked_admission_core::lemma_receipt_quorum_upgrade_valid_implies_all_invariants",
+    "lib::tcb_parsers::linked_admission_core::lemma_store_hotswap_subsumption_valid_implies_all_invariants",
+    "lib::tcb_parsers::linked_admission_core::verify_linked_callee_window_policy",
+    "lib::tcb_parsers::linked_admission_core::verify_receipt_quorum_upgrade_policy",
+    "lib::tcb_parsers::linked_admission_core::verify_store_hotswap_subsumption_policy",
     "lib::tcb_parsers::option_b_custody_core::VerifiedConRonJobsWitness::jobs",
     "lib::tcb_parsers::option_b_custody_core::VerifiedDepthWitness::observed_rank",
     "lib::tcb_parsers::option_b_custody_core::VerifiedDepthWitness::required_rank",
