@@ -1,0 +1,247 @@
+// Wave 26 Track 2: Pure Noble SSA CAS Store-Routing & Hot-Swap Subtyping Policy Engine
+// (`noble_store_route_step`).
+//
+// Deterministic, bounded, constant-space CAS store routing and refinement-subtyping policy
+// evaluator operating strictly on flat `%ctx[0..512)` (active slot generation, frozen 32-byte
+// `spec_id`, active static stack bound, active constant-time assurance tier, active 32-byte
+// dependency closure hash, monotonic route/deny counters, and structured decision header) and
+// strictly read-only `%io[0..128)` (candidate route request frame).
+// Zero static hazards, zero heap allocation, zero raw pointers, zero loops, constant-time
+// 32-byte digest comparisons.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ctx : u8* (512 B, writable active CAS slot state + structured decision output)
+//   rsi = %io  : u8* (512 B, strictly read-only 128-byte candidate request frame; never written)
+//   rdx = %op  : i64 (1 = OP_ADMIT_ROUTE; any other op fails closed with DENY_BAD_OP = 1)
+//   rcx = %arg : i64 (incoming frame byte length; must equal 128, else DENY_BAD_FRAME = 2)
+//   rax = rc   : i64 (0 = ADMIT_ROUTE, exact non-zero DENY_* code 1..=10 on refusal)
+//
+// `%ctx[0..128)` Layout (little-endian u64 / [u8; 32]):
+//   [  0..  8) decision_code           : output (0 = ALLOW, 1 = DENY)
+//   [  8.. 16) reason_code             : output (0 = ALLOW, 1..=10 = DENY_*)
+//   [ 16.. 24) active_gen              : mutable monotonic active slot generation (0 = empty)
+//   [ 24.. 56) active_spec_id          : [u8; 32] frozen active spec_id (4x u64 LE)
+//   [ 56.. 64) active_stack_bound      : mutable active static stack bound in bytes
+//   [ 64.. 72) active_ct_tier          : mutable active constant-time assurance tier
+//   [ 72..104) active_dep_closure_hash : [u8; 32] active dependency closure BLAKE3 (4x u64 LE)
+//   [104..112) route_count             : mutable monotonic admitted route counter
+//   [112..120) denied_count            : mutable saturating denied route counter
+//   [120..128) active_code_bytes       : mutable active admitted RX code length in bytes
+//
+// `%io[0..128)` Candidate Request Frame Layout (little-endian u64 / [u8; 32]):
+//   [  0..  8) magic                   : u64 LE = 0x4E425352_52455101 ("NBSRREQ\x01")
+//   [  8.. 16) cand_gen                : u64 LE (must satisfy cand_gen > active_gen)
+//   [ 16.. 48) cand_spec_id            : [u8; 32] (non-zero; must == active_spec_id on hot-swap)
+//   [ 48.. 56) cand_stack_bound        : u64 LE (must satisfy <= active_stack_bound on hot-swap)
+//   [ 56.. 64) cand_ct_tier            : u64 LE (must satisfy >= active_ct_tier on hot-swap)
+//   [ 64.. 96) cand_dep_closure_hash   : [u8; 32] (must be non-zero)
+//   [ 96..104) cand_code_bytes         : u64 LE (must satisfy 0 < cand_code_bytes <= max_code_bytes)
+//   [104..112) max_code_bytes          : u64 LE (must be > 0)
+//   [112..120) is_hotswap              : u64 LE (0 = initial install when active_gen==0,
+//                                                1 = hot-swap when active_gen!=0)
+//   [120..128) old_revoked             : u64 LE (0 or 1; must be 1 when is_hotswap==1)
+//
+// Return / `reason_code` values (priority order):
+//    0 = ADMIT_ROUTE
+//    1 = DENY_BAD_OP
+//    2 = DENY_BAD_FRAME
+//    3 = DENY_ZERO_SPEC_ID
+//    4 = DENY_SPEC_DRIFT
+//    5 = DENY_GEN_ROLLBACK
+//    6 = DENY_STACK_REGRESSION
+//    7 = DENY_CT_DOWNGRADE
+//    8 = DENY_CODE_SIZE_BOUNDS
+//    9 = DENY_OLD_NOT_REVOKED
+//   10 = DENY_ZERO_DEP_CLOSURE
+@pre writable_const 0 512
+@pre readable_const 1 512
+fn noble_store_route_step(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c8 = const 8
+  %c16 = const 16
+  %c128 = const 128
+  %all_ones = const -1
+  %magic_expected = const 0x4E42535252455101
+
+  // Load persistent active CAS slot state from %ctx[16..120).
+  %active_gen = buf.load.u64 %ctx, 16
+  %as0 = buf.load.u64 %ctx, 24
+  %as1 = buf.load.u64 %ctx, 32
+  %as2 = buf.load.u64 %ctx, 40
+  %as3 = buf.load.u64 %ctx, 48
+  %active_stack = buf.load.u64 %ctx, 56
+  %active_ct = buf.load.u64 %ctx, 64
+  %route_count = buf.load.u64 %ctx, 104
+  %denied_count = buf.load.u64 %ctx, 112
+
+  let mut %rc = const 1
+  let mut %decision = copy %c1
+
+  %op_ok = i64.eq %op, %c1
+  if %op_ok {
+    %rc = const 2
+    %len_ok = i64.eq %arg, %c128
+    if %len_ok {
+      // Load candidate route request from strictly read-only %io[0..128).
+      %magic = buf.load.u64 %io, %c0
+      %cand_gen = buf.load.u64 %io, %c8
+      %cs0 = buf.load.u64 %io, %c16
+      %cs1 = buf.load.u64 %io, 24
+      %cs2 = buf.load.u64 %io, 32
+      %cs3 = buf.load.u64 %io, 40
+      %cand_stack = buf.load.u64 %io, 48
+      %cand_ct = buf.load.u64 %io, 56
+      %cd0 = buf.load.u64 %io, 64
+      %cd1 = buf.load.u64 %io, 72
+      %cd2 = buf.load.u64 %io, 80
+      %cd3 = buf.load.u64 %io, 88
+      %cand_code = buf.load.u64 %io, 96
+      %max_code = buf.load.u64 %io, 104
+      %is_hotswap = buf.load.u64 %io, 112
+      %old_revoked = buf.load.u64 %io, 120
+
+      // Frame integrity: magic, boolean flags, active-slot vs is_hotswap consistency, route overflow.
+      %magic_ok = i64.eq %magic, %magic_expected
+      %hs_bool = i64.ule %is_hotswap, %c1
+      %rev_bool = i64.ule %old_revoked, %c1
+      %slot_active = i64.ne %active_gen, %c0
+      %mode_ok = i64.eq %is_hotswap, %slot_active
+      %routes_avail = i64.ult %route_count, %all_ones
+
+      %f_ok0 = i64.and %magic_ok, %hs_bool
+      %f_ok1 = i64.and %rev_bool, %mode_ok
+      %f_ok2 = i64.and %f_ok0, %f_ok1
+      %frame_ok = i64.and %f_ok2, %routes_avail
+
+      if %frame_ok {
+        // (a1) Non-zero cand_spec_id (DENY_ZERO_SPEC_ID = 3).
+        %cs01 = i64.or %cs0, %cs1
+        %cs23 = i64.or %cs2, %cs3
+        %cs_all = i64.or %cs01, %cs23
+        %bad_zero_spec = i64.eq %cs_all, %c0
+
+        // (a2) Exact constant-time cand_spec_id == active_spec_id on hot-swap (DENY_SPEC_DRIFT = 4).
+        %as01 = i64.or %as0, %as1
+        %as23 = i64.or %as2, %as3
+        %as_all = i64.or %as01, %as23
+        %active_spec_zero = i64.eq %as_all, %c0
+        %sx0 = i64.xor %cs0, %as0
+        %sx1 = i64.xor %cs1, %as1
+        %sx2 = i64.xor %cs2, %as2
+        %sx3 = i64.xor %cs3, %as3
+        %sx01 = i64.or %sx0, %sx1
+        %sx23 = i64.or %sx2, %sx3
+        %sx_all = i64.or %sx01, %sx23
+        %spec_diff = i64.ne %sx_all, %c0
+        %spec_bad_raw = i64.or %active_spec_zero, %spec_diff
+        %bad_spec_drift = i64.and %is_hotswap, %spec_bad_raw
+
+        // (b) Strict generation monotonicity cand_gen > active_gen (DENY_GEN_ROLLBACK = 5).
+        %bad_gen = i64.ule %cand_gen, %active_gen
+
+        // (c1) Refinement subtyping: cand_stack_bound <= active_stack_bound on hot-swap
+        //      (DENY_STACK_REGRESSION = 6).
+        %stack_grew = i64.ugt %cand_stack, %active_stack
+        %bad_stack = i64.and %is_hotswap, %stack_grew
+
+        // (c2) Refinement subtyping: cand_ct_tier >= active_ct_tier on hot-swap
+        //      (DENY_CT_DOWNGRADE = 7).
+        %ct_dropped = i64.ult %cand_ct, %active_ct
+        %bad_ct = i64.and %is_hotswap, %ct_dropped
+
+        // (d) Bounded non-empty code size: 0 < cand_code_bytes <= max_code_bytes
+        //     (DENY_CODE_SIZE_BOUNDS = 8).
+        %code_zero = i64.eq %cand_code, %c0
+        %max_zero = i64.eq %max_code, %c0
+        %code_over = i64.ugt %cand_code, %max_code
+        %code_bad0 = i64.or %code_zero, %max_zero
+        %bad_code_size = i64.or %code_bad0, %code_over
+
+        // (e) Displaced RX generation must be revoked on hot-swap: old_revoked == 1
+        //     (DENY_OLD_NOT_REVOKED = 9).
+        %not_revoked = i64.ne %old_revoked, %c1
+        %bad_revoke = i64.and %is_hotswap, %not_revoked
+
+        // (f) Non-zero dependency closure hash (DENY_ZERO_DEP_CLOSURE = 10).
+        %cd01 = i64.or %cd0, %cd1
+        %cd23 = i64.or %cd2, %cd3
+        %cd_all = i64.or %cd01, %cd23
+        %bad_dep = i64.eq %cd_all, %c0
+
+        // Deterministic priority-encoded verdict (lowest priority first, highest wins).
+        %rc = copy %c0
+        if %bad_dep {
+          %rc = const 10
+        } else {
+        }
+        if %bad_revoke {
+          %rc = const 9
+        } else {
+        }
+        if %bad_code_size {
+          %rc = const 8
+        } else {
+        }
+        if %bad_ct {
+          %rc = const 7
+        } else {
+        }
+        if %bad_stack {
+          %rc = const 6
+        } else {
+        }
+        if %bad_gen {
+          %rc = const 5
+        } else {
+        }
+        if %bad_spec_drift {
+          %rc = const 4
+        } else {
+        }
+        if %bad_zero_spec {
+          %rc = const 3
+        } else {
+        }
+
+        %admitted = i64.eq %rc, %c0
+        if %admitted {
+          %decision = copy %c0
+          %next_routes = i64.add %route_count, %c1
+          buf.store.u64 %ctx, 16, %cand_gen
+          buf.store.u64 %ctx, 24, %cs0
+          buf.store.u64 %ctx, 32, %cs1
+          buf.store.u64 %ctx, 40, %cs2
+          buf.store.u64 %ctx, 48, %cs3
+          buf.store.u64 %ctx, 56, %cand_stack
+          buf.store.u64 %ctx, 64, %cand_ct
+          buf.store.u64 %ctx, 72, %cd0
+          buf.store.u64 %ctx, 80, %cd1
+          buf.store.u64 %ctx, 88, %cd2
+          buf.store.u64 %ctx, 96, %cd3
+          buf.store.u64 %ctx, 104, %next_routes
+          buf.store.u64 %ctx, 120, %cand_code
+        } else {
+        }
+      } else {
+      }
+    } else {
+    }
+  } else {
+  }
+
+  %was_denied = i64.ne %rc, %c0
+  if %was_denied {
+    %can_inc = i64.ult %denied_count, %all_ones
+    if %can_inc {
+      %next_denied = i64.add %denied_count, %c1
+      buf.store.u64 %ctx, 112, %next_denied
+    } else {
+    }
+  } else {
+  }
+
+  buf.store.u64 %ctx, %c0, %decision
+  buf.store.u64 %ctx, %c8, %rc
+  ret %rc
+}

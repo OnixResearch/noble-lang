@@ -1,19 +1,25 @@
 #![forbid(unsafe_code)]
-//! Production Stage-1 `.nssa` TCB Admission Gate & Pure `.nssa` Agent Firewall Policy Engine
-//! Bridge (`StrictNpkgV3Only`, ZERO Rust Fallback).
+//! Production Stage-1 `.nssa` TCB Admission Gate, Pure `.nssa` Agent Firewall Policy Engine,
+//! and Pure `.nssa` CAS Store-Routing & Subtyping Policy Bridge (`StrictNpkgV3Only`, ZERO Rust
+//! Fallback).
 //!
 //! Connects `noble-execd` strictly through Stage 0's audited `.npkg` v3 funnel
 //! ([`admit_stage1_tcb_kernel`] + [`Stage1SelfHostedTcbRegistry`]) to:
-//! 1. [`ExecdStage1AdmissionGate`]: requires ALL 5 Stage-1 `.nssa` TCB kernels
+//! 1. [`ExecdStage1AdmissionGate`]: requires ALL 6 Stage-1 `.nssa` TCB kernels
 //!    (`NpkgV3HeaderCheck`, `Nld1HeaderCheck`, `CicPolicyGate`, `LmsEnvelopeGate`,
-//!    `NssaDefInitGate`) to be admitted and RX-sealed before gating an incoming `.npkg` v3 +
-//!    `NLD1` + CIC/LMS/SSA admission envelope live on host silicon and minting a private-field
-//!    [`Stage1PreAdmittedVerdict`] witness.
+//!    `NssaDefInitGate`, `ElfPvhGate`) to be admitted and RX-sealed before gating an incoming
+//!    `.npkg` v3 + `NLD1` + CIC/LMS/SSA + static-PVH ELF64 admission envelope live on host
+//!    silicon and minting a private-field [`Stage1PreAdmittedVerdict`] witness.
 //! 2. [`Stage1AdmittedFirewallKernel`]: wraps a Stage-0-admitted, RX-sealed `noble_firewall_step`
 //!    `.npkg` v3 kernel, evaluates agent requests live on host silicon with monotonic rate/byte
 //!    budget accounting, mints a private-field linear [`FirewallAllowPermit`] witness on `ALLOW`,
 //!    and supports atomic W^X hot-swap (`hot_swap_firewall_kernel`) revoking the displaced RX
 //!    region via [`RevocableExecMemoryPort`].
+//! 3. [`Stage1AdmittedStoreRouterKernel`]: wraps a Stage-0-admitted, RX-sealed
+//!    `noble_store_route_step` `.npkg` v3 kernel, evaluates CAS store routing & hot-swap
+//!    refinement-subtyping candidates live on host silicon, mints a private-field linear
+//!    [`StoreRoutePermit`] witness on `ADMIT_ROUTE`, and supports atomic W^X hot-swap
+//!    (`hot_swap_router_kernel`) revoking the displaced RX region via [`RevocableExecMemoryPort`].
 
 use alloc::format;
 
@@ -53,14 +59,15 @@ pub const FIREWALL_MAX_PATH_BYTES: usize = 64;
 /// Canonical `%op` code for firewall request evaluation (`OP_EVALUATE = 1`).
 pub const FIREWALL_OP_EVALUATE: i64 = 1;
 
-/// Exhaustive list of the 5 mandatory Stage-1 `.nssa` TCB kernel roles required by
+/// Exhaustive list of the 6 mandatory Stage-1 `.nssa` TCB kernel roles required by
 /// [`ExecdStage1AdmissionGate`].
-pub const REQUIRED_STAGE1_TCB_ROLES: [Stage1TcbRole; 5] = [
+pub const REQUIRED_STAGE1_TCB_ROLES: [Stage1TcbRole; 6] = [
     Stage1TcbRole::NpkgV3HeaderCheck,
     Stage1TcbRole::Nld1HeaderCheck,
     Stage1TcbRole::CicPolicyGate,
     Stage1TcbRole::LmsEnvelopeGate,
     Stage1TcbRole::NssaDefInitGate,
+    Stage1TcbRole::ElfPvhGate,
 ];
 
 /// Returned when `tcb_npkg_v3_header_check` rejects an incoming `.npkg` v3 header live on silicon.
@@ -84,6 +91,9 @@ pub const E_STAGE1_GATE_LMS_ENVELOPE_REJECTED: &str = "E_STAGE1_GATE_LMS_ENVELOP
 /// Returned when `tcb_nssa_definit_gate` rejects an `.nssa` ABI/definit summary live on silicon.
 pub const E_STAGE1_GATE_NSSA_DEFINIT_REJECTED: &str = "E_STAGE1_GATE_NSSA_DEFINIT_REJECTED";
 
+/// Returned when `tcb_elf_pvh_gate` rejects a static-PVH ELF64 image live on silicon.
+pub const E_STAGE1_GATE_ELF_PVH_REJECTED: &str = "E_STAGE1_GATE_ELF_PVH_REJECTED";
+
 /// Returned when a Stage-0 handle supplied to [`Stage1AdmittedFirewallKernel`] does not export
 /// [`FIREWALL_STEP_SYMBOL`].
 pub const E_FIREWALL_NPKG_SYMBOL_MISMATCH: &str = "E_FIREWALL_NPKG_SYMBOL_MISMATCH";
@@ -96,6 +106,38 @@ pub const E_FIREWALL_FRAME_TOO_LARGE: &str = "E_FIREWALL_FRAME_TOO_LARGE";
 
 /// Returned when a firewall kernel produces an inconsistent decision/reason header in `%ctx`.
 pub const E_FIREWALL_MALFORMED_DECISION: &str = "E_FIREWALL_MALFORMED_DECISION";
+
+/// Canonical `.nssa` symbol exported by `kernels/os/noble_store_route_step.nssa`.
+pub const STORE_ROUTER_STEP_SYMBOL: &str = "noble_store_route_step";
+
+/// Magic header (`"NBSRREQ\x01"`) expected by `kernels/os/noble_store_route_step.nssa`.
+pub const STORE_ROUTER_REQ_MAGIC: u64 = 0x4E42_5352_5245_5101;
+
+/// Fixed `%ctx` byte size (`@pre writable_const 0 512`) for `noble_store_route_step`.
+pub const STORE_ROUTER_CTX_BYTES: usize = 512;
+
+/// Fixed `%io` byte size (`@pre readable_const 1 512`) for `noble_store_route_step`.
+pub const STORE_ROUTER_IO_BYTES: usize = 512;
+
+/// Fixed candidate request frame byte length in `%io[0..128)` for `noble_store_route_step`.
+pub const STORE_ROUTER_REQ_BYTES: usize = 128;
+
+/// Canonical `%op` code for CAS store-route admission evaluation (`OP_ADMIT_ROUTE = 1`).
+pub const STORE_ROUTER_OP_ADMIT_ROUTE: i64 = 1;
+
+/// Returned when a Stage-0 handle supplied to [`Stage1AdmittedStoreRouterKernel`] does not export
+/// [`STORE_ROUTER_STEP_SYMBOL`].
+pub const E_STORE_ROUTER_NPKG_SYMBOL_MISMATCH: &str = "E_STORE_ROUTER_NPKG_SYMBOL_MISMATCH";
+
+/// Returned when a Stage-0 handle supplied to [`Stage1AdmittedStoreRouterKernel`] lacks complete
+/// admission and code-binding evidence.
+pub const E_STORE_ROUTER_NPKG_NOT_ADMITTED: &str = "E_STORE_ROUTER_NPKG_NOT_ADMITTED";
+
+/// Returned when a store-router request frame length overflows or exceeds [`STORE_ROUTER_IO_BYTES`].
+pub const E_STORE_ROUTER_FRAME_TOO_LARGE: &str = "E_STORE_ROUTER_FRAME_TOO_LARGE";
+
+/// Returned when a store-router kernel produces an inconsistent decision/state header in `%ctx`.
+pub const E_STORE_ROUTER_MALFORMED_DECISION: &str = "E_STORE_ROUTER_MALFORMED_DECISION";
 
 /// Typed input for `tcb_cic_policy_gate(op=0)` replay budget verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,8 +235,8 @@ impl CicDeltaBindingPolicyInput {
     }
 }
 
-/// Complete incoming `.npkg` v3 + `NLD1` + CIC + LMS + `.nssa` envelope gated by all 5 Stage-1
-/// `.nssa` TCB kernels inside [`ExecdStage1AdmissionGate::gate_incoming_envelope`].
+/// Complete incoming `.npkg` v3 + `NLD1` + CIC + LMS + `.nssa` + static-PVH ELF64 envelope gated
+/// by all 6 Stage-1 `.nssa` TCB kernels inside [`ExecdStage1AdmissionGate::gate_incoming_envelope`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stage1AdmissionEnvelope<'a> {
     pub npkg_v3_header_wire: &'a [u8],
@@ -204,10 +246,11 @@ pub struct Stage1AdmissionEnvelope<'a> {
     pub cic_delta: CicDeltaBindingPolicyInput,
     pub lms_envelope: Stage1LmsEnvelopeInput,
     pub nssa_definit: Stage1NssaDefInitInput,
+    pub elf_pvh_image_wire: &'a [u8],
 }
 
 /// Private-field, non-forgeable linear witness minted exclusively by
-/// [`ExecdStage1AdmissionGate::gate_incoming_envelope`] after all 5 Stage-1 `.nssa` TCB kernels
+/// [`ExecdStage1AdmissionGate::gate_incoming_envelope`] after all 6 Stage-1 `.nssa` TCB kernels
 /// pass live on host silicon under [`Stage1DispatchPolicy::StrictNpkgV3Only`].
 ///
 /// External callers cannot forge a verdict via struct literal construction:
@@ -226,6 +269,9 @@ pub struct Stage1AdmissionEnvelope<'a> {
 ///     lms_leaf_index_q: 0,
 ///     nssa_claimed_join_mask: 1,
 ///     nssa_total_params: 4,
+///     elf_pt_load_count: 2,
+///     elf_rx_load_count: 1,
+///     elf_entry_vaddr: 0x200000,
 ///     verdict_blake3: [0u8; 32],
 /// };
 /// ```
@@ -260,6 +306,9 @@ pub struct Stage1PreAdmittedVerdict {
     lms_leaf_index_q: u64,
     nssa_claimed_join_mask: u64,
     nssa_total_params: u64,
+    elf_pt_load_count: u64,
+    elf_rx_load_count: u64,
+    elf_entry_vaddr: u64,
     verdict_blake3: [u8; 32],
 }
 
@@ -304,6 +353,18 @@ impl Stage1PreAdmittedVerdict {
         self.nssa_total_params
     }
 
+    pub const fn elf_pt_load_count(&self) -> u64 {
+        self.elf_pt_load_count
+    }
+
+    pub const fn elf_rx_load_count(&self) -> u64 {
+        self.elf_rx_load_count
+    }
+
+    pub const fn elf_entry_vaddr(&self) -> u64 {
+        self.elf_entry_vaddr
+    }
+
     pub const fn verdict_blake3(&self) -> &[u8; 32] {
         &self.verdict_blake3
     }
@@ -312,7 +373,7 @@ impl Stage1PreAdmittedVerdict {
 /// Production Stage-1 `.nssa` TCB Admission Gate in `noble-execd`.
 ///
 /// Wraps [`Stage1SelfHostedTcbRegistry`] strictly under
-/// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback) and requires all 5 Stage-1
+/// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback) and requires all 6 Stage-1
 /// `.nssa` TCB kernels ([`REQUIRED_STAGE1_TCB_ROLES`]) to be Stage-0-admitted and RX-sealed
 /// before minting [`Stage1PreAdmittedVerdict`].
 #[derive(Debug)]
@@ -344,8 +405,8 @@ impl ExecdStage1AdmissionGate {
         self.registry.role_generation(role)
     }
 
-    /// Returns `true` iff all 5 mandatory Stage-1 `.nssa` TCB roles are admitted and RX-sealed.
-    pub fn all_five_roles_admitted(&self) -> bool {
+    /// Returns `true` iff all 6 mandatory Stage-1 `.nssa` TCB roles are admitted and RX-sealed.
+    pub fn all_six_roles_admitted(&self) -> bool {
         REQUIRED_STAGE1_TCB_ROLES
             .iter()
             .all(|&role| self.registry.is_role_admitted(role))
@@ -392,9 +453,9 @@ impl ExecdStage1AdmissionGate {
             .map_err(|err| Failure::new(err.code, err.message))
     }
 
-    /// Gates an incoming `.npkg` v3 + `NLD1` + CIC/LMS/SSA envelope by executing ALL 5 admitted
-    /// Stage-1 `.nssa` TCB kernels live on `port` under [`Stage1DispatchPolicy::StrictNpkgV3Only`]
-    /// (ZERO Rust fallback).
+    /// Gates an incoming `.npkg` v3 + `NLD1` + CIC/LMS/SSA + static-PVH ELF64 envelope by
+    /// executing ALL 6 admitted Stage-1 `.nssa` TCB kernels live on `port` under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback).
     pub fn gate_incoming_envelope<P: Stage1SealedExec4ArgPort>(
         &self,
         port: &P,
@@ -408,7 +469,7 @@ impl ExecdStage1AdmissionGate {
                 return Err(Failure::new(
                     E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
                     format!(
-                        "ExecdStage1AdmissionGate requires all 5 Stage-1 TCB roles admitted; missing `{role}`"
+                        "ExecdStage1AdmissionGate requires all 6 Stage-1 TCB roles admitted; missing `{role}`"
                     ),
                 ));
             }
@@ -422,6 +483,7 @@ impl ExecdStage1AdmissionGate {
             cic_delta,
             lms_envelope,
             nssa_definit,
+            elf_pvh_image_wire,
         } = *envelope;
 
         // 1. Live `.npkg` v3 wire header + NPTB bijection + disjoint RX extents check.
@@ -511,6 +573,21 @@ impl ExecdStage1AdmissionGate {
             ));
         }
 
+        // 6. Live static-PVH ELF64 header, W^X, identity-mapping & pairwise non-overlap gate.
+        let elf_pvh = self
+            .registry
+            .dispatch_stage1_elf_pvh_gate(port, elf_pvh_image_wire)
+            .map_err(|err| Failure::new(err.code, err.message))?;
+        if !elf_pvh.is_valid() {
+            return Err(Failure::new(
+                E_STAGE1_GATE_ELF_PVH_REJECTED,
+                format!(
+                    "Stage-1 ElfPvhGate refused static-PVH ELF64 image with rc={}",
+                    elf_pvh.status
+                ),
+            ));
+        }
+
         let npkg_len_u64 = u64::try_from(npkg_v3_header_wire.len()).map_err(|_| {
             Failure::new(
                 E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED,
@@ -523,8 +600,14 @@ impl ExecdStage1AdmissionGate {
                 "Stage-1 nld1_header_wire length overflow",
             )
         })?;
+        let elf_pvh_len_u64 = u64::try_from(elf_pvh_image_wire.len()).map_err(|_| {
+            Failure::new(
+                E_STAGE1_GATE_ELF_PVH_REJECTED,
+                "Stage-1 elf_pvh_image_wire length overflow",
+            )
+        })?;
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"noble-execd-stage1-pre-admit-verdict/v1");
+        hasher.update(b"noble-execd-stage1-pre-admit-verdict/v2");
         hasher.update(&npkg_len_u64.to_le_bytes());
         hasher.update(npkg_v3_header_wire);
         hasher.update(&nld1_len_u64.to_le_bytes());
@@ -532,6 +615,8 @@ impl ExecdStage1AdmissionGate {
         hasher.update(&budget_pod);
         hasher.update(&overlay_pod);
         hasher.update(&delta_pod);
+        hasher.update(&elf_pvh_len_u64.to_le_bytes());
+        hasher.update(elf_pvh_image_wire);
         hasher.update(&npkg_sym_count.to_le_bytes());
         hasher.update(&npkg_total_rx_bytes.to_le_bytes());
         hasher.update(&nld1_decl_count.to_le_bytes());
@@ -541,6 +626,9 @@ impl ExecdStage1AdmissionGate {
         hasher.update(&lms_leaf_index_q.to_le_bytes());
         hasher.update(&nssa_claimed_join_mask.to_le_bytes());
         hasher.update(&nssa_total_params.to_le_bytes());
+        hasher.update(&elf_pvh.pt_load_count.to_le_bytes());
+        hasher.update(&elf_pvh.rx_load_count.to_le_bytes());
+        hasher.update(&elf_pvh.entry_vaddr.to_le_bytes());
 
         Ok(Stage1PreAdmittedVerdict {
             policy: Stage1DispatchPolicy::StrictNpkgV3Only,
@@ -553,6 +641,9 @@ impl ExecdStage1AdmissionGate {
             lms_leaf_index_q,
             nssa_claimed_join_mask,
             nssa_total_params,
+            elf_pt_load_count: elf_pvh.pt_load_count,
+            elf_rx_load_count: elf_pvh.rx_load_count,
+            elf_entry_vaddr: elf_pvh.entry_vaddr,
             verdict_blake3: *hasher.finalize().as_bytes(),
         })
     }
@@ -1266,4 +1357,723 @@ fn read_ctx_u64_le(ctx: &[u8; FIREWALL_CTX_BYTES], offset: usize) -> Result<u64,
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| Failure::new(E_FIREWALL_MALFORMED_DECISION, "firewall %ctx u64 OOB"))?;
     Ok(u64::from_le_bytes(bytes))
+}
+
+/// Candidate CAS store-routing & hot-swap refinement request evaluated live by
+/// `noble_store_route_step` strictly under [`Stage1DispatchPolicy::StrictNpkgV3Only`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreRouteCandidate {
+    pub cand_gen: u64,
+    pub cand_spec_id: [u8; 32],
+    pub cand_stack_bound: u64,
+    pub cand_ct_tier: u64,
+    pub cand_dep_closure_hash: [u8; 32],
+    pub cand_code_bytes: u64,
+    pub max_code_bytes: u64,
+    pub is_hotswap: bool,
+    pub old_revoked: bool,
+}
+
+/// Closed fail-closed denial reason decoded from `noble_store_route_step` return code &
+/// `%ctx[8..16)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreRouteDenyReason {
+    BadOp,
+    BadFrame,
+    ZeroSpecId,
+    SpecDrift,
+    GenRollback,
+    StackRegression,
+    CtDowngrade,
+    CodeSizeBounds,
+    OldNotRevoked,
+    ZeroDepClosure,
+}
+
+impl StoreRouteDenyReason {
+    pub const fn as_u64(self) -> u64 {
+        match self {
+            Self::BadOp => 1,
+            Self::BadFrame => 2,
+            Self::ZeroSpecId => 3,
+            Self::SpecDrift => 4,
+            Self::GenRollback => 5,
+            Self::StackRegression => 6,
+            Self::CtDowngrade => 7,
+            Self::CodeSizeBounds => 8,
+            Self::OldNotRevoked => 9,
+            Self::ZeroDepClosure => 10,
+        }
+    }
+
+    pub fn from_u64(raw: u64) -> Result<Self, Failure> {
+        match raw {
+            1 => Ok(Self::BadOp),
+            2 => Ok(Self::BadFrame),
+            3 => Ok(Self::ZeroSpecId),
+            4 => Ok(Self::SpecDrift),
+            5 => Ok(Self::GenRollback),
+            6 => Ok(Self::StackRegression),
+            7 => Ok(Self::CtDowngrade),
+            8 => Ok(Self::CodeSizeBounds),
+            9 => Ok(Self::OldNotRevoked),
+            10 => Ok(Self::ZeroDepClosure),
+            other => Err(Failure::new(
+                E_STORE_ROUTER_MALFORMED_DECISION,
+                format!("unknown store-router deny reason code {other}"),
+            )),
+        }
+    }
+}
+
+/// Structured fail-closed denial returned when `noble_store_route_step` refuses a candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreRouteDenyDecision {
+    pub reason: StoreRouteDenyReason,
+    pub raw_rc: i64,
+    pub active_gen: u64,
+    pub active_stack_bound: u64,
+    pub active_ct_tier: u64,
+    pub router_generation: u64,
+}
+
+/// Private-field, non-forgeable linear permit minted exclusively by
+/// [`Stage1AdmittedStoreRouterKernel::evaluate_route_candidate`] when `noble_store_route_step`
+/// returns `ADMIT_ROUTE (0)` live on host silicon under [`Stage1DispatchPolicy::StrictNpkgV3Only`].
+///
+/// External callers cannot forge a store-route permit via struct literal construction:
+///
+/// ```compile_fail,E0451
+/// use noble_execd::stage1_admit_gate::StoreRoutePermit;
+/// let _forged = StoreRoutePermit {
+///     package_blake3: [0u8; 32],
+///     exec_text_blake3: [0u8; 32],
+///     router_generation: 1,
+///     admitted_gen: 1,
+///     spec_id: [1u8; 32],
+///     stack_bound_bytes: 256,
+///     ct_tier: 2,
+///     dep_closure_hash: [2u8; 32],
+///     code_bytes: 512,
+///     route_count: 1,
+///     is_hotswap: false,
+///     request_blake3: [0u8; 32],
+/// };
+/// ```
+///
+/// Linear store-route permits cannot be duplicated via `.clone()`:
+///
+/// ```compile_fail,E0599
+/// use noble_execd::stage1_admit_gate::StoreRoutePermit;
+/// fn dup(permit: StoreRoutePermit) -> StoreRoutePermit {
+///     permit.clone()
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct StoreRoutePermit {
+    package_blake3: [u8; 32],
+    exec_text_blake3: [u8; 32],
+    router_generation: u64,
+    admitted_gen: u64,
+    spec_id: [u8; 32],
+    stack_bound_bytes: u64,
+    ct_tier: u64,
+    dep_closure_hash: [u8; 32],
+    code_bytes: u64,
+    route_count: u64,
+    is_hotswap: bool,
+    request_blake3: [u8; 32],
+}
+
+impl StoreRoutePermit {
+    pub const fn package_blake3(&self) -> &[u8; 32] {
+        &self.package_blake3
+    }
+
+    pub const fn exec_text_blake3(&self) -> &[u8; 32] {
+        &self.exec_text_blake3
+    }
+
+    pub const fn router_generation(&self) -> u64 {
+        self.router_generation
+    }
+
+    pub const fn admitted_gen(&self) -> u64 {
+        self.admitted_gen
+    }
+
+    pub const fn spec_id(&self) -> &[u8; 32] {
+        &self.spec_id
+    }
+
+    pub const fn stack_bound_bytes(&self) -> u64 {
+        self.stack_bound_bytes
+    }
+
+    pub const fn ct_tier(&self) -> u64 {
+        self.ct_tier
+    }
+
+    pub const fn dep_closure_hash(&self) -> &[u8; 32] {
+        &self.dep_closure_hash
+    }
+
+    pub const fn code_bytes(&self) -> u64 {
+        self.code_bytes
+    }
+
+    pub const fn route_count(&self) -> u64 {
+        self.route_count
+    }
+
+    pub const fn is_hotswap(&self) -> bool {
+        self.is_hotswap
+    }
+
+    pub const fn request_blake3(&self) -> &[u8; 32] {
+        &self.request_blake3
+    }
+}
+
+/// Closed evaluation result returned by
+/// [`Stage1AdmittedStoreRouterKernel::evaluate_route_candidate`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum StoreRouteOutcome {
+    Admit(StoreRoutePermit),
+    Deny(StoreRouteDenyDecision),
+}
+
+/// Private-field, non-forgeable linear receipt minted exclusively by
+/// [`Stage1AdmittedStoreRouterKernel::hot_swap_router_kernel`] after atomically replacing the
+/// active RX-sealed `noble_store_route_step` handle and revoking the displaced RX region.
+///
+/// External callers cannot forge a hot-swap receipt via struct literal construction:
+///
+/// ```compile_fail,E0451
+/// use noble_execd::stage1_admit_gate::StoreRouterHotSwapReceipt;
+/// use noble_verify_core::ports::SealedExecRegion;
+/// fn forge(r: SealedExecRegion) -> StoreRouterHotSwapReceipt {
+///     StoreRouterHotSwapReceipt {
+///         old_package_blake3: [0u8; 32],
+///         new_package_blake3: [0u8; 32],
+///         old_exec_text_blake3: [0u8; 32],
+///         new_exec_text_blake3: [0u8; 32],
+///         old_sealed_region: r,
+///         new_sealed_region: r,
+///         old_region_revoked: true,
+///         generation: 2,
+///     }
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct StoreRouterHotSwapReceipt {
+    old_package_blake3: [u8; 32],
+    new_package_blake3: [u8; 32],
+    old_exec_text_blake3: [u8; 32],
+    new_exec_text_blake3: [u8; 32],
+    old_sealed_region: SealedExecRegion,
+    new_sealed_region: SealedExecRegion,
+    old_region_revoked: bool,
+    generation: u64,
+}
+
+impl StoreRouterHotSwapReceipt {
+    pub const fn old_package_blake3(&self) -> &[u8; 32] {
+        &self.old_package_blake3
+    }
+
+    pub const fn new_package_blake3(&self) -> &[u8; 32] {
+        &self.new_package_blake3
+    }
+
+    pub const fn old_exec_text_blake3(&self) -> &[u8; 32] {
+        &self.old_exec_text_blake3
+    }
+
+    pub const fn new_exec_text_blake3(&self) -> &[u8; 32] {
+        &self.new_exec_text_blake3
+    }
+
+    pub const fn old_sealed_region(&self) -> SealedExecRegion {
+        self.old_sealed_region
+    }
+
+    pub const fn new_sealed_region(&self) -> SealedExecRegion {
+        self.new_sealed_region
+    }
+
+    pub const fn old_region_revoked(&self) -> bool {
+        self.old_region_revoked
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// Admits and RX-seals a `noble_store_route_step` `.npkg` v3 package strictly through Stage 0's
+/// [`admit_stage1_tcb_kernel`] funnel (ZERO local admission or RX-sealing bypasses).
+pub fn admit_stage0_store_router_kernel<P: Stage1SealedExec4ArgPort>(
+    port: &mut P,
+    role: Stage1TcbRole,
+    npkg_bytes: &[u8],
+    auth: &NpkgV3Auth<'_>,
+    policy: &NpkgV3AdmissionPolicy<'_>,
+) -> Result<Stage1AdmittedKernelHandle, Failure> {
+    admit_stage1_tcb_kernel(
+        port,
+        role,
+        STORE_ROUTER_STEP_SYMBOL,
+        npkg_bytes,
+        auth,
+        policy,
+    )
+    .map_err(|err| Failure::new(err.code, err.message))
+}
+
+/// Private-field, non-forgeable wrapper holding a Stage-0-admitted, RX-sealed
+/// `noble_store_route_step` handle strictly under [`Stage1DispatchPolicy::StrictNpkgV3Only`]
+/// (ZERO Rust fallback) plus its monotonic active CAS slot `%ctx` state.
+///
+/// Linear store-router kernel handles cannot be duplicated via `.clone()`:
+///
+/// ```compile_fail,E0599
+/// use noble_execd::stage1_admit_gate::Stage1AdmittedStoreRouterKernel;
+/// fn dup(k: Stage1AdmittedStoreRouterKernel) -> Stage1AdmittedStoreRouterKernel {
+///     k.clone()
+/// }
+/// ```
+#[derive(Debug)]
+pub struct Stage1AdmittedStoreRouterKernel {
+    handle: Stage1AdmittedKernelHandle,
+    generation: u64,
+    ctx: [u8; STORE_ROUTER_CTX_BYTES],
+}
+
+impl Stage1AdmittedStoreRouterKernel {
+    /// Binds a Stage-0-admitted, `WxPageState::RxClean` [`Stage1AdmittedKernelHandle`] exporting
+    /// [`STORE_ROUTER_STEP_SYMBOL`] and initializes an empty active CAS routing slot in `%ctx`.
+    pub fn from_stage0_handle<P: Stage1SealedExec4ArgPort>(
+        handle: Stage1AdmittedKernelHandle,
+        port: &P,
+    ) -> Result<Self, Failure> {
+        validate_store_router_handle(&handle, port)?;
+        let mut ctx = [0u8; STORE_ROUTER_CTX_BYTES];
+        ctx[0..8].copy_from_slice(&1u64.to_le_bytes());
+        ctx[8..16].copy_from_slice(&1u64.to_le_bytes());
+        Ok(Self {
+            handle,
+            generation: 1,
+            ctx,
+        })
+    }
+
+    pub const fn handle(&self) -> &Stage1AdmittedKernelHandle {
+        &self.handle
+    }
+
+    pub const fn policy(&self) -> Stage1DispatchPolicy {
+        self.handle.policy()
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub const fn ctx_snapshot(&self) -> &[u8; STORE_ROUTER_CTX_BYTES] {
+        &self.ctx
+    }
+
+    pub fn active_gen(&self) -> Result<u64, Failure> {
+        read_router_ctx_u64_le(&self.ctx, 16)
+    }
+
+    pub fn active_spec_id(&self) -> Result<[u8; 32], Failure> {
+        read_router_ctx_bytes32(&self.ctx, 24)
+    }
+
+    pub fn active_stack_bound(&self) -> Result<u64, Failure> {
+        read_router_ctx_u64_le(&self.ctx, 56)
+    }
+
+    pub fn active_ct_tier(&self) -> Result<u64, Failure> {
+        read_router_ctx_u64_le(&self.ctx, 64)
+    }
+
+    pub fn active_dep_closure_hash(&self) -> Result<[u8; 32], Failure> {
+        read_router_ctx_bytes32(&self.ctx, 72)
+    }
+
+    pub fn route_count(&self) -> Result<u64, Failure> {
+        read_router_ctx_u64_le(&self.ctx, 104)
+    }
+
+    pub fn denied_count(&self) -> Result<u64, Failure> {
+        read_router_ctx_u64_le(&self.ctx, 112)
+    }
+
+    pub fn active_code_bytes(&self) -> Result<u64, Failure> {
+        read_router_ctx_u64_le(&self.ctx, 120)
+    }
+
+    pub fn into_handle(self) -> Stage1AdmittedKernelHandle {
+        self.handle
+    }
+
+    /// Evaluates one [`StoreRouteCandidate`] live on `port` strictly through the sealed RX
+    /// `noble_store_route_step` kernel (ZERO Rust fallback), minting [`StoreRoutePermit`] on
+    /// `ADMIT_ROUTE (0)` or returning [`StoreRouteDenyDecision`] on any fail-closed refusal.
+    pub fn evaluate_route_candidate<P: Stage1SealedExec4ArgPort>(
+        &mut self,
+        port: &P,
+        candidate: &StoreRouteCandidate,
+    ) -> Result<StoreRouteOutcome, Failure> {
+        validate_store_router_handle(&self.handle, port)?;
+
+        let io_orig = encode_store_route_candidate_io(candidate);
+        let req_len_i64 = i64::try_from(STORE_ROUTER_REQ_BYTES).map_err(|_| {
+            Failure::new(
+                E_STORE_ROUTER_FRAME_TOO_LARGE,
+                "store-router request frame length exceeds i64",
+            )
+        })?;
+        let mut io_copy = io_orig;
+        let mut ctx_next = self.ctx;
+
+        let io_len_u64 = u64::try_from(io_copy.len()).map_err(|_| {
+            Failure::new(
+                E_STORE_ROUTER_FRAME_TOO_LARGE,
+                "store-router %io buffer length overflow",
+            )
+        })?;
+        let ctx_len_u64 = u64::try_from(ctx_next.len()).map_err(|_| {
+            Failure::new(
+                E_STORE_ROUTER_FRAME_TOO_LARGE,
+                "store-router %ctx buffer length overflow",
+            )
+        })?;
+        let _verus_dispatch_witness = verify_stage1_dispatch_frame_policy(
+            self.handle.role().verus_role_id(),
+            true,
+            true,
+            io_len_u64,
+            ctx_len_u64,
+            1,
+        )
+        .map_err(|e| {
+            Failure::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                format!("Verus stage1_boot_core dispatch frame rejected: {e:?}"),
+            )
+        })?;
+
+        let prev_route_count = read_router_ctx_u64_le(&self.ctx, 104)?;
+        let mut args = Stage1CallArgs {
+            buf0: &mut ctx_next,
+            buf1: &mut io_copy,
+            op: STORE_ROUTER_OP_ADMIT_ROUTE,
+            arg: req_len_i64,
+        };
+        let rc = port
+            .invoke_sealed_4arg(
+                self.handle.sealed_region(),
+                self.handle.symbol_exec_offset(),
+                self.handle.symbol_size_bytes(),
+                &mut args,
+            )
+            .map_err(|err| Failure::new(err.code, err.message))?;
+
+        if io_copy != io_orig {
+            return Err(Failure::new(
+                E_STAGE1_TCB_IO_MUTATED,
+                "Stage-1 store-router kernel violated read-only %io immutability contract",
+            ));
+        }
+
+        let decision_code = read_router_ctx_u64_le(&ctx_next, 0)?;
+        let reason_code = read_router_ctx_u64_le(&ctx_next, 8)?;
+        let active_gen = read_router_ctx_u64_le(&ctx_next, 16)?;
+        let active_spec_id = read_router_ctx_bytes32(&ctx_next, 24)?;
+        let active_stack_bound = read_router_ctx_u64_le(&ctx_next, 56)?;
+        let active_ct_tier = read_router_ctx_u64_le(&ctx_next, 64)?;
+        let active_dep_closure_hash = read_router_ctx_bytes32(&ctx_next, 72)?;
+        let route_count = read_router_ctx_u64_le(&ctx_next, 104)?;
+        let active_code_bytes = read_router_ctx_u64_le(&ctx_next, 120)?;
+
+        if rc == 0 {
+            let StoreRouteCandidate {
+                cand_gen,
+                cand_spec_id,
+                cand_stack_bound,
+                cand_ct_tier,
+                cand_dep_closure_hash,
+                cand_code_bytes,
+                max_code_bytes: _,
+                is_hotswap,
+                old_revoked: _,
+            } = *candidate;
+            let expected_route_count = prev_route_count.checked_add(1).ok_or_else(|| {
+                Failure::new(
+                    E_STORE_ROUTER_MALFORMED_DECISION,
+                    "store-router route_count overflow on ADMIT_ROUTE",
+                )
+            })?;
+            if decision_code != 0
+                || reason_code != 0
+                || active_gen != cand_gen
+                || active_spec_id != cand_spec_id
+                || active_stack_bound != cand_stack_bound
+                || active_ct_tier != cand_ct_tier
+                || active_dep_closure_hash != cand_dep_closure_hash
+                || active_code_bytes != cand_code_bytes
+                || route_count != expected_route_count
+            {
+                return Err(Failure::new(
+                    E_STORE_ROUTER_MALFORMED_DECISION,
+                    format!(
+                        "store-router returned rc=0 with inconsistent %ctx state (decision={decision_code}, reason={reason_code})"
+                    ),
+                ));
+            }
+            self.ctx = ctx_next;
+            let request_blake3 = *blake3::hash(&io_orig[..STORE_ROUTER_REQ_BYTES]).as_bytes();
+            return Ok(StoreRouteOutcome::Admit(StoreRoutePermit {
+                package_blake3: *self.handle.package_blake3(),
+                exec_text_blake3: *self.handle.exec_text_blake3(),
+                router_generation: self.generation,
+                admitted_gen: active_gen,
+                spec_id: active_spec_id,
+                stack_bound_bytes: active_stack_bound,
+                ct_tier: active_ct_tier,
+                dep_closure_hash: active_dep_closure_hash,
+                code_bytes: active_code_bytes,
+                route_count,
+                is_hotswap,
+                request_blake3,
+            }));
+        }
+
+        let rc_u64 = u64::try_from(rc).map_err(|_| {
+            Failure::new(
+                E_STORE_ROUTER_MALFORMED_DECISION,
+                format!("store-router returned unexpected negative rc={rc}"),
+            )
+        })?;
+        if decision_code != 1
+            || reason_code != rc_u64
+            || ctx_next[16..112] != self.ctx[16..112]
+            || ctx_next[120..128] != self.ctx[120..128]
+        {
+            return Err(Failure::new(
+                E_STORE_ROUTER_MALFORMED_DECISION,
+                format!(
+                    "store-router deny header or slot immutability mismatch: rc={rc}, decision={decision_code}, reason={reason_code}"
+                ),
+            ));
+        }
+        let reason = StoreRouteDenyReason::from_u64(reason_code)?;
+        self.ctx = ctx_next;
+        Ok(StoreRouteOutcome::Deny(StoreRouteDenyDecision {
+            reason,
+            raw_rc: rc,
+            active_gen,
+            active_stack_bound,
+            active_ct_tier,
+            router_generation: self.generation,
+        }))
+    }
+
+    /// Atomically W^X hot-swaps the active `noble_store_route_step` kernel to a freshly
+    /// Stage-0-admitted, `WxPageState::RxClean` replacement handle, revoking the displaced RX
+    /// region to `GuardUnmapped` via [`RevocableExecMemoryPort`] while preserving monotonic
+    /// active CAS slot state in `%ctx`.
+    pub fn hot_swap_router_kernel<P: Stage1SealedExec4ArgPort + RevocableExecMemoryPort>(
+        &mut self,
+        port: &mut P,
+        new_handle: Stage1AdmittedKernelHandle,
+    ) -> Result<StoreRouterHotSwapReceipt, Failure> {
+        validate_store_router_handle(&new_handle, port)?;
+        let cur_gen = self.generation;
+        let next_gen = cur_gen.checked_add(1).ok_or_else(|| {
+            Failure::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                "store-router kernel generation overflow",
+            )
+        })?;
+
+        let old_region = self.handle.sealed_region();
+        let new_region = new_handle.sealed_region();
+        if old_region.region_id() == new_region.region_id() {
+            return Err(Failure::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                "replacement store-router RX region must be distinct from incumbent region",
+            ));
+        }
+        let new_sym_size_u64 = u64::try_from(new_handle.symbol_size_bytes()).map_err(|_| {
+            Failure::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                "replacement store-router symbol size overflow",
+            )
+        })?;
+        let _verus_cutover_witness = verify_stage1_hotswap_cutover_policy(
+            self.handle.role().verus_role_id(),
+            new_handle.role().verus_role_id(),
+            cur_gen,
+            next_gen,
+            true,
+            new_handle.binding().admitted(),
+            new_sym_size_u64,
+        )
+        .map_err(|e| {
+            Failure::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                format!("Verus stage1_boot_core cutover rejected: {e:?}"),
+            )
+        })?;
+
+        port.revoke_rx_region(old_region)
+            .map_err(|err| Failure::new(E_STAGE1_TCB_REVOKE_FAILED, err.message))?;
+
+        let new_package_blake3 = *new_handle.package_blake3();
+        let new_exec_text_blake3 = *new_handle.exec_text_blake3();
+        let old_handle = core::mem::replace(&mut self.handle, new_handle);
+        self.generation = next_gen;
+
+        Ok(StoreRouterHotSwapReceipt {
+            old_package_blake3: *old_handle.package_blake3(),
+            new_package_blake3,
+            old_exec_text_blake3: *old_handle.exec_text_blake3(),
+            new_exec_text_blake3,
+            old_sealed_region: old_region,
+            new_sealed_region: new_region,
+            old_region_revoked: true,
+            generation: next_gen,
+        })
+    }
+}
+
+fn validate_store_router_handle<P: Stage1SealedExec4ArgPort>(
+    handle: &Stage1AdmittedKernelHandle,
+    port: &P,
+) -> Result<(), Failure> {
+    match handle.policy() {
+        Stage1DispatchPolicy::StrictNpkgV3Only => {}
+    }
+    let binding = handle.binding();
+    if !binding.admitted()
+        || !binding.spec_verified()
+        || !binding.statement_bound()
+        || !binding.code_bound()
+        || !binding.authenticated()
+        || handle.verus_genesis_witness_count() < 1
+    {
+        return Err(Failure::new(
+            E_STORE_ROUTER_NPKG_NOT_ADMITTED,
+            "Stage-0 store-router handle lacks complete verified admission evidence",
+        ));
+    }
+    if handle.symbol_name() != STORE_ROUTER_STEP_SYMBOL {
+        return Err(Failure::new(
+            E_STORE_ROUTER_NPKG_SYMBOL_MISMATCH,
+            format!(
+                "expected Stage-0 store-router symbol `{STORE_ROUTER_STEP_SYMBOL}`, got `{}`",
+                handle.symbol_name()
+            ),
+        ));
+    }
+    let sym_end = handle
+        .symbol_exec_offset()
+        .checked_add(handle.symbol_size_bytes())
+        .ok_or_else(|| {
+            Failure::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                "Stage-0 store-router symbol range overflow",
+            )
+        })?;
+    if handle.symbol_size_bytes() == 0 || sym_end > handle.sealed_region().byte_len() {
+        return Err(Failure::new(
+            E_STAGE1_TCB_SEAL_STATE_INVALID,
+            "Stage-0 store-router symbol range out of sealed RX region bounds",
+        ));
+    }
+    let state = port
+        .region_state(handle.sealed_region().region_id())
+        .map_err(|err| Failure::new(E_STAGE1_TCB_SEAL_STATE_INVALID, err.message))?;
+    match state {
+        WxPageState::RxClean => Ok(()),
+        WxPageState::RwNx => Err(Failure::new(
+            E_STAGE1_TCB_SEAL_STATE_INVALID,
+            "Stage-0 store-router region is not sealed WxPageState::RxClean",
+        )),
+    }
+}
+
+fn encode_store_route_candidate_io(cand: &StoreRouteCandidate) -> [u8; STORE_ROUTER_IO_BYTES] {
+    let StoreRouteCandidate {
+        cand_gen,
+        cand_spec_id,
+        cand_stack_bound,
+        cand_ct_tier,
+        cand_dep_closure_hash,
+        cand_code_bytes,
+        max_code_bytes,
+        is_hotswap,
+        old_revoked,
+    } = *cand;
+    let mut io = [0u8; STORE_ROUTER_IO_BYTES];
+    io[0..8].copy_from_slice(&STORE_ROUTER_REQ_MAGIC.to_le_bytes());
+    io[8..16].copy_from_slice(&cand_gen.to_le_bytes());
+    io[16..48].copy_from_slice(&cand_spec_id);
+    io[48..56].copy_from_slice(&cand_stack_bound.to_le_bytes());
+    io[56..64].copy_from_slice(&cand_ct_tier.to_le_bytes());
+    io[64..96].copy_from_slice(&cand_dep_closure_hash);
+    io[96..104].copy_from_slice(&cand_code_bytes.to_le_bytes());
+    io[104..112].copy_from_slice(&max_code_bytes.to_le_bytes());
+    io[112..120].copy_from_slice(&u64::from(is_hotswap).to_le_bytes());
+    io[120..128].copy_from_slice(&u64::from(old_revoked).to_le_bytes());
+    io
+}
+
+fn read_router_ctx_u64_le(
+    ctx: &[u8; STORE_ROUTER_CTX_BYTES],
+    offset: usize,
+) -> Result<u64, Failure> {
+    let end = offset.checked_add(8).ok_or_else(|| {
+        Failure::new(
+            E_STORE_ROUTER_MALFORMED_DECISION,
+            "store-router %ctx offset wrap",
+        )
+    })?;
+    let bytes: [u8; 8] = ctx
+        .get(offset..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| {
+            Failure::new(
+                E_STORE_ROUTER_MALFORMED_DECISION,
+                "store-router %ctx u64 OOB",
+            )
+        })?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn read_router_ctx_bytes32(
+    ctx: &[u8; STORE_ROUTER_CTX_BYTES],
+    offset: usize,
+) -> Result<[u8; 32], Failure> {
+    let end = offset.checked_add(32).ok_or_else(|| {
+        Failure::new(
+            E_STORE_ROUTER_MALFORMED_DECISION,
+            "store-router %ctx 32B offset wrap",
+        )
+    })?;
+    let bytes: [u8; 32] = ctx
+        .get(offset..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| {
+            Failure::new(
+                E_STORE_ROUTER_MALFORMED_DECISION,
+                "store-router %ctx [u8; 32] OOB",
+            )
+        })?;
+    Ok(bytes)
 }

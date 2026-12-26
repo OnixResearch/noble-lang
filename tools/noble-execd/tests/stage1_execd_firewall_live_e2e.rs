@@ -1,16 +1,18 @@
 #![forbid(unsafe_code)]
-//! Live Stage-1 `.nssa` TCB Admission Gate + Pure `.nssa` Agent Firewall Policy Kernel E2E Suite
-//! (Wave 24 Pillar 2: `.npkg` v3, `StrictNpkgV3Only`, ZERO Rust Fallback).
+//! Live Stage-1 `.nssa` 6-Kernel TCB Admission Gate + Pure `.nssa` Agent Firewall + Pure `.nssa`
+//! CAS Store-Routing & Subtyping Policy Kernel E2E Suite (`.npkg` v3, `StrictNpkgV3Only`, ZERO
+//! Rust Fallback).
 //!
-//! Compiles ALL 5 Stage-1 `.nssa` TCB kernels (`tcb_npkg_v3_header_check`,
+//! Compiles ALL 6 Stage-1 `.nssa` TCB kernels (`tcb_npkg_v3_header_check`,
 //! `tcb_nld1_header_check`, `tcb_cic_policy_gate`, `tcb_lms_envelope_gate`,
-//! `tcb_nssa_definit_gate`) PLUS `kernels/os/noble_firewall_step.nssa` (`baseline` AND
-//! `regalloc`) via `noble-lower` into real x86-64 machine bytes, packages each into a real
-//! Lean-4.35-proved, code-bound `.npkg` v3 container, admits and RX-seals them strictly through
-//! Stage 0 (`admit_stage1_tcb_kernel`), executes live admission & firewall evaluation on host
-//! x86-64 silicon inside `PROT_NONE`-bracketed W^X RX pages + hardware `PROT_READ` `%io`,
-//! atomically W^X hot-swaps `noble_firewall_step` (`baseline -> regalloc`, revoking the old RX
-//! region to `GuardUnmapped`), and proves 1-bit RX code tamper refusal.
+//! `tcb_nssa_definit_gate`, `tcb_elf_pvh_gate`) PLUS `kernels/os/noble_firewall_step.nssa` AND
+//! `kernels/os/noble_store_route_step.nssa` (`baseline` AND `regalloc`) via `noble-lower` into
+//! real x86-64 machine bytes, packages each into a real Lean-4.35-proved, code-bound `.npkg` v3
+//! container, admits and RX-seals them strictly through Stage 0 (`admit_stage1_tcb_kernel`),
+//! executes live admission, firewall, and CAS store-routing evaluation on host x86-64 silicon
+//! inside `PROT_NONE`-bracketed W^X RX pages + hardware `PROT_READ` `%io`, atomically W^X
+//! hot-swaps both `noble_firewall_step` and `noble_store_route_step` (`baseline -> regalloc`,
+//! revoking displaced RX regions to `GuardUnmapped`), and proves 1-bit RX code tamper refusals.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -32,14 +34,18 @@ use noble_embed::stage1_store_boot::{
 };
 use noble_embed::EmbedError;
 use noble_execd::stage1_admit_gate::{
-    admit_stage0_firewall_kernel, CicBudgetPolicyInput, CicDeltaBindingPolicyInput,
-    CicOverlayPolicyInput, ExecdStage1AdmissionGate, FirewallDenyReason, FirewallEvalOutcome,
-    FirewallPolicyConfig, FirewallRequest, Stage1AdmissionEnvelope, Stage1AdmittedFirewallKernel,
-    E_FIREWALL_NPKG_SYMBOL_MISMATCH, E_STAGE1_GATE_CIC_BUDGET_REJECTED,
-    E_STAGE1_GATE_CIC_DELTA_REJECTED, E_STAGE1_GATE_CIC_OVERLAY_REJECTED,
+    admit_stage0_firewall_kernel, admit_stage0_store_router_kernel, CicBudgetPolicyInput,
+    CicDeltaBindingPolicyInput, CicOverlayPolicyInput, ExecdStage1AdmissionGate,
+    FirewallDenyReason, FirewallEvalOutcome, FirewallPolicyConfig, FirewallRequest,
+    Stage1AdmissionEnvelope, Stage1AdmittedFirewallKernel, Stage1AdmittedStoreRouterKernel,
+    StoreRouteCandidate, StoreRouteDenyReason, StoreRouteOutcome, E_FIREWALL_NPKG_SYMBOL_MISMATCH,
+    E_STAGE1_GATE_CIC_BUDGET_REJECTED, E_STAGE1_GATE_CIC_DELTA_REJECTED,
+    E_STAGE1_GATE_CIC_OVERLAY_REJECTED, E_STAGE1_GATE_ELF_PVH_REJECTED,
     E_STAGE1_GATE_LMS_ENVELOPE_REJECTED, E_STAGE1_GATE_NLD1_HEADER_REJECTED,
     E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED, E_STAGE1_GATE_NSSA_DEFINIT_REJECTED,
-    FIREWALL_STEP_SYMBOL,
+    E_STORE_ROUTER_NPKG_SYMBOL_MISMATCH, FIREWALL_STEP_SYMBOL, STORE_ROUTER_CTX_BYTES,
+    STORE_ROUTER_IO_BYTES, STORE_ROUTER_REQ_BYTES, STORE_ROUTER_REQ_MAGIC,
+    STORE_ROUTER_STEP_SYMBOL,
 };
 use noble_pcc_core::binary_delta_core::{NLD1_MAGIC, NLD1_VERSION};
 use noble_pcc_core::npkg_header_core::NPKG_PROOF_TABLE_MAGIC;
@@ -568,6 +574,7 @@ struct PackagedKernel {
     symbol_name: &'static str,
     ssa_blake3: String,
     exec_bytes: Vec<u8>,
+    stack_bound_bytes: u32,
     npkg_bytes: Vec<u8>,
     nld1_bytes: Vec<u8>,
 }
@@ -581,10 +588,15 @@ struct Stage1FirewallFixture {
     cic_gate: PackagedKernel,
     lms_gate: PackagedKernel,
     nssa_definit: PackagedKernel,
+    elf_pvh_gate: PackagedKernel,
     fw_baseline: PackagedKernel,
     fw_regalloc: PackagedKernel,
+    router_baseline: PackagedKernel,
+    router_regalloc: PackagedKernel,
     tampered_fw_npkg: Vec<u8>,
     wrong_symbol_fw_npkg: Vec<u8>,
+    tampered_router_npkg: Vec<u8>,
+    wrong_symbol_router_npkg: Vec<u8>,
 }
 
 impl Stage1FirewallFixture {
@@ -695,10 +707,24 @@ impl Stage1FirewallFixture {
                 ),
             ),
             (
+                "Stage1FwElfPvh",
+                Stage1TcbRole::ElfPvhGate,
+                Stage1TcbRole::ElfPvhGate.default_symbol_name(),
+                0x86u8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_elf_pvh_gate.nssa",
+                    Stage1TcbRole::ElfPvhGate.default_symbol_name(),
+                    false,
+                    "tcb_elf_pvh_gate",
+                ),
+            ),
+            (
                 "Stage1FwBaseline",
                 Stage1TcbRole::CicPolicyGate,
                 FIREWALL_STEP_SYMBOL,
-                0x86u8,
+                0x87u8,
                 lower_nssa_kernel(
                     &root,
                     lower_dir,
@@ -712,7 +738,7 @@ impl Stage1FirewallFixture {
                 "Stage1FwRegalloc",
                 Stage1TcbRole::CicPolicyGate,
                 FIREWALL_STEP_SYMBOL,
-                0x87u8,
+                0x88u8,
                 lower_nssa_kernel(
                     &root,
                     lower_dir,
@@ -722,10 +748,40 @@ impl Stage1FirewallFixture {
                     "noble_firewall_step_regalloc",
                 ),
             ),
+            (
+                "Stage1RouterBaseline",
+                Stage1TcbRole::CicPolicyGate,
+                STORE_ROUTER_STEP_SYMBOL,
+                0x89u8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/os/noble_store_route_step.nssa",
+                    STORE_ROUTER_STEP_SYMBOL,
+                    false,
+                    "noble_store_route_step_baseline",
+                ),
+            ),
+            (
+                "Stage1RouterRegalloc",
+                Stage1TcbRole::CicPolicyGate,
+                STORE_ROUTER_STEP_SYMBOL,
+                0x8Au8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/os/noble_store_route_step.nssa",
+                    STORE_ROUTER_STEP_SYMBOL,
+                    true,
+                    "noble_store_route_step_regalloc",
+                ),
+            ),
         ];
 
-        let fw_base_elf_copy = lowered_specs[5].4.elf_bytes.clone();
-        let fw_base_stack = lowered_specs[5].4.stack_bound_bytes;
+        let fw_base_elf_copy = lowered_specs[6].4.elf_bytes.clone();
+        let fw_base_stack = lowered_specs[6].4.stack_bound_bytes;
+        let router_base_elf_copy = lowered_specs[8].4.elf_bytes.clone();
+        let router_base_stack = lowered_specs[8].4.stack_bound_bytes;
 
         let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
         let lean_tmp = TempDirGuard::new("noble-w24-lean");
@@ -784,7 +840,7 @@ impl Stage1FirewallFixture {
         )
         .expect("derive consumer meaning pin");
 
-        // Compile all 7 Lean 4.35 code-bound proofs in parallel.
+        // Compile all 10 Lean 4.35 code-bound proofs in parallel.
         let mut built: Vec<PackagedKernel> = std::thread::scope(|scope| {
             let handles: Vec<_> = lowered_specs
                 .into_iter()
@@ -835,7 +891,7 @@ impl Stage1FirewallFixture {
                             spec_id: [tag; 32],
                             contract_id: [tag.wrapping_add(1); 32],
                             abi_id: [tag.wrapping_add(2); 32],
-                            metadata_bytes: b"{\"wave\":\"24-pillar2-stage1-firewall\"}",
+                            metadata_bytes: b"{\"wave\":\"26-track2-stage1-router-firewall\"}",
                             exec_text_bytes: &lowered.exec_bytes,
                             payload_bytes: &lowered.elf_bytes,
                             witness_bytes: &[],
@@ -848,6 +904,7 @@ impl Stage1FirewallFixture {
                             symbol_name: sym_name,
                             ssa_blake3: lowered.ssa_blake3,
                             exec_bytes: lowered.exec_bytes,
+                            stack_bound_bytes: lowered.stack_bound_bytes,
                             npkg_bytes,
                             nld1_bytes,
                         }
@@ -860,8 +917,11 @@ impl Stage1FirewallFixture {
                 .collect()
         });
 
+        let router_regalloc = built.pop().expect("router_regalloc");
+        let router_baseline = built.pop().expect("router_baseline");
         let fw_regalloc = built.pop().expect("fw_regalloc");
         let fw_baseline = built.pop().expect("fw_baseline");
+        let elf_pvh_gate = built.pop().expect("elf_pvh_gate");
         let nssa_definit = built.pop().expect("nssa_definit");
         let lms_gate = built.pop().expect("lms_gate");
         let cic_gate = built.pop().expect("cic_gate");
@@ -884,16 +944,16 @@ impl Stage1FirewallFixture {
             size_bytes: u32::try_from(tampered_exec.len()).expect("len fits u32"),
             stack_bound_bytes: fw_base_stack,
             isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
-            spec_id: [0x88u8; 32],
+            spec_id: [0x8Bu8; 32],
             target_root: FW_LEAN_TARGET_ROOT,
             nld1_bytes: &fw_baseline.nld1_bytes,
         }];
         let tampered_fw_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
             layout: NpkgFatLayoutMode::SingleIsa,
             elf_kind: NpkgElfKind::Dyn,
-            spec_id: [0x88u8; 32],
-            contract_id: [0x89u8; 32],
-            abi_id: [0x8Au8; 32],
+            spec_id: [0x8Bu8; 32],
+            contract_id: [0x8Cu8; 32],
+            abi_id: [0x8Du8; 32],
             metadata_bytes: b"{\"kernel\":\"noble_firewall_step_tampered\"}",
             exec_text_bytes: &tampered_exec,
             payload_bytes: &tampered_elf,
@@ -909,16 +969,16 @@ impl Stage1FirewallFixture {
             size_bytes: u32::try_from(fw_baseline.exec_bytes.len()).expect("len fits u32"),
             stack_bound_bytes: fw_base_stack,
             isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
-            spec_id: [0x8Bu8; 32],
+            spec_id: [0x8Eu8; 32],
             target_root: FW_LEAN_TARGET_ROOT,
             nld1_bytes: &fw_baseline.nld1_bytes,
         }];
         let wrong_symbol_fw_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
             layout: NpkgFatLayoutMode::SingleIsa,
             elf_kind: NpkgElfKind::Dyn,
-            spec_id: [0x8Bu8; 32],
-            contract_id: [0x8Cu8; 32],
-            abi_id: [0x8Du8; 32],
+            spec_id: [0x8Eu8; 32],
+            contract_id: [0x8Fu8; 32],
+            abi_id: [0x90u8; 32],
             metadata_bytes: b"{\"kernel\":\"wrong_symbol\"}",
             exec_text_bytes: &fw_baseline.exec_bytes,
             payload_bytes: &fw_base_elf_copy,
@@ -927,6 +987,66 @@ impl Stage1FirewallFixture {
             symbols: &wrong_syms,
         })
         .expect("build wrong-symbol firewall .npkg v3");
+
+        // Build a 1-bit RX code-tampered `.npkg` v3 for `noble_store_route_step` carrying the
+        // original Lean proof (`router_baseline.nld1_bytes`) with matching tampered ELF `.text`.
+        let mut tampered_router_exec = router_baseline.exec_bytes.clone();
+        tampered_router_exec[0] ^= 0x01;
+        let mut tampered_router_elf = router_base_elf_copy.clone();
+        let router_text_pos = tampered_router_elf
+            .windows(router_baseline.exec_bytes.len())
+            .position(|w| w == router_baseline.exec_bytes.as_slice())
+            .expect("locate baseline store-router exec_bytes inside ELF64 payload");
+        tampered_router_elf[router_text_pos] ^= 0x01;
+        let tampered_router_syms = [NpkgV3BuildSymbol {
+            name: STORE_ROUTER_STEP_SYMBOL,
+            exec_offset: 0,
+            size_bytes: u32::try_from(tampered_router_exec.len()).expect("len fits u32"),
+            stack_bound_bytes: router_base_stack,
+            isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+            spec_id: [0x91u8; 32],
+            target_root: FW_LEAN_TARGET_ROOT,
+            nld1_bytes: &router_baseline.nld1_bytes,
+        }];
+        let tampered_router_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0x91u8; 32],
+            contract_id: [0x92u8; 32],
+            abi_id: [0x93u8; 32],
+            metadata_bytes: b"{\"kernel\":\"noble_store_route_step_tampered\"}",
+            exec_text_bytes: &tampered_router_exec,
+            payload_bytes: &tampered_router_elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &tampered_router_syms,
+        })
+        .expect("build 1-bit tampered store-router .npkg v3");
+
+        let wrong_router_syms = [NpkgV3BuildSymbol {
+            name: "unrelated_router_symbol",
+            exec_offset: 0,
+            size_bytes: u32::try_from(router_baseline.exec_bytes.len()).expect("len fits u32"),
+            stack_bound_bytes: router_base_stack,
+            isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+            spec_id: [0x94u8; 32],
+            target_root: FW_LEAN_TARGET_ROOT,
+            nld1_bytes: &router_baseline.nld1_bytes,
+        }];
+        let wrong_symbol_router_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0x94u8; 32],
+            contract_id: [0x95u8; 32],
+            abi_id: [0x96u8; 32],
+            metadata_bytes: b"{\"kernel\":\"wrong_router_symbol\"}",
+            exec_text_bytes: &router_baseline.exec_bytes,
+            payload_bytes: &router_base_elf_copy,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &wrong_router_syms,
+        })
+        .expect("build wrong-symbol store-router .npkg v3");
 
         Self {
             checkpoint,
@@ -937,10 +1057,15 @@ impl Stage1FirewallFixture {
             cic_gate,
             lms_gate,
             nssa_definit,
+            elf_pvh_gate,
             fw_baseline,
             fw_regalloc,
+            router_baseline,
+            router_regalloc,
             tampered_fw_npkg,
             wrong_symbol_fw_npkg,
+            tampered_router_npkg,
+            wrong_symbol_router_npkg,
         }
     }
 }
@@ -1192,6 +1317,34 @@ fn admit_firewall_pkg<P: Stage1SealedExec4ArgPort>(
     )
 }
 
+fn admit_store_router_pkg<P: Stage1SealedExec4ArgPort>(
+    fx: &Stage1FirewallFixture,
+    port: &mut P,
+    npkg_bytes: &[u8],
+) -> Result<noble_embed::stage1_store_boot::Stage1AdmittedKernelHandle, noble_execd::error::Failure>
+{
+    let auth = pinned_auth(npkg_bytes);
+    let (stmts, bindings) = fx.policy_maps(STORE_ROUTER_STEP_SYMBOL);
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &fx.checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: &stmts,
+        symbol_bindings: &bindings,
+        limits: fx.limits,
+    };
+    admit_stage0_store_router_kernel(
+        port,
+        Stage1TcbRole::CicPolicyGate,
+        npkg_bytes,
+        &auth,
+        &policy,
+    )
+}
+
+fn write_u16_le(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
 fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
     buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
@@ -1344,18 +1497,56 @@ fn nominal_local_req<'a>(path: &'a [u8], req_bytes: u64) -> FirewallRequest<'a> 
     }
 }
 
+fn build_valid_static_pvh_elf64_wire() -> Vec<u8> {
+    let mut elf = vec![0u8; 320];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
+    write_u16_le(&mut elf, 16, 2); // ET_EXEC
+    write_u16_le(&mut elf, 18, 62); // EM_X86_64
+    write_u32_le(&mut elf, 20, 1); // e_version
+    write_u64_le(&mut elf, 24, 0x0020_0000); // e_entry
+    write_u64_le(&mut elf, 32, 64); // e_phoff
+    write_u16_le(&mut elf, 52, 64); // e_ehsize
+    write_u16_le(&mut elf, 54, 56); // e_phentsize
+    write_u16_le(&mut elf, 56, 2); // e_phnum
+
+    // Phdr 0: PF_R | PF_X PT_LOAD identity-mapped at 0x200000
+    let p0 = 64;
+    write_u32_le(&mut elf, p0, 1); // PT_LOAD
+    write_u32_le(&mut elf, p0 + 4, 5); // PF_R | PF_X
+    write_u64_le(&mut elf, p0 + 8, 192); // p_offset
+    write_u64_le(&mut elf, p0 + 16, 0x0020_0000); // p_vaddr
+    write_u64_le(&mut elf, p0 + 24, 0x0020_0000); // p_paddr == p_vaddr
+    write_u64_le(&mut elf, p0 + 32, 64); // p_filesz
+    write_u64_le(&mut elf, p0 + 40, 64); // p_memsz
+
+    // Phdr 1: PF_R | PF_W PT_LOAD identity-mapped at 0x201000 (physically disjoint)
+    let p1 = 120;
+    write_u32_le(&mut elf, p1, 1); // PT_LOAD
+    write_u32_le(&mut elf, p1 + 4, 6); // PF_R | PF_W
+    write_u64_le(&mut elf, p1 + 8, 256); // p_offset
+    write_u64_le(&mut elf, p1 + 16, 0x0020_1000); // p_vaddr
+    write_u64_le(&mut elf, p1 + 24, 0x0020_1000); // p_paddr == p_vaddr
+    write_u64_le(&mut elf, p1 + 32, 64); // p_filesz
+    write_u64_le(&mut elf, p1 + 40, 128); // p_memsz
+    elf
+}
+
 #[test]
-fn stage1_execd_admission_gate_live_five_tcb_kernels_and_fail_closed_controls() {
+fn stage1_execd_admission_gate_live_six_tcb_kernels_and_fail_closed_controls() {
     let fx = Stage1FirewallFixture::get();
     let mut port = NativeX86Stage1FirewallPort::new(512 * 1024);
     let mut gate = ExecdStage1AdmissionGate::new();
 
     assert_eq!(gate.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
     assert!(!gate.policy().allows_rust_fallback());
-    assert!(!gate.all_five_roles_admitted());
+    assert!(!gate.all_six_roles_admitted());
 
     let valid_npkg_hdr = build_valid_npkg_v3_header_wire();
     let valid_nld1_hdr = build_valid_nld1_header_wire();
+    let valid_elf_pvh = build_valid_static_pvh_elf64_wire();
     let valid_env = Stage1AdmissionEnvelope {
         npkg_v3_header_wire: &valid_npkg_hdr,
         nld1_header_wire: &valid_nld1_hdr,
@@ -1364,17 +1555,19 @@ fn stage1_execd_admission_gate_live_five_tcb_kernels_and_fail_closed_controls() 
         cic_delta: valid_cic_delta(),
         lms_envelope: valid_lms_envelope(),
         nssa_definit: valid_nssa_definit(),
+        elf_pvh_image_wire: &valid_elf_pvh,
     };
 
-    // 1. Fail closed until ALL 5 Stage-1 `.nssa` TCB roles are admitted (ZERO Rust fallback!).
-    let five_pkgs = [
+    // 1. Fail closed until ALL 6 Stage-1 `.nssa` TCB roles are admitted (ZERO Rust fallback!).
+    let six_pkgs = [
         &fx.npkg_hdr,
         &fx.nld1_hdr,
         &fx.cic_gate,
         &fx.lms_gate,
         &fx.nssa_definit,
+        &fx.elf_pvh_gate,
     ];
-    for (idx, pkg) in five_pkgs.iter().enumerate() {
+    for (idx, pkg) in six_pkgs.iter().enumerate() {
         let missing_err = gate
             .gate_incoming_envelope(&port, &valid_env)
             .expect_err("incomplete Stage-1 TCB gate must fail closed with zero Rust fallback");
@@ -1382,13 +1575,13 @@ fn stage1_execd_admission_gate_live_five_tcb_kernels_and_fail_closed_controls() 
         install_tcb_pkg(fx, &mut gate, &mut port, pkg);
         assert_eq!(gate.installed_count(), idx + 1);
     }
-    assert!(gate.all_five_roles_admitted());
-    assert_eq!(port.active_rx_region_count(), 5);
+    assert!(gate.all_six_roles_admitted());
+    assert_eq!(port.active_rx_region_count(), 6);
 
-    // 2. Valid envelope PASSES all 5 Stage-1 `.nssa` TCB kernels live on x86-64 silicon!
+    // 2. Valid envelope PASSES all 6 Stage-1 `.nssa` TCB kernels live on x86-64 silicon!
     let verdict = gate
         .gate_incoming_envelope(&port, &valid_env)
-        .expect("valid envelope must pass all 5 Stage-1 TCB kernels live on silicon");
+        .expect("valid envelope must pass all 6 Stage-1 TCB kernels live on silicon");
     assert_eq!(verdict.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
     assert_eq!(verdict.npkg_sym_count(), 2);
     assert_eq!(verdict.npkg_total_rx_bytes(), 96);
@@ -1399,6 +1592,9 @@ fn stage1_execd_admission_gate_live_five_tcb_kernels_and_fail_closed_controls() 
     assert_eq!(verdict.lms_leaf_index_q(), 7);
     assert_eq!(verdict.nssa_claimed_join_mask(), 0x1F);
     assert_eq!(verdict.nssa_total_params(), 4);
+    assert_eq!(verdict.elf_pt_load_count(), 2);
+    assert_eq!(verdict.elf_rx_load_count(), 1);
+    assert_eq!(verdict.elf_entry_vaddr(), 0x0020_0000);
     assert_ne!(verdict.verdict_blake3(), &[0u8; 32]);
 
     // 3a. Corrupt `.npkg` v3 header magic ("NPK2") -> E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED.
@@ -1525,12 +1721,67 @@ fn stage1_execd_admission_gate_live_five_tcb_kernels_and_fail_closed_controls() 
         .expect_err("undefined SSA variable must fail closed live on silicon");
     assert_eq!(err.code(), E_STAGE1_GATE_NSSA_DEFINIT_REJECTED);
 
+    // 3h. Static-PVH ELF64 adversarial controls live on 6th Stage-1 TCB kernel (`ElfPvhGate`):
+    //     ET_DYN, W+X segment, p_paddr != p_vaddr (Invariant #8), and physical overlap!
+    let mut dyn_elf = valid_elf_pvh.clone();
+    write_u16_le(&mut dyn_elf, 16, 3); // ET_DYN forbidden
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                elf_pvh_image_wire: &dyn_elf,
+                ..valid_env
+            },
+        )
+        .expect_err("ET_DYN ELF64 must fail closed live on ElfPvhGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_ELF_PVH_REJECTED);
+
+    let mut wx_elf = valid_elf_pvh.clone();
+    write_u32_le(&mut wx_elf, 64 + 4, 7); // PF_R | PF_W | PF_X forbidden
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                elf_pvh_image_wire: &wx_elf,
+                ..valid_env
+            },
+        )
+        .expect_err("W+X PT_LOAD must fail closed live on ElfPvhGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_ELF_PVH_REJECTED);
+
+    let mut alias_paddr_elf = valid_elf_pvh.clone();
+    write_u64_le(&mut alias_paddr_elf, 120 + 24, 0x0020_2000); // p_paddr != p_vaddr
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                elf_pvh_image_wire: &alias_paddr_elf,
+                ..valid_env
+            },
+        )
+        .expect_err("p_paddr != p_vaddr must fail closed live on ElfPvhGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_ELF_PVH_REJECTED);
+
+    let mut overlap_elf = valid_elf_pvh.clone();
+    write_u64_le(&mut overlap_elf, 120 + 16, 0x0020_0020); // overlaps [0x200000, 0x200040)
+    write_u64_le(&mut overlap_elf, 120 + 24, 0x0020_0020);
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                elf_pvh_image_wire: &overlap_elf,
+                ..valid_env
+            },
+        )
+        .expect_err("overlapping physical PT_LOADs must fail closed live on ElfPvhGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_ELF_PVH_REJECTED);
+
     // 4. Read-only `%io` mutation negative control -> E_STAGE1_TCB_IO_MUTATED.
     let mut mut_port = MutatingIoPort {
         inner: NativeX86Stage1FirewallPort::new(512 * 1024),
     };
     let mut mut_gate = ExecdStage1AdmissionGate::new();
-    for pkg in five_pkgs {
+    for pkg in six_pkgs {
         install_tcb_pkg(fx, &mut mut_gate, &mut mut_port, pkg);
     }
     let io_err = mut_gate
@@ -1936,4 +2187,571 @@ fn stage1_firewall_tamper_wrong_symbol_io_mutation_and_revoked_region_refusals()
     )
     .expect_err("revoked RX region must fail closed");
     assert_eq!(rev_err.code(), E_STAGE1_TCB_SEAL_STATE_INVALID);
+}
+
+fn nominal_hotswap_candidate(
+    cand_gen: u64,
+    spec_id: [u8; 32],
+    stack_bound: u64,
+    ct_tier: u64,
+    dep_closure_hash: [u8; 32],
+    code_bytes: u64,
+) -> StoreRouteCandidate {
+    StoreRouteCandidate {
+        cand_gen,
+        cand_spec_id: spec_id,
+        cand_stack_bound: stack_bound,
+        cand_ct_tier: ct_tier,
+        cand_dep_closure_hash: dep_closure_hash,
+        cand_code_bytes: code_bytes,
+        max_code_bytes: 8192,
+        is_hotswap: true,
+        old_revoked: true,
+    }
+}
+
+fn assert_all_store_router_denials_on_live_silicon(
+    router: &mut Stage1AdmittedStoreRouterKernel,
+    port: &NativeX86Stage1FirewallPort,
+    active_gen: u64,
+    active_spec_id: [u8; 32],
+    active_stack_bound: u64,
+    active_ct_tier: u64,
+    active_dep_hash: [u8; 32],
+    expected_route_count: u64,
+    expected_router_gen: u64,
+) {
+    let mut drifted_spec = active_spec_id;
+    drifted_spec[31] ^= 0x01;
+    let dep_next = [0xC3u8; 32];
+    let base_valid = nominal_hotswap_candidate(
+        active_gen + 1,
+        active_spec_id,
+        active_stack_bound,
+        active_ct_tier,
+        dep_next,
+        1550,
+    );
+
+    let cases: &[(&str, StoreRouteCandidate, StoreRouteDenyReason)] = &[
+        (
+            "zero cand_spec_id",
+            StoreRouteCandidate {
+                cand_spec_id: [0u8; 32],
+                ..base_valid
+            },
+            StoreRouteDenyReason::ZeroSpecId,
+        ),
+        (
+            "1-bit spec_id drift on hot-swap",
+            StoreRouteCandidate {
+                cand_spec_id: drifted_spec,
+                ..base_valid
+            },
+            StoreRouteDenyReason::SpecDrift,
+        ),
+        (
+            "generation replay (cand_gen == active_gen)",
+            StoreRouteCandidate {
+                cand_gen: active_gen,
+                ..base_valid
+            },
+            StoreRouteDenyReason::GenRollback,
+        ),
+        (
+            "generation rollback (cand_gen < active_gen)",
+            StoreRouteCandidate {
+                cand_gen: active_gen - 1,
+                ..base_valid
+            },
+            StoreRouteDenyReason::GenRollback,
+        ),
+        (
+            "stack budget regression (+1 byte)",
+            StoreRouteCandidate {
+                cand_stack_bound: active_stack_bound + 1,
+                ..base_valid
+            },
+            StoreRouteDenyReason::StackRegression,
+        ),
+        (
+            "constant-time tier downgrade (-1 tier)",
+            StoreRouteCandidate {
+                cand_ct_tier: active_ct_tier - 1,
+                ..base_valid
+            },
+            StoreRouteDenyReason::CtDowngrade,
+        ),
+        (
+            "zero code bytes",
+            StoreRouteCandidate {
+                cand_code_bytes: 0,
+                ..base_valid
+            },
+            StoreRouteDenyReason::CodeSizeBounds,
+        ),
+        (
+            "code bytes exceeding max_code_bytes",
+            StoreRouteCandidate {
+                cand_code_bytes: 8193,
+                max_code_bytes: 8192,
+                ..base_valid
+            },
+            StoreRouteDenyReason::CodeSizeBounds,
+        ),
+        (
+            "zero max_code_bytes",
+            StoreRouteCandidate {
+                max_code_bytes: 0,
+                ..base_valid
+            },
+            StoreRouteDenyReason::CodeSizeBounds,
+        ),
+        (
+            "unrevoked incumbent RX generation on hot-swap",
+            StoreRouteCandidate {
+                old_revoked: false,
+                ..base_valid
+            },
+            StoreRouteDenyReason::OldNotRevoked,
+        ),
+        (
+            "zero dependency closure hash (dep-cut tamper)",
+            StoreRouteCandidate {
+                cand_dep_closure_hash: [0u8; 32],
+                ..base_valid
+            },
+            StoreRouteDenyReason::ZeroDepClosure,
+        ),
+        (
+            "is_hotswap=false spoof on active slot",
+            StoreRouteCandidate {
+                is_hotswap: false,
+                cand_spec_id: drifted_spec,
+                ..base_valid
+            },
+            StoreRouteDenyReason::BadFrame,
+        ),
+    ];
+
+    for (label, cand, expected_reason) in cases {
+        let outcome = router
+            .evaluate_route_candidate(port, cand)
+            .unwrap_or_else(|e| panic!("store router must deny `{label}` cleanly: {e}"));
+        match outcome {
+            StoreRouteOutcome::Deny(d) => {
+                assert_eq!(
+                    d.reason, *expected_reason,
+                    "wrong store-router deny reason for `{label}`"
+                );
+                assert_eq!(
+                    d.raw_rc,
+                    i64::try_from(expected_reason.as_u64()).expect("fits i64")
+                );
+                assert_eq!(d.active_gen, active_gen);
+                assert_eq!(d.active_stack_bound, active_stack_bound);
+                assert_eq!(d.active_ct_tier, active_ct_tier);
+                assert_eq!(d.router_generation, expected_router_gen);
+            }
+            StoreRouteOutcome::Admit(_) => {
+                panic!("adversarial store-route vector `{label}` MUST NOT be admitted!");
+            }
+        }
+        assert_eq!(router.active_gen().expect("gen"), active_gen);
+        assert_eq!(router.active_spec_id().expect("spec"), active_spec_id);
+        assert_eq!(
+            router.active_stack_bound().expect("stack"),
+            active_stack_bound
+        );
+        assert_eq!(router.active_ct_tier().expect("ct"), active_ct_tier);
+        assert_eq!(
+            router.active_dep_closure_hash().expect("dep"),
+            active_dep_hash
+        );
+        assert_eq!(router.route_count().expect("routes"), expected_route_count);
+    }
+}
+
+#[test]
+fn stage1_store_router_npkg_v3_live_silicon_and_atomic_wx_hotswap_baseline_to_regalloc() {
+    let fx = Stage1FirewallFixture::get();
+    assert_eq!(fx.router_baseline.ssa_blake3, fx.router_regalloc.ssa_blake3);
+    assert_ne!(fx.router_baseline.exec_bytes, fx.router_regalloc.exec_bytes);
+    assert!(
+        fx.router_regalloc.exec_bytes.len() < fx.router_baseline.exec_bytes.len(),
+        "store-router regalloc ({} B) must shrink baseline ({} B)",
+        fx.router_regalloc.exec_bytes.len(),
+        fx.router_baseline.exec_bytes.len()
+    );
+    assert!(
+        fx.router_regalloc.stack_bound_bytes < fx.router_baseline.stack_bound_bytes,
+        "store-router regalloc stack ({} B) must shrink baseline stack ({} B)",
+        fx.router_regalloc.stack_bound_bytes,
+        fx.router_baseline.stack_bound_bytes
+    );
+
+    let mut port = NativeX86Stage1FirewallPort::new(512 * 1024);
+    let base_handle = admit_store_router_pkg(fx, &mut port, &fx.router_baseline.npkg_bytes)
+        .expect("admit baseline noble_store_route_step .npkg v3");
+    assert_eq!(base_handle.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
+    assert_eq!(port.active_rx_region_count(), 1);
+    let old_region = base_handle.sealed_region();
+
+    let mut router = Stage1AdmittedStoreRouterKernel::from_stage0_handle(base_handle, &port)
+        .expect("wrap baseline store-router handle");
+    assert_eq!(router.generation(), 1);
+    assert_eq!(router.active_gen().expect("init gen"), 0);
+    assert_eq!(router.route_count().expect("init routes"), 0);
+
+    let frozen_spec = [0x5Au8; 32];
+    let dep_v1 = [0xA1u8; 32];
+    let dep_v2 = [0xB2u8; 32];
+    let dep_v3 = [0xC3u8; 32];
+
+    // Fail-closed initial control: is_hotswap=true on empty slot -> BadFrame.
+    let bad_empty_hs = router
+        .evaluate_route_candidate(
+            &port,
+            &nominal_hotswap_candidate(1, frozen_spec, 1024, 2, dep_v1, 4046),
+        )
+        .expect("evaluate is_hotswap=true on empty slot");
+    assert!(matches!(
+        bad_empty_hs,
+        StoreRouteOutcome::Deny(d) if d.reason == StoreRouteDenyReason::BadFrame
+    ));
+
+    // Fail-closed initial control: cand_gen == 0 on initial install -> GenRollback.
+    let bad_zero_gen = router
+        .evaluate_route_candidate(
+            &port,
+            &StoreRouteCandidate {
+                cand_gen: 0,
+                cand_spec_id: frozen_spec,
+                cand_stack_bound: 1024,
+                cand_ct_tier: 2,
+                cand_dep_closure_hash: dep_v1,
+                cand_code_bytes: 4046,
+                max_code_bytes: 8192,
+                is_hotswap: false,
+                old_revoked: false,
+            },
+        )
+        .expect("evaluate cand_gen=0 on initial install");
+    assert!(matches!(
+        bad_zero_gen,
+        StoreRouteOutcome::Deny(d) if d.reason == StoreRouteDenyReason::GenRollback
+    ));
+
+    // Positive initial route install (gen=1, stack=1024, ct=2) on baseline silicon.
+    let init_outcome = router
+        .evaluate_route_candidate(
+            &port,
+            &StoreRouteCandidate {
+                cand_gen: 1,
+                cand_spec_id: frozen_spec,
+                cand_stack_bound: 1024,
+                cand_ct_tier: 2,
+                cand_dep_closure_hash: dep_v1,
+                cand_code_bytes: 4046,
+                max_code_bytes: 8192,
+                is_hotswap: false,
+                old_revoked: false,
+            },
+        )
+        .expect("baseline initial route install");
+    match init_outcome {
+        StoreRouteOutcome::Admit(permit) => {
+            assert_eq!(permit.router_generation(), 1);
+            assert_eq!(permit.admitted_gen(), 1);
+            assert_eq!(permit.spec_id(), &frozen_spec);
+            assert_eq!(permit.stack_bound_bytes(), 1024);
+            assert_eq!(permit.ct_tier(), 2);
+            assert_eq!(permit.dep_closure_hash(), &dep_v1);
+            assert_eq!(permit.code_bytes(), 4046);
+            assert_eq!(permit.route_count(), 1);
+            assert!(!permit.is_hotswap());
+            assert_ne!(permit.request_blake3(), &[0u8; 32]);
+        }
+        StoreRouteOutcome::Deny(d) => panic!("expected initial ADMIT_ROUTE, got DENY: {d:?}"),
+    }
+
+    // All 12 adversarial routing/subtyping/downgrade/spec-drift/dep-cut controls on baseline silicon!
+    assert_all_store_router_denials_on_live_silicon(
+        &mut router,
+        &port,
+        1,
+        frozen_spec,
+        1024,
+        2,
+        dep_v1,
+        1,
+        1,
+    );
+
+    // Positive refinement hot-swap #1 (gen=2, tighter stack=512, higher ct=3) on baseline silicon.
+    let swap1 = router
+        .evaluate_route_candidate(
+            &port,
+            &nominal_hotswap_candidate(2, frozen_spec, 512, 3, dep_v2, 2048),
+        )
+        .expect("baseline refinement hot-swap #1");
+    match swap1 {
+        StoreRouteOutcome::Admit(permit) => {
+            assert_eq!(permit.router_generation(), 1);
+            assert_eq!(permit.admitted_gen(), 2);
+            assert_eq!(permit.stack_bound_bytes(), 512);
+            assert_eq!(permit.ct_tier(), 3);
+            assert_eq!(permit.dep_closure_hash(), &dep_v2);
+            assert_eq!(permit.code_bytes(), 2048);
+            assert_eq!(permit.route_count(), 2);
+            assert!(permit.is_hotswap());
+        }
+        StoreRouteOutcome::Deny(d) => panic!("expected swap1 ADMIT_ROUTE, got DENY: {d:?}"),
+    }
+    assert_eq!(router.denied_count().expect("denied before swap"), 14);
+
+    // Atomic W^X Hot-Swap of the router kernel itself: baseline -> regalloc!
+    let reg_handle = admit_store_router_pkg(fx, &mut port, &fx.router_regalloc.npkg_bytes)
+        .expect("admit regalloc noble_store_route_step .npkg v3");
+    assert_eq!(port.active_rx_region_count(), 2);
+    let new_region = reg_handle.sealed_region();
+
+    let swap_receipt = router
+        .hot_swap_router_kernel(&mut port, reg_handle)
+        .expect("atomic W^X hot-swap router baseline -> regalloc");
+    assert_eq!(swap_receipt.generation(), 2);
+    assert!(swap_receipt.old_region_revoked());
+    assert_eq!(swap_receipt.old_sealed_region(), old_region);
+    assert_eq!(swap_receipt.new_sealed_region(), new_region);
+    assert_ne!(
+        swap_receipt.old_exec_text_blake3(),
+        swap_receipt.new_exec_text_blake3()
+    );
+    assert_eq!(
+        port.revocable_state(old_region.region_id()),
+        Some(RevocableRxState::GuardUnmapped),
+        "displaced baseline router RX page must be immediately revoked to GuardUnmapped"
+    );
+    assert_eq!(port.active_rx_region_count(), 1);
+    assert_eq!(router.generation(), 2);
+    // Active CAS slot state MUST be preserved monotonically across router hot-swap!
+    assert_eq!(router.active_gen().expect("gen after swap"), 2);
+    assert_eq!(
+        router.active_spec_id().expect("spec after swap"),
+        frozen_spec
+    );
+    assert_eq!(router.active_stack_bound().expect("stack after swap"), 512);
+    assert_eq!(router.active_ct_tier().expect("ct after swap"), 3);
+    assert_eq!(
+        router.active_dep_closure_hash().expect("dep after swap"),
+        dep_v2
+    );
+    assert_eq!(router.route_count().expect("routes after swap"), 2);
+
+    // Positive refinement hot-swap #2 (gen=3, tighter stack=240, equal ct=3) on LIVE REGALLOC silicon!
+    let swap2 = router
+        .evaluate_route_candidate(
+            &port,
+            &nominal_hotswap_candidate(3, frozen_spec, 240, 3, dep_v3, 1550),
+        )
+        .expect("regalloc refinement hot-swap #2");
+    match swap2 {
+        StoreRouteOutcome::Admit(permit) => {
+            assert_eq!(permit.router_generation(), 2);
+            assert_eq!(permit.admitted_gen(), 3);
+            assert_eq!(permit.stack_bound_bytes(), 240);
+            assert_eq!(permit.ct_tier(), 3);
+            assert_eq!(permit.dep_closure_hash(), &dep_v3);
+            assert_eq!(permit.code_bytes(), 1550);
+            assert_eq!(permit.route_count(), 3);
+            assert!(permit.is_hotswap());
+        }
+        StoreRouteOutcome::Deny(d) => panic!("expected swap2 ADMIT_ROUTE on regalloc, got {d:?}"),
+    }
+
+    // Re-run all 12 adversarial routing/subtyping controls on live regalloc silicon!
+    assert_all_store_router_denials_on_live_silicon(
+        &mut router,
+        &port,
+        3,
+        frozen_spec,
+        240,
+        3,
+        dep_v3,
+        3,
+        2,
+    );
+    assert_eq!(router.active_code_bytes().expect("code bytes"), 1550);
+    assert_eq!(router.denied_count().expect("total denied"), 26);
+
+    // Bit-identical `%ctx` parity between fresh baseline and fresh regalloc runs.
+    let mut ctx_snapshots = Vec::new();
+    for pkg in [&fx.router_baseline, &fx.router_regalloc] {
+        let mut p = NativeX86Stage1FirewallPort::new(256 * 1024);
+        let h = admit_store_router_pkg(fx, &mut p, &pkg.npkg_bytes).expect("admit for parity");
+        let mut k =
+            Stage1AdmittedStoreRouterKernel::from_stage0_handle(h, &p).expect("wrap for parity");
+        let _ = k
+            .evaluate_route_candidate(
+                &p,
+                &StoreRouteCandidate {
+                    cand_gen: 1,
+                    cand_spec_id: frozen_spec,
+                    cand_stack_bound: 1024,
+                    cand_ct_tier: 2,
+                    cand_dep_closure_hash: dep_v1,
+                    cand_code_bytes: 4046,
+                    max_code_bytes: 8192,
+                    is_hotswap: false,
+                    old_revoked: false,
+                },
+            )
+            .expect("init route");
+        let _ = k
+            .evaluate_route_candidate(
+                &p,
+                &nominal_hotswap_candidate(2, [0x99u8; 32], 512, 3, dep_v2, 1550),
+            )
+            .expect("deny drift");
+        let _ = k
+            .evaluate_route_candidate(
+                &p,
+                &nominal_hotswap_candidate(2, frozen_spec, 240, 3, dep_v2, 1550),
+            )
+            .expect("valid swap");
+        ctx_snapshots.push(*k.ctx_snapshot());
+    }
+    assert_eq!(
+        ctx_snapshots[0], ctx_snapshots[1],
+        "baseline and regalloc noble_store_route_step must produce bit-identical %ctx state"
+    );
+}
+
+#[test]
+fn stage1_store_router_tamper_wrong_symbol_bad_op_io_mutation_and_revoked_refusals() {
+    let fx = Stage1FirewallFixture::get();
+
+    // 1. 1-bit RX code tamper MUST fail closed at Stage-0 admission with
+    //    `E_NPKG_V3_CODE_BINDING_MISMATCH` BEFORE mapping any RX page!
+    let mut tamper_port = NativeX86Stage1FirewallPort::new(256 * 1024);
+    let tamper_err = admit_store_router_pkg(fx, &mut tamper_port, &fx.tampered_router_npkg)
+        .expect_err("1-bit tampered store-router .npkg v3 must fail closed");
+    assert_eq!(tamper_err.code(), E_NPKG_V3_CODE_BINDING_MISMATCH);
+    assert_eq!(
+        tamper_port.active_rx_region_count(),
+        0,
+        "tampered store-router .npkg v3 must map ZERO RX pages"
+    );
+
+    // 2. Wrong-symbol Stage-0 handle MUST be rejected by `from_stage0_handle`.
+    let mut wrong_port = NativeX86Stage1FirewallPort::new(256 * 1024);
+    let wrong_auth = pinned_auth(&fx.wrong_symbol_router_npkg);
+    let (wrong_stmts, wrong_bindings) = fx.policy_maps("unrelated_router_symbol");
+    let wrong_policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &fx.checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: &wrong_stmts,
+        symbol_bindings: &wrong_bindings,
+        limits: fx.limits,
+    };
+    let wrong_handle = admit_stage1_tcb_kernel(
+        &mut wrong_port,
+        Stage1TcbRole::CicPolicyGate,
+        "unrelated_router_symbol",
+        &fx.wrong_symbol_router_npkg,
+        &wrong_auth,
+        &wrong_policy,
+    )
+    .expect("admit wrong-symbol router fixture");
+    let sym_err = Stage1AdmittedStoreRouterKernel::from_stage0_handle(wrong_handle, &wrong_port)
+        .expect_err("wrong router symbol must fail closed");
+    assert_eq!(sym_err.code(), E_STORE_ROUTER_NPKG_SYMBOL_MISMATCH);
+
+    // 3. Read-only `%io` mutation negative control -> E_STAGE1_TCB_IO_MUTATED, `%ctx` unchanged.
+    let mut mut_port = MutatingIoPort {
+        inner: NativeX86Stage1FirewallPort::new(256 * 1024),
+    };
+    let mut_handle = admit_store_router_pkg(fx, &mut mut_port, &fx.router_baseline.npkg_bytes)
+        .expect("admit router for io mut test");
+    let mut mut_router = Stage1AdmittedStoreRouterKernel::from_stage0_handle(mut_handle, &mut_port)
+        .expect("wrap router for io mut test");
+    let ctx_before = *mut_router.ctx_snapshot();
+    let io_err = mut_router
+        .evaluate_route_candidate(
+            &mut_port,
+            &StoreRouteCandidate {
+                cand_gen: 1,
+                cand_spec_id: [0x11u8; 32],
+                cand_stack_bound: 512,
+                cand_ct_tier: 2,
+                cand_dep_closure_hash: [0x22u8; 32],
+                cand_code_bytes: 1550,
+                max_code_bytes: 8192,
+                is_hotswap: false,
+                old_revoked: false,
+            },
+        )
+        .expect_err("mutated %io must fail closed");
+    assert_eq!(io_err.code(), E_STAGE1_TCB_IO_MUTATED);
+    assert_eq!(
+        mut_router.ctx_snapshot(),
+        &ctx_before,
+        "%io violation must not commit state changes to %ctx"
+    );
+
+    // 4. Revoked RX region MUST be rejected by `from_stage0_handle`.
+    let mut rev_port = NativeX86Stage1FirewallPort::new(256 * 1024);
+    let rev_handle = admit_store_router_pkg(fx, &mut rev_port, &fx.router_baseline.npkg_bytes)
+        .expect("admit router for revoke test");
+    rev_port
+        .revoke_rx_region(rev_handle.sealed_region())
+        .expect("revoke router rx region");
+    let rev_err = Stage1AdmittedStoreRouterKernel::from_stage0_handle(rev_handle, &rev_port)
+        .expect_err("revoked router RX region must fail closed");
+    assert_eq!(rev_err.code(), E_STAGE1_TCB_SEAL_STATE_INVALID);
+
+    // 5. Direct silicon verification of DENY_BAD_OP (1) and truncated frame DENY_BAD_FRAME (2).
+    let mut raw_port = NativeX86Stage1FirewallPort::new(256 * 1024);
+    let raw_handle = admit_store_router_pkg(fx, &mut raw_port, &fx.router_regalloc.npkg_bytes)
+        .expect("admit regalloc router for raw op/len controls");
+    let mut ctx = [0u8; STORE_ROUTER_CTX_BYTES];
+    let mut io = [0u8; STORE_ROUTER_IO_BYTES];
+    io[0..8].copy_from_slice(&STORE_ROUTER_REQ_MAGIC.to_le_bytes());
+    let mut bad_op_args = Stage1CallArgs {
+        buf0: &mut ctx,
+        buf1: &mut io,
+        op: 99,
+        arg: i64::try_from(STORE_ROUTER_REQ_BYTES).expect("fits i64"),
+    };
+    let bad_op_rc = raw_port
+        .invoke_sealed_4arg(
+            raw_handle.sealed_region(),
+            raw_handle.symbol_exec_offset(),
+            raw_handle.symbol_size_bytes(),
+            &mut bad_op_args,
+        )
+        .expect("raw bad_op invoke");
+    assert_eq!(
+        bad_op_rc,
+        i64::try_from(StoreRouteDenyReason::BadOp.as_u64()).expect("fits i64")
+    );
+
+    let mut bad_len_args = Stage1CallArgs {
+        buf0: &mut ctx,
+        buf1: &mut io,
+        op: 1,
+        arg: 64,
+    };
+    let bad_len_rc = raw_port
+        .invoke_sealed_4arg(
+            raw_handle.sealed_region(),
+            raw_handle.symbol_exec_offset(),
+            raw_handle.symbol_size_bytes(),
+            &mut bad_len_args,
+        )
+        .expect("raw bad_len invoke");
+    assert_eq!(
+        bad_len_rc,
+        i64::try_from(StoreRouteDenyReason::BadFrame.as_u64()).expect("fits i64")
+    );
 }
