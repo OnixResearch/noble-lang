@@ -3,8 +3,8 @@
 //!
 //! Boots formally proved Stage-1 `.nssa` TCB kernels (`lms_ct_root_eq`, `blake3_compress`,
 //! `keccak_f1600_perm`, `npkg_v3_header_check`, `nld1_header_check`, `cic_policy_gate`,
-//! `utf8_validate`) strictly from `.npkg` v3 packages admitted and RX-sealed through Stage 0's
-//! single audited [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
+//! `lms_envelope_gate`, `utf8_validate`) strictly from `.npkg` v3 packages admitted and RX-sealed
+//! through Stage 0's single audited [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
 //! [`crate::npkg_v3::seal_admitted_npkg_v3_rx`] funnels.
 //!
 //! Security & TCB Invariants:
@@ -68,6 +68,13 @@ pub const E_STAGE1_TCB_INPUT_TOO_LARGE: &str = "E_STAGE1_TCB_INPUT_TOO_LARGE";
 /// Maximum `%io` wire buffer length accepted by Stage-1 header verification kernels.
 pub const STAGE1_WIRE_IO_MAX_BYTES: usize = 4096;
 
+/// Magic header (`"LMSEV2\0\x01"`) for deterministic Stage-1 binary LMS/HSS custody envelopes.
+pub const STAGE1_LMS_ENVELOPE_MAGIC: u64 = 0x4C4D_5345_5632_0001;
+
+/// Fixed byte length of a serialized Stage-1 LMS/HSS custody envelope (`%in[0..256)`).
+pub const STAGE1_LMS_ENVELOPE_BYTES: usize = 256;
+const STAGE1_LMS_ENVELOPE_LEN_I64: i64 = 256;
+
 /// Closed set of Stage-1 self-hosted TCB kernel roles dispatched from `.npkg` v3 packages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stage1TcbRole {
@@ -77,18 +84,20 @@ pub enum Stage1TcbRole {
     NpkgV3HeaderCheck,
     Nld1HeaderCheck,
     CicPolicyGate,
+    LmsEnvelopeGate,
     Utf8Validate,
 }
 
 impl Stage1TcbRole {
     /// Exhaustive list of all Stage-1 TCB kernel roles.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::LmsCtRootEq,
         Self::Blake3Compress,
         Self::KeccakF1600Perm,
         Self::NpkgV3HeaderCheck,
         Self::Nld1HeaderCheck,
         Self::CicPolicyGate,
+        Self::LmsEnvelopeGate,
         Self::Utf8Validate,
     ];
 
@@ -101,6 +110,7 @@ impl Stage1TcbRole {
             Self::NpkgV3HeaderCheck => "npkg_v3_header_check",
             Self::Nld1HeaderCheck => "nld1_header_check",
             Self::CicPolicyGate => "cic_policy_gate",
+            Self::LmsEnvelopeGate => "lms_envelope_gate",
             Self::Utf8Validate => "utf8_validate",
         }
     }
@@ -114,9 +124,54 @@ impl Stage1TcbRole {
             Self::NpkgV3HeaderCheck => "npkg_v3_header_check_exec",
             Self::Nld1HeaderCheck => "nld1_header_check_exec",
             Self::CicPolicyGate => "cic_policy_gate_exec",
+            Self::LmsEnvelopeGate => "lms_envelope_gate_exec",
             Self::Utf8Validate => "utf8_validate_exec",
         }
     }
+}
+
+/// Typed binary custody envelope input for [`encode_stage1_lms_envelope`] and
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_lms_envelope_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1LmsEnvelopeInput {
+    pub magic: u64,
+    pub op_flags: u64,
+    pub tree_height: u64,
+    pub leaf_index_q: u64,
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub abi_id: [u8; 32],
+    pub artifact_blake3: [u8; 32],
+    pub expected_artifact_blake3: [u8; 32],
+}
+
+/// Encodes a [`Stage1LmsEnvelopeInput`] into the deterministic 256-byte binary layout expected
+/// by `kernels/verify/tcb_lms_envelope_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_lms_envelope(
+    input: &Stage1LmsEnvelopeInput,
+) -> [u8; STAGE1_LMS_ENVELOPE_BYTES] {
+    let Stage1LmsEnvelopeInput {
+        magic,
+        op_flags,
+        tree_height,
+        leaf_index_q,
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+        expected_artifact_blake3,
+    } = *input;
+    let mut out = [0u8; STAGE1_LMS_ENVELOPE_BYTES];
+    out[0..8].copy_from_slice(&magic.to_le_bytes());
+    out[8..16].copy_from_slice(&op_flags.to_le_bytes());
+    out[16..24].copy_from_slice(&tree_height.to_le_bytes());
+    out[24..32].copy_from_slice(&leaf_index_q.to_le_bytes());
+    out[32..64].copy_from_slice(&spec_id);
+    out[64..96].copy_from_slice(&contract_id);
+    out[96..128].copy_from_slice(&abi_id);
+    out[128..160].copy_from_slice(&artifact_blake3);
+    out[160..192].copy_from_slice(&expected_artifact_blake3);
+    out
 }
 
 impl fmt::Display for Stage1TcbRole {
@@ -914,6 +969,43 @@ impl Stage1SelfHostedTcbRegistry {
         Ok(rc)
     }
 
+    fn dispatch_wire_4k<P: Stage1SealedExec4ArgPort>(
+        &self,
+        role: Stage1TcbRole,
+        port: &P,
+        wire: &[u8],
+    ) -> Result<(i64, [u8; 256]), EmbedError> {
+        let _ = self.lookup_verified(role)?;
+        if wire.len() > STAGE1_WIRE_IO_MAX_BYTES {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_INPUT_TOO_LARGE,
+                format!(
+                    "Stage-1 {role} input length {} exceeds {} bytes",
+                    wire.len(),
+                    STAGE1_WIRE_IO_MAX_BYTES
+                ),
+            ));
+        }
+        let wire_len_i64 = i64::try_from(wire.len()).map_err(|_| {
+            EmbedError::new(
+                E_STAGE1_TCB_INPUT_TOO_LARGE,
+                format!("Stage-1 {role} length overflow"),
+            )
+        })?;
+        let mut ctx = [0u8; 256];
+        let mut io = vec![0u8; STAGE1_WIRE_IO_MAX_BYTES];
+        io[..wire.len()].copy_from_slice(wire);
+        let mut args = Stage1CallArgs {
+            buf0: &mut ctx,
+            buf1: &mut io,
+            op: 0,
+            arg: wire_len_i64,
+        };
+        let rc = self.execute_admitted_4arg(role, port, &mut args)?;
+        verify_stage1_io_immutable(&io, wire)?;
+        Ok((rc, ctx))
+    }
+
     /// Dispatches the Stage-0-admitted `NpkgV3HeaderCheck` `.nssa` kernel
     /// (`tcb_npkg_v3_header_check`) over `pkg_bytes` (`<= 4096` bytes).
     ///
@@ -926,37 +1018,12 @@ impl Stage1SelfHostedTcbRegistry {
         port: &P,
         pkg_bytes: &[u8],
     ) -> Result<(i64, u64, u64), EmbedError> {
-        let _ = self.lookup_verified(Stage1TcbRole::NpkgV3HeaderCheck)?;
-        if pkg_bytes.len() > STAGE1_WIRE_IO_MAX_BYTES {
-            return Err(EmbedError::new(
-                E_STAGE1_TCB_INPUT_TOO_LARGE,
-                format!(
-                    "Stage-1 npkg_v3_header_check input length {} exceeds {} bytes",
-                    pkg_bytes.len(),
-                    STAGE1_WIRE_IO_MAX_BYTES
-                ),
-            ));
-        }
-        let pkg_len_i64 = i64::try_from(pkg_bytes.len()).map_err(|_| {
-            EmbedError::new(
-                E_STAGE1_TCB_INPUT_TOO_LARGE,
-                "Stage-1 npkg_v3_header_check length overflow",
-            )
-        })?;
-        let mut ctx = [0u8; 256];
-        let mut io = vec![0u8; STAGE1_WIRE_IO_MAX_BYTES];
-        io[..pkg_bytes.len()].copy_from_slice(pkg_bytes);
-        let mut args = Stage1CallArgs {
-            buf0: &mut ctx,
-            buf1: &mut io,
-            op: 0,
-            arg: pkg_len_i64,
-        };
-        let rc = self.execute_admitted_4arg(Stage1TcbRole::NpkgV3HeaderCheck, port, &mut args)?;
-        verify_stage1_io_immutable(&io, pkg_bytes)?;
-        let sym_count = decode_stage1_ctx_u64_le(&ctx, 0)?;
-        let total_rx_bytes = decode_stage1_ctx_u64_le(&ctx, 8)?;
-        Ok((rc, sym_count, total_rx_bytes))
+        let (rc, ctx) = self.dispatch_wire_4k(Stage1TcbRole::NpkgV3HeaderCheck, port, pkg_bytes)?;
+        Ok((
+            rc,
+            decode_stage1_ctx_u64_le(&ctx, 0)?,
+            decode_stage1_ctx_u64_le(&ctx, 8)?,
+        ))
     }
 
     /// Dispatches the Stage-0-admitted `Nld1HeaderCheck` `.nssa` kernel (`tcb_nld1_header_check`)
@@ -971,38 +1038,52 @@ impl Stage1SelfHostedTcbRegistry {
         port: &P,
         nld1_bytes: &[u8],
     ) -> Result<(i64, u64, u64, u64), EmbedError> {
-        let _ = self.lookup_verified(Stage1TcbRole::Nld1HeaderCheck)?;
-        if nld1_bytes.len() > STAGE1_WIRE_IO_MAX_BYTES {
-            return Err(EmbedError::new(
-                E_STAGE1_TCB_INPUT_TOO_LARGE,
-                format!(
-                    "Stage-1 nld1_header_check input length {} exceeds {} bytes",
-                    nld1_bytes.len(),
-                    STAGE1_WIRE_IO_MAX_BYTES
-                ),
-            ));
-        }
-        let nld1_len_i64 = i64::try_from(nld1_bytes.len()).map_err(|_| {
-            EmbedError::new(
-                E_STAGE1_TCB_INPUT_TOO_LARGE,
-                "Stage-1 nld1_header_check length overflow",
-            )
-        })?;
-        let mut ctx = [0u8; 256];
-        let mut io = vec![0u8; STAGE1_WIRE_IO_MAX_BYTES];
-        io[..nld1_bytes.len()].copy_from_slice(nld1_bytes);
+        let (rc, ctx) = self.dispatch_wire_4k(Stage1TcbRole::Nld1HeaderCheck, port, nld1_bytes)?;
+        Ok((
+            rc,
+            decode_stage1_ctx_u64_le(&ctx, 0)?,
+            decode_stage1_ctx_u64_le(&ctx, 8)?,
+            decode_stage1_ctx_u64_le(&ctx, 16)?,
+        ))
+    }
+
+    /// Dispatches the Stage-0-admitted `LmsEnvelopeGate` `.nssa` kernel (`tcb_lms_envelope_gate`)
+    /// over a typed [`Stage1LmsEnvelopeInput`] strictly under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%in` immutability and `%out[0..8)` status agreement, and returns
+    /// `(rc, tree_height, leaf_index_q)` decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_lms_envelope_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1LmsEnvelopeInput,
+    ) -> Result<(i64, u64, u64), EmbedError> {
+        let _ = self.lookup_verified(Stage1TcbRole::LmsEnvelopeGate)?;
+        let env = encode_stage1_lms_envelope(input);
+        let mut out = [0u8; 64];
+        let mut io = [0u8; 512];
+        io[..STAGE1_LMS_ENVELOPE_BYTES].copy_from_slice(&env);
         let mut args = Stage1CallArgs {
-            buf0: &mut ctx,
+            buf0: &mut out,
             buf1: &mut io,
             op: 0,
-            arg: nld1_len_i64,
+            arg: STAGE1_LMS_ENVELOPE_LEN_I64,
         };
-        let rc = self.execute_admitted_4arg(Stage1TcbRole::Nld1HeaderCheck, port, &mut args)?;
-        verify_stage1_io_immutable(&io, nld1_bytes)?;
-        let decl_count = decode_stage1_ctx_u64_le(&ctx, 0)?;
-        let node_count = decode_stage1_ctx_u64_le(&ctx, 8)?;
-        let payload_off = decode_stage1_ctx_u64_le(&ctx, 16)?;
-        Ok((rc, decl_count, node_count, payload_off))
+        let rc = self.execute_admitted_4arg(Stage1TcbRole::LmsEnvelopeGate, port, &mut args)?;
+        verify_stage1_io_immutable(&io, &env)?;
+        let out_status = decode_stage1_ctx_u64_le(&out, 0)?;
+        if rc == 0 && out_status != 0 {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                "Stage-1 lms_envelope_gate decision header status disagreed with return code",
+            ));
+        }
+        Ok((
+            rc,
+            decode_stage1_ctx_u64_le(&out, 8)?,
+            decode_stage1_ctx_u64_le(&out, 16)?,
+        ))
     }
 }
 
@@ -1028,7 +1109,7 @@ fn verify_stage1_io_immutable(io: &[u8], expected_prefix: &[u8]) -> Result<(), E
     Ok(())
 }
 
-fn decode_stage1_ctx_u64_le(ctx: &[u8; 256], offset: usize) -> Result<u64, EmbedError> {
+fn decode_stage1_ctx_u64_le(ctx: &[u8], offset: usize) -> Result<u64, EmbedError> {
     let end = offset.checked_add(8).ok_or_else(|| {
         EmbedError::new(
             E_STAGE1_TCB_SEAL_STATE_INVALID,

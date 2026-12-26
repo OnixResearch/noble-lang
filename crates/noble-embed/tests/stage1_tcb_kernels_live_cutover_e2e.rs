@@ -2,13 +2,14 @@
 #![forbid(unsafe_code)]
 //! Live Stage-0 -> Stage-1 Self-Hosted `.npkg` v3 TCB Kernel Cutover E2E Tests.
 //!
-//! Compiles Noble's 3 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
-//! `kernels/verify/tcb_npkg_v3_header_check.nssa`, `kernels/verify/tcb_nld1_header_check.nssa`)
-//! via `noble-lower` into real x86-64 machine bytes, packages each into a real Lean-4.35-proved,
-//! code-bound `.npkg` v3 container, admits and RX-seals all 3 through Stage 0
-//! (`admit_stage1_tcb_kernel`) into ONE `Stage1SelfHostedTcbRegistry`, and executes the sealed
-//! native x86-64 machine bytes live on the host CPU with 100% parity against Verus
-//! `lean_kernel_policy_core`, `npkg_header_core`, and `binary_delta_core` (ZERO Rust fallback).
+//! Compiles Noble's 4 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
+//! `kernels/verify/tcb_npkg_v3_header_check.nssa`, `kernels/verify/tcb_nld1_header_check.nssa`,
+//! `kernels/verify/tcb_lms_envelope_gate.nssa`) via `noble-lower` into real x86-64 machine bytes,
+//! packages each into a real Lean-4.35-proved, code-bound `.npkg` v3 container, admits and
+//! RX-seals all 4 through Stage 0 (`admit_stage1_tcb_kernel`) into ONE
+//! `Stage1SelfHostedTcbRegistry`, and executes the sealed native x86-64 machine bytes live on the
+//! host CPU with 100% parity against Verus `lean_kernel_policy_core`, `npkg_header_core`,
+//! `binary_delta_core`, and the LMS/HSS custody envelope specification (ZERO Rust fallback).
 
 extern crate alloc;
 
@@ -27,9 +28,10 @@ use noble_embed::spec_hotswap::{
     E_EXEC_MEM_ALREADY_REVOKED,
 };
 use noble_embed::stage1_store_boot::{
-    admit_stage1_tcb_kernel, Stage1CallArgs, Stage1DispatchPolicy, Stage1SealedExec4ArgPort,
-    Stage1SelfHostedTcbRegistry, Stage1TcbRole, E_STAGE1_TCB_INPUT_TOO_LARGE,
-    E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID,
+    admit_stage1_tcb_kernel, encode_stage1_lms_envelope, Stage1CallArgs, Stage1DispatchPolicy,
+    Stage1LmsEnvelopeInput, Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole,
+    E_STAGE1_TCB_INPUT_TOO_LARGE, E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
+    E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC,
 };
 use noble_embed::EmbedError;
 use noble_lower::store_world_emit::compile_store_world_ssa_to_linked_elf;
@@ -425,6 +427,8 @@ struct Stage1CutoverFixture {
     cic_v2_regalloc: PackagedStage1Kernel,
     npkg_v3_hdr: PackagedStage1Kernel,
     nld1_hdr: PackagedStage1Kernel,
+    lms_env_v1: PackagedStage1Kernel,
+    lms_env_v2_regalloc: PackagedStage1Kernel,
 }
 
 impl Stage1CutoverFixture {
@@ -467,9 +471,13 @@ impl Stage1CutoverFixture {
                 .expect("read tcb_npkg_v3_header_check.nssa");
         let nld1_src = fs::read_to_string(root.join("kernels/verify/tcb_nld1_header_check.nssa"))
             .expect("read tcb_nld1_header_check.nssa");
+        let lms_env_src =
+            fs::read_to_string(root.join("kernels/verify/tcb_lms_envelope_gate.nssa"))
+                .expect("read tcb_lms_envelope_gate.nssa");
 
-        // Compile all 3 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
-        // `noble-lower` (+ register-allocated v2 of `tcb_cic_policy_gate` for live hot-swap!).
+        // Compile all 4 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
+        // `noble-lower` (+ register-allocated v2 of `tcb_cic_policy_gate` &
+        // `tcb_lms_envelope_gate` for live hot-swap!).
         let cic_v1_art = compile_store_world_ssa_to_linked_elf(
             &cic_src,
             Some(Stage1TcbRole::CicPolicyGate.default_symbol_name()),
@@ -490,10 +498,24 @@ impl Stage1CutoverFixture {
             Some(Stage1TcbRole::Nld1HeaderCheck.default_symbol_name()),
         )
         .expect("lower tcb_nld1_header_check x86-64");
+        let lms_env_v1_art = compile_store_world_ssa_to_linked_elf(
+            &lms_env_src,
+            Some(Stage1TcbRole::LmsEnvelopeGate.default_symbol_name()),
+        )
+        .expect("lower tcb_lms_envelope_gate baseline x86-64");
+        let lms_env_v2_art = compile_store_world_ssa_regalloc(
+            &lms_env_src,
+            Some(Stage1TcbRole::LmsEnvelopeGate.default_symbol_name()),
+        )
+        .expect("lower tcb_lms_envelope_gate regalloc x86-64");
 
         assert_ne!(
             cic_v1_art.linked_text_bytes, cic_v2_art.text_bytes,
             "baseline vs regalloc CicPolicyGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            lms_env_v1_art.linked_text_bytes, lms_env_v2_art.text_bytes,
+            "baseline vs regalloc LmsEnvelopeGate binaries must be distinct for live hot-swap"
         );
 
         let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
@@ -593,9 +615,27 @@ impl Stage1CutoverFixture {
                 nld1_art.linked_text_bytes,
                 nld1_art.elf_bytes,
             ),
+            (
+                "Stage1ProofLmsEnvV1",
+                Stage1TcbRole::LmsEnvelopeGate,
+                Stage1TcbRole::LmsEnvelopeGate.default_symbol_name(),
+                0x65u8,
+                lms_env_v1_art.static_stack_bound_bytes,
+                lms_env_v1_art.linked_text_bytes,
+                lms_env_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofLmsEnvV2",
+                Stage1TcbRole::LmsEnvelopeGate,
+                Stage1TcbRole::LmsEnvelopeGate.default_symbol_name(),
+                0x66u8,
+                lms_env_v2_art.static_stack_bound_bytes,
+                lms_env_v2_art.text_bytes,
+                lms_env_v2_art.elf_bytes,
+            ),
         ];
 
-        // Compile all 4 code-bound Lean 4.35 proofs in parallel.
+        // Compile all 6 code-bound Lean 4.35 proofs in parallel.
         let mut built: Vec<PackagedStage1Kernel> = std::thread::scope(|scope| {
             let handles: Vec<_> = specs
                 .into_iter()
@@ -676,6 +716,8 @@ impl Stage1CutoverFixture {
 
         let _ = fs::remove_dir_all(&work_dir);
 
+        let lms_env_v2_regalloc = built.pop().expect("lms_env_v2_regalloc");
+        let lms_env_v1 = built.pop().expect("lms_env_v1");
         let nld1_hdr = built.pop().expect("nld1_hdr");
         let npkg_v3_hdr = built.pop().expect("npkg_v3_hdr");
         let cic_v2_regalloc = built.pop().expect("cic_v2_regalloc");
@@ -689,6 +731,8 @@ impl Stage1CutoverFixture {
             cic_v2_regalloc,
             npkg_v3_hdr,
             nld1_hdr,
+            lms_env_v1,
+            lms_env_v2_regalloc,
         }
     }
 }
@@ -1200,6 +1244,223 @@ fn build_nld1_stream(
     out
 }
 
+fn valid_lms_envelope_input(tree_height: u64, leaf_index_q: u64) -> Stage1LmsEnvelopeInput {
+    let artifact = [0xA5u8; 32];
+    Stage1LmsEnvelopeInput {
+        magic: STAGE1_LMS_ENVELOPE_MAGIC,
+        op_flags: 0b111,
+        tree_height,
+        leaf_index_q,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        abi_id: [0x33u8; 32],
+        artifact_blake3: artifact,
+        expected_artifact_blake3: artifact,
+    }
+}
+
+fn reference_lms_envelope_gate(input: &Stage1LmsEnvelopeInput) -> (i64, u64, u64) {
+    if input.magic != STAGE1_LMS_ENVELOPE_MAGIC {
+        return (-1, 0, 0);
+    }
+    if (input.op_flags & 1) == 0 {
+        return (-2, 0, 0);
+    }
+    if (input.op_flags & 2) == 0 {
+        return (-3, 0, 0);
+    }
+    if (input.op_flags & 4) == 0 || input.op_flags != 7 {
+        return (-4, 0, 0);
+    }
+    let max_q = match input.tree_height {
+        5 => 32u64,
+        10 => 1024u64,
+        _ => return (-5, 0, 0),
+    };
+    if input.leaf_index_q >= max_q {
+        return (-6, 0, 0);
+    }
+    if input.spec_id == [0u8; 32] {
+        return (-7, 0, 0);
+    }
+    if input.contract_id == [0u8; 32] {
+        return (-8, 0, 0);
+    }
+    if input.abi_id == [0u8; 32] {
+        return (-9, 0, 0);
+    }
+    if input.artifact_blake3 == [0u8; 32] {
+        return (-10, 0, 0);
+    }
+    if input.expected_artifact_blake3 != input.artifact_blake3 {
+        return (-11, 0, 0);
+    }
+    (0, input.tree_height, input.leaf_index_q)
+}
+
+fn verify_all_lms_envelope_gate_vectors<P: Stage1SealedExec4ArgPort>(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &P,
+) -> usize {
+    let mut vectors: Vec<(&'static str, Stage1LmsEnvelopeInput, i64)> = Vec::new();
+
+    // Positive boundary & nominal vectors (`rc == 0`, verifying decision header [0..24)).
+    vectors.push(("valid H=5 q=0", valid_lms_envelope_input(5, 0), 0));
+    vectors.push(("valid H=5 q=31", valid_lms_envelope_input(5, 31), 0));
+    vectors.push(("valid H=10 q=0", valid_lms_envelope_input(10, 0), 0));
+    vectors.push(("valid H=10 q=42", valid_lms_envelope_input(10, 42), 0));
+    vectors.push(("valid H=10 q=1023", valid_lms_envelope_input(10, 1023), 0));
+
+    // -1: bad magic (zero, 1-bit flip, v1 magic).
+    let mut bad_magic_flip = valid_lms_envelope_input(5, 1);
+    bad_magic_flip.magic ^= 1;
+    vectors.push(("bad magic 1-bit flip", bad_magic_flip, -1));
+    let mut bad_magic_zero = valid_lms_envelope_input(10, 1);
+    bad_magic_zero.magic = 0;
+    vectors.push(("bad magic zero", bad_magic_zero, -1));
+    let mut bad_magic_v1 = valid_lms_envelope_input(10, 1);
+    bad_magic_v1.magic = 0x4C4D_5345_5631_0001;
+    vectors.push(("bad magic v1", bad_magic_v1, -1));
+
+    // -2: unverified LMS signature (bit 0 clear).
+    let mut bad_sig = valid_lms_envelope_input(5, 2);
+    bad_sig.op_flags = 0b110;
+    vectors.push(("unverified LMS sig (flags=6)", bad_sig, -2));
+    let mut bad_sig_zero = valid_lms_envelope_input(5, 2);
+    bad_sig_zero.op_flags = 0;
+    vectors.push(("unverified LMS sig (flags=0)", bad_sig_zero, -2));
+
+    // -3: dev-CI pubkey firewall (bit 1 clear).
+    let mut bad_devci = valid_lms_envelope_input(5, 3);
+    bad_devci.op_flags = 0b101;
+    vectors.push(("dev-CI pubkey firewall (flags=5)", bad_devci, -3));
+
+    // -4: unadmitted flag (bit 2 clear) or unknown upper flag bits set.
+    let mut bad_admit = valid_lms_envelope_input(10, 4);
+    bad_admit.op_flags = 0b011;
+    vectors.push(("unadmitted flag (flags=3)", bad_admit, -4));
+    let mut bad_extra_bits = valid_lms_envelope_input(10, 4);
+    bad_extra_bits.op_flags = 0b1111;
+    vectors.push(("unknown upper op_flags bits (flags=15)", bad_extra_bits, -4));
+
+    // -5: invalid tree_height (must be 5 or 10).
+    for bad_h in [0u64, 4, 6, 9, 11, 15, u64::MAX] {
+        let mut v = valid_lms_envelope_input(5, 0);
+        v.tree_height = bad_h;
+        vectors.push(("invalid tree_height", v, -5));
+    }
+
+    // -6: leaf_index_q out of bounds (>= 32 for H=5, >= 1024 for H=10, unsigned u64::MAX).
+    vectors.push(("H=5 leaf_index_q=32", valid_lms_envelope_input(5, 32), -6));
+    vectors.push((
+        "H=5 leaf_index_q=u64::MAX",
+        valid_lms_envelope_input(5, u64::MAX),
+        -6,
+    ));
+    vectors.push((
+        "H=10 leaf_index_q=1024",
+        valid_lms_envelope_input(10, 1024),
+        -6,
+    ));
+    vectors.push((
+        "H=10 leaf_index_q=u64::MAX",
+        valid_lms_envelope_input(10, u64::MAX),
+        -6,
+    ));
+
+    // -7: zero spec_id.
+    let mut zero_spec = valid_lms_envelope_input(5, 7);
+    zero_spec.spec_id = [0u8; 32];
+    vectors.push(("zero spec_id", zero_spec, -7));
+
+    // -8: zero contract_id.
+    let mut zero_contract = valid_lms_envelope_input(5, 8);
+    zero_contract.contract_id = [0u8; 32];
+    vectors.push(("zero contract_id", zero_contract, -8));
+
+    // -9: zero abi_id.
+    let mut zero_abi = valid_lms_envelope_input(10, 9);
+    zero_abi.abi_id = [0u8; 32];
+    vectors.push(("zero abi_id", zero_abi, -9));
+
+    // -10: zero artifact_blake3 (both matching-zero and mismatched expected).
+    let mut zero_art = valid_lms_envelope_input(10, 10);
+    zero_art.artifact_blake3 = [0u8; 32];
+    zero_art.expected_artifact_blake3 = [0u8; 32];
+    vectors.push(("zero artifact_blake3 (both zero)", zero_art, -10));
+    let mut zero_art_mismatch = valid_lms_envelope_input(10, 10);
+    zero_art_mismatch.artifact_blake3 = [0u8; 32];
+    vectors.push((
+        "zero artifact_blake3 (priority over -11)",
+        zero_art_mismatch,
+        -10,
+    ));
+
+    // -11: expected_artifact_blake3 mismatch across all 4 u64 words (bytes 0, 8, 16, 31).
+    for byte_idx in [0usize, 8, 16, 31] {
+        let mut mismatch = valid_lms_envelope_input(10, 11);
+        mismatch.expected_artifact_blake3[byte_idx] ^= 0x01;
+        vectors.push(("artifact_blake3 1-bit mismatch", mismatch, -11));
+    }
+
+    // Priority checks: earlier fields dominate later failures.
+    let mut prio_magic = valid_lms_envelope_input(5, 999);
+    prio_magic.magic = 0;
+    prio_magic.op_flags = 0;
+    prio_magic.artifact_blake3 = [0u8; 32];
+    vectors.push(("priority magic over flags/leaf/artifact", prio_magic, -1));
+
+    let mut prio_height = valid_lms_envelope_input(7, 9999);
+    prio_height.spec_id = [0u8; 32];
+    vectors.push(("priority height over leaf/spec", prio_height, -5));
+
+    for (label, input, expected_rc) in &vectors {
+        let expected = reference_lms_envelope_gate(input);
+        assert_eq!(expected.0, *expected_rc, "reference table sanity: {label}");
+        let actual = registry
+            .dispatch_stage1_lms_envelope_gate(port, input)
+            .unwrap_or_else(|e| {
+                panic!("live sealed RX dispatch_stage1_lms_envelope_gate ({label}): {e}")
+            });
+        assert_eq!(
+            actual, expected,
+            "LmsEnvelopeGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw StoreWorld ABI negative controls: invalid op (-44) and out-of-bounds %in_len (-1).
+    let raw_env = encode_stage1_lms_envelope(&valid_lms_envelope_input(5, 1));
+    let raw_cases: &[(&str, i64, i64, i64)] = &[
+        ("bad op=1", 1, 256, -44),
+        ("short in_len=255", 0, 255, -1),
+        ("oversized in_len=513", 0, 513, -1),
+        ("negative in_len=-1", 0, -1, -1),
+    ];
+    for &(label, op, in_len, expected_rc) in raw_cases {
+        let mut out = [0u8; 64];
+        let mut io = [0u8; 512];
+        io[..256].copy_from_slice(&raw_env);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut io,
+            op,
+            arg: in_len,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::LmsEnvelopeGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw LmsEnvelopeGate call ({label}): {e}"));
+        assert_eq!(rc, expected_rc, "raw LmsEnvelopeGate mismatch ({label})");
+        assert_eq!(
+            i64::from_le_bytes(out[0..8].try_into().expect("8B status")),
+            expected_rc,
+            "raw LmsEnvelopeGate %out[0..8) status mismatch ({label})"
+        );
+        assert_eq!(&out[8..24], &[0u8; 16], "error must zero height/leaf");
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
 #[test]
 fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     let fx = Stage1CutoverFixture::get();
@@ -1255,10 +1516,11 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     assert_eq!(tamper_err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
     assert_eq!(port.active_rx_region_count(), 0);
 
-    // 1. Admit & RX-seal ALL 3 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
+    // 1. Admit & RX-seal ALL 4 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
     let cic_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
     let npkg_handle = admit_packaged_kernel(fx, &mut port, &fx.npkg_v3_hdr);
     let nld1_handle = admit_packaged_kernel(fx, &mut port, &fx.nld1_hdr);
+    let lms_env_handle = admit_packaged_kernel(fx, &mut port, &fx.lms_env_v1);
 
     assert_eq!(cic_handle.symbol_size_bytes(), fx.cic_v1.exec_bytes.len());
     assert_eq!(
@@ -1269,7 +1531,11 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         nld1_handle.symbol_size_bytes(),
         fx.nld1_hdr.exec_bytes.len()
     );
-    assert_eq!(port.active_rx_region_count(), 3);
+    assert_eq!(
+        lms_env_handle.symbol_size_bytes(),
+        fx.lms_env_v1.exec_bytes.len()
+    );
+    assert_eq!(port.active_rx_region_count(), 4);
 
     registry
         .install_verified(cic_handle)
@@ -1280,7 +1546,10 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     registry
         .install_verified(nld1_handle)
         .expect("install Stage-1 Nld1HeaderCheck");
-    assert_eq!(registry.installed_count(), 3);
+    registry
+        .install_verified(lms_env_handle)
+        .expect("install Stage-1 LmsEnvelopeGate");
+    assert_eq!(registry.installed_count(), 4);
 
     // 2. Live sealed RX native x86-64 execution of Kernel #1: `CicPolicyGate`
     //    100% parity against Verus `noble_pcc_elf_core::tcb_parsers::lean_kernel_policy_core`.
@@ -1451,6 +1720,16 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         .dispatch_nld1_header_check(&port, &too_big_nld1)
         .expect_err("oversized nld1_bytes must fail closed");
     assert_eq!(big_nld1_err.code, E_STAGE1_TCB_INPUT_TOO_LARGE);
+
+    // 5. Live sealed RX native x86-64 execution of Kernel #4: `LmsEnvelopeGate`
+    //    100% parity across all positive + negative vectors (0, -1..-11, -44).
+    let lms_vec_count = verify_all_lms_envelope_gate_vectors(&registry, &port);
+    eprintln!(
+        "[stage1-cutover] tcb_lms_envelope_gate baseline={} B regalloc={} B vectors={}",
+        fx.lms_env_v1.exec_bytes.len(),
+        fx.lms_env_v2_regalloc.exec_bytes.len(),
+        lms_vec_count
+    );
 }
 
 #[test]
@@ -1476,6 +1755,11 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
         .dispatch_nld1_header_check(&port, b"NLD1")
         .expect_err("unadmitted Nld1HeaderCheck must fail closed");
     assert_eq!(nld1_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let lms_err = registry
+        .dispatch_stage1_lms_envelope_gate(&port, &valid_lms_envelope_input(5, 0))
+        .expect_err("unadmitted LmsEnvelopeGate must fail closed");
+    assert_eq!(lms_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
 
     // 2. Stage-0 admit & install `CicPolicyGate` v1 (baseline x86-64), verify all vectors live.
     let v1_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
@@ -1544,5 +1828,133 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
     let mut_err = mut_reg
         .dispatch_cic_policy_gate(&mut_port, 0, &empty_pod)
         .expect_err("mutated %io must fail closed with E_STAGE1_TCB_IO_MUTATED");
+    assert_eq!(mut_err.code, E_STAGE1_TCB_IO_MUTATED);
+}
+
+#[test]
+fn stage0_lms_envelope_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    let mut port = NativeX86Stage1Port::new(256 * 1024);
+    let mut registry = Stage1SelfHostedTcbRegistry::new();
+    assert_eq!(registry.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
+    assert!(!registry.policy().allows_rust_fallback());
+
+    // 1. 1-bit x86-64 code tamper control: flipping 1 bit in `tcb_lms_envelope_gate` machine
+    //    bytes against its real Lean-4.35 `NLD1` proof MUST fail closed in Stage 0 with
+    //    `E_NPKG_V3_CODE_BINDING_MISMATCH` BEFORE any RX region is allocated!
+    let mut tampered_code = fx.lms_env_v1.exec_bytes.clone();
+    tampered_code[0] ^= 0x01;
+    let tampered_syms = [NpkgV3BuildSymbol {
+        name: fx.lms_env_v1.symbol_name,
+        exec_offset: 0,
+        size_bytes: u32::try_from(tampered_code.len()).expect("len u32"),
+        stack_bound_bytes: 0,
+        isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+        spec_id: [0x65u8; 32],
+        target_root: STAGE1_LEAN_TARGET_ROOT,
+        nld1_bytes: &fx.lms_env_v1.nld1_bytes,
+    }];
+    let tampered_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: [0x65u8; 32],
+        contract_id: [0x66u8; 32],
+        abi_id: [0x67u8; 32],
+        metadata_bytes: b"{}",
+        exec_text_bytes: &tampered_code,
+        payload_bytes: &tampered_code,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &tampered_syms,
+    })
+    .expect("build 1-bit tampered LmsEnvelopeGate .npkg v3");
+    let tampered_auth = pinned_auth(&tampered_npkg);
+    let (stmts, bindings) = fx.policy_maps(fx.lms_env_v1.symbol_name);
+    let lms_policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &fx.checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: &stmts,
+        symbol_bindings: &bindings,
+        limits: fx.limits,
+    };
+    let tamper_err = admit_stage1_tcb_kernel(
+        &mut port,
+        Stage1TcbRole::LmsEnvelopeGate,
+        fx.lms_env_v1.symbol_name,
+        &tampered_npkg,
+        &tampered_auth,
+        &lms_policy,
+    )
+    .expect_err("1-bit tampered LmsEnvelopeGate binary must fail closed in Stage 0");
+    assert_eq!(tamper_err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
+    assert_eq!(port.active_rx_region_count(), 0);
+
+    // 2. Stage-0 admit & install `LmsEnvelopeGate` v1 (baseline x86-64), execute all vectors live.
+    let v1_handle = admit_packaged_kernel(fx, &mut port, &fx.lms_env_v1);
+    let v1_region_id = v1_handle.sealed_region().region_id();
+    let v1_pkg_b3 = *v1_handle.package_blake3();
+    let v1_exec_b3 = *v1_handle.exec_text_blake3();
+    registry
+        .install_verified(v1_handle)
+        .expect("install LmsEnvelopeGate v1 baseline");
+    assert_eq!(
+        registry.role_generation(Stage1TcbRole::LmsEnvelopeGate),
+        Some(1)
+    );
+    assert_eq!(port.active_rx_region_count(), 1);
+    let v1_count = verify_all_lms_envelope_gate_vectors(&registry, &port);
+
+    // 3. Live atomic hot-swap with RX revocation: baseline v1 -> regalloc v2!
+    let v2_handle = admit_packaged_kernel(fx, &mut port, &fx.lms_env_v2_regalloc);
+    let v2_region_id = v2_handle.sealed_region().region_id();
+    let swap_receipt = registry
+        .hot_swap_verified_and_revoke(&mut port, v2_handle)
+        .expect("hot_swap_verified_and_revoke LmsEnvelopeGate baseline -> regalloc");
+    assert_eq!(swap_receipt.role(), Stage1TcbRole::LmsEnvelopeGate);
+    assert_eq!(swap_receipt.generation(), 2);
+    assert!(swap_receipt.old_region_revoked());
+    assert_eq!(swap_receipt.old_sealed_region().region_id(), v1_region_id);
+    assert_eq!(swap_receipt.new_sealed_region().region_id(), v2_region_id);
+    assert_eq!(swap_receipt.old_package_blake3(), &v1_pkg_b3);
+    assert_eq!(swap_receipt.old_exec_text_blake3(), &v1_exec_b3);
+    assert_ne!(
+        swap_receipt.old_package_blake3(),
+        swap_receipt.new_package_blake3()
+    );
+    assert_ne!(
+        swap_receipt.old_exec_text_blake3(),
+        swap_receipt.new_exec_text_blake3()
+    );
+    assert_eq!(
+        registry.role_generation(Stage1TcbRole::LmsEnvelopeGate),
+        Some(2)
+    );
+    assert_eq!(port.active_rx_region_count(), 1);
+    assert_eq!(port.revoked_rx_region_count(), 1);
+    assert_eq!(
+        port.revocable_state(v1_region_id),
+        Some(RevocableRxState::GuardUnmapped)
+    );
+    assert_eq!(
+        port.read_sealed_bytes(v1_region_id).unwrap_err().code,
+        E_EXEC_MEM_ALREADY_REVOKED
+    );
+
+    // 4. Re-verify ALL positive + negative vectors live on the hot-swapped regalloc RX binary!
+    let v2_count = verify_all_lms_envelope_gate_vectors(&registry, &port);
+    assert_eq!(v1_count, v2_count);
+
+    // 5. Negative control: prove `%io` immutability enforcement rejects mutated `%in`.
+    let mut mut_port = MutatingIoPort {
+        inner: NativeX86Stage1Port::new(256 * 1024),
+    };
+    let mut mut_reg = Stage1SelfHostedTcbRegistry::new();
+    let mut_handle = admit_packaged_kernel(fx, &mut mut_port, &fx.lms_env_v2_regalloc);
+    mut_reg
+        .install_verified(mut_handle)
+        .expect("install LmsEnvelopeGate for %io mutation negative control");
+    let mut_err = mut_reg
+        .dispatch_stage1_lms_envelope_gate(&mut_port, &valid_lms_envelope_input(10, 42))
+        .expect_err("mutated %in must fail closed with E_STAGE1_TCB_IO_MUTATED");
     assert_eq!(mut_err.code, E_STAGE1_TCB_IO_MUTATED);
 }
