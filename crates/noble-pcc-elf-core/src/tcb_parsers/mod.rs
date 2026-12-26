@@ -12,6 +12,7 @@ pub mod option_b_custody_core;
 pub mod reflective_promotion_core;
 pub mod release_checker_core;
 pub mod seccomp_cbpf_core;
+pub mod stage1_boot_core;
 pub mod strict_json_core;
 pub mod wasm_interp_core;
 pub mod wasm_t2_admit_core;
