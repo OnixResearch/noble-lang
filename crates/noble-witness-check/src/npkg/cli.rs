@@ -2,142 +2,122 @@ use super::*;
 use crate::{cli_opt, cli_req, cli_timeout_ms, read_bounded_utf8};
 use noble_pcc::{cli::cli_has_flag, pcc_elf::ToolchainSearchEnv};
 use std::path::{Path, PathBuf};
-pub fn run_verify_npkg_cli(rest: &[String]) -> Result<VerifiedNpkgWitness, WitnessCheckError> {
+const VF: [&str; 12] = [
+    "--npkg",
+    "--target-isa",
+    "--pubkey-json",
+    "--pubkey-hex",
+    "--pinned-spec-manifest",
+    "--manifest",
+    "--symbol-receipts",
+    "--con-ron-bin",
+    "--timeout-ms",
+    "--base-ndjson",
+    "--base-closure-blake3",
+    "--admission-policy-json",
+];
+const BF: [&str; 5] = [
+    "--require-replayed",
+    "--require-con-ron",
+    "--release",
+    "--strict-v3",
+    "--allow-unreplayed-auth-only",
+];
+pub fn run_verify_npkg_cli(rest: &[String]) -> WRes<VerifiedNpkgWitness> {
     run_verify_npkg_cli_with_env(rest, &ToolchainSearchEnv::default())
 }
 pub fn run_verify_npkg_cli_with_env(
     rest: &[String],
-    _tc_env: &ToolchainSearchEnv,
-) -> Result<VerifiedNpkgWitness, WitnessCheckError> {
+    _: &ToolchainSearchEnv,
+) -> WRes<VerifiedNpkgWitness> {
     req_wc!(
         !rest.iter().any(|t| t == "--pinned-spec-id"),
         "E_USAGE",
-        "verify-npkg: --pinned-spec-id was removed; pass --pinned-spec-manifest"
+        "--pinned-spec-id removed"
     );
     let cmd = "verify-npkg";
-    crate::check_flag_allowlist(
-        rest,
-        cmd,
-        &[
-            "--npkg",
-            "--target-isa",
-            "--pubkey-json",
-            "--pubkey-hex",
-            "--pinned-spec-manifest",
-            "--manifest",
-            "--symbol-receipts",
-            "--con-ron-bin",
-            "--timeout-ms",
-            "--base-ndjson",
-            "--base-closure-blake3",
-            "--admission-policy-json",
-        ],
-        &[
-            "--require-replayed",
-            "--require-con-ron",
-            "--release",
-            "--strict-v3",
-            "--allow-unreplayed-auth-only",
-        ],
-    )?;
-    let (opt, has) = (|f| cli_opt(rest, f), |f| cli_has_flag(rest, f));
-    let ob = |f, max, lbl, code| {
-        opt(f)?
-            .map(|p| read_bounded_utf8(&p, max, lbl, code))
-            .transpose()
-    };
-    let (target_isa, npkg_bytes) = (
-        opt("--target-isa")?,
-        crate::read_bounded_bytes(
-            Path::new(&cli_req(rest, cmd, "--npkg")?),
-            NPKG_MAX_FILE_BYTES,
-            "npkg",
-            "E_NPKG_TOO_LARGE",
-        )?,
+    crate::check_flag_allowlist(rest, cmd, &VF, &BF)?;
+    let (opt, has) = (
+        |i: usize| cli_opt(rest, VF[i]),
+        |i: usize| cli_has_flag(rest, BF[i]),
     );
-    let pk_opt = match (
+    let ob = |i, m, l, c| opt(i)?.map(|p| read_bounded_utf8(&p, m, l, c)).transpose();
+    let target_isa = opt(1)?;
+    let npkg = crate::read_bounded_bytes(
+        Path::new(&cli_req(rest, cmd, VF[0])?),
+        NPKG_MAX_FILE_BYTES,
+        "npkg",
+        "E_NPKG_TOO_LARGE",
+    )?;
+    let pk = match (
         ob(
-            "--pubkey-json",
+            2,
             MAX_PUBKEY_JSON_BYTES,
-            "pubkey-json",
+            "pk",
             "E_WITNESS_INVALID_PUBKEY_JSON",
         )?,
-        opt("--pubkey-hex")?,
+        opt(3)?,
     ) {
-        (Some(_), Some(_)) => {
-            return Err(werr(
-                "E_USAGE",
-                "accepts exactly one of --pubkey-json or --pubkey-hex",
-            ))
-        }
+        (Some(_), Some(_)) => return Err(werr("E_USAGE", "pubkey conflict")),
         (Some(raw), None) => Some(parse_lms_pubkey_json(&raw)?),
         (None, Some(hex)) => Some(parse_lms_pubkey_hex(&hex)?),
         (None, None) => None,
     };
-    let pin_opt = ob(
-        "--pinned-spec-manifest",
+    let pin = ob(
+        4,
         MAX_PINNED_SPEC_MANIFEST_BYTES,
-        "pinned-spec-manifest",
+        "pin",
         "E_NPKG_PINNED_SPEC_INVALID",
     )?
     .map(|raw| parse_pinned_spec_manifest_json(&raw))
     .transpose()?;
-    let auth = match (pk_opt.as_ref(), pin_opt.as_ref()) {
-        (None, None) => {
-            return Err(werr(
-                "E_USAGE",
-                "requires --pubkey-json/--pubkey-hex or --pinned-spec-manifest",
-            ))
-        }
-        (Some(pk), None) => NpkgAuthPolicy::LmsPubkey(pk),
+    let auth = match (pk.as_ref(), pin.as_ref()) {
+        (None, None) => return Err(werr("E_USAGE", "auth required")),
+        (Some(k), None) => NpkgAuthPolicy::LmsPubkey(k),
         (None, Some(p)) => NpkgAuthPolicy::PinnedSpecZeroKey(p),
-        (Some(pk), Some(p)) => NpkgAuthPolicy::LmsPubkeyAndPinnedSpec {
-            pubkey: pk,
+        (Some(k), Some(p)) => NpkgAuthPolicy::LmsPubkeyAndPinnedSpec {
+            pubkey: k,
             pinned_specs: p,
         },
     };
-    let (manifest_ov, sym_ov, timeout_ms, con_ron_bin) = (
-        ob("--manifest", NPKG_MAX_METADATA_BYTES, "manifest", "E_IO")?,
-        ob(
-            "--symbol-receipts",
-            NPKG_MAX_METADATA_BYTES,
-            "symbol-receipts",
-            "E_IO",
-        )?,
+    let (man, sym, to, cb) = (
+        ob(5, NPKG_MAX_METADATA_BYTES, "man", "E_IO")?,
+        ob(6, NPKG_MAX_METADATA_BYTES, "sym", "E_IO")?,
         cli_timeout_ms(rest)?,
-        opt("--con-ron-bin")?.map(PathBuf::from),
+        opt(7)?.map(PathBuf::from),
     );
-    let replay_cfg = has("--require-replayed").then(|| PackageSoLiveReplayConfig {
+    let rcfg = has(0).then(|| PackageSoLiveReplayConfig {
         symbol_exports_dir: None,
         lean_bin: PathBuf::new(),
         nanoda_bin: None,
-        con_ron_bin: con_ron_bin.clone(),
+        con_ron_bin: cb.clone(),
         leanchecker_paranoid_bin: None,
-        timeout_ms,
+        timeout_ms: to,
     });
+    let bc = opt(10)?
+        .map(|h| {
+            noble_verify_core::decode_hex32_strict(&h)
+                .map_err(|e| werr("E_USAGE", format!("{e:?}")))
+        })
+        .transpose()?;
     let opts = crate::npkg_v3::NpkgReleaseCliOptions {
-        release_mode: has("--release"),
-        strict_v3: has("--strict-v3"),
-        allow_unreplayed_auth_only: has("--allow-unreplayed-auth-only"),
-        require_con_ron: has("--require-con-ron"),
-        con_ron_bin,
-        timeout_ms,
-        base_ndjson_path: opt("--base-ndjson")?,
-        base_closure_blake3: opt("--base-closure-blake3")?
-            .map(|h| {
-                noble_verify_core::decode_hex32_strict(&h)
-                    .map_err(|e| werr("E_USAGE", format!("--base-closure-blake3: {e:?}")))
-            })
-            .transpose()?,
-        admission_policy_json_path: opt("--admission-policy-json")?,
+        release_mode: has(2),
+        strict_v3: has(3),
+        allow_unreplayed_auth_only: has(4),
+        require_con_ron: has(1),
+        con_ron_bin: cb,
+        timeout_ms: to,
+        base_ndjson_path: opt(9)?,
+        base_closure_blake3: bc,
+        admission_policy_json_path: opt(11)?,
     };
     crate::npkg_v3::run_verify_npkg_cli_dispatch(
         &NpkgVerifyPolicyRequest {
-            npkg_bytes: &npkg_bytes,
+            npkg_bytes: &npkg,
             auth,
-            manifest_override_json: manifest_ov.as_deref(),
-            symbol_receipts_override_json: sym_ov.as_deref(),
-            replay_policy: replay_cfg.as_ref().map_or(
+            manifest_override_json: man.as_deref(),
+            symbol_receipts_override_json: sym.as_deref(),
+            replay_policy: rcfg.as_ref().map_or(
                 NpkgReplayPolicy::StaticUnreplayed,
                 NpkgReplayPolicy::RequireLiveReplay,
             ),

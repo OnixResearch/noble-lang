@@ -4,255 +4,197 @@ use super::{
     option_b_sandbox::create_private_subdir,
     RRes,
 };
+use noble_pcc_elf_core::tcb_parsers::release_checker_core::{
+    classify_con_ron_exit_code, CoreConRonExitKind as K,
+};
 use std::{
     fs,
     io::Read,
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
-    thread,
+    thread::{self, JoinHandle},
     time::Duration,
 };
-pub(super) const MAX_RELEASE_DIAG_OUTPUT_BYTES: usize = 16 << 20;
+type S = String;
+type SS = &'static str;
+type U = usize;
+type PipeJh = JoinHandle<Result<(Vec<u8>, bool), std::io::Error>>;
+pub(super) const MAX_RELEASE_DIAG_OUTPUT_BYTES: U = 16 << 20;
+const E_IO: SS = "E_RELEASE_SUBPROCESS_IO";
+const E_TR: SS = "E_RELEASE_SUBPROCESS_OUTPUT_TRUNCATED";
+const E_CF: SS = "E_RELEASE_CON_RON_FAILED";
 #[derive(Debug)]
 pub(super) struct SubprocessOutcome {
     pub(super) success: bool,
     pub(super) exit_code: Option<i32>,
-    pub(super) stdout: String,
-    pub(super) stderr: String,
+    pub(super) stdout: S,
+    pub(super) stderr: S,
 }
-pub(super) fn spawn_bounded_reader<R: Read + Send + 'static>(
-    reader: R,
-    max: usize,
-) -> thread::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>> {
+pub(super) fn spawn_bounded_reader<R: Read + Send + 'static>(r: R, max: U) -> PipeJh {
     thread::spawn(move || {
-        let mut out = Vec::new();
-        reader
-            .take((max as u64).saturating_add(1))
-            .read_to_end(&mut out)?;
-        let trunc = out.len() > max;
-        if trunc {
-            out.truncate(max);
+        let mut o = vec![];
+        r.take((max as u64).saturating_add(1)).read_to_end(&mut o)?;
+        let tr = o.len() > max;
+        if tr {
+            o.truncate(max);
         }
-        Ok((out, trunc))
+        Ok((o, tr))
     })
 }
 pub(super) fn wait_child_bounded(
-    child: &mut Child,
-    elapsed_ms: &mut u64,
-    limit_ms: u64,
-    to_code: &'static str,
-    wait_code: &'static str,
+    ch: &mut Child,
+    el: &mut u64,
+    lim: u64,
+    to_c: SS,
+    w_c: SS,
     lbl: &str,
-    on_abort: impl FnOnce(),
+    abort: impl FnOnce(),
 ) -> RRes<ExitStatus> {
     loop {
-        let err = match child.try_wait() {
+        let err = match ch.try_wait() {
             Ok(Some(st)) => return Ok(st),
-            Ok(None) if *elapsed_ms < limit_ms => {
+            Ok(None) if *el < lim => {
                 thread::sleep(Duration::from_millis(10));
-                *elapsed_ms = (*elapsed_ms).saturating_add(10);
+                *el = (*el).saturating_add(10);
                 continue;
             }
-            Ok(None) => dn(to_code, format!("{lbl} exceeded timeout of {limit_ms} ms")),
-            Err(e) => dn(wait_code, format!("failed waiting on {lbl}: {e}")),
+            Ok(None) => dn(to_c, format!("{lbl} timeout {lim}ms")),
+            Err(e) => dn(w_c, format!("{lbl}: {e}")),
         };
-        let _ = (child.kill(), child.wait());
-        on_abort();
+        let _ = (ch.kill(), ch.wait());
+        abort();
         return Err(err);
     }
 }
 pub(super) fn join_bounded_pipe(
-    h: thread::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>>,
-    io: &'static str,
-    trunc_c: &'static str,
+    h: PipeJh,
+    io: SS,
+    tr_c: SS,
     lbl: &str,
-    stream: &str,
-    max: usize,
+    s: &str,
+    max: U,
 ) -> RRes<Vec<u8>> {
-    let (bytes, trunc) = h
+    let (b, tr) = h
         .join()
-        .map_err(|_| dn(io, format!("{stream} reader panicked for `{lbl}`")))?
-        .map_err(|e| dn(io, format!("read {stream} from `{lbl}`: {e}")))?;
-    (!trunc)
-        .then_some(bytes)
-        .ok_or_else(|| dn(trunc_c, format!("`{lbl}` {stream} exceeded {max} bytes")))
+        .map_err(|_| dn(io, s))?
+        .map_err(|e| dn(io, format!("{lbl}: {e}")))?;
+    (!tr)
+        .then_some(b)
+        .ok_or_else(|| dn(tr_c, format!("{lbl} {s} > {max}")))
 }
 pub(super) fn run_pinned_cmd_bounded(
     mut cmd: Command,
-    timeout_ms: u64,
+    to_ms: u64,
     lbl: &str,
-    max_out: usize,
-    max_err: usize,
+    mo: U,
+    me: U,
 ) -> RRes<SubprocessOutcome> {
-    let (io_c, tr_c, mut child) = (
-        "E_RELEASE_SUBPROCESS_IO",
-        "E_RELEASE_SUBPROCESS_OUTPUT_TRUNCATED",
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| dn("E_RELEASE_SUBPROCESS_IO", format!("spawn `{lbl}`: {e}")))?,
-    );
-    let (mut oh, mut eh, mut elapsed) = (
-        Some(spawn_bounded_reader(
-            child.stdout.take().ok_or_else(|| dn(io_c, "stdout"))?,
-            max_out,
-        )),
-        Some(spawn_bounded_reader(
-            child.stderr.take().ok_or_else(|| dn(io_c, "stderr"))?,
-            max_err,
-        )),
-        0u64,
-    );
+    let mut ch = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| dn(E_IO, format!("{lbl}: {e}")))?;
+    let mut oh = Some(spawn_bounded_reader(
+        ch.stdout.take().ok_or_else(|| dn(E_IO, "o"))?,
+        mo,
+    ));
+    let mut eh = Some(spawn_bounded_reader(
+        ch.stderr.take().ok_or_else(|| dn(E_IO, "e"))?,
+        me,
+    ));
+    let mut el = 0u64;
     let st = wait_child_bounded(
-        &mut child,
-        &mut elapsed,
-        timeout_ms.max(1),
+        &mut ch,
+        &mut el,
+        to_ms.max(1),
         "E_RELEASE_SUBPROCESS_TIMEOUT",
-        io_c,
-        &format!("pinned `{lbl}`"),
+        E_IO,
+        lbl,
         || {
             let _ = (
-                oh.take().map(thread::JoinHandle::join),
-                eh.take().map(thread::JoinHandle::join),
+                oh.take().map(JoinHandle::join),
+                eh.take().map(JoinHandle::join),
             );
         },
     )?;
-    let (out_b, err_b) = (
-        join_bounded_pipe(
-            oh.take().ok_or_else(|| dn(io_c, "stdout"))?,
-            io_c,
-            tr_c,
-            lbl,
-            "stdout",
-            max_out,
-        )?,
-        join_bounded_pipe(
-            eh.take().ok_or_else(|| dn(io_c, "stderr"))?,
-            io_c,
-            tr_c,
-            lbl,
-            "stderr",
-            max_err,
-        )?,
-    );
+    let jp = |h: &mut Option<PipeJh>, s, m| {
+        join_bounded_pipe(h.take().ok_or_else(|| dn(E_IO, s))?, E_IO, E_TR, lbl, s, m)
+    };
+    let (ob, eb) = (jp(&mut oh, "o", mo)?, jp(&mut eh, "e", me)?);
     Ok(SubprocessOutcome {
         success: st.success(),
         exit_code: st.code(),
-        stdout: String::from_utf8(out_b)
-            .map_err(|e| dn(io_c, format!("`{lbl}` non-UTF-8 stdout: {e}")))?,
-        stderr: String::from_utf8_lossy(&err_b).into_owned(),
+        stdout: S::from_utf8(ob).map_err(|e| dn(E_IO, e.to_string()))?,
+        stderr: S::from_utf8_lossy(&eb).into_owned(),
     })
 }
 pub(super) fn run_scrubbed_tool(
-    parent: &Path,
+    par: &Path,
     sub: &str,
     mut cmd: Command,
     tc: &PinnedToolchain,
-    lean_paths: &[&Path],
-    timeout_ms: u64,
+    lps: &[&Path],
+    to_ms: u64,
     lbl: &str,
 ) -> RRes<SubprocessOutcome> {
-    let root = create_private_subdir(parent, sub, 0o700)?;
-    let [cwd, home, tmp] = ["cwd", "home", "tmp"].map(|s| create_private_subdir(&root, s, 0o700));
-    crate::pcc_elf::apply_scrubbed_lean_env_with_paths(
-        &mut cmd,
-        tc.lean_bin(),
-        &cwd?,
-        &home?,
-        &tmp?,
-        lean_paths,
-    );
-    run_pinned_cmd_bounded(
-        cmd,
-        timeout_ms,
-        lbl,
-        MAX_RELEASE_DIAG_OUTPUT_BYTES,
-        MAX_RELEASE_DIAG_OUTPUT_BYTES,
-    )
+    let r = create_private_subdir(par, sub, 0o700)?;
+    let [c, h, t] = ["cwd", "home", "tmp"].map(|s| create_private_subdir(&r, s, 0o700));
+    crate::pcc_elf::apply_scrubbed_lean_env_with_paths(&mut cmd, tc.lean_bin(), &c?, &h?, &t?, lps);
+    let m = MAX_RELEASE_DIAG_OUTPUT_BYTES;
+    run_pinned_cmd_bounded(cmd, to_ms, lbl, m, m)
 }
-pub(super) fn parse_nanoda_checked_count(stdout: &str) -> Option<usize> {
-    stdout.lines().find_map(|l| {
+pub(super) fn parse_nanoda_checked_count(out: &str) -> Option<U> {
+    out.lines().find_map(|l| {
         l.trim()
             .strip_prefix("Checked ")?
             .strip_suffix(" declarations with no errors")?
             .trim()
-            .parse::<usize>()
+            .parse::<U>()
             .ok()
             .filter(|&n| n > 0)
     })
 }
-pub(super) fn classify_con_ron_outcome(out: &SubprocessOutcome, mod_name: &str) -> RRes<usize> {
-    use noble_pcc_elf_core::tcb_parsers::release_checker_core::{
-        classify_con_ron_exit_code, CoreConRonExitKind as K,
-    };
-    let (has, code) = out.exit_code.map_or((false, -1), |c| (true, c));
-    let deny = match classify_con_ron_exit_code(out.success, has, code) {
+pub(super) fn classify_con_ron_outcome(o: &SubprocessOutcome, m: &str) -> RRes<U> {
+    let (has, code) = o.exit_code.map_or((false, -1), |c| (true, c));
+    let deny = match classify_con_ron_exit_code(o.success, has, code) {
         K::Accepted => {
-            let ls: Vec<_> = out.stdout.lines().collect();
-            return (out.stderr.is_empty() && ls.len() == 1)
+            let ls: Vec<_> = o.stdout.lines().collect();
+            return (o.stderr.is_empty() && ls.len() == 1)
                 .then(|| {
                     ls[0]
-                        .strip_prefix("con-ron: accepted ")
-                        .and_then(|r| r.strip_suffix(" declarations (--verified)"))
+                        .strip_prefix("con-ron: accepted ")?
+                        .strip_suffix(" declarations (--verified)")
                 })
                 .flatten()
                 .filter(|n| {
                     !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
                 })
-                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| n.parse::<U>().ok())
                 .filter(|&c| c > 0)
-                .ok_or_else(|| {
-                    dn(
-                        "E_RELEASE_CON_RON_FAILED",
-                        format!(
-                            "con-ron invalid verdict: `{}` / `{}`",
-                            out.stdout, out.stderr
-                        ),
-                    )
-                });
+                .ok_or_else(|| dn(E_CF, &o.stdout));
         }
         K::Rejected => "E_RELEASE_CON_RON_REJECTED",
         K::Declined => "E_RELEASE_CON_RON_DECLINED",
-        K::Failed => "E_RELEASE_CON_RON_FAILED",
+        K::Failed => E_CF,
     };
     Err(dn(
         deny,
-        format!(
-            "con-ron failed `{mod_name}` (exit {:?}): {}\n{}",
-            out.exit_code, out.stdout, out.stderr
-        ),
+        format!("{m} ({:?}): {} {}", o.exit_code, o.stdout, o.stderr),
     ))
 }
-pub(super) fn write_nanoda_8mb_config(
-    cfg_path: &Path,
-    export_path: &Path,
-    err_code: &'static str,
-) -> RRes<()> {
+pub(super) fn write_nanoda_8mb_config(cfg_p: &Path, exp_p: &Path, ec: SS) -> RRes<()> {
     let cfg = serde_json::json!({
-        "export_file_path": export_path.display().to_string(),
-        "use_stdin": false,
-        "num_threads": 1,
+        "export_file_path": exp_p.display().to_string(),
+        "use_stdin": false, "num_threads": 1,
         "stack_size_bytes": RELEASE_NANODA_STACK_BYTES,
         "permitted_axioms": RELEASE_PERMITTED_AXIOMS,
-        "unpermitted_axiom_hard_error": true,
-        "unsafe_permit_all_axioms": false,
-        "nat_extension": true,
-        "string_extension": true,
-        "print_success_message": true,
-        "pp_to_stdout": true,
+        "unpermitted_axiom_hard_error": true, "unsafe_permit_all_axioms": false,
+        "nat_extension": true, "string_extension": true,
+        "print_success_message": true, "pp_to_stdout": true,
     });
-    fs::write(
-        cfg_path,
-        serde_json::to_vec_pretty(&cfg)
-            .map_err(|e| dn(err_code, format!("serialize nanoda config: {e}")))?,
-    )
-    .map_err(|e| {
-        dn(
-            err_code,
-            format!("write nanoda config `{}`: {e}", cfg_path.display()),
-        )
-    })?;
-    crate::pcc_elf::set_mode_checked(cfg_path, 0o400)
+    let b = serde_json::to_vec_pretty(&cfg).map_err(|e| dn(ec, e.to_string()))?;
+    fs::write(cfg_p, b).map_err(|e| dn(ec, e.to_string()))?;
+    crate::pcc_elf::set_mode_checked(cfg_p, 0o400)
         .map_err(|e| dn("E_RELEASE_SNAPSHOT_IO", e.message))
 }

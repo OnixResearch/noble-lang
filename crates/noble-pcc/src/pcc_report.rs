@@ -1,9 +1,5 @@
 use crate::{
-    claim_registry::{ClaimKind, ClaimKindCounts, ClaimProvenance, ClaimRecord, ClaimRegistry},
-    loader_image::{LoaderImage, StaticPvh},
-    pcc_elf::ElfRes,
-    pcc_err,
-    release::check::decode_hex_32,
+    claim_registry::*, loader_image::*, pcc_elf::ElfRes, pcc_err, release::check::decode_hex_32,
     strict_json::parse_strict_json_as,
 };
 use noble_ssa_ast::{bytes_to_hex as hex, Blake3Hex, PccElfError};
@@ -12,77 +8,62 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+type S = String;
+type B3 = [u8; 32];
+type U = usize;
 pub const PCC_STATIC_PVH_ENTRY_SCHEMA: &str = "noble-pcc-static-pvh-entry/v1";
 pub const E_LOADER_RANGE_BLAKE3_MISMATCH: &str = "E_LOADER_RANGE_BLAKE3_MISMATCH";
 pub const PCC_CLAIM_BUNDLE_REPORT_SCHEMA: &str = "noble-pcc-claim-bundle-report/v1";
-fn parse_b3(raw: &str, f: &str) -> ElfRes<[u8; 32]> {
-    decode_hex_32(
-        Blake3Hex::parse(raw)
-            .map_err(|_| pcc_err("E_USAGE", format!("invalid 64-hex `{f}`: `{raw}`")))?
-            .as_str(),
-        f,
-    )
-    .map_err(|e| pcc_err("E_USAGE", e.message))
+fn b3(raw: &str) -> ElfRes<B3> {
+    let h = Blake3Hex::parse(raw).map_err(|_| pcc_err("E_USAGE", raw))?;
+    decode_hex_32(h.as_str(), "h").map_err(|e| pcc_err("E_USAGE", e.message))
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifyStaticPvhEntryArgs {
-    pub elf_path: PathBuf,
-    pub vaddr: u64,
-    pub len: u64,
-    pub expected_blake3: Option<String>,
-    pub generation: u64,
+fn ioe(e: std::io::Error) -> PccElfError {
+    pcc_err("E_IO", e.to_string())
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StaticPvhEntryReport {
-    pub schema: String,
-    pub status: String,
-    pub verified: bool,
-    pub image_blake3: String,
-    pub image_generation: u64,
-    pub vaddr: u64,
-    pub file_offset: u64,
-    pub len: u64,
-    pub range_blake3: String,
-    pub file_backed: bool,
-    pub wx_enforced: bool,
+fn cre(e: ClaimRegistryError) -> PccElfError {
+    PccElfError::new(e.code, e.message)
 }
-pub fn run_verify_static_pvh_entry(
-    args: &VerifyStaticPvhEntryArgs,
-) -> ElfRes<StaticPvhEntryReport> {
-    let VerifyStaticPvhEntryArgs {
-        elf_path,
-        vaddr,
-        len,
-        expected_blake3,
-        generation,
-    } = args;
-    let exp_hex = expected_blake3
+macro_rules! rep_st {
+    (js $n:ident { $($($f:ident),+ : $t:ty;)+ }) => {
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct $n { $($(pub $f: $t,)+)+ }
+    };
+    (de $n:ident { $($($f:ident),+ : $t:ty;)+ }) => {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct $n { $($($f: $t,)+)+ }
+    };
+    ($n:ident { $($($f:ident),+ : $t:ty;)+ }) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct $n { $($(pub $f: $t,)+)+ }
+    };
+}
+rep_st!(VerifyStaticPvhEntryArgs {
+    elf_path: PathBuf;
+    vaddr, len, generation: u64;
+    expected_blake3: Option<S>;
+});
+rep_st!(js StaticPvhEntryReport {
+    schema, status, image_blake3, range_blake3: S;
+    verified, file_backed, wx_enforced: bool;
+    image_generation, vaddr, file_offset, len: u64;
+});
+pub fn run_verify_static_pvh_entry(a: &VerifyStaticPvhEntryArgs) -> ElfRes<StaticPvhEntryReport> {
+    let exp = a
+        .expected_blake3
         .as_deref()
-        .map(|r| {
-            Blake3Hex::parse(r)
-                .map_err(|_| pcc_err("E_USAGE", format!("invalid --expected-blake3 `{r}`")))
-        })
+        .map(|r| Blake3Hex::parse(r).map_err(|_| pcc_err("E_USAGE", "expected-blake3")))
         .transpose()?;
-    let rx = LoaderImage::<StaticPvh>::from_bytes(
-        fs::read(elf_path)
-            .map_err(|e| pcc_err("E_IO", format!("read ELF `{}`: {e}", elf_path.display())))?,
-        *generation,
-    )
-    .and_then(|img| img.rx_range(*vaddr, *len))
-    .map_err(|e| PccElfError::new(e.code, e.message))?;
+    let rx =
+        LoaderImage::<StaticPvh>::from_bytes(fs::read(&a.elf_path).map_err(ioe)?, a.generation)
+            .and_then(|img| img.rx_range(a.vaddr, a.len))
+            .map_err(|e| PccElfError::new(e.code, e.message))?;
     let range_blake3 = hex(&rx.range_blake3());
-    if let Some(exp) = exp_hex {
+    if let Some(ex) = exp {
         ensure_err!(
-            range_blake3 == exp.as_str(),
-            pcc_err(
-                E_LOADER_RANGE_BLAKE3_MISMATCH,
-                format!(
-                    "static PVH RX [0x{:x}..+0x{:x}) BLAKE3 `{range_blake3}` != `{}`",
-                    rx.vaddr(),
-                    rx.len(),
-                    exp.as_str()
-                )
-            )
+            range_blake3 == ex.as_str(),
+            pcc_err(E_LOADER_RANGE_BLAKE3_MISMATCH, "mismatch")
         );
     }
     Ok(StaticPvhEntryReport {
@@ -99,230 +80,154 @@ pub fn run_verify_static_pvh_entry(
         wx_enforced: true,
     })
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseKernelQuery {
-    pub spec_id: [u8; 32],
-    pub contract_id: [u8; 32],
-    pub canonical_ssa_blake3: [u8; 32],
-    pub artifact_blake3: [u8; 32],
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JoinedKernelClaimSummary {
-    pub source_property_claim_id: String,
-    pub byte_refinement_claim_id: String,
-    pub entry_symbol: String,
-    pub spec_id: String,
-    pub contract_id: String,
-    pub abi_id: String,
-    pub canonical_ssa_blake3: String,
-    pub artifact_blake3: String,
-    pub source_observation_model: String,
-    pub target_observation_model: String,
-    pub composition_theorem: String,
-    pub provenance: String,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseClaimBundleReport {
-    pub schema: String,
-    pub status: String,
-    pub passed: bool,
-    pub provenance: String,
-    pub total_records: usize,
-    pub model_theorem_count: usize,
-    pub source_property_count: usize,
-    pub byte_refinement_count: usize,
-    pub image_composition_count: usize,
-    pub observed_run_count: usize,
-    pub joined_kernels: Vec<JoinedKernelClaimSummary>,
-    pub vault_claim_table: String,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckClaimRegistryArgs {
-    pub registry_path: PathBuf,
-    pub required_kernels: Vec<ReleaseKernelQuery>,
-    pub out_adoc_path: Option<PathBuf>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ClaimRecordJson {
-    claim_id: String,
-    kind: String,
-    proposition: String,
-    artifact_blake3: String,
-    entry_symbol: String,
-    spec_id: String,
-    contract_id: String,
-    abi_id: String,
-    canonical_ssa_blake3: String,
-    observation_model: String,
-    composition_theorem: Option<String>,
-    assumptions: Vec<String>,
-    checker_closure: String,
-    dependencies: Vec<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ClaimRegistryJsonFile {
-    records: Vec<ClaimRecordJson>,
-}
+rep_st!(js ReleaseKernelQuery {
+    spec_id, contract_id, canonical_ssa_blake3, artifact_blake3: B3;
+});
+rep_st!(js JoinedKernelClaimSummary {
+    source_property_claim_id, byte_refinement_claim_id, entry_symbol, spec_id, contract_id,
+    abi_id, canonical_ssa_blake3, artifact_blake3, source_observation_model,
+    target_observation_model, composition_theorem, provenance: S;
+});
+rep_st!(js ReleaseClaimBundleReport {
+    schema, status, provenance, vault_claim_table: S;
+    passed: bool;
+    total_records, model_theorem_count, source_property_count, byte_refinement_count,
+    image_composition_count, observed_run_count: U;
+    joined_kernels: Vec<JoinedKernelClaimSummary>;
+});
+rep_st!(CheckClaimRegistryArgs {
+    registry_path: PathBuf;
+    required_kernels: Vec<ReleaseKernelQuery>;
+    out_adoc_path: Option<PathBuf>;
+});
+rep_st!(de ClaimRecordJson {
+    claim_id, kind, proposition, artifact_blake3, entry_symbol, spec_id, contract_id,
+    abi_id, canonical_ssa_blake3, observation_model, checker_closure: S;
+    composition_theorem: Option<S>;
+    assumptions, dependencies: Vec<S>;
+});
+rep_st!(de ClaimRegistryJsonFile { records: Vec<ClaimRecordJson>; });
 pub fn parse_require_kernel_spec(raw: &str) -> ElfRes<ReleaseKernelQuery> {
-    let [s, c, a, b]: [&str; 4] = raw.split(':').collect::<Vec<_>>().try_into().map_err(|_| {
-        pcc_err(
-            "E_USAGE",
-            format!("--require-kernel expects 4 digests, got `{raw}`"),
-        )
-    })?;
+    let [s, c, a, b]: [&str; 4] = raw
+        .split(':')
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| pcc_err("E_USAGE", "4 digests"))?;
     Ok(ReleaseKernelQuery {
-        spec_id: parse_b3(s, "require_kernel.spec_id")?,
-        contract_id: parse_b3(c, "require_kernel.contract_id")?,
-        canonical_ssa_blake3: parse_b3(a, "require_kernel.canonical_ssa_blake3")?,
-        artifact_blake3: parse_b3(b, "require_kernel.artifact_blake3")?,
+        spec_id: b3(s)?,
+        contract_id: b3(c)?,
+        canonical_ssa_blake3: b3(a)?,
+        artifact_blake3: b3(b)?,
     })
 }
 pub fn load_claim_registry_json(path: &Path) -> ElfRes<ClaimRegistry> {
-    let (file, mut reg): (ClaimRegistryJsonFile, _) = (
-        parse_strict_json_as(
-            &fs::read_to_string(path)
-                .map_err(|e| pcc_err("E_IO", format!("read `{}`: {e}", path.display())))?,
-            "E_PCC_DUPLICATE_JSON_KEY",
-            "E_CLAIM_REGISTRY_PARSE",
-            "E_CLAIM_REGISTRY_PARSE",
-            "claim registry",
-            pcc_err,
-        )?,
-        ClaimRegistry::new(),
-    );
-    for ClaimRecordJson {
-        claim_id,
-        kind,
-        proposition,
-        artifact_blake3,
-        entry_symbol,
-        spec_id,
-        contract_id,
-        abi_id,
-        canonical_ssa_blake3,
-        observation_model,
-        composition_theorem,
-        assumptions,
-        checker_closure,
-        dependencies,
-    } in file.records
-    {
+    let raw = fs::read_to_string(path).map_err(ioe)?;
+    let ep = "E_CLAIM_REGISTRY_PARSE";
+    let file: ClaimRegistryJsonFile =
+        parse_strict_json_as(&raw, "E_PCC_DUPLICATE_JSON_KEY", ep, ep, "reg", pcc_err)?;
+    let mut reg = ClaimRegistry::new();
+    for r in file.records {
         let kind = ClaimKind::all()
             .into_iter()
-            .find(|k| k.tag() == kind)
-            .ok_or_else(|| {
-                pcc_err(
-                    "E_CLAIM_INVALID_KIND",
-                    format!("unsupported ClaimKind `{kind}`"),
-                )
-            })?;
+            .find(|k| k.tag() == r.kind)
+            .ok_or_else(|| pcc_err("E_CLAIM_INVALID_KIND", r.kind))?;
+        let deps = r
+            .dependencies
+            .iter()
+            .map(|d| b3(d))
+            .collect::<ElfRes<Vec<_>>>()?;
         reg.register(ClaimRecord {
-            claim_id: parse_b3(&claim_id, "claim.claim_id")?,
+            claim_id: b3(&r.claim_id)?,
             kind,
-            proposition,
-            artifact_blake3: parse_b3(&artifact_blake3, "claim.artifact_blake3")?,
-            entry_symbol,
-            spec_id: parse_b3(&spec_id, "claim.spec_id")?,
-            contract_id: parse_b3(&contract_id, "claim.contract_id")?,
-            abi_id: parse_b3(&abi_id, "claim.abi_id")?,
-            canonical_ssa_blake3: parse_b3(&canonical_ssa_blake3, "claim.canonical_ssa_blake3")?,
-            observation_model,
-            composition_theorem,
-            assumptions,
-            checker_closure,
-            dependencies: dependencies
-                .iter()
-                .map(|d| parse_b3(d, "claim.dependency"))
-                .collect::<ElfRes<Vec<_>>>()?,
+            proposition: r.proposition,
+            artifact_blake3: b3(&r.artifact_blake3)?,
+            entry_symbol: r.entry_symbol,
+            spec_id: b3(&r.spec_id)?,
+            contract_id: b3(&r.contract_id)?,
+            abi_id: b3(&r.abi_id)?,
+            canonical_ssa_blake3: b3(&r.canonical_ssa_blake3)?,
+            observation_model: r.observation_model,
+            composition_theorem: r.composition_theorem,
+            assumptions: r.assumptions,
+            checker_closure: r.checker_closure,
+            dependencies: deps,
         })
-        .map_err(|e| PccElfError::new(e.code, e.message))?;
+        .map_err(cre)?;
     }
     Ok(reg)
 }
 pub fn evaluate_release_claim_bundle(
-    registry: &ClaimRegistry,
-    required_kernels: &[ReleaseKernelQuery],
+    reg: &ClaimRegistry,
+    req: &[ReleaseKernelQuery],
 ) -> ElfRes<ReleaseClaimBundleReport> {
     ensure_err!(
-        !required_kernels.is_empty(),
-        pcc_err(
-            "E_CLAIM_NO_REQUIRED_KERNELS",
-            "requires at least one required kernel"
-        )
+        !req.is_empty(),
+        pcc_err("E_CLAIM_NO_REQUIRED_KERNELS", "empty")
     );
-    let (mut joined_kernels, mut all_replayed) = (Vec::with_capacity(required_kernels.len()), true);
-    for &ReleaseKernelQuery {
-        spec_id,
-        contract_id,
-        canonical_ssa_blake3,
-        artifact_blake3,
-    } in required_kernels
-    {
-        let j = registry
-            .require_release_kernel(spec_id, contract_id, canonical_ssa_blake3, artifact_blake3)
-            .map_err(|e| PccElfError::new(e.code, e.message))?;
-        all_replayed &= j.provenance == ClaimProvenance::CheckerReplayed;
-        joined_kernels.push(JoinedKernelClaimSummary {
-            source_property_claim_id: hex(&j.source_property_claim_id),
-            byte_refinement_claim_id: hex(&j.byte_refinement_claim_id),
+    let (mut joined, mut all_rep) = (Vec::with_capacity(req.len()), true);
+    for q in req {
+        let j = reg
+            .require_release_kernel(
+                q.spec_id,
+                q.contract_id,
+                q.canonical_ssa_blake3,
+                q.artifact_blake3,
+            )
+            .map_err(cre)?;
+        all_rep &= j.provenance == ClaimProvenance::CheckerReplayed;
+        let [sp, br, s, c, a, cs, ab] = [
+            &j.source_property_claim_id,
+            &j.byte_refinement_claim_id,
+            &j.spec_id,
+            &j.contract_id,
+            &j.abi_id,
+            &j.canonical_ssa_blake3,
+            &j.artifact_blake3,
+        ]
+        .map(|x| hex(x));
+        joined.push(JoinedKernelClaimSummary {
+            source_property_claim_id: sp,
+            byte_refinement_claim_id: br,
             entry_symbol: j.entry_symbol,
-            spec_id: hex(&j.spec_id),
-            contract_id: hex(&j.contract_id),
-            abi_id: hex(&j.abi_id),
-            canonical_ssa_blake3: hex(&j.canonical_ssa_blake3),
-            artifact_blake3: hex(&j.artifact_blake3),
+            spec_id: s,
+            contract_id: c,
+            abi_id: a,
+            canonical_ssa_blake3: cs,
+            artifact_blake3: ab,
             source_observation_model: j.source_observation_model,
             target_observation_model: j.target_observation_model,
             composition_theorem: j.composition_theorem,
             provenance: j.provenance.tag().into(),
         });
     }
-    let ClaimKindCounts {
-        total: total_records,
-        model_theorem: model_theorem_count,
-        source_property: source_property_count,
-        byte_refinement: byte_refinement_count,
-        image_composition: image_composition_count,
-        observed_run: observed_run_count,
-    } = registry.kind_counts();
+    let kc = reg.kind_counts();
+    let prov = if all_rep {
+        ClaimProvenance::CheckerReplayed
+    } else {
+        ClaimProvenance::DeclarativeDisplayOnly
+    };
     Ok(ReleaseClaimBundleReport {
         schema: PCC_CLAIM_BUNDLE_REPORT_SCHEMA.into(),
         status: "passed".into(),
         passed: true,
-        provenance: if all_replayed {
-            ClaimProvenance::CheckerReplayed
-        } else {
-            ClaimProvenance::DeclarativeDisplayOnly
-        }
-        .tag()
-        .into(),
-        total_records,
-        model_theorem_count,
-        source_property_count,
-        byte_refinement_count,
-        image_composition_count,
-        observed_run_count,
-        joined_kernels,
-        vault_claim_table: registry.render_vault_claim_table(),
+        provenance: prov.tag().into(),
+        total_records: kc.total,
+        model_theorem_count: kc.model_theorem,
+        source_property_count: kc.source_property,
+        byte_refinement_count: kc.byte_refinement,
+        image_composition_count: kc.image_composition,
+        observed_run_count: kc.observed_run,
+        joined_kernels: joined,
+        vault_claim_table: reg.render_vault_claim_table(),
     })
 }
-pub fn run_check_claim_registry(args: &CheckClaimRegistryArgs) -> ElfRes<ReleaseClaimBundleReport> {
-    let CheckClaimRegistryArgs {
-        registry_path,
-        required_kernels,
-        out_adoc_path,
-    } = args;
-    let report =
-        evaluate_release_claim_bundle(&load_claim_registry_json(registry_path)?, required_kernels)?;
-    if let Some(out) = out_adoc_path {
-        fs::write(out, &report.vault_claim_table).map_err(|e| {
-            pcc_err(
-                "E_IO",
-                format!("write vault table `{}`: {e}", out.display()),
-            )
-        })?;
+pub fn run_check_claim_registry(a: &CheckClaimRegistryArgs) -> ElfRes<ReleaseClaimBundleReport> {
+    let rep = evaluate_release_claim_bundle(
+        &load_claim_registry_json(&a.registry_path)?,
+        &a.required_kernels,
+    )?;
+    if let Some(out) = &a.out_adoc_path {
+        fs::write(out, &rep.vault_claim_table).map_err(ioe)?;
     }
-    Ok(report)
+    Ok(rep)
 }
