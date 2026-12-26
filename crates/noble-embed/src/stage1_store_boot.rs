@@ -4,8 +4,9 @@
 //! Boots formally proved Stage-1 `.nssa` TCB kernels (`lms_ct_root_eq`, `blake3_compress`,
 //! `keccak_f1600_perm`, `npkg_v3_header_check`, `nld1_header_check`, `cic_policy_gate`,
 //! `lms_envelope_gate`, `nssa_definit_gate`, `utf8_validate`, `elf_pvh_gate`, `wx_seal_gate`,
-//! `manifest_pin_gate`) strictly from `.npkg` v3 packages admitted and RX-sealed through Stage 0's
-//! single audited [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
+//! `manifest_pin_gate`, `linked_subsumption_gate`, `option_b_custody_gate`) strictly from
+//! `.npkg` v3 packages admitted and RX-sealed through Stage 0's single audited
+//! [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
 //! [`crate::npkg_v3::seal_admitted_npkg_v3_rx`] funnels.
 //!
 //! Security & TCB Invariants:
@@ -118,6 +119,28 @@ pub const STAGE1_MANIFEST_ISA_RISCV64: u64 = 3;
 /// Maximum permitted entry count in a Stage-1 pinned-spec-manifest v2 frame.
 pub const STAGE1_MANIFEST_MAX_ENTRIES: u64 = 64;
 
+/// Fixed byte length of a serialized Stage-1 linked-callee subsumption frame (`%inp[0..128)`).
+pub const STAGE1_LINKED_SUBSUMPTION_FRAME_BYTES: usize = 128;
+
+/// Hard maximum linked-callee call depth enforced by `tcb_linked_subsumption_gate`.
+pub const STAGE1_LINKED_SUBSUMPTION_MAX_CALL_DEPTH: u32 = 16;
+
+/// Fixed byte length of a serialized Stage-1 Option B triple-kernel custody frame (`%inp[0..256)`).
+pub const STAGE1_OPTION_B_CUSTODY_FRAME_BYTES: usize = 256;
+
+/// Strict 8 MiB `nanoda_bin` stack bound required by `tcb_option_b_custody_gate`.
+pub const STAGE1_OPTION_B_NANODA_STACK_BYTES: u64 = 8_388_608;
+
+/// Maximum permitted `con-ron` jobs count (`1..=8`) enforced by `tcb_option_b_custody_gate`.
+pub const STAGE1_OPTION_B_MAX_CON_RON_JOBS: u64 = 8;
+
+/// Canonical `statement_authority_tag` encodings (`ConsumerOwned` ONLY is admitted).
+pub const STAGE1_OPTION_B_STMT_AUTHORITY_LEGACY_CALLER_SUPPLIED: u64 = 0;
+pub const STAGE1_OPTION_B_STMT_AUTHORITY_CONSUMER_OWNED: u64 = 1;
+
+/// Canonical `verification_depth_tag` encoding (`SpecVerified` ONLY is admitted).
+pub const STAGE1_OPTION_B_DEPTH_SPEC_VERIFIED: u64 = 2;
+
 /// Closed set of Stage-1 self-hosted TCB kernel roles dispatched from `.npkg` v3 packages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stage1TcbRole {
@@ -133,11 +156,13 @@ pub enum Stage1TcbRole {
     ElfPvhGate,
     WxSealGate,
     ManifestPinGate,
+    LinkedSubsumptionGate,
+    OptionBCustodyGate,
 }
 
 impl Stage1TcbRole {
     /// Exhaustive list of all Stage-1 TCB kernel roles.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::LmsCtRootEq,
         Self::Blake3Compress,
         Self::KeccakF1600Perm,
@@ -150,6 +175,8 @@ impl Stage1TcbRole {
         Self::ElfPvhGate,
         Self::WxSealGate,
         Self::ManifestPinGate,
+        Self::LinkedSubsumptionGate,
+        Self::OptionBCustodyGate,
     ];
 
     /// Canonical Verus `stage1_boot_core` role id in `1..=5`.
@@ -162,7 +189,9 @@ impl Stage1TcbRole {
             | Self::Utf8Validate
             | Self::ElfPvhGate
             | Self::WxSealGate
-            | Self::ManifestPinGate => 1,
+            | Self::ManifestPinGate
+            | Self::LinkedSubsumptionGate
+            | Self::OptionBCustodyGate => 1,
             Self::Nld1HeaderCheck => 2,
             Self::CicPolicyGate => 3,
             Self::LmsEnvelopeGate => 4,
@@ -185,6 +214,8 @@ impl Stage1TcbRole {
             Self::ElfPvhGate => "elf_pvh_gate",
             Self::WxSealGate => "wx_seal_gate",
             Self::ManifestPinGate => "manifest_pin_gate",
+            Self::LinkedSubsumptionGate => "linked_subsumption_gate",
+            Self::OptionBCustodyGate => "option_b_custody_gate",
         }
     }
 
@@ -203,6 +234,8 @@ impl Stage1TcbRole {
             Self::ElfPvhGate => "elf_pvh_gate_exec",
             Self::WxSealGate => "wx_seal_gate_exec",
             Self::ManifestPinGate => "manifest_pin_gate_exec",
+            Self::LinkedSubsumptionGate => "linked_subsumption_gate_exec",
+            Self::OptionBCustodyGate => "option_b_custody_gate_exec",
         }
     }
 }
@@ -449,6 +482,163 @@ pub struct Stage1ManifestPinSummary {
 }
 
 impl Stage1ManifestPinSummary {
+    pub const fn is_valid(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Typed binary linked-callee composition & hot-swap subsumption input for
+/// [`encode_stage1_linked_subsumption`] and
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_linked_subsumption_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1LinkedSubsumptionInput {
+    pub old_gen: u64,
+    pub new_gen: u64,
+    pub old_stack_bytes: u32,
+    pub new_stack_bytes: u32,
+    pub call_depth: u32,
+    pub max_call_depth: u32,
+    pub old_ct_tier: u32,
+    pub new_ct_tier: u32,
+    pub isa_req_mask: u32,
+    pub isa_host_mask: u32,
+    pub callee_window_off: u64,
+    pub callee_window_len: u32,
+    pub region_len: u32,
+    pub old_spec_id: [u8; 32],
+    pub new_spec_id: [u8; 32],
+}
+
+/// Encodes a [`Stage1LinkedSubsumptionInput`] into the deterministic 128-byte binary layout
+/// expected by `kernels/verify/tcb_linked_subsumption_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_linked_subsumption(
+    input: &Stage1LinkedSubsumptionInput,
+) -> [u8; STAGE1_LINKED_SUBSUMPTION_FRAME_BYTES] {
+    let Stage1LinkedSubsumptionInput {
+        old_gen,
+        new_gen,
+        old_stack_bytes,
+        new_stack_bytes,
+        call_depth,
+        max_call_depth,
+        old_ct_tier,
+        new_ct_tier,
+        isa_req_mask,
+        isa_host_mask,
+        callee_window_off,
+        callee_window_len,
+        region_len,
+        old_spec_id,
+        new_spec_id,
+    } = *input;
+    let mut out = [0u8; STAGE1_LINKED_SUBSUMPTION_FRAME_BYTES];
+    out[0..8].copy_from_slice(&old_gen.to_le_bytes());
+    out[8..16].copy_from_slice(&new_gen.to_le_bytes());
+    out[16..20].copy_from_slice(&old_stack_bytes.to_le_bytes());
+    out[20..24].copy_from_slice(&new_stack_bytes.to_le_bytes());
+    out[24..28].copy_from_slice(&call_depth.to_le_bytes());
+    out[28..32].copy_from_slice(&max_call_depth.to_le_bytes());
+    out[32..36].copy_from_slice(&old_ct_tier.to_le_bytes());
+    out[36..40].copy_from_slice(&new_ct_tier.to_le_bytes());
+    out[40..44].copy_from_slice(&isa_req_mask.to_le_bytes());
+    out[44..48].copy_from_slice(&isa_host_mask.to_le_bytes());
+    out[48..56].copy_from_slice(&callee_window_off.to_le_bytes());
+    out[56..60].copy_from_slice(&callee_window_len.to_le_bytes());
+    out[60..64].copy_from_slice(&region_len.to_le_bytes());
+    out[64..96].copy_from_slice(&old_spec_id);
+    out[96..128].copy_from_slice(&new_spec_id);
+    out
+}
+
+/// Structured linked-callee composition & hot-swap subsumption verdict decoded from `%out[0..24)`
+/// of the Stage-1 `tcb_linked_subsumption_gate` `.nssa` kernel via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_linked_subsumption_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1LinkedSubsumptionSummary {
+    pub status: i64,
+    pub new_gen: u64,
+    pub new_stack_bytes: u64,
+    pub call_depth: u64,
+}
+
+impl Stage1LinkedSubsumptionSummary {
+    pub const fn is_valid(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Typed binary Option B triple-kernel custody & statement-authority input for
+/// [`encode_stage1_option_b_custody`] and
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_option_b_custody_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1OptionBCustodyInput {
+    pub nanoda_stack_bytes: u64,
+    pub nanoda_decls: u64,
+    pub con_ron_decls: u64,
+    pub con_ron_jobs: u64,
+    pub paranoid_passed: u64,
+    pub statement_authority_tag: u64,
+    pub verification_depth_tag: u64,
+    pub unpermitted_axiom_count: u64,
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub abi_id: [u8; 32],
+    pub ssa_blake3: [u8; 32],
+    pub artifact_blake3: [u8; 32],
+    pub export_blake3: [u8; 32],
+}
+
+/// Encodes a [`Stage1OptionBCustodyInput`] into the deterministic 256-byte binary layout expected
+/// by `kernels/verify/tcb_option_b_custody_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_option_b_custody(
+    input: &Stage1OptionBCustodyInput,
+) -> [u8; STAGE1_OPTION_B_CUSTODY_FRAME_BYTES] {
+    let Stage1OptionBCustodyInput {
+        nanoda_stack_bytes,
+        nanoda_decls,
+        con_ron_decls,
+        con_ron_jobs,
+        paranoid_passed,
+        statement_authority_tag,
+        verification_depth_tag,
+        unpermitted_axiom_count,
+        spec_id,
+        contract_id,
+        abi_id,
+        ssa_blake3,
+        artifact_blake3,
+        export_blake3,
+    } = *input;
+    let mut out = [0u8; STAGE1_OPTION_B_CUSTODY_FRAME_BYTES];
+    out[0..8].copy_from_slice(&nanoda_stack_bytes.to_le_bytes());
+    out[8..16].copy_from_slice(&nanoda_decls.to_le_bytes());
+    out[16..24].copy_from_slice(&con_ron_decls.to_le_bytes());
+    out[24..32].copy_from_slice(&con_ron_jobs.to_le_bytes());
+    out[32..40].copy_from_slice(&paranoid_passed.to_le_bytes());
+    out[40..48].copy_from_slice(&statement_authority_tag.to_le_bytes());
+    out[48..56].copy_from_slice(&verification_depth_tag.to_le_bytes());
+    out[56..64].copy_from_slice(&unpermitted_axiom_count.to_le_bytes());
+    out[64..96].copy_from_slice(&spec_id);
+    out[96..128].copy_from_slice(&contract_id);
+    out[128..160].copy_from_slice(&abi_id);
+    out[160..192].copy_from_slice(&ssa_blake3);
+    out[192..224].copy_from_slice(&artifact_blake3);
+    out[224..256].copy_from_slice(&export_blake3);
+    out
+}
+
+/// Structured Option B triple-kernel custody & statement-authority verdict decoded from
+/// `%out[0..24)` of the Stage-1 `tcb_option_b_custody_gate` `.nssa` kernel via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_option_b_custody_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1OptionBCustodySummary {
+    pub status: i64,
+    pub nanoda_decls: u64,
+    pub con_ron_decls: u64,
+    pub con_ron_jobs: u64,
+}
+
+impl Stage1OptionBCustodySummary {
     pub const fn is_valid(&self) -> bool {
         self.status == 0
     }
@@ -1591,6 +1781,54 @@ impl Stage1SelfHostedTcbRegistry {
             entry_count,
             host_isa_id,
             verified_flag,
+        })
+    }
+
+    /// Dispatches the Stage-0-admitted `LinkedSubsumptionGate` `.nssa` kernel
+    /// (`tcb_linked_subsumption_gate`) over a typed [`Stage1LinkedSubsumptionInput`] strictly
+    /// under [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback, routed through Verus
+    /// `stage1_boot_core`).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%inp` immutability after sealed RX execution, and returns
+    /// [`Stage1LinkedSubsumptionSummary`] decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_linked_subsumption_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1LinkedSubsumptionInput,
+    ) -> Result<Stage1LinkedSubsumptionSummary, EmbedError> {
+        let frame = encode_stage1_linked_subsumption(input);
+        let (status, new_gen, new_stack_bytes, call_depth) =
+            self.dispatch_out512_in512_gate(Stage1TcbRole::LinkedSubsumptionGate, port, &frame)?;
+        Ok(Stage1LinkedSubsumptionSummary {
+            status,
+            new_gen,
+            new_stack_bytes,
+            call_depth,
+        })
+    }
+
+    /// Dispatches the Stage-0-admitted `OptionBCustodyGate` `.nssa` kernel
+    /// (`tcb_option_b_custody_gate`) over a typed [`Stage1OptionBCustodyInput`] strictly under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback, routed through Verus
+    /// `stage1_boot_core`).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%inp` immutability after sealed RX execution, and returns
+    /// [`Stage1OptionBCustodySummary`] decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_option_b_custody_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1OptionBCustodyInput,
+    ) -> Result<Stage1OptionBCustodySummary, EmbedError> {
+        let frame = encode_stage1_option_b_custody(input);
+        let (status, nanoda_decls, con_ron_decls, con_ron_jobs) =
+            self.dispatch_out512_in512_gate(Stage1TcbRole::OptionBCustodyGate, port, &frame)?;
+        Ok(Stage1OptionBCustodySummary {
+            status,
+            nanoda_decls,
+            con_ron_decls,
+            con_ron_jobs,
         })
     }
 }

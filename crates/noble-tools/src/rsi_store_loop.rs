@@ -1431,7 +1431,9 @@ fn generate_chaoscontrol_dst_vectors(
         | Stage1TcbRole::Nld1HeaderCheck
         | Stage1TcbRole::Utf8Validate
         | Stage1TcbRole::WxSealGate
-        | Stage1TcbRole::ManifestPinGate => {
+        | Stage1TcbRole::ManifestPinGate
+        | Stage1TcbRole::LinkedSubsumptionGate
+        | Stage1TcbRole::OptionBCustodyGate => {
             for op in 0..4i64 {
                 vectors.push(DstVector {
                     ctx_init: vec![0u8; ctx_len],
@@ -1669,7 +1671,9 @@ fn generate_chaoscontrol_dst_vectors(
             | Stage1TcbRole::Nld1HeaderCheck
             | Stage1TcbRole::Utf8Validate
             | Stage1TcbRole::WxSealGate
-            | Stage1TcbRole::ManifestPinGate => {
+            | Stage1TcbRole::ManifestPinGate
+            | Stage1TcbRole::LinkedSubsumptionGate
+            | Stage1TcbRole::OptionBCustodyGate => {
                 let mut io = vec![0u8; io_len];
                 for chunk in io.chunks_mut(8) {
                     let w = rng.next_u64().to_le_bytes();

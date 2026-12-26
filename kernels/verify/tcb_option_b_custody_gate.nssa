@@ -1,0 +1,241 @@
+// Stage-1 TCB Option B Custody Gate: Deterministic Triple-Kernel Custody,
+// Statement-Authority, Verification-Depth, Zero-Unpermitted-Axiom & 6-Digest Verifier.
+//
+// Pure first-order Noble SSA (`.nssa`) Stage-1 TCB kernel validating a fixed 256-byte
+// binary Option B triple-kernel custody & statement-authority frame (`%inp[0..256)`)
+// with strict read-only `%inp` (`@pre readable_const 1 512`), strict 8 MiB `nanoda_bin`
+// stack enforcement, strict `ConsumerOwned` statement authority, strict `SpecVerified`
+// verification depth, zero unpermitted axioms, 6 non-zero custody digests, zero loops,
+// and zero static hazards.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %out    : u8* (512 B, writable; on success [0..8)=nanoda_decls,
+//                         [8..16)=con_ron_decls, [16..24)=con_ron_jobs; zeroed on error)
+//   rsi = %inp    : u8* (512 B, strictly read-only 256-byte Option B custody frame; never written)
+//   rdx = %in_len : i64 (input byte length, must be in [256, 512])
+//   rcx = %flags  : i64 (reserved flags; currently unused)
+//   rax = verdict : i64 (0 = VALID Option B custody, 1..=12 = distinct fail-closed error code)
+//
+// Fixed Binary Custody Frame Layout in `%inp[0..256)` (little-endian scalars, raw 32B hashes):
+//   [  0..  8) nanoda_stack_bytes      : u64 (must equal 8_388_608 = 8 MiB)
+//   [  8.. 16) nanoda_decls            : u64 (must be > 0)
+//   [ 16.. 24) con_ron_decls           : u64 (must be > 0)
+//   [ 24.. 32) con_ron_jobs            : u64 (must be in [1, 8])
+//   [ 32.. 40) paranoid_passed         : u64 (must equal 1)
+//   [ 40.. 48) statement_authority_tag : u64 (must equal 1 = ConsumerOwned; rejects LegacyCallerSupplied)
+//   [ 48.. 56) verification_depth_tag  : u64 (must equal 2 = SpecVerified)
+//   [ 56.. 64) unpermitted_axiom_count : u64 (must equal 0)
+//   [ 64.. 96) spec_id                 : [u8; 32] (must be non-zero)
+//   [ 96..128) contract_id             : [u8; 32] (must be non-zero)
+//   [128..160) abi_id                  : [u8; 32] (must be non-zero)
+//   [160..192) ssa_blake3              : [u8; 32] (must be non-zero)
+//   [192..224) artifact_blake3         : [u8; 32] (must be non-zero)
+//   [224..256) export_blake3           : [u8; 32] (must be non-zero)
+//
+// Fail-closed error codes:
+//    0 = VALID Option B triple-kernel custody & statement authority
+//    1 = in_len out of bounds (< 256 or > 512)
+//    2 = invalid nanoda_stack_bytes (must equal 8_388_608)
+//    3 = zero nanoda_decls (must be > 0)
+//    4 = zero con_ron_decls (must be > 0)
+//    5 = invalid con_ron_jobs (must be in 1..=8)
+//    6 = leanchecker-paranoid did not pass (paranoid_passed != 1)
+//    7 = non-ConsumerOwned statement authority (statement_authority_tag != 1)
+//    8 = non-SpecVerified verification depth (verification_depth_tag != 2)
+//    9 = unpermitted axiom count non-zero (unpermitted_axiom_count != 0)
+//   10 = zero spec_id or zero contract_id ([0u8; 32])
+//   11 = zero abi_id or zero ssa_blake3 ([0u8; 32])
+//   12 = zero artifact_blake3 or zero export_blake3 ([0u8; 32])
+@pre writable_const 0 512
+@pre readable_const 1 512
+fn tcb_option_b_custody_gate(buf.u8 %out, buf.u8 %inp, %in_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c256 = const 256
+  %c512 = const 512
+  %nanoda_stack_exact = const 8388608
+
+  let mut %err = 0
+  let mut %out_nanoda_decls = 0
+  let mut %out_con_ron_decls = 0
+  let mut %out_con_ron_jobs = 0
+
+  // Check 1: 256 <= in_len <= 512 (unsigned)
+  %len_lt = i64.ult %in_len, %c256
+  %len_gt = i64.ugt %in_len, %c512
+  %len_bad = i64.or %len_lt, %len_gt
+  if %len_bad {
+    %err = const 1
+  } else {
+    // Load scalar custody fields from strictly read-only %inp[0..64)
+    %nanoda_stack_bytes = buf.load.u64 %inp, %c0
+    %nanoda_decls = buf.load.u64 %inp, %c8
+    %con_ron_decls = buf.load.u64 %inp, %c16
+    %con_ron_jobs = buf.load.u64 %inp, %c24
+    %paranoid_passed = buf.load.u64 %inp, %c32
+    %stmt_auth_tag = buf.load.u64 %inp, %c40
+    %verif_depth_tag = buf.load.u64 %inp, %c48
+    %unperm_axioms = buf.load.u64 %inp, %c56
+
+    // Load all 6 custody 32-byte digests from %inp[64..256)
+    %sp0 = buf.load.u64 %inp, 64
+    %sp1 = buf.load.u64 %inp, 72
+    %sp2 = buf.load.u64 %inp, 80
+    %sp3 = buf.load.u64 %inp, 88
+
+    %ct0 = buf.load.u64 %inp, 96
+    %ct1 = buf.load.u64 %inp, 104
+    %ct2 = buf.load.u64 %inp, 112
+    %ct3 = buf.load.u64 %inp, 120
+
+    %ab0 = buf.load.u64 %inp, 128
+    %ab1 = buf.load.u64 %inp, 136
+    %ab2 = buf.load.u64 %inp, 144
+    %ab3 = buf.load.u64 %inp, 152
+
+    %ss0 = buf.load.u64 %inp, 160
+    %ss1 = buf.load.u64 %inp, 168
+    %ss2 = buf.load.u64 %inp, 176
+    %ss3 = buf.load.u64 %inp, 184
+
+    %ar0 = buf.load.u64 %inp, 192
+    %ar1 = buf.load.u64 %inp, 200
+    %ar2 = buf.load.u64 %inp, 208
+    %ar3 = buf.load.u64 %inp, 216
+
+    %ex0 = buf.load.u64 %inp, 224
+    %ex1 = buf.load.u64 %inp, 232
+    %ex2 = buf.load.u64 %inp, 240
+    %ex3 = buf.load.u64 %inp, 248
+
+    // Check 2: nanoda_stack_bytes == 8_388_608 (strict 8 MiB)
+    %bad_stack = i64.ne %nanoda_stack_bytes, %nanoda_stack_exact
+
+    // Check 3: nanoda_decls > 0
+    %bad_nanoda_decls = i64.eq %nanoda_decls, %c0
+
+    // Check 4: con_ron_decls > 0
+    %bad_con_ron_decls = i64.eq %con_ron_decls, %c0
+
+    // Check 5: 1 <= con_ron_jobs <= 8
+    %jobs_ge1 = i64.uge %con_ron_jobs, %c1
+    %jobs_le8 = i64.ule %con_ron_jobs, %c8
+    %jobs_ok = i64.and %jobs_ge1, %jobs_le8
+    %bad_jobs = i64.eq %jobs_ok, %c0
+
+    // Check 6: paranoid_passed == 1
+    %bad_paranoid = i64.ne %paranoid_passed, %c1
+
+    // Check 7: statement_authority_tag == 1 (strict ConsumerOwned ONLY)
+    %bad_stmt_auth = i64.ne %stmt_auth_tag, %c1
+
+    // Check 8: verification_depth_tag == 2 (strict SpecVerified ONLY)
+    %bad_verif_depth = i64.ne %verif_depth_tag, %c2
+
+    // Check 9: unpermitted_axiom_count == 0
+    %bad_axioms = i64.ne %unperm_axioms, %c0
+
+    // Check 10: spec_id non-zero AND contract_id non-zero
+    %sp01 = i64.or %sp0, %sp1
+    %sp23 = i64.or %sp2, %sp3
+    %sp_all = i64.or %sp01, %sp23
+    %sp_zero = i64.eq %sp_all, %c0
+
+    %ct01 = i64.or %ct0, %ct1
+    %ct23 = i64.or %ct2, %ct3
+    %ct_all = i64.or %ct01, %ct23
+    %ct_zero = i64.eq %ct_all, %c0
+    %bad_spec_contract = i64.or %sp_zero, %ct_zero
+
+    // Check 11: abi_id non-zero AND ssa_blake3 non-zero
+    %ab01 = i64.or %ab0, %ab1
+    %ab23 = i64.or %ab2, %ab3
+    %ab_all = i64.or %ab01, %ab23
+    %ab_zero = i64.eq %ab_all, %c0
+
+    %ss01 = i64.or %ss0, %ss1
+    %ss23 = i64.or %ss2, %ss3
+    %ss_all = i64.or %ss01, %ss23
+    %ss_zero = i64.eq %ss_all, %c0
+    %bad_abi_ssa = i64.or %ab_zero, %ss_zero
+
+    // Check 12: artifact_blake3 non-zero AND export_blake3 non-zero
+    %ar01 = i64.or %ar0, %ar1
+    %ar23 = i64.or %ar2, %ar3
+    %ar_all = i64.or %ar01, %ar23
+    %ar_zero = i64.eq %ar_all, %c0
+
+    %ex01 = i64.or %ex0, %ex1
+    %ex23 = i64.or %ex2, %ex3
+    %ex_all = i64.or %ex01, %ex23
+    %ex_zero = i64.eq %ex_all, %c0
+    %bad_art_export = i64.or %ar_zero, %ex_zero
+
+    // Priority-encoded fail-closed verdict (2 highest priority .. 12 lowest priority)
+    if %bad_art_export {
+      %err = const 12
+    } else {
+    }
+    if %bad_abi_ssa {
+      %err = const 11
+    } else {
+    }
+    if %bad_spec_contract {
+      %err = const 10
+    } else {
+    }
+    if %bad_axioms {
+      %err = const 9
+    } else {
+    }
+    if %bad_verif_depth {
+      %err = const 8
+    } else {
+    }
+    if %bad_stmt_auth {
+      %err = const 7
+    } else {
+    }
+    if %bad_paranoid {
+      %err = const 6
+    } else {
+    }
+    if %bad_jobs {
+      %err = const 5
+    } else {
+    }
+    if %bad_con_ron_decls {
+      %err = const 4
+    } else {
+    }
+    if %bad_nanoda_decls {
+      %err = const 3
+    } else {
+    }
+    if %bad_stack {
+      %err = const 2
+    } else {
+    }
+
+    %passed = i64.eq %err, %c0
+    if %passed {
+      %out_nanoda_decls = copy %nanoda_decls
+      %out_con_ron_decls = copy %con_ron_decls
+      %out_con_ron_jobs = copy %con_ron_jobs
+    } else {
+    }
+  }
+
+  buf.store.u64 %out, %c0, %out_nanoda_decls
+  buf.store.u64 %out, %c8, %out_con_ron_decls
+  buf.store.u64 %out, %c16, %out_con_ron_jobs
+  ret %err
+}

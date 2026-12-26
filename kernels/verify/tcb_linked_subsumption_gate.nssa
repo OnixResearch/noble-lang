@@ -1,0 +1,197 @@
+// Stage-1 TCB Composition & Hot-Swap Subsumption Gate: Deterministic Linked-Callee
+// Monotonicity, Stack-Subsumption, CT-Tier, Spec-Identity, ISA-Mask & Window-Bounds Verifier.
+//
+// Pure first-order Noble SSA (`.nssa`) Stage-1 TCB kernel validating a fixed 128-byte
+// binary linked-callee composition & hot-swap subsumption frame (`%inp[0..128)`) with strict
+// read-only `%inp` (`@pre readable_const 1 512`), constant-time 32-byte `spec_id` equality,
+// zero loops, and zero static hazards.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %out    : u8* (512 B, writable; on success [0..8)=new_gen,
+//                         [8..16)=new_stack_bytes, [16..24)=call_depth; zeroed on error)
+//   rsi = %inp    : u8* (512 B, strictly read-only 128-byte subsumption frame; never written)
+//   rdx = %in_len : i64 (input byte length, must be in [128, 512])
+//   rcx = %flags  : i64 (reserved flags; currently unused)
+//   rax = verdict : i64 (0 = VALID subsumption, 1..=10 = distinct fail-closed error code)
+//
+// Fixed Binary Subsumption Frame Layout in `%inp[0..128)` (little-endian scalars, raw 32B hashes):
+//   [  0..  8) old_gen           : u64
+//   [  8.. 16) new_gen           : u64 (must satisfy new_gen > old_gen)
+//   [ 16.. 20) old_stack_bytes   : u32
+//   [ 20.. 24) new_stack_bytes   : u32 (must satisfy new_stack_bytes <= old_stack_bytes)
+//   [ 24.. 28) call_depth        : u32 (must satisfy call_depth <= max_call_depth)
+//   [ 28.. 32) max_call_depth    : u32 (must satisfy max_call_depth <= 16)
+//   [ 32.. 36) old_ct_tier       : u32
+//   [ 36.. 40) new_ct_tier       : u32 (must satisfy new_ct_tier >= old_ct_tier)
+//   [ 40.. 44) isa_req_mask      : u32
+//   [ 44.. 48) isa_host_mask     : u32 (must satisfy (isa_req_mask & !isa_host_mask) == 0)
+//   [ 48.. 56) callee_window_off : u64 (overflow-safe callee_window_off + callee_window_len <= region_len)
+//   [ 56.. 60) callee_window_len : u32 (must be > 0)
+//   [ 60.. 64) region_len        : u32
+//   [ 64.. 96) old_spec_id       : [u8; 32] (must be non-zero)
+//   [ 96..128) new_spec_id       : [u8; 32] (must equal old_spec_id in constant time)
+//
+// Fail-closed error codes:
+//    0 = VALID linked-callee composition & hot-swap subsumption
+//    1 = in_len out of bounds (< 128 or > 512)
+//    2 = generation monotonicity violated (new_gen <= old_gen)
+//    3 = stack-bound subsumption violated (new_stack_bytes > old_stack_bytes)
+//    4 = max_call_depth exceeds hard cap (> 16)
+//    5 = call_depth exceeds max_call_depth (call_depth > max_call_depth)
+//    6 = constant-time tier regression (new_ct_tier < old_ct_tier)
+//    7 = zero old_spec_id ([0u8; 32])
+//    8 = spec_id immutability violated (constant-time old_spec_id != new_spec_id)
+//    9 = unsupported host ISA requirement ((isa_req_mask & !isa_host_mask) != 0)
+//   10 = invalid callee window bounds (callee_window_len == 0, u64 overflow, or > region_len)
+@pre writable_const 0 512
+@pre readable_const 1 512
+fn tcb_linked_subsumption_gate(buf.u8 %out, buf.u8 %inp, %in_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c8 = const 8
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c28 = const 28
+  %c32 = const 32
+  %c36 = const 36
+  %c40 = const 40
+  %c44 = const 44
+  %c48 = const 48
+  %c56 = const 56
+  %c60 = const 60
+  %c128 = const 128
+  %c512 = const 512
+
+  let mut %err = 0
+  let mut %out_new_gen = 0
+  let mut %out_new_stack = 0
+  let mut %out_call_depth = 0
+
+  // Check 1: 128 <= in_len <= 512 (unsigned)
+  %len_lt = i64.ult %in_len, %c128
+  %len_gt = i64.ugt %in_len, %c512
+  %len_bad = i64.or %len_lt, %len_gt
+  if %len_bad {
+    %err = const 1
+  } else {
+    // Load scalar fields from strictly read-only %inp[0..64)
+    %old_gen = buf.load.u64 %inp, %c0
+    %new_gen = buf.load.u64 %inp, %c8
+    %old_stack_bytes = buf.load.u32 %inp, %c16
+    %new_stack_bytes = buf.load.u32 %inp, %c20
+    %call_depth = buf.load.u32 %inp, %c24
+    %max_call_depth = buf.load.u32 %inp, %c28
+    %old_ct_tier = buf.load.u32 %inp, %c32
+    %new_ct_tier = buf.load.u32 %inp, %c36
+    %isa_req_mask = buf.load.u32 %inp, %c40
+    %isa_host_mask = buf.load.u32 %inp, %c44
+    %callee_window_off = buf.load.u64 %inp, %c48
+    %callee_window_len = buf.load.u32 %inp, %c56
+    %region_len = buf.load.u32 %inp, %c60
+
+    // Load old_spec_id[32] and new_spec_id[32] from %inp[64..128)
+    %s0 = buf.load.u64 %inp, 64
+    %s1 = buf.load.u64 %inp, 72
+    %s2 = buf.load.u64 %inp, 80
+    %s3 = buf.load.u64 %inp, 88
+
+    %n0 = buf.load.u64 %inp, 96
+    %n1 = buf.load.u64 %inp, 104
+    %n2 = buf.load.u64 %inp, 112
+    %n3 = buf.load.u64 %inp, 120
+
+    // Check 2: new_gen > old_gen (strict unsigned monotonicity)
+    %bad_gen = i64.ule %new_gen, %old_gen
+
+    // Check 3: new_stack_bytes <= old_stack_bytes
+    %bad_stack = i64.ugt %new_stack_bytes, %old_stack_bytes
+
+    // Check 4: max_call_depth <= 16
+    %bad_max_depth = i64.ugt %max_call_depth, %c16
+
+    // Check 5: call_depth <= max_call_depth
+    %bad_depth = i64.ugt %call_depth, %max_call_depth
+
+    // Check 6: new_ct_tier >= old_ct_tier
+    %bad_ct_tier = i64.ult %new_ct_tier, %old_ct_tier
+
+    // Check 7: old_spec_id non-zero
+    %s01 = i64.or %s0, %s1
+    %s23 = i64.or %s2, %s3
+    %s_all = i64.or %s01, %s23
+    %bad_spec_zero = i64.eq %s_all, %c0
+
+    // Check 8: constant-time XOR-OR equality old_spec_id == new_spec_id
+    %x0 = i64.xor %s0, %n0
+    %x1 = i64.xor %s1, %n1
+    %x2 = i64.xor %s2, %n2
+    %x3 = i64.xor %s3, %n3
+    %x01 = i64.or %x0, %x1
+    %x23 = i64.or %x2, %x3
+    %x_all = i64.or %x01, %x23
+    %bad_spec_eq = i64.ne %x_all, %c0
+
+    // Check 9: (isa_req_mask & !isa_host_mask) == 0  <=>  (isa_req_mask & isa_host_mask) == isa_req_mask
+    %isa_cov = i64.and %isa_req_mask, %isa_host_mask
+    %bad_isa = i64.ne %isa_cov, %isa_req_mask
+
+    // Check 10: callee_window_len > 0 AND overflow-safe callee_window_off + callee_window_len <= region_len
+    %win_len_zero = i64.eq %callee_window_len, %c0
+    %win_end = i64.add %callee_window_off, %callee_window_len
+    %win_ovf = i64.ult %win_end, %callee_window_off
+    %win_oob = i64.ugt %win_end, %region_len
+    %bad_w0 = i64.or %win_len_zero, %win_ovf
+    %bad_window = i64.or %bad_w0, %win_oob
+
+    // Priority-encoded fail-closed verdict (2 highest priority .. 10 lowest priority)
+    if %bad_window {
+      %err = const 10
+    } else {
+    }
+    if %bad_isa {
+      %err = const 9
+    } else {
+    }
+    if %bad_spec_eq {
+      %err = const 8
+    } else {
+    }
+    if %bad_spec_zero {
+      %err = const 7
+    } else {
+    }
+    if %bad_ct_tier {
+      %err = const 6
+    } else {
+    }
+    if %bad_depth {
+      %err = const 5
+    } else {
+    }
+    if %bad_max_depth {
+      %err = const 4
+    } else {
+    }
+    if %bad_stack {
+      %err = const 3
+    } else {
+    }
+    if %bad_gen {
+      %err = const 2
+    } else {
+    }
+
+    %passed = i64.eq %err, %c0
+    if %passed {
+      %out_new_gen = copy %new_gen
+      %out_new_stack = copy %new_stack_bytes
+      %out_call_depth = copy %call_depth
+    } else {
+    }
+  }
+
+  buf.store.u64 %out, %c0, %out_new_gen
+  buf.store.u64 %out, %c8, %out_new_stack
+  buf.store.u64 %out, %c16, %out_call_depth
+  ret %err
+}

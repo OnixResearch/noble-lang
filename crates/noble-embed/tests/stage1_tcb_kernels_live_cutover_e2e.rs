@@ -2,13 +2,14 @@
 #![forbid(unsafe_code)]
 //! Live Stage-0 -> Stage-1 Self-Hosted `.npkg` v3 TCB Kernel Cutover E2E Tests.
 //!
-//! Compiles Noble's 8 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
+//! Compiles Noble's 10 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
 //! `kernels/verify/tcb_npkg_v3_header_check.nssa`, `kernels/verify/tcb_nld1_header_check.nssa`,
 //! `kernels/verify/tcb_lms_envelope_gate.nssa`, `kernels/verify/tcb_nssa_definit_gate.nssa`,
 //! `kernels/verify/tcb_elf_pvh_gate.nssa`, `kernels/verify/tcb_wx_seal_gate.nssa`,
-//! `kernels/verify/tcb_manifest_pin_gate.nssa`) via `noble-lower` into real x86-64 machine bytes,
-//! packages each into a real Lean-4.35-proved, code-bound `.npkg` v3 container, admits and
-//! RX-seals all 8 through Stage 0 (`admit_stage1_tcb_kernel`) into ONE
+//! `kernels/verify/tcb_manifest_pin_gate.nssa`, `kernels/verify/tcb_linked_subsumption_gate.nssa`,
+//! `kernels/verify/tcb_option_b_custody_gate.nssa`) via `noble-lower` into real x86-64 machine
+//! bytes, packages each into a real Lean-4.35-proved, code-bound `.npkg` v3 container, admits and
+//! RX-seals all 10 through Stage 0 (`admit_stage1_tcb_kernel`) into ONE
 //! `Stage1SelfHostedTcbRegistry`, and executes the sealed native x86-64 machine bytes live on the
 //! host CPU with 100% parity against Verus and reference specifications (ZERO Rust fallback).
 
@@ -29,16 +30,23 @@ use noble_embed::spec_hotswap::{
     E_EXEC_MEM_ALREADY_REVOKED,
 };
 use noble_embed::stage1_store_boot::{
-    admit_stage1_tcb_kernel, encode_stage1_lms_envelope, encode_stage1_manifest_pin,
-    encode_stage1_nssa_definit, encode_stage1_wx_seal, Stage1CallArgs, Stage1DispatchPolicy,
-    Stage1ElfPvhSummary, Stage1LmsEnvelopeInput, Stage1ManifestPinInput, Stage1ManifestPinSummary,
-    Stage1NssaDefInitInput, Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole,
-    Stage1WxSealInput, Stage1WxSealSummary, E_STAGE1_TCB_INPUT_TOO_LARGE, E_STAGE1_TCB_IO_MUTATED,
-    E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC,
-    STAGE1_MANIFEST_ISA_AARCH64, STAGE1_MANIFEST_ISA_RISCV64, STAGE1_MANIFEST_ISA_X86_64,
-    STAGE1_MANIFEST_MAX_ENTRIES, STAGE1_MANIFEST_PIN_SCHEMA_V2, STAGE1_NSSA_DEFINIT_MAGIC,
-    STAGE1_WX_MAX_REGION_BYTES, STAGE1_WX_PROT_NONE, STAGE1_WX_PROT_RW, STAGE1_WX_PROT_RWX,
-    STAGE1_WX_PROT_RX, STAGE1_WX_PROT_WX, STAGE1_WX_STATE_REVOKED, STAGE1_WX_STATE_RX_CLEAN,
+    admit_stage1_tcb_kernel, encode_stage1_linked_subsumption, encode_stage1_lms_envelope,
+    encode_stage1_manifest_pin, encode_stage1_nssa_definit, encode_stage1_option_b_custody,
+    encode_stage1_wx_seal, Stage1CallArgs, Stage1DispatchPolicy, Stage1ElfPvhSummary,
+    Stage1LinkedSubsumptionInput, Stage1LinkedSubsumptionSummary, Stage1LmsEnvelopeInput,
+    Stage1ManifestPinInput, Stage1ManifestPinSummary, Stage1NssaDefInitInput,
+    Stage1OptionBCustodyInput, Stage1OptionBCustodySummary, Stage1SealedExec4ArgPort,
+    Stage1SelfHostedTcbRegistry, Stage1TcbRole, Stage1WxSealInput, Stage1WxSealSummary,
+    E_STAGE1_TCB_INPUT_TOO_LARGE, E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
+    E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LINKED_SUBSUMPTION_MAX_CALL_DEPTH,
+    STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_MANIFEST_ISA_AARCH64, STAGE1_MANIFEST_ISA_RISCV64,
+    STAGE1_MANIFEST_ISA_X86_64, STAGE1_MANIFEST_MAX_ENTRIES, STAGE1_MANIFEST_PIN_SCHEMA_V2,
+    STAGE1_NSSA_DEFINIT_MAGIC, STAGE1_OPTION_B_DEPTH_SPEC_VERIFIED,
+    STAGE1_OPTION_B_MAX_CON_RON_JOBS, STAGE1_OPTION_B_NANODA_STACK_BYTES,
+    STAGE1_OPTION_B_STMT_AUTHORITY_CONSUMER_OWNED,
+    STAGE1_OPTION_B_STMT_AUTHORITY_LEGACY_CALLER_SUPPLIED, STAGE1_WX_MAX_REGION_BYTES,
+    STAGE1_WX_PROT_NONE, STAGE1_WX_PROT_RW, STAGE1_WX_PROT_RWX, STAGE1_WX_PROT_RX,
+    STAGE1_WX_PROT_WX, STAGE1_WX_STATE_REVOKED, STAGE1_WX_STATE_RX_CLEAN,
     STAGE1_WX_STATE_STAGED_RW, STAGE1_WX_STATE_UNMAPPED,
 };
 use noble_embed::EmbedError;
@@ -446,6 +454,10 @@ struct Stage1CutoverFixture {
     wx_seal_v2_regalloc: PackagedStage1Kernel,
     manifest_pin_v1: PackagedStage1Kernel,
     manifest_pin_v2_regalloc: PackagedStage1Kernel,
+    linked_subsumption_v1: PackagedStage1Kernel,
+    linked_subsumption_v2_regalloc: PackagedStage1Kernel,
+    option_b_custody_v1: PackagedStage1Kernel,
+    option_b_custody_v2_regalloc: PackagedStage1Kernel,
 }
 
 impl Stage1CutoverFixture {
@@ -501,11 +513,18 @@ impl Stage1CutoverFixture {
         let manifest_pin_src =
             fs::read_to_string(root.join("kernels/verify/tcb_manifest_pin_gate.nssa"))
                 .expect("read tcb_manifest_pin_gate.nssa");
+        let linked_subsumption_src =
+            fs::read_to_string(root.join("kernels/verify/tcb_linked_subsumption_gate.nssa"))
+                .expect("read tcb_linked_subsumption_gate.nssa");
+        let option_b_custody_src =
+            fs::read_to_string(root.join("kernels/verify/tcb_option_b_custody_gate.nssa"))
+                .expect("read tcb_option_b_custody_gate.nssa");
 
-        // Compile all 8 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
+        // Compile all 10 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
         // `noble-lower` (+ register-allocated v2 of `tcb_cic_policy_gate`,
         // `tcb_lms_envelope_gate`, `tcb_nssa_definit_gate`, `tcb_elf_pvh_gate`,
-        // `tcb_wx_seal_gate`, and `tcb_manifest_pin_gate` for live atomic W^X hot-swap!).
+        // `tcb_wx_seal_gate`, `tcb_manifest_pin_gate`, `tcb_linked_subsumption_gate`,
+        // and `tcb_option_b_custody_gate` for live atomic W^X hot-swap!).
         let cic_v1_art = compile_store_world_ssa_to_linked_elf(
             &cic_src,
             Some(Stage1TcbRole::CicPolicyGate.default_symbol_name()),
@@ -576,6 +595,26 @@ impl Stage1CutoverFixture {
             Some(Stage1TcbRole::ManifestPinGate.default_symbol_name()),
         )
         .expect("lower tcb_manifest_pin_gate regalloc x86-64");
+        let linked_subsumption_v1_art = compile_store_world_ssa_to_linked_elf(
+            &linked_subsumption_src,
+            Some(Stage1TcbRole::LinkedSubsumptionGate.default_symbol_name()),
+        )
+        .expect("lower tcb_linked_subsumption_gate baseline x86-64");
+        let linked_subsumption_v2_art = compile_store_world_ssa_regalloc(
+            &linked_subsumption_src,
+            Some(Stage1TcbRole::LinkedSubsumptionGate.default_symbol_name()),
+        )
+        .expect("lower tcb_linked_subsumption_gate regalloc x86-64");
+        let option_b_custody_v1_art = compile_store_world_ssa_to_linked_elf(
+            &option_b_custody_src,
+            Some(Stage1TcbRole::OptionBCustodyGate.default_symbol_name()),
+        )
+        .expect("lower tcb_option_b_custody_gate baseline x86-64");
+        let option_b_custody_v2_art = compile_store_world_ssa_regalloc(
+            &option_b_custody_src,
+            Some(Stage1TcbRole::OptionBCustodyGate.default_symbol_name()),
+        )
+        .expect("lower tcb_option_b_custody_gate regalloc x86-64");
 
         assert_ne!(
             cic_v1_art.linked_text_bytes, cic_v2_art.text_bytes,
@@ -600,6 +639,14 @@ impl Stage1CutoverFixture {
         assert_ne!(
             manifest_pin_v1_art.linked_text_bytes, manifest_pin_v2_art.text_bytes,
             "baseline vs regalloc ManifestPinGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            linked_subsumption_v1_art.linked_text_bytes, linked_subsumption_v2_art.text_bytes,
+            "baseline vs regalloc LinkedSubsumptionGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            option_b_custody_v1_art.linked_text_bytes, option_b_custody_v2_art.text_bytes,
+            "baseline vs regalloc OptionBCustodyGate binaries must be distinct for live hot-swap"
         );
 
         let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
@@ -789,9 +836,45 @@ impl Stage1CutoverFixture {
                 manifest_pin_v2_art.text_bytes,
                 manifest_pin_v2_art.elf_bytes,
             ),
+            (
+                "Stage1ProofLinkedSubsumptionV1",
+                Stage1TcbRole::LinkedSubsumptionGate,
+                Stage1TcbRole::LinkedSubsumptionGate.default_symbol_name(),
+                0x6Fu8,
+                linked_subsumption_v1_art.static_stack_bound_bytes,
+                linked_subsumption_v1_art.linked_text_bytes,
+                linked_subsumption_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofLinkedSubsumptionV2",
+                Stage1TcbRole::LinkedSubsumptionGate,
+                Stage1TcbRole::LinkedSubsumptionGate.default_symbol_name(),
+                0x70u8,
+                linked_subsumption_v2_art.static_stack_bound_bytes,
+                linked_subsumption_v2_art.text_bytes,
+                linked_subsumption_v2_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofOptionBCustodyV1",
+                Stage1TcbRole::OptionBCustodyGate,
+                Stage1TcbRole::OptionBCustodyGate.default_symbol_name(),
+                0x71u8,
+                option_b_custody_v1_art.static_stack_bound_bytes,
+                option_b_custody_v1_art.linked_text_bytes,
+                option_b_custody_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofOptionBCustodyV2",
+                Stage1TcbRole::OptionBCustodyGate,
+                Stage1TcbRole::OptionBCustodyGate.default_symbol_name(),
+                0x72u8,
+                option_b_custody_v2_art.static_stack_bound_bytes,
+                option_b_custody_v2_art.text_bytes,
+                option_b_custody_v2_art.elf_bytes,
+            ),
         ];
 
-        // Compile all 14 code-bound Lean 4.35 proofs in parallel.
+        // Compile all 18 code-bound Lean 4.35 proofs in parallel.
         let mut built: Vec<PackagedStage1Kernel> = std::thread::scope(|scope| {
             let handles: Vec<_> = specs
                 .into_iter()
@@ -873,6 +956,10 @@ impl Stage1CutoverFixture {
 
         let _ = fs::remove_dir_all(&work_dir);
 
+        let option_b_custody_v2_regalloc = built.pop().expect("option_b_custody_v2_regalloc");
+        let option_b_custody_v1 = built.pop().expect("option_b_custody_v1");
+        let linked_subsumption_v2_regalloc = built.pop().expect("linked_subsumption_v2_regalloc");
+        let linked_subsumption_v1 = built.pop().expect("linked_subsumption_v1");
         let manifest_pin_v2_regalloc = built.pop().expect("manifest_pin_v2_regalloc");
         let manifest_pin_v1 = built.pop().expect("manifest_pin_v1");
         let wx_seal_v2_regalloc = built.pop().expect("wx_seal_v2_regalloc");
@@ -906,6 +993,10 @@ impl Stage1CutoverFixture {
             wx_seal_v2_regalloc,
             manifest_pin_v1,
             manifest_pin_v2_regalloc,
+            linked_subsumption_v1,
+            linked_subsumption_v2_regalloc,
+            option_b_custody_v1,
+            option_b_custody_v2_regalloc,
         }
     }
 }
@@ -2914,6 +3005,518 @@ fn verify_all_manifest_pin_gate_vectors<P: Stage1SealedExec4ArgPort>(
     vectors.len() + raw_cases.len()
 }
 
+fn valid_linked_subsumption_input() -> Stage1LinkedSubsumptionInput {
+    Stage1LinkedSubsumptionInput {
+        old_gen: 1,
+        new_gen: 2,
+        old_stack_bytes: 256,
+        new_stack_bytes: 192,
+        call_depth: 3,
+        max_call_depth: 8,
+        old_ct_tier: 1,
+        new_ct_tier: 2,
+        isa_req_mask: 0x0000_0005,
+        isa_host_mask: 0x0000_000F,
+        callee_window_off: 64,
+        callee_window_len: 512,
+        region_len: 4096,
+        old_spec_id: [0xA5u8; 32],
+        new_spec_id: [0xA5u8; 32],
+    }
+}
+
+fn reference_linked_subsumption_gate(
+    input: &Stage1LinkedSubsumptionInput,
+) -> Stage1LinkedSubsumptionSummary {
+    let err = |status: i64| Stage1LinkedSubsumptionSummary {
+        status,
+        new_gen: 0,
+        new_stack_bytes: 0,
+        call_depth: 0,
+    };
+    if input.new_gen <= input.old_gen {
+        return err(2);
+    }
+    if input.new_stack_bytes > input.old_stack_bytes {
+        return err(3);
+    }
+    if input.max_call_depth > STAGE1_LINKED_SUBSUMPTION_MAX_CALL_DEPTH {
+        return err(4);
+    }
+    if input.call_depth > input.max_call_depth {
+        return err(5);
+    }
+    if input.new_ct_tier < input.old_ct_tier {
+        return err(6);
+    }
+    if input.old_spec_id == [0u8; 32] {
+        return err(7);
+    }
+    if input.old_spec_id != input.new_spec_id {
+        return err(8);
+    }
+    if (input.isa_req_mask & !input.isa_host_mask) != 0 {
+        return err(9);
+    }
+    let Some(win_end) = input
+        .callee_window_off
+        .checked_add(u64::from(input.callee_window_len))
+    else {
+        return err(10);
+    };
+    if input.callee_window_len == 0 || win_end > u64::from(input.region_len) {
+        return err(10);
+    }
+    Stage1LinkedSubsumptionSummary {
+        status: 0,
+        new_gen: input.new_gen,
+        new_stack_bytes: u64::from(input.new_stack_bytes),
+        call_depth: u64::from(input.call_depth),
+    }
+}
+
+fn verify_all_linked_subsumption_gate_vectors<P: Stage1SealedExec4ArgPort>(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &P,
+) -> usize {
+    let mut vectors: Vec<(&'static str, Stage1LinkedSubsumptionInput, i64)> = Vec::new();
+
+    // Positive: standard subsumption, tight bounds, leaf depth 0, max depth 16, u64::MAX gen.
+    vectors.push((
+        "valid standard upgrade",
+        valid_linked_subsumption_input(),
+        0,
+    ));
+
+    let mut equal_bounds = valid_linked_subsumption_input();
+    equal_bounds.old_stack_bytes = 128;
+    equal_bounds.new_stack_bytes = 128;
+    equal_bounds.old_ct_tier = 2;
+    equal_bounds.new_ct_tier = 2;
+    equal_bounds.isa_req_mask = 0xFFFF_FFFF;
+    equal_bounds.isa_host_mask = 0xFFFF_FFFF;
+    equal_bounds.callee_window_off = 3584;
+    equal_bounds.callee_window_len = 512;
+    equal_bounds.region_len = 4096;
+    vectors.push(("valid exact tight bounds", equal_bounds, 0));
+
+    let mut leaf_zero = valid_linked_subsumption_input();
+    leaf_zero.call_depth = 0;
+    leaf_zero.max_call_depth = 0;
+    leaf_zero.old_stack_bytes = 0;
+    leaf_zero.new_stack_bytes = 0;
+    leaf_zero.isa_req_mask = 0;
+    leaf_zero.isa_host_mask = 0;
+    vectors.push(("valid leaf depth 0 and zero stack", leaf_zero, 0));
+
+    let mut max_depth_16 = valid_linked_subsumption_input();
+    max_depth_16.call_depth = STAGE1_LINKED_SUBSUMPTION_MAX_CALL_DEPTH;
+    max_depth_16.max_call_depth = STAGE1_LINKED_SUBSUMPTION_MAX_CALL_DEPTH;
+    max_depth_16.old_gen = u64::MAX - 1;
+    max_depth_16.new_gen = u64::MAX;
+    vectors.push(("valid max depth 16 and u64::MAX gen", max_depth_16, 0));
+
+    // Error 2: generation monotonicity violated (new_gen <= old_gen).
+    let mut same_gen = valid_linked_subsumption_input();
+    same_gen.old_gen = 7;
+    same_gen.new_gen = 7;
+    vectors.push(("new_gen == old_gen", same_gen, 2));
+
+    let mut rollback_gen = valid_linked_subsumption_input();
+    rollback_gen.old_gen = 10;
+    rollback_gen.new_gen = 9;
+    vectors.push(("new_gen < old_gen rollback", rollback_gen, 2));
+
+    let mut wrap_gen = valid_linked_subsumption_input();
+    wrap_gen.old_gen = u64::MAX;
+    wrap_gen.new_gen = 0;
+    vectors.push(("u64::MAX -> 0 gen wrap", wrap_gen, 2));
+
+    // Error 3: stack subsumption violated (new_stack_bytes > old_stack_bytes).
+    let mut stack_reg = valid_linked_subsumption_input();
+    stack_reg.old_stack_bytes = 256;
+    stack_reg.new_stack_bytes = 257;
+    vectors.push(("new_stack_bytes > old_stack_bytes", stack_reg, 3));
+
+    // Error 4: max_call_depth > 16.
+    let mut max_depth_oob = valid_linked_subsumption_input();
+    max_depth_oob.max_call_depth = STAGE1_LINKED_SUBSUMPTION_MAX_CALL_DEPTH + 1;
+    vectors.push(("max_call_depth=17 > 16", max_depth_oob, 4));
+
+    // Error 5: call_depth > max_call_depth.
+    let mut depth_oob = valid_linked_subsumption_input();
+    depth_oob.call_depth = 9;
+    depth_oob.max_call_depth = 8;
+    vectors.push(("call_depth > max_call_depth", depth_oob, 5));
+
+    // Error 6: constant-time tier regression (new_ct_tier < old_ct_tier).
+    let mut ct_reg = valid_linked_subsumption_input();
+    ct_reg.old_ct_tier = 2;
+    ct_reg.new_ct_tier = 1;
+    vectors.push(("ct_tier regression 2 -> 1", ct_reg, 6));
+
+    // Error 7: zero old_spec_id ([0u8; 32]).
+    let mut zero_spec = valid_linked_subsumption_input();
+    zero_spec.old_spec_id = [0u8; 32];
+    zero_spec.new_spec_id = [0u8; 32];
+    vectors.push(("zero old_spec_id", zero_spec, 7));
+
+    // Error 8: 1-bit flip in new_spec_id across each u64 word.
+    for byte_idx in [0usize, 8, 16, 31] {
+        let mut mismatch = valid_linked_subsumption_input();
+        mismatch.new_spec_id[byte_idx] ^= 0x01;
+        vectors.push(("new_spec_id 1-bit mismatch", mismatch, 8));
+    }
+
+    // Error 9: unsupported host ISA bit ((isa_req_mask & !isa_host_mask) != 0).
+    let mut bad_isa_bit = valid_linked_subsumption_input();
+    bad_isa_bit.isa_req_mask = 0x0000_0015;
+    bad_isa_bit.isa_host_mask = 0x0000_000F;
+    vectors.push(("missing host ISA bit 4", bad_isa_bit, 9));
+
+    let mut bad_isa_hi = valid_linked_subsumption_input();
+    bad_isa_hi.isa_req_mask = 0x8000_0000;
+    bad_isa_hi.isa_host_mask = 0x7FFF_FFFF;
+    vectors.push(("missing host ISA high bit 31", bad_isa_hi, 9));
+
+    // Error 10: callee_window_len == 0, > region_len, or u64 overflow.
+    let mut zero_win = valid_linked_subsumption_input();
+    zero_win.callee_window_len = 0;
+    vectors.push(("zero callee_window_len", zero_win, 10));
+
+    let mut oob_win = valid_linked_subsumption_input();
+    oob_win.callee_window_off = 3840;
+    oob_win.callee_window_len = 512;
+    oob_win.region_len = 4096;
+    vectors.push(("callee_window_off + len > region_len", oob_win, 10));
+
+    let mut ovf_win = valid_linked_subsumption_input();
+    ovf_win.callee_window_off = u64::MAX - 7;
+    ovf_win.callee_window_len = 16;
+    ovf_win.region_len = 4096;
+    vectors.push(("callee_window_off + len u64 wraparound", ovf_win, 10));
+
+    for (label, input, expected_status) in &vectors {
+        let expected = reference_linked_subsumption_gate(input);
+        assert_eq!(
+            expected.status, *expected_status,
+            "reference LinkedSubsumptionGate sanity: {label}"
+        );
+        let actual = registry
+            .dispatch_stage1_linked_subsumption_gate(port, input)
+            .unwrap_or_else(|e| {
+                panic!("live sealed RX dispatch_stage1_linked_subsumption_gate ({label}): {e}")
+            });
+        assert_eq!(
+            actual, expected,
+            "LinkedSubsumptionGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw StoreWorld ABI controls: in_len out of bounds (127, 513, -1 -> 1) and max valid 512 (-> 0).
+    let raw_frame = encode_stage1_linked_subsumption(&valid_linked_subsumption_input());
+    let raw_cases: &[(&str, i64, i64, u64, u64, u64)] = &[
+        ("short in_len=127", 127, 1, 0, 0, 0),
+        ("oversized in_len=513", 513, 1, 0, 0, 0),
+        ("negative in_len=-1", -1, 1, 0, 0, 0),
+        ("max valid in_len=512", 512, 0, 2, 192, 3),
+    ];
+    for &(label, in_len, exp_rc, exp_gen, exp_stack, exp_depth) in raw_cases {
+        let mut out = [0u8; 512];
+        let mut inp = [0u8; 512];
+        inp[..128].copy_from_slice(&raw_frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len,
+            arg: 0,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::LinkedSubsumptionGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw LinkedSubsumptionGate call ({label}): {e}"));
+        assert_eq!(
+            rc, exp_rc,
+            "raw LinkedSubsumptionGate status mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0..8].try_into().expect("8B new_gen")),
+            exp_gen,
+            "raw LinkedSubsumptionGate new_gen mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().expect("8B new_stack")),
+            exp_stack,
+            "raw LinkedSubsumptionGate new_stack_bytes mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[16..24].try_into().expect("8B call_depth")),
+            exp_depth,
+            "raw LinkedSubsumptionGate call_depth mismatch ({label})"
+        );
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
+fn valid_option_b_custody_input(
+    nanoda_decls: u64,
+    con_ron_decls: u64,
+    con_ron_jobs: u64,
+) -> Stage1OptionBCustodyInput {
+    Stage1OptionBCustodyInput {
+        nanoda_stack_bytes: STAGE1_OPTION_B_NANODA_STACK_BYTES,
+        nanoda_decls,
+        con_ron_decls,
+        con_ron_jobs,
+        paranoid_passed: 1,
+        statement_authority_tag: STAGE1_OPTION_B_STMT_AUTHORITY_CONSUMER_OWNED,
+        verification_depth_tag: STAGE1_OPTION_B_DEPTH_SPEC_VERIFIED,
+        unpermitted_axiom_count: 0,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        abi_id: [0x33u8; 32],
+        ssa_blake3: [0x44u8; 32],
+        artifact_blake3: [0x55u8; 32],
+        export_blake3: [0x66u8; 32],
+    }
+}
+
+fn reference_option_b_custody_gate(
+    input: &Stage1OptionBCustodyInput,
+) -> Stage1OptionBCustodySummary {
+    let err = |status: i64| Stage1OptionBCustodySummary {
+        status,
+        nanoda_decls: 0,
+        con_ron_decls: 0,
+        con_ron_jobs: 0,
+    };
+    if input.nanoda_stack_bytes != STAGE1_OPTION_B_NANODA_STACK_BYTES {
+        return err(2);
+    }
+    if input.nanoda_decls == 0 {
+        return err(3);
+    }
+    if input.con_ron_decls == 0 {
+        return err(4);
+    }
+    if !(1..=STAGE1_OPTION_B_MAX_CON_RON_JOBS).contains(&input.con_ron_jobs) {
+        return err(5);
+    }
+    if input.paranoid_passed != 1 {
+        return err(6);
+    }
+    if input.statement_authority_tag != STAGE1_OPTION_B_STMT_AUTHORITY_CONSUMER_OWNED {
+        return err(7);
+    }
+    if input.verification_depth_tag != STAGE1_OPTION_B_DEPTH_SPEC_VERIFIED {
+        return err(8);
+    }
+    if input.unpermitted_axiom_count != 0 {
+        return err(9);
+    }
+    if input.spec_id == [0u8; 32] || input.contract_id == [0u8; 32] {
+        return err(10);
+    }
+    if input.abi_id == [0u8; 32] || input.ssa_blake3 == [0u8; 32] {
+        return err(11);
+    }
+    if input.artifact_blake3 == [0u8; 32] || input.export_blake3 == [0u8; 32] {
+        return err(12);
+    }
+    Stage1OptionBCustodySummary {
+        status: 0,
+        nanoda_decls: input.nanoda_decls,
+        con_ron_decls: input.con_ron_decls,
+        con_ron_jobs: input.con_ron_jobs,
+    }
+}
+
+fn verify_all_option_b_custody_gate_vectors<P: Stage1SealedExec4ArgPort>(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &P,
+) -> usize {
+    let mut vectors: Vec<(&'static str, Stage1OptionBCustodyInput, i64)> = Vec::new();
+
+    // Positive: con_ron_jobs in [1, 8], large decl counts, single high-byte non-zero digests.
+    vectors.push((
+        "valid triple-kernel jobs=1",
+        valid_option_b_custody_input(42_000, 42_000, 1),
+        0,
+    ));
+    vectors.push((
+        "valid triple-kernel jobs=4",
+        valid_option_b_custody_input(128_500, 128_500, 4),
+        0,
+    ));
+    vectors.push((
+        "valid triple-kernel jobs=8 max",
+        valid_option_b_custody_input(512_000, 512_000, STAGE1_OPTION_B_MAX_CON_RON_JOBS),
+        0,
+    ));
+
+    let mut min_tail_bit = valid_option_b_custody_input(1, 1, 1);
+    let mut tail_only = [0u8; 32];
+    tail_only[31] = 0x80;
+    min_tail_bit.spec_id = tail_only;
+    min_tail_bit.contract_id = tail_only;
+    min_tail_bit.abi_id = tail_only;
+    min_tail_bit.ssa_blake3 = tail_only;
+    min_tail_bit.artifact_blake3 = tail_only;
+    min_tail_bit.export_blake3 = tail_only;
+    vectors.push(("valid single high-bit non-zero digests", min_tail_bit, 0));
+
+    // Error 2: nanoda_stack_bytes != 8_388_608.
+    for bad_stack in [0u64, 8_388_607, 8_388_609, 16_777_216] {
+        let mut v = valid_option_b_custody_input(1000, 1000, 1);
+        v.nanoda_stack_bytes = bad_stack;
+        vectors.push(("invalid nanoda_stack_bytes", v, 2));
+    }
+
+    // Error 3: nanoda_decls == 0.
+    vectors.push((
+        "zero nanoda_decls",
+        valid_option_b_custody_input(0, 1000, 1),
+        3,
+    ));
+
+    // Error 4: con_ron_decls == 0.
+    vectors.push((
+        "zero con_ron_decls",
+        valid_option_b_custody_input(1000, 0, 1),
+        4,
+    ));
+
+    // Error 5: con_ron_jobs outside 1..=8.
+    for bad_jobs in [0u64, 9, u64::MAX] {
+        vectors.push((
+            "invalid con_ron_jobs",
+            valid_option_b_custody_input(1000, 1000, bad_jobs),
+            5,
+        ));
+    }
+
+    // Error 6: paranoid_passed != 1.
+    for bad_p in [0u64, 2, u64::MAX] {
+        let mut v = valid_option_b_custody_input(1000, 1000, 1);
+        v.paranoid_passed = bad_p;
+        vectors.push(("paranoid_passed != 1", v, 6));
+    }
+
+    // Error 7: statement_authority_tag != 1 (rejects LegacyCallerSupplied = 0 & unknown).
+    for bad_auth in [
+        STAGE1_OPTION_B_STMT_AUTHORITY_LEGACY_CALLER_SUPPLIED,
+        2,
+        u64::MAX,
+    ] {
+        let mut v = valid_option_b_custody_input(1000, 1000, 1);
+        v.statement_authority_tag = bad_auth;
+        vectors.push(("non-ConsumerOwned statement_authority_tag", v, 7));
+    }
+
+    // Error 8: verification_depth_tag != 2 (strict SpecVerified ONLY).
+    for bad_depth in [0u64, 1, 3, u64::MAX] {
+        let mut v = valid_option_b_custody_input(1000, 1000, 1);
+        v.verification_depth_tag = bad_depth;
+        vectors.push(("non-SpecVerified verification_depth_tag", v, 8));
+    }
+
+    // Error 9: unpermitted_axiom_count != 0.
+    for bad_ax in [1u64, 3, u64::MAX] {
+        let mut v = valid_option_b_custody_input(1000, 1000, 1);
+        v.unpermitted_axiom_count = bad_ax;
+        vectors.push(("unpermitted_axiom_count != 0", v, 9));
+    }
+
+    // Error 10: zero spec_id or zero contract_id.
+    let mut zero_spec = valid_option_b_custody_input(1000, 1000, 1);
+    zero_spec.spec_id = [0u8; 32];
+    vectors.push(("zero spec_id", zero_spec, 10));
+
+    let mut zero_contract = valid_option_b_custody_input(1000, 1000, 1);
+    zero_contract.contract_id = [0u8; 32];
+    vectors.push(("zero contract_id", zero_contract, 10));
+
+    // Error 11: zero abi_id or zero ssa_blake3.
+    let mut zero_abi = valid_option_b_custody_input(1000, 1000, 1);
+    zero_abi.abi_id = [0u8; 32];
+    vectors.push(("zero abi_id", zero_abi, 11));
+
+    let mut zero_ssa = valid_option_b_custody_input(1000, 1000, 1);
+    zero_ssa.ssa_blake3 = [0u8; 32];
+    vectors.push(("zero ssa_blake3", zero_ssa, 11));
+
+    // Error 12: zero artifact_blake3 or zero export_blake3.
+    let mut zero_art = valid_option_b_custody_input(1000, 1000, 1);
+    zero_art.artifact_blake3 = [0u8; 32];
+    vectors.push(("zero artifact_blake3", zero_art, 12));
+
+    let mut zero_exp = valid_option_b_custody_input(1000, 1000, 1);
+    zero_exp.export_blake3 = [0u8; 32];
+    vectors.push(("zero export_blake3", zero_exp, 12));
+
+    for (label, input, expected_status) in &vectors {
+        let expected = reference_option_b_custody_gate(input);
+        assert_eq!(
+            expected.status, *expected_status,
+            "reference OptionBCustodyGate sanity: {label}"
+        );
+        let actual = registry
+            .dispatch_stage1_option_b_custody_gate(port, input)
+            .unwrap_or_else(|e| {
+                panic!("live sealed RX dispatch_stage1_option_b_custody_gate ({label}): {e}")
+            });
+        assert_eq!(
+            actual, expected,
+            "OptionBCustodyGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw StoreWorld ABI controls: in_len out of bounds (255, 513, -1 -> 1) and max valid 512 (-> 0).
+    let raw_frame =
+        encode_stage1_option_b_custody(&valid_option_b_custody_input(99_000, 99_001, 4));
+    let raw_cases: &[(&str, i64, i64, u64, u64, u64)] = &[
+        ("short in_len=255", 255, 1, 0, 0, 0),
+        ("oversized in_len=513", 513, 1, 0, 0, 0),
+        ("negative in_len=-1", -1, 1, 0, 0, 0),
+        ("max valid in_len=512", 512, 0, 99_000, 99_001, 4),
+    ];
+    for &(label, in_len, exp_rc, exp_nanoda, exp_con_ron, exp_jobs) in raw_cases {
+        let mut out = [0u8; 512];
+        let mut inp = [0u8; 512];
+        inp[..256].copy_from_slice(&raw_frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len,
+            arg: 0,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::OptionBCustodyGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw OptionBCustodyGate call ({label}): {e}"));
+        assert_eq!(
+            rc, exp_rc,
+            "raw OptionBCustodyGate status mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0..8].try_into().expect("8B nanoda_decls")),
+            exp_nanoda,
+            "raw OptionBCustodyGate nanoda_decls mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().expect("8B con_ron_decls")),
+            exp_con_ron,
+            "raw OptionBCustodyGate con_ron_decls mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[16..24].try_into().expect("8B con_ron_jobs")),
+            exp_jobs,
+            "raw OptionBCustodyGate con_ron_jobs mismatch ({label})"
+        );
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
 #[test]
 fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     let fx = Stage1CutoverFixture::get();
@@ -2969,7 +3572,7 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     assert_eq!(tamper_err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
     assert_eq!(port.active_rx_region_count(), 0);
 
-    // 1. Admit & RX-seal ALL 8 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
+    // 1. Admit & RX-seal ALL 10 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
     let cic_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
     let npkg_handle = admit_packaged_kernel(fx, &mut port, &fx.npkg_v3_hdr);
     let nld1_handle = admit_packaged_kernel(fx, &mut port, &fx.nld1_hdr);
@@ -2978,6 +3581,8 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     let elf_pvh_handle = admit_packaged_kernel(fx, &mut port, &fx.elf_pvh_v1);
     let wx_seal_handle = admit_packaged_kernel(fx, &mut port, &fx.wx_seal_v1);
     let manifest_pin_handle = admit_packaged_kernel(fx, &mut port, &fx.manifest_pin_v1);
+    let linked_subsumption_handle = admit_packaged_kernel(fx, &mut port, &fx.linked_subsumption_v1);
+    let option_b_custody_handle = admit_packaged_kernel(fx, &mut port, &fx.option_b_custody_v1);
 
     assert_eq!(cic_handle.symbol_size_bytes(), fx.cic_v1.exec_bytes.len());
     assert_eq!(
@@ -3008,7 +3613,15 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         manifest_pin_handle.symbol_size_bytes(),
         fx.manifest_pin_v1.exec_bytes.len()
     );
-    assert_eq!(port.active_rx_region_count(), 8);
+    assert_eq!(
+        linked_subsumption_handle.symbol_size_bytes(),
+        fx.linked_subsumption_v1.exec_bytes.len()
+    );
+    assert_eq!(
+        option_b_custody_handle.symbol_size_bytes(),
+        fx.option_b_custody_v1.exec_bytes.len()
+    );
+    assert_eq!(port.active_rx_region_count(), 10);
 
     registry
         .install_verified(cic_handle)
@@ -3034,7 +3647,13 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     registry
         .install_verified(manifest_pin_handle)
         .expect("install Stage-1 ManifestPinGate");
-    assert_eq!(registry.installed_count(), 8);
+    registry
+        .install_verified(linked_subsumption_handle)
+        .expect("install Stage-1 LinkedSubsumptionGate");
+    registry
+        .install_verified(option_b_custody_handle)
+        .expect("install Stage-1 OptionBCustodyGate");
+    assert_eq!(registry.installed_count(), 10);
 
     // 2. Live sealed RX native x86-64 execution of Kernel #1: `CicPolicyGate`
     //    100% parity against Verus `noble_pcc_elf_core::tcb_parsers::lean_kernel_policy_core`.
@@ -3263,6 +3882,30 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         fx.manifest_pin_v2_regalloc.stack_bound_bytes,
         manifest_pin_vec_count
     );
+
+    // 10. Live sealed RX native x86-64 execution of Kernel #9: `LinkedSubsumptionGate`
+    //     100% parity across all positive + all 10 distinct fail-closed error codes (1..=10).
+    let linked_sub_vec_count = verify_all_linked_subsumption_gate_vectors(&registry, &port);
+    eprintln!(
+        "[stage1-cutover] tcb_linked_subsumption_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
+        fx.linked_subsumption_v1.exec_bytes.len(),
+        fx.linked_subsumption_v1.stack_bound_bytes,
+        fx.linked_subsumption_v2_regalloc.exec_bytes.len(),
+        fx.linked_subsumption_v2_regalloc.stack_bound_bytes,
+        linked_sub_vec_count
+    );
+
+    // 11. Live sealed RX native x86-64 execution of Kernel #10: `OptionBCustodyGate`
+    //     100% parity across all positive + all 12 distinct fail-closed error codes (1..=12).
+    let option_b_vec_count = verify_all_option_b_custody_gate_vectors(&registry, &port);
+    eprintln!(
+        "[stage1-cutover] tcb_option_b_custody_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
+        fx.option_b_custody_v1.exec_bytes.len(),
+        fx.option_b_custody_v1.stack_bound_bytes,
+        fx.option_b_custody_v2_regalloc.exec_bytes.len(),
+        fx.option_b_custody_v2_regalloc.stack_bound_bytes,
+        option_b_vec_count
+    );
 }
 
 #[test]
@@ -3271,7 +3914,7 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
     let mut port = NativeX86Stage1Port::new(256 * 1024);
     let mut registry = Stage1SelfHostedTcbRegistry::new();
 
-    // 1. All 8 typed dispatchers MUST fail closed with `E_STAGE1_TCB_KERNEL_NOT_ADMITTED`
+    // 1. All 10 typed dispatchers MUST fail closed with `E_STAGE1_TCB_KERNEL_NOT_ADMITTED`
     //    on an empty registry (ZERO Rust fallback!).
     let empty_pod = [0u8; 128];
     let cic_err = registry
@@ -3319,6 +3962,16 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
         )
         .expect_err("unadmitted ManifestPinGate must fail closed");
     assert_eq!(manifest_pin_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let linked_sub_err = registry
+        .dispatch_stage1_linked_subsumption_gate(&port, &valid_linked_subsumption_input())
+        .expect_err("unadmitted LinkedSubsumptionGate must fail closed");
+    assert_eq!(linked_sub_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let option_b_err = registry
+        .dispatch_stage1_option_b_custody_gate(&port, &valid_option_b_custody_input(1000, 1000, 1))
+        .expect_err("unadmitted OptionBCustodyGate must fail closed");
+    assert_eq!(option_b_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
 
     // 2. Stage-0 admit & install `CicPolicyGate` v1 (baseline x86-64), verify all vectors live.
     let v1_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
@@ -3821,6 +4474,41 @@ fn stage0_manifest_pin_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap
             reg.dispatch_stage1_manifest_pin_gate(
                 port,
                 &valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 8, 1),
+            )
+            .map(|_| ())
+        },
+    );
+}
+
+#[test]
+fn stage0_linked_subsumption_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    assert_1bit_tamper_refusal_and_hotswap(
+        fx,
+        &fx.linked_subsumption_v1,
+        &fx.linked_subsumption_v2_regalloc,
+        0x6F,
+        verify_all_linked_subsumption_gate_vectors,
+        |reg, port| {
+            reg.dispatch_stage1_linked_subsumption_gate(port, &valid_linked_subsumption_input())
+                .map(|_| ())
+        },
+    );
+}
+
+#[test]
+fn stage0_option_b_custody_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    assert_1bit_tamper_refusal_and_hotswap(
+        fx,
+        &fx.option_b_custody_v1,
+        &fx.option_b_custody_v2_regalloc,
+        0x71,
+        verify_all_option_b_custody_gate_vectors,
+        |reg, port| {
+            reg.dispatch_stage1_option_b_custody_gate(
+                port,
+                &valid_option_b_custody_input(42_000, 42_000, 2),
             )
             .map(|_| ())
         },
