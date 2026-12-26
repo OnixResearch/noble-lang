@@ -118,14 +118,32 @@ jhst!(pub ProvenObligation {
     receipt_blake3: S;
     manifest_blake3: O<S>;
 });
-jhst!(pub VermilionCoreBoundarySummary {
-    status: S;
-    all_target_modules_fully_verified: bool;
-    z3_used_for_lean_verified_obligations: O<bool>;
-    solver_provenance_status: S;
-    zero_smt_discharge_modules: V<S>;
-    total_obligations, passed_obligations, audited_verified_functions, audited_verified_obligations: u64;
-});
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VermilionCoreBoundarySummary {
+    pub status: S,
+    pub all_target_modules_fully_verified: bool,
+    pub z3_used_for_lean_verified_obligations: O<bool>,
+    pub solver_provenance_status: S,
+    pub zero_smt_discharge_modules: V<S>,
+    pub total_obligations: u64,
+    pub passed_obligations: u64,
+    pub audited_verified_functions: u64,
+    pub audited_verified_obligations: u64,
+}
+impl Hf for VermilionCoreBoundarySummary {
+    fn hf(&self, h: &mut Hb) {
+        self.status.hf(h);
+        self.all_target_modules_fully_verified.hf(h);
+        self.z3_used_for_lean_verified_obligations.hf(h);
+        self.solver_provenance_status.hf(h);
+        self.zero_smt_discharge_modules.hf(h);
+        self.total_obligations.hf(h);
+        self.passed_obligations.hf(h);
+        self.audited_verified_functions.hf(h);
+        self.audited_verified_obligations.hf(h);
+    }
+}
 jhst!(pub ResidualTcbDisclosure {
     unverified_text_bytes: u64;
     isa_required, vermilion_core_zero_smt_discharge_modules, residual_assumptions: V<S>;

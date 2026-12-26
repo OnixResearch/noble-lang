@@ -4714,6 +4714,12 @@ pub fn dag_finish_audit_summary(
     )
 }
 
+/// Verified `(theorem_shape, base_closure)` witness pair returned by [`dag_thm_fin`].
+pub type DagThmFinPair = (
+    VerifiedDagTheoremShapeWitness,
+    VerifiedBaseClosureAuditWitness,
+);
+
 /// Combined theorem-shape witness minting and final base-closure audit summary.
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
@@ -4735,13 +4741,7 @@ pub fn dag_thm_fin(
     counts: [usize; 3],
     closed: bool,
     amask: u8,
-) -> Result<
-    (
-        VerifiedDagTheoremShapeWitness,
-        VerifiedBaseClosureAuditWitness,
-    ),
-    OptionBDagCoreError,
-> {
+) -> Result<DagThmFinPair, OptionBDagCoreError> {
     let thw = match dag_verify_theorem_shape_and_closure(
         table_w,
         thm_name,

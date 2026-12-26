@@ -3565,7 +3565,7 @@
         "witness_nld1_nfat_core_framing_geometry_and_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/npkg_core.rs"
+        "crates/noble-pcc-elf-core/src/tcb_parsers/npkg_res_cli_core.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_pcc.rs"
     },
@@ -3584,7 +3584,7 @@
         "witness_nld1_nfat_core_framing_geometry_and_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/npkg_core.rs"
+        "crates/noble-pcc-elf-core/src/tcb_parsers/npkg_res_cli_core.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_pcc.rs"
     },
@@ -3603,7 +3603,7 @@
         "witness_nld1_nfat_core_framing_geometry_and_negative_controls"
       ],
       "prod_caller_files": [
-        "crates/noble-verify-core/src/npkg_core.rs"
+        "crates/noble-pcc-elf-core/src/tcb_parsers/npkg_res_cli_core.rs"
       ],
       "verus_witness_file": "crates/noble-pcc-core/src/unit_proofs_pcc.rs"
     },
