@@ -19,6 +19,10 @@
 use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::String, vec};
 use core::fmt;
 
+use noble_pcc_elf_core::tcb_parsers::stage1_boot_core::{
+    verify_stage1_dispatch_frame_policy, verify_stage1_hotswap_cutover_policy,
+    verify_stage1_kernel_admission_policy,
+};
 use noble_verify_core::npkg_v3_core::{
     NpkgExecArch, NpkgV3AdmissionPolicy, NpkgV3Auth, E_NPKG_V3_EXEC_ARCH_ABSENT,
     E_NPKG_V3_MEANING_CLOSURE_MISMATCH, E_NPKG_V3_UNAUTHENTICATED,
@@ -108,6 +112,21 @@ impl Stage1TcbRole {
         Self::NssaDefInitGate,
         Self::Utf8Validate,
     ];
+
+    /// Canonical Verus `stage1_boot_core` role id in `1..=5`.
+    pub const fn verus_role_id(self) -> u8 {
+        match self {
+            Self::NpkgV3HeaderCheck
+            | Self::LmsCtRootEq
+            | Self::Blake3Compress
+            | Self::KeccakF1600Perm
+            | Self::Utf8Validate => 1,
+            Self::Nld1HeaderCheck => 2,
+            Self::CicPolicyGate => 3,
+            Self::LmsEnvelopeGate => 4,
+            Self::NssaDefInitGate => 5,
+        }
+    }
 
     /// Canonical machine-readable identifier for this Stage-1 TCB role.
     pub const fn as_str(self) -> &'static str {
@@ -694,6 +713,24 @@ pub fn admit_stage1_tcb_kernel<M: ExecMemoryPort>(
 
     let package_blake3 = *binding.npkg_blake3();
     let exec_text_blake3 = *binding.exec_text_blake3();
+    let _verus_kernel_witness = verify_stage1_kernel_admission_policy(
+        role.verus_role_id(),
+        true,
+        binding.admitted()
+            && binding.spec_verified()
+            && binding.statement_bound()
+            && binding.code_bound()
+            && binding.authenticated(),
+        !ct_root_eq(&exec_text_blake3, &[0u8; 32]),
+        symbol_size_bytes as u64,
+        verus_genesis_witness_count as u32,
+    )
+    .map_err(|e| {
+        EmbedError::new(
+            E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
+            format!("Verus stage1_boot_core kernel admission rejected: {e:?}"),
+        )
+    })?;
 
     Ok(Stage1AdmittedKernelHandle {
         role,
@@ -900,6 +937,22 @@ impl Stage1SelfHostedTcbRegistry {
         mem.revoke_rx_region(old_region)
             .map_err(|e| EmbedError::new(E_STAGE1_TCB_REVOKE_FAILED, e.message))?;
 
+        let _verus_cutover_witness = verify_stage1_hotswap_cutover_policy(
+            role.verus_role_id(),
+            handle.role.verus_role_id(),
+            cur_gen,
+            next_gen,
+            true,
+            matches!(new_state, WxPageState::RxClean) && handle.binding.admitted(),
+            handle.symbol_size_bytes as u64,
+        )
+        .map_err(|e| {
+            EmbedError::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                format!("Verus stage1_boot_core cutover rejected: {e:?}"),
+            )
+        })?;
+
         let new_symbol_name = handle.symbol_name.clone();
         let new_package_blake3 = handle.package_blake3;
         let new_exec_text_blake3 = handle.exec_text_blake3;
@@ -974,6 +1027,20 @@ impl Stage1SelfHostedTcbRegistry {
                 format!("Stage-1 role `{role}` sealed RX region is not WxPageState::RxClean"),
             ));
         }
+        let _verus_dispatch_witness = verify_stage1_dispatch_frame_policy(
+            role.verus_role_id(),
+            matches!(region_state, WxPageState::RxClean),
+            true,
+            args.buf1.len() as u64,
+            args.buf0.len() as u64,
+            1,
+        )
+        .map_err(|e| {
+            EmbedError::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                format!("Verus stage1_boot_core dispatch frame rejected: {e:?}"),
+            )
+        })?;
         mem.invoke_sealed_4arg(
             handle.sealed_region,
             handle.symbol_exec_offset,
