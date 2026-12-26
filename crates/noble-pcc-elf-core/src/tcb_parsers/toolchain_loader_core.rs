@@ -41,57 +41,57 @@ use crate::elf64_loader::{
 use crate::tcb_parsers::export_dag_parse_core::decode_hex32_nostd;
 
 /// Canonical `LoaderImage` & LMS dossier approval error/schema constants (single source of truth).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_LOADER_ELF_HEADER: &'static str = "E_LOADER_ELF_HEADER";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC: &'static str =
+    "E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_LOADER_PHDR_PARSE: &'static str = "E_LOADER_PHDR_PARSE";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_LOADER_PT_LOAD_GEOMETRY: &'static str = "E_LOADER_PT_LOAD_GEOMETRY";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_LOADER_PVH_PHYSICAL_PLACEMENT: &'static str = "E_LOADER_PVH_PHYSICAL_PLACEMENT";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_LOADER_DYNAMIC_FORBIDDEN_IN_STATIC_PVH: &'static str =
+    "E_LOADER_DYNAMIC_FORBIDDEN_IN_STATIC_PVH";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_LOADER_EMPTY_RANGE: &'static str = "E_LOADER_EMPTY_RANGE";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_LOADER_RANGE_NOT_CONTAINED: &'static str = "E_LOADER_RANGE_NOT_CONTAINED";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_LOADER_RANGE_FLAGS_MISMATCH: &'static str = "E_LOADER_RANGE_FLAGS_MISMATCH";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_LOADER_NON_FILE_BACKED_RX: &'static str = "E_LOADER_NON_FILE_BACKED_RX";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_LOADER_IMAGE_MISMATCH: &'static str = "E_LOADER_IMAGE_MISMATCH";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_PROFILE_DOSSIER_APPROVAL_INVALID: &'static str =
+    "E_PROFILE_DOSSIER_APPROVAL_INVALID";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const LMS_DOSSIER_APPROVAL_SCHEMA: &'static str = "noble-spec-dossier-lms-approval/v1";
+
 pub mod loader_consts {
-    #[cfg(verus_keep_ghost)]
-    use vstd::prelude::*;
-
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const E_LOADER_ELF_HEADER: &'static str = "E_LOADER_ELF_HEADER";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC: &'static str =
-        "E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const E_LOADER_PHDR_PARSE: &'static str = "E_LOADER_PHDR_PARSE";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const E_LOADER_PT_LOAD_GEOMETRY: &'static str = "E_LOADER_PT_LOAD_GEOMETRY";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const E_LOADER_PVH_PHYSICAL_PLACEMENT: &'static str = "E_LOADER_PVH_PHYSICAL_PLACEMENT";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const E_LOADER_DYNAMIC_FORBIDDEN_IN_STATIC_PVH: &'static str =
-        "E_LOADER_DYNAMIC_FORBIDDEN_IN_STATIC_PVH";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const E_LOADER_EMPTY_RANGE: &'static str = "E_LOADER_EMPTY_RANGE";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const E_LOADER_RANGE_NOT_CONTAINED: &'static str = "E_LOADER_RANGE_NOT_CONTAINED";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const E_LOADER_RANGE_FLAGS_MISMATCH: &'static str = "E_LOADER_RANGE_FLAGS_MISMATCH";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const E_LOADER_NON_FILE_BACKED_RX: &'static str = "E_LOADER_NON_FILE_BACKED_RX";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const E_LOADER_IMAGE_MISMATCH: &'static str = "E_LOADER_IMAGE_MISMATCH";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const E_PROFILE_DOSSIER_APPROVAL_INVALID: &'static str =
-        "E_PROFILE_DOSSIER_APPROVAL_INVALID";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const LMS_DOSSIER_APPROVAL_SCHEMA: &'static str = "noble-spec-dossier-lms-approval/v1";
+    pub use super::{
+        E_LOADER_DYNAMIC_FORBIDDEN_IN_STATIC_PVH, E_LOADER_ELF_HEADER, E_LOADER_EMPTY_RANGE,
+        E_LOADER_IMAGE_MISMATCH, E_LOADER_NON_FILE_BACKED_RX, E_LOADER_PHDR_PARSE,
+        E_LOADER_PT_LOAD_GEOMETRY, E_LOADER_PVH_PHYSICAL_PLACEMENT, E_LOADER_RANGE_FLAGS_MISMATCH,
+        E_LOADER_RANGE_NOT_CONTAINED, E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC,
+        E_PROFILE_DOSSIER_APPROVAL_INVALID, LMS_DOSSIER_APPROVAL_SCHEMA,
+    };
 }
-
-pub use loader_consts::*;
 
 /// Canonical toolchain environment & timeout constants (single source of truth).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const NOBLE_TOOLCHAIN_DIR_ENV: &'static str = "NOBLE_TOOLCHAIN_DIR";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const DEFAULT_PROOF_DIR: &'static str = "verification/gpu-lower/proofs";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const DEFAULT_LEAN_TIMEOUT_MS: u64 = 30_000;
+
 pub mod toolchain_consts {
-    #[cfg(verus_keep_ghost)]
-    use vstd::prelude::*;
-
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const NOBLE_TOOLCHAIN_DIR_ENV: &'static str = "NOBLE_TOOLCHAIN_DIR";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const DEFAULT_PROOF_DIR: &'static str = "verification/gpu-lower/proofs";
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const DEFAULT_LEAN_TIMEOUT_MS: u64 = 30_000;
+    pub use super::{DEFAULT_LEAN_TIMEOUT_MS, DEFAULT_PROOF_DIR, NOBLE_TOOLCHAIN_DIR_ENV};
 }
-
-pub use toolchain_consts::*;
 
 /// Canonical scrubbed environment defaults applied to every Lean subprocess.
 #[cfg_attr(verus_keep_ghost, verus_verify)]

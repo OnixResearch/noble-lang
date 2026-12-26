@@ -1,0 +1,45 @@
+= Wave 25: Four Verus #![no_std] TCB Cores (4,319 Verified, 1,550 Obligations), Sub-26K TCB / Sub-195 KB noble-pcc (>70% Cut), & 6th Stage-1 .nssa ELF-PVH Kernel
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave25, verus, tcb, ssa-ast, nld1, toolchain, con-ron, stage1, elf-pvh, rsi, hotswap, ratchet
+:updated: 2026-12-26
+
+== 1. Overview
+
+Wave 25 ran five strictly disjoint tracks across all four unverified Rust TCB crates (`noble-verify-core`, `noble-pcc`, `noble-witness-check`, `noble-ssa-ast`) plus Stage-1 `.nssa` self-hosting, adding **+778 Verus verified obligations** in a single wave (**crossing 4,000+ Verus verified for the first time: `4,201 + 118 = 4,319 verified, 0 errors`**), pushing total unverified Rust TCB past the **70% reduction milestone** (`-70.81%` vs. `7cf777f1` baseline, **`< 26,000` prod LOC**, **`< 195 KB` / `< 7,900` LOC in `noble-pcc`**), and landing Noble's **6th live Stage-1 `.nssa` TCB kernel** (`tcb_elf_pvh_gate.nssa`) wired into the autonomous ChaosControl DST + Lean 4.35 + atomic W^X hot-swap RSI loop.
+
+== 2. Four New Verus `#![no_std]` TCB Cores (`+778` Verified, `+12` Tripwires, `+24 E0451`)
+
+1. **`tcb_parsers::binary_delta_table_core` (`bdfa100a`, `+164 verified, 0 errors`, `+6 E0451`):**
+   * Proved `NLD1` envelope/table bounds, string/name/level/expr/decl table decoding & DAG index acyclicity, `ProducerLeanVersion` strict decimal parsing, `SemProfileId`, and `BaseProfileAllowlist` strict ascending uniqueness.
+   * 3 private-field witnesses: `VerifiedNld1TableBoundsWitness`, `VerifiedProducerLeanVersionWitness`, `VerifiedBaseProfileAllowlistWitness`.
+   * Collapsed `crates/noble-verify-core/src/binary_delta_export.rs`: `14,541 -> 9,427` nws (**`-5,114` B**), `673 -> 457` LOC (**`-216` LOC**).
+2. **`tcb_parsers::toolchain_loader_core` (`3001ad65`, `+158 verified, 0 errors`, `+6 E0451`):**
+   * Proved pure `#![no_std]` FIPS 180-4 SHA-256, constant-time 64-hex pin equality across all 7 toolchain binaries, relocated path/ancestor/ELF dynamic carrier safety policy, `LoaderImage` `RxRange` half-open containment, and LMS dossier approval policy.
+   * 3 private-field witnesses: `VerifiedToolchainPinWitness`, `VerifiedLoaderRxRangeWitness`, `VerifiedDossierApprovalPolicyWitness`.
+   * Collapsed `crates/noble-pcc/src/{pcc_elf/toolchain.rs,loader_image.rs}`: **`noble-pcc` dropped `200,440 -> 194,673` nws (`-5,767` B, `< 195 KB`) and `8,193 -> 7,888` prod LOC (`-305` LOC, `< 7,900` LOC)**.
+3. **`tcb_parsers::witness_backstop_core` (`d24dff53`, `+211 verified, 0 errors`, `+6 E0451`):**
+   * Proved `#![no_std]` `NLD1 -> NDJSON` ID remapping, base max-ID scan, `con-ron` backstop verdict/digest parity, `.npkg` approval envelope schema/LMS parameter checks, and ELF `.so` dynamic/SysV-hash/dynsym/padding audit.
+   * 3 private-field witnesses: `VerifiedNld1NdjsonRemapWitness`, `VerifiedConRonBackstopWitness`, `VerifiedNpkgApprovalPolicyWitness`.
+   * Collapsed `crates/noble-witness-check/src/{con_ron_backstop.rs,npkg/approval.rs}`: `18,749 -> 12,080` nws (**`-6,669` B**), `783 -> 473` LOC (**`-310` LOC**).
+4. **`tcb_parsers::ssa_merkle_roles_core` (`52ff49fc`, `+245 verified, 0 errors`, `+6 E0451`):**
+   * Proved `#![no_std]` SSA AST Merkle canonical v2 headers/digests, de Bruijn slot bounds, nesting/statement budgets, `SwImportId` v2 role-contract & buffer-permission non-interleaving invariants, and builtin call arity/stack bounds.
+   * 3 private-field witnesses: `VerifiedSsaMerkleHeaderWitness`, `VerifiedSwImportRoleWitness`, `VerifiedSsaBuiltinCallWitness`.
+   * Collapsed `crates/noble-ssa-ast/src/{ast,builtins,merkle,parser,roles}.rs`: `48,985 -> 40,674` nws (**`-8,311` B**), `2,527 -> 2,036` LOC (**`-491` LOC**).
+
+== 3. 6th Live Stage-1 `.nssa` TCB Kernel & Autonomous RSI Hot-Swap (`94a7cecc`)
+
+* Authored pure StoreWorld 4-arg `.nssa` static-PVH ELF64 verifier `kernels/verify/tcb_elf_pvh_gate.nssa` enforcing `ET_EXEC`, zero `PT_DYNAMIC`/`PT_INTERP`, W^X cleanliness, `p_paddr == p_vaddr` on every `PT_LOAD` (Invariant #8), and pairwise physical non-overlap across all `memsz > 0` `PT_LOAD` segments (`14` distinct error codes).
+* Lowered x86-64 code sizes: `baseline = 5,294 B` (`stack = 1,256 B`) -> `regalloc = 1,596 B` (**`-3,698 B / -69.9%`**), `stack = 160 B` (**`-1,096 B / -87.3%`**).
+* Wired `Stage1TcbRole::ElfPvhGate` + `dispatch_stage1_elf_pvh_gate` into `crates/noble-embed/src/stage1_store_boot.rs` (`StrictNpkgV3Only`, ZERO Rust fallback) and `elf_pvh_gate` into `crates/noble-tools/src/rsi_store_loop.rs`.
+* Verified live via `crates/noble-tools/tests/autonomous_rsi_store_loop_e2e.rs` (`4/4` PASS): ChaosControl DST + `ddmin` killed the dropped-Invariant-#8 mutant in **`2.85 ms` (`lean_invoked = false`, shrunk `160 -> 1` vector)**; Lean 4.35 proved `regalloc` -> `.npkg` v3 -> CAS publish -> live host silicon W^X hot-swap (`gen 1 -> gen 2`, Gen-1 RX revoked to `GuardUnmapped`, `18/18` direct static-PVH ELF64 vectors PASS).
+
+== 4. Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** Unverified `binary_delta_export.rs`, `toolchain.rs`, `loader_image.rs`, `con_ron_backstop.rs`, `npkg/approval.rs`, and `noble-ssa-ast/src/*` moved onto 4 new Verus `#![no_std]` cores (`+778` verified -> `4,319` total); static-PVH ELF64 verification self-hosted as the 6th live Stage-1 `.nssa` `.npkg` v3 kernel.
+* **Invariant shifted left:** `+12` Gate 17 private-field `TypeTripwire`s (`82 -> 94`) & `+24` `compile_fail,E0451` proofs (`147 -> 171`); `1,550/1,550` Verus named obligations (`1,087` `spec_fns`, `760` `consts`).
+* **Ratchet locked:** `docs/ratchet-ledger.json` & `xtask/src/{hygiene,admission_gate,verify_verus}.rs` tightened (`noble_pcc <= 7,940` LOC / `196,000` nws, `unverified_tcb <= 26,030` LOC / `611,000` nws, `MIN_VERIFIED_COUNT = 4195`, `compile_fail >= 171`, `type_tripwires >= 94`).
+* **Net TCB diff:** **`-25,861` unverified `non_ws_bytes` (`-1,322` prod LOC)**, **`-70.81%`** vs. `7cf777f1` baseline, `+778` Verus verified obligations, `+24` `compile_fail` proofs, `0/0/0` Vein clones, `0` line-packing violations.
+* **Next highest-leverage target:** Lift `option_b_dag` NDJSON AST/table ingestion (`45,236` nws) & `npkg_v3_core` container/symbol-table parser (`27,524` nws) + `option_b_stmt_builder` (`15,045` nws) into Verus `#![no_std]` `noble-pcc-elf-core` to shatter `< 560 KB` unverified TCB and `< 24,000` prod LOC.
+
+Upstream Friction: none
