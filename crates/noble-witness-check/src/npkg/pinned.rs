@@ -1,25 +1,23 @@
 use super::{VerifiedNpkgSymbol, NPKG_MAX_SYMBOLS, NPKG_SYM_NAME_MAX};
-use crate::{b3_bytes, chk, dec32, dec_opt32, from_json, hex32, need, parse_json, werr, WRes};
+use crate::{b3_bytes, chk, cs, from_json, h32, hex32, need, oh32, parse_json, st, werr, WRes};
 use noble_pcc_elf_core::npkg_v3_manifest_core::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 type S = String;
-type SS = &'static str;
 type B3 = [u8; 32];
 type O<T> = Option<T>;
 type Map<T> = BTreeMap<S, T>;
-pub const NPKG_PINNED_SPEC_MANIFEST_SCHEMA: SS = "noble-pinned-spec-manifest/v2";
-pub const NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1: SS = "noble-pinned-spec-manifest/v1";
-const INV: SS = "E_NPKG_PINNED_SPEC_INVALID";
-const MISS: SS = "E_NPKG_PINNED_SPEC_MISSING";
-const MM: SS = "E_NPKG_PINNED_SPEC_MISMATCH";
+cs!(pub
+    NPKG_PINNED_SPEC_MANIFEST_SCHEMA = "noble-pinned-spec-manifest/v2",
+    NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1 = "noble-pinned-spec-manifest/v1"
+);
+cs!(
+    INV = "E_NPKG_PINNED_SPEC_INVALID",
+    MISS = "E_NPKG_PINNED_SPEC_MISSING",
+    MM = "E_NPKG_PINNED_SPEC_MISMATCH"
+);
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct PinnedSymbol {
-    spec_id: O<B3>,
-    stmt_blake3: O<B3>,
-    artifact_blake3: B3,
-    exec_offset: u32,
-}
+struct PinnedSymbol(O<B3>, O<B3>, B3, u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WitnessPin {
     BytesOnly,
@@ -35,7 +33,7 @@ pub struct PinnedSpecPolicy {
 }
 impl PinnedSpecPolicy {
     pub(super) fn stmt_pin(&self, s: &str) -> O<B3> {
-        self.symbols.get(s).and_then(|p| p.stmt_blake3)
+        self.symbols.get(s).and_then(|p| p.1)
     }
     pub(super) fn check_bundle(&self, d: &str) -> WRes {
         if let WitnessPin::Receipts(Some(e)) = self.witness {
@@ -56,23 +54,16 @@ impl PinnedSpecPolicy {
         }
     }
 }
-macro_rules! raw_st {
-    ($($n:ident { $($($f:ident),+ : $t:ty;)+ })+) => {
-        $(#[derive(Deserialize)] #[serde(deny_unknown_fields)] struct $n { $($($f: $t,)+)+ })+
-    };
-}
-raw_st!(
-    RawMan {
-        schema: S;
-        witness, symbol_receipts_blake3, abi_id, contract_id: O<S>;
-        symbols: Map<RawSym>;
-    }
-    RawSym {
-        spec_id, stmt_blake3: O<S>;
-        artifact_blake3: S;
-        exec_offset: u32;
-    }
-);
+st!(#[derive(Deserialize)] #[serde(deny_unknown_fields)] RawMan {
+    schema: S;
+    witness, symbol_receipts_blake3, abi_id, contract_id: O<S>;
+    symbols: Map<RawSym>;
+});
+st!(#[derive(Deserialize)] #[serde(deny_unknown_fields)] RawSym {
+    spec_id, stmt_blake3: O<S>;
+    artifact_blake3: S;
+    exec_offset: u32;
+});
 fn ie(c: u32) -> crate::WitnessCheckError {
     werr(INV, format!("{c}"))
 }
@@ -111,44 +102,33 @@ pub fn parse_pinned_spec_manifest_json(raw: &str) -> WRes<PinnedSpecPolicy> {
     let witness = match (witness.as_deref(), symbol_receipts_blake3.as_deref()) {
         (None, None) => WitnessPin::Receipts(None),
         (Some("none"), None) => WitnessPin::BytesOnly,
-        (Some("symbol_receipts"), Some(h)) => WitnessPin::Receipts(Some(dec32!(h, "sr"))),
+        (Some("symbol_receipts"), Some(h)) => WitnessPin::Receipts(Some(h32(h)?)),
         _ => return Err(werr(INV, INV)),
     };
     let symbols = symbols
         .into_iter()
         .enumerate()
         .map(|(i, (nm, r))| {
-            let stmt = r.stmt_blake3;
-            let spec = r.spec_id;
-            let art = r.artifact_blake3;
-            let stmt_blake3 = dec_opt32!(stmt);
+            let st = oh32(r.stmt_blake3.as_deref())?;
             chk(
                 !nm.trim().is_empty()
                     && nm == nm.trim()
                     && nm.len() <= NPKG_SYM_NAME_MAX
-                    && spec.is_some() == matches!(witness, WitnessPin::Receipts(_))
-                    && (stmt_blake3.is_none() || spec.is_some()),
+                    && r.spec_id.is_some() == matches!(witness, WitnessPin::Receipts(_))
+                    && (st.is_none() || r.spec_id.is_some()),
                 INV,
             )?;
-            let (spec_id, artifact_blake3) = (dec_opt32!(spec), dec32!(art));
-            verify_manifest_digest_nonzero(&artifact_blake3).map_err(ie)?;
+            let (sp, ab3) = (oh32(r.spec_id.as_deref())?, h32(&r.artifact_blake3)?);
+            verify_manifest_digest_nonzero(&ab3).map_err(ie)?;
             verify_manifest_entry_witness(
                 NPKG_V3_MANIFEST_VERSION_V2,
                 i,
                 cnt,
-                artifact_blake3,
-                spec_id.unwrap_or(artifact_blake3),
+                ab3,
+                sp.unwrap_or(ab3),
             )
             .map_err(ie)?;
-            Ok((
-                nm,
-                PinnedSymbol {
-                    spec_id,
-                    stmt_blake3,
-                    artifact_blake3,
-                    exec_offset: r.exec_offset,
-                },
-            ))
+            Ok((nm, PinnedSymbol(sp, st, ab3, r.exec_offset)))
         })
         .collect::<WRes<Map<_>>>()?;
     let mut ks: Vec<B3> = symbols.keys().map(|s| b3_bytes(s.as_bytes())).collect();
@@ -158,8 +138,8 @@ pub fn parse_pinned_spec_manifest_json(raw: &str) -> WRes<PinnedSpecPolicy> {
     }
     Ok(PinnedSpecPolicy {
         witness,
-        expected_abi_id: dec_opt32!(abi_id),
-        expected_contract_id: dec_opt32!(contract_id),
+        expected_abi_id: oh32(abi_id.as_deref())?,
+        expected_contract_id: oh32(contract_id.as_deref())?,
         symbols,
     })
 }
@@ -168,7 +148,7 @@ pub(super) fn verify_pinned_artifacts(vs: &[VerifiedNpkgSymbol], p: &PinnedSpecP
     for s in vs {
         let q = need(p.symbols.get(s.name()), MISS)?;
         chk(
-            s.slice_blake3() == hex32(&q.artifact_blake3) && s.offset() == q.exec_offset,
+            s.slice_blake3() == hex32(&q.2) && s.offset() == q.3,
             "E_NPKG_PINNED_ARTIFACT_MISMATCH",
         )?;
     }
@@ -187,7 +167,7 @@ pub(super) fn verify_pinned_spec_coverage(
     ex.keys()
         .map(|k| {
             let (q, a) = (need(p.symbols.get(k), MISS)?, need(ss.get(k), MISS)?);
-            chk(Some(*a) == q.spec_id, MM)?;
+            chk(Some(*a) == q.0, MM)?;
             Ok((k.clone(), hex32(a)))
         })
         .collect()

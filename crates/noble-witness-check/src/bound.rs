@@ -1,21 +1,12 @@
-use crate::{hex32, npkg::approval::hash_len_prefixed_strs, req_all, WRes};
+use crate::{hex32, npkg::approval::hash_len_prefixed_strs, req_all, st, WRes};
 use noble_pcc::release::receipt::compute_certified_bound_blake3 as cb_b3;
 type S = String;
 type SS = &'static str;
 pub const CERTIFIED_BOUND_DIGEST_DOMAIN: SS = "noble-certified-execution-bound/v1";
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct CertifiedExecutionBound {
-    unit: SS,
-    expr_json: S,
-    execution_model: SS,
-    accounting_rule: SS,
-    theorem_ref: S,
-    theorem_digest: S,
-    certified_bound_blake3: S,
-    receipt_blake3: S,
-    claim_id: S,
-    artifact_blake3: S,
-}
+st!(#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)] pub CertifiedExecutionBound {
+    unit, execution_model, accounting_rule: SS;
+    expr_json, theorem_ref, theorem_digest, certified_bound_blake3, receipt_blake3, claim_id, artifact_blake3: S;
+});
 impl CertifiedExecutionBound {
     pub fn from_admitted_npkg_v3(
         adm: &noble_verify_core::npkg_v3_core::NpkgV3Admitted<'_>,

@@ -31,8 +31,28 @@ type Vmb = VerifiedManifestReceiptBinding;
 type Vmw = VerifiedManifestWitness;
 type Vrw = VerifiedReceiptWitness;
 type Sd = SelfDisclosure;
-macro_rules! pc { ($($n:ident = $v:expr),+) => { $(pub const $n: SS = $v;)+ }; }
-pc!(
+macro_rules! cs { ($v:vis $($n:ident = $x:expr),+ $(,)?) => { $($v const $n: &'static str = $x;)+ }; }
+macro_rules! st {
+    ($(#[$m:meta])* $v:vis $n:ident $(<$l:lifetime>)? { $($fv:vis $($f:ident),+ : $t:ty;)+ }) => {
+        $(#[$m])* $v struct $n $(<$l>)? { $($($fv $f: $t,)+)+ }
+    };
+}
+macro_rules! ne {
+    ($s:literal) => {
+        concat!("E_NPKG_", $s)
+    };
+}
+macro_rules! we {
+    ($s:literal) => {
+        concat!("E_WITNESS_", $s)
+    };
+}
+macro_rules! re {
+    ($s:literal) => {
+        concat!("E_RELEASE_RECEIPT_", $s)
+    };
+}
+cs!(pub
     SELF_DISCLOSURE_SCHEMA = "noble-witness-check-self-disclosure/v1",
     OFFLINE_STRUCTURAL_MODE = "offline_structural_check_only",
     OFFLINE_FORMAT_VALIDATED_STATUS = "format_validated_unreplayed",
@@ -45,38 +65,43 @@ pub const ALLOWED_WRAPPER_RECEIPT_SCHEMAS: &[SS] = &[
     PCC_LEAF_RECEIPT_SCHEMA,
     PCC_LINKED_RECEIPT_SCHEMA,
 ];
-macro_rules! we {
-    ($s:literal) => {
-        concat!("E_WITNESS_", $s)
-    };
-}
-macro_rules! re {
-    ($s:literal) => {
-        concat!("E_RELEASE_RECEIPT_", $s)
-    };
-}
 macro_rules! wc_getters {
     (copy [$($n:ident),+]: $t:ty; $($r:tt)*) => { $(pub const fn $n(&self) -> $t { self.$n })+ wc_getters!($($r)*); };
-    (cref [$($n:ident),+]: $t:ty; $($r:tt)*) => { $(pub const fn $n(&self) -> &$t { &self.$n })+ wc_getters!($($r)*); };
     (sub $p:ident [$($n:ident),+]: $t:ty; $($r:tt)*) => { $(pub const fn $n(&self) -> $t { self.$p.$n })+ wc_getters!($($r)*); };
     (sub_str $p:ident [$($n:ident),+]; $($r:tt)*) => { $(pub fn $n(&self) -> &str { &self.$p.$n })+ wc_getters!($($r)*); };
     (str [$($n:ident),+]; $($r:tt)*) => { $(pub fn $n(&self) -> &str { &self.$n })+ wc_getters!($($r)*); };
     (opt_str [$($n:ident),+]; $($r:tt)*) => { $(pub fn $n(&self) -> Option<&str> { self.$n.as_deref() })+ wc_getters!($($r)*); };
-    (opt_ref [$($n:ident: $t:ty),+]; $($r:tt)*) => { $(pub fn $n(&self) -> Option<&$t> { self.$n.as_ref() })+ wc_getters!($($r)*); };
     (slice [$($n:ident: $t:ty),+]; $($r:tt)*) => { $(pub fn $n(&self) -> &[$t] { &self.$n })+ wc_getters!($($r)*); };
     () => {};
 }
 macro_rules! def_fixed {
-    ($v:vis $name:ident, $inst:ident, { $($f:ident : $t:ty = $val:expr),+ $(,)? }) => {
+    ($v:vis $name:ident, $inst:ident, { $($f:ident $(: $t:ty)? = $val:expr),+ $(,)? }) => {
         #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-        $v struct $name { $($f: $t,)+ }
+        $v struct $name { $($f: def_fixed!(@t $($t)?),)+ }
         const $inst: $name = $name { $($f: $val,)+ };
     };
+    (@t $t:ty) => { $t };
+    (@t) => { &'static str };
 }
 macro_rules! ser_st {
     ($($v:vis struct $n:ident { $($($(#[$m:meta])* $f:ident),+ : $t:ty;)+ })+) => {
         $(#[derive(Clone, Debug, PartialEq, Eq, Serialize)] $v struct $n { $($($(#[$m])* $f: $t,)+)+ })+
     };
+}
+macro_rules! wit_st {
+    ($n:ident { $($k:ident $t:ty : $($f:ident),+;)+ }) => {
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+        pub struct $n { $($($f: wit_st!(@t $k $t),)+)+ }
+        impl $n { $(wit_st!(@g $k $t [$($f),+]);)+ }
+    };
+    (@t c $t:ty) => { $t };
+    (@t s $t:ty) => { $t };
+    (@t os $t:ty) => { O<$t> };
+    (@t v $t:ty) => { Vec<$t> };
+    (@g c $t:ty [$($f:ident),+]) => { $(pub const fn $f(&self) -> $t { self.$f })+ };
+    (@g s $t:ty [$($f:ident),+]) => { $(pub fn $f(&self) -> &str { &self.$f })+ };
+    (@g os $t:ty [$($f:ident),+]) => { $(pub fn $f(&self) -> O<&str> { self.$f.as_deref() })+ };
+    (@g v $t:ty [$($f:ident),+]) => { $(pub fn $f(&self) -> &[$t] { &self.$f })+ };
 }
 macro_rules! req_wc {
     ($c:expr, $code:expr, $msg:expr) => {
@@ -85,20 +110,7 @@ macro_rules! req_wc {
         }
     };
 }
-macro_rules! dec32 {
-    ($s:ident) => {
-        crate::decode_strict_hex_32(&$s, stringify!($s))?
-    };
-    ($s:expr, $f:literal) => {
-        crate::decode_strict_hex_32($s, $f)?
-    };
-}
-macro_rules! dec_opt32 {
-    ($s:ident) => {
-        crate::decode_opt_hex_32($s.as_deref(), stringify!($s))?
-    };
-}
-pub(crate) use {dec32, dec_opt32, req_wc, wc_getters};
+pub(crate) use {cs, def_fixed, ne, req_wc, st, wc_getters, wit_st};
 pub type WitnessCheckError = ReleaseDenial;
 type Err = WitnessCheckError;
 pub(crate) type WRes<T = ()> = Result<T, Err>;
@@ -113,10 +125,7 @@ pub(crate) fn need<T>(o: O<T>, c: SS) -> WRes<T> {
     o.ok_or_else(|| werr(c, c))
 }
 pub(crate) fn req_all(checks: &[(bool, SS)]) -> WRes {
-    for &(ok, c) in checks {
-        chk(ok, c)?;
-    }
-    Ok(())
+    checks.iter().try_for_each(|&(ok, c)| chk(ok, c))
 }
 pub(crate) fn uerr(e: PccElfError) -> Err {
     werr("E_USAGE", e.message)
@@ -135,14 +144,11 @@ pub(crate) fn cli_timeout_ms(r: &[S]) -> WRes<u64> {
         .map_err(uerr)?
         .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS))
 }
-fn io_e(l: &str, e: impl std::fmt::Display) -> Err {
+pub(crate) fn io_e(l: &str, e: impl std::fmt::Display) -> Err {
     werr("E_IO", format!("{l}: {e}"))
 }
 pub(crate) fn read_text(p: &str, l: &str) -> WRes<S> {
     fs::read_to_string(p).map_err(|e| io_e(l, e))
-}
-pub(crate) fn cli_read_bytes(r: &[S], cmd: &str, f: &str, l: &str) -> WRes<V<u8>> {
-    fs::read(cli_req(r, cmd, f)?).map_err(|e| io_e(l, e))
 }
 pub(crate) fn read_bounded_bytes(p: &Path, max: u64, l: &str, cap: SS) -> WRes<V<u8>> {
     let mut buf = vec![];
@@ -179,20 +185,16 @@ pub(crate) fn hex32(h: &B3) -> S {
 pub(crate) fn b3_hex(b: &[u8]) -> S {
     hex32(&b3_bytes(b))
 }
-pub(crate) fn decode_strict_hex_32(h: &str, f: &str) -> WRes<B3> {
+pub(crate) fn h32(h: &str) -> WRes<B3> {
     let e = we!("INVALID_HEX");
     chk(
         h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
         e,
     )?;
-    noble_verify_core::option_b_dag::decode_hex32_strict(h)
-        .map_err(|x| werr(e, format!("{f}: {x}")))
+    noble_verify_core::option_b_dag::decode_hex32_strict(h).map_err(|x| werr(e, format!("{x}")))
 }
-pub(crate) fn h32(h: &str) -> WRes<B3> {
-    decode_strict_hex_32(h, "hex")
-}
-pub(crate) fn decode_opt_hex_32(h: O<&str>, f: &str) -> WRes<O<B3>> {
-    h.map(|s| decode_strict_hex_32(s, f)).transpose()
+pub(crate) fn oh32(h: O<&str>) -> WRes<O<B3>> {
+    h.map(h32).transpose()
 }
 pub fn parse_lms_pubkey_hex(hex: &str) -> WRes<LmsPublicKey> {
     LmsPublicKey::from_hex(hex.trim()).map_err(|e| werr(e.code, e.message))
@@ -235,7 +237,7 @@ impl Vmw {
 pub fn verify_lms_manifest_json(raw: &str, pk: &LmsPublicKey, imps: &[SwImportId]) -> WRes<Vmw> {
     let m = verify_spec_profile_manifest_json(raw, pk, imps)?;
     let (sig, imp) = (m.lms_signature(), m.allowed_sw_imports().len());
-    let [sp, ct, ab, sc, th] = [
+    let [sp, ct, ab, sc, tt] = [
         m.spec_id(),
         m.contract_id(),
         m.abi_id(),
@@ -255,7 +257,7 @@ pub fn verify_lms_manifest_json(raw: &str, pk: &LmsPublicKey, imps: &[SwImportId
             semantics_closure_blake3: sc,
             lms_leaf_index_q: sig.leaf_index_q(),
         },
-        target_theorem_ast_blake3: th,
+        target_theorem_ast_blake3: tt,
         obligations_count: imp + 1,
         allowed_sw_imports_count: imp,
         max_stack_bytes: m.max_stack_bytes(),
@@ -265,18 +267,14 @@ pub fn verify_lms_manifest_json(raw: &str, pk: &LmsPublicKey, imps: &[SwImportId
         lms_pubkey_blake3: sig.pubkey_blake3().into(),
     })
 }
-#[derive(Clone, Debug)]
-pub struct ReceiptCheckOptions<'a> {
-    pub expected_claim_id_hex: O<&'a str>,
-    pub expected_artifact_blake3_hex: O<&'a str>,
-    pub manifest_json: O<&'a str>,
-    pub lms_pubkey_hex: O<&'a str>,
-    pub resolved_sw_imports: &'a [SwImportId],
-}
+st!(#[derive(Clone, Debug)] pub ReceiptCheckOptions<'a> {
+    pub expected_claim_id_hex, expected_artifact_blake3_hex, manifest_json, lms_pubkey_hex: O<&'a str>;
+    pub resolved_sw_imports: &'a [SwImportId];
+});
 def_fixed!(RcFixed, RC_FIXED, {
-    status: SS = OFFLINE_FORMAT_VALIDATED_STATUS,
+    status = OFFLINE_FORMAT_VALIDATED_STATUS,
     admitted: bool = false,
-    verification_mode: SS = OFFLINE_STRUCTURAL_MODE,
+    verification_mode = OFFLINE_STRUCTURAL_MODE,
     live_replayed: bool = false,
     independent_kernel_verified: bool = false,
     nanoda_stack_size_bytes: u64 = RELEASE_NANODA_STACK_BYTES,
@@ -292,19 +290,13 @@ impl Vrw {
         opt_str [certified_bound_blake3];
     );
 }
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WrapperRecheck {
-    nanoda_passed: bool,
-    nanoda_stack_size_bytes: u64,
-    con_ron_passed: O<bool>,
-    leanchecker_paranoid_passed: bool,
-    axioms: V<S>,
-    export_blake3: S,
-    leanexport_sha256: S,
-    nanoda_sha256: S,
-    leanchecker_paranoid_sha256: S,
-}
+st!(#[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] WrapperRecheck {
+    nanoda_passed, leanchecker_paranoid_passed: bool;
+    nanoda_stack_size_bytes: u64;
+    con_ron_passed: O<bool>;
+    axioms: V<S>;
+    export_blake3, leanexport_sha256, nanoda_sha256, leanchecker_paranoid_sha256: S;
+});
 pub fn verify_receipt_json(raw: &str, o: &ReceiptCheckOptions<'_>) -> WRes<Vrw> {
     fn fj<T: serde::de::DeserializeOwned>(v: Jv) -> WRes<T> {
         from_json(v, we!("RECEIPT_PARSE"), "r")
@@ -324,14 +316,10 @@ pub fn verify_receipt_json(raw: &str, o: &ReceiptCheckOptions<'_>) -> WRes<Vrw> 
         s if ALLOWED_WRAPPER_RECEIPT_SCHEMAS.contains(&s) => {
             req_all(&[
                 (
-                    pv["status"].as_str() == Some("verified")
-                        && pv["verified"].as_bool() == Some(true),
+                    pv["status"] == "verified" && pv["verified"] == true,
                     we!("RECEIPT_STATUS"),
                 ),
-                (
-                    pv["trust_model"].as_str() == Some(RELEASE_TRUST_MODEL),
-                    re!("TRUST_MODEL"),
-                ),
+                (pv["trust_model"] == RELEASE_TRUST_MODEL, re!("TRUST_MODEL")),
             ])?;
             let rc: WrapperRecheck = fj(pv["independent_kernel_recheck"].take())?;
             req_all(&[
@@ -374,11 +362,11 @@ pub fn verify_receipt_json(raw: &str, o: &ReceiptCheckOptions<'_>) -> WRes<Vrw> 
         h32(ec_h.unwrap_or(&u.claim_id))?,
     );
     let v = u.revalidate_against(&pol, ea, ec)?;
-    let lms_auth = lms_env
+    let lms_envelope_authenticated = lms_env
         .map(|(env, pk)| verify_lms_signed_release_receipt(&env, &pk, &pol, ea, ec))
         .transpose()?
         .is_some();
-    let mb = o
+    let manifest_binding = o
         .manifest_json
         .map(|raw| -> WRes<_> {
             let m = verify_lms_manifest_json(raw, &pk_req()?, o.resolved_sw_imports)?;
@@ -407,24 +395,24 @@ pub fn verify_receipt_json(raw: &str, o: &ReceiptCheckOptions<'_>) -> WRes<Vrw> 
         certified_bound_blake3: u.certified_bound_blake3,
         con_ron_declarations_checked: u.con_ron_declarations_checked,
         axioms: u.axioms,
-        lms_envelope_authenticated: lms_auth,
-        manifest_binding: mb,
+        lms_envelope_authenticated,
+        manifest_binding,
     })
 }
 def_fixed!(pub PinnedToolchainDisclosure, TC_DISC, {
-    lean_435_store_prefix: SS = PINNED_LEAN_435_STORE_PREFIX,
-    lean_binary_sha256: SS = PINNED_LEAN_435_BINARY_SHA256,
-    libleanshared_sha256: SS = PINNED_LIBLEANSHARED_435_SHA256,
-    libinit_shared_sha256: SS = PINNED_LIBINIT_SHARED_435_SHA256,
-    leanexport_sha256: SS = PINNED_LEANEXPORT_435_SHA256,
-    nanoda_sha256: SS = PINNED_NANODA_435_SHA256,
-    con_ron_sha256: SS = PINNED_CON_RON_435_SHA256,
-    leanchecker_paranoid_sha256: SS = PINNED_LEANCHECKER_PARANOID_435_SHA256
+    lean_435_store_prefix = PINNED_LEAN_435_STORE_PREFIX,
+    lean_binary_sha256 = PINNED_LEAN_435_BINARY_SHA256,
+    libleanshared_sha256 = PINNED_LIBLEANSHARED_435_SHA256,
+    libinit_shared_sha256 = PINNED_LIBINIT_SHARED_435_SHA256,
+    leanexport_sha256 = PINNED_LEANEXPORT_435_SHA256,
+    nanoda_sha256 = PINNED_NANODA_435_SHA256,
+    con_ron_sha256 = PINNED_CON_RON_435_SHA256,
+    leanchecker_paranoid_sha256 = PINNED_LEANCHECKER_PARANOID_435_SHA256
 });
 def_fixed!(SdConst, SD_CONST, {
-    schema: SS = SELF_DISCLOSURE_SCHEMA,
-    crate_name: SS = "noble-witness-check",
-    crate_version: SS = env!("CARGO_PKG_VERSION"),
+    schema = SELF_DISCLOSURE_SCHEMA,
+    crate_name = "noble-witness-check",
+    crate_version = env!("CARGO_PKG_VERSION"),
     forbid_unsafe_code: bool = true,
     zero_compiler_deps: bool = true,
     allowed_dependencies: [SS; 7] = [
@@ -432,13 +420,13 @@ def_fixed!(SdConst, SD_CONST, {
         "blake3", "serde", "serde_json"
     ],
     forbidden_dependencies: [SS; 4] = ["noble-lower", "noble-research", "noble-pcc-legacy", "noble-embed"],
-    pinned_trust_model: SS = RELEASE_TRUST_MODEL,
-    pinned_receipt_schema: SS = RELEASE_RECEIPT_SCHEMA,
-    pinned_manifest_schema: SS = SPEC_PROFILE_MANIFEST_SCHEMA,
-    pinned_lms_algorithm: SS = LMS_ALGORITHM_LABEL,
+    pinned_trust_model = RELEASE_TRUST_MODEL,
+    pinned_receipt_schema = RELEASE_RECEIPT_SCHEMA,
+    pinned_manifest_schema = SPEC_PROFILE_MANIFEST_SCHEMA,
+    pinned_lms_algorithm = LMS_ALGORITHM_LABEL,
     pinned_lms_typecode: u32 = LMS_SHAKE_M32_H5,
     pinned_lmots_typecode: u32 = LMOTS_SHAKE_N32_W8,
-    pinned_lms_signature_kind: SS = LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+    pinned_lms_signature_kind = LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
     pinned_nanoda_stack_size_bytes: u64 = RELEASE_NANODA_STACK_BYTES,
     permitted_axioms: [SS; 3] = RELEASE_PERMITTED_AXIOMS,
     pinned_toolchain: PinnedToolchainDisclosure = TC_DISC

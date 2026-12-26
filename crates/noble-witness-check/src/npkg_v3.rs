@@ -13,10 +13,7 @@ use std::{
     collections::BTreeMap as Bm,
     path::{Path, PathBuf},
 };
-macro_rules! pc {
-    ($v:vis $($n:ident = $x:expr),+ $(,)?) => { $($v const $n: SS = $x;)+ };
-}
-pc!(pub
+cs!(pub
     NPKG_V3_WITNESS_SCHEMA = "noble-witness-check-npkg-v3/v1",
     NPKG_SPEC_VERIFIED_STATUS = "spec_verified",
     NPKG_REPLAYED_STATEMENT_ONLY_STATUS = "replayed_statement_bound_unadmitted",
@@ -25,7 +22,7 @@ pc!(pub
     E_NPKG_V3_BASE_CLOSURE_MISMATCH = "E_NPKG_V3_BASE_CLOSURE_MISMATCH"
 );
 pub const MAX_BASE_NDJSON_BYTES: u64 = 64 << 20;
-pc!(E_POL = "E_POLICY_INVALID", E_RF = E_NPKG_V3_REPLAY_FAILED);
+cs!(E_POL = "E_POLICY_INVALID", E_RF = E_NPKG_V3_REPLAY_FAILED);
 type S = String;
 type SS = &'static str;
 type O<T> = Option<T>;
@@ -34,11 +31,6 @@ type Wit = VerifiedNpkgV3Witness;
 type Sp = VerifiedNpkgV3SymbolProof;
 type Cust = ReleaseKeyCustodyProfile;
 type Dcb = DeltaCodeBinding;
-macro_rules! ne {
-    ($s:literal) => {
-        concat!("E_NPKG_", $s)
-    };
-}
 fn mv<T>(r: Result<T, NpkgV3Error>) -> WRes<T> {
     r.map_err(map_v3_err)
 }
@@ -51,32 +43,14 @@ pub(crate) fn v3_status(sv: bool, sb: bool, ok: SS) -> SS {
         NPKG_REPLAYED_UNBOUND_STATUS
     }
 }
-macro_rules! ds {
-    (w $n:ident { $($k:ident $t:ty : $($f:ident),+;)+ }) => {
-        #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-        pub struct $n { $($($f: ds!(@t $k $t),)+)+ }
-        impl $n { $(ds!(@g $k $t [$($f),+]);)+ }
-    };
-    ($(#[$m:meta])* $v:vis $n:ident { $($fv:vis $($f:ident),+ : $t:ty;)+ }) => {
-        $(#[$m])* $v struct $n { $($($fv $f: $t,)+)+ }
-    };
-    (@t c $t:ty) => { $t };
-    (@t s $t:ty) => { $t };
-    (@t os $t:ty) => { O<$t> };
-    (@t v $t:ty) => { Vec<$t> };
-    (@g c $t:ty [$($f:ident),+]) => { $(pub const fn $f(&self) -> $t { self.$f })+ };
-    (@g s $t:ty [$($f:ident),+]) => { $(pub fn $f(&self) -> &str { &self.$f })+ };
-    (@g os $t:ty [$($f:ident),+]) => { $(pub fn $f(&self) -> O<&str> { self.$f.as_deref() })+ };
-    (@g v $t:ty [$($f:ident),+]) => { $(pub fn $f(&self) -> &[$t] { &self.$f })+ };
-}
-ds!(w VerifiedNpkgV3SymbolProof {
+wit_st!(VerifiedNpkgV3SymbolProof {
     s S: symbol_name, isa_profile, target_root, spec_id, artifact_blake3, nld1_blake3;
     c usize: delta_checked_decls, delta_checked_theorems;
     v S: axioms_used, target_axioms_used;
     os S: meaning_closure_blake3;
     c u64: steps_used;
 });
-ds!(w VerifiedNpkgV3Witness {
+wit_st!(VerifiedNpkgV3Witness {
     c SS: schema, status;
     c bool: statement_bound, code_bound, authenticated, admitted, verified, spec_verified,
         live_replayed, independent_kernel_verified;
@@ -85,23 +59,23 @@ ds!(w VerifiedNpkgV3Witness {
     c usize: exported_symbol_count, replayed_symbol_count, verified_symbol_count;
     v Sp: symbol_proofs;
 });
-ds!(#[derive(Clone, Debug)] pub NpkgReleaseCliOptions {
+st!(#[derive(Clone, Debug)] pub NpkgReleaseCliOptions {
     pub release_mode, strict_v3, allow_unreplayed_auth_only, require_con_ron: bool;
     pub con_ron_bin: O<PathBuf>;
     pub timeout_ms: u64;
     pub base_ndjson_path, admission_policy_json_path: O<S>;
     pub base_closure_blake3: O<[u8; 32]>;
 });
-ds!(#[derive(Deserialize)] Rb {
+st!(#[derive(Deserialize)] Rb {
     execution_model, theorem_ref, exec_fn, peak_stack_fn: S;
     steps_const: u64;
 });
-ds!(#[derive(Deserialize)] Rs {
+st!(#[derive(Deserialize)] Rs {
     isa, symbol: S;
     expected_statement: O<Jv>;
     spec_id, code_def, code_layout, meaning_closure_blake3: O<S>;
 });
-ds!(#[derive(Deserialize)] Rp {
+st!(#[derive(Deserialize)] Rp {
     schema: S;
     symbols: Vec<Rs>;
     certified_bound: O<Rb>;
@@ -124,8 +98,10 @@ fn parse_ast(v: &Jv, d: usize) -> WRes<Ast> {
         "sort" => Ast::Sort(u()?),
         "app" | "lam" | "forall" => {
             let a = need(b.as_array().filter(|x| x.len() == 2), E_POL)?;
-            let bx = |v| parse_ast(v, d + 1).map(Box::new);
-            let (l, r) = (bx(&a[0])?, bx(&a[1])?);
+            let (l, r) = (
+                Box::new(parse_ast(&a[0], d + 1)?),
+                Box::new(parse_ast(&a[1], d + 1)?),
+            );
             match t.as_str() {
                 "app" => Ast::App(l, r),
                 "lam" => Ast::Lam { ty: l, body: r },
@@ -240,6 +216,17 @@ pub fn verify_npkg_v3_with_nostd_replay(
         })
         .collect();
     let n = syms.len();
+    let [hb, pb, sp, ct, ab, ar, ex, bc] = [
+        s.header_blake3(),
+        s.proof_table_blake3(),
+        s.spec_id(),
+        s.contract_id(),
+        s.abi_id(),
+        s.artifact_blake3(),
+        s.exec_text_blake3(),
+        &pol.base_checkpoint.closure_blake3(),
+    ]
+    .map(h);
     Ok(Wit {
         schema: NPKG_V3_WITNESS_SCHEMA,
         status: v3_status(sv, sb, NPKG_SPEC_VERIFIED_STATUS),
@@ -252,17 +239,17 @@ pub fn verify_npkg_v3_with_nostd_replay(
         live_replayed: true,
         independent_kernel_verified: v.independent_kernel_verified(),
         npkg_blake3: b3_hex(nb),
-        header_blake3: h(s.header_blake3()),
-        proof_table_blake3: h(s.proof_table_blake3()),
-        spec_id: h(s.spec_id()),
-        contract_id: h(s.contract_id()),
-        abi_id: h(s.abi_id()),
-        artifact_blake3: h(s.artifact_blake3()),
-        exec_text_blake3: h(s.exec_text_blake3()),
+        header_blake3: hb,
+        proof_table_blake3: pb,
+        spec_id: sp,
+        contract_id: ct,
+        abi_id: ab,
+        artifact_blake3: ar,
+        exec_text_blake3: ex,
         exported_symbol_count: s.symbols().len(),
         replayed_symbol_count: n,
         verified_symbol_count: if sv { n } else { 0 },
-        base_closure_blake3: h(&pol.base_checkpoint.closure_blake3()),
+        base_closure_blake3: bc,
         symbol_proofs: syms,
     })
 }
@@ -439,13 +426,8 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
         view.independent_kernel_verified()
     };
     let am = match (view.auth_verdict(), pin.is_some()) {
-        (Av::LmsVerified(_) | Av::HssVerified(_), p) => {
-            if p {
-                NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC
-            } else {
-                NPKG_AUTH_MODE_LMS_PUBKEY
-            }
-        }
+        (Av::LmsVerified(_) | Av::HssVerified(_), true) => NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC,
+        (Av::LmsVerified(_) | Av::HssVerified(_), false) => NPKG_AUTH_MODE_LMS_PUBKEY,
         (Av::Unauthenticated | Av::KeylessBlake3Pin, true) => NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY,
         _ => return Err(werr(ne!("AUTH_REQUIRED"), "auth")),
     };

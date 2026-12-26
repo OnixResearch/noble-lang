@@ -16,27 +16,12 @@ use std::{
     path::PathBuf as Pb,
 };
 pub(crate) mod approval;
-use approval::{
-    audit_so_exported_symbols, extract_single_wx_clean_pf_x, hash_len_prefixed_strs,
-    verify_npkg_approval_and_payload, AUTHENTICATED_UNREPLAYED_STATUS,
-};
-pub use approval::{
-    canonical_boundary_package_signing_message, BoundaryPackageSigningInputs,
-    UntrustedBoundaryPackageLmsEnvelope, VerifiedNpkgApprovalWitness,
-    BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA,
-};
 mod cli;
-pub use cli::{run_verify_npkg_cli, run_verify_npkg_cli_with_env};
 mod pinned;
-pub use pinned::{
-    parse_pinned_spec_manifest_json, PinnedSpecPolicy, NPKG_PINNED_SPEC_MANIFEST_SCHEMA,
-    NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1,
-};
-use pinned::{verify_pinned_artifacts, verify_pinned_spec_coverage};
+pub use approval::*;
+pub use cli::*;
+pub use pinned::*;
 pub const NPKG_SECTION_ALIGN: u64 = 8;
-macro_rules! cs {
-    ($v:vis $($n:ident = $x:expr),+ $(,)?) => { $($v const $n: SS = $x;)+ };
-}
 cs!(pub
     NPKG_WITNESS_SCHEMA = "noble-witness-check-npkg/v1",
     NPKG_STATIC_UNREPLAYED_STATUS = AUTHENTICATED_UNREPLAYED_STATUS,
@@ -49,11 +34,6 @@ cs!(pub
 const MAX_PUBKEY_JSON_BYTES: u64 = 64 << 10;
 const MAX_PINNED_SPEC_MANIFEST_BYTES: u64 = 1 << 20;
 const MS: usize = NPKG_MAX_SYMBOLS as usize;
-macro_rules! ne {
-    ($s:literal) => {
-        concat!("E_NPKG_", $s)
-    };
-}
 macro_rules! sr {
     ($s:literal) => {
         concat!("E_WITNESS_SYMBOL_RECEIPT_", $s)
@@ -81,12 +61,7 @@ type Wit = VerifiedNpkgWitness;
 type Psp = PinnedSpecPolicy;
 type Flat = NpkgFlatSymbolEntry;
 type Srdi<'a> = SymbolReceiptDigestInput<'a>;
-macro_rules! fstruct {
-    ($(#[$m:meta])* $v:vis $n:ident $(<$l:lifetime>)? { $($fv:vis $($f:ident),+ : $t:ty;)+ }) => {
-        $(#[$m])* $v struct $n $(<$l>)? { $($($fv $f: $t,)+)+ }
-    };
-}
-fstruct!(#[derive(Clone, Debug, PartialEq, Eq)] pub PackageSoLiveReplayConfig {
+st!(#[derive(Clone, Debug, PartialEq, Eq)] pub PackageSoLiveReplayConfig {
     pub symbol_exports_dir, nanoda_bin, con_ron_bin, leanchecker_paranoid_bin: O<Pb>;
     pub lean_bin: Pb;
     pub timeout_ms: u64;
@@ -117,19 +92,19 @@ impl<'a> NpkgAuthPolicy<'a> {
         }
     }
 }
-fstruct!(#[derive(Clone, Debug)] pub NpkgVerifyRequest<'a> {
+st!(#[derive(Clone, Debug)] pub NpkgVerifyRequest<'a> {
     pub npkg_bytes: &'a [u8];
     pub pubkey: &'a LmsPublicKey;
     pub manifest_override_json, symbol_receipts_override_json: O<&'a str>;
     pub replay_policy: NpkgReplayPolicy<'a>;
 });
-fstruct!(#[derive(Clone, Debug)] pub NpkgVerifyPolicyRequest<'a> {
+st!(#[derive(Clone, Debug)] pub NpkgVerifyPolicyRequest<'a> {
     pub npkg_bytes: &'a [u8];
     pub auth: NpkgAuthPolicy<'a>;
     pub manifest_override_json, symbol_receipts_override_json: O<&'a str>;
     pub replay_policy: NpkgReplayPolicy<'a>;
 });
-fstruct!(#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub SymbolReceiptDigestInput<'a> {
+st!(#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub SymbolReceiptDigestInput<'a> {
     pub symbol_name, spec_id, abi_id, artifact_blake3, stmt_blake3, claim_id, release_receipt_blake3: &'a str;
     pub independent_kernel_verified: bool;
     pub lms_receipt_signature_hex: O<&'a str>;
@@ -166,21 +141,21 @@ pub fn compute_symbol_receipt_bundle_blake3(
     }
     h.finalize().to_hex().to_string()
 }
-fstruct!(#[derive(Deserialize)] #[serde(deny_unknown_fields)] SymEnt {
+st!(#[derive(Deserialize)] #[serde(deny_unknown_fields)] SymEnt {
     symbol_name, spec_id, abi_id, artifact_blake3, stmt_blake3, claim_id, release_receipt_blake3: S;
     independent_kernel_verified: bool;
     release_receipt: UntrustedReceipt;
     lms_receipt_signature_hex, option_b_export_path: O<S>;
     option_b_export: O<Jv>;
 });
-fstruct!(#[derive(Deserialize)] #[serde(deny_unknown_fields)] Bundle {
+st!(#[derive(Deserialize)] #[serde(deny_unknown_fields)] Bundle {
     schema, spec_id, contract_id, abi_id, so_blake3, bundle_blake3, signature_kind, lms_signature_hex: S;
     symbols: V<SymEnt>;
 });
-fstruct!(#[derive(Clone, Debug, PartialEq, Eq, Serialize)] pub VerifiedNpkgSymbol {
-    name, isa, slice_blake3: S;
-    offset, size, stack_bound: u32;
-    vaddr: u64;
+wit_st!(VerifiedNpkgSymbol {
+    s S: name, isa, slice_blake3;
+    c u32: offset, size, stack_bound;
+    c u64: vaddr;
 });
 impl Sym {
     pub(crate) fn from_flat(s: &Flat, vaddr: u64, b3: &B3) -> Self {
@@ -194,30 +169,29 @@ impl Sym {
             slice_blake3: hex32(b3),
         }
     }
-    wc_getters!(
-        str [name, isa, slice_blake3];
-        copy [offset, size, stack_bound]: u32;
-        copy [vaddr]: u64;
-    );
 }
-#[doc = "```compile_fail,E0451\nuse noble_witness_check::VerifiedNpkgWitness as W; fn f() -> W { W { schema: todo!(), status: todo!(), verification_depth: todo!(), code_bound: todo!(), auth_mode: todo!(), authenticated: todo!(), admitted: todo!(), verified: todo!(), live_replayed: todo!(), independent_kernel_verified: todo!(), unverified_text_bytes: todo!(), uncovered_text_bytes: todo!(), wx_clean: todo!(), npkg_blake3: todo!(), header_blake3: todo!(), spec_id: todo!(), contract_id: todo!(), abi_id: todo!(), artifact_blake3: todo!(), so_blake3: todo!(), exec_text_blake3: todo!(), exec_text_off: todo!(), exec_text_len: todo!(), exported_symbol_count: todo!(), authenticated_symbol_count: todo!(), replayed_symbol_count: todo!(), verified_symbol_count: todo!(), symbols: todo!(), execution_model: todo!(), exec_fn: todo!(), peak_stack_fn: todo!(), proven_execution_bound: todo!(), pinned_spec_ids: todo!(), target_isa: todo!() } }\n```"]
+def_fixed!(NpkgFixed, NPKG_FIXED, {
+    schema = NPKG_WITNESS_SCHEMA,
+    authenticated: bool = true,
+    wx_clean: bool = true
+});
+#[doc = "```compile_fail,E0451\nuse noble_witness_check::VerifiedNpkgWitness as W; fn f() -> W { W { fx: todo!(), status: todo!(), verification_depth: todo!(), code_bound: todo!(), auth_mode: todo!(), admitted: todo!(), verified: todo!(), live_replayed: todo!(), independent_kernel_verified: todo!(), unverified_text_bytes: todo!(), uncovered_text_bytes: todo!(), npkg_blake3: todo!(), header_blake3: todo!(), spec_id: todo!(), contract_id: todo!(), abi_id: todo!(), artifact_blake3: todo!(), so_blake3: todo!(), exec_text_blake3: todo!(), exec_text_off: todo!(), exec_text_len: todo!(), exported_symbol_count: todo!(), authenticated_symbol_count: todo!(), replayed_symbol_count: todo!(), verified_symbol_count: todo!(), symbols: todo!(), execution_model: todo!(), exec_fn: todo!(), peak_stack_fn: todo!(), proven_execution_bound: todo!(), pinned_spec_ids: todo!(), target_isa: todo!() } }\n```"]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedNpkgWitness {
-    schema: SS,
+    #[serde(flatten)]
+    fx: NpkgFixed,
     status: SS,
     #[serde(skip_serializing_if = "O::is_none")]
     verification_depth: O<SS>,
     #[serde(skip_serializing_if = "O::is_none")]
     code_bound: O<bool>,
     auth_mode: SS,
-    authenticated: bool,
     admitted: bool,
     verified: bool,
     live_replayed: bool,
     independent_kernel_verified: bool,
     unverified_text_bytes: u64,
     uncovered_text_bytes: u64,
-    wx_clean: bool,
     npkg_blake3: String,
     header_blake3: S,
     spec_id: S,
@@ -243,10 +217,12 @@ pub struct VerifiedNpkgWitness {
 }
 impl Wit {
     wc_getters!(
-        copy [schema, status, auth_mode]: SS;
+        sub fx [schema]: SS;
+        sub fx [authenticated, wx_clean]: bool;
+        copy [status, auth_mode]: SS;
         copy [verification_depth]: O<SS>;
         copy [code_bound]: O<bool>;
-        copy [authenticated, admitted, verified, live_replayed, independent_kernel_verified, wx_clean]: bool;
+        copy [admitted, verified, live_replayed, independent_kernel_verified]: bool;
         copy [unverified_text_bytes, uncovered_text_bytes, exec_text_off, exec_text_len]: u64;
         copy [exported_symbol_count, authenticated_symbol_count, replayed_symbol_count, verified_symbol_count]: usize;
         str [npkg_blake3, header_blake3, spec_id, contract_id, abi_id, artifact_blake3, exec_text_blake3];
@@ -318,19 +294,17 @@ fn build_wit(
         }),
     );
     Wit {
-        schema: NPKG_WITNESS_SCHEMA,
+        fx: NPKG_FIXED,
         status: md.0,
         verification_depth: md.1,
         code_bound: md.2,
         auth_mode: md.3,
-        authenticated: true,
         admitted: fl.0,
         verified: fl.0,
         live_replayed: fl.1,
         independent_kernel_verified: fl.2,
         unverified_text_bytes: unv.0,
         uncovered_text_bytes: unv.1,
-        wx_clean: true,
         npkg_blake3: b3_hex(nb),
         header_blake3: h0,
         spec_id: h1,
@@ -441,8 +415,7 @@ fn resolve_json<'a>(emb: &'a [u8], ov: O<&'a str>, mm: SS, inv: SS) -> WRes<O<&'
 }
 pub fn parse_lms_pubkey_json(raw: &str) -> WRes<LmsPublicKey> {
     let (pe, mut fd) = ("E_WITNESS_INVALID_PUBKEY_JSON", None);
-    let v = parse_json(raw, pe, "pk")?;
-    let o = need(v.as_object(), pe)?;
+    let o = need(parse_json(raw, pe, "pk")?.as_object().cloned(), pe)?;
     for k in ["lms_pubkey_hex", "pubkey_hex", "public_key_hex"] {
         if let Some(fv) = o.get(k) {
             let t = need(fv.as_str(), pe)?.trim();
@@ -477,10 +450,8 @@ fn verify_keyless_bundle(
             E_SU,
         ),
         (
-            h32(sp)? == *cv.spec_id()
-                && h32(ct)? == *cv.contract_id()
-                && h32(ab)? == *cv.abi_id()
-                && h32(so)? == aso
+            [h32(sp)?, h32(ct)?, h32(ab)?, h32(so)?]
+                == [*cv.spec_id(), *cv.contract_id(), *cv.abi_id(), aso]
                 && (cv.is_fat_multi_isa() || *cv.artifact_blake3() == aso),
             E_ID,
         ),
@@ -503,6 +474,7 @@ fn verify_keyless_bundle(
     let rec = compute_symbol_receipt_bundle_blake3(&b.schema, sp, ct, ab, so, &ins);
     chk(rec == b.bundle_blake3, sr!("TAMPERED"))?;
     pin.check_bundle(&rec)?;
+    let mut all_pinned = true;
     for e in &b.symbols {
         req_all(&[
             (ss.len() < MS, E_TM),
@@ -511,15 +483,11 @@ fn verify_keyless_bundle(
                 sr!("DUPLICATE"),
             ),
         ])?;
+        all_pinned &= pin.stmt_pin(&e.symbol_name).is_some();
     }
     let vm = verify_pinned_spec_coverage(exp, &ss, pin)?;
-    chk(
-        !rr || b
-            .symbols
-            .iter()
-            .all(|s| pin.stmt_pin(&s.symbol_name).is_some()),
-        ne!("PINNED_STMT_MISSING"),
-    )?;
+    chk(!rr || all_pinned, ne!("PINNED_STMT_MISSING"))?;
+    let pol = ReleasePolicy::pinned_435();
     for e in b.symbols {
         let _ = (e.option_b_export_path, e.option_b_export);
         let sn = e.symbol_name.as_str();
@@ -550,7 +518,7 @@ fn verify_keyless_bundle(
                 h32(&e.abi_id)? == *cv.abi_id()
                     && h32(&e.artifact_blake3)? == sb3
                     && e.release_receipt
-                        .revalidate_against(&ReleasePolicy::pinned_435(), sb3, cl)?
+                        .revalidate_against(&pol, sb3, cl)?
                         .receipt_blake3()
                         == e.release_receipt_blake3,
                 sr!("MISMATCH"),
@@ -711,10 +679,7 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
         let (syms, _) = build_slice_syms(cs, ex, None, Some((&exp, Some(seg.p_vaddr))), None)?;
         (pay, b3_bytes(pay), syms, exp, tisa.map(str::to_owned))
     };
-    let (rr, (pk_o, pin_o)) = (
-        matches!(r.replay_policy, Rp::RequireLiveReplay(_)),
-        r.auth.split(),
-    );
+    let rr = matches!(r.replay_policy, Rp::RequireLiveReplay(_));
     let ra = || {
         resolve_json(
             cv.approval_slice(),
@@ -727,14 +692,18 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
         verify_pinned_artifacts(&syms, p)?;
         p.check_policy(ab0, ct0, wj.is_some())
     };
-    let (am, psi) = match (pk_o, pin_o) {
-        (Some(pk), _) => {
+    let (am, psi) = match r.auth {
+        Ap::LmsPubkey(pk)
+        | Ap::LmsPubkeyAndPinnedSpec {
+            pubkey: pk,
+            pinned_specs: _,
+        } => {
             chk(!rr, E_LR)?;
             let ap =
                 verify_npkg_approval_and_payload(sp, need(ra()?, ne!("MISSING_APPROVAL"))?, pk)?;
             req_all(&[
                 (
-                    sp0 == ap.spec_id() && ct0 == ap.contract_id() && ab0 == ap.abi_id(),
+                    (sp0, ct0, ab0) == (ap.spec_id(), ap.contract_id(), ap.abi_id()),
                     E_ID,
                 ),
                 (
@@ -742,19 +711,18 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
                     ne!("ARTIFACT_HASH_MISMATCH"),
                 ),
             ])?;
-            if let Some(p) = pin_o {
+            if let Ap::LmsPubkeyAndPinnedSpec {
+                pubkey: _,
+                pinned_specs: p,
+            } = r.auth
+            {
                 cp(p)?;
+                (NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC, None)
+            } else {
+                (NPKG_AUTH_MODE_LMS_PUBKEY, None)
             }
-            (
-                if pin_o.is_some() {
-                    NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC
-                } else {
-                    NPKG_AUTH_MODE_LMS_PUBKEY
-                },
-                None,
-            )
         }
-        (None, Some(p)) => {
+        Ap::PinnedSpecZeroKey(p) => {
             if mo.is_some() {
                 let _ = ra()?;
             }
@@ -770,7 +738,6 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
                 },
             )
         }
-        (None, None) => return Err(werr(ne!("AUTH_REQUIRED"), "a")),
     };
     let xl = cv.exec_text_len();
     Ok(build_wit(

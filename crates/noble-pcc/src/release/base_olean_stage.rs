@@ -12,7 +12,10 @@ use super::{
 use crate::{pcc_elf::sha256_hex, strict_json::parse_strict_json_as};
 use noble_pcc_elf_core::{
     option_b_base_stage_core::*,
-    tcb_parsers::base_olean_stage_core::{self as sc, *},
+    tcb_parsers::base_olean_stage_core::{
+        self as sc, BaseOleanManifestAuditInput as AuditIn, BaseOleanManifestVersion as MVer,
+        BaseOleanStageCoreError as CErr, LeanPathEntryKind as Lpk,
+    },
 };
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -27,19 +30,13 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     thread,
 };
-macro_rules! ta { ($($a:ident = $t:ty),+) => { $(type $a = $t;)+ }; }
 type O<T> = Option<T>;
 type V<T> = Vec<T>;
 ta!(
     S = String, SS = &'static str, SMap = Bm<S, S>, Tc = PinnedToolchain, Den = ReleaseDenial,
-    AuditIn = BaseOleanManifestAuditInput, MVer = BaseOleanManifestVersion,
-    CErr = BaseOleanStageCoreError, Lpk = LeanPathEntryKind, Eph = EphemeralPrivateDir,
-    Vbos = VerifiedBaseOleanStage, SM = BaseOleanStageMode, CP = BaseOleanCachePolicy,
-    Cl = BaseOleanClosure, Src = BaseOleanStageSource
+    Eph = EphemeralPrivateDir, Vbos = VerifiedBaseOleanStage, SM = BaseOleanStageMode,
+    CP = BaseOleanCachePolicy, Cl = BaseOleanClosure, Src = BaseOleanStageSource
 );
-macro_rules! cs {
-    ($v:vis $($n:ident = $x:expr),+ $(,)?) => { $($v const $n: SS = $x;)+ };
-}
 cs!(pub
     BASE_OLEAN_STAGE_KEY_DOMAIN = "noble-optb-base-olean-stage/v1",
     BASE_OLEAN_MANIFEST_DIGEST_DOMAIN = "noble-optb-base-olean-manifest/v1",
@@ -47,8 +44,10 @@ cs!(pub
     BASE_OLEAN_MANIFEST_SCHEMA_V2 = "noble-optb-base-olean-stage-manifest/v2",
     BASE_OLEAN_MANIFEST_FILE = "base-oleans-manifest.json",
     ENV_NOBLE_PCC_BASE_OLEANS_DIR = "NOBLE_PCC_BASE_OLEANS_DIR",
-    PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_RFC8439 = "36f1a7d56d035dcf0e936ed7d1f833b848c0907ca4798482883bb31f1c8949c6",
-    PINNED_RELEASE_SOURCE_CLOSURE_NOBLE_BASE_DEFS = "778434c4bb56558fb3bdb7d8e6be140f3143f198fbf289477b71f9cfe184b952"
+    PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_RFC8439 =
+        "36f1a7d56d035dcf0e936ed7d1f833b848c0907ca4798482883bb31f1c8949c6",
+    PINNED_RELEASE_SOURCE_CLOSURE_NOBLE_BASE_DEFS =
+        "778434c4bb56558fb3bdb7d8e6be140f3143f198fbf289477b71f9cfe184b952"
 );
 macro_rules! oe {
     ($s:literal) => {
@@ -119,9 +118,6 @@ impl Cl {
             PINNED_RELEASE_SOURCE_CLOSURE_NOBLE_BASE_DEFS,
         ][self as usize]
     }
-    const fn pcb(self) -> SS {
-        self.pinned_source_closure_blake3()
-    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BaseOleanCachePolicy {
@@ -184,7 +180,7 @@ impl RawM {
             cache_key: k.into(),
             lean_binary_sha256: tc.lean_binary_sha256().into(),
             libleanshared_sha256: tc.libleanshared_sha256().into(),
-            base_closure_blake3: cl.pcb().into(),
+            base_closure_blake3: cl.pinned_source_closure_blake3().into(),
             olean_sha256: sha.clone(),
             olean_blake3: Some(b3),
             manifest_blake3: S::new(),
@@ -194,14 +190,14 @@ impl RawM {
     }
 }
 #[derive(Debug)]
-#[doc = "```compile_fail,E0451\nuse std::collections::BTreeMap; use noble_pcc::release::{BaseOleanClosure, BaseOleanStageMode, BaseOleanStageSource, VerifiedBaseOleanStage}; fn forge() -> VerifiedBaseOleanStage { VerifiedBaseOleanStage { staged_dir: todo!(), closure: BaseOleanClosure::StoreWorld, cache_key: String::new(), source: BaseOleanStageSource::CacheHit, stage_mode: BaseOleanStageMode::ZeroCopyHardlinked, olean_sha256: BTreeMap::new() } }\n```"]
+#[doc = "```compile_fail,E0451\nuse std::collections::BTreeMap; use noble_pcc::release::{BaseOleanClosure, BaseOleanStageMode, BaseOleanStageSource, VerifiedBaseOleanStage}; fn forge() -> VerifiedBaseOleanStage { VerifiedBaseOleanStage { staged_dir: todo!(), c: BaseOleanClosure::StoreWorld, k: String::new(), s: BaseOleanStageSource::CacheHit, m: BaseOleanStageMode::ZeroCopyHardlinked, h: BTreeMap::new() } }\n```"]
 pub struct VerifiedBaseOleanStage {
     staged_dir: EphemeralPrivateDir,
-    closure: Cl,
-    cache_key: S,
-    source: Src,
-    stage_mode: SM,
-    olean_sha256: SMap,
+    c: Cl,
+    k: S,
+    s: Src,
+    m: SM,
+    h: SMap,
 }
 fn dbg_io(e: impl Debug) -> Den {
     dn(E_IO, format!("{e:?}"))
@@ -221,8 +217,12 @@ fn b3h(b: &[u8]) -> S {
 fn oln(m: &str) -> S {
     format!("{m}.olean")
 }
-fn skey(tc: &Tc, cl: Cl) -> S {
-    compute_base_olean_stage_cache_key(tc.lean_binary_sha256(), tc.libleanshared_sha256(), cl.pcb())
+fn ckey(tc: &Tc, cl: Cl) -> S {
+    compute_base_olean_stage_cache_key(
+        tc.lean_binary_sha256(),
+        tc.libleanshared_sha256(),
+        cl.pinned_source_closure_blake3(),
+    )
 }
 fn par_map<T: Sync, U: Send>(xs: &[T], code: SS, f: impl Fn(&T) -> RRes<U> + Sync) -> RRes<V<U>> {
     thread::scope(|s| {
@@ -286,16 +286,16 @@ fn audit_meta(p: &Path) -> RRes<bool> {
         )
     })
 }
-fn chk_dig(p: &Path, act: &str, exp: &str) -> RRes<()> {
-    ensure_dn!(act == exp, oe!("OLEAN_TAMPERED"), "{}", p.display());
-    Ok(())
-}
 fn stage_one(src: &Path, dst: &Path, esha: &str, eb3: O<&str>) -> RRes<(SM, S)> {
+    let chk = |p: &Path, act: &str, exp: &str| {
+        ensure_dn!(act == exp, oe!("OLEAN_TAMPERED"), "{}", p.display());
+        Ok(())
+    };
     let cb = |p: &Path, b: &[u8]| -> RRes<S> {
         let b3 = b3h(b);
         match eb3 {
-            Some(e) => chk_dig(p, &b3, e)?,
-            None => chk_dig(p, &sha256_hex(b), esha)?,
+            Some(e) => chk(p, &b3, e)?,
+            None => chk(p, &sha256_hex(b), esha)?,
         }
         Ok(b3)
     };
@@ -313,7 +313,7 @@ fn stage_one(src: &Path, dst: &Path, esha: &str, eb3: O<&str>) -> RRes<(SM, S)> 
             )?;
             ensure_err!(n <= MAX_OL, pe(E_IO, dst, "big"));
             let a = h.finalize().to_hex().to_string();
-            chk_dig(dst, &a, exp)?;
+            chk(dst, &a, exp)?;
             a
         } else {
             cb(dst, &read_reg(dst, MAX_OL, E_IO)?)?
@@ -334,12 +334,6 @@ pub fn compute_base_olean_stage_cache_key(l: &str, ll: &str, c: &str) -> S {
     .to_hex()
     .to_string()
 }
-fn write_ro_map(d: &Path, fs: &Bm<S, V<u8>>) -> RRes<()> {
-    for (f, b) in fs {
-        write_ro(&d.join(f), b)?;
-    }
-    Ok(())
-}
 fn vpol(cl: Cl) -> RRes<u32> {
     Ok(verify_base_stage_policy_witness(
         DM,
@@ -349,7 +343,7 @@ fn vpol(cl: Cl) -> RRes<u32> {
         LN,
         false,
         cl.modules().len(),
-        decode_hex_32(cl.pcb(), "base_closure_blake3")?,
+        decode_hex_32(cl.pinned_source_closure_blake3(), "b")?,
     )
     .map_err(|c| dn(oe!("POLICY_INVALID"), format!("{c}")))?
     .dir_mode())
@@ -358,10 +352,21 @@ impl Vbos {
     pub fn path(&self) -> &Path {
         self.staged_dir.path()
     }
-    getters!(copy closure: Cl; str cache_key: &str; copy source: Src; copy stage_mode: SM; ref olean_sha256: SMap;);
+    getters!(
+        copy [closure => c]: Cl;
+        str [cache_key => k];
+        copy [source => s]: Src;
+        copy [stage_mode => m]: SM;
+        ref [olean_sha256 => h]: SMap;
+    );
     fn load_dir(dir: &Path, tc: &Tc, cl: Cl, up_v1: bool) -> RRes<Self> {
         ensure_dn!(lstat(dir, E_MS)?.is_dir(), E_MS, "dir");
-        let (mods, ekey, mut act) = (cl.modules(), skey(tc, cl), BTreeSet::new());
+        let (pcb, mods, ekey, mut act) = (
+            cl.pinned_source_closure_blake3(),
+            cl.modules(),
+            ckey(tc, cl),
+            BTreeSet::new(),
+        );
         let exp: BTreeSet<_> = mods.iter().map(|m| oln(m)).chain([MF.into()]).collect();
         for er in per(fs::read_dir(dir), E_IO, dir)? {
             let ent = per(er, E_IO, dir)?;
@@ -399,17 +404,18 @@ impl Vbos {
             blake3_map_len: raw.olean_blake3.as_ref().map_or(0, Bm::len),
             lean_sha256_matches: raw.lean_binary_sha256 == tc.lean_binary_sha256(),
             libleanshared_sha256_matches: raw.libleanshared_sha256 == tc.libleanshared_sha256(),
-            base_closure_matches: raw.base_closure_blake3 == cl.pcb(),
+            base_closure_matches: raw.base_closure_blake3 == pcb,
             cache_key_matches: raw.cache_key == ekey,
             manifest_blake3_matches: raw.manifest_blake3 == raw.digest(),
         })
         .map_err(|e| {
+            use CErr::*;
             dn(
                 match e {
-                    CErr::InvalidManifestSchema | CErr::ModuleCountMismatch => E_MI,
-                    CErr::ToolchainMismatch => oe!("TOOLCHAIN_MISMATCH"),
-                    CErr::ClosureMismatch => oe!("CLOSURE_MISMATCH"),
-                    CErr::CacheKeyMismatch => oe!("KEY_MISMATCH"),
+                    InvalidManifestSchema | ModuleCountMismatch => E_MI,
+                    ToolchainMismatch => oe!("TOOLCHAIN_MISMATCH"),
+                    ClosureMismatch => oe!("CLOSURE_MISMATCH"),
+                    CacheKeyMismatch => oe!("KEY_MISMATCH"),
                     _ => oe!("MANIFEST_MISMATCH"),
                 },
                 format!("{e:?}"),
@@ -419,8 +425,7 @@ impl Vbos {
             .parent()
             .and_then(|p| Eph::create_in(p, "base-stage").ok())
             .map_or_else(|| Eph::create("base-stage"), Ok)?;
-        let (os, ob) = (raw.olean_sha256, raw.olean_blake3);
-        let (mut hl, mut b3m) = (true, Bm::new());
+        let (os, ob, mut hl, mut b3m) = (raw.olean_sha256, raw.olean_blake3, true, Bm::new());
         for (f, h, b3) in par_map(mods, E_IO, |&m| {
             let f = oln(m);
             let es = os.get(&f).ok_or_else(|| dn(E_MI, &f))?;
@@ -437,39 +442,40 @@ impl Vbos {
         let dm = vpol(cl)?;
         chmod(sd.path(), dm)?;
         if ver != MVer::V2WithBlake3 && up_v1 {
-            let is_d = || lstat(dir, E_IO).is_ok_and(|x| x.is_dir());
-            if let (Ok(j), Some(par)) = (
-                serde_json::to_vec_pretty(&RawM::v2(&ekey, tc, cl, &os, b3m)),
-                dir.parent().filter(|_| is_d()),
-            ) {
-                if let Ok(td) = Eph::create_in(par, "manifest-upgrade") {
-                    let tmp = td.path().join(MF);
-                    if write_ro(&tmp, &j).is_ok() && is_d() && chmod(dir, 0o700).is_ok() {
-                        if fs::rename(&tmp, dir.join(MF)).is_err() {
-                            let _ = fs::remove_file(&tmp);
-                        }
-                        let _ = chmod(dir, dm);
-                    } else {
+            let _ = (|| -> O<()> {
+                let is_d = || lstat(dir, E_IO).is_ok_and(|x| x.is_dir());
+                let j = serde_json::to_vec_pretty(&RawM::v2(&ekey, tc, cl, &os, b3m)).ok()?;
+                let td =
+                    Eph::create_in(dir.parent().filter(|_| is_d())?, "manifest-upgrade").ok()?;
+                let tmp = td.path().join(MF);
+                if write_ro(&tmp, &j).is_ok() && is_d() && chmod(dir, 0o700).is_ok() {
+                    if fs::rename(&tmp, dir.join(MF)).is_err() {
                         let _ = fs::remove_file(&tmp);
                     }
+                    let _ = chmod(dir, dm);
                 }
-            }
+                Some(())
+            })();
         }
         Ok(Self {
             staged_dir: sd,
-            closure: cl,
-            cache_key: ekey,
-            source: Src::CacheHit,
-            stage_mode: if hl {
+            c: cl,
+            k: ekey,
+            s: Src::CacheHit,
+            m: if hl {
                 SM::ZeroCopyHardlinked
             } else {
                 SM::PrivateCopyFallback
             },
-            olean_sha256: os,
+            h: os,
         })
     }
     pub fn load_or_build(tc: &Tc, pdir: &Path, cl: Cl, pol: CP) -> RRes<Self> {
-        let (mods, key) = (cl.modules(), skey(tc, cl));
+        let (pcb, mods, key) = (
+            cl.pinned_source_closure_blake3(),
+            cl.modules(),
+            ckey(tc, cl),
+        );
         let pre = |r: &Path| {
             let kp = r.join(&key);
             ex(&kp)
@@ -509,7 +515,7 @@ impl Vbos {
             ch.u64(b.len() as u64);
             ch.raw(blake3::hash(b).as_bytes());
         }
-        ensure_dn!(ch.hex() == cl.pcb(), oe!("SOURCE_CLOSURE_MISMATCH"), "c");
+        ensure_dn!(ch.hex() == pcb, oe!("SOURCE_CLOSURE_MISMATCH"), "c");
         let work = Eph::create("base-build")?;
         let (src_s, out_d) = (
             mk_sub(work.path(), "src_snapshot", 0o700)?,
@@ -518,7 +524,9 @@ impl Vbos {
         verify_base_stage_permissions(DM, FM).map_err(dbg_io)?;
         sc::validate_staged_lean_path_order(&[Lpk::OutOleanDir]).map_err(dbg_io)?;
         verify_staged_lean_path_order(OI, BI, LN, false).map_err(dbg_io)?;
-        write_ro_map(&src_s, &in_mem)?;
+        let write_map =
+            |d: &Path, m: &Bm<S, V<u8>>| m.iter().try_for_each(|(f, b)| write_ro(&d.join(f), b));
+        write_map(&src_s, &in_mem)?;
         chmod(&src_s, DM)?;
         for &wave in cl.compile_waves() {
             par_map(wave, E_CF, |&m| {
@@ -538,12 +546,12 @@ impl Vbos {
                     m,
                 )?;
                 ensure_dn!(
-                    o.success && o.exit_code == Some(0),
+                    o.0 && o.1 == Some(0),
                     E_CF,
                     "`{m}` ({:?}): {}\n{}",
-                    o.exit_code,
-                    o.stdout,
-                    o.stderr
+                    o.1,
+                    o.2,
+                    o.3
                 );
                 Ok(())
             })?;
@@ -558,7 +566,7 @@ impl Vbos {
         }
         let dm = vpol(cl)?;
         let seal = |d: &Path, m: O<&RawM>| -> RRes<()> {
-            write_ro_map(d, &ol)?;
+            write_map(d, &ol)?;
             if let Some(m) = m {
                 write_ro(
                     &d.join(MF),
@@ -579,10 +587,7 @@ impl Vbos {
             0o700,
         )
         .map_err(|e| dn(E_IO, e.message))?;
-        if let Err(err) = seal(&tmp, Some(&RawM::v2(&key, tc, cl, &osha, ob3))) {
-            rm_tree(&tmp);
-            return Err(err);
-        }
+        seal(&tmp, Some(&RawM::v2(&key, tc, cl, &osha, ob3))).inspect_err(|_| rm_tree(&tmp))?;
         if let Err(e) = fs::rename(&tmp, &kdir) {
             rm_tree(&tmp);
             ensure_err!(ex(&kdir), pe(E_IO, &kdir, e));
@@ -591,11 +596,11 @@ impl Vbos {
         seal(sd.path(), None)?;
         Ok(Self {
             staged_dir: sd,
-            closure: cl,
-            cache_key: key,
-            source: Src::ColdBuilt,
-            stage_mode: SM::PrivateCopyFallback,
-            olean_sha256: osha,
+            c: cl,
+            k: key,
+            s: Src::ColdBuilt,
+            m: SM::PrivateCopyFallback,
+            h: osha,
         })
     }
 }

@@ -1,4 +1,4 @@
-use crate::{npkg_v3::map_v3_err, req_wc, wc_getters, werr, WRes, WitnessCheckError};
+use crate::{cs, npkg_v3::map_v3_err, req_wc, werr, WRes, WitnessCheckError};
 use noble_pcc::release::option_b_sandbox::run_pinned_con_ron_ndjson_bytes;
 use noble_verify_core::{binary_delta_export::*, npkg_v3_core::*, option_b_dag::*};
 use serde_json::{json, Value};
@@ -7,24 +7,27 @@ type S = String;
 type U = usize;
 type O<T> = Option<T>;
 type V<T> = Vec<T>;
-pub const E_CON_RON_BACKSTOP_NOT_FOUND: &str = "E_CON_RON_BACKSTOP_NOT_FOUND";
-pub const E_CON_RON_BACKSTOP_REJECTED: &str = "E_CON_RON_BACKSTOP_REJECTED";
-pub const E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED: &str = "E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED";
+cs!(pub
+    E_CON_RON_BACKSTOP_NOT_FOUND = "E_CON_RON_BACKSTOP_NOT_FOUND",
+    E_CON_RON_BACKSTOP_REJECTED = "E_CON_RON_BACKSTOP_REJECTED",
+    E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED = "E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED"
+);
 pub const DEFAULT_CON_RON_BACKSTOP_TIMEOUT_MS: u64 = 120_000;
 #[derive(Debug)]
-pub struct ConRonVerifiedAdmitted<'a> {
-    admitted: NpkgV3Admitted<'a>,
-    con_ron_sha256: S,
-    symbol_con_ron_decls: V<(S, U)>,
-}
+pub struct ConRonVerifiedAdmitted<'a>(NpkgV3Admitted<'a>, S, V<(S, U)>);
 impl<'a> ConRonVerifiedAdmitted<'a> {
     pub const fn admitted(&self) -> &NpkgV3Admitted<'a> {
-        &self.admitted
+        &self.0
     }
     pub fn into_admitted(self) -> NpkgV3Admitted<'a> {
-        self.admitted
+        self.0
     }
-    wc_getters!(str [con_ron_sha256]; slice [symbol_con_ron_decls: (S, U)];);
+    pub fn con_ron_sha256(&self) -> &str {
+        &self.1
+    }
+    pub fn symbol_con_ron_decls(&self) -> &[(S, U)] {
+        &self.2
+    }
 }
 fn rerr(m: impl std::fmt::Display) -> WitnessCheckError {
     werr(E_CON_RON_BACKSTOP_RECONSTRUCT_FAILED, m.to_string())
@@ -49,13 +52,12 @@ fn find_con_ron_bin(explicit: O<&Path>) -> WRes<PathBuf> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
     }
-    let mut dirs = vec![];
     let env = |k| {
         std::env::var_os(k)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     };
-    dirs.extend(env("NOBLE_LEAN_BIN_DIR"));
+    let mut dirs: V<_> = env("NOBLE_LEAN_BIN_DIR").into_iter().collect();
     if let Some(p) = env("NOBLE_TOOLCHAIN_DIR") {
         dirs.extend([p.join("bin"), p]);
     }
@@ -94,31 +96,30 @@ pub fn reconstruct_ndjson_from_base_and_nld1(base: &[u8], nld1: &[u8]) -> WRes<(
         vec![0u64],
         V::with_capacity(delta.exprs().len()),
     );
+    let mut em_id = |k0: &str, id: u64, k: &str, v: Value, dst: &mut V<u64>| -> WRes {
+        emit(&mut out, &json!({k0: id, k: v}))?;
+        dst.push(id);
+        Ok(())
+    };
     for (o, &e) in delta.names().iter().enumerate() {
-        let id = mx[0] + 1 + o as u64;
         let (k, v) = match e {
-            DN::Str { parent, str_idx } => {
-                let s = delta
-                    .strings()
-                    .get(str_idx as U)
-                    .ok_or_else(|| rerr("str"))?;
-                ("str", json!({"pre": gid(&nids, parent)?, "str": s}))
-            }
+            DN::Str { parent, str_idx } => (
+                "str",
+                json!({"pre": gid(&nids, parent)?, "str": delta.strings().get(str_idx as U).ok_or_else(|| rerr("str"))?}),
+            ),
             DN::Num { parent, val } => ("num", json!({"pre": gid(&nids, parent)?, "i": val})),
         };
-        emit(&mut out, &json!({"in": id, k: v}))?;
-        nids.push(id);
+        em_id("in", mx[0] + 1 + o as u64, k, v, &mut nids)?;
     }
     for (o, &lv) in delta.levels().iter().enumerate() {
-        let (id, gl) = (mx[1] + 1 + o as u64, |a| gid(&lids, a));
+        let gl = |a| gid(&lids, a);
         let (k, v) = match lv {
             DL::Succ(a) => ("succ", json!(gl(a)?)),
             DL::Max(a, b) => ("max", json!([gl(a)?, gl(b)?])),
             DL::IMax(a, b) => ("imax", json!([gl(a)?, gl(b)?])),
             DL::Param(n) => ("param", json!(gid(&nids, n)?)),
         };
-        emit(&mut out, &json!({"il": id, k: v}))?;
-        lids.push(id);
+        em_id("il", mx[1] + 1 + o as u64, k, v, &mut lids)?;
     }
     let bi = |c: u8| {
         ["default", "implicit", "strictImplicit", "instImplicit"]
@@ -132,7 +133,7 @@ pub fn reconstruct_ndjson_from_base_and_nld1(base: &[u8], nld1: &[u8]) -> WRes<(
         |x: u32| delta.strings()[x as U].as_str(),
     );
     for (o, ex) in delta.exprs().iter().enumerate() {
-        let (id, ei) = (mx[2] + 1 + o as u64, |x: u32| eids[x as U]);
+        let ei = |x: u32| eids[x as U];
         let bnd = |n, b, ty, body| json!({"name": ni(n), "type": ei(ty), "body": ei(body), "binderInfo": bi(b)});
         let (k, v) = match *ex {
             DE::BVar(v) => ("bvar", json!(v)),
@@ -177,8 +178,7 @@ pub fn reconstruct_ndjson_from_base_and_nld1(base: &[u8], nld1: &[u8]) -> WRes<(
                 json!({"typeName": ni(tn), "idx": idx, "struct": ei(se)}),
             ),
         };
-        emit(&mut out, &json!({"ie": id, k: v}))?;
-        eids.push(id);
+        em_id("ie", mx[2] + 1 + o as u64, k, v, &mut eids)?;
     }
     let (ei, mn, decls) = (
         |x: u32| eids[x as U],
@@ -243,35 +243,16 @@ pub fn reconstruct_ndjson_from_base_and_nld1(base: &[u8], nld1: &[u8]) -> WRes<(
                             is_reflexive: ix,
                             num_nested: nn,
                         } if all.contains(&o.name) => types.push(jd!(
-                            s onm, olp, oty, "numParams": np, "numIndices": ni0, "all": mn(oa),
+                            s onm, olp, oty,
+                            "numParams": np, "numIndices": ni0, "all": mn(oa),
                             "ctors": mn(oc), "numNested": nn, "isRec": ir, "isReflexive": ix
                         )),
-                        DD::Ctor {
-                            induct,
-                            cidx,
-                            num_params: np,
-                            num_fields: nf,
-                        } if all.contains(induct) => ctors.push(jd!(
-                            s onm, olp, oty, "induct": ni(*induct), "cidx": cidx,
-                            "numParams": np, "numFields": nf
-                        )),
-                        DD::Rec {
-                            all: ra,
-                            num_params: np,
-                            num_indices: ni0,
-                            num_motives: nmv,
-                            num_minors: nmn,
-                            rules,
-                            k,
-                        } if ra == all => {
-                            let rj: V<_> = rules
-                                .iter()
-                                .map(|r| json!({"ctor": ni(r.ctor), "nfields": r.nfields, "rhs": ei(r.rhs)}))
-                                .collect();
-                            recs.push(jd!(
-                                s onm, olp, oty, "all": mn(ra), "numParams": np, "numIndices": ni0,
-                                "numMotives": nmv, "numMinors": nmn, "rules": rj, "k": k
-                            ));
+                        DD::Ctor { induct, cidx, num_params: np, num_fields: nf } if all.contains(induct) => {
+                            ctors.push(jd!(s onm, olp, oty, "induct": ni(*induct), "cidx": cidx, "numParams": np, "numFields": nf))
+                        }
+                        DD::Rec { all: ra, num_params: np, num_indices: ni0, num_motives: nmv, num_minors: nmn, rules, k } if ra == all => {
+                            let rj: V<_> = rules.iter().map(|r| json!({"ctor": ni(r.ctor), "nfields": r.nfields, "rhs": ei(r.rhs)})).collect();
+                            recs.push(jd!(s onm, olp, oty, "all": mn(ra), "numParams": np, "numIndices": ni0, "numMotives": nmv, "numMinors": nmn, "rules": rj, "k": k))
                         }
                         _ => continue,
                     }
@@ -327,12 +308,7 @@ pub fn verify_npkg_v3_with_con_ron_backstop<'a>(
     ov: O<&Path>,
     to_ms: u64,
 ) -> WRes<ConRonVerifiedAdmitted<'a>> {
-    let admitted = verify_npkg_v3_and_admit(npkg, auth, pol).map_err(map_v3_err)?;
-    let (con_ron_sha256, symbol_con_ron_decls) =
-        replay_v3_symbols_with_con_ron(admitted.view().structure(), base, ov, to_ms)?;
-    Ok(ConRonVerifiedAdmitted {
-        admitted,
-        con_ron_sha256,
-        symbol_con_ron_decls,
-    })
+    let adm = verify_npkg_v3_and_admit(npkg, auth, pol).map_err(map_v3_err)?;
+    let (sha, ds) = replay_v3_symbols_with_con_ron(adm.view().structure(), base, ov, to_ms)?;
+    Ok(ConRonVerifiedAdmitted(adm, sha, ds))
 }

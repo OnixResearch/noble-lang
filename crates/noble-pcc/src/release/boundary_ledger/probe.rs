@@ -15,9 +15,12 @@ fn rs<'a>(v: &'a Jv, k: &str) -> RRes<&'a str> {
 fn ru(v: &Jv, k: &str) -> RRes<u64> {
     v[k].as_u64().ok_or_else(|| dn(E_VR, k))
 }
-fn rb(v: &Jv, k: &str) -> RRes<bool> {
-    v[k].as_bool().ok_or_else(|| dn(E_VR, k))
-}
+const K_SMT: &str = "smt_rung_winner_obligations";
+const K_TOT: &str = "total_obligations";
+const K_PASS: &str = "passed_obligations";
+const K_FAIL: &str = "failed_obligations";
+const K_AOB: &str = "audited_verified_obligations_count";
+const K_AFN: &str = "audited_verified_functions_count";
 impl VermilionCoreBoundarySummary {
     pub fn none_reported() -> Self {
         Self {
@@ -33,7 +36,11 @@ impl VermilionCoreBoundarySummary {
         }
     }
     pub fn from_vermilion_probe_json(raw: &str) -> RRes<Self> {
-        let ev = |m: &str| dn(E_VR, m);
+        let (ev, rb, eq) = (
+            |m: &str| dn(E_VR, m),
+            |v: &Jv, k: &str| v[k].as_bool().ok_or_else(|| dn(E_VR, k)),
+            |o: &Jv, val: Jv, ks: &[&str]| ks.iter().all(|k| o[*k] == val),
+        );
         let v = parse_strict_json_mapped(raw, E_VR, E_VR, "v", ReleaseDenial::new)?;
         vr(rs(&v, "schema")? == VERMILION_CORE_PROBE_SCHEMA, "s")?;
         let (st, full) = (
@@ -54,7 +61,7 @@ impl VermilionCoreBoundarySummary {
         let mods = v["modules"].as_array().ok_or_else(|| ev("m"))?;
         let (pst, r_smt, r_ok) = (
             rs(pr, "status")?.to_string(),
-            ru(pr, "smt_rung_winner_obligations")?,
+            ru(pr, K_SMT)?,
             rb(ros, "complete")?,
         );
         vr(
@@ -71,53 +78,65 @@ impl VermilionCoreBoundarySummary {
             Ok(ns)
         };
         let ml = Some(mods.len() as u64);
-        let wcl_z = [
-            "frontend_exit_code",
-            "lowering_exit_code",
-            "refused_functions",
-        ];
-        let full_ok = !full
-            || (r_ok
-                && sum["modules_coverage_ok"].as_u64() == ml
-                && st == "fully_verified_lean4_kernel_checked"
-                && v["audit_passed"] == true
-                && v["vermilion_toolchain"]["toolchain_ready"] == true
-                && wcl_z.iter().all(|k| wcl[*k] == 0)
-                && wcl["lowered_functions"].as_u64().unwrap_or(0) > 0);
-        vr(sum["target_modules"].as_u64() == ml && full_ok, "u")?;
+        vr(
+            sum["target_modules"].as_u64() == ml
+                && (!full
+                    || (r_ok
+                        && sum["modules_coverage_ok"].as_u64() == ml
+                        && st == "fully_verified_lean4_kernel_checked"
+                        && v["audit_passed"] == true
+                        && v["vermilion_toolchain"]["toolchain_ready"] == true
+                        && eq(
+                            wcl,
+                            0.into(),
+                            &[
+                                "frontend_exit_code",
+                                "lowering_exit_code",
+                                "refused_functions",
+                            ],
+                        )
+                        && wcl["lowered_functions"].as_u64().unwrap_or(0) > 0)),
+            "u",
+        )?;
         let (mut zsmt, mut names, mut p_smt, mut p_tot, mut p_aud, mut fns) =
             (BTreeSet::new(), BTreeSet::new(), 0u64, 0u64, 0u64, 0u64);
         let add = |x: u64, y| x.checked_add(y).ok_or_else(|| ev("o"));
-        let z0 = [
-            "lowering_exit_code",
-            "gen_exit_code",
-            "check_exit_code",
-            "audit_exit_code",
-            "refused_functions",
-        ];
         for m in mods {
             let (mn, smt, tot, aud, cnt) = (
                 rs(m, "module")?,
-                ru(m, "smt_rung_winner_obligations")?,
-                ru(m, "total_obligations")?,
-                ru(m, "audited_verified_obligations_count")?,
-                ru(m, "audited_verified_functions_count")?,
+                ru(m, K_SMT)?,
+                ru(m, K_TOT)?,
+                ru(m, K_AOB)?,
+                ru(m, K_AFN)?,
             );
             vr(names.insert(mn.into()), "d")?;
             (p_tot, p_aud, fns) = (add(p_tot, tot)?, add(p_aud, aud)?, add(fns, cnt)?);
-            vr(!full || m["coverage_ok"] == true, "c")?;
-            if m["coverage_ok"] == true {
+            let cov = m["coverage_ok"] == true;
+            vr(!full || cov, "c")?;
+            if cov {
                 vr(
-                    m["audit_passed"] == true
-                        && m["failed_obligations"] == 0
+                    eq(m, true.into(), &["audit_passed", "check_complete"])
                         && cnt > 0
                         && cnt <= tot
                         && aud == tot
-                        && m["passed_obligations"] == tot
-                        && m["check_complete"] == true
-                        && m["lowered_functions"] == cnt
-                        && m["functions_with_obligations"] == cnt
-                        && z0.iter().all(|k| m[*k] == 0)
+                        && m[K_PASS] == tot
+                        && eq(
+                            m,
+                            cnt.into(),
+                            &["lowered_functions", "functions_with_obligations"],
+                        )
+                        && eq(
+                            m,
+                            0.into(),
+                            &[
+                                K_FAIL,
+                                "lowering_exit_code",
+                                "gen_exit_code",
+                                "check_exit_code",
+                                "audit_exit_code",
+                                "refused_functions",
+                            ],
+                        )
                         && m["refusals"].as_array().is_some_and(Vec::is_empty),
                     "phase evidence",
                 )?;
@@ -142,13 +161,13 @@ impl VermilionCoreBoundarySummary {
         }
         let sps = VERMILION_SOLVER_PROVENANCE_STATUSES;
         vr(
-            (!full || ru(sum, "failed_obligations")? == 0)
-                && fns == ru(sum, "audited_verified_functions_count")?
+            (!full || ru(sum, K_FAIL)? == 0)
+                && fns == ru(sum, K_AFN)?
                 && rset("expected")? == names
                 && rset("reported")? == names
                 && r_smt == p_smt
-                && ru(sum, "total_obligations")? == p_tot
-                && ru(sum, "audited_verified_obligations_count")? == p_aud
+                && ru(sum, K_TOT)? == p_tot
+                && ru(sum, K_AOB)? == p_aud
                 && !(pst == sps[1] && (z3 != Some(true) || p_smt == 0))
                 && !(pst == sps[0]
                     && (z3.is_some()
@@ -157,7 +176,7 @@ impl VermilionCoreBoundarySummary {
                         || mods.is_empty()
                         || zsmt.len() != mods.len()))
                 && !(pst == sps[2] && (z3.is_some() || p_smt != 0)),
-            "failed_obligations",
+            K_FAIL,
         )?;
         let out = Self {
             status: st,
@@ -166,7 +185,7 @@ impl VermilionCoreBoundarySummary {
             solver_provenance_status: pst,
             zero_smt_discharge_modules: zsmt.into_iter().collect(),
             total_obligations: p_tot,
-            passed_obligations: ru(sum, "passed_obligations")?,
+            passed_obligations: ru(sum, K_PASS)?,
             audited_verified_functions: fns,
             audited_verified_obligations: p_aud,
         };

@@ -1,13 +1,13 @@
 use super::{
-    check::*, custody::*, dn, hex32, option_b_sandbox::PINNED_PERMITTED_AXIOM_MERKLE_PINS,
-    receipt::*, spec_manifest::VerifiedSpecProfileManifest as Man, RRes,
+    check::*, chk, chks, custody::*, dn, hex32,
+    option_b_sandbox::PINNED_PERMITTED_AXIOM_MERKLE_PINS, receipt::*,
+    spec_manifest::VerifiedSpecProfileManifest as Man, RRes,
 };
 use crate::strict_json::{parse_strict_json_as, parse_strict_json_mapped};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 mod probe;
-macro_rules! pc { ($($n:ident = $v:expr),+) => { $(pub const $n: SS = $v;)+ }; }
-pc!(
+cs!(pub
     BOUNDARY_LEDGER_SCHEMA = "noble-boundary-ledger/v1",
     BOUNDARY_LEDGER_DIGEST_DOMAIN = "noble-boundary-ledger/v1",
     OFFLINE_BOUNDARY_AUDIT_SCHEMA = "noble-boundary-audit-offline/v1",
@@ -18,7 +18,6 @@ pub const VERMILION_SOLVER_PROVENANCE_STATUSES: [SS; 3] = [
     "measured_smt_discharge",
     "unknown",
 ];
-macro_rules! ecodes { ($($a:ident = $c:ident),+) => { $(pub const $c: SS = stringify!($c); const $a: SS = $c;)+ }; }
 ecodes!(
     E_IJ = E_BOUNDARY_LEDGER_INVALID_JSON,
     E_DK = E_BOUNDARY_LEDGER_DUPLICATE_JSON_KEY,
@@ -33,7 +32,6 @@ ecodes!(
     _E_VR = E_BOUNDARY_LEDGER_VERMILION_REPORT_INVALID
 );
 const OPTB_K: SS = "option_b_verified_export";
-macro_rules! ta { ($($a:ident = $t:ty),+) => { $(type $a = $t;)+ }; }
 type O<T> = Option<T>;
 type V<T> = Vec<T>;
 type Bldi<'a> = BoundaryLedgerDigestInput<'a>;
@@ -45,18 +43,12 @@ ta!(
     Bound = ClaimBoundLedgerContext, Bal = BoundaryAuditLedger, Vbl = VerifiedBoundaryLedger,
     Obar = OfflineBoundaryAuditReport, Den = ReleaseDenial
 );
-macro_rules! jstruct {
-    (j $v:vis struct $n:ident { $($($(#[$m:meta])* $f:ident),+ : $t:ty;)+ }) => {
+macro_rules! jst {
+    ($v:vis $n:ident { $($($(#[$m:meta])* $f:ident),+ : $t:ty;)+ }) => {
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
         $v struct $n { $($($(#[$m])* $v $f: $t,)+)+ }
     };
-    ($(#[$a:meta])* $v:vis struct $n:ident $(<$l:lifetime>)? { $($fv:vis $($f:ident),+ : $t:ty;)+ }) => {
-        $(#[$a])* $v struct $n $(<$l>)? { $($($fv $f: $t,)+)+ }
-    };
-}
-fn ok_or(ok: bool, c: SS) -> RRes<()> {
-    ok.then_some(()).ok_or_else(|| dn(c, c))
 }
 fn chk_ax(axs: &[S]) -> RRes<V<S>> {
     let mut s = BTreeSet::new();
@@ -67,7 +59,7 @@ fn chk_ax(axs: &[S]) -> RRes<V<S>> {
     Ok(s.into_iter().collect())
 }
 fn chk_tk(tm: &str, st: u64, cr: bool, par: bool) -> RRes<()> {
-    ok_or(
+    chk(
         tm == RELEASE_TRUST_MODEL && st == RELEASE_NANODA_STACK_BYTES && cr && par,
         E_RM,
     )
@@ -75,9 +67,13 @@ fn chk_tk(tm: &str, st: u64, cr: bool, par: bool) -> RRes<()> {
 macro_rules! vtier {
     ($($v:ident = $s:literal),+) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-        pub enum VerificationTier { $(#[serde(rename = $s)] $v,)+ }
+        pub enum VerificationTier {
+            $(#[serde(rename = $s)] $v,)+
+        }
         impl Vt {
-            pub const fn as_str(self) -> SS { [$($s),+][self as usize] }
+            pub const fn as_str(self) -> SS {
+                [$($s),+][self as usize]
+            }
         }
     };
 }
@@ -87,12 +83,8 @@ vtier!(
     T2PortableBytecode = "T2_PORTABLE_BYTECODE",
     T3AccelIr = "T3_ACCEL_IR"
 );
-jstruct!(j pub struct FourLayerIdentity {
-    spec_id, contract_id, abi_id, artifact_blake3, ssa_blake3: S;
-});
-jstruct!(j pub struct PinnedAxiomEntry {
-    axiom, merkle_pin_blake3: S;
-});
+jst!(pub FourLayerIdentity { spec_id, contract_id, abi_id, artifact_blake3, ssa_blake3: S; });
+jst!(pub PinnedAxiomEntry { axiom, merkle_pin_blake3: S; });
 pub fn compiled_in_permitted_axiom_entries() -> V<Pax> {
     PINNED_PERMITTED_AXIOM_MERKLE_PINS
         .iter()
@@ -102,7 +94,7 @@ pub fn compiled_in_permitted_axiom_entries() -> V<Pax> {
         })
         .collect()
 }
-jstruct!(j pub struct ProvenObligation {
+jst!(pub ProvenObligation {
     claim_id, subject_kind, target_theorem, trust_model, verification_depth, receipt_blake3: S;
     #[serde(default, skip_serializing_if = "Option::is_none")]
     statement_authority: O<S>;
@@ -110,20 +102,14 @@ jstruct!(j pub struct ProvenObligation {
     con_ron_passed, leanchecker_paranoid_passed, preflight_checked: bool;
     manifest_blake3: O<S>;
 });
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VermilionCoreBoundarySummary {
-    pub status: S,
-    pub all_target_modules_fully_verified: bool,
-    pub z3_used_for_lean_verified_obligations: O<bool>,
-    pub solver_provenance_status: S,
-    pub zero_smt_discharge_modules: V<S>,
-    pub total_obligations: u64,
-    pub passed_obligations: u64,
-    pub audited_verified_functions: u64,
-    pub audited_verified_obligations: u64,
-}
-jstruct!(j pub struct ResidualTcbDisclosure {
+jst!(pub VermilionCoreBoundarySummary {
+    status, solver_provenance_status: S;
+    all_target_modules_fully_verified: bool;
+    z3_used_for_lean_verified_obligations: O<bool>;
+    zero_smt_discharge_modules: V<S>;
+    total_obligations, passed_obligations, audited_verified_functions, audited_verified_obligations: u64;
+});
+jst!(pub ResidualTcbDisclosure {
     unverified_text_bytes: u64;
     isa_required, vermilion_core_zero_smt_discharge_modules, residual_assumptions: V<S>;
 });
@@ -143,14 +129,16 @@ pub enum PreflightEvidence {
 pub struct LegacyStatementToken(());
 impl LegacyStatementToken {
     pub fn from_legacy_receipt(r: &Rec) -> RRes<Self> {
-        let ok = r.subject_kind() == OPTB_K
-            && (r.verification_depth() == VD::StatementChecked
-                || r.statement_authority() == Some(SA::LegacyCallerSupplied));
-        ok_or(ok, E_RM)?;
+        chk(
+            r.subject_kind() == OPTB_K
+                && (r.verification_depth() == VD::StatementChecked
+                    || r.statement_authority() == Some(SA::LegacyCallerSupplied)),
+            E_RM,
+        )?;
         Ok(Self(()))
     }
 }
-jstruct!(#[derive(Clone, Debug, PartialEq, Eq)] pub struct BoundaryObligationContext {
+st!(#[derive(Clone, Debug, PartialEq, Eq)] pub BoundaryObligationContext {
     pub spec_id, contract_id, abi_id, ssa_blake3: B3;
     pub target_theorem: S;
     pub verification_tier: Vt;
@@ -168,10 +156,9 @@ fn validate_vermilion_summary(v: &Vcs) -> RRes<()> {
         audited_verified_functions: fns,
         audited_verified_obligations: aud,
     } = *v;
-    let sps = VERMILION_SOLVER_PROVENANCE_STATUSES;
-    let [no_smt, smt, unk] = sps;
+    let [no_smt, smt, unk] = VERMILION_SOLVER_PROVENANCE_STATUSES;
     let ok = !status.trim().is_empty()
-        && sps.contains(&sp.as_str())
+        && VERMILION_SOLVER_PROVENANCE_STATUSES.contains(&sp.as_str())
         && z3 != Some(false)
         && pass <= tot
         && aud <= pass
@@ -182,7 +169,7 @@ fn validate_vermilion_summary(v: &Vcs) -> RRes<()> {
     ensure_dn!(ok, E_IN, "`{sp}`: >0 obligations");
     Ok(())
 }
-jstruct!(pub struct BoundaryLedgerDigestInput<'a> {
+st!(pub BoundaryLedgerDigestInput<'a> {
     pub schema: &'a str;
     pub identity: &'a Id4;
     pub verification_tier: Vt;
@@ -194,107 +181,102 @@ jstruct!(pub struct BoundaryLedgerDigestInput<'a> {
 });
 pub fn compute_boundary_ledger_blake3(input: &Bldi<'_>) -> S {
     let Bldi {
-        schema: sc,
+        schema: a,
         identity:
             Id4 {
-                spec_id: si,
-                contract_id: ci,
-                abi_id: ai,
-                artifact_blake3: ab,
-                ssa_blake3: sb,
+                spec_id: b,
+                contract_id: c,
+                abi_id: d,
+                artifact_blake3: e,
+                ssa_blake3: f,
             },
-        verification_tier: vt,
+        verification_tier: g,
         proven:
             Po {
-                claim_id: cl,
-                subject_kind: sk,
-                target_theorem: tt,
-                trust_model: tm,
-                verification_depth: vd,
-                statement_authority: sa,
-                nanoda_stack_size_bytes: ns,
-                con_ron_passed: cr,
-                leanchecker_paranoid_passed: lp,
-                preflight_checked: pc,
-                receipt_blake3: rb,
-                manifest_blake3: mb,
+                claim_id: i,
+                subject_kind: j,
+                target_theorem: k,
+                trust_model: l,
+                verification_depth: m,
+                statement_authority: n,
+                nanoda_stack_size_bytes: o,
+                con_ron_passed: p,
+                leanchecker_paranoid_passed: q,
+                preflight_checked: r,
+                receipt_blake3: s,
+                manifest_blake3: t,
             },
-        permitted_axioms: pa,
-        declared_axioms: da,
+        permitted_axioms: u,
+        declared_axioms: v,
         vermilion_core:
             Vcs {
-                status: vs,
-                all_target_modules_fully_verified: af,
-                z3_used_for_lean_verified_obligations: z3,
-                solver_provenance_status: sp,
-                zero_smt_discharge_modules: zm,
-                total_obligations: to,
-                passed_obligations: po,
-                audited_verified_functions: afn,
-                audited_verified_obligations: ao,
+                status: w,
+                all_target_modules_fully_verified: x,
+                z3_used_for_lean_verified_obligations: y,
+                solver_provenance_status: z,
+                zero_smt_discharge_modules: aa,
+                total_obligations: ab,
+                passed_obligations: ac,
+                audited_verified_functions: ad,
+                audited_verified_obligations: ae,
             },
         residual_tcb:
             Rtd {
-                unverified_text_bytes: utb,
-                isa_required: isa,
-                vermilion_core_zero_smt_discharge_modules: rzm,
-                residual_assumptions: ra,
+                unverified_text_bytes: af,
+                isa_required: ag,
+                vermilion_core_zero_smt_discharge_modules: ah,
+                residual_assumptions: ai,
             },
     } = *input;
     let mut h = crate::HashBuf::new(BOUNDARY_LEDGER_DIGEST_DOMAIN);
-    for s in [sc, si, ci, ai, ab, sb, vt.as_str(), cl, sk, tt, tm, vd] {
-        h.lstr0(s);
+    for x in [a, b, c, d, e, f, g.as_str(), i, j, k, l, m] {
+        h.lstr0(x);
     }
-    h.opt_str(sa.as_deref(), true);
-    h.u64(*ns);
-    h.raw(&[*cr, *lp, *pc].map(u8::from));
-    h.lstr0(rb);
-    h.opt_str(mb.as_deref(), true);
-    h.u64(pa.len() as u64);
+    h.opt_str(n.as_deref(), true);
+    h.u64(*o);
+    h.raw(&[*p, *q, *r].map(u8::from));
+    h.lstr0(s);
+    h.opt_str(t.as_deref(), true);
+    h.u64(u.len() as u64);
     for Pax {
         axiom: a,
         merkle_pin_blake3: m,
-    } in pa
+    } in u
     {
         h.lstr0(a);
         h.lstr0(m);
     }
-    h.strs(da, true);
-    h.lstr0(vs);
-    h.raw(&[u8::from(*af), z3.map_or(0, |b| if b { 1 } else { 2 })]);
-    h.lstr0(sp);
-    h.strs(zm, true);
-    for n in [*to, *po, *afn, *ao, *utb] {
+    h.strs(v, true);
+    h.lstr0(w);
+    h.raw(&[u8::from(*x), y.map_or(0, |b| if b { 1 } else { 2 })]);
+    h.lstr0(z);
+    h.strs(aa, true);
+    for n in [*ab, *ac, *ad, *ae, *af] {
         h.u64(n);
     }
-    for xs in [isa, rzm, ra] {
+    for xs in [ag, ah, ai] {
         h.strs(xs, true);
     }
     h.hex()
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaimBoundLedgerContext {
-    identity: Id4,
-    verification_tier: Vt,
-    proven: Po,
-    declared_axioms: V<S>,
-}
+pub struct ClaimBoundLedgerContext(Id4, Vt, Po, V<S>);
 impl Bound {
     pub fn bind(r: &Rec, m: &Man, ctx: Ctx) -> RRes<Self> {
         Self::bind_inner(r, Some(m), ctx, false)
     }
-    getters!(ref identity: Id4; copy verification_tier: Vt; ref proven: Po; slice declared_axioms: S;);
+    getters!(ref [identity => 0]: Id4; copy [verification_tier => 1]: Vt; ref [proven => 2]: Po; slice [declared_axioms => 3]: S;);
     fn bind_inner(r: &Rec, man: O<&Man>, ctx: Ctx, leg: bool) -> RRes<Self> {
         let Ctx {
             spec_id: s,
             contract_id: c,
             abi_id: a,
-            ssa_blake3: ssa,
-            target_theorem: thm,
+            ssa_blake3: b,
+            target_theorem: t,
             verification_tier: vt,
             preflight: pf,
         } = ctx;
-        ok_or(!thm.trim().is_empty(), E_IN)?;
+        chk(!t.trim().is_empty(), E_IN)?;
         let (cr, tm, ns, sk, vd, sa, ar_s, cl_s) = (
             r.con_ron_declarations_checked() > 0,
             r.trust_model(),
@@ -312,7 +294,7 @@ impl Bound {
             decode_hex_32(ar_s, "a")?,
             decode_hex_32(cl_s, "c")?,
         );
-        ok_or(
+        chk(
             !(optb && !leg)
                 || (sa == Some(SA::ConsumerGenerated)
                     && matches!(vd, VD::CompilationVerified | VD::SpecVerified)),
@@ -329,39 +311,36 @@ impl Bound {
                 spec_id: s,
                 contract_id: c,
                 abi_id: a,
-                candidate_ssa_blake3: ssa,
+                candidate_ssa_blake3: b,
                 artifact_blake3: art_b3,
-                theorem_name: thm.clone(),
+                theorem_name: t.clone(),
                 target_theorem_ast_blake3: *m.target_theorem_ast_blake3(),
             };
-            ok_or(
-                *m.spec_id() == s
-                    && *m.contract_id() == c
-                    && *m.abi_id() == a
+            chk(
+                (m.spec_id(), m.contract_id(), m.abi_id()) == (&s, &c, &a)
                     && if optb { sq && bq } else { sq || bq }
                     && (!optb || cl_b3 == sub.claim_id(sc)),
                 E_RM,
             )?;
             Some(m.manifest_blake3_hex().into())
         } else {
-            ok_or(!optb, E_RM)?;
+            chk(!optb, E_RM)?;
             None
         };
-        let [spec_id, contract_id, abi_id, ssa_blake3] = [&s, &c, &a, &ssa].map(hex32);
-        Ok(Self {
-            identity: Id4 {
-                spec_id,
-                contract_id,
-                abi_id,
+        let [si, ci, ai, sb] = [&s, &c, &a, &b].map(hex32);
+        Ok(ClaimBoundLedgerContext(
+            Id4 {
+                spec_id: si,
+                contract_id: ci,
+                abi_id: ai,
                 artifact_blake3: ar_s.into(),
-                ssa_blake3,
+                ssa_blake3: sb,
             },
-            verification_tier: vt,
-            declared_axioms: da,
-            proven: Po {
+            vt,
+            Po {
                 claim_id: cl_s.into(),
                 subject_kind: sk.into(),
-                target_theorem: thm,
+                target_theorem: t,
                 trust_model: tm.into(),
                 verification_depth: vd.as_str().into(),
                 statement_authority: sa.map(|x| x.as_str().into()),
@@ -372,10 +351,11 @@ impl Bound {
                 receipt_blake3: r.receipt_blake3().into(),
                 manifest_blake3,
             },
-        })
+            da,
+        ))
     }
 }
-jstruct!(j struct BoundaryLedgerBody {
+jst!(BoundaryLedgerBody {
     schema, ledger_blake3: S;
     identity: Id4;
     verification_tier: Vt;
@@ -415,19 +395,17 @@ pub struct BoundaryAuditLedger {
     body: Body,
 }
 impl Bal {
-    pub fn from_claim_bound(bound: Bound, vc: Vcs, mut rt: Rtd) -> RRes<Self> {
-        let Bound {
-            identity,
-            verification_tier,
-            proven,
-            declared_axioms,
-        } = bound;
+    pub fn from_claim_bound(
+        ClaimBoundLedgerContext(identity, verification_tier, proven, declared_axioms): Bound,
+        vc: Vcs,
+        mut rt: Rtd,
+    ) -> RRes<Self> {
         validate_vermilion_summary(&vc)?;
         let rz = &mut rt.vermilion_core_zero_smt_discharge_modules;
         if rz.is_empty() {
             *rz = vc.zero_smt_discharge_modules.clone();
         } else {
-            ok_or(*rz == vc.zero_smt_discharge_modules, E_IN)?;
+            chk(*rz == vc.zero_smt_discharge_modules, E_IN)?;
         }
         let mut body = Body {
             schema: BOUNDARY_LEDGER_SCHEMA.into(),
@@ -444,7 +422,8 @@ impl Bal {
         Ok(Self { body })
     }
     pub fn from_authenticated(r: &Rec, m: O<&Man>, ctx: Ctx, vc: Vcs, res: Rtd) -> RRes<Self> {
-        Self::from_claim_bound(Bound::bind_inner(r, m, ctx, false)?, vc, res)
+        let bound = Bound::bind_inner(r, m, ctx, false)?;
+        Self::from_claim_bound(bound, vc, res)
     }
     #[doc(hidden)]
     pub fn from_authenticated_legacy_statement(
@@ -455,8 +434,7 @@ impl Bal {
         vc: Vcs,
         res: Rtd,
     ) -> RRes<Self> {
-        let b = Bound::bind_inner(r, m, ctx, true)?;
-        Self::from_claim_bound(b, vc, res)
+        Self::from_claim_bound(Bound::bind_inner(r, m, ctx, true)?, vc, res)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -467,12 +445,7 @@ pub struct VerifiedBoundaryLedger {
     body: Body,
 }
 impl Vbl {
-    pub const fn is_offline_digest_verified_only(&self) -> bool {
-        self.offline_digest_verified_only
-    }
-    pub const fn is_live_replayed(&self) -> bool {
-        self.live_replayed
-    }
+    getters!(copy [is_offline_digest_verified_only => offline_digest_verified_only, is_live_replayed => live_replayed]: bool;);
 }
 impl_bg!(Bal, Vbl);
 pub fn verify_boundary_ledger_json(raw: &str) -> RRes<Vbl> {
@@ -483,8 +456,15 @@ pub fn verify_boundary_ledger_json(raw: &str) -> RRes<Vbl> {
         &body.vermilion_core,
         &body.residual_tcb,
     );
-    ok_or(body.schema == BOUNDARY_LEDGER_SCHEMA, E_SM)?;
-    let hs = [
+    chks(&[
+        (body.schema == BOUNDARY_LEDGER_SCHEMA, E_SM),
+        (
+            VALID_SUBJECT_KINDS.contains(&pr.subject_kind.as_str())
+                && !pr.target_theorem.trim().is_empty(),
+            E_IN,
+        ),
+    ])?;
+    for h in [
         &id.spec_id,
         &id.contract_id,
         &id.abi_id,
@@ -493,15 +473,12 @@ pub fn verify_boundary_ledger_json(raw: &str) -> RRes<Vbl> {
         &pr.claim_id,
         &pr.receipt_blake3,
         &body.ledger_blake3,
-    ];
-    for h in hs.into_iter().chain(&pr.manifest_blake3) {
+    ]
+    .into_iter()
+    .chain(&pr.manifest_blake3)
+    {
         decode_strict_lower_hex_32(h, "h", E_IH)?;
     }
-    ok_or(
-        VALID_SUBJECT_KINDS.contains(&pr.subject_kind.as_str())
-            && !pr.target_theorem.trim().is_empty(),
-        E_IN,
-    )?;
     let rm = |e: Den| dn(E_RM, e.message);
     VD::parse_strict(&pr.verification_depth).map_err(rm)?;
     if let Some(ref sa) = pr.statement_authority {
@@ -513,24 +490,26 @@ pub fn verify_boundary_ledger_json(raw: &str) -> RRes<Vbl> {
         pr.con_ron_passed,
         pr.leanchecker_paranoid_passed,
     )?;
-    ok_or(
-        body.permitted_axioms == compiled_in_permitted_axiom_entries(),
-        E_AP,
-    )?;
     chk_ax(&body.declared_axioms)?;
     validate_vermilion_summary(vc)?;
-    ok_or(
-        rt.vermilion_core_zero_smt_discharge_modules == vc.zero_smt_discharge_modules,
-        E_IN,
-    )?;
-    ok_or(body.digest() == body.ledger_blake3, E_DM)?;
+    chks(&[
+        (
+            body.permitted_axioms == compiled_in_permitted_axiom_entries(),
+            E_AP,
+        ),
+        (
+            rt.vermilion_core_zero_smt_discharge_modules == vc.zero_smt_discharge_modules,
+            E_IN,
+        ),
+        (body.digest() == body.ledger_blake3, E_DM),
+    ])?;
     Ok(Vbl {
         offline_digest_verified_only: true,
         live_replayed: false,
         body,
     })
 }
-jstruct!(#[derive(Clone, Debug, PartialEq, Eq, Serialize)] pub struct OfflineBoundaryAuditReport {
+st!(#[derive(Clone, Debug, PartialEq, Eq, Serialize)] pub OfflineBoundaryAuditReport {
     schema, status, note: SS;
     admitted, live_replayed, all_expected_pins_supplied: bool;
     pinned_fields: V<SS>;
@@ -543,15 +522,10 @@ jstruct!(#[derive(Clone, Debug, PartialEq, Eq, Serialize)] pub struct OfflineBou
 });
 impl Obar {
     getters!(
-        copy schema: SS; copy status: SS; copy all_expected_pins_supplied: bool;
-        str receipt_blake3: &str; str artifact_blake3: &str; str claim_id: &str;
+        copy [schema, status]: SS;
+        copy [all_expected_pins_supplied, is_admitted => admitted, is_live_replayed => live_replayed]: bool;
+        str [receipt_blake3, artifact_blake3, claim_id];
     );
-    pub const fn is_admitted(&self) -> bool {
-        self.admitted
-    }
-    pub const fn is_live_replayed(&self) -> bool {
-        self.live_replayed
-    }
     pub fn vermilion_core(&self) -> O<&Vcs> {
         self.vermilion_core.as_ref()
     }

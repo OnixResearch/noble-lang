@@ -1,6 +1,5 @@
 use crate::{
-    b3_bytes, chk, dec32, decode_opt_hex_32, decode_strict_hex_32, from_json, need, parse_json,
-    req_all, req_wc, wc_getters, werr, WRes,
+    b3_bytes, chk, cs, from_json, h32, need, oh32, parse_json, req_all, req_wc, st, werr, WRes,
 };
 use noble_pcc::{
     loader_image::{DynamicCarrier, LoaderImage},
@@ -18,12 +17,14 @@ use noble_pcc_elf_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-pub const BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA: &str = "noble-lms-boundary-package-envelope/v1";
-const DOM_V1: SS = "noble-lms-boundary-package/v1";
-const DOM_V2: SS = "noble-lms-boundary-package/v2";
-const SCH_V2: SS = "noble-lms-boundary-package-envelope/v2";
-const E_SCH: SS = "E_WITNESS_PACKAGE_SCHEMA";
-pub(crate) const AUTHENTICATED_UNREPLAYED_STATUS: SS = "authenticated_unreplayed";
+cs!(pub BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA = "noble-lms-boundary-package-envelope/v1");
+cs!(pub(crate) AUTHENTICATED_UNREPLAYED_STATUS = "authenticated_unreplayed");
+cs!(
+    DOM_V1 = "noble-lms-boundary-package/v1",
+    DOM_V2 = "noble-lms-boundary-package/v2",
+    SCH_V2 = "noble-lms-boundary-package-envelope/v2",
+    E_SCH = "E_WITNESS_PACKAGE_SCHEMA"
+);
 type S = String;
 type SS = &'static str;
 type B3 = [u8; 32];
@@ -36,52 +37,65 @@ macro_rules! ef {
         concat!("E_WITNESS_ELF_", $s)
     };
 }
-macro_rules! gstruct {
-    ($(#[$m:meta])* $v:vis $n:ident, $fv:vis, { $($($f:ident),+ : $t:ty;)+ }) => {
-        $(#[$m])* $v struct $n { $($($fv $f: $t,)+)+ }
-    };
-}
-gstruct!(#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub BoundaryPackageSigningInputs, pub, {
-    spec_id, contract_id, abi_id, dossier_blake3, so_blake3, impl_cert_blake3, merkle_v2_blake3,
-    receipt_blake3, symbol_text_blake3, claim_id: B3;
-    static_stack_bound_bytes: u64;
+st!(#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub BoundaryPackageSigningInputs {
+    pub spec_id, contract_id, abi_id, dossier_blake3, so_blake3, impl_cert_blake3, merkle_v2_blake3,
+        receipt_blake3, symbol_text_blake3, claim_id: B3;
+    pub static_stack_bound_bytes: u64;
 });
 macro_rules! env_struct {
     ($(#[$m:meta])* $v:vis $n:ident, $fv:vis, $opt:ty) => {
-        gstruct!($(#[$m])* #[serde(deny_unknown_fields)] $v $n, $fv, {
-            schema, signature_kind, spec_id, contract_id, abi_id, so_blake3, symbol_text_blake3, lms_signature_hex: S;
-            dossier_blake3, impl_cert_blake3, merkle_v2_blake3, receipt_blake3, claim_id: $opt;
-            static_stack_bound_bytes: u64;
+        st!($(#[$m])* #[serde(deny_unknown_fields)] $v $n {
+            $fv schema, signature_kind, spec_id, contract_id, abi_id, so_blake3, symbol_text_blake3, lms_signature_hex: S;
+            $fv dossier_blake3, impl_cert_blake3, merkle_v2_blake3, receipt_blake3, claim_id: $opt;
+            $fv static_stack_bound_bytes: u64;
         });
     };
 }
 env_struct!(#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)] pub UntrustedBoundaryPackageLmsEnvelope, pub, S);
 env_struct!(#[derive(Deserialize)] RawLmsEnv, , O<S>);
-#[derive(Clone, Copy)]
-struct Vid(B3, B3, B3, B3, B3);
-#[doc = "```compile_fail,E0451\nuse noble_witness_check::VerifiedNpkgApprovalWitness as W; fn forge() -> W { W { spec_id: [0; 32], contract_id: [0; 32], abi_id: [0; 32], so_blake3: [0; 32], symbol_text_blake3: [0; 32], lms_leaf_index_q: 0, lms_pubkey_blake3: String::new(), exported_symbol_count: 1, trailing_padding_bytes: 0, wx_clean: true } }\n```"]
-#[doc = "```compile_fail,E0451\nuse noble_witness_check::VerifiedNpkgApprovalWitness as W; fn destructure(w: W) -> bool { let W { spec_id: _, contract_id: _, abi_id: _, so_blake3: _, symbol_text_blake3: _, lms_leaf_index_q: _, lms_pubkey_blake3: _, exported_symbol_count: _, trailing_padding_bytes: _, wx_clean } = w; wx_clean }\n```"]
+#[doc = "```compile_fail,E0451\nuse noble_witness_check::VerifiedNpkgApprovalWitness as W; fn forge() -> W { W { spec_id: [0; 32], so_blake3: [0; 32], d: [[0; 32]; 3], q: 0, pk: String::new(), n: [1, 0], wx_clean: true } }\n```"]
+#[doc = "```compile_fail,E0451\nuse noble_witness_check::VerifiedNpkgApprovalWitness as W; fn destructure(w: W) -> bool { let W { spec_id: _, so_blake3: _, d: _, q: _, pk: _, n: _, wx_clean } = w; wx_clean }\n```"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct VerifiedNpkgApprovalWitness {
     spec_id: [u8; 32],
-    contract_id: [u8; 32],
-    abi_id: [u8; 32],
     so_blake3: [u8; 32],
-    symbol_text_blake3: [u8; 32],
-    lms_leaf_index_q: u32,
-    lms_pubkey_blake3: String,
-    exported_symbol_count: U,
-    trailing_padding_bytes: U,
+    d: [B3; 3],
+    q: u32,
+    pk: S,
+    n: [U; 2],
     wx_clean: bool,
 }
 impl Vnaw {
-    wc_getters!(
-        cref [spec_id, contract_id, abi_id, so_blake3, symbol_text_blake3]: B3;
-        copy [lms_leaf_index_q]: u32;
-        str [lms_pubkey_blake3];
-        copy [exported_symbol_count, trailing_padding_bytes]: U;
-        copy [wx_clean]: bool;
-    );
+    pub const fn spec_id(&self) -> &B3 {
+        &self.spec_id
+    }
+    pub const fn contract_id(&self) -> &B3 {
+        &self.d[0]
+    }
+    pub const fn abi_id(&self) -> &B3 {
+        &self.d[1]
+    }
+    pub const fn so_blake3(&self) -> &B3 {
+        &self.so_blake3
+    }
+    pub const fn symbol_text_blake3(&self) -> &B3 {
+        &self.d[2]
+    }
+    pub const fn lms_leaf_index_q(&self) -> u32 {
+        self.q
+    }
+    pub fn lms_pubkey_blake3(&self) -> &str {
+        &self.pk
+    }
+    pub const fn exported_symbol_count(&self) -> U {
+        self.n[0]
+    }
+    pub const fn trailing_padding_bytes(&self) -> U {
+        self.n[1]
+    }
+    pub const fn wx_clean(&self) -> bool {
+        self.wx_clean
+    }
 }
 pub(crate) fn hash_len_prefixed_strs(h: &mut blake3::Hasher, parts: &[&str]) {
     for &p in parts {
@@ -94,12 +108,11 @@ fn encode_msg(dom: &str, head: [O<B3>; 7], stack: u64, tail: [O<B3>; 3], tag: u8
     let mut m = dom.as_bytes().to_vec();
     let push = |m: &mut Vec<u8>, xs: &[O<B3>]| {
         for p in xs {
-            match p {
-                Some(b) => {
-                    m.push(tag);
-                    m.extend_from_slice(b);
-                }
-                None => m.push(0),
+            if let Some(b) = p {
+                m.push(tag);
+                m.extend_from_slice(b);
+            } else {
+                m.push(0);
             }
         }
     };
@@ -110,109 +123,85 @@ fn encode_msg(dom: &str, head: [O<B3>; 7], stack: u64, tail: [O<B3>; 3], tag: u8
     m
 }
 pub fn canonical_boundary_package_signing_message(i: &Bpsi) -> Vec<u8> {
-    let Bpsi {
-        spec_id: s,
-        contract_id: c,
-        abi_id: a,
-        dossier_blake3: d,
-        so_blake3: so,
-        impl_cert_blake3: ic,
-        merkle_v2_blake3: mv,
-        static_stack_bound_bytes: st,
-        receipt_blake3: r,
-        symbol_text_blake3: sy,
-        claim_id: cl,
-    } = *i;
     encode_msg(
         DOM_V1,
-        [s, c, a, d, so, ic, mv].map(Some),
-        st,
-        [r, sy, cl].map(Some),
+        [
+            i.spec_id,
+            i.contract_id,
+            i.abi_id,
+            i.dossier_blake3,
+            i.so_blake3,
+            i.impl_cert_blake3,
+            i.merkle_v2_blake3,
+        ]
+        .map(Some),
+        i.static_stack_bound_bytes,
+        [i.receipt_blake3, i.symbol_text_blake3, i.claim_id].map(Some),
         0,
     )
 }
-fn verify_env(schema: &str, val: serde_json::Value, pk: &LmsPublicKey) -> WRes<(Vid, u32, S)> {
+fn verify_env(schema: &str, val: serde_json::Value, pk: &LmsPublicKey) -> WRes<([B3; 5], u32, S)> {
     let v1 = schema == BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA;
     chk(v1 || schema == SCH_V2, E_SCH)?;
-    let RawLmsEnv {
-        schema: sc,
-        signature_kind,
-        spec_id,
-        contract_id,
-        abi_id,
-        dossier_blake3,
-        so_blake3,
-        impl_cert_blake3,
-        merkle_v2_blake3,
-        static_stack_bound_bytes,
-        receipt_blake3,
-        symbol_text_blake3,
-        claim_id,
-        lms_signature_hex,
-    } = from_json(val, "E_WITNESS_PACKAGE_PARSE", "LMS")?;
-    let [s, c, a, so, sy] = [
-        dec32!(spec_id),
-        dec32!(contract_id),
-        dec32!(abi_id),
-        dec32!(so_blake3),
-        dec32!(symbol_text_blake3),
+    let r: RawLmsEnv = from_json(val, "E_WITNESS_PACKAGE_PARSE", "LMS")?;
+    let ids = [
+        h32(&r.spec_id)?,
+        h32(&r.contract_id)?,
+        h32(&r.abi_id)?,
+        h32(&r.so_blake3)?,
+        h32(&r.symbol_text_blake3)?,
     ];
-    let opt = |o: O<S>, f: &str| -> WRes<O<B3>> {
+    let opt = |o: O<S>| -> WRes<O<B3>> {
         if v1 {
-            Ok(Some(decode_strict_hex_32(
-                &need(o, "E_WITNESS_PACKAGE_PARSE")?,
-                f,
-            )?))
+            Ok(Some(h32(&need(o, "E_WITNESS_PACKAGE_PARSE")?)?))
         } else {
-            decode_opt_hex_32(o.as_deref(), f)
+            oh32(o.as_deref())
         }
     };
     let msg = encode_msg(
         if v1 { DOM_V1 } else { DOM_V2 },
         [
-            Some(s),
-            Some(c),
-            Some(a),
-            opt(dossier_blake3, "d")?,
-            Some(so),
-            opt(impl_cert_blake3, "ic")?,
-            opt(merkle_v2_blake3, "mv")?,
+            Some(ids[0]),
+            Some(ids[1]),
+            Some(ids[2]),
+            opt(r.dossier_blake3)?,
+            Some(ids[3]),
+            opt(r.impl_cert_blake3)?,
+            opt(r.merkle_v2_blake3)?,
         ],
-        static_stack_bound_bytes,
-        [opt(receipt_blake3, "r")?, Some(sy), opt(claim_id, "cl")?],
+        r.static_stack_bound_bytes,
+        [opt(r.receipt_blake3)?, Some(ids[4]), opt(r.claim_id)?],
         u8::from(!v1),
     );
-    chk(sc == schema, E_SCH)?;
-    chk(
-        signature_kind == LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
-        "E_WITNESS_LMS_SIGNATURE_KIND",
-    )?;
+    req_all(&[
+        (r.schema == schema, E_SCH),
+        (
+            r.signature_kind == LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+            "E_WITNESS_LMS_SIGNATURE_KIND",
+        ),
+    ])?;
     let me = |e: LmsError| werr(e.code, e.message);
     let v = verify_lms_signature(
         pk,
-        &LmsSignature::from_hex(&lms_signature_hex).map_err(me)?,
+        &LmsSignature::from_hex(&r.lms_signature_hex).map_err(me)?,
         &msg,
     )
     .map_err(me)?;
-    Ok((
-        Vid(s, c, a, so, sy),
-        v.leaf_index_q(),
-        v.pubkey_blake3().into(),
-    ))
+    Ok((ids, v.leaf_index_q(), v.pubkey_blake3().into()))
 }
 fn r32(b: &[u8], o: U, c: SS) -> WRes<u32> {
     need(read_u32_le(b, o), c)
 }
 fn r64(b: &[u8], o: U, c: SS) -> WRes<u64> {
-    need(read_u64_le(b, o), c)
+    let v = read_u64_le(b, o);
+    need(v, c)
 }
 fn usz(v: u64, c: SS) -> WRes<U> {
     U::try_from(v).map_err(|_| werr(c, "ovf"))
 }
 fn slice_at<'a>(so: &'a [u8], off: u64, sz: u64, c: SS) -> WRes<&'a [u8]> {
     let o = usz(off, c)?;
-    let end = need(o.checked_add(usz(sz, c)?), c)?;
-    need(so.get(o..end), c)
+    need(so.get(o..need(o.checked_add(usz(sz, c)?), c)?), c)
 }
 fn map_vaddr<'a>(so: &'a [u8], loads: &[PtLoadEntry], va: u64, sz: u64) -> WRes<&'a [u8]> {
     let dm = ef!("DYNAMIC_VIEW_MISMATCH");
@@ -260,8 +249,8 @@ pub(crate) fn extract_single_wx_clean_pf_x<'a>(
 fn dynstr_at(dynstr: &[u8], off: u32) -> WRes<&str> {
     let se = ef!("DYNSYM");
     let t = need(dynstr.get(off as U..), se)?;
-    let end = need(t.iter().position(|&b| b == 0), se)?;
-    std::str::from_utf8(&t[..end]).map_err(|_| werr(se, "UTF8"))
+    std::str::from_utf8(&t[..need(t.iter().position(|&b| b == 0), se)?])
+        .map_err(|_| werr(se, "UTF8"))
 }
 fn audit_dyn(so: &[u8], po: U, pn: U, loads: &[PtLoadEntry]) -> WRes<(u64, u64, u64, u64)> {
     let (mut pd, mut gs, mut t, pe, de, dm) = (
@@ -316,8 +305,7 @@ fn audit_dyn(so: &[u8], po: U, pn: U, loads: &[PtLoadEntry]) -> WRes<(u64, u64, 
             _ => {}
         }
     }
-    chk(pd == 1, pe)?;
-    chk(gs == 1, ef!("EXEC_STACK_FORBIDDEN"))?;
+    req_all(&[(pd == 1, pe), (gs == 1, ef!("EXEC_STACK_FORBIDDEN"))])?;
     let [Some(h), Some(st), Some(sy), Some(ssz), Some(24), _, _] = t else {
         return Err(werr(de, "tags"));
     };
@@ -442,7 +430,7 @@ pub(crate) fn verify_npkg_approval_and_payload(
 ) -> WRes<Vnaw> {
     let pv = parse_json(approval_json, "E_WITNESS_INVALID_JSON", "approval")?;
     let sc = need(pv["schema"].as_str(), E_SCH)?.to_string();
-    let (Vid(sp, ct, ab, so_h, sy_h), q, pkb) = verify_env(&sc, pv, pk)?;
+    let ([sp, ct, ab, so_h, sy_h], q, pkb) = verify_env(&sc, pv, pk)?;
     chk(b3_bytes(so) == so_h, "E_WITNESS_SO_DIGEST_MISMATCH")?;
     let (tpb, exported) = audit_so(so, Some(&sy_h))?;
     let n = exported.len() as u64;
@@ -468,14 +456,14 @@ pub(crate) fn verify_npkg_approval_and_payload(
     );
     Ok(Vnaw {
         spec_id: sp,
-        contract_id: ct,
-        abi_id: ab,
         so_blake3: so_h,
-        symbol_text_blake3: sy_h,
-        lms_leaf_index_q: q,
-        lms_pubkey_blake3: pkb,
-        exported_symbol_count: cov_w.exported_symbol_count() as U,
-        trailing_padding_bytes: cov_w.trailing_padding_bytes() as U,
+        d: [ct, ab, sy_h],
+        q,
+        pk: pkb,
+        n: [
+            cov_w.exported_symbol_count() as U,
+            cov_w.trailing_padding_bytes() as U,
+        ],
         wx_clean: wx_w.wx_clean(),
     })
 }

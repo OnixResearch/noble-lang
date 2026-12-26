@@ -1,21 +1,21 @@
 #![forbid(unsafe_code)]
-macro_rules! pub_codes {
-    ($($n:ident),* $(,)?) => {
-        $(pub const $n: &str = stringify!($n);)*
-    };
-}
+macro_rules! pub_codes { ($($n:ident),* $(,)?) => { $(pub const $n: &str = stringify!($n);)* }; }
+macro_rules! ecodes { ($($a:ident = $c:ident),+ $(,)?) => { $(pub const $c: &str = stringify!($c); const $a: &str = $c;)+ }; }
 macro_rules! ensure_err {
-    ($cond:expr, $err:expr) => {
-        if !($cond) {
-            return Err($err);
+    ($c:expr, $e:expr) => {
+        if !($c) {
+            return Err($e);
         }
     };
 }
 macro_rules! ensure_dn {
-    ($cond:expr, $code:expr, $($arg:tt)+) => {
-        if !($cond) {
-            return Err(crate::release::dn($code, format!($($arg)+)));
-        }
+    ($c:expr, $k:expr, $($a:tt)+) => { if !($c) { return Err(crate::release::dn($k, format!($($a)+))); } };
+}
+macro_rules! ta { ($($a:ident = $t:ty),+ $(,)?) => { $(type $a = $t;)+ }; }
+macro_rules! cs { ($v:vis $($n:ident = $x:expr),+ $(,)?) => { $($v const $n: &str = $x;)+ }; }
+macro_rules! st {
+    ($(#[$m:meta])* $v:vis $n:ident $(<$l:lifetime>)? { $($fv:vis $($f:ident),+ : $t:ty;)+ }) => {
+        $(#[$m])* $v struct $n $(<$l>)? { $($($fv $f: $t,)+)+ }
     };
 }
 pub(crate) fn pcc_err(code: &'static str, msg: impl Into<String>) -> pcc_elf::PccElfError {
@@ -23,9 +23,9 @@ pub(crate) fn pcc_err(code: &'static str, msg: impl Into<String>) -> pcc_elf::Pc
 }
 pub(crate) struct HashBuf(pub(crate) blake3::Hasher);
 impl HashBuf {
-    pub(crate) fn new(domain: &str) -> Self {
+    pub(crate) fn new(d: &str) -> Self {
         let mut h = Self(blake3::Hasher::new());
-        h.cstr(domain);
+        h.cstr(d);
         h
     }
     pub(crate) fn raw(&mut self, b: &[u8]) {
@@ -47,37 +47,34 @@ impl HashBuf {
         self.raw(&[0]);
     }
     pub(crate) fn opt_str(&mut self, o: Option<&str>, nul: bool) {
-        match o {
-            Some(s) => {
-                self.raw(&[1]);
-                if nul {
-                    self.lstr0(s);
-                } else {
-                    self.lstr(s);
-                }
+        if let Some(s) = o {
+            self.raw(&[1]);
+            self.lstr(s);
+            if nul {
+                self.raw(&[0]);
             }
-            None => self.raw(&[0]),
+        } else {
+            self.raw(&[0]);
         }
     }
     pub(crate) fn strs(&mut self, xs: &[String], nul: bool) {
         self.u64(xs.len() as u64);
         for s in xs {
+            self.lstr(s);
             if nul {
-                self.lstr0(s);
-            } else {
-                self.lstr(s);
+                self.raw(&[0]);
             }
         }
     }
     pub(crate) fn kv_map<V: AsRef<[u8]>>(
         &mut self,
         m: &std::collections::BTreeMap<String, V>,
-        val_nul: bool,
+        z: bool,
     ) {
         for (k, v) in m {
             self.cstr(k);
             self.raw(v.as_ref());
-            if val_nul {
+            if z {
                 self.raw(&[0]);
             }
         }
@@ -90,49 +87,18 @@ impl HashBuf {
     }
 }
 macro_rules! getters {
-    ($($k:ident $n:ident $(=> $f:ident)? : $t:ty);* $(;)?) => {
-        $( getters!(@1 $k $n $(=> $f)? : $t); )*
-    };
-    (@1 copy $n:ident : $t:ty) => {
-        pub const fn $n(&self) -> $t {
-            self.$n
-        }
-    };
-    (@1 cref $n:ident : $t:ty) => {
-        pub const fn $n(&self) -> &$t {
-            &self.$n
-        }
-    };
-    (@1 ref $n:ident : $t:ty) => {
-        pub fn $n(&self) -> &$t {
-            &self.$n
-        }
-    };
-    (@1 ref $n:ident => $f:ident : $t:ty) => {
-        pub fn $n(&self) -> &$t {
-            &self.$f
-        }
-    };
-    (@1 str $n:ident : $t:ty) => {
-        pub fn $n(&self) -> &str {
-            &self.$n
-        }
-    };
-    (@1 str $n:ident => $f:ident : $t:ty) => {
-        pub fn $n(&self) -> &str {
-            &self.$f
-        }
-    };
-    (@1 opt_str $n:ident : $t:ty) => {
-        pub fn $n(&self) -> Option<&str> {
-            self.$n.as_deref()
-        }
-    };
-    (@1 slice $n:ident : $t:ty) => {
-        pub fn $n(&self) -> &[$t] {
-            &self.$n
-        }
-    };
+    ($k:ident [$($n:ident $(=> $f:tt $(.$g:tt)?)?),+]: $t:ty; $($r:tt)*) => { $(getters!(@1 $k $n $(=> $f $(.$g)?)?: $t);)+ getters!($($r)*); };
+    (str [$($n:ident $(=> $f:tt $(.$g:tt)?)?),+]; $($r:tt)*) => { $(getters!(@1 str $n $(=> $f $(.$g)?)?: &str);)+ getters!($($r)*); };
+    (opt_str [$($n:ident $(=> $f:tt $(.$g:tt)?)?),+]; $($r:tt)*) => { $(getters!(@1 opt_str $n $(=> $f $(.$g)?)?: &str);)+ getters!($($r)*); };
+    ($k:ident $n:ident $(=> $f:tt $(.$g:tt)?)? : $t:ty; $($r:tt)*) => { getters!(@1 $k $n $(=> $f $(.$g)?)?: $t); getters!($($r)*); };
+    () => {};
+    (@1 $k:ident $n:ident : $t:ty) => { getters!(@1 $k $n => $n: $t); };
+    (@1 copy $n:ident => $f:tt $(.$g:tt)? : $t:ty) => { pub const fn $n(&self) -> $t { self.$f $(.$g)? } };
+    (@1 cref $n:ident => $f:tt $(.$g:tt)? : $t:ty) => { pub const fn $n(&self) -> &$t { &self.$f $(.$g)? } };
+    (@1 ref $n:ident => $f:tt $(.$g:tt)? : $t:ty) => { pub fn $n(&self) -> &$t { &self.$f $(.$g)? } };
+    (@1 str $n:ident => $f:tt $(.$g:tt)? : $t:ty) => { pub fn $n(&self) -> &str { &self.$f $(.$g)? } };
+    (@1 opt_str $n:ident => $f:tt $(.$g:tt)? : $t:ty) => { pub fn $n(&self) -> Option<&str> { self.$f $(.$g)?.as_deref() } };
+    (@1 slice $n:ident => $f:tt $(.$g:tt)? : $t:ty) => { pub fn $n(&self) -> &[$t] { &self.$f $(.$g)? } };
 }
 macro_rules! define_string_error {
     ($name:ident) => {
