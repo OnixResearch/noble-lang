@@ -1,112 +1,23 @@
 #![forbid(unsafe_code)]
 use crate::{npkg_v3_core::DEV_CI_LMS_PUBKEY_BLAKE3, pqc_lms::*, recipe::*};
-use alloc::format;
-use noble_pcc_elf_core::tcb_parsers::{wasm_interp_core::*, wasm_t2_admit_core::*};
-pub_strs!(
-    WASM_T2_TIER_CANONICAL => TIER = "T2_PORTABLE_BYTECODE",
-    WASM_T2_SEMANTICS_MODULE => SEM = "NobleCoreWasmModuleSem",
-    WASM_T2_VALIDATOR_FN => VFN = "NobleCoreWasmModuleSem.validateWasmModule",
-    WASM_T2_SOUNDNESS_THEOREM => THM = "NobleCoreWasmModuleSem.validateWasmModule_sound",
-    WASM_T2_BOUNDARY_CONST => BND = "NobleCoreWasmModuleSem.canonicalWasmT2Boundary",
-    WASM_T2_ARTIFACT_DOMAIN => D_ART = "noble-wasm-module-artifact/v1",
-    WASM_T2_STATEMENT_DOMAIN => D_STM = "noble-wasm-t2-statement/v1",
-    WASM_T2_RECEIPT_DOMAIN => D_RCP = "noble-wasm-t2-receipt/v1",
-    WASM_T2_RECEIPT_SCHEMA => SCH = D_RCP,
-    WASM_T2_STRUCTURAL_ONLY_MODE => M_STR = "structural_only_unverified",
-    WASM_T2_LIVE_REPLAYED_MODE => M_LIV = "triple_kernel_live_replayed",
-);
-pub const WASM_T2_LMS_SIGN_DOMAIN: &[u8] = b"noble-wasm-t2-lms-auth/v1\0";
-pub const WASM_T2_NANODA_STACK_BYTES: u64 = 8_388_608;
-pub const WASM_T2_PERMITTED_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
-pub_codes!(
-    E_WASM_T2_TIER_FORBIDDEN => TF,
-    E_WASM_T2_MISSING_HOST_JIT_RESIDUAL => MH,
-    E_WASM_T2_MISSING_VERIFIED_INTERP_RESIDUAL => MV,
-    E_WASM_T2_MISSING_BASELINE_RESIDUAL => MB,
-    E_WASM_T2_RESIDUAL_MISMATCH => RM,
-    E_WASM_T2_ROGUE_IMPORT => RI,
-    E_WASM_T2_ULEB128_OVERFLOW => UL,
-    E_WASM_T2_UNGUARDED_WRAP => UW,
-    E_WASM_T2_INVALID_MODULE => IM,
-    E_WASM_T2_EXPORT_NOT_FOUND => NF,
-    E_WASM_T2_INVALID_EXPORT_NAME => IN,
-    E_WASM_T2_SEMANTICS_MISMATCH => SM,
-    E_WASM_T2_BINDING_MISMATCH => BM,
-    E_WASM_T2_FORBIDDEN_AXIOM => FA,
-    E_WASM_T2_KERNEL_GATE_FAILED => KG,
-    E_WASM_T2_RECEIPT_DIGEST_MISMATCH => RD,
-    E_WASM_T2_LMS_AUTH_FAILED => LA,
-    E_WASM_T2_UNVERIFIED_EXEC_FORBIDDEN => UX,
-    E_WASM_T2_UNSUPPORTED_EXEC_MODE => UM,
-    E_WASM_T2_EXECUTION_FAILED => EX,
-);
+use noble_pcc_elf_core::tcb_parsers::{ssa_ast_recipe_core as sar, wasm_interp_core::*};
+pub use sar::{
+    compute_wasm_t2_artifact_digest_core as compute_wasm_t2_artifact_blake3, wasm_t2_exports::*,
+};
 define_coded_error!(WasmT2AdmissionError, k);
 use {
-    self::compute_wasm_t2_artifact_blake3 as art3, self::compute_wasm_t2_receipt_blake3 as rcp3,
-    self::validate_wasm_binary_for_t2 as val_w, AdmittedWasmT2Receipt as Rc,
-    ConsumerWasmT2Statement as St, ResidualAssumption as Ra, WasmImportAllowlistPolicy as Pol,
-    WasmInterpError as Ie, WasmT2AdmissionError as E, WasmT2ExecutionMode as Em,
+    AdmittedWasmT2Receipt as Rc, ConsumerWasmT2Statement as St, ResidualAssumption as Ra,
+    WasmImportAllowlistPolicy as Pol, WasmInterpError as Ie, WasmT2AdmissionError as E,
+    WasmT2ExecutionMode as Em,
 };
 type R<T = ()> = Result<T, E>;
 type Dig = [B3; 7];
-const NS: u64 = WASM_T2_NANODA_STACK_BYTES;
-fn pkf(pk: &str) -> (B, B) {
-    (!pk.is_empty(), pk == encode_hex(&DEV_CI_LMS_PUBKEY_BLAKE3))
+fn se(e: sar::SsaAstRecipeError) -> E {
+    E::ke(e.error_code())
 }
-str_enum!(pub enum ResidualAssumption, canonical_str {
-    PhysicalCpuSilicon => "physical_cpu_silicon",
-    MicroarchitecturalSideChannels => "microarchitectural_side_channels",
-    PinnedExternalVerifierBinaries => "pinned_external_verifier_binaries",
-    WasmHostJit => "host_wasm_jit_outside_lean_tcb",
-    WasmVerifiedInterpreter => "wasm_verified_interpreter",
-});
-impl Ra {
-    const BASE: [Self; 3] = {
-        use Ra::*;
-        [
-            PhysicalCpuSilicon,
-            MicroarchitecturalSideChannels,
-            PinnedExternalVerifierBinaries,
-        ]
-    };
-    const fn with(x: Self) -> [Self; 4] {
-        let [a, b, c] = Self::BASE;
-        [a, b, c, x]
-    }
-    pub fn mandatory_for_host_jit() -> [Self; 4] {
-        Self::with(Self::WasmHostJit)
-    }
-    pub fn mandatory_for_verified_interp() -> [Self; 4] {
-        Self::with(Self::WasmVerifiedInterpreter)
-    }
-}
-const fn vt(m: Em) -> u8 {
-    [WASM_T2_TIER_HOST_JIT, WASM_T2_TIER_VERIFIED_INTERP][m as U]
-}
-fn dmask(d: &[Ra]) -> u32 {
-    const M: [u32; 5] = [
-        RESIDUAL_PHYSICAL_CPU_SILICON,
-        0,
-        RESIDUAL_PINNED_VERIFIER_BINARIES,
-        RESIDUAL_BROWSER_WASM_JIT,
-        0,
-    ];
-    d.iter().fold(0, |a, &r| a | M[r as U])
-}
-str_enum!(pub enum WasmT2ExecutionMode {
-    HostWasmJit => "host_wasm_jit",
-    VerifiedWasmInterpCore => "verified_wasm_interp_core",
-});
-impl Em {
-    cim! {
-        val s;
-        jit() -> B => matches!(s, Self::HostWasmJit);
-        pub host_wasm_jit_outside_lean_tcb() -> B => s.jit();
-    }
-}
-macro_rules! dig_getters {
-    ($($ty:ident),+) => {
-        $(impl $ty {
+macro_rules! dg {
+    ($($t:ident),+) => {
+        $(impl $t {
             cim! {
                 s;
                 pub spec_id() -> &B3 => &s.0[0];
@@ -120,42 +31,7 @@ macro_rules! dig_getters {
         })+
     };
 }
-dig_getters!(ConsumerWasmT2Statement, AdmittedWasmT2Receipt);
-pub_tup! {
-    pub struct ConsumerWasmT2Spec<'a> {
-        spec_id: B3,
-        contract_id: B3,
-        abi_id: B3,
-        ssa_blake3: B3,
-        export_name: &'a str,
-        wasm_bytes: &'a [u8],
-        import_policy: Pol,
-        execution_mode: Em,
-        declared_residuals: &'a [Ra],
-    }
-    pub struct UntrustedWasmT2ReceiptInput<'a> {
-        schema: &'a str,
-        verification_tier: &'a str,
-        semantics_module: &'a str,
-        soundness_theorem: &'a str,
-        spec_id: B3,
-        contract_id: B3,
-        abi_id: B3,
-        ssa_blake3: B3,
-        wasm_raw_blake3: B3,
-        artifact_blake3: B3,
-        statement_blake3: B3,
-        export_name: &'a str,
-        residual_assumptions: &'a [Ra],
-        axioms: &'a [&'a str],
-        nanoda_passed: B,
-        nanoda_stack_size_bytes: u64,
-        con_ron_passed: B,
-        leanchecker_paranoid_passed: B,
-        live_replayed: B,
-        receipt_blake3: O<B3>,
-    }
-}
+dg!(St, Rc);
 sealed_record! {
     pub struct ConsumerWasmT2Statement(
         0 raw d: Dig,
@@ -176,20 +52,6 @@ sealed_record! {
         4 ref lms_signature_blake3: String => str,
     )
 }
-impl VerifiedWasmT2LiveReplayToken {
-    pub fn verify_lms_signature(s: &St, pk: &LmsPublicKey, sig: &LmsSignature) -> R<Self> {
-        let v = verify_lms_signature(pk, sig, &wasm_t2_lms_signing_message(s)).k(LA)?;
-        let (nz, dev) = pkf(v.pubkey_blake3());
-        let _w = verify_wasm_t2_custody(nz32(&s.0[4]), nz32(&s.0[0]), nz, dev, true).k(LA)?;
-        Ok(Self(
-            s.0[6],
-            s.0[5],
-            s.0[4],
-            v.pubkey_blake3().into(),
-            v.signature_blake3().into(),
-        ))
-    }
-}
 sealed_record! {
     pub struct AdmittedWasmT2Receipt(
         0 raw d: Dig,
@@ -202,249 +64,149 @@ sealed_record! {
         7 copy nanoda_stack_size_bytes: u64,
     )
 }
+fn vo<'a>(d: &'a Dig, x: &'a str, p: Pol, m: Em, r: &'a [Ra]) -> sar::CoreWasmT2StmtView<'a> {
+    sar::CoreWasmT2StmtView {
+        digs: d,
+        export: x.as_bytes(),
+        pol: p,
+        mode: m,
+        residuals: r,
+    }
+}
+impl VerifiedWasmT2LiveReplayToken {
+    pub fn verify_lms_signature(s: &St, pk: &LmsPublicKey, sig: &LmsSignature) -> R<Self> {
+        let v = verify_lms_signature(pk, sig, &wasm_t2_lms_signing_message(s))
+            .k(E_WASM_T2_LMS_AUTH_FAILED)?;
+        let (p, g) = (v.pubkey_blake3(), v.signature_blake3());
+        sar::verify_wasm_t2_pubkey_custody_core(
+            &s.0[4],
+            &s.0[0],
+            p.as_bytes(),
+            &DEV_CI_LMS_PUBKEY_BLAKE3,
+        )
+        .map_err(se)?;
+        Ok(Self(s.0[6], s.0[5], s.0[4], p.into(), g.into()))
+    }
+}
 impl Rc {
     cim! {
         _s;
-        pub schema() -> &'static str => SCH;
-        pub verification_tier() -> &'static str => TIER;
-        pub semantics_module() -> &'static str => SEM;
-        pub soundness_theorem() -> &'static str => THM;
-        pub verification_mode() -> &'static str => if _s.6 { M_LIV } else { M_STR };
-        pub host_wasm_jit_outside_lean_tcb() -> B => _s.4.jit();
+        pub schema() -> &'static str => WASM_T2_RECEIPT_SCHEMA;
+        pub verification_tier() -> &'static str => WASM_T2_TIER_CANONICAL;
+        pub semantics_module() -> &'static str => WASM_T2_SEMANTICS_MODULE;
+        pub soundness_theorem() -> &'static str => WASM_T2_SOUNDNESS_THEOREM;
+        pub verification_mode() -> &'static str => if _s.6 { WASM_T2_LIVE_REPLAYED_MODE } else { WASM_T2_STRUCTURAL_ONLY_MODE };
+        pub host_wasm_jit_outside_lean_tcb() -> B => _s.4.host_wasm_jit_outside_lean_tcb();
         pub admitted() -> B => _s.6;
         pub independent_kernel_verified() -> B => _s.6;
     }
 }
 impl From<Ie> for E {
     fn from(e: Ie) -> Self {
-        Self::ke(match e {
-            Ie::UnauthorizedImport => RI,
-            Ie::Uleb128Overflow | Ie::Sleb128Overflow => UL,
-            Ie::UnguardedI32WrapI64 => UW,
-            Ie::ExportNotFound => NF,
-            _ => IM,
-        })
+        Self::ke(sar::map_wasm_interp_err_code(e))
     }
-}
-pub fn compute_wasm_t2_artifact_blake3(ssa: &B3, wb: &[u8]) -> B3 {
-    H::dom(D_ART)
-        .css(&[TIER, &encode_hex(ssa)])
-        .u64(wb.len() as u64)
-        .u(wb)
-        .fin()
-}
-const fn ptag(p: Pol) -> &'static str {
-    match p {
-        Pol::DenyAll => "pureNoImportPolicy",
-        Pol::EnvMemoryOnly => "envMemoryOnlyPolicy",
-    }
-}
-fn chk_res(m: Em, dec: &[Ra]) -> R<V<Ra>> {
-    let set: S<_> = dec.iter().copied().collect();
-    ck!(Ra::BASE.iter().all(|b| set.contains(b)), MB);
-    let (req, c) = if m.jit() {
-        (Ra::WasmHostJit, MH)
-    } else {
-        (Ra::WasmVerifiedInterpreter, MV)
-    };
-    ck!(set.contains(&req), c);
-    let _w = verify_wasm_t2_disclosures(vt(m), dmask(dec)).k(c)?;
-    Ok(set.into_iter().collect())
 }
 pub fn compute_wasm_t2_receipt_blake3(s: &St, live: B) -> B3 {
-    H::dom(D_RCP)
-        .css(&[SCH, TIER, SEM, THM])
-        .b3s(&s.0)
-        .lcs(&s.1)
-        .fl(live)
-        .u64(NS)
-        .fin()
+    sar::compute_wasm_t2_receipt_digest_core(&s.0, s.1.as_bytes(), live)
 }
 pub fn wasm_t2_lms_signing_message(s: &St) -> V<u8> {
-    let mut m = cat(&[
-        WASM_T2_LMS_SIGN_DOMAIN,
-        TIER.as_bytes(),
-        &[0],
-        SEM.as_bytes(),
-        &[0],
-    ]);
-    s.0.iter().for_each(|d| m.extend_from_slice(d));
-    m
+    sar::encode_wasm_t2_lms_signing_msg_core(&s.0).to_vec()
 }
 pub fn validate_wasm_export_name_ident(en: &str) -> R {
-    ck!(!en.is_empty(), NF);
-    ck!(en.len() <= 128 && is_ascii_alnum_us(en), IN);
-    Ok(())
+    sar::validate_wasm_t2_export_ident_core(en.as_bytes()).map_err(se)
 }
-fn dec_guard(expr: &[u8]) -> R<(V<WasmCoreOp>, V<WasmCtrlTarget>, U)> {
-    let c = expr.len().saturating_add(16);
-    let (mut ops, mut ts) = (
+fn sc(n: U) -> (V<WasmCoreOp>, V<WasmCtrlTarget>) {
+    let c = n.saturating_add(16);
+    (
         vec![WasmCoreOp::Nop; c],
-        vec![
-            WasmCtrlTarget {
-                has_else: false,
-                else_pc: 0,
-                end_pc: 0
-            };
-            c
-        ],
-    );
-    let n = decode_wasm_body_ops(expr, &mut ops, &mut ts)?;
-    check_guarded_i32_wrap_i64_ops(&ops, n)?;
-    Ok((ops, ts, n))
+        vec![sar::wasm_t2_default_ctrl_target(); c],
+    )
 }
 pub fn validate_wasm_binary_for_t2(wb: &[u8], pol: Pol, en: &str) -> R<WasmModuleSummary> {
-    validate_wasm_export_name_ident(en)?;
-    let _w = verify_wasm_t2_header(wb).k(IM)?;
-    let sum = validate_wasm_module_core(wb, pol)?;
-    for i in 0..sum.code_count as U {
-        let (cs, ce) = lookup_code_body_span_core(wb, pol, i)?;
-        let b = &wb[cs..ce];
-        dec_guard(&b[skip_code_body_locals_prefix(b)?..])?;
-    }
-    find_exported_func_core(wb, pol, en.as_bytes())?;
-    Ok(sum)
+    let (mut o, mut t) = sc(wb.len());
+    sar::validate_wasm_t2_module_and_guards_core(wb, pol, en.as_bytes(), &mut o, &mut t).map_err(se)
 }
-pub fn build_consumer_wasm_t2_statement(spec: &ConsumerWasmT2Spec<'_>) -> R<St> {
-    let (&sp, &ct, &ab, &ss, &en, &wb, &pol, &mode, &dr) = spec.tup();
-    let (ras, sum) = (chk_res(mode, dr)?, val_w(wb, pol, en)?);
-    let mut ds = [sp, ct, ab, ss, blake3_bytes(wb), art3(&ss, wb), [0; 32]];
-    ds[6] = H::dom(D_STM)
-        .css(&[TIER, SEM, THM, BND])
-        .b3s(&ds[..6])
-        .lcs(en)
-        .css(&[ptag(pol), mode.as_str()])
-        .list(&ras, |h, r| {
-            h.lcs(r.canonical_str());
-        })
-        .fin();
-    let sig = format!(
-        "theorem wasm_t2_{en}_certified : {BND}.tier = .T2_WASM_BYTECODE \
-         /\\ {BND}.hostWasmJitOutsideLeanTcb = {} \
-         /\\ {VFN} {SEM}.{} artifactBytes \"{en}\" coreExpr = true",
-        mode.jit(),
-        ptag(pol)
-    );
-    Ok(St(ds, en.into(), pol, mode, ras, sum, sig))
+pub fn build_consumer_wasm_t2_statement(sp: &ConsumerWasmT2Spec<'_>) -> R<St> {
+    let (e, p, m) = (sp.export_name, sp.import_policy, sp.execution_mode);
+    let (mut o, mut t) = sc(sp.wasm_bytes.len());
+    let b = sar::build_wasm_t2_stmt_from_spec(sp, &mut o, &mut t).map_err(se)?;
+    let mut sb = vec![0; sar::wasm_t2_sig_cap(e.len())];
+    let n = sar::format_wasm_t2_sig_into_core(e.as_bytes(), m, p, &mut sb).map_err(se)?;
+    sb.truncate(n);
+    Ok(St(
+        b.digests,
+        e.into(),
+        p,
+        m,
+        b.residuals.to_residuals()[..b.residuals.len].to_vec(),
+        b.summary,
+        String::from_utf8(sb).unwrap_or_default(),
+    ))
 }
-fn recheck(s: &St, wb: &[u8]) -> R<(B3, B3)> {
-    val_w(wb, s.2, &s.1)?;
-    Ok((blake3_bytes(wb), art3(&s.0[3], wb)))
-}
-fn mk_rcpt(s: &St, live: B, ras: V<Ra>, nstk: u64) -> Rc {
-    Rc(s.0, rcp3(s, live), s.1.clone(), s.2, s.3, ras, live, nstk)
+fn mr(s: &St, w: sar::VerifiedRecipePlanWitness, ns: u64) -> Rc {
+    Rc(
+        s.0,
+        w.receipt_digest(),
+        s.1.clone(),
+        s.2,
+        s.3,
+        s.4.clone(),
+        w.wasm_t2_live(),
+        ns,
+    )
 }
 pub fn admit_wasm_t2_receipt(s: &St, wb: &[u8], u: &UntrustedWasmT2ReceiptInput<'_>) -> R<Rc> {
-    let (
-        &sc,
-        &v,
-        &sm,
-        &st,
-        &sp,
-        &ct,
-        &ab,
-        &ss,
-        &w0,
-        &ar,
-        &sb,
-        &en,
-        &ra,
-        &ax,
-        &np,
-        &ns,
-        &cp,
-        &lp,
-        &lr,
-        &rb,
-    ) = u.tup();
-    ck!(sc == SCH, BM);
-    ck!(v == TIER, TF);
-    ck!(sm == SEM && st == THM, SM);
-    let (rr, ra3) = recheck(s, wb)?;
-    ck!(
-        [sp, ct, ab, ss, w0, ar, sb] == s.0 && w0 == rr && ar == ra3 && en == s.1,
-        BM
-    );
-    let ras = chk_res(s.3, ra)?;
-    ck!(ras == s.4, RM);
-    ck!(ax.iter().all(|a| WASM_T2_PERMITTED_AXIOMS.contains(a)), FA);
-    ck!(ns == NS && np && cp && lp, KG);
-    ck!(rb.is_none_or(|c| c == rcp3(s, lr)), RD);
-    Ok(mk_rcpt(s, false, ras, ns))
+    let (mut o, mut t) = sc(wb.len());
+    let sv = vo(&s.0, &s.1, s.2, s.3, &s.4);
+    Ok(mr(
+        s,
+        sar::verify_wasm_t2_receipt_view_core(&sv, wb, u, &mut o, &mut t).map_err(se)?,
+        u.nanoda_stack_size_bytes,
+    ))
 }
 pub fn admit_wasm_t2_with_token(s: &St, wb: &[u8], tok: &VerifiedWasmT2LiveReplayToken) -> R<Rc> {
-    let ((rr, ra), e) = (recheck(s, wb)?, ct_root_eq);
-    ck!(
-        e(&rr, &s.0[4])
-            && e(&ra, &s.0[5])
-            && e(&tok.0, &s.0[6])
-            && e(&tok.1, &s.0[5])
-            && e(&tok.2, &s.0[4]),
-        BM
-    );
-    let (nz, dev) = pkf(&tok.3);
-    let _w = verify_wasm_t2_admission(
+    let (mut o, mut t) = sc(wb.len());
+    let sv = vo(&s.0, &s.1, s.2, s.3, &s.4);
+    let w = sar::verify_wasm_t2_token_view_core(
+        &sv,
         wb,
-        vt(s.3),
-        dmask(&s.4),
-        nz32(&rr),
-        nz32(&s.0[0]),
-        nz,
-        dev,
-        true,
+        &[tok.0, tok.1, tok.2],
+        tok.3.as_bytes(),
+        &DEV_CI_LMS_PUBKEY_BLAKE3,
+        &mut o,
+        &mut t,
     )
-    .k(BM)?;
-    Ok(mk_rcpt(s, true, s.4.clone(), NS))
+    .map_err(se)?;
+    Ok(mr(s, w, WASM_T2_NANODA_STACK_BYTES))
 }
 pub fn execute_admitted_wasm_t2_verified(
-    adm: &Rc,
+    a: &Rc,
     wb: &[u8],
     args: &[WasmCoreVal],
     mem: &mut [u8],
     pages: u32,
     fuel: u64,
 ) -> R<WasmExecOutcome> {
-    ck!(adm.6, UX);
-    ck!(adm.4 == Em::VerifiedWasmInterpCore, UM);
-    ck!(blake3_bytes(wb) == adm.0[4], BM);
-    ck!(
-        (pages as u64).checked_mul(WASM_CORE_PAGE_SIZE) == Some(mem.len() as u64),
-        EX
-    );
-    let meta = find_exported_func_core(wb, adm.3, adm.2.as_bytes())?;
-    let (body, z) = (
-        &wb[meta.code_body_start..meta.code_body_end],
-        WasmCoreVal::I64(0),
-    );
-    let mut locs = vec![z; 2048];
-    let (nloc, off) = init_func_locals_from_body(&meta, body, args, &mut locs).k(EX)?;
-    let ((ops, ts, n), mut vs, mut cs) = (
-        dec_guard(&body[off..])?,
+    let z = WasmCoreVal::I64(0);
+    let (mut o, mut t) = sc(wb.len());
+    let (mut l, mut v, mut c) = (
+        vec![z; 2048],
         vec![z; 256],
-        vec![
-            WasmCtrlFrame {
-                kind: WasmCtrlKind::Block,
-                start_pc: 0,
-                end_pc: 0,
-                stack_height: 0,
-                has_result: false,
-                result_is_i64: false,
-            };
-            128
-        ],
+        vec![sar::wasm_t2_default_ctrl_frame(); 128],
     );
-    exec_wasm_ops_bounded(
-        &ops,
-        &ts,
-        n,
-        &mut locs,
-        nloc,
-        &mut vs,
-        &mut cs,
+    sar::decode_and_exec_wasm_t2_view_core(
+        &vo(&a.0, &a.2, a.3, a.4, &a.5),
+        a.6,
+        wb,
+        args,
         mem,
         pages,
         fuel,
-        meta.result_type == WasmCoreValType::I64,
+        &mut l,
+        &mut o,
+        &mut t,
+        &mut v,
+        &mut c,
     )
-    .k(EX)
+    .map_err(se)
 }

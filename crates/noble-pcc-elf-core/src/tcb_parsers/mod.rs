@@ -23,6 +23,7 @@ pub mod reflective_promotion_core;
 pub mod release_checker_core;
 pub mod sandbox_preflight_core;
 pub mod seccomp_cbpf_core;
+pub mod ssa_ast_recipe_core;
 pub mod ssa_merkle_roles_core;
 pub mod stage1_boot_core;
 pub mod stmt_stage_core;

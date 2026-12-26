@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 pub(crate) use crate::option_b_dag::t::{pub_codes as pub_err_codes, *};
+pub(crate) use noble_pcc_elf_core::{
+    blake3_core::blake3_hash_256 as blake3_bytes,
+    tcb_parsers::ssa_ast_recipe_core::{self as sar, blake3_slices_core as blake3_slices},
+};
+pub use sar::{E_RECIPE_INVALID_DIGEST, E_RECIPE_STALE_CALLER_CONTRACT};
 pub(crate) trait ErrKey: Sized {
     type K;
     fn ke(k: Self::K) -> Self;
@@ -46,27 +51,15 @@ macro_rules! ck {
     };
 }
 macro_rules! pub_strs {
-    ($($n:ident $(=> $a:ident)? = $v:expr),* $(,)?) => {
-        $(
-            pub const $n: &str = $v;
-            $(const $a: &str = $n;)?
-        )*
-    };
+    ($($n:ident $(=> $a:ident)? = $v:expr),* $(,)?) => { $(pub const $n: &str = $v; $(const $a: &str = $n;)?)* };
 }
-pub_err_codes!(E_RECIPE_INVALID_DIGEST, E_RECIPE_STALE_CALLER_CONTRACT);
 macro_rules! impl_from_err {
-    ($d:ty; $($t:ty),+ $(,)?) => {
-        $(impl From<$t> for $d {
-            fn from(e: $t) -> Self { Self { code: e.code, message: e.message } }
-        })+
-    };
+    ($d:ty; $($t:ty),+ $(,)?) => { $(impl From<$t> for $d { fn from(e: $t) -> Self { Self { code: e.code, message: e.message } } })+ };
 }
 macro_rules! err_k {
     ($e:ty, $k:ty) => {
         trait _Ek<T>: $crate::recipe::ToEk<T> + Sized {
-            fn k(self, k: $k) -> Result<T, $e> {
-                self.ek(k)
-            }
+            fn k(self, k: $k) -> Result<T, $e> { self.ek(k) }
         }
         impl<T, I: $crate::recipe::ToEk<T>> _Ek<T> for I {}
     };
@@ -88,12 +81,7 @@ macro_rules! err_impl {
 }
 macro_rules! define_coded_error {
     ($n:ident $(, fn $c:ident)?) => {
-        $crate::recipe::der_eq! {
-            pub struct $n {
-                pub code: &'static str,
-                pub message: $crate::recipe::String,
-            }
-        }
+        $crate::recipe::der_eq! { pub struct $n { pub code: &'static str, pub message: $crate::recipe::String } }
         impl $n {
             #[must_use]
             pub fn new(code: &'static str, m: impl Into<$crate::recipe::String>) -> Self {
@@ -101,17 +89,9 @@ macro_rules! define_coded_error {
             }
         }
         $crate::recipe::err_impl!($n, &'static str);
-        $(
-            #[inline]
-            fn $c(c: &'static str, m: impl Into<$crate::recipe::String>) -> $n {
-                $n::new(c, m)
-            }
-        )?
+        $(#[inline] fn $c(c: &'static str, m: impl Into<$crate::recipe::String>) -> $n { $n::new(c, m) })?
     };
-    ($n:ident, k) => {
-        $crate::recipe::define_coded_error!($n);
-        $crate::recipe::err_k!($n, &'static str);
-    };
+    ($n:ident, k) => { $crate::recipe::define_coded_error!($n); $crate::recipe::err_k!($n, &'static str); };
     ($n:ident, core_error $(, $k:ident)?) => {
         $crate::recipe::define_coded_error!($n $(, $k)?);
         impl core::error::Error for $n {}
@@ -119,20 +99,10 @@ macro_rules! define_coded_error {
 }
 macro_rules! define_kind_error {
     ($e:ident, $k:ident) => {
-        $crate::recipe::der_eq! {
-            pub struct $e {
-                pub kind: $k,
-                pub code: &'static str,
-                pub message: $crate::recipe::String,
-            }
-        }
+        $crate::recipe::der_eq! { pub struct $e { pub kind: $k, pub code: &'static str, pub message: $crate::recipe::String } }
         impl $e {
             pub fn new(kind: $k, m: impl Into<$crate::recipe::String>) -> Self {
-                Self {
-                    kind,
-                    code: kind.code(),
-                    message: m.into(),
-                }
+                Self { kind, code: kind.code(), message: m.into() }
             }
         }
         $crate::recipe::err_impl!($e, $k);
@@ -150,15 +120,9 @@ macro_rules! impl_str_enum {
     ($n:ident, $m:ident { $($v:ident => $s:expr),* $(,)? }) => {
         impl $n {
             pub const fn $m(self) -> &'static str {
-                match self { $(Self::$v => $s),* }
-            }
-        }
-    };
-    ($n:ident, $m:ident, parse_opt $p:ident { $($v:ident => $s:expr),* $(,)? }) => {
-        $crate::recipe::impl_str_enum!($n, $m { $($v => $s),* });
-        impl $n {
-            pub fn $p(raw: &str) -> Option<Self> {
-                match raw { $($s => Some(Self::$v),)* _ => None }
+                match self {
+                    $(Self::$v => $s),*
+                }
             }
         }
     };
@@ -176,12 +140,9 @@ macro_rules! impl_str_enum {
 }
 macro_rules! str_enum {
     (pub enum $n:ident $(, parse $e:ty, $c:expr, $l:literal)? { $($v:ident => $s:literal),+ $(,)? }) => {
-        $crate::recipe::str_enum!(pub enum $n, as_str $(, parse $e, $c, $l)? { $($v => $s),+ });
-    };
-    (pub enum $n:ident, $m:ident $(, parse $e:ty, $c:expr, $l:literal)? { $($v:ident => $s:literal),+ $(,)? }) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum $n { $($v),+ }
-        $crate::recipe::impl_str_enum!($n, $m $(, parse_err parse_strict : $e, $c, $l)? { $($v => $s),+ });
+        $crate::recipe::impl_str_enum!($n, as_str $(, parse_err parse_strict : $e, $c, $l)? { $($v => $s),+ });
     };
 }
 macro_rules! impl_getters {
@@ -194,17 +155,13 @@ macro_rules! impl_getters {
     (@f $k:ident $g:ident : $t:ty $(=> $r:ty)?) => { $crate::recipe::impl_getters!(@g $k $g $g : $t $(=> $r)?); };
     (@f $k:ident $g:ident $f:tt : $t:ty $(=> $r:ty)?) => { $crate::recipe::impl_getters!(@g $k $g $f : $t $(=> $r)?); };
     ($ty:ident $(<$lt:lifetime>)? { $($k:ident $g:ident $(at $f:tt)? : $t:ty $(=> $r:ty)?),* $(,)? }) => {
-        impl $(<$lt>)? $ty $(<$lt>)? {
-            $($crate::recipe::impl_getters!(@f $k $g $($f)? : $t $(=> $r)?);)*
-        }
+        impl $(<$lt>)? $ty $(<$lt>)? { $($crate::recipe::impl_getters!(@f $k $g $($f)? : $t $(=> $r)?);)* }
     };
 }
 macro_rules! sealed_record {
     ($(#[$m:meta])* pub struct $ty:ident $(<$lt:lifetime>)? ( $($i:tt $k:ident $g:ident : $t:ty $(=> $r:ty)?),* $(,)? )) => {
         $crate::recipe::der_eq! { $(#[$m])* pub struct $ty $(<$lt>)? ($($t,)*); }
-        impl $(<$lt>)? $ty $(<$lt>)? {
-            $($crate::recipe::impl_getters!(@g $k $g $i : $t $(=> $r)?);)*
-        }
+        impl $(<$lt>)? $ty $(<$lt>)? { $($crate::recipe::impl_getters!(@g $k $g $i : $t $(=> $r)?);)* }
     };
 }
 macro_rules! pub_structs {
@@ -217,10 +174,7 @@ macro_rules! pub_tup {
         $(
             $crate::recipe::pub_structs! { $(#[$m])* pub struct $ty $(<$lt>)? { $($f: $t,)* } }
             impl $(<$lt>)? $ty $(<$lt>)? {
-                pub(crate) fn tup(&self) -> ($(&$t,)*) {
-                    let Self { $($f,)* } = self;
-                    ($($f,)*)
-                }
+                pub(crate) fn tup(&self) -> ($(&$t,)*) { let Self { $($f,)* } = self; ($($f,)*) }
             }
         )*
     };
@@ -230,9 +184,7 @@ macro_rules! delegate_getters {
     (@one fn $s:tt $m:ident : $r:ty) => { pub fn $m(&self) -> $r { self.$s.$m() } };
     (@one copy $s:tt $f:ident : $r:ty) => { pub const fn $f(&self) -> $r { self.$s.$f } };
     ($ty:ident $(<$lt:lifetime>)? => $sub:tt { $($k:ident $m:ident : $r:ty),* $(,)? }) => {
-        impl $(<$lt>)? $ty $(<$lt>)? {
-            $($crate::recipe::delegate_getters!(@one $k $sub $m : $r);)*
-        }
+        impl $(<$lt>)? $ty $(<$lt>)? { $($crate::recipe::delegate_getters!(@one $k $sub $m : $r);)* }
     };
 }
 macro_rules! cim {
@@ -253,63 +205,39 @@ macro_rules! hm {
         $(pub(crate) fn $f(&mut self $(, $a: $t)*) -> &mut Self { let $s = self; $b; $s })+
     };
 }
-pub(crate) struct H(pub(crate) blake3::Hasher);
+pub(crate) struct H(sar::CoreDomainHasher);
 impl H {
     pub(crate) fn dom(d: &str) -> Self {
-        let mut h = Self::raw(d.as_bytes());
-        h.b(0);
-        h
+        Self(sar::CoreDomainHasher::new_domain(d.as_bytes()))
     }
     pub(crate) fn raw(p: &[u8]) -> Self {
-        let mut h = Self(blake3::Hasher::new());
-        h.0.update(p);
-        h
+        Self(sar::CoreDomainHasher::new_raw(p))
     }
     hm! {
         s;
-        u(b: &[u8]) => s.0.update(b);
-        b(b: u8) => s.0.update(&[b]);
-        fl(v: B) => s.0.update(&[u8::from(v)]);
-        cs(x: &str) => s.bs(&[x.as_bytes(), &[0]]);
-        ls(x: &str) => s.u64(x.len() as u64).u(x.as_bytes());
-        lcs(x: &str) => s.ls(x).b(0);
-        bs(ps: &[&[u8]]) => for p in ps { s.0.update(p); };
-        b3s(ds: &[B3]) => for d in ds { s.0.update(d); };
-        css(xs: &[&str]) => for x in xs { s.cs(x); };
-        lss(xs: &[&str]) => for x in xs { s.ls(x); };
-        lcss(xs: &[&str]) => for x in xs { s.lcs(x); };
-        u64s(vs: &[u64]) => for &v in vs { s.u64(v); };
-        u16(v: u16) => s.0.update(&v.to_le_bytes());
-        u32(v: u32) => s.0.update(&v.to_le_bytes());
-        u64(v: u64) => s.0.update(&v.to_le_bytes());
+        u(b: &[u8]) => s.0.update_bytes(b);
+        fl(v: B) => s.0.update_bool(v);
+        cs(x: &str) => s.0.update_cstr(x.as_bytes());
+        ls(x: &str) => s.0.update_len_prefixed(x.as_bytes());
+        lcs(x: &str) => s.0.update_len_prefixed_cstr(x.as_bytes());
+        bs(ps: &[&[u8]]) => s.0.update_slices(ps);
+        lss(xs: &[&str]) => s.0.update_str_lp_slice(xs);
+        lcss(xs: &[&str]) => s.0.update_str_lpc_slice(xs);
+        u64s(vs: &[u64]) => s.0.update_u64_slice(vs);
+        u16(v: u16) => s.0.update_u16_le(v);
+        u32(v: u32) => s.0.update_u32_le(v);
+        u64(v: u64) => s.0.update_u64_le(v);
     }
     pub(crate) fn oh<T: Hi>(&mut self, o: O<&T>) -> &mut Self {
-        self.opt(o, |h, x| x.hi(h))
-    }
-    pub(crate) fn opt<T>(&mut self, o: O<&T>, f: impl FnOnce(&mut Self, &T)) -> &mut Self {
-        self.b(u8::from(o.is_some()));
+        self.fl(o.is_some());
         if let Some(v) = o {
-            f(self, v);
+            v.hi(self);
         }
         self
     }
-    pub(crate) fn list<T>(&mut self, xs: &[T], mut f: impl FnMut(&mut Self, &T)) -> &mut Self {
-        self.u64(xs.len() as u64);
-        xs.iter().for_each(|x| f(self, x));
-        self
-    }
     pub(crate) fn fin(&self) -> B3 {
-        self.0.finalize().into()
+        self.0.finalize()
     }
-}
-pub(crate) fn nz32(x: &B3) -> B {
-    *x != [0u8; 32]
-}
-pub(crate) fn blake3_bytes(d: &[u8]) -> B3 {
-    H::raw(d).fin()
-}
-pub(crate) fn blake3_slices(p: &[&[u8]]) -> B3 {
-    H::raw(&[]).bs(p).fin()
 }
 pub(crate) fn check_allowed_keys<K: AsRef<str>, E>(
     ks: impl IntoIterator<Item = K>,
@@ -322,20 +250,13 @@ pub(crate) fn check_allowed_keys<K: AsRef<str>, E>(
         Ok(())
     })
 }
-fn is_id(s: &str, p: fn(&u8) -> B) -> B {
-    !s.is_empty() && s.as_bytes().iter().all(p)
-}
-pub(crate) fn is_ascii_alnum_us(s: &str) -> B {
-    is_id(s, |b| b.is_ascii_alphanumeric() || *b == b'_')
-}
 define_coded_error!(RecipeError, core_error);
 type R<T = ()> = Result<T, RecipeError>;
+fn re(e: sar::SsaAstRecipeError) -> RecipeError {
+    RecipeError::ke(e.error_code())
+}
 pub fn validate_blake3_hex64(v: &str, _f: &str) -> R {
-    ck!(
-        v.len() == 64 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        E_RECIPE_INVALID_DIGEST
-    );
-    Ok(())
+    sar::validate_recipe_blake3_hex64(v.as_bytes()).map_err(re)
 }
 pub_tup! {
     pub struct RecipeLayerIdentity {
@@ -356,14 +277,24 @@ impl RecipeLayerIdentity {
     }
     pub fn validate(&self) -> R {
         let (a, b, c) = self.tup();
-        [a, b, c]
-            .into_iter()
-            .try_for_each(|v| validate_blake3_hex64(v, ""))
+        let w = sar::verify_recipe_layer_identity_core(a.as_bytes(), b.as_bytes(), c.as_bytes())
+            .map_err(re)?;
+        ck!(w.layer_digests_valid(), E_RECIPE_INVALID_DIGEST);
+        Ok(())
     }
 }
 pub fn verify_caller_import_compatibility(exp: &str, nc: &RecipeLayerIdentity) -> R {
-    validate_blake3_hex64(exp, "")?;
-    nc.validate()?;
-    ck!(exp == nc.contract_id, E_RECIPE_STALE_CALLER_CONTRACT);
+    let (a, b, c) = nc.tup();
+    let w = sar::verify_recipe_caller_compat_core(
+        exp.as_bytes(),
+        a.as_bytes(),
+        b.as_bytes(),
+        c.as_bytes(),
+    )
+    .map_err(re)?;
+    ck!(
+        w.layer_digests_valid() && w.contract_match(),
+        E_RECIPE_STALE_CALLER_CONTRACT
+    );
     Ok(())
 }
