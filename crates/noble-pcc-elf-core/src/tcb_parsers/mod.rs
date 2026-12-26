@@ -26,6 +26,7 @@ pub mod pcc_receipt_ledger_core;
 pub mod pilot_port_res_core;
 pub mod reflective_promotion_core;
 pub mod release_checker_core;
+pub mod roles_ast_wc_core;
 pub mod sandbox_preflight_core;
 pub mod seccomp_cbpf_core;
 pub mod ssa_ast_recipe_core;
