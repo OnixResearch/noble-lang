@@ -21,25 +21,25 @@
   },
   "loc_ceilings": {
     "noble_pcc_prod_loc": {
-      "ceiling": 8880,
+      "ceiling": 8220,
       "max_unclaimed_headroom": 100
     },
     "unverified_tcb_prod_loc": {
-      "ceiling": 28470,
+      "ceiling": 27340,
       "max_unclaimed_headroom": 100
     },
     "noble_pcc_non_ws_bytes": {
-      "ceiling": 217000,
+      "ceiling": 201000,
       "max_unclaimed_headroom": 4096
     },
     "unverified_tcb_non_ws_bytes": {
-      "ceiling": 662000,
+      "ceiling": 636000,
       "max_unclaimed_headroom": 8192
     }
   },
   "proof_floors": {
-    "compile_fail_proofs_min": 131,
-    "type_tripwires_min": 75,
+    "compile_fail_proofs_min": 147,
+    "type_tripwires_min": 82,
     "ouroboros_store_tcb_nodes_min": 64
   }
 }

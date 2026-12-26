@@ -3494,6 +3494,198 @@
       "sha256": "5252dc9c93d3971fbda5c6919ac04e537039a034c642e802546adefae3a0bad5",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
     },
+    "lib::tcb_parsers::elf_view_core::ELF64_DYN_ENTSIZE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ELF64_DYN_ENTSIZE: usize = 16;",
+      "sha256": "15986d3eb384a6c155abfdb1b5ab2bef4900d7e20ec188dc959f9f8d99b38761",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::ELF64_RELA_ENTSIZE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ELF64_RELA_ENTSIZE: usize = 24;",
+      "sha256": "8bbede65a9b3f16676ee4414dd466638752c26040e601003ad60ba77d4acbd5f",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::ELF64_REL_ENTSIZE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ELF64_REL_ENTSIZE: usize = 16;",
+      "sha256": "ec5a459f0b1c9da59e1aedf8881a1462625f069bf17eb141d9c5ceafbc474847",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::ELF64_SHDR_MIN_SIZE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ELF64_SHDR_MIN_SIZE: usize = 64;",
+      "sha256": "451ae11b7b6d6b715f8b8e5b7ca18276d70328bc627e44152d4351a088eda14a",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::ELF64_SYM_SIZE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ELF64_SYM_SIZE: usize = 24;",
+      "sha256": "5d20744f54dc2e45cdf751f7d6df6f16134e71cffc43294398675712b80640ba",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::ET_REL": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ET_REL: u16 = 1;",
+      "sha256": "6ae4f0cd5b241048d5e28a17a10eb8e7fb0f326bf7561b92f0214865d641da32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::PT_NULL": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PT_NULL: u32 = 0;",
+      "sha256": "cec83a8993ac682ffaf3f158e02c1866d611ae0913fbfe4414ccfb80395d4954",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::R_X86_64_IRELATIVE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const R_X86_64_IRELATIVE: u32 = 37;",
+      "sha256": "d1acae0a205b20e3fe22510e862308a3a0941f51c0561a63aac2774a1467beaa",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::R_X86_64_NONE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const R_X86_64_NONE: u32 = 0;",
+      "sha256": "d6e47e7f7fcb515321696343a21530eed1ad3252a732206f7ca6be5ae33d5ba7",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::R_X86_64_RELATIVE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const R_X86_64_RELATIVE: u32 = 8;",
+      "sha256": "f2a5e9e0c80ebb8368476b38b4dd5f78bc2a951cbec18df5e6f73432b1af03f8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::SHF_EXECINSTR": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SHF_EXECINSTR: u64 = 4;",
+      "sha256": "b2d9dbd53267376cbb412d87f73b389933adcabc9943d54fb998dce5343cae0f",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::SHN_LORESERVE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SHN_LORESERVE: u16 = 0xff00;",
+      "sha256": "500ba61b2736452eadebbb7371970e138bc30e1c069fda8fb8e2efcf604b4813",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::SHN_XINDEX": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SHN_XINDEX: u16 = 0xffff;",
+      "sha256": "7e99a7eafe1599451bc793740bc116ad38a086cdcb0f32109455d9ab541e746f",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::SHT_DYNSYM": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SHT_DYNSYM: u32 = 11;",
+      "sha256": "992e5ca69419675ea770a4c6a9d196a25a1a0a94721659dabc230916169b8824",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::SHT_FINI_ARRAY": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SHT_FINI_ARRAY: u32 = 15;",
+      "sha256": "d72c05b02578890ecdce82deca2cff9acd019cd533af68659c865cf6eefc5477",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::SHT_INIT_ARRAY": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SHT_INIT_ARRAY: u32 = 14;",
+      "sha256": "57595817b8cbbf05c83174e15f71a6dc84877dd43b4bf6cbfa6a7e8d31ebb80a",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::SHT_NOBITS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SHT_NOBITS: u32 = 8;",
+      "sha256": "36ee2a1ce7be5aa8c5c15b54898eef484ba3ffdfba095fdfb58c77c7d0c6aea6",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::SHT_PREINIT_ARRAY": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SHT_PREINIT_ARRAY: u32 = 16;",
+      "sha256": "d7c6885b7cac21f56832018d94fb887f493bcad62be840cbec1894f715dfdd40",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::SHT_STRTAB": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SHT_STRTAB: u32 = 3;",
+      "sha256": "2aef637ddc375e1fdedb9dad67aae7933cdcebb272a210c4021941e04d9b9b84",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::SHT_SYMTAB": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SHT_SYMTAB: u32 = 2;",
+      "sha256": "7916f046093eb75709a978df2a18a003d09ee9acadfd9e9b8b51b2594a36cabe",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::STB_GLOBAL": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STB_GLOBAL: u8 = 1;",
+      "sha256": "336cf7c60bce44ffe26882abd7e9c362f5603fcc87656b72e7b534a457ab44bd",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::STB_WEAK": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STB_WEAK: u8 = 2;",
+      "sha256": "8ee8a97c8f6a0a3d2bff68f07052ece98974943c39686d1ab9ea06700de337a0",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::STT_FUNC": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STT_FUNC: u8 = 2;",
+      "sha256": "00c1677abb6bd8d535e2d6375b104fd18da7b3dde4a40ee96a66d1af2509a4e6",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::STT_GNU_IFUNC": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STT_GNU_IFUNC: u8 = 10;",
+      "sha256": "fabe3e02446dd14f4b7606f18ea11f2ebe526478e76920f49375eb1b627bb639",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
     "lib::tcb_parsers::export_dag_parse_core::EXPORT_DAG_MAX_JSON_DEPTH": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -15278,6 +15470,744 @@
       "signature": "pub fn verify_elf_so_symbol_gap_policy( exported_symbol_count: u64, verified_symbol_count: u64, has_abs_or_ifunc: bool, trailing_padding_bytes: u64, unverified_text_bytes: u64, ) -> Result<VerifiedElfSoCoverageWitness, CoreElfSoAuditError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
     },
+    "lib::tcb_parsers::elf_view_core::ElfViewCoreError::error_code": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures self == ElfViewCoreError::NotElf64 ==> res == \"E_PCC_NOT_ELF64\", self == ElfViewCoreError::LoaderViewMismatch ==> res == \"E_PCC_LOADER_VIEW_MISMATCH\", self == ElfViewCoreError::DynamicOverlapsMetadata ==> res == \"E_PCC_ELF_DYNAMIC_OVERLAPS_METADATA\", self == ElfViewCoreError::StaticPvhPaddrOverlap ==> res == \"E_PCC_LEAF_PADDR_OVERLAP\", self == ElfViewCoreError::StaticPvhPaddrVaddrMismatch ==> res == \"E_PCC_LEAF_PADDR_VADDR_MISMATCH\", self == ElfViewCoreError::WxSegment ==> res == \"E_PCC_WX_SEGMENT\", self == ElfViewCoreError::DtNeededForbidden ==> res == \"E_PCC_DT_NEEDED_FORBIDDEN\", self == ElfViewCoreError::PnXnumForbidden ==> res == \"E_PCC_ELF_PN_XNUM_FORBIDDEN\", ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0ec5f214f35bab7450988809893379b7af1f6d0011fcff83cbed4dead5695d8a",
+      "signature": "pub const fn error_code(self) -> &'static str",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedElfSectionTableWitness::e_machine": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_shdr_witness_e_machine(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "680b8e53f482ffd2f999c0bfda7ad2f4315ff388bfcfb5bed200f99089487daa",
+      "signature": "pub const fn e_machine(&self) -> u16",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedElfSectionTableWitness::e_phoff": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_shdr_witness_e_phoff(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5deb1d13cac4ce20edc9dd3a8db81f15fe80e2674bb16d67c7bf845c36844871",
+      "signature": "pub const fn e_phoff(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedElfSectionTableWitness::e_type": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_shdr_witness_e_type(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b3e1a8e1c88359ae4971ae36278fd809abf720dfa989f03f6e98c59771c9f45c",
+      "signature": "pub const fn e_type(&self) -> u16",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedElfSectionTableWitness::phdr_table_bytes": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_shdr_witness_phdr_table_bytes(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1891e7ee76f1a675032b575ea0c1677a8229cbec21609e7f0967e80250fb52af",
+      "signature": "pub const fn phdr_table_bytes(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedElfSectionTableWitness::phnum": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_shdr_witness_phnum(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "16246a6861bbd2cc7d418927a7982acc13460ca52b1fbcc46c29862c06a9f3cf",
+      "signature": "pub const fn phnum(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedElfSectionTableWitness::shentsize": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_shdr_witness_shentsize(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8bd998c0d5d79e4f1dc4105c2e0816928446db6a33b5288c2a14cb33d68c26d7",
+      "signature": "pub const fn shentsize(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedElfSectionTableWitness::shnum": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_shdr_witness_shnum(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a1d4d85a12ed1dea502e57134b1f341ab5bbbd909989a75562a12dc79f350a74",
+      "signature": "pub const fn shnum(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedElfSectionTableWitness::shoff": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_shdr_witness_shoff(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5f350fca12b945f3e69a3316ab1ede8d7f913b850e027fa7e717d513772761cb",
+      "signature": "pub const fn shoff(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedElfSectionTableWitness::shstr_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_shdr_witness_shstr_len(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "79e50ad5bcd0f133a0c2246e6dc68dfec610f5d567fb92d3f22984225d2aa512",
+      "signature": "pub const fn shstr_len(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedElfSectionTableWitness::shstr_off": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_shdr_witness_shstr_off(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8bdc1dc41d1baf31394bce01a2668acc734393fca8311aa25ba2fed570d1a5b3",
+      "signature": "pub const fn shstr_off(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedElfSectionTableWitness::shstrndx": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_shdr_witness_shstrndx(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "55604686078835c150879cd378095d3c53cbe08b81831cbc1a3cd0198b6edc73",
+      "signature": "pub const fn shstrndx(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedPtDynamicPolicyWitness::dyn_filesz": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pt_dyn_witness_filesz(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "800958db9f57a3ceed8aa154563acef70ce0d5ce68e1a764db78bb3d9622d267",
+      "signature": "pub const fn dyn_filesz(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedPtDynamicPolicyWitness::dyn_memsz": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pt_dyn_witness_memsz(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f296a2b19b503656841cd0b19cf15acd031889c8bea635bccf49afa7dde3d903",
+      "signature": "pub const fn dyn_memsz(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedPtDynamicPolicyWitness::dyn_vaddr": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pt_dyn_witness_vaddr(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5cf3c2f4e2ecfb736d07f300d0189d034b45d322f51c1f5d5fe50118ae080d97",
+      "signature": "pub const fn dyn_vaddr(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedPtDynamicPolicyWitness::mapped_bytes_equal": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pt_dyn_witness_mapped_eq(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d443e01942052786b1749e5356735bae2b99a5ac40fa034de7bcab7f3086a4fb",
+      "signature": "pub const fn mapped_bytes_equal(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedPtDynamicPolicyWitness::tags": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pt_dyn_witness_tags(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8372a6bb7d8bfcc97a5c1903287c1349445c8807ce917af9018692c9eb0d2e8f",
+      "signature": "pub const fn tags(&self) -> ParsedDynamicTags",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedStaticPvhPolicyWitness::all_paddr_eq_vaddr": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pvh_witness_paddr_eq_vaddr(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ab97d17dc8d0a99c74751ddddfbfd8cae3e67ba65a28fa0bbd2c7e214635670e",
+      "signature": "pub const fn all_paddr_eq_vaddr(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedStaticPvhPolicyWitness::e_type": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pvh_witness_e_type(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e64e3ea3e5115930e9447b9be6d54b8b97c50df461b8f19a5430329b712c2a2f",
+      "signature": "pub const fn e_type(&self) -> u16",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedStaticPvhPolicyWitness::physical_non_overlap_verified": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pvh_witness_phys_non_overlap(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1c3be0dfe3d1f418ac6d697f44ab4ef5292cd6dd171dcf6f726fd4899c5459e2",
+      "signature": "pub const fn physical_non_overlap_verified(&self) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::VerifiedStaticPvhPolicyWitness::pt_load_count": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_pvh_witness_pt_load_count(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "2785fca7537b939b78a9f2f948e0982e26e6c5b7df71e4718c6c4f969e337560",
+      "signature": "pub const fn pt_load_count(&self) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::audit_loaded_section_policy": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() ==> ( sh_type != SHT_RELR && !(sh_type >= 0x6fff_fffdu32 && sh_type <= 0x6fff_ffffu32) && (sh_size > 0u64 ==> ( sh_type != SHT_INIT_ARRAY && sh_type != SHT_PREINIT_ARRAY && sh_type != SHT_FINI_ARRAY )) ), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "c5da9d25baf71e98637113302ff52d0700086a852dc482f333649e67ccb96123",
+      "signature": "pub fn audit_loaded_section_policy( sh_type: u32, sh_size: u64, name: &[u8], ) -> Result<(), ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::audit_phdr_table_policy": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires phnum > 0 ==> (phoff as int) + (phnum as int) * (ELF64_PHENTSIZE as int) <= bytes@.len(), ensures match res { Ok(()) => e_machine == EM_X86_64 && (e_type == ET_REL || e_type == ET_EXEC || e_type == ET_DYN) && !(loader_only && e_type == ET_REL), Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9336c50d4aeba26b0a0ff49b9808852cb6ee76f135b9481ecbdb4d93dff19fbd",
+      "signature": "pub fn audit_phdr_table_policy( bytes: &[u8], e_type: u16, e_machine: u16, phoff: usize, phnum: usize, loader_only: bool, ) -> Result<(), ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::check_reloc_target_policy": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() ==> ( exists|i: int| 0 <= i < writable@.len() && #[trigger] writable@[i].lo <= sp.lo && sp.hi <= writable@[i].hi ), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8439b287dd6e7f676b01eba38dc7db936505525c719141a026cdec11380de870",
+      "signature": "pub fn check_reloc_target_policy( writable: &[HalfOpenInterval], metadata: &[HalfOpenInterval], sp: HalfOpenInterval, ) -> Result<(), ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::is_exported_dyn_sym": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> spec_is_exported_dyn_sym(*sym), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e4e5acdeb816cdd445dbeb16cca73ddc8de6f90daf52d5217ff11df07330eb6a",
+      "signature": "pub fn is_exported_dyn_sym(sym: &Elf64SymFields) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::lemma_pt_dynamic_exec_flags_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_pt_dynamic_perms_valid(dp_flags, ct_flags),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "(dp_flags & PF_X) != 0u32,"
+      ],
+      "sha256": "9db0ff0e4f602da9f43e41aa1a815827f6dcc7e82f1d3acb919343f5844e2f8a",
+      "signature": "pub proof fn lemma_pt_dynamic_exec_flags_rejected(dp_flags: u32, ct_flags: u32)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::lemma_pt_dynamic_memsz_mismatch_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!(p_memsz == p_filesz),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "p_memsz != p_filesz,"
+      ],
+      "sha256": "f9f5beba08ecfbabc68a2fb809b6a7d6a18c5c7e89e41a6d36c634b867ed131b",
+      "signature": "pub proof fn lemma_pt_dynamic_memsz_mismatch_rejected(p_filesz: u64, p_memsz: u64)",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::lemma_static_pvh_non_exec_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_static_pvh_policy_valid(bytes, hdr, pt_loads),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "hdr.e_type != ET_EXEC,"
+      ],
+      "sha256": "13bcd3e66d484eb048c96163b88a321cf931ee2962c661f683e3cb5cd8472b6b",
+      "signature": "pub proof fn lemma_static_pvh_non_exec_rejected( bytes: Seq<u8>, hdr: Elf64HeaderInfo, pt_loads: Seq<PtLoadEntry>, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::lemma_static_pvh_paddr_mismatch_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_static_pvh_policy_valid(bytes, hdr, pt_loads),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "0 <= bad_idx < pt_loads.len(), pt_loads[bad_idx].p_paddr != pt_loads[bad_idx].p_vaddr,"
+      ],
+      "sha256": "ced23b3a8794f735cf269e80eab43cedb86220dbfe941b04a94a5ec9b03a383a",
+      "signature": "pub proof fn lemma_static_pvh_paddr_mismatch_rejected( bytes: Seq<u8>, hdr: Elf64HeaderInfo, pt_loads: Seq<PtLoadEntry>, bad_idx: int, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::lemma_static_pvh_policy_implies_physical_isolation": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "hdr.e_type == ET_EXEC, forall|i: int| #![trigger pt_loads[i]] 0 <= i < pt_loads.len() ==> pt_loads[i].p_paddr == pt_loads[i].p_vaddr, forall|i: int, j: int| #![trigger pt_loads[i], pt_loads[j]] 0 <= i < j < pt_loads.len() && pt_loads[i].p_memsz > 0 && pt_loads[j].p_memsz > 0 ==> (pt_loads[i].p_paddr as int) + (pt_loads[i].p_memsz as int) <= (pt_loads[j].p_paddr as int) || (pt_loads[j].p_paddr as int) + (pt_loads[j].p_memsz as int) <= (pt_loads[i].p_paddr as int),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_static_pvh_policy_valid(bytes, hdr, pt_loads),"
+      ],
+      "sha256": "dfcb16d6bdcfa94fd69476c2a4e4193c43114bc5459a920b16216f3b29a98088",
+      "signature": "pub proof fn lemma_static_pvh_policy_implies_physical_isolation( bytes: Seq<u8>, hdr: Elf64HeaderInfo, pt_loads: Seq<PtLoadEntry>, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::map_pt_load_geometry_err": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match err { ElfCoreError::SegmentWxViolation => res == ElfViewCoreError::WxSegment, ElfCoreError::SegmentFileOutOfBounds => res == ElfViewCoreError::NotElf64, ElfCoreError::SegmentPageCongruenceViolation => res == ElfViewCoreError::PageCongruence, ElfCoreError::SegmentUnsortedOrPageOverlap => res == ElfViewCoreError::PtLoadUnordered || res == ElfViewCoreError::OverlappingPtLoad || res == ElfViewCoreError::PageOverlap, _ => res == ElfViewCoreError::LoaderViewMismatch, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "46cceb11887ec9527fd883bafb8dae78f7cc60126d5270fe4857ede0eaa0d2dc",
+      "signature": "pub fn map_pt_load_geometry_err(err: ElfCoreError, segs: &[PtLoadEntry]) -> ElfViewCoreError",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::parse_elf64_phdr_entry": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(p) => (off as int) + (ELF64_PHENTSIZE as int) <= bytes@.len() && p.p_type as int == spec_u32_le(bytes@, off as int) && p.p_flags as int == spec_u32_le(bytes@, off as int + 4) && p.p_offset as int == spec_u64_le(bytes@, off as int + 8) && p.p_vaddr as int == spec_u64_le(bytes@, off as int + 16) && p.p_paddr as int == spec_u64_le(bytes@, off as int + 24) && p.p_filesz as int == spec_u64_le(bytes@, off as int + 32) && p.p_memsz as int == spec_u64_le(bytes@, off as int + 40) && p.p_align as int == spec_u64_le(bytes@, off as int + 48), Err(ElfViewCoreError::NotElf64) => (off as int) + (ELF64_PHENTSIZE as int) > bytes@.len(), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6e93e40d9ba810382e96f8aea9fe8ca0b008b1ef94836b4cfbe39dda8232a06f",
+      "signature": "pub fn parse_elf64_phdr_entry( bytes: &[u8], off: usize, ) -> Result<Elf64PhdrFields, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::parse_elf64_shdr_entry": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(s) => (off as int) + (ELF64_SHDR_MIN_SIZE as int) <= bytes@.len() && s.sh_name as int == spec_u32_le(bytes@, off as int) && s.sh_type as int == spec_u32_le(bytes@, off as int + 4) && s.sh_flags as int == spec_u64_le(bytes@, off as int + 8) && s.sh_addr as int == spec_u64_le(bytes@, off as int + 16) && s.sh_offset as int == spec_u64_le(bytes@, off as int + 24) && s.sh_size as int == spec_u64_le(bytes@, off as int + 32) && s.sh_link as int == spec_u32_le(bytes@, off as int + 40) && s.sh_info as int == spec_u32_le(bytes@, off as int + 44) && s.sh_addralign as int == spec_u64_le(bytes@, off as int + 48) && s.sh_entsize as int == spec_u64_le(bytes@, off as int + 56), Err(ElfViewCoreError::NotElf64) => (off as int) + (ELF64_SHDR_MIN_SIZE as int) > bytes@.len(), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ba2a0c82c2a62c75f59aa58a3064fe1b6fe7ff3476dd72cf06bc0e445c40a3bc",
+      "signature": "pub fn parse_elf64_shdr_entry( bytes: &[u8], off: usize, ) -> Result<Elf64ShdrFields, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::parse_elf64_sym": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(s) => (off as int) + (ELF64_SYM_SIZE as int) <= data@.len() && s.st_name as int == spec_u32_le(data@, off as int) && s.st_info == data@[off + 4] && s.st_other == data@[off + 5] && s.st_shndx as int == spec_u16_le(data@, off + 6) && s.st_value as int == spec_u64_le(data@, off + 8) && s.st_size as int == spec_u64_le(data@, off + 16), Err(ElfViewCoreError::SymtabInvalid) => (off as int) + (ELF64_SYM_SIZE as int) > data@.len(), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "824734c2c8b1c523bb6d2c60f703a03d46e90d1edc92f1584a7c70a172a97f7b",
+      "signature": "pub fn parse_elf64_sym(data: &[u8], off: usize) -> Result<Elf64SymFields, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::parse_gnu_hash_meta": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires spec_pt_load_sorted_nonoverlapping(segs@), ensures match res { Ok(m) => m.vaddr == va && m.nbuckets > 0u32 && m.bloom_size > 0u32 && (m.bloom_size & ((m.bloom_size - 1) as u32)) == 0u32 && m.bloom_shift < 32u32 && (m.symoffset as u64) <= nsyms && (m.hash_syms as u64) == nsyms - (m.symoffset as u64) && (m.buckets_off as int) == 16 + (m.bloom_size as int) * 8 && (m.chains_off as int) == (m.buckets_off as int) + (m.nbuckets as int) * 4 && (m.table_len as int) == (m.chains_off as int) + (m.hash_syms as int) * 4 && (m.table_off as int) + (m.table_len as int) <= bytes@.len(), Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "56e80d9ab6a643f51fcf9e5805527f04b4b521f653fdd0effe0afc3908d6ee17",
+      "signature": "pub fn parse_gnu_hash_meta( bytes: &[u8], segs: &[PtLoadEntry], va: u64, nsyms: u64, ) -> Result<GnuHashMeta, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::parse_sysv_hash_meta": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires spec_pt_load_sorted_nonoverlapping(segs@), ensures match res { Ok(m) => m.vaddr == va && m.nbuckets > 0u32 && (m.table_off as int) + (m.table_len as int) <= bytes@.len() && (m.chains_off as int) == 8 + (m.nbuckets as int) * 4 && (m.table_len as int) == 8 + ((m.nbuckets as int) + (m.nchains as int)) * 4 && forall|k: int| 0 <= k < (m.nbuckets as int) + (m.nchains as int) ==> { let idx = #[trigger] spec_u32_le(bytes@, (m.table_off as int) + 8 + k * 4); (m.nchains == 0u32 && idx == 0) || idx < (m.nchains as int) }, Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "305b8546697ce6692722c56bd517869e54673dc326aac53532c18857076550c8",
+      "signature": "pub fn parse_sysv_hash_meta( bytes: &[u8], segs: &[PtLoadEntry], va: u64, ) -> Result<SysvHashMeta, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::resolve_mapped_slice": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires spec_pt_load_sorted_nonoverlapping(segs@), ensures match res { Ok((off, len)) => (off as int) + (len as int) <= bytes@.len() && len as u64 == sz, Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3b9e9067e829277df0984470fdafa7616ceb5e08e8c04801d45e2cd870f20f16",
+      "signature": "pub fn resolve_mapped_slice( bytes: &[u8], segs: &[PtLoadEntry], va: u64, sz: u64, unmapped_err: ElfViewCoreError, ) -> Result<(usize, usize), ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::resolve_sym_section_index": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(idx) => shndx == SHN_XINDEX || (shndx < SHN_LORESERVE && idx == shndx as usize), Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "bc41351f791acaf6e2b8d314dbe563eca7e21e6b9a715a6e607788496d7d2438",
+      "signature": "pub fn resolve_sym_section_index( shndx: u16, sym_idx: usize, shndx_table: Option<&[u8]>, ) -> Result<usize, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::resolve_verified_exec_symbol_span": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires spec_pt_load_sorted_nonoverlapping(segs@), ensures match res { Ok((fe, fo, fo_u, len_u)) => (fe as int) == (fs as int) + (fsz as int) && fo_u as u64 == fo && len_u as u64 == fsz && (fo_u as int) + (len_u as int) <= bytes@.len(), Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3c512223a52222564f248000b67598d1a80ff91ef7f431e36fd996eadbd063c0",
+      "signature": "pub fn resolve_verified_exec_symbol_span( bytes: &[u8], segs: &[PtLoadEntry], fs: u64, fsz: u64, ) -> Result<(u64, u64, usize, usize), ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::scan_dynamic_table": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(tags) => dyn_bytes@.len() >= ELF64_DYN_ENTSIZE && dyn_bytes@.len() % (ELF64_DYN_ENTSIZE as nat) == 0 && spec_dynamic_tags_consistent(tags), Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3fc680fa9346171c281472add12c7303f34ab3fdf0f3cac4ba64ae4f0dd64477",
+      "signature": "pub fn scan_dynamic_table(dyn_bytes: &[u8]) -> Result<ParsedDynamicTags, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::scan_reloc_table": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(next_budget) => (next_budget as int) == (budget_used as int) + tbl@.len() && next_budget <= budget_limit && tbl@.len() % (if is_rela { ELF64_RELA_ENTSIZE as nat } else { ELF64_REL_ENTSIZE as nat }) == 0, Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "94a04a19cee4b47d115201cc0e486071638b7b4bd07c14d3f611c428cf23ba5b",
+      "signature": "pub fn scan_reloc_table( tbl: &[u8], ent: u64, is_rela: bool, symtab_data: Option<&[u8]>, symtab_entsize: u64, fov: Option<HalfOpenInterval>, enforce_dynamic_policy: bool, writable: &[HalfOpenInterval], metadata: &[HalfOpenInterval], rel_count_prefix: Option<u64>, budget_used: usize, budget_limit: usize, ) -> Result<usize, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::scan_symtab_no_ifunc": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(cnt) => sh_entsize == ELF64_SYM_SIZE as u64 && cnt * ELF64_SYM_SIZE == data@.len() && forall|k: int| 0 <= k < cnt as int ==> (#[trigger] data@[k * (ELF64_SYM_SIZE as int) + 4] & 0xfu8) != STT_GNU_IFUNC, Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "15ceaabd0872dfb2199bea8b8b85214aef48f63f27be0480833ec10fa37bb4c7",
+      "signature": "pub fn scan_symtab_no_ifunc( data: &[u8], sh_entsize: u64, ) -> Result<usize, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::validate_cstr_utf8_match": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(matched) => off < dynstr@.len() && (matched ==> ( (off as int) + target@.len() < dynstr@.len() && dynstr@[(off as int) + target@.len()] == 0u8 && spec_slice_eq_bytes(dynstr@, off as int, (off as int) + target@.len(), target@) )), Err(ElfViewCoreError::InvalidDynstrName) => true, Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "bdef878f67ac11060b084eb121b2f9baa4105b5e3de1bbf3c04c98745a51591d",
+      "signature": "pub fn validate_cstr_utf8_match( dynstr: &[u8], off: usize, target: &[u8], ) -> Result<bool, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::validate_extracted_text_section": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() ==> ( sym_size > 0u64 && sym_size <= max_bytes as u64 && sh_type != SHT_NOBITS && (sh_flags & SHF_EXECINSTR) != 0u64 ), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "c324c1d151527cdc7f644fad0a37c5ae602b1a3204bd374ee75b8d8339ad3cf9",
+      "signature": "pub fn validate_extracted_text_section( sh_type: u32, sh_flags: u64, sec_name: &[u8], sym_size: u64, max_bytes: usize, ) -> Result<(), ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::validate_gnu_hash_chains": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires meta.nbuckets > 0u32, (meta.symoffset as u64) <= nsyms, (meta.hash_syms as u64) == nsyms - (meta.symoffset as u64), (meta.buckets_off as int) == 16 + (meta.bloom_size as int) * 8, (meta.chains_off as int) == (meta.buckets_off as int) + (meta.nbuckets as int) * 4, table@.len() == (meta.chains_off as int) + (meta.hash_syms as int) * 4, old(visited)@.len() == meta.hash_syms, ensures res.is_ok() ==> meta.hash_syms == old(visited)@.len(), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ada3a33d503c2990e799ebacf13d02d2eaa0ebdd72a52a7d682dd684be7bdcf4",
+      "signature": "pub fn validate_gnu_hash_chains( table: &[u8], meta: &GnuHashMeta, nsyms: u64, visited: &mut [bool], ) -> Result<(), ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::validate_symtab_count": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(n) => sh_entsize == ELF64_SYM_SIZE as u64 && data_len % ELF64_SYM_SIZE == 0 && n == data_len / ELF64_SYM_SIZE && n * ELF64_SYM_SIZE == data_len, Err(ElfViewCoreError::BadSymStride) => sh_entsize != ELF64_SYM_SIZE as u64 || data_len % ELF64_SYM_SIZE != 0, Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "26173043aba9c3fbd4089909ec8dff673b073bb4f736c05036344167caa4feeb",
+      "signature": "pub fn validate_symtab_count( sh_entsize: u64, data_len: usize, ) -> Result<usize, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::validate_sysv_hash_acyclic": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires meta.nbuckets > 0u32, (meta.chains_off as int) == 8 + (meta.nbuckets as int) * 4, table@.len() == 8 + ((meta.nbuckets as int) + (meta.nchains as int)) * 4, old(visited)@.len() == meta.nchains as int, ensures res.is_ok() ==> meta.nchains as u64 == nsyms, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "88f0e15cc62f8cfdf033da6e3725965b970adb0148f177106389c2d77081116c",
+      "signature": "pub fn validate_sysv_hash_acyclic( table: &[u8], meta: &SysvHashMeta, nsyms: u64, visited: &mut [bool], ) -> Result<(), ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::validate_target_fn_sym": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( (sym.st_info >> 4u8) == STB_GLOBAL && (sym.st_info & 0xfu8) == STT_FUNC && (sym.st_other & 3u8) == 0u8 && (!loader_view || spec_is_exported_dyn_sym(*sym)) ), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "adf470e1ed0687af9338f3d18b303e94754b300458fb8231eb5c34dbede48112",
+      "signature": "pub fn validate_target_fn_sym( sym: &Elf64SymFields, loader_view: bool, ) -> Result<(), ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::verify_elf64_shdr_table_bounds": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(w) => bytes@.len() >= ELF64_EHDR_SIZE as int && bytes@[0] == 0x7fu8 && bytes@[1] == 0x45u8 && bytes@[2] == 0x4cu8 && bytes@[3] == 0x46u8 && bytes@[4] == ELFCLASS64 && bytes@[5] == ELFDATA2LSB && bytes@[6] == EV_CURRENT && spec_u32_le(bytes@, 20) == EV_CURRENT as int && spec_shdr_witness_shentsize(w) >= ELF64_SHDR_MIN_SIZE && spec_shdr_witness_shnum(w) > 0 && spec_shdr_witness_shstrndx(w) < spec_shdr_witness_shnum(w) && (spec_shdr_witness_shoff(w) as int) + (spec_shdr_witness_shnum(w) as int) * (spec_shdr_witness_shentsize(w) as int) <= bytes@.len() && (spec_shdr_witness_shstr_off(w) as int) + (spec_shdr_witness_shstr_len(w) as int) <= bytes@.len() && (spec_shdr_witness_phnum(w) > 0 ==> ( spec_shdr_witness_e_phoff(w) > 0u64 && (spec_shdr_witness_phdr_table_bytes(w) as int) == (spec_shdr_witness_phnum(w) as int) * (ELF64_PHENTSIZE as int) && (spec_shdr_witness_e_phoff(w) as int) + (spec_shdr_witness_phdr_table_bytes(w) as int) <= bytes@.len() )), Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7f83b1daeff00a1ce838bea643ee99956905eb0f721b3ad87cfb443d12a4c6ee",
+      "signature": "pub fn verify_elf64_shdr_table_bounds( bytes: &[u8], ) -> Result<VerifiedElfSectionTableWitness, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::verify_file_range_mapped_metadata_overlap": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(Some(ov)) => ov.lo < ov.hi, Ok(None) => true, Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "4d027da2c29cd67ac67ffea757a34dd4fe1ba442c8f7b7bbce63f2a4784bd359",
+      "signature": "pub fn verify_file_range_mapped_metadata_overlap( seg: &PtLoadEntry, f0: u64, f1: u64, check_readable: bool, ) -> Result<Option<HalfOpenInterval>, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::verify_gnu_hash_lookup": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires meta.nbuckets > 0u32, meta.bloom_size > 0u32, (meta.bloom_size & ((meta.bloom_size - 1) as u32)) == 0u32, meta.bloom_shift < 32u32, (meta.symoffset as u64) <= nsyms, (meta.hash_syms as u64) == nsyms - (meta.symoffset as u64), (meta.buckets_off as int) == 16 + (meta.bloom_size as int) * 8, (meta.chains_off as int) == (meta.buckets_off as int) + (meta.nbuckets as int) * 4, table@.len() == (meta.chains_off as int) + (meta.hash_syms as int) * 4, ensures res.is_ok() ==> (expected_idx as u64) < nsyms, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "837be194745ad88ea6b281ab6c2d231be9186986bb9e5dc21a1a643e4aa58d14",
+      "signature": "pub fn verify_gnu_hash_lookup( table: &[u8], meta: &GnuHashMeta, nsyms: u64, dynsym: &[u8], dynstr: &[u8], fn_name: &[u8], expected_idx: usize, ) -> Result<(), ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::verify_pt_dynamic_disjoint_from_metadata": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( !(fi.lo < fi.hi && spec_iv_overlaps(dsp, fi)) && forall|k: int| 0 <= k < metadata@.len() ==> !spec_iv_overlaps(dsp, #[trigger] metadata@[k]) ), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b1d42f8f127a539a9ede63208619a7841c1d90b101c8d3b00755471a1b0a3f2d",
+      "signature": "pub fn verify_pt_dynamic_disjoint_from_metadata( dsp: HalfOpenInterval, fi: HalfOpenInterval, metadata: &[HalfOpenInterval], ) -> Result<(), ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::verify_pt_dynamic_perms": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_pt_dynamic_perms_valid(dp_flags, ct_flags), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "95798a3106b5bea9a72f626f874dec6b5df75c29419b0b3be91aa53480a1a2f5",
+      "signature": "pub fn verify_pt_dynamic_perms(dp_flags: u32, ct_flags: u32) -> Result<(), ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::verify_pt_dynamic_table": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires spec_pt_load_sorted_nonoverlapping(pt_loads@), ensures match res { Ok(w) => spec_pt_dyn_witness_vaddr(w) == p_vaddr && spec_pt_dyn_witness_filesz(w) == p_filesz && spec_pt_dyn_witness_memsz(w) == p_memsz && spec_pt_dyn_witness_memsz(w) == spec_pt_dyn_witness_filesz(w) && spec_pt_dyn_witness_mapped_eq(w) && spec_dynamic_tags_consistent(spec_pt_dyn_witness_tags(w)), Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "c4406ed2c06ff5ec2370029d05ee8be0aa9f81f9606be682db5b8b77c123efc8",
+      "signature": "pub fn verify_pt_dynamic_table( bytes: &[u8], pt_loads: &[PtLoadEntry], p_offset: u64, p_vaddr: u64, p_filesz: u64, p_memsz: u64, ) -> Result<VerifiedPtDynamicPolicyWitness, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::verify_static_pvh_vaddr_policy": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_static_pvh_policy_valid(bytes@, *hdr, pt_loads@), match res { Ok(w) => spec_pvh_witness_e_type(w) == ET_EXEC && spec_pvh_witness_pt_load_count(w) == pt_loads@.len() && spec_pvh_witness_paddr_eq_vaddr(w) && spec_pvh_witness_phys_non_overlap(w), Err(_) => !spec_static_pvh_policy_valid(bytes@, *hdr, pt_loads@), }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8a622e3d3f807305b81249ca0ae6b13f5f9e87df89d2288954b61649fc2110f1",
+      "signature": "pub fn verify_static_pvh_vaddr_policy( bytes: &[u8], hdr: &Elf64HeaderInfo, pt_loads: &[PtLoadEntry], ) -> Result<VerifiedStaticPvhPolicyWitness, ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::verify_sysv_hash_lookup": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires meta.nbuckets > 0u32, (meta.chains_off as int) == 8 + (meta.nbuckets as int) * 4, table@.len() == 8 + ((meta.nbuckets as int) + (meta.nchains as int)) * 4, ensures res.is_ok() ==> expected_idx < (meta.nchains as usize), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "13b603c942bb7c5cf82ca3afe2d6a8dbc27f42ff05a8f2b5a82c6660076733c8",
+      "signature": "pub fn verify_sysv_hash_lookup( table: &[u8], meta: &SysvHashMeta, dynsym: &[u8], dynstr: &[u8], fn_name: &[u8], expected_idx: usize, ) -> Result<(), ElfViewCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
     "lib::tcb_parsers::export_dag_parse_core::check_axiom_name_and_type_pin_sound": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_axiom_name_and_type_pin_sound( is_permitted_name, type_digest_matches_pinned_spec, ), !is_permitted_name ==> res == Err(ExportDagParseCoreError::InvalidRecordEnvelope), (is_permitted_name && !type_digest_matches_pinned_spec) ==> res == Err(ExportDagParseCoreError::InvalidHexDigest), ))]"
@@ -24953,6 +25883,168 @@
       "definition": "pub closed spec fn spec_elf_so_wx_witness_wx_clean(w: VerifiedElfSoWxWitness) -> bool { w.wx_clean }",
       "sha256": "7ef08ec217a24aab38b3b2643c5f01a3dfc8403f8a6afbdc6c8ecbf0654316c1",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_bytes_equal_at": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_bytes_equal_at( bytes: Seq<u8>, off_a: int, off_b: int, len: int, ) -> bool { 0 <= off_a && 0 <= off_b && 0 <= len && off_a + len <= bytes.len() && off_b + len <= bytes.len() && (forall|k: int| 0 <= k < len ==> #[trigger] bytes[off_a + k] == bytes[off_b + k]) }",
+      "sha256": "ab828cb4882ce0bdd87c55c7a9386d8e0342c01e2fa88e28e5db2e2a8827630c",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_dynamic_tags_consistent": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_dynamic_tags_consistent(t: ParsedDynamicTags) -> bool { (t.dt_symtab.is_some() ==> ( t.dt_syment == Some(ELF64_SYM_SIZE as u64) && (t.dt_hash.is_some() || t.dt_gnu_hash.is_some()) && t.dt_strtab.is_some() && match t.dt_strsz { Some(sz) => sz > 0u64, None => false } )) && (match t.dt_relaent { Some(v) => v == ELF64_RELA_ENTSIZE as u64, None => true }) && (match t.dt_relent { Some(v) => v == ELF64_REL_ENTSIZE as u64, None => true }) }",
+      "sha256": "20f31aeebde4a622c79b4dcb4d419acae13764667a80e4bdfbf1d253f005e470",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_is_exported_dyn_sym": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_is_exported_dyn_sym(sym: Elf64SymFields) -> bool { sym.st_shndx != 0u16 && sym.st_value != 0u64 && ((sym.st_info >> 4u8) == STB_GLOBAL || (sym.st_info >> 4u8) == STB_WEAK) && ((sym.st_other & 3u8) == 0u8 || (sym.st_other & 3u8) == 3u8) }",
+      "sha256": "78974892d04f7ee1049e585c0fd51f606ab3d45053383b1d3dc503e1c427854a",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_iv_overlaps": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_iv_overlaps(a: HalfOpenInterval, b: HalfOpenInterval) -> bool { a.lo < b.hi && a.hi > b.lo }",
+      "sha256": "8122def49feda570af8964b0e74735514c4e95d9a334429b2350fd167517fa6e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_pt_dyn_witness_filesz": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pt_dyn_witness_filesz(w: VerifiedPtDynamicPolicyWitness) -> u64 { w.dyn_filesz }",
+      "sha256": "f219f86ef99fc91bc176f822fee5a43cf606e28c2b0a93fe4e4a5daf2f70b966",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_pt_dyn_witness_mapped_eq": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pt_dyn_witness_mapped_eq(w: VerifiedPtDynamicPolicyWitness) -> bool { w.mapped_bytes_equal }",
+      "sha256": "df8ac04ca9a78977763b3bee37806f23f55a3558c96eff4e07a16be827c1dbe9",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_pt_dyn_witness_memsz": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pt_dyn_witness_memsz(w: VerifiedPtDynamicPolicyWitness) -> u64 { w.dyn_memsz }",
+      "sha256": "9ed2b028664ce78e86530bfb54f76809bc6c38433bd7de84d8764f0db0ea4353",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_pt_dyn_witness_tags": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pt_dyn_witness_tags(w: VerifiedPtDynamicPolicyWitness) -> ParsedDynamicTags { w.tags }",
+      "sha256": "3db77f04d2aa59fbbde24ded95f42c0ce37e663f962316c12e453fa8c4e50ccf",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_pt_dyn_witness_vaddr": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pt_dyn_witness_vaddr(w: VerifiedPtDynamicPolicyWitness) -> u64 { w.dyn_vaddr }",
+      "sha256": "c1ba65a3c73fcf633a985f9bc63c76073063f2c3b47f0a7c17143d7c7d132fb3",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_pt_dynamic_perms_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_pt_dynamic_perms_valid(dp_flags: u32, ct_flags: u32) -> bool { (dp_flags & (PF_R | PF_X)) == PF_R && (dp_flags & 7u32) == (ct_flags & 7u32) }",
+      "sha256": "e7eb2a5681a7badf14ee519394928ce238b98d05f2e322c44b101ff1d8551b70",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_pvh_witness_e_type": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pvh_witness_e_type(w: VerifiedStaticPvhPolicyWitness) -> u16 { w.e_type }",
+      "sha256": "641000acb7baa96d5132689a472ac49dca57c804e6eebe23d861177ffedd0afe",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_pvh_witness_paddr_eq_vaddr": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pvh_witness_paddr_eq_vaddr(w: VerifiedStaticPvhPolicyWitness) -> bool { w.all_paddr_eq_vaddr }",
+      "sha256": "813ba1c702279e618c72c219a0a6fb9d0e9de5eda13073a5142c4d4d4fb88216",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_pvh_witness_phys_non_overlap": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pvh_witness_phys_non_overlap(w: VerifiedStaticPvhPolicyWitness) -> bool { w.physical_non_overlap_verified }",
+      "sha256": "7cfb7e9816bcb3a41e45253b4cbfd23ca6bfa489c5b0c6a986a84ab6f6743e3e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_pvh_witness_pt_load_count": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_pvh_witness_pt_load_count(w: VerifiedStaticPvhPolicyWitness) -> usize { w.pt_load_count }",
+      "sha256": "151b347ebd3578169b5d3b029ee41f8dcb65818e6fec914d5b400c7fa2009ce7",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_shdr_witness_e_machine": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_shdr_witness_e_machine(w: VerifiedElfSectionTableWitness) -> u16 { w.e_machine }",
+      "sha256": "9e581d9293a45b63336620ef665bf9a2ce57d710c28f2791fd3de5fd1f5330a9",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_shdr_witness_e_phoff": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_shdr_witness_e_phoff(w: VerifiedElfSectionTableWitness) -> u64 { w.e_phoff }",
+      "sha256": "72215c4cdccd97d7315c6a58ada4da647ccb3f9f7431ce6ea426491c36c09cc0",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_shdr_witness_e_type": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_shdr_witness_e_type(w: VerifiedElfSectionTableWitness) -> u16 { w.e_type }",
+      "sha256": "7656112e273343f64632bdecb74b875fb3f2be2c4e1186cb54ff08584a1c2faf",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_shdr_witness_phdr_table_bytes": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_shdr_witness_phdr_table_bytes(w: VerifiedElfSectionTableWitness) -> u64 { w.phdr_table_bytes }",
+      "sha256": "7f30178c0538bad4c1b39687617813ea71fa2f4aa1f7041af9edd106cea906c5",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_shdr_witness_phnum": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_shdr_witness_phnum(w: VerifiedElfSectionTableWitness) -> usize { w.phnum }",
+      "sha256": "7e1b221c5093877356d46de9bc85cd4d9d720ef501bab0dfc46c118193f09928",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_shdr_witness_shentsize": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_shdr_witness_shentsize(w: VerifiedElfSectionTableWitness) -> usize { w.shentsize }",
+      "sha256": "0201468d5c46ae61ffa0af10a4f627e092379ae946f9e5150a2ad71a8fab5766",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_shdr_witness_shnum": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_shdr_witness_shnum(w: VerifiedElfSectionTableWitness) -> usize { w.shnum }",
+      "sha256": "339297cc1ef787b0f563b75dec9b6aaaa47cffd598bfe5b8a179b16f2f90fc1c",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_shdr_witness_shoff": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_shdr_witness_shoff(w: VerifiedElfSectionTableWitness) -> usize { w.shoff }",
+      "sha256": "0284579ed37e6942ee14a4a7b45d2b30231e0beed30d058e9d0fb8b28a2828c9",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_shdr_witness_shstr_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_shdr_witness_shstr_len(w: VerifiedElfSectionTableWitness) -> usize { w.shstr_len }",
+      "sha256": "1ee52b1b41a7170e784bcc261330457abf2a5b82629998c8930c93de7b198267",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_shdr_witness_shstr_off": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_shdr_witness_shstr_off(w: VerifiedElfSectionTableWitness) -> usize { w.shstr_off }",
+      "sha256": "900e838d3f09b016e600fae38d47a9c855fe39aa70c0bbd042c8a9be09ca8b6a",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_shdr_witness_shstrndx": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_shdr_witness_shstrndx(w: VerifiedElfSectionTableWitness) -> usize { w.shstrndx }",
+      "sha256": "aa94565d280329886a1dd576ccd2141341e90e83a92dc9f3cce6922af4374565",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_slice_eq_bytes": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_slice_eq_bytes(bytes: Seq<u8>, s: int, e: int, pat: Seq<u8>) -> bool { 0 <= s <= e <= bytes.len() && e - s == pat.len() && (forall|k: int| 0 <= k < pat.len() ==> #[trigger] bytes[s + k] == pat[k]) }",
+      "sha256": "6930d117b9963d3d269f790dd088b552859289f7e866a9d2367e85c31ff81a1a",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
+    },
+    "lib::tcb_parsers::elf_view_core::spec_static_pvh_policy_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_static_pvh_policy_valid( bytes: Seq<u8>, hdr: Elf64HeaderInfo, pt_loads: Seq<PtLoadEntry>, ) -> bool { spec_static_pvh_phdr_and_shdr_valid(bytes, hdr) && spec_pvh_physical_valid(pt_loads) }",
+      "sha256": "30ecdf288ee610b7ac817fc1592e769c1b85622aa57e67c7f7b87076a28358b5",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs"
     },
     "lib::tcb_parsers::export_dag_parse_core::spec_axiom_name_and_type_pin_sound": {
       "attributes": [],

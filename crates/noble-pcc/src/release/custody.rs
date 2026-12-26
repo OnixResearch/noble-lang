@@ -8,8 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 ta!(S = String, SS = &'static str);
+pub const RELEASE_TRUST_MODEL: &str = "lean4.35+nanoda-8MB+con-ron-verified+leanchecker-paranoid";
 cs!(pub
-    RELEASE_TRUST_MODEL = "lean4.35+nanoda-8MB+con-ron-verified+leanchecker-paranoid",
     LEGACY_DUAL_KERNEL_TRUST_MODEL = "lean4.35+nanoda-8MB+leanchecker-paranoid",
     PCC_LEAF_RECEIPT_SCHEMA = "noble-pcc-leaf-verify/v1",
     PCC_LINKED_RECEIPT_SCHEMA = "noble-pcc-linked-verify/v1",

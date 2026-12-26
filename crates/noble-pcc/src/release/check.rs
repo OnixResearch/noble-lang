@@ -234,7 +234,6 @@ macro_rules! api {
 }
 api!(
     {
-        certify_option_b => OptionBCertifyRequest (sb);
         certify_option_b_export => OptionBExportCertifyRequest (raw);
     }
     {
@@ -242,6 +241,22 @@ api!(
         certify_option_b_export_from_ssa, certify_linked_option_b_export_from_ssa => OptionBExportConsumerSsaCertifyRequest (raw);
     }
 );
+api!(
+    @mk OptionBCertifyRequest,
+    sb,
+    [binding: &'a OptionBTargetBinding; #[doc(hidden)] expected_theorem_ast: &'a OptionBExprAst;]
+);
+pub fn certify_option_b(t: Pt, m: u64, r: OptionBCertifyRequest<'_>) -> Res {
+    Rc::new(t, m, None).certify_option_b(r)
+}
+impl Rc {
+    pub fn certify_option_b(&self, r: OptionBCertifyRequest<'_>) -> Res {
+        self.pipe(
+            r.ps(),
+            Statement::External(r.binding, r.expected_theorem_ast),
+        )
+    }
+}
 #[derive(Clone, Debug)]
 pub struct ReleaseChecker {
     tc: Pt,

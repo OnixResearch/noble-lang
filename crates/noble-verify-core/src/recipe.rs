@@ -256,15 +256,13 @@ macro_rules! hm {
 pub(crate) struct H(pub(crate) blake3::Hasher);
 impl H {
     pub(crate) fn dom(d: &str) -> Self {
-        let mut h = Self::raw(&[]);
-        h.cs(d);
+        let mut h = Self::raw(d.as_bytes());
+        h.b(0);
         h
     }
     pub(crate) fn raw(p: &[u8]) -> Self {
         let mut h = Self(blake3::Hasher::new());
-        if !p.is_empty() {
-            h.0.update(p);
-        }
+        h.0.update(p);
         h
     }
     hm! {
@@ -291,19 +289,15 @@ impl H {
         self.opt(o, |h, x| x.hi(h))
     }
     pub(crate) fn opt<T>(&mut self, o: O<&T>, f: impl FnOnce(&mut Self, &T)) -> &mut Self {
+        self.b(u8::from(o.is_some()));
         if let Some(v) = o {
-            self.b(1);
             f(self, v);
-            self
-        } else {
-            self.b(0)
         }
+        self
     }
     pub(crate) fn list<T>(&mut self, xs: &[T], mut f: impl FnMut(&mut Self, &T)) -> &mut Self {
         self.u64(xs.len() as u64);
-        for x in xs {
-            f(self, x);
-        }
+        xs.iter().for_each(|x| f(self, x));
         self
     }
     pub(crate) fn fin(&self) -> B3 {
@@ -314,7 +308,7 @@ pub(crate) fn nz32(x: &B3) -> B {
     *x != [0u8; 32]
 }
 pub(crate) fn blake3_bytes(d: &[u8]) -> B3 {
-    blake3_slices(&[d])
+    H::raw(d).fin()
 }
 pub(crate) fn blake3_slices(p: &[&[u8]]) -> B3 {
     H::raw(&[]).bs(p).fin()
@@ -324,11 +318,11 @@ pub(crate) fn check_allowed_keys<K: AsRef<str>, E>(
     ok: &[&str],
     err: impl Fn(&str) -> E,
 ) -> Result<(), E> {
-    for k in ks {
+    ks.into_iter().try_for_each(|k| {
         let s = k.as_ref();
         ensure!(ok.contains(&s), err(s));
-    }
-    Ok(())
+        Ok(())
+    })
 }
 fn is_id(s: &str, p: fn(&u8) -> B) -> B {
     !s.is_empty() && s.as_bytes().iter().all(p)

@@ -856,11 +856,60 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         why: "GrantedCapHandle must keep private fields so external callers cannot forge capability-trampoline host grants",
     },
     TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs",
+        item: "pub struct VerifiedElfSectionTableWitness",
+        must_contain: &["e_type: u16,", "shnum: usize,", "shstrndx: usize,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedElfSectionTableWitness must keep private fields so external callers cannot forge ELF64 section-table bounds witnesses",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs",
+        item: "pub struct VerifiedPtDynamicPolicyWitness",
+        must_contain: &["dyn_vaddr: u64,", "dyn_filesz: u64,", "mapped_bytes_equal: bool,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedPtDynamicPolicyWitness must keep private fields so external callers cannot forge PT_DYNAMIC mapped-byte equality witnesses",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs",
+        item: "pub struct VerifiedStaticPvhPolicyWitness",
+        must_contain: &["e_type: u16,", "all_paddr_eq_vaddr: bool,", "physical_non_overlap_verified: bool,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedStaticPvhPolicyWitness must keep private fields so external callers cannot forge static-PVH physical non-overlap witnesses",
+    },
+    TypeTripwire {
         file: "tools/noble-execd/src/cap_trampoline_npkg.rs",
         item: "pub struct Stage0AdmittedShellStepKernel",
         must_contain: &["handle: Stage1AdmittedKernelHandle,", "port: &'a P,"],
         must_not_contain: &["pub "],
         why: "Stage0AdmittedShellStepKernel must keep private fields so external callers cannot forge Stage-0-admitted .npkg v3 shell step kernels",
+    },
+    TypeTripwire {
+        file: "tools/noble-execd/src/stage1_admit_gate.rs",
+        item: "pub struct Stage1PreAdmittedVerdict",
+        must_contain: &["policy: Stage1DispatchPolicy,", "npkg_sym_count: u64,", "verdict_blake3: [u8; 32],"],
+        must_not_contain: &["pub "],
+        why: "Stage1PreAdmittedVerdict must keep private fields so external callers cannot forge Stage-1 live 5-kernel pre-admission verdicts",
+    },
+    TypeTripwire {
+        file: "tools/noble-execd/src/stage1_admit_gate.rs",
+        item: "pub struct FirewallAllowPermit",
+        must_contain: &["package_blake3: [u8; 32],", "generation: u64,", "remaining_budget: u64,"],
+        must_not_contain: &["pub "],
+        why: "FirewallAllowPermit must keep private fields so external callers cannot forge live .nssa firewall ALLOW permits",
+    },
+    TypeTripwire {
+        file: "tools/noble-execd/src/stage1_admit_gate.rs",
+        item: "pub struct FirewallHotSwapReceipt",
+        must_contain: &["old_package_blake3: [u8; 32],", "old_region_revoked: bool,", "generation: u64,"],
+        must_not_contain: &["pub "],
+        why: "FirewallHotSwapReceipt must keep private fields so external callers cannot forge live firewall W^X hot-swap receipts",
+    },
+    TypeTripwire {
+        file: "tools/noble-execd/src/stage1_admit_gate.rs",
+        item: "pub struct Stage1AdmittedFirewallKernel",
+        must_contain: &["handle: Stage1AdmittedKernelHandle,", "generation: u64,"],
+        must_not_contain: &["pub "],
+        why: "Stage1AdmittedFirewallKernel must keep private fields so external callers cannot forge Stage-0-admitted .npkg v3 firewall kernels",
     },
 ];
 
@@ -910,6 +959,7 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs", code: "E0451", min: 6 },
     CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs", code: "E0451", min: 6 },
     CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs", code: "E0451", min: 6 },
+    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs", code: "E0451", min: 6 },
     CompileFailProof { file: "crates/noble-pcc/src/loader_image.rs", code: "E0451", min: 3 },
     CompileFailProof { file: "crates/noble-pcc/src/pqc_lms.rs", code: "E0451", min: 2 },
     CompileFailProof { file: "crates/noble-witness-check/src/npkg.rs", code: "E0451", min: 1 },
@@ -922,6 +972,8 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof { file: "tools/noble-execd/src/cap_trampoline.rs", code: "E0451", min: 2 },
     CompileFailProof { file: "tools/noble-execd/src/cap_trampoline_npkg.rs", code: "E0451", min: 1 },
     CompileFailProof { file: "tools/noble-execd/src/cap_trampoline_npkg.rs", code: "E0599", min: 1 },
+    CompileFailProof { file: "tools/noble-execd/src/stage1_admit_gate.rs", code: "E0451", min: 6 },
+    CompileFailProof { file: "tools/noble-execd/src/stage1_admit_gate.rs", code: "E0599", min: 4 },
 ];
 
 /// Proof/permit types and the ONLY functions allowed to build each with a struct literal.

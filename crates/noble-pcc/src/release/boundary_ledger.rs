@@ -102,13 +102,19 @@ jst!(pub ProvenObligation {
     con_ron_passed, leanchecker_paranoid_passed, preflight_checked: bool;
     manifest_blake3: O<S>;
 });
-jst!(pub VermilionCoreBoundarySummary {
-    status, solver_provenance_status: S;
-    all_target_modules_fully_verified: bool;
-    z3_used_for_lean_verified_obligations: O<bool>;
-    zero_smt_discharge_modules: V<S>;
-    total_obligations, passed_obligations, audited_verified_functions, audited_verified_obligations: u64;
-});
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VermilionCoreBoundarySummary {
+    pub status: S,
+    pub solver_provenance_status: S,
+    pub all_target_modules_fully_verified: bool,
+    pub z3_used_for_lean_verified_obligations: O<bool>,
+    pub zero_smt_discharge_modules: V<S>,
+    pub total_obligations: u64,
+    pub passed_obligations: u64,
+    pub audited_verified_functions: u64,
+    pub audited_verified_obligations: u64,
+}
 jst!(pub ResidualTcbDisclosure {
     unverified_text_bytes: u64;
     isa_required, vermilion_core_zero_smt_discharge_modules, residual_assumptions: V<S>;

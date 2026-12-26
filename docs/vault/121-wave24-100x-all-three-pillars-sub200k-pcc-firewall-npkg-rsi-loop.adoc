@@ -1,0 +1,57 @@
+= Wave 24: 100x All-Three Pillars — Sub-200 KB noble-pcc, Verus elf_view_core, Live Stage-1 Firewall .npkg v3 Cutover, & Autonomous Verified Store-Opt RSI Loop
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave24, tcb, verus, elf-view, stage1, firewall, npkg-v3, rsi, chaoscontrol, lattice, hotswap, ratchet
+:updated: 2026-12-26
+
+== 1. Overview
+
+Wave 24 executed all three phase-transition pillars simultaneously across five strictly disjoint swarm tracks with zero merge conflicts, driving Noble's unverified Rust TCB below 635 KB (`noble-pcc` below 200 KB and 8,200 prod LOC), proving ELF64 loader/dynamic/PVH policy in Verus `#![no_std]`, cutting live daemon admission and a pure `.nssa` agent firewall policy engine over to Stage-0-admitted `.npkg` v3 on host x86-64 silicon, and closing the end-to-end autonomous verified store-optimization loop.
+
+== 2. Pillar 1 — Verus `elf_view_core` & Sub-200 KB `noble-pcc` / Sub-635 KB TCB Collapse
+
+* **Pillar 1A (`d37ce11d`, Verus `#![no_std]` `tcb_parsers::elf_view_core`):**
+  * Extracted ELF64 section-header bounds, `PT_DYNAMIC` `p_memsz == p_filesz` + mapped-byte equality (Invariant #9), static-PVH `ET_EXEC` + `p_paddr == p_vaddr` + pairwise physical non-overlap (Invariant #8), SysV/GNU hash table acyclicity/lookup, and relocation target checks from `crates/noble-pcc/src/pcc_elf/elf_view.rs` into `crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs`.
+  * Added **+122 Verus verified obligations** (`3,423 verified, 0 errors` in `noble-pcc-elf-core` + `118` in `noble-verified-cores` = **`3,541` total**, `1,276/1,276` named obligations, `970` `spec_fns`, `560` `pub const`s), **3 private-field witness types** (`VerifiedElfSectionTableWitness`, `VerifiedPtDynamicPolicyWitness`, `VerifiedStaticPvhPolicyWitness`), and **+6 `compile_fail,E0451` doctests**.
+  * Collapsed `crates/noble-pcc/src/pcc_elf/elf_view.rs` from `22,047 -> 15,122` non-ws bytes (`-6,925` B, `-31.4%`) and `1,070 -> 675` LOC (`-395` LOC).
+* **Pillar 1B (`aa28a45f`, `crates/noble-verify-core` structural collapse):**
+  * Unified duplicated JSON wire codecs (`witness_envelope.rs` `JCodec`/`jstructs!`), deleted redundant `fill_singletons` pass and error-string plumbing across `lean_kernel_nostd.rs` and `npkg_core.rs`, genericized `option_b_dag.rs` declaration records, and routed `store_linked::cid_from` directly onto Verus `parse_contract_id256`.
+  * Removed **`-7,178` real `non_ws_bytes`** and **`-345` prod LOC** across 17 files (`306,527 -> 299,349` nws, `13,364 -> 13,019` LOC).
+* **Pillar 1C (`27c71f23`, `crates/noble-pcc/src/release/` + `crates/noble-witness-check/src/` collapse):**
+  * Collapsed duplicate re-export/serde/pin-check/witness-getter boilerplate and unreachable auth arms across 24 files while preserving all Gate 17–18 anchors and `tcb.lock` literals.
+  * Removed **`-10,925` real `non_ws_bytes`** (`-8,223` in `noble-pcc`, `-2,702` in `noble-witness-check`) and **`-382` prod LOC** (`-259` in `noble-pcc`, `-123` in `noble-witness-check`).
+* **Combined Pillar 1 Result (including verbatim `tcb-rule-ledger` / `tcb.lock` anchors):**
+  * `noble_pcc_non_ws_bytes`: **`215,074 -> 200,440`** (`-14,634` B; locked ceiling `201,000`).
+  * `noble_pcc_prod_loc`: **`8,826 -> 8,193`** (`-633` LOC; locked ceiling `8,220`) — **shattered `< 8,200` LOC**!
+  * `unverified_tcb_non_ws_bytes`: **`658,478 -> 633,993`** (`-24,485` B; locked ceiling `636,000`, **`-69.57%` vs. `7cf777f1` baseline**).
+  * `unverified_tcb_prod_loc`: **`28,409 -> 27,302`** (`-1,107` LOC; locked ceiling `27,340`).
+  * `vein --no-cache --config .vein.toml --scorecard`: **`matches=0 clusters=0 type_clusters=0`**, `line_packing_violations=0`, `max_code_line=159 <= 160`.
+
+== 3. Pillar 2 — Live Stage-1 `.nssa` TCB Gate & Pure `.nssa` Agent Firewall Kernel on Silicon (`e027c642`)
+
+* Authored pure StoreWorld 4-arg `.nssa` firewall policy kernel `kernels/os/noble_firewall_step.nssa` (251 lines, `0` static hazards) enforcing production dev-key rejection, capability attenuation (`(req & !grant) == 0`), path-traversal/NUL confinement, egress port/class allowlist, and monotonic byte-budget accounting.
+  * Lowered x86-64 code sizes: `baseline = 4,256 B` (`stack = 1,064 B`) -> `regalloc = 1,392 B` (`stack = 240 B`, **`-67.29%` / `3.06x` compression**).
+* Implemented `tools/noble-execd/src/stage1_admit_gate.rs` (`#![forbid(unsafe_code)]`, `0 #[allow]`, `0 ..` wildcards, `StrictNpkgV3Only`, ZERO Rust fallback):
+  * `ExecdStage1AdmissionGate`: gates incoming `.npkg` v3 + `NLD1` + CIC/LMS/SSA envelopes through all 5 live Stage-0-admitted `.nssa` TCB kernels, minting private-field `Stage1PreAdmittedVerdict`.
+  * `Stage1AdmittedFirewallKernel`: executes Stage-0-admitted `noble_firewall_step` live on host x86-64 silicon inside `PROT_NONE`-bracketed W^X RX pages, minting private-field `FirewallAllowPermit` on `ALLOW` and supporting atomic W^X `hot_swap_firewall_kernel` (`FirewallHotSwapReceipt`) with old RX revocation (`GuardUnmapped`).
+  * Added **+10 `compile_fail` doctests** (`6 E0451 + 4 E0599`) and **4 Gate 17 TypeTripwires** (`Stage1PreAdmittedVerdict`, `FirewallAllowPermit`, `FirewallHotSwapReceipt`, `Stage1AdmittedFirewallKernel`).
+* Verified live via `tools/noble-execd/tests/stage1_execd_firewall_live_e2e.rs` (`3/3` PASS: 5-kernel TCB cutover + fail-closed tamper controls + 16 adversarial firewall denials + live `baseline -> regalloc` atomic W^X hot-swap + 1-bit RX code tamper `E_NPKG_V3_CODE_BINDING_MISMATCH`) and `noble-execd --doc` (`16/16` PASS).
+
+== 4. Pillar 3 — Closed Autonomous Verified Store-Optimization RSI Loop (`99a3b82d`)
+
+* Implemented `crates/noble-tools/src/rsi_store_loop.rs` (`noble-autonomous-rsi-loop/v1`) and wired `noble store optimize-loop --kernel <PATH> --role <ROLE> --store-dir <DIR> [--inject-mutant] [--json]` in `crates/noble-tools/src/bin/noble.rs`.
+* Extended `workflows/noble-self-dogfood-100x-rsi.ncl` with Node 11 (`autonomous_verified_store_optimize_loop`) feeding `merge_self_rsi_receipt` while preserving `workflows_ncl == 12 <= 12` (`nickel typecheck` PASS).
+* Verified end-to-end via `crates/noble-tools/tests/autonomous_rsi_store_loop_e2e.rs` (`3/3` PASS) on real host x86-64 silicon:
+  * Frozen immutable `spec_id` (`spec_id_before == spec_id_after`, zero spec mutation).
+  * **ChaosControl DST pre-falsifier + 2-level `ddmin` shrinker** killed injected hostile mutant in **`0.97 ms` (`974 us`)** with **`lean_invoked = false`** (shrunk `160 -> 1` vector) before paying Lean proof cost.
+  * Valid `regalloc` candidate for `tcb_cic_policy_gate` proved by Lean 4.35 -> `NLD1` -> `.npkg` v3 (`baseline = 3,070 B` -> `regalloc = 1,114 B`, **`-1,956 B / -63.7%`**, stack `536 -> 208 B`), published to CAS store, and atomically W^X hot-swapped live (`gen 1 -> gen 2`, `old_generation_revoked = true`).
+
+== 5. Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** Unverified `pcc_elf/elf_view.rs` validation -> single Verus `#![no_std]` `tcb_parsers::elf_view_core`; 41 TCB files structurally collapsed (`-25,028` nws / `-1,122` prod LOC); live daemon admission & firewall policy moved onto Stage-0 `.npkg` v3 silicon (`StrictNpkgV3Only`); autonomous RSI store loop closed end-to-end.
+* **Invariant shifted left:** Static-PVH physical non-overlap + `PT_DYNAMIC` mapped-byte equality + SHDR/hash/relocation bounds proved in Verus (`+122` verified -> `3,541` total); `+7` Gate 17 `TypeTripwire`s (`75 -> 82`) & `+16` `compile_fail` proofs (`131 -> 147`).
+* **Ratchet locked:** `docs/ratchet-ledger.json` & `xtask/src/{hygiene,admission_gate,verify_verus}.rs` tightened (`noble_pcc_non_ws_bytes <= 201,000`, `noble_pcc_prod_loc <= 8,220`, `unverified_tcb_non_ws_bytes <= 636,000`, `unverified_tcb_prod_loc <= 27,340`, `MIN_VERIFIED_COUNT = 3415`, `compile_fail >= 147`, `type_tripwires >= 82`).
+* **Net TCB diff:** **`-24,485` unverified `non_ws_bytes` (`-1,107` prod LOC)**, `+122` Verus verified obligations, `+16` compile-time forgery proofs, `0/0/0` Vein clones, `0` line-packing violations.
+* **Next highest-leverage target:** Lift `option_b_dag::ingest_ndjson_line` / `binary_delta_export::decode_binary_delta_export_with_limit` table decoders and `noble-witness-check::npkg/approval` dynamic auditor into Verus `#![no_std]` `noble-pcc-elf-core`, and retire remaining legacy `.npkg` v1/v2 callers across `noble-store-core`/`noble-pack`/`xtask` to collapse `< 550 KB` unverified TCB.
+
+Upstream Friction: none
