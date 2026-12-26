@@ -1,8 +1,8 @@
 pub use super::receipt::OptionBStatementAuthority;
 use super::{custody::*, dn, er, op, receipt::VerificationDepth, runner::*, RRes};
 use crate::pcc_elf::*;
-use noble_pcc_elf_core::tcb_parsers::pcc_claim_spec_core::sbx_api::*;
-pub use noble_pcc_elf_core::tcb_parsers::pcc_claim_spec_core::sbx_pub::*;
+use noble_pcc_elf_core::tcb_parsers::pcc_report_custody_core::sbx2_api::*;
+pub use noble_pcc_elf_core::tcb_parsers::pcc_report_custody_core::sbx2_pub::*;
 use noble_verify_core::option_b_dag::{
     ByteListLayout as Bll, ExportDag, ExportDecl, ExportDeclDigestCtx, ExportDeclKind, ExportExpr,
     ExportLit, OptionBNoStdError, OptionBNoStdExprAst,
@@ -10,7 +10,7 @@ use noble_verify_core::option_b_dag::{
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt::Display,
     fs,
     io::{BufRead as _, BufReader, Cursor, Read, Write},
@@ -35,7 +35,6 @@ pub type OptionBExprAst = OptionBNoStdExprAst;
 pub const PINNED_PERMITTED_AXIOM_MERKLE_PINS: [(SS, SS); 3] = NOSTD_AX_PINS;
 pub const E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX: SS = "E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX";
 pub_codes!(E_OPTB_TARGET_THEOREM_AST_MISMATCH);
-const E_TM: SS = E_OPTB_TARGET_THEOREM_AST_MISMATCH;
 const E_VM: SS = E_OPTB_EXPECTED_DEF_VALUE_MISMATCH;
 const PINNED_OPTB_PERMITTED_AXIOM_PINS: [(SS, SS); 3] = [
     (
@@ -51,11 +50,19 @@ const PINNED_OPTB_PERMITTED_AXIOM_PINS: [(SS, SS); 3] = [
         "336782249e69f94a59b8ce5b0764cf5586d2bad7d9e178c273aa0836f04c003c",
     ),
 ];
+macro_rules! mc {
+    ($r:expr, $m:expr) => {
+        $r.map_err(|e| dn(e.error_code(), $m))
+    };
+}
 fn ms<T, E: Display>(r: Result<T, E>, w: &str) -> RRes<T> {
     er(r, E_SET, w)
 }
-fn mse(e: Soe, m: impl Into<S>) -> ReleaseDenial {
-    dn(e.error_code(), m)
+fn can(p: &Path) -> RRes<Pb> {
+    ms(fs::canonicalize(p), "c")
+}
+fn lm(p: &Path, c: SS) -> RRes<fs::Metadata> {
+    er(fs::symlink_metadata(p), c, "l")
 }
 fn jn<T>(h: thread::ScopedJoinHandle<'_, RRes<T>>) -> RRes<T> {
     h.join().unwrap_or_else(|_| Err(dn(E_RIO, "j")))
@@ -83,15 +90,14 @@ impl Drop for Eph {
 }
 impl Eph {
     pub(super) fn create(p: &str) -> RRes<Self> {
-        Self::create_in(Path::new("/tmp"), p)
+        Self::create_in(Path::new(TMP_ROOT), p)
     }
     pub(super) fn create_in(root: &Path, p: &str) -> RRes<Self> {
         let d = create_unique_private_sandbox_root(root, &format!(".noble-optb-{p}"))
             .map_err(|e| dn(E_SET, e.message))?;
-        fs::canonicalize(&d).map(Self).map_err(|e| {
-            safe_remove_private_tree(&d);
-            dn(E_SET, format!("{e}"))
-        })
+        can(&d)
+            .map(Self)
+            .inspect_err(|_| safe_remove_private_tree(&d))
     }
     pub(super) fn path(&self) -> &Path {
         &self.0
@@ -126,7 +132,7 @@ pub(super) fn create_private_subdir(par: &Path, nm: &str, mode: u32) -> RRes<Pb>
 fn canonicalize_preserving_multicall_name(path: &Path) -> RRes<Pb> {
     let mut c = path.to_path_buf();
     for _ in 0..MC_HOPS {
-        if !ms(fs::symlink_metadata(&c), "l")?.file_type().is_symlink() {
+        if !lm(&c, E_SET)?.file_type().is_symlink() {
             break;
         }
         let n = c
@@ -137,17 +143,12 @@ fn canonicalize_preserving_multicall_name(path: &Path) -> RRes<Pb> {
             .and_then(|x| x.to_str())
             .is_some_and(|s| is_mc(s.as_bytes()))
         {
-            return Ok(
-                ms(fs::canonicalize(op(c.parent(), E_SET, "p")?), "c")?.join(op(
-                    c.file_name(),
-                    E_SET,
-                    "n",
-                )?),
-            );
+            let cp = can(op(c.parent(), E_SET, "p")?)?;
+            return Ok(cp.join(op(c.file_name(), E_SET, "n")?));
         }
         c = n;
     }
-    ms(fs::canonicalize(&c), "c")
+    can(&c)
 }
 #[doc = "```compile_fail,E0451\nuse noble_pcc::release::option_b_sandbox::OptionBSandboxPolicy as P; fn f() -> P { P { cpu_seconds_cap: 0, wall_timeout_ms: 0, max_export_bytes: 0, caps: [0; 4], diag: 0, bins: todo!() } }\n```"]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,42 +162,42 @@ pub struct OptionBSandboxPolicy {
 }
 impl Pol {
     pub fn default_hardened() -> RRes<Self> {
-        let p = |b| Path::new(SW_BIN).join(b);
-        let sw = |b| ms(fs::canonicalize(p(b)), b);
+        let p = |i: usize| Path::new(SW_BIN).join(HOST_BINS[i]);
+        let bins = [
+            can(&p(0))?,
+            can(&p(1))?,
+            can(&p(2))?,
+            canonicalize_preserving_multicall_name(&p(3))?,
+        ];
         Ok(Self {
             cpu_seconds_cap: DEF_CPU,
             wall_timeout_ms: DEF_WALL,
             max_export_bytes: DEF_EXP,
             caps: DEF_CAPS,
             diag: DEF_DIAG,
-            bins: [
-                sw("bwrap")?,
-                sw("prlimit")?,
-                sw("sh")?,
-                canonicalize_preserving_multicall_name(&p("cat"))?,
-            ],
+            bins,
         })
     }
     fn upd(&self, f: impl FnOnce(&mut Self)) -> RRes<Self> {
         let mut o = self.clone();
         f(&mut o);
-        v_res_lim(
-            o.cpu_seconds_cap,
-            o.caps,
-            o.wall_timeout_ms,
-            o.max_export_bytes,
-        )
-        .map_err(|e| mse(e, "lim"))?;
+        mc!(
+            v_res_lim(
+                o.cpu_seconds_cap,
+                o.caps,
+                o.wall_timeout_ms,
+                o.max_export_bytes
+            ),
+            "lim"
+        )?;
         Ok(o)
     }
     pub fn with_quotas(&self, cpu: u64, as_b: u64, wall_ms: u64, max_exp: usize) -> RRes<Self> {
         self.upd(|o| {
-            (
-                o.cpu_seconds_cap,
-                o.caps[0],
-                o.wall_timeout_ms,
-                o.max_export_bytes,
-            ) = (cpu, as_b, wall_ms, max_exp)
+            o.cpu_seconds_cap = cpu;
+            o.caps[0] = as_b;
+            o.wall_timeout_ms = wall_ms;
+            o.max_export_bytes = max_exp;
         })
     }
     pub fn with_hardened_limits(&self, nproc: u64, work: u64, out: u64) -> RRes<Self> {
@@ -215,24 +216,20 @@ impl Pr {
     getters!(copy [checked_bytes, line_count]: usize; str [preflight_blake3_hex => preflight_blake3]; cref [preflight_blake3 => preflight_blake3_bytes]: B3;);
 }
 fn is_reg(m: &fs::Metadata) -> bool {
-    !m.file_type().is_symlink() && m.file_type().is_file()
+    is_reg_ns(m.file_type().is_symlink(), m.file_type().is_file())
 }
 pub fn preflight_check_option_b_lean_source(s: &str) -> RRes<Pr> {
-    let (w, d) = v_pre(s.as_bytes()).map_err(|r| {
-        let pfx = pre_pfx(r.fmt_tag, r.label_idx, &PRE_LBL);
-        let tok = if pre_has_sl(r.fmt_tag) {
-            format!("{pfx}{}", s[r.tok_start..r.tok_end].replace(['«', '»'], ""))
-        } else {
-            pfx.into()
-        };
-        dn(
-            E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX,
-            format!("`{tok}` at line {}, column {}", r.line, r.col),
-        )
-    })?;
+    let mut buf = [0u8; PRE_DCAP];
+    let (checked_bytes, line_count, d) =
+        v_pre_diag(s.as_bytes(), &PRE_LBL, &mut buf).map_err(|n| {
+            dn(
+                E_OPTB_PREFLIGHT_FORBIDDEN_SYNTAX,
+                S::from_utf8_lossy(&buf[..n]),
+            )
+        })?;
     Ok(Pr {
-        checked_bytes: w.checked_bytes(),
-        line_count: w.line_count(),
+        checked_bytes,
+        line_count,
         preflight_blake3: bytes_to_hex(&d),
         preflight_blake3_bytes: d,
     })
@@ -247,22 +244,12 @@ impl PartialEq for Sef {
 impl Eq for Sef {}
 impl Sef {
     pub fn path_verified(&self) -> RRes<&Path> {
-        let m = er(fs::symlink_metadata(&self.1), E_SEAL, "l")?;
-        let (id, md) = umeta(&m);
-        let oi = match (self.4, id) {
-            (Some((d, i)), Some((d2, i2))) => v_devino(d, i, d2, i2),
-            _ => true,
-        };
-        v_smeta(
-            is_reg(&m),
-            self.1.starts_with(self.0.path()),
-            m.len(),
-            self.3,
-            oi,
-            md,
-            S_FM,
-        )
-        .map_err(|_| dn(E_SEAL, "a"))?;
+        let m = lm(&self.1, E_SEAL)?;
+        let ((id, md), fl) = (umeta(&m), [is_reg(&m), self.1.starts_with(self.0.path())]);
+        mc!(
+            v_smeta2(fl, [m.len(), self.3], [self.4, id], [md, S_FM]),
+            "a"
+        )?;
         Ok(&self.1)
     }
     pub fn open_verified(&self) -> RRes<fs::File> {
@@ -271,36 +258,21 @@ impl Sef {
     getters!(copy [export_blake3 => 2]: B3; copy [byte_len => 3]: u64;);
     pub(super) fn from_reader<R: Read>(mut r: R, max: usize) -> RRes<Self> {
         let dir = Eph::create("se")?;
-        let path = dir.path().join("export.ndjson");
-        let mut f = ms(
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path),
-            "s",
-        )?;
+        let path = dir.path().join(EXP_FN);
+        let mut f = ms(fs::File::create_new(&path), "s")?;
         let (mut h, mut n, mut buf) = (blake3::Hasher::new(), 0u64, vec![0u8; STRM_BUF]);
-        loop {
-            let k = er(r.read(&mut buf), E_ESC, "s")?;
-            if k == 0 {
-                break;
-            }
-            n = v_squota(n, k, max as u64).map_err(|e| dn(e.error_code(), "q"))?;
+        while let k @ 1.. = er(r.read(&mut buf), E_ESC, "s")? {
+            n = mc!(v_squota(n, k, max as u64), "q")?;
             h.update(&buf[..k]);
             er(f.write_all(&buf[..k]), E_ESC, "s")?;
         }
         drop(f);
         set_mode_optb(&path, S_FM)?;
         set_mode_optb(dir.path(), S_DM)?;
-        let m = er(fs::symlink_metadata(&path), E_SEAL, "l")?;
-        let (id, mode) = umeta(&m);
-        let sw: Sow = v_seal(
-            [n, max as u64, m.len()],
-            [is_reg(&m), path.starts_with(dir.path()), true],
-            mode,
-            *h.finalize().as_bytes(),
-        )
-        .map_err(|e| mse(e, "e"))?;
+        let m = lm(&path, E_SEAL)?;
+        let ((id, mode), b3) = (umeta(&m), *h.finalize().as_bytes());
+        let fl = [is_reg(&m), path.starts_with(dir.path()), true];
+        let sw: Sow = mc!(v_seal([n, max as u64, m.len()], fl, mode, b3), "e")?;
         Ok(Self(
             Arc::new(dir),
             path,
@@ -328,57 +300,48 @@ fn audit_single_file(d: &Path, exp: &str, max: u64, rlim: bool, l: &str) -> RRes
             break;
         }
         let e = er(e, E_CROSS, l)?;
-        let p = e.path();
-        let m = er(fs::symlink_metadata(&p), E_CROSS, "l")?;
+        let (p, m) = (e.path(), lm(&e.path(), E_CROSS)?);
         fd = Some((p, is_reg(&m), e.file_name().to_str() == Some(exp), m.len()));
     }
     let (p, reg, nm, len) = fd.unwrap_or_else(|| (Pb::new(), false, false, 0));
-    let _w: Sow = v_cross(cnt, [reg, nm, false, rlim], len, max, [0; 32]).map_err(|e| mse(e, l))?;
+    let _w: Sow = mc!(v_cross(cnt, [reg, nm, false, rlim], len, max, [0; 32]), l)?;
     Ok(p)
 }
 pub fn validate_crossing_output_dir(d: &Path, max: usize) -> RRes<V<u8>> {
     let (mx, mut raw) = (max as u64, vec![]);
-    let p = audit_single_file(d, "export.ndjson", mx, false, "c")?;
-    er(
-        er(fs::File::open(&p), E_CROSS, "o")?
-            .take(mx + 1)
-            .read_to_end(&mut raw),
-        E_CROSS,
-        "r",
+    let p = audit_single_file(d, EXP_FN, mx, false, "c")?;
+    let f = er(fs::File::open(&p), E_CROSS, "o")?;
+    er(f.take(mx + 1).read_to_end(&mut raw), E_CROSS, "r")?;
+    let _w: Sow = mc!(
+        v_cross(1, [true, true, true, false], raw.len() as u64, mx, [0; 32]),
+        "c"
     )?;
-    let _w: Sow = v_cross(1, [true, true, true, false], raw.len() as u64, mx, [0; 32])
-        .map_err(|e| mse(e, "c"))?;
     Ok(raw)
 }
-fn run_bwrap_stage(
-    mut cmd: Command,
-    bpf: &Path,
-    el: &mut u64,
-    wall: u64,
-    me: usize,
-    cap: O<usize>,
-    l: SS,
-) -> RRes<O<Sef>> {
+fn bpf_stdin(bpf: &Path) -> RRes<Stdio> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let stdin = {
+    {
         if !bpf.exists() {
             ms(fs::write(bpf, seccomp_bpf()), "b")?;
             set_mode_optb(bpf, S_FM)?;
         }
-        Stdio::from(ms(fs::File::open(bpf), "b")?)
-    };
+        Ok(Stdio::from(ms(fs::File::open(bpf), "b")?))
+    }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let stdin: Stdio = {
+    {
         let _ = bpf;
-        return Err(dn(E_SECCOMP, "linux"));
-    };
-    let mut ch = ms(
-        cmd.stdin(stdin)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn(),
-        l,
-    )?;
+        Err(dn(E_SECCOMP, "linux"))
+    }
+}
+fn run_bwrap_stage(
+    mut cmd: Command,
+    (bpf, el, me): (&Path, &mut u64, usize),
+    (wall, cap, l): (u64, O<usize>, SS),
+) -> RRes<O<Sef>> {
+    cmd.stdin(bpf_stdin(bpf)?)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut ch = ms(cmd.spawn(), l)?;
     let (so, se) = (
         op(ch.stdout.take(), E_SET, "o")?,
         op(ch.stderr.take(), E_SET, "e")?,
@@ -402,21 +365,21 @@ fn run_bwrap_stage(
     let res = op(oh.take(), E_ESC, "o")?
         .join()
         .map_err(|_| dn(E_ESC, l))?;
-    let (code, es) = (st.code(), S::from_utf8_lossy(&eb));
-    let (rt, dg, b3, bl) = match &res {
-        Ok((Some(s), _)) => (0, es.into_owned(), s.2, s.3),
-        Ok((None, ob)) => (0, format!("{}\n{es}", S::from_utf8_lossy(ob)), [0; 32], 0),
-        Err(d) => (
-            if d.code == E_QUOTA { 1 } else { 2 },
-            es.into_owned(),
+    let es = S::from_utf8_lossy(&eb);
+    let (dg, b3, bl, qe) = match &res {
+        Ok((Some(s), _)) => (es.into_owned(), s.2, s.3, false),
+        Ok((None, ob)) => (
+            format!("{}\n{es}", S::from_utf8_lossy(ob)),
             [0; 32],
             0,
+            false,
         ),
+        Err(d) => (es.into_owned(), [0; 32], 0, d.code == E_QUOTA),
     };
-    match cls_stg_p(cap.is_some(), st.success(), code, rt, dg.as_bytes(), b3, bl) {
-        Ok(SDec::Success) => Ok(res?.0),
-        Ok(SDec::PropagateReaderError) => Err(res.err().unwrap_or_else(|| dn(E_ESC, l))),
-        Err(e) => Err(mse(e, dg)),
+    let fl = [cap.is_some(), st.success(), res.is_ok(), qe];
+    match mc!(cls_stg_a(fl, st.code(), dg.as_bytes(), b3, bl), dg)? {
+        SDec::Success => Ok(res?.0),
+        SDec::PropagateReaderError => Err(res.err().unwrap_or_else(|| dn(E_ESC, l))),
     }
 }
 pub fn elaborate_and_export_in_sandbox_sealed(
@@ -427,36 +390,38 @@ pub fn elaborate_and_export_in_sandbox_sealed(
     roots: &[&str],
     base: O<&Path>,
 ) -> RRes<Sse> {
-    let pre = preflight_check_option_b_lean_source(src)?;
-    for r in roots {
-        v_id(r.as_bytes(), true).map_err(|_| dn(E_IID, *r))?;
-    }
-    let cb = base.map(|d| ms(fs::canonicalize(d), "b")).transpose()?;
-    let sp = v_plan(
+    let (pre, cb, mut bb) = (
+        preflight_check_option_b_lean_source(src)?,
+        base.map(can).transpose()?,
+        [0u8; BNDL2_CAP],
+    );
+    let q3 = [
+        p.cpu_seconds_cap,
+        p.wall_timeout_ms,
+        p.max_export_bytes as u64,
+    ];
+    let (sp, bo) = plan_bndl(
         mn.as_bytes(),
-        [!roots.is_empty(), cb.is_some()],
+        roots,
+        cb.is_some(),
         seccomp_bpf().len(),
-        [
-            p.cpu_seconds_cap,
-            p.wall_timeout_ms,
-            p.max_export_bytes as u64,
-        ],
+        q3,
         p.caps,
         pre.preflight_blake3_bytes,
+        &mut bb,
     )
-    .map_err(|e| mse(e, mn))?;
-    let (cl, ce) = (
-        ms(fs::canonicalize(tc.lean_bin()), "l")?,
-        ms(fs::canonicalize(tc.leanexport_bin()), "e")?,
+    .map_err(|c| dn(c, mn))?;
+    let (cl, ce, eph) = (
+        can(tc.lean_bin())?,
+        can(tc.leanexport_bin())?,
+        Eph::create("sb")?,
     );
-    let (eph, bd) = (Eph::create("sb")?, op(cl.parent(), E_SET, "p")?);
-    let (sr, ind, wkd) = (
-        op(bd.parent(), E_SET, "s")?,
-        create_private_subdir(eph.path(), "in", 0o700)?,
-        create_private_subdir(eph.path(), "wk", 0o700)?,
+    let bd = op(cl.parent(), E_SET, "p")?;
+    let sr = op(bd.parent(), E_SET, "s")?;
+    let (ind, wkd) = (
+        create_private_subdir(eph.path(), SUB_IN, 0o700)?,
+        create_private_subdir(eph.path(), SUB_WK, 0o700)?,
     );
-    let mut bb = [0u8; BNDL2_CAP];
-    let bo = fmt_bndl2(mn.as_bytes(), &sp, &mut bb).map_err(|e| dn(e.error_code(), mn))?;
     let bs = std::str::from_utf8(&bb[..bo[11]]).unwrap_or_default();
     let sf = ind.join(&bs[bo[0]..bo[1]]);
     ms(fs::write(&sf, src.as_bytes()), "s")?;
@@ -465,52 +430,39 @@ pub fn elaborate_and_export_in_sandbox_sealed(
         set_mode_optb(d, DM)
     };
     sm(&sf, &ind)?;
-    let (bpf, mut ems) = (eph.path().join("s.bpf"), 0);
-    let ps: [&Path; 10] = [
-        cb.as_deref().unwrap_or(Path::new("")),
-        &wkd,
-        &ind,
-        bd,
-        sr,
-        &p.bins[1],
-        &cl,
-        &p.bins[2],
-        &ce,
-        &p.bins[3],
-    ];
+    let (bpf, mut ems) = (eph.path().join(BPF_FN), 0);
+    let (cb_p, b) = (cb.as_deref().unwrap_or(Path::new("")), &p.bins);
+    let ps = [cb_p, &wkd, &ind, bd, sr, &b[1], &cl, &b[2], &ce, &b[3]];
     let mk = |s2| -> RRes<Command> {
         let mut at = [SAtom::Lit(""); ARGV_CAP];
-        let n = bld_argv(s2, cb.is_some(), sp.lp, S2_SH, mn.len(), &bo, &mut at)
-            .map_err(|e| dn(e.error_code(), mn))?;
-        let mut c = Command::new(&p.bins[0]);
+        let n = mc!(
+            bld_argv(s2, cb.is_some(), sp.lp, S2_SH, mn.len(), &bo, &mut at),
+            mn
+        )?;
+        let mut c = Command::new(&b[0]);
         c.env_clear();
         for &a in &at[..n] {
             match a {
-                SAtom::Lit(s) => {
-                    c.arg(s);
-                }
-                SAtom::Buf(x, y) => {
-                    c.arg(&bs[x..y]);
-                }
-                SAtom::Path(i) => {
-                    c.arg(ps[i as usize]);
-                }
-            }
+                SAtom::Lit(s) => c.arg(s),
+                SAtom::Buf(x, y) => c.arg(&bs[x..y]),
+                SAtom::Path(i) => c.arg(ps[i as usize]),
+            };
         }
         Ok(c)
     };
-    run_bwrap_stage(mk(false)?, &bpf, &mut ems, sp.s1_ms, p.diag, None, "s1")?;
+    run_bwrap_stage(mk(false)?, (&bpf, &mut ems, p.diag), (sp.s1_ms, None, "s1"))?;
     sm(
         &audit_single_file(&wkd, &bs[bo[1]..bo[2]], sp.s1_fsz, true, "s1")?,
         &wkd,
     )?;
     let mut c2 = mk(true)?;
     c2.args(roots);
-    Ok(SealedSandboxExport(op(
-        run_bwrap_stage(c2, &bpf, &mut ems, sp.s2_ms, p.diag, Some(sp.max_e), "s2")?,
-        E_ESC,
-        "e",
-    )?))
+    let s2 = run_bwrap_stage(
+        c2,
+        (&bpf, &mut ems, p.diag),
+        (sp.s2_ms, Some(sp.max_e), "s2"),
+    )?;
+    Ok(SealedSandboxExport(op(s2, E_ESC, "e")?))
 }
 pub fn elaborate_and_export_in_sandbox(
     p: &Pol,
@@ -553,60 +505,44 @@ st!(#[derive(Clone, Debug, PartialEq, Eq)] pub OptionBTargetBinding {
     pub expected_defs: V<OptionBExpectedDef>;
 });
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OptionBPinnedBaseClosure(SS, BTreeMap<S, B3>, BTreeMap<S, B3>, V<S>);
+pub struct OptionBPinnedBaseClosure(bool, V<S>);
 impl Pbc {
-    pub fn compiled_in_noble_base_defs() -> Self {
-        Self::from_pins(NBD_ID, NBD_REQ, NBD_ALW, &["NobleBaseDefs"])
-    }
-    pub fn compiled_in_store_world() -> Self {
-        Self::from_pins(SW_ID, SW_REQ, SW_ALW, &[])
-    }
-    fn from_pins(id: SS, req: SS, extra: SS, ens: &[&str]) -> Self {
-        let parse = |tbls: &[SS]| {
-            let mut m = BTreeMap::new();
-            for &tbl in tbls {
-                let (tb, mut cur, mut pf, mut pl, mut kb) =
-                    (tbl.as_bytes(), 0, [0; PK_LEN], 0, [0; PK_LEN]);
-                while let Ok(Some(e)) = next_pin(tb, cur, &mut pf, &mut pl, &mut kb) {
-                    m.insert(
-                        S::from_utf8(kb[..e.key_len].to_vec()).unwrap_or_default(),
-                        e.digest,
-                    );
-                    cur = e.next_cursor;
-                }
-            }
-            m
-        };
-        let mut alw = parse(&[CORE_PR, extra]);
-        let ds = dec_ax3(PINNED_OPTB_PERMITTED_AXIOM_PINS.map(|(_, h)| h.as_bytes()));
-        for ((k, _), d) in PINNED_OPTB_PERMITTED_AXIOM_PINS.into_iter().zip(ds) {
-            alw.insert(k.into(), d);
-        }
+    fn mk(sw: bool) -> Self {
+        let e: &[SS] = if sw { &[] } else { &NBD_ENS };
         let ns: V<S> = PROT_NS
             .into_iter()
-            .chain(ens.iter().copied())
-            .map(str::to_string)
+            .chain(e.iter().copied())
+            .map(S::from)
             .collect();
-        assert_eq!(ns.len(), exp_prot_n(ens.len()));
-        Self(id, parse(&[req]), alw, ns)
+        assert_eq!(ns.len(), exp_prot_n(e.len()));
+        Self(sw, ns)
+    }
+    fn tbls(&self) -> [&'static [u8]; 3] {
+        let (r, a) = if self.0 {
+            (SW_REQ, SW_ALW)
+        } else {
+            (NBD_REQ, NBD_ALW)
+        };
+        [r.as_bytes(), CORE_PR.as_bytes(), a.as_bytes()]
+    }
+    pub fn compiled_in_noble_base_defs() -> Self {
+        Self::mk(false)
+    }
+    pub fn compiled_in_store_world() -> Self {
+        Self::mk(true)
     }
     pub fn closure_blake3(&self) -> B3 {
-        let mut h = crate::HashBuf::new(BC_DOM);
-        h.cstr(self.0);
-        for m in [&self.1, &self.2] {
-            h.u64(m.len() as u64);
-            h.kv_map(m, false);
-        }
-        h.u64(self.3.len() as u64);
-        self.3.iter().for_each(|p| h.cstr(p));
-        h.bytes()
+        cls_b3d(self.0, self.tbls(), &PROT_NS)
     }
-    getters!(copy [closure_id => 0]: SS; slice [protected_namespace_prefixes => 3]: S;);
+    pub fn closure_id(&self) -> SS {
+        cls_id(self.0)
+    }
+    getters!(slice [protected_namespace_prefixes => 1]: S;);
     pub fn required_decl_count(&self) -> usize {
-        self.1.len()
+        cls_cntd(self.tbls(), true)
     }
     pub fn allowed_base_decl_count(&self) -> usize {
-        self.2.len()
+        cls_cntd(self.tbls(), false)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -650,24 +586,25 @@ fn parse_dag<R: Read>(reader: R) -> RRes<Dag> {
         er((&mut r).take(lim).read_until(b'\n', &mut buf), E_EXP, "l")? > 0
     } {
         ln += 1;
-        v_line(buf.len()).map_err(|e| mse(e, format!("L{ln} byte limit")))?;
+        mc!(v_line(buf.len()), format!("L{ln} byte limit"))?;
         any |= me(dag.ingest_ndjson_line(&buf, ln))?;
     }
-    v_nonempty(any).map_err(|e| mse(e, "e"))?;
+    mc!(v_nonempty(any), "e")?;
     Ok(dag)
 }
 fn req_decl<'a>(dag: &'a Dag, nm: &str, want: O<Dk>) -> RRes<(u32, &'a ExportDecl)> {
     let is_t = want == Some(Dk::Thm);
+    let get = |k| {
+        dag.get_decl(k)
+            .filter(|d| want.is_none_or(|w| d.kind == w))
+            .map(|d| (k, d))
+    };
     let (k, d) = dag
         .names()
         .lookup_dotted(nm)
-        .and_then(|k| {
-            dag.get_decl(k)
-                .filter(|d| want.is_none_or(|w| d.kind == w))
-                .map(|d| (k, d))
-        })
-        .ok_or_else(|| dn(if is_t { E_THM } else { E_BIND }, nm))?;
-    v_mono(d.level_params.len(), is_t).map_err(|_| dn(if is_t { E_PTHM } else { E_BIND }, nm))?;
+        .and_then(get)
+        .ok_or_else(|| dn(rd_miss(is_t), nm))?;
+    v_mono(d.level_params.len(), is_t).map_err(|_| dn(rd_poly(is_t), nm))?;
     Ok((k, d))
 }
 fn req_def<'a>(dag: &'a Dag, nm: &str) -> RRes<(u32, &'a ExportDecl, u64)> {
@@ -680,7 +617,11 @@ fn in_prelude(dag: &Dag, id: u32) -> bool {
         .any(|p| dag.names().in_protected_namespace(id, p))
 }
 fn is_nb(dag: &Dag, d: u32, auth: &Set) -> bool {
-    !auth.contains(&d) && (dag.decls().contains_key(&d) || !in_prelude(dag, d))
+    is_nb_decl(
+        auth.contains(&d),
+        dag.decls().contains_key(&d),
+        in_prelude(dag, d),
+    )
 }
 fn edeps(dag: &Dag, root: u64) -> RRes<Set> {
     let mut deps = BTreeSet::new();
@@ -710,18 +651,14 @@ fn eq_sides(mut e: &Ast) -> O<(&Ast, &Ast)> {
         e = body;
     }
     let (h, a) = spine(e);
-    is_eq_ar(is_c(h, "Eq"), a.len()).then(|| (a[1], a[2]))
+    v_eq_ar(is_c(h, SYM_EQ), a.len()).then(|| (a[1], a[2]))
 }
 pub fn optb_all_consts(e: &Ast, mut p: impl FnMut(&str) -> bool) -> bool {
     use OptionBNoStdExprAst::*;
     let mut st = vec![e];
     while let Some(c) = st.pop() {
         match c {
-            Const(n) | ConstLevels(n, _) => {
-                if !p(n) {
-                    return false;
-                }
-            }
+            Const(n) | ConstLevels(n, _) if !p(n) => return false,
             App(f, a) | Lam { ty: f, body: a } | ForallE { ty: f, body: a } => {
                 st.extend([&**f, &**a])
             }
@@ -736,7 +673,7 @@ pub fn optb_all_consts(e: &Ast, mut p: impl FnMut(&str) -> bool) -> bool {
                 }
                 st.push(s);
             }
-            BVar(_) | Sort(_) | NatVal(_) | StrVal(_) => {}
+            Const(_) | ConstLevels(_, _) | BVar(_) | Sort(_) | NatVal(_) | StrVal(_) => {}
         }
     }
     true
@@ -757,27 +694,25 @@ fn companion_bound<'a>(ast: &'a Ast, pr: &Ast, d: &Dag, au: &Set) -> Set {
     }
     let (h, a) = spine(ast);
     let nl = optb_all_consts(pr, |n| n != SW_INC && n != SW_LC);
-    if is_c(h, "And") && a.len() == 2 && nl {
-        let nil = Ast::app(Ast::Const("List.nil".into()), Ast::Const(SW_LE.into()));
+    if is_sw_and(is_c(h, SYM_AND), a.len(), nl) {
+        let nil = Ast::app(Ast::Const(LIST_NIL.into()), Ast::Const(SW_LE.into()));
         let chk = |e: &'a Ast, nm: &str, ar| -> O<(&'a str, &'a Ast)> {
             let (l, r) = eq_sides(e)?;
             let ((lh, la), (rh, ra)) = (spine(l), spine(r));
-            let ok = is_sw_eq(
-                [
-                    is_c(lh, nm),
-                    lh == rh,
-                    la.get(1) == Some(&&nil),
-                    la.get(1..) == ra.get(1..),
-                ],
-                [la.len(), ra.len(), ar],
-            );
+            let b4 = [
+                is_c(lh, nm),
+                lh == rh,
+                la.get(1) == Some(&&nil),
+                la.get(1..) == ra.get(1..),
+            ];
+            let ok = v_sw_arm(b4, [la.len(), ra.len(), ar]);
             match la.first() {
                 Some(Ast::Const(c)) if ok => Some((c, ra[0])),
                 _ => None,
             }
         };
         if let (Some((c1, r1)), Some((c2, r2))) = (chk(a[0], SW_EV, 7), chk(a[1], SW_SB, 3)) {
-            if v_comp_and(true, 2, nl, c1 == c2, r1 == r2, ob(r1)) {
+            if v_sw_conj(true, 2, nl, c1 == c2, r1 == r2, ob(r1)) {
                 rec(c1);
             }
         }
@@ -785,32 +720,37 @@ fn companion_bound<'a>(ast: &'a Ast, pr: &Ast, d: &Dag, au: &Set) -> Set {
     o
 }
 fn verify_dag_pins(d: &Dag, pb: &Pbc) -> RRes<ExportDeclDigestCtx> {
-    let (ns, ds, z, mut ctx) = (d.names(), d.decls(), [0u8; 32], ExportDeclDigestCtx::new());
+    let (ns, ds, z, mut ctx, tb) = (
+        d.names(),
+        d.decls(),
+        [0u8; 32],
+        ExportDeclDigestCtx::new(),
+        pb.tbls(),
+    );
     let mut dig = |k| Ok(me(d.compute_transitive_decl_digest_with_detail(k, &mut ctx, 0))?.0);
     for &ax in d.axioms() {
         let nm = ns.display(ax);
-        let exp = pb.1.get(&nm).or_else(|| pb.2.get(&nm));
-        v_ax_pin(
-            nm.as_bytes(),
-            exp.is_some(),
-            &if exp.is_some() { dig(ax)? } else { z },
-            &exp.copied().unwrap_or(z),
-        )
-        .map_err(|e| mse(e, &nm))?;
+        let exp = cls_anyd(tb, nm.as_bytes());
+        let act = if exp.is_some() { dig(ax)? } else { z };
+        mc!(
+            v_ax_pin(nm.as_bytes(), exp.is_some(), &act, &exp.unwrap_or(z)),
+            &nm
+        )?;
     }
-    for (req, m) in [(true, &pb.1), (false, &pb.2)] {
-        for (nm, exp) in m {
+    for req in [true, false] {
+        let (mut cur, mut kb) = (ClsCur::new(), [0u8; PK_LEN]);
+        while let Some((kl, exp)) = cls_nextd(tb, req, &mut cur, &mut kb) {
+            let nm = std::str::from_utf8(&kb[..kl]).unwrap_or_default();
             let ko = ns.lookup_dotted(nm).filter(|k| ds.contains_key(k));
-            v_base_pin(req, ko.is_some(), &ko.map_or(Ok(z), &mut dig)?, exp)
-                .map_err(|e| mse(e, nm))?;
+            mc!(
+                v_base_pin(req, ko.is_some(), &ko.map_or(Ok(z), &mut dig)?, &exp),
+                nm
+            )?;
         }
     }
     for &k in ds.keys() {
-        v_prot_ns(
-            pb.3.iter().any(|p| ns.in_protected_namespace(k, p)),
-            ctx.authorized.contains(&k),
-        )
-        .map_err(|e| mse(e, ns.display(k)))?;
+        let prot = pb.1.iter().any(|p| ns.in_protected_namespace(k, p));
+        mc!(v_prot_ns(prot, ctx.authorized.contains(&k)), ns.display(k))?;
     }
     Ok(ctx)
 }
@@ -829,42 +769,53 @@ fn verify_sealed(s: &Sef, st: Statement<'_>, pb: &Pbc) -> RRes<Voe> {
             c.depth(),
         ),
     };
-    let has_art = b.expected_defs.iter().any(|d| {
-        matches!(
-            d.expected,
-            ByteListMatchingBlake3 { expected_blake3: h, is_chunked_list: _, expected_len: _ } if h == b.artifact_blake3
-        )
-    });
-    validate_artifact_byte_binding(has_art).map_err(|_| dn(E_MAD, "a"))?;
+    let is_art = |d: &OptionBExpectedDef| match d.expected {
+        ByteListMatchingBlake3 {
+            expected_blake3: h,
+            is_chunked_list: _,
+            expected_len: _,
+        } => h == b.artifact_blake3,
+        ExactDefValueAst(_)
+        | CompanionTheoremAst(_)
+        | BehavioralSpecAstDigest {
+            expected_ast_blake3: _,
+        } => false,
+    };
+    validate_artifact_byte_binding(b.expected_defs.iter().any(is_art))
+        .map_err(|_| dn(E_MAD, "a"))?;
     let d = parse_dag(s.open_verified()?)?;
-    let fv: S = op(d.format_version(), E_EXP, "v")?.into();
-    let bs = verify_dag_pins(&d, pb)?.authorized;
+    let (fv, bs) = (
+        S::from(op(d.format_version(), E_EXP, "v")?),
+        verify_dag_pins(&d, pb)?.authorized,
+    );
     let (ns, ds) = (d.names(), d.decls());
-    let nb = |id| {
+    let nb = |id| -> RRes<V<u32>> {
         Ok(edeps(&d, id)?
             .into_iter()
             .filter(|&x| is_nb(&d, x, &bs))
-            .collect::<Set>())
+            .collect())
     };
     let (cn, ex) = (au == Sa::ConsumerGenerated, |id, a: &Ast| {
         me(d.verify_exact_ast_public(id, a, E_PROP))
     });
-    let ax = RELEASE_PERMITTED_AXIOMS
-        .iter()
-        .filter(|a| ns.lookup_dotted(a).is_some_and(|i| d.axioms().contains(&i)))
-        .map(|a| (*a).into())
+    let ax_p = PINNED_OPTB_PERMITTED_AXIOM_PINS;
+    let am =
+        ax_mask3(ax_p.map(|(a, _)| ns.lookup_dotted(a).is_some_and(|i| d.axioms().contains(&i))));
+    let ax = (0..3)
+        .filter(|&i| ax_has(am, i))
+        .map(|i| ax_p[i].0.into())
         .collect();
     let (_, thm) = req_decl(&d, &b.theorem_name, Some(Dk::Thm))?;
-    ex(thm.type_expr, pr).map_err(|e| if cn { dn(E_TM, e.message) } else { e })?;
+    ex(thm.type_expr, pr).map_err(|e| dn(thm_mm(cn), e.message))?;
     let tb = me(d.expr_merkle_digest(thm.type_expr))?;
     let cp = |rs: &[u64], l: &str| -> RRes<()> {
         let (mut vi, mut q) = (BTreeSet::new(), rs.to_vec());
         while let Some(id) = q.pop() {
             for p in edeps(&d, id)?
                 .into_iter()
-                .filter(|x| !bs.contains(x) && ds.contains_key(x))
+                .filter(|x| need_prel(bs.contains(x), ds.contains_key(x)))
             {
-                v_prel_iso(in_prelude(&d, p)).map_err(|e| mse(e, l))?;
+                mc!(v_prel_iso(in_prelude(&d, p)), l)?;
                 for n in once(p).chain(d.inductive_siblings(p).into_iter().flatten().copied()) {
                     if let (true, Some(x)) = (vi.insert(n), ds.get(&n)) {
                         q.push(x.type_expr);
@@ -876,20 +827,22 @@ fn verify_sealed(s: &Sef, st: Statement<'_>, pb: &Pbc) -> RRes<Voe> {
         Ok(())
     };
     cp(&[thm.type_expr], &b.theorem_name)?;
-    for (idn, h) in BIND_DEFS.into_iter().zip([
-        &b.spec_id,
-        &b.contract_id,
-        &b.abi_id,
-        &b.candidate_ssa_blake3,
-        &b.artifact_blake3,
-    ]) {
+    let mut ba: [&[u8]; 5] = [b""; 5];
+    for (i, idn) in BIND_DEFS.into_iter().enumerate() {
         let (_, _, vid) = req_def(&d, idn)?;
-        let act = match d.get_expr(me(d.strip_mdata_id(vid))?) {
-            Some(ExportExpr::Lit(ExportLit::StrVal(a))) => a.as_bytes(),
-            _ => b"",
-        };
-        v_bhex(act, h).map_err(|e| mse(e, idn))?;
+        if let Some(ExportExpr::Lit(ExportLit::StrVal(a))) = d.get_expr(me(d.strip_mdata_id(vid))?)
+        {
+            ba[i] = a.as_bytes();
+        }
     }
+    let ex5 = [
+        b.spec_id,
+        b.contract_id,
+        b.abi_id,
+        b.candidate_ssa_blake3,
+        b.artifact_blake3,
+    ];
+    v_bind5v(ba, ex5).map_err(|i| dn(E_BIND, BIND_DEFS[i]))?;
     let (mut vb, mut ev, mut sd) = (BTreeSet::new(), vec![], vec![]);
     for OptionBExpectedDef { name, expected } in &b.expected_defs {
         let n = name.as_str();
@@ -910,14 +863,13 @@ fn verify_sealed(s: &Sef, st: Statement<'_>, pb: &Pbc) -> RRes<Voe> {
                 expected_blake3: h,
                 expected_len: l,
             } => {
-                let (k, x, v) = req_def(&d, n)?;
-                let dec = me(d.decode_bytes_def_with_base(
-                    n,
+                let ((k, x, v), lay) = (
+                    req_def(&d, n)?,
                     if *c { Bll::ChunkedListU8 } else { Bll::FlatU8 },
-                    &bs,
-                ))?;
+                );
+                let dec = me(d.decode_bytes_def_with_base(n, lay, &bs))?;
                 add(Some(k), &[x.type_expr, v], None, false)?;
-                v_blist(dec.len() == *l, *blake3::hash(&dec).as_bytes() == *h)
+                v_blist_eq(dec.len(), *l, *blake3::hash(&dec).as_bytes(), *h)
                     .map_err(|_| dn(E_BIND, n))?;
             }
             CompanionTheoremAst(a) => {
@@ -930,19 +882,13 @@ fn verify_sealed(s: &Sef, st: Statement<'_>, pb: &Pbc) -> RRes<Voe> {
                 expected_ast_blake3: h,
             } => {
                 let (k, x) = req_decl(&d, n, None)?;
-                let (tag, has_nb, dig_id) = match (x.kind, x.value_expr) {
-                    (Dk::Def, Some(v)) => (
-                        0u8,
-                        !nb(x.type_expr)?.is_empty() || !nb(v)?.is_empty(),
-                        Some(v),
-                    ),
-                    (Dk::Thm, _) => (1u8, false, Some(x.type_expr)),
-                    _ => (2u8, false, None),
-                };
-                let eq = dig_id.map_or(Ok(false), |id| Ok(me(d.expr_merkle_digest(id))? == *h))?;
-                match cls_bspec(cn, tag, x.value_expr.is_some(), has_nb, eq)
-                    .map_err(|e| mse(e, n))?
-                {
+                let (id, it, hv) = (x.kind == Dk::Def, x.kind == Dk::Thm, x.value_expr.is_some());
+                let hnb = id
+                    && hv
+                    && (!nb(x.type_expr)?.is_empty() || !nb(x.value_expr.unwrap_or(0))?.is_empty());
+                let eq = sel_bexpr(id, it, x.value_expr, x.type_expr)
+                    .map_or(Ok(false), |ei| Ok(me(d.expr_merkle_digest(ei))? == *h))?;
+                match mc!(v_bspec6([cn, id, hv, it, hnb, eq]), n)? {
                     BAct::BindDefAndRecord => {
                         let v = op(x.value_expr, E_BIND, n)?;
                         add(Some(k), &[x.type_expr, v], Some(v), false)?;
@@ -954,29 +900,19 @@ fn verify_sealed(s: &Sef, st: Statement<'_>, pb: &Pbc) -> RRes<Voe> {
             }
         }
     }
-    let tn = nb(thm.type_expr)?;
-    let cb = |rf: &Set, ow: &str| {
-        rf.iter()
-            .try_for_each(|&x| v_nb(vb.contains(&x)).map_err(|e| mse(e, ow)))
-    };
-    cb(&tn, &b.theorem_name)?;
+    let (tn, vbv): (V<u32>, V<u32>) = (nb(thm.type_expr)?, vb.into_iter().collect());
+    mc!(v_nb_all(&tn, &vbv), &b.theorem_name)?;
     for (n, id, co) in ev {
-        let r = nb(id)?;
-        cb(&r, n)?;
-        v_conn(co, r.iter().any(|x| tn.contains(x))).map_err(|e| mse(e, n))?;
+        mc!(v_ev_both(co, &nb(id)?, &vbv, &tn), n)?;
     }
     for (sn, sk) in sd {
-        v_conn(true, tn.contains(&sk)).map_err(|e| mse(e, sn))?;
+        mc!(v_sd_conn(sk, &tn), sn)?;
     }
-    let sw: Sbw = v_esum(
-        b.theorem_name.as_bytes(),
-        cn,
-        dp == Vd::SpecVerified,
-        ds.len(),
-        d.top_level_decl_count(),
-        b.expected_defs.len(),
-    )
-    .map_err(|e| dn(e.error_code(), &b.theorem_name))?;
+    let cnt = [ds.len(), d.top_level_decl_count(), b.expected_defs.len()];
+    let sw: Sbw = mc!(
+        v_esum_p(b.theorem_name.as_bytes(), [cn, dp == Vd::SpecVerified], cnt),
+        &b.theorem_name
+    )?;
     Ok(Voe {
         s: s.clone(),
         base_closure_blake3: pb.closure_blake3(),
@@ -1000,7 +936,7 @@ pub fn verify_option_b_export_reader<R: Read>(
 }
 pub(super) fn verify_statement(raw: &[u8], stmt: Statement<'_>, pb: &Pbc) -> RRes<Voe> {
     verify_sealed(
-        &Sef::from_reader(Cursor::new(raw), raw.len().max(1))?,
+        &Sef::from_reader(Cursor::new(raw), nz_quota(raw.len()))?,
         stmt,
         pb,
     )
@@ -1039,8 +975,9 @@ impl ConRonJobs {
         v_jobs(j).map(Self).map_err(|_| dn(E_POL, format!("{j}")))
     }
     pub fn auto_safe() -> Self {
+        let p = thread::available_parallelism().map_or(1, |n| n.get());
         Self(safe_jobs(
-            thread::available_parallelism().map_or(1, |n| n.get()),
+            p,
             &fs::read("/proc/self/limits").unwrap_or_default(),
         ))
     }
@@ -1058,27 +995,30 @@ pub fn run_pinned_con_ron_ndjson_bytes(
         E_WUK,
         "c",
     )?;
-    let (is_f, got_sha) = (
+    let (is_f, gs) = (
         er(fs::metadata(&a), E_WUK, "m")?.is_file(),
         er(hash_file_sha256_hex(&a), E_WUK, "h")?,
     );
-    v_cr_pin(is_f, got_sha.as_bytes(), sha.as_bytes()).map_err(|e| dn(e.error_code(), "p"))?;
+    mc!(v_cr_pin(is_f, gs.as_bytes(), sha.as_bytes()), "p")?;
     let eph = Eph::create("cr")?;
-    let f = eph.path().join("export.ndjson");
+    let f = eph.path().join(EXP_FN);
     er(fs::write(&f, raw), E_CRB, l)?;
     set_mode_optb(&f, S_FM)?;
     let mut c = Command::new(&a);
     c.args(CR_ARGS).arg(&f).env_clear();
     let out = run_pinned_cmd_bounded(c, clamp_cr(ms), "c", MAX_DIAG, MAX_DIAG)?;
     let n = classify_con_ron_outcome(&out, l).map_err(|e| dn(E_CRB, e.message))?;
-    let bw: Sow = v_cr_out(
-        is_f,
-        [got_sha.as_bytes(), sha.as_bytes()],
-        [n, exp],
-        *blake3::hash(raw).as_bytes(),
-        raw.len() as u64,
-    )
-    .map_err(|e| mse(e, l))?;
+    let b3 = *blake3::hash(raw).as_bytes();
+    let bw: Sow = mc!(
+        v_cr_fin(
+            is_f,
+            [gs.as_bytes(), sha.as_bytes()],
+            [n, exp],
+            b3,
+            raw.len() as u64
+        ),
+        l
+    )?;
     Ok((bw.con_ron_decls(), sha.into()))
 }
 pub fn replay_option_b_export_triple_kernel_with_jobs(
@@ -1087,14 +1027,12 @@ pub fn replay_option_b_export_triple_kernel_with_jobs(
     ms: u64,
     jobs: ConRonJobs,
 ) -> RRes<Ver> {
-    let ((ed, et), l, eph, ja, pv) = (
-        v.c,
-        v.m.1.theorem_name.as_str(),
-        Eph::create("rp")?,
+    let ((ed, et), l, eph) = (v.c, v.m.1.theorem_name.as_str(), Eph::create("rp")?);
+    let (ja, pv, cfg) = (
         jobs_flag(jobs.get()),
         || v.s.path_verified(),
+        eph.path().join(NCFG_FN),
     );
-    let cfg = eph.path().join("n.json");
     write_nanoda_8mb_config(&cfg, pv()?, E_RIO)?;
     let run = |sub, bin: &Path, args: &[&str], p: &Path| {
         let mut c = Command::new(bin);
@@ -1104,32 +1042,35 @@ pub fn replay_option_b_export_triple_kernel_with_jobs(
     let (no, cc, po) = thread::scope(|s| -> RRes<(SubprocessOutcome, usize, SubprocessOutcome)> {
         let h1 = s.spawn(|| {
             pv()?;
-            let o = run("nanoda", tc.nanoda_bin(), &[], &cfg)?;
-            v_nanoda_p(o.0, o.1, parse_nanoda_checked_count(&o.2), ed)
-                .map_err(|e| dn(e.error_code(), &o.3))?;
+            let o = run(STG_NAN, tc.nanoda_bin(), &[], &cfg)?;
+            mc!(
+                v_nan_step(o.0, o.1, parse_nanoda_checked_count(&o.2), ed),
+                &o.3
+            )?;
             Ok(o)
         });
         let h2 = s.spawn(|| {
-            let got = classify_con_ron_outcome(
-                &run("con_ron", tc.con_ron_bin(), &["--verified", ja], pv()?)?,
-                l,
-            )?;
-            v_cr_cnt(got, et).map_err(|e| dn(e.error_code(), l))?;
+            let o = run(STG_CR, tc.con_ron_bin(), &[CR_VER, ja], pv()?)?;
+            let got = classify_con_ron_outcome(&o, l)?;
+            mc!(v_cr_step(got, et), l)?;
             Ok(got)
         });
-        let h3 = s.spawn(|| run("paranoid", tc.leanchecker_paranoid_bin(), &PAR_ARGS, pv()?));
+        let h3 = s.spawn(|| run(STG_PAR, tc.leanchecker_paranoid_bin(), &PAR_ARGS, pv()?));
         Ok((jn(h1)?, jn(h2)?, jn(h3)?))
     })?;
-    let rw: Sow = v_tk_out(
-        [no.0, po.0, po.1 == Some(0)],
-        no.1,
-        [no.2.as_bytes(), po.2.as_bytes(), po.3.as_bytes()],
-        [ed, cc, et],
-        jobs.get(),
-        [RELEASE_NANODA_STACK_BYTES, v.s.3],
-        v.s.2,
-    )
-    .map_err(|e| mse(e, l))?;
+    let s3 = [no.2.as_bytes(), po.2.as_bytes(), po.3.as_bytes()];
+    let rw: Sow = mc!(
+        v_tk_fin(
+            [no.0, po.0],
+            [no.1, po.1],
+            s3,
+            [ed, cc, et],
+            jobs.get(),
+            v.s.3,
+            v.s.2
+        ),
+        l
+    )?;
     pv()?;
     Ok(Ver {
         export_blake3: rw.export_blake3(),
