@@ -1,0 +1,335 @@
+// Stage-1 TCB Claim Registry DAG Acyclicity, Version/Provenance Monotonicity,
+// 4-Layer Digest Binding, Bounded Dep/Node Counts & Vermilion Zero-SMT Discharge Gate.
+//
+// Pure first-order Noble SSA (`.nssa`) Stage-1 TCB kernel validating a fixed 256-byte
+// binary claim-registry entry frame (`%inp[0..256)`) with strict read-only `%inp`
+// (`@pre readable_const 1 512`), zero loops, and zero static hazards.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %out    : u8* (512 B, writable; on success [0..8)=total_node_count,
+//                         [8..16)=dep_count, [16..24)=vermilion_passed_obligations;
+//                         zeroed on error)
+//   rsi = %inp    : u8* (512 B, strictly read-only 256-byte claim-registry frame; never written)
+//   rdx = %in_len : i64 (input byte length, must be in [256, 512])
+//   rcx = %flags  : i64 (reserved flags; currently unused)
+//   rax = verdict : i64 (0 = VALID claim-registry entry, 1..=14 = distinct fail-closed error)
+//
+// Fixed Binary Claim Registry Frame Layout in `%inp[0..256)` (LE scalars, raw 32B digests):
+//   [  0..  4) registry_schema_v2          : u32 (must equal 2 = noble-claim-record/v2)
+//   [  4..  8) claim_kind_tag              : u32 (must be in 1..=5:
+//                                                 1=ModelTheorem, 2=SourceProperty,
+//                                                 3=ByteRefinement, 4=ImageComposition,
+//                                                 5=ObservedRun)
+//   [  8.. 12) old_version                 : u32 (must be >= 1)
+//   [ 12.. 16) new_version                 : u32 (must satisfy old_version <= new_version <= 65_535)
+//   [ 16.. 20) old_provenance_rank         : u32 (must be in 1..=3:
+//                                                 1=ObservedOnly, 2=Assumed, 3=MechanicallyChecked)
+//   [ 20.. 24) new_provenance_rank         : u32 (must be in 1..=3 AND >= old_provenance_rank)
+//   [ 24.. 28) dep_min_provenance_rank     : u32 (must be in 1..=3 AND new_provenance_rank <= dep_min)
+//   [ 28.. 32) dag_flags                   : u32 (must equal 0; bit0=SELF_DEP, bit1=CYCLE,
+//                                                 bit2=MISSING_DEP; any non-zero bit rejected)
+//   [ 32.. 36) node_topo_rank              : u32 (must satisfy node_topo_rank < total_node_count)
+//   [ 36.. 40) max_dep_topo_rank           : u32 (if dep_count > 0 then max_dep_topo_rank < node_topo_rank)
+//   [ 40.. 44) dep_count                   : u32 (must be <= 64 AND < total_node_count)
+//   [ 44.. 48) total_node_count            : u32 (must be in [1, 4_096])
+//   [ 48.. 52) dag_depth                   : u32 (must be <= 64 AND <= total_node_count)
+//   [ 52.. 56) vermilion_flags             : u32 (valid bits <= 0x07:
+//                                                 0x01=ZERO_SMT_CLAIMED, 0x02=Z3_INVOKED,
+//                                                 0x04=ALL_OBLIGATIONS_VERIFIED;
+//                                                 0x04 required; if 0x01 then 0x02 forbidden and
+//                                                 vermilion_zero_smt_modules >= 1 required)
+//   [ 56.. 64) vermilion_total_obligations : u64 (must be in [1, 1_000_000])
+//   [ 64.. 72) vermilion_passed_obligations: u64 (must equal vermilion_total_obligations)
+//   [ 72.. 80) vermilion_zero_smt_modules  : u64 (must be <= 4_096; >= 1 when ZERO_SMT_CLAIMED)
+//   [ 80.. 96) reserved                    : [u8; 16]
+//   [ 96..128) claim_id                    : [u8; 32] (must be non-zero)
+//   [128..160) spec_id                     : [u8; 32] (must be non-zero)
+//   [160..192) contract_id                 : [u8; 32] (must be non-zero)
+//   [192..224) artifact_blake3             : [u8; 32] (must be non-zero)
+//   [224..256) dep_closure_blake3          : [u8; 32] (must be non-zero iff dep_count > 0)
+//
+// Fail-closed error codes:
+//    0 = VALID claim-registry entry
+//    1 = in_len out of bounds (< 256 or > 512)
+//    2 = bad registry_schema_v2 (!= 2) or invalid claim_kind_tag (not in 1..=5)
+//    3 = version monotonicity violation (old==0, new<old, or new>65_535)
+//    4 = provenance monotonicity/non-escalation violation (rank OOB, new<old, or new>dep_min)
+//    5 = DAG acyclicity flag violation (dag_flags != 0: self-dep, cycle, missing-dep, or unknown)
+//    6 = topological acyclicity violation (node_topo_rank >= total_nodes or dep_rank >= node_rank)
+//    7 = bounded dep/node/depth count violation (nodes/deps/depth OOB)
+//    8 = Vermilion zero-SMT discharge boundary violation (unknown flag, unverified, or Z3 conflict)
+//    9 = Vermilion obligation count violation (total==0, total>1_000_000, or passed!=total)
+//   10 = zero claim_id ([0u8; 32])
+//   11 = zero spec_id ([0u8; 32])
+//   12 = zero contract_id ([0u8; 32])
+//   13 = zero artifact_blake3 ([0u8; 32])
+//   14 = zero dep_closure_blake3 when dep_count > 0 ([0u8; 32])
+@pre writable_const 0 512
+@pre readable_const 1 512
+fn tcb_claim_registry_gate(buf.u8 %out, buf.u8 %inp, %in_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c7 = const 7
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c28 = const 28
+  %c32 = const 32
+  %c36 = const 36
+  %c40 = const 40
+  %c44 = const 44
+  %c48 = const 48
+  %c52 = const 52
+  %c56 = const 56
+  %c64 = const 64
+  %c72 = const 72
+  %c256 = const 256
+  %c512 = const 512
+  %max_nodes = const 4096
+  %max_ver = const 65535
+  %max_obls = const 1000000
+
+  let mut %err = 0
+  let mut %out_nodes = 0
+  let mut %out_deps = 0
+  let mut %out_passed_obls = 0
+
+  // Check 1: 256 <= in_len <= 512 (unsigned)
+  %len_lt = i64.ult %in_len, %c256
+  %len_gt = i64.ugt %in_len, %c512
+  %len_bad = i64.or %len_lt, %len_gt
+  if %len_bad {
+    %err = const 1
+  } else {
+    // Load scalar header fields from strictly read-only %inp[0..80)
+    %schema_ver = buf.load.u32 %inp, %c0
+    %kind_tag = buf.load.u32 %inp, %c4
+    %old_ver = buf.load.u32 %inp, %c8
+    %new_ver = buf.load.u32 %inp, %c12
+    %old_prov = buf.load.u32 %inp, %c16
+    %new_prov = buf.load.u32 %inp, %c20
+    %dep_min_prov = buf.load.u32 %inp, %c24
+    %dag_flags = buf.load.u32 %inp, %c28
+    %node_rank = buf.load.u32 %inp, %c32
+    %max_dep_rank = buf.load.u32 %inp, %c36
+    %dep_cnt = buf.load.u32 %inp, %c40
+    %total_nodes = buf.load.u32 %inp, %c44
+    %dag_depth = buf.load.u32 %inp, %c48
+    %verm_flags = buf.load.u32 %inp, %c52
+    %total_obls = buf.load.u64 %inp, %c56
+    %passed_obls = buf.load.u64 %inp, %c64
+    %zero_smt_mods = buf.load.u64 %inp, %c72
+
+    // Load 4 mandatory digests + conditional dep_closure_blake3 from %inp[96..256)
+    %cl0 = buf.load.u64 %inp, 96
+    %cl1 = buf.load.u64 %inp, 104
+    %cl2 = buf.load.u64 %inp, 112
+    %cl3 = buf.load.u64 %inp, 120
+
+    %sp0 = buf.load.u64 %inp, 128
+    %sp1 = buf.load.u64 %inp, 136
+    %sp2 = buf.load.u64 %inp, 144
+    %sp3 = buf.load.u64 %inp, 152
+
+    %ct0 = buf.load.u64 %inp, 160
+    %ct1 = buf.load.u64 %inp, 168
+    %ct2 = buf.load.u64 %inp, 176
+    %ct3 = buf.load.u64 %inp, 184
+
+    %ar0 = buf.load.u64 %inp, 192
+    %ar1 = buf.load.u64 %inp, 200
+    %ar2 = buf.load.u64 %inp, 208
+    %ar3 = buf.load.u64 %inp, 216
+
+    %dp0 = buf.load.u64 %inp, 224
+    %dp1 = buf.load.u64 %inp, 232
+    %dp2 = buf.load.u64 %inp, 240
+    %dp3 = buf.load.u64 %inp, 248
+
+    // Check 2: registry_schema_v2 == 2 AND claim_kind_tag in 1..=5
+    %bad_schema = i64.ne %schema_ver, %c2
+    %kind_lt1 = i64.ult %kind_tag, %c1
+    %kind_gt5 = i64.ugt %kind_tag, %c5
+    %bad_kind = i64.or %kind_lt1, %kind_gt5
+    %bad_schema_kind = i64.or %bad_schema, %bad_kind
+
+    // Check 3: version monotonicity (1 <= old_ver <= new_ver <= 65_535)
+    %old_v_zero = i64.eq %old_ver, %c0
+    %ver_regress = i64.ult %new_ver, %old_ver
+    %ver_gt_max = i64.ugt %new_ver, %max_ver
+    %bv0 = i64.or %old_v_zero, %ver_regress
+    %bad_version = i64.or %bv0, %ver_gt_max
+
+    // Check 4: provenance monotonicity & non-escalation
+    //          old_prov in 1..=3, new_prov in 1..=3, dep_min_prov in 1..=3,
+    //          old_prov <= new_prov <= dep_min_prov
+    %op_lt1 = i64.ult %old_prov, %c1
+    %op_gt3 = i64.ugt %old_prov, %c3
+    %np_lt1 = i64.ult %new_prov, %c1
+    %np_gt3 = i64.ugt %new_prov, %c3
+    %dm_lt1 = i64.ult %dep_min_prov, %c1
+    %dm_gt3 = i64.ugt %dep_min_prov, %c3
+    %prov_down = i64.ult %new_prov, %old_prov
+    %prov_esc = i64.ugt %new_prov, %dep_min_prov
+    %bp0 = i64.or %op_lt1, %op_gt3
+    %bp1 = i64.or %np_lt1, %np_gt3
+    %bp2 = i64.or %dm_lt1, %dm_gt3
+    %bp3 = i64.or %prov_down, %prov_esc
+    %bp01 = i64.or %bp0, %bp1
+    %bp23 = i64.or %bp2, %bp3
+    %bad_prov = i64.or %bp01, %bp23
+
+    // Check 5: DAG acyclicity flags strictly zero (no self-dep, cycle, missing-dep, or unknown)
+    %bad_dag_flags = i64.ne %dag_flags, %c0
+
+    // Check 6: topological acyclicity witness
+    //          node_rank < total_nodes AND (dep_cnt == 0 OR max_dep_rank < node_rank)
+    %rank_oob = i64.uge %node_rank, %total_nodes
+    %has_deps = i64.ne %dep_cnt, %c0
+    %dep_rank_bad = i64.uge %max_dep_rank, %node_rank
+    %dep_cycle = i64.and %has_deps, %dep_rank_bad
+    %bad_topo = i64.or %rank_oob, %dep_cycle
+
+    // Check 7: bounded dep/node/depth counts
+    //          1 <= total_nodes <= 4096, dep_cnt <= 64, dep_cnt < total_nodes,
+    //          dag_depth <= 64, dag_depth <= total_nodes
+    %nodes_zero = i64.eq %total_nodes, %c0
+    %nodes_gt = i64.ugt %total_nodes, %max_nodes
+    %dep_gt64 = i64.ugt %dep_cnt, %c64
+    %dep_ge_nodes = i64.uge %dep_cnt, %total_nodes
+    %depth_gt64 = i64.ugt %dag_depth, %c64
+    %depth_gt_nodes = i64.ugt %dag_depth, %total_nodes
+    %bc0 = i64.or %nodes_zero, %nodes_gt
+    %bc1 = i64.or %dep_gt64, %dep_ge_nodes
+    %bc2 = i64.or %depth_gt64, %depth_gt_nodes
+    %bc01 = i64.or %bc0, %bc1
+    %bad_counts = i64.or %bc01, %bc2
+
+    // Check 8: Vermilion zero-SMT discharge boundary consistency
+    %vf_unk = i64.ugt %verm_flags, %c7
+    %vf_all_bit = i64.and %verm_flags, %c4
+    %vf_not_all = i64.eq %vf_all_bit, %c0
+    %vf_zsmt_bit = i64.and %verm_flags, %c1
+    %vf_is_zsmt = i64.ne %vf_zsmt_bit, %c0
+    %vf_z3_bit = i64.and %verm_flags, %c2
+    %vf_has_z3 = i64.ne %vf_z3_bit, %c0
+    %zmods_zero = i64.eq %zero_smt_mods, %c0
+    %zmods_gt = i64.ugt %zero_smt_mods, %max_nodes
+    %zsmt_bad_inner = i64.or %vf_has_z3, %zmods_zero
+    %zsmt_conflict = i64.and %vf_is_zsmt, %zsmt_bad_inner
+    %bv_f0 = i64.or %vf_unk, %vf_not_all
+    %bv_f1 = i64.or %zsmt_conflict, %zmods_gt
+    %bad_vermilion = i64.or %bv_f0, %bv_f1
+
+    // Check 9: Vermilion obligations (1 <= total_obls <= 1_000_000 AND passed_obls == total_obls)
+    %obl_zero = i64.eq %total_obls, %c0
+    %obl_gt = i64.ugt %total_obls, %max_obls
+    %obl_ne = i64.ne %passed_obls, %total_obls
+    %bo0 = i64.or %obl_zero, %obl_gt
+    %bad_obls = i64.or %bo0, %obl_ne
+
+    // Check 10: claim_id non-zero
+    %cl01 = i64.or %cl0, %cl1
+    %cl23 = i64.or %cl2, %cl3
+    %cl_all = i64.or %cl01, %cl23
+    %bad_claim_id = i64.eq %cl_all, %c0
+
+    // Check 11: spec_id non-zero
+    %sp01 = i64.or %sp0, %sp1
+    %sp23 = i64.or %sp2, %sp3
+    %sp_all = i64.or %sp01, %sp23
+    %bad_spec_id = i64.eq %sp_all, %c0
+
+    // Check 12: contract_id non-zero
+    %ct01 = i64.or %ct0, %ct1
+    %ct23 = i64.or %ct2, %ct3
+    %ct_all = i64.or %ct01, %ct23
+    %bad_contract_id = i64.eq %ct_all, %c0
+
+    // Check 13: artifact_blake3 non-zero
+    %ar01 = i64.or %ar0, %ar1
+    %ar23 = i64.or %ar2, %ar3
+    %ar_all = i64.or %ar01, %ar23
+    %bad_artifact = i64.eq %ar_all, %c0
+
+    // Check 14: dep_closure_blake3 non-zero when dep_count > 0
+    %dp01 = i64.or %dp0, %dp1
+    %dp23 = i64.or %dp2, %dp3
+    %dp_all = i64.or %dp01, %dp23
+    %dp_zero = i64.eq %dp_all, %c0
+    %bad_dep_closure = i64.and %has_deps, %dp_zero
+
+    // Priority-encoded fail-closed verdict (2 highest priority .. 14 lowest priority)
+    if %bad_dep_closure {
+      %err = const 14
+    } else {
+    }
+    if %bad_artifact {
+      %err = const 13
+    } else {
+    }
+    if %bad_contract_id {
+      %err = const 12
+    } else {
+    }
+    if %bad_spec_id {
+      %err = const 11
+    } else {
+    }
+    if %bad_claim_id {
+      %err = const 10
+    } else {
+    }
+    if %bad_obls {
+      %err = const 9
+    } else {
+    }
+    if %bad_vermilion {
+      %err = const 8
+    } else {
+    }
+    if %bad_counts {
+      %err = const 7
+    } else {
+    }
+    if %bad_topo {
+      %err = const 6
+    } else {
+    }
+    if %bad_dag_flags {
+      %err = const 5
+    } else {
+    }
+    if %bad_prov {
+      %err = const 4
+    } else {
+    }
+    if %bad_version {
+      %err = const 3
+    } else {
+    }
+    if %bad_schema_kind {
+      %err = const 2
+    } else {
+    }
+
+    %passed = i64.eq %err, %c0
+    if %passed {
+      %out_nodes = copy %total_nodes
+      %out_deps = copy %dep_cnt
+      %out_passed_obls = copy %passed_obls
+    } else {
+    }
+  }
+
+  buf.store.u64 %out, %c0, %out_nodes
+  buf.store.u64 %out, %c8, %out_deps
+  buf.store.u64 %out, %c16, %out_passed_obls
+  ret %err
+}

@@ -1,0 +1,353 @@
+// Stage-1 TCB `NLD1` Binary-Delta Wire Magic/Version, Bounded ULEB128 Section Counts
+// (`strings`/`names`/`levels`/`exprs`/`decls`), Non-Overlapping Section Offsets,
+// Base-Closure BLAKE3 Binding & Exact Payload Length Conservation Gate.
+//
+// Pure first-order Noble SSA (`.nssa`) Stage-1 TCB kernel validating a fixed 256-byte
+// binary `NLD1` binary-delta descriptor frame (`%inp[0..256)`) with strict read-only `%inp`
+// (`@pre readable_const 1 512`), zero loops, and zero static hazards.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %out    : u8* (512 B, writable; on success [0..8)=decls_count,
+//                         [8..16)=total_table_entries, [16..24)=declared_payload_len;
+//                         zeroed on error)
+//   rsi = %inp    : u8* (512 B, strictly read-only 256-byte NLD1 delta frame; never written)
+//   rdx = %in_len : i64 (input byte length, must be in [256, 512])
+//   rcx = %flags  : i64 (reserved flags; currently unused)
+//   rax = verdict : i64 (0 = VALID NLD1 binary-delta frame, 1..=14 = distinct fail-closed error)
+//
+// Fixed Binary `NLD1` Binary-Delta Frame Layout in `%inp[0..256)` (LE scalars, raw 32B digests):
+//   [  0..  4) wire_magic            : u32 (must equal 0x3144_4C4E = "NLD1" LE)
+//   [  4..  8) wire_version          : u32 (must equal 1)
+//   [  8.. 12) header_flags          : u32 (must equal 0 — reserved flags strictly zero)
+//   [ 12.. 16) max_uleb_width        : u32 (must be in 1..=5 — canonical u32 ULEB128 width)
+//   [ 16.. 20) strings_count         : u32 (must be <= 250_000)
+//   [ 20.. 24) names_count           : u32 (must be <= 250_000)
+//   [ 24.. 28) levels_count          : u32 (must be <= 250_000)
+//   [ 28.. 32) exprs_count           : u32 (must be <= 500_000)
+//   [ 32.. 36) decls_count           : u32 (must be in [1, 50_000])
+//   [ 36.. 40) max_recursion_depth   : u32 (must be <= 2_048)
+//   [ 40.. 48) header_len_bytes      : u64 (must equal 96 = NLD1_HEADER_BYTES)
+//   [ 48.. 56) total_wire_bytes      : u64 (must be in [96, 16_777_216])
+//   [ 56.. 64) declared_payload_len  : u64 (must satisfy header_len + declared_payload == total_wire)
+//   [ 64.. 72) strings_off           : u64 (must be >= header_len + uleb_header_bytes)
+//   [ 72.. 80) strings_len           : u64 (<= total_wire_bytes)
+//   [ 80.. 88) names_off             : u64 (must be >= strings_off + strings_len)
+//   [ 88.. 96) names_len             : u64 (<= total_wire_bytes)
+//   [ 96..104) levels_off            : u64 (must be >= names_off + names_len)
+//   [104..112) levels_len            : u64 (<= total_wire_bytes)
+//   [112..120) exprs_off             : u64 (must be >= levels_off + levels_len)
+//   [120..128) exprs_len             : u64 (<= total_wire_bytes)
+//   [128..136) decls_off             : u64 (must be >= exprs_off + exprs_len)
+//   [136..144) decls_len             : u64 (decls_off + decls_len == total_wire_bytes)
+//   [144..152) uleb_header_bytes     : u64 (must be in [5, 25]; total byte size of 5 ULEB128 counts)
+//   [152..160) reserved              : u64
+//   [160..192) base_closure_blake3   : [u8; 32] (must be non-zero)
+//   [192..224) expected_base_closure : [u8; 32] (must be non-zero AND equal base_closure_blake3)
+//   [224..256) payload_blake3        : [u8; 32] (must be non-zero)
+//
+// Fail-closed error codes:
+//    0 = VALID NLD1 binary-delta frame
+//    1 = in_len out of bounds (< 256 or > 512)
+//    2 = bad wire_magic (!= "NLD1"), wire_version (!= 1), or non-zero header_flags
+//    3 = invalid ULEB128 framing bounds (max_uleb_width not in 1..=5 or uleb_header_bytes not in 5..=25)
+//    4 = strings_count (> 250_000) or names_count (> 250_000) out of bounds
+//    5 = levels_count (> 250_000) or exprs_count (> 500_000) out of bounds
+//    6 = decls_count (0 or > 50_000) or max_recursion_depth (> 2_048) out of bounds
+//    7 = header/wire bounds violation (header_len != 96 or total_wire not in [96, 16 MiB])
+//    8 = section offset or length exceeds total_wire_bytes (pre-add overflow guard)
+//    9 = section overlap or wire-end overflow violation
+//   10 = exact payload length conservation violation (gap, trailing bytes, or sum mismatch)
+//   11 = zero base_closure_blake3 ([0u8; 32])
+//   12 = zero expected_base_closure ([0u8; 32])
+//   13 = base_closure_blake3 != expected_base_closure (256-bit base-closure binding mismatch)
+//   14 = zero payload_blake3 ([0u8; 32])
+@pre writable_const 0 512
+@pre readable_const 1 512
+fn tcb_binary_delta_gate(buf.u8 %out, buf.u8 %inp, %in_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c25 = const 25
+  %c28 = const 28
+  %c32 = const 32
+  %c36 = const 36
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c72 = const 72
+  %c80 = const 80
+  %c88 = const 88
+  %c96 = const 96
+  %c104 = const 104
+  %c112 = const 112
+  %c120 = const 120
+  %c128 = const 128
+  %c136 = const 136
+  %c144 = const 144
+  %c256 = const 256
+  %c512 = const 512
+  %nld1_magic = const 826559566
+  %max_depth = const 2048
+  %max_decls = const 50000
+  %max_snl = const 250000
+  %max_exprs = const 500000
+  %max_wire = const 16777216
+
+  let mut %err = 0
+  let mut %out_decls = 0
+  let mut %out_total_entries = 0
+  let mut %out_payload_len = 0
+
+  // Check 1: 256 <= in_len <= 512 (unsigned)
+  %len_lt = i64.ult %in_len, %c256
+  %len_gt = i64.ugt %in_len, %c512
+  %len_bad = i64.or %len_lt, %len_gt
+  if %len_bad {
+    %err = const 1
+  } else {
+    // Load scalar header and section layout fields from strictly read-only %inp[0..152)
+    %wire_magic = buf.load.u32 %inp, %c0
+    %wire_ver = buf.load.u32 %inp, %c4
+    %hdr_flags = buf.load.u32 %inp, %c8
+    %uleb_w = buf.load.u32 %inp, %c12
+    %str_cnt = buf.load.u32 %inp, %c16
+    %nam_cnt = buf.load.u32 %inp, %c20
+    %lvl_cnt = buf.load.u32 %inp, %c24
+    %exp_cnt = buf.load.u32 %inp, %c28
+    %dec_cnt = buf.load.u32 %inp, %c32
+    %rec_dep = buf.load.u32 %inp, %c36
+    %hdr_len = buf.load.u64 %inp, %c40
+    %tot_wire = buf.load.u64 %inp, %c48
+    %decl_pay = buf.load.u64 %inp, %c56
+    %str_off = buf.load.u64 %inp, %c64
+    %str_len = buf.load.u64 %inp, %c72
+    %nam_off = buf.load.u64 %inp, %c80
+    %nam_len = buf.load.u64 %inp, %c88
+    %lvl_off = buf.load.u64 %inp, %c96
+    %lvl_len = buf.load.u64 %inp, %c104
+    %exp_off = buf.load.u64 %inp, %c112
+    %exp_len = buf.load.u64 %inp, %c120
+    %dec_off = buf.load.u64 %inp, %c128
+    %dec_len = buf.load.u64 %inp, %c136
+    %uleb_hdr_b = buf.load.u64 %inp, %c144
+
+    // Load 3 mandatory digests from %inp[160..256)
+    %bc0 = buf.load.u64 %inp, 160
+    %bc1 = buf.load.u64 %inp, 168
+    %bc2 = buf.load.u64 %inp, 176
+    %bc3 = buf.load.u64 %inp, 184
+
+    %eb0 = buf.load.u64 %inp, 192
+    %eb1 = buf.load.u64 %inp, 200
+    %eb2 = buf.load.u64 %inp, 208
+    %eb3 = buf.load.u64 %inp, 216
+
+    %pl0 = buf.load.u64 %inp, 224
+    %pl1 = buf.load.u64 %inp, 232
+    %pl2 = buf.load.u64 %inp, 240
+    %pl3 = buf.load.u64 %inp, 248
+
+    // Check 2: wire_magic == "NLD1", wire_version == 1, header_flags == 0
+    %bad_magic = i64.ne %wire_magic, %nld1_magic
+    %bad_ver = i64.ne %wire_ver, %c1
+    %bad_flags = i64.ne %hdr_flags, %c0
+    %bm0 = i64.or %bad_magic, %bad_ver
+    %bad_magic_ver = i64.or %bm0, %bad_flags
+
+    // Check 3: ULEB128 framing bounds (1 <= max_uleb_width <= 5 AND 5 <= uleb_header_bytes <= 25)
+    %uw_lt1 = i64.ult %uleb_w, %c1
+    %uw_gt5 = i64.ugt %uleb_w, %c5
+    %ub_lt5 = i64.ult %uleb_hdr_b, %c5
+    %ub_gt25 = i64.ugt %uleb_hdr_b, %c25
+    %bu0 = i64.or %uw_lt1, %uw_gt5
+    %bu1 = i64.or %ub_lt5, %ub_gt25
+    %bad_uleb = i64.or %bu0, %bu1
+
+    // Check 4: strings_count <= 250_000 AND names_count <= 250_000
+    %str_gt = i64.ugt %str_cnt, %max_snl
+    %nam_gt = i64.ugt %nam_cnt, %max_snl
+    %bad_str_nam = i64.or %str_gt, %nam_gt
+
+    // Check 5: levels_count <= 250_000 AND exprs_count <= 500_000
+    %lvl_gt = i64.ugt %lvl_cnt, %max_snl
+    %exp_gt = i64.ugt %exp_cnt, %max_exprs
+    %bad_lvl_exp = i64.or %lvl_gt, %exp_gt
+
+    // Check 6: 1 <= decls_count <= 50_000 AND max_recursion_depth <= 2_048
+    %dec_zero = i64.eq %dec_cnt, %c0
+    %dec_gt = i64.ugt %dec_cnt, %max_decls
+    %dep_gt = i64.ugt %rec_dep, %max_depth
+    %bd0 = i64.or %dec_zero, %dec_gt
+    %bad_dec_dep = i64.or %bd0, %dep_gt
+
+    // Check 7: header_len_bytes == 96 AND 96 <= total_wire_bytes <= 16 MiB
+    %hdr_ne = i64.ne %hdr_len, %c96
+    %wire_lt = i64.ult %tot_wire, %c96
+    %wire_gt = i64.ugt %tot_wire, %max_wire
+    %bw0 = i64.or %hdr_ne, %wire_lt
+    %bad_wire = i64.or %bw0, %wire_gt
+
+    // Check 8: Pre-add overflow guard — every section offset & length <= total_wire_bytes
+    //          AND declared_payload_len <= total_wire_bytes
+    %so_gt = i64.ugt %str_off, %tot_wire
+    %sl_gt = i64.ugt %str_len, %tot_wire
+    %no_gt = i64.ugt %nam_off, %tot_wire
+    %nl_gt = i64.ugt %nam_len, %tot_wire
+    %lo_gt = i64.ugt %lvl_off, %tot_wire
+    %ll_gt = i64.ugt %lvl_len, %tot_wire
+    %eo_gt = i64.ugt %exp_off, %tot_wire
+    %el_gt = i64.ugt %exp_len, %tot_wire
+    %do_gt = i64.ugt %dec_off, %tot_wire
+    %dl_gt = i64.ugt %dec_len, %tot_wire
+    %dp_gt = i64.ugt %decl_pay, %tot_wire
+    %bg0 = i64.or %so_gt, %sl_gt
+    %bg1 = i64.or %no_gt, %nl_gt
+    %bg2 = i64.or %lo_gt, %ll_gt
+    %bg3 = i64.or %eo_gt, %el_gt
+    %bg4 = i64.or %do_gt, %dl_gt
+    %bg01 = i64.or %bg0, %bg1
+    %bg23 = i64.or %bg2, %bg3
+    %bg0123 = i64.or %bg01, %bg23
+    %bg4p = i64.or %bg4, %dp_gt
+    %bad_sec_oob = i64.or %bg0123, %bg4p
+
+    // Check 9: Non-overlapping ordered section offsets (overflow-free when checks 3, 7, 8 pass)
+    %hdr_plus_uleb = i64.add %hdr_len, %uleb_hdr_b
+    %str_end = i64.add %str_off, %str_len
+    %nam_end = i64.add %nam_off, %nam_len
+    %lvl_end = i64.add %lvl_off, %lvl_len
+    %exp_end = i64.add %exp_off, %exp_len
+    %dec_end = i64.add %dec_off, %dec_len
+
+    %ov_str = i64.ult %str_off, %hdr_plus_uleb
+    %ov_nam = i64.ult %nam_off, %str_end
+    %ov_lvl = i64.ult %lvl_off, %nam_end
+    %ov_exp = i64.ult %exp_off, %lvl_end
+    %ov_dec = i64.ult %dec_off, %exp_end
+    %ov_end = i64.ugt %dec_end, %tot_wire
+    %bv0 = i64.or %ov_str, %ov_nam
+    %bv1 = i64.or %ov_lvl, %ov_exp
+    %bv2 = i64.or %ov_dec, %ov_end
+    %bv01 = i64.or %bv0, %bv1
+    %bad_overlap = i64.or %bv01, %bv2
+
+    // Check 10: Exact payload length conservation (zero gaps, zero trailing bytes)
+    %wire_check = i64.add %hdr_len, %decl_pay
+    %wire_mismatch = i64.ne %wire_check, %tot_wire
+    %sum0 = i64.add %uleb_hdr_b, %str_len
+    %sum1 = i64.add %sum0, %nam_len
+    %sum2 = i64.add %sum1, %lvl_len
+    %sum3 = i64.add %sum2, %exp_len
+    %sum_all = i64.add %sum3, %dec_len
+    %pay_mismatch = i64.ne %sum_all, %decl_pay
+    %end_mismatch = i64.ne %dec_end, %tot_wire
+    %bc_p0 = i64.or %wire_mismatch, %pay_mismatch
+    %bad_conservation = i64.or %bc_p0, %end_mismatch
+
+    // Check 11: base_closure_blake3 non-zero
+    %bc01 = i64.or %bc0, %bc1
+    %bc23 = i64.or %bc2, %bc3
+    %bc_all = i64.or %bc01, %bc23
+    %bad_base_zero = i64.eq %bc_all, %c0
+
+    // Check 12: expected_base_closure non-zero
+    %eb01 = i64.or %eb0, %eb1
+    %eb23 = i64.or %eb2, %eb3
+    %eb_all = i64.or %eb01, %eb23
+    %bad_exp_zero = i64.eq %eb_all, %c0
+
+    // Check 13: exact 256-bit base_closure_blake3 == expected_base_closure binding
+    %xd0 = i64.xor %bc0, %eb0
+    %xd1 = i64.xor %bc1, %eb1
+    %xd2 = i64.xor %bc2, %eb2
+    %xd3 = i64.xor %bc3, %eb3
+    %xd01 = i64.or %xd0, %xd1
+    %xd23 = i64.or %xd2, %xd3
+    %xd_all = i64.or %xd01, %xd23
+    %bad_base_bind = i64.ne %xd_all, %c0
+
+    // Check 14: payload_blake3 non-zero
+    %pl01 = i64.or %pl0, %pl1
+    %pl23 = i64.or %pl2, %pl3
+    %pl_all = i64.or %pl01, %pl23
+    %bad_payload_hash = i64.eq %pl_all, %c0
+
+    // Priority-encoded fail-closed verdict (2 highest priority .. 14 lowest priority)
+    if %bad_payload_hash {
+      %err = const 14
+    } else {
+    }
+    if %bad_base_bind {
+      %err = const 13
+    } else {
+    }
+    if %bad_exp_zero {
+      %err = const 12
+    } else {
+    }
+    if %bad_base_zero {
+      %err = const 11
+    } else {
+    }
+    if %bad_conservation {
+      %err = const 10
+    } else {
+    }
+    if %bad_overlap {
+      %err = const 9
+    } else {
+    }
+    if %bad_sec_oob {
+      %err = const 8
+    } else {
+    }
+    if %bad_wire {
+      %err = const 7
+    } else {
+    }
+    if %bad_dec_dep {
+      %err = const 6
+    } else {
+    }
+    if %bad_lvl_exp {
+      %err = const 5
+    } else {
+    }
+    if %bad_str_nam {
+      %err = const 4
+    } else {
+    }
+    if %bad_uleb {
+      %err = const 3
+    } else {
+    }
+    if %bad_magic_ver {
+      %err = const 2
+    } else {
+    }
+
+    %passed = i64.eq %err, %c0
+    if %passed {
+      %te0 = i64.add %str_cnt, %nam_cnt
+      %te1 = i64.add %te0, %lvl_cnt
+      %te2 = i64.add %te1, %exp_cnt
+      %te_all = i64.add %te2, %dec_cnt
+      %out_decls = copy %dec_cnt
+      %out_total_entries = copy %te_all
+      %out_payload_len = copy %decl_pay
+    } else {
+    }
+  }
+
+  buf.store.u64 %out, %c0, %out_decls
+  buf.store.u64 %out, %c8, %out_total_entries
+  buf.store.u64 %out, %c16, %out_payload_len
+  ret %err
+}

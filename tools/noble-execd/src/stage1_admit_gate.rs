@@ -5,14 +5,16 @@
 //!
 //! Connects `noble-execd` strictly through Stage 0's audited `.npkg` v3 funnel
 //! ([`admit_stage1_tcb_kernel`] + [`Stage1SelfHostedTcbRegistry`]) to:
-//! 1. [`ExecdStage1AdmissionGate`]: requires ALL 12 Stage-1 `.nssa` TCB kernels
+//! 1. [`ExecdStage1AdmissionGate`]: requires ALL 16 Stage-1 `.nssa` TCB kernels
 //!    (`NpkgV3HeaderCheck`, `Nld1HeaderCheck`, `CicPolicyGate`, `LmsEnvelopeGate`,
 //!    `NssaDefInitGate`, `ElfPvhGate`, `WxSealGate`, `ManifestPinGate`,
-//!    `LinkedSubsumptionGate`, `OptionBCustodyGate`, `ResourceBoundGate`, `SandboxPolicyGate`)
+//!    `LinkedSubsumptionGate`, `OptionBCustodyGate`, `ResourceBoundGate`, `SandboxPolicyGate`,
+//!    `WasmT2AdmitGate`, `ReceiptQuorumGate`, `PilotBindingGate`, `OsRolesGate`)
 //!    to be admitted and RX-sealed before gating an incoming `.npkg` v3 + `NLD1` + CIC/LMS/SSA +
 //!    static-PVH ELF64 + W^X seal + pinned-spec-manifest v2 + linked-callee subsumption + Option B
-//!    custody + resource-bound + sandbox-policy admission envelope live on host silicon and
-//!    minting a private-field [`Stage1PreAdmittedVerdict`] witness.
+//!    custody + resource-bound + sandbox-policy + WASM T2 + receipt quorum + 4-layer pilot binding
+//!    + `os_roles` admission envelope live on host silicon and minting a private-field
+//!    [`Stage1PreAdmittedVerdict`] witness.
 //! 2. [`Stage1AdmittedFirewallKernel`]: wraps a Stage-0-admitted, RX-sealed `noble_firewall_step`
 //!    `.npkg` v3 kernel, evaluates agent requests live on host silicon with monotonic rate/byte
 //!    budget accounting, mints a private-field linear [`FirewallAllowPermit`] witness on `ALLOW`,
@@ -29,13 +31,16 @@ use alloc::format;
 use noble_embed::spec_hotswap::RevocableExecMemoryPort;
 use noble_embed::stage1_store_boot::{
     admit_stage1_tcb_kernel, encode_stage1_linked_subsumption, encode_stage1_manifest_pin,
-    encode_stage1_option_b_custody, encode_stage1_resource_bound, encode_stage1_sandbox_policy,
-    encode_stage1_wx_seal, Stage1AdmittedKernelHandle, Stage1CallArgs, Stage1DispatchPolicy,
-    Stage1HotSwapReceipt, Stage1LinkedSubsumptionInput, Stage1LmsEnvelopeInput,
-    Stage1ManifestPinInput, Stage1NssaDefInitInput, Stage1OptionBCustodyInput,
-    Stage1ResourceBoundInput, Stage1SandboxPolicyInput, Stage1SealedExec4ArgPort,
-    Stage1SelfHostedTcbRegistry, Stage1TcbRole, Stage1WxSealInput, E_STAGE1_TCB_IO_MUTATED,
-    E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_REVOKE_FAILED, E_STAGE1_TCB_SEAL_STATE_INVALID,
+    encode_stage1_option_b_custody, encode_stage1_os_roles, encode_stage1_pilot_binding,
+    encode_stage1_receipt_quorum, encode_stage1_resource_bound, encode_stage1_sandbox_policy,
+    encode_stage1_wasm_t2_admit, encode_stage1_wx_seal, Stage1AdmittedKernelHandle, Stage1CallArgs,
+    Stage1DispatchPolicy, Stage1HotSwapReceipt, Stage1LinkedSubsumptionInput,
+    Stage1LmsEnvelopeInput, Stage1ManifestPinInput, Stage1NssaDefInitInput,
+    Stage1OptionBCustodyInput, Stage1OsRolesInput, Stage1PilotBindingInput,
+    Stage1ReceiptQuorumInput, Stage1ResourceBoundInput, Stage1SandboxPolicyInput,
+    Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole, Stage1WasmT2AdmitInput,
+    Stage1WxSealInput, E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
+    E_STAGE1_TCB_REVOKE_FAILED, E_STAGE1_TCB_SEAL_STATE_INVALID,
 };
 use noble_pcc_core::tcb_parsers::stage1_boot_core::{
     verify_stage1_dispatch_frame_policy, verify_stage1_hotswap_cutover_policy,
@@ -66,9 +71,9 @@ pub const FIREWALL_MAX_PATH_BYTES: usize = 64;
 /// Canonical `%op` code for firewall request evaluation (`OP_EVALUATE = 1`).
 pub const FIREWALL_OP_EVALUATE: i64 = 1;
 
-/// Exhaustive list of the 12 mandatory Stage-1 `.nssa` TCB kernel roles required by
+/// Exhaustive list of the 16 mandatory Stage-1 `.nssa` TCB kernel roles required by
 /// [`ExecdStage1AdmissionGate`].
-pub const REQUIRED_STAGE1_TCB_ROLES: [Stage1TcbRole; 12] = [
+pub const REQUIRED_STAGE1_TCB_ROLES: [Stage1TcbRole; 16] = [
     Stage1TcbRole::NpkgV3HeaderCheck,
     Stage1TcbRole::Nld1HeaderCheck,
     Stage1TcbRole::CicPolicyGate,
@@ -81,6 +86,10 @@ pub const REQUIRED_STAGE1_TCB_ROLES: [Stage1TcbRole; 12] = [
     Stage1TcbRole::OptionBCustodyGate,
     Stage1TcbRole::ResourceBoundGate,
     Stage1TcbRole::SandboxPolicyGate,
+    Stage1TcbRole::WasmT2AdmitGate,
+    Stage1TcbRole::ReceiptQuorumGate,
+    Stage1TcbRole::PilotBindingGate,
+    Stage1TcbRole::OsRolesGate,
 ];
 
 /// Returned when `tcb_npkg_v3_header_check` rejects an incoming `.npkg` v3 header live on silicon.
@@ -125,6 +134,18 @@ pub const E_STAGE1_GATE_RESOURCE_BOUND_REJECTED: &str = "E_STAGE1_GATE_RESOURCE_
 
 /// Returned when `tcb_sandbox_policy_gate` rejects an Option B OS sandbox isolation frame live.
 pub const E_STAGE1_GATE_SANDBOX_POLICY_REJECTED: &str = "E_STAGE1_GATE_SANDBOX_POLICY_REJECTED";
+
+/// Returned when `tcb_wasm_t2_admit_gate` rejects a WASM T2 admission frame live on silicon.
+pub const E_STAGE1_GATE_WASM_T2_ADMIT_REJECTED: &str = "E_STAGE1_GATE_WASM_T2_ADMIT_REJECTED";
+
+/// Returned when `tcb_receipt_quorum_gate` rejects a `ReleaseReceipt` quorum frame live.
+pub const E_STAGE1_GATE_RECEIPT_QUORUM_REJECTED: &str = "E_STAGE1_GATE_RECEIPT_QUORUM_REJECTED";
+
+/// Returned when `tcb_pilot_binding_gate` rejects a 4-layer pilot binding frame live on silicon.
+pub const E_STAGE1_GATE_PILOT_BINDING_REJECTED: &str = "E_STAGE1_GATE_PILOT_BINDING_REJECTED";
+
+/// Returned when `tcb_os_roles_gate` rejects an `.nssa` `os_roles` / `SwImportId` frame live.
+pub const E_STAGE1_GATE_OS_ROLES_REJECTED: &str = "E_STAGE1_GATE_OS_ROLES_REJECTED";
 
 /// Returned when a Stage-0 handle supplied to [`Stage1AdmittedFirewallKernel`] does not export
 /// [`FIREWALL_STEP_SYMBOL`].
@@ -269,7 +290,8 @@ impl CicDeltaBindingPolicyInput {
 
 /// Complete incoming `.npkg` v3 + `NLD1` + CIC + LMS + `.nssa` + static-PVH ELF64 + W^X seal +
 /// pinned-spec-manifest v2 + linked-callee subsumption + Option B custody + resource-bound +
-/// sandbox-policy envelope gated by all 12 Stage-1 `.nssa` TCB kernels inside
+/// sandbox-policy + WASM T2 + receipt quorum + 4-layer pilot binding + `os_roles` envelope gated
+/// by all 16 Stage-1 `.nssa` TCB kernels inside
 /// [`ExecdStage1AdmissionGate::gate_incoming_envelope`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stage1AdmissionEnvelope<'a> {
@@ -287,10 +309,14 @@ pub struct Stage1AdmissionEnvelope<'a> {
     pub option_b_custody: Stage1OptionBCustodyInput,
     pub resource_bound: Stage1ResourceBoundInput,
     pub sandbox_policy: Stage1SandboxPolicyInput,
+    pub wasm_t2_admit: Stage1WasmT2AdmitInput,
+    pub receipt_quorum: Stage1ReceiptQuorumInput,
+    pub pilot_binding: Stage1PilotBindingInput,
+    pub os_roles: Stage1OsRolesInput,
 }
 
 /// Private-field, non-forgeable linear witness minted exclusively by
-/// [`ExecdStage1AdmissionGate::gate_incoming_envelope`] after all 12 Stage-1 `.nssa` TCB kernels
+/// [`ExecdStage1AdmissionGate::gate_incoming_envelope`] after all 16 Stage-1 `.nssa` TCB kernels
 /// pass live on host silicon under [`Stage1DispatchPolicy::StrictNpkgV3Only`].
 ///
 /// External callers cannot forge a verdict via struct literal construction:
@@ -330,6 +356,18 @@ pub struct Stage1AdmissionEnvelope<'a> {
 ///     sandbox_cpu_seconds_cap: 60,
 ///     sandbox_wall_timeout_ms: 60_000,
 ///     sandbox_ro_mount_mask: 0x07,
+///     wasm_t2_module_len: 1024,
+///     wasm_t2_execution_tier: 1,
+///     wasm_t2_required_residual_mask: 0x03,
+///     receipt_observed_depth_rank: 3,
+///     receipt_con_ron_decls: 5350,
+///     receipt_vermilion_audited_obligations: 5477,
+///     pilot_verification_tier: 1,
+///     pilot_host_isa_wire_id: 1,
+///     pilot_required_residual_mask: 0x03,
+///     os_roles_total_arity: 4,
+///     os_roles_callee_count: 4,
+///     os_roles_defined_mask: 0x00FF,
 ///     verdict_blake3: [0u8; 32],
 /// };
 /// ```
@@ -385,6 +423,18 @@ pub struct Stage1PreAdmittedVerdict {
     sandbox_cpu_seconds_cap: u64,
     sandbox_wall_timeout_ms: u64,
     sandbox_ro_mount_mask: u64,
+    wasm_t2_module_len: u64,
+    wasm_t2_execution_tier: u64,
+    wasm_t2_required_residual_mask: u64,
+    receipt_observed_depth_rank: u64,
+    receipt_con_ron_decls: u64,
+    receipt_vermilion_audited_obligations: u64,
+    pilot_verification_tier: u64,
+    pilot_host_isa_wire_id: u64,
+    pilot_required_residual_mask: u64,
+    os_roles_total_arity: u64,
+    os_roles_callee_count: u64,
+    os_roles_defined_mask: u64,
     verdict_blake3: [u8; 32],
 }
 
@@ -513,6 +563,54 @@ impl Stage1PreAdmittedVerdict {
         self.sandbox_ro_mount_mask
     }
 
+    pub const fn wasm_t2_module_len(&self) -> u64 {
+        self.wasm_t2_module_len
+    }
+
+    pub const fn wasm_t2_execution_tier(&self) -> u64 {
+        self.wasm_t2_execution_tier
+    }
+
+    pub const fn wasm_t2_required_residual_mask(&self) -> u64 {
+        self.wasm_t2_required_residual_mask
+    }
+
+    pub const fn receipt_observed_depth_rank(&self) -> u64 {
+        self.receipt_observed_depth_rank
+    }
+
+    pub const fn receipt_con_ron_decls(&self) -> u64 {
+        self.receipt_con_ron_decls
+    }
+
+    pub const fn receipt_vermilion_audited_obligations(&self) -> u64 {
+        self.receipt_vermilion_audited_obligations
+    }
+
+    pub const fn pilot_verification_tier(&self) -> u64 {
+        self.pilot_verification_tier
+    }
+
+    pub const fn pilot_host_isa_wire_id(&self) -> u64 {
+        self.pilot_host_isa_wire_id
+    }
+
+    pub const fn pilot_required_residual_mask(&self) -> u64 {
+        self.pilot_required_residual_mask
+    }
+
+    pub const fn os_roles_total_arity(&self) -> u64 {
+        self.os_roles_total_arity
+    }
+
+    pub const fn os_roles_callee_count(&self) -> u64 {
+        self.os_roles_callee_count
+    }
+
+    pub const fn os_roles_defined_mask(&self) -> u64 {
+        self.os_roles_defined_mask
+    }
+
     pub const fn verdict_blake3(&self) -> &[u8; 32] {
         &self.verdict_blake3
     }
@@ -521,7 +619,7 @@ impl Stage1PreAdmittedVerdict {
 /// Production Stage-1 `.nssa` TCB Admission Gate in `noble-execd`.
 ///
 /// Wraps [`Stage1SelfHostedTcbRegistry`] strictly under
-/// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback) and requires all 12 Stage-1
+/// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback) and requires all 16 Stage-1
 /// `.nssa` TCB kernels ([`REQUIRED_STAGE1_TCB_ROLES`]) to be Stage-0-admitted and RX-sealed
 /// before minting [`Stage1PreAdmittedVerdict`].
 #[derive(Debug)]
@@ -553,8 +651,8 @@ impl ExecdStage1AdmissionGate {
         self.registry.role_generation(role)
     }
 
-    /// Returns `true` iff all 12 mandatory Stage-1 `.nssa` TCB roles are admitted and RX-sealed.
-    pub fn all_twelve_roles_admitted(&self) -> bool {
+    /// Returns `true` iff all 16 mandatory Stage-1 `.nssa` TCB roles are admitted and RX-sealed.
+    pub fn all_sixteen_roles_admitted(&self) -> bool {
         REQUIRED_STAGE1_TCB_ROLES
             .iter()
             .all(|&role| self.registry.is_role_admitted(role))
@@ -603,8 +701,9 @@ impl ExecdStage1AdmissionGate {
 
     /// Gates an incoming `.npkg` v3 + `NLD1` + CIC/LMS/SSA + static-PVH ELF64 + W^X seal +
     /// pinned-spec-manifest v2 + linked-callee subsumption + Option B custody + resource-bound +
-    /// sandbox-policy envelope by executing ALL 12 admitted Stage-1 `.nssa` TCB kernels live on
-    /// `port` under [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback).
+    /// sandbox-policy + WASM T2 + receipt quorum + 4-layer pilot binding + `os_roles` envelope by
+    /// executing ALL 16 admitted Stage-1 `.nssa` TCB kernels live on `port` under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback).
     pub fn gate_incoming_envelope<P: Stage1SealedExec4ArgPort>(
         &self,
         port: &P,
@@ -618,7 +717,7 @@ impl ExecdStage1AdmissionGate {
                 return Err(Failure::new(
                     E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
                     format!(
-                        "ExecdStage1AdmissionGate requires all 12 Stage-1 TCB roles admitted; missing `{role}`"
+                        "ExecdStage1AdmissionGate requires all 16 Stage-1 TCB roles admitted; missing `{role}`"
                     ),
                 ));
             }
@@ -639,6 +738,10 @@ impl ExecdStage1AdmissionGate {
             option_b_custody,
             resource_bound,
             sandbox_policy,
+            wasm_t2_admit,
+            receipt_quorum,
+            pilot_binding,
+            os_roles,
         } = *envelope;
 
         // 1. Live `.npkg` v3 wire header + NPTB bijection + disjoint RX extents check.
@@ -833,6 +936,66 @@ impl ExecdStage1AdmissionGate {
             ));
         }
 
+        // 13. Live WASM `T2_PORTABLE_BYTECODE` honest tier, import allowlist & LMS custody gate.
+        let wasm_t2_summary = self
+            .registry
+            .dispatch_stage1_wasm_t2_admit_gate(port, &wasm_t2_admit)
+            .map_err(|err| Failure::new(err.code, err.message))?;
+        if !wasm_t2_summary.is_valid() {
+            return Err(Failure::new(
+                E_STAGE1_GATE_WASM_T2_ADMIT_REJECTED,
+                format!(
+                    "Stage-1 WasmT2AdmitGate refused WASM T2 admission frame with rc={}",
+                    wasm_t2_summary.status
+                ),
+            ));
+        }
+
+        // 14. Live Option B `ReleaseReceipt` triple-kernel quorum & Vermilion boundary gate.
+        let receipt_summary = self
+            .registry
+            .dispatch_stage1_receipt_quorum_gate(port, &receipt_quorum)
+            .map_err(|err| Failure::new(err.code, err.message))?;
+        if !receipt_summary.is_valid() {
+            return Err(Failure::new(
+                E_STAGE1_GATE_RECEIPT_QUORUM_REJECTED,
+                format!(
+                    "Stage-1 ReceiptQuorumGate refused receipt quorum frame with rc={}",
+                    receipt_summary.status
+                ),
+            ));
+        }
+
+        // 15. Live 4-layer pilot binding, host ISA wire-ID & ResidualAssumption completeness gate.
+        let pilot_summary = self
+            .registry
+            .dispatch_stage1_pilot_binding_gate(port, &pilot_binding)
+            .map_err(|err| Failure::new(err.code, err.message))?;
+        if !pilot_summary.is_valid() {
+            return Err(Failure::new(
+                E_STAGE1_GATE_PILOT_BINDING_REJECTED,
+                format!(
+                    "Stage-1 PilotBindingGate refused pilot binding frame with rc={}",
+                    pilot_summary.status
+                ),
+            ));
+        }
+
+        // 16. Live `.nssa` `os_roles` & v2 `SwImportId` authority invariants gate.
+        let os_roles_summary = self
+            .registry
+            .dispatch_stage1_os_roles_gate(port, &os_roles)
+            .map_err(|err| Failure::new(err.code, err.message))?;
+        if !os_roles_summary.is_valid() {
+            return Err(Failure::new(
+                E_STAGE1_GATE_OS_ROLES_REJECTED,
+                format!(
+                    "Stage-1 OsRolesGate refused os_roles authority frame with rc={}",
+                    os_roles_summary.status
+                ),
+            ));
+        }
+
         let npkg_len_u64 = u64::try_from(npkg_v3_header_wire.len()).map_err(|_| {
             Failure::new(
                 E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED,
@@ -857,8 +1020,12 @@ impl ExecdStage1AdmissionGate {
         let option_b_frame = encode_stage1_option_b_custody(&option_b_custody);
         let resource_frame = encode_stage1_resource_bound(&resource_bound);
         let sandbox_frame = encode_stage1_sandbox_policy(&sandbox_policy);
+        let wasm_t2_frame = encode_stage1_wasm_t2_admit(&wasm_t2_admit);
+        let receipt_frame = encode_stage1_receipt_quorum(&receipt_quorum);
+        let pilot_frame = encode_stage1_pilot_binding(&pilot_binding);
+        let os_roles_frame = encode_stage1_os_roles(&os_roles);
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"noble-execd-stage1-pre-admit-verdict/v5");
+        hasher.update(b"noble-execd-stage1-pre-admit-verdict/v6");
         hasher.update(&npkg_len_u64.to_le_bytes());
         hasher.update(npkg_v3_header_wire);
         hasher.update(&nld1_len_u64.to_le_bytes());
@@ -874,6 +1041,10 @@ impl ExecdStage1AdmissionGate {
         hasher.update(&option_b_frame);
         hasher.update(&resource_frame);
         hasher.update(&sandbox_frame);
+        hasher.update(&wasm_t2_frame);
+        hasher.update(&receipt_frame);
+        hasher.update(&pilot_frame);
+        hasher.update(&os_roles_frame);
         hasher.update(&npkg_sym_count.to_le_bytes());
         hasher.update(&npkg_total_rx_bytes.to_le_bytes());
         hasher.update(&nld1_decl_count.to_le_bytes());
@@ -904,6 +1075,18 @@ impl ExecdStage1AdmissionGate {
         hasher.update(&sandbox_summary.cpu_seconds_cap.to_le_bytes());
         hasher.update(&sandbox_summary.wall_timeout_ms.to_le_bytes());
         hasher.update(&sandbox_summary.ro_mount_mask.to_le_bytes());
+        hasher.update(&wasm_t2_summary.module_len.to_le_bytes());
+        hasher.update(&wasm_t2_summary.execution_tier.to_le_bytes());
+        hasher.update(&wasm_t2_summary.required_residual_mask.to_le_bytes());
+        hasher.update(&receipt_summary.observed_depth_rank.to_le_bytes());
+        hasher.update(&receipt_summary.con_ron_decls.to_le_bytes());
+        hasher.update(&receipt_summary.vermilion_audited_obligations.to_le_bytes());
+        hasher.update(&pilot_summary.verification_tier.to_le_bytes());
+        hasher.update(&pilot_summary.host_isa_wire_id.to_le_bytes());
+        hasher.update(&pilot_summary.required_residual_mask.to_le_bytes());
+        hasher.update(&os_roles_summary.total_arity.to_le_bytes());
+        hasher.update(&os_roles_summary.callee_count.to_le_bytes());
+        hasher.update(&os_roles_summary.defined_mask.to_le_bytes());
 
         Ok(Stage1PreAdmittedVerdict {
             policy: Stage1DispatchPolicy::StrictNpkgV3Only,
@@ -937,6 +1120,18 @@ impl ExecdStage1AdmissionGate {
             sandbox_cpu_seconds_cap: sandbox_summary.cpu_seconds_cap,
             sandbox_wall_timeout_ms: sandbox_summary.wall_timeout_ms,
             sandbox_ro_mount_mask: sandbox_summary.ro_mount_mask,
+            wasm_t2_module_len: wasm_t2_summary.module_len,
+            wasm_t2_execution_tier: wasm_t2_summary.execution_tier,
+            wasm_t2_required_residual_mask: wasm_t2_summary.required_residual_mask,
+            receipt_observed_depth_rank: receipt_summary.observed_depth_rank,
+            receipt_con_ron_decls: receipt_summary.con_ron_decls,
+            receipt_vermilion_audited_obligations: receipt_summary.vermilion_audited_obligations,
+            pilot_verification_tier: pilot_summary.verification_tier,
+            pilot_host_isa_wire_id: pilot_summary.host_isa_wire_id,
+            pilot_required_residual_mask: pilot_summary.required_residual_mask,
+            os_roles_total_arity: os_roles_summary.total_arity,
+            os_roles_callee_count: os_roles_summary.callee_count,
+            os_roles_defined_mask: os_roles_summary.defined_mask,
             verdict_blake3: *hasher.finalize().as_bytes(),
         })
     }

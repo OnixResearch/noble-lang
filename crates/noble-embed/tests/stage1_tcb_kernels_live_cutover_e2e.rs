@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! Live Stage-0 -> Stage-1 Self-Hosted `.npkg` v3 TCB Kernel Cutover E2E Tests.
 //!
-//! Compiles Noble's 16 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
+//! Compiles Noble's 18 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
 //! `kernels/verify/tcb_npkg_v3_header_check.nssa`, `kernels/verify/tcb_nld1_header_check.nssa`,
 //! `kernels/verify/tcb_lms_envelope_gate.nssa`, `kernels/verify/tcb_nssa_definit_gate.nssa`,
 //! `kernels/verify/tcb_elf_pvh_gate.nssa`, `kernels/verify/tcb_wx_seal_gate.nssa`,
@@ -10,9 +10,10 @@
 //! `kernels/verify/tcb_option_b_custody_gate.nssa`, `kernels/verify/tcb_resource_bound_gate.nssa`,
 //! `kernels/verify/tcb_sandbox_policy_gate.nssa`, `kernels/verify/tcb_wasm_t2_admit_gate.nssa`,
 //! `kernels/verify/tcb_receipt_quorum_gate.nssa`, `kernels/verify/tcb_pilot_binding_gate.nssa`,
-//! `kernels/verify/tcb_os_roles_gate.nssa`) via `noble-lower` into real x86-64 machine
+//! `kernels/verify/tcb_os_roles_gate.nssa`, `kernels/verify/tcb_claim_registry_gate.nssa`,
+//! `kernels/verify/tcb_binary_delta_gate.nssa`) via `noble-lower` into real x86-64 machine
 //! bytes, packages each into a real Lean-4.35-proved, code-bound `.npkg` v3 container, admits and
-//! RX-seals all 16 through Stage 0 (`admit_stage1_tcb_kernel`) into ONE
+//! RX-seals all 18 through Stage 0 (`admit_stage1_tcb_kernel`) into ONE
 //! `Stage1SelfHostedTcbRegistry`, and executes the sealed native x86-64 machine bytes live on the
 //! host CPU with 100% parity against Verus and reference specifications (ZERO Rust fallback).
 
@@ -33,11 +34,13 @@ use noble_embed::spec_hotswap::{
     E_EXEC_MEM_ALREADY_REVOKED,
 };
 use noble_embed::stage1_store_boot::{
-    admit_stage1_tcb_kernel, encode_stage1_linked_subsumption, encode_stage1_lms_envelope,
-    encode_stage1_manifest_pin, encode_stage1_nssa_definit, encode_stage1_option_b_custody,
-    encode_stage1_os_roles, encode_stage1_pilot_binding, encode_stage1_receipt_quorum,
-    encode_stage1_resource_bound, encode_stage1_sandbox_policy, encode_stage1_wasm_t2_admit,
-    encode_stage1_wx_seal, Stage1CallArgs, Stage1DispatchPolicy, Stage1ElfPvhSummary,
+    admit_stage1_tcb_kernel, encode_stage1_binary_delta, encode_stage1_claim_registry,
+    encode_stage1_linked_subsumption, encode_stage1_lms_envelope, encode_stage1_manifest_pin,
+    encode_stage1_nssa_definit, encode_stage1_option_b_custody, encode_stage1_os_roles,
+    encode_stage1_pilot_binding, encode_stage1_receipt_quorum, encode_stage1_resource_bound,
+    encode_stage1_sandbox_policy, encode_stage1_wasm_t2_admit, encode_stage1_wx_seal,
+    Stage1BinaryDeltaInput, Stage1BinaryDeltaSummary, Stage1CallArgs, Stage1ClaimRegistryInput,
+    Stage1ClaimRegistrySummary, Stage1DispatchPolicy, Stage1ElfPvhSummary,
     Stage1LinkedSubsumptionInput, Stage1LinkedSubsumptionSummary, Stage1LmsEnvelopeInput,
     Stage1ManifestPinInput, Stage1ManifestPinSummary, Stage1NssaDefInitInput,
     Stage1OptionBCustodyInput, Stage1OptionBCustodySummary, Stage1OsRolesInput,
@@ -47,6 +50,20 @@ use noble_embed::stage1_store_boot::{
     Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole, Stage1WasmT2AdmitInput,
     Stage1WasmT2AdmitSummary, Stage1WxSealInput, Stage1WxSealSummary, E_STAGE1_TCB_INPUT_TOO_LARGE,
     E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID,
+    STAGE1_BINARY_DELTA_HEADER_BYTES, STAGE1_BINARY_DELTA_MAGIC_LE, STAGE1_BINARY_DELTA_MAX_DECLS,
+    STAGE1_BINARY_DELTA_MAX_EXPRS, STAGE1_BINARY_DELTA_MAX_LEVELS, STAGE1_BINARY_DELTA_MAX_NAMES,
+    STAGE1_BINARY_DELTA_MAX_RECURSION_DEPTH, STAGE1_BINARY_DELTA_MAX_STRINGS,
+    STAGE1_BINARY_DELTA_MAX_ULEB_HDR_BYTES, STAGE1_BINARY_DELTA_MAX_ULEB_WIDTH,
+    STAGE1_BINARY_DELTA_MAX_WIRE_BYTES, STAGE1_BINARY_DELTA_MIN_ULEB_HDR_BYTES,
+    STAGE1_BINARY_DELTA_VERSION_V1, STAGE1_CLAIM_DAG_CYCLE_BIT, STAGE1_CLAIM_DAG_MISSING_DEP_BIT,
+    STAGE1_CLAIM_DAG_SELF_DEP_BIT, STAGE1_CLAIM_KIND_BYTE_REFINEMENT,
+    STAGE1_CLAIM_KIND_IMAGE_COMPOSITION, STAGE1_CLAIM_KIND_MODEL_THEOREM,
+    STAGE1_CLAIM_KIND_OBSERVED_RUN, STAGE1_CLAIM_KIND_SOURCE_PROPERTY, STAGE1_CLAIM_MAX_DAG_DEPTH,
+    STAGE1_CLAIM_MAX_DEPS, STAGE1_CLAIM_MAX_NODES, STAGE1_CLAIM_MAX_OBLIGATIONS,
+    STAGE1_CLAIM_MAX_VERSION, STAGE1_CLAIM_PROV_ASSUMED, STAGE1_CLAIM_PROV_MECHANICALLY_CHECKED,
+    STAGE1_CLAIM_PROV_OBSERVED_ONLY, STAGE1_CLAIM_REGISTRY_SCHEMA_V2,
+    STAGE1_CLAIM_VERMILION_ALL_VERIFIED_BIT, STAGE1_CLAIM_VERMILION_VALID_MASK,
+    STAGE1_CLAIM_VERMILION_Z3_INVOKED_BIT, STAGE1_CLAIM_VERMILION_ZERO_SMT_BIT,
     STAGE1_LINKED_SUBSUMPTION_MAX_CALL_DEPTH, STAGE1_LMS_ENVELOPE_MAGIC,
     STAGE1_MANIFEST_ISA_AARCH64, STAGE1_MANIFEST_ISA_RISCV64, STAGE1_MANIFEST_ISA_X86_64,
     STAGE1_MANIFEST_MAX_ENTRIES, STAGE1_MANIFEST_PIN_SCHEMA_V2, STAGE1_NSSA_DEFINIT_MAGIC,
@@ -521,6 +538,10 @@ struct Stage1CutoverFixture {
     pilot_binding_v2_regalloc: PackagedStage1Kernel,
     os_roles_v1: PackagedStage1Kernel,
     os_roles_v2_regalloc: PackagedStage1Kernel,
+    claim_registry_v1: PackagedStage1Kernel,
+    claim_registry_v2_regalloc: PackagedStage1Kernel,
+    binary_delta_v1: PackagedStage1Kernel,
+    binary_delta_v2_regalloc: PackagedStage1Kernel,
 }
 
 impl Stage1CutoverFixture {
@@ -599,14 +620,21 @@ impl Stage1CutoverFixture {
                 .expect("read tcb_pilot_binding_gate.nssa");
         let os_roles_src = fs::read_to_string(root.join("kernels/verify/tcb_os_roles_gate.nssa"))
             .expect("read tcb_os_roles_gate.nssa");
+        let claim_registry_src =
+            fs::read_to_string(root.join("kernels/verify/tcb_claim_registry_gate.nssa"))
+                .expect("read tcb_claim_registry_gate.nssa");
+        let binary_delta_src =
+            fs::read_to_string(root.join("kernels/verify/tcb_binary_delta_gate.nssa"))
+                .expect("read tcb_binary_delta_gate.nssa");
 
-        // Compile all 16 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
+        // Compile all 18 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
         // `noble-lower` (+ register-allocated v2 of `tcb_cic_policy_gate`,
         // `tcb_lms_envelope_gate`, `tcb_nssa_definit_gate`, `tcb_elf_pvh_gate`,
         // `tcb_wx_seal_gate`, `tcb_manifest_pin_gate`, `tcb_linked_subsumption_gate`,
         // `tcb_option_b_custody_gate`, `tcb_resource_bound_gate`, `tcb_sandbox_policy_gate`,
-        // `tcb_wasm_t2_admit_gate`, `tcb_receipt_quorum_gate`, `tcb_pilot_binding_gate`, and
-        // `tcb_os_roles_gate` for live atomic W^X hot-swap!).
+        // `tcb_wasm_t2_admit_gate`, `tcb_receipt_quorum_gate`, `tcb_pilot_binding_gate`,
+        // `tcb_os_roles_gate`, `tcb_claim_registry_gate`, and `tcb_binary_delta_gate` for live
+        // atomic W^X hot-swap!).
         let cic_v1_art = compile_store_world_ssa_to_linked_elf(
             &cic_src,
             Some(Stage1TcbRole::CicPolicyGate.default_symbol_name()),
@@ -757,6 +785,26 @@ impl Stage1CutoverFixture {
             Some(Stage1TcbRole::OsRolesGate.default_symbol_name()),
         )
         .expect("lower tcb_os_roles_gate regalloc x86-64");
+        let claim_registry_v1_art = compile_store_world_ssa_to_linked_elf(
+            &claim_registry_src,
+            Some(Stage1TcbRole::ClaimRegistryGate.default_symbol_name()),
+        )
+        .expect("lower tcb_claim_registry_gate baseline x86-64");
+        let claim_registry_v2_art = compile_store_world_ssa_regalloc(
+            &claim_registry_src,
+            Some(Stage1TcbRole::ClaimRegistryGate.default_symbol_name()),
+        )
+        .expect("lower tcb_claim_registry_gate regalloc x86-64");
+        let binary_delta_v1_art = compile_store_world_ssa_to_linked_elf(
+            &binary_delta_src,
+            Some(Stage1TcbRole::BinaryDeltaGate.default_symbol_name()),
+        )
+        .expect("lower tcb_binary_delta_gate baseline x86-64");
+        let binary_delta_v2_art = compile_store_world_ssa_regalloc(
+            &binary_delta_src,
+            Some(Stage1TcbRole::BinaryDeltaGate.default_symbol_name()),
+        )
+        .expect("lower tcb_binary_delta_gate regalloc x86-64");
 
         assert_ne!(
             cic_v1_art.linked_text_bytes, cic_v2_art.text_bytes,
@@ -813,6 +861,14 @@ impl Stage1CutoverFixture {
         assert_ne!(
             os_roles_v1_art.linked_text_bytes, os_roles_v2_art.text_bytes,
             "baseline vs regalloc OsRolesGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            claim_registry_v1_art.linked_text_bytes, claim_registry_v2_art.text_bytes,
+            "baseline vs regalloc ClaimRegistryGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            binary_delta_v1_art.linked_text_bytes, binary_delta_v2_art.text_bytes,
+            "baseline vs regalloc BinaryDeltaGate binaries must be distinct for live hot-swap"
         );
 
         let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
@@ -1146,9 +1202,45 @@ impl Stage1CutoverFixture {
                 os_roles_v2_art.text_bytes,
                 os_roles_v2_art.elf_bytes,
             ),
+            (
+                "Stage1ProofClaimRegistryV1",
+                Stage1TcbRole::ClaimRegistryGate,
+                Stage1TcbRole::ClaimRegistryGate.default_symbol_name(),
+                0x7Fu8,
+                claim_registry_v1_art.static_stack_bound_bytes,
+                claim_registry_v1_art.linked_text_bytes,
+                claim_registry_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofClaimRegistryV2",
+                Stage1TcbRole::ClaimRegistryGate,
+                Stage1TcbRole::ClaimRegistryGate.default_symbol_name(),
+                0x80u8,
+                claim_registry_v2_art.static_stack_bound_bytes,
+                claim_registry_v2_art.text_bytes,
+                claim_registry_v2_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofBinaryDeltaV1",
+                Stage1TcbRole::BinaryDeltaGate,
+                Stage1TcbRole::BinaryDeltaGate.default_symbol_name(),
+                0x81u8,
+                binary_delta_v1_art.static_stack_bound_bytes,
+                binary_delta_v1_art.linked_text_bytes,
+                binary_delta_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofBinaryDeltaV2",
+                Stage1TcbRole::BinaryDeltaGate,
+                Stage1TcbRole::BinaryDeltaGate.default_symbol_name(),
+                0x82u8,
+                binary_delta_v2_art.static_stack_bound_bytes,
+                binary_delta_v2_art.text_bytes,
+                binary_delta_v2_art.elf_bytes,
+            ),
         ];
 
-        // Compile all 30 code-bound Lean 4.35 proofs in parallel.
+        // Compile all 34 code-bound Lean 4.35 proofs in parallel.
         let mut built: Vec<PackagedStage1Kernel> = std::thread::scope(|scope| {
             let handles: Vec<_> = specs
                 .into_iter()
@@ -1230,6 +1322,10 @@ impl Stage1CutoverFixture {
 
         let _ = fs::remove_dir_all(&work_dir);
 
+        let binary_delta_v2_regalloc = built.pop().expect("binary_delta_v2_regalloc");
+        let binary_delta_v1 = built.pop().expect("binary_delta_v1");
+        let claim_registry_v2_regalloc = built.pop().expect("claim_registry_v2_regalloc");
+        let claim_registry_v1 = built.pop().expect("claim_registry_v1");
         let os_roles_v2_regalloc = built.pop().expect("os_roles_v2_regalloc");
         let os_roles_v1 = built.pop().expect("os_roles_v1");
         let pilot_binding_v2_regalloc = built.pop().expect("pilot_binding_v2_regalloc");
@@ -1295,6 +1391,10 @@ impl Stage1CutoverFixture {
             pilot_binding_v2_regalloc,
             os_roles_v1,
             os_roles_v2_regalloc,
+            claim_registry_v1,
+            claim_registry_v2_regalloc,
+            binary_delta_v1,
+            binary_delta_v2_regalloc,
         }
     }
 }
@@ -6047,6 +6147,891 @@ fn verify_all_os_roles_gate_vectors(
     vectors.len() + raw_cases.len()
 }
 
+fn valid_claim_registry_input(with_deps: bool, zero_smt: bool) -> Stage1ClaimRegistryInput {
+    Stage1ClaimRegistryInput {
+        registry_schema_v2: STAGE1_CLAIM_REGISTRY_SCHEMA_V2,
+        claim_kind_tag: STAGE1_CLAIM_KIND_BYTE_REFINEMENT,
+        old_version: 2,
+        new_version: 3,
+        old_provenance_rank: STAGE1_CLAIM_PROV_MECHANICALLY_CHECKED,
+        new_provenance_rank: STAGE1_CLAIM_PROV_MECHANICALLY_CHECKED,
+        dep_min_provenance_rank: STAGE1_CLAIM_PROV_MECHANICALLY_CHECKED,
+        dag_flags: 0,
+        node_topo_rank: if with_deps { 12 } else { 0 },
+        max_dep_topo_rank: if with_deps { 9 } else { 0 },
+        dep_count: if with_deps { 4 } else { 0 },
+        total_node_count: 32,
+        dag_depth: if with_deps { 5 } else { 0 },
+        vermilion_flags: if zero_smt {
+            STAGE1_CLAIM_VERMILION_ZERO_SMT_BIT | STAGE1_CLAIM_VERMILION_ALL_VERIFIED_BIT
+        } else {
+            STAGE1_CLAIM_VERMILION_ALL_VERIFIED_BIT
+        },
+        vermilion_total_obligations: 5_477,
+        vermilion_passed_obligations: 5_477,
+        vermilion_zero_smt_modules: if zero_smt { 61 } else { 0 },
+        claim_id: [0x11u8; 32],
+        spec_id: [0x22u8; 32],
+        contract_id: [0x33u8; 32],
+        artifact_blake3: [0x44u8; 32],
+        dep_closure_blake3: if with_deps { [0x55u8; 32] } else { [0u8; 32] },
+    }
+}
+
+fn reference_claim_registry_gate(
+    input: &Stage1ClaimRegistryInput,
+    in_len: i64,
+) -> Stage1ClaimRegistrySummary {
+    let fail = |status: i64| Stage1ClaimRegistrySummary {
+        status,
+        total_node_count: 0,
+        dep_count: 0,
+        vermilion_passed_obligations: 0,
+    };
+    let in_len_u = u64::from_le_bytes(in_len.to_le_bytes());
+    if !(256..=512).contains(&in_len_u) {
+        return fail(1);
+    }
+    if input.registry_schema_v2 != STAGE1_CLAIM_REGISTRY_SCHEMA_V2
+        || !(1..=5).contains(&input.claim_kind_tag)
+    {
+        return fail(2);
+    }
+    if input.old_version == 0
+        || input.new_version < input.old_version
+        || input.new_version > STAGE1_CLAIM_MAX_VERSION
+    {
+        return fail(3);
+    }
+    if !(1..=3).contains(&input.old_provenance_rank)
+        || !(1..=3).contains(&input.new_provenance_rank)
+        || !(1..=3).contains(&input.dep_min_provenance_rank)
+        || input.new_provenance_rank < input.old_provenance_rank
+        || input.new_provenance_rank > input.dep_min_provenance_rank
+    {
+        return fail(4);
+    }
+    if input.dag_flags != 0 {
+        return fail(5);
+    }
+    if input.node_topo_rank >= input.total_node_count
+        || (input.dep_count > 0 && input.max_dep_topo_rank >= input.node_topo_rank)
+    {
+        return fail(6);
+    }
+    if input.total_node_count == 0
+        || input.total_node_count > STAGE1_CLAIM_MAX_NODES
+        || input.dep_count > STAGE1_CLAIM_MAX_DEPS
+        || input.dep_count >= input.total_node_count
+        || input.dag_depth > STAGE1_CLAIM_MAX_DAG_DEPTH
+        || input.dag_depth > input.total_node_count
+    {
+        return fail(7);
+    }
+    let zero_smt = (input.vermilion_flags & STAGE1_CLAIM_VERMILION_ZERO_SMT_BIT) != 0;
+    let z3_invoked = (input.vermilion_flags & STAGE1_CLAIM_VERMILION_Z3_INVOKED_BIT) != 0;
+    let all_ver = (input.vermilion_flags & STAGE1_CLAIM_VERMILION_ALL_VERIFIED_BIT) != 0;
+    if input.vermilion_flags > STAGE1_CLAIM_VERMILION_VALID_MASK
+        || !all_ver
+        || input.vermilion_zero_smt_modules > u64::from(STAGE1_CLAIM_MAX_NODES)
+        || (zero_smt && (z3_invoked || input.vermilion_zero_smt_modules == 0))
+    {
+        return fail(8);
+    }
+    if input.vermilion_total_obligations == 0
+        || input.vermilion_total_obligations > STAGE1_CLAIM_MAX_OBLIGATIONS
+        || input.vermilion_passed_obligations != input.vermilion_total_obligations
+    {
+        return fail(9);
+    }
+    if input.claim_id == [0u8; 32] {
+        return fail(10);
+    }
+    if input.spec_id == [0u8; 32] {
+        return fail(11);
+    }
+    if input.contract_id == [0u8; 32] {
+        return fail(12);
+    }
+    if input.artifact_blake3 == [0u8; 32] {
+        return fail(13);
+    }
+    if input.dep_count > 0 && input.dep_closure_blake3 == [0u8; 32] {
+        return fail(14);
+    }
+    Stage1ClaimRegistrySummary {
+        status: 0,
+        total_node_count: u64::from(input.total_node_count),
+        dep_count: u64::from(input.dep_count),
+        vermilion_passed_obligations: input.vermilion_passed_obligations,
+    }
+}
+
+fn verify_all_claim_registry_gate_vectors(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &NativeX86Stage1Port,
+) -> usize {
+    let valid_full = valid_claim_registry_input(true, true);
+    let mut vectors: Vec<(&'static str, Stage1ClaimRegistryInput, i64)> = vec![
+        ("valid with deps + zero-SMT", valid_full, 0),
+        (
+            "valid root node without deps (zero dep_closure allowed)",
+            valid_claim_registry_input(false, true),
+            0,
+        ),
+        (
+            "valid non-zero-SMT with Z3 invoked",
+            Stage1ClaimRegistryInput {
+                vermilion_flags: STAGE1_CLAIM_VERMILION_Z3_INVOKED_BIT
+                    | STAGE1_CLAIM_VERMILION_ALL_VERIFIED_BIT,
+                vermilion_zero_smt_modules: 0,
+                ..valid_claim_registry_input(true, false)
+            },
+            0,
+        ),
+        (
+            "valid ModelTheorem provenance upgrade ObservedOnly -> Assumed",
+            Stage1ClaimRegistryInput {
+                claim_kind_tag: STAGE1_CLAIM_KIND_MODEL_THEOREM,
+                old_provenance_rank: STAGE1_CLAIM_PROV_OBSERVED_ONLY,
+                new_provenance_rank: STAGE1_CLAIM_PROV_ASSUMED,
+                dep_min_provenance_rank: STAGE1_CLAIM_PROV_ASSUMED,
+                ..valid_full
+            },
+            0,
+        ),
+        (
+            "valid max bounds (nodes=4096, deps=64, depth=64, ver=65535, obls=1M)",
+            Stage1ClaimRegistryInput {
+                claim_kind_tag: STAGE1_CLAIM_KIND_IMAGE_COMPOSITION,
+                old_version: 1,
+                new_version: STAGE1_CLAIM_MAX_VERSION,
+                node_topo_rank: STAGE1_CLAIM_MAX_NODES - 1,
+                max_dep_topo_rank: STAGE1_CLAIM_MAX_NODES - 2,
+                dep_count: STAGE1_CLAIM_MAX_DEPS,
+                total_node_count: STAGE1_CLAIM_MAX_NODES,
+                dag_depth: STAGE1_CLAIM_MAX_DAG_DEPTH,
+                vermilion_total_obligations: STAGE1_CLAIM_MAX_OBLIGATIONS,
+                vermilion_passed_obligations: STAGE1_CLAIM_MAX_OBLIGATIONS,
+                vermilion_zero_smt_modules: u64::from(STAGE1_CLAIM_MAX_NODES),
+                ..valid_full
+            },
+            0,
+        ),
+        (
+            "valid SourceProperty tag",
+            Stage1ClaimRegistryInput {
+                claim_kind_tag: STAGE1_CLAIM_KIND_SOURCE_PROPERTY,
+                ..valid_full
+            },
+            0,
+        ),
+        (
+            "valid ObservedRun tag with equal version",
+            Stage1ClaimRegistryInput {
+                claim_kind_tag: STAGE1_CLAIM_KIND_OBSERVED_RUN,
+                old_version: 5,
+                new_version: 5,
+                ..valid_full
+            },
+            0,
+        ),
+    ];
+
+    // Error 2: bad schema or claim_kind_tag
+    let mut bad_schema = valid_full;
+    bad_schema.registry_schema_v2 = 1;
+    vectors.push(("bad registry_schema_v2=1 -> 2", bad_schema, 2));
+
+    let mut kind_zero = valid_full;
+    kind_zero.claim_kind_tag = 0;
+    vectors.push(("claim_kind_tag=0 -> 2", kind_zero, 2));
+
+    let mut kind_six = valid_full;
+    kind_six.claim_kind_tag = 6;
+    vectors.push(("claim_kind_tag=6 -> 2", kind_six, 2));
+
+    // Error 3: version monotonicity
+    let mut old_ver_zero = valid_full;
+    old_ver_zero.old_version = 0;
+    vectors.push(("old_version=0 -> 3", old_ver_zero, 3));
+
+    let mut ver_regress = valid_full;
+    ver_regress.old_version = 4;
+    ver_regress.new_version = 3;
+    vectors.push(("version regression 4 -> 3 -> 3", ver_regress, 3));
+
+    let mut ver_max = valid_full;
+    ver_max.new_version = STAGE1_CLAIM_MAX_VERSION + 1;
+    vectors.push(("new_version > 65535 -> 3", ver_max, 3));
+
+    // Error 4: provenance monotonicity / non-escalation
+    let mut prov_down = valid_full;
+    prov_down.old_provenance_rank = STAGE1_CLAIM_PROV_MECHANICALLY_CHECKED;
+    prov_down.new_provenance_rank = STAGE1_CLAIM_PROV_ASSUMED;
+    vectors.push(("provenance downgrade 3 -> 2 -> 4", prov_down, 4));
+
+    let mut prov_esc = valid_full;
+    prov_esc.dep_min_provenance_rank = STAGE1_CLAIM_PROV_ASSUMED;
+    prov_esc.new_provenance_rank = STAGE1_CLAIM_PROV_MECHANICALLY_CHECKED;
+    vectors.push(("provenance escalation above dep_min -> 4", prov_esc, 4));
+
+    let mut prov_oob = valid_full;
+    prov_oob.new_provenance_rank = 4;
+    vectors.push(("provenance rank=4 OOB -> 4", prov_oob, 4));
+
+    // Error 5: DAG flags
+    let mut self_dep = valid_full;
+    self_dep.dag_flags = STAGE1_CLAIM_DAG_SELF_DEP_BIT;
+    vectors.push(("DAG self-dep flag -> 5", self_dep, 5));
+
+    let mut cycle_flag = valid_full;
+    cycle_flag.dag_flags = STAGE1_CLAIM_DAG_CYCLE_BIT;
+    vectors.push(("DAG cycle flag -> 5", cycle_flag, 5));
+
+    let mut missing_dep = valid_full;
+    missing_dep.dag_flags = STAGE1_CLAIM_DAG_MISSING_DEP_BIT;
+    vectors.push(("DAG missing-dep flag -> 5", missing_dep, 5));
+
+    // Error 6: topological order
+    let mut rank_oob = valid_full;
+    rank_oob.node_topo_rank = rank_oob.total_node_count;
+    vectors.push(("node_topo_rank >= total_node_count -> 6", rank_oob, 6));
+
+    let mut dep_rank_eq = valid_full;
+    dep_rank_eq.max_dep_topo_rank = dep_rank_eq.node_topo_rank;
+    vectors.push(("max_dep_topo_rank == node_topo_rank -> 6", dep_rank_eq, 6));
+
+    let mut dep_rank_gt = valid_full;
+    dep_rank_gt.max_dep_topo_rank = dep_rank_gt.node_topo_rank + 1;
+    vectors.push(("max_dep_topo_rank > node_topo_rank -> 6", dep_rank_gt, 6));
+
+    // Error 7: bounded dep/node/depth counts
+    let mut nodes_gt = valid_full;
+    nodes_gt.total_node_count = STAGE1_CLAIM_MAX_NODES + 1;
+    vectors.push(("total_node_count > 4096 -> 7", nodes_gt, 7));
+
+    let mut deps_gt = valid_full;
+    deps_gt.total_node_count = 100;
+    deps_gt.node_topo_rank = 99;
+    deps_gt.max_dep_topo_rank = 50;
+    deps_gt.dep_count = STAGE1_CLAIM_MAX_DEPS + 1;
+    vectors.push(("dep_count > 64 -> 7", deps_gt, 7));
+
+    let mut deps_ge_nodes = valid_full;
+    deps_ge_nodes.total_node_count = 16;
+    deps_ge_nodes.node_topo_rank = 15;
+    deps_ge_nodes.max_dep_topo_rank = 14;
+    deps_ge_nodes.dep_count = 16;
+    vectors.push(("dep_count >= total_node_count -> 7", deps_ge_nodes, 7));
+
+    let mut depth_gt = valid_full;
+    depth_gt.total_node_count = 128;
+    depth_gt.dag_depth = STAGE1_CLAIM_MAX_DAG_DEPTH + 1;
+    vectors.push(("dag_depth > 64 -> 7", depth_gt, 7));
+
+    let mut depth_gt_nodes = valid_full;
+    depth_gt_nodes.dag_depth = depth_gt_nodes.total_node_count + 1;
+    vectors.push(("dag_depth > total_node_count -> 7", depth_gt_nodes, 7));
+
+    // Error 8: Vermilion zero-SMT discharge boundary
+    let mut vf_unk = valid_full;
+    vf_unk.vermilion_flags = 0x08 | STAGE1_CLAIM_VERMILION_ALL_VERIFIED_BIT;
+    vectors.push(("unknown vermilion flag 0x08 -> 8", vf_unk, 8));
+
+    let mut vf_unver = valid_full;
+    vf_unver.vermilion_flags = STAGE1_CLAIM_VERMILION_ZERO_SMT_BIT;
+    vectors.push(("missing ALL_OBLIGATIONS_VERIFIED -> 8", vf_unver, 8));
+
+    let mut vf_z3_conflict = valid_full;
+    vf_z3_conflict.vermilion_flags = STAGE1_CLAIM_VERMILION_ZERO_SMT_BIT
+        | STAGE1_CLAIM_VERMILION_Z3_INVOKED_BIT
+        | STAGE1_CLAIM_VERMILION_ALL_VERIFIED_BIT;
+    vectors.push((
+        "ZERO_SMT_CLAIMED + Z3_INVOKED conflict -> 8",
+        vf_z3_conflict,
+        8,
+    ));
+
+    let mut vf_zero_mods = valid_full;
+    vf_zero_mods.vermilion_zero_smt_modules = 0;
+    vectors.push((
+        "ZERO_SMT_CLAIMED with 0 zero-SMT modules -> 8",
+        vf_zero_mods,
+        8,
+    ));
+
+    let mut vf_mods_oob = valid_full;
+    vf_mods_oob.vermilion_zero_smt_modules = u64::from(STAGE1_CLAIM_MAX_NODES) + 1;
+    vectors.push(("vermilion_zero_smt_modules > 4096 -> 8", vf_mods_oob, 8));
+
+    // Error 9: Vermilion obligation counts
+    let mut obl_zero = valid_full;
+    obl_zero.vermilion_total_obligations = 0;
+    obl_zero.vermilion_passed_obligations = 0;
+    vectors.push(("zero vermilion_total_obligations -> 9", obl_zero, 9));
+
+    let mut obl_oob = valid_full;
+    obl_oob.vermilion_total_obligations = STAGE1_CLAIM_MAX_OBLIGATIONS + 1;
+    obl_oob.vermilion_passed_obligations = STAGE1_CLAIM_MAX_OBLIGATIONS + 1;
+    vectors.push(("vermilion_total_obligations > 1M -> 9", obl_oob, 9));
+
+    let mut obl_miss = valid_full;
+    obl_miss.vermilion_passed_obligations = obl_miss.vermilion_total_obligations - 1;
+    vectors.push(("passed_obligations != total_obligations -> 9", obl_miss, 9));
+
+    // Errors 10..=14: 4-layer digests + dep_closure_blake3
+    let mut zero_claim = valid_full;
+    zero_claim.claim_id = [0u8; 32];
+    vectors.push(("zero claim_id -> 10", zero_claim, 10));
+
+    let mut zero_spec = valid_full;
+    zero_spec.spec_id = [0u8; 32];
+    vectors.push(("zero spec_id -> 11", zero_spec, 11));
+
+    let mut zero_contract = valid_full;
+    zero_contract.contract_id = [0u8; 32];
+    vectors.push(("zero contract_id -> 12", zero_contract, 12));
+
+    let mut zero_art = valid_full;
+    zero_art.artifact_blake3 = [0u8; 32];
+    vectors.push(("zero artifact_blake3 -> 13", zero_art, 13));
+
+    let mut zero_dep_cl = valid_full;
+    zero_dep_cl.dep_closure_blake3 = [0u8; 32];
+    vectors.push((
+        "zero dep_closure_blake3 with deps > 0 -> 14",
+        zero_dep_cl,
+        14,
+    ));
+
+    // Priority check: schema(2) > dag_flags(5) > dep_closure(14)
+    let mut prio = valid_full;
+    prio.registry_schema_v2 = 99;
+    prio.dag_flags = STAGE1_CLAIM_DAG_CYCLE_BIT;
+    prio.dep_closure_blake3 = [0u8; 32];
+    vectors.push((
+        "priority schema(2) > dag_flags(5) > dep_closure(14)",
+        prio,
+        2,
+    ));
+
+    for (label, input, expected_status) in &vectors {
+        let ref_out = reference_claim_registry_gate(input, 256);
+        assert_eq!(
+            ref_out.status, *expected_status,
+            "reference ClaimRegistryGate sanity: {label}"
+        );
+        let live_out = registry
+            .dispatch_stage1_claim_registry_gate(port, input)
+            .unwrap_or_else(|e| panic!("live ClaimRegistryGate dispatch failed ({label}): {e}"));
+        assert_eq!(
+            live_out, ref_out,
+            "ClaimRegistryGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw in_len boundary tests (< 256, negative, > 512 -> 1; 512 -> 0)
+    let valid_frame = encode_stage1_claim_registry(&valid_full);
+    let raw_cases: &[(&str, i64, i64, u64, u64, u64)] = &[
+        ("in_len 255 -> 1", 255, 1, 0, 0, 0),
+        ("in_len -1 -> 1", -1, 1, 0, 0, 0),
+        ("in_len 513 -> 1", 513, 1, 0, 0, 0),
+        ("in_len 512 -> 0", 512, 0, 32, 4, 5_477),
+    ];
+    for &(label, in_len, exp_rc, exp_nodes, exp_deps, exp_obls) in raw_cases {
+        let mut out = [0u8; 512];
+        let mut inp = [0u8; 512];
+        inp[..256].copy_from_slice(&valid_frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len,
+            arg: 0,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::ClaimRegistryGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw ClaimRegistryGate call ({label}): {e}"));
+        assert_eq!(
+            rc, exp_rc,
+            "raw ClaimRegistryGate status mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0..8].try_into().expect("8B total_node_count")),
+            exp_nodes,
+            "raw ClaimRegistryGate total_node_count mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().expect("8B dep_count")),
+            exp_deps,
+            "raw ClaimRegistryGate dep_count mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                out[16..24]
+                    .try_into()
+                    .expect("8B vermilion_passed_obligations")
+            ),
+            exp_obls,
+            "raw ClaimRegistryGate vermilion_passed_obligations mismatch ({label})"
+        );
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
+fn valid_binary_delta_input() -> Stage1BinaryDeltaInput {
+    let base = [0xAAu8; 32];
+    let uleb_hdr = 10u64;
+    let slen = 128u64;
+    let nlen = 256u64;
+    let llen = 64u64;
+    let elen = 1_024u64;
+    let dlen = 512u64;
+    let soff = STAGE1_BINARY_DELTA_HEADER_BYTES + uleb_hdr;
+    let noff = soff + slen;
+    let loff = noff + nlen;
+    let eoff = loff + llen;
+    let doff = eoff + elen;
+    let total_wire = doff + dlen;
+    Stage1BinaryDeltaInput {
+        wire_magic: STAGE1_BINARY_DELTA_MAGIC_LE,
+        wire_version: STAGE1_BINARY_DELTA_VERSION_V1,
+        header_flags: 0,
+        max_uleb_width: STAGE1_BINARY_DELTA_MAX_ULEB_WIDTH,
+        strings_count: 128,
+        names_count: 256,
+        levels_count: 32,
+        exprs_count: 1_024,
+        decls_count: 16,
+        max_recursion_depth: 64,
+        header_len_bytes: STAGE1_BINARY_DELTA_HEADER_BYTES,
+        total_wire_bytes: total_wire,
+        declared_payload_len: total_wire - STAGE1_BINARY_DELTA_HEADER_BYTES,
+        strings_off: soff,
+        strings_len: slen,
+        names_off: noff,
+        names_len: nlen,
+        levels_off: loff,
+        levels_len: llen,
+        exprs_off: eoff,
+        exprs_len: elen,
+        decls_off: doff,
+        decls_len: dlen,
+        uleb_header_bytes: uleb_hdr,
+        base_closure_blake3: base,
+        expected_base_closure: base,
+        payload_blake3: [0xBBu8; 32],
+    }
+}
+
+fn reference_binary_delta_gate(
+    input: &Stage1BinaryDeltaInput,
+    in_len: i64,
+) -> Stage1BinaryDeltaSummary {
+    let fail = |status: i64| Stage1BinaryDeltaSummary {
+        status,
+        decls_count: 0,
+        total_table_entries: 0,
+        declared_payload_len: 0,
+    };
+    let in_len_u = u64::from_le_bytes(in_len.to_le_bytes());
+    if !(256..=512).contains(&in_len_u) {
+        return fail(1);
+    }
+    if input.wire_magic != STAGE1_BINARY_DELTA_MAGIC_LE
+        || input.wire_version != STAGE1_BINARY_DELTA_VERSION_V1
+        || input.header_flags != 0
+    {
+        return fail(2);
+    }
+    if !(1..=STAGE1_BINARY_DELTA_MAX_ULEB_WIDTH).contains(&input.max_uleb_width)
+        || !(STAGE1_BINARY_DELTA_MIN_ULEB_HDR_BYTES..=STAGE1_BINARY_DELTA_MAX_ULEB_HDR_BYTES)
+            .contains(&input.uleb_header_bytes)
+    {
+        return fail(3);
+    }
+    if input.strings_count > STAGE1_BINARY_DELTA_MAX_STRINGS
+        || input.names_count > STAGE1_BINARY_DELTA_MAX_NAMES
+    {
+        return fail(4);
+    }
+    if input.levels_count > STAGE1_BINARY_DELTA_MAX_LEVELS
+        || input.exprs_count > STAGE1_BINARY_DELTA_MAX_EXPRS
+    {
+        return fail(5);
+    }
+    if input.decls_count == 0
+        || input.decls_count > STAGE1_BINARY_DELTA_MAX_DECLS
+        || input.max_recursion_depth > STAGE1_BINARY_DELTA_MAX_RECURSION_DEPTH
+    {
+        return fail(6);
+    }
+    if input.header_len_bytes != STAGE1_BINARY_DELTA_HEADER_BYTES
+        || input.total_wire_bytes < STAGE1_BINARY_DELTA_HEADER_BYTES
+        || input.total_wire_bytes > STAGE1_BINARY_DELTA_MAX_WIRE_BYTES
+    {
+        return fail(7);
+    }
+    let tw = input.total_wire_bytes;
+    if input.strings_off > tw
+        || input.strings_len > tw
+        || input.names_off > tw
+        || input.names_len > tw
+        || input.levels_off > tw
+        || input.levels_len > tw
+        || input.exprs_off > tw
+        || input.exprs_len > tw
+        || input.decls_off > tw
+        || input.decls_len > tw
+        || input.declared_payload_len > tw
+    {
+        return fail(8);
+    }
+    let hdr_plus_uleb = input.header_len_bytes + input.uleb_header_bytes;
+    let str_end = input.strings_off + input.strings_len;
+    let nam_end = input.names_off + input.names_len;
+    let lvl_end = input.levels_off + input.levels_len;
+    let exp_end = input.exprs_off + input.exprs_len;
+    let dec_end = input.decls_off + input.decls_len;
+    if input.strings_off < hdr_plus_uleb
+        || input.names_off < str_end
+        || input.levels_off < nam_end
+        || input.exprs_off < lvl_end
+        || input.decls_off < exp_end
+        || dec_end > tw
+    {
+        return fail(9);
+    }
+    let sum_all = input.uleb_header_bytes
+        + input.strings_len
+        + input.names_len
+        + input.levels_len
+        + input.exprs_len
+        + input.decls_len;
+    if input.header_len_bytes + input.declared_payload_len != tw
+        || sum_all != input.declared_payload_len
+        || dec_end != tw
+    {
+        return fail(10);
+    }
+    if input.base_closure_blake3 == [0u8; 32] {
+        return fail(11);
+    }
+    if input.expected_base_closure == [0u8; 32] {
+        return fail(12);
+    }
+    if input.base_closure_blake3 != input.expected_base_closure {
+        return fail(13);
+    }
+    if input.payload_blake3 == [0u8; 32] {
+        return fail(14);
+    }
+    let total_entries = u64::from(input.strings_count)
+        + u64::from(input.names_count)
+        + u64::from(input.levels_count)
+        + u64::from(input.exprs_count)
+        + u64::from(input.decls_count);
+    Stage1BinaryDeltaSummary {
+        status: 0,
+        decls_count: u64::from(input.decls_count),
+        total_table_entries: total_entries,
+        declared_payload_len: input.declared_payload_len,
+    }
+}
+
+fn verify_all_binary_delta_gate_vectors(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &NativeX86Stage1Port,
+) -> usize {
+    let valid_full = valid_binary_delta_input();
+    let min_valid = Stage1BinaryDeltaInput {
+        max_uleb_width: 1,
+        strings_count: 0,
+        names_count: 0,
+        levels_count: 0,
+        exprs_count: 0,
+        decls_count: 1,
+        max_recursion_depth: 0,
+        total_wire_bytes: 96 + 5 + 16,
+        declared_payload_len: 5 + 16,
+        strings_off: 101,
+        strings_len: 0,
+        names_off: 101,
+        names_len: 0,
+        levels_off: 101,
+        levels_len: 0,
+        exprs_off: 101,
+        exprs_len: 0,
+        decls_off: 101,
+        decls_len: 16,
+        uleb_header_bytes: 5,
+        ..valid_full
+    };
+    let max_counts_valid = Stage1BinaryDeltaInput {
+        max_uleb_width: STAGE1_BINARY_DELTA_MAX_ULEB_WIDTH,
+        strings_count: STAGE1_BINARY_DELTA_MAX_STRINGS,
+        names_count: STAGE1_BINARY_DELTA_MAX_NAMES,
+        levels_count: STAGE1_BINARY_DELTA_MAX_LEVELS,
+        exprs_count: STAGE1_BINARY_DELTA_MAX_EXPRS,
+        decls_count: STAGE1_BINARY_DELTA_MAX_DECLS,
+        max_recursion_depth: STAGE1_BINARY_DELTA_MAX_RECURSION_DEPTH,
+        total_wire_bytes: STAGE1_BINARY_DELTA_MAX_WIRE_BYTES,
+        declared_payload_len: STAGE1_BINARY_DELTA_MAX_WIRE_BYTES - 96,
+        strings_off: 96 + 25,
+        strings_len: 1_000_000,
+        names_off: 96 + 25 + 1_000_000,
+        names_len: 2_000_000,
+        levels_off: 96 + 25 + 3_000_000,
+        levels_len: 1_000_000,
+        exprs_off: 96 + 25 + 4_000_000,
+        exprs_len: 8_000_000,
+        decls_off: 96 + 25 + 12_000_000,
+        decls_len: STAGE1_BINARY_DELTA_MAX_WIRE_BYTES - (96 + 25 + 12_000_000),
+        uleb_header_bytes: STAGE1_BINARY_DELTA_MAX_ULEB_HDR_BYTES,
+        ..valid_full
+    };
+
+    let mut vectors: Vec<(&'static str, Stage1BinaryDeltaInput, i64)> = vec![
+        ("valid nominal NLD1 delta", valid_full, 0),
+        ("valid minimal 1-decl empty-sections NLD1", min_valid, 0),
+        ("valid max-bounds 16 MiB NLD1", max_counts_valid, 0),
+    ];
+
+    // Error 2: magic / version / header_flags
+    let mut bad_magic = valid_full;
+    bad_magic.wire_magic = 0x3044_4C4E; // "NLD0"
+    vectors.push(("bad wire_magic NLD0 -> 2", bad_magic, 2));
+
+    let mut bad_ver = valid_full;
+    bad_ver.wire_version = 2;
+    vectors.push(("bad wire_version=2 -> 2", bad_ver, 2));
+
+    let mut bad_flags = valid_full;
+    bad_flags.header_flags = 1;
+    vectors.push(("non-zero header_flags=1 -> 2", bad_flags, 2));
+
+    // Error 3: ULEB128 framing bounds
+    let mut uleb_w0 = valid_full;
+    uleb_w0.max_uleb_width = 0;
+    vectors.push(("max_uleb_width=0 -> 3", uleb_w0, 3));
+
+    let mut uleb_w6 = valid_full;
+    uleb_w6.max_uleb_width = 6;
+    vectors.push(("max_uleb_width=6 -> 3", uleb_w6, 3));
+
+    let mut uleb_b4 = valid_full;
+    uleb_b4.uleb_header_bytes = 4;
+    vectors.push(("uleb_header_bytes=4 -> 3", uleb_b4, 3));
+
+    let mut uleb_b26 = valid_full;
+    uleb_b26.uleb_header_bytes = 26;
+    vectors.push(("uleb_header_bytes=26 -> 3", uleb_b26, 3));
+
+    // Error 4: strings / names bounds
+    let mut str_oob = valid_full;
+    str_oob.strings_count = STAGE1_BINARY_DELTA_MAX_STRINGS + 1;
+    vectors.push(("strings_count > 250k -> 4", str_oob, 4));
+
+    let mut nam_oob = valid_full;
+    nam_oob.names_count = STAGE1_BINARY_DELTA_MAX_NAMES + 1;
+    vectors.push(("names_count > 250k -> 4", nam_oob, 4));
+
+    // Error 5: levels / exprs bounds
+    let mut lvl_oob = valid_full;
+    lvl_oob.levels_count = STAGE1_BINARY_DELTA_MAX_LEVELS + 1;
+    vectors.push(("levels_count > 250k -> 5", lvl_oob, 5));
+
+    let mut exp_oob = valid_full;
+    exp_oob.exprs_count = STAGE1_BINARY_DELTA_MAX_EXPRS + 1;
+    vectors.push(("exprs_count > 500k -> 5", exp_oob, 5));
+
+    // Error 6: decls / recursion depth bounds
+    let mut dec_zero = valid_full;
+    dec_zero.decls_count = 0;
+    vectors.push(("decls_count=0 -> 6", dec_zero, 6));
+
+    let mut dec_oob = valid_full;
+    dec_oob.decls_count = STAGE1_BINARY_DELTA_MAX_DECLS + 1;
+    vectors.push(("decls_count > 50k -> 6", dec_oob, 6));
+
+    let mut depth_oob = valid_full;
+    depth_oob.max_recursion_depth = STAGE1_BINARY_DELTA_MAX_RECURSION_DEPTH + 1;
+    vectors.push(("max_recursion_depth > 2048 -> 6", depth_oob, 6));
+
+    // Error 7: header_len / total_wire_bytes bounds
+    let mut bad_hdr = valid_full;
+    bad_hdr.header_len_bytes = 64;
+    vectors.push(("header_len_bytes=64 != 96 -> 7", bad_hdr, 7));
+
+    let mut wire_short = valid_full;
+    wire_short.total_wire_bytes = 95;
+    vectors.push(("total_wire_bytes=95 < 96 -> 7", wire_short, 7));
+
+    let mut wire_huge = valid_full;
+    wire_huge.total_wire_bytes = STAGE1_BINARY_DELTA_MAX_WIRE_BYTES + 1;
+    vectors.push(("total_wire_bytes > 16 MiB -> 7", wire_huge, 7));
+
+    // Error 8: pre-add overflow guard (section off/len > total_wire_bytes)
+    let mut off_gt_wire = valid_full;
+    off_gt_wire.decls_off = valid_full.total_wire_bytes + 1;
+    vectors.push(("decls_off > total_wire_bytes -> 8", off_gt_wire, 8));
+
+    let mut len_gt_wire = valid_full;
+    len_gt_wire.exprs_len = valid_full.total_wire_bytes + 1;
+    vectors.push(("exprs_len > total_wire_bytes -> 8", len_gt_wire, 8));
+
+    let mut pay_gt_wire = valid_full;
+    pay_gt_wire.declared_payload_len = valid_full.total_wire_bytes + 1;
+    vectors.push((
+        "declared_payload_len > total_wire_bytes -> 8",
+        pay_gt_wire,
+        8,
+    ));
+
+    // Error 9: non-overlapping section offsets
+    let mut ov_hdr = valid_full;
+    ov_hdr.strings_off = STAGE1_BINARY_DELTA_HEADER_BYTES + valid_full.uleb_header_bytes - 1;
+    vectors.push(("strings_off overlaps header+uleb -> 9", ov_hdr, 9));
+
+    let mut ov_str_nam = valid_full;
+    ov_str_nam.names_off = valid_full.strings_off + valid_full.strings_len - 1;
+    vectors.push(("names_off overlaps strings -> 9", ov_str_nam, 9));
+
+    let mut ov_nam_lvl = valid_full;
+    ov_nam_lvl.levels_off = valid_full.names_off + valid_full.names_len - 1;
+    vectors.push(("levels_off overlaps names -> 9", ov_nam_lvl, 9));
+
+    let mut ov_lvl_exp = valid_full;
+    ov_lvl_exp.exprs_off = valid_full.levels_off + valid_full.levels_len - 1;
+    vectors.push(("exprs_off overlaps levels -> 9", ov_lvl_exp, 9));
+
+    let mut ov_exp_dec = valid_full;
+    ov_exp_dec.decls_off = valid_full.exprs_off + valid_full.exprs_len - 1;
+    vectors.push(("decls_off overlaps exprs -> 9", ov_exp_dec, 9));
+
+    let mut ov_end = valid_full;
+    ov_end.decls_len += 1;
+    vectors.push(("decls_off + decls_len > total_wire_bytes -> 9", ov_end, 9));
+
+    // Error 10: exact payload length conservation (gap, trailing byte, declared mismatch)
+    let mut trailing_byte = valid_full;
+    trailing_byte.decls_len -= 1;
+    vectors.push(("1 trailing unparsed wire byte -> 10", trailing_byte, 10));
+
+    let mut gap_between = valid_full;
+    gap_between.names_off += 4;
+    gap_between.levels_off += 4;
+    gap_between.exprs_off += 4;
+    gap_between.decls_off += 4;
+    gap_between.total_wire_bytes += 4;
+    gap_between.declared_payload_len += 4;
+    vectors.push((
+        "4-byte unparsed gap between strings and names -> 10",
+        gap_between,
+        10,
+    ));
+
+    let mut decl_pay_bad = valid_full;
+    decl_pay_bad.declared_payload_len -= 1;
+    vectors.push((
+        "declared_payload_len != total_wire - header -> 10",
+        decl_pay_bad,
+        10,
+    ));
+
+    // Errors 11..=14: base-closure BLAKE3 binding & payload digest
+    let mut zero_base = valid_full;
+    zero_base.base_closure_blake3 = [0u8; 32];
+    vectors.push(("zero base_closure_blake3 -> 11", zero_base, 11));
+
+    let mut zero_exp = valid_full;
+    zero_exp.expected_base_closure = [0u8; 32];
+    vectors.push(("zero expected_base_closure -> 12", zero_exp, 12));
+
+    let mut mismatch_lo = valid_full;
+    mismatch_lo.expected_base_closure[0] ^= 0x01;
+    vectors.push(("1-bit base-closure mismatch byte 0 -> 13", mismatch_lo, 13));
+
+    let mut mismatch_hi = valid_full;
+    mismatch_hi.expected_base_closure[31] ^= 0x80;
+    vectors.push(("1-bit base-closure mismatch byte 31 -> 13", mismatch_hi, 13));
+
+    let mut zero_pay = valid_full;
+    zero_pay.payload_blake3 = [0u8; 32];
+    vectors.push(("zero payload_blake3 -> 14", zero_pay, 14));
+
+    // Priority check: magic(2) > overlap(9) > payload_blake3(14)
+    let mut prio = valid_full;
+    prio.wire_magic = 0;
+    prio.names_off = 0;
+    prio.payload_blake3 = [0u8; 32];
+    vectors.push(("priority magic(2) > overlap(9) > payload_hash(14)", prio, 2));
+
+    for (label, input, expected_status) in &vectors {
+        let ref_out = reference_binary_delta_gate(input, 256);
+        assert_eq!(
+            ref_out.status, *expected_status,
+            "reference BinaryDeltaGate sanity: {label}"
+        );
+        let live_out = registry
+            .dispatch_stage1_binary_delta_gate(port, input)
+            .unwrap_or_else(|e| panic!("live BinaryDeltaGate dispatch failed ({label}): {e}"));
+        assert_eq!(
+            live_out, ref_out,
+            "BinaryDeltaGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw in_len boundary tests (< 256, negative, > 512 -> 1; 512 -> 0)
+    let valid_frame = encode_stage1_binary_delta(&valid_full);
+    let raw_cases: &[(&str, i64, i64, u64, u64, u64)] = &[
+        ("in_len 255 -> 1", 255, 1, 0, 0, 0),
+        ("in_len -1 -> 1", -1, 1, 0, 0, 0),
+        ("in_len 513 -> 1", 513, 1, 0, 0, 0),
+        (
+            "in_len 512 -> 0",
+            512,
+            0,
+            16,
+            128 + 256 + 32 + 1_024 + 16,
+            valid_full.declared_payload_len,
+        ),
+    ];
+    for &(label, in_len, exp_rc, exp_decls, exp_entries, exp_pay_len) in raw_cases {
+        let mut out = [0u8; 512];
+        let mut inp = [0u8; 512];
+        inp[..256].copy_from_slice(&valid_frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len,
+            arg: 0,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::BinaryDeltaGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw BinaryDeltaGate call ({label}): {e}"));
+        assert_eq!(rc, exp_rc, "raw BinaryDeltaGate status mismatch ({label})");
+        assert_eq!(
+            u64::from_le_bytes(out[0..8].try_into().expect("8B decls_count")),
+            exp_decls,
+            "raw BinaryDeltaGate decls_count mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().expect("8B total_table_entries")),
+            exp_entries,
+            "raw BinaryDeltaGate total_table_entries mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[16..24].try_into().expect("8B declared_payload_len")),
+            exp_pay_len,
+            "raw BinaryDeltaGate declared_payload_len mismatch ({label})"
+        );
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
 #[test]
 fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     let fx = Stage1CutoverFixture::get();
@@ -6102,7 +7087,7 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     assert_eq!(tamper_err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
     assert_eq!(port.active_rx_region_count(), 0);
 
-    // 1. Admit & RX-seal ALL 16 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
+    // 1. Admit & RX-seal ALL 18 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
     let cic_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
     let npkg_handle = admit_packaged_kernel(fx, &mut port, &fx.npkg_v3_hdr);
     let nld1_handle = admit_packaged_kernel(fx, &mut port, &fx.nld1_hdr);
@@ -6119,6 +7104,8 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     let receipt_quorum_handle = admit_packaged_kernel(fx, &mut port, &fx.receipt_quorum_v1);
     let pilot_binding_handle = admit_packaged_kernel(fx, &mut port, &fx.pilot_binding_v1);
     let os_roles_handle = admit_packaged_kernel(fx, &mut port, &fx.os_roles_v1);
+    let claim_registry_handle = admit_packaged_kernel(fx, &mut port, &fx.claim_registry_v1);
+    let binary_delta_handle = admit_packaged_kernel(fx, &mut port, &fx.binary_delta_v1);
 
     assert_eq!(cic_handle.symbol_size_bytes(), fx.cic_v1.exec_bytes.len());
     assert_eq!(
@@ -6181,7 +7168,15 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         os_roles_handle.symbol_size_bytes(),
         fx.os_roles_v1.exec_bytes.len()
     );
-    assert_eq!(port.active_rx_region_count(), 16);
+    assert_eq!(
+        claim_registry_handle.symbol_size_bytes(),
+        fx.claim_registry_v1.exec_bytes.len()
+    );
+    assert_eq!(
+        binary_delta_handle.symbol_size_bytes(),
+        fx.binary_delta_v1.exec_bytes.len()
+    );
+    assert_eq!(port.active_rx_region_count(), 18);
 
     registry
         .install_verified(cic_handle)
@@ -6231,7 +7226,13 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     registry
         .install_verified(os_roles_handle)
         .expect("install Stage-1 OsRolesGate");
-    assert_eq!(registry.installed_count(), 16);
+    registry
+        .install_verified(claim_registry_handle)
+        .expect("install Stage-1 ClaimRegistryGate");
+    registry
+        .install_verified(binary_delta_handle)
+        .expect("install Stage-1 BinaryDeltaGate");
+    assert_eq!(registry.installed_count(), 18);
 
     // 2. Live sealed RX native x86-64 execution of Kernel #1: `CicPolicyGate`
     //    100% parity against Verus `noble_pcc_elf_core::tcb_parsers::lean_kernel_policy_core`.
@@ -6560,6 +7561,32 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         fx.os_roles_v2_regalloc.stack_bound_bytes,
         os_roles_vec_count
     );
+
+    // 18. Live sealed RX native x86-64 execution of Kernel #17: `ClaimRegistryGate`
+    //     100% parity across all positive + all 14 distinct fail-closed error codes (1..=14).
+    let claim_registry_vec_count = verify_all_claim_registry_gate_vectors(&registry, &port);
+    assert!(claim_registry_vec_count >= 35);
+    eprintln!(
+        "[stage1-cutover] tcb_claim_registry_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
+        fx.claim_registry_v1.exec_bytes.len(),
+        fx.claim_registry_v1.stack_bound_bytes,
+        fx.claim_registry_v2_regalloc.exec_bytes.len(),
+        fx.claim_registry_v2_regalloc.stack_bound_bytes,
+        claim_registry_vec_count
+    );
+
+    // 19. Live sealed RX native x86-64 execution of Kernel #18: `BinaryDeltaGate`
+    //     100% parity across all positive + all 14 distinct fail-closed error codes (1..=14).
+    let binary_delta_vec_count = verify_all_binary_delta_gate_vectors(&registry, &port);
+    assert!(binary_delta_vec_count >= 35);
+    eprintln!(
+        "[stage1-cutover] tcb_binary_delta_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
+        fx.binary_delta_v1.exec_bytes.len(),
+        fx.binary_delta_v1.stack_bound_bytes,
+        fx.binary_delta_v2_regalloc.exec_bytes.len(),
+        fx.binary_delta_v2_regalloc.stack_bound_bytes,
+        binary_delta_vec_count
+    );
 }
 
 #[test]
@@ -6568,7 +7595,7 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
     let mut port = NativeX86Stage1Port::new(256 * 1024);
     let mut registry = Stage1SelfHostedTcbRegistry::new();
 
-    // 1. All 16 typed dispatchers MUST fail closed with `E_STAGE1_TCB_KERNEL_NOT_ADMITTED`
+    // 1. All 18 typed dispatchers MUST fail closed with `E_STAGE1_TCB_KERNEL_NOT_ADMITTED`
     //    on an empty registry (ZERO Rust fallback!).
     let empty_pod = [0u8; 128];
     let cic_err = registry
@@ -6659,6 +7686,16 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
         .dispatch_stage1_os_roles_gate(&port, &valid_os_roles_input(true, true))
         .expect_err("unadmitted OsRolesGate must fail closed");
     assert_eq!(os_roles_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let claim_registry_err = registry
+        .dispatch_stage1_claim_registry_gate(&port, &valid_claim_registry_input(true, true))
+        .expect_err("unadmitted ClaimRegistryGate must fail closed");
+    assert_eq!(claim_registry_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let binary_delta_err = registry
+        .dispatch_stage1_binary_delta_gate(&port, &valid_binary_delta_input())
+        .expect_err("unadmitted BinaryDeltaGate must fail closed");
+    assert_eq!(binary_delta_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
 
     // 2. Stage-0 admit & install `CicPolicyGate` v1 (baseline x86-64), verify all vectors live.
     let v1_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
@@ -7296,6 +8333,38 @@ fn stage0_os_roles_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
         verify_all_os_roles_gate_vectors,
         |reg, port| {
             reg.dispatch_stage1_os_roles_gate(port, &valid_os_roles_input(true, true))
+                .map(|_| ())
+        },
+    );
+}
+
+#[test]
+fn stage0_claim_registry_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    assert_1bit_tamper_refusal_and_hotswap(
+        fx,
+        &fx.claim_registry_v1,
+        &fx.claim_registry_v2_regalloc,
+        0x7F,
+        verify_all_claim_registry_gate_vectors,
+        |reg, port| {
+            reg.dispatch_stage1_claim_registry_gate(port, &valid_claim_registry_input(true, true))
+                .map(|_| ())
+        },
+    );
+}
+
+#[test]
+fn stage0_binary_delta_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    assert_1bit_tamper_refusal_and_hotswap(
+        fx,
+        &fx.binary_delta_v1,
+        &fx.binary_delta_v2_regalloc,
+        0x81,
+        verify_all_binary_delta_gate_vectors,
+        |reg, port| {
+            reg.dispatch_stage1_binary_delta_gate(port, &valid_binary_delta_input())
                 .map(|_| ())
         },
     );

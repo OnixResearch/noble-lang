@@ -6,7 +6,8 @@
 //! `lms_envelope_gate`, `nssa_definit_gate`, `utf8_validate`, `elf_pvh_gate`, `wx_seal_gate`,
 //! `manifest_pin_gate`, `linked_subsumption_gate`, `option_b_custody_gate`,
 //! `resource_bound_gate`, `sandbox_policy_gate`, `wasm_t2_admit_gate`,
-//! `receipt_quorum_gate`, `pilot_binding_gate`, `os_roles_gate`) strictly from
+//! `receipt_quorum_gate`, `pilot_binding_gate`, `os_roles_gate`, `claim_registry_gate`,
+//! `binary_delta_gate`) strictly from
 //! `.npkg` v3 packages admitted and RX-sealed through Stage 0's single audited
 //! [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
 //! [`crate::npkg_v3::seal_admitted_npkg_v3_rx`] funnels.
@@ -314,6 +315,60 @@ pub const STAGE1_OS_ROLES_MAX_FRAME_BYTES: u32 = 65_536;
 pub const STAGE1_OS_ROLES_MAX_CALLEE_COUNT: u32 = 32;
 pub const STAGE1_OS_ROLES_MAX_CALL_DEPTH: u32 = 16;
 
+/// Fixed byte length of a serialized Stage-1 claim-registry frame (`%inp[0..256)`).
+pub const STAGE1_CLAIM_REGISTRY_FRAME_BYTES: usize = 256;
+
+/// Canonical `noble-claim-record/v2` schema version enforced by `tcb_claim_registry_gate`.
+pub const STAGE1_CLAIM_REGISTRY_SCHEMA_V2: u32 = 2;
+
+/// Canonical closed `ClaimKind` tags (`1..=5`) enforced by `tcb_claim_registry_gate`.
+pub const STAGE1_CLAIM_KIND_MODEL_THEOREM: u32 = 1;
+pub const STAGE1_CLAIM_KIND_SOURCE_PROPERTY: u32 = 2;
+pub const STAGE1_CLAIM_KIND_BYTE_REFINEMENT: u32 = 3;
+pub const STAGE1_CLAIM_KIND_IMAGE_COMPOSITION: u32 = 4;
+pub const STAGE1_CLAIM_KIND_OBSERVED_RUN: u32 = 5;
+
+/// Canonical claim provenance ladder ranks (`1..=3`) enforced by `tcb_claim_registry_gate`.
+pub const STAGE1_CLAIM_PROV_OBSERVED_ONLY: u32 = 1;
+pub const STAGE1_CLAIM_PROV_ASSUMED: u32 = 2;
+pub const STAGE1_CLAIM_PROV_MECHANICALLY_CHECKED: u32 = 3;
+
+/// Canonical DAG acyclicity violation bitmasks for `tcb_claim_registry_gate` (`0` = acyclic).
+pub const STAGE1_CLAIM_DAG_SELF_DEP_BIT: u32 = 0x01;
+pub const STAGE1_CLAIM_DAG_CYCLE_BIT: u32 = 0x02;
+pub const STAGE1_CLAIM_DAG_MISSING_DEP_BIT: u32 = 0x04;
+
+/// Canonical Vermilion zero-SMT discharge boundary bitmasks for `tcb_claim_registry_gate`.
+pub const STAGE1_CLAIM_VERMILION_ZERO_SMT_BIT: u32 = 0x01;
+pub const STAGE1_CLAIM_VERMILION_Z3_INVOKED_BIT: u32 = 0x02;
+pub const STAGE1_CLAIM_VERMILION_ALL_VERIFIED_BIT: u32 = 0x04;
+pub const STAGE1_CLAIM_VERMILION_VALID_MASK: u32 = 0x07;
+
+/// Hard upper bounds enforced by `tcb_claim_registry_gate`.
+pub const STAGE1_CLAIM_MAX_VERSION: u32 = 65_535;
+pub const STAGE1_CLAIM_MAX_DEPS: u32 = 64;
+pub const STAGE1_CLAIM_MAX_NODES: u32 = 4_096;
+pub const STAGE1_CLAIM_MAX_DAG_DEPTH: u32 = 64;
+pub const STAGE1_CLAIM_MAX_OBLIGATIONS: u64 = 1_000_000;
+
+/// Fixed byte length of a serialized Stage-1 `NLD1` binary-delta frame (`%inp[0..256)`).
+pub const STAGE1_BINARY_DELTA_FRAME_BYTES: usize = 256;
+
+/// Canonical `NLD1` binary-delta wire magic (`"NLD1"` LE) & version constants.
+pub const STAGE1_BINARY_DELTA_MAGIC_LE: u32 = 0x3144_4C4E;
+pub const STAGE1_BINARY_DELTA_VERSION_V1: u32 = 1;
+pub const STAGE1_BINARY_DELTA_HEADER_BYTES: u64 = 96;
+pub const STAGE1_BINARY_DELTA_MAX_WIRE_BYTES: u64 = 16 * 1024 * 1024;
+pub const STAGE1_BINARY_DELTA_MAX_ULEB_WIDTH: u32 = 5;
+pub const STAGE1_BINARY_DELTA_MIN_ULEB_HDR_BYTES: u64 = 5;
+pub const STAGE1_BINARY_DELTA_MAX_ULEB_HDR_BYTES: u64 = 25;
+pub const STAGE1_BINARY_DELTA_MAX_STRINGS: u32 = 250_000;
+pub const STAGE1_BINARY_DELTA_MAX_NAMES: u32 = 250_000;
+pub const STAGE1_BINARY_DELTA_MAX_LEVELS: u32 = 250_000;
+pub const STAGE1_BINARY_DELTA_MAX_EXPRS: u32 = 500_000;
+pub const STAGE1_BINARY_DELTA_MAX_DECLS: u32 = 50_000;
+pub const STAGE1_BINARY_DELTA_MAX_RECURSION_DEPTH: u32 = 2_048;
+
 /// Closed set of Stage-1 self-hosted TCB kernel roles dispatched from `.npkg` v3 packages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stage1TcbRole {
@@ -337,11 +392,13 @@ pub enum Stage1TcbRole {
     ReceiptQuorumGate,
     PilotBindingGate,
     OsRolesGate,
+    ClaimRegistryGate,
+    BinaryDeltaGate,
 }
 
 impl Stage1TcbRole {
     /// Exhaustive list of all Stage-1 TCB kernel roles.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::LmsCtRootEq,
         Self::Blake3Compress,
         Self::KeccakF1600Perm,
@@ -362,6 +419,8 @@ impl Stage1TcbRole {
         Self::ReceiptQuorumGate,
         Self::PilotBindingGate,
         Self::OsRolesGate,
+        Self::ClaimRegistryGate,
+        Self::BinaryDeltaGate,
     ];
 
     /// Canonical Verus `stage1_boot_core` role id in `1..=5`.
@@ -382,7 +441,9 @@ impl Stage1TcbRole {
             | Self::WasmT2AdmitGate
             | Self::ReceiptQuorumGate
             | Self::PilotBindingGate
-            | Self::OsRolesGate => 1,
+            | Self::OsRolesGate
+            | Self::ClaimRegistryGate
+            | Self::BinaryDeltaGate => 1,
             Self::Nld1HeaderCheck => 2,
             Self::CicPolicyGate => 3,
             Self::LmsEnvelopeGate => 4,
@@ -413,6 +474,8 @@ impl Stage1TcbRole {
             Self::ReceiptQuorumGate => "receipt_quorum_gate",
             Self::PilotBindingGate => "pilot_binding_gate",
             Self::OsRolesGate => "os_roles_gate",
+            Self::ClaimRegistryGate => "claim_registry_gate",
+            Self::BinaryDeltaGate => "binary_delta_gate",
         }
     }
 
@@ -439,6 +502,8 @@ impl Stage1TcbRole {
             Self::ReceiptQuorumGate => "receipt_quorum_gate_exec",
             Self::PilotBindingGate => "pilot_binding_gate_exec",
             Self::OsRolesGate => "os_roles_gate_exec",
+            Self::ClaimRegistryGate => "claim_registry_gate_exec",
+            Self::BinaryDeltaGate => "binary_delta_gate_exec",
         }
     }
 }
@@ -1417,6 +1482,224 @@ pub struct Stage1OsRolesSummary {
 }
 
 impl Stage1OsRolesSummary {
+    pub const fn is_valid(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Typed binary claim-registry DAG acyclicity, version/provenance monotonicity, 4-layer digest
+/// binding & Vermilion zero-SMT discharge boundary input for [`encode_stage1_claim_registry`] and
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_claim_registry_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1ClaimRegistryInput {
+    pub registry_schema_v2: u32,
+    pub claim_kind_tag: u32,
+    pub old_version: u32,
+    pub new_version: u32,
+    pub old_provenance_rank: u32,
+    pub new_provenance_rank: u32,
+    pub dep_min_provenance_rank: u32,
+    pub dag_flags: u32,
+    pub node_topo_rank: u32,
+    pub max_dep_topo_rank: u32,
+    pub dep_count: u32,
+    pub total_node_count: u32,
+    pub dag_depth: u32,
+    pub vermilion_flags: u32,
+    pub vermilion_total_obligations: u64,
+    pub vermilion_passed_obligations: u64,
+    pub vermilion_zero_smt_modules: u64,
+    pub claim_id: [u8; 32],
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub artifact_blake3: [u8; 32],
+    pub dep_closure_blake3: [u8; 32],
+}
+
+/// Encodes a [`Stage1ClaimRegistryInput`] into the deterministic 256-byte binary layout expected
+/// by `kernels/verify/tcb_claim_registry_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_claim_registry(
+    input: &Stage1ClaimRegistryInput,
+) -> [u8; STAGE1_CLAIM_REGISTRY_FRAME_BYTES] {
+    let Stage1ClaimRegistryInput {
+        registry_schema_v2,
+        claim_kind_tag,
+        old_version,
+        new_version,
+        old_provenance_rank,
+        new_provenance_rank,
+        dep_min_provenance_rank,
+        dag_flags,
+        node_topo_rank,
+        max_dep_topo_rank,
+        dep_count,
+        total_node_count,
+        dag_depth,
+        vermilion_flags,
+        vermilion_total_obligations,
+        vermilion_passed_obligations,
+        vermilion_zero_smt_modules,
+        claim_id,
+        spec_id,
+        contract_id,
+        artifact_blake3,
+        dep_closure_blake3,
+    } = *input;
+    let mut out = [0u8; STAGE1_CLAIM_REGISTRY_FRAME_BYTES];
+    out[0..4].copy_from_slice(&registry_schema_v2.to_le_bytes());
+    out[4..8].copy_from_slice(&claim_kind_tag.to_le_bytes());
+    out[8..12].copy_from_slice(&old_version.to_le_bytes());
+    out[12..16].copy_from_slice(&new_version.to_le_bytes());
+    out[16..20].copy_from_slice(&old_provenance_rank.to_le_bytes());
+    out[20..24].copy_from_slice(&new_provenance_rank.to_le_bytes());
+    out[24..28].copy_from_slice(&dep_min_provenance_rank.to_le_bytes());
+    out[28..32].copy_from_slice(&dag_flags.to_le_bytes());
+    out[32..36].copy_from_slice(&node_topo_rank.to_le_bytes());
+    out[36..40].copy_from_slice(&max_dep_topo_rank.to_le_bytes());
+    out[40..44].copy_from_slice(&dep_count.to_le_bytes());
+    out[44..48].copy_from_slice(&total_node_count.to_le_bytes());
+    out[48..52].copy_from_slice(&dag_depth.to_le_bytes());
+    out[52..56].copy_from_slice(&vermilion_flags.to_le_bytes());
+    out[56..64].copy_from_slice(&vermilion_total_obligations.to_le_bytes());
+    out[64..72].copy_from_slice(&vermilion_passed_obligations.to_le_bytes());
+    out[72..80].copy_from_slice(&vermilion_zero_smt_modules.to_le_bytes());
+    out[96..128].copy_from_slice(&claim_id);
+    out[128..160].copy_from_slice(&spec_id);
+    out[160..192].copy_from_slice(&contract_id);
+    out[192..224].copy_from_slice(&artifact_blake3);
+    out[224..256].copy_from_slice(&dep_closure_blake3);
+    out
+}
+
+/// Structured claim-registry verdict decoded from `%out[0..24)` of the Stage-1
+/// `tcb_claim_registry_gate` `.nssa` kernel via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_claim_registry_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1ClaimRegistrySummary {
+    pub status: i64,
+    pub total_node_count: u64,
+    pub dep_count: u64,
+    pub vermilion_passed_obligations: u64,
+}
+
+impl Stage1ClaimRegistrySummary {
+    pub const fn is_valid(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Typed binary `NLD1` binary-delta wire framing, bounded ULEB128 section counts, non-overlapping
+/// section offsets, base-closure BLAKE3 binding & exact payload length conservation input for
+/// [`encode_stage1_binary_delta`] and
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_binary_delta_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1BinaryDeltaInput {
+    pub wire_magic: u32,
+    pub wire_version: u32,
+    pub header_flags: u32,
+    pub max_uleb_width: u32,
+    pub strings_count: u32,
+    pub names_count: u32,
+    pub levels_count: u32,
+    pub exprs_count: u32,
+    pub decls_count: u32,
+    pub max_recursion_depth: u32,
+    pub header_len_bytes: u64,
+    pub total_wire_bytes: u64,
+    pub declared_payload_len: u64,
+    pub strings_off: u64,
+    pub strings_len: u64,
+    pub names_off: u64,
+    pub names_len: u64,
+    pub levels_off: u64,
+    pub levels_len: u64,
+    pub exprs_off: u64,
+    pub exprs_len: u64,
+    pub decls_off: u64,
+    pub decls_len: u64,
+    pub uleb_header_bytes: u64,
+    pub base_closure_blake3: [u8; 32],
+    pub expected_base_closure: [u8; 32],
+    pub payload_blake3: [u8; 32],
+}
+
+/// Encodes a [`Stage1BinaryDeltaInput`] into the deterministic 256-byte binary layout expected
+/// by `kernels/verify/tcb_binary_delta_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_binary_delta(
+    input: &Stage1BinaryDeltaInput,
+) -> [u8; STAGE1_BINARY_DELTA_FRAME_BYTES] {
+    let Stage1BinaryDeltaInput {
+        wire_magic,
+        wire_version,
+        header_flags,
+        max_uleb_width,
+        strings_count,
+        names_count,
+        levels_count,
+        exprs_count,
+        decls_count,
+        max_recursion_depth,
+        header_len_bytes,
+        total_wire_bytes,
+        declared_payload_len,
+        strings_off,
+        strings_len,
+        names_off,
+        names_len,
+        levels_off,
+        levels_len,
+        exprs_off,
+        exprs_len,
+        decls_off,
+        decls_len,
+        uleb_header_bytes,
+        base_closure_blake3,
+        expected_base_closure,
+        payload_blake3,
+    } = *input;
+    let mut out = [0u8; STAGE1_BINARY_DELTA_FRAME_BYTES];
+    out[0..4].copy_from_slice(&wire_magic.to_le_bytes());
+    out[4..8].copy_from_slice(&wire_version.to_le_bytes());
+    out[8..12].copy_from_slice(&header_flags.to_le_bytes());
+    out[12..16].copy_from_slice(&max_uleb_width.to_le_bytes());
+    out[16..20].copy_from_slice(&strings_count.to_le_bytes());
+    out[20..24].copy_from_slice(&names_count.to_le_bytes());
+    out[24..28].copy_from_slice(&levels_count.to_le_bytes());
+    out[28..32].copy_from_slice(&exprs_count.to_le_bytes());
+    out[32..36].copy_from_slice(&decls_count.to_le_bytes());
+    out[36..40].copy_from_slice(&max_recursion_depth.to_le_bytes());
+    out[40..48].copy_from_slice(&header_len_bytes.to_le_bytes());
+    out[48..56].copy_from_slice(&total_wire_bytes.to_le_bytes());
+    out[56..64].copy_from_slice(&declared_payload_len.to_le_bytes());
+    out[64..72].copy_from_slice(&strings_off.to_le_bytes());
+    out[72..80].copy_from_slice(&strings_len.to_le_bytes());
+    out[80..88].copy_from_slice(&names_off.to_le_bytes());
+    out[88..96].copy_from_slice(&names_len.to_le_bytes());
+    out[96..104].copy_from_slice(&levels_off.to_le_bytes());
+    out[104..112].copy_from_slice(&levels_len.to_le_bytes());
+    out[112..120].copy_from_slice(&exprs_off.to_le_bytes());
+    out[120..128].copy_from_slice(&exprs_len.to_le_bytes());
+    out[128..136].copy_from_slice(&decls_off.to_le_bytes());
+    out[136..144].copy_from_slice(&decls_len.to_le_bytes());
+    out[144..152].copy_from_slice(&uleb_header_bytes.to_le_bytes());
+    out[160..192].copy_from_slice(&base_closure_blake3);
+    out[192..224].copy_from_slice(&expected_base_closure);
+    out[224..256].copy_from_slice(&payload_blake3);
+    out
+}
+
+/// Structured `NLD1` binary-delta verdict decoded from `%out[0..24)` of the Stage-1
+/// `tcb_binary_delta_gate` `.nssa` kernel via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_binary_delta_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1BinaryDeltaSummary {
+    pub status: i64,
+    pub decls_count: u64,
+    pub total_table_entries: u64,
+    pub declared_payload_len: u64,
+}
+
+impl Stage1BinaryDeltaSummary {
     pub const fn is_valid(&self) -> bool {
         self.status == 0
     }
@@ -2750,6 +3033,54 @@ impl Stage1SelfHostedTcbRegistry {
             total_arity,
             callee_count,
             defined_mask,
+        })
+    }
+
+    /// Dispatches the Stage-0-admitted `ClaimRegistryGate` `.nssa` kernel
+    /// (`tcb_claim_registry_gate`) over a typed [`Stage1ClaimRegistryInput`] strictly under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback, routed through Verus
+    /// `stage1_boot_core`).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%inp` immutability after sealed RX execution, and returns
+    /// [`Stage1ClaimRegistrySummary`] decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_claim_registry_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1ClaimRegistryInput,
+    ) -> Result<Stage1ClaimRegistrySummary, EmbedError> {
+        let frame = encode_stage1_claim_registry(input);
+        let (status, total_node_count, dep_count, vermilion_passed_obligations) =
+            self.dispatch_out512_in512_gate(Stage1TcbRole::ClaimRegistryGate, port, &frame)?;
+        Ok(Stage1ClaimRegistrySummary {
+            status,
+            total_node_count,
+            dep_count,
+            vermilion_passed_obligations,
+        })
+    }
+
+    /// Dispatches the Stage-0-admitted `BinaryDeltaGate` `.nssa` kernel
+    /// (`tcb_binary_delta_gate`) over a typed [`Stage1BinaryDeltaInput`] strictly under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback, routed through Verus
+    /// `stage1_boot_core`).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%inp` immutability after sealed RX execution, and returns
+    /// [`Stage1BinaryDeltaSummary`] decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_binary_delta_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1BinaryDeltaInput,
+    ) -> Result<Stage1BinaryDeltaSummary, EmbedError> {
+        let frame = encode_stage1_binary_delta(input);
+        let (status, decls_count, total_table_entries, declared_payload_len) =
+            self.dispatch_out512_in512_gate(Stage1TcbRole::BinaryDeltaGate, port, &frame)?;
+        Ok(Stage1BinaryDeltaSummary {
+            status,
+            decls_count,
+            total_table_entries,
+            declared_payload_len,
         })
     }
 }

@@ -39,21 +39,30 @@ use noble_embed::spec_hotswap::{
     E_EXEC_MEM_ALREADY_REVOKED,
 };
 use noble_embed::stage1_store_boot::{
-    admit_stage1_tcb_kernel, encode_stage1_lms_envelope, encode_stage1_nssa_definit,
-    encode_stage1_os_roles, encode_stage1_pilot_binding, encode_stage1_receipt_quorum,
-    encode_stage1_resource_bound, encode_stage1_sandbox_policy, encode_stage1_wasm_t2_admit,
-    Stage1CallArgs, Stage1DispatchPolicy, Stage1ElfPvhSummary, Stage1LmsEnvelopeInput,
-    Stage1NssaDefInitInput, Stage1OsRolesInput, Stage1PilotBindingInput, Stage1ReceiptQuorumInput,
-    Stage1ResourceBoundInput, Stage1SandboxPolicyInput, Stage1SealedExec4ArgPort,
-    Stage1SelfHostedTcbRegistry, Stage1TcbRole, Stage1WasmT2AdmitInput,
+    admit_stage1_tcb_kernel, encode_stage1_binary_delta, encode_stage1_claim_registry,
+    encode_stage1_lms_envelope, encode_stage1_nssa_definit, encode_stage1_os_roles,
+    encode_stage1_pilot_binding, encode_stage1_receipt_quorum, encode_stage1_resource_bound,
+    encode_stage1_sandbox_policy, encode_stage1_wasm_t2_admit, Stage1BinaryDeltaInput,
+    Stage1CallArgs, Stage1ClaimRegistryInput, Stage1DispatchPolicy, Stage1ElfPvhSummary,
+    Stage1LmsEnvelopeInput, Stage1NssaDefInitInput, Stage1OsRolesInput, Stage1PilotBindingInput,
+    Stage1ReceiptQuorumInput, Stage1ResourceBoundInput, Stage1SandboxPolicyInput,
+    Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole, Stage1WasmT2AdmitInput,
     E_STAGE1_TCB_INPUT_TOO_LARGE, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
-    E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_NSSA_DEFINIT_MAGIC,
-    STAGE1_OPTION_B_NANODA_STACK_BYTES, STAGE1_OS_ROLES_DMA_COPY_OUT_VALIDATED_BIT,
-    STAGE1_OS_ROLES_DMA_DOUBLE_FETCH_BIT, STAGE1_OS_ROLES_DMA_VOLATILE_BIT,
-    STAGE1_OS_ROLES_MAX_CALLEE_COUNT, STAGE1_OS_ROLES_MAX_CALL_DEPTH,
-    STAGE1_OS_ROLES_MAX_FRAME_BYTES, STAGE1_OS_ROLES_PERMIT_AUTHORITY_BOUND_BIT,
-    STAGE1_OS_ROLES_PERMIT_CONSUMES_BIT, STAGE1_OS_ROLES_SCHEMA_V2, STAGE1_PILOT_BINDING_SCHEMA_V1,
-    STAGE1_PILOT_ISA_WASM32, STAGE1_PILOT_ISA_X86_64, STAGE1_PILOT_PROFILE_PORTABLE_WASM_T2,
+    E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_BINARY_DELTA_HEADER_BYTES,
+    STAGE1_BINARY_DELTA_MAGIC_LE, STAGE1_BINARY_DELTA_MAX_DECLS, STAGE1_BINARY_DELTA_MAX_EXPRS,
+    STAGE1_BINARY_DELTA_MAX_LEVELS, STAGE1_BINARY_DELTA_MAX_NAMES,
+    STAGE1_BINARY_DELTA_MAX_RECURSION_DEPTH, STAGE1_BINARY_DELTA_MAX_STRINGS,
+    STAGE1_BINARY_DELTA_MAX_ULEB_WIDTH, STAGE1_BINARY_DELTA_VERSION_V1, STAGE1_CLAIM_DAG_CYCLE_BIT,
+    STAGE1_CLAIM_KIND_BYTE_REFINEMENT, STAGE1_CLAIM_PROV_MECHANICALLY_CHECKED,
+    STAGE1_CLAIM_REGISTRY_SCHEMA_V2, STAGE1_CLAIM_VERMILION_ALL_VERIFIED_BIT,
+    STAGE1_CLAIM_VERMILION_Z3_INVOKED_BIT, STAGE1_CLAIM_VERMILION_ZERO_SMT_BIT,
+    STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_NSSA_DEFINIT_MAGIC, STAGE1_OPTION_B_NANODA_STACK_BYTES,
+    STAGE1_OS_ROLES_DMA_COPY_OUT_VALIDATED_BIT, STAGE1_OS_ROLES_DMA_DOUBLE_FETCH_BIT,
+    STAGE1_OS_ROLES_DMA_VOLATILE_BIT, STAGE1_OS_ROLES_MAX_CALLEE_COUNT,
+    STAGE1_OS_ROLES_MAX_CALL_DEPTH, STAGE1_OS_ROLES_MAX_FRAME_BYTES,
+    STAGE1_OS_ROLES_PERMIT_AUTHORITY_BOUND_BIT, STAGE1_OS_ROLES_PERMIT_CONSUMES_BIT,
+    STAGE1_OS_ROLES_SCHEMA_V2, STAGE1_PILOT_BINDING_SCHEMA_V1, STAGE1_PILOT_ISA_WASM32,
+    STAGE1_PILOT_ISA_X86_64, STAGE1_PILOT_PROFILE_PORTABLE_WASM_T2,
     STAGE1_PILOT_PROFILE_RTL_HARDWARE, STAGE1_PILOT_PROFILE_STATIC_PVH,
     STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE, STAGE1_PILOT_REQUIRED_RESIDUAL_T1_RTL,
     STAGE1_PILOT_REQUIRED_RESIDUAL_T2_WASM, STAGE1_PILOT_TIER_T1_NATIVE_BYTES,
@@ -875,6 +884,42 @@ fn make_os_roles_vector(
     in_len: i64,
 ) -> DstVector {
     let encoded = encode_stage1_os_roles(input);
+    let mut io = vec![0u8; io_len];
+    let copy_len = encoded.len().min(io_len);
+    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op: in_len,
+        arg: 0,
+    }
+}
+
+fn make_claim_registry_vector(
+    ctx_len: usize,
+    io_len: usize,
+    input: &Stage1ClaimRegistryInput,
+    in_len: i64,
+) -> DstVector {
+    let encoded = encode_stage1_claim_registry(input);
+    let mut io = vec![0u8; io_len];
+    let copy_len = encoded.len().min(io_len);
+    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op: in_len,
+        arg: 0,
+    }
+}
+
+fn make_binary_delta_vector(
+    ctx_len: usize,
+    io_len: usize,
+    input: &Stage1BinaryDeltaInput,
+    in_len: i64,
+) -> DstVector {
+    let encoded = encode_stage1_binary_delta(input);
     let mut io = vec![0u8; io_len];
     let copy_len = encoded.len().min(io_len);
     io[..copy_len].copy_from_slice(&encoded[..copy_len]);
@@ -1837,6 +1882,93 @@ fn generate_chaoscontrol_dst_vectors(
             bad_sw.sw_import_id = [0u8; 32];
             vectors.push(make_os_roles_vector(ctx_len, io_len, &bad_sw, 256));
         }
+        Stage1TcbRole::ClaimRegistryGate => {
+            let valid_cr = Stage1ClaimRegistryInput {
+                registry_schema_v2: STAGE1_CLAIM_REGISTRY_SCHEMA_V2,
+                claim_kind_tag: STAGE1_CLAIM_KIND_BYTE_REFINEMENT,
+                old_version: 2,
+                new_version: 3,
+                old_provenance_rank: STAGE1_CLAIM_PROV_MECHANICALLY_CHECKED,
+                new_provenance_rank: STAGE1_CLAIM_PROV_MECHANICALLY_CHECKED,
+                dep_min_provenance_rank: STAGE1_CLAIM_PROV_MECHANICALLY_CHECKED,
+                dag_flags: 0,
+                node_topo_rank: 12,
+                max_dep_topo_rank: 9,
+                dep_count: 4,
+                total_node_count: 32,
+                dag_depth: 5,
+                vermilion_flags: STAGE1_CLAIM_VERMILION_ZERO_SMT_BIT
+                    | STAGE1_CLAIM_VERMILION_ALL_VERIFIED_BIT,
+                vermilion_total_obligations: 5_477,
+                vermilion_passed_obligations: 5_477,
+                vermilion_zero_smt_modules: 61,
+                claim_id: [0x11u8; 32],
+                spec_id: [0x22u8; 32],
+                contract_id: [0x33u8; 32],
+                artifact_blake3: [0x44u8; 32],
+                dep_closure_blake3: [0x55u8; 32],
+            };
+            vectors.push(make_claim_registry_vector(ctx_len, io_len, &valid_cr, 256));
+            vectors.push(make_claim_registry_vector(ctx_len, io_len, &valid_cr, 255));
+            let mut bad_cycle = valid_cr;
+            bad_cycle.dag_flags = STAGE1_CLAIM_DAG_CYCLE_BIT;
+            vectors.push(make_claim_registry_vector(ctx_len, io_len, &bad_cycle, 256));
+            let mut bad_topo = valid_cr;
+            bad_topo.max_dep_topo_rank = bad_topo.node_topo_rank;
+            vectors.push(make_claim_registry_vector(ctx_len, io_len, &bad_topo, 256));
+            let mut bad_z3 = valid_cr;
+            bad_z3.vermilion_flags |= STAGE1_CLAIM_VERMILION_Z3_INVOKED_BIT;
+            vectors.push(make_claim_registry_vector(ctx_len, io_len, &bad_z3, 256));
+            let mut bad_claim = valid_cr;
+            bad_claim.claim_id = [0u8; 32];
+            vectors.push(make_claim_registry_vector(ctx_len, io_len, &bad_claim, 256));
+        }
+        Stage1TcbRole::BinaryDeltaGate => {
+            let base = [0xAAu8; 32];
+            let valid_bd = Stage1BinaryDeltaInput {
+                wire_magic: STAGE1_BINARY_DELTA_MAGIC_LE,
+                wire_version: STAGE1_BINARY_DELTA_VERSION_V1,
+                header_flags: 0,
+                max_uleb_width: STAGE1_BINARY_DELTA_MAX_ULEB_WIDTH,
+                strings_count: 128,
+                names_count: 256,
+                levels_count: 32,
+                exprs_count: 1_024,
+                decls_count: 16,
+                max_recursion_depth: 64,
+                header_len_bytes: STAGE1_BINARY_DELTA_HEADER_BYTES,
+                total_wire_bytes: 96 + 10 + 128 + 256 + 64 + 1_024 + 512,
+                declared_payload_len: 10 + 128 + 256 + 64 + 1_024 + 512,
+                strings_off: 106,
+                strings_len: 128,
+                names_off: 234,
+                names_len: 256,
+                levels_off: 490,
+                levels_len: 64,
+                exprs_off: 554,
+                exprs_len: 1_024,
+                decls_off: 1_578,
+                decls_len: 512,
+                uleb_header_bytes: 10,
+                base_closure_blake3: base,
+                expected_base_closure: base,
+                payload_blake3: [0xBBu8; 32],
+            };
+            vectors.push(make_binary_delta_vector(ctx_len, io_len, &valid_bd, 256));
+            vectors.push(make_binary_delta_vector(ctx_len, io_len, &valid_bd, 255));
+            let mut bad_magic = valid_bd;
+            bad_magic.wire_magic = 0x3044_4C4E;
+            vectors.push(make_binary_delta_vector(ctx_len, io_len, &bad_magic, 256));
+            let mut bad_overlap = valid_bd;
+            bad_overlap.names_off = 230;
+            vectors.push(make_binary_delta_vector(ctx_len, io_len, &bad_overlap, 256));
+            let mut bad_cons = valid_bd;
+            bad_cons.declared_payload_len += 1;
+            vectors.push(make_binary_delta_vector(ctx_len, io_len, &bad_cons, 256));
+            let mut bad_bind = valid_bd;
+            bad_bind.expected_base_closure[0] ^= 0x01;
+            vectors.push(make_binary_delta_vector(ctx_len, io_len, &bad_bind, 256));
+        }
         Stage1TcbRole::LmsCtRootEq
         | Stage1TcbRole::Blake3Compress
         | Stage1TcbRole::KeccakF1600Perm
@@ -2432,6 +2564,149 @@ fn generate_chaoscontrol_dst_vectors(
                     },
                 };
                 vectors.push(make_os_roles_vector(ctx_len, io_len, &input, 256));
+            }
+            Stage1TcbRole::ClaimRegistryGate => {
+                let total_nodes = 4 + (rng.next_u64() % 256) as u32;
+                let node_rank = 1 + (rng.next_u64() % u64::from(total_nodes - 1)) as u32;
+                let dep_cnt = (rng.next_u64() % u64::from(node_rank.min(16) + 1)) as u32;
+                let old_ver = 1 + (rng.next_u64() % 100) as u32;
+                let total_obls = 1 + (rng.next_u64() % 10_000);
+                let zero_smt = rng.next_usize(2) == 1;
+                let input = Stage1ClaimRegistryInput {
+                    registry_schema_v2: if rng.next_usize(10) == 0 {
+                        1
+                    } else {
+                        STAGE1_CLAIM_REGISTRY_SCHEMA_V2
+                    },
+                    claim_kind_tag: 1 + (rng.next_u64() % 5) as u32,
+                    old_version: old_ver,
+                    new_version: if rng.next_usize(10) == 0 {
+                        old_ver.saturating_sub(1)
+                    } else {
+                        old_ver + (rng.next_u64() % 5) as u32
+                    },
+                    old_provenance_rank: 2,
+                    new_provenance_rank: if rng.next_usize(10) == 0 { 1 } else { 3 },
+                    dep_min_provenance_rank: STAGE1_CLAIM_PROV_MECHANICALLY_CHECKED,
+                    dag_flags: if rng.next_usize(10) == 0 {
+                        STAGE1_CLAIM_DAG_CYCLE_BIT
+                    } else {
+                        0
+                    },
+                    node_topo_rank: node_rank,
+                    max_dep_topo_rank: if rng.next_usize(10) == 0 {
+                        node_rank
+                    } else {
+                        node_rank - 1
+                    },
+                    dep_count: dep_cnt,
+                    total_node_count: total_nodes,
+                    dag_depth: dep_cnt.min(total_nodes),
+                    vermilion_flags: if zero_smt {
+                        if rng.next_usize(10) == 0 {
+                            STAGE1_CLAIM_VERMILION_ZERO_SMT_BIT
+                                | STAGE1_CLAIM_VERMILION_Z3_INVOKED_BIT
+                                | STAGE1_CLAIM_VERMILION_ALL_VERIFIED_BIT
+                        } else {
+                            STAGE1_CLAIM_VERMILION_ZERO_SMT_BIT
+                                | STAGE1_CLAIM_VERMILION_ALL_VERIFIED_BIT
+                        }
+                    } else {
+                        STAGE1_CLAIM_VERMILION_ALL_VERIFIED_BIT
+                    },
+                    vermilion_total_obligations: total_obls,
+                    vermilion_passed_obligations: if rng.next_usize(10) == 0 {
+                        total_obls - 1
+                    } else {
+                        total_obls
+                    },
+                    vermilion_zero_smt_modules: if zero_smt { 16 } else { 0 },
+                    claim_id: if rng.next_usize(12) == 0 {
+                        [0u8; 32]
+                    } else {
+                        [0x11u8; 32]
+                    },
+                    spec_id: [0x22u8; 32],
+                    contract_id: [0x33u8; 32],
+                    artifact_blake3: [0x44u8; 32],
+                    dep_closure_blake3: if dep_cnt > 0 && rng.next_usize(10) == 0 {
+                        [0u8; 32]
+                    } else {
+                        [0x55u8; 32]
+                    },
+                };
+                vectors.push(make_claim_registry_vector(ctx_len, io_len, &input, 256));
+            }
+            Stage1TcbRole::BinaryDeltaGate => {
+                let uleb_hdr = 5 + (rng.next_u64() % 16);
+                let slen = 16 + (rng.next_u64() % 512);
+                let nlen = 16 + (rng.next_u64() % 512);
+                let llen = 16 + (rng.next_u64() % 256);
+                let elen = 32 + (rng.next_u64() % 1_024);
+                let dlen = 32 + (rng.next_u64() % 512);
+                let soff = STAGE1_BINARY_DELTA_HEADER_BYTES + uleb_hdr;
+                let noff = soff + slen;
+                let loff = noff + nlen;
+                let eoff = loff + llen;
+                let doff = eoff + elen;
+                let total_wire = doff + dlen;
+                let decl_pay = total_wire - STAGE1_BINARY_DELTA_HEADER_BYTES;
+                let base = [0xAAu8; 32];
+                let mut exp_base = base;
+                if rng.next_usize(10) == 0 {
+                    exp_base[31] ^= 0x01;
+                }
+                let input = Stage1BinaryDeltaInput {
+                    wire_magic: if rng.next_usize(10) == 0 {
+                        0x3044_4C4E
+                    } else {
+                        STAGE1_BINARY_DELTA_MAGIC_LE
+                    },
+                    wire_version: STAGE1_BINARY_DELTA_VERSION_V1,
+                    header_flags: u32::from(rng.next_usize(12) == 0),
+                    max_uleb_width: 1 + (rng.next_u64() % 5) as u32,
+                    strings_count: (rng.next_u64() % u64::from(STAGE1_BINARY_DELTA_MAX_STRINGS + 4))
+                        as u32,
+                    names_count: (rng.next_u64() % u64::from(STAGE1_BINARY_DELTA_MAX_NAMES)) as u32,
+                    levels_count: (rng.next_u64() % u64::from(STAGE1_BINARY_DELTA_MAX_LEVELS))
+                        as u32,
+                    exprs_count: (rng.next_u64() % u64::from(STAGE1_BINARY_DELTA_MAX_EXPRS)) as u32,
+                    decls_count: 1
+                        + (rng.next_u64() % u64::from(STAGE1_BINARY_DELTA_MAX_DECLS)) as u32,
+                    max_recursion_depth: (rng.next_u64()
+                        % u64::from(STAGE1_BINARY_DELTA_MAX_RECURSION_DEPTH + 4))
+                        as u32,
+                    header_len_bytes: STAGE1_BINARY_DELTA_HEADER_BYTES,
+                    total_wire_bytes: total_wire,
+                    declared_payload_len: if rng.next_usize(10) == 0 {
+                        decl_pay + 1
+                    } else {
+                        decl_pay
+                    },
+                    strings_off: soff,
+                    strings_len: slen,
+                    names_off: if rng.next_usize(10) == 0 {
+                        noff - 1
+                    } else {
+                        noff
+                    },
+                    names_len: nlen,
+                    levels_off: loff,
+                    levels_len: llen,
+                    exprs_off: eoff,
+                    exprs_len: elen,
+                    decls_off: doff,
+                    decls_len: dlen,
+                    uleb_header_bytes: uleb_hdr,
+                    base_closure_blake3: base,
+                    expected_base_closure: exp_base,
+                    payload_blake3: if rng.next_usize(12) == 0 {
+                        [0u8; 32]
+                    } else {
+                        [0xBBu8; 32]
+                    },
+                };
+                vectors.push(make_binary_delta_vector(ctx_len, io_len, &input, 256));
             }
             Stage1TcbRole::LmsCtRootEq
             | Stage1TcbRole::Blake3Compress

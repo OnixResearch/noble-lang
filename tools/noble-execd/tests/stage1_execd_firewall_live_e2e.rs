@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
-//! Live Stage-1 `.nssa` 12-Kernel TCB Admission Gate + Pure `.nssa` Agent Firewall + Pure `.nssa`
+//! Live Stage-1 `.nssa` 16-Kernel TCB Admission Gate + Pure `.nssa` Agent Firewall + Pure `.nssa`
 //! CAS Store-Routing & Subtyping Policy Kernel E2E Suite (`.npkg` v3, `StrictNpkgV3Only`, ZERO
 //! Rust Fallback).
 //!
-//! Compiles ALL 12 Stage-1 `.nssa` TCB kernels (`tcb_npkg_v3_header_check`,
+//! Compiles ALL 16 Stage-1 `.nssa` TCB kernels (`tcb_npkg_v3_header_check`,
 //! `tcb_nld1_header_check`, `tcb_cic_policy_gate`, `tcb_lms_envelope_gate`,
 //! `tcb_nssa_definit_gate`, `tcb_elf_pvh_gate`, `tcb_wx_seal_gate`, `tcb_manifest_pin_gate`,
 //! `tcb_linked_subsumption_gate`, `tcb_option_b_custody_gate`, `tcb_resource_bound_gate`,
-//! `tcb_sandbox_policy_gate`) PLUS
+//! `tcb_sandbox_policy_gate`, `tcb_wasm_t2_admit_gate`, `tcb_receipt_quorum_gate`,
+//! `tcb_pilot_binding_gate`, `tcb_os_roles_gate`) PLUS
 //! `kernels/os/noble_firewall_step.nssa` AND `kernels/os/noble_store_route_step.nssa` (`baseline`
 //! AND `regalloc`) via `noble-lower` into real x86-64 machine bytes, packages each into a real
 //! Lean-4.35-proved, code-bound `.npkg` v3 container, admits and RX-seals them strictly through
@@ -32,20 +33,33 @@ use noble_embed::spec_hotswap::{
 use noble_embed::stage1_store_boot::{
     admit_stage1_tcb_kernel, Stage1CallArgs, Stage1DispatchPolicy, Stage1LinkedSubsumptionInput,
     Stage1LmsEnvelopeInput, Stage1ManifestPinInput, Stage1NssaDefInitInput,
-    Stage1OptionBCustodyInput, Stage1ResourceBoundInput, Stage1SandboxPolicyInput,
-    Stage1SealedExec4ArgPort, Stage1TcbRole, Stage1WxSealInput, E_STAGE1_TCB_IO_MUTATED,
-    E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC,
-    STAGE1_MANIFEST_ISA_AARCH64, STAGE1_MANIFEST_ISA_X86_64, STAGE1_MANIFEST_PIN_SCHEMA_V2,
-    STAGE1_NSSA_DEFINIT_MAGIC, STAGE1_OPTION_B_DEPTH_SPEC_VERIFIED,
+    Stage1OptionBCustodyInput, Stage1OsRolesInput, Stage1PilotBindingInput,
+    Stage1ReceiptQuorumInput, Stage1ResourceBoundInput, Stage1SandboxPolicyInput,
+    Stage1SealedExec4ArgPort, Stage1TcbRole, Stage1WasmT2AdmitInput, Stage1WxSealInput,
+    E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID,
+    STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_MANIFEST_ISA_AARCH64, STAGE1_MANIFEST_ISA_X86_64,
+    STAGE1_MANIFEST_PIN_SCHEMA_V2, STAGE1_NSSA_DEFINIT_MAGIC, STAGE1_OPTION_B_DEPTH_SPEC_VERIFIED,
     STAGE1_OPTION_B_NANODA_STACK_BYTES, STAGE1_OPTION_B_STMT_AUTHORITY_CONSUMER_OWNED,
-    STAGE1_OPTION_B_STMT_AUTHORITY_LEGACY_CALLER_SUPPLIED, STAGE1_RESOURCE_MAX_CALL_DEPTH,
+    STAGE1_OPTION_B_STMT_AUTHORITY_LEGACY_CALLER_SUPPLIED,
+    STAGE1_OS_ROLES_DMA_COPY_OUT_VALIDATED_BIT, STAGE1_OS_ROLES_DMA_DOUBLE_FETCH_BIT,
+    STAGE1_OS_ROLES_DMA_VOLATILE_BIT, STAGE1_OS_ROLES_PERMIT_AUTHORITY_BOUND_BIT,
+    STAGE1_OS_ROLES_PERMIT_CONSUMES_BIT, STAGE1_OS_ROLES_SCHEMA_V2, STAGE1_PILOT_BINDING_SCHEMA_V1,
+    STAGE1_PILOT_ISA_WASM32, STAGE1_PILOT_ISA_X86_64, STAGE1_PILOT_PROFILE_STATIC_PVH,
+    STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE, STAGE1_PILOT_TIER_T1_NATIVE_BYTES,
+    STAGE1_PILOT_TIER_T2_PORTABLE_BYTECODE, STAGE1_RECEIPT_DEPTH_COMPILATION_VERIFIED,
+    STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED, STAGE1_RECEIPT_PERMITTED_AXIOM_MASK,
+    STAGE1_RECEIPT_PROV_MEASURED_NO_SMT, STAGE1_RECEIPT_QUORUM_PARANOID_BIT,
+    STAGE1_RECEIPT_QUORUM_REQUIRED_MASK, STAGE1_RECEIPT_Z3_NULL, STAGE1_RESOURCE_MAX_CALL_DEPTH,
     STAGE1_RESOURCE_MAX_CODE_BYTES, STAGE1_RESOURCE_MAX_STACK_BYTES,
     STAGE1_RESOURCE_MAX_STEP_BUDGET, STAGE1_SANDBOX_ISO_HAS_STAGED_BASE,
     STAGE1_SANDBOX_ISO_NETWORK_DISABLED, STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK,
     STAGE1_SANDBOX_MOUNT_BASE, STAGE1_SANDBOX_MOUNT_IN, STAGE1_SANDBOX_MOUNT_NIX_STORE,
     STAGE1_SANDBOX_MOUNT_TMP, STAGE1_SANDBOX_MOUNT_WORK, STAGE1_SANDBOX_STAGE_DIR_MODE,
-    STAGE1_SANDBOX_STAGE_FILE_MODE, STAGE1_WX_PROT_RWX, STAGE1_WX_PROT_RX, STAGE1_WX_STATE_REVOKED,
-    STAGE1_WX_STATE_RX_CLEAN, STAGE1_WX_STATE_STAGED_RW,
+    STAGE1_SANDBOX_STAGE_FILE_MODE, STAGE1_WASM_T2_IMPORT_POLICY_DENY_ALL, STAGE1_WASM_T2_MAGIC_LE,
+    STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP, STAGE1_WASM_T2_TIER_HOST_JIT,
+    STAGE1_WASM_T2_TIER_VERIFIED_INTERP, STAGE1_WASM_T2_VERSION_LE, STAGE1_WX_PROT_RWX,
+    STAGE1_WX_PROT_RX, STAGE1_WX_STATE_REVOKED, STAGE1_WX_STATE_RX_CLEAN,
+    STAGE1_WX_STATE_STAGED_RW,
 };
 use noble_embed::EmbedError;
 use noble_execd::stage1_admit_gate::{
@@ -59,8 +73,10 @@ use noble_execd::stage1_admit_gate::{
     E_STAGE1_GATE_LINKED_SUBSUMPTION_REJECTED, E_STAGE1_GATE_LMS_ENVELOPE_REJECTED,
     E_STAGE1_GATE_MANIFEST_PIN_REJECTED, E_STAGE1_GATE_NLD1_HEADER_REJECTED,
     E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED, E_STAGE1_GATE_NSSA_DEFINIT_REJECTED,
-    E_STAGE1_GATE_OPTION_B_CUSTODY_REJECTED, E_STAGE1_GATE_RESOURCE_BOUND_REJECTED,
-    E_STAGE1_GATE_SANDBOX_POLICY_REJECTED, E_STAGE1_GATE_WX_SEAL_REJECTED,
+    E_STAGE1_GATE_OPTION_B_CUSTODY_REJECTED, E_STAGE1_GATE_OS_ROLES_REJECTED,
+    E_STAGE1_GATE_PILOT_BINDING_REJECTED, E_STAGE1_GATE_RECEIPT_QUORUM_REJECTED,
+    E_STAGE1_GATE_RESOURCE_BOUND_REJECTED, E_STAGE1_GATE_SANDBOX_POLICY_REJECTED,
+    E_STAGE1_GATE_WASM_T2_ADMIT_REJECTED, E_STAGE1_GATE_WX_SEAL_REJECTED,
     E_STORE_ROUTER_NPKG_SYMBOL_MISMATCH, FIREWALL_STEP_SYMBOL, STORE_ROUTER_CTX_BYTES,
     STORE_ROUTER_IO_BYTES, STORE_ROUTER_REQ_BYTES, STORE_ROUTER_REQ_MAGIC,
     STORE_ROUTER_STEP_SYMBOL,
@@ -613,6 +629,10 @@ struct Stage1FirewallFixture {
     option_b_custody_gate: PackagedKernel,
     resource_bound_gate: PackagedKernel,
     sandbox_policy_gate: PackagedKernel,
+    wasm_t2_admit_gate: PackagedKernel,
+    receipt_quorum_gate: PackagedKernel,
+    pilot_binding_gate: PackagedKernel,
+    os_roles_gate: PackagedKernel,
     fw_baseline: PackagedKernel,
     fw_regalloc: PackagedKernel,
     router_baseline: PackagedKernel,
@@ -829,6 +849,62 @@ impl Stage1FirewallFixture {
                 ),
             ),
             (
+                "Stage1FwWasmT2Admit",
+                Stage1TcbRole::WasmT2AdmitGate,
+                Stage1TcbRole::WasmT2AdmitGate.default_symbol_name(),
+                0x9Du8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_wasm_t2_admit_gate.nssa",
+                    Stage1TcbRole::WasmT2AdmitGate.default_symbol_name(),
+                    false,
+                    "tcb_wasm_t2_admit_gate",
+                ),
+            ),
+            (
+                "Stage1FwReceiptQuorum",
+                Stage1TcbRole::ReceiptQuorumGate,
+                Stage1TcbRole::ReceiptQuorumGate.default_symbol_name(),
+                0x9Eu8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_receipt_quorum_gate.nssa",
+                    Stage1TcbRole::ReceiptQuorumGate.default_symbol_name(),
+                    false,
+                    "tcb_receipt_quorum_gate",
+                ),
+            ),
+            (
+                "Stage1FwPilotBinding",
+                Stage1TcbRole::PilotBindingGate,
+                Stage1TcbRole::PilotBindingGate.default_symbol_name(),
+                0x9Fu8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_pilot_binding_gate.nssa",
+                    Stage1TcbRole::PilotBindingGate.default_symbol_name(),
+                    false,
+                    "tcb_pilot_binding_gate",
+                ),
+            ),
+            (
+                "Stage1FwOsRoles",
+                Stage1TcbRole::OsRolesGate,
+                Stage1TcbRole::OsRolesGate.default_symbol_name(),
+                0xA0u8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_os_roles_gate.nssa",
+                    Stage1TcbRole::OsRolesGate.default_symbol_name(),
+                    false,
+                    "tcb_os_roles_gate",
+                ),
+            ),
+            (
                 "Stage1FwBaseline",
                 Stage1TcbRole::CicPolicyGate,
                 FIREWALL_STEP_SYMBOL,
@@ -886,10 +962,10 @@ impl Stage1FirewallFixture {
             ),
         ];
 
-        let fw_base_elf_copy = lowered_specs[12].4.elf_bytes.clone();
-        let fw_base_stack = lowered_specs[12].4.stack_bound_bytes;
-        let router_base_elf_copy = lowered_specs[14].4.elf_bytes.clone();
-        let router_base_stack = lowered_specs[14].4.stack_bound_bytes;
+        let fw_base_elf_copy = lowered_specs[16].4.elf_bytes.clone();
+        let fw_base_stack = lowered_specs[16].4.stack_bound_bytes;
+        let router_base_elf_copy = lowered_specs[18].4.elf_bytes.clone();
+        let router_base_stack = lowered_specs[18].4.stack_bound_bytes;
 
         let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
         let lean_tmp = TempDirGuard::new("noble-w24-lean");
@@ -1029,6 +1105,10 @@ impl Stage1FirewallFixture {
         let router_baseline = built.pop().expect("router_baseline");
         let fw_regalloc = built.pop().expect("fw_regalloc");
         let fw_baseline = built.pop().expect("fw_baseline");
+        let os_roles_gate = built.pop().expect("os_roles_gate");
+        let pilot_binding_gate = built.pop().expect("pilot_binding_gate");
+        let receipt_quorum_gate = built.pop().expect("receipt_quorum_gate");
+        let wasm_t2_admit_gate = built.pop().expect("wasm_t2_admit_gate");
         let sandbox_policy_gate = built.pop().expect("sandbox_policy_gate");
         let resource_bound_gate = built.pop().expect("resource_bound_gate");
         let option_b_custody_gate = built.pop().expect("option_b_custody_gate");
@@ -1178,6 +1258,10 @@ impl Stage1FirewallFixture {
             option_b_custody_gate,
             resource_bound_gate,
             sandbox_policy_gate,
+            wasm_t2_admit_gate,
+            receipt_quorum_gate,
+            pilot_binding_gate,
+            os_roles_gate,
             fw_baseline,
             fw_regalloc,
             router_baseline,
@@ -1780,15 +1864,124 @@ fn valid_sandbox_policy() -> Stage1SandboxPolicyInput {
     }
 }
 
+fn valid_wasm_t2_admit() -> Stage1WasmT2AdmitInput {
+    Stage1WasmT2AdmitInput {
+        wasm_magic: STAGE1_WASM_T2_MAGIC_LE,
+        wasm_version: STAGE1_WASM_T2_VERSION_LE,
+        module_len: 1_024,
+        execution_tier: STAGE1_WASM_T2_TIER_VERIFIED_INTERP,
+        residual_mask: STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP,
+        import_policy_tag: STAGE1_WASM_T2_IMPORT_POLICY_DENY_ALL,
+        rogue_import_count: 0,
+        lms_verified: 1,
+        is_dev_ci_pubkey: 0,
+        lms_tree_height: 10,
+        lms_leaf_index_q: 7,
+        nanoda_stack_bytes: STAGE1_OPTION_B_NANODA_STACK_BYTES,
+        export_name_len: 16,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        artifact_blake3: [0x33u8; 32],
+        lms_pubkey_blake3: [0x44u8; 32],
+        module_raw_blake3: [0x55u8; 32],
+        statement_blake3: [0x66u8; 32],
+    }
+}
+
+fn valid_receipt_quorum() -> Stage1ReceiptQuorumInput {
+    Stage1ReceiptQuorumInput {
+        nanoda_stack_bytes: STAGE1_OPTION_B_NANODA_STACK_BYTES,
+        required_depth_rank: STAGE1_RECEIPT_DEPTH_COMPILATION_VERIFIED,
+        observed_depth_rank: STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED,
+        quorum_flags: STAGE1_RECEIPT_QUORUM_REQUIRED_MASK,
+        observed_axiom_mask: STAGE1_RECEIPT_PERMITTED_AXIOM_MASK,
+        forbidden_axiom_flags: 0,
+        con_ron_jobs: 1,
+        nanoda_decls: 5_350,
+        con_ron_decls: 5_350,
+        vermilion_all_fully_verified: 1,
+        vermilion_z3_usage_tag: STAGE1_RECEIPT_Z3_NULL,
+        vermilion_provenance_tag: STAGE1_RECEIPT_PROV_MEASURED_NO_SMT,
+        vermilion_zero_smt_modules_empty: 0,
+        vermilion_total_obligations: 5_477,
+        vermilion_passed_obligations: 5_477,
+        vermilion_audited_functions: 1_024,
+        vermilion_audited_obligations: 5_477,
+        artifact_blake3: [0x11u8; 32],
+        claim_id: [0x22u8; 32],
+        source_closure_blake3: [0x33u8; 32],
+        base_closure_blake3: [0x44u8; 32],
+        export_blake3: [0x55u8; 32],
+        receipt_blake3: [0x66u8; 32],
+        lean_toolchain_pin_sha256: [0x77u8; 32],
+        semantics_pin_blake3: [0x88u8; 32],
+    }
+}
+
+fn valid_pilot_binding() -> Stage1PilotBindingInput {
+    Stage1PilotBindingInput {
+        schema_version: STAGE1_PILOT_BINDING_SCHEMA_V1,
+        pilot_profile_tag: STAGE1_PILOT_PROFILE_STATIC_PVH,
+        host_isa_wire_id: STAGE1_PILOT_ISA_X86_64,
+        pkg_isa_wire_id: STAGE1_PILOT_ISA_X86_64,
+        verification_tier: STAGE1_PILOT_TIER_T1_NATIVE_BYTES,
+        residual_mask: STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE,
+        isa_required_mask: 0x03,
+        isa_host_mask: 0x07,
+        fragment_count: 16,
+        extent_len_bytes: 2_048,
+        epilogue_offset: 2_040,
+        consumer_stmt_bound: 1,
+        dossier_frozen_flag: 1,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        abi_id: [0x33u8; 32],
+        impl_cert_blake3: [0x44u8; 32],
+        artifact_blake3: [0x55u8; 32],
+        core_sem_id: [0x66u8; 32],
+        target_sem_id: [0x77u8; 32],
+        checker_id: [0x88u8; 32],
+    }
+}
+
+fn valid_os_roles() -> Stage1OsRolesInput {
+    Stage1OsRolesInput {
+        role_schema_v2: STAGE1_OS_ROLES_SCHEMA_V2,
+        buf_param_count: 2,
+        scalar_param_count: 2,
+        buffers_first_flag: 1,
+        world_in_count: 1,
+        world_out_count: 1,
+        world_alias_flags: 0,
+        dma_typestate_flags: STAGE1_OS_ROLES_DMA_VOLATILE_BIT
+            | STAGE1_OS_ROLES_DMA_COPY_OUT_VALIDATED_BIT,
+        raw_ptr_escape_count: 0,
+        heap_alloc_flag: 0,
+        frame_bytes: 512,
+        callee_count: 4,
+        call_depth: 2,
+        permit_linear_flags: STAGE1_OS_ROLES_PERMIT_CONSUMES_BIT
+            | STAGE1_OS_ROLES_PERMIT_AUTHORITY_BOUND_BIT,
+        defined_mask: 0x00FF,
+        read_mask: 0x003F,
+        init_param_mask: 0x000F,
+        sw_import_id: [0x11u8; 32],
+        prog_merkle_blake3: [0x22u8; 32],
+        contract_blake3: [0x33u8; 32],
+        effects_blake3: [0x44u8; 32],
+        authority_import_id: [0x55u8; 32],
+    }
+}
+
 #[test]
-fn stage1_execd_admission_gate_live_twelve_tcb_kernels_and_fail_closed_controls() {
+fn stage1_execd_admission_gate_live_sixteen_tcb_kernels_and_fail_closed_controls() {
     let fx = Stage1FirewallFixture::get();
-    let mut port = NativeX86Stage1FirewallPort::new(512 * 1024);
+    let mut port = NativeX86Stage1FirewallPort::new(1024 * 1024);
     let mut gate = ExecdStage1AdmissionGate::new();
 
     assert_eq!(gate.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
     assert!(!gate.policy().allows_rust_fallback());
-    assert!(!gate.all_twelve_roles_admitted());
+    assert!(!gate.all_sixteen_roles_admitted());
 
     let valid_npkg_hdr = build_valid_npkg_v3_header_wire();
     let valid_nld1_hdr = build_valid_nld1_header_wire();
@@ -1808,10 +2001,14 @@ fn stage1_execd_admission_gate_live_twelve_tcb_kernels_and_fail_closed_controls(
         option_b_custody: valid_option_b_custody(),
         resource_bound: valid_resource_bound(),
         sandbox_policy: valid_sandbox_policy(),
+        wasm_t2_admit: valid_wasm_t2_admit(),
+        receipt_quorum: valid_receipt_quorum(),
+        pilot_binding: valid_pilot_binding(),
+        os_roles: valid_os_roles(),
     };
 
-    // 1. Fail closed until ALL 12 Stage-1 `.nssa` TCB roles are admitted (ZERO Rust fallback!).
-    let twelve_pkgs = [
+    // 1. Fail closed until ALL 16 Stage-1 `.nssa` TCB roles are admitted (ZERO Rust fallback!).
+    let sixteen_pkgs = [
         &fx.npkg_hdr,
         &fx.nld1_hdr,
         &fx.cic_gate,
@@ -1824,8 +2021,12 @@ fn stage1_execd_admission_gate_live_twelve_tcb_kernels_and_fail_closed_controls(
         &fx.option_b_custody_gate,
         &fx.resource_bound_gate,
         &fx.sandbox_policy_gate,
+        &fx.wasm_t2_admit_gate,
+        &fx.receipt_quorum_gate,
+        &fx.pilot_binding_gate,
+        &fx.os_roles_gate,
     ];
-    for (idx, pkg) in twelve_pkgs.iter().enumerate() {
+    for (idx, pkg) in sixteen_pkgs.iter().enumerate() {
         let missing_err = gate
             .gate_incoming_envelope(&port, &valid_env)
             .expect_err("incomplete Stage-1 TCB gate must fail closed with zero Rust fallback");
@@ -1833,13 +2034,13 @@ fn stage1_execd_admission_gate_live_twelve_tcb_kernels_and_fail_closed_controls(
         install_tcb_pkg(fx, &mut gate, &mut port, pkg);
         assert_eq!(gate.installed_count(), idx + 1);
     }
-    assert!(gate.all_twelve_roles_admitted());
-    assert_eq!(port.active_rx_region_count(), 12);
+    assert!(gate.all_sixteen_roles_admitted());
+    assert_eq!(port.active_rx_region_count(), 16);
 
-    // 2. Valid envelope PASSES all 12 Stage-1 `.nssa` TCB kernels live on x86-64 silicon!
+    // 2. Valid envelope PASSES all 16 Stage-1 `.nssa` TCB kernels live on x86-64 silicon!
     let verdict = gate
         .gate_incoming_envelope(&port, &valid_env)
-        .expect("valid envelope must pass all 12 Stage-1 TCB kernels live on silicon");
+        .expect("valid envelope must pass all 16 Stage-1 TCB kernels live on silicon");
     assert_eq!(verdict.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
     assert_eq!(verdict.npkg_sym_count(), 2);
     assert_eq!(verdict.npkg_total_rx_bytes(), 96);
@@ -1876,6 +2077,36 @@ fn stage1_execd_admission_gate_live_twelve_tcb_kernels_and_fail_closed_controls(
             STAGE1_SANDBOX_MOUNT_NIX_STORE | STAGE1_SANDBOX_MOUNT_BASE | STAGE1_SANDBOX_MOUNT_IN
         )
     );
+    assert_eq!(verdict.wasm_t2_module_len(), 1_024);
+    assert_eq!(
+        verdict.wasm_t2_execution_tier(),
+        u64::from(STAGE1_WASM_T2_TIER_VERIFIED_INTERP)
+    );
+    assert_eq!(
+        verdict.wasm_t2_required_residual_mask(),
+        u64::from(STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP)
+    );
+    assert_eq!(
+        verdict.receipt_observed_depth_rank(),
+        u64::from(STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED)
+    );
+    assert_eq!(verdict.receipt_con_ron_decls(), 5_350);
+    assert_eq!(verdict.receipt_vermilion_audited_obligations(), 5_477);
+    assert_eq!(
+        verdict.pilot_verification_tier(),
+        u64::from(STAGE1_PILOT_TIER_T1_NATIVE_BYTES)
+    );
+    assert_eq!(
+        verdict.pilot_host_isa_wire_id(),
+        u64::from(STAGE1_PILOT_ISA_X86_64)
+    );
+    assert_eq!(
+        verdict.pilot_required_residual_mask(),
+        u64::from(STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE)
+    );
+    assert_eq!(verdict.os_roles_total_arity(), 4);
+    assert_eq!(verdict.os_roles_callee_count(), 4);
+    assert_eq!(verdict.os_roles_defined_mask(), 0x00FF);
     assert_ne!(verdict.verdict_blake3(), &[0u8; 32]);
 
     // 3a. Corrupt `.npkg` v3 header magic ("NPK2") -> E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED.
@@ -2414,12 +2645,203 @@ fn stage1_execd_admission_gate_live_twelve_tcb_kernels_and_fail_closed_controls(
         .expect_err("zero base_closure_blake3 must fail closed live on SandboxPolicyGate");
     assert_eq!(err.code(), E_STAGE1_GATE_SANDBOX_POLICY_REJECTED);
 
+    // 3o. WASM T2 admission adversarial controls live on 13th Stage-1 TCB kernel
+    //     (`WasmT2AdmitGate`): HostJit missing HostJit residual bit, rogue import, dev-CI LMS key!
+    let mut bad_jit_wasm = valid_wasm_t2_admit();
+    bad_jit_wasm.execution_tier = STAGE1_WASM_T2_TIER_HOST_JIT;
+    bad_jit_wasm.residual_mask = STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                wasm_t2_admit: bad_jit_wasm,
+                ..valid_env
+            },
+        )
+        .expect_err("HostJit without HostJit residual disclosure must fail closed");
+    assert_eq!(err.code(), E_STAGE1_GATE_WASM_T2_ADMIT_REJECTED);
+
+    let mut rogue_imp_wasm = valid_wasm_t2_admit();
+    rogue_imp_wasm.rogue_import_count = 1;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                wasm_t2_admit: rogue_imp_wasm,
+                ..valid_env
+            },
+        )
+        .expect_err("rogue WASM import must fail closed live on WasmT2AdmitGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_WASM_T2_ADMIT_REJECTED);
+
+    let mut dev_key_wasm = valid_wasm_t2_admit();
+    dev_key_wasm.is_dev_ci_pubkey = 1;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                wasm_t2_admit: dev_key_wasm,
+                ..valid_env
+            },
+        )
+        .expect_err("dev-CI LMS key must fail closed live on WasmT2AdmitGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_WASM_T2_ADMIT_REJECTED);
+
+    // 3p. Option B ReleaseReceipt quorum adversarial controls live on 14th Stage-1 TCB kernel
+    //     (`ReceiptQuorumGate`): missing paranoid bit, unpermitted axiom, Vermilion mismatch!
+    let mut no_paranoid_rq = valid_receipt_quorum();
+    no_paranoid_rq.quorum_flags &= !STAGE1_RECEIPT_QUORUM_PARANOID_BIT;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                receipt_quorum: no_paranoid_rq,
+                ..valid_env
+            },
+        )
+        .expect_err("missing leanchecker-paranoid quorum bit must fail closed");
+    assert_eq!(err.code(), E_STAGE1_GATE_RECEIPT_QUORUM_REJECTED);
+
+    let mut bad_axiom_rq = valid_receipt_quorum();
+    bad_axiom_rq.observed_axiom_mask = 0x08;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                receipt_quorum: bad_axiom_rq,
+                ..valid_env
+            },
+        )
+        .expect_err("unpermitted Lean axiom must fail closed live on ReceiptQuorumGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_RECEIPT_QUORUM_REJECTED);
+
+    let mut bad_verm_rq = valid_receipt_quorum();
+    bad_verm_rq.vermilion_passed_obligations = 5_000;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                receipt_quorum: bad_verm_rq,
+                ..valid_env
+            },
+        )
+        .expect_err("incomplete Vermilion obligations must fail closed live on ReceiptQuorumGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_RECEIPT_QUORUM_REJECTED);
+
+    // 3q. 4-layer pilot binding adversarial controls live on 15th Stage-1 TCB kernel
+    //     (`PilotBindingGate`): host/pkg ISA mismatch, dishonest tier, unfrozen dossier, zero spec!
+    let mut bad_isa_pb = valid_pilot_binding();
+    bad_isa_pb.pkg_isa_wire_id = STAGE1_PILOT_ISA_WASM32;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                pilot_binding: bad_isa_pb,
+                ..valid_env
+            },
+        )
+        .expect_err("host/pkg ISA wire-ID mismatch must fail closed live on PilotBindingGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_PILOT_BINDING_REJECTED);
+
+    let mut bad_tier_pb = valid_pilot_binding();
+    bad_tier_pb.verification_tier = STAGE1_PILOT_TIER_T2_PORTABLE_BYTECODE;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                pilot_binding: bad_tier_pb,
+                ..valid_env
+            },
+        )
+        .expect_err("dishonest verification tier must fail closed live on PilotBindingGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_PILOT_BINDING_REJECTED);
+
+    let mut unfrozen_pb = valid_pilot_binding();
+    unfrozen_pb.dossier_frozen_flag = 0;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                pilot_binding: unfrozen_pb,
+                ..valid_env
+            },
+        )
+        .expect_err("unfrozen dossier must fail closed live on PilotBindingGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_PILOT_BINDING_REJECTED);
+
+    let mut zero_spec_pb = valid_pilot_binding();
+    zero_spec_pb.spec_id = [0u8; 32];
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                pilot_binding: zero_spec_pb,
+                ..valid_env
+            },
+        )
+        .expect_err("zero spec_id must fail closed live on PilotBindingGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_PILOT_BINDING_REJECTED);
+
+    // 3r. `.nssa` `os_roles` & v2 `SwImportId` adversarial controls live on 16th Stage-1 TCB kernel
+    //     (`OsRolesGate`): World ownership drop, DMA double-fetch, raw pointer escape, zero SwId!
+    let mut bad_world_or = valid_os_roles();
+    bad_world_or.world_out_count = 0;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                os_roles: bad_world_or,
+                ..valid_env
+            },
+        )
+        .expect_err("dropped linear World output must fail closed live on OsRolesGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_OS_ROLES_REJECTED);
+
+    let mut bad_dma_or = valid_os_roles();
+    bad_dma_or.dma_typestate_flags |= STAGE1_OS_ROLES_DMA_DOUBLE_FETCH_BIT;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                os_roles: bad_dma_or,
+                ..valid_env
+            },
+        )
+        .expect_err("DMA double-fetch must fail closed live on OsRolesGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_OS_ROLES_REJECTED);
+
+    let mut bad_ptr_or = valid_os_roles();
+    bad_ptr_or.raw_ptr_escape_count = 1;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                os_roles: bad_ptr_or,
+                ..valid_env
+            },
+        )
+        .expect_err("raw pointer escape must fail closed live on OsRolesGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_OS_ROLES_REJECTED);
+
+    let mut zero_sw_or = valid_os_roles();
+    zero_sw_or.sw_import_id = [0u8; 32];
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                os_roles: zero_sw_or,
+                ..valid_env
+            },
+        )
+        .expect_err("zero sw_import_id must fail closed live on OsRolesGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_OS_ROLES_REJECTED);
+
     // 4. Read-only `%io` mutation negative control -> E_STAGE1_TCB_IO_MUTATED.
     let mut mut_port = MutatingIoPort {
-        inner: NativeX86Stage1FirewallPort::new(512 * 1024),
+        inner: NativeX86Stage1FirewallPort::new(1024 * 1024),
     };
     let mut mut_gate = ExecdStage1AdmissionGate::new();
-    for pkg in twelve_pkgs {
+    for pkg in sixteen_pkgs {
         install_tcb_pkg(fx, &mut mut_gate, &mut mut_port, pkg);
     }
     let io_err = mut_gate
