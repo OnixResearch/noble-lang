@@ -2,16 +2,17 @@
 #![forbid(unsafe_code)]
 //! Live Stage-0 -> Stage-1 Self-Hosted `.npkg` v3 TCB Kernel Cutover E2E Tests.
 //!
-//! Compiles Noble's 14 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
+//! Compiles Noble's 16 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
 //! `kernels/verify/tcb_npkg_v3_header_check.nssa`, `kernels/verify/tcb_nld1_header_check.nssa`,
 //! `kernels/verify/tcb_lms_envelope_gate.nssa`, `kernels/verify/tcb_nssa_definit_gate.nssa`,
 //! `kernels/verify/tcb_elf_pvh_gate.nssa`, `kernels/verify/tcb_wx_seal_gate.nssa`,
 //! `kernels/verify/tcb_manifest_pin_gate.nssa`, `kernels/verify/tcb_linked_subsumption_gate.nssa`,
 //! `kernels/verify/tcb_option_b_custody_gate.nssa`, `kernels/verify/tcb_resource_bound_gate.nssa`,
 //! `kernels/verify/tcb_sandbox_policy_gate.nssa`, `kernels/verify/tcb_wasm_t2_admit_gate.nssa`,
-//! `kernels/verify/tcb_receipt_quorum_gate.nssa`) via `noble-lower` into real x86-64 machine
+//! `kernels/verify/tcb_receipt_quorum_gate.nssa`, `kernels/verify/tcb_pilot_binding_gate.nssa`,
+//! `kernels/verify/tcb_os_roles_gate.nssa`) via `noble-lower` into real x86-64 machine
 //! bytes, packages each into a real Lean-4.35-proved, code-bound `.npkg` v3 container, admits and
-//! RX-seals all 14 through Stage 0 (`admit_stage1_tcb_kernel`) into ONE
+//! RX-seals all 16 through Stage 0 (`admit_stage1_tcb_kernel`) into ONE
 //! `Stage1SelfHostedTcbRegistry`, and executes the sealed native x86-64 machine bytes live on the
 //! host CPU with 100% parity against Verus and reference specifications (ZERO Rust fallback).
 
@@ -34,11 +35,13 @@ use noble_embed::spec_hotswap::{
 use noble_embed::stage1_store_boot::{
     admit_stage1_tcb_kernel, encode_stage1_linked_subsumption, encode_stage1_lms_envelope,
     encode_stage1_manifest_pin, encode_stage1_nssa_definit, encode_stage1_option_b_custody,
-    encode_stage1_receipt_quorum, encode_stage1_resource_bound, encode_stage1_sandbox_policy,
-    encode_stage1_wasm_t2_admit, encode_stage1_wx_seal, Stage1CallArgs, Stage1DispatchPolicy,
-    Stage1ElfPvhSummary, Stage1LinkedSubsumptionInput, Stage1LinkedSubsumptionSummary,
-    Stage1LmsEnvelopeInput, Stage1ManifestPinInput, Stage1ManifestPinSummary,
-    Stage1NssaDefInitInput, Stage1OptionBCustodyInput, Stage1OptionBCustodySummary,
+    encode_stage1_os_roles, encode_stage1_pilot_binding, encode_stage1_receipt_quorum,
+    encode_stage1_resource_bound, encode_stage1_sandbox_policy, encode_stage1_wasm_t2_admit,
+    encode_stage1_wx_seal, Stage1CallArgs, Stage1DispatchPolicy, Stage1ElfPvhSummary,
+    Stage1LinkedSubsumptionInput, Stage1LinkedSubsumptionSummary, Stage1LmsEnvelopeInput,
+    Stage1ManifestPinInput, Stage1ManifestPinSummary, Stage1NssaDefInitInput,
+    Stage1OptionBCustodyInput, Stage1OptionBCustodySummary, Stage1OsRolesInput,
+    Stage1OsRolesSummary, Stage1PilotBindingInput, Stage1PilotBindingSummary,
     Stage1ReceiptQuorumInput, Stage1ReceiptQuorumSummary, Stage1ResourceBoundInput,
     Stage1ResourceBoundSummary, Stage1SandboxPolicyInput, Stage1SandboxPolicySummary,
     Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole, Stage1WasmT2AdmitInput,
@@ -50,15 +53,30 @@ use noble_embed::stage1_store_boot::{
     STAGE1_OPTION_B_DEPTH_SPEC_VERIFIED, STAGE1_OPTION_B_MAX_CON_RON_JOBS,
     STAGE1_OPTION_B_NANODA_STACK_BYTES, STAGE1_OPTION_B_STMT_AUTHORITY_CONSUMER_OWNED,
     STAGE1_OPTION_B_STMT_AUTHORITY_LEGACY_CALLER_SUPPLIED,
-    STAGE1_RECEIPT_DEPTH_COMPILATION_VERIFIED, STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED,
-    STAGE1_RECEIPT_DEPTH_STATEMENT_CHECKED, STAGE1_RECEIPT_PERMITTED_AXIOM_MASK,
-    STAGE1_RECEIPT_PROV_MEASURED_NO_SMT, STAGE1_RECEIPT_PROV_MEASURED_SMT,
-    STAGE1_RECEIPT_PROV_UNKNOWN, STAGE1_RECEIPT_QUORUM_CONSUMER_AUTH_BIT,
-    STAGE1_RECEIPT_QUORUM_CON_RON_BIT, STAGE1_RECEIPT_QUORUM_LEAN435_BIT,
-    STAGE1_RECEIPT_QUORUM_NANODA_BIT, STAGE1_RECEIPT_QUORUM_PARANOID_BIT,
-    STAGE1_RECEIPT_QUORUM_REQUIRED_MASK, STAGE1_RECEIPT_QUORUM_TOOL_PINS_BIT,
-    STAGE1_RECEIPT_Z3_FALSE, STAGE1_RECEIPT_Z3_NULL, STAGE1_RECEIPT_Z3_TRUE,
-    STAGE1_RESOURCE_MAX_CALL_DEPTH, STAGE1_RESOURCE_MAX_CODE_BYTES,
+    STAGE1_OS_ROLES_DMA_COPY_OUT_VALIDATED_BIT, STAGE1_OS_ROLES_DMA_DOUBLE_FETCH_BIT,
+    STAGE1_OS_ROLES_DMA_VALID_MASK, STAGE1_OS_ROLES_DMA_VOLATILE_BIT, STAGE1_OS_ROLES_MAX_ARITY,
+    STAGE1_OS_ROLES_MAX_CALLEE_COUNT, STAGE1_OS_ROLES_MAX_CALL_DEPTH,
+    STAGE1_OS_ROLES_MAX_FRAME_BYTES, STAGE1_OS_ROLES_PERMIT_AUTHORITY_BOUND_BIT,
+    STAGE1_OS_ROLES_PERMIT_CONSUMES_BIT, STAGE1_OS_ROLES_PERMIT_REUSED_FORGED_BIT,
+    STAGE1_OS_ROLES_PERMIT_VALID_MASK, STAGE1_OS_ROLES_SCHEMA_V2, STAGE1_PILOT_BINDING_SCHEMA_V1,
+    STAGE1_PILOT_ISA_AARCH64, STAGE1_PILOT_ISA_RISCV64, STAGE1_PILOT_ISA_WASM32,
+    STAGE1_PILOT_ISA_X86_64, STAGE1_PILOT_MAX_EXTENT_BYTES, STAGE1_PILOT_MAX_FRAGMENTS,
+    STAGE1_PILOT_PROFILE_DYNAMIC_SO, STAGE1_PILOT_PROFILE_PORTABLE_WASM_T2,
+    STAGE1_PILOT_PROFILE_RTL_HARDWARE, STAGE1_PILOT_PROFILE_STATIC_PVH,
+    STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE, STAGE1_PILOT_REQUIRED_RESIDUAL_T1_RTL,
+    STAGE1_PILOT_REQUIRED_RESIDUAL_T2_WASM, STAGE1_PILOT_RESIDUAL_COLD_FFI_GLUE,
+    STAGE1_PILOT_RESIDUAL_CPU_SILICON, STAGE1_PILOT_RESIDUAL_MICROARCH_OOO,
+    STAGE1_PILOT_RESIDUAL_VALID_MASK, STAGE1_PILOT_RESIDUAL_VERIFIER_BINS,
+    STAGE1_PILOT_TIER_T1_NATIVE_BYTES, STAGE1_PILOT_TIER_T1_RTL_HARDWARE,
+    STAGE1_PILOT_TIER_T2_PORTABLE_BYTECODE, STAGE1_RECEIPT_DEPTH_COMPILATION_VERIFIED,
+    STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED, STAGE1_RECEIPT_DEPTH_STATEMENT_CHECKED,
+    STAGE1_RECEIPT_PERMITTED_AXIOM_MASK, STAGE1_RECEIPT_PROV_MEASURED_NO_SMT,
+    STAGE1_RECEIPT_PROV_MEASURED_SMT, STAGE1_RECEIPT_PROV_UNKNOWN,
+    STAGE1_RECEIPT_QUORUM_CONSUMER_AUTH_BIT, STAGE1_RECEIPT_QUORUM_CON_RON_BIT,
+    STAGE1_RECEIPT_QUORUM_LEAN435_BIT, STAGE1_RECEIPT_QUORUM_NANODA_BIT,
+    STAGE1_RECEIPT_QUORUM_PARANOID_BIT, STAGE1_RECEIPT_QUORUM_REQUIRED_MASK,
+    STAGE1_RECEIPT_QUORUM_TOOL_PINS_BIT, STAGE1_RECEIPT_Z3_FALSE, STAGE1_RECEIPT_Z3_NULL,
+    STAGE1_RECEIPT_Z3_TRUE, STAGE1_RESOURCE_MAX_CALL_DEPTH, STAGE1_RESOURCE_MAX_CODE_BYTES,
     STAGE1_RESOURCE_MAX_STACK_BYTES, STAGE1_RESOURCE_MAX_STEP_BUDGET,
     STAGE1_SANDBOX_ISO_CAPS_DROPPED, STAGE1_SANDBOX_ISO_ENV_CLEARED,
     STAGE1_SANDBOX_ISO_HAS_STAGED_BASE, STAGE1_SANDBOX_ISO_LEAN_PATH_ORDERED,
@@ -499,6 +517,10 @@ struct Stage1CutoverFixture {
     wasm_t2_admit_v2_regalloc: PackagedStage1Kernel,
     receipt_quorum_v1: PackagedStage1Kernel,
     receipt_quorum_v2_regalloc: PackagedStage1Kernel,
+    pilot_binding_v1: PackagedStage1Kernel,
+    pilot_binding_v2_regalloc: PackagedStage1Kernel,
+    os_roles_v1: PackagedStage1Kernel,
+    os_roles_v2_regalloc: PackagedStage1Kernel,
 }
 
 impl Stage1CutoverFixture {
@@ -572,13 +594,19 @@ impl Stage1CutoverFixture {
         let receipt_quorum_src =
             fs::read_to_string(root.join("kernels/verify/tcb_receipt_quorum_gate.nssa"))
                 .expect("read tcb_receipt_quorum_gate.nssa");
+        let pilot_binding_src =
+            fs::read_to_string(root.join("kernels/verify/tcb_pilot_binding_gate.nssa"))
+                .expect("read tcb_pilot_binding_gate.nssa");
+        let os_roles_src = fs::read_to_string(root.join("kernels/verify/tcb_os_roles_gate.nssa"))
+            .expect("read tcb_os_roles_gate.nssa");
 
-        // Compile all 14 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
+        // Compile all 16 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
         // `noble-lower` (+ register-allocated v2 of `tcb_cic_policy_gate`,
         // `tcb_lms_envelope_gate`, `tcb_nssa_definit_gate`, `tcb_elf_pvh_gate`,
         // `tcb_wx_seal_gate`, `tcb_manifest_pin_gate`, `tcb_linked_subsumption_gate`,
         // `tcb_option_b_custody_gate`, `tcb_resource_bound_gate`, `tcb_sandbox_policy_gate`,
-        // `tcb_wasm_t2_admit_gate`, and `tcb_receipt_quorum_gate` for live atomic W^X hot-swap!).
+        // `tcb_wasm_t2_admit_gate`, `tcb_receipt_quorum_gate`, `tcb_pilot_binding_gate`, and
+        // `tcb_os_roles_gate` for live atomic W^X hot-swap!).
         let cic_v1_art = compile_store_world_ssa_to_linked_elf(
             &cic_src,
             Some(Stage1TcbRole::CicPolicyGate.default_symbol_name()),
@@ -709,6 +737,26 @@ impl Stage1CutoverFixture {
             Some(Stage1TcbRole::ReceiptQuorumGate.default_symbol_name()),
         )
         .expect("lower tcb_receipt_quorum_gate regalloc x86-64");
+        let pilot_binding_v1_art = compile_store_world_ssa_to_linked_elf(
+            &pilot_binding_src,
+            Some(Stage1TcbRole::PilotBindingGate.default_symbol_name()),
+        )
+        .expect("lower tcb_pilot_binding_gate baseline x86-64");
+        let pilot_binding_v2_art = compile_store_world_ssa_regalloc(
+            &pilot_binding_src,
+            Some(Stage1TcbRole::PilotBindingGate.default_symbol_name()),
+        )
+        .expect("lower tcb_pilot_binding_gate regalloc x86-64");
+        let os_roles_v1_art = compile_store_world_ssa_to_linked_elf(
+            &os_roles_src,
+            Some(Stage1TcbRole::OsRolesGate.default_symbol_name()),
+        )
+        .expect("lower tcb_os_roles_gate baseline x86-64");
+        let os_roles_v2_art = compile_store_world_ssa_regalloc(
+            &os_roles_src,
+            Some(Stage1TcbRole::OsRolesGate.default_symbol_name()),
+        )
+        .expect("lower tcb_os_roles_gate regalloc x86-64");
 
         assert_ne!(
             cic_v1_art.linked_text_bytes, cic_v2_art.text_bytes,
@@ -757,6 +805,14 @@ impl Stage1CutoverFixture {
         assert_ne!(
             receipt_quorum_v1_art.linked_text_bytes, receipt_quorum_v2_art.text_bytes,
             "baseline vs regalloc ReceiptQuorumGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            pilot_binding_v1_art.linked_text_bytes, pilot_binding_v2_art.text_bytes,
+            "baseline vs regalloc PilotBindingGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            os_roles_v1_art.linked_text_bytes, os_roles_v2_art.text_bytes,
+            "baseline vs regalloc OsRolesGate binaries must be distinct for live hot-swap"
         );
 
         let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
@@ -1054,9 +1110,45 @@ impl Stage1CutoverFixture {
                 receipt_quorum_v2_art.text_bytes,
                 receipt_quorum_v2_art.elf_bytes,
             ),
+            (
+                "Stage1ProofPilotBindingV1",
+                Stage1TcbRole::PilotBindingGate,
+                Stage1TcbRole::PilotBindingGate.default_symbol_name(),
+                0x7Bu8,
+                pilot_binding_v1_art.static_stack_bound_bytes,
+                pilot_binding_v1_art.linked_text_bytes,
+                pilot_binding_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofPilotBindingV2",
+                Stage1TcbRole::PilotBindingGate,
+                Stage1TcbRole::PilotBindingGate.default_symbol_name(),
+                0x7Cu8,
+                pilot_binding_v2_art.static_stack_bound_bytes,
+                pilot_binding_v2_art.text_bytes,
+                pilot_binding_v2_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofOsRolesV1",
+                Stage1TcbRole::OsRolesGate,
+                Stage1TcbRole::OsRolesGate.default_symbol_name(),
+                0x7Du8,
+                os_roles_v1_art.static_stack_bound_bytes,
+                os_roles_v1_art.linked_text_bytes,
+                os_roles_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofOsRolesV2",
+                Stage1TcbRole::OsRolesGate,
+                Stage1TcbRole::OsRolesGate.default_symbol_name(),
+                0x7Eu8,
+                os_roles_v2_art.static_stack_bound_bytes,
+                os_roles_v2_art.text_bytes,
+                os_roles_v2_art.elf_bytes,
+            ),
         ];
 
-        // Compile all 26 code-bound Lean 4.35 proofs in parallel.
+        // Compile all 30 code-bound Lean 4.35 proofs in parallel.
         let mut built: Vec<PackagedStage1Kernel> = std::thread::scope(|scope| {
             let handles: Vec<_> = specs
                 .into_iter()
@@ -1138,6 +1230,10 @@ impl Stage1CutoverFixture {
 
         let _ = fs::remove_dir_all(&work_dir);
 
+        let os_roles_v2_regalloc = built.pop().expect("os_roles_v2_regalloc");
+        let os_roles_v1 = built.pop().expect("os_roles_v1");
+        let pilot_binding_v2_regalloc = built.pop().expect("pilot_binding_v2_regalloc");
+        let pilot_binding_v1 = built.pop().expect("pilot_binding_v1");
         let receipt_quorum_v2_regalloc = built.pop().expect("receipt_quorum_v2_regalloc");
         let receipt_quorum_v1 = built.pop().expect("receipt_quorum_v1");
         let wasm_t2_admit_v2_regalloc = built.pop().expect("wasm_t2_admit_v2_regalloc");
@@ -1195,6 +1291,10 @@ impl Stage1CutoverFixture {
             wasm_t2_admit_v2_regalloc,
             receipt_quorum_v1,
             receipt_quorum_v2_regalloc,
+            pilot_binding_v1,
+            pilot_binding_v2_regalloc,
+            os_roles_v1,
+            os_roles_v2_regalloc,
         }
     }
 }
@@ -5137,6 +5237,816 @@ fn verify_all_receipt_quorum_gate_vectors(
     vectors.len() + raw_cases.len()
 }
 
+fn valid_pilot_binding_input(tier: u32) -> Stage1PilotBindingInput {
+    let (pilot_profile_tag, host_isa_wire_id, residual_mask) = match tier {
+        STAGE1_PILOT_TIER_T1_RTL_HARDWARE => (
+            STAGE1_PILOT_PROFILE_RTL_HARDWARE,
+            STAGE1_PILOT_ISA_X86_64,
+            STAGE1_PILOT_REQUIRED_RESIDUAL_T1_RTL | STAGE1_PILOT_RESIDUAL_MICROARCH_OOO,
+        ),
+        STAGE1_PILOT_TIER_T2_PORTABLE_BYTECODE => (
+            STAGE1_PILOT_PROFILE_PORTABLE_WASM_T2,
+            STAGE1_PILOT_ISA_WASM32,
+            STAGE1_PILOT_REQUIRED_RESIDUAL_T2_WASM | STAGE1_PILOT_RESIDUAL_COLD_FFI_GLUE,
+        ),
+        _ => (
+            STAGE1_PILOT_PROFILE_STATIC_PVH,
+            STAGE1_PILOT_ISA_X86_64,
+            STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE | STAGE1_PILOT_RESIDUAL_MICROARCH_OOO,
+        ),
+    };
+    Stage1PilotBindingInput {
+        schema_version: STAGE1_PILOT_BINDING_SCHEMA_V1,
+        pilot_profile_tag,
+        host_isa_wire_id,
+        pkg_isa_wire_id: host_isa_wire_id,
+        verification_tier: tier,
+        residual_mask,
+        isa_required_mask: 0x03,
+        isa_host_mask: 0x07,
+        fragment_count: 16,
+        extent_len_bytes: 2_048,
+        epilogue_offset: 2_040,
+        consumer_stmt_bound: 1,
+        dossier_frozen_flag: 1,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        abi_id: [0x33u8; 32],
+        impl_cert_blake3: [0x44u8; 32],
+        artifact_blake3: [0x55u8; 32],
+        core_sem_id: [0x66u8; 32],
+        target_sem_id: [0x77u8; 32],
+        checker_id: [0x88u8; 32],
+    }
+}
+
+fn reference_pilot_binding_gate(
+    input: &Stage1PilotBindingInput,
+    in_len: i64,
+) -> Stage1PilotBindingSummary {
+    let fail = |status: i64| Stage1PilotBindingSummary {
+        status,
+        verification_tier: 0,
+        host_isa_wire_id: 0,
+        required_residual_mask: 0,
+    };
+    let in_len_u = u64::from_le_bytes(in_len.to_le_bytes());
+    if !(320..=512).contains(&in_len_u) {
+        return fail(1);
+    }
+    if input.schema_version != STAGE1_PILOT_BINDING_SCHEMA_V1
+        || !(1..=4).contains(&input.pilot_profile_tag)
+    {
+        return fail(2);
+    }
+    if !(1..=4).contains(&input.host_isa_wire_id) || input.pkg_isa_wire_id != input.host_isa_wire_id
+    {
+        return fail(3);
+    }
+    let tier_honest = match input.verification_tier {
+        STAGE1_PILOT_TIER_T1_NATIVE_BYTES => {
+            matches!(
+                input.pilot_profile_tag,
+                STAGE1_PILOT_PROFILE_STATIC_PVH | STAGE1_PILOT_PROFILE_DYNAMIC_SO
+            ) && (1..=3).contains(&input.host_isa_wire_id)
+        }
+        STAGE1_PILOT_TIER_T1_RTL_HARDWARE => {
+            input.pilot_profile_tag == STAGE1_PILOT_PROFILE_RTL_HARDWARE
+                && (1..=3).contains(&input.host_isa_wire_id)
+        }
+        STAGE1_PILOT_TIER_T2_PORTABLE_BYTECODE => {
+            input.pilot_profile_tag == STAGE1_PILOT_PROFILE_PORTABLE_WASM_T2
+                && input.host_isa_wire_id == STAGE1_PILOT_ISA_WASM32
+        }
+        _ => false,
+    };
+    if !tier_honest {
+        return fail(4);
+    }
+    let req_mask = match input.verification_tier {
+        STAGE1_PILOT_TIER_T1_RTL_HARDWARE => STAGE1_PILOT_REQUIRED_RESIDUAL_T1_RTL,
+        STAGE1_PILOT_TIER_T2_PORTABLE_BYTECODE => STAGE1_PILOT_REQUIRED_RESIDUAL_T2_WASM,
+        _ => STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE,
+    };
+    if input.residual_mask > STAGE1_PILOT_RESIDUAL_VALID_MASK
+        || (input.residual_mask & req_mask) != req_mask
+    {
+        return fail(5);
+    }
+    if input.isa_required_mask == 0
+        || input.isa_host_mask == 0
+        || (input.isa_required_mask & input.isa_host_mask) != input.isa_required_mask
+    {
+        return fail(6);
+    }
+    if input.fragment_count == 0
+        || input.fragment_count > STAGE1_PILOT_MAX_FRAGMENTS
+        || input.extent_len_bytes == 0
+        || input.extent_len_bytes > STAGE1_PILOT_MAX_EXTENT_BYTES
+        || input.epilogue_offset >= input.extent_len_bytes
+    {
+        return fail(7);
+    }
+    if input.consumer_stmt_bound != 1 || input.dossier_frozen_flag != 1 {
+        return fail(8);
+    }
+    if input.spec_id == [0u8; 32] {
+        return fail(9);
+    }
+    if input.contract_id == [0u8; 32] {
+        return fail(10);
+    }
+    if input.abi_id == [0u8; 32] {
+        return fail(11);
+    }
+    if input.impl_cert_blake3 == [0u8; 32] {
+        return fail(12);
+    }
+    if input.artifact_blake3 == [0u8; 32] || input.core_sem_id == [0u8; 32] {
+        return fail(13);
+    }
+    if input.target_sem_id == [0u8; 32] || input.checker_id == [0u8; 32] {
+        return fail(14);
+    }
+    Stage1PilotBindingSummary {
+        status: 0,
+        verification_tier: u64::from(input.verification_tier),
+        host_isa_wire_id: u64::from(input.host_isa_wire_id),
+        required_residual_mask: u64::from(req_mask),
+    }
+}
+
+fn verify_all_pilot_binding_gate_vectors(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &NativeX86Stage1Port,
+) -> usize {
+    let valid_t1_nat = valid_pilot_binding_input(STAGE1_PILOT_TIER_T1_NATIVE_BYTES);
+    let valid_t1_rtl = valid_pilot_binding_input(STAGE1_PILOT_TIER_T1_RTL_HARDWARE);
+    let valid_t2_wasm = valid_pilot_binding_input(STAGE1_PILOT_TIER_T2_PORTABLE_BYTECODE);
+
+    let mut vectors: Vec<(&str, Stage1PilotBindingInput, i64)> = vec![
+        ("valid T1_NATIVE_BYTES StaticPvh x86_64", valid_t1_nat, 0),
+        ("valid T1_RTL_HARDWARE RtlHardware x86_64", valid_t1_rtl, 0),
+        (
+            "valid T2_PORTABLE_BYTECODE PortableWasmT2 wasm32",
+            valid_t2_wasm,
+            0,
+        ),
+    ];
+
+    let mut valid_arm_so = valid_t1_nat;
+    valid_arm_so.pilot_profile_tag = STAGE1_PILOT_PROFILE_DYNAMIC_SO;
+    valid_arm_so.host_isa_wire_id = STAGE1_PILOT_ISA_AARCH64;
+    valid_arm_so.pkg_isa_wire_id = STAGE1_PILOT_ISA_AARCH64;
+    valid_arm_so.residual_mask = STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE;
+    valid_arm_so.fragment_count = 1;
+    valid_arm_so.extent_len_bytes = 1;
+    valid_arm_so.epilogue_offset = 0;
+    vectors.push((
+        "valid T1_NATIVE_BYTES DynamicSo aarch64 min geom",
+        valid_arm_so,
+        0,
+    ));
+
+    let mut valid_rv_max = valid_t1_nat;
+    valid_rv_max.host_isa_wire_id = STAGE1_PILOT_ISA_RISCV64;
+    valid_rv_max.pkg_isa_wire_id = STAGE1_PILOT_ISA_RISCV64;
+    valid_rv_max.residual_mask = STAGE1_PILOT_RESIDUAL_VALID_MASK;
+    valid_rv_max.fragment_count = STAGE1_PILOT_MAX_FRAGMENTS;
+    valid_rv_max.extent_len_bytes = STAGE1_PILOT_MAX_EXTENT_BYTES;
+    valid_rv_max.epilogue_offset = STAGE1_PILOT_MAX_EXTENT_BYTES - 1;
+    let mut high_bit_dig = [0u8; 32];
+    high_bit_dig[31] = 0x80;
+    valid_rv_max.spec_id = high_bit_dig;
+    valid_rv_max.impl_cert_blake3 = high_bit_dig;
+    valid_rv_max.checker_id = high_bit_dig;
+    vectors.push((
+        "valid T1_NATIVE_BYTES riscv64 max geom + high-bit digests",
+        valid_rv_max,
+        0,
+    ));
+
+    // Error 2: bad schema_version or pilot_profile_tag
+    let mut bad_schema0 = valid_t1_nat;
+    bad_schema0.schema_version = 0;
+    vectors.push(("schema_version 0 -> 2", bad_schema0, 2));
+
+    let mut bad_schema2 = valid_t1_nat;
+    bad_schema2.schema_version = 2;
+    vectors.push(("schema_version 2 -> 2", bad_schema2, 2));
+
+    let mut bad_prof0 = valid_t1_nat;
+    bad_prof0.pilot_profile_tag = 0;
+    vectors.push(("pilot_profile_tag 0 -> 2", bad_prof0, 2));
+
+    let mut bad_prof5 = valid_t1_nat;
+    bad_prof5.pilot_profile_tag = 5;
+    vectors.push(("pilot_profile_tag 5 -> 2", bad_prof5, 2));
+
+    // Error 3: invalid host ISA or host/package mismatch
+    let mut bad_isa0 = valid_t1_nat;
+    bad_isa0.host_isa_wire_id = 0;
+    bad_isa0.pkg_isa_wire_id = 0;
+    vectors.push(("host_isa_wire_id 0 -> 3", bad_isa0, 3));
+
+    let mut bad_isa5 = valid_t1_nat;
+    bad_isa5.host_isa_wire_id = 5;
+    bad_isa5.pkg_isa_wire_id = 5;
+    vectors.push(("host_isa_wire_id 5 -> 3", bad_isa5, 3));
+
+    let mut isa_mismatch = valid_t1_nat;
+    isa_mismatch.pkg_isa_wire_id = STAGE1_PILOT_ISA_AARCH64;
+    vectors.push(("pkg_isa != host_isa -> 3", isa_mismatch, 3));
+
+    // Error 4: invalid tier or tier/profile/ISA dishonesty
+    let mut bad_tier0 = valid_t1_nat;
+    bad_tier0.verification_tier = 0;
+    vectors.push(("verification_tier 0 -> 4", bad_tier0, 4));
+
+    let mut bad_tier4 = valid_t1_nat;
+    bad_tier4.verification_tier = 4;
+    vectors.push(("verification_tier 4 (T3) -> 4", bad_tier4, 4));
+
+    let mut lie_wasm_as_t1 = valid_t2_wasm;
+    lie_wasm_as_t1.verification_tier = STAGE1_PILOT_TIER_T1_NATIVE_BYTES;
+    vectors.push((
+        "dishonest T1_NATIVE_BYTES on wasm32/PortableWasmT2 -> 4",
+        lie_wasm_as_t1,
+        4,
+    ));
+
+    let mut lie_rtl_as_t1_nat = valid_t1_rtl;
+    lie_rtl_as_t1_nat.verification_tier = STAGE1_PILOT_TIER_T1_NATIVE_BYTES;
+    vectors.push((
+        "dishonest T1_NATIVE_BYTES on RtlHardware -> 4",
+        lie_rtl_as_t1_nat,
+        4,
+    ));
+
+    let mut lie_x86_as_t2 = valid_t1_nat;
+    lie_x86_as_t2.verification_tier = STAGE1_PILOT_TIER_T2_PORTABLE_BYTECODE;
+    vectors.push((
+        "dishonest T2_PORTABLE_BYTECODE on x86_64 StaticPvh -> 4",
+        lie_x86_as_t2,
+        4,
+    ));
+
+    // Error 5: ResidualAssumption disclosure gaps or unknown bits
+    let mut t1_miss_cpu = valid_t1_nat;
+    t1_miss_cpu.residual_mask = STAGE1_PILOT_RESIDUAL_VERIFIER_BINS;
+    vectors.push(("T1_NATIVE omits CPU_SILICON -> 5", t1_miss_cpu, 5));
+
+    let mut t1_miss_bins = valid_t1_nat;
+    t1_miss_bins.residual_mask = STAGE1_PILOT_RESIDUAL_CPU_SILICON;
+    vectors.push(("T1_NATIVE omits VERIFIER_BINS -> 5", t1_miss_bins, 5));
+
+    let mut rtl_miss_synth = valid_t1_rtl;
+    rtl_miss_synth.residual_mask = STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE;
+    vectors.push((
+        "T1_RTL_HARDWARE omits HARDWARE_SYNTH_RTL -> 5",
+        rtl_miss_synth,
+        5,
+    ));
+
+    let mut wasm_miss_jit = valid_t2_wasm;
+    wasm_miss_jit.residual_mask = STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE;
+    vectors.push((
+        "T2_PORTABLE_BYTECODE omits HOST_WASM_JIT -> 5",
+        wasm_miss_jit,
+        5,
+    ));
+
+    let mut unknown_res = valid_t1_nat;
+    unknown_res.residual_mask = STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE | 0x40;
+    vectors.push(("unknown residual bit 0x40 -> 5", unknown_res, 5));
+
+    // Error 6: ISA capability subset violations
+    let mut zero_req_cap = valid_t1_nat;
+    zero_req_cap.isa_required_mask = 0;
+    vectors.push(("zero isa_required_mask -> 6", zero_req_cap, 6));
+
+    let mut zero_host_cap = valid_t1_nat;
+    zero_host_cap.isa_host_mask = 0;
+    vectors.push(("zero isa_host_mask -> 6", zero_host_cap, 6));
+
+    let mut missing_host_cap = valid_t1_nat;
+    missing_host_cap.isa_required_mask = 0x1F;
+    missing_host_cap.isa_host_mask = 0x07;
+    vectors.push((
+        "isa_required not subset of isa_host -> 6",
+        missing_host_cap,
+        6,
+    ));
+
+    // Error 7: pilot image geometry bounds
+    let mut zero_frags = valid_t1_nat;
+    zero_frags.fragment_count = 0;
+    vectors.push(("fragment_count 0 -> 7", zero_frags, 7));
+
+    let mut oob_frags = valid_t1_nat;
+    oob_frags.fragment_count = STAGE1_PILOT_MAX_FRAGMENTS + 1;
+    vectors.push(("fragment_count > 4096 -> 7", oob_frags, 7));
+
+    let mut zero_ext = valid_t1_nat;
+    zero_ext.extent_len_bytes = 0;
+    vectors.push(("extent_len_bytes 0 -> 7", zero_ext, 7));
+
+    let mut oob_ext = valid_t1_nat;
+    oob_ext.extent_len_bytes = STAGE1_PILOT_MAX_EXTENT_BYTES + 1;
+    vectors.push(("extent_len_bytes > 16MiB -> 7", oob_ext, 7));
+
+    let mut oob_epi = valid_t1_nat;
+    oob_epi.epilogue_offset = valid_t1_nat.extent_len_bytes;
+    vectors.push(("epilogue_offset == extent_len_bytes -> 7", oob_epi, 7));
+
+    // Error 8: consumer statement binding or frozen dossier separation
+    let mut unbound_stmt = valid_t1_nat;
+    unbound_stmt.consumer_stmt_bound = 0;
+    vectors.push(("consumer_stmt_bound 0 -> 8", unbound_stmt, 8));
+
+    let mut unfrozen_dossier = valid_t1_nat;
+    unfrozen_dossier.dossier_frozen_flag = 0;
+    vectors.push(("dossier_frozen_flag 0 -> 8", unfrozen_dossier, 8));
+
+    // Errors 9..=14: zero 4-layer & pilot-profile digests
+    let mut zero_spec = valid_t1_nat;
+    zero_spec.spec_id = [0u8; 32];
+    vectors.push(("zero spec_id -> 9", zero_spec, 9));
+
+    let mut zero_contract = valid_t1_nat;
+    zero_contract.contract_id = [0u8; 32];
+    vectors.push(("zero contract_id -> 10", zero_contract, 10));
+
+    let mut zero_abi = valid_t1_nat;
+    zero_abi.abi_id = [0u8; 32];
+    vectors.push(("zero abi_id -> 11", zero_abi, 11));
+
+    let mut zero_impl = valid_t1_nat;
+    zero_impl.impl_cert_blake3 = [0u8; 32];
+    vectors.push(("zero impl_cert_blake3 -> 12", zero_impl, 12));
+
+    let mut zero_art = valid_t1_nat;
+    zero_art.artifact_blake3 = [0u8; 32];
+    vectors.push(("zero artifact_blake3 -> 13", zero_art, 13));
+
+    let mut zero_core_sem = valid_t1_nat;
+    zero_core_sem.core_sem_id = [0u8; 32];
+    vectors.push(("zero core_sem_id -> 13", zero_core_sem, 13));
+
+    let mut zero_tgt_sem = valid_t1_nat;
+    zero_tgt_sem.target_sem_id = [0u8; 32];
+    vectors.push(("zero target_sem_id -> 14", zero_tgt_sem, 14));
+
+    let mut zero_chk = valid_t1_nat;
+    zero_chk.checker_id = [0u8; 32];
+    vectors.push(("zero checker_id -> 14", zero_chk, 14));
+
+    // Priority check: schema(2) overrides tier(4) and zero checker_id(14)
+    let mut prio = valid_t1_nat;
+    prio.schema_version = 9;
+    prio.verification_tier = 9;
+    prio.checker_id = [0u8; 32];
+    vectors.push(("priority schema(2) > tier(4) > checker(14)", prio, 2));
+
+    for (label, input, expected_status) in &vectors {
+        let ref_out = reference_pilot_binding_gate(input, 320);
+        assert_eq!(
+            ref_out.status, *expected_status,
+            "reference PilotBindingGate sanity: {label}"
+        );
+        let live_out = registry
+            .dispatch_stage1_pilot_binding_gate(port, input)
+            .unwrap_or_else(|e| panic!("live PilotBindingGate dispatch failed ({label}): {e}"));
+        assert_eq!(
+            live_out, ref_out,
+            "PilotBindingGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw in_len boundary tests (< 320, negative, > 512 -> 1; 512 -> 0)
+    let valid_frame = encode_stage1_pilot_binding(&valid_t1_nat);
+    let raw_cases: &[(&str, i64, i64, u64, u64, u64)] = &[
+        ("in_len 319 -> 1", 319, 1, 0, 0, 0),
+        ("in_len -1 -> 1", -1, 1, 0, 0, 0),
+        ("in_len 513 -> 1", 513, 1, 0, 0, 0),
+        (
+            "in_len 512 -> 0",
+            512,
+            0,
+            u64::from(STAGE1_PILOT_TIER_T1_NATIVE_BYTES),
+            u64::from(STAGE1_PILOT_ISA_X86_64),
+            u64::from(STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE),
+        ),
+    ];
+    for &(label, in_len, exp_rc, exp_tier, exp_isa, exp_mask) in raw_cases {
+        let mut out = [0u8; 512];
+        let mut inp = [0u8; 512];
+        inp[..320].copy_from_slice(&valid_frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len,
+            arg: 0,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::PilotBindingGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw PilotBindingGate call ({label}): {e}"));
+        assert_eq!(rc, exp_rc, "raw PilotBindingGate status mismatch ({label})");
+        assert_eq!(
+            u64::from_le_bytes(out[0..8].try_into().expect("8B verification_tier")),
+            exp_tier,
+            "raw PilotBindingGate verification_tier mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().expect("8B host_isa_wire_id")),
+            exp_isa,
+            "raw PilotBindingGate host_isa_wire_id mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[16..24].try_into().expect("8B required_residual_mask")),
+            exp_mask,
+            "raw PilotBindingGate required_residual_mask mismatch ({label})"
+        );
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
+fn valid_os_roles_input(consumes_permit: bool, has_dma: bool) -> Stage1OsRolesInput {
+    Stage1OsRolesInput {
+        role_schema_v2: STAGE1_OS_ROLES_SCHEMA_V2,
+        buf_param_count: 2,
+        scalar_param_count: 2,
+        buffers_first_flag: 1,
+        world_in_count: 1,
+        world_out_count: 1,
+        world_alias_flags: 0,
+        dma_typestate_flags: if has_dma {
+            STAGE1_OS_ROLES_DMA_VOLATILE_BIT | STAGE1_OS_ROLES_DMA_COPY_OUT_VALIDATED_BIT
+        } else {
+            0
+        },
+        raw_ptr_escape_count: 0,
+        heap_alloc_flag: 0,
+        frame_bytes: 512,
+        callee_count: 4,
+        call_depth: 2,
+        permit_linear_flags: if consumes_permit {
+            STAGE1_OS_ROLES_PERMIT_CONSUMES_BIT | STAGE1_OS_ROLES_PERMIT_AUTHORITY_BOUND_BIT
+        } else {
+            0
+        },
+        defined_mask: 0x00FF,
+        read_mask: 0x003F,
+        init_param_mask: 0x000F,
+        sw_import_id: [0x11u8; 32],
+        prog_merkle_blake3: [0x22u8; 32],
+        contract_blake3: [0x33u8; 32],
+        effects_blake3: [0x44u8; 32],
+        authority_import_id: if consumes_permit {
+            [0x55u8; 32]
+        } else {
+            [0u8; 32]
+        },
+    }
+}
+
+fn reference_os_roles_gate(input: &Stage1OsRolesInput, in_len: i64) -> Stage1OsRolesSummary {
+    let fail = |status: i64| Stage1OsRolesSummary {
+        status,
+        total_arity: 0,
+        callee_count: 0,
+        defined_mask: 0,
+    };
+    let in_len_u = u64::from_le_bytes(in_len.to_le_bytes());
+    if !(256..=512).contains(&in_len_u) {
+        return fail(1);
+    }
+    if input.role_schema_v2 != STAGE1_OS_ROLES_SCHEMA_V2 {
+        return fail(2);
+    }
+    let total_arity = u64::from(input.buf_param_count) + u64::from(input.scalar_param_count);
+    if input.buf_param_count == 0
+        || total_arity > u64::from(STAGE1_OS_ROLES_MAX_ARITY)
+        || input.buffers_first_flag != 1
+    {
+        return fail(3);
+    }
+    if input.world_in_count != 1 || input.world_out_count != 1 || input.world_alias_flags != 0 {
+        return fail(4);
+    }
+    let dma_unk = input.dma_typestate_flags > STAGE1_OS_ROLES_DMA_VALID_MASK;
+    let dma_df = (input.dma_typestate_flags & STAGE1_OS_ROLES_DMA_DOUBLE_FETCH_BIT) != 0;
+    let dma_vol = (input.dma_typestate_flags & STAGE1_OS_ROLES_DMA_VOLATILE_BIT) != 0;
+    let dma_val = (input.dma_typestate_flags & STAGE1_OS_ROLES_DMA_COPY_OUT_VALIDATED_BIT) != 0;
+    if dma_unk || dma_df || (dma_vol && !dma_val) {
+        return fail(5);
+    }
+    if input.raw_ptr_escape_count != 0 || input.heap_alloc_flag != 0 {
+        return fail(6);
+    }
+    if input.frame_bytes > STAGE1_OS_ROLES_MAX_FRAME_BYTES || (input.frame_bytes & 15) != 0 {
+        return fail(7);
+    }
+    if input.callee_count > STAGE1_OS_ROLES_MAX_CALLEE_COUNT
+        || input.call_depth > STAGE1_OS_ROLES_MAX_CALL_DEPTH
+    {
+        return fail(8);
+    }
+    let perm_unk = input.permit_linear_flags > STAGE1_OS_ROLES_PERMIT_VALID_MASK;
+    let perm_forg = (input.permit_linear_flags & STAGE1_OS_ROLES_PERMIT_REUSED_FORGED_BIT) != 0;
+    let perm_cons = (input.permit_linear_flags & STAGE1_OS_ROLES_PERMIT_CONSUMES_BIT) != 0;
+    let perm_auth = (input.permit_linear_flags & STAGE1_OS_ROLES_PERMIT_AUTHORITY_BOUND_BIT) != 0;
+    if perm_unk
+        || perm_forg
+        || (perm_cons && (!perm_auth || input.authority_import_id == [0u8; 32]))
+    {
+        return fail(9);
+    }
+    if input.defined_mask == 0
+        || input.init_param_mask == 0
+        || (input.init_param_mask & input.defined_mask) != input.init_param_mask
+        || (input.read_mask & input.defined_mask) != input.read_mask
+    {
+        return fail(10);
+    }
+    if input.sw_import_id == [0u8; 32] {
+        return fail(11);
+    }
+    if input.prog_merkle_blake3 == [0u8; 32] {
+        return fail(12);
+    }
+    if input.contract_blake3 == [0u8; 32] {
+        return fail(13);
+    }
+    if input.effects_blake3 == [0u8; 32] {
+        return fail(14);
+    }
+    Stage1OsRolesSummary {
+        status: 0,
+        total_arity,
+        callee_count: u64::from(input.callee_count),
+        defined_mask: input.defined_mask,
+    }
+}
+
+fn verify_all_os_roles_gate_vectors(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &NativeX86Stage1Port,
+) -> usize {
+    let valid_full = valid_os_roles_input(true, true);
+    let valid_pure = valid_os_roles_input(false, false);
+
+    let mut vectors: Vec<(&str, Stage1OsRolesInput, i64)> = vec![
+        ("valid permit+DMA 4-arg os_roles", valid_full, 0),
+        ("valid pure leaf no-permit no-DMA", valid_pure, 0),
+    ];
+
+    let mut valid_min = valid_pure;
+    valid_min.buf_param_count = 1;
+    valid_min.scalar_param_count = 0;
+    valid_min.frame_bytes = 0;
+    valid_min.callee_count = 0;
+    valid_min.call_depth = 0;
+    valid_min.defined_mask = 0x01;
+    valid_min.read_mask = 0x00;
+    valid_min.init_param_mask = 0x01;
+    vectors.push(("valid minimum arity=1 frame=0 leaf", valid_min, 0));
+
+    let mut valid_max = valid_full;
+    valid_max.frame_bytes = STAGE1_OS_ROLES_MAX_FRAME_BYTES;
+    valid_max.callee_count = STAGE1_OS_ROLES_MAX_CALLEE_COUNT;
+    valid_max.call_depth = STAGE1_OS_ROLES_MAX_CALL_DEPTH;
+    valid_max.defined_mask = u64::MAX;
+    valid_max.read_mask = u64::MAX;
+    valid_max.init_param_mask = 0x000F;
+    let mut hi_dig = [0u8; 32];
+    hi_dig[31] = 0x80;
+    valid_max.sw_import_id = hi_dig;
+    valid_max.authority_import_id = hi_dig;
+    vectors.push(("valid exact max frame/callees/depth/masks", valid_max, 0));
+
+    let mut valid_copy_only = valid_pure;
+    valid_copy_only.dma_typestate_flags = STAGE1_OS_ROLES_DMA_COPY_OUT_VALIDATED_BIT;
+    vectors.push((
+        "valid copy-out bit without volatile bit",
+        valid_copy_only,
+        0,
+    ));
+
+    // Error 2: bad role_schema_v2
+    let mut bad_v1 = valid_full;
+    bad_v1.role_schema_v2 = 1;
+    vectors.push(("legacy v1 role schema -> 2", bad_v1, 2));
+
+    let mut bad_v3 = valid_full;
+    bad_v3.role_schema_v2 = 3;
+    vectors.push(("unknown v3 role schema -> 2", bad_v3, 2));
+
+    // Error 3: buffers-first ABI arity violations
+    let mut zero_buf = valid_full;
+    zero_buf.buf_param_count = 0;
+    vectors.push(("buf_param_count 0 -> 3", zero_buf, 3));
+
+    let mut arity5 = valid_full;
+    arity5.buf_param_count = 3;
+    arity5.scalar_param_count = 2;
+    vectors.push(("total arity 5 > 4 -> 3", arity5, 3));
+
+    let mut scalar_before_buf = valid_full;
+    scalar_before_buf.buffers_first_flag = 0;
+    vectors.push(("buffers_first_flag 0 -> 3", scalar_before_buf, 3));
+
+    // Error 4: linear World ownership violations
+    let mut world_in0 = valid_full;
+    world_in0.world_in_count = 0;
+    vectors.push(("missing World input -> 4", world_in0, 4));
+
+    let mut world_in2 = valid_full;
+    world_in2.world_in_count = 2;
+    vectors.push(("duplicated World input -> 4", world_in2, 4));
+
+    let mut world_drop = valid_full;
+    world_drop.world_out_count = 0;
+    vectors.push(("dropped World output -> 4", world_drop, 4));
+
+    let mut world_dup = valid_full;
+    world_dup.world_out_count = 2;
+    vectors.push(("duplicated World output -> 4", world_dup, 4));
+
+    let mut world_alias = valid_full;
+    world_alias.world_alias_flags = 1;
+    vectors.push(("aliased World -> 4", world_alias, 4));
+
+    // Error 5: volatile/DMA typestate violations
+    let mut dma_unval = valid_full;
+    dma_unval.dma_typestate_flags = STAGE1_OS_ROLES_DMA_VOLATILE_BIT;
+    vectors.push(("volatile DMA without copy-out validate -> 5", dma_unval, 5));
+
+    let mut dma_df = valid_full;
+    dma_df.dma_typestate_flags = STAGE1_OS_ROLES_DMA_VOLATILE_BIT
+        | STAGE1_OS_ROLES_DMA_COPY_OUT_VALIDATED_BIT
+        | STAGE1_OS_ROLES_DMA_DOUBLE_FETCH_BIT;
+    vectors.push(("DMA double-fetch detected -> 5", dma_df, 5));
+
+    let mut dma_unk = valid_full;
+    dma_unk.dma_typestate_flags = 0x08;
+    vectors.push(("unknown DMA typestate bit 0x08 -> 5", dma_unk, 5));
+
+    // Error 6: raw-pointer escapes or hot-path heap allocation
+    let mut raw_ptr = valid_full;
+    raw_ptr.raw_ptr_escape_count = 1;
+    vectors.push(("raw pointer escape count 1 -> 6", raw_ptr, 6));
+
+    let mut heap_alloc = valid_full;
+    heap_alloc.heap_alloc_flag = 1;
+    vectors.push(("hot-path heap_alloc_flag 1 -> 6", heap_alloc, 6));
+
+    // Error 7: frame_bytes OOB or misaligned
+    let mut big_frame = valid_full;
+    big_frame.frame_bytes = STAGE1_OS_ROLES_MAX_FRAME_BYTES + 16;
+    vectors.push(("frame_bytes > 64 KiB -> 7", big_frame, 7));
+
+    let mut unalign_frame = valid_full;
+    unalign_frame.frame_bytes = 520;
+    vectors.push(("unaligned frame_bytes mod 16 -> 7", unalign_frame, 7));
+
+    // Error 8: callee_count or call_depth OOB
+    let mut oob_callees = valid_full;
+    oob_callees.callee_count = STAGE1_OS_ROLES_MAX_CALLEE_COUNT + 1;
+    vectors.push(("callee_count > 32 -> 8", oob_callees, 8));
+
+    let mut oob_depth = valid_full;
+    oob_depth.call_depth = STAGE1_OS_ROLES_MAX_CALL_DEPTH + 1;
+    vectors.push(("call_depth > 16 -> 8", oob_depth, 8));
+
+    // Error 9: linear permit & authority binding violations
+    let mut perm_no_auth = valid_full;
+    perm_no_auth.permit_linear_flags = STAGE1_OS_ROLES_PERMIT_CONSUMES_BIT;
+    vectors.push((
+        "consumes permit without authority_bound bit -> 9",
+        perm_no_auth,
+        9,
+    ));
+
+    let mut perm_zero_auth_id = valid_full;
+    perm_zero_auth_id.authority_import_id = [0u8; 32];
+    vectors.push((
+        "consumes permit with zero authority_import_id -> 9",
+        perm_zero_auth_id,
+        9,
+    ));
+
+    let mut perm_reused = valid_full;
+    perm_reused.permit_linear_flags |= STAGE1_OS_ROLES_PERMIT_REUSED_FORGED_BIT;
+    vectors.push(("permit reused/forged bit -> 9", perm_reused, 9));
+
+    let mut perm_unk = valid_full;
+    perm_unk.permit_linear_flags = 0x08;
+    vectors.push(("unknown permit flag bit 0x08 -> 9", perm_unk, 9));
+
+    // Error 10: definite-assignment bitmask violations
+    let mut zero_def = valid_full;
+    zero_def.defined_mask = 0;
+    vectors.push(("zero defined_mask -> 10", zero_def, 10));
+
+    let mut zero_init = valid_full;
+    zero_init.init_param_mask = 0;
+    vectors.push(("zero init_param_mask -> 10", zero_init, 10));
+
+    let mut init_not_def = valid_full;
+    init_not_def.init_param_mask = 0x0100;
+    vectors.push((
+        "init_param_mask not subset of defined_mask -> 10",
+        init_not_def,
+        10,
+    ));
+
+    let mut read_undef = valid_full;
+    read_undef.read_mask = 0x0100;
+    vectors.push(("read of undefined SSA slot -> 10", read_undef, 10));
+
+    // Errors 11..=14: zero v2 SwImportId custody digests
+    let mut zero_sw = valid_full;
+    zero_sw.sw_import_id = [0u8; 32];
+    vectors.push(("zero sw_import_id -> 11", zero_sw, 11));
+
+    let mut zero_pm = valid_full;
+    zero_pm.prog_merkle_blake3 = [0u8; 32];
+    vectors.push(("zero prog_merkle_blake3 -> 12", zero_pm, 12));
+
+    let mut zero_ct = valid_full;
+    zero_ct.contract_blake3 = [0u8; 32];
+    vectors.push(("zero contract_blake3 -> 13", zero_ct, 13));
+
+    let mut zero_ef = valid_full;
+    zero_ef.effects_blake3 = [0u8; 32];
+    vectors.push(("zero effects_blake3 -> 14", zero_ef, 14));
+
+    // Priority check: schema(2) overrides raw_ptr(6) and zero effects(14)
+    let mut prio = valid_full;
+    prio.role_schema_v2 = 99;
+    prio.raw_ptr_escape_count = 3;
+    prio.effects_blake3 = [0u8; 32];
+    vectors.push(("priority schema(2) > raw_ptr(6) > effects(14)", prio, 2));
+
+    for (label, input, expected_status) in &vectors {
+        let ref_out = reference_os_roles_gate(input, 256);
+        assert_eq!(
+            ref_out.status, *expected_status,
+            "reference OsRolesGate sanity: {label}"
+        );
+        let live_out = registry
+            .dispatch_stage1_os_roles_gate(port, input)
+            .unwrap_or_else(|e| panic!("live OsRolesGate dispatch failed ({label}): {e}"));
+        assert_eq!(
+            live_out, ref_out,
+            "OsRolesGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw in_len boundary tests (< 256, negative, > 512 -> 1; 512 -> 0)
+    let valid_frame = encode_stage1_os_roles(&valid_full);
+    let raw_cases: &[(&str, i64, i64, u64, u64, u64)] = &[
+        ("in_len 255 -> 1", 255, 1, 0, 0, 0),
+        ("in_len -1 -> 1", -1, 1, 0, 0, 0),
+        ("in_len 513 -> 1", 513, 1, 0, 0, 0),
+        ("in_len 512 -> 0", 512, 0, 4, 4, 0x00FF),
+    ];
+    for &(label, in_len, exp_rc, exp_arity, exp_callees, exp_def_mask) in raw_cases {
+        let mut out = [0u8; 512];
+        let mut inp = [0u8; 512];
+        inp[..256].copy_from_slice(&valid_frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len,
+            arg: 0,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::OsRolesGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw OsRolesGate call ({label}): {e}"));
+        assert_eq!(rc, exp_rc, "raw OsRolesGate status mismatch ({label})");
+        assert_eq!(
+            u64::from_le_bytes(out[0..8].try_into().expect("8B total_arity")),
+            exp_arity,
+            "raw OsRolesGate total_arity mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().expect("8B callee_count")),
+            exp_callees,
+            "raw OsRolesGate callee_count mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[16..24].try_into().expect("8B defined_mask")),
+            exp_def_mask,
+            "raw OsRolesGate defined_mask mismatch ({label})"
+        );
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
 #[test]
 fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     let fx = Stage1CutoverFixture::get();
@@ -5192,7 +6102,7 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     assert_eq!(tamper_err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
     assert_eq!(port.active_rx_region_count(), 0);
 
-    // 1. Admit & RX-seal ALL 14 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
+    // 1. Admit & RX-seal ALL 16 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
     let cic_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
     let npkg_handle = admit_packaged_kernel(fx, &mut port, &fx.npkg_v3_hdr);
     let nld1_handle = admit_packaged_kernel(fx, &mut port, &fx.nld1_hdr);
@@ -5207,6 +6117,8 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     let sandbox_policy_handle = admit_packaged_kernel(fx, &mut port, &fx.sandbox_policy_v1);
     let wasm_t2_admit_handle = admit_packaged_kernel(fx, &mut port, &fx.wasm_t2_admit_v1);
     let receipt_quorum_handle = admit_packaged_kernel(fx, &mut port, &fx.receipt_quorum_v1);
+    let pilot_binding_handle = admit_packaged_kernel(fx, &mut port, &fx.pilot_binding_v1);
+    let os_roles_handle = admit_packaged_kernel(fx, &mut port, &fx.os_roles_v1);
 
     assert_eq!(cic_handle.symbol_size_bytes(), fx.cic_v1.exec_bytes.len());
     assert_eq!(
@@ -5261,7 +6173,15 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         receipt_quorum_handle.symbol_size_bytes(),
         fx.receipt_quorum_v1.exec_bytes.len()
     );
-    assert_eq!(port.active_rx_region_count(), 14);
+    assert_eq!(
+        pilot_binding_handle.symbol_size_bytes(),
+        fx.pilot_binding_v1.exec_bytes.len()
+    );
+    assert_eq!(
+        os_roles_handle.symbol_size_bytes(),
+        fx.os_roles_v1.exec_bytes.len()
+    );
+    assert_eq!(port.active_rx_region_count(), 16);
 
     registry
         .install_verified(cic_handle)
@@ -5305,7 +6225,13 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     registry
         .install_verified(receipt_quorum_handle)
         .expect("install Stage-1 ReceiptQuorumGate");
-    assert_eq!(registry.installed_count(), 14);
+    registry
+        .install_verified(pilot_binding_handle)
+        .expect("install Stage-1 PilotBindingGate");
+    registry
+        .install_verified(os_roles_handle)
+        .expect("install Stage-1 OsRolesGate");
+    assert_eq!(registry.installed_count(), 16);
 
     // 2. Live sealed RX native x86-64 execution of Kernel #1: `CicPolicyGate`
     //    100% parity against Verus `noble_pcc_elf_core::tcb_parsers::lean_kernel_policy_core`.
@@ -5608,6 +6534,32 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         fx.receipt_quorum_v2_regalloc.stack_bound_bytes,
         receipt_quorum_vec_count
     );
+
+    // 16. Live sealed RX native x86-64 execution of Kernel #15: `PilotBindingGate`
+    //     100% parity across all 3 honest tiers + all 14 distinct fail-closed error codes (1..=14).
+    let pilot_binding_vec_count = verify_all_pilot_binding_gate_vectors(&registry, &port);
+    assert!(pilot_binding_vec_count >= 35);
+    eprintln!(
+        "[stage1-cutover] tcb_pilot_binding_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
+        fx.pilot_binding_v1.exec_bytes.len(),
+        fx.pilot_binding_v1.stack_bound_bytes,
+        fx.pilot_binding_v2_regalloc.exec_bytes.len(),
+        fx.pilot_binding_v2_regalloc.stack_bound_bytes,
+        pilot_binding_vec_count
+    );
+
+    // 17. Live sealed RX native x86-64 execution of Kernel #16: `OsRolesGate`
+    //     100% parity across all positive + all 14 distinct fail-closed error codes (1..=14).
+    let os_roles_vec_count = verify_all_os_roles_gate_vectors(&registry, &port);
+    assert!(os_roles_vec_count >= 35);
+    eprintln!(
+        "[stage1-cutover] tcb_os_roles_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
+        fx.os_roles_v1.exec_bytes.len(),
+        fx.os_roles_v1.stack_bound_bytes,
+        fx.os_roles_v2_regalloc.exec_bytes.len(),
+        fx.os_roles_v2_regalloc.stack_bound_bytes,
+        os_roles_vec_count
+    );
 }
 
 #[test]
@@ -5616,7 +6568,7 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
     let mut port = NativeX86Stage1Port::new(256 * 1024);
     let mut registry = Stage1SelfHostedTcbRegistry::new();
 
-    // 1. All 14 typed dispatchers MUST fail closed with `E_STAGE1_TCB_KERNEL_NOT_ADMITTED`
+    // 1. All 16 typed dispatchers MUST fail closed with `E_STAGE1_TCB_KERNEL_NOT_ADMITTED`
     //    on an empty registry (ZERO Rust fallback!).
     let empty_pod = [0u8; 128];
     let cic_err = registry
@@ -5694,6 +6646,19 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
         .dispatch_stage1_receipt_quorum_gate(&port, &valid_receipt_quorum_input())
         .expect_err("unadmitted ReceiptQuorumGate must fail closed");
     assert_eq!(receipt_quorum_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let pilot_binding_err = registry
+        .dispatch_stage1_pilot_binding_gate(
+            &port,
+            &valid_pilot_binding_input(STAGE1_PILOT_TIER_T1_NATIVE_BYTES),
+        )
+        .expect_err("unadmitted PilotBindingGate must fail closed");
+    assert_eq!(pilot_binding_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let os_roles_err = registry
+        .dispatch_stage1_os_roles_gate(&port, &valid_os_roles_input(true, true))
+        .expect_err("unadmitted OsRolesGate must fail closed");
+    assert_eq!(os_roles_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
 
     // 2. Stage-0 admit & install `CicPolicyGate` v1 (baseline x86-64), verify all vectors live.
     let v1_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
@@ -6296,6 +7261,41 @@ fn stage0_receipt_quorum_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotsw
         verify_all_receipt_quorum_gate_vectors,
         |reg, port| {
             reg.dispatch_stage1_receipt_quorum_gate(port, &valid_receipt_quorum_input())
+                .map(|_| ())
+        },
+    );
+}
+
+#[test]
+fn stage0_pilot_binding_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    assert_1bit_tamper_refusal_and_hotswap(
+        fx,
+        &fx.pilot_binding_v1,
+        &fx.pilot_binding_v2_regalloc,
+        0x7B,
+        verify_all_pilot_binding_gate_vectors,
+        |reg, port| {
+            reg.dispatch_stage1_pilot_binding_gate(
+                port,
+                &valid_pilot_binding_input(STAGE1_PILOT_TIER_T1_NATIVE_BYTES),
+            )
+            .map(|_| ())
+        },
+    );
+}
+
+#[test]
+fn stage0_os_roles_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    assert_1bit_tamper_refusal_and_hotswap(
+        fx,
+        &fx.os_roles_v1,
+        &fx.os_roles_v2_regalloc,
+        0x7D,
+        verify_all_os_roles_gate_vectors,
+        |reg, port| {
+            reg.dispatch_stage1_os_roles_gate(port, &valid_os_roles_input(true, true))
                 .map(|_| ())
         },
     );

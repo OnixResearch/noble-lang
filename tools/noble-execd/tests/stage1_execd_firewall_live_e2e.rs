@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
-//! Live Stage-1 `.nssa` 10-Kernel TCB Admission Gate + Pure `.nssa` Agent Firewall + Pure `.nssa`
+//! Live Stage-1 `.nssa` 12-Kernel TCB Admission Gate + Pure `.nssa` Agent Firewall + Pure `.nssa`
 //! CAS Store-Routing & Subtyping Policy Kernel E2E Suite (`.npkg` v3, `StrictNpkgV3Only`, ZERO
 //! Rust Fallback).
 //!
-//! Compiles ALL 10 Stage-1 `.nssa` TCB kernels (`tcb_npkg_v3_header_check`,
+//! Compiles ALL 12 Stage-1 `.nssa` TCB kernels (`tcb_npkg_v3_header_check`,
 //! `tcb_nld1_header_check`, `tcb_cic_policy_gate`, `tcb_lms_envelope_gate`,
 //! `tcb_nssa_definit_gate`, `tcb_elf_pvh_gate`, `tcb_wx_seal_gate`, `tcb_manifest_pin_gate`,
-//! `tcb_linked_subsumption_gate`, `tcb_option_b_custody_gate`) PLUS
+//! `tcb_linked_subsumption_gate`, `tcb_option_b_custody_gate`, `tcb_resource_bound_gate`,
+//! `tcb_sandbox_policy_gate`) PLUS
 //! `kernels/os/noble_firewall_step.nssa` AND `kernels/os/noble_store_route_step.nssa` (`baseline`
 //! AND `regalloc`) via `noble-lower` into real x86-64 machine bytes, packages each into a real
 //! Lean-4.35-proved, code-bound `.npkg` v3 container, admits and RX-seals them strictly through
@@ -31,13 +32,20 @@ use noble_embed::spec_hotswap::{
 use noble_embed::stage1_store_boot::{
     admit_stage1_tcb_kernel, Stage1CallArgs, Stage1DispatchPolicy, Stage1LinkedSubsumptionInput,
     Stage1LmsEnvelopeInput, Stage1ManifestPinInput, Stage1NssaDefInitInput,
-    Stage1OptionBCustodyInput, Stage1SealedExec4ArgPort, Stage1TcbRole, Stage1WxSealInput,
-    E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID,
-    STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_MANIFEST_ISA_AARCH64, STAGE1_MANIFEST_ISA_X86_64,
-    STAGE1_MANIFEST_PIN_SCHEMA_V2, STAGE1_NSSA_DEFINIT_MAGIC, STAGE1_OPTION_B_DEPTH_SPEC_VERIFIED,
+    Stage1OptionBCustodyInput, Stage1ResourceBoundInput, Stage1SandboxPolicyInput,
+    Stage1SealedExec4ArgPort, Stage1TcbRole, Stage1WxSealInput, E_STAGE1_TCB_IO_MUTATED,
+    E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC,
+    STAGE1_MANIFEST_ISA_AARCH64, STAGE1_MANIFEST_ISA_X86_64, STAGE1_MANIFEST_PIN_SCHEMA_V2,
+    STAGE1_NSSA_DEFINIT_MAGIC, STAGE1_OPTION_B_DEPTH_SPEC_VERIFIED,
     STAGE1_OPTION_B_NANODA_STACK_BYTES, STAGE1_OPTION_B_STMT_AUTHORITY_CONSUMER_OWNED,
-    STAGE1_OPTION_B_STMT_AUTHORITY_LEGACY_CALLER_SUPPLIED, STAGE1_WX_PROT_RWX, STAGE1_WX_PROT_RX,
-    STAGE1_WX_STATE_REVOKED, STAGE1_WX_STATE_RX_CLEAN, STAGE1_WX_STATE_STAGED_RW,
+    STAGE1_OPTION_B_STMT_AUTHORITY_LEGACY_CALLER_SUPPLIED, STAGE1_RESOURCE_MAX_CALL_DEPTH,
+    STAGE1_RESOURCE_MAX_CODE_BYTES, STAGE1_RESOURCE_MAX_STACK_BYTES,
+    STAGE1_RESOURCE_MAX_STEP_BUDGET, STAGE1_SANDBOX_ISO_HAS_STAGED_BASE,
+    STAGE1_SANDBOX_ISO_NETWORK_DISABLED, STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK,
+    STAGE1_SANDBOX_MOUNT_BASE, STAGE1_SANDBOX_MOUNT_IN, STAGE1_SANDBOX_MOUNT_NIX_STORE,
+    STAGE1_SANDBOX_MOUNT_TMP, STAGE1_SANDBOX_MOUNT_WORK, STAGE1_SANDBOX_STAGE_DIR_MODE,
+    STAGE1_SANDBOX_STAGE_FILE_MODE, STAGE1_WX_PROT_RWX, STAGE1_WX_PROT_RX, STAGE1_WX_STATE_REVOKED,
+    STAGE1_WX_STATE_RX_CLEAN, STAGE1_WX_STATE_STAGED_RW,
 };
 use noble_embed::EmbedError;
 use noble_execd::stage1_admit_gate::{
@@ -51,7 +59,8 @@ use noble_execd::stage1_admit_gate::{
     E_STAGE1_GATE_LINKED_SUBSUMPTION_REJECTED, E_STAGE1_GATE_LMS_ENVELOPE_REJECTED,
     E_STAGE1_GATE_MANIFEST_PIN_REJECTED, E_STAGE1_GATE_NLD1_HEADER_REJECTED,
     E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED, E_STAGE1_GATE_NSSA_DEFINIT_REJECTED,
-    E_STAGE1_GATE_OPTION_B_CUSTODY_REJECTED, E_STAGE1_GATE_WX_SEAL_REJECTED,
+    E_STAGE1_GATE_OPTION_B_CUSTODY_REJECTED, E_STAGE1_GATE_RESOURCE_BOUND_REJECTED,
+    E_STAGE1_GATE_SANDBOX_POLICY_REJECTED, E_STAGE1_GATE_WX_SEAL_REJECTED,
     E_STORE_ROUTER_NPKG_SYMBOL_MISMATCH, FIREWALL_STEP_SYMBOL, STORE_ROUTER_CTX_BYTES,
     STORE_ROUTER_IO_BYTES, STORE_ROUTER_REQ_BYTES, STORE_ROUTER_REQ_MAGIC,
     STORE_ROUTER_STEP_SYMBOL,
@@ -602,6 +611,8 @@ struct Stage1FirewallFixture {
     manifest_pin_gate: PackagedKernel,
     linked_subsumption_gate: PackagedKernel,
     option_b_custody_gate: PackagedKernel,
+    resource_bound_gate: PackagedKernel,
+    sandbox_policy_gate: PackagedKernel,
     fw_baseline: PackagedKernel,
     fw_regalloc: PackagedKernel,
     router_baseline: PackagedKernel,
@@ -790,6 +801,34 @@ impl Stage1FirewallFixture {
                 ),
             ),
             (
+                "Stage1FwResourceBound",
+                Stage1TcbRole::ResourceBoundGate,
+                Stage1TcbRole::ResourceBoundGate.default_symbol_name(),
+                0x9Bu8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_resource_bound_gate.nssa",
+                    Stage1TcbRole::ResourceBoundGate.default_symbol_name(),
+                    false,
+                    "tcb_resource_bound_gate",
+                ),
+            ),
+            (
+                "Stage1FwSandboxPolicy",
+                Stage1TcbRole::SandboxPolicyGate,
+                Stage1TcbRole::SandboxPolicyGate.default_symbol_name(),
+                0x9Cu8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_sandbox_policy_gate.nssa",
+                    Stage1TcbRole::SandboxPolicyGate.default_symbol_name(),
+                    false,
+                    "tcb_sandbox_policy_gate",
+                ),
+            ),
+            (
                 "Stage1FwBaseline",
                 Stage1TcbRole::CicPolicyGate,
                 FIREWALL_STEP_SYMBOL,
@@ -847,10 +886,10 @@ impl Stage1FirewallFixture {
             ),
         ];
 
-        let fw_base_elf_copy = lowered_specs[10].4.elf_bytes.clone();
-        let fw_base_stack = lowered_specs[10].4.stack_bound_bytes;
-        let router_base_elf_copy = lowered_specs[12].4.elf_bytes.clone();
-        let router_base_stack = lowered_specs[12].4.stack_bound_bytes;
+        let fw_base_elf_copy = lowered_specs[12].4.elf_bytes.clone();
+        let fw_base_stack = lowered_specs[12].4.stack_bound_bytes;
+        let router_base_elf_copy = lowered_specs[14].4.elf_bytes.clone();
+        let router_base_stack = lowered_specs[14].4.stack_bound_bytes;
 
         let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
         let lean_tmp = TempDirGuard::new("noble-w24-lean");
@@ -990,6 +1029,8 @@ impl Stage1FirewallFixture {
         let router_baseline = built.pop().expect("router_baseline");
         let fw_regalloc = built.pop().expect("fw_regalloc");
         let fw_baseline = built.pop().expect("fw_baseline");
+        let sandbox_policy_gate = built.pop().expect("sandbox_policy_gate");
+        let resource_bound_gate = built.pop().expect("resource_bound_gate");
         let option_b_custody_gate = built.pop().expect("option_b_custody_gate");
         let linked_subsumption_gate = built.pop().expect("linked_subsumption_gate");
         let manifest_pin_gate = built.pop().expect("manifest_pin_gate");
@@ -1135,6 +1176,8 @@ impl Stage1FirewallFixture {
             manifest_pin_gate,
             linked_subsumption_gate,
             option_b_custody_gate,
+            resource_bound_gate,
+            sandbox_policy_gate,
             fw_baseline,
             fw_regalloc,
             router_baseline,
@@ -1689,15 +1732,63 @@ fn valid_option_b_custody() -> Stage1OptionBCustodyInput {
     }
 }
 
+fn valid_resource_bound() -> Stage1ResourceBoundInput {
+    Stage1ResourceBoundInput {
+        caller_steps: 2_048,
+        callee_steps: 512,
+        max_step_budget: STAGE1_RESOURCE_MAX_STEP_BUDGET,
+        old_step_bound: 4_096,
+        caller_stack_bytes: 256,
+        callee_stack_bytes: 128,
+        max_stack_bytes: STAGE1_RESOURCE_MAX_STACK_BYTES,
+        old_stack_bound: 512,
+        heap_alloc_bytes: 0,
+        heap_alloc_ops: 0,
+        caller_call_depth: 2,
+        callee_call_depth: 1,
+        max_call_depth: STAGE1_RESOURCE_MAX_CALL_DEPTH,
+        old_call_depth_bound: 4,
+        code_bytes: 2_048,
+        max_code_bytes: STAGE1_RESOURCE_MAX_CODE_BYTES,
+        contract_id: [0x5Au8; 32],
+    }
+}
+
+fn valid_sandbox_policy() -> Stage1SandboxPolicyInput {
+    Stage1SandboxPolicyInput {
+        isolation_flags: STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK | STAGE1_SANDBOX_ISO_HAS_STAGED_BASE,
+        seccomp_bpf_bytes: 552,
+        ro_mount_mask: STAGE1_SANDBOX_MOUNT_NIX_STORE
+            | STAGE1_SANDBOX_MOUNT_BASE
+            | STAGE1_SANDBOX_MOUNT_IN,
+        rw_mount_mask: STAGE1_SANDBOX_MOUNT_WORK | STAGE1_SANDBOX_MOUNT_TMP,
+        stage_dir_mode: STAGE1_SANDBOX_STAGE_DIR_MODE,
+        stage_file_mode: STAGE1_SANDBOX_STAGE_FILE_MODE,
+        cpu_seconds_cap: 60,
+        ram_bytes_cap: 8 * 1024 * 1024 * 1024,
+        work_tmpfs_bytes_cap: 256 * 1024 * 1024,
+        out_tmpfs_bytes_cap: 192 * 1024 * 1024,
+        wall_timeout_ms: 60_000,
+        max_export_bytes: 128 * 1024 * 1024,
+        nproc_cap: 64,
+        lean_path_entry_count: 2,
+        forbidden_env_count: 0,
+        base_closure_blake3: [0x11u8; 32],
+        seccomp_bpf_blake3: [0x22u8; 32],
+        sandbox_policy_blake3: [0x33u8; 32],
+        stage_manifest_blake3: [0x44u8; 32],
+    }
+}
+
 #[test]
-fn stage1_execd_admission_gate_live_ten_tcb_kernels_and_fail_closed_controls() {
+fn stage1_execd_admission_gate_live_twelve_tcb_kernels_and_fail_closed_controls() {
     let fx = Stage1FirewallFixture::get();
     let mut port = NativeX86Stage1FirewallPort::new(512 * 1024);
     let mut gate = ExecdStage1AdmissionGate::new();
 
     assert_eq!(gate.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
     assert!(!gate.policy().allows_rust_fallback());
-    assert!(!gate.all_ten_roles_admitted());
+    assert!(!gate.all_twelve_roles_admitted());
 
     let valid_npkg_hdr = build_valid_npkg_v3_header_wire();
     let valid_nld1_hdr = build_valid_nld1_header_wire();
@@ -1715,10 +1806,12 @@ fn stage1_execd_admission_gate_live_ten_tcb_kernels_and_fail_closed_controls() {
         manifest_pin: valid_manifest_pin(),
         linked_subsumption: valid_linked_subsumption(),
         option_b_custody: valid_option_b_custody(),
+        resource_bound: valid_resource_bound(),
+        sandbox_policy: valid_sandbox_policy(),
     };
 
-    // 1. Fail closed until ALL 10 Stage-1 `.nssa` TCB roles are admitted (ZERO Rust fallback!).
-    let ten_pkgs = [
+    // 1. Fail closed until ALL 12 Stage-1 `.nssa` TCB roles are admitted (ZERO Rust fallback!).
+    let twelve_pkgs = [
         &fx.npkg_hdr,
         &fx.nld1_hdr,
         &fx.cic_gate,
@@ -1729,8 +1822,10 @@ fn stage1_execd_admission_gate_live_ten_tcb_kernels_and_fail_closed_controls() {
         &fx.manifest_pin_gate,
         &fx.linked_subsumption_gate,
         &fx.option_b_custody_gate,
+        &fx.resource_bound_gate,
+        &fx.sandbox_policy_gate,
     ];
-    for (idx, pkg) in ten_pkgs.iter().enumerate() {
+    for (idx, pkg) in twelve_pkgs.iter().enumerate() {
         let missing_err = gate
             .gate_incoming_envelope(&port, &valid_env)
             .expect_err("incomplete Stage-1 TCB gate must fail closed with zero Rust fallback");
@@ -1738,13 +1833,13 @@ fn stage1_execd_admission_gate_live_ten_tcb_kernels_and_fail_closed_controls() {
         install_tcb_pkg(fx, &mut gate, &mut port, pkg);
         assert_eq!(gate.installed_count(), idx + 1);
     }
-    assert!(gate.all_ten_roles_admitted());
-    assert_eq!(port.active_rx_region_count(), 10);
+    assert!(gate.all_twelve_roles_admitted());
+    assert_eq!(port.active_rx_region_count(), 12);
 
-    // 2. Valid envelope PASSES all 10 Stage-1 `.nssa` TCB kernels live on x86-64 silicon!
+    // 2. Valid envelope PASSES all 12 Stage-1 `.nssa` TCB kernels live on x86-64 silicon!
     let verdict = gate
         .gate_incoming_envelope(&port, &valid_env)
-        .expect("valid envelope must pass all 10 Stage-1 TCB kernels live on silicon");
+        .expect("valid envelope must pass all 12 Stage-1 TCB kernels live on silicon");
     assert_eq!(verdict.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
     assert_eq!(verdict.npkg_sym_count(), 2);
     assert_eq!(verdict.npkg_total_rx_bytes(), 96);
@@ -1770,6 +1865,17 @@ fn stage1_execd_admission_gate_live_ten_tcb_kernels_and_fail_closed_controls() {
     assert_eq!(verdict.option_b_nanoda_decls(), 5_350);
     assert_eq!(verdict.option_b_con_ron_decls(), 5_350);
     assert_eq!(verdict.option_b_con_ron_jobs(), 1);
+    assert_eq!(verdict.resource_composed_steps(), 2_560);
+    assert_eq!(verdict.resource_composed_stack_bytes(), 384);
+    assert_eq!(verdict.resource_composed_call_depth(), 3);
+    assert_eq!(verdict.sandbox_cpu_seconds_cap(), 60);
+    assert_eq!(verdict.sandbox_wall_timeout_ms(), 60_000);
+    assert_eq!(
+        verdict.sandbox_ro_mount_mask(),
+        u64::from(
+            STAGE1_SANDBOX_MOUNT_NIX_STORE | STAGE1_SANDBOX_MOUNT_BASE | STAGE1_SANDBOX_MOUNT_IN
+        )
+    );
     assert_ne!(verdict.verdict_blake3(), &[0u8; 32]);
 
     // 3a. Corrupt `.npkg` v3 header magic ("NPK2") -> E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED.
@@ -2183,12 +2289,137 @@ fn stage1_execd_admission_gate_live_ten_tcb_kernels_and_fail_closed_controls() {
         .expect_err("zero export_blake3 must fail closed live on OptionBCustodyGate");
     assert_eq!(err.code(), E_STAGE1_GATE_OPTION_B_CUSTODY_REJECTED);
 
+    // 3m. StoreWorld resource-bound adversarial controls live on 11th Stage-1 TCB kernel
+    //     (`ResourceBoundGate`): hot-path heap alloc, step budget exceeded, non-monotonic stack
+    //     regression, unaligned stack frame, zero contract_id!
+    let mut bad_heap_rb = valid_resource_bound();
+    bad_heap_rb.heap_alloc_bytes = 64;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                resource_bound: bad_heap_rb,
+                ..valid_env
+            },
+        )
+        .expect_err("hot-path heap allocation must fail closed live on ResourceBoundGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_RESOURCE_BOUND_REJECTED);
+
+    let mut bad_steps_rb = valid_resource_bound();
+    bad_steps_rb.old_step_bound = 2_000;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                resource_bound: bad_steps_rb,
+                ..valid_env
+            },
+        )
+        .expect_err(
+            "non-monotonic step bound regression must fail closed live on ResourceBoundGate",
+        );
+    assert_eq!(err.code(), E_STAGE1_GATE_RESOURCE_BOUND_REJECTED);
+
+    let mut bad_align_rb = valid_resource_bound();
+    bad_align_rb.caller_stack_bytes = 260;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                resource_bound: bad_align_rb,
+                ..valid_env
+            },
+        )
+        .expect_err("unaligned stack frame must fail closed live on ResourceBoundGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_RESOURCE_BOUND_REJECTED);
+
+    let mut zero_contract_rb = valid_resource_bound();
+    zero_contract_rb.contract_id = [0u8; 32];
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                resource_bound: zero_contract_rb,
+                ..valid_env
+            },
+        )
+        .expect_err("zero contract_id must fail closed live on ResourceBoundGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_RESOURCE_BOUND_REJECTED);
+
+    // 3n. Option B OS sandbox isolation adversarial controls live on 12th Stage-1 TCB kernel
+    //     (`SandboxPolicyGate`): network enabled, RO/RW mount overlap, writable stage dir mode,
+    //     forbidden env var, zero base_closure_blake3!
+    let mut net_enabled_sb = valid_sandbox_policy();
+    net_enabled_sb.isolation_flags &= !STAGE1_SANDBOX_ISO_NETWORK_DISABLED;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                sandbox_policy: net_enabled_sb,
+                ..valid_env
+            },
+        )
+        .expect_err("enabled network namespace must fail closed live on SandboxPolicyGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_SANDBOX_POLICY_REJECTED);
+
+    let mut mount_overlap_sb = valid_sandbox_policy();
+    mount_overlap_sb.rw_mount_mask |= STAGE1_SANDBOX_MOUNT_IN;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                sandbox_policy: mount_overlap_sb,
+                ..valid_env
+            },
+        )
+        .expect_err("RO/RW mount overlap must fail closed live on SandboxPolicyGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_SANDBOX_POLICY_REJECTED);
+
+    let mut writable_stage_sb = valid_sandbox_policy();
+    writable_stage_sb.stage_dir_mode = 0o700;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                sandbox_policy: writable_stage_sb,
+                ..valid_env
+            },
+        )
+        .expect_err("writable stage_dir_mode must fail closed live on SandboxPolicyGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_SANDBOX_POLICY_REJECTED);
+
+    let mut forbid_env_sb = valid_sandbox_policy();
+    forbid_env_sb.forbidden_env_count = 1;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                sandbox_policy: forbid_env_sb,
+                ..valid_env
+            },
+        )
+        .expect_err("forbidden env var must fail closed live on SandboxPolicyGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_SANDBOX_POLICY_REJECTED);
+
+    let mut zero_base_sb = valid_sandbox_policy();
+    zero_base_sb.base_closure_blake3 = [0u8; 32];
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                sandbox_policy: zero_base_sb,
+                ..valid_env
+            },
+        )
+        .expect_err("zero base_closure_blake3 must fail closed live on SandboxPolicyGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_SANDBOX_POLICY_REJECTED);
+
     // 4. Read-only `%io` mutation negative control -> E_STAGE1_TCB_IO_MUTATED.
     let mut mut_port = MutatingIoPort {
         inner: NativeX86Stage1FirewallPort::new(512 * 1024),
     };
     let mut mut_gate = ExecdStage1AdmissionGate::new();
-    for pkg in ten_pkgs {
+    for pkg in twelve_pkgs {
         install_tcb_pkg(fx, &mut mut_gate, &mut mut_port, pkg);
     }
     let io_err = mut_gate

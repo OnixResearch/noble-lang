@@ -6,7 +6,7 @@
 //! `lms_envelope_gate`, `nssa_definit_gate`, `utf8_validate`, `elf_pvh_gate`, `wx_seal_gate`,
 //! `manifest_pin_gate`, `linked_subsumption_gate`, `option_b_custody_gate`,
 //! `resource_bound_gate`, `sandbox_policy_gate`, `wasm_t2_admit_gate`,
-//! `receipt_quorum_gate`) strictly from
+//! `receipt_quorum_gate`, `pilot_binding_gate`, `os_roles_gate`) strictly from
 //! `.npkg` v3 packages admitted and RX-sealed through Stage 0's single audited
 //! [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
 //! [`crate::npkg_v3::seal_admitted_npkg_v3_rx`] funnels.
@@ -251,6 +251,69 @@ pub const STAGE1_RECEIPT_PROV_MEASURED_SMT: u32 = 1;
 pub const STAGE1_RECEIPT_PROV_MEASURED_NO_SMT: u32 = 2;
 pub const STAGE1_RECEIPT_PROV_UNKNOWN: u32 = 3;
 
+/// Fixed byte length of a serialized Stage-1 4-layer pilot binding frame (`%inp[0..320)`).
+pub const STAGE1_PILOT_BINDING_FRAME_BYTES: usize = 320;
+
+/// Canonical schema version for Stage-1 4-layer pilot binding frames.
+pub const STAGE1_PILOT_BINDING_SCHEMA_V1: u32 = 1;
+
+/// Canonical pilot profile tags for `tcb_pilot_binding_gate`.
+pub const STAGE1_PILOT_PROFILE_STATIC_PVH: u32 = 1;
+pub const STAGE1_PILOT_PROFILE_DYNAMIC_SO: u32 = 2;
+pub const STAGE1_PILOT_PROFILE_PORTABLE_WASM_T2: u32 = 3;
+pub const STAGE1_PILOT_PROFILE_RTL_HARDWARE: u32 = 4;
+
+/// Canonical host/package ISA wire-IDs for `tcb_pilot_binding_gate`.
+pub const STAGE1_PILOT_ISA_X86_64: u32 = 1;
+pub const STAGE1_PILOT_ISA_AARCH64: u32 = 2;
+pub const STAGE1_PILOT_ISA_RISCV64: u32 = 3;
+pub const STAGE1_PILOT_ISA_WASM32: u32 = 4;
+
+/// Canonical honest verification tier tags for `tcb_pilot_binding_gate`.
+pub const STAGE1_PILOT_TIER_T1_NATIVE_BYTES: u32 = 1;
+pub const STAGE1_PILOT_TIER_T1_RTL_HARDWARE: u32 = 2;
+pub const STAGE1_PILOT_TIER_T2_PORTABLE_BYTECODE: u32 = 3;
+
+/// Canonical `ResidualAssumption` bitmasks for `tcb_pilot_binding_gate`.
+pub const STAGE1_PILOT_RESIDUAL_CPU_SILICON: u32 = 0x01;
+pub const STAGE1_PILOT_RESIDUAL_VERIFIER_BINS: u32 = 0x02;
+pub const STAGE1_PILOT_RESIDUAL_HOST_WASM_JIT: u32 = 0x04;
+pub const STAGE1_PILOT_RESIDUAL_HARDWARE_SYNTH_RTL: u32 = 0x08;
+pub const STAGE1_PILOT_RESIDUAL_MICROARCH_OOO: u32 = 0x10;
+pub const STAGE1_PILOT_RESIDUAL_COLD_FFI_GLUE: u32 = 0x20;
+pub const STAGE1_PILOT_RESIDUAL_VALID_MASK: u32 = 0x3F;
+pub const STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE: u32 = 0x03;
+pub const STAGE1_PILOT_REQUIRED_RESIDUAL_T1_RTL: u32 = 0x0B;
+pub const STAGE1_PILOT_REQUIRED_RESIDUAL_T2_WASM: u32 = 0x07;
+
+/// Hard upper ceilings for pilot image geometry enforced by `tcb_pilot_binding_gate`.
+pub const STAGE1_PILOT_MAX_FRAGMENTS: u64 = 4_096;
+pub const STAGE1_PILOT_MAX_EXTENT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Fixed byte length of a serialized Stage-1 `os_roles` / v2 `SwImportId` frame (`%inp[0..256)`).
+pub const STAGE1_OS_ROLES_FRAME_BYTES: usize = 256;
+
+/// Canonical `SwImportId` v2 role schema tag enforced by `tcb_os_roles_gate`.
+pub const STAGE1_OS_ROLES_SCHEMA_V2: u32 = 2;
+
+/// Canonical volatile/DMA typestate bitmasks for `tcb_os_roles_gate`.
+pub const STAGE1_OS_ROLES_DMA_VOLATILE_BIT: u32 = 0x01;
+pub const STAGE1_OS_ROLES_DMA_COPY_OUT_VALIDATED_BIT: u32 = 0x02;
+pub const STAGE1_OS_ROLES_DMA_DOUBLE_FETCH_BIT: u32 = 0x04;
+pub const STAGE1_OS_ROLES_DMA_VALID_MASK: u32 = 0x07;
+
+/// Canonical linear permit authority bitmasks for `tcb_os_roles_gate`.
+pub const STAGE1_OS_ROLES_PERMIT_CONSUMES_BIT: u32 = 0x01;
+pub const STAGE1_OS_ROLES_PERMIT_AUTHORITY_BOUND_BIT: u32 = 0x02;
+pub const STAGE1_OS_ROLES_PERMIT_REUSED_FORGED_BIT: u32 = 0x04;
+pub const STAGE1_OS_ROLES_PERMIT_VALID_MASK: u32 = 0x07;
+
+/// Hard upper bounds enforced by `tcb_os_roles_gate`.
+pub const STAGE1_OS_ROLES_MAX_ARITY: u32 = 4;
+pub const STAGE1_OS_ROLES_MAX_FRAME_BYTES: u32 = 65_536;
+pub const STAGE1_OS_ROLES_MAX_CALLEE_COUNT: u32 = 32;
+pub const STAGE1_OS_ROLES_MAX_CALL_DEPTH: u32 = 16;
+
 /// Closed set of Stage-1 self-hosted TCB kernel roles dispatched from `.npkg` v3 packages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stage1TcbRole {
@@ -272,11 +335,13 @@ pub enum Stage1TcbRole {
     SandboxPolicyGate,
     WasmT2AdmitGate,
     ReceiptQuorumGate,
+    PilotBindingGate,
+    OsRolesGate,
 }
 
 impl Stage1TcbRole {
     /// Exhaustive list of all Stage-1 TCB kernel roles.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::LmsCtRootEq,
         Self::Blake3Compress,
         Self::KeccakF1600Perm,
@@ -295,6 +360,8 @@ impl Stage1TcbRole {
         Self::SandboxPolicyGate,
         Self::WasmT2AdmitGate,
         Self::ReceiptQuorumGate,
+        Self::PilotBindingGate,
+        Self::OsRolesGate,
     ];
 
     /// Canonical Verus `stage1_boot_core` role id in `1..=5`.
@@ -313,7 +380,9 @@ impl Stage1TcbRole {
             | Self::ResourceBoundGate
             | Self::SandboxPolicyGate
             | Self::WasmT2AdmitGate
-            | Self::ReceiptQuorumGate => 1,
+            | Self::ReceiptQuorumGate
+            | Self::PilotBindingGate
+            | Self::OsRolesGate => 1,
             Self::Nld1HeaderCheck => 2,
             Self::CicPolicyGate => 3,
             Self::LmsEnvelopeGate => 4,
@@ -342,6 +411,8 @@ impl Stage1TcbRole {
             Self::SandboxPolicyGate => "sandbox_policy_gate",
             Self::WasmT2AdmitGate => "wasm_t2_admit_gate",
             Self::ReceiptQuorumGate => "receipt_quorum_gate",
+            Self::PilotBindingGate => "pilot_binding_gate",
+            Self::OsRolesGate => "os_roles_gate",
         }
     }
 
@@ -366,6 +437,8 @@ impl Stage1TcbRole {
             Self::SandboxPolicyGate => "sandbox_policy_gate_exec",
             Self::WasmT2AdmitGate => "wasm_t2_admit_gate_exec",
             Self::ReceiptQuorumGate => "receipt_quorum_gate_exec",
+            Self::PilotBindingGate => "pilot_binding_gate_exec",
+            Self::OsRolesGate => "os_roles_gate_exec",
         }
     }
 }
@@ -1148,6 +1221,202 @@ pub struct Stage1ReceiptQuorumSummary {
 }
 
 impl Stage1ReceiptQuorumSummary {
+    pub const fn is_valid(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Typed binary 4-layer pilot binding, host ISA wire-ID, honest verification-tier &
+/// `ResidualAssumption` disclosure completeness input for [`encode_stage1_pilot_binding`] and
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_pilot_binding_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1PilotBindingInput {
+    pub schema_version: u32,
+    pub pilot_profile_tag: u32,
+    pub host_isa_wire_id: u32,
+    pub pkg_isa_wire_id: u32,
+    pub verification_tier: u32,
+    pub residual_mask: u32,
+    pub isa_required_mask: u32,
+    pub isa_host_mask: u32,
+    pub fragment_count: u64,
+    pub extent_len_bytes: u64,
+    pub epilogue_offset: u64,
+    pub consumer_stmt_bound: u32,
+    pub dossier_frozen_flag: u32,
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub abi_id: [u8; 32],
+    pub impl_cert_blake3: [u8; 32],
+    pub artifact_blake3: [u8; 32],
+    pub core_sem_id: [u8; 32],
+    pub target_sem_id: [u8; 32],
+    pub checker_id: [u8; 32],
+}
+
+/// Encodes a [`Stage1PilotBindingInput`] into the deterministic 320-byte binary layout expected
+/// by `kernels/verify/tcb_pilot_binding_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_pilot_binding(
+    input: &Stage1PilotBindingInput,
+) -> [u8; STAGE1_PILOT_BINDING_FRAME_BYTES] {
+    let Stage1PilotBindingInput {
+        schema_version,
+        pilot_profile_tag,
+        host_isa_wire_id,
+        pkg_isa_wire_id,
+        verification_tier,
+        residual_mask,
+        isa_required_mask,
+        isa_host_mask,
+        fragment_count,
+        extent_len_bytes,
+        epilogue_offset,
+        consumer_stmt_bound,
+        dossier_frozen_flag,
+        spec_id,
+        contract_id,
+        abi_id,
+        impl_cert_blake3,
+        artifact_blake3,
+        core_sem_id,
+        target_sem_id,
+        checker_id,
+    } = *input;
+    let mut out = [0u8; STAGE1_PILOT_BINDING_FRAME_BYTES];
+    out[0..4].copy_from_slice(&schema_version.to_le_bytes());
+    out[4..8].copy_from_slice(&pilot_profile_tag.to_le_bytes());
+    out[8..12].copy_from_slice(&host_isa_wire_id.to_le_bytes());
+    out[12..16].copy_from_slice(&pkg_isa_wire_id.to_le_bytes());
+    out[16..20].copy_from_slice(&verification_tier.to_le_bytes());
+    out[20..24].copy_from_slice(&residual_mask.to_le_bytes());
+    out[24..28].copy_from_slice(&isa_required_mask.to_le_bytes());
+    out[28..32].copy_from_slice(&isa_host_mask.to_le_bytes());
+    out[32..40].copy_from_slice(&fragment_count.to_le_bytes());
+    out[40..48].copy_from_slice(&extent_len_bytes.to_le_bytes());
+    out[48..56].copy_from_slice(&epilogue_offset.to_le_bytes());
+    out[56..60].copy_from_slice(&consumer_stmt_bound.to_le_bytes());
+    out[60..64].copy_from_slice(&dossier_frozen_flag.to_le_bytes());
+    out[64..96].copy_from_slice(&spec_id);
+    out[96..128].copy_from_slice(&contract_id);
+    out[128..160].copy_from_slice(&abi_id);
+    out[160..192].copy_from_slice(&impl_cert_blake3);
+    out[192..224].copy_from_slice(&artifact_blake3);
+    out[224..256].copy_from_slice(&core_sem_id);
+    out[256..288].copy_from_slice(&target_sem_id);
+    out[288..320].copy_from_slice(&checker_id);
+    out
+}
+
+/// Structured 4-layer pilot binding verdict decoded from `%out[0..24)` of the Stage-1
+/// `tcb_pilot_binding_gate` `.nssa` kernel via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_pilot_binding_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1PilotBindingSummary {
+    pub status: i64,
+    pub verification_tier: u64,
+    pub host_isa_wire_id: u64,
+    pub required_residual_mask: u64,
+}
+
+impl Stage1PilotBindingSummary {
+    pub const fn is_valid(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Typed binary `.nssa` `os_roles` & v2 `SwImportId` authority invariants input for
+/// [`encode_stage1_os_roles`] and [`Stage1SelfHostedTcbRegistry::dispatch_stage1_os_roles_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1OsRolesInput {
+    pub role_schema_v2: u32,
+    pub buf_param_count: u32,
+    pub scalar_param_count: u32,
+    pub buffers_first_flag: u32,
+    pub world_in_count: u32,
+    pub world_out_count: u32,
+    pub world_alias_flags: u32,
+    pub dma_typestate_flags: u32,
+    pub raw_ptr_escape_count: u32,
+    pub heap_alloc_flag: u32,
+    pub frame_bytes: u32,
+    pub callee_count: u32,
+    pub call_depth: u32,
+    pub permit_linear_flags: u32,
+    pub defined_mask: u64,
+    pub read_mask: u64,
+    pub init_param_mask: u64,
+    pub sw_import_id: [u8; 32],
+    pub prog_merkle_blake3: [u8; 32],
+    pub contract_blake3: [u8; 32],
+    pub effects_blake3: [u8; 32],
+    pub authority_import_id: [u8; 32],
+}
+
+/// Encodes a [`Stage1OsRolesInput`] into the deterministic 256-byte binary layout expected
+/// by `kernels/verify/tcb_os_roles_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_os_roles(input: &Stage1OsRolesInput) -> [u8; STAGE1_OS_ROLES_FRAME_BYTES] {
+    let Stage1OsRolesInput {
+        role_schema_v2,
+        buf_param_count,
+        scalar_param_count,
+        buffers_first_flag,
+        world_in_count,
+        world_out_count,
+        world_alias_flags,
+        dma_typestate_flags,
+        raw_ptr_escape_count,
+        heap_alloc_flag,
+        frame_bytes,
+        callee_count,
+        call_depth,
+        permit_linear_flags,
+        defined_mask,
+        read_mask,
+        init_param_mask,
+        sw_import_id,
+        prog_merkle_blake3,
+        contract_blake3,
+        effects_blake3,
+        authority_import_id,
+    } = *input;
+    let mut out = [0u8; STAGE1_OS_ROLES_FRAME_BYTES];
+    out[0..4].copy_from_slice(&role_schema_v2.to_le_bytes());
+    out[4..8].copy_from_slice(&buf_param_count.to_le_bytes());
+    out[8..12].copy_from_slice(&scalar_param_count.to_le_bytes());
+    out[12..16].copy_from_slice(&buffers_first_flag.to_le_bytes());
+    out[16..20].copy_from_slice(&world_in_count.to_le_bytes());
+    out[20..24].copy_from_slice(&world_out_count.to_le_bytes());
+    out[24..28].copy_from_slice(&world_alias_flags.to_le_bytes());
+    out[28..32].copy_from_slice(&dma_typestate_flags.to_le_bytes());
+    out[32..36].copy_from_slice(&raw_ptr_escape_count.to_le_bytes());
+    out[36..40].copy_from_slice(&heap_alloc_flag.to_le_bytes());
+    out[40..44].copy_from_slice(&frame_bytes.to_le_bytes());
+    out[44..48].copy_from_slice(&callee_count.to_le_bytes());
+    out[48..52].copy_from_slice(&call_depth.to_le_bytes());
+    out[52..56].copy_from_slice(&permit_linear_flags.to_le_bytes());
+    out[56..64].copy_from_slice(&defined_mask.to_le_bytes());
+    out[64..72].copy_from_slice(&read_mask.to_le_bytes());
+    out[72..80].copy_from_slice(&init_param_mask.to_le_bytes());
+    out[96..128].copy_from_slice(&sw_import_id);
+    out[128..160].copy_from_slice(&prog_merkle_blake3);
+    out[160..192].copy_from_slice(&contract_blake3);
+    out[192..224].copy_from_slice(&effects_blake3);
+    out[224..256].copy_from_slice(&authority_import_id);
+    out
+}
+
+/// Structured `.nssa` `os_roles` & v2 `SwImportId` verdict decoded from `%out[0..24)` of the
+/// Stage-1 `tcb_os_roles_gate` `.nssa` kernel via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_os_roles_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1OsRolesSummary {
+    pub status: i64,
+    pub total_arity: u64,
+    pub callee_count: u64,
+    pub defined_mask: u64,
+}
+
+impl Stage1OsRolesSummary {
     pub const fn is_valid(&self) -> bool {
         self.status == 0
     }
@@ -2434,6 +2703,53 @@ impl Stage1SelfHostedTcbRegistry {
             observed_depth_rank,
             con_ron_decls,
             vermilion_audited_obligations,
+        })
+    }
+
+    /// Dispatches the Stage-0-admitted `PilotBindingGate` `.nssa` kernel
+    /// (`tcb_pilot_binding_gate`) over a typed [`Stage1PilotBindingInput`] strictly under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback, routed through Verus
+    /// `stage1_boot_core`).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%inp` immutability after sealed RX execution, and returns
+    /// [`Stage1PilotBindingSummary`] decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_pilot_binding_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1PilotBindingInput,
+    ) -> Result<Stage1PilotBindingSummary, EmbedError> {
+        let frame = encode_stage1_pilot_binding(input);
+        let (status, verification_tier, host_isa_wire_id, required_residual_mask) =
+            self.dispatch_out512_in512_gate(Stage1TcbRole::PilotBindingGate, port, &frame)?;
+        Ok(Stage1PilotBindingSummary {
+            status,
+            verification_tier,
+            host_isa_wire_id,
+            required_residual_mask,
+        })
+    }
+
+    /// Dispatches the Stage-0-admitted `OsRolesGate` `.nssa` kernel (`tcb_os_roles_gate`) over a
+    /// typed [`Stage1OsRolesInput`] strictly under [`Stage1DispatchPolicy::StrictNpkgV3Only`]
+    /// (ZERO Rust fallback, routed through Verus `stage1_boot_core`).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%inp` immutability after sealed RX execution, and returns
+    /// [`Stage1OsRolesSummary`] decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_os_roles_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1OsRolesInput,
+    ) -> Result<Stage1OsRolesSummary, EmbedError> {
+        let frame = encode_stage1_os_roles(input);
+        let (status, total_arity, callee_count, defined_mask) =
+            self.dispatch_out512_in512_gate(Stage1TcbRole::OsRolesGate, port, &frame)?;
+        Ok(Stage1OsRolesSummary {
+            status,
+            total_arity,
+            callee_count,
+            defined_mask,
         })
     }
 }

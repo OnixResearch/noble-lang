@@ -1,0 +1,361 @@
+// Stage-1 TCB 4-Layer Pilot Binding, Host ISA Wire-ID, Verification-Tier Honesty &
+// ResidualAssumption Disclosure Completeness Gate.
+//
+// Pure first-order Noble SSA (`.nssa`) Stage-1 TCB kernel validating a fixed 320-byte
+// binary 4-layer pilot binding frame (`%inp[0..320)`) with strict read-only `%inp`
+// (`@pre readable_const 1 512`), non-zero 4-layer BLAKE3 identities (`spec_id`,
+// `contract_id`, `abi_id`, `impl_cert_blake3`) plus 4 pilot-profile digests
+// (`artifact_blake3`, `core_sem_id`, `target_sem_id`, `checker_id`), exact host/package
+// ISA wire-ID match, honest verification-tier/profile/ISA consistency
+// (`T1_NATIVE_BYTES` / `T1_RTL_HARDWARE` / `T2_PORTABLE_BYTECODE`), mandatory
+// `ResidualAssumption` disclosure completeness, ISA capability subset check, bounded
+// pilot image geometry, consumer statement binding, frozen dossier separation, zero
+// loops, and zero static hazards.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %out    : u8* (512 B, writable; on success [0..8)=verification_tier,
+//                         [8..16)=host_isa_wire_id, [16..24)=required_residual_mask;
+//                         zeroed on error)
+//   rsi = %inp    : u8* (512 B, strictly read-only 320-byte pilot binding frame; never written)
+//   rdx = %in_len : i64 (input byte length, must be in [320, 512])
+//   rcx = %flags  : i64 (reserved flags; currently unused)
+//   rax = verdict : i64 (0 = VALID pilot binding, 1..=14 = distinct fail-closed error code)
+//
+// Fixed Binary Pilot Binding Frame Layout in `%inp[0..320)` (LE scalars, raw 32B digests):
+//   [  0..  4) schema_version        : u32 (must equal 1)
+//   [  4..  8) pilot_profile_tag     : u32 (1=StaticPvhExec, 2=DynamicSharedObject,
+//                                           3=PortableWasmT2, 4=RtlHardware)
+//   [  8.. 12) host_isa_wire_id      : u32 (1=x86_64, 2=aarch64, 3=riscv64, 4=wasm32)
+//   [ 12.. 16) pkg_isa_wire_id       : u32 (must equal host_isa_wire_id)
+//   [ 16.. 20) verification_tier     : u32 (1=T1_NATIVE_BYTES, 2=T1_RTL_HARDWARE,
+//                                           3=T2_PORTABLE_BYTECODE)
+//   [ 20.. 24) residual_mask         : u32 (valid bits <= 0x3F;
+//                                           T1_NATIVE_BYTES req 0x03: CPU|VerifierBins;
+//                                           T1_RTL_HARDWARE req 0x0B: CPU|VerifierBins|RtlSynth;
+//                                           T2_PORTABLE_BYTECODE req 0x07: CPU|VerifierBins|HostJit)
+//   [ 24.. 28) isa_required_mask     : u32 (must be > 0 AND subset of isa_host_mask)
+//   [ 28.. 32) isa_host_mask         : u32 (must be > 0)
+//   [ 32.. 40) fragment_count        : u64 (must be in [1, 4096])
+//   [ 40.. 48) extent_len_bytes      : u64 (must be in [1, 16_777_216])
+//   [ 48.. 56) epilogue_offset       : u64 (must satisfy epilogue_offset < extent_len_bytes)
+//   [ 56.. 60) consumer_stmt_bound   : u32 (must equal 1)
+//   [ 60.. 64) dossier_frozen_flag   : u32 (must equal 1)
+//   [ 64.. 96) spec_id               : [u8; 32] (must be non-zero; layer 1/4)
+//   [ 96..128) contract_id           : [u8; 32] (must be non-zero; layer 2/4)
+//   [128..160) abi_id                : [u8; 32] (must be non-zero; layer 3/4)
+//   [160..192) impl_cert_blake3      : [u8; 32] (must be non-zero; layer 4/4)
+//   [192..224) artifact_blake3       : [u8; 32] (must be non-zero; pilot digest 1/4)
+//   [224..256) core_sem_id           : [u8; 32] (must be non-zero; pilot digest 2/4)
+//   [256..288) target_sem_id         : [u8; 32] (must be non-zero; pilot digest 3/4)
+//   [288..320) checker_id            : [u8; 32] (must be non-zero; pilot digest 4/4)
+//
+// Fail-closed error codes:
+//    0 = VALID 4-layer pilot binding & honest verification tier
+//    1 = in_len out of bounds (< 320 or > 512)
+//    2 = bad schema_version (!= 1) or unknown pilot_profile_tag (not in 1..=4)
+//    3 = invalid host_isa_wire_id (not in 1..=4) or host/package ISA wire-ID mismatch
+//    4 = invalid verification_tier (not in 1..=3) or tier/profile/ISA honesty mismatch
+//    5 = incomplete or unrecognized ResidualAssumption disclosure mask (> 0x3F or missing tier bits)
+//    6 = ISA capability subset violation (zero mask or required bits absent from host)
+//    7 = invalid pilot image geometry (fragment_count, extent_len_bytes, or epilogue_offset OOB)
+//    8 = unbound consumer statement (consumer_stmt_bound != 1) or unfrozen dossier (!= 1)
+//    9 = zero spec_id ([0u8; 32])
+//   10 = zero contract_id ([0u8; 32])
+//   11 = zero abi_id ([0u8; 32])
+//   12 = zero impl_cert_blake3 ([0u8; 32])
+//   13 = zero artifact_blake3 or zero core_sem_id ([0u8; 32])
+//   14 = zero target_sem_id or zero checker_id ([0u8; 32])
+@pre writable_const 0 512
+@pre readable_const 1 512
+fn tcb_pilot_binding_gate(buf.u8 %out, buf.u8 %inp, %in_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c7 = const 7
+  %c8 = const 8
+  %c11 = const 11
+  %c12 = const 12
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c28 = const 28
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c60 = const 60
+  %c63 = const 63
+  %c320 = const 320
+  %c512 = const 512
+  %max_frags = const 4096
+  %max_extent = const 16777216
+
+  let mut %err = 0
+  let mut %out_tier = 0
+  let mut %out_isa = 0
+  let mut %out_req_mask = 0
+
+  // Check 1: 320 <= in_len <= 512 (unsigned)
+  %len_lt = i64.ult %in_len, %c320
+  %len_gt = i64.ugt %in_len, %c512
+  %len_bad = i64.or %len_lt, %len_gt
+  if %len_bad {
+    %err = const 1
+  } else {
+    // Load scalar header fields from strictly read-only %inp[0..64)
+    %schema_ver = buf.load.u32 %inp, %c0
+    %profile_tag = buf.load.u32 %inp, %c4
+    %host_isa = buf.load.u32 %inp, %c8
+    %pkg_isa = buf.load.u32 %inp, %c12
+    %ver_tier = buf.load.u32 %inp, %c16
+    %residual_mask = buf.load.u32 %inp, %c20
+    %isa_req = buf.load.u32 %inp, %c24
+    %isa_host = buf.load.u32 %inp, %c28
+    %frag_cnt = buf.load.u64 %inp, %c32
+    %extent_len = buf.load.u64 %inp, %c40
+    %epi_off = buf.load.u64 %inp, %c48
+    %stmt_bound = buf.load.u32 %inp, %c56
+    %dossier_frz = buf.load.u32 %inp, %c60
+
+    // Load 4-layer BLAKE3 identities + 4 pilot digests from %inp[64..320)
+    %sp0 = buf.load.u64 %inp, 64
+    %sp1 = buf.load.u64 %inp, 72
+    %sp2 = buf.load.u64 %inp, 80
+    %sp3 = buf.load.u64 %inp, 88
+
+    %ct0 = buf.load.u64 %inp, 96
+    %ct1 = buf.load.u64 %inp, 104
+    %ct2 = buf.load.u64 %inp, 112
+    %ct3 = buf.load.u64 %inp, 120
+
+    %ab0 = buf.load.u64 %inp, 128
+    %ab1 = buf.load.u64 %inp, 136
+    %ab2 = buf.load.u64 %inp, 144
+    %ab3 = buf.load.u64 %inp, 152
+
+    %ic0 = buf.load.u64 %inp, 160
+    %ic1 = buf.load.u64 %inp, 168
+    %ic2 = buf.load.u64 %inp, 176
+    %ic3 = buf.load.u64 %inp, 184
+
+    %ar0 = buf.load.u64 %inp, 192
+    %ar1 = buf.load.u64 %inp, 200
+    %ar2 = buf.load.u64 %inp, 208
+    %ar3 = buf.load.u64 %inp, 216
+
+    %cs0 = buf.load.u64 %inp, 224
+    %cs1 = buf.load.u64 %inp, 232
+    %cs2 = buf.load.u64 %inp, 240
+    %cs3 = buf.load.u64 %inp, 248
+
+    %ts0 = buf.load.u64 %inp, 256
+    %ts1 = buf.load.u64 %inp, 264
+    %ts2 = buf.load.u64 %inp, 272
+    %ts3 = buf.load.u64 %inp, 280
+
+    %ck0 = buf.load.u64 %inp, 288
+    %ck1 = buf.load.u64 %inp, 296
+    %ck2 = buf.load.u64 %inp, 304
+    %ck3 = buf.load.u64 %inp, 312
+
+    // Check 2: schema_version == 1 AND pilot_profile_tag in 1..=4
+    %bad_schema = i64.ne %schema_ver, %c1
+    %prof_lt1 = i64.ult %profile_tag, %c1
+    %prof_gt4 = i64.ugt %profile_tag, %c4
+    %bad_prof = i64.or %prof_lt1, %prof_gt4
+    %bad_schema_prof = i64.or %bad_schema, %bad_prof
+
+    // Check 3: host_isa_wire_id in 1..=4 AND pkg_isa_wire_id == host_isa_wire_id
+    %isa_lt1 = i64.ult %host_isa, %c1
+    %isa_gt4 = i64.ugt %host_isa, %c4
+    %isa_oob = i64.or %isa_lt1, %isa_gt4
+    %isa_ne = i64.ne %pkg_isa, %host_isa
+    %bad_isa = i64.or %isa_oob, %isa_ne
+
+    // Check 4: honest verification_tier in {1=T1_NATIVE_BYTES, 2=T1_RTL_HARDWARE, 3=T2_PORTABLE_BYTECODE}
+    //          AND consistent with pilot_profile_tag and host_isa_wire_id
+    %is_t1_nat = i64.eq %ver_tier, %c1
+    %is_t1_rtl = i64.eq %ver_tier, %c2
+    %is_t2_wasm = i64.eq %ver_tier, %c3
+
+    %prof_is_pvh = i64.eq %profile_tag, %c1
+    %prof_is_dyn = i64.eq %profile_tag, %c2
+    %prof_is_wasm = i64.eq %profile_tag, %c3
+    %prof_is_rtl = i64.eq %profile_tag, %c4
+    %prof_native = i64.or %prof_is_pvh, %prof_is_dyn
+
+    %isa_is_wasm = i64.eq %host_isa, %c4
+    %isa_native_hi = i64.ule %host_isa, %c3
+    %isa_native_lo = i64.uge %host_isa, %c1
+    %isa_native = i64.and %isa_native_lo, %isa_native_hi
+
+    %t1_nat_p_ok = i64.and %prof_native, %isa_native
+    %t1_nat_ok = i64.and %is_t1_nat, %t1_nat_p_ok
+
+    %t1_rtl_p_ok = i64.and %prof_is_rtl, %isa_native
+    %t1_rtl_ok = i64.and %is_t1_rtl, %t1_rtl_p_ok
+
+    %t2_wasm_p_ok = i64.and %prof_is_wasm, %isa_is_wasm
+    %t2_wasm_ok = i64.and %is_t2_wasm, %t2_wasm_p_ok
+
+    %tier_ok0 = i64.or %t1_nat_ok, %t1_rtl_ok
+    %tier_ok = i64.or %tier_ok0, %t2_wasm_ok
+    %bad_tier = i64.eq %tier_ok, %c0
+
+    // Check 5: ResidualAssumption disclosure completeness & valid bitmask (<= 0x3F)
+    let mut %req_mask = 3
+    if %is_t1_rtl {
+      %req_mask = copy %c11
+    } else {
+    }
+    if %is_t2_wasm {
+      %req_mask = copy %c7
+    } else {
+    }
+    %res_unknown = i64.ugt %residual_mask, %c63
+    %res_cov = i64.and %residual_mask, %req_mask
+    %res_miss = i64.ne %res_cov, %req_mask
+    %bad_residual = i64.or %res_unknown, %res_miss
+
+    // Check 6: ISA capability subset (isa_required_mask > 0, isa_host_mask > 0, req <= host)
+    %req_zero = i64.eq %isa_req, %c0
+    %host_zero = i64.eq %isa_host, %c0
+    %isa_cov = i64.and %isa_req, %isa_host
+    %isa_miss = i64.ne %isa_cov, %isa_req
+    %bad_cap0 = i64.or %req_zero, %host_zero
+    %bad_isa_cap = i64.or %bad_cap0, %isa_miss
+
+    // Check 7: Pilot image geometry (1 <= frag_cnt <= 4096, 1 <= extent_len <= 16 MiB, epi_off < extent_len)
+    %frag_zero = i64.eq %frag_cnt, %c0
+    %frag_gt = i64.ugt %frag_cnt, %max_frags
+    %ext_zero = i64.eq %extent_len, %c0
+    %ext_gt = i64.ugt %extent_len, %max_extent
+    %epi_oob = i64.uge %epi_off, %extent_len
+    %bg0 = i64.or %frag_zero, %frag_gt
+    %bg1 = i64.or %ext_zero, %ext_gt
+    %bg01 = i64.or %bg0, %bg1
+    %bad_geom = i64.or %bg01, %epi_oob
+
+    // Check 8: consumer_stmt_bound == 1 AND dossier_frozen_flag == 1
+    %bad_stmt = i64.ne %stmt_bound, %c1
+    %bad_frz = i64.ne %dossier_frz, %c1
+    %bad_auth_sep = i64.or %bad_stmt, %bad_frz
+
+    // Check 9: spec_id non-zero (layer 1/4)
+    %sp01 = i64.or %sp0, %sp1
+    %sp23 = i64.or %sp2, %sp3
+    %sp_all = i64.or %sp01, %sp23
+    %bad_spec = i64.eq %sp_all, %c0
+
+    // Check 10: contract_id non-zero (layer 2/4)
+    %ct01 = i64.or %ct0, %ct1
+    %ct23 = i64.or %ct2, %ct3
+    %ct_all = i64.or %ct01, %ct23
+    %bad_contract = i64.eq %ct_all, %c0
+
+    // Check 11: abi_id non-zero (layer 3/4)
+    %ab01 = i64.or %ab0, %ab1
+    %ab23 = i64.or %ab2, %ab3
+    %ab_all = i64.or %ab01, %ab23
+    %bad_abi = i64.eq %ab_all, %c0
+
+    // Check 12: impl_cert_blake3 non-zero (layer 4/4)
+    %ic01 = i64.or %ic0, %ic1
+    %ic23 = i64.or %ic2, %ic3
+    %ic_all = i64.or %ic01, %ic23
+    %bad_impl_cert = i64.eq %ic_all, %c0
+
+    // Check 13: artifact_blake3 non-zero AND core_sem_id non-zero
+    %ar01 = i64.or %ar0, %ar1
+    %ar23 = i64.or %ar2, %ar3
+    %ar_all = i64.or %ar01, %ar23
+    %ar_zero = i64.eq %ar_all, %c0
+
+    %cs01 = i64.or %cs0, %cs1
+    %cs23 = i64.or %cs2, %cs3
+    %cs_all = i64.or %cs01, %cs23
+    %cs_zero = i64.eq %cs_all, %c0
+    %bad_art_core = i64.or %ar_zero, %cs_zero
+
+    // Check 14: target_sem_id non-zero AND checker_id non-zero
+    %ts01 = i64.or %ts0, %ts1
+    %ts23 = i64.or %ts2, %ts3
+    %ts_all = i64.or %ts01, %ts23
+    %ts_zero = i64.eq %ts_all, %c0
+
+    %ck01 = i64.or %ck0, %ck1
+    %ck23 = i64.or %ck2, %ck3
+    %ck_all = i64.or %ck01, %ck23
+    %ck_zero = i64.eq %ck_all, %c0
+    %bad_tgt_chk = i64.or %ts_zero, %ck_zero
+
+    // Priority-encoded fail-closed verdict (2 highest priority .. 14 lowest priority)
+    if %bad_tgt_chk {
+      %err = const 14
+    } else {
+    }
+    if %bad_art_core {
+      %err = const 13
+    } else {
+    }
+    if %bad_impl_cert {
+      %err = const 12
+    } else {
+    }
+    if %bad_abi {
+      %err = const 11
+    } else {
+    }
+    if %bad_contract {
+      %err = const 10
+    } else {
+    }
+    if %bad_spec {
+      %err = const 9
+    } else {
+    }
+    if %bad_auth_sep {
+      %err = const 8
+    } else {
+    }
+    if %bad_geom {
+      %err = const 7
+    } else {
+    }
+    if %bad_isa_cap {
+      %err = const 6
+    } else {
+    }
+    if %bad_residual {
+      %err = const 5
+    } else {
+    }
+    if %bad_tier {
+      %err = const 4
+    } else {
+    }
+    if %bad_isa {
+      %err = const 3
+    } else {
+    }
+    if %bad_schema_prof {
+      %err = const 2
+    } else {
+    }
+
+    %passed = i64.eq %err, %c0
+    if %passed {
+      %out_tier = copy %ver_tier
+      %out_isa = copy %host_isa
+      %out_req_mask = copy %req_mask
+    } else {
+    }
+  }
+
+  buf.store.u64 %out, %c0, %out_tier
+  buf.store.u64 %out, %c8, %out_isa
+  buf.store.u64 %out, %c16, %out_req_mask
+  ret %err
+}

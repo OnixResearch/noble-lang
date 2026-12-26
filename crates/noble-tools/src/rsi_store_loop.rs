@@ -40,18 +40,29 @@ use noble_embed::spec_hotswap::{
 };
 use noble_embed::stage1_store_boot::{
     admit_stage1_tcb_kernel, encode_stage1_lms_envelope, encode_stage1_nssa_definit,
-    encode_stage1_receipt_quorum, encode_stage1_resource_bound, encode_stage1_sandbox_policy,
-    encode_stage1_wasm_t2_admit, Stage1CallArgs, Stage1DispatchPolicy, Stage1ElfPvhSummary,
-    Stage1LmsEnvelopeInput, Stage1NssaDefInitInput, Stage1ReceiptQuorumInput,
+    encode_stage1_os_roles, encode_stage1_pilot_binding, encode_stage1_receipt_quorum,
+    encode_stage1_resource_bound, encode_stage1_sandbox_policy, encode_stage1_wasm_t2_admit,
+    Stage1CallArgs, Stage1DispatchPolicy, Stage1ElfPvhSummary, Stage1LmsEnvelopeInput,
+    Stage1NssaDefInitInput, Stage1OsRolesInput, Stage1PilotBindingInput, Stage1ReceiptQuorumInput,
     Stage1ResourceBoundInput, Stage1SandboxPolicyInput, Stage1SealedExec4ArgPort,
     Stage1SelfHostedTcbRegistry, Stage1TcbRole, Stage1WasmT2AdmitInput,
     E_STAGE1_TCB_INPUT_TOO_LARGE, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
     E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_NSSA_DEFINIT_MAGIC,
-    STAGE1_OPTION_B_NANODA_STACK_BYTES, STAGE1_RECEIPT_DEPTH_COMPILATION_VERIFIED,
-    STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED, STAGE1_RECEIPT_DEPTH_STATEMENT_CHECKED,
-    STAGE1_RECEIPT_PERMITTED_AXIOM_MASK, STAGE1_RECEIPT_PROV_MEASURED_NO_SMT,
-    STAGE1_RECEIPT_PROV_MEASURED_SMT, STAGE1_RECEIPT_QUORUM_REQUIRED_MASK, STAGE1_RECEIPT_Z3_NULL,
-    STAGE1_RECEIPT_Z3_TRUE, STAGE1_RESOURCE_MAX_CALL_DEPTH, STAGE1_RESOURCE_MAX_CODE_BYTES,
+    STAGE1_OPTION_B_NANODA_STACK_BYTES, STAGE1_OS_ROLES_DMA_COPY_OUT_VALIDATED_BIT,
+    STAGE1_OS_ROLES_DMA_DOUBLE_FETCH_BIT, STAGE1_OS_ROLES_DMA_VOLATILE_BIT,
+    STAGE1_OS_ROLES_MAX_CALLEE_COUNT, STAGE1_OS_ROLES_MAX_CALL_DEPTH,
+    STAGE1_OS_ROLES_MAX_FRAME_BYTES, STAGE1_OS_ROLES_PERMIT_AUTHORITY_BOUND_BIT,
+    STAGE1_OS_ROLES_PERMIT_CONSUMES_BIT, STAGE1_OS_ROLES_SCHEMA_V2, STAGE1_PILOT_BINDING_SCHEMA_V1,
+    STAGE1_PILOT_ISA_WASM32, STAGE1_PILOT_ISA_X86_64, STAGE1_PILOT_PROFILE_PORTABLE_WASM_T2,
+    STAGE1_PILOT_PROFILE_RTL_HARDWARE, STAGE1_PILOT_PROFILE_STATIC_PVH,
+    STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE, STAGE1_PILOT_REQUIRED_RESIDUAL_T1_RTL,
+    STAGE1_PILOT_REQUIRED_RESIDUAL_T2_WASM, STAGE1_PILOT_TIER_T1_NATIVE_BYTES,
+    STAGE1_PILOT_TIER_T1_RTL_HARDWARE, STAGE1_PILOT_TIER_T2_PORTABLE_BYTECODE,
+    STAGE1_RECEIPT_DEPTH_COMPILATION_VERIFIED, STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED,
+    STAGE1_RECEIPT_DEPTH_STATEMENT_CHECKED, STAGE1_RECEIPT_PERMITTED_AXIOM_MASK,
+    STAGE1_RECEIPT_PROV_MEASURED_NO_SMT, STAGE1_RECEIPT_PROV_MEASURED_SMT,
+    STAGE1_RECEIPT_QUORUM_REQUIRED_MASK, STAGE1_RECEIPT_Z3_NULL, STAGE1_RECEIPT_Z3_TRUE,
+    STAGE1_RESOURCE_MAX_CALL_DEPTH, STAGE1_RESOURCE_MAX_CODE_BYTES,
     STAGE1_RESOURCE_MAX_STACK_BYTES, STAGE1_RESOURCE_MAX_STEP_BUDGET,
     STAGE1_SANDBOX_ISO_HAS_STAGED_BASE, STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK,
     STAGE1_SANDBOX_MAX_CPU_SECONDS, STAGE1_SANDBOX_MAX_EXPORT_BYTES, STAGE1_SANDBOX_MAX_NPROC,
@@ -828,6 +839,42 @@ fn make_receipt_quorum_vector(
     in_len: i64,
 ) -> DstVector {
     let encoded = encode_stage1_receipt_quorum(input);
+    let mut io = vec![0u8; io_len];
+    let copy_len = encoded.len().min(io_len);
+    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op: in_len,
+        arg: 0,
+    }
+}
+
+fn make_pilot_binding_vector(
+    ctx_len: usize,
+    io_len: usize,
+    input: &Stage1PilotBindingInput,
+    in_len: i64,
+) -> DstVector {
+    let encoded = encode_stage1_pilot_binding(input);
+    let mut io = vec![0u8; io_len];
+    let copy_len = encoded.len().min(io_len);
+    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op: in_len,
+        arg: 0,
+    }
+}
+
+fn make_os_roles_vector(
+    ctx_len: usize,
+    io_len: usize,
+    input: &Stage1OsRolesInput,
+    in_len: i64,
+) -> DstVector {
+    let encoded = encode_stage1_os_roles(input);
     let mut io = vec![0u8; io_len];
     let copy_len = encoded.len().min(io_len);
     io[..copy_len].copy_from_slice(&encoded[..copy_len]);
@@ -1708,6 +1755,88 @@ fn generate_chaoscontrol_dst_vectors(
             bad_pin.semantics_pin_blake3 = [0u8; 32];
             vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &bad_pin, 384));
         }
+        Stage1TcbRole::PilotBindingGate => {
+            let valid_pb = Stage1PilotBindingInput {
+                schema_version: STAGE1_PILOT_BINDING_SCHEMA_V1,
+                pilot_profile_tag: STAGE1_PILOT_PROFILE_STATIC_PVH,
+                host_isa_wire_id: STAGE1_PILOT_ISA_X86_64,
+                pkg_isa_wire_id: STAGE1_PILOT_ISA_X86_64,
+                verification_tier: STAGE1_PILOT_TIER_T1_NATIVE_BYTES,
+                residual_mask: STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE,
+                isa_required_mask: 0x03,
+                isa_host_mask: 0x07,
+                fragment_count: 16,
+                extent_len_bytes: 2_048,
+                epilogue_offset: 2_040,
+                consumer_stmt_bound: 1,
+                dossier_frozen_flag: 1,
+                spec_id: [0x11u8; 32],
+                contract_id: [0x22u8; 32],
+                abi_id: [0x33u8; 32],
+                impl_cert_blake3: [0x44u8; 32],
+                artifact_blake3: [0x55u8; 32],
+                core_sem_id: [0x66u8; 32],
+                target_sem_id: [0x77u8; 32],
+                checker_id: [0x88u8; 32],
+            };
+            vectors.push(make_pilot_binding_vector(ctx_len, io_len, &valid_pb, 320));
+            vectors.push(make_pilot_binding_vector(ctx_len, io_len, &valid_pb, 319));
+            let mut bad_isa = valid_pb;
+            bad_isa.pkg_isa_wire_id = STAGE1_PILOT_ISA_WASM32;
+            vectors.push(make_pilot_binding_vector(ctx_len, io_len, &bad_isa, 320));
+            let mut bad_tier = valid_pb;
+            bad_tier.verification_tier = STAGE1_PILOT_TIER_T2_PORTABLE_BYTECODE;
+            vectors.push(make_pilot_binding_vector(ctx_len, io_len, &bad_tier, 320));
+            let mut bad_res = valid_pb;
+            bad_res.residual_mask = 0x01;
+            vectors.push(make_pilot_binding_vector(ctx_len, io_len, &bad_res, 320));
+            let mut bad_impl = valid_pb;
+            bad_impl.impl_cert_blake3 = [0u8; 32];
+            vectors.push(make_pilot_binding_vector(ctx_len, io_len, &bad_impl, 320));
+        }
+        Stage1TcbRole::OsRolesGate => {
+            let valid_or = Stage1OsRolesInput {
+                role_schema_v2: STAGE1_OS_ROLES_SCHEMA_V2,
+                buf_param_count: 2,
+                scalar_param_count: 2,
+                buffers_first_flag: 1,
+                world_in_count: 1,
+                world_out_count: 1,
+                world_alias_flags: 0,
+                dma_typestate_flags: STAGE1_OS_ROLES_DMA_VOLATILE_BIT
+                    | STAGE1_OS_ROLES_DMA_COPY_OUT_VALIDATED_BIT,
+                raw_ptr_escape_count: 0,
+                heap_alloc_flag: 0,
+                frame_bytes: 512,
+                callee_count: 4,
+                call_depth: 2,
+                permit_linear_flags: STAGE1_OS_ROLES_PERMIT_CONSUMES_BIT
+                    | STAGE1_OS_ROLES_PERMIT_AUTHORITY_BOUND_BIT,
+                defined_mask: 0x00FF,
+                read_mask: 0x003F,
+                init_param_mask: 0x000F,
+                sw_import_id: [0x11u8; 32],
+                prog_merkle_blake3: [0x22u8; 32],
+                contract_blake3: [0x33u8; 32],
+                effects_blake3: [0x44u8; 32],
+                authority_import_id: [0x55u8; 32],
+            };
+            vectors.push(make_os_roles_vector(ctx_len, io_len, &valid_or, 256));
+            vectors.push(make_os_roles_vector(ctx_len, io_len, &valid_or, 255));
+            let mut bad_world = valid_or;
+            bad_world.world_out_count = 0;
+            vectors.push(make_os_roles_vector(ctx_len, io_len, &bad_world, 256));
+            let mut bad_dma = valid_or;
+            bad_dma.dma_typestate_flags =
+                STAGE1_OS_ROLES_DMA_VOLATILE_BIT | STAGE1_OS_ROLES_DMA_DOUBLE_FETCH_BIT;
+            vectors.push(make_os_roles_vector(ctx_len, io_len, &bad_dma, 256));
+            let mut bad_ptr = valid_or;
+            bad_ptr.raw_ptr_escape_count = 1;
+            vectors.push(make_os_roles_vector(ctx_len, io_len, &bad_ptr, 256));
+            let mut bad_sw = valid_or;
+            bad_sw.sw_import_id = [0u8; 32];
+            vectors.push(make_os_roles_vector(ctx_len, io_len, &bad_sw, 256));
+        }
         Stage1TcbRole::LmsCtRootEq
         | Stage1TcbRole::Blake3Compress
         | Stage1TcbRole::KeccakF1600Perm
@@ -2175,6 +2304,134 @@ fn generate_chaoscontrol_dst_vectors(
                     semantics_pin_blake3: [0x88u8; 32],
                 };
                 vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &input, 384));
+            }
+            Stage1TcbRole::PilotBindingGate => {
+                let (profile_tag, isa_id, tier, req_mask) = match rng.next_usize(3) {
+                    0 => (
+                        STAGE1_PILOT_PROFILE_STATIC_PVH,
+                        STAGE1_PILOT_ISA_X86_64,
+                        STAGE1_PILOT_TIER_T1_NATIVE_BYTES,
+                        STAGE1_PILOT_REQUIRED_RESIDUAL_T1_NATIVE,
+                    ),
+                    1 => (
+                        STAGE1_PILOT_PROFILE_RTL_HARDWARE,
+                        STAGE1_PILOT_ISA_X86_64,
+                        STAGE1_PILOT_TIER_T1_RTL_HARDWARE,
+                        STAGE1_PILOT_REQUIRED_RESIDUAL_T1_RTL,
+                    ),
+                    _ => (
+                        STAGE1_PILOT_PROFILE_PORTABLE_WASM_T2,
+                        STAGE1_PILOT_ISA_WASM32,
+                        STAGE1_PILOT_TIER_T2_PORTABLE_BYTECODE,
+                        STAGE1_PILOT_REQUIRED_RESIDUAL_T2_WASM,
+                    ),
+                };
+                let extent = 16 + (rng.next_u64() % 65_536);
+                let input = Stage1PilotBindingInput {
+                    schema_version: if rng.next_usize(10) == 0 {
+                        2
+                    } else {
+                        STAGE1_PILOT_BINDING_SCHEMA_V1
+                    },
+                    pilot_profile_tag: profile_tag,
+                    host_isa_wire_id: isa_id,
+                    pkg_isa_wire_id: if rng.next_usize(10) == 0 {
+                        (isa_id % 4) + 1
+                    } else {
+                        isa_id
+                    },
+                    verification_tier: tier,
+                    residual_mask: if rng.next_usize(8) == 0 {
+                        req_mask & !0x02
+                    } else {
+                        req_mask
+                    },
+                    isa_required_mask: 0x03,
+                    isa_host_mask: if rng.next_usize(10) == 0 { 0x01 } else { 0x07 },
+                    fragment_count: 1 + (rng.next_u64() % 64),
+                    extent_len_bytes: extent,
+                    epilogue_offset: if rng.next_usize(10) == 0 {
+                        extent
+                    } else {
+                        extent - 1
+                    },
+                    consumer_stmt_bound: u32::from(rng.next_usize(10) != 0),
+                    dossier_frozen_flag: u32::from(rng.next_usize(10) != 0),
+                    spec_id: if rng.next_usize(12) == 0 {
+                        [0u8; 32]
+                    } else {
+                        [0x11u8; 32]
+                    },
+                    contract_id: [0x22u8; 32],
+                    abi_id: [0x33u8; 32],
+                    impl_cert_blake3: [0x44u8; 32],
+                    artifact_blake3: [0x55u8; 32],
+                    core_sem_id: [0x66u8; 32],
+                    target_sem_id: [0x77u8; 32],
+                    checker_id: [0x88u8; 32],
+                };
+                vectors.push(make_pilot_binding_vector(ctx_len, io_len, &input, 320));
+            }
+            Stage1TcbRole::OsRolesGate => {
+                let def_mask = 0x000F | (rng.next_u64() & 0x0FF0);
+                let consumes = rng.next_usize(2) == 1;
+                let input = Stage1OsRolesInput {
+                    role_schema_v2: if rng.next_usize(10) == 0 {
+                        1
+                    } else {
+                        STAGE1_OS_ROLES_SCHEMA_V2
+                    },
+                    buf_param_count: 1 + (rng.next_u64() % 3) as u32,
+                    scalar_param_count: (rng.next_u64() % 2) as u32,
+                    buffers_first_flag: u32::from(rng.next_usize(10) != 0),
+                    world_in_count: 1,
+                    world_out_count: u32::from(rng.next_usize(10) != 0),
+                    world_alias_flags: u32::from(rng.next_usize(12) == 0),
+                    dma_typestate_flags: if rng.next_usize(8) == 0 {
+                        STAGE1_OS_ROLES_DMA_VOLATILE_BIT
+                    } else {
+                        STAGE1_OS_ROLES_DMA_VOLATILE_BIT
+                            | STAGE1_OS_ROLES_DMA_COPY_OUT_VALIDATED_BIT
+                    },
+                    raw_ptr_escape_count: u32::from(rng.next_usize(10) == 0),
+                    heap_alloc_flag: u32::from(rng.next_usize(12) == 0),
+                    frame_bytes: if rng.next_usize(10) == 0 {
+                        STAGE1_OS_ROLES_MAX_FRAME_BYTES + 16
+                    } else {
+                        ((rng.next_u64() % 128) as u32) * 16
+                    },
+                    callee_count: (rng.next_u64() % u64::from(STAGE1_OS_ROLES_MAX_CALLEE_COUNT + 4))
+                        as u32,
+                    call_depth: (rng.next_u64() % u64::from(STAGE1_OS_ROLES_MAX_CALL_DEPTH + 2))
+                        as u32,
+                    permit_linear_flags: if consumes {
+                        STAGE1_OS_ROLES_PERMIT_CONSUMES_BIT
+                            | STAGE1_OS_ROLES_PERMIT_AUTHORITY_BOUND_BIT
+                    } else {
+                        0
+                    },
+                    defined_mask: def_mask,
+                    read_mask: if rng.next_usize(10) == 0 {
+                        def_mask | 0x8000
+                    } else {
+                        def_mask & rng.next_u64()
+                    },
+                    init_param_mask: 0x000F,
+                    sw_import_id: if rng.next_usize(12) == 0 {
+                        [0u8; 32]
+                    } else {
+                        [0x11u8; 32]
+                    },
+                    prog_merkle_blake3: [0x22u8; 32],
+                    contract_blake3: [0x33u8; 32],
+                    effects_blake3: [0x44u8; 32],
+                    authority_import_id: if consumes && rng.next_usize(10) == 0 {
+                        [0u8; 32]
+                    } else {
+                        [0x55u8; 32]
+                    },
+                };
+                vectors.push(make_os_roles_vector(ctx_len, io_len, &input, 256));
             }
             Stage1TcbRole::LmsCtRootEq
             | Stage1TcbRole::Blake3Compress
