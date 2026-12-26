@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use crate::{
     npkg_core::{pub_consts, read_arr_with},
-    option_b_dag::{t::*, *},
+    option_b_dag::*,
     recipe::*,
 };
 use core::fmt::{Display, Formatter, Result as Fr};
@@ -91,7 +91,7 @@ pub_codes!(
     E_NLD1_PROFILE_TABLE_EMPTY => EEP,
     E_NLD1_PROFILE_TABLE_LIMIT_EXCEEDED => ELP,
 );
-define_coded_error!(BinaryDeltaError);
+define_coded_error!(BinaryDeltaError, k);
 use {
     BinaryDeltaError as E, BinaryDeltaExport as Exp, BinaryDeltaHeader as Hdr, DeltaDecl as Ddcl,
     DeltaDeclDetail as Dd, DeltaNameEntry as Dn, DeltaRecRule as Drr, PinnedBaseProfile as Prof,
@@ -113,7 +113,9 @@ pub_structs! {
         delta_payload_blake3: B3,
     }
 }
-decl_types!(DeltaRecRule, DeltaDecl, DeltaDeclDetail, u32);
+pub type DeltaRecRule = RecRule<u32>;
+pub type DeltaDecl = Decl<u32>;
+pub type DeltaDeclDetail = DeclDetail<u32>;
 der_c! {
     #[derive(PartialOrd, Ord)]
     pub enum DeltaNameEntry { Str { parent: u32, str_idx: u32 }, Num { parent: u32, val: u64 } }
@@ -186,13 +188,13 @@ pub fn compute_base_closure_blake3(dag: &Dag, base_names: &S<String>) -> R<B3> {
     let (mut lm, mut em) = (M::new(), M::new());
     let mut dh = DH::new(
         dag,
-        hash_domain(NLD1_BASE_CLOSURE_DIGEST_DOMAIN),
+        H::dom(NLD1_BASE_CLOSURE_DIGEST_DOMAIN),
         &mut lm,
         &mut em,
     );
-    hash_u64(&mut dh.h, base_names.len() as u64);
+    dh.1.u64(base_names.len() as u64);
     for ns in base_names {
-        let d = dag.get_decl(n2i.get(ns).copied().ek(EE)?).ek(EE)?;
+        let d = dag.get_decl(n2i.get(ns).copied().k(EE)?).k(EE)?;
         dh.full(OPTB_BASE_DECL_DIGEST_DOMAIN, d.name, d, Dhm::Nld1Closure)
             .map_err(|e| E::new(EE, e.message))?;
     }
@@ -204,10 +206,10 @@ pub fn compute_payload_blake3(hdr64: &[u8], pay: &[u8]) -> B3 {
 pub fn is_valid_name_segment(s: &str) -> B {
     is_valid_delta_str_segment(s.as_bytes())
 }
-fn mn<T>(r: Result<T, Nld1CoreError>) -> R<T> {
-    use Nld1CoreError::*;
-    r.map_err(|e| {
-        E::ke(match e {
+impl From<Nld1CoreError> for E {
+    fn from(e: Nld1CoreError) -> Self {
+        use Nld1CoreError::*;
+        Self::ke(match e {
             WireTooLarge
             | DeclCountExceedsMax
             | StringTableExceedsMax
@@ -221,12 +223,12 @@ fn mn<T>(r: Result<T, Nld1CoreError>) -> R<T> {
             NonZeroFlags => EF,
             LengthNotExhausted | TrailingBytes => EL,
         })
-    })
+    }
 }
-fn mb<T>(r: Result<T, BdCoreError>) -> R<T> {
-    use BdCoreError::*;
-    r.map_err(|e| {
-        E::ke(match e {
+impl From<BdCoreError> for E {
+    fn from(e: BdCoreError) -> Self {
+        use BdCoreError::*;
+        Self::ke(match e {
             BadMagic => EM,
             UnsupportedVersion => EU,
             NonZeroFlags => EF,
@@ -235,18 +237,18 @@ fn mb<T>(r: Result<T, BdCoreError>) -> R<T> {
             TrailingBytes => EL,
             ZeroSections | InvalidMaxBytes | Uleb128Overflow | Uleb128NonCanonical => ET,
         })
-    })
+    }
 }
 struct Cur<'a>(&'a [u8], U);
 impl<'a> Cur<'a> {
     fn sl(&mut self, len: U) -> R<&'a [u8]> {
-        let end = mn(validate_nld1_cursor_advance(self.1, len, self.0.len()))?;
-        let s = self.0.get(self.1..end).ek(ER)?;
+        let end = validate_nld1_cursor_advance(self.1, len, self.0.len())?;
+        let s = self.0.get(self.1..end).k(ER)?;
         self.1 = end;
         Ok(s)
     }
     fn vi(&mut self, m: U) -> R<u64> {
-        let (v, nx) = mb(decode_uleb128_bounded(self.0, self.1, m))?;
+        let (v, nx) = decode_uleb128_bounded(self.0, self.1, m)?;
         self.1 = nx;
         Ok(v)
     }
@@ -254,7 +256,7 @@ impl<'a> Cur<'a> {
         mut c;
         u8() -> R<u8> => c.sl(1).map(|s| s[0]);
         bool() -> R<B> => c.tag(&[false, true]);
-        v32() -> R<u32> => u32::try_from(c.vi(ULEB128_MAX_BYTES_U32)?).ek(ET);
+        v32() -> R<u32> => u32::try_from(c.vi(ULEB128_MAX_BYTES_U32)?).k(ET);
         v64() -> R<u64> => c.vi(ULEB128_MAX_BYTES_U64);
         idx(min: u32, max: u32, ex: B) -> R<u32> => { let i = c.v32()?; ck!(i >= min && if ex { i < max } else { i <= max }, EI); Ok(i) };
         lt(m: u32) -> R<u32> => c.idx(0, m, true);
@@ -264,7 +266,7 @@ impl<'a> Cur<'a> {
         nzs(m: u32) -> R<V3> => c.vec(|x| x.nz(m));
     }
     fn tag<T: Copy>(&mut self, ts: &[T]) -> R<T> {
-        ts.get(self.u8()? as U).copied().ek(ET)
+        ts.get(self.u8()? as U).copied().k(ET)
     }
     fn v64s<const N: U>(&mut self) -> R<[u64; N]> {
         let mut out = [0u64; N];
@@ -297,28 +299,16 @@ pub fn decode_binary_delta_export(b: &[u8]) -> R<Exp> {
 }
 pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: U) -> R<Exp> {
     use {Dd as D, DeltaExpr::*, DeltaLevel::*, Dn::*, Ek::*};
-    let env = mn(parse_nld1_header_envelope(b, max_b))?;
-    let ValidatedNld1HeaderEnvelope {
-        version,
-        flags,
-        base_decl_count,
-        delta_decl_count,
-        string_table_len,
-        name_table_len: nl,
-        level_table_len: ll,
-        expr_table_len: el,
-        payload_off: _,
-        payload_len,
-        total_len,
-    } = env;
-    let hdr = mb(verify_nld1_header_envelope(
+    let env = parse_nld1_header_envelope(b, max_b)?;
+    let (nl, ll, el) = (env.name_table_len, env.level_table_len, env.expr_table_len);
+    let hdr = verify_nld1_header_envelope(
         &[b[0], b[1], b[2], b[3]],
-        version,
-        flags,
+        env.version,
+        env.flags,
         5,
-        payload_len as u64,
-        total_len as u64,
-    ))?;
+        env.payload_len as u64,
+        env.total_len as u64,
+    )?;
     let (poff, tlen, he) = (hdr.header_len() as U, hdr.total_bytes() as U, || E::ke(ER));
     let (base_closure_blake3, delta_payload_blake3) = (
         read_arr_with(b, 8, he)?,
@@ -329,13 +319,13 @@ pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: U) -> R<Exp> {
             == delta_payload_blake3,
         EH
     );
-    mn(validate_nld1_table_bounds(env))?;
+    validate_nld1_table_bounds(env)?;
     let mut c = Cur(b, poff);
-    let mut strings = c.cap(string_table_len);
-    for _ in 0..string_table_len {
+    let mut strings = c.cap(env.string_table_len);
+    for _ in 0..env.string_table_len {
         let slen = c.v32()? as U;
         ck!(slen <= MAX_DELTA_STRING_BYTES, EX);
-        strings.push(core::str::from_utf8(c.sl(slen)?).ek(E8)?.to_string());
+        strings.push(core::str::from_utf8(c.sl(slen)?).k(E8)?.to_string());
     }
     let (sl, (se, mut names, mut nd)) = (strings.len() as u32, c.tbl(nl));
     for i in 1..=nl {
@@ -448,8 +438,8 @@ pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: U) -> R<Exp> {
         ed.push(chk_d(d)?);
         exprs.push(e);
     }
-    let (ee, mut decls, mut sn) = (c.1, c.cap(delta_decl_count), S::new());
-    for _ in 0..delta_decl_count {
+    let (ee, mut decls, mut sn) = (c.1, c.cap(env.delta_decl_count), S::new());
+    for _ in 0..env.delta_decl_count {
         let (kind, name) = (
             c.tag(&[Axiom, Def, Thm, Opaque, Quot, Ind, Ctor, Rec])?,
             c.nz(nl)?,
@@ -541,20 +531,16 @@ pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: U) -> R<Exp> {
             detail,
         });
     }
-    mn(validate_nld1_contiguous_sections(
-        poff,
-        tlen,
-        &[se, ne1, le, ee, c.1],
-    ))?;
-    mn(validate_nld1_stream_exhaustion(c.1, tlen))?;
+    validate_nld1_contiguous_sections(poff, tlen, &[se, ne1, le, ee, c.1])?;
+    validate_nld1_stream_exhaustion(c.1, tlen)?;
     let dec = Exp(
         Hdr {
             version: hdr.version(),
             flags: hdr.flags(),
             base_closure_blake3,
-            base_decl_count,
-            delta_decl_count,
-            string_table_len,
+            base_decl_count: env.base_decl_count,
+            delta_decl_count: env.delta_decl_count,
+            string_table_len: env.string_table_len,
             name_table_len: nl,
             level_table_len: ll,
             expr_table_len: el,
@@ -596,7 +582,7 @@ impl Ver {
                 .next()
                 .filter(|x| is_canonical_decimal_nat(x))
                 .and_then(|x| x.parse().ok())
-                .ek(EV)?;
+                .k(EV)?;
         }
         ck!(ps.next().is_none(), EV);
         Self::new(ns[0], ns[1], ns[2])
@@ -664,11 +650,12 @@ impl BaseProfileAllowlist {
         h.u64(ps.len() as u64);
         for p in &ps {
             ck!(si.insert(p.0.as_str()) && sc.insert((p.2, p.3)), EDP);
-            h.ls(p.0.as_str());
-            for x in [p.1 .0, p.1 .1, p.1 .2] {
-                h.u(&x.to_le_bytes());
-            }
-            h.u(&p.2).u32(p.3);
+            h.ls(p.0.as_str())
+                .u16(p.1 .0)
+                .u16(p.1 .1)
+                .u16(p.1 .2)
+                .u(&p.2)
+                .u32(p.3);
         }
         Ok(Self(ps, h.fin()))
     }
@@ -677,7 +664,7 @@ impl BaseProfileAllowlist {
         pub get_by_profile_id(id: &Spid) -> O<&Prof> => s.0.binary_search_by(|p| p.0.cmp(id)).ok().map(|i| &s.0[i]);
         pub admit_delta(d: &Exp, ver: Ver) -> R<&Prof> => {
             ck!(ver >= Ver::LEAN_4_35_0, EV);
-            let p = s.0.iter().find(|p| p.2 == d.base_closure_blake3() && p.3 == d.base_decl_count()).ek(EUP)?;
+            let p = s.0.iter().find(|p| p.2 == d.base_closure_blake3() && p.3 == d.base_decl_count()).k(EUP)?;
             ck!(ver >= p.1, EV);
             Ok(p)
         };

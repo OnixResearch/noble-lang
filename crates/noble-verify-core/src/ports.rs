@@ -1,12 +1,6 @@
 #![forbid(unsafe_code)]
 pub use crate::npkg_v3_core::{SealPermit, SealPermitProvenance};
-use crate::{
-    lean_kernel_nostd::*,
-    npkg_core::*,
-    option_b_dag::{t::*, *},
-    pqc_lms::*,
-    recipe::*,
-};
+use crate::{lean_kernel_nostd::*, npkg_core::*, option_b_dag::*, pqc_lms::*, recipe::*};
 use core::fmt;
 use noble_pcc_elf_core::wx_hotswap_core::*;
 macro_rules! unit_adapter {

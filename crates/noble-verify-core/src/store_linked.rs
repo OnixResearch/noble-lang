@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 use crate::{
-    npkg_core::NpkgCoreIsaProfile as Isa, npkg_v3_core::*, option_b_dag::t::*,
-    pqc_lms::ct_root_eq as ceq, recipe::*,
+    npkg_core::NpkgCoreIsaProfile as Isa, npkg_v3_core::*, pqc_lms::ct_root_eq as ceq, recipe::*,
 };
 use alloc::format;
 pub use noble_pcc_elf_core::store_link_core::{
@@ -9,7 +8,7 @@ pub use noble_pcc_elf_core::store_link_core::{
     STORE_MAX_ENTRIES,
 };
 use noble_pcc_elf_core::{
-    elf64_loader::read_u64_le, npkg_header_core::*, store_link_core::*,
+    npkg_header_core::*, store_link_core::*,
     tcb_parsers::linked_admission_core::verify_store_hotswap_subsumption_policy,
 };
 pub const STORE_CAS_CODE_DIGEST_DOMAIN: &[u8] = b"noble-store-cas-code/v1\0";
@@ -88,8 +87,10 @@ impl SE {
         Self::new(K::from_core(err), format!("{ctx}: {err:?}"))
     }
 }
-fn fc(l: &str) -> impl FnOnce(StoreDagCoreError) -> SE + '_ {
-    move |e| SE::from_core(e, l)
+impl From<StoreDagCoreError> for SE {
+    fn from(e: StoreDagCoreError) -> Self {
+        Self::ke(K::from_core(e))
+    }
 }
 pub_structs! {
     #[derive(Copy)]
@@ -162,7 +163,7 @@ impl N {
     pub fn from_npkg_v3_structural_unadmitted(b: &[u8], deps: V<D>, caps: &[u64]) -> R<Self> {
         enforce_single_executable_container_magic(b)?;
         Self::from_view(
-            &verify_npkg_v3_structural_bytes(b).ek(K::NpkgV3StructuralInvalid)?,
+            &verify_npkg_v3_structural_bytes(b).k(K::NpkgV3StructuralInvalid)?,
             false,
             deps,
             caps,
@@ -174,7 +175,7 @@ impl N {
         ck!(deps.len() <= STORE_MAX_DEPS as U, DepCountExceedsMax);
         ck!(!pes.is_empty(), ZeroEntries);
         ck!(pes.len() <= STORE_MAX_ENTRIES as U, EntryCountExceedsMax);
-        let img = v.native_exec_image().ek(NpkgV3StructuralInvalid)?;
+        let img = v.native_exec_image().k(NpkgV3StructuralInvalid)?;
         let code_len = (img.len() as u64).max((pes.len() as u64).saturating_mul(8));
         let ce: V<_> = pes
             .iter()
@@ -184,13 +185,13 @@ impl N {
                     contract_id: cid_from(p.contract_id()),
                     slot_index: i as u32,
                     body_offset: 0,
-                    body_len: u32::try_from(p.rx_bytes().len()).ek(LayoutOverflow)?,
+                    body_len: u32::try_from(p.rx_bytes().len()).k(LayoutOverflow)?,
                     stack_bound_bytes: p.stack_bound_bytes(),
                     cap_mask: caps.get(i).copied().unwrap_or(0),
                 })
             })
             .collect::<R<_>>()?;
-        validate_store_contract_ids_unique(&ce).map_err(fc("cid"))?;
+        validate_store_contract_ids_unique(&ce)?;
         let ndep = encode_ndep_table(&deps)?;
         Ok(Self {
             isa: pes[0].isa_profile(),
@@ -226,17 +227,13 @@ pub fn compute_store_cas_code_blake3(code: &[u8]) -> B3 {
 pub fn encode_ndep_table(deps: &[D]) -> R<V<u8>> {
     use K::*;
     ck!(deps.len() <= STORE_MAX_DEPS as U, DepCountExceedsMax);
-    let tot = HDR
-        .checked_add(deps.len().saturating_mul(DR))
-        .ek(LayoutOverflow)?;
-    let mut o = V::with_capacity(tot);
-    for s in [
+    HDR.checked_add(deps.len().saturating_mul(DR))
+        .k(LayoutOverflow)?;
+    let mut o = crate::pqc_lms::cat(&[
         &NPKG_DEP_TABLE_MAGIC[..],
         &(deps.len() as u32).to_le_bytes(),
         &[0; 4],
-    ] {
-        o.extend_from_slice(s);
-    }
+    ]);
     for d in deps {
         o.extend_from_slice(&d.dep_artifact_blake3);
         o.extend_from_slice(&d.dep_abi_id);
@@ -245,10 +242,10 @@ pub fn encode_ndep_table(deps: &[D]) -> R<V<u8>> {
 }
 pub fn decode_ndep_table(b: &[u8]) -> R<V<D>> {
     use K::DepTableInvalid as E_;
-    let hdr = parse_npkg_v3_dep_table_header(b).ek(E_)?;
+    let hdr = parse_npkg_v3_dep_table_header(b).k(E_)?;
     (0..hdr.dep_count as U)
         .map(|i| {
-            let r = parse_store_dep_record(b, HDR + i * DR).ek(E_)?;
+            let r = parse_store_dep_record(b, HDR + i * DR).k(E_)?;
             Ok(D {
                 dep_artifact_blake3: cid_to(r.dep_artifact_blake3),
                 dep_abi_id: cid_to(r.dep_abi_id),
@@ -257,13 +254,12 @@ pub fn decode_ndep_table(b: &[u8]) -> R<V<D>> {
         .collect()
 }
 fn cid_from(b: &B3) -> ContractId256 {
-    let w = |i| read_u64_le(b, i).unwrap_or(0);
-    ContractId256 {
-        w0: w(0),
-        w1: w(8),
-        w2: w(16),
-        w3: w(24),
-    }
+    parse_contract_id256(b, 0).unwrap_or(ContractId256 {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+    })
 }
 fn cid_to(c: ContractId256) -> B3 {
     let mut o = [0u8; 32];
@@ -293,7 +289,7 @@ pub fn check_hotswap_deps_survive(
 pub fn check_cas_node_hotswap_subsumption(new: &N, old: &N) -> R {
     ck!(new.isa == old.isa, K::HotswapIsaMismatch);
     let recs = |n: &N| n.entries.iter().map(|e| e.1).collect::<V<_>>();
-    check_store_hotswap_subsumption(&recs(new), &recs(old)).map_err(fc("swap"))?;
+    check_store_hotswap_subsumption(&recs(new), &recs(old))?;
     let max_st = |n: &N| {
         n.entries
             .iter()
@@ -311,7 +307,7 @@ pub fn check_cas_node_hotswap_subsumption(new: &N, old: &N) -> R {
         0,
         new.proof_admitted || !old.proof_admitted,
     )
-    .map_err(|_| SE::new(K::HotswapStackWidened, "verus hotswap subsumption"))?;
+    .k(K::HotswapStackWidened)?;
     Ok(())
 }
 sealed_record! {
@@ -335,7 +331,7 @@ impl ArtifactBaseTableCore {
         pub is_empty() -> B => s.0.is_empty();
         pub slot(i: U) -> O<&Bs> => s.0.get(i);
         pub slots() -> &[Bs] => &s.0;
-        get_slot(i: U) -> R<&Bs> => s.0.get(i).ek(K::InvalidBaseSlotIndex);
+        get_slot(i: U) -> R<&Bs> => s.0.get(i).k(K::InvalidBaseSlotIndex);
         regions(skip: O<U>) -> V<StoreBaseRegion> => s.0.iter().enumerate().filter_map(|(i, x)| (skip != Some(i)).then_some(x.4)).collect();
         pub table_blake3() -> B3 => {
             let mut h = H::raw(STORE_TABLE_DIGEST_DOMAIN);
@@ -346,36 +342,36 @@ impl ArtifactBaseTableCore {
             }
             h.fin()
         };
-        check_disjoint(skip: O<U>, addr: u64, n: &N, l: &str) -> R<StoreBaseRegion> => {
+        check_disjoint(skip: O<U>, addr: u64, n: &N) -> R<StoreBaseRegion> => {
             let reg = StoreBaseRegion { base_addr: addr, code_len: n.code_len, entry_count: n.entry_count() };
             let mut rs = s.regions(skip);
             rs.push(reg);
-            validate_base_table_disjoint_wx(&rs).map_err(fc(l))?;
+            validate_base_table_disjoint_wx(&rs)?;
             Ok(reg)
         };
         pub resolve_slot_address(i: U, slot: u32) -> R<u64> => {
-            resolve_base_table_slot_addr(&s.regions(None), i, slot).map_err(fc("slot"))
+            Ok(resolve_base_table_slot_addr(&s.regions(None), i, slot)?)
         };
     }
     im! {
         mut s;
-        commit_swap(i: U, addr: u64, n: N, l: &str) -> R<u64> => {
+        commit_swap(i: U, addr: u64, n: N) -> R<u64> => {
             let old = s.get_slot(i)?;
-            let gen = old.2.checked_add(1).ek(K::LayoutOverflow)?;
-            let reg = s.check_disjoint(Some(i), addr, &n, l)?;
-            validate_base_table_disjoint_wx(&[old.4, reg]).map_err(fc(l))?;
+            let gen = old.2.checked_add(1).k(K::LayoutOverflow)?;
+            let reg = s.check_disjoint(Some(i), addr, &n)?;
+            validate_base_table_disjoint_wx(&[old.4, reg])?;
             s.0[i] = Bs(i, addr, gen, n, reg);
             Ok(gen)
         };
         pub register_node(addr: u64, n: N) -> R<U> => {
-            let rg = s.check_disjoint(None, addr, &n, "wx")?;
+            let rg = s.check_disjoint(None, addr, &n)?;
             let i = s.0.len();
             s.0.push(Bs(i, addr, 1, n, rg));
             Ok(i)
         };
         pub hot_swap_node(i: U, addr: u64, n: N) -> R<u64> => {
             check_cas_node_hotswap_subsumption(&n, &s.get_slot(i)?.3)?;
-            s.commit_swap(i, addr, n, "swap")
+            s.commit_swap(i, addr, n)
         };
         pub hot_swap_node_subtype(i: U, addr: u64, n: N, old_c: &B3, new_c: &B3) -> R<u64> => {
             use K::*;
@@ -391,7 +387,7 @@ impl ArtifactBaseTableCore {
                 ck!((e.1.cap_mask & !o.1.cap_mask) == 0, HotswapCapEscalation);
                 ck!(e.1.stack_bound_bytes <= o.1.stack_bound_bytes, HotswapStackWidened);
             }
-            s.commit_swap(i, addr, n, "sub")
+            s.commit_swap(i, addr, n)
         };
     }
 }

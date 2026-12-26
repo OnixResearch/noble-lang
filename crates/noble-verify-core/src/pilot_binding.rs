@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use crate::{evidence::ConsumerAuthorityToken, option_b_dag::t::*, recipe::*};
+use crate::{evidence::ConsumerAuthorityToken, recipe::*};
 use noble_pcc_elf_core::elf64_loader::*;
 pub_strs!(
     VALIDATED_IMAGE_BINDING_DIGEST_DOMAIN = "noble-validated-image-binding-digest/v1",
@@ -76,7 +76,7 @@ sealed_record! {
     )
 }
 fn uem(v: u64) -> R<U> {
-    U::try_from(v).ek(EM)
+    to_u(v, EM)
 }
 impl Vib {
     pub fn check(rx: &[u8], ext: u64, frags: &[Hf], epi: u64) -> R<Self> {
@@ -161,23 +161,14 @@ impl Vib {
         } else {
             ck!(hdr.e_type == ET_DYN, EM);
         }
-        let mut pts = vec![];
+        let (ph0, mut pts) = (uem(hdr.e_phoff)?, vec![]);
         for i in 0..U::from(hdr.e_phnum) {
-            let ph = uem(hdr.e_phoff)?
+            let ph = ph0
                 .checked_add(i.checked_mul(U::from(ELF64_PHENTSIZE)).ek(EM)?)
                 .ek(EM)?;
-            if read_u32_le(elf, ph).ek(EM)? != PT_LOAD {
-                continue;
+            if read_u32_le(elf, ph).ek(EM)? == PT_LOAD {
+                pts.push(read_pt_load_at(elf, ph).ek(EM)?);
             }
-            let r64 = |o| read_u64_le(elf, ph + o).ek(EM);
-            pts.push(PtLoadEntry {
-                p_flags: read_u32_le(elf, ph + 4).ek(EM)?,
-                p_offset: r64(8)?,
-                p_vaddr: r64(16)?,
-                p_paddr: r64(24)?,
-                p_filesz: r64(32)?,
-                p_memsz: r64(40)?,
-            });
         }
         validate_pt_load_geometry(&pts, elf.len() as u64).ek(EM)?;
         if pvh {
@@ -190,6 +181,17 @@ impl Vib {
         let fe = fs.checked_add(uem(len)?).ek(EM)?;
         Self::check(elf.get(fs..fe).ek(EM)?, len, frags, epi)
     }
+}
+pub(crate) fn read_pt_load_at(elf: &[u8], ph: U) -> O<PtLoadEntry> {
+    let r = |o| read_u64_le(elf, ph + o);
+    Some(PtLoadEntry {
+        p_flags: read_u32_le(elf, ph + 4)?,
+        p_offset: r(8)?,
+        p_vaddr: r(16)?,
+        p_paddr: r(24)?,
+        p_filesz: r(32)?,
+        p_memsz: r(40)?,
+    })
 }
 fn modrm(b: &[u8], pos: U) -> R<(u8, U)> {
     let r = *b.get(pos).ek(EU)?;
@@ -255,10 +257,7 @@ fn dec_one(b: &[u8], pc: u64) -> R<(U, O<u64>)> {
     }
     match op {
         0x90 | 0xc3 | 0x50..=0x5f | 0x98 | 0x99 => ok(p),
-        0xcc => {
-            ck!(rex.is_none(), EU);
-            ok(p)
-        }
+        0xcc if rex.is_none() => ok(p),
         0xeb | 0x70..=0x7f => dec_br(b, p, pc, 1, rex),
         0xe8 | 0xe9 => dec_br(b, p, pc, 4, rex),
         0xb8..=0xbf => ok(p + if rw { 8 } else { 4 }),
@@ -340,10 +339,9 @@ impl Cps {
             EM
         );
         let sb = H::dom(PILOT_STATEMENT_DIGEST_DOMAIN)
-            .ls(&p.0)
-            .ls(lowering)
+            .lss(&[&p.0, lowering])
             .u(&p.1)
-            .opt32(sid.as_ref())
+            .oh(sid.as_ref())
             .u64(*frame_bytes)
             .u(&ib.5)
             .fin();

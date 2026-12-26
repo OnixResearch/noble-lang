@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use crate::{npkg_v3_core::DEV_CI_LMS_PUBKEY_BLAKE3, option_b_dag::t::*, pqc_lms::*, recipe::*};
+use crate::{npkg_v3_core::DEV_CI_LMS_PUBKEY_BLAKE3, pqc_lms::*, recipe::*};
 use alloc::format;
 use noble_pcc_elf_core::tcb_parsers::{wasm_interp_core::*, wasm_t2_admit_core::*};
 pub_strs!(
@@ -40,7 +40,7 @@ pub_codes!(
     E_WASM_T2_UNSUPPORTED_EXEC_MODE => UM,
     E_WASM_T2_EXECUTION_FAILED => EX,
 );
-define_coded_error!(WasmT2AdmissionError);
+define_coded_error!(WasmT2AdmissionError, k);
 use {
     self::compute_wasm_t2_artifact_blake3 as art3, self::compute_wasm_t2_receipt_blake3 as rcp3,
     self::validate_wasm_binary_for_t2 as val_w, AdmittedWasmT2Receipt as Rc,
@@ -178,9 +178,9 @@ sealed_record! {
 }
 impl VerifiedWasmT2LiveReplayToken {
     pub fn verify_lms_signature(s: &St, pk: &LmsPublicKey, sig: &LmsSignature) -> R<Self> {
-        let v = verify_lms_signature(pk, sig, &wasm_t2_lms_signing_message(s)).ek(LA)?;
+        let v = verify_lms_signature(pk, sig, &wasm_t2_lms_signing_message(s)).k(LA)?;
         let (nz, dev) = pkf(v.pubkey_blake3());
-        let _w = verify_wasm_t2_custody(nz32(&s.0[4]), nz32(&s.0[0]), nz, dev, true).ek(LA)?;
+        let _w = verify_wasm_t2_custody(nz32(&s.0[4]), nz32(&s.0[0]), nz, dev, true).k(LA)?;
         Ok(Self(
             s.0[6],
             s.0[5],
@@ -215,16 +215,16 @@ impl Rc {
         pub independent_kernel_verified() -> B => _s.6;
     }
 }
-fn mi<T>(res: Result<T, Ie>) -> R<T> {
-    res.map_err(|e| {
-        E::ke(match e {
+impl From<Ie> for E {
+    fn from(e: Ie) -> Self {
+        Self::ke(match e {
             Ie::UnauthorizedImport => RI,
             Ie::Uleb128Overflow | Ie::Sleb128Overflow => UL,
             Ie::UnguardedI32WrapI64 => UW,
             Ie::ExportNotFound => NF,
             _ => IM,
         })
-    })
+    }
 }
 pub fn compute_wasm_t2_artifact_blake3(ssa: &B3, wb: &[u8]) -> B3 {
     H::dom(D_ART)
@@ -248,26 +248,27 @@ fn chk_res(m: Em, dec: &[Ra]) -> R<V<Ra>> {
         (Ra::WasmVerifiedInterpreter, MV)
     };
     ck!(set.contains(&req), c);
-    let _w = verify_wasm_t2_disclosures(vt(m), dmask(dec)).ek(c)?;
+    let _w = verify_wasm_t2_disclosures(vt(m), dmask(dec)).k(c)?;
     Ok(set.into_iter().collect())
 }
 pub fn compute_wasm_t2_receipt_blake3(s: &St, live: B) -> B3 {
-    let mut h = H::dom(D_RCP);
-    h.css(&[SCH, TIER, SEM, THM]);
-    for d in &s.0 {
-        h.u(d);
-    }
-    h.ls(&s.1).b(0).fl(live).u64(NS).fin()
+    H::dom(D_RCP)
+        .css(&[SCH, TIER, SEM, THM])
+        .b3s(&s.0)
+        .lcs(&s.1)
+        .fl(live)
+        .u64(NS)
+        .fin()
 }
 pub fn wasm_t2_lms_signing_message(s: &St) -> V<u8> {
-    let mut m = WASM_T2_LMS_SIGN_DOMAIN.to_vec();
-    for x in [TIER, SEM] {
-        m.extend(x.bytes());
-        m.push(0);
-    }
-    for d in &s.0 {
-        m.extend_from_slice(d);
-    }
+    let mut m = cat(&[
+        WASM_T2_LMS_SIGN_DOMAIN,
+        TIER.as_bytes(),
+        &[0],
+        SEM.as_bytes(),
+        &[0],
+    ]);
+    s.0.iter().for_each(|d| m.extend_from_slice(d));
     m
 }
 pub fn validate_wasm_export_name_ident(en: &str) -> R {
@@ -288,38 +289,35 @@ fn dec_guard(expr: &[u8]) -> R<(V<WasmCoreOp>, V<WasmCtrlTarget>, U)> {
             c
         ],
     );
-    let n = mi(decode_wasm_body_ops(expr, &mut ops, &mut ts))?;
-    mi(check_guarded_i32_wrap_i64_ops(&ops, n))?;
+    let n = decode_wasm_body_ops(expr, &mut ops, &mut ts)?;
+    check_guarded_i32_wrap_i64_ops(&ops, n)?;
     Ok((ops, ts, n))
 }
 pub fn validate_wasm_binary_for_t2(wb: &[u8], pol: Pol, en: &str) -> R<WasmModuleSummary> {
     validate_wasm_export_name_ident(en)?;
-    let _w = verify_wasm_t2_header(wb).ek(IM)?;
-    let sum = mi(validate_wasm_module_core(wb, pol))?;
+    let _w = verify_wasm_t2_header(wb).k(IM)?;
+    let sum = validate_wasm_module_core(wb, pol)?;
     for i in 0..sum.code_count as U {
-        let (cs, ce) = mi(lookup_code_body_span_core(wb, pol, i))?;
+        let (cs, ce) = lookup_code_body_span_core(wb, pol, i)?;
         let b = &wb[cs..ce];
-        dec_guard(&b[mi(skip_code_body_locals_prefix(b))?..])?;
+        dec_guard(&b[skip_code_body_locals_prefix(b)?..])?;
     }
-    mi(find_exported_func_core(wb, pol, en.as_bytes()))?;
+    find_exported_func_core(wb, pol, en.as_bytes())?;
     Ok(sum)
 }
 pub fn build_consumer_wasm_t2_statement(spec: &ConsumerWasmT2Spec<'_>) -> R<St> {
     let (&sp, &ct, &ab, &ss, &en, &wb, &pol, &mode, &dr) = spec.tup();
     let (ras, sum) = (chk_res(mode, dr)?, val_w(wb, pol, en)?);
     let mut ds = [sp, ct, ab, ss, blake3_bytes(wb), art3(&ss, wb), [0; 32]];
-    let mut h = H::dom(D_STM);
-    h.css(&[TIER, SEM, THM, BND]);
-    for d in &ds[..6] {
-        h.u(d);
-    }
-    h.ls(en)
-        .b(0)
+    ds[6] = H::dom(D_STM)
+        .css(&[TIER, SEM, THM, BND])
+        .b3s(&ds[..6])
+        .lcs(en)
         .css(&[ptag(pol), mode.as_str()])
         .list(&ras, |h, r| {
-            h.ls(r.canonical_str()).b(0);
-        });
-    ds[6] = h.fin();
+            h.lcs(r.canonical_str());
+        })
+        .fin();
     let sig = format!(
         "theorem wasm_t2_{en}_certified : {BND}.tier = .T2_WASM_BYTECODE \
          /\\ {BND}.hostWasmJitOutsideLeanTcb = {} \
@@ -395,7 +393,7 @@ pub fn admit_wasm_t2_with_token(s: &St, wb: &[u8], tok: &VerifiedWasmT2LiveRepla
         dev,
         true,
     )
-    .ek(BM)?;
+    .k(BM)?;
     Ok(mk_rcpt(s, true, s.4.clone(), NS))
 }
 pub fn execute_admitted_wasm_t2_verified(
@@ -413,13 +411,13 @@ pub fn execute_admitted_wasm_t2_verified(
         (pages as u64).checked_mul(WASM_CORE_PAGE_SIZE) == Some(mem.len() as u64),
         EX
     );
-    let meta = mi(find_exported_func_core(wb, adm.3, adm.2.as_bytes()))?;
+    let meta = find_exported_func_core(wb, adm.3, adm.2.as_bytes())?;
     let (body, z) = (
         &wb[meta.code_body_start..meta.code_body_end],
         WasmCoreVal::I64(0),
     );
     let mut locs = vec![z; 2048];
-    let (nloc, off) = init_func_locals_from_body(&meta, body, args, &mut locs).ek(EX)?;
+    let (nloc, off) = init_func_locals_from_body(&meta, body, args, &mut locs).k(EX)?;
     let ((ops, ts, n), mut vs, mut cs) = (
         dec_guard(&body[off..])?,
         vec![z; 256],
@@ -448,5 +446,5 @@ pub fn execute_admitted_wasm_t2_verified(
         fuel,
         meta.result_type == WasmCoreValType::I64,
     )
-    .ek(EX)
+    .k(EX)
 }

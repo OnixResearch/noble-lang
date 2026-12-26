@@ -1,12 +1,10 @@
 #![forbid(unsafe_code)]
 use crate::{
     evidence::ExecutionModel,
-    option_b_dag::t::{der_eq, im, pub_codes, String, M, O, S, U, V},
     recipe::*,
     witness_envelope::{mini_json::*, w_arr},
 };
 use alloc::boxed::Box;
-use core::fmt::Write as _;
 use noble_pcc_elf_core::admission_core::{
     checked_bound_add_u64, checked_bound_eval_affine, checked_bound_mul_u64, AdmissionCoreError,
 };
@@ -28,24 +26,14 @@ pub_codes!(
     E_BOUND_MAX_DEPTH => E_MD,
     E_BOUND_JSON_INVALID => E_JS,
 );
-define_coded_error!(ResourceBoundError, fn be);
-use ResourceBoundError as RBE;
+define_coded_error!(ResourceBoundError);
+use {
+    AccountingRule as Ar, BoundExpr as B, InputDomain as Dom, InputParamRange as Ipr,
+    ProvenBound as Pb, ResourceBoundError as RBE, ResourceUnit as Ru,
+};
 type R<T = ()> = Result<T, RBE>;
 type Env = M<String, u64>;
 type Im = M<String, i128>;
-type Ru = ResourceUnit;
-type Ar = AccountingRule;
-type Ipr = InputParamRange;
-type Dom = InputDomain;
-type Pb = ProvenBound;
-macro_rules! rk {
-    ($c:expr, $k:expr) => {
-        ensure!($c, be($k, ""))
-    };
-}
-macro_rules! wf {
-    ($o:expr, $($t:tt)*) => {{ let _ = write!($o, $($t)*); }};
-}
 impl_json_err_map!(RBE, dup: E_JS, depth: E_MD, ovf: E_OV, syn: E_JS, miss: E_JS, unk: E_JS);
 str_enum! {
     pub enum ResourceUnit,
@@ -86,8 +74,8 @@ impl Ipr {
     im! {
         r;
         pub validate(p: &str) -> R => {
-            rk!(is_ascii_alnum_us(p) && !(r.min == u64::MAX && r.max.is_none()), E_ID);
-            if let Some(m) = r.max { rk!(m != u64::MAX, E_PH); rk!(r.min <= m, E_ID); }
+            ck!(is_ascii_alnum_us(p) && !(r.min == u64::MAX && r.max.is_none()), E_ID);
+            if let Some(m) = r.max { ck!(m != u64::MAX, E_PH); ck!(r.min <= m, E_ID); }
             Ok(())
         };
     }
@@ -110,8 +98,8 @@ impl Dom {
     }
     im! {
         d;
-        pub validate() -> R => { rk!(!d.name.is_empty(), E_OD); d.params.iter().try_for_each(|(k, r)| r.validate(k)) };
-        pub check_point(env: &Env) -> R => d.params.iter().try_for_each(|(p, r)| { rk!(r.contains(lookup(env, p)?), E_OD); Ok(()) });
+        pub validate() -> R => { ck!(!d.name.is_empty(), E_OD); d.params.iter().try_for_each(|(k, r)| r.validate(k)) };
+        pub check_point(env: &Env) -> R => d.params.iter().try_for_each(|(p, r)| { ck!(r.contains(lookup(env, p)?), E_OD); Ok(()) });
     }
 }
 der_eq! {
@@ -140,20 +128,19 @@ der_eq! {
         },
     }
 }
-use BoundExpr as B;
 fn chk_d(d: U) -> R {
-    rk!(d <= MAX_BOUND_EXPR_DEPTH, E_MD);
+    ck!(d <= MAX_BOUND_EXPR_DEPTH, E_MD);
     Ok(())
 }
 fn lookup(env: &Env, n: &str) -> R<u64> {
-    env.get(n).copied().ok_or_else(|| be(E_UV, n))
+    env.get(n).copied().ok_or_else(|| RBE::new(E_UV, n))
 }
 fn chk_var(n: &str) -> R {
-    rk!(is_ascii_alnum_us(n), E_UV);
+    ck!(is_ascii_alnum_us(n), E_UV);
     Ok(())
 }
 impl B {
-    fn leaf(&self) -> O<(u64, [O<(&str, u64)>; 2])> {
+    pub(crate) fn leaf(&self) -> O<(u64, [O<(&str, u64)>; 2])> {
         use BoundExpr::*;
         Some(match self {
             Const(v) => (*v, [None, None]),
@@ -173,14 +160,14 @@ impl B {
         e;
         pub validate_no_placeholder() -> R => e.visit(0, &|x| {
             if let Some((f, ts)) = x.leaf() {
-                rk!(f != u64::MAX, E_PH);
-                for (v, c) in ts.into_iter().flatten() { chk_var(v)?; rk!(c != u64::MAX, E_PH); }
+                ck!(f != u64::MAX, E_PH);
+                for (v, c) in ts.into_iter().flatten() { chk_var(v)?; ck!(c != u64::MAX, E_PH); }
             }
             Ok(())
         });
         pub validate_vars_declared(dom: &Dom) -> R => e.visit(0, &|x| {
             if let Some((_, ts)) = x.leaf() {
-                for (v, _) in ts.into_iter().flatten() { rk!(dom.params.contains_key(v), E_UD); }
+                for (v, _) in ts.into_iter().flatten() { ck!(dom.params.contains_key(v), E_UD); }
             }
             Ok(())
         });
@@ -201,20 +188,22 @@ impl B {
         }
     }
     pub fn from_canonical_json(raw: &str) -> R<Self> {
-        parse_expr(&parse_strict_json(raw).map_err(RBE::from_json)?, 0)
+        parse_expr(&parse_strict_json(raw)?, 0)
     }
     fn eval_rec(&self, env: &Env, d: U) -> R<u64> {
         use BoundExpr::*;
         chk_d(d)?;
-        let add = |a, b| checked_bound_add_u64(a, b).map_err(map_core);
-        let mul = |a, b| checked_bound_mul_u64(a, b).map_err(map_core);
+        let add = |a, b| Ok(checked_bound_add_u64(a, b)?);
+        let mul = |a, b| Ok(checked_bound_mul_u64(a, b)?);
         let rec = |e: &Self| e.eval_rec(env, d + 1);
         match self {
             Const(v) => Ok(*v),
             Var(n) => lookup(env, n),
-            Linear { coeff, var, offset } => {
-                checked_bound_eval_affine(*coeff, lookup(env, var)?, *offset).map_err(map_core)
-            }
+            Linear { coeff, var, offset } => Ok(checked_bound_eval_affine(
+                *coeff,
+                lookup(env, var)?,
+                *offset,
+            )?),
             Affine2 {
                 coeff_a: a,
                 var_a: va,
@@ -276,56 +265,64 @@ impl B {
         }
     }
 }
-fn map_core(err: AdmissionCoreError) -> RBE {
-    be(
-        if matches!(
-            err,
-            AdmissionCoreError::PlaceholderSentinel | AdmissionCoreError::BoundPlaceholderForbidden
-        ) {
-            E_PH
-        } else {
-            E_OV
-        },
-        "",
-    )
-}
-fn req_var(o: StrictObj<'_>, k: &str) -> R<String> {
-    let v = o.string(k)?;
-    chk_var(&v)?;
-    Ok(v)
+impl From<AdmissionCoreError> for RBE {
+    fn from(err: AdmissionCoreError) -> Self {
+        Self::ke(
+            if matches!(
+                err,
+                AdmissionCoreError::PlaceholderSentinel
+                    | AdmissionCoreError::BoundPlaceholderForbidden
+            ) {
+                E_PH
+            } else {
+                E_OV
+            },
+        )
+    }
 }
 fn parse_expr(val: &JsonValue, d: U) -> R<B> {
     use BoundExpr::*;
     chk_d(d)?;
-    let o = StrictObj(val.as_object().map_err(RBE::from_json)?, "");
-    let op = o.str_ref::<RBE>("op")?;
-    let (u, v) = (|k| o.u64(k), |k| req_var(o, k));
-    let ks: &[&str] = match op {
-        "const" => &["op", "value"],
-        "var" => &["op", "var"],
-        "linear" => &["op", "coeff", "var", "offset"],
-        "affine2" => &["op", "coeff_a", "var_a", "coeff_b", "var_b", "offset"],
-        "add" | "mul" | "max" => &["op", "lhs", "rhs"],
-        "sum" => &["op", "terms"],
-        x => return Err(be(E_JS, x)),
-    };
-    o.check_keys::<RBE>(ks)?;
+    let o: StrictObj<'_, RBE> = StrictObj::new(val.as_object()?);
+    let (op, u, v, c) = (
+        o.str_ref("op")?,
+        |k| o.u64(k),
+        |k| {
+            let s = o.string(k)?;
+            chk_var(&s)?;
+            R::Ok(s)
+        },
+        |ks| o.check_keys(ks),
+    );
     Ok(match op {
-        "const" => Const(u("value")?),
-        "var" => Var(v("var")?),
-        "linear" => Linear {
-            coeff: u("coeff")?,
-            var: v("var")?,
-            offset: u("offset")?,
-        },
-        "affine2" => Affine2 {
-            coeff_a: u("coeff_a")?,
-            var_a: v("var_a")?,
-            coeff_b: u("coeff_b")?,
-            var_b: v("var_b")?,
-            offset: u("offset")?,
-        },
+        "const" => {
+            c(&["op", "value"])?;
+            Const(u("value")?)
+        }
+        "var" => {
+            c(&["op", "var"])?;
+            Var(v("var")?)
+        }
+        "linear" => {
+            c(&["op", "coeff", "var", "offset"])?;
+            Linear {
+                coeff: u("coeff")?,
+                var: v("var")?,
+                offset: u("offset")?,
+            }
+        }
+        "affine2" => {
+            c(&["op", "coeff_a", "var_a", "coeff_b", "var_b", "offset"])?;
+            Affine2 {
+                coeff_a: u("coeff_a")?,
+                var_a: v("var_a")?,
+                coeff_b: u("coeff_b")?,
+                var_b: v("var_b")?,
+                offset: u("offset")?,
+            }
+        }
         "add" | "mul" | "max" => {
+            c(&["op", "lhs", "rhs"])?;
             let rec = |k| parse_expr(o.req(k)?, d + 1).map(Box::new);
             let (l, r) = (rec("lhs")?, rec("rhs")?);
             match op {
@@ -334,56 +331,53 @@ fn parse_expr(val: &JsonValue, d: U) -> R<B> {
                 _ => Max(l, r),
             }
         }
-        _ => Sum(o
-            .arr("terms")?
-            .iter()
-            .map(|i| parse_expr(i, d + 1))
-            .collect::<R<V<_>>>()?),
+        "sum" => {
+            c(&["op", "terms"])?;
+            Sum(o
+                .arr("terms")?
+                .iter()
+                .map(|i| parse_expr(i, d + 1))
+                .collect::<R<V<_>>>()?)
+        }
+        x => return Err(RBE::new(E_JS, x)),
     })
 }
 sealed_record! {
-    pub struct ProvenBound {
-        copy unit: Ru,
-        ref input_domain: Dom,
-        ref expr: B,
-        ref execution_model: ExecutionModel,
-        copy accounting_rule: Ar,
-        ref theorem_ref: String => str,
-    }
+    pub struct ProvenBound(
+        0 copy unit: Ru,
+        1 ref input_domain: Dom,
+        2 ref expr: B,
+        3 ref execution_model: ExecutionModel,
+        4 copy accounting_rule: Ar,
+        5 ref theorem_ref: String => str,
+    )
 }
 impl Pb {
     pub fn new(
         unit: Ru,
-        input_domain: Dom,
+        dom: Dom,
         expr: B,
-        execution_model: ExecutionModel,
-        accounting_rule: Ar,
-        theorem_ref: impl Into<String>,
+        em: ExecutionModel,
+        ar: Ar,
+        tr: impl Into<String>,
     ) -> R<Self> {
-        let theorem_ref = theorem_ref.into();
-        rk!(!theorem_ref.is_empty(), E_MT);
-        rk!(accounting_rule.expected_unit() == unit, E_AU);
-        input_domain.validate()?;
+        let tr = tr.into();
+        ck!(!tr.is_empty(), E_MT);
+        ck!(ar.expected_unit() == unit, E_AU);
+        dom.validate()?;
         expr.validate_no_placeholder()?;
-        expr.validate_vars_declared(&input_domain)?;
-        Ok(Self {
-            unit,
-            input_domain,
-            expr,
-            execution_model,
-            accounting_rule,
-            theorem_ref,
-        })
+        expr.validate_vars_declared(&dom)?;
+        Ok(Self(unit, dom, expr, em, ar, tr))
     }
     im! {
         p;
-        pub eval_u64(env: &Env) -> R<u64> => { p.input_domain.check_point(env)?; p.expr.eval_u64(env) };
+        pub eval_u64(env: &Env) -> R<u64> => { p.1.check_point(env)?; p.2.eval_u64(env) };
         pub digest_blake3() -> [u8; 32] => {
-            let Self { unit, input_domain: Dom { name, params }, expr, execution_model, accounting_rule, theorem_ref } = p;
+            let Self(u, Dom { name, params }, ex, em, ar, tr) = p;
             let mut h = H::dom(PROVEN_BOUND_DIGEST_DOMAIN);
-            h.ls(unit.as_str()).ls(accounting_rule.as_str()).u(&execution_model.digest_blake3()).ls(name).u64(params.len() as u64);
+            h.lss(&[u.as_str(), ar.as_str()]).u(&em.digest_blake3()).ls(name).u64(params.len() as u64);
             for (k, Ipr { min, max }) in params { h.ls(k).u64(*min).opt(max.as_ref(), |h, &m| { h.u64(m); }); }
-            h.ls(&expr.to_canonical_json()).ls(theorem_ref).fin()
+            h.lss(&[&ex.to_canonical_json(), tr]).fin()
         };
     }
 }
@@ -391,17 +385,14 @@ impl ResourceEvidence {
     pub fn proven(bound: Pb) -> Self {
         Self::Proven(Box::new(bound))
     }
-    im! {
-        s;
-        pub as_proven() -> O<&Pb> => match s { Self::NotEstablished => None, Self::Proven(b) => Some(b) };
-    }
+    im!(s; pub as_proven() -> O<&Pb> => match s { Self::NotEstablished => None, Self::Proven(b) => Some(b) });
 }
 pub fn compare_bounds(lhs: &Pb, rhs: &Pb, pts: &[Env]) -> R<BoundOrder> {
     use BoundOrder::*;
-    rk!(lhs.unit() == rhs.unit(), E_UM);
-    rk!(lhs.accounting_rule() == rhs.accounting_rule(), E_AM);
-    rk!(lhs.input_domain() == rhs.input_domain(), E_DM);
-    rk!(!pts.is_empty(), E_ED);
+    ck!(lhs.0 == rhs.0, E_UM);
+    ck!(lhs.4 == rhs.4, E_AM);
+    ck!(lhs.1 == rhs.1, E_DM);
+    ck!(!pts.is_empty(), E_ED);
     let (mut fl, mut fr) = (None, None);
     let mut rec = |pt: &Env, lv: u64, rv: u64| {
         if lv < rv && fl.is_none() {
@@ -414,9 +405,8 @@ pub fn compare_bounds(lhs: &Pb, rhs: &Pb, pts: &[Env]) -> R<BoundOrder> {
     for pt in pts {
         let _ = rec(pt, lhs.eval_u64(pt)?, rhs.eval_u64(pt)?);
     }
-    let dom = lhs.input_domain();
-    let all_b = dom.params.values().all(|r| r.max.is_some());
-    for pt in &synth_points(dom, lhs.expr(), rhs.expr()) {
+    let all_b = lhs.1.params.values().all(|r| r.max.is_some());
+    for pt in &synth_points(&lhs.1, &lhs.2, &rhs.2) {
         match (lhs.eval_u64(pt), rhs.eval_u64(pt)) {
             (Ok(lv), Ok(rv)) => {
                 if rec(pt, lv, rv) {

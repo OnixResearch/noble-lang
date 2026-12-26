@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
-pub(crate) use crate::option_b_dag::t::pub_codes as pub_err_codes;
-use crate::option_b_dag::t::{String, B, B3, O};
+pub(crate) use crate::option_b_dag::t::{pub_codes as pub_err_codes, *};
 pub(crate) trait ErrKey: Sized {
     type K;
     fn ke(k: Self::K) -> Self;
@@ -18,6 +17,9 @@ impl<T, X> ToEk<T> for Result<T, X> {
         self.ok().ek(k)
     }
 }
+pub(crate) fn to_u<E: ErrKey>(v: u64, k: E::K) -> Result<U, E> {
+    U::try_from(v).ek(k)
+}
 pub(crate) trait Hi {
     fn hi(&self, h: &mut H);
 }
@@ -25,6 +27,9 @@ impl Hi for B3 {
     fn hi(&self, h: &mut H) {
         h.u(self);
     }
+}
+macro_rules! wf {
+    ($o:expr, $($t:tt)*) => {{ let _ = core::fmt::Write::write_fmt($o, format_args!($($t)*)); }};
 }
 macro_rules! ensure {
     ($c:expr, $e:expr) => {
@@ -49,6 +54,23 @@ macro_rules! pub_strs {
     };
 }
 pub_err_codes!(E_RECIPE_INVALID_DIGEST, E_RECIPE_STALE_CALLER_CONTRACT);
+macro_rules! impl_from_err {
+    ($d:ty; $($t:ty),+ $(,)?) => {
+        $(impl From<$t> for $d {
+            fn from(e: $t) -> Self { Self { code: e.code, message: e.message } }
+        })+
+    };
+}
+macro_rules! err_k {
+    ($e:ty, $k:ty) => {
+        trait _Ek<T>: $crate::recipe::ToEk<T> + Sized {
+            fn k(self, k: $k) -> Result<T, $e> {
+                self.ek(k)
+            }
+        }
+        impl<T, I: $crate::recipe::ToEk<T>> _Ek<T> for I {}
+    };
+}
 macro_rules! err_impl {
     ($e:ident, $k:ty) => {
         impl $crate::recipe::ErrKey for $e {
@@ -66,42 +88,46 @@ macro_rules! err_impl {
 }
 macro_rules! define_coded_error {
     ($n:ident $(, fn $c:ident)?) => {
-        $crate::option_b_dag::t::der_eq! {
+        $crate::recipe::der_eq! {
             pub struct $n {
                 pub code: &'static str,
-                pub message: alloc::string::String,
+                pub message: $crate::recipe::String,
             }
         }
         impl $n {
             #[must_use]
-            pub fn new(code: &'static str, m: impl Into<alloc::string::String>) -> Self {
+            pub fn new(code: &'static str, m: impl Into<$crate::recipe::String>) -> Self {
                 Self { code, message: m.into() }
             }
         }
         $crate::recipe::err_impl!($n, &'static str);
         $(
             #[inline]
-            fn $c(c: &'static str, m: impl Into<alloc::string::String>) -> $n {
+            fn $c(c: &'static str, m: impl Into<$crate::recipe::String>) -> $n {
                 $n::new(c, m)
             }
         )?
     };
-    ($n:ident, core_error $(, fn $c:ident)?) => {
-        $crate::recipe::define_coded_error!($n $(, fn $c)?);
+    ($n:ident, k) => {
+        $crate::recipe::define_coded_error!($n);
+        $crate::recipe::err_k!($n, &'static str);
+    };
+    ($n:ident, core_error $(, $k:ident)?) => {
+        $crate::recipe::define_coded_error!($n $(, $k)?);
         impl core::error::Error for $n {}
     };
 }
 macro_rules! define_kind_error {
     ($e:ident, $k:ident) => {
-        $crate::option_b_dag::t::der_eq! {
+        $crate::recipe::der_eq! {
             pub struct $e {
                 pub kind: $k,
                 pub code: &'static str,
-                pub message: alloc::string::String,
+                pub message: $crate::recipe::String,
             }
         }
         impl $e {
-            pub fn new(kind: $k, m: impl Into<alloc::string::String>) -> Self {
+            pub fn new(kind: $k, m: impl Into<$crate::recipe::String>) -> Self {
                 Self {
                     kind,
                     code: kind.code(),
@@ -110,12 +136,13 @@ macro_rules! define_kind_error {
             }
         }
         $crate::recipe::err_impl!($e, $k);
+        $crate::recipe::err_k!($e, $k);
         impl core::error::Error for $e {}
     };
 }
 macro_rules! define_kind_enum {
     ($n:ident { $($v:ident => $c:expr),* $(,)? }) => {
-        $crate::option_b_dag::t::der_c! { pub enum $n { $($v),* } }
+        $crate::recipe::der_c! { pub enum $n { $($v),* } }
         $crate::recipe::impl_str_enum!($n, code { $($v => $c),* });
     };
 }
@@ -173,20 +200,16 @@ macro_rules! impl_getters {
     };
 }
 macro_rules! sealed_record {
-    ($(#[$m:meta])* pub struct $ty:ident $(<$lt:lifetime>)? { $($k:ident $f:ident : $t:ty $(=> $r:ty)?),* $(,)? }) => {
-        $crate::option_b_dag::t::der_eq! { $(#[$m])* pub struct $ty $(<$lt>)? { $($f: $t,)* } }
-        $crate::recipe::impl_getters!($ty $(<$lt>)? { $($k $f : $t $(=> $r)?),* });
-    };
     ($(#[$m:meta])* pub struct $ty:ident $(<$lt:lifetime>)? ( $($i:tt $k:ident $g:ident : $t:ty $(=> $r:ty)?),* $(,)? )) => {
-        $crate::option_b_dag::t::der_eq! { $(#[$m])* pub struct $ty $(<$lt>)? ($($t,)*); }
+        $crate::recipe::der_eq! { $(#[$m])* pub struct $ty $(<$lt>)? ($($t,)*); }
         impl $(<$lt>)? $ty $(<$lt>)? {
             $($crate::recipe::impl_getters!(@g $k $g $i : $t $(=> $r)?);)*
         }
     };
 }
 macro_rules! pub_structs {
-    ($($(#[$m:meta])* pub struct $ty:ident $(<$lt:lifetime>)? { $($f:ident : $t:ty),* $(,)? })*) => {
-        $($crate::option_b_dag::t::der_eq! { $(#[$m])* pub struct $ty $(<$lt>)? { $(pub $f: $t,)* } })*
+    ($($(#[$m:meta])* pub struct $ty:ident $(<$($g:tt),+>)? { $($f:ident : $t:ty),* $(,)? })*) => {
+        $($crate::recipe::der_eq! { $(#[$m])* pub struct $ty $(<$($g),+>)? { $(pub $f: $t,)* } })*
     };
 }
 macro_rules! pub_tup {
@@ -205,12 +228,10 @@ macro_rules! pub_tup {
 macro_rules! delegate_getters {
     (@one const $s:tt $m:ident : $r:ty) => { pub const fn $m(&self) -> $r { self.$s.$m() } };
     (@one fn $s:tt $m:ident : $r:ty) => { pub fn $m(&self) -> $r { self.$s.$m() } };
-    (@one copy $s:tt $m:ident => $f:tt : $r:ty) => { pub const fn $m(&self) -> $r { self.$s.$f } };
     (@one copy $s:tt $f:ident : $r:ty) => { pub const fn $f(&self) -> $r { self.$s.$f } };
-    (@one cref $s:tt $f:ident : $r:ty) => { pub const fn $f(&self) -> &$r { &self.$s.$f } };
-    ($ty:ident $(<$lt:lifetime>)? => $sub:tt { $($k:ident $m:ident $(=> $f:tt)? : $r:ty),* $(,)? }) => {
+    ($ty:ident $(<$lt:lifetime>)? => $sub:tt { $($k:ident $m:ident : $r:ty),* $(,)? }) => {
         impl $(<$lt>)? $ty $(<$lt>)? {
-            $($crate::recipe::delegate_getters!(@one $k $sub $m $(=> $f)? : $r);)*
+            $($crate::recipe::delegate_getters!(@one $k $sub $m : $r);)*
         }
     };
 }
@@ -224,21 +245,26 @@ macro_rules! cim {
 }
 pub(crate) use {
     cim, ck, define_coded_error, define_kind_enum, define_kind_error, delegate_getters, ensure,
-    err_impl, impl_getters, impl_str_enum, pub_strs, pub_structs, pub_tup, sealed_record, str_enum,
+    err_impl, err_k, impl_from_err, impl_getters, impl_str_enum, pub_strs, pub_structs, pub_tup,
+    sealed_record, str_enum, wf,
 };
 macro_rules! hm {
     ($s:ident; $($f:ident ($($a:ident : $t:ty),*) => $b:expr);+ $(;)?) => {
         $(pub(crate) fn $f(&mut self $(, $a: $t)*) -> &mut Self { let $s = self; $b; $s })+
     };
 }
-pub(crate) struct H(blake3::Hasher);
+pub(crate) struct H(pub(crate) blake3::Hasher);
 impl H {
     pub(crate) fn dom(d: &str) -> Self {
-        Self(hash_domain(d))
+        let mut h = Self::raw(&[]);
+        h.cs(d);
+        h
     }
     pub(crate) fn raw(p: &[u8]) -> Self {
         let mut h = Self(blake3::Hasher::new());
-        h.u(p);
+        if !p.is_empty() {
+            h.0.update(p);
+        }
         h
     }
     hm! {
@@ -246,15 +272,20 @@ impl H {
         u(b: &[u8]) => s.0.update(b);
         b(b: u8) => s.0.update(&[b]);
         fl(v: B) => s.0.update(&[u8::from(v)]);
-        ls(x: &str) => hash_len_str(&mut s.0, x);
-        bs(ps: &[&[u8]]) => hash_slices(&mut s.0, ps);
-        css(xs: &[&str]) => for x in xs { hash_cstr(&mut s.0, x); };
+        cs(x: &str) => s.bs(&[x.as_bytes(), &[0]]);
+        ls(x: &str) => s.u64(x.len() as u64).u(x.as_bytes());
+        lcs(x: &str) => s.ls(x).b(0);
+        bs(ps: &[&[u8]]) => for p in ps { s.0.update(p); };
+        b3s(ds: &[B3]) => for d in ds { s.0.update(d); };
+        css(xs: &[&str]) => for x in xs { s.cs(x); };
+        lss(xs: &[&str]) => for x in xs { s.ls(x); };
+        lcss(xs: &[&str]) => for x in xs { s.lcs(x); };
         u64s(vs: &[u64]) => for &v in vs { s.u64(v); };
+        u16(v: u16) => s.0.update(&v.to_le_bytes());
         u32(v: u32) => s.0.update(&v.to_le_bytes());
         u64(v: u64) => s.0.update(&v.to_le_bytes());
         hi(x: &dyn Hi) => x.hi(s);
         hl(l: &str, x: &dyn Hi) => { s.ls(l).hi(x); };
-        opt32(o: O<&B3>) => { s.oh(o); };
     }
     pub(crate) fn oh<T: Hi>(&mut self, o: O<&T>) -> &mut Self {
         self.opt(o, |h, x| x.hi(h))
@@ -288,24 +319,6 @@ pub(crate) fn blake3_bytes(d: &[u8]) -> B3 {
 pub(crate) fn blake3_slices(p: &[&[u8]]) -> B3 {
     H::raw(&[]).bs(p).fin()
 }
-pub(crate) fn hash_domain(d: &str) -> blake3::Hasher {
-    let mut h = blake3::Hasher::new();
-    hash_cstr(&mut h, d);
-    h
-}
-macro_rules! fwd_hash {
-    ($($f:ident ($h:ident, $v:ident : $t:ty) => $b:expr),+ $(,)?) => {
-        $(pub(crate) fn $f($h: &mut blake3::Hasher, $v: $t) { $b })+
-    };
-}
-fwd_hash!(
-    hash_cstr(h, s: &str) => hash_slices(h, &[s.as_bytes(), &[0]]),
-    hash_len_str(h, s: &str) => hash_slices(h, &[&(s.len() as u64).to_le_bytes(), s.as_bytes()]),
-    hash_len_cstr(h, s: &str) => { hash_len_str(h, s); h.update(&[0]); },
-    hash_u32(h, v: u32) => { h.update(&v.to_le_bytes()); },
-    hash_u64(h, v: u64) => { h.update(&v.to_le_bytes()); },
-    hash_slices(h, p: &[&[u8]]) => for s in p { h.update(s); },
-);
 pub(crate) fn check_allowed_keys<K: AsRef<str>, E>(
     ks: impl IntoIterator<Item = K>,
     ok: &[&str],

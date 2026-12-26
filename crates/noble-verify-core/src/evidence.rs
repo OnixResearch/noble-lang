@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use crate::{
-    lean_kernel_nostd::BinaryDeltaKernelReport as Bd, option_b_dag::t::*,
-    ports::CheckedExportReceipt as Cr, pqc_lms::ct_root_eq as ceq, recipe::*, resource_bound::*,
+    lean_kernel_nostd::BinaryDeltaKernelReport as Bd, ports::CheckedExportReceipt as Cr,
+    pqc_lms::ct_root_eq as ceq, recipe::*, resource_bound::*,
 };
 use noble_pcc_elf_core::admission_core::*;
 pub_strs!(
@@ -66,7 +66,7 @@ sealed_record! {
 }
 impl Hi for Tr {
     fn hi(&self, h: &mut H) {
-        h.ls(&self.0).ls(&self.1).u(&self.2);
+        h.lss(&[&self.0, &self.1]).u(&self.2);
     }
 }
 impl Tr {
@@ -95,13 +95,16 @@ fn vtr_mk(
     n: &str,
     sb: B3,
     f: impl FnOnce(&mut H),
-) -> R<(Tr, B3)> {
+) -> R<Vt> {
     ck!(d != 0 && t != 0 && nz32(a) && nz32(b), UP);
-    let tr = Tr::new(m, n, sb)?;
+    let theorem_ref = Tr::new(m, n, sb)?;
     let mut h = H::dom(dom);
     f(&mut h);
-    let rd = h.hi(&tr).fin();
-    Ok((tr, rd))
+    let replay_digest_blake3 = h.hi(&theorem_ref).fin();
+    Ok(Vt {
+        theorem_ref,
+        replay_digest_blake3,
+    })
 }
 /// ```compile_fail,E0451
 /// use noble_verify_core::*;
@@ -125,19 +128,14 @@ impl Vt {
             r.checked_decls(),
             r.checked_theorems(),
         );
-        let (theorem_ref, replay_digest_blake3) =
-            vtr_mk(cd, ct, &eb, &tb, D_VX, m, r.theorem_name(), tb, |h| {
-                h.bs(&[&eb, &tb]).u64s(&[cd as u64, ct as u64]);
-            })?;
-        Ok(Self {
-            theorem_ref,
-            replay_digest_blake3,
+        vtr_mk(cd, ct, &eb, &tb, D_VX, m, r.theorem_name(), tb, |h| {
+            h.bs(&[&eb, &tb]).u64s(&[cd as u64, ct as u64]);
         })
     }
     pub fn from_binary_delta_report(r: &Bd, m: &str, s: B3) -> R<Self> {
         let (bb, db) = (r.base_closure_blake3(), r.delta_payload_blake3());
         let (root, mc) = r.target_root().zip(r.meaning_closure_blake3()).ek(UP)?;
-        let (theorem_ref, replay_digest_blake3) = vtr_mk(
+        vtr_mk(
             r.delta_checked_decls(),
             r.delta_checked_theorems(),
             &bb,
@@ -149,11 +147,7 @@ impl Vt {
             |h| {
                 h.bs(&[&bb, &db, &mc, &s]);
             },
-        )?;
-        Ok(Self {
-            theorem_ref,
-            replay_digest_blake3,
-        })
+        )
     }
     cim! {
         s;
@@ -208,7 +202,7 @@ macro_rules! def_mem_obligations {
                     let Self { $($f,)+ stack_bound: _ } = s;
                     [$((stringify!($f), $f),)+]
                 };
-                proj(cs: [Pc; 7]) -> Self => {
+                proj(cs: &[Pc]) -> Self => {
                     let Self { $($f,)+ stack_bound } = s;
                     Self { $($f: $f.proj(cs[$i]),)+ stack_bound: stack_bound.proj(cs[6]) }
                 };
@@ -612,21 +606,20 @@ impl Re {
 pub fn repackage_evidence(src: &Re, p: &Pp, meta: &Am) -> R<Re> {
     meta.validate()?;
     src.3.validate()?;
-    let [pr, f0, f1, f2, f3, f4, f5, f6, ps, pt, pb, pa, pabi, pl] = p.arr();
-    let ((rv, fm, sa, tm, eb, as_, ab, lk), k) = (src.4.tup(), Pc::Keep);
+    let (a, (rv, fm, sa, tm, eb, as_, ab, lk), k) = (p.arr(), src.4.tup(), Pc::Keep);
     let proj = Ep {
-        return_value: rv.proj(pr),
-        final_memory: fm.proj([f0, f1, f2, f3, f4, f5, f6]),
-        spec_agreement: sa.proj(ps),
-        termination: tm.proj(pt),
-        execution_bound: if pb == k {
+        return_value: rv.proj(a[0]),
+        final_memory: fm.proj(&a[1..8]),
+        spec_agreement: sa.proj(a[8]),
+        termination: tm.proj(a[9]),
+        execution_bound: if a[10] == k {
             eb.clone()
         } else {
             Rv::NotEstablished
         },
-        access_safety: as_.proj(pa),
-        abi_restoration: ab.proj(pabi),
-        leakage: lk.clone().filter(|_| pl == k),
+        access_safety: as_.proj(a[11]),
+        abi_restoration: ab.proj(a[12]),
+        leakage: lk.clone().filter(|_| a[13] == k),
     };
     verify_repackage_monotone(&src.4, &proj)?;
     Re::new(src.0.clone(), src.1.clone(), src.2, meta.clone(), proj)

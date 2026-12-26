@@ -29,13 +29,12 @@ fn di(x: u32) -> u64 {
 }
 fn map_lvl_err(err: KLE) -> Ne {
     use KLE::*;
-    let c = match err {
+    Ne::ke(match err {
         DeltaBaseHashMismatch | DeltaBaseCountMismatch => EC,
         DeltaShadowsBaseDecl => E_DELTA_SHADOWS_BASE_DECL,
         DeltaDuplicateDecl => ED,
         _ => QM,
-    };
-    kerr(c, c)
+    })
 }
 fn compute_mc(
     env: Kes<'_>,
@@ -46,21 +45,17 @@ fn compute_mc(
     exact: O<&[u8]>,
 ) -> R<B3> {
     let cid = env.lk(cdef).k(EB)?;
-    let cd = ov.ds.get(&cid).k(EB)?;
-    rk!(cd.kind == Ek::Def && lp(cd).is_empty() && hv(cd), EB);
+    let cd = ov.4.get(&cid).k(EB)?;
+    ck!(cd.kind == Ek::Def && lp(cd).is_empty() && hv(cd), EB);
     let auth = |nm: u32, _: &str| {
-        (!ov.ds.contains_key(&nm) && env.gd(nm).is_some())
+        (!ov.4.contains_key(&nm) && env.gd(nm).is_some())
             .then_some(())
             .ok_or_else(|| OptionBNoStdError::new(EB, ""))
     };
-    let ev = BE {
-        env: &env,
-        strict: true,
-        chk: &auth,
-    };
+    let ev = BE(&env, true, &auth);
     ev.vlist(&(cd.type_expr, None), lay, false).k(EB)?;
     if let Some(exp) = exact {
-        rk!(
+        ck!(
             ev.decode(cd.value_expr.k(EB)?, lay).k(EB)?.as_slice() == exp,
             EB
         );
@@ -80,7 +75,7 @@ fn compute_mc(
             }
             continue;
         }
-        let Some(decl) = ov.ds.get(&d) else { continue };
+        let Some(decl) = ov.4.get(&d) else { continue };
         if !cl.insert(d) {
             continue;
         }
@@ -90,23 +85,20 @@ fn compute_mc(
         }
         push_dd(&decl.detail, &mut pd, &mut pe);
     }
-    rk!(cref, ER);
+    ck!(cref, ER);
     let (mut lm, mut em, mut n) = (M::new(), M::new(), None);
-    let mut dh = DH::new(&env, blake3::Hasher::new(), &mut lm, &mut em);
-    hash_slices(
-        &mut dh.h,
-        &[DELTA_MEANING_CLOSURE_DOMAIN.as_bytes(), &[0], b"code:"],
-    );
-    env.hn(cid, &mut dh.h);
+    let mut dh = DH::new(&env, H::raw(&[]), &mut lm, &mut em);
+    dh.1.cs(DELTA_MEANING_CLOSURE_DOMAIN).u(b"code:");
+    env.hn(cid, &mut dh.1);
     dh.expr(cd.type_expr, &mut n).k(QU)?;
     let mut ord: V3 = cl.into_iter().collect();
     ord.sort_by(|&a, &b| env.cn(a, b));
-    hash_u64(&mut dh.h, ord.len() as u64);
+    dh.1.u64(ord.len() as u64);
     for d in ord {
-        let dd = ov.ds.get(&d).k(QU)?;
-        dh.h.update(b"decl:");
-        env.hn(dd.name, &mut dh.h);
-        hash_slices(&mut dh.h, &[dd.kind.as_str().as_bytes(), &[0]]);
+        let dd = ov.4.get(&d).k(QU)?;
+        dh.1.u(b"decl:");
+        env.hn(dd.name, &mut dh.1);
+        dh.1.cs(dd.kind.as_str());
         dh.names(lp(dd));
         dh.expr(dd.type_expr, &mut n).k(QU)?;
         dh.opt_expr(
@@ -126,9 +118,9 @@ fn target_axs(env: Kes<'_>, cp: &Bcp, ov: &Deo, root: u32) -> R<V<String>> {
         if !sd.insert(d) {
             continue;
         }
-        rk!(sd.len() <= MAX_CL, QD);
-        let Some(decl) = ov.ds.get(&d) else {
-            mask |= cp.bam.get(&d).copied().unwrap_or(0);
+        ck!(sd.len() <= MAX_CL, QD);
+        let Some(decl) = ov.4.get(&d) else {
+            mask |= cp.5.get(&d).copied().unwrap_or(0);
             continue;
         };
         if decl.kind == Ek::Axiom {
@@ -150,15 +142,8 @@ fn target_axs(env: Kes<'_>, cp: &Bcp, ov: &Deo, root: u32) -> R<V<String>> {
 }
 fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
     use {BinderInfo as Bi, DeltaDeclDetail as Dd, DeltaExpr as De, DeltaLevel::*};
-    const BIS: [Bi; 4] = [
-        Bi::Default,
-        Bi::Implicit,
-        Bi::StrictImplicit,
-        Bi::InstImplicit,
-    ];
-    rk!(
-        d.base_closure_blake3() == cp.closure_blake3
-            && (d.base_decl_count() as U) == cp.base_decl_count(),
+    ck!(
+        d.base_closure_blake3() == cp.0 && (d.base_decl_count() as U) == cp.base_decl_count(),
         EC
     );
     let ss = d.strings();
@@ -169,7 +154,7 @@ fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
             id
         } else {
             let loc = u32::try_from(ns.len()).k(QA)?;
-            rk!((loc & D_NBIT) == 0, QA);
+            ck!((loc & D_NBIT) == 0, QA);
             let id = D_NBIT | loc;
             ns.push(disp.clone());
             by_d.insert(disp, id);
@@ -186,7 +171,6 @@ fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
         IMax(a, b) => El::IMax(di(a), di(b)),
         Param(p) => El::Param(mn(p)),
     }));
-    let bi = |i: u8| BIS[U::from(i.min(3))];
     let ex: V<Ex> = d
         .exprs()
         .iter()
@@ -208,7 +192,7 @@ fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
                 body,
             } => Ex::Lam {
                 binder_name: mn(b),
-                binder_info: bi(i),
+                binder_info: Bi::ALL[U::from(i.min(3))],
                 ty: di(ty),
                 body: di(body),
             },
@@ -219,7 +203,7 @@ fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
                 body,
             } => Ex::ForallE {
                 binder_name: mn(b),
-                binder_info: bi(i),
+                binder_info: Bi::ALL[U::from(i.min(3))],
                 ty: di(ty),
                 body: di(body),
             },
@@ -253,15 +237,15 @@ fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
         M::new(),
         V::with_capacity(d.decls().len()),
         |ids: &[u32], c: &'static str| -> R {
-            rk!(ids.iter().all(|id| !cp.vids.contains(id)), c);
+            ck!(ids.iter().all(|id| !cp.2.contains(id)), c);
             Ok(())
         },
     );
     for dd in d.decls() {
         let (disp, name) = (d.display_name(dd.name), mn(dd.name));
         let exp_len = check_delta_decl_no_shadowing_and_budget(
-            cp.base_decl_names.contains(&disp),
-            cp.vids.contains(&name),
+            cp.1.contains(&disp),
+            cp.2.contains(&name),
             ds.contains_key(&name),
             ord.len(),
             max_decls,
@@ -270,13 +254,13 @@ fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
         if dd.kind == Ek::Axiom && classify_permitted_axiom_name(disp.as_bytes()).is_none() {
             return kf(EF);
         }
-        let detail = match dd.detail {
+        let detail = match &dd.detail {
             Dd::Axiom => DD::Axiom,
-            Dd::Def { hints } => DD::Def { hints },
+            &Dd::Def { hints } => DD::Def { hints },
             Dd::Thm => DD::Thm,
             Dd::Opaque => DD::Opaque,
-            Dd::Quot { quot_kind } => DD::Quot { quot_kind },
-            Dd::Ind {
+            &Dd::Quot { quot_kind } => DD::Quot { quot_kind },
+            &Dd::Ind {
                 num_params,
                 num_indices,
                 ref all,
@@ -300,7 +284,7 @@ fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
                     num_nested,
                 }
             }
-            Dd::Ctor {
+            &Dd::Ctor {
                 induct,
                 cidx,
                 num_params,
@@ -315,7 +299,7 @@ fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
                     num_fields,
                 }
             }
-            Dd::Rec {
+            &Dd::Rec {
                 ref all,
                 num_params,
                 num_indices,
@@ -344,7 +328,7 @@ fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
                 }
             }
         };
-        rk!(
+        ck!(
             ds.insert(
                 name,
                 Ed {
@@ -360,7 +344,7 @@ fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
             ED
         );
         ord.push(name);
-        rk!(ord.len() == exp_len, QM);
+        ck!(ord.len() == exp_len, QM);
     }
     let (mut p_by, mut b_by, mut sibs) = (M::new(), M::new(), M::new());
     for (&nm, dl) in &ds {
@@ -398,33 +382,25 @@ fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
     }
     let (sids, dhash): (V3, B3) = (ds.keys().copied().collect(), d.base_closure_blake3());
     validate_delta_non_shadowing(
-        &cp.closure_blake3,
+        &cp.0,
         &dhash,
         cp.base_decl_count() as u64,
         d.base_decl_count() as u64,
-        &cp.sids,
+        &cp.3,
         &sids,
     )
     .map_err(map_lvl_err)?;
-    Ok(Deo {
-        ns,
-        by_d,
-        lv,
-        ex,
-        ds,
-        ord,
-        sibs,
-    })
+    Ok(Deo(ns, by_d, lv, ex, ds, ord, sibs))
 }
 fn build_topo(cp: &Bcp, ov: &Deo, lim: &Kl) -> R<V<V3>> {
-    rk!(ov.ord.len() <= lim.max_decls, QM);
+    ck!(ov.5.len() <= lim.max_decls, QM);
     let (env, has, mut rep_of, mut bm) = (
         Kes::Delta(cp, ov),
-        |id| ov.ds.contains_key(&id),
+        |id| ov.4.contains_key(&id),
         M::new(),
         M::new(),
     );
-    for (&nm, sibs) in &ov.sibs {
+    for (&nm, sibs) in &ov.6 {
         if rep_of.contains_key(&nm) {
             continue;
         }
@@ -436,19 +412,18 @@ fn build_topo(cp: &Bcp, ov: &Deo, lim: &Kl) -> R<V<V3>> {
         for &m in &ms {
             rep_of.insert(m, nm);
         }
-        ms.sort_by_key(|&m| scc_kind_rank(ov.ds.get(&m).map(|d| d.kind)));
+        ms.sort_by_key(|&m| scc_kind_rank(ov.4.get(&m).map(|d| d.kind)));
         bm.insert(nm, ms);
     }
-    fill_singletons(&ov.ord, has, &mut rep_of, &mut bm);
-    let deps = |rep: u32| scc_deps(&env, rep, &rep_of, &bm, |d| cp.vids.contains(&d), has, true);
-    let topo = topo_dfs(&ov.ord, &rep_of, &bm, lim.max_decls, deps)?;
-    let (rep, mut r2i, mut src, mut dst) =
-        (|m| *rep_of.get(&m).unwrap_or(&m), M::new(), vec![], vec![]);
-    for (idx, ms) in topo.iter().enumerate() {
-        for &m in ms {
-            r2i.insert(rep(m), idx);
-        }
-    }
+    let deps = |rep: u32| scc_deps(&env, rep, &rep_of, &bm, |d| cp.2.contains(&d), has, true);
+    let topo = topo_dfs(&ov.5, &rep_of, &bm, lim.max_decls, deps)?;
+    let rep = |m| *rep_of.get(&m).unwrap_or(&m);
+    let r2i: M<_, _> = topo
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ms)| ms.first().map(|&f| (rep(f), i)))
+        .collect();
+    let (mut src, mut dst) = (vec![], vec![]);
     for (d, ms) in topo.iter().enumerate() {
         if let Some(&fm) = ms.first() {
             for dr in deps(rep(fm))? {
@@ -516,31 +491,28 @@ fn verify_inner<O: UnfoldObserver>(
     use TargetRootPolicy::*;
     let lim = pol.limits;
     vlim(&lim)?;
-    let delta = mk!(decode_binary_delta_export_with_limit(
-        db,
-        pol.max_wire_bytes
-    ))?;
+    let delta = decode_binary_delta_export_with_limit(db, pol.max_wire_bytes)?;
     let ov = build_overlay(cp, &delta, lim.max_decls)?;
     let env = Kes::Delta(cp, &ov);
-    for (&nm, decl) in &ov.ds {
+    for (&nm, decl) in &ov.4 {
         if decl.kind == Ek::Axiom {
-            let act = env.tdig_id(nm).map_err(|e| kerr(EF, e.message))?;
+            let act = env.tdig_id(nm).map_err(|e| Ne::new(EF, e.message))?;
             verify_permitted_axiom_admission(env.dp(nm).as_bytes(), &act).k(EF)?;
         }
     }
     let topo = build_topo(cp, &ov, &lim)?;
     let (mut ch, mut sums, mut td) = (
-        KC::new(env, lim, em, obs, Some(cp), ov.ds.len()),
-        V::with_capacity(ov.ord.len()),
+        KC::new(env, lim, em, obs, Some(cp), ov.4.len()),
+        V::with_capacity(ov.5.len()),
         None::<(u32, &Ed)>,
     );
     for &nm in topo.iter().flatten() {
-        sums.push(ch.cdecl_ctx(ov.ds.get(&nm).k(QU)?)?);
+        sums.push(ch.cdecl_ctx(ov.4.get(&nm).k(QU)?)?);
     }
     let tp = if let Some(ref root) = pol.target_root {
         let rid = env.lk(root).k(QU)?;
         let rd = env.gd(rid).k(QU)?;
-        rk!(rd.kind == Ek::Thm, EST);
+        ck!(rd.kind == Ek::Thm, EST);
         check_export_dag_decl_kind_and_binding(
             rd.kind.tag(),
             false,
@@ -552,7 +524,7 @@ fn verify_inner<O: UnfoldObserver>(
         .k(EST)?;
         td = Some((rid, rd));
         if let Some(ref ast) = pol.expected_statement {
-            mk!(vast(&env, rd.type_expr, ast, EST, 0))?;
+            vast(&env, rd.type_expr, ast, EST, 0)?;
             TargetWithStmt {
                 present_in_env: true,
                 is_thm: true,
@@ -565,37 +537,28 @@ fn verify_inner<O: UnfoldObserver>(
             }
         }
     } else {
-        rk!(pol.expected_statement.is_none(), EST);
+        ck!(pol.expected_statement.is_none(), EST);
         NoTargetNoStmt
     };
     let (sids, dhash, dpay): (V3, B3, B3) = (
-        ov.ds.keys().copied().collect(),
+        ov.4.keys().copied().collect(),
         delta.base_closure_blake3(),
         delta.delta_payload_blake3(),
     );
-    let VerifiedDeltaReceipt {
-        base_decl_count,
-        delta_checked_decls,
-        delta_checked_theorems,
-        delta_checked_defs,
-        permitted_axiom_mask,
-        steps_used,
-        delta_expr_nodes,
-        total_expr_nodes,
-    } = verify_export_delta_driver(
-        &cp.closure_blake3,
+    let vr = verify_export_delta_driver(
+        &cp.0,
         &dhash,
         cp.base_decl_count() as u64,
         delta.base_decl_count() as u64,
-        &cp.sids,
+        &cp.3,
         &sids,
-        cp.bmask,
+        cp.4,
         &sums,
         tp,
         dlim(lim),
         ch.st,
         ch.ex.base_len(),
-        ch.ex.nodes.len(),
+        ch.ex.1.len(),
     )
     .map_err(|err| mdrv_err(err, EF, true))?;
     if td.is_some() {
@@ -603,42 +566,42 @@ fn verify_inner<O: UnfoldObserver>(
             true,
             false,
             false,
-            u32::from(permitted_axiom_mask),
+            u32::from(vr.permitted_axiom_mask),
             nz32(&dhash),
             nz32(&dpay),
             false,
         )
         .k(EF)?;
     }
-    let meaning_closure_blake3 = match req {
+    let mut roots = S::new();
+    let req_info = match req {
         Req::None => None,
-        r => {
-            let mut roots = S::new();
-            let (cdef, lay, ver) = match r {
-                Req::Ver(b, code) => {
-                    let (Some((_, rd)), Some(_)) = (td, pol.expected_statement.as_ref()) else {
-                        return kf(EB);
-                    };
-                    env.deps(rd.type_expr, &mut roots)?;
-                    (
-                        b.code_def.as_str(),
-                        b.code_layout,
-                        Some((code, b.meaning_closure_blake3)),
-                    )
-                }
-                Req::Der(s, cdef, lay) => {
-                    s.visit_consts(
-                        MAX_CL,
-                        || kerr(QD, ""),
-                        |n, _| {
-                            roots.insert(env.lk(n).k(QU)?);
-                            Ok(false)
-                        },
-                    )?;
-                    (cdef, lay, None)
-                }
-                Req::None => unreachable!(),
+        Req::Ver(b, code) => {
+            let (Some((_, rd)), Some(_)) = (td, pol.expected_statement.as_ref()) else {
+                return kf(EB);
             };
+            env.deps(rd.type_expr, &mut roots)?;
+            Some((
+                b.code_def.as_str(),
+                b.code_layout,
+                Some((code, b.meaning_closure_blake3)),
+            ))
+        }
+        Req::Der(s, cdef, lay) => {
+            s.visit_consts(
+                MAX_CL,
+                || Ne::ke(QD),
+                |n, _| {
+                    roots.insert(env.lk(n).k(QU)?);
+                    Ok(false)
+                },
+            )?;
+            Some((cdef, lay, None))
+        }
+    };
+    let mc = match req_info {
+        None => None,
+        Some((cdef, lay, ver)) => {
             let dig = compute_mc(
                 env,
                 &ov,
@@ -661,22 +624,21 @@ fn verify_inner<O: UnfoldObserver>(
             Some(dig)
         }
     };
-    Ok(Bdr {
-        base_closure_blake3: dhash,
-        delta_payload_blake3: dpay,
-        target_root: pol.target_root.clone(),
-        base_decl_count: base_decl_count as U,
-        delta_checked_decls,
-        delta_checked_theorems,
-        delta_checked_defs,
-        axioms_used: ax_mask(permitted_axiom_mask),
-        target_axioms_used: td
-            .map(|(rid, _)| target_axs(env, cp, &ov, rid))
+    Ok(Bdr(
+        dhash,
+        dpay,
+        pol.target_root.clone(),
+        vr.base_decl_count as U,
+        vr.delta_checked_decls,
+        vr.delta_checked_theorems,
+        vr.delta_checked_defs,
+        ax_mask(vr.permitted_axiom_mask),
+        td.map(|(rid, _)| target_axs(env, cp, &ov, rid))
             .transpose()?,
-        meaning_closure_blake3,
-        steps_used,
-        delta_expr_nodes_allocated: delta_expr_nodes,
-        total_expr_nodes_in_env: total_expr_nodes,
-        delta_wire_bytes: delta.wire_bytes_len(),
-    })
+        mc,
+        vr.steps_used,
+        vr.delta_expr_nodes,
+        vr.total_expr_nodes,
+        delta.wire_bytes_len(),
+    ))
 }

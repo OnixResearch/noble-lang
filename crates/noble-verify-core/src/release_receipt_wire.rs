@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use crate::{
-    option_b_dag::t::*,
+    pqc_lms::encode_hex,
     recipe::*,
     resource_bound::ProvenBound,
     witness_envelope::{mini_json::*, MAX_STRICT_JSON_DEPTH},
@@ -23,7 +23,7 @@ pub_codes!(
     E_RECEIPT_WIRE_INVALID_TYPE => ET,
     E_RECEIPT_WIRE_TOO_MANY_AXIOMS => EA,
 );
-define_coded_error!(ReleaseReceiptWireError, core_error);
+define_coded_error!(ReleaseReceiptWireError, core_error, k);
 type E = ReleaseReceiptWireError;
 type R<T> = Result<T, E>;
 impl_json_err_map!(E, dup: ED, depth: ES, ovf: ET, syn: ET, miss: EM, unk: EK);
@@ -32,9 +32,6 @@ fn parse_doc(raw: &str) -> R<JsonValue> {
     validate_strict_json_document(raw.as_bytes(), MAX_STRICT_JSON_DEPTH)
         .map_err(|e| dup(matches!(e, StrictJsonCoreError::DuplicateKey)))?;
     parse_strict_json(raw).map_err(|e| dup(matches!(e, MiniJsonError::DuplicateKey(_))))
-}
-fn hlcs(h: &mut H, s: &str) {
-    h.ls(s).b(0);
 }
 pub fn compute_certified_bound_blake3(
     cid: &B3,
@@ -45,12 +42,10 @@ pub fn compute_certified_bound_blake3(
     ej: &str,
     tr: &str,
 ) -> B3 {
-    let mut h = hash_domain(CERTIFIED_BOUND_COMMITMENT_DOMAIN);
-    hash_slices(&mut h, &[cid, ab3]);
-    for f in [u, ar, em, ej.trim(), tr.trim()] {
-        hash_len_cstr(&mut h, f);
-    }
-    *h.finalize().as_bytes()
+    H::dom(CERTIFIED_BOUND_COMMITMENT_DOMAIN)
+        .bs(&[cid, ab3])
+        .lcss(&[u, ar, em, ej.trim(), tr.trim()])
+        .fin()
 }
 pub fn compute_proven_bound_commitment(cid: &B3, ab3: &B3, b: &ProvenBound) -> B3 {
     compute_certified_bound_blake3(
@@ -79,23 +74,15 @@ macro_rules! def_wire {
         ) -> String {
             let ReceiptDigestInput { $($s,)+ $ns, $cd, $ax } = i;
             let mut h = H::dom(RELEASE_RECEIPT_DIGEST_DOMAIN);
-            for f in [$($s,)+] {
-                hlcs(&mut h, f);
-            }
-            h.u64s(&[$ns, $cd as u64, $ax.len() as u64]);
-            for ax in $ax {
-                hlcs(&mut h, ax);
-            }
+            h.lcss(&[$($s,)+]).u64s(&[$ns, $cd as u64, $ax.len() as u64]);
+            for ax in $ax { h.lcs(ax); }
             for (tag, val) in [$(concat!(stringify!($o), "\0").as_bytes()),+]
                 .into_iter()
                 .zip([vd, sa, cb])
             {
-                if let Some(v) = val {
-                    h.u(tag);
-                    hlcs(&mut h, v);
-                }
+                if let Some(v) = val { h.u(tag).lcs(v); }
             }
-            blake3::Hash::from_bytes(h.fin()).to_hex().to_string()
+            encode_hex(&h.fin())
         }
         der_eq! {
             pub struct ReleaseReceiptWireV2 {
@@ -108,20 +95,16 @@ macro_rules! def_wire {
             }
         }
         const KNOWN: &[&str] = &[
-            $(stringify!($s),)+
-            $(stringify!($o),)+
-            stringify!($ns),
-            stringify!($cd),
-            stringify!($ax),
-            stringify!($rb),
+            $(stringify!($s),)+ $(stringify!($o),)+
+            stringify!($ns), stringify!($cd), stringify!($ax), stringify!($rb),
         ];
         impl ReleaseReceiptWireV2 {
             pub fn from_json_str(raw: &str) -> R<Self> {
                 let parsed = parse_doc(raw)?;
-                let o = StrictObj::from_val::<E>(&parsed, KNOWN, "")?;
-                let jstr = |v: &JsonValue| v.as_str().map(str::to_string).map_err(E::from_json);
-                let cd = U::try_from(req_int(o, stringify!($cd))?).ek(ET)?;
-                let ra = o.arr::<E>(stringify!($ax))?;
+                let o: StrictObj<'_, E> = StrictObj::from_val(&parsed, KNOWN)?;
+                let jstr = |v: &JsonValue| Ok(v.as_str()?.into());
+                let cd = U::try_from(req_int(o, stringify!($cd))?).k(ET)?;
+                let ra = o.arr(stringify!($ax))?;
                 ck!(ra.len() <= MAX_RECEIPT_AXIOMS, EA);
                 Ok(Self {
                     $($s: o.string(stringify!($s))?,)+
@@ -133,7 +116,7 @@ macro_rules! def_wire {
                 })
             }
             pub fn from_json_bytes(raw: &[u8]) -> R<Self> {
-                Self::from_json_str(core::str::from_utf8(raw).ek(EU)?)
+                Self::from_json_str(core::str::from_utf8(raw).k(EU)?)
             }
             pub fn recompute_receipt_blake3(&self) -> String {
                 let Self { $($s,)+ $($o,)+ $ns, $cd, $ax, $rb: _ } = self;
@@ -172,9 +155,9 @@ def_wire!(
     axioms,
     receipt_blake3
 );
-fn req_int(o: StrictObj<'_>, k: &str) -> R<u64> {
-    match o.req::<E>(k)? {
-        JsonValue::IntRaw(r) => parse_u64_decimal_strict(r).ek(ET),
+fn req_int(o: StrictObj<'_, E>, k: &str) -> R<u64> {
+    match o.req(k)? {
+        JsonValue::IntRaw(r) => parse_u64_decimal_strict(r).k(ET),
         _ => Err(E::ke(ET)),
     }
 }

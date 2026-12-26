@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
-use crate::{
-    binary_delta_export::*,
-    option_b_dag::{t::*, *},
-    recipe::*,
-};
+use crate::{binary_delta_export::*, option_b_dag::*, recipe::*};
 use core::{cmp::Ordering as Ord, iter::once};
 use noble_pcc_elf_core::{
     dag_scc_core::*,
@@ -26,22 +22,10 @@ use noble_pcc_elf_core::{
     },
     tcb_parsers::export_dag_parse_core::check_export_dag_level_param_count_and_unique as chk_lps,
 };
-macro_rules! rk {
-    ($c:expr, $k:expr) => {
-        ck!($c, $k);
-    };
-}
 macro_rules! rf {
     ($c:expr) => {
         if !($c) {
             return Ok(false);
-        }
-    };
-}
-macro_rules! rn {
-    ($c:expr) => {
-        if !($c) {
-            return Ok(None);
         }
     };
 }
@@ -51,19 +35,6 @@ macro_rules! on {
             Some(v) => v,
             None => return Ok(None),
         }
-    };
-}
-macro_rules! onf {
-    ($e:expr) => {
-        match $e {
-            Some(v) => v,
-            None => return Ok(false),
-        }
-    };
-}
-macro_rules! mk {
-    ($e:expr) => {
-        $e.map_err(|e| kerr(e.code, e.message))
     };
 }
 pub_codes!(
@@ -223,21 +194,12 @@ pub fn guard_delta_unfold_observed<T: Uo>(
     }
     Ok(sh)
 }
-define_coded_error!(NoStdKernelError);
-pub(super) fn kerr(code: &'static str, msg: impl Into<String>) -> Ne {
-    Ne::new(code, msg)
-}
+define_coded_error!(NoStdKernelError, k);
 fn kf<T>(c: &'static str) -> R<T> {
     Err(Ne::ke(c))
 }
-trait KErrExt<T>: ToEk<T> + Sized {
-    fn k(self, c: &'static str) -> R<T> {
-        self.ek(c)
-    }
-}
-impl<T, I: ToEk<T>> KErrExt<T> for I {}
-fn to_us(v: u64, c: &'static str) -> R<U> {
-    U::try_from(v).k(c)
+fn tu(v: u64, c: &'static str) -> R<U> {
+    to_u(v, c)
 }
 sealed_record! {
     pub struct NoStdKernelReport(
@@ -250,12 +212,15 @@ sealed_record! {
         6 copy expr_nodes_allocated: U,
     )
 }
-fn mle(err: KLE) -> Ne {
-    use KLE::*;
-    Ne::ke(match err {
-        FuelExhausted | DepthExceeded | InvalidLevelId | LevelDagCycle | OffsetOverflow => QD,
-        _ => QY,
-    })
+impl_from_err!(Ne; OptionBNoStdError, BinaryDeltaError);
+impl From<KLE> for Ne {
+    fn from(err: KLE) -> Self {
+        use KLE::*;
+        Self::ke(match err {
+            FuelExhausted | DepthExceeded | InvalidLevelId | LevelDagCycle | OffsetOverflow => QD,
+            _ => QY,
+        })
+    }
 }
 fn lslot<'a, T>(b: &'a [T], d: &'a [T], id: u32) -> &'a T {
     match check_checkpoint_and_expr_bounds(b.len(), d.len(), id)
@@ -331,7 +296,7 @@ impl<'b> LA<'b> {
         };
         max(a: L, b: L) -> R<L> => {
             use MaxReduction::*;
-            match classify_max_rule(l.bs(), &l.1, a.0, b.0, 256).map_err(mle)? {
+            match classify_max_rule(l.bs(), &l.1, a.0, b.0, 256)? {
                 First => Ok(a),
                 Second => Ok(b),
                 KeepMax => l.al(level_node_max(a.0, b.0)),
@@ -344,7 +309,7 @@ impl<'b> LA<'b> {
         };
         imax(a: L, b: L) -> R<L> => {
             use IMaxReduction::*;
-            match classify_imax_rule(l.bs(), &l.1, a.0, b.0, 256).map_err(mle)? {
+            match classify_imax_rule(l.bs(), &l.1, a.0, b.0, 256)? {
                 Zero => Ok(L(0)),
                 Second => Ok(b),
                 MaxOfBoth => l.max(a, b),
@@ -363,10 +328,10 @@ impl<'b> LA<'b> {
                 }
                 return Ok(true);
             }
-            vl_leq(l.bs(), &l.1, a.0, b.0, bal, 97usize.saturating_sub(d) as u32).map_err(mle)
+            Ok(vl_leq(l.bs(), &l.1, a.0, b.0, bal, 97usize.saturating_sub(d) as u32)?)
         };
         z(a: L) -> R<B> => if l.ip(a, 0).is_none() {
-            is_strict_prop_sort(l.bs(), &l.1, a.0, 97).map_err(mle)
+            Ok(is_strict_prop_sort(l.bs(), &l.1, a.0, 97)?)
         } else {
             l.eq(a, L(0))
         };
@@ -474,70 +439,79 @@ impl Hi {
 }
 struct EN(KE, EM);
 struct FEA(V<EN>, Hi);
-struct EA<'b> {
-    b: O<&'b FEA>,
-    nodes: V<EN>,
-    it: Hi,
-    m: U,
-}
+struct EA<'b>(O<&'b FEA>, V<EN>, Hi, U);
 impl<'b> EA<'b> {
     fn new(b: O<&'b FEA>, m: U) -> Self {
-        Self {
+        Self(
             b,
-            nodes: V::with_capacity(if b.is_some() { 128 } else { 256 }),
-            it: Hi(vec![H_EMP; H_MIN]),
+            V::with_capacity(if b.is_some() { 128 } else { 256 }),
+            Hi(vec![H_EMP; H_MIN]),
             m,
-        }
+        )
     }
     im! {
         e;
-        bs() -> &[EN] => e.b.map_or(&[], |b| &b.0);
+        bs() -> &[EN] => e.0.map_or(&[], |b| &b.0);
         base_len() -> U => e.bs().len();
-        nd(id: E) -> &EN => lslot(e.bs(), &e.nodes, id.0);
+        nd(id: E) -> &EN => lslot(e.bs(), &e.1, id.0);
         mt(id: E) -> EM => e.nd(id).1;
         get(id: E) -> &KE => &e.nd(id).0;
         len() -> U => {
-            let (bl, nl) = (e.base_len(), e.nodes.len());
+            let (bl, nl) = (e.base_len(), e.1.len());
             check_checkpoint_base_le_total(bl, nl).unwrap_or_else(|_| bl.saturating_add(nl))
         };
     }
     fn al(&mut self, e: KE) -> R<E> {
         use ExprNodeKind as NK;
         let (s, h) = (self, hke(&e));
-        if let Some(b) = s.b {
+        if let Some(b) = s.0 {
             if let Some(x) = b.1.lk(&b.0, 0, &e, h)? {
                 return Ok(x);
             }
         }
-        let (bl, max) = (s.base_len(), s.m);
-        if let Some(x) = s.it.lk(&s.nodes, bl, &e, h)? {
+        let (bl, max) = (s.base_len(), s.3);
+        if let Some(x) = s.2.lk(&s.1, bl, &e, h)? {
             return Ok(x);
         }
-        let id = check_arena_alloc_capacity(bl, s.nodes.len(), max).k(QA)?;
-        let li = chk_sent(s.nodes.len())?;
+        let id = check_arena_alloc_capacity(bl, s.1.len(), max).k(QA)?;
+        let li = chk_sent(s.1.len())?;
         ck!(id != H_EMP, QA);
         let z = EM {
             loose_bvar_range: 0,
             has_fvar: false,
         };
-        let (z3, m2) = ([z; 3], |x, y| [s.mt(x), s.mt(y), z]);
-        let (k, bv, a) = match &e {
-            BVar(i) => (NK::BVar, *i, z3),
-            FVar(_) => (NK::FVar, 0, z3),
-            Sort(_) => (NK::Sort, 0, z3),
-            Const(_, _) => (NK::Const, 0, z3),
-            Nat(_) => (NK::LitNat, 0, z3),
-            Str(_) => (NK::LitStr, 0, z3),
-            App(x, y) => (NK::App, 0, m2(*x, *y)),
-            Lam(x, y) => (NK::Lam, 0, m2(*x, *y)),
-            Pi(x, y) => (NK::ForallE, 0, m2(*x, *y)),
-            Let(t, v, b) => (NK::LetE, 0, [s.mt(*t), s.mt(*v), s.mt(*b)]),
-            Proj(_, _, x) => (NK::Proj, 0, [s.mt(*x), z, z]),
+        let (mut bv, mut a) = (0, [z; 3]);
+        let k = match &e {
+            BVar(i) => {
+                bv = *i;
+                NK::BVar
+            }
+            FVar(_) => NK::FVar,
+            Sort(_) => NK::Sort,
+            Const(_, _) => NK::Const,
+            Nat(_) => NK::LitNat,
+            Str(_) => NK::LitStr,
+            App(x, y) | Lam(x, y) | Pi(x, y) => {
+                a = [s.mt(*x), s.mt(*y), z];
+                match e {
+                    App(_, _) => NK::App,
+                    Lam(_, _) => NK::Lam,
+                    _ => NK::ForallE,
+                }
+            }
+            Let(t, v, b) => {
+                a = [s.mt(*t), s.mt(*v), s.mt(*b)];
+                NK::LetE
+            }
+            Proj(_, _, x) => {
+                a[0] = s.mt(*x);
+                NK::Proj
+            }
         };
         let m = compute_expr_meta(k, bv, a[0], a[1], a[2]).k(QA)?;
-        let sl = s.it.res(&s.nodes, h, max)?;
-        s.nodes.push(EN(e, m));
-        s.it.0[sl] = li;
+        let sl = s.2.res(&s.1, h, max)?;
+        s.1.push(EN(e, m));
+        s.2 .0[sl] = li;
         Ok(E(id))
     }
 }
@@ -572,16 +546,16 @@ impl<'a> Kes<'a> {
         val k;
         delta() -> O<(&'a Bcp, &'a Deo)> => match k { Self::Full(_) => None, Self::Delta(c, o) => Some((c, o)) };
         cp() -> O<&'a Bcp> => k.delta().map(|x| x.0);
-        bd() -> &'a Dag => match k { Self::Full(d) => d, Self::Delta(c, _) => &c.bd };
+        bd() -> &'a Dag => match k { Self::Full(d) => d, Self::Delta(c, _) => &c.7 };
         di(id: u64) -> O<(&'a Deo, U)> => Some((k.delta().filter(|_| (id & D_IBIT) != 0)?.1, U::try_from(id & !D_IBIT).ok()?));
-        dname(n: u32) -> O<&'a str> => Some(k.delta().filter(|_| (n & D_NBIT) != 0)?.1.ns.get((n & !D_NBIT) as U).map_or("", String::as_str));
-        ge(id: u64) -> O<&'a Ex> => k.di(id).map_or_else(|| k.bd().get_expr(id), |(o, i)| o.ex.get(i));
-        gd(n: u32) -> O<&'a Ed> => k.bo(n, |o| o.ds.get(&n), |b| b.get_decl(n));
-        pin_nest(n: u32) -> B => k.delta().is_none_or(|(c, o)| !o.ds.contains_key(&n) && c.vids.contains(&n)) && k.bd().is_pinned_lean435_nested_decl(n);
+        dname(n: u32) -> O<&'a str> => Some(k.delta().filter(|_| (n & D_NBIT) != 0)?.1.0.get((n & !D_NBIT) as U).map_or("", String::as_str));
+        ge(id: u64) -> O<&'a Ex> => k.di(id).map_or_else(|| k.bd().get_expr(id), |(o, i)| o.3.get(i));
+        gd(n: u32) -> O<&'a Ed> => k.bo(n, |o| o.4.get(&n), |b| b.get_decl(n));
+        pin_nest(n: u32) -> B => k.delta().is_none_or(|(c, o)| !o.4.contains_key(&n) && c.2.contains(&n)) && k.bd().is_pinned_lean435_nested_decl(n);
         deps(r: u64, d: &mut S3) -> R => cdeps_k(&k, [r], false, d);
         tdig_id(id: u32) -> R<B3> => Ok(
-            tdig_env(&k, id, &mut ExportDeclDigestCtx::new(), &mut M::new(), &mut M::new(), 0, false)
-                .map_err(|e| kerr(QU, e.message))?
+            tdig_fresh(&k, id, &mut ExportDeclDigestCtx::new(), 0, false)
+                .map_err(|e| Ne::new(QU, e.message))?
                 .0,
         );
     }
@@ -593,25 +567,23 @@ impl<'a> Kes<'a> {
     ) -> O<T> {
         match self {
             Self::Full(d) => g(d),
-            Self::Delta(cp, ov) => {
-                f(ov).or_else(|| cp.vids.contains(&n).then(|| g(&cp.bd)).flatten())
-            }
+            Self::Delta(cp, ov) => f(ov).or_else(|| cp.2.contains(&n).then(|| g(&cp.7)).flatten()),
         }
     }
 }
 impl EV for Kes<'_> {
     im! {
         k;
-        lv(id: u64) -> O<El> => k.di(id).map_or_else(|| k.bd().get_level(id), |(o, i)| o.lv.get(i).copied());
+        lv(id: u64) -> O<El> => k.di(id).map_or_else(|| k.bd().get_level(id), |(o, i)| o.2.get(i).copied());
         ex(id: u64) -> O<&Ex> => k.ge(id);
         dc(n: u32) -> O<&Ed> => k.gd(n);
-        sb(n: u32) -> O<&[u32]> => k.bo(n, |o| o.sibs.get(&n).map(V::as_slice), |b| b.inductive_siblings(n));
+        sb(n: u32) -> O<&[u32]> => k.bo(n, |o| o.6.get(&n).map(V::as_slice), |b| b.inductive_siblings(n));
         nm(n: u32, e: &str) -> B => k.dname(n).map_or_else(|| k.bd().nm(n, e), |s| s == e);
-        lk(d: &str) -> O<u32> => match k.delta() { None => k.bd().lk(d), Some((c, o)) => c.lk_disp(d).or_else(|| o.by_d.get(d).copied()) };
+        lk(d: &str) -> O<u32> => match k.delta() { None => k.bd().lk(d), Some((c, o)) => c.lk_disp(d).or_else(|| o.1.get(d).copied()) };
         dp(n: u32) -> String => k.dname(n).map_or_else(|| k.bd().dp(n), ToString::to_string);
         ed(id: u64) -> O<B3> => (k.delta().is_none() || (id & D_IBIT) == 0).then(|| k.bd().expr_merkle_digest(id).ok()).flatten();
     }
-    fn hn(&self, n: u32, h: &mut blake3::Hasher) {
+    fn hn(&self, n: u32, h: &mut H) {
         if let Some(d) = self.dname(n) {
             seg_hash(&split_dsegs(d), h);
         } else {
@@ -628,15 +600,15 @@ impl EV for Kes<'_> {
         }
     }
 }
-struct DeltaEnvOverlay {
-    ns: V<String>,
-    by_d: M<String, u32>,
-    lv: V<El>,
-    ex: V<Ex>,
-    ds: M<u32, Ed>,
-    ord: V3,
-    sibs: M<u32, V3>,
-}
+struct DeltaEnvOverlay(
+    V<String>,
+    M<String, u32>,
+    V<El>,
+    V<Ex>,
+    M<u32, Ed>,
+    V3,
+    M<u32, V3>,
+);
 struct KC<'a, O_: Uo = NoOp> {
     g: Kes<'a>,
     l: Kl,
@@ -693,8 +665,7 @@ macro_rules! kme {
 impl<'a, T: Uo> KC<'a, T> {
     fn new(g: Kes<'a>, l: Kl, em: Em, obs: T, cp: O<&'a Bcp>, ov: U) -> Self {
         let (bep, ep) = cp.map_or((0, 1), |c| {
-            let b = c.closure_blake3;
-            let be = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            let be = u64::from_le_bytes(core::array::from_fn(|i| c.0[i]));
             (be, be ^ (ov as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1)
         });
         let ns = [
@@ -712,8 +683,8 @@ impl<'a, T: Uo> KC<'a, T> {
             em,
             obs,
             st: 0,
-            lv: LA::new(cp.map(|c| &c.lv), l.max_expr_nodes),
-            ex: EA::new(cp.map(|c| &c.ex), l.max_expr_nodes),
+            lv: LA::new(cp.map(|c| &c.8), l.max_expr_nodes),
+            ex: EA::new(cp.map(|c| &c.9), l.max_expr_nodes),
             lm: M::new(),
             emp: M::new(),
             lc: V::with_capacity(64),
@@ -722,8 +693,8 @@ impl<'a, T: Uo> KC<'a, T> {
             dc: Default::default(),
             dq: S::new(),
             ns,
-            bp: cp.map_or([None; 2], |c| c.bp.map(|v| v.then_some(true))),
-            op: cp.map_or([None; 8], |c| c.op.map(|v| v.then_some(true))),
+            bp: cp.map_or([None; 2], |c| c.13.map(|v| v.then_some(true))),
+            op: cp.map_or([None; 8], |c| c.14.map(|v| v.then_some(true))),
             ep,
             bep,
         }
@@ -756,12 +727,12 @@ impl<'a, T: Uo> KC<'a, T> {
         ind(n: u32, k: &'static str) -> R<IR<'a>> => c.indo(n).k(k);
         bud() -> DBS => DBS { steps: c.st, max_steps: c.l.max_steps, max_depth: c.l.max_depth };
         axc() -> &'static str => if c.g.delta().is_some() { E_DELTA_FORBIDDEN_AXIOM } else { QX };
-        isd(n: u32) -> B => c.g.delta().is_some_and(|(_, o)| o.ds.contains_key(&n));
+        isd(n: u32) -> B => c.g.delta().is_some_and(|(_, o)| o.4.contains_key(&n));
         pnest(n: u32, nn: u64) -> B => nn != 0 && c.g.pin_nest(n);
         chkd(d: U) -> R => check_depth_bound(d, c.l.max_depth).k(QD);
         pdig(dot: &str) -> O<B3> => c.g.lk(dot).and_then(|id| c.g.tdig_id(id).ok());
-        uhint(e: E) -> O<Crh> => {
-            let Const(n, _) = *c.get(c.dc(e).0) else { return None };
+        uhint(h: E) -> O<Crh> => {
+            let Const(n, _) = *c.get(h) else { return None };
             let DD::Def { hints } = c.g.gd(n)?.detail else { return None };
             Some(match hints {
                 Rh::Abbrev => Crh::Abbrev,
@@ -779,7 +750,7 @@ impl<'a, T: Uo> KC<'a, T> {
             let EM { loose_bvar_range: lbr, has_fvar: fv } = c.ex.mt(e);
             if !is_expr_closed_for_memo(lbr, fv) { return None; }
             let (q, ix) = (ckey(e, k, c.ep), midx(k));
-            [(Some(&c.cc[ix]), c.ep, false), (c.g.cp().map(|b| &b.cc[ix]), c.bep, true)]
+            [(Some(&c.cc[ix]), c.ep, false), (c.g.cp().map(|b| &b.12[ix]), c.bep, true)]
                 .into_iter()
                 .find_map(|(m, ep, ab)| {
                     m.and_then(|mp| mp.get(&e).copied())
@@ -875,7 +846,7 @@ impl<'a, T: Uo> KC<'a, T> {
             let ct = c.ctoro(cnm).k(QR)?;
             let cc = c.ie0(ct.0.type_expr)?;
             let cc = c.ppis(cc, pf, QR, 0)?;
-            c.opis(cc, to_us(ct.4, QR)?, false, QR)
+            c.opis(cc, tu(ct.4, QR)?, false, QR)
         };
         fdeq(d: U, t: E, s: E, sort: O<L>) -> R<DA> => c.sdeq(d, DI::FastCheck {
             lhs_id: t.0, rhs_id: s.0, lhs_is_sort_or_pi: false, rhs_is_sort_or_pi: false,
@@ -883,7 +854,7 @@ impl<'a, T: Uo> KC<'a, T> {
         });
         pirr(t: E, s: E, d: U) -> R<O<B>> => {
             let sp = |e: &KE| matches!(e, Sort(_) | Pi(_, _));
-            rn!(!sp(c.get(t)) && !sp(c.get(s)));
+            if sp(c.get(t)) || sp(c.get(s)) { return Ok(None); }
             let tt = c.inf(t, false, d + 1)?;
             let u = on!(c.iws(tt, false, d)?);
             match c.fdeq(d, t, s, Some(u))? {
@@ -917,7 +888,7 @@ impl<'a, T: Uo> KC<'a, T> {
             match *ch.get(w) { Sort(u) => Ok(u), _ => kf(k) }
         });
         oipl(ind: IR<'_>, k: &'static str) -> R<(V<IB>, VE, L)> => {
-            let (np, ni) = (to_us(ind.1, k)?, to_us(ind.2, k)?);
+            let (np, ni) = (tu(ind.1, k)?, tu(ind.2, k)?);
             ck!(np.saturating_add(ni) <= c.l.max_depth, k);
             let rt = c.ie0(ind.0.type_expr)?;
             let (ps, pfvs, cur) = c.opis(rt, np, true, k)?;
@@ -957,7 +928,7 @@ impl<'a, T: Uo> KC<'a, T> {
         isse(ind: IR<'a>) -> R<B> => {
             rf!(ind.3.len() == 1 && ind.7 == 0 && ind.4.len() <= 1);
             let Some(&c0) = ind.4.first() else { return Ok(true) };
-            let ct = onf!(c.ctoro(c0));
+            let Some(ct) = c.ctoro(c0) else { return Ok(false) };
             if ct.4 == 0 { return Ok(true); }
             c.svd(|ch| {
                 let (ip, pf, _) = ch.oipl(ind, QR)?;
@@ -1017,7 +988,7 @@ impl<'a, T: Uo> KC<'a, T> {
             use El::*;
             c.sd(d)?;
             if alw.is_none() {
-                if let Some(k) = lk_ec(c.g.cp().map(|b| &b.lm), &c.lm, eid) { return Ok(k); }
+                if let Some(k) = lk_ec(c.g.cp().map(|b| &b.10), &c.lm, eid) { return Ok(k); }
             }
             let raw = c.g.lv(eid).k(QU)?;
             let kid = match raw {
@@ -1034,7 +1005,7 @@ impl<'a, T: Uo> KC<'a, T> {
         };
         ie(eid: u64, d: U) => {
             c.sd(d)?;
-            if let Some(k) = lk_ec(c.g.cp().map(|b| &b.em), &c.emp, eid) { return Ok(k); }
+            if let Some(k) = lk_ec(c.g.cp().map(|b| &b.11), &c.emp, eid) { return Ok(k); }
             let expr = c.g.ge(eid).k(QU)?;
             let kid = if let Some((k, a, b)) = expr.bin() {
                 let (x, y) = (c.ie(a, d + 1)?, c.ie(b, d + 1)?);
@@ -1094,7 +1065,7 @@ impl<'a, T: Uo> KC<'a, T> {
         };
         rnop(nm: u32, a: &[E], d: U) -> R<O<E>> => {
             let oi = on!((a.len() == 2).then(|| NAT_OPS.iter().position(|&(x, _)| c.g.nm(nm, x))).flatten());
-            rn!(c.pno(oi));
+            if !c.pno(oi) { return Ok(None); }
             let (x, y) = (on!(c.enat(a[0], d + 1)?), on!(c.enat(a[1], d + 1)?));
             match eval_pinned_nat_builtin(NAT_OPS[oi].1, true, x, y) {
                 NatBuiltinOutcome::BoolVal(fl) => c.ns[if fl { 4 } else { 5 }].map(|n| c.cn(n, vec![])).transpose(),
@@ -1179,18 +1150,17 @@ impl<'a, T: Uo> KC<'a, T> {
         wca(e: E, d: U) -> R<(E, B)> => {
             let (hd, a) = c.dc(e);
             let hw = c.wc(hd, d + 1)?;
-            let (head_is_lam, mut lam_chain_len, mut lb) = (matches!(c.get(hw), Lam(_, _)), 0, hw);
-            if head_is_lam {
-                let mb = if c.fast() { a.len() } else { a.len().min(1) };
-                while lam_chain_len < mb {
-                    if let Lam(_, b) = *c.get(lb) { lb = b; lam_chain_len += 1; } else { break; }
-                }
+            let (mut lam_chain_len, mut lb, mb) = (0, hw, if c.fast() { a.len() } else { a.len().min(1) });
+            while lam_chain_len < mb {
+                let Lam(_, b) = *c.get(lb) else { break };
+                lb = b;
+                lam_chain_len += 1;
             }
             let ch = c.cnst(hw);
             let cd = ch.as_ref().and_then(|(n, _)| c.g.gd(*n));
             let dd = cd.map(|d| &d.detail);
             let act = c.swh(d, WI::App {
-                head_is_lam, lam_chain_len, args_len: a.len(),
+                head_is_lam: lam_chain_len > 0, lam_chain_len, args_len: a.len(),
                 head_is_rec: dd.is_some_and(|d| d.as_rec().is_some()),
                 head_is_quot: matches!(dd, Some(DD::Quot { quot_kind: _ })),
                 head_is_def_no_us: matches!(dd, Some(DD::Def { hints: _ })) && ch.as_ref().is_some_and(|(_, u)| u.is_empty()),
@@ -1330,10 +1300,10 @@ impl<'a, T: Uo> KC<'a, T> {
                 BVar(_) => return kf(QB),
                 FVar(id) => c.loc(id).k(QB)?.1,
                 Sort(u) => {
-                    let nx = check_sort_typing_level_bound(u.0, c.lv.bs().len(), c.lv.1.len(), c.lv.3).map_err(mle)?;
+                    let nx = check_sort_typing_level_bound(u.0, c.lv.bs().len(), c.lv.1.len(), c.lv.3)?;
                     let su = c.lv.sc(u)?;
                     ck!(c.lv.1.len() <= nx, QA);
-                    check_sort_no_girard_self_typing(u.0, su.0).map_err(mle)?;
+                    check_sort_no_girard_self_typing(u.0, su.0)?;
                     c.sr(su)?
                 }
                 Nat(ref s) => c.ilit(false, Some(s))?,
@@ -1364,7 +1334,7 @@ impl<'a, T: Uo> KC<'a, T> {
                     let im = c.lv.imax(u, v)?;
                     let (dp, cp, rp) = (c.lv.z(u)?, c.lv.z(v)?, c.lv.z(im)?);
                     let rm = c.lv.leq(v, im, 0, 0)? && (!c.lv.nz(v, 0) || c.lv.leq(u, im, 0, 0)?);
-                    check_pi_sort_predicativity_sound(dp, cp, rp, rm).map_err(mle)?;
+                    check_pi_sort_predicativity_sound(dp, cp, rp, rm)?;
                     c.sr(im)?
                 }
                 Let(ty, val, body) => {
@@ -1385,11 +1355,11 @@ impl<'a, T: Uo> KC<'a, T> {
         etas(cs: E, os: E, d: U) -> R<B> => {
             let (h, a) = c.dc(cs);
             let Const(cn, _) = *c.get(h) else { return Ok(false) };
-            let (ct, ind) = onf!(c.ctoro(cn).and_then(|x| c.indo(x.1).map(|i| (x, i))));
+            let Some((ct, ind)) = c.ctoro(cn).and_then(|x| c.indo(x.1).map(|i| (x, i))) else { return Ok(false) };
             let st = is_st(&ind);
             rf!(guard_struct_eta_def_eq(st, a.len(), ct.3, ct.4, true).is_some());
             let (t1, t2) = (c.inf(cs, false, d + 1)?, c.inf(os, false, d + 1)?);
-            let ps = onf!(guard_struct_eta_def_eq(st, a.len(), ct.3, ct.4, c.deq(t1, t2, d + 1)?));
+            let Some(ps) = guard_struct_eta_def_eq(st, a.len(), ct.3, ct.4, c.deq(t1, t2, d + 1)?) else { return Ok(false) };
             for i in 0..ct.4 {
                 let p = c.pj(ct.1, i, os)?;
                 rf!(c.deq(a[ps + i as U], p, d + 1)?);
@@ -1433,8 +1403,8 @@ impl<'a, T: Uo> KC<'a, T> {
                     }
                     _ => {}
                 }
-                let ((left_hint, right_hint), (th, ta), (sh, sa), mut shd, mut eqa) =
-                    ((c.uhint(t), c.uhint(s)), c.dc(t), c.dc(s), false, false);
+                let ((th, ta), (sh, sa), mut shd, mut eqa) = (c.dc(t), c.dc(s), false, false);
+                let (left_hint, right_hint) = (c.uhint(th), c.uhint(sh));
                 if (c.fast() || left_hint.is_none()) && ta.len() == sa.len() {
                     if let (Const(n1, u1), Const(n2, u2)) = (c.gc(th), c.gc(sh)) {
                         if n1 == n2 { shd = true; eqa = c.lleq(&u1, &u2)? && c.adeq(&ta, &sa, nd + 1)?; }
@@ -1487,11 +1457,11 @@ impl<'a, T: Uo> KC<'a, T> {
                         let rnm = validate_quot_eq_single_ctor(eq.4).k(QQ)?;
                         let rf = c.ctoro(rnm).k(QQ)?;
                         ck!(
-                            (eq.0.value_expr, lp(eq.0).len(), eq.1, eq.2, eq.3, eq.5, eq.6, eq.7)
-                                == (None, 1, 2, 1, &[eq_nm][..], false, false, 0)
+                            (!hv(eq.0), lp(eq.0).len(), eq.1, eq.2, eq.3, eq.5, eq.6, eq.7)
+                                == (true, 1, 2, 1, &[eq_nm][..], false, false, 0)
                                 && c.g.nm(rnm, "Eq.refl")
-                                && (rf.0.value_expr, lp(rf.0).len(), rf.1, rf.2, rf.3, rf.4)
-                                    == (None, 1, eq_nm, 0, 2, 0),
+                                && (!hv(rf.0), lp(rf.0).len(), rf.1, rf.2, rf.3, rf.4)
+                                    == (true, 1, eq_nm, 0, 2, 0),
                             QQ
                         );
                         let mut ts = |d: &Ed| -> R<(E, L, E)> {
@@ -1511,8 +1481,7 @@ impl<'a, T: Uo> KC<'a, T> {
                     Ind => {
                         let qmc = c.rqc("Quot.mk", Ctor, u)?;
                         let (q10, qma, q32, bq) = (c.aps(qc, &[b1, b0])?, c.aps(qmc, &[b3, b2, b0])?, c.aps(qc, &[b3, b2])?, c.ap(b2, b0)?);
-                        let (bt, bqm) = (c.mkp(&[q10], prop)?, c.ap(b1, qma)?);
-                        let mt = c.mkp(&[b2], bqm)?;
+                        let (bt, mt) = (c.mkp(&[q10], prop)?, { let x = c.ap(b1, qma)?; c.mkp(&[b2], x)? });
                         c.mkp(&[su, rt, bt, mt, q32], bq)?
                     }
                     Type => unreachable!(),
@@ -1545,7 +1514,7 @@ impl<'a, T: Uo> KC<'a, T> {
                     let s = ch.ind(sib, e)?;
                     let sr = ch.ie0(s.0.type_expr)?;
                     let sc = ch.cpt(sr, &ps, false, e)?;
-                    let su = ch.osort(sc, to_us(s.2, e)?, false, e)?;
+                    let su = ch.osort(sc, tu(s.2, e)?, false, e)?;
                     ck!(ch.lv.eq(su, il)?, e);
                 }
                 Ok(())
@@ -1667,14 +1636,13 @@ impl<'a, T: Uo> KC<'a, T> {
             let rns = c.dp(d.name);
             let pre = rns.strip_suffix(".rec").k(e)?;
             let ti = all.iter().position(|&x| c.dp(x) == pre).k(e)?;
-            let (tn, mut total_minors) = (all[ti], 0u64);
-            let tgt = c.ind(tn, e)?;
+            let (tn, tgt) = (all[ti], c.ind(all[ti], e)?);
             ck!(tgt.7 == 0 && tgt.3 == all.as_slice(), e);
-            for &sn in all {
+            let total_minors = all.iter().try_fold(0u64, |t, &sn| {
                 let s = c.ind(sn, e)?;
                 ck!(s.1 == tgt.1 && s.7 == 0, e);
-                total_minors = total_minors.saturating_add(s.4.len() as u64);
-            }
+                R::Ok(t.saturating_add(s.4.len() as u64))
+            })?;
             let il = c.svd(|ch| Ok(ch.oipl(tgt, e)?.2))?;
             let (ind_is_prop, idnz, sub, k_single_ctor_zero_fields) = (
                 c.lv.z(il)?, c.lv.nz(il, 0), c.isse(tgt)?,
@@ -1781,7 +1749,7 @@ impl<'a, T: Uo> KC<'a, T> {
             match d.kind {
                 Axiom => {
                     let (den, anm) = (c.axc(), c.dp(d.name));
-                    let dig = c.g.tdig_id(d.name).map_err(|e| kerr(den, e.message))?;
+                    let dig = c.g.tdig_id(d.name).map_err(|e| Ne::new(den, e.message))?;
                     c.es0(tk)?;
                     let r = verify_permitted_axiom_admission(anm.as_bytes(), &dig);
                     let vax = VerifiedPinnedAxiom::verify(anm, dig, r.is_ok() || matches!(r, Err(ICE::ForgedAxiomDigest)), r.is_ok()).k(den)?;
@@ -1982,7 +1950,7 @@ impl<'a, T: Uo> KC<'a, T> {
         self.svd(|c2| {
             let cur = c2.ie0(ind.0.type_expr)?;
             let cur = c2.ppis(cur, pf, QR, 0)?;
-            let (mut tl, ifv, _) = c2.opis(cur, to_us(ind.2, QR)?, false, QR)?;
+            let (mut tl, ifv, _) = c2.opis(cur, tu(ind.2, QR)?, false, QR)?;
             let ip = c2.cna(ind.0.name, il.to_vec(), pf)?;
             let mt = c2.aps(ip, &ifv)?;
             let (mi, mf) = c2.pl(mt)?;
@@ -1994,7 +1962,7 @@ impl<'a, T: Uo> KC<'a, T> {
 }
 fn cdeps_k<X: EV + ?Sized>(env: &X, es: impl IntoIterator<Item = u64>, lt: B, raw: &mut S3) -> R {
     for e in es {
-        cdeps(env, e, lt, raw).map_err(|err| kerr(QU, err.message))?;
+        cdeps(env, e, lt, raw).map_err(|err| Ne::new(QU, err.message))?;
     }
     Ok(())
 }
@@ -2149,19 +2117,6 @@ pub(super) fn mdrv_err(err: DCE, ax: &'static str, dm: B) -> Ne {
         TypeMismatch | InvalidDecl => QT,
     })
 }
-pub(super) fn fill_singletons(
-    ord: &[u32],
-    has: impl Fn(u32) -> B,
-    rep: &mut M<u32, u32>,
-    bm: &mut M<u32, V3>,
-) {
-    for &nm in ord {
-        if !rep.contains_key(&nm) && has(nm) {
-            rep.insert(nm, nm);
-            bm.insert(nm, vec![nm]);
-        }
-    }
-}
 fn topo_multi(dag: &Dag, roots: &[u32], l: &Kl) -> R<V<V3>> {
     let (g, ord) = (|x| dag.get_decl(x), dag.decl_order());
     let dt = |x| g(x).map(|d| &d.detail);
@@ -2208,7 +2163,6 @@ fn topo_multi(dag: &Dag, roots: &[u32], l: &Kl) -> R<V<V3>> {
         }
         bm.insert(p, ms);
     }
-    fill_singletons(ord, |_| true, &mut rep, &mut bm);
     topo_dfs(roots, &rep, &bm, l.max_decls, |r| {
         scc_deps(dag, r, &rep, &bm, |_| false, |d| g(d).is_some(), false)
     })
@@ -2247,41 +2201,41 @@ pub fn check_export_dag_kernel_with_observer<T: Uo>(
         ch.ex.len(),
     ))
 }
-pub struct BaseEnvCheckpoint {
-    closure_blake3: B3,
-    base_decl_names: S<String>,
-    vids: S3,
-    sids: V3,
-    bmask: u8,
-    bam: M<u32, u8>,
-    xnm: M<String, u32>,
-    bd: Dag,
-    lv: FLA,
-    ex: FEA,
-    lm: M<u64, L>,
-    em: M<u64, E>,
-    cc: Caches,
-    bp: [B; 2],
-    op: [B; 8],
-    axioms_used: V<String>,
-    checked_theorems: U,
-    checked_defs: U,
-    steps_used: u64,
-}
+pub struct BaseEnvCheckpoint(
+    B3,
+    S<String>,
+    S3,
+    V3,
+    u8,
+    M<u32, u8>,
+    M<String, u32>,
+    Dag,
+    FLA,
+    FEA,
+    M<u64, L>,
+    M<u64, E>,
+    Caches,
+    [B; 2],
+    [B; 8],
+    V<String>,
+    U,
+    U,
+    u64,
+);
 impl_getters!(BaseEnvCheckpoint {
-    copy closure_blake3: B3,
-    copy checked_theorems: U,
-    copy checked_defs: U,
-    copy steps_used: u64,
-    ref base_decl_names: S<String>,
-    ref axioms_used: [String],
+    copy closure_blake3 at 0: B3,
+    ref base_decl_names at 1: S<String>,
+    ref axioms_used at 15: [String],
+    copy checked_theorems at 16: U,
+    copy checked_defs at 17: U,
+    copy steps_used at 18: u64,
 });
 impl Bcp {
     im! {
         b;
-        pub base_decl_count() -> U => b.base_decl_names.len();
-        pub expr_nodes_allocated() -> U => b.ex.0.len();
-        lk_disp(d: &str) -> O<u32> => if d.is_empty() { Some(0) } else { b.bd.lk(d).or_else(|| b.xnm.get(d).copied()) };
+        pub base_decl_count() -> U => b.1.len();
+        pub expr_nodes_allocated() -> U => b.9.0.len();
+        lk_disp(d: &str) -> O<u32> => if d.is_empty() { Some(0) } else { b.7.lk(d).or_else(|| b.6.get(d).copied()) };
     }
 }
 impl Dvp {
@@ -2300,28 +2254,28 @@ impl Dvp {
     }
 }
 sealed_record! {
-    pub struct BinaryDeltaKernelReport {
-        copy base_closure_blake3: B3,
-        copy delta_payload_blake3: B3,
-        raw target_root: O<String>,
-        copy base_decl_count: U,
-        copy delta_checked_decls: U,
-        copy delta_checked_theorems: U,
-        copy delta_checked_defs: U,
-        ref axioms_used: V<String> => [String],
-        raw target_axioms_used: O<V<String>>,
-        copy meaning_closure_blake3: O<B3>,
-        copy steps_used: u64,
-        copy delta_expr_nodes_allocated: U,
-        copy total_expr_nodes_in_env: U,
-        copy delta_wire_bytes: U,
-    }
+    pub struct BinaryDeltaKernelReport(
+        0 copy base_closure_blake3: B3,
+        1 copy delta_payload_blake3: B3,
+        2 raw target_root: O<String>,
+        3 copy base_decl_count: U,
+        4 copy delta_checked_decls: U,
+        5 copy delta_checked_theorems: U,
+        6 copy delta_checked_defs: U,
+        7 ref axioms_used: V<String> => [String],
+        8 raw target_axioms_used: O<V<String>>,
+        9 copy meaning_closure_blake3: O<B3>,
+        10 copy steps_used: u64,
+        11 copy delta_expr_nodes_allocated: U,
+        12 copy total_expr_nodes_in_env: U,
+        13 copy delta_wire_bytes: U,
+    )
 }
 impl Bdr {
     im! {
         b;
-        pub target_axioms_used() -> O<&[String]> => b.target_axioms_used.as_deref();
-        pub target_root() -> O<&str> => b.target_root.as_deref();
+        pub target_axioms_used() -> O<&[String]> => b.8.as_deref();
+        pub target_root() -> O<&str> => b.2.as_deref();
     }
 }
 pub(super) fn dlim(
@@ -2352,7 +2306,7 @@ pub fn checkpoint_base_env(n: &[u8], r: Bcr<'_>, m: U, l: &Kl) -> R<Bcp> {
     checkpoint_base_env_with_mode(n, r, m, l, Em::Standard)
 }
 pub fn checkpoint_base_env_with_mode(n: &[u8], r: Bcr<'_>, m: U, l: &Kl, em: Em) -> R<Bcp> {
-    checkpoint_base_dag_with_mode(mk!(Dag::parse_ndjson(n, m))?, r, l, em)
+    checkpoint_base_dag_with_mode(Dag::parse_ndjson(n, m)?, r, l, em)
 }
 pub fn checkpoint_base_dag(d: Dag, r: Bcr<'_>, l: &Kl) -> R<Bcp> {
     checkpoint_base_dag_with_mode(d, r, l, Em::Standard)
@@ -2365,16 +2319,9 @@ pub fn checkpoint_base_dag_with_mode(bd: Dag, roots: Bcr<'_>, l: &Kl, mode: Em) 
     };
     ck!(!rids.is_empty(), QU);
     let topo = topo_multi(&bd, &rids, l)?;
-    let (
-        mut vids,
-        mut base_decl_names,
-        mut xnm,
-        mut bam,
-        mut bmask,
-        mut checked_theorems,
-        mut checked_defs,
-    ) = (S::new(), S::new(), M::new(), M::new(), 0u8, 0, 0);
-    let (lv, ex, lm, em, cc, bp, op, steps_used) = {
+    let (mut vids, mut bn, mut xnm, mut bam, mut bmask, mut ct, mut cd) =
+        (S::new(), S::new(), M::new(), M::new(), 0u8, 0, 0);
+    let (lv, ex, lm, em, cc, bp, op, st) = {
         let mut ch = KC::new(Kes::Full(&bd), *l, mode, NoOp, None, 0);
         for &nm in topo.iter().flatten() {
             let d = bd.get_decl(nm).k(QU)?;
@@ -2392,8 +2339,8 @@ pub fn checkpoint_base_dag_with_mode(bd: Dag, roots: Bcr<'_>, l: &Kl, mode: Em) 
                     xnm.insert(s, id);
                 }
             }
-            cnt_dk(d.kind, &mut checked_theorems, &mut checked_defs);
-            base_decl_names.insert(bd.dp(nm));
+            cnt_dk(d.kind, &mut ct, &mut cd);
+            bn.insert(bd.dp(nm));
         }
         for &eid in ch.lm.keys().chain(ch.emp.keys()) {
             ck!((eid & D_IBIT) == 0, QA);
@@ -2405,7 +2352,7 @@ pub fn checkpoint_base_dag_with_mode(bd: Dag, roots: Bcr<'_>, l: &Kl, mode: Em) 
         });
         (
             FLA(ch.lv.1, ch.lv.2),
-            FEA(ch.ex.nodes, ch.ex.it),
+            FEA(ch.ex.1, ch.ex.2),
             ch.lm,
             ch.emp,
             ch.cc,
@@ -2431,24 +2378,26 @@ pub fn checkpoint_base_dag_with_mode(bd: Dag, roots: Bcr<'_>, l: &Kl, mode: Em) 
                 .filter(|x| *x != d && vids.contains(x))
                 .collect();
             bam.insert(d, deps.iter().fold(gm(&bam, d), |m, &x| m | gm(&bam, x)));
-            dc.insert(d, deps);
+            if blk.len() > 1 {
+                dc.insert(d, deps);
+            }
         }
-        if blk.len() > 1 {
-            while blk.iter().fold(false, |ch, &d| {
+        while blk.len() > 1
+            && blk.iter().fold(false, |ch, &d| {
                 let o = gm(&bam, d);
                 let m = dc[&d].iter().fold(o, |a, &x| a | gm(&bam, x));
                 (o != m && {
                     bam.insert(d, m);
                     true
                 }) || ch
-            }) {}
-        }
+            })
+        {}
     }
-    let closure_blake3 = mk!(compute_base_closure_blake3(&bd, &base_decl_names))?;
+    let ch = compute_base_closure_blake3(&bd, &bn)?;
     let sids = vids.iter().copied().collect();
-    Ok(Bcp {
-        closure_blake3,
-        base_decl_names,
+    Ok(Bcp(
+        ch,
+        bn,
         vids,
         sids,
         bmask,
@@ -2462,11 +2411,11 @@ pub fn checkpoint_base_dag_with_mode(bd: Dag, roots: Bcr<'_>, l: &Kl, mode: Em) 
         cc,
         bp,
         op,
-        axioms_used: ax_mask(bmask),
-        checked_theorems,
-        checked_defs,
-        steps_used,
-    })
+        ax_mask(bmask),
+        ct,
+        cd,
+        st,
+    ))
 }
 mod delta_verify;
 pub use delta_verify::*;
