@@ -9,17 +9,8 @@ use super::{
     receipt::VerificationDepth as VD,
     RRes,
 };
-pub use noble_pcc_elf_core::tcb_parsers::stmt_stage_core::{
-    E_OPTB_STORE_WORLD_CALLEE_METADATA_REQUIRED, E_OPTB_UNSUPPORTED_CALLEE_KIND,
-    E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED,
-};
-use noble_pcc_elf_core::{
-    optb_stmt_core::CoreProgBindingMode as Cpm,
-    tcb_parsers::stmt_stage_core::{
-        ConsumerStmtSpecFlags as Fl, CoreOptionBTheoremShape as Sh, StmtAstOp as Op,
-        StmtStageCoreError as Sce, *,
-    },
-};
+use noble_pcc_elf_core::tcb_parsers::pcc_claim_spec_core::stmt_api::*;
+pub use noble_pcc_elf_core::tcb_parsers::pcc_claim_spec_core::stmt_pub::*;
 use noble_ssa_ast::*;
 use noble_verify_core::linked_admission::ValidatedLinkedGraph as Lg;
 type O<T> = Option<T>;
@@ -33,16 +24,6 @@ ta!(
     Obl = ConsumerBuiltObligation,
     Pbm = OptionBProgBindingMode
 );
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ArtifactByteListLayout {
-    FlatListUInt8,
-    ChunkedListOfLists,
-}
-impl Lay {
-    pub const fn is_chunked(self) -> bool {
-        matches!(self, Self::ChunkedListOfLists)
-    }
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OptionBProgBindingMode {
     DirectExactDef,
@@ -54,7 +35,7 @@ pub struct BehavioralSpecPin {
 }
 impl BehavioralSpecPin {
     pub fn definition_name(&self) -> S {
-        format!("NobleSpec.h{}", hex32(&self.expected_ast_blake3))
+        S::from_utf8(fmt_bspec(&self.expected_ast_blake3).to_vec()).unwrap_or_default()
     }
 }
 st!(#[derive(Clone, Debug)] pub ConsumerStoreWorldSpec<'a> {
@@ -84,11 +65,14 @@ impl Obl {
 fn me(e: Sce) -> Den {
     dn(e.error_code(), format!("{e:?}"))
 }
+fn ce(e: Cce) -> Den {
+    dn(e.error_code(), format!("{e:?}"))
+}
 fn c(s: &str) -> Ast {
     Ast::Const(s.into())
 }
 fn sy(i: u8) -> Ast {
-    c(stmt_sym_str(i))
+    c(ssym(i))
 }
 fn ap(h: Ast, a: V<Ast>) -> Ast {
     Ast::app_chain(h, a)
@@ -113,15 +97,10 @@ fn bd(nm: impl Into<S>, is_chunked_list: bool, expected_blake3: B3, expected_len
         },
     )
 }
-fn e0(f: impl FnOnce(&mut [Op]) -> Result<usize, Sce>) -> RRes<Ast> {
-    emit(f, &[], &[])
-}
-fn emit(f: impl FnOnce(&mut [Op]) -> Result<usize, Sce>, ds: &[&str], da: &[Ast]) -> RRes<Ast> {
-    let mut b = [Op::Nop; STMT_MAX_AST_OPS];
-    let k = f(&mut b).map_err(me)?;
+fn run_ops(ops: &[Op], ds: &[&str], da: &[Ast]) -> Ast {
     let (mut s, bx) = (V::with_capacity(32), Box::new);
     let pop = |v: &mut V<Ast>| v.pop().unwrap_or_else(|| sy(SYM_TRUE));
-    for &op in &b[..k] {
+    for &op in ops {
         let x = match op {
             Op::Nop => continue,
             Op::Sym(i) => sy(i),
@@ -137,34 +116,34 @@ fn emit(f: impl FnOnce(&mut [Op]) -> Result<usize, Sce>, ds: &[&str], da: &[Ast]
                 )
             }
             Op::App(k) => {
-                let args = s.split_off(s.len().saturating_sub(k as usize));
-                ap(pop(&mut s), args)
+                let a = s.split_off(s.len().saturating_sub(k as usize));
+                ap(pop(&mut s), a)
             }
             Op::Bind(k) if k == AST_BIND_LET => {
-                let (bd, vl, ty) = (pop(&mut s), pop(&mut s), pop(&mut s));
+                let (b, v, t) = (pop(&mut s), pop(&mut s), pop(&mut s));
                 Ast::LetE {
-                    ty: bx(ty),
-                    val: bx(vl),
-                    body: bx(bd),
+                    ty: bx(t),
+                    val: bx(v),
+                    body: bx(b),
                 }
             }
             Op::Bind(k) => {
-                let (bd, ty) = (pop(&mut s), pop(&mut s));
+                let (b, t) = (pop(&mut s), pop(&mut s));
                 if k == AST_BIND_EXISTS {
                     ap(
                         sy(SYM_EXISTS),
                         vec![
-                            ty.clone(),
+                            t.clone(),
                             Ast::Lam {
-                                ty: bx(ty),
-                                body: bx(bd),
+                                ty: bx(t),
+                                body: bx(b),
                             },
                         ],
                     )
                 } else {
                     Ast::ForallE {
-                        ty: bx(ty),
-                        body: bx(bd),
+                        ty: bx(t),
+                        body: bx(b),
                     }
                 }
             }
@@ -178,34 +157,32 @@ fn emit(f: impl FnOnce(&mut [Op]) -> Result<usize, Sce>, ds: &[&str], da: &[Ast]
         };
         s.push(x);
     }
-    Ok(pop(&mut s))
+    pop(&mut s)
+}
+fn emit(f: impl FnOnce(&mut [Op]) -> Result<usize, Sce>, ds: &[&str], da: &[Ast]) -> RRes<Ast> {
+    let mut b = [Op::Nop; OPS_CAP];
+    let k = f(&mut b).map_err(me)?;
+    Ok(run_ops(&b[..k], ds, da))
+}
+fn e0(f: impl FnOnce(&mut [Op]) -> Result<usize, Sce>) -> RRes<Ast> {
+    emit(f, &[], &[])
 }
 fn ltab(g: O<&Lg>) -> ([Ast; 2], bool) {
-    let d = g.map_or(&[][..], Lg::direct_callees);
-    let mk = |ty, f: fn(Ast) -> Ast| {
-        d.iter()
-            .rev()
-            .fold(ap(sy(SYM_LIST_NIL), vec![sy(ty)]), |a, x| {
-                ap(
-                    sy(SYM_LIST_CONS),
-                    vec![sy(ty), f(c(x.lean_linked_callee_ident())), a],
-                )
-            })
+    let ds: V<_> = g
+        .map_or(&[][..], Lg::direct_callees)
+        .iter()
+        .map(|x| x.lean_linked_callee_ident())
+        .collect();
+    let mk = |w| {
+        let mut b = [Op::Nop; OPS_CAP];
+        e_ltab(ds.len(), w, &mut b).map_or_else(|_| sy(SYM_TRUE), |k| run_ops(&b[..k], &ds, &[]))
     };
-    (
-        [
-            mk(SYM_LINKED_CALLEE, |i| i),
-            mk(SYM_LINK_ENTRY, |i| {
-                ap(sy(SYM_LINKED_CALLEE_TO_ENTRY), vec![i])
-            }),
-        ],
-        !d.is_empty(),
-    )
+    ([mk(false), mk(true)], !ds.is_empty())
 }
 fn sw_ast(p: &str, e: &str, ca: &str, a: &str, l: Lay, s: u64, g: O<&Lg>) -> Ast {
     let (da, lk) = ltab(g);
     emit(
-        |b| emit_sw_pcc_sound_stmt_ops(l.is_chunked(), lk, false, s, b),
+        |b| e_snd(l.is_chunked(), lk, false, s, b),
         &[p, e, ca, a],
         &da,
     )
@@ -213,73 +190,73 @@ fn sw_ast(p: &str, e: &str, ca: &str, a: &str, l: Lay, s: u64, g: O<&Lg>) -> Ast
 }
 pub fn store_world_stmt_to_optb_ast(stmt: &StoreWorldStmt) -> RRes<Ast> {
     let (r, br) = (store_world_stmt_to_optb_ast, |t, a, b, da: &[Ast]| {
-        emit(|o| emit_sw_stmt_ctrl_ops(t, a, b, o), &[], da)
+        emit(|o| e_ctl(t, a, b, o), &[], da)
     });
-    let ld = |be, rc, w, d, b, i| e0(|o| emit_sw_stmt_load_ops(be, rc, w, d, b, i, o));
-    let st = |be, rc, w, b, i, v| e0(|o| emit_sw_stmt_store_ops(be, rc, w, b, i, v, o));
-    let cl = |sw, d, i, h: &Blake3Hex, a: &[usize]| {
-        emit(
-            |o| emit_sw_stmt_call_ops(sw, d, i, a, o),
-            &[h.as_str()],
-            &[],
-        )
-    };
+    let ld = |be, rc, w, d, b, i| e0(|o| e_ld(be, rc, w, d, b, i, o));
+    let st = |be, rc, w, b, i, v| e0(|o| e_st(be, rc, w, b, i, v, o));
+    let cl =
+        |sw, d, i, h: &Blake3Hex, a: &[usize]| emit(|o| e_cl(sw, d, i, a, o), &[h.as_str()], &[]);
     use StoreWorldStmt as T;
     match *stmt {
         T::Nop => br(0, 0, 0, &[]),
-        T::Copy { dst, src } => br(1, dst as u64, src as u64, &[]),
-        T::SetConst { dst, imm } => br(2, dst as u64, imm, &[]),
-        T::BinOp { op, dst, lhs, rhs } => e0(|o| emit_sw_stmt_binop_ops(op, dst, lhs, rhs, o)),
+        T::Copy { dst: d, src: s } => br(1, d as u64, s as u64, &[]),
+        T::SetConst { dst: d, imm: v } => br(2, d as u64, v, &[]),
+        T::BinOp {
+            op,
+            dst: d,
+            lhs: l,
+            rhs: rh,
+        } => e0(|o| e_bin(op, d, l, rh, o)),
         T::Load {
             rc,
-            width,
-            dst,
-            base,
-            idx,
-        } => ld(false, rc, width, dst, base, idx),
+            width: w,
+            dst: d,
+            base: b,
+            idx: i,
+        } => ld(false, rc, w, d, b, i),
         T::LoadBE {
             rc,
-            width,
-            dst,
-            base,
-            idx,
-        } => ld(true, rc, width, dst, base, idx),
+            width: w,
+            dst: d,
+            base: b,
+            idx: i,
+        } => ld(true, rc, w, d, b, i),
         T::Store {
             rc,
-            width,
-            base,
-            idx,
-            val,
-        } => st(false, rc, width, base, idx, val),
+            width: w,
+            base: b,
+            idx: i,
+            val: v,
+        } => st(false, rc, w, b, i, v),
         T::StoreBE {
             rc,
-            width,
-            base,
-            idx,
-            val,
-        } => st(true, rc, width, base, idx, val),
+            width: w,
+            base: b,
+            idx: i,
+            val: v,
+        } => st(true, rc, w, b, i, v),
         T::Call {
-            dst,
-            callee_idx,
+            dst: d,
+            callee_idx: i,
             ref callee_hash,
             ref args,
-        } => cl(false, dst, callee_idx, callee_hash, args),
+        } => cl(false, d, i, callee_hash, args),
         T::CallSW {
-            dst,
-            callee_idx,
+            dst: d,
+            callee_idx: i,
             ref callee_hash,
             ref args,
-        } => cl(true, dst, callee_idx, callee_hash, args),
+        } => cl(true, d, i, callee_hash, args),
         T::IfNz {
-            cond,
+            cond: c,
             ref then_body,
             ref else_body,
-        } => br(10, cond as u64, 0, &[r(then_body)?, r(else_body)?]),
+        } => br(10, c as u64, 0, &[r(then_body)?, r(else_body)?]),
         T::ForLoop {
-            count_slot,
-            iter_slot,
+            count_slot: n,
+            iter_slot: i,
             ref body,
-        } => br(11, count_slot as u64, iter_slot as u64, &[r(body)?]),
+        } => br(11, n as u64, i as u64, &[r(body)?]),
         T::Pair(ref a, ref b) => br(12, 0, 0, &[r(a)?, r(b)?]),
         T::BreakIf { cond_slot: _ } => br(13, 0, 0, &[]),
     }
@@ -288,7 +265,7 @@ pub fn store_world_prog_to_optb_ast(p: &Prog) -> RRes<Ast> {
     let body = store_world_stmt_to_optb_ast(p.body())?;
     emit(
         |b| {
-            emit_sw_prog_ops(
+            e_prg(
                 p.num_slots() as u64,
                 p.frame_bytes() as u64,
                 p.ret_slot() as u64,
@@ -300,20 +277,20 @@ pub fn store_world_prog_to_optb_ast(p: &Prog) -> RRes<Ast> {
         &[body],
     )
 }
-pub fn store_world_entry_pre_to_optb_ast(pre: &StoreWorldEntryPre) -> RRes<Ast> {
-    let wt: V<_> = pre
+pub fn store_world_entry_pre_to_optb_ast(p: &StoreWorldEntryPre) -> RRes<Ast> {
+    let wt: V<_> = p
         .writable_tables
         .iter()
         .map(|t| (t.ptr_arg, t.cap_arg, t.elem_stride, t.max_cap))
         .collect();
     e0(|b| {
-        emit_sw_entry_pre_ops(
-            &pre.readable_const,
-            &pre.writable_const,
-            &pre.readable_slices,
+        e_pre(
+            &p.readable_const,
+            &p.writable_const,
+            &p.readable_slices,
             &wt,
-            &pre.arg_bounds,
-            pre.has_world_token,
+            &p.arg_bounds,
+            p.has_world_token,
             b,
         )
     })
@@ -333,19 +310,14 @@ pub fn build_store_world_linked_pcc_sound_stmt_ast(
     sw_ast(p, e, ca, a, l, s, Some(g))
 }
 pub fn build_regalloc_linked_stmt_ast(_: &str, _: &str, _: &str, _: Lay) -> RRes<Ast> {
-    validate_option_b_theorem_shape(Sh::RegAllocLinked)
-        .map_err(|e| me(map_optb_stmt_core_error(e)))?;
+    validate_option_b_theorem_shape(Sh::RegAllocLinked).map_err(|e| me(map_se(e)))?;
     Err(me(Sce::RegAllocLinkedQuarantined))
 }
 pub fn build_store_world_prog_eq_companion_ast(prog: &str, parsed: &Prog) -> RRes<Ast> {
-    emit(
-        emit_sw_prog_eq_companion_ops,
-        &[prog],
-        &[store_world_prog_to_optb_ast(parsed)?],
-    )
+    emit(e_peq, &[prog], &[store_world_prog_to_optb_ast(parsed)?])
 }
 pub fn build_store_world_nonvacuous_companion_ast(pre: &str, ms: u64) -> Ast {
-    emit(|b| emit_sw_nonvacuous_companion_ops(ms, b), &[pre], &[]).unwrap_or_else(|_| c("False"))
+    emit(|b| e_nv(ms, b), &[pre], &[]).unwrap_or_else(|_| c("False"))
 }
 pub fn build_consumer_store_world_obligation(spec: &Spec<'_>) -> RRes<Obl> {
     build_obl_inner(spec, None)
@@ -372,30 +344,29 @@ fn build_obl_inner(s: &Spec<'_>, linked: O<(&str, &Lg)>) -> RRes<Obl> {
         behavioral_spec: bs,
     } = *s;
     let (cb, (co, lg)) = (decode_hex_32(ps.ssa_blake3(), "ssa")?, linked.unzip());
-    let (ct, pbm) = match pbm_i {
-        Pbm::DirectExactDef => (None, Cpm::DirectExactDef),
-        Pbm::CompanionProgEq { theorem_name: t } => (Some(t.as_str()), Cpm::CompanionProgEq),
+    let ct = match pbm_i {
+        Pbm::DirectExactDef => None,
+        Pbm::CompanionProgEq { theorem_name: t } => Some(t.as_str()),
     };
-    let eq_a = |h, l| h == ab && l == al;
-    let fl = Fl::new_raw(
-        al,
-        ms,
-        lay.is_chunked(),
-        pbm,
-        linked.is_some(),
-        co == Some(ad),
-        lg.map_or(0, |g| g.direct_callees().len()),
-        lg.is_none_or(|g| g.caller_ssa_blake3() == cb),
-        lg.is_none_or(|g| eq_a(g.linked_image_blake3(), g.linked_image_len())),
-        lg.is_none_or(|g| eq_a(g.caller_code_blake3(), g.caller_code_len())),
-        lg.map_or(0, Lg::composed_stack_bytes),
-        bs.is_some(),
-    );
-    let ids = [tn, ad, pd, ed, nv, ct.unwrap_or(""), co.unwrap_or("")].map(str::as_bytes);
-    let w = verify_consumer_stmt_spec_witness_arr(&ids, &fl).map_err(me)?;
+    let w: Sbw = v_stmt_p(
+        [tn, ad, pd, ed, nv, ct.unwrap_or(""), co.unwrap_or("")].map(str::as_bytes),
+        [al, lg.map_or(0, |g| g.direct_callees().len())],
+        [ms, lg.map_or(0, Lg::composed_stack_bytes)],
+        [
+            lay.is_chunked(),
+            ct.is_some(),
+            linked.is_some(),
+            co == Some(ad),
+            lg.is_none_or(|g| g.caller_ssa_blake3() == cb),
+            lg.is_none_or(|g| (g.linked_image_blake3(), g.linked_image_len()) == (ab, al)),
+            lg.is_none_or(|g| (g.caller_code_blake3(), g.caller_code_len()) == (ab, al)),
+            bs.is_some(),
+        ],
+    )
+    .map_err(ce)?;
     let (ch, msw) = (w.is_chunked(), w.max_stack_bytes());
     let mut defs = vec![
-        bd(ad, ch, ab, al),
+        bd(ad, ch, ab, w.artifact_len()),
         df(
             ed,
             false,
@@ -405,39 +376,32 @@ fn build_obl_inner(s: &Spec<'_>, linked: O<(&str, &Lg)>) -> RRes<Obl> {
             None => df(pd, false, store_world_prog_to_optb_ast(ps)?),
             Some(t) => df(t, true, build_store_world_prog_eq_companion_ast(pd, ps)?),
         },
-        df(
-            nv,
-            true,
-            emit(|b| emit_sw_nonvacuous_companion_ops(msw, b), &[ed], &[])?,
-        ),
+        df(nv, true, emit(|b| e_nv(msw, b), &[ed], &[])?),
     ];
     if let Some((cdef, g)) = linked {
         if w.requires_caller_def() {
             defs.push(bd(cdef, ch, g.caller_code_blake3(), g.caller_code_len()));
         }
+        let mut ops = [Op::Nop; OPS_CAP];
         for lc in g.direct_callees() {
-            let id = lc.lean_linked_callee_ident();
-            let cw = verify_linked_callee_stmt_witness(
+            let (id, pb) = (lc.lean_linked_callee_ident(), lc.placed_bytes_blake3());
+            let pl = v_callee_emit(
                 id.as_bytes(),
                 lc.kind().canonical_tag(),
                 lc.target_offset(),
                 lc.placed_bytes().len(),
+                &mut ops,
             )
-            .map_err(me)?;
-            let pb = lc.placed_bytes_blake3();
+            .map_err(ce)?;
             let (bdef, h, sn) = (format!("{id}.bytes"), hex32(&pb), format!("{id}.sound"));
-            defs.push(bd(bdef.clone(), false, pb, cw.placed_bytes_len()));
-            if cw.needs_sound_companion() {
-                defs.push(df(
-                    sn.clone(),
-                    true,
-                    emit(emit_k1_sound_companion_ops, &[&h, &bdef], &[])?,
-                ));
+            defs.push(bd(&bdef, false, pb, pl.placed_bytes_len));
+            if pl.needs_sound_companion {
+                defs.push(df(&sn, true, emit(e_k1, &[&h, &bdef], &[])?));
             }
             defs.push(df(
                 id,
                 false,
-                emit(|b| emit_builtin_callee_ops(&cw, b), &[&h, &bdef, &sn], &[])?,
+                run_ops(&ops[..pl.op_count], &[&h, &bdef, &sn], &[]),
             ));
         }
     }
@@ -453,7 +417,7 @@ fn build_obl_inner(s: &Spec<'_>, linked: O<(&str, &Lg)>) -> RRes<Obl> {
         nm
     });
     let ast = emit(
-        |b| emit_sw_pcc_sound_stmt_ops(ch, has_c, w.is_spec_verified(), msw, b),
+        |b| e_snd(ch, has_c, w.is_spec_verified(), msw, b),
         &[pd, ed, co.unwrap_or(ad), ad, snm.as_deref().unwrap_or("")],
         &da,
     )?;
@@ -468,7 +432,7 @@ fn build_obl_inner(s: &Spec<'_>, linked: O<(&str, &Lg)>) -> RRes<Obl> {
             expected_defs: defs,
         },
         ast,
-        if w.is_spec_verified() {
+        if w.depth_tag() == DEPTH_SV {
             VD::SpecVerified
         } else {
             VD::CompilationVerified

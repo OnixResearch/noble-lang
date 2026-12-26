@@ -1,4 +1,5 @@
 use super::{
+    chk, chks,
     custody::{PinnedToolchain as Tc, ReleaseDenial as Den},
     dn,
     option_b_sandbox::{
@@ -9,13 +10,8 @@ use super::{
     RRes,
 };
 use crate::pcc_elf::sha256_hex;
-use noble_pcc_elf_core::tcb_parsers::stmt_stage_core::{StmtStageCoreError as Sce, *};
-pub use noble_pcc_elf_core::tcb_parsers::stmt_stage_core::{
-    BASE_OLEAN_MANIFEST_DIGEST_DOMAIN, BASE_OLEAN_MANIFEST_FILE, BASE_OLEAN_MANIFEST_SCHEMA,
-    BASE_OLEAN_MANIFEST_SCHEMA_V2, BASE_OLEAN_STAGE_KEY_DOMAIN, ENV_NOBLE_PCC_BASE_OLEANS_DIR,
-    PINNED_RELEASE_SOURCE_CLOSURE_NOBLE_BASE_DEFS,
-    PINNED_RELEASE_SOURCE_CLOSURE_STORE_WORLD_RFC8439,
-};
+use noble_pcc_elf_core::tcb_parsers::pcc_claim_spec_core::stage_api::*;
+pub use noble_pcc_elf_core::tcb_parsers::pcc_claim_spec_core::stage_pub::*;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::{
@@ -41,20 +37,6 @@ ta!(
     Cl = BaseOleanClosure,
     Src = BaseOleanStageSource
 );
-macro_rules! oe {
-    ($s:literal) => {
-        concat!("E_OPTB_BASE_STAGE_", $s)
-    };
-}
-const MAX_OL: u64 = STAGE_MAX_OLEAN_BYTES;
-cs!(
-    MF = BASE_OLEAN_MANIFEST_FILE,
-    E_IO = oe!("IO"),
-    E_MI = oe!("MANIFEST_INVALID"),
-    E_CF = oe!("COMPILE_FAILED"),
-    E_SM = oe!("SOURCE_MISSING"),
-    E_MS = oe!("MISSING")
-);
 static PUB_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BaseOleanClosure {
@@ -64,21 +46,17 @@ pub enum BaseOleanClosure {
 }
 impl Cl {
     pub const fn modules(self) -> &'static [&'static str] {
-        match self {
-            Cl::StoreWorld => &STAGE_STORE_WORLD_MODULES,
-            Cl::StoreWorldRfc8439 => &STAGE_RFC8439_MODULES,
-            Cl::NobleBaseDefs => &STAGE_BASE_DEFS_MODULES,
-        }
+        [SW_MODS.as_slice(), RFC_MODS.as_slice(), NBD_MODS.as_slice()][self as usize]
     }
     pub const fn compile_waves(self) -> &'static [&'static [&'static str]] {
-        match self {
-            Cl::StoreWorld => &STAGE_STORE_WORLD_WAVES,
-            Cl::StoreWorldRfc8439 => &STAGE_RFC8439_WAVES,
-            Cl::NobleBaseDefs => &STAGE_BASE_DEFS_WAVES,
-        }
+        [
+            SW_WAVES.as_slice(),
+            RFC_WAVES.as_slice(),
+            NBD_WAVES.as_slice(),
+        ][self as usize]
     }
     pub const fn pinned_source_closure_blake3(self) -> SS {
-        closure_pinned_source_blake3_by_tag(self as u8)
+        pin_b3(self as u8)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,19 +68,10 @@ pub enum BaseOleanCachePolicy {
     CustomCacheRoot(PathBuf),
     ReadOnlyPrebuilt(PathBuf),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BaseOleanStageSource {
-    CacheHit,
-    ColdBuilt,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BaseOleanStageMode {
-    ZeroCopyHardlinked,
-    PrivateCopyFallback,
-}
-use BaseOleanStageMode::{PrivateCopyFallback as Pcf, ZeroCopyHardlinked as Zc};
+pub type BaseOleanStageMode = CoreBaseOleanStageMode;
+use CoreBaseOleanStageMode::{PrivateCopyFallback as Pcf, ZeroCopyHardlinked as Zc};
 #[derive(Debug)]
-#[doc = "```compile_fail,E0451\nuse std::collections::BTreeMap; use noble_pcc::release::{BaseOleanClosure, BaseOleanStageMode, BaseOleanStageSource, VerifiedBaseOleanStage}; fn forge() -> VerifiedBaseOleanStage { VerifiedBaseOleanStage { staged_dir: todo!(), c: BaseOleanClosure::StoreWorld, k: String::new(), s: BaseOleanStageSource::CacheHit, m: BaseOleanStageMode::ZeroCopyHardlinked, h: BTreeMap::new() } }\n```"]
+#[doc = "```compile_fail,E0451\nuse noble_pcc::release::{BaseOleanClosure as C, BaseOleanStageMode as M, BaseOleanStageSource as S, VerifiedBaseOleanStage as V}; fn f() -> V { V { staged_dir: todo!(), c: C::StoreWorld, k: String::new(), s: S::CacheHit, m: M::ZeroCopyHardlinked, h: Default::default() } }\n```"]
 pub struct VerifiedBaseOleanStage {
     staged_dir: EphemeralPrivateDir,
     c: Cl,
@@ -112,52 +81,55 @@ pub struct VerifiedBaseOleanStage {
     h: SMap,
 }
 fn pe(c: SS, p: &Path, m: impl Display) -> Den {
-    dn(c, format!("`{}`: {m}", p.display()))
+    dn(c, format!("{}: {m}", p.display()))
 }
 fn per<T, E: Display>(r: Result<T, E>, c: SS, p: &Path) -> RRes<T> {
     r.map_err(|e| pe(c, p, e))
 }
 fn sce(e: Sce) -> Den {
-    dn(e.error_code(), format!("{e:?}"))
+    dn(e.error_code(), e.error_code())
+}
+fn cce(e: Cce) -> Den {
+    dn(e.error_code(), e.error_code())
 }
 fn ex(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok()
 }
-fn oln(m: &str) -> S {
-    format!("{m}.olean")
+fn b3h(b: &[u8]) -> S {
+    blake3::hash(b).to_hex().to_string()
 }
-fn par_map<T: Sync, U: Send>(xs: &[T], code: SS, f: impl Fn(&T) -> RRes<U> + Sync) -> RRes<V<U>> {
+fn par_map<T: Sync, U: Send>(xs: &[T], c: SS, f: impl Fn(&T) -> RRes<U> + Sync) -> RRes<V<U>> {
     thread::scope(|s| {
         let hs: V<_> = xs.iter().map(|x| s.spawn(|| f(x))).collect();
         hs.into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err(dn(code, "panic"))))
+            .map(|h| h.join().unwrap_or_else(|_| Err(dn(c, "p"))))
             .collect()
     })
 }
 fn lstat(p: &Path, c: SS) -> RRes<fs::Metadata> {
     let m = per(fs::symlink_metadata(p), c, p)?;
-    ensure_dn!(!m.file_type().is_symlink(), oe!("SYMLINK_FORBIDDEN"), "s");
+    v_nosym(m.file_type().is_symlink()).map_err(cce)?;
     Ok(m)
 }
 fn write_ro(p: &Path, b: &[u8]) -> RRes<()> {
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
-    o.mode(0o600);
+    o.mode(RW_FM);
     let mut f = per(o.open(p), E_IO, p)?;
     per(f.write_all(b), E_IO, p).inspect_err(|_| {
         let _ = fs::remove_file(p);
     })?;
-    chmod(p, STAGE_FILE_MODE_SEALED)
+    chmod(p, FM_SEAL)
 }
 fn read_reg(p: &Path, max: u64, c: SS) -> RRes<V<u8>> {
     lstat(p, c)?;
     let f = per(fs::File::open(p), c, p)?;
     let fm = per(f.metadata(), c, p)?;
-    ensure_dn!(fm.is_file() && fm.len() <= max, c, "bad");
+    v_reg_f(fm.is_file(), fm.len(), max).map_err(|_| pe(c, p, "b"))?;
     let mut b = V::with_capacity(usize::try_from(fm.len()).unwrap_or(0));
     per(f.take(max + 1).read_to_end(&mut b), c, p)?;
-    ensure_err!(b.len() as u64 <= max, pe(c, p, "big"));
+    v_rlen(b.len() as u64, max).map_err(|_| pe(c, p, "l"))?;
     Ok(b)
 }
 fn audit_meta(p: &Path) -> RRes<bool> {
@@ -165,15 +137,13 @@ fn audit_meta(p: &Path) -> RRes<bool> {
     #[cfg(unix)]
     let mb = m.mode();
     #[cfg(not(unix))]
-    let mb = 0u32;
-    Ok(
-        audit_stage_file_metadata(m.file_type().is_symlink(), m.is_file(), mb, m.len(), MAX_OL)
-            .map_err(|e| pe(map_stage_meta_err(e).error_code(), p, format!("{e:?}")))?,
-    )
+    let mb = 0;
+    audit_stage_file_metadata(m.file_type().is_symlink(), m.is_file(), mb, m.len(), MAX_OL)
+        .map_err(|e| pe(map_me(e).error_code(), p, "m"))
 }
 fn encode_v2(tc: &Tc, cl: Cl, sh: &[&[u8]], b3: &[&[u8]]) -> RRes<V<u8>> {
-    let mut buf = vec![0u8; STAGE_MANIFEST_JSON_BUF_CAP];
-    let n = encode_base_olean_manifest_v2_json(
+    let mut buf = vec![0; MAN_CAP];
+    let n = enc_v2(
         tc.lean_binary_sha256().as_bytes(),
         tc.libleanshared_sha256().as_bytes(),
         cl as u8,
@@ -186,100 +156,96 @@ fn encode_v2(tc: &Tc, cl: Cl, sh: &[&[u8]], b3: &[&[u8]]) -> RRes<V<u8>> {
     Ok(buf)
 }
 fn stage_one(src: &Path, dst: &Path, esha: &str, eb3: O<&str>) -> RRes<(SM, S)> {
-    let chk = |a: &str, e: &str| {
-        ensure_dn!(a == e, oe!("OLEAN_TAMPERED"), "{}", dst.display());
-        Ok(())
-    };
     let hl = audit_meta(src)? && fs::hard_link(src, dst).is_ok();
     if hl {
-        ensure_err!(audit_meta(dst).unwrap_or(false), pe(E_IO, dst, "a"));
-        if let Some(e) = eb3 {
-            let mut h = blake3::Hasher::new();
-            let mut f = per(fs::File::open(dst), E_IO, dst)?.take(MAX_OL + 1);
-            ensure_err!(
-                per(std::io::copy(&mut f, &mut h), E_IO, dst)? <= MAX_OL,
-                pe(E_IO, dst, "big")
-            );
-            let a = h.finalize().to_hex().to_string();
-            chk(&a, e)?;
-            return Ok((Zc, a));
-        }
+        chk(audit_meta(dst).unwrap_or(false), E_IO)?;
     }
     let b = read_reg(if hl { dst } else { src }, MAX_OL, E_IO)?;
-    let b3 = blake3::hash(&b).to_hex().to_string();
-    match eb3 {
-        Some(e) => chk(&b3, e)?,
-        None => chk(&sha256_hex(&b), esha)?,
-    }
+    let (b3, sha) = (
+        b3h(&b),
+        if eb3.is_none() {
+            sha256_hex(&b)
+        } else {
+            S::new()
+        },
+    );
+    v_hmatch(
+        eb3.is_some(),
+        b3.as_bytes(),
+        eb3.unwrap_or("").as_bytes(),
+        sha.as_bytes(),
+        esha.as_bytes(),
+    )
+    .map_err(cce)?;
     if !hl {
         write_ro(dst, &b)?;
     }
-    Ok((if hl { Zc } else { Pcf }, b3))
+    Ok((SM::from_hardlinked(hl), b3))
 }
 pub fn compute_base_olean_stage_cache_key(l: &str, ll: &str, c: &str) -> S {
-    blake3::Hash::from(compute_base_olean_stage_cache_key_nostd(
-        l.as_bytes(),
-        ll.as_bytes(),
-        c.as_bytes(),
-    ))
-    .to_hex()
-    .to_string()
+    blake3::Hash::from(key_nostd(l.as_bytes(), ll.as_bytes(), c.as_bytes()))
+        .to_hex()
+        .to_string()
 }
 impl Vbos {
     pub fn path(&self) -> &Path {
         self.staged_dir.path()
     }
     getters!(copy [closure => c]: Cl; str [cache_key => k]; copy [source => s]: Src; copy [stage_mode => m]: SM; ref [olean_sha256 => h]: SMap;);
-    fn load_dir(dir: &Path, tc: &Tc, cl: Cl, ekey: S, up_v1: bool) -> RRes<Self> {
-        ensure_dn!(lstat(dir, E_MS)?.is_dir(), E_MS, "dir");
-        let (mods, mut mask) = (cl.modules(), 0u16);
+    fn load_dir(dir: &Path, tc: &Tc, cl: Cl, k: S, up: bool) -> RRes<Self> {
+        v_dir(lstat(dir, E_MS)?.is_dir()).map_err(cce)?;
+        let (mods, mut nms) = (cl.modules(), V::new());
         for er in per(fs::read_dir(dir), E_IO, dir)? {
-            let ent = per(er, E_IO, dir)?;
-            let (p, fnm) = (ent.path(), ent.file_name());
-            let nm = lstat(&p, E_IO)?
-                .is_file()
-                .then(|| fnm.to_str())
-                .flatten()
-                .ok_or_else(|| pe(oe!("INVALID_ENTRY"), &p, "e"))?;
-            mask |= classify_stage_dir_entry_bit(nm.as_bytes(), cl as u8).map_err(sce)?;
+            let e = per(er, E_IO, dir)?;
+            let (p, fnm) = (e.path(), e.file_name());
+            nms.push(
+                lstat(&p, E_IO)?
+                    .is_file()
+                    .then(|| fnm.to_str().map(str::to_string))
+                    .flatten()
+                    .ok_or_else(|| pe(E_IE, &p, "e"))?,
+            );
         }
-        validate_stage_dir_entry_mask(mask, cl as u8).map_err(sce)?;
-        let mb = read_reg(&dir.join(MF), STAGE_MAX_MANIFEST_BYTES, E_MI)?;
-        let (mw, s_sp, b_sp) = parse_and_verify_base_olean_manifest_json(
+        let nb: V<_> = nms.iter().map(S::as_bytes).collect();
+        v_dir_ents(&nb, cl as u8).map_err(sce)?;
+        let mb = read_reg(&dir.join(MF), MAX_MAN, E_MI)?;
+        let (mw, s_sp, b_sp) = parse_man(
             &mb,
             cl as u8,
             tc.lean_binary_sha256().as_bytes(),
             tc.libleanshared_sha256().as_bytes(),
         )
         .map_err(sce)?;
-        let ms = std::str::from_utf8(&mb).map_err(|e| dn(E_MI, format!("{e}")))?;
+        let ms = std::str::from_utf8(&mb).map_err(|_| dn(E_MI, "u"))?;
         let sd = dir
             .parent()
-            .and_then(|p| Eph::create_in(p, "base-stage").ok())
-            .map_or_else(|| Eph::create("base-stage"), Ok)?;
-        let staged = par_map(&(0..mods.len()).collect::<V<_>>(), E_IO, |&i| {
-            let (f, es) = (oln(mods[i]), &ms[s_sp[i].0..s_sp[i].1]);
-            let eb = mw.is_v2().then(|| &ms[b_sp[i].0..b_sp[i].1]);
-            let (mode, b3) = stage_one(&dir.join(&f), &sd.path().join(&f), es, eb)?;
+            .and_then(|p| Eph::create_in(p, "bs").ok())
+            .map_or_else(|| Eph::create("bs"), Ok)?;
+        let st = par_map(&(0..mods.len()).collect::<V<_>>(), E_IO, |&i| {
+            let (f, es) = (format!("{}.olean", mods[i]), &ms[s_sp[i].0..s_sp[i].1]);
+            let (mode, b3) = stage_one(
+                &dir.join(&f),
+                &sd.path().join(&f),
+                es,
+                mw.is_v2().then(|| &ms[b_sp[i].0..b_sp[i].1]),
+            )?;
             Ok((f, es, mode == Zc, b3))
         })?;
-        let (mut hl, mut os) = (true, Bm::new());
-        for (f, es, h, _) in &staged {
-            hl &= *h;
-            os.insert(f.clone(), (*es).into());
-        }
         let dm = mw.dir_mode();
         chmod(sd.path(), dm)?;
-        if !mw.is_v2() && up_v1 {
+        if should_up_v1(mw.is_v2(), up) {
             let _ = (|| -> O<()> {
                 let is_d = || lstat(dir, E_IO).is_ok_and(|x| x.is_dir());
-                let sh_v: V<_> = staged.iter().map(|x| x.1.as_bytes()).collect();
-                let b3_v: V<_> = staged.iter().map(|x| x.3.as_bytes()).collect();
-                let j = encode_v2(tc, cl, &sh_v, &b3_v).ok()?;
-                let td =
-                    Eph::create_in(dir.parent().filter(|_| is_d())?, "manifest-upgrade").ok()?;
+                let (sv, bv): (V<_>, V<_>) = (
+                    st.iter().map(|x| x.1.as_bytes()).collect(),
+                    st.iter().map(|x| x.3.as_bytes()).collect(),
+                );
+                let td = Eph::create_in(dir.parent().filter(|_| is_d())?, "up").ok()?;
                 let tmp = td.path().join(MF);
-                if write_ro(&tmp, &j).is_ok() && is_d() && chmod(dir, 0o700).is_ok() {
+                if write_ro(&tmp, &encode_v2(tc, cl, &sv, &bv).ok()?).is_ok()
+                    && is_d()
+                    && chmod(dir, RW_DM).is_ok()
+                {
                     if fs::rename(&tmp, dir.join(MF)).is_err() {
                         let _ = fs::remove_file(&tmp);
                     }
@@ -291,64 +257,68 @@ impl Vbos {
         Ok(Self {
             staged_dir: sd,
             c: cl,
-            k: ekey,
+            k,
             s: Src::CacheHit,
-            m: if hl { Zc } else { Pcf },
-            h: os,
+            m: SM::from_hardlinked(st.iter().all(|x| x.2)),
+            h: st.into_iter().map(|x| (x.0, x.1.into())).collect(),
         })
     }
     pub fn load_or_build(tc: &Tc, pdir: &Path, cl: Cl, pol: CP) -> RRes<Self> {
         let mods = cl.modules();
-        let key = compute_base_olean_stage_cache_key(
+        let k = compute_base_olean_stage_cache_key(
             tc.lean_binary_sha256(),
             tc.libleanshared_sha256(),
             cl.pinned_source_closure_blake3(),
         );
-        validate_closure_module_names(cl as u8).map_err(sce)?;
+        v_mod_nms(cl as u8).map_err(sce)?;
         let pre = |r: &Path| {
-            let kp = r.join(&key);
-            ex(&kp)
-                .then_some(kp)
-                .or_else(|| ex(&r.join(MF)).then(|| r.to_path_buf()))
+            let kp = r.join(&k);
+            match pre_tag(ex(&kp), ex(&r.join(MF))) {
+                PRE_KEY => Some(kp),
+                PRE_ROOT => Some(r.to_path_buf()),
+                _ => None,
+            }
         };
         let proot = match pol {
             CP::ReadOnlyPrebuilt(r) => {
-                return Self::load_dir(&pre(&r).unwrap_or(r), tc, cl, key, false)
+                return Self::load_dir(&pre(&r).unwrap_or(r), tc, cl, k, false)
             }
             CP::PrebuiltOrCacheRoot {
                 prebuilt_root: r,
                 cache_root,
             } => {
                 if let Some(t) = r.as_deref().and_then(pre) {
-                    return Self::load_dir(&t, tc, cl, key, false);
+                    return Self::load_dir(&t, tc, cl, k, false);
                 }
                 cache_root
             }
             CP::CustomCacheRoot(c) => c,
         };
-        let kdir = proot.join(&key);
+        let kdir = proot.join(&k);
         if ex(&kdir) {
-            return Self::load_dir(&kdir, tc, cl, key, true);
+            return Self::load_dir(&kdir, tc, cl, k, true);
         }
-        let (canon, ln) = (per(fs::canonicalize(pdir), E_SM, pdir)?, |m| {
-            format!("{m}.lean")
-        });
+        let canon = per(fs::canonicalize(pdir), E_SM, pdir)?;
         let in_mem: Bm<_, _> = mods
             .iter()
             .map(|&m| {
-                let f = ln(m);
+                let f = format!("{m}.lean");
                 Ok((f.clone(), read_reg(&canon.join(&f), MAX_OL, E_SM)?))
             })
             .collect::<RRes<_>>()?;
-        let mut ch = BaseOleanSourceClosureHasher::new();
-        in_mem.iter().for_each(|(f, b)| {
-            ch.update_file(f.as_bytes(), b.len() as u64, blake3::hash(b).as_bytes())
-        });
-        let dm = verify_stage_cold_build_policy(cl as u8, ch.finalize()).map_err(sce)?;
-        let work = Eph::create("base-build")?;
+        let (ns, ls, hs): (V<_>, V<_>, V<_>) = (
+            in_mem.keys().map(S::as_bytes).collect(),
+            in_mem.values().map(|b| b.len() as u64).collect(),
+            in_mem
+                .values()
+                .map(|b| *blake3::hash(b).as_bytes())
+                .collect(),
+        );
+        let dm = v_cold_slices(cl as u8, &ns, &ls, &hs).map_err(sce)?;
+        let work = Eph::create("bb")?;
         let (src_s, out_d) = (
-            mk_sub(work.path(), "src_snapshot", 0o700)?,
-            mk_sub(work.path(), "build_out", 0o700)?,
+            mk_sub(work.path(), "src", RW_DM)?,
+            mk_sub(work.path(), "out", RW_DM)?,
         );
         let wm =
             |d: &Path, m: &Bm<S, V<u8>>| m.iter().try_for_each(|(f, b)| write_ro(&d.join(f), b));
@@ -357,43 +327,37 @@ impl Vbos {
         for &wave in cl.compile_waves() {
             par_map(wave, E_CF, |&m| {
                 let mut cmd = Command::new(tc.lean_bin());
-                cmd.arg("-R")
+                cmd.args(["-R"])
                     .arg(&src_s)
                     .arg("-o")
-                    .arg(out_d.join(oln(m)))
-                    .arg(src_s.join(ln(m)));
+                    .arg(out_d.join(format!("{m}.olean")))
+                    .arg(src_s.join(format!("{m}.lean")));
                 let o = run_scrubbed_tool(
                     work.path(),
                     &format!("s_{m}"),
                     cmd,
                     tc,
                     &[out_d.as_path()],
-                    300_000,
+                    COMP_MS,
                     m,
                 )?;
-                ensure_dn!(
-                    o.0 && o.1 == Some(0),
-                    E_CF,
-                    "`{m}` ({:?}): {}\n{}",
-                    o.1,
-                    o.2,
-                    o.3
-                );
-                Ok(())
+                v_comp(o.0, o.1).map_err(|_| dn(E_CF, format!("{m}: {}", o.3)))
             })?;
         }
-        let (mut ol, mut osha, mut sh_s, mut b3_s) = (Bm::new(), Bm::new(), V::new(), V::new());
+        let (mut ol, mut h, mut ss, mut bs) = (Bm::new(), Bm::new(), V::new(), V::new());
         for &m in mods {
-            let f = oln(m);
+            let f = format!("{m}.olean");
             let b = read_reg(&out_d.join(&f), MAX_OL, E_CF)?;
             let sh = sha256_hex(&b);
-            sh_s.push(sh.clone());
-            b3_s.push(blake3::hash(&b).to_hex().to_string());
-            osha.insert(f.clone(), sh);
+            ss.push(sh.clone());
+            bs.push(b3h(&b));
+            h.insert(f.clone(), sh);
             ol.insert(f, b);
         }
-        let sh_v: V<_> = sh_s.iter().map(String::as_bytes).collect();
-        let b3_v: V<_> = b3_s.iter().map(String::as_bytes).collect();
+        let (sv, bv): (V<_>, V<_>) = (
+            ss.iter().map(S::as_bytes).collect(),
+            bs.iter().map(S::as_bytes).collect(),
+        );
         let seal = |d: &Path, mb: O<&[u8]>| -> RRes<()> {
             wm(d, &ol)?;
             if let Some(j) = mb {
@@ -401,33 +365,33 @@ impl Vbos {
             }
             chmod(d, dm)
         };
-        let mj = encode_v2(tc, cl, &sh_v, &b3_v)?;
+        let mj = encode_v2(tc, cl, &sv, &bv)?;
         per(fs::create_dir_all(&proot), E_IO, &proot)?;
-        chmod(&proot, 0o700)?;
+        chmod(&proot, RW_DM)?;
         let tmp = mk_sub(
             &proot,
             &format!(
-                ".staging-{}-{}",
+                ".s-{}-{}",
                 std::process::id(),
                 PUB_SEQ.fetch_add(1, Ordering::Relaxed)
             ),
-            0o700,
+            RW_DM,
         )
         .map_err(|e| dn(E_IO, e.message))?;
         seal(&tmp, Some(&mj)).inspect_err(|_| rm_tree(&tmp))?;
-        if let Err(e) = fs::rename(&tmp, &kdir) {
+        if fs::rename(&tmp, &kdir).is_err() {
             rm_tree(&tmp);
-            ensure_err!(ex(&kdir), pe(E_IO, &kdir, e));
+            chks(&[(ex(&kdir), E_IO)])?;
         }
-        let sd = Eph::create("base-stage")?;
+        let sd = Eph::create("bs")?;
         seal(sd.path(), None)?;
         Ok(Self {
             staged_dir: sd,
             c: cl,
-            k: key,
+            k,
             s: Src::ColdBuilt,
             m: Pcf,
-            h: osha,
+            h,
         })
     }
 }

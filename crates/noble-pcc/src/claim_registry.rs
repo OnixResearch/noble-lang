@@ -1,101 +1,41 @@
-use noble_pcc_elf_core::receipt_admit_core::*;
+use noble_pcc_elf_core::tcb_parsers::pcc_claim_spec_core::claim_api::*;
+pub use noble_pcc_elf_core::tcb_parsers::pcc_claim_spec_core::claim_pub::*;
 use std::collections::{BTreeMap, BTreeSet};
-pub const CLAIM_RECORD_DOMAIN: &str = "noble-claim-record/v2";
 crate::define_string_error!(ClaimRegistryError);
-type S = String;
-type SS = &'static str;
-type B3 = [u8; 32];
-type U = usize;
+ta!(S = String, B3 = [u8; 32], Cce_ = Cce);
 type CRes<T> = Result<T, ClaimRegistryError>;
-fn cerr(c: SS, m: SS) -> ClaimRegistryError {
-    ClaimRegistryError::new(c, m)
+fn ce(e: Cce_) -> ClaimRegistryError {
+    ClaimRegistryError::new(e.error_code(), e.error_code())
 }
-macro_rules! ccodes { ($($a:ident = $c:ident),+) => { $(pub const $c: SS = stringify!($c); const $a: SS = $c;)+ }; }
-ccodes!(
-    EID = E_CLAIM_ID_MISMATCH,
-    EMD = E_CLAIM_MISSING_DEPENDENCY,
-    ECY = E_CLAIM_CYCLE_DETECTED,
-    EBR = E_CLAIM_MISSING_BYTE_REFINEMENT,
-    ESP = E_CLAIM_MISSING_SOURCE_PROPERTY,
-    EMM = E_CLAIM_METADATA_MISMATCH,
-    ECT = E_CLAIM_MISSING_COMPOSITION_THEOREM,
-    EAM = E_CLAIM_ASSUMPTION_MISMATCH
-);
-macro_rules! kind_def {
-    ($($v:ident),+) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum ClaimKind { $($v,)+ }
-        impl ClaimKind {
-            pub const fn tag(self) -> SS {
-                [$(stringify!($v)),+][self as U]
-            }
-            pub const fn all() -> [Self; 5] {
-                [$(Self::$v),+]
-            }
-            const fn to_core(self) -> CoreClaimKind {
-                [$(CoreClaimKind::$v),+][self as U]
-            }
-        }
-    };
-}
-kind_def!(
-    ModelTheorem,
-    SourceProperty,
-    ByteRefinement,
-    ImageComposition,
-    ObservedRun
-);
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ClaimProvenance {
-    DeclarativeDisplayOnly,
-    CheckerReplayed,
-}
-impl ClaimProvenance {
-    pub const fn tag(self) -> SS {
-        ["declarative-display-only", "checker-replayed"][self as U]
-    }
-    const fn to_core(self) -> CoreClaimProvenance {
-        use CoreClaimProvenance as C;
-        [C::DeclarativeDisplayOnly, C::CheckerReplayed][self as U]
-    }
-    const fn from_core(p: CoreClaimProvenance) -> Self {
-        match p {
-            CoreClaimProvenance::DeclarativeDisplayOnly => Self::DeclarativeDisplayOnly,
-            CoreClaimProvenance::CheckerReplayed => Self::CheckerReplayed,
-        }
-    }
-}
-macro_rules! cr_st {
-    ($(#[$m:meta])* $n:ident { $($($f:ident),+ : $t:ty;)+ }) => {
-        #[derive(Clone, Debug, PartialEq, Eq)]
-        $(#[$m])*
-        pub struct $n { $($(pub $f: $t,)+)+ }
-    };
-}
-cr_st!(#[derive(Copy, Default)] ClaimKindCounts {
-    total, model_theorem, source_property, byte_refinement, image_composition, observed_run: U;
+st!(#[derive(Clone, Debug, PartialEq, Eq)] pub ClaimRecord {
+    pub claim_id, artifact_blake3, spec_id, contract_id, abi_id, canonical_ssa_blake3: B3;
+    pub kind: ClaimKind;
+    pub proposition, entry_symbol, observation_model, checker_closure: S;
+    pub composition_theorem: Option<S>;
+    pub assumptions: Vec<S>;
+    pub dependencies: Vec<B3>;
 });
-cr_st!(ClaimRecord {
-    claim_id, artifact_blake3, spec_id, contract_id, abi_id, canonical_ssa_blake3: B3;
-    kind: ClaimKind;
-    proposition, entry_symbol, observation_model, checker_closure: S;
-    composition_theorem: Option<S>;
-    assumptions: Vec<S>;
-    dependencies: Vec<B3>;
+st!(#[derive(Clone, Debug, PartialEq, Eq)] pub JoinedKernelClaim {
+    pub source_property_claim_id, byte_refinement_claim_id, spec_id, contract_id, abi_id,
+        canonical_ssa_blake3, artifact_blake3: B3;
+    pub entry_symbol, source_observation_model, target_observation_model, composition_theorem: S;
+    pub provenance: ClaimProvenance;
 });
-cr_st!(JoinedKernelClaim {
-    source_property_claim_id, byte_refinement_claim_id, spec_id, contract_id, abi_id,
-    canonical_ssa_blake3, artifact_blake3: B3;
-    entry_symbol, source_observation_model, target_observation_model, composition_theorem: S;
-    provenance: ClaimProvenance;
-});
+fn ids4(r: &ClaimRecord) -> [&B3; 4] {
+    [
+        &r.spec_id,
+        &r.contract_id,
+        &r.canonical_ssa_blake3,
+        &r.artifact_blake3,
+    ]
+}
 pub fn compute_claim_id(r: &ClaimRecord) -> B3 {
     let ClaimRecord {
         claim_id: _,
         kind,
-        proposition: pr,
+        proposition: p,
         artifact_blake3: ab,
-        entry_symbol: es,
+        entry_symbol: e,
         spec_id: s,
         contract_id: c,
         abi_id: a,
@@ -106,23 +46,15 @@ pub fn compute_claim_id(r: &ClaimRecord) -> B3 {
         checker_closure: cc,
         dependencies: dp,
     } = r;
-    let mut h = crate::HashBuf::new(CLAIM_RECORD_DOMAIN);
-    h.lstr(kind.tag());
-    h.lstr(pr);
-    h.raw(ab);
-    h.lstr(es);
-    for b in [s, c, a, cs] {
-        h.raw(b);
-    }
-    h.lstr(om);
-    h.opt_str(ct.as_deref(), false);
-    h.strs(ax, false);
-    h.lstr(cc);
-    h.u64(dp.len() as u64);
-    for d in dp {
-        h.raw(d);
-    }
-    h.bytes()
+    let abx: Vec<_> = ax.iter().map(S::as_bytes).collect();
+    hash_claim(
+        *kind,
+        [p, e, om, cc].map(S::as_bytes),
+        [ab, s, c, a, cs],
+        ct.as_deref().map(str::as_bytes),
+        &abx,
+        dp,
+    )
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClaimRegistry {
@@ -133,173 +65,128 @@ impl ClaimRegistry {
         Self::default()
     }
     pub fn kind_counts(&self) -> ClaimKindCounts {
-        use ClaimKind as K;
         let mut c = ClaimKindCounts::default();
-        c.total = self.records.len();
-        for (r, _) in self.records.values() {
-            let s = match r.kind {
-                K::ModelTheorem => &mut c.model_theorem,
-                K::SourceProperty => &mut c.source_property,
-                K::ByteRefinement => &mut c.byte_refinement,
-                K::ImageComposition => &mut c.image_composition,
-                K::ObservedRun => &mut c.observed_run,
-            };
-            *s = s.saturating_add(1);
-        }
+        self.records
+            .values()
+            .for_each(|(r, _)| acc_kind(&mut c, r.kind));
         c
     }
     pub fn register(&mut self, r: ClaimRecord) -> CRes<()> {
-        ensure_err!(r.claim_id == compute_claim_id(&r), cerr(EID, "id"));
+        let (cid, mut vis, mut stk) = (
+            compute_claim_id(&r),
+            BTreeSet::new(),
+            r.dependencies.clone(),
+        );
         for d in &r.dependencies {
-            ensure_err!(*d != r.claim_id, cerr(ECY, "self"));
-            ensure_err!(self.records.contains_key(d), cerr(EMD, "dep"));
+            v_dep(&r.claim_id, d, self.records.contains_key(d)).map_err(ce)?;
         }
-        let (mut stk, mut vis) = (r.dependencies.clone(), BTreeSet::new());
         while let Some(cur) = stk.pop() {
-            ensure_err!(cur != r.claim_id, cerr(ECY, "cycle"));
+            v_dfs(&r.claim_id, &cur).map_err(ce)?;
             if vis.insert(cur) {
                 if let Some((n, _)) = self.records.get(&cur) {
-                    stk.extend(n.dependencies.iter().copied());
+                    stk.extend(&n.dependencies);
                 }
             }
         }
+        let [s, c, cs, ab] = ids4(&r);
+        let w: Crw = v_reg(
+            [&r.claim_id, &cid, s, c, cs, ab],
+            r.kind,
+            r.dependencies.len(),
+        )
+        .map_err(ce)?;
         self.records
-            .insert(r.claim_id, (r, ClaimProvenance::DeclarativeDisplayOnly));
+            .insert(w.claim_id(), (r, ClaimProvenance::DeclarativeDisplayOnly));
         Ok(())
     }
     pub fn require_release_kernel(&self, s: B3, c: B3, cs: B3, ab: B3) -> CRes<JoinedKernelClaim> {
-        let flt = |k, chk_ab: bool| -> Vec<_> {
+        use {ClaimKind as K, ClaimProvenance as P, JStep as Js};
+        let tgt = [&s, &c, &cs, &ab];
+        let flt = |k, f| -> Vec<_> {
             self.records
                 .values()
-                .filter(|(r, _)| {
-                    r.kind == k
-                        && r.spec_id == s
-                        && r.contract_id == c
-                        && r.canonical_ssa_blake3 == cs
-                        && (!chk_ab || r.artifact_blake3 == ab)
-                })
+                .filter(|(r, _)| flt_rec([r.kind, k], ids4(r), tgt, f))
                 .collect()
         };
-        let (brs, sps) = (
-            flt(ClaimKind::ByteRefinement, true),
-            flt(ClaimKind::SourceProperty, false),
-        );
-        ensure_err!(!brs.is_empty(), cerr(EBR, "br"));
-        ensure_err!(!sps.is_empty(), cerr(ESP, "sp"));
-        let (mut meta_ok, mut thm_ok, mut fb) = (false, false, None);
-        for &(br, bp) in &brs {
+        let (brs, sps) = (flt(K::ByteRefinement, true), flt(K::SourceProperty, false));
+        v_nonempty(brs.len(), sps.len()).map_err(ce)?;
+        let (mut scan, mut hit) = (JScan::new(), None);
+        'scan: for &(br, bp) in &brs {
             let ct = br
                 .composition_theorem
                 .as_deref()
                 .map(str::trim)
                 .filter(|x| !x.is_empty());
             for &(sp, spp) in &sps {
-                let res = validate_claim_registry_join_pair(&ClaimJoinPairInput {
-                    br_kind: br.kind.to_core(),
-                    sp_kind: sp.kind.to_core(),
-                    target_spec_id: s,
-                    target_contract_id: c,
-                    target_canonical_ssa_blake3: cs,
-                    target_artifact_blake3: ab,
-                    br_spec_id: br.spec_id,
-                    br_contract_id: br.contract_id,
-                    br_canonical_ssa_blake3: br.canonical_ssa_blake3,
-                    br_artifact_blake3: br.artifact_blake3,
-                    sp_spec_id: sp.spec_id,
-                    sp_contract_id: sp.contract_id,
-                    sp_canonical_ssa_blake3: sp.canonical_ssa_blake3,
-                    br_abi_id: br.abi_id,
-                    sp_abi_id: sp.abi_id,
-                    entry_symbol_matches: br.entry_symbol == sp.entry_symbol,
-                    sp_observation_model_nonempty: !sp.observation_model.trim().is_empty(),
-                    br_observation_model_nonempty: !br.observation_model.trim().is_empty(),
-                    has_nonempty_composition_theorem: ct.is_some(),
-                    assumptions_match: br.assumptions == sp.assumptions,
-                    br_provenance: bp.to_core(),
-                    sp_provenance: spp.to_core(),
-                });
-                match (res, ct) {
-                    (Ok(cp), Some(t)) => {
-                        (meta_ok, thm_ok) = (true, true);
-                        let prov = ClaimProvenance::from_core(cp);
-                        let j = JoinedKernelClaim {
-                            source_property_claim_id: sp.claim_id,
-                            byte_refinement_claim_id: br.claim_id,
-                            entry_symbol: br.entry_symbol.clone(),
-                            spec_id: s,
-                            contract_id: c,
-                            abi_id: br.abi_id,
-                            canonical_ssa_blake3: cs,
-                            artifact_blake3: ab,
-                            source_observation_model: sp.observation_model.clone(),
-                            target_observation_model: br.observation_model.clone(),
-                            composition_theorem: t.into(),
-                            provenance: prov,
-                        };
-                        if prov == ClaimProvenance::CheckerReplayed {
-                            return Ok(j);
-                        }
-                        fb.get_or_insert(j);
+                let st = validate_claim_registry_join_pair(
+                    &mut scan,
+                    [br.kind, sp.kind],
+                    [*bp, *spp],
+                    tgt,
+                    ids4(br),
+                    [&sp.spec_id, &sp.contract_id, &sp.canonical_ssa_blake3],
+                    [&br.abi_id, &sp.abi_id],
+                    [
+                        br.entry_symbol == sp.entry_symbol,
+                        !sp.observation_model.trim().is_empty(),
+                        !br.observation_model.trim().is_empty(),
+                        ct.is_some(),
+                        br.assumptions == sp.assumptions,
+                    ],
+                );
+                if let (Js::JoinedCheckerReplayed | Js::JoinedDeclarativeFallback, Some(t)) =
+                    (st, ct)
+                {
+                    if st == Js::JoinedCheckerReplayed {
+                        hit = Some((br, sp, t, P::CheckerReplayed));
+                        break 'scan;
                     }
-                    (Ok(_), None) | (Err(ClaimJoinPairError::MissingCompositionTheorem), _) => {
-                        meta_ok = true
-                    }
-                    (Err(ClaimJoinPairError::ClaimAssumptionMismatch), _) => {
-                        (meta_ok, thm_ok) = (true, true)
-                    }
-                    (Err(_), _) => {}
+                    hit.get_or_insert((br, sp, t, P::DeclarativeDisplayOnly));
                 }
             }
         }
-        fb.ok_or_else(|| {
-            cerr(
-                if !meta_ok {
-                    EMM
-                } else if !thm_ok {
-                    ECT
-                } else {
-                    EAM
-                },
-                "join",
-            )
+        let bid = hit.map_or([0; 32], |(b, _, _, _)| b.claim_id);
+        let w: Crw = scan.finalize(&bid, &s, &c, &cs, &ab).map_err(ce)?;
+        debug_assert!(w.is_joined_kernel());
+        let (br, sp, t, provenance) = hit.ok_or_else(|| ce(Cce::ClaimMetadataMismatch))?;
+        Ok(JoinedKernelClaim {
+            source_property_claim_id: sp.claim_id,
+            byte_refinement_claim_id: br.claim_id,
+            entry_symbol: br.entry_symbol.clone(),
+            spec_id: s,
+            contract_id: c,
+            abi_id: br.abi_id,
+            canonical_ssa_blake3: cs,
+            artifact_blake3: ab,
+            source_observation_model: sp.observation_model.clone(),
+            target_observation_model: br.observation_model.clone(),
+            composition_theorem: t.into(),
+            provenance,
         })
     }
     pub fn render_vault_claim_table(&self) -> S {
-        use std::fmt::Write as _;
-        let mut out = S::new();
-        for kind in ClaimKind::all() {
-            let _ = writeln!(
-                out,
-                "=== {}\n\n|===\n| Claim ID | Entry Symbol | Observation Model | \
-                 Composition Theorem | Provenance | Proposition | Checker Closure | Assumptions",
-                kind.tag()
-            );
-            for (r, p) in self.records.values().filter(|(r, _)| r.kind == kind) {
-                let ct = r
-                    .composition_theorem
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("none");
-                let ax = if r.assumptions.is_empty() {
-                    S::from("none")
-                } else {
-                    r.assumptions.join("; ")
-                };
-                let _ = writeln!(
-                    out,
-                    "| `{}` | `{}` | `{}` | `{}` | `{}` | {} | `{}` | {}",
-                    crate::pqc_lms::encode_hex(&r.claim_id[..8]),
-                    r.entry_symbol,
-                    r.observation_model,
-                    ct,
-                    p.tag(),
-                    r.proposition,
-                    r.checker_closure,
-                    ax
+        let mut out = Vec::new();
+        for k in ClaimKind::all() {
+            out.extend_from_slice(kind_hdr(k).as_bytes());
+            for (r, p) in self.records.values().filter(|(r, _)| r.kind == k) {
+                let f5 = [
+                    &r.entry_symbol,
+                    &r.observation_model,
+                    &r.proposition,
+                    &r.checker_closure,
+                ]
+                .map(S::as_bytes);
+                let f5 = [f5[0], f5[1], p.tag().as_bytes(), f5[2], f5[3]];
+                let (ax, ct): (Vec<_>, _) = (
+                    r.assumptions.iter().map(S::as_bytes).collect(),
+                    r.composition_theorem.as_deref().map(str::as_bytes),
                 );
+                let o = out.len();
+                out.resize(o + row_len(f5, ct, &ax), 0);
+                let _ = fmt_row(&r.claim_id, f5, ct, &ax, &mut out[o..]);
             }
-            out.push_str("|===\n\n");
+            out.extend_from_slice(b"|===\n\n");
         }
-        out
+        S::from_utf8(out).unwrap_or_default()
     }
 }
