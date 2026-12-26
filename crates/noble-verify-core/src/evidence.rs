@@ -1,52 +1,16 @@
 #![forbid(unsafe_code)]
 use crate::{
-    lean_kernel_nostd::BinaryDeltaKernelReport as Bd, ports::CheckedExportReceipt as Cr,
-    pqc_lms::ct_root_eq as ceq, recipe::*, resource_bound::*,
+    lean_kernel_nostd::BinaryDeltaKernelReport as Bd, ports::CheckedExportReceipt as Cr, recipe::*,
+    resource_bound::*,
 };
 use noble_pcc_elf_core::admission_core::*;
-pub_strs!(
-    EXECUTION_MODEL_DIGEST_DOMAIN => D_EM = "noble-execution-model-digest/v1",
-    ADMISSION_CAPABILITY_DIGEST_DOMAIN => D_AC = "noble-admission-capability-digest/v1",
-    ADMISSION_SLOT_BINDING_DIGEST_DOMAIN => D_SB = "noble-admission-slot-binding-digest/v1",
-    CALLABLE_CALLEE_WITNESS_DIGEST_DOMAIN => D_CW = "noble-callable-callee-witness-digest/v1",
-    VERIFIED_THEOREM_REF_EXPORT_DOMAIN => D_VX = "noble-verified-theorem-ref-export/v1",
-    VERIFIED_THEOREM_REF_DELTA_DOMAIN => D_VD = "noble-verified-theorem-ref-delta/v1",
-);
-pub_codes!(
-    E_ADAPTER_ZEROED_STACK_ASSUMPTION => ZS,
-    E_ADAPTER_VACUOUS_ENTRY_PRECONDITION => VP,
-    E_ADAPTER_UNCONSTRAINED_RESOURCE_OBSERVER => UR,
-    E_ADAPTER_WIDENED_GUARANTEE => WD,
-    E_ADMISSION_BOUND_REQUIRED => BR,
-    E_ADMISSION_MODEL_ONLY_NOT_ADMITTED => MO,
-    E_ADMISSION_STATEMENT_NOT_CONSUMER_OWNED => SC,
-    E_ADMISSION_CHECKER_DIGEST_MISMATCH => CM,
-    E_ADMISSION_MISSING_RETURN_VALUE => RV,
-    E_ADMISSION_MISSING_ACCESS_SAFETY => AS,
-    E_ADMISSION_MISSING_ABI_RESTORATION => AB,
-    E_ADMISSION_MISSING_TERMINATION => TM,
-    E_ADMISSION_MISSING_SPEC_AGREEMENT => SA,
-    E_ADMISSION_SPEC_ID_MISMATCH => SI,
-    E_ADMISSION_INCOMPLETE_FINAL_MEMORY => FM,
-    E_ADMISSION_MISSING_LEAKAGE_POLICY => LP,
-    E_ADMISSION_LEAKAGE_POLICY_MISMATCH => LM,
-    E_ADMISSION_PROFILE_TOO_WEAK_FOR_CALLEE => PW,
-    E_EVIDENCE_BOUND_MODEL_MISMATCH => BM,
-    E_EVIDENCE_STACK_BOUND_WRONG_UNIT => SU,
-    E_EVIDENCE_INVALID_IDENTIFIER => ID,
-    E_THEOREM_REF_INVALID => TI,
-    E_THEOREM_REF_UNVERIFIED_REPLAY => UP,
-    E_ADMISSION_UNTRUSTED_BRIDGE => UB,
-    E_ADMISSION_BRIDGE_PROPERTY_NOT_TRANSFERRED => BP,
-    E_ADMISSION_BOUNDED_DOMAIN_REJECTED => BD,
-    E_POLICY_CHECKER_DIGEST_REQUIRED => CR,
-    E_ADMISSION_STACK_BOUND_MODEL_MISMATCH => SM,
-);
+pub use noble_pcc_elf_core::tcb_parsers::evidence_admit_core::*;
+pub type ProofScope = CoreEvidenceProofScope;
 define_coded_error!(AdmissionPolicyError);
 use {
     AdapterSoundnessMeta as Am, AdmissionCapability as Ac, AdmissionPolicyError as E,
-    AdmittedTargetModel as At, BridgeTransferredProperty as Bp, BridgedSourceModel as Bs,
-    CallerVisibleMemoryObligations as Cm, ConsumerAdmissionPolicy as Cp,
+    AdmittedTargetModel as At, BorrowedTheoremRef as Btr, BridgeTransferredProperty as Bp,
+    BridgedSourceModel as Bs, CallerVisibleMemoryObligations as Cm, ConsumerAdmissionPolicy as Cp,
     ConsumerAuthorityToken as Ca, EntryPreconditionWitness as Ew, EstablishedProperties as Ep,
     EvidenceIdentities as Ei, ExecutionModel as Em, LeakagePolicyEvidence as Lp,
     LeakagePolicyKind as Lk, ProjectionChoice as Pc, ProofScope as Sc, PropertyProjection as Pp,
@@ -58,24 +22,12 @@ use {
 type R<T = ()> = Result<T, E>;
 sealed_record! {
     #[derive(PartialOrd, Ord, Hash)]
-    pub struct TheoremRef(
-        0 ref module: String => str,
-        1 ref theorem_name: String => str,
-        2 copy statement_blake3: B3,
-    )
-}
-impl Hi for Tr {
-    fn hi(&self, h: &mut H) {
-        h.lss(&[&self.0, &self.1]).u(&self.2);
-    }
+    pub struct TheoremRef(0 ref module: String => str, 1 ref theorem_name: String => str, 2 copy statement_blake3: B3)
 }
 impl Tr {
     pub fn new(m: impl Into<String>, tn: impl Into<String>, sb: B3) -> R<Self> {
         let (a, b) = (m.into(), tn.into());
-        ck!(
-            nz32(&sb) && is_ascii_graphic_ident(&a) && is_ascii_graphic_ident(&b),
-            TI
-        );
+        verify_theorem_ref_fields(a.as_bytes(), b.as_bytes(), &sb).map_err(E::ke)?;
         Ok(Self(a, b, sb))
     }
     pub fn from_checked_export(r: &Cr, m: &str) -> R<Self> {
@@ -84,27 +36,13 @@ impl Tr {
     pub fn from_binary_delta_report(r: &Bd, m: &str, s: B3) -> R<Self> {
         Ok(Vt::from_binary_delta_report(r, m, s)?.theorem_ref)
     }
-}
-fn vtr_mk(
-    d: U,
-    t: U,
-    a: &B3,
-    b: &B3,
-    dom: &str,
-    m: &str,
-    n: &str,
-    sb: B3,
-    f: impl FnOnce(&mut H),
-) -> R<Vt> {
-    ck!(d != 0 && t != 0 && nz32(a) && nz32(b), UP);
-    let theorem_ref = Tr::new(m, n, sb)?;
-    let mut h = H::dom(dom);
-    f(&mut h);
-    let replay_digest_blake3 = h.hi(&theorem_ref).fin();
-    Ok(Vt {
-        theorem_ref,
-        replay_digest_blake3,
-    })
+    pub(crate) fn b(&self) -> Btr<'_> {
+        Btr {
+            module: &self.0,
+            theorem_name: &self.1,
+            statement_blake3: self.2,
+        }
+    }
 }
 /// ```compile_fail,E0451
 /// use noble_verify_core::*;
@@ -122,32 +60,40 @@ pub struct VerifiedTheoremRef {
 }
 impl Vt {
     pub fn from_checked_export(r: &Cr, m: &str) -> R<Self> {
-        let (eb, tb, cd, ct) = (
-            r.export_blake3(),
-            r.theorem_type_blake3(),
+        let (rd, w) = verify_and_hash_export_theorem_ref_core(
             r.checked_decls(),
             r.checked_theorems(),
-        );
-        vtr_mk(cd, ct, &eb, &tb, D_VX, m, r.theorem_name(), tb, |h| {
-            h.bs(&[&eb, &tb]).u64s(&[cd as u64, ct as u64]);
+            &r.export_blake3(),
+            &r.theorem_type_blake3(),
+            m.as_bytes(),
+            r.theorem_name().as_bytes(),
+        )
+        .map_err(E::ke)?;
+        Ok(Self {
+            theorem_ref: Tr(m.into(), r.theorem_name().into(), w.statement_blake3()),
+            replay_digest_blake3: rd,
         })
     }
     pub fn from_binary_delta_report(r: &Bd, m: &str, s: B3) -> R<Self> {
-        let (bb, db) = (r.base_closure_blake3(), r.delta_payload_blake3());
-        let (root, mc) = r.target_root().zip(r.meaning_closure_blake3()).ek(UP)?;
-        vtr_mk(
+        let (root, mc) = r
+            .target_root()
+            .zip(r.meaning_closure_blake3())
+            .ek(E_THEOREM_REF_UNVERIFIED_REPLAY)?;
+        let (rd, w) = verify_and_hash_delta_theorem_ref_core(
             r.delta_checked_decls(),
             r.delta_checked_theorems(),
-            &bb,
-            &db,
-            D_VD,
-            m,
-            root,
-            s,
-            |h| {
-                h.bs(&[&bb, &db, &mc, &s]);
-            },
+            &r.base_closure_blake3(),
+            &r.delta_payload_blake3(),
+            &mc,
+            &s,
+            m.as_bytes(),
+            root.as_bytes(),
         )
+        .map_err(E::ke)?;
+        Ok(Self {
+            theorem_ref: Tr(m.into(), root.into(), w.statement_blake3()),
+            replay_digest_blake3: rd,
+        })
     }
     cim! {
         s;
@@ -160,51 +106,17 @@ delegate_getters!(VerifiedTheoremRef => theorem_ref {
     fn theorem_name: &str,
     const statement_blake3: B3,
 });
-der_eq! {
-    pub enum PropertyStatus<T> {
-        Established(T),
-        NotEstablished,
-    }
-}
-impl<T> PS<T> {
-    cim! {
-        s;
-        ok() -> B => matches!(s, Self::Established(_));
-        pub is_established() -> B => s.ok();
-    }
-    im!(s; pub as_established() -> O<&T> => match s { Self::Established(v) => Some(v), Self::NotEstablished => None });
-    fn proj(&self, c: Pc) -> Self
-    where
-        T: Clone,
-    {
-        if c == Pc::Keep {
-            self.clone()
-        } else {
-            Self::NotEstablished
-        }
-    }
-}
 macro_rules! def_mem_obligations {
     ($($f:ident : $i:literal),+ $(,)?) => {
-        der_eq! {
-            pub struct CallerVisibleMemoryObligations {
-                $(pub $f: PS<Tr>,)+
-                pub stack_bound: PS<Pb>,
-            }
-        }
+        der_eq! { pub struct CallerVisibleMemoryObligations { $(pub $f: PS<Tr>,)+ pub stack_bound: PS<Pb> } }
         impl Cm {
-            pub const fn none_established() -> Self {
-                Self { $($f: PS::NotEstablished,)+ stack_bound: PS::NotEstablished }
-            }
+            pub const fn none_established() -> Self { Self { $($f: PS::NotEstablished,)+ stack_bound: PS::NotEstablished } }
             im! {
                 s;
-                fields() -> [(&'static str, &PS<Tr>); 6] => {
-                    let Self { $($f,)+ stack_bound: _ } = s;
-                    [$((stringify!($f), $f),)+]
-                };
+                fields() -> [&PS<Tr>; 6] => { let Self { $($f,)+ stack_bound: _ } = s; [$($f,)+] };
                 proj(cs: &[Pc]) -> Self => {
                     let Self { $($f,)+ stack_bound } = s;
-                    Self { $($f: $f.proj(cs[$i]),)+ stack_bound: stack_bound.proj(cs[6]) }
+                    Self { $($f: $f.clone().project_choice(cs[$i]),)+ stack_bound: stack_bound.clone().project_choice(cs[6]) }
                 };
             }
         }
@@ -218,223 +130,52 @@ def_mem_obligations!(
     return_slot_integrity: 4,
     region_frame_disjointness: 5,
 );
-macro_rules! def_projection {
-    ($($f:ident),+ $(,)?) => {
-        der_c! {
-            pub struct PropertyProjection {
-                $(pub $f: Pc,)+
-            }
-        }
-        impl Pp {
-            pub const fn keep_all() -> Self {
-                Self { $($f: Pc::Keep,)+ }
-            }
-            fn arr(self) -> [Pc; 14] {
-                let Self { $($f,)+ } = self;
-                [$($f,)+]
-            }
-        }
-    };
-}
-def_projection!(
-    return_value,
-    final_memory_output_bytes,
-    final_memory_preservation,
-    final_memory_private_frame,
-    final_memory_stack_safety,
-    final_memory_return_slot,
-    final_memory_region_disjointness,
-    final_memory_stack_bound,
-    spec_agreement,
-    termination,
-    execution_bound,
-    access_safety,
-    abi_restoration,
-    leakage,
-);
-pub_tup! {
+pub_structs! {
     pub struct SpecAgreementEvidence { spec_id: B3, behavioral_spec_ref: Tr }
     pub struct LeakagePolicyEvidence { policy: Lk, theorem_ref: Tr }
-    pub struct AdapterSoundnessMeta {
-        stack_mem_initial: Si,
-        entry_precondition: Ew,
-        resource_observer: Rk,
-    }
+    pub struct AdapterSoundnessMeta { stack_mem_initial: Si, entry_precondition: Ew, resource_observer: Rk }
+}
+pub_tup! {
     pub struct EstablishedProperties {
-        return_value: PS<Tr>,
-        final_memory: Cm,
-        spec_agreement: PS<Sa>,
-        termination: PS<Tr>,
-        execution_bound: Rv,
-        access_safety: PS<Tr>,
-        abi_restoration: PS<Tr>,
-        leakage: O<Lp>,
+        return_value: PS<Tr>, final_memory: Cm, spec_agreement: PS<Sa>, termination: PS<Tr>,
+        execution_bound: Rv, access_safety: PS<Tr>, abi_restoration: PS<Tr>, leakage: O<Lp>,
     }
     pub struct EvidenceIdentities {
-        kernel_name: String,
-        artifact_blake3: B3,
-        source_ssa_blake3: B3,
-        spec_id: O<B3>,
-        checker_digest: B3,
-        statement_authority: Ca,
+        kernel_name: String, artifact_blake3: B3, source_ssa_blake3: B3,
+        spec_id: O<B3>, checker_digest: B3, statement_authority: Ca,
     }
     pub struct ConsumerAdmissionPolicy {
-        admitted_models: S<At>,
-        trusted_bridges: S<Tb>,
-        required_pinned_spec_id: O<B3>,
-        required_leakage_policy: O<Lk>,
-        required_checker_digest: B3,
-        allow_bounded_domain: B,
-        allowed_bounded_domain: O<u64>,
-    }
-}
-impl Hi for Sa {
-    fn hi(&self, h: &mut H) {
-        let (id, b) = self.tup();
-        h.u(id).hi(b);
-    }
-}
-impl Hi for Lp {
-    fn hi(&self, h: &mut H) {
-        let (p, t) = self.tup();
-        h.hl(p.as_str(), t);
-    }
-}
-impl Hi for Cm {
-    fn hi(&self, h: &mut H) {
-        for (l, p) in self.fields() {
-            hp(h, l.as_bytes(), p);
-        }
-        h.u(b"stack_bound")
-            .oh(self.sb().map(Pb::digest_blake3).as_ref());
+        admitted_models: S<At>, trusted_bridges: S<Tb>, required_pinned_spec_id: O<B3>,
+        required_leakage_policy: O<Lk>, required_checker_digest: B3,
+        allow_bounded_domain: B, allowed_bounded_domain: O<u64>,
     }
 }
 impl Cm {
     im! {
         s;
         sb() -> O<&Pb> => s.stack_bound.as_established();
-        pub validate_units() -> R => { ck!(s.sb().is_none_or(|b| b.unit() == ResourceUnit::StackBytes), SU); Ok(()) };
-        ok() -> R => {
-            s.validate_units()?;
-            ck!(s.fields().iter().all(|(_, p)| p.ok()) && s.stack_bound.ok(), FM);
-            Ok(())
-        };
+        unit_ok() -> B => s.sb().is_none_or(|b| b.unit() == ResourceUnit::StackBytes);
+        pub validate_units() -> R => verify_caller_visible_mem_core(s.unit_ok(), false, false, false).map_err(E::ke);
+        ok() -> R => verify_caller_visible_mem_core(
+            s.unit_ok(), s.fields().iter().all(|p| p.is_established()), s.stack_bound.is_established(), true
+        ).map_err(E::ke);
         pub check_complete_for_callable_callee() -> R => s.ok();
     }
 }
-str_enum! {
-    pub enum LeakagePolicyKind {
-        ConstantTimeControlAndAddress => "ct_control_and_address",
-        ConstantTimeFullMicroarchFence => "ct_full_microarch_fence",
-    }
-}
-impl Lk {
-    cim!(val s; pub(crate) observer_and_rank() -> (u8, u8) => match s {
-        Self::ConstantTimeControlAndAddress => (1, 1),
-        Self::ConstantTimeFullMicroarchFence => (2, 2),
-    });
-}
-der_c! {
-    pub enum StackInitialStateAssumption { ArbitraryStackMem0, Zeroed }
-    pub enum ResourceObserverKind { ConcreteComputable, ExistentialPeakOrSteps }
-    pub enum ProjectionChoice { Keep, Drop }
-    enum AuthorityKind { ConsumerOwned, UntrustedExternal }
-}
-der_eq! {
-    pub enum EntryPreconditionWitness {
-        Inhabited(Tr),
-        UnverifiedOrVacuous,
-    }
-}
-impl Hi for Am {
-    fn hi(&self, h: &mut H) {
-        let (sm, ep, ro) = self.tup();
-        let o = match ep {
-            Ew::Inhabited(t) => Some(t),
-            Ew::UnverifiedOrVacuous => None,
-        };
-        h.fl(*sm == Si::ArbitraryStackMem0)
-            .oh(o)
-            .fl(*ro == Rk::ConcreteComputable);
-    }
-}
+der_c! { enum AuthorityKind { ConsumerOwned, UntrustedExternal } }
+der_eq! { pub enum EntryPreconditionWitness { Inhabited(Tr), UnverifiedOrVacuous } }
 impl Am {
-    im!(s; pub validate() -> R => {
-        let (sm, ep, ro) = s.tup();
-        ck!(*sm != Si::Zeroed, ZS);
-        ck!(*ep != Ew::UnverifiedOrVacuous, VP);
-        ck!(*ro != Rk::ExistentialPeakOrSteps, UR);
-        Ok(())
-    });
-}
-impl Hi for Ep {
-    fn hi(&self, h: &mut H) {
-        let (rv, fm, sa, tm, eb, as_, ab, lk) = self.tup();
-        hp(h, b"return_value", rv);
-        h.hi(fm).u(b"spec_agreement").oh(sa.as_established());
-        hp(h, b"termination", tm);
-        h.u(b"execution_bound")
-            .oh(eb.as_proven().map(Pb::digest_blake3).as_ref());
-        hp(h, b"access_safety", as_);
-        hp(h, b"abi_restoration", ab);
-        h.u(b"leakage").oh(lk.as_ref());
-    }
-}
-str_enum! {
-    pub enum BridgedSourceModel { NobleRegionMachine => "noble_region_machine" }
-}
-str_enum! {
-    pub enum AdmittedTargetModel {
-        X86_64StoreWorld => "x86_64_store_world",
-        X86_64RegAllocLinked => "x86_64_regalloc_linked",
-        X86_64NativeAdmitted => "x86_64_native_admitted",
-    }
-}
-str_enum! {
-    pub enum BridgeTransferredProperty {
-        ReturnValue => "return_value",
-        AccessSafety => "access_safety",
-        AbiRestoration => "abi_restoration",
-        Termination => "termination",
-        SpecAgreement => "spec_agreement",
-        FinalMemory => "final_memory",
-        ResourceAccounting => "resource_accounting",
-        Leakage => "leakage",
-    }
-}
-impl Bp {
-    cim!(val s; bit() -> u32 => [
-        PROP_RETURN_VALUE, PROP_ACCESS_SAFETY, PROP_ABI_RESTORATION, PROP_TERMINATION,
-        PROP_SPEC_AGREEMENT, PROP_FINAL_MEMORY, PROP_RESOURCE_ACCOUNTING, PROP_LEAKAGE,
-    ][s as U]);
-    pub const fn required_for_profile(p: Rp) -> &'static [Self] {
-        use Bp::*;
-        const ALL: [Bp; 8] = [
-            ReturnValue,
-            AccessSafety,
-            AbiRestoration,
-            Termination,
-            ResourceAccounting,
-            SpecAgreement,
-            FinalMemory,
-            Leakage,
-        ];
-        ALL.split_at(5 + p as U).0
-    }
+    im!(s; pub validate() -> R => verify_adapter_soundness_core(
+        s.stack_mem_initial, s.entry_precondition != Ew::UnverifiedOrVacuous, s.resource_observer
+    ).map_err(E::ke));
 }
 sealed_record! {
     #[derive(PartialOrd, Ord, Hash)]
-    pub struct TrustedBridgeRule(
-        0 copy source_model: Bs,
-        1 copy target_model: At,
-        2 copy bridge_theorem_digest: B3,
-        3 ref transferred_properties: S<Bp>,
-    )
+    pub struct TrustedBridgeRule(0 copy source_model: Bs, 1 copy target_model: At, 2 copy bridge_theorem_digest: B3, 3 ref transferred_properties: S<Bp>)
 }
 impl Tb {
     pub fn new(s: Bs, t: At, d: B3, ps: S<Bp>) -> R<Self> {
-        ck!(nz32(&d), TI);
-        ck!(!ps.is_empty(), BP);
+        verify_trusted_bridge_rule_core(&d, ps.len()).map_err(E::ke)?;
         Ok(Self(s, t, d, ps))
     }
     pub fn full_transfer(s: Bs, t: At, d: B3) -> R<Self> {
@@ -452,88 +193,51 @@ impl Tb {
         s;
         pub transfers(p: Bp) -> B => s.3.contains(&p);
         pub matches_bridge(src: Bs, tgt: At, thm: &Tr) -> B => {
-            let Self(sm, tm, d, _) = s;
-            *sm == src && *tm == tgt && nz32(d) && *d == thm.2
+            s.0 == src && s.1 == tgt && is_digest32_nonzero(&s.2) && s.2 == thm.2
         };
     }
 }
 der_eq! {
     pub enum ExecutionModel {
-        NobleRegionMachine,
-        X86_64StoreWorld,
-        X86_64RegAllocLinked,
-        X86_64NativeAdmitted,
-        BridgedToAdmitted {
-            source_model: Bs,
-            target_model: At,
-            bridge_theorem: Tr,
-        },
+        NobleRegionMachine, X86_64StoreWorld, X86_64RegAllocLinked, X86_64NativeAdmitted,
+        BridgedToAdmitted { source_model: Bs, target_model: At, bridge_theorem: Tr },
     }
 }
 impl Em {
     cim! {
         s;
-        split() -> (O<At>, O<(Bs, At, &Tr)>) => {
-            use Em::*;
-            match s {
-                NobleRegionMachine => (None, None),
-                X86_64StoreWorld => (Some(At::X86_64StoreWorld), None),
-                X86_64RegAllocLinked => (Some(At::X86_64RegAllocLinked), None),
-                X86_64NativeAdmitted => (Some(At::X86_64NativeAdmitted), None),
-                BridgedToAdmitted { source_model: a, target_model: t, bridge_theorem: b } => (None, Some((*a, *t, b))),
-            }
+        split() -> (O<At>, O<(Bs, At, &Tr)>) => match s {
+            Self::NobleRegionMachine => (None, None),
+            Self::X86_64StoreWorld => (Some(At::X86_64StoreWorld), None),
+            Self::X86_64RegAllocLinked => (Some(At::X86_64RegAllocLinked), None),
+            Self::X86_64NativeAdmitted => (Some(At::X86_64NativeAdmitted), None),
+            Self::BridgedToAdmitted { source_model: a, target_model: t, bridge_theorem: b } => (None, Some((*a, *t, b))),
         };
         bridged() -> O<(Bs, At, &Tr)> => s.split().1;
-        pub label() -> &'static str => match s.eam() { Some(t) => t.as_str(), None => "noble_region_machine" };
+        pub label() -> &'static str => execution_model_label_core(s.eam());
         pub is_model_only() -> B => matches!(s, Self::NobleRegionMachine);
-        pub as_direct_bridged_source() -> O<Bs> => if s.is_model_only() { Some(Bs::NobleRegionMachine) } else { None };
+        pub as_direct_bridged_source() -> O<Bs> => execution_model_direct_source_core(s.is_model_only());
         pub as_direct_admitted_target() -> O<At> => s.split().0;
         pub(crate) eam() -> O<At> => match s.split() { (Some(t), _) | (_, Some((_, t, _))) => Some(t), _ => None };
         pub effective_admitted_model() -> O<At> => s.eam();
     }
     im! {
         s;
-        matches_structural(o: &Self, src: B) -> B => match s.bridged() {
-            Some((_, t, _)) => (src || !o.is_model_only())
-                && (o == s || o.split().0 == Some(t) || (src && o.is_model_only())),
-            None => s == o,
-        };
-        matches_model(m: &Self, tb: O<&Tb>, stk: B) -> B => {
-            let ok = s.bridged().is_none_or(|(a, t, b)| tb.is_some_and(|r| {
+        compat(o: &Self, src: B, tb: O<&Tb>, b_chk: B, stk: B) -> B => {
+            let b_ok = !b_chk || s.bridged().is_none_or(|(a, t, b)| tb.is_some_and(|r| {
                 r.matches_bridge(a, t, b) && r.transfers(Bp::ResourceAccounting) && (!stk || r.transfers(Bp::FinalMemory))
             }));
-            ok && s.matches_structural(m, !stk)
+            check_execution_model_compat_core(
+                s.bridged().is_some(), s.bridged().map_or(0, |(_, t, _)| t.digest_tag()),
+                o.is_model_only(), o.split().0.map_or(0, At::digest_tag), s == o, src, b_ok, stk,
+            )
         };
-        pub matches_bound_model(o: &Self, tb: O<&Tb>) -> B => s.matches_model(o, tb, false);
-        pub matches_stack_bound_model(o: &Self, tb: O<&Tb>) -> B => s.matches_model(o, tb, true);
-        pub digest_blake3() -> B3 => {
-            let mut h = H::dom(D_EM);
-            match s.split() {
-                (_, Some((a, t, b))) => h.b(4).css(&[a.as_str(), t.as_str()]).hi(b).fin(),
-                (d, None) => h.b(d.map_or(0, |t| t as u8 + 1)).fin(),
-            }
+        pub matches_bound_model(o: &Self, tb: O<&Tb>) -> B => s.compat(o, true, tb, true, false);
+        pub matches_stack_bound_model(o: &Self, tb: O<&Tb>) -> B => s.compat(o, true, tb, true, true);
+        pub digest_blake3() -> B3 => match s.split() {
+            (_, Some((a, t, b))) => compute_execution_model_digest_core(0, true, a.as_str(), t.as_str(), &b.0, &b.1, &b.2),
+            (d, None) => compute_execution_model_digest_core(d.map_or(0, At::digest_tag), false, "", "", "", "", &[0u8; 32]),
         };
-    }
-}
-der_c! {
-    #[derive(PartialOrd, Ord, Hash)]
-    pub enum ProofScope {
-        UnboundedSymbolic,
-        BoundedDomain { max_input_measure: u64 },
-    }
-}
-impl Hi for Sc {
-    fn hi(&self, h: &mut H) {
-        match *self {
-            Self::UnboundedSymbolic => {
-                h.b(0);
-            }
-            Self::BoundedDomain {
-                max_input_measure: m,
-            } => {
-                h.b(1).u64(m);
-            }
-        }
     }
 }
 /// ```compile_fail,E0451
@@ -545,15 +249,6 @@ pub struct ConsumerAuthorityToken {
     kind: AuthorityKind,
     statement_blake3: [u8; 32],
 }
-impl Hi for Ca {
-    fn hi(&self, h: &mut H) {
-        let Self {
-            kind,
-            statement_blake3: b,
-        } = self;
-        h.fl(*kind == AuthorityKind::ConsumerOwned).u(b);
-    }
-}
 impl Ca {
     pub const fn untrusted_external() -> Self {
         Self {
@@ -562,7 +257,10 @@ impl Ca {
         }
     }
     pub(crate) fn mint_consumer_owned(sb: B3) -> R<Self> {
-        ck!(nz32(&sb), SC);
+        ck!(
+            is_digest32_nonzero(&sb),
+            E_ADMISSION_STATEMENT_NOT_CONSUMER_OWNED
+        );
         Ok(Self {
             kind: AuthorityKind::ConsumerOwned,
             statement_blake3: sb,
@@ -574,51 +272,45 @@ impl Ca {
         pub statement_blake3() -> B3 => s.statement_blake3;
     }
 }
-impl Hi for Ei {
-    fn hi(&self, h: &mut H) {
-        let (k, a, x, sp, c, sa) = self.tup();
-        h.ls(k).bs(&[a, x]).oh(sp.as_ref()).u(c).hi(sa);
-    }
-}
-impl Ei {
-    im!(s; validate() -> R => { ck!(!s.kernel_name.is_empty(), ID); Ok(()) });
-}
 sealed_record! {
     pub struct ResearchEvidence(
-        0 ref identities: Ei,
-        1 ref execution_model: Em,
-        2 copy proof_scope: Sc,
-        3 ref adapter_meta: Am,
-        4 ref properties: Ep,
+        0 ref identities: Ei, 1 ref execution_model: Em, 2 copy proof_scope: Sc,
+        3 ref adapter_meta: Am, 4 ref properties: Ep,
     )
 }
 impl Re {
     pub fn new(i: Ei, em: Em, ps: Sc, am: Am, p: Ep) -> R<Self> {
-        i.validate()?;
-        am.validate()?;
-        p.final_memory.validate_units()?;
-        let ok = |x: O<&Pb>, s| x.is_none_or(|b| em.matches_structural(b.execution_model(), s));
-        ck!(ok(p.execution_bound.as_proven(), true), BM);
-        ck!(ok(p.final_memory.sb(), false), SM);
+        let ok =
+            |x: O<&Pb>, s| x.is_none_or(|b| em.compat(b.execution_model(), s, None, false, false));
+        verify_research_evidence_core(
+            i.kernel_name.len(),
+            am.stack_mem_initial,
+            am.entry_precondition != Ew::UnverifiedOrVacuous,
+            am.resource_observer,
+            p.final_memory.unit_ok(),
+            ok(p.execution_bound.as_proven(), true),
+            ok(p.final_memory.sb(), false),
+        )
+        .map_err(E::ke)?;
         Ok(Self(i, em, ps, am, p))
     }
 }
 pub fn repackage_evidence(src: &Re, p: &Pp, meta: &Am) -> R<Re> {
     meta.validate()?;
     src.3.validate()?;
-    let (a, (rv, fm, sa, tm, eb, as_, ab, lk), k) = (p.arr(), src.4.tup(), Pc::Keep);
+    let (a, (rv, fm, sa, tm, eb, as_, ab, lk), k) = (p.as_choices(), src.4.tup(), Pc::Keep);
     let proj = Ep {
-        return_value: rv.proj(a[0]),
+        return_value: rv.clone().project_choice(a[0]),
         final_memory: fm.proj(&a[1..8]),
-        spec_agreement: sa.proj(a[8]),
-        termination: tm.proj(a[9]),
+        spec_agreement: sa.clone().project_choice(a[8]),
+        termination: tm.clone().project_choice(a[9]),
         execution_bound: if a[10] == k {
             eb.clone()
         } else {
             Rv::NotEstablished
         },
-        access_safety: as_.proj(a[11]),
-        abi_restoration: ab.proj(a[12]),
+        access_safety: as_.clone().project_choice(a[11]),
+        abi_restoration: ab.clone().project_choice(a[12]),
         leakage: lk.clone().filter(|_| a[13] == k),
     };
     verify_repackage_monotone(&src.4, &proj)?;
@@ -627,48 +319,31 @@ pub fn repackage_evidence(src: &Re, p: &Pp, meta: &Am) -> R<Re> {
 pub fn verify_repackage_monotone(src: &Ep, tgt: &Ep) -> R {
     let ((sr, sfm, ss, st, sb, sa, sab, sl), (tr, tfm, ts, tt, tb, ta, tab, tl)) =
         (src.tup(), tgt.tup());
-    [(sr, tr), (st, tt), (sa, ta), (sab, tab)]
+    let (mut pm, mut em) = (0u16, 0u16);
+    for (i, (p, eq)) in [(sr, tr), (st, tt), (sa, ta), (sab, tab)]
         .into_iter()
-        .chain(
-            sfm.fields()
-                .into_iter()
-                .zip(tfm.fields())
-                .map(|(a, b)| (a.1, b.1)),
-        )
-        .try_for_each(|(s, t)| chk_mono(s, t))?;
-    chk_mono(&sfm.stack_bound, &tfm.stack_bound)?;
-    chk_mono(ss, ts)?;
-    ck!(
-        (*tb == Rv::NotEstablished || sb == tb) && (tl.is_none() || sl == tl),
-        WD
-    );
-    Ok(())
-}
-fn chk_mono<T: PartialEq>(s: &PS<T>, t: &PS<T>) -> R {
-    ck!(*t == PS::NotEstablished || s == t, WD);
-    Ok(())
-}
-str_enum! {
-    pub enum ReleaseProfile,
-    parse E,
-    ID,
-    "release profile" {
-        CompilationVerified => "compilation_verified",
-        SpecVerified => "spec_verified",
-        CallableCallee => "callable_callee",
-        SecretHandlingExecution => "secret_handling_execution",
+        .chain(sfm.fields().into_iter().zip(tfm.fields()))
+        .map(|(s, t)| (t.is_established(), s == t))
+        .chain([
+            (
+                tfm.stack_bound.is_established(),
+                sfm.stack_bound == tfm.stack_bound,
+            ),
+            (ts.is_established(), ss == ts),
+            (*tb != Rv::NotEstablished, sb == tb),
+            (tl.is_some(), sl == tl),
+        ])
+        .enumerate()
+    {
+        pm |= u16::from(p) << i;
+        em |= u16::from(eq) << i;
     }
-}
-impl Rp {
-    cim!(val s; to_core() -> CoreReleaseProfile => {
-        use CoreReleaseProfile as C;
-        [C::CompilationVerified, C::SpecVerified, C::CallableCallee, C::SecretHandlingExecution][s as U]
-    });
+    check_monotone_repackage_mask(pm, em).map_err(E::ke)
 }
 impl Cp {
     pub fn strict(cd: B3) -> R<Self> {
         use At::*;
-        ck!(nz32(&cd), CR);
+        ck!(is_digest32_nonzero(&cd), E_POLICY_CHECKER_DIGEST_REQUIRED);
         Ok(Self {
             admitted_models: S::from([
                 X86_64NativeAdmitted,
@@ -688,33 +363,29 @@ impl Cp {
         self
     }
     im!(s; pub mint_verified_authority(sb: B3) -> R<Ca> => {
-        ck!(nz32(&s.required_checker_digest), CR);
+        ck!(is_digest32_nonzero(&s.required_checker_digest), E_POLICY_CHECKER_DIGEST_REQUIRED);
         Ca::mint_consumer_owned(sb)
     });
     pub fn authorize(&self, ev: &Re, profile: Rp) -> R<Ac> {
-        use {CoreExecutionModelKind as CK, CoreProofScope as CS};
         let ((ms, brs, ps, rlp, rc, abd, abv), Re(ids, m, sc, am, pr)) = (self.tup(), ev);
-        let (_, _, _, isp, icd, isa) = ids.tup();
-        ck!(nz32(rc), CR);
-        ids.validate()?;
-        am.validate()?;
-        pr.final_memory.validate_units()?;
-        let tma = m.eam().is_some_and(|t| ms.contains(&t));
-        let (mk, br) = match m.bridged() {
-            Some((s, t, b)) => (
-                CK::BridgedToAdmitted,
-                brs.iter().find(|r| r.matches_bridge(s, t, b)),
-            ),
-            None => (
-                if m.is_model_only() {
-                    CK::ModelOnly
-                } else {
-                    CK::DirectAdmitted
-                },
-                None,
-            ),
-        };
+        let (kn, _, _, isp, icd, isa) = ids.tup();
         let (rv, fm, sa, tm, eb, as_, ab, lk) = pr.tup();
+        let (mk, hlp, ro, eo, rr, er) = verify_authorize_pre_and_leakage_core(
+            rc,
+            kn.len(),
+            am.stack_mem_initial,
+            am.entry_precondition != Ew::UnverifiedOrVacuous,
+            am.resource_observer,
+            fm.unit_ok(),
+            m.bridged().is_some(),
+            m.is_model_only(),
+            lk.as_ref().map(|l| l.policy),
+            *rlp,
+        )
+        .map_err(E::ke)?;
+        let br = m
+            .bridged()
+            .and_then(|(s, t, b)| brs.iter().find(|r| r.matches_bridge(s, t, b)));
         let (hpb, bsv, bmm) = eb.as_proven().map_or((false, 0, false), |b| {
             let e = b.expr();
             let v = e.validate_no_placeholder().map_or(u64::MAX, |()| match *e {
@@ -729,46 +400,43 @@ impl Cp {
                 *isp == Some(s.spec_id) && ps.is_none_or(|p| s.spec_id == p),
             )
         });
-        let (hlp, (eo, er)) = lk
-            .as_ref()
-            .map_or((false, (0, 0)), |l| (true, l.policy.observer_and_rank()));
-        let (ro, rr) = rlp.map_or((eo, 1), Lk::observer_and_rank);
-        admit_policy_decision(&AdmissionPolicyInput {
-            profile: profile.to_core(),
-            checker_digest_nonzero: true,
-            checker_digest_matches: icd == rc,
-            consumer_owned_statement: isa.is_consumer_owned() && nz32(&isa.statement_blake3),
-            proof_scope: match *sc {
-                Sc::UnboundedSymbolic => CS::UnboundedSymbolic,
-                Sc::BoundedDomain { max_input_measure } => CS::BoundedDomain { max_input_measure },
-            },
-            allow_bounded_domain: *abd,
-            allowed_bounded_domain: abv.unwrap_or(0),
-            model_kind: mk,
-            target_model_admitted: tma,
-            bridge_registered: br.is_some(),
-            bridge_transferred_mask: br.map_or(0, |r| r.3.iter().fold(0, |x, p| x | p.bit())),
-            has_proven_bound: hpb,
-            bound_sample_value: bsv,
-            bound_model_matches: bmm,
-            stack_bound_model_matches: fm
-                .sb()
+        let fl = [
+            rv.is_established(),
+            as_.is_established(),
+            ab.is_established(),
+            tm.is_established(),
+            hsa,
+            sim,
+            fm.ok().is_ok(),
+            hlp,
+        ]
+        .iter()
+        .enumerate()
+        .fold(0u8, |a, (i, &b)| a | (u8::from(b) << i));
+        admit_policy_decision(&build_admission_policy_input_core(
+            profile,
+            icd == rc,
+            isa.is_consumer_owned() && is_digest32_nonzero(&isa.statement_blake3),
+            *sc,
+            *abd,
+            abv.unwrap_or(0),
+            mk,
+            m.eam().is_some_and(|t| ms.contains(&t)),
+            br.is_some(),
+            br.map_or(0, |r| r.3.iter().fold(0, |x, p| x | p.bit())),
+            hpb,
+            bsv,
+            bmm,
+            fm.sb()
                 .is_none_or(|sb| m.matches_stack_bound_model(sb.execution_model(), br)),
-            has_return_value: rv.ok(),
-            has_access_safety: as_.ok(),
-            has_abi_restoration: ab.ok(),
-            has_termination: tm.ok(),
-            has_spec_agreement: hsa,
-            spec_id_matches: sim,
-            has_complete_final_memory: fm.ok().is_ok(),
-            has_leakage_policy: hlp,
-            required_leakage_observer: ro,
-            evidence_leakage_observer: eo,
-            required_leakage_rank: rr,
-            evidence_leakage_rank: er,
-        })
+            fl,
+            ro,
+            eo,
+            rr,
+            er,
+        ))
         .map_err(|e| map_core_err(e, fm))?;
-        let proven_bound = eb.as_proven().cloned().ek(BR)?;
+        let proven_bound = eb.as_proven().cloned().ek(E_ADMISSION_BOUND_REQUIRED)?;
         let mut cap = Ac {
             profile,
             identities: ids.clone(),
@@ -779,41 +447,17 @@ impl Cp {
             proven_bound,
             capability_blake3: [0u8; 32],
         };
-        cap.capability_blake3 = H::dom(D_AC).hi(&cap).fin();
+        cap.capability_blake3 = cap.hash_with(ADMISSION_CAPABILITY_DIGEST_DOMAIN, None);
         Ok(cap)
     }
 }
 fn map_core_err(err: AdmissionCoreError, fm: &Cm) -> E {
-    use AdmissionCoreError::*;
-    if err == IncompleteFinalMemory {
+    if err == AdmissionCoreError::IncompleteFinalMemory {
         if let Err(e) = fm.ok() {
             return e;
         }
     }
-    E::ke(match err {
-        CheckerDigestRequired => CR,
-        StatementNotConsumerOwned => SC,
-        CheckerDigestMismatch => CM,
-        BoundedDomainRejected => BD,
-        ModelNotAdmitted => MO,
-        UntrustedBridge => UB,
-        BridgePropertyNotTransferred => BP,
-        BoundModelMismatch => BM,
-        BoundRequired | BoundPlaceholderForbidden | BoundOverflow | PlaceholderSentinel => BR,
-        StackBoundModelMismatch => SM,
-        MissingReturnValue => RV,
-        MissingAccessSafety => AS,
-        MissingAbiRestoration => AB,
-        MissingTermination => TM,
-        MissingSpecAgreement => SA,
-        SpecIdMismatch => SI,
-        IncompleteFinalMemory => FM,
-        MissingLeakagePolicy => LP,
-        LeakageObserverMismatch | LeakagePolicyWeakened | LeakageDeclassificationEscalation => LM,
-    })
-}
-fn hp(h: &mut H, l: &[u8], s: &PS<Tr>) {
-    h.u(l).oh(s.as_established());
+    E::ke(map_admission_core_error_code(err))
 }
 /// ```compile_fail,E0451
 /// use noble_verify_core::*;
@@ -831,17 +475,11 @@ pub struct AdmissionCapability {
     capability_blake3: [u8; 32],
 }
 impl_getters!(AdmissionCapability {
-    copy profile: Rp,
-    ref identities: Ei,
-    ref execution_model: Em,
-    copy proof_scope: Sc,
-    ref adapter_meta: Am,
-    ref properties: Ep,
-    ref proven_bound: Pb,
-    copy capability_blake3: B3,
+    copy profile: Rp, ref identities: Ei, ref execution_model: Em, copy proof_scope: Sc,
+    ref adapter_meta: Am, ref properties: Ep, ref proven_bound: Pb, copy capability_blake3: B3,
 });
-impl Hi for Ac {
-    fn hi(&self, h: &mut H) {
+impl Ac {
+    fn hash_with(&self, dom: &str, pfx: O<B3>) -> B3 {
         let Self {
             profile: p,
             identities: i,
@@ -852,16 +490,44 @@ impl Hi for Ac {
             proven_bound: pb,
             capability_blake3: _,
         } = self;
-        h.ls(p.as_str())
-            .hi(i)
-            .u(&em.digest_blake3())
-            .hi(ps)
-            .hi(am)
-            .hi(pr)
-            .u(&pb.digest_blake3());
+        let (k, a, x, sp, c, sa) = i.tup();
+        let (rv, fm, sa_, tm, eb, as_, ab, lk) = pr.tup();
+        let ep = match &am.entry_precondition {
+            Ew::Inhabited(t) => Some(t.b()),
+            Ew::UnverifiedOrVacuous => None,
+        };
+        fn th(x: &PS<Tr>) -> O<Btr<'_>> {
+            x.as_established().map(Tr::b)
+        }
+        hash_admission_capability_core(
+            dom,
+            pfx,
+            *p,
+            k,
+            a,
+            x,
+            *sp,
+            c,
+            sa.is_consumer_owned(),
+            &sa.statement_blake3,
+            &em.digest_blake3(),
+            *ps,
+            am.stack_mem_initial,
+            ep,
+            am.resource_observer,
+            th(rv),
+            fm.fields().map(th),
+            fm.sb().map(Pb::digest_blake3),
+            sa_.as_established()
+                .map(|s| (s.spec_id, s.behavioral_spec_ref.b())),
+            th(tm),
+            eb.as_proven().map(Pb::digest_blake3),
+            th(as_),
+            th(ab),
+            lk.as_ref().map(|l| (l.policy, l.theorem_ref.b())),
+            &pb.digest_blake3(),
+        )
     }
-}
-impl Ac {
     /// ```compile_fail,E0308
     /// use noble_verify_core::*;
     /// let t: &TheoremRef = todo!();
@@ -877,21 +543,14 @@ impl Ac {
             theorem_ref: tr,
             replay_digest_blake3: rd,
         } = verified_theorem;
-        ck!(
-            nz32(rd) && nz32(&tr.2) && ceq(&tr.2, &e.0.statement_authority.statement_blake3),
-            UP
-        );
+        verify_theorem_replay_authority_match(rd, &tr.2, &e.0.statement_authority.statement_blake3)
+            .map_err(E::ke)?;
         p.authorize(e, rp)
     }
 }
 macro_rules! cap_wrapper {
     ($name:ident, $field:ident, $dom:expr) => {
-        sealed_record! {
-            pub struct $name(
-                0 raw cap: Ac,
-                1 copy $field: B3,
-            )
-        }
+        sealed_record! { pub struct $name(0 raw cap: Ac, 1 copy $field: B3) }
         delegate_getters!($name => 0 {
             const profile: Rp,
             fn identities: &Ei,
@@ -906,28 +565,30 @@ macro_rules! cap_wrapper {
             fn wrap(cap: &Ac) -> Self {
                 Self(
                     cap.clone(),
-                    H::dom($dom).u(&cap.capability_blake3).hi(cap).fin(),
+                    cap.hash_with($dom, Some(cap.capability_blake3)),
                 )
             }
         }
     };
 }
-cap_wrapper!(AdmissionSlotBinding, slot_binding_blake3, D_SB);
+cap_wrapper!(
+    AdmissionSlotBinding,
+    slot_binding_blake3,
+    ADMISSION_SLOT_BINDING_DIGEST_DOMAIN
+);
 impl AdmissionSlotBinding {
     pub fn from_capability(cap: &Ac) -> R<Self> {
         Ok(Self::wrap(cap))
     }
 }
-cap_wrapper!(CallableCalleeWitness, callee_witness_blake3, D_CW);
+cap_wrapper!(
+    CallableCalleeWitness,
+    callee_witness_blake3,
+    CALLABLE_CALLEE_WITNESS_DIGEST_DOMAIN
+);
 impl CallableCalleeWitness {
     pub fn from_capability(cap: &Ac) -> R<Self> {
-        ck!(
-            matches!(
-                cap.profile,
-                Rp::CallableCallee | Rp::SecretHandlingExecution
-            ),
-            PW
-        );
+        check_callable_callee_profile_core(cap.profile).map_err(E::ke)?;
         cap.properties.final_memory.ok()?;
         Ok(Self::wrap(cap))
     }
