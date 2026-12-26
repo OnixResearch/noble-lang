@@ -2,14 +2,15 @@
 #![forbid(unsafe_code)]
 //! Live Stage-0 -> Stage-1 Self-Hosted `.npkg` v3 TCB Kernel Cutover E2E Tests.
 //!
-//! Compiles Noble's 10 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
+//! Compiles Noble's 12 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
 //! `kernels/verify/tcb_npkg_v3_header_check.nssa`, `kernels/verify/tcb_nld1_header_check.nssa`,
 //! `kernels/verify/tcb_lms_envelope_gate.nssa`, `kernels/verify/tcb_nssa_definit_gate.nssa`,
 //! `kernels/verify/tcb_elf_pvh_gate.nssa`, `kernels/verify/tcb_wx_seal_gate.nssa`,
 //! `kernels/verify/tcb_manifest_pin_gate.nssa`, `kernels/verify/tcb_linked_subsumption_gate.nssa`,
-//! `kernels/verify/tcb_option_b_custody_gate.nssa`) via `noble-lower` into real x86-64 machine
+//! `kernels/verify/tcb_option_b_custody_gate.nssa`, `kernels/verify/tcb_resource_bound_gate.nssa`,
+//! `kernels/verify/tcb_sandbox_policy_gate.nssa`) via `noble-lower` into real x86-64 machine
 //! bytes, packages each into a real Lean-4.35-proved, code-bound `.npkg` v3 container, admits and
-//! RX-seals all 10 through Stage 0 (`admit_stage1_tcb_kernel`) into ONE
+//! RX-seals all 12 through Stage 0 (`admit_stage1_tcb_kernel`) into ONE
 //! `Stage1SelfHostedTcbRegistry`, and executes the sealed native x86-64 machine bytes live on the
 //! host CPU with 100% parity against Verus and reference specifications (ZERO Rust fallback).
 
@@ -32,10 +33,12 @@ use noble_embed::spec_hotswap::{
 use noble_embed::stage1_store_boot::{
     admit_stage1_tcb_kernel, encode_stage1_linked_subsumption, encode_stage1_lms_envelope,
     encode_stage1_manifest_pin, encode_stage1_nssa_definit, encode_stage1_option_b_custody,
-    encode_stage1_wx_seal, Stage1CallArgs, Stage1DispatchPolicy, Stage1ElfPvhSummary,
-    Stage1LinkedSubsumptionInput, Stage1LinkedSubsumptionSummary, Stage1LmsEnvelopeInput,
-    Stage1ManifestPinInput, Stage1ManifestPinSummary, Stage1NssaDefInitInput,
-    Stage1OptionBCustodyInput, Stage1OptionBCustodySummary, Stage1SealedExec4ArgPort,
+    encode_stage1_resource_bound, encode_stage1_sandbox_policy, encode_stage1_wx_seal,
+    Stage1CallArgs, Stage1DispatchPolicy, Stage1ElfPvhSummary, Stage1LinkedSubsumptionInput,
+    Stage1LinkedSubsumptionSummary, Stage1LmsEnvelopeInput, Stage1ManifestPinInput,
+    Stage1ManifestPinSummary, Stage1NssaDefInitInput, Stage1OptionBCustodyInput,
+    Stage1OptionBCustodySummary, Stage1ResourceBoundInput, Stage1ResourceBoundSummary,
+    Stage1SandboxPolicyInput, Stage1SandboxPolicySummary, Stage1SealedExec4ArgPort,
     Stage1SelfHostedTcbRegistry, Stage1TcbRole, Stage1WxSealInput, Stage1WxSealSummary,
     E_STAGE1_TCB_INPUT_TOO_LARGE, E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
     E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LINKED_SUBSUMPTION_MAX_CALL_DEPTH,
@@ -44,10 +47,23 @@ use noble_embed::stage1_store_boot::{
     STAGE1_NSSA_DEFINIT_MAGIC, STAGE1_OPTION_B_DEPTH_SPEC_VERIFIED,
     STAGE1_OPTION_B_MAX_CON_RON_JOBS, STAGE1_OPTION_B_NANODA_STACK_BYTES,
     STAGE1_OPTION_B_STMT_AUTHORITY_CONSUMER_OWNED,
-    STAGE1_OPTION_B_STMT_AUTHORITY_LEGACY_CALLER_SUPPLIED, STAGE1_WX_MAX_REGION_BYTES,
-    STAGE1_WX_PROT_NONE, STAGE1_WX_PROT_RW, STAGE1_WX_PROT_RWX, STAGE1_WX_PROT_RX,
-    STAGE1_WX_PROT_WX, STAGE1_WX_STATE_REVOKED, STAGE1_WX_STATE_RX_CLEAN,
-    STAGE1_WX_STATE_STAGED_RW, STAGE1_WX_STATE_UNMAPPED,
+    STAGE1_OPTION_B_STMT_AUTHORITY_LEGACY_CALLER_SUPPLIED, STAGE1_RESOURCE_MAX_CALL_DEPTH,
+    STAGE1_RESOURCE_MAX_CODE_BYTES, STAGE1_RESOURCE_MAX_STACK_BYTES,
+    STAGE1_RESOURCE_MAX_STEP_BUDGET, STAGE1_SANDBOX_ISO_CAPS_DROPPED,
+    STAGE1_SANDBOX_ISO_ENV_CLEARED, STAGE1_SANDBOX_ISO_HAS_STAGED_BASE,
+    STAGE1_SANDBOX_ISO_LEAN_PATH_ORDERED, STAGE1_SANDBOX_ISO_NETWORK_DISABLED,
+    STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK, STAGE1_SANDBOX_ISO_SECCOMP_ACTIVE,
+    STAGE1_SANDBOX_ISO_USERNS_DISABLED, STAGE1_SANDBOX_ISO_VALID_MASK,
+    STAGE1_SANDBOX_MAX_CPU_SECONDS, STAGE1_SANDBOX_MAX_EXPORT_BYTES, STAGE1_SANDBOX_MAX_NPROC,
+    STAGE1_SANDBOX_MAX_RAM_BYTES, STAGE1_SANDBOX_MAX_SECCOMP_BPF_BYTES,
+    STAGE1_SANDBOX_MAX_TMPFS_BYTES, STAGE1_SANDBOX_MAX_WALL_TIMEOUT_MS, STAGE1_SANDBOX_MOUNT_BASE,
+    STAGE1_SANDBOX_MOUNT_IN, STAGE1_SANDBOX_MOUNT_NIX_STORE, STAGE1_SANDBOX_MOUNT_OUT,
+    STAGE1_SANDBOX_MOUNT_PROTECTED_RO_MASK, STAGE1_SANDBOX_MOUNT_TMP,
+    STAGE1_SANDBOX_MOUNT_VALID_MASK, STAGE1_SANDBOX_MOUNT_WORK, STAGE1_SANDBOX_STAGE_DIR_MODE,
+    STAGE1_SANDBOX_STAGE_FILE_MODE, STAGE1_WX_MAX_REGION_BYTES, STAGE1_WX_PROT_NONE,
+    STAGE1_WX_PROT_RW, STAGE1_WX_PROT_RWX, STAGE1_WX_PROT_RX, STAGE1_WX_PROT_WX,
+    STAGE1_WX_STATE_REVOKED, STAGE1_WX_STATE_RX_CLEAN, STAGE1_WX_STATE_STAGED_RW,
+    STAGE1_WX_STATE_UNMAPPED,
 };
 use noble_embed::EmbedError;
 use noble_lower::store_world_emit::compile_store_world_ssa_to_linked_elf;
@@ -458,6 +474,10 @@ struct Stage1CutoverFixture {
     linked_subsumption_v2_regalloc: PackagedStage1Kernel,
     option_b_custody_v1: PackagedStage1Kernel,
     option_b_custody_v2_regalloc: PackagedStage1Kernel,
+    resource_bound_v1: PackagedStage1Kernel,
+    resource_bound_v2_regalloc: PackagedStage1Kernel,
+    sandbox_policy_v1: PackagedStage1Kernel,
+    sandbox_policy_v2_regalloc: PackagedStage1Kernel,
 }
 
 impl Stage1CutoverFixture {
@@ -519,12 +539,19 @@ impl Stage1CutoverFixture {
         let option_b_custody_src =
             fs::read_to_string(root.join("kernels/verify/tcb_option_b_custody_gate.nssa"))
                 .expect("read tcb_option_b_custody_gate.nssa");
+        let resource_bound_src =
+            fs::read_to_string(root.join("kernels/verify/tcb_resource_bound_gate.nssa"))
+                .expect("read tcb_resource_bound_gate.nssa");
+        let sandbox_policy_src =
+            fs::read_to_string(root.join("kernels/verify/tcb_sandbox_policy_gate.nssa"))
+                .expect("read tcb_sandbox_policy_gate.nssa");
 
-        // Compile all 10 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
+        // Compile all 12 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
         // `noble-lower` (+ register-allocated v2 of `tcb_cic_policy_gate`,
         // `tcb_lms_envelope_gate`, `tcb_nssa_definit_gate`, `tcb_elf_pvh_gate`,
         // `tcb_wx_seal_gate`, `tcb_manifest_pin_gate`, `tcb_linked_subsumption_gate`,
-        // and `tcb_option_b_custody_gate` for live atomic W^X hot-swap!).
+        // `tcb_option_b_custody_gate`, `tcb_resource_bound_gate`, and
+        // `tcb_sandbox_policy_gate` for live atomic W^X hot-swap!).
         let cic_v1_art = compile_store_world_ssa_to_linked_elf(
             &cic_src,
             Some(Stage1TcbRole::CicPolicyGate.default_symbol_name()),
@@ -615,6 +642,26 @@ impl Stage1CutoverFixture {
             Some(Stage1TcbRole::OptionBCustodyGate.default_symbol_name()),
         )
         .expect("lower tcb_option_b_custody_gate regalloc x86-64");
+        let resource_bound_v1_art = compile_store_world_ssa_to_linked_elf(
+            &resource_bound_src,
+            Some(Stage1TcbRole::ResourceBoundGate.default_symbol_name()),
+        )
+        .expect("lower tcb_resource_bound_gate baseline x86-64");
+        let resource_bound_v2_art = compile_store_world_ssa_regalloc(
+            &resource_bound_src,
+            Some(Stage1TcbRole::ResourceBoundGate.default_symbol_name()),
+        )
+        .expect("lower tcb_resource_bound_gate regalloc x86-64");
+        let sandbox_policy_v1_art = compile_store_world_ssa_to_linked_elf(
+            &sandbox_policy_src,
+            Some(Stage1TcbRole::SandboxPolicyGate.default_symbol_name()),
+        )
+        .expect("lower tcb_sandbox_policy_gate baseline x86-64");
+        let sandbox_policy_v2_art = compile_store_world_ssa_regalloc(
+            &sandbox_policy_src,
+            Some(Stage1TcbRole::SandboxPolicyGate.default_symbol_name()),
+        )
+        .expect("lower tcb_sandbox_policy_gate regalloc x86-64");
 
         assert_ne!(
             cic_v1_art.linked_text_bytes, cic_v2_art.text_bytes,
@@ -647,6 +694,14 @@ impl Stage1CutoverFixture {
         assert_ne!(
             option_b_custody_v1_art.linked_text_bytes, option_b_custody_v2_art.text_bytes,
             "baseline vs regalloc OptionBCustodyGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            resource_bound_v1_art.linked_text_bytes, resource_bound_v2_art.text_bytes,
+            "baseline vs regalloc ResourceBoundGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            sandbox_policy_v1_art.linked_text_bytes, sandbox_policy_v2_art.text_bytes,
+            "baseline vs regalloc SandboxPolicyGate binaries must be distinct for live hot-swap"
         );
 
         let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
@@ -872,9 +927,45 @@ impl Stage1CutoverFixture {
                 option_b_custody_v2_art.text_bytes,
                 option_b_custody_v2_art.elf_bytes,
             ),
+            (
+                "Stage1ProofResourceBoundV1",
+                Stage1TcbRole::ResourceBoundGate,
+                Stage1TcbRole::ResourceBoundGate.default_symbol_name(),
+                0x73u8,
+                resource_bound_v1_art.static_stack_bound_bytes,
+                resource_bound_v1_art.linked_text_bytes,
+                resource_bound_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofResourceBoundV2",
+                Stage1TcbRole::ResourceBoundGate,
+                Stage1TcbRole::ResourceBoundGate.default_symbol_name(),
+                0x74u8,
+                resource_bound_v2_art.static_stack_bound_bytes,
+                resource_bound_v2_art.text_bytes,
+                resource_bound_v2_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofSandboxPolicyV1",
+                Stage1TcbRole::SandboxPolicyGate,
+                Stage1TcbRole::SandboxPolicyGate.default_symbol_name(),
+                0x75u8,
+                sandbox_policy_v1_art.static_stack_bound_bytes,
+                sandbox_policy_v1_art.linked_text_bytes,
+                sandbox_policy_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofSandboxPolicyV2",
+                Stage1TcbRole::SandboxPolicyGate,
+                Stage1TcbRole::SandboxPolicyGate.default_symbol_name(),
+                0x76u8,
+                sandbox_policy_v2_art.static_stack_bound_bytes,
+                sandbox_policy_v2_art.text_bytes,
+                sandbox_policy_v2_art.elf_bytes,
+            ),
         ];
 
-        // Compile all 18 code-bound Lean 4.35 proofs in parallel.
+        // Compile all 22 code-bound Lean 4.35 proofs in parallel.
         let mut built: Vec<PackagedStage1Kernel> = std::thread::scope(|scope| {
             let handles: Vec<_> = specs
                 .into_iter()
@@ -956,6 +1047,10 @@ impl Stage1CutoverFixture {
 
         let _ = fs::remove_dir_all(&work_dir);
 
+        let sandbox_policy_v2_regalloc = built.pop().expect("sandbox_policy_v2_regalloc");
+        let sandbox_policy_v1 = built.pop().expect("sandbox_policy_v1");
+        let resource_bound_v2_regalloc = built.pop().expect("resource_bound_v2_regalloc");
+        let resource_bound_v1 = built.pop().expect("resource_bound_v1");
         let option_b_custody_v2_regalloc = built.pop().expect("option_b_custody_v2_regalloc");
         let option_b_custody_v1 = built.pop().expect("option_b_custody_v1");
         let linked_subsumption_v2_regalloc = built.pop().expect("linked_subsumption_v2_regalloc");
@@ -997,6 +1092,10 @@ impl Stage1CutoverFixture {
             linked_subsumption_v2_regalloc,
             option_b_custody_v1,
             option_b_custody_v2_regalloc,
+            resource_bound_v1,
+            resource_bound_v2_regalloc,
+            sandbox_policy_v1,
+            sandbox_policy_v2_regalloc,
         }
     }
 }
@@ -3517,10 +3616,688 @@ fn verify_all_option_b_custody_gate_vectors<P: Stage1SealedExec4ArgPort>(
     vectors.len() + raw_cases.len()
 }
 
+fn valid_resource_bound_input() -> Stage1ResourceBoundInput {
+    Stage1ResourceBoundInput {
+        caller_steps: 2_048,
+        callee_steps: 512,
+        max_step_budget: 65_536,
+        old_step_bound: 4_096,
+        caller_stack_bytes: 256,
+        callee_stack_bytes: 128,
+        max_stack_bytes: 4_096,
+        old_stack_bound: 512,
+        heap_alloc_bytes: 0,
+        heap_alloc_ops: 0,
+        caller_call_depth: 2,
+        callee_call_depth: 1,
+        max_call_depth: 8,
+        old_call_depth_bound: 4,
+        code_bytes: 1_095,
+        max_code_bytes: 65_536,
+        contract_id: [0x5Au8; 32],
+    }
+}
+
+fn reference_resource_bound_gate(input: &Stage1ResourceBoundInput) -> Stage1ResourceBoundSummary {
+    let err = |status: i64| Stage1ResourceBoundSummary {
+        status,
+        composed_steps: 0,
+        composed_stack_bytes: 0,
+        composed_call_depth: 0,
+    };
+    if input.heap_alloc_bytes != 0 || input.heap_alloc_ops != 0 {
+        return err(2);
+    }
+    if input.caller_steps == 0
+        || input.max_step_budget == 0
+        || input.max_step_budget > STAGE1_RESOURCE_MAX_STEP_BUDGET
+    {
+        return err(3);
+    }
+    let Some(composed_steps) = input.caller_steps.checked_add(input.callee_steps) else {
+        return err(4);
+    };
+    if composed_steps > input.max_step_budget {
+        return err(4);
+    }
+    if input.old_step_bound == 0 || composed_steps > input.old_step_bound {
+        return err(5);
+    }
+    if ((input.caller_stack_bytes | input.callee_stack_bytes | input.max_stack_bytes) & 15) != 0
+        || input.max_stack_bytes > STAGE1_RESOURCE_MAX_STACK_BYTES
+    {
+        return err(6);
+    }
+    let composed_stack = u64::from(input.caller_stack_bytes) + u64::from(input.callee_stack_bytes);
+    if composed_stack > u64::from(input.max_stack_bytes) {
+        return err(7);
+    }
+    if composed_stack > u64::from(input.old_stack_bound) {
+        return err(8);
+    }
+    if input.max_call_depth > STAGE1_RESOURCE_MAX_CALL_DEPTH {
+        return err(9);
+    }
+    let composed_depth = u64::from(input.caller_call_depth) + u64::from(input.callee_call_depth);
+    if composed_depth > u64::from(input.max_call_depth)
+        || composed_depth > u64::from(input.old_call_depth_bound)
+    {
+        return err(10);
+    }
+    if input.code_bytes == 0
+        || input.max_code_bytes == 0
+        || input.max_code_bytes > STAGE1_RESOURCE_MAX_CODE_BYTES
+        || input.code_bytes > input.max_code_bytes
+    {
+        return err(11);
+    }
+    if input.contract_id == [0u8; 32] {
+        return err(12);
+    }
+    Stage1ResourceBoundSummary {
+        status: 0,
+        composed_steps,
+        composed_stack_bytes: composed_stack,
+        composed_call_depth: composed_depth,
+    }
+}
+
+fn verify_all_resource_bound_gate_vectors<P: Stage1SealedExec4ArgPort>(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &P,
+) -> usize {
+    let mut vectors: Vec<(&'static str, Stage1ResourceBoundInput, i64)> = Vec::new();
+
+    // Positive: standard linked composition, leaf zero-stack/zero-depth, tight ceiling bounds.
+    vectors.push((
+        "valid standard composed resource bounds",
+        valid_resource_bound_input(),
+        0,
+    ));
+
+    let mut leaf_zero = valid_resource_bound_input();
+    leaf_zero.caller_steps = 1;
+    leaf_zero.callee_steps = 0;
+    leaf_zero.max_step_budget = 1;
+    leaf_zero.old_step_bound = 1;
+    leaf_zero.caller_stack_bytes = 0;
+    leaf_zero.callee_stack_bytes = 0;
+    leaf_zero.max_stack_bytes = 0;
+    leaf_zero.old_stack_bound = 0;
+    leaf_zero.caller_call_depth = 0;
+    leaf_zero.callee_call_depth = 0;
+    leaf_zero.max_call_depth = 0;
+    leaf_zero.old_call_depth_bound = 0;
+    leaf_zero.code_bytes = 1;
+    leaf_zero.max_code_bytes = 1;
+    vectors.push(("valid minimal leaf zero-stack/zero-depth", leaf_zero, 0));
+
+    let mut max_tight = valid_resource_bound_input();
+    max_tight.caller_steps = STAGE1_RESOURCE_MAX_STEP_BUDGET - 4096;
+    max_tight.callee_steps = 4096;
+    max_tight.max_step_budget = STAGE1_RESOURCE_MAX_STEP_BUDGET;
+    max_tight.old_step_bound = STAGE1_RESOURCE_MAX_STEP_BUDGET;
+    max_tight.caller_stack_bytes = 32_768;
+    max_tight.callee_stack_bytes = 32_768;
+    max_tight.max_stack_bytes = STAGE1_RESOURCE_MAX_STACK_BYTES;
+    max_tight.old_stack_bound = STAGE1_RESOURCE_MAX_STACK_BYTES;
+    max_tight.caller_call_depth = 10;
+    max_tight.callee_call_depth = 6;
+    max_tight.max_call_depth = STAGE1_RESOURCE_MAX_CALL_DEPTH;
+    max_tight.old_call_depth_bound = STAGE1_RESOURCE_MAX_CALL_DEPTH;
+    max_tight.code_bytes = STAGE1_RESOURCE_MAX_CODE_BYTES;
+    max_tight.max_code_bytes = STAGE1_RESOURCE_MAX_CODE_BYTES;
+    let mut high_bit_contract = [0u8; 32];
+    high_bit_contract[31] = 0x80;
+    max_tight.contract_id = high_bit_contract;
+    vectors.push(("valid exact hard ceiling bounds", max_tight, 0));
+
+    // Error 2: zero-heap-allocation violated.
+    let mut heap_bytes = valid_resource_bound_input();
+    heap_bytes.heap_alloc_bytes = 1;
+    vectors.push(("non-zero heap_alloc_bytes", heap_bytes, 2));
+
+    let mut heap_ops = valid_resource_bound_input();
+    heap_ops.heap_alloc_ops = 1;
+    vectors.push(("non-zero heap_alloc_ops", heap_ops, 2));
+
+    // Error 3: invalid step budget or zero caller_steps.
+    let mut zero_caller = valid_resource_bound_input();
+    zero_caller.caller_steps = 0;
+    vectors.push(("zero caller_steps", zero_caller, 3));
+
+    let mut zero_budget = valid_resource_bound_input();
+    zero_budget.max_step_budget = 0;
+    vectors.push(("zero max_step_budget", zero_budget, 3));
+
+    let mut oob_budget = valid_resource_bound_input();
+    oob_budget.max_step_budget = STAGE1_RESOURCE_MAX_STEP_BUDGET + 1;
+    vectors.push(("max_step_budget exceeds 16M cap", oob_budget, 3));
+
+    // Error 4: composed step overflow or > max_step_budget.
+    let mut step_overflow = valid_resource_bound_input();
+    step_overflow.caller_steps = u64::MAX - 7;
+    step_overflow.callee_steps = 16;
+    vectors.push(("caller_steps + callee_steps u64 wrap", step_overflow, 4));
+
+    let mut step_gt_budget = valid_resource_bound_input();
+    step_gt_budget.caller_steps = 60_000;
+    step_gt_budget.callee_steps = 5_537;
+    step_gt_budget.max_step_budget = 65_536;
+    step_gt_budget.old_step_bound = 100_000;
+    vectors.push(("composed steps > max_step_budget", step_gt_budget, 4));
+
+    // Error 5: step-bound monotonicity violated.
+    let mut zero_old_step = valid_resource_bound_input();
+    zero_old_step.old_step_bound = 0;
+    vectors.push(("zero old_step_bound", zero_old_step, 5));
+
+    let mut step_regress = valid_resource_bound_input();
+    step_regress.old_step_bound = 2_559; // composed = 2560
+    vectors.push(("composed steps > old_step_bound", step_regress, 5));
+
+    // Error 6: stack alignment or max_stack_bytes > 65_536.
+    let mut unaligned_caller = valid_resource_bound_input();
+    unaligned_caller.caller_stack_bytes = 264;
+    vectors.push(("unaligned caller_stack_bytes", unaligned_caller, 6));
+
+    let mut unaligned_callee = valid_resource_bound_input();
+    unaligned_callee.callee_stack_bytes = 132;
+    vectors.push(("unaligned callee_stack_bytes", unaligned_callee, 6));
+
+    let mut unaligned_max = valid_resource_bound_input();
+    unaligned_max.max_stack_bytes = 4_104;
+    vectors.push(("unaligned max_stack_bytes", unaligned_max, 6));
+
+    let mut stack_cap_oob = valid_resource_bound_input();
+    stack_cap_oob.max_stack_bytes = STAGE1_RESOURCE_MAX_STACK_BYTES + 16;
+    vectors.push(("max_stack_bytes > 64 KiB cap", stack_cap_oob, 6));
+
+    // Error 7: composed static stack > max_stack_bytes.
+    let mut stack_gt_max = valid_resource_bound_input();
+    stack_gt_max.caller_stack_bytes = 2_048;
+    stack_gt_max.callee_stack_bytes = 2_064;
+    stack_gt_max.max_stack_bytes = 4_096;
+    stack_gt_max.old_stack_bound = 8_192;
+    vectors.push(("composed stack > max_stack_bytes", stack_gt_max, 7));
+
+    // Error 8: static stack monotonicity violated.
+    let mut stack_regress = valid_resource_bound_input();
+    stack_regress.old_stack_bound = 368; // composed = 384
+    vectors.push(("composed stack > old_stack_bound", stack_regress, 8));
+
+    // Error 9: max_call_depth > 16.
+    let mut max_depth_oob = valid_resource_bound_input();
+    max_depth_oob.max_call_depth = STAGE1_RESOURCE_MAX_CALL_DEPTH + 1;
+    vectors.push(("max_call_depth=17 > 16", max_depth_oob, 9));
+
+    // Error 10: composed callee depth > max_call_depth or > old_call_depth_bound.
+    let mut depth_gt_max = valid_resource_bound_input();
+    depth_gt_max.caller_call_depth = 6;
+    depth_gt_max.callee_call_depth = 3;
+    depth_gt_max.max_call_depth = 8;
+    depth_gt_max.old_call_depth_bound = 10;
+    vectors.push(("composed depth > max_call_depth", depth_gt_max, 10));
+
+    let mut depth_regress = valid_resource_bound_input();
+    depth_regress.old_call_depth_bound = 2; // composed = 3
+    vectors.push(("composed depth > old_call_depth_bound", depth_regress, 10));
+
+    // Error 11: code-size bounds.
+    let mut zero_code = valid_resource_bound_input();
+    zero_code.code_bytes = 0;
+    vectors.push(("zero code_bytes", zero_code, 11));
+
+    let mut zero_max_code = valid_resource_bound_input();
+    zero_max_code.max_code_bytes = 0;
+    vectors.push(("zero max_code_bytes", zero_max_code, 11));
+
+    let mut oob_max_code = valid_resource_bound_input();
+    oob_max_code.max_code_bytes = STAGE1_RESOURCE_MAX_CODE_BYTES + 1;
+    vectors.push(("max_code_bytes > 256 KiB cap", oob_max_code, 11));
+
+    let mut code_gt_max = valid_resource_bound_input();
+    code_gt_max.code_bytes = 65_537;
+    code_gt_max.max_code_bytes = 65_536;
+    vectors.push(("code_bytes > max_code_bytes", code_gt_max, 11));
+
+    // Error 12: zero contract_id.
+    let mut zero_contract = valid_resource_bound_input();
+    zero_contract.contract_id = [0u8; 32];
+    vectors.push(("zero contract_id", zero_contract, 12));
+
+    for (label, input, expected_status) in &vectors {
+        let expected = reference_resource_bound_gate(input);
+        assert_eq!(
+            expected.status, *expected_status,
+            "reference ResourceBoundGate sanity: {label}"
+        );
+        let actual = registry
+            .dispatch_stage1_resource_bound_gate(port, input)
+            .unwrap_or_else(|e| {
+                panic!("live sealed RX dispatch_stage1_resource_bound_gate ({label}): {e}")
+            });
+        assert_eq!(
+            actual, expected,
+            "ResourceBoundGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw StoreWorld ABI controls: in_len out of bounds (127, 513, -1 -> 1) and max valid 512 (-> 0).
+    let raw_frame = encode_stage1_resource_bound(&valid_resource_bound_input());
+    let raw_cases: &[(&str, i64, i64, u64, u64, u64)] = &[
+        ("short in_len=127", 127, 1, 0, 0, 0),
+        ("oversized in_len=513", 513, 1, 0, 0, 0),
+        ("negative in_len=-1", -1, 1, 0, 0, 0),
+        ("max valid in_len=512", 512, 0, 2_560, 384, 3),
+    ];
+    for &(label, in_len, exp_rc, exp_steps, exp_stack, exp_depth) in raw_cases {
+        let mut out = [0u8; 512];
+        let mut inp = [0u8; 512];
+        inp[..128].copy_from_slice(&raw_frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len,
+            arg: 0,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::ResourceBoundGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw ResourceBoundGate call ({label}): {e}"));
+        assert_eq!(
+            rc, exp_rc,
+            "raw ResourceBoundGate status mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0..8].try_into().expect("8B composed_steps")),
+            exp_steps,
+            "raw ResourceBoundGate composed_steps mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().expect("8B composed_stack")),
+            exp_stack,
+            "raw ResourceBoundGate composed_stack mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[16..24].try_into().expect("8B composed_depth")),
+            exp_depth,
+            "raw ResourceBoundGate composed_depth mismatch ({label})"
+        );
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
+fn valid_sandbox_policy_input(has_staged_base: bool) -> Stage1SandboxPolicyInput {
+    let isolation_flags = STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK
+        | if has_staged_base {
+            STAGE1_SANDBOX_ISO_HAS_STAGED_BASE
+        } else {
+            0
+        };
+    let ro_mount_mask = STAGE1_SANDBOX_MOUNT_NIX_STORE
+        | STAGE1_SANDBOX_MOUNT_IN
+        | if has_staged_base {
+            STAGE1_SANDBOX_MOUNT_BASE
+        } else {
+            0
+        };
+    Stage1SandboxPolicyInput {
+        isolation_flags,
+        seccomp_bpf_bytes: 552,
+        ro_mount_mask,
+        rw_mount_mask: STAGE1_SANDBOX_MOUNT_WORK | STAGE1_SANDBOX_MOUNT_TMP,
+        stage_dir_mode: STAGE1_SANDBOX_STAGE_DIR_MODE,
+        stage_file_mode: STAGE1_SANDBOX_STAGE_FILE_MODE,
+        cpu_seconds_cap: 60,
+        ram_bytes_cap: 8 * 1024 * 1024 * 1024,
+        work_tmpfs_bytes_cap: 256 * 1024 * 1024,
+        out_tmpfs_bytes_cap: 192 * 1024 * 1024,
+        wall_timeout_ms: 60_000,
+        max_export_bytes: 128 * 1024 * 1024,
+        nproc_cap: 64,
+        lean_path_entry_count: if has_staged_base { 2 } else { 1 },
+        forbidden_env_count: 0,
+        base_closure_blake3: [0x11u8; 32],
+        seccomp_bpf_blake3: [0x22u8; 32],
+        sandbox_policy_blake3: [0x33u8; 32],
+        stage_manifest_blake3: [0x44u8; 32],
+    }
+}
+
+fn reference_sandbox_policy_gate(input: &Stage1SandboxPolicyInput) -> Stage1SandboxPolicySummary {
+    let err = |status: i64| Stage1SandboxPolicySummary {
+        status,
+        cpu_seconds_cap: 0,
+        wall_timeout_ms: 0,
+        ro_mount_mask: 0,
+    };
+    let core_req = STAGE1_SANDBOX_ISO_NETWORK_DISABLED
+        | STAGE1_SANDBOX_ISO_USERNS_DISABLED
+        | STAGE1_SANDBOX_ISO_CAPS_DROPPED;
+    if input.isolation_flags > STAGE1_SANDBOX_ISO_VALID_MASK
+        || (input.isolation_flags & core_req) != core_req
+    {
+        return err(2);
+    }
+    if (input.isolation_flags & STAGE1_SANDBOX_ISO_ENV_CLEARED) == 0
+        || input.forbidden_env_count != 0
+    {
+        return err(3);
+    }
+    if (input.isolation_flags & STAGE1_SANDBOX_ISO_SECCOMP_ACTIVE) == 0
+        || input.seccomp_bpf_bytes == 0
+        || input.seccomp_bpf_bytes > STAGE1_SANDBOX_MAX_SECCOMP_BPF_BYTES
+        || (input.seccomp_bpf_bytes & 7) != 0
+    {
+        return err(4);
+    }
+    if (input.ro_mount_mask | input.rw_mount_mask) > STAGE1_SANDBOX_MOUNT_VALID_MASK {
+        return err(5);
+    }
+    if (input.ro_mount_mask & input.rw_mount_mask) != 0 {
+        return err(6);
+    }
+    if (input.rw_mount_mask & STAGE1_SANDBOX_MOUNT_PROTECTED_RO_MASK) != 0 {
+        return err(7);
+    }
+    let has_staged_base = (input.isolation_flags & STAGE1_SANDBOX_ISO_HAS_STAGED_BASE) != 0;
+    if (input.ro_mount_mask & STAGE1_SANDBOX_MOUNT_NIX_STORE) == 0
+        || (input.rw_mount_mask & STAGE1_SANDBOX_MOUNT_TMP) == 0
+        || (has_staged_base && (input.ro_mount_mask & STAGE1_SANDBOX_MOUNT_BASE) == 0)
+    {
+        return err(8);
+    }
+    if input.stage_dir_mode != STAGE1_SANDBOX_STAGE_DIR_MODE
+        || input.stage_file_mode != STAGE1_SANDBOX_STAGE_FILE_MODE
+    {
+        return err(9);
+    }
+    let expected_lp = if has_staged_base { 2 } else { 1 };
+    if (input.isolation_flags & STAGE1_SANDBOX_ISO_LEAN_PATH_ORDERED) == 0
+        || input.lean_path_entry_count != expected_lp
+    {
+        return err(10);
+    }
+    if input.cpu_seconds_cap == 0
+        || input.cpu_seconds_cap > STAGE1_SANDBOX_MAX_CPU_SECONDS
+        || input.ram_bytes_cap == 0
+        || input.ram_bytes_cap > STAGE1_SANDBOX_MAX_RAM_BYTES
+        || input.nproc_cap == 0
+        || input.nproc_cap > STAGE1_SANDBOX_MAX_NPROC
+    {
+        return err(11);
+    }
+    if input.work_tmpfs_bytes_cap == 0
+        || input.work_tmpfs_bytes_cap > STAGE1_SANDBOX_MAX_TMPFS_BYTES
+        || input.out_tmpfs_bytes_cap == 0
+        || input.out_tmpfs_bytes_cap > STAGE1_SANDBOX_MAX_TMPFS_BYTES
+        || input.wall_timeout_ms == 0
+        || input.wall_timeout_ms > STAGE1_SANDBOX_MAX_WALL_TIMEOUT_MS
+        || input.max_export_bytes == 0
+        || input.max_export_bytes > STAGE1_SANDBOX_MAX_EXPORT_BYTES
+    {
+        return err(12);
+    }
+    if input.base_closure_blake3 == [0u8; 32] || input.seccomp_bpf_blake3 == [0u8; 32] {
+        return err(13);
+    }
+    if input.sandbox_policy_blake3 == [0u8; 32] || input.stage_manifest_blake3 == [0u8; 32] {
+        return err(14);
+    }
+    Stage1SandboxPolicySummary {
+        status: 0,
+        cpu_seconds_cap: input.cpu_seconds_cap,
+        wall_timeout_ms: input.wall_timeout_ms,
+        ro_mount_mask: u64::from(input.ro_mount_mask),
+    }
+}
+
+fn verify_all_sandbox_policy_gate_vectors<P: Stage1SealedExec4ArgPort>(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &P,
+) -> usize {
+    let mut vectors: Vec<(&'static str, Stage1SandboxPolicyInput, i64)> = Vec::new();
+
+    // Positive: stage-1 with staged base, stage-2 (/work RO, /out RW), no staged base, max caps.
+    vectors.push((
+        "valid stage-1 with staged base",
+        valid_sandbox_policy_input(true),
+        0,
+    ));
+    vectors.push((
+        "valid without staged base",
+        valid_sandbox_policy_input(false),
+        0,
+    ));
+
+    let mut stage2 = valid_sandbox_policy_input(true);
+    stage2.ro_mount_mask =
+        STAGE1_SANDBOX_MOUNT_NIX_STORE | STAGE1_SANDBOX_MOUNT_BASE | STAGE1_SANDBOX_MOUNT_WORK;
+    stage2.rw_mount_mask = STAGE1_SANDBOX_MOUNT_OUT | STAGE1_SANDBOX_MOUNT_TMP;
+    vectors.push(("valid stage-2 export (/work RO, /out RW)", stage2, 0));
+
+    let mut max_caps = valid_sandbox_policy_input(true);
+    max_caps.seccomp_bpf_bytes = STAGE1_SANDBOX_MAX_SECCOMP_BPF_BYTES;
+    max_caps.cpu_seconds_cap = STAGE1_SANDBOX_MAX_CPU_SECONDS;
+    max_caps.ram_bytes_cap = STAGE1_SANDBOX_MAX_RAM_BYTES;
+    max_caps.work_tmpfs_bytes_cap = STAGE1_SANDBOX_MAX_TMPFS_BYTES;
+    max_caps.out_tmpfs_bytes_cap = STAGE1_SANDBOX_MAX_TMPFS_BYTES;
+    max_caps.wall_timeout_ms = STAGE1_SANDBOX_MAX_WALL_TIMEOUT_MS;
+    max_caps.max_export_bytes = STAGE1_SANDBOX_MAX_EXPORT_BYTES;
+    max_caps.nproc_cap = STAGE1_SANDBOX_MAX_NPROC;
+    let mut tail_only = [0u8; 32];
+    tail_only[31] = 0x80;
+    max_caps.base_closure_blake3 = tail_only;
+    max_caps.seccomp_bpf_blake3 = tail_only;
+    max_caps.sandbox_policy_blake3 = tail_only;
+    max_caps.stage_manifest_blake3 = tail_only;
+    vectors.push(("valid exact maximum quotas & high-bit digests", max_caps, 0));
+
+    // Error 2: isolation flags violation.
+    let mut net_on = valid_sandbox_policy_input(true);
+    net_on.isolation_flags &= !STAGE1_SANDBOX_ISO_NETWORK_DISABLED;
+    vectors.push(("network namespace not disabled", net_on, 2));
+
+    let mut userns_on = valid_sandbox_policy_input(true);
+    userns_on.isolation_flags &= !STAGE1_SANDBOX_ISO_USERNS_DISABLED;
+    vectors.push(("userns not disabled", userns_on, 2));
+
+    let mut caps_kept = valid_sandbox_policy_input(true);
+    caps_kept.isolation_flags &= !STAGE1_SANDBOX_ISO_CAPS_DROPPED;
+    vectors.push(("capabilities not dropped", caps_kept, 2));
+
+    let mut unknown_iso = valid_sandbox_policy_input(true);
+    unknown_iso.isolation_flags |= 0x80;
+    vectors.push(("unknown isolation flag bit", unknown_iso, 2));
+
+    // Error 3: clean env violation.
+    let mut dirty_env = valid_sandbox_policy_input(true);
+    dirty_env.isolation_flags &= !STAGE1_SANDBOX_ISO_ENV_CLEARED;
+    vectors.push(("env_clear not active", dirty_env, 3));
+
+    let mut forbid_env = valid_sandbox_policy_input(true);
+    forbid_env.forbidden_env_count = 1;
+    vectors.push(("forbidden env var present", forbid_env, 3));
+
+    // Error 4: cBPF seccomp inactive or bad length.
+    let mut no_seccomp = valid_sandbox_policy_input(true);
+    no_seccomp.isolation_flags &= !STAGE1_SANDBOX_ISO_SECCOMP_ACTIVE;
+    vectors.push(("seccomp inactive", no_seccomp, 4));
+
+    let mut zero_bpf = valid_sandbox_policy_input(true);
+    zero_bpf.seccomp_bpf_bytes = 0;
+    vectors.push(("zero seccomp_bpf_bytes", zero_bpf, 4));
+
+    let mut unaligned_bpf = valid_sandbox_policy_input(true);
+    unaligned_bpf.seccomp_bpf_bytes = 556;
+    vectors.push(("unaligned seccomp_bpf_bytes", unaligned_bpf, 4));
+
+    let mut oversized_bpf = valid_sandbox_policy_input(true);
+    oversized_bpf.seccomp_bpf_bytes = STAGE1_SANDBOX_MAX_SECCOMP_BPF_BYTES + 8;
+    vectors.push(("oversized seccomp_bpf_bytes", oversized_bpf, 4));
+
+    // Error 5: unknown bwrap mount bit outside 0x3F.
+    let mut bad_mount_bit = valid_sandbox_policy_input(true);
+    bad_mount_bit.ro_mount_mask |= 0x40;
+    vectors.push(("unknown mount bit in ro_mount_mask", bad_mount_bit, 5));
+
+    // Error 6: RO/RW mount overlap.
+    let mut mount_overlap = valid_sandbox_policy_input(true);
+    mount_overlap.ro_mount_mask |= STAGE1_SANDBOX_MOUNT_WORK;
+    vectors.push(("RO/RW mount overlap on /work", mount_overlap, 6));
+
+    // Error 7: protected RO mount marked writable.
+    let mut prot_in_rw = valid_sandbox_policy_input(false);
+    prot_in_rw.ro_mount_mask = STAGE1_SANDBOX_MOUNT_NIX_STORE;
+    prot_in_rw.rw_mount_mask =
+        STAGE1_SANDBOX_MOUNT_IN | STAGE1_SANDBOX_MOUNT_WORK | STAGE1_SANDBOX_MOUNT_TMP;
+    vectors.push(("protected /in mount marked RW", prot_in_rw, 7));
+
+    // Error 8: mandatory mount missing (/nix/store RO, /tmp RW, or /base RO when staged).
+    let mut miss_nix = valid_sandbox_policy_input(true);
+    miss_nix.ro_mount_mask &= !STAGE1_SANDBOX_MOUNT_NIX_STORE;
+    vectors.push(("missing mandatory /nix/store RO", miss_nix, 8));
+
+    let mut miss_tmp = valid_sandbox_policy_input(true);
+    miss_tmp.rw_mount_mask &= !STAGE1_SANDBOX_MOUNT_TMP;
+    vectors.push(("missing mandatory /tmp RW", miss_tmp, 8));
+
+    let mut miss_base = valid_sandbox_policy_input(true);
+    miss_base.ro_mount_mask &= !STAGE1_SANDBOX_MOUNT_BASE;
+    vectors.push(("missing /base RO when staged", miss_base, 8));
+
+    // Error 9: invalid staging permissions (not 0o500 / 0o400).
+    let mut bad_dir_mode = valid_sandbox_policy_input(true);
+    bad_dir_mode.stage_dir_mode = 0o700;
+    vectors.push(("writable stage_dir_mode 0o700", bad_dir_mode, 9));
+
+    let mut bad_file_mode = valid_sandbox_policy_input(true);
+    bad_file_mode.stage_file_mode = 0o600;
+    vectors.push(("writable stage_file_mode 0o600", bad_file_mode, 9));
+
+    // Error 10: invalid LEAN_PATH order or arity.
+    let mut bad_lp_order = valid_sandbox_policy_input(true);
+    bad_lp_order.isolation_flags &= !STAGE1_SANDBOX_ISO_LEAN_PATH_ORDERED;
+    vectors.push(("reversed LEAN_PATH order", bad_lp_order, 10));
+
+    let mut bad_lp_cnt = valid_sandbox_policy_input(true);
+    bad_lp_cnt.lean_path_entry_count = 1;
+    vectors.push(("LEAN_PATH count=1 with staged base", bad_lp_cnt, 10));
+
+    // Error 11: invalid CPU / RAM / nproc caps.
+    let mut zero_cpu = valid_sandbox_policy_input(true);
+    zero_cpu.cpu_seconds_cap = 0;
+    vectors.push(("zero cpu_seconds_cap", zero_cpu, 11));
+
+    let mut oob_ram = valid_sandbox_policy_input(true);
+    oob_ram.ram_bytes_cap = STAGE1_SANDBOX_MAX_RAM_BYTES + 1;
+    vectors.push(("ram_bytes_cap > 64 GiB", oob_ram, 11));
+
+    let mut oob_nproc = valid_sandbox_policy_input(true);
+    oob_nproc.nproc_cap = STAGE1_SANDBOX_MAX_NPROC + 1;
+    vectors.push(("nproc_cap > 65536", oob_nproc, 11));
+
+    // Error 12: invalid tmpfs / wall_timeout / max_export_bytes caps.
+    let mut oob_work_tmpfs = valid_sandbox_policy_input(true);
+    oob_work_tmpfs.work_tmpfs_bytes_cap = STAGE1_SANDBOX_MAX_TMPFS_BYTES + 1;
+    vectors.push(("work_tmpfs_bytes_cap > 4 GiB", oob_work_tmpfs, 12));
+
+    let mut zero_wall = valid_sandbox_policy_input(true);
+    zero_wall.wall_timeout_ms = 0;
+    vectors.push(("zero wall_timeout_ms", zero_wall, 12));
+
+    let mut oob_export = valid_sandbox_policy_input(true);
+    oob_export.max_export_bytes = STAGE1_SANDBOX_MAX_EXPORT_BYTES + 1;
+    vectors.push(("max_export_bytes > 512 MiB", oob_export, 12));
+
+    // Error 13: zero base_closure_blake3 or seccomp_bpf_blake3.
+    let mut zero_base_dig = valid_sandbox_policy_input(true);
+    zero_base_dig.base_closure_blake3 = [0u8; 32];
+    vectors.push(("zero base_closure_blake3", zero_base_dig, 13));
+
+    let mut zero_sec_dig = valid_sandbox_policy_input(true);
+    zero_sec_dig.seccomp_bpf_blake3 = [0u8; 32];
+    vectors.push(("zero seccomp_bpf_blake3", zero_sec_dig, 13));
+
+    // Error 14: zero sandbox_policy_blake3 or stage_manifest_blake3.
+    let mut zero_pol_dig = valid_sandbox_policy_input(true);
+    zero_pol_dig.sandbox_policy_blake3 = [0u8; 32];
+    vectors.push(("zero sandbox_policy_blake3", zero_pol_dig, 14));
+
+    let mut zero_man_dig = valid_sandbox_policy_input(true);
+    zero_man_dig.stage_manifest_blake3 = [0u8; 32];
+    vectors.push(("zero stage_manifest_blake3", zero_man_dig, 14));
+
+    for (label, input, expected_status) in &vectors {
+        let expected = reference_sandbox_policy_gate(input);
+        assert_eq!(
+            expected.status, *expected_status,
+            "reference SandboxPolicyGate sanity: {label}"
+        );
+        let actual = registry
+            .dispatch_stage1_sandbox_policy_gate(port, input)
+            .unwrap_or_else(|e| {
+                panic!("live sealed RX dispatch_stage1_sandbox_policy_gate ({label}): {e}")
+            });
+        assert_eq!(
+            actual, expected,
+            "SandboxPolicyGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw StoreWorld ABI controls: in_len out of bounds (255, 513, -1 -> 1) and max valid 512 (-> 0).
+    let raw_frame = encode_stage1_sandbox_policy(&valid_sandbox_policy_input(true));
+    let expected_ro = u64::from(
+        STAGE1_SANDBOX_MOUNT_NIX_STORE | STAGE1_SANDBOX_MOUNT_BASE | STAGE1_SANDBOX_MOUNT_IN,
+    );
+    let raw_cases: &[(&str, i64, i64, u64, u64, u64)] = &[
+        ("short in_len=255", 255, 1, 0, 0, 0),
+        ("oversized in_len=513", 513, 1, 0, 0, 0),
+        ("negative in_len=-1", -1, 1, 0, 0, 0),
+        ("max valid in_len=512", 512, 0, 60, 60_000, expected_ro),
+    ];
+    for &(label, in_len, exp_rc, exp_cpu, exp_wall, exp_ro) in raw_cases {
+        let mut out = [0u8; 512];
+        let mut inp = [0u8; 512];
+        inp[..256].copy_from_slice(&raw_frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len,
+            arg: 0,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::SandboxPolicyGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw SandboxPolicyGate call ({label}): {e}"));
+        assert_eq!(
+            rc, exp_rc,
+            "raw SandboxPolicyGate status mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0..8].try_into().expect("8B cpu_seconds_cap")),
+            exp_cpu,
+            "raw SandboxPolicyGate cpu_seconds_cap mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().expect("8B wall_timeout_ms")),
+            exp_wall,
+            "raw SandboxPolicyGate wall_timeout_ms mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[16..24].try_into().expect("8B ro_mount_mask")),
+            exp_ro,
+            "raw SandboxPolicyGate ro_mount_mask mismatch ({label})"
+        );
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
 #[test]
 fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     let fx = Stage1CutoverFixture::get();
-    let mut port = NativeX86Stage1Port::new(512 * 1024);
+    let mut port = NativeX86Stage1Port::new(1024 * 1024);
     let mut registry = Stage1SelfHostedTcbRegistry::new();
     assert_eq!(registry.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
     assert!(!registry.policy().allows_rust_fallback());
@@ -3572,7 +4349,7 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     assert_eq!(tamper_err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
     assert_eq!(port.active_rx_region_count(), 0);
 
-    // 1. Admit & RX-seal ALL 10 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
+    // 1. Admit & RX-seal ALL 12 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
     let cic_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
     let npkg_handle = admit_packaged_kernel(fx, &mut port, &fx.npkg_v3_hdr);
     let nld1_handle = admit_packaged_kernel(fx, &mut port, &fx.nld1_hdr);
@@ -3583,6 +4360,8 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     let manifest_pin_handle = admit_packaged_kernel(fx, &mut port, &fx.manifest_pin_v1);
     let linked_subsumption_handle = admit_packaged_kernel(fx, &mut port, &fx.linked_subsumption_v1);
     let option_b_custody_handle = admit_packaged_kernel(fx, &mut port, &fx.option_b_custody_v1);
+    let resource_bound_handle = admit_packaged_kernel(fx, &mut port, &fx.resource_bound_v1);
+    let sandbox_policy_handle = admit_packaged_kernel(fx, &mut port, &fx.sandbox_policy_v1);
 
     assert_eq!(cic_handle.symbol_size_bytes(), fx.cic_v1.exec_bytes.len());
     assert_eq!(
@@ -3621,7 +4400,15 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         option_b_custody_handle.symbol_size_bytes(),
         fx.option_b_custody_v1.exec_bytes.len()
     );
-    assert_eq!(port.active_rx_region_count(), 10);
+    assert_eq!(
+        resource_bound_handle.symbol_size_bytes(),
+        fx.resource_bound_v1.exec_bytes.len()
+    );
+    assert_eq!(
+        sandbox_policy_handle.symbol_size_bytes(),
+        fx.sandbox_policy_v1.exec_bytes.len()
+    );
+    assert_eq!(port.active_rx_region_count(), 12);
 
     registry
         .install_verified(cic_handle)
@@ -3653,7 +4440,13 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     registry
         .install_verified(option_b_custody_handle)
         .expect("install Stage-1 OptionBCustodyGate");
-    assert_eq!(registry.installed_count(), 10);
+    registry
+        .install_verified(resource_bound_handle)
+        .expect("install Stage-1 ResourceBoundGate");
+    registry
+        .install_verified(sandbox_policy_handle)
+        .expect("install Stage-1 SandboxPolicyGate");
+    assert_eq!(registry.installed_count(), 12);
 
     // 2. Live sealed RX native x86-64 execution of Kernel #1: `CicPolicyGate`
     //    100% parity against Verus `noble_pcc_elf_core::tcb_parsers::lean_kernel_policy_core`.
@@ -3906,6 +4699,30 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         fx.option_b_custody_v2_regalloc.stack_bound_bytes,
         option_b_vec_count
     );
+
+    // 12. Live sealed RX native x86-64 execution of Kernel #11: `ResourceBoundGate`
+    //     100% parity across all positive + all 12 distinct fail-closed error codes (1..=12).
+    let resource_bound_vec_count = verify_all_resource_bound_gate_vectors(&registry, &port);
+    eprintln!(
+        "[stage1-cutover] tcb_resource_bound_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
+        fx.resource_bound_v1.exec_bytes.len(),
+        fx.resource_bound_v1.stack_bound_bytes,
+        fx.resource_bound_v2_regalloc.exec_bytes.len(),
+        fx.resource_bound_v2_regalloc.stack_bound_bytes,
+        resource_bound_vec_count
+    );
+
+    // 13. Live sealed RX native x86-64 execution of Kernel #12: `SandboxPolicyGate`
+    //     100% parity across all positive + all 14 distinct fail-closed error codes (1..=14).
+    let sandbox_policy_vec_count = verify_all_sandbox_policy_gate_vectors(&registry, &port);
+    eprintln!(
+        "[stage1-cutover] tcb_sandbox_policy_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
+        fx.sandbox_policy_v1.exec_bytes.len(),
+        fx.sandbox_policy_v1.stack_bound_bytes,
+        fx.sandbox_policy_v2_regalloc.exec_bytes.len(),
+        fx.sandbox_policy_v2_regalloc.stack_bound_bytes,
+        sandbox_policy_vec_count
+    );
 }
 
 #[test]
@@ -3914,7 +4731,7 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
     let mut port = NativeX86Stage1Port::new(256 * 1024);
     let mut registry = Stage1SelfHostedTcbRegistry::new();
 
-    // 1. All 10 typed dispatchers MUST fail closed with `E_STAGE1_TCB_KERNEL_NOT_ADMITTED`
+    // 1. All 12 typed dispatchers MUST fail closed with `E_STAGE1_TCB_KERNEL_NOT_ADMITTED`
     //    on an empty registry (ZERO Rust fallback!).
     let empty_pod = [0u8; 128];
     let cic_err = registry
@@ -3972,6 +4789,16 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
         .dispatch_stage1_option_b_custody_gate(&port, &valid_option_b_custody_input(1000, 1000, 1))
         .expect_err("unadmitted OptionBCustodyGate must fail closed");
     assert_eq!(option_b_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let resource_bound_err = registry
+        .dispatch_stage1_resource_bound_gate(&port, &valid_resource_bound_input())
+        .expect_err("unadmitted ResourceBoundGate must fail closed");
+    assert_eq!(resource_bound_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let sandbox_policy_err = registry
+        .dispatch_stage1_sandbox_policy_gate(&port, &valid_sandbox_policy_input(true))
+        .expect_err("unadmitted SandboxPolicyGate must fail closed");
+    assert_eq!(sandbox_policy_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
 
     // 2. Stage-0 admit & install `CicPolicyGate` v1 (baseline x86-64), verify all vectors live.
     let v1_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
@@ -4511,6 +5338,38 @@ fn stage0_option_b_custody_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hot
                 &valid_option_b_custody_input(42_000, 42_000, 2),
             )
             .map(|_| ())
+        },
+    );
+}
+
+#[test]
+fn stage0_resource_bound_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    assert_1bit_tamper_refusal_and_hotswap(
+        fx,
+        &fx.resource_bound_v1,
+        &fx.resource_bound_v2_regalloc,
+        0x73,
+        verify_all_resource_bound_gate_vectors,
+        |reg, port| {
+            reg.dispatch_stage1_resource_bound_gate(port, &valid_resource_bound_input())
+                .map(|_| ())
+        },
+    );
+}
+
+#[test]
+fn stage0_sandbox_policy_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    assert_1bit_tamper_refusal_and_hotswap(
+        fx,
+        &fx.sandbox_policy_v1,
+        &fx.sandbox_policy_v2_regalloc,
+        0x75,
+        verify_all_sandbox_policy_gate_vectors,
+        |reg, port| {
+            reg.dispatch_stage1_sandbox_policy_gate(port, &valid_sandbox_policy_input(true))
+                .map(|_| ())
         },
     );
 }

@@ -40,10 +40,19 @@ use noble_embed::spec_hotswap::{
 };
 use noble_embed::stage1_store_boot::{
     admit_stage1_tcb_kernel, encode_stage1_lms_envelope, encode_stage1_nssa_definit,
-    Stage1CallArgs, Stage1DispatchPolicy, Stage1ElfPvhSummary, Stage1LmsEnvelopeInput,
-    Stage1NssaDefInitInput, Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole,
-    E_STAGE1_TCB_INPUT_TOO_LARGE, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
-    E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_NSSA_DEFINIT_MAGIC,
+    encode_stage1_resource_bound, encode_stage1_sandbox_policy, Stage1CallArgs,
+    Stage1DispatchPolicy, Stage1ElfPvhSummary, Stage1LmsEnvelopeInput, Stage1NssaDefInitInput,
+    Stage1ResourceBoundInput, Stage1SandboxPolicyInput, Stage1SealedExec4ArgPort,
+    Stage1SelfHostedTcbRegistry, Stage1TcbRole, E_STAGE1_TCB_INPUT_TOO_LARGE,
+    E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC,
+    STAGE1_NSSA_DEFINIT_MAGIC, STAGE1_RESOURCE_MAX_CALL_DEPTH, STAGE1_RESOURCE_MAX_CODE_BYTES,
+    STAGE1_RESOURCE_MAX_STACK_BYTES, STAGE1_RESOURCE_MAX_STEP_BUDGET,
+    STAGE1_SANDBOX_ISO_HAS_STAGED_BASE, STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK,
+    STAGE1_SANDBOX_MAX_CPU_SECONDS, STAGE1_SANDBOX_MAX_EXPORT_BYTES, STAGE1_SANDBOX_MAX_NPROC,
+    STAGE1_SANDBOX_MAX_RAM_BYTES, STAGE1_SANDBOX_MAX_SECCOMP_BPF_BYTES,
+    STAGE1_SANDBOX_MAX_TMPFS_BYTES, STAGE1_SANDBOX_MAX_WALL_TIMEOUT_MS, STAGE1_SANDBOX_MOUNT_BASE,
+    STAGE1_SANDBOX_MOUNT_IN, STAGE1_SANDBOX_MOUNT_NIX_STORE, STAGE1_SANDBOX_MOUNT_TMP,
+    STAGE1_SANDBOX_MOUNT_WORK, STAGE1_SANDBOX_STAGE_DIR_MODE, STAGE1_SANDBOX_STAGE_FILE_MODE,
 };
 use noble_embed::EmbedError;
 use noble_lower::flat_eval::{eval_store_world_ast_flat_regions, FlatMemRegion};
@@ -748,6 +757,42 @@ fn make_elf_pvh_vector(
     }
 }
 
+fn make_resource_bound_vector(
+    ctx_len: usize,
+    io_len: usize,
+    input: &Stage1ResourceBoundInput,
+    in_len: i64,
+) -> DstVector {
+    let encoded = encode_stage1_resource_bound(input);
+    let mut io = vec![0u8; io_len];
+    let copy_len = encoded.len().min(io_len);
+    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op: in_len,
+        arg: 0,
+    }
+}
+
+fn make_sandbox_policy_vector(
+    ctx_len: usize,
+    io_len: usize,
+    input: &Stage1SandboxPolicyInput,
+    in_len: i64,
+) -> DstVector {
+    let encoded = encode_stage1_sandbox_policy(input);
+    let mut io = vec![0u8; io_len];
+    let copy_len = encoded.len().min(io_len);
+    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op: in_len,
+        arg: 0,
+    }
+}
+
 fn generate_chaoscontrol_dst_vectors(
     role: Stage1TcbRole,
     ctx_len: usize,
@@ -1424,6 +1469,110 @@ fn generate_chaoscontrol_dst_vectors(
                 build_elf64_pvh_image(ET_EXEC, EM_X86_64, 0x0030_0000, 64, &max_phdrs, 2048);
             vectors.push(make_elf_pvh_vector(ctx_len, io_len, &valid_max16, None));
         }
+        Stage1TcbRole::ResourceBoundGate => {
+            let valid_res = Stage1ResourceBoundInput {
+                caller_steps: 2_048,
+                callee_steps: 512,
+                max_step_budget: 65_536,
+                old_step_bound: 4_096,
+                caller_stack_bytes: 256,
+                callee_stack_bytes: 128,
+                max_stack_bytes: 4_096,
+                old_stack_bound: 512,
+                heap_alloc_bytes: 0,
+                heap_alloc_ops: 0,
+                caller_call_depth: 2,
+                callee_call_depth: 1,
+                max_call_depth: 8,
+                old_call_depth_bound: 4,
+                code_bytes: 1_095,
+                max_code_bytes: 65_536,
+                contract_id: [0x5Au8; 32],
+            };
+            vectors.push(make_resource_bound_vector(ctx_len, io_len, &valid_res, 128));
+            vectors.push(make_resource_bound_vector(ctx_len, io_len, &valid_res, 127));
+            let mut bad_heap = valid_res;
+            bad_heap.heap_alloc_bytes = 16;
+            vectors.push(make_resource_bound_vector(ctx_len, io_len, &bad_heap, 128));
+            let mut bad_steps = valid_res;
+            bad_steps.callee_steps = 65_536;
+            vectors.push(make_resource_bound_vector(ctx_len, io_len, &bad_steps, 128));
+            let mut bad_step_mono = valid_res;
+            bad_step_mono.old_step_bound = 2_000;
+            vectors.push(make_resource_bound_vector(
+                ctx_len,
+                io_len,
+                &bad_step_mono,
+                128,
+            ));
+            let mut bad_align = valid_res;
+            bad_align.caller_stack_bytes = 260;
+            vectors.push(make_resource_bound_vector(ctx_len, io_len, &bad_align, 128));
+            let mut bad_depth = valid_res;
+            bad_depth.max_call_depth = STAGE1_RESOURCE_MAX_CALL_DEPTH + 1;
+            vectors.push(make_resource_bound_vector(ctx_len, io_len, &bad_depth, 128));
+            let mut bad_contract = valid_res;
+            bad_contract.contract_id = [0u8; 32];
+            vectors.push(make_resource_bound_vector(
+                ctx_len,
+                io_len,
+                &bad_contract,
+                128,
+            ));
+        }
+        Stage1TcbRole::SandboxPolicyGate => {
+            let valid_sb = Stage1SandboxPolicyInput {
+                isolation_flags: STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK
+                    | STAGE1_SANDBOX_ISO_HAS_STAGED_BASE,
+                seccomp_bpf_bytes: 552,
+                ro_mount_mask: STAGE1_SANDBOX_MOUNT_NIX_STORE
+                    | STAGE1_SANDBOX_MOUNT_BASE
+                    | STAGE1_SANDBOX_MOUNT_IN,
+                rw_mount_mask: STAGE1_SANDBOX_MOUNT_WORK | STAGE1_SANDBOX_MOUNT_TMP,
+                stage_dir_mode: STAGE1_SANDBOX_STAGE_DIR_MODE,
+                stage_file_mode: STAGE1_SANDBOX_STAGE_FILE_MODE,
+                cpu_seconds_cap: 60,
+                ram_bytes_cap: 8 * 1024 * 1024 * 1024,
+                work_tmpfs_bytes_cap: 256 * 1024 * 1024,
+                out_tmpfs_bytes_cap: 192 * 1024 * 1024,
+                wall_timeout_ms: 60_000,
+                max_export_bytes: 128 * 1024 * 1024,
+                nproc_cap: 64,
+                lean_path_entry_count: 2,
+                forbidden_env_count: 0,
+                base_closure_blake3: [0x11u8; 32],
+                seccomp_bpf_blake3: [0x22u8; 32],
+                sandbox_policy_blake3: [0x33u8; 32],
+                stage_manifest_blake3: [0x44u8; 32],
+            };
+            vectors.push(make_sandbox_policy_vector(ctx_len, io_len, &valid_sb, 256));
+            vectors.push(make_sandbox_policy_vector(ctx_len, io_len, &valid_sb, 255));
+            let mut bad_net = valid_sb;
+            bad_net.isolation_flags &= !0x01;
+            vectors.push(make_sandbox_policy_vector(ctx_len, io_len, &bad_net, 256));
+            let mut bad_overlap = valid_sb;
+            bad_overlap.rw_mount_mask |= STAGE1_SANDBOX_MOUNT_IN;
+            vectors.push(make_sandbox_policy_vector(
+                ctx_len,
+                io_len,
+                &bad_overlap,
+                256,
+            ));
+            let mut bad_mode = valid_sb;
+            bad_mode.stage_dir_mode = 0o755;
+            vectors.push(make_sandbox_policy_vector(ctx_len, io_len, &bad_mode, 256));
+            let mut bad_lp = valid_sb;
+            bad_lp.lean_path_entry_count = 1;
+            vectors.push(make_sandbox_policy_vector(ctx_len, io_len, &bad_lp, 256));
+            let mut bad_digest = valid_sb;
+            bad_digest.base_closure_blake3 = [0u8; 32];
+            vectors.push(make_sandbox_policy_vector(
+                ctx_len,
+                io_len,
+                &bad_digest,
+                256,
+            ));
+        }
         Stage1TcbRole::LmsCtRootEq
         | Stage1TcbRole::Blake3Compress
         | Stage1TcbRole::KeccakF1600Perm
@@ -1663,6 +1812,108 @@ fn generate_chaoscontrol_dst_vectors(
                     None
                 };
                 vectors.push(make_elf_pvh_vector(ctx_len, io_len, &img, in_len_ov));
+            }
+            Stage1TcbRole::ResourceBoundGate => {
+                let caller_steps = 1 + (rng.next_u64() % 4_096);
+                let callee_steps = rng.next_u64() % 2_048;
+                let max_step_budget = if rng.next_usize(6) == 0 {
+                    STAGE1_RESOURCE_MAX_STEP_BUDGET + 1
+                } else {
+                    1 + (rng.next_u64() % STAGE1_RESOURCE_MAX_STEP_BUDGET)
+                };
+                let old_step_bound = if rng.next_usize(5) == 0 {
+                    caller_steps
+                } else {
+                    caller_steps.saturating_add(callee_steps).saturating_add(16)
+                };
+                let caller_stack = ((rng.next_u64() % 64) as u32) * 16;
+                let callee_stack = ((rng.next_u64() % 32) as u32) * 16;
+                let input = Stage1ResourceBoundInput {
+                    caller_steps,
+                    callee_steps,
+                    max_step_budget,
+                    old_step_bound,
+                    caller_stack_bytes: if rng.next_usize(10) == 0 {
+                        caller_stack + 4
+                    } else {
+                        caller_stack
+                    },
+                    callee_stack_bytes: callee_stack,
+                    max_stack_bytes: STAGE1_RESOURCE_MAX_STACK_BYTES,
+                    old_stack_bound: caller_stack.saturating_add(callee_stack),
+                    heap_alloc_bytes: if rng.next_usize(10) == 0 { 8 } else { 0 },
+                    heap_alloc_ops: 0,
+                    caller_call_depth: (rng.next_u64() % 8) as u32,
+                    callee_call_depth: (rng.next_u64() % 6) as u32,
+                    max_call_depth: if rng.next_usize(8) == 0 {
+                        STAGE1_RESOURCE_MAX_CALL_DEPTH + 1
+                    } else {
+                        STAGE1_RESOURCE_MAX_CALL_DEPTH
+                    },
+                    old_call_depth_bound: STAGE1_RESOURCE_MAX_CALL_DEPTH,
+                    code_bytes: 1
+                        + (rng.next_u64() % u64::from(STAGE1_RESOURCE_MAX_CODE_BYTES)) as u32,
+                    max_code_bytes: STAGE1_RESOURCE_MAX_CODE_BYTES,
+                    contract_id: if rng.next_usize(12) == 0 {
+                        [0u8; 32]
+                    } else {
+                        [0x5Au8; 32]
+                    },
+                };
+                vectors.push(make_resource_bound_vector(ctx_len, io_len, &input, 128));
+            }
+            Stage1TcbRole::SandboxPolicyGate => {
+                let staged = rng.next_usize(2) == 1;
+                let iso_base = if staged {
+                    STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK | STAGE1_SANDBOX_ISO_HAS_STAGED_BASE
+                } else {
+                    STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK
+                };
+                let ro_base = STAGE1_SANDBOX_MOUNT_NIX_STORE
+                    | STAGE1_SANDBOX_MOUNT_IN
+                    | if staged { STAGE1_SANDBOX_MOUNT_BASE } else { 0 };
+                let input = Stage1SandboxPolicyInput {
+                    isolation_flags: if rng.next_usize(8) == 0 {
+                        iso_base & !0x01
+                    } else {
+                        iso_base
+                    },
+                    seccomp_bpf_bytes: if rng.next_usize(8) == 0 {
+                        STAGE1_SANDBOX_MAX_SECCOMP_BPF_BYTES + 8
+                    } else {
+                        552
+                    },
+                    ro_mount_mask: ro_base,
+                    rw_mount_mask: if rng.next_usize(8) == 0 {
+                        STAGE1_SANDBOX_MOUNT_WORK | STAGE1_SANDBOX_MOUNT_IN
+                    } else {
+                        STAGE1_SANDBOX_MOUNT_WORK | STAGE1_SANDBOX_MOUNT_TMP
+                    },
+                    stage_dir_mode: if rng.next_usize(10) == 0 {
+                        0o700
+                    } else {
+                        STAGE1_SANDBOX_STAGE_DIR_MODE
+                    },
+                    stage_file_mode: STAGE1_SANDBOX_STAGE_FILE_MODE,
+                    cpu_seconds_cap: 1 + (rng.next_u64() % STAGE1_SANDBOX_MAX_CPU_SECONDS),
+                    ram_bytes_cap: 1 + (rng.next_u64() % STAGE1_SANDBOX_MAX_RAM_BYTES),
+                    work_tmpfs_bytes_cap: 1 + (rng.next_u64() % STAGE1_SANDBOX_MAX_TMPFS_BYTES),
+                    out_tmpfs_bytes_cap: 1 + (rng.next_u64() % STAGE1_SANDBOX_MAX_TMPFS_BYTES),
+                    wall_timeout_ms: 1 + (rng.next_u64() % STAGE1_SANDBOX_MAX_WALL_TIMEOUT_MS),
+                    max_export_bytes: 1 + (rng.next_u64() % STAGE1_SANDBOX_MAX_EXPORT_BYTES),
+                    nproc_cap: 1 + (rng.next_u64() % STAGE1_SANDBOX_MAX_NPROC),
+                    lean_path_entry_count: if staged { 2 } else { 1 },
+                    forbidden_env_count: u64::from(rng.next_usize(10) == 0),
+                    base_closure_blake3: if rng.next_usize(10) == 0 {
+                        [0u8; 32]
+                    } else {
+                        [0x11u8; 32]
+                    },
+                    seccomp_bpf_blake3: [0x22u8; 32],
+                    sandbox_policy_blake3: [0x33u8; 32],
+                    stage_manifest_blake3: [0x44u8; 32],
+                };
+                vectors.push(make_sandbox_policy_vector(ctx_len, io_len, &input, 256));
             }
             Stage1TcbRole::LmsCtRootEq
             | Stage1TcbRole::Blake3Compress

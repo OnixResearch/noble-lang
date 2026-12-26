@@ -4,7 +4,8 @@
 //! Boots formally proved Stage-1 `.nssa` TCB kernels (`lms_ct_root_eq`, `blake3_compress`,
 //! `keccak_f1600_perm`, `npkg_v3_header_check`, `nld1_header_check`, `cic_policy_gate`,
 //! `lms_envelope_gate`, `nssa_definit_gate`, `utf8_validate`, `elf_pvh_gate`, `wx_seal_gate`,
-//! `manifest_pin_gate`, `linked_subsumption_gate`, `option_b_custody_gate`) strictly from
+//! `manifest_pin_gate`, `linked_subsumption_gate`, `option_b_custody_gate`,
+//! `resource_bound_gate`, `sandbox_policy_gate`) strictly from
 //! `.npkg` v3 packages admitted and RX-sealed through Stage 0's single audited
 //! [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
 //! [`crate::npkg_v3::seal_admitted_npkg_v3_rx`] funnels.
@@ -141,6 +142,58 @@ pub const STAGE1_OPTION_B_STMT_AUTHORITY_CONSUMER_OWNED: u64 = 1;
 /// Canonical `verification_depth_tag` encoding (`SpecVerified` ONLY is admitted).
 pub const STAGE1_OPTION_B_DEPTH_SPEC_VERIFIED: u64 = 2;
 
+/// Fixed byte length of a serialized Stage-1 resource-bound frame (`%inp[0..128)`).
+pub const STAGE1_RESOURCE_BOUND_FRAME_BYTES: usize = 128;
+
+/// Hard maximum deterministic step budget enforced by `tcb_resource_bound_gate`.
+pub const STAGE1_RESOURCE_MAX_STEP_BUDGET: u64 = 16_777_216;
+
+/// Hard maximum static stack bound (`64 KiB`) enforced by `tcb_resource_bound_gate`.
+pub const STAGE1_RESOURCE_MAX_STACK_BYTES: u32 = 65_536;
+
+/// Hard maximum callee composition depth (`16`) enforced by `tcb_resource_bound_gate`.
+pub const STAGE1_RESOURCE_MAX_CALL_DEPTH: u32 = 16;
+
+/// Hard maximum kernel code size (`256 KiB`) enforced by `tcb_resource_bound_gate`.
+pub const STAGE1_RESOURCE_MAX_CODE_BYTES: u32 = 262_144;
+
+/// Fixed byte length of a serialized Stage-1 Option B sandbox policy frame (`%inp[0..256)`).
+pub const STAGE1_SANDBOX_POLICY_FRAME_BYTES: usize = 256;
+
+/// Isolation flag bitmasks for [`Stage1SandboxPolicyInput::isolation_flags`].
+pub const STAGE1_SANDBOX_ISO_NETWORK_DISABLED: u32 = 0x01;
+pub const STAGE1_SANDBOX_ISO_USERNS_DISABLED: u32 = 0x02;
+pub const STAGE1_SANDBOX_ISO_CAPS_DROPPED: u32 = 0x04;
+pub const STAGE1_SANDBOX_ISO_ENV_CLEARED: u32 = 0x08;
+pub const STAGE1_SANDBOX_ISO_SECCOMP_ACTIVE: u32 = 0x10;
+pub const STAGE1_SANDBOX_ISO_HAS_STAGED_BASE: u32 = 0x20;
+pub const STAGE1_SANDBOX_ISO_LEAN_PATH_ORDERED: u32 = 0x40;
+pub const STAGE1_SANDBOX_ISO_VALID_MASK: u32 = 0x7F;
+pub const STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK: u32 = 0x5F;
+
+/// `bwrap` bind-mount bitmasks for [`Stage1SandboxPolicyInput`].
+pub const STAGE1_SANDBOX_MOUNT_NIX_STORE: u32 = 0x01;
+pub const STAGE1_SANDBOX_MOUNT_BASE: u32 = 0x02;
+pub const STAGE1_SANDBOX_MOUNT_IN: u32 = 0x04;
+pub const STAGE1_SANDBOX_MOUNT_WORK: u32 = 0x08;
+pub const STAGE1_SANDBOX_MOUNT_OUT: u32 = 0x10;
+pub const STAGE1_SANDBOX_MOUNT_TMP: u32 = 0x20;
+pub const STAGE1_SANDBOX_MOUNT_PROTECTED_RO_MASK: u32 = 0x07;
+pub const STAGE1_SANDBOX_MOUNT_VALID_MASK: u32 = 0x3F;
+
+/// Strict Option B staging permission modes enforced by `tcb_sandbox_policy_gate`.
+pub const STAGE1_SANDBOX_STAGE_DIR_MODE: u32 = 0o500;
+pub const STAGE1_SANDBOX_STAGE_FILE_MODE: u32 = 0o400;
+
+/// Hard upper ceilings for Option B OS sandbox quotas enforced by `tcb_sandbox_policy_gate`.
+pub const STAGE1_SANDBOX_MAX_SECCOMP_BPF_BYTES: u32 = 65_536;
+pub const STAGE1_SANDBOX_MAX_CPU_SECONDS: u64 = 3_600;
+pub const STAGE1_SANDBOX_MAX_RAM_BYTES: u64 = 68_719_476_736;
+pub const STAGE1_SANDBOX_MAX_TMPFS_BYTES: u64 = 4_294_967_296;
+pub const STAGE1_SANDBOX_MAX_WALL_TIMEOUT_MS: u64 = 3_600_000;
+pub const STAGE1_SANDBOX_MAX_EXPORT_BYTES: u64 = 536_870_912;
+pub const STAGE1_SANDBOX_MAX_NPROC: u64 = 65_536;
+
 /// Closed set of Stage-1 self-hosted TCB kernel roles dispatched from `.npkg` v3 packages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stage1TcbRole {
@@ -158,11 +211,13 @@ pub enum Stage1TcbRole {
     ManifestPinGate,
     LinkedSubsumptionGate,
     OptionBCustodyGate,
+    ResourceBoundGate,
+    SandboxPolicyGate,
 }
 
 impl Stage1TcbRole {
     /// Exhaustive list of all Stage-1 TCB kernel roles.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::LmsCtRootEq,
         Self::Blake3Compress,
         Self::KeccakF1600Perm,
@@ -177,6 +232,8 @@ impl Stage1TcbRole {
         Self::ManifestPinGate,
         Self::LinkedSubsumptionGate,
         Self::OptionBCustodyGate,
+        Self::ResourceBoundGate,
+        Self::SandboxPolicyGate,
     ];
 
     /// Canonical Verus `stage1_boot_core` role id in `1..=5`.
@@ -191,7 +248,9 @@ impl Stage1TcbRole {
             | Self::WxSealGate
             | Self::ManifestPinGate
             | Self::LinkedSubsumptionGate
-            | Self::OptionBCustodyGate => 1,
+            | Self::OptionBCustodyGate
+            | Self::ResourceBoundGate
+            | Self::SandboxPolicyGate => 1,
             Self::Nld1HeaderCheck => 2,
             Self::CicPolicyGate => 3,
             Self::LmsEnvelopeGate => 4,
@@ -216,6 +275,8 @@ impl Stage1TcbRole {
             Self::ManifestPinGate => "manifest_pin_gate",
             Self::LinkedSubsumptionGate => "linked_subsumption_gate",
             Self::OptionBCustodyGate => "option_b_custody_gate",
+            Self::ResourceBoundGate => "resource_bound_gate",
+            Self::SandboxPolicyGate => "sandbox_policy_gate",
         }
     }
 
@@ -236,6 +297,8 @@ impl Stage1TcbRole {
             Self::ManifestPinGate => "manifest_pin_gate_exec",
             Self::LinkedSubsumptionGate => "linked_subsumption_gate_exec",
             Self::OptionBCustodyGate => "option_b_custody_gate_exec",
+            Self::ResourceBoundGate => "resource_bound_gate_exec",
+            Self::SandboxPolicyGate => "sandbox_policy_gate_exec",
         }
     }
 }
@@ -639,6 +702,184 @@ pub struct Stage1OptionBCustodySummary {
 }
 
 impl Stage1OptionBCustodySummary {
+    pub const fn is_valid(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Typed binary StoreWorld / `.npkg` v3 resource-bound & composition monotonicity input for
+/// [`encode_stage1_resource_bound`] and
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_resource_bound_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1ResourceBoundInput {
+    pub caller_steps: u64,
+    pub callee_steps: u64,
+    pub max_step_budget: u64,
+    pub old_step_bound: u64,
+    pub caller_stack_bytes: u32,
+    pub callee_stack_bytes: u32,
+    pub max_stack_bytes: u32,
+    pub old_stack_bound: u32,
+    pub heap_alloc_bytes: u32,
+    pub heap_alloc_ops: u32,
+    pub caller_call_depth: u32,
+    pub callee_call_depth: u32,
+    pub max_call_depth: u32,
+    pub old_call_depth_bound: u32,
+    pub code_bytes: u32,
+    pub max_code_bytes: u32,
+    pub contract_id: [u8; 32],
+}
+
+/// Encodes a [`Stage1ResourceBoundInput`] into the deterministic 128-byte binary layout expected
+/// by `kernels/verify/tcb_resource_bound_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_resource_bound(
+    input: &Stage1ResourceBoundInput,
+) -> [u8; STAGE1_RESOURCE_BOUND_FRAME_BYTES] {
+    let Stage1ResourceBoundInput {
+        caller_steps,
+        callee_steps,
+        max_step_budget,
+        old_step_bound,
+        caller_stack_bytes,
+        callee_stack_bytes,
+        max_stack_bytes,
+        old_stack_bound,
+        heap_alloc_bytes,
+        heap_alloc_ops,
+        caller_call_depth,
+        callee_call_depth,
+        max_call_depth,
+        old_call_depth_bound,
+        code_bytes,
+        max_code_bytes,
+        contract_id,
+    } = *input;
+    let mut out = [0u8; STAGE1_RESOURCE_BOUND_FRAME_BYTES];
+    out[0..8].copy_from_slice(&caller_steps.to_le_bytes());
+    out[8..16].copy_from_slice(&callee_steps.to_le_bytes());
+    out[16..24].copy_from_slice(&max_step_budget.to_le_bytes());
+    out[24..32].copy_from_slice(&old_step_bound.to_le_bytes());
+    out[32..36].copy_from_slice(&caller_stack_bytes.to_le_bytes());
+    out[36..40].copy_from_slice(&callee_stack_bytes.to_le_bytes());
+    out[40..44].copy_from_slice(&max_stack_bytes.to_le_bytes());
+    out[44..48].copy_from_slice(&old_stack_bound.to_le_bytes());
+    out[48..52].copy_from_slice(&heap_alloc_bytes.to_le_bytes());
+    out[52..56].copy_from_slice(&heap_alloc_ops.to_le_bytes());
+    out[56..60].copy_from_slice(&caller_call_depth.to_le_bytes());
+    out[60..64].copy_from_slice(&callee_call_depth.to_le_bytes());
+    out[64..68].copy_from_slice(&max_call_depth.to_le_bytes());
+    out[68..72].copy_from_slice(&old_call_depth_bound.to_le_bytes());
+    out[72..76].copy_from_slice(&code_bytes.to_le_bytes());
+    out[76..80].copy_from_slice(&max_code_bytes.to_le_bytes());
+    out[96..128].copy_from_slice(&contract_id);
+    out
+}
+
+/// Structured StoreWorld / `.npkg` v3 resource-bound verdict decoded from `%out[0..24)` of the
+/// Stage-1 `tcb_resource_bound_gate` `.nssa` kernel via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_resource_bound_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1ResourceBoundSummary {
+    pub status: i64,
+    pub composed_steps: u64,
+    pub composed_stack_bytes: u64,
+    pub composed_call_depth: u64,
+}
+
+impl Stage1ResourceBoundSummary {
+    pub const fn is_valid(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Typed binary Option B OS sandbox isolation policy input for
+/// [`encode_stage1_sandbox_policy`] and
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_sandbox_policy_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1SandboxPolicyInput {
+    pub isolation_flags: u32,
+    pub seccomp_bpf_bytes: u32,
+    pub ro_mount_mask: u32,
+    pub rw_mount_mask: u32,
+    pub stage_dir_mode: u32,
+    pub stage_file_mode: u32,
+    pub cpu_seconds_cap: u64,
+    pub ram_bytes_cap: u64,
+    pub work_tmpfs_bytes_cap: u64,
+    pub out_tmpfs_bytes_cap: u64,
+    pub wall_timeout_ms: u64,
+    pub max_export_bytes: u64,
+    pub nproc_cap: u64,
+    pub lean_path_entry_count: u64,
+    pub forbidden_env_count: u64,
+    pub base_closure_blake3: [u8; 32],
+    pub seccomp_bpf_blake3: [u8; 32],
+    pub sandbox_policy_blake3: [u8; 32],
+    pub stage_manifest_blake3: [u8; 32],
+}
+
+/// Encodes a [`Stage1SandboxPolicyInput`] into the deterministic 256-byte binary layout expected
+/// by `kernels/verify/tcb_sandbox_policy_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_sandbox_policy(
+    input: &Stage1SandboxPolicyInput,
+) -> [u8; STAGE1_SANDBOX_POLICY_FRAME_BYTES] {
+    let Stage1SandboxPolicyInput {
+        isolation_flags,
+        seccomp_bpf_bytes,
+        ro_mount_mask,
+        rw_mount_mask,
+        stage_dir_mode,
+        stage_file_mode,
+        cpu_seconds_cap,
+        ram_bytes_cap,
+        work_tmpfs_bytes_cap,
+        out_tmpfs_bytes_cap,
+        wall_timeout_ms,
+        max_export_bytes,
+        nproc_cap,
+        lean_path_entry_count,
+        forbidden_env_count,
+        base_closure_blake3,
+        seccomp_bpf_blake3,
+        sandbox_policy_blake3,
+        stage_manifest_blake3,
+    } = *input;
+    let mut out = [0u8; STAGE1_SANDBOX_POLICY_FRAME_BYTES];
+    out[0..4].copy_from_slice(&isolation_flags.to_le_bytes());
+    out[4..8].copy_from_slice(&seccomp_bpf_bytes.to_le_bytes());
+    out[8..12].copy_from_slice(&ro_mount_mask.to_le_bytes());
+    out[12..16].copy_from_slice(&rw_mount_mask.to_le_bytes());
+    out[16..20].copy_from_slice(&stage_dir_mode.to_le_bytes());
+    out[20..24].copy_from_slice(&stage_file_mode.to_le_bytes());
+    out[24..32].copy_from_slice(&cpu_seconds_cap.to_le_bytes());
+    out[32..40].copy_from_slice(&ram_bytes_cap.to_le_bytes());
+    out[40..48].copy_from_slice(&work_tmpfs_bytes_cap.to_le_bytes());
+    out[48..56].copy_from_slice(&out_tmpfs_bytes_cap.to_le_bytes());
+    out[56..64].copy_from_slice(&wall_timeout_ms.to_le_bytes());
+    out[64..72].copy_from_slice(&max_export_bytes.to_le_bytes());
+    out[72..80].copy_from_slice(&nproc_cap.to_le_bytes());
+    out[80..88].copy_from_slice(&lean_path_entry_count.to_le_bytes());
+    out[88..96].copy_from_slice(&forbidden_env_count.to_le_bytes());
+    out[128..160].copy_from_slice(&base_closure_blake3);
+    out[160..192].copy_from_slice(&seccomp_bpf_blake3);
+    out[192..224].copy_from_slice(&sandbox_policy_blake3);
+    out[224..256].copy_from_slice(&stage_manifest_blake3);
+    out
+}
+
+/// Structured Option B OS sandbox isolation policy verdict decoded from `%out[0..24)` of the
+/// Stage-1 `tcb_sandbox_policy_gate` `.nssa` kernel via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_sandbox_policy_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1SandboxPolicySummary {
+    pub status: i64,
+    pub cpu_seconds_cap: u64,
+    pub wall_timeout_ms: u64,
+    pub ro_mount_mask: u64,
+}
+
+impl Stage1SandboxPolicySummary {
     pub const fn is_valid(&self) -> bool {
         self.status == 0
     }
@@ -1829,6 +2070,54 @@ impl Stage1SelfHostedTcbRegistry {
             nanoda_decls,
             con_ron_decls,
             con_ron_jobs,
+        })
+    }
+
+    /// Dispatches the Stage-0-admitted `ResourceBoundGate` `.nssa` kernel
+    /// (`tcb_resource_bound_gate`) over a typed [`Stage1ResourceBoundInput`] strictly under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback, routed through Verus
+    /// `stage1_boot_core`).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%inp` immutability after sealed RX execution, and returns
+    /// [`Stage1ResourceBoundSummary`] decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_resource_bound_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1ResourceBoundInput,
+    ) -> Result<Stage1ResourceBoundSummary, EmbedError> {
+        let frame = encode_stage1_resource_bound(input);
+        let (status, composed_steps, composed_stack_bytes, composed_call_depth) =
+            self.dispatch_out512_in512_gate(Stage1TcbRole::ResourceBoundGate, port, &frame)?;
+        Ok(Stage1ResourceBoundSummary {
+            status,
+            composed_steps,
+            composed_stack_bytes,
+            composed_call_depth,
+        })
+    }
+
+    /// Dispatches the Stage-0-admitted `SandboxPolicyGate` `.nssa` kernel
+    /// (`tcb_sandbox_policy_gate`) over a typed [`Stage1SandboxPolicyInput`] strictly under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback, routed through Verus
+    /// `stage1_boot_core`).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%inp` immutability after sealed RX execution, and returns
+    /// [`Stage1SandboxPolicySummary`] decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_sandbox_policy_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1SandboxPolicyInput,
+    ) -> Result<Stage1SandboxPolicySummary, EmbedError> {
+        let frame = encode_stage1_sandbox_policy(input);
+        let (status, cpu_seconds_cap, wall_timeout_ms, ro_mount_mask) =
+            self.dispatch_out512_in512_gate(Stage1TcbRole::SandboxPolicyGate, port, &frame)?;
+        Ok(Stage1SandboxPolicySummary {
+            status,
+            cpu_seconds_cap,
+            wall_timeout_ms,
+            ro_mount_mask,
         })
     }
 }

@@ -1,0 +1,340 @@
+// Stage-1 TCB Option B OS Sandbox Policy Gate: Deterministic Isolation, Clean-Env,
+// cBPF Seccomp, `bwrap` RO/RW Disjointness, Resource-Quota, `0o500`/`0o400` Staging,
+// Strict `[out_olean, staged_base]` `LEAN_PATH` Order & Base-Closure Custody Verifier.
+//
+// Pure first-order Noble SSA (`.nssa`) Stage-1 TCB kernel validating a fixed 256-byte
+// binary Option B OS sandbox isolation policy frame (`%inp[0..256)`) with strict
+// read-only `%inp` (`@pre readable_const 1 512`), zero loops, and zero static hazards.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %out    : u8* (512 B, writable; on success [0..8)=cpu_seconds_cap,
+//                         [8..16)=wall_timeout_ms, [16..24)=ro_mount_mask; zeroed on error)
+//   rsi = %inp    : u8* (512 B, strictly read-only 256-byte sandbox policy frame; never written)
+//   rdx = %in_len : i64 (input byte length, must be in [256, 512])
+//   rcx = %flags  : i64 (reserved flags; currently unused)
+//   rax = verdict : i64 (0 = VALID sandbox policy, 1..=14 = distinct fail-closed error code)
+//
+// Fixed Binary Sandbox Policy Frame Layout in `%inp[0..256)` (little-endian scalars, raw 32B hashes):
+//   [  0..  4) isolation_flags       : u32
+//                                       bit0 (0x01) = network_disabled (--unshare-all) [REQUIRED]
+//                                       bit1 (0x02) = userns_disabled (--disable-userns) [REQUIRED]
+//                                       bit2 (0x04) = caps_dropped_all (--cap-drop ALL) [REQUIRED]
+//                                       bit3 (0x08) = env_cleared (env_clear) [REQUIRED]
+//                                       bit4 (0x10) = seccomp_cbpf_active [REQUIRED]
+//                                       bit5 (0x20) = has_staged_base (0|1)
+//                                       bit6 (0x40) = lean_path_out_before_base [REQUIRED]
+//                                       bits 7..31  = reserved (MUST be 0)
+//   [  4..  8) seccomp_bpf_bytes     : u32 (must be in [8, 65_536] and 8-byte aligned)
+//   [  8.. 12) ro_mount_mask         : u32 (bits in 0x3F; 0x01=/nix/store required; 0x02=/base if staged)
+//   [ 12.. 16) rw_mount_mask         : u32 (bits in 0x3F; disjoint from ro; (rw & 0x07)==0; 0x20=/tmp req)
+//   [ 16.. 20) stage_dir_mode        : u32 (must equal 0o500 = 320)
+//   [ 20.. 24) stage_file_mode       : u32 (must equal 0o400 = 256)
+//   [ 24.. 32) cpu_seconds_cap       : u64 (must be in [1, 3_600])
+//   [ 32.. 40) ram_bytes_cap         : u64 (must be in [1, 68_719_476_736] = 64 GiB)
+//   [ 40.. 48) work_tmpfs_bytes_cap  : u64 (must be in [1, 4_294_967_296] = 4 GiB)
+//   [ 48.. 56) out_tmpfs_bytes_cap   : u64 (must be in [1, 4_294_967_296] = 4 GiB)
+//   [ 56.. 64) wall_timeout_ms       : u64 (must be in [1, 3_600_000])
+//   [ 64.. 72) max_export_bytes      : u64 (must be in [1, 536_870_912] = 512 MiB)
+//   [ 72.. 80) nproc_cap             : u64 (must be in [1, 65_536])
+//   [ 80.. 88) lean_path_entry_count : u64 (must equal 1 + has_staged_base: [out_olean, staged_base])
+//   [ 88.. 96) forbidden_env_count   : u64 (must equal 0)
+//   [ 96..128) reserved              : [u8; 32]
+//   [128..160) base_closure_blake3   : [u8; 32] (must be non-zero)
+//   [160..192) seccomp_bpf_blake3    : [u8; 32] (must be non-zero)
+//   [192..224) sandbox_policy_blake3 : [u8; 32] (must be non-zero)
+//   [224..256) stage_manifest_blake3 : [u8; 32] (must be non-zero)
+//
+// Fail-closed error codes:
+//    0 = VALID Option B OS sandbox isolation policy
+//    1 = in_len out of bounds (< 256 or > 512)
+//    2 = isolation flags violation (unknown bits > 0x7F or network/userns/caps-drop not all active)
+//    3 = clean-env violation (env_cleared bit == 0 or forbidden_env_count != 0)
+//    4 = cBPF seccomp inactive or invalid bytecode length (0, > 65_536, or not 8-byte aligned)
+//    5 = unrecognized bwrap mount bit outside valid mask 0x3F
+//    6 = bwrap RO/RW bind-mount overlap ((ro_mount_mask & rw_mount_mask) != 0)
+//    7 = protected RO mount (/nix/store, /base, /in) marked writable ((rw_mount_mask & 0x07) != 0)
+//    8 = mandatory bwrap mount missing (/nix/store RO, /tmp RW, or /base RO when staged)
+//    9 = invalid staging permissions (stage_dir_mode != 0o500 or stage_file_mode != 0o400)
+//   10 = invalid LEAN_PATH order or entry count (must be strict [out_olean, staged_base])
+//   11 = invalid CPU seconds, RAM address-space, or nproc quota
+//   12 = invalid /work tmpfs, /out tmpfs, wall timeout, or max export bytes quota
+//   13 = zero base_closure_blake3 or zero seccomp_bpf_blake3 ([0u8; 32])
+//   14 = zero sandbox_policy_blake3 or zero stage_manifest_blake3 ([0u8; 32])
+@pre writable_const 0 512
+@pre readable_const 1 512
+fn tcb_sandbox_policy_gate(buf.u8 %out, buf.u8 %inp, %in_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c4 = const 4
+  %c7 = const 7
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c72 = const 72
+  %c80 = const 80
+  %c88 = const 88
+  %c256 = const 256
+  %c512 = const 512
+
+  %iso_valid_mask = const 127
+  %iso_core_req = const 7
+  %iso_env_bit = const 8
+  %iso_seccomp_bit = const 16
+  %iso_base_bit = const 32
+  %iso_lean_path_bit = const 64
+  %mount_valid_mask = const 63
+  %mount_prot_ro_mask = const 7
+  %mount_nix_bit = const 1
+  %mount_base_bit = const 2
+  %mount_tmp_bit = const 32
+  %mode_dir_500 = const 320
+  %mode_file_400 = const 256
+
+  %max_seccomp_bpf = const 65536
+  %max_cpu_sec = const 3600
+  %max_ram_bytes = const 68719476736
+  %max_tmpfs_bytes = const 4294967296
+  %max_wall_ms = const 3600000
+  %max_export_bytes = const 536870912
+  %max_nproc = const 65536
+
+  let mut %err = 0
+  let mut %out_cpu = 0
+  let mut %out_wall = 0
+  let mut %out_ro_mask = 0
+
+  // Check 1: 256 <= in_len <= 512 (unsigned)
+  %len_lt = i64.ult %in_len, %c256
+  %len_gt = i64.ugt %in_len, %c512
+  %len_bad = i64.or %len_lt, %len_gt
+  if %len_bad {
+    %err = const 1
+  } else {
+    // Load scalar sandbox policy fields from strictly read-only %inp[0..96)
+    %iso_flags = buf.load.u32 %inp, %c0
+    %seccomp_len = buf.load.u32 %inp, %c4
+    %ro_mask = buf.load.u32 %inp, %c8
+    %rw_mask = buf.load.u32 %inp, %c12
+    %dir_mode = buf.load.u32 %inp, %c16
+    %file_mode = buf.load.u32 %inp, %c20
+    %cpu_cap = buf.load.u64 %inp, %c24
+    %ram_cap = buf.load.u64 %inp, %c32
+    %work_tmpfs = buf.load.u64 %inp, %c40
+    %out_tmpfs = buf.load.u64 %inp, %c48
+    %wall_ms = buf.load.u64 %inp, %c56
+    %export_cap = buf.load.u64 %inp, %c64
+    %nproc_cap = buf.load.u64 %inp, %c72
+    %lean_path_cnt = buf.load.u64 %inp, %c80
+    %forbid_env = buf.load.u64 %inp, %c88
+
+    // Load 4 non-zero 32-byte custody digests from %inp[128..256)
+    %bc0 = buf.load.u64 %inp, 128
+    %bc1 = buf.load.u64 %inp, 136
+    %bc2 = buf.load.u64 %inp, 144
+    %bc3 = buf.load.u64 %inp, 152
+
+    %sc0 = buf.load.u64 %inp, 160
+    %sc1 = buf.load.u64 %inp, 168
+    %sc2 = buf.load.u64 %inp, 176
+    %sc3 = buf.load.u64 %inp, 184
+
+    %sp0 = buf.load.u64 %inp, 192
+    %sp1 = buf.load.u64 %inp, 200
+    %sp2 = buf.load.u64 %inp, 208
+    %sp3 = buf.load.u64 %inp, 216
+
+    %sm0 = buf.load.u64 %inp, 224
+    %sm1 = buf.load.u64 %inp, 232
+    %sm2 = buf.load.u64 %inp, 240
+    %sm3 = buf.load.u64 %inp, 248
+
+    // Check 2: isolation flags (no unknown bits > 0x7F; network+userns+caps-drop all active)
+    %iso_unknown = i64.ugt %iso_flags, %iso_valid_mask
+    %iso_core = i64.and %iso_flags, %iso_core_req
+    %iso_core_miss = i64.ne %iso_core, %iso_core_req
+    %bad_iso = i64.or %iso_unknown, %iso_core_miss
+
+    // Check 3: clean env (env_cleared bit == 1 AND forbidden_env_count == 0)
+    %env_flag = i64.and %iso_flags, %iso_env_bit
+    %env_not_clr = i64.eq %env_flag, %c0
+    %env_forbid_nz = i64.ne %forbid_env, %c0
+    %bad_env = i64.or %env_not_clr, %env_forbid_nz
+
+    // Check 4: cBPF seccomp active AND 8 <= seccomp_bpf_bytes <= 65_536 AND 8-byte aligned
+    %sec_flag = i64.and %iso_flags, %iso_seccomp_bit
+    %sec_off = i64.eq %sec_flag, %c0
+    %sec_zero = i64.eq %seccomp_len, %c0
+    %sec_gt = i64.ugt %seccomp_len, %max_seccomp_bpf
+    %sec_rem = i64.and %seccomp_len, %c7
+    %sec_unalign = i64.ne %sec_rem, %c0
+    %bad_s0 = i64.or %sec_off, %sec_zero
+    %bad_s1 = i64.or %sec_gt, %sec_unalign
+    %bad_seccomp = i64.or %bad_s0, %bad_s1
+
+    // Check 5: bwrap mount masks contain only valid bits in 0x3F
+    %all_mounts = i64.or %ro_mask, %rw_mask
+    %bad_mount_bit = i64.ugt %all_mounts, %mount_valid_mask
+
+    // Check 6: bwrap RO/RW bind-mount disjointness ((ro_mask & rw_mask) == 0)
+    %mount_overlap = i64.and %ro_mask, %rw_mask
+    %bad_mount_overlap = i64.ne %mount_overlap, %c0
+
+    // Check 7: protected RO mounts (/nix/store, /base, /in) NEVER writable
+    %prot_rw = i64.and %rw_mask, %mount_prot_ro_mask
+    %bad_prot_rw = i64.ne %prot_rw, %c0
+
+    // Check 8: mandatory mounts (/nix/store RO, /tmp RW, /base RO if has_staged_base == 1)
+    %has_nix_ro = i64.and %ro_mask, %mount_nix_bit
+    %miss_nix = i64.eq %has_nix_ro, %c0
+    %has_tmp_rw = i64.and %rw_mask, %mount_tmp_bit
+    %miss_tmp = i64.eq %has_tmp_rw, %c0
+    %base_flag = i64.and %iso_flags, %iso_base_bit
+    %has_staged_base = i64.ne %base_flag, %c0
+    %has_base_ro = i64.and %ro_mask, %mount_base_bit
+    %base_ro_zero = i64.eq %has_base_ro, %c0
+    %miss_base = i64.and %has_staged_base, %base_ro_zero
+    %bad_m0 = i64.or %miss_nix, %miss_tmp
+    %bad_mandatory_mount = i64.or %bad_m0, %miss_base
+
+    // Check 9: strict 0o500 dir and 0o400 file staging modes
+    %bad_dir_mode = i64.ne %dir_mode, %mode_dir_500
+    %bad_file_mode = i64.ne %file_mode, %mode_file_400
+    %bad_stage_mode = i64.or %bad_dir_mode, %bad_file_mode
+
+    // Check 10: strict [out_olean, staged_base] LEAN_PATH order and exact arity (1 + has_staged_base)
+    %lp_flag = i64.and %iso_flags, %iso_lean_path_bit
+    %lp_unordered = i64.eq %lp_flag, %c0
+    %expected_lp_cnt = i64.add %c1, %has_staged_base
+    %lp_bad_cnt = i64.ne %lean_path_cnt, %expected_lp_cnt
+    %bad_lean_path = i64.or %lp_unordered, %lp_bad_cnt
+
+    // Check 11: bounded CPU (1..=3600), RAM (1..=64 GiB), and nproc (1..=65536)
+    %cpu_zero = i64.eq %cpu_cap, %c0
+    %cpu_gt = i64.ugt %cpu_cap, %max_cpu_sec
+    %ram_zero = i64.eq %ram_cap, %c0
+    %ram_gt = i64.ugt %ram_cap, %max_ram_bytes
+    %np_zero = i64.eq %nproc_cap, %c0
+    %np_gt = i64.ugt %nproc_cap, %max_nproc
+    %bad_q0 = i64.or %cpu_zero, %cpu_gt
+    %bad_q1 = i64.or %ram_zero, %ram_gt
+    %bad_q2 = i64.or %np_zero, %np_gt
+    %bad_q01 = i64.or %bad_q0, %bad_q1
+    %bad_cpu_ram = i64.or %bad_q01, %bad_q2
+
+    // Check 12: bounded /work tmpfs, /out tmpfs (1..=4 GiB), wall timeout (1..=3_600_000 ms), export (1..=512 MiB)
+    %wt_zero = i64.eq %work_tmpfs, %c0
+    %wt_gt = i64.ugt %work_tmpfs, %max_tmpfs_bytes
+    %ot_zero = i64.eq %out_tmpfs, %c0
+    %ot_gt = i64.ugt %out_tmpfs, %max_tmpfs_bytes
+    %wl_zero = i64.eq %wall_ms, %c0
+    %wl_gt = i64.ugt %wall_ms, %max_wall_ms
+    %ex_zero = i64.eq %export_cap, %c0
+    %ex_gt = i64.ugt %export_cap, %max_export_bytes
+    %bad_t0 = i64.or %wt_zero, %wt_gt
+    %bad_t1 = i64.or %ot_zero, %ot_gt
+    %bad_t2 = i64.or %wl_zero, %wl_gt
+    %bad_t3 = i64.or %ex_zero, %ex_gt
+    %bad_t01 = i64.or %bad_t0, %bad_t1
+    %bad_t23 = i64.or %bad_t2, %bad_t3
+    %bad_tmpfs_timeout = i64.or %bad_t01, %bad_t23
+
+    // Check 13: non-zero base_closure_blake3 AND non-zero seccomp_bpf_blake3
+    %bc01 = i64.or %bc0, %bc1
+    %bc23 = i64.or %bc2, %bc3
+    %bc_all = i64.or %bc01, %bc23
+    %bc_zero = i64.eq %bc_all, %c0
+
+    %sc01 = i64.or %sc0, %sc1
+    %sc23 = i64.or %sc2, %sc3
+    %sc_all = i64.or %sc01, %sc23
+    %sc_zero = i64.eq %sc_all, %c0
+    %bad_base_seccomp_dig = i64.or %bc_zero, %sc_zero
+
+    // Check 14: non-zero sandbox_policy_blake3 AND non-zero stage_manifest_blake3
+    %sp01 = i64.or %sp0, %sp1
+    %sp23 = i64.or %sp2, %sp3
+    %sp_all = i64.or %sp01, %sp23
+    %sp_zero = i64.eq %sp_all, %c0
+
+    %sm01 = i64.or %sm0, %sm1
+    %sm23 = i64.or %sm2, %sm3
+    %sm_all = i64.or %sm01, %sm23
+    %sm_zero = i64.eq %sm_all, %c0
+    %bad_pol_stage_dig = i64.or %sp_zero, %sm_zero
+
+    // Priority-encoded fail-closed verdict (2 highest priority .. 14 lowest priority)
+    if %bad_pol_stage_dig {
+      %err = const 14
+    } else {
+    }
+    if %bad_base_seccomp_dig {
+      %err = const 13
+    } else {
+    }
+    if %bad_tmpfs_timeout {
+      %err = const 12
+    } else {
+    }
+    if %bad_cpu_ram {
+      %err = const 11
+    } else {
+    }
+    if %bad_lean_path {
+      %err = const 10
+    } else {
+    }
+    if %bad_stage_mode {
+      %err = const 9
+    } else {
+    }
+    if %bad_mandatory_mount {
+      %err = const 8
+    } else {
+    }
+    if %bad_prot_rw {
+      %err = const 7
+    } else {
+    }
+    if %bad_mount_overlap {
+      %err = const 6
+    } else {
+    }
+    if %bad_mount_bit {
+      %err = const 5
+    } else {
+    }
+    if %bad_seccomp {
+      %err = const 4
+    } else {
+    }
+    if %bad_env {
+      %err = const 3
+    } else {
+    }
+    if %bad_iso {
+      %err = const 2
+    } else {
+    }
+
+    %passed = i64.eq %err, %c0
+    if %passed {
+      %out_cpu = copy %cpu_cap
+      %out_wall = copy %wall_ms
+      %out_ro_mask = copy %ro_mask
+    } else {
+    }
+  }
+
+  buf.store.u64 %out, %c0, %out_cpu
+  buf.store.u64 %out, %c8, %out_wall
+  buf.store.u64 %out, %c16, %out_ro_mask
+  ret %err
+}

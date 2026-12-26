@@ -1,18 +1,19 @@
 #![forbid(unsafe_code)]
-//! Live Stage-1 `.nssa` 6-Kernel TCB Admission Gate + Pure `.nssa` Agent Firewall + Pure `.nssa`
+//! Live Stage-1 `.nssa` 8-Kernel TCB Admission Gate + Pure `.nssa` Agent Firewall + Pure `.nssa`
 //! CAS Store-Routing & Subtyping Policy Kernel E2E Suite (`.npkg` v3, `StrictNpkgV3Only`, ZERO
 //! Rust Fallback).
 //!
-//! Compiles ALL 6 Stage-1 `.nssa` TCB kernels (`tcb_npkg_v3_header_check`,
+//! Compiles ALL 8 Stage-1 `.nssa` TCB kernels (`tcb_npkg_v3_header_check`,
 //! `tcb_nld1_header_check`, `tcb_cic_policy_gate`, `tcb_lms_envelope_gate`,
-//! `tcb_nssa_definit_gate`, `tcb_elf_pvh_gate`) PLUS `kernels/os/noble_firewall_step.nssa` AND
-//! `kernels/os/noble_store_route_step.nssa` (`baseline` AND `regalloc`) via `noble-lower` into
-//! real x86-64 machine bytes, packages each into a real Lean-4.35-proved, code-bound `.npkg` v3
-//! container, admits and RX-seals them strictly through Stage 0 (`admit_stage1_tcb_kernel`),
-//! executes live admission, firewall, and CAS store-routing evaluation on host x86-64 silicon
-//! inside `PROT_NONE`-bracketed W^X RX pages + hardware `PROT_READ` `%io`, atomically W^X
-//! hot-swaps both `noble_firewall_step` and `noble_store_route_step` (`baseline -> regalloc`,
-//! revoking displaced RX regions to `GuardUnmapped`), and proves 1-bit RX code tamper refusals.
+//! `tcb_nssa_definit_gate`, `tcb_elf_pvh_gate`, `tcb_wx_seal_gate`, `tcb_manifest_pin_gate`) PLUS
+//! `kernels/os/noble_firewall_step.nssa` AND `kernels/os/noble_store_route_step.nssa` (`baseline`
+//! AND `regalloc`) via `noble-lower` into real x86-64 machine bytes, packages each into a real
+//! Lean-4.35-proved, code-bound `.npkg` v3 container, admits and RX-seals them strictly through
+//! Stage 0 (`admit_stage1_tcb_kernel`), executes live admission, firewall, and CAS store-routing
+//! evaluation on host x86-64 silicon inside `PROT_NONE`-bracketed W^X RX pages + hardware
+//! `PROT_READ` `%io`, atomically W^X hot-swaps both `noble_firewall_step` and
+//! `noble_store_route_step` (`baseline -> regalloc`, revoking displaced RX regions to
+//! `GuardUnmapped`), and proves 1-bit RX code tamper refusals.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -28,9 +29,12 @@ use noble_embed::spec_hotswap::{
 };
 use noble_embed::stage1_store_boot::{
     admit_stage1_tcb_kernel, Stage1CallArgs, Stage1DispatchPolicy, Stage1LmsEnvelopeInput,
-    Stage1NssaDefInitInput, Stage1SealedExec4ArgPort, Stage1TcbRole, E_STAGE1_TCB_IO_MUTATED,
-    E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC,
-    STAGE1_NSSA_DEFINIT_MAGIC,
+    Stage1ManifestPinInput, Stage1NssaDefInitInput, Stage1SealedExec4ArgPort, Stage1TcbRole,
+    Stage1WxSealInput, E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
+    E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_MANIFEST_ISA_AARCH64,
+    STAGE1_MANIFEST_ISA_X86_64, STAGE1_MANIFEST_PIN_SCHEMA_V2, STAGE1_NSSA_DEFINIT_MAGIC,
+    STAGE1_WX_PROT_RWX, STAGE1_WX_PROT_RX, STAGE1_WX_STATE_REVOKED, STAGE1_WX_STATE_RX_CLEAN,
+    STAGE1_WX_STATE_STAGED_RW,
 };
 use noble_embed::EmbedError;
 use noble_execd::stage1_admit_gate::{
@@ -41,8 +45,9 @@ use noble_execd::stage1_admit_gate::{
     StoreRouteCandidate, StoreRouteDenyReason, StoreRouteOutcome, E_FIREWALL_NPKG_SYMBOL_MISMATCH,
     E_STAGE1_GATE_CIC_BUDGET_REJECTED, E_STAGE1_GATE_CIC_DELTA_REJECTED,
     E_STAGE1_GATE_CIC_OVERLAY_REJECTED, E_STAGE1_GATE_ELF_PVH_REJECTED,
-    E_STAGE1_GATE_LMS_ENVELOPE_REJECTED, E_STAGE1_GATE_NLD1_HEADER_REJECTED,
-    E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED, E_STAGE1_GATE_NSSA_DEFINIT_REJECTED,
+    E_STAGE1_GATE_LMS_ENVELOPE_REJECTED, E_STAGE1_GATE_MANIFEST_PIN_REJECTED,
+    E_STAGE1_GATE_NLD1_HEADER_REJECTED, E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED,
+    E_STAGE1_GATE_NSSA_DEFINIT_REJECTED, E_STAGE1_GATE_WX_SEAL_REJECTED,
     E_STORE_ROUTER_NPKG_SYMBOL_MISMATCH, FIREWALL_STEP_SYMBOL, STORE_ROUTER_CTX_BYTES,
     STORE_ROUTER_IO_BYTES, STORE_ROUTER_REQ_BYTES, STORE_ROUTER_REQ_MAGIC,
     STORE_ROUTER_STEP_SYMBOL,
@@ -589,6 +594,8 @@ struct Stage1FirewallFixture {
     lms_gate: PackagedKernel,
     nssa_definit: PackagedKernel,
     elf_pvh_gate: PackagedKernel,
+    wx_seal_gate: PackagedKernel,
+    manifest_pin_gate: PackagedKernel,
     fw_baseline: PackagedKernel,
     fw_regalloc: PackagedKernel,
     router_baseline: PackagedKernel,
@@ -721,6 +728,34 @@ impl Stage1FirewallFixture {
                 ),
             ),
             (
+                "Stage1FwWxSeal",
+                Stage1TcbRole::WxSealGate,
+                Stage1TcbRole::WxSealGate.default_symbol_name(),
+                0x97u8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_wx_seal_gate.nssa",
+                    Stage1TcbRole::WxSealGate.default_symbol_name(),
+                    false,
+                    "tcb_wx_seal_gate",
+                ),
+            ),
+            (
+                "Stage1FwManifestPin",
+                Stage1TcbRole::ManifestPinGate,
+                Stage1TcbRole::ManifestPinGate.default_symbol_name(),
+                0x98u8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_manifest_pin_gate.nssa",
+                    Stage1TcbRole::ManifestPinGate.default_symbol_name(),
+                    false,
+                    "tcb_manifest_pin_gate",
+                ),
+            ),
+            (
                 "Stage1FwBaseline",
                 Stage1TcbRole::CicPolicyGate,
                 FIREWALL_STEP_SYMBOL,
@@ -778,10 +813,10 @@ impl Stage1FirewallFixture {
             ),
         ];
 
-        let fw_base_elf_copy = lowered_specs[6].4.elf_bytes.clone();
-        let fw_base_stack = lowered_specs[6].4.stack_bound_bytes;
-        let router_base_elf_copy = lowered_specs[8].4.elf_bytes.clone();
-        let router_base_stack = lowered_specs[8].4.stack_bound_bytes;
+        let fw_base_elf_copy = lowered_specs[8].4.elf_bytes.clone();
+        let fw_base_stack = lowered_specs[8].4.stack_bound_bytes;
+        let router_base_elf_copy = lowered_specs[10].4.elf_bytes.clone();
+        let router_base_stack = lowered_specs[10].4.stack_bound_bytes;
 
         let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
         let lean_tmp = TempDirGuard::new("noble-w24-lean");
@@ -840,7 +875,7 @@ impl Stage1FirewallFixture {
         )
         .expect("derive consumer meaning pin");
 
-        // Compile all 10 Lean 4.35 code-bound proofs in parallel.
+        // Compile all 12 Lean 4.35 code-bound proofs in parallel.
         let mut built: Vec<PackagedKernel> = std::thread::scope(|scope| {
             let handles: Vec<_> = lowered_specs
                 .into_iter()
@@ -921,6 +956,8 @@ impl Stage1FirewallFixture {
         let router_baseline = built.pop().expect("router_baseline");
         let fw_regalloc = built.pop().expect("fw_regalloc");
         let fw_baseline = built.pop().expect("fw_baseline");
+        let manifest_pin_gate = built.pop().expect("manifest_pin_gate");
+        let wx_seal_gate = built.pop().expect("wx_seal_gate");
         let elf_pvh_gate = built.pop().expect("elf_pvh_gate");
         let nssa_definit = built.pop().expect("nssa_definit");
         let lms_gate = built.pop().expect("lms_gate");
@@ -1058,6 +1095,8 @@ impl Stage1FirewallFixture {
             lms_gate,
             nssa_definit,
             elf_pvh_gate,
+            wx_seal_gate,
+            manifest_pin_gate,
             fw_baseline,
             fw_regalloc,
             router_baseline,
@@ -1534,15 +1573,53 @@ fn build_valid_static_pvh_elf64_wire() -> Vec<u8> {
     elf
 }
 
+fn valid_wx_seal() -> Stage1WxSealInput {
+    let digest = [0xC3u8; 32];
+    Stage1WxSealInput {
+        cur_state: STAGE1_WX_STATE_STAGED_RW,
+        next_state: STAGE1_WX_STATE_RX_CLEAN,
+        has_seal_permit: 1,
+        has_tlb_flush_witness: 0,
+        has_icache_flush_witness: 1,
+        prot_flags: STAGE1_WX_PROT_RX,
+        page_addr: 0x0040_0000,
+        region_len: 8_192,
+        sym_off: 64,
+        sym_len: 512,
+        expected_rx_digest: digest,
+        actual_rx_digest: digest,
+    }
+}
+
+fn valid_manifest_pin() -> Stage1ManifestPinInput {
+    let mut prev_key = [0x10u8; 32];
+    let mut cur_key = [0x10u8; 32];
+    prev_key[31] = 0x01;
+    cur_key[31] = 0x02;
+    Stage1ManifestPinInput {
+        schema_version: STAGE1_MANIFEST_PIN_SCHEMA_V2,
+        host_isa_id: STAGE1_MANIFEST_ISA_X86_64,
+        pkg_isa_id: STAGE1_MANIFEST_ISA_X86_64,
+        entry_count: 8,
+        require_strict_order: 1,
+        prev_key_hash: prev_key,
+        cur_key_hash: cur_key,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        abi_id: [0x33u8; 32],
+        artifact_blake3: [0x44u8; 32],
+    }
+}
+
 #[test]
-fn stage1_execd_admission_gate_live_six_tcb_kernels_and_fail_closed_controls() {
+fn stage1_execd_admission_gate_live_eight_tcb_kernels_and_fail_closed_controls() {
     let fx = Stage1FirewallFixture::get();
     let mut port = NativeX86Stage1FirewallPort::new(512 * 1024);
     let mut gate = ExecdStage1AdmissionGate::new();
 
     assert_eq!(gate.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
     assert!(!gate.policy().allows_rust_fallback());
-    assert!(!gate.all_six_roles_admitted());
+    assert!(!gate.all_eight_roles_admitted());
 
     let valid_npkg_hdr = build_valid_npkg_v3_header_wire();
     let valid_nld1_hdr = build_valid_nld1_header_wire();
@@ -1556,18 +1633,22 @@ fn stage1_execd_admission_gate_live_six_tcb_kernels_and_fail_closed_controls() {
         lms_envelope: valid_lms_envelope(),
         nssa_definit: valid_nssa_definit(),
         elf_pvh_image_wire: &valid_elf_pvh,
+        wx_seal: valid_wx_seal(),
+        manifest_pin: valid_manifest_pin(),
     };
 
-    // 1. Fail closed until ALL 6 Stage-1 `.nssa` TCB roles are admitted (ZERO Rust fallback!).
-    let six_pkgs = [
+    // 1. Fail closed until ALL 8 Stage-1 `.nssa` TCB roles are admitted (ZERO Rust fallback!).
+    let eight_pkgs = [
         &fx.npkg_hdr,
         &fx.nld1_hdr,
         &fx.cic_gate,
         &fx.lms_gate,
         &fx.nssa_definit,
         &fx.elf_pvh_gate,
+        &fx.wx_seal_gate,
+        &fx.manifest_pin_gate,
     ];
-    for (idx, pkg) in six_pkgs.iter().enumerate() {
+    for (idx, pkg) in eight_pkgs.iter().enumerate() {
         let missing_err = gate
             .gate_incoming_envelope(&port, &valid_env)
             .expect_err("incomplete Stage-1 TCB gate must fail closed with zero Rust fallback");
@@ -1575,13 +1656,13 @@ fn stage1_execd_admission_gate_live_six_tcb_kernels_and_fail_closed_controls() {
         install_tcb_pkg(fx, &mut gate, &mut port, pkg);
         assert_eq!(gate.installed_count(), idx + 1);
     }
-    assert!(gate.all_six_roles_admitted());
-    assert_eq!(port.active_rx_region_count(), 6);
+    assert!(gate.all_eight_roles_admitted());
+    assert_eq!(port.active_rx_region_count(), 8);
 
-    // 2. Valid envelope PASSES all 6 Stage-1 `.nssa` TCB kernels live on x86-64 silicon!
+    // 2. Valid envelope PASSES all 8 Stage-1 `.nssa` TCB kernels live on x86-64 silicon!
     let verdict = gate
         .gate_incoming_envelope(&port, &valid_env)
-        .expect("valid envelope must pass all 6 Stage-1 TCB kernels live on silicon");
+        .expect("valid envelope must pass all 8 Stage-1 TCB kernels live on silicon");
     assert_eq!(verdict.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
     assert_eq!(verdict.npkg_sym_count(), 2);
     assert_eq!(verdict.npkg_total_rx_bytes(), 96);
@@ -1595,6 +1676,12 @@ fn stage1_execd_admission_gate_live_six_tcb_kernels_and_fail_closed_controls() {
     assert_eq!(verdict.elf_pt_load_count(), 2);
     assert_eq!(verdict.elf_rx_load_count(), 1);
     assert_eq!(verdict.elf_entry_vaddr(), 0x0020_0000);
+    assert_eq!(verdict.wx_next_state(), u64::from(STAGE1_WX_STATE_RX_CLEAN));
+    assert_eq!(verdict.wx_region_pages(), 2);
+    assert_eq!(verdict.wx_sym_end(), 576);
+    assert_eq!(verdict.manifest_entry_count(), 8);
+    assert_eq!(verdict.manifest_host_isa_id(), STAGE1_MANIFEST_ISA_X86_64);
+    assert_eq!(verdict.manifest_verified_flag(), 1);
     assert_ne!(verdict.verdict_blake3(), &[0u8; 32]);
 
     // 3a. Corrupt `.npkg` v3 header magic ("NPK2") -> E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED.
@@ -1776,12 +1863,121 @@ fn stage1_execd_admission_gate_live_six_tcb_kernels_and_fail_closed_controls() {
         .expect_err("overlapping physical PT_LOADs must fail closed live on ElfPvhGate");
     assert_eq!(err.code(), E_STAGE1_GATE_ELF_PVH_REJECTED);
 
+    // 3i. W^X seal state-machine adversarial controls live on 7th Stage-1 TCB kernel (`WxSealGate`):
+    //     W+X prot_flags, missing seal permit, 1-bit RX digest mismatch, Revoked resurrection!
+    let mut rwx_wx = valid_wx_seal();
+    rwx_wx.prot_flags = STAGE1_WX_PROT_RWX;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                wx_seal: rwx_wx,
+                ..valid_env
+            },
+        )
+        .expect_err("W+X prot_flags must fail closed live on WxSealGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_WX_SEAL_REJECTED);
+
+    let mut no_permit_wx = valid_wx_seal();
+    no_permit_wx.has_seal_permit = 0;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                wx_seal: no_permit_wx,
+                ..valid_env
+            },
+        )
+        .expect_err("missing seal permit must fail closed live on WxSealGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_WX_SEAL_REJECTED);
+
+    let mut bad_digest_wx = valid_wx_seal();
+    bad_digest_wx.actual_rx_digest[31] ^= 0x01;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                wx_seal: bad_digest_wx,
+                ..valid_env
+            },
+        )
+        .expect_err("1-bit RX digest mismatch must fail closed live on WxSealGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_WX_SEAL_REJECTED);
+
+    let mut resurrect_wx = valid_wx_seal();
+    resurrect_wx.cur_state = STAGE1_WX_STATE_REVOKED;
+    resurrect_wx.next_state = STAGE1_WX_STATE_RX_CLEAN;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                wx_seal: resurrect_wx,
+                ..valid_env
+            },
+        )
+        .expect_err("Revoked -> RxClean resurrection must fail closed live on WxSealGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_WX_SEAL_REJECTED);
+
+    // 3j. Pinned-spec-manifest v2 adversarial controls live on 8th Stage-1 TCB kernel
+    //     (`ManifestPinGate`): bad schema, cross-ISA mismatch, zero spec_id, order violation!
+    let mut bad_schema_mp = valid_manifest_pin();
+    bad_schema_mp.schema_version = 1;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                manifest_pin: bad_schema_mp,
+                ..valid_env
+            },
+        )
+        .expect_err("schema v1 manifest must fail closed live on ManifestPinGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_MANIFEST_PIN_REJECTED);
+
+    let mut cross_isa_mp = valid_manifest_pin();
+    cross_isa_mp.pkg_isa_id = STAGE1_MANIFEST_ISA_AARCH64;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                manifest_pin: cross_isa_mp,
+                ..valid_env
+            },
+        )
+        .expect_err("cross-ISA package must fail closed live on ManifestPinGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_MANIFEST_PIN_REJECTED);
+
+    let mut zero_spec_mp = valid_manifest_pin();
+    zero_spec_mp.spec_id = [0u8; 32];
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                manifest_pin: zero_spec_mp,
+                ..valid_env
+            },
+        )
+        .expect_err("zero spec_id must fail closed live on ManifestPinGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_MANIFEST_PIN_REJECTED);
+
+    let mut bad_order_mp = valid_manifest_pin();
+    bad_order_mp.cur_key_hash = bad_order_mp.prev_key_hash;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                manifest_pin: bad_order_mp,
+                ..valid_env
+            },
+        )
+        .expect_err("duplicate manifest key order must fail closed live on ManifestPinGate");
+    assert_eq!(err.code(), E_STAGE1_GATE_MANIFEST_PIN_REJECTED);
+
     // 4. Read-only `%io` mutation negative control -> E_STAGE1_TCB_IO_MUTATED.
     let mut mut_port = MutatingIoPort {
         inner: NativeX86Stage1FirewallPort::new(512 * 1024),
     };
     let mut mut_gate = ExecdStage1AdmissionGate::new();
-    for pkg in six_pkgs {
+    for pkg in eight_pkgs {
         install_tcb_pkg(fx, &mut mut_gate, &mut mut_port, pkg);
     }
     let io_err = mut_gate

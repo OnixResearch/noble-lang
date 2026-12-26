@@ -1,0 +1,237 @@
+// Stage-1 TCB Resource-Bound Gate: Deterministic Step-Bound, Static-Stack-Bound,
+// Zero-Heap-Allocation, Code-Size & Callee-Depth Composition Monotonicity Verifier.
+//
+// Pure first-order Noble SSA (`.nssa`) Stage-1 TCB kernel validating a fixed 128-byte
+// binary StoreWorld / `.npkg` v3 resource-bound & composition monotonicity frame
+// (`%inp[0..128)`) with strict read-only `%inp` (`@pre readable_const 1 512`),
+// overflow-safe u64 step composition, System V AMD64 16-byte static stack alignment,
+// strict zero-heap-allocation enforcement, bounded callee-depth composition monotonicity,
+// non-zero contract_id binding, zero loops, and zero static hazards.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %out    : u8* (512 B, writable; on success [0..8)=composed_steps,
+//                         [8..16)=composed_stack_bytes, [16..24)=composed_call_depth;
+//                         zeroed on error)
+//   rsi = %inp    : u8* (512 B, strictly read-only 128-byte resource-bound frame; never written)
+//   rdx = %in_len : i64 (input byte length, must be in [128, 512])
+//   rcx = %flags  : i64 (reserved flags; currently unused)
+//   rax = verdict : i64 (0 = VALID resource bounds, 1..=12 = distinct fail-closed error code)
+//
+// Fixed Binary Resource-Bound Frame Layout in `%inp[0..128)` (little-endian scalars, raw 32B hash):
+//   [  0..  8) caller_steps          : u64 (must be > 0)
+//   [  8.. 16) callee_steps          : u64 (0 for leaf, >= 0 for linked callee)
+//   [ 16.. 24) max_step_budget       : u64 (must be in [1, 16_777_216])
+//   [ 24.. 32) old_step_bound        : u64 (must be > 0; requires composed_steps <= old_step_bound)
+//   [ 32.. 36) caller_stack_bytes    : u32 (must be 16-byte aligned)
+//   [ 36.. 40) callee_stack_bytes    : u32 (must be 16-byte aligned)
+//   [ 40.. 44) max_stack_bytes       : u32 (must be 16-byte aligned and <= 65_536)
+//   [ 44.. 48) old_stack_bound       : u32 (requires composed_stack_bytes <= old_stack_bound)
+//   [ 48.. 52) heap_alloc_bytes      : u32 (must equal 0 — zero hot-path heap allocation)
+//   [ 52.. 56) heap_alloc_ops        : u32 (must equal 0 — zero hot-path heap alloc/free calls)
+//   [ 56.. 60) caller_call_depth     : u32
+//   [ 60.. 64) callee_call_depth     : u32
+//   [ 64.. 68) max_call_depth        : u32 (must be <= 16)
+//   [ 68.. 72) old_call_depth_bound  : u32 (requires composed_call_depth <= old_call_depth_bound)
+//   [ 72.. 76) code_bytes            : u32 (must be > 0 and <= max_code_bytes)
+//   [ 76.. 80) max_code_bytes        : u32 (must be in [1, 262_144])
+//   [ 80.. 96) reserved              : [u8; 16]
+//   [ 96..128) contract_id           : [u8; 32] (must be non-zero)
+//
+// Fail-closed error codes:
+//    0 = VALID StoreWorld / `.npkg` v3 resource bounds & composition monotonicity
+//    1 = in_len out of bounds (< 128 or > 512)
+//    2 = zero-heap-allocation invariant violated (heap_alloc_bytes != 0 or heap_alloc_ops != 0)
+//    3 = invalid step budget or zero caller_steps (caller_steps == 0, max_step_budget == 0 or > 16_777_216)
+//    4 = composed step bound overflow or exceeds max_step_budget
+//    5 = step-bound monotonicity violated (old_step_bound == 0 or composed_steps > old_step_bound)
+//    6 = stack alignment or max_stack_bytes cap violated (not 16-byte aligned or > 65_536)
+//    7 = composed static stack bound exceeds max_stack_bytes
+//    8 = static stack monotonicity violated (composed_stack_bytes > old_stack_bound)
+//    9 = max_call_depth exceeds hard cap (> 16)
+//   10 = callee-depth bound or monotonicity violated (> max_call_depth or > old_call_depth_bound)
+//   11 = invalid code-size bound (code_bytes == 0, max_code_bytes == 0, > 262_144, or code_bytes > max_code_bytes)
+//   12 = zero contract_id ([0u8; 32])
+@pre writable_const 0 512
+@pre readable_const 1 512
+fn tcb_resource_bound_gate(buf.u8 %out, buf.u8 %inp, %in_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c8 = const 8
+  %c15 = const 15
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c36 = const 36
+  %c40 = const 40
+  %c44 = const 44
+  %c48 = const 48
+  %c52 = const 52
+  %c56 = const 56
+  %c60 = const 60
+  %c64 = const 64
+  %c68 = const 68
+  %c72 = const 72
+  %c76 = const 76
+  %c128 = const 128
+  %c512 = const 512
+  %max_step_cap = const 16777216
+  %max_stack_cap = const 65536
+  %max_code_cap = const 262144
+
+  let mut %err = 0
+  let mut %out_steps = 0
+  let mut %out_stack = 0
+  let mut %out_depth = 0
+
+  // Check 1: 128 <= in_len <= 512 (unsigned)
+  %len_lt = i64.ult %in_len, %c128
+  %len_gt = i64.ugt %in_len, %c512
+  %len_bad = i64.or %len_lt, %len_gt
+  if %len_bad {
+    %err = const 1
+  } else {
+    // Load scalar resource-bound fields from strictly read-only %inp[0..80)
+    %caller_steps = buf.load.u64 %inp, %c0
+    %callee_steps = buf.load.u64 %inp, %c8
+    %max_step_budget = buf.load.u64 %inp, %c16
+    %old_step_bound = buf.load.u64 %inp, %c24
+    %caller_stack = buf.load.u32 %inp, %c32
+    %callee_stack = buf.load.u32 %inp, %c36
+    %max_stack_bytes = buf.load.u32 %inp, %c40
+    %old_stack_bound = buf.load.u32 %inp, %c44
+    %heap_alloc_bytes = buf.load.u32 %inp, %c48
+    %heap_alloc_ops = buf.load.u32 %inp, %c52
+    %caller_depth = buf.load.u32 %inp, %c56
+    %callee_depth = buf.load.u32 %inp, %c60
+    %max_call_depth = buf.load.u32 %inp, %c64
+    %old_depth_bound = buf.load.u32 %inp, %c68
+    %code_bytes = buf.load.u32 %inp, %c72
+    %max_code_bytes = buf.load.u32 %inp, %c76
+
+    // Load 32-byte contract_id from %inp[96..128)
+    %k0 = buf.load.u64 %inp, 96
+    %k1 = buf.load.u64 %inp, 104
+    %k2 = buf.load.u64 %inp, 112
+    %k3 = buf.load.u64 %inp, 120
+
+    // Check 2: strict zero-heap-allocation invariant
+    %heap_any = i64.or %heap_alloc_bytes, %heap_alloc_ops
+    %bad_heap = i64.ne %heap_any, %c0
+
+    // Check 3: caller_steps > 0 AND 1 <= max_step_budget <= 16_777_216
+    %csteps_zero = i64.eq %caller_steps, %c0
+    %mbudget_zero = i64.eq %max_step_budget, %c0
+    %mbudget_gt = i64.ugt %max_step_budget, %max_step_cap
+    %bad_step_cfg0 = i64.or %csteps_zero, %mbudget_zero
+    %bad_step_cfg = i64.or %bad_step_cfg0, %mbudget_gt
+
+    // Check 4: overflow-safe caller_steps + callee_steps <= max_step_budget
+    %composed_steps = i64.add %caller_steps, %callee_steps
+    %steps_ovf = i64.ult %composed_steps, %caller_steps
+    %steps_gt_budget = i64.ugt %composed_steps, %max_step_budget
+    %bad_step_bound = i64.or %steps_ovf, %steps_gt_budget
+
+    // Check 5: step-bound composition monotonicity (old_step_bound > 0 && composed_steps <= old_step_bound)
+    %old_step_zero = i64.eq %old_step_bound, %c0
+    %steps_gt_old = i64.ugt %composed_steps, %old_step_bound
+    %bad_step_mono = i64.or %old_step_zero, %steps_gt_old
+
+    // Check 6: 16-byte stack alignment for caller/callee/max AND max_stack_bytes <= 65_536
+    %stk_or0 = i64.or %caller_stack, %callee_stack
+    %stk_or = i64.or %stk_or0, %max_stack_bytes
+    %stk_rem = i64.and %stk_or, %c15
+    %stk_unaligned = i64.ne %stk_rem, %c0
+    %mstk_gt = i64.ugt %max_stack_bytes, %max_stack_cap
+    %bad_stack_cfg = i64.or %stk_unaligned, %mstk_gt
+
+    // Check 7: composed_stack_bytes = caller_stack + callee_stack <= max_stack_bytes
+    // (u32 loads are zero-extended to u64, so sum cannot wrap u64)
+    %composed_stack = i64.add %caller_stack, %callee_stack
+    %bad_stack_bound = i64.ugt %composed_stack, %max_stack_bytes
+
+    // Check 8: static-stack monotonicity (composed_stack <= old_stack_bound)
+    %bad_stack_mono = i64.ugt %composed_stack, %old_stack_bound
+
+    // Check 9: max_call_depth <= 16
+    %bad_max_depth = i64.ugt %max_call_depth, %c16
+
+    // Check 10: composed_depth <= max_call_depth AND composed_depth <= old_call_depth_bound
+    %composed_depth = i64.add %caller_depth, %callee_depth
+    %depth_gt_max = i64.ugt %composed_depth, %max_call_depth
+    %depth_gt_old = i64.ugt %composed_depth, %old_depth_bound
+    %bad_depth = i64.or %depth_gt_max, %depth_gt_old
+
+    // Check 11: code_bytes > 0, 1 <= max_code_bytes <= 262_144, code_bytes <= max_code_bytes
+    %code_zero = i64.eq %code_bytes, %c0
+    %mcode_zero = i64.eq %max_code_bytes, %c0
+    %mcode_gt = i64.ugt %max_code_bytes, %max_code_cap
+    %code_gt_max = i64.ugt %code_bytes, %max_code_bytes
+    %bad_c0 = i64.or %code_zero, %mcode_zero
+    %bad_c1 = i64.or %mcode_gt, %code_gt_max
+    %bad_code = i64.or %bad_c0, %bad_c1
+
+    // Check 12: non-zero contract_id ([0u8; 32] forbidden)
+    %k01 = i64.or %k0, %k1
+    %k23 = i64.or %k2, %k3
+    %k_all = i64.or %k01, %k23
+    %bad_contract = i64.eq %k_all, %c0
+
+    // Priority-encoded fail-closed verdict (2 highest priority .. 12 lowest priority)
+    if %bad_contract {
+      %err = const 12
+    } else {
+    }
+    if %bad_code {
+      %err = const 11
+    } else {
+    }
+    if %bad_depth {
+      %err = const 10
+    } else {
+    }
+    if %bad_max_depth {
+      %err = const 9
+    } else {
+    }
+    if %bad_stack_mono {
+      %err = const 8
+    } else {
+    }
+    if %bad_stack_bound {
+      %err = const 7
+    } else {
+    }
+    if %bad_stack_cfg {
+      %err = const 6
+    } else {
+    }
+    if %bad_step_mono {
+      %err = const 5
+    } else {
+    }
+    if %bad_step_bound {
+      %err = const 4
+    } else {
+    }
+    if %bad_step_cfg {
+      %err = const 3
+    } else {
+    }
+    if %bad_heap {
+      %err = const 2
+    } else {
+    }
+
+    %passed = i64.eq %err, %c0
+    if %passed {
+      %out_steps = copy %composed_steps
+      %out_stack = copy %composed_stack
+      %out_depth = copy %composed_depth
+    } else {
+    }
+  }
+
+  buf.store.u64 %out, %c0, %out_steps
+  buf.store.u64 %out, %c8, %out_stack
+  buf.store.u64 %out, %c16, %out_depth
+  ret %err
+}
