@@ -12409,6 +12409,7 @@ enum PromoteDifferentialProfile {
     LmsVerify,
     JsonUtf8,
     TvRegalloc,
+    SqlBtree,
     Generic,
 }
 
@@ -12418,6 +12419,7 @@ enum ResolvedPromoteProfile {
     LmsVerify,
     JsonUtf8,
     TvRegalloc,
+    SqlBtree,
     Generic,
 }
 
@@ -12429,26 +12431,32 @@ impl PromoteDifferentialProfile {
             "lms-verify" => Ok(Self::LmsVerify),
             "json-utf8" => Ok(Self::JsonUtf8),
             "tv-regalloc" => Ok(Self::TvRegalloc),
+            "sql-btree" => Ok(Self::SqlBtree),
             "generic" => Ok(Self::Generic),
             other => Err(CliError::usage(format!(
-                "unknown --profile `{other}` for `noble store promote` (expected auto, blake3-streaming, lms-verify, json-utf8, tv-regalloc, or generic)"
+                "unknown --profile `{other}` for `noble store promote` (expected auto, blake3-streaming, lms-verify, json-utf8, tv-regalloc, sql-btree, or generic)"
             ))),
         }
     }
 
-    fn resolve(self, callee_name: &str) -> ResolvedPromoteProfile {
+    fn resolve(self, callee_name: &str, original_fn_name: &str) -> ResolvedPromoteProfile {
         match self {
             Self::Auto => match callee_name {
                 "noble_blake3_compress" => ResolvedPromoteProfile::Blake3Streaming,
                 "noble_keccak_f1600_perm" => ResolvedPromoteProfile::LmsVerify,
                 "noble_utf8_validate_core" => ResolvedPromoteProfile::JsonUtf8,
                 "noble_tv_cfg_entail_check" => ResolvedPromoteProfile::TvRegalloc,
+                "noble_sql_btree_varint_decode" => ResolvedPromoteProfile::SqlBtree,
+                _ if original_fn_name.starts_with("sql_pager_btree") => {
+                    ResolvedPromoteProfile::SqlBtree
+                }
                 _ => ResolvedPromoteProfile::Generic,
             },
             Self::Blake3Streaming => ResolvedPromoteProfile::Blake3Streaming,
             Self::LmsVerify => ResolvedPromoteProfile::LmsVerify,
             Self::JsonUtf8 => ResolvedPromoteProfile::JsonUtf8,
             Self::TvRegalloc => ResolvedPromoteProfile::TvRegalloc,
+            Self::SqlBtree => ResolvedPromoteProfile::SqlBtree,
             Self::Generic => ResolvedPromoteProfile::Generic,
         }
     }
@@ -13738,6 +13746,664 @@ fn run_tv_regalloc_differential_suite(
     Ok(vectors_checked)
 }
 
+fn run_sql_btree_differential_suite(
+    original: &noble_ssa_ast::StoreWorldSsaProgram,
+    promoted: &noble_ssa_ast::StoreWorldSsaProgram,
+    callees: &BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram>,
+) -> Result<u64, CliError> {
+    const DB_BASE: u64 = 0x1000_0000;
+    const IO_BASE: u64 = 0x2000_0000;
+    const DB_LEN: usize = 524_288;
+    const IO_LEN: usize = 256;
+    const IO_SENTINEL: u8 = 0xA5;
+
+    const OP_INIT_DB: u64 = 1;
+    const OP_INSERT_ROW: u64 = 2;
+    const OP_POINT_LOOKUP: u64 = 3;
+    const OP_RANGE_SCAN_AGG: u64 = 4;
+    const OP_UPDATE_ROW: u64 = 5;
+    const OP_DELETE_ROW: u64 = 6;
+    const OP_VALIDATE_DB: u64 = 7;
+
+    let db_len = original
+        .entry_pre()
+        .writable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 0)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(DB_LEN))
+        .unwrap_or(DB_LEN);
+    let io_len = original
+        .entry_pre()
+        .writable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 1)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(IO_LEN))
+        .unwrap_or(IO_LEN);
+    let empty_callees: BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram> = BTreeMap::new();
+
+    let put_le64 = |buf: &mut [u8], off: usize, v: i64| {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    let get_le64 = |buf: &[u8], off: usize| -> i64 {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&buf[off..off + 8]);
+        i64::from_le_bytes(raw)
+    };
+    let get_be16 = |buf: &[u8], off: usize| -> u16 { u16::from_be_bytes([buf[off], buf[off + 1]]) };
+    let put_be16 = |buf: &mut [u8], off: usize, v: u16| {
+        buf[off..off + 2].copy_from_slice(&v.to_be_bytes());
+    };
+    let put_be32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    };
+
+    let run_step = |label: &str,
+                    op: u64,
+                    io_a: i64,
+                    io_b: i64,
+                    expected_rc: i64,
+                    orig_regions: &mut [PromoteMemRegion],
+                    prom_regions: &mut [PromoteMemRegion]|
+     -> Result<(), CliError> {
+        orig_regions[1].bytes.fill(IO_SENTINEL);
+        prom_regions[1].bytes.fill(IO_SENTINEL);
+        put_le64(&mut orig_regions[1].bytes, 0, io_a);
+        put_le64(&mut orig_regions[1].bytes, 8, io_b);
+        put_le64(&mut prom_regions[1].bytes, 0, io_a);
+        put_le64(&mut prom_regions[1].bytes, 8, io_b);
+
+        let orig_rc = promote_eval_prog(
+            original,
+            [DB_BASE, IO_BASE, op, 0],
+            orig_regions,
+            &empty_callees,
+            0,
+        )?;
+        let prom_rc =
+            promote_eval_prog(promoted, [DB_BASE, IO_BASE, op, 0], prom_regions, callees, 0)?;
+
+        let expected_u64 = expected_rc as u64;
+        if orig_rc != expected_u64 || prom_rc != expected_u64 {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!(
+                    "{label}: return mismatch (expected={expected_rc}, original={}, promoted={})",
+                    orig_rc as i64, prom_rc as i64
+                ),
+            ));
+        }
+        if orig_regions[1].bytes != prom_regions[1].bytes {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: %io buffer [0..{io_len}) diverged"),
+            ));
+        }
+        if prom_regions[1].bytes[48..io_len]
+            .iter()
+            .any(|&b| b != IO_SENTINEL)
+        {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: promoted kernel leaked scratch bytes into %io[48..{io_len})"),
+            ));
+        }
+        if orig_regions[0].bytes != prom_regions[0].bytes {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{label}: %db arena [0..{db_len}) diverged"),
+            ));
+        }
+        Ok(())
+    };
+
+    let mut vectors_checked: u64 = 0;
+
+    // 1. Single-leaf lifecycle across 1-byte..9-byte varints (positive + negative i64 rowids).
+    let mut orig_s1 = [
+        PromoteMemRegion::new(DB_BASE, db_len),
+        PromoteMemRegion::new(IO_BASE, io_len),
+    ];
+    let mut prom_s1 = [
+        PromoteMemRegion::new(DB_BASE, db_len),
+        PromoteMemRegion::new(IO_BASE, io_len),
+    ];
+
+    run_step("sql_init_db", OP_INIT_DB, 0, 0, 0, &mut orig_s1, &mut prom_s1)?;
+    vectors_checked = vectors_checked.saturating_add(1);
+    run_step(
+        "sql_validate_empty",
+        OP_VALIDATE_DB,
+        0,
+        0,
+        0,
+        &mut orig_s1,
+        &mut prom_s1,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(1);
+    run_step(
+        "sql_unknown_op_99",
+        99,
+        0,
+        0,
+        -1,
+        &mut orig_s1,
+        &mut prom_s1,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(1);
+    run_step(
+        "sql_lookup_empty",
+        OP_POINT_LOOKUP,
+        42,
+        0,
+        0,
+        &mut orig_s1,
+        &mut prom_s1,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    let diverse_rows: [(i64, i64); 10] = [
+        (i64::MIN, -1000),
+        (-42, -420),
+        (-1, -1),
+        (0, 0),
+        (1, 10),
+        (127, 1270),
+        (128, 1280),
+        (16_384, 163_840),
+        (1_000_000, 999),
+        (i64::MAX, 7_777_777),
+    ];
+    for &(rowid, val) in &diverse_rows {
+        run_step(
+            "sql_insert_diverse",
+            OP_INSERT_ROW,
+            rowid,
+            val,
+            1,
+            &mut orig_s1,
+            &mut prom_s1,
+        )?;
+    }
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // Duplicate rowid -> -2.
+    run_step(
+        "sql_insert_dup_rowid",
+        OP_INSERT_ROW,
+        -42,
+        9999,
+        -2,
+        &mut orig_s1,
+        &mut prom_s1,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // Point lookups (existing 9-byte negative, 1-byte, 9-byte i64::MAX, absent).
+    for &(rowid, expected_val) in &[
+        (i64::MIN, -1000i64),
+        (-1, -1),
+        (128, 1280),
+        (i64::MAX, 7_777_777),
+    ] {
+        run_step(
+            "sql_lookup_diverse",
+            OP_POINT_LOOKUP,
+            rowid,
+            0,
+            1,
+            &mut orig_s1,
+            &mut prom_s1,
+        )?;
+        let got_val = get_le64(&prom_s1[1].bytes, 8);
+        if got_val != expected_val {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!(
+                    "sql_lookup_diverse({rowid}): val mismatch (got={got_val}, expected={expected_val})"
+                ),
+            ));
+        }
+    }
+    run_step(
+        "sql_lookup_absent",
+        OP_POINT_LOOKUP,
+        555,
+        0,
+        0,
+        &mut orig_s1,
+        &mut prom_s1,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // Update row in-place & absent update.
+    run_step(
+        "sql_update_present",
+        OP_UPDATE_ROW,
+        128,
+        4242,
+        1,
+        &mut orig_s1,
+        &mut prom_s1,
+    )?;
+    run_step(
+        "sql_update_absent",
+        OP_UPDATE_ROW,
+        555,
+        4242,
+        0,
+        &mut orig_s1,
+        &mut prom_s1,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // Range scan aggregation on single leaf.
+    run_step(
+        "sql_range_agg_single_leaf",
+        OP_RANGE_SCAN_AGG,
+        -500,
+        5000,
+        7,
+        &mut orig_s1,
+        &mut prom_s1,
+    )?;
+    if get_le64(&prom_s1[1].bytes, 16) != 7
+        || get_le64(&prom_s1[1].bytes, 24) != (-420 - 1 + 0 + 10 + 1270 + 4242 + 999)
+        || get_le64(&prom_s1[1].bytes, 32) != -420
+        || get_le64(&prom_s1[1].bytes, 40) != 4242
+    {
+        return Err(CliError::fail(
+            "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+            "sql_range_agg_single_leaf: aggregate (count/sum/min/max) mismatch",
+        ));
+    }
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // Delete from single leaf (exercises leaf compaction Sites 6 & 7) + absent delete + validate.
+    run_step(
+        "sql_delete_single_leaf",
+        OP_DELETE_ROW,
+        -42,
+        0,
+        1,
+        &mut orig_s1,
+        &mut prom_s1,
+    )?;
+    run_step(
+        "sql_delete_absent",
+        OP_DELETE_ROW,
+        -42,
+        0,
+        0,
+        &mut orig_s1,
+        &mut prom_s1,
+    )?;
+    run_step(
+        "sql_validate_single_leaf",
+        OP_VALIDATE_DB,
+        0,
+        0,
+        0,
+        &mut orig_s1,
+        &mut prom_s1,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // 2. Multi-page B-Tree split suite (Case 1 first split + Case 2 interior splits into 4 leaves).
+    let mut orig_mp = [
+        PromoteMemRegion::new(DB_BASE, db_len),
+        PromoteMemRegion::new(IO_BASE, io_len),
+    ];
+    let mut prom_mp = [
+        PromoteMemRegion::new(DB_BASE, db_len),
+        PromoteMemRegion::new(IO_BASE, io_len),
+    ];
+    run_step("sql_mp_init", OP_INIT_DB, 0, 0, 0, &mut orig_mp, &mut prom_mp)?;
+
+    const BASE_9B_ROWID: i64 = 1i64 << 56;
+    for idx in 0..177i64 {
+        let rowid = BASE_9B_ROWID + idx * 10;
+        let val = idx * 3 - 200;
+        run_step(
+            "sql_mp_fill_leaf",
+            OP_INSERT_ROW,
+            rowid,
+            val,
+            1,
+            &mut orig_mp,
+            &mut prom_mp,
+        )?;
+    }
+
+    // Snapshot full single leaf for `-3` (arena full) negative control before Case 1 split.
+    let full_leaf_snapshot = orig_mp[0].bytes.clone();
+    {
+        let mut orig_full = [
+            PromoteMemRegion::new(DB_BASE, db_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+        let mut prom_full = [
+            PromoteMemRegion::new(DB_BASE, db_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+        orig_full[0].bytes.copy_from_slice(&full_leaf_snapshot);
+        prom_full[0].bytes.copy_from_slice(&full_leaf_snapshot);
+        put_be32(&mut orig_full[0].bytes, 28, 127);
+        put_be32(&mut prom_full[0].bytes, 28, 127);
+        run_step(
+            "sql_neg_arena_full_split",
+            OP_INSERT_ROW,
+            BASE_9B_ROWID + 177 * 10,
+            500,
+            -3,
+            &mut orig_full,
+            &mut prom_full,
+        )?;
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    // 178th insert triggers Case 1 split (Sites 11, 12, 13, 14).
+    run_step(
+        "sql_mp_split_case1",
+        OP_INSERT_ROW,
+        BASE_9B_ROWID + 177 * 10,
+        177 * 3 - 200,
+        1,
+        &mut orig_mp,
+        &mut prom_mp,
+    )?;
+    if prom_mp[0].bytes[4096] != 0x05 {
+        return Err(CliError::fail(
+            "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+            "sql_mp_split_case1: Page 2 did not promote to 0x05 interior root",
+        ));
+    }
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // Insert 100 more rows into right leaf -> Case 2 split (Sites 1, 9, 10, 13, 14) -> 3 leaves.
+    for idx in 178..278i64 {
+        let rowid = BASE_9B_ROWID + idx * 10;
+        let val = idx * 3 - 200;
+        run_step(
+            "sql_mp_split_case2",
+            OP_INSERT_ROW,
+            rowid,
+            val,
+            1,
+            &mut orig_mp,
+            &mut prom_mp,
+        )?;
+    }
+    // Insert 95 rows into left leaf (interleaved keys) -> non-rightmost Case 2 split -> 4 leaves.
+    for idx in 0..95i64 {
+        let rowid = BASE_9B_ROWID + idx * 10 + 1;
+        let val = idx - 50;
+        run_step(
+            "sql_mp_split_case2_left",
+            OP_INSERT_ROW,
+            rowid,
+            val,
+            1,
+            &mut orig_mp,
+            &mut prom_mp,
+        )?;
+    }
+    let interior_cell_cnt = get_be16(&prom_mp[0].bytes, 4099);
+    if interior_cell_cnt < 2 {
+        return Err(CliError::fail(
+            "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+            format!(
+                "sql_mp_split_case2: expected >= 2 interior separator cells, got {interior_cell_cnt}"
+            ),
+        ));
+    }
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // Multi-page validate (Sites 17, 18, 19, 20), point lookups across leaves, and range agg (Sites 15, 16).
+    run_step(
+        "sql_mp_validate",
+        OP_VALIDATE_DB,
+        0,
+        0,
+        0,
+        &mut orig_mp,
+        &mut prom_mp,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    for &(rowid, expected_val) in &[
+        (BASE_9B_ROWID, -200i64),
+        (BASE_9B_ROWID + 50 * 10 + 1, 0),
+        (BASE_9B_ROWID + 200 * 10, 400),
+        (BASE_9B_ROWID + 277 * 10, 631),
+    ] {
+        run_step(
+            "sql_mp_lookup",
+            OP_POINT_LOOKUP,
+            rowid,
+            0,
+            1,
+            &mut orig_mp,
+            &mut prom_mp,
+        )?;
+        if get_le64(&prom_mp[1].bytes, 8) != expected_val {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("sql_mp_lookup({rowid}): unexpected val"),
+            ));
+        }
+    }
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    run_step(
+        "sql_mp_range_agg_all",
+        OP_RANGE_SCAN_AGG,
+        i64::MIN,
+        i64::MAX,
+        278 + 95,
+        &mut orig_mp,
+        &mut prom_mp,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // Save clean 4-leaf multi-page DB snapshot for adversarial corruption controls (-10..-18).
+    let multipage_snapshot = orig_mp[0].bytes.clone();
+
+    // 3. Empty a non-root child leaf to trigger interior rebuild (Site 8) + freelist unlink, then validate.
+    let mut deleted_any_leaf = false;
+    let initial_interior_k = get_be16(&prom_mp[0].bytes, 4099);
+    for idx in (160..278i64).rev() {
+        let rowid = BASE_9B_ROWID + idx * 10;
+        run_step(
+            "sql_mp_delete_empty_leaf",
+            OP_DELETE_ROW,
+            rowid,
+            0,
+            1,
+            &mut orig_mp,
+            &mut prom_mp,
+        )?;
+        if get_be16(&prom_mp[0].bytes, 4099) < initial_interior_k {
+            deleted_any_leaf = true;
+            break;
+        }
+    }
+    if !deleted_any_leaf {
+        return Err(CliError::fail(
+            "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+            "sql_mp_delete_empty_leaf: failed to trigger non-root leaf unlink / Site 8",
+        ));
+    }
+    run_step(
+        "sql_mp_validate_after_unlink",
+        OP_VALIDATE_DB,
+        0,
+        0,
+        0,
+        &mut orig_mp,
+        &mut prom_mp,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // 4. Adversarial corruption & page-boundary varint OOB suite (-10..-18).
+    let run_corrupt = |label: &str,
+                       op: u64,
+                       io_a: i64,
+                       expected_rc: i64,
+                       mutate: &dyn Fn(&mut [u8])|
+     -> Result<(), CliError> {
+        let mut orig_c = [
+            PromoteMemRegion::new(DB_BASE, db_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+        let mut prom_c = [
+            PromoteMemRegion::new(DB_BASE, db_len),
+            PromoteMemRegion::new(IO_BASE, io_len),
+        ];
+        orig_c[0].bytes.copy_from_slice(&multipage_snapshot);
+        mutate(&mut orig_c[0].bytes);
+        prom_c[0].bytes.copy_from_slice(&orig_c[0].bytes);
+        run_step(label, op, io_a, 0, expected_rc, &mut orig_c, &mut prom_c)
+    };
+
+    // -10: bad header magic
+    run_corrupt("sql_neg_bad_magic", OP_VALIDATE_DB, 0, -10, &|db| {
+        db[0] ^= 0xFF;
+    })?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // -11: bad page size
+    run_corrupt("sql_neg_bad_page_size", OP_VALIDATE_DB, 0, -11, &|db| {
+        put_be16(db, 16, 2048);
+    })?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // -12: page_count < 2 and fcc != version_valid_for
+    run_corrupt("sql_neg_bad_page_count", OP_VALIDATE_DB, 0, -12, &|db| {
+        put_be32(db, 28, 1);
+    })?;
+    run_corrupt("sql_neg_fcc_mismatch", OP_VALIDATE_DB, 0, -12, &|db| {
+        put_be32(db, 92, 0);
+    })?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // -13: invalid Page 1 sqlite_master header
+    run_corrupt("sql_neg_bad_page1_hdr", OP_VALIDATE_DB, 0, -13, &|db| {
+        db[100] = 0x05;
+    })?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // -14: invalid Page 2 root type
+    run_corrupt("sql_neg_bad_page2_type", OP_VALIDATE_DB, 0, -14, &|db| {
+        db[4096] = 0x0A;
+    })?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // -15 & -16: interior Page 2 key varint truncated at 4096 B boundary (Site 1 -> -15, Site 17 -> -16)
+    let trunc_interior_key = |db: &mut [u8]| {
+        put_be16(db, 4108, 4091);
+        put_be32(db, 4096 + 4091, 3);
+        db[4096 + 4095] = 0x80;
+    };
+    run_corrupt(
+        "sql_neg_interior_varint_oob_lookup",
+        OP_POINT_LOOKUP,
+        BASE_9B_ROWID,
+        -15,
+        &trunc_interior_key,
+    )?;
+    run_corrupt(
+        "sql_neg_interior_varint_oob_validate",
+        OP_VALIDATE_DB,
+        0,
+        -16,
+        &trunc_interior_key,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // -16: interior separator keys not strictly ascending
+    run_corrupt("sql_neg_interior_sep_order", OP_VALIDATE_DB, 0, -16, &|db| {
+        let p0 = get_be16(db, 4108);
+        let p1 = get_be16(db, 4110);
+        put_be16(db, 4108, p1);
+        put_be16(db, 4110, p0);
+    })?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // -17: leaf cell payload_size & rowid varints truncated at 4096 B boundary
+    let leaf3_off: usize = 8192;
+    let trunc_leaf_pl = |db: &mut [u8]| {
+        let cnt = usize::from(get_be16(db, leaf3_off + 3));
+        let mid = cnt / 2;
+        put_be16(db, leaf3_off + 8 + mid * 2, 4095);
+        put_be16(db, leaf3_off + 8, 4095);
+        db[leaf3_off + 4095] = 0x80;
+    };
+    run_corrupt(
+        "sql_neg_leaf_pl_varint_oob_lookup",
+        OP_POINT_LOOKUP,
+        BASE_9B_ROWID,
+        -17,
+        &trunc_leaf_pl,
+    )?;
+    run_corrupt(
+        "sql_neg_leaf_pl_varint_oob_agg",
+        OP_RANGE_SCAN_AGG,
+        i64::MIN,
+        -17,
+        &trunc_leaf_pl,
+    )?;
+    run_corrupt(
+        "sql_neg_leaf_pl_varint_oob_validate",
+        OP_VALIDATE_DB,
+        0,
+        -17,
+        &trunc_leaf_pl,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    let trunc_leaf_rowid = |db: &mut [u8]| {
+        let cnt = usize::from(get_be16(db, leaf3_off + 3));
+        let mid = cnt / 2;
+        put_be16(db, leaf3_off + 8 + mid * 2, 4094);
+        put_be16(db, leaf3_off + 8, 4094);
+        db[leaf3_off + 4094] = 11;
+        db[leaf3_off + 4095] = 0x80;
+    };
+    run_corrupt(
+        "sql_neg_leaf_rowid_varint_oob_lookup",
+        OP_POINT_LOOKUP,
+        BASE_9B_ROWID,
+        -17,
+        &trunc_leaf_rowid,
+    )?;
+    run_corrupt(
+        "sql_neg_leaf_rowid_varint_oob_agg",
+        OP_RANGE_SCAN_AGG,
+        i64::MIN,
+        -17,
+        &trunc_leaf_rowid,
+    )?;
+    run_corrupt(
+        "sql_neg_leaf_rowid_varint_oob_validate",
+        OP_VALIDATE_DB,
+        0,
+        -17,
+        &trunc_leaf_rowid,
+    )?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    // -18: leaf rowids out of ascending order
+    run_corrupt("sql_neg_leaf_rowid_order", OP_VALIDATE_DB, 0, -18, &|db| {
+        let p0 = get_be16(db, leaf3_off + 8);
+        let p1 = get_be16(db, leaf3_off + 10);
+        put_be16(db, leaf3_off + 8, p1);
+        put_be16(db, leaf3_off + 10, p0);
+    })?;
+    vectors_checked = vectors_checked.saturating_add(1);
+
+    Ok(vectors_checked)
+}
+
 fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     use noble_store_core::reflective_ablation::{
         compute_candidate_spec_id, compute_promotion_receipt_blake3, compute_why_provenance_blake3,
@@ -13802,7 +14468,7 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: noble store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--profile <auto|blake3-streaming|lms-verify|json-utf8|tv-regalloc|generic>] [--json]"
+                    "usage: noble store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--profile <auto|blake3-streaming|lms-verify|json-utf8|tv-regalloc|sql-btree|generic>] [--json]"
                 );
                 return Ok(());
             }
@@ -13944,7 +14610,7 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
 
     let resolved_profile = profile
         .unwrap_or(PromoteDifferentialProfile::Auto)
-        .resolve(callee_name);
+        .resolve(callee_name, original_prog.fn_name());
     let differential_vectors_checked = match resolved_profile {
         ResolvedPromoteProfile::Blake3Streaming => {
             run_blake3_streaming_differential_suite(&original_prog, &promoted_prog, &callee_store)?
@@ -13957,6 +14623,9 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
         }
         ResolvedPromoteProfile::TvRegalloc => {
             run_tv_regalloc_differential_suite(&original_prog, &promoted_prog, &callee_store)?
+        }
+        ResolvedPromoteProfile::SqlBtree => {
+            run_sql_btree_differential_suite(&original_prog, &promoted_prog, &callee_store)?
         }
         ResolvedPromoteProfile::Generic => {
             run_generic_store_differential_suite(&original_prog, &promoted_prog, &callee_store)?
@@ -14027,6 +14696,13 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
             5u64,
             vec![
                 "Inline 5x duplication of entry-equation entailment and inserted-block rank verification loops inside tv_cfg_regalloc.nssa (bloats verifier proof surface and risks silent edge-entailment drift)".to_string(),
+                "Untrusted macro or preprocessor expansion outside the .nssa waist (breaks alpha-normalized call_sw BLAKE3 identity)".to_string(),
+            ],
+        ),
+        ResolvedPromoteProfile::SqlBtree => (
+            20u64,
+            vec![
+                "Inline 20x duplication of page-bounded SQLite3 9-byte varint decode loops (including all 10 Vein #5 copies) inside sql_pager_btree.nssa (bloats pager proof surface and risks subtle page-boundary OOB drift)".to_string(),
                 "Untrusted macro or preprocessor expansion outside the .nssa waist (breaks alpha-normalized call_sw BLAKE3 identity)".to_string(),
             ],
         ),

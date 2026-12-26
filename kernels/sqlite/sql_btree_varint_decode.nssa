@@ -1,0 +1,91 @@
+// SQLite3 Page-Bounded 9-Byte Big-Endian Varint Decoder —
+// Leaf Store Node (`noble_sql_btree_varint_decode`).
+//
+// Standalone content-addressed StoreWorld `.nssa` leaf kernel factored out of all
+// 20 duplicated SQLite3 varint decode loops (including all 10 Vein #5 `(val, len)`
+// copies) in `kernels/sqlite/sql_pager_btree.nssa`.
+//
+// Exact SQLite3 file-format varint specification (1..=9 bytes), strictly bounded
+// within a single 4096-byte database page inside the 524,288-byte (`128 x 4096 B`)
+// SQLite3 flat arena `%db`:
+//   - Bytes 0..=7: bit 7 is continuation flag; low 7 bits shift into `val`:
+//       val = (val << 7) | (b & 0x7F)
+//     Stops immediately when `(b & 0x80) == 0`.
+//   - Byte 8 (9th byte): all 8 bits are payload:
+//       val = (val << 8) | b
+//   - Fail-closed bounds: requires `%page_off <= 520192` (`524288 - 4096`, unsigned)
+//     and `%rel_off < 4096` (unsigned), and checks `(%rel_off + k) < 4096` before
+//     every byte load so a varint can never cross a 4096-byte page boundary.
+//   - On success: writes decoded 64-bit value to `%io[248..256)` (little-endian u64)
+//     and returns byte length `1..=9`.
+//   - On invalid bounds or page-boundary truncation: writes `0` to `%io[248..256)`
+//     and returns `-1` without any out-of-bounds memory access or `%db` mutation.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %db       : u8* (524,288 B readable SQLite3 flat database arena; never mutated)
+//   rsi = %io       : u8* (256 B writable I/O buffer; writes decoded u64 to `[248..256)`)
+//   rdx = %page_off : i64 (page byte offset in `%db`, must be `<= 520192` unsigned)
+//   rcx = %rel_off  : i64 (starting byte offset within 4096 B page, must be `< 4096` unsigned)
+//   rax             : i64 (bytes consumed `1..=9` on success, `-1` on invalid bounds / truncation)
+@pre readable_const 0 524288
+@pre writable_const 1 256
+fn noble_sql_btree_varint_decode(buf.u8 %db, buf.u8 %io, %page_off: i64, %rel_off: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c7 = const 7
+  %c8 = const 8
+  %c9 = const 9
+  %c127 = const 127
+  %c128 = const 128
+  %c248 = const 248
+  %c4096 = const 4096
+  %c520192 = const 520192
+
+  let mut %rc = -1
+  let mut %val = 0
+
+  %po_ok = i64.ule %page_off, %c520192
+  %ro_ok = i64.ult %rel_off, %c4096
+  %pre_ok = i64.and %po_ok, %ro_ok
+
+  if %pre_ok {
+    for %k in 0..%c9 {
+      %r = i64.add %rel_off, %k
+      %oob = i64.uge %r, %c4096
+      if %oob {
+        break_if %c1
+      } else {
+      }
+      %a = i64.add %page_off, %r
+      %b = buf.load.u8 %db, %a
+      %is9 = i64.eq %k, %c8
+      if %is9 {
+        %sh = i64.shl %val, %c8
+        %val = i64.or %sh, %b
+        %rc = copy %c9
+        break_if %c1
+      } else {
+        %sh = i64.shl %val, %c7
+        %lo7 = i64.and %b, %c127
+        %val = i64.or %sh, %lo7
+        %hi = i64.and %b, %c128
+        %dn = i64.eq %hi, %c0
+        if %dn {
+          %rc = i64.add %k, %c1
+          break_if %c1
+        } else {
+        }
+      }
+    }
+  } else {
+  }
+
+  %ok = i64.sgt %rc, %c0
+  if %ok {
+    buf.store.u64 %io, %c248, %val
+  } else {
+    buf.store.u64 %io, %c248, %c0
+  }
+
+  ret %rc
+}
