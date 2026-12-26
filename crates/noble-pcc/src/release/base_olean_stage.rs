@@ -64,10 +64,18 @@ pub enum BaseOleanClosure {
 }
 impl Cl {
     pub const fn modules(self) -> &'static [&'static str] {
-        closure_modules_by_tag(self as u8)
+        match self {
+            Cl::StoreWorld => &STAGE_STORE_WORLD_MODULES,
+            Cl::StoreWorldRfc8439 => &STAGE_RFC8439_MODULES,
+            Cl::NobleBaseDefs => &STAGE_BASE_DEFS_MODULES,
+        }
     }
     pub const fn compile_waves(self) -> &'static [&'static [&'static str]] {
-        closure_compile_waves_by_tag(self as u8)
+        match self {
+            Cl::StoreWorld => &STAGE_STORE_WORLD_WAVES,
+            Cl::StoreWorldRfc8439 => &STAGE_RFC8439_WAVES,
+            Cl::NobleBaseDefs => &STAGE_BASE_DEFS_WAVES,
+        }
     }
     pub const fn pinned_source_closure_blake3(self) -> SS {
         closure_pinned_source_blake3_by_tag(self as u8)

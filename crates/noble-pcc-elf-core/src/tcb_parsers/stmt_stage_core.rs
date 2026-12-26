@@ -3589,24 +3589,6 @@ pub const fn stmt_sym_str(id: u8) -> &'static str {
     }
 }
 
-/// Resolve closure modules by closed closure tag (`0=StoreWorld`, `1=StoreWorldRfc8439`, `2=NobleBaseDefs`).
-pub const fn closure_modules_by_tag(tag: u8) -> &'static [&'static str] {
-    match tag {
-        STAGE_CLOSURE_STORE_WORLD_TAG => &STAGE_STORE_WORLD_MODULES,
-        STAGE_CLOSURE_STORE_WORLD_RFC8439_TAG => &STAGE_RFC8439_MODULES,
-        _ => &STAGE_BASE_DEFS_MODULES,
-    }
-}
-
-/// Resolve closure compile waves by closed closure tag.
-pub const fn closure_compile_waves_by_tag(tag: u8) -> &'static [&'static [&'static str]] {
-    match tag {
-        STAGE_CLOSURE_STORE_WORLD_TAG => &STAGE_STORE_WORLD_WAVES,
-        STAGE_CLOSURE_STORE_WORLD_RFC8439_TAG => &STAGE_RFC8439_WAVES,
-        _ => &STAGE_BASE_DEFS_WAVES,
-    }
-}
-
 /// Resolve pinned source closure BLAKE3 hex string by closed closure tag.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const fn closure_pinned_source_blake3_by_tag(tag: u8) -> &'static str {

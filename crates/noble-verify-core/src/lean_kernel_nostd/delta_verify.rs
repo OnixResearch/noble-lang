@@ -192,7 +192,7 @@ fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
                 body,
             } => Ex::Lam {
                 binder_name: mn(b),
-                binder_info: Bi::ALL[U::from(i.min(3))],
+                binder_info: Bi::from_tag(i),
                 ty: di(ty),
                 body: di(body),
             },
@@ -203,7 +203,7 @@ fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_decls: U) -> R<Deo> {
                 body,
             } => Ex::ForallE {
                 binder_name: mn(b),
-                binder_info: Bi::ALL[U::from(i.min(3))],
+                binder_info: Bi::from_tag(i),
                 ty: di(ty),
                 body: di(body),
             },

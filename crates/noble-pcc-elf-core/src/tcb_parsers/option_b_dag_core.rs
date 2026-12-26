@@ -6083,9 +6083,6 @@ pub const OPTB_BINDER_INFO_ALL: [BinderInfo; 4] = [
 ];
 
 impl BinderInfo {
-    /// Canonical 4-element table indexed by Lean 4 binder-info tag (`0..=3`).
-    pub const ALL: [Self; 4] = OPTB_BINDER_INFO_ALL;
-
     /// Total clamped decoding from binder-info tag byte (`0..=3`).
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub const fn from_tag(tag: u8) -> Self {
