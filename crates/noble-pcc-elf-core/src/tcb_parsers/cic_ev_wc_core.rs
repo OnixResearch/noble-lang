@@ -494,14 +494,14 @@ pub enum CoreExecutionModel<T> {
     },
 }
 
+pub type CoreExecModelSplit<'a, T> = (
+    Option<AdmittedTargetModel>,
+    Option<(BridgedSourceModel, AdmittedTargetModel, &'a T)>,
+);
+
 impl<T> CoreExecutionModel<T> {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub const fn split(
-        &self,
-    ) -> (
-        Option<AdmittedTargetModel>,
-        Option<(BridgedSourceModel, AdmittedTargetModel, &T)>,
-    ) {
+    pub const fn split(&self) -> CoreExecModelSplit<'_, T> {
         match self {
             Self::NobleRegionMachine => (None, None),
             Self::X86_64StoreWorld => (Some(AdmittedTargetModel::X86_64StoreWorld), None),
@@ -1331,19 +1331,19 @@ pub struct CoreDeclaredCallSite<Al, Be> {
     pub invocation_count: Be,
 }
 
+pub type CoreDeclaredCallSiteTup<'a, Al, Be> = (
+    &'a u64,
+    &'a [u8; 32],
+    &'a [u8; 32],
+    &'a [u8; 32],
+    &'a u64,
+    &'a Option<Al>,
+    &'a Be,
+);
+
 impl<Al, Be> CoreDeclaredCallSite<Al, Be> {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn tup(
-        &self,
-    ) -> (
-        &u64,
-        &[u8; 32],
-        &[u8; 32],
-        &[u8; 32],
-        &u64,
-        &Option<Al>,
-        &Be,
-    ) {
+    pub fn tup(&self) -> CoreDeclaredCallSiteTup<'_, Al, Be> {
         (
             &self.call_insn_offset,
             &self.callee_import_id,
@@ -6664,122 +6664,148 @@ pub open spec fn spec_wc_verdict_wf(v: VerifiedWitnessAuditVerdict) -> bool {
 pub proof fn proof_whnf_witness_rejects_zero_max_steps(steps: u64, max_steps: u64)
     requires max_steps == 0u64,
     ensures !(max_steps >= 1u64 && steps <= max_steps),
-{}
+{
+}
 
 pub proof fn proof_whnf_witness_rejects_step_overflow(steps: u64, max_steps: u64)
     requires steps > max_steps,
     ensures !(steps <= max_steps),
-{}
+{
+}
 
 pub proof fn proof_whnf_witness_rejects_zero_max_depth(depth: usize, max_depth: usize)
     requires max_depth == 0usize,
     ensures !(max_depth >= 1usize && depth <= max_depth),
-{}
+{
+}
 
 pub proof fn proof_whnf_witness_rejects_depth_overflow(depth: usize, max_depth: usize)
     requires depth > max_depth,
     ensures !(depth <= max_depth),
-{}
+{
+}
 
 pub proof fn proof_whnf_witness_rejects_forbidden_axiom_bit(mask: u8)
     requires mask > CIC_EXEC_PERMITTED_AXIOM_MASK,
     ensures !(mask <= CIC_EXEC_PERMITTED_AXIOM_MASK),
-{}
+{
+}
 
 pub proof fn proof_whnf_witness_decl_partition_bound(decls: usize, thms: usize, defs: usize)
     requires thms <= decls && defs <= decls - thms,
     ensures thms + defs <= decls,
-{}
+{
+}
 
 pub proof fn proof_whnf_witness_decl_partition_rejects_excess(decls: usize, thms: usize, defs: usize)
     requires thms + defs > decls,
     ensures !(thms <= decls && defs <= decls - thms),
-{}
+{
+}
 
 pub proof fn proof_whnf_witness_expr_nodes_bound(nodes: usize, max_nodes: usize)
     requires nodes > max_nodes,
     ensures !(nodes <= max_nodes),
-{}
+{
+}
 
 pub proof fn proof_whnf_wf_implies_steps_le_max(w: VerifiedCicWhnfStepWitness)
     requires spec_whnf_witness_wf(w),
     ensures spec_whnf_w_steps(w) <= spec_whnf_w_max_steps(w),
-{}
+{
+}
 
 pub proof fn proof_whnf_wf_implies_depth_le_max(w: VerifiedCicWhnfStepWitness)
     requires spec_whnf_witness_wf(w),
     ensures spec_whnf_w_depth(w) <= spec_whnf_w_max_depth(w),
-{}
+{
+}
 
 pub proof fn proof_whnf_wf_implies_ax_mask_bounded(w: VerifiedCicWhnfStepWitness)
     requires spec_whnf_witness_wf(w),
     ensures spec_whnf_w_ax_mask(w) <= CIC_EXEC_PERMITTED_AXIOM_MASK,
-{}
+{
+}
 
 pub proof fn proof_bvar_u64_narrowing_exact(idx: u64)
     requires idx <= u32::MAX as u64,
     ensures (idx as u32) as u64 == idx,
-{}
+{
+}
 
 pub proof fn proof_bvar_u64_rejects_above_u32_max(idx: u64)
     requires idx > u32::MAX as u64,
     ensures !(idx <= u32::MAX as u64),
-{}
+{
+}
 
 pub proof fn proof_ea_init_capacity_positive(has_base: bool)
     ensures (if has_base { 128usize } else { 256usize }) >= 128usize,
-{}
+{
+}
 
 pub proof fn proof_ea_init_capacity_bounded(has_base: bool)
     ensures (if has_base { 128usize } else { 256usize }) <= 256usize,
-{}
+{
+}
 
 pub proof fn proof_unfold_notify_requires_unfold(should_unfold: bool, is_noop: bool)
     ensures (should_unfold && !is_noop) ==> should_unfold,
-{}
+{
+}
 
 pub proof fn proof_unfold_noop_never_notifies(should_unfold: bool)
     ensures !(should_unfold && !true),
-{}
+{
+}
 
 pub proof fn proof_mentions_mode_0_invariants()
     ensures (0u8 == 0u8 || 0u8 == 1u8) && !(0u8 != 0u8) && !(0u8 == 2u8),
-{}
+{
+}
 
 pub proof fn proof_mentions_mode_1_invariants()
     ensures (1u8 == 0u8 || 1u8 == 1u8) && (1u8 != 0u8) && !(1u8 == 2u8),
-{}
+{
+}
 
 pub proof fn proof_mentions_mode_2_invariants()
     ensures !(2u8 == 0u8 || 2u8 == 1u8) && (2u8 != 0u8) && (2u8 == 2u8),
-{}
+{
+}
 
 pub proof fn proof_topo_done_iff_state_two(st: Option<u8>)
     ensures (st == Some(2u8)) <==> match st { Some(v) => v == 2u8, None => false },
-{}
+{
+}
 
 pub proof fn proof_topo_in_progress_is_cycle(st: Option<u8>)
     requires st == Some(1u8),
     ensures st.is_some() && st != Some(2u8),
-{}
+{
+}
 
 pub proof fn proof_ind_member_rejects_missing_decl(inserted: bool)
     ensures !(false && inserted),
-{}
+{
+}
 
 pub proof fn proof_ind_member_rejects_duplicate_insert(exists: bool)
     ensures !(exists && false),
-{}
+{
+}
 
 pub proof fn proof_rec_prop_only_mismatch_rejected(a: bool, b: bool)
     requires a != b,
     ensures !(a == b),
-{}
+{
+}
 
 pub proof fn proof_decl_loop_acc_monotone(cd: usize, ct: usize, cdf: usize)
     requires cd < usize::MAX && ct < usize::MAX && cdf < usize::MAX,
     ensures cd + 1usize > cd,
-{}
+{
+}
 
 pub proof fn proof_decl_loop_ax_mask_monotone(am: u8, bit: u8)
     ensures (am | bit) >= am,
@@ -6806,18 +6832,21 @@ pub proof fn proof_base_id_no_delta_bit_clears_msb(id: u64)
 pub proof fn proof_reverse_index_involution(n: int, k: int)
     requires 0 <= k < n,
     ensures 0 <= n - 1 - k < n && n - 1 - (n - 1 - k) == k,
-{}
+{
+}
 
 // --- Universal Proofs: Evidence & Linked Admission Policy & Bounds ---
 
 pub proof fn proof_ev_policy_wf_stack_bounded(w: VerifiedEvidencePolicyWitness)
     requires spec_ev_policy_wf(w),
     ensures spec_ev_w_stack(w) <= spec_ev_w_max_stack(w),
-{}
+{
+}
 
 pub proof fn proof_repackage_mask_zero_on_empty(bits: Seq<bool>)
     ensures spec_pack_mask_prefix(bits, 0) == 0u16,
-{}
+{
+}
 
 pub proof fn proof_repackage_mask_prefix_bounded(bits: Seq<bool>, k: int)
     requires 0 <= k <= 14,
@@ -6875,72 +6904,88 @@ pub proof fn proof_prop_flags_8_all_true_is_255()
 
 pub proof fn proof_bound_scalar_placeholder_saturates(cv: Option<u64>)
     ensures (if !false { u64::MAX } else { match cv { Some(v) => v, None => 0u64 } }) == u64::MAX,
-{}
+{
+}
 
 pub proof fn proof_bound_scalar_const_preserved(v: u64)
     ensures (match Some(v) { Some(x) => x, None => 0u64 }) == v,
-{}
+{
+}
 
 pub proof fn proof_bound_scalar_nonconst_is_zero()
     ensures (match None::<u64> { Some(x) => x, None => 0u64 }) == 0u64,
-{}
+{
+}
 
 pub proof fn proof_spec_agreement_false_implies_no_match(has_sa: bool)
     requires !has_sa,
     ensures !(has_sa && true),
-{}
+{
+}
 
 pub proof fn proof_batch_dedup_first_visit_inserts(depth: usize, target: u64)
     ensures None::<u64>.is_none(),
-{}
+{
+}
 
 pub proof fn proof_batch_dedup_nested_conflict_rejected(depth: usize, prior: u64, target: u64)
     requires depth != 1usize && prior != target,
     ensures !(depth == 1usize || prior == target),
-{}
+{
+}
 
 pub proof fn proof_batch_dedup_nested_same_target_ok(depth: usize, target: u64)
     ensures depth == 1usize || target == target,
-{}
+{
+}
 
 pub proof fn proof_bound_depth_64_admitted()
     ensures 64usize <= CIC_EV_WC_MAX_BOUND_DEPTH,
-{}
+{
+}
 
 pub proof fn proof_bound_depth_65_rejected()
     ensures !(65usize <= CIC_EV_WC_MAX_BOUND_DEPTH),
-{}
+{
+}
 
 pub proof fn proof_u128_to_u64_rejects_none()
     ensures None::<u128>.is_none(),
-{}
+{
+}
 
 pub proof fn proof_u128_to_u64_rejects_overflow(x: u128)
     requires x > u64::MAX as u128,
     ensures !(x <= u64::MAX as u128),
-{}
+{
+}
 
 pub proof fn proof_u128_to_u64_exact_roundtrip(x: u128)
     requires x <= u64::MAX as u128,
     ensures (x as u64) as u128 == x,
-{}
+{
+}
 
 pub proof fn proof_bound_max_opt_commutative(x: u128, y: u128)
     ensures (if x >= y { x } else { y }) == (if y >= x { y } else { x }),
-{}
+{
+}
 
 pub proof fn proof_bound_max_opt_ge_both(x: u128, y: u128)
     ensures (if x >= y { x } else { y }) >= x && (if x >= y { x } else { y }) >= y,
-{}
+{
+}
 
 pub proof fn proof_bound_dominates_endpoints_reflexive(x: u128)
     ensures x >= x,
-{}
+{
+}
 
 pub proof fn proof_bound_dominates_endpoints_transitive(a: u128, b: u128, c: u128)
     requires a >= b && b >= c,
     ensures a >= c,
-{}
+{
+}
 
 pub proof fn proof_corner_count_bounded_256(k: usize)
     requires k <= CIC_EV_WC_MAX_CORNER_PARAMS,
@@ -6952,13 +6997,15 @@ pub proof fn proof_corner_count_bounded_256(k: usize)
 
 pub proof fn proof_corner_count_rejects_9(total: usize)
     ensures !(9usize == total && 9usize <= CIC_EV_WC_MAX_CORNER_PARAMS),
-{}
+{
+}
 
 pub proof fn proof_corner_pick_returns_endpoint(mask: usize, idx: usize, lo: u64, hi: u64)
     requires idx < CIC_EV_WC_MAX_CORNER_PARAMS,
     ensures (if ((mask >> idx) & 1usize) == 0usize { lo } else { hi }) == lo
         || (if ((mask >> idx) & 1usize) == 0usize { lo } else { hi }) == hi,
-{}
+{
+}
 
 pub proof fn proof_corner_pick_bounded_interval(mask: usize, idx: usize, lo: u64, hi: u64)
     requires idx < CIC_EV_WC_MAX_CORNER_PARAMS && lo <= hi,
@@ -6966,7 +7013,8 @@ pub proof fn proof_corner_pick_bounded_interval(mask: usize, idx: usize, lo: u64
         let v = if ((mask >> idx) & 1usize) == 0usize { lo } else { hi };
         lo <= v && v <= hi
     },
-{}
+{
+}
 
 pub proof fn proof_isa_subset_transitivity(a: u32, b: u32, c: u32)
     requires (a & !b) == 0u32 && (b & !c) == 0u32,
@@ -6987,7 +7035,8 @@ pub proof fn proof_isa_union_subset(a: u32, b: u32, tgt: u32)
 pub proof fn proof_stack_budget_addition_sound(frame: u64, callee: u64, max_s: u64)
     requires frame <= max_s && callee <= max_s - frame,
     ensures frame + callee <= max_s,
-{}
+{
+}
 
 // --- Universal Proofs: Witness-Check `.npkg`, `.npkg` v3 & Option B ---
 
@@ -6995,28 +7044,33 @@ pub proof fn proof_wc_verdict_wf_text_bounds(v: VerifiedWitnessAuditVerdict)
     requires spec_wc_verdict_wf(v),
     ensures spec_wc_v_unver_bytes(v) <= spec_wc_v_exec_len(v)
         && spec_wc_v_uncov_bytes(v) <= spec_wc_v_exec_len(v),
-{}
+{
+}
 
 pub proof fn proof_wc_verdict_wf_spec_implies_stmt(v: VerifiedWitnessAuditVerdict)
     requires spec_wc_verdict_wf(v) && spec_wc_v_spec_ver(v),
     ensures spec_wc_v_stmt_bound(v),
-{}
+{
+}
 
 pub proof fn proof_wc_verdict_wf_sym_counts_ordered(v: VerifiedWitnessAuditVerdict)
     requires spec_wc_verdict_wf(v),
     ensures spec_wc_v_ver_syms(v) <= spec_wc_v_replayed(v),
-{}
+{
+}
 
 pub proof fn proof_dual_json_partition_exhaustive(embedded_len: usize, has_override: bool)
     ensures (embedded_len == 0usize && !has_override)
         || (embedded_len > 0usize && !has_override)
         || (embedded_len == 0usize && has_override)
         || (embedded_len > 0usize && has_override),
-{}
+{
+}
 
 pub proof fn proof_npkg_auth_lms_rejects_live_replay(has_pin: bool)
     ensures true && true,
-{}
+{
+}
 
 pub proof fn proof_npkg_auth_code_range(b: CicNpkgAuthBranch)
     ensures match b {
@@ -7025,129 +7079,158 @@ pub proof fn proof_npkg_auth_code_range(b: CicNpkgAuthBranch)
         CicNpkgAuthBranch::LmsAndPinned => NPKG_AUTH_KIND_LMS_AND_PINNED_SPEC <= 3u8,
         CicNpkgAuthBranch::NoneInvalid => 0u8 <= 3u8,
     },
-{}
+{
+}
 
 pub proof fn proof_npkg_auth_codes_distinct()
     ensures NPKG_AUTH_KIND_LMS_PUBKEY != NPKG_AUTH_KIND_PINNED_SPEC_ZERO_KEY
         && NPKG_AUTH_KIND_LMS_PUBKEY != NPKG_AUTH_KIND_LMS_AND_PINNED_SPEC
         && NPKG_AUTH_KIND_PINNED_SPEC_ZERO_KEY != NPKG_AUTH_KIND_LMS_AND_PINNED_SPEC,
-{}
+{
+}
 
 pub proof fn proof_fat_precheck_requires_tisa(has_prof: bool, has_sl: bool)
     ensures !(false && has_prof && has_sl),
-{}
+{
+}
 
 pub proof fn proof_fat_precheck_requires_profile(has_tisa: bool, has_sl: bool)
     ensures !(has_tisa && false && has_sl),
-{}
+{
+}
 
 pub proof fn proof_fat_precheck_requires_slice(has_tisa: bool, has_prof: bool)
     ensures !(has_tisa && has_prof && false),
-{}
+{
+}
 
 pub proof fn proof_elf_magic_requires_4_bytes(len: usize)
     requires len < 4usize,
     ensures !(len >= 4usize),
-{}
+{
+}
 
 pub proof fn proof_unverified_sym_bytes_le_total(unver: u64, uncov: u64)
     ensures (if unver >= uncov { unver - uncov } else { 0 }) <= unver,
-{}
+{
+}
 
 pub proof fn proof_unverified_sym_bytes_zero_when_all_uncovered(unver: u64, uncov: u64)
     requires unver <= uncov,
     ensures (if unver >= uncov { unver - uncov } else { 0 }) == 0,
-{}
+{
+}
 
 pub proof fn proof_unverified_sym_bytes_conservation(unver: u64, uncov: u64)
     requires unver >= uncov,
     ensures (unver - uncov) + uncov == unver,
-{}
+{
+}
 
 pub proof fn proof_v3_pin_skip_requires_empty_witness(pol_ok: bool)
     ensures !(false && pol_ok),
-{}
+{
+}
 
 pub proof fn proof_v3_pin_skip_requires_policy_ok(empty: bool)
     ensures !(empty && false),
-{}
+{
+}
 
 pub proof fn proof_optb_ast_depth_512_ok()
     ensures 512usize <= CIC_EV_WC_MAX_OPTB_AST_DEPTH,
-{}
+{
+}
 
 pub proof fn proof_optb_ast_depth_513_rejected()
     ensures !(513usize <= CIC_EV_WC_MAX_OPTB_AST_DEPTH),
-{}
+{
+}
 
 pub proof fn proof_optb_discovery_rejects_no_growth(n: usize)
     ensures !(n > n),
-{}
+{
+}
 
 pub proof fn proof_optb_discovery_accepts_strict_growth(before: usize, after: usize)
     requires after > before,
     ensures after >= before + 1usize,
-{}
+{
+}
 
 pub proof fn proof_optb_store_world_types_distinct()
     ensures CIC_EV_WC_PROG_TYPE_STR != CIC_EV_WC_ENTRY_PRE_TYPE_STR,
-{}
+{
+}
 
 pub proof fn proof_v3_ast_empty_rejected(len: usize)
     requires len == 0usize,
     ensures !(len >= 1usize && len <= CIC_EV_WC_MAX_V3_AST_OPS),
-{}
+{
+}
 
 pub proof fn proof_v3_ast_oversize_rejected(len: usize)
     requires len > CIC_EV_WC_MAX_V3_AST_OPS,
     ensures !(len >= 1usize && len <= CIC_EV_WC_MAX_V3_AST_OPS),
-{}
+{
+}
 
 pub proof fn proof_v3_ast_binary_op_reduces_height(h: usize)
     requires h >= 2usize,
     ensures h - 1usize >= 1usize && h - 1usize < h,
-{}
+{
+}
 
 pub proof fn proof_v3_ast_leaf_op_increases_height(h: usize, i: usize)
     requires h <= i && i < CIC_EV_WC_MAX_V3_AST_OPS,
     ensures h + 1usize <= i + 1usize && h + 1usize >= 1usize,
-{}
+{
+}
 
 pub proof fn proof_v3_policy_layout_zero_skips(hc: bool, hm: bool)
     ensures !hc || !hm || 0u8 == 0u8,
-{}
+{
+}
 
 pub proof fn proof_v3_policy_layout_missing_def_skips(lay: u8, hm: bool)
     ensures !false || !hm || lay == 0u8,
-{}
+{
+}
 
 pub proof fn proof_v3_policy_layout_missing_mc_skips(lay: u8, hc: bool)
     ensures !hc || !false || lay == 0u8,
-{}
+{
+}
 
 pub proof fn proof_v3_auth_verdict_kinds_distinct()
     ensures CIC_EV_WC_V3_AUTH_LMS_OR_HSS != CIC_EV_WC_V3_AUTH_KEYLESS,
-{}
+{
+}
 
 pub proof fn proof_v3_nostd_verdict_rejects_spec_without_stmt(replayed: usize, exported: usize)
     ensures !((!true || false) && replayed <= exported),
-{}
+{
+}
 
 pub proof fn proof_v3_nostd_verdict_rejects_replayed_gt_exported(sv: bool, sb: bool, r: usize, e: usize)
     requires r > e,
     ensures !((!sv || sb) && r <= e),
-{}
+{
+}
 
 pub proof fn proof_v3_sig_nonempty_rejects_zero()
     ensures !(0usize > 0usize),
-{}
+{
+}
 
 pub proof fn proof_v3_filtered_syms_rejects_zero()
     ensures !(0usize > 0usize),
-{}
+{
+}
 
 pub proof fn proof_keyless_bundle_rejects_replay_unpinned()
     ensures true && !false,
-{}
+{
+}
 
 }

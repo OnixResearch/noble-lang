@@ -40,11 +40,6 @@ macro_rules! hex_wire {
         }
     };
 }
-pub(crate) fn cat(ps: &[&[u8]]) -> V<u8> {
-    let mut o = V::with_capacity(ps.iter().map(|s| s.len()).sum());
-    ps.iter().for_each(|s| o.extend_from_slice(s));
-    o
-}
 fn astr(b: &[u8]) -> String {
     String::from_utf8(b.to_vec()).unwrap_or_default()
 }

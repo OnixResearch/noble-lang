@@ -63,15 +63,6 @@ macro_rules! lms_base {
     };
 }
 pub(crate) use lms_base;
-pub(crate) fn build_npkg_lms_msg(dom: &str, digs: &[&B3], tail: &[&[u8]]) -> V<u8> {
-    let mut m = cat(&[dom.as_bytes(), &[0]]);
-    for d in digs {
-        m.extend_from_slice(*d);
-        m.push(0);
-    }
-    tail.iter().for_each(|s| m.extend_from_slice(s));
-    m
-}
 pub fn canonical_npkg_lms_signing_message(i: &L1) -> V<u8> {
     nrc::encode_npkg_lms_signing_message_v1_core(i).to_vec()
 }

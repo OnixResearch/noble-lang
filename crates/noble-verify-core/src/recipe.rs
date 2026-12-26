@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
-pub(crate) use crate::option_b_dag::t::{pub_codes as pub_err_codes, *};
+pub(crate) use crate::option_b_dag::t::*;
 pub(crate) use noble_pcc_elf_core::{
-    blake3_core::blake3_hash_256 as blake3_bytes,
-    tcb_parsers::ssa_ast_recipe_core::{self as sar, blake3_slices_core as blake3_slices},
+    blake3_core::blake3_hash_256 as blake3_bytes, tcb_parsers::ssa_ast_recipe_core as sar,
 };
 pub use sar::{E_RECIPE_INVALID_DIGEST, E_RECIPE_STALE_CALLER_CONTRACT};
 pub(crate) trait ErrKey: Sized {
@@ -110,12 +109,6 @@ macro_rules! define_kind_error {
         impl core::error::Error for $e {}
     };
 }
-macro_rules! define_kind_enum {
-    ($n:ident { $($v:ident => $c:expr),* $(,)? }) => {
-        $crate::recipe::der_c! { pub enum $n { $($v),* } }
-        $crate::recipe::impl_str_enum!($n, code { $($v => $c),* });
-    };
-}
 macro_rules! impl_str_enum {
     ($n:ident, $m:ident { $($v:ident => $s:expr),* $(,)? }) => {
         impl $n {
@@ -196,9 +189,9 @@ macro_rules! cim {
     };
 }
 pub(crate) use {
-    cim, ck, define_coded_error, define_kind_enum, define_kind_error, delegate_getters, ensure,
-    err_impl, err_k, impl_from_err, impl_getters, impl_str_enum, pub_strs, pub_structs, pub_tup,
-    sealed_record, str_enum, wf,
+    cim, ck, define_coded_error, define_kind_error, delegate_getters, ensure, err_impl, err_k,
+    impl_from_err, impl_getters, impl_str_enum, pub_strs, pub_structs, pub_tup, sealed_record,
+    str_enum, wf,
 };
 macro_rules! hm {
     ($s:ident; $($f:ident ($($a:ident : $t:ty),*) => $b:expr);+ $(;)?) => {
@@ -218,14 +211,11 @@ impl H {
         u(b: &[u8]) => s.0.update_bytes(b);
         fl(v: B) => s.0.update_bool(v);
         cs(x: &str) => s.0.update_cstr(x.as_bytes());
-        ls(x: &str) => s.0.update_len_prefixed(x.as_bytes());
         lcs(x: &str) => s.0.update_len_prefixed_cstr(x.as_bytes());
         bs(ps: &[&[u8]]) => s.0.update_slices(ps);
         lss(xs: &[&str]) => s.0.update_str_lp_slice(xs);
         lcss(xs: &[&str]) => s.0.update_str_lpc_slice(xs);
         u64s(vs: &[u64]) => s.0.update_u64_slice(vs);
-        u16(v: u16) => s.0.update_u16_le(v);
-        u32(v: u32) => s.0.update_u32_le(v);
         u64(v: u64) => s.0.update_u64_le(v);
     }
     pub(crate) fn oh<T: Hi>(&mut self, o: O<&T>) -> &mut Self {
