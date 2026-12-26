@@ -40,12 +40,18 @@ use noble_embed::spec_hotswap::{
 };
 use noble_embed::stage1_store_boot::{
     admit_stage1_tcb_kernel, encode_stage1_lms_envelope, encode_stage1_nssa_definit,
-    encode_stage1_resource_bound, encode_stage1_sandbox_policy, Stage1CallArgs,
-    Stage1DispatchPolicy, Stage1ElfPvhSummary, Stage1LmsEnvelopeInput, Stage1NssaDefInitInput,
+    encode_stage1_receipt_quorum, encode_stage1_resource_bound, encode_stage1_sandbox_policy,
+    encode_stage1_wasm_t2_admit, Stage1CallArgs, Stage1DispatchPolicy, Stage1ElfPvhSummary,
+    Stage1LmsEnvelopeInput, Stage1NssaDefInitInput, Stage1ReceiptQuorumInput,
     Stage1ResourceBoundInput, Stage1SandboxPolicyInput, Stage1SealedExec4ArgPort,
-    Stage1SelfHostedTcbRegistry, Stage1TcbRole, E_STAGE1_TCB_INPUT_TOO_LARGE,
-    E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC,
-    STAGE1_NSSA_DEFINIT_MAGIC, STAGE1_RESOURCE_MAX_CALL_DEPTH, STAGE1_RESOURCE_MAX_CODE_BYTES,
+    Stage1SelfHostedTcbRegistry, Stage1TcbRole, Stage1WasmT2AdmitInput,
+    E_STAGE1_TCB_INPUT_TOO_LARGE, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
+    E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_NSSA_DEFINIT_MAGIC,
+    STAGE1_OPTION_B_NANODA_STACK_BYTES, STAGE1_RECEIPT_DEPTH_COMPILATION_VERIFIED,
+    STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED, STAGE1_RECEIPT_DEPTH_STATEMENT_CHECKED,
+    STAGE1_RECEIPT_PERMITTED_AXIOM_MASK, STAGE1_RECEIPT_PROV_MEASURED_NO_SMT,
+    STAGE1_RECEIPT_PROV_MEASURED_SMT, STAGE1_RECEIPT_QUORUM_REQUIRED_MASK, STAGE1_RECEIPT_Z3_NULL,
+    STAGE1_RECEIPT_Z3_TRUE, STAGE1_RESOURCE_MAX_CALL_DEPTH, STAGE1_RESOURCE_MAX_CODE_BYTES,
     STAGE1_RESOURCE_MAX_STACK_BYTES, STAGE1_RESOURCE_MAX_STEP_BUDGET,
     STAGE1_SANDBOX_ISO_HAS_STAGED_BASE, STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK,
     STAGE1_SANDBOX_MAX_CPU_SECONDS, STAGE1_SANDBOX_MAX_EXPORT_BYTES, STAGE1_SANDBOX_MAX_NPROC,
@@ -53,6 +59,10 @@ use noble_embed::stage1_store_boot::{
     STAGE1_SANDBOX_MAX_TMPFS_BYTES, STAGE1_SANDBOX_MAX_WALL_TIMEOUT_MS, STAGE1_SANDBOX_MOUNT_BASE,
     STAGE1_SANDBOX_MOUNT_IN, STAGE1_SANDBOX_MOUNT_NIX_STORE, STAGE1_SANDBOX_MOUNT_TMP,
     STAGE1_SANDBOX_MOUNT_WORK, STAGE1_SANDBOX_STAGE_DIR_MODE, STAGE1_SANDBOX_STAGE_FILE_MODE,
+    STAGE1_WASM_T2_IMPORT_POLICY_DENY_ALL, STAGE1_WASM_T2_IMPORT_POLICY_ENV_MEM_ONLY,
+    STAGE1_WASM_T2_MAGIC_LE, STAGE1_WASM_T2_MAX_MODULE_BYTES,
+    STAGE1_WASM_T2_REQUIRED_MASK_HOST_JIT, STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP,
+    STAGE1_WASM_T2_TIER_HOST_JIT, STAGE1_WASM_T2_TIER_VERIFIED_INTERP, STAGE1_WASM_T2_VERSION_LE,
 };
 use noble_embed::EmbedError;
 use noble_lower::flat_eval::{eval_store_world_ast_flat_regions, FlatMemRegion};
@@ -782,6 +792,42 @@ fn make_sandbox_policy_vector(
     in_len: i64,
 ) -> DstVector {
     let encoded = encode_stage1_sandbox_policy(input);
+    let mut io = vec![0u8; io_len];
+    let copy_len = encoded.len().min(io_len);
+    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op: in_len,
+        arg: 0,
+    }
+}
+
+fn make_wasm_t2_admit_vector(
+    ctx_len: usize,
+    io_len: usize,
+    input: &Stage1WasmT2AdmitInput,
+    in_len: i64,
+) -> DstVector {
+    let encoded = encode_stage1_wasm_t2_admit(input);
+    let mut io = vec![0u8; io_len];
+    let copy_len = encoded.len().min(io_len);
+    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op: in_len,
+        arg: 0,
+    }
+}
+
+fn make_receipt_quorum_vector(
+    ctx_len: usize,
+    io_len: usize,
+    input: &Stage1ReceiptQuorumInput,
+    in_len: i64,
+) -> DstVector {
+    let encoded = encode_stage1_receipt_quorum(input);
     let mut io = vec![0u8; io_len];
     let copy_len = encoded.len().min(io_len);
     io[..copy_len].copy_from_slice(&encoded[..copy_len]);
@@ -1573,6 +1619,95 @@ fn generate_chaoscontrol_dst_vectors(
                 256,
             ));
         }
+        Stage1TcbRole::WasmT2AdmitGate => {
+            let valid_w = Stage1WasmT2AdmitInput {
+                wasm_magic: STAGE1_WASM_T2_MAGIC_LE,
+                wasm_version: STAGE1_WASM_T2_VERSION_LE,
+                module_len: 4_096,
+                execution_tier: STAGE1_WASM_T2_TIER_HOST_JIT,
+                residual_mask: STAGE1_WASM_T2_REQUIRED_MASK_HOST_JIT,
+                import_policy_tag: STAGE1_WASM_T2_IMPORT_POLICY_DENY_ALL,
+                rogue_import_count: 0,
+                lms_verified: 1,
+                is_dev_ci_pubkey: 0,
+                lms_tree_height: 10,
+                lms_leaf_index_q: 7,
+                nanoda_stack_bytes: STAGE1_OPTION_B_NANODA_STACK_BYTES,
+                export_name_len: 16,
+                spec_id: [0x11u8; 32],
+                contract_id: [0x22u8; 32],
+                artifact_blake3: [0x33u8; 32],
+                lms_pubkey_blake3: [0x44u8; 32],
+                module_raw_blake3: [0x55u8; 32],
+                statement_blake3: [0x66u8; 32],
+            };
+            vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &valid_w, 256));
+            vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &valid_w, 255));
+            let mut bad_magic = valid_w;
+            bad_magic.wasm_magic ^= 0x01;
+            vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &bad_magic, 256));
+            let mut bad_res = valid_w;
+            bad_res.residual_mask = STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP;
+            vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &bad_res, 256));
+            let mut dev_key = valid_w;
+            dev_key.is_dev_ci_pubkey = 1;
+            vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &dev_key, 256));
+            let mut bad_art = valid_w;
+            bad_art.artifact_blake3 = [0u8; 32];
+            vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &bad_art, 256));
+        }
+        Stage1TcbRole::ReceiptQuorumGate => {
+            let valid_rq = Stage1ReceiptQuorumInput {
+                nanoda_stack_bytes: STAGE1_OPTION_B_NANODA_STACK_BYTES,
+                required_depth_rank: STAGE1_RECEIPT_DEPTH_COMPILATION_VERIFIED,
+                observed_depth_rank: STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED,
+                quorum_flags: STAGE1_RECEIPT_QUORUM_REQUIRED_MASK,
+                observed_axiom_mask: STAGE1_RECEIPT_PERMITTED_AXIOM_MASK,
+                forbidden_axiom_flags: 0,
+                con_ron_jobs: 1,
+                nanoda_decls: 5_350,
+                con_ron_decls: 5_350,
+                vermilion_all_fully_verified: 1,
+                vermilion_z3_usage_tag: STAGE1_RECEIPT_Z3_TRUE,
+                vermilion_provenance_tag: STAGE1_RECEIPT_PROV_MEASURED_SMT,
+                vermilion_zero_smt_modules_empty: 1,
+                vermilion_total_obligations: 3_083,
+                vermilion_passed_obligations: 3_083,
+                vermilion_audited_functions: 900,
+                vermilion_audited_obligations: 3_083,
+                artifact_blake3: [0x11u8; 32],
+                claim_id: [0x22u8; 32],
+                source_closure_blake3: [0x33u8; 32],
+                base_closure_blake3: [0x44u8; 32],
+                export_blake3: [0x55u8; 32],
+                receipt_blake3: [0x66u8; 32],
+                lean_toolchain_pin_sha256: [0x77u8; 32],
+                semantics_pin_blake3: [0x88u8; 32],
+            };
+            vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &valid_rq, 384));
+            vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &valid_rq, 383));
+            let mut bad_depth = valid_rq;
+            bad_depth.required_depth_rank = STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED;
+            bad_depth.observed_depth_rank = STAGE1_RECEIPT_DEPTH_STATEMENT_CHECKED;
+            vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &bad_depth, 384));
+            let mut bad_quorum = valid_rq;
+            bad_quorum.quorum_flags &= !0x08;
+            vectors.push(make_receipt_quorum_vector(
+                ctx_len,
+                io_len,
+                &bad_quorum,
+                384,
+            ));
+            let mut bad_axiom = valid_rq;
+            bad_axiom.observed_axiom_mask = 0x08;
+            vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &bad_axiom, 384));
+            let mut bad_verm = valid_rq;
+            bad_verm.vermilion_passed_obligations = 3_000;
+            vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &bad_verm, 384));
+            let mut bad_pin = valid_rq;
+            bad_pin.semantics_pin_blake3 = [0u8; 32];
+            vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &bad_pin, 384));
+        }
         Stage1TcbRole::LmsCtRootEq
         | Stage1TcbRole::Blake3Compress
         | Stage1TcbRole::KeccakF1600Perm
@@ -1914,6 +2049,132 @@ fn generate_chaoscontrol_dst_vectors(
                     stage_manifest_blake3: [0x44u8; 32],
                 };
                 vectors.push(make_sandbox_policy_vector(ctx_len, io_len, &input, 256));
+            }
+            Stage1TcbRole::WasmT2AdmitGate => {
+                let is_jit = rng.next_usize(2) == 1;
+                let tier = if is_jit {
+                    STAGE1_WASM_T2_TIER_HOST_JIT
+                } else {
+                    STAGE1_WASM_T2_TIER_VERIFIED_INTERP
+                };
+                let req_mask = if is_jit {
+                    STAGE1_WASM_T2_REQUIRED_MASK_HOST_JIT
+                } else {
+                    STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP
+                };
+                let h = match rng.next_usize(4) {
+                    0 => 5,
+                    1 => 10,
+                    2 => 15,
+                    _ => 20,
+                };
+                let input = Stage1WasmT2AdmitInput {
+                    wasm_magic: if rng.next_usize(10) == 0 {
+                        STAGE1_WASM_T2_MAGIC_LE ^ 0xFF
+                    } else {
+                        STAGE1_WASM_T2_MAGIC_LE
+                    },
+                    wasm_version: if rng.next_usize(12) == 0 {
+                        2
+                    } else {
+                        STAGE1_WASM_T2_VERSION_LE
+                    },
+                    module_len: if rng.next_usize(10) == 0 {
+                        STAGE1_WASM_T2_MAX_MODULE_BYTES + 1
+                    } else {
+                        8 + (rng.next_u64() % 65_536)
+                    },
+                    execution_tier: tier,
+                    residual_mask: if rng.next_usize(8) == 0 {
+                        req_mask & !0x04
+                    } else {
+                        req_mask
+                    },
+                    import_policy_tag: if rng.next_usize(2) == 0 {
+                        STAGE1_WASM_T2_IMPORT_POLICY_DENY_ALL
+                    } else {
+                        STAGE1_WASM_T2_IMPORT_POLICY_ENV_MEM_ONLY
+                    },
+                    rogue_import_count: u32::from(rng.next_usize(10) == 0),
+                    lms_verified: u32::from(rng.next_usize(10) != 0),
+                    is_dev_ci_pubkey: u32::from(rng.next_usize(10) == 0),
+                    lms_tree_height: h,
+                    lms_leaf_index_q: (rng.next_u64() % 64) as u32,
+                    nanoda_stack_bytes: STAGE1_OPTION_B_NANODA_STACK_BYTES,
+                    export_name_len: 1 + (rng.next_u64() % 64),
+                    spec_id: if rng.next_usize(12) == 0 {
+                        [0u8; 32]
+                    } else {
+                        [0x11u8; 32]
+                    },
+                    contract_id: [0x22u8; 32],
+                    artifact_blake3: [0x33u8; 32],
+                    lms_pubkey_blake3: [0x44u8; 32],
+                    module_raw_blake3: [0x55u8; 32],
+                    statement_blake3: [0x66u8; 32],
+                };
+                vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &input, 256));
+            }
+            Stage1TcbRole::ReceiptQuorumGate => {
+                let no_smt = rng.next_usize(3) == 0;
+                let total = 10 + (rng.next_u64() % 4_000);
+                let full = rng.next_usize(3) != 0;
+                let input = Stage1ReceiptQuorumInput {
+                    nanoda_stack_bytes: if rng.next_usize(10) == 0 {
+                        4_194_304
+                    } else {
+                        STAGE1_OPTION_B_NANODA_STACK_BYTES
+                    },
+                    required_depth_rank: 1 + (rng.next_u64() % 3) as u32,
+                    observed_depth_rank: 1 + (rng.next_u64() % 3) as u32,
+                    quorum_flags: if rng.next_usize(8) == 0 {
+                        STAGE1_RECEIPT_QUORUM_REQUIRED_MASK & !0x04
+                    } else {
+                        STAGE1_RECEIPT_QUORUM_REQUIRED_MASK
+                    },
+                    observed_axiom_mask: if rng.next_usize(8) == 0 {
+                        0x0F
+                    } else {
+                        (rng.next_u64() & 0x07) as u32
+                    },
+                    forbidden_axiom_flags: u32::from(rng.next_usize(10) == 0),
+                    con_ron_jobs: 1 + (rng.next_u64() % 8) as u32,
+                    nanoda_decls: 1 + (rng.next_u64() % 10_000),
+                    con_ron_decls: 1 + (rng.next_u64() % 10_000),
+                    vermilion_all_fully_verified: u32::from(full),
+                    vermilion_z3_usage_tag: if no_smt {
+                        STAGE1_RECEIPT_Z3_NULL
+                    } else {
+                        STAGE1_RECEIPT_Z3_TRUE
+                    },
+                    vermilion_provenance_tag: if no_smt {
+                        STAGE1_RECEIPT_PROV_MEASURED_NO_SMT
+                    } else {
+                        STAGE1_RECEIPT_PROV_MEASURED_SMT
+                    },
+                    vermilion_zero_smt_modules_empty: u32::from(!no_smt),
+                    vermilion_total_obligations: total,
+                    vermilion_passed_obligations: if rng.next_usize(8) == 0 {
+                        total.saturating_sub(1)
+                    } else {
+                        total
+                    },
+                    vermilion_audited_functions: 1 + (rng.next_u64() % total),
+                    vermilion_audited_obligations: total,
+                    artifact_blake3: [0x11u8; 32],
+                    claim_id: [0x22u8; 32],
+                    source_closure_blake3: [0x33u8; 32],
+                    base_closure_blake3: [0x44u8; 32],
+                    export_blake3: [0x55u8; 32],
+                    receipt_blake3: [0x66u8; 32],
+                    lean_toolchain_pin_sha256: if rng.next_usize(12) == 0 {
+                        [0u8; 32]
+                    } else {
+                        [0x77u8; 32]
+                    },
+                    semantics_pin_blake3: [0x88u8; 32],
+                };
+                vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &input, 384));
             }
             Stage1TcbRole::LmsCtRootEq
             | Stage1TcbRole::Blake3Compress

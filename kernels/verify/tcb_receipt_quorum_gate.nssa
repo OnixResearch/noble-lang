@@ -1,0 +1,354 @@
+// Stage-1 TCB Option B ReleaseReceipt Quorum & Vermilion Boundary Gate:
+// Deterministic 6-Digest + 2-Pin Custody Completeness, Monotonic VerificationDepth
+// Ladder, Strict 8 MiB `nanoda_bin` Stack, Triple-Kernel Quorum (`lean4.35 + nanoda
+// + con-ron + leanchecker-paranoid`), Permitted Axiom Bitmask, and Vermilion
+// `all_target_modules_fully_verified` Boundary Consistency Verifier.
+//
+// Pure first-order Noble SSA (`.nssa`) Stage-1 TCB kernel validating a fixed 384-byte
+// binary Option B `ReleaseReceipt` quorum & Vermilion boundary frame (`%inp[0..384)`)
+// with strict read-only `%inp` (`@pre readable_const 1 512`), zero loops, and zero
+// static hazards.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %out    : u8* (512 B, writable; on success [0..8)=observed_depth_rank,
+//                         [8..16)=con_ron_decls, [16..24)=vermilion_audited_obligations;
+//                         zeroed on error)
+//   rsi = %inp    : u8* (512 B, strictly read-only 384-byte quorum frame; never written)
+//   rdx = %in_len : i64 (input byte length, must be in [384, 512])
+//   rcx = %flags  : i64 (reserved flags; currently unused)
+//   rax = verdict : i64 (0 = VALID receipt quorum, 1..=13 = distinct fail-closed error code)
+//
+// Fixed Binary Receipt Quorum Frame Layout in `%inp[0..384)` (LE scalars, raw 32B digests):
+//   [  0..  8) nanoda_stack_bytes               : u64 (must equal 8_388_608 = strict 8 MiB)
+//   [  8.. 12) required_depth_rank              : u32 (1=StatementChecked, 2=CompilationVerified, 3=SpecVerified)
+//   [ 12.. 16) observed_depth_rank              : u32 (must be in [1, 3] AND >= required_depth_rank)
+//   [ 16.. 20) quorum_flags                     : u32 (must equal 0x3F:
+//                                                      0x01=lean4.35, 0x02=nanoda, 0x04=con-ron,
+//                                                      0x08=leanchecker-paranoid, 0x10=tool_pins,
+//                                                      0x20=consumer_generated_stmt_auth)
+//   [ 20.. 24) observed_axiom_mask              : u32 (must be <= 0x07: propext|Classical.choice|Quot.sound)
+//   [ 24.. 28) forbidden_axiom_flags            : u32 (must equal 0: sorry/native/bv_decide forbidden)
+//   [ 28.. 32) con_ron_jobs                     : u32 (must be in [1, 8])
+//   [ 32.. 40) nanoda_decls                     : u64 (must be > 0)
+//   [ 40.. 48) con_ron_decls                    : u64 (must be > 0)
+//   [ 48.. 52) vermilion_all_fully_verified     : u32 (0 or 1)
+//   [ 52.. 56) vermilion_z3_usage_tag           : u32 (0=Null, 1=True; 2=False rejected)
+//   [ 56.. 60) vermilion_provenance_tag         : u32 (1=MeasuredSmt, 2=MeasuredNoSmt, 3=Unknown)
+//   [ 60.. 64) vermilion_zero_smt_modules_empty : u32 (0 or 1)
+//   [ 64.. 72) vermilion_total_obligations      : u64
+//   [ 72.. 80) vermilion_passed_obligations     : u64 (<= total_obligations)
+//   [ 80.. 88) vermilion_audited_functions      : u64
+//   [ 88.. 96) vermilion_audited_obligations    : u64 (<= passed_obligations)
+//   [ 96..128) reserved                         : [u8; 32]
+//   [128..160) artifact_blake3                  : [u8; 32] (must be non-zero; digest 1/6)
+//   [160..192) claim_id                         : [u8; 32] (must be non-zero; digest 2/6)
+//   [192..224) source_closure_blake3            : [u8; 32] (must be non-zero; digest 3/6)
+//   [224..256) base_closure_blake3              : [u8; 32] (must be non-zero; digest 4/6)
+//   [256..288) export_blake3                    : [u8; 32] (must be non-zero; digest 5/6)
+//   [288..320) receipt_blake3                   : [u8; 32] (must be non-zero; digest 6/6)
+//   [320..352) lean_toolchain_pin_sha256        : [u8; 32] (must be non-zero; pin 1/2)
+//   [352..384) semantics_pin_blake3             : [u8; 32] (must be non-zero; pin 2/2)
+//
+// Fail-closed error codes:
+//    0 = VALID Option B ReleaseReceipt quorum, 6-digest + 2-pin custody & Vermilion boundary
+//    1 = in_len out of bounds (< 384 or > 512)
+//    2 = invalid nanoda_stack_bytes (must equal 8_388_608)
+//    3 = invalid or non-monotonic VerificationDepth ladder (not in 1..=3 or observed < required)
+//    4 = incomplete triple-kernel quorum or unknown quorum_flags (must equal 0x3F)
+//    5 = invalid nanoda_decls (0), con_ron_decls (0), or con_ron_jobs (not in 1..=8)
+//    6 = unpermitted axiom bitmask (> 0x07) or forbidden sorry/native axiom present
+//    7 = invalid Vermilion provenance/z3_usage/bool tag or obligation monotonicity violation
+//    8 = Vermilion all_target_modules_fully_verified vacuous/partial boundary inconsistency
+//    9 = zero artifact_blake3 or zero claim_id ([0u8; 32])
+//   10 = zero source_closure_blake3 or zero base_closure_blake3 ([0u8; 32])
+//   11 = zero export_blake3 or zero receipt_blake3 ([0u8; 32])
+//   12 = zero lean_toolchain_pin_sha256 ([0u8; 32])
+//   13 = zero semantics_pin_blake3 ([0u8; 32])
+@pre writable_const 0 512
+@pre readable_const 1 512
+fn tcb_receipt_quorum_gate(buf.u8 %out, buf.u8 %inp, %in_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c7 = const 7
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c28 = const 28
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c52 = const 52
+  %c56 = const 56
+  %c60 = const 60
+  %c63 = const 63
+  %c64 = const 64
+  %c72 = const 72
+  %c80 = const 80
+  %c88 = const 88
+  %c384 = const 384
+  %c512 = const 512
+  %nanoda_stack_exact = const 8388608
+
+  let mut %err = 0
+  let mut %out_depth = 0
+  let mut %out_con_ron_decls = 0
+  let mut %out_audited_obls = 0
+
+  // Check 1: 384 <= in_len <= 512 (unsigned)
+  %len_lt = i64.ult %in_len, %c384
+  %len_gt = i64.ugt %in_len, %c512
+  %len_bad = i64.or %len_lt, %len_gt
+  if %len_bad {
+    %err = const 1
+  } else {
+    // Load scalar quorum, axiom, and Vermilion boundary fields from %inp[0..96)
+    %nanoda_stack = buf.load.u64 %inp, %c0
+    %req_depth = buf.load.u32 %inp, %c8
+    %obs_depth = buf.load.u32 %inp, %c12
+    %quorum_flags = buf.load.u32 %inp, %c16
+    %axiom_mask = buf.load.u32 %inp, %c20
+    %forbid_axioms = buf.load.u32 %inp, %c24
+    %con_ron_jobs = buf.load.u32 %inp, %c28
+    %nanoda_decls = buf.load.u64 %inp, %c32
+    %con_ron_decls = buf.load.u64 %inp, %c40
+    %v_all_full = buf.load.u32 %inp, %c48
+    %v_z3_tag = buf.load.u32 %inp, %c52
+    %v_prov_tag = buf.load.u32 %inp, %c56
+    %v_zero_smt_empty = buf.load.u32 %inp, %c60
+    %v_total_obls = buf.load.u64 %inp, %c64
+    %v_passed_obls = buf.load.u64 %inp, %c72
+    %v_audited_fns = buf.load.u64 %inp, %c80
+    %v_audited_obls = buf.load.u64 %inp, %c88
+
+    // Load 6 Option B ReleaseReceipt digests + 2 pins from %inp[128..384)
+    %ar0 = buf.load.u64 %inp, 128
+    %ar1 = buf.load.u64 %inp, 136
+    %ar2 = buf.load.u64 %inp, 144
+    %ar3 = buf.load.u64 %inp, 152
+
+    %cl0 = buf.load.u64 %inp, 160
+    %cl1 = buf.load.u64 %inp, 168
+    %cl2 = buf.load.u64 %inp, 176
+    %cl3 = buf.load.u64 %inp, 184
+
+    %sc0 = buf.load.u64 %inp, 192
+    %sc1 = buf.load.u64 %inp, 200
+    %sc2 = buf.load.u64 %inp, 208
+    %sc3 = buf.load.u64 %inp, 216
+
+    %bc0 = buf.load.u64 %inp, 224
+    %bc1 = buf.load.u64 %inp, 232
+    %bc2 = buf.load.u64 %inp, 240
+    %bc3 = buf.load.u64 %inp, 248
+
+    %ex0 = buf.load.u64 %inp, 256
+    %ex1 = buf.load.u64 %inp, 264
+    %ex2 = buf.load.u64 %inp, 272
+    %ex3 = buf.load.u64 %inp, 280
+
+    %rc0 = buf.load.u64 %inp, 288
+    %rc1 = buf.load.u64 %inp, 296
+    %rc2 = buf.load.u64 %inp, 304
+    %rc3 = buf.load.u64 %inp, 312
+
+    %tp0 = buf.load.u64 %inp, 320
+    %tp1 = buf.load.u64 %inp, 328
+    %tp2 = buf.load.u64 %inp, 336
+    %tp3 = buf.load.u64 %inp, 344
+
+    %sp0 = buf.load.u64 %inp, 352
+    %sp1 = buf.load.u64 %inp, 360
+    %sp2 = buf.load.u64 %inp, 368
+    %sp3 = buf.load.u64 %inp, 376
+
+    // Check 2: strict 8 MiB nanoda_bin stack bound
+    %bad_stack = i64.ne %nanoda_stack, %nanoda_stack_exact
+
+    // Check 3: monotonic VerificationDepth ladder (1 <= req_depth <= obs_depth <= 3)
+    %req_lt1 = i64.ult %req_depth, %c1
+    %req_gt3 = i64.ugt %req_depth, %c3
+    %obs_lt1 = i64.ult %obs_depth, %c1
+    %obs_gt3 = i64.ugt %obs_depth, %c3
+    %obs_lt_req = i64.ult %obs_depth, %req_depth
+    %bad_d0 = i64.or %req_lt1, %req_gt3
+    %bad_d1 = i64.or %obs_lt1, %obs_gt3
+    %bad_d01 = i64.or %bad_d0, %bad_d1
+    %bad_depth = i64.or %bad_d01, %obs_lt_req
+
+    // Check 4: exact triple-kernel quorum flags (lean4.35 + nanoda + con-ron + paranoid + pins + consumer auth == 0x3F)
+    %bad_quorum = i64.ne %quorum_flags, %c63
+
+    // Check 5: nanoda_decls > 0, con_ron_decls > 0, 1 <= con_ron_jobs <= 8
+    %nd_zero = i64.eq %nanoda_decls, %c0
+    %cd_zero = i64.eq %con_ron_decls, %c0
+    %jobs_lt1 = i64.ult %con_ron_jobs, %c1
+    %jobs_gt8 = i64.ugt %con_ron_jobs, %c8
+    %bad_j0 = i64.or %nd_zero, %cd_zero
+    %bad_j1 = i64.or %jobs_lt1, %jobs_gt8
+    %bad_decls_jobs = i64.or %bad_j0, %bad_j1
+
+    // Check 6: permitted axiom bitmask (<= 0x07) AND zero forbidden axioms
+    %ax_gt7 = i64.ugt %axiom_mask, %c7
+    %ax_forb_nz = i64.ne %forbid_axioms, %c0
+    %bad_axioms = i64.or %ax_gt7, %ax_forb_nz
+
+    // Check 7: Vermilion tags, provenance/z3 consistency & obligation monotonicity
+    %all_bad_bool = i64.ugt %v_all_full, %c1
+    %zsmt_bad_bool = i64.ugt %v_zero_smt_empty, %c1
+    %z3_gt1 = i64.ugt %v_z3_tag, %c1
+    %prov_lt1 = i64.ult %v_prov_tag, %c1
+    %prov_gt3 = i64.ugt %v_prov_tag, %c3
+    %pass_gt_tot = i64.ugt %v_passed_obls, %v_total_obls
+    %aud_gt_pass = i64.ugt %v_audited_obls, %v_passed_obls
+
+    %z3_is_true = i64.eq %v_z3_tag, %c1
+    %prov_is_smt = i64.eq %v_prov_tag, %c1
+    %z3_smt_mismatch = i64.ne %z3_is_true, %prov_is_smt
+
+    %prov_is_nosmt = i64.eq %v_prov_tag, %c2
+    %z3_is_some = i64.ne %v_z3_tag, %c0
+    %nosmt_bad_arg = i64.or %z3_is_some, %v_zero_smt_empty
+    %nosmt_conflict = i64.and %prov_is_nosmt, %nosmt_bad_arg
+
+    %prov_is_unk = i64.eq %v_prov_tag, %c3
+    %unk_conflict = i64.and %prov_is_unk, %z3_is_some
+
+    %bv0 = i64.or %all_bad_bool, %zsmt_bad_bool
+    %bv1 = i64.or %z3_gt1, %prov_lt1
+    %bv2 = i64.or %prov_gt3, %pass_gt_tot
+    %bv3 = i64.or %aud_gt_pass, %z3_smt_mismatch
+    %bv4 = i64.or %nosmt_conflict, %unk_conflict
+    %bv01 = i64.or %bv0, %bv1
+    %bv23 = i64.or %bv2, %bv3
+    %bv0123 = i64.or %bv01, %bv23
+    %bad_vermilion_tags = i64.or %bv0123, %bv4
+
+    // Check 8: Vermilion `all_target_modules_fully_verified == 1` non-vacuous completeness
+    %tot_zero = i64.eq %v_total_obls, %c0
+    %afn_zero = i64.eq %v_audited_fns, %c0
+    %afn_gt_tot = i64.ugt %v_audited_fns, %v_total_obls
+    %pass_ne_tot = i64.ne %v_passed_obls, %v_total_obls
+    %aud_ne_tot = i64.ne %v_audited_obls, %v_total_obls
+    %vf0 = i64.or %tot_zero, %afn_zero
+    %vf1 = i64.or %afn_gt_tot, %pass_ne_tot
+    %vf01 = i64.or %vf0, %vf1
+    %vf_any = i64.or %vf01, %aud_ne_tot
+    %is_all_full = i64.eq %v_all_full, %c1
+    %bad_vermilion_full = i64.and %is_all_full, %vf_any
+
+    // Check 9: artifact_blake3 non-zero AND claim_id non-zero
+    %ar01 = i64.or %ar0, %ar1
+    %ar23 = i64.or %ar2, %ar3
+    %ar_all = i64.or %ar01, %ar23
+    %ar_zero = i64.eq %ar_all, %c0
+
+    %cl01 = i64.or %cl0, %cl1
+    %cl23 = i64.or %cl2, %cl3
+    %cl_all = i64.or %cl01, %cl23
+    %cl_zero = i64.eq %cl_all, %c0
+    %bad_art_claim = i64.or %ar_zero, %cl_zero
+
+    // Check 10: source_closure_blake3 non-zero AND base_closure_blake3 non-zero
+    %sc01 = i64.or %sc0, %sc1
+    %sc23 = i64.or %sc2, %sc3
+    %sc_all = i64.or %sc01, %sc23
+    %sc_zero = i64.eq %sc_all, %c0
+
+    %bc01 = i64.or %bc0, %bc1
+    %bc23 = i64.or %bc2, %bc3
+    %bc_all = i64.or %bc01, %bc23
+    %bc_zero = i64.eq %bc_all, %c0
+    %bad_src_base = i64.or %sc_zero, %bc_zero
+
+    // Check 11: export_blake3 non-zero AND receipt_blake3 non-zero
+    %ex01 = i64.or %ex0, %ex1
+    %ex23 = i64.or %ex2, %ex3
+    %ex_all = i64.or %ex01, %ex23
+    %ex_zero = i64.eq %ex_all, %c0
+
+    %rc01 = i64.or %rc0, %rc1
+    %rc23 = i64.or %rc2, %rc3
+    %rc_all = i64.or %rc01, %rc23
+    %rc_zero = i64.eq %rc_all, %c0
+    %bad_exp_rcp = i64.or %ex_zero, %rc_zero
+
+    // Check 12: lean_toolchain_pin_sha256 non-zero (pin 1/2)
+    %tp01 = i64.or %tp0, %tp1
+    %tp23 = i64.or %tp2, %tp3
+    %tp_all = i64.or %tp01, %tp23
+    %bad_tool_pin = i64.eq %tp_all, %c0
+
+    // Check 13: semantics_pin_blake3 non-zero (pin 2/2)
+    %sp01 = i64.or %sp0, %sp1
+    %sp23 = i64.or %sp2, %sp3
+    %sp_all = i64.or %sp01, %sp23
+    %bad_sem_pin = i64.eq %sp_all, %c0
+
+    // Priority-encoded fail-closed verdict (2 highest priority .. 13 lowest priority)
+    if %bad_sem_pin {
+      %err = const 13
+    } else {
+    }
+    if %bad_tool_pin {
+      %err = const 12
+    } else {
+    }
+    if %bad_exp_rcp {
+      %err = const 11
+    } else {
+    }
+    if %bad_src_base {
+      %err = const 10
+    } else {
+    }
+    if %bad_art_claim {
+      %err = const 9
+    } else {
+    }
+    if %bad_vermilion_full {
+      %err = const 8
+    } else {
+    }
+    if %bad_vermilion_tags {
+      %err = const 7
+    } else {
+    }
+    if %bad_axioms {
+      %err = const 6
+    } else {
+    }
+    if %bad_decls_jobs {
+      %err = const 5
+    } else {
+    }
+    if %bad_quorum {
+      %err = const 4
+    } else {
+    }
+    if %bad_depth {
+      %err = const 3
+    } else {
+    }
+    if %bad_stack {
+      %err = const 2
+    } else {
+    }
+
+    %passed = i64.eq %err, %c0
+    if %passed {
+      %out_depth = copy %obs_depth
+      %out_con_ron_decls = copy %con_ron_decls
+      %out_audited_obls = copy %v_audited_obls
+    } else {
+    }
+  }
+
+  buf.store.u64 %out, %c0, %out_depth
+  buf.store.u64 %out, %c8, %out_con_ron_decls
+  buf.store.u64 %out, %c16, %out_audited_obls
+  ret %err
+}

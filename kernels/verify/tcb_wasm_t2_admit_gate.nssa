@@ -1,0 +1,335 @@
+// Stage-1 TCB WASM T2 Admission Gate: Deterministic WebAssembly 1.0 Binary Header,
+// Bounded Module Size, Execution-Tier ResidualAssumption Disclosure Completeness,
+// Import Policy, Non-Dev-Key SP 800-208 LMS Custody & 6-Digest Verifier.
+//
+// Pure first-order Noble SSA (`.nssa`) Stage-1 TCB kernel validating a fixed 256-byte
+// binary `T2_PORTABLE_BYTECODE` WASM admission frame (`%inp[0..256)`) with strict
+// read-only `%inp` (`@pre readable_const 1 512`), exact `\0asm\x01\0\0\0` magic/version,
+// mandatory `VerifiedInterp`/`HostJit` `ResidualAssumption` disclosure completeness,
+// non-dev-key SP 800-208 LMS custody, strict 8 MiB `nanoda_bin` stack bound, bounded
+// module size (`8..=16_777_216`), non-zero 6-digest custody bindings, zero loops, and
+// zero static hazards.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %out    : u8* (512 B, writable; on success [0..8)=module_len,
+//                         [8..16)=execution_tier, [16..24)=required_residual_mask;
+//                         zeroed on error)
+//   rsi = %inp    : u8* (512 B, strictly read-only 256-byte WASM T2 frame; never written)
+//   rdx = %in_len : i64 (input byte length, must be in [256, 512])
+//   rcx = %flags  : i64 (reserved flags; currently unused)
+//   rax = verdict : i64 (0 = VALID WASM T2 admission, 1..=14 = distinct fail-closed error code)
+//
+// Fixed Binary WASM T2 Admission Frame Layout in `%inp[0..256)` (LE scalars, raw 32B digests):
+//   [  0..  4) wasm_magic          : u32 (must equal 0x6D736100 = "\0asm" LE)
+//   [  4..  8) wasm_version        : u32 (must equal 0x00000001 = "\x01\0\0\0" LE)
+//   [  8.. 16) module_len          : u64 (must be in [8, 16_777_216] = [8 B, 16 MiB])
+//   [ 16.. 20) execution_tier      : u32 (1 = VerifiedInterp, 2 = HostJit)
+//   [ 20.. 24) residual_mask       : u32 (valid bits in 0x1F; VerifiedInterp req 0x03,
+//                                         HostJit req 0x07: CPU|VerifierBins|HostWasmJit)
+//   [ 24.. 28) import_policy_tag   : u32 (0 = DenyAll, 1 = EnvMemoryOnly)
+//   [ 28.. 32) rogue_import_count  : u32 (must equal 0)
+//   [ 32.. 36) lms_verified        : u32 (must equal 1)
+//   [ 36.. 40) is_dev_ci_pubkey    : u32 (must equal 0 — dev-CI LMS pubkey forbidden)
+//   [ 40.. 44) lms_tree_height     : u32 (must be in {5, 10, 15, 20})
+//   [ 44.. 48) lms_leaf_index_q    : u32 (must satisfy lms_leaf_index_q < 2^lms_tree_height)
+//   [ 48.. 56) nanoda_stack_bytes  : u64 (must equal 8_388_608 = strict 8 MiB)
+//   [ 56.. 64) export_name_len     : u64 (must be in [1, 128])
+//   [ 64.. 96) spec_id             : [u8; 32] (must be non-zero)
+//   [ 96..128) contract_id         : [u8; 32] (must be non-zero)
+//   [128..160) artifact_blake3     : [u8; 32] (must be non-zero)
+//   [160..192) lms_pubkey_blake3   : [u8; 32] (must be non-zero)
+//   [192..224) module_raw_blake3   : [u8; 32] (must be non-zero)
+//   [224..256) statement_blake3    : [u8; 32] (must be non-zero)
+//
+// Fail-closed error codes:
+//    0 = VALID WASM T2 portable bytecode admission
+//    1 = in_len out of bounds (< 256 or > 512)
+//    2 = bad WASM magic (must be "\0asm" = 0x6D736100 LE)
+//    3 = bad WASM version (must be "\x01\0\0\0" = 1 LE)
+//    4 = module_len out of bounds (< 8 or > 16_777_216)
+//    5 = invalid execution_tier (must be 1 = VerifiedInterp or 2 = HostJit)
+//    6 = incomplete or unrecognized ResidualAssumption disclosure mask
+//    7 = invalid import_policy_tag (> 1) or rogue_import_count != 0
+//    8 = dev-CI LMS pubkey forbidden (is_dev_ci_pubkey != 0)
+//    9 = LMS signature unverified or invalid SP 800-208 tree_height / leaf_index_q
+//   10 = invalid nanoda_stack_bytes (!= 8_388_608) or export_name_len (0 or > 128)
+//   11 = zero spec_id ([0u8; 32])
+//   12 = zero contract_id ([0u8; 32])
+//   13 = zero artifact_blake3 ([0u8; 32])
+//   14 = zero lms_pubkey_blake3, module_raw_blake3, or statement_blake3 ([0u8; 32])
+@pre writable_const 0 512
+@pre readable_const 1 512
+fn tcb_wasm_t2_admit_gate(buf.u8 %out, buf.u8 %inp, %in_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c7 = const 7
+  %c8 = const 8
+  %c10 = const 10
+  %c15 = const 15
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c28 = const 28
+  %c31 = const 31
+  %c32 = const 32
+  %c36 = const 36
+  %c40 = const 40
+  %c44 = const 44
+  %c48 = const 48
+  %c56 = const 56
+  %c128 = const 128
+  %c256 = const 256
+  %c512 = const 512
+
+  %wasm_magic_exp = const 1836278016
+  %max_mod_bytes = const 16777216
+  %nanoda_stack_exact = const 8388608
+  %q_h5 = const 32
+  %q_h10 = const 1024
+  %q_h15 = const 32768
+  %q_h20 = const 1048576
+
+  let mut %err = 0
+  let mut %out_mod_len = 0
+  let mut %out_tier = 0
+  let mut %out_req_mask = 0
+
+  // Check 1: 256 <= in_len <= 512 (unsigned)
+  %len_lt = i64.ult %in_len, %c256
+  %len_gt = i64.ugt %in_len, %c512
+  %len_bad = i64.or %len_lt, %len_gt
+  if %len_bad {
+    %err = const 1
+  } else {
+    // Load scalar header & custody fields from strictly read-only %inp[0..64)
+    %wasm_magic = buf.load.u32 %inp, %c0
+    %wasm_version = buf.load.u32 %inp, %c4
+    %module_len = buf.load.u64 %inp, %c8
+    %exec_tier = buf.load.u32 %inp, %c16
+    %residual_mask = buf.load.u32 %inp, %c20
+    %import_pol = buf.load.u32 %inp, %c24
+    %rogue_imports = buf.load.u32 %inp, %c28
+    %lms_verified = buf.load.u32 %inp, %c32
+    %is_dev_ci = buf.load.u32 %inp, %c36
+    %lms_height = buf.load.u32 %inp, %c40
+    %lms_leaf_q = buf.load.u32 %inp, %c44
+    %nanoda_stack = buf.load.u64 %inp, %c48
+    %export_len = buf.load.u64 %inp, %c56
+
+    // Load all 6 32-byte custody digests from %inp[64..256)
+    %sp0 = buf.load.u64 %inp, 64
+    %sp1 = buf.load.u64 %inp, 72
+    %sp2 = buf.load.u64 %inp, 80
+    %sp3 = buf.load.u64 %inp, 88
+
+    %ct0 = buf.load.u64 %inp, 96
+    %ct1 = buf.load.u64 %inp, 104
+    %ct2 = buf.load.u64 %inp, 112
+    %ct3 = buf.load.u64 %inp, 120
+
+    %ar0 = buf.load.u64 %inp, 128
+    %ar1 = buf.load.u64 %inp, 136
+    %ar2 = buf.load.u64 %inp, 144
+    %ar3 = buf.load.u64 %inp, 152
+
+    %pk0 = buf.load.u64 %inp, 160
+    %pk1 = buf.load.u64 %inp, 168
+    %pk2 = buf.load.u64 %inp, 176
+    %pk3 = buf.load.u64 %inp, 184
+
+    %mr0 = buf.load.u64 %inp, 192
+    %mr1 = buf.load.u64 %inp, 200
+    %mr2 = buf.load.u64 %inp, 208
+    %mr3 = buf.load.u64 %inp, 216
+
+    %st0 = buf.load.u64 %inp, 224
+    %st1 = buf.load.u64 %inp, 232
+    %st2 = buf.load.u64 %inp, 240
+    %st3 = buf.load.u64 %inp, 248
+
+    // Check 2: exact WASM 1.0 magic "\0asm"
+    %bad_magic = i64.ne %wasm_magic, %wasm_magic_exp
+
+    // Check 3: exact WASM 1.0 version "\x01\0\0\0"
+    %bad_version = i64.ne %wasm_version, %c1
+
+    // Check 4: bounded module size 8 <= module_len <= 16_777_216
+    %mod_lt = i64.ult %module_len, %c8
+    %mod_gt = i64.ugt %module_len, %max_mod_bytes
+    %bad_mod_len = i64.or %mod_lt, %mod_gt
+
+    // Check 5: execution_tier in {1 = VerifiedInterp, 2 = HostJit}
+    %is_interp = i64.eq %exec_tier, %c1
+    %is_jit = i64.eq %exec_tier, %c2
+    %tier_ok = i64.or %is_interp, %is_jit
+    %bad_tier = i64.eq %tier_ok, %c0
+
+    // Check 6: ResidualAssumption disclosure completeness & valid bitmask (<= 0x1F)
+    let mut %req_mask = 7
+    if %is_interp {
+      %req_mask = copy %c3
+    } else {
+      %req_mask = copy %c7
+    }
+    %res_unknown = i64.ugt %residual_mask, %c31
+    %res_cov = i64.and %residual_mask, %req_mask
+    %res_miss = i64.ne %res_cov, %req_mask
+    %bad_residual = i64.or %res_unknown, %res_miss
+
+    // Check 7: import_policy_tag in {0, 1} AND rogue_import_count == 0
+    %pol_gt1 = i64.ugt %import_pol, %c1
+    %rogue_nz = i64.ne %rogue_imports, %c0
+    %bad_imports = i64.or %pol_gt1, %rogue_nz
+
+    // Check 8: non-dev-CI LMS pubkey (is_dev_ci_pubkey == 0)
+    %bad_dev_ci = i64.ne %is_dev_ci, %c0
+
+    // Check 9: SP 800-208 LMS verified, height in {5, 10, 15, 20}, leaf_index_q < 2^H
+    %lms_unver = i64.ne %lms_verified, %c1
+    %is_h5 = i64.eq %lms_height, %c5
+    %is_h10 = i64.eq %lms_height, %c10
+    %is_h15 = i64.eq %lms_height, %c15
+    %is_h20 = i64.eq %lms_height, %c20
+    %h_ok0 = i64.or %is_h5, %is_h10
+    %h_ok1 = i64.or %is_h15, %is_h20
+    %h_ok = i64.or %h_ok0, %h_ok1
+    %bad_h = i64.eq %h_ok, %c0
+
+    let mut %max_q = 0
+    if %is_h5 {
+      %max_q = copy %q_h5
+    } else {
+    }
+    if %is_h10 {
+      %max_q = copy %q_h10
+    } else {
+    }
+    if %is_h15 {
+      %max_q = copy %q_h15
+    } else {
+    }
+    if %is_h20 {
+      %max_q = copy %q_h20
+    } else {
+    }
+    %q_ok = i64.ult %lms_leaf_q, %max_q
+    %bad_q = i64.eq %q_ok, %c0
+    %bad_lms0 = i64.or %lms_unver, %bad_h
+    %bad_lms = i64.or %bad_lms0, %bad_q
+
+    // Check 10: nanoda_stack_bytes == 8_388_608 AND 1 <= export_name_len <= 128
+    %bad_stack = i64.ne %nanoda_stack, %nanoda_stack_exact
+    %exp_zero = i64.eq %export_len, %c0
+    %exp_gt = i64.ugt %export_len, %c128
+    %bad_exp0 = i64.or %exp_zero, %exp_gt
+    %bad_stack_exp = i64.or %bad_stack, %bad_exp0
+
+    // Check 11: spec_id non-zero
+    %sp01 = i64.or %sp0, %sp1
+    %sp23 = i64.or %sp2, %sp3
+    %sp_all = i64.or %sp01, %sp23
+    %bad_spec = i64.eq %sp_all, %c0
+
+    // Check 12: contract_id non-zero
+    %ct01 = i64.or %ct0, %ct1
+    %ct23 = i64.or %ct2, %ct3
+    %ct_all = i64.or %ct01, %ct23
+    %bad_contract = i64.eq %ct_all, %c0
+
+    // Check 13: artifact_blake3 non-zero
+    %ar01 = i64.or %ar0, %ar1
+    %ar23 = i64.or %ar2, %ar3
+    %ar_all = i64.or %ar01, %ar23
+    %bad_artifact = i64.eq %ar_all, %c0
+
+    // Check 14: lms_pubkey_blake3, module_raw_blake3, statement_blake3 all non-zero
+    %pk01 = i64.or %pk0, %pk1
+    %pk23 = i64.or %pk2, %pk3
+    %pk_all = i64.or %pk01, %pk23
+    %pk_zero = i64.eq %pk_all, %c0
+
+    %mr01 = i64.or %mr0, %mr1
+    %mr23 = i64.or %mr2, %mr3
+    %mr_all = i64.or %mr01, %mr23
+    %mr_zero = i64.eq %mr_all, %c0
+
+    %st01 = i64.or %st0, %st1
+    %st23 = i64.or %st2, %st3
+    %st_all = i64.or %st01, %st23
+    %st_zero = i64.eq %st_all, %c0
+
+    %bad_dig0 = i64.or %pk_zero, %mr_zero
+    %bad_aux_digs = i64.or %bad_dig0, %st_zero
+
+    // Priority-encoded fail-closed verdict (2 highest priority .. 14 lowest priority)
+    if %bad_aux_digs {
+      %err = const 14
+    } else {
+    }
+    if %bad_artifact {
+      %err = const 13
+    } else {
+    }
+    if %bad_contract {
+      %err = const 12
+    } else {
+    }
+    if %bad_spec {
+      %err = const 11
+    } else {
+    }
+    if %bad_stack_exp {
+      %err = const 10
+    } else {
+    }
+    if %bad_lms {
+      %err = const 9
+    } else {
+    }
+    if %bad_dev_ci {
+      %err = const 8
+    } else {
+    }
+    if %bad_imports {
+      %err = const 7
+    } else {
+    }
+    if %bad_residual {
+      %err = const 6
+    } else {
+    }
+    if %bad_tier {
+      %err = const 5
+    } else {
+    }
+    if %bad_mod_len {
+      %err = const 4
+    } else {
+    }
+    if %bad_version {
+      %err = const 3
+    } else {
+    }
+    if %bad_magic {
+      %err = const 2
+    } else {
+    }
+
+    %passed = i64.eq %err, %c0
+    if %passed {
+      %out_mod_len = copy %module_len
+      %out_tier = copy %exec_tier
+      %out_req_mask = copy %req_mask
+    } else {
+    }
+  }
+
+  buf.store.u64 %out, %c0, %out_mod_len
+  buf.store.u64 %out, %c8, %out_tier
+  buf.store.u64 %out, %c16, %out_req_mask
+  ret %err
+}

@@ -5,12 +5,13 @@
 //!
 //! Connects `noble-execd` strictly through Stage 0's audited `.npkg` v3 funnel
 //! ([`admit_stage1_tcb_kernel`] + [`Stage1SelfHostedTcbRegistry`]) to:
-//! 1. [`ExecdStage1AdmissionGate`]: requires ALL 8 Stage-1 `.nssa` TCB kernels
+//! 1. [`ExecdStage1AdmissionGate`]: requires ALL 10 Stage-1 `.nssa` TCB kernels
 //!    (`NpkgV3HeaderCheck`, `Nld1HeaderCheck`, `CicPolicyGate`, `LmsEnvelopeGate`,
-//!    `NssaDefInitGate`, `ElfPvhGate`, `WxSealGate`, `ManifestPinGate`) to be admitted and
-//!    RX-sealed before gating an incoming `.npkg` v3 + `NLD1` + CIC/LMS/SSA + static-PVH ELF64 +
-//!    W^X seal + pinned-spec-manifest v2 admission envelope live on host silicon and minting a
-//!    private-field [`Stage1PreAdmittedVerdict`] witness.
+//!    `NssaDefInitGate`, `ElfPvhGate`, `WxSealGate`, `ManifestPinGate`,
+//!    `LinkedSubsumptionGate`, `OptionBCustodyGate`) to be admitted and RX-sealed before gating
+//!    an incoming `.npkg` v3 + `NLD1` + CIC/LMS/SSA + static-PVH ELF64 + W^X seal +
+//!    pinned-spec-manifest v2 + linked-callee subsumption + Option B custody admission envelope
+//!    live on host silicon and minting a private-field [`Stage1PreAdmittedVerdict`] witness.
 //! 2. [`Stage1AdmittedFirewallKernel`]: wraps a Stage-0-admitted, RX-sealed `noble_firewall_step`
 //!    `.npkg` v3 kernel, evaluates agent requests live on host silicon with monotonic rate/byte
 //!    budget accounting, mints a private-field linear [`FirewallAllowPermit`] witness on `ALLOW`,
@@ -26,12 +27,13 @@ use alloc::format;
 
 use noble_embed::spec_hotswap::RevocableExecMemoryPort;
 use noble_embed::stage1_store_boot::{
-    admit_stage1_tcb_kernel, encode_stage1_manifest_pin, encode_stage1_wx_seal,
-    Stage1AdmittedKernelHandle, Stage1CallArgs, Stage1DispatchPolicy, Stage1HotSwapReceipt,
+    admit_stage1_tcb_kernel, encode_stage1_linked_subsumption, encode_stage1_manifest_pin,
+    encode_stage1_option_b_custody, encode_stage1_wx_seal, Stage1AdmittedKernelHandle,
+    Stage1CallArgs, Stage1DispatchPolicy, Stage1HotSwapReceipt, Stage1LinkedSubsumptionInput,
     Stage1LmsEnvelopeInput, Stage1ManifestPinInput, Stage1NssaDefInitInput,
-    Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole, Stage1WxSealInput,
-    E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_REVOKE_FAILED,
-    E_STAGE1_TCB_SEAL_STATE_INVALID,
+    Stage1OptionBCustodyInput, Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry,
+    Stage1TcbRole, Stage1WxSealInput, E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
+    E_STAGE1_TCB_REVOKE_FAILED, E_STAGE1_TCB_SEAL_STATE_INVALID,
 };
 use noble_pcc_core::tcb_parsers::stage1_boot_core::{
     verify_stage1_dispatch_frame_policy, verify_stage1_hotswap_cutover_policy,
@@ -62,9 +64,9 @@ pub const FIREWALL_MAX_PATH_BYTES: usize = 64;
 /// Canonical `%op` code for firewall request evaluation (`OP_EVALUATE = 1`).
 pub const FIREWALL_OP_EVALUATE: i64 = 1;
 
-/// Exhaustive list of the 8 mandatory Stage-1 `.nssa` TCB kernel roles required by
+/// Exhaustive list of the 10 mandatory Stage-1 `.nssa` TCB kernel roles required by
 /// [`ExecdStage1AdmissionGate`].
-pub const REQUIRED_STAGE1_TCB_ROLES: [Stage1TcbRole; 8] = [
+pub const REQUIRED_STAGE1_TCB_ROLES: [Stage1TcbRole; 10] = [
     Stage1TcbRole::NpkgV3HeaderCheck,
     Stage1TcbRole::Nld1HeaderCheck,
     Stage1TcbRole::CicPolicyGate,
@@ -73,6 +75,8 @@ pub const REQUIRED_STAGE1_TCB_ROLES: [Stage1TcbRole; 8] = [
     Stage1TcbRole::ElfPvhGate,
     Stage1TcbRole::WxSealGate,
     Stage1TcbRole::ManifestPinGate,
+    Stage1TcbRole::LinkedSubsumptionGate,
+    Stage1TcbRole::OptionBCustodyGate,
 ];
 
 /// Returned when `tcb_npkg_v3_header_check` rejects an incoming `.npkg` v3 header live on silicon.
@@ -104,6 +108,13 @@ pub const E_STAGE1_GATE_WX_SEAL_REJECTED: &str = "E_STAGE1_GATE_WX_SEAL_REJECTED
 
 /// Returned when `tcb_manifest_pin_gate` rejects a pinned-spec-manifest v2 frame live on silicon.
 pub const E_STAGE1_GATE_MANIFEST_PIN_REJECTED: &str = "E_STAGE1_GATE_MANIFEST_PIN_REJECTED";
+
+/// Returned when `tcb_linked_subsumption_gate` rejects a linked-callee subsumption frame live.
+pub const E_STAGE1_GATE_LINKED_SUBSUMPTION_REJECTED: &str =
+    "E_STAGE1_GATE_LINKED_SUBSUMPTION_REJECTED";
+
+/// Returned when `tcb_option_b_custody_gate` rejects an Option B triple-kernel custody frame live.
+pub const E_STAGE1_GATE_OPTION_B_CUSTODY_REJECTED: &str = "E_STAGE1_GATE_OPTION_B_CUSTODY_REJECTED";
 
 /// Returned when a Stage-0 handle supplied to [`Stage1AdmittedFirewallKernel`] does not export
 /// [`FIREWALL_STEP_SYMBOL`].
@@ -247,8 +258,8 @@ impl CicDeltaBindingPolicyInput {
 }
 
 /// Complete incoming `.npkg` v3 + `NLD1` + CIC + LMS + `.nssa` + static-PVH ELF64 + W^X seal +
-/// pinned-spec-manifest v2 envelope gated by all 8 Stage-1 `.nssa` TCB kernels inside
-/// [`ExecdStage1AdmissionGate::gate_incoming_envelope`].
+/// pinned-spec-manifest v2 + linked-callee subsumption + Option B custody envelope gated by all
+/// 10 Stage-1 `.nssa` TCB kernels inside [`ExecdStage1AdmissionGate::gate_incoming_envelope`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stage1AdmissionEnvelope<'a> {
     pub npkg_v3_header_wire: &'a [u8],
@@ -261,10 +272,12 @@ pub struct Stage1AdmissionEnvelope<'a> {
     pub elf_pvh_image_wire: &'a [u8],
     pub wx_seal: Stage1WxSealInput,
     pub manifest_pin: Stage1ManifestPinInput,
+    pub linked_subsumption: Stage1LinkedSubsumptionInput,
+    pub option_b_custody: Stage1OptionBCustodyInput,
 }
 
 /// Private-field, non-forgeable linear witness minted exclusively by
-/// [`ExecdStage1AdmissionGate::gate_incoming_envelope`] after all 8 Stage-1 `.nssa` TCB kernels
+/// [`ExecdStage1AdmissionGate::gate_incoming_envelope`] after all 10 Stage-1 `.nssa` TCB kernels
 /// pass live on host silicon under [`Stage1DispatchPolicy::StrictNpkgV3Only`].
 ///
 /// External callers cannot forge a verdict via struct literal construction:
@@ -292,6 +305,12 @@ pub struct Stage1AdmissionEnvelope<'a> {
 ///     manifest_entry_count: 4,
 ///     manifest_host_isa_id: 1,
 ///     manifest_verified_flag: 1,
+///     linked_new_gen: 2,
+///     linked_new_stack_bytes: 64,
+///     linked_call_depth: 1,
+///     option_b_nanoda_decls: 1000,
+///     option_b_con_ron_decls: 1000,
+///     option_b_con_ron_jobs: 1,
 ///     verdict_blake3: [0u8; 32],
 /// };
 /// ```
@@ -335,6 +354,12 @@ pub struct Stage1PreAdmittedVerdict {
     manifest_entry_count: u64,
     manifest_host_isa_id: u64,
     manifest_verified_flag: u64,
+    linked_new_gen: u64,
+    linked_new_stack_bytes: u64,
+    linked_call_depth: u64,
+    option_b_nanoda_decls: u64,
+    option_b_con_ron_decls: u64,
+    option_b_con_ron_jobs: u64,
     verdict_blake3: [u8; 32],
 }
 
@@ -415,6 +440,30 @@ impl Stage1PreAdmittedVerdict {
         self.manifest_verified_flag
     }
 
+    pub const fn linked_new_gen(&self) -> u64 {
+        self.linked_new_gen
+    }
+
+    pub const fn linked_new_stack_bytes(&self) -> u64 {
+        self.linked_new_stack_bytes
+    }
+
+    pub const fn linked_call_depth(&self) -> u64 {
+        self.linked_call_depth
+    }
+
+    pub const fn option_b_nanoda_decls(&self) -> u64 {
+        self.option_b_nanoda_decls
+    }
+
+    pub const fn option_b_con_ron_decls(&self) -> u64 {
+        self.option_b_con_ron_decls
+    }
+
+    pub const fn option_b_con_ron_jobs(&self) -> u64 {
+        self.option_b_con_ron_jobs
+    }
+
     pub const fn verdict_blake3(&self) -> &[u8; 32] {
         &self.verdict_blake3
     }
@@ -423,7 +472,7 @@ impl Stage1PreAdmittedVerdict {
 /// Production Stage-1 `.nssa` TCB Admission Gate in `noble-execd`.
 ///
 /// Wraps [`Stage1SelfHostedTcbRegistry`] strictly under
-/// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback) and requires all 8 Stage-1
+/// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback) and requires all 10 Stage-1
 /// `.nssa` TCB kernels ([`REQUIRED_STAGE1_TCB_ROLES`]) to be Stage-0-admitted and RX-sealed
 /// before minting [`Stage1PreAdmittedVerdict`].
 #[derive(Debug)]
@@ -455,8 +504,8 @@ impl ExecdStage1AdmissionGate {
         self.registry.role_generation(role)
     }
 
-    /// Returns `true` iff all 8 mandatory Stage-1 `.nssa` TCB roles are admitted and RX-sealed.
-    pub fn all_eight_roles_admitted(&self) -> bool {
+    /// Returns `true` iff all 10 mandatory Stage-1 `.nssa` TCB roles are admitted and RX-sealed.
+    pub fn all_ten_roles_admitted(&self) -> bool {
         REQUIRED_STAGE1_TCB_ROLES
             .iter()
             .all(|&role| self.registry.is_role_admitted(role))
@@ -504,8 +553,9 @@ impl ExecdStage1AdmissionGate {
     }
 
     /// Gates an incoming `.npkg` v3 + `NLD1` + CIC/LMS/SSA + static-PVH ELF64 + W^X seal +
-    /// pinned-spec-manifest v2 envelope by executing ALL 8 admitted Stage-1 `.nssa` TCB kernels
-    /// live on `port` under [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback).
+    /// pinned-spec-manifest v2 + linked-callee subsumption + Option B custody envelope by executing
+    /// ALL 10 admitted Stage-1 `.nssa` TCB kernels live on `port` under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback).
     pub fn gate_incoming_envelope<P: Stage1SealedExec4ArgPort>(
         &self,
         port: &P,
@@ -519,7 +569,7 @@ impl ExecdStage1AdmissionGate {
                 return Err(Failure::new(
                     E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
                     format!(
-                        "ExecdStage1AdmissionGate requires all 8 Stage-1 TCB roles admitted; missing `{role}`"
+                        "ExecdStage1AdmissionGate requires all 10 Stage-1 TCB roles admitted; missing `{role}`"
                     ),
                 ));
             }
@@ -536,6 +586,8 @@ impl ExecdStage1AdmissionGate {
             elf_pvh_image_wire,
             wx_seal,
             manifest_pin,
+            linked_subsumption,
+            option_b_custody,
         } = *envelope;
 
         // 1. Live `.npkg` v3 wire header + NPTB bijection + disjoint RX extents check.
@@ -670,6 +722,36 @@ impl ExecdStage1AdmissionGate {
             ));
         }
 
+        // 9. Live linked-callee composition & hot-swap subsumption monotonicity gate.
+        let linked_summary = self
+            .registry
+            .dispatch_stage1_linked_subsumption_gate(port, &linked_subsumption)
+            .map_err(|err| Failure::new(err.code, err.message))?;
+        if !linked_summary.is_valid() {
+            return Err(Failure::new(
+                E_STAGE1_GATE_LINKED_SUBSUMPTION_REJECTED,
+                format!(
+                    "Stage-1 LinkedSubsumptionGate refused subsumption frame with rc={}",
+                    linked_summary.status
+                ),
+            ));
+        }
+
+        // 10. Live Option B triple-kernel custody, 8 MiB nanoda stack & 6-digest gate.
+        let option_b_summary = self
+            .registry
+            .dispatch_stage1_option_b_custody_gate(port, &option_b_custody)
+            .map_err(|err| Failure::new(err.code, err.message))?;
+        if !option_b_summary.is_valid() {
+            return Err(Failure::new(
+                E_STAGE1_GATE_OPTION_B_CUSTODY_REJECTED,
+                format!(
+                    "Stage-1 OptionBCustodyGate refused custody frame with rc={}",
+                    option_b_summary.status
+                ),
+            ));
+        }
+
         let npkg_len_u64 = u64::try_from(npkg_v3_header_wire.len()).map_err(|_| {
             Failure::new(
                 E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED,
@@ -690,8 +772,10 @@ impl ExecdStage1AdmissionGate {
         })?;
         let wx_frame = encode_stage1_wx_seal(&wx_seal);
         let manifest_frame = encode_stage1_manifest_pin(&manifest_pin);
+        let linked_frame = encode_stage1_linked_subsumption(&linked_subsumption);
+        let option_b_frame = encode_stage1_option_b_custody(&option_b_custody);
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"noble-execd-stage1-pre-admit-verdict/v3");
+        hasher.update(b"noble-execd-stage1-pre-admit-verdict/v4");
         hasher.update(&npkg_len_u64.to_le_bytes());
         hasher.update(npkg_v3_header_wire);
         hasher.update(&nld1_len_u64.to_le_bytes());
@@ -703,6 +787,8 @@ impl ExecdStage1AdmissionGate {
         hasher.update(elf_pvh_image_wire);
         hasher.update(&wx_frame);
         hasher.update(&manifest_frame);
+        hasher.update(&linked_frame);
+        hasher.update(&option_b_frame);
         hasher.update(&npkg_sym_count.to_le_bytes());
         hasher.update(&npkg_total_rx_bytes.to_le_bytes());
         hasher.update(&nld1_decl_count.to_le_bytes());
@@ -721,6 +807,12 @@ impl ExecdStage1AdmissionGate {
         hasher.update(&manifest_summary.entry_count.to_le_bytes());
         hasher.update(&manifest_summary.host_isa_id.to_le_bytes());
         hasher.update(&manifest_summary.verified_flag.to_le_bytes());
+        hasher.update(&linked_summary.new_gen.to_le_bytes());
+        hasher.update(&linked_summary.new_stack_bytes.to_le_bytes());
+        hasher.update(&linked_summary.call_depth.to_le_bytes());
+        hasher.update(&option_b_summary.nanoda_decls.to_le_bytes());
+        hasher.update(&option_b_summary.con_ron_decls.to_le_bytes());
+        hasher.update(&option_b_summary.con_ron_jobs.to_le_bytes());
 
         Ok(Stage1PreAdmittedVerdict {
             policy: Stage1DispatchPolicy::StrictNpkgV3Only,
@@ -742,6 +834,12 @@ impl ExecdStage1AdmissionGate {
             manifest_entry_count: manifest_summary.entry_count,
             manifest_host_isa_id: manifest_summary.host_isa_id,
             manifest_verified_flag: manifest_summary.verified_flag,
+            linked_new_gen: linked_summary.new_gen,
+            linked_new_stack_bytes: linked_summary.new_stack_bytes,
+            linked_call_depth: linked_summary.call_depth,
+            option_b_nanoda_decls: option_b_summary.nanoda_decls,
+            option_b_con_ron_decls: option_b_summary.con_ron_decls,
+            option_b_con_ron_jobs: option_b_summary.con_ron_jobs,
             verdict_blake3: *hasher.finalize().as_bytes(),
         })
     }

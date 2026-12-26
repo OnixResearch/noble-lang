@@ -2,15 +2,16 @@
 #![forbid(unsafe_code)]
 //! Live Stage-0 -> Stage-1 Self-Hosted `.npkg` v3 TCB Kernel Cutover E2E Tests.
 //!
-//! Compiles Noble's 12 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
+//! Compiles Noble's 14 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
 //! `kernels/verify/tcb_npkg_v3_header_check.nssa`, `kernels/verify/tcb_nld1_header_check.nssa`,
 //! `kernels/verify/tcb_lms_envelope_gate.nssa`, `kernels/verify/tcb_nssa_definit_gate.nssa`,
 //! `kernels/verify/tcb_elf_pvh_gate.nssa`, `kernels/verify/tcb_wx_seal_gate.nssa`,
 //! `kernels/verify/tcb_manifest_pin_gate.nssa`, `kernels/verify/tcb_linked_subsumption_gate.nssa`,
 //! `kernels/verify/tcb_option_b_custody_gate.nssa`, `kernels/verify/tcb_resource_bound_gate.nssa`,
-//! `kernels/verify/tcb_sandbox_policy_gate.nssa`) via `noble-lower` into real x86-64 machine
+//! `kernels/verify/tcb_sandbox_policy_gate.nssa`, `kernels/verify/tcb_wasm_t2_admit_gate.nssa`,
+//! `kernels/verify/tcb_receipt_quorum_gate.nssa`) via `noble-lower` into real x86-64 machine
 //! bytes, packages each into a real Lean-4.35-proved, code-bound `.npkg` v3 container, admits and
-//! RX-seals all 12 through Stage 0 (`admit_stage1_tcb_kernel`) into ONE
+//! RX-seals all 14 through Stage 0 (`admit_stage1_tcb_kernel`) into ONE
 //! `Stage1SelfHostedTcbRegistry`, and executes the sealed native x86-64 machine bytes live on the
 //! host CPU with 100% parity against Verus and reference specifications (ZERO Rust fallback).
 
@@ -33,37 +34,53 @@ use noble_embed::spec_hotswap::{
 use noble_embed::stage1_store_boot::{
     admit_stage1_tcb_kernel, encode_stage1_linked_subsumption, encode_stage1_lms_envelope,
     encode_stage1_manifest_pin, encode_stage1_nssa_definit, encode_stage1_option_b_custody,
-    encode_stage1_resource_bound, encode_stage1_sandbox_policy, encode_stage1_wx_seal,
-    Stage1CallArgs, Stage1DispatchPolicy, Stage1ElfPvhSummary, Stage1LinkedSubsumptionInput,
-    Stage1LinkedSubsumptionSummary, Stage1LmsEnvelopeInput, Stage1ManifestPinInput,
-    Stage1ManifestPinSummary, Stage1NssaDefInitInput, Stage1OptionBCustodyInput,
-    Stage1OptionBCustodySummary, Stage1ResourceBoundInput, Stage1ResourceBoundSummary,
-    Stage1SandboxPolicyInput, Stage1SandboxPolicySummary, Stage1SealedExec4ArgPort,
-    Stage1SelfHostedTcbRegistry, Stage1TcbRole, Stage1WxSealInput, Stage1WxSealSummary,
-    E_STAGE1_TCB_INPUT_TOO_LARGE, E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
-    E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LINKED_SUBSUMPTION_MAX_CALL_DEPTH,
-    STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_MANIFEST_ISA_AARCH64, STAGE1_MANIFEST_ISA_RISCV64,
-    STAGE1_MANIFEST_ISA_X86_64, STAGE1_MANIFEST_MAX_ENTRIES, STAGE1_MANIFEST_PIN_SCHEMA_V2,
-    STAGE1_NSSA_DEFINIT_MAGIC, STAGE1_OPTION_B_DEPTH_SPEC_VERIFIED,
-    STAGE1_OPTION_B_MAX_CON_RON_JOBS, STAGE1_OPTION_B_NANODA_STACK_BYTES,
-    STAGE1_OPTION_B_STMT_AUTHORITY_CONSUMER_OWNED,
-    STAGE1_OPTION_B_STMT_AUTHORITY_LEGACY_CALLER_SUPPLIED, STAGE1_RESOURCE_MAX_CALL_DEPTH,
-    STAGE1_RESOURCE_MAX_CODE_BYTES, STAGE1_RESOURCE_MAX_STACK_BYTES,
-    STAGE1_RESOURCE_MAX_STEP_BUDGET, STAGE1_SANDBOX_ISO_CAPS_DROPPED,
-    STAGE1_SANDBOX_ISO_ENV_CLEARED, STAGE1_SANDBOX_ISO_HAS_STAGED_BASE,
-    STAGE1_SANDBOX_ISO_LEAN_PATH_ORDERED, STAGE1_SANDBOX_ISO_NETWORK_DISABLED,
-    STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK, STAGE1_SANDBOX_ISO_SECCOMP_ACTIVE,
-    STAGE1_SANDBOX_ISO_USERNS_DISABLED, STAGE1_SANDBOX_ISO_VALID_MASK,
-    STAGE1_SANDBOX_MAX_CPU_SECONDS, STAGE1_SANDBOX_MAX_EXPORT_BYTES, STAGE1_SANDBOX_MAX_NPROC,
-    STAGE1_SANDBOX_MAX_RAM_BYTES, STAGE1_SANDBOX_MAX_SECCOMP_BPF_BYTES,
+    encode_stage1_receipt_quorum, encode_stage1_resource_bound, encode_stage1_sandbox_policy,
+    encode_stage1_wasm_t2_admit, encode_stage1_wx_seal, Stage1CallArgs, Stage1DispatchPolicy,
+    Stage1ElfPvhSummary, Stage1LinkedSubsumptionInput, Stage1LinkedSubsumptionSummary,
+    Stage1LmsEnvelopeInput, Stage1ManifestPinInput, Stage1ManifestPinSummary,
+    Stage1NssaDefInitInput, Stage1OptionBCustodyInput, Stage1OptionBCustodySummary,
+    Stage1ReceiptQuorumInput, Stage1ReceiptQuorumSummary, Stage1ResourceBoundInput,
+    Stage1ResourceBoundSummary, Stage1SandboxPolicyInput, Stage1SandboxPolicySummary,
+    Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole, Stage1WasmT2AdmitInput,
+    Stage1WasmT2AdmitSummary, Stage1WxSealInput, Stage1WxSealSummary, E_STAGE1_TCB_INPUT_TOO_LARGE,
+    E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID,
+    STAGE1_LINKED_SUBSUMPTION_MAX_CALL_DEPTH, STAGE1_LMS_ENVELOPE_MAGIC,
+    STAGE1_MANIFEST_ISA_AARCH64, STAGE1_MANIFEST_ISA_RISCV64, STAGE1_MANIFEST_ISA_X86_64,
+    STAGE1_MANIFEST_MAX_ENTRIES, STAGE1_MANIFEST_PIN_SCHEMA_V2, STAGE1_NSSA_DEFINIT_MAGIC,
+    STAGE1_OPTION_B_DEPTH_SPEC_VERIFIED, STAGE1_OPTION_B_MAX_CON_RON_JOBS,
+    STAGE1_OPTION_B_NANODA_STACK_BYTES, STAGE1_OPTION_B_STMT_AUTHORITY_CONSUMER_OWNED,
+    STAGE1_OPTION_B_STMT_AUTHORITY_LEGACY_CALLER_SUPPLIED,
+    STAGE1_RECEIPT_DEPTH_COMPILATION_VERIFIED, STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED,
+    STAGE1_RECEIPT_DEPTH_STATEMENT_CHECKED, STAGE1_RECEIPT_PERMITTED_AXIOM_MASK,
+    STAGE1_RECEIPT_PROV_MEASURED_NO_SMT, STAGE1_RECEIPT_PROV_MEASURED_SMT,
+    STAGE1_RECEIPT_PROV_UNKNOWN, STAGE1_RECEIPT_QUORUM_CONSUMER_AUTH_BIT,
+    STAGE1_RECEIPT_QUORUM_CON_RON_BIT, STAGE1_RECEIPT_QUORUM_LEAN435_BIT,
+    STAGE1_RECEIPT_QUORUM_NANODA_BIT, STAGE1_RECEIPT_QUORUM_PARANOID_BIT,
+    STAGE1_RECEIPT_QUORUM_REQUIRED_MASK, STAGE1_RECEIPT_QUORUM_TOOL_PINS_BIT,
+    STAGE1_RECEIPT_Z3_FALSE, STAGE1_RECEIPT_Z3_NULL, STAGE1_RECEIPT_Z3_TRUE,
+    STAGE1_RESOURCE_MAX_CALL_DEPTH, STAGE1_RESOURCE_MAX_CODE_BYTES,
+    STAGE1_RESOURCE_MAX_STACK_BYTES, STAGE1_RESOURCE_MAX_STEP_BUDGET,
+    STAGE1_SANDBOX_ISO_CAPS_DROPPED, STAGE1_SANDBOX_ISO_ENV_CLEARED,
+    STAGE1_SANDBOX_ISO_HAS_STAGED_BASE, STAGE1_SANDBOX_ISO_LEAN_PATH_ORDERED,
+    STAGE1_SANDBOX_ISO_NETWORK_DISABLED, STAGE1_SANDBOX_ISO_REQUIRED_BASE_MASK,
+    STAGE1_SANDBOX_ISO_SECCOMP_ACTIVE, STAGE1_SANDBOX_ISO_USERNS_DISABLED,
+    STAGE1_SANDBOX_ISO_VALID_MASK, STAGE1_SANDBOX_MAX_CPU_SECONDS, STAGE1_SANDBOX_MAX_EXPORT_BYTES,
+    STAGE1_SANDBOX_MAX_NPROC, STAGE1_SANDBOX_MAX_RAM_BYTES, STAGE1_SANDBOX_MAX_SECCOMP_BPF_BYTES,
     STAGE1_SANDBOX_MAX_TMPFS_BYTES, STAGE1_SANDBOX_MAX_WALL_TIMEOUT_MS, STAGE1_SANDBOX_MOUNT_BASE,
     STAGE1_SANDBOX_MOUNT_IN, STAGE1_SANDBOX_MOUNT_NIX_STORE, STAGE1_SANDBOX_MOUNT_OUT,
     STAGE1_SANDBOX_MOUNT_PROTECTED_RO_MASK, STAGE1_SANDBOX_MOUNT_TMP,
     STAGE1_SANDBOX_MOUNT_VALID_MASK, STAGE1_SANDBOX_MOUNT_WORK, STAGE1_SANDBOX_STAGE_DIR_MODE,
-    STAGE1_SANDBOX_STAGE_FILE_MODE, STAGE1_WX_MAX_REGION_BYTES, STAGE1_WX_PROT_NONE,
-    STAGE1_WX_PROT_RW, STAGE1_WX_PROT_RWX, STAGE1_WX_PROT_RX, STAGE1_WX_PROT_WX,
-    STAGE1_WX_STATE_REVOKED, STAGE1_WX_STATE_RX_CLEAN, STAGE1_WX_STATE_STAGED_RW,
-    STAGE1_WX_STATE_UNMAPPED,
+    STAGE1_SANDBOX_STAGE_FILE_MODE, STAGE1_WASM_T2_IMPORT_POLICY_DENY_ALL,
+    STAGE1_WASM_T2_IMPORT_POLICY_ENV_MEM_ONLY, STAGE1_WASM_T2_MAGIC_LE,
+    STAGE1_WASM_T2_MAX_EXPORT_NAME_LEN, STAGE1_WASM_T2_MAX_MODULE_BYTES,
+    STAGE1_WASM_T2_MIN_MODULE_BYTES, STAGE1_WASM_T2_REQUIRED_MASK_HOST_JIT,
+    STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP, STAGE1_WASM_T2_RESIDUAL_CPU_SILICON,
+    STAGE1_WASM_T2_RESIDUAL_MICROARCH, STAGE1_WASM_T2_RESIDUAL_VALID_MASK,
+    STAGE1_WASM_T2_RESIDUAL_VERIFIED_INTERP, STAGE1_WASM_T2_RESIDUAL_VERIFIER_BINS,
+    STAGE1_WASM_T2_TIER_HOST_JIT, STAGE1_WASM_T2_TIER_VERIFIED_INTERP, STAGE1_WASM_T2_VERSION_LE,
+    STAGE1_WX_MAX_REGION_BYTES, STAGE1_WX_PROT_NONE, STAGE1_WX_PROT_RW, STAGE1_WX_PROT_RWX,
+    STAGE1_WX_PROT_RX, STAGE1_WX_PROT_WX, STAGE1_WX_STATE_REVOKED, STAGE1_WX_STATE_RX_CLEAN,
+    STAGE1_WX_STATE_STAGED_RW, STAGE1_WX_STATE_UNMAPPED,
 };
 use noble_embed::EmbedError;
 use noble_lower::store_world_emit::compile_store_world_ssa_to_linked_elf;
@@ -478,6 +495,10 @@ struct Stage1CutoverFixture {
     resource_bound_v2_regalloc: PackagedStage1Kernel,
     sandbox_policy_v1: PackagedStage1Kernel,
     sandbox_policy_v2_regalloc: PackagedStage1Kernel,
+    wasm_t2_admit_v1: PackagedStage1Kernel,
+    wasm_t2_admit_v2_regalloc: PackagedStage1Kernel,
+    receipt_quorum_v1: PackagedStage1Kernel,
+    receipt_quorum_v2_regalloc: PackagedStage1Kernel,
 }
 
 impl Stage1CutoverFixture {
@@ -545,13 +566,19 @@ impl Stage1CutoverFixture {
         let sandbox_policy_src =
             fs::read_to_string(root.join("kernels/verify/tcb_sandbox_policy_gate.nssa"))
                 .expect("read tcb_sandbox_policy_gate.nssa");
+        let wasm_t2_admit_src =
+            fs::read_to_string(root.join("kernels/verify/tcb_wasm_t2_admit_gate.nssa"))
+                .expect("read tcb_wasm_t2_admit_gate.nssa");
+        let receipt_quorum_src =
+            fs::read_to_string(root.join("kernels/verify/tcb_receipt_quorum_gate.nssa"))
+                .expect("read tcb_receipt_quorum_gate.nssa");
 
-        // Compile all 12 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
+        // Compile all 14 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
         // `noble-lower` (+ register-allocated v2 of `tcb_cic_policy_gate`,
         // `tcb_lms_envelope_gate`, `tcb_nssa_definit_gate`, `tcb_elf_pvh_gate`,
         // `tcb_wx_seal_gate`, `tcb_manifest_pin_gate`, `tcb_linked_subsumption_gate`,
-        // `tcb_option_b_custody_gate`, `tcb_resource_bound_gate`, and
-        // `tcb_sandbox_policy_gate` for live atomic W^X hot-swap!).
+        // `tcb_option_b_custody_gate`, `tcb_resource_bound_gate`, `tcb_sandbox_policy_gate`,
+        // `tcb_wasm_t2_admit_gate`, and `tcb_receipt_quorum_gate` for live atomic W^X hot-swap!).
         let cic_v1_art = compile_store_world_ssa_to_linked_elf(
             &cic_src,
             Some(Stage1TcbRole::CicPolicyGate.default_symbol_name()),
@@ -662,6 +689,26 @@ impl Stage1CutoverFixture {
             Some(Stage1TcbRole::SandboxPolicyGate.default_symbol_name()),
         )
         .expect("lower tcb_sandbox_policy_gate regalloc x86-64");
+        let wasm_t2_admit_v1_art = compile_store_world_ssa_to_linked_elf(
+            &wasm_t2_admit_src,
+            Some(Stage1TcbRole::WasmT2AdmitGate.default_symbol_name()),
+        )
+        .expect("lower tcb_wasm_t2_admit_gate baseline x86-64");
+        let wasm_t2_admit_v2_art = compile_store_world_ssa_regalloc(
+            &wasm_t2_admit_src,
+            Some(Stage1TcbRole::WasmT2AdmitGate.default_symbol_name()),
+        )
+        .expect("lower tcb_wasm_t2_admit_gate regalloc x86-64");
+        let receipt_quorum_v1_art = compile_store_world_ssa_to_linked_elf(
+            &receipt_quorum_src,
+            Some(Stage1TcbRole::ReceiptQuorumGate.default_symbol_name()),
+        )
+        .expect("lower tcb_receipt_quorum_gate baseline x86-64");
+        let receipt_quorum_v2_art = compile_store_world_ssa_regalloc(
+            &receipt_quorum_src,
+            Some(Stage1TcbRole::ReceiptQuorumGate.default_symbol_name()),
+        )
+        .expect("lower tcb_receipt_quorum_gate regalloc x86-64");
 
         assert_ne!(
             cic_v1_art.linked_text_bytes, cic_v2_art.text_bytes,
@@ -702,6 +749,14 @@ impl Stage1CutoverFixture {
         assert_ne!(
             sandbox_policy_v1_art.linked_text_bytes, sandbox_policy_v2_art.text_bytes,
             "baseline vs regalloc SandboxPolicyGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            wasm_t2_admit_v1_art.linked_text_bytes, wasm_t2_admit_v2_art.text_bytes,
+            "baseline vs regalloc WasmT2AdmitGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            receipt_quorum_v1_art.linked_text_bytes, receipt_quorum_v2_art.text_bytes,
+            "baseline vs regalloc ReceiptQuorumGate binaries must be distinct for live hot-swap"
         );
 
         let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
@@ -963,9 +1018,45 @@ impl Stage1CutoverFixture {
                 sandbox_policy_v2_art.text_bytes,
                 sandbox_policy_v2_art.elf_bytes,
             ),
+            (
+                "Stage1ProofWasmT2AdmitV1",
+                Stage1TcbRole::WasmT2AdmitGate,
+                Stage1TcbRole::WasmT2AdmitGate.default_symbol_name(),
+                0x77u8,
+                wasm_t2_admit_v1_art.static_stack_bound_bytes,
+                wasm_t2_admit_v1_art.linked_text_bytes,
+                wasm_t2_admit_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofWasmT2AdmitV2",
+                Stage1TcbRole::WasmT2AdmitGate,
+                Stage1TcbRole::WasmT2AdmitGate.default_symbol_name(),
+                0x78u8,
+                wasm_t2_admit_v2_art.static_stack_bound_bytes,
+                wasm_t2_admit_v2_art.text_bytes,
+                wasm_t2_admit_v2_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofReceiptQuorumV1",
+                Stage1TcbRole::ReceiptQuorumGate,
+                Stage1TcbRole::ReceiptQuorumGate.default_symbol_name(),
+                0x79u8,
+                receipt_quorum_v1_art.static_stack_bound_bytes,
+                receipt_quorum_v1_art.linked_text_bytes,
+                receipt_quorum_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofReceiptQuorumV2",
+                Stage1TcbRole::ReceiptQuorumGate,
+                Stage1TcbRole::ReceiptQuorumGate.default_symbol_name(),
+                0x7Au8,
+                receipt_quorum_v2_art.static_stack_bound_bytes,
+                receipt_quorum_v2_art.text_bytes,
+                receipt_quorum_v2_art.elf_bytes,
+            ),
         ];
 
-        // Compile all 22 code-bound Lean 4.35 proofs in parallel.
+        // Compile all 26 code-bound Lean 4.35 proofs in parallel.
         let mut built: Vec<PackagedStage1Kernel> = std::thread::scope(|scope| {
             let handles: Vec<_> = specs
                 .into_iter()
@@ -1047,6 +1138,10 @@ impl Stage1CutoverFixture {
 
         let _ = fs::remove_dir_all(&work_dir);
 
+        let receipt_quorum_v2_regalloc = built.pop().expect("receipt_quorum_v2_regalloc");
+        let receipt_quorum_v1 = built.pop().expect("receipt_quorum_v1");
+        let wasm_t2_admit_v2_regalloc = built.pop().expect("wasm_t2_admit_v2_regalloc");
+        let wasm_t2_admit_v1 = built.pop().expect("wasm_t2_admit_v1");
         let sandbox_policy_v2_regalloc = built.pop().expect("sandbox_policy_v2_regalloc");
         let sandbox_policy_v1 = built.pop().expect("sandbox_policy_v1");
         let resource_bound_v2_regalloc = built.pop().expect("resource_bound_v2_regalloc");
@@ -1096,6 +1191,10 @@ impl Stage1CutoverFixture {
             resource_bound_v2_regalloc,
             sandbox_policy_v1,
             sandbox_policy_v2_regalloc,
+            wasm_t2_admit_v1,
+            wasm_t2_admit_v2_regalloc,
+            receipt_quorum_v1,
+            receipt_quorum_v2_regalloc,
         }
     }
 }
@@ -4294,6 +4393,750 @@ fn verify_all_sandbox_policy_gate_vectors<P: Stage1SealedExec4ArgPort>(
     vectors.len() + raw_cases.len()
 }
 
+fn valid_wasm_t2_admit_input(host_jit: bool) -> Stage1WasmT2AdmitInput {
+    Stage1WasmT2AdmitInput {
+        wasm_magic: STAGE1_WASM_T2_MAGIC_LE,
+        wasm_version: STAGE1_WASM_T2_VERSION_LE,
+        module_len: 13_214,
+        execution_tier: if host_jit {
+            STAGE1_WASM_T2_TIER_HOST_JIT
+        } else {
+            STAGE1_WASM_T2_TIER_VERIFIED_INTERP
+        },
+        residual_mask: if host_jit {
+            STAGE1_WASM_T2_REQUIRED_MASK_HOST_JIT | STAGE1_WASM_T2_RESIDUAL_MICROARCH
+        } else {
+            STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP | STAGE1_WASM_T2_RESIDUAL_VERIFIED_INTERP
+        },
+        import_policy_tag: STAGE1_WASM_T2_IMPORT_POLICY_DENY_ALL,
+        rogue_import_count: 0,
+        lms_verified: 1,
+        is_dev_ci_pubkey: 0,
+        lms_tree_height: 10,
+        lms_leaf_index_q: 42,
+        nanoda_stack_bytes: STAGE1_OPTION_B_NANODA_STACK_BYTES,
+        export_name_len: 20,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        artifact_blake3: [0x33u8; 32],
+        lms_pubkey_blake3: [0x44u8; 32],
+        module_raw_blake3: [0x55u8; 32],
+        statement_blake3: [0x66u8; 32],
+    }
+}
+
+fn reference_wasm_t2_admit_gate(
+    input: &Stage1WasmT2AdmitInput,
+    in_len: i64,
+) -> Stage1WasmT2AdmitSummary {
+    let fail = |status: i64| Stage1WasmT2AdmitSummary {
+        status,
+        module_len: 0,
+        execution_tier: 0,
+        required_residual_mask: 0,
+    };
+    let in_len_u = u64::from_le_bytes(in_len.to_le_bytes());
+    if !(256..=512).contains(&in_len_u) {
+        return fail(1);
+    }
+    if input.wasm_magic != STAGE1_WASM_T2_MAGIC_LE {
+        return fail(2);
+    }
+    if input.wasm_version != STAGE1_WASM_T2_VERSION_LE {
+        return fail(3);
+    }
+    if input.module_len < STAGE1_WASM_T2_MIN_MODULE_BYTES
+        || input.module_len > STAGE1_WASM_T2_MAX_MODULE_BYTES
+    {
+        return fail(4);
+    }
+    let req_mask = match input.execution_tier {
+        STAGE1_WASM_T2_TIER_VERIFIED_INTERP => STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP,
+        STAGE1_WASM_T2_TIER_HOST_JIT => STAGE1_WASM_T2_REQUIRED_MASK_HOST_JIT,
+        _ => return fail(5),
+    };
+    if input.residual_mask > STAGE1_WASM_T2_RESIDUAL_VALID_MASK
+        || (input.residual_mask & req_mask) != req_mask
+    {
+        return fail(6);
+    }
+    if input.import_policy_tag > STAGE1_WASM_T2_IMPORT_POLICY_ENV_MEM_ONLY
+        || input.rogue_import_count != 0
+    {
+        return fail(7);
+    }
+    if input.is_dev_ci_pubkey != 0 {
+        return fail(8);
+    }
+    let max_q = match input.lms_tree_height {
+        5 => 32u32,
+        10 => 1_024u32,
+        15 => 32_768u32,
+        20 => 1_048_576u32,
+        _ => 0u32,
+    };
+    if input.lms_verified != 1 || max_q == 0 || input.lms_leaf_index_q >= max_q {
+        return fail(9);
+    }
+    if input.nanoda_stack_bytes != STAGE1_OPTION_B_NANODA_STACK_BYTES
+        || input.export_name_len == 0
+        || input.export_name_len > STAGE1_WASM_T2_MAX_EXPORT_NAME_LEN
+    {
+        return fail(10);
+    }
+    if input.spec_id == [0u8; 32] {
+        return fail(11);
+    }
+    if input.contract_id == [0u8; 32] {
+        return fail(12);
+    }
+    if input.artifact_blake3 == [0u8; 32] {
+        return fail(13);
+    }
+    if input.lms_pubkey_blake3 == [0u8; 32]
+        || input.module_raw_blake3 == [0u8; 32]
+        || input.statement_blake3 == [0u8; 32]
+    {
+        return fail(14);
+    }
+    Stage1WasmT2AdmitSummary {
+        status: 0,
+        module_len: input.module_len,
+        execution_tier: u64::from(input.execution_tier),
+        required_residual_mask: u64::from(req_mask),
+    }
+}
+
+fn verify_all_wasm_t2_admit_gate_vectors(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &NativeX86Stage1Port,
+) -> usize {
+    let valid_jit = valid_wasm_t2_admit_input(true);
+    let valid_interp = valid_wasm_t2_admit_input(false);
+
+    let mut vectors: Vec<(&str, Stage1WasmT2AdmitInput, i64)> = vec![
+        ("valid HostJit H10 DenyAll", valid_jit, 0),
+        ("valid VerifiedInterp H10 DenyAll", valid_interp, 0),
+    ];
+
+    let mut min_mod = valid_interp;
+    min_mod.module_len = STAGE1_WASM_T2_MIN_MODULE_BYTES;
+    min_mod.residual_mask = STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP;
+    min_mod.import_policy_tag = STAGE1_WASM_T2_IMPORT_POLICY_ENV_MEM_ONLY;
+    min_mod.lms_tree_height = 5;
+    min_mod.lms_leaf_index_q = 31;
+    min_mod.export_name_len = 1;
+    vectors.push(("valid min 8B H5 EnvMemoryOnly", min_mod, 0));
+
+    let mut max_mod = valid_jit;
+    max_mod.module_len = STAGE1_WASM_T2_MAX_MODULE_BYTES;
+    max_mod.residual_mask = STAGE1_WASM_T2_RESIDUAL_VALID_MASK;
+    max_mod.lms_tree_height = 20;
+    max_mod.lms_leaf_index_q = 1_048_575;
+    max_mod.export_name_len = STAGE1_WASM_T2_MAX_EXPORT_NAME_LEN;
+    vectors.push(("valid max 16MiB H20 full mask", max_mod, 0));
+
+    let mut h15_valid = valid_jit;
+    h15_valid.lms_tree_height = 15;
+    h15_valid.lms_leaf_index_q = 32_767;
+    vectors.push(("valid H15 max leaf", h15_valid, 0));
+
+    // Error 2: bad WASM magic
+    let mut bad_magic = valid_jit;
+    bad_magic.wasm_magic = 0x464C_457F; // "\x7fELF"
+    vectors.push(("bad magic ELF -> 2", bad_magic, 2));
+
+    let mut flip_magic = valid_interp;
+    flip_magic.wasm_magic ^= 0x01;
+    vectors.push(("1-bit magic flip -> 2", flip_magic, 2));
+
+    // Error 3: bad WASM version
+    let mut bad_ver0 = valid_jit;
+    bad_ver0.wasm_version = 0;
+    vectors.push(("version 0 -> 3", bad_ver0, 3));
+
+    let mut bad_ver2 = valid_interp;
+    bad_ver2.wasm_version = 2;
+    vectors.push(("version 2 -> 3", bad_ver2, 3));
+
+    // Error 4: module_len out of bounds
+    let mut short_mod = valid_jit;
+    short_mod.module_len = 7;
+    vectors.push(("module_len 7 < 8 -> 4", short_mod, 4));
+
+    let mut big_mod = valid_jit;
+    big_mod.module_len = STAGE1_WASM_T2_MAX_MODULE_BYTES + 1;
+    vectors.push(("module_len > 16MiB -> 4", big_mod, 4));
+
+    // Error 5: invalid execution tier
+    let mut tier0 = valid_jit;
+    tier0.execution_tier = 0;
+    vectors.push(("tier 0 -> 5", tier0, 5));
+
+    let mut tier3 = valid_jit;
+    tier3.execution_tier = 3;
+    vectors.push(("tier 3 -> 5", tier3, 5));
+
+    // Error 6: ResidualAssumption disclosure gaps or unknown bits
+    let mut jit_omit_jit = valid_jit;
+    jit_omit_jit.residual_mask = STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP;
+    vectors.push(("HostJit omits HostWasmJit residual -> 6", jit_omit_jit, 6));
+
+    let mut interp_omit_cpu = valid_interp;
+    interp_omit_cpu.residual_mask = STAGE1_WASM_T2_RESIDUAL_VERIFIER_BINS;
+    vectors.push(("VerifiedInterp omits CPU residual -> 6", interp_omit_cpu, 6));
+
+    let mut interp_omit_bins = valid_interp;
+    interp_omit_bins.residual_mask = STAGE1_WASM_T2_RESIDUAL_CPU_SILICON;
+    vectors.push((
+        "VerifiedInterp omits verifier bins -> 6",
+        interp_omit_bins,
+        6,
+    ));
+
+    let mut unknown_res = valid_jit;
+    unknown_res.residual_mask = STAGE1_WASM_T2_REQUIRED_MASK_HOST_JIT | 0x20;
+    vectors.push(("unknown residual bit 0x20 -> 6", unknown_res, 6));
+
+    // Error 7: import policy or rogue imports
+    let mut bad_pol = valid_jit;
+    bad_pol.import_policy_tag = 2;
+    vectors.push(("unknown import policy 2 -> 7", bad_pol, 7));
+
+    let mut rogue_imp = valid_interp;
+    rogue_imp.rogue_import_count = 1;
+    vectors.push(("rogue_import_count 1 -> 7", rogue_imp, 7));
+
+    // Error 8: dev-CI LMS pubkey forbidden
+    let mut dev_ci = valid_jit;
+    dev_ci.is_dev_ci_pubkey = 1;
+    vectors.push(("dev-CI LMS pubkey -> 8", dev_ci, 8));
+
+    // Error 9: LMS unverified, bad height, or exhausted leaf_index_q
+    let mut lms_unver = valid_jit;
+    lms_unver.lms_verified = 0;
+    vectors.push(("lms_verified 0 -> 9", lms_unver, 9));
+
+    let mut bad_h = valid_jit;
+    bad_h.lms_tree_height = 7;
+    vectors.push(("invalid LMS height 7 -> 9", bad_h, 9));
+
+    let mut oob_q5 = min_mod;
+    oob_q5.lms_leaf_index_q = 32;
+    vectors.push(("H5 leaf_index_q == 32 -> 9", oob_q5, 9));
+
+    let mut oob_q10 = valid_jit;
+    oob_q10.lms_leaf_index_q = 1_024;
+    vectors.push(("H10 leaf_index_q == 1024 -> 9", oob_q10, 9));
+
+    let mut oob_q15 = h15_valid;
+    oob_q15.lms_leaf_index_q = 32_768;
+    vectors.push(("H15 leaf_index_q == 32768 -> 9", oob_q15, 9));
+
+    let mut oob_q20 = max_mod;
+    oob_q20.lms_leaf_index_q = 1_048_576;
+    vectors.push(("H20 leaf_index_q == 1048576 -> 9", oob_q20, 9));
+
+    // Error 10: nanoda stack or export_name_len
+    let mut bad_stack = valid_jit;
+    bad_stack.nanoda_stack_bytes = 4_194_304;
+    vectors.push(("nanoda stack 4MiB != 8MiB -> 10", bad_stack, 10));
+
+    let mut empty_exp = valid_jit;
+    empty_exp.export_name_len = 0;
+    vectors.push(("empty export name -> 10", empty_exp, 10));
+
+    let mut long_exp = valid_jit;
+    long_exp.export_name_len = STAGE1_WASM_T2_MAX_EXPORT_NAME_LEN + 1;
+    vectors.push(("export name > 128 -> 10", long_exp, 10));
+
+    // Errors 11..14: zero custody digests
+    let mut zero_spec = valid_jit;
+    zero_spec.spec_id = [0u8; 32];
+    vectors.push(("zero spec_id -> 11", zero_spec, 11));
+
+    let mut zero_contract = valid_jit;
+    zero_contract.contract_id = [0u8; 32];
+    vectors.push(("zero contract_id -> 12", zero_contract, 12));
+
+    let mut zero_art = valid_jit;
+    zero_art.artifact_blake3 = [0u8; 32];
+    vectors.push(("zero artifact_blake3 -> 13", zero_art, 13));
+
+    let mut zero_pk = valid_jit;
+    zero_pk.lms_pubkey_blake3 = [0u8; 32];
+    vectors.push(("zero lms_pubkey_blake3 -> 14", zero_pk, 14));
+
+    let mut zero_raw = valid_jit;
+    zero_raw.module_raw_blake3 = [0u8; 32];
+    vectors.push(("zero module_raw_blake3 -> 14", zero_raw, 14));
+
+    let mut zero_stmt = valid_jit;
+    zero_stmt.statement_blake3 = [0u8; 32];
+    vectors.push(("zero statement_blake3 -> 14", zero_stmt, 14));
+
+    // Priority check: magic (2) overrides dev-CI (8) & zero artifact (13)
+    let mut prio = valid_jit;
+    prio.wasm_magic = 0;
+    prio.is_dev_ci_pubkey = 1;
+    prio.artifact_blake3 = [0u8; 32];
+    vectors.push(("priority magic(2) > devci(8) > art(13)", prio, 2));
+
+    for (label, input, expected_status) in &vectors {
+        let ref_out = reference_wasm_t2_admit_gate(input, 256);
+        assert_eq!(
+            ref_out.status, *expected_status,
+            "reference WasmT2AdmitGate sanity: {label}"
+        );
+        let live_out = registry
+            .dispatch_stage1_wasm_t2_admit_gate(port, input)
+            .unwrap_or_else(|e| panic!("live WasmT2AdmitGate dispatch failed ({label}): {e}"));
+        assert_eq!(
+            live_out, ref_out,
+            "WasmT2AdmitGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw in_len boundary tests (< 256, negative, > 512 -> 1; 512 -> 0)
+    let valid_frame = encode_stage1_wasm_t2_admit(&valid_jit);
+    let raw_cases: &[(&str, i64, i64, u64, u64, u64)] = &[
+        ("in_len 255 -> 1", 255, 1, 0, 0, 0),
+        ("in_len -1 -> 1", -1, 1, 0, 0, 0),
+        ("in_len 513 -> 1", 513, 1, 0, 0, 0),
+        (
+            "in_len 512 -> 0",
+            512,
+            0,
+            valid_jit.module_len,
+            u64::from(STAGE1_WASM_T2_TIER_HOST_JIT),
+            u64::from(STAGE1_WASM_T2_REQUIRED_MASK_HOST_JIT),
+        ),
+    ];
+    for &(label, in_len, exp_rc, exp_len, exp_tier, exp_mask) in raw_cases {
+        let mut out = [0u8; 512];
+        let mut inp = [0u8; 512];
+        inp[..256].copy_from_slice(&valid_frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len,
+            arg: 0,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::WasmT2AdmitGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw WasmT2AdmitGate call ({label}): {e}"));
+        assert_eq!(rc, exp_rc, "raw WasmT2AdmitGate status mismatch ({label})");
+        assert_eq!(
+            u64::from_le_bytes(out[0..8].try_into().expect("8B module_len")),
+            exp_len,
+            "raw WasmT2AdmitGate module_len mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().expect("8B execution_tier")),
+            exp_tier,
+            "raw WasmT2AdmitGate execution_tier mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[16..24].try_into().expect("8B required_residual_mask")),
+            exp_mask,
+            "raw WasmT2AdmitGate required_residual_mask mismatch ({label})"
+        );
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
+fn valid_receipt_quorum_input() -> Stage1ReceiptQuorumInput {
+    Stage1ReceiptQuorumInput {
+        nanoda_stack_bytes: STAGE1_OPTION_B_NANODA_STACK_BYTES,
+        required_depth_rank: STAGE1_RECEIPT_DEPTH_COMPILATION_VERIFIED,
+        observed_depth_rank: STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED,
+        quorum_flags: STAGE1_RECEIPT_QUORUM_REQUIRED_MASK,
+        observed_axiom_mask: STAGE1_RECEIPT_PERMITTED_AXIOM_MASK,
+        forbidden_axiom_flags: 0,
+        con_ron_jobs: 1,
+        nanoda_decls: 5_350,
+        con_ron_decls: 5_350,
+        vermilion_all_fully_verified: 1,
+        vermilion_z3_usage_tag: STAGE1_RECEIPT_Z3_TRUE,
+        vermilion_provenance_tag: STAGE1_RECEIPT_PROV_MEASURED_SMT,
+        vermilion_zero_smt_modules_empty: 1,
+        vermilion_total_obligations: 3_083,
+        vermilion_passed_obligations: 3_083,
+        vermilion_audited_functions: 912,
+        vermilion_audited_obligations: 3_083,
+        artifact_blake3: [0x11u8; 32],
+        claim_id: [0x22u8; 32],
+        source_closure_blake3: [0x33u8; 32],
+        base_closure_blake3: [0x44u8; 32],
+        export_blake3: [0x55u8; 32],
+        receipt_blake3: [0x66u8; 32],
+        lean_toolchain_pin_sha256: [0x77u8; 32],
+        semantics_pin_blake3: [0x88u8; 32],
+    }
+}
+
+fn reference_receipt_quorum_gate(
+    input: &Stage1ReceiptQuorumInput,
+    in_len: i64,
+) -> Stage1ReceiptQuorumSummary {
+    let fail = |status: i64| Stage1ReceiptQuorumSummary {
+        status,
+        observed_depth_rank: 0,
+        con_ron_decls: 0,
+        vermilion_audited_obligations: 0,
+    };
+    let in_len_u = u64::from_le_bytes(in_len.to_le_bytes());
+    if !(384..=512).contains(&in_len_u) {
+        return fail(1);
+    }
+    if input.nanoda_stack_bytes != STAGE1_OPTION_B_NANODA_STACK_BYTES {
+        return fail(2);
+    }
+    if !(1..=3).contains(&input.required_depth_rank)
+        || !(1..=3).contains(&input.observed_depth_rank)
+        || input.observed_depth_rank < input.required_depth_rank
+    {
+        return fail(3);
+    }
+    if input.quorum_flags != STAGE1_RECEIPT_QUORUM_REQUIRED_MASK {
+        return fail(4);
+    }
+    if input.nanoda_decls == 0
+        || input.con_ron_decls == 0
+        || input.con_ron_jobs == 0
+        || u64::from(input.con_ron_jobs) > STAGE1_OPTION_B_MAX_CON_RON_JOBS
+    {
+        return fail(5);
+    }
+    if input.observed_axiom_mask > STAGE1_RECEIPT_PERMITTED_AXIOM_MASK
+        || input.forbidden_axiom_flags != 0
+    {
+        return fail(6);
+    }
+    let z3_is_true = input.vermilion_z3_usage_tag == STAGE1_RECEIPT_Z3_TRUE;
+    let z3_is_some = input.vermilion_z3_usage_tag != STAGE1_RECEIPT_Z3_NULL;
+    let prov_is_smt = input.vermilion_provenance_tag == STAGE1_RECEIPT_PROV_MEASURED_SMT;
+    let prov_is_nosmt = input.vermilion_provenance_tag == STAGE1_RECEIPT_PROV_MEASURED_NO_SMT;
+    let prov_is_unk = input.vermilion_provenance_tag == STAGE1_RECEIPT_PROV_UNKNOWN;
+    if input.vermilion_all_fully_verified > 1
+        || input.vermilion_zero_smt_modules_empty > 1
+        || input.vermilion_z3_usage_tag > STAGE1_RECEIPT_Z3_TRUE
+        || !(1..=3).contains(&input.vermilion_provenance_tag)
+        || input.vermilion_passed_obligations > input.vermilion_total_obligations
+        || input.vermilion_audited_obligations > input.vermilion_passed_obligations
+        || (z3_is_true != prov_is_smt)
+        || (prov_is_nosmt && (z3_is_some || input.vermilion_zero_smt_modules_empty != 0))
+        || (prov_is_unk && z3_is_some)
+    {
+        return fail(7);
+    }
+    if input.vermilion_all_fully_verified == 1
+        && (input.vermilion_total_obligations == 0
+            || input.vermilion_audited_functions == 0
+            || input.vermilion_audited_functions > input.vermilion_total_obligations
+            || input.vermilion_passed_obligations != input.vermilion_total_obligations
+            || input.vermilion_audited_obligations != input.vermilion_total_obligations)
+    {
+        return fail(8);
+    }
+    if input.artifact_blake3 == [0u8; 32] || input.claim_id == [0u8; 32] {
+        return fail(9);
+    }
+    if input.source_closure_blake3 == [0u8; 32] || input.base_closure_blake3 == [0u8; 32] {
+        return fail(10);
+    }
+    if input.export_blake3 == [0u8; 32] || input.receipt_blake3 == [0u8; 32] {
+        return fail(11);
+    }
+    if input.lean_toolchain_pin_sha256 == [0u8; 32] {
+        return fail(12);
+    }
+    if input.semantics_pin_blake3 == [0u8; 32] {
+        return fail(13);
+    }
+    Stage1ReceiptQuorumSummary {
+        status: 0,
+        observed_depth_rank: u64::from(input.observed_depth_rank),
+        con_ron_decls: input.con_ron_decls,
+        vermilion_audited_obligations: input.vermilion_audited_obligations,
+    }
+}
+
+fn verify_all_receipt_quorum_gate_vectors(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &NativeX86Stage1Port,
+) -> usize {
+    let valid = valid_receipt_quorum_input();
+
+    let mut vectors: Vec<(&str, Stage1ReceiptQuorumInput, i64)> =
+        vec![("valid SpecVerified SMT full Vermilion", valid, 0)];
+
+    let mut valid_nosmt = valid;
+    valid_nosmt.required_depth_rank = STAGE1_RECEIPT_DEPTH_STATEMENT_CHECKED;
+    valid_nosmt.observed_depth_rank = STAGE1_RECEIPT_DEPTH_STATEMENT_CHECKED;
+    valid_nosmt.observed_axiom_mask = 0;
+    valid_nosmt.con_ron_jobs = 8;
+    valid_nosmt.vermilion_z3_usage_tag = STAGE1_RECEIPT_Z3_NULL;
+    valid_nosmt.vermilion_provenance_tag = STAGE1_RECEIPT_PROV_MEASURED_NO_SMT;
+    valid_nosmt.vermilion_zero_smt_modules_empty = 0;
+    vectors.push(("valid NoSmt zero-axiom StatementChecked", valid_nosmt, 0));
+
+    let mut valid_partial = valid;
+    valid_partial.required_depth_rank = STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED;
+    valid_partial.observed_depth_rank = STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED;
+    valid_partial.vermilion_all_fully_verified = 0;
+    valid_partial.vermilion_z3_usage_tag = STAGE1_RECEIPT_Z3_NULL;
+    valid_partial.vermilion_provenance_tag = STAGE1_RECEIPT_PROV_UNKNOWN;
+    valid_partial.vermilion_passed_obligations = 2_000;
+    valid_partial.vermilion_audited_obligations = 1_500;
+    vectors.push(("valid partial Unknown Vermilion", valid_partial, 0));
+
+    // Error 2: nanoda_stack_bytes != 8 MiB
+    let mut bad_stack = valid;
+    bad_stack.nanoda_stack_bytes = 16_777_216;
+    vectors.push(("nanoda stack 16MiB != 8MiB -> 2", bad_stack, 2));
+
+    // Error 3: VerificationDepth ladder violations
+    let mut depth_regress = valid;
+    depth_regress.required_depth_rank = STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED;
+    depth_regress.observed_depth_rank = STAGE1_RECEIPT_DEPTH_COMPILATION_VERIFIED;
+    vectors.push(("depth regression 2 < 3 -> 3", depth_regress, 3));
+
+    let mut depth_zero = valid;
+    depth_zero.required_depth_rank = 0;
+    vectors.push(("required_depth_rank 0 -> 3", depth_zero, 3));
+
+    let mut depth_four = valid;
+    depth_four.observed_depth_rank = 4;
+    vectors.push(("observed_depth_rank 4 -> 3", depth_four, 3));
+
+    // Error 4: missing triple-kernel quorum bits or unknown flag
+    for (label, bit) in [
+        (
+            "missing lean4.35 bit -> 4",
+            STAGE1_RECEIPT_QUORUM_LEAN435_BIT,
+        ),
+        ("missing nanoda bit -> 4", STAGE1_RECEIPT_QUORUM_NANODA_BIT),
+        (
+            "missing con-ron bit -> 4",
+            STAGE1_RECEIPT_QUORUM_CON_RON_BIT,
+        ),
+        (
+            "missing paranoid bit -> 4",
+            STAGE1_RECEIPT_QUORUM_PARANOID_BIT,
+        ),
+        (
+            "missing tool pins bit -> 4",
+            STAGE1_RECEIPT_QUORUM_TOOL_PINS_BIT,
+        ),
+        (
+            "missing consumer auth bit -> 4",
+            STAGE1_RECEIPT_QUORUM_CONSUMER_AUTH_BIT,
+        ),
+    ] {
+        let mut q = valid;
+        q.quorum_flags &= !bit;
+        vectors.push((label, q, 4));
+    }
+    let mut extra_q = valid;
+    extra_q.quorum_flags |= 0x40;
+    vectors.push(("unknown quorum bit 0x40 -> 4", extra_q, 4));
+
+    // Error 5: decl counts / con_ron_jobs
+    let mut zero_nd = valid;
+    zero_nd.nanoda_decls = 0;
+    vectors.push(("zero nanoda_decls -> 5", zero_nd, 5));
+
+    let mut zero_cd = valid;
+    zero_cd.con_ron_decls = 0;
+    vectors.push(("zero con_ron_decls -> 5", zero_cd, 5));
+
+    let mut zero_jobs = valid;
+    zero_jobs.con_ron_jobs = 0;
+    vectors.push(("zero con_ron_jobs -> 5", zero_jobs, 5));
+
+    let mut too_many_jobs = valid;
+    too_many_jobs.con_ron_jobs = 9;
+    vectors.push(("con_ron_jobs 9 > 8 -> 5", too_many_jobs, 5));
+
+    // Error 6: unpermitted axiom mask or sorry/native axiom
+    let mut unperm_ax = valid;
+    unperm_ax.observed_axiom_mask = 0x08;
+    vectors.push(("unpermitted axiom bit 0x08 -> 6", unperm_ax, 6));
+
+    let mut sorry_ax = valid;
+    sorry_ax.forbidden_axiom_flags = 1;
+    vectors.push(("sorryAx forbidden flag -> 6", sorry_ax, 6));
+
+    // Error 7: Vermilion tag / provenance / obligation monotonicity violations
+    let mut z3_false = valid;
+    z3_false.vermilion_z3_usage_tag = STAGE1_RECEIPT_Z3_FALSE;
+    vectors.push(("vermilion z3_usage False -> 7", z3_false, 7));
+
+    let mut z3_smt_disagree = valid;
+    z3_smt_disagree.vermilion_z3_usage_tag = STAGE1_RECEIPT_Z3_NULL;
+    vectors.push(("SMT provenance with Null z3 -> 7", z3_smt_disagree, 7));
+
+    let mut nosmt_empty = valid_nosmt;
+    nosmt_empty.vermilion_zero_smt_modules_empty = 1;
+    vectors.push(("NoSmt with empty zero_smt_modules -> 7", nosmt_empty, 7));
+
+    let mut passed_gt = valid;
+    passed_gt.vermilion_passed_obligations = passed_gt.vermilion_total_obligations + 1;
+    vectors.push(("passed_obligations > total -> 7", passed_gt, 7));
+
+    let mut aud_gt = valid;
+    aud_gt.vermilion_audited_obligations = aud_gt.vermilion_passed_obligations + 1;
+    vectors.push(("audited_obligations > passed -> 7", aud_gt, 7));
+
+    // Error 8: Vermilion all_target_modules_fully_verified == 1 vacuous/partial violations
+    let mut vacuous_zero_obls = valid;
+    vacuous_zero_obls.vermilion_total_obligations = 0;
+    vacuous_zero_obls.vermilion_passed_obligations = 0;
+    vacuous_zero_obls.vermilion_audited_obligations = 0;
+    vectors.push((
+        "vacuous all_fully_verified with 0 obls -> 8",
+        vacuous_zero_obls,
+        8,
+    ));
+
+    let mut vacuous_zero_fns = valid;
+    vacuous_zero_fns.vermilion_audited_functions = 0;
+    vectors.push((
+        "vacuous all_fully_verified with 0 fns -> 8",
+        vacuous_zero_fns,
+        8,
+    ));
+
+    let mut partial_passed = valid;
+    partial_passed.vermilion_passed_obligations = partial_passed.vermilion_total_obligations - 1;
+    partial_passed.vermilion_audited_obligations = partial_passed.vermilion_passed_obligations;
+    vectors.push((
+        "partial passed under all_fully_verified -> 8",
+        partial_passed,
+        8,
+    ));
+
+    let mut partial_audited = valid;
+    partial_audited.vermilion_audited_obligations = partial_audited.vermilion_total_obligations - 1;
+    vectors.push((
+        "partial audited under all_fully_verified -> 8",
+        partial_audited,
+        8,
+    ));
+
+    // Errors 9..13: 6 digests + 2 pins zero checks
+    let mut zero_art = valid;
+    zero_art.artifact_blake3 = [0u8; 32];
+    vectors.push(("zero artifact_blake3 -> 9", zero_art, 9));
+
+    let mut zero_claim = valid;
+    zero_claim.claim_id = [0u8; 32];
+    vectors.push(("zero claim_id -> 9", zero_claim, 9));
+
+    let mut zero_src = valid;
+    zero_src.source_closure_blake3 = [0u8; 32];
+    vectors.push(("zero source_closure_blake3 -> 10", zero_src, 10));
+
+    let mut zero_base = valid;
+    zero_base.base_closure_blake3 = [0u8; 32];
+    vectors.push(("zero base_closure_blake3 -> 10", zero_base, 10));
+
+    let mut zero_exp = valid;
+    zero_exp.export_blake3 = [0u8; 32];
+    vectors.push(("zero export_blake3 -> 11", zero_exp, 11));
+
+    let mut zero_rcp = valid;
+    zero_rcp.receipt_blake3 = [0u8; 32];
+    vectors.push(("zero receipt_blake3 -> 11", zero_rcp, 11));
+
+    let mut zero_tool_pin = valid;
+    zero_tool_pin.lean_toolchain_pin_sha256 = [0u8; 32];
+    vectors.push(("zero lean_toolchain_pin_sha256 -> 12", zero_tool_pin, 12));
+
+    let mut zero_sem_pin = valid;
+    zero_sem_pin.semantics_pin_blake3 = [0u8; 32];
+    vectors.push(("zero semantics_pin_blake3 -> 13", zero_sem_pin, 13));
+
+    // Priority check: stack (2) overrides quorum (4) and zero pin (13)
+    let mut prio = valid;
+    prio.nanoda_stack_bytes = 0;
+    prio.quorum_flags = 0;
+    prio.semantics_pin_blake3 = [0u8; 32];
+    vectors.push(("priority stack(2) > quorum(4) > pin(13)", prio, 2));
+
+    for (label, input, expected_status) in &vectors {
+        let ref_out = reference_receipt_quorum_gate(input, 384);
+        assert_eq!(
+            ref_out.status, *expected_status,
+            "reference ReceiptQuorumGate sanity: {label}"
+        );
+        let live_out = registry
+            .dispatch_stage1_receipt_quorum_gate(port, input)
+            .unwrap_or_else(|e| panic!("live ReceiptQuorumGate dispatch failed ({label}): {e}"));
+        assert_eq!(
+            live_out, ref_out,
+            "ReceiptQuorumGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw in_len boundary tests (< 384, negative, > 512 -> 1; 512 -> 0)
+    let valid_frame = encode_stage1_receipt_quorum(&valid);
+    let raw_cases: &[(&str, i64, i64, u64, u64, u64)] = &[
+        ("in_len 383 -> 1", 383, 1, 0, 0, 0),
+        ("in_len -1 -> 1", -1, 1, 0, 0, 0),
+        ("in_len 513 -> 1", 513, 1, 0, 0, 0),
+        (
+            "in_len 512 -> 0",
+            512,
+            0,
+            u64::from(valid.observed_depth_rank),
+            valid.con_ron_decls,
+            valid.vermilion_audited_obligations,
+        ),
+    ];
+    for &(label, in_len, exp_rc, exp_depth, exp_decls, exp_obls) in raw_cases {
+        let mut out = [0u8; 512];
+        let mut inp = [0u8; 512];
+        inp[..384].copy_from_slice(&valid_frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len,
+            arg: 0,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::ReceiptQuorumGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw ReceiptQuorumGate call ({label}): {e}"));
+        assert_eq!(
+            rc, exp_rc,
+            "raw ReceiptQuorumGate status mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[0..8].try_into().expect("8B observed_depth_rank")),
+            exp_depth,
+            "raw ReceiptQuorumGate observed_depth_rank mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().expect("8B con_ron_decls")),
+            exp_decls,
+            "raw ReceiptQuorumGate con_ron_decls mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                out[16..24]
+                    .try_into()
+                    .expect("8B vermilion_audited_obligations")
+            ),
+            exp_obls,
+            "raw ReceiptQuorumGate vermilion_audited_obligations mismatch ({label})"
+        );
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
 #[test]
 fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     let fx = Stage1CutoverFixture::get();
@@ -4349,7 +5192,7 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     assert_eq!(tamper_err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
     assert_eq!(port.active_rx_region_count(), 0);
 
-    // 1. Admit & RX-seal ALL 12 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
+    // 1. Admit & RX-seal ALL 14 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
     let cic_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
     let npkg_handle = admit_packaged_kernel(fx, &mut port, &fx.npkg_v3_hdr);
     let nld1_handle = admit_packaged_kernel(fx, &mut port, &fx.nld1_hdr);
@@ -4362,6 +5205,8 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     let option_b_custody_handle = admit_packaged_kernel(fx, &mut port, &fx.option_b_custody_v1);
     let resource_bound_handle = admit_packaged_kernel(fx, &mut port, &fx.resource_bound_v1);
     let sandbox_policy_handle = admit_packaged_kernel(fx, &mut port, &fx.sandbox_policy_v1);
+    let wasm_t2_admit_handle = admit_packaged_kernel(fx, &mut port, &fx.wasm_t2_admit_v1);
+    let receipt_quorum_handle = admit_packaged_kernel(fx, &mut port, &fx.receipt_quorum_v1);
 
     assert_eq!(cic_handle.symbol_size_bytes(), fx.cic_v1.exec_bytes.len());
     assert_eq!(
@@ -4408,7 +5253,15 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         sandbox_policy_handle.symbol_size_bytes(),
         fx.sandbox_policy_v1.exec_bytes.len()
     );
-    assert_eq!(port.active_rx_region_count(), 12);
+    assert_eq!(
+        wasm_t2_admit_handle.symbol_size_bytes(),
+        fx.wasm_t2_admit_v1.exec_bytes.len()
+    );
+    assert_eq!(
+        receipt_quorum_handle.symbol_size_bytes(),
+        fx.receipt_quorum_v1.exec_bytes.len()
+    );
+    assert_eq!(port.active_rx_region_count(), 14);
 
     registry
         .install_verified(cic_handle)
@@ -4446,7 +5299,13 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     registry
         .install_verified(sandbox_policy_handle)
         .expect("install Stage-1 SandboxPolicyGate");
-    assert_eq!(registry.installed_count(), 12);
+    registry
+        .install_verified(wasm_t2_admit_handle)
+        .expect("install Stage-1 WasmT2AdmitGate");
+    registry
+        .install_verified(receipt_quorum_handle)
+        .expect("install Stage-1 ReceiptQuorumGate");
+    assert_eq!(registry.installed_count(), 14);
 
     // 2. Live sealed RX native x86-64 execution of Kernel #1: `CicPolicyGate`
     //    100% parity against Verus `noble_pcc_elf_core::tcb_parsers::lean_kernel_policy_core`.
@@ -4723,6 +5582,32 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         fx.sandbox_policy_v2_regalloc.stack_bound_bytes,
         sandbox_policy_vec_count
     );
+
+    // 14. Live sealed RX native x86-64 execution of Kernel #13: `WasmT2AdmitGate`
+    //     100% parity across all positive + all 14 distinct fail-closed error codes (1..=14).
+    let wasm_t2_vec_count = verify_all_wasm_t2_admit_gate_vectors(&registry, &port);
+    assert!(wasm_t2_vec_count >= 30);
+    eprintln!(
+        "[stage1-cutover] tcb_wasm_t2_admit_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
+        fx.wasm_t2_admit_v1.exec_bytes.len(),
+        fx.wasm_t2_admit_v1.stack_bound_bytes,
+        fx.wasm_t2_admit_v2_regalloc.exec_bytes.len(),
+        fx.wasm_t2_admit_v2_regalloc.stack_bound_bytes,
+        wasm_t2_vec_count
+    );
+
+    // 15. Live sealed RX native x86-64 execution of Kernel #14: `ReceiptQuorumGate`
+    //     100% parity across all positive + all 13 distinct fail-closed error codes (1..=13).
+    let receipt_quorum_vec_count = verify_all_receipt_quorum_gate_vectors(&registry, &port);
+    assert!(receipt_quorum_vec_count >= 30);
+    eprintln!(
+        "[stage1-cutover] tcb_receipt_quorum_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
+        fx.receipt_quorum_v1.exec_bytes.len(),
+        fx.receipt_quorum_v1.stack_bound_bytes,
+        fx.receipt_quorum_v2_regalloc.exec_bytes.len(),
+        fx.receipt_quorum_v2_regalloc.stack_bound_bytes,
+        receipt_quorum_vec_count
+    );
 }
 
 #[test]
@@ -4731,7 +5616,7 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
     let mut port = NativeX86Stage1Port::new(256 * 1024);
     let mut registry = Stage1SelfHostedTcbRegistry::new();
 
-    // 1. All 12 typed dispatchers MUST fail closed with `E_STAGE1_TCB_KERNEL_NOT_ADMITTED`
+    // 1. All 14 typed dispatchers MUST fail closed with `E_STAGE1_TCB_KERNEL_NOT_ADMITTED`
     //    on an empty registry (ZERO Rust fallback!).
     let empty_pod = [0u8; 128];
     let cic_err = registry
@@ -4799,6 +5684,16 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
         .dispatch_stage1_sandbox_policy_gate(&port, &valid_sandbox_policy_input(true))
         .expect_err("unadmitted SandboxPolicyGate must fail closed");
     assert_eq!(sandbox_policy_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let wasm_t2_err = registry
+        .dispatch_stage1_wasm_t2_admit_gate(&port, &valid_wasm_t2_admit_input(true))
+        .expect_err("unadmitted WasmT2AdmitGate must fail closed");
+    assert_eq!(wasm_t2_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let receipt_quorum_err = registry
+        .dispatch_stage1_receipt_quorum_gate(&port, &valid_receipt_quorum_input())
+        .expect_err("unadmitted ReceiptQuorumGate must fail closed");
+    assert_eq!(receipt_quorum_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
 
     // 2. Stage-0 admit & install `CicPolicyGate` v1 (baseline x86-64), verify all vectors live.
     let v1_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
@@ -5369,6 +6264,38 @@ fn stage0_sandbox_policy_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotsw
         verify_all_sandbox_policy_gate_vectors,
         |reg, port| {
             reg.dispatch_stage1_sandbox_policy_gate(port, &valid_sandbox_policy_input(true))
+                .map(|_| ())
+        },
+    );
+}
+
+#[test]
+fn stage0_wasm_t2_admit_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    assert_1bit_tamper_refusal_and_hotswap(
+        fx,
+        &fx.wasm_t2_admit_v1,
+        &fx.wasm_t2_admit_v2_regalloc,
+        0x77,
+        verify_all_wasm_t2_admit_gate_vectors,
+        |reg, port| {
+            reg.dispatch_stage1_wasm_t2_admit_gate(port, &valid_wasm_t2_admit_input(true))
+                .map(|_| ())
+        },
+    );
+}
+
+#[test]
+fn stage0_receipt_quorum_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    assert_1bit_tamper_refusal_and_hotswap(
+        fx,
+        &fx.receipt_quorum_v1,
+        &fx.receipt_quorum_v2_regalloc,
+        0x79,
+        verify_all_receipt_quorum_gate_vectors,
+        |reg, port| {
+            reg.dispatch_stage1_receipt_quorum_gate(port, &valid_receipt_quorum_input())
                 .map(|_| ())
         },
     );

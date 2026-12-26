@@ -5,7 +5,8 @@
 //! `keccak_f1600_perm`, `npkg_v3_header_check`, `nld1_header_check`, `cic_policy_gate`,
 //! `lms_envelope_gate`, `nssa_definit_gate`, `utf8_validate`, `elf_pvh_gate`, `wx_seal_gate`,
 //! `manifest_pin_gate`, `linked_subsumption_gate`, `option_b_custody_gate`,
-//! `resource_bound_gate`, `sandbox_policy_gate`) strictly from
+//! `resource_bound_gate`, `sandbox_policy_gate`, `wasm_t2_admit_gate`,
+//! `receipt_quorum_gate`) strictly from
 //! `.npkg` v3 packages admitted and RX-sealed through Stage 0's single audited
 //! [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
 //! [`crate::npkg_v3::seal_admitted_npkg_v3_rx`] funnels.
@@ -194,6 +195,62 @@ pub const STAGE1_SANDBOX_MAX_WALL_TIMEOUT_MS: u64 = 3_600_000;
 pub const STAGE1_SANDBOX_MAX_EXPORT_BYTES: u64 = 536_870_912;
 pub const STAGE1_SANDBOX_MAX_NPROC: u64 = 65_536;
 
+/// Fixed byte length of a serialized Stage-1 WASM T2 admission frame (`%inp[0..256)`).
+pub const STAGE1_WASM_T2_ADMIT_FRAME_BYTES: usize = 256;
+
+/// Canonical WebAssembly 1.0 binary header constants (`\0asm\x01\0\0\0`) & size bounds.
+pub const STAGE1_WASM_T2_MAGIC_LE: u32 = 0x6D73_6100;
+pub const STAGE1_WASM_T2_VERSION_LE: u32 = 0x0000_0001;
+pub const STAGE1_WASM_T2_MIN_MODULE_BYTES: u64 = 8;
+pub const STAGE1_WASM_T2_MAX_MODULE_BYTES: u64 = 16 * 1024 * 1024;
+pub const STAGE1_WASM_T2_MAX_EXPORT_NAME_LEN: u64 = 128;
+
+/// Canonical `T2_PORTABLE_BYTECODE` execution tier tags (`VerifiedInterp` / `HostJit`).
+pub const STAGE1_WASM_T2_TIER_VERIFIED_INTERP: u32 = 1;
+pub const STAGE1_WASM_T2_TIER_HOST_JIT: u32 = 2;
+
+/// Canonical `ResidualAssumption` bitmasks matching Verus `wasm_t2_admit_core`.
+pub const STAGE1_WASM_T2_RESIDUAL_CPU_SILICON: u32 = 0x01;
+pub const STAGE1_WASM_T2_RESIDUAL_VERIFIER_BINS: u32 = 0x02;
+pub const STAGE1_WASM_T2_RESIDUAL_HOST_JIT: u32 = 0x04;
+pub const STAGE1_WASM_T2_RESIDUAL_MICROARCH: u32 = 0x08;
+pub const STAGE1_WASM_T2_RESIDUAL_VERIFIED_INTERP: u32 = 0x10;
+pub const STAGE1_WASM_T2_RESIDUAL_VALID_MASK: u32 = 0x1F;
+pub const STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP: u32 = 0x03;
+pub const STAGE1_WASM_T2_REQUIRED_MASK_HOST_JIT: u32 = 0x07;
+
+/// Canonical WASM import allowlist policy tags (`DenyAll` / `EnvMemoryOnly`).
+pub const STAGE1_WASM_T2_IMPORT_POLICY_DENY_ALL: u32 = 0;
+pub const STAGE1_WASM_T2_IMPORT_POLICY_ENV_MEM_ONLY: u32 = 1;
+
+/// Fixed byte length of a serialized Stage-1 Option B `ReleaseReceipt` quorum frame (`%inp[0..384)`).
+pub const STAGE1_RECEIPT_QUORUM_FRAME_BYTES: usize = 384;
+
+/// Monotonic `VerificationDepth` ladder ranks enforced by `tcb_receipt_quorum_gate`.
+pub const STAGE1_RECEIPT_DEPTH_STATEMENT_CHECKED: u32 = 1;
+pub const STAGE1_RECEIPT_DEPTH_COMPILATION_VERIFIED: u32 = 2;
+pub const STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED: u32 = 3;
+
+/// Triple-kernel quorum + pin + statement-authority bitmasks for `tcb_receipt_quorum_gate`.
+pub const STAGE1_RECEIPT_QUORUM_LEAN435_BIT: u32 = 0x01;
+pub const STAGE1_RECEIPT_QUORUM_NANODA_BIT: u32 = 0x02;
+pub const STAGE1_RECEIPT_QUORUM_CON_RON_BIT: u32 = 0x04;
+pub const STAGE1_RECEIPT_QUORUM_PARANOID_BIT: u32 = 0x08;
+pub const STAGE1_RECEIPT_QUORUM_TOOL_PINS_BIT: u32 = 0x10;
+pub const STAGE1_RECEIPT_QUORUM_CONSUMER_AUTH_BIT: u32 = 0x20;
+pub const STAGE1_RECEIPT_QUORUM_REQUIRED_MASK: u32 = 0x3F;
+
+/// Permitted Lean 4.35 axiom bitmask (`propext | Classical.choice | Quot.sound`).
+pub const STAGE1_RECEIPT_PERMITTED_AXIOM_MASK: u32 = 0x07;
+
+/// Vermilion boundary solver provenance & Z3 usage tags matching `pcc_receipt_ledger_core`.
+pub const STAGE1_RECEIPT_Z3_NULL: u32 = 0;
+pub const STAGE1_RECEIPT_Z3_TRUE: u32 = 1;
+pub const STAGE1_RECEIPT_Z3_FALSE: u32 = 2;
+pub const STAGE1_RECEIPT_PROV_MEASURED_SMT: u32 = 1;
+pub const STAGE1_RECEIPT_PROV_MEASURED_NO_SMT: u32 = 2;
+pub const STAGE1_RECEIPT_PROV_UNKNOWN: u32 = 3;
+
 /// Closed set of Stage-1 self-hosted TCB kernel roles dispatched from `.npkg` v3 packages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stage1TcbRole {
@@ -213,11 +270,13 @@ pub enum Stage1TcbRole {
     OptionBCustodyGate,
     ResourceBoundGate,
     SandboxPolicyGate,
+    WasmT2AdmitGate,
+    ReceiptQuorumGate,
 }
 
 impl Stage1TcbRole {
     /// Exhaustive list of all Stage-1 TCB kernel roles.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::LmsCtRootEq,
         Self::Blake3Compress,
         Self::KeccakF1600Perm,
@@ -234,6 +293,8 @@ impl Stage1TcbRole {
         Self::OptionBCustodyGate,
         Self::ResourceBoundGate,
         Self::SandboxPolicyGate,
+        Self::WasmT2AdmitGate,
+        Self::ReceiptQuorumGate,
     ];
 
     /// Canonical Verus `stage1_boot_core` role id in `1..=5`.
@@ -250,7 +311,9 @@ impl Stage1TcbRole {
             | Self::LinkedSubsumptionGate
             | Self::OptionBCustodyGate
             | Self::ResourceBoundGate
-            | Self::SandboxPolicyGate => 1,
+            | Self::SandboxPolicyGate
+            | Self::WasmT2AdmitGate
+            | Self::ReceiptQuorumGate => 1,
             Self::Nld1HeaderCheck => 2,
             Self::CicPolicyGate => 3,
             Self::LmsEnvelopeGate => 4,
@@ -277,6 +340,8 @@ impl Stage1TcbRole {
             Self::OptionBCustodyGate => "option_b_custody_gate",
             Self::ResourceBoundGate => "resource_bound_gate",
             Self::SandboxPolicyGate => "sandbox_policy_gate",
+            Self::WasmT2AdmitGate => "wasm_t2_admit_gate",
+            Self::ReceiptQuorumGate => "receipt_quorum_gate",
         }
     }
 
@@ -299,6 +364,8 @@ impl Stage1TcbRole {
             Self::OptionBCustodyGate => "option_b_custody_gate_exec",
             Self::ResourceBoundGate => "resource_bound_gate_exec",
             Self::SandboxPolicyGate => "sandbox_policy_gate_exec",
+            Self::WasmT2AdmitGate => "wasm_t2_admit_gate_exec",
+            Self::ReceiptQuorumGate => "receipt_quorum_gate_exec",
         }
     }
 }
@@ -880,6 +947,207 @@ pub struct Stage1SandboxPolicySummary {
 }
 
 impl Stage1SandboxPolicySummary {
+    pub const fn is_valid(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Typed binary WASM T2 admission input for [`encode_stage1_wasm_t2_admit`] and
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_wasm_t2_admit_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1WasmT2AdmitInput {
+    pub wasm_magic: u32,
+    pub wasm_version: u32,
+    pub module_len: u64,
+    pub execution_tier: u32,
+    pub residual_mask: u32,
+    pub import_policy_tag: u32,
+    pub rogue_import_count: u32,
+    pub lms_verified: u32,
+    pub is_dev_ci_pubkey: u32,
+    pub lms_tree_height: u32,
+    pub lms_leaf_index_q: u32,
+    pub nanoda_stack_bytes: u64,
+    pub export_name_len: u64,
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub artifact_blake3: [u8; 32],
+    pub lms_pubkey_blake3: [u8; 32],
+    pub module_raw_blake3: [u8; 32],
+    pub statement_blake3: [u8; 32],
+}
+
+/// Encodes a [`Stage1WasmT2AdmitInput`] into the deterministic 256-byte binary layout expected
+/// by `kernels/verify/tcb_wasm_t2_admit_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_wasm_t2_admit(
+    input: &Stage1WasmT2AdmitInput,
+) -> [u8; STAGE1_WASM_T2_ADMIT_FRAME_BYTES] {
+    let Stage1WasmT2AdmitInput {
+        wasm_magic,
+        wasm_version,
+        module_len,
+        execution_tier,
+        residual_mask,
+        import_policy_tag,
+        rogue_import_count,
+        lms_verified,
+        is_dev_ci_pubkey,
+        lms_tree_height,
+        lms_leaf_index_q,
+        nanoda_stack_bytes,
+        export_name_len,
+        spec_id,
+        contract_id,
+        artifact_blake3,
+        lms_pubkey_blake3,
+        module_raw_blake3,
+        statement_blake3,
+    } = *input;
+    let mut out = [0u8; STAGE1_WASM_T2_ADMIT_FRAME_BYTES];
+    out[0..4].copy_from_slice(&wasm_magic.to_le_bytes());
+    out[4..8].copy_from_slice(&wasm_version.to_le_bytes());
+    out[8..16].copy_from_slice(&module_len.to_le_bytes());
+    out[16..20].copy_from_slice(&execution_tier.to_le_bytes());
+    out[20..24].copy_from_slice(&residual_mask.to_le_bytes());
+    out[24..28].copy_from_slice(&import_policy_tag.to_le_bytes());
+    out[28..32].copy_from_slice(&rogue_import_count.to_le_bytes());
+    out[32..36].copy_from_slice(&lms_verified.to_le_bytes());
+    out[36..40].copy_from_slice(&is_dev_ci_pubkey.to_le_bytes());
+    out[40..44].copy_from_slice(&lms_tree_height.to_le_bytes());
+    out[44..48].copy_from_slice(&lms_leaf_index_q.to_le_bytes());
+    out[48..56].copy_from_slice(&nanoda_stack_bytes.to_le_bytes());
+    out[56..64].copy_from_slice(&export_name_len.to_le_bytes());
+    out[64..96].copy_from_slice(&spec_id);
+    out[96..128].copy_from_slice(&contract_id);
+    out[128..160].copy_from_slice(&artifact_blake3);
+    out[160..192].copy_from_slice(&lms_pubkey_blake3);
+    out[192..224].copy_from_slice(&module_raw_blake3);
+    out[224..256].copy_from_slice(&statement_blake3);
+    out
+}
+
+/// Structured WASM T2 admission verdict decoded from `%out[0..24)` of the Stage-1
+/// `tcb_wasm_t2_admit_gate` `.nssa` kernel via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_wasm_t2_admit_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1WasmT2AdmitSummary {
+    pub status: i64,
+    pub module_len: u64,
+    pub execution_tier: u64,
+    pub required_residual_mask: u64,
+}
+
+impl Stage1WasmT2AdmitSummary {
+    pub const fn is_valid(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Typed binary Option B `ReleaseReceipt` quorum & Vermilion boundary input for
+/// [`encode_stage1_receipt_quorum`] and
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_receipt_quorum_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1ReceiptQuorumInput {
+    pub nanoda_stack_bytes: u64,
+    pub required_depth_rank: u32,
+    pub observed_depth_rank: u32,
+    pub quorum_flags: u32,
+    pub observed_axiom_mask: u32,
+    pub forbidden_axiom_flags: u32,
+    pub con_ron_jobs: u32,
+    pub nanoda_decls: u64,
+    pub con_ron_decls: u64,
+    pub vermilion_all_fully_verified: u32,
+    pub vermilion_z3_usage_tag: u32,
+    pub vermilion_provenance_tag: u32,
+    pub vermilion_zero_smt_modules_empty: u32,
+    pub vermilion_total_obligations: u64,
+    pub vermilion_passed_obligations: u64,
+    pub vermilion_audited_functions: u64,
+    pub vermilion_audited_obligations: u64,
+    pub artifact_blake3: [u8; 32],
+    pub claim_id: [u8; 32],
+    pub source_closure_blake3: [u8; 32],
+    pub base_closure_blake3: [u8; 32],
+    pub export_blake3: [u8; 32],
+    pub receipt_blake3: [u8; 32],
+    pub lean_toolchain_pin_sha256: [u8; 32],
+    pub semantics_pin_blake3: [u8; 32],
+}
+
+/// Encodes a [`Stage1ReceiptQuorumInput`] into the deterministic 384-byte binary layout expected
+/// by `kernels/verify/tcb_receipt_quorum_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_receipt_quorum(
+    input: &Stage1ReceiptQuorumInput,
+) -> [u8; STAGE1_RECEIPT_QUORUM_FRAME_BYTES] {
+    let Stage1ReceiptQuorumInput {
+        nanoda_stack_bytes,
+        required_depth_rank,
+        observed_depth_rank,
+        quorum_flags,
+        observed_axiom_mask,
+        forbidden_axiom_flags,
+        con_ron_jobs,
+        nanoda_decls,
+        con_ron_decls,
+        vermilion_all_fully_verified,
+        vermilion_z3_usage_tag,
+        vermilion_provenance_tag,
+        vermilion_zero_smt_modules_empty,
+        vermilion_total_obligations,
+        vermilion_passed_obligations,
+        vermilion_audited_functions,
+        vermilion_audited_obligations,
+        artifact_blake3,
+        claim_id,
+        source_closure_blake3,
+        base_closure_blake3,
+        export_blake3,
+        receipt_blake3,
+        lean_toolchain_pin_sha256,
+        semantics_pin_blake3,
+    } = *input;
+    let mut out = [0u8; STAGE1_RECEIPT_QUORUM_FRAME_BYTES];
+    out[0..8].copy_from_slice(&nanoda_stack_bytes.to_le_bytes());
+    out[8..12].copy_from_slice(&required_depth_rank.to_le_bytes());
+    out[12..16].copy_from_slice(&observed_depth_rank.to_le_bytes());
+    out[16..20].copy_from_slice(&quorum_flags.to_le_bytes());
+    out[20..24].copy_from_slice(&observed_axiom_mask.to_le_bytes());
+    out[24..28].copy_from_slice(&forbidden_axiom_flags.to_le_bytes());
+    out[28..32].copy_from_slice(&con_ron_jobs.to_le_bytes());
+    out[32..40].copy_from_slice(&nanoda_decls.to_le_bytes());
+    out[40..48].copy_from_slice(&con_ron_decls.to_le_bytes());
+    out[48..52].copy_from_slice(&vermilion_all_fully_verified.to_le_bytes());
+    out[52..56].copy_from_slice(&vermilion_z3_usage_tag.to_le_bytes());
+    out[56..60].copy_from_slice(&vermilion_provenance_tag.to_le_bytes());
+    out[60..64].copy_from_slice(&vermilion_zero_smt_modules_empty.to_le_bytes());
+    out[64..72].copy_from_slice(&vermilion_total_obligations.to_le_bytes());
+    out[72..80].copy_from_slice(&vermilion_passed_obligations.to_le_bytes());
+    out[80..88].copy_from_slice(&vermilion_audited_functions.to_le_bytes());
+    out[88..96].copy_from_slice(&vermilion_audited_obligations.to_le_bytes());
+    out[128..160].copy_from_slice(&artifact_blake3);
+    out[160..192].copy_from_slice(&claim_id);
+    out[192..224].copy_from_slice(&source_closure_blake3);
+    out[224..256].copy_from_slice(&base_closure_blake3);
+    out[256..288].copy_from_slice(&export_blake3);
+    out[288..320].copy_from_slice(&receipt_blake3);
+    out[320..352].copy_from_slice(&lean_toolchain_pin_sha256);
+    out[352..384].copy_from_slice(&semantics_pin_blake3);
+    out
+}
+
+/// Structured Option B `ReleaseReceipt` quorum & Vermilion boundary verdict decoded from
+/// `%out[0..24)` of the Stage-1 `tcb_receipt_quorum_gate` `.nssa` kernel via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_receipt_quorum_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1ReceiptQuorumSummary {
+    pub status: i64,
+    pub observed_depth_rank: u64,
+    pub con_ron_decls: u64,
+    pub vermilion_audited_obligations: u64,
+}
+
+impl Stage1ReceiptQuorumSummary {
     pub const fn is_valid(&self) -> bool {
         self.status == 0
     }
@@ -2118,6 +2386,54 @@ impl Stage1SelfHostedTcbRegistry {
             cpu_seconds_cap,
             wall_timeout_ms,
             ro_mount_mask,
+        })
+    }
+
+    /// Dispatches the Stage-0-admitted `WasmT2AdmitGate` `.nssa` kernel
+    /// (`tcb_wasm_t2_admit_gate`) over a typed [`Stage1WasmT2AdmitInput`] strictly under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback, routed through Verus
+    /// `stage1_boot_core`).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%inp` immutability after sealed RX execution, and returns
+    /// [`Stage1WasmT2AdmitSummary`] decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_wasm_t2_admit_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1WasmT2AdmitInput,
+    ) -> Result<Stage1WasmT2AdmitSummary, EmbedError> {
+        let frame = encode_stage1_wasm_t2_admit(input);
+        let (status, module_len, execution_tier, required_residual_mask) =
+            self.dispatch_out512_in512_gate(Stage1TcbRole::WasmT2AdmitGate, port, &frame)?;
+        Ok(Stage1WasmT2AdmitSummary {
+            status,
+            module_len,
+            execution_tier,
+            required_residual_mask,
+        })
+    }
+
+    /// Dispatches the Stage-0-admitted `ReceiptQuorumGate` `.nssa` kernel
+    /// (`tcb_receipt_quorum_gate`) over a typed [`Stage1ReceiptQuorumInput`] strictly under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback, routed through Verus
+    /// `stage1_boot_core`).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%inp` immutability after sealed RX execution, and returns
+    /// [`Stage1ReceiptQuorumSummary`] decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_receipt_quorum_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1ReceiptQuorumInput,
+    ) -> Result<Stage1ReceiptQuorumSummary, EmbedError> {
+        let frame = encode_stage1_receipt_quorum(input);
+        let (status, observed_depth_rank, con_ron_decls, vermilion_audited_obligations) =
+            self.dispatch_out512_in512_gate(Stage1TcbRole::ReceiptQuorumGate, port, &frame)?;
+        Ok(Stage1ReceiptQuorumSummary {
+            status,
+            observed_depth_rank,
+            con_ron_decls,
+            vermilion_audited_obligations,
         })
     }
 }
