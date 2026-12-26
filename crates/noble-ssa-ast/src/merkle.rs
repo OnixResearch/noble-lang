@@ -1,12 +1,6 @@
 #![forbid(unsafe_code)]
 use crate::ast::*;
-use alloc::{
-    borrow::ToOwned,
-    collections::BTreeMap as M,
-    format,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{borrow::ToOwned, collections::BTreeMap as M, string::String, vec::Vec};
 pub use noble_pcc_elf_core::nssa_merkle_core::checked_usize_to_u32;
 use noble_pcc_elf_core::{
     nssa_merkle_core::{
@@ -16,9 +10,7 @@ use noble_pcc_elf_core::{
     tcb_parsers::strict_json_core::decode_hex_nibble,
 };
 macro_rules! cstrs {
-    ($($a:ident : $n:ident = $v:literal),* $(,)?) => {
-        $(pub const $n: &str = $v; const $a: &str = $n;)*
-    };
+    ($($a:ident : $n:ident = $v:literal),* $(,)?) => { $(pub const $n: &str = $v; const $a: &str = $n;)* };
 }
 cstrs!(
     D_SSA: STORE_WORLD_SSA_DOMAIN = "noble-pcc-store-world-ssa/v1",
@@ -34,9 +26,12 @@ const E_P: &str = "E_SW_PARSE";
 const E_H: &str = "E_SW_MERKLE_HEX";
 const E_UC: &str = "E_SW_MERKLE_UNKNOWN_CALLEE";
 const E_BD: &str = "E_SW_MERKLE_BODY_DIGEST_MISMATCH";
+type S = String;
+type U = usize;
 type R<T = ()> = Result<T, AstError>;
 type O<T> = Option<T>;
 type V<T> = Vec<T>;
+type VB = V<u8>;
 type B3 = [u8; 32];
 type Bh = Blake3Hex;
 type Ep = StoreWorldEntryPre;
@@ -47,113 +42,142 @@ type St = StoreWorldStmt;
 type Rb = ResolvedBuiltinCallee;
 type Rc = ResolvedSwCallee;
 type Ri = ResolvedSwImport;
-fn merr(c: &str, m: impl Into<String>) -> AstError {
-    AstError::new(c, m)
+fn merr(c: &str) -> AstError {
+    AstError::new(c, "")
 }
 macro_rules! mr {
     ($c:expr, $k:expr) => {
-        ensure!($c, merr($k, ""))
+        ensure!($c, merr($k))
     };
 }
 pub fn blake3_domain_raw(dom: &str, data: &[u8]) -> B3 {
     nmc::blake3_domain_hash_nostd(dom.as_bytes(), data)
 }
-pub fn blake3_domain(dom: &str, data: &[u8]) -> String {
-    encode_hex_bytes(&blake3_domain_raw(dom, data))
+use self::{blake3_domain_raw as bd, encode_entry_pre_canonical as enc_ep, push_list as pl};
+pub fn blake3_domain(dom: &str, data: &[u8]) -> S {
+    encode_hex_bytes(&bd(dom, data))
 }
-pub fn encode_hex_bytes(bs: &[u8]) -> String {
+pub fn encode_hex_bytes(bs: &[u8]) -> S {
     const H: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bs.len() * 2);
+    let mut s = S::with_capacity(bs.len() * 2);
     for &b in bs {
-        s.push(H[(b >> 4) as usize] as char);
-        s.push(H[(b & 0xf) as usize] as char);
+        s.push(H[(b >> 4) as U] as char);
+        s.push(H[(b & 0xf) as U] as char);
     }
     s
 }
-pub fn decode_hex_bytes(hex: &str) -> R<V<u8>> {
+pub fn decode_hex_bytes(hex: &str) -> R<VB> {
     mr!(hex.len().is_multiple_of(2), E_H);
-    let nib = |c| decode_hex_nibble(c).map_err(|_| merr(E_H, ""));
+    let nib = |c| decode_hex_nibble(c).map_err(|_| merr(E_H));
     hex.as_bytes()
         .chunks_exact(2)
         .map(|c| Ok((nib(c[0])? << 4) | nib(c[1])?))
         .collect()
 }
-pub(crate) fn checked_u32(v: usize, l: &str) -> R<u32> {
-    checked_usize_to_u32(v).map_err(|_| merr(E_P, format!("`{l}`={v}>u32")))
+fn cu(v: U) -> R<u32> {
+    checked_usize_to_u32(v).map_err(|_| merr(E_P))
 }
-fn cu(v: usize) -> R<u32> {
-    checked_u32(v, "")
+fn ex(o: &mut VB, b: &[u8]) {
+    o.extend_from_slice(b);
 }
-pub(crate) fn push_u32_e<E: FromAstErr>(vs: &[usize], l: &str, o: &mut V<u8>) -> Result<(), E> {
+fn vb(n: U) -> VB {
+    V::with_capacity(n)
+}
+fn b32(h: &Bh) -> R<B3> {
+    h.to_bytes_32()
+}
+pub(crate) fn push_u32_e<E: FromAstErr>(vs: &[U], o: &mut VB) -> Result<(), E> {
     for &v in vs {
-        o.extend_from_slice(&checked_u32(v, l).map_err(E::from_ast)?.to_le_bytes());
+        ex(o, &cu(v).map_err(E::from_ast)?.to_le_bytes());
     }
     Ok(())
 }
-pub(crate) fn push_u64s(vs: &[u64], o: &mut V<u8>) {
+pub(crate) fn push_u64s(vs: &[u64], o: &mut VB) {
     for &v in vs {
-        o.extend_from_slice(&v.to_le_bytes());
+        ex(o, &v.to_le_bytes());
     }
 }
-pub(crate) fn push_cstr(bs: &[u8], o: &mut V<u8>) {
-    o.extend_from_slice(bs);
+pub(crate) fn push_cstr(bs: &[u8], o: &mut VB) {
+    ex(o, bs);
     o.push(0);
 }
-fn pu(vs: &[usize], o: &mut V<u8>) -> R {
-    push_u32_e(vs, "", o)
+fn pu(vs: &[U], o: &mut VB) -> R {
+    push_u32_e(vs, o)
 }
-fn pc(h: &Bh, o: &mut V<u8>) {
+fn pc(h: &Bh, o: &mut VB) {
     push_cstr(h.as_bytes(), o);
 }
-fn pt32(ts: &[u8], vs: &[usize], o: &mut V<u8>) -> R {
-    o.extend_from_slice(ts);
+fn pt32(ts: &[u8], vs: &[U], o: &mut VB) -> R {
+    ex(o, ts);
     pu(vs, o)
 }
 pub(crate) fn push_list<T, E: FromAstErr>(
     xs: &[T],
-    l: &str,
-    o: &mut V<u8>,
-    f: impl Fn(&T, &mut V<u8>) -> Result<(), E>,
+    o: &mut VB,
+    f: impl Fn(&T, &mut VB) -> Result<(), E>,
 ) -> Result<(), E> {
-    push_u32_e(&[xs.len()], l, o)?;
+    push_u32_e(&[xs.len()], o)?;
     xs.iter().try_for_each(|x| f(x, o))
 }
-fn pl<T>(xs: &[T], o: &mut V<u8>, f: impl Fn(&T, &mut V<u8>) -> R) -> R {
-    push_list(xs, "", o, f)
+pub(crate) fn push_u32_list<E: FromAstErr>(vs: &[U], o: &mut VB) -> Result<(), E> {
+    push_u32_e(&[vs.len()], o)?;
+    push_u32_e(vs, o)
 }
-pub(crate) fn push_u32_list<E: FromAstErr>(vs: &[usize], l: &str, o: &mut V<u8>) -> Result<(), E> {
-    push_u32_e(&[vs.len()], l, o)?;
-    push_u32_e(vs, l, o)
-}
-fn p32_64(us: &[usize], xs: &[u64], o: &mut V<u8>) -> R {
+fn p32_64(us: &[U], xs: &[u64], o: &mut VB) -> R {
     pu(us, o)?;
     push_u64s(xs, o);
     Ok(())
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StoreWorldMerkleEdge {
-    Builtin {
-        callee_idx: usize,
-        builtin_kind_tag: u8,
-        callee_ssa_blake3: Bh,
-    },
-    SwImport {
-        callee_idx: usize,
-        depth: usize,
-        arity: usize,
-        import_id_blake3: Bh,
-        entry_pre_blake3: Bh,
-    },
-    SwCallee {
-        callee_idx: usize,
-        depth: usize,
-        arity: usize,
-        callee_ssa_blake3: Bh,
-        entry_pre_blake3: Bh,
-    },
-}
+der_eq!(
+    pub enum StoreWorldMerkleEdge {
+        Builtin {
+            callee_idx: U,
+            builtin_kind_tag: u8,
+            callee_ssa_blake3: Bh,
+        },
+        SwImport {
+            callee_idx: U,
+            depth: U,
+            arity: U,
+            import_id_blake3: Bh,
+            entry_pre_blake3: Bh,
+        },
+        SwCallee {
+            callee_idx: U,
+            depth: U,
+            arity: U,
+            callee_ssa_blake3: Bh,
+            entry_pre_blake3: Bh,
+        },
+    }
+);
+pstruct!(@eq
+    pub ExportAliasSideTable {
+        schema, root_export_alias: S;
+        aliases: M<S, Bh>;
+        callee_diagnostic_labels: M<U, S>;
+        source_path_hint: O<S>;
+    }
+    pub StoreWorldMerkleNode {
+        schema, node_kind, canonical_bytes_hex: S;
+        merkle_blake3, entry_pre_blake3, body_blake3: Bh;
+        arity, num_slots, ret_slot: U;
+        callee_edges: V<Me>;
+        export_alias_side_table: ExportAliasSideTable;
+    }
+);
+pstruct!(
+    pub StoreWorldHashInputs<'a> {
+        arity, num_slots, frame_bytes, ret_slot: U;
+        body: &'a St;
+        entry_pre: &'a Ep;
+        callees: &'a [Rb];
+        sw_callees: &'a [Rc];
+        sw_imports: &'a [Ri];
+    }
+);
 impl Me {
-    const fn unpack(&self) -> (usize, u8, O<(usize, usize, &Bh, &Bh)>, O<(u8, &Bh)>) {
+    const fn unpack(&self) -> (U, u8, O<(U, U, &Bh, &Bh)>, O<(u8, &Bh)>) {
         match self {
             Self::Builtin {
                 callee_idx: i,
@@ -176,118 +200,89 @@ impl Me {
             } => (*i, T_SWC, Some((*d, *a, h, p)), None),
         }
     }
-    pub const fn callee_idx(&self) -> usize {
+    pub const fn callee_idx(&self) -> U {
         self.unpack().0
     }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportAliasSideTable {
-    pub schema: String,
-    pub root_export_alias: String,
-    pub aliases: M<String, Bh>,
-    pub callee_diagnostic_labels: M<usize, String>,
-    pub source_path_hint: O<String>,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoreWorldMerkleNode {
-    pub schema: String,
-    pub node_kind: String,
-    pub merkle_blake3: Bh,
-    pub entry_pre_blake3: Bh,
-    pub body_blake3: Bh,
-    pub arity: usize,
-    pub num_slots: usize,
-    pub ret_slot: usize,
-    pub callee_edges: V<Me>,
-    pub canonical_bytes_hex: String,
-    pub export_alias_side_table: ExportAliasSideTable,
 }
 impl Mn {
     pub fn verify_digest(&self) -> R {
         let Self {
-            schema: sc,
-            node_kind: nk,
-            merkle_blake3: mb,
-            entry_pre_blake3: ep,
-            body_blake3: bb,
+            schema: s,
+            node_kind: k,
+            merkle_blake3: m,
+            entry_pre_blake3: p,
+            body_blake3: b,
             arity: a,
-            num_slots: ns,
-            ret_slot: rs,
-            callee_edges: es,
-            canonical_bytes_hex: hx,
+            num_slots: n,
+            ret_slot: r,
+            callee_edges: e,
+            canonical_bytes_hex: h,
             export_alias_side_table: _,
         } = self;
-        mr!(sc == D_SCH, "E_SW_MERKLE_SCHEMA");
-        mr!(nk == D_KND, "E_SW_MERKLE_KIND");
-        let (raw, eb) = (decode_hex_bytes(hx)?, bb.to_bytes_32()?);
-        let eh = hdr_v2(*a, *ns, *rs, ep.to_bytes_32()?, es, &eb)?;
+        mr!(s == D_SCH, "E_SW_MERKLE_SCHEMA");
+        mr!(k == D_KND, "E_SW_MERKLE_KIND");
+        let (raw, eb) = (decode_hex_bytes(h)?, b32(b)?);
+        let eh = hdr_v2(*a, *n, *r, b32(p)?, e, &eb)?;
         let bs = nmc::verify_merkle_v2_header_prefix_and_body(&raw, &eh).map_err(|e| {
-            merr(
-                match e {
-                    NssaMerkleCoreError::EmptyBodySlice => E_BD,
-                    _ => "E_SW_MERKLE_HEADER_MISMATCH",
-                },
-                "",
-            )
+            merr(match e {
+                NssaMerkleCoreError::EmptyBodySlice => E_BD,
+                _ => "E_SW_MERKLE_HEADER_MISMATCH",
+            })
         })?;
-        mr!(blake3_domain_raw(D_BDY, &raw[bs..]) == eb, E_BD);
+        mr!(bd(D_BDY, &raw[bs..]) == eb, E_BD);
         mr!(
-            encode_hex_bytes(&blake3_domain_raw(D_V2, &raw)) == mb.as_str(),
+            encode_hex_bytes(&bd(D_V2, &raw)) == m.as_str(),
             "E_SW_MERKLE_DIGEST_MISMATCH"
         );
         Ok(())
     }
 }
-fn hdr_v2(a: usize, ns: usize, rs: usize, ep: B3, es: &[Me], br: &B3) -> R<V<u8>> {
-    let mut o = V::with_capacity(128);
-    o.extend_from_slice(&nmc::encode_merkle_v2_header(&NssaMerkleHeaderV2 {
-        arity: cu(a)?,
-        num_slots: cu(ns)?,
-        ret_slot: cu(rs)?,
-        entry_pre_blake3: ep,
-        edge_count: cu(es.len())?,
-    }));
+fn hdr_v2(a: U, ns: U, rs: U, ep: B3, es: &[Me], br: &B3) -> R<VB> {
+    let mut o = vb(128);
+    ex(
+        &mut o,
+        &nmc::encode_merkle_v2_header(&NssaMerkleHeaderV2 {
+            arity: cu(a)?,
+            num_slots: cu(ns)?,
+            ret_slot: cu(rs)?,
+            entry_pre_blake3: ep,
+            edge_count: cu(es.len())?,
+        }),
+    );
     for e in es {
         let (i, tag, sw, bi) = e.unpack();
         if let Some((k, s)) = bi {
-            o.extend_from_slice(&nmc::encode_merkle_edge_builtin(
-                cu(i)?,
-                k,
-                &s.to_bytes_32()?,
-            ));
+            ex(
+                &mut o,
+                &nmc::encode_merkle_edge_builtin(cu(i)?, k, &b32(s)?),
+            );
         } else if let Some((d, ar, t, p)) = sw {
-            o.extend_from_slice(
-                &nmc::encode_merkle_edge_sw(
-                    tag,
-                    cu(i)?,
-                    cu(d)?,
-                    cu(ar)?,
-                    &t.to_bytes_32()?,
-                    &p.to_bytes_32()?,
-                )
-                .map_err(|_| merr(E_P, ""))?,
+            ex(
+                &mut o,
+                &nmc::encode_merkle_edge_sw(tag, cu(i)?, cu(d)?, cu(ar)?, &b32(t)?, &b32(p)?)
+                    .map_err(|_| merr(E_P))?,
             );
         }
     }
-    o.extend_from_slice(br);
+    ex(&mut o, br);
     Ok(o)
 }
-pub(crate) fn encode_entry_pre_canonical(ep: &Ep, b: &mut V<u8>) -> R {
+pub(crate) fn encode_entry_pre_canonical(ep: &Ep, b: &mut VB) -> R {
     let Ep {
-        readable_const: rc,
-        writable_const: wc,
-        readable_slices: rs,
-        writable_tables: wt,
-        arg_bounds: ab,
-        has_world_token: wt_,
+        readable_const: r,
+        writable_const: w,
+        readable_slices: s,
+        writable_tables: t,
+        arg_bounds: a,
+        has_world_token: h,
     } = ep;
-    b.push(u8::from(*wt_));
-    for xs in [rc, wc] {
-        pl(xs, b, |&(a, n), o| p32_64(&[a], &[n], o))?;
+    b.push(u8::from(*h));
+    for xs in [r, w] {
+        pl(xs, b, |&(x, n), o| p32_64(&[x], &[n], o))?;
     }
-    pl(rs, b, |&(p, l, m), o| p32_64(&[p, l], &[m], o))?;
+    pl(s, b, |&(p, l, m), o| p32_64(&[p, l], &[m], o))?;
     pl(
-        wt,
+        t,
         b,
         |&WritableTableExtent {
              ptr_arg: p,
@@ -297,22 +292,15 @@ pub(crate) fn encode_entry_pre_canonical(ep: &Ep, b: &mut V<u8>) -> R {
          },
          o| p32_64(&[p, c], &[s, m], o),
     )?;
-    pl(ab, b, |&(a, lo, hi), o| p32_64(&[a], &[lo, hi], o))
+    pl(a, b, |&(x, lo, hi), o| p32_64(&[x], &[lo, hi], o))
 }
 enum Mode<'a> {
     Can,
     Prt(&'a [Rb], &'a [Rc], &'a [Ri]),
-    V2(&'a M<usize, Me>),
+    V2(&'a M<U, Me>),
 }
-fn enc_call(
-    sw: bool,
-    dst: usize,
-    idx: usize,
-    h: &Bh,
-    args: &[usize],
-    m: &Mode<'_>,
-    o: &mut V<u8>,
-) -> R {
+fn enc_call(ck: CallKind, dst: U, idx: U, h: &Bh, args: &[U], m: &Mode<'_>, o: &mut VB) -> R {
+    let sw = matches!(ck, CallKind::StoreWorld);
     pt32(&[if sw { 12 } else { 8 }], &[dst, idx], o)?;
     match m {
         Mode::Can => pc(h, o),
@@ -326,38 +314,36 @@ fn enc_call(
                             .find(|c| c.callee_idx == idx)
                             .map(|c| (1u8, &c.ssa_blake3))
                     })
-                    .ok_or_else(|| merr(E_P, ""))?
+                    .ok_or_else(|| merr(E_P))?
             } else {
                 let r = cs
                     .iter()
                     .find(|c| c.callee_idx == idx)
-                    .ok_or_else(|| merr(E_P, ""))?;
-                (r.builtin_kind.canonical_tag(), &r.ssa_blake3)
+                    .ok_or_else(|| merr(E_P))?;
+                (r.builtin_kind as u8, &r.ssa_blake3)
             };
             o.push(t);
             pc(id, o);
         }
         Mode::V2(es) => {
-            let e = es.get(&idx).ok_or_else(|| merr(E_UC, ""))?;
-            let (_, tag, swp, bip) = e.unpack();
+            let (_, tag, swp, bip) = es.get(&idx).ok_or_else(|| merr(E_UC))?.unpack();
             let (t, id) = match (sw, swp, bip) {
                 (false, _, Some((k, s))) => (k, s),
                 (true, Some((_, _, id, _)), _) => {
                     mr!(tag != T_SWI || h == id, "E_SW_MERKLE_CALLEE_HASH_MISMATCH");
                     (tag, id)
                 }
-                _ => return Err(merr(E_UC, "")),
+                _ => return Err(merr(E_UC)),
             };
             o.push(t);
-            o.extend_from_slice(&id.to_bytes_32()?);
+            ex(o, &b32(id)?);
         }
     }
-    push_u32_list(args, "", o)
+    push_u32_list(args, o)
 }
-fn enc_stmt(st: &St, m: &Mode<'_>, o: &mut V<u8>) -> R {
-    let mem = |t, rc: &MemRegionClass, w: u8, s: [usize; 3], o: &mut V<u8>| {
-        pt32(&[t, rc.canonical_tag(), w], &s, o)
-    };
+fn es(st: &St, m: &Mode<'_>, o: &mut VB) -> R {
+    let mem =
+        |t, rc: &MemRegionClass, w: u8, s: [U; 3], o: &mut VB| pt32(&[t, *rc as u8, w], &s, o);
     match st {
         St::Nop => o.push(0),
         St::SetConst { dst: d, imm: x } => {
@@ -370,55 +356,59 @@ fn enc_stmt(st: &St, m: &Mode<'_>, o: &mut V<u8>) -> R {
             dst: d,
             lhs: l,
             rhs: r,
-        } => pt32(&[3, op.canonical_tag()], &[*d, *l, *r], o)?,
+        } => pt32(&[3, *op as u8], &[*d, *l, *r], o)?,
         St::Load {
             rc,
             width: w,
             dst: d,
             base: b,
             idx: i,
-        } => mem(4, rc, w.canonical_tag(), [*d, *b, *i], o)?,
+        } => mem(4, rc, *w as u8, [*d, *b, *i], o)?,
         St::LoadBE {
             rc,
             width: w,
             dst: d,
             base: b,
             idx: i,
-        } => mem(5, rc, w.canonical_tag(), [*d, *b, *i], o)?,
+        } => mem(5, rc, *w as u8, [*d, *b, *i], o)?,
         St::Store {
             rc,
             width: w,
             base: b,
             idx: i,
             val: v,
-        } => mem(6, rc, w.canonical_tag(), [*b, *i, *v], o)?,
+        } => mem(6, rc, *w as u8, [*b, *i, *v], o)?,
         St::StoreBE {
             rc,
             width: w,
             base: b,
             idx: i,
             val: v,
-        } => mem(7, rc, w.canonical_tag(), [*b, *i, *v], o)?,
+        } => mem(7, rc, *w as u8, [*b, *i, *v], o)?,
         St::Call {
             dst: d,
             callee_idx: i,
             callee_hash: h,
             args: a,
-        } => enc_call(false, *d, *i, h, a, m, o)?,
+        } => {
+            enc_call(CallKind::Builtin, *d, *i, h, a, m, o)?;
+        }
         St::CallSW {
             dst: d,
             callee_idx: i,
             callee_hash: h,
             args: a,
-        } => enc_call(true, *d, *i, h, a, m, o)?,
+        } => {
+            enc_call(CallKind::StoreWorld, *d, *i, h, a, m, o)?;
+        }
         St::IfNz {
             cond: c,
             then_body: t,
             else_body: e,
         } => {
             pt32(&[9], &[*c], o)?;
-            enc_stmt(t, m, o)?;
-            enc_stmt(e, m, o)?;
+            es(t, m, o)?;
+            es(e, m, o)?;
         }
         St::ForLoop {
             count_slot: c,
@@ -426,34 +416,23 @@ fn enc_stmt(st: &St, m: &Mode<'_>, o: &mut V<u8>) -> R {
             body: b,
         } => {
             pt32(&[10], &[*c, *i], o)?;
-            enc_stmt(b, m, o)?;
+            es(b, m, o)?;
         }
         St::BreakIf { cond_slot: c } => pt32(&[13], &[*c], o)?,
         St::Pair(a, b) => {
             o.push(11);
-            enc_stmt(a, m, o)?;
-            enc_stmt(b, m, o)?;
+            es(a, m, o)?;
+            es(b, m, o)?;
         }
     }
     Ok(())
 }
-pub struct StoreWorldHashInputs<'a> {
-    pub arity: usize,
-    pub num_slots: usize,
-    pub frame_bytes: usize,
-    pub ret_slot: usize,
-    pub body: &'a St,
-    pub entry_pre: &'a Ep,
-    pub callees: &'a [Rb],
-    pub sw_callees: &'a [Rc],
-    pub sw_imports: &'a [Ri],
-}
 pub fn compute_store_world_ssa_blake3(i: StoreWorldHashInputs<'_>) -> R<Bh> {
-    let mut b = V::with_capacity(512);
+    let mut b = vb(512);
     pu(&[i.arity, i.num_slots, i.frame_bytes, i.ret_slot], &mut b)?;
-    encode_entry_pre_canonical(i.entry_pre, &mut b)?;
+    enc_ep(i.entry_pre, &mut b)?;
     pl(i.callees, &mut b, |x, o| {
-        o.push(x.builtin_kind.canonical_tag());
+        o.push(x.builtin_kind as u8);
         pc(&x.ssa_blake3, o);
         pc(&x.raw_text_blake3, o);
         Ok(())
@@ -475,24 +454,24 @@ pub fn compute_store_world_ssa_blake3(i: StoreWorldHashInputs<'_>) -> R<Bh> {
             Ok(())
         })?;
     }
-    enc_stmt(i.body, &Mode::Can, &mut b)?;
+    es(i.body, &Mode::Can, &mut b)?;
     Bh::parse(&blake3_domain(D_SSA, &b))
 }
-fn psw<T>(xs: &[T], b: &mut V<u8>, f: impl Fn(&T) -> ([usize; 3], &Bh, &Ep)) -> R {
+fn psw<T>(xs: &[T], b: &mut VB, f: impl Fn(&T) -> ([U; 3], &Bh, &Ep)) -> R {
     pl(xs, b, |x, o| {
         let (n, id, ep) = f(x);
         pu(&n, o)?;
         pc(id, o);
-        encode_entry_pre_canonical(ep, o)
+        enc_ep(ep, o)
     })
 }
 pub fn compute_portable_store_world_prog_blake3(p: &Pr) -> R<B3> {
-    let mut b = V::with_capacity(512);
+    let mut b = vb(512);
     pu(&[p.arity, p.num_slots, p.ret_slot], &mut b)?;
-    encode_entry_pre_canonical(&p.entry_pre, &mut b)?;
+    enc_ep(&p.entry_pre, &mut b)?;
     pl(&p.callees, &mut b, |x, o| {
         pu(&[x.callee_idx], o)?;
-        o.push(x.builtin_kind.canonical_tag());
+        o.push(x.builtin_kind as u8);
         pc(&x.ssa_blake3, o);
         Ok(())
     })?;
@@ -510,17 +489,17 @@ pub fn compute_portable_store_world_prog_blake3(p: &Pr) -> R<B3> {
             &x.entry_pre,
         )
     })?;
-    enc_stmt(
+    es(
         &p.body,
         &Mode::Prt(&p.callees, &p.sw_callees, &p.sw_imports),
         &mut b,
     )?;
-    Ok(blake3_domain_raw(D_PRT, &b))
+    Ok(bd(D_PRT, &b))
 }
 fn hpre(p: &Ep) -> R<(B3, Bh)> {
-    let mut b = V::with_capacity(128);
-    encode_entry_pre_canonical(p, &mut b)?;
-    let r = blake3_domain_raw(D_PRE, &b);
+    let mut b = vb(128);
+    enc_ep(p, &mut b)?;
+    let r = bd(D_PRE, &b);
     Ok((r, Bh::from_digest_bytes(&r)))
 }
 pub fn hash_store_world_as_merkle_v2(prog: &Pr) -> R<Mn> {
@@ -528,7 +507,7 @@ pub fn hash_store_world_as_merkle_v2(prog: &Pr) -> R<Mn> {
 }
 pub fn hash_store_world_as_merkle_v2_with_alias(p: &Pr, hint: O<&str>) -> R<Mn> {
     let ((epr, epb), mut by_i, mut lbls) = (hpre(&p.entry_pre)?, M::new(), M::new());
-    let mut add = |i: usize, l: &str, e: Me| {
+    let mut add = |i: U, l: &str, e: Me| {
         mr!(
             by_i.insert(i, e).is_none(),
             "E_SW_MERKLE_DUPLICATE_CALLEE_IDX"
@@ -542,7 +521,7 @@ pub fn hash_store_world_as_merkle_v2_with_alias(p: &Pr, hint: O<&str>) -> R<Mn> 
             &x.canonical_name,
             Me::Builtin {
                 callee_idx: x.callee_idx,
-                builtin_kind_tag: x.builtin_kind.canonical_tag(),
+                builtin_kind_tag: x.builtin_kind as u8,
                 callee_ssa_blake3: x.ssa_blake3.clone(),
             },
         )?;
@@ -573,25 +552,25 @@ pub fn hash_store_world_as_merkle_v2_with_alias(p: &Pr, hint: O<&str>) -> R<Mn> 
             },
         )?;
     }
-    let (es, mut bb): (V<_>, V<u8>) = (by_i.values().cloned().collect(), V::with_capacity(256));
-    enc_stmt(&p.body, &Mode::V2(&by_i), &mut bb)?;
-    let br = blake3_domain_raw(D_BDY, &bb);
-    let mut cb = hdr_v2(p.arity, p.num_slots, p.ret_slot, epr, &es, &br)?;
-    cb.extend_from_slice(&bb);
-    let mb = Bh::from_digest_bytes(&blake3_domain_raw(D_V2, &cb));
+    let (edges, mut bb): (V<_>, VB) = (by_i.values().cloned().collect(), vb(256));
+    es(&p.body, &Mode::V2(&by_i), &mut bb)?;
+    let br = bd(D_BDY, &bb);
+    let mut cb = hdr_v2(p.arity, p.num_slots, p.ret_slot, epr, &edges, &br)?;
+    ex(&mut cb, &bb);
+    let mb = Bh::from_digest_bytes(&bd(D_V2, &cb));
     let node = Mn {
-        schema: D_SCH.to_string(),
-        node_kind: D_KND.to_string(),
+        schema: D_SCH.into(),
+        node_kind: D_KND.into(),
         merkle_blake3: mb.clone(),
         entry_pre_blake3: epb,
         body_blake3: Bh::from_digest_bytes(&br),
         arity: p.arity,
         num_slots: p.num_slots,
         ret_slot: p.ret_slot,
-        callee_edges: es,
+        callee_edges: edges,
         canonical_bytes_hex: encode_hex_bytes(&cb),
         export_alias_side_table: ExportAliasSideTable {
-            schema: D_ALS.to_string(),
+            schema: D_ALS.into(),
             root_export_alias: p.fn_name.clone(),
             aliases: M::from([(p.fn_name.clone(), mb)]),
             callee_diagnostic_labels: lbls,
