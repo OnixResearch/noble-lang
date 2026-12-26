@@ -256,6 +256,10 @@ fn print_usage() {
            store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--json]\n\
                Verify a subtractive call_sw store-node promotion (exact callee ssa_blake3 binding, positive\n\
                non-ws byte reduction, and 100% differential parity) and persist receipt + `$ why` provenance.\n\
+           store optimize-loop --kernel <PATH.nssa> --role <ROLE> --store-dir <DIR> [--inject-mutant] [--seed <u64>] [--vectors <N>] [--json]\n\
+               Run the closed autonomous verified store-optimization loop (spec freeze, baseline/regalloc\n\
+               lowering, ChaosControl DST pre-falsification + ddmin shrinking, Lean 4.35 .npkg v3 proof,\n\
+               CAS publish, and live atomic W^X Gen 1 -> Gen 2 hot-swap with RX revocation).\n\
          \n\
          Unified workflow & sibling-binary dispatchers (strict Command::new forwarding, never sh -c):\n\
            build [args...]          -> unified 4-layer cached build (or noble-lower passthrough)\n\
@@ -523,6 +527,10 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
             }
             Some("promote") => {
                 cmd_store_promote(&rest[1..])?;
+                Ok(0)
+            }
+            Some("optimize-loop") => {
+                cmd_store_optimize_loop(&rest[1..])?;
                 Ok(0)
             }
             _ => cmd_dispatch(
@@ -15270,6 +15278,213 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
             println!("  receipt_blake3      : {}", receipt.receipt_blake3);
             println!("  receipt_path        : {}", receipt_path.display());
             println!("  provenance_path     : {}", prov_path.display());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_store_optimize_loop(args: &[String]) -> Result<(), CliError> {
+    use noble_tools::rsi_store_loop::{
+        parse_stage1_tcb_role, run_autonomous_rsi_store_loop, AutonomousRsiLoopConfig,
+        DEFAULT_RSI_DST_SEED, DEFAULT_RSI_DST_VECTOR_COUNT, MIN_RSI_DST_VECTOR_COUNT,
+    };
+
+    let mut kernel_path: Option<PathBuf> = None;
+    let mut role_raw: Option<String> = None;
+    let mut store_dir: Option<PathBuf> = None;
+    let mut inject_mutant = false;
+    let mut dst_seed = DEFAULT_RSI_DST_SEED;
+    let mut dst_vector_count = DEFAULT_RSI_DST_VECTOR_COUNT;
+    let mut format = OutputFormat::Text;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--kernel" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--kernel requires a .nssa file path"))?;
+                set_unique_path(
+                    &mut kernel_path,
+                    "--kernel",
+                    val,
+                    "noble store optimize-loop",
+                )?;
+                i += 2;
+            }
+            "--role" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--role requires a Stage-1 TCB role name"))?;
+                if role_raw.is_some() {
+                    return Err(CliError::usage(
+                        "duplicate `--role` option for `noble store optimize-loop`",
+                    ));
+                }
+                role_raw = Some(val.clone());
+                i += 2;
+            }
+            "--store-dir" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--store-dir requires a directory path"))?;
+                set_unique_path(
+                    &mut store_dir,
+                    "--store-dir",
+                    val,
+                    "noble store optimize-loop",
+                )?;
+                i += 2;
+            }
+            "--inject-mutant" => {
+                inject_mutant = true;
+                i += 1;
+            }
+            "--seed" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--seed requires a u64 value"))?;
+                dst_seed = val
+                    .parse::<u64>()
+                    .map_err(|_| CliError::usage(format!("invalid u64 `{val}` for `--seed`")))?;
+                i += 2;
+            }
+            "--vectors" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliError::usage("--vectors requires a positive integer"))?;
+                dst_vector_count = val.parse::<usize>().map_err(|_| {
+                    CliError::usage(format!("invalid usize `{val}` for `--vectors`"))
+                })?;
+                if dst_vector_count < MIN_RSI_DST_VECTOR_COUNT {
+                    return Err(CliError::usage(format!(
+                        "`--vectors` must be >= {MIN_RSI_DST_VECTOR_COUNT}"
+                    )));
+                }
+                i += 2;
+            }
+            "--json" => {
+                format = OutputFormat::Json;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "usage: noble store optimize-loop --kernel <PATH.nssa> --role <ROLE> --store-dir <DIR> [--inject-mutant] [--seed <u64>] [--vectors <N>] [--json]"
+                );
+                return Ok(());
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--kernel=") {
+                    set_unique_path(
+                        &mut kernel_path,
+                        "--kernel",
+                        val,
+                        "noble store optimize-loop",
+                    )?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--role=") {
+                    if role_raw.is_some() {
+                        return Err(CliError::usage(
+                            "duplicate `--role` option for `noble store optimize-loop`",
+                        ));
+                    }
+                    role_raw = Some(val.to_string());
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--store-dir=") {
+                    set_unique_path(
+                        &mut store_dir,
+                        "--store-dir",
+                        val,
+                        "noble store optimize-loop",
+                    )?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--seed=") {
+                    dst_seed = val.parse::<u64>().map_err(|_| {
+                        CliError::usage(format!("invalid u64 `{val}` for `--seed=`"))
+                    })?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--vectors=") {
+                    dst_vector_count = val.parse::<usize>().map_err(|_| {
+                        CliError::usage(format!("invalid usize `{val}` for `--vectors=`"))
+                    })?;
+                    if dst_vector_count < MIN_RSI_DST_VECTOR_COUNT {
+                        return Err(CliError::usage(format!(
+                            "`--vectors` must be >= {MIN_RSI_DST_VECTOR_COUNT}"
+                        )));
+                    }
+                    i += 1;
+                } else {
+                    return Err(CliError::usage(format!(
+                        "unknown argument `{other}` for `noble store optimize-loop`"
+                    )));
+                }
+            }
+        }
+    }
+
+    let kernel_path = kernel_path.ok_or_else(|| {
+        CliError::usage("`noble store optimize-loop` requires `--kernel <PATH.nssa>`")
+    })?;
+    let role_raw = role_raw
+        .ok_or_else(|| CliError::usage("`noble store optimize-loop` requires `--role <ROLE>`"))?;
+    let store_dir = store_dir.ok_or_else(|| {
+        CliError::usage("`noble store optimize-loop` requires `--store-dir <DIR>`")
+    })?;
+    let role = parse_stage1_tcb_role(&role_raw).map_err(|msg| CliError::usage(msg))?;
+
+    let config = AutonomousRsiLoopConfig {
+        kernel_path,
+        role,
+        store_dir,
+        inject_mutant,
+        dst_seed,
+        dst_vector_count,
+    };
+    let receipt = run_autonomous_rsi_store_loop(&config)
+        .map_err(|msg| CliError::fail("E_STORE_OPTIMIZE_LOOP", msg))?;
+
+    match format {
+        OutputFormat::Json => {
+            let rendered = serde_json::to_string_pretty(&receipt)
+                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+            println!("{rendered}");
+        }
+        OutputFormat::Text => {
+            println!(
+                "NOBLE STORE OPTIMIZE-LOOP (VERIFIED): role={} fn={} gen {} -> {}",
+                receipt.role,
+                receipt.kernel_fn_name,
+                receipt.hotswap_old_generation,
+                receipt.hotswap_new_generation
+            );
+            println!(
+                "  spec_id (immutable) : {} (preserved={})",
+                receipt.spec_id, receipt.spec_id_preserved
+            );
+            println!(
+                "  code size (x86-64)  : {} B -> {} B (saved {} B, pareto={})",
+                receipt.baseline_code_bytes,
+                receipt.candidate_code_bytes,
+                receipt.code_bytes_saved,
+                receipt.pareto_improved
+            );
+            println!(
+                "  ChaosControl DST    : passed={} mutant_killed={} lean_skipped={} kill_us={} shrunk_len={}",
+                receipt.dst_vectors_passed,
+                receipt.dst_mutant_killed,
+                receipt.dst_mutant_lean_skipped,
+                receipt.dst_mutant_kill_us,
+                receipt.dst_shrunk_counterexample_len
+            );
+            println!(
+                "  W^X hot-swap        : old_revoked={} active_rx={} revoked_rx={} gen1_live={} gen2_live={}",
+                receipt.old_generation_revoked,
+                receipt.active_rx_regions_after_hotswap,
+                receipt.revoked_rx_regions_after_hotswap,
+                receipt.gen1_live_vectors_verified,
+                receipt.gen2_live_vectors_verified
+            );
+            println!("  receipt_blake3      : {}", receipt.receipt_blake3);
         }
     }
     Ok(())

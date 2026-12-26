@@ -2,7 +2,7 @@
 # End-to-End Closed-Loop Self-Optimization of Noble's Own Verifier, Crypto, Translation-Validator
 # (TV), Dogfood, and Gatekeeper `.nssa` Hot Paths.
 #
-# Topology (11 nodes: 9 atomic shell stages, 1 native Condition gate, 1 native Merge collector):
+# Topology (12 nodes: 10 atomic shell stages, 1 native Condition gate, 1 native Merge collector):
 #
 #   freeze_self_specs_and_dogfood_gate (Node 0) ----------------------------------------+
 #     -> fastvc_and_valence_prefilter (Node 1) -----------------------------------------+
@@ -21,7 +21,10 @@
 #     ablate_dep_cut_invariant (Node 9: noble store ablate) ----------------------------+
 #          |                                                                            |
 #          v                                                                            |
-#     reflect_mine_store_promotions (Node 10: noble store reflect + noble spec why)     |
+#     reflect_mine_store_promotions (Node 10: noble store reflect + noble spec why) ----+
+#          |                                                                            |
+#          v                                                                            |
+#     autonomous_verified_store_optimize_loop (Node 11: noble store optimize-loop)      |
 #          |                                                                            |
 #          +-----------------------------> merge_self_rsi_receipt (Node 8) <------------+
 #
@@ -447,24 +450,55 @@ let reflect_mine_store_promotions_cmd =
   ++ "echo \"self-rsi:reflect_mine_store_promotions:passed\""
 in
 
+let autonomous_verified_store_optimize_loop_cmd =
+  prologue
+  ++ "test -f \"$OUT_ROOT/store-reflection-report.json\"; "
+  ++ "ROOT=\"$REPO\"; "
+  ++ "NOBLE_BIN=\"$(resolve_bin \"${NOBLE_BIN:-}\" noble || true)\"; "
+  ++ "if [ -z \"$NOBLE_BIN\" ]; then "
+  ++ "  \"$CARGO\" build --offline -p noble-tools --bin noble >/dev/null; "
+  ++ "  NOBLE_BIN=\"$(resolve_bin \"\" noble)\"; "
+  ++ "fi; "
+  ++ "mkdir -p \"$OUT_ROOT/rsi-loop-store\"; "
+  ++ "\"$NOBLE_BIN\" store optimize-loop "
+  ++ "  --kernel \"$ROOT/kernels/verify/tcb_cic_policy_gate.nssa\" "
+  ++ "  --role cic_policy_gate "
+  ++ "  --store-dir \"$OUT_ROOT/rsi-loop-store\" "
+  ++ "  --inject-mutant --json > \"$OUT_ROOT/autonomous-rsi-loop-receipt.json\"; "
+  ++ "\"$PYTHON\" -c 'import json, sys; "
+  ++ "r = json.load(open(sys.argv[1])); "
+  ++ "ok = (r.get(\"schema\") == \"noble-autonomous-rsi-loop/v1\" "
+  ++ "  and bool(r.get(\"spec_id\")) "
+  ++ "  and r.get(\"spec_id_preserved\") is True "
+  ++ "  and r.get(\"dst_mutant_killed\") is True "
+  ++ "  and r.get(\"dst_mutant_lean_skipped\") is True "
+  ++ "  and r.get(\"dst_vectors_passed\", 0) >= 128 "
+  ++ "  and r.get(\"pareto_improved\") is True "
+  ++ "  and r.get(\"hotswap_new_generation\") == 2 "
+  ++ "  and r.get(\"old_generation_revoked\") is True "
+  ++ "  and bool(r.get(\"receipt_blake3\"))); "
+  ++ "sys.exit(0 if ok else 1)' \"$OUT_ROOT/autonomous-rsi-loop-receipt.json\"; "
+  ++ "echo \"self-rsi:autonomous_verified_store_optimize_loop:passed\""
+in
+
 (
 {
   meta = {
     name = "noble-self-dogfood-100x-rsi",
-    description = "Noble Self-Dogfooding 100x RSI Foundry DAG: freeze_self_specs_and_dogfood_gate (noble dogfood-gate incl. two-level-guard + 18/18 Spec-Breaker dossiers + 12-target canonical spec_id freeze) -> fastvc_and_valence_prefilter (<50 ms FastVC + valence.verification-cache.v1 early cutoff + valence.distilled-hints.v1 lookup) -> compiler_tv_evolve_hott_and_lower (noble-lower evolve-passes + rep-transport-rsi + opt-path-groupoid + multi-route Pareto lowering) -> native_npkg_v3_dogfood_d1_d2_d3 -> execd_pku_eval_and_market_hotswap (noble-exec rsi-eval PKU/CA-Fabric + noble-iroh-store rsi-market-hotswap 4-round W^X hot-swap + TCB hygiene + Pareto monotonicity) -> native Condition -> (promote_hotswap_and_distill_hints via proof_oracle::run_distill -> ablate_dep_cut_invariant via noble store ablate -> reflect_mine_store_promotions via noble store reflect + noble spec why | fail_closed_rsi_denied) -> native Merge.",
+    description = "Noble Self-Dogfooding 100x RSI Foundry DAG: freeze_self_specs_and_dogfood_gate (noble dogfood-gate incl. two-level-guard + 18/18 Spec-Breaker dossiers + 12-target canonical spec_id freeze) -> fastvc_and_valence_prefilter (<50 ms FastVC + valence.verification-cache.v1 early cutoff + valence.distilled-hints.v1 lookup) -> compiler_tv_evolve_hott_and_lower (noble-lower evolve-passes + rep-transport-rsi + opt-path-groupoid + multi-route Pareto lowering) -> native_npkg_v3_dogfood_d1_d2_d3 -> execd_pku_eval_and_market_hotswap (noble-exec rsi-eval PKU/CA-Fabric + noble-iroh-store rsi-market-hotswap 4-round W^X hot-swap + TCB hygiene + Pareto monotonicity) -> native Condition -> (promote_hotswap_and_distill_hints via proof_oracle::run_distill -> ablate_dep_cut_invariant via noble store ablate -> reflect_mine_store_promotions via noble store reflect + noble spec why -> autonomous_verified_store_optimize_loop via noble store optimize-loop | fail_closed_rsi_denied) -> native Merge.",
     created = "2026-12-21T18:20:00Z",
-    modified = "2026-12-25T16:15:00Z",
+    modified = "2026-12-26T03:15:00Z",
   },
   nodes = [
-    shell_node     0  "freeze_self_specs_and_dogfood_gate" 0  0 0,
-    shell_node     1  "fastvc_and_valence_prefilter"       4  1 0,
-    shell_node     2  "compiler_tv_evolve_hott_and_lower"  8  2 0,
-    shell_node     3  "native_npkg_v3_dogfood_d1_d2_d3"    12 3 0,
-    shell_node     4  "execd_pku_eval_and_market_hotswap"  16 4 0,
-    condition_node 5  "condition_pareto_and_soundness"     20 ["passed", "denied"] 5 0,
-    shell_node     6  "promote_hotswap_and_distill_hints"  23 6 0,
-    shell_node     7  "fail_closed_rsi_denied"             27 6 1,
-    merge_node     8  "merge_self_rsi_receipt"             31 [
+    shell_node     0  "freeze_self_specs_and_dogfood_gate"      0  0 0,
+    shell_node     1  "fastvc_and_valence_prefilter"            4  1 0,
+    shell_node     2  "compiler_tv_evolve_hott_and_lower"       8  2 0,
+    shell_node     3  "native_npkg_v3_dogfood_d1_d2_d3"         12 3 0,
+    shell_node     4  "execd_pku_eval_and_market_hotswap"       16 4 0,
+    condition_node 5  "condition_pareto_and_soundness"          20 ["passed", "denied"] 5 0,
+    shell_node     6  "promote_hotswap_and_distill_hints"       23 6 0,
+    shell_node     7  "fail_closed_rsi_denied"                  27 6 1,
+    merge_node     8  "merge_self_rsi_receipt"                  31 [
       "freeze_self_specs_and_dogfood_gate",
       "fastvc_and_valence_prefilter",
       "compiler_tv_evolve_hott_and_lower",
@@ -472,9 +506,11 @@ in
       "promote_hotswap_and_distill_hints",
       "ablate_dep_cut_invariant",
       "reflect_mine_store_promotions",
-    ] 9 0,
-    shell_node     9  "ablate_dep_cut_invariant"           40 7 0,
-    shell_node     10 "reflect_mine_store_promotions"      44 8 0,
+      "autonomous_verified_store_optimize_loop",
+    ] 10 0,
+    shell_node     9  "ablate_dep_cut_invariant"                40 7 0,
+    shell_node     10 "reflect_mine_store_promotions"           44 8 0,
+    shell_node     11 "autonomous_verified_store_optimize_loop" 48 9 0,
   ],
   edges = [
     { source = 1,  target = 4  },
@@ -486,6 +522,7 @@ in
     { source = 22, target = 27 },
     { source = 24, target = 40 },
     { source = 41, target = 44 },
+    { source = 45, target = 48 },
     { source = 1,  target = 31 },
     { source = 5,  target = 32 },
     { source = 9,  target = 33 },
@@ -493,6 +530,7 @@ in
     { source = 24, target = 35 },
     { source = 41, target = 36 },
     { source = 45, target = 37 },
+    { source = 49, target = 38 },
   ],
   configs = [
     shell     0  180 freeze_self_specs_and_dogfood_gate_cmd,
@@ -514,9 +552,11 @@ in
       "promote_hotswap_and_distill_hints",
       "ablate_dep_cut_invariant",
       "reflect_mine_store_promotions",
+      "autonomous_verified_store_optimize_loop",
     ],
     shell     9  300 ablate_dep_cut_invariant_cmd,
     shell     10 180 reflect_mine_store_promotions_cmd,
+    shell     11 300 autonomous_verified_store_optimize_loop_cmd,
   ],
 } | Workflow
 )

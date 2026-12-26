@@ -20,6 +20,7 @@ pub mod native_refine_cli;
 pub mod option_b_sketch;
 pub mod parallel_kernel;
 pub mod release_bundle;
+pub mod rsi_store_loop;
 pub mod self_dogfood_gate;
 pub mod show_export;
 pub mod spec_guide;

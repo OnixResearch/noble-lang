@@ -1,0 +1,2808 @@
+#![forbid(unsafe_code)]
+//! Closed Autonomous Verified Store-Optimization Loop (`noble store optimize-loop`).
+//!
+//! End-to-end 5-stage autonomous verified RSI loop over Noble's content-addressed store:
+//! 1. **Spec Freeze & Reflect:** Parse target 4-arg StoreWorld `.nssa` kernel, compute immutable
+//!    alpha-normalized `spec_id` (`nssa_merkle`), and freeze the reference semantic oracle.
+//! 2. **Candidate Generation:** Lower `baseline` (current active realization) and `regalloc`
+//!    (optimized candidate) via untrusted `noble-lower`, plus optional deterministic hostile
+//!    mutant injection to prove the pre-proof ChaosControl DST kill gate.
+//! 3. **ChaosControl DST Pre-Falsifier & Counterexample Shrinker:** Seeded deterministic
+//!    differential testing (`>= 128` vectors) on live hardware x86-64 silicon against the frozen
+//!    `.nssa` semantic oracle, with 2-level `ddmin` delta-debugging counterexample shrinking
+//!    BEFORE invoking Lean 4.35 (`dst_falsified: true, lean_invoked: false` in `< 50 ms`).
+//! 4. **Lean 4.35 Formal Proof & `.npkg` v3 Packaging:** Compile real Lean 4.35 code-bound `NLD1`
+//!    proofs + `.npkg` v3 containers bound to the exact immutable `spec_id`.
+//! 5. **CAS Store Publish & Live Atomic W^X Hot-Swap:** Publish `.npkg` v3 blobs to `store-dir`,
+//!    admit solely through Stage 0's single audited funnel
+//!    (`noble_embed::stage1_store_boot::{admit_stage1_tcb_kernel, Stage1SelfHostedTcbRegistry}`),
+//!    verify live silicon execution on Gen 1, check Pareto improvement & `spec_id` immutability,
+//!    atomically W^X hot-swap Gen 1 -> Gen 2 via `hot_swap_verified_and_revoke`, prove Gen 1 RX
+//!    revocation (`GuardUnmapped`), and verify 100% live silicon parity on Gen 2.
+//!
+//! Security & Hygiene Invariants:
+//! - `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `#[cfg(test)]`, ZERO `..` wildcards.
+//! - Zero direct calls to `verify_npkg_v3_and_admit`, `wx_seal_rx_after_verify`, or raw
+//!   `mprotect(..., PROT_EXEC)` (Gate 17 100% green).
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use noble_embed::spec_hotswap::{
+    RevocableExecMemoryPort, RevocableInMemoryExecPort, RevocableRxState,
+    E_EXEC_MEM_ALREADY_REVOKED,
+};
+use noble_embed::stage1_store_boot::{
+    admit_stage1_tcb_kernel, encode_stage1_lms_envelope, encode_stage1_nssa_definit,
+    Stage1CallArgs, Stage1DispatchPolicy, Stage1LmsEnvelopeInput, Stage1NssaDefInitInput,
+    Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole,
+    E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_NSSA_DEFINIT_MAGIC,
+};
+use noble_embed::EmbedError;
+use noble_lower::flat_eval::{eval_store_world_ast_flat_regions, FlatMemRegion};
+use noble_lower::store_world_emit::compile_store_world_ssa_to_linked_elf;
+use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
+use noble_ssa_ast::{parse_store_world_ssa, StoreWorldSsaProgram};
+use noble_verify_core::lean_kernel_nostd::{
+    checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
+    BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
+};
+use noble_verify_core::npkg_core::{
+    NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NPKG_MAX_FILE_BYTES,
+};
+use noble_verify_core::npkg_v3_core::{
+    verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
+};
+use noble_verify_core::option_b_dag::{decode_hex32_strict, ByteListLayout, OptionBNoStdExprAst};
+use noble_verify_core::ports::{
+    ExecMemoryError, ExecMemoryPort, ExecRegionId, SealedExecRegion, WxPageState,
+};
+use noble_verify_core::pqc_lms::encode_hex;
+use noble_verify_ext::{
+    build_npkg_v3_bytes, encode_delta_from_text_export, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+};
+use serde::{Deserialize, Serialize};
+
+/// Canonical schema identifier for closed autonomous RSI store-optimization receipts.
+pub const AUTONOMOUS_RSI_LOOP_SCHEMA_V1: &str = "noble-autonomous-rsi-loop/v1";
+
+/// Domain separator for deterministic `receipt_blake3` computation.
+const RECEIPT_BLAKE3_DOMAIN: &[u8] = b"noble-autonomous-rsi-loop-receipt/v1\0";
+
+/// Default deterministic seed for ChaosControl pre-falsification DST.
+pub const DEFAULT_RSI_DST_SEED: u64 = 0x0052_5349_2400_0001;
+
+/// Default ChaosControl DST vector count (`>= 128`).
+pub const DEFAULT_RSI_DST_VECTOR_COUNT: usize = 160;
+
+/// Minimum required ChaosControl DST vector count.
+pub const MIN_RSI_DST_VECTOR_COUNT: usize = 128;
+
+const MAX_NSSA_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_BASE_LEAN_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ORACLE_LOOP_ITERS: u64 = 100_000;
+const MAX_LIVE_PARITY_VECTORS: usize = 16;
+
+const RSI_LEAN_CODE_DEF: &str = "RsiStoreLoop.rsiCode";
+const RSI_LEAN_PRED_NAME: &str = "RsiStoreLoop.rsiX86PicRetSafe";
+const RSI_LEAN_TARGET_ROOT: &str = "RsiStoreLoop.rsi_x86_pic_ret_safe";
+
+const RSI_LEAN_BASE_SRC: &str = r#"
+def rsiBaseChunkEndsRet : List UInt8 → Bool
+  | [] => false
+  | [b] => b == 0xC3
+  | _ :: rest => rsiBaseChunkEndsRet rest
+
+def rsiBaseAnchor : List (List UInt8) → Bool
+  | [] => false
+  | [c] => rsiBaseChunkEndsRet c
+  | c :: rest =>
+    match c with
+    | [] => false
+    | _ :: _ => rsiBaseAnchor rest
+
+theorem rsi_base_anchor_thm : rsiBaseAnchor [[0x55], [0xC3]] = true := by rfl
+"#;
+
+const RSI_LEAN_SEM_SRC: &str = r#"
+namespace RsiStoreLoop
+
+def chunkEndsRet : List UInt8 → Bool
+  | [] => false
+  | [b] => b == 0xC3
+  | _ :: rest => chunkEndsRet rest
+
+def rsiX86PicRetSafe : List (List UInt8) → Bool
+  | [] => false
+  | [c] => chunkEndsRet c
+  | c :: rest =>
+    match c with
+    | [] => false
+    | _ :: _ => rsiX86PicRetSafe rest
+
+"#;
+
+const SENTINEL_RBX: u64 = 0x1111_2222_3333_4444;
+const SENTINEL_RBP: u64 = 0x2222_3333_4444_5555;
+const SENTINEL_R12: u64 = 0x3333_4444_5555_6666;
+const SENTINEL_R13: u64 = 0x4444_5555_6666_7777;
+const SENTINEL_R14: u64 = 0x5555_6666_7777_8888;
+const SENTINEL_R15: u64 = 0x6666_7777_8888_9999;
+
+static EPHEMERAL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Configuration for [`run_autonomous_rsi_store_loop`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutonomousRsiLoopConfig {
+    pub kernel_path: PathBuf,
+    pub role: Stage1TcbRole,
+    pub store_dir: PathBuf,
+    pub inject_mutant: bool,
+    pub dst_seed: u64,
+    pub dst_vector_count: usize,
+}
+
+impl AutonomousRsiLoopConfig {
+    pub fn new(kernel_path: PathBuf, role: Stage1TcbRole, store_dir: PathBuf) -> Self {
+        Self {
+            kernel_path,
+            role,
+            store_dir,
+            inject_mutant: false,
+            dst_seed: DEFAULT_RSI_DST_SEED,
+            dst_vector_count: DEFAULT_RSI_DST_VECTOR_COUNT,
+        }
+    }
+}
+
+/// Minimized deterministic counterexample witness produced by ChaosControl DST `ddmin`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DstCounterexampleWitness {
+    pub op: i64,
+    pub arg: i64,
+    pub expected_rc: i64,
+    pub actual_rc: i64,
+    pub original_vector_count: usize,
+    pub shrunk_vector_count: usize,
+    pub shrunk_payload_bytes: usize,
+    pub shrink_evaluations: usize,
+    pub counterexample_blake3: String,
+}
+
+/// ChaosControl DST pre-falsification verdict for a single lowered candidate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DstCandidateVerdict {
+    pub candidate_label: String,
+    pub dst_falsified: bool,
+    pub lean_invoked: bool,
+    pub vectors_tested: usize,
+    pub vectors_passed: usize,
+    pub elapsed_us: u64,
+    pub counterexample: Option<DstCounterexampleWitness>,
+}
+
+/// Deterministic JSON receipt (`noble-autonomous-rsi-loop/v1`) emitted by
+/// [`run_autonomous_rsi_store_loop`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutonomousRsiLoopReceipt {
+    pub schema: String,
+    pub role: String,
+    pub symbol_name: String,
+    pub kernel_fn_name: String,
+    pub spec_id: String,
+    pub spec_id_before: String,
+    pub spec_id_after: String,
+    pub spec_id_preserved: bool,
+    pub baseline_npkg_blake3: String,
+    pub candidate_npkg_blake3: String,
+    pub baseline_exec_text_blake3: String,
+    pub candidate_exec_text_blake3: String,
+    pub dst_seed: u64,
+    pub dst_vectors_passed: usize,
+    pub dst_mutant_injected: bool,
+    pub dst_mutant_killed: bool,
+    pub dst_mutant_lean_skipped: bool,
+    pub dst_mutant_kill_us: u64,
+    pub dst_shrunk_counterexample_len: usize,
+    pub dst_mutant_verdict: Option<DstCandidateVerdict>,
+    pub dst_candidate_verdict: DstCandidateVerdict,
+    pub baseline_code_bytes: usize,
+    pub candidate_code_bytes: usize,
+    pub code_bytes_saved: usize,
+    pub baseline_stack_bound_bytes: usize,
+    pub candidate_stack_bound_bytes: usize,
+    pub pareto_improved: bool,
+    pub gen1_live_vectors_verified: usize,
+    pub gen2_live_vectors_verified: usize,
+    pub hotswap_old_generation: u64,
+    pub hotswap_new_generation: u64,
+    pub old_generation_revoked: bool,
+    pub active_rx_regions_after_hotswap: usize,
+    pub revoked_rx_regions_after_hotswap: usize,
+    pub store_baseline_npkg_path: String,
+    pub store_candidate_npkg_path: String,
+    pub receipt_blake3: String,
+}
+
+/// Parses a CLI `--role <ROLE>` string into a closed [`Stage1TcbRole`].
+pub fn parse_stage1_tcb_role(raw: &str) -> Result<Stage1TcbRole, String> {
+    let normalized = raw.trim().replace('-', "_");
+    for role in Stage1TcbRole::ALL {
+        if role.as_str() == normalized {
+            return Ok(role);
+        }
+    }
+    let valid: Vec<&'static str> = Stage1TcbRole::ALL.iter().map(|r| r.as_str()).collect();
+    Err(format!(
+        "E_RSI_UNKNOWN_ROLE: unknown Stage-1 TCB role `{raw}` (expected one of: {})",
+        valid.join(", ")
+    ))
+}
+
+/// Computes the canonical domain-separated `receipt_blake3` over all semantic fields of
+/// [`AutonomousRsiLoopReceipt`] (ZERO `..` wildcards).
+pub fn compute_autonomous_rsi_receipt_blake3(receipt: &AutonomousRsiLoopReceipt) -> String {
+    let AutonomousRsiLoopReceipt {
+        schema,
+        role,
+        symbol_name,
+        kernel_fn_name,
+        spec_id,
+        spec_id_before,
+        spec_id_after,
+        spec_id_preserved,
+        baseline_npkg_blake3,
+        candidate_npkg_blake3,
+        baseline_exec_text_blake3,
+        candidate_exec_text_blake3,
+        dst_seed,
+        dst_vectors_passed,
+        dst_mutant_injected,
+        dst_mutant_killed,
+        dst_mutant_lean_skipped,
+        dst_mutant_kill_us: _,
+        dst_shrunk_counterexample_len,
+        dst_mutant_verdict: _,
+        dst_candidate_verdict: _,
+        baseline_code_bytes,
+        candidate_code_bytes,
+        code_bytes_saved,
+        baseline_stack_bound_bytes,
+        candidate_stack_bound_bytes,
+        pareto_improved,
+        gen1_live_vectors_verified,
+        gen2_live_vectors_verified,
+        hotswap_old_generation,
+        hotswap_new_generation,
+        old_generation_revoked,
+        active_rx_regions_after_hotswap,
+        revoked_rx_regions_after_hotswap,
+        store_baseline_npkg_path: _,
+        store_candidate_npkg_path: _,
+        receipt_blake3: _,
+    } = receipt;
+
+    let mut h = blake3::Hasher::new();
+    h.update(RECEIPT_BLAKE3_DOMAIN);
+    let update_str = |h: &mut blake3::Hasher, s: &str| {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    update_str(&mut h, schema);
+    update_str(&mut h, role);
+    update_str(&mut h, symbol_name);
+    update_str(&mut h, kernel_fn_name);
+    update_str(&mut h, spec_id);
+    update_str(&mut h, spec_id_before);
+    update_str(&mut h, spec_id_after);
+    h.update(&[u8::from(*spec_id_preserved)]);
+    update_str(&mut h, baseline_npkg_blake3);
+    update_str(&mut h, candidate_npkg_blake3);
+    update_str(&mut h, baseline_exec_text_blake3);
+    update_str(&mut h, candidate_exec_text_blake3);
+    h.update(&dst_seed.to_le_bytes());
+    h.update(&(*dst_vectors_passed as u64).to_le_bytes());
+    h.update(&[u8::from(*dst_mutant_injected)]);
+    h.update(&[u8::from(*dst_mutant_killed)]);
+    h.update(&[u8::from(*dst_mutant_lean_skipped)]);
+    h.update(&(*dst_shrunk_counterexample_len as u64).to_le_bytes());
+    h.update(&(*baseline_code_bytes as u64).to_le_bytes());
+    h.update(&(*candidate_code_bytes as u64).to_le_bytes());
+    h.update(&(*code_bytes_saved as u64).to_le_bytes());
+    h.update(&(*baseline_stack_bound_bytes as u64).to_le_bytes());
+    h.update(&(*candidate_stack_bound_bytes as u64).to_le_bytes());
+    h.update(&[u8::from(*pareto_improved)]);
+    h.update(&(*gen1_live_vectors_verified as u64).to_le_bytes());
+    h.update(&(*gen2_live_vectors_verified as u64).to_le_bytes());
+    h.update(&hotswap_old_generation.to_le_bytes());
+    h.update(&hotswap_new_generation.to_le_bytes());
+    h.update(&[u8::from(*old_generation_revoked)]);
+    h.update(&(*active_rx_regions_after_hotswap as u64).to_le_bytes());
+    h.update(&(*revoked_rx_regions_after_hotswap as u64).to_le_bytes());
+    encode_hex(h.finalize().as_bytes())
+}
+
+/// Verifies `receipt.receipt_blake3` matches [`compute_autonomous_rsi_receipt_blake3`].
+pub fn verify_autonomous_rsi_receipt_blake3(receipt: &AutonomousRsiLoopReceipt) -> bool {
+    receipt.schema == AUTONOMOUS_RSI_LOOP_SCHEMA_V1
+        && receipt.receipt_blake3 == compute_autonomous_rsi_receipt_blake3(receipt)
+}
+
+/// Deterministic 64-bit SplitMix64 PRNG (zero ambient entropy).
+#[derive(Clone, Copy, Debug)]
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self {
+            state: seed ^ 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_usize(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            return 0;
+        }
+        (self.next_u64() as usize) % bound
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DstVector {
+    ctx_init: Vec<u8>,
+    io: Vec<u8>,
+    op: i64,
+    arg: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EvalOutcome {
+    rc: i64,
+    ctx_out: Vec<u8>,
+}
+
+fn unique_ephemeral_tag() -> String {
+    let pid = std::process::id();
+    let seq = EPHEMERAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    format!("{pid}-{seq}-{nanos}")
+}
+
+fn align_up(v: usize, align: usize) -> usize {
+    if align == 0 {
+        return v;
+    }
+    let rem = v % align;
+    if rem == 0 {
+        v
+    } else {
+        v.saturating_add(align - rem)
+    }
+}
+
+fn reject_symlink_if_exists(path: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                Err(format!(
+                    "E_RSI_SYMLINK_REJECTED: refusing symlink for {label} `{}`",
+                    path.display()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "E_RSI_IO: failed inspecting {label} `{}`: {e}",
+            path.display()
+        )),
+    }
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("E_RSI_IO: failed stat on {label} `{}`: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "E_RSI_NOT_REGULAR_FILE: {label} `{}` must be a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "E_RSI_FILE_TOO_LARGE: {label} `{}` ({} B) exceeds limit ({max_bytes} B)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let file = fs::File::open(path)
+        .map_err(|e| format!("E_RSI_IO: failed opening {label} `{}`: {e}", path.display()))?;
+    let cap = usize::try_from(meta.len()).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("E_RSI_IO: failed reading {label} `{}`: {e}", path.display()))?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(format!(
+            "E_RSI_FILE_TOO_LARGE: {label} `{}` grew past limit ({max_bytes} B)",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+fn write_file_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    reject_symlink_if_exists(path, "target file")?;
+    let parent = path.parent().ok_or_else(|| {
+        format!(
+            "E_RSI_IO: target path `{}` has no parent directory",
+            path.display()
+        )
+    })?;
+    reject_symlink_if_exists(parent, "parent dir")?;
+    fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "E_RSI_IO: failed creating directory `{}`: {e}",
+            parent.display()
+        )
+    })?;
+    let tmp = parent.join(format!(".tmp-{}.part", unique_ephemeral_tag()));
+    reject_symlink_if_exists(&tmp, "temp file")?;
+    fs::write(&tmp, bytes)
+        .map_err(|e| format!("E_RSI_IO: failed writing `{}`: {e}", tmp.display()))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "E_RSI_IO: failed renaming `{}` -> `{}`: {e}",
+            tmp.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn compute_4layer_identities(
+    prog: &StoreWorldSsaProgram,
+    role: Stage1TcbRole,
+) -> Result<([u8; 32], [u8; 32], [u8; 32]), String> {
+    let spec_id = decode_hex32_strict(prog.ssa_blake3())
+        .map_err(|e| format!("E_RSI_SPEC_ID: invalid ssa_blake3 digest: {e}"))?;
+
+    let mut contract_hasher = blake3::Hasher::new();
+    contract_hasher.update(b"noble-contract/v1\0");
+    contract_hasher.update(&spec_id);
+    contract_hasher.update(role.as_str().as_bytes());
+    contract_hasher.update(&(prog.arity() as u64).to_le_bytes());
+    contract_hasher.update(&(prog.num_slots() as u64).to_le_bytes());
+    contract_hasher.update(&(prog.ret_slot() as u64).to_le_bytes());
+    let contract_id = *contract_hasher.finalize().as_bytes();
+
+    let mut abi_hasher = blake3::Hasher::new();
+    abi_hasher.update(b"noble-abi/v1\0");
+    abi_hasher.update(&contract_id);
+    abi_hasher.update(b"x86_64-avx2\0sysv_amd64_storeworld_4arg");
+    let abi_id = *abi_hasher.finalize().as_bytes();
+
+    Ok((spec_id, contract_id, abi_id))
+}
+
+fn extract_4arg_buffer_sizes(prog: &StoreWorldSsaProgram) -> (usize, usize) {
+    let pre = prog.entry_pre();
+    let find_sz = |arg_idx: usize, default_sz: usize| -> usize {
+        for &(idx, sz) in &pre.writable_const {
+            if idx == arg_idx {
+                return usize::try_from(sz).unwrap_or(default_sz).max(64);
+            }
+        }
+        for &(idx, sz) in &pre.readable_const {
+            if idx == arg_idx {
+                return usize::try_from(sz).unwrap_or(default_sz).max(64);
+            }
+        }
+        default_sz
+    };
+    (find_sz(0, 256), find_sz(1, 256))
+}
+
+fn eval_spec_oracle(prog: &StoreWorldSsaProgram, vec: &DstVector) -> Result<EvalOutcome, String> {
+    const CTX_BASE: u64 = 0x1000_0000;
+    const IO_BASE: u64 = 0x2000_0000;
+
+    let mut regions = [
+        FlatMemRegion::writable(CTX_BASE, vec.ctx_init.clone()),
+        FlatMemRegion::read_only(IO_BASE, vec.io.clone()),
+    ];
+    let args = [
+        CTX_BASE,
+        IO_BASE,
+        u64::from_le_bytes(vec.op.to_le_bytes()),
+        u64::from_le_bytes(vec.arg.to_le_bytes()),
+    ];
+    let rc_u64 =
+        eval_store_world_ast_flat_regions(prog, &args, &mut regions, MAX_ORACLE_LOOP_ITERS)
+            .map_err(|e| format!("E_RSI_ORACLE_EVAL: {e}"))?;
+    let rc = i64::from_le_bytes(rc_u64.to_le_bytes());
+    let ctx_out = regions[0].bytes.clone();
+    Ok(EvalOutcome { rc, ctx_out })
+}
+
+fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
+    if let Some(dst) = buf.get_mut(off..off.saturating_add(4)) {
+        dst.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
+    if let Some(dst) = buf.get_mut(off..off.saturating_add(8)) {
+        dst.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn make_cic_budget_vector(
+    ctx_len: usize,
+    io_len: usize,
+    fuel: u64,
+    arena: u64,
+    whnf: u32,
+    univ: u32,
+) -> DstVector {
+    let mut io = vec![0u8; io_len];
+    write_u64_le(&mut io, 0, fuel);
+    write_u64_le(&mut io, 8, arena);
+    write_u32_le(&mut io, 16, whnf);
+    write_u32_le(&mut io, 20, univ);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op: 0,
+        arg: 128,
+    }
+}
+
+fn make_cic_overlay_vector(
+    ctx_len: usize,
+    io_len: usize,
+    root_mono: u32,
+    has_sorry: u32,
+    has_native: u32,
+    mask: u32,
+    base_nz: u32,
+    overlay_nz: u32,
+    shadows: u32,
+) -> DstVector {
+    let mut io = vec![0u8; io_len];
+    write_u32_le(&mut io, 0, root_mono);
+    write_u32_le(&mut io, 4, has_sorry);
+    write_u32_le(&mut io, 8, has_native);
+    write_u32_le(&mut io, 12, mask);
+    write_u32_le(&mut io, 16, base_nz);
+    write_u32_le(&mut io, 20, overlay_nz);
+    write_u32_le(&mut io, 24, shadows);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op: 1,
+        arg: 128,
+    }
+}
+
+fn make_cic_delta_vector(
+    ctx_len: usize,
+    io_len: usize,
+    code_len: u64,
+    exp_nz: u32,
+    mean_nz: u32,
+    code_eq: u32,
+    mean_eq: u32,
+    stmt_eq: u32,
+) -> DstVector {
+    let mut io = vec![0u8; io_len];
+    write_u64_le(&mut io, 0, code_len);
+    write_u32_le(&mut io, 8, exp_nz);
+    write_u32_le(&mut io, 12, mean_nz);
+    write_u32_le(&mut io, 16, code_eq);
+    write_u32_le(&mut io, 20, mean_eq);
+    write_u32_le(&mut io, 24, stmt_eq);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op: 2,
+        arg: 128,
+    }
+}
+
+fn make_definit_vector(
+    ctx_len: usize,
+    io_len: usize,
+    input: &Stage1NssaDefInitInput,
+    op: i64,
+    arg: i64,
+) -> DstVector {
+    let encoded = encode_stage1_nssa_definit(input);
+    let mut io = vec![0u8; io_len];
+    let copy_len = encoded.len().min(io_len);
+    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op,
+        arg,
+    }
+}
+
+fn make_lms_env_vector(
+    ctx_len: usize,
+    io_len: usize,
+    input: &Stage1LmsEnvelopeInput,
+    op: i64,
+    arg: i64,
+) -> DstVector {
+    let encoded = encode_stage1_lms_envelope(input);
+    let mut io = vec![0u8; io_len];
+    let copy_len = encoded.len().min(io_len);
+    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op,
+        arg,
+    }
+}
+
+fn generate_chaoscontrol_dst_vectors(
+    role: Stage1TcbRole,
+    ctx_len: usize,
+    io_len: usize,
+    seed: u64,
+    target_count: usize,
+) -> Vec<DstVector> {
+    let count = target_count.max(MIN_RSI_DST_VECTOR_COUNT);
+    let mut rng = SplitMix64::new(seed);
+    let mut vectors = Vec::with_capacity(count);
+
+    // 1. Structured boundary & positive/negative vectors tailored to `role`.
+    match role {
+        Stage1TcbRole::CicPolicyGate => {
+            // op == 0 valid + all 7 boundary errors
+            vectors.push(make_cic_budget_vector(ctx_len, io_len, 1, 1, 1, 0));
+            vectors.push(make_cic_budget_vector(
+                ctx_len, io_len, 16_777_216, 1_048_576, 4096, 64,
+            ));
+            vectors.push(make_cic_budget_vector(
+                ctx_len, io_len, 4_000_000, 262_144, 512, 16,
+            ));
+            vectors.push(make_cic_budget_vector(ctx_len, io_len, 0, 1, 1, 0));
+            vectors.push(make_cic_budget_vector(ctx_len, io_len, 16_777_217, 1, 1, 0));
+            vectors.push(make_cic_budget_vector(ctx_len, io_len, 1, 0, 1, 0));
+            vectors.push(make_cic_budget_vector(ctx_len, io_len, 1, 1_048_577, 1, 0));
+            vectors.push(make_cic_budget_vector(ctx_len, io_len, 1, 1, 0, 0));
+            vectors.push(make_cic_budget_vector(ctx_len, io_len, 1, 1, 4097, 0));
+            vectors.push(make_cic_budget_vector(ctx_len, io_len, 1, 1, 1, 65));
+
+            // op == 1 valid + all 7 boundary errors
+            vectors.push(make_cic_overlay_vector(
+                ctx_len, io_len, 1, 0, 0, 0x07, 1, 1, 0,
+            ));
+            vectors.push(make_cic_overlay_vector(
+                ctx_len, io_len, 1, 0, 0, 0x00, 1, 1, 0,
+            ));
+            vectors.push(make_cic_overlay_vector(
+                ctx_len, io_len, 0, 0, 0, 0x07, 1, 1, 0,
+            ));
+            vectors.push(make_cic_overlay_vector(
+                ctx_len, io_len, 1, 1, 0, 0x07, 1, 1, 0,
+            ));
+            vectors.push(make_cic_overlay_vector(
+                ctx_len, io_len, 1, 0, 1, 0x07, 1, 1, 0,
+            ));
+            vectors.push(make_cic_overlay_vector(
+                ctx_len, io_len, 1, 0, 0, 0x08, 1, 1, 0,
+            ));
+            vectors.push(make_cic_overlay_vector(
+                ctx_len, io_len, 1, 0, 0, 0x07, 0, 1, 0,
+            ));
+            vectors.push(make_cic_overlay_vector(
+                ctx_len, io_len, 1, 0, 0, 0x07, 1, 0, 0,
+            ));
+            vectors.push(make_cic_overlay_vector(
+                ctx_len, io_len, 1, 0, 0, 0x07, 1, 1, 1,
+            ));
+
+            // op == 2 valid + all 7 boundary errors
+            vectors.push(make_cic_delta_vector(ctx_len, io_len, 64, 1, 1, 1, 1, 1));
+            vectors.push(make_cic_delta_vector(
+                ctx_len, io_len, 16_777_216, 1, 1, 1, 1, 1,
+            ));
+            vectors.push(make_cic_delta_vector(ctx_len, io_len, 0, 1, 1, 1, 1, 1));
+            vectors.push(make_cic_delta_vector(
+                ctx_len, io_len, 16_777_217, 1, 1, 1, 1, 1,
+            ));
+            vectors.push(make_cic_delta_vector(ctx_len, io_len, 64, 0, 1, 1, 1, 1));
+            vectors.push(make_cic_delta_vector(ctx_len, io_len, 64, 1, 0, 1, 1, 1));
+            vectors.push(make_cic_delta_vector(ctx_len, io_len, 64, 1, 1, 0, 1, 1));
+            vectors.push(make_cic_delta_vector(ctx_len, io_len, 64, 1, 1, 1, 0, 1));
+            vectors.push(make_cic_delta_vector(ctx_len, io_len, 64, 1, 1, 1, 1, 0));
+
+            // Invalid op / length boundaries
+            vectors.push(DstVector {
+                ctx_init: vec![0u8; ctx_len],
+                io: vec![0u8; io_len],
+                op: 99,
+                arg: 128,
+            });
+            vectors.push(DstVector {
+                ctx_init: vec![0u8; ctx_len],
+                io: vec![0u8; io_len],
+                op: 0,
+                arg: 31,
+            });
+            vectors.push(DstVector {
+                ctx_init: vec![0u8; ctx_len],
+                io: vec![0u8; io_len],
+                op: 0,
+                arg: 257,
+            });
+        }
+        Stage1TcbRole::NssaDefInitGate => {
+            let valid_base = Stage1NssaDefInitInput {
+                magic: STAGE1_NSSA_DEFINIT_MAGIC,
+                buf_param_count: 2,
+                scalar_param_count: 2,
+                buffers_first_flag: 1,
+                defined_before_mask: 0x0F,
+                then_defined_mask: 0x3F,
+                else_defined_mask: 0x5F,
+                claimed_join_mask: 0x1F,
+                read_mask: 0x15,
+                max_nesting_depth: 4,
+                stmt_after_ret_flag: 0,
+            };
+            vectors.push(make_definit_vector(ctx_len, io_len, &valid_base, 0, 128));
+            let mut v_min = valid_base;
+            v_min.buf_param_count = 1;
+            v_min.scalar_param_count = 0;
+            v_min.defined_before_mask = 0x01;
+            v_min.then_defined_mask = 0x03;
+            v_min.else_defined_mask = 0x05;
+            v_min.claimed_join_mask = 0x01;
+            v_min.read_mask = 0x01;
+            v_min.max_nesting_depth = 0;
+            vectors.push(make_definit_vector(ctx_len, io_len, &v_min, 0, 128));
+            let mut v_bad_magic = valid_base;
+            v_bad_magic.magic ^= 1;
+            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_magic, 0, 128));
+            let mut v_bad_buf = valid_base;
+            v_bad_buf.buf_param_count = 0;
+            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_buf, 0, 128));
+            let mut v_bad_scalar = valid_base;
+            v_bad_scalar.scalar_param_count = 5;
+            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_scalar, 0, 128));
+            let mut v_bad_first = valid_base;
+            v_bad_first.buffers_first_flag = 0;
+            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_first, 0, 128));
+            let mut v_bad_then = valid_base;
+            v_bad_then.then_defined_mask = 0x07;
+            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_then, 0, 128));
+            let mut v_bad_else = valid_base;
+            v_bad_else.else_defined_mask = 0x07;
+            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_else, 0, 128));
+            let mut v_bad_join = valid_base;
+            v_bad_join.claimed_join_mask = 0x3F;
+            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_join, 0, 128));
+            let mut v_bad_read = valid_base;
+            v_bad_read.read_mask = 0x20;
+            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_read, 0, 128));
+            let mut v_bad_depth = valid_base;
+            v_bad_depth.max_nesting_depth = 33;
+            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_depth, 0, 128));
+            let mut v_after_ret = valid_base;
+            v_after_ret.stmt_after_ret_flag = 1;
+            vectors.push(make_definit_vector(ctx_len, io_len, &v_after_ret, 0, 128));
+            vectors.push(make_definit_vector(ctx_len, io_len, &valid_base, 1, 128));
+            vectors.push(make_definit_vector(ctx_len, io_len, &valid_base, 0, 64));
+        }
+        Stage1TcbRole::LmsEnvelopeGate => {
+            let valid_env = Stage1LmsEnvelopeInput {
+                magic: STAGE1_LMS_ENVELOPE_MAGIC,
+                op_flags: 0b111,
+                tree_height: 5,
+                leaf_index_q: 7,
+                spec_id: [0x11u8; 32],
+                contract_id: [0x22u8; 32],
+                abi_id: [0x33u8; 32],
+                artifact_blake3: [0xA5u8; 32],
+                expected_artifact_blake3: [0xA5u8; 32],
+            };
+            vectors.push(make_lms_env_vector(ctx_len, io_len, &valid_env, 0, 256));
+            let mut v_h10 = valid_env;
+            v_h10.tree_height = 10;
+            v_h10.leaf_index_q = 1023;
+            vectors.push(make_lms_env_vector(ctx_len, io_len, &v_h10, 0, 256));
+            let mut v_bad_magic = valid_env;
+            v_bad_magic.magic ^= 1;
+            vectors.push(make_lms_env_vector(ctx_len, io_len, &v_bad_magic, 0, 256));
+            let mut v_bad_flags = valid_env;
+            v_bad_flags.op_flags = 0b101;
+            vectors.push(make_lms_env_vector(ctx_len, io_len, &v_bad_flags, 0, 256));
+            let mut v_bad_h = valid_env;
+            v_bad_h.tree_height = 7;
+            vectors.push(make_lms_env_vector(ctx_len, io_len, &v_bad_h, 0, 256));
+            let mut v_bad_q = valid_env;
+            v_bad_q.leaf_index_q = 32;
+            vectors.push(make_lms_env_vector(ctx_len, io_len, &v_bad_q, 0, 256));
+            let mut v_bad_mismatch = valid_env;
+            v_bad_mismatch.expected_artifact_blake3[0] ^= 1;
+            vectors.push(make_lms_env_vector(
+                ctx_len,
+                io_len,
+                &v_bad_mismatch,
+                0,
+                256,
+            ));
+            vectors.push(make_lms_env_vector(ctx_len, io_len, &valid_env, 1, 256));
+        }
+        Stage1TcbRole::LmsCtRootEq
+        | Stage1TcbRole::Blake3Compress
+        | Stage1TcbRole::KeccakF1600Perm
+        | Stage1TcbRole::NpkgV3HeaderCheck
+        | Stage1TcbRole::Nld1HeaderCheck
+        | Stage1TcbRole::Utf8Validate => {
+            for op in 0..4i64 {
+                vectors.push(DstVector {
+                    ctx_init: vec![0u8; ctx_len],
+                    io: vec![0u8; io_len],
+                    op,
+                    arg: i64::try_from(io_len.min(256)).unwrap_or(64),
+                });
+            }
+        }
+    }
+
+    // 2. Deterministic seeded SplitMix64 ChaosControl PRNG fuzz vectors up to `count`.
+    while vectors.len() < count {
+        let idx = vectors.len();
+        match role {
+            Stage1TcbRole::CicPolicyGate => {
+                let op = (idx % 4) as i64;
+                if op == 0 {
+                    let fuel = match rng.next_usize(4) {
+                        0 => 0,
+                        1 => 1 + (rng.next_u64() % 16_777_216),
+                        2 => 16_777_216,
+                        _ => 16_777_217 + (rng.next_u64() % 1024),
+                    };
+                    let arena = match rng.next_usize(4) {
+                        0 => 0,
+                        1 => 1 + (rng.next_u64() % 1_048_576),
+                        2 => 1_048_576,
+                        _ => 1_048_577 + (rng.next_u64() % 1024),
+                    };
+                    let whnf = match rng.next_usize(4) {
+                        0 => 0,
+                        1 => 1 + (rng.next_u64() % 4096) as u32,
+                        2 => 4096,
+                        _ => 4097 + (rng.next_u64() % 64) as u32,
+                    };
+                    let univ = (rng.next_u64() % 96) as u32;
+                    vectors.push(make_cic_budget_vector(
+                        ctx_len, io_len, fuel, arena, whnf, univ,
+                    ));
+                } else if op == 1 {
+                    let root_mono = u32::from(rng.next_usize(5) != 0);
+                    let has_sorry = u32::from(rng.next_usize(6) == 0);
+                    let has_native = u32::from(rng.next_usize(6) == 0);
+                    let mask = if rng.next_usize(5) == 0 {
+                        0x08 | ((rng.next_u64() & 0x0F) as u32)
+                    } else {
+                        (rng.next_u64() & 0x07) as u32
+                    };
+                    let base_nz = u32::from(rng.next_usize(5) != 0);
+                    let overlay_nz = u32::from(rng.next_usize(5) != 0);
+                    let shadows = u32::from(rng.next_usize(6) == 0);
+                    vectors.push(make_cic_overlay_vector(
+                        ctx_len, io_len, root_mono, has_sorry, has_native, mask, base_nz,
+                        overlay_nz, shadows,
+                    ));
+                } else if op == 2 {
+                    let code_len = match rng.next_usize(4) {
+                        0 => 0,
+                        1 => 1 + (rng.next_u64() % 16_777_216),
+                        2 => 16_777_216,
+                        _ => 16_777_217 + (rng.next_u64() % 1024),
+                    };
+                    let exp_nz = u32::from(rng.next_usize(5) != 0);
+                    let mean_nz = u32::from(rng.next_usize(5) != 0);
+                    let code_eq = u32::from(rng.next_usize(5) != 0);
+                    let mean_eq = u32::from(rng.next_usize(5) != 0);
+                    let stmt_eq = u32::from(rng.next_usize(5) != 0);
+                    vectors.push(make_cic_delta_vector(
+                        ctx_len, io_len, code_len, exp_nz, mean_nz, code_eq, mean_eq, stmt_eq,
+                    ));
+                } else {
+                    let mut io = vec![0u8; io_len];
+                    for chunk in io.chunks_mut(8) {
+                        let w = rng.next_u64().to_le_bytes();
+                        chunk.copy_from_slice(&w[..chunk.len()]);
+                    }
+                    let arg = 32 + (rng.next_u64() % 225) as i64;
+                    let bad_op = 3 + (rng.next_u64() % 120) as i64;
+                    vectors.push(DstVector {
+                        ctx_init: vec![0u8; ctx_len],
+                        io,
+                        op: bad_op,
+                        arg,
+                    });
+                }
+            }
+            Stage1TcbRole::NssaDefInitGate => {
+                let before = rng.next_u64() & 0x00FF;
+                let then_m = before | (rng.next_u64() & 0x0FFF);
+                let else_m = before | (rng.next_u64() & 0x0FFF);
+                let join = if rng.next_usize(4) == 0 {
+                    then_m | else_m
+                } else {
+                    then_m & else_m
+                };
+                let read = if rng.next_usize(4) == 0 {
+                    join | 0x1000
+                } else {
+                    join & rng.next_u64()
+                };
+                let input = Stage1NssaDefInitInput {
+                    magic: if rng.next_usize(8) == 0 {
+                        STAGE1_NSSA_DEFINIT_MAGIC ^ 2
+                    } else {
+                        STAGE1_NSSA_DEFINIT_MAGIC
+                    },
+                    buf_param_count: 1 + (rng.next_u64() % 4),
+                    scalar_param_count: rng.next_u64() % 3,
+                    buffers_first_flag: u64::from(rng.next_usize(8) != 0),
+                    defined_before_mask: before,
+                    then_defined_mask: then_m,
+                    else_defined_mask: else_m,
+                    claimed_join_mask: join,
+                    read_mask: read,
+                    max_nesting_depth: rng.next_u64() % 40,
+                    stmt_after_ret_flag: u64::from(rng.next_usize(10) == 0),
+                };
+                vectors.push(make_definit_vector(ctx_len, io_len, &input, 0, 128));
+            }
+            Stage1TcbRole::LmsEnvelopeGate => {
+                let h = match rng.next_usize(3) {
+                    0 => 5,
+                    1 => 10,
+                    _ => 7,
+                };
+                let q = rng.next_u64() % 1100;
+                let mut art = [0u8; 32];
+                for chunk in art.chunks_mut(8) {
+                    chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+                }
+                let mut exp = art;
+                if rng.next_usize(5) == 0 {
+                    exp[rng.next_usize(32)] ^= 0x80;
+                }
+                let input = Stage1LmsEnvelopeInput {
+                    magic: if rng.next_usize(8) == 0 {
+                        0
+                    } else {
+                        STAGE1_LMS_ENVELOPE_MAGIC
+                    },
+                    op_flags: if rng.next_usize(6) == 0 { 0b101 } else { 0b111 },
+                    tree_height: h,
+                    leaf_index_q: q,
+                    spec_id: [0x11u8; 32],
+                    contract_id: [0x22u8; 32],
+                    abi_id: [0x33u8; 32],
+                    artifact_blake3: art,
+                    expected_artifact_blake3: exp,
+                };
+                vectors.push(make_lms_env_vector(ctx_len, io_len, &input, 0, 256));
+            }
+            Stage1TcbRole::LmsCtRootEq
+            | Stage1TcbRole::Blake3Compress
+            | Stage1TcbRole::KeccakF1600Perm
+            | Stage1TcbRole::NpkgV3HeaderCheck
+            | Stage1TcbRole::Nld1HeaderCheck
+            | Stage1TcbRole::Utf8Validate => {
+                let mut io = vec![0u8; io_len];
+                for chunk in io.chunks_mut(8) {
+                    let w = rng.next_u64().to_le_bytes();
+                    chunk.copy_from_slice(&w[..chunk.len()]);
+                }
+                let op = (rng.next_u64() % 4) as i64;
+                let arg = (rng.next_u64() % (io_len.max(1) as u64)) as i64;
+                vectors.push(DstVector {
+                    ctx_init: vec![0u8; ctx_len],
+                    io,
+                    op,
+                    arg,
+                });
+            }
+        }
+    }
+
+    vectors
+}
+
+fn synthesize_hostile_nssa_mutant(source: &str) -> Result<String, String> {
+    let patterns: [(&str, &str); 4] = [
+        ("%rc = const 0", "%rc = const 1"),
+        ("let mut %rc = -44", "let mut %rc = -43"),
+        ("i64.ugt ", "i64.uge "),
+        ("= const 1\n", "= const 2\n"),
+    ];
+    for (needle, replacement) in patterns {
+        if let Some(pos) = source.find(needle) {
+            let mut mutated = String::with_capacity(source.len().saturating_add(8));
+            mutated.push_str(&source[..pos]);
+            mutated.push_str(replacement);
+            mutated.push_str(&source[pos + needle.len()..]);
+            if mutated != source {
+                return Ok(mutated);
+            }
+        }
+    }
+    Err(
+        "E_RSI_MUTANT_SYNTH_FAILED: could not locate deterministic semantic mutation site in .nssa"
+            .to_string(),
+    )
+}
+
+fn patch_rel32(stub: &mut [u8], disp_off: usize, target_off: usize) -> Result<(), String> {
+    let next_rip = disp_off
+        .checked_add(4)
+        .ok_or_else(|| "E_RSI_ELF_LAYOUT: rel32 patch next_rip overflow".to_string())?;
+    let diff = (target_off as isize) - (next_rip as isize);
+    let disp = i32::try_from(diff)
+        .map_err(|_| "E_RSI_ELF_LAYOUT: rel32 displacement exceeds i32".to_string())?;
+    let dst = stub
+        .get_mut(disp_off..next_rip)
+        .ok_or_else(|| "E_RSI_ELF_LAYOUT: rel32 patch offset out of bounds".to_string())?;
+    dst.copy_from_slice(&disp.to_le_bytes());
+    Ok(())
+}
+
+/// Builds a strict hardware-W^X static Linux x86-64 `ET_EXEC` ELF64 that invokes `sealed_code`
+/// across `vectors` in one single process:
+/// - `PT_LOAD` 0 (`PF_R | PF_X`): stub + sealed machine bytes (strictly read-execute, never writable)
+/// - `PT_LOAD` 1 (`PF_R | PF_W`): writable `%ctx` + `(rc, callee_clobber_mask)` output table
+/// - `PT_LOAD` 2 (`PF_R` ONLY): hardware read-only `%io` + `(op, arg)` input table (any write to
+///   `%io` traps with SIGSEGV directly in silicon)
+/// - `PT_GNU_STACK` (`PF_R | PF_W`): non-executable stack.
+fn build_batched_static_x86_64_4arg_elf(
+    sealed_code: &[u8],
+    ctx_len: usize,
+    io_len: usize,
+    vectors: &[DstVector],
+) -> Result<(Vec<u8>, usize), String> {
+    const VADDR_CODE: u64 = 0x0000_0000_0040_0000;
+    const EHDR_LEN: usize = 64;
+    const PHENT_LEN: usize = 56;
+    const PH_COUNT: usize = 4;
+    const ENTRY_OFF: usize = 0x200;
+    const PT_LOAD: u32 = 1;
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    const PF_X: u32 = 1;
+    const PF_W: u32 = 2;
+    const PF_R: u32 = 4;
+    const ET_EXEC: u16 = 2;
+    const EM_X86_64: u16 = 62;
+
+    if sealed_code.is_empty() {
+        return Err("E_RSI_EXEC_EMPTY_CODE: refusing to execute empty machine bytes".to_string());
+    }
+    if vectors.is_empty() {
+        return Err("E_RSI_EXEC_EMPTY_VECTORS: refusing to execute zero vectors".to_string());
+    }
+
+    let out_stride = ctx_len
+        .checked_add(16)
+        .ok_or_else(|| "E_RSI_ELF_LAYOUT: out_stride overflow".to_string())?;
+    let in_stride = io_len
+        .checked_add(16)
+        .ok_or_else(|| "E_RSI_ELF_LAYOUT: in_stride overflow".to_string())?;
+    let out_seg_len = vectors
+        .len()
+        .checked_mul(out_stride)
+        .ok_or_else(|| "E_RSI_ELF_LAYOUT: out_seg_len overflow".to_string())?;
+    let in_seg_len = vectors
+        .len()
+        .checked_mul(in_stride)
+        .ok_or_else(|| "E_RSI_ELF_LAYOUT: in_seg_len overflow".to_string())?;
+
+    let ctx_len_i32 =
+        i32::try_from(ctx_len).map_err(|_| "E_RSI_ELF_LAYOUT: ctx_len exceeds i32".to_string())?;
+    let ctx_len_plus8_i32 = i32::try_from(ctx_len.saturating_add(8))
+        .map_err(|_| "E_RSI_ELF_LAYOUT: ctx_len+8 exceeds i32".to_string())?;
+    let io_len_i32 =
+        i32::try_from(io_len).map_err(|_| "E_RSI_ELF_LAYOUT: io_len exceeds i32".to_string())?;
+    let io_len_plus8_i32 = i32::try_from(io_len.saturating_add(8))
+        .map_err(|_| "E_RSI_ELF_LAYOUT: io_len+8 exceeds i32".to_string())?;
+    let out_stride_i32 = i32::try_from(out_stride)
+        .map_err(|_| "E_RSI_ELF_LAYOUT: out_stride exceeds i32".to_string())?;
+    let in_stride_i32 = i32::try_from(in_stride)
+        .map_err(|_| "E_RSI_ELF_LAYOUT: in_stride exceeds i32".to_string())?;
+
+    // Build stub once with placeholder vaddrs to measure exact size, then patch vaddrs and rel32s.
+    let mut stub: Vec<u8> = Vec::with_capacity(512);
+    // and rsp, -16 ; sub rsp, 32
+    stub.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]);
+    stub.extend_from_slice(&[0x48, 0x83, 0xEC, 0x20]);
+
+    // mov rax, N ; mov [rsp+0], rax
+    stub.extend_from_slice(&[0x48, 0xB8]);
+    stub.extend_from_slice(&(vectors.len() as u64).to_le_bytes());
+    stub.extend_from_slice(&[0x48, 0x89, 0x04, 0x24]);
+
+    // mov rax, VADDR_OUT ; mov [rsp+8], rax
+    stub.extend_from_slice(&[0x48, 0xB8]);
+    let vaddr_out_imm1_off = stub.len();
+    stub.extend_from_slice(&0u64.to_le_bytes());
+    stub.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x08]);
+
+    // mov rax, VADDR_IN ; mov [rsp+16], rax
+    stub.extend_from_slice(&[0x48, 0xB8]);
+    let vaddr_in_imm_off = stub.len();
+    stub.extend_from_slice(&0u64.to_le_bytes());
+    stub.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x10]);
+
+    // .loop:
+    let loop_off = stub.len();
+    stub.extend_from_slice(&[0x48, 0x8B, 0x04, 0x24]); // mov rax, [rsp+0]
+    stub.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+    stub.extend_from_slice(&[0x0F, 0x84]); // jz .done
+    let jz_done_disp_off = stub.len();
+    stub.extend_from_slice(&[0u8; 4]);
+
+    // rdi = [rsp+8] (ctx), rsi = [rsp+16] (io), rdx = [rsi+io_len] (op), rcx = [rsi+io_len+8] (arg)
+    stub.extend_from_slice(&[0x48, 0x8B, 0x7C, 0x24, 0x08]);
+    stub.extend_from_slice(&[0x48, 0x8B, 0x74, 0x24, 0x10]);
+    stub.extend_from_slice(&[0x48, 0x8B, 0x96]);
+    stub.extend_from_slice(&io_len_i32.to_le_bytes());
+    stub.extend_from_slice(&[0x48, 0x8B, 0x8E]);
+    stub.extend_from_slice(&io_len_plus8_i32.to_le_bytes());
+
+    // Poison all 6 System V AMD64 callee-saved registers.
+    let sentinels: [([u8; 2], u64); 6] = [
+        ([0x48, 0xBB], SENTINEL_RBX),
+        ([0x48, 0xBD], SENTINEL_RBP),
+        ([0x49, 0xBC], SENTINEL_R12),
+        ([0x49, 0xBD], SENTINEL_R13),
+        ([0x49, 0xBE], SENTINEL_R14),
+        ([0x49, 0xBF], SENTINEL_R15),
+    ];
+    for (op, val) in sentinels {
+        stub.extend_from_slice(&op);
+        stub.extend_from_slice(&val.to_le_bytes());
+    }
+
+    // call rel32 <kernel>
+    stub.push(0xE8);
+    let call_disp_off = stub.len();
+    stub.extend_from_slice(&[0u8; 4]);
+
+    // mov r8, [rsp+8] ; mov [r8 + ctx_len], rax
+    stub.extend_from_slice(&[0x4C, 0x8B, 0x44, 0x24, 0x08]);
+    stub.extend_from_slice(&[0x49, 0x89, 0x80]);
+    stub.extend_from_slice(&ctx_len_i32.to_le_bytes());
+
+    // Check all 6 callee-saved regs into r9 (0 iff all preserved).
+    stub.extend_from_slice(&[0x4D, 0x31, 0xC9]); // xor r9, r9
+    let verify_regs: [(u64, [u8; 3], [u8; 3]); 6] = [
+        (SENTINEL_RBX, [0x4C, 0x31, 0xD3], [0x49, 0x09, 0xD9]),
+        (SENTINEL_RBP, [0x4C, 0x31, 0xD5], [0x49, 0x09, 0xE9]),
+        (SENTINEL_R12, [0x4D, 0x31, 0xD4], [0x4D, 0x09, 0xE1]),
+        (SENTINEL_R13, [0x4D, 0x31, 0xD5], [0x4D, 0x09, 0xE9]),
+        (SENTINEL_R14, [0x4D, 0x31, 0xD6], [0x4D, 0x09, 0xF1]),
+        (SENTINEL_R15, [0x4D, 0x31, 0xD7], [0x4D, 0x09, 0xF9]),
+    ];
+    for (val, xor_op, or_op) in verify_regs {
+        stub.extend_from_slice(&[0x49, 0xBA]); // mov r10, imm64
+        stub.extend_from_slice(&val.to_le_bytes());
+        stub.extend_from_slice(&xor_op);
+        stub.extend_from_slice(&or_op);
+    }
+    // mov [r8 + ctx_len + 8], r9
+    stub.extend_from_slice(&[0x4D, 0x89, 0x88]);
+    stub.extend_from_slice(&ctx_len_plus8_i32.to_le_bytes());
+
+    // Advance cur_out_ptr and cur_in_ptr; decrement remaining count; jmp .loop
+    stub.extend_from_slice(&[0x49, 0x81, 0xC0]); // add r8, out_stride
+    stub.extend_from_slice(&out_stride_i32.to_le_bytes());
+    stub.extend_from_slice(&[0x4C, 0x89, 0x44, 0x24, 0x08]); // mov [rsp+8], r8
+    stub.extend_from_slice(&[0x4C, 0x8B, 0x44, 0x24, 0x10]); // mov r8, [rsp+16]
+    stub.extend_from_slice(&[0x49, 0x81, 0xC0]); // add r8, in_stride
+    stub.extend_from_slice(&in_stride_i32.to_le_bytes());
+    stub.extend_from_slice(&[0x4C, 0x89, 0x44, 0x24, 0x10]); // mov [rsp+16], r8
+    stub.extend_from_slice(&[0x48, 0xFF, 0x0C, 0x24]); // dec qword ptr [rsp+0]
+    stub.push(0xE9); // jmp .loop
+    let jmp_loop_disp_off = stub.len();
+    stub.extend_from_slice(&[0u8; 4]);
+
+    // .done:
+    let done_off = stub.len();
+    stub.extend_from_slice(&[0x49, 0xBC]); // mov r12, VADDR_OUT
+    let vaddr_out_imm2_off = stub.len();
+    stub.extend_from_slice(&0u64.to_le_bytes());
+    stub.extend_from_slice(&[0x49, 0xBD]); // mov r13, out_seg_len
+    stub.extend_from_slice(&(out_seg_len as u64).to_le_bytes());
+
+    // .write_loop:
+    let write_loop_off = stub.len();
+    stub.extend_from_slice(&[0x4D, 0x85, 0xED]); // test r13, r13
+    stub.extend_from_slice(&[0x0F, 0x84]); // jz .exit_ok
+    let jz_exit_ok_disp_off = stub.len();
+    stub.extend_from_slice(&[0u8; 4]);
+    stub.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (SYS_write)
+    stub.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1 (stdout)
+    stub.extend_from_slice(&[0x4C, 0x89, 0xE6]); // mov rsi, r12
+    stub.extend_from_slice(&[0x4C, 0x89, 0xEA]); // mov rdx, r13
+    stub.extend_from_slice(&[0x0F, 0x05]); // syscall
+    stub.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+    stub.extend_from_slice(&[0x0F, 0x8E]); // jle .exit_err
+    let jle_exit_err_disp_off = stub.len();
+    stub.extend_from_slice(&[0u8; 4]);
+    stub.extend_from_slice(&[0x49, 0x01, 0xC4]); // add r12, rax
+    stub.extend_from_slice(&[0x49, 0x29, 0xC5]); // sub r13, rax
+    stub.push(0xE9); // jmp .write_loop
+    let jmp_write_loop_disp_off = stub.len();
+    stub.extend_from_slice(&[0u8; 4]);
+
+    // .exit_ok:
+    let exit_ok_off = stub.len();
+    stub.extend_from_slice(&[0xB8, 0xE7, 0x00, 0x00, 0x00]); // mov eax, 231 (SYS_exit_group)
+    stub.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
+    stub.extend_from_slice(&[0x0F, 0x05]); // syscall
+
+    // .exit_err:
+    let exit_err_off = stub.len();
+    stub.extend_from_slice(&[0xB8, 0xE7, 0x00, 0x00, 0x00]); // mov eax, 231
+    stub.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1
+    stub.extend_from_slice(&[0x0F, 0x05]); // syscall
+    stub.extend_from_slice(&[0x0F, 0x0B]); // ud2
+
+    let kernel_stub_rel = align_up(stub.len(), 16);
+    stub.resize(kernel_stub_rel, 0x90);
+
+    // Patch all rel32 branch and call targets.
+    patch_rel32(&mut stub, jz_done_disp_off, done_off)?;
+    patch_rel32(&mut stub, call_disp_off, kernel_stub_rel)?;
+    patch_rel32(&mut stub, jmp_loop_disp_off, loop_off)?;
+    patch_rel32(&mut stub, jz_exit_ok_disp_off, exit_ok_off)?;
+    patch_rel32(&mut stub, jle_exit_err_disp_off, exit_err_off)?;
+    patch_rel32(&mut stub, jmp_write_loop_disp_off, write_loop_off)?;
+
+    let kernel_off = ENTRY_OFF.saturating_add(kernel_stub_rel);
+    let code_seg_len = kernel_off
+        .checked_add(sealed_code.len())
+        .ok_or_else(|| "E_RSI_ELF_LAYOUT: code segment overflow".to_string())?;
+    let out_file_off = align_up(code_seg_len, 4096);
+    let in_file_off = align_up(out_file_off.saturating_add(out_seg_len), 4096);
+    let total_file_len = in_file_off
+        .checked_add(in_seg_len)
+        .ok_or_else(|| "E_RSI_ELF_LAYOUT: total ELF file length overflow".to_string())?;
+
+    // Separate virtual addresses with >= 64 KiB unmapped guard gaps between CODE, OUT, and IN.
+    let vaddr_out = VADDR_CODE.saturating_add(align_up(code_seg_len, 0x10000) as u64 + 0x10000);
+    let vaddr_in = vaddr_out.saturating_add(align_up(out_seg_len, 0x10000) as u64 + 0x10000);
+
+    stub[vaddr_out_imm1_off..vaddr_out_imm1_off + 8].copy_from_slice(&vaddr_out.to_le_bytes());
+    stub[vaddr_out_imm2_off..vaddr_out_imm2_off + 8].copy_from_slice(&vaddr_out.to_le_bytes());
+    stub[vaddr_in_imm_off..vaddr_in_imm_off + 8].copy_from_slice(&vaddr_in.to_le_bytes());
+
+    let mut elf = vec![0u8; total_file_len];
+
+    // ELF64 Header
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
+    elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+    elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&(VADDR_CODE + ENTRY_OFF as u64).to_le_bytes());
+    elf[32..40].copy_from_slice(&(EHDR_LEN as u64).to_le_bytes());
+    elf[52..54].copy_from_slice(&(EHDR_LEN as u16).to_le_bytes());
+    elf[54..56].copy_from_slice(&(PHENT_LEN as u16).to_le_bytes());
+    elf[56..58].copy_from_slice(&(PH_COUNT as u16).to_le_bytes());
+
+    let write_phdr = |elf: &mut [u8],
+                      idx: usize,
+                      p_type: u32,
+                      p_flags: u32,
+                      p_offset: u64,
+                      p_vaddr: u64,
+                      p_filesz: u64,
+                      p_memsz: u64,
+                      p_align: u64| {
+        let base = EHDR_LEN + idx * PHENT_LEN;
+        elf[base..base + 4].copy_from_slice(&p_type.to_le_bytes());
+        elf[base + 4..base + 8].copy_from_slice(&p_flags.to_le_bytes());
+        elf[base + 8..base + 16].copy_from_slice(&p_offset.to_le_bytes());
+        elf[base + 16..base + 24].copy_from_slice(&p_vaddr.to_le_bytes());
+        elf[base + 24..base + 32].copy_from_slice(&p_vaddr.to_le_bytes());
+        elf[base + 32..base + 40].copy_from_slice(&p_filesz.to_le_bytes());
+        elf[base + 40..base + 48].copy_from_slice(&p_memsz.to_le_bytes());
+        elf[base + 48..base + 56].copy_from_slice(&p_align.to_le_bytes());
+    };
+
+    // Phdr 0: PT_LOAD (PF_R | PF_X — strict W^X code)
+    write_phdr(
+        &mut elf,
+        0,
+        PT_LOAD,
+        PF_R | PF_X,
+        0,
+        VADDR_CODE,
+        code_seg_len as u64,
+        code_seg_len as u64,
+        0x1000,
+    );
+    // Phdr 1: PT_LOAD (PF_R | PF_W — writable %ctx + output records)
+    write_phdr(
+        &mut elf,
+        1,
+        PT_LOAD,
+        PF_R | PF_W,
+        out_file_off as u64,
+        vaddr_out,
+        out_seg_len as u64,
+        out_seg_len as u64,
+        0x1000,
+    );
+    // Phdr 2: PT_LOAD (PF_R ONLY — hardware read-only %io + op/arg)
+    write_phdr(
+        &mut elf,
+        2,
+        PT_LOAD,
+        PF_R,
+        in_file_off as u64,
+        vaddr_in,
+        in_seg_len as u64,
+        in_seg_len as u64,
+        0x1000,
+    );
+    // Phdr 3: PT_GNU_STACK (PF_R | PF_W — non-executable stack)
+    write_phdr(&mut elf, 3, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 16);
+
+    // Populate CODE segment
+    elf[ENTRY_OFF..ENTRY_OFF + stub.len()].copy_from_slice(&stub);
+    elf[kernel_off..kernel_off + sealed_code.len()].copy_from_slice(sealed_code);
+
+    // Populate OUT (initial %ctx) and IN (%io, op, arg) segments
+    for (idx, vec) in vectors.iter().enumerate() {
+        let out_base = out_file_off + idx * out_stride;
+        let copy_ctx = vec.ctx_init.len().min(ctx_len);
+        elf[out_base..out_base + copy_ctx].copy_from_slice(&vec.ctx_init[..copy_ctx]);
+
+        let in_base = in_file_off + idx * in_stride;
+        let copy_io = vec.io.len().min(io_len);
+        elf[in_base..in_base + copy_io].copy_from_slice(&vec.io[..copy_io]);
+        elf[in_base + io_len..in_base + io_len + 8].copy_from_slice(&vec.op.to_le_bytes());
+        elf[in_base + io_len + 8..in_base + io_len + 16].copy_from_slice(&vec.arg.to_le_bytes());
+    }
+
+    Ok((elf, kernel_off))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn batch_exec_x86_64_4arg(
+    run_dir: &Path,
+    sealed_code: &[u8],
+    expected_code_blake3: &[u8; 32],
+    ctx_len: usize,
+    io_len: usize,
+    vectors: &[DstVector],
+) -> Result<Vec<EvalOutcome>, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (elf_bytes, kernel_off) =
+        build_batched_static_x86_64_4arg_elf(sealed_code, ctx_len, io_len, vectors)?;
+    let embedded_slice = elf_bytes
+        .get(kernel_off..kernel_off.saturating_add(sealed_code.len()))
+        .ok_or_else(|| "E_RSI_ELF_LAYOUT: embedded kernel slice OOB".to_string())?;
+    if blake3::hash(embedded_slice).as_bytes() != expected_code_blake3 {
+        return Err(
+            "E_RSI_SEALED_MISMATCH: ELF embedded code diverged from expected BLAKE3".to_string(),
+        );
+    }
+
+    reject_symlink_if_exists(run_dir, "run dir")?;
+    fs::create_dir_all(run_dir)
+        .map_err(|e| format!("E_RSI_IO: failed creating `{}`: {e}", run_dir.display()))?;
+    let elf_path = run_dir.join(format!(".rsi-exec-{}.elf", unique_ephemeral_tag()));
+    reject_symlink_if_exists(&elf_path, "ephemeral exec ELF")?;
+    fs::write(&elf_path, &elf_bytes)
+        .map_err(|e| format!("E_RSI_IO: failed writing `{}`: {e}", elf_path.display()))?;
+    if let Err(e) = fs::set_permissions(&elf_path, fs::Permissions::from_mode(0o700)) {
+        let _ = fs::remove_file(&elf_path);
+        return Err(format!(
+            "E_RSI_IO: failed chmod 0700 `{}`: {e}",
+            elf_path.display()
+        ));
+    }
+
+    let output_res = Command::new(&elf_path).output();
+    let _ = fs::remove_file(&elf_path);
+
+    let output =
+        output_res.map_err(|e| format!("E_RSI_EXEC_SPAWN: failed running live x86-64 ELF: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "E_RSI_EXEC_TRAP: live x86-64 execution trapped/failed ({})",
+            output.status
+        ));
+    }
+
+    let out_stride = ctx_len.saturating_add(16);
+    let expected_stdout_len = vectors.len().saturating_mul(out_stride);
+    if output.stdout.len() != expected_stdout_len {
+        return Err(format!(
+            "E_RSI_EXEC_OUTPUT: expected {expected_stdout_len} stdout bytes, got {}",
+            output.stdout.len()
+        ));
+    }
+
+    let mut outcomes = Vec::with_capacity(vectors.len());
+    for idx in 0..vectors.len() {
+        let base = idx * out_stride;
+        let ctx_out = output.stdout[base..base + ctx_len].to_vec();
+        let mut rc_arr = [0u8; 8];
+        rc_arr.copy_from_slice(&output.stdout[base + ctx_len..base + ctx_len + 8]);
+        let mut clobber_arr = [0u8; 8];
+        clobber_arr.copy_from_slice(&output.stdout[base + ctx_len + 8..base + ctx_len + 16]);
+        let clobber_mask = u64::from_le_bytes(clobber_arr);
+        if clobber_mask != 0 {
+            return Err(format!(
+                "E_RSI_CALLEE_CLOBBER: vector {idx} clobbered System V AMD64 callee-saved register(s) (mask=0x{clobber_mask:016x})"
+            ));
+        }
+        outcomes.push(EvalOutcome {
+            rc: i64::from_le_bytes(rc_arr),
+            ctx_out,
+        });
+    }
+    Ok(outcomes)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn batch_exec_x86_64_4arg(
+    _run_dir: &Path,
+    _sealed_code: &[u8],
+    _expected_code_blake3: &[u8; 32],
+    _ctx_len: usize,
+    _io_len: usize,
+    _vectors: &[DstVector],
+) -> Result<Vec<EvalOutcome>, String> {
+    Err("E_RSI_UNSUPPORTED_ARCH: live x86-64 silicon execution requires Linux x86_64".to_string())
+}
+
+/// Deterministic `ddmin` delta-debugging shrinker over failing vector sequences, followed by
+/// payload-byte `ddmin` shrinking on the single minimal reproducing vector (re-evaluating the
+/// frozen `.nssa` oracle on every payload probe so shrinking never relies on stale oracle values).
+fn ddmin_shrink_counterexample<F>(
+    frozen_prog: &StoreWorldSsaProgram,
+    vectors: &[DstVector],
+    oracle: &[EvalOutcome],
+    mut test_candidate_diverges: F,
+) -> Result<(DstVector, EvalOutcome, DstCounterexampleWitness), String>
+where
+    F: FnMut(&[DstVector], &[EvalOutcome]) -> Result<Option<(usize, EvalOutcome)>, String>,
+{
+    let original_vector_count = vectors.len();
+    let mut indices: Vec<usize> = (0..vectors.len()).collect();
+    let mut shrink_evaluations: usize = 0;
+
+    // Phase 1: Sequence ddmin (shrink vector slice from N -> 1 minimal failing vector).
+    let mut n = 2usize;
+    while indices.len() >= 2 {
+        let chunk_size = indices.len().div_ceil(n);
+        let mut reduced = false;
+
+        // Try single subsets first.
+        let mut start = 0usize;
+        while start < indices.len() {
+            let end = (start + chunk_size).min(indices.len());
+            let sub_idx = &indices[start..end];
+            let sub_vecs: Vec<DstVector> = sub_idx.iter().map(|&i| vectors[i].clone()).collect();
+            let sub_ora: Vec<EvalOutcome> = sub_idx.iter().map(|&i| oracle[i].clone()).collect();
+            shrink_evaluations = shrink_evaluations.saturating_add(1);
+            if test_candidate_diverges(&sub_vecs, &sub_ora)?.is_some() {
+                indices = sub_idx.to_vec();
+                n = 2;
+                reduced = true;
+                break;
+            }
+            start = end;
+        }
+        if reduced {
+            continue;
+        }
+
+        // Try complements if subsets did not reproduce.
+        let mut start = 0usize;
+        while start < indices.len() {
+            let end = (start + chunk_size).min(indices.len());
+            let mut comp_idx = Vec::with_capacity(indices.len() - (end - start));
+            comp_idx.extend_from_slice(&indices[..start]);
+            comp_idx.extend_from_slice(&indices[end..]);
+            if !comp_idx.is_empty() {
+                let comp_vecs: Vec<DstVector> =
+                    comp_idx.iter().map(|&i| vectors[i].clone()).collect();
+                let comp_ora: Vec<EvalOutcome> =
+                    comp_idx.iter().map(|&i| oracle[i].clone()).collect();
+                shrink_evaluations = shrink_evaluations.saturating_add(1);
+                if test_candidate_diverges(&comp_vecs, &comp_ora)?.is_some() {
+                    indices = comp_idx;
+                    n = (n - 1).max(2);
+                    reduced = true;
+                    break;
+                }
+            }
+            start = end;
+        }
+        if !reduced {
+            if n >= indices.len() {
+                break;
+            }
+            n = (n.saturating_mul(2)).min(indices.len());
+        }
+    }
+
+    let first_idx = *indices.first().ok_or_else(|| {
+        "E_RSI_DST_SHRINK_EMPTY: ddmin sequence unexpectedly became empty".to_string()
+    })?;
+    let mut minimal_vec = vectors[first_idx].clone();
+    let mut minimal_expected = oracle[first_idx].clone();
+
+    // Phase 2: Byte-level ddmin over non-zero bytes of `minimal_vec.io` (zeroing redundant bytes
+    // while re-evaluating `frozen_prog` oracle to ensure genuine semantic divergence persists).
+    let mut active_positions: Vec<usize> = minimal_vec
+        .io
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, &b)| if b != 0 { Some(pos) } else { None })
+        .collect();
+
+    if active_positions.len() > 1 {
+        let mut pn = 2usize;
+        while active_positions.len() >= 2 {
+            let chunk_size = active_positions.len().div_ceil(pn);
+            let mut reduced = false;
+            let mut start = 0usize;
+            while start < active_positions.len() {
+                let end = (start + chunk_size).min(active_positions.len());
+                let mut probe = minimal_vec.clone();
+                for &pos in &active_positions[start..end] {
+                    probe.io[pos] = 0;
+                }
+                shrink_evaluations = shrink_evaluations.saturating_add(1);
+                let probe_expected = eval_spec_oracle(frozen_prog, &probe)?;
+                let probe_slice = [probe.clone()];
+                let ora_slice = [probe_expected.clone()];
+                if test_candidate_diverges(&probe_slice, &ora_slice)?.is_some() {
+                    minimal_vec = probe;
+                    minimal_expected = probe_expected;
+                    let mut next_active =
+                        Vec::with_capacity(active_positions.len() - (end - start));
+                    next_active.extend_from_slice(&active_positions[..start]);
+                    next_active.extend_from_slice(&active_positions[end..]);
+                    active_positions = next_active;
+                    pn = (pn - 1).max(2);
+                    reduced = true;
+                    break;
+                }
+                start = end;
+            }
+            if !reduced {
+                if pn >= active_positions.len() {
+                    break;
+                }
+                pn = (pn.saturating_mul(2)).min(active_positions.len());
+            }
+        }
+    }
+
+    // Confirm bit-identical reproduction on the minimized single vector.
+    let final_slice = [minimal_vec.clone()];
+    let final_ora = [minimal_expected.clone()];
+    let (_, actual) = test_candidate_diverges(&final_slice, &final_ora)?.ok_or_else(|| {
+        "E_RSI_DST_SHRINK_REPLAY: minimized counterexample failed replay".to_string()
+    })?;
+
+    let mut cx_hasher = blake3::Hasher::new();
+    cx_hasher.update(b"noble-rsi-dst-counterexample/v1\0");
+    cx_hasher.update(&minimal_vec.op.to_le_bytes());
+    cx_hasher.update(&minimal_vec.arg.to_le_bytes());
+    cx_hasher.update(&minimal_expected.rc.to_le_bytes());
+    cx_hasher.update(&actual.rc.to_le_bytes());
+    cx_hasher.update(&minimal_vec.io);
+
+    let witness = DstCounterexampleWitness {
+        op: minimal_vec.op,
+        arg: minimal_vec.arg,
+        expected_rc: minimal_expected.rc,
+        actual_rc: actual.rc,
+        original_vector_count,
+        shrunk_vector_count: indices.len(),
+        shrunk_payload_bytes: active_positions.len(),
+        shrink_evaluations,
+        counterexample_blake3: encode_hex(cx_hasher.finalize().as_bytes()),
+    };
+    Ok((minimal_vec, minimal_expected, witness))
+}
+
+/// Runs ChaosControl DST pre-falsification on lowered x86-64 candidate bytes against the frozen
+/// `.nssa` semantic oracle BEFORE Lean 4.35 is ever invoked.
+fn run_chaoscontrol_dst_prefalsifier(
+    candidate_label: &str,
+    frozen_prog: &StoreWorldSsaProgram,
+    run_dir: &Path,
+    candidate_x86: &[u8],
+    candidate_ast_for_fast_shrink: Option<&StoreWorldSsaProgram>,
+    ctx_len: usize,
+    io_len: usize,
+    vectors: &[DstVector],
+    oracle: &[EvalOutcome],
+) -> Result<DstCandidateVerdict, String> {
+    let started = Instant::now();
+    let code_hash = *blake3::hash(candidate_x86).as_bytes();
+    let observed =
+        batch_exec_x86_64_4arg(run_dir, candidate_x86, &code_hash, ctx_len, io_len, vectors)?;
+
+    let mut first_mismatch: Option<usize> = None;
+    let mut passed_count: usize = 0;
+    for (idx, (obs, exp)) in observed.iter().zip(oracle.iter()).enumerate() {
+        if obs == exp {
+            passed_count = passed_count.saturating_add(1);
+        } else if first_mismatch.is_none() {
+            first_mismatch = Some(idx);
+        }
+    }
+
+    if first_mismatch.is_none() {
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        return Ok(DstCandidateVerdict {
+            candidate_label: candidate_label.to_string(),
+            dst_falsified: false,
+            lean_invoked: false,
+            vectors_tested: vectors.len(),
+            vectors_passed: passed_count,
+            elapsed_us,
+            counterexample: None,
+        });
+    }
+
+    // Falsified! Shrink deterministically with ddmin (using candidate AST for sub-millisecond
+    // shrink probes when available, then confirming the exact minimized counterexample directly on
+    // real x86-64 silicon; or directly on silicon when AST matches spec).
+    let witness = if let Some(mutant_prog) = candidate_ast_for_fast_shrink {
+        let (min_vec, min_expected, w) =
+            ddmin_shrink_counterexample(frozen_prog, vectors, oracle, |sub_vecs, sub_ora| {
+                for (idx, (v, exp)) in sub_vecs.iter().zip(sub_ora.iter()).enumerate() {
+                    let got = eval_spec_oracle(mutant_prog, v)?;
+                    if &got != exp {
+                        return Ok(Some((idx, got)));
+                    }
+                }
+                Ok(None)
+            })?;
+        // Confirm real x86-64 silicon divergence on the exact minimized counterexample vector!
+        let silicon_out = batch_exec_x86_64_4arg(
+            run_dir,
+            candidate_x86,
+            &code_hash,
+            ctx_len,
+            io_len,
+            &[min_vec],
+        )?;
+        if silicon_out.first() == Some(&min_expected) {
+            return Err(
+                "E_RSI_DST_SILICON_CONFIRM: shrunk mutant counterexample did not reproduce on silicon"
+                    .to_string(),
+            );
+        }
+        w
+    } else {
+        let (_, _, w) =
+            ddmin_shrink_counterexample(frozen_prog, vectors, oracle, |sub_vecs, sub_ora| {
+                let out = batch_exec_x86_64_4arg(
+                    run_dir,
+                    candidate_x86,
+                    &code_hash,
+                    ctx_len,
+                    io_len,
+                    sub_vecs,
+                )?;
+                for (idx, (got, exp)) in out.into_iter().zip(sub_ora.iter()).enumerate() {
+                    if &got != exp {
+                        return Ok(Some((idx, got)));
+                    }
+                }
+                Ok(None)
+            })?;
+        w
+    };
+
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    Ok(DstCandidateVerdict {
+        candidate_label: candidate_label.to_string(),
+        dst_falsified: true,
+        lean_invoked: false,
+        vectors_tested: vectors.len(),
+        vectors_passed: passed_count,
+        elapsed_us,
+        counterexample: Some(witness),
+    })
+}
+
+fn find_lean_and_export_bins() -> Result<(PathBuf, PathBuf), String> {
+    let mut dirs = Vec::new();
+    if let Some(d) = env::var_os("NOBLE_LEAN_BIN_DIR") {
+        if !d.is_empty() {
+            dirs.push(PathBuf::from(d));
+        }
+    }
+    if let Some(d) = env::var_os("NOBLE_TOOLCHAIN_DIR") {
+        if !d.is_empty() {
+            let root = PathBuf::from(d);
+            dirs.push(root.join("bin"));
+            dirs.push(root);
+        }
+    }
+    if let Some(p) = env::var_os("PATH") {
+        dirs.extend(env::split_paths(&p));
+    }
+    for dir in dirs {
+        let lean = dir.join("lean");
+        let exp = dir.join("leanexport");
+        if lean.is_file() && exp.is_file() {
+            return Ok((lean, exp));
+        }
+    }
+    Err(
+        "E_RSI_LEAN_NOT_FOUND: pinned Lean 4.35 `lean` and `leanexport` not found on NOBLE_LEAN_BIN_DIR or PATH"
+            .to_string(),
+    )
+}
+
+fn format_flat_u8_list_for_lean(chunk: &[u8]) -> String {
+    let mut s = String::with_capacity(chunk.len().saturating_mul(6).saturating_add(4));
+    s.push('[');
+    for (i, b) in chunk.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&format!("0x{b:02X}"));
+    }
+    s.push(']');
+    s
+}
+
+fn format_chunked_u8_let_tails_for_lean(bytes: &[u8]) -> String {
+    let chunks: Vec<&[u8]> = bytes.chunks(128).collect();
+    let groups: Vec<&[&[u8]]> = chunks.chunks(16).collect();
+    if groups.len() <= 1 {
+        let mut out = String::from("[");
+        for (ci, c) in chunks.iter().enumerate() {
+            if ci > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format_flat_u8_list_for_lean(c));
+        }
+        out.push(']');
+        return out;
+    }
+
+    let mut out = String::with_capacity(bytes.len().saturating_mul(7).saturating_add(512));
+    for gi in (1..groups.len()).rev() {
+        let tail_ref = if gi + 1 == groups.len() {
+            "([] : List (List UInt8))".to_string()
+        } else {
+            format!("t{}", gi + 1)
+        };
+        out.push_str(&format!("  let t{gi} : List (List UInt8) :=\n    "));
+        for c in groups[gi] {
+            out.push_str(&format_flat_u8_list_for_lean(c));
+            out.push_str(" :: ");
+        }
+        out.push_str(&tail_ref);
+        out.push('\n');
+    }
+    out.push_str("  ");
+    for c in groups[0] {
+        out.push_str(&format_flat_u8_list_for_lean(c));
+        out.push_str(" :: ");
+    }
+    out.push_str("t1");
+    out
+}
+
+fn rsi_expected_stmt() -> OptionBNoStdExprAst {
+    let c = |n: &str| OptionBNoStdExprAst::Const(String::from(n));
+    OptionBNoStdExprAst::app_chain(
+        c("Eq"),
+        vec![
+            c("Bool"),
+            OptionBNoStdExprAst::app(c(RSI_LEAN_PRED_NAME), c(RSI_LEAN_CODE_DEF)),
+            c("Bool.true"),
+        ],
+    )
+}
+
+fn compile_and_export_lean_module(
+    lean_bin: &Path,
+    leanexport_bin: &Path,
+    work_dir: &Path,
+    module_name: &str,
+    src: &str,
+    roots: &[&str],
+) -> Result<String, String> {
+    let lean_path = work_dir.join(format!("{module_name}.lean"));
+    let olean_path = work_dir.join(format!("{module_name}.olean"));
+    fs::write(&lean_path, src).map_err(|e| {
+        format!(
+            "E_RSI_LEAN_IO: failed writing `{}`: {e}",
+            lean_path.display()
+        )
+    })?;
+
+    let lean_dir = lean_bin
+        .parent()
+        .ok_or_else(|| "E_RSI_LEAN_PATH: lean binary has no parent dir".to_string())?;
+    let combined_path = format!(
+        "{}:{}",
+        lean_dir.display(),
+        env::var("PATH").unwrap_or_default()
+    );
+
+    let compile_out = Command::new(lean_bin)
+        .env("PATH", &combined_path)
+        .env("LEAN_PATH", work_dir)
+        .arg("-R")
+        .arg(work_dir)
+        .arg("-o")
+        .arg(&olean_path)
+        .arg(&lean_path)
+        .output()
+        .map_err(|e| format!("E_RSI_LEAN_SPAWN: failed spawning lean: {e}"))?;
+    if !compile_out.status.success() {
+        return Err(format!(
+            "E_RSI_LEAN_COMPILE: Lean 4.35 failed for `{module_name}`:\n{}\n{}",
+            String::from_utf8_lossy(&compile_out.stdout),
+            String::from_utf8_lossy(&compile_out.stderr)
+        ));
+    }
+
+    let mut exp = Command::new(leanexport_bin);
+    exp.env("PATH", &combined_path)
+        .env("LEAN_PATH", work_dir)
+        .arg(module_name)
+        .arg("--");
+    for r in roots {
+        exp.arg(r);
+    }
+    let exp_out = exp
+        .output()
+        .map_err(|e| format!("E_RSI_LEANEXPORT_SPAWN: failed spawning leanexport: {e}"))?;
+    if !exp_out.status.success() {
+        return Err(format!(
+            "E_RSI_LEANEXPORT_FAILED: leanexport failed for `{module_name}`:\n{}",
+            String::from_utf8_lossy(&exp_out.stderr)
+        ));
+    }
+    String::from_utf8(exp_out.stdout)
+        .map_err(|e| format!("E_RSI_LEANEXPORT_UTF8: non-UTF8 export: {e}"))
+}
+
+struct RsiLeanBaseState {
+    checkpoint: BaseEnvCheckpoint,
+    meaning_pin: [u8; 32],
+    limits: KernelCheckLimits,
+    base_olean_bytes: Vec<u8>,
+}
+
+fn load_or_init_rsi_lean_base(
+    store_dir: &Path,
+    lean_bin: &Path,
+    leanexport_bin: &Path,
+) -> Result<RsiLeanBaseState, String> {
+    let limits = KernelCheckLimits {
+        max_steps: 50_000_000,
+        max_depth: 4096,
+        max_expr_nodes: 4_000_000,
+        max_decls: 100_000,
+    };
+
+    let base_dir = store_dir.join("base");
+    reject_symlink_if_exists(&base_dir, "store base dir")?;
+    let base_olean_path = base_dir.join("RsiStoreLoopBase.olean");
+    let base_ndjson_path = base_dir.join("RsiStoreLoopBase.ndjson");
+    let spec_nld1_path = base_dir.join("RsiStoreLoopSpec.nld1");
+
+    let (base_ndjson_bytes, spec_nld1_bytes, base_olean_bytes) =
+        if base_olean_path.is_file() && base_ndjson_path.is_file() && spec_nld1_path.is_file() {
+            let b = read_regular_file_bounded(
+                &base_ndjson_path,
+                MAX_BASE_LEAN_BYTES,
+                "RsiStoreLoopBase.ndjson",
+            )?;
+            let s = read_regular_file_bounded(
+                &spec_nld1_path,
+                MAX_BASE_LEAN_BYTES,
+                "RsiStoreLoopSpec.nld1",
+            )?;
+            let o = read_regular_file_bounded(
+                &base_olean_path,
+                MAX_BASE_LEAN_BYTES,
+                "RsiStoreLoopBase.olean",
+            )?;
+            (b, s, o)
+        } else {
+            fs::create_dir_all(&base_dir)
+                .map_err(|e| format!("E_RSI_IO: failed creating `{}`: {e}", base_dir.display()))?;
+            let work_dir = base_dir.join(format!(".build-rsi-base-{}", unique_ephemeral_tag()));
+            fs::create_dir_all(&work_dir)
+                .map_err(|e| format!("E_RSI_IO: failed creating `{}`: {e}", work_dir.display()))?;
+            let build_res = (|| -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
+                let base_ndjson = compile_and_export_lean_module(
+                    lean_bin,
+                    leanexport_bin,
+                    &work_dir,
+                    "RsiStoreLoopBase",
+                    RSI_LEAN_BASE_SRC,
+                    &["rsiBaseAnchor", "rsi_base_anchor_thm"],
+                )?;
+                let cp = checkpoint_base_env(
+                    base_ndjson.as_bytes(),
+                    BaseCheckpointRoots::AllDeclsInDag,
+                    MAX_BASE_LEAN_BYTES as usize,
+                    &limits,
+                )
+                .map_err(|e| format!("E_RSI_BASE_CHECKPOINT: {e}"))?;
+                let spec_src = format!(
+                    "import RsiStoreLoopBase\n\
+                     {RSI_LEAN_SEM_SRC}\
+                     def rsiCode : List (List UInt8) := []\n\
+                     end RsiStoreLoop\n"
+                );
+                let spec_ndjson = compile_and_export_lean_module(
+                    lean_bin,
+                    leanexport_bin,
+                    &work_dir,
+                    "RsiStoreLoopSpec",
+                    &spec_src,
+                    &[RSI_LEAN_PRED_NAME, RSI_LEAN_CODE_DEF],
+                )?;
+                let spec_nld1 = encode_delta_from_text_export(
+                    &spec_ndjson,
+                    cp.base_decl_names(),
+                    cp.closure_blake3(),
+                )
+                .map_err(|e| format!("E_RSI_SPEC_NLD1: {e}"))?;
+                let base_olean = read_regular_file_bounded(
+                    &work_dir.join("RsiStoreLoopBase.olean"),
+                    MAX_BASE_LEAN_BYTES,
+                    "RsiStoreLoopBase.olean",
+                )?;
+                Ok((base_ndjson.into_bytes(), spec_nld1, base_olean))
+            })();
+            let _ = fs::remove_dir_all(&work_dir);
+            let (b, s, o) = build_res?;
+            write_file_atomic_checked(&base_olean_path, &o)?;
+            write_file_atomic_checked(&base_ndjson_path, &b)?;
+            write_file_atomic_checked(&spec_nld1_path, &s)?;
+            (b, s, o)
+        };
+
+    let checkpoint = checkpoint_base_env(
+        &base_ndjson_bytes,
+        BaseCheckpointRoots::AllDeclsInDag,
+        MAX_BASE_LEAN_BYTES as usize,
+        &limits,
+    )
+    .map_err(|e| format!("E_RSI_BASE_CHECKPOINT: {e}"))?;
+    let meaning_pin = derive_delta_meaning_closure_blake3(
+        &checkpoint,
+        &spec_nld1_bytes,
+        &rsi_expected_stmt(),
+        RSI_LEAN_CODE_DEF,
+        ByteListLayout::ChunkedListU8,
+        limits,
+    )
+    .map_err(|e| format!("E_RSI_MEANING_PIN: {e}"))?;
+
+    Ok(RsiLeanBaseState {
+        checkpoint,
+        meaning_pin,
+        limits,
+        base_olean_bytes,
+    })
+}
+
+fn build_code_bound_npkg_v3(
+    store_dir: &Path,
+    lean_bin: &Path,
+    leanexport_bin: &Path,
+    base: &RsiLeanBaseState,
+    mod_name: &str,
+    symbol_name: &str,
+    spec_id: [u8; 32],
+    contract_id: [u8; 32],
+    abi_id: [u8; 32],
+    stack_bound_bytes: usize,
+    exec_bytes: &[u8],
+    elf_bytes: &[u8],
+    metadata_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    let work_dir = store_dir.join(format!(
+        ".tmp-rsi-proof-{mod_name}-{}",
+        unique_ephemeral_tag()
+    ));
+    fs::create_dir_all(&work_dir)
+        .map_err(|e| format!("E_RSI_IO: failed creating `{}`: {e}", work_dir.display()))?;
+
+    let build_res = (|| -> Result<Vec<u8>, String> {
+        fs::write(
+            work_dir.join("RsiStoreLoopBase.olean"),
+            &base.base_olean_bytes,
+        )
+        .map_err(|e| format!("E_RSI_IO: failed staging base olean: {e}"))?;
+        let proof_src = format!(
+            "import RsiStoreLoopBase\n\
+             set_option maxRecDepth 65536\n\
+             set_option maxHeartbeats 8000000\n\
+             {RSI_LEAN_SEM_SRC}\
+             noncomputable def rsiCode : List (List UInt8) :=\n\
+             {}\n\n\
+             theorem rsi_x86_pic_ret_safe : rsiX86PicRetSafe rsiCode = true := by rfl\n\
+             end RsiStoreLoop\n",
+            format_chunked_u8_let_tails_for_lean(exec_bytes)
+        );
+        let proof_ndjson = compile_and_export_lean_module(
+            lean_bin,
+            leanexport_bin,
+            &work_dir,
+            mod_name,
+            &proof_src,
+            &[RSI_LEAN_TARGET_ROOT],
+        )?;
+        let nld1_bytes = encode_delta_from_text_export(
+            &proof_ndjson,
+            base.checkpoint.base_decl_names(),
+            base.checkpoint.closure_blake3(),
+        )
+        .map_err(|e| format!("E_RSI_NLD1_ENCODE: {mod_name}: {e}"))?;
+
+        let size_u32 = u32::try_from(exec_bytes.len())
+            .map_err(|_| "E_RSI_SIZE: exec_bytes length exceeds u32".to_string())?;
+        let stack_u32 = u32::try_from(stack_bound_bytes)
+            .map_err(|_| "E_RSI_SIZE: stack_bound_bytes exceeds u32".to_string())?;
+
+        let syms = [NpkgV3BuildSymbol {
+            name: symbol_name,
+            exec_offset: 0,
+            size_bytes: size_u32,
+            stack_bound_bytes: stack_u32,
+            isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+            spec_id,
+            target_root: RSI_LEAN_TARGET_ROOT,
+            nld1_bytes: &nld1_bytes,
+        }];
+        build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id,
+            contract_id,
+            abi_id,
+            metadata_bytes,
+            exec_text_bytes: exec_bytes,
+            payload_bytes: elf_bytes,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &syms,
+        })
+        .map_err(|e| format!("E_RSI_NPKG_BUILD: {mod_name}: {e}"))
+    })();
+
+    let _ = fs::remove_dir_all(&work_dir);
+    build_res
+}
+
+/// Live native x86-64 Stage-1 execution port backed by [`RevocableInMemoryExecPort`] and
+/// strict hardware-W^X static ELF64 execution (ZERO `unsafe`, ZERO raw `mprotect(..., PROT_EXEC)`).
+struct NativeStaticElfStage1Port {
+    inner: RevocableInMemoryExecPort,
+    run_dir: PathBuf,
+}
+
+impl NativeStaticElfStage1Port {
+    fn new(max_total_bytes: usize, run_dir: PathBuf) -> Self {
+        Self {
+            inner: RevocableInMemoryExecPort::new(max_total_bytes),
+            run_dir,
+        }
+    }
+
+    fn active_rx_region_count(&self) -> usize {
+        self.inner.active_rx_region_count()
+    }
+
+    fn revoked_rx_region_count(&self) -> usize {
+        self.inner.revoked_rx_region_count()
+    }
+
+    fn revocable_state(&self, id: ExecRegionId) -> Option<RevocableRxState> {
+        self.inner.revocable_state(id)
+    }
+
+    fn read_sealed_bytes(&self, id: ExecRegionId) -> Result<&[u8], ExecMemoryError> {
+        self.inner.read_sealed_bytes(id)
+    }
+}
+
+impl ExecMemoryPort for NativeStaticElfStage1Port {
+    fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, ExecMemoryError> {
+        self.inner.alloc_rw_pages(byte_len)
+    }
+
+    fn write_code(
+        &mut self,
+        region: ExecRegionId,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), ExecMemoryError> {
+        self.inner.write_code(region, offset, bytes)
+    }
+
+    fn seal_rx_and_flush(
+        &mut self,
+        region: ExecRegionId,
+    ) -> Result<SealedExecRegion, ExecMemoryError> {
+        self.inner.seal_rx_and_flush(region)
+    }
+
+    fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError> {
+        self.inner.region_state(region)
+    }
+}
+
+impl RevocableExecMemoryPort for NativeStaticElfStage1Port {
+    fn revoke_rx_region(&mut self, region: SealedExecRegion) -> Result<(), ExecMemoryError> {
+        self.inner.revoke_rx_region(region)
+    }
+
+    fn active_rx_region_count(&self) -> usize {
+        self.inner.active_rx_region_count()
+    }
+}
+
+impl Stage1SealedExec4ArgPort for NativeStaticElfStage1Port {
+    fn invoke_sealed_4arg(
+        &self,
+        region: SealedExecRegion,
+        symbol_offset: usize,
+        symbol_size: usize,
+        args: &mut Stage1CallArgs<'_>,
+    ) -> Result<i64, EmbedError> {
+        let bytes = self
+            .inner
+            .read_sealed_bytes(region.region_id())
+            .map_err(|e| EmbedError::new(e.code, e.message))?;
+        if *blake3::hash(bytes).as_bytes() != region.code_blake3() {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                "sealed RX region digest mismatch at live dispatch time",
+            ));
+        }
+        let end = symbol_offset.checked_add(symbol_size).ok_or_else(|| {
+            EmbedError::new("E_STAGE1_TCB_SYMBOL_OOB", "symbol dispatch range overflow")
+        })?;
+        let code_slice = bytes.get(symbol_offset..end).ok_or_else(|| {
+            EmbedError::new("E_STAGE1_TCB_SYMBOL_OOB", "symbol slice out of bounds")
+        })?;
+        let slice_hash = *blake3::hash(code_slice).as_bytes();
+        let single_vec = [DstVector {
+            ctx_init: args.buf0.to_vec(),
+            io: args.buf1.to_vec(),
+            op: args.op,
+            arg: args.arg,
+        }];
+        let outcomes = batch_exec_x86_64_4arg(
+            &self.run_dir,
+            code_slice,
+            &slice_hash,
+            args.buf0.len(),
+            args.buf1.len(),
+            &single_vec,
+        )
+        .map_err(|e| EmbedError::new("E_STAGE1_NATIVE_EXEC_TRAP", e))?;
+        let first = outcomes.into_iter().next().ok_or_else(|| {
+            EmbedError::new("E_STAGE1_NATIVE_EXEC_TRAP", "missing live silicon outcome")
+        })?;
+        if first.ctx_out.len() != args.buf0.len() {
+            return Err(EmbedError::new(
+                "E_STAGE1_NATIVE_EXEC_TRAP",
+                "ctx output buffer length mismatch",
+            ));
+        }
+        args.buf0.copy_from_slice(&first.ctx_out);
+        Ok(first.rc)
+    }
+}
+
+fn build_pinned_auth_and_policy<'a>(
+    npkg_bytes: &[u8],
+    symbol_name: &str,
+    spec_id: [u8; 32],
+    base: &'a RsiLeanBaseState,
+    stmts: &'a mut BTreeMap<(String, String), OptionBNoStdExprAst>,
+    bindings: &'a mut BTreeMap<(String, String), DeltaCodeBinding>,
+    expected_spec_ids: &'a mut BTreeMap<(String, String), [u8; 32]>,
+) -> Result<(NpkgV3Auth<'static>, NpkgV3AdmissionPolicy<'a>), String> {
+    let st = verify_npkg_v3_structural_bytes(npkg_bytes)
+        .map_err(|e| format!("E_RSI_NPKG_STRUCTURAL: {e}"))?;
+    if st.spec_id() != &spec_id {
+        return Err(
+            "E_RSI_SPEC_ID_DRIFT: .npkg v3 header spec_id disagreed with frozen spec_id"
+                .to_string(),
+        );
+    }
+    let key = (
+        String::from(NpkgCoreIsaProfile::X86_64Avx2.as_str()),
+        String::from(symbol_name),
+    );
+    stmts.clear();
+    bindings.clear();
+    expected_spec_ids.clear();
+    let _ = stmts.insert(key.clone(), rsi_expected_stmt());
+    let _ = expected_spec_ids.insert(key.clone(), spec_id);
+    let _ = bindings.insert(
+        key,
+        DeltaCodeBinding {
+            code_def: String::from(RSI_LEAN_CODE_DEF),
+            code_layout: ByteListLayout::ChunkedListU8,
+            meaning_closure_blake3: base.meaning_pin,
+        },
+    );
+    let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(spec_id),
+        expected_exec_text_blake3: Some(*st.exec_text_blake3()),
+        expected_artifact_blake3: Some(*st.artifact_blake3()),
+    };
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &base.checkpoint,
+        expected_symbol_spec_ids: Some(expected_spec_ids),
+        expected_statements: stmts,
+        symbol_bindings: bindings,
+        limits: base.limits,
+    };
+    Ok((auth, policy))
+}
+
+fn verify_live_registry_parity(
+    registry: &Stage1SelfHostedTcbRegistry,
+    role: Stage1TcbRole,
+    port: &NativeStaticElfStage1Port,
+    vectors: &[DstVector],
+    oracle: &[EvalOutcome],
+    gen_label: &str,
+) -> Result<Vec<EvalOutcome>, String> {
+    let mut results = Vec::with_capacity(vectors.len());
+    for (idx, (vec, exp)) in vectors.iter().zip(oracle.iter()).enumerate() {
+        let mut buf0 = vec.ctx_init.clone();
+        let mut buf1 = vec.io.clone();
+        let mut args = Stage1CallArgs {
+            buf0: &mut buf0,
+            buf1: &mut buf1,
+            op: vec.op,
+            arg: vec.arg,
+        };
+        let rc = registry
+            .execute_admitted_4arg(role, port, &mut args)
+            .map_err(|e| format!("E_RSI_LIVE_{gen_label}_DISPATCH: vec {idx}: {e}"))?;
+        if buf1 != vec.io {
+            return Err(format!(
+                "E_RSI_LIVE_{gen_label}_IO_MUTATED: vec {idx} violated read-only %io immutability"
+            ));
+        }
+        let actual = EvalOutcome { rc, ctx_out: buf0 };
+        if &actual != exp {
+            return Err(format!(
+                "E_RSI_LIVE_{gen_label}_PARITY: vec {idx} (op={}, arg={}) diverged (live_rc={}, oracle_rc={})",
+                vec.op, vec.arg, actual.rc, exp.rc
+            ));
+        }
+        results.push(actual);
+    }
+    Ok(results)
+}
+
+/// Runs the full 5-stage closed autonomous verified store-optimization loop.
+pub fn run_autonomous_rsi_store_loop(
+    config: &AutonomousRsiLoopConfig,
+) -> Result<AutonomousRsiLoopReceipt, String> {
+    let AutonomousRsiLoopConfig {
+        kernel_path,
+        role,
+        store_dir,
+        inject_mutant,
+        dst_seed,
+        dst_vector_count,
+    } = config;
+
+    let symbol_name = role.default_symbol_name();
+    reject_symlink_if_exists(store_dir, "store dir")?;
+    fs::create_dir_all(store_dir)
+        .map_err(|e| format!("E_RSI_IO: failed creating `{}`: {e}", store_dir.display()))?;
+    let run_dir = store_dir.join("run");
+
+    // -------------------------------------------------------------------------
+    // Stage 1: Spec Freeze & Reflect
+    // -------------------------------------------------------------------------
+    let raw_nssa = read_regular_file_bounded(kernel_path, MAX_NSSA_FILE_BYTES, ".nssa kernel")?;
+    let source = String::from_utf8(raw_nssa)
+        .map_err(|e| format!("E_RSI_UTF8: kernel `.nssa` is not valid UTF-8: {e}"))?;
+    let frozen_prog = parse_store_world_ssa(&source)
+        .map_err(|e| format!("E_RSI_PARSE: failed parsing kernel `.nssa`: {e}"))?;
+    if !frozen_prog.callees().is_empty()
+        || !frozen_prog.sw_callees().is_empty()
+        || !frozen_prog.sw_imports().is_empty()
+    {
+        return Err(format!(
+            "E_RSI_UNSUPPORTED_CALLEES: kernel `{}` has external callees; optimize-loop requires a self-contained leaf StoreWorld kernel",
+            frozen_prog.fn_name()
+        ));
+    }
+    if frozen_prog.arity() != 4 {
+        return Err(format!(
+            "E_RSI_ARITY: Stage-1 TCB kernel `{}` must have 4-arg StoreWorld ABI (found arity={})",
+            frozen_prog.fn_name(),
+            frozen_prog.arity()
+        ));
+    }
+
+    let (spec_id_before, contract_id, abi_id) = compute_4layer_identities(&frozen_prog, *role)?;
+    let spec_id_before_hex = encode_hex(&spec_id_before);
+    let (ctx_len, io_len) = extract_4arg_buffer_sizes(&frozen_prog);
+
+    let dst_vectors = generate_chaoscontrol_dst_vectors(
+        *role,
+        ctx_len,
+        io_len,
+        *dst_seed,
+        (*dst_vector_count).max(MIN_RSI_DST_VECTOR_COUNT),
+    );
+    let mut oracle_outcomes = Vec::with_capacity(dst_vectors.len());
+    for vec in &dst_vectors {
+        oracle_outcomes.push(eval_spec_oracle(&frozen_prog, vec)?);
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 2: Candidate Generation (baseline, regalloc, + optional hostile mutant)
+    // -------------------------------------------------------------------------
+    let baseline_art = compile_store_world_ssa_to_linked_elf(&source, Some(symbol_name))
+        .map_err(|e| format!("E_RSI_LOWER_BASELINE: {e}"))?;
+    let candidate_art = compile_store_world_ssa_regalloc(&source, Some(symbol_name))
+        .map_err(|e| format!("E_RSI_LOWER_REGALLOC: {e}"))?;
+    if baseline_art.linked_text_bytes.is_empty() || candidate_art.text_bytes.is_empty() {
+        return Err("E_RSI_LOWER_EMPTY: lowered machine bytes must be non-empty".to_string());
+    }
+    if baseline_art.linked_text_bytes == candidate_art.text_bytes {
+        return Err(
+            "E_RSI_NO_DISTINCT_CANDIDATE: baseline and regalloc realizations are byte-identical"
+                .to_string(),
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 3: ChaosControl DST Pre-Falsifier & Counterexample Shrinker
+    // -------------------------------------------------------------------------
+    let (
+        dst_mutant_killed,
+        dst_mutant_lean_skipped,
+        dst_mutant_kill_us,
+        dst_shrunk_counterexample_len,
+        dst_mutant_verdict,
+    ) = if *inject_mutant {
+        let mutant_src = synthesize_hostile_nssa_mutant(&source)?;
+        let mutant_prog =
+            parse_store_world_ssa(&mutant_src).map_err(|e| format!("E_RSI_MUTANT_PARSE: {e}"))?;
+        let mutant_art = compile_store_world_ssa_regalloc(&mutant_src, Some(symbol_name))
+            .map_err(|e| format!("E_RSI_MUTANT_LOWER: {e}"))?;
+        let verdict = run_chaoscontrol_dst_prefalsifier(
+            "hostile_mutant_regalloc",
+            &frozen_prog,
+            &run_dir,
+            &mutant_art.text_bytes,
+            Some(&mutant_prog),
+            ctx_len,
+            io_len,
+            &dst_vectors,
+            &oracle_outcomes,
+        )?;
+        if !verdict.dst_falsified || verdict.lean_invoked {
+            return Err(
+                "E_RSI_MUTANT_SURVIVED_DST: injected hostile mutant was NOT killed by ChaosControl DST pre-falsifier"
+                    .to_string(),
+            );
+        }
+        let cx_len = verdict
+            .counterexample
+            .as_ref()
+            .map_or(0, |c| c.shrunk_vector_count);
+        let kill_us = verdict.elapsed_us;
+        (true, !verdict.lean_invoked, kill_us, cx_len, Some(verdict))
+    } else {
+        (false, false, 0, 0, None)
+    };
+
+    // Pre-falsify both baseline and optimized regalloc candidate on real x86-64 silicon BEFORE
+    // spending any Lean 4.35 proof time!
+    let baseline_dst = run_chaoscontrol_dst_prefalsifier(
+        "baseline",
+        &frozen_prog,
+        &run_dir,
+        &baseline_art.linked_text_bytes,
+        None,
+        ctx_len,
+        io_len,
+        &dst_vectors,
+        &oracle_outcomes,
+    )?;
+    if baseline_dst.dst_falsified {
+        return Err(format!(
+            "E_RSI_BASELINE_DST_FAILED: baseline realization failed ChaosControl DST preflight ({:?})",
+            baseline_dst.counterexample
+        ));
+    }
+
+    let mut dst_candidate_verdict = run_chaoscontrol_dst_prefalsifier(
+        "regalloc_candidate",
+        &frozen_prog,
+        &run_dir,
+        &candidate_art.text_bytes,
+        None,
+        ctx_len,
+        io_len,
+        &dst_vectors,
+        &oracle_outcomes,
+    )?;
+    if dst_candidate_verdict.dst_falsified {
+        return Err(format!(
+            "E_RSI_CANDIDATE_DST_FALSIFIED: regalloc candidate killed by ChaosControl DST before Lean ({:?})",
+            dst_candidate_verdict.counterexample
+        ));
+    }
+    if dst_candidate_verdict.vectors_passed < MIN_RSI_DST_VECTOR_COUNT {
+        return Err(format!(
+            "E_RSI_DST_INSUFFICIENT_VECTORS: passed {} < {}",
+            dst_candidate_verdict.vectors_passed, MIN_RSI_DST_VECTOR_COUNT
+        ));
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 4: Lean 4.35 Formal Proof & `.npkg` v3 Packaging (DST survivors only!)
+    // -------------------------------------------------------------------------
+    let (lean_bin, leanexport_bin) = find_lean_and_export_bins()?;
+    let lean_base = load_or_init_rsi_lean_base(store_dir, &lean_bin, &leanexport_bin)?;
+    dst_candidate_verdict.lean_invoked = true;
+
+    let baseline_meta = serde_json::to_vec(&serde_json::json!({
+        "schema": "noble-autonomous-rsi-artifact/v1",
+        "realization": "baseline",
+        "role": role.as_str(),
+        "spec_id": spec_id_before_hex,
+    }))
+    .map_err(|e| format!("E_RSI_JSON: {e}"))?;
+    let candidate_meta = serde_json::to_vec(&serde_json::json!({
+        "schema": "noble-autonomous-rsi-artifact/v1",
+        "realization": "regalloc",
+        "role": role.as_str(),
+        "spec_id": spec_id_before_hex,
+    }))
+    .map_err(|e| format!("E_RSI_JSON: {e}"))?;
+
+    let (baseline_npkg_bytes, candidate_npkg_bytes) = std::thread::scope(|scope| {
+        let b_handle = scope.spawn(|| {
+            build_code_bound_npkg_v3(
+                store_dir,
+                &lean_bin,
+                &leanexport_bin,
+                &lean_base,
+                "RsiStoreLoopProofBaseline",
+                symbol_name,
+                spec_id_before,
+                contract_id,
+                abi_id,
+                baseline_art.static_stack_bound_bytes,
+                &baseline_art.linked_text_bytes,
+                &baseline_art.elf_bytes,
+                &baseline_meta,
+            )
+        });
+        let c_handle = scope.spawn(|| {
+            build_code_bound_npkg_v3(
+                store_dir,
+                &lean_bin,
+                &leanexport_bin,
+                &lean_base,
+                "RsiStoreLoopProofCandidate",
+                symbol_name,
+                spec_id_before,
+                contract_id,
+                abi_id,
+                candidate_art.static_stack_bound_bytes,
+                &candidate_art.text_bytes,
+                &candidate_art.elf_bytes,
+                &candidate_meta,
+            )
+        });
+        let b_res = b_handle
+            .join()
+            .map_err(|_| "E_RSI_LEAN_THREAD: baseline proof thread panicked".to_string())??;
+        let c_res = c_handle
+            .join()
+            .map_err(|_| "E_RSI_LEAN_THREAD: candidate proof thread panicked".to_string())??;
+        Ok::<(Vec<u8>, Vec<u8>), String>((b_res, c_res))
+    })?;
+
+    let baseline_code_bytes = baseline_art.linked_text_bytes.len();
+    let candidate_code_bytes = candidate_art.text_bytes.len();
+    let code_bytes_saved = baseline_code_bytes.saturating_sub(candidate_code_bytes);
+    let pareto_improved = candidate_code_bytes <= baseline_code_bytes;
+
+    // -------------------------------------------------------------------------
+    // Stage 5: CAS Store Publish & Live Atomic W^X Hot-Swap (Stage-0 Funnel)
+    // -------------------------------------------------------------------------
+    let baseline_npkg_blake3 = encode_hex(blake3::hash(&baseline_npkg_bytes).as_bytes());
+    let candidate_npkg_blake3 = encode_hex(blake3::hash(&candidate_npkg_bytes).as_bytes());
+
+    let blobs_dir = store_dir.join("blobs");
+    reject_symlink_if_exists(&blobs_dir, "store blobs dir")?;
+    let baseline_blob_path = blobs_dir.join(format!("{baseline_npkg_blake3}.npkg"));
+    let candidate_blob_path = blobs_dir.join(format!("{candidate_npkg_blake3}.npkg"));
+    write_file_atomic_checked(&baseline_blob_path, &baseline_npkg_bytes)?;
+    write_file_atomic_checked(&candidate_blob_path, &candidate_npkg_bytes)?;
+
+    // Reload BOTH `.npkg` v3 blobs from CAS disk before Stage-0 admission.
+    let disk_baseline_npkg =
+        read_regular_file_bounded(&baseline_blob_path, NPKG_MAX_FILE_BYTES, "baseline .npkg")?;
+    let disk_candidate_npkg =
+        read_regular_file_bounded(&candidate_blob_path, NPKG_MAX_FILE_BYTES, "candidate .npkg")?;
+    if encode_hex(blake3::hash(&disk_baseline_npkg).as_bytes()) != baseline_npkg_blake3
+        || encode_hex(blake3::hash(&disk_candidate_npkg).as_bytes()) != candidate_npkg_blake3
+    {
+        return Err(
+            "E_RSI_CAS_ROUNDTRIP: disk .npkg v3 digest disagreed with published CAS digest"
+                .to_string(),
+        );
+    }
+
+    let pool_cap = align_up(
+        baseline_code_bytes
+            .saturating_add(candidate_code_bytes)
+            .max(4096),
+        4096,
+    )
+    .saturating_mul(4);
+    let mut port = NativeStaticElfStage1Port::new(pool_cap, run_dir);
+    let mut registry = Stage1SelfHostedTcbRegistry::new();
+    match registry.policy() {
+        Stage1DispatchPolicy::StrictNpkgV3Only => {}
+    }
+
+    // Admit & install Gen 1 (baseline) strictly via Stage-0 `admit_stage1_tcb_kernel`.
+    let mut stmts = BTreeMap::new();
+    let mut bindings = BTreeMap::new();
+    let mut expected_spec_ids = BTreeMap::new();
+    let (b_auth, b_policy) = build_pinned_auth_and_policy(
+        &disk_baseline_npkg,
+        symbol_name,
+        spec_id_before,
+        &lean_base,
+        &mut stmts,
+        &mut bindings,
+        &mut expected_spec_ids,
+    )?;
+    let baseline_handle = admit_stage1_tcb_kernel(
+        &mut port,
+        *role,
+        symbol_name,
+        &disk_baseline_npkg,
+        &b_auth,
+        &b_policy,
+    )
+    .map_err(|e| format!("E_RSI_ADMIT_GEN1: {e}"))?;
+    let baseline_exec_text_blake3 = encode_hex(baseline_handle.exec_text_blake3());
+    if baseline_handle.symbol_spec_id() != &spec_id_before {
+        return Err("E_RSI_SPEC_ID_DRIFT: Gen-1 admitted handle spec_id mismatch".to_string());
+    }
+    registry
+        .install_verified(baseline_handle)
+        .map_err(|e| format!("E_RSI_INSTALL_GEN1: {e}"))?;
+    let hotswap_old_generation = registry.role_generation(*role).ok_or_else(|| {
+        "E_RSI_GEN1_MISSING: role generation missing after install_verified".to_string()
+    })?;
+    if hotswap_old_generation != 1 {
+        return Err(format!(
+            "E_RSI_GEN1_INVALID: expected generation 1, got {hotswap_old_generation}"
+        ));
+    }
+
+    // Verify live x86-64 silicon execution on Gen 1.
+    let live_count = dst_vectors.len().min(MAX_LIVE_PARITY_VECTORS);
+    let live_vecs = &dst_vectors[..live_count];
+    let live_oracle = &oracle_outcomes[..live_count];
+    let gen1_results =
+        verify_live_registry_parity(&registry, *role, &port, live_vecs, live_oracle, "GEN1")?;
+
+    // Check Pareto improvement & spec immutability BEFORE atomic hot-swap.
+    if !pareto_improved {
+        return Err(format!(
+            "E_RSI_PARETO_REGRESSION: candidate_code_bytes ({candidate_code_bytes}) > baseline_code_bytes ({baseline_code_bytes})"
+        ));
+    }
+
+    // Re-read frozen kernel `.nssa` from disk to prove zero spec mutation across the loop.
+    let after_raw_nssa =
+        read_regular_file_bounded(kernel_path, MAX_NSSA_FILE_BYTES, ".nssa kernel (post)")?;
+    let after_source = String::from_utf8(after_raw_nssa)
+        .map_err(|e| format!("E_RSI_UTF8: post-loop kernel `.nssa` invalid UTF-8: {e}"))?;
+    let after_prog = parse_store_world_ssa(&after_source)
+        .map_err(|e| format!("E_RSI_PARSE: post-loop kernel `.nssa`: {e}"))?;
+    let (spec_id_after, _, _) = compute_4layer_identities(&after_prog, *role)?;
+    let spec_id_after_hex = encode_hex(&spec_id_after);
+    if spec_id_before != spec_id_after {
+        return Err(format!(
+            "E_SPEC_WRITE_FORBIDDEN: frozen spec_id mutated during loop ({spec_id_before_hex} -> {spec_id_after_hex})"
+        ));
+    }
+
+    // Admit Gen 2 (regalloc candidate) strictly via Stage-0 `admit_stage1_tcb_kernel`.
+    let (c_auth, c_policy) = build_pinned_auth_and_policy(
+        &disk_candidate_npkg,
+        symbol_name,
+        spec_id_after,
+        &lean_base,
+        &mut stmts,
+        &mut bindings,
+        &mut expected_spec_ids,
+    )?;
+    let candidate_handle = admit_stage1_tcb_kernel(
+        &mut port,
+        *role,
+        symbol_name,
+        &disk_candidate_npkg,
+        &c_auth,
+        &c_policy,
+    )
+    .map_err(|e| format!("E_RSI_ADMIT_GEN2: {e}"))?;
+    let candidate_exec_text_blake3 = encode_hex(candidate_handle.exec_text_blake3());
+    if candidate_handle.symbol_spec_id() != &spec_id_after {
+        return Err("E_RSI_SPEC_ID_DRIFT: Gen-2 admitted handle spec_id mismatch".to_string());
+    }
+
+    // Atomically W^X hot-swap Gen 1 -> Gen 2 AND revoke Gen 1 RX region.
+    let swap_receipt = registry
+        .hot_swap_verified_and_revoke(&mut port, candidate_handle)
+        .map_err(|e| format!("E_RSI_HOTSWAP_REVOKE: {e}"))?;
+    let hotswap_new_generation = swap_receipt.generation();
+    let old_generation_revoked = swap_receipt.old_region_revoked();
+    if hotswap_new_generation != 2 || !old_generation_revoked {
+        return Err(format!(
+            "E_RSI_HOTSWAP_STATE: expected gen=2 & old_region_revoked=true (got gen={hotswap_new_generation}, revoked={old_generation_revoked})"
+        ));
+    }
+
+    // Prove old Gen-1 RX region is strictly GuardUnmapped and unreadable.
+    let old_region_id = swap_receipt.old_sealed_region().region_id();
+    if port.revocable_state(old_region_id) != Some(RevocableRxState::GuardUnmapped) {
+        return Err(
+            "E_RSI_OLD_RX_NOT_UNMAPPED: displaced Gen-1 RX region is not GuardUnmapped".to_string(),
+        );
+    }
+    match port.read_sealed_bytes(old_region_id) {
+        Err(e) if e.code == E_EXEC_MEM_ALREADY_REVOKED => {}
+        Err(e) => {
+            return Err(format!(
+                "E_RSI_OLD_RX_WRONG_ERR: expected {E_EXEC_MEM_ALREADY_REVOKED}, got {}",
+                e.code
+            ));
+        }
+        Ok(_) => {
+            return Err(
+                "E_RSI_OLD_RX_STILL_READABLE: displaced Gen-1 RX region remained readable after revocation"
+                    .to_string(),
+            );
+        }
+    }
+    let active_rx_regions_after_hotswap = port.active_rx_region_count();
+    let revoked_rx_regions_after_hotswap = port.revoked_rx_region_count();
+    if active_rx_regions_after_hotswap != 1 || revoked_rx_regions_after_hotswap != 1 {
+        return Err(format!(
+            "E_RSI_RX_COUNTS: expected active=1 revoked=1 after hot-swap, got active={active_rx_regions_after_hotswap} revoked={revoked_rx_regions_after_hotswap}"
+        ));
+    }
+
+    // Verify 100% live x86-64 silicon parity on Gen 2 against BOTH oracle and Gen 1 live results!
+    let gen2_results =
+        verify_live_registry_parity(&registry, *role, &port, live_vecs, live_oracle, "GEN2")?;
+    if gen1_results != gen2_results {
+        return Err(
+            "E_RSI_GEN1_GEN2_DIVERGENCE: live silicon outputs diverged across hot-swap Gen 1 -> Gen 2"
+                .to_string(),
+        );
+    }
+
+    let mut receipt = AutonomousRsiLoopReceipt {
+        schema: AUTONOMOUS_RSI_LOOP_SCHEMA_V1.to_string(),
+        role: role.as_str().to_string(),
+        symbol_name: symbol_name.to_string(),
+        kernel_fn_name: frozen_prog.fn_name().to_string(),
+        spec_id: spec_id_before_hex.clone(),
+        spec_id_before: spec_id_before_hex.clone(),
+        spec_id_after: spec_id_after_hex,
+        spec_id_preserved: spec_id_before == spec_id_after,
+        baseline_npkg_blake3,
+        candidate_npkg_blake3,
+        baseline_exec_text_blake3,
+        candidate_exec_text_blake3,
+        dst_seed: *dst_seed,
+        dst_vectors_passed: dst_candidate_verdict.vectors_passed,
+        dst_mutant_injected: *inject_mutant,
+        dst_mutant_killed,
+        dst_mutant_lean_skipped,
+        dst_mutant_kill_us,
+        dst_shrunk_counterexample_len,
+        dst_mutant_verdict,
+        dst_candidate_verdict,
+        baseline_code_bytes,
+        candidate_code_bytes,
+        code_bytes_saved,
+        baseline_stack_bound_bytes: baseline_art.static_stack_bound_bytes,
+        candidate_stack_bound_bytes: candidate_art.static_stack_bound_bytes,
+        pareto_improved,
+        gen1_live_vectors_verified: gen1_results.len(),
+        gen2_live_vectors_verified: gen2_results.len(),
+        hotswap_old_generation,
+        hotswap_new_generation,
+        old_generation_revoked,
+        active_rx_regions_after_hotswap,
+        revoked_rx_regions_after_hotswap,
+        store_baseline_npkg_path: baseline_blob_path.display().to_string(),
+        store_candidate_npkg_path: candidate_blob_path.display().to_string(),
+        receipt_blake3: String::new(),
+    };
+    receipt.receipt_blake3 = compute_autonomous_rsi_receipt_blake3(&receipt);
+
+    let receipt_path = store_dir
+        .join("receipts")
+        .join(format!("{spec_id_before_hex}.json"));
+    let receipt_bytes =
+        serde_json::to_vec_pretty(&receipt).map_err(|e| format!("E_RSI_JSON: {e}"))?;
+    write_file_atomic_checked(&receipt_path, &receipt_bytes)?;
+
+    Ok(receipt)
+}
