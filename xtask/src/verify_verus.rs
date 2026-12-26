@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 3260;
+pub const MIN_VERIFIED_COUNT: u64 = 3295;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -672,6 +672,37 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::tcb_parsers::reflective_promotion_core::verify_dependency_cut_ablation",
     "lib::tcb_parsers::reflective_promotion_core::verify_reflective_promotion_gain",
     "lib::tcb_parsers::reflective_promotion_core::verify_why_provenance_record",
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1CutoverWitness::new_code_len",
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1CutoverWitness::new_generation",
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1CutoverWitness::role_id",
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1DispatchWitness::in_len",
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1DispatchWitness::out_len",
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1DispatchWitness::role_id",
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1KernelWitness::code_len",
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1KernelWitness::genesis_witness_count",
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1KernelWitness::role_id",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_cutover_generation_non_monotonic_or_overflow_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_cutover_invalid_code_len_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_cutover_invalid_or_mismatched_role_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_cutover_new_not_rx_sealed_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_cutover_old_not_revoked_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_dispatch_frame_valid_implies_all_invariants",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_dispatch_input_too_large_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_dispatch_invalid_output_bounds_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_dispatch_invalid_role_id_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_dispatch_io_mutated_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_dispatch_unsealed_rx_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_hotswap_cutover_valid_implies_all_invariants",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_admission_valid_implies_all_invariants",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_invalid_code_len_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_invalid_role_id_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_missing_genesis_witness_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_non_strict_policy_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_unadmitted_auth_rejected",
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_zero_code_digest_rejected",
+    "lib::tcb_parsers::stage1_boot_core::verify_stage1_dispatch_frame_policy",
+    "lib::tcb_parsers::stage1_boot_core::verify_stage1_hotswap_cutover_policy",
+    "lib::tcb_parsers::stage1_boot_core::verify_stage1_kernel_admission_policy",
     "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2AdmitWitness::custody",
     "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2AdmitWitness::disclosure_mask",
     "lib::tcb_parsers::wasm_t2_admit_core::VerifiedWasmT2AdmitWitness::disclosures",

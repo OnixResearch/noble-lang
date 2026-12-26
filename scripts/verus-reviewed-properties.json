@@ -3982,6 +3982,38 @@
       "sha256": "bac3076b1f2888990b120a73718686934673710e6216014065e2fea692a8bf93",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/seccomp_cbpf_core.rs"
     },
+    "lib::tcb_parsers::stage1_boot_core::STAGE1_MAX_CODE_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STAGE1_MAX_CODE_BYTES: u64 = 262_144u64;",
+      "sha256": "423defe537dba50032e3df6c92911e97772894bec474c70f1e077bdad8f9e00a",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::STAGE1_MAX_IO_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STAGE1_MAX_IO_BYTES: u64 = 65_536u64;",
+      "sha256": "47cf4f80357e9a04c41c61844dff682dc659e0c8cd417e788dfb76d81ab97596",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::STAGE1_MAX_ROLE_ID": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STAGE1_MAX_ROLE_ID: u8 = 5u8;",
+      "sha256": "e2a73e21cf219f4c40ce42c18fabadd0cba7bc6f76e4bf29e04667f5a14e4707",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::STAGE1_MIN_ROLE_ID": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STAGE1_MIN_ROLE_ID: u8 = 1u8;",
+      "sha256": "4138fb6b8d40084846c4f41a4623237c7ad9ca1ed0142d9bbec0f830c5f4f151",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
     "lib::tcb_parsers::strict_json_core::STRICT_JSON_INLINE_KEY_CAP": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -17682,6 +17714,447 @@
       "signature": "pub fn validate_cbpf_program_bounds(prog: &[SockFilter]) -> Result<(), SeccompCbpfCoreError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/seccomp_cbpf_core.rs"
     },
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1CutoverWitness::new_code_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_stage1_cutover_witness_new_code_len(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0050c033e8f19afa987f4c125a484969d84bdd58acefa74ef4e0e1359ddfd49c",
+      "signature": "pub const fn new_code_len(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1CutoverWitness::new_generation": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_stage1_cutover_witness_new_generation(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b6ecc32bab7ac398fee4b1ed670c35225b770439b5691ce6e8bd96ea2ac0f287",
+      "signature": "pub const fn new_generation(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1CutoverWitness::role_id": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_stage1_cutover_witness_role_id(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "122fde566a8ad882f59d9812eff032f417e8742507bbe473b206b9883701d73b",
+      "signature": "pub const fn role_id(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1DispatchWitness::in_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_stage1_dispatch_witness_in_len(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "08bc1d69be860825f1d1c15a9138ffc1bf69695e028d41d322d0575338cd1124",
+      "signature": "pub const fn in_len(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1DispatchWitness::out_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_stage1_dispatch_witness_out_len(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "69fcf7aaa52f05e408e31548a38e9a35f329a6e70e0365e7f8951b3bca5c9ed6",
+      "signature": "pub const fn out_len(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1DispatchWitness::role_id": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_stage1_dispatch_witness_role_id(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5c6278fd38a81ce83888a038b777145577804f7b50ca1b69420b7831bdd01fb4",
+      "signature": "pub const fn role_id(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1KernelWitness::code_len": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_stage1_kernel_witness_code_len(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "93dda44e38a2a01bd7273ff0bb371c174420092fa5ea0df3055eae13a255dc04",
+      "signature": "pub const fn code_len(&self) -> u64",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1KernelWitness::genesis_witness_count": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_stage1_kernel_witness_genesis_witness_count(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "69cb1cea9757a284dda2622519af16836ee33306f3e4cff1e8eae45193eba9e7",
+      "signature": "pub const fn genesis_witness_count(&self) -> u32",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::VerifiedStage1KernelWitness::role_id": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res == spec_stage1_kernel_witness_role_id(*self)) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f3053c0e2d6d8d98e4c58ef041b152b025319e1946032b1bd5bf1c664330f305",
+      "signature": "pub const fn role_id(&self) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_cutover_generation_non_monotonic_or_overflow_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_hotswap_cutover_policy_valid( old_role_id, new_role_id, old_generation, new_generation, old_revoked_guard_unmapped, new_rx_sealed_admitted, new_code_len, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "old_generation == u64::MAX || (new_generation as int) != (old_generation as int) + 1,"
+      ],
+      "sha256": "e773be65ec37aecf614a599c8daafa672f9ca06d9cb45c14c673155f436b64a1",
+      "signature": "pub proof fn lemma_stage1_cutover_generation_non_monotonic_or_overflow_rejected( old_role_id: u8, new_role_id: u8, old_generation: u64, new_generation: u64, old_revoked_guard_unmapped: bool, new_rx_sealed_admitted: bool, new_code_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_cutover_invalid_code_len_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_hotswap_cutover_policy_valid( old_role_id, new_role_id, old_generation, new_generation, old_revoked_guard_unmapped, new_rx_sealed_admitted, new_code_len, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "new_code_len == 0u64 || new_code_len > STAGE1_MAX_CODE_BYTES,"
+      ],
+      "sha256": "653428ff329bbf20ccae322ec76f3deb0e7480dab4e626ce88463f6ec2b809e8",
+      "signature": "pub proof fn lemma_stage1_cutover_invalid_code_len_rejected( old_role_id: u8, new_role_id: u8, old_generation: u64, new_generation: u64, old_revoked_guard_unmapped: bool, new_rx_sealed_admitted: bool, new_code_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_cutover_invalid_or_mismatched_role_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_hotswap_cutover_policy_valid( old_role_id, new_role_id, old_generation, new_generation, old_revoked_guard_unmapped, new_rx_sealed_admitted, new_code_len, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "old_role_id < STAGE1_MIN_ROLE_ID || old_role_id > STAGE1_MAX_ROLE_ID || new_role_id != old_role_id,"
+      ],
+      "sha256": "e83d54f6a7ca8c563fe307da5247037fbce92a740345fc131e46df602c872f1d",
+      "signature": "pub proof fn lemma_stage1_cutover_invalid_or_mismatched_role_rejected( old_role_id: u8, new_role_id: u8, old_generation: u64, new_generation: u64, old_revoked_guard_unmapped: bool, new_rx_sealed_admitted: bool, new_code_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_cutover_new_not_rx_sealed_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_hotswap_cutover_policy_valid( old_role_id, new_role_id, old_generation, new_generation, old_revoked_guard_unmapped, new_rx_sealed_admitted, new_code_len, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!new_rx_sealed_admitted,"
+      ],
+      "sha256": "61107d77737ec5b0216dbf53bef2f350a9ebe6407eb058a67aad80a10b61c0dc",
+      "signature": "pub proof fn lemma_stage1_cutover_new_not_rx_sealed_rejected( old_role_id: u8, new_role_id: u8, old_generation: u64, new_generation: u64, old_revoked_guard_unmapped: bool, new_rx_sealed_admitted: bool, new_code_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_cutover_old_not_revoked_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_hotswap_cutover_policy_valid( old_role_id, new_role_id, old_generation, new_generation, old_revoked_guard_unmapped, new_rx_sealed_admitted, new_code_len, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!old_revoked_guard_unmapped,"
+      ],
+      "sha256": "ed8ad805ba054f6002d062cb990a298c75a208378426e519dd786177e8751601",
+      "signature": "pub proof fn lemma_stage1_cutover_old_not_revoked_rejected( old_role_id: u8, new_role_id: u8, old_generation: u64, new_generation: u64, old_revoked_guard_unmapped: bool, new_rx_sealed_admitted: bool, new_code_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_dispatch_frame_valid_implies_all_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "role_id >= STAGE1_MIN_ROLE_ID, role_id <= STAGE1_MAX_ROLE_ID, rx_sealed_active, io_read_only_unchanged, in_len <= STAGE1_MAX_IO_BYTES, min_out_len >= 1u64, min_out_len <= STAGE1_MAX_IO_BYTES, out_len >= 1u64, out_len >= min_out_len, out_len <= STAGE1_MAX_IO_BYTES,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_stage1_dispatch_frame_policy_valid( role_id, rx_sealed_active, io_read_only_unchanged, in_len, out_len, min_out_len, ),"
+      ],
+      "sha256": "229065e91e24bc43dcfe32817cf85b0f85769db8d8a70925952c3461e652fadb",
+      "signature": "pub proof fn lemma_stage1_dispatch_frame_valid_implies_all_invariants( role_id: u8, rx_sealed_active: bool, io_read_only_unchanged: bool, in_len: u64, out_len: u64, min_out_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_dispatch_input_too_large_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_dispatch_frame_policy_valid( role_id, rx_sealed_active, io_read_only_unchanged, in_len, out_len, min_out_len, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "in_len > STAGE1_MAX_IO_BYTES,"
+      ],
+      "sha256": "1ba46d368f850a1984efda841bfd373a1f7d443276290a0301aa1975c6fd99cf",
+      "signature": "pub proof fn lemma_stage1_dispatch_input_too_large_rejected( role_id: u8, rx_sealed_active: bool, io_read_only_unchanged: bool, in_len: u64, out_len: u64, min_out_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_dispatch_invalid_output_bounds_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_dispatch_frame_policy_valid( role_id, rx_sealed_active, io_read_only_unchanged, in_len, out_len, min_out_len, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "min_out_len == 0u64 || out_len < min_out_len || out_len > STAGE1_MAX_IO_BYTES,"
+      ],
+      "sha256": "353d656ec49709cc00c47bfe9cbe19f3f5a7a10668aa84f72378da664f788bf9",
+      "signature": "pub proof fn lemma_stage1_dispatch_invalid_output_bounds_rejected( role_id: u8, rx_sealed_active: bool, io_read_only_unchanged: bool, in_len: u64, out_len: u64, min_out_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_dispatch_invalid_role_id_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_dispatch_frame_policy_valid( role_id, rx_sealed_active, io_read_only_unchanged, in_len, out_len, min_out_len, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "role_id < STAGE1_MIN_ROLE_ID || role_id > STAGE1_MAX_ROLE_ID,"
+      ],
+      "sha256": "47c7570b7d8c3dcf2b81013ecf8c9d9cbc59511f74195d41a90e5fb2bf54a5eb",
+      "signature": "pub proof fn lemma_stage1_dispatch_invalid_role_id_rejected( role_id: u8, rx_sealed_active: bool, io_read_only_unchanged: bool, in_len: u64, out_len: u64, min_out_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_dispatch_io_mutated_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_dispatch_frame_policy_valid( role_id, rx_sealed_active, io_read_only_unchanged, in_len, out_len, min_out_len, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!io_read_only_unchanged,"
+      ],
+      "sha256": "98582b75f48005de30c969bc487dc6de174c486a14c8dc23a98adf02274c3a7c",
+      "signature": "pub proof fn lemma_stage1_dispatch_io_mutated_rejected( role_id: u8, rx_sealed_active: bool, io_read_only_unchanged: bool, in_len: u64, out_len: u64, min_out_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_dispatch_unsealed_rx_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_dispatch_frame_policy_valid( role_id, rx_sealed_active, io_read_only_unchanged, in_len, out_len, min_out_len, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!rx_sealed_active,"
+      ],
+      "sha256": "3d37bcabe1ea2d4590d7849f525781a9ba4863b0a930c7032454f90596cb42f5",
+      "signature": "pub proof fn lemma_stage1_dispatch_unsealed_rx_rejected( role_id: u8, rx_sealed_active: bool, io_read_only_unchanged: bool, in_len: u64, out_len: u64, min_out_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_hotswap_cutover_valid_implies_all_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "old_role_id >= STAGE1_MIN_ROLE_ID, old_role_id <= STAGE1_MAX_ROLE_ID, new_role_id == old_role_id, new_role_id >= STAGE1_MIN_ROLE_ID, new_role_id <= STAGE1_MAX_ROLE_ID, old_generation < u64::MAX, new_generation > old_generation, (new_generation as int) == (old_generation as int) + 1, old_revoked_guard_unmapped, new_rx_sealed_admitted, new_code_len >= 1u64, new_code_len <= STAGE1_MAX_CODE_BYTES,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_stage1_hotswap_cutover_policy_valid( old_role_id, new_role_id, old_generation, new_generation, old_revoked_guard_unmapped, new_rx_sealed_admitted, new_code_len, ),"
+      ],
+      "sha256": "231124bf992c431fea2b85eb68aa08c338a07cbd7dc685e8c3a00cfd58ea4590",
+      "signature": "pub proof fn lemma_stage1_hotswap_cutover_valid_implies_all_invariants( old_role_id: u8, new_role_id: u8, old_generation: u64, new_generation: u64, old_revoked_guard_unmapped: bool, new_rx_sealed_admitted: bool, new_code_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_admission_valid_implies_all_invariants": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "role_id >= STAGE1_MIN_ROLE_ID, role_id <= STAGE1_MAX_ROLE_ID, strict_npkg_v3_only, admitted_code_bound_auth, code_digest_nonzero, code_len >= 1u64, code_len <= STAGE1_MAX_CODE_BYTES, genesis_witness_count >= 1u32,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_stage1_kernel_admission_policy_valid( role_id, strict_npkg_v3_only, admitted_code_bound_auth, code_digest_nonzero, code_len, genesis_witness_count, ),"
+      ],
+      "sha256": "6e350fbc1e1444c4a5ce5f0e6fb5fea22b39782e0b6a710bc1a643f27dafdee3",
+      "signature": "pub proof fn lemma_stage1_kernel_admission_valid_implies_all_invariants( role_id: u8, strict_npkg_v3_only: bool, admitted_code_bound_auth: bool, code_digest_nonzero: bool, code_len: u64, genesis_witness_count: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_invalid_code_len_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_kernel_admission_policy_valid( role_id, strict_npkg_v3_only, admitted_code_bound_auth, code_digest_nonzero, code_len, genesis_witness_count, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "code_len == 0u64 || code_len > STAGE1_MAX_CODE_BYTES,"
+      ],
+      "sha256": "b277e4a79a5a8a00be04d4cd9fc08f1e164e7638043106912dc3ac3bda2d9c40",
+      "signature": "pub proof fn lemma_stage1_kernel_invalid_code_len_rejected( role_id: u8, strict_npkg_v3_only: bool, admitted_code_bound_auth: bool, code_digest_nonzero: bool, code_len: u64, genesis_witness_count: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_invalid_role_id_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_kernel_admission_policy_valid( role_id, strict_npkg_v3_only, admitted_code_bound_auth, code_digest_nonzero, code_len, genesis_witness_count, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "role_id < STAGE1_MIN_ROLE_ID || role_id > STAGE1_MAX_ROLE_ID,"
+      ],
+      "sha256": "aa4f5f99ced002ecb4c30b5b5c8eb9df476c4a206b07ab444f632431451a7447",
+      "signature": "pub proof fn lemma_stage1_kernel_invalid_role_id_rejected( role_id: u8, strict_npkg_v3_only: bool, admitted_code_bound_auth: bool, code_digest_nonzero: bool, code_len: u64, genesis_witness_count: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_missing_genesis_witness_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_kernel_admission_policy_valid( role_id, strict_npkg_v3_only, admitted_code_bound_auth, code_digest_nonzero, code_len, genesis_witness_count, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "genesis_witness_count == 0u32,"
+      ],
+      "sha256": "1aa4561a72117816cff1e27897f5a1cd22f096a569b06f24d4f4466e3c9e8074",
+      "signature": "pub proof fn lemma_stage1_kernel_missing_genesis_witness_rejected( role_id: u8, strict_npkg_v3_only: bool, admitted_code_bound_auth: bool, code_digest_nonzero: bool, code_len: u64, genesis_witness_count: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_non_strict_policy_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_kernel_admission_policy_valid( role_id, strict_npkg_v3_only, admitted_code_bound_auth, code_digest_nonzero, code_len, genesis_witness_count, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!strict_npkg_v3_only,"
+      ],
+      "sha256": "f1f793b5c0253133f6b893f4068a319f69421bd9de487bd5f655f81c22bb818c",
+      "signature": "pub proof fn lemma_stage1_kernel_non_strict_policy_rejected( role_id: u8, strict_npkg_v3_only: bool, admitted_code_bound_auth: bool, code_digest_nonzero: bool, code_len: u64, genesis_witness_count: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_unadmitted_auth_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_kernel_admission_policy_valid( role_id, strict_npkg_v3_only, admitted_code_bound_auth, code_digest_nonzero, code_len, genesis_witness_count, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!admitted_code_bound_auth,"
+      ],
+      "sha256": "952cbb63f7917498ed2a3e8a6d38616a0a584d1e799167a5edc76c2cee4f13fe",
+      "signature": "pub proof fn lemma_stage1_kernel_unadmitted_auth_rejected( role_id: u8, strict_npkg_v3_only: bool, admitted_code_bound_auth: bool, code_digest_nonzero: bool, code_len: u64, genesis_witness_count: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::lemma_stage1_kernel_zero_code_digest_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_stage1_kernel_admission_policy_valid( role_id, strict_npkg_v3_only, admitted_code_bound_auth, code_digest_nonzero, code_len, genesis_witness_count, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "!code_digest_nonzero,"
+      ],
+      "sha256": "765defbffa1eaf3b5f446f92a5a2980743759e030bfc710fab2890f4087d6d9f",
+      "signature": "pub proof fn lemma_stage1_kernel_zero_code_digest_rejected( role_id: u8, strict_npkg_v3_only: bool, admitted_code_bound_auth: bool, code_digest_nonzero: bool, code_len: u64, genesis_witness_count: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::verify_stage1_dispatch_frame_policy": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_stage1_dispatch_frame_policy_valid( role_id, rx_sealed_active, io_read_only_unchanged, in_len, out_len, min_out_len, ), match res { Ok(w) => { spec_stage1_dispatch_frame_policy_valid( role_id, rx_sealed_active, io_read_only_unchanged, in_len, out_len, min_out_len, ) && spec_stage1_dispatch_witness_role_id(w) == role_id && spec_stage1_dispatch_witness_role_id(w) >= STAGE1_MIN_ROLE_ID && spec_stage1_dispatch_witness_role_id(w) <= STAGE1_MAX_ROLE_ID && spec_stage1_dispatch_witness_in_len(w) == in_len && spec_stage1_dispatch_witness_in_len(w) <= STAGE1_MAX_IO_BYTES && spec_stage1_dispatch_witness_out_len(w) == out_len && spec_stage1_dispatch_witness_out_len(w) >= 1u64 && spec_stage1_dispatch_witness_out_len(w) >= min_out_len && spec_stage1_dispatch_witness_out_len(w) <= STAGE1_MAX_IO_BYTES }, Err(err) => { !spec_stage1_dispatch_frame_policy_valid( role_id, rx_sealed_active, io_read_only_unchanged, in_len, out_len, min_out_len, ) && ( (err == CoreStage1BootError::InvalidRoleId && (role_id < STAGE1_MIN_ROLE_ID || role_id > STAGE1_MAX_ROLE_ID)) || (err == CoreStage1BootError::RxSealInactive && role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && !rx_sealed_active) || (err == CoreStage1BootError::ReadOnlyIoMutated && role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && rx_sealed_active && !io_read_only_unchanged) || (err == CoreStage1BootError::InputFrameTooLarge && role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && rx_sealed_active && io_read_only_unchanged && in_len > STAGE1_MAX_IO_BYTES) || (err == CoreStage1BootError::ZeroMinOutputLen && role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && rx_sealed_active && io_read_only_unchanged && in_len <= STAGE1_MAX_IO_BYTES && min_out_len == 0u64) || (err == CoreStage1BootError::OutputFrameTooSmall && role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && rx_sealed_active && io_read_only_unchanged && in_len <= STAGE1_MAX_IO_BYTES && min_out_len >= 1u64 && out_len < min_out_len) || (err == CoreStage1BootError::OutputFrameTooLarge && role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && rx_sealed_active && io_read_only_unchanged && in_len <= STAGE1_MAX_IO_BYTES && min_out_len >= 1u64 && out_len >= min_out_len && out_len > STAGE1_MAX_IO_BYTES) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8c5493e3e5b000a8cf91bcaa003528902c560541d63d64c07025756bacb0111d",
+      "signature": "pub fn verify_stage1_dispatch_frame_policy( role_id: u8, rx_sealed_active: bool, io_read_only_unchanged: bool, in_len: u64, out_len: u64, min_out_len: u64, ) -> Result<VerifiedStage1DispatchWitness, CoreStage1BootError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::verify_stage1_hotswap_cutover_policy": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_stage1_hotswap_cutover_policy_valid( old_role_id, new_role_id, old_generation, new_generation, old_revoked_guard_unmapped, new_rx_sealed_admitted, new_code_len, ), match res { Ok(w) => { spec_stage1_hotswap_cutover_policy_valid( old_role_id, new_role_id, old_generation, new_generation, old_revoked_guard_unmapped, new_rx_sealed_admitted, new_code_len, ) && spec_stage1_cutover_witness_role_id(w) == new_role_id && spec_stage1_cutover_witness_role_id(w) == old_role_id && spec_stage1_cutover_witness_role_id(w) >= STAGE1_MIN_ROLE_ID && spec_stage1_cutover_witness_role_id(w) <= STAGE1_MAX_ROLE_ID && spec_stage1_cutover_witness_new_generation(w) == new_generation && (spec_stage1_cutover_witness_new_generation(w) as int) == (old_generation as int) + 1 && spec_stage1_cutover_witness_new_generation(w) > old_generation && spec_stage1_cutover_witness_new_code_len(w) == new_code_len && spec_stage1_cutover_witness_new_code_len(w) >= 1u64 && spec_stage1_cutover_witness_new_code_len(w) <= STAGE1_MAX_CODE_BYTES }, Err(err) => { !spec_stage1_hotswap_cutover_policy_valid( old_role_id, new_role_id, old_generation, new_generation, old_revoked_guard_unmapped, new_rx_sealed_admitted, new_code_len, ) && ( (err == CoreStage1BootError::InvalidRoleId && (old_role_id < STAGE1_MIN_ROLE_ID || old_role_id > STAGE1_MAX_ROLE_ID)) || (err == CoreStage1BootError::RoleIdMismatch && old_role_id >= STAGE1_MIN_ROLE_ID && old_role_id <= STAGE1_MAX_ROLE_ID && new_role_id != old_role_id) || (err == CoreStage1BootError::GenerationOverflow && old_role_id >= STAGE1_MIN_ROLE_ID && old_role_id <= STAGE1_MAX_ROLE_ID && new_role_id == old_role_id && old_generation == u64::MAX) || (err == CoreStage1BootError::NonMonotonicGeneration && old_role_id >= STAGE1_MIN_ROLE_ID && old_role_id <= STAGE1_MAX_ROLE_ID && new_role_id == old_role_id && old_generation < u64::MAX && (new_generation as int) != (old_generation as int) + 1) || (err == CoreStage1BootError::OldRegionNotRevokedOrUnmapped && old_role_id >= STAGE1_MIN_ROLE_ID && old_role_id <= STAGE1_MAX_ROLE_ID && new_role_id == old_role_id && old_generation < u64::MAX && (new_generation as int) == (old_generation as int) + 1 && !old_revoked_guard_unmapped) || (err == CoreStage1BootError::NewRegionNotRxSealedAdmitted && old_role_id >= STAGE1_MIN_ROLE_ID && old_role_id <= STAGE1_MAX_ROLE_ID && new_role_id == old_role_id && old_generation < u64::MAX && (new_generation as int) == (old_generation as int) + 1 && old_revoked_guard_unmapped && !new_rx_sealed_admitted) || (err == CoreStage1BootError::EmptyKernelCode && old_role_id >= STAGE1_MIN_ROLE_ID && old_role_id <= STAGE1_MAX_ROLE_ID && new_role_id == old_role_id && old_generation < u64::MAX && (new_generation as int) == (old_generation as int) + 1 && old_revoked_guard_unmapped && new_rx_sealed_admitted && new_code_len == 0u64) || (err == CoreStage1BootError::KernelCodeTooLarge && old_role_id >= STAGE1_MIN_ROLE_ID && old_role_id <= STAGE1_MAX_ROLE_ID && new_role_id == old_role_id && old_generation < u64::MAX && (new_generation as int) == (old_generation as int) + 1 && old_revoked_guard_unmapped && new_rx_sealed_admitted && new_code_len > STAGE1_MAX_CODE_BYTES) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b04345aa571b6624520b6622bda998193d1e86404427325219dd5ef36b0da1fa",
+      "signature": "pub fn verify_stage1_hotswap_cutover_policy( old_role_id: u8, new_role_id: u8, old_generation: u64, new_generation: u64, old_revoked_guard_unmapped: bool, new_rx_sealed_admitted: bool, new_code_len: u64, ) -> Result<VerifiedStage1CutoverWitness, CoreStage1BootError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::verify_stage1_kernel_admission_policy": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_stage1_kernel_admission_policy_valid( role_id, strict_npkg_v3_only, admitted_code_bound_auth, code_digest_nonzero, code_len, genesis_witness_count, ), match res { Ok(w) => { spec_stage1_kernel_admission_policy_valid( role_id, strict_npkg_v3_only, admitted_code_bound_auth, code_digest_nonzero, code_len, genesis_witness_count, ) && spec_stage1_kernel_witness_role_id(w) == role_id && spec_stage1_kernel_witness_role_id(w) >= STAGE1_MIN_ROLE_ID && spec_stage1_kernel_witness_role_id(w) <= STAGE1_MAX_ROLE_ID && spec_stage1_kernel_witness_code_len(w) == code_len && spec_stage1_kernel_witness_code_len(w) >= 1u64 && spec_stage1_kernel_witness_code_len(w) <= STAGE1_MAX_CODE_BYTES && spec_stage1_kernel_witness_genesis_witness_count(w) == genesis_witness_count && spec_stage1_kernel_witness_genesis_witness_count(w) >= 1u32 }, Err(err) => { !spec_stage1_kernel_admission_policy_valid( role_id, strict_npkg_v3_only, admitted_code_bound_auth, code_digest_nonzero, code_len, genesis_witness_count, ) && ( (err == CoreStage1BootError::InvalidRoleId && (role_id < STAGE1_MIN_ROLE_ID || role_id > STAGE1_MAX_ROLE_ID)) || (err == CoreStage1BootError::StrictNpkgV3Required && role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && !strict_npkg_v3_only) || (err == CoreStage1BootError::UnadmittedCodeBoundAuth && role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && strict_npkg_v3_only && !admitted_code_bound_auth) || (err == CoreStage1BootError::ZeroCodeDigest && role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && strict_npkg_v3_only && admitted_code_bound_auth && !code_digest_nonzero) || (err == CoreStage1BootError::EmptyKernelCode && role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && strict_npkg_v3_only && admitted_code_bound_auth && code_digest_nonzero && code_len == 0u64) || (err == CoreStage1BootError::KernelCodeTooLarge && role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && strict_npkg_v3_only && admitted_code_bound_auth && code_digest_nonzero && code_len > STAGE1_MAX_CODE_BYTES) || (err == CoreStage1BootError::MissingGenesisWitness && role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && strict_npkg_v3_only && admitted_code_bound_auth && code_digest_nonzero && code_len >= 1u64 && code_len <= STAGE1_MAX_CODE_BYTES && genesis_witness_count == 0u32) ) }, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "aa586249aa5654dc088f604798ce9610af9ddfd5b2654cfd2791e2f3bbeb4346",
+      "signature": "pub fn verify_stage1_kernel_admission_policy( role_id: u8, strict_npkg_v3_only: bool, admitted_code_bound_auth: bool, code_digest_nonzero: bool, code_len: u64, genesis_witness_count: u32, ) -> Result<VerifiedStage1KernelWitness, CoreStage1BootError>",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
     "lib::tcb_parsers::strict_json_core::check_json_depth": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(next) => depth < max_depth && next == depth + 1 && next <= max_depth, Err(StrictJsonCoreError::DepthExceeded) => depth >= max_depth, Err(_) => false, } ))]"
@@ -25170,6 +25643,78 @@
       "definition": "pub open spec fn spec_strict_allowlist_prog() -> Seq<SockFilter> { seq![ SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_ARCH_OFFSET }, SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: AUDIT_ARCH_X86_64 }, SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS }, SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_NR_OFFSET }, SockFilter { code: BPF_JMP_JGE_K, jt: 0, jf: 1, k: X32_SYSCALL_BIT }, SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS }, SockFilter { code: BPF_JMP_JEQ_K, jt: 15, jf: 0, k: 0u32 }, SockFilter { code: BPF_JMP_JEQ_K, jt: 14, jf: 0, k: 1u32 }, SockFilter { code: BPF_JMP_JEQ_K, jt: 13, jf: 0, k: 3u32 }, SockFilter { code: BPF_JMP_JEQ_K, jt: 12, jf: 0, k: 5u32 }, SockFilter { code: BPF_JMP_JEQ_K, jt: 11, jf: 0, k: 8u32 }, SockFilter { code: BPF_JMP_JEQ_K, jt: 10, jf: 0, k: 9u32 }, SockFilter { code: BPF_JMP_JEQ_K, jt: 9, jf: 0, k: 10u32 }, SockFilter { code: BPF_JMP_JEQ_K, jt: 8, jf: 0, k: 11u32 }, SockFilter { code: BPF_JMP_JEQ_K, jt: 7, jf: 0, k: 12u32 }, SockFilter { code: BPF_JMP_JEQ_K, jt: 6, jf: 0, k: 60u32 }, SockFilter { code: BPF_JMP_JEQ_K, jt: 5, jf: 0, k: 231u32 }, SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 3, k: SYS_OPENAT }, SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_ARG2_LO_OFFSET }, SockFilter { code: BPF_JMP_JSET_K, jt: 1, jf: 0, k: OPENAT_FORBIDDEN_WRITE_FLAGS }, SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW }, SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS }, SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW }, ] }",
       "sha256": "9d8185b76da0f243e5c6d6d6b5161ccd7cf7bf5d7ff9d0e2a0bfcb62de82efb5",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/seccomp_cbpf_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::spec_stage1_cutover_witness_new_code_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_stage1_cutover_witness_new_code_len( w: VerifiedStage1CutoverWitness, ) -> u64 { w.new_code_len }",
+      "sha256": "3cc347d5b5327443bb10ca555d690a5b2395112f7197568c5963607cf5062e1e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::spec_stage1_cutover_witness_new_generation": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_stage1_cutover_witness_new_generation( w: VerifiedStage1CutoverWitness, ) -> u64 { w.new_generation }",
+      "sha256": "eb98777fac569670eff7da7fc33f2b733d9ecfe7d41c095448317b8c85b5e59f",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::spec_stage1_cutover_witness_role_id": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_stage1_cutover_witness_role_id(w: VerifiedStage1CutoverWitness) -> u8 { w.role_id }",
+      "sha256": "f3f472d22a840bef87c690c75bfa948a0c0df1a1b6b2519a3dad804d00917df3",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::spec_stage1_dispatch_frame_policy_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_stage1_dispatch_frame_policy_valid( role_id: u8, rx_sealed_active: bool, io_read_only_unchanged: bool, in_len: u64, out_len: u64, min_out_len: u64, ) -> bool { role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && rx_sealed_active && io_read_only_unchanged && in_len <= STAGE1_MAX_IO_BYTES && min_out_len >= 1u64 && out_len >= min_out_len && out_len <= STAGE1_MAX_IO_BYTES }",
+      "sha256": "bf375d23addce75ce2aa1825347439e29aaa82bd4a4f04d7ae543e8aba292f5f",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::spec_stage1_dispatch_witness_in_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_stage1_dispatch_witness_in_len(w: VerifiedStage1DispatchWitness) -> u64 { w.in_len }",
+      "sha256": "48876d6d2fdfb34abc5e17daf1dae188185f332f57eaadb3ae90cedadf668255",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::spec_stage1_dispatch_witness_out_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_stage1_dispatch_witness_out_len(w: VerifiedStage1DispatchWitness) -> u64 { w.out_len }",
+      "sha256": "a57cadea06c8a61bd546c4afb6fc514e0b249c4e328597ce63902ced19a2f4bf",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::spec_stage1_dispatch_witness_role_id": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_stage1_dispatch_witness_role_id(w: VerifiedStage1DispatchWitness) -> u8 { w.role_id }",
+      "sha256": "037bf0acdec819b6467106680c78e1a3959c47703de70025a18f5e51d5328608",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::spec_stage1_hotswap_cutover_policy_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_stage1_hotswap_cutover_policy_valid( old_role_id: u8, new_role_id: u8, old_generation: u64, new_generation: u64, old_revoked_guard_unmapped: bool, new_rx_sealed_admitted: bool, new_code_len: u64, ) -> bool { old_role_id >= STAGE1_MIN_ROLE_ID && old_role_id <= STAGE1_MAX_ROLE_ID && new_role_id == old_role_id && old_generation < u64::MAX && (new_generation as int) == (old_generation as int) + 1 && old_revoked_guard_unmapped && new_rx_sealed_admitted && new_code_len >= 1u64 && new_code_len <= STAGE1_MAX_CODE_BYTES }",
+      "sha256": "90c8b3ee25b8b56185a0cfcc2f588c45599f309580edbf336c2b58cdfbe57c52",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::spec_stage1_kernel_admission_policy_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_stage1_kernel_admission_policy_valid( role_id: u8, strict_npkg_v3_only: bool, admitted_code_bound_auth: bool, code_digest_nonzero: bool, code_len: u64, genesis_witness_count: u32, ) -> bool { role_id >= STAGE1_MIN_ROLE_ID && role_id <= STAGE1_MAX_ROLE_ID && strict_npkg_v3_only && admitted_code_bound_auth && code_digest_nonzero && code_len >= 1u64 && code_len <= STAGE1_MAX_CODE_BYTES && genesis_witness_count >= 1u32 }",
+      "sha256": "5c9d20e6050ab4335d4db97e1a7036ac9e6bd334bd62b3eb32e7e3c744c81d75",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::spec_stage1_kernel_witness_code_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_stage1_kernel_witness_code_len(w: VerifiedStage1KernelWitness) -> u64 { w.code_len }",
+      "sha256": "f1b23a08bbbec195730c78df9ad8bcfa4e1f2393f33cda94762a081253b3ea4e",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::spec_stage1_kernel_witness_genesis_witness_count": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_stage1_kernel_witness_genesis_witness_count( w: VerifiedStage1KernelWitness, ) -> u32 { w.genesis_witness_count }",
+      "sha256": "33e84c4b8bbf114d595aa7ad5df0810e52faa286b66de4388d0bbaed9feb9624",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
+    },
+    "lib::tcb_parsers::stage1_boot_core::spec_stage1_kernel_witness_role_id": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_stage1_kernel_witness_role_id(w: VerifiedStage1KernelWitness) -> u8 { w.role_id }",
+      "sha256": "577db660c78f2140dc4faa3ed8b082a3b854c16e67347bb9f5f10579ef4ab0d3",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs"
     },
     "lib::tcb_parsers::strict_json_core::spec_dec_nat": {
       "attributes": [],
