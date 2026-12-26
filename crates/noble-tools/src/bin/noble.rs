@@ -12410,6 +12410,7 @@ enum PromoteDifferentialProfile {
     JsonUtf8,
     TvRegalloc,
     SqlBtree,
+    SqlVdbe,
     Generic,
 }
 
@@ -12420,6 +12421,7 @@ enum ResolvedPromoteProfile {
     JsonUtf8,
     TvRegalloc,
     SqlBtree,
+    SqlVdbe,
     Generic,
 }
 
@@ -12432,9 +12434,10 @@ impl PromoteDifferentialProfile {
             "json-utf8" => Ok(Self::JsonUtf8),
             "tv-regalloc" => Ok(Self::TvRegalloc),
             "sql-btree" => Ok(Self::SqlBtree),
+            "sql-vdbe" => Ok(Self::SqlVdbe),
             "generic" => Ok(Self::Generic),
             other => Err(CliError::usage(format!(
-                "unknown --profile `{other}` for `noble store promote` (expected auto, blake3-streaming, lms-verify, json-utf8, tv-regalloc, sql-btree, or generic)"
+                "unknown --profile `{other}` for `noble store promote` (expected auto, blake3-streaming, lms-verify, json-utf8, tv-regalloc, sql-btree, sql-vdbe, or generic)"
             ))),
         }
     }
@@ -12447,8 +12450,14 @@ impl PromoteDifferentialProfile {
                 "noble_utf8_validate_core" => ResolvedPromoteProfile::JsonUtf8,
                 "noble_tv_cfg_entail_check" => ResolvedPromoteProfile::TvRegalloc,
                 "noble_sql_btree_varint_decode" => ResolvedPromoteProfile::SqlBtree,
+                "noble_sql_vdbe_emit_program" => ResolvedPromoteProfile::SqlVdbe,
                 _ if original_fn_name.starts_with("sql_pager_btree") => {
                     ResolvedPromoteProfile::SqlBtree
+                }
+                _ if original_fn_name.starts_with("sql_parse_to_vdbe")
+                    || original_fn_name.starts_with("sql_parser_vdbe") =>
+                {
+                    ResolvedPromoteProfile::SqlVdbe
                 }
                 _ => ResolvedPromoteProfile::Generic,
             },
@@ -12457,6 +12466,7 @@ impl PromoteDifferentialProfile {
             Self::JsonUtf8 => ResolvedPromoteProfile::JsonUtf8,
             Self::TvRegalloc => ResolvedPromoteProfile::TvRegalloc,
             Self::SqlBtree => ResolvedPromoteProfile::SqlBtree,
+            Self::SqlVdbe => ResolvedPromoteProfile::SqlVdbe,
             Self::Generic => ResolvedPromoteProfile::Generic,
         }
     }
@@ -14404,6 +14414,476 @@ fn run_sql_btree_differential_suite(
     Ok(vectors_checked)
 }
 
+fn run_sql_vdbe_differential_suite(
+    original: &noble_ssa_ast::StoreWorldSsaProgram,
+    promoted: &noble_ssa_ast::StoreWorldSsaProgram,
+    callees: &BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram>,
+) -> Result<u64, CliError> {
+    const SQL_BASE: u64 = 0x1000_0000;
+    const VDBE_BASE: u64 = 0x2000_0000;
+    const SQL_BUF_LEN: usize = 4096;
+    const VDBE_BUF_LEN: usize = 1024;
+    const SQL_SENTINEL: u8 = 0x5A;
+    const VDBE_SENTINEL: u8 = 0xA5;
+    const VDBE_MAGIC: u64 = 0x5644_4245_4E4F_424C;
+
+    let sql_len = original
+        .entry_pre()
+        .readable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 0)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(SQL_BUF_LEN))
+        .unwrap_or(SQL_BUF_LEN);
+    let vdbe_len = original
+        .entry_pre()
+        .writable_const
+        .iter()
+        .find(|&&(idx, _)| idx == 1)
+        .map(|&(_, sz)| usize::try_from(sz).unwrap_or(VDBE_BUF_LEN))
+        .unwrap_or(VDBE_BUF_LEN);
+    let empty_callees: BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram> = BTreeMap::new();
+
+    let get_le_u64 = |buf: &[u8], off: usize| -> u64 {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&buf[off..off + 8]);
+        u64::from_le_bytes(raw)
+    };
+
+    let build_multi_insert = |rows: usize| -> String {
+        let mut q = String::from("INSERT INTO items VALUES ");
+        for idx in 1..=rows {
+            if idx > 1 {
+                q.push_str(", ");
+            }
+            q.push_str(&format!("({idx}, {})", idx * 10));
+        }
+        q
+    };
+    let insert_24_rows = build_multi_insert(24);
+    let insert_25_rows = build_multi_insert(25);
+
+    struct SqlVdbeVector<'a> {
+        label: &'a str,
+        sql: &'a str,
+        len_override: Option<u64>,
+        expected_rc: i64,
+        expected_kind: u64,
+        expected_num_ops: u64,
+    }
+
+    let vectors: [SqlVdbeVector<'_>; 38] = [
+        // Kind 1: CREATE_TABLE (Vein #29 Copy 1)
+        SqlVdbeVector {
+            label: "kind1_create_table_basic",
+            sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 1,
+            expected_num_ops: 3,
+        },
+        SqlVdbeVector {
+            label: "kind1_create_table_if_not_exists",
+            sql: "CREATE TABLE IF NOT EXISTS metrics (id INTEGER, val INTEGER, extra INTEGER);",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 1,
+            expected_num_ops: 3,
+        },
+        // Kind 2: INSERT (single, explicit cols, swapped cols, multi-row, max 24 rows)
+        SqlVdbeVector {
+            label: "kind2_insert_single",
+            sql: "INSERT INTO items VALUES (1, 100)",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 2,
+            expected_num_ops: 4,
+        },
+        SqlVdbeVector {
+            label: "kind2_insert_explicit_cols",
+            sql: "INSERT INTO items (id, val) VALUES (42, -999);",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 2,
+            expected_num_ops: 4,
+        },
+        SqlVdbeVector {
+            label: "kind2_insert_swapped_cols",
+            sql: "INSERT INTO items (val, id) VALUES (555, 7)",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 2,
+            expected_num_ops: 4,
+        },
+        SqlVdbeVector {
+            label: "kind2_insert_multirow_3",
+            sql: "INSERT INTO items VALUES (1, 10), (2, 20), (3, -30);",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 2,
+            expected_num_ops: 6,
+        },
+        SqlVdbeVector {
+            label: "kind2_insert_max_24_rows",
+            sql: insert_24_rows.as_str(),
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 2,
+            expected_num_ops: 27,
+        },
+        // Kind 3: SELECT_POINT (Vein #29 Copy 2)
+        SqlVdbeVector {
+            label: "kind3_select_point_basic",
+            sql: "SELECT * FROM items WHERE id = 42",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 3,
+            expected_num_ops: 4,
+        },
+        SqlVdbeVector {
+            label: "kind3_select_point_min_sym_limit",
+            sql: "SELECT id, val FROM items WHERE id = -9223372036854775807 LIMIT 1;",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 3,
+            expected_num_ops: 4,
+        },
+        // Kind 4: SELECT_RANGE_AGG (Vein #29 Copy 3)
+        SqlVdbeVector {
+            label: "kind4_select_agg_count_star",
+            sql: "SELECT COUNT(*) FROM items",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 4,
+            expected_num_ops: 4,
+        },
+        SqlVdbeVector {
+            label: "kind4_select_agg_all_between",
+            sql: "SELECT COUNT(id), SUM(val), MIN(val), MAX(val) FROM items WHERE val BETWEEN -100 AND 500",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 4,
+            expected_num_ops: 4,
+        },
+        SqlVdbeVector {
+            label: "kind4_select_agg_strict_bounds",
+            sql: "SELECT SUM(val), MAX(val) FROM items WHERE val > 10 AND val < 100;",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 4,
+            expected_num_ops: 4,
+        },
+        // Kind 5: SELECT_SCAN (Vein #29 Copy 4)
+        SqlVdbeVector {
+            label: "kind5_select_scan_full",
+            sql: "SELECT * FROM items",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 5,
+            expected_num_ops: 4,
+        },
+        SqlVdbeVector {
+            label: "kind5_select_scan_where_order_desc_limit",
+            sql: " \t\r\n sElEcT val, id FrOm Items WhErE val >= 0 AnD val <= 1000 OrDeR bY val DeSc LiMiT 25 ; ",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 5,
+            expected_num_ops: 4,
+        },
+        SqlVdbeVector {
+            label: "kind5_select_scan_order_asc_limit0",
+            sql: "SELECT id FROM items ORDER BY id ASC LIMIT 0",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 5,
+            expected_num_ops: 4,
+        },
+        SqlVdbeVector {
+            label: "kind5_select_scan_val_eq",
+            sql: "SELECT * FROM items WHERE val = 77",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 5,
+            expected_num_ops: 4,
+        },
+        // Kind 6: UPDATE (Vein #29 Copy 5)
+        SqlVdbeVector {
+            label: "kind6_update_basic",
+            sql: "UPDATE items SET val = 9999 WHERE id = 42",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 6,
+            expected_num_ops: 5,
+        },
+        SqlVdbeVector {
+            label: "kind6_update_negative_val",
+            sql: "UPDATE items SET val = -1234567890 WHERE id = 0;",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 6,
+            expected_num_ops: 5,
+        },
+        // Kind 7: DELETE (Vein #29 Copy 6)
+        SqlVdbeVector {
+            label: "kind7_delete_basic",
+            sql: "DELETE FROM items WHERE id = 42",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 7,
+            expected_num_ops: 5,
+        },
+        SqlVdbeVector {
+            label: "kind7_delete_i64_max",
+            sql: "DELETE FROM items WHERE id = 9223372036854775807;",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 7,
+            expected_num_ops: 5,
+        },
+        // Kinds 8..=11: BEGIN, COMMIT, ROLLBACK, PRAGMA_INTEGRITY_CHECK
+        SqlVdbeVector {
+            label: "kind8_begin_tx",
+            sql: "BEGIN TRANSACTION;",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 8,
+            expected_num_ops: 3,
+        },
+        SqlVdbeVector {
+            label: "kind9_commit_tx",
+            sql: "COMMIT",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 9,
+            expected_num_ops: 3,
+        },
+        SqlVdbeVector {
+            label: "kind10_rollback_tx",
+            sql: "ROLLBACK TRANSACTION",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 10,
+            expected_num_ops: 3,
+        },
+        SqlVdbeVector {
+            label: "kind11_pragma_integrity_check",
+            sql: "pragma INTEGRITY_CHECK;",
+            len_override: None,
+            expected_rc: 0,
+            expected_kind: 11,
+            expected_num_ops: 3,
+        },
+        // Negative / fail-closed controls (-100..-109) + Site 1 / Site 3 rollback verification
+        SqlVdbeVector {
+            label: "neg_100_len_oob_4097",
+            sql: "BEGIN",
+            len_override: Some(4097),
+            expected_rc: -100,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+        SqlVdbeVector {
+            label: "neg_101_empty_sql",
+            sql: "",
+            len_override: None,
+            expected_rc: -101,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+        SqlVdbeVector {
+            label: "neg_101_whitespace_only",
+            sql: "   \t\r\n   ",
+            len_override: None,
+            expected_rc: -101,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+        SqlVdbeVector {
+            label: "neg_102_unknown_keyword_drop",
+            sql: "DROP TABLE items",
+            len_override: None,
+            expected_rc: -102,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+        SqlVdbeVector {
+            label: "neg_103_syntax_missing_proj",
+            sql: "SELECT FROM items",
+            len_override: None,
+            expected_rc: -103,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+        SqlVdbeVector {
+            label: "neg_103_illegal_char",
+            sql: "SELECT * FROM items WHERE id = @",
+            len_override: None,
+            expected_rc: -103,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+        SqlVdbeVector {
+            label: "neg_103_partial_multirow_insert_rollback",
+            sql: "INSERT INTO items VALUES (1, 10), (2, 20), (3, ",
+            len_override: None,
+            expected_rc: -103,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+        SqlVdbeVector {
+            label: "neg_104_int_overflow_pos",
+            sql: "SELECT * FROM items WHERE id = 9223372036854775808",
+            len_override: None,
+            expected_rc: -104,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+        SqlVdbeVector {
+            label: "neg_104_strict_gt_i64_max",
+            sql: "SELECT * FROM items WHERE val > 9223372036854775807",
+            len_override: None,
+            expected_rc: -104,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+        SqlVdbeVector {
+            label: "neg_105_unsupported_join",
+            sql: "SELECT * FROM items JOIN other",
+            len_override: None,
+            expected_rc: -105,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+        SqlVdbeVector {
+            label: "neg_105_unconditional_delete",
+            sql: "DELETE FROM items",
+            len_override: None,
+            expected_rc: -105,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+        SqlVdbeVector {
+            label: "neg_105_insert_25_rows_overflow_rollback",
+            sql: insert_25_rows.as_str(),
+            len_override: None,
+            expected_rc: -105,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+        SqlVdbeVector {
+            label: "neg_109_trailing_stmt_after_semi",
+            sql: "BEGIN; SELECT * FROM items",
+            len_override: None,
+            expected_rc: -109,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+        SqlVdbeVector {
+            label: "neg_109_trailing_garbage_insert_rollback",
+            sql: "INSERT INTO items VALUES (1, 10), (2, 20); GARBAGE",
+            len_override: None,
+            expected_rc: -109,
+            expected_kind: 0,
+            expected_num_ops: 0,
+        },
+    ];
+
+    let mut vectors_checked: u64 = 0;
+    for vec_case in &vectors {
+        let mut orig_regions = [
+            PromoteMemRegion::new(SQL_BASE, sql_len),
+            PromoteMemRegion::new(VDBE_BASE, vdbe_len),
+        ];
+        let mut prom_regions = [
+            PromoteMemRegion::new(SQL_BASE, sql_len),
+            PromoteMemRegion::new(VDBE_BASE, vdbe_len),
+        ];
+
+        orig_regions[0].bytes.fill(SQL_SENTINEL);
+        let sql_bytes = vec_case.sql.as_bytes();
+        let copy_len = sql_bytes.len().min(sql_len);
+        orig_regions[0].bytes[..copy_len].copy_from_slice(&sql_bytes[..copy_len]);
+        let sql_snapshot = orig_regions[0].bytes.clone();
+        prom_regions[0].bytes.copy_from_slice(&sql_snapshot);
+
+        // Pre-fill output buffer with 0xA5 sentinel to prove exact write footprint parity.
+        orig_regions[1].bytes.fill(VDBE_SENTINEL);
+        prom_regions[1].bytes.fill(VDBE_SENTINEL);
+
+        let len_arg = vec_case
+            .len_override
+            .unwrap_or_else(|| u64::try_from(sql_bytes.len()).unwrap_or(0));
+
+        let orig_rc = promote_eval_prog(
+            original,
+            [SQL_BASE, VDBE_BASE, len_arg, 0],
+            &mut orig_regions,
+            &empty_callees,
+            0,
+        )?;
+        let prom_rc = promote_eval_prog(
+            promoted,
+            [SQL_BASE, VDBE_BASE, len_arg, 0],
+            &mut prom_regions,
+            callees,
+            0,
+        )?;
+
+        let expected_u64 = vec_case.expected_rc as u64;
+        if orig_rc != expected_u64 || prom_rc != expected_u64 {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!(
+                    "{}: return mismatch (expected={}, original={}, promoted={})",
+                    vec_case.label, vec_case.expected_rc, orig_rc as i64, prom_rc as i64
+                ),
+            ));
+        }
+        if orig_regions[0].bytes != sql_snapshot || prom_regions[0].bytes != sql_snapshot {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!("{}: read-only %sql buffer was mutated", vec_case.label),
+            ));
+        }
+        if orig_regions[1].bytes != prom_regions[1].bytes {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!(
+                    "{}: 1024 B %vdbe_out buffer diverged between original and promoted",
+                    vec_case.label
+                ),
+            ));
+        }
+        if vec_case.expected_rc == 0 {
+            let magic = get_le_u64(&prom_regions[1].bytes, 0);
+            let kind = get_le_u64(&prom_regions[1].bytes, 8);
+            let num_ops = get_le_u64(&prom_regions[1].bytes, 48);
+            if magic != VDBE_MAGIC
+                || kind != vec_case.expected_kind
+                || num_ops != vec_case.expected_num_ops
+            {
+                return Err(CliError::fail(
+                    "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                    format!(
+                        "{}: VDBE header mismatch (magic=0x{magic:x}, kind={kind}, num_ops={num_ops})",
+                        vec_case.label
+                    ),
+                ));
+            }
+        } else if prom_regions[1].bytes[..64].iter().any(|&b| b != 0) {
+            return Err(CliError::fail(
+                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+                format!(
+                    "{}: error path failed to zero %vdbe_out[0..64)",
+                    vec_case.label
+                ),
+            ));
+        }
+        vectors_checked = vectors_checked.saturating_add(1);
+    }
+
+    Ok(vectors_checked)
+}
+
 fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     use noble_store_core::reflective_ablation::{
         compute_candidate_spec_id, compute_promotion_receipt_blake3, compute_why_provenance_blake3,
@@ -14468,7 +14948,7 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: noble store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--profile <auto|blake3-streaming|lms-verify|json-utf8|tv-regalloc|sql-btree|generic>] [--json]"
+                    "usage: noble store promote --original <ORIG.nssa> --promoted <PROMOTED.nssa> --callee <CALLEE.nssa> --store-dir <DIR> [--profile <auto|blake3-streaming|lms-verify|json-utf8|tv-regalloc|sql-btree|sql-vdbe|generic>] [--json]"
                 );
                 return Ok(());
             }
@@ -14627,6 +15107,9 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
         ResolvedPromoteProfile::SqlBtree => {
             run_sql_btree_differential_suite(&original_prog, &promoted_prog, &callee_store)?
         }
+        ResolvedPromoteProfile::SqlVdbe => {
+            run_sql_vdbe_differential_suite(&original_prog, &promoted_prog, &callee_store)?
+        }
         ResolvedPromoteProfile::Generic => {
             run_generic_store_differential_suite(&original_prog, &promoted_prog, &callee_store)?
         }
@@ -14703,6 +15186,13 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
             20u64,
             vec![
                 "Inline 20x duplication of page-bounded SQLite3 9-byte varint decode loops (including all 10 Vein #5 copies) inside sql_pager_btree.nssa (bloats pager proof surface and risks subtle page-boundary OOB drift)".to_string(),
+                "Untrusted macro or preprocessor expansion outside the .nssa waist (breaks alpha-normalized call_sw BLAKE3 identity)".to_string(),
+            ],
+        ),
+        ResolvedPromoteProfile::SqlVdbe => (
+            11u64,
+            vec![
+                "Inline 11x duplication of flat VDBE bytecode emission blocks (including all 6 Vein #29 table-op blocks plus INSERT, BEGIN, COMMIT, ROLLBACK, PRAGMA_INTEGRITY_CHECK, header zeroing, and error-path INSERT rollback) inside sql_parser_vdbe.nssa (bloats parser proof surface and risks subtle VDBE ABI drift)".to_string(),
                 "Untrusted macro or preprocessor expansion outside the .nssa waist (breaks alpha-normalized call_sw BLAKE3 identity)".to_string(),
             ],
         ),

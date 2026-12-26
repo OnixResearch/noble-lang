@@ -1,0 +1,221 @@
+// SQLite3 Flat VDBE Bytecode Program Emitter & Fail-Closed Rollback —
+// Leaf Store Node (`noble_sql_vdbe_emit_program`).
+//
+// Standalone content-addressed StoreWorld `.nssa` leaf kernel factored out of all
+// 11 statement-kind VDBE bytecode emission blocks (including all 6 Vein #29 table-op
+// emission spans plus INSERT, BEGIN, COMMIT, ROLLBACK, PRAGMA_INTEGRITY_CHECK,
+// entry header zeroing, and error-path INSERT rollback) in
+// `kernels/sqlite/sql_parser_vdbe.nssa`.
+//
+// Canonical Flat VDBE Output ABI (`%vdbe_out[0..1024)`, little-endian u64 words):
+//   [0]  magic      : 0x5644_4245_4E4F_424C (committed last on success; 0 on rollback/error)
+//   [8]  stmt_kind  : 1=CREATE_TABLE, 2=INSERT, 3=SELECT_POINT, 4=SELECT_RANGE_AGG,
+//                     5=SELECT_SCAN, 6=UPDATE, 7=DELETE, 8=BEGIN, 9=COMMIT,
+//                     10=ROLLBACK, 11=PRAGMA_INTEGRITY_CHECK
+//   [16] arg0 (i64) : pre-populated by caller before emit (`stmt_kind` in `1..=11`)
+//   [24] arg1 (i64) : pre-populated by caller before emit
+//   [32] arg2 (i64) : pre-populated by caller before emit
+//   [40] arg3 (i64) : pre-populated by caller before emit
+//   [48] num_ops    : emitted 32-byte flat VDBE instruction count (`3..=27`)
+//   [56] table_hash : deterministic FNV-1a 64-bit table hash (0 for TX/PRAGMA)
+//   [64..]          : 32-byte flat VDBE ops `(opcode: u64, p1: i64, p2: i64, p3: i64)`
+//
+// Modes (`%stmt_kind` unsigned):
+//   - `0`      : Fail-closed header zero (`[0..64)`) + zero `0..%ins_rows` partially
+//                streamed INSERT ops at `128 + zi * 32`; returns `0` (`%ins_rows <= 24`).
+//   - `1..=11` : Emit `VDBE_OP_INIT`, statement ops, trailing `VDBE_OP_HALT`, and
+//                commit header (`magic`, `stmt_kind`, `num_ops`, `table_hash`);
+//                returns `num_ops` (`3..=27`). Preserves caller-written `[16..48)` and
+//                (for `stmt_kind == 2`) pre-streamed INSERT ops at `[128..128+ins_rows*32)`.
+//   - Out of range (`%stmt_kind > 11` or `%ins_rows > 24`, unsigned):
+//                Fail-closed zeroes `[0..64)` and returns `-1` without touching `[64..1024)`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %vdbe_out   : u8* (1024 B writable flat VDBE bytecode buffer)
+//   rsi = %stmt_kind  : i64 (`0` = zero/rollback, `1..=11` = emit VDBE plan)
+//   rdx = %table_hash : i64 (FNV-1a 64-bit table hash for Kinds 1..=7, 0 otherwise)
+//   rcx = %ins_rows   : i64 (streamed INSERT row count, must be `<= 24` unsigned)
+//   rax               : i64 (`num_ops` `3..=27` on emit, `0` on rollback, `-1` on invalid bounds)
+@pre writable_const 0 1024
+fn noble_sql_vdbe_emit_program(buf.u8 %vdbe_out, %stmt_kind: i64, %table_hash: i64, %ins_rows: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c11 = const 11
+  %c13 = const 13
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c64 = const 64
+  %c72 = const 72
+  %c80 = const 80
+  %c88 = const 88
+  %c96 = const 96
+  %c104 = const 104
+  %c112 = const 112
+  %c120 = const 120
+  %c128 = const 128
+  %c136 = const 136
+  %c144 = const 144
+  %c152 = const 152
+  %c160 = const 160
+  %c168 = const 168
+  %c176 = const 176
+  %c184 = const 184
+  %vdbe_magic = const 0x5644_4245_4E4F_424C
+
+  let mut %rc = -1
+
+  %sk_ok = i64.ule %stmt_kind, %c11
+  %rows_ok = i64.ule %ins_rows, %c24
+  %pre_ok = i64.and %sk_ok, %rows_ok
+  %sk_nz = i64.ne %stmt_kind, %c0
+  %do_emit = i64.and %pre_ok, %sk_nz
+
+  if %do_emit {
+    %arg0 = buf.load.u64 %vdbe_out, %c16
+    %arg1 = buf.load.u64 %vdbe_out, %c24
+    %arg2 = buf.load.u64 %vdbe_out, %c32
+    %arg3 = buf.load.u64 %vdbe_out, %c40
+
+    // op[0] at offset 64: VDBE_OP_INIT (1, 0, 0, 0)
+    buf.store.u64 %vdbe_out, %c64, %c1
+    buf.store.u64 %vdbe_out, %c72, %c0
+    buf.store.u64 %vdbe_out, %c80, %c0
+    buf.store.u64 %vdbe_out, %c88, %c0
+
+    // op[1] at offset 96: OPEN_RW for Kinds 1..=7, or (stmt_kind + 1) for TX/PRAGMA Kinds 8..=11
+    let mut %op1_code = i64.add %stmt_kind, %c1
+    let mut %op1_p1 = copy %c0
+    let mut %op1_p2 = copy %c0
+    let mut %op1_p3 = copy %c0
+    %is_tbl = i64.ule %stmt_kind, %c7
+    if %is_tbl {
+      %op1_code = copy %c2
+      %op1_p1 = copy %table_hash
+      %is_sk1 = i64.eq %stmt_kind, %c1
+      if %is_sk1 {
+        %op1_p2 = copy %arg0
+        %op1_p3 = copy %c1
+      } else {
+      }
+    } else {
+    }
+    buf.store.u64 %vdbe_out, %c96, %op1_code
+    buf.store.u64 %vdbe_out, %c104, %op1_p1
+    buf.store.u64 %vdbe_out, %c112, %op1_p2
+    buf.store.u64 %vdbe_out, %c120, %op1_p3
+
+    // op[2] at offset 128 for Kinds 3..=7 (SEEK_ROWID / SCAN_AGG / SCAN_ROWS)
+    let mut %num_ops = copy %c3
+    %is_sk2 = i64.eq %stmt_kind, %c2
+    if %is_sk2 {
+      %num_ops = i64.add %ins_rows, %c3
+    } else {
+    }
+
+    %ge3 = i64.ule %c3, %stmt_kind
+    %has_op2 = i64.and %ge3, %is_tbl
+    if %has_op2 {
+      let mut %op2_code = copy %c3
+      let mut %op2_p2 = copy %c0
+      let mut %op2_p3 = copy %c0
+      %is_sk4 = i64.eq %stmt_kind, %c4
+      if %is_sk4 {
+        %op2_code = copy %c7
+        %op2_p2 = copy %arg1
+        %op2_p3 = copy %arg2
+      } else {
+        %is_sk5 = i64.eq %stmt_kind, %c5
+        if %is_sk5 {
+          %op2_code = copy %c8
+          %op2_p2 = copy %arg1
+          %op2_p3 = copy %arg3
+        } else {
+        }
+      }
+      buf.store.u64 %vdbe_out, %c128, %op2_code
+      buf.store.u64 %vdbe_out, %c136, %arg0
+      buf.store.u64 %vdbe_out, %c144, %op2_p2
+      buf.store.u64 %vdbe_out, %c152, %op2_p3
+      %num_ops = copy %c4
+    } else {
+    }
+
+    // op[3] at offset 160 for Kinds 6..=7 (UPDATE / DELETE)
+    %is_sk6 = i64.eq %stmt_kind, %c6
+    %is_sk7 = i64.eq %stmt_kind, %c7
+    %has_op3 = i64.or %is_sk6, %is_sk7
+    if %has_op3 {
+      let mut %op3_code = copy %c6
+      let mut %op3_p2 = copy %c0
+      if %is_sk6 {
+        %op3_code = copy %c5
+        %op3_p2 = copy %arg1
+      } else {
+      }
+      buf.store.u64 %vdbe_out, %c160, %op3_code
+      buf.store.u64 %vdbe_out, %c168, %arg0
+      buf.store.u64 %vdbe_out, %c176, %op3_p2
+      buf.store.u64 %vdbe_out, %c184, %c0
+      %num_ops = copy %c5
+    } else {
+    }
+
+    // Trailing VDBE_OP_HALT (13, 0, 0, 0) at byte offset 64 + (num_ops - 1) * 32
+    %halt_idx = i64.sub %num_ops, %c1
+    %halt_rel = i64.shl %halt_idx, %c5
+    %halt_off = i64.add %c64, %halt_rel
+    %halt_off1 = i64.add %halt_off, %c8
+    %halt_off2 = i64.add %halt_off, %c16
+    %halt_off3 = i64.add %halt_off, %c24
+    buf.store.u64 %vdbe_out, %halt_off, %c13
+    buf.store.u64 %vdbe_out, %halt_off1, %c0
+    buf.store.u64 %vdbe_out, %halt_off2, %c0
+    buf.store.u64 %vdbe_out, %halt_off3, %c0
+
+    // Commit canonical 64-byte VDBE header last (magic committed only after all ops).
+    buf.store.u64 %vdbe_out, %c0, %vdbe_magic
+    buf.store.u64 %vdbe_out, %c8, %stmt_kind
+    buf.store.u64 %vdbe_out, %c48, %num_ops
+    buf.store.u64 %vdbe_out, %c56, %table_hash
+    %rc = copy %num_ops
+  } else {
+    // Fail-closed 64-byte header zero (used for both stmt_kind == 0 rollback and invalid bounds).
+    buf.store.u64 %vdbe_out, %c0, %c0
+    buf.store.u64 %vdbe_out, %c8, %c0
+    buf.store.u64 %vdbe_out, %c16, %c0
+    buf.store.u64 %vdbe_out, %c24, %c0
+    buf.store.u64 %vdbe_out, %c32, %c0
+    buf.store.u64 %vdbe_out, %c40, %c0
+    buf.store.u64 %vdbe_out, %c48, %c0
+    buf.store.u64 %vdbe_out, %c56, %c0
+    if %pre_ok {
+      // stmt_kind == 0 and ins_rows <= 24: scrub any partially streamed INSERT ops.
+      for %zi in 0..%ins_rows {
+        %z_row = i64.shl %zi, %c5
+        %z_off = i64.add %z_row, %c128
+        %z_off1 = i64.add %z_off, %c8
+        %z_off2 = i64.add %z_off, %c16
+        %z_off3 = i64.add %z_off, %c24
+        buf.store.u64 %vdbe_out, %z_off, %c0
+        buf.store.u64 %vdbe_out, %z_off1, %c0
+        buf.store.u64 %vdbe_out, %z_off2, %c0
+        buf.store.u64 %vdbe_out, %z_off3, %c0
+      }
+      %rc = copy %c0
+    } else {
+    }
+  }
+
+  ret %rc
+}
