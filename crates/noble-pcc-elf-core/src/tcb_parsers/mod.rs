@@ -5,6 +5,7 @@ pub mod base_olean_stage_core;
 pub mod binary_delta_table_core;
 pub mod cap_trampoline_core;
 pub mod cic_kernel_exec_core;
+pub mod cic_typecheck_core;
 pub mod elf_so_audit_core;
 pub mod elf_view_core;
 pub mod evidence_admit_core;
