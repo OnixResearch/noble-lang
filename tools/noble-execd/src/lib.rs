@@ -61,3 +61,5 @@ pub const DAEMON_SCHEMA: &str = "noble-execd-rpc/v2";
 pub mod cap_trampoline;
 #[cfg(feature = "posix-host")]
 pub mod cap_trampoline_npkg;
+#[cfg(feature = "posix-host")]
+pub mod stage1_admit_gate;

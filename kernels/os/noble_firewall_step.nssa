@@ -1,0 +1,251 @@
+// Wave 24 Pillar 2: Pure Noble SSA Agent Firewall Policy Engine Kernel (`noble_firewall_step`).
+//
+// Deterministic, bounded, constant-space firewall policy evaluator operating strictly on flat
+// `%ctx[0..512)` (policy configuration, monotonic rate/byte budget state, and structured
+// decision record) and strictly read-only `%io[0..%arg)` (incoming request frame).
+// Zero static hazards, zero heap allocation, zero raw pointers, zero loops outside bounded
+// path validation (`0..path_len`, `path_len <= 64`).
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %ctx : u8* (512 B, writable policy state + structured decision output)
+//   rsi = %io  : u8* (512 B, strictly read-only request frame; never written by kernel)
+//   rdx = %op  : i64 (1 = OP_EVALUATE; any other op fails closed with DENY_BAD_OP = 1)
+//   rcx = %arg : i64 (incoming frame byte length in [80, 144], must equal 80 + path_len)
+//   rax = rc   : i64 (0 = ALLOW, exact non-zero DENY_* code 1..=8 on refusal)
+//
+// `%ctx[0..128)` Layout (little-endian u64):
+//   [  0..  8) decision_code              : output (0 = ALLOW, 1 = DENY)
+//   [  8.. 16) reason_code                : output (0 = ALLOW, 1..=8 = DENY_*)
+//   [ 16.. 24) remaining_budget           : output (monotonic remaining byte budget)
+//   [ 24.. 32) policy_prod_mode           : policy (nonzero = production mode, rejects dev keys)
+//   [ 32.. 40) policy_allowed_egress_mask : policy (bitmask of allowed egress classes)
+//   [ 40.. 48) policy_budget_limit        : policy (maximum total byte budget)
+//   [ 48.. 56) state_spent_bytes          : mutable monotonic spent byte counter
+//   [ 56.. 64) state_op_count             : mutable monotonic allowed operation counter
+//   [ 64.. 72) policy_max_ops             : policy (maximum allowed operation count)
+//   [ 72.. 80) policy_allowed_action_mask : policy (bitmask of allowed action classes)
+//   [ 80.. 88) policy_allowed_port_0      : policy (explicitly permitted egress port slot 0; 0 = unused)
+//   [ 88.. 96) policy_allowed_port_1      : policy (explicitly permitted egress port slot 1; 0 = unused)
+//   [ 96..104) policy_allowed_port_2      : policy (explicitly permitted egress port slot 2; 0 = unused)
+//   [104..112) policy_allowed_port_3      : policy (explicitly permitted egress port slot 3; 0 = unused)
+//   [112..120) state_denied_count         : mutable saturating denied operation counter
+//   [120..128) reserved                   : unused
+//
+// `%io[0..%arg)` Request Frame Layout (80-byte fixed header + path[0..path_len)):
+//   [  0..  8) magic             : u64 LE = 0x4E424657_52455101 ("NBFWREQ\x01")
+//   [  8.. 16) action_class_bit  : u64 LE (nonzero subset of policy_allowed_action_mask)
+//   [ 16.. 24) dev_key_flag      : u64 LE (0 = production LMS key, nonzero = dev-CI key)
+//   [ 24.. 32) key_digest_prefix : u64 LE (must be nonzero when policy_prod_mode != 0)
+//   [ 32.. 40) grant_rights_mask : u64 LE (capability grant mask held by caller)
+//   [ 40.. 48) req_rights_mask   : u64 LE (nonzero; must satisfy (req & !grant) == 0)
+//   [ 48.. 56) egress_class_mask : u64 LE (if nonzero, subset of policy_allowed_egress_mask)
+//   [ 56.. 64) egress_port       : u64 LE (0 = local action; if nonzero, egress_class_mask != 0
+//                                          and port must match one of policy_allowed_port_0..3)
+//   [ 64.. 72) req_bytes         : u64 LE (requested byte budget; monotonic fail-closed check)
+//   [ 72.. 80) path_len          : u64 LE (<= 64, and 80 + path_len == %arg)
+//   [ 80..80+path_len) path      : relative ASCII bytes (rejects `..`, leading `/`, NUL, `\`, >=0x80)
+//
+// Return / `reason_code` values (priority order):
+//   0 = ALLOW
+//   1 = DENY_BAD_OP
+//   2 = DENY_BAD_FRAME
+//   3 = DENY_DEV_KEY_IN_PROD
+//   8 = DENY_ACTION_NOT_ALLOWED
+//   4 = DENY_CAP_ESCALATION
+//   5 = DENY_PATH_CONFINEMENT
+//   6 = DENY_EGRESS_NOT_ALLOWED
+//   7 = DENY_BUDGET_EXHAUSTED
+@pre writable_const 0 512
+@pre readable_const 1 512
+fn noble_firewall_step(buf.u8 %ctx, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c8 = const 8
+  %c16 = const 16
+  %c64 = const 64
+  %c80 = const 80
+  %c512 = const 512
+  %all_ones = const -1
+  %magic_expected = const 0x4E42465752455101
+
+  // Load persistent policy configuration and monotonic accounting counters from %ctx.
+  %prod_mode = buf.load.u64 %ctx, 24
+  %allowed_egress = buf.load.u64 %ctx, 32
+  %budget_limit = buf.load.u64 %ctx, 40
+  %spent_bytes = buf.load.u64 %ctx, 48
+  %op_count = buf.load.u64 %ctx, 56
+  %max_ops = buf.load.u64 %ctx, 64
+  %allowed_actions = buf.load.u64 %ctx, 72
+  %port0 = buf.load.u64 %ctx, 80
+  %port1 = buf.load.u64 %ctx, 88
+  %port2 = buf.load.u64 %ctx, 96
+  %port3 = buf.load.u64 %ctx, 104
+  %denied_count = buf.load.u64 %ctx, 112
+
+  %spent_in_bounds = i64.ule %spent_bytes, %budget_limit
+  let mut %remaining = copy %c0
+  if %spent_in_bounds {
+    %remaining = i64.sub %budget_limit, %spent_bytes
+  } else {
+  }
+
+  let mut %rc = const 1
+  let mut %decision = copy %c1
+
+  %op_ok = i64.eq %op, %c1
+  if %op_ok {
+    %rc = const 2
+    %len_ge = i64.uge %arg, %c80
+    %len_le = i64.ule %arg, %c512
+    %len_ok = i64.and %len_ge, %len_le
+    if %len_ok {
+      %magic = buf.load.u64 %io, %c0
+      %action_bit = buf.load.u64 %io, %c8
+      %dev_key_flag = buf.load.u64 %io, %c16
+      %key_prefix = buf.load.u64 %io, 24
+      %grant_mask = buf.load.u64 %io, 32
+      %req_mask = buf.load.u64 %io, 40
+      %egress_mask = buf.load.u64 %io, 48
+      %egress_port = buf.load.u64 %io, 56
+      %req_bytes = buf.load.u64 %io, 64
+      %path_len = buf.load.u64 %io, 72
+
+      %magic_ok = i64.eq %magic, %magic_expected
+      %pl_ok = i64.ule %path_len, %c64
+      %need_len = i64.add %c80, %path_len
+      %exact_len = i64.eq %need_len, %arg
+      %hdr_ok0 = i64.and %magic_ok, %pl_ok
+      %frame_ok = i64.and %hdr_ok0, %exact_len
+
+      if %frame_ok {
+        // (a) Dev-key rejection in production mode (DENY_DEV_KEY_IN_PROD = 3).
+        %is_prod = i64.ne %prod_mode, %c0
+        %has_dev_key = i64.ne %dev_key_flag, %c0
+        %zero_key_prefix = i64.eq %key_prefix, %c0
+        %key_bad_raw = i64.or %has_dev_key, %zero_key_prefix
+        %bad_dev_key = i64.and %is_prod, %key_bad_raw
+
+        // Action class allowlist check (DENY_ACTION_NOT_ALLOWED = 8).
+        %act_zero = i64.eq %action_bit, %c0
+        %not_allowed_act = i64.xor %allowed_actions, %all_ones
+        %act_extra = i64.and %action_bit, %not_allowed_act
+        %act_disallowed = i64.ne %act_extra, %c0
+        %bad_action = i64.or %act_zero, %act_disallowed
+
+        // (b) Capability attenuation check: req != 0 && (req & !grant) == 0 (DENY_CAP_ESCALATION = 4).
+        %req_zero = i64.eq %req_mask, %c0
+        %not_grant = i64.xor %grant_mask, %all_ones
+        %cap_extra = i64.and %req_mask, %not_grant
+        %cap_escalated = i64.ne %cap_extra, %c0
+        %bad_cap = i64.or %req_zero, %cap_escalated
+
+        // (c) Path traversal & NUL/backslash/non-ASCII confinement (DENY_PATH_CONFINEMENT = 5).
+        let mut %bad_path = copy %c0
+        let mut %prev_dot = copy %c0
+        for %i in 0..%path_len {
+          %in_off = i64.add %c80, %i
+          %ch = buf.load.u8 %io, %in_off
+          %is_nul = i64.eq %ch, %c0
+          %bad_path = i64.or %bad_path, %is_nul
+          %is_bslash = i64.eq %ch, 92
+          %bad_path = i64.or %bad_path, %is_bslash
+          %is_non_ascii = i64.and %ch, 128
+          %bad_path = i64.or %bad_path, %is_non_ascii
+          %is_first = i64.eq %i, %c0
+          %is_slash = i64.eq %ch, 47
+          %lead_slash = i64.and %is_first, %is_slash
+          %bad_path = i64.or %bad_path, %lead_slash
+          %is_dot = i64.eq %ch, 46
+          %is_dd = i64.and %is_dot, %prev_dot
+          %bad_path = i64.or %bad_path, %is_dd
+          %prev_dot = copy %is_dot
+        }
+
+        // (d) Egress class bitmask & explicit port allowlist (DENY_EGRESS_NOT_ALLOWED = 6).
+        %not_allowed_egress = i64.xor %allowed_egress, %all_ones
+        %egress_extra = i64.and %egress_mask, %not_allowed_egress
+        %bad_egress_class = i64.ne %egress_extra, %c0
+
+        %port_nz = i64.ne %egress_port, %c0
+        %egress_zero = i64.eq %egress_mask, %c0
+        %p0_hit = i64.eq %egress_port, %port0
+        %p1_hit = i64.eq %egress_port, %port1
+        %p2_hit = i64.eq %egress_port, %port2
+        %p3_hit = i64.eq %egress_port, %port3
+        %p01 = i64.or %p0_hit, %p1_hit
+        %p23 = i64.or %p2_hit, %p3_hit
+        %port_allowed = i64.or %p01, %p23
+        %port_denied = i64.eq %port_allowed, %c0
+        %port_bad_raw = i64.or %egress_zero, %port_denied
+        %bad_egress_port = i64.and %port_nz, %port_bad_raw
+        %bad_egress = i64.or %bad_egress_class, %bad_egress_port
+
+        // (e) Monotonic rate & byte budget accounting with u64 wrap guard (DENY_BUDGET_EXHAUSTED = 7).
+        %state_corrupt = i64.eq %spent_in_bounds, %c0
+        %new_spent = i64.add %spent_bytes, %req_bytes
+        %spent_wrap = i64.ult %new_spent, %spent_bytes
+        %over_budget = i64.ugt %req_bytes, %remaining
+        %ops_exhausted = i64.uge %op_count, %max_ops
+        %bad_bud0 = i64.or %state_corrupt, %spent_wrap
+        %bad_bud1 = i64.or %over_budget, %ops_exhausted
+        %bad_budget = i64.or %bad_bud0, %bad_bud1
+
+        // Deterministic priority-encoded verdict (lowest priority first, highest wins).
+        %rc = copy %c0
+        if %bad_budget {
+          %rc = const 7
+        } else {
+        }
+        if %bad_egress {
+          %rc = const 6
+        } else {
+        }
+        if %bad_path {
+          %rc = const 5
+        } else {
+        }
+        if %bad_cap {
+          %rc = const 4
+        } else {
+        }
+        if %bad_action {
+          %rc = const 8
+        } else {
+        }
+        if %bad_dev_key {
+          %rc = const 3
+        } else {
+        }
+
+        %allowed = i64.eq %rc, %c0
+        if %allowed {
+          %decision = copy %c0
+          %next_ops = i64.add %op_count, %c1
+          %remaining = i64.sub %budget_limit, %new_spent
+          buf.store.u64 %ctx, 48, %new_spent
+          buf.store.u64 %ctx, 56, %next_ops
+        } else {
+        }
+      } else {
+      }
+    } else {
+    }
+  } else {
+  }
+
+  %was_denied = i64.ne %rc, %c0
+  if %was_denied {
+    %can_inc = i64.ult %denied_count, %all_ones
+    if %can_inc {
+      %next_denied = i64.add %denied_count, %c1
+      buf.store.u64 %ctx, 112, %next_denied
+    } else {
+    }
+  } else {
+  }
+
+  buf.store.u64 %ctx, %c0, %decision
+  buf.store.u64 %ctx, %c8, %rc
+  buf.store.u64 %ctx, %c16, %remaining
+  ret %rc
+}

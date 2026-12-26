@@ -1,0 +1,1939 @@
+#![forbid(unsafe_code)]
+//! Live Stage-1 `.nssa` TCB Admission Gate + Pure `.nssa` Agent Firewall Policy Kernel E2E Suite
+//! (Wave 24 Pillar 2: `.npkg` v3, `StrictNpkgV3Only`, ZERO Rust Fallback).
+//!
+//! Compiles ALL 5 Stage-1 `.nssa` TCB kernels (`tcb_npkg_v3_header_check`,
+//! `tcb_nld1_header_check`, `tcb_cic_policy_gate`, `tcb_lms_envelope_gate`,
+//! `tcb_nssa_definit_gate`) PLUS `kernels/os/noble_firewall_step.nssa` (`baseline` AND
+//! `regalloc`) via `noble-lower` into real x86-64 machine bytes, packages each into a real
+//! Lean-4.35-proved, code-bound `.npkg` v3 container, admits and RX-seals them strictly through
+//! Stage 0 (`admit_stage1_tcb_kernel`), executes live admission & firewall evaluation on host
+//! x86-64 silicon inside `PROT_NONE`-bracketed W^X RX pages + hardware `PROT_READ` `%io`,
+//! atomically W^X hot-swaps `noble_firewall_step` (`baseline -> regalloc`, revoking the old RX
+//! region to `GuardUnmapped`), and proves 1-bit RX code tamper refusal.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use noble_embed::spec_hotswap::{
+    RevocableExecMemoryPort, RevocableInMemoryExecPort, RevocableRxState,
+};
+use noble_embed::stage1_store_boot::{
+    admit_stage1_tcb_kernel, Stage1CallArgs, Stage1DispatchPolicy, Stage1LmsEnvelopeInput,
+    Stage1NssaDefInitInput, Stage1SealedExec4ArgPort, Stage1TcbRole, E_STAGE1_TCB_IO_MUTATED,
+    E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC,
+    STAGE1_NSSA_DEFINIT_MAGIC,
+};
+use noble_embed::EmbedError;
+use noble_execd::stage1_admit_gate::{
+    admit_stage0_firewall_kernel, CicBudgetPolicyInput, CicDeltaBindingPolicyInput,
+    CicOverlayPolicyInput, ExecdStage1AdmissionGate, FirewallDenyReason, FirewallEvalOutcome,
+    FirewallPolicyConfig, FirewallRequest, Stage1AdmissionEnvelope, Stage1AdmittedFirewallKernel,
+    E_FIREWALL_NPKG_SYMBOL_MISMATCH, E_STAGE1_GATE_CIC_BUDGET_REJECTED,
+    E_STAGE1_GATE_CIC_DELTA_REJECTED, E_STAGE1_GATE_CIC_OVERLAY_REJECTED,
+    E_STAGE1_GATE_LMS_ENVELOPE_REJECTED, E_STAGE1_GATE_NLD1_HEADER_REJECTED,
+    E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED, E_STAGE1_GATE_NSSA_DEFINIT_REJECTED,
+    FIREWALL_STEP_SYMBOL,
+};
+use noble_pcc_core::binary_delta_core::{NLD1_MAGIC, NLD1_VERSION};
+use noble_pcc_core::npkg_header_core::NPKG_PROOF_TABLE_MAGIC;
+use noble_pcc_core::tcb_parsers::lean_kernel_policy_core::CIC_PERMITTED_AXIOM_MASK;
+use noble_verify_core::lean_kernel_nostd::{
+    checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
+    BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
+};
+use noble_verify_core::npkg_v3_core::{
+    verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
+    E_NPKG_V3_CODE_BINDING_MISMATCH,
+};
+use noble_verify_core::option_b_dag::{ByteListLayout, OptionBNoStdExprAst};
+use noble_verify_core::ports::{
+    ExecMemoryError, ExecMemoryPort, ExecRegionId, SealedExecRegion, WxPageState,
+};
+use noble_verify_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
+use noble_verify_ext::{
+    build_npkg_v3_bytes, encode_delta_from_text_export, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+};
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const ACTION_FS_READ: u64 = 1 << 0;
+const ACTION_FS_WRITE: u64 = 1 << 1;
+const ACTION_NET_EGRESS: u64 = 1 << 2;
+const ACTION_STAGE1_EXEC: u64 = 1 << 3;
+
+const EGRESS_CLASS_TLS: u64 = 1 << 0;
+const EGRESS_CLASS_DNS: u64 = 1 << 1;
+
+const FW_LEAN_CODE_DEF: &str = "Stage1FirewallNpkg.kernelCode";
+const FW_LEAN_PRED_NAME: &str = "Stage1FirewallNpkg.kernelX86PicRetSafe";
+const FW_LEAN_TARGET_ROOT: &str = "Stage1FirewallNpkg.kernel_x86_pic_ret_safe";
+
+const FW_LEAN_BASE_SRC: &str = r#"
+def fwBaseChunkEndsRet : List UInt8 → Bool
+  | [] => false
+  | [b] => b == 0xC3
+  | _ :: rest => fwBaseChunkEndsRet rest
+
+def fwBaseAnchor : List (List UInt8) → Bool
+  | [] => false
+  | [c] => fwBaseChunkEndsRet c
+  | c :: rest =>
+    match c with
+    | [] => false
+    | _ :: _ => fwBaseAnchor rest
+
+theorem fw_base_anchor_thm : fwBaseAnchor [[0x55], [0xC3]] = true := by rfl
+"#;
+
+const FW_LEAN_SEM_SRC: &str = r#"
+namespace Stage1FirewallNpkg
+
+def chunkEndsRet : List UInt8 → Bool
+  | [] => false
+  | [b] => b == 0xC3
+  | _ :: rest => chunkEndsRet rest
+
+def kernelX86PicRetSafe : List (List UInt8) → Bool
+  | [] => false
+  | [c] => chunkEndsRet c
+  | c :: rest =>
+    match c with
+    | [] => false
+    | _ :: _ => kernelX86PicRetSafe rest
+
+"#;
+
+/// Hosted W^X native x86-64 4-arg StoreWorld executor C runner.
+///
+/// Maps code into a `PROT_NONE`-bracketed `mmap(RW) -> 0xCC fill -> memcpy -> mprotect(R|X)`
+/// page, `%ctx` into a `PROT_NONE`-bracketed `PROT_READ | PROT_WRITE` page, and `%io` into a
+/// `PROT_NONE`-bracketed hardware read-only `PROT_READ` page so any unauthorized write to `%io`
+/// traps immediately in silicon.
+const NATIVE_X86_RUNNER_C_SRC: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+typedef int64_t (*sw4_fn)(uint8_t *, uint8_t *, int64_t, int64_t);
+
+typedef struct {
+    uint8_t *base;
+    uint8_t *data;
+    size_t data_pages;
+    size_t total;
+} GuardedMap;
+
+static int read_exact(void *dst, size_t n) {
+    uint8_t *p = (uint8_t *)dst;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(STDIN_FILENO, p + got, n - got);
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static int write_exact(const void *src, size_t n) {
+    const uint8_t *p = (const uint8_t *)src;
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = write(STDOUT_FILENO, p + sent, n - sent);
+        if (w <= 0) return -1;
+        sent += (size_t)w;
+    }
+    return 0;
+}
+
+static GuardedMap alloc_guarded_rw(size_t byte_len) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (page < 4096) page = 4096;
+    size_t data_pages = ((byte_len + page - 1) / page) * page;
+    if (data_pages == 0) data_pages = page;
+    size_t total = page + data_pages + page;
+    void *raw = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) { perror("mmap"); exit(2); }
+    uint8_t *b = (uint8_t *)raw;
+    if (mprotect(b, page, PROT_NONE) != 0) { perror("mprotect lo"); exit(2); }
+    if (mprotect(b + page + data_pages, page, PROT_NONE) != 0) { perror("mprotect hi"); exit(2); }
+    GuardedMap g = { b, b + page, data_pages, total };
+    return g;
+}
+
+int main(void) {
+    uint64_t hdr[5];
+    if (read_exact(hdr, sizeof(hdr)) != 0) {
+        fprintf(stderr, "failed reading runner header\n");
+        return 3;
+    }
+    uint64_t code_len = hdr[0];
+    uint64_t ctx_len = hdr[1];
+    uint64_t io_len = hdr[2];
+    int64_t op = (int64_t)hdr[3];
+    int64_t arg = (int64_t)hdr[4];
+    if (code_len == 0 || code_len > 262144 || ctx_len > 65536 || io_len > 65536) {
+        fprintf(stderr, "invalid runner lengths\n");
+        return 4;
+    }
+
+    GuardedMap code_m = alloc_guarded_rw((size_t)code_len);
+    memset(code_m.data, 0xCC, code_m.data_pages);
+    if (read_exact(code_m.data, (size_t)code_len) != 0) return 5;
+    if (mprotect(code_m.data, code_m.data_pages, PROT_READ | PROT_EXEC) != 0) {
+        perror("mprotect rx");
+        return 6;
+    }
+
+    GuardedMap ctx_m = alloc_guarded_rw((size_t)ctx_len);
+    if (ctx_len > 0 && read_exact(ctx_m.data, (size_t)ctx_len) != 0) return 7;
+
+    GuardedMap io_m = alloc_guarded_rw((size_t)io_len);
+    if (io_len > 0 && read_exact(io_m.data, (size_t)io_len) != 0) return 8;
+    if (mprotect(io_m.data, io_m.data_pages, PROT_READ) != 0) {
+        perror("mprotect ro io");
+        return 9;
+    }
+
+    sw4_fn fn = (sw4_fn)(uintptr_t)code_m.data;
+    int64_t rc = fn(ctx_m.data, io_m.data, op, arg);
+
+    if (write_exact(&rc, sizeof(rc)) != 0) return 10;
+    if (ctx_len > 0 && write_exact(ctx_m.data, (size_t)ctx_len) != 0) return 11;
+    if (io_len > 0 && write_exact(io_m.data, (size_t)io_len) != 0) return 12;
+
+    munmap(io_m.base, io_m.total);
+    munmap(ctx_m.base, ctx_m.total);
+    munmap(code_m.base, code_m.total);
+    return 0;
+}
+"#;
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("tools/")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn find_lean_and_export_bins() -> (PathBuf, PathBuf) {
+    let mut dirs = Vec::new();
+    if let Some(d) = env::var_os("NOBLE_LEAN_BIN_DIR") {
+        if !d.is_empty() {
+            dirs.push(PathBuf::from(d));
+        }
+    }
+    if let Some(d) = env::var_os("NOBLE_TOOLCHAIN_DIR") {
+        if !d.is_empty() {
+            let root = PathBuf::from(d);
+            dirs.push(root.join("bin"));
+            dirs.push(root);
+        }
+    }
+    if let Some(p) = env::var_os("PATH") {
+        dirs.extend(env::split_paths(&p));
+    }
+    for dir in dirs {
+        let lean = dir.join("lean");
+        let exp = dir.join("leanexport");
+        if lean.is_file() && exp.is_file() {
+            return (lean, exp);
+        }
+    }
+    panic!("pinned Lean 4.35 `lean` and `leanexport` not found on NOBLE_LEAN_BIN_DIR or PATH");
+}
+
+fn resolve_cc() -> String {
+    for key in ["NOBLE_CLANG", "NOBLE_HOST_CC", "CC"] {
+        if let Ok(val) = env::var(key) {
+            if !val.is_empty()
+                && (Path::new(&val).is_file()
+                    || Command::new(&val).arg("--version").output().is_ok())
+            {
+                return val;
+            }
+        }
+    }
+    for cand in ["clang", "cc", "gcc"] {
+        if Command::new(cand).arg("--version").output().is_ok() {
+            return cand.to_string();
+        }
+    }
+    "cc".to_string()
+}
+
+fn run_noble_lower(root: &Path, args: &[&str]) -> std::process::Output {
+    if let Ok(target_dir) = env::var("CARGO_TARGET_DIR") {
+        let prebuilt = PathBuf::from(target_dir).join("debug/noble-lower");
+        if prebuilt.is_file() {
+            return Command::new(prebuilt)
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run prebuilt noble-lower");
+        }
+    }
+    let root_prebuilt = root.join("target/debug/noble-lower");
+    if root_prebuilt.is_file() {
+        return Command::new(root_prebuilt)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run workspace noble-lower");
+    }
+    Command::new("cargo")
+        .arg("--offline")
+        .arg("run")
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .args(["-p", "noble-lower", "--bin", "noble-lower", "--"])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("cargo run noble-lower")
+}
+
+fn native_x86_runner_bin() -> &'static Path {
+    static RUNNER: OnceLock<PathBuf> = OnceLock::new();
+    RUNNER
+        .get_or_init(|| {
+            let pid = std::process::id();
+            let digest = blake3::hash(NATIVE_X86_RUNNER_C_SRC.as_bytes());
+            let dir = env::temp_dir().join(format!(
+                "noble-stage1-fw-x86-runner-{pid}-{}",
+                &digest.to_hex()[..12]
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create native x86 runner temp dir");
+            let c_path = dir.join("runner.c");
+            let bin_path = dir.join("runner");
+            fs::write(&c_path, NATIVE_X86_RUNNER_C_SRC).expect("write runner.c");
+            let cc = resolve_cc();
+            let out = Command::new(&cc)
+                .args(["-O2", "-Wall", "-Wextra"])
+                .arg(&c_path)
+                .arg("-o")
+                .arg(&bin_path)
+                .output()
+                .unwrap_or_else(|e| panic!("spawn C compiler `{cc}`: {e}"));
+            assert!(
+                out.status.success(),
+                "C compiler failed building native x86 runner:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            bin_path
+        })
+        .as_path()
+}
+
+fn format_flat_u8_list_for_lean(chunk: &[u8]) -> String {
+    let mut s = String::with_capacity(chunk.len().saturating_mul(6).saturating_add(4));
+    s.push('[');
+    for (i, b) in chunk.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&format!("0x{b:02X}"));
+    }
+    s.push(']');
+    s
+}
+
+fn format_chunked_u8_let_tails_for_lean(bytes: &[u8]) -> String {
+    let chunks: Vec<&[u8]> = bytes.chunks(128).collect();
+    let groups: Vec<&[&[u8]]> = chunks.chunks(16).collect();
+    if groups.len() <= 1 {
+        let mut out = String::from("[");
+        for (ci, c) in chunks.iter().enumerate() {
+            if ci > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format_flat_u8_list_for_lean(c));
+        }
+        out.push(']');
+        return out;
+    }
+
+    let mut out = String::with_capacity(bytes.len().saturating_mul(7).saturating_add(512));
+    for gi in (1..groups.len()).rev() {
+        let tail_ref = if gi + 1 == groups.len() {
+            "([] : List (List UInt8))".to_string()
+        } else {
+            format!("t{}", gi + 1)
+        };
+        out.push_str(&format!("  let t{gi} : List (List UInt8) :=\n    "));
+        for c in groups[gi] {
+            out.push_str(&format_flat_u8_list_for_lean(c));
+            out.push_str(" :: ");
+        }
+        out.push_str(&tail_ref);
+        out.push('\n');
+    }
+    out.push_str("  ");
+    for c in groups[0] {
+        out.push_str(&format_flat_u8_list_for_lean(c));
+        out.push_str(" :: ");
+    }
+    out.push_str("t1");
+    out
+}
+
+fn expected_stmt() -> OptionBNoStdExprAst {
+    let c = |n: &str| OptionBNoStdExprAst::Const(String::from(n));
+    OptionBNoStdExprAst::app_chain(
+        c("Eq"),
+        vec![
+            c("Bool"),
+            OptionBNoStdExprAst::app(c(FW_LEAN_PRED_NAME), c(FW_LEAN_CODE_DEF)),
+            c("Bool.true"),
+        ],
+    )
+}
+
+fn compile_and_export_lean(
+    lean_bin: &Path,
+    leanexport_bin: &Path,
+    work_dir: &Path,
+    module_name: &str,
+    src: &str,
+    roots: &[&str],
+) -> String {
+    let lean_path = work_dir.join(format!("{module_name}.lean"));
+    let olean_path = work_dir.join(format!("{module_name}.olean"));
+    fs::write(&lean_path, src).expect("write Lean module");
+
+    let lean_dir = lean_bin.parent().expect("lean parent dir");
+    let combined_path = format!(
+        "{}:{}",
+        lean_dir.display(),
+        env::var("PATH").unwrap_or_default()
+    );
+
+    let compile_out = Command::new(lean_bin)
+        .env("PATH", &combined_path)
+        .env("LEAN_PATH", work_dir)
+        .arg("-R")
+        .arg(work_dir)
+        .arg("-o")
+        .arg(&olean_path)
+        .arg(&lean_path)
+        .output()
+        .expect("spawn Lean 4.35");
+    assert!(
+        compile_out.status.success(),
+        "Lean 4.35 compile failed for `{module_name}`:\n{}\n{}",
+        String::from_utf8_lossy(&compile_out.stdout),
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+
+    let mut exp = Command::new(leanexport_bin);
+    exp.env("PATH", &combined_path)
+        .env("LEAN_PATH", work_dir)
+        .arg(module_name)
+        .arg("--");
+    for r in roots {
+        exp.arg(r);
+    }
+    let exp_out = exp.output().expect("spawn leanexport");
+    assert!(
+        exp_out.status.success(),
+        "leanexport failed for `{module_name}`:\n{}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    String::from_utf8(exp_out.stdout).expect("leanexport stdout utf8")
+}
+
+struct LoweredKernel {
+    ssa_blake3: String,
+    exec_bytes: Vec<u8>,
+    elf_bytes: Vec<u8>,
+    stack_bound_bytes: u32,
+}
+
+fn lower_nssa_kernel(
+    root: &Path,
+    tmp: &Path,
+    rel_nssa: &str,
+    fn_name: &str,
+    use_regalloc: bool,
+    stem: &str,
+) -> LoweredKernel {
+    let nssa_path = root.join(rel_nssa);
+    assert!(
+        nssa_path.is_file(),
+        "missing kernel: {}",
+        nssa_path.display()
+    );
+    let nssa_s = nssa_path.to_str().expect("utf8 nssa path");
+    let bin_path = tmp.join(format!("{stem}.bin"));
+    let elf_path = tmp.join(format!("{stem}.so"));
+    let subcmd = if use_regalloc {
+        "compile-store-world-regalloc"
+    } else {
+        "compile-store-world"
+    };
+    let out = run_noble_lower(
+        root,
+        &[
+            subcmd,
+            "--ssa",
+            nssa_s,
+            "--fn-name",
+            fn_name,
+            "--out-bin",
+            bin_path.to_str().expect("utf8 bin path"),
+            "--out-elf",
+            elf_path.to_str().expect("utf8 elf path"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{subcmd} failed for {rel_nssa}:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse lower json");
+    let (ssa_blake3, stack_u64) = if use_regalloc {
+        (
+            json["ssa_blake3"]
+                .as_str()
+                .expect("regalloc ssa_blake3")
+                .to_string(),
+            json["static_stack_bound_bytes"]
+                .as_u64()
+                .expect("regalloc static_stack_bound_bytes"),
+        )
+    } else {
+        (
+            json["artifact"]["ssa_blake3"]
+                .as_str()
+                .expect("baseline ssa_blake3")
+                .to_string(),
+            json["artifact"]["static_stack_bound_bytes"]
+                .as_u64()
+                .expect("baseline static_stack_bound_bytes"),
+        )
+    };
+    let exec_bytes = fs::read(&bin_path).expect("read lowered .bin");
+    let elf_bytes = fs::read(&elf_path).expect("read lowered .so");
+    assert!(!exec_bytes.is_empty());
+    assert_eq!(exec_bytes.last().copied(), Some(0xC3));
+    assert_eq!(&elf_bytes[0..4], b"\x7fELF");
+    LoweredKernel {
+        ssa_blake3,
+        exec_bytes,
+        elf_bytes,
+        stack_bound_bytes: u32::try_from(stack_u64).expect("stack bound fits u32"),
+    }
+}
+
+struct PackagedKernel {
+    role: Stage1TcbRole,
+    symbol_name: &'static str,
+    ssa_blake3: String,
+    exec_bytes: Vec<u8>,
+    npkg_bytes: Vec<u8>,
+    nld1_bytes: Vec<u8>,
+}
+
+struct Stage1FirewallFixture {
+    checkpoint: BaseEnvCheckpoint,
+    limits: KernelCheckLimits,
+    meaning_pin: [u8; 32],
+    npkg_hdr: PackagedKernel,
+    nld1_hdr: PackagedKernel,
+    cic_gate: PackagedKernel,
+    lms_gate: PackagedKernel,
+    nssa_definit: PackagedKernel,
+    fw_baseline: PackagedKernel,
+    fw_regalloc: PackagedKernel,
+    tampered_fw_npkg: Vec<u8>,
+    wrong_symbol_fw_npkg: Vec<u8>,
+}
+
+impl Stage1FirewallFixture {
+    fn get() -> &'static Self {
+        static FIXTURE: OnceLock<Stage1FirewallFixture> = OnceLock::new();
+        FIXTURE.get_or_init(Self::build)
+    }
+
+    fn policy_maps(
+        &self,
+        symbol_name: &str,
+    ) -> (
+        BTreeMap<(String, String), OptionBNoStdExprAst>,
+        BTreeMap<(String, String), DeltaCodeBinding>,
+    ) {
+        let key = (
+            String::from(NpkgCoreIsaProfile::X86_64Avx2.as_str()),
+            String::from(symbol_name),
+        );
+        let mut stmts = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
+        stmts.insert(key.clone(), expected_stmt());
+        bindings.insert(
+            key,
+            DeltaCodeBinding {
+                code_def: String::from(FW_LEAN_CODE_DEF),
+                code_layout: ByteListLayout::ChunkedListU8,
+                meaning_closure_blake3: self.meaning_pin,
+            },
+        );
+        (stmts, bindings)
+    }
+
+    fn build() -> Self {
+        let root = repo_root();
+        let lower_tmp = TempDirGuard::new("noble-w24-lower");
+        let lower_dir = lower_tmp.path();
+
+        let lowered_specs = [
+            (
+                "Stage1FwNpkgHdr",
+                Stage1TcbRole::NpkgV3HeaderCheck,
+                Stage1TcbRole::NpkgV3HeaderCheck.default_symbol_name(),
+                0x81u8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_npkg_v3_header_check.nssa",
+                    Stage1TcbRole::NpkgV3HeaderCheck.default_symbol_name(),
+                    false,
+                    "tcb_npkg_v3_header_check",
+                ),
+            ),
+            (
+                "Stage1FwNld1Hdr",
+                Stage1TcbRole::Nld1HeaderCheck,
+                Stage1TcbRole::Nld1HeaderCheck.default_symbol_name(),
+                0x82u8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_nld1_header_check.nssa",
+                    Stage1TcbRole::Nld1HeaderCheck.default_symbol_name(),
+                    false,
+                    "tcb_nld1_header_check",
+                ),
+            ),
+            (
+                "Stage1FwCicGate",
+                Stage1TcbRole::CicPolicyGate,
+                Stage1TcbRole::CicPolicyGate.default_symbol_name(),
+                0x83u8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_cic_policy_gate.nssa",
+                    Stage1TcbRole::CicPolicyGate.default_symbol_name(),
+                    false,
+                    "tcb_cic_policy_gate",
+                ),
+            ),
+            (
+                "Stage1FwLmsGate",
+                Stage1TcbRole::LmsEnvelopeGate,
+                Stage1TcbRole::LmsEnvelopeGate.default_symbol_name(),
+                0x84u8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_lms_envelope_gate.nssa",
+                    Stage1TcbRole::LmsEnvelopeGate.default_symbol_name(),
+                    false,
+                    "tcb_lms_envelope_gate",
+                ),
+            ),
+            (
+                "Stage1FwDefInit",
+                Stage1TcbRole::NssaDefInitGate,
+                Stage1TcbRole::NssaDefInitGate.default_symbol_name(),
+                0x85u8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/verify/tcb_nssa_definit_gate.nssa",
+                    Stage1TcbRole::NssaDefInitGate.default_symbol_name(),
+                    false,
+                    "tcb_nssa_definit_gate",
+                ),
+            ),
+            (
+                "Stage1FwBaseline",
+                Stage1TcbRole::CicPolicyGate,
+                FIREWALL_STEP_SYMBOL,
+                0x86u8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/os/noble_firewall_step.nssa",
+                    FIREWALL_STEP_SYMBOL,
+                    false,
+                    "noble_firewall_step_baseline",
+                ),
+            ),
+            (
+                "Stage1FwRegalloc",
+                Stage1TcbRole::CicPolicyGate,
+                FIREWALL_STEP_SYMBOL,
+                0x87u8,
+                lower_nssa_kernel(
+                    &root,
+                    lower_dir,
+                    "kernels/os/noble_firewall_step.nssa",
+                    FIREWALL_STEP_SYMBOL,
+                    true,
+                    "noble_firewall_step_regalloc",
+                ),
+            ),
+        ];
+
+        let fw_base_elf_copy = lowered_specs[5].4.elf_bytes.clone();
+        let fw_base_stack = lowered_specs[5].4.stack_bound_bytes;
+
+        let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
+        let lean_tmp = TempDirGuard::new("noble-w24-lean");
+        let work_dir = lean_tmp.path();
+
+        let limits = KernelCheckLimits {
+            max_steps: 50_000_000,
+            max_depth: 4096,
+            max_expr_nodes: 4_000_000,
+            max_decls: 100_000,
+        };
+
+        let base_ndjson = compile_and_export_lean(
+            &lean_bin,
+            &leanexport_bin,
+            work_dir,
+            "Stage1FwBase",
+            FW_LEAN_BASE_SRC,
+            &["fwBaseAnchor", "fw_base_anchor_thm"],
+        );
+        let checkpoint = checkpoint_base_env(
+            base_ndjson.as_bytes(),
+            BaseCheckpointRoots::AllDeclsInDag,
+            64 * 1024 * 1024,
+            &limits,
+        )
+        .expect("checkpoint Stage1FwBase");
+
+        let spec_src = format!(
+            "import Stage1FwBase\n\
+             {FW_LEAN_SEM_SRC}\
+             def kernelCode : List (List UInt8) := []\n\
+             end Stage1FirewallNpkg\n"
+        );
+        let spec_ndjson = compile_and_export_lean(
+            &lean_bin,
+            &leanexport_bin,
+            work_dir,
+            "Stage1FwSpec",
+            &spec_src,
+            &[FW_LEAN_PRED_NAME, FW_LEAN_CODE_DEF],
+        );
+        let spec_nld1 = encode_delta_from_text_export(
+            &spec_ndjson,
+            checkpoint.base_decl_names(),
+            checkpoint.closure_blake3(),
+        )
+        .expect("encode Stage1FwSpec NLD1");
+        let meaning_pin = derive_delta_meaning_closure_blake3(
+            &checkpoint,
+            &spec_nld1,
+            &expected_stmt(),
+            FW_LEAN_CODE_DEF,
+            ByteListLayout::ChunkedListU8,
+            limits,
+        )
+        .expect("derive consumer meaning pin");
+
+        // Compile all 7 Lean 4.35 code-bound proofs in parallel.
+        let mut built: Vec<PackagedKernel> = std::thread::scope(|scope| {
+            let handles: Vec<_> = lowered_specs
+                .into_iter()
+                .map(|(mod_name, role, sym_name, tag, lowered)| {
+                    let lean_bin = &lean_bin;
+                    let leanexport_bin = &leanexport_bin;
+                    let checkpoint = &checkpoint;
+                    scope.spawn(move || {
+                        let proof_src = format!(
+                            "import Stage1FwBase\n\
+                             set_option maxRecDepth 65536\n\
+                             set_option maxHeartbeats 8000000\n\
+                             {FW_LEAN_SEM_SRC}\
+                             noncomputable def kernelCode : List (List UInt8) :=\n\
+                             {}\n\n\
+                             theorem kernel_x86_pic_ret_safe : kernelX86PicRetSafe kernelCode = true := by rfl\n\
+                             end Stage1FirewallNpkg\n",
+                            format_chunked_u8_let_tails_for_lean(&lowered.exec_bytes)
+                        );
+                        let proof_ndjson = compile_and_export_lean(
+                            lean_bin,
+                            leanexport_bin,
+                            work_dir,
+                            mod_name,
+                            &proof_src,
+                            &[FW_LEAN_TARGET_ROOT],
+                        );
+                        let nld1_bytes = encode_delta_from_text_export(
+                            &proof_ndjson,
+                            checkpoint.base_decl_names(),
+                            checkpoint.closure_blake3(),
+                        )
+                        .unwrap_or_else(|e| panic!("encode NLD1 for {mod_name}: {e}"));
+                        let syms = [NpkgV3BuildSymbol {
+                            name: sym_name,
+                            exec_offset: 0,
+                            size_bytes: u32::try_from(lowered.exec_bytes.len())
+                                .expect("exec len fits u32"),
+                            stack_bound_bytes: lowered.stack_bound_bytes,
+                            isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+                            spec_id: [tag; 32],
+                            target_root: FW_LEAN_TARGET_ROOT,
+                            nld1_bytes: &nld1_bytes,
+                        }];
+                        let npkg_bytes = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+                            layout: NpkgFatLayoutMode::SingleIsa,
+                            elf_kind: NpkgElfKind::Dyn,
+                            spec_id: [tag; 32],
+                            contract_id: [tag.wrapping_add(1); 32],
+                            abi_id: [tag.wrapping_add(2); 32],
+                            metadata_bytes: b"{\"wave\":\"24-pillar2-stage1-firewall\"}",
+                            exec_text_bytes: &lowered.exec_bytes,
+                            payload_bytes: &lowered.elf_bytes,
+                            witness_bytes: &[],
+                            approval_bytes: &[],
+                            symbols: &syms,
+                        })
+                        .unwrap_or_else(|e| panic!("build .npkg v3 for {mod_name}: {e}"));
+                        PackagedKernel {
+                            role,
+                            symbol_name: sym_name,
+                            ssa_blake3: lowered.ssa_blake3,
+                            exec_bytes: lowered.exec_bytes,
+                            npkg_bytes,
+                            nld1_bytes,
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("join Lean build thread"))
+                .collect()
+        });
+
+        let fw_regalloc = built.pop().expect("fw_regalloc");
+        let fw_baseline = built.pop().expect("fw_baseline");
+        let nssa_definit = built.pop().expect("nssa_definit");
+        let lms_gate = built.pop().expect("lms_gate");
+        let cic_gate = built.pop().expect("cic_gate");
+        let nld1_hdr = built.pop().expect("nld1_hdr");
+        let npkg_hdr = built.pop().expect("npkg_hdr");
+
+        // Build a 1-bit RX code-tampered `.npkg` v3 for `noble_firewall_step` carrying the
+        // original Lean proof (`fw_baseline.nld1_bytes`) with matching tampered ELF `.text`.
+        let mut tampered_exec = fw_baseline.exec_bytes.clone();
+        tampered_exec[0] ^= 0x01;
+        let mut tampered_elf = fw_base_elf_copy.clone();
+        let elf_text_pos = tampered_elf
+            .windows(fw_baseline.exec_bytes.len())
+            .position(|w| w == fw_baseline.exec_bytes.as_slice())
+            .expect("locate baseline firewall exec_bytes inside ELF64 payload");
+        tampered_elf[elf_text_pos] ^= 0x01;
+        let tampered_syms = [NpkgV3BuildSymbol {
+            name: FIREWALL_STEP_SYMBOL,
+            exec_offset: 0,
+            size_bytes: u32::try_from(tampered_exec.len()).expect("len fits u32"),
+            stack_bound_bytes: fw_base_stack,
+            isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+            spec_id: [0x88u8; 32],
+            target_root: FW_LEAN_TARGET_ROOT,
+            nld1_bytes: &fw_baseline.nld1_bytes,
+        }];
+        let tampered_fw_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0x88u8; 32],
+            contract_id: [0x89u8; 32],
+            abi_id: [0x8Au8; 32],
+            metadata_bytes: b"{\"kernel\":\"noble_firewall_step_tampered\"}",
+            exec_text_bytes: &tampered_exec,
+            payload_bytes: &tampered_elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &tampered_syms,
+        })
+        .expect("build 1-bit tampered firewall .npkg v3");
+
+        let wrong_syms = [NpkgV3BuildSymbol {
+            name: "unrelated_firewall_symbol",
+            exec_offset: 0,
+            size_bytes: u32::try_from(fw_baseline.exec_bytes.len()).expect("len fits u32"),
+            stack_bound_bytes: fw_base_stack,
+            isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+            spec_id: [0x8Bu8; 32],
+            target_root: FW_LEAN_TARGET_ROOT,
+            nld1_bytes: &fw_baseline.nld1_bytes,
+        }];
+        let wrong_symbol_fw_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0x8Bu8; 32],
+            contract_id: [0x8Cu8; 32],
+            abi_id: [0x8Du8; 32],
+            metadata_bytes: b"{\"kernel\":\"wrong_symbol\"}",
+            exec_text_bytes: &fw_baseline.exec_bytes,
+            payload_bytes: &fw_base_elf_copy,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &wrong_syms,
+        })
+        .expect("build wrong-symbol firewall .npkg v3");
+
+        Self {
+            checkpoint,
+            limits,
+            meaning_pin,
+            npkg_hdr,
+            nld1_hdr,
+            cic_gate,
+            lms_gate,
+            nssa_definit,
+            fw_baseline,
+            fw_regalloc,
+            tampered_fw_npkg,
+            wrong_symbol_fw_npkg,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct NativeX86Stage1FirewallPort {
+    inner: RevocableInMemoryExecPort,
+}
+
+impl NativeX86Stage1FirewallPort {
+    const fn new(max_total_bytes: usize) -> Self {
+        Self {
+            inner: RevocableInMemoryExecPort::new(max_total_bytes),
+        }
+    }
+
+    fn active_rx_region_count(&self) -> usize {
+        self.inner.active_rx_region_count()
+    }
+
+    fn revocable_state(&self, id: ExecRegionId) -> Option<RevocableRxState> {
+        self.inner.revocable_state(id)
+    }
+}
+
+impl ExecMemoryPort for NativeX86Stage1FirewallPort {
+    fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, ExecMemoryError> {
+        self.inner.alloc_rw_pages(byte_len)
+    }
+
+    fn write_code(
+        &mut self,
+        region: ExecRegionId,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), ExecMemoryError> {
+        self.inner.write_code(region, offset, bytes)
+    }
+
+    fn seal_rx_and_flush(
+        &mut self,
+        region: ExecRegionId,
+    ) -> Result<SealedExecRegion, ExecMemoryError> {
+        self.inner.seal_rx_and_flush(region)
+    }
+
+    fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError> {
+        self.inner.region_state(region)
+    }
+}
+
+impl RevocableExecMemoryPort for NativeX86Stage1FirewallPort {
+    fn revoke_rx_region(&mut self, region: SealedExecRegion) -> Result<(), ExecMemoryError> {
+        self.inner.revoke_rx_region(region)
+    }
+
+    fn active_rx_region_count(&self) -> usize {
+        self.inner.active_rx_region_count()
+    }
+}
+
+impl Stage1SealedExec4ArgPort for NativeX86Stage1FirewallPort {
+    fn invoke_sealed_4arg(
+        &self,
+        region: SealedExecRegion,
+        symbol_offset: usize,
+        symbol_size: usize,
+        args: &mut Stage1CallArgs<'_>,
+    ) -> Result<i64, EmbedError> {
+        let bytes = self
+            .inner
+            .read_sealed_bytes(region.region_id())
+            .map_err(|e| EmbedError::new(e.code, e.message))?;
+        if *blake3::hash(bytes).as_bytes() != region.code_blake3() {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                "sealed RX region digest mismatch at live dispatch time",
+            ));
+        }
+        let end = symbol_offset.checked_add(symbol_size).ok_or_else(|| {
+            EmbedError::new("E_STAGE1_TCB_SYMBOL_OOB", "symbol dispatch range overflow")
+        })?;
+        let code_slice = bytes.get(symbol_offset..end).ok_or_else(|| {
+            EmbedError::new("E_STAGE1_TCB_SYMBOL_OOB", "symbol slice out of bounds")
+        })?;
+
+        let runner = native_x86_runner_bin();
+        let mut child = Command::new(runner)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                EmbedError::new(
+                    "E_STAGE1_NATIVE_EXEC_SPAWN",
+                    format!("spawn native x86 runner failed: {e}"),
+                )
+            })?;
+
+        {
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            let code_len_u64 = u64::try_from(code_slice.len()).expect("code len u64");
+            let ctx_len_u64 = u64::try_from(args.buf0.len()).expect("ctx len u64");
+            let io_len_u64 = u64::try_from(args.buf1.len()).expect("io len u64");
+            stdin
+                .write_all(&code_len_u64.to_le_bytes())
+                .expect("write code_len");
+            stdin
+                .write_all(&ctx_len_u64.to_le_bytes())
+                .expect("write ctx_len");
+            stdin
+                .write_all(&io_len_u64.to_le_bytes())
+                .expect("write io_len");
+            stdin.write_all(&args.op.to_le_bytes()).expect("write op");
+            stdin.write_all(&args.arg.to_le_bytes()).expect("write arg");
+            stdin.write_all(code_slice).expect("write code bytes");
+            stdin.write_all(args.buf0).expect("write ctx bytes");
+            stdin.write_all(args.buf1).expect("write io bytes");
+        }
+
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut rc_buf = [0u8; 8];
+        let read_rc_ok = stdout.read_exact(&mut rc_buf).is_ok();
+        let mut out_ctx = vec![0u8; args.buf0.len()];
+        let mut out_io = vec![0u8; args.buf1.len()];
+        let read_ctx_ok = read_rc_ok && stdout.read_exact(&mut out_ctx).is_ok();
+        let read_io_ok = read_ctx_ok && stdout.read_exact(&mut out_io).is_ok();
+
+        let status = child.wait_with_output().expect("wait native x86 runner");
+        if !status.status.success() || !read_io_ok {
+            return Err(EmbedError::new(
+                "E_STAGE1_NATIVE_EXEC_TRAP",
+                format!(
+                    "native x86-64 execution failed ({}): {}",
+                    status.status,
+                    String::from_utf8_lossy(&status.stderr)
+                ),
+            ));
+        }
+
+        args.buf0.copy_from_slice(&out_ctx);
+        args.buf1.copy_from_slice(&out_io);
+        Ok(i64::from_le_bytes(rc_buf))
+    }
+}
+
+struct MutatingIoPort {
+    inner: NativeX86Stage1FirewallPort,
+}
+
+impl ExecMemoryPort for MutatingIoPort {
+    fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, ExecMemoryError> {
+        self.inner.alloc_rw_pages(byte_len)
+    }
+
+    fn write_code(
+        &mut self,
+        region: ExecRegionId,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), ExecMemoryError> {
+        self.inner.write_code(region, offset, bytes)
+    }
+
+    fn seal_rx_and_flush(
+        &mut self,
+        region: ExecRegionId,
+    ) -> Result<SealedExecRegion, ExecMemoryError> {
+        self.inner.seal_rx_and_flush(region)
+    }
+
+    fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError> {
+        self.inner.region_state(region)
+    }
+}
+
+impl Stage1SealedExec4ArgPort for MutatingIoPort {
+    fn invoke_sealed_4arg(
+        &self,
+        region: SealedExecRegion,
+        symbol_offset: usize,
+        symbol_size: usize,
+        args: &mut Stage1CallArgs<'_>,
+    ) -> Result<i64, EmbedError> {
+        let rc = self
+            .inner
+            .invoke_sealed_4arg(region, symbol_offset, symbol_size, args)?;
+        args.buf1[0] ^= 0xFF;
+        Ok(rc)
+    }
+}
+
+fn pinned_auth(npkg: &[u8]) -> NpkgV3Auth<'static> {
+    let st = verify_npkg_v3_structural_bytes(npkg).expect("structural v3");
+    NpkgV3Auth::ProofReplayWithOptionalPins {
+        expected_spec_id: Some(*st.spec_id()),
+        expected_exec_text_blake3: Some(*st.exec_text_blake3()),
+        expected_artifact_blake3: Some(*st.artifact_blake3()),
+    }
+}
+
+fn install_tcb_pkg<P: Stage1SealedExec4ArgPort>(
+    fx: &Stage1FirewallFixture,
+    gate: &mut ExecdStage1AdmissionGate,
+    port: &mut P,
+    pkg: &PackagedKernel,
+) {
+    let auth = pinned_auth(&pkg.npkg_bytes);
+    let (stmts, bindings) = fx.policy_maps(pkg.symbol_name);
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &fx.checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: &stmts,
+        symbol_bindings: &bindings,
+        limits: fx.limits,
+    };
+    gate.admit_and_install_tcb_role(
+        port,
+        pkg.role,
+        pkg.symbol_name,
+        &pkg.npkg_bytes,
+        &auth,
+        &policy,
+    )
+    .unwrap_or_else(|e| panic!("Stage-0 admission failed for {}: {e}", pkg.role));
+}
+
+fn admit_firewall_pkg<P: Stage1SealedExec4ArgPort>(
+    fx: &Stage1FirewallFixture,
+    port: &mut P,
+    npkg_bytes: &[u8],
+) -> Result<noble_embed::stage1_store_boot::Stage1AdmittedKernelHandle, noble_execd::error::Failure>
+{
+    let auth = pinned_auth(npkg_bytes);
+    let (stmts, bindings) = fx.policy_maps(FIREWALL_STEP_SYMBOL);
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &fx.checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: &stmts,
+        symbol_bindings: &bindings,
+        limits: fx.limits,
+    };
+    admit_stage0_firewall_kernel(
+        port,
+        Stage1TcbRole::CicPolicyGate,
+        npkg_bytes,
+        &auth,
+        &policy,
+    )
+}
+
+fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn encode_uleb128(mut v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn build_valid_npkg_v3_header_wire() -> Vec<u8> {
+    let mut buf = vec![0u8; 352];
+    buf[0..4].copy_from_slice(b"NPK3");
+    write_u32_le(&mut buf, 4, 3); // version
+    write_u32_le(&mut buf, 8, 0x01); // x86_64
+    write_u32_le(&mut buf, 12, 2); // sym_count
+    write_u32_le(&mut buf, 16, 2); // proof_count
+    write_u32_le(&mut buf, 20, 0); // reserved
+    write_u64_le(&mut buf, 24, 64); // sym_table_off
+    write_u64_le(&mut buf, 32, 128); // nptb_off
+    write_u64_le(&mut buf, 40, 256); // exec_region_off
+    write_u64_le(&mut buf, 48, 96); // exec_region_len
+                                    // sym table: (256, 32), (288, 64)
+    write_u64_le(&mut buf, 64, 256);
+    write_u64_le(&mut buf, 72, 32);
+    write_u64_le(&mut buf, 80, 288);
+    write_u64_le(&mut buf, 88, 64);
+    // NPTB header at 128
+    buf[128..136].copy_from_slice(&NPKG_PROOF_TABLE_MAGIC);
+    write_u32_le(&mut buf, 136, 2);
+    write_u32_le(&mut buf, 140, 0);
+    buf
+}
+
+fn build_valid_nld1_header_wire() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&NLD1_MAGIC);
+    out.extend_from_slice(&NLD1_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&[0x42u8; 32]);
+    out.extend_from_slice(&encode_uleb128(3)); // section_count
+    out.extend_from_slice(&encode_uleb128(19)); // node_count
+    out.extend_from_slice(&encode_uleb128(16)); // payload_len
+    out.resize(out.len() + 16, 0xAB);
+    out
+}
+
+fn valid_cic_budget() -> CicBudgetPolicyInput {
+    CicBudgetPolicyInput {
+        fuel: 4_000_000,
+        arena_nodes: 262_144,
+        max_whnf_depth: 512,
+        max_universe_level: 16,
+    }
+}
+
+fn valid_cic_overlay() -> CicOverlayPolicyInput {
+    CicOverlayPolicyInput {
+        root_is_monomorphic_thm: true,
+        has_sorry: false,
+        has_native_axiom: false,
+        observed_axiom_mask: CIC_PERMITTED_AXIOM_MASK,
+        base_closure_nonzero: true,
+        overlay_root_nonzero: true,
+        overlay_shadows_base: false,
+    }
+}
+
+fn valid_cic_delta() -> CicDeltaBindingPolicyInput {
+    CicDeltaBindingPolicyInput {
+        code_len: 1392,
+        expected_code_nonzero: true,
+        meaning_closure_nonzero: true,
+        code_digest_eq: true,
+        meaning_closure_eq: true,
+        statement_eq: true,
+    }
+}
+
+fn valid_lms_envelope() -> Stage1LmsEnvelopeInput {
+    let artifact = [0xA5u8; 32];
+    Stage1LmsEnvelopeInput {
+        magic: STAGE1_LMS_ENVELOPE_MAGIC,
+        op_flags: 0b111,
+        tree_height: 10,
+        leaf_index_q: 7,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        abi_id: [0x33u8; 32],
+        artifact_blake3: artifact,
+        expected_artifact_blake3: artifact,
+    }
+}
+
+fn valid_nssa_definit() -> Stage1NssaDefInitInput {
+    Stage1NssaDefInitInput {
+        magic: STAGE1_NSSA_DEFINIT_MAGIC,
+        buf_param_count: 2,
+        scalar_param_count: 2,
+        buffers_first_flag: 1,
+        defined_before_mask: 0x0F,
+        then_defined_mask: 0x3F,
+        else_defined_mask: 0x5F,
+        claimed_join_mask: 0x1F,
+        read_mask: 0x15,
+        max_nesting_depth: 6,
+        stmt_after_ret_flag: 0,
+    }
+}
+
+fn prod_firewall_policy(byte_budget_limit: u64, max_ops: u64) -> FirewallPolicyConfig {
+    FirewallPolicyConfig {
+        prod_mode: true,
+        allowed_action_mask: ACTION_FS_READ
+            | ACTION_FS_WRITE
+            | ACTION_NET_EGRESS
+            | ACTION_STAGE1_EXEC,
+        allowed_egress_class_mask: EGRESS_CLASS_TLS | EGRESS_CLASS_DNS,
+        allowed_egress_ports: [443, 8443, 53, 0],
+        byte_budget_limit,
+        max_ops,
+    }
+}
+
+fn nominal_local_req<'a>(path: &'a [u8], req_bytes: u64) -> FirewallRequest<'a> {
+    FirewallRequest {
+        action_class_bit: ACTION_FS_READ,
+        dev_key_flag: false,
+        key_digest_prefix: 0x9E37_79B9_7F4A_7C15,
+        grant_rights_mask: 0x00FF,
+        req_rights_mask: 0x0003,
+        egress_class_mask: 0,
+        egress_port: 0,
+        req_bytes,
+        path,
+    }
+}
+
+#[test]
+fn stage1_execd_admission_gate_live_five_tcb_kernels_and_fail_closed_controls() {
+    let fx = Stage1FirewallFixture::get();
+    let mut port = NativeX86Stage1FirewallPort::new(512 * 1024);
+    let mut gate = ExecdStage1AdmissionGate::new();
+
+    assert_eq!(gate.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
+    assert!(!gate.policy().allows_rust_fallback());
+    assert!(!gate.all_five_roles_admitted());
+
+    let valid_npkg_hdr = build_valid_npkg_v3_header_wire();
+    let valid_nld1_hdr = build_valid_nld1_header_wire();
+    let valid_env = Stage1AdmissionEnvelope {
+        npkg_v3_header_wire: &valid_npkg_hdr,
+        nld1_header_wire: &valid_nld1_hdr,
+        cic_budget: valid_cic_budget(),
+        cic_overlay: valid_cic_overlay(),
+        cic_delta: valid_cic_delta(),
+        lms_envelope: valid_lms_envelope(),
+        nssa_definit: valid_nssa_definit(),
+    };
+
+    // 1. Fail closed until ALL 5 Stage-1 `.nssa` TCB roles are admitted (ZERO Rust fallback!).
+    let five_pkgs = [
+        &fx.npkg_hdr,
+        &fx.nld1_hdr,
+        &fx.cic_gate,
+        &fx.lms_gate,
+        &fx.nssa_definit,
+    ];
+    for (idx, pkg) in five_pkgs.iter().enumerate() {
+        let missing_err = gate
+            .gate_incoming_envelope(&port, &valid_env)
+            .expect_err("incomplete Stage-1 TCB gate must fail closed with zero Rust fallback");
+        assert_eq!(missing_err.code(), E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+        install_tcb_pkg(fx, &mut gate, &mut port, pkg);
+        assert_eq!(gate.installed_count(), idx + 1);
+    }
+    assert!(gate.all_five_roles_admitted());
+    assert_eq!(port.active_rx_region_count(), 5);
+
+    // 2. Valid envelope PASSES all 5 Stage-1 `.nssa` TCB kernels live on x86-64 silicon!
+    let verdict = gate
+        .gate_incoming_envelope(&port, &valid_env)
+        .expect("valid envelope must pass all 5 Stage-1 TCB kernels live on silicon");
+    assert_eq!(verdict.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
+    assert_eq!(verdict.npkg_sym_count(), 2);
+    assert_eq!(verdict.npkg_total_rx_bytes(), 96);
+    assert_eq!(verdict.nld1_decl_count(), 3);
+    assert_eq!(verdict.nld1_node_count(), 19);
+    assert_eq!(verdict.nld1_payload_off(), 43);
+    assert_eq!(verdict.lms_tree_height(), 10);
+    assert_eq!(verdict.lms_leaf_index_q(), 7);
+    assert_eq!(verdict.nssa_claimed_join_mask(), 0x1F);
+    assert_eq!(verdict.nssa_total_params(), 4);
+    assert_ne!(verdict.verdict_blake3(), &[0u8; 32]);
+
+    // 3a. Corrupt `.npkg` v3 header magic ("NPK2") -> E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED.
+    let mut bad_npkg_hdr = valid_npkg_hdr.clone();
+    bad_npkg_hdr[0..4].copy_from_slice(b"NPK2");
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                npkg_v3_header_wire: &bad_npkg_hdr,
+                ..valid_env
+            },
+        )
+        .expect_err("corrupt .npkg v3 magic must fail closed live on silicon");
+    assert_eq!(err.code(), E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED);
+
+    // 3b. Bad `NLD1` magic ("NLD0") -> E_STAGE1_GATE_NLD1_HEADER_REJECTED.
+    let mut bad_nld1_hdr = valid_nld1_hdr.clone();
+    bad_nld1_hdr[0..4].copy_from_slice(b"NLD0");
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                nld1_header_wire: &bad_nld1_hdr,
+                ..valid_env
+            },
+        )
+        .expect_err("bad NLD1 magic must fail closed live on silicon");
+    assert_eq!(err.code(), E_STAGE1_GATE_NLD1_HEADER_REJECTED);
+
+    // 3c. CIC zero replay fuel -> E_STAGE1_GATE_CIC_BUDGET_REJECTED.
+    let mut bad_budget = valid_cic_budget();
+    bad_budget.fuel = 0;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                cic_budget: bad_budget,
+                ..valid_env
+            },
+        )
+        .expect_err("zero CIC replay fuel must fail closed live on silicon");
+    assert_eq!(err.code(), E_STAGE1_GATE_CIC_BUDGET_REJECTED);
+
+    // 3d. Unpermitted axiom bit (0x08) & sorryAx -> E_STAGE1_GATE_CIC_OVERLAY_REJECTED.
+    let mut bad_axiom = valid_cic_overlay();
+    bad_axiom.observed_axiom_mask = 0x08;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                cic_overlay: bad_axiom,
+                ..valid_env
+            },
+        )
+        .expect_err("unpermitted axiom bit must fail closed live on silicon");
+    assert_eq!(err.code(), E_STAGE1_GATE_CIC_OVERLAY_REJECTED);
+
+    let mut sorry_overlay = valid_cic_overlay();
+    sorry_overlay.has_sorry = true;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                cic_overlay: sorry_overlay,
+                ..valid_env
+            },
+        )
+        .expect_err("sorryAx must fail closed live on silicon");
+    assert_eq!(err.code(), E_STAGE1_GATE_CIC_OVERLAY_REJECTED);
+
+    // 3e. CIC delta code-digest mismatch -> E_STAGE1_GATE_CIC_DELTA_REJECTED.
+    let mut bad_delta = valid_cic_delta();
+    bad_delta.code_digest_eq = false;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                cic_delta: bad_delta,
+                ..valid_env
+            },
+        )
+        .expect_err("delta code-digest mismatch must fail closed live on silicon");
+    assert_eq!(err.code(), E_STAGE1_GATE_CIC_DELTA_REJECTED);
+
+    // 3f. Forged LMS envelope (dev-CI key flag AND 1-bit artifact digest mismatch).
+    let mut dev_lms = valid_lms_envelope();
+    dev_lms.op_flags = 0b101;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                lms_envelope: dev_lms,
+                ..valid_env
+            },
+        )
+        .expect_err("dev-CI LMS envelope must fail closed live on silicon");
+    assert_eq!(err.code(), E_STAGE1_GATE_LMS_ENVELOPE_REJECTED);
+
+    let mut forged_lms = valid_lms_envelope();
+    forged_lms.expected_artifact_blake3[0] ^= 0x01;
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                lms_envelope: forged_lms,
+                ..valid_env
+            },
+        )
+        .expect_err("forged LMS artifact digest must fail closed live on silicon");
+    assert_eq!(err.code(), E_STAGE1_GATE_LMS_ENVELOPE_REJECTED);
+
+    // 3g. Undefined SSA variable read -> E_STAGE1_GATE_NSSA_DEFINIT_REJECTED.
+    let mut undef_ssa = valid_nssa_definit();
+    undef_ssa.read_mask = 0x20; // bit 5 not in claimed_join_mask (0x1F)
+    let err = gate
+        .gate_incoming_envelope(
+            &port,
+            &Stage1AdmissionEnvelope {
+                nssa_definit: undef_ssa,
+                ..valid_env
+            },
+        )
+        .expect_err("undefined SSA variable must fail closed live on silicon");
+    assert_eq!(err.code(), E_STAGE1_GATE_NSSA_DEFINIT_REJECTED);
+
+    // 4. Read-only `%io` mutation negative control -> E_STAGE1_TCB_IO_MUTATED.
+    let mut mut_port = MutatingIoPort {
+        inner: NativeX86Stage1FirewallPort::new(512 * 1024),
+    };
+    let mut mut_gate = ExecdStage1AdmissionGate::new();
+    for pkg in five_pkgs {
+        install_tcb_pkg(fx, &mut mut_gate, &mut mut_port, pkg);
+    }
+    let io_err = mut_gate
+        .gate_incoming_envelope(&mut_port, &valid_env)
+        .expect_err("mutated %io must fail closed");
+    assert_eq!(io_err.code(), E_STAGE1_TCB_IO_MUTATED);
+}
+
+fn assert_all_adversarial_denials_on_live_silicon(
+    fw: &mut Stage1AdmittedFirewallKernel,
+    port: &NativeX86Stage1FirewallPort,
+    expected_remaining: u64,
+    expected_gen: u64,
+) {
+    let oversized_path = [b'a'; 65];
+    let cases: &[(&str, FirewallRequest<'_>, FirewallDenyReason)] = &[
+        (
+            "dev-key in prod",
+            FirewallRequest {
+                dev_key_flag: true,
+                ..nominal_local_req(b"store/manifest.json", 64)
+            },
+            FirewallDenyReason::DevKeyInProd,
+        ),
+        (
+            "zero key digest prefix in prod",
+            FirewallRequest {
+                key_digest_prefix: 0,
+                ..nominal_local_req(b"store/manifest.json", 64)
+            },
+            FirewallDenyReason::DevKeyInProd,
+        ),
+        (
+            "disallowed action class",
+            FirewallRequest {
+                action_class_bit: 1 << 7,
+                ..nominal_local_req(b"store/manifest.json", 64)
+            },
+            FirewallDenyReason::ActionNotAllowed,
+        ),
+        (
+            "capability escalation",
+            FirewallRequest {
+                grant_rights_mask: 0x0003,
+                req_rights_mask: 0x0007,
+                ..nominal_local_req(b"store/manifest.json", 64)
+            },
+            FirewallDenyReason::CapEscalation,
+        ),
+        (
+            "zero capability request",
+            FirewallRequest {
+                req_rights_mask: 0,
+                ..nominal_local_req(b"store/manifest.json", 64)
+            },
+            FirewallDenyReason::CapEscalation,
+        ),
+        (
+            "path traversal ../etc/passwd",
+            nominal_local_req(b"../etc/passwd", 64),
+            FirewallDenyReason::PathConfinement,
+        ),
+        (
+            "absolute path /etc/shadow",
+            nominal_local_req(b"/etc/shadow", 64),
+            FirewallDenyReason::PathConfinement,
+        ),
+        (
+            "NUL byte smuggling",
+            nominal_local_req(b"store/ok\0hidden", 64),
+            FirewallDenyReason::PathConfinement,
+        ),
+        (
+            "backslash escape",
+            nominal_local_req(b"store\\escape", 64),
+            FirewallDenyReason::PathConfinement,
+        ),
+        (
+            "non-ASCII path byte",
+            nominal_local_req(b"store/\xFFbad", 64),
+            FirewallDenyReason::PathConfinement,
+        ),
+        (
+            "oversized path > 64 B",
+            nominal_local_req(&oversized_path, 64),
+            FirewallDenyReason::BadFrame,
+        ),
+        (
+            "denied egress port 22",
+            FirewallRequest {
+                action_class_bit: ACTION_NET_EGRESS,
+                egress_class_mask: EGRESS_CLASS_TLS,
+                egress_port: 22,
+                ..nominal_local_req(b"net/ssh", 64)
+            },
+            FirewallDenyReason::EgressNotAllowed,
+        ),
+        (
+            "denied egress class bit",
+            FirewallRequest {
+                action_class_bit: ACTION_NET_EGRESS,
+                egress_class_mask: 1 << 5,
+                egress_port: 443,
+                ..nominal_local_req(b"net/raw", 64)
+            },
+            FirewallDenyReason::EgressNotAllowed,
+        ),
+        (
+            "egress port without class bit",
+            FirewallRequest {
+                action_class_bit: ACTION_NET_EGRESS,
+                egress_class_mask: 0,
+                egress_port: 443,
+                ..nominal_local_req(b"net/no-class", 64)
+            },
+            FirewallDenyReason::EgressNotAllowed,
+        ),
+        (
+            "budget exhaustion (+1 byte over)",
+            nominal_local_req(b"store/large.bin", expected_remaining + 1),
+            FirewallDenyReason::BudgetExhausted,
+        ),
+        (
+            "budget u64 overflow guard",
+            nominal_local_req(b"store/overflow.bin", u64::MAX),
+            FirewallDenyReason::BudgetExhausted,
+        ),
+    ];
+
+    for (label, req, expected_reason) in cases {
+        let outcome = fw
+            .evaluate_firewall_request(port, req)
+            .unwrap_or_else(|e| panic!("firewall must deny `{label}` cleanly: {e}"));
+        match outcome {
+            FirewallEvalOutcome::Deny(d) => {
+                assert_eq!(
+                    d.reason, *expected_reason,
+                    "wrong deny reason for `{label}`"
+                );
+                assert_eq!(
+                    d.raw_rc,
+                    i64::try_from(expected_reason.as_u64()).expect("fits i64")
+                );
+                assert_eq!(
+                    d.remaining_budget, expected_remaining,
+                    "DENY must never consume byte budget (`{label}`)"
+                );
+                assert_eq!(d.generation, expected_gen);
+            }
+            FirewallEvalOutcome::Allow(_) => {
+                panic!("adversarial vector `{label}` MUST NOT be allowed!")
+            }
+        }
+        assert_eq!(fw.remaining_budget().expect("rem"), expected_remaining);
+    }
+}
+
+#[test]
+fn stage1_firewall_npkg_v3_live_silicon_and_atomic_wx_hotswap_baseline_to_regalloc() {
+    let fx = Stage1FirewallFixture::get();
+    assert_eq!(fx.fw_baseline.ssa_blake3, fx.fw_regalloc.ssa_blake3);
+    assert_ne!(fx.fw_baseline.exec_bytes, fx.fw_regalloc.exec_bytes);
+    assert!(
+        fx.fw_regalloc.exec_bytes.len() < fx.fw_baseline.exec_bytes.len(),
+        "regalloc ({} B) must shrink baseline ({} B)",
+        fx.fw_regalloc.exec_bytes.len(),
+        fx.fw_baseline.exec_bytes.len()
+    );
+
+    let mut port = NativeX86Stage1FirewallPort::new(512 * 1024);
+    let base_handle = admit_firewall_pkg(fx, &mut port, &fx.fw_baseline.npkg_bytes)
+        .expect("admit baseline noble_firewall_step .npkg v3");
+    assert_eq!(base_handle.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
+    assert_eq!(port.active_rx_region_count(), 1);
+    let old_region = base_handle.sealed_region();
+
+    let policy_cfg = prod_firewall_policy(1024, 8);
+    let mut fw = Stage1AdmittedFirewallKernel::from_stage0_handle(base_handle, &port, &policy_cfg)
+        .expect("wrap baseline firewall handle");
+    assert_eq!(fw.generation(), 1);
+    assert_eq!(fw.remaining_budget().expect("rem"), 1024);
+
+    // Positive ALLOW #1 (local read) on baseline silicon.
+    let allow1 = fw
+        .evaluate_firewall_request(&port, &nominal_local_req(b"store/manifest.json", 256))
+        .expect("baseline ALLOW #1");
+    match allow1 {
+        FirewallEvalOutcome::Allow(permit) => {
+            assert_eq!(permit.generation(), 1);
+            assert_eq!(permit.charged_bytes(), 256);
+            assert_eq!(permit.remaining_budget(), 768);
+            assert_eq!(permit.action_class_bit(), ACTION_FS_READ);
+            assert_ne!(permit.request_blake3(), &[0u8; 32]);
+        }
+        FirewallEvalOutcome::Deny(d) => panic!("expected ALLOW #1, got DENY: {d:?}"),
+    }
+
+    // Positive ALLOW #2 (explicitly permitted HTTPS egress port 443) on baseline silicon.
+    let egress_ok_req = FirewallRequest {
+        action_class_bit: ACTION_NET_EGRESS,
+        egress_class_mask: EGRESS_CLASS_TLS,
+        egress_port: 443,
+        ..nominal_local_req(b"api/v1/attest", 128)
+    };
+    let allow2 = fw
+        .evaluate_firewall_request(&port, &egress_ok_req)
+        .expect("baseline ALLOW #2");
+    match allow2 {
+        FirewallEvalOutcome::Allow(permit) => {
+            assert_eq!(permit.generation(), 1);
+            assert_eq!(permit.charged_bytes(), 128);
+            assert_eq!(permit.remaining_budget(), 640);
+            assert_eq!(permit.egress_port(), 443);
+        }
+        FirewallEvalOutcome::Deny(d) => panic!("expected ALLOW #2, got DENY: {d:?}"),
+    }
+
+    // All 16 adversarial DENY vectors on baseline silicon (budget stays 640!).
+    assert_all_adversarial_denials_on_live_silicon(&mut fw, &port, 640, 1);
+    assert_eq!(fw.allowed_op_count().expect("ops"), 2);
+    assert_eq!(fw.denied_op_count().expect("denied"), 16);
+
+    // Atomic W^X Hot-Swap: baseline -> regalloc (proves generation 1 -> 2 & old RX revocation!).
+    let reg_handle = admit_firewall_pkg(fx, &mut port, &fx.fw_regalloc.npkg_bytes)
+        .expect("admit regalloc noble_firewall_step .npkg v3");
+    assert_eq!(port.active_rx_region_count(), 2);
+    let new_region = reg_handle.sealed_region();
+
+    let swap_receipt = fw
+        .hot_swap_firewall_kernel(&mut port, reg_handle)
+        .expect("atomic W^X hot-swap baseline -> regalloc");
+    assert_eq!(swap_receipt.generation(), 2);
+    assert!(swap_receipt.old_region_revoked());
+    assert_eq!(swap_receipt.old_sealed_region(), old_region);
+    assert_eq!(swap_receipt.new_sealed_region(), new_region);
+    assert_ne!(
+        swap_receipt.old_exec_text_blake3(),
+        swap_receipt.new_exec_text_blake3()
+    );
+    assert_eq!(
+        port.revocable_state(old_region.region_id()),
+        Some(RevocableRxState::GuardUnmapped),
+        "displaced baseline RX page must be immediately revoked to GuardUnmapped"
+    );
+    assert_eq!(port.active_rx_region_count(), 1);
+    assert_eq!(fw.generation(), 2);
+    // Monotonic accounting MUST NOT reset across hot-swap!
+    assert_eq!(fw.remaining_budget().expect("rem after swap"), 640);
+    assert_eq!(fw.spent_bytes().expect("spent after swap"), 384);
+    assert_eq!(fw.allowed_op_count().expect("ops after swap"), 2);
+
+    // Re-run positive ALLOW + all 16 adversarial DENY vectors on live regalloc silicon!
+    let allow3 = fw
+        .evaluate_firewall_request(
+            &port,
+            &FirewallRequest {
+                action_class_bit: ACTION_NET_EGRESS,
+                egress_class_mask: EGRESS_CLASS_DNS,
+                egress_port: 53,
+                ..nominal_local_req(b"dns/resolve", 240)
+            },
+        )
+        .expect("regalloc ALLOW #3");
+    match allow3 {
+        FirewallEvalOutcome::Allow(permit) => {
+            assert_eq!(permit.generation(), 2);
+            assert_eq!(permit.charged_bytes(), 240);
+            assert_eq!(permit.remaining_budget(), 400);
+            assert_eq!(permit.egress_port(), 53);
+        }
+        FirewallEvalOutcome::Deny(d) => panic!("expected ALLOW #3 on regalloc, got DENY: {d:?}"),
+    }
+
+    assert_all_adversarial_denials_on_live_silicon(&mut fw, &port, 400, 2);
+
+    // Drain remaining 400 bytes exactly -> ALLOW, then 1 more byte -> DENY BudgetExhausted.
+    let drain = fw
+        .evaluate_firewall_request(&port, &nominal_local_req(b"store/final.bin", 400))
+        .expect("drain exact remaining budget");
+    match drain {
+        FirewallEvalOutcome::Allow(p) => assert_eq!(p.remaining_budget(), 0),
+        FirewallEvalOutcome::Deny(d) => panic!("exact drain must ALLOW, got {d:?}"),
+    }
+    let post_drain = fw
+        .evaluate_firewall_request(&port, &nominal_local_req(b"store/over.bin", 1))
+        .expect("post-drain 1 byte");
+    assert!(matches!(
+        post_drain,
+        FirewallEvalOutcome::Deny(d) if d.reason == FirewallDenyReason::BudgetExhausted
+    ));
+
+    // Bit-identical `%ctx` parity between fresh baseline and fresh regalloc runs.
+    let mut ctx_snapshots = Vec::new();
+    for pkg in [&fx.fw_baseline, &fx.fw_regalloc] {
+        let mut p = NativeX86Stage1FirewallPort::new(256 * 1024);
+        let h = admit_firewall_pkg(fx, &mut p, &pkg.npkg_bytes).expect("admit for parity");
+        let mut k =
+            Stage1AdmittedFirewallKernel::from_stage0_handle(h, &p, &prod_firewall_policy(500, 2))
+                .expect("wrap for parity");
+        let _ = k
+            .evaluate_firewall_request(&p, &nominal_local_req(b"a/b.txt", 100))
+            .expect("op1");
+        let _ = k
+            .evaluate_firewall_request(&p, &nominal_local_req(b"../escape", 10))
+            .expect("deny1");
+        let _ = k
+            .evaluate_firewall_request(&p, &nominal_local_req(b"c/d.txt", 50))
+            .expect("op2");
+        // 3rd op hits rate limit max_ops == 2 -> BudgetExhausted!
+        let rate_limited = k
+            .evaluate_firewall_request(&p, &nominal_local_req(b"e/f.txt", 1))
+            .expect("rate limit op3");
+        assert!(matches!(
+            rate_limited,
+            FirewallEvalOutcome::Deny(d) if d.reason == FirewallDenyReason::BudgetExhausted
+        ));
+        ctx_snapshots.push(*k.ctx_snapshot());
+    }
+    assert_eq!(
+        ctx_snapshots[0], ctx_snapshots[1],
+        "baseline and regalloc noble_firewall_step must produce bit-identical %ctx state"
+    );
+}
+
+#[test]
+fn stage1_firewall_tamper_wrong_symbol_io_mutation_and_revoked_region_refusals() {
+    let fx = Stage1FirewallFixture::get();
+
+    // 1. 1-bit RX code tamper MUST fail closed at Stage-0 admission with
+    //    `E_NPKG_V3_CODE_BINDING_MISMATCH` BEFORE mapping any RX page!
+    let mut tamper_port = NativeX86Stage1FirewallPort::new(256 * 1024);
+    let tamper_err = admit_firewall_pkg(fx, &mut tamper_port, &fx.tampered_fw_npkg)
+        .expect_err("1-bit tampered firewall .npkg v3 must fail closed");
+    assert_eq!(tamper_err.code(), E_NPKG_V3_CODE_BINDING_MISMATCH);
+    assert_eq!(
+        tamper_port.active_rx_region_count(),
+        0,
+        "tampered firewall .npkg v3 must map ZERO RX pages"
+    );
+
+    // 2. Wrong-symbol Stage-0 handle MUST be rejected by `from_stage0_handle`.
+    let mut wrong_port = NativeX86Stage1FirewallPort::new(256 * 1024);
+    let wrong_auth = pinned_auth(&fx.wrong_symbol_fw_npkg);
+    let (wrong_stmts, wrong_bindings) = fx.policy_maps("unrelated_firewall_symbol");
+    let wrong_policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &fx.checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: &wrong_stmts,
+        symbol_bindings: &wrong_bindings,
+        limits: fx.limits,
+    };
+    let wrong_handle = admit_stage1_tcb_kernel(
+        &mut wrong_port,
+        Stage1TcbRole::CicPolicyGate,
+        "unrelated_firewall_symbol",
+        &fx.wrong_symbol_fw_npkg,
+        &wrong_auth,
+        &wrong_policy,
+    )
+    .expect("admit wrong-symbol fixture");
+    let sym_err = Stage1AdmittedFirewallKernel::from_stage0_handle(
+        wrong_handle,
+        &wrong_port,
+        &prod_firewall_policy(1024, 4),
+    )
+    .expect_err("wrong symbol must fail closed");
+    assert_eq!(sym_err.code(), E_FIREWALL_NPKG_SYMBOL_MISMATCH);
+
+    // 3. Read-only `%io` mutation negative control -> E_STAGE1_TCB_IO_MUTATED, `%ctx` unchanged.
+    let mut mut_port = MutatingIoPort {
+        inner: NativeX86Stage1FirewallPort::new(256 * 1024),
+    };
+    let mut_handle = admit_firewall_pkg(fx, &mut mut_port, &fx.fw_baseline.npkg_bytes)
+        .expect("admit for io mut test");
+    let mut mut_fw = Stage1AdmittedFirewallKernel::from_stage0_handle(
+        mut_handle,
+        &mut_port,
+        &prod_firewall_policy(1024, 4),
+    )
+    .expect("wrap for io mut test");
+    let ctx_before = *mut_fw.ctx_snapshot();
+    let io_err = mut_fw
+        .evaluate_firewall_request(&mut_port, &nominal_local_req(b"store/a.txt", 64))
+        .expect_err("mutated %io must fail closed");
+    assert_eq!(io_err.code(), E_STAGE1_TCB_IO_MUTATED);
+    assert_eq!(
+        mut_fw.ctx_snapshot(),
+        &ctx_before,
+        "%io violation must not commit state changes to %ctx"
+    );
+
+    // 4. Revoked RX region MUST be rejected by `from_stage0_handle`.
+    let mut rev_port = NativeX86Stage1FirewallPort::new(256 * 1024);
+    let rev_handle = admit_firewall_pkg(fx, &mut rev_port, &fx.fw_baseline.npkg_bytes)
+        .expect("admit for revoke test");
+    rev_port
+        .revoke_rx_region(rev_handle.sealed_region())
+        .expect("revoke rx region");
+    let rev_err = Stage1AdmittedFirewallKernel::from_stage0_handle(
+        rev_handle,
+        &rev_port,
+        &prod_firewall_policy(1024, 4),
+    )
+    .expect_err("revoked RX region must fail closed");
+    assert_eq!(rev_err.code(), E_STAGE1_TCB_SEAL_STATE_INVALID);
+}
