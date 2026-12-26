@@ -1,24 +1,17 @@
 use super::{
-    chk, custody::*, de, dn, option_b_sandbox::*, option_b_stmt_builder::*, receipt::*,
+    custody::*, de, dn, option_b_sandbox::*, option_b_stmt_builder::*, receipt::*,
     spec_manifest::*, RRes,
 };
 use crate::pqc_lms::LmsPublicKey;
+pub use noble_pcc_elf_core::tcb_parsers::pcc_receipt_ledger_core::RELEASE_CLAIM_ID_DOMAIN;
 use noble_pcc_elf_core::tcb_parsers::{
-    export_dag_parse_core::decode_hex32_nostd,
-    release_checker_core::{ReleaseCheckerCoreError as Rce, *},
+    pcc_receipt_ledger_core::*, release_checker_core::check_no_olean_cache_configured,
 };
 use noble_ssa_ast::SwImportId;
 use noble_verify_core::{
     evidence::ExecutionModel as Em, linked_admission::ValidatedLinkedGraph as Lg, resource_bound::*,
 };
 use std::path::{Path, PathBuf};
-pub const RELEASE_CLAIM_ID_DOMAIN: &str = "noble-pcc-release-claim-id/v1";
-macro_rules! re {
-    ($s:literal) => {
-        concat!("E_RELEASE_", $s)
-    };
-}
-const E_MM: &str = re!("OPTB_MANIFEST_MISMATCH");
 type O<T> = Option<T>;
 type Bo<'a> = BoundObligation<'a>;
 type Csw<'a> = ConsumerStoreWorldSpec<'a>;
@@ -29,15 +22,14 @@ ta!(
     Sp = OptionBSandboxPolicy, Bc = OptionBPinnedBaseClosure, Um = UntrustedSpecProfileManifest,
     Pk = LmsPublicKey, Imp = SwImportId, Rc = ReleaseChecker, Re = ReleaseEvidence, Pb = ProvenBound
 );
+fn rce(e: PccReceiptLedgerError) -> ReleaseDenial {
+    de(e.error_code())
+}
 pub fn decode_hex_32(h: &str, f: &str) -> RRes<B3> {
-    decode_hex32_nostd(h.trim().as_bytes()).map_err(|_| dn(re!("INVALID_HEX_DIGEST"), f))
+    decode_trimmed_hex32_nostd(h.as_bytes()).map_err(|e| dn(e.error_code(), f))
 }
 pub(crate) fn decode_strict_lower_hex_32(h: &str, f: &str, c: SS) -> RRes<B3> {
-    ensure_err!(
-        h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        dn(c, f)
-    );
-    decode_hex32_nostd(h.as_bytes()).map_err(|_| dn(c, f))
+    decode_strict_lower_hex32_nostd(h.as_bytes()).map_err(|_| dn(c, f))
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Subject {
@@ -65,14 +57,19 @@ pub enum Subject {
     },
 }
 impl Subject {
-    fn mt(&self, h: O<&mut crate::HashBuf>) -> (SS, B3) {
-        let (tag, art, pre, bs, suf) = match self {
+    fn eval(&self, src: O<&B3>) -> (SS, B3) {
+        match self {
             Self::StoreWorld {
                 fn_name: n,
                 ssa_blake3: a,
                 elf_text_blake3: e,
                 stmt_blake3: s,
-            } => ("store_world", *e, Some(n.as_str()), &[a, e, s][..], None),
+            } => (
+                "store_world",
+                src.map_or(*e, |c| {
+                    compute_store_world_claim_id(c, n.as_bytes(), a, e, s)
+                }),
+            ),
             Self::StoreWorldRegalloc {
                 fn_name: n,
                 ssa_blake3: a,
@@ -81,10 +78,9 @@ impl Subject {
                 stmt_blake3: s,
             } => (
                 "store_world_regalloc",
-                *e,
-                Some(n.as_str()),
-                &[a, m, e, s][..],
-                None,
+                src.map_or(*e, |c| {
+                    compute_store_world_regalloc_claim_id(c, n.as_bytes(), a, m, e, s)
+                }),
             ),
             Self::OptionBVerifiedExport {
                 spec_id: s,
@@ -96,60 +92,95 @@ impl Subject {
                 target_theorem_ast_blake3: g,
             } => (
                 "option_b_verified_export",
-                *r,
-                None,
-                &[s, c, a, k, r][..],
-                Some((t.as_str(), g)),
+                src.map_or(*r, |x| {
+                    compute_option_b_export_claim_id(x, s, c, a, k, r, t.as_bytes(), g)
+                }),
             ),
-        };
-        if let Some(h) = h {
-            h.cstr(tag);
-            if let Some(n) = pre {
-                h.cstr(n);
-            }
-            for &b in bs {
-                h.raw(b);
-            }
-            if let Some((t, g)) = suf {
-                h.cstr(t);
-                h.raw(g);
-            }
         }
-        (tag, art)
     }
     pub fn kind_tag(&self) -> SS {
-        self.mt(None).0
+        self.eval(None).0
     }
     pub fn artifact_blake3(&self) -> B3 {
-        self.mt(None).1
+        self.eval(None).1
     }
     pub fn claim_id(&self, src: &B3) -> B3 {
-        let mut h = crate::HashBuf::new(RELEASE_CLAIM_ID_DOMAIN);
-        h.raw(src);
-        self.mt(Some(&mut h));
-        h.bytes()
+        self.eval(Some(src)).1
     }
+}
+fn admit_optb(
+    e: &Ve,
+    v: &Rv,
+    m: &Vm,
+    st: u64,
+    art: B3,
+    warm: O<bool>,
+) -> RRes<VerifiedReleaseCheckWitness> {
+    let (b, ax) = (e.binding(), e.axioms());
+    let ap = ax.iter().all(|a| {
+        is_release_permitted_axiom_bytes(a.as_bytes())
+            && RELEASE_PERMITTED_AXIOMS.contains(&a.as_str())
+    });
+    let f = [
+        v.export_blake3() == e.export_blake3(),
+        v.binding() == b,
+        v.verification_depth() == e.verification_depth(),
+        v.statement_authority() == e.statement_authority(),
+        v.trust_model() == RELEASE_TRUST_MODEL,
+        v.leanchecker_paranoid_passed(),
+        v.axioms() == ax,
+        ap,
+        m.spec_id() == &b.spec_id,
+        m.contract_id() == &b.contract_id,
+        m.abi_id() == &b.abi_id,
+        m.semantics_closure_blake3() == &e.base_closure_blake3(),
+        m.target_theorem_ast_blake3() == &e.target_theorem_ast_blake3(),
+    ];
+    let u = [v.nanoda_stack_size_bytes(), st];
+    let n = [
+        v.nanoda_declarations_checked(),
+        e.dag_decl_count(),
+        v.con_ron_declarations_checked(),
+        e.dag_top_level_decl_count(),
+    ];
+    let d = [art, e.export_blake3(), e.base_closure_blake3()];
+    let res = match warm {
+        Some(wm) => {
+            let g = [
+                wm,
+                e.statement_authority() == SA::ConsumerGenerated,
+                e.verification_depth() == VD::StatementChecked,
+                true,
+            ];
+            verify_release_check_args(f, g, u, n, ax.len(), d)
+        }
+        None => verify_bound_cutover_args(f, u, n, d),
+    };
+    res.map_err(rce)
 }
 #[derive(Debug)]
 pub struct BoundObligation<'a>(Subject, &'a Ve, &'a Rv, &'a Vm);
 impl<'a> Bo<'a> {
     pub fn for_option_b_export(ve: &'a Ve, rv: &'a Rv, m: &'a Vm) -> RRes<Self> {
-        cutover(ve, rv, m, RELEASE_NANODA_STACK_BYTES)?;
         let b = ve.binding();
-        Ok(Self(
-            Subject::OptionBVerifiedExport {
-                spec_id: b.spec_id,
-                contract_id: b.contract_id,
-                abi_id: b.abi_id,
-                candidate_ssa_blake3: b.candidate_ssa_blake3,
-                artifact_blake3: b.artifact_blake3,
-                theorem_name: b.theorem_name.clone(),
-                target_theorem_ast_blake3: ve.target_theorem_ast_blake3(),
-            },
+        let w = admit_optb(
             ve,
             rv,
             m,
-        ))
+            RELEASE_NANODA_STACK_BYTES,
+            b.artifact_blake3,
+            None,
+        )?;
+        let sub = Subject::OptionBVerifiedExport {
+            spec_id: b.spec_id,
+            contract_id: b.contract_id,
+            abi_id: b.abi_id,
+            candidate_ssa_blake3: b.candidate_ssa_blake3,
+            artifact_blake3: w.artifact_blake3(),
+            theorem_name: b.theorem_name.clone(),
+            target_theorem_ast_blake3: ve.target_theorem_ast_blake3(),
+        };
+        Ok(Self(sub, ve, rv, m))
     }
     getters!(ref [subject => 0]: Subject;);
 }
@@ -185,6 +216,26 @@ impl Re {
     );
     pub const fn trust_model(&self) -> SS {
         RELEASE_TRUST_MODEL
+    }
+    pub(super) fn mint_args(&self) -> (u64, [U; 3], [u8; 2], [B3; 4]) {
+        (
+            self.ns,
+            [self.nd, self.cd, self.ax.len()],
+            [self.vd as u8, self.sa.map_or(0, |x| x as u8)],
+            [self.a, self.c, self.export_blake3, self.bc],
+        )
+    }
+    pub(super) fn bound_args(&self, thm: &str) -> ([bool; 4], [B3; 2], O<u64>) {
+        (
+            [
+                true,
+                self.sa == Some(SA::ConsumerGenerated),
+                self.vd != VD::StatementChecked,
+                self.vt.iter().any(|t| t == thm),
+            ],
+            [self.c, self.a],
+            self.ms,
+        )
     }
 }
 type Ctx<'a> = (&'a Bc, &'a Um, &'a Pk, &'a [Imp]);
@@ -234,6 +285,7 @@ macro_rules! api {
 }
 api!(
     {
+        certify_option_b => OptionBCertifyRequest (sb);
         certify_option_b_export => OptionBExportCertifyRequest (raw);
     }
     {
@@ -241,22 +293,6 @@ api!(
         certify_option_b_export_from_ssa, certify_linked_option_b_export_from_ssa => OptionBExportConsumerSsaCertifyRequest (raw);
     }
 );
-api!(
-    @mk OptionBCertifyRequest,
-    sb,
-    [binding: &'a OptionBTargetBinding; #[doc(hidden)] expected_theorem_ast: &'a OptionBExprAst;]
-);
-pub fn certify_option_b(t: Pt, m: u64, r: OptionBCertifyRequest<'_>) -> Res {
-    Rc::new(t, m, None).certify_option_b(r)
-}
-impl Rc {
-    pub fn certify_option_b(&self, r: OptionBCertifyRequest<'_>) -> Res {
-        self.pipe(
-            r.ps(),
-            Statement::External(r.binding, r.expected_theorem_ast),
-        )
-    }
-}
 #[derive(Clone, Debug)]
 pub struct ReleaseChecker {
     tc: Pt,
@@ -269,7 +305,7 @@ impl Rc {
     }
     fn nc(&self) -> RRes<()> {
         check_no_olean_cache_configured(self.warm.is_some())
-            .map_err(|_| de(re!("OPTB_OLEAN_CACHE_FORBIDDEN")))
+            .map_err(|e| rce(map_release_checker_core_err(e)))
     }
     fn pipe(&self, (src, (pb, um, pk, imps)): (Src<'_>, Ctx<'_>), stmt: Statement<'_>) -> Res {
         self.nc()?;
@@ -278,12 +314,17 @@ impl Rc {
             Statement::Consumer(b) => b.binding(),
         };
         let m = verify_spec_profile_manifest(um, pk, imps)?;
-        let sc = m.semantics_closure_blake3();
-        chk(
-            (m.spec_id(), m.contract_id(), m.abi_id(), sc)
-                == (&b.spec_id, &b.contract_id, &b.abi_id, &pb.closure_blake3()),
-            E_MM,
-        )?;
+        let pc = pb.closure_blake3();
+        verify_pipeline_manifest_arr(
+            [
+                m.spec_id(),
+                m.contract_id(),
+                m.abi_id(),
+                m.semantics_closure_blake3(),
+            ],
+            [&b.spec_id, &b.contract_id, &b.abi_id, &pc],
+        )
+        .map_err(rce)?;
         let buf;
         let nd = match src {
             Src::Sb(pol, mn, s, roots, base) => {
@@ -293,19 +334,18 @@ impl Rc {
             Src::Raw(raw) => raw,
         };
         if let Statement::Consumer(built) = &stmt {
-            chk(built.max_stack() == m.max_stack_bytes(), E_MM)?;
+            verify_release_consumer_stack_match(built.max_stack(), m.max_stack_bytes())
+                .map_err(rce)?;
         }
         let ve = verify_statement(nd, stmt, pb)?;
-        chk(
-            (m.target_theorem_ast_blake3(), sc)
-                == (&ve.target_theorem_ast_blake3(), &ve.base_closure_blake3()),
-            E_MM,
-        )?;
-        self.certify_verified_option_b(
-            &ve,
-            &replay_option_b_export_triple_kernel(&ve, &self.tc, self.ms)?,
-            &m,
+        let (ea, ec) = (ve.target_theorem_ast_blake3(), ve.base_closure_blake3());
+        verify_export_manifest_arr(
+            [m.target_theorem_ast_blake3(), m.semantics_closure_blake3()],
+            [&ea, &ec],
         )
+        .map_err(rce)?;
+        let rv = replay_option_b_export_triple_kernel(&ve, &self.tc, self.ms)?;
+        self.certify_verified_option_b(&ve, &rv, &m)
     }
     fn ssa(&self, sc: (Src<'_>, Ctx<'_>), spec: &Csw<'_>, linked: O<(&str, &Lg)>) -> Res {
         let b = match linked {
@@ -327,8 +367,7 @@ impl Rc {
         if let (Some(SA::ConsumerGenerated), true, Some(ms), Some(thm)) =
             (ev.sa, ev.vd != VD::StatementChecked, ev.ms, ev.vt.first())
         {
-            validate_verified_stack_bound_mint(true, false, true, true)
-                .map_err(|_| de(re!("RECEIPT_BOUND_UNPROVED")))?;
+            verify_release_stack_bound_mint_gate(true, false, true, true).map_err(rce)?;
             let x = InputDomain::new("store_world_entry", Default::default())
                 .and_then(|d| {
                     Pb::new(
@@ -346,75 +385,31 @@ impl Rc {
         RR::from_evidence(&ev)
     }
     pub fn certify(&self, BoundObligation(s, ve, rv, m): Bo<'_>) -> RRes<Re> {
-        self.nc()?;
-        cutover(ve, rv, m, self.tc.nanoda_stack_bytes())?;
-        let (cb, nd, cd, sa) = (
-            ve.base_closure_blake3(),
-            rv.nanoda_declarations_checked(),
-            rv.con_ron_declarations_checked(),
-            ve.statement_authority(),
-        );
-        let w = vrw(
-            rv.nanoda_stack_size_bytes(),
-            [nd, cd, ve.axioms().len()],
-            rv.leanchecker_paranoid_passed(),
-            [s.artifact_blake3(), ve.export_blake3(), cb],
+        let (sa, vd) = (ve.statement_authority(), ve.verification_depth());
+        let w = admit_optb(
+            ve,
+            rv,
+            m,
+            self.tc.nanoda_stack_bytes(),
+            s.artifact_blake3(),
+            Some(self.warm.is_some()),
         )?;
+        let bc = w.base_closure_blake3();
         Ok(Re {
             a: w.artifact_blake3(),
-            c: s.claim_id(&cb),
+            c: s.claim_id(&bc),
             s,
-            bc: w.base_closure_blake3(),
+            bc,
             export_blake3: w.export_blake3(),
             tc: self.tc.clone(),
             ns: w.nanoda_stack_bytes(),
-            nd,
-            cd,
+            nd: w.nanoda_decls_checked(),
+            cd: w.con_ron_decls_checked(),
             ax: ve.axioms().to_vec(),
             vt: vec![ve.binding().theorem_name.clone()],
             ms: (sa == SA::ConsumerGenerated).then(|| m.max_stack_bytes()),
-            vd: ve.verification_depth(),
+            vd,
             sa: Some(sa),
         })
     }
-}
-fn cutover(e: &Ve, v: &Rv, m: &Vm, stack: u64) -> RRes<()> {
-    let (b, ax) = (e.binding(), e.axioms());
-    validate_option_b_cutover_admission(&OptionBCutoverAdmissionInput {
-        export_blake3_matches: v.export_blake3() == e.export_blake3(),
-        binding_matches: v.binding() == b,
-        verification_depth_matches: v.verification_depth() == e.verification_depth(),
-        statement_authority_matches: v.statement_authority() == e.statement_authority(),
-        trust_model_matches: v.trust_model() == RELEASE_TRUST_MODEL,
-        replay_nanoda_stack_bytes: v.nanoda_stack_size_bytes(),
-        toolchain_nanoda_stack_bytes: stack,
-        paranoid_passed: v.leanchecker_paranoid_passed(),
-        nanoda_decls_checked: v.nanoda_declarations_checked(),
-        dag_decl_count: e.dag_decl_count(),
-        con_ron_decls_checked: v.con_ron_declarations_checked(),
-        dag_top_level_decl_count: e.dag_top_level_decl_count(),
-        axioms_match_export: v.axioms() == ax,
-        all_axioms_permitted: ax.iter().all(|a| {
-            is_permitted_axiom_bytes(a.as_bytes()) && RELEASE_PERMITTED_AXIOMS.contains(&a.as_str())
-        }),
-        manifest_spec_id_matches: m.spec_id() == &b.spec_id,
-        manifest_contract_id_matches: m.contract_id() == &b.contract_id,
-        manifest_abi_id_matches: m.abi_id() == &b.abi_id,
-        manifest_closure_matches: m.semantics_closure_blake3() == &e.base_closure_blake3(),
-        manifest_theorem_ast_matches: m.target_theorem_ast_blake3()
-            == &e.target_theorem_ast_blake3(),
-    })
-    .map(|_| ())
-    .map_err(|err| {
-        use Rce::*;
-        de(match err {
-            ReplayExportHashMismatch => re!("OPTB_REPLAY_MISMATCH"),
-            ReplayBindingMismatch => re!("OPTB_BINDING_MISMATCH"),
-            TrustModelMismatch => re!("TRUST_MODEL"),
-            NanodaStackLimitInvalid => re!("STACK_LIMIT_INVALID"),
-            ReplayIncomplete => re!("OPTB_REPLAY_INCOMPLETE"),
-            ForbiddenAxiom => re!("FORBIDDEN_AXIOM"),
-            _ => E_MM,
-        })
-    })
 }

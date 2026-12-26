@@ -17,6 +17,7 @@ pub mod npkg_v3_parse_core;
 pub mod nssa_parser_core;
 pub mod option_b_custody_core;
 pub mod option_b_dag_core;
+pub mod pcc_receipt_ledger_core;
 pub mod reflective_promotion_core;
 pub mod release_checker_core;
 pub mod sandbox_preflight_core;
