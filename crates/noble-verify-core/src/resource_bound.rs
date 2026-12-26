@@ -2,39 +2,24 @@
 use crate::{
     evidence::ExecutionModel,
     recipe::*,
-    witness_envelope::{mini_json::*, w_arr},
+    witness_envelope::{mini_json::escape_json_string, w_arr},
 };
 use alloc::boxed::Box;
 use noble_pcc_elf_core::admission_core::{
     checked_bound_add_u64, checked_bound_eval_affine, checked_bound_mul_u64, AdmissionCoreError,
 };
-pub const PROVEN_BOUND_DIGEST_DOMAIN: &str = "noble-proven-bound-digest/v1";
-pub const MAX_BOUND_EXPR_DEPTH: usize = 32;
-pub_codes!(
-    E_BOUND_PLACEHOLDER_FORBIDDEN => E_PH,
-    E_BOUND_OVERFLOW => E_OV,
-    E_BOUND_UNIT_MISMATCH => E_UM,
-    E_BOUND_ACCOUNTING_UNIT_MISMATCH => E_AU,
-    E_BOUND_UNKNOWN_VAR => E_UV,
-    E_BOUND_EMPTY_DOMAIN => E_ED,
-    E_BOUND_INVALID_DOMAIN => E_ID,
-    E_BOUND_OUT_OF_DOMAIN => E_OD,
-    E_BOUND_UNDECLARED_VAR => E_UD,
-    E_BOUND_DOMAIN_MISMATCH => E_DM,
-    E_BOUND_ACCOUNTING_MISMATCH => E_AM,
-    E_BOUND_MISSING_THEOREM_REF => E_MT,
-    E_BOUND_MAX_DEPTH => E_MD,
-    E_BOUND_JSON_INVALID => E_JS,
-);
+use noble_pcc_elf_core::tcb_parsers::npkg_res_cli_core as nrc;
+pub use nrc::bound_api::*;
 define_coded_error!(ResourceBoundError);
 use {
     AccountingRule as Ar, BoundExpr as B, InputDomain as Dom, InputParamRange as Ipr,
-    ProvenBound as Pb, ResourceBoundError as RBE, ResourceUnit as Ru,
+    ProvenBound as Pb, ResourceBoundError as RBE, ResourceUnit as Ru, E_BOUND_JSON_INVALID as E_JS,
+    E_BOUND_OUT_OF_DOMAIN as E_OD, E_BOUND_OVERFLOW as E_OV, E_BOUND_UNDECLARED_VAR as E_UD,
+    E_BOUND_UNKNOWN_VAR as E_UV,
 };
 type R<T = ()> = Result<T, RBE>;
 type Env = M<String, u64>;
 type Im = M<String, i128>;
-impl_json_err_map!(RBE, dup: E_JS, depth: E_MD, ovf: E_OV, syn: E_JS, miss: E_JS, unk: E_JS);
 str_enum! {
     pub enum ResourceUnit,
     parse RBE,
@@ -71,20 +56,11 @@ pub_structs! {
     pub struct InputDomain { name: String, params: M<String, Ipr> }
 }
 impl Ipr {
-    im! {
-        r;
-        pub validate(p: &str) -> R => {
-            ck!(is_ascii_alnum_us(p) && !(r.min == u64::MAX && r.max.is_none()), E_ID);
-            if let Some(m) = r.max { ck!(m != u64::MAX, E_PH); ck!(r.min <= m, E_ID); }
-            Ok(())
-        };
+    pub fn validate(&self, p: &str) -> R {
+        nrc::validate_param_range_core(p.as_bytes(), self.min, self.max).map_err(RBE::ke)
     }
     pub const fn contains(&self, v: u64) -> bool {
-        v >= self.min
-            && match self.max {
-                Some(m) => v <= m,
-                None => true,
-            }
+        nrc::param_range_contains_core(self.min, self.max, v)
     }
 }
 impl Dom {
@@ -128,16 +104,8 @@ der_eq! {
         },
     }
 }
-fn chk_d(d: U) -> R {
-    ck!(d <= MAX_BOUND_EXPR_DEPTH, E_MD);
-    Ok(())
-}
 fn lookup(env: &Env, n: &str) -> R<u64> {
     env.get(n).copied().ok_or_else(|| RBE::new(E_UV, n))
-}
-fn chk_var(n: &str) -> R {
-    ck!(is_ascii_alnum_us(n), E_UV);
-    Ok(())
 }
 impl B {
     pub(crate) fn leaf(&self) -> O<(u64, [O<(&str, u64)>; 2])> {
@@ -159,42 +127,76 @@ impl B {
     im! {
         e;
         pub validate_no_placeholder() -> R => e.visit(0, &|x| {
-            if let Some((f, ts)) = x.leaf() {
-                ck!(f != u64::MAX, E_PH);
-                for (v, c) in ts.into_iter().flatten() { chk_var(v)?; ck!(c != u64::MAX, E_PH); }
+            if let Some((f, [ta, tb])) = x.leaf() {
+                let ((va, ca), (vb, cb)) = (ta.unwrap_or(("", 0)), tb.unwrap_or(("", 0)));
+                nrc::validate_bound_leaf_no_placeholder_core(f, ta.is_some(), va.as_bytes(), ca, tb.is_some(), vb.as_bytes(), cb).map_err(RBE::ke)?;
             }
             Ok(())
-        });
+        }).map(|_| ());
         pub validate_vars_declared(dom: &Dom) -> R => e.visit(0, &|x| {
             if let Some((_, ts)) = x.leaf() {
                 for (v, _) in ts.into_iter().flatten() { ck!(dom.params.contains_key(v), E_UD); }
             }
             Ok(())
-        });
+        }).map(|_| ());
         pub eval_u64(env: &Env) -> R<u64> => e.eval_rec(env, 0);
         pub to_canonical_json() -> String => { let mut o = String::new(); e.wj(&mut o); o };
     }
-    fn visit(&self, d: U, f: &impl Fn(&Self) -> R) -> R {
+    fn visit(&self, d: U, f: &impl Fn(&Self) -> R) -> R<U> {
         use BoundExpr::*;
-        chk_d(d)?;
+        nrc::check_bound_expr_depth_core(d).map_err(RBE::ke)?;
         f(self)?;
-        match self {
-            Add(l, r) | Mul(l, r) | Max(l, r) => {
-                l.visit(d + 1, f)?;
-                r.visit(d + 1, f)
-            }
-            Sum(ts) => ts.iter().try_for_each(|t| t.visit(d + 1, f)),
-            _ => Ok(()),
-        }
+        Ok(match self {
+            Add(l, r) | Mul(l, r) | Max(l, r) => l.visit(d + 1, f)?.max(r.visit(d + 1, f)?),
+            Sum(ts) => ts
+                .iter()
+                .try_fold(d, |m, t| R::Ok(m.max(t.visit(d + 1, f)?)))?,
+            _ => d,
+        })
     }
     pub fn from_canonical_json(raw: &str) -> R<Self> {
-        parse_expr(&parse_strict_json(raw)?, 0)
+        use nrc::BoundExprRpnOp as Op;
+        let mut ops = vec![Op::Add; 1024];
+        let n = nrc::parse_bound_expr_json_core(raw.as_bytes(), &mut ops).map_err(RBE::ke)?;
+        let (mut st, ej) = (Vec::new(), || RBE::ke(E_JS));
+        let sl = |o: U, l: U| raw[o..o + l].into();
+        for &op in &ops[..n] {
+            let node = match op {
+                Op::Const(v) => Self::Const(v),
+                Op::Var(o, l) => Self::Var(sl(o, l)),
+                Op::Linear(c, vo, vl, f) => Self::Linear {
+                    coeff: c,
+                    var: sl(vo, vl),
+                    offset: f,
+                },
+                Op::Affine2(a, ao, al, b, bo, bl, f) => Self::Affine2 {
+                    coeff_a: a,
+                    var_a: sl(ao, al),
+                    coeff_b: b,
+                    var_b: sl(bo, bl),
+                    offset: f,
+                },
+                Op::Add | Op::Mul | Op::Max => {
+                    let (r, l) = (
+                        Box::new(st.pop().ok_or_else(ej)?),
+                        Box::new(st.pop().ok_or_else(ej)?),
+                    );
+                    match op {
+                        Op::Add => Self::Add(l, r),
+                        Op::Mul => Self::Mul(l, r),
+                        _ => Self::Max(l, r),
+                    }
+                }
+                Op::Sum(k) => Self::Sum(st.split_off(st.len().checked_sub(k).ok_or_else(ej)?)),
+            };
+            st.push(node);
+        }
+        ck!(st.len() == 1, E_JS);
+        st.pop().ok_or_else(ej)
     }
     fn eval_rec(&self, env: &Env, d: U) -> R<u64> {
         use BoundExpr::*;
-        chk_d(d)?;
-        let add = |a, b| Ok(checked_bound_add_u64(a, b)?);
-        let mul = |a, b| Ok(checked_bound_mul_u64(a, b)?);
+        nrc::check_bound_expr_depth_core(d).map_err(RBE::ke)?;
         let rec = |e: &Self| e.eval_rec(env, d + 1);
         match self {
             Const(v) => Ok(*v),
@@ -210,14 +212,19 @@ impl B {
                 coeff_b: b,
                 var_b: vb,
                 offset: o,
-            } => add(
-                add(mul(*a, lookup(env, va)?)?, mul(*b, lookup(env, vb)?)?)?,
+            } => Ok(nrc::eval_bound_affine2_u64_core(
+                *a,
+                lookup(env, va)?,
+                *b,
+                lookup(env, vb)?,
                 *o,
-            ),
-            Add(l, r) => add(rec(l)?, rec(r)?),
-            Mul(l, r) => mul(rec(l)?, rec(r)?),
-            Sum(ts) => ts.iter().try_fold(0u64, |a, t| add(a, rec(t)?)),
-            Max(l, r) => Ok(rec(l)?.max(rec(r)?)),
+            )?),
+            Add(l, r) => Ok(checked_bound_add_u64(rec(l)?, rec(r)?)?),
+            Mul(l, r) => Ok(checked_bound_mul_u64(rec(l)?, rec(r)?)?),
+            Sum(ts) => ts
+                .iter()
+                .try_fold(0u64, |a, t| Ok(checked_bound_add_u64(a, rec(t)?)?)),
+            Max(l, r) => Ok(nrc::eval_bound_max_u64_core(rec(l)?, rec(r)?)),
         }
     }
     fn wj(&self, o: &mut String) {
@@ -248,12 +255,9 @@ impl B {
                 coeff_b: b,
                 var_b: vb,
                 offset: f,
-            } => wf!(
-                o,
-                "{{\"op\":\"affine2\",\"coeff_a\":\"{a}\",\"var_a\":{},\"coeff_b\":\"{b}\",\"var_b\":{},\"offset\":\"{f}\"}}",
-                esc(va),
-                esc(vb)
-            ),
+            } => {
+                wf!(o, "{{\"op\":\"affine2\",\"coeff_a\":\"{a}\",\"var_a\":{},\"coeff_b\":\"{b}\",\"var_b\":{},\"offset\":\"{f}\"}}", esc(va), esc(vb))
+            }
             Add(l, r) => bin("add", l, r),
             Mul(l, r) => bin("mul", l, r),
             Max(l, r) => bin("max", l, r),
@@ -267,80 +271,8 @@ impl B {
 }
 impl From<AdmissionCoreError> for RBE {
     fn from(err: AdmissionCoreError) -> Self {
-        Self::ke(
-            if matches!(
-                err,
-                AdmissionCoreError::PlaceholderSentinel
-                    | AdmissionCoreError::BoundPlaceholderForbidden
-            ) {
-                E_PH
-            } else {
-                E_OV
-            },
-        )
+        Self::ke(nrc::map_admission_error_to_bound_code(err))
     }
-}
-fn parse_expr(val: &JsonValue, d: U) -> R<B> {
-    use BoundExpr::*;
-    chk_d(d)?;
-    let o: StrictObj<'_, RBE> = StrictObj::new(val.as_object()?);
-    let (op, u, v, c) = (
-        o.str_ref("op")?,
-        |k| o.u64(k),
-        |k| {
-            let s = o.string(k)?;
-            chk_var(&s)?;
-            R::Ok(s)
-        },
-        |ks| o.check_keys(ks),
-    );
-    Ok(match op {
-        "const" => {
-            c(&["op", "value"])?;
-            Const(u("value")?)
-        }
-        "var" => {
-            c(&["op", "var"])?;
-            Var(v("var")?)
-        }
-        "linear" => {
-            c(&["op", "coeff", "var", "offset"])?;
-            Linear {
-                coeff: u("coeff")?,
-                var: v("var")?,
-                offset: u("offset")?,
-            }
-        }
-        "affine2" => {
-            c(&["op", "coeff_a", "var_a", "coeff_b", "var_b", "offset"])?;
-            Affine2 {
-                coeff_a: u("coeff_a")?,
-                var_a: v("var_a")?,
-                coeff_b: u("coeff_b")?,
-                var_b: v("var_b")?,
-                offset: u("offset")?,
-            }
-        }
-        "add" | "mul" | "max" => {
-            c(&["op", "lhs", "rhs"])?;
-            let rec = |k| parse_expr(o.req(k)?, d + 1).map(Box::new);
-            let (l, r) = (rec("lhs")?, rec("rhs")?);
-            match op {
-                "add" => Add(l, r),
-                "mul" => Mul(l, r),
-                _ => Max(l, r),
-            }
-        }
-        "sum" => {
-            c(&["op", "terms"])?;
-            Sum(o
-                .arr("terms")?
-                .iter()
-                .map(|i| parse_expr(i, d + 1))
-                .collect::<R<V<_>>>()?)
-        }
-        x => return Err(RBE::new(E_JS, x)),
-    })
 }
 sealed_record! {
     pub struct ProvenBound(
@@ -362,11 +294,32 @@ impl Pb {
         tr: impl Into<String>,
     ) -> R<Self> {
         let tr = tr.into();
-        ck!(!tr.is_empty(), E_MT);
-        ck!(ar.expected_unit() == unit, E_AU);
-        dom.validate()?;
-        expr.validate_no_placeholder()?;
-        expr.validate_vars_declared(&dom)?;
+        let md = if !tr.is_empty() && ar.expected_unit() == unit {
+            dom.validate()?;
+            expr.validate_no_placeholder()?;
+            expr.validate_vars_declared(&dom)?;
+            expr.visit(0, &|_| Ok(()))?
+        } else {
+            0
+        };
+        let w = nrc::verify_proven_bound_core(
+            unit as u8,
+            ar as u8,
+            tr.len(),
+            dom.name.len(),
+            dom.params.len(),
+            true,
+            md,
+            true,
+            true,
+        )
+        .map_err(RBE::ke)?;
+        ck!(
+            w.unit_code() == unit as u8
+                && w.accounting_rule_code() == ar as u8
+                && w.theorem_ref_non_empty(),
+            E_JS
+        );
         Ok(Self(unit, dom, expr, em, ar, tr))
     }
     im! {
@@ -374,10 +327,9 @@ impl Pb {
         pub eval_u64(env: &Env) -> R<u64> => { p.1.check_point(env)?; p.2.eval_u64(env) };
         pub digest_blake3() -> [u8; 32] => {
             let Self(u, Dom { name, params }, ex, em, ar, tr) = p;
-            let mut h = H::dom(PROVEN_BOUND_DIGEST_DOMAIN);
-            h.lss(&[u.as_str(), ar.as_str()]).u(&em.digest_blake3()).ls(name).u64(params.len() as u64);
-            for (k, Ipr { min, max }) in params { h.ls(k).u64(*min).opt(max.as_ref(), |h, &m| { h.u64(m); }); }
-            h.lss(&[&ex.to_canonical_json(), tr]).fin()
+            let mut h = nrc::init_proven_bound_hasher_core(u.as_str(), ar.as_str(), &em.digest_blake3(), name, params.len() as u64);
+            for (k, Ipr { min, max }) in params { nrc::feed_proven_bound_param_core(&mut h, k, *min, *max); }
+            nrc::finish_proven_bound_hasher_core(&mut h, &ex.to_canonical_json(), tr)
         };
     }
 }
@@ -388,46 +340,45 @@ impl ResourceEvidence {
     im!(s; pub as_proven() -> O<&Pb> => match s { Self::NotEstablished => None, Self::Proven(b) => Some(b) });
 }
 pub fn compare_bounds(lhs: &Pb, rhs: &Pb, pts: &[Env]) -> R<BoundOrder> {
-    use BoundOrder::*;
-    ck!(lhs.0 == rhs.0, E_UM);
-    ck!(lhs.4 == rhs.4, E_AM);
-    ck!(lhs.1 == rhs.1, E_DM);
-    ck!(!pts.is_empty(), E_ED);
-    let (mut fl, mut fr) = (None, None);
-    let mut rec = |pt: &Env, lv: u64, rv: u64| {
-        if lv < rv && fl.is_none() {
-            fl = Some((pt.clone(), lv, rv));
-        } else if rv < lv && fr.is_none() {
-            fr = Some((pt.clone(), lv, rv));
-        }
-        fl.is_some() && fr.is_some()
+    use {nrc::BoundOrderKindCore as K, BoundOrder as Bo};
+    nrc::verify_bound_comparison_preconditions_core(
+        lhs.0 as u8,
+        rhs.0 as u8,
+        lhs.4 as u8,
+        rhs.4 as u8,
+        lhs.1 == rhs.1,
+        pts.len(),
+    )
+    .map_err(RBE::ke)?;
+    let (mut tr, mut seen) = (nrc::BoundComparisonTrackerCore::empty(), Vec::new());
+    let mut rec = |pt: Env, lv, rv| {
+        let i = seen.len();
+        seen.push(pt);
+        nrc::record_bound_comparison_sample_core(&mut tr, i, lv, rv)
     };
     for pt in pts {
-        let _ = rec(pt, lhs.eval_u64(pt)?, rhs.eval_u64(pt)?);
+        let _ = rec(pt.clone(), lhs.eval_u64(pt)?, rhs.eval_u64(pt)?);
     }
     let all_b = lhs.1.params.values().all(|r| r.max.is_some());
-    for pt in &synth_points(&lhs.1, &lhs.2, &rhs.2) {
-        match (lhs.eval_u64(pt), rhs.eval_u64(pt)) {
-            (Ok(lv), Ok(rv)) => {
-                if rec(pt, lv, rv) {
-                    break;
-                }
-            }
+    for pt in synth_points(&lhs.1, &lhs.2, &rhs.2) {
+        match (lhs.eval_u64(&pt), rhs.eval_u64(&pt)) {
+            (Ok(lv), Ok(rv)) if rec(pt, lv, rv) => break,
+            (Ok(_), Ok(_)) => {}
             (Err(e), _) | (_, Err(e)) if !all_b && e.code == E_OV => continue,
             (Err(e), _) | (_, Err(e)) => return Err(e),
         }
     }
-    Ok(match (fl, fr) {
-        (None, None) => EqualOnDomain,
-        (Some(_), None) => LhsStrictlyTighter,
-        (None, Some(_)) => RhsStrictlyTighter,
-        (Some((p1, l1, r1)), Some((p2, l2, r2))) => IncomparableCrossing {
-            lhs_smaller_at: p1,
-            rhs_smaller_at: p2,
-            lhs_at_first: l1,
-            rhs_at_first: r1,
-            lhs_at_second: l2,
-            rhs_at_second: r2,
+    Ok(match nrc::classify_bound_order_core(&tr) {
+        K::EqualOnDomain => Bo::EqualOnDomain,
+        K::LhsStrictlyTighter => Bo::LhsStrictlyTighter,
+        K::RhsStrictlyTighter => Bo::RhsStrictlyTighter,
+        K::IncomparableCrossing => Bo::IncomparableCrossing {
+            lhs_smaller_at: seen[tr.first_lhs_idx].clone(),
+            rhs_smaller_at: seen[tr.first_rhs_idx].clone(),
+            lhs_at_first: tr.lhs_at_first,
+            rhs_at_first: tr.rhs_at_first,
+            lhs_at_second: tr.lhs_at_second,
+            rhs_at_second: tr.rhs_at_second,
         },
     })
 }
@@ -437,16 +388,12 @@ fn poly_add(p: &mut PolyU128, m: Monomial, c: u128, mt: U) -> O<()> {
     if c == 0 {
         return Some(());
     }
-    if !p.contains_key(&m) && p.len() >= mt {
+    if !nrc::check_poly_term_cap_core(p.contains_key(&m), p.len(), mt) {
         return None;
     }
     let e = p.entry(m).or_insert(0);
-    *e = e.checked_add(c)?;
+    *e = nrc::poly_checked_add_u128_core(*e, c)?;
     Some(())
-}
-fn poly_merge(dst: &mut PolyU128, src: PolyU128, mt: U) -> O<()> {
-    src.into_iter()
-        .try_for_each(|(m, c)| poly_add(dst, m, c, mt))
 }
 pub(crate) fn try_to_poly_u128(expr: &B, d: U, md: U, mt: U) -> O<PolyU128> {
     use BoundExpr::*;
@@ -462,21 +409,25 @@ pub(crate) fn try_to_poly_u128(expr: &B, d: U, md: U, mt: U) -> O<PolyU128> {
         return Some(o);
     }
     let r = |x| try_to_poly_u128(x, d + 1, md, mt);
+    let mrg = |dst: &mut PolyU128, src: PolyU128| {
+        src.into_iter()
+            .try_for_each(|(m, c)| poly_add(dst, m, c, mt))
+    };
     match expr {
         Add(a, b) => {
             o = r(a)?;
-            poly_merge(&mut o, r(b)?, mt)?;
+            mrg(&mut o, r(b)?)?;
         }
-        Sum(xs) => xs.iter().try_for_each(|x| poly_merge(&mut o, r(x)?, mt))?,
+        Sum(xs) => xs.iter().try_for_each(|x| mrg(&mut o, r(x)?))?,
         Mul(a, b) => {
             let (pa, pb) = (r(a)?, r(b)?);
             for (ma, ca) in &pa {
                 for (mb, cb) in &pb {
-                    let prod = ca.checked_mul(*cb)?;
+                    let prod = nrc::poly_checked_mul_u128_core(*ca, *cb)?;
                     let mut m = ma.clone();
                     for (v, &deg) in mb {
                         let e = m.entry(v.clone()).or_insert(0);
-                        *e = e.checked_add(deg)?;
+                        *e = nrc::poly_degree_checked_add_u32_core(*e, deg)?;
                     }
                     poly_add(&mut o, m, prod, mt)?;
                 }
@@ -487,17 +438,17 @@ pub(crate) fn try_to_poly_u128(expr: &B, d: U, md: U, mt: U) -> O<PolyU128> {
     Some(o)
 }
 pub(crate) fn try_extract_affine_u128(poly: &PolyU128) -> O<(u128, M<String, u128>)> {
-    let (mut c0, mut cs) = (0u128, M::new());
+    let (mut c0, mut cs, add) = (0u128, M::new(), nrc::poly_checked_add_u128_core);
     for (m, &c) in poly {
         if m.is_empty() {
-            c0 = c0.checked_add(c)?;
+            c0 = add(c0, c)?;
         } else if m.len() == 1 {
             let (v, &deg) = m.iter().next()?;
             if deg != 1 {
                 return None;
             }
-            let e = cs.entry(v.clone()).or_insert(0u128);
-            *e = e.checked_add(c)?;
+            let e = cs.entry(v.clone()).or_insert(0);
+            *e = add(*e, c)?;
         } else {
             return None;
         }
@@ -505,7 +456,12 @@ pub(crate) fn try_extract_affine_u128(poly: &PolyU128) -> O<(u128, M<String, u12
     Some((c0, cs))
 }
 fn extract_aff_i128(expr: &B) -> O<(Im, i128)> {
-    let (c0, u) = try_extract_affine_u128(&try_to_poly_u128(expr, 0, MAX_BOUND_EXPR_DEPTH, 128)?)?;
+    let (c0, u) = try_extract_affine_u128(&try_to_poly_u128(
+        expr,
+        0,
+        MAX_BOUND_EXPR_DEPTH,
+        nrc::MAX_BOUND_POLY_TERMS,
+    )?)?;
     Some((
         u.into_iter()
             .map(|(k, v)| Some((k, i128::try_from(v).ok()?)))
@@ -513,80 +469,25 @@ fn extract_aff_i128(expr: &B) -> O<(Im, i128)> {
         i128::try_from(c0).ok()?,
     ))
 }
-fn probe_vals(r: Ipr) -> V<u64> {
-    let mut s = S::from([r.min]);
-    match r.max {
-        Some(m) => s.extend([r.min.saturating_add((m - r.min) / 2), m]),
-        None => s.extend(
-            [1u64, 10, 100, 10_000]
-                .into_iter()
-                .filter_map(|d| r.min.checked_add(d).filter(|&v| v < u64::MAX)),
-        ),
-    }
-    s.into_iter().filter(|&v| r.contains(v)).collect()
-}
 fn synth_points(dom: &Dom, lhs: &B, rhs: &B) -> V<Env> {
     if dom.params.is_empty() {
         return V::from([M::new()]);
     }
-    let probes: V<_> = dom
-        .params
+    let ks: V<&String> = dom.params.keys().take(16).collect();
+    let d = ks.len();
+    let (mins, maxs): (V<_>, V<_>) = ks
         .iter()
-        .map(|(n, &r)| (n, r, probe_vals(r)))
-        .collect();
-    let (mut pts, mut anc): (V<Env>, [Env; 3]) = Default::default();
-    for &(n, _, ref p) in &probes {
-        for (a, v) in anc
-            .iter_mut()
-            .zip([p[0], p[p.len() / 2], *p.last().unwrap_or(&p[0])])
-        {
-            a.insert(n.clone(), v);
-        }
-    }
-    pts.extend(anc.iter().cloned());
-    let mut add = |a: &Env, n: &str, v: u64| {
-        let mut pt = a.clone();
-        pt.insert(n.into(), v);
-        if !pts.contains(&pt) {
-            pts.push(pt);
-        }
+        .map(|k| (dom.params[*k].min, dom.params[*k].max))
+        .unzip();
+    let cv = |m: &Im| ks.iter().map(|k| m.get(*k).copied().unwrap_or(0)).collect();
+    let (aff, (lc, lo, rc, ro)) = match (extract_aff_i128(lhs), extract_aff_i128(rhs)) {
+        (Some((l, lo)), Some((r, ro))) => (true, (cv(&l), lo, cv(&r), ro)),
+        _ => (false, (vec![], 0, vec![], 0)),
     };
-    for &(n, _, ref p) in &probes {
-        for a in &anc {
-            for &v in p {
-                add(a, n, v);
-            }
-        }
-    }
-    if let (Some((lc, lo)), Some((rc, ro))) = (extract_aff_i128(lhs), extract_aff_i128(rhs)) {
-        let get = |m: &Im, k: &str| m.get(k).copied().unwrap_or(0);
-        for &(n, r, _) in &probes {
-            let da = get(&lc, n) - get(&rc, n);
-            if da == 0 {
-                continue;
-            }
-            for a in &anc {
-                let rest = |cs: &Im, o: i128| {
-                    a.iter()
-                        .filter(|&(k, _)| k != n)
-                        .try_fold(o, |acc, (k, &v)| {
-                            get(cs, k).checked_mul(i128::from(v))?.checked_add(acc)
-                        })
-                };
-                let Some(db) = rest(&rc, ro).and_then(|rr| rr.checked_sub(rest(&lc, lo)?)) else {
-                    continue;
-                };
-                if (da > 0 && db >= 0) || (da < 0 && db <= 0) {
-                    if let Ok(x) = u64::try_from(db.unsigned_abs() / da.unsigned_abs()) {
-                        for c in [x.saturating_sub(1), x, x.saturating_add(1)] {
-                            if r.contains(c) {
-                                add(a, n, c);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    pts
+    let mut flat = vec![0u64; 512 * d];
+    let n = nrc::synth_domain_points_core(&mins, &maxs, aff, &lc, lo, &rc, ro, &mut flat, 512);
+    flat[..n * d]
+        .chunks_exact(d)
+        .map(|row| ks.iter().zip(row).map(|(&k, &v)| (k.clone(), v)).collect())
+        .collect()
 }

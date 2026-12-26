@@ -11,6 +11,7 @@ pub mod evidence_admit_core;
 pub mod export_dag_parse_core;
 pub mod lean_kernel_policy_core;
 pub mod linked_admission_core;
+pub mod npkg_res_cli_core;
 pub mod npkg_v3_parse_core;
 pub mod nssa_parser_core;
 pub mod option_b_custody_core;

@@ -15,10 +15,12 @@ use noble_pcc::{
     },
     strict_json::parse_strict_json_mapped,
 };
+use noble_pcc_elf_core::tcb_parsers::npkg_res_cli_core as nrc;
 use noble_ssa_ast::SwImportId;
 pub use npkg::*;
+pub use nrc::wc_api::*;
 pub use option_b::*;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value as Jv;
 use std::{fs, io::Read as _, path::Path};
 type S = String;
@@ -31,6 +33,7 @@ type Vmb = VerifiedManifestReceiptBinding;
 type Vmw = VerifiedManifestWitness;
 type Vrw = VerifiedReceiptWitness;
 type Sd = SelfDisclosure;
+pub const ALLOWED_WRAPPER_RECEIPT_SCHEMAS: &[SS] = &nrc::ALLOWED_WRAPPER_RECEIPT_SCHEMAS;
 macro_rules! cs { ($v:vis $($n:ident = $x:expr),+ $(,)?) => { $($v const $n: &'static str = $x;)+ }; }
 macro_rules! st {
     ($(#[$m:meta])* $v:vis $n:ident $(<$l:lifetime>)? { $($fv:vis $($f:ident),+ : $t:ty;)+ }) => {
@@ -42,29 +45,6 @@ macro_rules! ne {
         concat!("E_NPKG_", $s)
     };
 }
-macro_rules! we {
-    ($s:literal) => {
-        concat!("E_WITNESS_", $s)
-    };
-}
-macro_rules! re {
-    ($s:literal) => {
-        concat!("E_RELEASE_RECEIPT_", $s)
-    };
-}
-cs!(pub
-    SELF_DISCLOSURE_SCHEMA = "noble-witness-check-self-disclosure/v1",
-    OFFLINE_STRUCTURAL_MODE = "offline_structural_check_only",
-    OFFLINE_FORMAT_VALIDATED_STATUS = "format_validated_unreplayed",
-    EXPORT_DAG_UNREPLAYED_MODE = "export_dag_checked_unreplayed",
-    TRIPLE_KERNEL_LIVE_REPLAYED_MODE = "triple_kernel_live_replayed"
-);
-pub const ALLOWED_WRAPPER_RECEIPT_SCHEMAS: &[SS] = &[
-    PCC_STORE_WORLD_RECEIPT_SCHEMA,
-    PCC_REGALLOC_RECEIPT_SCHEMA,
-    PCC_LEAF_RECEIPT_SCHEMA,
-    PCC_LINKED_RECEIPT_SCHEMA,
-];
 macro_rules! wc_getters {
     (copy [$($n:ident),+]: $t:ty; $($r:tt)*) => { $(pub const fn $n(&self) -> $t { self.$n })+ wc_getters!($($r)*); };
     (sub $p:ident [$($n:ident),+]: $t:ty; $($r:tt)*) => { $(pub const fn $n(&self) -> $t { self.$p.$n })+ wc_getters!($($r)*); };
@@ -128,16 +108,16 @@ pub(crate) fn req_all(checks: &[(bool, SS)]) -> WRes {
     checks.iter().try_for_each(|&(ok, c)| chk(ok, c))
 }
 pub(crate) fn uerr(e: PccElfError) -> Err {
-    werr("E_USAGE", e.message)
+    werr(nrc::E_WC_USAGE, e.message)
 }
 pub fn check_flag_allowlist(r: &[S], cmd: &str, vf: &[&str], bf: &[&str]) -> WRes {
-    noble_pcc::cli::check_flag_allowlist(r, cmd, vf, bf, "E_USAGE").map_err(uerr)
+    noble_pcc::cli::check_flag_allowlist(r, cmd, vf, bf, nrc::E_WC_USAGE).map_err(uerr)
 }
 pub(crate) fn cli_opt(r: &[S], f: &str) -> WRes<O<S>> {
     cav(r, f).map_err(uerr)
 }
 pub(crate) fn cli_req(r: &[S], cmd: &str, f: &str) -> WRes<S> {
-    cli_opt(r, f)?.ok_or_else(|| werr("E_USAGE", format!("{cmd} {f}")))
+    cli_opt(r, f)?.ok_or_else(|| werr(nrc::E_WC_USAGE, format!("{cmd} {f}")))
 }
 pub(crate) fn cli_timeout_ms(r: &[S]) -> WRes<u64> {
     Ok(pou(r, "--timeout-ms")
@@ -145,7 +125,7 @@ pub(crate) fn cli_timeout_ms(r: &[S]) -> WRes<u64> {
         .unwrap_or(DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS))
 }
 pub(crate) fn io_e(l: &str, e: impl std::fmt::Display) -> Err {
-    werr("E_IO", format!("{l}: {e}"))
+    werr(nrc::E_WC_IO, format!("{l}: {e}"))
 }
 pub(crate) fn read_text(p: &str, l: &str) -> WRes<S> {
     fs::read_to_string(p).map_err(|e| io_e(l, e))
@@ -157,7 +137,11 @@ pub(crate) fn read_bounded_bytes(p: &Path, max: u64, l: &str, cap: SS) -> WRes<V
         .take(max.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| io_e(l, e))?;
-    req_wc!(buf.len() as u64 <= max, cap, format!("{l} > {max}"));
+    req_wc!(
+        nrc::check_bounded_read_len_core(buf.len() as u64, max),
+        cap,
+        format!("{l} > {max}")
+    );
     Ok(buf)
 }
 pub(crate) fn read_bounded_utf8(p: &str, max: u64, l: &str, cap: SS) -> WRes<S> {
@@ -167,14 +151,14 @@ pub(crate) fn parse_strict_json(raw: &str, dup: SS, syn: SS, l: &str) -> WRes<Jv
     parse_strict_json_mapped(raw, dup, syn, l, Err::new)
 }
 pub(crate) fn parse_json(raw: &str, syn: SS, l: &str) -> WRes<Jv> {
-    parse_strict_json(raw, we!("DUPLICATE_JSON_KEY"), syn, l)
+    parse_strict_json(raw, nrc::E_WC_DUPLICATE_JSON_KEY, syn, l)
 }
 pub(crate) fn from_json<T: serde::de::DeserializeOwned>(v: Jv, c: SS, l: &str) -> WRes<T> {
     serde_json::from_value(v).map_err(|e| werr(c, format!("{l}: {e}")))
 }
 pub(crate) fn axioms_permitted(ax: &[S]) -> bool {
     ax.iter()
-        .all(|a| RELEASE_PERMITTED_AXIOMS.contains(&a.as_str()))
+        .all(|a| nrc::is_permitted_release_axiom_bytes(a.as_bytes()))
 }
 pub(crate) fn b3_bytes(b: &[u8]) -> B3 {
     *blake3::hash(b).as_bytes()
@@ -186,12 +170,7 @@ pub(crate) fn b3_hex(b: &[u8]) -> S {
     hex32(&b3_bytes(b))
 }
 pub(crate) fn h32(h: &str) -> WRes<B3> {
-    let e = we!("INVALID_HEX");
-    chk(
-        h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        e,
-    )?;
-    noble_verify_core::option_b_dag::decode_hex32_strict(h).map_err(|x| werr(e, format!("{x}")))
+    nrc::decode_hex32_strict_bytes_core(h.as_bytes()).map_err(|c| werr(c, c))
 }
 pub(crate) fn oh32(h: O<&str>) -> WRes<O<B3>> {
     h.map(h32).transpose()
@@ -277,7 +256,7 @@ def_fixed!(RcFixed, RC_FIXED, {
     verification_mode = OFFLINE_STRUCTURAL_MODE,
     live_replayed: bool = false,
     independent_kernel_verified: bool = false,
-    nanoda_stack_size_bytes: u64 = RELEASE_NANODA_STACK_BYTES,
+    nanoda_stack_size_bytes: u64 = nrc::WC_NANODA_STACK_BYTES,
     con_ron_passed_claimed: bool = true,
     leanchecker_paranoid_passed_claimed: bool = true
 });
@@ -290,101 +269,84 @@ impl Vrw {
         opt_str [certified_bound_blake3];
     );
 }
-st!(#[derive(Clone, Debug, Deserialize)] #[serde(deny_unknown_fields)] WrapperRecheck {
-    nanoda_passed, leanchecker_paranoid_passed: bool;
-    nanoda_stack_size_bytes: u64;
-    con_ron_passed: O<bool>;
-    axioms: V<S>;
-    export_blake3, leanexport_sha256, nanoda_sha256, leanchecker_paranoid_sha256: S;
-});
 pub fn verify_receipt_json(raw: &str, o: &ReceiptCheckOptions<'_>) -> WRes<Vrw> {
-    fn fj<T: serde::de::DeserializeOwned>(v: Jv) -> WRes<T> {
-        from_json(v, we!("RECEIPT_PARSE"), "r")
+    use nrc::ReceiptSchemaKindCore as Sk;
+    fn fs<T: serde::de::DeserializeOwned>(s: &str) -> WRes<T> {
+        serde_json::from_str(s).map_err(|e| werr(nrc::E_WC_RECEIPT_PARSE, format!("{e}")))
     }
-    let mut pv = parse_json(raw, we!("INVALID_JSON"), "receipt")?;
-    let (pol, schema) = (
-        ReleasePolicy::pinned_435(),
-        need(pv["schema"].as_str(), re!("SCHEMA"))?.to_string(),
-    );
-    let pk_req = || parse_lms_pubkey_hex(need(o.lms_pubkey_hex, we!("MISSING_LMS_PUBKEY"))?);
-    let (u, lms_env) = match schema.as_str() {
-        s if s == RELEASE_RECEIPT_SCHEMA => (fj::<UntrustedReceipt>(pv)?, None),
-        s if s == LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA => {
-            let (pk, env) = (pk_req()?, fj::<UntrustedLmsSignedReceiptEnvelope>(pv)?);
-            (env.receipt.clone(), Some((env, pk)))
+    let (pol, ce) = (ReleasePolicy::pinned_435(), |c| werr(c, c));
+    let (kind, s0, s1) = nrc::parse_receipt_envelope_header_core(raw.as_bytes()).map_err(ce)?;
+    let pk_req = || parse_lms_pubkey_hex(need(o.lms_pubkey_hex, nrc::E_WC_MISSING_LMS_PUBKEY)?);
+    let (u, lms_env, wi) = match kind {
+        Sk::DirectReleaseReceipt => (fs::<UntrustedReceipt>(raw)?, None, None),
+        Sk::LmsSignedReceiptEnvelope => {
+            let (pk, env) = (pk_req()?, fs::<UntrustedLmsSignedReceiptEnvelope>(raw)?);
+            (env.receipt.clone(), Some((env, pk)), None)
         }
-        s if ALLOWED_WRAPPER_RECEIPT_SCHEMAS.contains(&s) => {
-            req_all(&[
-                (
-                    pv["status"] == "verified" && pv["verified"] == true,
-                    we!("RECEIPT_STATUS"),
-                ),
-                (pv["trust_model"] == RELEASE_TRUST_MODEL, re!("TRUST_MODEL")),
-            ])?;
-            let rc: WrapperRecheck = fj(pv["independent_kernel_recheck"].take())?;
-            req_all(&[
-                (
-                    rc.nanoda_passed && rc.leanchecker_paranoid_passed,
-                    we!("KERNEL_FAILED"),
-                ),
-                (
-                    rc.nanoda_stack_size_bytes == RELEASE_NANODA_STACK_BYTES,
-                    re!("STACK_LIMIT"),
-                ),
-                (rc.con_ron_passed == Some(true), we!("CON_RON_REQUIRED")),
-                (
-                    (
-                        &rc.leanexport_sha256,
-                        &rc.nanoda_sha256,
-                        &rc.leanchecker_paranoid_sha256,
-                    ) == (
-                        &pol.expected_leanexport_sha256,
-                        &pol.expected_nanoda_sha256,
-                        &pol.expected_leanchecker_paranoid_sha256,
-                    ),
-                    re!("TOOLCHAIN_PIN"),
-                ),
-                (axioms_permitted(&rc.axioms), re!("FORBIDDEN_AXIOM")),
-            ])?;
-            let u: UntrustedReceipt = fj(pv["release_receipt"].take())?;
-            chk(
-                u.export_blake3 == rc.export_blake3 && u.axioms == rc.axioms,
-                we!("RECEIPT_MISMATCH"),
-            )?;
-            (u, None)
+        Sk::WrapperReceipt => {
+            let sp = nrc::parse_and_verify_wrapper_receipt_json_core(
+                raw.as_bytes(),
+                RELEASE_TRUST_MODEL.as_bytes(),
+                pol.expected_leanexport_sha256.as_bytes(),
+                pol.expected_nanoda_sha256.as_bytes(),
+                pol.expected_leanchecker_paranoid_sha256.as_bytes(),
+            )
+            .map_err(ce)?;
+            let u: UntrustedReceipt = fs(&raw[sp.release_receipt_off..sp.release_receipt_end])?;
+            let ax: V<S> = fs(&raw[sp.recheck_axioms_off..sp.recheck_axioms_end])?;
+            let mut w = sp.policy_input;
+            w.export_blake3_matches =
+                u.export_blake3 == &raw[sp.recheck_export_off..sp.recheck_export_end];
+            w.axioms_match_receipt = u.axioms == ax;
+            (u, None, Some(w))
         }
-        _ => return Err(werr(re!("SCHEMA"), &schema)),
     };
-    chk(axioms_permitted(&u.axioms), re!("FORBIDDEN_AXIOM"))?;
     let (ea_h, ec_h) = (o.expected_artifact_blake3_hex, o.expected_claim_id_hex);
+    let mb = o
+        .manifest_json
+        .map(|rm| verify_lms_manifest_json(rm, &pk_req()?, o.resolved_sw_imports).map(|m| m.b))
+        .transpose()?;
+    let (hmb, sok, bok) = mb.as_ref().map_or((false, false, false), |m| {
+        (
+            true,
+            u.source_closure_blake3 == m.semantics_closure_blake3,
+            u.base_closure_blake3 == m.semantics_closure_blake3,
+        )
+    });
+    let wit = nrc::verify_receipt_policy_compact_core(
+        kind,
+        axioms_permitted(&u.axioms),
+        ea_h.is_some(),
+        ec_h.is_some(),
+        lms_env.is_some(),
+        hmb,
+        sok,
+        u.subject_kind == "option_b_verified_export",
+        bok,
+        wi.as_ref(),
+    )
+    .map_err(ce)?;
     let (ea, ec) = (
         h32(ea_h.unwrap_or(&u.artifact_blake3))?,
         h32(ec_h.unwrap_or(&u.claim_id))?,
     );
     let v = u.revalidate_against(&pol, ea, ec)?;
-    let lms_envelope_authenticated = lms_env
+    let lms_auth = lms_env
         .map(|(env, pk)| verify_lms_signed_release_receipt(&env, &pk, &pol, ea, ec))
         .transpose()?
         .is_some();
-    let manifest_binding = o
-        .manifest_json
-        .map(|raw| -> WRes<_> {
-            let m = verify_lms_manifest_json(raw, &pk_req()?, o.resolved_sw_imports)?;
-            let sc = &m.b.semantics_closure_blake3;
-            chk(
-                u.source_closure_blake3 == *sc
-                    && (u.subject_kind != "option_b_verified_export"
-                        || u.base_closure_blake3 == *sc),
-                we!("MANIFEST_CLOSURE_MISMATCH"),
-            )?;
-            Ok(m.b)
-        })
-        .transpose()?;
+    chk(
+        wit.axioms_permitted() && (!wit.lms_envelope_required() || lms_auth),
+        nrc::E_WC_RECEIPT_FORBIDDEN_AXIOM,
+    )?;
+    let mut fx = RC_FIXED;
+    fx.nanoda_stack_size_bytes = wit.nanoda_stack_size_bytes();
     Ok(Vrw {
-        fx: RC_FIXED,
+        fx,
         claimed_verification_depth: v.verification_depth(),
-        all_expected_pins_supplied: ea_h.is_some() && ec_h.is_some(),
-        schema,
+        all_expected_pins_supplied: wit.all_expected_pins_supplied(),
+        lms_envelope_authenticated: lms_auth,
+        schema: raw[s0..s1].into(),
         subject_kind: u.subject_kind,
         trust_model: u.trust_model,
         artifact_blake3: u.artifact_blake3,
@@ -395,8 +357,7 @@ pub fn verify_receipt_json(raw: &str, o: &ReceiptCheckOptions<'_>) -> WRes<Vrw> 
         certified_bound_blake3: u.certified_bound_blake3,
         con_ron_declarations_checked: u.con_ron_declarations_checked,
         axioms: u.axioms,
-        lms_envelope_authenticated,
-        manifest_binding,
+        manifest_binding: mb,
     })
 }
 def_fixed!(pub PinnedToolchainDisclosure, TC_DISC, {
@@ -411,15 +372,12 @@ def_fixed!(pub PinnedToolchainDisclosure, TC_DISC, {
 });
 def_fixed!(SdConst, SD_CONST, {
     schema = SELF_DISCLOSURE_SCHEMA,
-    crate_name = "noble-witness-check",
+    crate_name = nrc::WC_CRATE_NAME,
     crate_version = env!("CARGO_PKG_VERSION"),
     forbid_unsafe_code: bool = true,
     zero_compiler_deps: bool = true,
-    allowed_dependencies: [SS; 7] = [
-        "noble-pcc", "noble-pcc-elf-core", "noble-ssa-ast", "noble-verify-core",
-        "blake3", "serde", "serde_json"
-    ],
-    forbidden_dependencies: [SS; 4] = ["noble-lower", "noble-research", "noble-pcc-legacy", "noble-embed"],
+    allowed_dependencies: [SS; 7] = nrc::WC_ALLOWED_DEPENDENCIES,
+    forbidden_dependencies: [SS; 4] = nrc::WC_FORBIDDEN_DEPENDENCIES,
     pinned_trust_model = RELEASE_TRUST_MODEL,
     pinned_receipt_schema = RELEASE_RECEIPT_SCHEMA,
     pinned_manifest_schema = SPEC_PROFILE_MANIFEST_SCHEMA,
@@ -427,20 +385,23 @@ def_fixed!(SdConst, SD_CONST, {
     pinned_lms_typecode: u32 = LMS_SHAKE_M32_H5,
     pinned_lmots_typecode: u32 = LMOTS_SHAKE_N32_W8,
     pinned_lms_signature_kind = LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
-    pinned_nanoda_stack_size_bytes: u64 = RELEASE_NANODA_STACK_BYTES,
+    pinned_nanoda_stack_size_bytes: u64 = nrc::WC_NANODA_STACK_BYTES,
     permitted_axioms: [SS; 3] = RELEASE_PERMITTED_AXIOMS,
     pinned_toolchain: PinnedToolchainDisclosure = TC_DISC
 });
 impl Sd {
-    wc_getters!(
-        sub c [forbid_unsafe_code, zero_compiler_deps]: bool;
-        sub c [pinned_nanoda_stack_size_bytes]: u64;
-        sub c [pinned_lms_algorithm]: SS;
-    );
+    wc_getters!(sub c [forbid_unsafe_code, zero_compiler_deps]: bool; sub c [pinned_nanoda_stack_size_bytes]: u64; sub c [pinned_lms_algorithm]: SS;);
     pub const fn pinned_lean_binary_sha256(&self) -> SS {
         self.c.pinned_toolchain.lean_binary_sha256
     }
 }
+const _: () = assert!(nrc::verify_self_disclosure_invariants_core(
+    SD_CONST.forbid_unsafe_code,
+    SD_CONST.zero_compiler_deps,
+    SD_CONST.pinned_nanoda_stack_size_bytes,
+    SD_CONST.allowed_dependencies.len(),
+    SD_CONST.forbidden_dependencies.len(),
+));
 pub fn self_disclosure() -> Sd {
     let sw = OptionBPinnedBaseClosure::compiled_in_store_world();
     Sd {
@@ -450,35 +411,40 @@ pub fn self_disclosure() -> Sd {
     }
 }
 pub fn run_verify_lms_manifest_cli(rest: &[S]) -> WRes<Vmw> {
-    let (cmd, fs) = ("verify-lms-manifest", ["--manifest", "--lms-pubkey-hex"]);
+    let (cmd, fs) = ("verify-lms-manifest", nrc::WC_VERIFY_LMS_MANIFEST_FLAGS);
     check_flag_allowlist(rest, cmd, &fs, &[])?;
-    let req = |i| cli_req(rest, cmd, fs[i]);
+    let (m, pk) = (cli_opt(rest, fs[0])?, cli_opt(rest, fs[1])?);
+    nrc::check_witness_cli_required_flags_core(
+        nrc::WitnessCliSubcommandCore::VerifyLmsManifest,
+        m.is_some(),
+        pk.is_some(),
+    )
+    .map_err(|c| werr(c, cmd))?;
+    let (m, pk) = (need(m, nrc::E_WC_USAGE)?, need(pk, nrc::E_WC_USAGE)?);
     verify_lms_manifest_json(
-        &read_text(&req(0)?, "manifest")?,
-        &parse_lms_pubkey_hex(&req(1)?)?,
+        &read_text(&m, "manifest")?,
+        &parse_lms_pubkey_hex(&pk)?,
         &[],
     )
 }
 pub fn run_verify_receipt_cli(rest: &[S]) -> WRes<Vrw> {
-    let (cmd, fs) = (
-        "verify-receipt",
-        [
-            "--receipt",
-            "--manifest",
-            "--lms-pubkey-hex",
-            "--expected-claim-id",
-            "--expected-artifact-blake3",
-        ],
-    );
+    let (cmd, fs) = ("verify-receipt", nrc::WC_VERIFY_RECEIPT_FLAGS);
     check_flag_allowlist(rest, cmd, &fs, &[])?;
     let opt = |i| cli_opt(rest, fs[i]);
-    let (r, m, pk, cl, art) = (
-        read_text(&cli_req(rest, cmd, fs[0])?, "receipt")?,
+    let (r_opt, m, pk, cl, art) = (
+        opt(0)?,
         opt(1)?.map(|p| read_text(&p, "manifest")).transpose()?,
         opt(2)?,
         opt(3)?,
         opt(4)?,
     );
+    nrc::check_witness_cli_required_flags_core(
+        nrc::WitnessCliSubcommandCore::VerifyReceipt,
+        r_opt.is_some(),
+        true,
+    )
+    .map_err(|c| werr(c, cmd))?;
+    let r = read_text(&need(r_opt, nrc::E_WC_USAGE)?, "receipt")?;
     verify_receipt_json(
         &r,
         &ReceiptCheckOptions {
