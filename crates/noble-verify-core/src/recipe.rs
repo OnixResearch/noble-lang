@@ -282,8 +282,6 @@ impl H {
         u16(v: u16) => s.0.update(&v.to_le_bytes());
         u32(v: u32) => s.0.update(&v.to_le_bytes());
         u64(v: u64) => s.0.update(&v.to_le_bytes());
-        hi(x: &dyn Hi) => x.hi(s);
-        hl(l: &str, x: &dyn Hi) => { s.ls(l).hi(x); };
     }
     pub(crate) fn oh<T: Hi>(&mut self, o: O<&T>) -> &mut Self {
         self.opt(o, |h, x| x.hi(h))
@@ -326,9 +324,6 @@ pub(crate) fn check_allowed_keys<K: AsRef<str>, E>(
 }
 fn is_id(s: &str, p: fn(&u8) -> B) -> B {
     !s.is_empty() && s.as_bytes().iter().all(p)
-}
-pub(crate) fn is_ascii_graphic_ident(s: &str) -> B {
-    is_id(s, u8::is_ascii_graphic)
 }
 pub(crate) fn is_ascii_alnum_us(s: &str) -> B {
     is_id(s, |b| b.is_ascii_alphanumeric() || *b == b'_')

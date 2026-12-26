@@ -133,25 +133,29 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
         function: ADMIT,
         tests: &[tests_in(
             "crates/noble-verify-ext/tests/npkg_v3_code_binding.rs",
-            &[SWAP, MEANING, MISSING_BINDING, MISSING_STATEMENT, UNAUTHENTICATED],
+            &[
+                SWAP,
+                MEANING,
+                MISSING_BINDING,
+                MISSING_STATEMENT,
+                UNAUTHENTICATED,
+            ],
         )],
     },
     AdmissionEntryPoint {
         file: EMBED_FILE,
         function: "verify_npkg_v3_embed_admitted",
-        tests: &[
-            tests_in(
-                "crates/noble-embed/tests/npkg_v3_admission_e2e.rs",
-                &[
-                    SWAP,
-                    "EMBED_E_NPKG_V3_BINDING_REQUIRED",
-                    "EMBED_E_NPKG_V3_UNAUTHENTICATED",
-                    MISSING_BINDING,
-                    MISSING_STATEMENT,
-                    UNAUTHENTICATED,
-                ],
-            ),
-        ],
+        tests: &[tests_in(
+            "crates/noble-embed/tests/npkg_v3_admission_e2e.rs",
+            &[
+                SWAP,
+                "EMBED_E_NPKG_V3_BINDING_REQUIRED",
+                "EMBED_E_NPKG_V3_UNAUTHENTICATED",
+                MISSING_BINDING,
+                MISSING_STATEMENT,
+                UNAUTHENTICATED,
+            ],
+        )],
     },
     AdmissionEntryPoint {
         file: "tools/noble-execd/src/admit.rs",
@@ -169,7 +173,10 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
                 "tools/noble-execd/tests/agent_eval_flagship_e2e.rs",
                 &[SWAP, MEANING],
             ),
-            tests_in("tools/noble-execd/tests/agent_eval_refusal_e2e.rs", &[UNAUTHENTICATED]),
+            tests_in(
+                "tools/noble-execd/tests/agent_eval_refusal_e2e.rs",
+                &[UNAUTHENTICATED],
+            ),
         ],
     },
     AdmissionEntryPoint {
@@ -198,7 +205,13 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
         function: "admit_and_seal_npkg_v3",
         tests: &[tests_in(
             "tools/noble-verify-abi/tests/dogfood_d1_native_e2e.rs",
-            &[SWAP, MEANING, MISSING_BINDING, MISSING_STATEMENT, UNAUTHENTICATED],
+            &[
+                SWAP,
+                MEANING,
+                MISSING_BINDING,
+                MISSING_STATEMENT,
+                UNAUTHENTICATED,
+            ],
         )],
     },
     AdmissionEntryPoint {
@@ -222,7 +235,13 @@ pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
         function: "run_verify_npkg_cli_dispatch",
         tests: &[tests_in(
             "tools/noble-iroh-store/tests/real_binary_witness_adapter_e2e.rs",
-            &[SWAP, MEANING, MISSING_BINDING, MISSING_STATEMENT, UNAUTHENTICATED],
+            &[
+                SWAP,
+                MEANING,
+                MISSING_BINDING,
+                MISSING_STATEMENT,
+                UNAUTHENTICATED,
+            ],
         )],
     },
     AdmissionEntryPoint {
@@ -270,7 +289,8 @@ pub const EMBED_LEGACY_NPKG_SITES: &[ReviewedSite] = &[];
 pub const OS_SEAL_MINT_SITES: &[ReviewedSite] = &[ReviewedSite {
     file: OS_EXEC_MEM_FILE,
     function: SEAL,
-    reason: "audited POSIX mmap(RW)->mprotect(RX) + hardware AArch64/x86_64 I-cache coherency barrier",
+    reason:
+        "audited POSIX mmap(RW)->mprotect(RX) + hardware AArch64/x86_64 I-cache coherency barrier",
 }];
 
 /// Reviewed non-test sites allowed to mint an `ExecRegionId` via `from_audited_os_port`.
@@ -1073,6 +1093,90 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         why: "StoreRouterHotSwapReceipt must keep private fields so external callers cannot forge live store-router W^X hot-swap receipts",
     },
     TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/cic_kernel_exec_core.rs",
+        item: "pub struct VerifiedCicDefEqStepWitness",
+        must_contain: &["steps_after: u64,", "depth: usize,", "structural_match: bool,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedCicDefEqStepWitness must keep private fields so external callers cannot forge CIC def-eq step witnesses",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/cic_kernel_exec_core.rs",
+        item: "pub struct VerifiedCicInductiveDeclWitness",
+        must_contain: &["decl_name: u32,", "num_params: u64,", "ctor_count: usize,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedCicInductiveDeclWitness must keep private fields so external callers cannot forge CIC inductive declaration witnesses",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/cic_kernel_exec_core.rs",
+        item: "pub struct VerifiedCicTypeCheckEnvWitness",
+        must_contain: &["checked_decls: usize,", "permitted_axiom_mask: u8,", "steps_used: u64,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedCicTypeCheckEnvWitness must keep private fields so external callers cannot forge CIC environment typecheck witnesses",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs",
+        item: "pub struct VerifiedLeanPreflightWitness",
+        must_contain: &["checked_bytes: usize,", "line_count: usize,", "preflight_passed: bool,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedLeanPreflightWitness must keep private fields so external callers cannot forge Lean preflight scan witnesses",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs",
+        item: "pub struct VerifiedSandboxCrossingWitness",
+        must_contain: &["verified_bytes: u64,", "max_bytes: u64,", "crossing_clean: bool,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedSandboxCrossingWitness must keep private fields so external callers cannot forge sandbox output crossing witnesses",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs",
+        item: "pub struct VerifiedTripleKernelReplayWitness",
+        must_contain: &["nanoda_stack_size_bytes: u64,", "con_ron_jobs: u8,", "leanchecker_paranoid_passed: bool,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedTripleKernelReplayWitness must keep private fields so external callers cannot forge triple-kernel replay witnesses",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/evidence_admit_core.rs",
+        item: "pub struct VerifiedEvidenceCustodyWitness",
+        must_contain: &["independent_kernels: u8,", "nanoda_stack_size_bytes: u64,", "consumer_owned_statement: bool,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedEvidenceCustodyWitness must keep private fields so external callers cannot forge evidence custody witnesses",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/evidence_admit_core.rs",
+        item: "pub struct VerifiedTheoremBindingWitness",
+        must_contain: &["checked_decls: usize,", "checked_theorems: usize,", "statement_blake3: [u8; 32],"],
+        must_not_contain: &["pub "],
+        why: "VerifiedTheoremBindingWitness must keep private fields so external callers cannot forge theorem binding witnesses",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/evidence_admit_core.rs",
+        item: "pub struct VerifiedLinkedDagCompositionWitness",
+        must_contain: &["depth: usize,", "composed_stack_bytes: u64,", "effective_isa_mask: u32,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedLinkedDagCompositionWitness must keep private fields so external callers cannot forge linked-DAG composition witnesses",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/witness_verify_core.rs",
+        item: "pub struct VerifiedWitnessNpkgPolicy",
+        must_contain: &["auth_mode_code: u8,", "live_replay_required: bool,", "uncovered_text_bytes: u64,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedWitnessNpkgPolicy must keep private fields so external callers cannot forge witness .npkg policy verdicts",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/witness_verify_core.rs",
+        item: "pub struct VerifiedWitnessNpkgV3Gate",
+        must_contain: &["release_mode: bool,", "dev_key_rejected: bool,", "independent_kernel_verified: bool,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedWitnessNpkgV3Gate must keep private fields so external callers cannot forge witness .npkg v3 gate verdicts",
+    },
+    TypeTripwire {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/witness_verify_core.rs",
+        item: "pub struct VerifiedWitnessOptionBGate",
+        must_contain: &["manifest_ids_matched: bool,", "triple_kernel_quorum: bool,", "nanoda_stack_size_bytes: u64,"],
+        must_not_contain: &["pub "],
+        why: "VerifiedWitnessOptionBGate must keep private fields so external callers cannot forge witness Option B gate verdicts",
+    },
+    TypeTripwire {
         file: "tools/noble-execd/src/stage1_admit_gate.rs",
         item: "pub struct Stage1AdmittedStoreRouterKernel",
         must_contain: &["handle: Stage1AdmittedKernelHandle,", "generation: u64,"],
@@ -1082,73 +1186,361 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
 ];
 
 pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
-    CompileFailProof { file: CORE_FILE, code: "E0063", min: 1 },
-    CompileFailProof { file: CORE_FILE, code: "E0451", min: 3 },
-    CompileFailProof { file: CORE_FILE, code: "E0308", min: 7 },
-    CompileFailProof { file: CORE_FILE, code: "E0599", min: 1 },
-    CompileFailProof { file: EVIDENCE_FILE, code: "E0451", min: 3 },
-    CompileFailProof { file: EVIDENCE_FILE, code: "E0308", min: 2 },
-    CompileFailProof { file: PORTS_FILE, code: "E0451", min: 1 },
-    CompileFailProof { file: PORTS_FILE, code: "E0308", min: 1 },
-    CompileFailProof { file: PORTS_FILE, code: "E0599", min: 1 },
-    CompileFailProof { file: STORE_LINKED_CORE_FILE, code: "E0451", min: 1 },
-    CompileFailProof { file: EMBED_FILE, code: "E0308", min: 2 },
-    CompileFailProof { file: EMBED_FILE, code: "E0451", min: 1 },
-    CompileFailProof { file: EMBED_FILE, code: "E0599", min: 1 },
-    CompileFailProof { file: BAREMETAL_FILE, code: "E0308", min: 2 },
-    CompileFailProof { file: BAREMETAL_FILE, code: "E0599", min: 1 },
-    CompileFailProof { file: BAREMETAL_FILE, code: "E0061", min: 1 },
-    CompileFailProof { file: MARKET_FILE, code: "E0308", min: 1 },
-    CompileFailProof { file: FOUNDRY_FILE, code: "E0308", min: 1 },
-    CompileFailProof { file: "crates/noble-store-core/src/ouroboros_store.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-store-core/src/ouroboros_store.rs", code: "E0277", min: 2 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/binary_delta_core.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/option_b_ndjson_core.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/ssa_definit_core.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/npkg_v3_manifest_core.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "crates/noble-witness-check/src/npkg/pinned.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "crates/noble-pcc/src/release/receipt.rs", code: "E0451", min: 2 },
-    CompileFailProof { file: "crates/noble-pcc/src/release/receipt.rs", code: "E0277", min: 1 },
-    CompileFailProof { file: "crates/noble-pcc/src/release/check.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "crates/noble-pcc/src/release/option_b_sandbox.rs", code: "E0451", min: 3 },
-    CompileFailProof { file: "crates/noble-pcc/src/release/spec_manifest.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "crates/noble-pcc/src/release/base_olean_stage.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs", code: "E0277", min: 1 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/lean_kernel_policy_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/binary_delta_table_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/toolchain_loader_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/witness_backstop_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/npkg_v3_parse_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_dag_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs", code: "E0451", min: 6 },
-    CompileFailProof { file: "crates/noble-pcc/src/loader_image.rs", code: "E0451", min: 3 },
-    CompileFailProof { file: "crates/noble-pcc/src/pqc_lms.rs", code: "E0451", min: 2 },
-    CompileFailProof { file: "crates/noble-witness-check/src/npkg.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "crates/noble-witness-check/src/npkg/approval.rs", code: "E0451", min: 2 },
-    CompileFailProof { file: "crates/noble-witness-check/src/option_b.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "tools/noble-execd/src/admit.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "tools/noble-execd/src/admit.rs", code: "E0599", min: 1 },
-    CompileFailProof { file: "crates/noble-embed/src/stage1_store_boot.rs", code: "E0451", min: 3 },
-    CompileFailProof { file: "crates/noble-embed/src/stage1_store_boot.rs", code: "E0599", min: 1 },
-    CompileFailProof { file: "tools/noble-execd/src/cap_trampoline.rs", code: "E0451", min: 2 },
-    CompileFailProof { file: "tools/noble-execd/src/cap_trampoline_npkg.rs", code: "E0451", min: 1 },
-    CompileFailProof { file: "tools/noble-execd/src/cap_trampoline_npkg.rs", code: "E0599", min: 1 },
-    CompileFailProof { file: "tools/noble-execd/src/stage1_admit_gate.rs", code: "E0451", min: 8 },
-    CompileFailProof { file: "tools/noble-execd/src/stage1_admit_gate.rs", code: "E0599", min: 6 },
+    CompileFailProof {
+        file: CORE_FILE,
+        code: "E0063",
+        min: 1,
+    },
+    CompileFailProof {
+        file: CORE_FILE,
+        code: "E0451",
+        min: 3,
+    },
+    CompileFailProof {
+        file: CORE_FILE,
+        code: "E0308",
+        min: 7,
+    },
+    CompileFailProof {
+        file: CORE_FILE,
+        code: "E0599",
+        min: 1,
+    },
+    CompileFailProof {
+        file: EVIDENCE_FILE,
+        code: "E0451",
+        min: 3,
+    },
+    CompileFailProof {
+        file: EVIDENCE_FILE,
+        code: "E0308",
+        min: 2,
+    },
+    CompileFailProof {
+        file: PORTS_FILE,
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: PORTS_FILE,
+        code: "E0308",
+        min: 1,
+    },
+    CompileFailProof {
+        file: PORTS_FILE,
+        code: "E0599",
+        min: 1,
+    },
+    CompileFailProof {
+        file: STORE_LINKED_CORE_FILE,
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: EMBED_FILE,
+        code: "E0308",
+        min: 2,
+    },
+    CompileFailProof {
+        file: EMBED_FILE,
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: EMBED_FILE,
+        code: "E0599",
+        min: 1,
+    },
+    CompileFailProof {
+        file: BAREMETAL_FILE,
+        code: "E0308",
+        min: 2,
+    },
+    CompileFailProof {
+        file: BAREMETAL_FILE,
+        code: "E0599",
+        min: 1,
+    },
+    CompileFailProof {
+        file: BAREMETAL_FILE,
+        code: "E0061",
+        min: 1,
+    },
+    CompileFailProof {
+        file: MARKET_FILE,
+        code: "E0308",
+        min: 1,
+    },
+    CompileFailProof {
+        file: FOUNDRY_FILE,
+        code: "E0308",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-store-core/src/ouroboros_store.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-store-core/src/ouroboros_store.rs",
+        code: "E0277",
+        min: 2,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/ouroboros_binding_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/binary_delta_core.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/option_b_ndjson_core.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/npkg_v3_seal_core.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/ssa_definit_core.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/npkg_v3_manifest_core.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/option_b_receipt_core.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-witness-check/src/npkg/pinned.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc/src/release/receipt.rs",
+        code: "E0451",
+        min: 2,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc/src/release/receipt.rs",
+        code: "E0277",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc/src/release/check.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc/src/release/option_b_sandbox.rs",
+        code: "E0451",
+        min: 3,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc/src/release/spec_manifest.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc/src/release/base_olean_stage.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/option_b_base_stage_core.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/option_b_sandbox_policy_core.rs",
+        code: "E0277",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_custody_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_t2_admit_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/reflective_promotion_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/lean_kernel_policy_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/elf_so_audit_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/cap_trampoline_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/linked_admission_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/stage1_boot_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/elf_view_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/binary_delta_table_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/toolchain_loader_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/witness_backstop_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/npkg_v3_parse_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_dag_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/cic_kernel_exec_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/evidence_admit_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc-elf-core/src/tcb_parsers/witness_verify_core.rs",
+        code: "E0451",
+        min: 6,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc/src/loader_image.rs",
+        code: "E0451",
+        min: 3,
+    },
+    CompileFailProof {
+        file: "crates/noble-pcc/src/pqc_lms.rs",
+        code: "E0451",
+        min: 2,
+    },
+    CompileFailProof {
+        file: "crates/noble-witness-check/src/npkg.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-witness-check/src/npkg/approval.rs",
+        code: "E0451",
+        min: 2,
+    },
+    CompileFailProof {
+        file: "crates/noble-witness-check/src/option_b.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "tools/noble-execd/src/admit.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "tools/noble-execd/src/admit.rs",
+        code: "E0599",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "crates/noble-embed/src/stage1_store_boot.rs",
+        code: "E0451",
+        min: 3,
+    },
+    CompileFailProof {
+        file: "crates/noble-embed/src/stage1_store_boot.rs",
+        code: "E0599",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "tools/noble-execd/src/cap_trampoline.rs",
+        code: "E0451",
+        min: 2,
+    },
+    CompileFailProof {
+        file: "tools/noble-execd/src/cap_trampoline_npkg.rs",
+        code: "E0451",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "tools/noble-execd/src/cap_trampoline_npkg.rs",
+        code: "E0599",
+        min: 1,
+    },
+    CompileFailProof {
+        file: "tools/noble-execd/src/stage1_admit_gate.rs",
+        code: "E0451",
+        min: 8,
+    },
+    CompileFailProof {
+        file: "tools/noble-execd/src/stage1_admit_gate.rs",
+        code: "E0599",
+        min: 6,
+    },
 ];
 
 /// Proof/permit types and the ONLY functions allowed to build each with a struct literal.
@@ -1544,7 +1936,8 @@ fn contains_ident(text: &str, ident: &str) -> bool {
     let bytes = text.as_bytes();
     text.match_indices(ident).any(|(idx, _)| {
         let end = idx + ident.len();
-        (idx == 0 || !is_ident_byte(bytes[idx - 1])) && (end == bytes.len() || !is_ident_byte(bytes[end]))
+        (idx == 0 || !is_ident_byte(bytes[idx - 1]))
+            && (end == bytes.len() || !is_ident_byte(bytes[end]))
     })
 }
 
@@ -1605,7 +1998,9 @@ pub fn impl_bodies_for<'a>(text: &'a str, ty: &str) -> Vec<&'a str> {
             continue;
         };
         let header = &text[end..idx + open_rel];
-        let self_ty = header.rsplit_once(" for ").map_or(header, |(_, target)| target);
+        let self_ty = header
+            .rsplit_once(" for ")
+            .map_or(header, |(_, target)| target);
         if !contains_ident(self_ty, ty) {
             continue;
         }
@@ -1650,7 +2045,10 @@ pub fn check_types(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
     let mut hits = Vec::new();
     for tw in ledger.tripwires {
         let Some(src) = files.get(tw.file) else {
-            hits.push(format!("E_ADMISSION_TYPE_WEAKENED: {} not found ({})", tw.file, tw.why));
+            hits.push(format!(
+                "E_ADMISSION_TYPE_WEAKENED: {} not found ({})",
+                tw.file, tw.why
+            ));
             continue;
         };
         let prod = production_text(src);
@@ -1732,7 +2130,9 @@ pub fn check_types(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
 
     for proof in ledger.proofs {
         let fence = format!("```compile_fail,{}", proof.code);
-        let found = files.get(proof.file).map_or(0, |src| src.matches(&fence).count());
+        let found = files
+            .get(proof.file)
+            .map_or(0, |src| src.matches(&fence).count());
         if found < proof.min {
             hits.push(format!(
                 "E_ADMISSION_PROOF_REMOVED: {}: expected at least {} `{fence}` doctest(s), found {found}",
@@ -1790,7 +2190,10 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
             continue;
         };
         let prod = production_text(src);
-        if !declared_fns(&prod).iter().any(|(name, _)| *name == ep.function) {
+        if !declared_fns(&prod)
+            .iter()
+            .any(|(name, _)| *name == ep.function)
+        {
             hits.push(format!(
                 "E_ADMISSION_LEDGER_STALE: {}: entry point `fn {}` not found",
                 ep.file, ep.function
@@ -1964,7 +2367,12 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
         // (audits F3 and F4). The core's own crates define and re-export them.
         if !WX_CORE_PREFIXES.iter().any(|p| path.starts_with(p)) {
             for (ident, sites, list, code) in [
-                (WX_SEAL, ledger.wx_seal_sites, "WX_SEAL_SITES", "E_WX_SEAL_UNREVIEWED"),
+                (
+                    WX_SEAL,
+                    ledger.wx_seal_sites,
+                    "WX_SEAL_SITES",
+                    "E_WX_SEAL_UNREVIEWED",
+                ),
                 (
                     WX_FLUSH,
                     ledger.wx_flush_sites,
@@ -1974,7 +2382,9 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
             ] {
                 for func in ident_sites(&prod, ident) {
                     let reviewed = func.is_some_and(|f| {
-                        sites.iter().any(|s| s.file == path.as_str() && s.function == f)
+                        sites
+                            .iter()
+                            .any(|s| s.file == path.as_str() && s.function == f)
                     });
                     if !reviewed {
                         hits.push(format!(
@@ -2020,12 +2430,32 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
     for (kind, list, ident) in [
         ("STATEMENT_ONLY_REPLAY_SITES", ledger.replay_sites, REPLAY),
         ("RX_SEAL_SITES", ledger.seal_sites, SEAL),
-        ("EMBED_LEGACY_NPKG_SITES", ledger.embed_legacy_npkg_sites, LEGACY_NPKG_VERIFY),
-        ("OS_SEAL_MINT_SITES", ledger.os_seal_mint_sites, OS_SEAL_MINT),
-        ("OS_REGION_MINT_SITES", ledger.os_region_mint_sites, OS_REGION_MINT),
+        (
+            "EMBED_LEGACY_NPKG_SITES",
+            ledger.embed_legacy_npkg_sites,
+            LEGACY_NPKG_VERIFY,
+        ),
+        (
+            "OS_SEAL_MINT_SITES",
+            ledger.os_seal_mint_sites,
+            OS_SEAL_MINT,
+        ),
+        (
+            "OS_REGION_MINT_SITES",
+            ledger.os_region_mint_sites,
+            OS_REGION_MINT,
+        ),
         ("WX_SEAL_SITES", ledger.wx_seal_sites, WX_SEAL),
-        ("WX_UNWITNESSED_FLUSH_SITES", ledger.wx_flush_sites, WX_FLUSH),
-        ("MINT_AUTHORITY_SITES", ledger.mint_authority_sites, MINT_AUTHORITY),
+        (
+            "WX_UNWITNESSED_FLUSH_SITES",
+            ledger.wx_flush_sites,
+            WX_FLUSH,
+        ),
+        (
+            "MINT_AUTHORITY_SITES",
+            ledger.mint_authority_sites,
+            MINT_AUTHORITY,
+        ),
     ] {
         for site in list {
             let live = files.get(site.file).is_some_and(|src| {
@@ -2356,7 +2786,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             );
             return Ok(());
         }
-        return Err(format!("unknown argument `{first}` for check-admission-binding"));
+        return Err(format!(
+            "unknown argument `{first}` for check-admission-binding"
+        ));
     }
     let root = crate::util::repo_root()?;
     match check_repo(&root) {
@@ -2375,4 +2807,3 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
 }
-

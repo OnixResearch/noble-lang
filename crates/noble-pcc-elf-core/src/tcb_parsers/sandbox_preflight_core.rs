@@ -63,13 +63,17 @@ pub const OPTB_BASE85_ENCODED_LEN: usize = 40usize;
 pub const OPTB_DIGEST32_LEN: usize = 32usize;
 
 /// Hardened `bwrap` base isolation flags for Option B sandbox stages.
-pub const OPTB_BWRAP_BASE_ARGS: &str = "--unshare-all --unshare-user --disable-userns \
---assert-userns-disabled --cap-drop ALL --die-with-parent --new-session --seccomp 0 \
---ro-bind /nix/store /nix/store";
+pub const OPTB_BWRAP_BASE_ARGS: &str = concat!(
+    "--unshare-all --unshare-user --disable-userns ",
+    "--assert-userns-disabled --cap-drop ALL --die-with-parent --new-session --seccomp 0 ",
+    "--ro-bind /nix/store /nix/store",
+);
 
 /// Stage-2 bounded export shell command streaming `/out/export.ndjson` out of the sandbox.
-pub const OPTB_STAGE2_SH_SCRIPT: &str = "exec </dev/null; e=$1; c=$2; m=$3; shift 3; \
-\"$e\" \"$m\" -- \"$@\" >/out/export.ndjson; \"$c\" /out/export.ndjson";
+pub const OPTB_STAGE2_SH_SCRIPT: &str = concat!(
+    "exec </dev/null; e=$1; c=$2; m=$3; shift 3; ",
+    "\"$e\" \"$m\" -- \"$@\" >/out/export.ndjson; \"$c\" /out/export.ndjson",
+);
 
 /// Static diagnostic token labels indexed by [`preflight_reject_label_idx`] (`0..=7` static,
 /// `8` = `#` prefix, `9` = `set_option ` prefix, `10` = stripped source token).
@@ -90,107 +94,118 @@ pub const OPTB_PREFLIGHT_LABELS: [&str; 10] = [
 pub const OPTB_PIN_KEYS: &[u8] = b"!#$%&'()*+,-/:;<=>?[]^`{|}~JYZ";
 
 /// Compression expansion dictionary for compiled-in Option B pinned base closure tables.
-pub const OPTB_PIN_VALS: &str = "StoreWorld X86_64 inst _sound Sem EntryPreSat Noble Nat \
-_frame_preserving Obligation Decidable Link _resource% ppend arch64Blake3 Mem Int allee \
-check!Safe te Stmt Shift valida[!-ed resp_index_lf_avx512 $Of) ec Call- #RegAlloc Pro Sta";
+pub const OPTB_PIN_VALS: &str = concat!(
+    "StoreWorld X86_64 inst _sound Sem EntryPreSat Noble Nat ",
+    "_frame_preserving Obligation Decidable Link _resource% ppend arch64Blake3 Mem Int allee ",
+    "check!Safe te Stmt Shift valida[!-ed resp_index_lf_avx512 $Of) ec Call- #RegAlloc Pro Sta",
+);
 
 /// Compressed protected Noble namespace prefixes for Option B base closures.
-pub const OPTB_NOBLE_NS_TABLE: &str = "(<& #<& #LoopInv #Avx2& #Fnv1a& #<Eq& #Cksum& \
-#RespIndex& #~& #ContractSwap& #!& J& J-ed& JSuperopt& #Hardening& (Rfc8439& \
-(Authority=erface& (ComposedNvmeAuthE2E (NvmeQueueRefl}tive& (OptionBTactics";
+pub const OPTB_NOBLE_NS_TABLE: &str = concat!(
+    "(<& #<& #LoopInv #Avx2& #Fnv1a& #<Eq& #Cksum& ",
+    "#RespIndex& #~& #ContractSwap& #!& J& J-ed& JSuperopt& #Hardening& (Rfc8439& ",
+    "(Authority=erface& (ComposedNvmeAuthE2E (NvmeQueueRefl}tive& (OptionBTactics",
+);
 
 /// Compressed extra Lean prelude namespace roots.
-pub const OPTB_EXTRA_PRELUDE_TABLE: &str = "AndOp Classical ,Eq GetElem HAnd HEq HOr HPow \
-H^Left H^Right HXor ISize Inhabi[d Init = =16 =32 =64 =8 Lean Neg OrOp PEmpty PLift PYd \
-PSigma PSum Pow Quotient ^Left ^Right Sigma Std Sum ULift USize XorOp $Add) $,EqBitV} \
-$HAnd $HOr $HPow $H^Left $H^Right $HXor $LE= $LT= $Neg= | |BitV} propext";
+pub const OPTB_EXTRA_PRELUDE_TABLE: &str = concat!(
+    "AndOp Classical ,Eq GetElem HAnd HEq HOr HPow ",
+    "H^Left H^Right HXor ISize Inhabi[d Init = =16 =32 =64 =8 Lean Neg OrOp PEmpty PLift PYd ",
+    "PSigma PSum Pow Quotient ^Left ^Right Sigma Std Sum ULift USize XorOp $Add) $,EqBitV} ",
+    "$HAnd $HOr $HPow $H^Left $H^Right $HXor $LE= $LT= $Neg= | |BitV} propext",
+);
 
 /// Compressed required declarations for `compiled-in-store-world/v2`.
-pub const OPTB_SW_REQ_TABLE: &str = "
-#<&.<AbiInitZ[ E-?:jr=#Mg71qD35?+_W.`O?%_VC^MdKhZRJ/D4# @(<& < eQ7:olK&oJANh8Am9(FAO[(.K4DFo<,l8'VbnIYA <Range DP'rBrC^Yl/;(%:Zbp2i[:(.rFU?p]H'hMwiUDNc
-memFramePreserved -)]#BC35P3sq`xAcn&'2Ifo+LDR@]C9`-CQ9qLcK @#~& ~Z[ t3FYq`2`.QY7e#K$#^,uLp=.^Xn?I/>Zs&BBZL&P CallerSavedHavoc
-'0()f7eD$S2bhSk:fOcx6:NKIZN)rCuZSPqo,xh& -edC> bK*9hGZ6db8v*8c(3-&.(+nC(;V-V6R)K4^UeG?N Zck<Disjoint N/lix`W3sK9J3bW0iPlqN:Ha(.SUwL;8OT0Z:O;9 init~Z[
-^X>Pn])rRvAG<6r+*d<wT/D;QZe(qrkLD;JYN^sw @#!& SW' YJD0L6eSc_^HY$0mSccJcZw@[^8DJ+'=Zfj;M8pt !EntryPre G1KvDS(=#c;MVRFqN5TR52)qrm`tk1+:O(7W#%wq !Yg
-V7(LJ8v^,MFc)E`g9$#ZRbGxfr8Pt+'NB&;:>KPB !] UT8U#m$hrpXW9;Q)I7-:ISI,rMV1RI-UXC*?]BmR eval!Yg 8Qo^70LhWGX)Nep9D`?ISfc8)<(cqCsc`Ob:/xKt swS[pBound
-<C.h>0*b[OR''5ep*M6x)q.UQb8`/.Ud35LIS0>B
-";
+pub const OPTB_SW_REQ_TABLE: &str = concat!(
+    "\n",
+    "#<&.<AbiInitZ[ E-?:jr=#Mg71qD35?+_W.`O?%_VC^MdKhZRJ/D4# @(<& < eQ7:olK&oJANh8Am9(FAO[(.K4DFo<,l8'VbnIYA <Range DP'rBrC^Yl/;(%:Zbp2i[:(.rFU?p]H'hMwiUDNc\n",
+    "memFramePreserved -)]#BC35P3sq`xAcn&'2Ifo+LDR@]C9`-CQ9qLcK @#~& ~Z[ t3FYq`2`.QY7e#K$#^,uLp=.^Xn?I/>Zs&BBZL&P CallerSavedHavoc\n",
+    "'0()f7eD$S2bhSk:fOcx6:NKIZN)rCuZSPqo,xh& -edC> bK*9hGZ6db8v*8c(3-&.(+nC(;V-V6R)K4^UeG?N Zck<Disjoint N/lix`W3sK9J3bW0iPlqN:Ha(.SUwL;8OT0Z:O;9 init~Z[\n",
+    "^X>Pn])rRvAG<6r+*d<wT/D;QZe(qrkLD;JYN^sw @#!& SW' YJD0L6eSc_^HY$0mSccJcZw@[^8DJ+'=Zfj;M8pt !EntryPre G1KvDS(=#c;MVRFqN5TR52)qrm`tk1+:O(7W#%wq !Yg\n",
+    "V7(LJ8v^,MFc)E`g9$#ZRbGxfr8Pt+'NB&;:>KPB !] UT8U#m$hrpXW9;Q)I7-:ISI,rMV1RI-UXC*?]BmR eval!Yg 8Qo^70LhWGX)Nep9D`?ISfc8)<(cqCsc`Ob:/xKt swS[pBound\n",
+    "<C.h>0*b[OR''5ep*M6x)q.UQb8`/.Ud35LIS0>B\n",
+);
 
 /// Compressed allowed extra declarations for `compiled-in-store-world/v2`.
-pub const OPTB_SW_ALLOW_TABLE: &str = "
-#<&.empty< .+6xug.&D=2D#V;>Jd2/]$]DYOl)8B9^1@Rr58ov @(OptionBTactics (NonVacuous `cd2?%_iefuH>U-77QKpqhR]eQ:7jkoh=lEi'epF noble_nonvacuous_of_witness
-)#q0m4B%K)t)`Cq*OoRpDZV):iNm(Ae4LTf],B9# @(Rfc8439& chacha20Block @PjfC:ddahFRLCSR,?VHD=6uNlC;n^k_9,C(vNTI rfc232Exp}[dBlock
--M'xegW=h#[c6ju6[f?3ctul[5.'-V<<5GD#$H-, rfc232Key ]u.$$5i#bXDX=>6;Fj(%%wT)4c,xqs$iw-(<Ah;a rfc232Nonce j%3+q3^MJpj%<(j5;xsPuW&990m$8S[SR$`FI`)`
-rfc8439_2_3_2_chacha20_block_v}tor M'PEKF(lhft1@O2`*]a(q1t)XW_-Rul=(@B>?f&U @#~& by[sEq* $=%5@qj(HPGZP)9M2*fp;eVfK7K[V`T0penZ&16d by[s_eq_avx512_c>%
-jLeG/m)w8'e61..fk*#R<_drvpt.qTV?:$ukY,Vt by[s_eq_avx512/ YH<IvN,IP3s==OdXHV7GJOR-)-c$wuO-'g*mix[N fnv1a* 2-=A9Vv^=`C*-;O@A<o&o?R<CKs6*`SaU*i0ulvF
-fnv1a_hash_u8_c>% Ik5kO*00mRW/%j@6/3h7*lR2i/=6wKI+=X2-12_` fnv1a_hash_u8/ gO]II&t)jkLjvK93ER,u<-7g^:GXdmZl2-E(L,rk {_c>%
-WTR%DC]/.Rc$F>Rn(3q)ItdTf0=i^L1iUn5JWF[b {/ quW:Fga%LPm7mlRHKVwE[?X7s?4tv8[OE<SB$B7g rfc1071_cksum_u8_c>% BYJ`oUYTLamDcG-;cS2?I'd<372BQjFX2FWuiaTY
-rfc1071_cksum_u8/ bo+^F)pM?'fJEgNJ<EH/dbM17oO=DHNnL*gKxtBw rfc1071* '96FG7KVPCBT+%(s.s)WKdN:]Z#kSm#HJd1W)l=_ @#ContractSwap& by[ClassScannerContract
-r8vF64sYk[&&g2@TZ*ZL%ru`c<Hdk`fd[p^[HXF< by[ClassScanner* ,D_)]lQO#tX,aI$)2A.=f98KIAL#v=Df]w,anZP8 ex}K1Avx2C> G/erQ1Q`^Rk($^Si4K40N4bMVZN@Yccd<:R?HQ?C
-ex}K1Avx2PeakZck l*>=;'?s#2+c?_QM])@?b?LHqJbg>IeAg;DsD@`m k1_avx2_c>% *x+JwZ`o1%i7Y.$(QLtIXFU/w$Il<+(/(w6_Rtc% k1_avx2/
-c(fGoEvnc4t@[J#Hw+#7@h=bRFL=JsIs`7`+EcKm @#!& Ex}!-ed ^NE],>Gg-gDEfm6:&sT%V9s$rOGm)s`p_o9,6(<6 Ex}!-edWithRes l&>QboWmaDi>/TG>,We@f17C[eWwD_bQqcNqwS31
-SWYgSafe `gS>m=ft2.3v,^t67e@]hITZf7'TuFMt:10'atS9 SW]Safe lhGCAi'=qc,e2kZK80?OWqUH6p#k*^Qk4R_<pL[W ch}kSW' oBF6uLne)>3wWEana%6w_kqBeEPhv6iN7<GgGoBd
-ch}kSW'% 3<mdN:KwaenEs`]q)_7cnm8H?X[8fwgsX]gVh41M ch}kSW'%_full EX.d3+wf)_'-WWjYnQSDqx7umd8+=,O2U7%>LLX/ ? ,QlAX(MaXJ_v;h_^8tiBcIPFpjSR*((9i*x*uI+)
-?WithC>s Y<G-g9q]wD[:Y8f-]O3ZF0[-5jn<1+KX7k%np+G* ?WithC>s% lEGC@BF.(cgr8x+#ICkiL$'lJjH_=d9[gox#M%6q ?% Xq/]j,^)7utha8THD'FA4G.+Of'6M51j=p8c8tWi
-eval!]_preserves_unwrit[n W$'XejRt@$@glOm6Ot5[8JA%%biepx;s4`J;`Gq) swInclusiveS[pBound r$P`/[K.dR310j]C[YrW9<7@u`&#]ThZKh8btxs& swZticZckBound
-t2%4k4rPN^tDB9ceqK2KlOvJg5m-jJ-HM0n>?b8_ ` dRGpX``F*<nd9UcR[=jk=ksr7OqE-;34Smf3c<JX `_inclusive% T-<1)K[cYP3oV5kIw?)PSx$_52Pm'$RWgLFeT9C0 `%
-pcPsm_=9SM*/YnsqAL<5W;m:e^KX92VekChlldmB @#!&.SW]Safe eq_11 UH8:b-p*v+bcO^])1mbH(LgpW[<'rTNDhOSrcS&? eq_13 LJ^k+Qm(,K7v`vlA2p4niR_D;].SD0<p=Rm,hccD
-@#!&.eval!] eq_11 UEYV(1JXiluBE''S04ursZx_[1^5[@WonpF1@OVv eq_13 Z7k<;>VmvSW?mw)CU:D$F)Y$8&[w?VCs4xZbPSww
-";
+pub const OPTB_SW_ALLOW_TABLE: &str = concat!(
+    "\n",
+    "#<&.empty< .+6xug.&D=2D#V;>Jd2/]$]DYOl)8B9^1@Rr58ov @(OptionBTactics (NonVacuous `cd2?%_iefuH>U-77QKpqhR]eQ:7jkoh=lEi'epF noble_nonvacuous_of_witness\n",
+    ")#q0m4B%K)t)`Cq*OoRpDZV):iNm(Ae4LTf],B9# @(Rfc8439& chacha20Block @PjfC:ddahFRLCSR,?VHD=6uNlC;n^k_9,C(vNTI rfc232Exp}[dBlock\n",
+    "-M'xegW=h#[c6ju6[f?3ctul[5.'-V<<5GD#$H-, rfc232Key ]u.$$5i#bXDX=>6;Fj(%%wT)4c,xqs$iw-(<Ah;a rfc232Nonce j%3+q3^MJpj%<(j5;xsPuW&990m$8S[SR$`FI`)`\n",
+    "rfc8439_2_3_2_chacha20_block_v}tor M'PEKF(lhft1@O2`*]a(q1t)XW_-Rul=(@B>?f&U @#~& by[sEq* $=%5@qj(HPGZP)9M2*fp;eVfK7K[V`T0penZ&16d by[s_eq_avx512_c>%\n",
+    "jLeG/m)w8'e61..fk*#R<_drvpt.qTV?:$ukY,Vt by[s_eq_avx512/ YH<IvN,IP3s==OdXHV7GJOR-)-c$wuO-'g*mix[N fnv1a* 2-=A9Vv^=`C*-;O@A<o&o?R<CKs6*`SaU*i0ulvF\n",
+    "fnv1a_hash_u8_c>% Ik5kO*00mRW/%j@6/3h7*lR2i/=6wKI+=X2-12_` fnv1a_hash_u8/ gO]II&t)jkLjvK93ER,u<-7g^:GXdmZl2-E(L,rk {_c>%\n",
+    "WTR%DC]/.Rc$F>Rn(3q)ItdTf0=i^L1iUn5JWF[b {/ quW:Fga%LPm7mlRHKVwE[?X7s?4tv8[OE<SB$B7g rfc1071_cksum_u8_c>% BYJ`oUYTLamDcG-;cS2?I'd<372BQjFX2FWuiaTY\n",
+    "rfc1071_cksum_u8/ bo+^F)pM?'fJEgNJ<EH/dbM17oO=DHNnL*gKxtBw rfc1071* '96FG7KVPCBT+%(s.s)WKdN:]Z#kSm#HJd1W)l=_ @#ContractSwap& by[ClassScannerContract\n",
+    "r8vF64sYk[&&g2@TZ*ZL%ru`c<Hdk`fd[p^[HXF< by[ClassScanner* ,D_)]lQO#tX,aI$)2A.=f98KIAL#v=Df]w,anZP8 ex}K1Avx2C> G/erQ1Q`^Rk($^Si4K40N4bMVZN@Yccd<:R?HQ?C\n",
+    "ex}K1Avx2PeakZck l*>=;'?s#2+c?_QM])@?b?LHqJbg>IeAg;DsD@`m k1_avx2_c>% *x+JwZ`o1%i7Y.$(QLtIXFU/w$Il<+(/(w6_Rtc% k1_avx2/\n",
+    "c(fGoEvnc4t@[J#Hw+#7@h=bRFL=JsIs`7`+EcKm @#!& Ex}!-ed ^NE],>Gg-gDEfm6:&sT%V9s$rOGm)s`p_o9,6(<6 Ex}!-edWithRes l&>QboWmaDi>/TG>,We@f17C[eWwD_bQqcNqwS31\n",
+    "SWYgSafe `gS>m=ft2.3v,^t67e@]hITZf7'TuFMt:10'atS9 SW]Safe lhGCAi'=qc,e2kZK80?OWqUH6p#k*^Qk4R_<pL[W ch}kSW' oBF6uLne)>3wWEana%6w_kqBeEPhv6iN7<GgGoBd\n",
+    "ch}kSW'% 3<mdN:KwaenEs`]q)_7cnm8H?X[8fwgsX]gVh41M ch}kSW'%_full EX.d3+wf)_'-WWjYnQSDqx7umd8+=,O2U7%>LLX/ ? ,QlAX(MaXJ_v;h_^8tiBcIPFpjSR*((9i*x*uI+)\n",
+    "?WithC>s Y<G-g9q]wD[:Y8f-]O3ZF0[-5jn<1+KX7k%np+G* ?WithC>s% lEGC@BF.(cgr8x+#ICkiL$'lJjH_=d9[gox#M%6q ?% Xq/]j,^)7utha8THD'FA4G.+Of'6M51j=p8c8tWi\n",
+    "eval!]_preserves_unwrit[n W$'XejRt@$@glOm6Ot5[8JA%%biepx;s4`J;`Gq) swInclusiveS[pBound r$P`/[K.dR310j]C[YrW9<7@u`&#]ThZKh8btxs& swZticZckBound\n",
+    "t2%4k4rPN^tDB9ceqK2KlOvJg5m-jJ-HM0n>?b8_ ` dRGpX``F*<nd9UcR[=jk=ksr7OqE-;34Smf3c<JX `_inclusive% T-<1)K[cYP3oV5kIw?)PSx$_52Pm'$RWgLFeT9C0 `%\n",
+    "pcPsm_=9SM*/YnsqAL<5W;m:e^KX92VekChlldmB @#!&.SW]Safe eq_11 UH8:b-p*v+bcO^])1mbH(LgpW[<'rTNDhOSrcS&? eq_13 LJ^k+Qm(,K7v`vlA2p4niR_D;].SD0<p=Rm,hccD\n",
+    "@#!&.eval!] eq_11 UEYV(1JXiluBE''S04ursZx_[1^5[@WonpF1@OVv eq_13 Z7k<;>VmvSW?mw)CU:D$F)Y$8&[w?VCs4xZbPSww\n",
+);
 
 /// Compressed pinned core Lean prelude declarations.
-pub const OPTB_CORE_PRELUDE_TABLE: &str = "
-Add d;tI'X4m+:A;e&3V?68:2udfs[m]K<Jg8.F5;hNr And ,x%mXr#u)vXKUA-ku5W)76luKa'-wR^V,pS,8UUf A: /sBEC:RhFCWQbtE1PNd&=A-@ZjMukp&B=dpCC5,b A:.a:
-WTBiE9$9h@</S8&&-,>']`DTB8iC)sTNF>P&X99Z Array M888jrKQYU@*LZX`%A^t5dA?TLX*VvRVgWc-Ycjf BEq 7](EBC]jmA8lZ@DQd=<f4=@_$NwG7:+`daQTk#E< BEq.beq
-GLKW8YSmFOnDZx=^@SdV?7)o`D<.KoOW5b*4-8>` BitV} avdVfZ3@4su>>_=AECw>D#;Lcr+m0Vf3<;AAuv;9 Bool =%]uv+>Ql#ZoUUa+,om'[WlVdc<*4UGrm01K:fVP By[Array
-+CavOK>W=pQdJs%E#7rFh5hnPP=?0Ri#iXZdh/m0 Char oOJkCOq0W19NFCda5wY,Yfem3oI+'2F23%A2DAe8 , KsM+khZRX@5-Qm&ZC^nhOCaniR8wX9`r]pUecg7t Div
-/Vpj'AhH^35Mo&[G0*AYu7>U%urY8v<p<4>t$Cm9 Empty `fY`dH6MkZq=PmZ(aaQx6d['NAb<M@nPetFZt%xQ Eq R^.'2IaoJ/ra=2*ECRW]i2]2=%BhuWoNH]I1c@AL Exists
-%MAC4GveipeUhH3Pf_WC`VStWno6QqS+M/,8W`hv False 3KNC&;]B_%rDf-O1P7[mFQ[PM-kd.^[2v`K9]0s$ Fin p*?WTRHi0mrS-hv.jB.5L2La]^/WlaRpBx-OL1$T GE.ge
-3:)B;mxM(vku$)G[sb:TbrPt2nD-.V>H:l6Kd1oY GT.gt bDuQ/lvP'^O&aB)YwG-44@el1Y(bI;;5_?[`N=-$ HAdd.hAdd #JrOY[i*/nZ0aPp_:uZc?X3eE^X*&Z_JYPo9?3#< HA:
-W,^1..s7>k<'ltL^ZQ'4$^FSnk&S?[e$xV,2,FIW HA:.hA: )X_Ja&NX(R.R0`&=q86.+m,6F;`D>/mVBj&*YxLc HDiv WA_d2&&(3Z0iFRm*Bi.9Q4It<54Qq^&;+P[JX70b HDiv.hDiv
-9'fICP<tr3F$pw+m3EA@N'`0AJ82C4:#56._@:fk HMod.hMod +`)Lh5*)]7g#a%v97JkrP2l2b?$0Zq)p,)1>n-nS HMul 48a>OfVI5ldm.jw0,f,Y]9oU/:IgvDJ_gQL0g`vH HMul.hMul
-FIQW$/BWOf6JA`c^3]`oQYJ;4F)&Ej]=r;CDAdXf HSub uwSP#dchG<'QQ?GbZSTV=/n)/-[;sBpQ9.%DXXcK HSub.hSub EkoENAIk_=TKlXjB*=JRi3u_7:-@(<IqJr?01'`` Iff
-oVSMx/DUb>)L86p&`RTElNM'e&<6^&f3;NMW8Dg9 LE /1th.R,EdMI27)a8Ac)(T9Om4Sh;sF*r@R&DM3'; LE.le K-kimNR0^(]Kj*)Z7=^a9_*rb[9S:9h(RT;QcH)S LT
-;h,f;^4Li6DuX^3p];&mIDWmsq4vRhU%ZwD3Y-+t LT.lt ^`>ldXcFP7-F4);<DAu-o]+lo#[Soe=&4MHbFkhZ List _HET6)KD_TeCOTI-bQs/J0k6_ZFxqLf:Qr]-m:T' <bership
-e]sZujp+w+6DbgO)_N#pNk>DHu`rYV7K92E.R;xk Mod FeP#@W1CC6PZbk/9J%>MAD/<n>HO1*Q)DP]?0jl& Mul p':u]C/q$'EGRRgnXHWEiBoDe+C0$9_n@,l_wBY9 )
-a:GgN`I/b_G3o,q)Qq)O>>1?1]&pi*CX00eN@lM= Ne Fw/ie0>pSYWvJGTpt$kM2N*4q%pXxG2Otvbt41&? Nonempty ,8%A2M<DJwq1DcUaPe7mK89x=I-R943.YJ7/0CL: Not
-rt8_iAhOE'Pf3F*0<K;6#ew-^$RY^RKd]</^f]wx Of) Kw(O-_pcwOP=@6s>-nEkm7rGLks_d=U<`ZAiUOpC Of).of) kln*7+/*GRGZ9cg^ITQT-Hb^JGk2eFVM_ZCVl;)e Option
-8L[cPS.`aG4I#XWN]Aep>AUnQLIir?t`NIZH+$2U Or 8xCC8N:)u4[Fi7@`:luUn1A_xIr%L=n7np<<o$6? PUnit 7A[TMrVQ0(3Y+[>Gb?Dmls/#w+J*ve^7[T<<IA^D Yd
->87Vk>ME1i-_UKg1vY[1$e6[H`.8MG/fVYGs&2'm Quot ZjgKa5F^IvRG:`3ZOY_J[h[v`32T?A&Ll2)GfOrG String )[3`7Pq'%5jwDb9(f_*9Hb)m824<J*YS>2H=HMVl Sub
-]lq&gBB9s[*<1I@6d7p()6xGUSRa/I8pa^`ZB63t Sub.sub #cK*TN&fis%M2*kL$xX7[b.$6Ru91b^,b4rp0C/V Subtype '&ftvQ:>CYc1GD7DXFDli&;[p5xX:D=kvlmgMbFs True
-O&<;t9wY,>`L4/M#0B2F8i.J6CQJP%4x`(vU,0gj U=16 ]Q<KU[X$pBU``-K[ek4V5FsO(qV-1]rmV8kC4$A$ U=32 &33BP2;V7$Q&6m)hVC$V$=m3Ir_`o1&1:'I8cbFc U=64
-TU0F3,`#tB4ZPKYHjq`$'aw/[CctX/(axx&2O:gt U=8 `8_:-he;8-K`@8Lj2pf3Zpg.[HJkpb`fpvJ[0AG[ Unit A(ltUqB[bP3lbR<L[^W[G$7YZ[89Zes8VbfZHva- $BEqOf,Eq
-AKU`=^sSKT3q_bQ3b9QBBjpP[CN$Il7HYK#-tp$] $,EqBool 9PljFK#0tY&q%[j8?K/aANI*Y'4:rZ;8Nc7c`ehx $,Eq) LZ;mZaRT=Rb<5a`Y7i=i-0Ysx@;<-4Kdr'CgC[.H $HAdd
-mQ+8$p-Qplbf[8la/q4xi3dFYMU2:^R]u;tQ9Tt5 $HA:OfA: D_PAQdq4q71FApR`4JIF([s8*1TSRUL]M@%#<9Ld $HDiv -uFa]VFc4SN&)ge^3',hT`cn]qP/gxRBdUZH_$Y; $HMod
-+7G-a$FnZC,C?`MW1=v?1](4gm&0t^6P`4JZWO'Y $HMul nfQOvK5PFPF`7:]rLj/pW]72#.%CV_=%NH7lf,xg $HSub R_I;bigkIIWTascL4e1@jkd>q%XmBX/x+TTZ+wJA $LE)
-e(]>I@3V3b8r.aH;3Z1&bC@6h*ud1j;ISVfQducb $LT) p2fJIPnVab6F4C:27r+K'[Lh>JOt5d?gR^-IR'iI $Mul) .hZD$b/UcY2d.7#TgHhAcPL_eRY1(QZ:i+BkSOb$ |)
-A)r8oT(i&Ogd^X9EhKsK5p`uY'FFm)sE)=PD#)qq $Sub) #<$8hFU:n,+Prh_05OFT<(Z#B8RR+B.afex0p;F; @BitV} $Add CdBLY=k3wqf7bdKcW9bM2,72_<(e4eQqAI]j*6,D of)
-8(h=muA90jtmpUbMEql6Ucw?qG;1Lk)g`+BmYMLZ to) sloV@]0@$:Xn6VM,.W_Ev8e:vlgmdW#oKMT<$p:_ @List a: ,A+6K%Yfu>&gH4WFJ^3l3Qi)XaqX$qKLJ#@*3dUd flat[n
-np:*%$2rTCBO<<1H_Dlc7eo11UrusI2D9m-9ej=w $A: d$X.5mkdpT*LQ)M-CkS]ij[ZC^p/'uXY`wh9gBh< @) add 2*O9+#*HfG[PV:joH.+r`v#@kO7=nV;]FJg1?ULo div
-MH&YnE%<-S1R0=HFHg:sF%P&J6mZETt&]-=l4_ph $Div qhtC^$A+nfS/s(s<Wnc&.bNaZrC4rtg4EH/-5CEF $Mod Fd%@(>.-.mUAKGicVdEbWm>NM./A<CE(>.*@3Irq mul
-a@B$ibPkGKB9TrgCQQ:s.TSx7m09uw3qi6N<?8;, sub qAh[>Ogfkt*V<g=LFP0#p8(&R[qi5.RO4U.)lVFx @U=16 | V>w<IU,CVgJ<WIlq0wD@<iIqB^VOxZb*YbO]&c'Y of)
-d&AK$QDWq.E,oR__?;0Y&>rSe*=xbm+7@x'WH.'- @U=32 | 2,LRO1PY9b/^J:hq=]M]nrD)+RkDSsi1vXVY6LNr of) [6[oK/bABHhSu>X7tw[JZP1&jC)8=EZBKYbUKKlM @U=64 |
-J/9;<p[u&cT8NxI@uW-vDnH4=QaF_$Lx=b7imcGl of) DcAc->Q2,0qT]EU1_fU=]xsCdc7G2fcIx,t<v[3` @U=8 | 5+-v+7(T(3K)[m%Hjd=/8_v1=AGjxx0nFj7BF%X/ of)
-[b&c7/VZoM(#4DHXPlX#D:Sb[H%]0-ADvV.OV]89
-";
+pub const OPTB_CORE_PRELUDE_TABLE: &str = concat!(
+    "\n",
+    "Add d;tI'X4m+:A;e&3V?68:2udfs[m]K<Jg8.F5;hNr And ,x%mXr#u)vXKUA-ku5W)76luKa'-wR^V,pS,8UUf A: /sBEC:RhFCWQbtE1PNd&=A-@ZjMukp&B=dpCC5,b A:.a:\n",
+    "WTBiE9$9h@</S8&&-,>']`DTB8iC)sTNF>P&X99Z Array M888jrKQYU@*LZX`%A^t5dA?TLX*VvRVgWc-Ycjf BEq 7](EBC]jmA8lZ@DQd=<f4=@_$NwG7:+`daQTk#E< BEq.beq\n",
+    "GLKW8YSmFOnDZx=^@SdV?7)o`D<.KoOW5b*4-8>` BitV} avdVfZ3@4su>>_=AECw>D#;Lcr+m0Vf3<;AAuv;9 Bool =%]uv+>Ql#ZoUUa+,om'[WlVdc<*4UGrm01K:fVP By[Array\n",
+    "+CavOK>W=pQdJs%E#7rFh5hnPP=?0Ri#iXZdh/m0 Char oOJkCOq0W19NFCda5wY,Yfem3oI+'2F23%A2DAe8 , KsM+khZRX@5-Qm&ZC^nhOCaniR8wX9`r]pUecg7t Div\n",
+    "/Vpj'AhH^35Mo&[G0*AYu7>U%urY8v<p<4>t$Cm9 Empty `fY`dH6MkZq=PmZ(aaQx6d['NAb<M@nPetFZt%xQ Eq R^.'2IaoJ/ra=2*ECRW]i2]2=%BhuWoNH]I1c@AL Exists\n",
+    "%MAC4GveipeUhH3Pf_WC`VStWno6QqS+M/,8W`hv False 3KNC&;]B_%rDf-O1P7[mFQ[PM-kd.^[2v`K9]0s$ Fin p*?WTRHi0mrS-hv.jB.5L2La]^/WlaRpBx-OL1$T GE.ge\n",
+    "3:)B;mxM(vku$)G[sb:TbrPt2nD-.V>H:l6Kd1oY GT.gt bDuQ/lvP'^O&aB)YwG-44@el1Y(bI;;5_?[`N=-$ HAdd.hAdd #JrOY[i*/nZ0aPp_:uZc?X3eE^X*&Z_JYPo9?3#< HA:\n",
+    "W,^1..s7>k<'ltL^ZQ'4$^FSnk&S?[e$xV,2,FIW HA:.hA: )X_Ja&NX(R.R0`&=q86.+m,6F;`D>/mVBj&*YxLc HDiv WA_d2&&(3Z0iFRm*Bi.9Q4It<54Qq^&;+P[JX70b HDiv.hDiv\n",
+    "9'fICP<tr3F$pw+m3EA@N'`0AJ82C4:#56._@:fk HMod.hMod +`)Lh5*)]7g#a%v97JkrP2l2b?$0Zq)p,)1>n-nS HMul 48a>OfVI5ldm.jw0,f,Y]9oU/:IgvDJ_gQL0g`vH HMul.hMul\n",
+    "FIQW$/BWOf6JA`c^3]`oQYJ;4F)&Ej]=r;CDAdXf HSub uwSP#dchG<'QQ?GbZSTV=/n)/-[;sBpQ9.%DXXcK HSub.hSub EkoENAIk_=TKlXjB*=JRi3u_7:-@(<IqJr?01'`` Iff\n",
+    "oVSMx/DUb>)L86p&`RTElNM'e&<6^&f3;NMW8Dg9 LE /1th.R,EdMI27)a8Ac)(T9Om4Sh;sF*r@R&DM3'; LE.le K-kimNR0^(]Kj*)Z7=^a9_*rb[9S:9h(RT;QcH)S LT\n",
+    ";h,f;^4Li6DuX^3p];&mIDWmsq4vRhU%ZwD3Y-+t LT.lt ^`>ldXcFP7-F4);<DAu-o]+lo#[Soe=&4MHbFkhZ List _HET6)KD_TeCOTI-bQs/J0k6_ZFxqLf:Qr]-m:T' <bership\n",
+    "e]sZujp+w+6DbgO)_N#pNk>DHu`rYV7K92E.R;xk Mod FeP#@W1CC6PZbk/9J%>MAD/<n>HO1*Q)DP]?0jl& Mul p':u]C/q$'EGRRgnXHWEiBoDe+C0$9_n@,l_wBY9 )\n",
+    "a:GgN`I/b_G3o,q)Qq)O>>1?1]&pi*CX00eN@lM= Ne Fw/ie0>pSYWvJGTpt$kM2N*4q%pXxG2Otvbt41&? Nonempty ,8%A2M<DJwq1DcUaPe7mK89x=I-R943.YJ7/0CL: Not\n",
+    "rt8_iAhOE'Pf3F*0<K;6#ew-^$RY^RKd]</^f]wx Of) Kw(O-_pcwOP=@6s>-nEkm7rGLks_d=U<`ZAiUOpC Of).of) kln*7+/*GRGZ9cg^ITQT-Hb^JGk2eFVM_ZCVl;)e Option\n",
+    "8L[cPS.`aG4I#XWN]Aep>AUnQLIir?t`NIZH+$2U Or 8xCC8N:)u4[Fi7@`:luUn1A_xIr%L=n7np<<o$6? PUnit 7A[TMrVQ0(3Y+[>Gb?Dmls/#w+J*ve^7[T<<IA^D Yd\n",
+    ">87Vk>ME1i-_UKg1vY[1$e6[H`.8MG/fVYGs&2'm Quot ZjgKa5F^IvRG:`3ZOY_J[h[v`32T?A&Ll2)GfOrG String )[3`7Pq'%5jwDb9(f_*9Hb)m824<J*YS>2H=HMVl Sub\n",
+    "]lq&gBB9s[*<1I@6d7p()6xGUSRa/I8pa^`ZB63t Sub.sub #cK*TN&fis%M2*kL$xX7[b.$6Ru91b^,b4rp0C/V Subtype '&ftvQ:>CYc1GD7DXFDli&;[p5xX:D=kvlmgMbFs True\n",
+    "O&<;t9wY,>`L4/M#0B2F8i.J6CQJP%4x`(vU,0gj U=16 ]Q<KU[X$pBU``-K[ek4V5FsO(qV-1]rmV8kC4$A$ U=32 &33BP2;V7$Q&6m)hVC$V$=m3Ir_`o1&1:'I8cbFc U=64\n",
+    "TU0F3,`#tB4ZPKYHjq`$'aw/[CctX/(axx&2O:gt U=8 `8_:-he;8-K`@8Lj2pf3Zpg.[HJkpb`fpvJ[0AG[ Unit A(ltUqB[bP3lbR<L[^W[G$7YZ[89Zes8VbfZHva- $BEqOf,Eq\n",
+    "AKU`=^sSKT3q_bQ3b9QBBjpP[CN$Il7HYK#-tp$] $,EqBool 9PljFK#0tY&q%[j8?K/aANI*Y'4:rZ;8Nc7c`ehx $,Eq) LZ;mZaRT=Rb<5a`Y7i=i-0Ysx@;<-4Kdr'CgC[.H $HAdd\n",
+    "mQ+8$p-Qplbf[8la/q4xi3dFYMU2:^R]u;tQ9Tt5 $HA:OfA: D_PAQdq4q71FApR`4JIF([s8*1TSRUL]M@%#<9Ld $HDiv -uFa]VFc4SN&)ge^3',hT`cn]qP/gxRBdUZH_$Y; $HMod\n",
+    "+7G-a$FnZC,C?`MW1=v?1](4gm&0t^6P`4JZWO'Y $HMul nfQOvK5PFPF`7:]rLj/pW]72#.%CV_=%NH7lf,xg $HSub R_I;bigkIIWTascL4e1@jkd>q%XmBX/x+TTZ+wJA $LE)\n",
+    "e(]>I@3V3b8r.aH;3Z1&bC@6h*ud1j;ISVfQducb $LT) p2fJIPnVab6F4C:27r+K'[Lh>JOt5d?gR^-IR'iI $Mul) .hZD$b/UcY2d.7#TgHhAcPL_eRY1(QZ:i+BkSOb$ |)\n",
+    "A)r8oT(i&Ogd^X9EhKsK5p`uY'FFm)sE)=PD#)qq $Sub) #<$8hFU:n,+Prh_05OFT<(Z#B8RR+B.afex0p;F; @BitV} $Add CdBLY=k3wqf7bdKcW9bM2,72_<(e4eQqAI]j*6,D of)\n",
+    "8(h=muA90jtmpUbMEql6Ucw?qG;1Lk)g`+BmYMLZ to) sloV@]0@$:Xn6VM,.W_Ev8e:vlgmdW#oKMT<$p:_ @List a: ,A+6K%Yfu>&gH4WFJ^3l3Qi)XaqX$qKLJ#@*3dUd flat[n\n",
+    "np:*%$2rTCBO<<1H_Dlc7eo11UrusI2D9m-9ej=w $A: d$X.5mkdpT*LQ)M-CkS]ij[ZC^p/'uXY`wh9gBh< @) add 2*O9+#*HfG[PV:joH.+r`v#@kO7=nV;]FJg1?ULo div\n",
+    "MH&YnE%<-S1R0=HFHg:sF%P&J6mZETt&]-=l4_ph $Div qhtC^$A+nfS/s(s<Wnc&.bNaZrC4rtg4EH/-5CEF $Mod Fd%@(>.-.mUAKGicVdEbWm>NM./A<CE(>.*@3Irq mul\n",
+    "a@B$ibPkGKB9TrgCQQ:s.TSx7m09uw3qi6N<?8;, sub qAh[>Ogfkt*V<g=LFP0#p8(&R[qi5.RO4U.)lVFx @U=16 | V>w<IU,CVgJ<WIlq0wD@<iIqB^VOxZb*YbO]&c'Y of)\n",
+    "d&AK$QDWq.E,oR__?;0Y&>rSe*=xbm+7@x'WH.'- @U=32 | 2,LRO1PY9b/^J:hq=]M]nrD)+RkDSsi1vXVY6LNr of) [6[oK/bABHhSu>X7tw[JZP1&jC)8=EZBKYbUKKlM @U=64 |\n",
+    "J/9;<p[u&cT8NxI@uW-vDnH4=QaF_$Lx=b7imcGl of) DcAc->Q2,0qT]EU1_fU=]xsCdc7G2fcIx,t<v[3` @U=8 | 5+-v+7(T(3K)[m%Hjd=/8_v1=AGjxx0nFj7BF%X/ of)\n",
+    "[b&c7/VZoM(#4DHXPlX#D:Sb[H%]0-ADvV.OV]89\n",
+);
 
 /// Compressed required declarations for `compiled-in-noble-base-defs/v1`.
-pub const OPTB_NBD_REQ_TABLE: &str = "
-@(BaseDefs CtLeakEvent Kh'<Qv5BoN0bP>`lYxcnVpbv.MWq4Ilg;=OgdX@K CtS}retIndependent *jYHY8udECQw4f8s1,ncNKdt#-]B8P4m@dM,#[3= CtTrace
-q:k<uN_u.C0;gwFa*7jpSKa22LD99?,G_jWjXNCb ' (6PNF.q>s45669_g.mpEsdZLqS?a,.>8>Vj_[%N8 < 35HCN7@NrKjq-M<r0Kv&[?eG9UNq.>?g;qOEo7b< <AbiInitZ[
-ABs*Qv'j4R^#<4Damm=daD:s;@TJnUK75NBl)2Hm <Range ,vK8pY.<mwGS0p2v-_L6PFOT$PwlYf;x%3LAvmi+ SW' 'mXYCRj^1(2/j-/&8l4PlEIB<Nlo5inn&@9:)oH= Zck<Disjoint
-K*6<GC6tSInm`69)'6dAo?T[hdcVV2_dV0%YWKkK !EntryPre BP:xU.'6H>'eB]pQq?SFVSK<><K/ktF::=AaTisK !Yg [dlMN5(o_jE+=BN$KJp&nojujA4;_6)XkII]i>oh !]
-jUvJOZUTH?GpJ>'<YQ4qHSYnQUap`wiYTaY/lgBs cond< <;ec72*aP%Mjd`T'd#'gT/Ql(Q8.7-6X#-Y=8^k8 eval!Yg HYfrS2L@cf_Nqojldr49@'_xhRZq.;DFVx32fx[F
-linkTableWellFormed %KFlf<vv_ZG1Q#2MqAwCUl1I.ea;suks]t?af/Pk memFramePreserved @SrIA(Kg^2*5OL.hu^t2>H[/Y7)igMYT,C?nH-o+ mk-Env
-iS%.0c&cVY]g%2Y1]n2134&/Y]3_^9cA`eo<3`91 readU64 G>m#u;W%KC)t03I3#fc0]^FFr-?kqE=ORhE^(+JD seqSW]s M^2SQUYv>t@ItqC$82c,bS]g-7*aPjf7.VT^'n8)
-spanAuthorized al]Y$[f1Ms;)+NN9.>:^o&Si>F.3)aqmBro=dljs wri[U64 KIjgd0m'8TV+gs=4i)2q1Us,*g^k,@2<7[0#-Nw(
-";
+pub const OPTB_NBD_REQ_TABLE: &str = concat!(
+    "\n",
+    "@(BaseDefs CtLeakEvent Kh'<Qv5BoN0bP>`lYxcnVpbv.MWq4Ilg;=OgdX@K CtS}retIndependent *jYHY8udECQw4f8s1,ncNKdt#-]B8P4m@dM,#[3= CtTrace\n",
+    "q:k<uN_u.C0;gwFa*7jpSKa22LD99?,G_jWjXNCb ' (6PNF.q>s45669_g.mpEsdZLqS?a,.>8>Vj_[%N8 < 35HCN7@NrKjq-M<r0Kv&[?eG9UNq.>?g;qOEo7b< <AbiInitZ[\n",
+    "ABs*Qv'j4R^#<4Damm=daD:s;@TJnUK75NBl)2Hm <Range ,vK8pY.<mwGS0p2v-_L6PFOT$PwlYf;x%3LAvmi+ SW' 'mXYCRj^1(2/j-/&8l4PlEIB<Nlo5inn&@9:)oH= Zck<Disjoint\n",
+    "K*6<GC6tSInm`69)'6dAo?T[hdcVV2_dV0%YWKkK !EntryPre BP:xU.'6H>'eB]pQq?SFVSK<><K/ktF::=AaTisK !Yg [dlMN5(o_jE+=BN$KJp&nojujA4;_6)XkII]i>oh !]\n",
+    "jUvJOZUTH?GpJ>'<YQ4qHSYnQUap`wiYTaY/lgBs cond< <;ec72*aP%Mjd`T'd#'gT/Ql(Q8.7-6X#-Y=8^k8 eval!Yg HYfrS2L@cf_Nqojldr49@'_xhRZq.;DFVx32fx[F\n",
+    "linkTableWellFormed %KFlf<vv_ZG1Q#2MqAwCUl1I.ea;suks]t?af/Pk memFramePreserved @SrIA(Kg^2*5OL.hu^t2>H[/Y7)igMYT,C?nH-o+ mk-Env\n",
+    "iS%.0c&cVY]g%2Y1]n2134&/Y]3_^9cA`eo<3`91 readU64 G>m#u;W%KC)t03I3#fc0]^FFr-?kqE=ORhE^(+JD seqSW]s M^2SQUYv>t@ItqC$82c,bS]g-7*aPjf7.VT^'n8)\n",
+    "spanAuthorized al]Y$[f1Ms;)+NN9.>:^o&Si>F.3)aqmBro=dljs wri[U64 KIjgd0m'8TV+gs=4i)2q1Us,*g^k,@2<7[0#-Nw(\n",
+);
 
 /// Compressed allowed extra declarations for `compiled-in-noble-base-defs/v1`.
-pub const OPTB_NBD_ALLOW_TABLE: &str = "
-(BaseDefs.eval!].eq_13 kX#/RLu&Yc&t7pa5:D,0EKVlgSvpoP0H1X;p>JF4 @A;By[Yof a;Ct+ gAPQD;`E457KHcIsOmkdYx+Xs/0w5=E3q+tA5:EY a;Op1+
-U=dH#dx;gLDHcof^TPbMXewoOVHU=,Q=9L]qsqie a;Op2+ /#>6qdaAG/`bxoCb=2YJHvxnU/X-p?Q5wta@I:?? @(Refl}tiveParseBy[Yof parseGa[1Ex}+
-cL[UAdt1DUhGAHF+J)w)V++>AG;$*'`*B+uJFlDn parseGa[2Ex}+ v/7FgEDvjF3J=mV^%0T:?:v+'cO<4xTKnY_8`M/+ parseGa[sCt+ 2NWMq3.rFP41`Ws/?&R[,*lv+70D@_:c[)YMB@YM
-";
+pub const OPTB_NBD_ALLOW_TABLE: &str = concat!(
+    "\n",
+    "(BaseDefs.eval!].eq_13 kX#/RLu&Yc&t7pa5:D,0EKVlgSvpoP0H1X;p>JF4 @A;By[Yof a;Ct+ gAPQD;`E457KHcIsOmkdYx+Xs/0w5=E3q+tA5:EY a;Op1+\n",
+    "U=dH#dx;gLDHcof^TPbMXewoOVHU=,Q=9L]qsqie a;Op2+ /#>6qdaAG/`bxoCb=2YJHvxnU/X-p?Q5wta@I:?? @(Refl}tiveParseBy[Yof parseGa[1Ex}+\n",
+    "cL[UAdt1DUhGAHF+J)w)V++>AG;$*'`*B+uJFlDn parseGa[2Ex}+ v/7FgEDvjF3J=mV^%0T:?:v+'cO<4xTKnY_8`M/+ parseGa[sCt+ 2NWMq3.rFP41`Ws/?&R[,*lv+70D@_:c[)YMB@YM\n",
+);
 
 // ============================================================================
 // Closed Error & Rejection Enums
@@ -1098,10 +1113,7 @@ fn is_lean_ident_at(bs: &[u8], i: usize, is_start: bool) -> bool {
     let b0 = bs[i];
     let rem = bs.len() - i;
     if b0 < 0x80u8 {
-        if b0 == 0x5fu8
-            || (b0 >= 0x61u8 && b0 <= 0x7au8)
-            || (b0 >= 0x41u8 && b0 <= 0x5au8)
-        {
+        if b0 == 0x5fu8 || (b0 >= 0x61u8 && b0 <= 0x7au8) || (b0 >= 0x41u8 && b0 <= 0x5au8) {
             return true;
         }
         if !is_start {
@@ -1150,17 +1162,86 @@ fn is_lean_ident_at(bs: &[u8], i: usize, is_start: bool) -> bool {
 ))]
 fn is_uncond_forbidden_kw(bs: &[u8], s: usize, e: usize) -> bool {
     slice_eq(bs, s, e, &[0x73u8, 0x6fu8, 0x72u8, 0x72u8, 0x79u8])
-        || slice_eq(bs, s, e, &[0x73u8, 0x6fu8, 0x72u8, 0x72u8, 0x79u8, 0x41u8, 0x78u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[0x73u8, 0x6fu8, 0x72u8, 0x72u8, 0x79u8, 0x41u8, 0x78u8],
+        )
         || slice_eq(bs, s, e, &[0x61u8, 0x64u8, 0x6du8, 0x69u8, 0x74u8])
-        || slice_eq(bs, s, e, &[0x6eu8, 0x61u8, 0x74u8, 0x69u8, 0x76u8, 0x65u8, 0x5fu8, 0x64u8, 0x65u8, 0x63u8, 0x69u8, 0x64u8, 0x65u8])
-        || slice_eq(bs, s, e, &[0x62u8, 0x76u8, 0x5fu8, 0x64u8, 0x65u8, 0x63u8, 0x69u8, 0x64u8, 0x65u8])
-        || slice_eq(bs, s, e, &[0x69u8, 0x6du8, 0x70u8, 0x6cu8, 0x65u8, 0x6du8, 0x65u8, 0x6eu8, 0x74u8, 0x65u8, 0x64u8, 0x5fu8, 0x62u8, 0x79u8])
-        || slice_eq(bs, s, e, &[0x6fu8, 0x66u8, 0x52u8, 0x65u8, 0x64u8, 0x75u8, 0x63u8, 0x65u8, 0x42u8, 0x6fu8, 0x6fu8, 0x6cu8])
-        || slice_eq(bs, s, e, &[0x6fu8, 0x66u8, 0x52u8, 0x65u8, 0x64u8, 0x75u8, 0x63u8, 0x65u8, 0x4eu8, 0x61u8, 0x74u8])
-        || slice_eq(bs, s, e, &[0x74u8, 0x72u8, 0x75u8, 0x73u8, 0x74u8, 0x43u8, 0x6fu8, 0x6du8, 0x70u8, 0x69u8, 0x6cu8, 0x65u8, 0x72u8])
-        || slice_eq(bs, s, e, &[0x72u8, 0x75u8, 0x6eu8, 0x5fu8, 0x63u8, 0x6du8, 0x64u8])
-        || slice_eq(bs, s, e, &[0x72u8, 0x75u8, 0x6eu8, 0x5fu8, 0x74u8, 0x61u8, 0x63u8])
-        || slice_eq(bs, s, e, &[0x69u8, 0x6eu8, 0x69u8, 0x74u8, 0x69u8, 0x61u8, 0x6cu8, 0x69u8, 0x7au8, 0x65u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x6eu8, 0x61u8, 0x74u8, 0x69u8, 0x76u8, 0x65u8, 0x5fu8, 0x64u8, 0x65u8, 0x63u8,
+                0x69u8, 0x64u8, 0x65u8,
+            ],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x62u8, 0x76u8, 0x5fu8, 0x64u8, 0x65u8, 0x63u8, 0x69u8, 0x64u8, 0x65u8,
+            ],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x69u8, 0x6du8, 0x70u8, 0x6cu8, 0x65u8, 0x6du8, 0x65u8, 0x6eu8, 0x74u8, 0x65u8,
+                0x64u8, 0x5fu8, 0x62u8, 0x79u8,
+            ],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x6fu8, 0x66u8, 0x52u8, 0x65u8, 0x64u8, 0x75u8, 0x63u8, 0x65u8, 0x42u8, 0x6fu8,
+                0x6fu8, 0x6cu8,
+            ],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x6fu8, 0x66u8, 0x52u8, 0x65u8, 0x64u8, 0x75u8, 0x63u8, 0x65u8, 0x4eu8, 0x61u8,
+                0x74u8,
+            ],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x74u8, 0x72u8, 0x75u8, 0x73u8, 0x74u8, 0x43u8, 0x6fu8, 0x6du8, 0x70u8, 0x69u8,
+                0x6cu8, 0x65u8, 0x72u8,
+            ],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[0x72u8, 0x75u8, 0x6eu8, 0x5fu8, 0x63u8, 0x6du8, 0x64u8],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[0x72u8, 0x75u8, 0x6eu8, 0x5fu8, 0x74u8, 0x61u8, 0x63u8],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x69u8, 0x6eu8, 0x69u8, 0x74u8, 0x69u8, 0x61u8, 0x6cu8, 0x69u8, 0x7au8, 0x65u8,
+            ],
+        )
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
@@ -1173,14 +1254,42 @@ fn is_uncond_forbidden_kw(bs: &[u8], s: usize, e: usize) -> bool {
 fn is_single_seg_forbidden_kw(bs: &[u8], s: usize, e: usize) -> bool {
     slice_eq(bs, s, e, &[0x61u8, 0x78u8, 0x69u8, 0x6fu8, 0x6du8])
         || slice_eq(bs, s, e, &[0x75u8, 0x6eu8, 0x73u8, 0x61u8, 0x66u8, 0x65u8])
-        || slice_eq(bs, s, e, &[0x70u8, 0x61u8, 0x72u8, 0x74u8, 0x69u8, 0x61u8, 0x6cu8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[0x70u8, 0x61u8, 0x72u8, 0x74u8, 0x69u8, 0x61u8, 0x6cu8],
+        )
         || slice_eq(bs, s, e, &[0x6fu8, 0x70u8, 0x61u8, 0x71u8, 0x75u8, 0x65u8])
         || slice_eq(bs, s, e, &[0x6du8, 0x61u8, 0x63u8, 0x72u8, 0x6fu8])
-        || slice_eq(bs, s, e, &[0x6du8, 0x61u8, 0x63u8, 0x72u8, 0x6fu8, 0x5fu8, 0x72u8, 0x75u8, 0x6cu8, 0x65u8, 0x73u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x6du8, 0x61u8, 0x63u8, 0x72u8, 0x6fu8, 0x5fu8, 0x72u8, 0x75u8, 0x6cu8, 0x65u8,
+                0x73u8,
+            ],
+        )
         || slice_eq(bs, s, e, &[0x65u8, 0x6cu8, 0x61u8, 0x62u8])
-        || slice_eq(bs, s, e, &[0x65u8, 0x6cu8, 0x61u8, 0x62u8, 0x5fu8, 0x72u8, 0x75u8, 0x6cu8, 0x65u8, 0x73u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x65u8, 0x6cu8, 0x61u8, 0x62u8, 0x5fu8, 0x72u8, 0x75u8, 0x6cu8, 0x65u8, 0x73u8,
+            ],
+        )
         || slice_eq(bs, s, e, &[0x73u8, 0x79u8, 0x6eu8, 0x74u8, 0x61u8, 0x78u8])
-        || slice_eq(bs, s, e, &[0x64u8, 0x65u8, 0x63u8, 0x6cu8, 0x61u8, 0x72u8, 0x65u8, 0x5fu8, 0x73u8, 0x79u8, 0x6eu8, 0x74u8, 0x61u8, 0x78u8, 0x5fu8, 0x63u8, 0x61u8, 0x74u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x64u8, 0x65u8, 0x63u8, 0x6cu8, 0x61u8, 0x72u8, 0x65u8, 0x5fu8, 0x73u8, 0x79u8,
+                0x6eu8, 0x74u8, 0x61u8, 0x78u8, 0x5fu8, 0x63u8, 0x61u8, 0x74u8,
+            ],
+        )
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
@@ -1193,13 +1302,41 @@ fn is_single_seg_forbidden_kw(bs: &[u8], s: usize, e: usize) -> bool {
 fn is_attr_forbidden_kw(bs: &[u8], s: usize, e: usize) -> bool {
     slice_eq(bs, s, e, &[0x65u8, 0x78u8, 0x74u8, 0x65u8, 0x72u8, 0x6eu8])
         || slice_eq(bs, s, e, &[0x63u8, 0x73u8, 0x69u8, 0x6du8, 0x70u8])
-        || slice_eq(bs, s, e, &[0x63u8, 0x6fu8, 0x6du8, 0x6du8, 0x61u8, 0x6eu8, 0x64u8, 0x5fu8, 0x65u8, 0x6cu8, 0x61u8, 0x62u8])
-        || slice_eq(bs, s, e, &[0x74u8, 0x65u8, 0x72u8, 0x6du8, 0x5fu8, 0x65u8, 0x6cu8, 0x61u8, 0x62u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x63u8, 0x6fu8, 0x6du8, 0x6du8, 0x61u8, 0x6eu8, 0x64u8, 0x5fu8, 0x65u8, 0x6cu8,
+                0x61u8, 0x62u8,
+            ],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x74u8, 0x65u8, 0x72u8, 0x6du8, 0x5fu8, 0x65u8, 0x6cu8, 0x61u8, 0x62u8,
+            ],
+        )
         || slice_eq(bs, s, e, &[0x6du8, 0x61u8, 0x63u8, 0x72u8, 0x6fu8])
         || slice_eq(bs, s, e, &[0x74u8, 0x61u8, 0x63u8, 0x74u8, 0x69u8, 0x63u8])
-        || slice_eq(bs, s, e, &[0x73u8, 0x69u8, 0x6du8, 0x70u8, 0x72u8, 0x6fu8, 0x63u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[0x73u8, 0x69u8, 0x6du8, 0x70u8, 0x72u8, 0x6fu8, 0x63u8],
+        )
         || slice_eq(bs, s, e, &[0x65u8, 0x6cu8, 0x61u8, 0x62u8])
-        || slice_eq(bs, s, e, &[0x61u8, 0x70u8, 0x70u8, 0x5fu8, 0x75u8, 0x6eu8, 0x65u8, 0x78u8, 0x70u8, 0x61u8, 0x6eu8, 0x64u8, 0x65u8, 0x72u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x61u8, 0x70u8, 0x70u8, 0x5fu8, 0x75u8, 0x6eu8, 0x65u8, 0x78u8, 0x70u8, 0x61u8,
+                0x6eu8, 0x64u8, 0x65u8, 0x72u8,
+            ],
+        )
         || slice_eq(bs, s, e, &[0x64u8, 0x65u8, 0x6cu8, 0x61u8, 0x62u8])
 }
 
@@ -1211,29 +1348,127 @@ fn is_attr_forbidden_kw(bs: &[u8], s: usize, e: usize) -> bool {
 fn is_open_terminator_kw(bs: &[u8], s: usize, e: usize) -> bool {
     slice_eq(bs, s, e, &[0x69u8, 0x6eu8])
         || slice_eq(bs, s, e, &[0x64u8, 0x65u8, 0x66u8])
-        || slice_eq(bs, s, e, &[0x74u8, 0x68u8, 0x65u8, 0x6fu8, 0x72u8, 0x65u8, 0x6du8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[0x74u8, 0x68u8, 0x65u8, 0x6fu8, 0x72u8, 0x65u8, 0x6du8],
+        )
         || slice_eq(bs, s, e, &[0x6cu8, 0x65u8, 0x6du8, 0x6du8, 0x61u8])
-        || slice_eq(bs, s, e, &[0x70u8, 0x72u8, 0x69u8, 0x76u8, 0x61u8, 0x74u8, 0x65u8])
-        || slice_eq(bs, s, e, &[0x70u8, 0x72u8, 0x6fu8, 0x74u8, 0x65u8, 0x63u8, 0x74u8, 0x65u8, 0x64u8])
-        || slice_eq(bs, s, e, &[0x73u8, 0x74u8, 0x72u8, 0x75u8, 0x63u8, 0x74u8, 0x75u8, 0x72u8, 0x65u8])
-        || slice_eq(bs, s, e, &[0x69u8, 0x6eu8, 0x64u8, 0x75u8, 0x63u8, 0x74u8, 0x69u8, 0x76u8, 0x65u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[0x70u8, 0x72u8, 0x69u8, 0x76u8, 0x61u8, 0x74u8, 0x65u8],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x70u8, 0x72u8, 0x6fu8, 0x74u8, 0x65u8, 0x63u8, 0x74u8, 0x65u8, 0x64u8,
+            ],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x73u8, 0x74u8, 0x72u8, 0x75u8, 0x63u8, 0x74u8, 0x75u8, 0x72u8, 0x65u8,
+            ],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x69u8, 0x6eu8, 0x64u8, 0x75u8, 0x63u8, 0x74u8, 0x69u8, 0x76u8, 0x65u8,
+            ],
+        )
         || slice_eq(bs, s, e, &[0x63u8, 0x6cu8, 0x61u8, 0x73u8, 0x73u8])
-        || slice_eq(bs, s, e, &[0x69u8, 0x6eu8, 0x73u8, 0x74u8, 0x61u8, 0x6eu8, 0x63u8, 0x65u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x69u8, 0x6eu8, 0x73u8, 0x74u8, 0x61u8, 0x6eu8, 0x63u8, 0x65u8,
+            ],
+        )
         || slice_eq(bs, s, e, &[0x61u8, 0x62u8, 0x62u8, 0x72u8, 0x65u8, 0x76u8])
-        || slice_eq(bs, s, e, &[0x6eu8, 0x61u8, 0x6du8, 0x65u8, 0x73u8, 0x70u8, 0x61u8, 0x63u8, 0x65u8])
-        || slice_eq(bs, s, e, &[0x73u8, 0x65u8, 0x63u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x6eu8, 0x61u8, 0x6du8, 0x65u8, 0x73u8, 0x70u8, 0x61u8, 0x63u8, 0x65u8,
+            ],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[0x73u8, 0x65u8, 0x63u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8],
+        )
         || slice_eq(bs, s, e, &[0x65u8, 0x6eu8, 0x64u8])
-        || slice_eq(bs, s, e, &[0x73u8, 0x65u8, 0x74u8, 0x5fu8, 0x6fu8, 0x70u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8])
-        || slice_eq(bs, s, e, &[0x61u8, 0x74u8, 0x74u8, 0x72u8, 0x69u8, 0x62u8, 0x75u8, 0x74u8, 0x65u8])
-        || slice_eq(bs, s, e, &[0x65u8, 0x78u8, 0x61u8, 0x6du8, 0x70u8, 0x6cu8, 0x65u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x73u8, 0x65u8, 0x74u8, 0x5fu8, 0x6fu8, 0x70u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8,
+            ],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x61u8, 0x74u8, 0x74u8, 0x72u8, 0x69u8, 0x62u8, 0x75u8, 0x74u8, 0x65u8,
+            ],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[0x65u8, 0x78u8, 0x61u8, 0x6du8, 0x70u8, 0x6cu8, 0x65u8],
+        )
         || slice_eq(bs, s, e, &[0x69u8, 0x6du8, 0x70u8, 0x6fu8, 0x72u8, 0x74u8])
-        || slice_eq(bs, s, e, &[0x76u8, 0x61u8, 0x72u8, 0x69u8, 0x61u8, 0x62u8, 0x6cu8, 0x65u8])
-        || slice_eq(bs, s, e, &[0x75u8, 0x6eu8, 0x69u8, 0x76u8, 0x65u8, 0x72u8, 0x73u8, 0x65u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x76u8, 0x61u8, 0x72u8, 0x69u8, 0x61u8, 0x62u8, 0x6cu8, 0x65u8,
+            ],
+        )
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x75u8, 0x6eu8, 0x69u8, 0x76u8, 0x65u8, 0x72u8, 0x73u8, 0x65u8,
+            ],
+        )
         || slice_eq(bs, s, e, &[0x6du8, 0x75u8, 0x74u8, 0x75u8, 0x61u8, 0x6cu8])
-        || slice_eq(bs, s, e, &[0x6eu8, 0x6fu8, 0x6eu8, 0x63u8, 0x6fu8, 0x6du8, 0x70u8, 0x75u8, 0x74u8, 0x61u8, 0x62u8, 0x6cu8, 0x65u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x6eu8, 0x6fu8, 0x6eu8, 0x63u8, 0x6fu8, 0x6du8, 0x70u8, 0x75u8, 0x74u8, 0x61u8,
+                0x62u8, 0x6cu8, 0x65u8,
+            ],
+        )
         || slice_eq(bs, s, e, &[0x6fu8, 0x70u8, 0x65u8, 0x6eu8])
         || slice_eq(bs, s, e, &[0x77u8, 0x68u8, 0x65u8, 0x72u8, 0x65u8])
-        || slice_eq(bs, s, e, &[0x64u8, 0x65u8, 0x72u8, 0x69u8, 0x76u8, 0x69u8, 0x6eu8, 0x67u8])
+        || slice_eq(
+            bs,
+            s,
+            e,
+            &[
+                0x64u8, 0x65u8, 0x72u8, 0x69u8, 0x76u8, 0x69u8, 0x6eu8, 0x67u8,
+            ],
+        )
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
@@ -1295,10 +1530,7 @@ fn scan_lean_string(
             Err(r) => r.byte_offset <= bs@.len() && r.tok_start <= r.tok_end && r.tok_end <= bs@.len(),
         },
 ))]
-fn scan_lean_seg(
-    bs: &[u8],
-    start: usize,
-) -> Result<(usize, usize, usize), PreflightCoreRejection> {
+fn scan_lean_seg(bs: &[u8], start: usize) -> Result<(usize, usize, usize), PreflightCoreRejection> {
     if bs.len() - start > 1usize && bs[start] == 0xc2u8 && bs[start + 1usize] == 0xabu8 {
         let content_start = start + 2usize;
         let mut j: usize = content_start;
@@ -1347,10 +1579,7 @@ fn scan_lean_seg(
             Err(r) => r.byte_offset <= bs@.len() && r.tok_start <= r.tok_end && r.tok_end <= bs@.len(),
         },
 ))]
-fn try_scan_raw_string(
-    bs: &[u8],
-    start: usize,
-) -> Result<Option<usize>, PreflightCoreRejection> {
+fn try_scan_raw_string(bs: &[u8], start: usize) -> Result<Option<usize>, PreflightCoreRejection> {
     let blen = bs.len();
     let avail = blen - start - 1usize;
     let mut h: usize = 0usize;
@@ -1719,7 +1948,17 @@ pub fn verify_option_b_lean_source_preflight(
                 let sv = i;
                 let (gs, ge, ni) = scan_lean_seg(bs, i)?;
                 if ch == 0x23u8 {
-                    if slice_eq(bs, gs, ge, &[0x65u8, 0x76u8, 0x61u8, 0x6cu8]) || slice_eq(bs, gs, ge, &[0x63u8, 0x68u8, 0x65u8, 0x63u8, 0x6bu8, 0x5fu8, 0x66u8, 0x61u8, 0x69u8, 0x6cu8, 0x75u8, 0x72u8, 0x65u8]) {
+                    if slice_eq(bs, gs, ge, &[0x65u8, 0x76u8, 0x61u8, 0x6cu8])
+                        || slice_eq(
+                            bs,
+                            gs,
+                            ge,
+                            &[
+                                0x63u8, 0x68u8, 0x65u8, 0x63u8, 0x6bu8, 0x5fu8, 0x66u8, 0x61u8,
+                                0x69u8, 0x6cu8, 0x75u8, 0x72u8, 0x65u8,
+                            ],
+                        )
+                    {
                         return Err(PreflightCoreRejection {
                             kind: PreflightRejectKind::ForbiddenHashCommand,
                             byte_offset: p,
@@ -1729,7 +1968,12 @@ pub fn verify_option_b_lean_source_preflight(
                     }
                     i = ni;
                 } else {
-                    if slice_eq(bs, gs, ge, &[0x6eu8, 0x61u8, 0x74u8, 0x69u8, 0x76u8, 0x65u8]) {
+                    if slice_eq(
+                        bs,
+                        gs,
+                        ge,
+                        &[0x6eu8, 0x61u8, 0x74u8, 0x69u8, 0x76u8, 0x65u8],
+                    ) {
                         return Err(PreflightCoreRejection {
                             kind: PreflightRejectKind::ForbiddenPlusNative,
                             byte_offset: p,
@@ -1786,7 +2030,12 @@ pub fn verify_option_b_lean_source_preflight(
             let ident_start = i;
             let (s0, e0, mut cur) = scan_lean_seg(bs, i)?;
             let mut root_count: usize = 0usize;
-            let mut still_root: bool = slice_eq(bs, s0, e0, &[0x5fu8, 0x72u8, 0x6fu8, 0x6fu8, 0x74u8, 0x5fu8]);
+            let mut still_root: bool = slice_eq(
+                bs,
+                s0,
+                e0,
+                &[0x5fu8, 0x72u8, 0x6fu8, 0x6fu8, 0x74u8, 0x5fu8],
+            );
             let mut nm_count: usize = 0usize;
             let mut nm0_s: usize = 0usize;
             let mut nm0_e: usize = 0usize;
@@ -1815,7 +2064,14 @@ pub fn verify_option_b_lean_source_preflight(
             while cur < bs.len() && bs[cur] == 0x2eu8 && is_lean_ident_at(bs, cur + 1usize, true) {
                 let (ss, se, ni) = scan_lean_seg(bs, cur + 1usize)?;
                 cur = ni;
-                if still_root && slice_eq(bs, ss, se, &[0x5fu8, 0x72u8, 0x6fu8, 0x6fu8, 0x74u8, 0x5fu8]) {
+                if still_root
+                    && slice_eq(
+                        bs,
+                        ss,
+                        se,
+                        &[0x5fu8, 0x72u8, 0x6fu8, 0x6fu8, 0x74u8, 0x5fu8],
+                    )
+                {
                     if root_count < usize::MAX {
                         root_count = root_count + 1usize;
                     }
@@ -1839,14 +2095,22 @@ pub fn verify_option_b_lean_source_preflight(
             i = cur;
             let trailing_dot = i < bs.len() && bs[i] == 0x2eu8;
             let is_banned_ns = (nm_count >= 1usize
-                && (slice_eq(bs, nm0_s, nm0_e, &[0x4cu8, 0x65u8, 0x61u8, 0x6eu8]) || slice_eq(bs, nm0_s, nm0_e, &[0x49u8, 0x4fu8])))
+                && (slice_eq(bs, nm0_s, nm0_e, &[0x4cu8, 0x65u8, 0x61u8, 0x6eu8])
+                    || slice_eq(bs, nm0_s, nm0_e, &[0x49u8, 0x4fu8])))
                 || (nm_count >= 2usize
-                    && slice_eq(bs, nm0_s, nm0_e, &[0x53u8, 0x79u8, 0x73u8, 0x74u8, 0x65u8, 0x6du8])
+                    && slice_eq(
+                        bs,
+                        nm0_s,
+                        nm0_e,
+                        &[0x53u8, 0x79u8, 0x73u8, 0x74u8, 0x65u8, 0x6du8],
+                    )
                     && slice_eq(bs, nm1_s, nm1_e, &[0x49u8, 0x4fu8]));
 
             if ctx_kind == 1u8 {
                 ctx_kind = 0u8;
-                if nm_count >= 1usize && slice_eq(bs, nm0_s, nm0_e, &[0x64u8, 0x65u8, 0x62u8, 0x75u8, 0x67u8]) {
+                if nm_count >= 1usize
+                    && slice_eq(bs, nm0_s, nm0_e, &[0x64u8, 0x65u8, 0x62u8, 0x75u8, 0x67u8])
+                {
                     return Err(PreflightCoreRejection {
                         kind: PreflightRejectKind::ForbiddenDebugOption,
                         byte_offset: ctx_opt_pos,
@@ -1861,9 +2125,17 @@ pub fn verify_option_b_lean_source_preflight(
                 ctx_kind = 0u8;
             } else if ctx_kind == 2u8 {
                 let is_imp_mod = nm_count == 1usize
-                    && (slice_eq(bs, nm0_s, nm0_e, &[0x70u8, 0x75u8, 0x62u8, 0x6cu8, 0x69u8, 0x63u8])
-                        || slice_eq(bs, nm0_s, nm0_e, &[0x70u8, 0x72u8, 0x69u8, 0x76u8, 0x61u8, 0x74u8, 0x65u8])
-                        || slice_eq(bs, nm0_s, nm0_e, &[0x61u8, 0x6cu8, 0x6cu8])
+                    && (slice_eq(
+                        bs,
+                        nm0_s,
+                        nm0_e,
+                        &[0x70u8, 0x75u8, 0x62u8, 0x6cu8, 0x69u8, 0x63u8],
+                    ) || slice_eq(
+                        bs,
+                        nm0_s,
+                        nm0_e,
+                        &[0x70u8, 0x72u8, 0x69u8, 0x76u8, 0x61u8, 0x74u8, 0x65u8],
+                    ) || slice_eq(bs, nm0_s, nm0_e, &[0x61u8, 0x6cu8, 0x6cu8])
                         || slice_eq(bs, nm0_s, nm0_e, &[0x6du8, 0x65u8, 0x74u8, 0x61u8]));
                 if !is_imp_mod {
                     ctx_kind = 0u8;
@@ -1877,8 +2149,14 @@ pub fn verify_option_b_lean_source_preflight(
                     }
                 }
             } else if ctx_kind == 3u8 || ctx_kind == 4u8 {
-                let is_open_scoped =
-                    ctx_kind == 3u8 && nm_count == 1usize && slice_eq(bs, nm0_s, nm0_e, &[0x73u8, 0x63u8, 0x6fu8, 0x70u8, 0x65u8, 0x64u8]);
+                let is_open_scoped = ctx_kind == 3u8
+                    && nm_count == 1usize
+                    && slice_eq(
+                        bs,
+                        nm0_s,
+                        nm0_e,
+                        &[0x73u8, 0x63u8, 0x6fu8, 0x70u8, 0x65u8, 0x64u8],
+                    );
                 if !is_open_scoped {
                     ctx_kind = 4u8;
                     if is_banned_ns {
@@ -1893,7 +2171,14 @@ pub fn verify_option_b_lean_source_preflight(
             }
 
             if nm_count >= 1usize {
-                let z_s = if slice_starts_with(bs, last_s, last_e, &[0x62u8, 0x75u8, 0x69u8, 0x6cu8, 0x74u8, 0x69u8, 0x6eu8, 0x5fu8]) {
+                let z_s = if slice_starts_with(
+                    bs,
+                    last_s,
+                    last_e,
+                    &[
+                        0x62u8, 0x75u8, 0x69u8, 0x6cu8, 0x74u8, 0x69u8, 0x6eu8, 0x5fu8,
+                    ],
+                ) {
                     last_s + 8usize
                 } else {
                     last_s
@@ -1932,11 +2217,31 @@ pub fn verify_option_b_lean_source_preflight(
                     });
                 }
                 if root_count == 0usize {
-                    ea = slice_eq(bs, nm0_s, nm0_e, &[0x61u8, 0x74u8, 0x74u8, 0x72u8, 0x69u8, 0x62u8, 0x75u8, 0x74u8, 0x65u8]);
-                    if slice_eq(bs, nm0_s, nm0_e, &[0x73u8, 0x65u8, 0x74u8, 0x5fu8, 0x6fu8, 0x70u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8]) {
+                    ea = slice_eq(
+                        bs,
+                        nm0_s,
+                        nm0_e,
+                        &[
+                            0x61u8, 0x74u8, 0x74u8, 0x72u8, 0x69u8, 0x62u8, 0x75u8, 0x74u8, 0x65u8,
+                        ],
+                    );
+                    if slice_eq(
+                        bs,
+                        nm0_s,
+                        nm0_e,
+                        &[
+                            0x73u8, 0x65u8, 0x74u8, 0x5fu8, 0x6fu8, 0x70u8, 0x74u8, 0x69u8, 0x6fu8,
+                            0x6eu8,
+                        ],
+                    ) {
                         ctx_kind = 1u8;
                         ctx_opt_pos = p;
-                    } else if slice_eq(bs, nm0_s, nm0_e, &[0x69u8, 0x6du8, 0x70u8, 0x6fu8, 0x72u8, 0x74u8]) {
+                    } else if slice_eq(
+                        bs,
+                        nm0_s,
+                        nm0_e,
+                        &[0x69u8, 0x6du8, 0x70u8, 0x6fu8, 0x72u8, 0x74u8],
+                    ) {
                         ctx_kind = 2u8;
                     } else if slice_eq(bs, nm0_s, nm0_e, &[0x6fu8, 0x70u8, 0x65u8, 0x6eu8]) {
                         ctx_kind = 3u8;
@@ -1944,8 +2249,12 @@ pub fn verify_option_b_lean_source_preflight(
                 }
             } else if nm_count >= 2usize {
                 let banned_multi = slice_eq(bs, nm0_s, nm0_e, &[0x49u8, 0x4fu8])
-                    || (slice_eq(bs, nm0_s, nm0_e, &[0x53u8, 0x79u8, 0x73u8, 0x74u8, 0x65u8, 0x6du8])
-                        && slice_eq(bs, nm1_s, nm1_e, &[0x49u8, 0x4fu8]))
+                    || (slice_eq(
+                        bs,
+                        nm0_s,
+                        nm0_e,
+                        &[0x53u8, 0x79u8, 0x73u8, 0x74u8, 0x65u8, 0x6du8],
+                    ) && slice_eq(bs, nm1_s, nm1_e, &[0x49u8, 0x4fu8]))
                     || (slice_eq(bs, nm0_s, nm0_e, &[0x4cu8, 0x65u8, 0x61u8, 0x6eu8])
                         && (slice_eq(bs, nm1_s, nm1_e, &[0x4du8, 0x65u8, 0x74u8, 0x61u8])
                             || slice_eq(bs, nm1_s, nm1_e, &[0x45u8, 0x6cu8, 0x61u8, 0x62u8])
@@ -2131,11 +2440,7 @@ pub fn verify_sandbox_sealed_file_metadata(
                 || exit_code == 152i32
                 || exit_code == 153i32)) ==> res,
 ))]
-pub fn classify_sandbox_exit_is_rlim(
-    has_exit_code: bool,
-    exit_code: i32,
-    diag: &[u8],
-) -> bool {
+pub fn classify_sandbox_exit_is_rlim(has_exit_code: bool, exit_code: i32, diag: &[u8]) -> bool {
     if has_exit_code
         && (exit_code == 134i32
             || exit_code == 137i32
@@ -2145,21 +2450,94 @@ pub fn classify_sandbox_exit_is_rlim(
     {
         return true;
     }
-    bytes_contains_ascii_ci(diag, &[0x6fu8, 0x75u8, 0x74u8, 0x20u8, 0x6fu8, 0x66u8, 0x20u8, 0x6du8, 0x65u8, 0x6du8, 0x6fu8, 0x72u8, 0x79u8])
-        || bytes_contains_ascii_ci(diag, &[0x63u8, 0x61u8, 0x6eu8, 0x6eu8, 0x6fu8, 0x74u8, 0x20u8, 0x61u8, 0x6cu8, 0x6cu8, 0x6fu8, 0x63u8, 0x61u8, 0x74u8, 0x65u8, 0x20u8, 0x6du8, 0x65u8, 0x6du8, 0x6fu8, 0x72u8, 0x79u8])
-        || bytes_contains_ascii_ci(diag, &[0x73u8, 0x74u8, 0x64u8, 0x3au8, 0x3au8, 0x62u8, 0x61u8, 0x64u8, 0x5fu8, 0x61u8, 0x6cu8, 0x6cu8, 0x6fu8, 0x63u8])
-        || bytes_contains_ascii_ci(diag, &[0x6du8, 0x65u8, 0x6du8, 0x6fu8, 0x72u8, 0x79u8, 0x20u8, 0x61u8, 0x6cu8, 0x6cu8, 0x6fu8, 0x63u8, 0x61u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8])
-        || bytes_contains_ascii_ci(diag, &[0x63u8, 0x70u8, 0x75u8, 0x20u8, 0x74u8, 0x69u8, 0x6du8, 0x65u8, 0x20u8, 0x6cu8, 0x69u8, 0x6du8, 0x69u8, 0x74u8])
-        || bytes_contains_ascii_ci(diag, &[0x66u8, 0x69u8, 0x6cu8, 0x65u8, 0x20u8, 0x73u8, 0x69u8, 0x7au8, 0x65u8, 0x20u8, 0x6cu8, 0x69u8, 0x6du8, 0x69u8, 0x74u8])
-        || bytes_contains_ascii_ci(diag, &[0x6du8, 0x61u8, 0x78u8, 0x69u8, 0x6du8, 0x75u8, 0x6du8, 0x20u8, 0x72u8, 0x65u8, 0x63u8, 0x75u8, 0x72u8, 0x73u8, 0x69u8, 0x6fu8, 0x6eu8, 0x20u8, 0x64u8, 0x65u8, 0x70u8, 0x74u8, 0x68u8])
-        || bytes_contains_ascii_ci(diag, &[0x64u8, 0x65u8, 0x74u8, 0x65u8, 0x72u8, 0x6du8, 0x69u8, 0x6eu8, 0x69u8, 0x73u8, 0x74u8, 0x69u8, 0x63u8, 0x20u8, 0x74u8, 0x69u8, 0x6du8, 0x65u8, 0x6fu8, 0x75u8, 0x74u8])
-        || bytes_contains_ascii_ci(diag, &[0x6eu8, 0x6fu8, 0x20u8, 0x73u8, 0x70u8, 0x61u8, 0x63u8, 0x65u8, 0x20u8, 0x6cu8, 0x65u8, 0x66u8, 0x74u8, 0x20u8, 0x6fu8, 0x6eu8, 0x20u8, 0x64u8, 0x65u8, 0x76u8, 0x69u8, 0x63u8, 0x65u8])
-        || bytes_contains_ascii_ci(diag, &[0x74u8, 0x6fu8, 0x6fu8, 0x20u8, 0x6du8, 0x61u8, 0x6eu8, 0x79u8, 0x20u8, 0x6fu8, 0x70u8, 0x65u8, 0x6eu8, 0x20u8, 0x66u8, 0x69u8, 0x6cu8, 0x65u8, 0x73u8])
-        || bytes_contains_ascii_ci(diag, &[0x72u8, 0x65u8, 0x73u8, 0x6fu8, 0x75u8, 0x72u8, 0x63u8, 0x65u8, 0x20u8, 0x74u8, 0x65u8, 0x6du8, 0x70u8, 0x6fu8, 0x72u8, 0x61u8, 0x72u8, 0x69u8, 0x6cu8, 0x79u8, 0x20u8, 0x75u8, 0x6eu8, 0x61u8, 0x76u8, 0x61u8, 0x69u8, 0x6cu8, 0x61u8, 0x62u8, 0x6cu8, 0x65u8])
-        || bytes_contains_ascii_ci(diag, &[0x63u8, 0x61u8, 0x6eu8, 0x6eu8, 0x6fu8, 0x74u8, 0x20u8, 0x66u8, 0x6fu8, 0x72u8, 0x6bu8])
-        || bytes_contains_ascii_ci(diag, &[0x70u8, 0x74u8, 0x68u8, 0x72u8, 0x65u8, 0x61u8, 0x64u8, 0x5fu8, 0x63u8, 0x72u8, 0x65u8, 0x61u8, 0x74u8, 0x65u8])
-        || bytes_contains_ascii_ci(diag, &[0x66u8, 0x61u8, 0x69u8, 0x6cu8, 0x65u8, 0x64u8, 0x20u8, 0x74u8, 0x6fu8, 0x20u8, 0x63u8, 0x72u8, 0x65u8, 0x61u8, 0x74u8, 0x65u8, 0x20u8, 0x74u8, 0x68u8, 0x72u8, 0x65u8, 0x61u8, 0x64u8])
-        || bytes_contains_ascii_ci(diag, &[0x6bu8, 0x69u8, 0x6cu8, 0x6cu8, 0x65u8, 0x64u8])
+    bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x6fu8, 0x75u8, 0x74u8, 0x20u8, 0x6fu8, 0x66u8, 0x20u8, 0x6du8, 0x65u8, 0x6du8, 0x6fu8,
+            0x72u8, 0x79u8,
+        ],
+    ) || bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x63u8, 0x61u8, 0x6eu8, 0x6eu8, 0x6fu8, 0x74u8, 0x20u8, 0x61u8, 0x6cu8, 0x6cu8, 0x6fu8,
+            0x63u8, 0x61u8, 0x74u8, 0x65u8, 0x20u8, 0x6du8, 0x65u8, 0x6du8, 0x6fu8, 0x72u8, 0x79u8,
+        ],
+    ) || bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x73u8, 0x74u8, 0x64u8, 0x3au8, 0x3au8, 0x62u8, 0x61u8, 0x64u8, 0x5fu8, 0x61u8, 0x6cu8,
+            0x6cu8, 0x6fu8, 0x63u8,
+        ],
+    ) || bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x6du8, 0x65u8, 0x6du8, 0x6fu8, 0x72u8, 0x79u8, 0x20u8, 0x61u8, 0x6cu8, 0x6cu8, 0x6fu8,
+            0x63u8, 0x61u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8,
+        ],
+    ) || bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x63u8, 0x70u8, 0x75u8, 0x20u8, 0x74u8, 0x69u8, 0x6du8, 0x65u8, 0x20u8, 0x6cu8, 0x69u8,
+            0x6du8, 0x69u8, 0x74u8,
+        ],
+    ) || bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x66u8, 0x69u8, 0x6cu8, 0x65u8, 0x20u8, 0x73u8, 0x69u8, 0x7au8, 0x65u8, 0x20u8, 0x6cu8,
+            0x69u8, 0x6du8, 0x69u8, 0x74u8,
+        ],
+    ) || bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x6du8, 0x61u8, 0x78u8, 0x69u8, 0x6du8, 0x75u8, 0x6du8, 0x20u8, 0x72u8, 0x65u8, 0x63u8,
+            0x75u8, 0x72u8, 0x73u8, 0x69u8, 0x6fu8, 0x6eu8, 0x20u8, 0x64u8, 0x65u8, 0x70u8, 0x74u8,
+            0x68u8,
+        ],
+    ) || bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x64u8, 0x65u8, 0x74u8, 0x65u8, 0x72u8, 0x6du8, 0x69u8, 0x6eu8, 0x69u8, 0x73u8, 0x74u8,
+            0x69u8, 0x63u8, 0x20u8, 0x74u8, 0x69u8, 0x6du8, 0x65u8, 0x6fu8, 0x75u8, 0x74u8,
+        ],
+    ) || bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x6eu8, 0x6fu8, 0x20u8, 0x73u8, 0x70u8, 0x61u8, 0x63u8, 0x65u8, 0x20u8, 0x6cu8, 0x65u8,
+            0x66u8, 0x74u8, 0x20u8, 0x6fu8, 0x6eu8, 0x20u8, 0x64u8, 0x65u8, 0x76u8, 0x69u8, 0x63u8,
+            0x65u8,
+        ],
+    ) || bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x74u8, 0x6fu8, 0x6fu8, 0x20u8, 0x6du8, 0x61u8, 0x6eu8, 0x79u8, 0x20u8, 0x6fu8, 0x70u8,
+            0x65u8, 0x6eu8, 0x20u8, 0x66u8, 0x69u8, 0x6cu8, 0x65u8, 0x73u8,
+        ],
+    ) || bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x72u8, 0x65u8, 0x73u8, 0x6fu8, 0x75u8, 0x72u8, 0x63u8, 0x65u8, 0x20u8, 0x74u8, 0x65u8,
+            0x6du8, 0x70u8, 0x6fu8, 0x72u8, 0x61u8, 0x72u8, 0x69u8, 0x6cu8, 0x79u8, 0x20u8, 0x75u8,
+            0x6eu8, 0x61u8, 0x76u8, 0x61u8, 0x69u8, 0x6cu8, 0x61u8, 0x62u8, 0x6cu8, 0x65u8,
+        ],
+    ) || bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x63u8, 0x61u8, 0x6eu8, 0x6eu8, 0x6fu8, 0x74u8, 0x20u8, 0x66u8, 0x6fu8, 0x72u8, 0x6bu8,
+        ],
+    ) || bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x70u8, 0x74u8, 0x68u8, 0x72u8, 0x65u8, 0x61u8, 0x64u8, 0x5fu8, 0x63u8, 0x72u8, 0x65u8,
+            0x61u8, 0x74u8, 0x65u8,
+        ],
+    ) || bytes_contains_ascii_ci(
+        diag,
+        &[
+            0x66u8, 0x61u8, 0x69u8, 0x6cu8, 0x65u8, 0x64u8, 0x20u8, 0x74u8, 0x6fu8, 0x20u8, 0x63u8,
+            0x72u8, 0x65u8, 0x61u8, 0x74u8, 0x65u8, 0x20u8, 0x74u8, 0x68u8, 0x72u8, 0x65u8, 0x61u8,
+            0x64u8,
+        ],
+    ) || bytes_contains_ascii_ci(diag, &[0x6bu8, 0x69u8, 0x6cu8, 0x6cu8, 0x65u8, 0x64u8])
 }
 
 /// Verus-verified `ConRonJobs` (`1..=8`) validator.
@@ -2183,11 +2561,7 @@ pub fn verify_sandbox_con_ron_jobs(jobs: u8) -> Result<u8, SandboxCrossingCoreEr
     ensures
         spec_con_ron_jobs_in_range(res),
 ))]
-pub fn compute_safe_con_ron_jobs(
-    avail_cpus: usize,
-    has_as_limit: bool,
-    as_limit_bytes: u64,
-) -> u8 {
+pub fn compute_safe_con_ron_jobs(avail_cpus: usize, has_as_limit: bool, as_limit_bytes: u64) -> u8 {
     let hi = OPTB_CON_RON_JOBS_MAX;
     let hi_usize = hi as usize;
     let cpus_clamped: u8 = if avail_cpus == 0usize {
@@ -2242,7 +2616,12 @@ pub fn verify_paranoid_stdout_stderr(
     if !exit_ok || !exit_code_zero {
         return Err(TripleKernelReplayCoreError::ParanoidExitFailed);
     }
-    let sentinel = &[0x4cu8, 0x65u8, 0x61u8, 0x6eu8, 0x20u8, 0x64u8, 0x65u8, 0x66u8, 0x61u8, 0x75u8, 0x6cu8, 0x74u8, 0x20u8, 0x6bu8, 0x65u8, 0x72u8, 0x6eu8, 0x65u8, 0x6cu8, 0x20u8, 0x61u8, 0x63u8, 0x63u8, 0x65u8, 0x70u8, 0x74u8, 0x73u8, 0x20u8, 0x74u8, 0x68u8, 0x65u8, 0x20u8, 0x73u8, 0x6fu8, 0x6cu8, 0x75u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8];
+    let sentinel = &[
+        0x4cu8, 0x65u8, 0x61u8, 0x6eu8, 0x20u8, 0x64u8, 0x65u8, 0x66u8, 0x61u8, 0x75u8, 0x6cu8,
+        0x74u8, 0x20u8, 0x6bu8, 0x65u8, 0x72u8, 0x6eu8, 0x65u8, 0x6cu8, 0x20u8, 0x61u8, 0x63u8,
+        0x63u8, 0x65u8, 0x70u8, 0x74u8, 0x73u8, 0x20u8, 0x74u8, 0x68u8, 0x65u8, 0x20u8, 0x73u8,
+        0x6fu8, 0x6cu8, 0x75u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8,
+    ];
     let mut found_sentinel = false;
     let mut i: usize = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -2291,16 +2670,55 @@ pub fn verify_paranoid_stdout_stderr(
     if !found_sentinel {
         return Err(TripleKernelReplayCoreError::ParanoidSentinelMissing);
     }
-    let has_err = bytes_contains_ascii_ci(stdout, &[0x72u8, 0x65u8, 0x6au8, 0x65u8, 0x63u8, 0x74u8, 0x73u8, 0x20u8, 0x74u8, 0x68u8, 0x65u8, 0x20u8, 0x73u8, 0x6fu8, 0x6cu8, 0x75u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8])
-        || bytes_contains_ascii_ci(stderr, &[0x72u8, 0x65u8, 0x6au8, 0x65u8, 0x63u8, 0x74u8, 0x73u8, 0x20u8, 0x74u8, 0x68u8, 0x65u8, 0x20u8, 0x73u8, 0x6fu8, 0x6cu8, 0x75u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8])
-        || bytes_contains_ascii_ci(stdout, &[0x28u8, 0x6bu8, 0x65u8, 0x72u8, 0x6eu8, 0x65u8, 0x6cu8, 0x29u8])
-        || bytes_contains_ascii_ci(stderr, &[0x28u8, 0x6bu8, 0x65u8, 0x72u8, 0x6eu8, 0x65u8, 0x6cu8, 0x29u8])
-        || bytes_contains_ascii_ci(stdout, &[0x75u8, 0x6eu8, 0x6bu8, 0x6eu8, 0x6fu8, 0x77u8, 0x6eu8, 0x20u8, 0x63u8, 0x6fu8, 0x6eu8, 0x73u8, 0x74u8, 0x61u8, 0x6eu8, 0x74u8])
-        || bytes_contains_ascii_ci(stderr, &[0x75u8, 0x6eu8, 0x6bu8, 0x6eu8, 0x6fu8, 0x77u8, 0x6eu8, 0x20u8, 0x63u8, 0x6fu8, 0x6eu8, 0x73u8, 0x74u8, 0x61u8, 0x6eu8, 0x74u8])
-        || bytes_contains_ascii_ci(stdout, &[0x75u8, 0x6eu8, 0x63u8, 0x61u8, 0x75u8, 0x67u8, 0x68u8, 0x74u8, 0x20u8, 0x65u8, 0x78u8, 0x63u8, 0x65u8, 0x70u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8])
-        || bytes_contains_ascii_ci(stderr, &[0x75u8, 0x6eu8, 0x63u8, 0x61u8, 0x75u8, 0x67u8, 0x68u8, 0x74u8, 0x20u8, 0x65u8, 0x78u8, 0x63u8, 0x65u8, 0x70u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8])
-        || bytes_contains_ascii_ci(stdout, &[0x65u8, 0x72u8, 0x72u8, 0x6fu8, 0x72u8, 0x3au8])
-        || bytes_contains_ascii_ci(stderr, &[0x65u8, 0x72u8, 0x72u8, 0x6fu8, 0x72u8, 0x3au8]);
+    let has_err =
+        bytes_contains_ascii_ci(
+            stdout,
+            &[
+                0x72u8, 0x65u8, 0x6au8, 0x65u8, 0x63u8, 0x74u8, 0x73u8, 0x20u8, 0x74u8, 0x68u8,
+                0x65u8, 0x20u8, 0x73u8, 0x6fu8, 0x6cu8, 0x75u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8,
+            ],
+        ) || bytes_contains_ascii_ci(
+            stderr,
+            &[
+                0x72u8, 0x65u8, 0x6au8, 0x65u8, 0x63u8, 0x74u8, 0x73u8, 0x20u8, 0x74u8, 0x68u8,
+                0x65u8, 0x20u8, 0x73u8, 0x6fu8, 0x6cu8, 0x75u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8,
+            ],
+        ) || bytes_contains_ascii_ci(
+            stdout,
+            &[
+                0x28u8, 0x6bu8, 0x65u8, 0x72u8, 0x6eu8, 0x65u8, 0x6cu8, 0x29u8,
+            ],
+        ) || bytes_contains_ascii_ci(
+            stderr,
+            &[
+                0x28u8, 0x6bu8, 0x65u8, 0x72u8, 0x6eu8, 0x65u8, 0x6cu8, 0x29u8,
+            ],
+        ) || bytes_contains_ascii_ci(
+            stdout,
+            &[
+                0x75u8, 0x6eu8, 0x6bu8, 0x6eu8, 0x6fu8, 0x77u8, 0x6eu8, 0x20u8, 0x63u8, 0x6fu8,
+                0x6eu8, 0x73u8, 0x74u8, 0x61u8, 0x6eu8, 0x74u8,
+            ],
+        ) || bytes_contains_ascii_ci(
+            stderr,
+            &[
+                0x75u8, 0x6eu8, 0x6bu8, 0x6eu8, 0x6fu8, 0x77u8, 0x6eu8, 0x20u8, 0x63u8, 0x6fu8,
+                0x6eu8, 0x73u8, 0x74u8, 0x61u8, 0x6eu8, 0x74u8,
+            ],
+        ) || bytes_contains_ascii_ci(
+            stdout,
+            &[
+                0x75u8, 0x6eu8, 0x63u8, 0x61u8, 0x75u8, 0x67u8, 0x68u8, 0x74u8, 0x20u8, 0x65u8,
+                0x78u8, 0x63u8, 0x65u8, 0x70u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8,
+            ],
+        ) || bytes_contains_ascii_ci(
+            stderr,
+            &[
+                0x75u8, 0x6eu8, 0x63u8, 0x61u8, 0x75u8, 0x67u8, 0x68u8, 0x74u8, 0x20u8, 0x65u8,
+                0x78u8, 0x63u8, 0x65u8, 0x70u8, 0x74u8, 0x69u8, 0x6fu8, 0x6eu8,
+            ],
+        ) || bytes_contains_ascii_ci(stdout, &[0x65u8, 0x72u8, 0x72u8, 0x6fu8, 0x72u8, 0x3au8])
+            || bytes_contains_ascii_ci(stderr, &[0x65u8, 0x72u8, 0x72u8, 0x6fu8, 0x72u8, 0x3au8]);
     if has_err {
         return Err(TripleKernelReplayCoreError::ParanoidErrorDiagnostic);
     }
@@ -2547,8 +2965,9 @@ pub fn verify_nonbase_constant_closure(
 pub const fn preflight_reject_label_idx(kind: PreflightRejectKind) -> usize {
     match kind {
         PreflightRejectKind::SourceTooLarge => 0usize,
-        PreflightRejectKind::UnterminatedComment
-        | PreflightRejectKind::CommentNestingOverflow => 1usize,
+        PreflightRejectKind::UnterminatedComment | PreflightRejectKind::CommentNestingOverflow => {
+            1usize
+        }
         PreflightRejectKind::UnterminatedString => 2usize,
         PreflightRejectKind::UnterminatedRawString => 3usize,
         PreflightRejectKind::UnterminatedGuillemet => 4usize,
@@ -2574,7 +2993,15 @@ pub fn verify_byte_list_binding(
     len_matches: bool,
     blake3_matches: bool,
 ) -> Result<(), BaseClosureCoreError> {
-    verify_expected_def_binding_policy(true, len_matches, blake3_matches, false, false, false, false)
+    verify_expected_def_binding_policy(
+        true,
+        len_matches,
+        blake3_matches,
+        false,
+        false,
+        false,
+        false,
+    )
 }
 
 /// Verus-verified behavioral-spec expected-def policy validator.

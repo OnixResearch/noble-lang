@@ -12,11 +12,11 @@ use crate::util::{git_ls_files, repo_root, run_capture, run_status, walk_files};
 use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
-pub(crate) const PCC_PROD_LOC_CEILING: usize = 7_560;
-pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 24_720;
+pub(crate) const PCC_PROD_LOC_CEILING: usize = 7_080;
+pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 22_850;
 pub const TCB_MAX_CODE_LINE_LEN: usize = 160;
-pub const PCC_NON_WS_BYTES_CEILING: usize = 187_000;
-pub const UNVERIFIED_TCB_NON_WS_BYTES_CEILING: usize = 585_000;
+pub const PCC_NON_WS_BYTES_CEILING: usize = 174_000;
+pub const UNVERIFIED_TCB_NON_WS_BYTES_CEILING: usize = 540_000;
 const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
     "crates/noble-verify-core/src",
     "crates/noble-ssa-ast/src",
@@ -423,7 +423,12 @@ fn gate1_zero_allow(root: &Path) -> Result<String, String> {
             scanned += 1;
             for (idx, line) in text.lines().enumerate() {
                 if line.trim_start().starts_with(forbidden_prefix) {
-                    hits.push(format!("{}:{}: {}", rel_str(root, &f), idx + 1, line.trim()));
+                    hits.push(format!(
+                        "{}:{}: {}",
+                        rel_str(root, &f),
+                        idx + 1,
+                        line.trim()
+                    ));
                 }
             }
         }
@@ -440,7 +445,10 @@ fn gate1_zero_allow(root: &Path) -> Result<String, String> {
                 .to_string(),
         );
     }
-    Ok("1/20 Zero #[allow(...)] attributes in hardened TCB/compiler/xtask Rust modules".to_string())
+    Ok(
+        "1/20 Zero #[allow(...)] attributes in hardened TCB/compiler/xtask Rust modules"
+            .to_string(),
+    )
 }
 
 // ============================================================================
@@ -456,8 +464,8 @@ fn gate2_forbid_unsafe(root: &Path) -> Result<String, String> {
             missing.push((*rel).to_string());
             continue;
         }
-        let text = fs::read_to_string(&p)
-            .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        let text =
+            fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
         if !text.contains("#![forbid(unsafe_code)]") {
             eprintln!("  missing #![forbid(unsafe_code)] in {rel}");
             missing.push((*rel).to_string());
@@ -544,9 +552,7 @@ fn is_forbidden_witness_type(ident: &str) -> bool {
             return true;
         }
     }
-    EXACT_WITNESS_PREFIXES
-        .iter()
-        .any(|p| ident.starts_with(p))
+    EXACT_WITNESS_PREFIXES.iter().any(|p| ident.starts_with(p))
 }
 
 pub fn scan_witness_deserialize(src: &str) -> Vec<String> {
@@ -634,8 +640,8 @@ fn gate3_zero_witness_deserialize(root: &Path) -> Result<String, String> {
     }
     let mut hits = Vec::new();
     for p in paths {
-        let src = fs::read_to_string(&p)
-            .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        let src =
+            fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
         let rel = rel_str(root, &p);
         for ty in scan_witness_deserialize(&src) {
             hits.push(format!("{rel}: {ty} derives Deserialize"));
@@ -696,7 +702,12 @@ fn gate4_zero_join_dom_html(root: &Path) -> Result<String, String> {
             .map_err(|e| format!("gate4 failed reading {}: {e}", f.display()))?;
         for (idx, line) in text.lines().enumerate() {
             if line_has_forbidden_dom_html(line) {
-                hits.push(format!("{}:{}: {}", rel_str(root, &f), idx + 1, line.trim()));
+                hits.push(format!(
+                    "{}:{}: {}",
+                    rel_str(root, &f),
+                    idx + 1,
+                    line.trim()
+                ));
             }
         }
     }
@@ -705,7 +716,8 @@ fn gate4_zero_join_dom_html(root: &Path) -> Result<String, String> {
             eprintln!("{h}");
         }
         return Err(
-            "Found forbidden DOM HTML interpolation in tools/noble-wasm-unikernel/join/".to_string(),
+            "Found forbidden DOM HTML interpolation in tools/noble-wasm-unikernel/join/"
+                .to_string(),
         );
     }
     Ok("4/20 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI".to_string())
@@ -899,7 +911,9 @@ pub fn check_flake_lean_sync(flake_src: &str, required_set: &BTreeSet<String>) -
     let mut hits = Vec::new();
     let flake_tk_mods = extract_flake_tk_modules(flake_src);
     if flake_tk_mods.is_empty() {
-        hits.push("E_FLAKE_SYNC: zero mkLeanTripleKernelCheck modules found in flake.nix".to_string());
+        hits.push(
+            "E_FLAKE_SYNC: zero mkLeanTripleKernelCheck modules found in flake.nix".to_string(),
+        );
     }
     for mod_name in &flake_tk_mods {
         let rel_path = format!("verification/gpu-lower/proofs/{mod_name}.lean");
@@ -1035,7 +1049,9 @@ fn line_has_synthetic_verified(line: &str) -> bool {
                 && !trimmed.starts_with("=>")
                 && !trimmed.starts_with("!=")
             {
-                if let Some(rest) = trimmed.strip_prefix(':').or_else(|| trimmed.strip_prefix('='))
+                if let Some(rest) = trimmed
+                    .strip_prefix(':')
+                    .or_else(|| trimmed.strip_prefix('='))
                 {
                     let val = rest.trim_start();
                     let end = val
@@ -1066,7 +1082,12 @@ fn gate8_zero_synthetic_verified(root: &Path) -> Result<String, String> {
                 .map_err(|e| format!("gate8 failed reading {}: {e}", f.display()))?;
             for (idx, line) in text.lines().enumerate() {
                 if line_has_synthetic_verified(line) {
-                    hits.push(format!("{}:{}: {}", rel_str(root, &f), idx + 1, line.trim()));
+                    hits.push(format!(
+                        "{}:{}: {}",
+                        rel_str(root, &f),
+                        idx + 1,
+                        line.trim()
+                    ));
                 }
             }
         }
@@ -1296,8 +1317,8 @@ fn measure_crate_src_prod_loc(root: &Path, rel_dir: &str) -> Result<(usize, usiz
     let mut total_loc = 0usize;
     let mut prod_loc = 0usize;
     for p in &paths {
-        let src = fs::read_to_string(p)
-            .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        let src =
+            fs::read_to_string(p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
         let (t, pr) = count_prod_loc(&src);
         total_loc += t;
         prod_loc += pr;
@@ -1432,7 +1453,10 @@ fn count_top_level_items_on_code_line(code_line: &str) -> usize {
                 "struct" | "enum" | "trait" => true,
                 "fn" => {
                     // Ignore `fn(` function-pointer types; require an identifier after `fn`.
-                    after.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                    after
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
                 }
                 "impl" => {
                     // Ignore `impl Trait` inside parameter/return/generic positions.
@@ -1717,7 +1741,14 @@ pub(crate) fn rust_byte_classes(src: &str) -> Vec<ByteClass> {
                 let mut close = None;
                 let mut k = j + 1;
                 while k < n {
-                    if b[k] == b'"' && b[k + 1..].iter().take(hashes).filter(|&&h| h == b'#').count() == hashes {
+                    if b[k] == b'"'
+                        && b[k + 1..]
+                            .iter()
+                            .take(hashes)
+                            .filter(|&&h| h == b'#')
+                            .count()
+                            == hashes
+                    {
                         close = Some(k + 1 + hashes);
                         break;
                     }
@@ -1969,7 +2000,9 @@ fn gate11_zero_posix(root: &Path) -> Result<String, String> {
     for d in ZERO_POSIX_RUST_DIRS {
         let files = collect_rs_under(&root.join(d))?;
         if files.is_empty() {
-            return Err(format!("gate11 zero-POSIX directory {d} contains zero .rs files"));
+            return Err(format!(
+                "gate11 zero-POSIX directory {d} contains zero .rs files"
+            ));
         }
         rust_files.extend(files);
     }
@@ -1981,8 +2014,8 @@ fn gate11_zero_posix(root: &Path) -> Result<String, String> {
         rust_files.push(p);
     }
     for rf in rust_files {
-        let src = fs::read_to_string(&rf)
-            .map_err(|e| format!("failed to read {}: {e}", rf.display()))?;
+        let src =
+            fs::read_to_string(&rf).map_err(|e| format!("failed to read {}: {e}", rf.display()))?;
         let prod = strip_cfg_test_and_line_comments(&src);
         let rel = rel_str(root, &rf);
         for tok in scan_rust_zero_posix_tokens(&prod) {
@@ -1994,8 +2027,8 @@ fn gate11_zero_posix(root: &Path) -> Result<String, String> {
 
     for hf in ZERO_POSIX_C_HEADERS {
         let p = root.join(hf);
-        let src = fs::read_to_string(&p)
-            .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        let src =
+            fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
         for hit in scan_c_forbidden_headers(&src) {
             errors.push(format!("{hf}: forbidden hosted/POSIX header `{hit}`"));
         }
@@ -2073,8 +2106,7 @@ fn gate11_zero_posix(root: &Path) -> Result<String, String> {
         if !out.status.success() {
             eprintln!("{}", String::from_utf8_lossy(&out.stderr));
             return Err(
-                "Freestanding C99 zero-POSIX compile failed on x86_64/aarch64/wasm32"
-                    .to_string(),
+                "Freestanding C99 zero-POSIX compile failed on x86_64/aarch64/wasm32".to_string(),
             );
         }
     }
@@ -2309,8 +2341,8 @@ fn gate13_hardcoded_nix_store(root: &Path) -> Result<String, String> {
 
     for p in paths {
         let rel = rel_str(root, &p);
-        let src = fs::read_to_string(&p)
-            .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        let src =
+            fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
         let code = strip_rust_comments_keep_strings(&src);
         let matches = find_nix_store_paths(&code);
         if matches.is_empty() {
@@ -3113,11 +3145,7 @@ pub fn extract_lean_header_imports(src: &str) -> Vec<String> {
         let Some(after_import) = line.strip_prefix("import") else {
             break;
         };
-        if !after_import
-            .chars()
-            .next()
-            .is_some_and(char::is_whitespace)
-        {
+        if !after_import.chars().next().is_some_and(char::is_whitespace) {
             break;
         }
         let mut iter = after_import.split_whitespace().peekable();
@@ -3549,9 +3577,12 @@ fn gate19_tools_sprawl_ratchet(root: &Path) -> Result<String, String> {
 
     let mut top_dirs: BTreeSet<String> = BTreeSet::new();
     let mut crate_manifests: BTreeSet<String> = BTreeSet::new();
-    for entry in fs::read_dir(&tools_dir)
-        .map_err(|e| format!("E_TOOLS_SPRAWL_REGRESSION: read_dir {} failed: {e}", tools_dir.display()))?
-    {
+    for entry in fs::read_dir(&tools_dir).map_err(|e| {
+        format!(
+            "E_TOOLS_SPRAWL_REGRESSION: read_dir {} failed: {e}",
+            tools_dir.display()
+        )
+    })? {
         let entry = entry.map_err(|e| {
             format!(
                 "E_TOOLS_SPRAWL_REGRESSION: read_dir {} entry failed: {e}",
@@ -3603,11 +3634,13 @@ fn gate19_tools_sprawl_ratchet(root: &Path) -> Result<String, String> {
     let mut workflow_ncls = 0usize;
     if wf_dir.is_dir() {
         for entry in fs::read_dir(&wf_dir).map_err(|e| {
-            format!("E_WORKFLOW_SPRAWL_REGRESSION: read_dir {} failed: {e}", wf_dir.display())
+            format!(
+                "E_WORKFLOW_SPRAWL_REGRESSION: read_dir {} failed: {e}",
+                wf_dir.display()
+            )
         })? {
-            let entry = entry.map_err(|e| {
-                format!("E_WORKFLOW_SPRAWL_REGRESSION: read_dir entry failed: {e}")
-            })?;
+            let entry = entry
+                .map_err(|e| format!("E_WORKFLOW_SPRAWL_REGRESSION: read_dir entry failed: {e}"))?;
             if entry.path().extension().and_then(|s| s.to_str()) == Some("ncl") {
                 workflow_ncls += 1;
             }
@@ -3665,7 +3698,15 @@ fn gate21_single_executable_container_ratchet(root: &Path) -> Result<String, Str
 
     // 1. ZERO `.nsto` files anywhere in the repository!
     let mut all_files = Vec::new();
-    for dir in ["crates", "tools", "tests", "examples", "workflows", "docs", "verification"] {
+    for dir in [
+        "crates",
+        "tools",
+        "tests",
+        "examples",
+        "workflows",
+        "docs",
+        "verification",
+    ] {
         let p = root.join(dir);
         if p.is_dir() {
             let mut stack = vec![p];
@@ -3710,9 +3751,8 @@ fn gate21_single_executable_container_ratchet(root: &Path) -> Result<String, Str
 
         // 2. Scan production Rust/C/H/TS/JS/Py/Go sources under crates/, tools/, examples/ for
         //    retired `.nsto` parser/builder/ABI symbols and retired standalone `.so` entrypoints.
-        let is_code_dir = rel.starts_with("crates/")
-            || rel.starts_with("tools/")
-            || rel.starts_with("examples/");
+        let is_code_dir =
+            rel.starts_with("crates/") || rel.starts_with("tools/") || rel.starts_with("examples/");
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
         let is_code_ext = matches!(ext, "rs" | "c" | "h" | "ts" | "js" | "mjs" | "py" | "go");
         if is_code_dir && is_code_ext {
@@ -3768,7 +3808,11 @@ fn gate21_single_executable_container_ratchet(root: &Path) -> Result<String, Str
             ));
         }
     }
-    for manifest_rel in ["Cargo.toml", "crates/noble-embed/Cargo.toml", "tools/Cargo.toml"] {
+    for manifest_rel in [
+        "Cargo.toml",
+        "crates/noble-embed/Cargo.toml",
+        "tools/Cargo.toml",
+    ] {
         if let Ok(m) = fs::read_to_string(root.join(manifest_rel)) {
             if m.contains("unadmitted-raw-images") {
                 violations.push(format!(
@@ -3944,4 +3988,3 @@ Runs the pure-Rust data-control regression suites for the two coverage gates:
     }
     run_status("cargo", &cargo_args, Some(&root), &BTreeMap::new())
 }
-

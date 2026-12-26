@@ -14,8 +14,7 @@ use serde_json::Value;
 
 use crate::util;
 use crate::verus_pins::{
-    self, find_matching_delim, is_ident_cont, is_ident_start, normalize_path,
-    DEFAULT_PINS_REL_PATH,
+    self, find_matching_delim, is_ident_cont, is_ident_start, normalize_path, DEFAULT_PINS_REL_PATH,
 };
 
 pub const PINNED_VERUS_ROOT: &str =
@@ -27,7 +26,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 4970;
+pub const MIN_VERIFIED_COUNT: u64 = 5890;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
@@ -1324,6 +1323,527 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::tcb_parsers::stmt_stage_core::verify_linked_callee_table_acyclic",
     "lib::tcb_parsers::stmt_stage_core::verify_regalloc_linked_quarantined",
     "lib::tcb_parsers::stmt_stage_core::verify_stage_cold_build_policy",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicAeqVm::new",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicAeqVm::step",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExecCoreError::error_code",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::app",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::bvar",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::const_ref",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::fvar",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::is_sort_or_pi",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::lam",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::let_expr",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::nat_ref",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::pi",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::proj",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::raw",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::sort",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::str_ref",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprNodeCore::with_meta",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprTag::tag_u8",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicExprTag::to_arena_kind",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::admit_ctor_meta",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::admit_ctor_payload",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::admit_ind",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::admit_ind_payload",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::admit_rec_hdr",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::admit_rec_payload",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::alloc_fvar",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::ax_pay",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::budget",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::cbud",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_app",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_ca",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_cf",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_cr",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_iall",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_ict",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_isib",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_let",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_lit",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_lps",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_pbi",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_pi",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_pno",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_proj",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_qeq",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_qhdr",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_rr",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chk_rtgt",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::chkd",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::clamp_d",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::dec_nat",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::deq_c",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::deq_fast",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::deq_lazy",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::deq_pirr",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::deq_retry",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::dfast",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::dfuel",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::dheads",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::dlazy",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::dpair",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::dretry",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::dsame_c",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::enat_st",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::eta_eq",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::fast",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::ilv_st",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::inf_chk",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::inf_enter",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::k_elig",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::k_fire",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::k_head",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::memo_ins",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::memo_ok",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::memo_plan",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::mnt_st",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::nat_op",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::new",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::nlit_act",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::nlit_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::nrec_ok",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::nrec_sum",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::opi_d",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::plan_wca",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::proj_pf",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::q_pay",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::qop",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::qstep",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::r_eta",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::rd",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::rec_acc",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::rec_lams",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::rlam_st",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::rprep",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::rwo_c",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::rwo_pre",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::rwo_st",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::sd",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::sp_app",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::sp_arr",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::sp_none",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::stp",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::sub_fast",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::sub_pre",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::swh",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::val_pay",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::verify_env",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::wc_proj",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::wc_st",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::wca_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicKernelState::wh_budget",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicLevelVm::new_eq",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicLevelVm::new_imax",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicLevelVm::new_inst",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicLevelVm::new_leq",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicLevelVm::new_max",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicLevelVm::pop_val",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicLevelVm::push_frame",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicLevelVm::push_val",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicLevelVm::step",
+    "lib::tcb_parsers::cic_kernel_exec_core::CicLevelVm::supply",
+    "lib::tcb_parsers::cic_kernel_exec_core::KernelCheckLimits::default_nostd",
+    "lib::tcb_parsers::cic_kernel_exec_core::KernelCheckLimits::to_driver_limits",
+    "lib::tcb_parsers::cic_kernel_exec_core::KernelEvalMode::uses_memos_and_fastpaths",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicDefEqStepWitness::action_tag",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicDefEqStepWitness::depth",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicDefEqStepWitness::steps_after",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicDefEqStepWitness::structural_match",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicInductiveDeclWitness::ctor_count",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicInductiveDeclWitness::decl_name",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicInductiveDeclWitness::is_rec",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicInductiveDeclWitness::mutual_count",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicInductiveDeclWitness::num_nested",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicInductiveDeclWitness::num_params",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicTypeCheckEnvWitness::checked_decls",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicTypeCheckEnvWitness::checked_defs",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicTypeCheckEnvWitness::checked_theorems",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicTypeCheckEnvWitness::expr_nodes_allocated",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicTypeCheckEnvWitness::permitted_axiom_mask",
+    "lib::tcb_parsers::cic_kernel_exec_core::VerifiedCicTypeCheckEnvWitness::steps_used",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_alloc_expr_core",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_ax_bit_from_name",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_axiom_admission_flags",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_axiom_decl_payload",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_base_decl_expr_ids",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_base_decl_ids_and_count",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_base_id_no_delta_bit",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_base_name_no_delta_bit",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_ctor_field_guard",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_ctor_result_shape",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_decl_level_params",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_ind_ctor_entry",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_ind_param_idx_depth",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_ind_sibling",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_k_like_eligible",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_nested_rec_fast",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_pinned_builtin_shape",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_proj_prop_guard",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_rec_rule_entry",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_rec_target_header",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_sentinel",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_strict_pos_applied_head",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_strict_pos_arrow",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_topo_roots",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_check_whnf_budget",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_clamp_u64_depth",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_classify_aeq_pair",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_classify_def_eq_heads",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_classify_def_eq_pair",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_classify_def_eq_pair_full",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_classify_delta_name_segment",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_classify_enat_node",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_classify_level_inst",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_classify_nat_lit_expand",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_collect_lam_chain",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_compute_env_epochs",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_compute_hashcons_grow_cap",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_count_decl_kind",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_ctor_decl_payload",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_decode_delta_id",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_decode_delta_name",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_decrement_decimal_nat_in_place",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_def_eq_fast_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_def_eq_lazy_delta_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_def_eq_retry_whnf_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_deq_pair_key",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_deq_should_cache",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_dequ_same_const_eligible",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_dequ_unfold_side",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_eq_expected_recipe",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_eval_nat_op_by_index",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_eval_quot_op",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_expr_children",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_expr_node_pod_eq",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_extract_const_name",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_extract_pi",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_extract_sort",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_finalize_decl_driver",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_find_empty_hashcons_slot",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_find_imax_param",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_find_u32_in_multi",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_get_layered_expr",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_get_layered_level",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_get_layered_lit_bytes",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_guard_k_like_fire",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_guard_quot_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_guard_struct_eta_eq",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_hash_expr_core",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_hash_lit_bytes",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_hash_mix",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_hash_proj",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_hash_u32_1",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_hash_u32_2",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_hash_u32_3",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_hashcons_advance",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_hashcons_decode_slot",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_hashcons_lookup",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_hashcons_probe_init",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_hint_to_core",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_ilv_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_ind_block_root",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_ind_decl_payload",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_inf_check_enter",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_inf_extract_pi",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_infer_enter_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_is_fvar_id",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_is_ind_family_kind",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_level_is_nonzero",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_level_is_zero_dispatch",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_level_leq_dispatch",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_level_zero_fast",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_lookup_local",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_map_driver_err_code",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_map_level_err_code",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_map_whnf_err",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_memo_insert_plan",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_memo_kind_idx",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_memo_lookup_admissible",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_mnt_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_nat_op_by_index",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_nested_rec_summary",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_node_lit_bytes",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_node_us",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_observer_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_parse_canonical_u128",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_prepare_expr_alloc",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_prepare_rec_reduction",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_propagate_scc_axiom_masks",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_quot_decl_payload",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_quot_expected_recipe",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_quot_to_core",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_quot_to_driver",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rebuild_expr_children",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rec_accum_minors",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rec_check_rule_lam_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rec_decl_payload",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rec_rule_lam_depth",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rehash_arena_table",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rehash_insert_slot",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_resolve_layered_slot",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rrec_k_head_ok",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rrec_need_struct_eta",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rwo_bvar_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rwo_next_offset",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rwo_preflight",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rwo_should_cache",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_rwo_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_scc_check_dep_edge",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_scc_emit_dep",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_scc_is_ind_block",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_scc_kind_rank",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_set_node_pool_offsets",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_slice_u32_eq",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_slice_u8_eq",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_sm64",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_strip_rec_suffix",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_subsingleton_precheck",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_topo_accumulate_decls",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_topo_need_push",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_topo_visit_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_validate_ctor_meta",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_validate_kernel_limits",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_value_decl_payload",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_app_typing",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_const_arity",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_def_eq_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_def_eq_structural_tail",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_inductive_decl_admission",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_let_typing",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_lit_typing",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_nat_op_pin",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_pi_typing_and_predicativity",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_proj_header",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_proj_header_args",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_quot_eq_and_refl_meta",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_quot_header",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_rec_full_header",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_rec_header_and_elim",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_sort_succ_post",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_sort_typing",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_verify_type_check_env",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_wc_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::cic_whnf_app_step",
+    "lib::tcb_parsers::cic_kernel_exec_core::lemma_cic_env_witness_sound",
+    "lib::tcb_parsers::cic_kernel_exec_core::lemma_cic_quot_recipe_op_acyclic",
+    "lib::tcb_parsers::cic_kernel_exec_core::lemma_cic_scc_non_ind_self_cycle_rejected",
+    "lib::tcb_parsers::evidence_admit_core::AdmittedTargetModel::as_str",
+    "lib::tcb_parsers::evidence_admit_core::AdmittedTargetModel::digest_tag",
+    "lib::tcb_parsers::evidence_admit_core::BridgeTransferredProperty::as_str",
+    "lib::tcb_parsers::evidence_admit_core::BridgeTransferredProperty::bit",
+    "lib::tcb_parsers::evidence_admit_core::BridgeTransferredProperty::required_for_profile",
+    "lib::tcb_parsers::evidence_admit_core::BridgedSourceModel::as_str",
+    "lib::tcb_parsers::evidence_admit_core::BuiltinCalleeKind::canonical_name",
+    "lib::tcb_parsers::evidence_admit_core::BuiltinCalleeKind::canonical_tag",
+    "lib::tcb_parsers::evidence_admit_core::BuiltinCalleeKind::default_required_isa_mask",
+    "lib::tcb_parsers::evidence_admit_core::BuiltinCalleeKind::lean_contract_ident",
+    "lib::tcb_parsers::evidence_admit_core::EvidenceAdmitCoreError::code",
+    "lib::tcb_parsers::evidence_admit_core::LeakagePolicyKind::as_str",
+    "lib::tcb_parsers::evidence_admit_core::LeakagePolicyKind::observer_and_rank",
+    "lib::tcb_parsers::evidence_admit_core::LinkedMemoryEffect::canonical_tag",
+    "lib::tcb_parsers::evidence_admit_core::ObserverModel::as_str",
+    "lib::tcb_parsers::evidence_admit_core::ObserverModel::canonical_tag",
+    "lib::tcb_parsers::evidence_admit_core::PropertyProjection::as_choices",
+    "lib::tcb_parsers::evidence_admit_core::PropertyProjection::keep_all",
+    "lib::tcb_parsers::evidence_admit_core::PropertyStatus::as_established",
+    "lib::tcb_parsers::evidence_admit_core::PropertyStatus::is_established",
+    "lib::tcb_parsers::evidence_admit_core::PropertyStatus::project_choice",
+    "lib::tcb_parsers::evidence_admit_core::ReleaseProfile::as_str",
+    "lib::tcb_parsers::evidence_admit_core::ReleaseProfile::rank",
+    "lib::tcb_parsers::evidence_admit_core::ReleaseProfile::to_core",
+    "lib::tcb_parsers::evidence_admit_core::SecrecyLabel::canonical_tag",
+    "lib::tcb_parsers::evidence_admit_core::VerifiedEvidenceCustodyWitness::consumer_owned_statement",
+    "lib::tcb_parsers::evidence_admit_core::VerifiedEvidenceCustodyWitness::independent_kernels",
+    "lib::tcb_parsers::evidence_admit_core::VerifiedEvidenceCustodyWitness::nanoda_stack_size_bytes",
+    "lib::tcb_parsers::evidence_admit_core::VerifiedEvidenceCustodyWitness::observed_depth_rank",
+    "lib::tcb_parsers::evidence_admit_core::VerifiedEvidenceCustodyWitness::required_depth_rank",
+    "lib::tcb_parsers::evidence_admit_core::VerifiedLinkedDagCompositionWitness::composed_memory_effect",
+    "lib::tcb_parsers::evidence_admit_core::VerifiedLinkedDagCompositionWitness::composed_stack_bytes",
+    "lib::tcb_parsers::evidence_admit_core::VerifiedLinkedDagCompositionWitness::depth",
+    "lib::tcb_parsers::evidence_admit_core::VerifiedLinkedDagCompositionWitness::effective_isa_mask",
+    "lib::tcb_parsers::evidence_admit_core::VerifiedTheoremBindingWitness::checked_decls",
+    "lib::tcb_parsers::evidence_admit_core::VerifiedTheoremBindingWitness::checked_theorems",
+    "lib::tcb_parsers::evidence_admit_core::VerifiedTheoremBindingWitness::statement_blake3",
+    "lib::tcb_parsers::evidence_admit_core::admit_evidence_policy_core",
+    "lib::tcb_parsers::evidence_admit_core::build_admission_policy_input_core",
+    "lib::tcb_parsers::evidence_admit_core::check_callable_callee_profile_core",
+    "lib::tcb_parsers::evidence_admit_core::check_caller_leakage_context_monotone_core",
+    "lib::tcb_parsers::evidence_admit_core::check_execution_model_compat_core",
+    "lib::tcb_parsers::evidence_admit_core::check_monotone_repackage_mask",
+    "lib::tcb_parsers::evidence_admit_core::check_param_domain_subsumes",
+    "lib::tcb_parsers::evidence_admit_core::check_param_domain_subsumes_opt",
+    "lib::tcb_parsers::evidence_admit_core::checked_u128_add_opt",
+    "lib::tcb_parsers::evidence_admit_core::checked_u128_mul_opt",
+    "lib::tcb_parsers::evidence_admit_core::checked_u128_mul_pow",
+    "lib::tcb_parsers::evidence_admit_core::compose_linked_memory_effect",
+    "lib::tcb_parsers::evidence_admit_core::compute_execution_model_digest_core",
+    "lib::tcb_parsers::evidence_admit_core::decode_call_rel32_core",
+    "lib::tcb_parsers::evidence_admit_core::encode_call_rel32_core",
+    "lib::tcb_parsers::evidence_admit_core::eq_ignore_ascii_case_bytes",
+    "lib::tcb_parsers::evidence_admit_core::execution_model_direct_source_core",
+    "lib::tcb_parsers::evidence_admit_core::execution_model_label_core",
+    "lib::tcb_parsers::evidence_admit_core::hash_admission_capability_core",
+    "lib::tcb_parsers::evidence_admit_core::hash_linked_bundle_digest_core",
+    "lib::tcb_parsers::evidence_admit_core::hash_linked_graph_digest_core",
+    "lib::tcb_parsers::evidence_admit_core::is_ascii_graphic_bytes",
+    "lib::tcb_parsers::evidence_admit_core::is_digest32_nonzero",
+    "lib::tcb_parsers::evidence_admit_core::lemma_compose_memory_effect_monotone",
+    "lib::tcb_parsers::evidence_admit_core::lemma_custody_depth_authority_or_adapter_violation_rejected",
+    "lib::tcb_parsers::evidence_admit_core::lemma_custody_quorum_stack_or_axiom_violation_rejected",
+    "lib::tcb_parsers::evidence_admit_core::lemma_linked_dag_smuggled_builtin_depth_stack_or_isa_rejected",
+    "lib::tcb_parsers::evidence_admit_core::lemma_theorem_replay_zero_or_invalid_rejected",
+    "lib::tcb_parsers::evidence_admit_core::map_admission_core_error_code",
+    "lib::tcb_parsers::evidence_admit_core::map_linked_admission_core_error",
+    "lib::tcb_parsers::evidence_admit_core::map_linked_window_error_code",
+    "lib::tcb_parsers::evidence_admit_core::prove_affine_dominates_mapped_core",
+    "lib::tcb_parsers::evidence_admit_core::prove_poly_surplus_deficit_core",
+    "lib::tcb_parsers::evidence_admit_core::start_callee_binding_hasher_core",
+    "lib::tcb_parsers::evidence_admit_core::update_callee_binding_leakage_core",
+    "lib::tcb_parsers::evidence_admit_core::update_callee_nested_header_core",
+    "lib::tcb_parsers::evidence_admit_core::update_callee_nested_site_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_adapter_soundness_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_affine_no_u64_ovf_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_and_hash_delta_theorem_ref_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_and_hash_export_theorem_ref_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_authorize_pre_and_leakage_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_call_site_leakage_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_caller_visible_mem_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_edge_unlabeled_secret_refusal_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_evidence_custody_policy",
+    "lib::tcb_parsers::evidence_admit_core::verify_linked_bundle_binding_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_linked_caller_header_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_linked_dag_composition",
+    "lib::tcb_parsers::evidence_admit_core::verify_linked_edge_decode_and_dag_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_linked_edge_placement_and_dag_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_linked_edge_preconditions_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_linked_graph_finalize_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_peak_stack_binding_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_research_evidence_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_resolved_callee_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_resolved_callee_nested_core",
+    "lib::tcb_parsers::evidence_admit_core::verify_theorem_ref_fields",
+    "lib::tcb_parsers::evidence_admit_core::verify_theorem_replay_authority_match",
+    "lib::tcb_parsers::evidence_admit_core::verify_theorem_replay_binding",
+    "lib::tcb_parsers::evidence_admit_core::verify_trusted_bridge_rule_core",
+    "lib::tcb_parsers::sandbox_preflight_core::VerifiedLeanPreflightWitness::checked_bytes",
+    "lib::tcb_parsers::sandbox_preflight_core::VerifiedLeanPreflightWitness::line_count",
+    "lib::tcb_parsers::sandbox_preflight_core::VerifiedLeanPreflightWitness::max_comment_depth_seen",
+    "lib::tcb_parsers::sandbox_preflight_core::VerifiedLeanPreflightWitness::preflight_passed",
+    "lib::tcb_parsers::sandbox_preflight_core::VerifiedSandboxCrossingWitness::crossing_clean",
+    "lib::tcb_parsers::sandbox_preflight_core::VerifiedSandboxCrossingWitness::file_count",
+    "lib::tcb_parsers::sandbox_preflight_core::VerifiedSandboxCrossingWitness::max_bytes",
+    "lib::tcb_parsers::sandbox_preflight_core::VerifiedSandboxCrossingWitness::verified_bytes",
+    "lib::tcb_parsers::sandbox_preflight_core::VerifiedTripleKernelReplayWitness::con_ron_decls",
+    "lib::tcb_parsers::sandbox_preflight_core::VerifiedTripleKernelReplayWitness::con_ron_jobs",
+    "lib::tcb_parsers::sandbox_preflight_core::VerifiedTripleKernelReplayWitness::leanchecker_paranoid_passed",
+    "lib::tcb_parsers::sandbox_preflight_core::VerifiedTripleKernelReplayWitness::nanoda_decls",
+    "lib::tcb_parsers::sandbox_preflight_core::VerifiedTripleKernelReplayWitness::nanoda_stack_size_bytes",
+    "lib::tcb_parsers::sandbox_preflight_core::classify_sandbox_exit_is_rlim",
+    "lib::tcb_parsers::sandbox_preflight_core::compute_safe_con_ron_jobs",
+    "lib::tcb_parsers::sandbox_preflight_core::compute_safe_con_ron_jobs_from_limits",
+    "lib::tcb_parsers::sandbox_preflight_core::decode_base85_digest32",
+    "lib::tcb_parsers::sandbox_preflight_core::lemma_base_closure_namespace_and_nonbase_closure_enforced",
+    "lib::tcb_parsers::sandbox_preflight_core::lemma_preflight_forbidden_keywords_rejected",
+    "lib::tcb_parsers::sandbox_preflight_core::lemma_preflight_source_over_cap_rejected",
+    "lib::tcb_parsers::sandbox_preflight_core::lemma_sandbox_crossing_violation_rejected",
+    "lib::tcb_parsers::sandbox_preflight_core::lemma_triple_kernel_replay_violation_rejected",
+    "lib::tcb_parsers::sandbox_preflight_core::parse_proc_as_limit_bytes",
+    "lib::tcb_parsers::sandbox_preflight_core::preflight_reject_label_idx",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_behavioral_spec_def_policy",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_byte_list_binding",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_expected_def_binding_policy",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_nonbase_const_bound",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_nonbase_constant_closure",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_option_b_identifier",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_option_b_lean_source_preflight",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_paranoid_stdout_stderr",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_protected_namespace_isolation",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_replay_counts_witness",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_sandbox_con_ron_jobs",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_sandbox_crossing_output",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_sandbox_sealed_file_metadata",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_spec_binding_connected",
+    "lib::tcb_parsers::sandbox_preflight_core::verify_triple_kernel_replay_witness",
+    "lib::tcb_parsers::witness_verify_core::CoreKeylessSymEntry::empty",
+    "lib::tcb_parsers::witness_verify_core::CoreWitnessVerifyError::witness_error_code",
+    "lib::tcb_parsers::witness_verify_core::V3PolicySymEntry::empty",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgPolicy::auth_mode_code",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgPolicy::auth_mode_str",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgPolicy::exec_text_len",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgPolicy::live_replay_required",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgPolicy::static_unreplayed",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgPolicy::status_str",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgPolicy::symbol_count",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgPolicy::uncovered_text_bytes",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgV3Gate::auth_mode_code",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgV3Gate::auth_mode_str",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgV3Gate::code_bound",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgV3Gate::dev_key_rejected",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgV3Gate::exported_symbol_count",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgV3Gate::independent_kernel_verified",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgV3Gate::release_mode",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgV3Gate::spec_verified",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgV3Gate::statement_bound",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessNpkgV3Gate::verified_symbol_count",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessOptionBGate::artifact_def_bound",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessOptionBGate::base_closure_matched",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessOptionBGate::live_replayed",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessOptionBGate::manifest_ids_matched",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessOptionBGate::nanoda_stack_size_bytes",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessOptionBGate::status_str",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessOptionBGate::theorem_ast_matched",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessOptionBGate::triple_kernel_quorum",
+    "lib::tcb_parsers::witness_verify_core::VerifiedWitnessOptionBGate::verification_mode_str",
+    "lib::tcb_parsers::witness_verify_core::auth_mode_code_to_str",
+    "lib::tcb_parsers::witness_verify_core::bytes_eq_hex32",
+    "lib::tcb_parsers::witness_verify_core::classify_v3_ast_tag",
+    "lib::tcb_parsers::witness_verify_core::classify_v3_code_layout",
+    "lib::tcb_parsers::witness_verify_core::classify_v3_execution_model",
+    "lib::tcb_parsers::witness_verify_core::classify_v3_policy_schema",
+    "lib::tcb_parsers::witness_verify_core::compute_symbol_receipt_bundle_digest",
+    "lib::tcb_parsers::witness_verify_core::compute_uncovered_span_bytes",
+    "lib::tcb_parsers::witness_verify_core::decode_hex32_nostd",
+    "lib::tcb_parsers::witness_verify_core::extract_lms_pubkey_hex_from_json",
+    "lib::tcb_parsers::witness_verify_core::extract_v3_approval_sig_hex_from_json",
+    "lib::tcb_parsers::witness_verify_core::hash_len_prefixed_field",
+    "lib::tcb_parsers::witness_verify_core::is_npkg_v3_magic",
+    "lib::tcb_parsers::witness_verify_core::lemma_npkg_policy_violations_rejected",
+    "lib::tcb_parsers::witness_verify_core::lemma_npkg_v3_gate_violations_rejected",
+    "lib::tcb_parsers::witness_verify_core::lemma_option_b_gate_violations_rejected",
+    "lib::tcb_parsers::witness_verify_core::lemma_safe_nld1_path_traversal_rejected",
+    "lib::tcb_parsers::witness_verify_core::map_npkg_core_error_code",
+    "lib::tcb_parsers::witness_verify_core::parse_keyless_bundle_json",
+    "lib::tcb_parsers::witness_verify_core::parse_npkg_metadata_json",
+    "lib::tcb_parsers::witness_verify_core::parse_optb_cli_args",
+    "lib::tcb_parsers::witness_verify_core::parse_v3_admission_policy_json",
+    "lib::tcb_parsers::witness_verify_core::trim_ascii_ws_span",
+    "lib::tcb_parsers::witness_verify_core::u64_to_le_bytes_nostd",
+    "lib::tcb_parsers::witness_verify_core::v3_witness_status",
+    "lib::tcb_parsers::witness_verify_core::validate_npkg_slice_span",
+    "lib::tcb_parsers::witness_verify_core::validate_safe_nld1_path_component",
+    "lib::tcb_parsers::witness_verify_core::verify_keyless_bundle_and_digest",
+    "lib::tcb_parsers::witness_verify_core::verify_keyless_bundle_complete",
+    "lib::tcb_parsers::witness_verify_core::verify_keyless_bundle_entry",
+    "lib::tcb_parsers::witness_verify_core::verify_npkg_approval_identity_binding",
+    "lib::tcb_parsers::witness_verify_core::verify_npkg_elf_header_and_nx_stack",
+    "lib::tcb_parsers::witness_verify_core::verify_npkg_elf_symbol_match",
+    "lib::tcb_parsers::witness_verify_core::verify_npkg_header_and_metadata",
+    "lib::tcb_parsers::witness_verify_core::verify_npkg_raw_payload_spans",
+    "lib::tcb_parsers::witness_verify_core::verify_npkg_section_alignment",
+    "lib::tcb_parsers::witness_verify_core::verify_npkg_single_elf_flags",
+    "lib::tcb_parsers::witness_verify_core::verify_npkg_single_elf_match",
+    "lib::tcb_parsers::witness_verify_core::verify_npkg_single_elf_precheck",
+    "lib::tcb_parsers::witness_verify_core::verify_npkg_slice_symbols",
+    "lib::tcb_parsers::witness_verify_core::verify_optb_manifest_artifact_pins",
+    "lib::tcb_parsers::witness_verify_core::verify_optb_pre_export",
+    "lib::tcb_parsers::witness_verify_core::verify_optb_standalone_precheck",
+    "lib::tcb_parsers::witness_verify_core::verify_v3_cli_entry_gate",
+    "lib::tcb_parsers::witness_verify_core::verify_v3_dispatch_precheck",
+    "lib::tcb_parsers::witness_verify_core::verify_v3_release_key_custody",
+    "lib::tcb_parsers::witness_verify_core::verify_witness_npkg_policy",
+    "lib::tcb_parsers::witness_verify_core::verify_witness_npkg_v3_gate",
+    "lib::tcb_parsers::witness_verify_core::verify_witness_option_b_gate",
     "lib::tcb_parsers::stage1_boot_core::VerifiedStage1CutoverWitness::new_code_len",
     "lib::tcb_parsers::stage1_boot_core::VerifiedStage1CutoverWitness::new_generation",
     "lib::tcb_parsers::stage1_boot_core::VerifiedStage1CutoverWitness::role_id",
@@ -2005,9 +2525,7 @@ fn verify_pinned_closure() -> Result<(), String> {
             ));
         }
         let resolved = fs::canonicalize(p).map_err(|e| {
-            format!(
-                "ERROR [E_VERUS_CLOSURE_UNANCHORED]: failed to resolve '{artifact}': {e}"
-            )
+            format!("ERROR [E_VERUS_CLOSURE_UNANCHORED]: failed to resolve '{artifact}': {e}")
         })?;
         let resolved_str = resolved.to_string_lossy();
         if !resolved_str.starts_with("/nix/store/") || !resolved.is_file() {
@@ -2112,8 +2630,8 @@ fn line_has_forbidden_token(line: &str) -> Option<String> {
                     if match_word(&chars, p1, "fn").is_some() {
                         return Some("axiom fn".to_string());
                     }
-                    if let Some(after_mod) =
-                        match_word(&chars, p1, "proof").or_else(|| match_word(&chars, p1, "broadcast"))
+                    if let Some(after_mod) = match_word(&chars, p1, "proof")
+                        .or_else(|| match_word(&chars, p1, "broadcast"))
                     {
                         let p2 = skip_ws(&chars, after_mod);
                         if p2 > after_mod && match_word(&chars, p2, "fn").is_some() {
@@ -2291,8 +2809,12 @@ fn eval_cfg(node: &CfgExpr, ghost: bool, is_test: bool, env_map: &BTreeMap<&str,
         CfgExpr::Test => is_test,
         CfgExpr::Atom(name) => *env_map.get(name.as_str()).unwrap_or(&false),
         CfgExpr::Not(inner) => !eval_cfg(inner, ghost, is_test, env_map),
-        CfgExpr::All(children) => children.iter().all(|ch| eval_cfg(ch, ghost, is_test, env_map)),
-        CfgExpr::Any(children) => children.iter().any(|ch| eval_cfg(ch, ghost, is_test, env_map)),
+        CfgExpr::All(children) => children
+            .iter()
+            .all(|ch| eval_cfg(ch, ghost, is_test, env_map)),
+        CfgExpr::Any(children) => children
+            .iter()
+            .any(|ch| eval_cfg(ch, ghost, is_test, env_map)),
     }
 }
 
@@ -2524,10 +3046,14 @@ fn blank_allowed_unconditional_child_path_mod(
                                                     && semi < n
                                                     && chars[semi] == ';'
                                                 {
-                                                    let path_str: String =
-                                                        chars[path_start..path_end].iter().collect();
-                                                    let mod_name: String =
-                                                        chars[name_start..name_end].iter().collect();
+                                                    let path_str: String = chars
+                                                        [path_start..path_end]
+                                                        .iter()
+                                                        .collect();
+                                                    let mod_name: String = chars
+                                                        [name_start..name_end]
+                                                        .iter()
+                                                        .collect();
                                                     if path_str == expected_path
                                                         && mod_name == expected_mod
                                                     {
@@ -2878,7 +3404,9 @@ fn check_module_parity_and_cfg_audit(
             "v3",
         ),
         (
-            normalize_path(&repo_root.join("crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs")),
+            normalize_path(
+                &repo_root.join("crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"),
+            ),
             "lean_kernel_driver_core.rs",
             "driver",
         ),
@@ -3102,7 +3630,11 @@ struct VerifyVerusOptions {
 }
 
 fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
-    let core_src_dir = opts.repo_root.join("crates").join("noble-pcc-core").join("src");
+    let core_src_dir = opts
+        .repo_root
+        .join("crates")
+        .join("noble-pcc-core")
+        .join("src");
     let core_lib_rs = core_src_dir.join("lib.rs");
     let elf_core_src_dir = opts
         .repo_root
@@ -3189,7 +3721,12 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
         .arg(out_dir)
         .arg(&core_lib_rs)
         .output()
-        .map_err(|e| format!("failed to spawn Verus `{}`: {e}", active_verus_bin.display()))?;
+        .map_err(|e| {
+            format!(
+                "failed to spawn Verus `{}`: {e}",
+                active_verus_bin.display()
+            )
+        })?;
 
     let verus_stdout = String::from_utf8_lossy(&verus_output.stdout).to_string();
     let verus_stderr = String::from_utf8_lossy(&verus_output.stderr).to_string();
@@ -3209,9 +3746,8 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
         ));
     }
 
-    let report: Value = serde_json::from_str(&verus_stdout).map_err(|e| {
-        format!("ERROR: failed to parse Verus JSON output: {e}\n{verus_stdout}")
-    })?;
+    let report: Value = serde_json::from_str(&verus_stdout)
+        .map_err(|e| format!("ERROR: failed to parse Verus JSON output: {e}\n{verus_stdout}"))?;
     let vr = report
         .get("verification-results")
         .ok_or_else(|| "ERROR: Verus JSON missing `verification-results`".to_string())?;
@@ -3401,11 +3937,8 @@ fn verify_noble_verified_cores_crate(
             .unwrap_or(&norm_path)
             .to_string_lossy()
             .replace('\\', "/");
-        let hygiene = noble_ci_gates::verus_ast_gate::audit_single_source_hygiene(
-            &rel,
-            &raw,
-            is_crate_root,
-        )?;
+        let hygiene =
+            noble_ci_gates::verus_ast_gate::audit_single_source_hygiene(&rel, &raw, is_crate_root)?;
         if !hygiene.forbidden_token_findings.is_empty() || !hygiene.cfg_bypass_findings.is_empty() {
             return Err(format!(
                 "ERROR [E_VERUS_AST_AUDIT_FAILED]: noble-verified-cores hygiene violation in {rel}: tokens={:?}, cfg={:?}",
@@ -3467,11 +4000,13 @@ fn verify_noble_verified_cores_crate(
     }
 
     let report: Value = serde_json::from_str(&verus_stdout).map_err(|e| {
-        format!("ERROR: failed to parse noble-verified-cores Verus JSON output: {e}\n{verus_stdout}")
+        format!(
+            "ERROR: failed to parse noble-verified-cores Verus JSON output: {e}\n{verus_stdout}"
+        )
     })?;
-    let vr = report
-        .get("verification-results")
-        .ok_or_else(|| "ERROR: noble-verified-cores Verus JSON missing `verification-results`".to_string())?;
+    let vr = report.get("verification-results").ok_or_else(|| {
+        "ERROR: noble-verified-cores Verus JSON missing `verification-results`".to_string()
+    })?;
     let entire_crate = vr.get("is-verifying-entire-crate").and_then(Value::as_bool);
     let success = vr.get("success").and_then(Value::as_bool);
     let encountered_err = vr.get("encountered-error").and_then(Value::as_bool);
@@ -3516,7 +4051,9 @@ fn verify_noble_verified_cores_crate(
     let func_details = report
         .get("func-details")
         .and_then(Value::as_object)
-        .ok_or_else(|| "ERROR: noble-verified-cores Verus JSON missing `func-details`".to_string())?;
+        .ok_or_else(|| {
+            "ERROR: noble-verified-cores Verus JSON missing `func-details`".to_string()
+        })?;
     for (fn_name, detail) in func_details {
         let failed_notes = detail
             .get("failed_proof_notes")
@@ -3614,4 +4151,3 @@ pub fn run(args: &[String]) -> Result<(), String> {
     })?;
     Ok(())
 }
-

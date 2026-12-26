@@ -1,0 +1,50 @@
+= Wave 27: 6,018 Verus Verified (2,393 Obligations), 10 Live Stage-1 .nssa TCB Kernels, Sub-540 KB / Sub-23K Unverified TCB, Sub-175 KB noble-pcc, & 217 Compile-Fail Proofs
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave27, verus, npkg-v3, stage1, tcb, cic-kernel, option-b-sandbox, evidence, witness-check, ratchet
+:updated: 2026-12-26
+
+== 1. Overview
+
+Wave 27 shattered the **`6,000+` Verus verified** milestone, lifted the 4 largest remaining unverified TCB files into Verus `#![no_std]` cores, and expanded live Stage-1 `.nssa` `.npkg` v3 TCB execution to **10 live native x86-64 kernels** across five strictly disjoint swarm tracks with zero merge conflicts:
+
+1. **Four Largest Unverified TCB Files Lifted into Verus `#![no_std]` (`+918` Verified -> `6,018` Total):**
+   * `tcb_parsers::sandbox_preflight_core` (`c1d8c02f`, `+96` verified) collapsed `crates/noble-pcc/src/release/option_b_sandbox.rs` (`-13,347` nws / `-486` LOC), driving `noble-pcc` below **175 KB (`172,796` nws / `7,024` prod LOC)**.
+   * `tcb_parsers::evidence_admit_core` (`57eadadb`, `+225` verified) collapsed `crates/noble-verify-core/src/{linked_admission.rs,evidence.rs}` (`-10,669` nws / `-610` LOC).
+   * `tcb_parsers::cic_kernel_exec_core` (`2aef1718`, `+400` verified) collapsed `crates/noble-verify-core/src/lean_kernel_nostd.rs` (`-12,022` nws / `-545` LOC).
+   * `tcb_parsers::witness_verify_core` (`38c2fd76`, `+197` verified) collapsed `crates/noble-witness-check/src/{npkg.rs,npkg_v3.rs,option_b.rs}` (`-8,561` nws / `-242` LOC).
+2. **9th & 10th Live Stage-1 `.nssa` `.npkg` v3 TCB Kernels (`91a013c4`):**
+   * Added `kernels/verify/tcb_linked_subsumption_gate.nssa` and `kernels/verify/tcb_option_b_custody_gate.nssa`, wired live into `Stage1SelfHostedTcbRegistry` (`noble-embed`) and `noble store optimize-loop` (`noble-tools`), executing all **10 Stage-1 `.nssa` TCB kernels** together on host x86-64 silicon (`13` total live `.npkg` v3 native kernels incl. 3 OS/daemon kernels, under `StrictNpkgV3Only`, zero Rust fallback).
+
+== 2. Live Stage-1 `.nssa` `.npkg` v3 Lifting (10 Stage-1 TCB Kernels + 3 OS/Daemon Kernels)
+
+* **`kernels/verify/tcb_linked_subsumption_gate.nssa` (`91a013c4`):**
+  * `baseline = 2,556 B` (`stack = 664 B`) -> `regalloc = 990 B` (`stack = 208 B`, **`-61.3%` text / `-68.7%` stack**); `25` live silicon vectors covering callee-depth & stack-budget monotonicity, strict generation increase, and CT/stack refinement subsumption.
+* **`kernels/verify/tcb_option_b_custody_gate.nssa` (`91a013c4`):**
+  * `baseline = 3,592 B` (`stack = 968 B`) -> `regalloc = 1,593 B` (`stack = 320 B`, **`-55.7%` text / `-66.9%` stack**); `36` live silicon vectors covering strict 8 MiB `nanoda_bin` stack cap, triple-kernel quorum, `ConRonJobs` `1..=8`, consumer-only statement authority, and non-zero 6-digest custody chain.
+* **Unified 10-Kernel Silicon E2E (`stage1_tcb_kernels_live_cutover_e2e`):** `9/9` PASS executing all **10 Stage-1 `.nssa` TCB kernels** (`npkg_v3_header`, `nld1_header`, `cic_policy`, `lms_envelope`, `nssa_definit`, `elf_pvh`, `wx_seal`, `manifest_pin`, `linked_subsumption`, `option_b_custody`) in one `Stage1SelfHostedTcbRegistry`, including live `baseline -> regalloc` atomic W^X hot-swap and fail-closed 1-bit RX tamper refusals.
+
+== 3. Four New Verus `#![no_std]` TCB Cores (`+918` Verified, `+12` Tripwires, `+24 E0451`)
+
+1. **`tcb_parsers::sandbox_preflight_core` (`c1d8c02f`, `+96 verified, 0 errors`, `+6 E0451`):**
+   * Proved Lean 4.35 Option B syntactic pre-flight lexing, `bwrap`/seccomp crossing validation, and triple-kernel replay quorum invariants (`VerifiedLeanPreflightWitness`, `VerifiedSandboxCrossingWitness`, `VerifiedTripleKernelReplayWitness`).
+   * Collapsed `crates/noble-pcc/src/release/option_b_sandbox.rs`: **`46,353 -> 33,006` nws (`-13,347` B), `1,737 -> 1,251` LOC (`-486` LOC)**.
+2. **`tcb_parsers::evidence_admit_core` (`57eadadb`, `+225 verified, 0 errors`, `+6 E0451`):**
+   * Proved evidence custody chains, theorem/delta binding checks, and linked DAG composition invariants (`VerifiedEvidenceCustodyWitness`, `VerifiedTheoremBindingWitness`, `VerifiedLinkedDagCompositionWitness`).
+   * Collapsed `crates/noble-verify-core/src/{linked_admission.rs,evidence.rs}`: **`42,602 -> 31,933` nws (`-10,669` B), `1,890 -> 1,280` LOC (`-610` LOC)**.
+3. **`tcb_parsers::cic_kernel_exec_core` (`2aef1718`, `+400 verified, 0 errors`, `+6 E0451`):**
+   * Proved `#![no_std]` CIC `def_eq`/WHNF alpha-equivalence VM steps, inductive declaration admissibility, and environment type-check gates (`VerifiedCicDefEqStepWitness`, `VerifiedCicInductiveDeclWitness`, `VerifiedCicTypeCheckEnvWitness`).
+   * Collapsed `crates/noble-verify-core/src/lean_kernel_nostd.rs`: **`62,185 -> 50,163` nws (`-12,022` B), `2,440 -> 1,895` LOC (`-545` LOC)**.
+4. **`tcb_parsers::witness_verify_core` (`38c2fd76`, `+197 verified, 0 errors`, `+6 E0451`):**
+   * Proved standalone witness-checker `.npkg` policy, `.npkg` v3 admission, and Option B export gate invariants (`VerifiedWitnessNpkgPolicy`, `VerifiedWitnessNpkgV3Gate`, `VerifiedWitnessOptionBGate`).
+   * Collapsed `crates/noble-witness-check/src/{npkg.rs,npkg_v3.rs,option_b.rs}`: **`41,626 -> 33,065` nws (`-8,561` B), `1,691 -> 1,449` LOC (`-242` LOC)**.
+
+== 4. Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** Unverified `option_b_sandbox.rs`, `linked_admission.rs`/`evidence.rs`, `lean_kernel_nostd.rs`, and `noble-witness-check/{npkg,npkg_v3,option_b}.rs` lifted onto 4 Verus `#![no_std]` cores (`+918` verified -> **`6,018` total**); linked subsumption & Option B custody lifted into live `.nssa` `.npkg` v3 kernels (**10 Stage-1 TCB + 3 OS/daemon = 13 live `.npkg` v3 native kernels**).
+* **Invariant shifted left:** `+12` Gate 17 `TypeTripwire`s (`106 -> 118`) & `+24` `compile_fail` proofs (`193 -> 217`; `135/135` doctests in `noble-pcc-elf-core --doc`); `2,393/2,393` Verus named obligations (`1,284` `spec_fns`, `1,192` `consts`, `71/71` Vermilion modules).
+* **Ratchet locked:** `docs/ratchet-ledger.json` & `xtask/src/{hygiene,admission_gate,verify_verus}.rs` tightened (`noble_pcc <= 7,080` LOC / `174,000` nws, `unverified_tcb <= 22,850` LOC / `540,000` nws, `MIN_VERIFIED_COUNT = 5890`, `compile_fail >= 217`, `type_tripwires >= 118`).
+* **Net TCB diff:** **`-44,759` unverified `non_ws_bytes` (`581,947 -> 537,188`, `-74.21%` vs. `7cf777f1` baseline) / `-1,889` prod LOC (`24,673 -> 22,784`)**, `+918` Verus verified, `+24` `compile_fail` proofs, `0/0/0` Vein clones, `0` line-packing violations.
+* **Next highest-leverage target:** Break **`< 500 KB` unverified TCB & `< 21,000` prod LOC** by lifting the remaining `lean_kernel_nostd.rs` type-checker/recursor engine (`50,163` nws), `option_b_dag.rs` (`35,221` nws), `option_b_sandbox.rs` (`33,006` nws), and `noble-witness-check` CLI/export plumbing (`33,065` nws) into Verus `#![no_std]` + Stage-1 `.nssa` `.npkg` v3 kernels.
+
+Upstream Friction: none

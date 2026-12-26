@@ -10,7 +10,6 @@ macro_rules! pub_consts {
         $($(pub const $n: $t = $v;)+)+
     };
 }
-pub(crate) use pub_consts;
 pub_consts! {
     [u8; 8]:
         NPKG_MAGIC = *b"NPKG\x01\x00\x00\x00",
