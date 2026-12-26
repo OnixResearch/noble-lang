@@ -1,0 +1,170 @@
+// Stage-1 TCB Verification Gate: Deterministic Binary `.nssa` ABI, Definite-Assignment
+// & Branch-Join Verifier.
+//
+// Pure first-order Noble SSA (`.nssa`) Stage-1 TCB kernel validating a fixed 128-byte
+// binary `.nssa` ABI + definite-assignment + branch-join summary frame (`%in[0..128)`) with
+// strict read-only `%in` (`@pre readable_const 1 512`), zero loops, and zero static hazards.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %out    : u8* ( 64 B, writable; receives [0..8)=status, [8..16)=claimed_join_mask,
+//                         [16..24)=total_params)
+//   rsi = %in     : u8* (512 B, strictly read-only summary frame in [0..128); never written)
+//   rdx = %op     : i64 (0 = VERIFY_NSSA_DEFINIT; any other op fails closed with -44)
+//   rcx = %in_len : i64 (input byte length, must be in [128, 512]; else -1)
+//   rax = verdict : i64 (0 = ADMIT, negative = exact fail-closed denial code -1..-10 or -44)
+//
+// Fixed Binary Frame Layout in `%in[0..128)` (little-endian):
+//   [ 0..  8) magic               : u64 = 0x4E535341_44490001 ("NSSADI\0\x01"), else -1
+//   [ 8.. 16) buf_param_count     : u64 (must be in [1, 4], else -2)
+//   [16.. 24) scalar_param_count  : u64 (must be in [0, 4] and buf + scalar <= 6, else -3)
+//   [24.. 32) buffers_first_flag  : u64 (must be 1, else -4)
+//   [32.. 40) defined_before_mask : u64 (bitmask of slots defined before if/else)
+//   [40.. 48) then_defined_mask   : u64 (must satisfy (then & before) == before, else -5)
+//   [48.. 56) else_defined_mask   : u64 (must satisfy (else & before) == before, else -6)
+//   [56.. 64) claimed_join_mask   : u64 (must equal then & else, else -7)
+//   [64.. 72) read_mask           : u64 (must satisfy (read & !claimed_join) == 0, else -8)
+//   [72.. 80) max_nesting_depth   : u64 (must be <= 32, else -9)
+//   [80.. 88) stmt_after_ret_flag : u64 (must be 0, else -10)
+//   [88..128) reserved            : [u8; 40]
+@pre writable_const 0 64
+@pre readable_const 1 512
+fn tcb_nssa_definit_gate(buf.u8 %out, buf.u8 %in, %op: i64, %in_len: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c4 = const 4
+  %c6 = const 6
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c128 = const 128
+  %c512 = const 512
+  %all_ones = const -1
+  %magic_expected = const 0x4E53534144490001
+
+  let mut %rc = -44
+  let mut %out_join_mask = 0
+  let mut %out_total_params = 0
+
+  %is_op0 = i64.eq %op, %c0
+  if %is_op0 {
+    %len_ge = i64.uge %in_len, %c128
+    %len_le = i64.ule %in_len, %c512
+    %len_ok = i64.and %len_ge, %len_le
+    if %len_ok {
+      // Load 11-word fixed summary frame from read-only %in[0..88)
+      %magic = buf.load.u64 %in, %c0
+      %buf_param_count = buf.load.u64 %in, %c8
+      %scalar_param_count = buf.load.u64 %in, %c16
+      %buffers_first_flag = buf.load.u64 %in, %c24
+      %defined_before_mask = buf.load.u64 %in, 32
+      %then_defined_mask = buf.load.u64 %in, 40
+      %else_defined_mask = buf.load.u64 %in, 48
+      %claimed_join_mask = buf.load.u64 %in, 56
+      %read_mask = buf.load.u64 %in, 64
+      %max_nesting_depth = buf.load.u64 %in, 72
+      %stmt_after_ret_flag = buf.load.u64 %in, 80
+
+      // Check -1: magic == 0x4E535341_44490001
+      %bad_magic = i64.ne %magic, %magic_expected
+
+      // Check -2: buf_param_count in [1, 4] (unsigned)
+      %buf_ge1 = i64.uge %buf_param_count, %c1
+      %buf_le4 = i64.ule %buf_param_count, %c4
+      %buf_ok = i64.and %buf_ge1, %buf_le4
+      %bad_buf = i64.eq %buf_ok, %c0
+
+      // Check -3: scalar_param_count in [0, 4] AND buf + scalar <= 6 (overflow-free)
+      %scalar_le4 = i64.ule %scalar_param_count, %c4
+      %total_params = i64.add %buf_param_count, %scalar_param_count
+      %total_le6 = i64.ule %total_params, %c6
+      %params_ok = i64.and %scalar_le4, %total_le6
+      %bad_total = i64.eq %params_ok, %c0
+
+      // Check -4: buffers_first_flag == 1
+      %bad_buf_first = i64.ne %buffers_first_flag, %c1
+
+      // Check -5: then_defined_mask is a superset of defined_before_mask
+      %then_and_before = i64.and %then_defined_mask, %defined_before_mask
+      %bad_then = i64.ne %then_and_before, %defined_before_mask
+
+      // Check -6: else_defined_mask is a superset of defined_before_mask
+      %else_and_before = i64.and %else_defined_mask, %defined_before_mask
+      %bad_else = i64.ne %else_and_before, %defined_before_mask
+
+      // Check -7: claimed_join_mask == then_defined_mask & else_defined_mask
+      %actual_join = i64.and %then_defined_mask, %else_defined_mask
+      %bad_join = i64.ne %claimed_join_mask, %actual_join
+
+      // Check -8: every read slot is definitely assigned: (read_mask & !claimed_join_mask) == 0
+      %not_join = i64.xor %claimed_join_mask, %all_ones
+      %uninit_reads = i64.and %read_mask, %not_join
+      %bad_read = i64.ne %uninit_reads, %c0
+
+      // Check -9: max_nesting_depth <= 32 (unsigned)
+      %depth_ok = i64.ule %max_nesting_depth, %c32
+      %bad_depth = i64.eq %depth_ok, %c0
+
+      // Check -10: stmt_after_ret_flag == 0
+      %bad_after_ret = i64.ne %stmt_after_ret_flag, %c0
+
+      // Priority-encoded fail-closed verdict (-1 highest priority .. -10 lowest priority)
+      %rc = const 0
+      if %bad_after_ret {
+        %rc = const -10
+      } else {
+      }
+      if %bad_depth {
+        %rc = const -9
+      } else {
+      }
+      if %bad_read {
+        %rc = const -8
+      } else {
+      }
+      if %bad_join {
+        %rc = const -7
+      } else {
+      }
+      if %bad_else {
+        %rc = const -6
+      } else {
+      }
+      if %bad_then {
+        %rc = const -5
+      } else {
+      }
+      if %bad_buf_first {
+        %rc = const -4
+      } else {
+      }
+      if %bad_total {
+        %rc = const -3
+      } else {
+      }
+      if %bad_buf {
+        %rc = const -2
+      } else {
+      }
+      if %bad_magic {
+        %rc = const -1
+      } else {
+      }
+
+      %passed = i64.eq %rc, %c0
+      if %passed {
+        %out_join_mask = copy %claimed_join_mask
+        %out_total_params = copy %total_params
+      } else {
+      }
+    } else {
+      %rc = const -1
+    }
+  } else {
+  }
+
+  buf.store.u64 %out, %c0, %rc
+  buf.store.u64 %out, %c8, %out_join_mask
+  buf.store.u64 %out, %c16, %out_total_params
+  ret %rc
+}

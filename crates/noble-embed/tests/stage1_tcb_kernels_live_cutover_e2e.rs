@@ -2,14 +2,16 @@
 #![forbid(unsafe_code)]
 //! Live Stage-0 -> Stage-1 Self-Hosted `.npkg` v3 TCB Kernel Cutover E2E Tests.
 //!
-//! Compiles Noble's 4 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
+//! Compiles Noble's 5 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
 //! `kernels/verify/tcb_npkg_v3_header_check.nssa`, `kernels/verify/tcb_nld1_header_check.nssa`,
-//! `kernels/verify/tcb_lms_envelope_gate.nssa`) via `noble-lower` into real x86-64 machine bytes,
-//! packages each into a real Lean-4.35-proved, code-bound `.npkg` v3 container, admits and
-//! RX-seals all 4 through Stage 0 (`admit_stage1_tcb_kernel`) into ONE
-//! `Stage1SelfHostedTcbRegistry`, and executes the sealed native x86-64 machine bytes live on the
-//! host CPU with 100% parity against Verus `lean_kernel_policy_core`, `npkg_header_core`,
-//! `binary_delta_core`, and the LMS/HSS custody envelope specification (ZERO Rust fallback).
+//! `kernels/verify/tcb_lms_envelope_gate.nssa`, `kernels/verify/tcb_nssa_definit_gate.nssa`) via
+//! `noble-lower` into real x86-64 machine bytes, packages each into a real Lean-4.35-proved,
+//! code-bound `.npkg` v3 container, admits and RX-seals all 5 through Stage 0
+//! (`admit_stage1_tcb_kernel`) into ONE `Stage1SelfHostedTcbRegistry`, and executes the sealed
+//! native x86-64 machine bytes live on the host CPU with 100% parity against Verus
+//! `lean_kernel_policy_core`, `npkg_header_core`, `binary_delta_core`, the LMS/HSS custody
+//! envelope specification, and the `.nssa` ABI/definite-assignment/branch-join specification
+//! (ZERO Rust fallback).
 
 extern crate alloc;
 
@@ -28,10 +30,11 @@ use noble_embed::spec_hotswap::{
     E_EXEC_MEM_ALREADY_REVOKED,
 };
 use noble_embed::stage1_store_boot::{
-    admit_stage1_tcb_kernel, encode_stage1_lms_envelope, Stage1CallArgs, Stage1DispatchPolicy,
-    Stage1LmsEnvelopeInput, Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole,
+    admit_stage1_tcb_kernel, encode_stage1_lms_envelope, encode_stage1_nssa_definit,
+    Stage1CallArgs, Stage1DispatchPolicy, Stage1LmsEnvelopeInput, Stage1NssaDefInitInput,
+    Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole,
     E_STAGE1_TCB_INPUT_TOO_LARGE, E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
-    E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC,
+    E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_NSSA_DEFINIT_MAGIC,
 };
 use noble_embed::EmbedError;
 use noble_lower::store_world_emit::compile_store_world_ssa_to_linked_elf;
@@ -429,6 +432,8 @@ struct Stage1CutoverFixture {
     nld1_hdr: PackagedStage1Kernel,
     lms_env_v1: PackagedStage1Kernel,
     lms_env_v2_regalloc: PackagedStage1Kernel,
+    nssa_definit_v1: PackagedStage1Kernel,
+    nssa_definit_v2_regalloc: PackagedStage1Kernel,
 }
 
 impl Stage1CutoverFixture {
@@ -474,10 +479,13 @@ impl Stage1CutoverFixture {
         let lms_env_src =
             fs::read_to_string(root.join("kernels/verify/tcb_lms_envelope_gate.nssa"))
                 .expect("read tcb_lms_envelope_gate.nssa");
+        let nssa_definit_src =
+            fs::read_to_string(root.join("kernels/verify/tcb_nssa_definit_gate.nssa"))
+                .expect("read tcb_nssa_definit_gate.nssa");
 
-        // Compile all 4 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
-        // `noble-lower` (+ register-allocated v2 of `tcb_cic_policy_gate` &
-        // `tcb_lms_envelope_gate` for live hot-swap!).
+        // Compile all 5 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
+        // `noble-lower` (+ register-allocated v2 of `tcb_cic_policy_gate`,
+        // `tcb_lms_envelope_gate`, and `tcb_nssa_definit_gate` for live hot-swap!).
         let cic_v1_art = compile_store_world_ssa_to_linked_elf(
             &cic_src,
             Some(Stage1TcbRole::CicPolicyGate.default_symbol_name()),
@@ -508,6 +516,16 @@ impl Stage1CutoverFixture {
             Some(Stage1TcbRole::LmsEnvelopeGate.default_symbol_name()),
         )
         .expect("lower tcb_lms_envelope_gate regalloc x86-64");
+        let nssa_definit_v1_art = compile_store_world_ssa_to_linked_elf(
+            &nssa_definit_src,
+            Some(Stage1TcbRole::NssaDefInitGate.default_symbol_name()),
+        )
+        .expect("lower tcb_nssa_definit_gate baseline x86-64");
+        let nssa_definit_v2_art = compile_store_world_ssa_regalloc(
+            &nssa_definit_src,
+            Some(Stage1TcbRole::NssaDefInitGate.default_symbol_name()),
+        )
+        .expect("lower tcb_nssa_definit_gate regalloc x86-64");
 
         assert_ne!(
             cic_v1_art.linked_text_bytes, cic_v2_art.text_bytes,
@@ -516,6 +534,10 @@ impl Stage1CutoverFixture {
         assert_ne!(
             lms_env_v1_art.linked_text_bytes, lms_env_v2_art.text_bytes,
             "baseline vs regalloc LmsEnvelopeGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            nssa_definit_v1_art.linked_text_bytes, nssa_definit_v2_art.text_bytes,
+            "baseline vs regalloc NssaDefInitGate binaries must be distinct for live hot-swap"
         );
 
         let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
@@ -633,9 +655,27 @@ impl Stage1CutoverFixture {
                 lms_env_v2_art.text_bytes,
                 lms_env_v2_art.elf_bytes,
             ),
+            (
+                "Stage1ProofNssaDefInitV1",
+                Stage1TcbRole::NssaDefInitGate,
+                Stage1TcbRole::NssaDefInitGate.default_symbol_name(),
+                0x67u8,
+                nssa_definit_v1_art.static_stack_bound_bytes,
+                nssa_definit_v1_art.linked_text_bytes,
+                nssa_definit_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofNssaDefInitV2",
+                Stage1TcbRole::NssaDefInitGate,
+                Stage1TcbRole::NssaDefInitGate.default_symbol_name(),
+                0x68u8,
+                nssa_definit_v2_art.static_stack_bound_bytes,
+                nssa_definit_v2_art.text_bytes,
+                nssa_definit_v2_art.elf_bytes,
+            ),
         ];
 
-        // Compile all 6 code-bound Lean 4.35 proofs in parallel.
+        // Compile all 8 code-bound Lean 4.35 proofs in parallel.
         let mut built: Vec<PackagedStage1Kernel> = std::thread::scope(|scope| {
             let handles: Vec<_> = specs
                 .into_iter()
@@ -716,6 +756,8 @@ impl Stage1CutoverFixture {
 
         let _ = fs::remove_dir_all(&work_dir);
 
+        let nssa_definit_v2_regalloc = built.pop().expect("nssa_definit_v2_regalloc");
+        let nssa_definit_v1 = built.pop().expect("nssa_definit_v1");
         let lms_env_v2_regalloc = built.pop().expect("lms_env_v2_regalloc");
         let lms_env_v1 = built.pop().expect("lms_env_v1");
         let nld1_hdr = built.pop().expect("nld1_hdr");
@@ -733,6 +775,8 @@ impl Stage1CutoverFixture {
             nld1_hdr,
             lms_env_v1,
             lms_env_v2_regalloc,
+            nssa_definit_v1,
+            nssa_definit_v2_regalloc,
         }
     }
 }
@@ -1461,6 +1505,316 @@ fn verify_all_lms_envelope_gate_vectors<P: Stage1SealedExec4ArgPort>(
     vectors.len() + raw_cases.len()
 }
 
+fn valid_nssa_definit_input(
+    buf_param_count: u64,
+    scalar_param_count: u64,
+    defined_before_mask: u64,
+    then_defined_mask: u64,
+    else_defined_mask: u64,
+    read_mask: u64,
+    max_nesting_depth: u64,
+) -> Stage1NssaDefInitInput {
+    Stage1NssaDefInitInput {
+        magic: STAGE1_NSSA_DEFINIT_MAGIC,
+        buf_param_count,
+        scalar_param_count,
+        buffers_first_flag: 1,
+        defined_before_mask,
+        then_defined_mask,
+        else_defined_mask,
+        claimed_join_mask: then_defined_mask & else_defined_mask,
+        read_mask,
+        max_nesting_depth,
+        stmt_after_ret_flag: 0,
+    }
+}
+
+fn reference_nssa_definit_gate(input: &Stage1NssaDefInitInput) -> (i64, u64, u64) {
+    if input.magic != STAGE1_NSSA_DEFINIT_MAGIC {
+        return (-1, 0, 0);
+    }
+    if !(1..=4).contains(&input.buf_param_count) {
+        return (-2, 0, 0);
+    }
+    if input.scalar_param_count > 4 {
+        return (-3, 0, 0);
+    }
+    let total_params = input.buf_param_count + input.scalar_param_count;
+    if total_params > 6 {
+        return (-3, 0, 0);
+    }
+    if input.buffers_first_flag != 1 {
+        return (-4, 0, 0);
+    }
+    if (input.then_defined_mask & input.defined_before_mask) != input.defined_before_mask {
+        return (-5, 0, 0);
+    }
+    if (input.else_defined_mask & input.defined_before_mask) != input.defined_before_mask {
+        return (-6, 0, 0);
+    }
+    let actual_join = input.then_defined_mask & input.else_defined_mask;
+    if input.claimed_join_mask != actual_join {
+        return (-7, 0, 0);
+    }
+    if (input.read_mask & !input.claimed_join_mask) != 0 {
+        return (-8, 0, 0);
+    }
+    if input.max_nesting_depth > 32 {
+        return (-9, 0, 0);
+    }
+    if input.stmt_after_ret_flag != 0 {
+        return (-10, 0, 0);
+    }
+    (0, input.claimed_join_mask, total_params)
+}
+
+fn verify_all_nssa_definit_gate_vectors<P: Stage1SealedExec4ArgPort>(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &P,
+) -> usize {
+    let mut vectors: Vec<(&'static str, Stage1NssaDefInitInput, i64)> = Vec::new();
+
+    // Positive boundary & nominal vectors (`rc == 0`, verifying decision header [0..24)).
+    vectors.push((
+        "valid minimal buf=1 scalar=0 depth=0",
+        valid_nssa_definit_input(1, 0, 0x01, 0x03, 0x05, 0x01, 0),
+        0,
+    ));
+    vectors.push((
+        "valid nominal buf=2 scalar=2 join=0x1F",
+        valid_nssa_definit_input(2, 2, 0x0F, 0x3F, 0x5F, 0x15, 4),
+        0,
+    ));
+    vectors.push((
+        "valid max buf=4 scalar=2 total=6 depth=32",
+        valid_nssa_definit_input(4, 2, 0x00FF, 0x0FFF, 0xF0FF, 0x00FF, 32),
+        0,
+    ));
+    vectors.push((
+        "valid max scalar buf=2 scalar=4 msb bit63",
+        valid_nssa_definit_input(
+            2,
+            4,
+            0,
+            0x8000_0000_0000_0000,
+            0x8000_0000_0000_0000,
+            0x8000_0000_0000_0000,
+            1,
+        ),
+        0,
+    ));
+    vectors.push((
+        "valid empty masks read=0",
+        valid_nssa_definit_input(1, 1, 0, 0, 0, 0, 0),
+        0,
+    ));
+    vectors.push((
+        "valid full u64::MAX masks",
+        valid_nssa_definit_input(3, 3, u64::MAX, u64::MAX, u64::MAX, u64::MAX, 32),
+        0,
+    ));
+
+    // -1: bad magic (1-bit flip, zero, wrong version).
+    let mut bad_magic_flip = valid_nssa_definit_input(2, 2, 0x0F, 0x1F, 0x1F, 0x0F, 2);
+    bad_magic_flip.magic ^= 1;
+    vectors.push(("bad magic 1-bit flip", bad_magic_flip, -1));
+    let mut bad_magic_zero = valid_nssa_definit_input(2, 2, 0x0F, 0x1F, 0x1F, 0x0F, 2);
+    bad_magic_zero.magic = 0;
+    vectors.push(("bad magic zero", bad_magic_zero, -1));
+    let mut bad_magic_v2 = valid_nssa_definit_input(2, 2, 0x0F, 0x1F, 0x1F, 0x0F, 2);
+    bad_magic_v2.magic = 0x4E53_5341_4449_0002;
+    vectors.push(("bad magic version 2", bad_magic_v2, -1));
+
+    // -2: bad buf_param_count (0, 5, u64::MAX).
+    for bad_buf in [0u64, 5, u64::MAX] {
+        vectors.push((
+            "bad buf_param_count",
+            valid_nssa_definit_input(bad_buf, 1, 0x01, 0x01, 0x01, 0x01, 1),
+            -2,
+        ));
+    }
+
+    // -3: bad scalar_param_count (> 4, u64::MAX wrap trap) or total_params > 6.
+    for (label, buf_c, scalar_c) in [
+        ("scalar_param_count=5 (total=6)", 1u64, 5u64),
+        (
+            "scalar_param_count=u64::MAX wraparound trap",
+            1u64,
+            u64::MAX,
+        ),
+        ("total_params=7 (3+4)", 3u64, 4u64),
+        ("total_params=7 (4+3)", 4u64, 3u64),
+        ("total_params=8 (4+4)", 4u64, 4u64),
+    ] {
+        vectors.push((
+            label,
+            valid_nssa_definit_input(buf_c, scalar_c, 0x01, 0x01, 0x01, 0x01, 1),
+            -3,
+        ));
+    }
+
+    // -4: buffers_first_flag != 1 (0, 2, u64::MAX).
+    for bad_flag in [0u64, 2, u64::MAX] {
+        let mut v = valid_nssa_definit_input(2, 2, 0x0F, 0x0F, 0x0F, 0x0F, 2);
+        v.buffers_first_flag = bad_flag;
+        vectors.push(("buffers_first violation", v, -4));
+    }
+
+    // -5: then_defined_mask not a superset of defined_before_mask.
+    let mut bad_then_lsb = valid_nssa_definit_input(2, 2, 0x0F, 0x0E, 0x0F, 0x0E, 2);
+    bad_then_lsb.claimed_join_mask = 0x0E;
+    vectors.push(("then missing before bit 0", bad_then_lsb, -5));
+    let mut bad_then_msb = valid_nssa_definit_input(
+        2,
+        2,
+        0x8000_0000_0000_0001,
+        0x0000_0000_0000_0001,
+        0x8000_0000_0000_0001,
+        0x0000_0000_0000_0001,
+        2,
+    );
+    bad_then_msb.claimed_join_mask = 0x0000_0000_0000_0001;
+    vectors.push(("then missing before bit 63", bad_then_msb, -5));
+
+    // -6: else_defined_mask not a superset of defined_before_mask.
+    let mut bad_else_lsb = valid_nssa_definit_input(2, 2, 0x0F, 0x0F, 0x0E, 0x0E, 2);
+    bad_else_lsb.claimed_join_mask = 0x0E;
+    vectors.push(("else missing before bit 0", bad_else_lsb, -6));
+    let mut bad_else_msb = valid_nssa_definit_input(
+        2,
+        2,
+        0x8000_0000_0000_0001,
+        0x8000_0000_0000_0001,
+        0x0000_0000_0000_0001,
+        0x0000_0000_0000_0001,
+        2,
+    );
+    bad_else_msb.claimed_join_mask = 0x0000_0000_0000_0001;
+    vectors.push(("else missing before bit 63", bad_else_msb, -6));
+
+    // -7: claimed_join_mask != (then & else) (union over-claim, under-claim, spurious bit).
+    let mut bad_join_union = valid_nssa_definit_input(2, 2, 0x0F, 0x1F, 0x2F, 0x0F, 2);
+    bad_join_union.claimed_join_mask = 0x3F;
+    vectors.push(("claimed_join over-claimed union", bad_join_union, -7));
+    let mut bad_join_under = valid_nssa_definit_input(2, 2, 0x0F, 0x1F, 0x1F, 0x0F, 2);
+    bad_join_under.claimed_join_mask = 0x0F;
+    vectors.push(("claimed_join under-claimed", bad_join_under, -7));
+    let mut bad_join_spurious = valid_nssa_definit_input(2, 2, 0x0F, 0x0F, 0x0F, 0x0F, 2);
+    bad_join_spurious.claimed_join_mask = 0x8000_0000_0000_000F;
+    vectors.push(("claimed_join spurious msb bit", bad_join_spurious, -7));
+
+    // -8: use-before-def ((read_mask & !claimed_join_mask) != 0).
+    vectors.push((
+        "read branch-local only defined in then",
+        valid_nssa_definit_input(2, 2, 0x0F, 0x1F, 0x0F, 0x10, 2),
+        -8,
+    ));
+    vectors.push((
+        "read branch-local only defined in else",
+        valid_nssa_definit_input(2, 2, 0x0F, 0x0F, 0x2F, 0x20, 2),
+        -8,
+    ));
+    vectors.push((
+        "read completely undefined msb slot",
+        valid_nssa_definit_input(2, 2, 0x0F, 0x0F, 0x0F, 0x8000_0000_0000_000F, 2),
+        -8,
+    ));
+
+    // -9: max_nesting_depth > 32 (33, 64, u64::MAX).
+    for bad_depth in [33u64, 64, u64::MAX] {
+        vectors.push((
+            "max_nesting_depth exceeded",
+            valid_nssa_definit_input(2, 2, 0x0F, 0x0F, 0x0F, 0x0F, bad_depth),
+            -9,
+        ));
+    }
+
+    // -10: stmt_after_ret_flag != 0 (1, 2, u64::MAX).
+    for bad_ret in [1u64, 2, u64::MAX] {
+        let mut v = valid_nssa_definit_input(2, 2, 0x0F, 0x0F, 0x0F, 0x0F, 4);
+        v.stmt_after_ret_flag = bad_ret;
+        vectors.push(("stmt_after_ret_flag nonzero", v, -10));
+    }
+
+    // Priority ordering checks: earlier errors strictly dominate later errors.
+    let mut prio_magic = valid_nssa_definit_input(0, 99, 0xFF, 0, 0, u64::MAX, 99);
+    prio_magic.magic = 0;
+    prio_magic.buffers_first_flag = 0;
+    prio_magic.stmt_after_ret_flag = 1;
+    vectors.push(("priority -1 magic over all", prio_magic, -1));
+
+    let mut prio_buf = valid_nssa_definit_input(0, u64::MAX, 0x0F, 0, 0, 0xFF, 99);
+    prio_buf.buffers_first_flag = 0;
+    vectors.push(("priority -2 buf over total/flag", prio_buf, -2));
+
+    let mut prio_then = valid_nssa_definit_input(2, 2, 0x0F, 0x01, 0x01, 0xFF, 99);
+    prio_then.claimed_join_mask = 0xFF;
+    vectors.push(("priority -5 then over else/join/read/depth", prio_then, -5));
+
+    let mut prio_join = valid_nssa_definit_input(2, 2, 0x0F, 0x1F, 0x2F, 0xFF, 99);
+    prio_join.claimed_join_mask = 0x3F;
+    prio_join.stmt_after_ret_flag = 1;
+    vectors.push(("priority -7 join over read/depth/ret", prio_join, -7));
+
+    for (label, input, expected_rc) in &vectors {
+        let expected = reference_nssa_definit_gate(input);
+        assert_eq!(expected.0, *expected_rc, "reference table sanity: {label}");
+        let actual = registry
+            .dispatch_stage1_nssa_definit_gate(port, input)
+            .unwrap_or_else(|e| {
+                panic!("live sealed RX dispatch_stage1_nssa_definit_gate ({label}): {e}")
+            });
+        assert_eq!(
+            actual, expected,
+            "NssaDefInitGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw StoreWorld ABI controls: invalid op (-44), out-of-bounds %in_len (-1), and max %in_len=512 (0).
+    let raw_frame =
+        encode_stage1_nssa_definit(&valid_nssa_definit_input(2, 2, 0x0F, 0x3F, 0x5F, 0x15, 4));
+    let raw_cases: &[(&str, i64, i64, i64, u64, u64)] = &[
+        ("bad op=1", 1, 128, -44, 0, 0),
+        ("bad op=-1", -1, 128, -44, 0, 0),
+        ("short in_len=127", 0, 127, -1, 0, 0),
+        ("oversized in_len=513", 0, 513, -1, 0, 0),
+        ("negative in_len=-1", 0, -1, -1, 0, 0),
+        ("max valid in_len=512", 0, 512, 0, 0x1F, 4),
+    ];
+    for &(label, op, in_len, expected_rc, exp_join, exp_total) in raw_cases {
+        let mut out = [0u8; 64];
+        let mut io = [0u8; 512];
+        io[..128].copy_from_slice(&raw_frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut io,
+            op,
+            arg: in_len,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::NssaDefInitGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw NssaDefInitGate call ({label}): {e}"));
+        assert_eq!(rc, expected_rc, "raw NssaDefInitGate mismatch ({label})");
+        assert_eq!(
+            i64::from_le_bytes(out[0..8].try_into().expect("8B status")),
+            expected_rc,
+            "raw NssaDefInitGate %out[0..8) status mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().expect("8B join")),
+            exp_join,
+            "raw NssaDefInitGate %out[8..16) join mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[16..24].try_into().expect("8B total")),
+            exp_total,
+            "raw NssaDefInitGate %out[16..24) total_params mismatch ({label})"
+        );
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
 #[test]
 fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     let fx = Stage1CutoverFixture::get();
@@ -1516,11 +1870,12 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     assert_eq!(tamper_err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
     assert_eq!(port.active_rx_region_count(), 0);
 
-    // 1. Admit & RX-seal ALL 4 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
+    // 1. Admit & RX-seal ALL 5 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
     let cic_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
     let npkg_handle = admit_packaged_kernel(fx, &mut port, &fx.npkg_v3_hdr);
     let nld1_handle = admit_packaged_kernel(fx, &mut port, &fx.nld1_hdr);
     let lms_env_handle = admit_packaged_kernel(fx, &mut port, &fx.lms_env_v1);
+    let nssa_definit_handle = admit_packaged_kernel(fx, &mut port, &fx.nssa_definit_v1);
 
     assert_eq!(cic_handle.symbol_size_bytes(), fx.cic_v1.exec_bytes.len());
     assert_eq!(
@@ -1535,7 +1890,11 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         lms_env_handle.symbol_size_bytes(),
         fx.lms_env_v1.exec_bytes.len()
     );
-    assert_eq!(port.active_rx_region_count(), 4);
+    assert_eq!(
+        nssa_definit_handle.symbol_size_bytes(),
+        fx.nssa_definit_v1.exec_bytes.len()
+    );
+    assert_eq!(port.active_rx_region_count(), 5);
 
     registry
         .install_verified(cic_handle)
@@ -1549,7 +1908,10 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     registry
         .install_verified(lms_env_handle)
         .expect("install Stage-1 LmsEnvelopeGate");
-    assert_eq!(registry.installed_count(), 4);
+    registry
+        .install_verified(nssa_definit_handle)
+        .expect("install Stage-1 NssaDefInitGate");
+    assert_eq!(registry.installed_count(), 5);
 
     // 2. Live sealed RX native x86-64 execution of Kernel #1: `CicPolicyGate`
     //    100% parity against Verus `noble_pcc_elf_core::tcb_parsers::lean_kernel_policy_core`.
@@ -1730,6 +2092,16 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         fx.lms_env_v2_regalloc.exec_bytes.len(),
         lms_vec_count
     );
+
+    // 6. Live sealed RX native x86-64 execution of Kernel #5: `NssaDefInitGate`
+    //    100% parity across all positive + negative vectors (0, -1..-10, -44).
+    let definit_vec_count = verify_all_nssa_definit_gate_vectors(&registry, &port);
+    eprintln!(
+        "[stage1-cutover] tcb_nssa_definit_gate baseline={} B regalloc={} B vectors={}",
+        fx.nssa_definit_v1.exec_bytes.len(),
+        fx.nssa_definit_v2_regalloc.exec_bytes.len(),
+        definit_vec_count
+    );
 }
 
 #[test]
@@ -1760,6 +2132,14 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
         .dispatch_stage1_lms_envelope_gate(&port, &valid_lms_envelope_input(5, 0))
         .expect_err("unadmitted LmsEnvelopeGate must fail closed");
     assert_eq!(lms_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let definit_err = registry
+        .dispatch_stage1_nssa_definit_gate(
+            &port,
+            &valid_nssa_definit_input(2, 2, 0x0F, 0x1F, 0x1F, 0x0F, 2),
+        )
+        .expect_err("unadmitted NssaDefInitGate must fail closed");
+    assert_eq!(definit_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
 
     // 2. Stage-0 admit & install `CicPolicyGate` v1 (baseline x86-64), verify all vectors live.
     let v1_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
@@ -1955,6 +2335,137 @@ fn stage0_lms_envelope_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap
         .expect("install LmsEnvelopeGate for %io mutation negative control");
     let mut_err = mut_reg
         .dispatch_stage1_lms_envelope_gate(&mut_port, &valid_lms_envelope_input(10, 42))
+        .expect_err("mutated %in must fail closed with E_STAGE1_TCB_IO_MUTATED");
+    assert_eq!(mut_err.code, E_STAGE1_TCB_IO_MUTATED);
+}
+
+#[test]
+fn stage0_nssa_definit_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    let mut port = NativeX86Stage1Port::new(256 * 1024);
+    let mut registry = Stage1SelfHostedTcbRegistry::new();
+    assert_eq!(registry.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
+    assert!(!registry.policy().allows_rust_fallback());
+
+    // 1. 1-bit x86-64 code tamper control: flipping 1 bit in `tcb_nssa_definit_gate` machine
+    //    bytes against its real Lean-4.35 `NLD1` proof MUST fail closed in Stage 0 with
+    //    `E_NPKG_V3_CODE_BINDING_MISMATCH` BEFORE any RX region is allocated!
+    let mut tampered_code = fx.nssa_definit_v1.exec_bytes.clone();
+    tampered_code[0] ^= 0x01;
+    let tampered_syms = [NpkgV3BuildSymbol {
+        name: fx.nssa_definit_v1.symbol_name,
+        exec_offset: 0,
+        size_bytes: u32::try_from(tampered_code.len()).expect("len u32"),
+        stack_bound_bytes: 0,
+        isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+        spec_id: [0x67u8; 32],
+        target_root: STAGE1_LEAN_TARGET_ROOT,
+        nld1_bytes: &fx.nssa_definit_v1.nld1_bytes,
+    }];
+    let tampered_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: [0x67u8; 32],
+        contract_id: [0x68u8; 32],
+        abi_id: [0x69u8; 32],
+        metadata_bytes: b"{}",
+        exec_text_bytes: &tampered_code,
+        payload_bytes: &tampered_code,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &tampered_syms,
+    })
+    .expect("build 1-bit tampered NssaDefInitGate .npkg v3");
+    let tampered_auth = pinned_auth(&tampered_npkg);
+    let (stmts, bindings) = fx.policy_maps(fx.nssa_definit_v1.symbol_name);
+    let definit_policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &fx.checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: &stmts,
+        symbol_bindings: &bindings,
+        limits: fx.limits,
+    };
+    let tamper_err = admit_stage1_tcb_kernel(
+        &mut port,
+        Stage1TcbRole::NssaDefInitGate,
+        fx.nssa_definit_v1.symbol_name,
+        &tampered_npkg,
+        &tampered_auth,
+        &definit_policy,
+    )
+    .expect_err("1-bit tampered NssaDefInitGate binary must fail closed in Stage 0");
+    assert_eq!(tamper_err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
+    assert_eq!(port.active_rx_region_count(), 0);
+
+    // 2. Stage-0 admit & install `NssaDefInitGate` v1 (baseline x86-64), execute all vectors live.
+    let v1_handle = admit_packaged_kernel(fx, &mut port, &fx.nssa_definit_v1);
+    let v1_region_id = v1_handle.sealed_region().region_id();
+    let v1_pkg_b3 = *v1_handle.package_blake3();
+    let v1_exec_b3 = *v1_handle.exec_text_blake3();
+    registry
+        .install_verified(v1_handle)
+        .expect("install NssaDefInitGate v1 baseline");
+    assert_eq!(
+        registry.role_generation(Stage1TcbRole::NssaDefInitGate),
+        Some(1)
+    );
+    assert_eq!(port.active_rx_region_count(), 1);
+    let v1_count = verify_all_nssa_definit_gate_vectors(&registry, &port);
+
+    // 3. Live atomic hot-swap with RX revocation: baseline v1 -> regalloc v2!
+    let v2_handle = admit_packaged_kernel(fx, &mut port, &fx.nssa_definit_v2_regalloc);
+    let v2_region_id = v2_handle.sealed_region().region_id();
+    let swap_receipt = registry
+        .hot_swap_verified_and_revoke(&mut port, v2_handle)
+        .expect("hot_swap_verified_and_revoke NssaDefInitGate baseline -> regalloc");
+    assert_eq!(swap_receipt.role(), Stage1TcbRole::NssaDefInitGate);
+    assert_eq!(swap_receipt.generation(), 2);
+    assert!(swap_receipt.old_region_revoked());
+    assert_eq!(swap_receipt.old_sealed_region().region_id(), v1_region_id);
+    assert_eq!(swap_receipt.new_sealed_region().region_id(), v2_region_id);
+    assert_eq!(swap_receipt.old_package_blake3(), &v1_pkg_b3);
+    assert_eq!(swap_receipt.old_exec_text_blake3(), &v1_exec_b3);
+    assert_ne!(
+        swap_receipt.old_package_blake3(),
+        swap_receipt.new_package_blake3()
+    );
+    assert_ne!(
+        swap_receipt.old_exec_text_blake3(),
+        swap_receipt.new_exec_text_blake3()
+    );
+    assert_eq!(
+        registry.role_generation(Stage1TcbRole::NssaDefInitGate),
+        Some(2)
+    );
+    assert_eq!(port.active_rx_region_count(), 1);
+    assert_eq!(port.revoked_rx_region_count(), 1);
+    assert_eq!(
+        port.revocable_state(v1_region_id),
+        Some(RevocableRxState::GuardUnmapped)
+    );
+    assert_eq!(
+        port.read_sealed_bytes(v1_region_id).unwrap_err().code,
+        E_EXEC_MEM_ALREADY_REVOKED
+    );
+
+    // 4. Re-verify ALL positive + negative vectors live on the hot-swapped regalloc RX binary!
+    let v2_count = verify_all_nssa_definit_gate_vectors(&registry, &port);
+    assert_eq!(v1_count, v2_count);
+
+    // 5. Negative control: prove `%io` immutability enforcement rejects mutated `%in`.
+    let mut mut_port = MutatingIoPort {
+        inner: NativeX86Stage1Port::new(256 * 1024),
+    };
+    let mut mut_reg = Stage1SelfHostedTcbRegistry::new();
+    let mut_handle = admit_packaged_kernel(fx, &mut mut_port, &fx.nssa_definit_v2_regalloc);
+    mut_reg
+        .install_verified(mut_handle)
+        .expect("install NssaDefInitGate for %io mutation negative control");
+    let mut_err = mut_reg
+        .dispatch_stage1_nssa_definit_gate(
+            &mut_port,
+            &valid_nssa_definit_input(2, 2, 0x0F, 0x3F, 0x5F, 0x15, 4),
+        )
         .expect_err("mutated %in must fail closed with E_STAGE1_TCB_IO_MUTATED");
     assert_eq!(mut_err.code, E_STAGE1_TCB_IO_MUTATED);
 }

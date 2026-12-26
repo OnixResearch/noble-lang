@@ -3,8 +3,9 @@
 //!
 //! Boots formally proved Stage-1 `.nssa` TCB kernels (`lms_ct_root_eq`, `blake3_compress`,
 //! `keccak_f1600_perm`, `npkg_v3_header_check`, `nld1_header_check`, `cic_policy_gate`,
-//! `lms_envelope_gate`, `utf8_validate`) strictly from `.npkg` v3 packages admitted and RX-sealed
-//! through Stage 0's single audited [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
+//! `lms_envelope_gate`, `nssa_definit_gate`, `utf8_validate`) strictly from `.npkg` v3 packages
+//! admitted and RX-sealed through Stage 0's single audited
+//! [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
 //! [`crate::npkg_v3::seal_admitted_npkg_v3_rx`] funnels.
 //!
 //! Security & TCB Invariants:
@@ -73,7 +74,12 @@ pub const STAGE1_LMS_ENVELOPE_MAGIC: u64 = 0x4C4D_5345_5632_0001;
 
 /// Fixed byte length of a serialized Stage-1 LMS/HSS custody envelope (`%in[0..256)`).
 pub const STAGE1_LMS_ENVELOPE_BYTES: usize = 256;
-const STAGE1_LMS_ENVELOPE_LEN_I64: i64 = 256;
+
+/// Magic header (`"NSSADI\0\x01"`) for deterministic Stage-1 binary `.nssa` definite-assignment frames.
+pub const STAGE1_NSSA_DEFINIT_MAGIC: u64 = 0x4E53_5341_4449_0001;
+
+/// Fixed byte length of a serialized Stage-1 `.nssa` definite-assignment summary frame (`%in[0..128)`).
+pub const STAGE1_NSSA_DEFINIT_BYTES: usize = 128;
 
 /// Closed set of Stage-1 self-hosted TCB kernel roles dispatched from `.npkg` v3 packages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -85,12 +91,13 @@ pub enum Stage1TcbRole {
     Nld1HeaderCheck,
     CicPolicyGate,
     LmsEnvelopeGate,
+    NssaDefInitGate,
     Utf8Validate,
 }
 
 impl Stage1TcbRole {
     /// Exhaustive list of all Stage-1 TCB kernel roles.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::LmsCtRootEq,
         Self::Blake3Compress,
         Self::KeccakF1600Perm,
@@ -98,6 +105,7 @@ impl Stage1TcbRole {
         Self::Nld1HeaderCheck,
         Self::CicPolicyGate,
         Self::LmsEnvelopeGate,
+        Self::NssaDefInitGate,
         Self::Utf8Validate,
     ];
 
@@ -111,6 +119,7 @@ impl Stage1TcbRole {
             Self::Nld1HeaderCheck => "nld1_header_check",
             Self::CicPolicyGate => "cic_policy_gate",
             Self::LmsEnvelopeGate => "lms_envelope_gate",
+            Self::NssaDefInitGate => "nssa_definit_gate",
             Self::Utf8Validate => "utf8_validate",
         }
     }
@@ -125,6 +134,7 @@ impl Stage1TcbRole {
             Self::Nld1HeaderCheck => "nld1_header_check_exec",
             Self::CicPolicyGate => "cic_policy_gate_exec",
             Self::LmsEnvelopeGate => "lms_envelope_gate_exec",
+            Self::NssaDefInitGate => "nssa_definit_gate_exec",
             Self::Utf8Validate => "utf8_validate_exec",
         }
     }
@@ -171,6 +181,57 @@ pub fn encode_stage1_lms_envelope(
     out[96..128].copy_from_slice(&abi_id);
     out[128..160].copy_from_slice(&artifact_blake3);
     out[160..192].copy_from_slice(&expected_artifact_blake3);
+    out
+}
+
+/// Typed binary `.nssa` ABI + definite-assignment + branch-join summary frame input for
+/// [`encode_stage1_nssa_definit`] and
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_nssa_definit_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1NssaDefInitInput {
+    pub magic: u64,
+    pub buf_param_count: u64,
+    pub scalar_param_count: u64,
+    pub buffers_first_flag: u64,
+    pub defined_before_mask: u64,
+    pub then_defined_mask: u64,
+    pub else_defined_mask: u64,
+    pub claimed_join_mask: u64,
+    pub read_mask: u64,
+    pub max_nesting_depth: u64,
+    pub stmt_after_ret_flag: u64,
+}
+
+/// Encodes a [`Stage1NssaDefInitInput`] into the deterministic 128-byte binary layout expected
+/// by `kernels/verify/tcb_nssa_definit_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_nssa_definit(
+    input: &Stage1NssaDefInitInput,
+) -> [u8; STAGE1_NSSA_DEFINIT_BYTES] {
+    let Stage1NssaDefInitInput {
+        magic,
+        buf_param_count,
+        scalar_param_count,
+        buffers_first_flag,
+        defined_before_mask,
+        then_defined_mask,
+        else_defined_mask,
+        claimed_join_mask,
+        read_mask,
+        max_nesting_depth,
+        stmt_after_ret_flag,
+    } = *input;
+    let mut out = [0u8; STAGE1_NSSA_DEFINIT_BYTES];
+    out[0..8].copy_from_slice(&magic.to_le_bytes());
+    out[8..16].copy_from_slice(&buf_param_count.to_le_bytes());
+    out[16..24].copy_from_slice(&scalar_param_count.to_le_bytes());
+    out[24..32].copy_from_slice(&buffers_first_flag.to_le_bytes());
+    out[32..40].copy_from_slice(&defined_before_mask.to_le_bytes());
+    out[40..48].copy_from_slice(&then_defined_mask.to_le_bytes());
+    out[48..56].copy_from_slice(&else_defined_mask.to_le_bytes());
+    out[56..64].copy_from_slice(&claimed_join_mask.to_le_bytes());
+    out[64..72].copy_from_slice(&read_mask.to_le_bytes());
+    out[72..80].copy_from_slice(&max_nesting_depth.to_le_bytes());
+    out[80..88].copy_from_slice(&stmt_after_ret_flag.to_le_bytes());
     out
 }
 
@@ -1047,6 +1108,53 @@ impl Stage1SelfHostedTcbRegistry {
         ))
     }
 
+    fn dispatch_fixed_frame_512<P: Stage1SealedExec4ArgPort>(
+        &self,
+        role: Stage1TcbRole,
+        port: &P,
+        frame: &[u8],
+    ) -> Result<(i64, u64, u64), EmbedError> {
+        let _ = self.lookup_verified(role)?;
+        let frame_len_i64 = i64::try_from(frame.len()).map_err(|_| {
+            EmbedError::new(
+                E_STAGE1_TCB_INPUT_TOO_LARGE,
+                format!("Stage-1 {role} frame length overflow"),
+            )
+        })?;
+        let mut out = [0u8; 64];
+        let mut io = [0u8; 512];
+        let dst = io.get_mut(..frame.len()).ok_or_else(|| {
+            EmbedError::new(
+                E_STAGE1_TCB_INPUT_TOO_LARGE,
+                format!(
+                    "Stage-1 {role} frame length {} exceeds 512 bytes",
+                    frame.len()
+                ),
+            )
+        })?;
+        dst.copy_from_slice(frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut io,
+            op: 0,
+            arg: frame_len_i64,
+        };
+        let rc = self.execute_admitted_4arg(role, port, &mut args)?;
+        verify_stage1_io_immutable(&io, frame)?;
+        let out_status = decode_stage1_ctx_u64_le(&out, 0)?;
+        if out_status != u64::from_le_bytes(rc.to_le_bytes()) {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                format!("Stage-1 {role} decision header status disagreed with return code"),
+            ));
+        }
+        Ok((
+            rc,
+            decode_stage1_ctx_u64_le(&out, 8)?,
+            decode_stage1_ctx_u64_le(&out, 16)?,
+        ))
+    }
+
     /// Dispatches the Stage-0-admitted `LmsEnvelopeGate` `.nssa` kernel (`tcb_lms_envelope_gate`)
     /// over a typed [`Stage1LmsEnvelopeInput`] strictly under
     /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback).
@@ -1059,31 +1167,24 @@ impl Stage1SelfHostedTcbRegistry {
         port: &P,
         input: &Stage1LmsEnvelopeInput,
     ) -> Result<(i64, u64, u64), EmbedError> {
-        let _ = self.lookup_verified(Stage1TcbRole::LmsEnvelopeGate)?;
         let env = encode_stage1_lms_envelope(input);
-        let mut out = [0u8; 64];
-        let mut io = [0u8; 512];
-        io[..STAGE1_LMS_ENVELOPE_BYTES].copy_from_slice(&env);
-        let mut args = Stage1CallArgs {
-            buf0: &mut out,
-            buf1: &mut io,
-            op: 0,
-            arg: STAGE1_LMS_ENVELOPE_LEN_I64,
-        };
-        let rc = self.execute_admitted_4arg(Stage1TcbRole::LmsEnvelopeGate, port, &mut args)?;
-        verify_stage1_io_immutable(&io, &env)?;
-        let out_status = decode_stage1_ctx_u64_le(&out, 0)?;
-        if rc == 0 && out_status != 0 {
-            return Err(EmbedError::new(
-                E_STAGE1_TCB_SEAL_STATE_INVALID,
-                "Stage-1 lms_envelope_gate decision header status disagreed with return code",
-            ));
-        }
-        Ok((
-            rc,
-            decode_stage1_ctx_u64_le(&out, 8)?,
-            decode_stage1_ctx_u64_le(&out, 16)?,
-        ))
+        self.dispatch_fixed_frame_512(Stage1TcbRole::LmsEnvelopeGate, port, &env)
+    }
+
+    /// Dispatches the Stage-0-admitted `NssaDefInitGate` `.nssa` kernel (`tcb_nssa_definit_gate`)
+    /// over a typed [`Stage1NssaDefInitInput`] strictly under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%in` immutability and `%out[0..8)` status agreement, and returns
+    /// `(rc, claimed_join_mask, total_params)` decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_nssa_definit_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1NssaDefInitInput,
+    ) -> Result<(i64, u64, u64), EmbedError> {
+        let frame = encode_stage1_nssa_definit(input);
+        self.dispatch_fixed_frame_512(Stage1TcbRole::NssaDefInitGate, port, &frame)
     }
 }
 
