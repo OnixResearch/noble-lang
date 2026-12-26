@@ -1,14 +1,21 @@
 #![forbid(unsafe_code)]
 use crate::{pqc_lms::encode_hex, recipe::*};
 use alloc::{borrow::Cow, boxed::Box, format};
-use core::{cmp::Ordering as Ord, marker::PhantomData as Pd};
-use noble_pcc_elf_core::tcb_parsers::dag_cic_env_core as dce;
+use core::{
+    cmp::Ordering as Ord,
+    marker::PhantomData as Pd,
+    ops::{Deref, DerefMut},
+};
 pub use noble_pcc_elf_core::tcb_parsers::dag_cic_env_core::VerifiedDagBuilderWitness;
+pub use noble_pcc_elf_core::tcb_parsers::dag_cic_link_core::VerifiedDagDeclAuditWitness;
 pub use noble_pcc_elf_core::tcb_parsers::optb_dag_env_core::{
     RecRule, VerifiedDagExprTableWitness, VerifiedDagTheoremShapeWitness,
 };
 pub use noble_pcc_elf_core::tcb_parsers::option_b_dag_core::*;
-use noble_pcc_elf_core::tcb_parsers::{export_dag_parse_core as edp, optb_dag_env_core::*};
+use noble_pcc_elf_core::tcb_parsers::{
+    dag_cic_env_core as dce, dag_cic_link_core as dcl, export_dag_parse_core as edp,
+    optb_dag_env_core::*,
+};
 pub(crate) mod t {
     pub(crate) use super::{der_c, der_eq, im, pub_codes};
     pub use super::{
@@ -53,7 +60,8 @@ macro_rules! im {
     };
 }
 pub(crate) use {der_c, der_eq, im, pub_codes};
-pub(crate) struct Ops;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ops;
 impl dce::CoreStrOps<String> for Ops {
     im! {
         _o;
@@ -62,7 +70,7 @@ impl dce::CoreStrOps<String> for Ops {
         s_clone(s: &String) -> String => s.clone();
     }
     fn s_as_str<'a>(&self, s: &'a String) -> &'a str {
-        s.as_str()
+        s
     }
 }
 impl<T> dce::CoreVecOps<V<T>, T> for Ops {
@@ -107,6 +115,16 @@ impl<T: core::cmp::Ord> dce::CoreSetOps<S<T>, T> for Ops {
         t_remove(s: &mut S<T>, v: &T) -> B => s.remove(v);
     }
 }
+impl<K, V_> dcl::CoreMapClearOps<M<K, V_>> for Ops {
+    fn m_clear(&self, m: &mut M<K, V_>) {
+        m.clear();
+    }
+}
+impl<T> dcl::CoreSetClearOps<S<T>> for Ops {
+    fn t_clear(&self, s: &mut S<T>) {
+        s.clear();
+    }
+}
 impl dce::CoreSetCollectU32<S3, V3> for Ops {
     fn t_collect_u32(&self, s: &S3, out: &mut V3) {
         out.extend(s.iter().copied());
@@ -136,6 +154,18 @@ pub type OptionBNoStdExpectedDef = dce::CoreOptionBNoStdExpectedDef<String, Edv>
 pub type OptionBNoStdExpectedDefValue = dce::CoreOptionBNoStdExpectedDefValue<Ast>;
 pub type NoStdOptionBBinding =
     dce::CoreNoStdOptionBBinding<String, Ast, V<Edf>, M<String, B3>, V<String>>;
+pub type ExportDeclDigestCtx = dcl::CoreExportDeclDigestCtx<S3, M<u32, B3>>;
+pub type OptionBNoStdAuditReport = dcl::CoreOptionBNoStdAuditReport<Ops, String, V<String>>;
+pub type VerifiedPinnedAxiom = dcl::CoreVerifiedPinnedAxiom<Ops, String>;
+type CoreApd = dcl::CorePinnedDag<Ops, Dag, String, V<String>, V<Vpa>>;
+#[derive(Clone, Debug)]
+pub struct AxiomPinnedExportDag(CoreApd);
+impl Deref for AxiomPinnedExportDag {
+    type Target = CoreApd;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 pub(crate) trait DeclDetailExt<E> {
     fn as_ind(&self) -> O<(u64, &[u32], &[u32], u64)>;
     fn as_ctor(&self) -> O<(u32, u64, u64, u64)>;
@@ -172,40 +202,14 @@ der_eq! {
 pub type ExportRecRule = RecRule<u64>;
 pub type ExportDecl = Decl<u64>;
 pub type ExportDeclDetail = DeclDetail<u64>;
-#[derive(Default)]
-pub struct ExportDeclDigestCtx {
-    pub visiting: S3,
-    pub decl_memo: M<u32, B3>,
-    pub authorized: S3,
-}
-impl ExportDeclDigestCtx {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-sealed_record! {
-    pub struct OptionBNoStdAuditReport(
-        0 copy export_blake3: B3, 1 ref format_version: String => str, 2 ref theorem_name: String => str,
-        3 copy theorem_type_blake3: B3, 4 copy decl_count: U, 5 copy top_level_decl_count: U,
-        6 ref axioms: V<String> => [String], 7 copy verified_base_decls: U, 8 copy value_bound_defs: U,
-    )
-}
-sealed_record! { pub struct VerifiedPinnedAxiom(0 ref name: String => str, 1 ref digest: B3) }
-#[derive(Clone, Debug)]
-pub struct AxiomPinnedExportDag(Dag, V<String>, V<Vpa>, u8);
-impl_getters!(AxiomPinnedExportDag {
-    cref dag at 0: Dag, ref verified_axioms at 1: [String], ref verified_axiom_witnesses at 2: [Vpa],
-});
 define_coded_error!(OptionBNoStdError, fn oerr);
 use {
     AxiomPinnedExportDag as Apd, BinderInfo as Bi, ByteListLayout as Bl,
     ExportDeclDigestCtx as Ctx, ExportNameArena as Na, OptionBDagCoreError as Oce,
     OptionBNoStdAuditReport as Ar, OptionBNoStdError as OE, OptionBNoStdExpectedDef as Edf,
     OptionBNoStdExpectedDefValue as Edv, OptionBNoStdExprAst as Ast, OptionBNoStdLevelAst as Lvl,
-    VerifiedPinnedAxiom as Vpa, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH as E_A,
-    E_NOSTD_OPTB_BASE_DIGEST_MISMATCH as E_B, E_NOSTD_OPTB_DEF_VALUE_MISMATCH as E_D,
+    VerifiedPinnedAxiom as Vpa, E_NOSTD_OPTB_BASE_DIGEST_MISMATCH as E_B,
     E_NOSTD_OPTB_FORBIDDEN_AXIOM as E_F, E_NOSTD_OPTB_PARSE_INVALID as E_P,
-    E_NOSTD_OPTB_STMT_MISMATCH as E_S, E_NOSTD_OPTB_THEOREM_MISSING as E_T,
 };
 type R<T = ()> = Result<T, OE>;
 pub(crate) type V6 = V<u64>;
@@ -213,24 +217,44 @@ pub(crate) type S6 = S<u64>;
 type VI = V<noble_pcc_elf_core::dag_scc_core::IndBlockMemberDesc>;
 type DMap = M<u64, B3>;
 type Seg<'a> = (u8, &'a str, u64);
+type Bdl = dcl::CoreDagBundle<
+    H,
+    DMap,
+    M<u32, B3>,
+    V3,
+    V6,
+    S6,
+    S3,
+    V<DagDeclAuditRow>,
+    V<BeTask>,
+    V<BeLetNode>,
+    V<u8>,
+    VI,
+>;
 impl From<Oce> for OE {
     fn from(e: Oce) -> Self {
         Self::new(e.error_code(), dag_err_str(e))
     }
 }
+impl From<dcl::DagAuditLinkErr<String>> for OE {
+    fn from(e: dcl::DagAuditLinkErr<String>) -> Self {
+        match e {
+            dcl::DagAuditLinkErr::Core(c) => c.into(),
+            dcl::DagAuditLinkErr::Coded(c) => Self::ke(c),
+            dcl::DagAuditLinkErr::ForbiddenAxiom(nm) => {
+                oerr(E_F, format!("forbidden axiom `{nm}`"))
+            }
+            dcl::DagAuditLinkErr::ForgedAxiom(nm, a) => {
+                oerr(E_B, format!("forged axiom `{nm}` {}", encode_hex(&a)))
+            }
+        }
+    }
+}
 fn p<T, I: ToEk<T>>(v: I) -> R<T> {
     v.ek(E_P)
 }
-fn ek<T, I: ToEk<T>>(v: I, c: &'static str) -> R<T> {
-    v.ek(c)
-}
 pub(crate) fn ax_mask(m: u8) -> V<String> {
-    NOSTD_PERMITTED_AXIOMS
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| dce::dag_ax_mask_has_bit(m, i))
-        .map(|(_, &a)| a.into())
-        .collect()
+    dcl::dag_ax_mask_collect_ops(&Ops, m)
 }
 pub fn is_canonical_decimal_nat(s: &str) -> B {
     edp::is_canonical_nat_val_bytes(s.as_bytes())
@@ -239,13 +263,12 @@ pub fn decode_hex32_strict(h: &str) -> R<B3> {
     p(edp::decode_hex32_nostd(h.as_bytes()))
 }
 pub(crate) fn unesc_raw<'a>(r: &'a str, _ln: U) -> R<Cow<'a, str>> {
-    if !dce::dag_needs_json_unescape(r.as_bytes()) {
-        return Ok(Cow::Borrowed(r));
-    }
-    let mut b = vec![0; r.len()];
-    let n = optb_unescape_json_bytes(r.as_bytes(), &mut b)?;
-    b.truncate(n);
-    Ok(Cow::Owned(p(String::from_utf8(b))?))
+    Ok(
+        match dcl::dag_unesc_owned_ops::<String, V<u8>, _>(&Ops, r.as_bytes())? {
+            Some(s) => Cow::Owned(s),
+            None => Cow::Borrowed(r),
+        },
+    )
 }
 pub struct NdjsonCursor<'a>(pub &'a str, pub JsonCursorCore<'a>);
 fn dsegs<'a>(xs: impl IntoIterator<Item = Seg<'a>>) -> V<dce::DagSegElem<'a>> {
@@ -256,20 +279,11 @@ fn dsegs<'a>(xs: impl IntoIterator<Item = Seg<'a>>) -> V<dce::DagSegElem<'a>> {
 impl dce::DagHashSink for H {
     im!(mut h; hs_bytes(bs: &[u8]) => { h.u(bs); }; hs_u64(v: u64) => { h.u64(v); });
 }
-pub(crate) fn seg_cmp(a: &[Seg<'_>], b: &[Seg<'_>]) -> Ord {
-    dce::dag_seg_cmp_slices(&dsegs(a.iter().copied()), &dsegs(b.iter().copied())).cmp(&0)
-}
-pub(crate) fn seg_hash(segs: &[Seg<'_>], h: &mut H) {
-    dce::dag_seg_hash_into(&dsegs(segs.iter().copied()), h);
-}
 pub(crate) fn seg_fmt<'a>(segs: impl IntoIterator<Item = Seg<'a>>) -> String {
-    let ds = dsegs(segs);
-    let mut b = vec![0; dce::dag_seg_fmt_len(&ds)];
-    let n = dce::dag_seg_fmt_into(&ds, &mut b);
-    b.truncate(n);
-    String::from_utf8(b).unwrap_or_default()
+    dcl::dag_seg_fmt_ops::<String, V<u8>, _>(&Ops, &dsegs(segs))
 }
-type CoreNa = dce::CoreExportNameArena<
+type CoreNa = dcl::CoreNameArenaOps<
+    Ops,
     String,
     V<DagNameEntry>,
     V<u8>,
@@ -279,20 +293,21 @@ type CoreNa = dce::CoreExportNameArena<
 >;
 #[derive(Clone, Debug)]
 pub struct ExportNameArena(CoreNa);
+impl Deref for ExportNameArena {
+    type Target = CoreNa;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 impl Na {
     pub fn new_root() -> Self {
-        Self(CoreNa::new_root(&Ops))
+        Self(CoreNa::new_root(Ops))
     }
     im! {
         a;
-        pub get_by_export_id(id: u64) -> O<u32> => a.0.get_by_export_id(&Ops, id);
-        pub lookup_dotted(d: &str) -> O<u32> => a.0.lookup_dotted(&Ops, d);
-        pub matches_dotted_str(c: u32, e: &str) -> B => a.0.matches_dotted_str(&Ops, c, e);
-        pub in_protected_namespace(c: u32, p_: &str) -> B => a.0.in_protected_namespace(&Ops, c, p_);
-        pub cmp_names(x: u32, y: u32) -> Ord => a.0.cmp_names_i8(&Ops, x, y).cmp(&0);
-        pub(crate) hash_h(c: u32, h: &mut H) => { h.u(&a.0.wire_vec(&Ops, c)); };
-        pub hash_into(c: u32, h: &mut blake3::Hasher) => { h.update(&a.0.wire_vec(&Ops, c)); };
-        pub display(c: u32) -> String => a.0.display_str(&Ops, c);
+        pub cmp_names(x: u32, y: u32) -> Ord => a.0.cmp_names_i8(x, y).cmp(&0);
+        pub(crate) hash_h(c: u32, h: &mut H) => { h.u(&a.0.wire_vec(c)); };
+        pub hash_into(c: u32, h: &mut blake3::Hasher) => { h.update(&a.0.wire_vec(c)); };
     }
 }
 impl Ex {
@@ -336,19 +351,31 @@ impl Ex {
         }
     }
 }
-#[derive(Clone, Debug)]
-pub struct ExportDag(
-    Na,
+type CoreTab = dcl::CoreExportDagTables<
+    Ops,
+    String,
+    Ex,
+    V3,
+    V<Rr>,
     M<u64, (El, B3, u32)>,
     M<u64, (Ex, B3)>,
     M<u32, Ed>,
-    V3,
     M<u32, V3>,
     S3,
-    O<String>,
-    U,
-    B3,
-);
+>;
+#[derive(Clone, Debug)]
+pub struct ExportDag(Na, CoreTab);
+impl Deref for ExportDag {
+    type Target = CoreTab;
+    fn deref(&self) -> &Self::Target {
+        &self.1
+    }
+}
+impl DerefMut for ExportDag {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.1
+    }
+}
 pub(crate) type Bet = (u64, O<u32>);
 pub(crate) use DeclHashMode as Dhm;
 pub(crate) trait EV {
@@ -362,22 +389,29 @@ pub(crate) trait EV {
     fn hn(&self, name: u32, h: &mut H);
     fn cn(&self, a: u32, b: u32) -> Ord;
     fn ed(&self, id: u64) -> O<B3>;
-    fn ln(&self, mut id: u64, mut rem: u64) -> B {
-        if check_level_nat_bound(rem).is_err() {
-            return false;
-        }
-        while rem > 0 {
-            let Some(El::Succ(inner)) = self.lv(id) else {
-                return false;
-            };
-            rem -= 1;
-            id = inner;
-        }
-        self.lv(id) == Some(El::Zero)
+    fn ln(&self, id: u64, rem: u64) -> B {
+        dcl::dag_env_level_matches_nat(&Ew(self), id, rem)
     }
 }
-pub(crate) struct Ew<'a, E: EV + ?Sized>(pub(crate) &'a E);
-impl<E: EV + ?Sized> dce::CoreDagEnvHost<H, String> for Ew<'_, E> {
+impl<E: EV + ?Sized> EV for &E {
+    im! {
+        w;
+        lv(id: u64) -> O<El> => (**w).lv(id);
+        ex(id: u64) -> O<&Ex> => (**w).ex(id);
+        dc(n: u32) -> O<&Ed> => (**w).dc(n);
+        sb(n: u32) -> O<&[u32]> => (**w).sb(n);
+        nm(n: u32, e: &str) -> B => (**w).nm(n, e);
+        lk(d: &str) -> O<u32> => (**w).lk(d);
+        dp(n: u32) -> String => (**w).dp(n);
+        hn(n: u32, h: &mut H) => (**w).hn(n, h);
+        cn(a: u32, b: u32) -> Ord => (**w).cn(a, b);
+        ed(id: u64) -> O<B3> => (**w).ed(id);
+        ln(id: u64, e: u64) -> B => (**w).ln(id, e);
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Ew<E>(pub(crate) E);
+impl<E: EV> dce::CoreDagEnvHost<H, String> for Ew<E> {
     im! {
         w;
         env_lv(id: u64) -> O<El> => w.0.lv(id);
@@ -423,14 +457,14 @@ impl EV for Dag {
         s;
         lv(id: u64) -> O<El> => s.get_level(id);
         ex(id: u64) -> O<&Ex> => s.get_expr(id);
-        dc(n: u32) -> O<&Ed> => s.3.get(&n);
+        dc(n: u32) -> O<&Ed> => s.get_decl(n);
         sb(n: u32) -> O<&[u32]> => s.inductive_siblings(n);
         nm(n: u32, e: &str) -> B => s.0.matches_dotted_str(n, e);
         lk(d: &str) -> O<u32> => s.0.lookup_dotted(d);
         dp(n: u32) -> String => s.0.display(n);
         hn(n: u32, h: &mut H) => s.0.hash_h(n, h);
         cn(a: u32, b: u32) -> Ord => s.0.cmp_names(a, b);
-        ed(id: u64) -> O<B3> => s.2.get(&id).map(|r| r.1);
+        ed(id: u64) -> O<B3> => s.1.expr_digest(id);
         ln(id: u64, e: u64) -> B => s.level_nat_val(id) == Some(e);
     }
 }
@@ -447,64 +481,24 @@ impl<'a, E: EV + ?Sized> DH<'a, E> {
     im! {
         mut s;
         pub(crate) names(ids: &[u32]) => dce::dag_dh_names_core_ops(&Ew(s.0), &mut s.1, ids);
-        pub(crate) expr(id: u64, deps: &mut O<&mut S3>) -> R => {
-            Ok(dce::dag_dh_expr_core_ops::<H, String, _, _, _, V6, S6, S3>(
-                &Ops, &Ew(s.0), &mut s.1, s.2, s.3, id, deps.as_deref_mut(),
-            )?)
-        };
-        pub(crate) opt_expr(v: O<u64>, deps: &mut O<&mut S3>) -> R => {
-            Ok(dce::dag_dh_opt_expr_core_ops::<H, String, _, _, _, V6, S6, S3>(
-                &Ops, &Ew(s.0), &mut s.1, s.2, s.3, v, deps.as_deref_mut(),
-            )?)
-        };
+        pub(crate) expr(id: u64, deps: &mut O<&mut S3>) -> R => Ok(Bdl::dh_expr(&Ops, &Ew(s.0), &mut s.1, s.2, s.3, id, deps.as_deref_mut())?);
+        pub(crate) opt_expr(v: O<u64>, deps: &mut O<&mut S3>) -> R => Ok(Bdl::dh_opt_expr(&Ops, &Ew(s.0), &mut s.1, s.2, s.3, v, deps.as_deref_mut())?);
         pub(crate) header(dom: &str, id: u32, _d: &Ed, deps: &mut O<&mut S3>) -> R => {
-            Ok(dce::dag_dh_header_core_ops::<H, String, _, _, _, V6, S6, S3>(
-                &Ops, &Ew(s.0), &mut s.1, s.2, s.3, dom, id, deps.as_deref_mut(),
-            )?)
+            Ok(Bdl::dh_header(&Ops, &Ew(s.0), &mut s.1, s.2, s.3, dom, id, deps.as_deref_mut())?)
         };
-        pub(crate) full(dom: &str, id: u32, d: &Ed, mode: Dhm) -> R => { s.header(dom, id, d, &mut None)?; s.detail(&d.detail, mode, &mut None) };
+        pub(crate) full(dom: &str, id: u32, d: &Ed, mode: Dhm) -> R => {
+            s.header(dom, id, d, &mut None)?; s.detail(&d.detail, mode, &mut None)
+        };
         pub(crate) detail(det: &DD, mode: Dhm, deps: &mut O<&mut S3>) -> R => {
-            Ok(dce::dag_dh_detail_view_ops::<H, String, _, _, _, _, V6, S6, S3>(
-                &Ops, &Ew(s.0), &mut s.1, s.2, s.3, det.as_core(), &RrView(det), mode, deps.as_deref_mut(),
+            Ok(Bdl::dh_detail(
+                &Ops, &Ew(s.0), &mut s.1, s.2, s.3, det.as_core(), &RrView(det), mode,
+                deps.as_deref_mut(),
             )?)
         };
     }
     pub(crate) fn finish(self) -> B3 {
         self.1.fin()
     }
-}
-pub(crate) fn tdig_env<E: EV + ?Sized>(
-    env: &E,
-    nm: u32,
-    ctx: &mut Ctx,
-    lm: &mut DMap,
-    em: &mut DMap,
-    depth: U,
-    det: B,
-) -> R<(B3, B)> {
-    Ok(dce::dag_tdig_env_core_ops::<
-        H,
-        String,
-        _,
-        _,
-        _,
-        _,
-        V3,
-        V6,
-        S6,
-        S3,
-    >(
-        &Ops,
-        &Ew(env),
-        nm,
-        &mut ctx.visiting,
-        &mut ctx.decl_memo,
-        &mut ctx.authorized,
-        lm,
-        em,
-        depth,
-        det,
-    )?)
 }
 pub(crate) fn tdig_fresh<E: EV + ?Sized>(
     e: &E,
@@ -513,7 +507,7 @@ pub(crate) fn tdig_fresh<E: EV + ?Sized>(
     d: U,
     det: B,
 ) -> R<(B3, B)> {
-    tdig_env(e, id, ctx, &mut M::new(), &mut M::new(), d, det)
+    Ok(Bdl::tdig_fresh(&Ops, &Ew(e), id, ctx, d, det)?)
 }
 struct BeAuth<'a, F>(&'a F);
 impl<F: Fn(u32, &str) -> R> dce::CoreBeAuthHost for BeAuth<'_, F> {
@@ -525,19 +519,11 @@ pub(crate) struct BE<'a, E: EV + ?Sized, F>(pub(crate) &'a E, pub(crate) B, pub(
 impl<'a, E: EV + ?Sized, F: Fn(u32, &str) -> R> BE<'a, E, F> {
     im! {
         s;
-        run(first: BeTask, cap: U) -> R<V<u8>> => {
-            Ok(dce::dag_be_run_core_ops::<H, String, _, _, _, V<BeTask>, V<BeLetNode>, V<u8>>(
-                &Ops, &Ew(s.0), &BeAuth(s.2), s.1, first, cap, 20_000_000,
-            )?)
-        };
-        pub(crate) vlist(t: &Bet, layout: Bl, lets: B) -> R => s.run(BeTask::check_list(t.0, layout, lets), dce::dag_be_initial_cap(false)).map(|_| ());
-        pub(crate) decode(id: u64, layout: Bl) -> R<V<u8>> => s.run(BeTask::decode_list(id, layout), dce::dag_be_initial_cap(true));
+        run(first: BeTask, dec: B) -> R<V<u8>> => Ok(Bdl::be_run(&Ops, &Ew(s.0), &BeAuth(s.2), s.1, first, dec)?);
+        pub(crate) vlist(t: &Bet, layout: Bl, lets: B) -> R => s.run(BeTask::check_list(t.0, layout, lets), false).map(|_| ());
+        pub(crate) decode(id: u64, layout: Bl) -> R<V<u8>> => s.run(BeTask::decode_list(id, layout), true);
     }
 }
-impl_getters!(ExportDag {
-    cref names at 0: Na, cref decls at 3: M<u32, Ed>, ref decl_order at 4: [u32],
-    cref axioms at 6: S3, copy top_level_decl_count at 8: U, copy raw_blake3 at 9: B3,
-});
 struct ExFac;
 impl dce::CoreDagExprFactory<String, Ex, V6, V<Rr>> for ExFac {
     im! {
@@ -571,152 +557,48 @@ impl dce::CoreAuditFlagsHost for Af<'_> {
 }
 impl Dag {
     pub fn new_empty() -> Self {
-        Self(
-            Na::new_root(),
-            M::from([(0, (El::Zero, optb_hash_level_zero(), 0))]),
-            M::new(),
-            M::new(),
-            vec![],
-            M::new(),
-            S::new(),
-            None,
-            0,
-            [0; 32],
-        )
-    }
-    im! {
-        mut d;
-        pub finish_raw_blake3(b3: B3) => d.9 = b3;
-        pub ingest_ndjson_line(raw: &[u8], ln: U) -> R<B> => {
-            Ok(dce::dag_ingest_direct_ops::<H, _, _, _, _, _, _, V6, _, _, _, _, _, _, _, VI, _, _>(
-                &Ops, &ExFac, &mut d.0.0, &mut d.1, &mut d.2, &mut d.3, &mut d.4, &mut d.5, &mut d.6, &mut d.7, &mut d.8, raw, ln,
-            )?)
-        };
+        Self(Na::new_root(), CoreTab::new_empty(Ops))
     }
     pub fn parse_ndjson(raw: &[u8], max_bytes: U) -> R<Self> {
         p(edp::check_ndjson_record_eof(raw, raw.len()))?;
         let mut d = Self::new_empty();
-        let bw: VerifiedDagBuilderWitness = dce::dag_parse_ndjson_direct_ops::<
-            H,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            V6,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            VI,
-            _,
-            _,
-        >(
-            &Ops,
-            &ExFac,
-            &mut d.0 .0,
-            &mut d.1,
-            &mut d.2,
-            &mut d.3,
-            &mut d.4,
-            &mut d.5,
-            &mut d.6,
-            &mut d.7,
-            &mut d.8,
-            raw,
-            max_bytes,
-        )?;
-        d.9 = dce::dag_builder_to_table_witness(&bw)?.raw_blake3();
+        let _bw: VerifiedDagBuilderWitness =
+            Bdl::parse_ndjson(&ExFac, &mut d.0 .0.inner, &mut d.1, raw, max_bytes)?;
         Ok(d)
+    }
+    pub fn ingest_ndjson_line(&mut self, raw: &[u8], ln: U) -> R<B> {
+        Ok(Bdl::ingest_line(
+            &ExFac,
+            &mut self.0 .0.inner,
+            &mut self.1,
+            raw,
+            ln,
+        )?)
+    }
+    pub const fn names(&self) -> &Na {
+        &self.0
     }
     im! {
         s;
-        counts() -> [U; 5] => [s.0.0.entries.len(), s.1.len(), s.2.len(), s.3.len(), s.8];
-        pub get_level(id: u64) -> O<El> => s.1.get(&id).map(|r| r.0);
-        pub level_nat_val(id: u64) -> O<u64> => s.1.get(&id).and_then(|l| dag_lvl_nat(l.2));
-        pub get_expr(id: u64) -> O<&Ex> => s.2.get(&id).map(|r| &r.0);
         pub strip_mdata_id(id: u64) -> R<u64> => Ok(smdata(s, id));
-        pub get_decl(n: u32) -> O<&Ed> => s.3.get(&n);
-        pub get_decl_by_str(n: &str) -> O<&Ed> => s.lk(n).and_then(|k| s.3.get(&k));
-        pub decl_count() -> U => s.3.len();
-        pub inductive_siblings(ty: u32) -> O<&[u32]> => s.5.get(&ty).map(V::as_slice);
-        pub format_version() -> O<&str> => s.7.as_deref();
+        pub get_decl_by_str(n: &str) -> O<&Ed> => s.lk(n).and_then(|k| s.get_decl(k));
         pub expr_merkle_digest(id: u64) -> R<B3> => p(s.ed(id));
-        pub expr_references_const(r: u64, t: &str) -> R<B> => {
-            let mut deps = S::new();
-            cdeps(s, r, false, &mut deps)?;
-            Ok(s.lk(t).is_some_and(|c| deps.contains(&c)))
-        };
-        dec_bytes(ty: O<(u64, B)>, vid: u64, l: Bl, auth: &S3) -> R<V<u8>> => {
-            let chk = |nm, ctx: &str| s.require_authorized_prelude_public(nm, auth, ctx);
-            let ev = BE(s, false, &chk);
-            if let Some((tid, lets)) = ty { ev.vlist(&(tid, None), l, lets)?; }
-            ev.decode(vid, l)
-        };
-        pub decode_bytes_def_with_base(def: &str, l: Bl, auth: &S3) -> R<V<u8>> => {
-            let (_, te, vid) = res_mono(s, def, Ek::Def, E_A)?;
-            s.dec_bytes(Some((te, true)), vid, l, auth)
-        };
+        pub expr_references_const(r: u64, t: &str) -> R<B> => Ok(Bdl::expr_references_const(&Ops, &Ew(s), r, t)?);
+        pub decode_bytes_def_with_base(def: &str, l: Bl, auth: &S3) -> R<V<u8>> => Ok(Bdl::dec_bytes_def(&Ops, &Ew(s), auth, def, l)?);
         pub collect_expr_deps_public(r: u64, out: &mut S3) -> R => cdeps(s, r, false, out);
         pub verify_exact_ast_public(id: u64, exp: &Ast, ec: &'static str) -> R => vast(s, id, exp, ec, 0);
-        pub decode_bytes_expr_public(r: u64, l: Bl, auth: &S3) -> R<V<u8>> => s.dec_bytes(None, r, l, auth);
-        fresh_dig(id: u32) -> R<B3> => Ok(tdig_fresh(s, id, &mut Ctx::new(), 0, false)?.0);
+        pub decode_bytes_expr_public(r: u64, l: Bl, auth: &S3) -> R<V<u8>> => Ok(Bdl::dec_bytes_set(&Ops, &Ew(s), auth, None, r, l)?);
         pub compute_transitive_decl_digest_with_detail(n: u32, ctx: &mut Ctx, d: U) -> R<(B3, B)> => tdig_fresh(s, n, ctx, d, true);
-        pub compute_transitive_decl_digest(n: &str) -> R<B3> => s.fresh_dig(ek(s.lk(n), E_B)?);
-        pub(crate) compute_nested_detail_digest(did: u32) -> R<B3> => {
-            let d = ek(s.3.get(&did), E_B)?;
-            dag_nest_kind(d.kind)?;
-            let (mut lm, mut em) = (M::new(), M::new());
-            let mut dh = DH::new(s, H::raw(&[]), &mut lm, &mut em);
-            dh.full(PINNED_NESTED_DETAIL_DOMAIN, did, d, Dhm::OptB)?;
-            Ok(dh.finish())
-        };
-        pub(crate) is_pinned_lean435_nested_decl(id: u32) -> B => {
-            dag_nest_pin(s.dp(id).as_bytes(), s.fresh_dig(id).ok().zip(s.compute_nested_detail_digest(id).ok()))
-        };
+        pub compute_transitive_decl_digest(n: &str) -> R<B3> => Ok(Bdl::tdig_by_name(&Ops, &Ew(s), n)?);
+        pub(crate) is_pinned_lean435_nested_decl(id: u32) -> B => s.get_decl(id).is_some_and(|d| Bdl::is_pinned_nested(&Ops, &Ew(s), &RrView(&d.detail), id));
         audit_body(raw_len: U, axioms: V<String>, amask: u8, b: &NoStdOptionBBinding) -> R<Ar> => {
             let fver: String = p(s.format_version())?.into();
-            let _tw = dag_meta_ok(fver.as_bytes(), s.counts(), raw_len, b.max_export_bytes, s.9)?;
-            let (mut ctx, mut lm, mut em) = (Ctx::new(), M::new(), M::new());
-            for (dn, exp) in &b.pinned_base_decls {
-                let key = ek(s.lk(dn).filter(|k| s.3.contains_key(k)), E_B)?;
-                let act = tdig_env(s, key, &mut ctx, &mut lm, &mut em, 0, false)?.0;
-                if s.6.contains(&key) { chk_ax(dn.clone(), act, Some(exp))?; } else { dce::dag_check_pinned_base_entry(dn.as_bytes(), &act, exp)?; }
-            }
-            let auth = ctx.authorized;
-            let dids: V3 = s.3.keys().copied().collect();
-            dce::dag_audit_decl_table_ops::<H, String, _, _, _, V<DagDeclAuditRow>, V3, S3>(&Ops, &Ew(s), &Af(s, &b.protected_namespaces), &dids, &auth)?;
-            let (tk, te, _) = res_mono(s, &b.theorem_name, Ek::Thm, E_T)?;
-            let thm = ek(s.3.get(&tk), E_T)?;
-            vast(s, te, &b.expected_statement, E_S, 0)?;
-            let (ttb, mut vb, mut evs) = (s.expr_merkle_digest(te)?, S::new(), vec![te]);
-            for Edf { name, expected } in &b.expected_defs {
-                let key = match expected {
-                    Edv::ExactDefValueAst(ast) => { let (k, _, v) = res_mono(s, name, Ek::Def, E_D)?; vast(s, v, ast, E_D, 0)?; evs.push(v); k }
-                    Edv::ByteListMatchingBlake3 { layout, expected_blake3: eb, expected_len: el } => {
-                        let (k, dte, v) = res_mono(s, name, Ek::Def, E_A)?;
-                        let dec = s.dec_bytes(Some((dte, false)), v, *layout, &auth)?;
-                        dce::dag_check_decoded_artifact_bytes(&dec, *el, eb)?;
-                        k
-                    }
-                };
-                vb.insert(key);
-            }
-            let closed = dce::dag_audit_check_closed_ops::<H, String, _, _, V3, V6, S6, S3>(&Ops, &Ew(s), &evs, &auth, &vb)?;
-            let (thw, aw, bw) = dce::dag_audit_finalize_all(
-                fver.as_bytes(), s.counts(), raw_len, b.max_export_bytes, s.9,
-                thm.name, thm.kind, &thm.level_params, thm.value_expr.is_some(), thm.type_expr, ttb,
-                [b.expected_defs.len(), vb.len(), b.pinned_base_decls.len()], closed, amask,
-            )?;
-            Ok(Ar(
-                bw.raw_blake3(), fver, b.theorem_name.clone(), thw.thm_type_blake3(),
-                aw.decl_count(), aw.top_level_decl_count(), axioms,
-                aw.verified_base_decls(), aw.value_bound_defs(),
-            ))
+            let dids: V3 = s.1.decls.keys().copied().collect();
+            let pins: V<(&str, B3)> = b.pinned_base_decls.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+            Ok(Bdl::audit_body_report(
+                Ops, &Ew(s), &Av, &Af(s, &b.protected_namespaces), b, &pins, &s.1.axioms, fver,
+                axioms, s.1.counts(&s.0 .0.inner), &dids, raw_len, s.1.raw_blake3, amask,
+            )?)
         };
     }
     pub fn require_authorized_prelude_public(&self, nm: u32, auth: &S3, ctx: &str) -> R {
@@ -798,65 +680,30 @@ impl Ast {
         )
     }
 }
-fn chk_ax(nm: String, act: B3, exp: O<&B3>) -> R<(Vpa, u8)> {
-    use dce::DagAxiomPinErr as P;
-    match dce::dag_classify_pinned_axiom(0, nm.as_bytes(), &act, exp) {
-        Ok(bit) => {
-            p(edp::check_axiom_name_and_type_pin_sound(
-                bit != 0,
-                !nm.is_empty(),
-            ))?;
-            Ok((Vpa(nm, act), bit))
-        }
-        Err(P::Forbidden(_)) => Err(oerr(E_F, format!("forbidden axiom `{nm}`"))),
-        Err(P::ForgedDigest(_, _)) => Err(oerr(
-            E_B,
-            format!("forged axiom `{nm}` {}", encode_hex(&act)),
-        )),
-        Err(P::Core(e)) => Err(e.into()),
-    }
-}
 impl Apd {
     pub fn parse_and_pin_axioms(raw: &[u8], max_bytes: U) -> R<Self> {
-        let (dag, mut ctx, mut mask, mut wits) =
-            (Dag::parse_ndjson(raw, max_bytes)?, Ctx::new(), 0u8, vec![]);
-        for &ax in &dag.6 {
-            let (w, bit) = chk_ax(
-                dag.dp(ax),
-                tdig_fresh(&dag, ax, &mut ctx, 0, false)?.0,
-                None,
-            )?;
-            wits.push(w);
-            mask = dag_ax_or(mask, bit);
-        }
-        Ok(Self(dag, ax_mask(mask), wits, mask))
+        let dag = Dag::parse_ndjson(raw, max_bytes)?;
+        let apd = Bdl::pin_all_into_apd(Ops, (), &Ew(&dag), dag.axioms())?;
+        Ok(Self(apd.with_dag(dag)))
     }
     pub fn into_dag(self) -> Dag {
-        self.0
+        self.0.into_dag()
     }
 }
 pub(crate) fn smdata<E: EV + ?Sized>(env: &E, id: u64) -> u64 {
     dce::dag_smdata_core(&Ew(env), id)
 }
 pub(crate) fn cdeps<E: EV + ?Sized>(env: &E, root: u64, lit_t: B, deps: &mut S3) -> R {
-    Ok(dce::dag_cdeps_core::<H, String, _, _, V6, S6, S3>(
-        &Ops,
-        &Ew(env),
-        root,
-        lit_t,
-        deps,
-        10_000_000,
-    )?)
+    Ok(Bdl::cdeps(&Ops, &Ew(env), root, lit_t, deps)?)
 }
 pub(crate) fn vast<E: EV + ?Sized>(env: &E, id: u64, exp: &Ast, ec: &'static str, depth: U) -> R {
     ck!(dce::dag_vast_core(&Ew(env), &Av, id, exp, depth), ec);
     Ok(())
 }
-fn res_mono(dag: &Dag, nm: &str, k: Ek, ec: &'static str) -> R<(u32, u64, u64)> {
-    ek(dce::dag_resolve_mono_env_ops(&Ew(dag), nm, k), ec)
-}
 pub fn audit_option_b_export_nostd(raw: &[u8], b: &NoStdOptionBBinding) -> R<(Dag, Ar)> {
-    let Apd(dag, axioms, _, amask) = Apd::parse_and_pin_axioms(raw, b.max_export_bytes)?;
+    let (dag, axioms, amask) = Apd::parse_and_pin_axioms(raw, b.max_export_bytes)?
+        .0
+        .into_audit_parts();
     let ar = dag.audit_body(raw.len(), axioms, amask, b)?;
     Ok((dag, ar))
 }

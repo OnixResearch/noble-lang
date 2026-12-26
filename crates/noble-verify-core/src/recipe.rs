@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 pub(crate) use crate::option_b_dag::t::*;
 pub(crate) use noble_pcc_elf_core::{
-    blake3_core::blake3_hash_256 as blake3_bytes, tcb_parsers::ssa_ast_recipe_core as sar,
+    blake3_core::blake3_hash_256 as blake3_bytes,
+    tcb_parsers::{dag_cic_link_core as dcl, ssa_ast_recipe_core as sar},
 };
 pub use sar::{E_RECIPE_INVALID_DIGEST, E_RECIPE_STALE_CALLER_CONTRACT};
 pub(crate) trait ErrKey: Sized {
@@ -22,15 +23,7 @@ impl<T, X> ToEk<T> for Result<T, X> {
     }
 }
 pub(crate) fn to_u<E: ErrKey>(v: u64, k: E::K) -> Result<U, E> {
-    U::try_from(v).ek(k)
-}
-pub(crate) trait Hi {
-    fn hi(&self, h: &mut H);
-}
-impl Hi for B3 {
-    fn hi(&self, h: &mut H) {
-        h.u(self);
-    }
+    dcl::recipe_checked_u64_to_usize(v).ek(k)
 }
 macro_rules! wf {
     ($o:expr, $($t:tt)*) => {{ let _ = core::fmt::Write::write_fmt($o, format_args!($($t)*)); }};
@@ -217,13 +210,7 @@ impl H {
         lcss(xs: &[&str]) => s.0.update_str_lpc_slice(xs);
         u64s(vs: &[u64]) => s.0.update_u64_slice(vs);
         u64(v: u64) => s.0.update_u64_le(v);
-    }
-    pub(crate) fn oh<T: Hi>(&mut self, o: O<&T>) -> &mut Self {
-        self.fl(o.is_some());
-        if let Some(v) = o {
-            v.hi(self);
-        }
-        self
+        oh(o: O<&B3>) => dcl::recipe_hash_opt_b3(&mut s.0, o);
     }
     pub(crate) fn fin(&self) -> B3 {
         self.0.finalize()
@@ -236,17 +223,14 @@ pub(crate) fn check_allowed_keys<K: AsRef<str>, E>(
 ) -> Result<(), E> {
     ks.into_iter().try_for_each(|k| {
         let s = k.as_ref();
-        ensure!(ok.contains(&s), err(s));
+        ensure!(dcl::recipe_key_in_allowlist(s.as_bytes(), ok), err(s));
         Ok(())
     })
 }
 define_coded_error!(RecipeError, core_error);
 type R<T = ()> = Result<T, RecipeError>;
-fn re(e: sar::SsaAstRecipeError) -> RecipeError {
-    RecipeError::ke(e.error_code())
-}
 pub fn validate_blake3_hex64(v: &str, _f: &str) -> R {
-    sar::validate_recipe_blake3_hex64(v.as_bytes()).map_err(re)
+    sar::validate_recipe_blake3_hex64(v.as_bytes()).map_err(|e| RecipeError::ke(e.error_code()))
 }
 pub_tup! {
     pub struct RecipeLayerIdentity {
@@ -267,24 +251,12 @@ impl RecipeLayerIdentity {
     }
     pub fn validate(&self) -> R {
         let (a, b, c) = self.tup();
-        let w = sar::verify_recipe_layer_identity_core(a.as_bytes(), b.as_bytes(), c.as_bytes())
-            .map_err(re)?;
-        ck!(w.layer_digests_valid(), E_RECIPE_INVALID_DIGEST);
-        Ok(())
+        dcl::recipe_validate_layer_identity_bytes(a.as_bytes(), b.as_bytes(), c.as_bytes())
+            .map_err(RecipeError::ke)
     }
 }
 pub fn verify_caller_import_compatibility(exp: &str, nc: &RecipeLayerIdentity) -> R {
     let (a, b, c) = nc.tup();
-    let w = sar::verify_recipe_caller_compat_core(
-        exp.as_bytes(),
-        a.as_bytes(),
-        b.as_bytes(),
-        c.as_bytes(),
-    )
-    .map_err(re)?;
-    ck!(
-        w.layer_digests_valid() && w.contract_match(),
-        E_RECIPE_STALE_CALLER_CONTRACT
-    );
-    Ok(())
+    dcl::recipe_verify_caller_compat_bytes(exp.as_bytes(), a.as_bytes(), b.as_bytes(), c.as_bytes())
+        .map_err(RecipeError::ke)
 }

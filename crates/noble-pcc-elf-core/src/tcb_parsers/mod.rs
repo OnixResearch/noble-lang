@@ -8,6 +8,7 @@ pub mod cic_ev_wc_core;
 pub mod cic_kernel_exec_core;
 pub mod cic_typecheck_core;
 pub mod dag_cic_env_core;
+pub mod dag_cic_link_core;
 pub mod elf_so_audit_core;
 pub mod elf_view_core;
 pub mod evidence_admit_core;
