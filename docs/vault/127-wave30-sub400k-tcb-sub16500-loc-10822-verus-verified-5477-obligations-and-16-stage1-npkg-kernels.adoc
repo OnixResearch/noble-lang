@@ -1,0 +1,46 @@
+= Wave 30: Sub-400 KB Unverified TCB (397.7 KB / -80.91%), Sub-16.5K Prod LOC (16,487), 10,822 Verus Verified (5,477 Obligations), 16 Live Stage-1 .nssa TCB Kernels, & 12-Kernel Daemon Gate
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave30, verus, npkg-v3, stage1, tcb, sub-400kb, 10k-verus, pilot-binding, os-roles, execd, ratchet
+:updated: 2026-12-26
+
+== 1. Overview
+
+Wave 30 crossed four historic engineering milestones simultaneously across five strictly disjoint swarm tracks with zero merge conflicts:
+
+1. **Sub-400 KB & Sub-16.5K Unverified Rust TCB (`-80.91%` vs. Baseline):** Collapsed **`-43,559` real code `non_ws_bytes`** (`441,283 -> 397,724` B, **`-80.91%`** vs. `2,083,103` B baseline `7cf777f1`) and **`-1,884` prod LOC** (`18,371 -> 16,487` LOC, **`-47,438` LOC** vs. `63,925` baseline and **`-70,515` LOC / `-81.0%`** vs. Vault #79), while driving `noble-pcc` below **148 KB (`147,651` nws / `6,042` prod LOC)**.
+2. **`10,822` Verus Verified & `5,477/5,477` Named Obligations (`+2,082` Verified, `0` Errors):** Added four new `#![no_std]` Verus cores (`pcc_claim_spec_core`, `pilot_port_res_core`, `dag_cic_env_core`, `roles_ast_wc_core`) bringing `noble-pcc-elf-core` + `noble-pcc-core` to **`10,704` verified** (`+ 118` in `noble-verified-cores` = **`10,822` total, `0` errors**, `200,468` total LOC in `noble-pcc-elf-core`, `83/83` Vermilion modules, **`5,477/5,477`** named production obligations, `1,794` `spec_fns`, `1,861` `pub const`s, `+12` private-field witnesses, `+24 E0451` `compile_fail` proofs). Also fixed `xtask/src/verus_pins.rs` so multiline `where`-clause functions retain their `-> RetType` tokens cleanly in `verus-ast-audit --strict-pin-tokens` (`0` findings).
+3. **16 Live Stage-1 `.nssa` `.npkg` v3 TCB Kernels + 12-Kernel `noble-execd` Gate (`7df0cb0e`):** Added `kernels/verify/tcb_pilot_binding_gate.nssa` and `kernels/verify/tcb_os_roles_gate.nssa` to `Stage1SelfHostedTcbRegistry` (**16 Stage-1 TCB + 3 OS/daemon = 19 live `.npkg` v3 native x86-64 kernels** executing on host silicon under `StrictNpkgV3Only`, zero Rust fallback) and upgraded `ExecdStage1AdmissionGate` from **10 -> 12** live Stage-1 `.nssa` TCB kernels.
+
+== 2. Live Stage-1 `.nssa` `.npkg` v3 Lifting (16 Stage-1 TCB + 3 OS/Daemon Kernels)
+
+* **`kernels/verify/tcb_pilot_binding_gate.nssa` (`7df0cb0e`, 15th Stage-1 TCB kernel):**
+  * `baseline = 5,914 B` (`stack = 1,608 B`) -> `regalloc = 2,719 B` (`stack = 448 B`, **`-54.02%` code / `-72.14%` stack**); `45/45` live silicon vectors covering 4-layer `spec_id`/`contract_id`/`abi_id`/`impl_cert` + pilot-profile digests, host/pkg ISA wire-ID match, verification-tier honesty, `ResidualAssumption` disclosure completeness, ISA capability subset, consumer statement authority, and frozen dossier separation.
+* **`kernels/verify/tcb_os_roles_gate.nssa` (`7df0cb0e`, 16th Stage-1 TCB kernel):**
+  * `baseline = 4,940 B` (`stack = 1,336 B`) -> `regalloc = 2,020 B` (`stack = 336 B`, **`-59.11%` code / `-74.85%` stack**); `41/41` live silicon vectors covering buffers-first ABI arity `1..=4`, linear `World` ownership, volatile/DMA copy-out-validate typestate (zero double-fetch), zero raw-pointer escapes/heap alloc, 16B-aligned `<= 64 KiB` frame, bounded callee/call-depth, linear permit authority binding, and definite-assignment bitmask.
+* **Unified 16-Kernel Silicon E2E & 12-Kernel Daemon Gate:** `stage1_tcb_kernels_live_cutover_e2e` **`15/15` PASS** across all **16 Stage-1 `.nssa` TCB kernels** in one `Stage1SelfHostedTcbRegistry` (incl. `baseline -> regalloc` live atomic W^X hot-swap and 1-bit RX tamper refusals); `stage1_execd_firewall_live_e2e` **`5/5` PASS** verifying the **12-kernel `ExecdStage1AdmissionGate`** (adding `ResourceBoundGate` and `SandboxPolicyGate`).
+
+== 3. Four New Verus `#![no_std]` TCB Cores (`+2,082` Verified, `+12` Tripwires, `+24 E0451`)
+
+1. **`tcb_parsers::pcc_claim_spec_core` (`35040433`, `+421 verified, 0 errors`, `+6 E0451`):**
+   * Proved claim-registry hashing/DFS/join, spec-profile manifest validation & LMS-error classification, base-olean stage mode/hash/compile checks, Option B statement builder framing, and sandbox argv/exit/pin checks (`VerifiedClaimRegistryWitness`, `VerifiedSpecManifestWitness`, `VerifiedStmtBuilderWitness`).
+   * Collapsed `crates/noble-pcc/src/{claim_registry.rs,release/spec_manifest.rs,release/base_olean_stage.rs,release/option_b_stmt_builder.rs,release/option_b_sandbox.rs}`: **`-6,048` nws (`noble-pcc` `153,699 -> 147,651` nws), `-241` LOC (`6,283 -> 6,042` LOC)**.
+2. **`tcb_parsers::pilot_port_res_core` (`a7236590`, `+519 verified, 0 errors`, `+6 E0451`):**
+   * Proved pilot-binding schema/digest/ABI verification, exec-port W^X/I-cache invariants, resource-bound AST/polynomial evaluation & dominance, linked-admission DAG/stack checks, and delta-verify overlay admission (`VerifiedPilotBindingWitness`, `VerifiedExecPortPolicyWitness`, `VerifiedDeltaOverlayWitness`).
+   * Collapsed `crates/noble-verify-core/src/{pilot_binding.rs,ports.rs,resource_bound.rs,linked_admission.rs,lean_kernel_nostd/delta_verify.rs}`: **`-13,055` nws, `-557` LOC**.
+3. **`tcb_parsers::dag_cic_env_core` (`a219928a`, `+538 verified, 0 errors`, `+6 E0451`):**
+   * Proved NDJSON/ExportDag AST/name-arena/level/expr builders, CIC environment/cache/kernel checkpoint helpers, and witness-envelope JSON/BLAKE3 codec (`VerifiedDagBuilderWitness`, `VerifiedCicEnvStateWitness`, `VerifiedEnvelopeCodecWitness`).
+   * Collapsed `crates/noble-verify-core/src/{option_b_dag.rs,lean_kernel_nostd.rs,witness_envelope.rs}`: **`-12,331` nws, `-514` LOC** (+ dead `w_arr` cleanup for `-157` nws / `-10` LOC and `0` compiler warnings).
+4. **`tcb_parsers::roles_ast_wc_core` (`a1b54375`, `+604 verified, 0 errors`, `+6 E0451`):**
+   * Proved `os_roles` / v2 `SwImportId` authority invariants, `.nssa` AST structural checks, Merkle domain framing, and witness-check approval/manifest/CLI verdict logic (`VerifiedOsRolesWitness`, `VerifiedSsaAstStructureWitness`, `VerifiedWitnessApprovalCore`).
+   * Collapsed `crates/noble-ssa-ast/src/{roles.rs,ast.rs,merkle.rs}` + `crates/noble-witness-check/src/{lib.rs,npkg/approval.rs,npkg.rs,option_b.rs}`: **`-13,076` nws, `-578` LOC**.
+
+== 4. Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** Unverified `noble-pcc` claim/spec/stage/stmt/sandbox, `noble-verify-core` pilot/port/resource/linked/delta/DAG/CIC-env/envelope, `noble-ssa-ast` roles/AST/Merkle, and `noble-witness-check` approval/CLI logic lifted onto 4 Verus `#![no_std]` cores (`8,740 -> 10,822` verified); pilot-binding and `os_roles` authority checks lifted into live `.nssa` `.npkg` v3 kernels (`14 -> 16` Stage-1 TCB kernels, `10 -> 12` daemon gate kernels, `19` total live `.npkg` v3 kernels).
+* **Invariant shifted left:** `+12` Gate 17 `TypeTripwire`s (`142 -> 154`), `+24` `compile_fail` proofs (`265 -> 289`; `207/207` doctests in `noble-pcc-elf-core --doc`), and `+1,457` Verus named production obligations (`4,020 -> 5,477`, `1,794` `spec_fns`, `1,861` `consts`, `83/83` Vermilion modules).
+* **Ratchet locked:** `docs/ratchet-ledger.json` & `xtask/src/{hygiene,admission_gate,verify_verus}.rs` tightened (`unverified_tcb <= 399,000` nws / `16,540` LOC, `noble_pcc <= 149,000` nws / `6,100` LOC, `MIN_VERIFIED_COUNT = 10680`, `compile_fail >= 289`, `type_tripwires >= 154`).
+* **Net TCB diff:** **`-43,559` unverified `non_ws_bytes` (`441,283 -> 397,724`, `-80.91%` vs. `7cf777f1` baseline) / `-1,884` prod LOC (`18,371 -> 16,487`, `-47,438` LOC vs. baseline)**, `+2,082` Verus verified, `+24` `compile_fail` proofs, `0/0/0` Vein clones, `0` line-packing violations (`max_code_line=159 <= 160`).
+* **Next highest-leverage target:** Break **`< 360 KB` unverified TCB & `< 15,000` prod LOC** (`12,000+` Verus verified) in Wave 31 and wire all 16 Stage-1 `.nssa` `.npkg` v3 TCB kernels into `noble-execd`'s production admission path.
+
+Upstream Friction: none

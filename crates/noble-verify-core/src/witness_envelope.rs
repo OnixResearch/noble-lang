@@ -190,16 +190,6 @@ impl_json_err_map!(
     WE, dup: E_WITNESS_DUPLICATE_FIELD, depth: E_V, ovf: E_V, syn: E_V,
     miss: E_WITNESS_MISSING_FIELD, unk: E_WITNESS_UNKNOWN_FIELD
 );
-pub(crate) fn w_arr<T>(xs: &[T], o: &mut String, mut f: impl FnMut(&T, &mut String)) {
-    o.push('[');
-    for (i, x) in xs.iter().enumerate() {
-        if i > 0 {
-            o.push(',');
-        }
-        f(x, o);
-    }
-    o.push(']');
-}
 struct Jw<'a>(&'a mut String);
 impl dce::EnvJsonWriteHost for Jw<'_> {
     im! {

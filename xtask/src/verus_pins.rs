@@ -604,6 +604,10 @@ fn collect_inline_contract(
         signature_tail.push(canon(&rem_prefix));
         return Ok((canon(&signature_tail.join("\n")), clauses, param_line));
     }
+    let rem_canon = canon(&remainder);
+    if !rem_canon.is_empty() {
+        signature_tail.push(rem_canon);
+    }
 
     let mut line_index = param_line + 1;
     while line_index < lines.len() {
@@ -833,7 +837,8 @@ fn match_fn_decl_at_line(
     }
 
     // Optional `open\s+|closed\s+`
-    if let Some(after) = match_word_at(chars, i, "open").or_else(|| match_word_at(chars, i, "closed"))
+    if let Some(after) =
+        match_word_at(chars, i, "open").or_else(|| match_word_at(chars, i, "closed"))
     {
         let after_ws = skip_ws(chars, after);
         if after_ws > after {
@@ -1005,7 +1010,10 @@ fn col_on_line(chars: &[char], idx: usize) -> usize {
     col
 }
 
-fn find_inline_mod_block_spans(chars: &[char], mod_name: &str) -> Result<Vec<(usize, usize)>, String> {
+fn find_inline_mod_block_spans(
+    chars: &[char],
+    mod_name: &str,
+) -> Result<Vec<(usize, usize)>, String> {
     let mut spans = Vec::new();
     let n = chars.len();
     let mut i = 0usize;
@@ -1071,7 +1079,9 @@ pub fn extract_function(
             block_spans = find_inline_mod_block_spans(&stripped_chars, type_name)?;
         }
         if block_spans.is_empty() {
-            return Err(format!("impl or inline mod `{type_name}` not found in {rel}"));
+            return Err(format!(
+                "impl or inline mod `{type_name}` not found in {rel}"
+            ));
         }
         let mut collected = Vec::new();
         for (lo, hi) in block_spans {
@@ -1103,8 +1113,7 @@ pub fn extract_function(
     let param_col = col_on_line(&source_chars, param_close);
 
     let attributes = collect_preceding_attributes(&lines, fn_line)?;
-    let (signature_tail, clauses, _) =
-        collect_inline_contract(&lines, param_line, param_col + 1)?;
+    let (signature_tail, clauses, _) = collect_inline_contract(&lines, param_line, param_col + 1)?;
     let fn_head: String = source_chars[m.match_start..=param_close].iter().collect();
     let combined_sig = if signature_tail.is_empty() {
         fn_head
@@ -1300,7 +1309,9 @@ pub fn extract_pub_consts(
                     i += 1;
                 }
                 let Some(semi) = semi_pos else {
-                    return Err(format!("pub const `{name}` in {rel} missing `;` terminator"));
+                    return Err(format!(
+                        "pub const `{name}` in {rel} missing `;` terminator"
+                    ));
                 };
                 let attributes = collect_preceding_attributes(&lines, const_line)?;
                 let decl_raw: String = source_chars[line_start..=semi].iter().collect();
@@ -1383,8 +1394,9 @@ pub fn discover_modules(repo_root: &Path) -> Result<BTreeMap<String, PathBuf>, S
                                                     {
                                                         let name: String =
                                                             chars[name_s..name_e].iter().collect();
-                                                        let resolved =
-                                                            normalize_path(&src_dir.join(&path_str));
+                                                        let resolved = normalize_path(
+                                                            &src_dir.join(&path_str),
+                                                        );
                                                         modules.insert(name, resolved);
                                                         i = semi + 1;
                                                         break;
@@ -1451,10 +1463,7 @@ pub fn discover_modules(repo_root: &Path) -> Result<BTreeMap<String, PathBuf>, S
             continue;
         };
         let parent_dir = parent_path.parent().unwrap_or(&src_dir);
-        let is_mod_rs = parent_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            == Some("mod.rs");
+        let is_mod_rs = parent_path.file_name().and_then(|s| s.to_str()) == Some("mod.rs");
         let parent_stem = parent_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1557,9 +1566,7 @@ pub fn discover_modules(repo_root: &Path) -> Result<BTreeMap<String, PathBuf>, S
                         if after_ws2.len() < rest2.len() {
                             if let Some(name_part) = after_ws2.strip_suffix(';') {
                                 let child_name = name_part.trim();
-                                if !child_name.is_empty()
-                                    && child_name.chars().all(is_ident_cont)
-                                {
+                                if !child_name.is_empty() && child_name.chars().all(is_ident_cont) {
                                     let full_key = format!("{parent_mod}::{child_name}");
                                     if !modules.contains_key(&full_key) {
                                         let candidate = if is_mod_rs {
@@ -1618,13 +1625,24 @@ fn diff_record(pinned: &Value, observed: &Map<String, Value>, fields: &[&str]) -
 }
 
 pub fn load_pins(path: &Path) -> Result<Map<String, Value>, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("cannot read reviewed-property pins `{}`: {e}", path.display()))?;
-    let val: Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("cannot read reviewed-property pins `{}`: {e}", path.display()))?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| format!("reviewed-property pins `{}` is not a JSON object", path.display()))?;
+    let raw = fs::read_to_string(path).map_err(|e| {
+        format!(
+            "cannot read reviewed-property pins `{}`: {e}",
+            path.display()
+        )
+    })?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "cannot read reviewed-property pins `{}`: {e}",
+            path.display()
+        )
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        format!(
+            "reviewed-property pins `{}` is not a JSON object",
+            path.display()
+        )
+    })?;
     let schema = obj.get("schema").and_then(Value::as_str);
     if schema != Some(SCHEMA) {
         return Err(format!(
@@ -1634,9 +1652,7 @@ pub fn load_pins(path: &Path) -> Result<Map<String, Value>, String> {
     }
     for section in ["functions", "spec_fns", "consts"] {
         if !obj.get(section).is_some_and(Value::is_object) {
-            return Err(format!(
-                "reviewed-property pins missing object `{section}`"
-            ));
+            return Err(format!("reviewed-property pins missing object `{section}`"));
         }
     }
     Ok(obj.clone())
@@ -2026,15 +2042,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 required.push(val.clone());
                 i += 2;
             }
-            other if mode == Some(Mode::StripComments) && strip_path.is_none() && !other.starts_with('-') => {
+            other
+                if mode == Some(Mode::StripComments)
+                    && strip_path.is_none()
+                    && !other.starts_with('-') =>
+            {
                 strip_path = Some(PathBuf::from(other));
                 i += 1;
             }
             other => {
-                return Err(format!(
-                    "unknown argument `{other}`\n\n{}",
-                    usage()
-                ));
+                return Err(format!("unknown argument `{other}`\n\n{}", usage()));
             }
         }
     }
@@ -2128,4 +2145,3 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Mode::StripComments => unreachable!(),
     }
 }
-

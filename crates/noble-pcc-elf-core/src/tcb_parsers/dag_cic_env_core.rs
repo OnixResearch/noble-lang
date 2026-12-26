@@ -6047,9 +6047,11 @@ pub struct CoreExportNameArena<S, VE, VB, MK, V3, MS> {
     pub _marker: core::marker::PhantomData<S>,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<S, VE: Clone, VB: Clone, MK: Clone, V3: Clone, MS: Clone> Clone
     for CoreExportNameArena<S, VE, VB, MK, V3, MS>
 {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn clone(&self) -> Self {
         Self {
             entries: self.entries.clone(),
