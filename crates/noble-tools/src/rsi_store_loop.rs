@@ -40,8 +40,9 @@ use noble_embed::spec_hotswap::{
 };
 use noble_embed::stage1_store_boot::{
     admit_stage1_tcb_kernel, encode_stage1_lms_envelope, encode_stage1_nssa_definit,
-    Stage1CallArgs, Stage1DispatchPolicy, Stage1LmsEnvelopeInput, Stage1NssaDefInitInput,
-    Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole,
+    Stage1CallArgs, Stage1DispatchPolicy, Stage1ElfPvhSummary, Stage1LmsEnvelopeInput,
+    Stage1NssaDefInitInput, Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole,
+    E_STAGE1_TCB_INPUT_TOO_LARGE, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
     E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_NSSA_DEFINIT_MAGIC,
 };
 use noble_embed::EmbedError;
@@ -546,6 +547,12 @@ fn eval_spec_oracle(prog: &StoreWorldSsaProgram, vec: &DstVector) -> Result<Eval
     Ok(EvalOutcome { rc, ctx_out })
 }
 
+fn write_u16_le(buf: &mut [u8], off: usize, v: u16) {
+    if let Some(dst) = buf.get_mut(off..off.saturating_add(2)) {
+        dst.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
 fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
     if let Some(dst) = buf.get_mut(off..off.saturating_add(4)) {
         dst.copy_from_slice(&v.to_le_bytes());
@@ -666,6 +673,78 @@ fn make_lms_env_vector(
         io,
         op,
         arg,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ElfPvhPhdrSpec {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+}
+
+fn build_elf64_pvh_image(
+    e_type: u16,
+    e_machine: u16,
+    e_entry: u64,
+    e_phoff: u64,
+    phdrs: &[ElfPvhPhdrSpec],
+    total_len: usize,
+) -> Vec<u8> {
+    let min_len = 64usize
+        .saturating_add(phdrs.len().saturating_mul(56))
+        .max(total_len);
+    let mut img = vec![0u8; min_len];
+    img[0..4].copy_from_slice(b"\x7fELF");
+    img[4] = 2; // ELFCLASS64
+    img[5] = 1; // ELFDATA2LSB
+    img[6] = 1; // EV_CURRENT
+    write_u16_le(&mut img, 16, e_type);
+    write_u16_le(&mut img, 18, e_machine);
+    write_u32_le(&mut img, 20, 1); // EV_CURRENT
+    write_u64_le(&mut img, 24, e_entry);
+    write_u64_le(&mut img, 32, e_phoff);
+    write_u16_le(&mut img, 52, 64); // e_ehsize
+    write_u16_le(&mut img, 54, 56); // e_phentsize
+    write_u16_le(&mut img, 56, phdrs.len() as u16);
+
+    if let Ok(base_off) = usize::try_from(e_phoff) {
+        for (idx, p) in phdrs.iter().enumerate() {
+            let off = base_off.saturating_add(idx.saturating_mul(56));
+            if off.saturating_add(56) <= img.len() {
+                write_u32_le(&mut img, off, p.p_type);
+                write_u32_le(&mut img, off + 4, p.p_flags);
+                write_u64_le(&mut img, off + 8, p.p_offset);
+                write_u64_le(&mut img, off + 16, p.p_vaddr);
+                write_u64_le(&mut img, off + 24, p.p_paddr);
+                write_u64_le(&mut img, off + 32, p.p_filesz);
+                write_u64_le(&mut img, off + 40, p.p_memsz);
+                write_u64_le(&mut img, off + 48, 0x1000);
+            }
+        }
+    }
+    img
+}
+
+fn make_elf_pvh_vector(
+    ctx_len: usize,
+    io_len: usize,
+    elf: &[u8],
+    in_len_override: Option<i64>,
+) -> DstVector {
+    let mut io = vec![0u8; io_len];
+    let copy_len = elf.len().min(io_len);
+    io[..copy_len].copy_from_slice(&elf[..copy_len]);
+    let in_len = in_len_override.unwrap_or_else(|| i64::try_from(elf.len()).unwrap_or(0));
+    DstVector {
+        ctx_init: vec![0u8; ctx_len],
+        io,
+        op: in_len,
+        arg: 0,
     }
 }
 
@@ -861,6 +940,490 @@ fn generate_chaoscontrol_dst_vectors(
             ));
             vectors.push(make_lms_env_vector(ctx_len, io_len, &valid_env, 1, 256));
         }
+        Stage1TcbRole::ElfPvhGate => {
+            const ET_EXEC: u16 = 2;
+            const ET_DYN: u16 = 3;
+            const EM_X86_64: u16 = 62;
+            const EM_AARCH64: u16 = 183;
+            const EM_RISCV: u16 = 243;
+            const PT_LOAD: u32 = 1;
+            const PT_DYNAMIC: u32 = 2;
+            const PT_INTERP: u32 = 3;
+            const PT_GNU_STACK: u32 = 0x6474_e551;
+            const PF_X: u32 = 1;
+            const PF_W: u32 = 2;
+            const PF_R: u32 = 4;
+
+            // 0: Valid multi-segment x86_64 static-PVH ELF64 (3 PT_LOAD + PT_GNU_STACK) -> 0
+            let valid_x86 = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_X86_64,
+                0x0020_0000,
+                64,
+                &[
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_X,
+                        p_offset: 0x180,
+                        p_vaddr: 0x0020_0000,
+                        p_paddr: 0x0020_0000,
+                        p_filesz: 128,
+                        p_memsz: 128,
+                    },
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R,
+                        p_offset: 0x200,
+                        p_vaddr: 0x0020_1000,
+                        p_paddr: 0x0020_1000,
+                        p_filesz: 64,
+                        p_memsz: 64,
+                    },
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_W,
+                        p_offset: 0x240,
+                        p_vaddr: 0x0020_2000,
+                        p_paddr: 0x0020_2000,
+                        p_filesz: 64,
+                        p_memsz: 256,
+                    },
+                    ElfPvhPhdrSpec {
+                        p_type: PT_GNU_STACK,
+                        p_flags: PF_R | PF_W,
+                        p_offset: 0,
+                        p_vaddr: 0,
+                        p_paddr: 0,
+                        p_filesz: 0,
+                        p_memsz: 0,
+                    },
+                ],
+                1024,
+            );
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &valid_x86, None));
+
+            // 1: Valid AArch64 static-PVH ELF64 -> 0
+            let valid_arm = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_AARCH64,
+                0x0040_0000,
+                64,
+                &[
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_X,
+                        p_offset: 0x100,
+                        p_vaddr: 0x0040_0000,
+                        p_paddr: 0x0040_0000,
+                        p_filesz: 64,
+                        p_memsz: 64,
+                    },
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_W,
+                        p_offset: 0x140,
+                        p_vaddr: 0x0040_2000,
+                        p_paddr: 0x0040_2000,
+                        p_filesz: 32,
+                        p_memsz: 128,
+                    },
+                ],
+                512,
+            );
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &valid_arm, None));
+
+            // 2: Valid RISC-V static-PVH ELF64 -> 0
+            let valid_rv = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_RISCV,
+                0x8000_0000,
+                64,
+                &[
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_X,
+                        p_offset: 0x100,
+                        p_vaddr: 0x8000_0000,
+                        p_paddr: 0x8000_0000,
+                        p_filesz: 64,
+                        p_memsz: 64,
+                    },
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R,
+                        p_offset: 0x140,
+                        p_vaddr: 0x8000_1000,
+                        p_paddr: 0x8000_1000,
+                        p_filesz: 32,
+                        p_memsz: 32,
+                    },
+                ],
+                512,
+            );
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &valid_rv, None));
+
+            // 3: Hostile ET_DYN -> 4
+            let mut bad_et_dyn = valid_x86.clone();
+            write_u16_le(&mut bad_et_dyn, 16, ET_DYN);
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_et_dyn, None));
+
+            // 4: Hostile PT_DYNAMIC -> 9
+            let bad_pt_dyn = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_X86_64,
+                0x0020_0000,
+                64,
+                &[
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_X,
+                        p_offset: 0x100,
+                        p_vaddr: 0x0020_0000,
+                        p_paddr: 0x0020_0000,
+                        p_filesz: 64,
+                        p_memsz: 64,
+                    },
+                    ElfPvhPhdrSpec {
+                        p_type: PT_DYNAMIC,
+                        p_flags: PF_R | PF_W,
+                        p_offset: 0x140,
+                        p_vaddr: 0x0020_1000,
+                        p_paddr: 0x0020_1000,
+                        p_filesz: 16,
+                        p_memsz: 16,
+                    },
+                ],
+                512,
+            );
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_pt_dyn, None));
+
+            // 5: Hostile PT_INTERP -> 9
+            let bad_pt_interp = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_X86_64,
+                0x0020_0000,
+                64,
+                &[
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_X,
+                        p_offset: 0x100,
+                        p_vaddr: 0x0020_0000,
+                        p_paddr: 0x0020_0000,
+                        p_filesz: 64,
+                        p_memsz: 64,
+                    },
+                    ElfPvhPhdrSpec {
+                        p_type: PT_INTERP,
+                        p_flags: PF_R,
+                        p_offset: 0x140,
+                        p_vaddr: 0x0020_1000,
+                        p_paddr: 0x0020_1000,
+                        p_filesz: 16,
+                        p_memsz: 16,
+                    },
+                ],
+                512,
+            );
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_pt_interp, None));
+
+            // 6: Hostile W+X PT_LOAD -> 11
+            let bad_wx = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_X86_64,
+                0x0020_0000,
+                64,
+                &[ElfPvhPhdrSpec {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R | PF_W | PF_X,
+                    p_offset: 0x100,
+                    p_vaddr: 0x0020_0000,
+                    p_paddr: 0x0020_0000,
+                    p_filesz: 64,
+                    p_memsz: 64,
+                }],
+                512,
+            );
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_wx, None));
+
+            // 7: Hostile p_paddr != p_vaddr on non-exec PT_LOAD (Invariant #8) -> 12
+            let bad_paddr_nonexec = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_X86_64,
+                0x0020_0000,
+                64,
+                &[
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_X,
+                        p_offset: 0x100,
+                        p_vaddr: 0x0020_0000,
+                        p_paddr: 0x0020_0000,
+                        p_filesz: 64,
+                        p_memsz: 64,
+                    },
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_W,
+                        p_offset: 0x140,
+                        p_vaddr: 0x0030_0000,
+                        p_paddr: 0x0040_0000,
+                        p_filesz: 32,
+                        p_memsz: 64,
+                    },
+                ],
+                512,
+            );
+            vectors.push(make_elf_pvh_vector(
+                ctx_len,
+                io_len,
+                &bad_paddr_nonexec,
+                None,
+            ));
+
+            // 8: Hostile p_paddr != p_vaddr on non-exec PT_LOAD aliasing PF_X physically -> 12
+            let bad_paddr_alias = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_X86_64,
+                0x0020_0000,
+                64,
+                &[
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_X,
+                        p_offset: 0x100,
+                        p_vaddr: 0x0020_0000,
+                        p_paddr: 0x0020_0000,
+                        p_filesz: 64,
+                        p_memsz: 0x1000,
+                    },
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_W,
+                        p_offset: 0x140,
+                        p_vaddr: 0x0040_0000,
+                        p_paddr: 0x0020_0000,
+                        p_filesz: 32,
+                        p_memsz: 64,
+                    },
+                ],
+                512,
+            );
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_paddr_alias, None));
+
+            // 9: Hostile overlapping non-exec PT_LOAD aliasing PF_X (p_paddr == p_vaddr) -> 13
+            let bad_overlap_rx = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_X86_64,
+                0x0020_0000,
+                64,
+                &[
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_X,
+                        p_offset: 0x100,
+                        p_vaddr: 0x0020_0000,
+                        p_paddr: 0x0020_0000,
+                        p_filesz: 64,
+                        p_memsz: 0x2000,
+                    },
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_W,
+                        p_offset: 0x140,
+                        p_vaddr: 0x0020_1000,
+                        p_paddr: 0x0020_1000,
+                        p_filesz: 32,
+                        p_memsz: 0x1000,
+                    },
+                ],
+                512,
+            );
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_overlap_rx, None));
+
+            // 10: Hostile p_filesz > p_memsz -> 10
+            let bad_filesz = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_X86_64,
+                0x0020_0000,
+                64,
+                &[ElfPvhPhdrSpec {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R | PF_X,
+                    p_offset: 0x100,
+                    p_vaddr: 0x0020_0000,
+                    p_paddr: 0x0020_0000,
+                    p_filesz: 128,
+                    p_memsz: 64,
+                }],
+                512,
+            );
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_filesz, None));
+
+            // 11: Hostile p_offset + p_filesz > in_len -> 10
+            let bad_file_oob = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_X86_64,
+                0x0020_0000,
+                64,
+                &[ElfPvhPhdrSpec {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R | PF_X,
+                    p_offset: 0x1e0,
+                    p_vaddr: 0x0020_0000,
+                    p_paddr: 0x0020_0000,
+                    p_filesz: 128,
+                    p_memsz: 128,
+                }],
+                512,
+            );
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_file_oob, None));
+
+            // 12: Hostile missing PF_X PT_LOAD -> 14
+            let bad_no_rx = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_X86_64,
+                0x0020_0000,
+                64,
+                &[ElfPvhPhdrSpec {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R | PF_W,
+                    p_offset: 0x100,
+                    p_vaddr: 0x0020_0000,
+                    p_paddr: 0x0020_0000,
+                    p_filesz: 64,
+                    p_memsz: 64,
+                }],
+                512,
+            );
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_no_rx, None));
+
+            // 13: Hostile bad ELF magic -> 2
+            let mut bad_magic = valid_x86.clone();
+            bad_magic[3] = b'X';
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_magic, None));
+
+            // 14: Hostile bad e_machine (EM_386 = 3) -> 5
+            let mut bad_mach = valid_x86.clone();
+            write_u16_le(&mut bad_mach, 18, 3);
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_mach, None));
+
+            // 15: Hostile truncated in_len = 63 -> 1
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &valid_x86, Some(63)));
+
+            // Additional exhaustive boundary vectors covering error codes 1, 3, 6, 7, 8, 10, 13 & adjacent valid
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &valid_x86, Some(4097)));
+
+            let mut bad_class = valid_x86.clone();
+            bad_class[4] = 1; // ELFCLASS32
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_class, None));
+
+            let mut bad_data = valid_x86.clone();
+            bad_data[5] = 2; // ELFDATA2MSB
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_data, None));
+
+            let mut bad_ehsize = valid_x86.clone();
+            write_u16_le(&mut bad_ehsize, 52, 60);
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_ehsize, None));
+
+            let mut bad_phent = valid_x86.clone();
+            write_u16_le(&mut bad_phent, 54, 32);
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_phent, None));
+
+            let mut bad_phnum0 = valid_x86.clone();
+            write_u16_le(&mut bad_phnum0, 56, 0);
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_phnum0, None));
+
+            let mut bad_phnum17 = valid_x86.clone();
+            write_u16_le(&mut bad_phnum17, 56, 17);
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_phnum17, None));
+
+            let mut bad_phoff_low = valid_x86.clone();
+            write_u64_le(&mut bad_phoff_low, 32, 32);
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_phoff_low, None));
+
+            let mut bad_phoff_oob = valid_x86.clone();
+            write_u64_le(&mut bad_phoff_oob, 32, 992);
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_phoff_oob, None));
+
+            let mut bad_phoff_ovf = valid_x86.clone();
+            write_u64_le(&mut bad_phoff_ovf, 32, u64::MAX - 8);
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_phoff_ovf, None));
+
+            let bad_phys_ovf = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_X86_64,
+                0x0020_0000,
+                64,
+                &[ElfPvhPhdrSpec {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R | PF_X,
+                    p_offset: 0x100,
+                    p_vaddr: u64::MAX - 31,
+                    p_paddr: u64::MAX - 31,
+                    p_filesz: 64,
+                    p_memsz: 64,
+                }],
+                512,
+            );
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_phys_ovf, None));
+
+            // Valid adjacent-but-disjoint PT_LOAD segments (end_0 == paddr_1) + zero-memsz PT_LOAD -> 0
+            let valid_adjacent = build_elf64_pvh_image(
+                ET_EXEC,
+                EM_X86_64,
+                0x0020_0000,
+                64,
+                &[
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_X,
+                        p_offset: 0x180,
+                        p_vaddr: 0x0020_0000,
+                        p_paddr: 0x0020_0000,
+                        p_filesz: 64,
+                        p_memsz: 0x1000,
+                    },
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R | PF_W,
+                        p_offset: 0x1c0,
+                        p_vaddr: 0x0020_1000,
+                        p_paddr: 0x0020_1000,
+                        p_filesz: 32,
+                        p_memsz: 0x1000,
+                    },
+                    ElfPvhPhdrSpec {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R,
+                        p_offset: 0x1e0,
+                        p_vaddr: 0x0020_0000,
+                        p_paddr: 0x0020_0000,
+                        p_filesz: 0,
+                        p_memsz: 0,
+                    },
+                ],
+                512,
+            );
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &valid_adjacent, None));
+
+            // Valid max e_phnum == 16 static-PVH ELF64 -> 0
+            let mut max_phdrs = Vec::with_capacity(16);
+            for idx in 0..16u64 {
+                max_phdrs.push(ElfPvhPhdrSpec {
+                    p_type: PT_LOAD,
+                    p_flags: if idx == 0 { PF_R | PF_X } else { PF_R },
+                    p_offset: 1024 + idx * 16,
+                    p_vaddr: 0x0030_0000 + idx * 0x1000,
+                    p_paddr: 0x0030_0000 + idx * 0x1000,
+                    p_filesz: 16,
+                    p_memsz: 0x1000,
+                });
+            }
+            let valid_max16 =
+                build_elf64_pvh_image(ET_EXEC, EM_X86_64, 0x0030_0000, 64, &max_phdrs, 2048);
+            vectors.push(make_elf_pvh_vector(ctx_len, io_len, &valid_max16, None));
+        }
         Stage1TcbRole::LmsCtRootEq
         | Stage1TcbRole::Blake3Compress
         | Stage1TcbRole::KeccakF1600Perm
@@ -1019,6 +1582,84 @@ fn generate_chaoscontrol_dst_vectors(
                 };
                 vectors.push(make_lms_env_vector(ctx_len, io_len, &input, 0, 256));
             }
+            Stage1TcbRole::ElfPvhGate => {
+                let e_type = if rng.next_usize(7) == 0 { 3u16 } else { 2u16 };
+                let e_machine = match rng.next_usize(4) {
+                    0 => 62u16,
+                    1 => 183u16,
+                    2 => 243u16,
+                    _ => {
+                        if rng.next_usize(3) == 0 {
+                            3u16
+                        } else {
+                            62u16
+                        }
+                    }
+                };
+                let n_segs = 1 + rng.next_usize(5);
+                let mut phdrs = Vec::with_capacity(n_segs);
+                let mut cur_addr = 0x0020_0000u64 + ((rng.next_u64() & 0x0F) << 16);
+                let mut cur_off = 0x200u64;
+                for s in 0..n_segs {
+                    let is_exec_seg = s == 0 && rng.next_usize(8) != 0;
+                    let p_type = if s > 0 && rng.next_usize(12) == 0 {
+                        2u32 // PT_DYNAMIC
+                    } else if s > 0 && rng.next_usize(12) == 0 {
+                        3u32 // PT_INTERP
+                    } else {
+                        1u32 // PT_LOAD
+                    };
+                    let p_flags = if rng.next_usize(10) == 0 {
+                        7u32 // PF_R | PF_W | PF_X (W^X violation)
+                    } else if is_exec_seg {
+                        5u32 // PF_R | PF_X
+                    } else if s % 2 == 1 {
+                        6u32 // PF_R | PF_W
+                    } else {
+                        4u32 // PF_R
+                    };
+                    let fsz = 16 + (rng.next_u64() % 64);
+                    let msz = if rng.next_usize(12) == 0 {
+                        fsz.saturating_sub(8)
+                    } else {
+                        fsz.saturating_add(rng.next_u64() % 0x1000)
+                    };
+                    let vaddr = if s > 0 && rng.next_usize(9) == 0 {
+                        // Force overlap with previous physical segment
+                        cur_addr.saturating_sub(0x800)
+                    } else {
+                        cur_addr
+                    };
+                    let paddr = if rng.next_usize(8) == 0 {
+                        vaddr.saturating_add(0x1000)
+                    } else {
+                        vaddr
+                    };
+                    phdrs.push(ElfPvhPhdrSpec {
+                        p_type,
+                        p_flags,
+                        p_offset: cur_off,
+                        p_vaddr: vaddr,
+                        p_paddr: paddr,
+                        p_filesz: fsz,
+                        p_memsz: msz,
+                    });
+                    cur_addr = cur_addr.saturating_add(0x2000);
+                    cur_off = cur_off.saturating_add(128);
+                }
+                let img_len = (cur_off as usize).max(1024).min(io_len);
+                let mut img =
+                    build_elf64_pvh_image(e_type, e_machine, phdrs[0].p_vaddr, 64, &phdrs, img_len);
+                if rng.next_usize(16) == 0 {
+                    img[0] ^= 0x01;
+                }
+                let in_len_ov = if rng.next_usize(16) == 0 {
+                    Some(32)
+                } else {
+                    None
+                };
+                vectors.push(make_elf_pvh_vector(ctx_len, io_len, &img, in_len_ov));
+            }
             Stage1TcbRole::LmsCtRootEq
             | Stage1TcbRole::Blake3Compress
             | Stage1TcbRole::KeccakF1600Perm
@@ -1046,7 +1687,11 @@ fn generate_chaoscontrol_dst_vectors(
 }
 
 fn synthesize_hostile_nssa_mutant(source: &str) -> Result<String, String> {
-    let patterns: [(&str, &str); 4] = [
+    let patterns: [(&str, &str); 5] = [
+        (
+            "%paddr_ne = i64.ne %p_paddr, %p_vaddr",
+            "%paddr_ne = const 0",
+        ),
         ("%rc = const 0", "%rc = const 1"),
         ("let mut %rc = -44", "let mut %rc = -43"),
         ("i64.ugt ", "i64.uge "),
@@ -2805,4 +3450,99 @@ pub fn run_autonomous_rsi_store_loop(
     write_file_atomic_checked(&receipt_path, &receipt_bytes)?;
 
     Ok(receipt)
+}
+
+/// Admits a CAS-published `elf_pvh_gate` `.npkg` v3 package strictly through Stage 0's
+/// `admit_stage1_tcb_kernel` into a fresh [`Stage1SelfHostedTcbRegistry`] (`StrictNpkgV3Only`,
+/// ZERO Rust fallback), verifies fail-closed unadmitted rejection and `> 4096`-byte input
+/// rejection, and dispatches every `elf_inputs` image on live x86-64 silicon via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_elf_pvh_gate`].
+pub fn dispatch_cas_elf_pvh_gate_batch(
+    store_dir: &Path,
+    npkg_path: &Path,
+    spec_id_hex: &str,
+    elf_inputs: &[&[u8]],
+) -> Result<Vec<Stage1ElfPvhSummary>, String> {
+    let spec_id = decode_hex32_strict(spec_id_hex)
+        .map_err(|e| format!("E_RSI_ELF_PVH_SPEC_ID: invalid spec_id hex: {e}"))?;
+    let npkg_bytes =
+        read_regular_file_bounded(npkg_path, NPKG_MAX_FILE_BYTES, "CAS elf_pvh_gate .npkg")?;
+    let (lean_bin, leanexport_bin) = find_lean_and_export_bins()?;
+    let lean_base = load_or_init_rsi_lean_base(store_dir, &lean_bin, &leanexport_bin)?;
+    let symbol_name = Stage1TcbRole::ElfPvhGate.default_symbol_name();
+
+    let mut stmts = BTreeMap::new();
+    let mut bindings = BTreeMap::new();
+    let mut expected_spec_ids = BTreeMap::new();
+    let (auth, policy) = build_pinned_auth_and_policy(
+        &npkg_bytes,
+        symbol_name,
+        spec_id,
+        &lean_base,
+        &mut stmts,
+        &mut bindings,
+        &mut expected_spec_ids,
+    )?;
+
+    let run_dir = store_dir.join("run");
+    let mut port = NativeStaticElfStage1Port::new(262_144, run_dir);
+    let mut registry = Stage1SelfHostedTcbRegistry::new();
+
+    // 1. Fail-closed before Stage-0 admission (ZERO Rust fallback).
+    match registry.dispatch_stage1_elf_pvh_gate(&port, b"\x7fELF") {
+        Err(e) if e.code == E_STAGE1_TCB_KERNEL_NOT_ADMITTED => {}
+        Err(e) => {
+            return Err(format!(
+                "E_RSI_ELF_PVH_UNADMITTED_ERR: expected {E_STAGE1_TCB_KERNEL_NOT_ADMITTED}, got {}",
+                e.code
+            ));
+        }
+        Ok(_) => {
+            return Err(
+                "E_RSI_ELF_PVH_UNADMITTED_BYPASS: dispatch succeeded before Stage-0 admission"
+                    .to_string(),
+            );
+        }
+    }
+
+    // 2. Admit & install strictly via Stage-0 `admit_stage1_tcb_kernel`.
+    let handle = admit_stage1_tcb_kernel(
+        &mut port,
+        Stage1TcbRole::ElfPvhGate,
+        symbol_name,
+        &npkg_bytes,
+        &auth,
+        &policy,
+    )
+    .map_err(|e| format!("E_RSI_ELF_PVH_ADMIT: {e}"))?;
+    registry
+        .install_verified(handle)
+        .map_err(|e| format!("E_RSI_ELF_PVH_INSTALL: {e}"))?;
+
+    // 3. Fail-closed on oversized (> 4096 B) ELF input.
+    let oversized = vec![0u8; 4097];
+    match registry.dispatch_stage1_elf_pvh_gate(&port, &oversized) {
+        Err(e) if e.code == E_STAGE1_TCB_INPUT_TOO_LARGE => {}
+        Err(e) => {
+            return Err(format!(
+                "E_RSI_ELF_PVH_OVERSIZE_ERR: expected {E_STAGE1_TCB_INPUT_TOO_LARGE}, got {}",
+                e.code
+            ));
+        }
+        Ok(_) => {
+            return Err(
+                "E_RSI_ELF_PVH_OVERSIZE_BYPASS: dispatch accepted > 4096 B input".to_string(),
+            );
+        }
+    }
+
+    // 4. Dispatch every positive/negative ELF64 PVH vector on live x86-64 silicon.
+    let mut out = Vec::with_capacity(elf_inputs.len());
+    for (idx, bytes) in elf_inputs.iter().enumerate() {
+        let summary = registry
+            .dispatch_stage1_elf_pvh_gate(&port, bytes)
+            .map_err(|e| format!("E_RSI_ELF_PVH_DISPATCH: input {idx}: {e}"))?;
+        out.push(summary);
+    }
+    Ok(out)
 }

@@ -1,0 +1,317 @@
+// Stage-1 TCB Boot Gate: Static-PVH ELF64 Header, W^X, Identity-Mapping &
+// Pairwise Physical Non-Overlap Verifier (Invariant #8).
+//
+// Pure first-order Noble SSA (`.nssa`) Stage-1 TCB kernel validating a static-PVH
+// ELF64 image header + program-header table (`<= 4096` B) with strict read-only `%inp`
+// (`@pre readable_const 1 4096`) and zero static hazards.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %out    : u8* ( 512 B, writable; on success [0..8)=pt_load_count,
+//                         [8..16)=rx_load_count, [16..24)=entry_vaddr; zeroed on error)
+//   rsi = %inp    : u8* (4096 B, strictly read-only ELF64 image bytes; never written)
+//   rdx = %in_len : i64 (input byte length, must be in [64, 4096])
+//   rcx = %flags  : i64 (reserved flags; currently unused)
+//   rax = verdict : i64 (0 = VALID static-PVH ELF64, 1..=14 = distinct fail-closed error code)
+//
+// Fail-closed error codes:
+//    0 = VALID static-PVH ELF64
+//    1 = in_len out of bounds (< 64 or > 4096)
+//    2 = bad ELF magic (not "\x7fELF")
+//    3 = bad ELF ident/version (EI_CLASS != 2, EI_DATA != 1, EI_VERSION != 1, or e_version != 1)
+//    4 = bad e_type (must be ET_EXEC == 2; rejects ET_DYN == 3)
+//    5 = bad e_machine (must be EM_X86_64=62, EM_AARCH64=183, or EM_RISCV=243)
+//    6 = bad header geometry (e_ehsize != 64 or e_phentsize != 56)
+//    7 = bad e_phnum (must satisfy 1 <= e_phnum <= 16)
+//    8 = PHDR table out of bounds or overflow (e_phoff < 64 or e_phoff + e_phnum * 56 > in_len)
+//    9 = forbidden program header (PT_DYNAMIC == 2 or PT_INTERP == 3)
+//   10 = PT_LOAD extent violation (p_filesz > p_memsz, file/phys u64 overflow, or file range > in_len)
+//   11 = PT_LOAD W^X violation ((p_flags & (PF_W | PF_X)) == (PF_W | PF_X))
+//   12 = PT_LOAD identity-mapping violation (p_paddr != p_vaddr; Invariant #8)
+//   13 = PT_LOAD pairwise physical overlap across segments with p_memsz > 0 (Invariant #8)
+//   14 = missing executable segment (zero PF_X PT_LOAD segments)
+@pre writable_const 0 512
+@pre readable_const 1 4096
+fn tcb_elf_pvh_gate(buf.u8 %out, buf.u8 %inp, %in_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c56 = const 56
+  %c62 = const 62
+  %c64 = const 64
+  %c183 = const 183
+  %c243 = const 243
+  %c4096 = const 4096
+  %elf_magic = const 0x464c457f
+
+  let mut %err = 0
+  let mut %out_pt_load = 0
+  let mut %out_rx_load = 0
+  let mut %out_entry = 0
+
+  %len_lt64 = i64.ult %in_len, %c64
+  %len_gt4k = i64.ugt %in_len, %c4096
+  %len_bad = i64.or %len_lt64, %len_gt4k
+  if %len_bad {
+    %err = const 1
+  } else {
+    // Load ELF64 fixed header fields from strictly read-only %inp[0..64).
+    %magic = buf.load.u32 %inp, %c0
+    %ei_class = buf.load.u8 %inp, %c4
+    %ei_data = buf.load.u8 %inp, %c5
+    %ei_ver = buf.load.u8 %inp, %c6
+    %e_type = buf.load.u16 %inp, %c16
+    %e_machine = buf.load.u16 %inp, 18
+    %e_version = buf.load.u32 %inp, 20
+    %e_entry = buf.load.u64 %inp, 24
+    %e_phoff = buf.load.u64 %inp, 32
+    %e_ehsize = buf.load.u16 %inp, 52
+    %e_phentsize = buf.load.u16 %inp, 54
+    %e_phnum = buf.load.u16 %inp, 56
+
+    // Check 2: ELF magic \x7fELF
+    %bad_magic = i64.ne %magic, %elf_magic
+
+    // Check 3: ELFCLASS64 (2), ELFDATA2LSB (1), EV_CURRENT (1)
+    %bad_class = i64.ne %ei_class, %c2
+    %bad_data = i64.ne %ei_data, %c1
+    %bad_eiver = i64.ne %ei_ver, %c1
+    %bad_ever = i64.ne %e_version, %c1
+    %bad_id0 = i64.or %bad_class, %bad_data
+    %bad_id1 = i64.or %bad_eiver, %bad_ever
+    %bad_ident = i64.or %bad_id0, %bad_id1
+
+    // Check 4: ET_EXEC (2) strictly (rejects ET_DYN=3)
+    %bad_type = i64.ne %e_type, %c2
+
+    // Check 5: EM_X86_64 (62) | EM_AARCH64 (183) | EM_RISCV (243)
+    %is_x86 = i64.eq %e_machine, %c62
+    %is_arm = i64.eq %e_machine, %c183
+    %is_rv = i64.eq %e_machine, %c243
+    %mach_ok0 = i64.or %is_x86, %is_arm
+    %mach_ok = i64.or %mach_ok0, %is_rv
+    %bad_machine = i64.eq %mach_ok, %c0
+
+    // Check 6: e_ehsize == 64 && e_phentsize == 56
+    %bad_ehsize = i64.ne %e_ehsize, %c64
+    %bad_phent = i64.ne %e_phentsize, %c56
+    %bad_geom = i64.or %bad_ehsize, %bad_phent
+
+    // Check 7: 1 <= e_phnum <= 16
+    %phnum_zero = i64.eq %e_phnum, %c0
+    %phnum_over = i64.ugt %e_phnum, %c16
+    %bad_phnum = i64.or %phnum_zero, %phnum_over
+
+    // Check 8: PHDR table [e_phoff, e_phoff + e_phnum * 56) inside [64, in_len] (overflow-safe)
+    %ph_x64 = i64.shl %e_phnum, %c6
+    %ph_x8 = i64.shl %e_phnum, %c3
+    %ph_bytes = i64.sub %ph_x64, %ph_x8
+    %ph_end = i64.add %e_phoff, %ph_bytes
+    %ph_lt_hdr = i64.ult %e_phoff, %c64
+    %ph_ovf = i64.ult %ph_end, %e_phoff
+    %ph_oob = i64.ugt %ph_end, %in_len
+    %bad_ph0 = i64.or %ph_lt_hdr, %ph_ovf
+    %bad_ph_bounds = i64.or %bad_ph0, %ph_oob
+
+    // Priority-encoded header verdict (2 highest .. 8 lowest)
+    if %bad_ph_bounds {
+      %err = const 8
+    } else {
+    }
+    if %bad_phnum {
+      %err = const 7
+    } else {
+    }
+    if %bad_geom {
+      %err = const 6
+    } else {
+    }
+    if %bad_machine {
+      %err = const 5
+    } else {
+    }
+    if %bad_type {
+      %err = const 4
+    } else {
+    }
+    if %bad_ident {
+      %err = const 3
+    } else {
+    }
+    if %bad_magic {
+      %err = const 2
+    } else {
+    }
+
+    %hdr_ok = i64.eq %err, %c0
+    if %hdr_ok {
+      let mut %pt_load_count = 0
+      let mut %rx_load_count = 0
+
+      // Pass 1: Scan every Elf64_Phdr for forbidden types, bounds, W^X, and p_paddr == p_vaddr.
+      for %i in 0..%e_phnum {
+        %i_x64 = i64.shl %i, %c6
+        %i_x8 = i64.shl %i, %c3
+        %i_x56 = i64.sub %i_x64, %i_x8
+        %ph_off = i64.add %e_phoff, %i_x56
+
+        %p_type = buf.load.u32 %inp, %ph_off
+        %is_dyn = i64.eq %p_type, %c2
+        %is_interp = i64.eq %p_type, %c3
+        %is_forbidden_pt = i64.or %is_dyn, %is_interp
+        if %is_forbidden_pt {
+          %err = const 9
+        } else {
+          %is_load = i64.eq %p_type, %c1
+          if %is_load {
+            %off_flags = i64.add %ph_off, %c4
+            %off_poff = i64.add %ph_off, %c8
+            %off_vaddr = i64.add %ph_off, %c16
+            %off_paddr = i64.add %ph_off, %c24
+            %off_filesz = i64.add %ph_off, %c32
+            %off_memsz = i64.add %ph_off, %c40
+
+            %p_flags = buf.load.u32 %inp, %off_flags
+            %p_offset = buf.load.u64 %inp, %off_poff
+            %p_vaddr = buf.load.u64 %inp, %off_vaddr
+            %p_paddr = buf.load.u64 %inp, %off_paddr
+            %p_filesz = buf.load.u64 %inp, %off_filesz
+            %p_memsz = buf.load.u64 %inp, %off_memsz
+
+            // Check 10: p_filesz <= p_memsz, p_offset + p_filesz <= in_len (overflow-safe),
+            // and p_paddr + p_memsz overflow-safe.
+            %fsz_gt_msz = i64.ugt %p_filesz, %p_memsz
+            %file_end = i64.add %p_offset, %p_filesz
+            %file_ovf = i64.ult %file_end, %p_offset
+            %file_oob = i64.ugt %file_end, %in_len
+            %phys_end = i64.add %p_paddr, %p_memsz
+            %phys_ovf = i64.ult %phys_end, %p_paddr
+            %b10_0 = i64.or %fsz_gt_msz, %file_ovf
+            %b10_1 = i64.or %file_oob, %phys_ovf
+            %bad_seg_bounds = i64.or %b10_0, %b10_1
+
+            // Check 11: W^X clean ((p_flags & (PF_W | PF_X)) != (PF_W | PF_X))
+            %wx_bits = i64.and %p_flags, %c3
+            %bad_wx = i64.eq %wx_bits, %c3
+
+            // Check 12: p_paddr == p_vaddr on EVERY PT_LOAD (Invariant #8)
+            %paddr_ne = i64.ne %p_paddr, %p_vaddr
+
+            if %bad_seg_bounds {
+              %err = const 10
+            } else {
+              if %bad_wx {
+                %err = const 11
+              } else {
+                if %paddr_ne {
+                  %err = const 12
+                } else {
+                  %pt_load_count = i64.add %pt_load_count, %c1
+                  %is_exec = i64.and %p_flags, %c1
+                  %has_x = i64.ne %is_exec, %c0
+                  if %has_x {
+                    %rx_load_count = i64.add %rx_load_count, %c1
+                  } else {
+                  }
+                }
+              }
+            }
+          } else {
+          }
+        }
+        %p1_fail = i64.ne %err, %c0
+        break_if %p1_fail
+      }
+
+      // Pass 2: Pairwise physical non-overlap across all PT_LOAD segments with p_memsz > 0.
+      %p1_ok = i64.eq %err, %c0
+      if %p1_ok {
+        for %i2 in 0..%e_phnum {
+          %i2_x64 = i64.shl %i2, %c6
+          %i2_x8 = i64.shl %i2, %c3
+          %i2_x56 = i64.sub %i2_x64, %i2_x8
+          %pi_off = i64.add %e_phoff, %i2_x56
+          %pi_type = buf.load.u32 %inp, %pi_off
+          %pi_is_load = i64.eq %pi_type, %c1
+          if %pi_is_load {
+            %pi_paddr_off = i64.add %pi_off, %c24
+            %pi_memsz_off = i64.add %pi_off, %c40
+            %pi_paddr = buf.load.u64 %inp, %pi_paddr_off
+            %pi_memsz = buf.load.u64 %inp, %pi_memsz_off
+            %pi_nz = i64.ne %pi_memsz, %c0
+            if %pi_nz {
+              %pi_end = i64.add %pi_paddr, %pi_memsz
+              for %j in 0..%e_phnum {
+                %j_gt_i = i64.ugt %j, %i2
+                if %j_gt_i {
+                  %j_x64 = i64.shl %j, %c6
+                  %j_x8 = i64.shl %j, %c3
+                  %j_x56 = i64.sub %j_x64, %j_x8
+                  %pj_off = i64.add %e_phoff, %j_x56
+                  %pj_type = buf.load.u32 %inp, %pj_off
+                  %pj_is_load = i64.eq %pj_type, %c1
+                  if %pj_is_load {
+                    %pj_paddr_off = i64.add %pj_off, %c24
+                    %pj_memsz_off = i64.add %pj_off, %c40
+                    %pj_paddr = buf.load.u64 %inp, %pj_paddr_off
+                    %pj_memsz = buf.load.u64 %inp, %pj_memsz_off
+                    %pj_nz = i64.ne %pj_memsz, %c0
+                    if %pj_nz {
+                      %pj_end = i64.add %pj_paddr, %pj_memsz
+                      %i_before_j = i64.ule %pi_end, %pj_paddr
+                      %j_before_i = i64.ule %pj_end, %pi_paddr
+                      %disjoint = i64.or %i_before_j, %j_before_i
+                      %overlaps = i64.eq %disjoint, %c0
+                      if %overlaps {
+                        %err = const 13
+                      } else {
+                      }
+                    } else {
+                    }
+                  } else {
+                  }
+                } else {
+                }
+                %inner_fail = i64.ne %err, %c0
+                break_if %inner_fail
+              }
+            } else {
+            }
+          } else {
+          }
+          %outer_fail = i64.ne %err, %c0
+          break_if %outer_fail
+        }
+
+        // Check 14: at least one PF_X PT_LOAD segment.
+        %p2_ok = i64.eq %err, %c0
+        if %p2_ok {
+          %no_rx = i64.eq %rx_load_count, %c0
+          if %no_rx {
+            %err = const 14
+          } else {
+            %out_pt_load = copy %pt_load_count
+            %out_rx_load = copy %rx_load_count
+            %out_entry = copy %e_entry
+          }
+        } else {
+        }
+      } else {
+      }
+    } else {
+    }
+  }
+
+  buf.store.u64 %out, %c0, %out_pt_load
+  buf.store.u64 %out, %c8, %out_rx_load
+  buf.store.u64 %out, %c16, %out_entry
+  ret %err
+}

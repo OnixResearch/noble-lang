@@ -3,8 +3,8 @@
 //!
 //! Boots formally proved Stage-1 `.nssa` TCB kernels (`lms_ct_root_eq`, `blake3_compress`,
 //! `keccak_f1600_perm`, `npkg_v3_header_check`, `nld1_header_check`, `cic_policy_gate`,
-//! `lms_envelope_gate`, `nssa_definit_gate`, `utf8_validate`) strictly from `.npkg` v3 packages
-//! admitted and RX-sealed through Stage 0's single audited
+//! `lms_envelope_gate`, `nssa_definit_gate`, `utf8_validate`, `elf_pvh_gate`) strictly from
+//! `.npkg` v3 packages admitted and RX-sealed through Stage 0's single audited
 //! [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
 //! [`crate::npkg_v3::seal_admitted_npkg_v3_rx`] funnels.
 //!
@@ -97,11 +97,12 @@ pub enum Stage1TcbRole {
     LmsEnvelopeGate,
     NssaDefInitGate,
     Utf8Validate,
+    ElfPvhGate,
 }
 
 impl Stage1TcbRole {
     /// Exhaustive list of all Stage-1 TCB kernel roles.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::LmsCtRootEq,
         Self::Blake3Compress,
         Self::KeccakF1600Perm,
@@ -111,6 +112,7 @@ impl Stage1TcbRole {
         Self::LmsEnvelopeGate,
         Self::NssaDefInitGate,
         Self::Utf8Validate,
+        Self::ElfPvhGate,
     ];
 
     /// Canonical Verus `stage1_boot_core` role id in `1..=5`.
@@ -120,7 +122,8 @@ impl Stage1TcbRole {
             | Self::LmsCtRootEq
             | Self::Blake3Compress
             | Self::KeccakF1600Perm
-            | Self::Utf8Validate => 1,
+            | Self::Utf8Validate
+            | Self::ElfPvhGate => 1,
             Self::Nld1HeaderCheck => 2,
             Self::CicPolicyGate => 3,
             Self::LmsEnvelopeGate => 4,
@@ -140,6 +143,7 @@ impl Stage1TcbRole {
             Self::LmsEnvelopeGate => "lms_envelope_gate",
             Self::NssaDefInitGate => "nssa_definit_gate",
             Self::Utf8Validate => "utf8_validate",
+            Self::ElfPvhGate => "elf_pvh_gate",
         }
     }
 
@@ -155,6 +159,7 @@ impl Stage1TcbRole {
             Self::LmsEnvelopeGate => "lms_envelope_gate_exec",
             Self::NssaDefInitGate => "nssa_definit_gate_exec",
             Self::Utf8Validate => "utf8_validate_exec",
+            Self::ElfPvhGate => "elf_pvh_gate_exec",
         }
     }
 }
@@ -252,6 +257,23 @@ pub fn encode_stage1_nssa_definit(
     out[72..80].copy_from_slice(&max_nesting_depth.to_le_bytes());
     out[80..88].copy_from_slice(&stmt_after_ret_flag.to_le_bytes());
     out
+}
+
+/// Structured static-PVH ELF64 verdict decoded from `%out[0..24)` of the Stage-1
+/// `tcb_elf_pvh_gate` `.nssa` kernel via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_elf_pvh_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1ElfPvhSummary {
+    pub status: i64,
+    pub pt_load_count: u64,
+    pub rx_load_count: u64,
+    pub entry_vaddr: u64,
+}
+
+impl Stage1ElfPvhSummary {
+    pub const fn is_valid(&self) -> bool {
+        self.status == 0
+    }
 }
 
 impl fmt::Display for Stage1TcbRole {
@@ -1252,6 +1274,57 @@ impl Stage1SelfHostedTcbRegistry {
     ) -> Result<(i64, u64, u64), EmbedError> {
         let frame = encode_stage1_nssa_definit(input);
         self.dispatch_fixed_frame_512(Stage1TcbRole::NssaDefInitGate, port, &frame)
+    }
+
+    /// Dispatches the Stage-0-admitted `ElfPvhGate` `.nssa` kernel (`tcb_elf_pvh_gate`)
+    /// over a static-PVH ELF64 image buffer (`<= 4096` bytes) strictly under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback, routed through Verus
+    /// `stage1_boot_core`).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted
+    /// or [`E_STAGE1_TCB_INPUT_TOO_LARGE`] if `elf_bytes.len() > 4096`, verifies read-only `%inp`
+    /// immutability after sealed RX execution, and returns [`Stage1ElfPvhSummary`] decoded from
+    /// `%out[0..24)` (`pt_load_count`, `rx_load_count`, `entry_vaddr`).
+    pub fn dispatch_stage1_elf_pvh_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        elf_bytes: &[u8],
+    ) -> Result<Stage1ElfPvhSummary, EmbedError> {
+        let _ = self.lookup_verified(Stage1TcbRole::ElfPvhGate)?;
+        if elf_bytes.len() > STAGE1_WIRE_IO_MAX_BYTES {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_INPUT_TOO_LARGE,
+                format!(
+                    "Stage-1 {} input length {} exceeds {} bytes",
+                    Stage1TcbRole::ElfPvhGate,
+                    elf_bytes.len(),
+                    STAGE1_WIRE_IO_MAX_BYTES
+                ),
+            ));
+        }
+        let in_len_i64 = i64::try_from(elf_bytes.len()).map_err(|_| {
+            EmbedError::new(
+                E_STAGE1_TCB_INPUT_TOO_LARGE,
+                format!("Stage-1 {} length overflow", Stage1TcbRole::ElfPvhGate),
+            )
+        })?;
+        let mut out = [0u8; 512];
+        let mut inp = vec![0u8; STAGE1_WIRE_IO_MAX_BYTES];
+        inp[..elf_bytes.len()].copy_from_slice(elf_bytes);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len_i64,
+            arg: 0,
+        };
+        let status = self.execute_admitted_4arg(Stage1TcbRole::ElfPvhGate, port, &mut args)?;
+        verify_stage1_io_immutable(&inp, elf_bytes)?;
+        Ok(Stage1ElfPvhSummary {
+            status,
+            pt_load_count: decode_stage1_ctx_u64_le(&out, 0)?,
+            rx_load_count: decode_stage1_ctx_u64_le(&out, 8)?,
+            entry_vaddr: decode_stage1_ctx_u64_le(&out, 16)?,
+        })
     }
 }
 
