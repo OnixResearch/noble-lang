@@ -66,22 +66,6 @@ impl HashBuf {
             }
         }
     }
-    pub(crate) fn kv_map<V: AsRef<[u8]>>(
-        &mut self,
-        m: &std::collections::BTreeMap<String, V>,
-        z: bool,
-    ) {
-        for (k, v) in m {
-            self.cstr(k);
-            self.raw(v.as_ref());
-            if z {
-                self.raw(&[0]);
-            }
-        }
-    }
-    pub(crate) fn bytes(self) -> [u8; 32] {
-        *self.0.finalize().as_bytes()
-    }
     pub(crate) fn hex(self) -> String {
         self.0.finalize().to_hex().to_string()
     }

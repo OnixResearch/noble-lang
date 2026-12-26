@@ -6396,82 +6396,13 @@ pub fn wc_receipt_verify_and_format_core(
     Ok((aw.all_pins_supplied(), aw.lms_authenticated(), n))
 }
 
-/// Minimal `#![no_std]` callee stack/depth view trait for StoreWorld AST bounds.
+/// Computes maximum callee call-stack slot requirement directly over callee slices.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub trait CoreCalleeStackView {
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn callee_idx_core(&self) -> usize;
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn callee_stack_core(&self) -> usize;
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn callee_depth_core(&self) -> usize;
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<S, B> CoreCalleeStackView for CoreResolvedBuiltinCallee<S, B> {
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn callee_idx_core(&self) -> usize {
-        self.callee_idx
-    }
-
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn callee_stack_core(&self) -> usize {
-        self.static_stack_bytes
-    }
-
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn callee_depth_core(&self) -> usize {
-        0usize
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<S, B, E> CoreCalleeStackView for CoreResolvedSwCallee<S, B, E> {
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn callee_idx_core(&self) -> usize {
-        self.callee_idx
-    }
-
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn callee_stack_core(&self) -> usize {
-        self.static_stack_bytes
-    }
-
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn callee_depth_core(&self) -> usize {
-        self.depth
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<S, B, E> CoreCalleeStackView for CoreResolvedSwImport<S, B, E> {
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn callee_idx_core(&self) -> usize {
-        self.callee_idx
-    }
-
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn callee_stack_core(&self) -> usize {
-        self.static_stack_bytes
-    }
-
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn callee_depth_core(&self) -> usize {
-        self.depth
-    }
-}
-
-/// Computes maximum callee call-stack slot requirement directly over generic callee slices.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub fn compute_max_callee_stack_views_core<
-    Rbc: CoreCalleeStackView,
-    Rsc: CoreCalleeStackView,
-    Rsi: CoreCalleeStackView,
->(
+pub fn compute_max_callee_stack_views_core<S, B, E>(
     calls: &[(bool, usize)],
-    builtins: &[Rbc],
-    sw_callees: &[Rsc],
-    sw_imports: &[Rsi],
+    builtins: &[CoreResolvedBuiltinCallee<S, B>],
+    sw_callees: &[CoreResolvedSwCallee<S, B, E>],
+    sw_imports: &[CoreResolvedSwImport<S, B, E>],
 ) -> usize {
     let mut best: usize = 0usize;
     let mut i: usize = 0usize;
@@ -6495,8 +6426,8 @@ pub fn compute_max_callee_stack_views_core<
                 )
             )]
             while j < builtins.len() {
-                if builtins[j].callee_idx_core() == target_idx {
-                    found_stack = Some(builtins[j].callee_stack_core());
+                if builtins[j].callee_idx == target_idx {
+                    found_stack = Some(builtins[j].static_stack_bytes);
                     break;
                 }
                 j = j + 1usize;
@@ -6511,8 +6442,8 @@ pub fn compute_max_callee_stack_views_core<
                 )
             )]
             while j < sw_callees.len() {
-                if sw_callees[j].callee_idx_core() == target_idx {
-                    found_stack = Some(sw_callees[j].callee_stack_core());
+                if sw_callees[j].callee_idx == target_idx {
+                    found_stack = Some(sw_callees[j].static_stack_bytes);
                     break;
                 }
                 j = j + 1usize;
@@ -6527,8 +6458,8 @@ pub fn compute_max_callee_stack_views_core<
                     )
                 )]
                 while k < sw_imports.len() {
-                    if sw_imports[k].callee_idx_core() == target_idx {
-                        found_stack = Some(sw_imports[k].callee_stack_core());
+                    if sw_imports[k].callee_idx == target_idx {
+                        found_stack = Some(sw_imports[k].static_stack_bytes);
                         break;
                     }
                     k = k + 1usize;
@@ -6548,9 +6479,9 @@ pub fn compute_max_callee_stack_views_core<
 
 /// Computes maximum callee call depth over `sw_callees` and `sw_imports`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub fn compute_max_callee_depth_views_core<Rsc: CoreCalleeStackView, Rsi: CoreCalleeStackView>(
-    sw_callees: &[Rsc],
-    sw_imports: &[Rsi],
+pub fn compute_max_callee_depth_views_core<S, B, E>(
+    sw_callees: &[CoreResolvedSwCallee<S, B, E>],
+    sw_imports: &[CoreResolvedSwImport<S, B, E>],
 ) -> usize {
     let mut best: usize = 0usize;
     let mut i: usize = 0usize;
@@ -6562,7 +6493,7 @@ pub fn compute_max_callee_depth_views_core<Rsc: CoreCalleeStackView, Rsi: CoreCa
         )
     )]
     while i < sw_callees.len() {
-        let d = sw_callees[i].callee_depth_core();
+        let d = sw_callees[i].depth;
         if d > best {
             best = d;
         }
@@ -6577,7 +6508,7 @@ pub fn compute_max_callee_depth_views_core<Rsc: CoreCalleeStackView, Rsi: CoreCa
         )
     )]
     while j < sw_imports.len() {
-        let d = sw_imports[j].callee_depth_core();
+        let d = sw_imports[j].depth;
         if d > best {
             best = d;
         }
@@ -6586,19 +6517,15 @@ pub fn compute_max_callee_depth_views_core<Rsc: CoreCalleeStackView, Rsi: CoreCa
     best
 }
 
-/// Evaluates `static_stack_bound_bytes` directly from scanned body metrics and generic callee slices.
+/// Evaluates `static_stack_bound_bytes` directly from scanned body metrics and callee slices.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub fn eval_ssa_prog_stack_bound_direct_core<
-    Rbc: CoreCalleeStackView,
-    Rsc: CoreCalleeStackView,
-    Rsi: CoreCalleeStackView,
->(
+pub fn eval_ssa_prog_stack_bound_direct_core<S, B, E>(
     hdr: [usize; 4],
     stmt_c: usize,
     calls: &[(bool, usize)],
-    cs: &[Rbc],
-    sc: &[Rsc],
-    si: &[Rsi],
+    cs: &[CoreResolvedBuiltinCallee<S, B>],
+    sc: &[CoreResolvedSwCallee<S, B, E>],
+    si: &[CoreResolvedSwImport<S, B, E>],
 ) -> usize {
     let mc = compute_max_callee_stack_views_core(calls, cs, sc, si);
     let md = compute_max_callee_depth_views_core(sc, si);
@@ -6610,11 +6537,11 @@ pub fn eval_ssa_prog_stack_bound_direct_core<
     }
 }
 
-/// Evaluates program call depth directly over generic callee slices.
+/// Evaluates program call depth directly over callee slices.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub fn eval_ssa_prog_depth_views_core<Rsc: CoreCalleeStackView, Rsi: CoreCalleeStackView>(
-    sc: &[Rsc],
-    si: &[Rsi],
+pub fn eval_ssa_prog_depth_views_core<S, B, E>(
+    sc: &[CoreResolvedSwCallee<S, B, E>],
+    si: &[CoreResolvedSwImport<S, B, E>],
 ) -> usize {
     compute_program_depth_core(compute_max_callee_depth_views_core(sc, si))
 }

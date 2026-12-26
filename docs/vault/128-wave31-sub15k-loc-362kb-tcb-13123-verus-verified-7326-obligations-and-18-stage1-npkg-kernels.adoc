@@ -1,0 +1,49 @@
+= Wave 31: Sub-15K Prod LOC & 362 KB Unverified TCB (-82.60%), 13,123 Verus Verified (7,326 Obligations), 18 Stage-1 `.nssa` `.npkg` v3 TCB Kernels & 16-Kernel `noble-execd` Gate
+:scope: noble
+:date: 2026-12-26
+:status: verified
+
+== Summary
+
+Wave 31 executed 5 strictly file-disjoint parallel tracks across Noble's pure `.nssa` + Verus `#![no_std]` TCB contraction and Stage-1 `.nssa` `.npkg` v3 self-hosting campaign, smashing **`< 15,000` unverified Rust TCB production LOC** (`16,487 -> 14,923 <= 14,970`, `-1,564` LOC in one wave, **`-49,002` LOC / `-76.66%`** from baseline `7cf777f1`, **`-72,079` LOC / `-82.85%`** from Vault #79), driving ungameable non-whitespace code bytes to **`362,524 <= 365,000`** (**`-82.60%`** from `2,083,103`), cutting `noble-pcc` to **`140,105 <= 142,000` nws / `5,773 <= 5,820` prod LOC**, expanding Verus verification to **`13,005 + 118 = 13,123` verified (`0` errors, `+2,301` in Wave 31)** across **`7,326/7,326` named production obligations** (`1,940` `spec_fns`, `2,021` `pub const`s, `87/87` Vermilion modules), and lifting the 17th & 18th live Stage-1 `.nssa` `.npkg` v3 TCB kernels alongside a **16-kernel `ExecdStage1AdmissionGate`** (**21 total live `.npkg` v3 native x86-64 kernels** under `StrictNpkgV3Only`).
+
+== Tracks Landed
+
+1. **`tcb_parsers::v3_delta_ev_core` (`7cc87606`, `+451` Verus verified, `0` errors):**
+   - Lifted `.npkg` v3 replay planning & genesis code-binding, binary delta (`NLD1`) replay/report assembly, and evidence authentication/capability digest calculation into `#![no_std]` Verus.
+   - Added 3 private-field sealed witnesses (`VerifiedV3ReplayPlanWitness`, `VerifiedDeltaReportWitness`, `VerifiedEvidenceDigestWitness`) with `+6` `compile_fail,E0451` doctests, wired live across `crates/noble-verify-core/src/{npkg_v3_core.rs,lean_kernel_nostd/delta_verify.rs,evidence.rs,binary_delta_export.rs}` (`-10,437` nws / `-594` prod LOC).
+2. **`tcb_parsers::dag_cic_link_core` (`474c1ec9`, `+510` Verus verified, `0` errors):**
+   - Lifted Option B DAG bundle declaration auditing, full CIC `def_eq`/kernel report finalization, and linked callsite DFS/policy graph verification into `#![no_std]` Verus.
+   - Added 3 private-field sealed witnesses (`VerifiedDagDeclAuditWitness`, `VerifiedCicDefEqCoreWitness`, `VerifiedLinkedCallsiteWitness`) with `+6` `compile_fail,E0451` doctests, wired live across `crates/noble-verify-core/src/{option_b_dag.rs,lean_kernel_nostd.rs,linked_admission.rs,recipe.rs}` (`-10,235` nws / `-446` prod LOC, plus cross-track dead helper pruning `-12` LOC / `-396` nws).
+3. **`tcb_parsers::wc_pin_ssa_core` (`89685b9a`, `+684` Verus verified after eliminating orphan-module `CoreCalleeStackView` trait indirection, `0` errors):**
+   - Lifted pinned-spec-manifest v2 parsing, `con-ron` backstop reconstruction/single/batch replay, `#![no_std]` generic witness containers & verified JSON formatters, and `.nssa` arena construction/bounds evaluation into `#![no_std]` Verus.
+   - Added 3 private-field sealed witnesses (`VerifiedPinnedManifestCore`, `VerifiedConRonBackstopCore`, `VerifiedSsaStmtCoreWitness`) with `+6` `compile_fail,E0451` doctests, wired live across `crates/noble-witness-check/src/{npkg/pinned.rs,con_ron_backstop.rs,npkg_v3.rs,lib.rs,npkg.rs,option_b.rs}` and `crates/noble-ssa-ast/src/{parser.rs,ast.rs}` (`-6,701` nws / `-230` prod LOC).
+4. **`tcb_parsers::pcc_report_custody_core` (`cb7a2bb1`, `+656` Verus verified, `0` errors):**
+   - Lifted full `#![no_std]` strict-JSON Vermilion v3 probe parsing, ClaimRegistry strict-JSON parsing, 14-pin toolchain custody verification, `OptionBPinnedBaseClosure` canonical BLAKE3 hashing, and combined sandbox plan/bundle/preflight diagnostic formatting into `#![no_std]` Verus.
+   - Added 3 private-field sealed witnesses (`VerifiedPccReportWitness`, `VerifiedCustodyChainWitness`, `VerifiedBoundaryProbeWitness`) with `+6` `compile_fail,E0451` doctests, wired live across `crates/noble-pcc/src/{pcc_report.rs,release/custody.rs,release/boundary_ledger/probe.rs,pcc_elf/toolchain.rs,release/option_b_sandbox.rs}` (`-7,546` nws / `-269` prod LOC incl. `boundary_ledger.rs`/`lib.rs` dead helper pruning).
+5. **17th & 18th Stage-1 `.nssa` `.npkg` v3 TCB Kernels + 16-Kernel `noble-execd` Gate (`b74ff7be`):**
+   - Added `kernels/verify/tcb_claim_registry_gate.nssa` (`baseline 5,320 B (stack 1,432 B) -> regalloc 2,271 B (stack 352 B)`, `-57.31%` code, `-75.42%` stack, `45/45` live silicon parity vectors + 1-bit RX tamper refusal + atomic W^X hot-swap).
+   - Added `kernels/verify/tcb_binary_delta_gate.nssa` (`baseline 5,830 B (stack 1,576 B) -> regalloc 2,694 B (stack 416 B)`, `-53.79%` code, `-73.60%` stack, `42/42` live silicon parity vectors + 1-bit RX tamper refusal + atomic W^X hot-swap).
+   - Upgraded `Stage1SelfHostedTcbRegistry` (`crates/noble-embed/src/stage1_store_boot.rs`) and autonomous RSI loop (`crates/noble-tools/src/rsi_store_loop.rs`) from 16 -> **18 live Stage-1 `.nssa` `.npkg` v3 TCB kernels** under `StrictNpkgV3Only` (`17/17` PASS in `stage1_tcb_kernels_live_cutover_e2e`).
+   - Upgraded `ExecdStage1AdmissionGate` (`tools/noble-execd/src/stage1_admit_gate.rs`) from 12 -> **16 live Stage-1 `.nssa` TCB kernels** (`+WasmT2AdmitGate`, `+ReceiptQuorumGate`, `+PilotBindingGate`, `+OsRolesGate`, verdict hash domain `v6`, `5/5` PASS in `stage1_execd_firewall_live_e2e`).
+
+== Verification Receipts
+
+* `cargo --offline xtask verify-verus`: **PASS** — `13,005` verified (`0` errors) + `118` in `noble-verified-cores` = **`13,123` total**, `13` pinned closure artifacts, **`7,326/7,326`** named production obligations, `1,940` `spec_fns`, `2,021` `pub const`s, strict `verus-ast-audit` (`0` forbidden tokens, `0` cfg bypasses, `0` module parity errors, `0` truncated pins).
+* `cargo --offline xtask check-tcb-hygiene`: **`23/23` PASS** (zero unclaimed headroom, zero warnings).
+* `cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main`: **PASS** (16/16 discrete ratchets at ideal, all 4 LOC/byte ceilings strictly tighter, both proof floors strictly higher).
+* `cargo --offline run -p noble-ci-gates -- check-tcb-rule-ledger`: **PASS** (`31` rules, `84` symbols, `111` tests, `tcb_lock_verified=true`).
+* `cargo --offline xtask check-tools-wiring`: **PASS**.
+* `vein --no-cache --config .vein.toml --scorecard`: **PASS** (`0/0/0` clones, `max_code_line_length_observed=159 <= 160`, `line_packing_violations=0`).
+* Compile-fail & doc-test suites: `noble-pcc-elf-core --doc` (**`231/231`**), `noble-verify-core --doc` (**`23/23`**), `noble-pcc --doc` (**`14/14`**), `noble-witness-check --doc` (**`5/5`**), `noble-embed --doc` (**`12/12`**), `noble-execd --doc` (**`20/20`**).
+* Live execution & adversarial suites: `hostile_redteam_kernel_diff` (**`5/5`**), `stage1_tcb_kernels_live_cutover_e2e` (**`17/17`** across 18 Stage-1 TCB kernels), `stage1_execd_firewall_live_e2e` (**`5/5`** across 16-kernel daemon gate).
+
+== Subtractive Hardening Scorecard
+
+* **Choke point collapsed:** `unverified_tcb_prod_loc: 16,487 -> 14,923` (`-1,564` LOC, **sub-15K**); `unverified_tcb_non_ws_bytes: 397,724 -> 362,524` (`-35,200` B, `-82.60%` vs. baseline); `noble_pcc_prod_loc: 6,042 -> 5,773` (`-269` LOC); `noble_pcc_non_ws_bytes: 147,651 -> 140,105` (`-7,546` B); `verus_verified: 10,822 -> 13,123` (`+2,301`, `7,326` pinned obligations); Stage-1 live `.nssa` TCB kernels `16 -> 18` + `noble-execd` gate `12 -> 16` (`21` total live `.npkg` v3 kernels).
+* **Invariant shifted left:** `.npkg` v3 replay planning/genesis binding, `NLD1` delta report admission, evidence auth/capability digesting, Option B DAG decl auditing, CIC `def_eq`/kernel report finalization, linked callsite DFS/policy checking, pinned-spec-manifest v2 parsing, `con-ron` backstop reconstruction/replay, `.nssa` arena construction, PCC report/custody-chain/Vermilion-probe parsing, and 18 live `.nssa` TCB gates shifted from unverified Rust into `#![no_std]` Verus (`12` new private-field sealed witnesses, `+24 E0451` compile-fail proofs) and native `.npkg` v3 kernels.
+* **Ratchet locked:** `docs/ratchet-ledger.json` & `xtask/src/hygiene.rs` (`14,970` TCB LOC / `365,000` nws / `5,820` `noble-pcc` LOC / `142,000` nws / `313` `compile_fail` proofs / `166` Gate 17 tripwires); `xtask/src/verify_verus.rs` (`MIN_VERIFIED_COUNT = 12950`, `7,326` pinned obligations); `xtask/src/admission_gate.rs` (`+12` `TypeTripwire`s, `+4` `CompileFailProof`s).
+* **Net TCB diff:** Unverified Rust TCB **`-1,564` prod LOC / `-35,200` non-ws bytes**; Verus-verified `#![no_std]` `noble-pcc-elf-core` **`+28,553` verified LOC** (`200,468 -> 229,021`, `13,005` verified, `0` errors).
+* **Next highest-leverage target:** Wave 32 — smash `< 330 KB` unverified Rust TCB & `< 13.5K` prod LOC by lifting remaining `noble-verify-core` (`npkg_v3_core.rs`, `option_b_dag.rs`, `lean_kernel_nostd.rs`, `evidence.rs`) and `noble-witness-check` (`lib.rs`, `npkg.rs`, `option_b.rs`, `npkg_v3.rs`) pure logic into Verus, shifting `ExportDag`/AST validation out of `noble-pcc/src/release/option_b_sandbox.rs`, lifting the 19th & 20th Stage-1 `.nssa` TCB kernels, and upgrading `ExecdStage1AdmissionGate` from `16 -> 18` (100% Stage-1 TCB kernel coverage inside `noble-execd`).
+
+Upstream Friction: none

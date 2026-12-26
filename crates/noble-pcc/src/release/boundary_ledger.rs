@@ -2,10 +2,9 @@ use super::{
     check::*, custody::*, dn, hex32, option_b_sandbox::PINNED_PERMITTED_AXIOM_MERKLE_PINS,
     receipt::*, spec_manifest::VerifiedSpecProfileManifest as Man, RRes,
 };
-use crate::strict_json::{parse_strict_json_as, parse_strict_json_mapped};
+use crate::strict_json::parse_strict_json_as;
 pub use noble_pcc_elf_core::tcb_parsers::pcc_receipt_ledger_core::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 mod probe;
 type O<T> = Option<T>;
 type V<T> = Vec<T>;

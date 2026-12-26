@@ -168,7 +168,6 @@ impl Deref for AxiomPinnedExportDag {
 }
 pub(crate) trait DeclDetailExt<E> {
     fn as_ind(&self) -> O<(u64, &[u32], &[u32], u64)>;
-    fn as_ctor(&self) -> O<(u32, u64, u64, u64)>;
     fn as_rec(&self) -> O<(&[u32], u64, &[RecRule<E>])>;
     fn as_core(&self) -> DagDetailRef<'_>;
 }
@@ -176,7 +175,6 @@ impl<E> DeclDetailExt<E> for DeclDetail<E> {
     im! {
         d;
         as_ind() -> O<(u64, &[u32], &[u32], u64)> => dce::dag_detail_as_ind(&Ops, d);
-        as_ctor() -> O<(u32, u64, u64, u64)> => dce::dag_detail_as_ctor(d);
         as_rec() -> O<(&[u32], u64, &[RecRule<E>])> => dce::dag_detail_as_rec(&Ops, d);
         as_core() -> DagDetailRef<'_> => dce::dag_detail_as_core(&Ops, d);
     }

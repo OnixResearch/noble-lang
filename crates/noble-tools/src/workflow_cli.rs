@@ -27,6 +27,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use noble_pcc_elf_core::tcb_parsers::wc_pin_ssa_core::CoreStr;
 use noble_verify_core::binary_delta_export::{
     decode_binary_delta_export, MAX_DELTA_WIRE_BYTES, NLD1_SCHEMA_ID,
 };
@@ -47,15 +48,13 @@ use noble_verify_core::npkg_v3_core::{
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 use noble_verify_core::ports::{NoStdLeanKernel, NOSTD_LEAN_KERNEL_ID};
 use noble_verify_core::pqc_lms::encode_hex;
-use noble_verify_ext::recipe::{
-    evaluate_semantic_early_cutoff, validate_blake3_hex64, verify_caller_import_compatibility,
-    RecipeLayerIdentity, SemanticCutoffDecision,
-};
 use noble_verify_core::store_linked::{
     enforce_single_executable_container_magic, E_SECONDARY_CONTAINER_FORBIDDEN,
 };
-use noble_verify_core::{
-    evaluate_floating_npkg_cutoff_from_bytes, FloatingNpkgEarlyCutoff,
+use noble_verify_core::{evaluate_floating_npkg_cutoff_from_bytes, FloatingNpkgEarlyCutoff};
+use noble_verify_ext::recipe::{
+    evaluate_semantic_early_cutoff, validate_blake3_hex64, verify_caller_import_compatibility,
+    RecipeLayerIdentity, SemanticCutoffDecision,
 };
 use serde_json::{json, Value};
 
@@ -300,7 +299,10 @@ fn read_arr32(bytes: &[u8], off: usize) -> Result<[u8; 32], WorkflowError> {
 
 fn decode_unpkg_nul_str(field: &[u8], label: &'static str) -> Result<String, WorkflowError> {
     let nul_pos = field.iter().position(|&b| b == 0).ok_or_else(|| {
-        WorkflowError::fail(E_UNPKG_CORRUPT, format!(".unpkg {label} missing NUL terminator"))
+        WorkflowError::fail(
+            E_UNPKG_CORRUPT,
+            format!(".unpkg {label} missing NUL terminator"),
+        )
     })?;
     if nul_pos == 0 {
         return Err(WorkflowError::fail(
@@ -315,7 +317,10 @@ fn decode_unpkg_nul_str(field: &[u8], label: &'static str) -> Result<String, Wor
         ));
     }
     let s = std::str::from_utf8(&field[..nul_pos]).map_err(|_| {
-        WorkflowError::fail(E_UNPKG_CORRUPT, format!(".unpkg {label} is not valid UTF-8"))
+        WorkflowError::fail(
+            E_UNPKG_CORRUPT,
+            format!(".unpkg {label} is not valid UTF-8"),
+        )
     })?;
     Ok(s.to_string())
 }
@@ -345,7 +350,10 @@ fn checked_unpkg_slice<'a>(
         WorkflowError::fail(E_UNPKG_CORRUPT, format!(".unpkg `{name}` end overflow"))
     })?;
     bytes.get(start..end).ok_or_else(|| {
-        WorkflowError::fail(E_UNPKG_CORRUPT, format!(".unpkg section `{name}` out of bounds"))
+        WorkflowError::fail(
+            E_UNPKG_CORRUPT,
+            format!(".unpkg section `{name}` out of bounds"),
+        )
     })
 }
 
@@ -553,16 +561,28 @@ pub fn verify_unpkg_structural_bytes(bytes: &[u8]) -> Result<VerifiedUnpkgView, 
     }
 
     if *blake3::hash(symtab_slice).as_bytes() != symtab_blake3 {
-        return Err(WorkflowError::fail(E_UNPKG_CORRUPT, "symtab BLAKE3 mismatch"));
+        return Err(WorkflowError::fail(
+            E_UNPKG_CORRUPT,
+            "symtab BLAKE3 mismatch",
+        ));
     }
     if *blake3::hash(metadata_slice).as_bytes() != metadata_blake3 {
-        return Err(WorkflowError::fail(E_UNPKG_CORRUPT, "metadata BLAKE3 mismatch"));
+        return Err(WorkflowError::fail(
+            E_UNPKG_CORRUPT,
+            "metadata BLAKE3 mismatch",
+        ));
     }
     if *blake3::hash(exec_text_slice).as_bytes() != exec_text_blake3 {
-        return Err(WorkflowError::fail(E_UNPKG_CORRUPT, "exec_text BLAKE3 mismatch"));
+        return Err(WorkflowError::fail(
+            E_UNPKG_CORRUPT,
+            "exec_text BLAKE3 mismatch",
+        ));
     }
     if *blake3::hash(payload_slice).as_bytes() != payload_blake3 {
-        return Err(WorkflowError::fail(E_UNPKG_CORRUPT, "payload BLAKE3 mismatch"));
+        return Err(WorkflowError::fail(
+            E_UNPKG_CORRUPT,
+            "payload BLAKE3 mismatch",
+        ));
     }
     if artifact_blake3 != payload_blake3 {
         return Err(WorkflowError::fail(
@@ -571,10 +591,16 @@ pub fn verify_unpkg_structural_bytes(bytes: &[u8]) -> Result<VerifiedUnpkgView, 
         ));
     }
     if *blake3::hash(witness_slice).as_bytes() != witness_blake3 {
-        return Err(WorkflowError::fail(E_UNPKG_CORRUPT, "witness BLAKE3 mismatch"));
+        return Err(WorkflowError::fail(
+            E_UNPKG_CORRUPT,
+            "witness BLAKE3 mismatch",
+        ));
     }
     if *blake3::hash(approval_slice).as_bytes() != approval_blake3 {
-        return Err(WorkflowError::fail(E_UNPKG_CORRUPT, "approval BLAKE3 mismatch"));
+        return Err(WorkflowError::fail(
+            E_UNPKG_CORRUPT,
+            "approval BLAKE3 mismatch",
+        ));
     }
 
     let mut symbols = Vec::with_capacity(usize::try_from(symtab_count).unwrap_or(0));
@@ -1171,7 +1197,8 @@ impl CacheEntryRecord {
                 format!("unsupported cache entry schema `{schema}`"),
             ));
         }
-        let cache_key = CacheKey::parse(require_json_str(obj, "cache_key", E_NCLI_CACHE_TAMPERED)?)?;
+        let cache_key =
+            CacheKey::parse(require_json_str(obj, "cache_key", E_NCLI_CACHE_TAMPERED)?)?;
         let identity = FourLayerCacheIdentity {
             spec_id: require_json_str(obj, "spec_id", E_NCLI_CACHE_TAMPERED)?.to_string(),
             contract_id: require_json_str(obj, "contract_id", E_NCLI_CACHE_TAMPERED)?.to_string(),
@@ -1389,7 +1416,10 @@ impl NobleCacheStore {
 
         if let Some(bytes) = npkg_bytes {
             fs::write(dir.join("artifact.npkg"), bytes).map_err(|e| {
-                WorkflowError::fail(E_NCLI_IO, format!("failed writing cached artifact.npkg: {e}"))
+                WorkflowError::fail(
+                    E_NCLI_IO,
+                    format!("failed writing cached artifact.npkg: {e}"),
+                )
             })?;
         }
         if let Some(bytes) = nld1_bytes {
@@ -1415,7 +1445,10 @@ impl NobleCacheStore {
 
         let sem_dir = self.root.join("semantic");
         fs::create_dir_all(&sem_dir).map_err(|e| {
-            WorkflowError::fail(E_NCLI_IO, format!("failed creating semantic cache dir: {e}"))
+            WorkflowError::fail(
+                E_NCLI_IO,
+                format!("failed creating semantic cache dir: {e}"),
+            )
         })?;
         let sem_ptr = json!({
             "latest_cache_key": cache_key.as_str(),
@@ -1432,7 +1465,10 @@ impl NobleCacheStore {
             sem_bytes,
         )
         .map_err(|e| {
-            WorkflowError::fail(E_NCLI_IO, format!("failed writing semantic cutoff index: {e}"))
+            WorkflowError::fail(
+                E_NCLI_IO,
+                format!("failed writing semantic cutoff index: {e}"),
+            )
         })?;
 
         Ok(record)
@@ -1442,7 +1478,10 @@ impl NobleCacheStore {
     ///
     /// Returns `Ok(None)` ONLY on a true cache miss (directory absent).
     /// Any 1-bit tamper in `entry.json`, `artifact.npkg`, or `proof.nld1` returns `Err(E_NCLI_CACHE_TAMPERED)`.
-    pub fn lookup_verified(&self, key: &CacheKey) -> Result<Option<VerifiedCacheHit>, WorkflowError> {
+    pub fn lookup_verified(
+        &self,
+        key: &CacheKey,
+    ) -> Result<Option<VerifiedCacheHit>, WorkflowError> {
         let dir = self.entry_dir(key);
         if !dir.exists() {
             return Ok(None);
@@ -1555,10 +1594,8 @@ impl NobleCacheStore {
             });
         }
 
-        let sem_path = self.semantic_index_path(
-            &candidate_identity.spec_id,
-            &candidate_identity.contract_id,
-        );
+        let sem_path =
+            self.semantic_index_path(&candidate_identity.spec_id, &candidate_identity.contract_id);
         if !sem_path.exists() {
             return Ok(EarlyCutoffVerdict::FullReverifyRequired {
                 reason: "no prior semantic cache entry for (spec_id, contract_id)".to_string(),
@@ -1591,8 +1628,9 @@ impl NobleCacheStore {
         };
 
         let prior_dir = self.entry_dir(&prior_key);
-        let prior_text = read_regular_file_nofollow(&prior_dir.join("text.bin"), NPKG_MAX_FILE_BYTES)
-            .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
+        let prior_text =
+            read_regular_file_nofollow(&prior_dir.join("text.bin"), NPKG_MAX_FILE_BYTES)
+                .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
         let prior_manifest =
             read_regular_file_nofollow(&prior_dir.join("manifest_spec.bin"), MAX_JSON_FILE_BYTES)
                 .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
@@ -1609,7 +1647,8 @@ impl NobleCacheStore {
         }
 
         // 1. Verus-verified `text_early_cutoff` over `.text` + `manifest_spec`.
-        let prior_signed_digest = *blake3::hash(prior_hit.record.identity.artifact_blake3.as_bytes()).as_bytes();
+        let prior_signed_digest =
+            *blake3::hash(prior_hit.record.identity.artifact_blake3.as_bytes()).as_bytes();
         let prior_att_digest = *blake3::hash(prior_hit.record.ssa_blake3.as_bytes()).as_bytes();
         let cand_att_digest = *blake3::hash(candidate_ssa_blake3.as_bytes()).as_bytes();
         if let Ok(FloatingNpkgEarlyCutoff::ReuseSignedNpkgEarlyCutoff {
@@ -1934,7 +1973,10 @@ fn discover_project_inputs(
     if !project_dir.is_dir() {
         return Err(WorkflowError::fail(
             E_NCLI_IO,
-            format!("project path `{}` is not a directory", project_dir.display()),
+            format!(
+                "project path `{}` is not a directory",
+                project_dir.display()
+            ),
         ));
     }
     let mut nssa_files: Vec<PathBuf> = Vec::new();
@@ -1942,7 +1984,10 @@ fn discover_project_inputs(
     for entry in fs::read_dir(project_dir).map_err(|e| {
         WorkflowError::fail(
             E_NCLI_IO,
-            format!("failed reading project dir `{}`: {e}", project_dir.display()),
+            format!(
+                "failed reading project dir `{}`: {e}",
+                project_dir.display()
+            ),
         )
     })? {
         let entry = entry.map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?;
@@ -1950,10 +1995,7 @@ fn discover_project_inputs(
         if !p.is_file() {
             continue;
         }
-        let name = p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
         if name.ends_with(".nssa") {
             nssa_files.push(p);
         } else if name.ends_with(".json") && name.contains("dossier") {
@@ -2114,12 +2156,8 @@ fn verify_nld1_payload(
 
     if let Some(base_path) = base_ndjson_path {
         let base_bytes = read_regular_file_nofollow(base_path, MAX_NDJSON_FILE_BYTES)?;
-        let resolved_root = target_decl.or_else(|| {
-            decoded
-                .decls()
-                .last()
-                .map(|d| decoded.display_name(d.name))
-        });
+        let resolved_root =
+            target_decl.or_else(|| decoded.decls().last().map(|d| decoded.display_name(d.name)));
         let Some(root_name) = resolved_root else {
             return Err(WorkflowError::fail(
                 E_NCLI_INVALID_ARTIFACT,
@@ -2183,7 +2221,9 @@ fn replay_npkg_v3_embedded_proofs(
         MAX_NDJSON_FILE_BYTES as usize,
         &WORKFLOW_KERNEL_LIMITS,
     )
-    .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, format!("invalid base-ndjson: {e}")))?;
+    .map_err(|e| {
+        WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, format!("invalid base-ndjson: {e}"))
+    })?;
 
     let mut expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
     let exec_text = v3.exec_text_slice();
@@ -2221,7 +2261,7 @@ fn replay_npkg_v3_embedded_proofs(
     for rec in replayed.symbol_proofs() {
         total_decls = total_decls.saturating_add(rec.delta_checked_decls());
         for ax in rec.target_axioms_used() {
-            axioms_set.insert(ax.clone());
+            axioms_set.insert(ax.as_core_str().to_owned());
         }
     }
     Ok(Nld1ReplaySummary {
@@ -2596,15 +2636,34 @@ pub fn cmd_workflow_build(
             );
         }
         WorkflowOutputFormat::Text => {
-            println!("NOBLE BUILD OK: {} ({})", resolved_nssa.display(), parsed.fn_name);
+            println!(
+                "NOBLE BUILD OK: {} ({})",
+                resolved_nssa.display(),
+                parsed.fn_name
+            );
             println!("  trust_role          : untrusted_cli_coordinator (receipt_minted=false)");
             println!("  spec_id             : {}", stored_record.identity.spec_id);
-            println!("  contract_id         : {}", stored_record.identity.contract_id);
+            println!(
+                "  contract_id         : {}",
+                stored_record.identity.contract_id
+            );
             println!("  abi_id              : {}", stored_record.identity.abi_id);
-            println!("  artifact_blake3     : {}", stored_record.identity.artifact_blake3);
-            println!("  cache_key           : {}", stored_record.cache_key.as_str());
-            println!("  cache_status        : {cache_status} (early_cutoff={})", cutoff.tag());
-            println!("  verification_depth  : {}", stored_record.verification_depth.as_str());
+            println!(
+                "  artifact_blake3     : {}",
+                stored_record.identity.artifact_blake3
+            );
+            println!(
+                "  cache_key           : {}",
+                stored_record.cache_key.as_str()
+            );
+            println!(
+                "  cache_status        : {cache_status} (early_cutoff={})",
+                cutoff.tag()
+            );
+            println!(
+                "  verification_depth  : {}",
+                stored_record.verification_depth.as_str()
+            );
             println!("  elapsed_ms          : {elapsed_ms:.3}");
         }
     }
@@ -2712,8 +2771,11 @@ pub fn cmd_workflow_verify(
         ));
     }
 
-    let (npkg_bytes, cached_record, cached_nld1) =
-        load_target_artifact(npkg_path.as_deref(), cache_dir.as_deref(), cache_key_arg.as_deref())?;
+    let (npkg_bytes, cached_record, cached_nld1) = load_target_artifact(
+        npkg_path.as_deref(),
+        cache_dir.as_deref(),
+        cache_key_arg.as_deref(),
+    )?;
 
     if is_unpkg_magic(&npkg_bytes) {
         return Err(WorkflowError::fail(
@@ -2845,10 +2907,16 @@ pub fn cmd_workflow_verify(
         }
         WorkflowOutputFormat::Text => {
             println!("NOBLE VERIFY: artifact_blake3={artifact_blake3}");
-            println!("  verification_depth : {}", eval.verification_depth.as_str());
+            println!(
+                "  verification_depth : {}",
+                eval.verification_depth.as_str()
+            );
             println!("  proof_replayed     : {}", eval.proof_replayed);
             println!("  admitted           : {}", eval.admitted);
-            println!("  diagnostic_override: {}", eval.diagnostic_override.as_str());
+            println!(
+                "  diagnostic_override: {}",
+                eval.diagnostic_override.as_str()
+            );
             println!("  reason             : {}", eval.reason);
             println!("  elapsed_ms         : {elapsed_ms:.3}");
         }
@@ -2997,11 +3065,14 @@ pub fn cmd_workflow_pack(
             } else {
                 NpkgFatLayoutMode::SingleIsa
             };
-            let meta_s = checked_unpkg_slice(&bytes, u.metadata_off(), u.metadata_len(), "metadata")?;
-            let exec_s = checked_unpkg_slice(&bytes, u.exec_text_off(), u.exec_text_len(), "exec_text")?;
+            let meta_s =
+                checked_unpkg_slice(&bytes, u.metadata_off(), u.metadata_len(), "metadata")?;
+            let exec_s =
+                checked_unpkg_slice(&bytes, u.exec_text_off(), u.exec_text_len(), "exec_text")?;
             let pay_s = checked_unpkg_slice(&bytes, u.payload_off(), u.payload_len(), "payload")?;
             let wit_s = checked_unpkg_slice(&bytes, u.witness_off(), u.witness_len(), "witness")?;
-            let app_s = checked_unpkg_slice(&bytes, u.approval_off(), u.approval_len(), "approval")?;
+            let app_s =
+                checked_unpkg_slice(&bytes, u.approval_off(), u.approval_len(), "approval")?;
             let syms: Vec<(String, u32, u32, u32, String)> = u
                 .symbols()
                 .iter()
@@ -3111,23 +3182,25 @@ pub fn cmd_workflow_pack(
         let build_syms: Vec<noble_verify_ext::NpkgV3BuildSymbol<'_>> = sym_records
             .iter()
             .enumerate()
-            .map(|(idx, (name, exec_offset, size_bytes, stack_bound_bytes, isa))| {
-                let profile = NpkgCoreIsaProfile::parse_strict(isa)
-                    .unwrap_or(NpkgCoreIsaProfile::X86_64Baseline);
-                noble_verify_ext::NpkgV3BuildSymbol {
-                    name: name.as_str(),
-                    exec_offset: *exec_offset,
-                    size_bytes: *size_bytes,
-                    stack_bound_bytes: *stack_bound_bytes,
-                    isa_profile: profile,
-                    spec_id,
-                    target_root: loaded_nld1s[idx].0.as_str(),
-                    nld1_bytes: loaded_nld1s[idx].1.as_slice(),
-                }
-            })
+            .map(
+                |(idx, (name, exec_offset, size_bytes, stack_bound_bytes, isa))| {
+                    let profile = NpkgCoreIsaProfile::parse_strict(isa)
+                        .unwrap_or(NpkgCoreIsaProfile::X86_64Baseline);
+                    noble_verify_ext::NpkgV3BuildSymbol {
+                        name: name.as_str(),
+                        exec_offset: *exec_offset,
+                        size_bytes: *size_bytes,
+                        stack_bound_bytes: *stack_bound_bytes,
+                        isa_profile: profile,
+                        spec_id,
+                        target_root: loaded_nld1s[idx].0.as_str(),
+                        nld1_bytes: loaded_nld1s[idx].1.as_slice(),
+                    }
+                },
+            )
             .collect();
-        let v3_bytes = noble_verify_ext::build_npkg_v3_bytes(
-            &noble_verify_ext::NpkgV3BuildInputs {
+        let v3_bytes =
+            noble_verify_ext::build_npkg_v3_bytes(&noble_verify_ext::NpkgV3BuildInputs {
                 layout: layout_mode,
                 elf_kind,
                 spec_id,
@@ -3139,9 +3212,8 @@ pub fn cmd_workflow_pack(
                 witness_bytes: &witness_slice,
                 approval_bytes: &approval_slice,
                 symbols: &build_syms,
-            },
-        )
-        .map_err(|e| WorkflowError::fail(e.code, e.message))?;
+            })
+            .map_err(|e| WorkflowError::fail(e.code, e.message))?;
         let sym_n = sym_records.len();
         bytes = v3_bytes;
         if let Some(ref base_path) = base_ndjson {
@@ -3313,7 +3385,10 @@ pub fn cmd_workflow_pack_unpkg(
         }
     }
     fs::write(&dest, &unpkg_bytes).map_err(|e| {
-        WorkflowError::fail(E_NCLI_IO, format!("failed writing `{}`: {e}", dest.display()))
+        WorkflowError::fail(
+            E_NCLI_IO,
+            format!("failed writing `{}`: {e}", dest.display()),
+        )
     })?;
 
     let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
@@ -3343,7 +3418,10 @@ pub fn cmd_workflow_pack_unpkg(
             );
         }
         WorkflowOutputFormat::Text => {
-            println!("NOBLE PACK-UNPKG OK: {} (unpkg/v1-unverified)", src_path.display());
+            println!(
+                "NOBLE PACK-UNPKG OK: {} (unpkg/v1-unverified)",
+                src_path.display()
+            );
             println!("  admitted        : false");
             println!("  proof_present   : false");
             println!("  evidence_depth  : {UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE}");
@@ -3463,8 +3541,11 @@ pub fn cmd_workflow_run(
         ));
     }
 
-    let (npkg_bytes, cached_record, cached_nld1) =
-        load_target_artifact(npkg_path.as_deref(), cache_dir.as_deref(), cache_key_arg.as_deref())?;
+    let (npkg_bytes, cached_record, cached_nld1) = load_target_artifact(
+        npkg_path.as_deref(),
+        cache_dir.as_deref(),
+        cache_key_arg.as_deref(),
+    )?;
 
     // ALWAYS refuse `.unpkg` wire magic (`UNPK\x01\x00\x00\x00`), even if renamed to `.npkg` or
     // combined with `--unsafe-diagnostic-exec` / `--allow-*`!
@@ -3484,8 +3565,12 @@ pub fn cmd_workflow_run(
     }
 
     let artifact_blake3 = encode_hex(blake3::hash(&npkg_bytes).as_bytes());
-    let view = verify_npkg_v3_structural_bytes(&npkg_bytes)
-        .map_err(|e| WorkflowError::fail(e.code, format!(".npkg v3 structural verification failed: {e}")))?;
+    let view = verify_npkg_v3_structural_bytes(&npkg_bytes).map_err(|e| {
+        WorkflowError::fail(
+            e.code,
+            format!(".npkg v3 structural verification failed: {e}"),
+        )
+    })?;
     let (embedded_depth, embedded_spec_id) = inspect_npkg_embedded_depth(view.metadata_slice());
     let header_spec_id_hex = encode_hex(view.spec_id());
     let exec_code_slice = if !view.exec_text_slice().is_empty() {
@@ -3565,9 +3650,14 @@ pub fn cmd_workflow_run(
                         );
                     }
                     WorkflowOutputFormat::Text => {
-                        println!("NOBLE RUN DIAGNOSTIC (admitted=false, unsafe_diagnostic_exec=true)");
+                        println!(
+                            "NOBLE RUN DIAGNOSTIC (admitted=false, unsafe_diagnostic_exec=true)"
+                        );
                         println!("  artifact_blake3    : {artifact_blake3}");
-                        println!("  verification_depth : {}", eval.verification_depth.as_str());
+                        println!(
+                            "  verification_depth : {}",
+                            eval.verification_depth.as_str()
+                        );
                     }
                 }
                 return Ok(());
@@ -3655,7 +3745,14 @@ pub fn cmd_workflow_inspect(args: &[String]) -> Result<(), WorkflowError> {
             .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_NSSA, e.to_string()))?;
         let parsed = parse_nssa_for_view(&src)
             .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_NSSA, e.message))?;
-        let id = derive_four_layer_identity(&parsed, None, "x86_64-baseline", 4096, src.as_bytes(), None)?;
+        let id = derive_four_layer_identity(
+            &parsed,
+            None,
+            "x86_64-baseline",
+            4096,
+            src.as_bytes(),
+            None,
+        )?;
         json!({
             "ok": true,
             "command": "inspect",
@@ -3804,7 +3901,10 @@ pub fn cmd_workflow_inspect(args: &[String]) -> Result<(), WorkflowError> {
             println!("  admitted : false (read-only inspection ONLY)");
             if let Some(obj) = payload.as_object() {
                 for (k, v) in obj {
-                    if !matches!(k.as_str(), "ok" | "command" | "kind" | "admitted" | "execution_admitted" | "entries") {
+                    if !matches!(
+                        k.as_str(),
+                        "ok" | "command" | "kind" | "admitted" | "execution_admitted" | "entries"
+                    ) {
                         println!("  {k:<22}: {v}");
                     }
                 }
@@ -3818,7 +3918,8 @@ pub fn cmd_workflow_inspect(args: &[String]) -> Result<(), WorkflowError> {
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(
-            "usage: noble-tools workflow <build|verify|pack|run|inspect|view> [args...]".to_string(),
+            "usage: noble-tools workflow <build|verify|pack|run|inspect|view> [args...]"
+                .to_string(),
         );
     };
     let rest = &args[1..];
@@ -4001,11 +4102,17 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Wo
     let file = opts.open(path).map_err(|e| {
         WorkflowError::fail(
             E_NCLI_IO,
-            format!("failed to open `{}` (symlinks forbidden): {e}", path.display()),
+            format!(
+                "failed to open `{}` (symlinks forbidden): {e}",
+                path.display()
+            ),
         )
     })?;
     let meta = file.metadata().map_err(|e| {
-        WorkflowError::fail(E_NCLI_IO, format!("failed to stat `{}`: {e}", path.display()))
+        WorkflowError::fail(
+            E_NCLI_IO,
+            format!("failed to stat `{}`: {e}", path.display()),
+        )
     })?;
     if !meta.is_file() {
         return Err(WorkflowError::fail(
@@ -4027,7 +4134,10 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Wo
     let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     let mut limited = file.take(max_bytes.saturating_add(1));
     limited.read_to_end(&mut buf).map_err(|e| {
-        WorkflowError::fail(E_NCLI_IO, format!("failed to read `{}`: {e}", path.display()))
+        WorkflowError::fail(
+            E_NCLI_IO,
+            format!("failed to read `{}`: {e}", path.display()),
+        )
     })?;
     if buf.len() as u64 > max_bytes {
         return Err(WorkflowError::fail(

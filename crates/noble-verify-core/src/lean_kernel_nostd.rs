@@ -23,7 +23,6 @@ use noble_pcc_elf_core::{
 };
 const QU: &str = E_KERNEL_UNKNOWN_CONST;
 const QI: &str = E_KERNEL_INVALID_IND;
-const QY: &str = E_KERNEL_CYCLIC_DECL;
 pub type DeltaUnfoldEvent = cw::CoreDeltaUnfoldEvent<String>;
 pub type DeltaVerifyPolicy = cw::CoreDeltaVerifyPolicy<String, OptionBNoStdExprAst>;
 pub type NoStdKernelReport = dcl::CoreNoStdKernelReport<Ops, String, V<String>>;
@@ -374,9 +373,6 @@ impl<T: Uo> Ckh for KC<'_, T> {
         };
     }
 }
-pub(super) fn push_dd(det: &DD, ds: &mut V3, es: &mut V6) {
-    dce::cic_env_push_dd_view_ops(&Ops, det.as_core(), &RrView(det), ds, es);
-}
 struct SccF<S_, H_>(S_, H_);
 impl<S_: Fn(u32) -> B, H_: Fn(u32) -> B> dce::CoreSccFilter for SccF<S_, H_> {
     fn scc_skip(&self, d: u32) -> B {
@@ -422,12 +418,6 @@ pub(super) fn topo_dfs<F: FnMut(u32) -> R<V3>>(
     cdeps: F,
 ) -> R<V<V3>> {
     CicBdl::topo_dfs(&Ops, roots, rep_of, bm, max_d, &mut TopoH(cdeps))
-}
-pub(super) fn push_unique(v: &mut V3, x: u32) {
-    dce::cic_env_push_unique_u32(&Ops, v, x);
-}
-pub(super) fn scc_kind_rank(k: O<Ek>) -> u8 {
-    dce::cic_env_scc_rank(k)
 }
 fn topo_multi(dag: &Dag, roots: &[u32], l: &Kl) -> R<V<V3>> {
     Ok(CicBdl::topo_multi(
