@@ -1,22 +1,32 @@
 #![forbid(unsafe_code)]
 use crate::{binary_delta_export::*, option_b_dag::*, recipe::*};
-use core::{cmp::Ordering as Ord, iter::once};
+use core::cmp::Ordering as Ord;
 use noble_pcc_elf_core::tcb_parsers::cic_ev_wc_core as cw;
 pub use noble_pcc_elf_core::tcb_parsers::cic_ev_wc_core::{
     BaseCheckpointRoots, VerifiedCicWhnfStepWitness,
 };
 pub use noble_pcc_elf_core::tcb_parsers::cic_kernel_exec_core::*;
 pub use noble_pcc_elf_core::tcb_parsers::cic_typecheck_core::*;
+use noble_pcc_elf_core::tcb_parsers::dag_cic_env_core as dce;
+pub use noble_pcc_elf_core::tcb_parsers::dag_cic_env_core::VerifiedCicEnvStateWitness;
 use noble_pcc_elf_core::{
-    lean_kernel_arena_core::{HASHCONS_EMPTY_SLOT as H_EMP, HASHCONS_MIN_TABLE_CAP as H_MIN, *},
+    lean_kernel_arena_core::*,
     lean_kernel_ind_core::{driver::*, *},
-    lean_kernel_level_core::{LeanKernelLevelError as KLE, LevelNode as LN, *},
+    lean_kernel_level_core::{LeanKernelLevelError as KLE, LevelNode as LN},
     lean_kernel_whnf_core::{CoreReducibilityHint as Crh, WhnfCoreError as WCE, *},
 };
 const QU: &str = E_KERNEL_UNKNOWN_CONST;
 const QI: &str = E_KERNEL_INVALID_IND;
 const QY: &str = E_KERNEL_CYCLIC_DECL;
 pub type DeltaUnfoldEvent = cw::CoreDeltaUnfoldEvent<String>;
+pub type DeltaVerifyPolicy = cw::CoreDeltaVerifyPolicy<String, OptionBNoStdExprAst>;
+sealed_record! {
+    pub struct NoStdKernelReport(
+        0 ref target_root: String => str, 1 copy checked_decls: U, 2 copy checked_theorems: U,
+        3 copy checked_defs: U, 4 ref axioms_used: V<String> => [String], 5 copy steps_used: u64,
+        6 copy expr_nodes_allocated: U,
+    )
+}
 use {
     BaseCheckpointRoots as Bcr, BaseEnvCheckpoint as Bcp, BinaryDeltaKernelReport as Bdr,
     CicArenaView as Cav, CicExecCoreError as Cce, CicExprNodeCore as CN, CicHostBuf as Chb,
@@ -31,13 +41,60 @@ type RC<T = ()> = Result<T, Cce>;
 type L = u32;
 type E = u32;
 type Caches = [M<E, E>; 3];
+type FLA = dce::CoreFrozenLevelArena<V<LN>, M<LN, L>>;
+type FEA = dce::CoreFrozenExprArena<V<CN>, V3, V<u8>>;
+struct LA<'b>(O<&'b FLA>, V<LN>, M<LN, L>, U);
+impl<'b> LA<'b> {
+    fn new(base: O<&'b FLA>, max: U) -> Self {
+        let (ns, it) = dce::cic_env_la_new_core(&Ops, base.is_some());
+        Self(base, ns, it, max)
+    }
+    fn base_slice(&self) -> &[LN] {
+        self.0.map_or(&[], |b| b.nodes.as_slice())
+    }
+    fn alloc(&mut self, nd: LN) -> RC<L> {
+        if self.0.is_none_or(|b| !b.intern.contains_key(&nd)) && !self.2.contains_key(&nd) {
+            check_arena_alloc_capacity(self.base_slice().len(), self.1.len(), self.3)
+                .map_err(|_| Cce::AllocExceeded)?;
+        }
+        dce::cic_env_la_alloc_core_ops(&Ops, self.0, &mut self.1, &mut self.2, self.3, nd)
+    }
+}
+struct EA<'b>(O<&'b FEA>, V<CN>, V3, V3, V<u8>, U);
+impl<'b> EA<'b> {
+    fn new(base: O<&'b FEA>, max: U) -> Self {
+        let (ns, hc, us, bs) = dce::cic_env_ea_new_core(&Ops, base.is_some());
+        Self(base, ns, hc, us, bs, max)
+    }
+    im! {
+        a;
+        base_nodes() -> &[CN] => a.0.map_or(&[], |b| b.nodes.as_slice());
+        base_len() -> U => a.base_nodes().len();
+        node(id: E) -> CN => dce::cic_env_ea_node_core(a.base_nodes(), &a.1, id);
+        meta(id: E) -> ExprMeta => a.node(id).meta;
+        lit(id: E) -> &[u8] => cic_get_layered_lit_bytes(a.base_nodes(), &a.1, a.0.map_or(&[], |b| &b.bytes), &a.4, id);
+    }
+    fn alloc(&mut self, nd: CN, us: &[u32], lit: &[u8]) -> RC<E> {
+        dce::cic_env_ea_alloc_core_ops(
+            &Ops,
+            self.0,
+            &mut self.1,
+            &mut self.2,
+            &mut self.3,
+            &mut self.4,
+            self.5,
+            nd,
+            us,
+            lit,
+        )
+    }
+}
 fn lp(d: &Ed) -> &[u32] {
     &d.level_params
 }
 fn hv(d: &Ed) -> B {
     d.value_expr.is_some()
 }
-pub type DeltaVerifyPolicy = cw::CoreDeltaVerifyPolicy<String, OptionBNoStdExprAst>;
 pub trait UnfoldObserver {
     const IS_NOOP: B = false;
     fn on_delta_unfold(&mut self, decl_name: &str, context: Uc);
@@ -52,27 +109,35 @@ impl Uo for NoOp {
     const IS_NOOP: B = true;
     fn on_delta_unfold(&mut self, _: &str, _: Uc) {}
 }
-sealed_record! {
-    pub struct RecordingUnfoldObserver(
-        0 ref events: V<DeltaUnfoldEvent> => [DeltaUnfoldEvent],
-        1 copy max_events: U,
-        2 copy total_unfolds: u64,
-        3 copy dropped_events: u64,
-    )
-}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordingUnfoldObserver(dce::CoreRecordingUnfoldObserver<V<DeltaUnfoldEvent>>);
 impl RecordingUnfoldObserver {
     pub fn with_capacity_limit(max_events: U) -> Self {
-        Self(vec![], max_events, 0, 0)
+        Self(dce::CoreRecordingUnfoldObserver::from_empty(
+            vec![],
+            max_events,
+        ))
     }
-    im!(s; pub unfolded_decl_names() -> S<String> => s.0.iter().map(|e| e.decl_name.clone()).collect());
+    im! {
+        s;
+        pub events() -> &[DeltaUnfoldEvent] => s.0.events_inner();
+        pub total_unfolds() -> u64 => s.0.total_unfolds();
+        pub dropped_events() -> u64 => s.0.dropped_events();
+        pub unfolded_decl_names() -> S<String> => s.0.events_inner().iter().map(|e| e.decl_name.clone()).collect();
+    }
 }
 impl Uo for RecordingUnfoldObserver {
     const IS_NOOP: B = false;
     fn on_delta_unfold(&mut self, dn: &str, context: Uc) {
-        let (nt, nd, p) = cic_observer_step(self.0.len(), self.1, self.2, self.3);
-        (self.2, self.3) = (nt, nd);
+        let (nt, nd, p) = cic_observer_step(
+            self.0.events_inner().len(),
+            self.0.max_events(),
+            self.0.total_unfolds(),
+            self.0.dropped_events(),
+        );
+        self.0.set_counts(nt, nd);
         if p {
-            self.0.push(DeltaUnfoldEvent {
+            self.0.events_mut().push(DeltaUnfoldEvent {
                 decl_name: dn.into(),
                 context,
             });
@@ -95,118 +160,11 @@ pub fn guard_delta_unfold_observed<T: Uo>(
     Ok(sh)
 }
 define_coded_error!(NoStdKernelError, k);
-sealed_record! {
-    pub struct NoStdKernelReport(
-        0 ref target_root: String => str,
-        1 copy checked_decls: U,
-        2 copy checked_theorems: U,
-        3 copy checked_defs: U,
-        4 ref axioms_used: V<String> => [String],
-        5 copy steps_used: u64,
-        6 copy expr_nodes_allocated: U,
-    )
-}
 impl_from_err!(Ne; OptionBNoStdError, BinaryDeltaError);
 macro_rules! fke {
     ($($t:ty => $e:ident : $b:expr),+ $(,)?) => { $(impl From<$t> for Ne { fn from($e: $t) -> Self { Self::ke($b) } })+ };
 }
 fke!(KLE => e: cic_map_level_err_code(e), Cce => e: e.error_code(), CicDeltaCheckError => e: e.error_code());
-struct FLA(V<LN>, M<LN, L>);
-struct LA<'b>(O<&'b FLA>, V<LN>, M<LN, L>, U);
-impl<'b> LA<'b> {
-    fn new(b: O<&'b FLA>, m: U) -> Self {
-        let z = level_node_zero();
-        let (n, i) = if b.is_some() {
-            (vec![], M::new())
-        } else {
-            (vec![z], M::from([(z, 0)]))
-        };
-        Self(b, n, i, m)
-    }
-    fn bs(&self) -> &[LN] {
-        self.0.map_or(&[], |b| &b.0)
-    }
-    fn al(&mut self, nd: LN) -> RC<L> {
-        if let Some(&id) = self
-            .0
-            .and_then(|b| b.1.get(&nd))
-            .or_else(|| self.2.get(&nd))
-        {
-            return Ok(id);
-        }
-        let id = check_arena_alloc_capacity(self.bs().len(), self.1.len(), self.3)
-            .map_err(|_| Cce::AllocExceeded)?;
-        self.1.push(nd);
-        self.2.insert(nd, id);
-        Ok(id)
-    }
-}
-struct FEA(V<CN>, V3, V<u32>, V<u8>);
-struct EA<'b>(O<&'b FEA>, V<CN>, V3, V<u32>, V<u8>, U);
-impl<'b> EA<'b> {
-    fn new(b: O<&'b FEA>, m: U) -> Self {
-        Self(
-            b,
-            V::with_capacity(cw::cic_ea_init_capacity(b.is_some())),
-            vec![H_EMP; H_MIN],
-            vec![],
-            vec![],
-            m,
-        )
-    }
-    im! {
-        e;
-        bs() -> &[CN] => e.0.map_or(&[], |b| &b.0);
-        bb() -> &[u8] => e.0.map_or(&[], |b| &b.3);
-        blv() -> &[u32] => e.0.map_or(&[], |b| &b.2);
-        base_len() -> U => e.bs().len();
-        nd(id: E) -> CN => cw::cic_resolve_layered_node(e.bs(), &e.1, id);
-        mt(id: E) -> ExprMeta => e.nd(id).meta;
-        lit(id: E) -> &[u8] => cic_get_layered_lit_bytes(e.bs(), &e.1, e.bb(), &e.4, id);
-    }
-    fn al(&mut self, nd: CN, us: &[u32], lit: &[u8]) -> RC<E> {
-        use CicEaAllocPlan::*;
-        match cic_ea_plan_alloc(
-            self.0.map(|b| b.1.as_slice()),
-            self.bs(),
-            self.blv(),
-            self.bb(),
-            &self.2,
-            &self.1,
-            &self.3,
-            &self.4,
-            self.5,
-            nd,
-            us,
-            lit,
-        )? {
-            Hit(x) => Ok(x),
-            Insert {
-                id,
-                li,
-                full,
-                grow_cap,
-                hash,
-                copy_us,
-                copy_lit,
-            } => {
-                if let Some(nc) = grow_cap {
-                    let mut nxt = vec![H_EMP; nc];
-                    cic_rehash_arena_table(&mut nxt, &self.1, &self.3, &self.4)?;
-                    self.2 = nxt;
-                }
-                cw::cic_ea_write_hashcons_slot(&mut self.2, hash, li)?;
-                if copy_us {
-                    self.3.extend_from_slice(us);
-                } else if copy_lit {
-                    self.4.extend_from_slice(lit);
-                }
-                self.1.push(full);
-                Ok(id)
-            }
-        }
-    }
-}
 fn split_dsegs(s: &str) -> V<(u8, &str, u64)> {
     s.split('.')
         .filter(|_| !s.is_empty())
@@ -232,7 +190,7 @@ impl<'a> Kes<'a> {
         ge(id: u64) -> O<&'a Ex> => k.di(id).map_or_else(|| k.bd().get_expr(id), |(o, i)| o.3.get(i));
         gd(n: u32) -> O<&'a Ed> => k.bo(n, |o| o.4.get(&n), |b| b.get_decl(n));
         pin_nest(n: u32) -> B => k.delta().is_none_or(|(c, o)| !o.4.contains_key(&n) && c.2.contains(&n)) && k.bd().is_pinned_lean435_nested_decl(n);
-        deps(r: u64, d: &mut S3) -> R => cdeps_k(&k, [r], false, d);
+        deps(r: u64, d: &mut S3) -> R => cdeps(&k, r, false, d).map_err(|e| Ne::new(QU, e.message));
         tdig_id(id: u32) -> R<B3> => Ok(tdig_fresh(&k, id, &mut ExportDeclDigestCtx::new(), 0, false).map_err(|e| Ne::new(QU, e.message))?.0);
     }
     fn bo<T>(
@@ -257,7 +215,7 @@ impl EV for Kes<'_> {
         nm(n: u32, e: &str) -> B => k.dname(n).map_or_else(|| k.bd().nm(n, e), |s| s == e);
         lk(d: &str) -> O<u32> => match k.delta() { None => k.bd().lk(d), Some((c, o)) => c.lk_disp(d).or_else(|| o.1.get(d).copied()) };
         dp(n: u32) -> String => k.dname(n).map_or_else(|| k.bd().dp(n), ToString::to_string);
-        ed(id: u64) -> O<B3> => (k.delta().is_none() || cic_id_is_base_export(id)).then(|| k.bd().expr_merkle_digest(id).ok()).flatten();
+        ed(id: u64) -> O<B3> => (k.delta().is_none() || dce::cic_env_id_is_base(id)).then(|| k.bd().expr_merkle_digest(id).ok()).flatten();
     }
     fn hn(&self, n: u32, h: &mut H) {
         if let Some(d) = self.dname(n) {
@@ -269,7 +227,7 @@ impl EV for Kes<'_> {
     fn cn(&self, a: u32, b: u32) -> Ord {
         if a == b {
             Ord::Equal
-        } else if self.delta().is_none() || cic_names_both_base(a, b) {
+        } else if self.delta().is_none() || dce::cic_env_names_both_base(a, b) {
             self.bd().cn(a, b)
         } else {
             seg_cmp(&split_dsegs(&self.dp(a)), &split_dsegs(&self.dp(b)))
@@ -302,32 +260,8 @@ struct KC<'a, O_: Uo = NoOp> {
     ib: V<(u32, E, E)>,
     lb: V<L>,
 }
-#[derive(Clone, Copy)]
-struct IR<'a>(&'a Ed, u64, u64, &'a [u32], &'a [u32], B, B, u64);
-fn reco(d: &Ed) -> O<(&[u32], u64, u64, u64, u64, &[Rr], B)> {
-    match d.detail {
-        DD::Rec {
-            ref all,
-            num_params,
-            num_indices,
-            num_motives,
-            num_minors,
-            ref rules,
-            k,
-        } => Some((
-            all,
-            num_params,
-            num_indices,
-            num_motives,
-            num_minors,
-            rules,
-            k,
-        )),
-        _ => None,
-    }
-}
 fn lk_ec<X: Copy>(b: O<&M<u64, X>>, d: &M<u64, X>, id: u64) -> O<X> {
-    cic_id_is_base_export(id)
+    dce::cic_env_id_is_base(id)
         .then(|| b.and_then(|m| m.get(&id).copied()))
         .flatten()
         .or_else(|| d.get(&id).copied())
@@ -361,29 +295,7 @@ impl<'a, T: Uo> KC<'a, T> {
     im! {
         c;
         dp(n: u32) -> String => c.g.dp(n);
-        indo(n: u32) -> O<IR<'a>> => {
-            let d = c.g.gd(n)?;
-            match d.detail {
-                DD::Ind { num_params, num_indices, ref all, ref ctors, is_rec, is_reflexive, num_nested } => {
-                    Some(IR(d, num_params, num_indices, all, ctors, is_rec, is_reflexive, num_nested))
-                }
-                _ => None,
-            }
-        };
         isd(n: u32) -> B => c.g.delta().is_some_and(|(_, o)| o.4.contains_key(&n));
-        pnest(n: u32, nn: u64) -> B => nn != 0 && c.g.pin_nest(n);
-        cbs(sib: u32, excl: O<&S3>, out: &mut S3) => {
-            if let Some(s) = c.indo(sib) { out.extend(s.4); }
-            if let Some(ms) = c.g.sb(sib) { out.extend(ms.iter().copied().filter(|m| excl.is_none_or(|x| !x.contains(m)))); }
-        };
-        lcm(e: E, k: Mk) -> O<E> => {
-            if !c.s.fast() { return None; }
-            let (m, ix) = (c.ex.mt(e), cic_memo_kind_idx(k));
-            [(Some(&c.cc[ix]), c.s.epoch, false), (c.g.cp().map(|b| &b.12[ix]), c.s.base_epoch, true)]
-                .into_iter()
-                .find_map(|(mp, ep, ab)| mp.and_then(|t| t.get(&e).copied()).filter(|_| c.s.memo_ok(e, k, ep, m, ab)))
-        };
-        ldc(e: E, i: U) -> O<E> => (c.s.fast() && c.ex.mt(e).loose_bvar_range == 0).then(|| c.dc[i].get(&e).copied()).flatten();
     }
     fn il(&mut self, eid: u64, alw: O<&[u32]>, d: U) -> RC<L> {
         let md = self.s.limits.max_depth;
@@ -407,12 +319,24 @@ impl<'a, T: Uo> KC<'a, T> {
         r
     }
 }
+impl<T: Uo> dce::CicEnvCacheHost for KC<'_, T> {
+    im! {
+        c;
+        cc_state() -> &KS => &c.s;
+        cc_expr_meta(e: E) -> ExprMeta => c.ex.meta(e);
+        cc_closed_get(i: U, e: E) -> O<E> => c.cc[i].get(&e).copied();
+        cc_base_closed_get(i: U, e: E) -> O<E> => c.g.cp().and_then(|b| b.12[i].get(&e).copied());
+        cc_decl_get(i: U, e: E) -> O<E> => c.dc[i].get(&e).copied();
+        cc_decl_lens() -> [U; 3] => [c.dc[0].len(), c.dc[1].len(), c.dc[2].len()];
+    }
+    im!(mut c; cc_put_slot(cl: B, i: U, k: E, v: E) => { (if cl { &mut c.cc[i] } else { &mut c.dc[i] }).insert(k, v); });
+}
 struct Wk<A>(A);
 impl cw::CicRwoMemo for Wk<M<(E, u32), E>> {
     im!(m; rwo_get(e: E, o: u32) -> O<E> => m.0.get(&(e, o)).copied(); rwo_len() -> U => m.0.len());
     im!(mut m; rwo_put(e: E, o: u32, v: E) => { m.0.insert((e, o), v); });
 }
-impl cw::CicU64Work for Wk<(V<u64>, S<u64>)> {
+impl cw::CicU64Work for Wk<(V6, S6)> {
     im!(mut w; u64_pop() -> O<u64> => w.0.0.pop(); u64_push(x: u64) => w.0.0.push(x); u64_visit(x: u64) -> B => w.0.1.insert(x));
 }
 impl cw::CicMntWork for Wk<(V<(E, U)>, S<E>)> {
@@ -436,24 +360,9 @@ impl<'a, T: Uo> cw::CicKcAux<'a> for KC<'a, T> {
     im! {
         c;
         kc_lps(nm: u32) -> &'a [u32] => c.g.gd(nm).map_or(&[], lp);
-        kc_ind_s(nm: u32) -> (&'a [u32], &'a [u32]) => c.indo(nm).map_or((&[], &[]), |i| (i.3, i.4));
+        kc_ind_s(nm: u32) -> (&'a [u32], &'a [u32]) => c.g.gd(nm).and_then(|d| d.detail.as_ind()).map_or((&[], &[]), |i| (i.1, i.2));
         kc_ie_get(eid: u64) -> O<E> => lk_ec(c.g.cp().map(|b| &b.11), &c.emp, eid);
-        kc_raw_expr(eid: u64) -> O<cw::CicRawExprView> => {
-            use cw::CicRawExprView as W;
-            let ex = c.g.ge(eid)?;
-            if let Some((k, a, b)) = ex.bin() { return Some(W::Bin(k, a, b)); }
-            if let Some((t, v, b)) = ex.as_let() { return Some(W::Let(t, v, b)); }
-            Some(match ex {
-                Ex::MData { inner } => W::MData(*inner),
-                Ex::BVar(i) => W::BVar(*i),
-                Ex::Sort(l) => W::Sort(*l),
-                Ex::Const { name, us } => W::Const(*name, us.len()),
-                Ex::Lit(Elit::NatVal(_)) => W::NatLit,
-                Ex::Lit(Elit::StrVal(_)) => W::StrLit,
-                Ex::Proj { type_name, idx, struct_expr } => W::Proj(*type_name, *idx, *struct_expr),
-                _ => unreachable!(),
-            })
-        };
+        kc_raw_expr(eid: u64) -> O<cw::CicRawExprView> => c.g.ge(eid).map(|e| dce::cic_env_raw_expr_view_core(e.as_ref()));
         kc_raw_us(eid: u64) -> &'a [u64] => match c.g.ge(eid) { Some(Ex::Const { name: _, us }) => us, _ => &[] };
         kc_raw_lit(eid: u64) -> &'a [u8] => match c.g.ge(eid) { Some(Ex::Lit(Elit::NatVal(s) | Elit::StrVal(s))) => s.as_bytes(), _ => &[] };
     }
@@ -468,13 +377,13 @@ impl<'a, T: Uo> cw::CicKcAux<'a> for KC<'a, T> {
 macro_rules! mk_view {
     ($c:expr) => {
         Cav {
-            lv_b: $c.lv.bs(),
+            lv_b: $c.lv.base_slice(),
             lv_d: &$c.lv.1,
-            ex_b: $c.ex.bs(),
+            ex_b: $c.ex.base_nodes(),
             ex_d: &$c.ex.1,
-            us_b: $c.ex.blv(),
+            us_b: $c.ex.0.map_or(&[], |b| &b.us),
             us_d: &$c.ex.3,
-            bt_b: $c.ex.bb(),
+            bt_b: $c.ex.0.map_or(&[], |b| &b.bytes),
             bt_d: &$c.ex.4,
             lc: &$c.lc,
             ab: &$c.ab,
@@ -489,82 +398,46 @@ impl<T: Uo> Ckh for KC<'_, T> {
         c;
         st() -> &KS => &c.s;
         view() -> Cav<'_> => mk_view!(c);
-        cache_get(e: E, k: Mk, cl_only: B) -> O<E> => {
-            let (ul, a, b) = cw::cic_cache_get_mode(k, cl_only);
-            let hit = if ul { c.lcm(e, k) } else { None };
-            hit.or_else(|| (a < 3).then(|| c.ldc(e, a as U)).flatten())
-                .or_else(|| (b < 3).then(|| c.ldc(e, b as U)).flatten())
-        };
+        cache_get(e: E, k: Mk, cl_only: B) -> O<E> => dce::cic_env_cache_get_core(c, e, k, cl_only);
         decl_lps(nm: u32) -> &[u32] => cw::CicKcAux::kc_lps(c, nm);
         ind_slices(nm: u32) -> (&[u32], &[u32]) => cw::CicKcAux::kc_ind_s(c, nm);
-        rec_all(nm: u32) -> &[u32] => c.g.gd(nm).and_then(reco).map_or(&[], |r| r.0);
+        rec_all(nm: u32) -> &[u32] => c.g.gd(nm).and_then(|d| d.detail.as_rec()).map_or(&[], |r| r.0);
         lookup_name_str(s: &str) -> O<u32> => c.g.lk(s);
         name_is_str(nm: u32, s: &str) -> B => c.g.nm(nm, s);
         decl_digest_opt(nm: u32) -> O<B3> => c.g.tdig_id(nm).ok();
-        rec_sibling_rec_name(inm: u32) -> O<u32> => c.g.lk(&(c.dp(inm) + ".rec"));
-        raw_level(eid: u64) -> O<Crl> => Some(match c.g.lv(eid)? {
-            El::Zero => Crl::Zero, El::Succ(a) => Crl::Succ(a), El::Max(a, b) => Crl::Max(a, b),
-            El::IMax(a, b) => Crl::IMax(a, b), El::Param(p) => Crl::Param(p),
-        });
+        rec_sibling_rec_name(inm: u32) -> O<u32> => c.g.lk(&(c.dp(inm) + dce::DAG_CIC_ENV_REC_SUFFIX));
+        raw_level(eid: u64) -> O<Crl> => c.g.lv(eid).map(dce::cic_env_map_raw_level);
         prep_ctor_admit(cnm: u32, inm: u32) -> RC<(U, B)> => cw::cic_kc_prep_ctor(c, cnm, inm);
         prep_rec_admit(rnm: u32, tnm: u32, tm: u64, ipr: B, idnz: B, sub: B, c0: O<u64>) -> RC<B> => cw::cic_kc_prep_rec(c, rnm, tnm, tm, ipr, idnz, sub, c0);
-        decl_head(nm: u32) -> O<CicDeclHead> => {
-            let d = c.g.gd(nm)?;
-            let qk = if let DD::Quot { quot_kind } = d.detail { Some(quot_kind) } else { None };
-            Some(CicDeclHead::new(
-                d.name, d.kind, lp(d).len(), d.type_expr, d.value_expr, qk,
-                c.isd(nm), d.detail.as_rec().is_some(), matches!(d.detail, DD::Def { hints: _ }),
-            ))
-        };
-        ind_info(nm: u32) -> O<CicIndInfo> => {
-            let i = c.indo(nm)?;
-            Some(CicIndInfo::new(
-                i.0.name, i.0.type_expr, i.1, i.2, i.3.len(), i.4.len(), lp(i.0).len(),
-                i.5, i.6, i.7, hv(i.0), c.isd(nm), c.pnest(nm, i.7),
-            ))
-        };
-        ctor_info(nm: u32) -> O<CicCtorInfo> => {
-            let d = c.g.gd(nm)?;
-            let (i, ci, np, nf) = d.detail.as_ctor()?;
-            let pn = c.indo(i).is_some_and(|x| c.pnest(nm, x.7));
-            Some(CicCtorInfo::new(d.name, d.type_expr, i, ci, np, nf, lp(d).len(), hv(d), c.isd(nm), pn))
-        };
+        decl_head(nm: u32) -> O<CicDeclHead> => dce::cic_env_decl_head_core(&Ew(&c.g), nm, c.isd(nm));
+        ind_info(nm: u32) -> O<CicIndInfo> => dce::cic_env_ind_info_core(&Ew(&c.g), nm, c.isd(nm), c.g.pin_nest(nm));
+        ctor_info(nm: u32) -> O<CicCtorInfo> => dce::cic_env_ctor_info_core(&Ew(&c.g), nm, c.isd(nm), c.g.pin_nest(nm));
         rec_info(nm: u32) -> O<CicRecInfo> => {
-            let d = c.g.gd(nm)?;
-            let (all, np, ni, nmo, nmi, rs, k) = reco(d)?;
-            let (a0, has) = cw::cic_rec_first_all(all);
-            Some(CicRecInfo::new(
-                d.name, all.len(), a0, np, ni, nmo, nmi, rs.len(), lp(d).len(),
-                k, hv(d), c.isd(nm), c.g.pin_nest(nm), has && c.g.pin_nest(a0),
-            ))
+            let a0 = c.g.gd(nm).and_then(|d| d.detail.as_rec()).map_or(0, |r| dce::cic_env_rec_head(r.0).0);
+            dce::cic_env_rec_info_core(&Ew(&c.g), nm, c.isd(nm), c.g.pin_nest(nm), c.g.pin_nest(a0))
         };
-        rec_rule_at(nm: u32, idx: U) -> O<CicRecRuleInfo> => { let r = reco(c.g.gd(nm)?)?.5.get(idx)?; Some(CicRecRuleInfo::new(r.ctor, r.nfields, r.rhs)) };
+        rec_rule_at(nm: u32, idx: U) -> O<CicRecRuleInfo> => dce::cic_env_rec_rule_at_core(&Ew(&c.g), nm, idx);
         unfold_hint(h: E) -> O<Crh> => {
-            let n = c.ex.nd(h);
-            let DD::Def { hints } = (n.tag == CicExprTag::Const).then(|| c.g.gd(n.a)).flatten()?.detail else { return None };
-            Some(cic_hint_to_core(hints))
+            let n = c.ex.node(h);
+            dce::cic_env_unfold_hint_lookup_ops(&Ew(&c.g), n.tag, n.a)
         };
-        rec_target_idx(rnm: u32) -> O<U> => {
-            let rns = c.dp(rnm);
-            let pre = &rns[..cic_strip_rec_suffix(rns.as_bytes())?];
-            reco(c.g.gd(rnm)?)?.0.iter().position(|&x| c.dp(x) == pre)
-        };
+        rec_target_idx(rnm: u32) -> O<U> => dce::cic_env_rec_target_idx_core(&Ops, &Ew(&c.g), rnm);
         check_ind_pre(nm: u32) -> RC => cw::cic_kc_check_ind_pre(c, nm);
     }
     im! {
         mut c;
         split_mut() -> (&mut KS, Cav<'_>) => (&mut c.s, mk_view!(c));
-        lv_intern(nd: LN) -> RC<L> => c.lv.al(nd);
+        lv_intern(nd: LN) -> RC<L> => c.lv.alloc(nd);
         lm_op(eid: u64, set: O<L>) -> O<L> => match set {
             None => lk_ec(c.g.cp().map(|b| &b.10), &c.lm, eid),
             Some(k) => c.lm.insert(eid, k),
         };
-        ex_alloc(nd: CN, us: &[u32], lit: &[u8]) -> RC<E> => c.ex.al(nd, us, lit);
+        ex_alloc(nd: CN, us: &[u32], lit: &[u8]) -> RC<E> => c.ex.alloc(nd, us, lit);
         ex_alloc_const_span(nm: u32, s: U, n: U) -> RC<E> => {
             let us = c.lb[s..s + n].to_vec();
-            c.ex.al(CN::const_ref(nm, 0, n as u32), &us, &[])
+            c.ex.alloc(CN::const_ref(nm, 0, n as u32), &us, &[])
         };
-        alloc_nat_u128(v: u128) -> RC<E> => { let s = v.to_string(); c.ex.al(CN::nat_ref(0, 0), &[], s.as_bytes()) };
+        alloc_nat_u128(v: u128) -> RC<E> => { let s = v.to_string(); c.ex.alloc(CN::nat_ref(0, 0), &[], s.as_bytes()) };
         local_push(ld: CicLocalDecl) => c.lc.push(ld);
         arg_push(v: E) => c.ab.push(v);
         ib_push(fid: u32, fv: E, dom: E) => c.ib.push((fid, fv, dom));
@@ -578,7 +451,9 @@ impl<T: Uo> Ckh for KC<'_, T> {
         rwo_abs_1(e: E, fid: u32, d: U) -> RC<E> => c.rwo_m(e, false, &[], fid, d);
         dc_push(e: E) -> CicArgSpan => cw::cic_kc_dc_push(c, e);
         validate_lps_and_intern(nm: u32, rhs_opt: O<u64>) -> RC<E> => {
-            cw::cic_kc_validate_lps_and_intern(c, nm, rhs_opt, &mut Wk((vec![], S::new())), &mut Wk((vec![], S::new())))
+            cw::cic_kc_validate_lps_and_intern(
+                c, nm, rhs_opt, &mut Wk((vec![], S::new())), &mut Wk((vec![], S::new())),
+            )
         };
         finalize_icr(req: CicIcrFinish) -> RC<Vs> => cw::cic_kc_finalize_icr(c, req);
         finalize_axiom(nm: u32) -> RC<Vs> => { let anm = c.dp(nm); cw::cic_kc_finalize_axiom(c, nm, anm.as_bytes()) };
@@ -595,61 +470,42 @@ impl<T: Uo> Ckh for KC<'_, T> {
         expand_nat_lit_node(e: E, pin: B) -> RC<O<O<E>>> => {
             let mut bs = c.ex.lit(e).to_vec();
             Ok(match c.s.nlit_step(&mut bs, pin)? {
-                None => None,
-                Some(None) => Some(None),
-                Some(Some((st, en))) => Some(Some(c.ex.al(CN::nat_ref(0, 0), &[], &bs[st..en])?)),
+                None => None, Some(None) => Some(None),
+                Some(Some((st, en))) => Some(Some(c.ex.alloc(CN::nat_ref(0, 0), &[], &bs[st..en])?)),
             })
         };
-        cache_put(k: E, v: E, kind: Mk) => {
-            if let Some((cl, mk, val)) = cw::cic_cache_put_plan(&c.s, kind, c.ex.mt(k), v, [c.dc[0].len(), c.dc[1].len(), c.dc[2].len()]) {
-                let cs = if cl { &mut c.cc } else { &mut c.dc };
-                for i in 0..3 { if mk[i] { cs[i].insert(k, val); } }
-            }
-        };
+        cache_put(k: E, v: E, kind: Mk) => dce::cic_env_cache_put_core(c, k, v, kind);
         rwo_inst(e: E, sp: O<(U, U)>, sv: E, d: U) -> RC<E> => match sp {
             Some((s, n)) => { let sl = c.ab[s..s + n].to_vec(); c.rwo_m(e, true, &sl, 0, d) }
             None => c.rwo_m(e, true, &[sv], 0, d),
         };
     }
     fn mentions_ind_block(&mut self, e: E, inm: u32, mode: u8, ex_c: u32, d: U) -> RC<B> {
-        let ind = self.indo(inm).ok_or(Cce::InvalidInd)?;
-        let ib: S3 = ind.3.iter().copied().collect();
-        let (inc_ib, add_sib, excl_ib) = cw::cic_mentions_mode_flags(mode);
-        let (tgts, iall) = if !add_sib {
-            (ib, None)
-        } else {
-            let mut b = if inc_ib { ib.clone() } else { S::from([ex_c]) };
-            let ex = excl_ib.then_some(&ib);
-            for &sib in ind.3 {
-                self.cbs(sib, ex, &mut b);
-            }
-            (b, Some(ind.3))
-        };
+        let (_, all, _, _) = self
+            .g
+            .gd(inm)
+            .and_then(|x| x.detail.as_ind())
+            .ok_or(Cce::InvalidInd)?;
+        let (tgts, has_sib) =
+            dce::cic_env_mentions_collect_core(&Ops, &Ew(&self.g), all, mode, ex_c);
         let g = self.g;
         cw::cic_kc_mnt(
             self,
             &mut Wk((vec![(e, d)], S::new())),
-            &Wk((&tgts, iall, g)),
+            &Wk((&tgts, has_sib.then_some(all), g)),
         )
     }
 }
-fn cdeps_k<X: EV + ?Sized>(env: &X, es: impl IntoIterator<Item = u64>, lt: B, raw: &mut S3) -> R {
-    for e in es {
-        cdeps(env, e, lt, raw).map_err(|err| Ne::new(QU, err.message))?;
-    }
-    Ok(())
+pub(super) fn push_dd(det: &DD, ds: &mut V3, es: &mut V6) {
+    dce::cic_env_push_dd_view_ops(&Ops, det.as_core(), &RrView(det), ds, es);
 }
-pub(super) fn push_dd(det: &DD, ds: &mut V3, es: &mut V<u64>) {
-    if let Some((_, all, cs, _)) = det.as_ind() {
-        ds.extend(all.iter().chain(cs).copied());
-    } else if let Some((ind, _, _, _)) = det.as_ctor() {
-        ds.push(ind);
-    } else if let Some((all, _, rs)) = det.as_rec() {
-        ds.extend(all.iter().copied());
-        for r in rs {
-            ds.push(r.ctor);
-            es.push(r.rhs);
-        }
+struct SccF<S_, H_>(S_, H_);
+impl<S_: Fn(u32) -> B, H_: Fn(u32) -> B> dce::CoreSccFilter for SccF<S_, H_> {
+    fn scc_skip(&self, d: u32) -> B {
+        (self.0)(d)
+    }
+    fn scc_has_local(&self, d: u32) -> B {
+        (self.1)(d)
     }
 }
 pub(super) fn scc_deps<X: EV + ?Sized>(
@@ -661,124 +517,73 @@ pub(super) fn scc_deps<X: EV + ?Sized>(
     has_l: impl Fn(u32) -> B,
     all_ind: B,
 ) -> R<V3> {
-    let ms = bm
-        .get(&rep)
-        .map_or(core::slice::from_ref(&rep), V::as_slice);
-    let ic = ms
-        .iter()
-        .filter(|&&m| env.dc(m).is_some_and(|d| cic_is_ind_family_kind(d.kind)))
-        .count();
-    let is_ind = cic_scc_is_ind_block(all_ind, ms.len(), ic);
-    let (mut raw, mut xd, mut xe) = (S::new(), vec![], vec![]);
-    for &m in ms {
-        let d = env.dc(m).k(QU)?;
-        xe.push(d.type_expr);
-        xe.extend(d.value_expr);
-        push_dd(&d.detail, &mut xd, &mut xe);
+    Ok(dce::cic_env_scc_deps_core_ops::<
+        H,
+        String,
+        _,
+        _,
+        _,
+        _,
+        _,
+        V3,
+        V6,
+        S6,
+        S3,
+    >(
+        &Ops,
+        &Ew(env),
+        &SccF(skip, has_l),
+        rep,
+        rep_of,
+        bm,
+        all_ind,
+    )?)
+}
+struct TopoH<F>(F);
+impl<F: FnMut(u32) -> R<V3>> dce::CoreTopoDepsHost<V3, Ne> for TopoH<F> {
+    fn topo_deps(&mut self, r: u32) -> R<V3> {
+        (self.0)(r)
     }
-    raw.extend(xd);
-    cdeps_k(env, xe, true, &mut raw)?;
-    let (mut dr, mut seen) = (V::with_capacity(raw.len()), S::new());
-    for dep in raw {
-        if skip(dep) {
-            continue;
-        }
-        let drep = *rep_of.get(&dep).unwrap_or(&dep);
-        if let Some(r) = cic_scc_emit_dep(has_l(dep), drep, rep, is_ind)? {
-            if seen.insert(r) {
-                dr.push(r);
-            }
-        }
+    fn map_exec_err(&self, e: Cce) -> Ne {
+        e.into()
     }
-    Ok(dr)
 }
 pub(super) fn topo_dfs<F: FnMut(u32) -> R<V3>>(
     roots: &[u32],
     rep_of: &M<u32, u32>,
     bm: &M<u32, V3>,
     max_d: U,
-    mut cdeps: F,
+    cdeps: F,
 ) -> R<V<V3>> {
-    let (mut st, mut out, mut tot) = (M::new(), vec![], 0usize);
-    for &rn in roots {
-        let rr = *rep_of.get(&rn).unwrap_or(&rn);
-        if cw::cic_topo_root_done(st.get(&rr).copied()) {
-            continue;
-        }
-        let mut stk = vec![(rr, cdeps(rr)?, 0)];
-        st.insert(rr, 1u8);
-        while let Some((rep, deps, nx)) = stk.last_mut() {
-            if *nx < deps.len() {
-                let nr = deps[*nx];
-                *nx += 1;
-                if cw::cic_topo_dfs_classify_edge(st.get(&nr).copied())?
-                    == cw::CicTopoDfsStep::PushNode
-                {
-                    stk.push((nr, cdeps(nr)?, 0));
-                    st.insert(nr, 1u8);
-                }
-            } else {
-                let done = *rep;
-                stk.pop();
-                st.insert(done, 2u8);
-                let ms = bm.get(&done).cloned().unwrap_or_else(|| vec![done]);
-                tot = cic_topo_accumulate_decls(tot, ms.len(), max_d)?;
-                out.push(ms);
-            }
-        }
-    }
-    Ok(out)
+    dce::cic_env_topo_dfs_core_ops::<_, _, _, M<u32, u8>, V3, V<V3>, V<(u32, V3, U)>, _, _>(
+        &Ops,
+        roots,
+        rep_of,
+        bm,
+        max_d,
+        &mut TopoH(cdeps),
+        10_000_000,
+    )
 }
 pub(super) fn push_unique(v: &mut V3, x: u32) {
-    if !v.contains(&x) {
-        v.push(x);
-    }
+    dce::cic_env_push_unique_u32(&Ops, v, x);
 }
 pub(super) fn scc_kind_rank(k: O<Ek>) -> u8 {
-    cic_scc_kind_rank(k)
+    dce::cic_env_scc_rank(k)
 }
 fn topo_multi(dag: &Dag, roots: &[u32], l: &Kl) -> R<V<V3>> {
-    let (g, ord) = (|x| dag.get_decl(x), dag.decl_order());
-    let dt = |x| g(x).map(|d| &d.detail);
-    let ind = |x| dt(x).and_then(DD::as_ind);
-    let sa = |x, all: &[u32]| ind(x).is_some_and(|(_, b, _, _)| b == all);
-    cic_check_topo_roots(roots.len(), roots.iter().all(|&r| g(r).is_some()))?;
-    let (mut rep, mut bm, mut ibp) = (M::new(), M::new(), M::<u32, V3>::new());
-    for &nm in ord {
-        let Some((_, all, cs, _)) = ind(nm) else {
-            continue;
-        };
-        let Some(p) = cic_ind_block_root(all, nm, all.iter().all(|&s| sa(s, all))) else {
-            continue;
-        };
-        let ms = ibp.entry(p).or_default();
-        for x in all.iter().copied().chain(cs.iter().copied().filter(|&c| {
-            dt(c)
-                .and_then(DD::as_ctor)
-                .is_some_and(|(i, _, _, _)| i == nm)
-        })) {
-            push_unique(ms, x);
-        }
-    }
-    for &nm in ord {
-        if let Some(ms) = dt(nm).and_then(DD::as_rec).and_then(|(a, _, _)| {
-            a.first()
-                .filter(|&&p| sa(p, a))
-                .and_then(|p| ibp.get_mut(p))
-        }) {
-            push_unique(ms, nm);
-        }
-    }
-    for (p, mut ms) in ibp {
-        ms.sort_by_key(|&m| scc_kind_rank(g(m).map(|d| d.kind)));
-        for &m in &ms {
-            cw::cic_check_ind_member_unique(g(m).is_some(), rep.insert(m, p).is_none())
-                .map_err(Ne::ke)?;
-        }
-        bm.insert(p, ms);
-    }
+    let (rep, bm): (M<u32, u32>, M<u32, V3>) =
+        dce::cic_env_build_ind_scc_maps_core(&Ops, &Ew(dag), dag.decl_order(), roots)?;
     topo_dfs(roots, &rep, &bm, l.max_decls, |r| {
-        scc_deps(dag, r, &rep, &bm, |_| false, |d| g(d).is_some(), false)
+        scc_deps(
+            dag,
+            r,
+            &rep,
+            &bm,
+            |_| false,
+            |d| dag.get_decl(d).is_some(),
+            false,
+        )
     })
 }
 pub fn check_export_dag_kernel(dag: &Dag, r: &str, l: &Kl) -> R<Nkr> {
@@ -796,18 +601,21 @@ pub fn check_export_dag_kernel_with_observer<T: Uo>(
 ) -> R<Nkr> {
     vlim(l)?;
     let rn = dag.lk(root).k(QU)?;
-    let ids: V3 = topo_multi(dag, &[rn], l)?.into_iter().flatten().collect();
+    let topo = topo_multi(dag, &[rn], l)?;
+    let sccs = topo.len();
+    let ids: V3 = topo.into_iter().flatten().collect();
     let mut ch = KC::new(Kes::Full(dag), *l, m, o, None, 0);
     let ww = cw::cic_kc_run_export_decls(&mut ch, &ids, *l)
         .map_err(|(nm, e)| Ne::new(cic_map_exec_err_code_for_mode(e, false), ch.dp(nm) + ":"))?;
+    let ew: VerifiedCicEnvStateWitness = dce::cic_env_verify_kernel_run(&ww, sccs, *l)?;
     Ok(Nkr(
         root.into(),
-        ww.checked_decls(),
-        ww.checked_theorems(),
-        ww.checked_defs(),
-        ax_mask(ww.permitted_axiom_mask()),
-        ww.steps_used(),
-        ww.expr_nodes(),
+        ew.checked_decls(),
+        ew.checked_theorems(),
+        ew.checked_defs(),
+        ax_mask(ew.permitted_axiom_mask()),
+        ew.steps_used(),
+        ew.expr_nodes_allocated(),
     ))
 }
 pub struct BaseEnvCheckpoint(
@@ -840,7 +648,7 @@ impl Bcp {
     im! {
         b;
         pub base_decl_count() -> U => b.1.len();
-        pub expr_nodes_allocated() -> U => b.9.0.len();
+        pub expr_nodes_allocated() -> U => b.9.nodes.len();
         lk_disp(d: &str) -> O<u32> => if d.is_empty() { Some(0) } else { b.7.lk(d).or_else(|| b.6.get(d).copied()) };
     }
 }
@@ -855,11 +663,7 @@ sealed_record! {
     )
 }
 impl Bdr {
-    im! {
-        b;
-        pub target_axioms_used() -> O<&[String]> => b.8.as_deref();
-        pub target_root() -> O<&str> => b.2.as_deref();
-    }
+    im!(b; pub target_axioms_used() -> O<&[String]> => b.8.as_deref(); pub target_root() -> O<&str> => b.2.as_deref());
 }
 pub(super) fn dlim(l: Kl) -> DriverLimits {
     l.to_driver_limits()
@@ -879,6 +683,18 @@ pub fn checkpoint_base_env_with_mode(n: &[u8], r: Bcr<'_>, m: U, l: &Kl, em: Em)
 pub fn checkpoint_base_dag(d: Dag, r: Bcr<'_>, l: &Kl) -> R<Bcp> {
     checkpoint_base_dag_with_mode(d, r, l, Em::Standard)
 }
+struct BaseChk<'a, 'b>(&'a mut KC<'b, NoOp>, &'b Dag);
+impl dce::CoreBaseCheckHost<Ne> for BaseChk<'_, '_> {
+    fn bc_check_decl(&mut self, nm: u32) -> R<u8> {
+        Ok(self
+            .0
+            .cdecl_ctx(self.1.get_decl(nm).k(QU)?)?
+            .permitted_axiom_bit)
+    }
+    fn bc_map_exec_err(&self, e: Cce) -> Ne {
+        e.into()
+    }
+}
 pub fn checkpoint_base_dag_with_mode(bd: Dag, roots: Bcr<'_>, l: &Kl, mode: Em) -> R<Bcp> {
     vlim(l)?;
     let rids: V3 = match roots {
@@ -887,34 +703,20 @@ pub fn checkpoint_base_dag_with_mode(bd: Dag, roots: Bcr<'_>, l: &Kl, mode: Em) 
     };
     cic_checkpoint_require_nonempty_roots(rids.len())?;
     let topo = topo_multi(&bd, &rids, l)?;
-    let (mut vids, mut bn, mut xnm, mut bam, mut bmask, mut ct, mut cd) =
-        (S::new(), S::new(), M::new(), M::new(), 0u8, 0, 0);
+    let (mut vids, mut bn, mut xnm, mut bam) = (S::new(), S::new(), M::new(), M::new());
     let (lv, ex, lm, em, cc, bp, op, ww) = {
         let mut ch = KC::new(Kes::Full(&bd), *l, mode, NoOp, None, 0);
-        for &nm in topo.iter().flatten() {
-            let d = bd.get_decl(nm).k(QU)?;
-            (ct, cd) = cic_check_base_decl_ids_and_count(
-                nm,
-                lp(d),
-                d.type_expr,
-                d.value_expr,
-                d.kind,
-                ct,
-                cd,
-            )?;
-            let ab = ch.cdecl_ctx(d)?.permitted_axiom_bit;
-            bmask |= ab;
-            bam.insert(nm, ab);
-            vids.insert(nm);
-            for &id in once(&nm).chain(lp(d)) {
-                let s = bd.dp(id);
-                if bd.lk(&s).is_none() {
-                    xnm.insert(s, id);
-                }
-            }
-            bn.insert(bd.dp(nm));
-        }
-        let all_ids: V<u64> = ch.lm.keys().chain(ch.emp.keys()).copied().collect();
+        let (bmask, ct, cd) = dce::cic_env_checkpoint_decls_ops(
+            &Ops,
+            &Ew(&bd),
+            &mut BaseChk(&mut ch, &bd),
+            &topo,
+            &mut vids,
+            &mut bn,
+            &mut xnm,
+            &mut bam,
+        )?;
+        let all_ids: V6 = ch.lm.keys().chain(ch.emp.keys()).copied().collect();
         let (bp, op, ww) = cw::cic_kc_probe_base_and_finish(
             &mut ch,
             &Wk(&vids),
@@ -926,8 +728,16 @@ pub fn checkpoint_base_dag_with_mode(bd: Dag, roots: Bcr<'_>, l: &Kl, mode: Em) 
             *l,
         )?;
         (
-            FLA(ch.lv.1, ch.lv.2),
-            FEA(ch.ex.1, ch.ex.2, ch.ex.3, ch.ex.4),
+            FLA {
+                nodes: ch.lv.1,
+                intern: ch.lv.2,
+            },
+            FEA {
+                nodes: ch.ex.1,
+                hc: ch.ex.2,
+                us: ch.ex.3,
+                bytes: ch.ex.4,
+            },
             ch.lm,
             ch.emp,
             ch.cc,
@@ -936,40 +746,20 @@ pub fn checkpoint_base_dag_with_mode(bd: Dag, roots: Bcr<'_>, l: &Kl, mode: Em) 
             ww,
         )
     };
-    let gm = |m: &M<_, u8>, k| m.get(&k).copied().unwrap_or(0);
-    for blk in &topo {
-        let (mut mks, mut es, mut ed) = (V::with_capacity(blk.len()), vec![], vec![]);
-        for (di, &d) in blk.iter().enumerate() {
-            let dl = bd.get_decl(d).k(QU)?;
-            let mut raw = S::new();
-            cdeps_k(
-                &bd,
-                once(dl.type_expr).chain(dl.value_expr),
-                false,
-                &mut raw,
-            )?;
-            let mut m = gm(&bam, d);
-            for x in raw.into_iter().filter(|x| *x != d && vids.contains(x)) {
-                m |= gm(&bam, x);
-                if let Some(si) = cic_find_u32_in_multi(blk, x) {
-                    es.push(si);
-                    ed.push(di);
-                }
-            }
-            bam.insert(d, m);
-            mks.push(m);
-        }
-        if blk.len() > 1 {
-            cic_propagate_scc_axiom_masks(&mut mks, &es, &ed);
-            for (&d, m) in blk.iter().zip(mks) {
-                bam.insert(d, m);
-            }
-        }
-    }
+    dce::cic_env_propagate_base_sccs_core_ops::<H, String, _, _, _, V3, V6, S6, S3, V<U>, V<u8>, _>(
+        &Ops,
+        &Ew(&bd),
+        &topo,
+        &vids,
+        &mut bam,
+    )?;
+    let cl_b3 = compute_base_closure_blake3(&bd, &bn)?;
+    let ew: VerifiedCicEnvStateWitness =
+        dce::cic_env_verify_base_checkpoint_witness(&ww, bn.len(), topo.len(), *l, &cl_b3)?;
     let sids = vids.iter().copied().collect();
-    let am = ww.permitted_axiom_mask();
+    let am = ew.permitted_axiom_mask();
     Ok(Bcp(
-        compute_base_closure_blake3(&bd, &bn)?,
+        cl_b3,
         bn,
         vids,
         sids,
@@ -985,9 +775,9 @@ pub fn checkpoint_base_dag_with_mode(bd: Dag, roots: Bcr<'_>, l: &Kl, mode: Em) 
         bp,
         op,
         ax_mask(am),
-        ww.checked_theorems(),
-        ww.checked_defs(),
-        ww.steps_used(),
+        ew.checked_theorems(),
+        ew.checked_defs(),
+        ew.steps_used(),
     ))
 }
 mod delta_verify;
