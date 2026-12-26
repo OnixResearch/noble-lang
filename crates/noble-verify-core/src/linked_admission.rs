@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 use crate::{evidence::*, recipe::*, resource_bound::*};
 use alloc::{boxed::Box, format};
-use noble_pcc_elf_core::tcb_parsers::cic_ev_wc_core as cw;
+use noble_pcc_elf_core::admission_core::AdmissionCoreError;
 pub use noble_pcc_elf_core::tcb_parsers::evidence_admit_core::*;
-use noble_pcc_elf_core::{admission_core::*, bound_dominance_core::*, linked_window_core::*};
+use noble_pcc_elf_core::tcb_parsers::{cic_ev_wc_core as cw, pilot_port_res_core::ops as p};
 define_coded_error!(LinkedAdmissionError, k);
 pub type CalleeLeakageContract = cw::CoreCalleeLeakageContract<V<Sl>, Sl, Tr>;
 pub type EntryPreconditionBinding = cw::CoreEntryPreconditionBinding<String, Tr>;
@@ -31,9 +31,6 @@ fn vnp(e: &Be) -> R {
 }
 fn vvd(e: &Be, d: &Id) -> R {
     Ok(e.validate_vars_declared(d)?)
-}
-fn mw(d: U, sc: &'static str) -> impl FnOnce(LinkedWindowError) -> E {
-    move |err| E::ke(map_linked_window_error_code(err, d, sc))
 }
 impl_from_err!(E; ResourceBoundError, AdmissionPolicyError);
 macro_rules! def_rlc_g {
@@ -74,6 +71,27 @@ fn id4(s: &Lbs) -> [&str; 4] {
         &s.exec_fn.fn_name,
     ]
 }
+fn with_box<T>(
+    dom: &Id,
+    f: impl FnOnce(&BeView<'_>, &p::BeBox<'_, BeView<'_>>) -> Result<T, &'static str>,
+) -> R<T> {
+    let (mut mn, mut mx, mut hm, mut om) = (vec![], vec![], vec![], vec![]);
+    for r in dom.params.values() {
+        mn.push(r.min);
+        mx.push(r.max.unwrap_or(0));
+        hm.push(r.max.is_some());
+        om.push(r.max);
+    }
+    let vw = BeView(Some(dom), None, None);
+    let bx = p::BeBox {
+        view: &vw,
+        mins: &mn,
+        maxs: &mx,
+        has_max: &hm,
+        opt_maxs: &om,
+    };
+    f(&vw, &bx).map_err(E::ke)
+}
 impl Rlc {
     pub fn from_callee_witness(w: &Ccw, spec: Lbs) -> R<Self> {
         use {AccountingRule::*, ResourceUnit::*};
@@ -83,42 +101,41 @@ impl Rlc {
             w.proven_bound().clone(),
             props.leakage.clone(),
         );
-        spec.verify_from_witness(
-            &em,
-            id4(&spec),
-            &spec.placed_bytes,
-            &cd,
-            &ids.source_ssa_blake3,
-            &ids.artifact_blake3,
-            ib.unit() == InclusiveNativeInstructions
-                && ib.accounting_rule() == InclusiveNativeInsnCount,
-            spec.leakage_contract
-                .as_ref()
-                .map(|c| c.arg_labels.as_slice()),
-            cpl.as_ref().map(|e| e.policy),
-        )
-        .map_err(E::ke)?;
         let sb = props
             .final_memory
             .stack_bound
             .as_established()
             .k(E_LINKED_ZERO_PEAK_STACK)?;
-        let peak = match spec.peak_stack_fn.concrete_name_and_bytes() {
-            Some((n, x)) => cw::la_val_ps(
-                Some(n.as_bytes()),
-                x,
-                spec.kind,
-                eval_u64(sb.expr(), sb.input_domain(), true, SB)?,
-            ),
-            None => cw::la_val_ps(None, 0, spec.kind, 0),
-        }
-        .map_err(E::ke)?;
-        if let Some(n) = &spec.nested_layout {
-            vnp(&n.local_non_call_insns)?;
-            n.call_sites
-                .iter()
-                .try_for_each(|c| vnp(&c.invocation_count))?;
-        }
+        let (pn, pb) = spec
+            .peak_stack_fn
+            .concrete_name_and_bytes()
+            .map_or((None, 0), |(n, x)| (Some(n.as_bytes()), x));
+        let ns = spec
+            .nested_layout
+            .as_ref()
+            .map_or(&[][..], |n| n.call_sites.as_slice());
+        let peak = with_box(sb.input_domain(), |_, bx| {
+            p::la_cal_w(
+                &spec,
+                &em,
+                id4(&spec),
+                &spec.placed_bytes,
+                &cd,
+                &ids.source_ssa_blake3,
+                &ids.artifact_blake3,
+                ib.unit() == InclusiveNativeInstructions
+                    && ib.accounting_rule() == InclusiveNativeInsnCount,
+                spec.leakage_contract
+                    .as_ref()
+                    .map(|c| c.arg_labels.as_slice()),
+                cpl.as_ref().map(|e| e.policy),
+                pn,
+                pb,
+                bx,
+                sb.expr(),
+                ns,
+            )
+        })?;
         let mut out = Self(
             spec,
             peak,
@@ -154,26 +171,19 @@ impl Rlc {
 }
 sealed_record! {
     pub struct ValidatedLinkedGraph(
-        0 ref caller_name: String => str, 1 copy caller_ssa_blake3: B3, 2 copy caller_contract_id: B3,
-        3 copy caller_abi_id: B3, 4 copy caller_spec_id: O<B3>, 5 ref execution_model: Em,
-        6 copy checker_digest: B3, 7 copy caller_code_len: U, 8 copy caller_code_blake3: B3,
-        9 copy linked_image_len: U, 10 copy linked_image_blake3: B3, 11 ref direct_callees: V<Rlc> => [Rlc],
-        12 ref transitive_topo_order: V<B3> => [B3], 13 ref verified_edges: V<Vce> => [Vce],
-        14 copy effective_isa_mask: u32, 15 copy target_isa_mask: u32, 16 ref composed_inclusive_bound: Pb,
-        17 copy composed_stack_bytes: u64, 18 ref composed_stack_bound: Pb, 19 copy max_stack_bytes: u64,
-        20 copy leakage_checked: B, 21 copy graph_blake3: B3,
+        0 raw meta: p::Lgm, 1 ref caller_name: String => str, 2 ref execution_model: Em,
+        3 ref direct_callees: V<Rlc> => [Rlc], 4 ref transitive_topo_order: V<B3> => [B3],
+        5 ref verified_edges: V<Vce> => [Vce], 6 ref composed_inclusive_bound: Pb,
+        7 ref composed_stack_bound: Pb,
     )
 }
-impl Vlg {
-    im!(s; compute_graph_blake3() -> B3 => {
-        let Self(n, ss, c, a, p, m, d, l, cb, il, ib, dc, to, ve, ei, ti, ci, cs, ct, ms, lc, _) = s;
-        let dbs: V<B3> = dc.iter().map(|x| x.7).collect();
-        hash_linked_graph_digest_core(
-            n, ss, c, a, *p, &m.digest_blake3(), d, *l, cb, *il, ib, &dbs, to, ve,
-            *ei, *ti, &ci.digest_blake3(), *cs, &ct.digest_blake3(), *ms, *lc,
-        )
-    });
-}
+delegate_getters!(Vlg => 0 {
+    copy caller_ssa_blake3: B3, copy caller_contract_id: B3, copy caller_abi_id: B3,
+    copy caller_spec_id: O<B3>, copy checker_digest: B3, copy caller_code_len: U,
+    copy caller_code_blake3: B3, copy linked_image_len: U, copy linked_image_blake3: B3,
+    copy effective_isa_mask: u32, copy target_isa_mask: u32, copy composed_stack_bytes: u64,
+    copy max_stack_bytes: u64, copy leakage_checked: B, copy graph_blake3: B3,
+});
 fn sum_terms(mut ts: V<Be>) -> Be {
     if ts.len() == 1 {
         ts.remove(0)
@@ -206,9 +216,13 @@ impl ConsumerLinkedGraph {
         vnp(nc)?;
         vvd(nc, dm)?;
         let mut ctx = DfsCtx(
-            c.caller_ssa_blake3,
+            p::Lds::init(
+                c.caller_ssa_blake3,
+                c.checker_digest,
+                c.caller_isa_mask,
+                c.leakage_context.is_some(),
+            ),
             m,
-            c.checker_digest,
             dm,
             ig,
             catalog,
@@ -216,9 +230,6 @@ impl ConsumerLinkedGraph {
             S::new(),
             V::new(),
             V::new(),
-            c.caller_isa_mask,
-            c.leakage_context.is_some(),
-            LinkedMemoryEffect::ReadOnly,
         );
         let (dc, ts, msk) = verify_batch(
             &mut ctx,
@@ -229,18 +240,13 @@ impl ConsumerLinkedGraph {
             None,
             SB,
         )?;
-        let pw = cw::cic_verify_linked_graph_policy(
-            c.target_isa_mask,
-            ctx.10,
-            c.caller_frame_bytes,
-            msk,
+        let epw = p::la_pol_s(c, &ctx.0, msk, au.statement_blake3()).map_err(E::ke)?;
+        let sbb = noble_pcc_elf_core::linked_window_core::check_composed_stack_budget(
+            epw.stack_budget_bytes(),
+            0,
             c.max_stack_bytes,
-            c.checker_digest,
-            au.statement_blake3(),
-            ctx.11,
         )
-        .map_err(E::ke)?;
-        let sbb = pw.composed_stack_bytes();
+        .map_err(|_| E::ke(E_LINKED_STACK_BUDGET_EXCEEDED))?;
         let ib = Pb::new(
             InclusiveNativeInstructions,
             dm.clone(),
@@ -249,7 +255,9 @@ impl ConsumerLinkedGraph {
             InclusiveNativeInsnCount,
             c.bound_theorem_ref.clone(),
         )?;
-        chk_no_u64_ovf(&ib)?;
+        let _w = with_box(dm, |vw, bx| {
+            p::la_ovf(vw, bx, ib.expr(), bx.maxs, bx.has_max)
+        })?;
         let sb = Pb::new(
             StackBytes,
             Id::new("static_linked_stack", M::new())?,
@@ -258,32 +266,32 @@ impl ConsumerLinkedGraph {
             StaticPeakStackBytes,
             format!("{}_stack", c.bound_theorem_ref),
         )?;
-        let mut g = Vlg(
-            c.caller_name.clone(),
-            c.caller_ssa_blake3,
-            c.caller_contract_id,
-            c.caller_abi_id,
-            c.caller_spec_id,
-            m.clone(),
-            pw.checker_digest(),
-            c.caller_code_len,
+        let dbs: V<B3> = dc.iter().map(|x| x.7).collect();
+        let meta = p::la_fin_s(
+            c,
+            &epw,
+            &ctx.0,
+            &c.caller_name,
+            &m.digest_blake3(),
             cb3,
             ig.len(),
             ib3,
-            dc,
-            ctx.8,
-            ctx.9,
-            pw.effective_isa_mask(),
-            c.target_isa_mask,
-            ib,
-            sbb,
-            sb,
-            pw.max_stack_bytes(),
-            pw.leakage_checked(),
-            [0; 32],
+            &dbs,
+            &ctx.7,
+            &ctx.8,
+            &ib.digest_blake3(),
+            &sb.digest_blake3(),
         );
-        g.21 = g.compute_graph_blake3();
-        Ok(g)
+        Ok(Vlg(
+            meta,
+            c.caller_name.clone(),
+            m.clone(),
+            dc,
+            ctx.7,
+            ctx.8,
+            ib,
+            sb,
+        ))
     }
 }
 sealed_record! {
@@ -292,27 +300,20 @@ sealed_record! {
 impl ConsumerLinkedAdmissionBundle {
     pub fn bind(cap: &AdmissionCapability, g: Vlg) -> R<Self> {
         let (ids, pb) = (cap.identities(), cap.proven_bound());
-        let (b3, _pw) = cw::la_bind_bundle(
-            [
-                &ids.source_ssa_blake3,
-                &g.1,
-                &ids.artifact_blake3,
-                &g.10,
-                &ids.checker_digest,
-                &g.6,
-            ],
+        let (b3, _pw) = p::la_bind_m(
+            &ids.source_ssa_blake3,
+            &ids.artifact_blake3,
+            &ids.checker_digest,
             ids.spec_id,
-            g.4,
             cap.execution_model(),
-            &g.5,
+            &g.2,
             pb.unit() == ResourceUnit::InclusiveNativeInstructions,
             &pb.digest_blake3(),
-            &g.16.digest_blake3(),
+            &g.6.digest_blake3(),
             cap.profile(),
-            g.20,
             &cap.capability_blake3(),
-            &g.21,
             ids.statement_authority.statement_blake3(),
+            &g.0,
         )
         .map_err(E::ke)?;
         Ok(Self(cap.clone(), g, b3))
@@ -332,9 +333,8 @@ pub fn encode_call_rel32(off: u64, tgt: u64) -> R<[u8; 5]> {
 #[derive(Clone, Copy)]
 struct Win(U, u64, U, U);
 struct DfsCtx<'a>(
-    B3,
+    p::Lds,
     &'a Em,
-    B3,
     &'a Id,
     &'a [u8],
     &'a M<B3, Rlc>,
@@ -342,9 +342,6 @@ struct DfsCtx<'a>(
     S<B3>,
     V<B3>,
     V<Vce>,
-    u32,
-    B,
-    LinkedMemoryEffect,
 );
 fn verify_batch<'a>(
     ctx: &mut DfsCtx<'a>,
@@ -365,39 +362,44 @@ fn verify_batch<'a>(
     );
     for site in sites {
         ck!(offs.insert(site.call_insn_offset), PM);
-        if let (Some(&e), Some(&s)) = (el, sl) {
-            check_caller_leakage_context_monotone_core(e, s).map_err(E::ke)?;
-        }
         let c = verify_edge(ctx, w, site, sl.or(el))?;
         let (si, to) = (c.0.sw_import_id, c.0.target_offset);
-        if cw::cic_check_batch_site_dedup(w.0, seen.get(&si).copied(), to).map_err(E::ke)? {
+        let (is_new, nms) = p::la_site(
+            w.0,
+            seen.get(&si).copied(),
+            to,
+            serr,
+            el.copied(),
+            sl.copied(),
+            c.1,
+            ms,
+        )
+        .map_err(E::ke)?;
+        ms = nms;
+        if is_new {
             seen.insert(si, to);
             dist.push(c.clone());
         }
-        for (p, cr) in &c.2.input_domain().params {
-            let r = ctx.3.params.get(p).k(TR)?;
-            ck!(
-                check_param_domain_subsumes_opt(r.min, r.max, cr.min, cr.max),
-                TR
-            );
+        for (k, cr) in &c.2.input_domain().params {
+            let r = ctx.2.params.get(k).k(TR)?;
+            p::la_sub1(r.min, r.max, cr.min, cr.max).map_err(E::ke)?;
         }
         if w.0 == 1 {
             vnp(&site.invocation_count)?;
-            vvd(&site.invocation_count, ctx.3)?;
+            vvd(&site.invocation_count, ctx.2)?;
         }
         let cp = Be::Add(bx(Be::Const(1)), bx(c.2.expr().clone()));
         ts.push(match &site.invocation_count {
             Be::Const(1) => cp,
             o => Be::Mul(bx(o.clone()), bx(cp)),
         });
-        ms = ms.max(check_inclusive_step_sum(8, c.1).map_err(mw(w.0, serr))?);
     }
     let (mut ov, mut lv) = (vec![], vec![]);
     for c in &dist {
         ov.push(c.0.target_offset);
         lv.push(u64::try_from(c.0.placed_bytes.len()).k(OVF)?);
     }
-    prove_nested_siblings_non_overlapping(&ov, &lv).k(PM)?;
+    p::la_sib(&ov, &lv, false, 0, 0, 0, w.0).map_err(E::ke)?;
     Ok((dist, ts, ms))
 }
 fn verify_edge<'a>(
@@ -407,43 +409,33 @@ fn verify_edge<'a>(
     el: O<&Ctx>,
 ) -> R<&'a Rlc> {
     let i = &site.callee_import_id;
-    let c = ctx.5.get(i).k(E_LINKED_MISSING_CALLEE)?;
+    let c = ctx.4.get(i).k(E_LINKED_MISSING_CALLEE)?;
     let sp = &c.0;
-    let (gt, dw, lkc_ok) = sp
-        .verify_edge_against(
-            [d, cl, wl],
-            base,
-            site,
-            ctx.10,
-            ctx.12,
-            &c.3,
-            ctx.1,
-            ctx.6.contains(i),
-            sp.ssa_blake3 == ctx.0 || ctx.6.contains(&sp.ssa_blake3),
-            c.4 == ctx.2,
-            ctx.4,
-            &sp.placed_bytes,
-            el.copied(),
-            site.caller_arg_labels.as_deref(),
-            sp.leakage_contract
-                .as_ref()
-                .map(|x| x.arg_labels.as_slice()),
-            c.5.as_ref().map(|x| x.policy),
-        )
-        .map_err(E::ke)?;
-    ctx.11 |= lkc_ok;
-    (ctx.10, ctx.12) = (dw.effective_isa_mask(), dw.composed_memory_effect());
+    let (gt, edge) = p::la_estep(
+        &mut ctx.0,
+        sp,
+        site,
+        [d, cl, wl],
+        base,
+        &c.3,
+        ctx.1,
+        ctx.5.contains(i),
+        ctx.5.contains(&sp.ssa_blake3),
+        &c.4,
+        ctx.3,
+        &sp.placed_bytes,
+        el.copied(),
+        site.caller_arg_labels.as_deref(),
+        sp.leakage_contract
+            .as_ref()
+            .map(|x| x.arg_labels.as_slice()),
+        c.5.as_ref().map(|x| x.policy),
+        c.7,
+    )
+    .map_err(E::ke)?;
     let si = sp.sw_import_id;
-    ctx.9.push(Vce {
-        depth: dw.depth(),
-        call_insn_offset: site.call_insn_offset,
-        resolved_global_target: gt,
-        callee_import_id: si,
-        callee_contract_id: sp.contract_id,
-        callee_binding_blake3: c.7,
-        callee_kind: sp.kind,
-    });
-    ctx.6.insert(si);
+    ctx.8.push(edge);
+    ctx.5.insert(si);
     let nested = match &sp.nested_layout {
         Some(n) => {
             let (ccl, lfb, lnc, cs, lctx) = n.tup();
@@ -456,142 +448,20 @@ fn verify_edge<'a>(
                 lctx.as_ref(),
                 TR,
             )?;
-            check_composed_stack_budget(*lfb, ms, c.1).map_err(mw(d, TR))?;
-            verify_nested_dom(ctx.3, &c.2, &sum_terms(ts))
+            p::la_sib(&[], &[], true, *lfb, ms, c.1, d).map_err(E::ke)?;
+            verify_nested_dom(ctx.2, &c.2, &sum_terms(ts))
         }
         None => Ok(()),
     };
-    ctx.6.remove(&si);
+    ctx.5.remove(&si);
     nested?;
-    if ctx.7.insert(si) {
-        ctx.8.push(si);
+    if ctx.6.insert(si) {
+        ctx.7.push(si);
     }
     Ok(c)
 }
-impl<'a> cw::CicBeTree<&'a Be> for &'a Id {
-    fn be_node(&self, e: &'a Be) -> cw::CicBeNode<&'a Be> {
-        match e {
-            Be::Add(x, y) => cw::CicBeNode::Add(x, y),
-            Be::Mul(x, y) => cw::CicBeNode::Mul(x, y),
-            Be::Max(x, y) => cw::CicBeNode::Max(x, y),
-            Be::Sum(xs) => cw::CicBeNode::Sum(xs.len()),
-            _ => cw::CicBeNode::Leaf,
-        }
-    }
-    fn be_leaf(&self, e: &'a Be, max: B) -> Result<O<u128>, &'static str> {
-        let (f, ts) = e.leaf().ok_or(TR)?;
-        let (mut cs, mut mns, mut mxs) = (vec![], vec![], vec![]);
-        for (v, c) in ts.into_iter().flatten() {
-            let r = self.params.get(v).ok_or(TR)?;
-            cs.push(c);
-            mns.push(r.min);
-            mxs.push(r.max);
-        }
-        cw::cic_eval_linear_leaf_u128(f, &cs, &mns, &mxs, max)
-    }
-    fn be_sum_at(&self, e: &'a Be, idx: U) -> &'a Be {
-        match e {
-            Be::Sum(xs) => &xs[idx],
-            _ => e,
-        }
-    }
-    fn be_poly_dom(&self, decl: &'a Be, rec: &'a Be) -> Result<B, &'static str> {
-        let (Some(pd), Some(pr)) = (poly(decl), poly(rec)) else {
-            return Ok(false);
-        };
-        if let (Some((dc, dco)), Some((rc, rco))) = (extract_aff(&pd, self), extract_aff(&pr, self))
-        {
-            let (mins, maxs, hmax) = box_slices(self);
-            return prove_affine_dominates_mapped_core(dc, &dco, rc, &rco, &mins, &maxs, &hmax);
-        }
-        let em = |m: &Monomial, mx: B| {
-            m.iter().try_fold(1u128, |a, (v, &d)| {
-                let r = self.params.get(v)?;
-                checked_u128_mul_pow(a, if mx { r.max? } else { r.min }, d)
-            })
-        };
-        let (mut dc, mut rc, mut lo, mut hi, mut hm) = (vec![], vec![], vec![], vec![], vec![]);
-        for m in pd.keys().chain(pr.keys()).collect::<S<_>>() {
-            dc.push(pd.get(m).copied().unwrap_or(0));
-            rc.push(pr.get(m).copied().unwrap_or(0));
-            lo.push(em(m, false).unwrap_or(0));
-            let mx = em(m, true);
-            hi.push(mx.unwrap_or(0));
-            hm.push(mx.is_some());
-        }
-        Ok(prove_poly_surplus_deficit_core(&dc, &rc, &lo, &hi, &hm))
-    }
-}
-fn poly(e: &Be) -> O<PolyU128> {
-    try_to_poly_u128(e, 0, 64, 128)
-}
-fn eval_u64(e: &Be, dom: &Id, max: B, c: &'static str) -> R<u64> {
-    cw::cic_eval_u128_to_u64(cw::cic_exec_be_eval(&dom, e, max, 0, 65).map_err(E::ke)?, c)
-        .map_err(E::ke)
-}
-fn extract_aff(poly: &PolyU128, dom: &Id) -> O<(u128, V<u128>)> {
-    let (c0, map) = try_extract_affine_u128(poly)?;
-    let mut cs = vec![0; dom.params.len()];
-    for (v, c) in map {
-        cs[dom.params.keys().position(|k| k == &v)?] = c;
-    }
-    Some((c0, cs))
-}
-fn box_slices(dom: &Id) -> (V<u64>, V<u64>, V<B>) {
-    dom.params
-        .values()
-        .fold((vec![], vec![], vec![]), |(mut a, mut b, mut c), r| {
-            a.push(r.min);
-            b.push(r.max.unwrap_or(0));
-            c.push(r.max.is_some());
-            (a, b, c)
-        })
-}
-fn chk_no_u64_ovf(b: &Pb) -> R {
-    let dom = b.input_domain();
-    let lo = cw::cic_exec_be_eval(&dom, b.expr(), false, 0, 65).map_err(E::ke)?;
-    if let Some((c0, cs)) = poly(b.expr()).and_then(|p| extract_aff(&p, dom)) {
-        let (_, maxs, hmax) = box_slices(dom);
-        cw::cic_verify_bound_no_u64_ovf(lo, true, c0, &cs, &maxs, &hmax, None)
-    } else {
-        let hi = cw::cic_exec_be_eval(&dom, b.expr(), true, 0, 65).map_err(E::ke)?;
-        cw::cic_verify_bound_no_u64_ovf(lo, false, 0, &[], &[], &[], hi)
-    }
-    .map(|_| ())
-    .map_err(E::ke)
-}
-struct Ce<'a>(&'a [(&'a String, u64, u64)], &'a Pb, &'a Be);
-impl cw::CicCornerEval for Ce<'_> {
-    fn corner_ge(&self, m: U) -> Result<B, &'static str> {
-        let pt = self
-            .0
-            .iter()
-            .enumerate()
-            .map(|(i, &(k, lo, hi))| (k.clone(), cw::cic_corner_pick_u64(m, i, lo, hi)))
-            .collect();
-        Ok(
-            self.1.eval_u64(&pt).map_err(|e| e.code)?
-                >= self.2.eval_u64(&pt).map_err(|e| e.code)?,
-        )
-    }
-}
 fn verify_nested_dom(dom: &Id, decl: &Pb, rec: &Be) -> R {
-    vvd(decl.expr(), dom)?;
-    vvd(rec, dom)?;
-    let bnd: V<_> = dom
-        .params
-        .iter()
-        .filter_map(|(k, r)| r.max.map(|hi| (k, r.min, hi)))
-        .collect();
-    cw::cic_exec_nested_dom(
-        &dom,
-        decl.expr(),
-        rec,
-        bnd.len(),
-        dom.params.len(),
-        &Ce(&bnd, decl, rec),
-    )
-    .map_err(E::ke)
+    with_box(dom, |_, bx| p::la_dom(bx, decl.expr(), rec))
 }
 impl From<AdmissionCoreError> for E {
     fn from(err: AdmissionCoreError) -> Self {

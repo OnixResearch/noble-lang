@@ -21,6 +21,7 @@ pub mod option_b_custody_core;
 pub mod option_b_dag_core;
 pub mod pcc_elf_cli_core;
 pub mod pcc_receipt_ledger_core;
+pub mod pilot_port_res_core;
 pub mod reflective_promotion_core;
 pub mod release_checker_core;
 pub mod sandbox_preflight_core;
