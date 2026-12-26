@@ -3,35 +3,36 @@ use crate::{
     lean_kernel_nostd::BinaryDeltaKernelReport as Bd, ports::CheckedExportReceipt as Cr, recipe::*,
     resource_bound::*,
 };
-use noble_pcc_elf_core::admission_core::*;
-use noble_pcc_elf_core::tcb_parsers::cic_ev_wc_core as cw;
-pub use noble_pcc_elf_core::tcb_parsers::cic_ev_wc_core::VerifiedEvidencePolicyWitness;
-pub use noble_pcc_elf_core::tcb_parsers::evidence_admit_core::*;
+use noble_pcc_elf_core::tcb_parsers::v3_delta_ev_core::ev_ops as eo;
+pub use noble_pcc_elf_core::tcb_parsers::{
+    cic_ev_wc_core::VerifiedEvidencePolicyWitness, evidence_admit_core::*,
+    v3_delta_ev_core::VerifiedEvidenceDigestWitness,
+};
 pub type ProofScope = CoreEvidenceProofScope;
-pub type SpecAgreementEvidence = cw::CoreSpecAgreementEvidence<Tr>;
-pub type LeakagePolicyEvidence = cw::CoreLeakagePolicyEvidence<Tr>;
-pub type EntryPreconditionWitness = cw::CoreEntryPreconditionWitness<Tr>;
-pub type ExecutionModel = cw::CoreExecutionModel<Tr>;
-pub type CallerVisibleMemoryObligations = cw::CoreCallerVisibleMemoryObligations<Tr, Pb>;
-pub type AdapterSoundnessMeta = cw::CoreAdapterSoundnessMeta<Tr>;
-pub type EstablishedProperties = cw::CoreEstablishedProperties<Tr, Pb, Rv>;
-pub type EvidenceIdentities = cw::CoreEvidenceIdentities<String, Ca>;
+pub type SpecAgreementEvidence = eo::Sae<Tr>;
+pub type LeakagePolicyEvidence = eo::Lpe<Tr>;
+pub type EntryPreconditionWitness = eo::Epw<Tr>;
+pub type ExecutionModel = eo::Exm<Tr>;
+pub type CallerVisibleMemoryObligations = eo::Cvm<Tr, Pb>;
+pub type AdapterSoundnessMeta = eo::Asm<Tr>;
+pub type EstablishedProperties = eo::Esp<Tr, Pb, Rv>;
+pub type EvidenceIdentities = eo::Evi<String, Ca>;
 define_coded_error!(AdmissionPolicyError);
 use {
     AdapterSoundnessMeta as Am, AdmissionCapability as Ac, AdmissionPolicyError as E,
-    AdmittedTargetModel as At, BorrowedTheoremRef as Btr, BridgeTransferredProperty as Bp,
-    BridgedSourceModel as Bs, CallerVisibleMemoryObligations as Cm, ConsumerAdmissionPolicy as Cp,
+    AdmittedTargetModel as At, AuthorityKind as Ak, BorrowedTheoremRef as Btr, BoundExpr as Be,
+    BridgeTransferredProperty as Bp, BridgedSourceModel as Bs, ConsumerAdmissionPolicy as Cp,
     ConsumerAuthorityToken as Ca, EstablishedProperties as Ep, EvidenceIdentities as Ei,
-    ExecutionModel as Em, ProofScope as Sc, ProvenBound as Pb, ReleaseProfile as Rp,
-    ResearchEvidence as Re, ResourceEvidence as Rv, TheoremRef as Tr, TrustedBridgeRule as Tb,
-    VerifiedTheoremRef as Vt,
+    ExecutionModel as Em, LeakagePolicyKind as Lpk, ProofScope as Sc, PropertyProjection as Pp,
+    ProvenBound as Pb, ReleaseProfile as Rp, ResearchEvidence as Re, ResourceEvidence as Rv,
+    ResourceUnit as Ru, TheoremRef as Tr, TrustedBridgeRule as Tb, VerifiedTheoremRef as Vt,
 };
 type R<T = ()> = Result<T, E>;
 sealed_record! {
     #[derive(PartialOrd, Ord, Hash)]
     pub struct TheoremRef(0 ref module: String => str, 1 ref theorem_name: String => str, 2 copy statement_blake3: B3)
 }
-impl cw::CoreTheoremRefView for Tr {
+impl eo::Trv for Tr {
     im! {
         s;
         thm_module() -> &str => &s.0;
@@ -42,21 +43,21 @@ impl cw::CoreTheoremRefView for Tr {
         thm_borrowed() -> Btr<'_> => s.b();
     }
 }
-impl cw::CoreProvenBoundView<Tr> for Pb {
+impl eo::Pbv<Tr> for Pb {
     im! {
         s;
-        pb_is_stack_bytes() -> B => s.unit() == ResourceUnit::StackBytes;
+        pb_is_stack_bytes() -> B => s.unit() == Ru::StackBytes;
         pb_model() -> &Em => s.execution_model();
         pb_digest_b3() -> B3 => s.digest_blake3();
         pb_policy_scalar() -> u64 => {
             let e = s.expr();
-            cw::cic_bound_expr_policy_scalar(e.validate_no_placeholder().is_ok(), match *e { BoundExpr::Const(v) => Some(v), _ => None })
+            eo::bound_scalar(e.validate_no_placeholder().is_ok(), match *e { Be::Const(v) => Some(v), _ => None })
         };
         pb_eq(o: &Self) -> B => s == o;
         pb_clone() -> Self => s.clone();
     }
 }
-impl cw::CoreResourceEvidenceView<Pb> for Rv {
+impl eo::Rvv<Pb> for Rv {
     fn rv_not_established() -> Self {
         Self::NotEstablished
     }
@@ -71,7 +72,7 @@ impl cw::CoreResourceEvidenceView<Pb> for Rv {
 impl Tr {
     pub fn new(m: impl Into<String>, tn: impl Into<String>, sb: B3) -> R<Self> {
         let (a, b) = (m.into(), tn.into());
-        verify_theorem_ref_fields(a.as_bytes(), b.as_bytes(), &sb).map_err(E::ke)?;
+        eo::chk_thm_ref(a.as_bytes(), b.as_bytes(), &sb).map_err(E::ke)?;
         Ok(Self(a, b, sb))
     }
     pub fn from_checked_export(r: &Cr, m: &str) -> R<Self> {
@@ -103,11 +104,7 @@ pub struct VerifiedTheoremRef {
     replay_digest_blake3: [u8; 32],
 }
 impl Vt {
-    fn mk(
-        m: &str,
-        tn: &str,
-        r: Result<(B3, VerifiedTheoremBindingWitness), &'static str>,
-    ) -> R<Self> {
+    fn mk(m: &str, tn: &str, r: Result<(B3, eo::Vtbw), &'static str>) -> R<Self> {
         let (replay_digest_blake3, w) = r.map_err(E::ke)?;
         Ok(Self {
             theorem_ref: Tr(m.into(), tn.into(), w.statement_blake3()),
@@ -119,7 +116,7 @@ impl Vt {
         Self::mk(
             m,
             tn,
-            verify_and_hash_export_theorem_ref_core(
+            eo::hash_exp_ref(
                 r.checked_decls(),
                 r.checked_theorems(),
                 &r.export_blake3(),
@@ -133,11 +130,11 @@ impl Vt {
         let (rt, mc) = r
             .target_root()
             .zip(r.meaning_closure_blake3())
-            .ek(E_THEOREM_REF_UNVERIFIED_REPLAY)?;
+            .ek(eo::E_UNVER_REPLAY)?;
         Self::mk(
             m,
             rt,
-            verify_and_hash_delta_theorem_ref_core(
+            eo::hash_delta_ref(
                 r.delta_checked_decls(),
                 r.delta_checked_theorems(),
                 &r.base_closure_blake3(),
@@ -163,7 +160,7 @@ delegate_getters!(VerifiedTheoremRef => theorem_ref {
 pub_tup! {
     pub struct ConsumerAdmissionPolicy {
         admitted_models: S<At>, trusted_bridges: S<Tb>, required_pinned_spec_id: O<B3>,
-        required_leakage_policy: O<LeakagePolicyKind>, required_checker_digest: B3,
+        required_leakage_policy: O<Lpk>, required_checker_digest: B3,
         allow_bounded_domain: B, allowed_bounded_domain: O<u64>,
     }
 }
@@ -172,7 +169,7 @@ sealed_record! {
     #[derive(PartialOrd, Ord, Hash)]
     pub struct TrustedBridgeRule(0 copy source_model: Bs, 1 copy target_model: At, 2 copy bridge_theorem_digest: B3, 3 ref transferred_properties: S<Bp>)
 }
-impl cw::CoreBridgeRuleView<Tr> for Tb {
+impl eo::Brv<Tr> for Tb {
     im! {
         s;
         rule_matches(src: Bs, tgt: At, thm: &Tr) -> B => s.matches_bridge(src, tgt, thm);
@@ -181,7 +178,7 @@ impl cw::CoreBridgeRuleView<Tr> for Tb {
 }
 impl Tb {
     pub fn new(s: Bs, t: At, d: B3, ps: S<Bp>) -> R<Self> {
-        verify_trusted_bridge_rule_core(&d, ps.len()).map_err(E::ke)?;
+        eo::chk_br_rule(&d, ps.len()).map_err(E::ke)?;
         Ok(Self(s, t, d, ps))
     }
     pub fn full_transfer(s: Bs, t: At, d: B3) -> R<Self> {
@@ -198,7 +195,7 @@ impl Tb {
     im! {
         s;
         pub transfers(p: Bp) -> B => s.3.contains(&p);
-        pub matches_bridge(src: Bs, tgt: At, thm: &Tr) -> B => cw::cic_verify_trusted_bridge_match(s.0, s.1, &s.2, src, tgt, &thm.2);
+        pub matches_bridge(src: Bs, tgt: At, thm: &Tr) -> B => eo::br_match(s.0, s.1, &s.2, src, tgt, &thm.2);
     }
 }
 /// ```compile_fail,E0451
@@ -213,24 +210,27 @@ pub struct ConsumerAuthorityToken {
 impl Ca {
     pub const fn untrusted_external() -> Self {
         Self {
-            kind: AuthorityKind::UntrustedExternal,
+            kind: Ak::UntrustedExternal,
             statement_blake3: [0; 32],
         }
     }
     pub(crate) fn mint_consumer_owned(sb: B3) -> R<Self> {
-        ck!(
-            is_digest32_nonzero(&sb),
-            E_ADMISSION_STATEMENT_NOT_CONSUMER_OWNED
-        );
         Ok(Self {
-            kind: AuthorityKind::ConsumerOwned,
-            statement_blake3: sb,
+            kind: Ak::ConsumerOwned,
+            statement_blake3: eo::verify_tok(&sb).map_err(E::ke)?,
         })
     }
     cim! {
         s;
-        pub is_consumer_owned() -> B => matches!(s.kind, AuthorityKind::ConsumerOwned);
+        pub is_consumer_owned() -> B => matches!(s.kind, Ak::ConsumerOwned);
         pub statement_blake3() -> B3 => s.statement_blake3;
+    }
+}
+impl eo::Atv for Ca {
+    im! {
+        s;
+        tok_is_consumer_owned() -> B => s.is_consumer_owned();
+        tok_stmt_b3() -> B3 => s.statement_blake3;
     }
 }
 sealed_record! {
@@ -246,18 +246,12 @@ impl Re {
         Ok(Self(i, em, ps, am, p))
     }
 }
-pub fn repackage_evidence(src: &Re, p: &PropertyProjection, meta: &Am) -> R<Re> {
+pub fn repackage_evidence(src: &Re, p: &Pp, meta: &Am) -> R<Re> {
     let proj = src
         .4
         .verify_and_project_repackage::<Tb>(p, &src.3, meta, src.0.kernel_name.len(), &src.1)
         .map_err(E::ke)?;
-    Ok(ResearchEvidence(
-        src.0.clone(),
-        src.1.clone(),
-        src.2,
-        meta.clone(),
-        proj,
-    ))
+    Ok(Re(src.0.clone(), src.1.clone(), src.2, meta.clone(), proj))
 }
 pub fn verify_repackage_monotone(src: &Ep, tgt: &Ep) -> R {
     let _pw: VerifiedEvidencePolicyWitness = src.verify_repackage_monotone(tgt).map_err(E::ke)?;
@@ -265,14 +259,8 @@ pub fn verify_repackage_monotone(src: &Ep, tgt: &Ep) -> R {
 }
 impl Cp {
     pub fn strict(cd: B3) -> R<Self> {
-        use At::*;
-        ck!(is_digest32_nonzero(&cd), E_POLICY_CHECKER_DIGEST_REQUIRED);
         Ok(Self {
-            admitted_models: S::from([
-                X86_64NativeAdmitted,
-                X86_64StoreWorld,
-                X86_64RegAllocLinked,
-            ]),
+            admitted_models: S::from(eo::strict_pol(&cd).map_err(E::ke)?),
             trusted_bridges: S::new(),
             required_pinned_spec_id: None,
             required_leakage_policy: None,
@@ -286,66 +274,51 @@ impl Cp {
         self
     }
     im!(s; pub mint_verified_authority(sb: B3) -> R<Ca> => {
-        Ca::mint_consumer_owned(cw::cic_verify_consumer_authority_mint(&s.required_checker_digest, &sb).map_err(E::ke)?)
+        Ca::mint_consumer_owned(eo::mint_auth(&s.required_checker_digest, &sb).map_err(E::ke)?)
     });
     pub fn authorize(&self, ev: &Re, profile: Rp) -> R<Ac> {
         let ((ms, brs, ps, rlp, rc, abd, abv), Re(ids, m, sc, am, pr)) = (self.tup(), ev);
-        let (kn, _, _, isp, icd, isa) = ids.tup();
         let br = m
             .bridged()
             .and_then(|(s, t, b)| brs.iter().find(|r| r.matches_bridge(s, t, b)));
-        let inp = pr
-            .prepare_auth_input(
-                m,
-                am,
-                br,
-                rc,
-                isp.as_ref(),
-                ps.as_ref(),
-                *rlp,
-                profile,
-                *sc,
-                kn.len(),
-                abv.unwrap_or(0),
-                br.map_or(0, |r| r.3.iter().fold(0, |x, p| x | p.bit())),
-                [
-                    icd == rc,
-                    isa.is_consumer_owned() && is_digest32_nonzero(&isa.statement_blake3),
-                    *abd,
-                    m.effective_admitted_model()
-                        .is_some_and(|t| ms.contains(&t)),
-                ],
-            )
+        let bmask = br.map_or(0, |r| {
+            eo::fold_br_mask(&r.3.iter().copied().collect::<V<_>>())
+        });
+        let in_m = m
+            .effective_admitted_model()
+            .is_some_and(|t| ms.contains(&t));
+        let inp = eo::prep_auth(
+            ids,
+            &ids.kernel_name,
+            m,
+            *sc,
+            am,
+            pr,
+            br,
+            bmask,
+            rc,
+            ps.as_ref(),
+            *rlp,
+            profile,
+            *abd,
+            abv.unwrap_or(0),
+            in_m,
+        )
+        .map_err(E::ke)?;
+        let dec = eo::admit_policy_decision(&inp);
+        let (pb, dw) = eo::fin_auth(&inp, dec, ids, &ids.kernel_name, m, *sc, am, pr, profile)
             .map_err(E::ke)?;
-        admit_policy_decision(&inp).map_err(|e| map_core_err(e, &pr.final_memory))?;
-        let pw = cw::cic_verify_evidence_policy_witness(&inp, *icd, isa.statement_blake3)
-            .map_err(E::ke)?;
-        let proven_bound = pr
-            .execution_bound
-            .as_proven()
-            .cloned()
-            .ek(E_ADMISSION_BOUND_REQUIRED)?;
-        let mut cap = Ac {
+        Ok(Ac {
             profile,
             identities: ids.clone(),
             execution_model: m.clone(),
             proof_scope: *sc,
             adapter_meta: am.clone(),
             properties: pr.clone(),
-            proven_bound,
-            capability_blake3: pw.checker_digest(),
-        };
-        cap.capability_blake3 = cap.hash_with(ADMISSION_CAPABILITY_DIGEST_DOMAIN, None);
-        Ok(cap)
+            proven_bound: pb,
+            capability_blake3: dw.digest_blake3(),
+        })
     }
-}
-fn map_core_err(err: AdmissionCoreError, fm: &Cm) -> E {
-    if err == AdmissionCoreError::IncompleteFinalMemory {
-        if let Err(c) = fm.ok_code() {
-            return E::ke(c);
-        }
-    }
-    E::ke(map_admission_core_error_code(err))
 }
 /// ```compile_fail,E0451
 /// use noble_verify_core::*;
@@ -367,34 +340,18 @@ impl_getters!(AdmissionCapability {
     ref adapter_meta: Am, ref properties: Ep, ref proven_bound: Pb, copy capability_blake3: B3,
 });
 impl Ac {
-    fn hash_with(&self, dom: &str, pfx: O<B3>) -> B3 {
+    fn wrap_dw(&self, k: eo::Edk, dom: &str) -> R<VerifiedEvidenceDigestWitness> {
         let Self {
             profile: p,
             identities: i,
-            execution_model: em,
-            proof_scope: ps,
-            adapter_meta: am,
+            execution_model: m,
+            proof_scope: s,
+            adapter_meta: a,
             properties: pr,
             proven_bound: pb,
-            capability_blake3: _,
+            capability_blake3: c,
         } = self;
-        let (k, a, x, sp, c, sa) = i.tup();
-        pr.hash_cap_core(
-            dom,
-            pfx,
-            *p,
-            k,
-            a,
-            x,
-            *sp,
-            c,
-            sa.is_consumer_owned(),
-            &sa.statement_blake3,
-            em,
-            *ps,
-            am,
-            pb,
-        )
+        eo::wrap_cap(k, dom, *c, *p, i, &i.kernel_name, m, *s, a, pr, pb).map_err(E::ke)
     }
     /// ```compile_fail,E0308
     /// use noble_verify_core::*;
@@ -411,13 +368,12 @@ impl Ac {
             theorem_ref: tr,
             replay_digest_blake3: rd,
         } = verified_theorem;
-        verify_theorem_replay_authority_match(rd, &tr.2, &e.0.statement_authority.statement_blake3)
-            .map_err(E::ke)?;
+        eo::chk_replay_auth(rd, &tr.2, &e.0.statement_authority.statement_blake3).map_err(E::ke)?;
         p.authorize(e, rp)
     }
 }
 macro_rules! cap_wrapper {
-    ($name:ident, $field:ident, $dom:expr) => {
+    ($name:ident, $field:ident, $kind:ident, $dom:expr) => {
         sealed_record! { pub struct $name(0 raw cap: Ac, 1 copy $field: B3) }
         delegate_getters!($name => 0 {
             const profile: Rp,
@@ -430,8 +386,8 @@ macro_rules! cap_wrapper {
             const capability_blake3: B3,
         });
         impl $name {
-            fn wrap(cap: &Ac) -> Self {
-                Self(cap.clone(), cap.hash_with($dom, Some(cap.capability_blake3)))
+            pub fn from_capability(cap: &Ac) -> R<Self> {
+                Ok(Self(cap.clone(), cap.wrap_dw(eo::Edk::$kind, $dom)?.digest_blake3()))
             }
         }
     };
@@ -439,22 +395,12 @@ macro_rules! cap_wrapper {
 cap_wrapper!(
     AdmissionSlotBinding,
     slot_binding_blake3,
-    ADMISSION_SLOT_BINDING_DIGEST_DOMAIN
+    SlotBinding,
+    eo::DOM_SLOT
 );
-impl AdmissionSlotBinding {
-    pub fn from_capability(cap: &Ac) -> R<Self> {
-        Ok(Self::wrap(cap))
-    }
-}
 cap_wrapper!(
     CallableCalleeWitness,
     callee_witness_blake3,
-    CALLABLE_CALLEE_WITNESS_DIGEST_DOMAIN
+    CallableCallee,
+    eo::DOM_CALLEE
 );
-impl CallableCalleeWitness {
-    pub fn from_capability(cap: &Ac) -> R<Self> {
-        check_callable_callee_profile_core(cap.profile).map_err(E::ke)?;
-        cap.properties.final_memory.ok_code().map_err(E::ke)?;
-        Ok(Self::wrap(cap))
-    }
-}

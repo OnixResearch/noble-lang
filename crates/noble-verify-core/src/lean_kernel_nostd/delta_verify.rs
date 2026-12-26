@@ -1,595 +1,285 @@
 use super::*;
-use noble_pcc_elf_core::tcb_parsers::pilot_port_res_core::ops as p;
+use noble_pcc_elf_core::tcb_parsers::v3_delta_ev_core::delta_ops as de;
+pub use noble_pcc_elf_core::tcb_parsers::v3_delta_ev_core::VerifiedDeltaReportWitness;
 const EB: &str = E_DELTA_CODE_BINDING_MISMATCH;
-const ED: &str = E_DELTA_DUPLICATE_DECL;
 const EF: &str = E_DELTA_FORBIDDEN_AXIOM;
 const EST: &str = E_NOSTD_OPTB_STMT_MISMATCH;
-pub type DeltaCodeBinding = p::Dcb<String>;
-fn di(x: u32) -> u64 {
-    cic_delta_tag_id(x)
-}
-fn drain_e(env: Kes<'_>, pe: &mut V<u64>, pd: &mut V3, mut se: O<&mut S<u64>>) -> R {
-    while let Some(e) = pe.pop() {
-        let e = if let Some(s) = se.as_deref_mut() {
-            let x = smdata(&env, e);
-            if !s.insert(x) {
-                continue;
-            }
-            x
-        } else {
-            e
-        };
-        let mut deps = S::new();
-        env.deps(e, &mut deps)?;
-        pd.extend(deps);
-    }
+pub type DeltaCodeBinding = de::Dcb<String>;
+type Ast = OptionBNoStdExprAst;
+type Bl = ByteListLayout;
+type Bi = BinderInfo;
+type Exp = BinaryDeltaExport;
+type OE = OptionBNoStdError;
+fn check_ax(env: &Kes<'_>, id: u32) -> R {
+    let a = env.tdig_id(id).map_err(|e| Ne::new(EF, e.message))?;
+    verify_permitted_axiom_admission(env.dp(id).as_bytes(), &a).k(EF)?;
     Ok(())
 }
-fn compute_mc(
-    w: p::DlW,
-    env: Kes<'_>,
-    ov: &Deo,
-    roots: V3,
-    cdef: &str,
-    lay: ByteListLayout,
-    exact: O<&[u8]>,
-) -> R<(B3, p::DlW)> {
-    let cid = env.lk(cdef).k(EB)?;
-    let cd = ov.4.get(&cid).k(EB)?;
-    cic_delta_check_code_def_decl(cd.kind, lp(cd).len(), hv(cd))?;
-    let auth = |nm: u32, _: &str| {
-        (!ov.4.contains_key(&nm) && env.gd(nm).is_some())
-            .then_some(())
-            .ok_or_else(|| OptionBNoStdError::new(EB, ""))
-    };
-    let ev = BE(&env, true, &auth);
-    ev.vlist(&(cd.type_expr, None), lay, false).k(EB)?;
-    if let Some(exp) = exact {
-        p::dl_bytes(&ev.decode(cd.value_expr.k(EB)?, lay).k(EB)?, exp)?;
-    }
-    let (mut cl, mut cref, mut pe, mut pd) = (S::new(), false, vec![], roots);
-    loop {
-        drain_e(env, &mut pe, &mut pd, None)?;
-        let Some(d) = pd.pop() else { break };
-        let ov_d = ov.4.get(&d);
-        let newly = ov_d.is_some() && d != cid && cl.insert(d);
-        match p::dl_mc_act(
-            d,
-            cid,
-            cref,
-            ov_d.is_some(),
-            newly,
-            ov_d.map_or(Ek::Axiom, |x| x.kind),
-        ) {
-            CicMcDeclAction::RecordCodeRef => {
-                cref = true;
-                pe.push(cd.type_expr);
-            }
-            CicMcDeclAction::Skip => {}
-            CicMcDeclAction::Expand { include_value } => {
-                let dl = ov_d.k(QU)?;
-                pe.push(dl.type_expr);
-                if include_value {
-                    pe.extend(dl.value_expr);
-                }
-                push_dd(&dl.detail, &mut pd, &mut pe);
-            }
-        }
-    }
-    let (mut lm, mut em, mut n) = (M::new(), M::new(), None);
-    let mut dh = DH::new(&env, H::raw(&[]), &mut lm, &mut em);
-    dh.1.cs(DELTA_MEANING_CLOSURE_DOMAIN).u(b"code:");
-    env.hn(cid, &mut dh.1);
-    dh.expr(cd.type_expr, &mut n).k(QU)?;
-    let mut ord: V3 = cl.into_iter().collect();
-    ord.sort_by(|&a, &b| env.cn(a, b));
-    dh.1.u64(ord.len() as u64);
-    for d in ord {
-        let dd = ov.4.get(&d).k(QU)?;
-        dh.1.u(b"decl:");
-        env.hn(dd.name, &mut dh.1);
-        dh.1.cs(dd.kind.as_str());
-        dh.names(lp(dd));
-        dh.expr(dd.type_expr, &mut n).k(QU)?;
-        dh.opt_expr(
-            cic_decl_kind_mc_has_value(dd.kind)
-                .then_some(dd.value_expr)
-                .flatten(),
-            &mut n,
-        )
-        .k(QU)?;
-        dh.detail(&dd.detail, Dhm::MeaningClosure, &mut n).k(QU)?;
-    }
-    Ok(p::dl_mc_seal(
-        w,
-        cd.kind,
-        lp(cd).len(),
-        hv(cd),
-        cref,
-        dh.finish(),
-    )?)
+struct RunH<'a, 'b, Ob: Uo> {
+    env: Kes<'a>,
+    ov: &'a Deo,
+    kc: KC<'a, &'b mut Ob>,
+    pol: &'a Dvp,
+    der: O<&'a Ast>,
 }
-fn target_axs(env: Kes<'_>, cp: &Bcp, ov: &Deo, root: u32) -> R<V<String>> {
-    let (mut mask, mut sd, mut se, mut ds, mut es) = (0u8, S::new(), S::new(), vec![root], vec![]);
-    while let Some(d) = ds.pop() {
-        if !sd.insert(d) {
-            continue;
-        }
-        let ov_d = ov.4.get(&d);
-        let kind = ov_d.map_or(Ek::Axiom, |x| x.kind);
-        let bit = (ov_d.is_some() && kind == Ek::Axiom)
-            .then(|| ax_bit(&env.dp(d)))
-            .flatten();
-        match cic_delta_target_ax_step(
-            sd.len(),
-            ov_d.is_some(),
-            cp.5.get(&d).copied().unwrap_or(0),
-            kind,
-            bit,
-        )? {
-            CicTargetAxAction::BaseMask(bm) => mask |= bm,
-            CicTargetAxAction::OverlayExpand { axiom_bit } => {
-                mask |= axiom_bit;
-                let dl = ov_d.k(QU)?;
-                es.push(dl.type_expr);
-                es.extend(dl.value_expr);
-                push_dd(&dl.detail, &mut ds, &mut es);
-                drain_e(env, &mut es, &mut ds, Some(&mut se))?;
+impl<Ob: Uo> de::RunH<Rr, V3, Ne> for RunH<'_, '_, Ob> {
+    im! {
+        h;
+        dr_strip_mdata(e: u64) -> u64 => smdata(&h.env, e);
+        dr_expr_deps(e: u64, pd: &mut V3) -> R => {
+            let mut deps = S::new();
+            h.env.deps(e, &mut deps)?;
+            pd.extend(deps);
+            Ok(())
+        };
+        dr_ax_bit(id: u32) -> O<u8> => ax_bit(&h.env.dp(id));
+        dr_verify_axiom(id: u32) -> R => check_ax(&h.env, id);
+        dr_lk(name: &str) -> O<u32> => h.env.lk(name);
+        dr_target_meta(rid: u32) -> R<(Ek, B, U, B)> => {
+            let rd = h.env.gd(rid).k(QU)?;
+            let ok = h.pol.expected_statement.as_ref().map(|a| vast(&h.env, rd.type_expr, a, EST, 0)).transpose()?.is_some();
+            Ok((rd.kind, hv(rd), lp(rd).len(), ok))
+        };
+        dr_mc_roots(tgt: O<u32>) -> R<V3> => {
+            let mut roots = S::new();
+            if let Some(s) = h.der {
+                s.visit_consts(CIC_MAX_DELTA_CLOSURE, || Ne::ke(E_KERNEL_DEPTH_EXCEEDED), |n, _| {
+                    roots.insert(h.env.lk(n).k(QU)?);
+                    Ok(false)
+                })?;
+            } else {
+                h.env.deps(h.env.gd(tgt.k(EB)?).k(EB)?.type_expr, &mut roots)?;
             }
-        }
+            Ok(roots.into_iter().collect())
+        };
+        dr_validate_code_list(cid: u32, lay: Bl, exact: O<&[u8]>) -> R => {
+            let cd = h.ov.4.get(&cid).k(EB)?;
+            let auth = |nm: u32, _: &str| {
+                (!h.ov.4.contains_key(&nm) && h.env.gd(nm).is_some())
+                    .then_some(())
+                    .ok_or_else(|| OE::new(EB, ""))
+            };
+            let ev = BE(&h.env, true, &auth);
+            ev.vlist(&(cd.type_expr, None), lay, false).k(EB)?;
+            if let Some(exp) = exact { de::chk_bytes(&ev.decode(cd.value_expr.k(EB)?, lay).k(EB)?, exp)?; }
+            Ok(())
+        };
+        dr_mc_hash(cid: u32, ord: &mut V3) -> R<B3> => {
+            let cd = h.ov.4.get(&cid).k(EB)?;
+            let (mut lm, mut em, mut n) = (M::new(), M::new(), None);
+            let mut dh = DH::new(&h.env, H::raw(&[]), &mut lm, &mut em);
+            dh.1.cs(DELTA_MEANING_CLOSURE_DOMAIN).u(b"code:");
+            h.env.hn(cid, &mut dh.1);
+            dh.expr(cd.type_expr, &mut n).k(QU)?;
+            ord.sort_by(|&a, &b| h.env.cn(a, b));
+            dh.1.u64(ord.len() as u64);
+            for &d in ord.iter() {
+                let dd = h.ov.4.get(&d).k(QU)?;
+                dh.1.u(b"decl:");
+                h.env.hn(dd.name, &mut dh.1);
+                dh.1.cs(dd.kind.as_str());
+                dh.names(lp(dd));
+                dh.expr(dd.type_expr, &mut n).k(QU)?;
+                dh.opt_expr(de::mc_has_val(dd.kind).then_some(dd.value_expr).flatten(), &mut n).k(QU)?;
+                dh.detail(&dd.detail, Dhm::MeaningClosure, &mut n).k(QU)?;
+            }
+            Ok(dh.finish())
+        };
+        dr_steps_nodes() -> (u64, U) => (h.kc.st, h.kc.ex.1.len());
     }
-    Ok(ax_mask(mask))
+    im! {
+        _h;
+        dr_rr_parts(r: &Rr) -> (u32, u64) => (r.ctor, r.rhs);
+        dr_err(c: &'static str) -> Ne => Ne::ke(c);
+    }
+    im!(mut h; dr_check_decl(id: u32) -> R<Vs> => h.kc.cdecl_ctx(h.ov.4.get(&id).k(QU)?));
 }
-fn build_overlay(cp: &Bcp, d: &BinaryDeltaExport, max_d: U) -> R<(Deo, p::DlW)> {
-    use {BinderInfo as Bi, DeltaDeclDetail as Dd, DeltaExpr as De};
-    let dhash = d.base_closure_blake3();
-    cic_delta_check_base_header(
-        &dhash,
-        &cp.0,
-        d.base_decl_count() as U,
-        cp.base_decl_count(),
-    )?;
-    let ss = d.strings();
-    let (mut nm, mut ns, mut by_d) = (vec![0], vec![], M::new());
-    for idx in 1..=d.names().len() {
-        let disp = d.display_name(idx as u32);
-        let m = if let Some(id) = cp.lk_disp(&disp).or_else(|| by_d.get(&disp).copied()) {
-            id
-        } else {
-            let id = p::dl_alloc(ns.len())?;
-            ns.push(disp.clone());
-            by_d.insert(disp, id);
-            id
-        };
-        nm.push(m);
+struct OvH<'a>(&'a Bcp, &'a Exp);
+impl de::OvH<String, DeltaRecRule, Rr, M<u32, Ed>, Ne> for OvH<'_> {
+    im! {
+        h;
+        ov_display_name(idx: u32) -> String => h.1.display_name(idx);
+        ov_base_lk_disp(disp: &String) -> O<u32> => h.0.lk_disp(disp);
     }
-    let mn = |x: u32| nm[x as U];
-    let mns = |xs: &[u32]| -> R<V3> {
-        let mut o = vec![0; xs.len()];
-        p::dl_nms(xs, &nm, &mut o)?;
-        Ok(o)
-    };
-    let mut lv = vec![El::Zero];
-    for &dl in d.levels() {
-        lv.push(p::dl_lv(dl, &nm)?);
+    im! {
+        _h;
+        ov_map_rr(r: &DeltaRecRule) -> (u32, u64, u32) => (r.ctor, r.nfields, r.rhs);
+        ov_mk_rr(ctor: u32, nfields: u64, rhs: u64) -> Rr => RecRule { ctor, nfields, rhs };
+        ov_val_ind_blk(ds: &M<u32, Ed>, bt: &[u32], ms: &[u32]) -> R => val_ind_blk(ds, bt, ms).k(QI);
+        ov_err(c: &'static str) -> Ne => Ne::ke(c);
     }
-    let ex: V<Ex> = d
-        .exprs()
-        .iter()
-        .map(|de| match *de {
-            De::BVar(v) => Ex::BVar(v),
-            De::Sort(l) => Ex::Sort(di(l)),
-            De::Const { name: n, ref us } => Ex::Const {
-                name: mn(n),
-                us: us.iter().map(|&u| di(u)).collect(),
-            },
-            De::App {
-                fn_expr: f,
-                arg_expr: a,
-            } => Ex::App {
-                fn_expr: di(f),
-                arg_expr: di(a),
-            },
-            De::Lam {
-                binder_name: b,
-                binder_info: i,
-                ty: t,
-                body: y,
-            } => Ex::Lam {
-                binder_name: mn(b),
-                binder_info: Bi::from_tag(i),
-                ty: di(t),
-                body: di(y),
-            },
-            De::ForallE {
-                binder_name: b,
-                binder_info: i,
-                ty: t,
-                body: y,
-            } => Ex::ForallE {
-                binder_name: mn(b),
-                binder_info: Bi::from_tag(i),
-                ty: di(t),
-                body: di(y),
-            },
-            De::LetE {
-                decl_name: n,
-                ty: t,
-                val: v,
-                body: y,
-                nondep,
-            } => Ex::LetE {
-                decl_name: mn(n),
-                ty: di(t),
-                val: di(v),
-                body: di(y),
-                nondep,
-            },
-            De::NatLit(s) => Ex::Lit(Elit::NatVal(ss[s as U].clone())),
-            De::StrLit(s) => Ex::Lit(Elit::StrVal(ss[s as U].clone())),
-            De::Proj {
-                type_name: t,
-                idx,
-                struct_expr: s,
-            } => Ex::Proj {
-                type_name: mn(t),
-                idx,
-                struct_expr: di(s),
-            },
-        })
-        .collect();
-    let (mut ds, mut ord) = (M::new(), V::with_capacity(d.decls().len()));
-    let dj = |ids: &[u32]| ids.iter().all(|id| !cp.2.contains(id));
-    for dd in d.decls() {
-        let (disp, name) = (d.display_name(dd.name), mn(dd.name));
-        let (mut nr, mut ok, mut ek) = (None, true, Cce::InvalidInd);
-        let detail = match &dd.detail {
-            Dd::Axiom => DD::Axiom,
-            &Dd::Def { hints } => DD::Def { hints },
-            Dd::Thm => DD::Thm,
-            Dd::Opaque => DD::Opaque,
-            &Dd::Quot { quot_kind } => DD::Quot { quot_kind },
-            &Dd::Ind {
-                num_params,
-                num_indices,
-                ref all,
-                ref ctors,
-                is_rec,
-                is_reflexive,
-                num_nested,
-            } => {
-                let (all, ctors) = (mns(all)?, mns(ctors)?);
-                (nr, ok) = (Some((num_nested, is_rec)), dj(&all) && dj(&ctors));
-                DD::Ind {
-                    num_params,
-                    num_indices,
-                    all,
-                    ctors,
-                    is_rec,
-                    is_reflexive,
-                    num_nested,
-                }
-            }
-            &Dd::Ctor {
-                induct,
-                cidx,
-                num_params,
-                num_fields,
-            } => {
-                let induct = mn(induct);
-                (ok, ek) = (dj(&[induct]), Cce::InvalidCtor);
-                DD::Ctor {
-                    induct,
-                    cidx,
-                    num_params,
-                    num_fields,
-                }
-            }
-            &Dd::Rec {
-                ref all,
-                num_params,
-                num_indices,
-                num_motives,
-                num_minors,
-                ref rules,
-                k,
-            } => {
-                let all = mns(all)?;
-                (ok, ek) = (dj(&all), Cce::InvalidRec);
-                let rules = rules
-                    .iter()
-                    .map(|&DeltaRecRule { ctor, nfields, rhs }| Rr {
-                        ctor: mn(ctor),
-                        nfields,
-                        rhs: di(rhs),
-                    })
-                    .collect();
-                DD::Rec {
-                    all,
-                    num_params,
-                    num_indices,
-                    num_motives,
-                    num_minors,
-                    rules,
-                    k,
-                }
-            }
-        };
-        let _ = p::dl_ov_d(
-            cp.1.contains(&disp),
-            cp.2.contains(&name),
-            ds.contains_key(&name),
-            ord.len(),
-            max_d,
-            dd.kind,
-            disp.as_bytes(),
-            nr,
-            ok,
-            ek,
-        )?;
-        let ed = Ed {
-            name,
-            kind: dd.kind,
-            level_params: mns(&dd.level_params)?,
-            type_expr: di(dd.type_expr),
-            value_expr: dd.value_expr.map(di),
-            detail,
-        };
-        ck!(ds.insert(name, ed).is_none(), ED);
-        ord.push(name);
-    }
-    let (mut p_by, mut b_by, mut sibs) = (M::new(), M::new(), M::new());
-    for (&nm, dl) in &ds {
-        if let Some((_, all, cs, _)) = dl.detail.as_ind() {
-            let pr = all.first().copied().unwrap_or(nm);
-            let e = b_by.entry(pr).or_default();
-            for &a in all.iter().chain([&nm]) {
-                p_by.insert(a, pr);
-                push_unique(e, a);
-            }
-            for &c in cs {
-                push_unique(e, c);
-            }
-        }
-    }
-    let gp = |x| p_by.get(&x).copied().unwrap_or(x);
-    for (&nm, dl) in &ds {
-        if let Some(pr) = dl.detail.as_ctor().map(|(i, _, _, _)| gp(i)).or_else(|| {
-            dl.detail
-                .as_rec()
-                .map(|(a, _, _)| a.first().map_or(nm, |&x| gp(x)))
-        }) {
-            push_unique(b_by.entry(pr).or_default(), nm);
-        }
-    }
-    for (&pr, ms) in &b_by {
-        let bt = ds
-            .get(&pr)
-            .and_then(|dl| dl.detail.as_ind())
-            .map_or(&[][..], |(_, a, _, _)| a);
-        val_ind_blk(&ds, bt, ms).k(QI)?;
-        for &m in bt {
-            sibs.insert(m, ms.clone());
-        }
-    }
-    let sids: V3 = ds.keys().copied().collect();
-    let w = p::dl_ov_b(
-        &cp.0,
-        &dhash,
-        cp.base_decl_count() as u64,
-        d.base_decl_count() as u64,
-        &cp.3,
-        &sids,
-        max_d,
-    )?;
-    Ok((Deo(ns, by_d, lv, ex, ds, ord, sibs), w))
 }
-fn build_topo(cp: &Bcp, ov: &Deo, lim: &Kl, w: p::DlW) -> R<(V<V3>, p::DlW)> {
-    let (env, has, mut rep_of, mut bm) = (
-        Kes::Delta(cp, ov),
-        |id| ov.4.contains_key(&id),
-        M::new(),
-        M::new(),
-    );
-    for (&nm, sibs) in &ov.6 {
-        if rep_of.contains_key(&nm) {
-            continue;
-        }
-        let mut ms: V3 = sibs
-            .iter()
-            .copied()
-            .filter(|&s| has(s) && !rep_of.contains_key(&s))
-            .collect();
-        for &m in &ms {
-            rep_of.insert(m, nm);
-        }
-        ms.sort_by_key(|&m| scc_kind_rank(ov.4.get(&m).map(|d| d.kind)));
-        bm.insert(nm, ms);
+impl de::ExB<String, Ex, V<u64>> for OvH<'_> {
+    im! {
+        _h;
+        ex_atom(k: u8, n: u32, a: u64, b: u64) -> Ex => match k {
+            0 => Ex::BVar(a),
+            1 => Ex::Sort(a),
+            2 => Ex::App { fn_expr: a, arg_expr: b },
+            _ => Ex::Proj { type_name: n, idx: a, struct_expr: b },
+        };
+        ex_const_lit(name: u32, us: O<V<u64>>, is_s: B, s: O<String>) -> Ex => match (us, s) {
+            (Some(us), _) => Ex::Const { name, us },
+            (_, Some(s)) => Ex::Lit(if is_s { Elit::StrVal(s) } else { Elit::NatVal(s) }),
+            _ => Ex::BVar(0),
+        };
+        ex_binder(k: u8, n: u32, bi: Bi, ty: u64, val: u64, body: u64, nondep: B) -> Ex => match k {
+            0 => Ex::Lam { binder_name: n, binder_info: bi, ty, body },
+            1 => Ex::ForallE { binder_name: n, binder_info: bi, ty, body },
+            _ => Ex::LetE { decl_name: n, ty, val, body, nondep },
+        };
     }
-    let deps = |rep: u32| scc_deps(&env, rep, &rep_of, &bm, |d| cp.2.contains(&d), has, true);
-    let topo = topo_dfs(&ov.5, &rep_of, &bm, lim.max_decls, deps)?;
-    let rep = |m| *rep_of.get(&m).unwrap_or(&m);
-    let r2i: M<_, _> = topo
-        .iter()
-        .enumerate()
-        .filter_map(|(i, ms)| ms.first().map(|&f| (rep(f), i)))
-        .collect();
-    let (mut src, mut dst) = (vec![], vec![]);
-    for (d, ms) in topo.iter().enumerate() {
-        if let Some(&fm) = ms.first() {
-            for dr in deps(rep(fm))? {
-                src.push(r2i.get(&dr).copied().k(QY)?);
-                dst.push(d);
-            }
-        }
+}
+struct TopoH<'a>(Kes<'a>, &'a Bcp, &'a Deo);
+impl de::TopoH<M<u32, V3>, M<u32, u32>, V3, V<V3>, Ne> for TopoH<'_> {
+    im! {
+        h;
+        tp_run_topo_dfs(rep_of: &M<u32, u32>, bm: &M<u32, V3>, max_d: U) -> R<V<V3>> => {
+            topo_dfs(&h.2 .5, rep_of, bm, max_d, |rep| {
+                de::TopoH::tp_scc_deps(h, rep, rep_of, bm)
+            })
+        };
+        tp_scc_deps(rep: u32, rep_of: &M<u32, u32>, bm: &M<u32, V3>) -> R<V3> => {
+            scc_deps(&h.0, rep, rep_of, bm, |d| h.1 .2.contains(&d), |id| h.2 .4.contains_key(&id), true)
+        };
     }
-    let w = p::dl_top(w, ov.5.len(), lim.max_decls, topo.len(), &src, &dst)?;
-    Ok((topo, w))
+    im!(_h; tp_err(c: &'static str) -> Ne => Ne::ke(c));
 }
 macro_rules! pub_vd {
-    ($($f:ident $(<$g:ident: $b:path>)? ($($a:ident: $t:ty),*) => ($m:expr, $o:expr, $r:expr));+ $(;)?) => {
+    ($($f:ident $(<$g:ident: $b:path>)? ($($a:ident: $t:ty),*) => ($m:expr, $o:expr, $r:expr, $s:expr));+ $(;)?) => {
         $(pub fn $f$(<$g: $b>)?(cp: &Bcp, d: &[u8], pol: &Dvp $(, $a: $t)*) -> R<Bdr> {
-            verify_inner(cp, d, pol, $m, $o, $r)
+            verify_inner(cp, d, pol, $m, $o, $r, $s)
         })+
     };
 }
 pub_vd!(
-    verify_binary_delta_export() => (Em::Standard, &mut NoOp, Req::None);
-    verify_binary_delta_export_with_mode(m: Em) => (m, &mut NoOp, Req::None);
-    verify_binary_delta_export_with_observer<O: UnfoldObserver>(m: Em, o: &mut O) => (m, o, Req::None);
-    verify_binary_delta_export_with_code_binding(m: Em, b: &DeltaCodeBinding, c: &[u8]) => (m, &mut NoOp, Req::Ver(b, c));
-    verify_delta_against_base_checkpoint() => (Em::Standard, &mut NoOp, Req::None);
+    verify_binary_delta_export() => (Em::Standard, &mut NoOp, de::McReq::None, None);
+    verify_binary_delta_export_with_mode(m: Em) => (m, &mut NoOp, de::McReq::None, None);
+    verify_binary_delta_export_with_observer<O: Uo>(m: Em, o: &mut O) => (m, o, de::McReq::None, None);
+    verify_binary_delta_export_with_code_binding(m: Em, b: &DeltaCodeBinding, c: &[u8]) => (m, &mut NoOp, de::McReq::Verify(b, c), None);
+    verify_delta_against_base_checkpoint() => (Em::Standard, &mut NoOp, de::McReq::None, None);
 );
 pub fn derive_delta_meaning_closure_blake3(
     cp: &Bcp,
-    spec_delta: &[u8],
-    stmt: &OptionBNoStdExprAst,
-    code_def: &str,
-    code_layout: ByteListLayout,
-    limits: Kl,
+    d: &[u8],
+    s: &Ast,
+    c: &str,
+    l: Bl,
+    lim: Kl,
 ) -> R<B3> {
-    let pol = Dvp {
-        target_root: None,
-        expected_statement: None,
-        max_wire_bytes: MAX_DELTA_WIRE_BYTES,
-        limits,
-    };
+    let mut pol = Dvp::default_nostd();
+    pol.limits = lim;
     verify_inner(
         cp,
-        spec_delta,
+        d,
         &pol,
         Em::Standard,
         &mut NoOp,
-        Req::Der(stmt, code_def, code_layout),
+        de::McReq::Derive(c, l),
+        Some(s),
     )?
     .meaning_closure_blake3()
     .k(EB)
 }
-enum Req<'b> {
-    None,
-    Ver(&'b DeltaCodeBinding, &'b [u8]),
-    Der(&'b OptionBNoStdExprAst, &'b str, ByteListLayout),
-}
-fn verify_inner<O: UnfoldObserver>(
+fn verify_inner<Ob: Uo>(
     cp: &Bcp,
     db: &[u8],
     pol: &Dvp,
     em: Em,
-    obs: &mut O,
-    req: Req<'_>,
+    obs: &mut Ob,
+    req: de::McReq<'_, String>,
+    der: O<&Ast>,
 ) -> R<Bdr> {
     let lim = pol.limits;
     vlim(&lim)?;
-    let delta = decode_binary_delta_export_with_limit(db, pol.max_wire_bytes)?;
-    let (ov, ov_w) = build_overlay(cp, &delta, lim.max_decls)?;
-    let env = Kes::Delta(cp, &ov);
-    for (&nm, decl) in &ov.4 {
-        if decl.kind == Ek::Axiom {
-            let act = env.tdig_id(nm).map_err(|e| Ne::new(EF, e.message))?;
-            verify_permitted_axiom_admission(env.dp(nm).as_bytes(), &act).k(EF)?;
-        }
-    }
-    let (topo, ov_w) = build_topo(cp, &ov, &lim, ov_w)?;
-    let (mut ch, mut sums, mut td) = (
-        KC::new(env, lim, em, obs, Some(cp), ov.4.len()),
-        V::with_capacity(ov.5.len()),
-        None::<(u32, &Ed)>,
-    );
-    for &nm in topo.iter().flatten() {
-        sums.push(ch.cdecl_ctx(ov.4.get(&nm).k(QU)?)?);
-    }
-    let (has_tr, tr_k, tr_hv, tr_lp, ast_ok) = if let Some(ref root) = pol.target_root {
-        let rid = env.lk(root).k(QU)?;
-        let rd = env.gd(rid).k(QU)?;
-        td = Some((rid, rd));
-        let ok = pol
-            .expected_statement
-            .as_ref()
-            .map(|a| vast(&env, rd.type_expr, a, EST, 0))
-            .transpose()?
-            .is_some();
-        (true, rd.kind, hv(rd), lp(rd).len(), ok)
-    } else {
-        (false, Ek::Axiom, false, 0, false)
-    };
-    let (mut roots, req_mc) = (S::new(), !matches!(req, Req::None));
-    let mc_job = match req {
-        Req::None => None,
-        Req::Ver(b, code) => {
-            cic_delta_require_binding_target_and_stmt(
-                td.is_some(),
-                pol.expected_statement.is_some(),
-            )?;
-            env.deps(td.k(EB)?.1.type_expr, &mut roots)?;
-            Some((
-                true,
-                code.len() as u64,
-                Some(b.meaning_closure_blake3),
-                b.code_def.as_str(),
-                b.code_layout,
-                Some(code),
-            ))
-        }
-        Req::Der(s, cdef, lay) => {
-            s.visit_consts(
-                CIC_MAX_DELTA_CLOSURE,
-                || Ne::ke(E_KERNEL_DEPTH_EXCEEDED),
-                |n, _| {
-                    roots.insert(env.lk(n).k(QU)?);
-                    Ok(false)
-                },
-            )?;
-            Some((false, 0u64, None, cdef, lay, None))
-        }
-    };
-    let (vcb, clen, emc, cmc, ov_w) = match mc_job {
-        None => (false, 0, None, None, ov_w),
-        Some((vcb, cl, emc, cdef, lay, ex)) => {
-            let (dig, ov_w) =
-                compute_mc(ov_w, env, &ov, roots.into_iter().collect(), cdef, lay, ex)?;
-            (vcb, cl, emc, Some(dig), ov_w)
-        }
-    };
-    let (sids, dhash, dpay): (V3, B3, B3) = (
-        ov.4.keys().copied().collect(),
-        delta.base_closure_blake3(),
-        delta.delta_payload_blake3(),
-    );
-    let w = p::dl_admit(
-        &ov_w,
-        &dhash,
-        &dpay,
-        delta.base_decl_count() as u64,
+    let d = decode_binary_delta_export_with_limit(db, pol.max_wire_bytes)?;
+    let (dh, dp) = (d.base_closure_blake3(), d.delta_payload_blake3());
+    let mut osc = de::OvSc::<M<_, _>, M<_, _>>::default();
+    let (ns, bd, lv, ex, ds, ord, sb, ow) = de::build_overlay(
+        &Ops,
+        &OvH(cp, &d),
+        &cp.0,
+        &dh,
+        cp.base_decl_count(),
+        d.base_decl_count() as U,
+        &cp.1,
+        &cp.2,
         &cp.3,
-        &sids,
-        &sums,
-        (
-            has_tr,
-            pol.expected_statement.is_some(),
-            tr_k,
-            tr_hv,
-            tr_lp,
-            ast_ok,
-            req_mc,
-        ),
-        (vcb, clen, emc, cmc),
-        (cp.4, dlim(lim), ch.st, ch.ex.base_len(), ch.ex.1.len()),
+        d.strings(),
+        d.names().len(),
+        d.levels(),
+        d.exprs(),
+        d.decls(),
+        lim.max_decls,
+        &mut osc,
     )?;
+    let ov = Deo(ns, bd, lv, ex, ds, ord, sb);
+    let env = Kes::Delta(cp, &ov);
+    let sk: V3 = ov.6.keys().copied().collect();
+    let mut tsc = de::TpSc::<M<_, _>, M<_, _>, M<_, _>, V<_>>::default();
+    let (topo, ow) = de::build_topo(
+        &Ops,
+        &TopoH(env, cp, &ov),
+        &ov.4,
+        &sk,
+        &ov.6,
+        ov.5.len(),
+        lim.max_decls,
+        ow,
+        &mut tsc,
+    )?;
+    let (mut sums, mut sm, mut sa) = (
+        V::with_capacity(ov.5.len()),
+        de::DfsSc::default(),
+        de::DfsSc::default(),
+    );
+    let kc = KC::new(env, lim, em, obs, Some(cp), ov.4.len());
+    let bn = kc.ex.base_len();
+    let mut rh = RunH {
+        env,
+        ov: &ov,
+        kc,
+        pol,
+        der,
+    };
+    let (rw, tm) = de::run_checked(
+        &Ops,
+        &mut rh,
+        &ov.4,
+        &cp.5,
+        ow,
+        &dh,
+        &dp,
+        d.base_decl_count() as u64,
+        &cp.3,
+        &ov.5,
+        &topo,
+        pol.target_root.as_deref(),
+        pol.expected_statement.is_some(),
+        req,
+        cp.4,
+        dlim(lim),
+        bn,
+        d.wire_bytes_len(),
+        &mut sums,
+        &mut sm,
+        &mut sa,
+    )?;
+    let (bc, dp, bdc, dd, dt, ddf, ax, mc, st, dn, tn, wb) = rw.into_parts();
     Ok(Bdr(
-        w.base_closure_blake3(),
-        w.delta_payload_blake3(),
+        bc,
+        dp,
         pol.target_root.clone(),
-        w.base_decl_count(),
-        w.delta_checked_decls(),
-        w.delta_checked_theorems(),
-        w.delta_checked_defs(),
-        ax_mask(w.permitted_axiom_mask()),
-        td.map(|(rid, _)| target_axs(env, cp, &ov, rid))
-            .transpose()?,
-        w.meaning_closure_blake3(),
-        w.steps_used(),
-        w.delta_expr_nodes(),
-        w.total_expr_nodes(),
-        delta.wire_bytes_len(),
+        bdc,
+        dd,
+        dt,
+        ddf,
+        ax_mask(ax),
+        tm.map(ax_mask),
+        mc,
+        st,
+        dn,
+        tn,
+        wb,
     ))
 }

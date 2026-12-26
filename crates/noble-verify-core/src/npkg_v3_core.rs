@@ -3,22 +3,27 @@ use crate::{
     binary_delta_export::*,
     lean_kernel_nostd::*,
     npkg_core::*,
-    option_b_dag::OptionBNoStdExprAst as Ast,
+    option_b_dag::{Ops, OptionBNoStdExprAst as Ast},
     ports::*,
-    pqc_lms::{ct_root_eq as ceq, hss_vd, lms_vd, *},
+    pqc_lms::{hss_vd, lms_vd, *},
     recipe::*,
 };
 use alloc::{borrow::Cow, collections::BTreeMap};
-pub use noble_pcc_elf_core::tcb_parsers::npkg_v3_parse_core::*;
-pub use noble_pcc_elf_core::tcb_parsers::store_lms_delta_core::npkg_v3_pub::*;
+pub use noble_pcc_elf_core::tcb_parsers::{
+    npkg_v3_parse_core::*, store_lms_delta_core::npkg_v3_pub::*,
+    v3_delta_ev_core::VerifiedV3ReplayPlanWitness,
+};
 use noble_pcc_elf_core::{
-    nld1_nfat_core::parse_nfat_header, tcb_parsers::store_lms_delta_core::npkg_v3_api as vc,
+    nld1_nfat_core::parse_nfat_header, tcb_parsers::v3_delta_ev_core::v3_ops as vc,
     wx_hotswap_core::wx_seal_rx_after_verify,
 };
 define_kind_error!(NpkgV3Error, NpkgV3ErrorKind);
-use vc::{Arch, Ek, Gw, Isa, Lay, Pm, Pv, RelMode, Rk, SemCls, WxErr, WxSlot, K};
+use vc::{Arch, Ek, Gw, Lay, Pm, Pv, RelMode, Rk, SemCls, WxErr, WxSlot, K};
 use {
-    NpkgAuthVerdict as Vd, NpkgV3AdmissionPolicy as P, NpkgV3Auth as A, NpkgV3CodeBound as Cb,
+    BaseEnvCheckpoint as Bcp, BinaryDeltaKernelReport as Bdr, DeltaCodeBinding as Dcb,
+    HssPublicKey as Hpk, HssSignature as Hsg, KernelCheckLimits as Kl, LmsPublicKey as Lpk,
+    LmsSignature as Lsg, NpkgAuthVerdict as Vd, NpkgFatSliceRecord as Fat,
+    NpkgFlatSymbolEntry as Sym, NpkgV3AdmissionPolicy as P, NpkgV3Auth as A, NpkgV3CodeBound as Cb,
     NpkgV3Error as E, NpkgV3ProofEntry as Pe, NpkgV3ReplayPolicy as RP,
     NpkgV3ReplayedSymbolReceipt as Rep, NpkgV3SpecVerifiedView as Vw, NpkgV3StructuralView as SV,
     SealPermit as Sp,
@@ -37,20 +42,20 @@ fn es() -> E {
     E::ke(K::StructuralInvalid)
 }
 pub use crate::pqc_lms::{is_dev_ci_hss_pubkey_bytes, is_dev_ci_lms_pubkey_bytes};
-pub fn is_dev_ci_lms_pubkey(pk: &LmsPublicKey) -> B {
+pub fn is_dev_ci_lms_pubkey(pk: &Lpk) -> B {
     is_dev_ci_lms_pubkey_bytes(&pk.to_bytes())
 }
-pub fn is_dev_ci_hss_pubkey(pk: &HssPublicKey) -> B {
+pub fn is_dev_ci_hss_pubkey(pk: &Hpk) -> B {
     is_dev_ci_hss_pubkey_bytes(&pk.to_bytes())
 }
-pub fn enforce_release_lms_key_custody(pk: &LmsPublicKey, p: Rk) -> R {
+pub fn enforce_release_lms_key_custody(pk: &Lpk, p: Rk) -> R {
     Ok(vc::cust(p, is_dev_ci_lms_pubkey(pk))?)
 }
-pub fn enforce_release_hss_key_custody(pk: &HssPublicKey, p: Rk) -> R {
+pub fn enforce_release_hss_key_custody(pk: &Hpk, p: Rk) -> R {
     enforce_release_lms_key_custody(pk.top_pk(), p)
 }
 pub fn enforce_single_executable_container_magic(b: &[u8]) -> R {
-    vc::magic_ok(b).map_err(|_| E::new(K::StructuralInvalid, "E_SECONDARY_CONTAINER_FORBIDDEN"))
+    vc::magic_ok(b).map_err(|_| E::new(K::StructuralInvalid, vc::E_SEC_CONT))
 }
 pub fn reject_legacy_v1_v2_container(b: &[u8]) -> R {
     Ok(vc::no_v12(b)?)
@@ -59,39 +64,77 @@ pub fn enforce_default_spec_verified_mode(m: RelMode) -> R {
     Ok(vc::def_mode(m)?)
 }
 pub fn canonical_npkg_lms_signing_message_v3(i: &NpkgLmsSigningInputsV3) -> V<u8> {
-    vc::lms_v3_msg(i, false).to_vec()
+    vc::lms_msg(i, false).to_vec()
 }
-der_eq! {
-    pub enum NpkgV3Auth<'a> {
-        ProofReplayWithOptionalPins { expected_spec_id: O<B3>, expected_exec_text_blake3: O<B3>, expected_artifact_blake3: O<B3> },
-        PinnedLmsSignatureV3 { pubkey: &'a LmsPublicKey, signature: &'a LmsSignature, custody: Rk },
-        PinnedEmbeddedLmsSignatureV3 { pubkey: &'a LmsPublicKey, signature: &'a LmsSignature, custody: Rk },
-        PinnedHssSignatureV3 { pubkey: &'a HssPublicKey, signature: &'a HssSignature, custody: Rk },
-    }
-}
+pub type NpkgV3Auth<'a> = vc::AuthC<'a, Lpk, Lsg, Hpk, Hsg>;
+pub type NpkgV3ReplayPolicy<'a> = vc::RpC<'a, Bcp, SymMap<B3>, SymMap<Ast>, SymMap<Dcb>>;
 sealed_record! {
     pub struct NpkgV3ProofEntry<'a>(
-        0 raw m: vc::PeMeta<'a>,
-        1 ref symbol_name: String => str,
-        2 ref target_root: String => str,
+        0 raw m: vc::PeMeta<'a>, 1 ref symbol_name: String => str, 2 ref target_root: String => str,
     )
 }
 delegate_getters!(NpkgV3ProofEntry<'a> => 0 {
-    copy symbol_index: U, copy isa_profile: Isa, copy stack_bound_bytes: u32,
-    copy verification_depth: u32, copy nld1_slice: &'a [u8], copy rx_bytes: &'a [u8],
-    const spec_id: &B3, const contract_id: &B3, const abi_id: &B3,
-    const artifact_blake3: &B3, const nld1_blake3: &B3,
+    copy symbol_index: U,
+    copy isa_profile: vc::Isa,
+    copy stack_bound_bytes: u32,
+    copy verification_depth: u32,
+    copy nld1_slice: &'a [u8],
+    copy rx_bytes: &'a [u8],
+    const spec_id: &B3,
+    const contract_id: &B3,
+    const abi_id: &B3,
+    const artifact_blake3: &B3,
+    const nld1_blake3: &B3,
 });
-impl Pe<'_> {
-    im!(s; key() -> (String, String) => (s.0.isa_profile.as_str().into(), s.1.clone()));
+impl<'a> vc::PeV<'a, String> for Pe<'a> {
+    im! {
+        e;
+        pe_meta() -> &vc::PeMeta<'a> => &e.0;
+        pe_names() -> (&String, &String) => (&e.1, &e.2);
+    }
+}
+sealed_record! {
+    pub struct NpkgV3ReplayedSymbolReceipt(
+        0 raw d: vc::PeDigests, 1 ref symbol_name: String => str, 2 ref target_root: String => str,
+        3 ref kernel_report: Bdr,
+    )
+}
+delegate_getters!(NpkgV3ReplayedSymbolReceipt => 0 {
+    copy isa_profile: vc::Isa,
+    const spec_id: &B3,
+    const artifact_blake3: &B3,
+    const nld1_blake3: &B3,
+});
+impl vc::McV for Rep {
+    im!(r; rep_observed_mc() -> O<B3> => r.3.meaning_closure_blake3());
+}
+sealed_record! {
+    pub struct NpkgV3SpecVerifiedView<'a>(
+        0 cref structure: SV<'a>, 1 cref auth_verdict: Vd, 2 ref replayed_symbols: V<Rep> => [Rep],
+        3 raw f: vc::VwFlags,
+    )
+}
+delegate_getters!(NpkgV3SpecVerifiedView<'a> => 3 {
+    copy authenticated: B,
+    copy statement_bound: B,
+    copy code_bound: B,
+    copy custody_profile: Rk,
+    copy is_dev_key: B,
+    const spec_verified: B,
+    const admitted: B,
+    const live_replayed: B,
+    const independent_kernel_verified: B,
+});
+impl<'a> Vw<'a> {
+    cim!(s; pub replayed_symbol_count() -> U => s.2.len());
 }
 sealed_record! {
     pub struct NpkgV3StructuralView<'a>(
         0 raw m: vc::HdrMeta,
         1 raw h: vc::RawHdr,
         2 raw s: CommonNpkgSlices<'a>,
-        3 ref symbols: V<NpkgFlatSymbolEntry> => [NpkgFlatSymbolEntry],
-        4 ref fat_slices: V<NpkgFatSliceRecord<'a>> => [NpkgFatSliceRecord<'a>],
+        3 ref symbols: V<Sym> => [Sym],
+        4 ref fat_slices: V<Fat<'a>> => [Fat<'a>],
         5 ref proof_entries: V<Pe<'a>> => [Pe<'a>],
         6 raw spn: V<vc::Span>,
     )
@@ -109,29 +152,18 @@ impl<'a> SV<'a> {
     }
     im! {
         s;
-        lms_msg(e: B) -> V<u8> => vc::lms_v3_msg(&s.lms_signing_inputs_v3(), e).to_vec();
+        lms_msg(e: B) -> V<u8> => vc::lms_msg(&s.lms_signing_inputs_v3(), e).to_vec();
         pub canonical_lms_signing_message_v3() -> V<u8> => s.lms_msg(false);
         pub canonical_embedded_lms_signing_message_v3() -> V<u8> => s.lms_msg(true);
         pub native_exec_image() -> R<Cow<'a, [u8]>> => s.exec_image_for_arch(Arch::native().k(K::ExecArchAbsent)?);
         pub lms_signing_inputs_v3() -> NpkgLmsSigningInputsV3 => s.0.lms_inputs(&s.1);
-        pub exec_image_for_arch(arch: Arch) -> R<Cow<'a, [u8]>> => {
-            let (et, id) = (s.2 .0[2], arch.id());
-            if vc::arch_has(&s.6, id).map_err(|_| E::new(K::ExecArchAbsent, arch.as_str()))? {
-                return Ok(Cow::Borrowed(et));
-            }
-            let mut img = vec![0; et.len()];
-            vc::arch_cp(et, &s.6, id, arch.trap_fill_byte(), &mut img)?;
-            Ok(Cow::Owned(img))
+        pub exec_image_for_arch(a: Arch) -> R<Cow<'a, [u8]>> => {
+            let et = s.2 .0[2];
+            Ok(vc::exec_for_arch(&Ops, et, &s.6, a)
+                .map_err(|_| E::new(K::ExecArchAbsent, a.as_str()))?
+                .map_or(Cow::Borrowed(et), Cow::Owned))
         };
     }
-}
-#[derive(Clone)]
-pub struct NpkgV3ReplayPolicy<'a> {
-    pub base_checkpoint: &'a BaseEnvCheckpoint,
-    pub expected_symbol_spec_ids: O<&'a SymMap<B3>>,
-    pub expected_statements: O<&'a SymMap<Ast>>,
-    pub symbol_bindings: O<&'a SymMap<DeltaCodeBinding>>,
-    pub limits: KernelCheckLimits,
 }
 /// ```compile_fail,E0063
 /// use noble_verify_core::npkg_v3_core::*;
@@ -149,11 +181,11 @@ pub struct NpkgV3ReplayPolicy<'a> {
 /// ```
 #[derive(Clone, Copy)]
 pub struct NpkgV3AdmissionPolicy<'a> {
-    pub base_checkpoint: &'a BaseEnvCheckpoint,
+    pub base_checkpoint: &'a Bcp,
     pub expected_symbol_spec_ids: O<&'a SymMap<B3>>,
     pub expected_statements: &'a BTreeMap<(String, String), Ast>,
-    pub symbol_bindings: &'a BTreeMap<(String, String), DeltaCodeBinding>,
-    pub limits: KernelCheckLimits,
+    pub symbol_bindings: &'a BTreeMap<(String, String), Dcb>,
+    pub limits: Kl,
 }
 impl<'a> P<'a> {
     cim!(s; pub replay_policy() -> RP<'a> => {
@@ -161,229 +193,141 @@ impl<'a> P<'a> {
         RP { base_checkpoint, expected_symbol_spec_ids, expected_statements: Some(expected_statements), symbol_bindings: Some(symbol_bindings), limits }
     });
 }
-sealed_record! {
-    pub struct NpkgV3ReplayedSymbolReceipt(
-        0 raw d: vc::Dig, 1 ref symbol_name: String => str,
-        2 ref target_root: String => str, 3 cref kernel_report: BinaryDeltaKernelReport,
+fn dec_nfat<'a>(pay: &'a [u8]) -> R<V<Fat<'a>>> {
+    let h = parse_nfat_header(pay).k(K::StructuralInvalid)?;
+    decode_nfat_entries_with_hdr(
+        pay,
+        h.slice_count,
+        h.dir_end,
+        |_| es(),
+        |c| E::ke(vc::nfat_err(c)),
     )
 }
-delegate_getters!(NpkgV3ReplayedSymbolReceipt => 0 {
-    copy isa_profile: Isa, const spec_id: &B3, const artifact_blake3: &B3, const nld1_blake3: &B3,
-});
-sealed_record! {
-    pub struct NpkgV3SpecVerifiedView<'a>(
-        0 cref structure: SV<'a>, 1 cref auth_verdict: Vd, 2 ref replayed_symbols: V<Rep> => [Rep],
-        3 copy statement_bound: B, 4 copy code_bound: B, 5 raw custody: (Rk, B),
-    )
-}
-impl<'a> Vw<'a> {
-    cim! {
-        _s;
-        pub authenticated() -> B => !matches!(_s.1, Vd::Unauthenticated);
-        pub spec_verified() -> B => _s.3 && _s.4;
-        pub admitted() -> B => _s.spec_verified() && _s.authenticated();
-        pub live_replayed() -> B => true;
-        pub independent_kernel_verified() -> B => false;
+struct StH;
+impl<'a> vc::StH<'a, String, V<Sym>, V<Fat<'a>>, V<vc::Isa>, Pe<'a>, E> for StH {
+    im! {
+        _h;
+        st_parse_base(raw: &'a [u8]) -> R<vc::RawHdr> => parse_npkg_base_header(raw, es);
+        st_decode_symtab(st: &'a [u8], h: &vc::RawHdr, l: Lay) -> R<(V<Sym>, V<vc::Isa>)> => {
+            decode_npkg_symtab(st, h, vc::HDR_SZ, l, true, |_| es())
+        };
+        st_sym_meta(y: &V<Sym>, i: U) -> (u32, u32, u32, String) => {
+            let s = &y[i];
+            (s.exec_offset(), s.size_bytes(), s.stack_bound_bytes(), s.name().into())
+        };
+        st_decode_nfat(pay: &'a [u8]) -> R<V<Fat<'a>>> => dec_nfat(pay);
+        st_fat_meta(f: &V<Fat<'a>>, i: U) -> (&'a [u8], u32) => (f[i].payload_slice(), f[i].isa_profile().wire_id());
+        st_mk_pe(m: vc::PeMeta<'a>, sn: String, tr: String) -> Pe<'a> => Pe(m, sn, tr);
+        st_check_nld1(nld1: &[u8]) -> R => {
+            decode_binary_delta_export_with_limit(nld1, MAX_DELTA_WIRE_BYTES).k(K::ProofTampered)?;
+            Ok(())
+        };
+        st_map_kind(k: K) -> E => E::ke(k);
     }
-    im!(s; pub replayed_symbol_count() -> U => s.2.len());
 }
 pub fn verify_npkg_v3_structural_bytes<'a>(raw: &'a [u8]) -> R<SV<'a>> {
-    use K::*;
-    let hw = vc::hdr_sec(raw)?;
-    let sl = hw.section_spans().map(|sp| &raw[sp.off..sp.off + sp.len]);
-    let (h, hm) = (parse_npkg_base_header(raw, es)?, vc::HdrMeta::from_hw(&hw));
-    let (ix, l) = (hm.elf_kind == Ek::Exec, hm.layout);
-    let (y, ps) = decode_npkg_symtab(sl[0], &h, vc::HDR_SZ, l, true, |_| es())?;
-    let (et, pay, pt, n) = (sl[2], sl[3], sl[6], y.len());
-    let inp: V<_> = y
-        .iter()
-        .zip(&ps)
-        .map(|(s, &p)| {
-            vc::SymInp::of(
-                s.exec_offset(),
-                s.size_bytes(),
-                s.stack_bound_bytes(),
-                p.wire_id(),
-            )
-        })
-        .collect();
-    let (mut spn, mut sb, mut isas) = (vec![vc::ZSPAN; n], vec![0; n], vec![0; n]);
-    vc::build_spn(&inp, &mut spn, &mut sb, &mut isas)?;
-    let (f, ar) = if hw.is_fat_multi_isa() {
-        let hdr = parse_nfat_header(pay).k(StructuralInvalid)?;
-        let rs = decode_nfat_entries_with_hdr(
-            pay,
-            hdr.slice_count,
-            hdr.dir_end,
-            |_| es(),
-            |c| E::ke(vc::nfat_err(c)),
-        )?;
-        let ar = rs
-            .iter()
-            .map(|r| {
-                Ok(vc::nfat_bind(
-                    r.payload_slice(),
-                    et,
-                    ix,
-                    r.isa_profile().wire_id(),
-                    &spn,
-                )?)
-            })
-            .collect::<R<V<_>>>()?;
-        (rs, ar)
-    } else {
-        vc::single_bind(pay, et, ix, ps[0].wire_id())?;
-        (vec![], vec![ps[0].wire_id()])
-    };
-    let (mut gs, mut trl, mut ms, mut trs) = (
-        vec![vc::GZ; n],
-        vec![0; n],
-        vec![vc::ZPE; n],
-        vec![(0, 0); n],
-    );
-    vc::build_pes(
-        et, &spn, &ar, pt, &inp, &sb, &isas, &ps, &h, &mut gs, &mut trl, &mut ms, &mut trs,
-    )?;
-    let p = ms
-        .into_iter()
-        .zip(trs)
-        .zip(&y)
-        .map(|((m, (ts, tl)), s)| {
-            let tr = core::str::from_utf8(&pt[ts..ts + tl]).k(StructuralInvalid)?;
-            decode_binary_delta_export_with_limit(m.nld1_slice, MAX_DELTA_WIRE_BYTES)
-                .k(ProofTampered)?;
-            Ok(Pe(m, s.name().into(), tr.into()))
-        })
-        .collect::<R<_>>()?;
+    let mut sc = vc::StSc::<V<_>, V3, V<_>, V<U>, V<_>, V<_>>::default();
+    let (hm, h, sl, y, f, p, spn) = vc::verify_structural(&Ops, &StH, raw, &mut sc)?;
     Ok(SV(hm, h, CommonNpkgSlices(sl), y, f, p, spn))
 }
-fn lms_v3(st: &SV<'_>, pk: &LmsPublicKey, sg: &LmsSignature, cu: Rk, emb: B) -> R<(Vd, Rk, B)> {
-    let (w, c, d) = vc::auth_lms_p(
-        &pk.0,
-        &sg.0,
-        &st.lms_signing_inputs_v3(),
-        cu,
-        emb,
-        !st.approval_slice().is_empty(),
-    )?;
-    Ok((Vd::LmsVerified(lms_vd(pk, &w)), c, d))
+struct AuthH;
+impl vc::AuH<Lpk, Lsg, Hpk, Hsg, Vd> for AuthH {
+    fn a_lms<'a>(&self, pk: &'a Lpk, sg: &'a Lsg) -> (&'a vc::LmsPkCore, &'a vc::LmsSigCore) {
+        (&pk.0, &sg.0)
+    }
+    fn a_hss<'a>(
+        &self,
+        pk: &'a Hpk,
+        sg: &'a Hsg,
+    ) -> (
+        &'a vc::LmsPkCore,
+        &'a vc::LmsSigCore,
+        &'a vc::LmsPkCore,
+        &'a vc::LmsSigCore,
+    ) {
+        (
+            &pk.top_pk().0,
+            &sg.signed_pub_key_sig().0,
+            &sg.child_pk().0,
+            &sg.msg_sig().0,
+        )
+    }
+    im! {
+        _h;
+        a_mk_keyless(pin: B) -> Vd => if pin { Vd::KeylessBlake3Pin } else { Vd::Unauthenticated };
+        a_mk_lms(pk: &Lpk, w: &vc::LmsWit) -> Vd => Vd::LmsVerified(lms_vd(pk, w));
+        a_mk_hss(pk: &Hpk, sg: &Hsg, w: &vc::LmsWit) -> Vd => Vd::HssVerified(hss_vd(pk, sg.child_pk(), w));
+    }
 }
 fn auth_verify(st: &SV<'_>, auth: &A<'_>) -> R<(Vd, Rk, B)> {
-    use A::*;
-    match *auth {
-        ProofReplayWithOptionalPins {
-            expected_spec_id: s,
-            expected_exec_text_blake3: x,
-            expected_artifact_blake3: a,
-        } => {
-            let (pin, c, d) = vc::auth_keyless(
-                st.spec_id(),
-                st.exec_text_blake3(),
-                st.artifact_blake3(),
-                s.as_ref(),
-                x.as_ref(),
-                a.as_ref(),
-            )?;
-            Ok((
-                if pin {
-                    Vd::KeylessBlake3Pin
-                } else {
-                    Vd::Unauthenticated
-                },
-                c,
-                d,
-            ))
-        }
-        PinnedLmsSignatureV3 {
-            pubkey,
-            signature,
-            custody,
-        } => lms_v3(st, pubkey, signature, custody, false),
-        PinnedEmbeddedLmsSignatureV3 {
-            pubkey,
-            signature,
-            custody,
-        } => lms_v3(st, pubkey, signature, custody, true),
-        PinnedHssSignatureV3 {
-            pubkey: pk,
-            signature: sg,
-            custody: cu,
-        } => {
-            let (w, c, d) = vc::auth_hss_p(
-                &pk.top_pk().0,
-                &sg.signed_pub_key_sig().0,
-                &sg.child_pk().0,
-                &sg.msg_sig().0,
-                &st.lms_signing_inputs_v3(),
-                cu,
-            )?;
-            Ok((Vd::HssVerified(hss_vd(pk, sg.child_pk(), &w)), c, d))
-        }
-    }
+    Ok(vc::verify_auth(
+        &AuthH,
+        auth,
+        &st.lms_signing_inputs_v3(),
+        !st.approval_slice().is_empty(),
+    )?)
 }
 pub fn verify_npkg_v3_auth(st: &SV<'_>, auth: &A<'_>) -> R<Vd> {
     Ok(auth_verify(st, auth)?.0)
 }
-pub fn verify_npkg_v3_and_replay_nld1<'a>(b: &'a [u8], auth: &A<'_>, rp: &RP<'_>) -> R<Vw<'a>> {
-    use vc::K::*;
-    let RP {
-        base_checkpoint: cp,
-        expected_symbol_spec_ids: sp,
-        expected_statements: st,
-        symbol_bindings: bd,
-        limits,
-    } = *rp;
-    let (v, kn) = (verify_npkg_v3_structural_bytes(b)?, NoStdLeanKernel::new());
-    let ((av, cust, dev), mut reps) = (auth_verify(&v, auth)?, vec![]);
-    for e in &v.5 {
-        let (k, tr) = (e.key(), &e.2);
-        let es = st
-            .map(|m| m.get(&k).cloned().k(UnboundStatement))
-            .transpose()?;
-        let bi = bd.map(|m| m.get(&k).k(BindingRequired)).transpose()?;
-        vc::rep_pre(
-            sp.is_none_or(|m| m.get(&k).is_some_and(|x| ceq(&e.0.spec_id, x))),
-            cp.base_decl_names().contains(tr.as_str()),
-            es.is_some(),
-            bi.is_some(),
-        )?;
-        let pol = DeltaVerifyPolicy {
-            target_root: Some(tr.clone()),
-            expected_statement: es,
-            max_wire_bytes: MAX_DELTA_WIRE_BYTES,
-            limits,
+struct RepH<'a>(&'a Bcp, NoStdLeanKernel);
+impl vc::RpH<String, Ast, Rep, E> for RepH<'_> {
+    im! {
+        h;
+        r_exec_delta(
+            dg: vc::PeDigests, sn: String, tr: String, n: &[u8],
+            p: &DeltaVerifyPolicy, cb: O<&Dcb>, rx: &[u8]
+        ) -> R<(Rep, B, U, U)> => {
+            let r = match cb {
+                Some(b) => h.1.verify_binary_delta_export_with_code_binding(h.0, n, p, b, rx),
+                None => h.1.verify_binary_delta_export(h.0, n, p),
+            }.map_err(|e| E::ke(vc::map_dr(e.code.as_bytes())))?;
+            let (m, d, t) = (r.meaning_closure_blake3().is_some(), r.delta_checked_decls(), r.delta_checked_theorems());
+            Ok((Rep(dg, sn, tr, r), m, d, t))
         };
-        let rep = match bi {
-            Some(cb) => kn.verify_binary_delta_export_with_code_binding(
-                cp,
-                e.0.nld1_slice,
-                &pol,
-                cb,
-                e.0.rx_bytes,
-            ),
-            None => kn.verify_binary_delta_export(cp, e.0.nld1_slice, &pol),
-        }
-        .map_err(|err| E::ke(vc::map_dr(err.code.as_bytes())))?;
-        vc::rep_cnt(
-            bi.is_some(),
-            rep.meaning_closure_blake3().is_some(),
-            rep.delta_checked_decls(),
-            rep.delta_checked_theorems(),
-        )?;
-        reps.push(Rep(e.0.digests(), e.1.clone(), tr.clone(), rep));
     }
-    vc::rep_post(reps.len(), v.3.len())?;
-    Ok(Vw(v, av, reps, st.is_some(), bd.is_some(), (cust, dev)))
+    im! {
+        _h;
+        r_clone_ast(a: &Ast) -> Ast => a.clone();
+        r_map_kind(k: K) -> E => E::ke(k);
+    }
+}
+fn replay_nld1_witnessed<'a>(
+    b: &'a [u8],
+    auth: &A<'_>,
+    rp: &RP<'_>,
+) -> R<(Vw<'a>, VerifiedV3ReplayPlanWitness)> {
+    let v = verify_npkg_v3_structural_bytes(b)?;
+    let (av, cust, dev) = auth_verify(&v, auth)?;
+    let authed = !matches!(av, Vd::Unauthenticated);
+    let (reps, rw) = vc::replay_entries(
+        &Ops,
+        &RepH(rp.base_checkpoint, NoStdLeanKernel::new()),
+        &v.5,
+        rp.base_checkpoint.base_decl_names(),
+        rp.expected_symbol_spec_ids,
+        rp.expected_statements,
+        rp.symbol_bindings,
+        rp.limits,
+        v.3.len(),
+        authed,
+        matches!(cust, Rk::DevTestOnly),
+        v.version(),
+    )?;
+    let fl = vc::VwFlags::new(
+        authed,
+        rp.expected_statements.is_some(),
+        rp.symbol_bindings.is_some(),
+        cust,
+        dev,
+    );
+    Ok((Vw(v, av, reps, fl), rw))
+}
+pub fn verify_npkg_v3_and_replay_nld1<'a>(b: &'a [u8], auth: &A<'_>, rp: &RP<'_>) -> R<Vw<'a>> {
+    Ok(replay_nld1_witnessed(b, auth, rp)?.0)
 }
 pub const fn npkg_v3_auth_is_unauthenticated(auth: &A<'_>) -> B {
-    match auth {
-        A::ProofReplayWithOptionalPins {
-            expected_spec_id: _,
-            expected_exec_text_blake3: x,
-            expected_artifact_blake3: a,
-        } => vc::keyless_unauth(x.is_some(), a.is_some()),
-        _ => false,
-    }
+    vc::is_unauth(auth)
 }
 /// ```compile_fail,E0451
 /// use noble_verify_core::npkg_v3_core::*;
@@ -403,10 +347,10 @@ impl_getters!(NpkgV3CodeBound<'a> { cref view: Vw<'a>, ref verus_genesis_witness
 impl<'a> Cb<'a> {
     im!(s; pub verus_genesis_witness_count() -> U => s.verus_genesis_witnesses.len());
     pub fn mint_code_bound_seal_permit(&self) -> R<Sp> {
-        let img = self.view.0.native_exec_image()?;
+        let img = self.view.structure().native_exec_image()?;
         Ok(Sp {
             exec_len: img.len(),
-            exec_image_blake3: blake3_bytes(img.as_ref()),
+            exec_image_blake3: vc::permit_digest(img.as_ref()),
             provenance: Pv::CodeBoundOnly,
         })
     }
@@ -454,7 +398,10 @@ pub struct NpkgV3IntegrityAdmitted<'a> {
     code_bound: NpkgV3CodeBound<'a>,
 }
 impl_getters!(NpkgV3IntegrityAdmitted<'a> { cref code_bound: Cb<'a> });
-delegate_getters!(NpkgV3IntegrityAdmitted<'a> => code_bound { const view: &Vw<'a>, fn verus_genesis_witness_count: U });
+delegate_getters!(NpkgV3IntegrityAdmitted<'a> => code_bound {
+    const view: &Vw<'a>,
+    fn verus_genesis_witness_count: U
+});
 impl<'a> NpkgV3IntegrityAdmitted<'a> {
     cim!(_s; pub semantics_class() -> SemCls => SemCls::IntegrityByteBindingOnly);
     pub fn mint_integrity_seal_permit(&self) -> R<Sp> {
@@ -488,47 +435,46 @@ impl Sp {
         vc::permit_match(*exec_len, exec_image_blake3, code)
     });
 }
-fn pol_w(v: &Vw<'_>, p: &P<'_>, m: Pm) -> R<vc::PolWit> {
-    Ok(vc::pol_ok(
-        v.0.version(),
-        v.5 .0,
-        v.5 .1,
-        v.authenticated(),
-        v.admitted(),
+fn fin_cb<'a>(cb: Cb<'a>, p: &P<'_>, m: Pm) -> R<Cb<'a>> {
+    let (v, s) = (&cb.view, cb.view.structure());
+    let _aw = v.3.fin_admit(
+        s.version(),
         m,
-        v.0.native_exec_image().is_ok(),
-        v.0 .3.len(),
+        s.native_exec_image().is_ok(),
+        s.3.len(),
         p.expected_statements.len(),
         p.symbol_bindings.len(),
         v.2.len(),
-    )?)
+        cb.verus_genesis_witnesses.len(),
+    )?;
+    Ok(cb)
 }
 pub fn verify_npkg_v3_and_replay_code_bound<'a>(
     b: &'a [u8],
-    auth: &A<'_>,
+    a: &A<'_>,
     policy: &NpkgV3AdmissionPolicy<'_>,
 ) -> Result<NpkgV3CodeBound<'a>, NpkgV3Error> {
-    use K::*;
-    let view = verify_npkg_v3_and_replay_nld1(b, auth, &policy.replay_policy())?;
-    let pw = pol_w(&view, policy, Pm::CodeBound)?;
-    let wits: V<_> = view
-        .0
-         .5
-        .iter()
-        .zip(&view.2)
-        .map(|(e, r)| {
-            let bind = policy.symbol_bindings.get(&e.key()).k(BindingRequired)?;
-            let obs = r.3.meaning_closure_blake3().k(CodeBindingMismatch)?;
-            Ok(vc::sym_wit(
-                b,
-                e.0.rx_bytes,
-                &obs,
-                &bind.meaning_closure_blake3,
-                pw.dev_key_allowed(),
-            )?)
-        })
-        .collect::<R<_>>()?;
-    vc::cb_card(wits.len(), view.0 .3.len())?;
+    let (view, rw) = replay_nld1_witnessed(b, a, &policy.replay_policy())?;
+    let s = view.structure();
+    let pw = view.3.check_pol(
+        s.version(),
+        Pm::CodeBound,
+        s.native_exec_image().is_ok(),
+        s.3.len(),
+        policy.expected_statements.len(),
+        policy.symbol_bindings.len(),
+        view.2.len(),
+    )?;
+    let (wits, _w) = vc::bind_genesis(
+        &Ops,
+        b,
+        &s.5,
+        &view.2,
+        policy.symbol_bindings,
+        &pw,
+        &rw,
+        s.3.len(),
+    )?;
     Ok(Cb {
         view,
         verus_genesis_witnesses: wits,
@@ -536,27 +482,29 @@ pub fn verify_npkg_v3_and_replay_code_bound<'a>(
 }
 pub fn verify_npkg_v3_and_admit<'a>(
     b: &'a [u8],
-    auth: &A<'_>,
+    a: &A<'_>,
     policy: &NpkgV3AdmissionPolicy<'_>,
 ) -> Result<NpkgV3Admitted<'a>, NpkgV3Error> {
     let hi = policy.expected_statements.values().any(|s| {
         s.visit_consts(U::MAX, || (), |n, pr| Ok(vc::is_cne(n.as_bytes(), pr)))
             .unwrap_or(false)
     });
-    vc::pre_admit(npkg_v3_auth_is_unauthenticated(auth), hi, true)?;
-    let code_bound = verify_npkg_v3_and_replay_code_bound(b, auth, policy)?;
-    pol_w(&code_bound.view, policy, Pm::FullIsaAdmit)?;
-    Ok(NpkgV3Admitted { code_bound })
+    vc::pre_admit(npkg_v3_auth_is_unauthenticated(a), hi, true)?;
+    let cb = verify_npkg_v3_and_replay_code_bound(b, a, policy)?;
+    Ok(NpkgV3Admitted {
+        code_bound: fin_cb(cb, policy, Pm::FullIsaAdmit)?,
+    })
 }
 pub fn verify_npkg_v3_and_admit_integrity_only<'a>(
     b: &'a [u8],
-    auth: &A<'_>,
+    a: &A<'_>,
     policy: &P<'_>,
 ) -> R<NpkgV3IntegrityAdmitted<'a>> {
-    vc::pre_admit(npkg_v3_auth_is_unauthenticated(auth), false, false)?;
-    let code_bound = verify_npkg_v3_and_replay_code_bound(b, auth, policy)?;
-    pol_w(&code_bound.view, policy, Pm::IntegrityOnlyAdmit)?;
-    Ok(NpkgV3IntegrityAdmitted { code_bound })
+    vc::pre_admit(npkg_v3_auth_is_unauthenticated(a), false, false)?;
+    let cb = verify_npkg_v3_and_replay_code_bound(b, a, policy)?;
+    Ok(NpkgV3IntegrityAdmitted {
+        code_bound: fin_cb(cb, policy, Pm::IntegrityOnlyAdmit)?,
+    })
 }
 fn seal_slot_with_verified_permit(s: WxSlot, p: &Sp, c: &[u8], a: Pv) -> Result<WxSlot, WxErr> {
     wx_seal_rx_after_verify(s, vc::prov_ok(p.provenance, a), p.matches_staged_bytes(c))
@@ -595,13 +543,10 @@ pub fn wx_seal_rx_for_admitted(
     admitted: &NpkgV3Admitted<'_>,
     staged_code: &[u8],
 ) -> Result<WxSlot, WxErr> {
-    wx_seal_rx_with_permit(
-        s,
-        &admitted
-            .mint_seal_permit()
-            .map_err(|_| WxErr::BytesHashMismatch)?,
-        staged_code,
-    )
+    let p = admitted
+        .mint_seal_permit()
+        .map_err(|_| WxErr::BytesHashMismatch)?;
+    wx_seal_rx_with_permit(s, &p, staged_code)
 }
 /// ```compile_fail,E0308
 /// use noble_verify_core::{npkg_v3_core::*, ports::*};
@@ -624,18 +569,8 @@ pub fn stage_and_seal_exec_port_with_permit<M: ExecMemoryPort>(
 pub fn verify_npkg_v3_structural_only_unadmitted<'a>(
     b: &'a [u8],
     auth: &A<'_>,
-    cp: &BaseEnvCheckpoint,
-    limits: KernelCheckLimits,
+    cp: &Bcp,
+    limits: Kl,
 ) -> R<Vw<'a>> {
-    verify_npkg_v3_and_replay_nld1(
-        b,
-        auth,
-        &RP {
-            base_checkpoint: cp,
-            expected_symbol_spec_ids: None,
-            expected_statements: None,
-            symbol_bindings: None,
-            limits,
-        },
-    )
+    verify_npkg_v3_and_replay_nld1(b, auth, &RP::unadmitted(cp, limits))
 }
