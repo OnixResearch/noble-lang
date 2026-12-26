@@ -2,10 +2,11 @@
 use crate::{ast::*, merkle::*};
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 use core::fmt;
-pub const SW_IMPORT_ID_DOMAIN: &str = "noble-sw-import/v2";
-pub const SW_PORTABLE_CONTRACT_DOMAIN: &str = "noble-sw-portable-contract/v2";
-pub const SW_OWNED_EFFECTS_DOMAIN: &str = "noble-sw-owned-effects/v2";
-pub const E_OS_INVALID_ROLE_RULE: &str = "E_OS_INVALID_ROLE_RULE";
+use noble_pcc_elf_core::tcb_parsers::ssa_merkle_roles_core as smr;
+pub use smr::{
+    MailboxWordInvariant, SuccessPredicate, E_OS_INVALID_ROLE_RULE, SW_IMPORT_ID_DOMAIN,
+    SW_OWNED_EFFECTS_DOMAIN, SW_PORTABLE_CONTRACT_DOMAIN,
+};
 type S = String;
 type U = usize;
 type O<T> = Option<T>;
@@ -45,25 +46,11 @@ impl FromAstErr for E {
         Self::InvalidRoleRule(e.message)
     }
 }
-fn invalid(msg: impl Into<S>) -> E {
-    E::InvalidRoleRule(msg.into())
-}
-macro_rules! rk {
-    ($c:expr) => {
-        ensure!($c, invalid("role"))
-    };
+fn rerr(_: smr::SsaMerkleRolesCoreError) -> E {
+    E::InvalidRoleRule("role".into())
 }
 fn req_ne(s: &str) -> R {
-    rk!(!s.trim().is_empty());
-    Ok(())
-}
-fn chk_arg(i: U, a: U) -> R {
-    rk!(i < a);
-    Ok(())
-}
-fn chk_len(l: u64) -> R {
-    rk!(l != 0 && l < (1u64 << 62));
-    Ok(())
+    smr::validate_nonempty_role_label(s.as_bytes()).map_err(rerr)
 }
 fn pu(v: U, o: &mut VB) -> R {
     push_u32_e(&[v], o)
@@ -73,45 +60,21 @@ fn ps(s: &str, o: &mut VB) -> R {
     push_cstr(s.as_bytes(), o);
     Ok(())
 }
-fn tf<T>(xs: &[T], f: impl Fn(&T) -> R) -> R {
-    xs.iter().try_for_each(f)
+fn enc_mwi(m: &Mwi, o: &mut VB) -> R {
+    pu(m.arg_idx, o)?;
+    push_u64s(&[m.byte_offset, m.min_val, m.max_val], o);
+    Ok(())
 }
 fn enc_opt<T>(opt: O<&T>, o: &mut VB, f: impl FnOnce(&T, &mut VB) -> R) -> R {
-    match opt {
-        None => {
-            o.push(0);
-            Ok(())
-        }
-        Some(v) => {
-            o.push(1);
-            f(v, o)
-        }
+    o.push(u8::from(opt.is_some()));
+    if let Some(v) = opt {
+        f(v, o)?;
     }
+    Ok(())
 }
 fn enc_uniq<T: Ord>(xs: &[T], o: &mut VB, f: impl Fn(&T, &mut VB) -> R) -> R {
     let u: V<_> = xs.iter().collect::<BTreeSet<_>>().into_iter().collect();
     push_list(&u, o, |x, o| f(x, o))
-}
-#[derive(Clone, Copy)]
-enum EA {
-    Read,
-    Write,
-}
-fn pre_backs(pre: &Ep, i: U, l: u64, acc: EA) -> bool {
-    let has = |xs: &[(U, u64)]| xs.iter().any(|&(a, n)| a == i && n >= l);
-    match acc {
-        EA::Write => has(&pre.writable_const),
-        EA::Read => has(&pre.writable_const) || has(&pre.readable_const),
-    }
-}
-fn chk_word(pk: &[K], i: U, off: u64, acc: EA) -> R {
-    rk!(match (acc, pk.get(i)) {
-        (EA::Read, Some(K::ReadableBuffer { byte_len } | K::WritableBuffer { byte_len }))
-        | (EA::Write, Some(K::WritableBuffer { byte_len })) =>
-            u128::from(off).saturating_add(8) <= u128::from(*byte_len),
-        _ => false,
-    });
-    Ok(())
 }
 der_ord!(
     #[derive(Copy)]
@@ -123,18 +86,9 @@ der_ord!(
         CapabilityGrant,
         Custom(S),
     }
-    #[repr(u8)]
-    #[derive(Copy)]
-    pub enum SuccessPredicate {
-        ReturnEqZero = 1,
-        ReturnNonZero = 2,
-        ReturnSignedNonNegative = 3,
-        ReturnSignedPositive = 4,
-    }
 );
 pstruct!(@eq
     pub ProtectedRegionSpec [+PartialOrd, Ord, Hash] { region_id, authority_id: S; byte_len: u64; writable: bool; }
-    pub MailboxWordInvariant [+Copy, PartialOrd, Ord, Hash] { arg_idx: U; byte_offset, min_val, max_val: u64; }
     pub PermitConsumptionSpec {
         permit_arg_idx: U; required_kind: Pk; required_authority_id: S;
         required_authority_import_id: O<SwImportId>; bound_request_arg_indices: V<U>;
@@ -179,23 +133,15 @@ der_eq!(
     }
 );
 impl SwImportId {
-    pub fn derive(
-        child_prog: &Pr,
-        contract: &PortableSwContract,
-        owned_effects: &OwnedEffectSet,
-    ) -> R<Self> {
-        contract.validate_against_program(child_prog)?;
-        owned_effects.validate()?;
-        let ds = [
-            compute_portable_store_world_prog_blake3(child_prog).map_err(E::from_ast)?,
-            contract.canonical_blake3()?,
-            owned_effects.canonical_blake3()?,
-        ];
-        let mut p = V::with_capacity(99);
-        for d in &ds {
-            push_cstr(d, &mut p);
-        }
-        Ok(Self(blake3_domain_raw(SW_IMPORT_ID_DOMAIN, &p)))
+    pub fn derive(p: &Pr, c: &PortableSwContract, e: &OwnedEffectSet) -> R<Self> {
+        c.validate_against_program(p)?;
+        e.validate()?;
+        let pb = compute_portable_store_world_prog_blake3(p).map_err(E::from_ast)?;
+        Ok(Self(smr::derive_sw_import_id_digest(
+            &pb,
+            &c.canonical_blake3()?,
+            &e.canonical_blake3()?,
+        )))
     }
     pub fn as_bytes(&self) -> &B3 {
         &self.0
@@ -209,7 +155,7 @@ impl SwImportId {
 }
 impl_str_display!(SwImportId, |s| &s.to_hex());
 impl Pk {
-    fn validate(&self) -> R {
+    fn val(&self) -> R {
         if let Self::Custom(n) = self {
             req_ne(n)?;
         }
@@ -222,7 +168,7 @@ impl Pk {
             Self::CreditToken => o.push(3),
             Self::CapabilityGrant => o.push(4),
             Self::Custom(n) => {
-                self.validate()?;
+                self.val()?;
                 o.push(5);
                 ps(n, o)?;
             }
@@ -231,10 +177,10 @@ impl Pk {
     }
 }
 impl Prs {
-    fn validate(&self) -> R {
+    fn val(&self) -> R {
         req_ne(&self.region_id)?;
         req_ne(&self.authority_id)?;
-        chk_len(self.byte_len)
+        smr::validate_role_buffer_len(self.byte_len).map_err(rerr)
     }
     fn enc(&self, o: &mut VB) -> R {
         let Self {
@@ -250,42 +196,7 @@ impl Prs {
         Ok(())
     }
 }
-impl Mwi {
-    pub const fn exact(arg_idx: U, byte_offset: u64, expected_val: u64) -> Self {
-        Self::in_range(arg_idx, byte_offset, expected_val, expected_val)
-    }
-    pub const fn in_range(arg_idx: U, byte_offset: u64, min_val: u64, max_val: u64) -> Self {
-        Self {
-            arg_idx,
-            byte_offset,
-            min_val,
-            max_val,
-        }
-    }
-    fn validate(&self, a: U, pk: &[K]) -> R {
-        let Self {
-            arg_idx: i,
-            byte_offset: off,
-            min_val: lo,
-            max_val: hi,
-        } = *self;
-        chk_arg(i, a)?;
-        rk!(lo <= hi);
-        chk_word(pk, i, off, EA::Read)
-    }
-    fn enc(&self, o: &mut VB) -> R {
-        let Self {
-            arg_idx: i,
-            byte_offset: off,
-            min_val: lo,
-            max_val: hi,
-        } = *self;
-        pu(i, o)?;
-        push_u64s(&[off, lo, hi], o);
-        Ok(())
-    }
-}
-type ProdFields<'a> = (
+type PF<'a> = (
     u8,
     &'a str,
     &'a Pk,
@@ -296,7 +207,7 @@ type ProdFields<'a> = (
     &'a [U],
 );
 impl PermitProductionSpec {
-    fn fields(&self) -> O<ProdFields<'_>> {
+    fn fields(&self) -> O<PF<'_>> {
         match self {
             Self::None => None,
             Self::ReturnValue {
@@ -319,22 +230,18 @@ impl PermitProductionSpec {
             } => Some((2, a, k, *p, Some((*io, *bo)), *op, mb, br)),
         }
     }
-    fn validate(&self, arity: U, pk: &[K]) -> R {
-        let Some((_, auth, kind, _, io, op_c, mb_c, bound)) = self.fields() else {
+    fn val(&self, cps: &[smr::CoreParamRoleSpec]) -> R {
+        let Some((tag, auth, kind, pred, io, op_c, mb_c, bound)) = self.fields() else {
             return Ok(());
         };
-        if let Some((i, off)) = io {
-            chk_arg(i, arity)?;
-            chk_word(pk, i, off, EA::Write)?;
-        }
         req_ne(auth)?;
-        kind.validate()?;
-        if let Some((a, _)) = op_c {
-            chk_arg(a, arity)?;
-            rk!(matches!(pk.get(a), Some(K::Scalar)));
-        }
-        tf(mb_c, |x| x.validate(arity, pk))?;
-        tf(bound, |&i| chk_arg(i, arity))
+        kind.val()?;
+        let ((ia, ioff), (ho, oa)) = (
+            io.unwrap_or((0, 0)),
+            op_c.map_or((false, 0), |(a, _)| (true, a)),
+        );
+        smr::validate_role_permit_production(cps, tag, pred as u8, ia, ioff, ho, oa, mb_c, bound)
+            .map_err(rerr)
     }
     fn enc(&self, o: &mut VB) -> R {
         let Some((tag, auth, kind, pred, io, op_c, mb_c, bound)) = self.fields() else {
@@ -354,12 +261,12 @@ impl PermitProductionSpec {
             o.extend_from_slice(&v.to_le_bytes());
             Ok(())
         })?;
-        push_list(mb_c, o, Mwi::enc)?;
+        push_list(mb_c, o, enc_mwi)?;
         push_u32_list(bound, o)
     }
 }
 impl Pcs {
-    fn validate(&self, arity: U, pk: &[K]) -> R {
+    fn val(&self, pk: &[K], cps: &[smr::CoreParamRoleSpec]) -> R {
         let Self {
             permit_arg_idx: i,
             required_kind: rk,
@@ -368,12 +275,8 @@ impl Pcs {
             bound_request_arg_indices: br,
         } = self;
         req_ne(ra)?;
-        chk_arg(*i, arity)?;
-        rk!(matches!(pk.get(*i), Some(K::AffinePermit { kind }) if kind == rk));
-        tf(br, |&j| {
-            rk!(j < arity && j != *i);
-            Ok(())
-        })
+        let km = matches!(pk.get(*i), Some(K::AffinePermit { kind }) if kind == rk);
+        smr::validate_role_permit_consumption(cps, *i, km, br).map_err(rerr)
     }
     fn enc(&self, o: &mut VB) -> R {
         let Self {
@@ -394,26 +297,36 @@ impl Pcs {
     }
 }
 impl K {
-    fn validate(&self) -> R {
-        match self {
-            Self::Scalar => Ok(()),
-            Self::ReadableBuffer { byte_len } | Self::WritableBuffer { byte_len } => {
-                chk_len(*byte_len)
+    fn to_core(&self) -> R<smr::CoreParamRoleSpec> {
+        let (kind_tag, byte_len, writable) = match self {
+            Self::Scalar => (1, 0, false),
+            Self::ReadableBuffer { byte_len: l } => (2, *l, false),
+            Self::WritableBuffer { byte_len: l } => (3, *l, true),
+            Self::ProtectedRegion(s) => {
+                s.val()?;
+                (4, s.byte_len, s.writable)
             }
-            Self::ProtectedRegion(s) => s.validate(),
-            Self::AffinePermit { kind } => kind.validate(),
-        }
+            Self::AffinePermit { kind } => {
+                kind.val()?;
+                (5, 0, false)
+            }
+        };
+        Ok(smr::CoreParamRoleSpec {
+            kind_tag,
+            byte_len,
+            writable,
+        })
     }
     fn enc(&self, o: &mut VB) -> R {
         match self {
             Self::Scalar => o.push(1),
-            Self::ReadableBuffer { byte_len } => {
+            Self::ReadableBuffer { byte_len: l } => {
                 o.push(2);
-                push_u64s(&[*byte_len], o);
+                push_u64s(&[*l], o);
             }
-            Self::WritableBuffer { byte_len } => {
+            Self::WritableBuffer { byte_len: l } => {
                 o.push(3);
-                push_u64s(&[*byte_len], o);
+                push_u64s(&[*l], o);
             }
             Self::ProtectedRegion(s) => {
                 o.push(4);
@@ -428,7 +341,7 @@ impl K {
     }
 }
 impl PortableSwContract {
-    pub fn validate_against_program(&self, child_prog: &Pr) -> R {
+    pub fn validate_against_program(&self, p: &Pr) -> R {
         let Self {
             spec_id: _,
             contract_name: cn,
@@ -438,27 +351,22 @@ impl PortableSwContract {
             produces_permit: pp,
             consumes_permit: cp,
         } = self;
-        req_ne(cn)?;
-        rk!(*a != 0
-            && *a <= 4
-            && *a == child_prog.arity()
-            && pk.len() == *a
-            && pre == child_prog.entry_pre());
-        for (i, k) in pk.iter().enumerate() {
-            k.validate()?;
-            if let Some((acc, len)) = match k {
-                K::ReadableBuffer { byte_len } => Some((EA::Read, *byte_len)),
-                K::WritableBuffer { byte_len } => Some((EA::Write, *byte_len)),
-                K::ProtectedRegion(s) => {
-                    Some((if s.writable { EA::Write } else { EA::Read }, s.byte_len))
-                }
-                K::Scalar | K::AffinePermit { kind: _ } => None,
-            } {
-                rk!(pre_backs(pre, i, len, acc));
-            }
-        }
-        pp.validate(*a, pk)?;
-        cp.as_ref().map_or(Ok(()), |c| c.validate(*a, pk))
+        let cps: V<_> = pk.iter().map(K::to_core).collect::<R<_>>()?;
+        let _w = smr::verify_sw_import_role_contract(
+            smr::SW_ROLE_VERSION_V2,
+            cn.as_bytes(),
+            *a,
+            p.arity(),
+            pre == p.entry_pre(),
+            &cps,
+            &pre.readable_const,
+            &pre.writable_const,
+            pp.fields().map_or(0, |f| f.0),
+            cp.is_some(),
+        )
+        .map_err(rerr)?;
+        pp.val(&cps)?;
+        cp.as_ref().map_or(Ok(()), |c| c.val(pk, &cps))
     }
     pub fn canonical_blake3(&self) -> R<B3> {
         let Self {
@@ -490,10 +398,9 @@ impl OwnedEffectSet {
             consumed_permits: cp,
             required_authorities: ra,
         } = self;
-        tf(r, Prs::validate)?;
-        tf(ep, Pk::validate)?;
-        tf(cp, Pk::validate)?;
-        tf(ra, |a| req_ne(a))
+        r.iter().try_for_each(Prs::val)?;
+        ep.iter().chain(cp).try_for_each(Pk::val)?;
+        ra.iter().try_for_each(|a| req_ne(a))
     }
     pub fn canonical_blake3(&self) -> R<B3> {
         self.validate()?;

@@ -4,28 +4,17 @@ use alloc::{borrow::ToOwned, collections::BTreeMap as M, string::String, vec::Ve
 pub use noble_pcc_elf_core::nssa_merkle_core::checked_usize_to_u32;
 use noble_pcc_elf_core::{
     nssa_merkle_core::{
-        self as nmc, NssaMerkleCoreError, NssaMerkleHeaderV2, NSSA_TAG_EDGE_SW_CALLEE as T_SWC,
+        self as nmc, NSSA_TAG_EDGE_BUILTIN as T_BI, NSSA_TAG_EDGE_SW_CALLEE as T_SWC,
         NSSA_TAG_EDGE_SW_IMPORT as T_SWI,
     },
-    tcb_parsers::strict_json_core::decode_hex_nibble,
+    tcb_parsers::ssa_merkle_roles_core as smr,
 };
-macro_rules! cstrs {
-    ($($a:ident : $n:ident = $v:literal),* $(,)?) => { $(pub const $n: &str = $v; const $a: &str = $n;)* };
-}
-cstrs!(
-    D_SSA: STORE_WORLD_SSA_DOMAIN = "noble-pcc-store-world-ssa/v1",
-    D_PRT: SW_PORTABLE_PROG_DOMAIN = "noble-sw-portable-prog/v2",
-    D_SCH: MERKLE_SCHEMA = "noble-merkle-ssa/v1",
-    D_KND: SW_MERKLE_NODE_KIND = "store_world_v2",
-    D_V2: SW_MERKLE_V2_DOMAIN = "noble-merkle-ssa/v1:store-world/v2",
-    D_PRE: SW_MERKLE_ENTRY_PRE_DOMAIN = "noble-merkle-ssa/v1:store-world-entry-pre/v2",
-    D_BDY: SW_MERKLE_BODY_DOMAIN = "noble-merkle-ssa/v1:store-world-body/v2",
-    D_ALS: EXPORT_ALIAS_SIDE_TABLE_SCHEMA = "noble-export-alias-side-table/v1",
-);
+pub use smr::{
+    EXPORT_ALIAS_SIDE_TABLE_SCHEMA, MERKLE_SCHEMA, STORE_WORLD_SSA_DOMAIN, SW_MERKLE_BODY_DOMAIN,
+    SW_MERKLE_ENTRY_PRE_DOMAIN, SW_MERKLE_NODE_KIND, SW_MERKLE_V2_DOMAIN, SW_PORTABLE_PROG_DOMAIN,
+};
 const E_P: &str = "E_SW_PARSE";
-const E_H: &str = "E_SW_MERKLE_HEX";
 const E_UC: &str = "E_SW_MERKLE_UNKNOWN_CALLEE";
-const E_BD: &str = "E_SW_MERKLE_BODY_DIGEST_MISMATCH";
 type S = String;
 type U = usize;
 type R<T = ()> = Result<T, AstError>;
@@ -45,11 +34,6 @@ type Ri = ResolvedSwImport;
 fn merr(c: &str) -> AstError {
     AstError::new(c, "")
 }
-macro_rules! mr {
-    ($c:expr, $k:expr) => {
-        ensure!($c, merr($k))
-    };
-}
 pub fn blake3_domain_raw(dom: &str, data: &[u8]) -> B3 {
     nmc::blake3_domain_hash_nostd(dom.as_bytes(), data)
 }
@@ -58,20 +42,19 @@ pub fn blake3_domain(dom: &str, data: &[u8]) -> S {
     encode_hex_bytes(&bd(dom, data))
 }
 pub fn encode_hex_bytes(bs: &[u8]) -> S {
-    const H: &[u8; 16] = b"0123456789abcdef";
     let mut s = S::with_capacity(bs.len() * 2);
     for &b in bs {
-        s.push(H[(b >> 4) as U] as char);
-        s.push(H[(b & 0xf) as U] as char);
+        let (h, l) = smr::encode_hex_byte(b);
+        s.push(h as char);
+        s.push(l as char);
     }
     s
 }
 pub fn decode_hex_bytes(hex: &str) -> R<VB> {
-    mr!(hex.len().is_multiple_of(2), E_H);
-    let nib = |c| decode_hex_nibble(c).map_err(|_| merr(E_H));
+    ensure!(hex.len().is_multiple_of(2), merr("E_SW_MERKLE_HEX"));
     hex.as_bytes()
         .chunks_exact(2)
-        .map(|c| Ok((nib(c[0])? << 4) | nib(c[1])?))
+        .map(|c| smr::decode_hex_pair(c[0], c[1]).map_err(|e| merr(e.error_code())))
         .collect()
 }
 fn cu(v: U) -> R<u32> {
@@ -79,12 +62,6 @@ fn cu(v: U) -> R<u32> {
 }
 fn ex(o: &mut VB, b: &[u8]) {
     o.extend_from_slice(b);
-}
-fn vb(n: U) -> VB {
-    V::with_capacity(n)
-}
-fn b32(h: &Bh) -> R<B3> {
-    h.to_bytes_32()
 }
 pub(crate) fn push_u32_e<E: FromAstErr>(vs: &[U], o: &mut VB) -> Result<(), E> {
     for &v in vs {
@@ -107,7 +84,7 @@ fn pu(vs: &[U], o: &mut VB) -> R {
 fn pc(h: &Bh, o: &mut VB) {
     push_cstr(h.as_bytes(), o);
 }
-fn pt32(ts: &[u8], vs: &[U], o: &mut VB) -> R {
+fn pt(ts: &[u8], vs: &[U], o: &mut VB) -> R {
     ex(o, ts);
     pu(vs, o)
 }
@@ -183,7 +160,7 @@ impl Me {
                 callee_idx: i,
                 builtin_kind_tag: k,
                 callee_ssa_blake3: s,
-            } => (*i, 0, None, Some((*k, s))),
+            } => (*i, T_BI, None, Some((*k, s))),
             Self::SwImport {
                 callee_idx: i,
                 depth: d,
@@ -219,48 +196,48 @@ impl Mn {
             canonical_bytes_hex: h,
             export_alias_side_table: _,
         } = self;
-        mr!(s == D_SCH, "E_SW_MERKLE_SCHEMA");
-        mr!(k == D_KND, "E_SW_MERKLE_KIND");
-        let (raw, eb) = (decode_hex_bytes(h)?, b32(b)?);
-        let eh = hdr_v2(*a, *n, *r, b32(p)?, e, &eb)?;
-        let bs = nmc::verify_merkle_v2_header_prefix_and_body(&raw, &eh).map_err(|e| {
-            merr(match e {
-                NssaMerkleCoreError::EmptyBodySlice => E_BD,
-                _ => "E_SW_MERKLE_HEADER_MISMATCH",
-            })
-        })?;
-        mr!(bd(D_BDY, &raw[bs..]) == eb, E_BD);
-        mr!(
-            encode_hex_bytes(&bd(D_V2, &raw)) == m.as_str(),
-            "E_SW_MERKLE_DIGEST_MISMATCH"
-        );
+        let (raw, eb) = (decode_hex_bytes(h)?, b.to_bytes_32()?);
+        let eh = hdr_v2(*a, *n, *r, p.to_bytes_32()?, e, &eb)?;
+        let _w = smr::verify_ssa_merkle_node_digests(
+            s.as_bytes(),
+            k.as_bytes(),
+            *a,
+            *n,
+            *r,
+            e.len(),
+            &raw,
+            &eh,
+            &eb,
+            &m.to_bytes_32()?,
+        )
+        .map_err(|er| merr(er.error_code()))?;
         Ok(())
     }
 }
 fn hdr_v2(a: U, ns: U, rs: U, ep: B3, es: &[Me], br: &B3) -> R<VB> {
-    let mut o = vb(128);
-    ex(
-        &mut o,
-        &nmc::encode_merkle_v2_header(&NssaMerkleHeaderV2 {
-            arity: cu(a)?,
-            num_slots: cu(ns)?,
-            ret_slot: cu(rs)?,
-            entry_pre_blake3: ep,
-            edge_count: cu(es.len())?,
-        }),
-    );
+    let w = smr::verify_ssa_merkle_header(a, ns, rs, es.len())
+        .map_err(|_| merr("E_SW_MERKLE_HEADER_MISMATCH"))?;
+    let mut o = V::with_capacity(128);
+    ex(&mut o, &smr::encode_verified_merkle_v2_header(&w, &ep));
     for e in es {
         let (i, tag, sw, bi) = e.unpack();
         if let Some((k, s)) = bi {
             ex(
                 &mut o,
-                &nmc::encode_merkle_edge_builtin(cu(i)?, k, &b32(s)?),
+                &nmc::encode_merkle_edge_builtin(cu(i)?, k, &s.to_bytes_32()?),
             );
         } else if let Some((d, ar, t, p)) = sw {
             ex(
                 &mut o,
-                &nmc::encode_merkle_edge_sw(tag, cu(i)?, cu(d)?, cu(ar)?, &b32(t)?, &b32(p)?)
-                    .map_err(|_| merr(E_P))?,
+                &nmc::encode_merkle_edge_sw(
+                    tag,
+                    cu(i)?,
+                    cu(d)?,
+                    cu(ar)?,
+                    &t.to_bytes_32()?,
+                    &p.to_bytes_32()?,
+                )
+                .map_err(|_| merr(E_P))?,
             );
         }
     }
@@ -299,64 +276,60 @@ enum Mode<'a> {
     Prt(&'a [Rb], &'a [Rc], &'a [Ri]),
     V2(&'a M<U, Me>),
 }
-fn enc_call(ck: CallKind, dst: U, idx: U, h: &Bh, args: &[U], m: &Mode<'_>, o: &mut VB) -> R {
+fn enc_call(ck: CallKind, d: U, i: U, h: &Bh, args: &[U], m: &Mode<'_>, o: &mut VB) -> R {
     let sw = matches!(ck, CallKind::StoreWorld);
-    pt32(&[if sw { 12 } else { 8 }], &[dst, idx], o)?;
+    pt(&[if sw { 12 } else { 8 }], &[d, i], o)?;
     match m {
         Mode::Can => pc(h, o),
         Mode::Prt(cs, sc, si) => {
             let (t, id) = if sw {
                 si.iter()
-                    .find(|c| c.callee_idx == idx)
-                    .map(|i| (2u8, &i.import_id_hex))
+                    .find(|c| c.callee_idx == i)
+                    .map(|x| (2u8, &x.import_id_hex))
                     .or_else(|| {
                         sc.iter()
-                            .find(|c| c.callee_idx == idx)
-                            .map(|c| (1u8, &c.ssa_blake3))
+                            .find(|c| c.callee_idx == i)
+                            .map(|x| (1u8, &x.ssa_blake3))
                     })
-                    .ok_or_else(|| merr(E_P))?
             } else {
-                let r = cs
-                    .iter()
-                    .find(|c| c.callee_idx == idx)
-                    .ok_or_else(|| merr(E_P))?;
-                (r.builtin_kind as u8, &r.ssa_blake3)
-            };
+                cs.iter()
+                    .find(|c| c.callee_idx == i)
+                    .map(|r| (r.builtin_kind as u8, &r.ssa_blake3))
+            }
+            .ok_or_else(|| merr(E_P))?;
             o.push(t);
             pc(id, o);
         }
         Mode::V2(es) => {
-            let (_, tag, swp, bip) = es.get(&idx).ok_or_else(|| merr(E_UC))?.unpack();
+            let (_, tag, swp, bip) = es.get(&i).ok_or_else(|| merr(E_UC))?.unpack();
             let (t, id) = match (sw, swp, bip) {
                 (false, _, Some((k, s))) => (k, s),
-                (true, Some((_, _, id, _)), _) => {
-                    mr!(tag != T_SWI || h == id, "E_SW_MERKLE_CALLEE_HASH_MISMATCH");
-                    (tag, id)
-                }
+                (true, Some((_, _, id, _)), _) => (tag, id),
                 _ => return Err(merr(E_UC)),
             };
+            smr::validate_merkle_v2_call_edge_binding(sw, tag, h == id)
+                .map_err(|e| merr(e.error_code()))?;
             o.push(t);
-            ex(o, &b32(id)?);
+            ex(o, &id.to_bytes_32()?);
         }
     }
     push_u32_list(args, o)
 }
 fn es(st: &St, m: &Mode<'_>, o: &mut VB) -> R {
-    let mem =
-        |t, rc: &MemRegionClass, w: u8, s: [U; 3], o: &mut VB| pt32(&[t, *rc as u8, w], &s, o);
+    let mem = |t, rc: &MemRegionClass, w: u8, s: [U; 3], o: &mut VB| pt(&[t, *rc as u8, w], &s, o);
     match st {
         St::Nop => o.push(0),
         St::SetConst { dst: d, imm: x } => {
-            pt32(&[1], &[*d], o)?;
+            pt(&[1], &[*d], o)?;
             push_u64s(&[*x], o);
         }
-        St::Copy { dst: d, src: s } => pt32(&[2], &[*d, *s], o)?,
+        St::Copy { dst: d, src: s } => pt(&[2], &[*d, *s], o)?,
         St::BinOp {
             op,
             dst: d,
             lhs: l,
             rhs: r,
-        } => pt32(&[3, *op as u8], &[*d, *l, *r], o)?,
+        } => pt(&[3, *op as u8], &[*d, *l, *r], o)?,
         St::Load {
             rc,
             width: w,
@@ -390,23 +363,19 @@ fn es(st: &St, m: &Mode<'_>, o: &mut VB) -> R {
             callee_idx: i,
             callee_hash: h,
             args: a,
-        } => {
-            enc_call(CallKind::Builtin, *d, *i, h, a, m, o)?;
-        }
+        } => enc_call(CallKind::Builtin, *d, *i, h, a, m, o)?,
         St::CallSW {
             dst: d,
             callee_idx: i,
             callee_hash: h,
             args: a,
-        } => {
-            enc_call(CallKind::StoreWorld, *d, *i, h, a, m, o)?;
-        }
+        } => enc_call(CallKind::StoreWorld, *d, *i, h, a, m, o)?,
         St::IfNz {
             cond: c,
             then_body: t,
             else_body: e,
         } => {
-            pt32(&[9], &[*c], o)?;
+            pt(&[9], &[*c], o)?;
             es(t, m, o)?;
             es(e, m, o)?;
         }
@@ -415,10 +384,10 @@ fn es(st: &St, m: &Mode<'_>, o: &mut VB) -> R {
             iter_slot: i,
             body: b,
         } => {
-            pt32(&[10], &[*c, *i], o)?;
+            pt(&[10], &[*c, *i], o)?;
             es(b, m, o)?;
         }
-        St::BreakIf { cond_slot: c } => pt32(&[13], &[*c], o)?,
+        St::BreakIf { cond_slot: c } => pt(&[13], &[*c], o)?,
         St::Pair(a, b) => {
             o.push(11);
             es(a, m, o)?;
@@ -428,7 +397,7 @@ fn es(st: &St, m: &Mode<'_>, o: &mut VB) -> R {
     Ok(())
 }
 pub fn compute_store_world_ssa_blake3(i: StoreWorldHashInputs<'_>) -> R<Bh> {
-    let mut b = vb(512);
+    let mut b = V::with_capacity(512);
     pu(&[i.arity, i.num_slots, i.frame_bytes, i.ret_slot], &mut b)?;
     enc_ep(i.entry_pre, &mut b)?;
     pl(i.callees, &mut b, |x, o| {
@@ -455,7 +424,7 @@ pub fn compute_store_world_ssa_blake3(i: StoreWorldHashInputs<'_>) -> R<Bh> {
         })?;
     }
     es(i.body, &Mode::Can, &mut b)?;
-    Bh::parse(&blake3_domain(D_SSA, &b))
+    Ok(Bh::from_digest_bytes(&bd(STORE_WORLD_SSA_DOMAIN, &b)))
 }
 fn psw<T>(xs: &[T], b: &mut VB, f: impl Fn(&T) -> ([U; 3], &Bh, &Ep)) -> R {
     pl(xs, b, |x, o| {
@@ -466,7 +435,7 @@ fn psw<T>(xs: &[T], b: &mut VB, f: impl Fn(&T) -> ([U; 3], &Bh, &Ep)) -> R {
     })
 }
 pub fn compute_portable_store_world_prog_blake3(p: &Pr) -> R<B3> {
-    let mut b = vb(512);
+    let mut b = V::with_capacity(512);
     pu(&[p.arity, p.num_slots, p.ret_slot], &mut b)?;
     enc_ep(&p.entry_pre, &mut b)?;
     pl(&p.callees, &mut b, |x, o| {
@@ -494,12 +463,12 @@ pub fn compute_portable_store_world_prog_blake3(p: &Pr) -> R<B3> {
         &Mode::Prt(&p.callees, &p.sw_callees, &p.sw_imports),
         &mut b,
     )?;
-    Ok(bd(D_PRT, &b))
+    Ok(bd(SW_PORTABLE_PROG_DOMAIN, &b))
 }
 fn hpre(p: &Ep) -> R<(B3, Bh)> {
-    let mut b = vb(128);
+    let mut b = V::with_capacity(128);
     enc_ep(p, &mut b)?;
-    let r = bd(D_PRE, &b);
+    let r = bd(SW_MERKLE_ENTRY_PRE_DOMAIN, &b);
     Ok((r, Bh::from_digest_bytes(&r)))
 }
 pub fn hash_store_world_as_merkle_v2(prog: &Pr) -> R<Mn> {
@@ -508,9 +477,9 @@ pub fn hash_store_world_as_merkle_v2(prog: &Pr) -> R<Mn> {
 pub fn hash_store_world_as_merkle_v2_with_alias(p: &Pr, hint: O<&str>) -> R<Mn> {
     let ((epr, epb), mut by_i, mut lbls) = (hpre(&p.entry_pre)?, M::new(), M::new());
     let mut add = |i: U, l: &str, e: Me| {
-        mr!(
+        ensure!(
             by_i.insert(i, e).is_none(),
-            "E_SW_MERKLE_DUPLICATE_CALLEE_IDX"
+            merr("E_SW_MERKLE_DUPLICATE_CALLEE_IDX")
         );
         lbls.insert(i, l.to_owned());
         Ok(())
@@ -552,15 +521,15 @@ pub fn hash_store_world_as_merkle_v2_with_alias(p: &Pr, hint: O<&str>) -> R<Mn> 
             },
         )?;
     }
-    let (edges, mut bb): (V<_>, VB) = (by_i.values().cloned().collect(), vb(256));
+    let (edges, mut bb): (V<_>, VB) = (by_i.values().cloned().collect(), V::with_capacity(256));
     es(&p.body, &Mode::V2(&by_i), &mut bb)?;
-    let br = bd(D_BDY, &bb);
+    let br = bd(SW_MERKLE_BODY_DOMAIN, &bb);
     let mut cb = hdr_v2(p.arity, p.num_slots, p.ret_slot, epr, &edges, &br)?;
     ex(&mut cb, &bb);
-    let mb = Bh::from_digest_bytes(&bd(D_V2, &cb));
+    let mb = Bh::from_digest_bytes(&bd(SW_MERKLE_V2_DOMAIN, &cb));
     let node = Mn {
-        schema: D_SCH.into(),
-        node_kind: D_KND.into(),
+        schema: MERKLE_SCHEMA.into(),
+        node_kind: SW_MERKLE_NODE_KIND.into(),
         merkle_blake3: mb.clone(),
         entry_pre_blake3: epb,
         body_blake3: Bh::from_digest_bytes(&br),
@@ -570,7 +539,7 @@ pub fn hash_store_world_as_merkle_v2_with_alias(p: &Pr, hint: O<&str>) -> R<Mn> 
         callee_edges: edges,
         canonical_bytes_hex: encode_hex_bytes(&cb),
         export_alias_side_table: ExportAliasSideTable {
-            schema: D_ALS.into(),
+            schema: EXPORT_ALIAS_SIDE_TABLE_SCHEMA.into(),
             root_export_alias: p.fn_name.clone(),
             aliases: M::from([(p.fn_name.clone(), mb)]),
             callee_diagnostic_labels: lbls,
