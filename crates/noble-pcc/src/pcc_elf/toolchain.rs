@@ -1,5 +1,8 @@
 use super::{bytes_to_hex, elf_err, ElfRes as R, PccElfError as Pe};
-use noble_pcc_elf_core::tcb_parsers::toolchain_loader_core as tlc;
+use noble_pcc_elf_core::tcb_parsers::pcc_elf_cli_core::tc_api::*;
+pub use noble_pcc_elf_core::tcb_parsers::toolchain_loader_core::{
+    sha256_bytes, toolchain_consts::*,
+};
 #[cfg(unix)]
 use std::os::unix::fs::*;
 use std::{
@@ -9,11 +12,6 @@ use std::{
     path::{Path, PathBuf as Pb},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
-};
-pub use tlc::{sha256_bytes, toolchain_consts::*};
-use tlc::{
-    ToolchainToolKind as Ttk, E_PCC_LEAN_UNANCHORED_PATH as E_UA, E_PCC_LEAN_UNAVAILABLE as E_UN,
-    E_PCC_TEMP_IO as E_TMP,
 };
 include!(concat!(env!("OUT_DIR"), "/verifier_pins.rs"));
 const PFX: SS = PINNED_LEAN_435_STORE_PREFIX;
@@ -37,20 +35,29 @@ const PINS: [(SS, SS); 7] = [
 ];
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 type O<T> = Option<T>;
-ta!(S = String, SS = &'static str, H64 = [u8; 64], Env = ToolchainSearchEnv, Opt = LeanTrustOptions,
-    Vlt = VerifiedLeanToolchain, Vik = VerifiedIndependentKernelTools);
+ta!(
+    S = String, SS = &'static str, H64 = [u8; 64], Env = ToolchainSearchEnv,
+    Opt = LeanTrustOptions, Vlt = VerifiedLeanToolchain, Vik = VerifiedIndependentKernelTools
+);
 fn er<T, E: Display>(r: Result<T, E>, c: SS, p: &Path) -> R<T> {
     r.map_err(|e| elf_err(c, format!("`{}`: {e}", p.display())))
 }
-fn te(e: tlc::ToolchainLoaderError, m: impl Into<S>) -> Pe {
+fn te(e: Tle, m: impl Into<S>) -> Pe {
     elf_err(e.code(), m)
 }
+fn pe(e: Tpe, m: SS) -> Pe {
+    elf_err(e.error_code(), m)
+}
 fn anc(p: Pb, a: O<&str>, l: &str) -> R<Pb> {
-    if let Some(x) = a {
-        verify_nix_store_anchored_path(&p, x, l)
-    } else {
-        Ok(p)
-    }
+    a.map_or(Ok(p.clone()), |x| verify_nix_store_anchored_path(&p, x, l))
+}
+fn hx(b: &H64) -> S {
+    S::from_utf8(b.to_vec()).unwrap_or_default()
+}
+fn hpo(w: O<&Tpw>) -> (S, S) {
+    w.map_or_else(Default::default, |w| {
+        (hx(w.actual_blake3_hex()), hx(w.actual_sha256_hex()))
+    })
 }
 macro_rules! pstruct {
     ($(#[$m:meta])* $n:ident { $($($f:ident),+ : $t:ty;)+ }) => {
@@ -92,10 +99,11 @@ pstruct!(mk VerifiedIndependentKernelTools {
 pub fn set_mode_checked(p: &Path, m: u32) -> R<()> {
     let _ = (p, m);
     #[cfg(unix)]
-    {
-        let pm = fs::Permissions::from_mode(m);
-        er(fs::set_permissions(p, pm), E_TMP, p)?;
-    }
+    er(
+        fs::set_permissions(p, fs::Permissions::from_mode(m)),
+        E_TMP,
+        p,
+    )?;
     Ok(())
 }
 pub fn apply_scrubbed_lean_env_with_paths(
@@ -109,10 +117,12 @@ pub fn apply_scrubbed_lean_env_with_paths(
     let pd = lb.parent();
     c.current_dir(cwd)
         .env_clear()
-        .env("PATH", pd.unwrap_or(Path::new("/usr/bin:/bin")))
-        .env("HOME", h)
-        .env("TMPDIR", t)
-        .envs(tlc::SCRUBBED_LEAN_ENV_DEFAULTS);
+        .envs([
+            ("PATH", pd.unwrap_or(Path::new("/usr/bin:/bin"))),
+            ("HOME", h),
+            ("TMPDIR", t),
+        ])
+        .envs(SCRUB_ENV);
     if let Some(sr) = pd.and_then(Path::parent) {
         c.env("LEAN_SYSROOT", sr);
     }
@@ -132,14 +142,16 @@ pub fn hash_file_sha256_hex(p: &Path) -> R<S> {
     Ok(sha256_hex(&er(fs::read(p), E_UN, p)?))
 }
 pub fn normalize_hash_64_hex(raw: &str, flag: &str) -> R<S> {
-    let b = tlc::norm_hex64(raw.as_bytes()).map_err(|e| te(e, flag))?;
-    Ok(S::from_utf8(b.into()).unwrap_or_default())
+    Ok(hx(&nhex64(raw.as_bytes()).map_err(|e| te(e, flag))?))
 }
 pub fn resolve_portable_tool_path(tool: &str, exp: O<&Path>, sib: O<&Path>, env: &Env) -> Pb {
-    let ne = |p: &Path| !p.as_os_str().is_empty();
-    let bin = |d: &Path| d.join("bin").join(tool);
+    let (ne, bin) = (
+        |p: &Path| !p.as_os_str().is_empty(),
+        |d: &Path| d.join("bin").join(tool),
+    );
+    let lp = PINNED_LEAN_435_BINARY_PATH.as_bytes();
     if let Some(p) =
-        exp.filter(|p| ne(p) && !(tool == "lean" && *p == Path::new(PINNED_LEAN_435_BINARY_PATH)))
+        exp.filter(|p| use_exp_path(tool.as_bytes(), p.to_string_lossy().as_bytes(), lp))
     {
         return p.into();
     }
@@ -158,11 +170,11 @@ pub fn resolve_default_lean_bin(env: &Env) -> Pb {
 }
 pub fn verify_nix_store_anchored_path(p: &Path, pfx: &str, lbl: &str) -> R<Pb> {
     let (tl, pb, ps) = (|e| te(e, lbl), pfx.as_bytes(), p.to_string_lossy());
-    let m = tlc::anchor_path_mode(ps.as_bytes(), pb, PFX.as_bytes()).map_err(tl)?;
+    let m = anc_mode(ps.as_bytes(), pb, PFX.as_bytes()).map_err(tl)?;
     let can = || er(fs::canonicalize(p), E_UA, p);
     if !m.is_relocated() {
         let c = can()?;
-        tlc::check_canon_anchor(c.to_string_lossy().as_bytes(), m, pb).map_err(tl)?;
+        chk_can(c.to_string_lossy().as_bytes(), m, pb).map_err(tl)?;
         return Ok(c);
     }
     let meta = |q: &Path| -> R<_> {
@@ -172,64 +184,72 @@ pub fn verify_nix_store_anchored_path(p: &Path, pfx: &str, lbl: &str) -> R<Pb> {
         let (u, pm) = (md.uid(), md.mode());
         #[cfg(not(unix))]
         let (u, pm) = (0, 0);
-        let f = (t.is_symlink(), t.is_file(), t.is_dir());
-        Ok(tlc::fs_node_meta(f.0, f.1, f.2, u, pm))
+        Ok(fs_meta(t.is_symlink(), t.is_file(), t.is_dir(), u, pm))
     };
     let (euid, m0) = (current_effective_uid()?, meta(p)?);
-    let (mut abs, mut fm) = (p.to_path_buf(), m0);
-    if !p.is_absolute() {
-        abs = can()?;
-        fm = meta(&abs)?;
-    }
-    let mut anc_m = vec![];
+    let (abs, fm) = if p.is_absolute() {
+        (p.into(), m0)
+    } else {
+        let a = can()?;
+        let m = meta(&a)?;
+        (a, m)
+    };
     #[cfg(unix)]
-    for d in abs.ancestors().skip(1) {
-        anc_m.push(meta(d)?);
-    }
-    tlc::check_reloc_chain(ps.as_bytes(), euid, lbl.ends_with(".so"), m0, fm, &anc_m)
-        .map_err(tl)?;
+    let anc_m: Vec<_> = abs.ancestors().skip(1).map(meta).collect::<R<_>>()?;
+    #[cfg(not(unix))]
+    let anc_m = vec![];
+    chk_rel(ps.as_bytes(), euid, lbl.ends_with(".so"), m0, fm, &anc_m).map_err(tl)?;
     Ok(abs)
 }
-fn dig(p: &Path, k: Ttk, exp: O<[O<H64>; 2]>, u: bool) -> R<(S, S)> {
-    let (c, (pb, ps)) = (k.code(), PINS[k.index()]);
+fn dig(p: &Path, k: Ttk, exp: O<[O<H64>; 2]>, u: bool, a: bool) -> R<Tpw> {
+    let (c, (pb, ps)) = (k.code(), PINS[tool_idx(k)]);
     let me = |e: Pe| elf_err(c, e.message);
     let b3 = hash_file_blake3_hex(p).map_err(me)?;
-    let sha = if tlc::ct_slice_eq_64(b3.as_bytes(), pb.as_bytes()) {
+    let sha = if use_sha_short(b3.as_bytes(), pb.as_bytes()) {
         ps.into()
     } else {
         hash_file_sha256_hex(p).map_err(me)?
     };
-    let (act, pin) = ([&b3, &sha].map(S::as_bytes), [pb, ps].map(str::as_bytes));
-    tlc::verify_toolchain_pin_policy(k, act, exp, pin, u)
-        .map_err(|e| elf_err(c, format!("{} {}", k.label(), e.pin_tag())))?;
-    Ok((b3, sha))
+    v_pin(
+        k,
+        [b3.as_bytes(), sha.as_bytes()],
+        exp,
+        [pb.as_bytes(), ps.as_bytes()],
+        [u, a],
+    )
+    .map_err(|e| pe(e, k.label()))
 }
-fn sib_so(ps: &[O<&Path>], k: Ttk, exp: [O<H64>; 2], a: O<SS>, u: bool) -> R<(O<Pb>, S, S)> {
+fn sib_so(ps: &[O<&Path>], k: Ttk, exp: [O<H64>; 2], a: O<SS>, u: bool) -> R<(O<Pb>, O<Tpw>)> {
     let (so, pin, mut ex) = (k.label(), exp.iter().any(O::is_some), vec![]);
-    let mut d = (S::new(), S::new());
-    let sub = |p: &Path| p.parent()?.parent().map(|r| r.join("lib/lean").join(so));
-    for c in ps.iter().flatten().filter_map(|p| sub(p)) {
+    for c in ps
+        .iter()
+        .flatten()
+        .filter_map(|p| p.parent()?.parent().map(|r| r.join("lib/lean").join(so)))
+    {
         if c.exists() && !ex.contains(&c) {
             ex.push(c);
         }
     }
-    if ex.is_empty() {
-        ensure_elf!(!pin, k.code(), "{so}");
-        return Ok((None, d.0, d.1));
+    let lim = sib_lim(ex.len(), pin, k).map_err(|e| pe(e, so))?;
+    if lim == 0 {
+        return Ok((None, None));
     }
-    for lp in &ex[..if pin { ex.len() } else { 1 }] {
-        let r = dig(lp, k, Some(exp), u);
-        d = if pin { r? } else { r.unwrap_or_default() };
+    let mut last = None;
+    for lp in &ex[..lim] {
+        let r = dig(lp, k, Some(exp), u, a.is_some());
+        last = if pin { Some(r?) } else { r.ok() };
     }
-    Ok((Some(anc(ex.swap_remove(0), a, so)?), d.0, d.1))
+    Ok((Some(anc(ex.swap_remove(0), a, so)?), last))
 }
 pub fn resolve_and_verify_lean_toolchain(lb: &Path, t: &Opt) -> R<Vlt> {
     resolve_and_verify_lean_toolchain_with_env(lb, t, &Env::default())
 }
 pub fn resolve_and_verify_lean_toolchain_with_env(lb: &Path, t: &Opt, env: &Env) -> R<Vlt> {
     use Ttk::*;
-    let res = resolve_portable_tool_path("lean", Some(lb), None, env);
-    let unp = t.allow_unpinned_lean;
+    let (res, u) = (
+        resolve_portable_tool_path("lean", Some(lb), None, env),
+        t.allow_unpinned_lean,
+    );
     ensure_elf!(res.exists(), E_UN, "{}", res.display());
     let opts = [
         &t.expected_lean_blake3,
@@ -238,37 +258,38 @@ pub fn resolve_and_verify_lean_toolchain_with_env(lb: &Path, t: &Opt, env: &Env)
         &t.expected_libleanshared_sha256,
     ]
     .map(|o| o.as_deref().map(str::as_bytes));
-    let pre = tlc::lean_pre_plan(unp, opts, [0, 1, 2].map(|i| PINS[i].0.as_bytes()))
-        .map_err(|e| te(e, "hash"))?;
-    let l = dig(&res, LeanBin, Some(pre.lean_exp()), unp)?;
-    let post = tlc::lean_post_plan(&pre, l.0.as_bytes());
-    let (ap, canon) = (post.apfx(PFX), fs::canonicalize(&res).ok());
-    let s = sib_so(
-        &[Some(res.as_path()), canon.as_deref()],
+    let pre = l_pre(u, opts, [0, 1, 2].map(|i| PINS[i].0.as_bytes())).map_err(|e| te(e, "h"))?;
+    let lw = dig(&res, LeanBin, Some(pre.lean_exp()), u, !u)?;
+    let post = l_post(&pre, lw.actual_blake3_hex());
+    let (ap, can) = (post.apfx(PFX), fs::canonicalize(&res).ok());
+    let (sp, sw) = sib_so(
+        &[Some(res.as_path()), can.as_deref()],
         LibLeanShared,
         post.lib_exp(),
         ap,
-        unp,
+        u,
     )?;
-    let lb_out = anc(res, ap, "lean")?;
-    let i = sib_so(
-        &[Some(lb_out.as_path())],
+    let lo = anc(res, ap, "lean")?;
+    let (ip, iw) = sib_so(
+        &[Some(lo.as_path())],
         LibInitShared,
         post.init_exp(),
         post.init_apfx(PFX),
-        unp,
+        u,
     )?;
+    let bw = v_lean_bnd(&lw, sw.as_ref(), iw.as_ref(), u, ap.is_some()).map_err(|e| pe(e, "l"))?;
+    let [(l1, l2), (s1, s2), (i1, i2)] = [Some(&bw), sw.as_ref(), iw.as_ref()].map(hpo);
     Ok(Vlt::mk(
-        lb_out,
-        l.0,
-        l.1,
-        s.1,
-        s.2,
-        i.1,
-        i.2,
-        s.0,
-        i.0,
-        ap.is_some(),
+        lo,
+        l1,
+        l2,
+        s1,
+        s2,
+        i1,
+        i2,
+        sp,
+        ip,
+        bw.anchored_required(),
     ))
 }
 pub fn resolve_and_verify_independent_kernel_tools_with_env(
@@ -277,25 +298,33 @@ pub fn resolve_and_verify_independent_kernel_tools_with_env(
     env: &Env,
 ) -> R<Vik> {
     use Ttk::*;
-    let unp = t.allow_unpinned_lean;
-    let vt = |k: Ttk| -> R<(Pb, S, S)> {
-        let nm = k.label();
-        let p = resolve_portable_tool_path(nm, None, Some(lb), env);
+    let u = t.allow_unpinned_lean;
+    let vt = |k: Ttk| -> R<(Pb, Tpw)> {
+        let p = resolve_portable_tool_path(k.label(), None, Some(lb), env);
         ensure_elf!(p.is_file(), k.code(), "{}", p.display());
-        let (b3, sha) = dig(&p, k, None, unp)?;
-        Ok((anc(p, (!unp).then_some(PFX), nm)?, b3, sha))
+        Ok((
+            anc(p.clone(), (!u).then_some(PFX), k.label())?,
+            dig(&p, k, None, u, !u)?,
+        ))
     };
-    let (a, b) = (vt(LeanExport)?, vt(NanodaBin)?);
-    let (c, d) = (vt(ConRon)?, vt(LeanCheckerParanoid)?);
-    Ok(Vik::mk(
-        a.0, b.0, c.0, d.0, a.1, a.2, b.1, b.2, c.1, c.2, d.1, d.2,
-    ))
+    let (a, b, c, d) = (
+        vt(LeanExport)?,
+        vt(NanodaBin)?,
+        vt(ConRon)?,
+        vt(LeanCheckerParanoid)?,
+    );
+    v_kern_bnd(&a.1, &b.1, &c.1, &d.1, u).map_err(|e| pe(e, "k"))?;
+    let [(a1, a2), (b1, b2), (c1, c2), (d1, d2)] = [&a.1, &b.1, &c.1, &d.1].map(|w| hpo(Some(w)));
+    Ok(Vik::mk(a.0, b.0, c.0, d.0, a1, a2, b1, b2, c1, c2, d1, d2))
 }
 pub fn current_effective_uid() -> R<u32> {
     #[cfg(unix)]
     {
-        let st = fs::read("/proc/self/status").ok();
-        if let Some(u) = st.as_deref().and_then(tlc::proc_status_euid) {
+        if let Some(u) = fs::read("/proc/self/status")
+            .ok()
+            .as_deref()
+            .and_then(proc_uid)
+        {
             return Ok(u);
         }
         return fs::metadata("/proc/self")
@@ -309,9 +338,11 @@ pub fn create_unique_private_sandbox_root(parent: &Path, pfx: &str) -> R<Pb> {
     let (pid, mut b) = (std::process::id(), fs::DirBuilder::new());
     #[cfg(unix)]
     b.mode(0o700);
-    for a in 0u64..16 {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let c = parent.join(format!("{pfx}_{pid}_{seq}_{a}"));
+    for a in 0u64..MAX_DIR_ATT {
+        let c = parent.join(format!(
+            "{pfx}_{pid}_{}_{a}",
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         match b.create(&c) {
             Ok(()) => {
                 set_mode_checked(&c, 0o700).inspect_err(|_| {
