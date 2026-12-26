@@ -1,0 +1,221 @@
+// Stage-1 TCB Manifest-Pinning Gate: Deterministic Pinned-Spec-Manifest v2
+// Schema, Host-ISA Parity, 4-Layer Identity & Strict Lexicographic Order Verifier.
+//
+// Pure first-order Noble SSA (`.nssa`) Stage-1 TCB kernel validating a fixed 256-byte
+// pinned-spec-manifest v2 entry frame (`%inp[0..256)`) with strict read-only `%inp`
+// (`@pre readable_const 1 512`), bounded 32-byte big-endian lexicographic key ordering,
+// and zero static hazards.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %out    : u8* (512 B, writable; on success [0..8)=entry_count,
+//                         [8..16)=host_isa_id, [16..24)=1; zeroed on error)
+//   rsi = %inp    : u8* (512 B, strictly read-only 256-byte manifest frame; never written)
+//   rdx = %in_len : i64 (input byte length, must be in [256, 512])
+//   rcx = %flags  : i64 (reserved flags; currently unused)
+//   rax = verdict : i64 (0 = VALID manifest entry, 1..=10 = distinct fail-closed error code)
+//
+// Fixed Binary Entry Frame Layout in `%inp[0..256)` (little-endian scalars, raw 32B hashes):
+//   [  0..  8) schema_version       : u64 (must be 2)
+//   [  8.. 16) host_isa_id          : u64 (1=x86_64 | 2=aarch64 | 3=riscv64)
+//   [ 16.. 24) pkg_isa_id           : u64 (must equal host_isa_id)
+//   [ 24.. 32) entry_count          : u64 (must be in [1, 64])
+//   [ 32.. 40) require_strict_order : u64 (0|1; when 1, requires prev_key_hash < cur_key_hash)
+//   [ 40.. 64) reserved             : [u8; 24]
+//   [ 64.. 96) prev_key_hash        : [u8; 32]
+//   [ 96..128) cur_key_hash         : [u8; 32]
+//   [128..160) spec_id              : [u8; 32] (must be non-zero)
+//   [160..192) contract_id          : [u8; 32] (must be non-zero)
+//   [192..224) abi_id               : [u8; 32] (must be non-zero)
+//   [224..256) artifact_blake3      : [u8; 32] (must be non-zero)
+//
+// Fail-closed error codes:
+//    0 = VALID pinned-spec-manifest v2 entry
+//    1 = in_len out of bounds (< 256 or > 512)
+//    2 = bad schema_version (must equal 2)
+//    3 = invalid host_isa_id (must be 1=x86_64, 2=aarch64, or 3=riscv64)
+//    4 = ISA mismatch (pkg_isa_id != host_isa_id)
+//    5 = invalid entry_count (must be in 1..=64)
+//    6 = zero spec_id ([0u8; 32])
+//    7 = zero contract_id ([0u8; 32])
+//    8 = zero abi_id ([0u8; 32])
+//    9 = zero artifact_blake3 ([0u8; 32])
+//   10 = invalid require_strict_order (> 1) or strict lexicographic order violation
+//        (require_strict_order == 1 and !(prev_key_hash < cur_key_hash))
+@pre writable_const 0 512
+@pre readable_const 1 512
+fn tcb_manifest_pin_gate(buf.u8 %out, buf.u8 %inp, %in_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c64 = const 64
+  %c96 = const 96
+  %c256 = const 256
+  %c512 = const 512
+
+  let mut %err = 0
+  let mut %out_entries = 0
+  let mut %out_isa = 0
+  let mut %out_valid = 0
+
+  // Check 1: 256 <= in_len <= 512 (unsigned)
+  %len_lt = i64.ult %in_len, %c256
+  %len_gt = i64.ugt %in_len, %c512
+  %len_bad = i64.or %len_lt, %len_gt
+  if %len_bad {
+    %err = const 1
+  } else {
+    // Load scalar header words from strictly read-only %inp[0..40)
+    %schema_ver = buf.load.u64 %inp, %c0
+    %host_isa = buf.load.u64 %inp, %c8
+    %pkg_isa = buf.load.u64 %inp, %c16
+    %entry_count = buf.load.u64 %inp, %c24
+    %req_order = buf.load.u64 %inp, %c32
+
+    // Load 4-layer content-addressed identity digests in %inp[128..256)
+    %s0 = buf.load.u64 %inp, 128
+    %s1 = buf.load.u64 %inp, 136
+    %s2 = buf.load.u64 %inp, 144
+    %s3 = buf.load.u64 %inp, 152
+
+    %k0 = buf.load.u64 %inp, 160
+    %k1 = buf.load.u64 %inp, 168
+    %k2 = buf.load.u64 %inp, 176
+    %k3 = buf.load.u64 %inp, 184
+
+    %b0 = buf.load.u64 %inp, 192
+    %b1 = buf.load.u64 %inp, 200
+    %b2 = buf.load.u64 %inp, 208
+    %b3 = buf.load.u64 %inp, 216
+
+    %a0 = buf.load.u64 %inp, 224
+    %a1 = buf.load.u64 %inp, 232
+    %a2 = buf.load.u64 %inp, 240
+    %a3 = buf.load.u64 %inp, 248
+
+    // Check 2: schema_version == 2
+    %bad_schema = i64.ne %schema_ver, %c2
+
+    // Check 3: host_isa_id in {1=x86_64, 2=aarch64, 3=riscv64}
+    %isa_ge1 = i64.uge %host_isa, %c1
+    %isa_le3 = i64.ule %host_isa, %c3
+    %isa_ok = i64.and %isa_ge1, %isa_le3
+    %bad_host_isa = i64.eq %isa_ok, %c0
+
+    // Check 4: pkg_isa_id == host_isa_id
+    %bad_pkg_isa = i64.ne %pkg_isa, %host_isa
+
+    // Check 5: 1 <= entry_count <= 64
+    %cnt_ge1 = i64.uge %entry_count, %c1
+    %cnt_le64 = i64.ule %entry_count, %c64
+    %cnt_ok = i64.and %cnt_ge1, %cnt_le64
+    %bad_count = i64.eq %cnt_ok, %c0
+
+    // Check 6: spec_id non-zero
+    %s01 = i64.or %s0, %s1
+    %s23 = i64.or %s2, %s3
+    %s_all = i64.or %s01, %s23
+    %bad_spec = i64.eq %s_all, %c0
+
+    // Check 7: contract_id non-zero
+    %k01 = i64.or %k0, %k1
+    %k23 = i64.or %k2, %k3
+    %k_all = i64.or %k01, %k23
+    %bad_contract = i64.eq %k_all, %c0
+
+    // Check 8: abi_id non-zero
+    %b01 = i64.or %b0, %b1
+    %b23 = i64.or %b2, %b3
+    %b_all = i64.or %b01, %b23
+    %bad_abi = i64.eq %b_all, %c0
+
+    // Check 9: artifact_blake3 non-zero
+    %a01 = i64.or %a0, %a1
+    %a23 = i64.or %a2, %a3
+    %a_all = i64.or %a01, %a23
+    %bad_art = i64.eq %a_all, %c0
+
+    // Check 10: require_strict_order in {0, 1}, and when == 1 enforce
+    //           strict byte-wise lexicographic ascending order prev_key_hash < cur_key_hash.
+    %ord_gt1 = i64.ugt %req_order, %c1
+    %need_ord = i64.eq %req_order, %c1
+    let mut %cmp_done = 0
+    let mut %prev_lt_cur = 0
+    if %need_ord {
+      for %k in 0..%c32 {
+        %p_off = i64.add %c64, %k
+        %c_off = i64.add %c96, %k
+        %pb = buf.load.u8 %inp, %p_off
+        %cb = buf.load.u8 %inp, %c_off
+        %eq_b = i64.eq %pb, %cb
+        if %eq_b {
+        } else {
+          %lt_b = i64.ult %pb, %cb
+          %prev_lt_cur = copy %lt_b
+          %cmp_done = const 1
+        }
+        break_if %cmp_done
+      }
+    } else {
+      %prev_lt_cur = const 1
+    }
+    %not_strict_asc = i64.eq %prev_lt_cur, %c0
+    %ord_viol = i64.and %need_ord, %not_strict_asc
+    %bad_order = i64.or %ord_gt1, %ord_viol
+
+    // Priority-encoded fail-closed verdict (2 highest priority .. 10 lowest priority)
+    if %bad_order {
+      %err = const 10
+    } else {
+    }
+    if %bad_art {
+      %err = const 9
+    } else {
+    }
+    if %bad_abi {
+      %err = const 8
+    } else {
+    }
+    if %bad_contract {
+      %err = const 7
+    } else {
+    }
+    if %bad_spec {
+      %err = const 6
+    } else {
+    }
+    if %bad_count {
+      %err = const 5
+    } else {
+    }
+    if %bad_pkg_isa {
+      %err = const 4
+    } else {
+    }
+    if %bad_host_isa {
+      %err = const 3
+    } else {
+    }
+    if %bad_schema {
+      %err = const 2
+    } else {
+    }
+
+    %passed = i64.eq %err, %c0
+    if %passed {
+      %out_entries = copy %entry_count
+      %out_isa = copy %host_isa
+      %out_valid = const 1
+    } else {
+    }
+  }
+
+  buf.store.u64 %out, %c0, %out_entries
+  buf.store.u64 %out, %c8, %out_isa
+  buf.store.u64 %out, %c16, %out_valid
+  ret %err
+}

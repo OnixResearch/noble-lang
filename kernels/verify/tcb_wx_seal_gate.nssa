@@ -1,0 +1,267 @@
+// Stage-1 TCB Memory-Protection Gate: Deterministic W^X Seal State-Machine &
+// Symbol-Bounds Verifier.
+//
+// Pure first-order Noble SSA (`.nssa`) Stage-1 TCB kernel validating a fixed 128-byte
+// binary W^X seal transition & symbol-bounds request frame (`%inp[0..128)`) with strict
+// read-only `%inp` (`@pre readable_const 1 512`), constant-time 32-byte digest comparison,
+// zero loops, and zero static hazards.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   rdi = %out    : u8* (512 B, writable; on success [0..8)=next_state,
+//                         [8..16)=region_pages, [16..24)=sym_end; zeroed on error)
+//   rsi = %inp    : u8* (512 B, strictly read-only 128-byte W^X request frame; never written)
+//   rdx = %in_len : i64 (input byte length, must be in [128, 512])
+//   rcx = %flags  : i64 (reserved flags; currently unused)
+//   rax = verdict : i64 (0 = VALID W^X transition, 1..=12 = distinct fail-closed error code)
+//
+// Fixed Binary Request Frame Layout in `%inp[0..128)` (little-endian):
+//   [  0..  4) cur_state                : u32 (0=Unmapped, 1=StagedRw, 2=RxClean, 3=Revoked)
+//   [  4..  8) next_state               : u32 (0=Unmapped, 1=StagedRw, 2=RxClean, 3=Revoked)
+//   [  8.. 12) has_seal_permit          : u32 (0|1; must be 1 for 1=StagedRw -> 2=RxClean)
+//   [ 12.. 16) has_tlb_flush_witness    : u32 (0|1; must be 1 for 2=RxClean -> 3=Revoked)
+//   [ 16.. 20) has_icache_flush_witness : u32 (0|1; must be 1 for 1=StagedRw -> 2=RxClean)
+//   [ 20.. 24) prot_flags               : u32 (bit0=R, bit1=W, bit2=X; 0=default; W|X forbidden)
+//   [ 24.. 32) page_addr                : u64 (non-zero, 4096-byte aligned)
+//   [ 32.. 40) region_len               : u64 (non-zero, 4096-byte aligned, <= 16 MiB)
+//   [ 40.. 48) sym_off                  : u64 (overflow-safe sym_off + sym_len <= region_len)
+//   [ 48.. 56) sym_len                  : u64 (non-zero, <= region_len - sym_off)
+//   [ 56.. 64) reserved                 : u64
+//   [ 64.. 96) expected_rx_digest       : [u8; 32] (non-zero & == actual_rx_digest on RxClean)
+//   [ 96..128) actual_rx_digest         : [u8; 32]
+//
+// Fail-closed error codes:
+//    0 = VALID W^X transition & symbol bounds
+//    1 = in_len out of bounds (< 128 or > 512)
+//    2 = W+X or protection-flag violation
+//    3 = invalid W^X state encoding (cur_state > 3 or next_state > 3)
+//    4 = forbidden resurrection from Revoked (cur_state == 3)
+//    5 = illegal W^X transition (not 0->1, 1->2, or 2->3; forbids StagedRw->Revoked shortcut)
+//    6 = missing or invalid seal permit witness (required on StagedRw->RxClean)
+//    7 = missing or invalid icache flush witness (required on StagedRw->RxClean)
+//    8 = missing or invalid TLB flush witness (required on RxClean->Revoked)
+//    9 = invalid page_addr (zero or not 4096-byte aligned)
+//   10 = invalid region_len (zero, unaligned, > 16 MiB, or page_addr + region_len overflow)
+//   11 = invalid symbol bounds (sym_len == 0, sym_off + sym_len overflow, or > region_len)
+//   12 = RxClean digest check failed (zero expected_rx_digest or constant-time mismatch)
+@pre writable_const 0 512
+@pre readable_const 1 512
+fn tcb_wx_seal_gate(buf.u8 %out, buf.u8 %inp, %in_len: i64, %flags: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c12 = const 12
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c128 = const 128
+  %c512 = const 512
+  %page_mask = const 4095
+  %max_region = const 16777216
+
+  let mut %err = 0
+  let mut %out_next_state = 0
+  let mut %out_region_pages = 0
+  let mut %out_sym_end = 0
+
+  // Check 1: 128 <= in_len <= 512 (unsigned)
+  %len_lt = i64.ult %in_len, %c128
+  %len_gt = i64.ugt %in_len, %c512
+  %len_bad = i64.or %len_lt, %len_gt
+  if %len_bad {
+    %err = const 1
+  } else {
+    // Load fixed 128-byte W^X request frame from strictly read-only %inp[0..128)
+    %cur_state = buf.load.u32 %inp, %c0
+    %next_state = buf.load.u32 %inp, %c4
+    %has_seal_permit = buf.load.u32 %inp, %c8
+    %has_tlb_flush = buf.load.u32 %inp, %c12
+    %has_icache_flush = buf.load.u32 %inp, %c16
+    %prot_flags = buf.load.u32 %inp, %c20
+    %page_addr = buf.load.u64 %inp, %c24
+    %region_len = buf.load.u64 %inp, 32
+    %sym_off = buf.load.u64 %inp, 40
+    %sym_len = buf.load.u64 %inp, 48
+
+    // Expected & actual 32-byte RX digests in %inp[64..128)
+    %e0 = buf.load.u64 %inp, 64
+    %e1 = buf.load.u64 %inp, 72
+    %e2 = buf.load.u64 %inp, 80
+    %e3 = buf.load.u64 %inp, 88
+
+    %a0 = buf.load.u64 %inp, 96
+    %a1 = buf.load.u64 %inp, 104
+    %a2 = buf.load.u64 %inp, 112
+    %a3 = buf.load.u64 %inp, 120
+
+    // Check 2: W^X / prot_flags hygiene
+    //   - forbid W+X: (prot_flags & 6) == 6
+    //   - forbid unknown bits: prot_flags > 7
+    //   - StagedRw (next_state==1) forbids X bit (4)
+    //   - RxClean  (next_state==2) forbids W bit (2)
+    //   - Revoked  (next_state==3) requires prot_flags == 0
+    %wx_bits = i64.and %prot_flags, %c6
+    %is_wx_both = i64.eq %wx_bits, %c6
+    %prot_unknown = i64.ugt %prot_flags, %c7
+    %next_is_rw = i64.eq %next_state, %c1
+    %next_is_rx = i64.eq %next_state, %c2
+    %next_is_rev = i64.eq %next_state, %c3
+    %has_x_bit = i64.and %prot_flags, %c4
+    %has_x = i64.ne %has_x_bit, %c0
+    %has_w_bit = i64.and %prot_flags, %c2
+    %has_w = i64.ne %has_w_bit, %c0
+    %prot_nz = i64.ne %prot_flags, %c0
+    %rw_with_x = i64.and %next_is_rw, %has_x
+    %rx_with_w = i64.and %next_is_rx, %has_w
+    %rev_with_prot = i64.and %next_is_rev, %prot_nz
+    %bad_p0 = i64.or %is_wx_both, %prot_unknown
+    %bad_p1 = i64.or %rw_with_x, %rx_with_w
+    %bad_p2 = i64.or %bad_p0, %bad_p1
+    %bad_wx = i64.or %bad_p2, %rev_with_prot
+
+    // Check 3: state encoding bounds (cur_state <= 3 && next_state <= 3)
+    %cur_gt3 = i64.ugt %cur_state, %c3
+    %next_gt3 = i64.ugt %next_state, %c3
+    %bad_state = i64.or %cur_gt3, %next_gt3
+
+    // Check 4: forbid Revoked -> * resurrection
+    %bad_resurrect = i64.eq %cur_state, %c3
+
+    // Check 5: exact legal transitions: 0->1, 1->2, 2->3
+    %cur_is_0 = i64.eq %cur_state, %c0
+    %cur_is_1 = i64.eq %cur_state, %c1
+    %cur_is_2 = i64.eq %cur_state, %c2
+    %t_0_to_1 = i64.and %cur_is_0, %next_is_rw
+    %t_1_to_2 = i64.and %cur_is_1, %next_is_rx
+    %t_2_to_3 = i64.and %cur_is_2, %next_is_rev
+    %t_legal0 = i64.or %t_0_to_1, %t_1_to_2
+    %t_legal = i64.or %t_legal0, %t_2_to_3
+    %bad_trans = i64.eq %t_legal, %c0
+
+    // Check 6: has_seal_permit in {0, 1} AND == 1 on 1->2
+    %seal_gt1 = i64.ugt %has_seal_permit, %c1
+    %seal_ne1 = i64.ne %has_seal_permit, %c1
+    %miss_seal = i64.and %t_1_to_2, %seal_ne1
+    %bad_seal = i64.or %seal_gt1, %miss_seal
+
+    // Check 7: has_icache_flush_witness in {0, 1} AND == 1 on 1->2
+    %ic_gt1 = i64.ugt %has_icache_flush, %c1
+    %ic_ne1 = i64.ne %has_icache_flush, %c1
+    %miss_ic = i64.and %t_1_to_2, %ic_ne1
+    %bad_icache = i64.or %ic_gt1, %miss_ic
+
+    // Check 8: has_tlb_flush_witness in {0, 1} AND == 1 on 2->3
+    %tlb_gt1 = i64.ugt %has_tlb_flush, %c1
+    %tlb_ne1 = i64.ne %has_tlb_flush, %c1
+    %miss_tlb = i64.and %t_2_to_3, %tlb_ne1
+    %bad_tlb = i64.or %tlb_gt1, %miss_tlb
+
+    // Check 9: page_addr != 0 && (page_addr & 4095) == 0
+    %addr_zero = i64.eq %page_addr, %c0
+    %addr_rem = i64.and %page_addr, %page_mask
+    %addr_unaligned = i64.ne %addr_rem, %c0
+    %bad_addr = i64.or %addr_zero, %addr_unaligned
+
+    // Check 10: region_len != 0, 4096-aligned, <= 16 MiB, page_addr + region_len no overflow
+    %rlen_zero = i64.eq %region_len, %c0
+    %rlen_rem = i64.and %region_len, %page_mask
+    %rlen_unaligned = i64.ne %rlen_rem, %c0
+    %rlen_gt_max = i64.ugt %region_len, %max_region
+    %region_end = i64.add %page_addr, %region_len
+    %region_ovf = i64.ult %region_end, %page_addr
+    %bad_r0 = i64.or %rlen_zero, %rlen_unaligned
+    %bad_r1 = i64.or %rlen_gt_max, %region_ovf
+    %bad_region = i64.or %bad_r0, %bad_r1
+
+    // Check 11: sym_len > 0, overflow-safe sym_off + sym_len <= region_len
+    %slen_zero = i64.eq %sym_len, %c0
+    %sym_end = i64.add %sym_off, %sym_len
+    %sym_ovf = i64.ult %sym_end, %sym_off
+    %sym_oob = i64.ugt %sym_end, %region_len
+    %bad_s0 = i64.or %slen_zero, %sym_ovf
+    %bad_sym = i64.or %bad_s0, %sym_oob
+
+    // Check 12: on RxClean (next_state == 2), expected_rx_digest != 0 AND
+    //           constant-time XOR-OR expected_rx_digest == actual_rx_digest
+    %e01 = i64.or %e0, %e1
+    %e23 = i64.or %e2, %e3
+    %e_all = i64.or %e01, %e23
+    %exp_zero = i64.eq %e_all, %c0
+
+    %x0 = i64.xor %e0, %a0
+    %x1 = i64.xor %e1, %a1
+    %x2 = i64.xor %e2, %a2
+    %x3 = i64.xor %e3, %a3
+    %x01 = i64.or %x0, %x1
+    %x23 = i64.or %x2, %x3
+    %x_all = i64.or %x01, %x23
+    %dig_mismatch = i64.ne %x_all, %c0
+
+    %dig_fail_raw = i64.or %exp_zero, %dig_mismatch
+    %bad_digest = i64.and %next_is_rx, %dig_fail_raw
+
+    // Priority-encoded fail-closed verdict (2 highest priority .. 12 lowest priority)
+    if %bad_digest {
+      %err = const 12
+    } else {
+    }
+    if %bad_sym {
+      %err = const 11
+    } else {
+    }
+    if %bad_region {
+      %err = const 10
+    } else {
+    }
+    if %bad_addr {
+      %err = const 9
+    } else {
+    }
+    if %bad_tlb {
+      %err = const 8
+    } else {
+    }
+    if %bad_icache {
+      %err = const 7
+    } else {
+    }
+    if %bad_seal {
+      %err = const 6
+    } else {
+    }
+    if %bad_trans {
+      %err = const 5
+    } else {
+    }
+    if %bad_resurrect {
+      %err = const 4
+    } else {
+    }
+    if %bad_state {
+      %err = const 3
+    } else {
+    }
+    if %bad_wx {
+      %err = const 2
+    } else {
+    }
+
+    %passed = i64.eq %err, %c0
+    if %passed {
+      %region_pages = i64.shr %region_len, %c12
+      %out_next_state = copy %next_state
+      %out_region_pages = copy %region_pages
+      %out_sym_end = copy %sym_end
+    } else {
+    }
+  }
+
+  buf.store.u64 %out, %c0, %out_next_state
+  buf.store.u64 %out, %c8, %out_region_pages
+  buf.store.u64 %out, %c16, %out_sym_end
+  ret %err
+}

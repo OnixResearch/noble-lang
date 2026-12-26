@@ -3,9 +3,9 @@
 //!
 //! Boots formally proved Stage-1 `.nssa` TCB kernels (`lms_ct_root_eq`, `blake3_compress`,
 //! `keccak_f1600_perm`, `npkg_v3_header_check`, `nld1_header_check`, `cic_policy_gate`,
-//! `lms_envelope_gate`, `nssa_definit_gate`, `utf8_validate`, `elf_pvh_gate`) strictly from
-//! `.npkg` v3 packages admitted and RX-sealed through Stage 0's single audited
-//! [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
+//! `lms_envelope_gate`, `nssa_definit_gate`, `utf8_validate`, `elf_pvh_gate`, `wx_seal_gate`,
+//! `manifest_pin_gate`) strictly from `.npkg` v3 packages admitted and RX-sealed through Stage 0's
+//! single audited [`crate::npkg_v3::verify_npkg_v3_embed_admitted`] and
 //! [`crate::npkg_v3::seal_admitted_npkg_v3_rx`] funnels.
 //!
 //! Security & TCB Invariants:
@@ -85,6 +85,39 @@ pub const STAGE1_NSSA_DEFINIT_MAGIC: u64 = 0x4E53_5341_4449_0001;
 /// Fixed byte length of a serialized Stage-1 `.nssa` definite-assignment summary frame (`%in[0..128)`).
 pub const STAGE1_NSSA_DEFINIT_BYTES: usize = 128;
 
+/// Fixed byte length of a serialized Stage-1 W^X seal transition request frame (`%inp[0..128)`).
+pub const STAGE1_WX_SEAL_FRAME_BYTES: usize = 128;
+
+/// Canonical W^X state encoding for [`Stage1WxSealInput`].
+pub const STAGE1_WX_STATE_UNMAPPED: u32 = 0;
+pub const STAGE1_WX_STATE_STAGED_RW: u32 = 1;
+pub const STAGE1_WX_STATE_RX_CLEAN: u32 = 2;
+pub const STAGE1_WX_STATE_REVOKED: u32 = 3;
+
+/// Canonical W^X protection-flag bitmasks (`R=1`, `W=2`, `X=4`; `W|X` forbidden).
+pub const STAGE1_WX_PROT_NONE: u32 = 0;
+pub const STAGE1_WX_PROT_RW: u32 = 3;
+pub const STAGE1_WX_PROT_RX: u32 = 5;
+pub const STAGE1_WX_PROT_WX: u32 = 6;
+pub const STAGE1_WX_PROT_RWX: u32 = 7;
+
+/// Maximum permitted W^X region byte length (`16 MiB`).
+pub const STAGE1_WX_MAX_REGION_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Fixed byte length of a serialized Stage-1 pinned-spec-manifest v2 entry frame (`%inp[0..256)`).
+pub const STAGE1_MANIFEST_PIN_FRAME_BYTES: usize = 256;
+
+/// Canonical schema version for Stage-1 pinned-spec-manifest v2 entries.
+pub const STAGE1_MANIFEST_PIN_SCHEMA_V2: u64 = 2;
+
+/// Canonical ISA identifiers for Stage-1 pinned-spec-manifest v2 entries.
+pub const STAGE1_MANIFEST_ISA_X86_64: u64 = 1;
+pub const STAGE1_MANIFEST_ISA_AARCH64: u64 = 2;
+pub const STAGE1_MANIFEST_ISA_RISCV64: u64 = 3;
+
+/// Maximum permitted entry count in a Stage-1 pinned-spec-manifest v2 frame.
+pub const STAGE1_MANIFEST_MAX_ENTRIES: u64 = 64;
+
 /// Closed set of Stage-1 self-hosted TCB kernel roles dispatched from `.npkg` v3 packages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stage1TcbRole {
@@ -98,11 +131,13 @@ pub enum Stage1TcbRole {
     NssaDefInitGate,
     Utf8Validate,
     ElfPvhGate,
+    WxSealGate,
+    ManifestPinGate,
 }
 
 impl Stage1TcbRole {
     /// Exhaustive list of all Stage-1 TCB kernel roles.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::LmsCtRootEq,
         Self::Blake3Compress,
         Self::KeccakF1600Perm,
@@ -113,6 +148,8 @@ impl Stage1TcbRole {
         Self::NssaDefInitGate,
         Self::Utf8Validate,
         Self::ElfPvhGate,
+        Self::WxSealGate,
+        Self::ManifestPinGate,
     ];
 
     /// Canonical Verus `stage1_boot_core` role id in `1..=5`.
@@ -123,7 +160,9 @@ impl Stage1TcbRole {
             | Self::Blake3Compress
             | Self::KeccakF1600Perm
             | Self::Utf8Validate
-            | Self::ElfPvhGate => 1,
+            | Self::ElfPvhGate
+            | Self::WxSealGate
+            | Self::ManifestPinGate => 1,
             Self::Nld1HeaderCheck => 2,
             Self::CicPolicyGate => 3,
             Self::LmsEnvelopeGate => 4,
@@ -144,6 +183,8 @@ impl Stage1TcbRole {
             Self::NssaDefInitGate => "nssa_definit_gate",
             Self::Utf8Validate => "utf8_validate",
             Self::ElfPvhGate => "elf_pvh_gate",
+            Self::WxSealGate => "wx_seal_gate",
+            Self::ManifestPinGate => "manifest_pin_gate",
         }
     }
 
@@ -160,6 +201,8 @@ impl Stage1TcbRole {
             Self::NssaDefInitGate => "nssa_definit_gate_exec",
             Self::Utf8Validate => "utf8_validate_exec",
             Self::ElfPvhGate => "elf_pvh_gate_exec",
+            Self::WxSealGate => "wx_seal_gate_exec",
+            Self::ManifestPinGate => "manifest_pin_gate_exec",
         }
     }
 }
@@ -271,6 +314,141 @@ pub struct Stage1ElfPvhSummary {
 }
 
 impl Stage1ElfPvhSummary {
+    pub const fn is_valid(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Typed binary W^X seal transition & symbol-bounds request input for [`encode_stage1_wx_seal`]
+/// and [`Stage1SelfHostedTcbRegistry::dispatch_stage1_wx_seal_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1WxSealInput {
+    pub cur_state: u32,
+    pub next_state: u32,
+    pub has_seal_permit: u32,
+    pub has_tlb_flush_witness: u32,
+    pub has_icache_flush_witness: u32,
+    pub prot_flags: u32,
+    pub page_addr: u64,
+    pub region_len: u64,
+    pub sym_off: u64,
+    pub sym_len: u64,
+    pub expected_rx_digest: [u8; 32],
+    pub actual_rx_digest: [u8; 32],
+}
+
+/// Encodes a [`Stage1WxSealInput`] into the deterministic 128-byte binary layout expected by
+/// `kernels/verify/tcb_wx_seal_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_wx_seal(input: &Stage1WxSealInput) -> [u8; STAGE1_WX_SEAL_FRAME_BYTES] {
+    let Stage1WxSealInput {
+        cur_state,
+        next_state,
+        has_seal_permit,
+        has_tlb_flush_witness,
+        has_icache_flush_witness,
+        prot_flags,
+        page_addr,
+        region_len,
+        sym_off,
+        sym_len,
+        expected_rx_digest,
+        actual_rx_digest,
+    } = *input;
+    let mut out = [0u8; STAGE1_WX_SEAL_FRAME_BYTES];
+    out[0..4].copy_from_slice(&cur_state.to_le_bytes());
+    out[4..8].copy_from_slice(&next_state.to_le_bytes());
+    out[8..12].copy_from_slice(&has_seal_permit.to_le_bytes());
+    out[12..16].copy_from_slice(&has_tlb_flush_witness.to_le_bytes());
+    out[16..20].copy_from_slice(&has_icache_flush_witness.to_le_bytes());
+    out[20..24].copy_from_slice(&prot_flags.to_le_bytes());
+    out[24..32].copy_from_slice(&page_addr.to_le_bytes());
+    out[32..40].copy_from_slice(&region_len.to_le_bytes());
+    out[40..48].copy_from_slice(&sym_off.to_le_bytes());
+    out[48..56].copy_from_slice(&sym_len.to_le_bytes());
+    out[64..96].copy_from_slice(&expected_rx_digest);
+    out[96..128].copy_from_slice(&actual_rx_digest);
+    out
+}
+
+/// Structured W^X seal transition & symbol-bounds verdict decoded from `%out[0..24)` of the
+/// Stage-1 `tcb_wx_seal_gate` `.nssa` kernel via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_wx_seal_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1WxSealSummary {
+    pub status: i64,
+    pub next_state: u64,
+    pub region_pages: u64,
+    pub sym_end: u64,
+}
+
+impl Stage1WxSealSummary {
+    pub const fn is_valid(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Typed binary pinned-spec-manifest v2 entry input for [`encode_stage1_manifest_pin`] and
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_manifest_pin_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1ManifestPinInput {
+    pub schema_version: u64,
+    pub host_isa_id: u64,
+    pub pkg_isa_id: u64,
+    pub entry_count: u64,
+    pub require_strict_order: u64,
+    pub prev_key_hash: [u8; 32],
+    pub cur_key_hash: [u8; 32],
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub abi_id: [u8; 32],
+    pub artifact_blake3: [u8; 32],
+}
+
+/// Encodes a [`Stage1ManifestPinInput`] into the deterministic 256-byte binary layout expected
+/// by `kernels/verify/tcb_manifest_pin_gate.nssa` (ZERO `..` wildcards).
+pub fn encode_stage1_manifest_pin(
+    input: &Stage1ManifestPinInput,
+) -> [u8; STAGE1_MANIFEST_PIN_FRAME_BYTES] {
+    let Stage1ManifestPinInput {
+        schema_version,
+        host_isa_id,
+        pkg_isa_id,
+        entry_count,
+        require_strict_order,
+        prev_key_hash,
+        cur_key_hash,
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+    } = *input;
+    let mut out = [0u8; STAGE1_MANIFEST_PIN_FRAME_BYTES];
+    out[0..8].copy_from_slice(&schema_version.to_le_bytes());
+    out[8..16].copy_from_slice(&host_isa_id.to_le_bytes());
+    out[16..24].copy_from_slice(&pkg_isa_id.to_le_bytes());
+    out[24..32].copy_from_slice(&entry_count.to_le_bytes());
+    out[32..40].copy_from_slice(&require_strict_order.to_le_bytes());
+    out[64..96].copy_from_slice(&prev_key_hash);
+    out[96..128].copy_from_slice(&cur_key_hash);
+    out[128..160].copy_from_slice(&spec_id);
+    out[160..192].copy_from_slice(&contract_id);
+    out[192..224].copy_from_slice(&abi_id);
+    out[224..256].copy_from_slice(&artifact_blake3);
+    out
+}
+
+/// Structured pinned-spec-manifest v2 verdict decoded from `%out[0..24)` of the Stage-1
+/// `tcb_manifest_pin_gate` `.nssa` kernel via
+/// [`Stage1SelfHostedTcbRegistry::dispatch_stage1_manifest_pin_gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage1ManifestPinSummary {
+    pub status: i64,
+    pub entry_count: u64,
+    pub host_isa_id: u64,
+    pub verified_flag: u64,
+}
+
+impl Stage1ManifestPinSummary {
     pub const fn is_valid(&self) -> bool {
         self.status == 0
     }
@@ -1324,6 +1502,95 @@ impl Stage1SelfHostedTcbRegistry {
             pt_load_count: decode_stage1_ctx_u64_le(&out, 0)?,
             rx_load_count: decode_stage1_ctx_u64_le(&out, 8)?,
             entry_vaddr: decode_stage1_ctx_u64_le(&out, 16)?,
+        })
+    }
+
+    fn dispatch_out512_in512_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        role: Stage1TcbRole,
+        port: &P,
+        frame: &[u8],
+    ) -> Result<(i64, u64, u64, u64), EmbedError> {
+        let _ = self.lookup_verified(role)?;
+        let in_len_i64 = i64::try_from(frame.len()).map_err(|_| {
+            EmbedError::new(
+                E_STAGE1_TCB_INPUT_TOO_LARGE,
+                format!("Stage-1 {role} frame length overflow"),
+            )
+        })?;
+        let mut out = [0u8; 512];
+        let mut inp = [0u8; 512];
+        let dst = inp.get_mut(..frame.len()).ok_or_else(|| {
+            EmbedError::new(
+                E_STAGE1_TCB_INPUT_TOO_LARGE,
+                format!(
+                    "Stage-1 {role} frame length {} exceeds 512 bytes",
+                    frame.len()
+                ),
+            )
+        })?;
+        dst.copy_from_slice(frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len_i64,
+            arg: 0,
+        };
+        let status = self.execute_admitted_4arg(role, port, &mut args)?;
+        verify_stage1_io_immutable(&inp, frame)?;
+        Ok((
+            status,
+            decode_stage1_ctx_u64_le(&out, 0)?,
+            decode_stage1_ctx_u64_le(&out, 8)?,
+            decode_stage1_ctx_u64_le(&out, 16)?,
+        ))
+    }
+
+    /// Dispatches the Stage-0-admitted `WxSealGate` `.nssa` kernel (`tcb_wx_seal_gate`)
+    /// over a typed [`Stage1WxSealInput`] strictly under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback, routed through Verus
+    /// `stage1_boot_core`).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%inp` immutability after sealed RX execution, and returns
+    /// [`Stage1WxSealSummary`] decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_wx_seal_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1WxSealInput,
+    ) -> Result<Stage1WxSealSummary, EmbedError> {
+        let frame = encode_stage1_wx_seal(input);
+        let (status, next_state, region_pages, sym_end) =
+            self.dispatch_out512_in512_gate(Stage1TcbRole::WxSealGate, port, &frame)?;
+        Ok(Stage1WxSealSummary {
+            status,
+            next_state,
+            region_pages,
+            sym_end,
+        })
+    }
+
+    /// Dispatches the Stage-0-admitted `ManifestPinGate` `.nssa` kernel (`tcb_manifest_pin_gate`)
+    /// over a typed [`Stage1ManifestPinInput`] strictly under
+    /// [`Stage1DispatchPolicy::StrictNpkgV3Only`] (ZERO Rust fallback, routed through Verus
+    /// `stage1_boot_core`).
+    ///
+    /// Strictly fails closed with [`E_STAGE1_TCB_KERNEL_NOT_ADMITTED`] if not Stage-0-admitted,
+    /// verifies read-only `%inp` immutability after sealed RX execution, and returns
+    /// [`Stage1ManifestPinSummary`] decoded from `%out[0..24)`.
+    pub fn dispatch_stage1_manifest_pin_gate<P: Stage1SealedExec4ArgPort>(
+        &self,
+        port: &P,
+        input: &Stage1ManifestPinInput,
+    ) -> Result<Stage1ManifestPinSummary, EmbedError> {
+        let frame = encode_stage1_manifest_pin(input);
+        let (status, entry_count, host_isa_id, verified_flag) =
+            self.dispatch_out512_in512_gate(Stage1TcbRole::ManifestPinGate, port, &frame)?;
+        Ok(Stage1ManifestPinSummary {
+            status,
+            entry_count,
+            host_isa_id,
+            verified_flag,
         })
     }
 }

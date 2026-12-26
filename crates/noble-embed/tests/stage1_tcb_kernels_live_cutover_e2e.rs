@@ -2,16 +2,15 @@
 #![forbid(unsafe_code)]
 //! Live Stage-0 -> Stage-1 Self-Hosted `.npkg` v3 TCB Kernel Cutover E2E Tests.
 //!
-//! Compiles Noble's 5 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
+//! Compiles Noble's 8 real Stage-1 `.nssa` TCB kernels (`kernels/verify/tcb_cic_policy_gate.nssa`,
 //! `kernels/verify/tcb_npkg_v3_header_check.nssa`, `kernels/verify/tcb_nld1_header_check.nssa`,
-//! `kernels/verify/tcb_lms_envelope_gate.nssa`, `kernels/verify/tcb_nssa_definit_gate.nssa`) via
-//! `noble-lower` into real x86-64 machine bytes, packages each into a real Lean-4.35-proved,
-//! code-bound `.npkg` v3 container, admits and RX-seals all 5 through Stage 0
-//! (`admit_stage1_tcb_kernel`) into ONE `Stage1SelfHostedTcbRegistry`, and executes the sealed
-//! native x86-64 machine bytes live on the host CPU with 100% parity against Verus
-//! `lean_kernel_policy_core`, `npkg_header_core`, `binary_delta_core`, the LMS/HSS custody
-//! envelope specification, and the `.nssa` ABI/definite-assignment/branch-join specification
-//! (ZERO Rust fallback).
+//! `kernels/verify/tcb_lms_envelope_gate.nssa`, `kernels/verify/tcb_nssa_definit_gate.nssa`,
+//! `kernels/verify/tcb_elf_pvh_gate.nssa`, `kernels/verify/tcb_wx_seal_gate.nssa`,
+//! `kernels/verify/tcb_manifest_pin_gate.nssa`) via `noble-lower` into real x86-64 machine bytes,
+//! packages each into a real Lean-4.35-proved, code-bound `.npkg` v3 container, admits and
+//! RX-seals all 8 through Stage 0 (`admit_stage1_tcb_kernel`) into ONE
+//! `Stage1SelfHostedTcbRegistry`, and executes the sealed native x86-64 machine bytes live on the
+//! host CPU with 100% parity against Verus and reference specifications (ZERO Rust fallback).
 
 extern crate alloc;
 
@@ -30,11 +29,17 @@ use noble_embed::spec_hotswap::{
     E_EXEC_MEM_ALREADY_REVOKED,
 };
 use noble_embed::stage1_store_boot::{
-    admit_stage1_tcb_kernel, encode_stage1_lms_envelope, encode_stage1_nssa_definit,
-    Stage1CallArgs, Stage1DispatchPolicy, Stage1LmsEnvelopeInput, Stage1NssaDefInitInput,
-    Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole,
-    E_STAGE1_TCB_INPUT_TOO_LARGE, E_STAGE1_TCB_IO_MUTATED, E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
-    E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC, STAGE1_NSSA_DEFINIT_MAGIC,
+    admit_stage1_tcb_kernel, encode_stage1_lms_envelope, encode_stage1_manifest_pin,
+    encode_stage1_nssa_definit, encode_stage1_wx_seal, Stage1CallArgs, Stage1DispatchPolicy,
+    Stage1ElfPvhSummary, Stage1LmsEnvelopeInput, Stage1ManifestPinInput, Stage1ManifestPinSummary,
+    Stage1NssaDefInitInput, Stage1SealedExec4ArgPort, Stage1SelfHostedTcbRegistry, Stage1TcbRole,
+    Stage1WxSealInput, Stage1WxSealSummary, E_STAGE1_TCB_INPUT_TOO_LARGE, E_STAGE1_TCB_IO_MUTATED,
+    E_STAGE1_TCB_KERNEL_NOT_ADMITTED, E_STAGE1_TCB_SEAL_STATE_INVALID, STAGE1_LMS_ENVELOPE_MAGIC,
+    STAGE1_MANIFEST_ISA_AARCH64, STAGE1_MANIFEST_ISA_RISCV64, STAGE1_MANIFEST_ISA_X86_64,
+    STAGE1_MANIFEST_MAX_ENTRIES, STAGE1_MANIFEST_PIN_SCHEMA_V2, STAGE1_NSSA_DEFINIT_MAGIC,
+    STAGE1_WX_MAX_REGION_BYTES, STAGE1_WX_PROT_NONE, STAGE1_WX_PROT_RW, STAGE1_WX_PROT_RWX,
+    STAGE1_WX_PROT_RX, STAGE1_WX_PROT_WX, STAGE1_WX_STATE_REVOKED, STAGE1_WX_STATE_RX_CLEAN,
+    STAGE1_WX_STATE_STAGED_RW, STAGE1_WX_STATE_UNMAPPED,
 };
 use noble_embed::EmbedError;
 use noble_lower::store_world_emit::compile_store_world_ssa_to_linked_elf;
@@ -417,6 +422,7 @@ fn compile_and_export_lean(
 struct PackagedStage1Kernel {
     role: Stage1TcbRole,
     symbol_name: &'static str,
+    stack_bound_bytes: usize,
     exec_bytes: Vec<u8>,
     npkg_bytes: Vec<u8>,
     nld1_bytes: Vec<u8>,
@@ -434,6 +440,12 @@ struct Stage1CutoverFixture {
     lms_env_v2_regalloc: PackagedStage1Kernel,
     nssa_definit_v1: PackagedStage1Kernel,
     nssa_definit_v2_regalloc: PackagedStage1Kernel,
+    elf_pvh_v1: PackagedStage1Kernel,
+    elf_pvh_v2_regalloc: PackagedStage1Kernel,
+    wx_seal_v1: PackagedStage1Kernel,
+    wx_seal_v2_regalloc: PackagedStage1Kernel,
+    manifest_pin_v1: PackagedStage1Kernel,
+    manifest_pin_v2_regalloc: PackagedStage1Kernel,
 }
 
 impl Stage1CutoverFixture {
@@ -482,10 +494,18 @@ impl Stage1CutoverFixture {
         let nssa_definit_src =
             fs::read_to_string(root.join("kernels/verify/tcb_nssa_definit_gate.nssa"))
                 .expect("read tcb_nssa_definit_gate.nssa");
+        let elf_pvh_src = fs::read_to_string(root.join("kernels/verify/tcb_elf_pvh_gate.nssa"))
+            .expect("read tcb_elf_pvh_gate.nssa");
+        let wx_seal_src = fs::read_to_string(root.join("kernels/verify/tcb_wx_seal_gate.nssa"))
+            .expect("read tcb_wx_seal_gate.nssa");
+        let manifest_pin_src =
+            fs::read_to_string(root.join("kernels/verify/tcb_manifest_pin_gate.nssa"))
+                .expect("read tcb_manifest_pin_gate.nssa");
 
-        // Compile all 5 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
+        // Compile all 8 Stage-1 TCB `.nssa` kernels to real native x86-64 machine bytes via
         // `noble-lower` (+ register-allocated v2 of `tcb_cic_policy_gate`,
-        // `tcb_lms_envelope_gate`, and `tcb_nssa_definit_gate` for live hot-swap!).
+        // `tcb_lms_envelope_gate`, `tcb_nssa_definit_gate`, `tcb_elf_pvh_gate`,
+        // `tcb_wx_seal_gate`, and `tcb_manifest_pin_gate` for live atomic W^X hot-swap!).
         let cic_v1_art = compile_store_world_ssa_to_linked_elf(
             &cic_src,
             Some(Stage1TcbRole::CicPolicyGate.default_symbol_name()),
@@ -526,6 +546,36 @@ impl Stage1CutoverFixture {
             Some(Stage1TcbRole::NssaDefInitGate.default_symbol_name()),
         )
         .expect("lower tcb_nssa_definit_gate regalloc x86-64");
+        let elf_pvh_v1_art = compile_store_world_ssa_to_linked_elf(
+            &elf_pvh_src,
+            Some(Stage1TcbRole::ElfPvhGate.default_symbol_name()),
+        )
+        .expect("lower tcb_elf_pvh_gate baseline x86-64");
+        let elf_pvh_v2_art = compile_store_world_ssa_regalloc(
+            &elf_pvh_src,
+            Some(Stage1TcbRole::ElfPvhGate.default_symbol_name()),
+        )
+        .expect("lower tcb_elf_pvh_gate regalloc x86-64");
+        let wx_seal_v1_art = compile_store_world_ssa_to_linked_elf(
+            &wx_seal_src,
+            Some(Stage1TcbRole::WxSealGate.default_symbol_name()),
+        )
+        .expect("lower tcb_wx_seal_gate baseline x86-64");
+        let wx_seal_v2_art = compile_store_world_ssa_regalloc(
+            &wx_seal_src,
+            Some(Stage1TcbRole::WxSealGate.default_symbol_name()),
+        )
+        .expect("lower tcb_wx_seal_gate regalloc x86-64");
+        let manifest_pin_v1_art = compile_store_world_ssa_to_linked_elf(
+            &manifest_pin_src,
+            Some(Stage1TcbRole::ManifestPinGate.default_symbol_name()),
+        )
+        .expect("lower tcb_manifest_pin_gate baseline x86-64");
+        let manifest_pin_v2_art = compile_store_world_ssa_regalloc(
+            &manifest_pin_src,
+            Some(Stage1TcbRole::ManifestPinGate.default_symbol_name()),
+        )
+        .expect("lower tcb_manifest_pin_gate regalloc x86-64");
 
         assert_ne!(
             cic_v1_art.linked_text_bytes, cic_v2_art.text_bytes,
@@ -538,6 +588,18 @@ impl Stage1CutoverFixture {
         assert_ne!(
             nssa_definit_v1_art.linked_text_bytes, nssa_definit_v2_art.text_bytes,
             "baseline vs regalloc NssaDefInitGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            elf_pvh_v1_art.linked_text_bytes, elf_pvh_v2_art.text_bytes,
+            "baseline vs regalloc ElfPvhGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            wx_seal_v1_art.linked_text_bytes, wx_seal_v2_art.text_bytes,
+            "baseline vs regalloc WxSealGate binaries must be distinct for live hot-swap"
+        );
+        assert_ne!(
+            manifest_pin_v1_art.linked_text_bytes, manifest_pin_v2_art.text_bytes,
+            "baseline vs regalloc ManifestPinGate binaries must be distinct for live hot-swap"
         );
 
         let (lean_bin, leanexport_bin) = find_lean_and_export_bins();
@@ -673,9 +735,63 @@ impl Stage1CutoverFixture {
                 nssa_definit_v2_art.text_bytes,
                 nssa_definit_v2_art.elf_bytes,
             ),
+            (
+                "Stage1ProofElfPvhV1",
+                Stage1TcbRole::ElfPvhGate,
+                Stage1TcbRole::ElfPvhGate.default_symbol_name(),
+                0x69u8,
+                elf_pvh_v1_art.static_stack_bound_bytes,
+                elf_pvh_v1_art.linked_text_bytes,
+                elf_pvh_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofElfPvhV2",
+                Stage1TcbRole::ElfPvhGate,
+                Stage1TcbRole::ElfPvhGate.default_symbol_name(),
+                0x6Au8,
+                elf_pvh_v2_art.static_stack_bound_bytes,
+                elf_pvh_v2_art.text_bytes,
+                elf_pvh_v2_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofWxSealV1",
+                Stage1TcbRole::WxSealGate,
+                Stage1TcbRole::WxSealGate.default_symbol_name(),
+                0x6Bu8,
+                wx_seal_v1_art.static_stack_bound_bytes,
+                wx_seal_v1_art.linked_text_bytes,
+                wx_seal_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofWxSealV2",
+                Stage1TcbRole::WxSealGate,
+                Stage1TcbRole::WxSealGate.default_symbol_name(),
+                0x6Cu8,
+                wx_seal_v2_art.static_stack_bound_bytes,
+                wx_seal_v2_art.text_bytes,
+                wx_seal_v2_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofManifestPinV1",
+                Stage1TcbRole::ManifestPinGate,
+                Stage1TcbRole::ManifestPinGate.default_symbol_name(),
+                0x6Du8,
+                manifest_pin_v1_art.static_stack_bound_bytes,
+                manifest_pin_v1_art.linked_text_bytes,
+                manifest_pin_v1_art.elf_bytes,
+            ),
+            (
+                "Stage1ProofManifestPinV2",
+                Stage1TcbRole::ManifestPinGate,
+                Stage1TcbRole::ManifestPinGate.default_symbol_name(),
+                0x6Eu8,
+                manifest_pin_v2_art.static_stack_bound_bytes,
+                manifest_pin_v2_art.text_bytes,
+                manifest_pin_v2_art.elf_bytes,
+            ),
         ];
 
-        // Compile all 8 code-bound Lean 4.35 proofs in parallel.
+        // Compile all 14 code-bound Lean 4.35 proofs in parallel.
         let mut built: Vec<PackagedStage1Kernel> = std::thread::scope(|scope| {
             let handles: Vec<_> = specs
                 .into_iter()
@@ -740,6 +856,7 @@ impl Stage1CutoverFixture {
                             PackagedStage1Kernel {
                                 role,
                                 symbol_name: sym_name,
+                                stack_bound_bytes: stack_bound,
                                 exec_bytes,
                                 npkg_bytes,
                                 nld1_bytes,
@@ -756,6 +873,12 @@ impl Stage1CutoverFixture {
 
         let _ = fs::remove_dir_all(&work_dir);
 
+        let manifest_pin_v2_regalloc = built.pop().expect("manifest_pin_v2_regalloc");
+        let manifest_pin_v1 = built.pop().expect("manifest_pin_v1");
+        let wx_seal_v2_regalloc = built.pop().expect("wx_seal_v2_regalloc");
+        let wx_seal_v1 = built.pop().expect("wx_seal_v1");
+        let elf_pvh_v2_regalloc = built.pop().expect("elf_pvh_v2_regalloc");
+        let elf_pvh_v1 = built.pop().expect("elf_pvh_v1");
         let nssa_definit_v2_regalloc = built.pop().expect("nssa_definit_v2_regalloc");
         let nssa_definit_v1 = built.pop().expect("nssa_definit_v1");
         let lms_env_v2_regalloc = built.pop().expect("lms_env_v2_regalloc");
@@ -777,6 +900,12 @@ impl Stage1CutoverFixture {
             lms_env_v2_regalloc,
             nssa_definit_v1,
             nssa_definit_v2_regalloc,
+            elf_pvh_v1,
+            elf_pvh_v2_regalloc,
+            wx_seal_v1,
+            wx_seal_v2_regalloc,
+            manifest_pin_v1,
+            manifest_pin_v2_regalloc,
         }
     }
 }
@@ -1815,10 +1944,980 @@ fn verify_all_nssa_definit_gate_vectors<P: Stage1SealedExec4ArgPort>(
     vectors.len() + raw_cases.len()
 }
 
+#[derive(Clone, Copy)]
+struct Elf64PhdrSpec {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+}
+
+fn build_static_pvh_elf64(
+    e_type: u16,
+    e_machine: u16,
+    e_entry: u64,
+    e_phoff: u64,
+    phdrs: &[Elf64PhdrSpec],
+    total_len: usize,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; total_len];
+    if buf.len() >= 64 {
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+        buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        write_u32_le(&mut buf, 20, 1); // e_version
+        write_u64_le(&mut buf, 24, e_entry);
+        write_u64_le(&mut buf, 32, e_phoff);
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&u16::try_from(phdrs.len()).expect("phnum u16").to_le_bytes());
+    }
+    if let Ok(ph_base) = usize::try_from(e_phoff) {
+        for (i, p) in phdrs.iter().enumerate() {
+            if let Some(off) = ph_base.checked_add(i * 56) {
+                if off.checked_add(56).is_some_and(|e| e <= buf.len()) {
+                    write_u32_le(&mut buf, off, p.p_type);
+                    write_u32_le(&mut buf, off + 4, p.p_flags);
+                    write_u64_le(&mut buf, off + 8, p.p_offset);
+                    write_u64_le(&mut buf, off + 16, p.p_vaddr);
+                    write_u64_le(&mut buf, off + 24, p.p_paddr);
+                    write_u64_le(&mut buf, off + 32, p.p_filesz);
+                    write_u64_le(&mut buf, off + 40, p.p_memsz);
+                }
+            }
+        }
+    }
+    buf
+}
+
+fn valid_static_pvh_elf64() -> Vec<u8> {
+    let phdrs = [
+        Elf64PhdrSpec {
+            p_type: 1,  // PT_LOAD
+            p_flags: 5, // PF_R | PF_X
+            p_offset: 256,
+            p_vaddr: 0x0010_0000,
+            p_paddr: 0x0010_0000,
+            p_filesz: 128,
+            p_memsz: 0x1000,
+        },
+        Elf64PhdrSpec {
+            p_type: 1,  // PT_LOAD
+            p_flags: 6, // PF_R | PF_W
+            p_offset: 384,
+            p_vaddr: 0x0010_2000,
+            p_paddr: 0x0010_2000,
+            p_filesz: 64,
+            p_memsz: 0x1000,
+        },
+    ];
+    build_static_pvh_elf64(2, 62, 0x0010_0000, 64, &phdrs, 512)
+}
+
+fn verify_all_elf_pvh_gate_vectors<P: Stage1SealedExec4ArgPort>(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &P,
+) -> usize {
+    let mut vectors: Vec<(&'static str, Vec<u8>, Stage1ElfPvhSummary)> = Vec::new();
+
+    // Positive: x86_64, aarch64, riscv64 valid static-PVH ELF64.
+    let valid_x86 = valid_static_pvh_elf64();
+    vectors.push((
+        "valid x86_64 2-segment static-PVH ELF64",
+        valid_x86.clone(),
+        Stage1ElfPvhSummary {
+            status: 0,
+            pt_load_count: 2,
+            rx_load_count: 1,
+            entry_vaddr: 0x0010_0000,
+        },
+    ));
+    let mut valid_arm = valid_x86.clone();
+    valid_arm[18..20].copy_from_slice(&183u16.to_le_bytes());
+    vectors.push((
+        "valid aarch64 static-PVH ELF64",
+        valid_arm,
+        Stage1ElfPvhSummary {
+            status: 0,
+            pt_load_count: 2,
+            rx_load_count: 1,
+            entry_vaddr: 0x0010_0000,
+        },
+    ));
+    let mut valid_rv = valid_x86.clone();
+    valid_rv[18..20].copy_from_slice(&243u16.to_le_bytes());
+    vectors.push((
+        "valid riscv64 static-PVH ELF64",
+        valid_rv,
+        Stage1ElfPvhSummary {
+            status: 0,
+            pt_load_count: 2,
+            rx_load_count: 1,
+            entry_vaddr: 0x0010_0000,
+        },
+    ));
+
+    let err_sum = |status: i64| Stage1ElfPvhSummary {
+        status,
+        pt_load_count: 0,
+        rx_load_count: 0,
+        entry_vaddr: 0,
+    };
+
+    // Error 1: truncated (< 64 B).
+    vectors.push(("truncated 63 B", vec![0u8; 63], err_sum(1)));
+
+    // Error 2: bad ELF magic.
+    let mut bad_magic = valid_x86.clone();
+    bad_magic[0] = b'X';
+    vectors.push(("bad ELF magic", bad_magic, err_sum(2)));
+
+    // Error 3: bad EI_CLASS (ELF32).
+    let mut bad_class = valid_x86.clone();
+    bad_class[4] = 1;
+    vectors.push(("bad EI_CLASS=1", bad_class, err_sum(3)));
+
+    // Error 4: ET_DYN rejected (must be ET_EXEC=2).
+    let mut bad_dyn = valid_x86.clone();
+    bad_dyn[16..18].copy_from_slice(&3u16.to_le_bytes());
+    vectors.push(("ET_DYN rejected", bad_dyn, err_sum(4)));
+
+    // Error 5: unsupported e_machine.
+    let mut bad_mach = valid_x86.clone();
+    bad_mach[18..20].copy_from_slice(&40u16.to_le_bytes());
+    vectors.push(("unsupported e_machine=40", bad_mach, err_sum(5)));
+
+    // Error 6: bad e_ehsize.
+    let mut bad_eh = valid_x86.clone();
+    bad_eh[52..54].copy_from_slice(&52u16.to_le_bytes());
+    vectors.push(("bad e_ehsize=52", bad_eh, err_sum(6)));
+
+    // Error 7: e_phnum == 0 and e_phnum == 17.
+    let mut bad_ph0 = valid_x86.clone();
+    bad_ph0[56..58].copy_from_slice(&0u16.to_le_bytes());
+    vectors.push(("e_phnum=0", bad_ph0, err_sum(7)));
+    let mut bad_ph17 = valid_x86.clone();
+    bad_ph17[56..58].copy_from_slice(&17u16.to_le_bytes());
+    vectors.push(("e_phnum=17", bad_ph17, err_sum(7)));
+
+    // Error 8: PHDR table out of bounds.
+    let mut bad_phoff = valid_x86.clone();
+    write_u64_le(&mut bad_phoff, 32, 480);
+    vectors.push(("e_phoff OOB", bad_phoff, err_sum(8)));
+
+    // Error 9: forbidden PT_DYNAMIC (2) / PT_INTERP (3).
+    let dyn_phdr = build_static_pvh_elf64(
+        2,
+        62,
+        0x0010_0000,
+        64,
+        &[Elf64PhdrSpec {
+            p_type: 2,
+            p_flags: 4,
+            p_offset: 256,
+            p_vaddr: 0x0010_0000,
+            p_paddr: 0x0010_0000,
+            p_filesz: 32,
+            p_memsz: 32,
+        }],
+        512,
+    );
+    vectors.push(("forbidden PT_DYNAMIC", dyn_phdr, err_sum(9)));
+
+    // Error 10: p_filesz > p_memsz.
+    let bad_ext = build_static_pvh_elf64(
+        2,
+        62,
+        0x0010_0000,
+        64,
+        &[Elf64PhdrSpec {
+            p_type: 1,
+            p_flags: 5,
+            p_offset: 256,
+            p_vaddr: 0x0010_0000,
+            p_paddr: 0x0010_0000,
+            p_filesz: 128,
+            p_memsz: 64,
+        }],
+        512,
+    );
+    vectors.push(("PT_LOAD filesz > memsz", bad_ext, err_sum(10)));
+
+    // Error 11: W^X violation (PF_R | PF_W | PF_X = 7).
+    let bad_wx = build_static_pvh_elf64(
+        2,
+        62,
+        0x0010_0000,
+        64,
+        &[Elf64PhdrSpec {
+            p_type: 1,
+            p_flags: 7,
+            p_offset: 256,
+            p_vaddr: 0x0010_0000,
+            p_paddr: 0x0010_0000,
+            p_filesz: 64,
+            p_memsz: 0x1000,
+        }],
+        512,
+    );
+    vectors.push(("PT_LOAD W+X violation", bad_wx, err_sum(11)));
+
+    // Error 12: identity-mapping violation (p_paddr != p_vaddr, Invariant #8).
+    let bad_id = build_static_pvh_elf64(
+        2,
+        62,
+        0x0010_0000,
+        64,
+        &[Elf64PhdrSpec {
+            p_type: 1,
+            p_flags: 5,
+            p_offset: 256,
+            p_vaddr: 0x0010_0000,
+            p_paddr: 0x0020_0000,
+            p_filesz: 64,
+            p_memsz: 0x1000,
+        }],
+        512,
+    );
+    vectors.push(("PT_LOAD p_paddr != p_vaddr", bad_id, err_sum(12)));
+
+    // Error 13: pairwise physical overlap (Invariant #8).
+    let bad_ovl = build_static_pvh_elf64(
+        2,
+        62,
+        0x0010_0000,
+        64,
+        &[
+            Elf64PhdrSpec {
+                p_type: 1,
+                p_flags: 5,
+                p_offset: 256,
+                p_vaddr: 0x0010_0000,
+                p_paddr: 0x0010_0000,
+                p_filesz: 64,
+                p_memsz: 0x2000,
+            },
+            Elf64PhdrSpec {
+                p_type: 1,
+                p_flags: 6,
+                p_offset: 320,
+                p_vaddr: 0x0010_1000,
+                p_paddr: 0x0010_1000,
+                p_filesz: 64,
+                p_memsz: 0x1000,
+            },
+        ],
+        512,
+    );
+    vectors.push(("PT_LOAD pairwise physical overlap", bad_ovl, err_sum(13)));
+
+    // Error 14: missing executable PF_X PT_LOAD segment.
+    let no_rx = build_static_pvh_elf64(
+        2,
+        62,
+        0x0010_0000,
+        64,
+        &[Elf64PhdrSpec {
+            p_type: 1,
+            p_flags: 6,
+            p_offset: 256,
+            p_vaddr: 0x0010_0000,
+            p_paddr: 0x0010_0000,
+            p_filesz: 64,
+            p_memsz: 0x1000,
+        }],
+        512,
+    );
+    vectors.push(("zero PF_X PT_LOAD", no_rx, err_sum(14)));
+
+    for (label, elf_bytes, expected) in &vectors {
+        let actual = registry
+            .dispatch_stage1_elf_pvh_gate(port, elf_bytes)
+            .unwrap_or_else(|e| {
+                panic!("live sealed RX dispatch_stage1_elf_pvh_gate ({label}): {e}")
+            });
+        assert_eq!(
+            actual, *expected,
+            "ElfPvhGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Oversized input (> 4096 B) fails closed before invoking sealed RX code.
+    let too_big = vec![0u8; 4097];
+    let err = registry
+        .dispatch_stage1_elf_pvh_gate(port, &too_big)
+        .expect_err("oversized ELF image must fail closed");
+    assert_eq!(err.code, E_STAGE1_TCB_INPUT_TOO_LARGE);
+
+    vectors.len() + 1
+}
+
+fn valid_wx_seal_input_stage_rw() -> Stage1WxSealInput {
+    Stage1WxSealInput {
+        cur_state: STAGE1_WX_STATE_UNMAPPED,
+        next_state: STAGE1_WX_STATE_STAGED_RW,
+        has_seal_permit: 0,
+        has_tlb_flush_witness: 0,
+        has_icache_flush_witness: 0,
+        prot_flags: STAGE1_WX_PROT_RW,
+        page_addr: 0x0040_0000,
+        region_len: 8192,
+        sym_off: 64,
+        sym_len: 512,
+        expected_rx_digest: [0u8; 32],
+        actual_rx_digest: [0u8; 32],
+    }
+}
+
+fn valid_wx_seal_input_rx_clean() -> Stage1WxSealInput {
+    let digest = [0x5Au8; 32];
+    Stage1WxSealInput {
+        cur_state: STAGE1_WX_STATE_STAGED_RW,
+        next_state: STAGE1_WX_STATE_RX_CLEAN,
+        has_seal_permit: 1,
+        has_tlb_flush_witness: 0,
+        has_icache_flush_witness: 1,
+        prot_flags: STAGE1_WX_PROT_RX,
+        page_addr: 0x0040_0000,
+        region_len: 8192,
+        sym_off: 64,
+        sym_len: 512,
+        expected_rx_digest: digest,
+        actual_rx_digest: digest,
+    }
+}
+
+fn valid_wx_seal_input_revoke() -> Stage1WxSealInput {
+    Stage1WxSealInput {
+        cur_state: STAGE1_WX_STATE_RX_CLEAN,
+        next_state: STAGE1_WX_STATE_REVOKED,
+        has_seal_permit: 0,
+        has_tlb_flush_witness: 1,
+        has_icache_flush_witness: 0,
+        prot_flags: STAGE1_WX_PROT_NONE,
+        page_addr: 0x0040_0000,
+        region_len: 8192,
+        sym_off: 64,
+        sym_len: 512,
+        expected_rx_digest: [0u8; 32],
+        actual_rx_digest: [0u8; 32],
+    }
+}
+
+fn reference_wx_seal_gate(input: &Stage1WxSealInput) -> Stage1WxSealSummary {
+    let err = |status: i64| Stage1WxSealSummary {
+        status,
+        next_state: 0,
+        region_pages: 0,
+        sym_end: 0,
+    };
+    let is_wx_both = (input.prot_flags & 6) == 6;
+    let prot_unknown = input.prot_flags > 7;
+    let rw_with_x = input.next_state == STAGE1_WX_STATE_STAGED_RW && (input.prot_flags & 4) != 0;
+    let rx_with_w = input.next_state == STAGE1_WX_STATE_RX_CLEAN && (input.prot_flags & 2) != 0;
+    let rev_with_prot = input.next_state == STAGE1_WX_STATE_REVOKED && input.prot_flags != 0;
+    if is_wx_both || prot_unknown || rw_with_x || rx_with_w || rev_with_prot {
+        return err(2);
+    }
+    if input.cur_state > 3 || input.next_state > 3 {
+        return err(3);
+    }
+    if input.cur_state == STAGE1_WX_STATE_REVOKED {
+        return err(4);
+    }
+    let legal = matches!(
+        (input.cur_state, input.next_state),
+        (STAGE1_WX_STATE_UNMAPPED, STAGE1_WX_STATE_STAGED_RW)
+            | (STAGE1_WX_STATE_STAGED_RW, STAGE1_WX_STATE_RX_CLEAN)
+            | (STAGE1_WX_STATE_RX_CLEAN, STAGE1_WX_STATE_REVOKED)
+    );
+    if !legal {
+        return err(5);
+    }
+    if input.has_seal_permit > 1
+        || (input.cur_state == STAGE1_WX_STATE_STAGED_RW
+            && input.next_state == STAGE1_WX_STATE_RX_CLEAN
+            && input.has_seal_permit != 1)
+    {
+        return err(6);
+    }
+    if input.has_icache_flush_witness > 1
+        || (input.cur_state == STAGE1_WX_STATE_STAGED_RW
+            && input.next_state == STAGE1_WX_STATE_RX_CLEAN
+            && input.has_icache_flush_witness != 1)
+    {
+        return err(7);
+    }
+    if input.has_tlb_flush_witness > 1
+        || (input.cur_state == STAGE1_WX_STATE_RX_CLEAN
+            && input.next_state == STAGE1_WX_STATE_REVOKED
+            && input.has_tlb_flush_witness != 1)
+    {
+        return err(8);
+    }
+    if input.page_addr == 0 || (input.page_addr & 4095) != 0 {
+        return err(9);
+    }
+    if input.region_len == 0
+        || (input.region_len & 4095) != 0
+        || input.region_len > STAGE1_WX_MAX_REGION_BYTES
+        || input.page_addr.checked_add(input.region_len).is_none()
+    {
+        return err(10);
+    }
+    let Some(sym_end) = input.sym_off.checked_add(input.sym_len) else {
+        return err(11);
+    };
+    if input.sym_len == 0 || sym_end > input.region_len {
+        return err(11);
+    }
+    if input.next_state == STAGE1_WX_STATE_RX_CLEAN
+        && (input.expected_rx_digest == [0u8; 32]
+            || input.expected_rx_digest != input.actual_rx_digest)
+    {
+        return err(12);
+    }
+    Stage1WxSealSummary {
+        status: 0,
+        next_state: u64::from(input.next_state),
+        region_pages: input.region_len >> 12,
+        sym_end,
+    }
+}
+
+fn verify_all_wx_seal_gate_vectors<P: Stage1SealedExec4ArgPort>(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &P,
+) -> usize {
+    let mut vectors: Vec<(&'static str, Stage1WxSealInput, i64)> = Vec::new();
+
+    // Positive legal transitions: 0->1 (Unmapped->StagedRw), 1->2 (StagedRw->RxClean), 2->3 (RxClean->Revoked).
+    vectors.push((
+        "valid 0->1 Unmapped->StagedRw",
+        valid_wx_seal_input_stage_rw(),
+        0,
+    ));
+    vectors.push((
+        "valid 1->2 StagedRw->RxClean",
+        valid_wx_seal_input_rx_clean(),
+        0,
+    ));
+    vectors.push((
+        "valid 2->3 RxClean->Revoked",
+        valid_wx_seal_input_revoke(),
+        0,
+    ));
+    let mut max_region = valid_wx_seal_input_rx_clean();
+    max_region.region_len = STAGE1_WX_MAX_REGION_BYTES;
+    max_region.sym_off = STAGE1_WX_MAX_REGION_BYTES - 4096;
+    max_region.sym_len = 4096;
+    vectors.push(("valid 1->2 max 16MiB exact boundary", max_region, 0));
+
+    // Error 2: W+X (WX=6, RWX=7), unknown prot_flags (8), X on StagedRw, W on RxClean, non-zero on Revoked.
+    for (label, mut v, prot) in [
+        (
+            "W+X (WX=6) forbidden",
+            valid_wx_seal_input_rx_clean(),
+            STAGE1_WX_PROT_WX,
+        ),
+        (
+            "W+X (RWX=7) forbidden",
+            valid_wx_seal_input_rx_clean(),
+            STAGE1_WX_PROT_RWX,
+        ),
+        ("unknown prot_flags=8", valid_wx_seal_input_stage_rw(), 8u32),
+        (
+            "X bit on StagedRw",
+            valid_wx_seal_input_stage_rw(),
+            STAGE1_WX_PROT_RX,
+        ),
+        (
+            "W bit on RxClean",
+            valid_wx_seal_input_rx_clean(),
+            STAGE1_WX_PROT_RW,
+        ),
+        (
+            "non-zero prot on Revoked",
+            valid_wx_seal_input_revoke(),
+            1u32,
+        ),
+    ] {
+        v.prot_flags = prot;
+        vectors.push((label, v, 2));
+    }
+
+    // Error 3: invalid state encoding (> 3).
+    let mut bad_cur = valid_wx_seal_input_stage_rw();
+    bad_cur.cur_state = 4;
+    vectors.push(("invalid cur_state=4", bad_cur, 3));
+    let mut bad_next = valid_wx_seal_input_stage_rw();
+    bad_next.next_state = 9;
+    bad_next.prot_flags = 0;
+    vectors.push(("invalid next_state=9", bad_next, 3));
+
+    // Error 4: forbidden resurrection from Revoked (3 -> 0, 1, 2, 3).
+    for (label, target, prot) in [
+        (
+            "resurrect Revoked->Unmapped",
+            STAGE1_WX_STATE_UNMAPPED,
+            STAGE1_WX_PROT_NONE,
+        ),
+        (
+            "resurrect Revoked->StagedRw",
+            STAGE1_WX_STATE_STAGED_RW,
+            STAGE1_WX_PROT_RW,
+        ),
+        (
+            "resurrect Revoked->RxClean",
+            STAGE1_WX_STATE_RX_CLEAN,
+            STAGE1_WX_PROT_RX,
+        ),
+        (
+            "resurrect Revoked->Revoked",
+            STAGE1_WX_STATE_REVOKED,
+            STAGE1_WX_PROT_NONE,
+        ),
+    ] {
+        let mut v = valid_wx_seal_input_rx_clean();
+        v.cur_state = STAGE1_WX_STATE_REVOKED;
+        v.next_state = target;
+        v.prot_flags = prot;
+        vectors.push((label, v, 4));
+    }
+
+    // Error 5: illegal transitions including StagedRw->Revoked shortcut, Unmapped->RxClean, RxClean->StagedRw.
+    for (label, cur, next, prot) in [
+        (
+            "StagedRw->Revoked shortcut",
+            STAGE1_WX_STATE_STAGED_RW,
+            STAGE1_WX_STATE_REVOKED,
+            STAGE1_WX_PROT_NONE,
+        ),
+        (
+            "Unmapped->RxClean skip",
+            STAGE1_WX_STATE_UNMAPPED,
+            STAGE1_WX_STATE_RX_CLEAN,
+            STAGE1_WX_PROT_RX,
+        ),
+        (
+            "Unmapped->Revoked skip",
+            STAGE1_WX_STATE_UNMAPPED,
+            STAGE1_WX_STATE_REVOKED,
+            STAGE1_WX_PROT_NONE,
+        ),
+        (
+            "RxClean->StagedRw downgrade",
+            STAGE1_WX_STATE_RX_CLEAN,
+            STAGE1_WX_STATE_STAGED_RW,
+            STAGE1_WX_PROT_RW,
+        ),
+        (
+            "StagedRw->StagedRw self",
+            STAGE1_WX_STATE_STAGED_RW,
+            STAGE1_WX_STATE_STAGED_RW,
+            STAGE1_WX_PROT_RW,
+        ),
+        (
+            "RxClean->RxClean self",
+            STAGE1_WX_STATE_RX_CLEAN,
+            STAGE1_WX_STATE_RX_CLEAN,
+            STAGE1_WX_PROT_RX,
+        ),
+    ] {
+        let mut v = valid_wx_seal_input_rx_clean();
+        v.cur_state = cur;
+        v.next_state = next;
+        v.prot_flags = prot;
+        vectors.push((label, v, 5));
+    }
+
+    // Error 6: missing seal permit on StagedRw->RxClean or non-boolean > 1.
+    let mut no_permit = valid_wx_seal_input_rx_clean();
+    no_permit.has_seal_permit = 0;
+    vectors.push(("missing seal permit on 1->2", no_permit, 6));
+    let mut bad_permit = valid_wx_seal_input_stage_rw();
+    bad_permit.has_seal_permit = 2;
+    vectors.push(("invalid seal permit=2", bad_permit, 6));
+
+    // Error 7: missing icache flush witness on StagedRw->RxClean or non-boolean > 1.
+    let mut no_icache = valid_wx_seal_input_rx_clean();
+    no_icache.has_icache_flush_witness = 0;
+    vectors.push(("missing icache flush witness on 1->2", no_icache, 7));
+
+    // Error 8: missing TLB flush witness on RxClean->Revoked or non-boolean > 1.
+    let mut no_tlb = valid_wx_seal_input_revoke();
+    no_tlb.has_tlb_flush_witness = 0;
+    vectors.push(("missing TLB flush witness on 2->3", no_tlb, 8));
+
+    // Error 9: invalid page_addr (0 or unaligned).
+    let mut zero_addr = valid_wx_seal_input_rx_clean();
+    zero_addr.page_addr = 0;
+    vectors.push(("zero page_addr", zero_addr, 9));
+    let mut unaligned_addr = valid_wx_seal_input_rx_clean();
+    unaligned_addr.page_addr = 0x0040_0001;
+    vectors.push(("unaligned page_addr", unaligned_addr, 9));
+
+    // Error 10: invalid region_len (0, unaligned, > 16 MiB, page_addr + region_len overflow).
+    let mut zero_len = valid_wx_seal_input_rx_clean();
+    zero_len.region_len = 0;
+    vectors.push(("zero region_len", zero_len, 10));
+    let mut unaligned_len = valid_wx_seal_input_rx_clean();
+    unaligned_len.region_len = 4097;
+    vectors.push(("unaligned region_len", unaligned_len, 10));
+    let mut over_16m = valid_wx_seal_input_rx_clean();
+    over_16m.region_len = STAGE1_WX_MAX_REGION_BYTES + 4096;
+    vectors.push(("region_len > 16 MiB", over_16m, 10));
+    let mut addr_ovf = valid_wx_seal_input_rx_clean();
+    addr_ovf.page_addr = u64::MAX - 4095;
+    addr_ovf.region_len = 8192;
+    vectors.push(("page_addr + region_len u64 overflow", addr_ovf, 10));
+
+    // Error 11: invalid symbol bounds (sym_len == 0, sym_off + sym_len overflow, > region_len).
+    let mut zero_sym = valid_wx_seal_input_rx_clean();
+    zero_sym.sym_len = 0;
+    vectors.push(("zero sym_len", zero_sym, 11));
+    let mut oob_sym = valid_wx_seal_input_rx_clean();
+    oob_sym.sym_off = 8000;
+    oob_sym.sym_len = 512;
+    vectors.push(("sym_off + sym_len > region_len", oob_sym, 11));
+    let mut ovf_sym = valid_wx_seal_input_rx_clean();
+    ovf_sym.sym_off = u64::MAX - 15;
+    ovf_sym.sym_len = 32;
+    vectors.push(("sym_off + sym_len u64 overflow", ovf_sym, 11));
+
+    // Error 12: RxClean digest failure (zero digest or 1-bit flip in each u64 word).
+    let mut zero_dig = valid_wx_seal_input_rx_clean();
+    zero_dig.expected_rx_digest = [0u8; 32];
+    zero_dig.actual_rx_digest = [0u8; 32];
+    vectors.push(("zero RxClean expected_rx_digest", zero_dig, 12));
+    for byte_idx in [0usize, 8, 16, 31] {
+        let mut mismatch = valid_wx_seal_input_rx_clean();
+        mismatch.actual_rx_digest[byte_idx] ^= 0x01;
+        vectors.push(("RxClean digest 1-bit mismatch", mismatch, 12));
+    }
+
+    for (label, input, expected_status) in &vectors {
+        let expected = reference_wx_seal_gate(input);
+        assert_eq!(
+            expected.status, *expected_status,
+            "reference WxSealGate sanity: {label}"
+        );
+        let actual = registry
+            .dispatch_stage1_wx_seal_gate(port, input)
+            .unwrap_or_else(|e| {
+                panic!("live sealed RX dispatch_stage1_wx_seal_gate ({label}): {e}")
+            });
+        assert_eq!(
+            actual, expected,
+            "WxSealGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw StoreWorld ABI controls: in_len out of bounds (127, 513, -1 -> 1) and max valid 512 (-> 0).
+    let raw_frame = encode_stage1_wx_seal(&valid_wx_seal_input_rx_clean());
+    let raw_cases: &[(&str, i64, i64, u64, u64, u64)] = &[
+        ("short in_len=127", 127, 1, 0, 0, 0),
+        ("oversized in_len=513", 513, 1, 0, 0, 0),
+        ("negative in_len=-1", -1, 1, 0, 0, 0),
+        ("max valid in_len=512", 512, 0, 2, 2, 576),
+    ];
+    for &(label, in_len, exp_rc, exp_next, exp_pages, exp_end) in raw_cases {
+        let mut out = [0u8; 512];
+        let mut inp = [0u8; 512];
+        inp[..128].copy_from_slice(&raw_frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len,
+            arg: 0,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::WxSealGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw WxSealGate call ({label}): {e}"));
+        assert_eq!(rc, exp_rc, "raw WxSealGate status mismatch ({label})");
+        assert_eq!(
+            u64::from_le_bytes(out[0..8].try_into().expect("8B next_state")),
+            exp_next,
+            "raw WxSealGate next_state mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().expect("8B pages")),
+            exp_pages,
+            "raw WxSealGate region_pages mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[16..24].try_into().expect("8B sym_end")),
+            exp_end,
+            "raw WxSealGate sym_end mismatch ({label})"
+        );
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
+fn valid_manifest_pin_input(
+    isa: u64,
+    entry_count: u64,
+    strict_order: u64,
+) -> Stage1ManifestPinInput {
+    let mut prev = [0x10u8; 32];
+    let mut cur = [0x10u8; 32];
+    prev[31] = 0x10;
+    cur[31] = 0x11;
+    Stage1ManifestPinInput {
+        schema_version: STAGE1_MANIFEST_PIN_SCHEMA_V2,
+        host_isa_id: isa,
+        pkg_isa_id: isa,
+        entry_count,
+        require_strict_order: strict_order,
+        prev_key_hash: prev,
+        cur_key_hash: cur,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        abi_id: [0x33u8; 32],
+        artifact_blake3: [0x44u8; 32],
+    }
+}
+
+fn reference_manifest_pin_gate(input: &Stage1ManifestPinInput) -> Stage1ManifestPinSummary {
+    let err = |status: i64| Stage1ManifestPinSummary {
+        status,
+        entry_count: 0,
+        host_isa_id: 0,
+        verified_flag: 0,
+    };
+    if input.schema_version != STAGE1_MANIFEST_PIN_SCHEMA_V2 {
+        return err(2);
+    }
+    if !(1..=3).contains(&input.host_isa_id) {
+        return err(3);
+    }
+    if input.pkg_isa_id != input.host_isa_id {
+        return err(4);
+    }
+    if !(1..=STAGE1_MANIFEST_MAX_ENTRIES).contains(&input.entry_count) {
+        return err(5);
+    }
+    if input.spec_id == [0u8; 32] {
+        return err(6);
+    }
+    if input.contract_id == [0u8; 32] {
+        return err(7);
+    }
+    if input.abi_id == [0u8; 32] {
+        return err(8);
+    }
+    if input.artifact_blake3 == [0u8; 32] {
+        return err(9);
+    }
+    if input.require_strict_order > 1
+        || (input.require_strict_order == 1 && !(input.prev_key_hash < input.cur_key_hash))
+    {
+        return err(10);
+    }
+    Stage1ManifestPinSummary {
+        status: 0,
+        entry_count: input.entry_count,
+        host_isa_id: input.host_isa_id,
+        verified_flag: 1,
+    }
+}
+
+fn verify_all_manifest_pin_gate_vectors<P: Stage1SealedExec4ArgPort>(
+    registry: &Stage1SelfHostedTcbRegistry,
+    port: &P,
+) -> usize {
+    let mut vectors: Vec<(&'static str, Stage1ManifestPinInput, i64)> = Vec::new();
+
+    // Positive: all 3 ISAs, entry bounds 1 & 64, require_strict_order=0 and =1, endianness trap.
+    vectors.push((
+        "valid x86_64 count=1 strict=0",
+        valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 1, 0),
+        0,
+    ));
+    vectors.push((
+        "valid x86_64 count=8 strict=1 byte31 asc",
+        valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 8, 1),
+        0,
+    ));
+    vectors.push((
+        "valid aarch64 count=64 strict=1",
+        valid_manifest_pin_input(STAGE1_MANIFEST_ISA_AARCH64, STAGE1_MANIFEST_MAX_ENTRIES, 1),
+        0,
+    ));
+    vectors.push((
+        "valid riscv64 count=12 strict=1",
+        valid_manifest_pin_input(STAGE1_MANIFEST_ISA_RISCV64, 12, 1),
+        0,
+    ));
+
+    // Endianness trap: prev=[0x01, 0xFF, 0..] < cur=[0x02, 0x00, 0..] lexicographically!
+    let mut endian_asc = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1);
+    endian_asc.prev_key_hash = [0u8; 32];
+    endian_asc.prev_key_hash[0] = 0x01;
+    endian_asc.prev_key_hash[1] = 0xFF;
+    endian_asc.cur_key_hash = [0u8; 32];
+    endian_asc.cur_key_hash[0] = 0x02;
+    endian_asc.cur_key_hash[1] = 0x00;
+    vectors.push(("valid endianness trap [01,FF] < [02,00]", endian_asc, 0));
+
+    // High-bit unsigned byte trap: prev[0]=0x7F < cur[0]=0x80!
+    let mut msb_asc = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1);
+    msb_asc.prev_key_hash = [0x7Fu8; 32];
+    msb_asc.cur_key_hash = [0x80u8; 32];
+    vectors.push(("valid unsigned byte 0x7F < 0x80", msb_asc, 0));
+
+    // Strict order disabled allows equal keys (first entry in manifest).
+    let mut first_entry_eq = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 1, 0);
+    first_entry_eq.prev_key_hash = [0xAAu8; 32];
+    first_entry_eq.cur_key_hash = [0xAAu8; 32];
+    vectors.push((
+        "valid first entry require_strict_order=0 equal keys",
+        first_entry_eq,
+        0,
+    ));
+
+    // Error 2: bad schema_version (0, 1, 3).
+    for bad_ver in [0u64, 1, 3, u64::MAX] {
+        let mut v = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1);
+        v.schema_version = bad_ver;
+        vectors.push(("bad schema_version", v, 2));
+    }
+
+    // Error 3: invalid host_isa_id (0, 4, u64::MAX).
+    for bad_isa in [0u64, 4, u64::MAX] {
+        let mut v = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1);
+        v.host_isa_id = bad_isa;
+        v.pkg_isa_id = bad_isa;
+        vectors.push(("invalid host_isa_id", v, 3));
+    }
+
+    // Error 4: host_isa_id != pkg_isa_id (cross-ISA mismatch).
+    let mut cross_isa = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1);
+    cross_isa.pkg_isa_id = STAGE1_MANIFEST_ISA_AARCH64;
+    vectors.push(("cross-ISA x86_64 vs aarch64", cross_isa, 4));
+
+    // Error 5: invalid entry_count (0, 65, u64::MAX).
+    for bad_cnt in [0u64, 65, u64::MAX] {
+        let mut v = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1);
+        v.entry_count = bad_cnt;
+        vectors.push(("invalid entry_count", v, 5));
+    }
+
+    // Error 6..=9: zero 4-layer identity digests.
+    let mut zero_spec = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1);
+    zero_spec.spec_id = [0u8; 32];
+    vectors.push(("zero spec_id", zero_spec, 6));
+
+    let mut zero_contract = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1);
+    zero_contract.contract_id = [0u8; 32];
+    vectors.push(("zero contract_id", zero_contract, 7));
+
+    let mut zero_abi = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1);
+    zero_abi.abi_id = [0u8; 32];
+    vectors.push(("zero abi_id", zero_abi, 8));
+
+    let mut zero_art = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1);
+    zero_art.artifact_blake3 = [0u8; 32];
+    vectors.push(("zero artifact_blake3", zero_art, 9));
+
+    // Error 10: duplicate key, descending key, endianness descending trap, or require_strict_order > 1.
+    let mut dup_key = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1);
+    dup_key.cur_key_hash = dup_key.prev_key_hash;
+    vectors.push(("duplicate key under strict order", dup_key, 10));
+
+    let mut desc_byte31 = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1);
+    desc_byte31.prev_key_hash[31] = 0x12;
+    desc_byte31.cur_key_hash[31] = 0x11;
+    vectors.push(("descending byte31 under strict order", desc_byte31, 10));
+
+    let mut endian_desc = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1);
+    endian_desc.prev_key_hash = [0u8; 32];
+    endian_desc.prev_key_hash[0] = 0x02;
+    endian_desc.prev_key_hash[1] = 0x00;
+    endian_desc.cur_key_hash = [0u8; 32];
+    endian_desc.cur_key_hash[0] = 0x01;
+    endian_desc.cur_key_hash[1] = 0xFF;
+    vectors.push((
+        "descending endianness trap [02,00] > [01,FF]",
+        endian_desc,
+        10,
+    ));
+
+    let mut bad_order_flag = valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 2);
+    bad_order_flag.require_strict_order = 2;
+    vectors.push(("invalid require_strict_order=2", bad_order_flag, 10));
+
+    for (label, input, expected_status) in &vectors {
+        let expected = reference_manifest_pin_gate(input);
+        assert_eq!(
+            expected.status, *expected_status,
+            "reference ManifestPinGate sanity: {label}"
+        );
+        let actual = registry
+            .dispatch_stage1_manifest_pin_gate(port, input)
+            .unwrap_or_else(|e| {
+                panic!("live sealed RX dispatch_stage1_manifest_pin_gate ({label}): {e}")
+            });
+        assert_eq!(
+            actual, expected,
+            "ManifestPinGate live silicon parity mismatch for `{label}`"
+        );
+    }
+
+    // Raw StoreWorld ABI controls: in_len out of bounds (255, 513, -1 -> 1) and max valid 512 (-> 0).
+    let raw_frame =
+        encode_stage1_manifest_pin(&valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 8, 1));
+    let raw_cases: &[(&str, i64, i64, u64, u64, u64)] = &[
+        ("short in_len=255", 255, 1, 0, 0, 0),
+        ("oversized in_len=513", 513, 1, 0, 0, 0),
+        ("negative in_len=-1", -1, 1, 0, 0, 0),
+        ("max valid in_len=512", 512, 0, 8, 1, 1),
+    ];
+    for &(label, in_len, exp_rc, exp_cnt, exp_isa, exp_valid) in raw_cases {
+        let mut out = [0u8; 512];
+        let mut inp = [0u8; 512];
+        inp[..256].copy_from_slice(&raw_frame);
+        let mut args = Stage1CallArgs {
+            buf0: &mut out,
+            buf1: &mut inp,
+            op: in_len,
+            arg: 0,
+        };
+        let rc = registry
+            .execute_admitted_4arg(Stage1TcbRole::ManifestPinGate, port, &mut args)
+            .unwrap_or_else(|e| panic!("raw ManifestPinGate call ({label}): {e}"));
+        assert_eq!(rc, exp_rc, "raw ManifestPinGate status mismatch ({label})");
+        assert_eq!(
+            u64::from_le_bytes(out[0..8].try_into().expect("8B entries")),
+            exp_cnt,
+            "raw ManifestPinGate entry_count mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[8..16].try_into().expect("8B isa")),
+            exp_isa,
+            "raw ManifestPinGate host_isa_id mismatch ({label})"
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[16..24].try_into().expect("8B valid")),
+            exp_valid,
+            "raw ManifestPinGate verified_flag mismatch ({label})"
+        );
+    }
+
+    vectors.len() + raw_cases.len()
+}
+
 #[test]
 fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     let fx = Stage1CutoverFixture::get();
-    let mut port = NativeX86Stage1Port::new(256 * 1024);
+    let mut port = NativeX86Stage1Port::new(512 * 1024);
     let mut registry = Stage1SelfHostedTcbRegistry::new();
     assert_eq!(registry.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
     assert!(!registry.policy().allows_rust_fallback());
@@ -1870,12 +2969,15 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     assert_eq!(tamper_err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
     assert_eq!(port.active_rx_region_count(), 0);
 
-    // 1. Admit & RX-seal ALL 5 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
+    // 1. Admit & RX-seal ALL 8 real `.nssa` Stage-1 TCB kernels through Stage 0 into ONE registry.
     let cic_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
     let npkg_handle = admit_packaged_kernel(fx, &mut port, &fx.npkg_v3_hdr);
     let nld1_handle = admit_packaged_kernel(fx, &mut port, &fx.nld1_hdr);
     let lms_env_handle = admit_packaged_kernel(fx, &mut port, &fx.lms_env_v1);
     let nssa_definit_handle = admit_packaged_kernel(fx, &mut port, &fx.nssa_definit_v1);
+    let elf_pvh_handle = admit_packaged_kernel(fx, &mut port, &fx.elf_pvh_v1);
+    let wx_seal_handle = admit_packaged_kernel(fx, &mut port, &fx.wx_seal_v1);
+    let manifest_pin_handle = admit_packaged_kernel(fx, &mut port, &fx.manifest_pin_v1);
 
     assert_eq!(cic_handle.symbol_size_bytes(), fx.cic_v1.exec_bytes.len());
     assert_eq!(
@@ -1894,7 +2996,19 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
         nssa_definit_handle.symbol_size_bytes(),
         fx.nssa_definit_v1.exec_bytes.len()
     );
-    assert_eq!(port.active_rx_region_count(), 5);
+    assert_eq!(
+        elf_pvh_handle.symbol_size_bytes(),
+        fx.elf_pvh_v1.exec_bytes.len()
+    );
+    assert_eq!(
+        wx_seal_handle.symbol_size_bytes(),
+        fx.wx_seal_v1.exec_bytes.len()
+    );
+    assert_eq!(
+        manifest_pin_handle.symbol_size_bytes(),
+        fx.manifest_pin_v1.exec_bytes.len()
+    );
+    assert_eq!(port.active_rx_region_count(), 8);
 
     registry
         .install_verified(cic_handle)
@@ -1911,7 +3025,16 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     registry
         .install_verified(nssa_definit_handle)
         .expect("install Stage-1 NssaDefInitGate");
-    assert_eq!(registry.installed_count(), 5);
+    registry
+        .install_verified(elf_pvh_handle)
+        .expect("install Stage-1 ElfPvhGate");
+    registry
+        .install_verified(wx_seal_handle)
+        .expect("install Stage-1 WxSealGate");
+    registry
+        .install_verified(manifest_pin_handle)
+        .expect("install Stage-1 ManifestPinGate");
+    assert_eq!(registry.installed_count(), 8);
 
     // 2. Live sealed RX native x86-64 execution of Kernel #1: `CicPolicyGate`
     //    100% parity against Verus `noble_pcc_elf_core::tcb_parsers::lean_kernel_policy_core`.
@@ -2097,10 +3220,48 @@ fn stage0_boots_and_executes_all_three_stage1_nssa_tcb_kernels_live() {
     //    100% parity across all positive + negative vectors (0, -1..-10, -44).
     let definit_vec_count = verify_all_nssa_definit_gate_vectors(&registry, &port);
     eprintln!(
-        "[stage1-cutover] tcb_nssa_definit_gate baseline={} B regalloc={} B vectors={}",
+        "[stage1-cutover] tcb_nssa_definit_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
         fx.nssa_definit_v1.exec_bytes.len(),
+        fx.nssa_definit_v1.stack_bound_bytes,
         fx.nssa_definit_v2_regalloc.exec_bytes.len(),
+        fx.nssa_definit_v2_regalloc.stack_bound_bytes,
         definit_vec_count
+    );
+
+    // 7. Live sealed RX native x86-64 execution of Kernel #6: `ElfPvhGate`
+    //    100% parity across all positive + negative static-PVH ELF64 vectors (0, 1..=14).
+    let elf_pvh_vec_count = verify_all_elf_pvh_gate_vectors(&registry, &port);
+    eprintln!(
+        "[stage1-cutover] tcb_elf_pvh_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
+        fx.elf_pvh_v1.exec_bytes.len(),
+        fx.elf_pvh_v1.stack_bound_bytes,
+        fx.elf_pvh_v2_regalloc.exec_bytes.len(),
+        fx.elf_pvh_v2_regalloc.stack_bound_bytes,
+        elf_pvh_vec_count
+    );
+
+    // 8. Live sealed RX native x86-64 execution of Kernel #7: `WxSealGate`
+    //    100% parity across all 3 legal transitions + all 12 distinct error codes (1..=12).
+    let wx_seal_vec_count = verify_all_wx_seal_gate_vectors(&registry, &port);
+    eprintln!(
+        "[stage1-cutover] tcb_wx_seal_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
+        fx.wx_seal_v1.exec_bytes.len(),
+        fx.wx_seal_v1.stack_bound_bytes,
+        fx.wx_seal_v2_regalloc.exec_bytes.len(),
+        fx.wx_seal_v2_regalloc.stack_bound_bytes,
+        wx_seal_vec_count
+    );
+
+    // 9. Live sealed RX native x86-64 execution of Kernel #8: `ManifestPinGate`
+    //    100% parity across all 3 ISAs + strict lexicographic order + all 10 error codes (1..=10).
+    let manifest_pin_vec_count = verify_all_manifest_pin_gate_vectors(&registry, &port);
+    eprintln!(
+        "[stage1-cutover] tcb_manifest_pin_gate baseline={} B (stack={} B) regalloc={} B (stack={} B) vectors={}",
+        fx.manifest_pin_v1.exec_bytes.len(),
+        fx.manifest_pin_v1.stack_bound_bytes,
+        fx.manifest_pin_v2_regalloc.exec_bytes.len(),
+        fx.manifest_pin_v2_regalloc.stack_bound_bytes,
+        manifest_pin_vec_count
     );
 }
 
@@ -2110,7 +3271,7 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
     let mut port = NativeX86Stage1Port::new(256 * 1024);
     let mut registry = Stage1SelfHostedTcbRegistry::new();
 
-    // 1. All 3 typed dispatchers MUST fail closed with `E_STAGE1_TCB_KERNEL_NOT_ADMITTED`
+    // 1. All 8 typed dispatchers MUST fail closed with `E_STAGE1_TCB_KERNEL_NOT_ADMITTED`
     //    on an empty registry (ZERO Rust fallback!).
     let empty_pod = [0u8; 128];
     let cic_err = registry
@@ -2140,6 +3301,24 @@ fn stage1_tcb_dispatchers_fail_closed_without_stage0_admission_and_survive_hotsw
         )
         .expect_err("unadmitted NssaDefInitGate must fail closed");
     assert_eq!(definit_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let elf_pvh_err = registry
+        .dispatch_stage1_elf_pvh_gate(&port, &valid_static_pvh_elf64())
+        .expect_err("unadmitted ElfPvhGate must fail closed");
+    assert_eq!(elf_pvh_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let wx_seal_err = registry
+        .dispatch_stage1_wx_seal_gate(&port, &valid_wx_seal_input_rx_clean())
+        .expect_err("unadmitted WxSealGate must fail closed");
+    assert_eq!(wx_seal_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
+
+    let manifest_pin_err = registry
+        .dispatch_stage1_manifest_pin_gate(
+            &port,
+            &valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 4, 1),
+        )
+        .expect_err("unadmitted ManifestPinGate must fail closed");
+    assert_eq!(manifest_pin_err.code, E_STAGE1_TCB_KERNEL_NOT_ADMITTED);
 
     // 2. Stage-0 admit & install `CicPolicyGate` v1 (baseline x86-64), verify all vectors live.
     let v1_handle = admit_packaged_kernel(fx, &mut port, &fx.cic_v1);
@@ -2468,4 +3647,182 @@ fn stage0_nssa_definit_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap
         )
         .expect_err("mutated %in must fail closed with E_STAGE1_TCB_IO_MUTATED");
     assert_eq!(mut_err.code, E_STAGE1_TCB_IO_MUTATED);
+}
+
+fn assert_1bit_tamper_refusal_and_hotswap<F, M>(
+    fx: &Stage1CutoverFixture,
+    v1: &PackagedStage1Kernel,
+    v2_regalloc: &PackagedStage1Kernel,
+    tag: u8,
+    verify_vectors: F,
+    mutating_dispatch: M,
+) where
+    F: Fn(&Stage1SelfHostedTcbRegistry, &NativeX86Stage1Port) -> usize,
+    M: Fn(&Stage1SelfHostedTcbRegistry, &MutatingIoPort) -> Result<(), EmbedError>,
+{
+    let mut port = NativeX86Stage1Port::new(256 * 1024);
+    let mut registry = Stage1SelfHostedTcbRegistry::new();
+    assert_eq!(registry.policy(), Stage1DispatchPolicy::StrictNpkgV3Only);
+    assert!(!registry.policy().allows_rust_fallback());
+
+    // 1. 1-bit x86-64 code tamper control BEFORE any RX allocation.
+    let mut tampered_code = v1.exec_bytes.clone();
+    tampered_code[0] ^= 0x01;
+    let tampered_syms = [NpkgV3BuildSymbol {
+        name: v1.symbol_name,
+        exec_offset: 0,
+        size_bytes: u32::try_from(tampered_code.len()).expect("len u32"),
+        stack_bound_bytes: 0,
+        isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+        spec_id: [tag; 32],
+        target_root: STAGE1_LEAN_TARGET_ROOT,
+        nld1_bytes: &v1.nld1_bytes,
+    }];
+    let tampered_npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: [tag; 32],
+        contract_id: [tag.wrapping_add(1); 32],
+        abi_id: [tag.wrapping_add(2); 32],
+        metadata_bytes: b"{}",
+        exec_text_bytes: &tampered_code,
+        payload_bytes: &tampered_code,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &tampered_syms,
+    })
+    .expect("build 1-bit tampered Stage-1 .npkg v3");
+    let tampered_auth = pinned_auth(&tampered_npkg);
+    let (stmts, bindings) = fx.policy_maps(v1.symbol_name);
+    let policy = NpkgV3AdmissionPolicy {
+        base_checkpoint: &fx.checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: &stmts,
+        symbol_bindings: &bindings,
+        limits: fx.limits,
+    };
+    let tamper_err = admit_stage1_tcb_kernel(
+        &mut port,
+        v1.role,
+        v1.symbol_name,
+        &tampered_npkg,
+        &tampered_auth,
+        &policy,
+    )
+    .expect_err("1-bit tampered Stage-1 kernel binary must fail closed in Stage 0");
+    assert_eq!(tamper_err.code, E_NPKG_V3_CODE_BINDING_MISMATCH);
+    assert_eq!(port.active_rx_region_count(), 0);
+
+    // 2. Stage-0 admit & install baseline v1, execute all vectors live.
+    let v1_handle = admit_packaged_kernel(fx, &mut port, v1);
+    let v1_region_id = v1_handle.sealed_region().region_id();
+    let v1_pkg_b3 = *v1_handle.package_blake3();
+    let v1_exec_b3 = *v1_handle.exec_text_blake3();
+    registry
+        .install_verified(v1_handle)
+        .expect("install Stage-1 v1 baseline");
+    assert_eq!(registry.role_generation(v1.role), Some(1));
+    assert_eq!(port.active_rx_region_count(), 1);
+    let v1_count = verify_vectors(&registry, &port);
+
+    // 3. Atomic W^X hot-swap with RX revocation: baseline v1 -> regalloc v2!
+    let v2_handle = admit_packaged_kernel(fx, &mut port, v2_regalloc);
+    let v2_region_id = v2_handle.sealed_region().region_id();
+    let swap_receipt = registry
+        .hot_swap_verified_and_revoke(&mut port, v2_handle)
+        .expect("hot_swap_verified_and_revoke baseline -> regalloc");
+    assert_eq!(swap_receipt.role(), v1.role);
+    assert_eq!(swap_receipt.generation(), 2);
+    assert!(swap_receipt.old_region_revoked());
+    assert_eq!(swap_receipt.old_sealed_region().region_id(), v1_region_id);
+    assert_eq!(swap_receipt.new_sealed_region().region_id(), v2_region_id);
+    assert_eq!(swap_receipt.old_package_blake3(), &v1_pkg_b3);
+    assert_eq!(swap_receipt.old_exec_text_blake3(), &v1_exec_b3);
+    assert_ne!(
+        swap_receipt.old_package_blake3(),
+        swap_receipt.new_package_blake3()
+    );
+    assert_ne!(
+        swap_receipt.old_exec_text_blake3(),
+        swap_receipt.new_exec_text_blake3()
+    );
+    assert_eq!(registry.role_generation(v1.role), Some(2));
+    assert_eq!(port.active_rx_region_count(), 1);
+    assert_eq!(port.revoked_rx_region_count(), 1);
+    assert_eq!(
+        port.revocable_state(v1_region_id),
+        Some(RevocableRxState::GuardUnmapped)
+    );
+    assert_eq!(
+        port.read_sealed_bytes(v1_region_id).unwrap_err().code,
+        E_EXEC_MEM_ALREADY_REVOKED
+    );
+
+    // 4. Re-verify ALL vectors live on the hot-swapped regalloc RX binary!
+    let v2_count = verify_vectors(&registry, &port);
+    assert_eq!(v1_count, v2_count);
+
+    // 5. Negative control: prove `%inp` immutability enforcement rejects mutated `%inp`.
+    let mut mut_port = MutatingIoPort {
+        inner: NativeX86Stage1Port::new(256 * 1024),
+    };
+    let mut mut_reg = Stage1SelfHostedTcbRegistry::new();
+    let mut_handle = admit_packaged_kernel(fx, &mut mut_port, v2_regalloc);
+    mut_reg
+        .install_verified(mut_handle)
+        .expect("install for %inp mutation negative control");
+    let mut_err = mutating_dispatch(&mut_reg, &mut_port)
+        .expect_err("mutated %inp must fail closed with E_STAGE1_TCB_IO_MUTATED");
+    assert_eq!(mut_err.code, E_STAGE1_TCB_IO_MUTATED);
+}
+
+#[test]
+fn stage0_elf_pvh_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    assert_1bit_tamper_refusal_and_hotswap(
+        fx,
+        &fx.elf_pvh_v1,
+        &fx.elf_pvh_v2_regalloc,
+        0x69,
+        verify_all_elf_pvh_gate_vectors,
+        |reg, port| {
+            reg.dispatch_stage1_elf_pvh_gate(port, &valid_static_pvh_elf64())
+                .map(|_| ())
+        },
+    );
+}
+
+#[test]
+fn stage0_wx_seal_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    assert_1bit_tamper_refusal_and_hotswap(
+        fx,
+        &fx.wx_seal_v1,
+        &fx.wx_seal_v2_regalloc,
+        0x6B,
+        verify_all_wx_seal_gate_vectors,
+        |reg, port| {
+            reg.dispatch_stage1_wx_seal_gate(port, &valid_wx_seal_input_rx_clean())
+                .map(|_| ())
+        },
+    );
+}
+
+#[test]
+fn stage0_manifest_pin_gate_1bit_tamper_refusal_and_baseline_to_regalloc_hotswap() {
+    let fx = Stage1CutoverFixture::get();
+    assert_1bit_tamper_refusal_and_hotswap(
+        fx,
+        &fx.manifest_pin_v1,
+        &fx.manifest_pin_v2_regalloc,
+        0x6D,
+        verify_all_manifest_pin_gate_vectors,
+        |reg, port| {
+            reg.dispatch_stage1_manifest_pin_gate(
+                port,
+                &valid_manifest_pin_input(STAGE1_MANIFEST_ISA_X86_64, 8, 1),
+            )
+            .map(|_| ())
+        },
+    );
 }
