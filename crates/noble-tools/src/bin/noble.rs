@@ -17,18 +17,37 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
+use noble_tools::self_dogfood_gate::{
+    run_self_dogfood_gate, run_spec_breaker_preflight, AlphaHashStageSummary,
+    GatekeeperStageSummary, HygieneStageSummary, SelfDogfoodGateReport, SpecBreakerPreflightPolicy,
+    SpecBreakerPreflightReport, SpecBreakerStageSummary, TwoLevelStageSummary,
+};
+use noble_tools::spec_guide::{
+    parse_spec_cli_args, render_spec_guide_json, render_spec_guide_text, SpecCliAction,
+    SpecGuideFormat, SPEC_CLI_HELP,
+};
+use noble_tools::stdlib_ffi_pack::{
+    export_ffi_pack, parse_kernel_selection, verify_ffi_pack, FfiPackConfig, FfiPackError,
+    FfiPackExportResult, FfiPackKernelRecord, FfiPackManifest, FfiPackVerifyReport,
+    FFI_PACK_SCHEMA_V1,
+};
+use noble_tools::two_level_guard::{run_two_level_spec_guard, TwoLevelGuardReport};
+use noble_tools::valence_bridge::{
+    export_valence_cache_for_nssa, guard_nssa_with_fastvc_cache_and_hints,
+    parse_and_validate_distilled_hints_json, parse_and_validate_valence_cache_json,
+    DistilledHintMatch, DistilledHintStore, DistilledHintsLookupReport, FastVcDiagnostic,
+    FastVcReport, NssaGuardDiagnostic, NssaGuardReport, NssaGuardedFunction, ValenceBridgeError,
+    ValenceCacheFunctionLookup, ValenceCacheLookupReport, GUARD_NSSA_BATCH_SCHEMA_V1,
+    MAX_DISTILLED_HINTS_BYTES, MAX_GUARD_NSSA_BYTES, MAX_VALENCE_CACHE_BYTES,
+    MAX_VALENCE_EVIDENCE_BYTES,
+};
 use noble_tools::workflow_cli::{
     is_unpkg_magic, verify_unpkg_structural_bytes, E_NPKG_PROOF_REQUIRED, E_UNPKG_NOT_NPKG,
     UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE,
 };
-use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
 use noble_verify_core::binary_delta_export::{
-    decode_binary_delta_export,
-    BinaryDeltaHeader,
-    MAX_DELTA_WIRE_BYTES,
-    NLD1_SCHEMA_ID,
+    decode_binary_delta_export, BinaryDeltaHeader, MAX_DELTA_WIRE_BYTES, NLD1_SCHEMA_ID,
 };
-use noble_verify_ext::encode_delta_from_dag;
 use noble_verify_core::lean_kernel_nostd::{
     BaseCheckpointRoots, DeltaVerifyPolicy, KernelCheckLimits,
 };
@@ -40,6 +59,19 @@ use noble_verify_core::npkg_core::{
     NPKG_MAX_FILE_BYTES, NPKG_MAX_SYMBOLS, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE,
     NPKG_SYM_NAME_MAX, NPKG_VERSION_V2,
 };
+use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
+use noble_verify_core::option_b_dag::{
+    decode_hex32_strict, ExportDag, ExportDeclDetail, NOSTD_PERMITTED_AXIOMS,
+    OPTB_BASE_DECL_DIGEST_DOMAIN,
+};
+use noble_verify_core::ports::{NoStdLeanKernel, NOSTD_LEAN_KERNEL_ID};
+use noble_verify_core::pqc_lms::encode_hex;
+use noble_verify_core::witness_envelope::{
+    AllocationWitness, CalleeDependencyEntry, DependencyWitness, FragmentLayoutEntry,
+    LayoutWitness, RewriteSite, RewriteWitness, SlotLocationKind, SlotWitnessEntry,
+    WitnessEnvelopeV1, WITNESS_ENVELOPE_SCHEMA_V1,
+};
+use noble_verify_ext::encode_delta_from_dag;
 use noble_verify_ext::npkg_recipe::{
     diff_npkg_provenance, evaluate_npkg_upgrade_gate, NpkgCompactWitnessKind,
     NpkgCompactWitnessTrustRole, NpkgCompactWitnessV1, NpkgRecipeProvenanceV1, NpkgSemanticDiff,
@@ -49,47 +81,11 @@ use noble_verify_ext::npkg_recipe::{
     E_NPKG_WITNESS_DIGEST_MISMATCH, E_NPKG_WITNESS_SLICE_MISMATCH, MANTLE_CASTORE_ROOT_PREFIX,
     NPKG_COMPACT_WITNESS_SCHEMA_V1, NPKG_RECIPE_PROVENANCE_SCHEMA_V1,
 };
-use noble_verify_core::option_b_dag::{
-    decode_hex32_strict, ExportDag, ExportDeclDetail, NOSTD_PERMITTED_AXIOMS,
-    OPTB_BASE_DECL_DIGEST_DOMAIN,
-};
-use noble_verify_core::ports::{NoStdLeanKernel, NOSTD_LEAN_KERNEL_ID};
-use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_ext::recipe::{
     alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3, evaluate_semantic_early_cutoff,
     validate_blake3_hex64, NobleRecipeV1, NobleRecipeV1Params, RecipeTransformKind,
     SemanticCutoffDecision, E_RECIPE_DIGEST_MISMATCH, E_RECIPE_TOOLCHAIN_MISMATCH,
     MAX_RECIPE_JSON_BYTES, NOBLE_RECIPE_SCHEMA_V1,
-};
-use noble_verify_core::witness_envelope::{
-    AllocationWitness, CalleeDependencyEntry, DependencyWitness, FragmentLayoutEntry,
-    LayoutWitness, RewriteSite, RewriteWitness, SlotLocationKind, SlotWitnessEntry,
-    WitnessEnvelopeV1, WITNESS_ENVELOPE_SCHEMA_V1,
-};
-use noble_tools::self_dogfood_gate::{
-    run_self_dogfood_gate, run_spec_breaker_preflight, AlphaHashStageSummary,
-    GatekeeperStageSummary, HygieneStageSummary, SelfDogfoodGateReport,
-    SpecBreakerPreflightPolicy, SpecBreakerPreflightReport, SpecBreakerStageSummary,
-    TwoLevelStageSummary,
-};
-use noble_tools::two_level_guard::{run_two_level_spec_guard, TwoLevelGuardReport};
-use noble_tools::spec_guide::{
-    parse_spec_cli_args, render_spec_guide_json, render_spec_guide_text, SpecCliAction,
-    SpecGuideFormat, SPEC_CLI_HELP,
-};
-use noble_tools::stdlib_ffi_pack::{
-    export_ffi_pack, parse_kernel_selection, verify_ffi_pack, FfiPackConfig, FfiPackError,
-    FfiPackExportResult, FfiPackKernelRecord, FfiPackManifest, FfiPackVerifyReport,
-    FFI_PACK_SCHEMA_V1,
-};
-use noble_tools::valence_bridge::{
-    export_valence_cache_for_nssa, guard_nssa_with_fastvc_cache_and_hints,
-    parse_and_validate_distilled_hints_json, parse_and_validate_valence_cache_json,
-    DistilledHintMatch, DistilledHintStore, DistilledHintsLookupReport, FastVcDiagnostic,
-    FastVcReport, NssaGuardDiagnostic, NssaGuardReport, NssaGuardedFunction, ValenceBridgeError,
-    ValenceCacheFunctionLookup, ValenceCacheLookupReport, GUARD_NSSA_BATCH_SCHEMA_V1,
-    MAX_DISTILLED_HINTS_BYTES, MAX_GUARD_NSSA_BYTES, MAX_VALENCE_CACHE_BYTES,
-    MAX_VALENCE_EVIDENCE_BYTES,
 };
 use noble_verify_ext::vcgen_refine_pipeline::AnnotatedNssaSpec;
 use serde::Deserialize;
@@ -301,7 +297,12 @@ fn map_view_err(err: noble_tools::view::ViewError) -> CliError {
 }
 
 fn should_passthrough_build(explicit_bin_dir: Option<&Path>, rest: &[String]) -> bool {
-    if explicit_bin_dir.is_some() && matches!(rest.first().map(String::as_str), Some("--help") | Some("-h")) {
+    if explicit_bin_dir.is_some()
+        && matches!(
+            rest.first().map(String::as_str),
+            Some("--help") | Some("-h")
+        )
+    {
         return true;
     }
     matches!(
@@ -331,7 +332,12 @@ fn should_passthrough_verify(rest: &[String]) -> bool {
 }
 
 fn should_passthrough_pack(explicit_bin_dir: Option<&Path>, rest: &[String]) -> bool {
-    if explicit_bin_dir.is_some() && matches!(rest.first().map(String::as_str), Some("--help") | Some("-h")) {
+    if explicit_bin_dir.is_some()
+        && matches!(
+            rest.first().map(String::as_str),
+            Some("--help") | Some("-h")
+        )
+    {
         return true;
     }
     matches!(
@@ -341,8 +347,12 @@ fn should_passthrough_pack(explicit_bin_dir: Option<&Path>, rest: &[String]) -> 
 }
 
 fn should_passthrough_pack_unpkg(rest: &[String]) -> bool {
-    rest.iter()
-        .any(|arg| matches!(arg.as_str(), "--elf" | "--input" | "--metadata" | "--config"))
+    rest.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--elf" | "--input" | "--metadata" | "--config"
+        )
+    })
 }
 
 fn main() -> ExitCode {
@@ -466,7 +476,12 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
         }
         "build" => {
             if should_passthrough_build(explicit_bin_dir.as_deref(), rest) {
-                cmd_dispatch(SiblingBinary::NobleLower, &[], explicit_bin_dir.as_deref(), rest)
+                cmd_dispatch(
+                    SiblingBinary::NobleLower,
+                    &[],
+                    explicit_bin_dir.as_deref(),
+                    rest,
+                )
             } else {
                 noble_tools::workflow_cli::cmd_workflow_build(rest, explicit_bin_dir.as_deref())
                     .map_err(map_workflow_err)?;
@@ -484,7 +499,12 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
         }
         "pack" => {
             if should_passthrough_pack(explicit_bin_dir.as_deref(), rest) {
-                cmd_dispatch(SiblingBinary::NoblePack, &[], explicit_bin_dir.as_deref(), rest)
+                cmd_dispatch(
+                    SiblingBinary::NoblePack,
+                    &[],
+                    explicit_bin_dir.as_deref(),
+                    rest,
+                )
             } else {
                 noble_tools::workflow_cli::cmd_workflow_pack(rest, explicit_bin_dir.as_deref())
                     .map_err(map_workflow_err)?;
@@ -498,10 +518,18 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
                 } else {
                     &["pack-unpkg"][..]
                 };
-                cmd_dispatch(SiblingBinary::NoblePack, prefix, explicit_bin_dir.as_deref(), rest)
+                cmd_dispatch(
+                    SiblingBinary::NoblePack,
+                    prefix,
+                    explicit_bin_dir.as_deref(),
+                    rest,
+                )
             } else {
-                noble_tools::workflow_cli::cmd_workflow_pack_unpkg(rest, explicit_bin_dir.as_deref())
-                    .map_err(map_workflow_err)?;
+                noble_tools::workflow_cli::cmd_workflow_pack_unpkg(
+                    rest,
+                    explicit_bin_dir.as_deref(),
+                )
+                .map_err(map_workflow_err)?;
                 Ok(0)
             }
         }
@@ -626,7 +654,9 @@ fn cmd_version(args: &[String]) -> Result<(), CliError> {
         }
         OutputFormat::Text => {
             println!("noble {NOBLE_VERSION}");
-            println!("  4-layer identity : spec_id -> contract_id -> abi_id -> impl_cert (BLAKE3-256)");
+            println!(
+                "  4-layer identity : spec_id -> contract_id -> abi_id -> impl_cert (BLAKE3-256)"
+            );
             println!("  default crypto   : BLAKE3-256 + NIST SP 800-208 LMS/HSS-SHAKE256 (zero classical defaults)");
             println!("  keyless pins     : {SCHEMA_PINNED_SPEC_MANIFEST_V2} (v1 spec-only pins rejected)");
             println!("  permitted axioms : {}", NOSTD_PERMITTED_AXIOMS.join(", "));
@@ -713,7 +743,10 @@ fn cmd_schemas(args: &[String]) -> Result<(), CliError> {
             println!("{rendered}");
         }
         OutputFormat::Text => {
-            println!("Noble Frozen Wire & Container Schemas ({} validated fail-closed):", entries.len());
+            println!(
+                "Noble Frozen Wire & Container Schemas ({} validated fail-closed):",
+                entries.len()
+            );
             for entry in &entries {
                 let SchemaValidationEntry {
                     schema,
@@ -1240,7 +1273,8 @@ fn validate_golden_mantle_output_pathinfo_v1() -> Result<String, CliError> {
 }
 
 fn validate_golden_noble_recipe_v1() -> Result<String, CliError> {
-    let parent_src = "fn add_golden(%a: u64, %b: u64) -> u64 {\n  %tmp = i64.add %a, %b\n  ret %tmp\n}\n";
+    let parent_src =
+        "fn add_golden(%a: u64, %b: u64) -> u64 {\n  %tmp = i64.add %a, %b\n  ret %tmp\n}\n";
     let renamed = alpha_rename_nssa_ident(parent_src, "%tmp", "%sum").map_err(|e| {
         CliError::fail(
             "E_SCHEMA_GOLDEN_RECIPE_INVALID",
@@ -1460,9 +1494,8 @@ fn validate_golden_npkg_compact_witness_v1() -> Result<String, CliError> {
     })
     .map_err(|e| CliError::fail("E_SCHEMA_GOLDEN_COMPACT_WITNESS_INVALID", e.to_string()))?;
 
-    let opt_slice_b3 = encode_hex(
-        blake3::hash(b"noble-schema-freeze/compact-witness/opt-slice").as_bytes(),
-    );
+    let opt_slice_b3 =
+        encode_hex(blake3::hash(b"noble-schema-freeze/compact-witness/opt-slice").as_bytes());
     let trace = NpkgCompactWitnessV1::build(NpkgCompactWitnessKind::ProvedRewriteTraceWitness {
         base_slice_blake3: encode_hex(
             blake3::hash(b"noble-schema-freeze/compact-witness/base-slice").as_bytes(),
@@ -1491,8 +1524,9 @@ fn validate_golden_npkg_compact_witness_v1() -> Result<String, CliError> {
             ));
         }
         let canon = w.to_canonical_json();
-        let reparsed = NpkgCompactWitnessV1::from_json_bytes(canon.as_bytes())
-            .map_err(|e| CliError::fail("E_SCHEMA_GOLDEN_COMPACT_WITNESS_INVALID", e.to_string()))?;
+        let reparsed = NpkgCompactWitnessV1::from_json_bytes(canon.as_bytes()).map_err(|e| {
+            CliError::fail("E_SCHEMA_GOLDEN_COMPACT_WITNESS_INVALID", e.to_string())
+        })?;
         if &reparsed != w {
             return Err(CliError::fail(
                 "E_SCHEMA_GOLDEN_COMPACT_WITNESS_INVALID",
@@ -1534,13 +1568,19 @@ fn write_regular_file_no_symlink(path: &Path, bytes: &[u8], label: &str) -> Resu
         if meta.file_type().is_symlink() {
             return Err(CliError::fail(
                 "E_NOBLE_SYMLINK_REJECTED",
-                format!("refusing to write through symlink for {label}: `{}`", path.display()),
+                format!(
+                    "refusing to write through symlink for {label}: `{}`",
+                    path.display()
+                ),
             ));
         }
         if !meta.file_type().is_file() {
             return Err(CliError::fail(
                 "E_NOBLE_NOT_REGULAR_FILE",
-                format!("refusing to write non-regular file for {label}: `{}`", path.display()),
+                format!(
+                    "refusing to write non-regular file for {label}: `{}`",
+                    path.display()
+                ),
             ));
         }
     }
@@ -1554,7 +1594,10 @@ fn write_regular_file_no_symlink(path: &Path, bytes: &[u8], label: &str) -> Resu
     let mut file = open_opts.open(path).map_err(|e| {
         CliError::fail(
             "E_NOBLE_IO_WRITE",
-            format!("failed to open {label} `{}` for writing: {e}", path.display()),
+            format!(
+                "failed to open {label} `{}` for writing: {e}",
+                path.display()
+            ),
         )
     })?;
     use std::io::Write as _;
@@ -1623,7 +1666,10 @@ fn read_regular_file_bounded(
     if !opened_meta.file_type().is_file() {
         return Err(CliError::fail(
             "E_NOBLE_NOT_REGULAR_FILE",
-            format!("{label} is not a regular file after open: `{}`", path.display()),
+            format!(
+                "{label} is not a regular file after open: `{}`",
+                path.display()
+            ),
         ));
     }
     let cap = usize::try_from(meta.len()).unwrap_or(0);
@@ -1638,7 +1684,11 @@ fn read_regular_file_bounded(
     if (buf.len() as u64) > max_bytes {
         return Err(CliError::fail(
             "E_NOBLE_FILE_TOO_LARGE",
-            format!("{label} `{}` grew past limit {} B during read", path.display(), max_bytes),
+            format!(
+                "{label} `{}` grew past limit {} B during read",
+                path.display(),
+                max_bytes
+            ),
         ));
     }
     Ok(buf)
@@ -1676,9 +1726,8 @@ fn cmd_inspect_npkg(args: &[String]) -> Result<(), CliError> {
             }
         }
     }
-    let path = npkg_path.ok_or_else(|| {
-        CliError::usage("usage: noble inspect-npkg --npkg <PATH> [--json]")
-    })?;
+    let path = npkg_path
+        .ok_or_else(|| CliError::usage("usage: noble inspect-npkg --npkg <PATH> [--json]"))?;
 
     let bytes = read_regular_file_bounded(&path, NPKG_MAX_FILE_BYTES, "npkg container")?;
     if is_unpkg_magic(&bytes) {
@@ -1691,9 +1740,7 @@ fn cmd_inspect_npkg(args: &[String]) -> Result<(), CliError> {
             ),
         ));
     }
-    if bytes.len() >= 8
-        && (bytes[0..8] == NPKG_MAGIC || bytes[0..8] == NPKG_MAGIC_V2)
-    {
+    if bytes.len() >= 8 && (bytes[0..8] == NPKG_MAGIC || bytes[0..8] == NPKG_MAGIC_V2) {
         return Err(CliError::fail(
             E_NPKG_PROOF_REQUIRED,
             format!(
@@ -1702,8 +1749,12 @@ fn cmd_inspect_npkg(args: &[String]) -> Result<(), CliError> {
             ),
         ));
     }
-    let view = verify_npkg_v3_structural_bytes(&bytes)
-        .map_err(|e| CliError::fail(e.code, format!("npkg v3 structural verification failed: {e}")))?;
+    let view = verify_npkg_v3_structural_bytes(&bytes).map_err(|e| {
+        CliError::fail(
+            e.code,
+            format!("npkg v3 structural verification failed: {e}"),
+        )
+    })?;
 
     let format_str = if view.is_fat_multi_isa() {
         "fat_multi_isa_v3"
@@ -1815,15 +1866,29 @@ fn cmd_inspect_npkg(args: &[String]) -> Result<(), CliError> {
             println!("NPKG v3 Structural Inspection ({})", path.display());
             println!("  NOTICE         : {HONEST_NOTICE}");
             println!("  format         : {format_str} (version={}, elf_kind={elf_kind_str}, flags=0x{:08x})", view.version(), view.flags());
-            println!("  proof_present  : true ({} embedded NLD1 entries, blake3={})", view.proof_entries().len(), encode_hex(view.proof_table_blake3()));
+            println!(
+                "  proof_present  : true ({} embedded NLD1 entries, blake3={})",
+                view.proof_entries().len(),
+                encode_hex(view.proof_table_blake3())
+            );
             println!("  total_file_len : {} B", view.total_file_len());
             println!("  spec_id        : {}", encode_hex(view.spec_id()));
             println!("  contract_id    : {}", encode_hex(view.contract_id()));
             println!("  abi_id         : {}", encode_hex(view.abi_id()));
             println!("  artifact_b3    : {}", encode_hex(view.artifact_blake3()));
             println!("  header_b3      : {}", encode_hex(view.header_blake3()));
-            println!("  exec_text      : off={} len={} B blake3={}", view.exec_text_off(), view.exec_text_len(), encode_hex(view.exec_text_blake3()));
-            println!("  payload        : off={} len={} B blake3={}", view.payload_off(), view.payload_len(), payload_blake3_hex);
+            println!(
+                "  exec_text      : off={} len={} B blake3={}",
+                view.exec_text_off(),
+                view.exec_text_len(),
+                encode_hex(view.exec_text_blake3())
+            );
+            println!(
+                "  payload        : off={} len={} B blake3={}",
+                view.payload_off(),
+                view.payload_len(),
+                payload_blake3_hex
+            );
             println!("  symbols ({}):", view.symbols().len());
             for s in view.symbols() {
                 println!(
@@ -1888,9 +1953,8 @@ fn cmd_inspect_unpkg(args: &[String]) -> Result<(), CliError> {
             }
         }
     }
-    let path = unpkg_path.ok_or_else(|| {
-        CliError::usage("usage: noble inspect-unpkg --unpkg <PATH> [--json]")
-    })?;
+    let path = unpkg_path
+        .ok_or_else(|| CliError::usage("usage: noble inspect-unpkg --unpkg <PATH> [--json]"))?;
 
     let bytes = read_regular_file_bounded(&path, NPKG_MAX_FILE_BYTES, "unpkg container")?;
     let view = verify_unpkg_structural_bytes(&bytes).map_err(map_workflow_err)?;
@@ -1999,7 +2063,11 @@ fn cmd_inspect_unpkg(args: &[String]) -> Result<(), CliError> {
             println!("  proof_present  : false");
             println!("  admitted       : false");
             println!("  evidence_depth : {UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE}");
-            println!("  version        : {} (elf_kind={elf_kind_str}, fat={})", view.version(), view.is_fat_multi_isa());
+            println!(
+                "  version        : {} (elf_kind={elf_kind_str}, fat={})",
+                view.version(),
+                view.is_fat_multi_isa()
+            );
             println!("  total_file_len : {} B", view.total_file_len());
             println!("  header_b3      : {}", encode_hex(view.header_blake3()));
             println!("  symbols ({}):", view.symbols().len());
@@ -2156,10 +2224,8 @@ fn parse_pinned_spec_manifest_v2_strict(raw_json: &str) -> Result<ValidatedManif
         (None, None) => ManifestWitnessMode::SymbolReceiptsUnpinnedBundle,
         (Some("none"), None) => ManifestWitnessMode::BytesOnly,
         (Some("symbol_receipts"), Some(hex)) => {
-            let bundle_b3 = decode_canonical_lower_hex32(
-                hex,
-                "pinned_spec_manifest.symbol_receipts_blake3",
-            )?;
+            let bundle_b3 =
+                decode_canonical_lower_hex32(hex, "pinned_spec_manifest.symbol_receipts_blake3")?;
             ManifestWitnessMode::SymbolReceiptsPinnedBundle(bundle_b3)
         }
         _ => {
@@ -2231,7 +2297,9 @@ fn cmd_verify_manifest(args: &[String]) -> Result<(), CliError> {
             other => {
                 if let Some(val) = other.strip_prefix("--manifest=") {
                     if val.is_empty() {
-                        return Err(CliError::usage("--manifest= requires a non-empty file path"));
+                        return Err(CliError::usage(
+                            "--manifest= requires a non-empty file path",
+                        ));
                     }
                     manifest_path = Some(PathBuf::from(val));
                     i += 1;
@@ -2418,7 +2486,9 @@ fn parse_flag_value(
     let eq_prefix = format!("{flag}=");
     if let Some(val) = cur.strip_prefix(&eq_prefix) {
         if val.is_empty() {
-            return Err(CliError::usage(format!("{flag}= requires a non-empty value")));
+            return Err(CliError::usage(format!(
+                "{flag}= requires a non-empty value"
+            )));
         }
         *idx += 1;
         return Ok(Some(val.to_string()));
@@ -2443,9 +2513,8 @@ fn cmd_recipe_inspect(args: &[String]) -> Result<(), CliError> {
             )));
         }
     }
-    let path = recipe_path.ok_or_else(|| {
-        CliError::usage("usage: noble recipe inspect --recipe <PATH> [--json]")
-    })?;
+    let path = recipe_path
+        .ok_or_else(|| CliError::usage("usage: noble recipe inspect --recipe <PATH> [--json]"))?;
 
     let recipe = load_verified_recipe_file(&path, "recipe")?;
     let NobleRecipeV1 {
@@ -2768,7 +2837,10 @@ fn cmd_recipe_verify(args: &[String]) -> Result<(), CliError> {
             println!("  recipe_blake3          : {}", recipe.recipe_blake3);
             println!("  transform              : {}", recipe.transform.as_str());
             println!("  output_blake3          : {output_blake3}");
-            println!("  output_size_bytes      : {} B", verified_output_bytes.len());
+            println!(
+                "  output_size_bytes      : {} B",
+                verified_output_bytes.len()
+            );
             println!("  toolchain_blake3       : {actual_toolchain}");
             println!("  cutoff_decision        : {cutoff_str}");
             println!("  skip_lean_source_proof : {skip_lean_source_proof}");
@@ -2823,12 +2895,10 @@ fn cmd_recipe_replay_alpha(args: &[String]) -> Result<(), CliError> {
             "usage: noble recipe replay-alpha --input <PATH> --from <IDENT> --to <IDENT> [--contract-id <64-HEX>] [--abi-id <64-HEX>] [--toolchain-blake3 <64-HEX>] [--out <PATH>] [--recipe-out <PATH>] [--json]",
         )
     })?;
-    let from = from_ident.ok_or_else(|| {
-        CliError::usage("noble recipe replay-alpha requires --from <IDENT>")
-    })?;
-    let to = to_ident.ok_or_else(|| {
-        CliError::usage("noble recipe replay-alpha requires --to <IDENT>")
-    })?;
+    let from = from_ident
+        .ok_or_else(|| CliError::usage("noble recipe replay-alpha requires --from <IDENT>"))?;
+    let to = to_ident
+        .ok_or_else(|| CliError::usage("noble recipe replay-alpha requires --to <IDENT>"))?;
 
     let raw_bytes = read_regular_file_bounded(&in_file, MAX_MANIFEST_FILE_BYTES, "input .nssa")?;
     let src = String::from_utf8(raw_bytes).map_err(|e| {
@@ -2851,7 +2921,9 @@ fn cmd_recipe_replay_alpha(args: &[String]) -> Result<(), CliError> {
                 .map_err(|err| CliError::fail(err.code, err.message))?;
             hex
         }
-        None => encode_hex(blake3::hash(b"noble-recipe-replay-alpha/default-contract/v1").as_bytes()),
+        None => {
+            encode_hex(blake3::hash(b"noble-recipe-replay-alpha/default-contract/v1").as_bytes())
+        }
     };
     let resolved_abi = match abi_id {
         Some(hex) => {
@@ -2867,7 +2939,9 @@ fn cmd_recipe_replay_alpha(args: &[String]) -> Result<(), CliError> {
                 .map_err(|err| CliError::fail(err.code, err.message))?;
             hex
         }
-        None => encode_hex(blake3::hash(b"noble-recipe-replay-alpha/default-toolchain/v1").as_bytes()),
+        None => {
+            encode_hex(blake3::hash(b"noble-recipe-replay-alpha/default-toolchain/v1").as_bytes())
+        }
     };
 
     let params_json = serde_json::to_string(&json!({ "from": from, "to": to }))
@@ -3004,11 +3078,17 @@ fn open_verified_npkg_view<'a>(
     if is_unpkg_magic(raw_npkg) {
         return Err(CliError::fail(
             E_UNPKG_NOT_NPKG,
-            format!("{label} carries unverified .unpkg magic (`UNPK\\x01\\x00\\x00\\x00`), not .npkg"),
+            format!(
+                "{label} carries unverified .unpkg magic (`UNPK\\x01\\x00\\x00\\x00`), not .npkg"
+            ),
         ));
     }
-    let structural = verify_npkg_structural_bytes(raw_npkg)
-        .map_err(|e| CliError::fail(e.code, format!("{label} structural verification failed: {e}")))?;
+    let structural = verify_npkg_structural_bytes(raw_npkg).map_err(|e| {
+        CliError::fail(
+            e.code,
+            format!("{label} structural verification failed: {e}"),
+        )
+    })?;
     verify_npkg_container_bytes(
         raw_npkg,
         &NpkgCoreAuth::KeylessBlake3Pin {
@@ -3017,7 +3097,12 @@ fn open_verified_npkg_view<'a>(
             expected_artifact_blake3: Some(*structural.artifact_blake3()),
         },
     )
-    .map_err(|e| CliError::fail(e.code, format!("{label} container view binding failed: {e}")))
+    .map_err(|e| {
+        CliError::fail(
+            e.code,
+            format!("{label} container view binding failed: {e}"),
+        )
+    })
 }
 
 fn load_verified_npkg_with_provenance<'a>(
@@ -3119,7 +3204,8 @@ fn cmd_npkg_diff(args: &[String]) -> Result<(), CliError> {
 
     let diff = diff_npkg_provenance(&old_prov, &new_prov)
         .map_err(|e| CliError::fail(e.code, e.message))?;
-    let upgrade_res = evaluate_npkg_upgrade_gate(&effective_required_contract, &old_prov, &new_prov);
+    let upgrade_res =
+        evaluate_npkg_upgrade_gate(&effective_required_contract, &old_prov, &new_prov);
 
     let NpkgSemanticDiff {
         package_cutoff,
@@ -3157,57 +3243,63 @@ fn cmd_npkg_diff(args: &[String]) -> Result<(), CliError> {
         })
         .collect();
 
-    let (decision_label, decision_variant, compatible, hotswap_compatible, decision_detail, gate_err) =
-        match &upgrade_res {
-            Ok(NpkgUpgradeDecision::ReuseCachedNoReprove {
-                canonical_ssa_blake3,
-            }) => (
-                "reuse_cached_no_reprove",
-                "ReuseCachedNoReprove",
-                true,
-                true,
-                json!({ "canonical_ssa_blake3": canonical_ssa_blake3 }),
-                None,
-            ),
-            Ok(NpkgUpgradeDecision::HotSwapCallersUnaffected {
-                contract_id,
-                abi_id,
-            }) => (
-                "hot_swap_callers_unaffected",
-                "HotSwapCallersUnaffected",
-                true,
-                true,
-                json!({ "contract_id": contract_id, "abi_id": abi_id }),
-                None,
-            ),
-            Ok(NpkgUpgradeDecision::ReverifyTargetAbiOnly {
-                contract_id,
-                old_abi_id,
-                new_abi_id,
-            }) => (
-                "reverify_target_abi_only",
-                "ReverifyTargetAbiOnly",
-                true,
-                false,
-                json!({
-                    "contract_id": contract_id,
-                    "old_abi_id": old_abi_id,
-                    "new_abi_id": new_abi_id,
-                }),
-                None,
-            ),
-            Err(err) => (
-                "reprove_and_relink_callers",
-                "ReproveAndRelinkCallers",
-                false,
-                false,
-                json!({
-                    "error_code": err.code,
-                    "reason": err.message,
-                }),
-                Some((err.code, err.message.clone())),
-            ),
-        };
+    let (
+        decision_label,
+        decision_variant,
+        compatible,
+        hotswap_compatible,
+        decision_detail,
+        gate_err,
+    ) = match &upgrade_res {
+        Ok(NpkgUpgradeDecision::ReuseCachedNoReprove {
+            canonical_ssa_blake3,
+        }) => (
+            "reuse_cached_no_reprove",
+            "ReuseCachedNoReprove",
+            true,
+            true,
+            json!({ "canonical_ssa_blake3": canonical_ssa_blake3 }),
+            None,
+        ),
+        Ok(NpkgUpgradeDecision::HotSwapCallersUnaffected {
+            contract_id,
+            abi_id,
+        }) => (
+            "hot_swap_callers_unaffected",
+            "HotSwapCallersUnaffected",
+            true,
+            true,
+            json!({ "contract_id": contract_id, "abi_id": abi_id }),
+            None,
+        ),
+        Ok(NpkgUpgradeDecision::ReverifyTargetAbiOnly {
+            contract_id,
+            old_abi_id,
+            new_abi_id,
+        }) => (
+            "reverify_target_abi_only",
+            "ReverifyTargetAbiOnly",
+            true,
+            false,
+            json!({
+                "contract_id": contract_id,
+                "old_abi_id": old_abi_id,
+                "new_abi_id": new_abi_id,
+            }),
+            None,
+        ),
+        Err(err) => (
+            "reprove_and_relink_callers",
+            "ReproveAndRelinkCallers",
+            false,
+            false,
+            json!({
+                "error_code": err.code,
+                "reason": err.message,
+            }),
+            Some((err.code, err.message.clone())),
+        ),
+    };
 
     const NOTICE: &str = "4-layer semantic .npkg diff & upgrade-gate check ONLY — execution_admitted is strictly false until live authenticated admission.";
     match format {
@@ -3528,7 +3620,10 @@ fn cmd_npkg_reproduce(args: &[String]) -> Result<(), CliError> {
             println!("{rendered}");
         }
         OutputFormat::Text => {
-            println!("Noble .npkg Reproducibility Check ({})", npkg_file.display());
+            println!(
+                "Noble .npkg Reproducibility Check ({})",
+                npkg_file.display()
+            );
             println!("  NOTICE                     : {NOTICE}");
             println!("  matched                    : {matched}");
             println!("  provenance_blake3_matched  : {provenance_matched}");
@@ -3762,10 +3857,16 @@ fn cmd_npkg_inspect_witness(args: &[String]) -> Result<(), CliError> {
             println!("{rendered}");
         }
         OutputFormat::Text => {
-            println!("Noble .npkg Compact Witness Inspection ({})", npkg_file.display());
+            println!(
+                "Noble .npkg Compact Witness Inspection ({})",
+                npkg_file.display()
+            );
             println!("  NOTICE                       : {NOTICE}");
             println!("  schema                       : {}", compact.schema);
-            println!("  witness_blake3               : {}", compact.witness_blake3);
+            println!(
+                "  witness_blake3               : {}",
+                compact.witness_blake3
+            );
             println!("  witness_kind                 : {kind_variant} ({kind_str})");
             println!("  trust_role                   : {trust_role_str}");
             println!("  compact_witness_bytes        : {compact_witness_bytes} B");
@@ -3782,9 +3883,12 @@ fn cmd_npkg_inspect_witness(args: &[String]) -> Result<(), CliError> {
 fn cmd_dispatch_verify(explicit_bin_dir: Option<&Path>, args: &[String]) -> Result<u8, CliError> {
     let (bin_dir_override, rest) = extract_leading_bin_dir(explicit_bin_dir, args)?;
     match rest.first().map(String::as_str) {
-        Some("pcc") | Some("--pcc") => {
-            cmd_dispatch(SiblingBinary::NoblePcc, &[], bin_dir_override.as_deref(), &rest[1..])
-        }
+        Some("pcc") | Some("--pcc") => cmd_dispatch(
+            SiblingBinary::NoblePcc,
+            &[],
+            bin_dir_override.as_deref(),
+            &rest[1..],
+        ),
         _ => cmd_dispatch(
             SiblingBinary::NobleWitnessCheck,
             &[],
@@ -4249,7 +4353,12 @@ fn nssa_validate_ident(name: &str, line: usize, col: usize) -> Result<String, Cl
     let trimmed = name.trim();
     let mut chars = trimmed.chars();
     let Some(first) = chars.next() else {
-        return Err(nssa_check_err("E_SW_PARSE", line, col, "empty function identifier"));
+        return Err(nssa_check_err(
+            "E_SW_PARSE",
+            line,
+            col,
+            "empty function identifier",
+        ));
     };
     if !(first.is_ascii_alphabetic() || first == '_')
         || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -4293,7 +4402,12 @@ fn nssa_parse_u64(tok: &str, line: usize, col: usize) -> Result<u64, CliError> {
     let s = tok.trim().replace('_', "");
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16).map_err(|e| {
-            nssa_check_err("E_SW_PARSE", line, col, format!("invalid hex immediate `{tok}`: {e}"))
+            nssa_check_err(
+                "E_SW_PARSE",
+                line,
+                col,
+                format!("invalid hex immediate `{tok}`: {e}"),
+            )
         })
     } else if let Some(neg) = s.strip_prefix('-') {
         let mag = neg.parse::<u64>().map_err(|e| {
@@ -4446,7 +4560,10 @@ impl NssaStaticChecker {
         let key = nssa_validate_var(name, line, col)?;
         if is_mut_decl {
             self.mutable_vars.insert(key.clone());
-        } else if self.defined.contains(&key) && !self.mutable_vars.contains(&key) && !is_explicit_set {
+        } else if self.defined.contains(&key)
+            && !self.mutable_vars.contains(&key)
+            && !is_explicit_set
+        {
             self.record_hazard(
                 "H_SSA_LINEARITY_REASSIGN",
                 "warning",
@@ -4478,7 +4595,12 @@ impl NssaStaticChecker {
         Ok(key)
     }
 
-    fn resolve_operand(&self, tok: &str, line: usize, col: usize) -> Result<(Option<String>, bool, bool), CliError> {
+    fn resolve_operand(
+        &self,
+        tok: &str,
+        line: usize,
+        col: usize,
+    ) -> Result<(Option<String>, bool, bool), CliError> {
         let t = tok.trim();
         if t.starts_with('%') {
             let v = self.lookup_var(t, line, col)?;
@@ -4500,7 +4622,12 @@ impl NssaStaticChecker {
     ) -> Result<(), CliError> {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         let Some(&kind) = tokens.first() else {
-            return Err(nssa_check_err("E_SW_PARSE", line, col, "empty `@pre` directive"));
+            return Err(nssa_check_err(
+                "E_SW_PARSE",
+                line,
+                col,
+                "empty `@pre` directive",
+            ));
         };
         match kind {
             "readable_const" | "writable_const" => {
@@ -4700,28 +4827,27 @@ impl NssaStaticChecker {
                 ));
             }
             let p = raw_param.trim();
-            let (name, is_buf) = if let Some(v) =
-                p.strip_prefix("buf.u8 ").or_else(|| p.strip_prefix("buf "))
-            {
-                (v.trim(), true)
-            } else if let Some((v, ty)) = p.split_once(':') {
-                if ty.trim() != "i64" {
+            let (name, is_buf) =
+                if let Some(v) = p.strip_prefix("buf.u8 ").or_else(|| p.strip_prefix("buf ")) {
+                    (v.trim(), true)
+                } else if let Some((v, ty)) = p.split_once(':') {
+                    if ty.trim() != "i64" {
+                        return Err(nssa_check_err(
+                            "E_SW_PARSE",
+                            line_no,
+                            col_no,
+                            format!("unsupported parameter type `{}`", ty.trim()),
+                        ));
+                    }
+                    (v.trim(), false)
+                } else {
                     return Err(nssa_check_err(
                         "E_SW_PARSE",
                         line_no,
                         col_no,
-                        format!("unsupported parameter type `{}`", ty.trim()),
+                        format!("invalid parameter syntax `{p}`"),
                     ));
-                }
-                (v.trim(), false)
-            } else {
-                return Err(nssa_check_err(
-                    "E_SW_PARSE",
-                    line_no,
-                    col_no,
-                    format!("invalid parameter syntax `{p}`"),
-                ));
-            };
+                };
             let vname = nssa_validate_var(name, line_no, col_no)?;
             if self.slots.insert(vname.clone(), slot_idx).is_some() {
                 return Err(nssa_check_err(
@@ -4912,7 +5038,12 @@ impl NssaStaticChecker {
     fn parse_buf_store(&mut self, rest: &str, line: usize, col: usize) -> Result<(), CliError> {
         let rest = rest.strip_prefix("volatile.").unwrap_or(rest);
         let (width_tok, ops) = rest.split_once(char::is_whitespace).ok_or_else(|| {
-            nssa_check_err("E_SW_PARSE", line, col, format!("invalid store syntax `{rest}`"))
+            nssa_check_err(
+                "E_SW_PARSE",
+                line,
+                col,
+                format!("invalid store syntax `{rest}`"),
+            )
         })?;
         match width_tok.trim() {
             "u8" | "u16" | "u32" | "u64" => {}
@@ -5046,13 +5177,8 @@ impl NssaStaticChecker {
             )?;
             (false, false, sec)
         } else if let Some(rest) = rhs.strip_prefix("call ") {
-            let sec = self.parse_call_syntax(
-                rest.trim(),
-                "call",
-                "E_CALL_UNKNOWN_HASH",
-                line,
-                col,
-            )?;
+            let sec =
+                self.parse_call_syntax(rest.trim(), "call", "E_CALL_UNKNOWN_HASH", line, col)?;
             (false, false, sec)
         } else if let Some(rest) = rhs
             .strip_prefix("buf.load_be.")
@@ -5060,7 +5186,12 @@ impl NssaStaticChecker {
         {
             let rest = rest.strip_prefix("volatile.").unwrap_or(rest);
             let (width_tok, ops) = rest.split_once(char::is_whitespace).ok_or_else(|| {
-                nssa_check_err("E_SW_PARSE", line, col, format!("invalid load syntax `{rest}`"))
+                nssa_check_err(
+                    "E_SW_PARSE",
+                    line,
+                    col,
+                    format!("invalid load syntax `{rest}`"),
+                )
             })?;
             match width_tok.trim() {
                 "u8" | "u16" | "u32" | "u64" => {}
@@ -5182,12 +5313,16 @@ impl NssaStaticChecker {
                 "E_SW_NESTING_TOO_DEEP",
                 line,
                 col,
-                format!("control-flow nesting depth exceeds maximum {MAX_NSSA_CHECK_NESTING_DEPTH}"),
+                format!(
+                    "control-flow nesting depth exceeds maximum {MAX_NSSA_CHECK_NESTING_DEPTH}"
+                ),
             ));
         }
         let cond_str = rest
             .strip_suffix('{')
-            .ok_or_else(|| nssa_check_err("E_SW_PARSE", line, col, "`if` header must end with `{`"))?
+            .ok_or_else(|| {
+                nssa_check_err("E_SW_PARSE", line, col, "`if` header must end with `{`")
+            })?
             .trim();
         let (_cv, cond_secret, _) = self.resolve_operand(cond_str, line, col)?;
         self.branch_count = self.branch_count.saturating_add(1);
@@ -5248,20 +5383,19 @@ impl NssaStaticChecker {
                 "E_SW_NESTING_TOO_DEEP",
                 line,
                 col,
-                format!("control-flow nesting depth exceeds maximum {MAX_NSSA_CHECK_NESTING_DEPTH}"),
+                format!(
+                    "control-flow nesting depth exceeds maximum {MAX_NSSA_CHECK_NESTING_DEPTH}"
+                ),
             ));
         }
         let header = rest
             .strip_suffix('{')
-            .ok_or_else(|| nssa_check_err("E_SW_PARSE", line, col, "`for` header must end with `{`"))?
+            .ok_or_else(|| {
+                nssa_check_err("E_SW_PARSE", line, col, "`for` header must end with `{`")
+            })?
             .trim();
         let (iter_raw, range_raw) = header.split_once(" in ").ok_or_else(|| {
-            nssa_check_err(
-                "E_SW_PARSE",
-                line,
-                col,
-                "expected `for %i in 0..<count> {`",
-            )
+            nssa_check_err("E_SW_PARSE", line, col, "expected `for %i in 0..<count> {`")
         })?;
         let count_tok = range_raw.trim().strip_prefix("0..").ok_or_else(|| {
             nssa_check_err(
@@ -5280,7 +5414,10 @@ impl NssaStaticChecker {
                 "warning",
                 line,
                 col,
-                format!("secret-dependent loop bound `0..{}` leaks iteration count", count_tok.trim()),
+                format!(
+                    "secret-dependent loop bound `0..{}` leaks iteration count",
+                    count_tok.trim()
+                ),
                 "loop over a public constant bound and mask interior updates",
             );
         } else if !count_bounded {
@@ -5346,7 +5483,10 @@ impl NssaStaticChecker {
                 "E_SW_TRAILING_SOURCE",
                 trail.line_no,
                 trail.col_no,
-                format!("unexpected trailing source after top-level `}}`: `{}`", trail.text),
+                format!(
+                    "unexpected trailing source after top-level `}}`: `{}`",
+                    trail.text
+                ),
             ));
         }
         if !saw_ret {
@@ -5405,7 +5545,9 @@ fn cmd_check(args: &[String]) -> Result<(), CliError> {
                     .get(i + 1)
                     .ok_or_else(|| CliError::usage("--nssa requires a file path"))?;
                 if nssa_path.is_some() {
-                    return Err(CliError::usage("duplicate .nssa path argument for `noble check`"));
+                    return Err(CliError::usage(
+                        "duplicate .nssa path argument for `noble check`",
+                    ));
                 }
                 nssa_path = Some(PathBuf::from(val));
                 i += 2;
@@ -5447,10 +5589,14 @@ fn cmd_check(args: &[String]) -> Result<(), CliError> {
         }
     }
 
-    let path = nssa_path.ok_or_else(|| CliError::usage("usage: noble check <FILE.nssa> [--json]"))?;
+    let path =
+        nssa_path.ok_or_else(|| CliError::usage("usage: noble check <FILE.nssa> [--json]"))?;
     let bytes = read_regular_file_bounded(&path, MAX_NSSA_CHECK_FILE_BYTES, ".nssa source")?;
     let src = String::from_utf8(bytes).map_err(|e| {
-        CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
+        CliError::fail(
+            "E_SW_PARSE",
+            format!(".nssa source is not valid UTF-8: {e}"),
+        )
     })?;
 
     let report = NssaStaticChecker::new(&src).run()?;
@@ -5623,6 +5769,31 @@ fn set_unique_path(
     Ok(())
 }
 
+fn next_flag_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    expected: &str,
+) -> Result<&'a str, CliError> {
+    let val = args
+        .get(*i + 1)
+        .ok_or_else(|| CliError::usage(format!("{flag} requires {expected}")))?;
+    *i += 2;
+    Ok(val.as_str())
+}
+
+fn take_unique_path_arg(
+    args: &[String],
+    i: &mut usize,
+    slot: &mut Option<PathBuf>,
+    flag: &str,
+    expected: &str,
+    cmd_name: &str,
+) -> Result<(), CliError> {
+    let val = next_flag_value(args, i, flag, expected)?;
+    set_unique_path(slot, flag, val, cmd_name)
+}
+
 fn cmd_delta_encode(args: &[String]) -> Result<(), CliError> {
     let started = Instant::now();
     let mut base_path: Option<PathBuf> = None;
@@ -5633,27 +5804,30 @@ fn cmd_delta_encode(args: &[String]) -> Result<(), CliError> {
 
     while i < args.len() {
         match args[i].as_str() {
-            "--base" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--base requires a file path"))?;
-                set_unique_path(&mut base_path, "--base", val, "noble delta encode")?;
-                i += 2;
-            }
-            "--full" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--full requires a file path"))?;
-                set_unique_path(&mut full_path, "--full", val, "noble delta encode")?;
-                i += 2;
-            }
-            "--out" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--out requires a file path"))?;
-                set_unique_path(&mut out_path, "--out", val, "noble delta encode")?;
-                i += 2;
-            }
+            "--base" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut base_path,
+                "--base",
+                "a file path",
+                "noble delta encode",
+            )?,
+            "--full" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut full_path,
+                "--full",
+                "a file path",
+                "noble delta encode",
+            )?,
+            "--out" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut out_path,
+                "--out",
+                "a file path",
+                "noble delta encode",
+            )?,
             "--json" => {
                 format = OutputFormat::Json;
                 i += 1;
@@ -5732,8 +5906,8 @@ fn cmd_delta_encode(args: &[String]) -> Result<(), CliError> {
     )
     .map_err(|e| CliError::fail(e.code, e.message))?;
 
-    let decoded = decode_binary_delta_export(&delta_wire)
-        .map_err(|e| CliError::fail(e.code, e.message))?;
+    let decoded =
+        decode_binary_delta_export(&delta_wire).map_err(|e| CliError::fail(e.code, e.message))?;
     let BinaryDeltaHeader {
         version,
         flags: _,
@@ -5794,9 +5968,7 @@ fn cmd_delta_encode(args: &[String]) -> Result<(), CliError> {
             println!("  trust_role           : nostd_lean_kernel_delta_encode (execution_admitted=false)");
             println!("  base_closure_blake3  : {base_closure_hex}");
             println!("  delta_payload_blake3 : {delta_payload_hex}");
-            println!(
-                "  declarations         : base={base_decl_count}, delta={delta_decl_count}"
-            );
+            println!("  declarations         : base={base_decl_count}, delta={delta_decl_count}");
             println!(
                 "  wire_bytes           : delta={delta_wire_bytes} B (full={full_ndjson_bytes} B, reduction={byte_reduction_x:.2}x)"
             );
@@ -5816,20 +5988,22 @@ fn cmd_delta_verify(args: &[String]) -> Result<(), CliError> {
 
     while i < args.len() {
         match args[i].as_str() {
-            "--base" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--base requires a file path"))?;
-                set_unique_path(&mut base_path, "--base", val, "noble delta verify")?;
-                i += 2;
-            }
-            "--delta" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--delta requires a file path"))?;
-                set_unique_path(&mut delta_path, "--delta", val, "noble delta verify")?;
-                i += 2;
-            }
+            "--base" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut base_path,
+                "--base",
+                "a file path",
+                "noble delta verify",
+            )?,
+            "--delta" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut delta_path,
+                "--delta",
+                "a file path",
+                "noble delta verify",
+            )?,
             "--target-decl" => {
                 let val = args
                     .get(i + 1)
@@ -6121,10 +6295,7 @@ fn derive_default_project_name(dir: &Path) -> String {
         }
     }
     if sanitized.is_empty() || !sanitized.as_bytes()[0].is_ascii_alphabetic() {
-        format!("noble_{sanitized}")
-            .chars()
-            .take(64)
-            .collect()
+        format!("noble_{sanitized}").chars().take(64).collect()
     } else {
         sanitized.chars().take(64).collect()
     }
@@ -6155,15 +6326,17 @@ fn cmd_init(args: &[String]) -> Result<(), CliError> {
                     .get(i + 1)
                     .ok_or_else(|| CliError::usage("--name requires a package name"))?;
                 if pkg_name.is_some() {
-                    return Err(CliError::usage("duplicate --name argument for `noble init`"));
+                    return Err(CliError::usage(
+                        "duplicate --name argument for `noble init`",
+                    ));
                 }
                 pkg_name = Some(validate_project_name(val)?);
                 i += 2;
             }
             "--template" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--template requires `kernel` or `stdlib-ffi`"))?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    CliError::usage("--template requires `kernel` or `stdlib-ffi`")
+                })?;
                 template = InitTemplate::parse(val)?;
                 i += 2;
             }
@@ -6178,7 +6351,9 @@ fn cmd_init(args: &[String]) -> Result<(), CliError> {
             other => {
                 if let Some(val) = other.strip_prefix("--name=") {
                     if pkg_name.is_some() {
-                        return Err(CliError::usage("duplicate --name argument for `noble init`"));
+                        return Err(CliError::usage(
+                            "duplicate --name argument for `noble init`",
+                        ));
                     }
                     pkg_name = Some(validate_project_name(val)?);
                     i += 1;
@@ -6390,17 +6565,18 @@ fn cmd_export_ffi(args: &[String]) -> Result<(), CliError> {
                     exit_code: 0,
                 });
             }
-            "--out-dir" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--out-dir requires a directory path"))?;
-                set_unique_path(&mut out_dir, "--out-dir", val, "noble export-ffi")?;
-                i += 2;
-            }
+            "--out-dir" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut out_dir,
+                "--out-dir",
+                "a directory path",
+                "noble export-ffi",
+            )?,
             "--kernels" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--kernels requires `all` or a comma-separated list"))?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    CliError::usage("--kernels requires `all` or a comma-separated list")
+                })?;
                 if kernels_spec.is_some() {
                     return Err(CliError::usage(
                         "duplicate --kernels argument for `noble export-ffi`",
@@ -6562,7 +6738,9 @@ fn cmd_export_ffi(args: &[String]) -> Result<(), CliError> {
                 exported_dir.display()
             );
             println!("  compiler             : {compiler_used}");
-            println!("  shared library       : {so_filename} ({so_byte_len} B, blake3={so_blake3})");
+            println!(
+                "  shared library       : {so_filename} ({so_byte_len} B, blake3={so_blake3})"
+            );
             println!("  manifest_blake3      : {manifest_content_blake3}");
             println!("  integrity_verified   : {integrity_verified}");
             println!("  admitted             : {admitted} (independent_kernel_verified={independent_kernel_verified})");
@@ -6625,13 +6803,15 @@ fn load_validated_valence_cache_file(
         )
     })?;
     reject_duplicate_json_keys(&raw)?;
-    parse_and_validate_valence_cache_json(&raw)
-        .map_err(|err| CliError::fail(err.code, err.message))
+    parse_and_validate_valence_cache_json(&raw).map_err(|err| CliError::fail(err.code, err.message))
 }
 
 fn load_validated_distilled_hints_file(path: &Path) -> Result<DistilledHintStore, CliError> {
-    let bytes =
-        read_regular_file_bounded(path, MAX_DISTILLED_HINTS_BYTES, "Valence distilled hints JSON")?;
+    let bytes = read_regular_file_bounded(
+        path,
+        MAX_DISTILLED_HINTS_BYTES,
+        "Valence distilled hints JSON",
+    )?;
     let raw = String::from_utf8(bytes).map_err(|e| {
         CliError::fail(
             "E_VALENCE_HINTS_JSON",
@@ -6817,20 +6997,22 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
                 }
                 i += 2;
             }
-            "--cache" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--cache requires a valence-cache.json path"))?;
-                set_unique_path(&mut cache_path, "--cache", val, "noble guard-nssa")?;
-                i += 2;
-            }
-            "--hints" => {
-                let val = args.get(i + 1).ok_or_else(|| {
-                    CliError::usage("--hints requires a valence.distilled-hints.v1 JSON path")
-                })?;
-                set_unique_path(&mut hints_path, "--hints", val, "noble guard-nssa")?;
-                i += 2;
-            }
+            "--cache" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut cache_path,
+                "--cache",
+                "a valence-cache.json path",
+                "noble guard-nssa",
+            )?,
+            "--hints" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut hints_path,
+                "--hints",
+                "a valence.distilled-hints.v1 JSON path",
+                "noble guard-nssa",
+            )?,
             "-h" | "--help" => {
                 eprintln!(
                     "usage: noble guard-nssa (<FILE.nssa>... | --stdin [--file <LABEL>]) [--fastvc] [--cache <FILE>] [--hints <FILE>] [--json]"
@@ -6887,7 +7069,10 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
             .unwrap_or_else(|| "<stdin>".to_string());
         let bytes = read_stdin_bounded(MAX_GUARD_NSSA_BYTES)?;
         let source = String::from_utf8(bytes).map_err(|e| {
-            CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
+            CliError::fail(
+                "E_SW_PARSE",
+                format!(".nssa source is not valid UTF-8: {e}"),
+            )
         })?;
         let report = guard_nssa_with_fastvc_cache_and_hints(
             &label,
@@ -6920,7 +7105,10 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
         let label = path.display().to_string();
         let bytes = read_regular_file_bounded(path, MAX_GUARD_NSSA_BYTES, ".nssa source")?;
         let source = String::from_utf8(bytes).map_err(|e| {
-            CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
+            CliError::fail(
+                "E_SW_PARSE",
+                format!(".nssa source is not valid UTF-8: {e}"),
+            )
         })?;
         let report = guard_nssa_with_fastvc_cache_and_hints(
             &label,
@@ -6950,7 +7138,10 @@ fn cmd_guard_nssa(args: &[String]) -> Result<u8, CliError> {
         let label = path.display().to_string();
         let bytes = read_regular_file_bounded(path, MAX_GUARD_NSSA_BYTES, ".nssa source")?;
         let source = String::from_utf8(bytes).map_err(|e| {
-            CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
+            CliError::fail(
+                "E_SW_PARSE",
+                format!(".nssa source is not valid UTF-8: {e}"),
+            )
         })?;
         let report = guard_nssa_with_fastvc_cache_and_hints(
             &label,
@@ -7076,7 +7267,10 @@ fn lower_for_build_verified(
             let pid = std::process::id();
             let dir = std::env::temp_dir().join(format!("noble-build-verified-{pid}"));
             fs::create_dir_all(&dir).map_err(|e| {
-                CliError::fail("E_BUILD_VERIFIED_IO", format!("failed creating scratch dir: {e}"))
+                CliError::fail(
+                    "E_BUILD_VERIFIED_IO",
+                    format!("failed creating scratch dir: {e}"),
+                )
             })?;
             Some(dir)
         } else {
@@ -7091,7 +7285,10 @@ fn lower_for_build_verified(
         let ssa_arg_path = if exec_source != fs::read_to_string(nssa_path).unwrap_or_default() {
             let p = target_dir.join(format!("{stem}.exec.nssa"));
             fs::write(&p, exec_source).map_err(|e| {
-                CliError::fail("E_BUILD_VERIFIED_IO", format!("failed writing exec nssa: {e}"))
+                CliError::fail(
+                    "E_BUILD_VERIFIED_IO",
+                    format!("failed writing exec nssa: {e}"),
+                )
             })?;
             p
         } else {
@@ -7127,7 +7324,10 @@ fn lower_for_build_verified(
                 let bin_bytes = fs::read(&out_bin_path).map_err(|e| {
                     CliError::fail(
                         "E_BUILD_VERIFIED_IO",
-                        format!("failed reading lowered bin `{}`: {e}", out_bin_path.display()),
+                        format!(
+                            "failed reading lowered bin `{}`: {e}",
+                            out_bin_path.display()
+                        ),
                     )
                 })?;
                 let text_blake3 = encode_hex(blake3::hash(&bin_bytes).as_bytes());
@@ -7138,10 +7338,7 @@ fn lower_for_build_verified(
                     .as_u64()
                     .and_then(|v| usize::try_from(v).ok())
                     .unwrap_or(0);
-                let fn_name = meta["fn_name"]
-                    .as_str()
-                    .unwrap_or(fn_name_hint)
-                    .to_string();
+                let fn_name = meta["fn_name"].as_str().unwrap_or(fn_name_hint).to_string();
                 let res = BuildVerifiedLoweringResult {
                     backend: "noble-lower:compile-store-world-regalloc",
                     fn_name,
@@ -7174,13 +7371,17 @@ fn lower_for_build_verified(
     }
 
     // In-process fallback using the same `noble_lower::store_world_regalloc` compiler crate.
-    let art = noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc(exec_source, None)
-        .map_err(|e| {
-            CliError::fail(
-                "E_BUILD_VERIFIED_LOWER",
-                format!("noble-lower regalloc lowering failed ({}): {}", e.code, e.message),
-            )
-        })?;
+    let art =
+        noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc(exec_source, None)
+            .map_err(|e| {
+                CliError::fail(
+                    "E_BUILD_VERIFIED_LOWER",
+                    format!(
+                        "noble-lower regalloc lowering failed ({}): {}",
+                        e.code, e.message
+                    ),
+                )
+            })?;
     let mut out_bin_str = None;
     let mut out_elf_str = None;
     if let Some(dir) = out_dir {
@@ -7226,34 +7427,38 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
 
     while i < args.len() {
         match args[i].as_str() {
-            "--cache" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--cache requires a valence-cache.json path"))?;
-                set_unique_path(&mut cache_path, "--cache", val, "noble build-verified")?;
-                i += 2;
-            }
-            "--hints" => {
-                let val = args.get(i + 1).ok_or_else(|| {
-                    CliError::usage("--hints requires a valence.distilled-hints.v1 JSON path")
-                })?;
-                set_unique_path(&mut hints_path, "--hints", val, "noble build-verified")?;
-                i += 2;
-            }
-            "--out-dir" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--out-dir requires a directory path"))?;
-                set_unique_path(&mut out_dir, "--out-dir", val, "noble build-verified")?;
-                i += 2;
-            }
-            "--store-dir" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--store-dir requires a directory path"))?;
-                set_unique_path(&mut store_dir, "--store-dir", val, "noble build-verified")?;
-                i += 2;
-            }
+            "--cache" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut cache_path,
+                "--cache",
+                "a valence-cache.json path",
+                "noble build-verified",
+            )?,
+            "--hints" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut hints_path,
+                "--hints",
+                "a valence.distilled-hints.v1 JSON path",
+                "noble build-verified",
+            )?,
+            "--out-dir" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut out_dir,
+                "--out-dir",
+                "a directory path",
+                "noble build-verified",
+            )?,
+            "--store-dir" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut store_dir,
+                "--store-dir",
+                "a directory path",
+                "noble build-verified",
+            )?,
             "--json" => {
                 format = OutputFormat::Json;
                 i += 1;
@@ -7297,7 +7502,10 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
     let label = path.display().to_string();
     let bytes = read_regular_file_bounded(&path, MAX_GUARD_NSSA_BYTES, ".nssa source")?;
     let source = String::from_utf8(bytes).map_err(|e| {
-        CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
+        CliError::fail(
+            "E_SW_PARSE",
+            format!(".nssa source is not valid UTF-8: {e}"),
+        )
     })?;
 
     let validated_cache = match &cache_path {
@@ -7358,9 +7566,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
                 println!("{rendered}");
             }
             OutputFormat::Text => {
-                println!(
-                    "NOBLE BUILD-VERIFIED FAIL (guard_fastvc): {label} ({elapsed_ms:.2} ms)"
-                );
+                println!("NOBLE BUILD-VERIFIED FAIL (guard_fastvc): {label} ({elapsed_ms:.2} ms)");
                 for diag in &guard_report.diagnostics {
                     println!(
                         "  [{} {} line {}] {}",
@@ -7391,10 +7597,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
         "no_cache"
     };
 
-    let primary_cache_lookup = guard_report
-        .cache
-        .as_ref()
-        .and_then(|c| c.lookups.first());
+    let primary_cache_lookup = guard_report.cache.as_ref().and_then(|c| c.lookups.first());
     let cached_key_hash = primary_cache_lookup.and_then(|l| l.key_hash.clone());
     let cached_proof_hash = primary_cache_lookup.and_then(|l| l.proof_artifact_hash.clone());
 
@@ -7416,9 +7619,7 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
     let binding_digest = compute_build_verified_binding_digest(
         &primary_fn_blake3,
         lowering_opt.as_ref().map(|l| l.text_blake3.as_str()),
-        lowering_opt
-            .as_ref()
-            .and_then(|l| l.elf_blake3.as_deref()),
+        lowering_opt.as_ref().and_then(|l| l.elf_blake3.as_deref()),
         cached_proof_hash.as_deref(),
     );
 
@@ -7482,7 +7683,9 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
                 let (_, root_digest, _) = fleet_store
                     .mantle_store_mut()
                     .publish_castore_envelope(&node, &raw_bin)
-                    .map_err(|e| CliError::fail("E_STORE_PUBLISH", format!("publish castore: {e}")))?;
+                    .map_err(|e| {
+                        CliError::fail("E_STORE_PUBLISH", format!("publish castore: {e}"))
+                    })?;
                 let (_, fetched) = fleet_store
                     .mantle_store_mut()
                     .read_castore_envelope(&root_digest)
@@ -7515,7 +7718,9 @@ fn cmd_build_verified(args: &[String], explicit_bin_dir: Option<&Path>) -> Resul
                 let _ = bv
                     .finish()
                     .map_err(|e| CliError::fail("E_BAO_FINISH", e.to_string()))?;
-                Some(noble_store_core::fleet_ca_store::format_mantle_castore_uri(&root_digest))
+                Some(noble_store_core::fleet_ca_store::format_mantle_castore_uri(
+                    &root_digest,
+                ))
             } else {
                 None
             }
@@ -7591,12 +7796,13 @@ fn resolve_repo_root_for_gate(explicit: Option<&Path>) -> Result<PathBuf, CliErr
             )
         });
     }
-    let cwd = env::current_dir().map_err(|e| {
-        CliError::fail("E_DOGFOOD_REPO_ROOT", format!("failed reading cwd: {e}"))
-    })?;
+    let cwd = env::current_dir()
+        .map_err(|e| CliError::fail("E_DOGFOOD_REPO_ROOT", format!("failed reading cwd: {e}")))?;
     let mut cur = cwd.as_path();
     loop {
-        if cur.join("kernels/dogfood/noble_hygiene_scan.nssa").is_file()
+        if cur
+            .join("kernels/dogfood/noble_hygiene_scan.nssa")
+            .is_file()
             && cur.join("tools/noble-spec-dossier/dossiers").is_dir()
         {
             return Ok(cur.to_path_buf());
@@ -7615,13 +7821,14 @@ fn cmd_dogfood_gate(args: &[String]) -> Result<u8, CliError> {
 
     while i < args.len() {
         match args[i].as_str() {
-            "--repo-root" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--repo-root requires a directory path"))?;
-                set_unique_path(&mut repo_root_arg, "--repo-root", val, "noble dogfood-gate")?;
-                i += 2;
-            }
+            "--repo-root" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut repo_root_arg,
+                "--repo-root",
+                "a directory path",
+                "noble dogfood-gate",
+            )?,
             "--json" => {
                 format = OutputFormat::Json;
                 i += 1;
@@ -7771,18 +7978,14 @@ fn cmd_two_level_guard(args: &[String]) -> Result<u8, CliError> {
 
     while i < args.len() {
         match args[i].as_str() {
-            "--repo-root" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--repo-root requires a directory path"))?;
-                set_unique_path(
-                    &mut repo_root_arg,
-                    "--repo-root",
-                    val,
-                    "noble two-level-guard",
-                )?;
-                i += 2;
-            }
+            "--repo-root" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut repo_root_arg,
+                "--repo-root",
+                "a directory path",
+                "noble two-level-guard",
+            )?,
             "--json" => {
                 format = OutputFormat::Json;
                 i += 1;
@@ -7848,9 +8051,7 @@ fn cmd_two_level_guard(args: &[String]) -> Result<u8, CliError> {
             println!(
                 "  cross_route_sep      : verified={cross_route_separation_verified}, kernels_separated={kernels_separated}"
             );
-            println!(
-                "  adversarial_controls : rejected={adversarial_controls_rejected}"
-            );
+            println!("  adversarial_controls : rejected={adversarial_controls_rejected}");
             println!("  report_blake3        : {report_blake3}");
             for err in failures {
                 println!("  FAIL: {err}");
@@ -7871,25 +8072,22 @@ fn cmd_spec_breaker_gate(args: &[String]) -> Result<u8, CliError> {
 
     while i < args.len() {
         match args[i].as_str() {
-            "--dossier" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--dossier requires a JSON path"))?;
-                set_unique_path(&mut dossier_path, "--dossier", val, "noble spec-breaker-gate")?;
-                i += 2;
-            }
-            "--repo-root" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--repo-root requires a directory path"))?;
-                set_unique_path(
-                    &mut repo_root_arg,
-                    "--repo-root",
-                    val,
-                    "noble spec-breaker-gate",
-                )?;
-                i += 2;
-            }
+            "--dossier" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut dossier_path,
+                "--dossier",
+                "a JSON path",
+                "noble spec-breaker-gate",
+            )?,
+            "--repo-root" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut repo_root_arg,
+                "--repo-root",
+                "a directory path",
+                "noble spec-breaker-gate",
+            )?,
             "--strict-redteam" => {
                 strict_redteam = true;
                 i += 1;
@@ -8020,7 +8218,9 @@ fn cmd_spec_breaker_gate(args: &[String]) -> Result<u8, CliError> {
             if let Some(code) = error_code {
                 println!(
                     "  error [{code}]: {}",
-                    error_message.as_deref().unwrap_or("spec-breaker gate failed")
+                    error_message
+                        .as_deref()
+                        .unwrap_or("spec-breaker gate failed")
                 );
             }
         }
@@ -8062,63 +8262,60 @@ fn cmd_valence_export(args: &[String]) -> Result<(), CliError> {
 
     while i < args.len() {
         match args[i].as_str() {
-            "--nssa" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--nssa requires a file path"))?;
-                set_unique_path(&mut nssa_path, "--nssa", val, "noble valence-export")?;
-                i += 2;
-            }
+            "--nssa" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut nssa_path,
+                "--nssa",
+                "a file path",
+                "noble valence-export",
+            )?,
             "--spec-id" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--spec-id requires a 64-hex BLAKE3 digest"))?;
+                let val = next_flag_value(args, &mut i, "--spec-id", "a 64-hex BLAKE3 digest")?;
                 set_unique_string(&mut spec_id, "--spec-id", val, "noble valence-export")?;
-                i += 2;
             }
             "--contract-id" => {
-                let val = args.get(i + 1).ok_or_else(|| {
-                    CliError::usage("--contract-id requires a 64-hex BLAKE3 digest")
-                })?;
+                let val = next_flag_value(args, &mut i, "--contract-id", "a 64-hex BLAKE3 digest")?;
                 set_unique_string(
                     &mut contract_id,
                     "--contract-id",
                     val,
                     "noble valence-export",
                 )?;
-                i += 2;
             }
-            "--npkg" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--npkg requires a file path"))?;
-                set_unique_path(&mut npkg_path, "--npkg", val, "noble valence-export")?;
-                i += 2;
-            }
-            "--evidence" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--evidence requires a file path"))?;
-                set_unique_path(&mut evidence_path, "--evidence", val, "noble valence-export")?;
-                i += 2;
-            }
+            "--npkg" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut npkg_path,
+                "--npkg",
+                "a file path",
+                "noble valence-export",
+            )?,
+            "--evidence" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut evidence_path,
+                "--evidence",
+                "a file path",
+                "noble valence-export",
+            )?,
             "--repo" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--repo requires a repository name"))?;
+                let val = next_flag_value(args, &mut i, "--repo", "a repository name")?;
                 if val.trim().is_empty() {
-                    return Err(CliError::usage("--repo requires a non-empty repository name"));
+                    return Err(CliError::usage(
+                        "--repo requires a non-empty repository name",
+                    ));
                 }
                 repos.insert(val.trim().to_string());
-                i += 2;
             }
-            "--out" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--out requires a file path"))?;
-                set_unique_path(&mut out_path, "--out", val, "noble valence-export")?;
-                i += 2;
-            }
+            "--out" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut out_path,
+                "--out",
+                "a file path",
+                "noble valence-export",
+            )?,
             "--json" => {
                 format = OutputFormat::Json;
                 i += 1;
@@ -8148,11 +8345,18 @@ fn cmd_valence_export(args: &[String]) -> Result<(), CliError> {
                     set_unique_path(&mut npkg_path, "--npkg", val, "noble valence-export")?;
                     i += 1;
                 } else if let Some(val) = other.strip_prefix("--evidence=") {
-                    set_unique_path(&mut evidence_path, "--evidence", val, "noble valence-export")?;
+                    set_unique_path(
+                        &mut evidence_path,
+                        "--evidence",
+                        val,
+                        "noble valence-export",
+                    )?;
                     i += 1;
                 } else if let Some(val) = other.strip_prefix("--repo=") {
                     if val.trim().is_empty() {
-                        return Err(CliError::usage("--repo= requires a non-empty repository name"));
+                        return Err(CliError::usage(
+                            "--repo= requires a non-empty repository name",
+                        ));
                     }
                     repos.insert(val.trim().to_string());
                     i += 1;
@@ -8168,19 +8372,19 @@ fn cmd_valence_export(args: &[String]) -> Result<(), CliError> {
         }
     }
 
-    let nssa_path = nssa_path.ok_or_else(|| {
-        CliError::usage("`noble valence-export` requires --nssa <FILE>")
-    })?;
-    let spec_id = spec_id.ok_or_else(|| {
-        CliError::usage("`noble valence-export` requires --spec-id <HEX>")
-    })?;
-    let contract_id = contract_id.ok_or_else(|| {
-        CliError::usage("`noble valence-export` requires --contract-id <HEX>")
-    })?;
+    let nssa_path = nssa_path
+        .ok_or_else(|| CliError::usage("`noble valence-export` requires --nssa <FILE>"))?;
+    let spec_id = spec_id
+        .ok_or_else(|| CliError::usage("`noble valence-export` requires --spec-id <HEX>"))?;
+    let contract_id = contract_id
+        .ok_or_else(|| CliError::usage("`noble valence-export` requires --contract-id <HEX>"))?;
 
     let nssa_bytes = read_regular_file_bounded(&nssa_path, MAX_GUARD_NSSA_BYTES, ".nssa source")?;
     let nssa_source = String::from_utf8(nssa_bytes).map_err(|e| {
-        CliError::fail("E_SW_PARSE", format!(".nssa source is not valid UTF-8: {e}"))
+        CliError::fail(
+            "E_SW_PARSE",
+            format!(".nssa source is not valid UTF-8: {e}"),
+        )
     })?;
 
     let npkg_bytes = match &npkg_path {
@@ -8194,11 +8398,8 @@ fn cmd_valence_export(args: &[String]) -> Result<(), CliError> {
 
     let evidence_source = match &evidence_path {
         Some(p) => {
-            let ev_bytes = read_regular_file_bounded(
-                p,
-                MAX_VALENCE_EVIDENCE_BYTES,
-                "Noble evidence JSON",
-            )?;
+            let ev_bytes =
+                read_regular_file_bounded(p, MAX_VALENCE_EVIDENCE_BYTES, "Noble evidence JSON")?;
             let ev_str = String::from_utf8(ev_bytes).map_err(|e| {
                 CliError::fail(
                     "E_VALENCE_EVIDENCE_JSON",
@@ -8289,10 +8490,7 @@ fn cmd_dispatch_prove(explicit_bin_dir: Option<&Path>, args: &[String]) -> Resul
             &rest[1..],
         ),
         Some(
-            "verify-option-b-export"
-            | "verify-lms-manifest"
-            | "verify-receipt"
-            | "verify-npkg",
+            "verify-option-b-export" | "verify-lms-manifest" | "verify-receipt" | "verify-npkg",
         ) => cmd_dispatch(
             SiblingBinary::NobleWitnessCheck,
             &[],
@@ -8394,7 +8592,11 @@ fn write_regular_file_checked(path: &Path, bytes: &[u8]) -> Result<(), CliError>
 }
 
 fn validate_ouroboros_hex64(hex_str: &str) -> Result<(), CliError> {
-    if hex_str.len() != 64 || !hex_str.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if hex_str.len() != 64
+        || !hex_str
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(CliError::fail(
             "E_OUROBOROS_MANIFEST_TAMPERED",
             format!("invalid CAS blob digest `{hex_str}`"),
@@ -8745,9 +8947,8 @@ fn parse_u64_cli_arg(flag: &str, raw: &str) -> Result<u64, CliError> {
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
     {
-        u64::from_str_radix(hex, 16).map_err(|e| {
-            CliError::usage(format!("invalid hex u64 for {flag} (`{trimmed}`): {e}"))
-        })
+        u64::from_str_radix(hex, 16)
+            .map_err(|e| CliError::usage(format!("invalid hex u64 for {flag} (`{trimmed}`): {e}")))
     } else {
         trimmed
             .parse::<u64>()
@@ -8814,10 +9015,7 @@ fn write_file_atomic_checked(dest: &Path, bytes: &[u8]) -> Result<(), CliError> 
             )
         })?;
     }
-    let file_name = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("blob");
+    let file_name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("blob");
     let tmp = parent.join(format!(".{file_name}.tmp-{}", unique_ephemeral_tag()));
     reject_symlink_if_exists(&tmp, "atomic temp file")?;
     fs::write(&tmp, bytes).map_err(|e| {
@@ -8876,7 +9074,9 @@ fn store_live_kernel_limits() -> KernelCheckLimits {
     }
 }
 
-fn store_live_expected_stmt(code_def: &str) -> noble_verify_core::option_b_dag::OptionBNoStdExprAst {
+fn store_live_expected_stmt(
+    code_def: &str,
+) -> noble_verify_core::option_b_dag::OptionBNoStdExprAst {
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
     let app = |f: OptionBNoStdExprAst, a: OptionBNoStdExprAst| {
         OptionBNoStdExprAst::App(Box::new(f), Box::new(a))
@@ -9094,100 +9294,101 @@ fn load_or_init_store_live_lean_base(
 
     let limits = store_live_kernel_limits();
 
-    let (base_ndjson_bytes, spec_nld1_bytes) =
-        if base_ndjson_path.is_file() && spec_nld1_path.is_file() {
-            let b = read_regular_file_bounded(
-                &base_ndjson_path,
-                STORE_LIVE_MAX_BASE_NDJSON_BYTES,
-                "cached Lean base NDJSON",
+    let (base_ndjson_bytes, spec_nld1_bytes) = if base_ndjson_path.is_file()
+        && spec_nld1_path.is_file()
+    {
+        let b = read_regular_file_bounded(
+            &base_ndjson_path,
+            STORE_LIVE_MAX_BASE_NDJSON_BYTES,
+            "cached Lean base NDJSON",
+        )?;
+        let s = read_regular_file_bounded(
+            &spec_nld1_path,
+            MAX_DELTA_WIRE_BYTES as u64,
+            "cached Lean spec NLD1",
+        )?;
+        (b, s)
+    } else {
+        if !allow_build {
+            return Err(CliError::fail(
+                "E_STORE_BASE_MISSING",
+                format!(
+                    "cached Lean base artifacts missing under `{}` on warm cache lookup",
+                    base_dir.display()
+                ),
+            ));
+        }
+        let (lean_bin, leanexport_bin) = find_lean_and_export_bins()?;
+        fs::create_dir_all(&base_dir).map_err(|e| {
+            CliError::fail(
+                "E_STORE_IO",
+                format!("failed creating `{}`: {e}", base_dir.display()),
+            )
+        })?;
+        let work_dir = base_dir.join(format!(".build-base-{}", unique_ephemeral_tag()));
+        fs::create_dir_all(&work_dir).map_err(|e| {
+            CliError::fail(
+                "E_STORE_IO",
+                format!("failed creating `{}`: {e}", work_dir.display()),
+            )
+        })?;
+        let build_res = (|| -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), CliError> {
+            let base_ndjson = compile_and_export_lean_module(
+                &lean_bin,
+                &leanexport_bin,
+                &work_dir,
+                "StoreLiveBase",
+                STORE_LIVE_BASE_SRC,
+                &["storeLiveBaseAnchor", "store_live_base_anchor_thm"],
             )?;
-            let s = read_regular_file_bounded(
-                &spec_nld1_path,
-                MAX_DELTA_WIRE_BYTES as u64,
-                "cached Lean spec NLD1",
-            )?;
-            (b, s)
-        } else {
-            if !allow_build {
-                return Err(CliError::fail(
-                    "E_STORE_BASE_MISSING",
-                    format!(
-                        "cached Lean base artifacts missing under `{}` on warm cache lookup",
-                        base_dir.display()
-                    ),
-                ));
-            }
-            let (lean_bin, leanexport_bin) = find_lean_and_export_bins()?;
-            fs::create_dir_all(&base_dir).map_err(|e| {
+            let cp = checkpoint_base_env(
+                base_ndjson.as_bytes(),
+                BaseCheckpointRoots::AllDeclsInDag,
+                STORE_LIVE_MAX_BASE_NDJSON_BYTES as usize,
+                &limits,
+            )
+            .map_err(|e| {
                 CliError::fail(
-                    "E_STORE_IO",
-                    format!("failed creating `{}`: {e}", base_dir.display()),
+                    "E_STORE_BASE_CHECKPOINT",
+                    format!("failed checkpointing StoreLiveBase: {e}"),
                 )
             })?;
-            let work_dir = base_dir.join(format!(".build-base-{}", unique_ephemeral_tag()));
-            fs::create_dir_all(&work_dir).map_err(|e| {
-                CliError::fail(
-                    "E_STORE_IO",
-                    format!("failed creating `{}`: {e}", work_dir.display()),
-                )
-            })?;
-            let build_res = (|| -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), CliError> {
-                let base_ndjson = compile_and_export_lean_module(
-                    &lean_bin,
-                    &leanexport_bin,
-                    &work_dir,
-                    "StoreLiveBase",
-                    STORE_LIVE_BASE_SRC,
-                    &["storeLiveBaseAnchor", "store_live_base_anchor_thm"],
-                )?;
-                let cp = checkpoint_base_env(
-                    base_ndjson.as_bytes(),
-                    BaseCheckpointRoots::AllDeclsInDag,
-                    STORE_LIVE_MAX_BASE_NDJSON_BYTES as usize,
-                    &limits,
-                )
-                .map_err(|e| {
-                    CliError::fail(
-                        "E_STORE_BASE_CHECKPOINT",
-                        format!("failed checkpointing StoreLiveBase: {e}"),
-                    )
-                })?;
-                let spec_src = format!(
+            let spec_src = format!(
                     "import StoreLiveBase\n{STORE_LIVE_SEM_SRC}\ndef {STORE_LIVE_CODE_DEF} : List (List UInt8) := []\n"
                 );
-                let spec_ndjson = compile_and_export_lean_module(
-                    &lean_bin,
-                    &leanexport_bin,
-                    &work_dir,
-                    "StoreLiveSpec",
-                    &spec_src,
-                    &["storeLiveCodeNonEmpty", STORE_LIVE_CODE_DEF],
-                )?;
-                let spec_nld1 = encode_delta_from_text_export(
-                    &spec_ndjson,
-                    cp.base_decl_names(),
-                    cp.closure_blake3(),
+            let spec_ndjson = compile_and_export_lean_module(
+                &lean_bin,
+                &leanexport_bin,
+                &work_dir,
+                "StoreLiveSpec",
+                &spec_src,
+                &["storeLiveCodeNonEmpty", STORE_LIVE_CODE_DEF],
+            )?;
+            let spec_nld1 = encode_delta_from_text_export(
+                &spec_ndjson,
+                cp.base_decl_names(),
+                cp.closure_blake3(),
+            )
+            .map_err(|e| {
+                CliError::fail(
+                    "E_STORE_SPEC_NLD1",
+                    format!("failed encoding StoreLiveSpec NLD1: {e}"),
                 )
-                .map_err(|e| {
-                    CliError::fail(
-                        "E_STORE_SPEC_NLD1",
-                        format!("failed encoding StoreLiveSpec NLD1: {e}"),
-                    )
-                })?;
-                let base_olean = read_regular_file_bounded(
-                    &work_dir.join("StoreLiveBase.olean"),
-                    STORE_LIVE_MAX_BASE_NDJSON_BYTES,
-                    "StoreLiveBase.olean",
-                )?;
-                Ok((base_ndjson.into_bytes(), spec_nld1, base_olean))
-            })();
-            let _ = fs::remove_dir_all(&work_dir);
-            let (b_bytes, s_bytes, o_bytes) = build_res?;
-            write_file_atomic_checked(&base_olean_path, &o_bytes)?;
-            write_file_atomic_checked(&base_ndjson_path, &b_bytes)?;
-            write_file_atomic_checked(&spec_nld1_path, &s_bytes)?;
-            (b_bytes, s_bytes)
-        };
+            })?;
+            let base_olean = read_regular_file_bounded(
+                &work_dir.join("StoreLiveBase.olean"),
+                STORE_LIVE_MAX_BASE_NDJSON_BYTES,
+                "StoreLiveBase.olean",
+            )?;
+            Ok((base_ndjson.into_bytes(), spec_nld1, base_olean))
+        })();
+        let _ = fs::remove_dir_all(&work_dir);
+        let (b_bytes, s_bytes, o_bytes) = build_res?;
+        write_file_atomic_checked(&base_olean_path, &o_bytes)?;
+        write_file_atomic_checked(&base_ndjson_path, &b_bytes)?;
+        write_file_atomic_checked(&spec_nld1_path, &s_bytes)?;
+        (b_bytes, s_bytes)
+    };
 
     let checkpoint = checkpoint_base_env(
         &base_ndjson_bytes,
@@ -9389,9 +9590,8 @@ fn build_static_x86_64_live_exec_elf(
     let rel_disp_usize = kernel_stub_rel
         .checked_sub(call_stub_off.saturating_add(5))
         .ok_or_else(|| CliError::fail("E_STORE_LIVE_ELF_LAYOUT", "call displacement underflow"))?;
-    let rel_disp = i32::try_from(rel_disp_usize).map_err(|_| {
-        CliError::fail("E_STORE_LIVE_ELF_LAYOUT", "call displacement exceeds i32")
-    })?;
+    let rel_disp = i32::try_from(rel_disp_usize)
+        .map_err(|_| CliError::fail("E_STORE_LIVE_ELF_LAYOUT", "call displacement exceeds i32"))?;
     stub[call_stub_off + 1..call_stub_off + 5].copy_from_slice(&rel_disp.to_le_bytes());
 
     let kernel_off = ENTRY_OFF.saturating_add(kernel_stub_rel);
@@ -9605,7 +9805,10 @@ fn run_store_live_exec_core(
     // alpha-normalized `ssa_blake3`, `spec_id`, `contract_id`, and `abi_id`.
     let nssa_bytes = read_regular_file_bounded(kernel_path, MAX_GUARD_NSSA_BYTES, ".nssa kernel")?;
     let source = String::from_utf8(nssa_bytes).map_err(|e| {
-        CliError::fail("E_SW_PARSE", format!(".nssa kernel is not valid UTF-8: {e}"))
+        CliError::fail(
+            "E_SW_PARSE",
+            format!(".nssa kernel is not valid UTF-8: {e}"),
+        )
     })?;
     let prog = parse_store_world_ssa(&source).map_err(|e| {
         CliError::fail(
@@ -9613,7 +9816,8 @@ fn run_store_live_exec_core(
             format!("failed parsing .nssa kernel ({}): {}", e.code, e.message),
         )
     })?;
-    if !prog.callees().is_empty() || !prog.sw_callees().is_empty() || !prog.sw_imports().is_empty() {
+    if !prog.callees().is_empty() || !prog.sw_callees().is_empty() || !prog.sw_imports().is_empty()
+    {
         return Err(CliError::fail(
             "E_STORE_LIVE_UNSUPPORTED_KERNEL",
             format!(
@@ -9626,7 +9830,10 @@ fn run_store_live_exec_core(
     if arity > 6 {
         return Err(CliError::fail(
             "E_STORE_LIVE_ARITY",
-            format!("kernel `{}` arity {arity} exceeds System V AMD64 6-register scalar limit", prog.fn_name()),
+            format!(
+                "kernel `{}` arity {arity} exceeds System V AMD64 6-register scalar limit",
+                prog.fn_name()
+            ),
         ));
     }
 
@@ -9737,7 +9944,10 @@ fn run_store_live_exec_core(
         let art = compile_store_world_ssa_regalloc(&source, None).map_err(|e| {
             CliError::fail(
                 "E_STORE_LOWER_FAILED",
-                format!("noble-lower regalloc compilation failed ({}): {}", e.code, e.message),
+                format!(
+                    "noble-lower regalloc compilation failed ({}): {}",
+                    e.code, e.message
+                ),
             )
         })?;
         if art.text_bytes.is_empty() {
@@ -9746,9 +9956,8 @@ fn run_store_live_exec_core(
                 "noble-lower emitted empty x86-64 text section",
             ));
         }
-        let text_len_u32 = u32::try_from(art.text_bytes.len()).map_err(|_| {
-            CliError::fail("E_STORE_LOWER_SIZE", "compiled text_bytes exceeds u32")
-        })?;
+        let text_len_u32 = u32::try_from(art.text_bytes.len())
+            .map_err(|_| CliError::fail("E_STORE_LOWER_SIZE", "compiled text_bytes exceeds u32"))?;
         let stack_bound_u32 = u32::try_from(art.static_stack_bound_bytes).map_err(|_| {
             CliError::fail("E_STORE_LOWER_SIZE", "static_stack_bound_bytes exceeds u32")
         })?;
@@ -9942,8 +10151,8 @@ fn run_store_live_exec_core(
         limits: base_state.limits,
     };
 
-    let admitted = verify_npkg_v3_and_admit_integrity_only(&npkg_bytes, &auth, &policy)
-        .map_err(|e| {
+    let admitted =
+        verify_npkg_v3_and_admit_integrity_only(&npkg_bytes, &auth, &policy).map_err(|e| {
             CliError::fail(
                 e.code,
                 format!("fail-closed .npkg v3 CIC replay & code-binding admission failed: {e}"),
@@ -10055,20 +10264,22 @@ fn cmd_store_exec_live(args: &[String]) -> Result<(), CliError> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--store-dir" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--store-dir requires a directory path"))?;
-                set_unique_path(&mut store_dir, "--store-dir", val, "noble store exec-live")?;
-                i += 2;
-            }
-            "--kernel" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--kernel requires a .nssa file path"))?;
-                set_unique_path(&mut kernel_path, "--kernel", val, "noble store exec-live")?;
-                i += 2;
-            }
+            "--store-dir" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut store_dir,
+                "--store-dir",
+                "a directory path",
+                "noble store exec-live",
+            )?,
+            "--kernel" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut kernel_path,
+                "--kernel",
+                "a .nssa file path",
+                "noble store exec-live",
+            )?,
             "--arg0" | "--arg1" | "--arg2" | "--arg3" | "--arg4" | "--arg5" => {
                 let flag = args[i].as_str();
                 let idx = usize::from(flag.as_bytes()[5] - b'0');
@@ -10122,9 +10333,8 @@ fn cmd_store_exec_live(args: &[String]) -> Result<(), CliError> {
         }
     }
 
-    let store_dir = store_dir.ok_or_else(|| {
-        CliError::usage("`noble store exec-live` requires `--store-dir <DIR>`")
-    })?;
+    let store_dir = store_dir
+        .ok_or_else(|| CliError::usage("`noble store exec-live` requires `--store-dir <DIR>`"))?;
     let kernel_path = kernel_path.ok_or_else(|| {
         CliError::usage("`noble store exec-live` requires `--kernel <PATH.nssa>`")
     })?;
@@ -10296,20 +10506,22 @@ fn cmd_store_ablate(args: &[String]) -> Result<(), CliError> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--store-dir" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--store-dir requires a directory path"))?;
-                set_unique_path(&mut store_dir, "--store-dir", val, "noble store ablate")?;
-                i += 2;
-            }
-            "--kernel" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--kernel requires a .nssa file path"))?;
-                set_unique_path(&mut kernel_path, "--kernel", val, "noble store ablate")?;
-                i += 2;
-            }
+            "--store-dir" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut store_dir,
+                "--store-dir",
+                "a directory path",
+                "noble store ablate",
+            )?,
+            "--kernel" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut kernel_path,
+                "--kernel",
+                "a .nssa file path",
+                "noble store ablate",
+            )?,
             "--args" => {
                 let val = args
                     .get(i + 1)
@@ -10342,16 +10554,20 @@ fn cmd_store_ablate(args: &[String]) -> Result<(), CliError> {
                         "unknown argument `{other}` for `noble store ablate`"
                     )));
                 } else {
-                    set_unique_path(&mut kernel_path, "<kernel.nssa>", other, "noble store ablate")?;
+                    set_unique_path(
+                        &mut kernel_path,
+                        "<kernel.nssa>",
+                        other,
+                        "noble store ablate",
+                    )?;
                     i += 1;
                 }
             }
         }
     }
 
-    let store_dir = store_dir.ok_or_else(|| {
-        CliError::usage("`noble store ablate` requires `--store-dir <DIR>`")
-    })?;
+    let store_dir = store_dir
+        .ok_or_else(|| CliError::usage("`noble store ablate` requires `--store-dir <DIR>`"))?;
     let kernel_path = kernel_path.ok_or_else(|| {
         CliError::usage("`noble store ablate` requires `<KERNEL.nssa>` (or `--kernel <PATH.nssa>`)")
     })?;
@@ -10389,11 +10605,7 @@ fn cmd_store_ablate(args: &[String]) -> Result<(), CliError> {
     // `lean` stripped from env/PATH, then delete decoys and re-run warm execution with `lean`
     // stripped from env/PATH.
     let decoy_contract_id = blake3::hash(
-        format!(
-            "noble-store-ablate/decoy/v1\0{}",
-            baseline.contract_id_hex
-        )
-        .as_bytes(),
+        format!("noble-store-ablate/decoy/v1\0{}", baseline.contract_id_hex).as_bytes(),
     )
     .to_hex()
     .to_string();
@@ -10512,7 +10724,10 @@ fn cmd_store_ablate(args: &[String]) -> Result<(), CliError> {
         fs::remove_file(&iso_blob).map_err(|e| {
             CliError::fail(
                 "E_STORE_IO",
-                format!("failed removing isolated CAS blob `{}`: {e}", iso_blob.display()),
+                format!(
+                    "failed removing isolated CAS blob `{}`: {e}",
+                    iso_blob.display()
+                ),
             )
         })?;
         let missing_out =
@@ -10814,13 +11029,16 @@ fn discover_candidates_via_ast_fallback(
                                 .filter(|b| !b.is_ascii_whitespace())
                                 .count();
                             if non_ws_len >= 24 {
-                                let digest = blake3::hash(normalized.as_bytes()).to_hex().to_string();
-                                groups.entry(digest).or_default().push(StorePromotionCandidateSpan {
-                                    file_path: rel_path.clone(),
-                                    symbol,
-                                    start_line: (start_idx + 1) as u64,
-                                    end_line: (line_idx + 1) as u64,
-                                });
+                                let digest =
+                                    blake3::hash(normalized.as_bytes()).to_hex().to_string();
+                                groups.entry(digest).or_default().push(
+                                    StorePromotionCandidateSpan {
+                                        file_path: rel_path.clone(),
+                                        symbol,
+                                        start_line: (start_idx + 1) as u64,
+                                        end_line: (line_idx + 1) as u64,
+                                    },
+                                );
                             }
                         }
                     }
@@ -10843,7 +11061,12 @@ fn discover_candidates_via_ast_fallback(
     out
 }
 
-fn parse_vein_span(val: &Value) -> Option<(noble_store_core::reflective_ablation::StorePromotionCandidateSpan, String)> {
+fn parse_vein_span(
+    val: &Value,
+) -> Option<(
+    noble_store_core::reflective_ablation::StorePromotionCandidateSpan,
+    String,
+)> {
     use noble_store_core::reflective_ablation::StorePromotionCandidateSpan;
 
     let path = val["path"].as_str()?.replace('\\', "/");
@@ -10997,7 +11220,9 @@ fn discover_candidates_via_vein(
                         .to_hex()
                         .to_string()
                 };
-                let entry = by_key.entry(key).or_insert_with(|| (match_kind, Vec::new()));
+                let entry = by_key
+                    .entry(key)
+                    .or_insert_with(|| (match_kind, Vec::new()));
                 entry.1.push(left_span);
                 entry.1.push(right_span);
             }
@@ -11092,24 +11317,26 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--kernels-dir" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--kernels-dir requires a directory path"))?;
-                set_unique_path(&mut kernels_dir, "--kernels-dir", val, "noble store reflect")?;
-                i += 2;
-            }
-            "--store-dir" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--store-dir requires a directory path"))?;
-                set_unique_path(&mut store_dir, "--store-dir", val, "noble store reflect")?;
-                i += 2;
-            }
+            "--kernels-dir" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut kernels_dir,
+                "--kernels-dir",
+                "a directory path",
+                "noble store reflect",
+            )?,
+            "--store-dir" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut store_dir,
+                "--store-dir",
+                "a directory path",
+                "noble store reflect",
+            )?,
             "--max-candidates" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--max-candidates requires a positive integer"))?;
+                let val = args.get(i + 1).ok_or_else(|| {
+                    CliError::usage("--max-candidates requires a positive integer")
+                })?;
                 max_candidates = val.parse::<usize>().map_err(|e| {
                     CliError::usage(format!("invalid --max-candidates `{val}`: {e}"))
                 })?;
@@ -11132,7 +11359,12 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
             }
             other => {
                 if let Some(val) = other.strip_prefix("--kernels-dir=") {
-                    set_unique_path(&mut kernels_dir, "--kernels-dir", val, "noble store reflect")?;
+                    set_unique_path(
+                        &mut kernels_dir,
+                        "--kernels-dir",
+                        val,
+                        "noble store reflect",
+                    )?;
                     i += 1;
                 } else if let Some(val) = other.strip_prefix("--store-dir=") {
                     set_unique_path(&mut store_dir, "--store-dir", val, "noble store reflect")?;
@@ -11156,16 +11388,17 @@ fn cmd_store_reflect(args: &[String]) -> Result<(), CliError> {
         }
     }
 
-    let kernels_dir = kernels_dir.ok_or_else(|| {
-        CliError::usage("`noble store reflect` requires `--kernels-dir <DIR>`")
-    })?;
-    let store_dir = store_dir.ok_or_else(|| {
-        CliError::usage("`noble store reflect` requires `--store-dir <DIR>`")
-    })?;
+    let kernels_dir = kernels_dir
+        .ok_or_else(|| CliError::usage("`noble store reflect` requires `--kernels-dir <DIR>`"))?;
+    let store_dir = store_dir
+        .ok_or_else(|| CliError::usage("`noble store reflect` requires `--store-dir <DIR>`"))?;
     if !kernels_dir.is_dir() {
         return Err(CliError::fail(
             "E_STORE_REFLECT_DIR",
-            format!("kernels directory `{}` does not exist", kernels_dir.display()),
+            format!(
+                "kernels directory `{}` does not exist",
+                kernels_dir.display()
+            ),
         ));
     }
 
@@ -11428,13 +11661,14 @@ fn cmd_spec_why(args: &[String]) -> Result<(), CliError> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--store-dir" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--store-dir requires a directory path"))?;
-                set_unique_path(&mut store_dir, "--store-dir", val, "noble spec why")?;
-                i += 2;
-            }
+            "--store-dir" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut store_dir,
+                "--store-dir",
+                "a directory path",
+                "noble spec why",
+            )?,
             "--json" => {
                 format = OutputFormat::Json;
                 i += 1;
@@ -11463,12 +11697,10 @@ fn cmd_spec_why(args: &[String]) -> Result<(), CliError> {
         }
     }
 
-    let query = query.ok_or_else(|| {
-        CliError::usage("`noble spec why` requires `<SPEC_ID_OR_NAME>`")
-    })?;
-    let store_dir = store_dir.ok_or_else(|| {
-        CliError::usage("`noble spec why` requires `--store-dir <DIR>`")
-    })?;
+    let query =
+        query.ok_or_else(|| CliError::usage("`noble spec why` requires `<SPEC_ID_OR_NAME>`"))?;
+    let store_dir = store_dir
+        .ok_or_else(|| CliError::usage("`noble spec why` requires `--store-dir <DIR>`"))?;
     reject_symlink_if_exists(&store_dir, "store dir")?;
     let prov_dir = store_dir.join("provenance");
     reject_symlink_if_exists(&prov_dir, "store provenance dir")?;
@@ -11493,10 +11725,7 @@ fn cmd_spec_why(args: &[String]) -> Result<(), CliError> {
             let record: ReflectiveWhyProvenance = serde_json::from_slice(&bytes).map_err(|e| {
                 CliError::fail(
                     "E_WHY_PROVENANCE_TAMPERED",
-                    format!(
-                        "corrupted provenance JSON `{}`: {e}",
-                        exact_path.display()
-                    ),
+                    format!("corrupted provenance JSON `{}`: {e}", exact_path.display()),
                 )
             })?;
             verify_why_provenance_integrity(&record).map_err(|e| {
@@ -11628,7 +11857,10 @@ fn emit_spec_why_output(
                 "  impact                   : copies={} est_removable_lines={} est_removable_non_ws_bytes={}",
                 record.copies, record.est_removable_lines, record.est_removable_non_ws_bytes
             );
-            println!("  motivating_friction      : {}", record.motivating_friction);
+            println!(
+                "  motivating_friction      : {}",
+                record.motivating_friction
+            );
             println!("  required_invariant       : {}", record.required_invariant);
             println!("  rejected_alternatives    :");
             for alt in &record.rejected_alternatives {
@@ -12067,10 +12299,7 @@ fn count_nssa_lines_and_non_ws_bytes(src: &str) -> (u64, u64) {
             Some(pos) => &line[..pos],
             None => line,
         };
-        let count = code
-            .bytes()
-            .filter(|b| !b.is_ascii_whitespace())
-            .count();
+        let count = code.bytes().filter(|b| !b.is_ascii_whitespace()).count();
         non_ws = non_ws.saturating_add(u64::try_from(count).unwrap_or(0));
     }
     (lines, non_ws)
@@ -12141,10 +12370,20 @@ fn run_blake3_streaming_differential_suite(
                               orig_regions: &mut [PromoteMemRegion],
                               prom_regions: &mut [PromoteMemRegion]|
      -> Result<u64, CliError> {
-        let orig_rc =
-            promote_eval_prog(original, [CTX_BASE, IO_BASE, op, arg], orig_regions, &empty_callees, 0)?;
-        let prom_rc =
-            promote_eval_prog(promoted, [CTX_BASE, IO_BASE, op, arg], prom_regions, callees, 0)?;
+        let orig_rc = promote_eval_prog(
+            original,
+            [CTX_BASE, IO_BASE, op, arg],
+            orig_regions,
+            &empty_callees,
+            0,
+        )?;
+        let prom_rc = promote_eval_prog(
+            promoted,
+            [CTX_BASE, IO_BASE, op, arg],
+            prom_regions,
+            callees,
+            0,
+        )?;
         if orig_rc != prom_rc {
             return Err(CliError::fail(
                 "E_PROMOTE_DIFFERENTIAL_MISMATCH",
@@ -12183,8 +12422,7 @@ fn run_blake3_streaming_differential_suite(
         ];
 
         let label = format!("blake3_kat_len_{len}");
-        let init_rc =
-            assert_step_parity(&label, OP_INIT, 0, &mut orig_regions, &mut prom_regions)?;
+        let init_rc = assert_step_parity(&label, OP_INIT, 0, &mut orig_regions, &mut prom_regions)?;
         if init_rc != 0 {
             return Err(CliError::fail(
                 "E_PROMOTE_DIFFERENTIAL_MISMATCH",
@@ -12312,7 +12550,13 @@ fn run_blake3_streaming_differential_suite(
             PromoteMemRegion::new(CTX_BASE, prom_ctx_len),
             PromoteMemRegion::new(IO_BASE, io_len),
         ];
-        let _ = assert_step_parity("blake3_err_init", OP_INIT, 0, &mut orig_regions, &mut prom_regions)?;
+        let _ = assert_step_parity(
+            "blake3_err_init",
+            OP_INIT,
+            0,
+            &mut orig_regions,
+            &mut prom_regions,
+        )?;
         for (label, op, arg) in [
             ("blake3_err_unknown_op", 99u64, 0u64),
             ("blake3_err_xof_unfinalized", OP_XOF_BLOCK, 0u64),
@@ -13334,16 +13578,8 @@ fn run_tv_regalloc_differential_suite(
         put_u64(&mut buf, 8, w.arity);
         put_u64(&mut buf, 16, w.src_entry);
         put_u64(&mut buf, 24, w.tgt_entry);
-        put_u64(
-            &mut buf,
-            32,
-            u64::try_from(w.src_blocks.len()).unwrap_or(0),
-        );
-        put_u64(
-            &mut buf,
-            40,
-            u64::try_from(w.tgt_blocks.len()).unwrap_or(0),
-        );
+        put_u64(&mut buf, 32, u64::try_from(w.src_blocks.len()).unwrap_or(0));
+        put_u64(&mut buf, 40, u64::try_from(w.tgt_blocks.len()).unwrap_or(0));
         put_u64(&mut buf, 48, w.peak_stack_bytes);
         let counts = u64::try_from(w.src_ops.len()).unwrap_or(0)
             | (u64::try_from(w.tgt_ops.len()).unwrap_or(0) << 16)
@@ -13424,33 +13660,77 @@ fn run_tv_regalloc_differential_suite(
         let mut eqs = Vec::new();
         let mut spans = Vec::new();
         let s0 = u32::try_from(eqs.len()).unwrap_or(0);
-        eqs.push(LocEq { loc_id: u32::from(REG_RDI), val_tag: 1, val_data: 0 });
-        eqs.push(LocEq { loc_id: u32::from(REG_RSI), val_tag: 1, val_data: 1 });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_RDI),
+            val_tag: 1,
+            val_data: 0,
+        });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_RSI),
+            val_tag: 1,
+            val_data: 1,
+        });
         eqs.extend(cs_eqs());
         spans.push((s0, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s0)));
 
         let s1 = u32::try_from(eqs.len()).unwrap_or(0);
-        eqs.push(LocEq { loc_id: 14, val_tag: 1, val_data: 0 });
-        eqs.push(LocEq { loc_id: 15, val_tag: 1, val_data: 1 });
+        eqs.push(LocEq {
+            loc_id: 14,
+            val_tag: 1,
+            val_data: 0,
+        });
+        eqs.push(LocEq {
+            loc_id: 15,
+            val_tag: 1,
+            val_data: 1,
+        });
         eqs.extend(cs_eqs());
         spans.push((s1, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s1)));
 
         let s2 = u32::try_from(eqs.len()).unwrap_or(0);
-        eqs.push(LocEq { loc_id: u32::from(REG_RAX), val_tag: 1, val_data: 2 });
-        eqs.push(LocEq { loc_id: 14, val_tag: 1, val_data: 0 });
-        eqs.push(LocEq { loc_id: 15, val_tag: 1, val_data: 1 });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_RAX),
+            val_tag: 1,
+            val_data: 2,
+        });
+        eqs.push(LocEq {
+            loc_id: 14,
+            val_tag: 1,
+            val_data: 0,
+        });
+        eqs.push(LocEq {
+            loc_id: 15,
+            val_tag: 1,
+            val_data: 1,
+        });
         eqs.extend(cs_eqs());
         spans.push((s2, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s2)));
 
         let s3 = u32::try_from(eqs.len()).unwrap_or(0);
-        eqs.push(LocEq { loc_id: u32::from(REG_RAX), val_tag: 1, val_data: 2 });
-        eqs.push(LocEq { loc_id: 14, val_tag: 1, val_data: 0 });
-        eqs.push(LocEq { loc_id: 15, val_tag: 1, val_data: 1 });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_RAX),
+            val_tag: 1,
+            val_data: 2,
+        });
+        eqs.push(LocEq {
+            loc_id: 14,
+            val_tag: 1,
+            val_data: 0,
+        });
+        eqs.push(LocEq {
+            loc_id: 15,
+            val_tag: 1,
+            val_data: 1,
+        });
         eqs.extend(cs_eqs());
         spans.push((s3, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s3)));
 
         let s4 = u32::try_from(eqs.len()).unwrap_or(0);
-        eqs.push(LocEq { loc_id: u32::from(REG_RAX), val_tag: 1, val_data: 2 });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_RAX),
+            val_tag: 1,
+            val_data: 2,
+        });
         eqs.extend(cs_eqs());
         spans.push((s4, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s4)));
 
@@ -13460,30 +13740,198 @@ fn run_tv_regalloc_differential_suite(
             tgt_entry: 0,
             peak_stack_bytes: 16,
             src_blocks: vec![
-                SrcBlk { ops_start: 0, ops_len: 1, term_kind: 0, cmp_op: 0, lhs_or_ret: 0, rhs: 0, then_or_jmp: 1, else_blk: 0, reserved: 0 },
-                SrcBlk { ops_start: 1, ops_len: 0, term_kind: 1, cmp_op: 2, lhs_or_ret: 2, rhs: 0, then_or_jmp: 2, else_blk: 3, reserved: 0 },
-                SrcBlk { ops_start: 1, ops_len: 1, term_kind: 0, cmp_op: 0, lhs_or_ret: 0, rhs: 0, then_or_jmp: 1, else_blk: 0, reserved: 0 },
-                SrcBlk { ops_start: 2, ops_len: 0, term_kind: 2, cmp_op: 0, lhs_or_ret: 2, rhs: 0, then_or_jmp: 0, else_blk: 0, reserved: 0 },
+                SrcBlk {
+                    ops_start: 0,
+                    ops_len: 1,
+                    term_kind: 0,
+                    cmp_op: 0,
+                    lhs_or_ret: 0,
+                    rhs: 0,
+                    then_or_jmp: 1,
+                    else_blk: 0,
+                    reserved: 0,
+                },
+                SrcBlk {
+                    ops_start: 1,
+                    ops_len: 0,
+                    term_kind: 1,
+                    cmp_op: 2,
+                    lhs_or_ret: 2,
+                    rhs: 0,
+                    then_or_jmp: 2,
+                    else_blk: 3,
+                    reserved: 0,
+                },
+                SrcBlk {
+                    ops_start: 1,
+                    ops_len: 1,
+                    term_kind: 0,
+                    cmp_op: 0,
+                    lhs_or_ret: 0,
+                    rhs: 0,
+                    then_or_jmp: 1,
+                    else_blk: 0,
+                    reserved: 0,
+                },
+                SrcBlk {
+                    ops_start: 2,
+                    ops_len: 0,
+                    term_kind: 2,
+                    cmp_op: 0,
+                    lhs_or_ret: 2,
+                    rhs: 0,
+                    then_or_jmp: 0,
+                    else_blk: 0,
+                    reserved: 0,
+                },
             ],
             tgt_blocks: vec![
-                TgtBlk { ops_start: 0, ops_len: 2, term_kind: 0, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 1, else_blk: 0, origin_kind: 1, origin_src: 0, origin_rank: 1 },
-                TgtBlk { ops_start: 2, ops_len: 1, term_kind: 0, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 2, else_blk: 0, origin_kind: 0, origin_src: 0, origin_rank: 0 },
-                TgtBlk { ops_start: 3, ops_len: 1, term_kind: 1, cmp_op: 2, lhs_reg: REG_RAX, rhs_reg: REG_RCX, then_or_jmp: 3, else_blk: 4, origin_kind: 0, origin_src: 1, origin_rank: 0 },
-                TgtBlk { ops_start: 4, ops_len: 2, term_kind: 0, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 2, else_blk: 0, origin_kind: 0, origin_src: 2, origin_rank: 0 },
-                TgtBlk { ops_start: 6, ops_len: 0, term_kind: 2, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 0, else_blk: 0, origin_kind: 0, origin_src: 3, origin_rank: 0 },
+                TgtBlk {
+                    ops_start: 0,
+                    ops_len: 2,
+                    term_kind: 0,
+                    cmp_op: 0,
+                    lhs_reg: 0,
+                    rhs_reg: 0,
+                    then_or_jmp: 1,
+                    else_blk: 0,
+                    origin_kind: 1,
+                    origin_src: 0,
+                    origin_rank: 1,
+                },
+                TgtBlk {
+                    ops_start: 2,
+                    ops_len: 1,
+                    term_kind: 0,
+                    cmp_op: 0,
+                    lhs_reg: 0,
+                    rhs_reg: 0,
+                    then_or_jmp: 2,
+                    else_blk: 0,
+                    origin_kind: 0,
+                    origin_src: 0,
+                    origin_rank: 0,
+                },
+                TgtBlk {
+                    ops_start: 3,
+                    ops_len: 1,
+                    term_kind: 1,
+                    cmp_op: 2,
+                    lhs_reg: REG_RAX,
+                    rhs_reg: REG_RCX,
+                    then_or_jmp: 3,
+                    else_blk: 4,
+                    origin_kind: 0,
+                    origin_src: 1,
+                    origin_rank: 0,
+                },
+                TgtBlk {
+                    ops_start: 4,
+                    ops_len: 2,
+                    term_kind: 0,
+                    cmp_op: 0,
+                    lhs_reg: 0,
+                    rhs_reg: 0,
+                    then_or_jmp: 2,
+                    else_blk: 0,
+                    origin_kind: 0,
+                    origin_src: 2,
+                    origin_rank: 0,
+                },
+                TgtBlk {
+                    ops_start: 6,
+                    ops_len: 0,
+                    term_kind: 2,
+                    cmp_op: 0,
+                    lhs_reg: 0,
+                    rhs_reg: 0,
+                    then_or_jmp: 0,
+                    else_blk: 0,
+                    origin_kind: 0,
+                    origin_src: 3,
+                    origin_rank: 0,
+                },
             ],
             entry_spans: spans,
             src_ops: vec![
-                SrcOp { kind: 0, bin_op: 0, dst: 2, lhs: 0, rhs: 0, imm: 0 },
-                SrcOp { kind: 2, bin_op: 0, dst: 2, lhs: 2, rhs: 1, imm: 0 },
+                SrcOp {
+                    kind: 0,
+                    bin_op: 0,
+                    dst: 2,
+                    lhs: 0,
+                    rhs: 0,
+                    imm: 0,
+                },
+                SrcOp {
+                    kind: 2,
+                    bin_op: 0,
+                    dst: 2,
+                    lhs: 2,
+                    rhs: 1,
+                    imm: 0,
+                },
             ],
             tgt_ops: vec![
-                TgtOp { kind: 2, bin_op: 0, dst_or_slot: 0, src1: REG_RDI, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 2, bin_op: 0, dst_or_slot: 1, src1: REG_RSI, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 1, bin_op: 0, dst_or_slot: REG_RAX, src1: 0, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 3, bin_op: 0, dst_or_slot: REG_RCX, src1: 0, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 3, bin_op: 0, dst_or_slot: REG_RDX, src1: 1, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 4, bin_op: 0, dst_or_slot: REG_RAX, src1: REG_RAX, src2_or_dst2: REG_RDX, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp {
+                    kind: 2,
+                    bin_op: 0,
+                    dst_or_slot: 0,
+                    src1: REG_RDI,
+                    src2_or_dst2: 0,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 2,
+                    bin_op: 0,
+                    dst_or_slot: 1,
+                    src1: REG_RSI,
+                    src2_or_dst2: 0,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 1,
+                    bin_op: 0,
+                    dst_or_slot: REG_RAX,
+                    src1: 0,
+                    src2_or_dst2: 0,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 3,
+                    bin_op: 0,
+                    dst_or_slot: REG_RCX,
+                    src1: 0,
+                    src2_or_dst2: 0,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 3,
+                    bin_op: 0,
+                    dst_or_slot: REG_RDX,
+                    src1: 1,
+                    src2_or_dst2: 0,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 4,
+                    bin_op: 0,
+                    dst_or_slot: REG_RAX,
+                    src1: REG_RAX,
+                    src2_or_dst2: REG_RDX,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
             ],
             entry_eqs: eqs,
         }
@@ -13493,29 +13941,93 @@ fn run_tv_regalloc_differential_suite(
         let mut eqs = Vec::new();
         let mut spans = Vec::new();
         let s0 = u32::try_from(eqs.len()).unwrap_or(0);
-        eqs.push(LocEq { loc_id: u32::from(REG_RDI), val_tag: 1, val_data: 0 });
-        eqs.push(LocEq { loc_id: u32::from(REG_RSI), val_tag: 1, val_data: 1 });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_RDI),
+            val_tag: 1,
+            val_data: 0,
+        });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_RSI),
+            val_tag: 1,
+            val_data: 1,
+        });
         eqs.extend(cs_eqs());
         spans.push((s0, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s0)));
 
         let s1 = u32::try_from(eqs.len()).unwrap_or(0);
-        eqs.push(LocEq { loc_id: u32::from(REG_RBX), val_tag: 1, val_data: 0 });
-        eqs.push(LocEq { loc_id: u32::from(REG_R12), val_tag: 1, val_data: 1 });
-        eqs.push(LocEq { loc_id: 14, val_tag: 2, val_data: u64::from(REG_RBX) });
-        eqs.push(LocEq { loc_id: 15, val_tag: 2, val_data: u64::from(REG_R12) });
-        eqs.push(LocEq { loc_id: u32::from(REG_R13), val_tag: 2, val_data: u64::from(REG_R13) });
-        eqs.push(LocEq { loc_id: u32::from(REG_R14), val_tag: 2, val_data: u64::from(REG_R14) });
-        eqs.push(LocEq { loc_id: u32::from(REG_R15), val_tag: 2, val_data: u64::from(REG_R15) });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_RBX),
+            val_tag: 1,
+            val_data: 0,
+        });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_R12),
+            val_tag: 1,
+            val_data: 1,
+        });
+        eqs.push(LocEq {
+            loc_id: 14,
+            val_tag: 2,
+            val_data: u64::from(REG_RBX),
+        });
+        eqs.push(LocEq {
+            loc_id: 15,
+            val_tag: 2,
+            val_data: u64::from(REG_R12),
+        });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_R13),
+            val_tag: 2,
+            val_data: u64::from(REG_R13),
+        });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_R14),
+            val_tag: 2,
+            val_data: u64::from(REG_R14),
+        });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_R15),
+            val_tag: 2,
+            val_data: u64::from(REG_R15),
+        });
         spans.push((s1, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s1)));
 
         let s2 = u32::try_from(eqs.len()).unwrap_or(0);
-        eqs.push(LocEq { loc_id: u32::from(REG_R10), val_tag: 1, val_data: 1 });
-        eqs.push(LocEq { loc_id: u32::from(REG_R11), val_tag: 1, val_data: 0 });
-        eqs.push(LocEq { loc_id: 14, val_tag: 2, val_data: u64::from(REG_RBX) });
-        eqs.push(LocEq { loc_id: 15, val_tag: 2, val_data: u64::from(REG_R12) });
-        eqs.push(LocEq { loc_id: u32::from(REG_R13), val_tag: 2, val_data: u64::from(REG_R13) });
-        eqs.push(LocEq { loc_id: u32::from(REG_R14), val_tag: 2, val_data: u64::from(REG_R14) });
-        eqs.push(LocEq { loc_id: u32::from(REG_R15), val_tag: 2, val_data: u64::from(REG_R15) });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_R10),
+            val_tag: 1,
+            val_data: 1,
+        });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_R11),
+            val_tag: 1,
+            val_data: 0,
+        });
+        eqs.push(LocEq {
+            loc_id: 14,
+            val_tag: 2,
+            val_data: u64::from(REG_RBX),
+        });
+        eqs.push(LocEq {
+            loc_id: 15,
+            val_tag: 2,
+            val_data: u64::from(REG_R12),
+        });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_R13),
+            val_tag: 2,
+            val_data: u64::from(REG_R13),
+        });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_R14),
+            val_tag: 2,
+            val_data: u64::from(REG_R14),
+        });
+        eqs.push(LocEq {
+            loc_id: u32::from(REG_R15),
+            val_tag: 2,
+            val_data: u64::from(REG_R15),
+        });
         spans.push((s2, u32::try_from(eqs.len()).unwrap_or(0).saturating_sub(s2)));
 
         Witness {
@@ -13524,23 +14036,137 @@ fn run_tv_regalloc_differential_suite(
             tgt_entry: 0,
             peak_stack_bytes: 16,
             src_blocks: vec![SrcBlk {
-                ops_start: 0, ops_len: 1, term_kind: 2, cmp_op: 0, lhs_or_ret: 2, rhs: 0, then_or_jmp: 0, else_blk: 0, reserved: 0,
+                ops_start: 0,
+                ops_len: 1,
+                term_kind: 2,
+                cmp_op: 0,
+                lhs_or_ret: 2,
+                rhs: 0,
+                then_or_jmp: 0,
+                else_blk: 0,
+                reserved: 0,
             }],
             tgt_blocks: vec![
-                TgtBlk { ops_start: 0, ops_len: 3, term_kind: 0, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 1, else_blk: 0, origin_kind: 1, origin_src: 0, origin_rank: 2 },
-                TgtBlk { ops_start: 3, ops_len: 1, term_kind: 0, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 2, else_blk: 0, origin_kind: 1, origin_src: 0, origin_rank: 1 },
-                TgtBlk { ops_start: 4, ops_len: 3, term_kind: 2, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 0, else_blk: 0, origin_kind: 0, origin_src: 0, origin_rank: 0 },
+                TgtBlk {
+                    ops_start: 0,
+                    ops_len: 3,
+                    term_kind: 0,
+                    cmp_op: 0,
+                    lhs_reg: 0,
+                    rhs_reg: 0,
+                    then_or_jmp: 1,
+                    else_blk: 0,
+                    origin_kind: 1,
+                    origin_src: 0,
+                    origin_rank: 2,
+                },
+                TgtBlk {
+                    ops_start: 3,
+                    ops_len: 1,
+                    term_kind: 0,
+                    cmp_op: 0,
+                    lhs_reg: 0,
+                    rhs_reg: 0,
+                    then_or_jmp: 2,
+                    else_blk: 0,
+                    origin_kind: 1,
+                    origin_src: 0,
+                    origin_rank: 1,
+                },
+                TgtBlk {
+                    ops_start: 4,
+                    ops_len: 3,
+                    term_kind: 2,
+                    cmp_op: 0,
+                    lhs_reg: 0,
+                    rhs_reg: 0,
+                    then_or_jmp: 0,
+                    else_blk: 0,
+                    origin_kind: 0,
+                    origin_src: 0,
+                    origin_rank: 0,
+                },
             ],
             entry_spans: spans,
-            src_ops: vec![SrcOp { kind: 2, bin_op: 5, dst: 2, lhs: 0, rhs: 1, imm: 0 }],
+            src_ops: vec![SrcOp {
+                kind: 2,
+                bin_op: 5,
+                dst: 2,
+                lhs: 0,
+                rhs: 1,
+                imm: 0,
+            }],
             tgt_ops: vec![
-                TgtOp { kind: 2, bin_op: 0, dst_or_slot: 0, src1: REG_RBX, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 2, bin_op: 0, dst_or_slot: 1, src1: REG_R12, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 5, bin_op: 0, dst_or_slot: REG_RBX, src1: REG_RDI, src2_or_dst2: REG_R12, par_src2: REG_RSI, reserved: 0, imm: 0 },
-                TgtOp { kind: 5, bin_op: 0, dst_or_slot: REG_R10, src1: REG_R12, src2_or_dst2: REG_R11, par_src2: REG_RBX, reserved: 0, imm: 0 },
-                TgtOp { kind: 4, bin_op: 5, dst_or_slot: REG_RAX, src1: REG_R11, src2_or_dst2: REG_R10, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 3, bin_op: 0, dst_or_slot: REG_RBX, src1: 0, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 3, bin_op: 0, dst_or_slot: REG_R12, src1: 1, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp {
+                    kind: 2,
+                    bin_op: 0,
+                    dst_or_slot: 0,
+                    src1: REG_RBX,
+                    src2_or_dst2: 0,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 2,
+                    bin_op: 0,
+                    dst_or_slot: 1,
+                    src1: REG_R12,
+                    src2_or_dst2: 0,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 5,
+                    bin_op: 0,
+                    dst_or_slot: REG_RBX,
+                    src1: REG_RDI,
+                    src2_or_dst2: REG_R12,
+                    par_src2: REG_RSI,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 5,
+                    bin_op: 0,
+                    dst_or_slot: REG_R10,
+                    src1: REG_R12,
+                    src2_or_dst2: REG_R11,
+                    par_src2: REG_RBX,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 4,
+                    bin_op: 5,
+                    dst_or_slot: REG_RAX,
+                    src1: REG_R11,
+                    src2_or_dst2: REG_R10,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 3,
+                    bin_op: 0,
+                    dst_or_slot: REG_RBX,
+                    src1: 0,
+                    src2_or_dst2: 0,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 3,
+                    bin_op: 0,
+                    dst_or_slot: REG_R12,
+                    src1: 1,
+                    src2_or_dst2: 0,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
             ],
             entry_eqs: eqs,
         }
@@ -13563,26 +14189,133 @@ fn run_tv_regalloc_differential_suite(
             tgt_entry: 0,
             peak_stack_bytes: 0,
             src_blocks: vec![SrcBlk {
-                ops_start: 0, ops_len: 5, term_kind: 2, cmp_op: 0, lhs_or_ret: 10, rhs: 0, then_or_jmp: 0, else_blk: 0, reserved: 0,
+                ops_start: 0,
+                ops_len: 5,
+                term_kind: 2,
+                cmp_op: 0,
+                lhs_or_ret: 10,
+                rhs: 0,
+                then_or_jmp: 0,
+                else_blk: 0,
+                reserved: 0,
             }],
             tgt_blocks: vec![TgtBlk {
-                ops_start: 0, ops_len: 6, term_kind: 2, cmp_op: 0, lhs_reg: 0, rhs_reg: 0, then_or_jmp: 0, else_blk: 0, origin_kind: 0, origin_src: 0, origin_rank: 0,
+                ops_start: 0,
+                ops_len: 6,
+                term_kind: 2,
+                cmp_op: 0,
+                lhs_reg: 0,
+                rhs_reg: 0,
+                then_or_jmp: 0,
+                else_blk: 0,
+                origin_kind: 0,
+                origin_src: 0,
+                origin_rank: 0,
             }],
             entry_spans: vec![(0, len0)],
             src_ops: vec![
-                SrcOp { kind: 2, bin_op: 0, dst: 6, lhs: 0, rhs: 1, imm: 0 },
-                SrcOp { kind: 2, bin_op: 2, dst: 7, lhs: 2, rhs: 3, imm: 0 },
-                SrcOp { kind: 2, bin_op: 5, dst: 8, lhs: 4, rhs: 5, imm: 0 },
-                SrcOp { kind: 2, bin_op: 3, dst: 9, lhs: 6, rhs: 7, imm: 0 },
-                SrcOp { kind: 1, bin_op: 0, dst: 10, lhs: 9, rhs: 0, imm: 0 },
+                SrcOp {
+                    kind: 2,
+                    bin_op: 0,
+                    dst: 6,
+                    lhs: 0,
+                    rhs: 1,
+                    imm: 0,
+                },
+                SrcOp {
+                    kind: 2,
+                    bin_op: 2,
+                    dst: 7,
+                    lhs: 2,
+                    rhs: 3,
+                    imm: 0,
+                },
+                SrcOp {
+                    kind: 2,
+                    bin_op: 5,
+                    dst: 8,
+                    lhs: 4,
+                    rhs: 5,
+                    imm: 0,
+                },
+                SrcOp {
+                    kind: 2,
+                    bin_op: 3,
+                    dst: 9,
+                    lhs: 6,
+                    rhs: 7,
+                    imm: 0,
+                },
+                SrcOp {
+                    kind: 1,
+                    bin_op: 0,
+                    dst: 10,
+                    lhs: 9,
+                    rhs: 0,
+                    imm: 0,
+                },
             ],
             tgt_ops: vec![
-                TgtOp { kind: 4, bin_op: 0, dst_or_slot: REG_R10, src1: REG_RDI, src2_or_dst2: REG_RSI, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 4, bin_op: 2, dst_or_slot: REG_R11, src1: REG_RDX, src2_or_dst2: REG_RCX, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 4, bin_op: 5, dst_or_slot: REG_R8, src1: REG_R8, src2_or_dst2: REG_R9, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 4, bin_op: 3, dst_or_slot: REG_R10, src1: REG_R10, src2_or_dst2: REG_R11, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 0, bin_op: 0, dst_or_slot: REG_RDX, src1: REG_R10, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
-                TgtOp { kind: 0, bin_op: 0, dst_or_slot: REG_RAX, src1: REG_RDX, src2_or_dst2: 0, par_src2: 0, reserved: 0, imm: 0 },
+                TgtOp {
+                    kind: 4,
+                    bin_op: 0,
+                    dst_or_slot: REG_R10,
+                    src1: REG_RDI,
+                    src2_or_dst2: REG_RSI,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 4,
+                    bin_op: 2,
+                    dst_or_slot: REG_R11,
+                    src1: REG_RDX,
+                    src2_or_dst2: REG_RCX,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 4,
+                    bin_op: 5,
+                    dst_or_slot: REG_R8,
+                    src1: REG_R8,
+                    src2_or_dst2: REG_R9,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 4,
+                    bin_op: 3,
+                    dst_or_slot: REG_R10,
+                    src1: REG_R10,
+                    src2_or_dst2: REG_R11,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 0,
+                    bin_op: 0,
+                    dst_or_slot: REG_RDX,
+                    src1: REG_R10,
+                    src2_or_dst2: 0,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
+                TgtOp {
+                    kind: 0,
+                    bin_op: 0,
+                    dst_or_slot: REG_RAX,
+                    src1: REG_RDX,
+                    src2_or_dst2: 0,
+                    par_src2: 0,
+                    reserved: 0,
+                    imm: 0,
+                },
             ],
             entry_eqs: eqs,
         }
@@ -13602,31 +14335,79 @@ fn run_tv_regalloc_differential_suite(
 
     let mut cases: Vec<(&str, Vec<u8>, u64, u64, i64)> = Vec::new();
     let pos_loop = encode(&build_split_loop());
-    cases.push(("cfg_pos_split_loop_spill", pos_loop.clone(), CFG_MIN_LEN, 0, 0));
-    cases.push(("cfg_pos_parcopy_cs_spill", encode(&build_parcopy_cs()), CFG_MIN_LEN, 0, 0));
-    cases.push(("cfg_pos_6arg_all_ops", encode(&build_6arg_ops()), CFG_MIN_LEN, 0, 0));
+    cases.push((
+        "cfg_pos_split_loop_spill",
+        pos_loop.clone(),
+        CFG_MIN_LEN,
+        0,
+        0,
+    ));
+    cases.push((
+        "cfg_pos_parcopy_cs_spill",
+        encode(&build_parcopy_cs()),
+        CFG_MIN_LEN,
+        0,
+        0,
+    ));
+    cases.push((
+        "cfg_pos_6arg_all_ops",
+        encode(&build_6arg_ops()),
+        CFG_MIN_LEN,
+        0,
+        0,
+    ));
 
     // -1: bad magic, truncated length, non-zero flags
     let mut bad_magic = pos_loop.clone();
     put_u64(&mut bad_magic, 0, 0xDEAD_BEEF);
     cases.push(("cfg_neg_bad_magic", bad_magic, CFG_MIN_LEN, 0, -1));
-    cases.push(("cfg_neg_trunc_len", pos_loop.clone(), CFG_MIN_LEN - 1, 0, -1));
+    cases.push((
+        "cfg_neg_trunc_len",
+        pos_loop.clone(),
+        CFG_MIN_LEN - 1,
+        0,
+        -1,
+    ));
     cases.push(("cfg_neg_nonzero_flags", pos_loop, CFG_MIN_LEN, 1, -1));
 
     // -2: duplicate entry loc, invalid savedCs register
     let mut dup_loc = build_6arg_ops();
-    dup_loc.entry_eqs.push(LocEq { loc_id: u32::from(REG_RDI), val_tag: 1, val_data: 0 });
+    dup_loc.entry_eqs.push(LocEq {
+        loc_id: u32::from(REG_RDI),
+        val_tag: 1,
+        val_data: 0,
+    });
     dup_loc.entry_spans[0].1 = dup_loc.entry_spans[0].1.saturating_add(1);
-    cases.push(("cfg_neg_dup_entry_loc", encode(&dup_loc), CFG_MIN_LEN, 0, -2));
+    cases.push((
+        "cfg_neg_dup_entry_loc",
+        encode(&dup_loc),
+        CFG_MIN_LEN,
+        0,
+        -2,
+    ));
 
     let mut bad_cs = build_6arg_ops();
-    bad_cs.entry_eqs.push(LocEq { loc_id: u32::from(REG_RAX), val_tag: 2, val_data: u64::from(REG_RAX) });
+    bad_cs.entry_eqs.push(LocEq {
+        loc_id: u32::from(REG_RAX),
+        val_tag: 2,
+        val_data: u64::from(REG_RAX),
+    });
     bad_cs.entry_spans[0].1 = bad_cs.entry_spans[0].1.saturating_add(1);
-    cases.push(("cfg_neg_bad_saved_cs_reg", encode(&bad_cs), CFG_MIN_LEN, 0, -2));
+    cases.push((
+        "cfg_neg_bad_saved_cs_reg",
+        encode(&bad_cs),
+        CFG_MIN_LEN,
+        0,
+        -2,
+    ));
 
     // -3: entry contract violation (arbitrary stackMem0) -> Site 1 call_sw fail
     let mut sm0 = build_6arg_ops();
-    sm0.entry_eqs.push(LocEq { loc_id: 14, val_tag: 3, val_data: 0 });
+    sm0.entry_eqs.push(LocEq {
+        loc_id: 14,
+        val_tag: 3,
+        val_data: 0,
+    });
     sm0.entry_spans[0].1 = sm0.entry_spans[0].1.saturating_add(1);
     cases.push(("cfg_neg_entry_stackmem0", encode(&sm0), CFG_MIN_LEN, 0, -3));
 
@@ -13634,52 +14415,153 @@ fn run_tv_regalloc_differential_suite(
     let mut uninit_rl = build_split_loop();
     uninit_rl.tgt_ops[3].src1 = 2;
     uninit_rl.peak_stack_bytes = 24;
-    cases.push(("cfg_neg_uninit_reload", encode(&uninit_rl), CFG_MIN_LEN, 0, -4));
+    cases.push((
+        "cfg_neg_uninit_reload",
+        encode(&uninit_rl),
+        CFG_MIN_LEN,
+        0,
+        -4,
+    ));
 
     // -5: peak stack exceeded
     let mut ov_stk = build_split_loop();
     ov_stk.peak_stack_bytes = 8;
-    cases.push(("cfg_neg_peak_stack_exceeded", encode(&ov_stk), CFG_MIN_LEN, 0, -5));
+    cases.push((
+        "cfg_neg_peak_stack_exceeded",
+        encode(&ov_stk),
+        CFG_MIN_LEN,
+        0,
+        -5,
+    ));
 
     // -6: binOp in inserted block
     let mut ins_alu = build_split_loop();
-    ins_alu.tgt_ops[0] = TgtOp { kind: 4, bin_op: 0, dst_or_slot: REG_RAX, src1: REG_RDI, src2_or_dst2: REG_RSI, par_src2: 0, reserved: 0, imm: 0 };
-    cases.push(("cfg_neg_binop_in_inserted", encode(&ins_alu), CFG_MIN_LEN, 0, -6));
+    ins_alu.tgt_ops[0] = TgtOp {
+        kind: 4,
+        bin_op: 0,
+        dst_or_slot: REG_RAX,
+        src1: REG_RDI,
+        src2_or_dst2: REG_RSI,
+        par_src2: 0,
+        reserved: 0,
+        imm: 0,
+    };
+    cases.push((
+        "cfg_neg_binop_in_inserted",
+        encode(&ins_alu),
+        CFG_MIN_LEN,
+        0,
+        -6,
+    ));
 
     // -7: parCopy2 interference
     let mut par_int = build_parcopy_cs();
     par_int.tgt_ops[2].src2_or_dst2 = REG_RBX;
-    cases.push(("cfg_neg_parcopy_interference", encode(&par_int), CFG_MIN_LEN, 0, -7));
+    cases.push((
+        "cfg_neg_parcopy_interference",
+        encode(&par_int),
+        CFG_MIN_LEN,
+        0,
+        -7,
+    ));
 
     // -8: callee-saved clobber at ret
     let mut cs_clob = build_parcopy_cs();
     cs_clob.tgt_blocks[2].ops_len = 2;
-    cases.push(("cfg_neg_callee_saved_clobber", encode(&cs_clob), CFG_MIN_LEN, 0, -8));
+    cases.push((
+        "cfg_neg_callee_saved_clobber",
+        encode(&cs_clob),
+        CFG_MIN_LEN,
+        0,
+        -8,
+    ));
 
     // -9: inserted rank cycle (Site 2 rank check -> -2 -> -9)
     let mut rk_cyc = build_parcopy_cs();
     rk_cyc.tgt_blocks[1].origin_rank = 2;
-    cases.push(("cfg_neg_inserted_rank_cycle", encode(&rk_cyc), CFG_MIN_LEN, 0, -9));
+    cases.push((
+        "cfg_neg_inserted_rank_cycle",
+        encode(&rk_cyc),
+        CFG_MIN_LEN,
+        0,
+        -9,
+    ));
 
     // -9: broken inserted edge entailment (Site 2 entailment fail)
     let mut bad_ins_ent = build_split_loop();
-    append_eq_to_block(&mut bad_ins_ent, 1, LocEq { loc_id: u32::from(REG_R10), val_tag: 3, val_data: 77 });
-    cases.push(("cfg_neg_inserted_edge_entail_fail", encode(&bad_ins_ent), CFG_MIN_LEN, 0, -9));
+    append_eq_to_block(
+        &mut bad_ins_ent,
+        1,
+        LocEq {
+            loc_id: u32::from(REG_R10),
+            val_tag: 3,
+            val_data: 77,
+        },
+    );
+    cases.push((
+        "cfg_neg_inserted_edge_entail_fail",
+        encode(&bad_ins_ent),
+        CFG_MIN_LEN,
+        0,
+        -9,
+    ));
 
     // -9: broken fromSrc jmp edge entailment (Site 3 entailment fail)
     let mut bad_jmp_ent = build_split_loop();
-    append_eq_to_block(&mut bad_jmp_ent, 2, LocEq { loc_id: u32::from(REG_R10), val_tag: 3, val_data: 123 });
-    cases.push(("cfg_neg_jmp_edge_entail_fail", encode(&bad_jmp_ent), CFG_MIN_LEN, 0, -9));
+    append_eq_to_block(
+        &mut bad_jmp_ent,
+        2,
+        LocEq {
+            loc_id: u32::from(REG_R10),
+            val_tag: 3,
+            val_data: 123,
+        },
+    );
+    cases.push((
+        "cfg_neg_jmp_edge_entail_fail",
+        encode(&bad_jmp_ent),
+        CFG_MIN_LEN,
+        0,
+        -9,
+    ));
 
     // -9: broken fromSrc branch then edge entailment (Site 4 entailment fail)
     let mut bad_br_then = build_split_loop();
-    append_eq_to_block(&mut bad_br_then, 3, LocEq { loc_id: u32::from(REG_R10), val_tag: 3, val_data: 99 });
-    cases.push(("cfg_neg_branch_then_entail_fail", encode(&bad_br_then), CFG_MIN_LEN, 0, -9));
+    append_eq_to_block(
+        &mut bad_br_then,
+        3,
+        LocEq {
+            loc_id: u32::from(REG_R10),
+            val_tag: 3,
+            val_data: 99,
+        },
+    );
+    cases.push((
+        "cfg_neg_branch_then_entail_fail",
+        encode(&bad_br_then),
+        CFG_MIN_LEN,
+        0,
+        -9,
+    ));
 
     // -9: broken fromSrc branch else edge entailment (Site 5 entailment fail)
     let mut bad_br_else = build_split_loop();
-    append_eq_to_block(&mut bad_br_else, 4, LocEq { loc_id: u32::from(REG_R10), val_tag: 3, val_data: 88 });
-    cases.push(("cfg_neg_branch_else_entail_fail", encode(&bad_br_else), CFG_MIN_LEN, 0, -9));
+    append_eq_to_block(
+        &mut bad_br_else,
+        4,
+        LocEq {
+            loc_id: u32::from(REG_R10),
+            val_tag: 3,
+            val_data: 88,
+        },
+    );
+    cases.push((
+        "cfg_neg_branch_else_entail_fail",
+        encode(&bad_br_else),
+        CFG_MIN_LEN,
+        0,
+        -9,
+    ));
 
     let witness_len = original
         .entry_pre()
@@ -13837,8 +14719,13 @@ fn run_sql_btree_differential_suite(
             &empty_callees,
             0,
         )?;
-        let prom_rc =
-            promote_eval_prog(promoted, [DB_BASE, IO_BASE, op, 0], prom_regions, callees, 0)?;
+        let prom_rc = promote_eval_prog(
+            promoted,
+            [DB_BASE, IO_BASE, op, 0],
+            prom_regions,
+            callees,
+            0,
+        )?;
 
         let expected_u64 = expected_rc as u64;
         if orig_rc != expected_u64 || prom_rc != expected_u64 {
@@ -13886,7 +14773,15 @@ fn run_sql_btree_differential_suite(
         PromoteMemRegion::new(IO_BASE, io_len),
     ];
 
-    run_step("sql_init_db", OP_INIT_DB, 0, 0, 0, &mut orig_s1, &mut prom_s1)?;
+    run_step(
+        "sql_init_db",
+        OP_INIT_DB,
+        0,
+        0,
+        0,
+        &mut orig_s1,
+        &mut prom_s1,
+    )?;
     vectors_checked = vectors_checked.saturating_add(1);
     run_step(
         "sql_validate_empty",
@@ -14075,7 +14970,15 @@ fn run_sql_btree_differential_suite(
         PromoteMemRegion::new(DB_BASE, db_len),
         PromoteMemRegion::new(IO_BASE, io_len),
     ];
-    run_step("sql_mp_init", OP_INIT_DB, 0, 0, 0, &mut orig_mp, &mut prom_mp)?;
+    run_step(
+        "sql_mp_init",
+        OP_INIT_DB,
+        0,
+        0,
+        0,
+        &mut orig_mp,
+        &mut prom_mp,
+    )?;
 
     const BASE_9B_ROWID: i64 = 1i64 << 56;
     for idx in 0..177i64 {
@@ -14339,12 +15242,18 @@ fn run_sql_btree_differential_suite(
     vectors_checked = vectors_checked.saturating_add(1);
 
     // -16: interior separator keys not strictly ascending
-    run_corrupt("sql_neg_interior_sep_order", OP_VALIDATE_DB, 0, -16, &|db| {
-        let p0 = get_be16(db, 4108);
-        let p1 = get_be16(db, 4110);
-        put_be16(db, 4108, p1);
-        put_be16(db, 4110, p0);
-    })?;
+    run_corrupt(
+        "sql_neg_interior_sep_order",
+        OP_VALIDATE_DB,
+        0,
+        -16,
+        &|db| {
+            let p0 = get_be16(db, 4108);
+            let p1 = get_be16(db, 4110);
+            put_be16(db, 4108, p1);
+            put_be16(db, 4110, p0);
+        },
+    )?;
     vectors_checked = vectors_checked.saturating_add(1);
 
     // -17: leaf cell payload_size & rowid varints truncated at 4096 B boundary
@@ -14910,34 +15819,38 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--original" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--original requires a .nssa file path"))?;
-                set_unique_path(&mut original_path, "--original", val, "noble store promote")?;
-                i += 2;
-            }
-            "--promoted" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--promoted requires a .nssa file path"))?;
-                set_unique_path(&mut promoted_path, "--promoted", val, "noble store promote")?;
-                i += 2;
-            }
-            "--callee" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--callee requires a .nssa file path"))?;
-                set_unique_path(&mut callee_path, "--callee", val, "noble store promote")?;
-                i += 2;
-            }
-            "--store-dir" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--store-dir requires a directory path"))?;
-                set_unique_path(&mut store_dir, "--store-dir", val, "noble store promote")?;
-                i += 2;
-            }
+            "--original" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut original_path,
+                "--original",
+                "a .nssa file path",
+                "noble store promote",
+            )?,
+            "--promoted" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut promoted_path,
+                "--promoted",
+                "a .nssa file path",
+                "noble store promote",
+            )?,
+            "--callee" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut callee_path,
+                "--callee",
+                "a .nssa file path",
+                "noble store promote",
+            )?,
+            "--store-dir" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut store_dir,
+                "--store-dir",
+                "a directory path",
+                "noble store promote",
+            )?,
             "--profile" => {
                 let val = args
                     .get(i + 1)
@@ -14999,9 +15912,8 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     let callee_path = callee_path.ok_or_else(|| {
         CliError::usage("`noble store promote` requires `--callee <CALLEE.nssa>`")
     })?;
-    let store_dir = store_dir.ok_or_else(|| {
-        CliError::usage("`noble store promote` requires `--store-dir <DIR>`")
-    })?;
+    let store_dir = store_dir
+        .ok_or_else(|| CliError::usage("`noble store promote` requires `--store-dir <DIR>`"))?;
 
     let original_bytes =
         read_regular_file_bounded(&original_path, MAX_GUARD_NSSA_BYTES, "original .nssa")?;
@@ -15011,14 +15923,19 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
         read_regular_file_bounded(&callee_path, MAX_GUARD_NSSA_BYTES, "callee .nssa")?;
 
     let original_src = String::from_utf8(original_bytes).map_err(|e| {
-        CliError::fail("E_PROMOTE_UTF8", format!("original .nssa is not UTF-8: {e}"))
+        CliError::fail(
+            "E_PROMOTE_UTF8",
+            format!("original .nssa is not UTF-8: {e}"),
+        )
     })?;
     let promoted_src = String::from_utf8(promoted_bytes).map_err(|e| {
-        CliError::fail("E_PROMOTE_UTF8", format!("promoted .nssa is not UTF-8: {e}"))
+        CliError::fail(
+            "E_PROMOTE_UTF8",
+            format!("promoted .nssa is not UTF-8: {e}"),
+        )
     })?;
-    let callee_src = String::from_utf8(callee_bytes).map_err(|e| {
-        CliError::fail("E_PROMOTE_UTF8", format!("callee .nssa is not UTF-8: {e}"))
-    })?;
+    let callee_src = String::from_utf8(callee_bytes)
+        .map_err(|e| CliError::fail("E_PROMOTE_UTF8", format!("callee .nssa is not UTF-8: {e}")))?;
 
     // 1. Parse all 3 `.nssa` files via `noble-ssa-ast` (`parse_store_world_ssa`).
     let callee_prog = noble_ssa_ast::parse_store_world_ssa(&callee_src).map_err(|e| {
@@ -15036,28 +15953,27 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     let resolver = PromoteCalleeResolver {
         callee: &callee_prog,
     };
-    let promoted_prog =
-        noble_ssa_ast::parse_store_world_ssa_with_resolver(&promoted_src, &resolver).map_err(
-            |e| {
-                if e.code == "E_PROMOTE_CALLEE_HASH_MISMATCH"
-                    || e.code == "E_SW_CALLEE_UNKNOWN_HASH"
-                {
-                    CliError::fail(
-                        "E_PROMOTE_CALLEE_HASH_MISMATCH",
-                        format!(
-                            "promoted `{}` callee hash mismatch: {}",
-                            promoted_path.display(),
-                            e.message
-                        ),
-                    )
-                } else {
-                    CliError::fail(
-                        "E_PROMOTE_PARSE",
-                        format!("failed parsing promoted `{}`: {e}", promoted_path.display()),
-                    )
-                }
-            },
-        )?;
+    let promoted_prog = noble_ssa_ast::parse_store_world_ssa_with_resolver(
+        &promoted_src,
+        &resolver,
+    )
+    .map_err(|e| {
+        if e.code == "E_PROMOTE_CALLEE_HASH_MISMATCH" || e.code == "E_SW_CALLEE_UNKNOWN_HASH" {
+            CliError::fail(
+                "E_PROMOTE_CALLEE_HASH_MISMATCH",
+                format!(
+                    "promoted `{}` callee hash mismatch: {}",
+                    promoted_path.display(),
+                    e.message
+                ),
+            )
+        } else {
+            CliError::fail(
+                "E_PROMOTE_PARSE",
+                format!("failed parsing promoted `{}`: {e}", promoted_path.display()),
+            )
+        }
+    })?;
 
     // 2. Verify `promoted` explicitly imports `call_sw @<callee_name>#<exact_callee_ssa_blake3>`.
     let callee_name = callee_prog.fn_name();
@@ -15146,7 +16062,10 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     verify_promotion_receipt_integrity(&receipt).map_err(|e| {
         CliError::fail(
             e.code,
-            format!("internal promotion receipt self-check failed: {}", e.message),
+            format!(
+                "internal promotion receipt self-check failed: {}",
+                e.message
+            ),
         )
     })?;
 
@@ -15241,7 +16160,10 @@ fn cmd_store_promote(args: &[String]) -> Result<(), CliError> {
     verify_why_provenance_integrity(&prov).map_err(|e| {
         CliError::fail(
             e.code,
-            format!("internal promotion provenance self-check failed: {}", e.message),
+            format!(
+                "internal promotion provenance self-check failed: {}",
+                e.message
+            ),
         )
     })?;
 
@@ -15300,18 +16222,14 @@ fn cmd_store_optimize_loop(args: &[String]) -> Result<(), CliError> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--kernel" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--kernel requires a .nssa file path"))?;
-                set_unique_path(
-                    &mut kernel_path,
-                    "--kernel",
-                    val,
-                    "noble store optimize-loop",
-                )?;
-                i += 2;
-            }
+            "--kernel" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut kernel_path,
+                "--kernel",
+                "a .nssa file path",
+                "noble store optimize-loop",
+            )?,
             "--role" => {
                 let val = args
                     .get(i + 1)
@@ -15324,18 +16242,14 @@ fn cmd_store_optimize_loop(args: &[String]) -> Result<(), CliError> {
                 role_raw = Some(val.clone());
                 i += 2;
             }
-            "--store-dir" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| CliError::usage("--store-dir requires a directory path"))?;
-                set_unique_path(
-                    &mut store_dir,
-                    "--store-dir",
-                    val,
-                    "noble store optimize-loop",
-                )?;
-                i += 2;
-            }
+            "--store-dir" => take_unique_path_arg(
+                args,
+                &mut i,
+                &mut store_dir,
+                "--store-dir",
+                "a directory path",
+                "noble store optimize-loop",
+            )?,
             "--inject-mutant" => {
                 inject_mutant = true;
                 i += 1;

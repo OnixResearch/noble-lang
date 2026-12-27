@@ -521,9 +521,66 @@ struct DeltaMerkleTables {
     expr_digests: Vec<[u8; 32]>,
 }
 
+fn lookup_delta_digest(
+    table: &[[u8; 32]],
+    idx: u32,
+    scope: &str,
+    node_idx: usize,
+    kind: &str,
+    field: &str,
+) -> Result<[u8; 32], WitnessCheckError> {
+    table.get(idx as usize).copied().ok_or_else(|| {
+        werr(
+            E_SHOW_LIMIT_EXCEEDED,
+            format!("NLD1 {scope} {node_idx} {kind} references {field} {idx}"),
+        )
+    })
+}
+
+fn hash_delta_pair(
+    table: &[[u8; 32]],
+    domain: &[u8],
+    a: u32,
+    b: u32,
+    scope: &str,
+    node_idx: usize,
+    kind: &str,
+    field_a: &str,
+    field_b: &str,
+) -> Result<[u8; 32], WitnessCheckError> {
+    let ad = lookup_delta_digest(table, a, scope, node_idx, kind, field_a)?;
+    let bd = lookup_delta_digest(table, b, scope, node_idx, kind, field_b)?;
+    let mut h = blake3::Hasher::new();
+    h.update(domain);
+    h.update(&ad);
+    h.update(&bd);
+    Ok(*h.finalize().as_bytes())
+}
+
+fn hash_delta_str_lit(
+    delta: &BinaryDeltaExport,
+    domain: &[u8],
+    expr_idx: usize,
+    kind: &str,
+    str_idx: u32,
+) -> Result<[u8; 32], WitnessCheckError> {
+    let s = delta.strings().get(str_idx as usize).ok_or_else(|| {
+        werr(
+            E_SHOW_LIMIT_EXCEEDED,
+            format!("NLD1 expr {expr_idx} {kind} references invalid string {str_idx}"),
+        )
+    })?;
+    let mut h = blake3::Hasher::new();
+    h.update(domain);
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+    Ok(*h.finalize().as_bytes())
+}
+
 impl DeltaMerkleTables {
     fn build(delta: &BinaryDeltaExport) -> Result<Self, WitnessCheckError> {
-        let mut level_digests: Vec<[u8; 32]> = Vec::with_capacity(delta.levels().len().saturating_add(1));
+        let mut level_digests: Vec<[u8; 32]> =
+            Vec::with_capacity(delta.levels().len().saturating_add(1));
         {
             let mut h = blake3::Hasher::new();
             h.update(b"noble-pcc-optb-level/v1\0zero");
@@ -533,55 +590,41 @@ impl DeltaMerkleTables {
             let cur_1based = i.saturating_add(1);
             let digest = match *lvl {
                 DeltaLevel::Succ(a) => {
-                    let ad = level_digests.get(a as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 level {cur_1based} succ references out-of-order level {a}"),
-                        )
-                    })?;
+                    let ad = lookup_delta_digest(
+                        &level_digests,
+                        a,
+                        "level",
+                        cur_1based,
+                        "succ",
+                        "out-of-order level",
+                    )?;
                     let mut h = blake3::Hasher::new();
                     h.update(b"noble-pcc-optb-level/v1\0succ:");
                     h.update(&ad);
                     *h.finalize().as_bytes()
                 }
-                DeltaLevel::Max(a, b) => {
-                    let ad = level_digests.get(a as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 level {cur_1based} max references out-of-order level {a}"),
-                        )
-                    })?;
-                    let bd = level_digests.get(b as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 level {cur_1based} max references out-of-order level {b}"),
-                        )
-                    })?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-level/v1\0max:");
-                    h.update(&ad);
-                    h.update(&bd);
-                    *h.finalize().as_bytes()
-                }
-                DeltaLevel::IMax(a, b) => {
-                    let ad = level_digests.get(a as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 level {cur_1based} imax references out-of-order level {a}"),
-                        )
-                    })?;
-                    let bd = level_digests.get(b as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 level {cur_1based} imax references out-of-order level {b}"),
-                        )
-                    })?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-level/v1\0imax:");
-                    h.update(&ad);
-                    h.update(&bd);
-                    *h.finalize().as_bytes()
-                }
+                DeltaLevel::Max(a, b) => hash_delta_pair(
+                    &level_digests,
+                    b"noble-pcc-optb-level/v1\0max:",
+                    a,
+                    b,
+                    "level",
+                    cur_1based,
+                    "max",
+                    "out-of-order level",
+                    "out-of-order level",
+                )?,
+                DeltaLevel::IMax(a, b) => hash_delta_pair(
+                    &level_digests,
+                    b"noble-pcc-optb-level/v1\0imax:",
+                    a,
+                    b,
+                    "level",
+                    cur_1based,
+                    "imax",
+                    "out-of-order level",
+                    "out-of-order level",
+                )?,
                 DeltaLevel::Param(p) => {
                     let mut h = blake3::Hasher::new();
                     h.update(b"noble-pcc-optb-level/v1\0param:");
@@ -602,12 +645,14 @@ impl DeltaMerkleTables {
                     *h.finalize().as_bytes()
                 }
                 DeltaExpr::Sort(lid) => {
-                    let lh = level_digests.get(lid as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 expr {i} sort references invalid level {lid}"),
-                        )
-                    })?;
+                    let lh = lookup_delta_digest(
+                        &level_digests,
+                        lid,
+                        "expr",
+                        i,
+                        "sort",
+                        "invalid level",
+                    )?;
                     let mut h = blake3::Hasher::new();
                     h.update(b"noble-pcc-optb-expr/v2\0sort:");
                     h.update(&lh);
@@ -619,83 +664,61 @@ impl DeltaMerkleTables {
                     hash_delta_name_into(delta, name, &mut h)?;
                     h.update(&(us.len() as u64).to_le_bytes());
                     for &u in us {
-                        let ld = level_digests.get(u as usize).copied().ok_or_else(|| {
-                            werr(
-                                E_SHOW_LIMIT_EXCEEDED,
-                                format!("NLD1 expr {i} const references invalid level {u}"),
-                            )
-                        })?;
+                        let ld = lookup_delta_digest(
+                            &level_digests,
+                            u,
+                            "expr",
+                            i,
+                            "const",
+                            "invalid level",
+                        )?;
                         h.update(&ld);
                     }
                     *h.finalize().as_bytes()
                 }
-                DeltaExpr::App { fn_expr, arg_expr } => {
-                    let fh = expr_digests.get(fn_expr as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 expr {i} app references invalid fn expr {fn_expr}"),
-                        )
-                    })?;
-                    let ah = expr_digests.get(arg_expr as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 expr {i} app references invalid arg expr {arg_expr}"),
-                        )
-                    })?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-expr/v2\0app:");
-                    h.update(&fh);
-                    h.update(&ah);
-                    *h.finalize().as_bytes()
-                }
+                DeltaExpr::App { fn_expr, arg_expr } => hash_delta_pair(
+                    &expr_digests,
+                    b"noble-pcc-optb-expr/v2\0app:",
+                    fn_expr,
+                    arg_expr,
+                    "expr",
+                    i,
+                    "app",
+                    "invalid fn expr",
+                    "invalid arg expr",
+                )?,
                 DeltaExpr::Lam {
                     binder_name: _,
                     binder_info: _,
                     ty,
                     body,
-                } => {
-                    let th = expr_digests.get(ty as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 expr {i} lam references invalid ty expr {ty}"),
-                        )
-                    })?;
-                    let bh = expr_digests.get(body as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 expr {i} lam references invalid body expr {body}"),
-                        )
-                    })?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-expr/v2\0lam:");
-                    h.update(&th);
-                    h.update(&bh);
-                    *h.finalize().as_bytes()
-                }
+                } => hash_delta_pair(
+                    &expr_digests,
+                    b"noble-pcc-optb-expr/v2\0lam:",
+                    ty,
+                    body,
+                    "expr",
+                    i,
+                    "lam",
+                    "invalid ty expr",
+                    "invalid body expr",
+                )?,
                 DeltaExpr::ForallE {
                     binder_name: _,
                     binder_info: _,
                     ty,
                     body,
-                } => {
-                    let th = expr_digests.get(ty as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 expr {i} forallE references invalid ty expr {ty}"),
-                        )
-                    })?;
-                    let bh = expr_digests.get(body as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 expr {i} forallE references invalid body expr {body}"),
-                        )
-                    })?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-expr/v2\0forall:");
-                    h.update(&th);
-                    h.update(&bh);
-                    *h.finalize().as_bytes()
-                }
+                } => hash_delta_pair(
+                    &expr_digests,
+                    b"noble-pcc-optb-expr/v2\0forall:",
+                    ty,
+                    body,
+                    "expr",
+                    i,
+                    "forallE",
+                    "invalid ty expr",
+                    "invalid body expr",
+                )?,
                 DeltaExpr::LetE {
                     decl_name: _,
                     ty,
@@ -703,24 +726,30 @@ impl DeltaMerkleTables {
                     body,
                     nondep: _,
                 } => {
-                    let th = expr_digests.get(ty as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 expr {i} letE references invalid ty expr {ty}"),
-                        )
-                    })?;
-                    let vh = expr_digests.get(val as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 expr {i} letE references invalid val expr {val}"),
-                        )
-                    })?;
-                    let bh = expr_digests.get(body as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 expr {i} letE references invalid body expr {body}"),
-                        )
-                    })?;
+                    let th = lookup_delta_digest(
+                        &expr_digests,
+                        ty,
+                        "expr",
+                        i,
+                        "letE",
+                        "invalid ty expr",
+                    )?;
+                    let vh = lookup_delta_digest(
+                        &expr_digests,
+                        val,
+                        "expr",
+                        i,
+                        "letE",
+                        "invalid val expr",
+                    )?;
+                    let bh = lookup_delta_digest(
+                        &expr_digests,
+                        body,
+                        "expr",
+                        i,
+                        "letE",
+                        "invalid body expr",
+                    )?;
                     let mut h = blake3::Hasher::new();
                     h.update(b"noble-pcc-optb-expr/v2\0let:");
                     h.update(&th);
@@ -728,43 +757,33 @@ impl DeltaMerkleTables {
                     h.update(&bh);
                     *h.finalize().as_bytes()
                 }
-                DeltaExpr::NatLit(str_idx) => {
-                    let s = delta.strings().get(str_idx as usize).ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 expr {i} natLit references invalid string {str_idx}"),
-                        )
-                    })?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-expr/v2\0nat:");
-                    h.update(&(s.len() as u64).to_le_bytes());
-                    h.update(s.as_bytes());
-                    *h.finalize().as_bytes()
-                }
-                DeltaExpr::StrLit(str_idx) => {
-                    let s = delta.strings().get(str_idx as usize).ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 expr {i} strLit references invalid string {str_idx}"),
-                        )
-                    })?;
-                    let mut h = blake3::Hasher::new();
-                    h.update(b"noble-pcc-optb-expr/v2\0str:");
-                    h.update(&(s.len() as u64).to_le_bytes());
-                    h.update(s.as_bytes());
-                    *h.finalize().as_bytes()
-                }
+                DeltaExpr::NatLit(str_idx) => hash_delta_str_lit(
+                    delta,
+                    b"noble-pcc-optb-expr/v2\0nat:",
+                    i,
+                    "natLit",
+                    str_idx,
+                )?,
+                DeltaExpr::StrLit(str_idx) => hash_delta_str_lit(
+                    delta,
+                    b"noble-pcc-optb-expr/v2\0str:",
+                    i,
+                    "strLit",
+                    str_idx,
+                )?,
                 DeltaExpr::Proj {
                     type_name,
                     idx,
                     struct_expr,
                 } => {
-                    let sh = expr_digests.get(struct_expr as usize).copied().ok_or_else(|| {
-                        werr(
-                            E_SHOW_LIMIT_EXCEEDED,
-                            format!("NLD1 expr {i} proj references invalid struct expr {struct_expr}"),
-                        )
-                    })?;
+                    let sh = lookup_delta_digest(
+                        &expr_digests,
+                        struct_expr,
+                        "expr",
+                        i,
+                        "proj",
+                        "invalid struct expr",
+                    )?;
                     let mut h = blake3::Hasher::new();
                     h.update(b"noble-pcc-optb-expr/v2\0proj:");
                     hash_delta_name_into(delta, type_name, &mut h)?;
@@ -1467,7 +1486,10 @@ fn format_delta_level(delta: &BinaryDeltaExport, lid: u32, budget: &mut usize) -
                     out.push('0');
                     continue;
                 }
-                let lvl = delta.levels().get((id.saturating_sub(1)) as usize).copied()?;
+                let lvl = delta
+                    .levels()
+                    .get((id.saturating_sub(1)) as usize)
+                    .copied()?;
                 match lvl {
                     DeltaLevel::Succ(a) => {
                         stack.push(LFrame::Lit(")"));
@@ -1568,7 +1590,11 @@ fn format_export_expr_bounded(dag: &ExportDag, root: u64) -> Option<String> {
                         let next_d = depth.saturating_add(1);
                         let (l, r) = binder_delimiters(binder_info);
                         let bname = escape_audit_text(&dag.names().display(binder_name));
-                        let bname_disp = if bname.is_empty() { "_".to_string() } else { bname };
+                        let bname_disp = if bname.is_empty() {
+                            "_".to_string()
+                        } else {
+                            bname
+                        };
                         stack.push(PrintFrame::Emit(")"));
                         stack.push(PrintFrame::Expr(body, next_d));
                         stack.push(PrintFrame::Emit(" => "));
@@ -1588,7 +1614,11 @@ fn format_export_expr_bounded(dag: &ExportDag, root: u64) -> Option<String> {
                         let next_d = depth.saturating_add(1);
                         let (l, r) = binder_delimiters(binder_info);
                         let bname = escape_audit_text(&dag.names().display(binder_name));
-                        let bname_disp = if bname.is_empty() { "_".to_string() } else { bname };
+                        let bname_disp = if bname.is_empty() {
+                            "_".to_string()
+                        } else {
+                            bname
+                        };
                         stack.push(PrintFrame::Emit(")"));
                         stack.push(PrintFrame::Expr(body, next_d));
                         stack.push(PrintFrame::Emit(", "));
@@ -1608,7 +1638,11 @@ fn format_export_expr_bounded(dag: &ExportDag, root: u64) -> Option<String> {
                     } => {
                         let next_d = depth.saturating_add(1);
                         let dname = escape_audit_text(&dag.names().display(decl_name));
-                        let dname_disp = if dname.is_empty() { "_".to_string() } else { dname };
+                        let dname_disp = if dname.is_empty() {
+                            "_".to_string()
+                        } else {
+                            dname
+                        };
                         stack.push(PrintFrame::Emit(")"));
                         stack.push(PrintFrame::Expr(body, next_d));
                         stack.push(PrintFrame::Emit(" in "));
@@ -1700,7 +1734,11 @@ fn format_delta_expr_bounded(delta: &BinaryDeltaExport, root: u32) -> Option<Str
                         let next_d = depth.saturating_add(1);
                         let (l, r) = binder_delimiters_u8(binder_info);
                         let bname = escape_audit_text(&delta.display_name(binder_name));
-                        let bname_disp = if bname.is_empty() { "_".to_string() } else { bname };
+                        let bname_disp = if bname.is_empty() {
+                            "_".to_string()
+                        } else {
+                            bname
+                        };
                         stack.push(PrintFrame::Emit(")"));
                         stack.push(PrintFrame::Expr(u64::from(body), next_d));
                         stack.push(PrintFrame::Emit(" => "));
@@ -1720,7 +1758,11 @@ fn format_delta_expr_bounded(delta: &BinaryDeltaExport, root: u32) -> Option<Str
                         let next_d = depth.saturating_add(1);
                         let (l, r) = binder_delimiters_u8(binder_info);
                         let bname = escape_audit_text(&delta.display_name(binder_name));
-                        let bname_disp = if bname.is_empty() { "_".to_string() } else { bname };
+                        let bname_disp = if bname.is_empty() {
+                            "_".to_string()
+                        } else {
+                            bname
+                        };
                         stack.push(PrintFrame::Emit(")"));
                         stack.push(PrintFrame::Expr(u64::from(body), next_d));
                         stack.push(PrintFrame::Emit(", "));
@@ -1740,7 +1782,11 @@ fn format_delta_expr_bounded(delta: &BinaryDeltaExport, root: u32) -> Option<Str
                     } => {
                         let next_d = depth.saturating_add(1);
                         let dname = escape_audit_text(&delta.display_name(decl_name));
-                        let dname_disp = if dname.is_empty() { "_".to_string() } else { dname };
+                        let dname_disp = if dname.is_empty() {
+                            "_".to_string()
+                        } else {
+                            dname
+                        };
                         stack.push(PrintFrame::Emit(")"));
                         stack.push(PrintFrame::Expr(u64::from(body), next_d));
                         stack.push(PrintFrame::Emit(" in "));
@@ -1945,7 +1991,10 @@ fn assemble_audit_report(
     if let Some(dag) = base_dag {
         for &nm in dag.decl_order() {
             let fq = dag.names().display(nm);
-            if decl_index.insert(fq.clone(), DeclSourceRef::BaseExport(nm)).is_some() {
+            if decl_index
+                .insert(fq.clone(), DeclSourceRef::BaseExport(nm))
+                .is_some()
+            {
                 return Err(werr(
                     E_SHOW_SHADOWED_DECL,
                     format!(
@@ -1959,7 +2008,10 @@ fn assemble_audit_report(
     if let Some((d, _)) = delta {
         for (idx, decl) in d.decls().iter().enumerate() {
             let fq = d.display_name(decl.name);
-            if decl_index.insert(fq.clone(), DeclSourceRef::DeltaIdx(idx)).is_some() {
+            if decl_index
+                .insert(fq.clone(), DeclSourceRef::DeltaIdx(idx))
+                .is_some()
+            {
                 return Err(werr(
                     E_SHOW_SHADOWED_DECL,
                     format!(
@@ -2023,19 +2075,28 @@ fn assemble_audit_report(
         let node = match src {
             DeclSourceRef::BaseExport(nm) => {
                 let dag = base_dag.ok_or_else(|| {
-                    werr(E_SHOW_DANGLING_CONST, "internal error: missing base ExportDag")
+                    werr(
+                        E_SHOW_DANGLING_CONST,
+                        "internal error: missing base ExportDag",
+                    )
                 })?;
                 let decl = dag.get_decl(nm).ok_or_else(|| {
                     werr(
                         E_SHOW_DANGLING_CONST,
-                        format!("declaration `{}` missing in ExportDag", escape_audit_text(&cur_name)),
+                        format!(
+                            "declaration `{}` missing in ExportDag",
+                            escape_audit_text(&cur_name)
+                        ),
                     )
                 })?;
                 build_export_decl_node(dag, decl, hashes_only)?
             }
             DeclSourceRef::DeltaIdx(idx) => {
                 let (d, tables) = delta.ok_or_else(|| {
-                    werr(E_SHOW_DANGLING_CONST, "internal error: missing BinaryDeltaExport")
+                    werr(
+                        E_SHOW_DANGLING_CONST,
+                        "internal error: missing BinaryDeltaExport",
+                    )
                 })?;
                 let decl = d.decls().get(idx).ok_or_else(|| {
                     werr(
@@ -2074,7 +2135,10 @@ fn assemble_audit_report(
         let node = built_nodes.get(raw_name).ok_or_else(|| {
             werr(
                 E_SHOW_DANGLING_CONST,
-                format!("internal error: missing built node `{}`", escape_audit_text(raw_name)),
+                format!(
+                    "internal error: missing built node `{}`",
+                    escape_audit_text(raw_name)
+                ),
             )
         })?;
         let flags = classify_audit_text(&node.raw_name);
@@ -2170,7 +2234,10 @@ fn assemble_audit_report(
     let root_kind = root_kind.ok_or_else(|| {
         werr(
             E_SHOW_ROOT_NOT_FOUND,
-            format!("root `{}` missing from assembled cone", escape_audit_text(root)),
+            format!(
+                "root `{}` missing from assembled cone",
+                escape_audit_text(root)
+            ),
         )
     })?;
     let root_statement_blake3 = root_statement_blake3.ok_or_else(|| {
@@ -2217,7 +2284,8 @@ pub fn show_ndjson_export(
     hashes_only: bool,
     max_bytes: usize,
 ) -> Result<ShowExportAuditReport, WitnessCheckError> {
-    let dag = ExportDag::parse_ndjson(raw_ndjson, max_bytes).map_err(|e| werr(e.code, e.message))?;
+    let dag =
+        ExportDag::parse_ndjson(raw_ndjson, max_bytes).map_err(|e| werr(e.code, e.message))?;
     assemble_audit_report(
         ShowExportInputFormat::OptionBNdjson,
         hashes_only,
@@ -2281,9 +2349,12 @@ fn read_file_bounded(
 ) -> Result<Vec<u8>, WitnessCheckError> {
     let file = fs::File::open(path)
         .map_err(|e| werr("E_IO", format!("failed opening {flag_label} `{path}`: {e}")))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| werr("E_IO", format!("fstat failed for {flag_label} `{path}`: {e}")))?;
+    let meta = file.metadata().map_err(|e| {
+        werr(
+            "E_IO",
+            format!("fstat failed for {flag_label} `{path}`: {e}"),
+        )
+    })?;
     if !meta.is_file() {
         return Err(werr(
             "E_IO",
@@ -2305,7 +2376,13 @@ fn read_file_bounded(
 }
 
 fn check_show_flags(rest: &[String]) -> Result<(), WitnessCheckError> {
-    const VALUE_FLAGS: &[&str] = &["--show", "--ndjson", "--nld1", "--base-ndjson", "--max-export-bytes"];
+    const VALUE_FLAGS: &[&str] = &[
+        "--show",
+        "--ndjson",
+        "--nld1",
+        "--base-ndjson",
+        "--max-export-bytes",
+    ];
     const BOOL_FLAGS: &[&str] = &["--hashes"];
     let mut seen_bool = BTreeSet::new();
     let mut seen_val = BTreeSet::new();
@@ -2314,7 +2391,10 @@ fn check_show_flags(rest: &[String]) -> Result<(), WitnessCheckError> {
         let tok = rest[idx].as_str();
         if VALUE_FLAGS.contains(&tok) {
             if !seen_val.insert(tok) {
-                return Err(werr("E_USAGE", format!("show-export: duplicate flag `{tok}`")));
+                return Err(werr(
+                    "E_USAGE",
+                    format!("show-export: duplicate flag `{tok}`"),
+                ));
             }
             if idx + 1 >= rest.len() {
                 return Err(werr(
@@ -2325,11 +2405,17 @@ fn check_show_flags(rest: &[String]) -> Result<(), WitnessCheckError> {
             idx += 2;
         } else if BOOL_FLAGS.contains(&tok) {
             if !seen_bool.insert(tok) {
-                return Err(werr("E_USAGE", format!("show-export: duplicate flag `{tok}`")));
+                return Err(werr(
+                    "E_USAGE",
+                    format!("show-export: duplicate flag `{tok}`"),
+                ));
             }
             idx += 1;
         } else {
-            return Err(werr("E_USAGE", format!("show-export: unknown argument `{tok}`")));
+            return Err(werr(
+                "E_USAGE",
+                format!("show-export: unknown argument `{tok}`"),
+            ));
         }
     }
     Ok(())
@@ -2341,12 +2427,11 @@ pub fn run_show_export_cli(rest: &[String]) -> Result<ShowExportAuditReport, Wit
     let root = cli_arg_val_checked(rest, "--show")
         .map_err(|e| werr("E_USAGE", e.message))?
         .ok_or_else(|| werr("E_USAGE", "show-export requires --show <ROOT>"))?;
-    let ndjson_path = cli_arg_val_checked(rest, "--ndjson")
-        .map_err(|e| werr("E_USAGE", e.message))?;
-    let nld1_path = cli_arg_val_checked(rest, "--nld1")
-        .map_err(|e| werr("E_USAGE", e.message))?;
-    let base_ndjson_path = cli_arg_val_checked(rest, "--base-ndjson")
-        .map_err(|e| werr("E_USAGE", e.message))?;
+    let ndjson_path =
+        cli_arg_val_checked(rest, "--ndjson").map_err(|e| werr("E_USAGE", e.message))?;
+    let nld1_path = cli_arg_val_checked(rest, "--nld1").map_err(|e| werr("E_USAGE", e.message))?;
+    let base_ndjson_path =
+        cli_arg_val_checked(rest, "--base-ndjson").map_err(|e| werr("E_USAGE", e.message))?;
     let hashes_only = cli_has_flag(rest, "--hashes");
     let max_bytes_u64 = parse_opt_u64_checked(rest, "--max-export-bytes")
         .map_err(|e| werr("E_USAGE", e.message))?
@@ -2379,7 +2464,13 @@ pub fn run_show_export_cli(rest: &[String]) -> Result<ShowExportAuditReport, Wit
                 Some(bp) => Some(read_file_bounded(&bp, max_bytes, "--base-ndjson")?),
                 None => None,
             };
-            show_nld1_export(&raw_nld1, raw_base.as_deref(), &root, hashes_only, max_bytes)
+            show_nld1_export(
+                &raw_nld1,
+                raw_base.as_deref(),
+                &root,
+                hashes_only,
+                max_bytes,
+            )
         }
         (Some(_), Some(_)) => Err(werr(
             "E_USAGE",

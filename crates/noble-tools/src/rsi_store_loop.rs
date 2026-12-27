@@ -677,33 +677,13 @@ fn make_cic_delta_vector(
     }
 }
 
-fn make_definit_vector(
+fn make_encoded_vector(
     ctx_len: usize,
     io_len: usize,
-    input: &Stage1NssaDefInitInput,
+    encoded: &[u8],
     op: i64,
     arg: i64,
 ) -> DstVector {
-    let encoded = encode_stage1_nssa_definit(input);
-    let mut io = vec![0u8; io_len];
-    let copy_len = encoded.len().min(io_len);
-    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
-    DstVector {
-        ctx_init: vec![0u8; ctx_len],
-        io,
-        op,
-        arg,
-    }
-}
-
-fn make_lms_env_vector(
-    ctx_len: usize,
-    io_len: usize,
-    input: &Stage1LmsEnvelopeInput,
-    op: i64,
-    arg: i64,
-) -> DstVector {
-    let encoded = encode_stage1_lms_envelope(input);
     let mut io = vec![0u8; io_len];
     let copy_len = encoded.len().min(io_len);
     io[..copy_len].copy_from_slice(&encoded[..copy_len]);
@@ -775,160 +755,8 @@ fn make_elf_pvh_vector(
     elf: &[u8],
     in_len_override: Option<i64>,
 ) -> DstVector {
-    let mut io = vec![0u8; io_len];
-    let copy_len = elf.len().min(io_len);
-    io[..copy_len].copy_from_slice(&elf[..copy_len]);
     let in_len = in_len_override.unwrap_or_else(|| i64::try_from(elf.len()).unwrap_or(0));
-    DstVector {
-        ctx_init: vec![0u8; ctx_len],
-        io,
-        op: in_len,
-        arg: 0,
-    }
-}
-
-fn make_resource_bound_vector(
-    ctx_len: usize,
-    io_len: usize,
-    input: &Stage1ResourceBoundInput,
-    in_len: i64,
-) -> DstVector {
-    let encoded = encode_stage1_resource_bound(input);
-    let mut io = vec![0u8; io_len];
-    let copy_len = encoded.len().min(io_len);
-    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
-    DstVector {
-        ctx_init: vec![0u8; ctx_len],
-        io,
-        op: in_len,
-        arg: 0,
-    }
-}
-
-fn make_sandbox_policy_vector(
-    ctx_len: usize,
-    io_len: usize,
-    input: &Stage1SandboxPolicyInput,
-    in_len: i64,
-) -> DstVector {
-    let encoded = encode_stage1_sandbox_policy(input);
-    let mut io = vec![0u8; io_len];
-    let copy_len = encoded.len().min(io_len);
-    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
-    DstVector {
-        ctx_init: vec![0u8; ctx_len],
-        io,
-        op: in_len,
-        arg: 0,
-    }
-}
-
-fn make_wasm_t2_admit_vector(
-    ctx_len: usize,
-    io_len: usize,
-    input: &Stage1WasmT2AdmitInput,
-    in_len: i64,
-) -> DstVector {
-    let encoded = encode_stage1_wasm_t2_admit(input);
-    let mut io = vec![0u8; io_len];
-    let copy_len = encoded.len().min(io_len);
-    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
-    DstVector {
-        ctx_init: vec![0u8; ctx_len],
-        io,
-        op: in_len,
-        arg: 0,
-    }
-}
-
-fn make_receipt_quorum_vector(
-    ctx_len: usize,
-    io_len: usize,
-    input: &Stage1ReceiptQuorumInput,
-    in_len: i64,
-) -> DstVector {
-    let encoded = encode_stage1_receipt_quorum(input);
-    let mut io = vec![0u8; io_len];
-    let copy_len = encoded.len().min(io_len);
-    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
-    DstVector {
-        ctx_init: vec![0u8; ctx_len],
-        io,
-        op: in_len,
-        arg: 0,
-    }
-}
-
-fn make_pilot_binding_vector(
-    ctx_len: usize,
-    io_len: usize,
-    input: &Stage1PilotBindingInput,
-    in_len: i64,
-) -> DstVector {
-    let encoded = encode_stage1_pilot_binding(input);
-    let mut io = vec![0u8; io_len];
-    let copy_len = encoded.len().min(io_len);
-    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
-    DstVector {
-        ctx_init: vec![0u8; ctx_len],
-        io,
-        op: in_len,
-        arg: 0,
-    }
-}
-
-fn make_os_roles_vector(
-    ctx_len: usize,
-    io_len: usize,
-    input: &Stage1OsRolesInput,
-    in_len: i64,
-) -> DstVector {
-    let encoded = encode_stage1_os_roles(input);
-    let mut io = vec![0u8; io_len];
-    let copy_len = encoded.len().min(io_len);
-    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
-    DstVector {
-        ctx_init: vec![0u8; ctx_len],
-        io,
-        op: in_len,
-        arg: 0,
-    }
-}
-
-fn make_claim_registry_vector(
-    ctx_len: usize,
-    io_len: usize,
-    input: &Stage1ClaimRegistryInput,
-    in_len: i64,
-) -> DstVector {
-    let encoded = encode_stage1_claim_registry(input);
-    let mut io = vec![0u8; io_len];
-    let copy_len = encoded.len().min(io_len);
-    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
-    DstVector {
-        ctx_init: vec![0u8; ctx_len],
-        io,
-        op: in_len,
-        arg: 0,
-    }
-}
-
-fn make_binary_delta_vector(
-    ctx_len: usize,
-    io_len: usize,
-    input: &Stage1BinaryDeltaInput,
-    in_len: i64,
-) -> DstVector {
-    let encoded = encode_stage1_binary_delta(input);
-    let mut io = vec![0u8; io_len];
-    let copy_len = encoded.len().min(io_len);
-    io[..copy_len].copy_from_slice(&encoded[..copy_len]);
-    DstVector {
-        ctx_init: vec![0u8; ctx_len],
-        io,
-        op: in_len,
-        arg: 0,
-    }
+    make_encoded_vector(ctx_len, io_len, elf, in_len, 0)
 }
 
 fn generate_chaoscontrol_dst_vectors(
@@ -1039,7 +867,16 @@ fn generate_chaoscontrol_dst_vectors(
                 max_nesting_depth: 4,
                 stmt_after_ret_flag: 0,
             };
-            vectors.push(make_definit_vector(ctx_len, io_len, &valid_base, 0, 128));
+            let mut push = |input: &Stage1NssaDefInitInput, op: i64, arg: i64| {
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_nssa_definit(input),
+                    op,
+                    arg,
+                ));
+            };
+            push(&valid_base, 0, 128);
             let mut v_min = valid_base;
             v_min.buf_param_count = 1;
             v_min.scalar_param_count = 0;
@@ -1049,39 +886,39 @@ fn generate_chaoscontrol_dst_vectors(
             v_min.claimed_join_mask = 0x01;
             v_min.read_mask = 0x01;
             v_min.max_nesting_depth = 0;
-            vectors.push(make_definit_vector(ctx_len, io_len, &v_min, 0, 128));
+            push(&v_min, 0, 128);
             let mut v_bad_magic = valid_base;
             v_bad_magic.magic ^= 1;
-            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_magic, 0, 128));
+            push(&v_bad_magic, 0, 128);
             let mut v_bad_buf = valid_base;
             v_bad_buf.buf_param_count = 0;
-            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_buf, 0, 128));
+            push(&v_bad_buf, 0, 128);
             let mut v_bad_scalar = valid_base;
             v_bad_scalar.scalar_param_count = 5;
-            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_scalar, 0, 128));
+            push(&v_bad_scalar, 0, 128);
             let mut v_bad_first = valid_base;
             v_bad_first.buffers_first_flag = 0;
-            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_first, 0, 128));
+            push(&v_bad_first, 0, 128);
             let mut v_bad_then = valid_base;
             v_bad_then.then_defined_mask = 0x07;
-            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_then, 0, 128));
+            push(&v_bad_then, 0, 128);
             let mut v_bad_else = valid_base;
             v_bad_else.else_defined_mask = 0x07;
-            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_else, 0, 128));
+            push(&v_bad_else, 0, 128);
             let mut v_bad_join = valid_base;
             v_bad_join.claimed_join_mask = 0x3F;
-            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_join, 0, 128));
+            push(&v_bad_join, 0, 128);
             let mut v_bad_read = valid_base;
             v_bad_read.read_mask = 0x20;
-            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_read, 0, 128));
+            push(&v_bad_read, 0, 128);
             let mut v_bad_depth = valid_base;
             v_bad_depth.max_nesting_depth = 33;
-            vectors.push(make_definit_vector(ctx_len, io_len, &v_bad_depth, 0, 128));
+            push(&v_bad_depth, 0, 128);
             let mut v_after_ret = valid_base;
             v_after_ret.stmt_after_ret_flag = 1;
-            vectors.push(make_definit_vector(ctx_len, io_len, &v_after_ret, 0, 128));
-            vectors.push(make_definit_vector(ctx_len, io_len, &valid_base, 1, 128));
-            vectors.push(make_definit_vector(ctx_len, io_len, &valid_base, 0, 64));
+            push(&v_after_ret, 0, 128);
+            push(&valid_base, 1, 128);
+            push(&valid_base, 0, 64);
         }
         Stage1TcbRole::LmsEnvelopeGate => {
             let valid_env = Stage1LmsEnvelopeInput {
@@ -1095,33 +932,36 @@ fn generate_chaoscontrol_dst_vectors(
                 artifact_blake3: [0xA5u8; 32],
                 expected_artifact_blake3: [0xA5u8; 32],
             };
-            vectors.push(make_lms_env_vector(ctx_len, io_len, &valid_env, 0, 256));
+            let mut push = |input: &Stage1LmsEnvelopeInput, op: i64, arg: i64| {
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_lms_envelope(input),
+                    op,
+                    arg,
+                ));
+            };
+            push(&valid_env, 0, 256);
             let mut v_h10 = valid_env;
             v_h10.tree_height = 10;
             v_h10.leaf_index_q = 1023;
-            vectors.push(make_lms_env_vector(ctx_len, io_len, &v_h10, 0, 256));
+            push(&v_h10, 0, 256);
             let mut v_bad_magic = valid_env;
             v_bad_magic.magic ^= 1;
-            vectors.push(make_lms_env_vector(ctx_len, io_len, &v_bad_magic, 0, 256));
+            push(&v_bad_magic, 0, 256);
             let mut v_bad_flags = valid_env;
             v_bad_flags.op_flags = 0b101;
-            vectors.push(make_lms_env_vector(ctx_len, io_len, &v_bad_flags, 0, 256));
+            push(&v_bad_flags, 0, 256);
             let mut v_bad_h = valid_env;
             v_bad_h.tree_height = 7;
-            vectors.push(make_lms_env_vector(ctx_len, io_len, &v_bad_h, 0, 256));
+            push(&v_bad_h, 0, 256);
             let mut v_bad_q = valid_env;
             v_bad_q.leaf_index_q = 32;
-            vectors.push(make_lms_env_vector(ctx_len, io_len, &v_bad_q, 0, 256));
+            push(&v_bad_q, 0, 256);
             let mut v_bad_mismatch = valid_env;
             v_bad_mismatch.expected_artifact_blake3[0] ^= 1;
-            vectors.push(make_lms_env_vector(
-                ctx_len,
-                io_len,
-                &v_bad_mismatch,
-                0,
-                256,
-            ));
-            vectors.push(make_lms_env_vector(ctx_len, io_len, &valid_env, 1, 256));
+            push(&v_bad_mismatch, 0, 256);
+            push(&valid_env, 1, 256);
         }
         Stage1TcbRole::ElfPvhGate => {
             const ET_EXEC: u16 = 2;
@@ -1627,36 +1467,35 @@ fn generate_chaoscontrol_dst_vectors(
                 max_code_bytes: 65_536,
                 contract_id: [0x5Au8; 32],
             };
-            vectors.push(make_resource_bound_vector(ctx_len, io_len, &valid_res, 128));
-            vectors.push(make_resource_bound_vector(ctx_len, io_len, &valid_res, 127));
+            let mut push = |input: &Stage1ResourceBoundInput, in_len: i64| {
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_resource_bound(input),
+                    in_len,
+                    0,
+                ));
+            };
+            push(&valid_res, 128);
+            push(&valid_res, 127);
             let mut bad_heap = valid_res;
             bad_heap.heap_alloc_bytes = 16;
-            vectors.push(make_resource_bound_vector(ctx_len, io_len, &bad_heap, 128));
+            push(&bad_heap, 128);
             let mut bad_steps = valid_res;
             bad_steps.callee_steps = 65_536;
-            vectors.push(make_resource_bound_vector(ctx_len, io_len, &bad_steps, 128));
+            push(&bad_steps, 128);
             let mut bad_step_mono = valid_res;
             bad_step_mono.old_step_bound = 2_000;
-            vectors.push(make_resource_bound_vector(
-                ctx_len,
-                io_len,
-                &bad_step_mono,
-                128,
-            ));
+            push(&bad_step_mono, 128);
             let mut bad_align = valid_res;
             bad_align.caller_stack_bytes = 260;
-            vectors.push(make_resource_bound_vector(ctx_len, io_len, &bad_align, 128));
+            push(&bad_align, 128);
             let mut bad_depth = valid_res;
             bad_depth.max_call_depth = STAGE1_RESOURCE_MAX_CALL_DEPTH + 1;
-            vectors.push(make_resource_bound_vector(ctx_len, io_len, &bad_depth, 128));
+            push(&bad_depth, 128);
             let mut bad_contract = valid_res;
             bad_contract.contract_id = [0u8; 32];
-            vectors.push(make_resource_bound_vector(
-                ctx_len,
-                io_len,
-                &bad_contract,
-                128,
-            ));
+            push(&bad_contract, 128);
         }
         Stage1TcbRole::SandboxPolicyGate => {
             let valid_sb = Stage1SandboxPolicyInput {
@@ -1683,33 +1522,32 @@ fn generate_chaoscontrol_dst_vectors(
                 sandbox_policy_blake3: [0x33u8; 32],
                 stage_manifest_blake3: [0x44u8; 32],
             };
-            vectors.push(make_sandbox_policy_vector(ctx_len, io_len, &valid_sb, 256));
-            vectors.push(make_sandbox_policy_vector(ctx_len, io_len, &valid_sb, 255));
+            let mut push = |input: &Stage1SandboxPolicyInput, in_len: i64| {
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_sandbox_policy(input),
+                    in_len,
+                    0,
+                ));
+            };
+            push(&valid_sb, 256);
+            push(&valid_sb, 255);
             let mut bad_net = valid_sb;
             bad_net.isolation_flags &= !0x01;
-            vectors.push(make_sandbox_policy_vector(ctx_len, io_len, &bad_net, 256));
+            push(&bad_net, 256);
             let mut bad_overlap = valid_sb;
             bad_overlap.rw_mount_mask |= STAGE1_SANDBOX_MOUNT_IN;
-            vectors.push(make_sandbox_policy_vector(
-                ctx_len,
-                io_len,
-                &bad_overlap,
-                256,
-            ));
+            push(&bad_overlap, 256);
             let mut bad_mode = valid_sb;
             bad_mode.stage_dir_mode = 0o755;
-            vectors.push(make_sandbox_policy_vector(ctx_len, io_len, &bad_mode, 256));
+            push(&bad_mode, 256);
             let mut bad_lp = valid_sb;
             bad_lp.lean_path_entry_count = 1;
-            vectors.push(make_sandbox_policy_vector(ctx_len, io_len, &bad_lp, 256));
+            push(&bad_lp, 256);
             let mut bad_digest = valid_sb;
             bad_digest.base_closure_blake3 = [0u8; 32];
-            vectors.push(make_sandbox_policy_vector(
-                ctx_len,
-                io_len,
-                &bad_digest,
-                256,
-            ));
+            push(&bad_digest, 256);
         }
         Stage1TcbRole::WasmT2AdmitGate => {
             let valid_w = Stage1WasmT2AdmitInput {
@@ -1733,20 +1571,29 @@ fn generate_chaoscontrol_dst_vectors(
                 module_raw_blake3: [0x55u8; 32],
                 statement_blake3: [0x66u8; 32],
             };
-            vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &valid_w, 256));
-            vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &valid_w, 255));
+            let mut push = |input: &Stage1WasmT2AdmitInput, in_len: i64| {
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_wasm_t2_admit(input),
+                    in_len,
+                    0,
+                ));
+            };
+            push(&valid_w, 256);
+            push(&valid_w, 255);
             let mut bad_magic = valid_w;
             bad_magic.wasm_magic ^= 0x01;
-            vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &bad_magic, 256));
+            push(&bad_magic, 256);
             let mut bad_res = valid_w;
             bad_res.residual_mask = STAGE1_WASM_T2_REQUIRED_MASK_VERIFIED_INTERP;
-            vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &bad_res, 256));
+            push(&bad_res, 256);
             let mut dev_key = valid_w;
             dev_key.is_dev_ci_pubkey = 1;
-            vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &dev_key, 256));
+            push(&dev_key, 256);
             let mut bad_art = valid_w;
             bad_art.artifact_blake3 = [0u8; 32];
-            vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &bad_art, 256));
+            push(&bad_art, 256);
         }
         Stage1TcbRole::ReceiptQuorumGate => {
             let valid_rq = Stage1ReceiptQuorumInput {
@@ -1776,29 +1623,33 @@ fn generate_chaoscontrol_dst_vectors(
                 lean_toolchain_pin_sha256: [0x77u8; 32],
                 semantics_pin_blake3: [0x88u8; 32],
             };
-            vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &valid_rq, 384));
-            vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &valid_rq, 383));
+            let mut push = |input: &Stage1ReceiptQuorumInput, in_len: i64| {
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_receipt_quorum(input),
+                    in_len,
+                    0,
+                ));
+            };
+            push(&valid_rq, 384);
+            push(&valid_rq, 383);
             let mut bad_depth = valid_rq;
             bad_depth.required_depth_rank = STAGE1_RECEIPT_DEPTH_SPEC_VERIFIED;
             bad_depth.observed_depth_rank = STAGE1_RECEIPT_DEPTH_STATEMENT_CHECKED;
-            vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &bad_depth, 384));
+            push(&bad_depth, 384);
             let mut bad_quorum = valid_rq;
             bad_quorum.quorum_flags &= !0x08;
-            vectors.push(make_receipt_quorum_vector(
-                ctx_len,
-                io_len,
-                &bad_quorum,
-                384,
-            ));
+            push(&bad_quorum, 384);
             let mut bad_axiom = valid_rq;
             bad_axiom.observed_axiom_mask = 0x08;
-            vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &bad_axiom, 384));
+            push(&bad_axiom, 384);
             let mut bad_verm = valid_rq;
             bad_verm.vermilion_passed_obligations = 3_000;
-            vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &bad_verm, 384));
+            push(&bad_verm, 384);
             let mut bad_pin = valid_rq;
             bad_pin.semantics_pin_blake3 = [0u8; 32];
-            vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &bad_pin, 384));
+            push(&bad_pin, 384);
         }
         Stage1TcbRole::PilotBindingGate => {
             let valid_pb = Stage1PilotBindingInput {
@@ -1824,20 +1675,29 @@ fn generate_chaoscontrol_dst_vectors(
                 target_sem_id: [0x77u8; 32],
                 checker_id: [0x88u8; 32],
             };
-            vectors.push(make_pilot_binding_vector(ctx_len, io_len, &valid_pb, 320));
-            vectors.push(make_pilot_binding_vector(ctx_len, io_len, &valid_pb, 319));
+            let mut push = |input: &Stage1PilotBindingInput, in_len: i64| {
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_pilot_binding(input),
+                    in_len,
+                    0,
+                ));
+            };
+            push(&valid_pb, 320);
+            push(&valid_pb, 319);
             let mut bad_isa = valid_pb;
             bad_isa.pkg_isa_wire_id = STAGE1_PILOT_ISA_WASM32;
-            vectors.push(make_pilot_binding_vector(ctx_len, io_len, &bad_isa, 320));
+            push(&bad_isa, 320);
             let mut bad_tier = valid_pb;
             bad_tier.verification_tier = STAGE1_PILOT_TIER_T2_PORTABLE_BYTECODE;
-            vectors.push(make_pilot_binding_vector(ctx_len, io_len, &bad_tier, 320));
+            push(&bad_tier, 320);
             let mut bad_res = valid_pb;
             bad_res.residual_mask = 0x01;
-            vectors.push(make_pilot_binding_vector(ctx_len, io_len, &bad_res, 320));
+            push(&bad_res, 320);
             let mut bad_impl = valid_pb;
             bad_impl.impl_cert_blake3 = [0u8; 32];
-            vectors.push(make_pilot_binding_vector(ctx_len, io_len, &bad_impl, 320));
+            push(&bad_impl, 320);
         }
         Stage1TcbRole::OsRolesGate => {
             let valid_or = Stage1OsRolesInput {
@@ -1866,21 +1726,30 @@ fn generate_chaoscontrol_dst_vectors(
                 effects_blake3: [0x44u8; 32],
                 authority_import_id: [0x55u8; 32],
             };
-            vectors.push(make_os_roles_vector(ctx_len, io_len, &valid_or, 256));
-            vectors.push(make_os_roles_vector(ctx_len, io_len, &valid_or, 255));
+            let mut push = |input: &Stage1OsRolesInput, in_len: i64| {
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_os_roles(input),
+                    in_len,
+                    0,
+                ));
+            };
+            push(&valid_or, 256);
+            push(&valid_or, 255);
             let mut bad_world = valid_or;
             bad_world.world_out_count = 0;
-            vectors.push(make_os_roles_vector(ctx_len, io_len, &bad_world, 256));
+            push(&bad_world, 256);
             let mut bad_dma = valid_or;
             bad_dma.dma_typestate_flags =
                 STAGE1_OS_ROLES_DMA_VOLATILE_BIT | STAGE1_OS_ROLES_DMA_DOUBLE_FETCH_BIT;
-            vectors.push(make_os_roles_vector(ctx_len, io_len, &bad_dma, 256));
+            push(&bad_dma, 256);
             let mut bad_ptr = valid_or;
             bad_ptr.raw_ptr_escape_count = 1;
-            vectors.push(make_os_roles_vector(ctx_len, io_len, &bad_ptr, 256));
+            push(&bad_ptr, 256);
             let mut bad_sw = valid_or;
             bad_sw.sw_import_id = [0u8; 32];
-            vectors.push(make_os_roles_vector(ctx_len, io_len, &bad_sw, 256));
+            push(&bad_sw, 256);
         }
         Stage1TcbRole::ClaimRegistryGate => {
             let valid_cr = Stage1ClaimRegistryInput {
@@ -1908,20 +1777,29 @@ fn generate_chaoscontrol_dst_vectors(
                 artifact_blake3: [0x44u8; 32],
                 dep_closure_blake3: [0x55u8; 32],
             };
-            vectors.push(make_claim_registry_vector(ctx_len, io_len, &valid_cr, 256));
-            vectors.push(make_claim_registry_vector(ctx_len, io_len, &valid_cr, 255));
+            let mut push = |input: &Stage1ClaimRegistryInput, in_len: i64| {
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_claim_registry(input),
+                    in_len,
+                    0,
+                ));
+            };
+            push(&valid_cr, 256);
+            push(&valid_cr, 255);
             let mut bad_cycle = valid_cr;
             bad_cycle.dag_flags = STAGE1_CLAIM_DAG_CYCLE_BIT;
-            vectors.push(make_claim_registry_vector(ctx_len, io_len, &bad_cycle, 256));
+            push(&bad_cycle, 256);
             let mut bad_topo = valid_cr;
             bad_topo.max_dep_topo_rank = bad_topo.node_topo_rank;
-            vectors.push(make_claim_registry_vector(ctx_len, io_len, &bad_topo, 256));
+            push(&bad_topo, 256);
             let mut bad_z3 = valid_cr;
             bad_z3.vermilion_flags |= STAGE1_CLAIM_VERMILION_Z3_INVOKED_BIT;
-            vectors.push(make_claim_registry_vector(ctx_len, io_len, &bad_z3, 256));
+            push(&bad_z3, 256);
             let mut bad_claim = valid_cr;
             bad_claim.claim_id = [0u8; 32];
-            vectors.push(make_claim_registry_vector(ctx_len, io_len, &bad_claim, 256));
+            push(&bad_claim, 256);
         }
         Stage1TcbRole::BinaryDeltaGate => {
             let base = [0xAAu8; 32];
@@ -1954,20 +1832,29 @@ fn generate_chaoscontrol_dst_vectors(
                 expected_base_closure: base,
                 payload_blake3: [0xBBu8; 32],
             };
-            vectors.push(make_binary_delta_vector(ctx_len, io_len, &valid_bd, 256));
-            vectors.push(make_binary_delta_vector(ctx_len, io_len, &valid_bd, 255));
+            let mut push = |input: &Stage1BinaryDeltaInput, in_len: i64| {
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_binary_delta(input),
+                    in_len,
+                    0,
+                ));
+            };
+            push(&valid_bd, 256);
+            push(&valid_bd, 255);
             let mut bad_magic = valid_bd;
             bad_magic.wire_magic = 0x3044_4C4E;
-            vectors.push(make_binary_delta_vector(ctx_len, io_len, &bad_magic, 256));
+            push(&bad_magic, 256);
             let mut bad_overlap = valid_bd;
             bad_overlap.names_off = 230;
-            vectors.push(make_binary_delta_vector(ctx_len, io_len, &bad_overlap, 256));
+            push(&bad_overlap, 256);
             let mut bad_cons = valid_bd;
             bad_cons.declared_payload_len += 1;
-            vectors.push(make_binary_delta_vector(ctx_len, io_len, &bad_cons, 256));
+            push(&bad_cons, 256);
             let mut bad_bind = valid_bd;
             bad_bind.expected_base_closure[0] ^= 0x01;
-            vectors.push(make_binary_delta_vector(ctx_len, io_len, &bad_bind, 256));
+            push(&bad_bind, 256);
         }
         Stage1TcbRole::LmsCtRootEq
         | Stage1TcbRole::Blake3Compress
@@ -2097,7 +1984,13 @@ fn generate_chaoscontrol_dst_vectors(
                     max_nesting_depth: rng.next_u64() % 40,
                     stmt_after_ret_flag: u64::from(rng.next_usize(10) == 0),
                 };
-                vectors.push(make_definit_vector(ctx_len, io_len, &input, 0, 128));
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_nssa_definit(&input),
+                    0,
+                    128,
+                ));
             }
             Stage1TcbRole::LmsEnvelopeGate => {
                 let h = match rng.next_usize(3) {
@@ -2129,7 +2022,13 @@ fn generate_chaoscontrol_dst_vectors(
                     artifact_blake3: art,
                     expected_artifact_blake3: exp,
                 };
-                vectors.push(make_lms_env_vector(ctx_len, io_len, &input, 0, 256));
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_lms_envelope(&input),
+                    0,
+                    256,
+                ));
             }
             Stage1TcbRole::ElfPvhGate => {
                 let e_type = if rng.next_usize(7) == 0 { 3u16 } else { 2u16 };
@@ -2256,7 +2155,13 @@ fn generate_chaoscontrol_dst_vectors(
                         [0x5Au8; 32]
                     },
                 };
-                vectors.push(make_resource_bound_vector(ctx_len, io_len, &input, 128));
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_resource_bound(&input),
+                    128,
+                    0,
+                ));
             }
             Stage1TcbRole::SandboxPolicyGate => {
                 let staged = rng.next_usize(2) == 1;
@@ -2309,7 +2214,13 @@ fn generate_chaoscontrol_dst_vectors(
                     sandbox_policy_blake3: [0x33u8; 32],
                     stage_manifest_blake3: [0x44u8; 32],
                 };
-                vectors.push(make_sandbox_policy_vector(ctx_len, io_len, &input, 256));
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_sandbox_policy(&input),
+                    256,
+                    0,
+                ));
             }
             Stage1TcbRole::WasmT2AdmitGate => {
                 let is_jit = rng.next_usize(2) == 1;
@@ -2374,7 +2285,13 @@ fn generate_chaoscontrol_dst_vectors(
                     module_raw_blake3: [0x55u8; 32],
                     statement_blake3: [0x66u8; 32],
                 };
-                vectors.push(make_wasm_t2_admit_vector(ctx_len, io_len, &input, 256));
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_wasm_t2_admit(&input),
+                    256,
+                    0,
+                ));
             }
             Stage1TcbRole::ReceiptQuorumGate => {
                 let no_smt = rng.next_usize(3) == 0;
@@ -2435,7 +2352,13 @@ fn generate_chaoscontrol_dst_vectors(
                     },
                     semantics_pin_blake3: [0x88u8; 32],
                 };
-                vectors.push(make_receipt_quorum_vector(ctx_len, io_len, &input, 384));
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_receipt_quorum(&input),
+                    384,
+                    0,
+                ));
             }
             Stage1TcbRole::PilotBindingGate => {
                 let (profile_tag, isa_id, tier, req_mask) = match rng.next_usize(3) {
@@ -2502,7 +2425,13 @@ fn generate_chaoscontrol_dst_vectors(
                     target_sem_id: [0x77u8; 32],
                     checker_id: [0x88u8; 32],
                 };
-                vectors.push(make_pilot_binding_vector(ctx_len, io_len, &input, 320));
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_pilot_binding(&input),
+                    320,
+                    0,
+                ));
             }
             Stage1TcbRole::OsRolesGate => {
                 let def_mask = 0x000F | (rng.next_u64() & 0x0FF0);
@@ -2563,7 +2492,13 @@ fn generate_chaoscontrol_dst_vectors(
                         [0x55u8; 32]
                     },
                 };
-                vectors.push(make_os_roles_vector(ctx_len, io_len, &input, 256));
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_os_roles(&input),
+                    256,
+                    0,
+                ));
             }
             Stage1TcbRole::ClaimRegistryGate => {
                 let total_nodes = 4 + (rng.next_u64() % 256) as u32;
@@ -2635,7 +2570,13 @@ fn generate_chaoscontrol_dst_vectors(
                         [0x55u8; 32]
                     },
                 };
-                vectors.push(make_claim_registry_vector(ctx_len, io_len, &input, 256));
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_claim_registry(&input),
+                    256,
+                    0,
+                ));
             }
             Stage1TcbRole::BinaryDeltaGate => {
                 let uleb_hdr = 5 + (rng.next_u64() % 16);
@@ -2706,7 +2647,13 @@ fn generate_chaoscontrol_dst_vectors(
                         [0xBBu8; 32]
                     },
                 };
-                vectors.push(make_binary_delta_vector(ctx_len, io_len, &input, 256));
+                vectors.push(make_encoded_vector(
+                    ctx_len,
+                    io_len,
+                    &encode_stage1_binary_delta(&input),
+                    256,
+                    0,
+                ));
             }
             Stage1TcbRole::LmsCtRootEq
             | Stage1TcbRole::Blake3Compress
