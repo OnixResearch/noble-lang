@@ -1,0 +1,46 @@
+= Store-Native NFD1 Flat Hash-Consed Binary SSA DAG, Unison View, Direct 5-Target Lowering & Waves 1–3 Audit Closure
+:scope: noble
+:status: verified
+:date: 2026-12-27
+:milestone: nfd1-flat-dag-store-unison-view-and-5target-lowering
+
+== 1. Summary & Architectural Outcome
+
+Noble replaced text-first AST round-tripping across its compiler, store, and CLI workflows with a content-addressed, `#![no_std]` Flat Hash-Consed Binary SSA DAG (`NFD1`, `crates/noble-verify-ext/src/flat_ssa_dag.rs`), wired end-to-end across:
+
+1. **Canonical Wire Representation (`NFD1`):** Alpha-normalized, bottom-up BLAKE3-hashed postorder DAG (`FlatDagArena`, sealed private-field witness with `compile_fail,E0451` proofs) covering both `StoreWorldProgRoot` and `RefinedTypeRoot` with `LiftBudget` (`262,144` nodes / `16 MiB`) stopping exponential diamond-DAG OOM fail-closed.
+2. **Store-Native CAS (`crates/noble-store-core/src/flat_dag_store.rs`):** `#![no_std]` `put_flat_dag` / `get_flat_dag` returning private-field `StoredFlatDagReceipt` (`compile_fail,E0451`), proving alpha-renamed `.nssa` kernels deduplicate to a single CAS blob, backed by strictly read-only `LocalOfflineStore::open_existing` and typed `read_regular_file_nofollow_if_present` (`ELOOP` checked before `NotFound`).
+3. **Unison-Style CLI & Fixed-Point View (`crates/noble-tools/src/{dag_cli.rs, nfd1_view.rs, workflow_cli.rs}`):** `noble dag encode|inspect|diff|view|store-put|store-get` and native `.nfd1` input support in `noble workflow build`. `noble dag view` projects verified `NFD1` DAGs back to canonical `.nssa` with bit-identical fixed-point round-trip across all 5 OS kernels and `RefinedTypeRoot` (`DeBruijn(0) -> self`), plus non-authoritative `nssa-annotated`, `rust`, and `c` projections carrying mandatory `NON_AUTHORITATIVE_VIEW_ONLY` banners.
+4. **Direct 5-Target Lowering (`crates/noble-lower/src/{flat_dag_bridge.rs, multi_target_npkg.rs, main.rs}`):** Zero-JSON, zero-`.nssa`-re-parse direct lowering via `StoreWorldSsaProgram::from_validated_parts` across all 5 targets (`x86_64`, `aarch64`, `riscv64`, `wasm32`, `rtl`) and `NFAT` v3 assembly, exposed directly on `noble-lower pack-multi-target --nfd1 <FILE.nfd1> [--fn-name <NAME>]`, proving 100% bit-identical machine code, `.wasm`, Verilog, and `NFAT` v3 output vs `.nssa` across real OS kernels.
+5. **Verus-Verified Iterative Merkle Flattening (`crates/noble-ssa-ast/src/merkle.rs`):** Converted `merkle::flat` to an explicit heap-stack traversal with ghost termination proof (`flat_stmt_nodes`, `flat_stack_nodes`, `lemma_flat_stack_push`), holding strictly under the bedrock LOC firewall (`588 <= 590` prod LOC) and verifying with `0` errors under pinned Verus.
+
+== 2. Delivered Commits (`91c02220..12304bf0`)
+
+* **Wave 1 (`91c02220..8dff99fa`, pushed):** Unified `noble-verify-ext` refinement AST/lexer/parser/canonicalizer (`-1,865` net LOC), deduplicated `noble-ci-gates` (`-57` clusters), `xtask` (`-47` clusters), `noble-spec-dossier` (`-43` clusters), and `noble-tools` (`-18` clusters, `10 -> 0` line-packing violations), implemented `#![no_std]` `FlatDagArena` (`NFD1`), and closed all `20` Wave-1 audit findings (`2 P0 + 5 P1 + 7 P2 + 6 P3`), ratcheting `compile_fail_proofs_min: 313 -> 316`.
+* **Wave 2 (`738dd53a..c42990fe`, pushed):** Added `#![no_std]` `flat_dag_store` (`compile_fail_proofs_min: 316 -> 317`), `noble dag` CLI, and deduplicated `noble-store-core` (`-52` clusters, `-10,053` nws B), `noble-embed`, and `noble-verify-ext` (`-56` clusters, `-7,833` nws B).
+* **Wave 3 (`e3980801..4a6d4ecc`, local):** Closed all `11` Wave-2 audit findings (`0 P0 + 1 P1 + 4 P2 + 6 P3`), added Unison-style `noble dag view` (`nfd1_view.rs`), and added direct `NFD1` lowering (`flat_dag_bridge.rs`).
+* **Wave 4 (`248feb2f..12304bf0`, local):** Extended direct `NFD1` lowering to all 5 targets + `noble-lower pack-multi-target --nfd1`, wired native `.nfd1` input into `noble workflow build`, closed all `11` Wave-3 audit findings (`0 P0 + 2 P1 + 5 P2 + 4 P3`: iterative Verus `merkle::flat`, zero-JSON `from_validated_parts`, strict `export_name`, `RefinedTypeRoot` `self` projection, StoreWorld semantic validation in `nfd1_view.rs`, depth-64 `view.rs` fix, typed `read_regular_file_nofollow_if_present`, fail-closed non-UTF-8 basename rejection), and collapsed 7 additional Vein clone clusters across `noble-verify-ext` and `noble-tools` (`1,213 -> 1,193` clusters, `10 -> 9` type clusters).
+
+== 3. Verification & Ratchet Receipts
+
+[cols="2,3",options="header"]
+|===
+| Gate / Suite | Verified Result
+
+| `cargo --offline xtask verify-verus` | **PASS [PINNED-CLOSURE]**: `13,073` items (`0` errors) + `noble-verified-cores` (`118`) + `noble-ssa-ast` (`153`) + `noble-verify-core` (`1,549/1,551`) + `noble-pcc` (`868`) + `noble-witness-check` (`222`) + all `7,326` named production obligations.
+| `cargo --offline xtask check-tcb-hygiene` | **23/23 PASS** (`unverified_tcb_prod_loc = 0`, `noble_pcc_prod_loc = 0`, `line_packing_violations = 0`, `compile_fail_proofs_min = 317`, `type_tripwires_min = 166`).
+| `cargo --offline xtask ratchet-scorecard --check-monotonic-against origin/main` | **24/24 PASS** (zero headroom, all discrete choke points at ideal).
+| `noble-ci-gates check-tcb-rule-ledger` | **PASS** (`31` rules, `84` symbols, `111` tests, `58` bedrock files, `merkle.rs` `588 <= 590`, `tcb_lock_verified = true`).
+| `cargo --offline xtask check-tools-wiring` | **PASS** (`15/15` `noble-store-core` modules wired).
+| Vein 7-crate scorecard | **PASS** (`clusters = 1,193`, `type_clusters = 9`, `max_code_line = 144 <= 160`, `line_packing_violations = 0`).
+| Targeted E2E & `#![no_std]` checks | **ALL PASS**: `--no-default-features` (`noble-ssa-ast`, `noble-store-core`, `noble-verify-ext`), `noble-ssa-ast` (`6/6`), `noble-store-core` (`66/66`), `noble-verify-ext` (`14/14` + `3/3` doc), `noble-lower` (`flat_dag_lowering_e2e` `9/9`, `lower_rsi_hott_cli_e2e` `7/7`), `noble-tools` (`48/48` across 7 integration suites).
+| Adversarial Security Audits (Waves 1–3) | `42/42` findings closed (`2 P0 + 8 P1 + 16 P2 + 16 P3` -> **`0` open**).
+|===
+
+== 4. Subtractive Hardening Scorecard & Upstream Friction
+
+* **Choke point collapsed:** Text-only `.nssa` re-parse + recursive `serde_json` bridge + recursive `merkle::flat` + pre-stat TOCTOU `get_blob` + 7 `noble-tools`/`noble-verify-ext` Vein clone clusters -> single direct `NFD1` 5-target core, Verus-verified iterative `merkle::flat`, typed `read_regular_file_nofollow_if_present`, and unified `noble-tools` helpers (`clusters: 1,213 -> 1,193`, `type_clusters: 10 -> 9`).
+* **Invariant shifted left:** Stack-depth DoS, English-string error matching, lossy UTF-8 rewriting, unvalidated `export_name`, and unvalidated StoreWorld views -> Verus termination measure, typed `Option`/error APIs, strict ASCII/UTF-8 validation, and iterative semantic validation.
+* **Ratchet locked:** `docs/ratchet-ledger.json` (`24/24`), `docs/tcb-rule-ledger.json` (`merkle.rs` `588 <= 590`), and `compile_fail_proofs_min = 317`.
+* **Net TCB diff:** `unverified_tcb_prod_loc = 0`, `noble_pcc_prod_loc = 0`, Verus bedrock `merkle.rs` `+4` LOC (`584 -> 588 <= 590`, 100% Verus-verified).
+* Upstream Friction: kiln: `kiln_claim` on host returned `503 fleet_cluster_not_leader` (term 121, no leader known) -> logged as external infra blocker; no local workaround introduced.
