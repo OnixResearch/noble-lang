@@ -22,7 +22,7 @@ pub type CallerVisibleMemoryObligations = eo::Cvm<Tr, Pb>;
 pub type AdapterSoundnessMeta = eo::Asm<Tr>;
 pub type EstablishedProperties = eo::Esp<Tr, Pb, Rv>;
 pub type EvidenceIdentities = eo::Evi<String, Ca>;
-define_coded_error!(@v AdmissionPolicyError);
+pub type AdmissionPolicyError = crate::recipe::CodedError<3>;
 use {
     AdapterSoundnessMeta as Am, AdmissionCapability as Ac, AdmissionPolicyError as E,
     AdmittedTargetModel as At, AuthorityKind as Ak, BorrowedTheoremRef as Btr, BoundExpr as Be,
@@ -33,40 +33,84 @@ use {
     ResourceUnit as Ru, TheoremRef as Tr, TrustedBridgeRule as Tb, VerifiedTheoremRef as Vt,
 };
 type R<T = ()> = Result<T, E>;
-sealed_record! {
-    @v
-    #[derive(PartialOrd, Ord, Hash)]
-    pub struct TheoremRef(0 ref module: String => str, 1 ref theorem_name: String => str, 2 copy statement_blake3: B3)
+#[derive(PartialOrd, Ord, Hash)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TheoremRef(String, String, B3);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl TheoremRef {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn module(&self) -> &str {
+        &self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn theorem_name(&self) -> &str {
+        &self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn statement_blake3(&self) -> B3 {
+        self.2
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl eo::Trv for Tr {
-    im! {
-        @v s;
-        thm_module() -> &str => s.0.as_str();
-        thm_name() -> &str => s.1.as_str();
-        thm_stmt_b3() -> &B3 => &s.2;
-        thm_eq(o: &Self) -> B => s == o;
-        thm_clone() -> Self => s.clone();
-        thm_borrowed() -> Btr<'_> => s.b();
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn thm_module(&self) -> &str {
+        self.0.as_str()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn thm_name(&self) -> &str {
+        self.1.as_str()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn thm_stmt_b3(&self) -> &B3 {
+        &self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn thm_eq(&self, o: &Self) -> B {
+        self == o
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn thm_clone(&self) -> Self {
+        self.clone()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn thm_borrowed(&self) -> Btr<'_> {
+        self.b()
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl eo::Pbv<Tr> for Pb {
-    im! {
-        @v s;
-        pb_is_stack_bytes() -> B => (s.unit() as u8) == (Ru::StackBytes as u8);
-        pb_model() -> &Em => s.execution_model();
-        pb_digest_b3() -> B3 => s.digest_blake3();
-        pb_policy_scalar() -> u64 => {
-            let e = s.expr();
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn pb_is_stack_bytes(&self) -> B {
+        (self.unit() as u8) == (Ru::StackBytes as u8)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn pb_model(&self) -> &Em {
+        self.execution_model()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn pb_digest_b3(&self) -> B3 {
+        self.digest_blake3()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn pb_policy_scalar(&self) -> u64 {
+        {
+            let e = self.expr();
             let cv = match *e {
                 Be::Const(v) => Some(v),
                 _ => None,
             };
             eo::bound_scalar(e.validate_no_placeholder().is_ok(), cv)
-        };
-        pb_eq(o: &Self) -> B => s == o;
-        pb_clone() -> Self => s.clone();
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn pb_eq(&self, o: &Self) -> B {
+        self == o
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn pb_clone(&self) -> Self {
+        self.clone()
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -75,12 +119,21 @@ impl eo::Rvv<Pb> for Rv {
     fn rv_not_established() -> Self {
         Self::NotEstablished
     }
-    im! {
-        @v s;
-        rv_is_established() -> B => *s != Self::NotEstablished;
-        rv_as_proven() -> O<&Pb> => s.as_proven();
-        rv_eq(o: &Self) -> B => s == o;
-        rv_clone() -> Self => s.clone();
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn rv_is_established(&self) -> B {
+        *self != Self::NotEstablished
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn rv_as_proven(&self) -> O<&Pb> {
+        self.as_proven()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn rv_eq(&self, o: &Self) -> B {
+        self == o
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn rv_clone(&self) -> Self {
+        self.clone()
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -125,13 +178,7 @@ pub struct VerifiedTheoremRef {
     theorem_ref: TheoremRef,
     replay_digest_blake3: [u8; 32],
 }
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn map_ke<T>(r: Result<T, &'static str>) -> R<T> {
-    match r {
-        Ok(v) => Ok(v),
-        Err(c) => Err(E::ke(c)),
-    }
-}
+use crate::recipe::map_ke;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Vt {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -179,37 +226,103 @@ impl Vt {
             ),
         )
     }
-    cim! {
-        @v s;
-        pub as_theorem_ref() -> &Tr => &s.theorem_ref;
-        pub replay_digest_blake3() -> B3 => s.replay_digest_blake3;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn as_theorem_ref(&self) -> &Tr {
+        &self.theorem_ref
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn replay_digest_blake3(&self) -> B3 {
+        self.replay_digest_blake3
     }
 }
-delegate_getters!(@v VerifiedTheoremRef => theorem_ref {
-    fn module: &str,
-    fn theorem_name: &str,
-    const statement_blake3: B3,
-});
-pub_tup! {
-    @v
-    pub struct ConsumerAdmissionPolicy {
-        admitted_models: S<At>, trusted_bridges: S<Tb>, required_pinned_spec_id: O<B3>,
-        required_leakage_policy: O<Lpk>, required_checker_digest: B3,
-        allow_bounded_domain: B, allowed_bounded_domain: O<u64>,
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl VerifiedTheoremRef {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn module(&self) -> &str {
+        self.theorem_ref.module()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn theorem_name(&self) -> &str {
+        self.theorem_ref.theorem_name()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn statement_blake3(&self) -> B3 {
+        self.theorem_ref.statement_blake3()
     }
 }
-der_c! { @v enum AuthorityKind { ConsumerOwned, UntrustedExternal } }
-sealed_record! {
-    @v
-    #[derive(PartialOrd, Ord, Hash)]
-    pub struct TrustedBridgeRule(0 copy source_model: Bs, 1 copy target_model: At, 2 copy bridge_theorem_digest: B3, 3 ref transferred_properties: S<Bp>)
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsumerAdmissionPolicy {
+    pub admitted_models: S<At>,
+    pub trusted_bridges: S<Tb>,
+    pub required_pinned_spec_id: O<B3>,
+    pub required_leakage_policy: O<Lpk>,
+    pub required_checker_digest: B3,
+    pub allow_bounded_domain: B,
+    pub allowed_bounded_domain: O<u64>,
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl ConsumerAdmissionPolicy {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(crate) fn tup(&self) -> (&S<At>, &S<Tb>, &O<B3>, &O<Lpk>, &B3, &B, &O<u64>) {
+        let Self {
+            admitted_models,
+            trusted_bridges,
+            required_pinned_spec_id,
+            required_leakage_policy,
+            required_checker_digest,
+            allow_bounded_domain,
+            allowed_bounded_domain,
+        } = self;
+        (
+            admitted_models,
+            trusted_bridges,
+            required_pinned_spec_id,
+            required_leakage_policy,
+            required_checker_digest,
+            allow_bounded_domain,
+            allowed_bounded_domain,
+        )
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthorityKind {
+    ConsumerOwned,
+    UntrustedExternal,
+}
+#[derive(PartialOrd, Ord, Hash)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedBridgeRule(Bs, At, B3, S<Bp>);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl TrustedBridgeRule {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn source_model(&self) -> Bs {
+        self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn target_model(&self) -> At {
+        self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn bridge_theorem_digest(&self) -> B3 {
+        self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn transferred_properties(&self) -> &S<Bp> {
+        &self.3
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl eo::Brv<Tr> for Tb {
-    im! {
-        @v s;
-        rule_matches(src: Bs, tgt: At, thm: &Tr) -> B => s.matches_bridge(src, tgt, thm);
-        rule_transfers(p: Bp) -> B => s.transfers(p);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn rule_matches(&self, src: Bs, tgt: At, thm: &Tr) -> B {
+        self.matches_bridge(src, tgt, thm)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn rule_transfers(&self, p: Bp) -> B {
+        self.transfers(p)
     }
 }
 impl Tb {
@@ -232,10 +345,13 @@ impl Tb {
         }
         Self::new(s, t, d, ps)
     }
-    im! {
-        @v s;
-        pub transfers(p: Bp) -> B => s.3.contains(&p);
-        pub matches_bridge(src: Bs, tgt: At, thm: &Tr) -> B => eo::br_match(s.0, s.1, &s.2, src, tgt, &thm.2);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn transfers(&self, p: Bp) -> B {
+        self.3.contains(&p)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn matches_bridge(&self, src: Bs, tgt: At, thm: &Tr) -> B {
+        eo::br_match(self.0, self.1, &self.2, src, tgt, &thm.2)
     }
 }
 /// ```compile_fail,E0451
@@ -266,26 +382,54 @@ impl Ca {
             Err(c) => Err(E::ke(c)),
         }
     }
-    cim! {
-        @v s;
-        pub is_consumer_owned() -> B => match s.kind { Ak::ConsumerOwned => true, Ak::UntrustedExternal => false };
-        pub statement_blake3() -> B3 => s.statement_blake3;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn is_consumer_owned(&self) -> B {
+        match self.kind {
+            Ak::ConsumerOwned => true,
+            Ak::UntrustedExternal => false,
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn statement_blake3(&self) -> B3 {
+        self.statement_blake3
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl eo::Atv for Ca {
-    im! {
-        @v s;
-        tok_is_consumer_owned() -> B => s.is_consumer_owned();
-        tok_stmt_b3() -> B3 => s.statement_blake3;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn tok_is_consumer_owned(&self) -> B {
+        self.is_consumer_owned()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn tok_stmt_b3(&self) -> B3 {
+        self.statement_blake3
     }
 }
-sealed_record! {
-    @v
-    pub struct ResearchEvidence(
-        0 ref identities: Ei, 1 ref execution_model: Em, 2 copy proof_scope: Sc,
-        3 ref adapter_meta: Am, 4 ref properties: Ep,
-    )
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResearchEvidence(Ei, Em, Sc, Am, Ep);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl ResearchEvidence {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn identities(&self) -> &Ei {
+        &self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn execution_model(&self) -> &Em {
+        &self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn proof_scope(&self) -> Sc {
+        self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn adapter_meta(&self) -> &Am {
+        &self.3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn properties(&self) -> &Ep {
+        &self.4
+    }
 }
 impl Re {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -459,10 +603,41 @@ pub struct AdmissionCapability {
     proven_bound: Pb,
     capability_blake3: [u8; 32],
 }
-impl_getters!(@v AdmissionCapability {
-    copy profile: Rp, ref identities: Ei, ref execution_model: Em, copy proof_scope: Sc,
-    ref adapter_meta: Am, ref properties: Ep, ref proven_bound: Pb, copy capability_blake3: B3,
-});
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl AdmissionCapability {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn profile(&self) -> Rp {
+        self.profile
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn identities(&self) -> &Ei {
+        &self.identities
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn execution_model(&self) -> &Em {
+        &self.execution_model
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn proof_scope(&self) -> Sc {
+        self.proof_scope
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn adapter_meta(&self) -> &Am {
+        &self.adapter_meta
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn properties(&self) -> &Ep {
+        &self.properties
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn proven_bound(&self) -> &Pb {
+        &self.proven_bound
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn capability_blake3(&self) -> B3 {
+        self.capability_blake3
+    }
+}
 impl Ac {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn wrap_dw(&self, k: eo::Edk, dom: &str) -> R<VerifiedEvidenceDigestWitness> {
@@ -504,37 +679,117 @@ impl Ac {
         p.authorize(e, rp)
     }
 }
-macro_rules! cap_wrapper {
-    ($name:ident, $field:ident, $kind:ident, $dom:expr) => {
-        sealed_record! { @v pub struct $name(0 raw cap: Ac, 1 copy $field: B3) }
-        delegate_getters!(@v $name => 0 {
-            const profile: Rp,
-            fn identities: &Ei,
-            fn execution_model: &Em,
-            const proof_scope: Sc,
-            fn adapter_meta: &Am,
-            fn properties: &Ep,
-            fn proven_bound: &Pb,
-            const capability_blake3: B3,
-        });
-        impl $name {
-            #[cfg_attr(verus_keep_ghost, verus_verify)]
-            pub fn from_capability(cap: &Ac) -> R<Self> {
-                let w = cap.wrap_dw(eo::Edk::$kind, $dom)?;
-                Ok(Self(cap.clone(), w.digest_blake3()))
-            }
-        }
-    };
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmissionSlotBinding {
+    cap: Ac,
+    slot_binding_blake3: B3,
 }
-cap_wrapper!(
-    AdmissionSlotBinding,
-    slot_binding_blake3,
-    SlotBinding,
-    eo::DOM_SLOT
-);
-cap_wrapper!(
-    CallableCalleeWitness,
-    callee_witness_blake3,
-    CallableCallee,
-    eo::DOM_CALLEE
-);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl AdmissionSlotBinding {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn slot_binding_blake3(&self) -> B3 {
+        self.slot_binding_blake3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn from_capability(cap: &Ac) -> R<Self> {
+        Ok(Self {
+            cap: cap.clone(),
+            slot_binding_blake3: cap
+                .wrap_dw(eo::Edk::SlotBinding, eo::DOM_SLOT)?
+                .digest_blake3(),
+        })
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl AdmissionSlotBinding {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn profile(&self) -> Rp {
+        self.cap.profile()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn identities(&self) -> &Ei {
+        self.cap.identities()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn execution_model(&self) -> &Em {
+        self.cap.execution_model()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn proof_scope(&self) -> Sc {
+        self.cap.proof_scope()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn adapter_meta(&self) -> &Am {
+        self.cap.adapter_meta()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn properties(&self) -> &Ep {
+        self.cap.properties()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn proven_bound(&self) -> &Pb {
+        self.cap.proven_bound()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn capability_blake3(&self) -> B3 {
+        self.cap.capability_blake3()
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallableCalleeWitness {
+    cap: Ac,
+    callee_witness_blake3: B3,
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CallableCalleeWitness {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn callee_witness_blake3(&self) -> B3 {
+        self.callee_witness_blake3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn from_capability(cap: &Ac) -> R<Self> {
+        Ok(Self {
+            cap: cap.clone(),
+            callee_witness_blake3: cap
+                .wrap_dw(eo::Edk::CallableCallee, eo::DOM_CALLEE)?
+                .digest_blake3(),
+        })
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CallableCalleeWitness {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn profile(&self) -> Rp {
+        self.cap.profile()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn identities(&self) -> &Ei {
+        self.cap.identities()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn execution_model(&self) -> &Em {
+        self.cap.execution_model()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn proof_scope(&self) -> Sc {
+        self.cap.proof_scope()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn adapter_meta(&self) -> &Am {
+        self.cap.adapter_meta()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn properties(&self) -> &Ep {
+        self.cap.properties()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn proven_bound(&self) -> &Pb {
+        self.cap.proven_bound()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn capability_blake3(&self) -> B3 {
+        self.cap.capability_blake3()
+    }
+}

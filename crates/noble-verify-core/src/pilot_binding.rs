@@ -6,7 +6,7 @@ use noble_pcc_elf_core::tcb_parsers::pilot_port_res_core::ops as p;
 pub use noble_pcc_elf_core::tcb_parsers::pilot_port_res_core::pilot_api::*;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-define_coded_error!(@v PilotBindingError);
+pub type PilotBindingError = crate::recipe::CodedError<7>;
 pub type HintFragment = p::HfCore<V<u8>, V<u64>>;
 pub type LocationHints = p::LhCore<String, V<HintFragment>>;
 use {
@@ -14,13 +14,7 @@ use {
     HintFragment as Hf, LocationHints as Lh, PilotBindingError as E, ValidatedImageBinding as Vib,
 };
 type R<T> = Result<T, E>;
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn map_ke<T>(r: Result<T, &'static str>) -> R<T> {
-    match r {
-        Ok(v) => Ok(v),
-        Err(k) => Err(E::ke(k)),
-    }
-}
+use crate::recipe::map_ke;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 struct Fv<'a>(&'a [Hf]);
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -62,14 +56,27 @@ impl p::FragV for Fv<'_> {
         }
     }
 }
-sealed_record! {
-    @v
-    pub struct ConsumerParsedNssa(
-        0 ref fn_name: String => str,
-        1 copy ssa_blake3: B3,
-        2 copy arity: U,
-        3 copy num_slots: U,
-    )
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsumerParsedNssa(String, B3, U, U);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl ConsumerParsedNssa {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn fn_name(&self) -> &str {
+        &self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn ssa_blake3(&self) -> B3 {
+        self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn arity(&self) -> U {
+        self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn num_slots(&self) -> U {
+        self.3
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Cpn {
@@ -84,16 +91,35 @@ impl Cpn {
 pub trait NssaSourceParserPort {
     fn parse_and_hash_nssa(&self, source_utf8: &str) -> R<Cpn>;
 }
-sealed_record! {
-    @v
-    pub struct ValidatedImageBinding(
-        0 copy artifact_blake3: B3,
-        1 copy extent_len: u64,
-        2 copy fragment_count: U,
-        3 copy epilogue_offset: u64,
-        4 ref fragment_starts: V<u64> => [u64],
-        5 copy binding_blake3: B3,
-    )
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedImageBinding(B3, u64, U, u64, V<u64>, B3);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl ValidatedImageBinding {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn artifact_blake3(&self) -> B3 {
+        self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn extent_len(&self) -> u64 {
+        self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn fragment_count(&self) -> U {
+        self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn epilogue_offset(&self) -> u64 {
+        self.3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn fragment_starts(&self) -> &[u64] {
+        &self.4
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn binding_blake3(&self) -> B3 {
+        self.5
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Vib {
@@ -138,18 +164,52 @@ impl Vib {
         Ok(Self::fw(&w, s))
     }
 }
-sealed_record! {
-    @v
-    pub struct ConsumerPilotStatement(
-        0 ref fn_name: String => str,
-        1 ref lowering: String => str,
-        2 copy ssa_blake3: B3,
-        3 copy spec_id: O<B3>,
-        4 copy frame_bytes: u64,
-        5 ref image_binding: Vib,
-        6 copy statement_blake3: B3,
-        7 copy authority_token: ConsumerAuthorityToken,
-    )
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsumerPilotStatement(
+    String,
+    String,
+    B3,
+    O<B3>,
+    u64,
+    Vib,
+    B3,
+    ConsumerAuthorityToken,
+);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl ConsumerPilotStatement {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn fn_name(&self) -> &str {
+        &self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn lowering(&self) -> &str {
+        &self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn ssa_blake3(&self) -> B3 {
+        self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn spec_id(&self) -> O<B3> {
+        self.3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn frame_bytes(&self) -> u64 {
+        self.4
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn image_binding(&self) -> &Vib {
+        &self.5
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn statement_blake3(&self) -> B3 {
+        self.6
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn authority_token(&self) -> ConsumerAuthorityToken {
+        self.7
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Cps {
@@ -185,7 +245,9 @@ impl Cps {
             .oh(sid.as_ref())
             .u64(hints.frame_bytes)
             .u(&ib.5);
-        ck!(ct_root_eq(&h.fin(), &sb), E_PILOT_SOURCE_AUTHORITY_MISMATCH);
+        if !(ct_root_eq(&h.fin(), &sb)) {
+            return Err(crate::recipe::ErrKey::ke(E_PILOT_SOURCE_AUTHORITY_MISMATCH));
+        }
         let at = ConsumerAuthorityToken::mint_consumer_owned(sb)
             .ek(E_PILOT_SOURCE_AUTHORITY_MISMATCH)?;
         Ok(Self(
@@ -199,5 +261,8 @@ impl Cps {
             at,
         ))
     }
-    cim!(@v s; pub artifact_blake3() -> B3 => s.5.0);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn artifact_blake3(&self) -> B3 {
+        self.5 .0
+    }
 }

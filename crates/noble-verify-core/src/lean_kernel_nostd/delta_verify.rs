@@ -167,196 +167,222 @@ struct RunH<'a, 'b, Ob: Uo> {
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<Ob: Uo> de::RunH<Rr, V3, Ne> for RunH<'_, '_, Ob> {
-    im! {
-        @v h;
-        dr_strip_mdata(e: u64) -> u64 => smdata(&h.env, e);
-        dr_expr_deps(e: u64, pd: &mut V3) -> R => {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dr_strip_mdata(&self, e: u64) -> u64 {
+        smdata(&self.env, e)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dr_expr_deps(&self, e: u64, pd: &mut V3) -> R {
+        {
             let mut deps: S3 = S::new();
-            h.env.deps(e, &mut deps)?;
+            self.env.deps(e, &mut deps)?;
             let mut it = deps.iter();
             drain_copy(&mut it, pd);
             Ok(())
-        };
-        dr_ax_bit(id: u32) -> O<u8> => ax_bit(h.env.dp(id).as_str());
-        dr_verify_axiom(id: u32) -> R => check_ax(&h.env, id);
-        dr_lk(name: &str) -> O<u32> => h.env.lk(name);
-        dr_target_meta(rid: u32) -> R<(Ek, B, U, B)> => {
-            let rd = match h.env.gd(rid) {
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dr_ax_bit(&self, id: u32) -> O<u8> {
+        ax_bit(self.env.dp(id).as_str())
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dr_verify_axiom(&self, id: u32) -> R {
+        check_ax(&self.env, id)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dr_lk(&self, name: &str) -> O<u32> {
+        self.env.lk(name)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dr_target_meta(&self, rid: u32) -> R<(Ek, B, U, B)> {
+        {
+            let rd = match self.env.gd(rid) {
                 Some(d) => d,
                 None => return Err(Ne::ke(QU)),
             };
-            let ok = match &h.pol.expected_statement {
-                Some(a) => match vast(&h.env, rd.type_expr, a, EST, 0) {
+            let ok = match &self.pol.expected_statement {
+                Some(a) => match vast(&self.env, rd.type_expr, a, EST, 0) {
                     Ok(()) => true,
                     Err(e) => return Err(Ne::from(e)),
                 },
                 None => false,
             };
             Ok((rd.kind, hv(rd), lp(rd).len(), ok))
-        };
-        dr_mc_roots(tgt: O<u32>) -> R<V3> => {
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dr_mc_roots(&self, tgt: O<u32>) -> R<V3> {
+        {
             let mut roots: S3 = S::new();
-            if let Some(s) = h.der {
-                collect_ast_mc_roots(&h.env, s, &mut roots)?;
+            if let Some(s) = self.der {
+                collect_ast_mc_roots(&self.env, s, &mut roots)?;
             } else {
                 let tid = match tgt {
                     Some(id) => id,
                     None => return Err(Ne::ke(EB)),
                 };
-                let td = match h.env.gd(tid) {
+                let td = match self.env.gd(tid) {
                     Some(d) => d,
                     None => return Err(Ne::ke(EB)),
                 };
-                h.env.deps(td.type_expr, &mut roots)?;
+                self.env.deps(td.type_expr, &mut roots)?;
             }
             let mut out: V3 = V::new();
             let mut it = roots.iter();
             drain_copy(&mut it, &mut out);
             Ok(out)
-        };
-        dr_validate_code_list(cid: u32, lay: Bl, exact: O<&[u8]>) -> R => {
-            let cd = match h.ov.4.get(&cid) {
-                Some(d) => d,
-                None => return Err(Ne::ke(EB)),
-            };
-            let auth = DeltaCodeAuth(&h.env, h.ov);
-            let env_w = Ew(&h.env);
-            let check_task = BeTask::check_list(cd.type_expr, lay, false);
-            match dcl::dag_be_run_env_ops::<H, String, _, _, _, V<BeTask>, V<BeLetNode>, V<u8>>(
-                &Ops, &env_w, &auth, true, check_task, false,
-            ) {
-                Ok(_) => {}
-                Err(_) => return Err(Ne::ke(EB)),
-            }
-            if let Some(exp) = exact {
-                let vid = match cd.value_expr {
-                    Some(v) => v,
-                    None => return Err(Ne::ke(EB)),
-                };
-                let dec_task = BeTask::decode_list(vid, lay);
-                let actual =
-                    match dcl::dag_be_run_env_ops::<H, String, _, _, _, V<BeTask>, V<BeLetNode>, V<u8>>(
-                        &Ops, &env_w, &auth, true, dec_task, true,
-                    ) {
-                        Ok(bytes) => bytes,
-                        Err(_) => return Err(Ne::ke(EB)),
-                    };
-                match de::chk_bytes(actual.as_slice(), exp) {
-                    Ok(()) => {}
-                    Err(e) => return Err(Ne::from(e)),
-                }
-            }
-            Ok(())
-        };
-        dr_mc_hash(cid: u32, ord: &mut V3) -> R<B3> => {
-            let cd = match h.ov.4.get(&cid) {
-                Some(d) => d,
-                None => return Err(Ne::ke(EB)),
-            };
-            let (mut lm, mut em, mut n) = (M::new(), M::new(), None);
-            let mut dh = DH::new(&h.env, H::raw(&[]), &mut lm, &mut em);
-            dh.hm().cs(DELTA_MEANING_CLOSURE_DOMAIN);
-            dh.hm().u("code:".as_bytes());
-            h.env.hn(cid, dh.hm());
-            match dh.expr(cd.type_expr, &mut n) {
-                Ok(()) => {}
-                Err(_) => return Err(Ne::ke(QU)),
-            }
-            dce::dag_sort_names_by_env(&Ew(&h.env), ord.as_mut_slice());
-            dh.u64(ord.len() as u64);
-            let mut i: U = 0;
-            #[cfg_attr(
-                verus_keep_ghost,
-                verus_spec(
-                    invariant
-                        i <= ord@.len(),
-                    decreases ord@.len() - i,
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dr_validate_code_list(&self, cid: u32, lay: Bl, exact: O<&[u8]>) -> R {
+        let cd = self.ov.4.get(&cid).ek::<Ne>(EB)?;
+        let auth = DeltaCodeAuth(&self.env, self.ov);
+        let env_w = Ew(&self.env);
+        let check_task = BeTask::check_list(cd.type_expr, lay, false);
+        let _ = dcl::dag_be_run_env_ops::<H, String, _, _, _, V<BeTask>, V<BeLetNode>, V<u8>>(
+            &Ops, &env_w, &auth, true, check_task, false,
+        )
+        .ek::<Ne>(EB)?;
+        if let Some(exp) = exact {
+            let vid = cd.value_expr.ek::<Ne>(EB)?;
+            let dec_task = BeTask::decode_list(vid, lay);
+            let actual =
+                dcl::dag_be_run_env_ops::<H, String, _, _, _, V<BeTask>, V<BeLetNode>, V<u8>>(
+                    &Ops, &env_w, &auth, true, dec_task, true,
                 )
-            )]
-            while i < ord.len() {
-                let d = ord[i];
-                let dd = match h.ov.4.get(&d) {
-                    Some(decl) => decl,
-                    None => return Err(Ne::ke(QU)),
-                };
-                dh.hm().u("decl:".as_bytes());
-                h.env.hn(dd.name, dh.hm());
-                dh.hm().cs(dd.kind.as_str());
-                dh.names(lp(dd));
-                match dh.expr(dd.type_expr, &mut n) {
-                    Ok(()) => {}
-                    Err(_) => return Err(Ne::ke(QU)),
-                }
-                match dh.opt_expr(mc_val_expr(dd.kind, dd.value_expr), &mut n) {
-                    Ok(()) => {}
-                    Err(_) => return Err(Ne::ke(QU)),
-                }
-                match dh.detail(&dd.detail, Dhm::MeaningClosure, &mut n) {
-                    Ok(()) => {}
-                    Err(_) => return Err(Ne::ke(QU)),
-                }
-                i = i + 1;
-            }
-            Ok(dh.finish())
-        };
-        dr_steps_nodes() -> (u64, U) => (h.kc.0 .0.st, h.kc.0 .0.ex.1.len());
+                .ek::<Ne>(EB)?;
+            de::chk_bytes(actual.as_slice(), exp)?;
+        }
+        Ok(())
     }
-    im! {
-        @v _h;
-        dr_rr_parts(r: &Rr) -> (u32, u64) => rr_parts(r);
-        dr_err(c: &'static str) -> Ne => Ne::ke(c);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dr_mc_hash(&self, cid: u32, ord: &mut V3) -> R<B3> {
+        let cd = self.ov.4.get(&cid).ek::<Ne>(EB)?;
+        let (mut lm, mut em, mut n) = (M::new(), M::new(), None);
+        let mut dh = DH::new(&self.env, H::raw(&[]), &mut lm, &mut em);
+        dh.hm().cs(DELTA_MEANING_CLOSURE_DOMAIN);
+        dh.hm().u("code:".as_bytes());
+        self.env.hn(cid, dh.hm());
+        dh.expr(cd.type_expr, &mut n).ek::<Ne>(QU)?;
+        dce::dag_sort_names_by_env(&Ew(&self.env), ord.as_mut_slice());
+        dh.u64(ord.len() as u64);
+        let mut i: U = 0;
+        #[cfg_attr(
+            verus_keep_ghost,
+            verus_spec(
+                invariant
+                    i <= ord@.len(),
+                decreases ord@.len() - i,
+            )
+        )]
+        while i < ord.len() {
+            let d = ord[i];
+            let dd = self.ov.4.get(&d).ek::<Ne>(QU)?;
+            dh.hm().u("decl:".as_bytes());
+            self.env.hn(dd.name, dh.hm());
+            dh.hm().cs(dd.kind.as_str());
+            dh.names(lp(dd));
+            dh.expr(dd.type_expr, &mut n).ek::<Ne>(QU)?;
+            dh.opt_expr(mc_val_expr(dd.kind, dd.value_expr), &mut n)
+                .ek::<Ne>(QU)?;
+            dh.detail(&dd.detail, Dhm::MeaningClosure, &mut n)
+                .ek::<Ne>(QU)?;
+            i = i + 1;
+        }
+        Ok(dh.finish())
     }
-    im! {
-        @v mut h;
-        dr_check_decl(id: u32) -> R<Vs> => {
-            let decl = match h.ov.4.get(&id) {
-                Some(d) => d,
-                None => return Err(Ne::ke(QU)),
-            };
-            h.kc.cdecl_ctx(decl)
-        };
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dr_steps_nodes(&self) -> (u64, U) {
+        (self.kc.core().st, self.kc.core().ex.1.len())
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dr_rr_parts(&self, r: &Rr) -> (u32, u64) {
+        rr_parts(r)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dr_err(&self, c: &'static str) -> Ne {
+        Ne::ke(c)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dr_check_decl(&mut self, id: u32) -> R<Vs> {
+        let decl = self.ov.4.get(&id).ek::<Ne>(QU)?;
+        self.kc.cdecl_ctx(decl)
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 struct OvH<'a>(&'a Bcp, &'a Exp);
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl de::OvH<String, DeltaRecRule, Rr, M<u32, Ed>, Ne> for OvH<'_> {
-    im! {
-        @v h;
-        ov_display_name(idx: u32) -> String => h.1.display_name(idx);
-        ov_base_lk_disp(disp: &String) -> O<u32> => h.0.lk_disp(disp.as_str());
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ov_display_name(&self, idx: u32) -> String {
+        self.1.display_name(idx)
     }
-    im! {
-        @v _h;
-        ov_map_rr(r: &DeltaRecRule) -> (u32, u64, u32) => map_delta_rr(r);
-        ov_mk_rr(ctor: u32, nfields: u64, rhs: u64) -> Rr => mk_export_rr(ctor, nfields, rhs);
-        ov_val_ind_blk(ds: &M<u32, Ed>, bt: &[u32], ms: &[u32]) -> R => match val_ind_blk(ds, bt, ms) {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ov_base_lk_disp(&self, disp: &String) -> O<u32> {
+        self.0.lk_disp(disp.as_str())
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ov_map_rr(&self, r: &DeltaRecRule) -> (u32, u64, u32) {
+        map_delta_rr(r)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ov_mk_rr(&self, ctor: u32, nfields: u64, rhs: u64) -> Rr {
+        mk_export_rr(ctor, nfields, rhs)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ov_val_ind_blk(&self, ds: &M<u32, Ed>, bt: &[u32], ms: &[u32]) -> R {
+        match val_ind_blk(ds, bt, ms) {
             Ok(()) => Ok(()),
             Err(_) => Err(Ne::ke(QI)),
-        };
-        ov_err(c: &'static str) -> Ne => Ne::ke(c);
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ov_err(&self, c: &'static str) -> Ne {
+        Ne::ke(c)
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl de::ExB<String, Ex, V<u64>> for OvH<'_> {
-    im! {
-        @v _h;
-        ex_atom(k: u8, n: u32, a: u64, b: u64) -> Ex => match k {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ex_atom(&self, k: u8, n: u32, a: u64, b: u64) -> Ex {
+        match k {
             0 => Ex::BVar(a),
             1 => Ex::Sort(a),
-            2 => Ex::App { fn_expr: a, arg_expr: b },
-            _ => Ex::Proj { type_name: n, idx: a, struct_expr: b },
-        };
-        ex_const_lit(name: u32, us: O<V<u64>>, is_s: B, s: O<String>) -> Ex => match (us, s) {
+            2 => Ex::App {
+                fn_expr: a,
+                arg_expr: b,
+            },
+            _ => Ex::Proj {
+                type_name: n,
+                idx: a,
+                struct_expr: b,
+            },
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ex_const_lit(&self, name: u32, us: O<V<u64>>, is_s: B, s: O<String>) -> Ex {
+        match (us, s) {
             (Some(us), _) => Ex::Const { name, us },
-            (_, Some(s)) => Ex::Lit(if is_s { Elit::StrVal(s) } else { Elit::NatVal(s) }),
+            (_, Some(s)) => Ex::Lit(if is_s {
+                Elit::StrVal(s)
+            } else {
+                Elit::NatVal(s)
+            }),
             _ => Ex::BVar(0),
-        };
-        ex_binder(k: u8, n: u32, bi: Bi, ty: u64, val: u64, body: u64, nondep: B) -> Ex => match k {
-            0 => Ex::Lam { binder_name: n, binder_info: bi, ty, body },
-            1 => Ex::ForallE { binder_name: n, binder_info: bi, ty, body },
-            _ => Ex::LetE { decl_name: n, ty, val, body, nondep },
-        };
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ex_binder(&self, k: u8, n: u32, bi: Bi, ty: u64, val: u64, body: u64, nondep: B) -> Ex {
+        dce::CoreDagExprFactory::<String, Ex, V6, V<Rr>>::ef_binder(
+            &crate::option_b_dag::ExFac,
+            k,
+            n,
+            bi,
+            ty,
+            val,
+            body,
+            nondep,
+        )
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -389,36 +415,61 @@ impl dce::CoreTopoDepsHost<V3, Ne> for DeltaTopoDeps<'_, '_> {
 struct TopoH<'a>(Kes<'a>, &'a Bcp, &'a Deo);
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl de::TopoH<M<u32, V3>, M<u32, u32>, V3, V<V3>, Ne> for TopoH<'_> {
-    im! {
-        @v h;
-        tp_run_topo_dfs(rep_of: &M<u32, u32>, bm: &M<u32, V3>, max_d: U) -> R<V<V3>> => {
-            let mut host = DeltaTopoDeps(h, rep_of, bm);
-            CicBdl::topo_dfs(&Ops, h.2 .5.as_slice(), rep_of, bm, max_d, &mut host)
-        };
-        tp_scc_deps(rep: u32, rep_of: &M<u32, u32>, bm: &M<u32, V3>) -> R<V3> => {
-            let filt = DeltaSccF(h.1, h.2);
-            match CicBdl::scc_deps(&Ops, &Ew(&h.0), &filt, rep, rep_of, bm, true) {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn tp_run_topo_dfs(&self, rep_of: &M<u32, u32>, bm: &M<u32, V3>, max_d: U) -> R<V<V3>> {
+        {
+            let mut host = DeltaTopoDeps(self, rep_of, bm);
+            CicBdl::topo_dfs(&Ops, self.2 .5.as_slice(), rep_of, bm, max_d, &mut host)
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn tp_scc_deps(&self, rep: u32, rep_of: &M<u32, u32>, bm: &M<u32, V3>) -> R<V3> {
+        {
+            let filt = DeltaSccF(self.1, self.2);
+            match CicBdl::scc_deps(&Ops, &Ew(&self.0), &filt, rep, rep_of, bm, true) {
                 Ok(v) => Ok(v),
                 Err(e) => Err(Ne::from(e)),
             }
-        };
+        }
     }
-    im!(@v _h; tp_err(c: &'static str) -> Ne => Ne::ke(c));
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn tp_err(&self, c: &'static str) -> Ne {
+        Ne::ke(c)
+    }
 }
-macro_rules! pub_vd {
-    ($($f:ident $(<$g:ident: $b:path>)? ($($p:ident: $t:ty),*) => ($m:expr, $o:expr, $r:expr, $s:expr));+ $(;)?) => {
-        $(#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)] pub fn $f$(<$g: $b>)?(cp: &Bcp, d: &[u8], pol: &Dvp $(, $p: $t)*) -> R<Bdr> {
-            verify_inner(cp, d, pol, $m, $o, $r, $s)
-        })+
-    };
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn verify_binary_delta_export(cp: &Bcp, d: &[u8], pol: &Dvp) -> R<Bdr> {
+    verify_binary_delta_export_with_mode(cp, d, pol, Em::Standard)
 }
-pub_vd!(
-    verify_binary_delta_export() => (Em::Standard, &mut NoOp, de::McReq::None, None);
-    verify_binary_delta_export_with_mode(m: Em) => (m, &mut NoOp, de::McReq::None, None);
-    verify_binary_delta_export_with_observer<O: Uo>(m: Em, o: &mut O) => (m, o, de::McReq::None, None);
-    verify_binary_delta_export_with_code_binding(m: Em, b: &DeltaCodeBinding, c: &[u8]) => (m, &mut NoOp, de::McReq::Verify(b, c), None);
-    verify_delta_against_base_checkpoint() => (Em::Standard, &mut NoOp, de::McReq::None, None);
-);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn verify_binary_delta_export_with_mode(cp: &Bcp, d: &[u8], pol: &Dvp, m: Em) -> R<Bdr> {
+    verify_binary_delta_export_with_observer(cp, d, pol, m, &mut NoOp)
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn verify_binary_delta_export_with_observer<O: Uo>(
+    cp: &Bcp,
+    d: &[u8],
+    pol: &Dvp,
+    m: Em,
+    o: &mut O,
+) -> R<Bdr> {
+    verify_inner(cp, d, pol, m, o, de::McReq::None, None)
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn verify_binary_delta_export_with_code_binding(
+    cp: &Bcp,
+    d: &[u8],
+    pol: &Dvp,
+    m: Em,
+    b: &DeltaCodeBinding,
+    c: &[u8],
+) -> R<Bdr> {
+    verify_inner(cp, d, pol, m, &mut NoOp, de::McReq::Verify(b, c), None)
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn verify_delta_against_base_checkpoint(cp: &Bcp, d: &[u8], pol: &Dvp) -> R<Bdr> {
+    verify_binary_delta_export(cp, d, pol)
+}
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn derive_delta_meaning_closure_blake3(
     cp: &Bcp,
@@ -517,7 +568,7 @@ fn verify_inner<Ob: Uo>(
         },
     );
     let kc = KC::new(env, lim, em, obs, Some(cp), ov.4.len());
-    let bn = kc.0 .0.ex.base_len();
+    let bn = kc.core().ex.base_len();
     let mut rh = RunH {
         env,
         ov: &ov,

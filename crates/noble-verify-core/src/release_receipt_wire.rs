@@ -6,7 +6,6 @@ use crate::{
     witness_envelope::{mini_json::*, MAX_STRICT_JSON_DEPTH},
 };
 use noble_pcc_elf_core::tcb_parsers::{
-    dag_cic_env_core::CoreStrOps,
     optb_dag_env_core::env_lower_hex_nibble,
     strict_json_core::{validate_strict_json_document, StrictJsonCoreError},
 };
@@ -48,10 +47,47 @@ const EM: &'static str = E_RECEIPT_WIRE_MISSING_FIELD;
 const ET: &'static str = E_RECEIPT_WIRE_INVALID_TYPE;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const EA: &'static str = E_RECEIPT_WIRE_TOO_MANY_AXIOMS;
-define_coded_error!(@v ReleaseReceiptWireError, core_error, k);
+pub type ReleaseReceiptWireError = crate::recipe::CodedError<11>;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+trait _Ek<T>: crate::recipe::ToEk<T> + Sized {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn k(self, k: &'static str) -> Result<T, ReleaseReceiptWireError> {
+        self.ek(k)
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<T, I: crate::recipe::ToEk<T>> _Ek<T> for I {}
 type E = ReleaseReceiptWireError;
 type R<T> = Result<T, E>;
-impl_json_err_map!(@v E, dup: ED, depth: ES, ovf: ET, syn: ET, miss: EM, unk: EK);
+#[cfg(verus_keep_ghost)]
+verus! {
+impl vstd::std_specs::convert::FromSpecImpl<crate::witness_envelope::mini_json::MiniJsonError> for E {
+    open spec fn obeys_from_spec() -> bool {
+        false
+    }
+    open spec fn from_spec(_v: crate::witness_envelope::mini_json::MiniJsonError) -> Self {
+        vstd::prelude::arbitrary()
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl From<crate::witness_envelope::mini_json::MiniJsonError> for E {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn from(e: crate::witness_envelope::mini_json::MiniJsonError) -> Self {
+        crate::witness_envelope::mini_json::from_mini_json_err(e, [ED, ES, ET, ET])
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl crate::witness_envelope::mini_json::JsonErrMap for E {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn missing(k: &str) -> Self {
+        Self::new(EM, k)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn unknown(k: &str) -> Self {
+        Self::new(EK, k)
+    }
+}
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn hex32(b: &B3) -> String {
     let mut out = [0u8; 64];
@@ -138,119 +174,34 @@ pub fn compute_proven_bound_commitment(cid: &B3, ab3: &B3, b: &ProvenBound) -> B
         b.theorem_ref(),
     )
 }
-macro_rules! def_wire {
-    (s: [$($s:ident),+], o: [$($o:ident),+], $ns:ident, $cd:ident, $ax:ident, $rb:ident) => {
-        #[cfg_attr(verus_keep_ghost, verus_verify)]
-        pub struct ReceiptDigestInput<'a> {
-            $(pub $s: &'a str,)+
-            pub $ns: u64,
-            pub $cd: U,
-            pub $ax: &'a [String],
-        }
-        #[cfg_attr(verus_keep_ghost, verus_verify)]
-        pub fn compute_receipt_blake3_with_bound(
-            i: ReceiptDigestInput<'_>,
-            vd: O<&str>,
-            sa: O<&str>,
-            cb: O<&str>,
-        ) -> String {
-            let ReceiptDigestInput { $($s,)+ $ns, $cd, $ax } = i;
-            let mut h = H::dom(RELEASE_RECEIPT_DIGEST_DOMAIN);
-            h.lcss(&[$($s,)+]);
-            h.u64s(&[$ns, $cd as u64, $ax.len() as u64]);
-            let mut k: U = 0;
-            #[cfg_attr(verus_keep_ghost, verus_spec(invariant k <= $ax@.len(), decreases $ax@.len() - k))]
-            while k < $ax.len() {
-                h.lcs($ax[k].as_str());
-                k = k + 1;
-            }
-            let tags: [&str; 3] = [$(concat!(stringify!($o), "\0")),+];
-            let vals: [O<&str>; 3] = [vd, sa, cb];
-            let mut j: U = 0;
-            #[cfg_attr(verus_keep_ghost, verus_spec(invariant j <= 3, decreases 3 - j))]
-            while j < 3 {
-                if let Some(v) = vals[j] {
-                    h.u(tags[j].as_bytes());
-                    h.lcs(v);
-                }
-                j = j + 1;
-            }
-            hex32(&h.fin())
-        }
-        der_eq! {
-            @v
-            pub struct ReleaseReceiptWireV2 {
-                $(pub $s: String,)+
-                $(pub $o: O<String>,)+
-                pub $ns: u64,
-                pub $cd: U,
-                pub $ax: V<String>,
-                pub $rb: String,
-            }
-        }
-        #[cfg_attr(verus_keep_ghost, verus_verify)]
-        const KNOWN: [&'static str; 21] = [
-            $(stringify!($s),)+ $(stringify!($o),)+
-            stringify!($ns), stringify!($cd), stringify!($ax), stringify!($rb),
-        ];
-        #[cfg_attr(verus_keep_ghost, verus_verify)]
-        impl ReleaseReceiptWireV2 {
-            #[cfg_attr(verus_keep_ghost, verus_verify)]
-            pub fn from_json_str(raw: &str) -> R<Self> {
-                let parsed = parse_doc(raw)?;
-                let o: StrictObj<'_, E> = StrictObj::from_val(&parsed, &KNOWN)?;
-                let cd_u64 = req_int(o, stringify!($cd))?;
-                let cd = match dcl::recipe_checked_u64_to_usize(cd_u64) {
-                    Some(v) => v,
-                    None => return Err(E::ke(ET)),
-                };
-                let ra = o.arr(stringify!($ax))?;
-                ck!(ra.len() <= MAX_RECEIPT_AXIOMS, EA);
-                let mut ax: V<String> = V::new();
-                let mut i: U = 0;
-                #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= ra@.len(), decreases ra@.len() - i))]
-                while i < ra.len() {
-                    let s = match ra[i].as_str() {
-                        Ok(v) => v,
-                        Err(e) => return Err(E::from(e)),
-                    };
-                    ax.push(s.into());
-                    i = i + 1;
-                }
-                Ok(Self {
-                    $($s: o.string(stringify!($s))?,)+
-                    $($o: opt_str(o, stringify!($o))?,)+
-                    $ns: req_int(o, stringify!($ns))?,
-                    $cd: cd,
-                    $ax: ax,
-                    $rb: o.string(stringify!($rb))?,
-                })
-            }
-            #[cfg_attr(verus_keep_ghost, verus_verify)]
-            pub fn from_json_bytes(raw: &[u8]) -> R<Self> {
-                match utf8_via_ops(&Ops, raw) {
-                    Some(s) => Self::from_json_str(s.as_str()),
-                    None => Err(E::ke(EU)),
-                }
-            }
-            #[cfg_attr(verus_keep_ghost, verus_verify)]
-            pub fn recompute_receipt_blake3(&self) -> String {
-                let Self { $($s,)+ $($o,)+ $ns, $cd, $ax, $rb: _ } = self;
-                compute_receipt_blake3_with_bound(
-                    ReceiptDigestInput {
-                        $($s: $s.as_str(),)+
-                        $ns: *$ns,
-                        $cd: *$cd,
-                        $ax: $ax.as_slice(),
-                    },
-                    $(match $o { Some(v) => Some(v.as_str()), None => None },)+
-                )
-            }
-        }
-    };
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub struct ReceiptDigestInput<'a> {
+    pub schema: &'a str,
+    pub subject_kind: &'a str,
+    pub trust_model: &'a str,
+    pub artifact_blake3: &'a str,
+    pub claim_id: &'a str,
+    pub source_closure_blake3: &'a str,
+    pub base_closure_blake3: &'a str,
+    pub export_blake3: &'a str,
+    pub lean_binary_sha256: &'a str,
+    pub libleanshared_sha256: &'a str,
+    pub leanexport_sha256: &'a str,
+    pub nanoda_sha256: &'a str,
+    pub con_ron_sha256: &'a str,
+    pub leanchecker_paranoid_sha256: &'a str,
+    pub nanoda_stack_size_bytes: u64,
+    pub con_ron_declarations_checked: U,
+    pub axioms: &'a [String],
 }
-def_wire!(
-    s: [
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn compute_receipt_blake3_with_bound(
+    i: ReceiptDigestInput<'_>,
+    vd: O<&str>,
+    sa: O<&str>,
+    cb: O<&str>,
+) -> String {
+    let ReceiptDigestInput {
         schema,
         subject_kind,
         trust_model,
@@ -264,21 +215,212 @@ def_wire!(
         leanexport_sha256,
         nanoda_sha256,
         con_ron_sha256,
-        leanchecker_paranoid_sha256
-    ],
-    o: [
-        verification_depth,
-        statement_authority,
-        certified_bound_blake3
-    ],
-    nanoda_stack_size_bytes,
-    con_ron_declarations_checked,
-    axioms,
-    receipt_blake3
-);
+        leanchecker_paranoid_sha256,
+        nanoda_stack_size_bytes,
+        con_ron_declarations_checked,
+        axioms,
+    } = i;
+    let mut h = H::dom(RELEASE_RECEIPT_DIGEST_DOMAIN);
+    h.lcss(&[
+        schema,
+        subject_kind,
+        trust_model,
+        artifact_blake3,
+        claim_id,
+        source_closure_blake3,
+        base_closure_blake3,
+        export_blake3,
+        lean_binary_sha256,
+        libleanshared_sha256,
+        leanexport_sha256,
+        nanoda_sha256,
+        con_ron_sha256,
+        leanchecker_paranoid_sha256,
+    ]);
+    h.u64s(&[
+        nanoda_stack_size_bytes,
+        con_ron_declarations_checked as u64,
+        axioms.len() as u64,
+    ]);
+    let mut k: U = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant k <= axioms@.len(), decreases axioms@.len() - k))]
+    while k < axioms.len() {
+        h.lcs(axioms[k].as_str());
+        k = k + 1;
+    }
+    let tags: [&str; 3] = [
+        "verification_depth\0",
+        "statement_authority\0",
+        "certified_bound_blake3\0",
+    ];
+    let vals: [O<&str>; 3] = [vd, sa, cb];
+    let mut j: U = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant j <= 3, decreases 3 - j))]
+    while j < 3 {
+        if let Some(v) = vals[j] {
+            h.u(tags[j].as_bytes());
+            h.lcs(v);
+        }
+        j = j + 1;
+    }
+    hex32(&h.fin())
+}
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-fn utf8_via_ops<O: CoreStrOps<String>>(ops: &O, raw: &[u8]) -> Option<String> {
-    ops.s_from_utf8(raw)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseReceiptWireV2 {
+    pub schema: String,
+    pub subject_kind: String,
+    pub trust_model: String,
+    pub artifact_blake3: String,
+    pub claim_id: String,
+    pub source_closure_blake3: String,
+    pub base_closure_blake3: String,
+    pub export_blake3: String,
+    pub lean_binary_sha256: String,
+    pub libleanshared_sha256: String,
+    pub leanexport_sha256: String,
+    pub nanoda_sha256: String,
+    pub con_ron_sha256: String,
+    pub leanchecker_paranoid_sha256: String,
+    pub verification_depth: O<String>,
+    pub statement_authority: O<String>,
+    pub certified_bound_blake3: O<String>,
+    pub nanoda_stack_size_bytes: u64,
+    pub con_ron_declarations_checked: U,
+    pub axioms: V<String>,
+    pub receipt_blake3: String,
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const KNOWN: [&'static str; 21] = [
+    "schema",
+    "subject_kind",
+    "trust_model",
+    "artifact_blake3",
+    "claim_id",
+    "source_closure_blake3",
+    "base_closure_blake3",
+    "export_blake3",
+    "lean_binary_sha256",
+    "libleanshared_sha256",
+    "leanexport_sha256",
+    "nanoda_sha256",
+    "con_ron_sha256",
+    "leanchecker_paranoid_sha256",
+    "verification_depth",
+    "statement_authority",
+    "certified_bound_blake3",
+    "nanoda_stack_size_bytes",
+    "con_ron_declarations_checked",
+    "axioms",
+    "receipt_blake3",
+];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl ReleaseReceiptWireV2 {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn from_json_str(raw: &str) -> R<Self> {
+        let parsed = parse_doc(raw)?;
+        let o: StrictObj<'_, E> = StrictObj::from_val(&parsed, &KNOWN)?;
+        let cd_u64 = req_int(o, "con_ron_declarations_checked")?;
+        let cd = match dcl::recipe_checked_u64_to_usize(cd_u64) {
+            Some(v) => v,
+            None => return Err(E::ke(ET)),
+        };
+        let ra = o.arr("axioms")?;
+        if !(ra.len() <= MAX_RECEIPT_AXIOMS) {
+            return Err(crate::recipe::ErrKey::ke(EA));
+        }
+        let mut ax: V<String> = V::new();
+        let mut i: U = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= ra@.len(), decreases ra@.len() - i))]
+        while i < ra.len() {
+            let s = match ra[i].as_str() {
+                Ok(v) => v,
+                Err(e) => return Err(E::from(e)),
+            };
+            ax.push(s.into());
+            i = i + 1;
+        }
+        Ok(Self {
+            schema: o.string("schema")?,
+            subject_kind: o.string("subject_kind")?,
+            trust_model: o.string("trust_model")?,
+            artifact_blake3: o.string("artifact_blake3")?,
+            claim_id: o.string("claim_id")?,
+            source_closure_blake3: o.string("source_closure_blake3")?,
+            base_closure_blake3: o.string("base_closure_blake3")?,
+            export_blake3: o.string("export_blake3")?,
+            lean_binary_sha256: o.string("lean_binary_sha256")?,
+            libleanshared_sha256: o.string("libleanshared_sha256")?,
+            leanexport_sha256: o.string("leanexport_sha256")?,
+            nanoda_sha256: o.string("nanoda_sha256")?,
+            con_ron_sha256: o.string("con_ron_sha256")?,
+            leanchecker_paranoid_sha256: o.string("leanchecker_paranoid_sha256")?,
+            verification_depth: opt_str(o, "verification_depth")?,
+            statement_authority: opt_str(o, "statement_authority")?,
+            certified_bound_blake3: opt_str(o, "certified_bound_blake3")?,
+            nanoda_stack_size_bytes: req_int(o, "nanoda_stack_size_bytes")?,
+            con_ron_declarations_checked: cd,
+            axioms: ax,
+            receipt_blake3: o.string("receipt_blake3")?,
+        })
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn from_json_bytes(raw: &[u8]) -> R<Self> {
+        match crate::option_b_dag::s_from_utf8_ops(&Ops, raw) {
+            Some(s) => Self::from_json_str(s.as_str()),
+            None => Err(E::ke(EU)),
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn recompute_receipt_blake3(&self) -> String {
+        let Self {
+            schema,
+            subject_kind,
+            trust_model,
+            artifact_blake3,
+            claim_id,
+            source_closure_blake3,
+            base_closure_blake3,
+            export_blake3,
+            lean_binary_sha256,
+            libleanshared_sha256,
+            leanexport_sha256,
+            nanoda_sha256,
+            con_ron_sha256,
+            leanchecker_paranoid_sha256,
+            verification_depth,
+            statement_authority,
+            certified_bound_blake3,
+            nanoda_stack_size_bytes,
+            con_ron_declarations_checked,
+            axioms,
+            receipt_blake3: _,
+        } = self;
+        compute_receipt_blake3_with_bound(
+            ReceiptDigestInput {
+                schema: schema.as_str(),
+                subject_kind: subject_kind.as_str(),
+                trust_model: trust_model.as_str(),
+                artifact_blake3: artifact_blake3.as_str(),
+                claim_id: claim_id.as_str(),
+                source_closure_blake3: source_closure_blake3.as_str(),
+                base_closure_blake3: base_closure_blake3.as_str(),
+                export_blake3: export_blake3.as_str(),
+                lean_binary_sha256: lean_binary_sha256.as_str(),
+                libleanshared_sha256: libleanshared_sha256.as_str(),
+                leanexport_sha256: leanexport_sha256.as_str(),
+                nanoda_sha256: nanoda_sha256.as_str(),
+                con_ron_sha256: con_ron_sha256.as_str(),
+                leanchecker_paranoid_sha256: leanchecker_paranoid_sha256.as_str(),
+                nanoda_stack_size_bytes: *nanoda_stack_size_bytes,
+                con_ron_declarations_checked: *con_ron_declarations_checked,
+                axioms: axioms.as_slice(),
+            },
+            crate::recipe::opt_as_str(verification_depth),
+            crate::recipe::opt_as_str(statement_authority),
+            crate::recipe::opt_as_str(certified_bound_blake3),
+        )
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn json_to_string(v: &JsonValue) -> R<String> {

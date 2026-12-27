@@ -12,7 +12,7 @@ pub use nrc::bound_api::*;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::IteratorSpec;
-define_coded_error!(@v ResourceBoundError);
+pub type ResourceBoundError = crate::recipe::CodedError<12>;
 pub type BoundOrder = p::BOrd<Env>;
 use {
     AccountingRule as Ar, BoundExpr as B, InputDomain as Dom, InputParamRange as Ipr,
@@ -120,30 +120,25 @@ fn dom_eq(a: &Dom, b: &Dom) -> bool {
     }
     true
 }
+use crate::recipe::bytes_eq;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i: U = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= a@.len(), a@.len() == b@.len(),
-        decreases a@.len() - i,
-    ))]
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i = i + 1;
-    }
-    true
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AccountingRule {
+    InclusiveNativeInsnCount,
+    RegionFragmentExecutions,
+    SourceStepFuel,
+    StaticPeakStackBytes,
 }
-str_enum! {
-    @v pub enum AccountingRule {
-        InclusiveNativeInsnCount => "inclusive_native_insn_count",
-        RegionFragmentExecutions => "region_fragment_executions",
-        SourceStepFuel => "source_step_fuel",
-        StaticPeakStackBytes => "static_peak_stack_bytes",
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl AccountingRule {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InclusiveNativeInsnCount => "inclusive_native_insn_count",
+            Self::RegionFragmentExecutions => "region_fragment_executions",
+            Self::SourceStepFuel => "source_step_fuel",
+            Self::StaticPeakStackBytes => "static_peak_stack_bytes",
+        }
     }
 }
 impl Ar {
@@ -157,11 +152,18 @@ impl Ar {
         }
     }
 }
-pub_structs! {
-    @v
-    #[derive(Copy, PartialOrd, Ord, Hash)]
-    pub struct InputParamRange { min: u64, max: O<u64> }
-    pub struct InputDomain { name: String, params: M<String, Ipr> }
+#[derive(Copy, PartialOrd, Ord, Hash)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputParamRange {
+    pub min: u64,
+    pub max: O<u64>,
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputDomain {
+    pub name: String,
+    pub params: M<String, Ipr>,
 }
 impl Ipr {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -188,7 +190,9 @@ impl Dom {
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn validate(&self) -> R {
-        ck!(!self.name.as_str().is_empty(), E_OD);
+        if !(!self.name.as_str().is_empty()) {
+            return Err(crate::recipe::ErrKey::ke(E_OD));
+        }
         let mut it = self.params.iter();
         let mut rem = self.params.len();
         #[cfg_attr(verus_keep_ghost, verus_spec(decreases rem))]
@@ -215,7 +219,9 @@ impl Dom {
                         Some(x) => *x,
                         None => return Err(RBE::new(E_UV, k.as_str())),
                     };
-                    ck!(r.contains(v), E_OD);
+                    if !(r.contains(v)) {
+                        return Err(crate::recipe::ErrKey::ke(E_OD));
+                    }
                     rem = rem - 1;
                 }
                 None => break,
@@ -296,9 +302,11 @@ impl Clone for BoundExpr {
         }
     }
 }
-der_eq! {
-    @v
-    pub enum ResourceEvidence { NotEstablished, Proven(Box<Pb>) }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResourceEvidence {
+    NotEstablished,
+    Proven(Box<Pb>),
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) struct BeView<'a>(
@@ -582,12 +590,35 @@ impl vstd::std_specs::convert::FromSpecImpl<AdmissionCoreError> for RBE {
     }
 }
 }
-sealed_record! {
-    @v pub struct ProvenBound(
-        0 copy unit: Ru, 1 ref input_domain: Dom, 2 ref expr: B,
-        3 ref execution_model: ExecutionModel, 4 copy accounting_rule: Ar,
-        5 ref theorem_ref: String => str,
-    )
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProvenBound(Ru, Dom, B, ExecutionModel, Ar, String);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl ProvenBound {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn unit(&self) -> Ru {
+        self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn input_domain(&self) -> &Dom {
+        &self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn expr(&self) -> &B {
+        &self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn execution_model(&self) -> &ExecutionModel {
+        &self.3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn accounting_rule(&self) -> Ar {
+        self.4
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn theorem_ref(&self) -> &str {
+        &self.5
+    }
 }
 impl Pb {
     #[cfg_attr(verus_keep_ghost, verus_verify)]

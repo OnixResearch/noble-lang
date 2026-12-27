@@ -11,7 +11,16 @@ use noble_pcc_elf_core::tcb_parsers::{
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-define_coded_error!(@v LinkedAdmissionError, k);
+pub type LinkedAdmissionError = crate::recipe::CodedError<5>;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+trait _Ek<T>: crate::recipe::ToEk<T> + Sized {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn k(self, k: &'static str) -> Result<T, LinkedAdmissionError> {
+        self.ek(k)
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<T, I: crate::recipe::ToEk<T>> _Ek<T> for I {}
 pub type CalleeLeakageContract = cw::CoreCalleeLeakageContract<V<Sl>, Sl, Tr>;
 pub type EntryPreconditionBinding = cw::CoreEntryPreconditionBinding<String, Tr>;
 pub type ExecFnBinding = cw::CoreExecFnBinding<String, Tr>;
@@ -81,7 +90,26 @@ fn vvd(e: &Be, d: &Id) -> R {
         Err(err) => Err(E::from(err)),
     }
 }
-impl_from_err!(@v E; ResourceBoundError, AdmissionPolicyError);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl From<ResourceBoundError> for E {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn from(e: ResourceBoundError) -> Self {
+        Self {
+            code: e.code,
+            message: e.message,
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl From<AdmissionPolicyError> for E {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn from(e: AdmissionPolicyError) -> Self {
+        Self {
+            code: e.code,
+            message: e.message,
+        }
+    }
+}
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn check_call_site_leakage_compatibility(
     cctx: &Ctx,

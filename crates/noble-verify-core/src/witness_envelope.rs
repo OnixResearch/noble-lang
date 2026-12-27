@@ -10,7 +10,7 @@ pub use noble_pcc_elf_core::tcb_parsers::dag_cic_env_core::VerifiedEnvelopeCodec
 pub use noble_pcc_elf_core::tcb_parsers::optb_dag_env_core::*;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-define_coded_error!(@v WitnessEnvelopeError, fn we);
+pub type WitnessEnvelopeError = crate::recipe::CodedError<14>;
 use WitnessEnvelopeError as WE;
 type R<T = ()> = Result<T, WE>;
 pub type SlotLocationKind = dce::CoreSlotLocationKind<String>;
@@ -22,11 +22,14 @@ pub type CalleeDependencyEntry = dce::CoreCalleeDependencyEntry<String>;
 pub type DependencyWitness = dce::CoreDependencyWitness<V<CalleeDependencyEntry>>;
 pub type FragmentLayoutEntry = dce::CoreFragmentLayoutEntry<V<u64>>;
 pub type LayoutWitness = dce::CoreLayoutWitness<V<FragmentLayoutEntry>>;
-pub_structs! {
-    @v pub struct WitnessEnvelopeV1 {
-        schema: String, allocation: O<AllocationWitness>, rewrite: O<RewriteWitness>,
-        dependency: O<DependencyWitness>, layout: O<LayoutWitness>,
-    }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WitnessEnvelopeV1 {
+    pub schema: String,
+    pub allocation: O<AllocationWitness>,
+    pub rewrite: O<RewriteWitness>,
+    pub dependency: O<DependencyWitness>,
+    pub layout: O<LayoutWitness>,
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const E_V: &'static str = E_WITNESS_INVALID_VALUE;
@@ -34,7 +37,7 @@ pub mod mini_json {
     use super::*;
     use crate::{
         option_b_dag::{
-            t::{der_eq, im, String, Vec, M as Bm},
+            t::{String, Vec, M as Bm},
             unesc_raw, utf8_lossy_empty, Ops,
         },
         recipe::check_allowed_keys,
@@ -44,8 +47,13 @@ pub mod mini_json {
     #[cfg(verus_keep_ghost)]
     use vstd::prelude::*;
     use StrictJsonErrClass as Ec;
-    der_eq! {
-        @v pub enum MiniJsonError { Syntax(String), DuplicateKey(String), IntegerOverflow(String), DepthExceeded }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum MiniJsonError {
+        Syntax(String),
+        DuplicateKey(String),
+        IntegerOverflow(String),
+        DepthExceeded,
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[derive(Debug, PartialEq, Eq)]
@@ -114,29 +122,39 @@ pub mod mini_json {
         }
         ""
     }
-    macro_rules! jv_as {
-        ($($m:ident : $r:ty => $v:ident),+ $(,)?) => {
-            $(
-                #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
-                pub fn $m(&self) -> R<$r> {
-                    match self {
-                        Self::$v(x) => Ok(x),
-                        _ => Err(M::Syntax(stringify!($v).to_owned())),
-                    }
-                }
-            )+
-        };
-    }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     impl J {
-        jv_as!(as_object: &Bm<String, J> => Object, as_array: &[J] => Array, as_str: &str => Str);
-        im! {
-            @v j;
-            pub as_u64_strict() -> R<u64> => match j {
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn as_object(&self) -> R<&Bm<String, J>> {
+            match self {
+                Self::Object(x) => Ok(x),
+                _ => Err(M::Syntax("Object".to_owned())),
+            }
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn as_array(&self) -> R<&[J]> {
+            match self {
+                Self::Array(x) => Ok(x),
+                _ => Err(M::Syntax("Array".to_owned())),
+            }
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn as_str(&self) -> R<&str> {
+            match self {
+                Self::Str(x) => Ok(x),
+                _ => Err(M::Syntax("Str".to_owned())),
+            }
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn as_u64_strict(&self) -> R<u64> {
+            match self {
                 Self::IntRaw(s) | Self::Str(s) => parse_u64_decimal_strict(s.as_str()),
                 _ => Err(M::Syntax("u64".to_owned())),
-            };
-            pub as_u32_strict() -> R<u32> => Ok(dce::env_codec_u64_to_u32(j.as_u64_strict()?)?);
+            }
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn as_u32_strict(&self) -> R<u32> {
+            Ok(dce::env_codec_u64_to_u32(self.as_u64_strict()?)?)
         }
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -154,17 +172,41 @@ pub mod mini_json {
     struct Jb;
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     impl dce::CoreJsonBuild<J, String, Vec<J>, Bm<String, J>, M> for Jb {
-        im! {
-            @v _s;
-            jb_unesc_span(src: &str, a: U, b: U) -> R<String> => un(str_sub(src, a, b));
-            jb_int_span(src: &str, a: U, b: U) -> J => J::IntRaw(str_sub(src, a, b).to_owned());
-            jb_str(s: String) -> J => J::Str(s);
-            jb_bool(v: B) -> J => J::Bool(v);
-            jb_null() -> J => J::Null;
-            jb_arr(v: Vec<J>) -> J => J::Array(v);
-            jb_obj(m: Bm<String, J>) -> J => J::Object(m);
-            jb_dup(k: String) -> M => M::DuplicateKey(k);
-            jb_cls(c: Ec) -> M => c.into();
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        fn jb_unesc_span(&self, src: &str, a: U, b: U) -> R<String> {
+            un(str_sub(src, a, b))
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        fn jb_int_span(&self, src: &str, a: U, b: U) -> J {
+            J::IntRaw(str_sub(src, a, b).to_owned())
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        fn jb_str(&self, s: String) -> J {
+            J::Str(s)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        fn jb_bool(&self, v: B) -> J {
+            J::Bool(v)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        fn jb_null(&self) -> J {
+            J::Null
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        fn jb_arr(&self, v: Vec<J>) -> J {
+            J::Array(v)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        fn jb_obj(&self, m: Bm<String, J>) -> J {
+            J::Object(m)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        fn jb_dup(&self, k: String) -> M {
+            M::DuplicateKey(k)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        fn jb_cls(&self, c: Ec) -> M {
+            c.into()
         }
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -191,60 +233,23 @@ pub mod mini_json {
         Ok(parse_w(s)?.0)
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(crate) fn from_mini_json_err<const TAG: u8>(
+        e: MiniJsonError,
+        codes: [&'static str; 4],
+    ) -> crate::recipe::CodedError<TAG> {
+        let (code, msg) = match e {
+            MiniJsonError::DuplicateKey(k) => (codes[0], k),
+            MiniJsonError::DepthExceeded => (codes[1], "depth".into()),
+            MiniJsonError::IntegerOverflow(m) => (codes[2], m),
+            MiniJsonError::Syntax(m) => (codes[3], m),
+        };
+        crate::recipe::CodedError::new(code, msg)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub(crate) trait JsonErrMap: Sized + From<M> {
         fn missing(key: &str) -> Self;
         fn unknown(key: &str) -> Self;
     }
-    macro_rules! impl_json_err_map {
-        (@m $m:meta; $t:ty, dup: $du:expr, depth: $dp:expr, ovf: $ov:expr, syn: $sy:expr, miss: $ms:expr, unk: $uk:expr) => {
-            #[$m]
-            impl From<$crate::witness_envelope::mini_json::MiniJsonError> for $t {
-                #[$m]
-                fn from(e: $crate::witness_envelope::mini_json::MiniJsonError) -> Self {
-                    use $crate::witness_envelope::mini_json::MiniJsonError::*;
-                    match e {
-                        DuplicateKey(k) => Self::new($du, k),
-                        DepthExceeded => Self::new($dp, "depth"),
-                        IntegerOverflow(m) => Self::new($ov, m),
-                        Syntax(m) => Self::new($sy, m),
-                    }
-                }
-            }
-            #[$m]
-            impl $crate::witness_envelope::mini_json::JsonErrMap for $t {
-                #[$m]
-                fn missing(k: &str) -> Self {
-                    Self::new($ms, k)
-                }
-                #[$m]
-                fn unknown(k: &str) -> Self {
-                    Self::new($uk, k)
-                }
-            }
-        };
-        (@v $t:ty, $($rest:tt)*) => {
-            #[cfg(verus_keep_ghost)]
-            vstd::prelude::verus! {
-            impl vstd::std_specs::convert::FromSpecImpl<$crate::witness_envelope::mini_json::MiniJsonError> for $t {
-                open spec fn obeys_from_spec() -> bool {
-                    false
-                }
-                open spec fn from_spec(_v: $crate::witness_envelope::mini_json::MiniJsonError) -> Self {
-                    vstd::prelude::arbitrary()
-                }
-            }
-            }
-            $crate::witness_envelope::mini_json::impl_json_err_map!(
-                @m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $t, $($rest)*
-            );
-        };
-        ($($rest:tt)*) => {
-            $crate::witness_envelope::mini_json::impl_json_err_map!(
-                @m cfg_attr(any(), vstd::prelude::verus_verify); $($rest)*
-            );
-        };
-    }
-    pub(crate) use impl_json_err_map;
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub(crate) struct StrictObj<'a, E>(pub &'a Bm<String, J>, Pd<E>);
     impl<E> Clone for StrictObj<'_, E> {
@@ -260,16 +265,6 @@ pub mod mini_json {
             Err(e) => Err(e),
         }
     }
-    macro_rules! og {
-        ($($m:ident : $r:ty => $f:expr),+ $(,)?) => {
-            $(
-                #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
-                pub(crate) fn $m(self, k: &str) -> Result<$r, E> {
-                    Ok($f(self.req(k)?)?)
-                }
-            )+
-        };
-    }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     impl<'a, E: JsonErrMap> StrictObj<'a, E> {
         #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -282,17 +277,20 @@ pub mod mini_json {
             o.check_keys(ks)?;
             Ok(o)
         }
-        im! {
-            @v val s;
-            pub(crate) check_keys(ks: &[&str]) -> Result<(), E> => if check_allowed_keys(s.0, ks) {
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub(crate) fn check_keys(self, ks: &[&str]) -> Result<(), E> {
+            if check_allowed_keys(self.0, ks) {
                 Ok(())
             } else {
                 Err(E::unknown("unknown"))
-            };
-            pub(crate) req(k: &str) -> Result<&'a J, E> => match s.0.get(k) {
+            }
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub(crate) fn req(self, k: &str) -> Result<&'a J, E> {
+            match self.0.get(k) {
                 Some(v) => Ok(v),
                 None => Err(E::missing(k)),
-            };
+            }
         }
         #[cfg_attr(verus_keep_ghost, verus_verify)]
         pub(crate) fn opt_get(self, k: &str) -> Option<&'a J> {
@@ -301,18 +299,53 @@ pub mod mini_json {
                 Some(v) => Some(v),
             }
         }
-        og!(
-            string: String => j_to_string,
-            u64: u64 => J::as_u64_strict,
-            u32: u32 => J::as_u32_strict,
-            arr: &'a [J] => J::as_array,
-        );
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub(crate) fn string(self, k: &str) -> Result<String, E> {
+            Ok(j_to_string(self.req(k)?)?)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub(crate) fn u64(self, k: &str) -> Result<u64, E> {
+            Ok(J::as_u64_strict(self.req(k)?)?)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub(crate) fn u32(self, k: &str) -> Result<u32, E> {
+            Ok(J::as_u32_strict(self.req(k)?)?)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub(crate) fn arr(self, k: &str) -> Result<&'a [J], E> {
+            Ok(J::as_array(self.req(k)?)?)
+        }
     }
 }
-impl_json_err_map!(
-    @v WE, dup: E_WITNESS_DUPLICATE_FIELD, depth: E_V, ovf: E_V, syn: E_V,
-    miss: E_WITNESS_MISSING_FIELD, unk: E_WITNESS_UNKNOWN_FIELD
-);
+#[cfg(verus_keep_ghost)]
+verus! {
+impl vstd::std_specs::convert::FromSpecImpl<crate::witness_envelope::mini_json::MiniJsonError> for WE {
+    open spec fn obeys_from_spec() -> bool {
+        false
+    }
+    open spec fn from_spec(_v: crate::witness_envelope::mini_json::MiniJsonError) -> Self {
+        vstd::prelude::arbitrary()
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl From<crate::witness_envelope::mini_json::MiniJsonError> for WE {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn from(e: crate::witness_envelope::mini_json::MiniJsonError) -> Self {
+        mini_json::from_mini_json_err(e, [E_WITNESS_DUPLICATE_FIELD, E_V, E_V, E_V])
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl crate::witness_envelope::mini_json::JsonErrMap for WE {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn missing(k: &str) -> Self {
+        Self::new(E_WITNESS_MISSING_FIELD, k)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn unknown(k: &str) -> Self {
+        Self::new(E_WITNESS_UNKNOWN_FIELD, k)
+    }
+}
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn push_u64_dec(out: &mut V<u8>, mut v: u64) {
     if v == 0 {
@@ -340,18 +373,30 @@ fn push_u64_dec(out: &mut V<u8>, mut v: u64) {
 struct Jw<'a>(&'a mut V<u8>);
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl dce::EnvJsonWriteHost for Jw<'_> {
-    im! {
-        @v mut s;
-        jw_str(x: &str) => s.0.extend_from_slice(x.as_bytes());
-        jw_esc_str(x: &str) => {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn jw_str(&mut self, x: &str) {
+        self.0.extend_from_slice(x.as_bytes())
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn jw_esc_str(&mut self, x: &str) {
+        {
             let mut b = alloc::vec::from_elem(0u8, env_esc_len(x.as_bytes()));
             let n = env_esc_into(x.as_bytes(), b.as_mut_slice());
             b.truncate(n);
-            s.0.extend_from_slice(b.as_slice());
-        };
-        jw_u32(v: u32) => push_u64_dec(s.0, v as u64);
-        jw_u64(v: u64) => push_u64_dec(s.0, v);
-        jw_close_brace() => s.0.push(125u8);
+            self.0.extend_from_slice(b.as_slice());
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn jw_u32(&mut self, v: u32) {
+        push_u64_dec(self.0, v as u64)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn jw_u64(&mut self, v: u64) {
+        push_u64_dec(self.0, v)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn jw_close_brace(&mut self) {
+        self.0.push(125u8)
     }
 }
 type Er = WitnessEnvCoreError;
@@ -360,49 +405,57 @@ fn map_we(e: WE) -> Er {
     dce::env_codec_err_from_code(e.code.as_bytes())
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-fn sobj(v: &J) -> Result<StrictObj<'_, WE>, Er> {
-    match v.as_object() {
-        Ok(m) => Ok(StrictObj::new(m)),
-        Err(e) => Err(map_we(e.into())),
+fn map_we_res<T>(r: Result<T, WE>) -> Result<T, Er> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(e) => Err(map_we(e)),
     }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn map_mj_res<T>(r: Result<T, MiniJsonError>) -> Result<T, Er> {
+    map_we_res(match r {
+        Ok(x) => Ok(x),
+        Err(e) => Err(WE::from(e)),
+    })
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn sobj(v: &J) -> Result<StrictObj<'_, WE>, Er> {
+    Ok(StrictObj::new(map_mj_res(v.as_object())?))
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 struct Jr;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl dce::CoreEnvJsonRead<String, J> for Jr {
-    im! {
-        @v _s;
-        jr_check_keys(v: &J, ks: &[&str]) -> Result<(), Er> => match StrictObj::<WE>::from_val(v, ks) {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn jr_check_keys(&self, v: &J, ks: &[&str]) -> Result<(), Er> {
+        match StrictObj::<WE>::from_val(v, ks) {
             Ok(_) => Ok(()),
             Err(e) => Err(map_we(e)),
-        };
-        jr_req_u64(v: &J, k: &str) -> Result<u64, Er> => match sobj(v)?.u64(k) {
-            Ok(x) => Ok(x),
-            Err(e) => Err(map_we(e)),
-        };
-        jr_req_u32(v: &J, k: &str) -> Result<u32, Er> => match sobj(v)?.u32(k) {
-            Ok(x) => Ok(x),
-            Err(e) => Err(map_we(e)),
-        };
-        jr_req_str(v: &J, k: &str) -> Result<String, Er> => match sobj(v)?.string(k) {
-            Ok(x) => Ok(x),
-            Err(e) => Err(map_we(e)),
-        };
-        jr_as_str(v: &J) -> Result<String, Er> => match v.as_str() {
-            Ok(s) => Ok(s.to_owned()),
-            Err(e) => Err(map_we(e.into())),
-        };
-        jr_as_u64(v: &J) -> Result<u64, Er> => match v.as_u64_strict() {
-            Ok(x) => Ok(x),
-            Err(e) => Err(map_we(e.into())),
-        };
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn jr_req_u64(&self, v: &J, k: &str) -> Result<u64, Er> {
+        map_we_res(sobj(v)?.u64(k))
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn jr_req_u32(&self, v: &J, k: &str) -> Result<u32, Er> {
+        map_we_res(sobj(v)?.u32(k))
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn jr_req_str(&self, v: &J, k: &str) -> Result<String, Er> {
+        map_we_res(sobj(v)?.string(k))
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn jr_as_str(&self, v: &J) -> Result<String, Er> {
+        Ok(map_mj_res(v.as_str())?.to_owned())
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn jr_as_u64(&self, v: &J) -> Result<u64, Er> {
+        map_mj_res(v.as_u64_strict())
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn jr_req_arr<'a>(&self, v: &'a J, k: &str) -> Result<&'a [J], Er> {
-        match sobj(v)?.arr(k) {
-            Ok(x) => Ok(x),
-            Err(e) => Err(map_we(e)),
-        }
+        map_we_res(sobj(v)?.arr(k))
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn jr_opt_val<'a>(&self, v: &'a J, k: &str) -> O<&'a J> {
@@ -432,42 +485,62 @@ impl WitnessEnvelopeV1 {
             layout,
         }
     }
-    im! {
-        @v e;
-        pub validate_witness() -> R<VerifiedWitnessEnvelopeWitness> => {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn validate_witness(&self) -> R<VerifiedWitnessEnvelopeWitness> {
+        {
             match dce::env_codec_validate_envelope_parts(
-                &Ops, &e.schema, &e.allocation, &e.rewrite, &e.dependency, &e.layout,
+                &Ops,
+                &self.schema,
+                &self.allocation,
+                &self.rewrite,
+                &self.dependency,
+                &self.layout,
             ) {
                 Ok(w) => Ok(w),
-                Err(x) => Err(we(x.error_code(), e.schema.as_str())),
+                Err(x) => Err(WE::new(x.error_code(), self.schema.as_str())),
             }
-        };
-        pub validate() -> R => match e.validate_witness() {
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn validate(&self) -> R {
+        match self.validate_witness() {
             Ok(_) => Ok(()),
             Err(err) => Err(err),
-        };
-        pub digest_blake3() -> R<[u8; 32]> => {
-            let vw = e.validate_witness()?;
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn digest_blake3(&self) -> R<[u8; 32]> {
+        {
+            let vw = self.validate_witness()?;
             let expected: U = (if vw.has_allocation() { 1 } else { 0 })
                 + (if vw.has_rewrite() { 1 } else { 0 })
                 + (if vw.has_dependency() { 1 } else { 0 })
                 + (if vw.has_layout() { 1 } else { 0 });
             if vw.validated_sections() > 4 || vw.validated_sections() != expected {
-                return Err(we(E_V, e.schema.as_str()));
+                return Err(WE::new(E_V, self.schema.as_str()));
             }
-            let canon = e.to_canonical_json();
+            let canon = self.to_canonical_json();
             match dce::env_codec_verify_and_digest(&vw, canon.as_str().as_bytes()) {
                 Ok((d, _cw)) => Ok(d),
-                Err(x) => Err(we(x.error_code(), e.schema.as_str())),
+                Err(x) => Err(WE::new(x.error_code(), self.schema.as_str())),
             }
-        };
-        pub to_canonical_json() -> String => {
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn to_canonical_json(&self) -> String {
+        {
             let mut o = V::<u8>::new();
             dce::env_codec_write_envelope_parts(
-                &Ops, &e.schema, &e.allocation, &e.rewrite, &e.dependency, &e.layout, &mut Jw(&mut o),
+                &Ops,
+                &self.schema,
+                &self.allocation,
+                &self.rewrite,
+                &self.dependency,
+                &self.layout,
+                &mut Jw(&mut o),
             );
             utf8_lossy_empty(o.as_slice())
-        };
+        }
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn from_strict_json(raw: &str) -> R<Self> {
@@ -475,7 +548,7 @@ impl WitnessEnvelopeV1 {
         let (schema, allocation, rewrite, dependency, layout) =
             match dce::env_codec_read_envelope_parts(&Ops, &v, &Jr) {
                 Ok(parts) => parts,
-                Err(e) => return Err(we(e.error_code(), "")),
+                Err(e) => return Err(WE::new(e.error_code(), "")),
             };
         let env = Self {
             schema,
@@ -487,7 +560,7 @@ impl WitnessEnvelopeV1 {
         let ew = env.validate_witness()?;
         match dce::env_codec_finalize_from_strict_json(&pw, &ew) {
             Ok(_cw) => Ok(env),
-            Err(x) => Err(we(x.error_code(), env.schema.as_str())),
+            Err(x) => Err(WE::new(x.error_code(), env.schema.as_str())),
         }
     }
 }

@@ -5,7 +5,23 @@ pub use nrc::npkg_api::*;
 pub(crate) use nrc::RawNpkgBaseHeader;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-define_kind_error!(@v NpkgCoreError, NpkgCoreErrorKind);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl crate::recipe::ErrorKindCode for NpkgCoreErrorKind {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn kind_code(self) -> &'static str {
+        self.code()
+    }
+}
+pub type NpkgCoreError = crate::recipe::KindError<NpkgCoreErrorKind>;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+trait _Ek<T>: crate::recipe::ToEk<T> + Sized {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn k(self, k: NpkgCoreErrorKind) -> Result<T, NpkgCoreError> {
+        self.ek(k)
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<T, I: crate::recipe::ToEk<T>> _Ek<T> for I {}
 use {
     HssPublicKey as Hpk, HssSignature as Hsg, LmsPublicKey as Pk, LmsSignature as Sg,
     NpkgAuthVerdict as Verd, NpkgContainerFormat as Fmt, NpkgContainerView as Cv,
@@ -15,57 +31,45 @@ use {
     RawNpkgBaseHeader as Hdr, VerifiedHssAudit as Vha, VerifiedLmsSignature as Vls,
 };
 type R<T> = Result<T, Nce>;
-der_c! {
-    @v
-    pub(crate) struct CommonNpkgSlices<'a>(pub [&'a [u8]; 7]);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommonNpkgSlices<'a>(pub [&'a [u8]; 7]);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NpkgCoreAuth<'a> {
+    KeylessBlake3Pin {
+        expected_spec_id: B3,
+        expected_exec_text_blake3: B3,
+        expected_artifact_blake3: O<B3>,
+    },
+    PinnedLmsSignature {
+        pubkey: &'a Pk,
+        signature: &'a Sg,
+    },
+    PinnedHssSignature {
+        pubkey: &'a Hpk,
+        signature: &'a Hsg,
+    },
+    PinnedLmsSignatureV2 {
+        pubkey: &'a Pk,
+        signature: &'a Sg,
+    },
+    PinnedHssSignatureV2 {
+        pubkey: &'a Hpk,
+        signature: &'a Hsg,
+    },
 }
-der_eq! {
-    @v
-    pub enum NpkgCoreAuth<'a> {
-        KeylessBlake3Pin {
-            expected_spec_id: B3,
-            expected_exec_text_blake3: B3,
-            expected_artifact_blake3: O<B3>,
-        },
-        PinnedLmsSignature { pubkey: &'a Pk, signature: &'a Sg },
-        PinnedHssSignature { pubkey: &'a Hpk, signature: &'a Hsg },
-        PinnedLmsSignatureV2 { pubkey: &'a Pk, signature: &'a Sg },
-        PinnedHssSignatureV2 { pubkey: &'a Hpk, signature: &'a Hsg },
-    }
-    pub enum NpkgAuthVerdict {
-        Unauthenticated,
-        KeylessBlake3Pin,
-        LmsVerified(Vls),
-        HssVerified(Vha),
-    }
-    pub struct NpkgStructuralView<'a>(
-        Fmt,
-        Ek,
-        Hdr,
-        CommonNpkgSlices<'a>,
-        V<Sym>,
-        V<Fat<'a>>,
-    );
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NpkgAuthVerdict {
+    Unauthenticated,
+    KeylessBlake3Pin,
+    LmsVerified(Vls),
+    HssVerified(Vha),
 }
-macro_rules! lms_base {
-    (@d [$($b:ident),+] $n:ident { $($f:ident : $t:ty),* $(,)? }) => {
-        der_c! { @v pub struct $n { $(pub $b: B3,)+ $(pub $f: $t,)* } }
-    };
-    (@m [$($b:ident),+] $i:expr, $ty:ident, $dom:expr, [$($xd:ident),*], [$($xt:ident),*], $tail:expr) => {{
-        let $ty { $($b,)+ $($xd,)* $($xt,)* } = $i;
-        build_npkg_lms_msg($dom, &[$($b,)+ $($xd,)*], $tail)
-    }};
-    (@h [$($b:ident),+] $ty:ident, $h:expr, { $($f:ident : $v:expr),* $(,)? }) => {
-        $ty { $($b: $h.$b,)+ $($f: $v,)* }
-    };
-    ($k:ident $($t:tt)*) => {
-        $crate::npkg_core::lms_base! { @$k [
-            spec_id, contract_id, abi_id, artifact_blake3,
-            exec_text_blake3, metadata_blake3, symtab_blake3, witness_blake3
-        ] $($t)* }
-    };
-}
-pub(crate) use lms_base;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpkgStructuralView<'a>(Fmt, Ek, Hdr, CommonNpkgSlices<'a>, V<Sym>, V<Fat<'a>>);
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn canonical_npkg_lms_signing_message(i: &L1) -> V<u8> {
     let m = nrc::encode_npkg_lms_signing_message_v1_core(i);
@@ -76,92 +80,375 @@ pub fn canonical_npkg_lms_signing_message_v2(i: &L2) -> V<u8> {
     let m = nrc::encode_npkg_lms_signing_message_v2_core(i);
     bytes_to_vec(&m)
 }
-sealed_record! {
-    @v
-    pub struct NpkgFlatSymbolEntry(
-        0 ref name: String => str,
-        1 copy exec_offset: u32,
-        2 copy size_bytes: u32,
-        3 copy stack_bound_bytes: u32,
-        4 ref isa: String => str,
-    )
-}
-sealed_record! {
-    @v
-    pub struct NpkgFatSliceRecord<'a>(
-        0 copy isa_profile: Isa,
-        1 copy payload_offset: u64,
-        2 copy payload_size_bytes: u64,
-        3 cref artifact_blake3: B3,
-        4 copy payload_slice: &'a [u8],
-    )
-}
-sealed_record! {
-    @v
-    pub struct NpkgContainerView<'a>(
-        0 cref structure: Sv<'a>,
-        1 cref auth_verdict: Verd,
-    )
-}
-macro_rules! delegate_npkg_common {
-    (@b $ty:ident <$lt:lifetime> $h:tt $s:tt [$($m:ident : $r:ty),+] [$($f:ident),+] [$($sn:ident => $si:literal),*]) => {
-        delegate_getters!(@v $ty<$lt> => $h { $(copy $m: $r,)+ });
-        #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
-        impl<$lt> $ty<$lt> {
-            $(#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)] pub const fn $f(&self) -> &B3 { &self.$h.$f })+
-            $(#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)] pub const fn $sn(&self) -> &$lt [u8] { self.$s.0[$si] })*
-        }
-    };
-    (@f $ty:ident <$lt:lifetime> [$($m:ident : $r:ty),+] [$($f:ident),+] [$($sn:ident => $si:literal),*]) => {
-        delegate_getters!(@v $ty<$lt> => 0 { $(const $m: $r,)+ $(const $f: &B3,)+ $(const $sn: &$lt [u8],)* });
-    };
-    (@call $k:ident $ty:ident <$lt:lifetime> $($p:tt)*) => {
-        $crate::npkg_core::delegate_npkg_common!(@$k $ty<$lt> $($p)*
-            [version: u32, flags: u32, exec_text_off: u64, exec_text_len: u64, payload_off: u64, payload_len: u64]
-            [spec_id, contract_id, abi_id, artifact_blake3, header_blake3, exec_text_blake3]
-            [symtab_slice => 0, metadata_slice => 1, exec_text_slice => 2,
-             payload_slice => 3, witness_slice => 4, approval_slice => 5]
-        );
-    };
-    ($ty:ident <$lt:lifetime> $h:tt $s:tt) => {
-        $crate::npkg_core::delegate_npkg_common!(@call b $ty<$lt> $h $s);
-        delegate_getters!(@v $ty<$lt> => $h { copy total_file_len: u64 });
-    };
-}
-pub(crate) use delegate_npkg_common;
-impl_getters!(@v Sv<'a> {
-    copy format at 0: Fmt,
-    copy elf_kind at 1: Ek,
-    ref symbols at 4: [Sym],
-    ref fat_slices at 5: [Fat<'a>],
-});
-delegate_npkg_common!(Sv<'a> 2 3);
-delegate_npkg_common!(@b Sv<'a> 2 3
-    [symtab_off: u64, symtab_count: u32, metadata_off: u64, metadata_len: u64, witness_off: u64, witness_len: u64, approval_off: u64, approval_len: u64]
-    [symtab_blake3, metadata_blake3, payload_blake3, witness_blake3, approval_blake3]
-    []
-);
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<'a> Sv<'a> {
-    cim!(@v s; pub is_fat_multi_isa() -> B => s.0.is_fat_multi_isa());
-    im! {
-        @v s;
-        pub canonical_lms_signing_message() -> V<u8> => canonical_npkg_lms_signing_message(&s.lms_signing_inputs());
-        pub canonical_lms_signing_message_v2() -> V<u8> => canonical_npkg_lms_signing_message_v2(&s.lms_signing_inputs_v2());
-        pub lms_signing_inputs() -> L1 => lms_base!(h L1, s.2, { layout: s.0.layout_mode() });
-        pub lms_signing_inputs_v2() -> L2 => lms_base!(h L2, s.2, {
-            approval_blake3: s.2.approval_blake3, layout: s.0.layout_mode(), elf_kind: s.1, version: s.2.version,
-        });
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpkgFlatSymbolEntry(String, u32, u32, u32, String);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl NpkgFlatSymbolEntry {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn exec_offset(&self) -> u32 {
+        self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn size_bytes(&self) -> u32 {
+        self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn stack_bound_bytes(&self) -> u32 {
+        self.3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn isa(&self) -> &str {
+        &self.4
     }
 }
-delegate_npkg_common!(@call f Cv<'a>);
-delegate_getters!(@v Cv<'a> => 0 {
-    const format: Fmt,
-    const elf_kind: Ek,
-    const is_fat_multi_isa: B,
-    fn symbols: &[Sym],
-    fn fat_slices: &[Fat<'a>],
-});
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpkgFatSliceRecord<'a>(Isa, u64, u64, B3, &'a [u8]);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<'a> NpkgFatSliceRecord<'a> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn isa_profile(&self) -> Isa {
+        self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn payload_offset(&self) -> u64 {
+        self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn payload_size_bytes(&self) -> u64 {
+        self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn artifact_blake3(&self) -> &B3 {
+        &self.3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn payload_slice(&self) -> &'a [u8] {
+        self.4
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpkgContainerView<'a>(Sv<'a>, Verd);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<'a> NpkgContainerView<'a> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn structure(&self) -> &Sv<'a> {
+        &self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn auth_verdict(&self) -> &Verd {
+        &self.1
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<'a> Sv<'a> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn format(&self) -> Fmt {
+        self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn elf_kind(&self) -> Ek {
+        self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn symbols(&self) -> &[Sym] {
+        &self.4
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn fat_slices(&self) -> &[Fat<'a>] {
+        &self.5
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<'a> Sv<'a> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn version(&self) -> u32 {
+        self.2.version
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn flags(&self) -> u32 {
+        self.2.flags
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn exec_text_off(&self) -> u64 {
+        self.2.exec_text_off
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn exec_text_len(&self) -> u64 {
+        self.2.exec_text_len
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn payload_off(&self) -> u64 {
+        self.2.payload_off
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn payload_len(&self) -> u64 {
+        self.2.payload_len
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn total_file_len(&self) -> u64 {
+        self.2.total_file_len
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<'a> Sv<'a> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn spec_id(&self) -> &B3 {
+        &self.2.spec_id
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn contract_id(&self) -> &B3 {
+        &self.2.contract_id
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn abi_id(&self) -> &B3 {
+        &self.2.abi_id
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn artifact_blake3(&self) -> &B3 {
+        &self.2.artifact_blake3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn header_blake3(&self) -> &B3 {
+        &self.2.header_blake3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn exec_text_blake3(&self) -> &B3 {
+        &self.2.exec_text_blake3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn symtab_slice(&self) -> &'a [u8] {
+        self.3 .0[0]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn metadata_slice(&self) -> &'a [u8] {
+        self.3 .0[1]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn exec_text_slice(&self) -> &'a [u8] {
+        self.3 .0[2]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn payload_slice(&self) -> &'a [u8] {
+        self.3 .0[3]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn witness_slice(&self) -> &'a [u8] {
+        self.3 .0[4]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn approval_slice(&self) -> &'a [u8] {
+        self.3 .0[5]
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<'a> Sv<'a> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn symtab_off(&self) -> u64 {
+        self.2.symtab_off
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn symtab_count(&self) -> u32 {
+        self.2.symtab_count
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn metadata_off(&self) -> u64 {
+        self.2.metadata_off
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn metadata_len(&self) -> u64 {
+        self.2.metadata_len
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn witness_off(&self) -> u64 {
+        self.2.witness_off
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn witness_len(&self) -> u64 {
+        self.2.witness_len
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn approval_off(&self) -> u64 {
+        self.2.approval_off
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn approval_len(&self) -> u64 {
+        self.2.approval_len
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<'a> Sv<'a> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn symtab_blake3(&self) -> &B3 {
+        &self.2.symtab_blake3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn metadata_blake3(&self) -> &B3 {
+        &self.2.metadata_blake3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn payload_blake3(&self) -> &B3 {
+        &self.2.payload_blake3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn witness_blake3(&self) -> &B3 {
+        &self.2.witness_blake3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn approval_blake3(&self) -> &B3 {
+        &self.2.approval_blake3
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<'a> Sv<'a> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn is_fat_multi_isa(&self) -> B {
+        self.0.is_fat_multi_isa()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn canonical_lms_signing_message(&self) -> V<u8> {
+        canonical_npkg_lms_signing_message(&self.lms_signing_inputs())
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn canonical_lms_signing_message_v2(&self) -> V<u8> {
+        canonical_npkg_lms_signing_message_v2(&self.lms_signing_inputs_v2())
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn lms_signing_inputs(&self) -> L1 {
+        L1 {
+            spec_id: self.2.spec_id,
+            contract_id: self.2.contract_id,
+            abi_id: self.2.abi_id,
+            artifact_blake3: self.2.artifact_blake3,
+            exec_text_blake3: self.2.exec_text_blake3,
+            metadata_blake3: self.2.metadata_blake3,
+            symtab_blake3: self.2.symtab_blake3,
+            witness_blake3: self.2.witness_blake3,
+            layout: self.0.layout_mode(),
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn lms_signing_inputs_v2(&self) -> L2 {
+        L2 {
+            spec_id: self.2.spec_id,
+            contract_id: self.2.contract_id,
+            abi_id: self.2.abi_id,
+            artifact_blake3: self.2.artifact_blake3,
+            exec_text_blake3: self.2.exec_text_blake3,
+            metadata_blake3: self.2.metadata_blake3,
+            symtab_blake3: self.2.symtab_blake3,
+            witness_blake3: self.2.witness_blake3,
+            approval_blake3: self.2.approval_blake3,
+            layout: self.0.layout_mode(),
+            elf_kind: self.1,
+            version: self.2.version,
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<'a> Cv<'a> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn version(&self) -> u32 {
+        self.0.version()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn flags(&self) -> u32 {
+        self.0.flags()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn exec_text_off(&self) -> u64 {
+        self.0.exec_text_off()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn exec_text_len(&self) -> u64 {
+        self.0.exec_text_len()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn payload_off(&self) -> u64 {
+        self.0.payload_off()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn payload_len(&self) -> u64 {
+        self.0.payload_len()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn spec_id(&self) -> &B3 {
+        self.0.spec_id()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn contract_id(&self) -> &B3 {
+        self.0.contract_id()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn abi_id(&self) -> &B3 {
+        self.0.abi_id()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn artifact_blake3(&self) -> &B3 {
+        self.0.artifact_blake3()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn header_blake3(&self) -> &B3 {
+        self.0.header_blake3()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn exec_text_blake3(&self) -> &B3 {
+        self.0.exec_text_blake3()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn symtab_slice(&self) -> &'a [u8] {
+        self.0.symtab_slice()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn metadata_slice(&self) -> &'a [u8] {
+        self.0.metadata_slice()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn exec_text_slice(&self) -> &'a [u8] {
+        self.0.exec_text_slice()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn payload_slice(&self) -> &'a [u8] {
+        self.0.payload_slice()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn witness_slice(&self) -> &'a [u8] {
+        self.0.witness_slice()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn approval_slice(&self) -> &'a [u8] {
+        self.0.approval_slice()
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<'a> Cv<'a> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn format(&self) -> Fmt {
+        self.0.format()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn elf_kind(&self) -> Ek {
+        self.0.elf_kind()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn is_fat_multi_isa(&self) -> B {
+        self.0.is_fat_multi_isa()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn symbols(&self) -> &[Sym] {
+        self.0.symbols()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn fat_slices(&self) -> &[Fat<'a>] {
+        self.0.fat_slices()
+    }
+}
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) fn parse_npkg_base_header(b: &[u8]) -> Result<Hdr, K> {
     nrc::parse_npkg_base_header_core(b)
@@ -290,10 +577,9 @@ pub fn verify_npkg_structural_bytes<'a>(b: &'a [u8]) -> R<Sv<'a>> {
         Ok(x) => x,
         Err(k) => return Err(Nce::ke(k)),
     };
-    ck!(
-        w.header_digest_verified() && w.zero_gaps_verified(),
-        K::HeaderHashMismatch
-    );
+    if !(w.header_digest_verified() && w.zero_gaps_verified()) {
+        return Err(crate::recipe::ErrKey::ke(K::HeaderHashMismatch));
+    }
     let _blen = b.len();
     let sp = w.section_spans();
     #[cfg(verus_keep_ghost)]

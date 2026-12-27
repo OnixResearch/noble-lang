@@ -19,7 +19,6 @@ use noble_pcc_elf_core::tcb_parsers::{
     optb_dag_env_core::*,
 };
 pub(crate) mod t {
-    pub(crate) use super::{der_c, der_eq, im};
     pub use super::{
         ExportDag as Dag, ExportDecl as Ed, ExportDeclDetail as DD, ExportDeclKind as Ek,
         ExportExpr as Ex, ExportLevel as El, ExportLit as Elit, ExportRecRule as Rr,
@@ -44,30 +43,6 @@ use vstd::prelude::*;
 /// Verus opt-in protocol for every shared item macro: a leading `@v` marker emits
 /// `#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]` on each generated item; the
 /// internal `@m <meta>;` arm carries the attribute (`cfg_attr(any(), ..)` is the inert form).
-macro_rules! der_eq {
-    (@m $m:meta; $($i:item)*) => { $(#[$m] #[derive(Clone, Debug, PartialEq, Eq)] $i)* };
-    (@v $($i:item)*) => { $(#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)] #[derive(Clone, Debug, PartialEq, Eq)] $i)* };
-    ($($i:item)*) => { $(#[derive(Clone, Debug, PartialEq, Eq)] $i)* };
-}
-macro_rules! der_c {
-    (@m $m:meta; $($i:item)*) => { $(#[$m] #[derive(Clone, Copy, Debug, PartialEq, Eq)] $i)* };
-    (@v $($i:item)*) => { $(#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] $i)* };
-    ($($i:item)*) => { $(#[derive(Clone, Copy, Debug, PartialEq, Eq)] $i)* };
-}
-macro_rules! im {
-    (@m $m:meta; $s:ident; $($p:vis $f:ident ($($a:ident : $t:ty),*) $(-> $r:ty)? => $b:expr);+ $(;)?) => {
-        $(#[$m] $p fn $f(&self $(, $a: $t)*) $(-> $r)? { let $s = self; $b })+
-    };
-    (@m $m:meta; mut $s:ident; $($p:vis $f:ident ($($a:ident : $t:ty),*) $(-> $r:ty)? => $b:expr);+ $(;)?) => {
-        $(#[$m] $p fn $f(&mut self $(, $a: $t)*) $(-> $r)? { let $s = self; $b })+
-    };
-    (@m $m:meta; val $s:ident; $($p:vis $f:ident ($($a:ident : $t:ty),*) $(-> $r:ty)? => $b:expr);+ $(;)?) => {
-        $(#[$m] $p fn $f(self $(, $a: $t)*) $(-> $r)? { let $s = self; $b })+
-    };
-    (@v $($x:tt)*) => { $crate::option_b_dag::im!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
-    ($($x:tt)*) => { $crate::option_b_dag::im!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
-}
-pub(crate) use {der_c, der_eq, im};
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ops;
@@ -75,11 +50,14 @@ pub struct Ops;
 // `core::str::from_utf8` (and `#![forbid(unsafe_code)]` forbids `str::from_utf8_unchecked`).
 // Callers still verify end-to-end against `noble_pcc_elf_core`'s verified `CoreStrOps` trait.
 impl dce::CoreStrOps<String> for Ops {
-    im! {
-        _o;
-        s_new() -> String => String::new();
-        s_from_utf8(bs: &[u8]) -> O<String> => String::from_utf8(bs.to_vec()).ok();
-        s_clone(s: &String) -> String => s.clone();
+    fn s_new(&self) -> String {
+        String::new()
+    }
+    fn s_from_utf8(&self, bs: &[u8]) -> O<String> {
+        String::from_utf8(bs.to_vec()).ok()
+    }
+    fn s_clone(&self, s: &String) -> String {
+        s.clone()
     }
     fn s_as_str<'a>(&self, s: &'a String) -> &'a str {
         s
@@ -87,14 +65,29 @@ impl dce::CoreStrOps<String> for Ops {
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<T> dce::CoreVecOps<V<T>, T> for Ops {
-    im! {
-        @v _o;
-        v_new() -> V<T> => V::new();
-        v_with_cap(c: U) -> V<T> => V::with_capacity(c);
-        v_len(v: &V<T>) -> U => v.len();
-        v_push(v: &mut V<T>, x: T) => v.push(x);
-        v_pop(v: &mut V<T>) -> O<T> => v.pop();
-        v_truncate(v: &mut V<T>, n: U) => v.truncate(n);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn v_new(&self) -> V<T> {
+        V::new()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn v_with_cap(&self, c: U) -> V<T> {
+        V::with_capacity(c)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn v_len(&self, v: &V<T>) -> U {
+        v.len()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn v_push(&self, v: &mut V<T>, x: T) {
+        v.push(x)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn v_pop(&self, v: &mut V<T>) -> O<T> {
+        v.pop()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn v_truncate(&self, v: &mut V<T>, n: U) {
+        v.truncate(n)
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn v_slice<'a>(&self, v: &'a V<T>) -> &'a [T] {
@@ -108,13 +101,20 @@ impl<T> dce::CoreVecOps<V<T>, T> for Ops {
 // NOTE: `CoreMapOps` is unannotated solely because `vstd::std_specs::btree` lacks `BTreeMap::get_mut`.
 // Callers still verify end-to-end against `noble_pcc_elf_core`'s verified `CoreMapOps` trait.
 impl<K: core::cmp::Ord, V_> dce::CoreMapOps<M<K, V_>, K, V_> for Ops {
-    im! {
-        _o;
-        m_new() -> M<K, V_> => M::new();
-        m_len(m: &M<K, V_>) -> U => m.len();
-        m_contains(m: &M<K, V_>, k: &K) -> B => m.contains_key(k);
-        m_insert_fresh(m: &mut M<K, V_>, k: K, v: V_) -> B => m.insert(k, v).is_none();
-        m_insert(m: &mut M<K, V_>, k: K, v: V_) => { m.insert(k, v); };
+    fn m_new(&self) -> M<K, V_> {
+        M::new()
+    }
+    fn m_len(&self, m: &M<K, V_>) -> U {
+        m.len()
+    }
+    fn m_contains(&self, m: &M<K, V_>, k: &K) -> B {
+        m.contains_key(k)
+    }
+    fn m_insert_fresh(&self, m: &mut M<K, V_>, k: K, v: V_) -> B {
+        m.insert(k, v).is_none()
+    }
+    fn m_insert(&self, m: &mut M<K, V_>, k: K, v: V_) {
+        let _ = m.insert(k, v);
     }
     fn m_get<'a>(&self, m: &'a M<K, V_>, k: &K) -> O<&'a V_> {
         m.get(k)
@@ -125,12 +125,21 @@ impl<K: core::cmp::Ord, V_> dce::CoreMapOps<M<K, V_>, K, V_> for Ops {
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<T: core::cmp::Ord> dce::CoreSetOps<S<T>, T> for Ops {
-    im! {
-        @v _o;
-        t_new() -> S<T> => S::new();
-        t_contains(s: &S<T>, v: &T) -> B => s.contains(v);
-        t_insert(s: &mut S<T>, v: T) -> B => s.insert(v);
-        t_remove(s: &mut S<T>, v: &T) -> B => s.remove(v);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn t_new(&self) -> S<T> {
+        S::new()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn t_contains(&self, s: &S<T>, v: &T) -> B {
+        s.contains(v)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn t_insert(&self, s: &mut S<T>, v: T) -> B {
+        s.insert(v)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn t_remove(&self, s: &mut S<T>, v: &T) -> B {
+        s.remove(v)
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -200,7 +209,30 @@ impl dce::CoreDagHasher for H {
     fn h_dom(d: &str) -> Self {
         Self::dom(d)
     }
-    im!(@v mut h; h_bytes(b: &[u8]) => { h.u(b); }; h_bool(v: B) => { h.fl(v); }; h_cstr(s: &str) => { h.cs(s); }; h_u64(v: u64) => { h.u64(v); });
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn h_bytes(&mut self, b: &[u8]) {
+        {
+            self.u(b);
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn h_bool(&mut self, v: B) {
+        {
+            self.fl(v);
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn h_cstr(&mut self, s: &str) {
+        {
+            self.cs(s);
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn h_u64(&mut self, v: u64) {
+        {
+            self.u64(v);
+        }
+    }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn h_fin(&self) -> B3 {
         self.fin()
@@ -236,21 +268,60 @@ pub(crate) trait DeclDetailExt<E> {
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<E> DeclDetailExt<E> for DeclDetail<E> {
-    im! {
-        @v d;
-        as_ind() -> O<(u64, &[u32], &[u32], u64)> => dce::dag_detail_as_ind(&Ops, d);
-        as_rec() -> O<(&[u32], u64, &[RecRule<E>])> => dce::dag_detail_as_rec(&Ops, d);
-        as_core() -> DagDetailRef<'_> => dce::dag_detail_as_core(&Ops, d);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn as_ind(&self) -> O<(u64, &[u32], &[u32], u64)> {
+        dce::dag_detail_as_ind(&Ops, self)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn as_rec(&self) -> O<(&[u32], u64, &[RecRule<E>])> {
+        dce::dag_detail_as_rec(&Ops, self)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn as_core(&self) -> DagDetailRef<'_> {
+        dce::dag_detail_as_core(&Ops, self)
     }
 }
-der_eq! {
-    @v pub enum ExportExpr {
-        BVar(u64), Sort(u64), Const { name: u32, us: V6 }, App { fn_expr: u64, arg_expr: u64 },
-        Lam { binder_name: u32, binder_info: Bi, ty: u64, body: u64 },
-        ForallE { binder_name: u32, binder_info: Bi, ty: u64, body: u64 },
-        LetE { decl_name: u32, ty: u64, val: u64, body: u64, nondep: B },
-        Lit(Elit), Proj { type_name: u32, idx: u64, struct_expr: u64 }, MData { inner: u64 },
-    }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportExpr {
+    BVar(u64),
+    Sort(u64),
+    Const {
+        name: u32,
+        us: V6,
+    },
+    App {
+        fn_expr: u64,
+        arg_expr: u64,
+    },
+    Lam {
+        binder_name: u32,
+        binder_info: Bi,
+        ty: u64,
+        body: u64,
+    },
+    ForallE {
+        binder_name: u32,
+        binder_info: Bi,
+        ty: u64,
+        body: u64,
+    },
+    LetE {
+        decl_name: u32,
+        ty: u64,
+        val: u64,
+        body: u64,
+        nondep: B,
+    },
+    Lit(Elit),
+    Proj {
+        type_name: u32,
+        idx: u64,
+        struct_expr: u64,
+    },
+    MData {
+        inner: u64,
+    },
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, PartialEq, Eq)]
@@ -309,6 +380,17 @@ pub enum OptionBNoStdExprAst {
     StrVal(String),
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) fn s_from_utf8_ops<O: dce::CoreStrOps<String>>(ops: &O, bs: &[u8]) -> Option<String> {
+    ops.s_from_utf8(bs)
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl crate::recipe::MapElem<Lvl> for Lvl {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn map_elem(&self) -> Lvl {
+        self.clone_lvl()
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl OptionBNoStdExprAst {
     #[cfg_attr(verus_keep_ghost, verus_spec(decreases self))]
     pub(crate) fn clone_ast(&self) -> Self {
@@ -316,16 +398,7 @@ impl OptionBNoStdExprAst {
             Self::BVar(v) => Self::BVar(*v),
             Self::Sort(v) => Self::Sort(*v),
             Self::Const(s) => Self::Const(s.clone()),
-            Self::ConstLevels(s, ls) => {
-                let mut out: V<Lvl> = V::with_capacity(ls.len());
-                let mut i: U = 0;
-                #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= ls@.len(), decreases ls@.len() - i))]
-                while i < ls.len() {
-                    out.push(ls[i].clone_lvl());
-                    i = i + 1;
-                }
-                Self::ConstLevels(s.clone(), out)
-            }
+            Self::ConstLevels(s, ls) => Self::ConstLevels(s.clone(), crate::recipe::map_slice(ls)),
             Self::App(a, b) => Self::App(Box::new(a.clone_ast()), Box::new(b.clone_ast())),
             Self::Lam { ty, body } => Self::Lam {
                 ty: Box::new(ty.clone_ast()),
@@ -362,7 +435,12 @@ impl Clone for OptionBNoStdExprAst {
 pub type ExportRecRule = RecRule<u64>;
 pub type ExportDecl = Decl<u64>;
 pub type ExportDeclDetail = DeclDetail<u64>;
-define_coded_error!(@v OptionBNoStdError, fn oerr);
+pub type OptionBNoStdError = crate::recipe::CodedError<6>;
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn oerr(c: &'static str, m: impl Into<crate::recipe::String>) -> OptionBNoStdError {
+    OptionBNoStdError::new(c, m)
+}
 use {
     AxiomPinnedExportDag as Apd, BinderInfo as Bi, ByteListLayout as Bl,
     ExportDeclDigestCtx as Ctx, ExportNameArena as Na, OptionBDagCoreError as Oce,
@@ -521,7 +599,18 @@ fn dsegs<'a>(xs: &[Seg<'a>]) -> V<dce::DagSegElem<'a>> {
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl dce::DagHashSink for H {
-    im!(@v mut h; hs_bytes(bs: &[u8]) => { h.u(bs); }; hs_u64(v: u64) => { h.u64(v); });
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn hs_bytes(&mut self, bs: &[u8]) {
+        {
+            self.u(bs);
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn hs_u64(&mut self, v: u64) {
+        {
+            self.u64(v);
+        }
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) fn seg_fmt<'a>(segs: &[Seg<'a>]) -> String {
@@ -554,23 +643,20 @@ impl Na {
     pub fn new_root() -> Self {
         Self(CoreNa::new_root(Ops))
     }
-    im! {
-        @v a;
-        pub cmp_names(x: u32, y: u32) -> Ord => {
-            let c = a.0.cmp_names_i8(x, y);
-            if c < 0 {
-                Ord::Less
-            } else if c > 0 {
-                Ord::Greater
-            } else {
-                Ord::Equal
-            }
-        };
-        pub(crate) hash_h(c: u32, h: &mut H) => {
-            let w = a.0.wire_vec(c);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn cmp_names(&self, x: u32, y: u32) -> Ord {
+        crate::recipe::i8_to_ord(self.0.cmp_names_i8(x, y))
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(crate) fn hash_h(&self, c: u32, h: &mut H) {
+        {
+            let w = self.0.wire_vec(c);
             h.u(w.as_slice());
-        };
-        pub wire_bytes(c: u32) -> V<u8> => a.0.wire_vec(c);
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn wire_bytes(&self, c: u32) -> V<u8> {
+        self.0.wire_vec(c)
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -663,19 +749,49 @@ pub(crate) trait EV {
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<E: EV + ?Sized> EV for &E {
-    im! {
-        @v w;
-        lv(id: u64) -> O<El> => (**w).lv(id);
-        ex(id: u64) -> O<&Ex> => (**w).ex(id);
-        dc(n: u32) -> O<&Ed> => (**w).dc(n);
-        sb(n: u32) -> O<&[u32]> => (**w).sb(n);
-        nm(n: u32, e: &str) -> B => (**w).nm(n, e);
-        lk(d: &str) -> O<u32> => (**w).lk(d);
-        dp(n: u32) -> String => (**w).dp(n);
-        hn(n: u32, h: &mut H) => (**w).hn(n, h);
-        cn(a: u32, b: u32) -> Ord => (**w).cn(a, b);
-        ed(id: u64) -> O<B3> => (**w).ed(id);
-        ln(id: u64, e: u64) -> B => (**w).ln(id, e);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn lv(&self, id: u64) -> O<El> {
+        (**self).lv(id)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ex(&self, id: u64) -> O<&Ex> {
+        (**self).ex(id)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dc(&self, n: u32) -> O<&Ed> {
+        (**self).dc(n)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn sb(&self, n: u32) -> O<&[u32]> {
+        (**self).sb(n)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn nm(&self, n: u32, e: &str) -> B {
+        (**self).nm(n, e)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn lk(&self, d: &str) -> O<u32> {
+        (**self).lk(d)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dp(&self, n: u32) -> String {
+        (**self).dp(n)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn hn(&self, n: u32, h: &mut H) {
+        (**self).hn(n, h)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn cn(&self, a: u32, b: u32) -> Ord {
+        (**self).cn(a, b)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ed(&self, id: u64) -> O<B3> {
+        (**self).ed(id)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ln(&self, id: u64, e: u64) -> B {
+        (**self).ln(id, e)
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -683,46 +799,82 @@ impl<E: EV + ?Sized> EV for &E {
 pub(crate) struct Ew<E>(pub(crate) E);
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<E: EV> dce::CoreDagEnvHost<H, String> for Ew<E> {
-    im! {
-        @v w;
-        env_lv(id: u64) -> O<El> => w.0.lv(id);
-        env_ex_ref(id: u64) -> O<DagExprRef<'_>> => match w.0.ex(id) {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_lv(&self, id: u64) -> O<El> {
+        self.0.lv(id)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_ex_ref(&self, id: u64) -> O<DagExprRef<'_>> {
+        match self.0.ex(id) {
             Some(ex) => Some(ex.as_ref()),
             None => None,
-        };
-        env_dc_meta(nm: u32) -> O<dce::CoreDeclMeta<'_>> => match w.0.dc(nm) {
-            Some(d) => Some((d.kind, d.type_expr, d.value_expr, d.level_params.as_slice(), d.detail.as_core())),
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_dc_meta(&self, nm: u32) -> O<dce::CoreDeclMeta<'_>> {
+        match self.0.dc(nm) {
+            Some(d) => Some((
+                d.kind,
+                d.type_expr,
+                d.value_expr,
+                d.level_params.as_slice(),
+                d.detail.as_core(),
+            )),
             None => None,
-        };
-        env_dc_rec_rule_len(nm: u32) -> O<U> => match w.0.dc(nm) {
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_dc_rec_rule_len(&self, nm: u32) -> O<U> {
+        match self.0.dc(nm) {
             Some(d) => match d.detail.as_rec() {
                 Some(r) => Some(r.2.len()),
                 None => None,
             },
             None => None,
-        };
-        env_dc_rec_rule_at(nm: u32, idx: U) -> O<dce::DagRecRuleCore> => match w.0.dc(nm) {
-            Some(d) => match d.detail.as_rec() {
-                Some(rec) => {
-                    if idx < rec.2.len() {
-                        let r = &rec.2[idx];
-                        Some(dce::DagRecRuleCore { ctor: r.ctor, nfields: r.nfields, rhs: r.rhs })
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            },
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_dc_rec_rule_at(&self, nm: u32, idx: U) -> O<dce::DagRecRuleCore> {
+        match self.0.dc(nm) {
+            Some(d) => rec_rule_core_at(&d.detail, idx),
             None => None,
-        };
-        env_sb(nm: u32) -> O<&[u32]> => w.0.sb(nm);
-        env_nm(nm: u32, e: &str) -> B => w.0.nm(nm, e);
-        env_lk(d: &str) -> O<u32> => w.0.lk(d);
-        env_dp(nm: u32) -> String => w.0.dp(nm);
-        env_hn(nm: u32, h: &mut H) => w.0.hn(nm, h);
-        env_cn_i8(a: u32, b: u32) -> i8 => match w.0.cn(a, b) { Ord::Less => -1, Ord::Equal => 0, Ord::Greater => 1 };
-        env_ed(id: u64) -> O<B3> => w.0.ed(id);
-        env_ln(id: u64, e: u64) -> B => w.0.ln(id, e);
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_sb(&self, nm: u32) -> O<&[u32]> {
+        self.0.sb(nm)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_nm(&self, nm: u32, e: &str) -> B {
+        self.0.nm(nm, e)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_lk(&self, d: &str) -> O<u32> {
+        self.0.lk(d)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_dp(&self, nm: u32) -> String {
+        self.0.dp(nm)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_hn(&self, nm: u32, h: &mut H) {
+        self.0.hn(nm, h)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_cn_i8(&self, a: u32, b: u32) -> i8 {
+        match self.0.cn(a, b) {
+            Ord::Less => -1,
+            Ord::Equal => 0,
+            Ord::Greater => 1,
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_ed(&self, id: u64) -> O<B3> {
+        self.0.ed(id)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn env_ln(&self, id: u64, e: u64) -> B {
+        self.0.ln(id, e)
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -745,43 +897,91 @@ pub(crate) fn val_ind_blk(ds: &M<u32, Ed>, bt: &[u32], bm: &[u32]) -> Result<(),
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+fn rec_rule_core_at(det: &DD, idx: U) -> O<dce::DagRecRuleCore> {
+    match det.as_rec() {
+        Some(rec) => {
+            if idx < rec.2.len() {
+                let r = &rec.2[idx];
+                Some(dce::DagRecRuleCore {
+                    ctor: r.ctor,
+                    nfields: r.nfields,
+                    rhs: r.rhs,
+                })
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn reborrow_deps<'b>(deps: &'b mut O<&mut S3>) -> O<&'b mut S3> {
+    match deps {
+        Some(r) => Some(&mut **r),
+        None => None,
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) struct RrView<'a>(pub(crate) &'a DD);
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl dce::CoreRecRuleView for RrView<'_> {
-    im! {
-        @v r;
-        rr_len() -> O<U> => match r.0.as_rec() {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn rr_len(&self) -> O<U> {
+        match self.0.as_rec() {
             Some(x) => Some(x.2.len()),
             None => None,
-        };
-        rr_at(idx: U) -> O<dce::DagRecRuleCore> => match r.0.as_rec() {
-            Some(x) => {
-                if idx < x.2.len() {
-                    let y = &x.2[idx];
-                    Some(dce::DagRecRuleCore { ctor: y.ctor, nfields: y.nfields, rhs: y.rhs })
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn rr_at(&self, idx: U) -> O<dce::DagRecRuleCore> {
+        rec_rule_core_at(self.0, idx)
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl EV for Dag {
-    im! {
-        @v s;
-        lv(id: u64) -> O<El> => s.get_level(id);
-        ex(id: u64) -> O<&Ex> => s.get_expr(id);
-        dc(n: u32) -> O<&Ed> => s.get_decl(n);
-        sb(n: u32) -> O<&[u32]> => s.inductive_siblings(n);
-        nm(n: u32, e: &str) -> B => s.0.matches_dotted_str(n, e);
-        lk(d: &str) -> O<u32> => s.0.lookup_dotted(d);
-        dp(n: u32) -> String => s.0.display(n);
-        hn(n: u32, h: &mut H) => s.0.hash_h(n, h);
-        cn(a: u32, b: u32) -> Ord => s.0.cmp_names(a, b);
-        ed(id: u64) -> O<B3> => s.1.expr_digest(id);
-        ln(id: u64, e: u64) -> B => s.level_nat_val(id) == Some(e);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn lv(&self, id: u64) -> O<El> {
+        self.get_level(id)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ex(&self, id: u64) -> O<&Ex> {
+        self.get_expr(id)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dc(&self, n: u32) -> O<&Ed> {
+        self.get_decl(n)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn sb(&self, n: u32) -> O<&[u32]> {
+        self.inductive_siblings(n)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn nm(&self, n: u32, e: &str) -> B {
+        self.0.matches_dotted_str(n, e)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn lk(&self, d: &str) -> O<u32> {
+        self.0.lookup_dotted(d)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dp(&self, n: u32) -> String {
+        self.0.display(n)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn hn(&self, n: u32, h: &mut H) {
+        self.0.hash_h(n, h)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn cn(&self, a: u32, b: u32) -> Ord {
+        self.0.cmp_names(a, b)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ed(&self, id: u64) -> O<B3> {
+        self.1.expr_digest(id)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ln(&self, id: u64, e: u64) -> B {
+        self.level_nat_val(id) == Some(e)
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -797,33 +997,71 @@ impl<'a, E: EV + ?Sized> DH<'a, E> {
     pub(crate) fn new(env: &'a E, h: H, lm: &'a mut DMap, em: &'a mut DMap) -> Self {
         Self(env, h, lm, em)
     }
-    im! {
-        @v mut s;
-        pub(crate) hm() -> &mut H => &mut s.1;
-        pub(crate) u64(v: u64) => { s.1.u64(v); };
-        pub(crate) names(ids: &[u32]) => dce::dag_dh_names_core_ops(&Ew(s.0), &mut s.1, ids);
-        pub(crate) expr(id: u64, deps: &mut O<&mut S3>) -> R => {
-            let d = match deps { Some(r) => Some(&mut **r), None => None };
-            Ok(Bdl::dh_expr(&Ops, &Ew(s.0), &mut s.1, s.2, s.3, id, d)?)
-        };
-        pub(crate) opt_expr(v: O<u64>, deps: &mut O<&mut S3>) -> R => {
-            let d = match deps { Some(r) => Some(&mut **r), None => None };
-            Ok(Bdl::dh_opt_expr(&Ops, &Ew(s.0), &mut s.1, s.2, s.3, v, d)?)
-        };
-        pub(crate) header(dom: &str, id: u32, _d: &Ed, deps: &mut O<&mut S3>) -> R => {
-            let d = match deps { Some(r) => Some(&mut **r), None => None };
-            Ok(Bdl::dh_header(&Ops, &Ew(s.0), &mut s.1, s.2, s.3, dom, id, d)?)
-        };
-        pub(crate) full(dom: &str, id: u32, d: &Ed, mode: Dhm) -> R => {
-            s.header(dom, id, d, &mut None)?; s.detail(&d.detail, mode, &mut None)
-        };
-        pub(crate) detail(det: &DD, mode: Dhm, deps: &mut O<&mut S3>) -> R => {
-            let d = match deps { Some(r) => Some(&mut **r), None => None };
-            Ok(Bdl::dh_detail(
-                &Ops, &Ew(s.0), &mut s.1, s.2, s.3, det.as_core(), &RrView(det), mode,
-                d,
-            )?)
-        };
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(crate) fn hm(&mut self) -> &mut H {
+        &mut self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(crate) fn u64(&mut self, v: u64) {
+        {
+            self.1.u64(v);
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(crate) fn names(&mut self, ids: &[u32]) {
+        dce::dag_dh_names_core_ops(&Ew(self.0), &mut self.1, ids)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(crate) fn expr(&mut self, id: u64, deps: &mut O<&mut S3>) -> R {
+        Ok(Bdl::dh_expr(
+            &Ops,
+            &Ew(self.0),
+            &mut self.1,
+            self.2,
+            self.3,
+            id,
+            reborrow_deps(deps),
+        )?)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(crate) fn opt_expr(&mut self, v: O<u64>, deps: &mut O<&mut S3>) -> R {
+        self.1.fl(v.is_some());
+        match v {
+            Some(id) => self.expr(id, deps),
+            None => Ok(()),
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(crate) fn header(&mut self, dom: &str, id: u32, _d: &Ed, deps: &mut O<&mut S3>) -> R {
+        Ok(Bdl::dh_header(
+            &Ops,
+            &Ew(self.0),
+            &mut self.1,
+            self.2,
+            self.3,
+            dom,
+            id,
+            reborrow_deps(deps),
+        )?)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(crate) fn full(&mut self, dom: &str, id: u32, d: &Ed, mode: Dhm) -> R {
+        self.header(dom, id, d, &mut None)?;
+        self.detail(&d.detail, mode, &mut None)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(crate) fn detail(&mut self, det: &DD, mode: Dhm, deps: &mut O<&mut S3>) -> R {
+        Ok(Bdl::dh_detail(
+            &Ops,
+            &Ew(self.0),
+            &mut self.1,
+            self.2,
+            self.3,
+            det.as_core(),
+            &RrView(det),
+            mode,
+            reborrow_deps(deps),
+        )?)
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub(crate) fn finish(self) -> B3 {
@@ -841,25 +1079,76 @@ pub(crate) fn tdig_fresh<E: EV + ?Sized>(
     Ok(Bdl::tdig_fresh(&Ops, &Ew(e), id, ctx, d, det)?)
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-struct ExFac;
+pub(crate) struct ExFac;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl dce::CoreDagExprFactory<String, Ex, V6, V<Rr>> for ExFac {
-    im! {
-        @v _f;
-        ef_bvar(v: u64) -> Ex => Ex::BVar(v);
-        ef_sort(l: u64) -> Ex => Ex::Sort(l);
-        ef_const(name: u32, us: V6) -> Ex => Ex::Const { name, us };
-        ef_app(fn_expr: u64, arg_expr: u64) -> Ex => Ex::App { fn_expr, arg_expr };
-        ef_mdata(inner: u64) -> Ex => Ex::MData { inner };
-        ef_proj(type_name: u32, idx: u64, struct_expr: u64) -> Ex => Ex::Proj { type_name, idx, struct_expr };
-        ef_binder(k: u8, n: u32, bi: Bi, ty: u64, val: u64, body: u64, nondep: B) -> Ex => match k {
-            0 => Ex::Lam { binder_name: n, binder_info: bi, ty, body },
-            1 => Ex::ForallE { binder_name: n, binder_info: bi, ty, body },
-            _ => Ex::LetE { decl_name: n, ty, val, body, nondep },
-        };
-        ef_lit(is_s: B, sv: String) -> Ex => Ex::Lit(if is_s { Elit::StrVal(sv) } else { Elit::NatVal(sv) });
-        ef_new_rules() -> V<Rr> => V::new();
-        ef_push_rule(rs: &mut V<Rr>, ctor: u32, nfields: u64, rhs: u64) => rs.push(Rr { ctor, nfields, rhs });
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ef_bvar(&self, v: u64) -> Ex {
+        Ex::BVar(v)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ef_sort(&self, l: u64) -> Ex {
+        Ex::Sort(l)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ef_const(&self, name: u32, us: V6) -> Ex {
+        Ex::Const { name, us }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ef_app(&self, fn_expr: u64, arg_expr: u64) -> Ex {
+        Ex::App { fn_expr, arg_expr }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ef_mdata(&self, inner: u64) -> Ex {
+        Ex::MData { inner }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ef_proj(&self, type_name: u32, idx: u64, struct_expr: u64) -> Ex {
+        Ex::Proj {
+            type_name,
+            idx,
+            struct_expr,
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ef_binder(&self, k: u8, n: u32, bi: Bi, ty: u64, val: u64, body: u64, nondep: B) -> Ex {
+        match k {
+            0 => Ex::Lam {
+                binder_name: n,
+                binder_info: bi,
+                ty,
+                body,
+            },
+            1 => Ex::ForallE {
+                binder_name: n,
+                binder_info: bi,
+                ty,
+                body,
+            },
+            _ => Ex::LetE {
+                decl_name: n,
+                ty,
+                val,
+                body,
+                nondep,
+            },
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ef_lit(&self, is_s: B, sv: String) -> Ex {
+        Ex::Lit(if is_s {
+            Elit::StrVal(sv)
+        } else {
+            Elit::NatVal(sv)
+        })
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ef_new_rules(&self) -> V<Rr> {
+        V::new()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ef_push_rule(&self, rs: &mut V<Rr>, ctor: u32, nfields: u64, rhs: u64) {
+        rs.push(Rr { ctor, nfields, rhs })
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn ef_as_ref<'a>(&self, e: &'a Ex) -> DagExprRef<'a> {
@@ -870,23 +1159,26 @@ impl dce::CoreDagExprFactory<String, Ex, V6, V<Rr>> for ExFac {
 struct Af<'a>(&'a Dag, &'a [String]);
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl dce::CoreAuditFlagsHost for Af<'_> {
-    im! {
-        @v a;
-        af_in_protected_ns(did: u32) -> B => {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn af_in_protected_ns(&self, did: u32) -> B {
+        {
             let mut i: U = 0;
             #[cfg_attr(verus_keep_ghost, verus_spec(
-                invariant i <= a.1.len(),
-                decreases a.1.len() - i,
+                invariant i <= self.1.len(),
+                decreases self.1.len() - i,
             ))]
-            while i < a.1.len() {
-                if a.0.0.in_protected_namespace(did, a.1[i].as_str()) {
+            while i < self.1.len() {
+                if self.0 .0.in_protected_namespace(did, self.1[i].as_str()) {
                     return true;
                 }
                 i = i + 1;
             }
             false
-        };
-        af_is_pinned_nested(nm: u32) -> B => a.0.is_pinned_lean435_nested_decl(nm);
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn af_is_pinned_nested(&self, nm: u32) -> B {
+        self.0.is_pinned_lean435_nested_decl(nm)
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -942,32 +1234,76 @@ impl Dag {
     pub const fn names(&self) -> &Na {
         &self.0
     }
-    im! {
-        @v s;
-        pub strip_mdata_id(id: u64) -> R<u64> => Ok(smdata(s, id));
-        pub get_decl_by_str(n: &str) -> O<&Ed> => match s.lk(n) {
-            Some(k) => s.get_decl(k),
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn strip_mdata_id(&self, id: u64) -> R<u64> {
+        Ok(smdata(self, id))
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn get_decl_by_str(&self, n: &str) -> O<&Ed> {
+        match self.lk(n) {
+            Some(k) => self.get_decl(k),
             None => None,
-        };
-        pub expr_merkle_digest(id: u64) -> R<B3> => p(s.ed(id));
-        pub expr_references_const(r: u64, t: &str) -> R<B> => Ok(Bdl::expr_references_const(&Ops, &Ew(s), r, t)?);
-        pub decode_bytes_def_with_base(def: &str, l: Bl, auth: &S3) -> R<V<u8>> => Ok(Bdl::dec_bytes_def(&Ops, &Ew(s), auth, def, l)?);
-        pub collect_expr_deps_public(r: u64, out: &mut S3) -> R => cdeps(s, r, false, out);
-        pub verify_exact_ast_public(id: u64, exp: &Ast, ec: &'static str) -> R => vast(s, id, exp, ec, 0);
-        pub decode_bytes_expr_public(r: u64, l: Bl, auth: &S3) -> R<V<u8>> => Ok(Bdl::dec_bytes_set(&Ops, &Ew(s), auth, None, r, l)?);
-        pub compute_transitive_decl_digest_with_detail(n: u32, ctx: &mut Ctx, d: U) -> R<(B3, B)> => tdig_fresh(s, n, ctx, d, true);
-        pub compute_transitive_decl_digest(n: &str) -> R<B3> => Ok(Bdl::tdig_by_name(&Ops, &Ew(s), n)?);
-        pub(crate) is_pinned_lean435_nested_decl(id: u32) -> B => match s.get_decl(id) {
-            Some(d) => Bdl::is_pinned_nested(&Ops, &Ew(s), &RrView(&d.detail), id),
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn expr_merkle_digest(&self, id: u64) -> R<B3> {
+        p(self.ed(id))
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn expr_references_const(&self, r: u64, t: &str) -> R<B> {
+        Ok(Bdl::expr_references_const(&Ops, &Ew(self), r, t)?)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn decode_bytes_def_with_base(&self, def: &str, l: Bl, auth: &S3) -> R<V<u8>> {
+        Ok(Bdl::dec_bytes_def(&Ops, &Ew(self), auth, def, l)?)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn collect_expr_deps_public(&self, r: u64, out: &mut S3) -> R {
+        cdeps(self, r, false, out)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn verify_exact_ast_public(&self, id: u64, exp: &Ast, ec: &'static str) -> R {
+        vast(self, id, exp, ec, 0)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn decode_bytes_expr_public(&self, r: u64, l: Bl, auth: &S3) -> R<V<u8>> {
+        Ok(Bdl::dec_bytes_set(&Ops, &Ew(self), auth, None, r, l)?)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn compute_transitive_decl_digest_with_detail(
+        &self,
+        n: u32,
+        ctx: &mut Ctx,
+        d: U,
+    ) -> R<(B3, B)> {
+        tdig_fresh(self, n, ctx, d, true)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn compute_transitive_decl_digest(&self, n: &str) -> R<B3> {
+        Ok(Bdl::tdig_by_name(&Ops, &Ew(self), n)?)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(crate) fn is_pinned_lean435_nested_decl(&self, id: u32) -> B {
+        match self.get_decl(id) {
+            Some(d) => Bdl::is_pinned_nested(&Ops, &Ew(self), &RrView(&d.detail), id),
             None => false,
-        };
-        audit_body(raw_len: U, axioms: V<String>, amask: u8, b: &NoStdOptionBBinding) -> R<Ar> => {
-            let fver: String = p(s.format_version())?.to_owned();
-            let mut dids = V3::with_capacity(s.1.decls.len());
-            let mut dit = s.1.decls.keys();
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn audit_body(
+        &self,
+        raw_len: U,
+        axioms: V<String>,
+        amask: u8,
+        b: &NoStdOptionBBinding,
+    ) -> R<Ar> {
+        {
+            let fver: String = p(self.format_version())?.to_owned();
+            let mut dids = V3::with_capacity(self.1.decls.len());
+            let mut dit = self.1.decls.keys();
             drain_copy_iter(&mut dit, &mut dids);
             let (owned_pins, all_matched) =
-                collect_pinned_base_decls_from_dag(s, dids.as_slice(), &b.pinned_base_decls);
+                collect_pinned_base_decls_from_dag(self, dids.as_slice(), &b.pinned_base_decls);
             let mut pins = V::<(&str, B3)>::with_capacity(owned_pins.len());
             let mut pi: U = 0;
             #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -982,14 +1318,28 @@ impl Dag {
                 pins.push(("\0", [0u8; 32]));
             }
             Ok(Bdl::audit_body_report(
-                Ops, &Ew(s), &Av, &Af(s, b.protected_namespaces.as_slice()), b, pins.as_slice(), &s.1.axioms, fver,
-                axioms, s.1.counts(&s.0 .0.inner), dids.as_slice(), raw_len, s.1.raw_blake3, amask,
+                Ops,
+                &Ew(self),
+                &Av,
+                &Af(self, b.protected_namespaces.as_slice()),
+                b,
+                pins.as_slice(),
+                &self.1.axioms,
+                fver,
+                axioms,
+                self.1.counts(&self.0 .0.inner),
+                dids.as_slice(),
+                raw_len,
+                self.1.raw_blake3,
+                amask,
             )?)
-        };
+        }
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn require_authorized_prelude_public(&self, nm: u32, auth: &S3, ctx: &str) -> R {
-        ensure!(auth.contains(&nm), oerr(E_B, ctx));
+        if !(auth.contains(&nm)) {
+            return Err(oerr(E_B, ctx));
+        }
         Ok(())
     }
 }
@@ -1093,7 +1443,9 @@ pub(crate) fn cdeps<E: EV + ?Sized>(env: &E, root: u64, lit_t: B, deps: &mut S3)
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) fn vast<E: EV + ?Sized>(env: &E, id: u64, exp: &Ast, ec: &'static str, depth: U) -> R {
-    ck!(dce::dag_vast_core(&Ew(env), &Av, id, exp, depth), ec);
+    if !(dce::dag_vast_core(&Ew(env), &Av, id, exp, depth)) {
+        return Err(crate::recipe::ErrKey::ke(ec));
+    }
     Ok(())
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -1103,4 +1455,90 @@ pub fn audit_option_b_export_nostd(raw: &[u8], b: &NoStdOptionBBinding) -> R<(Da
         .into_audit_parts();
     let ar = dag.audit_body(raw.len(), axioms, amask, b)?;
     Ok((dag, ar))
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub proof fn lemma_zero_digest_not_nonzero()
+        ensures
+            !spec_digest32_nonzero(Seq::new(32, |_i: int| 0u8)),
+    {
+    }
+    pub proof fn lemma_digest32_nonzero_at_index(d: Seq<u8>, idx: int)
+        requires
+            d.len() == 32,
+            0 <= idx < 32,
+            d[idx] != 0u8,
+        ensures
+            spec_digest32_nonzero(d),
+    {
+    }
+    pub proof fn lemma_digest32_all_zero_iff_not_nonzero(d: Seq<u8>)
+        requires
+            d.len() == 32,
+        ensures
+            !spec_digest32_nonzero(d) <==> (forall|i: int| 0 <= i < 32 ==> d[i] == 0u8),
+    {
+    }
+    pub proof fn lemma_digest32_eq_preserves_nonzero(a: Seq<u8>, b: Seq<u8>)
+        requires
+            a =~= b,
+            spec_digest32_nonzero(a),
+        ensures
+            spec_digest32_nonzero(b),
+    {
+        let i = choose|i: int| 0 <= i < 32 && a[i] != 0u8;
+        assert(b[i] != 0u8);
+    }
+    pub proof fn lemma_digest32_nonzero_implies_neq_zero(d: Seq<u8>)
+        requires
+            d.len() == 32,
+            spec_digest32_nonzero(d),
+        ensures
+            d != Seq::new(32, |_i: int| 0u8),
+    {
+        let i = choose|i: int| 0 <= i < 32 && d[i] != 0u8;
+        let z = Seq::new(32, |_j: int| 0u8);
+        assert(d[i] != z[i]);
+    }
+    pub proof fn lemma_digest32_neq_zero_implies_nonzero(d: Seq<u8>)
+        requires
+            d.len() == 32,
+            d != Seq::new(32, |_i: int| 0u8),
+        ensures
+            spec_digest32_nonzero(d),
+    {
+        if !spec_digest32_nonzero(d) {
+            assert(d =~= Seq::new(32, |_i: int| 0u8));
+        }
+    }
+    pub proof fn lemma_digest32_const_nonzero(v: u8)
+        requires
+            v != 0u8,
+        ensures
+            spec_digest32_nonzero(Seq::new(32, |_i: int| v)),
+    {
+        let s = Seq::new(32, |_i: int| v);
+        assert(s[0] == v);
+    }
+    pub proof fn lemma_digest32_short_seq_not_nonzero(d: Seq<u8>)
+        requires
+            d.len() < 32,
+        ensures
+            !spec_digest32_nonzero(d),
+    {
+    }
+    pub proof fn lemma_digest32_long_seq_not_nonzero(d: Seq<u8>)
+        requires
+            d.len() > 32,
+        ensures
+            !spec_digest32_nonzero(d),
+    {
+    }
+    pub proof fn lemma_digest32_nonzero_implies_len_32(d: Seq<u8>)
+        requires
+            spec_digest32_nonzero(d),
+        ensures
+            d.len() == 32,
+    {
+    }
 }

@@ -8,13 +8,14 @@ pub use noble_pcc_elf_core::tcb_parsers::pilot_port_res_core::ports_api::*;
 use noble_pcc_elf_core::wx_hotswap_core::{WxHotswapError, WxPageSlot};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-der_c! {
-    @v
-    #[derive(Default)]
-    pub struct RustLmsVerifier;
-    #[derive(Default)]
-    pub struct RustNpkgVerifier;
-}
+#[derive(Default)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RustLmsVerifier;
+#[derive(Default)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RustNpkgVerifier;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl RustLmsVerifier {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -70,78 +71,163 @@ impl NpkgVerifierPort for RustNpkgVerifier {
 pub trait ArtifactByteSourcePort {
     fn load_bytes(&self, id: &B3) -> Result<V<u8>, NpkgCoreError>;
 }
-define_coded_error!(@v ZeroTrustSandboxError);
-define_coded_error!(@v ExecMemoryError);
+pub type ZeroTrustSandboxError = crate::recipe::CodedError<8>;
+pub type ExecMemoryError = crate::recipe::CodedError<9>;
 use {
     CheckedExportReceipt as Cr, ExecMemoryError as Eme, ExecRegionId as Id,
     IcacheBarrierKind as Bk, KernelCheckLimits as Kl, KernelEvalMode as Km,
     NoStdOptionBBinding as Ob, ProofKernelError as Pe, SealedExecRegion as Sr, WxPageState as St,
 };
 type R<T = ()> = Result<T, Eme>;
+use crate::recipe::map_ke as map_eme;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-fn map_eme<T>(r: Result<T, &'static str>) -> R<T> {
-    match r {
-        Ok(v) => Ok(v),
-        Err(k) => Err(Eme::ke(k)),
-    }
-}
-macro_rules! pk_error {
-    ($($v:ident($t:ty)),+ $(,)?) => {
-        der_eq! {
-            @v pub enum ProofKernelError { $($v($t),)+ }
-        }
-        #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
-        impl ProofKernelError {
-            #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
-            pub const fn code(&self) -> &'static str {
-                match self { $(Self::$v(e) => e.code,)+ }
-            }
-        }
-        impl fmt::Display for ProofKernelError {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self { $(Self::$v(e) => write!(f, "{e}"),)+ }
-            }
-        }
-        $(
-            #[cfg(verus_keep_ghost)]
-            vstd::prelude::verus! {
-                impl vstd::std_specs::convert::FromSpecImpl<$t> for ProofKernelError {
-                    open spec fn obeys_from_spec() -> bool {
-                        false
-                    }
-                    open spec fn from_spec(_v: $t) -> Self {
-                        vstd::prelude::arbitrary()
-                    }
-                }
-            }
-            #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
-            impl From<$t> for ProofKernelError {
-                #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
-                fn from(e: $t) -> Self { Self::$v(e) }
-            }
-        )+
-    };
-}
-pk_error!(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProofKernelError {
     OptionBAudit(OptionBNoStdError),
     KernelCheck(NoStdKernelError),
     Sandbox(ZeroTrustSandboxError),
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl ProofKernelError {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::OptionBAudit(e) => e.code,
+            Self::KernelCheck(e) => e.code,
+            Self::Sandbox(e) => e.code,
+        }
+    }
+}
+impl fmt::Display for ProofKernelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OptionBAudit(e) => write!(f, "{e}"),
+            Self::KernelCheck(e) => write!(f, "{e}"),
+            Self::Sandbox(e) => write!(f, "{e}"),
+        }
+    }
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+impl vstd::std_specs::convert::FromSpecImpl<OptionBNoStdError> for ProofKernelError {
+    open spec fn obeys_from_spec() -> bool { false }
+    open spec fn from_spec(_v: OptionBNoStdError) -> Self { vstd::prelude::arbitrary() }
+}
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl From<OptionBNoStdError> for ProofKernelError {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn from(e: OptionBNoStdError) -> Self {
+        Self::OptionBAudit(e)
+    }
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+impl vstd::std_specs::convert::FromSpecImpl<NoStdKernelError> for ProofKernelError {
+    open spec fn obeys_from_spec() -> bool { false }
+    open spec fn from_spec(_v: NoStdKernelError) -> Self { vstd::prelude::arbitrary() }
+}
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl From<NoStdKernelError> for ProofKernelError {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn from(e: NoStdKernelError) -> Self {
+        Self::KernelCheck(e)
+    }
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+impl vstd::std_specs::convert::FromSpecImpl<ZeroTrustSandboxError> for ProofKernelError {
+    open spec fn obeys_from_spec() -> bool { false }
+    open spec fn from_spec(_v: ZeroTrustSandboxError) -> Self { vstd::prelude::arbitrary() }
+}
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl From<ZeroTrustSandboxError> for ProofKernelError {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn from(e: ZeroTrustSandboxError) -> Self {
+        Self::Sandbox(e)
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedExportReceipt(
+    B3,
+    String,
+    B3,
+    String,
+    U,
+    U,
+    U,
+    U,
+    U,
+    V<String>,
+    u64,
+    U,
+    &'static str,
 );
-sealed_record! {
-    @v
-    pub struct CheckedExportReceipt(
-        0 copy export_blake3: B3, 1 ref theorem_name: String => str, 2 copy theorem_type_blake3: B3,
-        3 ref format_version: String => str, 4 copy checked_decls: U, 5 copy checked_theorems: U,
-        6 copy checked_defs: U, 7 copy verified_base_decls: U, 8 copy value_bound_defs: U,
-        9 ref axioms: V<String> => [String], 10 copy steps_used: u64, 11 copy expr_nodes_allocated: U,
-        12 copy kernel_id: &'static str,
-    )
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl CheckedExportReceipt {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn export_blake3(&self) -> B3 {
+        self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn theorem_name(&self) -> &str {
+        &self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn theorem_type_blake3(&self) -> B3 {
+        self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn format_version(&self) -> &str {
+        &self.3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn checked_decls(&self) -> U {
+        self.4
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn checked_theorems(&self) -> U {
+        self.5
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn checked_defs(&self) -> U {
+        self.6
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn verified_base_decls(&self) -> U {
+        self.7
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn value_bound_defs(&self) -> U {
+        self.8
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn axioms(&self) -> &[String] {
+        &self.9
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn steps_used(&self) -> u64 {
+        self.10
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn expr_nodes_allocated(&self) -> U {
+        self.11
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn kernel_id(&self) -> &'static str {
+        self.12
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub trait ProofKernelPort {
     fn verify_option_b_export(&self, raw: &[u8], b: &Ob, l: &Kl) -> Result<Cr, Pe>;
 }
-der_c! { @v pub struct NoStdLeanKernel(Km); }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoStdLeanKernel(Km);
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Default for NoStdLeanKernel {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -170,12 +256,17 @@ impl NoStdLeanKernel {
     pub const fn plain_way_no_memo() -> Self {
         Self(Km::PlainWayNoMemo)
     }
-    cim!(@v s; pub eval_mode() -> Km => s.0);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn eval_mode(&self) -> Km {
+        self.0
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl NoStdLeanKernel {
-    im!(@v s; pub verify_option_b_export(raw: &[u8], b: &Ob, l: &Kl) -> Result<Cr, Pe> =>
-        s.verify_option_b_export_with_observer(raw, b, l, &mut NoOpUnfoldObserver));
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn verify_option_b_export(&self, raw: &[u8], b: &Ob, l: &Kl) -> Result<Cr, Pe> {
+        self.verify_option_b_export_with_observer(raw, b, l, &mut NoOpUnfoldObserver)
+    }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn verify_option_b_export_with_observer<Obv: UnfoldObserver>(
         &self,
@@ -187,14 +278,7 @@ impl NoStdLeanKernel {
         let (dag, a) = audit_option_b_export_nostd(raw, b)?;
         let k =
             check_export_dag_kernel_with_observer(&dag, b.theorem_name.as_str(), l, self.0, obs)?;
-        let ax_slice = k.axioms_used();
-        let mut ax: V<String> = V::new();
-        let mut i: U = 0;
-        #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= ax_slice@.len(), decreases ax_slice@.len() - i))]
-        while i < ax_slice.len() {
-            ax.push(ax_slice[i].clone());
-            i = i + 1;
-        }
+        let ax = crate::recipe::map_slice(k.axioms_used());
         Ok(Cr(
             a.export_blake3(),
             a.theorem_name().to_string(),
@@ -212,10 +296,16 @@ impl NoStdLeanKernel {
         ))
     }
 }
-der_c! { @v #[derive(PartialOrd, Ord, Hash)] pub struct ExecRegionId(u64); }
+#[derive(PartialOrd, Ord, Hash)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecRegionId(u64);
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Id {
-    cim!(@v val s; pub raw() -> u64 => s.0);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg(feature = "audited-os-exec-port")]
     pub const fn from_audited_os_port(raw: u64) -> Self {
@@ -234,20 +324,55 @@ pub struct IcacheFlushWitness {
     code_blake3: [u8; 32],
     barrier_kind: IcacheBarrierKind,
 }
-impl_getters!(@v IcacheFlushWitness {
-    copy region_id: Id, copy byte_len: U, copy code_blake3: B3, copy barrier_kind: Bk,
-});
-sealed_record! {
-    @v
-    #[cfg_attr(
-        not(feature = "audited-os-exec-port"),
-        doc = "```compile_fail,E0599\nuse noble_verify_core::*;\nlet _ = SealedExecRegion::from_audited_os_seal(todo!(), 4, 4096, [0; 32], todo!());\n```"
-    )]
-    #[derive(Copy)]
-    pub struct SealedExecRegion(
-        0 copy region_id: Id, 1 copy byte_len: U, 2 copy page_aligned_len: U,
-        3 copy code_blake3: B3, 4 cref icache_flush_witness: IcacheFlushWitness,
-    )
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl IcacheFlushWitness {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn region_id(&self) -> Id {
+        self.region_id
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn byte_len(&self) -> U {
+        self.byte_len
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn code_blake3(&self) -> B3 {
+        self.code_blake3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn barrier_kind(&self) -> Bk {
+        self.barrier_kind
+    }
+}
+#[cfg_attr(
+    not(feature = "audited-os-exec-port"),
+    doc = "```compile_fail,E0599\nuse noble_verify_core::*;\nlet _ = SealedExecRegion::from_audited_os_seal(todo!(), 4, 4096, [0; 32], todo!());\n```"
+)]
+#[derive(Copy)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedExecRegion(Id, U, U, B3, IcacheFlushWitness);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl SealedExecRegion {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn region_id(&self) -> Id {
+        self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn byte_len(&self) -> U {
+        self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn page_aligned_len(&self) -> U {
+        self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn code_blake3(&self) -> B3 {
+        self.3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn icache_flush_witness(&self) -> &IcacheFlushWitness {
+        &self.4
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Sr {
@@ -277,7 +402,9 @@ impl Sr {
     #[cfg(feature = "audited-os-exec-port")]
     pub fn from_audited_os_seal(r: Id, len: U, pal: U, b3: B3, bk: Bk) -> R<Self> {
         let w = map_eme(p::wx_os_seal(r.0, len, pal, b3, bk))?;
-        ck!(p::wx_ok(&w), E_EXEC_MEM_WX_FORBIDDEN);
+        if !(p::wx_ok(&w)) {
+            return Err(crate::recipe::ErrKey::ke(E_EXEC_MEM_WX_FORBIDDEN));
+        }
         Ok(Self::fw(&w))
     }
 }
@@ -325,19 +452,37 @@ impl SimulatedWxMemoryPort {
     pub const fn new(max: U) -> Self {
         Self(p::SimWx::new_default(max), M::new())
     }
-    cim!(@v s; pub allocated_bytes() -> U => s.0.allocated_bytes());
-    im! {
-        @v s;
-        get(r: Id) -> R<&SimRegion> => s.1.get(&r).ek(E_EXEC_MEM_UNKNOWN_REGION);
-        pub read_sealed_bytes(r: Id) -> R<&[u8]> => {
-            let e = s.get(r)?;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn allocated_bytes(&self) -> U {
+        self.0.allocated_bytes()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn get(&self, r: Id) -> R<&SimRegion> {
+        self.1.get(&r).ek(E_EXEC_MEM_UNKNOWN_REGION)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn read_sealed_bytes(&self, r: Id) -> R<&[u8]> {
+        {
+            let e = self.get(r)?;
             let w = map_eme(p::wx_read(r.0, e.0, e.1, e.2.len()))?;
             let blen = w.byte_len();
             if blen > e.2.len() {
                 return Err(Eme::ke(E_EXEC_MEM_OUT_OF_BOUNDS));
             }
             Ok(&e.2[0..blen])
-        };
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn take_region(&mut self, r: Id) -> R<SimRegion> {
+        match self.1.remove(&r) {
+            Some(v) => Ok(v),
+            None => Err(Eme::ke(E_EXEC_MEM_UNKNOWN_REGION)),
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn put_err<T>(&mut self, r: Id, e: SimRegion, k: &'static str) -> R<T> {
+        let _old = self.1.insert(r, e);
+        Err(Eme::ke(k))
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -352,20 +497,13 @@ impl ExecMemoryPort for SimulatedWxMemoryPort {
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn write_code(&mut self, r: Id, off: U, b: &[u8]) -> R {
-        let mut e = match self.1.remove(&r) {
-            Some(v) => v,
-            None => return Err(Eme::ke(E_EXEC_MEM_UNKNOWN_REGION)),
-        };
+        let mut e = self.take_region(r)?;
         let (end, _w) = match p::wx_write(r.0, e.0, e.1, off, b.len()) {
             Ok(v) => v,
-            Err(k) => {
-                let _old = self.1.insert(r, e);
-                return Err(Eme::ke(k));
-            }
+            Err(k) => return self.put_err(r, e, k),
         };
         if end > e.2.len() || off > end || end - off != b.len() {
-            let _old = self.1.insert(r, e);
-            return Err(Eme::ke(E_EXEC_MEM_OUT_OF_BOUNDS));
+            return self.put_err(r, e, E_EXEC_MEM_OUT_OF_BOUNDS);
         }
         let dst = e.2.as_mut_slice();
         let mut i: U = 0;
@@ -388,20 +526,13 @@ impl ExecMemoryPort for SimulatedWxMemoryPort {
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn seal_rx_and_flush(&mut self, r: Id) -> R<Sr> {
-        let mut e = match self.1.remove(&r) {
-            Some(v) => v,
-            None => return Err(Eme::ke(E_EXEC_MEM_UNKNOWN_REGION)),
-        };
+        let mut e = self.take_region(r)?;
         if e.1 > e.2.len() {
-            let _old = self.1.insert(r, e);
-            return Err(Eme::ke(E_EXEC_MEM_OUT_OF_BOUNDS));
+            return self.put_err(r, e, E_EXEC_MEM_OUT_OF_BOUNDS);
         }
         let w = match p::wx_seal(r.0, e.0, &e.2[0..e.1], e.2.len()) {
             Ok(v) => v,
-            Err(k) => {
-                let _old = self.1.insert(r, e);
-                return Err(Eme::ke(k));
-            }
+            Err(k) => return self.put_err(r, e, k),
         };
         e.0 = St::RxClean;
         let _old = self.1.insert(r, e);
@@ -410,5 +541,81 @@ impl ExecMemoryPort for SimulatedWxMemoryPort {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn region_state(&self, r: Id) -> R<St> {
         Ok(self.get(r)?.0)
+    }
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub open spec fn spec_wx_writable(s: St) -> bool {
+        match s {
+            St::RwNx => true,
+            St::RxClean => false,
+        }
+    }
+    pub open spec fn spec_wx_executable(s: St) -> bool {
+        match s {
+            St::RxClean => true,
+            St::RwNx => false,
+        }
+    }
+    pub open spec fn spec_wx_rank(s: St) -> int {
+        match s {
+            St::RwNx => 0,
+            St::RxClean => 1,
+        }
+    }
+    pub proof fn lemma_wx_never_both_w_and_x(s: St)
+        ensures
+            !(spec_wx_writable(s) && spec_wx_executable(s)),
+    {
+    }
+    pub proof fn lemma_wx_rwnx_writable_only()
+        ensures
+            spec_wx_writable(St::RwNx) && !spec_wx_executable(St::RwNx),
+    {
+    }
+    pub proof fn lemma_wx_clean_exec_not_writable()
+        ensures
+            spec_wx_executable(St::RxClean) && !spec_wx_writable(St::RxClean),
+    {
+    }
+    pub proof fn lemma_wx_state_partition(s: St)
+        ensures
+            spec_wx_writable(s) != spec_wx_executable(s),
+    {
+    }
+    pub proof fn lemma_wx_rank_strict_seal()
+        ensures
+            spec_wx_rank(St::RwNx) < spec_wx_rank(St::RxClean),
+    {
+    }
+    pub proof fn lemma_wx_rank_bounds(s: St)
+        ensures
+            0 <= spec_wx_rank(s) <= 1,
+    {
+    }
+    pub proof fn lemma_wx_rank_injective(a: St, b: St)
+        requires
+            spec_wx_rank(a) == spec_wx_rank(b),
+        ensures
+            a == b,
+    {
+    }
+    pub proof fn lemma_wx_no_write_after_seal(s: St)
+        requires
+            spec_wx_rank(s) >= 1,
+        ensures
+            !spec_wx_writable(s),
+    {
+    }
+    pub proof fn lemma_wx_states_distinct()
+        ensures
+            St::RwNx != St::RxClean,
+    {
+    }
+    pub proof fn lemma_default_page_size_pow2()
+        ensures
+            SimulatedWxMemoryPort::DEFAULT_PAGE_SIZE == 4096usize,
+            SimulatedWxMemoryPort::DEFAULT_PAGE_SIZE > 0,
+    {
     }
 }

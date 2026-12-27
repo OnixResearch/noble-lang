@@ -12,7 +12,16 @@ use noble_pcc_elf_core::{
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-define_coded_error!(@v BinaryDeltaError, k);
+pub type BinaryDeltaError = crate::recipe::CodedError<2>;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+trait _Ek<T>: crate::recipe::ToEk<T> + Sized {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn k(self, k: &'static str) -> Result<T, BinaryDeltaError> {
+        self.ek(k)
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<T, I: crate::recipe::ToEk<T>> _Ek<T> for I {}
 use {
     BinaryDeltaError as E, BinaryDeltaExport as Exp, DeltaDecl as Ddcl, PinnedBaseProfile as Prof,
     ProducerLeanVersion as Ver, SemProfileId as Spid,
@@ -22,21 +31,71 @@ pub type DeltaRecRule = RecRule<u32>;
 pub type DeltaDecl = Decl<u32>;
 pub type DeltaDeclDetail = DeclDetail<u32>;
 pub type DeltaExpr = dc::CoreDeltaExpr<V3>;
-der_eq! {
-    @v #[derive(PartialOrd, Ord)]
-    pub struct SemProfileId(String);
+#[derive(PartialOrd, Ord)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemProfileId(String);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinaryDeltaExport(
+    dc::Hdr,
+    U,
+    V<String>,
+    V<dc::Dn>,
+    V<dc::Dl>,
+    V<DeltaExpr>,
+    V<Ddcl>,
+);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl BinaryDeltaExport {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn header(&self) -> &dc::Hdr {
+        &self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn wire_bytes_len(&self) -> U {
+        self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn strings(&self) -> &[String] {
+        &self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn names(&self) -> &[dc::Dn] {
+        &self.3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn levels(&self) -> &[dc::Dl] {
+        &self.4
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn exprs(&self) -> &[DeltaExpr] {
+        &self.5
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn decls(&self) -> &[Ddcl] {
+        &self.6
+    }
 }
-sealed_record! {
-    @v pub struct BinaryDeltaExport(
-        0 cref header: dc::Hdr, 1 copy wire_bytes_len: U, 2 ref strings: V<String> => [String],
-        3 ref names: V<dc::Dn> => [dc::Dn], 4 ref levels: V<dc::Dl> => [dc::Dl],
-        5 ref exprs: V<DeltaExpr> => [DeltaExpr], 6 ref decls: V<Ddcl> => [Ddcl],
-    )
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl BinaryDeltaExport {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn base_closure_blake3(&self) -> B3 {
+        self.0.base_closure_blake3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn base_decl_count(&self) -> u32 {
+        self.0.base_decl_count
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn delta_decl_count(&self) -> u32 {
+        self.0.delta_decl_count
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn delta_payload_blake3(&self) -> B3 {
+        self.0.delta_payload_blake3
+    }
 }
-delegate_getters!(@v BinaryDeltaExport => 0 {
-    copy base_closure_blake3: B3, copy base_decl_count: u32,
-    copy delta_decl_count: u32, copy delta_payload_blake3: B3,
-});
 #[cfg(verus_keep_ghost)]
 verus! {
 impl vstd::std_specs::convert::FromSpecImpl<dc::CErr> for E {
@@ -164,15 +223,21 @@ fn fmt_name(ss: &[String], ns: &[dc::Dn], idx: u32) -> String {
 struct Nld1Host;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl dc::CoreNld1NameHost<String, DeltaRecRule> for Nld1Host {
-    im! {
-        @v _h;
-        nld1_fmt_name(ss: &[String], ns: &[dc::Dn], idx: u32) -> String => fmt_name(ss, ns, idx);
-        nld1_mk_rr(ctor: u32, nfields: u64, rhs: u32) -> DeltaRecRule => RecRule { ctor, nfields, rhs };
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn nld1_fmt_name(&self, ss: &[String], ns: &[dc::Dn], idx: u32) -> String {
+        fmt_name(ss, ns, idx)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn nld1_mk_rr(&self, ctor: u32, nfields: u64, rhs: u32) -> DeltaRecRule {
+        RecRule { ctor, nfields, rhs }
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Exp {
-    im!(@v s; pub display_name(idx: u32) -> String => fmt_name(&s.2, &s.3, idx));
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn display_name(&self, idx: u32) -> String {
+        fmt_name(&self.2, &self.3, idx)
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn compute_base_closure_blake3(dag: &Dag, base_names: &S<String>) -> R<B3> {
@@ -248,9 +313,24 @@ pub fn decode_binary_delta_export_with_limit(b: &[u8], max_b: U) -> R<Exp> {
     let (hdr, wlen, ss, ns, ls, es, ds, _w) = dc::decode_full(&Ops, &Nld1Host, b, max_b, &mut sc)?;
     Ok(Exp(hdr, wlen, ss, ns, ls, es, ds))
 }
-sealed_record! {
-    @v #[derive(Copy, PartialOrd, Ord)]
-    pub struct ProducerLeanVersion(0 copy major: u16, 1 copy minor: u16, 2 copy patch: u16)
+#[derive(Copy, PartialOrd, Ord)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProducerLeanVersion(u16, u16, u16);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl ProducerLeanVersion {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn major(&self) -> u16 {
+        self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn minor(&self) -> u16 {
+        self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn patch(&self) -> u16 {
+        self.2
+    }
 }
 impl Ver {
     pub const LEAN_4_35_0: Self = Self(dc::MIN_MAJ, dc::MIN_MIN, dc::MIN_PAT);
@@ -269,7 +349,10 @@ impl Ver {
     pub fn parse_strict(raw: &str) -> R<Self> {
         Ok(Self::of(dc::ver_parse(raw.as_bytes())?))
     }
-    im!(@v val s; pub meets_minimum(m: Self) -> B => dc::ver_ge(s.0, s.1, s.2, m.0, m.1, m.2));
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn meets_minimum(self, m: Self) -> B {
+        dc::ver_ge(self.0, self.1, self.2, m.0, m.1, m.2)
+    }
 }
 impl Display for Ver {
     fn fmt(&self, f: &mut Formatter<'_>) -> Fr {
@@ -284,15 +367,37 @@ impl Spid {
         dc::spid_ok(s.as_str().as_bytes())?;
         Ok(Self(s))
     }
-    im!(@v s; pub as_str() -> &str => s.0.as_str());
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
 }
 impl Display for Spid {
     fn fmt(&self, f: &mut Formatter<'_>) -> Fr {
         Display::fmt(&self.0, f)
     }
 }
-sealed_record! {
-    @v pub struct PinnedBaseProfile(0 ref profile_id: Spid, 1 copy min_producer_version: Ver, 2 copy base_closure_blake3: B3, 3 copy base_decl_count: u32)
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedBaseProfile(Spid, Ver, B3, u32);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl PinnedBaseProfile {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn profile_id(&self) -> &Spid {
+        &self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn min_producer_version(&self) -> Ver {
+        self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn base_closure_blake3(&self) -> B3 {
+        self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn base_decl_count(&self) -> u32 {
+        self.3
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Prof {
@@ -308,16 +413,36 @@ impl Prof {
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl dc::CoreNld1ProfileView for Prof {
-    im! {
-        @v p;
-        prof_id_bytes() -> &[u8] => p.0.as_str().as_bytes();
-        prof_ver_triple() -> (u16, u16, u16) => (p.1 .0, p.1 .1, p.1 .2);
-        prof_closure_b3() -> B3 => p.2;
-        prof_decl_count() -> u32 => p.3;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn prof_id_bytes(&self) -> &[u8] {
+        self.0.as_str().as_bytes()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn prof_ver_triple(&self) -> (u16, u16, u16) {
+        (self.1 .0, self.1 .1, self.1 .2)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn prof_closure_b3(&self) -> B3 {
+        self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn prof_decl_count(&self) -> u32 {
+        self.3
     }
 }
-sealed_record! {
-    @v pub struct BaseProfileAllowlist(0 ref profiles: V<Prof> => [Prof], 1 copy table_digest_blake3: B3)
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseProfileAllowlist(V<Prof>, B3);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl BaseProfileAllowlist {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn profiles(&self) -> &[Prof] {
+        &self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn table_digest_blake3(&self) -> B3 {
+        self.1
+    }
 }
 pub type BaseClosureProfileTable = BaseProfileAllowlist;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -330,20 +455,20 @@ impl BaseProfileAllowlist {
         let dig = dc::al_dig(&Ops, ps.as_slice(), &mut ents, &mut ids)?;
         Ok(Self(ps, dig))
     }
-    im! {
-        @v s;
-        pub get_by_profile_id(id: &Spid) -> O<&Prof> => {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn get_by_profile_id(&self, id: &Spid) -> O<&Prof> {
+        {
             let mut lo: U = 0;
-            let mut hi: U = s.0.len();
+            let mut hi: U = self.0.len();
             #[cfg_attr(verus_keep_ghost, verus_spec(
-                invariant lo <= hi && hi <= s.0.len(),
+                invariant lo <= hi && hi <= self.0.len(),
                 decreases hi - lo,
             ))]
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                let c = bytes_cmp_i8(s.0[mid].0.as_str().as_bytes(), id.as_str().as_bytes());
+                let c = bytes_cmp_i8(self.0[mid].0.as_str().as_bytes(), id.as_str().as_bytes());
                 if c == 0 {
-                    return Some(&s.0[mid]);
+                    return Some(&self.0[mid]);
                 } else if c < 0 {
                     lo = mid + 1;
                 } else {
@@ -351,12 +476,15 @@ impl BaseProfileAllowlist {
                 }
             }
             None
-        };
-        pub admit_delta(d: &Exp, v: Ver) -> R<&Prof> => {
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn admit_delta(&self, d: &Exp, v: Ver) -> R<&Prof> {
+        {
             let mut ents = V::new();
             let idx = dc::admit_slice(
                 &Ops,
-                s.0.as_slice(),
+                self.0.as_slice(),
                 &mut ents,
                 &d.base_closure_blake3(),
                 d.base_decl_count(),
@@ -364,16 +492,19 @@ impl BaseProfileAllowlist {
                 v.1,
                 v.2,
             )?;
-            if idx < s.0.len() {
-                Ok(&s.0[idx])
+            if idx < self.0.len() {
+                Ok(&self.0[idx])
             } else {
                 Err(E::ke(dc::E_ENC))
             }
-        };
-        pub admit_wire_bytes(w: &[u8], v: Ver) -> R<(Exp, &Prof)> => {
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn admit_wire_bytes(&self, w: &[u8], v: Ver) -> R<(Exp, &Prof)> {
+        {
             let d = decode_binary_delta_export(w)?;
-            let p = s.admit_delta(&d, v)?;
+            let p = self.admit_delta(&d, v)?;
             Ok((d, p))
-        };
+        }
     }
 }

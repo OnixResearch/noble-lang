@@ -6,7 +6,16 @@ pub use sar::{
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
-define_coded_error!(@v WasmT2AdmissionError, k);
+pub type WasmT2AdmissionError = crate::recipe::CodedError<13>;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+trait _Ek<T>: crate::recipe::ToEk<T> + Sized {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn k(self, k: &'static str) -> Result<T, WasmT2AdmissionError> {
+        self.ek(k)
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<T, I: crate::recipe::ToEk<T>> _Ek<T> for I {}
 use {
     AdmittedWasmT2Receipt as Rc, ConsumerWasmT2Statement as St, ResidualAssumption as Ra,
     WasmImportAllowlistPolicy as Pol, WasmInterpError as Ie, WasmT2AdmissionError as E,
@@ -25,58 +34,157 @@ fn map_se<T>(r: Result<T, sar::SsaAstRecipeError>) -> R<T> {
         Err(e) => Err(se(e)),
     }
 }
-macro_rules! dg {
-    ($($t:ident),+) => {
-        $(#[cfg_attr(verus_keep_ghost, verus_verify)]
-        impl $t {
-            cim! {
-                @v s;
-                pub spec_id() -> &B3 => &s.0[0];
-                pub contract_id() -> &B3 => &s.0[1];
-                pub abi_id() -> &B3 => &s.0[2];
-                pub ssa_blake3() -> &B3 => &s.0[3];
-                pub wasm_raw_blake3() -> &B3 => &s.0[4];
-                pub artifact_blake3() -> &B3 => &s.0[5];
-                pub statement_blake3() -> &B3 => &s.0[6];
-            }
-        })+
-    };
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl St {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn spec_id(&self) -> &B3 {
+        &self.0[0]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn contract_id(&self) -> &B3 {
+        &self.0[1]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn abi_id(&self) -> &B3 {
+        &self.0[2]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn ssa_blake3(&self) -> &B3 {
+        &self.0[3]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn wasm_raw_blake3(&self) -> &B3 {
+        &self.0[4]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn artifact_blake3(&self) -> &B3 {
+        &self.0[5]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn statement_blake3(&self) -> &B3 {
+        &self.0[6]
+    }
 }
-dg!(St, Rc);
-sealed_record! {
-    @v
-    pub struct ConsumerWasmT2Statement(
-        0 raw d: Dig,
-        1 ref export_name: String => str,
-        2 copy import_policy: Pol,
-        3 copy execution_mode: Em,
-        4 ref residual_assumptions: V<Ra> => [Ra],
-        5 copy module_summary: WasmModuleSummary,
-        6 ref lean_statement_signature: String => str,
-    )
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Rc {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn spec_id(&self) -> &B3 {
+        &self.0[0]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn contract_id(&self) -> &B3 {
+        &self.0[1]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn abi_id(&self) -> &B3 {
+        &self.0[2]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn ssa_blake3(&self) -> &B3 {
+        &self.0[3]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn wasm_raw_blake3(&self) -> &B3 {
+        &self.0[4]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn artifact_blake3(&self) -> &B3 {
+        &self.0[5]
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn statement_blake3(&self) -> &B3 {
+        &self.0[6]
+    }
 }
-sealed_record! {
-    @v
-    pub struct VerifiedWasmT2LiveReplayToken(
-        0 cref statement_blake3: B3,
-        1 cref artifact_blake3: B3,
-        2 cref wasm_raw_blake3: B3,
-        3 ref lms_pubkey_blake3: String => str,
-        4 ref lms_signature_blake3: String => str,
-    )
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsumerWasmT2Statement(Dig, String, Pol, Em, V<Ra>, WasmModuleSummary, String);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl ConsumerWasmT2Statement {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn export_name(&self) -> &str {
+        &self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn import_policy(&self) -> Pol {
+        self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn execution_mode(&self) -> Em {
+        self.3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn residual_assumptions(&self) -> &[Ra] {
+        &self.4
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn module_summary(&self) -> WasmModuleSummary {
+        self.5
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn lean_statement_signature(&self) -> &str {
+        &self.6
+    }
 }
-sealed_record! {
-    @v
-    pub struct AdmittedWasmT2Receipt(
-        0 raw d: Dig,
-        1 cref receipt_blake3: B3,
-        2 ref export_name: String => str,
-        3 copy import_policy: Pol,
-        4 copy execution_mode: Em,
-        5 ref residual_assumptions: V<Ra> => [Ra],
-        6 copy live_replayed: B,
-        7 copy nanoda_stack_size_bytes: u64,
-    )
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedWasmT2LiveReplayToken(B3, B3, B3, String, String);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl VerifiedWasmT2LiveReplayToken {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn statement_blake3(&self) -> &B3 {
+        &self.0
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn artifact_blake3(&self) -> &B3 {
+        &self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn wasm_raw_blake3(&self) -> &B3 {
+        &self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn lms_pubkey_blake3(&self) -> &str {
+        &self.3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn lms_signature_blake3(&self) -> &str {
+        &self.4
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedWasmT2Receipt(Dig, B3, String, Pol, Em, V<Ra>, B, u64);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl AdmittedWasmT2Receipt {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn receipt_blake3(&self) -> &B3 {
+        &self.1
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn export_name(&self) -> &str {
+        &self.2
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn import_policy(&self) -> Pol {
+        self.3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn execution_mode(&self) -> Em {
+        self.4
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn residual_assumptions(&self) -> &[Ra] {
+        &self.5
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn live_replayed(&self) -> B {
+        self.6
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn nanoda_stack_size_bytes(&self) -> u64 {
+        self.7
+    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn vo<'a>(d: &'a Dig, x: &'a str, p: Pol, m: Em, r: &'a [Ra]) -> sar::CoreWasmT2StmtView<'a> {
@@ -107,16 +215,41 @@ impl VerifiedWasmT2LiveReplayToken {
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Rc {
-    cim! {
-        @v _s;
-        pub schema() -> &'static str => WASM_T2_RECEIPT_SCHEMA;
-        pub verification_tier() -> &'static str => WASM_T2_TIER_CANONICAL;
-        pub semantics_module() -> &'static str => WASM_T2_SEMANTICS_MODULE;
-        pub soundness_theorem() -> &'static str => WASM_T2_SOUNDNESS_THEOREM;
-        pub verification_mode() -> &'static str => if _s.6 { WASM_T2_LIVE_REPLAYED_MODE } else { WASM_T2_STRUCTURAL_ONLY_MODE };
-        pub host_wasm_jit_outside_lean_tcb() -> B => _s.4.host_wasm_jit_outside_lean_tcb();
-        pub admitted() -> B => _s.6;
-        pub independent_kernel_verified() -> B => _s.6;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn schema(&self) -> &'static str {
+        WASM_T2_RECEIPT_SCHEMA
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn verification_tier(&self) -> &'static str {
+        WASM_T2_TIER_CANONICAL
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn semantics_module(&self) -> &'static str {
+        WASM_T2_SEMANTICS_MODULE
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn soundness_theorem(&self) -> &'static str {
+        WASM_T2_SOUNDNESS_THEOREM
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn verification_mode(&self) -> &'static str {
+        if self.6 {
+            WASM_T2_LIVE_REPLAYED_MODE
+        } else {
+            WASM_T2_STRUCTURAL_ONLY_MODE
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn host_wasm_jit_outside_lean_tcb(&self) -> B {
+        self.4.host_wasm_jit_outside_lean_tcb()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn admitted(&self) -> B {
+        self.6
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn independent_kernel_verified(&self) -> B {
+        self.6
     }
 }
 #[cfg(verus_keep_ghost)]
