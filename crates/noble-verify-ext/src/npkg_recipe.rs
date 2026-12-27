@@ -25,12 +25,6 @@ use alloc::{
 };
 use core::fmt;
 
-use noble_verify_core::npkg_core::{
-    NpkgContainerFormat, NpkgContainerView, NpkgCoreIsaProfile, NpkgStructuralView,
-    NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAX_FILE_BYTES, NPKG_MAX_ISA_SLICES,
-    NPKG_SYM_ISA_MAX,
-};
-use noble_verify_core::pqc_lms::encode_hex;
 use crate::recipe::{
     evaluate_semantic_early_cutoff, validate_blake3_hex64, verify_caller_import_compatibility,
     NobleRecipeV1, RecipeError, RecipeTransformKind, SemanticCutoffDecision,
@@ -38,6 +32,12 @@ use crate::recipe::{
     E_RECIPE_JSON_SYNTAX, E_RECIPE_MISSING_FIELD, E_RECIPE_STALE_CALLER_CONTRACT,
     E_RECIPE_UNKNOWN_FIELD, E_RECIPE_UNSUPPORTED_SCHEMA, E_RECIPE_UTF8, MAX_RECIPE_RULE_HASHES,
 };
+use noble_verify_core::npkg_core::{
+    NpkgContainerFormat, NpkgContainerView, NpkgCoreIsaProfile, NpkgStructuralView,
+    NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAX_FILE_BYTES, NPKG_MAX_ISA_SLICES,
+    NPKG_SYM_ISA_MAX,
+};
+use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_core::witness_envelope::mini_json::{
     escape_json_string, parse_strict_json, JsonValue, MiniJsonError,
 };
@@ -223,12 +223,7 @@ fn validate_isa_profile_label(raw: &str) -> Result<(), NpkgRecipeError> {
     Ok(())
 }
 
-fn hash_len_prefixed_str(h: &mut blake3::Hasher, s: &str) {
-    let len = u64::try_from(s.len()).unwrap_or(u64::MAX);
-    h.update(&len.to_le_bytes());
-    h.update(s.as_bytes());
-    h.update(&[0u8]);
-}
+use crate::recipe::hash_len_prefixed_str;
 
 fn serialize_json_value(val: &JsonValue, out: &mut String) {
     match val {
@@ -262,7 +257,10 @@ fn serialize_json_value(val: &JsonValue, out: &mut String) {
     }
 }
 
-fn parse_nested_recipe(val: &JsonValue, field_name: &str) -> Result<NobleRecipeV1, NpkgRecipeError> {
+fn parse_nested_recipe(
+    val: &JsonValue,
+    field_name: &str,
+) -> Result<NobleRecipeV1, NpkgRecipeError> {
     if val.as_object().is_err() {
         return Err(NpkgRecipeError::new(
             E_NPKG_RECIPE_INVALID_VALUE,
@@ -274,17 +272,71 @@ fn parse_nested_recipe(val: &JsonValue, field_name: &str) -> Result<NobleRecipeV
     NobleRecipeV1::from_json_bytes(buf.as_bytes()).map_err(map_recipe_err)
 }
 
-fn require_str_field(
-    obj: &BTreeMap<String, JsonValue>,
+fn require_field<'a>(
+    obj: &'a BTreeMap<String, JsonValue>,
     field: &str,
-) -> Result<String, NpkgRecipeError> {
-    let val = obj.get(field).ok_or_else(|| {
+) -> Result<&'a JsonValue, NpkgRecipeError> {
+    obj.get(field).ok_or_else(|| {
         NpkgRecipeError::new(
             E_NPKG_RECIPE_MISSING_FIELD,
             format!("missing required field `{field}`"),
         )
-    })?;
-    let s = val.as_str().map_err(|_| {
+    })
+}
+
+fn check_max_bound(
+    len: usize,
+    max: usize,
+    code: &'static str,
+    label: &str,
+) -> Result<(), NpkgRecipeError> {
+    if len > max {
+        return Err(NpkgRecipeError::new(
+            code,
+            format!("{label} {len} exceeds maximum {max}"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_rule_hashes_len(len: usize) -> Result<(), NpkgRecipeError> {
+    if len == 0 || len > MAX_NPKG_COMPACT_REWRITE_RULES {
+        return Err(NpkgRecipeError::new(
+            E_NPKG_WITNESS_INVALID_TRACE,
+            format!("rule_hashes length {len} must be in 1..={MAX_NPKG_COMPACT_REWRITE_RULES}"),
+        ));
+    }
+    Ok(())
+}
+
+fn format_json_array<T>(items: &[T], mut fmt_item: impl FnMut(&T, &mut String)) -> String {
+    let mut out = String::from("[");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        fmt_item(item, &mut out);
+    }
+    out.push(']');
+    out
+}
+
+fn parse_bounded_json_root(
+    bytes: &[u8],
+    max_bytes: usize,
+    label: &str,
+) -> Result<JsonValue, NpkgRecipeError> {
+    check_max_bound(bytes.len(), max_bytes, E_NPKG_RECIPE_JSON_SYNTAX, label)?;
+    let text = core::str::from_utf8(bytes)
+        .map_err(|err| NpkgRecipeError::new(E_NPKG_RECIPE_UTF8, format!("invalid UTF-8: {err}")))?;
+    parse_strict_json(text).map_err(map_mini_json_err)
+}
+
+fn require_str_field(
+    obj: &BTreeMap<String, JsonValue>,
+    field: &str,
+) -> Result<String, NpkgRecipeError> {
+    let s = require_field(obj, field)?.as_str().map_err(|_| {
         NpkgRecipeError::new(
             E_NPKG_RECIPE_INVALID_VALUE,
             format!("field `{field}` must be a JSON string"),
@@ -297,13 +349,7 @@ fn require_u64_field(
     obj: &BTreeMap<String, JsonValue>,
     field: &str,
 ) -> Result<u64, NpkgRecipeError> {
-    let val = obj.get(field).ok_or_else(|| {
-        NpkgRecipeError::new(
-            E_NPKG_RECIPE_MISSING_FIELD,
-            format!("missing required field `{field}`"),
-        )
-    })?;
-    val.as_u64_strict().map_err(|err| {
+    require_field(obj, field)?.as_u64_strict().map_err(|err| {
         NpkgRecipeError::new(
             E_NPKG_RECIPE_INVALID_VALUE,
             format!("field `{field}` invalid u64: {err:?}"),
@@ -315,13 +361,7 @@ fn require_u32_field(
     obj: &BTreeMap<String, JsonValue>,
     field: &str,
 ) -> Result<u32, NpkgRecipeError> {
-    let val = obj.get(field).ok_or_else(|| {
-        NpkgRecipeError::new(
-            E_NPKG_RECIPE_MISSING_FIELD,
-            format!("missing required field `{field}`"),
-        )
-    })?;
-    val.as_u32_strict().map_err(|err| {
+    require_field(obj, field)?.as_u32_strict().map_err(|err| {
         NpkgRecipeError::new(
             E_NPKG_RECIPE_INVALID_VALUE,
             format!("field `{field}` invalid u32: {err:?}"),
@@ -574,15 +614,12 @@ impl NpkgRecipeProvenanceV1 {
 
         package_recipe.validate().map_err(map_recipe_err)?;
 
-        if slice_recipes.len() > MAX_NPKG_PROVENANCE_SLICES {
-            return Err(NpkgRecipeError::new(
-                E_NPKG_RECIPE_TOO_MANY_SLICES,
-                format!(
-                    "slice_recipes count {} exceeds maximum {MAX_NPKG_PROVENANCE_SLICES}",
-                    slice_recipes.len()
-                ),
-            ));
-        }
+        check_max_bound(
+            slice_recipes.len(),
+            MAX_NPKG_PROVENANCE_SLICES,
+            E_NPKG_RECIPE_TOO_MANY_SLICES,
+            "slice_recipes count",
+        )?;
 
         let mut seen_isa: BTreeSet<&str> = BTreeSet::new();
         for entry in slice_recipes {
@@ -601,7 +638,10 @@ impl NpkgRecipeProvenanceV1 {
             if !seen_isa.insert(entry.isa_profile.as_str()) {
                 return Err(NpkgRecipeError::new(
                     E_NPKG_RECIPE_DUPLICATE_ISA,
-                    format!("duplicate isa_profile `{}` in slice_recipes", entry.isa_profile),
+                    format!(
+                        "duplicate isa_profile `{}` in slice_recipes",
+                        entry.isa_profile
+                    ),
                 ));
             }
         }
@@ -635,14 +675,9 @@ impl NpkgRecipeProvenanceV1 {
             provenance_blake3,
         } = self;
 
-        let mut slices_buf = String::from("[");
-        for (idx, entry) in slice_recipes.iter().enumerate() {
-            if idx > 0 {
-                slices_buf.push(',');
-            }
-            slices_buf.push_str(&entry.to_canonical_json());
-        }
-        slices_buf.push(']');
+        let slices_buf = format_json_array(slice_recipes, |entry, out| {
+            out.push_str(&entry.to_canonical_json());
+        });
 
         format!(
             "{{\"schema\":{},\"package_recipe\":{},\"slice_recipes\":{},\"provenance_blake3\":{}}}",
@@ -675,27 +710,20 @@ impl NpkgRecipeProvenanceV1 {
         })?;
         let package_recipe = parse_nested_recipe(pkg_val, "package_recipe")?;
 
-        let slices_val = obj.get("slice_recipes").ok_or_else(|| {
-            NpkgRecipeError::new(
-                E_NPKG_RECIPE_MISSING_FIELD,
-                "missing required field `slice_recipes`",
-            )
-        })?;
-        let slices_arr = slices_val.as_array().map_err(|_| {
-            NpkgRecipeError::new(
-                E_NPKG_RECIPE_INVALID_VALUE,
-                "field `slice_recipes` must be a JSON array",
-            )
-        })?;
-        if slices_arr.len() > MAX_NPKG_PROVENANCE_SLICES {
-            return Err(NpkgRecipeError::new(
-                E_NPKG_RECIPE_TOO_MANY_SLICES,
-                format!(
-                    "slice_recipes count {} exceeds maximum {MAX_NPKG_PROVENANCE_SLICES}",
-                    slices_arr.len()
-                ),
-            ));
-        }
+        let slices_arr = require_field(obj, "slice_recipes")?
+            .as_array()
+            .map_err(|_| {
+                NpkgRecipeError::new(
+                    E_NPKG_RECIPE_INVALID_VALUE,
+                    "field `slice_recipes` must be a JSON array",
+                )
+            })?;
+        check_max_bound(
+            slices_arr.len(),
+            MAX_NPKG_PROVENANCE_SLICES,
+            E_NPKG_RECIPE_TOO_MANY_SLICES,
+            "slice_recipes count",
+        )?;
         let mut slice_recipes = Vec::with_capacity(slices_arr.len());
         for (idx, item) in slices_arr.iter().enumerate() {
             slice_recipes.push(NpkgSliceRecipeEntry::from_json_value(item, idx)?);
@@ -717,18 +745,11 @@ impl NpkgRecipeProvenanceV1 {
     /// rejecting duplicate keys, unknown fields, `slice_recipes.len() > 16`, duplicate
     /// `isa_profile`, invalid hex, or tampered `provenance_blake3` fail-closed.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, NpkgRecipeError> {
-        if bytes.len() > MAX_NPKG_PROVENANCE_JSON_BYTES {
-            return Err(NpkgRecipeError::new(
-                E_NPKG_RECIPE_JSON_SYNTAX,
-                format!(
-                    "provenance JSON size {} exceeds maximum {MAX_NPKG_PROVENANCE_JSON_BYTES}",
-                    bytes.len()
-                ),
-            ));
-        }
-        let text = core::str::from_utf8(bytes)
-            .map_err(|err| NpkgRecipeError::new(E_NPKG_RECIPE_UTF8, format!("invalid UTF-8: {err}")))?;
-        let root = parse_strict_json(text).map_err(map_mini_json_err)?;
+        let root = parse_bounded_json_root(
+            bytes,
+            MAX_NPKG_PROVENANCE_JSON_BYTES,
+            "provenance JSON size",
+        )?;
         Self::from_json_value(&root)
     }
 
@@ -750,8 +771,9 @@ impl NpkgRecipeProvenanceV1 {
                 ),
             ));
         }
-        let text = core::str::from_utf8(metadata_bytes)
-            .map_err(|err| NpkgRecipeError::new(E_NPKG_RECIPE_UTF8, format!("invalid UTF-8: {err}")))?;
+        let text = core::str::from_utf8(metadata_bytes).map_err(|err| {
+            NpkgRecipeError::new(E_NPKG_RECIPE_UTF8, format!("invalid UTF-8: {err}"))
+        })?;
         let root = parse_strict_json(text).map_err(map_mini_json_err)?;
         let obj = root.as_object().map_err(|_| {
             NpkgRecipeError::new(
@@ -802,7 +824,10 @@ impl NpkgRecipeProvenanceV1 {
 
         // 2. Bind `raw_npkg` to `view` to defeat stale-view / raw-buffer substitution.
         let raw_len_u64 = u64::try_from(raw_npkg.len()).map_err(|_| {
-            NpkgRecipeError::new(E_NPKG_RECIPE_SLICE_MISMATCH, "raw_npkg length overflows u64")
+            NpkgRecipeError::new(
+                E_NPKG_RECIPE_SLICE_MISMATCH,
+                "raw_npkg length overflows u64",
+            )
         })?;
         if raw_len_u64 != view.total_file_len() || raw_npkg.len() < NPKG_HEADER_SIZE {
             return Err(NpkgRecipeError::new(
@@ -814,7 +839,9 @@ impl NpkgRecipeProvenanceV1 {
                 ),
             ));
         }
-        let raw_hdr_hash = noble_pcc_elf_core::text_early_cutoff::blake3_hash_nostd(&raw_npkg[0..NPKG_HEADER_HASH_COVERED]);
+        let raw_hdr_hash = noble_pcc_elf_core::text_early_cutoff::blake3_hash_nostd(
+            &raw_npkg[0..NPKG_HEADER_HASH_COVERED],
+        );
         if !noble_pcc_elf_core::pqc_lms_core::ct_root_eq(&raw_hdr_hash, view.header_blake3()) {
             return Err(NpkgRecipeError::new(
                 E_NPKG_RECIPE_SLICE_MISMATCH,
@@ -836,12 +863,8 @@ impl NpkgRecipeProvenanceV1 {
             ));
         }
 
-        let raw_payload = checked_subslice(
-            raw_npkg,
-            view.payload_off(),
-            view.payload_len(),
-            "payload",
-        )?;
+        let raw_payload =
+            checked_subslice(raw_npkg, view.payload_off(), view.payload_len(), "payload")?;
         let raw_payload_b3 = *blake3::hash(raw_payload).as_bytes();
         if raw_payload_b3 != *view.artifact_blake3() {
             return Err(NpkgRecipeError::new(
@@ -956,7 +979,9 @@ impl NpkgRecipeProvenanceV1 {
                     let Some(entry) = by_isa.get(isa_str).copied() else {
                         return Err(NpkgRecipeError::new(
                             E_NPKG_RECIPE_MISSING_SLICE,
-                            format!("missing slice_recipes provenance entry for NFAT slice `{isa_str}`"),
+                            format!(
+                                "missing slice_recipes provenance entry for NFAT slice `{isa_str}`"
+                            ),
                         ));
                     };
                     if entry.recipe.expected_contract_id != view_contract_hex {
@@ -1067,7 +1092,10 @@ fn checked_subslice<'a>(
     buf.get(start..end).ok_or_else(|| {
         NpkgRecipeError::new(
             E_NPKG_RECIPE_SLICE_MISMATCH,
-            format!("{label} range {start}..{end} out of bounds for {} B", buf.len()),
+            format!(
+                "{label} range {start}..{end} out of bounds for {} B",
+                buf.len()
+            ),
         )
     })
 }
@@ -1219,15 +1247,7 @@ impl NpkgCompactWitnessKind {
                 validate_hex64(optimized_slice_blake3, "optimized_slice_blake3")?;
                 validate_hex64(base_receipt_blake3, "base_receipt_blake3")?;
 
-                if rule_hashes.is_empty() || rule_hashes.len() > MAX_NPKG_COMPACT_REWRITE_RULES {
-                    return Err(NpkgRecipeError::new(
-                        E_NPKG_WITNESS_INVALID_TRACE,
-                        format!(
-                            "rule_hashes length {} must be in 1..={MAX_NPKG_COMPACT_REWRITE_RULES}",
-                            rule_hashes.len()
-                        ),
-                    ));
-                }
+                check_rule_hashes_len(rule_hashes.len())?;
                 if rule_hashes.len() != rule_offsets.len() {
                     return Err(NpkgRecipeError::new(
                         E_NPKG_WITNESS_INVALID_TRACE,
@@ -1360,23 +1380,12 @@ impl NpkgCompactWitnessKind {
                 byte_len_before,
                 byte_len_after,
             } => {
-                let mut hashes_buf = String::from("[");
-                for (idx, rh) in rule_hashes.iter().enumerate() {
-                    if idx > 0 {
-                        hashes_buf.push(',');
-                    }
-                    hashes_buf.push_str(&escape_json_string(rh));
-                }
-                hashes_buf.push(']');
-
-                let mut offsets_buf = String::from("[");
-                for (idx, off) in rule_offsets.iter().enumerate() {
-                    if idx > 0 {
-                        offsets_buf.push(',');
-                    }
-                    offsets_buf.push_str(&format!("{off}"));
-                }
-                offsets_buf.push(']');
+                let hashes_buf = format_json_array(rule_hashes, |rh, out| {
+                    out.push_str(&escape_json_string(rh));
+                });
+                let offsets_buf = format_json_array(rule_offsets, |off, out| {
+                    out.push_str(&format!("{off}"));
+                });
 
                 format!(
                     "{{\"kind\":{},\"base_slice_blake3\":{},\"optimized_slice_blake3\":{},\"base_receipt_blake3\":{},\"rule_hashes\":{},\"rule_offsets\":{},\"ct_checked_final_program\":{},\"step_bound_non_increasing\":{},\"byte_len_before\":{},\"byte_len_after\":{}}}",
@@ -1405,7 +1414,11 @@ impl NpkgCompactWitnessKind {
         let kind_str = require_str_field(obj, "kind")?;
         match kind_str.as_str() {
             COMPACT_KIND_CHUNKED_TAG => {
-                reject_unknown_fields(obj, CHUNKED_MANIFEST_ALLOWED_FIELDS, COMPACT_KIND_CHUNKED_TAG)?;
+                reject_unknown_fields(
+                    obj,
+                    CHUNKED_MANIFEST_ALLOWED_FIELDS,
+                    COMPACT_KIND_CHUNKED_TAG,
+                )?;
                 let full_proof_blake3 = require_str_field(obj, "full_proof_blake3")?;
                 let manifest_castore_root = require_str_field(obj, "manifest_castore_root")?;
                 let chunk_count = require_u32_field(obj, "chunk_count")?;
@@ -1427,27 +1440,13 @@ impl NpkgCompactWitnessKind {
                 let optimized_slice_blake3 = require_str_field(obj, "optimized_slice_blake3")?;
                 let base_receipt_blake3 = require_str_field(obj, "base_receipt_blake3")?;
 
-                let hashes_val = obj.get("rule_hashes").ok_or_else(|| {
-                    NpkgRecipeError::new(
-                        E_NPKG_RECIPE_MISSING_FIELD,
-                        "missing required field `rule_hashes`",
-                    )
-                })?;
-                let hashes_arr = hashes_val.as_array().map_err(|_| {
+                let hashes_arr = require_field(obj, "rule_hashes")?.as_array().map_err(|_| {
                     NpkgRecipeError::new(
                         E_NPKG_RECIPE_INVALID_VALUE,
                         "field `rule_hashes` must be a JSON array",
                     )
                 })?;
-                if hashes_arr.is_empty() || hashes_arr.len() > MAX_NPKG_COMPACT_REWRITE_RULES {
-                    return Err(NpkgRecipeError::new(
-                        E_NPKG_WITNESS_INVALID_TRACE,
-                        format!(
-                            "rule_hashes length {} must be in 1..={MAX_NPKG_COMPACT_REWRITE_RULES}",
-                            hashes_arr.len()
-                        ),
-                    ));
-                }
+                check_rule_hashes_len(hashes_arr.len())?;
                 let mut rule_hashes = Vec::with_capacity(hashes_arr.len());
                 for (idx, item) in hashes_arr.iter().enumerate() {
                     let s = item.as_str().map_err(|_| {
@@ -1628,18 +1627,11 @@ impl NpkgCompactWitnessV1 {
     /// Strictly parse [`NpkgCompactWitnessV1`] from UTF-8 JSON bytes via `mini_json`,
     /// rejecting duplicate keys, unknown fields, invalid casts/bounds, and tampered `witness_blake3`.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, NpkgRecipeError> {
-        if bytes.len() > MAX_NPKG_COMPACT_WITNESS_JSON_BYTES {
-            return Err(NpkgRecipeError::new(
-                E_NPKG_RECIPE_JSON_SYNTAX,
-                format!(
-                    "compact witness JSON size {} exceeds maximum {MAX_NPKG_COMPACT_WITNESS_JSON_BYTES}",
-                    bytes.len()
-                ),
-            ));
-        }
-        let text = core::str::from_utf8(bytes)
-            .map_err(|err| NpkgRecipeError::new(E_NPKG_RECIPE_UTF8, format!("invalid UTF-8: {err}")))?;
-        let root = parse_strict_json(text).map_err(map_mini_json_err)?;
+        let root = parse_bounded_json_root(
+            bytes,
+            MAX_NPKG_COMPACT_WITNESS_JSON_BYTES,
+            "compact witness JSON size",
+        )?;
         let obj = root.as_object().map_err(|_| {
             NpkgRecipeError::new(
                 E_NPKG_RECIPE_INVALID_VALUE,
@@ -1862,6 +1854,30 @@ pub fn diff_npkg_provenance(
     })
 }
 
+fn slice_reverify_override(
+    slice_new_abi: Option<(String, String, String)>,
+    removed_isa_requires_reverify: bool,
+    contract_id: String,
+    old_abi_id: String,
+    new_abi_id: String,
+) -> Option<NpkgUpgradeDecision> {
+    if let Some((s_contract, s_old_abi, s_new_abi)) = slice_new_abi {
+        return Some(NpkgUpgradeDecision::ReverifyTargetAbiOnly {
+            contract_id: s_contract,
+            old_abi_id: s_old_abi,
+            new_abi_id: s_new_abi,
+        });
+    }
+    if removed_isa_requires_reverify {
+        return Some(NpkgUpgradeDecision::ReverifyTargetAbiOnly {
+            contract_id,
+            old_abi_id,
+            new_abi_id,
+        });
+    }
+    None
+}
+
 /// Fail-closed `.npkg` upgrade gate enforced BEFORE any `mmap(PROT_EXEC)`.
 ///
 /// - Validates `caller_expected_contract_id`, `old`, and `new`.
@@ -1948,19 +1964,14 @@ pub fn evaluate_npkg_upgrade_gate(
             contract_id,
             abi_id,
         } => {
-            if let Some((s_contract, old_abi_id, new_abi_id)) = slice_new_abi {
-                return Ok(NpkgUpgradeDecision::ReverifyTargetAbiOnly {
-                    contract_id: s_contract,
-                    old_abi_id,
-                    new_abi_id,
-                });
-            }
-            if removed_isa_requires_reverify {
-                return Ok(NpkgUpgradeDecision::ReverifyTargetAbiOnly {
-                    contract_id,
-                    old_abi_id: old_id.abi_id,
-                    new_abi_id: abi_id,
-                });
+            if let Some(decision) = slice_reverify_override(
+                slice_new_abi,
+                removed_isa_requires_reverify,
+                contract_id.clone(),
+                old_id.abi_id,
+                abi_id.clone(),
+            ) {
+                return Ok(decision);
             }
             Ok(NpkgUpgradeDecision::HotSwapCallersUnaffected {
                 contract_id,
@@ -1970,19 +1981,14 @@ pub fn evaluate_npkg_upgrade_gate(
         SemanticCutoffDecision::AstAlphaIdenticalSkipAll {
             canonical_ssa_blake3,
         } => {
-            if let Some((s_contract, old_abi_id, new_abi_id)) = slice_new_abi {
-                return Ok(NpkgUpgradeDecision::ReverifyTargetAbiOnly {
-                    contract_id: s_contract,
-                    old_abi_id,
-                    new_abi_id,
-                });
-            }
-            if removed_isa_requires_reverify {
-                return Ok(NpkgUpgradeDecision::ReverifyTargetAbiOnly {
-                    contract_id: new_id.contract_id,
-                    old_abi_id: old_id.abi_id,
-                    new_abi_id: new_id.abi_id,
-                });
+            if let Some(decision) = slice_reverify_override(
+                slice_new_abi,
+                removed_isa_requires_reverify,
+                new_id.contract_id.clone(),
+                old_id.abi_id,
+                new_id.abi_id.clone(),
+            ) {
+                return Ok(decision);
             }
             if slice_requires_hotswap {
                 return Ok(NpkgUpgradeDecision::HotSwapCallersUnaffected {
@@ -1996,4 +2002,3 @@ pub fn evaluate_npkg_upgrade_gate(
         }
     }
 }
-

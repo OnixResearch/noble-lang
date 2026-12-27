@@ -49,6 +49,11 @@ pub use noble_verify_core::npkg_core::{
     NpkgCoreErrorKind, NpkgCoreIsaProfile, NpkgElfKind, NpkgFatSliceRecord, NpkgFlatSymbolEntry,
     NpkgStructuralView,
 };
+pub use noble_verify_core::ports::{
+    ArtifactByteSourcePort, HashKernelPort, LmsVerifierPort, MonotonicClockPort, NpkgVerifierPort,
+    RustHashKernel, RustLmsVerifier, RustNpkgVerifier,
+};
+use noble_verify_core::pqc_lms::{ct_root_eq, encode_hex as core_encode_hex};
 pub use noble_verify_ext::npkg_recipe::{
     diff_npkg_provenance, evaluate_npkg_upgrade_gate, NpkgCompactWitnessKind,
     NpkgCompactWitnessTrustRole, NpkgCompactWitnessV1, NpkgRecipeError, NpkgRecipeProvenanceV1,
@@ -56,11 +61,6 @@ pub use noble_verify_ext::npkg_recipe::{
     E_NPKG_RECIPE_DIGEST_MISMATCH, E_NPKG_RECIPE_MISSING_FIELD, E_NPKG_RECIPE_SLICE_MISMATCH,
     E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
 };
-pub use noble_verify_core::ports::{
-    ArtifactByteSourcePort, HashKernelPort, LmsVerifierPort, MonotonicClockPort, NpkgVerifierPort,
-    RustHashKernel, RustLmsVerifier, RustNpkgVerifier,
-};
-use noble_verify_core::pqc_lms::{ct_root_eq, encode_hex as core_encode_hex};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "std")]
@@ -270,15 +270,19 @@ impl IsaProfile {
         }
     }
 
-    pub const fn wire_id(self) -> u32 {
+    const fn wire_id_and_priority(self) -> (u32, u32) {
         match self {
-            Self::X86_64Avx512Vl => 1,
-            Self::X86_64Avx2 => 2,
-            Self::X86_64Baseline => 3,
-            Self::Aarch64Neon => 4,
-            Self::Wasm32 => 5,
-            Self::Riscv64 => 6,
+            Self::X86_64Avx512Vl => (1, 300),
+            Self::X86_64Avx2 => (2, 200),
+            Self::X86_64Baseline => (3, 100),
+            Self::Aarch64Neon => (4, 200),
+            Self::Wasm32 => (5, 100),
+            Self::Riscv64 => (6, 100),
         }
+    }
+
+    pub const fn wire_id(self) -> u32 {
+        self.wire_id_and_priority().0
     }
 
     pub const fn from_wire_id(id: u32) -> Option<Self> {
@@ -303,14 +307,7 @@ impl IsaProfile {
     }
 
     pub const fn priority_rank(self) -> u32 {
-        match self {
-            Self::X86_64Avx512Vl => 300,
-            Self::X86_64Avx2 => 200,
-            Self::X86_64Baseline => 100,
-            Self::Aarch64Neon => 200,
-            Self::Wasm32 => 100,
-            Self::Riscv64 => 100,
-        }
+        self.wire_id_and_priority().1
     }
 
     pub fn parse_strict(raw: &str) -> Option<Self> {
@@ -405,67 +402,46 @@ pub struct HostIsaCaps {
 }
 
 impl HostIsaCaps {
-    pub const fn x86_64_baseline() -> Self {
+    const fn new(
+        arch: TargetArch,
+        x86_64_avx2: bool,
+        x86_64_avx512vl: bool,
+        aarch64_neon: bool,
+    ) -> Self {
         Self {
-            arch: TargetArch::X86_64,
-            x86_64_avx2: false,
-            x86_64_avx512vl: false,
-            aarch64_neon: false,
+            arch,
+            x86_64_avx2,
+            x86_64_avx512vl,
+            aarch64_neon,
         }
+    }
+
+    pub const fn x86_64_baseline() -> Self {
+        Self::new(TargetArch::X86_64, false, false, false)
     }
 
     pub const fn x86_64_avx2() -> Self {
-        Self {
-            arch: TargetArch::X86_64,
-            x86_64_avx2: true,
-            x86_64_avx512vl: false,
-            aarch64_neon: false,
-        }
+        Self::new(TargetArch::X86_64, true, false, false)
     }
 
     pub const fn x86_64_avx512vl() -> Self {
-        Self {
-            arch: TargetArch::X86_64,
-            x86_64_avx2: true,
-            x86_64_avx512vl: true,
-            aarch64_neon: false,
-        }
+        Self::new(TargetArch::X86_64, true, true, false)
     }
 
     pub const fn aarch64_neon() -> Self {
-        Self {
-            arch: TargetArch::Aarch64,
-            x86_64_avx2: false,
-            x86_64_avx512vl: false,
-            aarch64_neon: true,
-        }
+        Self::new(TargetArch::Aarch64, false, false, true)
     }
 
     pub const fn aarch64_no_neon() -> Self {
-        Self {
-            arch: TargetArch::Aarch64,
-            x86_64_avx2: false,
-            x86_64_avx512vl: false,
-            aarch64_neon: false,
-        }
+        Self::new(TargetArch::Aarch64, false, false, false)
     }
 
     pub const fn wasm32() -> Self {
-        Self {
-            arch: TargetArch::Wasm32,
-            x86_64_avx2: false,
-            x86_64_avx512vl: false,
-            aarch64_neon: false,
-        }
+        Self::new(TargetArch::Wasm32, false, false, false)
     }
 
     pub const fn riscv64() -> Self {
-        Self {
-            arch: TargetArch::Riscv64,
-            x86_64_avx2: false,
-            x86_64_avx512vl: false,
-            aarch64_neon: false,
-        }
+        Self::new(TargetArch::Riscv64, false, false, false)
     }
 
     /// Safe runtime host capability detection (`#![forbid(unsafe_code)]`, `std`) or
@@ -846,16 +822,17 @@ pub fn parse_pinned_spec_manifest_for_embed(
     let val = parse_strict_json_object(manifest_json)?;
     // Name v1 before decoding: its `symbols` values are bare digest strings with no offsets.
     let schema_field = val.get("schema").and_then(serde_json::Value::as_str);
-    if schema_field == Some(NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1) {
-        return Err(EmbedError::new(
-            "E_EMBED_PINNED_SPEC_V1_REJECTED",
+    crate::ensure_embed(
+        schema_field != Some(NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1),
+        "E_EMBED_PINNED_SPEC_V1_REJECTED",
+        || {
             format!(
                 "`{NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1}` pins do not fix symbol offsets, so the same symbol bytes \
                  can be re-laid-out; regenerate the pins as `{NPKG_PINNED_SPEC_MANIFEST_SCHEMA}` with per-symbol \
                  `spec_id`, `artifact_blake3` and `exec_offset`"
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     // v2 requires the key to be present; its value may be a hex digest or an explicit null.
     // An absent key is ambiguous and stays refused.
     if let Some(symbols_val) = val.get("symbols").and_then(serde_json::Value::as_object) {
@@ -863,15 +840,11 @@ pub fn parse_pinned_spec_manifest_for_embed(
             let declares_spec_id = symbol
                 .as_object()
                 .is_some_and(|obj| obj.contains_key("spec_id"));
-            if !declares_spec_id {
-                return Err(EmbedError::new(
-                    "E_EMBED_PINNED_SPEC_INVALID",
-                    format!(
-                        "pinned symbol `{name}` must declare `spec_id` (a hex digest or an \
-                         explicit null)"
-                    ),
-                ));
-            }
+            crate::ensure_embed(declares_spec_id, "E_EMBED_PINNED_SPEC_INVALID", || {
+                format!(
+                    "pinned symbol `{name}` must declare `spec_id` (a hex digest or an explicit null)"
+                )
+            })?;
         }
     }
     let parsed: UntrustedPinnedSpecManifest = serde_json::from_value(val).map_err(|e| {
@@ -1328,7 +1301,11 @@ fn select_slice_index(
     let mut best: Option<(usize, u32)> = None;
     for (idx, slice) in slices.iter().enumerate() {
         let host_ok = noble_verified_cores::embed_core::check_fat_host_isa_selected(
-            if host_caps.supports(slice.isa_profile) { 1 } else { 0 },
+            if host_caps.supports(slice.isa_profile) {
+                1
+            } else {
+                0
+            },
             1,
         )
         .is_ok();
@@ -1500,16 +1477,16 @@ fn map_core_npkg_error(err: NpkgCoreError) -> EmbedError {
 
 #[cfg(feature = "std")]
 fn reject_self_declared_admission(context: &str, value: Option<bool>) -> Result<(), EmbedError> {
-    if value == Some(true) {
-        return Err(EmbedError::new(
-            "E_EMBED_SELF_DECLARED_ADMISSION",
+    crate::ensure_embed(
+        value != Some(true),
+        "E_EMBED_SELF_DECLARED_ADMISSION",
+        || {
             format!(
                 "{context}=true is unsubstantiated: noble-embed authenticates bytes and span \
                  coverage but performs no semantic admission"
-            ),
-        ));
-    }
-    Ok(())
+            )
+        },
+    )
 }
 
 /// Pure `#![no_std]` + `alloc`, zero-POSIX `.npkg` container admission via an explicit
@@ -1520,8 +1497,14 @@ pub fn verify_npkg_bytes_with_port<'a, V: NpkgVerifierPort>(
     verifier: &V,
 ) -> Result<NpkgContainerView<'a>, EmbedError> {
     match auth {
-        NpkgCoreAuth::PinnedLmsSignature { pubkey, signature: _ }
-        | NpkgCoreAuth::PinnedLmsSignatureV2 { pubkey, signature: _ } => {
+        NpkgCoreAuth::PinnedLmsSignature {
+            pubkey,
+            signature: _,
+        }
+        | NpkgCoreAuth::PinnedLmsSignatureV2 {
+            pubkey,
+            signature: _,
+        } => {
             if noble_verify_core::npkg_v3_core::is_dev_ci_lms_pubkey(pubkey) {
                 return Err(EmbedError::new(
                     noble_verify_core::npkg_v3_core::E_RELEASE_DEV_KEY_FORBIDDEN,
@@ -1529,8 +1512,14 @@ pub fn verify_npkg_bytes_with_port<'a, V: NpkgVerifierPort>(
                 ));
             }
         }
-        NpkgCoreAuth::PinnedHssSignature { pubkey, signature: _ }
-        | NpkgCoreAuth::PinnedHssSignatureV2 { pubkey, signature: _ } => {
+        NpkgCoreAuth::PinnedHssSignature {
+            pubkey,
+            signature: _,
+        }
+        | NpkgCoreAuth::PinnedHssSignatureV2 {
+            pubkey,
+            signature: _,
+        } => {
             if noble_verify_core::npkg_v3_core::is_dev_ci_hss_pubkey(pubkey) {
                 return Err(EmbedError::new(
                     noble_verify_core::npkg_v3_core::E_RELEASE_DEV_KEY_FORBIDDEN,
@@ -1732,15 +1721,13 @@ pub fn require_hotswap_compatible_npkg_upgrade(
 
 #[cfg(feature = "std")]
 fn read_arr_32(bytes: &[u8], off: usize) -> Result<[u8; 32], EmbedError> {
-    let end = off
-        .checked_add(32)
-        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_TOO_SHORT", "header offset overflow"))?;
-    let slice = bytes
-        .get(off..end)
-        .ok_or_else(|| EmbedError::new("E_EMBED_NPKG_TOO_SHORT", "truncated .npkg header"))?;
-    let mut out = [0u8; 32];
-    out.copy_from_slice(slice);
-    Ok(out)
+    crate::read_exact_bytes(
+        bytes,
+        off,
+        "E_EMBED_NPKG_TOO_SHORT",
+        "header offset overflow",
+        "truncated .npkg header",
+    )
 }
 
 #[cfg(feature = "std")]
@@ -1751,12 +1738,9 @@ fn checked_slice<'a>(
     name: &'static str,
 ) -> Result<&'a [u8], EmbedError> {
     if len == 0 {
-        if off != 0 {
-            return Err(EmbedError::new(
-                "E_EMBED_NPKG_SECTION_OOB",
-                format!("empty section `{name}` has non-zero offset {off}"),
-            ));
-        }
+        crate::ensure_embed(off == 0, "E_EMBED_NPKG_SECTION_OOB", || {
+            format!("empty section `{name}` has non-zero offset {off}")
+        })?;
         return Ok(&[]);
     }
     let start = usize::try_from(off).map_err(|_| {
@@ -1780,6 +1764,24 @@ fn checked_slice<'a>(
 }
 
 #[cfg(feature = "std")]
+fn ensure_zero_padding_slice(
+    slice: &[u8],
+    base_offset: usize,
+    kind: &str,
+) -> Result<(), EmbedError> {
+    if let Some((rel, &b)) = slice.iter().enumerate().find(|(_, &b)| b != 0) {
+        return Err(EmbedError::new(
+            "E_EMBED_NPKG_PADDING_TAMPER",
+            format!(
+                "non-zero {kind} byte 0x{b:02x} at offset {}",
+                base_offset.saturating_add(rel)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "std")]
 fn verify_zero_gaps(
     buf: &[u8],
     regions: &mut [(usize, usize, &'static str)],
@@ -1788,38 +1790,14 @@ fn verify_zero_gaps(
     let mut cursor: usize = 0;
     let mut prev_name: &'static str = "start";
     for &(start, end, name) in regions.iter() {
-        if start < cursor {
-            return Err(EmbedError::new(
-                "E_EMBED_NPKG_OVERLAP",
-                format!("regions `{prev_name}` and `{name}` overlap"),
-            ));
-        }
-        for (rel, &b) in buf[cursor..start].iter().enumerate() {
-            if b != 0 {
-                return Err(EmbedError::new(
-                    "E_EMBED_NPKG_PADDING_TAMPER",
-                    format!(
-                        "non-zero padding byte 0x{b:02x} at offset {}",
-                        cursor.saturating_add(rel)
-                    ),
-                ));
-            }
-        }
+        crate::ensure_embed(start >= cursor, "E_EMBED_NPKG_OVERLAP", || {
+            format!("regions `{prev_name}` and `{name}` overlap")
+        })?;
+        ensure_zero_padding_slice(&buf[cursor..start], cursor, "padding")?;
         cursor = end;
         prev_name = name;
     }
-    for (rel, &b) in buf[cursor..].iter().enumerate() {
-        if b != 0 {
-            return Err(EmbedError::new(
-                "E_EMBED_NPKG_PADDING_TAMPER",
-                format!(
-                    "non-zero trailing padding byte 0x{b:02x} at offset {}",
-                    cursor.saturating_add(rel)
-                ),
-            ));
-        }
-    }
-    Ok(())
+    ensure_zero_padding_slice(&buf[cursor..], cursor, "trailing padding")
 }
 
 #[cfg(feature = "std")]
@@ -1873,22 +1851,16 @@ fn audit_native_elf64_slice_zero_unverified(
             format!("unsupported ELF e_type={e_type}"),
         ));
     }
-    if e_type != expected_e_type {
-        return Err(EmbedError::new(
-            "E_EMBED_ELF_TYPE",
-            format!("ELF e_type={e_type} disagrees with .npkg header flag expected e_type={expected_e_type}"),
-        ));
-    }
+    crate::ensure_embed(e_type == expected_e_type, "E_EMBED_ELF_TYPE", || {
+        format!("ELF e_type={e_type} disagrees with .npkg header flag expected e_type={expected_e_type}")
+    })?;
     let expected_machine = arch
         .expected_elf_machine()
         .ok_or_else(|| EmbedError::new("E_EMBED_ELF_ARCH", "non-ELF arch passed to ELF auditor"))?;
     let e_machine = read_u16_le(elf_bytes, 18)?;
-    if e_machine != expected_machine {
-        return Err(EmbedError::new(
-            "E_EMBED_ELF_ARCH",
-            format!("ELF e_machine {e_machine} != expected {expected_machine} for {arch}"),
-        ));
-    }
+    crate::ensure_embed(e_machine == expected_machine, "E_EMBED_ELF_ARCH", || {
+        format!("ELF e_machine {e_machine} != expected {expected_machine} for {arch}")
+    })?;
 
     let e_phoff = usize::try_from(read_u64_le(elf_bytes, 32)?)
         .map_err(|_| EmbedError::new("E_EMBED_ELF_PHDR", "e_phoff overflows usize"))?;
@@ -2083,12 +2055,11 @@ fn audit_native_elf64_slice_zero_unverified(
         }
     }
 
-    if exec_count != 1 {
-        return Err(EmbedError::new(
-            "E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES",
-            format!("expected exactly 1 PF_X PT_LOAD segment, found {exec_count}"),
-        ));
-    }
+    crate::ensure_embed(
+        exec_count == 1,
+        "E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES",
+        || format!("expected exactly 1 PF_X PT_LOAD segment, found {exec_count}"),
+    )?;
     let (text_vaddr, off, sz) = exec_seg.ok_or_else(|| {
         EmbedError::new("E_EMBED_NPKG_UNVERIFIED_EXEC_BYTES", "missing PF_X segment")
     })?;
@@ -2405,6 +2376,20 @@ fn build_verified_symbol_bindings(
 }
 
 #[cfg(feature = "std")]
+fn ensure_declared_max_stack(
+    declared_max: Option<u32>,
+    actual_max: u32,
+    context: &str,
+) -> Result<(), EmbedError> {
+    if let Some(declared) = declared_max {
+        crate::ensure_embed(declared >= actual_max, "E_EMBED_NPKG_SYMBOL_FORGED", || {
+            format!("{context} {declared} is below max stack bound {actual_max}")
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "std")]
 fn verify_fat_slices_embed(
     header: &ParsedHeader,
     metadata: &WireMetadata,
@@ -2519,21 +2504,21 @@ fn verify_fat_slices_embed(
             ));
         }
         let slice_spec_arr = decode_hex_32(slice_spec_hex, "slice.spec_id")?;
-        if slice_spec_arr != header.spec_id {
-            return Err(EmbedError::new(
-                "E_EMBED_NPKG_SPEC_ID_MISMATCH",
-                format!("slice `{isa_profile}` spec_id disagrees with canonical bundle spec_id"),
-            ));
-        }
+        crate::ensure_embed(
+            slice_spec_arr == header.spec_id,
+            "E_EMBED_NPKG_SPEC_ID_MISMATCH",
+            || format!("slice `{isa_profile}` spec_id disagrees with canonical bundle spec_id"),
+        )?;
         let slice_contract_arr = decode_hex_32(slice_contract_hex, "slice.contract_id")?;
-        if slice_contract_arr != header.contract_id {
-            return Err(EmbedError::new(
-                "E_EMBED_NPKG_CONTRACT_MISMATCH",
+        crate::ensure_embed(
+            slice_contract_arr == header.contract_id,
+            "E_EMBED_NPKG_CONTRACT_MISMATCH",
+            || {
                 format!(
                     "slice `{isa_profile}` contract_id disagrees with canonical bundle contract_id"
-                ),
-            ));
-        }
+                )
+            },
+        )?;
         let slice_abi_arr = decode_hex_32(slice_abi_hex, "slice.abi_id")?;
         let expected_art_arr = decode_hex_32(slice_art_hex, "slice.artifact_blake3")?;
         let expected_exec_arr = decode_hex_32(slice_exec_hex, "slice.exec_blake3")?;
@@ -2577,12 +2562,9 @@ fn verify_fat_slices_embed(
             ));
         }
 
-        if *payload_size_bytes == 0 {
-            return Err(EmbedError::new(
-                "E_EMBED_NPKG_SECTION_OOB",
-                format!("fat slice `{isa_profile}` payload_size_bytes must be > 0"),
-            ));
-        }
+        crate::ensure_embed(*payload_size_bytes != 0, "E_EMBED_NPKG_SECTION_OOB", || {
+            format!("fat slice `{isa_profile}` payload_size_bytes must be > 0")
+        })?;
         let slice_pay_bytes = checked_slice(
             payload,
             *payload_offset,
@@ -2778,16 +2760,11 @@ fn verify_fat_slices_embed(
         .filter_map(|s| s.stack_bound_bytes)
         .max()
         .unwrap_or(0);
-    if let Some(declared_max) = metadata.max_stack_bound_bytes {
-        if declared_max < max_slice_stack {
-            return Err(EmbedError::new(
-                "E_EMBED_NPKG_SYMBOL_FORGED",
-                format!(
-                    "fat metadata.max_stack_bound_bytes {declared_max} is below slice stack bound {max_slice_stack}"
-                ),
-            ));
-        }
-    }
+    ensure_declared_max_stack(
+        metadata.max_stack_bound_bytes,
+        max_slice_stack,
+        "fat metadata.max_stack_bound_bytes",
+    )?;
     Ok(out_slices)
 }
 
@@ -3217,23 +3194,32 @@ pub fn load_verified_npkg(
         // influence the evidence depth. No closed-enum rejection is needed for admission.
     }
 
-    if decode_hex_32(meta_spec_id, "metadata.spec_id")? != spec_id {
-        return Err(EmbedError::new(
+    for (raw, field, expected, code, label) in [
+        (
+            meta_spec_id,
+            "metadata.spec_id",
+            spec_id,
             "E_EMBED_NPKG_SPEC_ID_MISMATCH",
-            "metadata.spec_id disagrees with header.spec_id",
-        ));
-    }
-    if decode_hex_32(meta_contract_id, "metadata.contract_id")? != contract_id {
-        return Err(EmbedError::new(
+            "spec_id",
+        ),
+        (
+            meta_contract_id,
+            "metadata.contract_id",
+            contract_id,
             "E_EMBED_NPKG_CONTRACT_MISMATCH",
-            "metadata.contract_id disagrees with header.contract_id",
-        ));
-    }
-    if decode_hex_32(meta_abi_id, "metadata.abi_id")? != abi_id {
-        return Err(EmbedError::new(
+            "contract_id",
+        ),
+        (
+            meta_abi_id,
+            "metadata.abi_id",
+            abi_id,
             "E_EMBED_NPKG_ABI_MISMATCH",
-            "metadata.abi_id disagrees with header.abi_id",
-        ));
+            "abi_id",
+        ),
+    ] {
+        crate::ensure_embed(decode_hex_32(raw, field)? == expected, code, || {
+            format!("metadata.{label} disagrees with header.{label}")
+        })?;
     }
 
     let reconstructed_header = ParsedHeader {
@@ -3307,12 +3293,12 @@ pub fn load_verified_npkg(
                     format!("duplicate metadata symbol `{}` in v1 .npkg", ms.name),
                 ));
             }
-            let Some(flat) = flat_by_name.get(ms.name.as_str()) else {
-                return Err(EmbedError::new(
+            let flat = flat_by_name.get(ms.name.as_str()).ok_or_else(|| {
+                EmbedError::new(
                     "E_EMBED_NPKG_SYMBOL_FORGED",
                     format!("metadata symbol `{}` missing from binary symtab", ms.name),
-                ));
-            };
+                )
+            })?;
             if flat.size != ms.size_bytes
                 || flat.stack_bound != ms.stack_bound_bytes
                 || ms.exec_offset.is_some_and(|off| off != flat.offset)
@@ -3337,34 +3323,18 @@ pub fn load_verified_npkg(
             &flat_syms,
         )?;
         for ms in &metadata.symbols {
-            let Some(flat) = flat_by_name.get(ms.name.as_str()) else {
-                return Err(EmbedError::new(
-                    "E_EMBED_NPKG_SYMBOL_FORGED",
-                    format!("metadata symbol `{}` missing from binary symtab", ms.name),
-                ));
-            };
+            let flat = flat_by_name[ms.name.as_str()];
             validate_declared_symbol_metadata(exec_text_slice, 0, text_vaddr, ms, flat)?;
         }
         let verified_syms =
             build_verified_symbol_bindings(exec_text_slice, &flat_syms, &metadata.symbols)?;
-        let max_flat_stack = flat_syms
-            .iter()
-            .map(|s| s.stack_bound)
-            .max()
-            .unwrap_or(0);
-        if let Some(declared_max) = metadata.max_stack_bound_bytes {
-            if declared_max < max_flat_stack {
-                return Err(EmbedError::new(
-                    "E_EMBED_NPKG_SYMBOL_FORGED",
-                    format!(
-                        "metadata.max_stack_bound_bytes {declared_max} is below max symbol stack bound {max_flat_stack}"
-                    ),
-                ));
-            }
-        }
-        let max_stack = metadata
-            .max_stack_bound_bytes
-            .unwrap_or(max_flat_stack);
+        let max_flat_stack = flat_syms.iter().map(|s| s.stack_bound).max().unwrap_or(0);
+        ensure_declared_max_stack(
+            metadata.max_stack_bound_bytes,
+            max_flat_stack,
+            "metadata.max_stack_bound_bytes",
+        )?;
+        let max_stack = metadata.max_stack_bound_bytes.unwrap_or(max_flat_stack);
         vec![VerifiedNpkgIsaSlice {
             isa_profile: profile,
             target_arch: profile.target_arch(),
@@ -3563,4 +3533,3 @@ pub fn load_verified_npkg_for_current_host(
 ) -> Result<VerifiedNpkgBinding, EmbedError> {
     load_verified_npkg(npkg_bytes, auth, HostIsaCaps::detect_current_host())
 }
-

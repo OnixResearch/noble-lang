@@ -52,9 +52,11 @@ use noble_verify_core::option_b_dag::{
 use noble_verify_core::pilot_binding::{
     HintFragment, ValidatedImageBinding, E_IMAGE_EXTRA_EXEC_BYTES, E_IMAGE_FRAGMENT_DISPLACED,
     E_IMAGE_FRAGMENT_DUPLICATE, E_IMAGE_INVALID_JUMP_TARGET, E_IMAGE_LOADER_BYTES_MISMATCH,
-    E_IMAGE_UNDECODABLE_GAP, E_IMAGE_UNDECODABLE_INSTRUCTION, E_IMAGE_UNDECLARED_BRANCH_TARGET,
+    E_IMAGE_UNDECLARED_BRANCH_TARGET, E_IMAGE_UNDECODABLE_GAP, E_IMAGE_UNDECODABLE_INSTRUCTION,
 };
-use noble_verify_core::ports::{CheckedExportReceipt, NoStdLeanKernel, ProofKernelError, ProofKernelPort};
+use noble_verify_core::ports::{
+    CheckedExportReceipt, NoStdLeanKernel, ProofKernelError, ProofKernelPort,
+};
 use noble_verify_core::pqc_lms::{decode_hex, encode_hex};
 use noble_verify_core::resource_bound::{
     AccountingRule, BoundExpr, InputDomain, InputParamRange, ProvenBound, ResourceEvidence,
@@ -480,7 +482,8 @@ fn hash_str_list(domain: &str, items: &[String]) -> [u8; 32] {
 }
 
 fn canonical_bridge_theorem_ref() -> TheoremRef {
-    let digest = *blake3::hash(b"noble-region-bridge/v1\0NobleRegionBridge.bridge_transfer").as_bytes();
+    let digest =
+        *blake3::hash(b"noble-region-bridge/v1\0NobleRegionBridge.bridge_transfer").as_bytes();
     TheoremRef::new(VCGEN_BRIDGE_MODULE, VCGEN_BRIDGE_THEOREM_REF, digest)
         .unwrap_or_else(|_| unreachable!("static non-empty bridge TheoremRef"))
 }
@@ -547,16 +550,20 @@ impl LinearInsnBound {
         if s > self.max_s {
             return Err(VcGenRefineError::new(
                 E_VCGEN_BOUND_MISMATCH,
-                format!("source measure S={s} exceeds declared domain max_s={}", self.max_s),
+                format!(
+                    "source measure S={s} exceeds declared domain max_s={}",
+                    self.max_s
+                ),
             ));
         }
-        noble_pcc_elf_core::admission_core::checked_bound_eval_affine(self.a, s, self.b)
-            .map_err(|_| {
+        noble_pcc_elf_core::admission_core::checked_bound_eval_affine(self.a, s, self.b).map_err(
+            |_| {
                 VcGenRefineError::new(
                     E_VCGEN_BOUND_MISMATCH,
                     format!("checked affine overflow in ({} * {s}) + {}", self.a, self.b),
                 )
-            })
+            },
+        )
     }
 
     /// Converts this checked linear bound into a validated [`ProvenBound`] in
@@ -603,13 +610,40 @@ impl LinearInsnBound {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SwBreakStmtAst {
     Nop,
-    SetConst { dst: u64, imm: u64 },
-    Copy { dst: u64, src: u64 },
-    BinOp { op: &'static str, dst: u64, lhs: u64, rhs: u64 },
-    Load { width: &'static str, dst: u64, base: u64, idx: u64 },
-    Store { width: &'static str, base: u64, idx: u64, val: u64 },
-    ForLoop { count: u64, iter: u64, body: Box<SwBreakStmtAst> },
-    BreakIf { cond: u64 },
+    SetConst {
+        dst: u64,
+        imm: u64,
+    },
+    Copy {
+        dst: u64,
+        src: u64,
+    },
+    BinOp {
+        op: &'static str,
+        dst: u64,
+        lhs: u64,
+        rhs: u64,
+    },
+    Load {
+        width: &'static str,
+        dst: u64,
+        base: u64,
+        idx: u64,
+    },
+    Store {
+        width: &'static str,
+        base: u64,
+        idx: u64,
+        val: u64,
+    },
+    ForLoop {
+        count: u64,
+        iter: u64,
+        body: Box<SwBreakStmtAst>,
+    },
+    BreakIf {
+        cond: u64,
+    },
     Pair(Box<SwBreakStmtAst>, Box<SwBreakStmtAst>),
 }
 
@@ -712,7 +746,9 @@ impl SwBreakStmtAst {
 
     fn to_expr_ast(&self) -> OptionBNoStdExprAst {
         match self {
-            Self::Nop => OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.nop".to_string()),
+            Self::Nop => {
+                OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.nop".to_string())
+            }
             Self::SetConst { dst, imm } => OptionBNoStdExprAst::app_chain(
                 OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.setConst".to_string()),
                 vec![nat_ofnat_ast(*dst), bitvec64_ofnat_ast(*imm)],
@@ -738,7 +774,9 @@ impl SwBreakStmtAst {
             } => OptionBNoStdExprAst::app_chain(
                 OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.load".to_string()),
                 vec![
-                    OptionBNoStdExprAst::Const("X86_64StoreWorldSem.MemRegionClass.ram".to_string()),
+                    OptionBNoStdExprAst::Const(
+                        "X86_64StoreWorldSem.MemRegionClass.ram".to_string(),
+                    ),
                     OptionBNoStdExprAst::Const(format!("X86_64CallLinkSem.LoadWidth.{width}")),
                     nat_ofnat_ast(*dst),
                     nat_ofnat_ast(*base),
@@ -753,7 +791,9 @@ impl SwBreakStmtAst {
             } => OptionBNoStdExprAst::app_chain(
                 OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.store".to_string()),
                 vec![
-                    OptionBNoStdExprAst::Const("X86_64StoreWorldSem.MemRegionClass.ram".to_string()),
+                    OptionBNoStdExprAst::Const(
+                        "X86_64StoreWorldSem.MemRegionClass.ram".to_string(),
+                    ),
                     OptionBNoStdExprAst::Const(format!("X86_64StoreWorldSem.StoreWidth.{width}")),
                     nat_ofnat_ast(*base),
                     nat_ofnat_ast(*idx),
@@ -762,7 +802,11 @@ impl SwBreakStmtAst {
             ),
             Self::ForLoop { count, iter, body } => OptionBNoStdExprAst::app_chain(
                 OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.forLoop".to_string()),
-                vec![nat_ofnat_ast(*count), nat_ofnat_ast(*iter), body.to_expr_ast()],
+                vec![
+                    nat_ofnat_ast(*count),
+                    nat_ofnat_ast(*iter),
+                    body.to_expr_ast(),
+                ],
             ),
             Self::BreakIf { cond } => OptionBNoStdExprAst::app(
                 OptionBNoStdExprAst::Const("NobleBoundedBreakSem.SWBreakStmt.breakIf".to_string()),
@@ -805,9 +849,9 @@ impl PostValExprAst {
         match self {
             Self::ParamGpr(g) => format!("(regs X86_64RegAllocSem.Gpr.{g})"),
             Self::Const64(c) => format!("(BitVec.ofNat 64 {c})"),
-            Self::BitAndConst { gpr, mask } => format!(
-                "(BitVec.and (regs X86_64RegAllocSem.Gpr.{gpr}) (BitVec.ofNat 64 {mask}))"
-            ),
+            Self::BitAndConst { gpr, mask } => {
+                format!("(BitVec.and (regs X86_64RegAllocSem.Gpr.{gpr}) (BitVec.ofNat 64 {mask}))")
+            }
         }
     }
 
@@ -1004,10 +1048,7 @@ fn render_post_spec_lean(clauses: &[PostClauseAst]) -> String {
             [first, rest @ ..] => format!("(And {} {})", first.render_lean(), fold_lean(rest)),
         }
     }
-    format!(
-        "fun regs roSize retVal _ mw g => {}",
-        fold_lean(clauses)
-    )
+    format!("fun regs roSize retVal _ mw g => {}", fold_lean(clauses))
 }
 
 fn build_post_spec_expr_ast(clauses: &[PostClauseAst]) -> OptionBNoStdExprAst {
@@ -1023,17 +1064,27 @@ fn build_post_spec_expr_ast(clauses: &[PostClauseAst]) -> OptionBNoStdExprAst {
     }
     let body = fold_ast(clauses);
     OptionBNoStdExprAst::Lam {
-        ty: Box::new(OptionBNoStdExprAst::Const("X86_64RegAllocSem.RegFile".to_string())),
+        ty: Box::new(OptionBNoStdExprAst::Const(
+            "X86_64RegAllocSem.RegFile".to_string(),
+        )),
         body: Box::new(OptionBNoStdExprAst::Lam {
             ty: Box::new(OptionBNoStdExprAst::Const("Nat".to_string())),
             body: Box::new(OptionBNoStdExprAst::Lam {
-                ty: Box::new(OptionBNoStdExprAst::Const("X86_64ScalarSuperoptSem.W".to_string())),
+                ty: Box::new(OptionBNoStdExprAst::Const(
+                    "X86_64ScalarSuperoptSem.W".to_string(),
+                )),
                 body: Box::new(OptionBNoStdExprAst::Lam {
-                    ty: Box::new(OptionBNoStdExprAst::Const("NobleNative.Refine.SEnv".to_string())),
+                    ty: Box::new(OptionBNoStdExprAst::Const(
+                        "NobleNative.Refine.SEnv".to_string(),
+                    )),
                     body: Box::new(OptionBNoStdExprAst::Lam {
-                        ty: Box::new(OptionBNoStdExprAst::Const("X86_64StoreWorldSem.World".to_string())),
+                        ty: Box::new(OptionBNoStdExprAst::Const(
+                            "X86_64StoreWorldSem.World".to_string(),
+                        )),
                         body: Box::new(OptionBNoStdExprAst::Lam {
-                            ty: Box::new(OptionBNoStdExprAst::Const("NobleNative.Refine.Gh".to_string())),
+                            ty: Box::new(OptionBNoStdExprAst::Const(
+                                "NobleNative.Refine.Gh".to_string(),
+                            )),
                             body: Box::new(body),
                         }),
                     }),
@@ -1154,7 +1205,9 @@ fn parse_post_clause(
             .ok_or_else(|| {
                 VcGenRefineError::new(
                     E_VCGEN_POST_UNPROVED,
-                    format!("unsupported memory predicate `{lhs_mem}` in `@post` clause `{clause}`"),
+                    format!(
+                        "unsupported memory predicate `{lhs_mem}` in `@post` clause `{clause}`"
+                    ),
                 )
             })?;
         let Some((buf_ident, idx_ident)) = inner.split_once('+') else {
@@ -1166,13 +1219,19 @@ fn parse_post_clause(
         if idx_ident.trim() != iter_var {
             return Err(VcGenRefineError::new(
                 E_VCGEN_POST_UNPROVED,
-                format!("`mem.u8[...]` index `{}` disagrees with quantifier `{iter_var}`", idx_ident.trim()),
+                format!(
+                    "`mem.u8[...]` index `{}` disagrees with quantifier `{iter_var}`",
+                    idx_ident.trim()
+                ),
             ));
         }
         let buf_gpr = *param_gprs.get(buf_ident.trim()).ok_or_else(|| {
             VcGenRefineError::new(
                 E_VCGEN_POST_UNPROVED,
-                format!("unknown buffer parameter `{}` in `@post` clause `{clause}`", buf_ident.trim()),
+                format!(
+                    "unknown buffer parameter `{}` in `@post` clause `{clause}`",
+                    buf_ident.trim()
+                ),
             )
         })?;
         let val = parse_post_val_expr(rhs_val.trim(), param_gprs)?;
@@ -1231,7 +1290,9 @@ fn parse_post_clause(
     }
     Err(VcGenRefineError::new(
         E_VCGEN_POST_UNPROVED,
-        format!("unsupported `@post` clause `{clause}` (consumer refuses to ignore unparsed `@post`)"),
+        format!(
+            "unsupported `@post` clause `{clause}` (consumer refuses to ignore unparsed `@post`)"
+        ),
     ))
 }
 
@@ -1268,6 +1329,66 @@ fn fold_stmt_list(stmts: Vec<SwBreakStmtAst>) -> SwBreakStmtAst {
 
 const MAX_SW_BREAK_DEPTH: usize = 32;
 
+fn parse_buf_op_width_and_ops<'a>(
+    rest: &'a str,
+    op_name: &str,
+    width_kind: &str,
+    expected_arity: usize,
+    line: &str,
+) -> Result<(&'static str, Vec<&'a str>), VcGenRefineError> {
+    let Some((width_raw, operands)) = rest.split_once(' ') else {
+        return Err(VcGenRefineError::new(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("malformed `{op_name}` `{line}`"),
+        ));
+    };
+    let width = match width_raw.trim() {
+        "u8" => "u8",
+        "u16" => "u16",
+        "u32" => "u32",
+        "u64" => "u64",
+        other => {
+            return Err(VcGenRefineError::new(
+                E_VCGEN_SPEC_MISMATCH,
+                format!("unsupported {width_kind} width `{other}` in `{line}`"),
+            ));
+        }
+    };
+    let ops: Vec<&str> = operands.split(',').map(str::trim).collect();
+    if ops.len() != expected_arity {
+        return Err(VcGenRefineError::new(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("`{op_name}.{width}` requires {expected_arity} operands: `{line}`"),
+        ));
+    }
+    Ok((width, ops))
+}
+
+fn push_bounded_annotation(
+    clauses: &mut Vec<String>,
+    rest: &str,
+    tag: &str,
+    line_no: usize,
+    empty_code: &'static str,
+) -> Result<String, VcGenRefineError> {
+    let clause = rest.trim();
+    if clause.is_empty() {
+        return Err(VcGenRefineError::new(
+            empty_code,
+            format!("line {line_no}: empty `{tag}` annotation"),
+        ));
+    }
+    if clauses.len() >= MAX_VCGEN_ANNOTATIONS {
+        return Err(VcGenRefineError::new(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("line {line_no}: too many `{tag}` annotations"),
+        ));
+    }
+    let owned = clause.to_string();
+    clauses.push(owned.clone());
+    Ok(owned)
+}
+
 fn parse_sw_break_block(
     lines: &[String],
     pos: &mut usize,
@@ -1284,7 +1405,10 @@ fn parse_sw_break_block(
         ));
     }
     let mut stmts: Vec<SwBreakStmtAst> = Vec::new();
-    let alloc_slot = |name: &str, slots: &mut BTreeMap<String, u64>, next_slot: &mut u64| -> Result<u64, VcGenRefineError> {
+    let alloc_slot = |name: &str,
+                      slots: &mut BTreeMap<String, u64>,
+                      next_slot: &mut u64|
+     -> Result<u64, VcGenRefineError> {
         if let Some(&existing) = slots.get(name) {
             return Ok(existing);
         }
@@ -1295,14 +1419,15 @@ fn parse_sw_break_block(
         slots.insert(name.to_string(), id);
         Ok(id)
     };
-    let lookup_slot = |name: &str, slots: &BTreeMap<String, u64>| -> Result<u64, VcGenRefineError> {
-        slots.get(name).copied().ok_or_else(|| {
-            VcGenRefineError::new(
-                E_VCGEN_SPEC_MISMATCH,
-                format!("reference to undefined NSSA slot `{name}`"),
-            )
-        })
-    };
+    let lookup_slot =
+        |name: &str, slots: &BTreeMap<String, u64>| -> Result<u64, VcGenRefineError> {
+            slots.get(name).copied().ok_or_else(|| {
+                VcGenRefineError::new(
+                    E_VCGEN_SPEC_MISMATCH,
+                    format!("reference to undefined NSSA slot `{name}`"),
+                )
+            })
+        };
 
     while *pos < lines.len() {
         let line = lines[*pos].trim();
@@ -1336,7 +1461,10 @@ fn parse_sw_break_block(
         if let Some(rest) = line.strip_prefix("for ") {
             // `for %i in 0..%len {`
             let header = rest.strip_suffix('{').ok_or_else(|| {
-                VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, format!("malformed `for` header `{line}`"))
+                VcGenRefineError::new(
+                    E_VCGEN_SPEC_MISMATCH,
+                    format!("malformed `for` header `{line}`"),
+                )
             })?;
             let Some((iter_raw, range_raw)) = header.split_once(" in ") else {
                 return Err(VcGenRefineError::new(
@@ -1375,32 +1503,7 @@ fn parse_sw_break_block(
             continue;
         }
         if let Some(rest) = line.strip_prefix("buf.store.") {
-            // `buf.store.u8 %out, %i, %byte`
-            let Some((width_raw, operands)) = rest.split_once(' ') else {
-                return Err(VcGenRefineError::new(
-                    E_VCGEN_SPEC_MISMATCH,
-                    format!("malformed `buf.store` `{line}`"),
-                ));
-            };
-            let width = match width_raw.trim() {
-                "u8" => "u8",
-                "u16" => "u16",
-                "u32" => "u32",
-                "u64" => "u64",
-                other => {
-                    return Err(VcGenRefineError::new(
-                        E_VCGEN_SPEC_MISMATCH,
-                        format!("unsupported store width `{other}` in `{line}`"),
-                    ));
-                }
-            };
-            let ops: Vec<&str> = operands.split(',').map(str::trim).collect();
-            if ops.len() != 3 {
-                return Err(VcGenRefineError::new(
-                    E_VCGEN_SPEC_MISMATCH,
-                    format!("`buf.store.{width}` requires 3 operands: `{line}`"),
-                ));
-            }
+            let (width, ops) = parse_buf_op_width_and_ops(rest, "buf.store", "store", 3, line)?;
             let base = lookup_slot(ops[0], slots)?;
             let idx = lookup_slot(ops[1], slots)?;
             let val = lookup_slot(ops[2], slots)?;
@@ -1439,31 +1542,8 @@ fn parse_sw_break_block(
                 continue;
             }
             if let Some(load_rest) = rhs.strip_prefix("buf.load.") {
-                let Some((width_raw, operands)) = load_rest.split_once(' ') else {
-                    return Err(VcGenRefineError::new(
-                        E_VCGEN_SPEC_MISMATCH,
-                        format!("malformed `buf.load` `{line}`"),
-                    ));
-                };
-                let width = match width_raw.trim() {
-                    "u8" => "u8",
-                    "u16" => "u16",
-                    "u32" => "u32",
-                    "u64" => "u64",
-                    other => {
-                        return Err(VcGenRefineError::new(
-                            E_VCGEN_SPEC_MISMATCH,
-                            format!("unsupported load width `{other}` in `{line}`"),
-                        ));
-                    }
-                };
-                let ops: Vec<&str> = operands.split(',').map(str::trim).collect();
-                if ops.len() != 2 {
-                    return Err(VcGenRefineError::new(
-                        E_VCGEN_SPEC_MISMATCH,
-                        format!("`buf.load.{width}` requires 2 operands: `{line}`"),
-                    ));
-                }
+                let (width, ops) =
+                    parse_buf_op_width_and_ops(load_rest, "buf.load", "load", 2, line)?;
                 let base = lookup_slot(ops[0], slots)?;
                 let idx = lookup_slot(ops[1], slots)?;
                 let dst = alloc_slot(dst_name, slots, next_slot)?;
@@ -1525,7 +1605,14 @@ use loop_vcgen::{audit_and_build_bounded_loop_vcs, RawLoopAnnotationGroup};
 fn compile_nssa_body_to_sw_break_prog(
     params: &[String],
     body_lines: &[String],
-) -> Result<(SwBreakProgAst, BTreeMap<String, &'static str>, BTreeMap<String, u64>), VcGenRefineError> {
+) -> Result<
+    (
+        SwBreakProgAst,
+        BTreeMap<String, &'static str>,
+        BTreeMap<String, u64>,
+    ),
+    VcGenRefineError,
+> {
     let mut slots: BTreeMap<String, u64> = BTreeMap::new();
     let mut param_gprs: BTreeMap<String, &'static str> = BTreeMap::new();
     for (idx, p) in params.iter().enumerate() {
@@ -1542,7 +1629,15 @@ fn compile_nssa_body_to_sw_break_prog(
     let mut next_slot = params.len() as u64;
     let mut pos = 0usize;
     let mut ret_slot: Option<u64> = None;
-    let body = parse_sw_break_block(body_lines, &mut pos, &mut slots, &mut next_slot, &mut ret_slot, true, 0)?;
+    let body = parse_sw_break_block(
+        body_lines,
+        &mut pos,
+        &mut slots,
+        &mut next_slot,
+        &mut ret_slot,
+        true,
+        0,
+    )?;
     if pos != body_lines.len() {
         return Err(VcGenRefineError::new(
             E_VCGEN_SPEC_MISMATCH,
@@ -1550,7 +1645,10 @@ fn compile_nssa_body_to_sw_break_prog(
         ));
     }
     let ret = ret_slot.ok_or_else(|| {
-        VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, "NSSA function missing `ret` statement")
+        VcGenRefineError::new(
+            E_VCGEN_SPEC_MISMATCH,
+            "NSSA function missing `ret` statement",
+        )
     })?;
     Ok((
         SwBreakProgAst {
@@ -1647,12 +1745,12 @@ fn parse_fn_header(line: &str) -> Result<(String, Vec<String>), VcGenRefineError
     let rest = line.strip_prefix("fn ").ok_or_else(|| {
         VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, "expected `fn <name>(...) -> ... {`")
     })?;
-    let open = rest.find('(').ok_or_else(|| {
-        VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, "fn header missing `(`")
-    })?;
-    let close = rest.find(')').ok_or_else(|| {
-        VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, "fn header missing `)`")
-    })?;
+    let open = rest
+        .find('(')
+        .ok_or_else(|| VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, "fn header missing `(`"))?;
+    let close = rest
+        .find(')')
+        .ok_or_else(|| VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, "fn header missing `)`"))?;
     if close <= open {
         return Err(VcGenRefineError::new(
             E_VCGEN_SPEC_MISMATCH,
@@ -1804,20 +1902,13 @@ impl AnnotatedNssaSpec {
             }
             if fn_header.is_none() {
                 if let Some(rest) = line.strip_prefix("@pre ") {
-                    let clause = rest.trim();
-                    if clause.is_empty() {
-                        return Err(VcGenRefineError::new(
-                            E_VCGEN_SPEC_MISMATCH,
-                            format!("line {line_no}: empty `@pre` annotation"),
-                        ));
-                    }
-                    if pre_clauses.len() >= MAX_VCGEN_ANNOTATIONS {
-                        return Err(VcGenRefineError::new(
-                            E_VCGEN_SPEC_MISMATCH,
-                            format!("line {line_no}: too many `@pre` annotations"),
-                        ));
-                    }
-                    pre_clauses.push(clause.to_string());
+                    let clause = push_bounded_annotation(
+                        &mut pre_clauses,
+                        rest,
+                        "@pre",
+                        line_no,
+                        E_VCGEN_SPEC_MISMATCH,
+                    )?;
                     stripped_lines.push(format!("@pre {clause}"));
                     continue;
                 }
@@ -1828,20 +1919,13 @@ impl AnnotatedNssaSpec {
                     ));
                 }
                 if let Some(rest) = line.strip_prefix("@post ") {
-                    let clause = rest.trim();
-                    if clause.is_empty() {
-                        return Err(VcGenRefineError::new(
-                            E_VCGEN_POST_UNPROVED,
-                            format!("line {line_no}: empty `@post` annotation"),
-                        ));
-                    }
-                    if post_clauses.len() >= MAX_VCGEN_ANNOTATIONS {
-                        return Err(VcGenRefineError::new(
-                            E_VCGEN_SPEC_MISMATCH,
-                            format!("line {line_no}: too many `@post` annotations"),
-                        ));
-                    }
-                    post_clauses.push(clause.to_string());
+                    let _ = push_bounded_annotation(
+                        &mut post_clauses,
+                        rest,
+                        "@post",
+                        line_no,
+                        E_VCGEN_POST_UNPROVED,
+                    )?;
                     continue;
                 }
                 if line == "@post" {
@@ -1890,7 +1974,11 @@ impl AnnotatedNssaSpec {
             }
 
             // Inside function body
-            if line == "@post" || line.starts_with("@post ") || line == "@pre" || line.starts_with("@pre ") {
+            if line == "@post"
+                || line.starts_with("@post ")
+                || line == "@pre"
+                || line.starts_with("@pre ")
+            {
                 return Err(VcGenRefineError::new(
                     E_VCGEN_SPEC_MISMATCH,
                     format!("line {line_no}: `@pre`/`@post` annotations must appear before `fn`"),
@@ -1903,27 +1991,20 @@ impl AnnotatedNssaSpec {
                 ));
             }
             if let Some(rest) = line.strip_prefix("@inv ") {
-                let clause = rest.trim();
-                if clause.is_empty() {
-                    return Err(VcGenRefineError::new(
-                        E_VCGEN_SPEC_MISMATCH,
-                        format!("line {line_no}: empty `@inv` annotation"),
-                    ));
-                }
-                if contains_ident_token(clause, "ret") {
+                if contains_ident_token(rest.trim(), "ret") {
                     return Err(VcGenRefineError::new(
                         E_VCGEN_SPEC_MISMATCH,
                         format!("line {line_no}: `@inv` must not reference `ret`"),
                     ));
                 }
-                if inv_clauses.len() >= MAX_VCGEN_ANNOTATIONS {
-                    return Err(VcGenRefineError::new(
-                        E_VCGEN_SPEC_MISMATCH,
-                        format!("line {line_no}: too many `@inv` annotations"),
-                    ));
-                }
-                inv_clauses.push(clause.to_string());
-                pending_invs.push(clause.to_string());
+                let clause = push_bounded_annotation(
+                    &mut inv_clauses,
+                    rest,
+                    "@inv",
+                    line_no,
+                    E_VCGEN_SPEC_MISMATCH,
+                )?;
+                pending_invs.push(clause);
                 continue;
             }
             if line == "@decreases" {
@@ -1943,7 +2024,9 @@ impl AnnotatedNssaSpec {
                 if pending_decreases.is_some() {
                     return Err(VcGenRefineError::new(
                         E_VCGEN_MEASURE_NON_DECREASING,
-                        format!("line {line_no}: duplicate `@decreases` annotation before `for` loop"),
+                        format!(
+                            "line {line_no}: duplicate `@decreases` annotation before `for` loop"
+                        ),
                     ));
                 }
                 pending_decreases = Some(measure.to_string());
@@ -1963,7 +2046,9 @@ impl AnnotatedNssaSpec {
                 if pending_invs.is_empty() {
                     return Err(VcGenRefineError::new(
                         E_VCGEN_POST_UNPROVED,
-                        format!("line {line_no}: `for` loop requires at least one `@inv` invariant"),
+                        format!(
+                            "line {line_no}: `for` loop requires at least one `@inv` invariant"
+                        ),
                     ));
                 }
                 let header_inner = line
@@ -2023,7 +2108,10 @@ impl AnnotatedNssaSpec {
                             }
                         }
                         brace_depth = brace_depth.checked_sub(1).ok_or_else(|| {
-                            VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, "unbalanced `}` in NSSA body")
+                            VcGenRefineError::new(
+                                E_VCGEN_SPEC_MISMATCH,
+                                "unbalanced `}` in NSSA body",
+                            )
                         })?;
                         if brace_depth == 0 {
                             fn_closed = true;
@@ -2480,7 +2568,10 @@ impl ConsumerNativeRefineStatement {
                 | E_IMAGE_UNDECODABLE_INSTRUCTION => E_VCGEN_TAMPERED_BYTES,
                 _ => E_VCGEN_HINT_DISPLACED,
             };
-            VcGenRefineError::new(mapped_code, format!("image binding failed ({}): {}", err.code, err.message))
+            VcGenRefineError::new(
+                mapped_code,
+                format!("image binding failed ({}): {}", err.code, err.message),
+            )
         })?;
 
         let claim_id = {
@@ -2640,9 +2731,9 @@ impl ConsumerNativeRefineStatement {
             },
             OptionBNoStdExpectedDef {
                 name: VCGEN_DEF_POST_SPEC.to_string(),
-                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(
-                    build_post_spec_expr_ast(&self.spec.parsed_post_clauses),
-                ),
+                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(build_post_spec_expr_ast(
+                    &self.spec.parsed_post_clauses,
+                )),
             },
             OptionBNoStdExpectedDef {
                 name: VCGEN_DEF_POST_BLAKE3.to_string(),
@@ -2880,7 +2971,10 @@ fn classify_proof_kernel_error(
         }
         ProofKernelError::KernelCheck(e) => VcGenRefineError::new(
             E_VCGEN_POST_UNPROVED,
-            format!("NoStdLeanKernel CIC check failed ({}): {}", e.code, e.message),
+            format!(
+                "NoStdLeanKernel CIC check failed ({}): {}",
+                e.code, e.message
+            ),
         ),
         ProofKernelError::Sandbox(e) => VcGenRefineError::new(
             E_VCGEN_SPEC_MISMATCH,
@@ -2964,8 +3058,10 @@ pub fn verify_native_refine_export_nostd(
 
     let binding = statement.to_nostd_option_b_binding(pinned_base_decls, max_export_bytes);
     let kernel = NoStdLeanKernel::new();
-    let checked_export = ProofKernelPort::verify_option_b_export(&kernel, raw_ndjson, &binding, limits)
-        .map_err(|err| classify_proof_kernel_error(statement, raw_ndjson, max_export_bytes, err))?;
+    let checked_export = ProofKernelPort::verify_option_b_export(
+        &kernel, raw_ndjson, &binding, limits,
+    )
+    .map_err(|err| classify_proof_kernel_error(statement, raw_ndjson, max_export_bytes, err))?;
 
     // Honest ReleaseProfile gating: `SpecVerified` admission is ONLY minted after C1 + CIC kernel
     // verified every compiled-in `NobleNssaVcGen` + `NobleNative.Refine` + `NobleRegionBridge` anchor!
@@ -3054,13 +3150,14 @@ pub fn verify_native_refine_export_nostd(
     )
     .map_err(|e| VcGenRefineError::new(E_VCGEN_SPEC_MISMATCH, e.message))?;
 
-    let admission_capability = noble_verify_core::evidence::AdmissionCapability::from_verified_replay(
-        &policy,
-        &research,
-        ReleaseProfile::SpecVerified,
-        &verified_thm,
-    )
-    .map_err(|e| VcGenRefineError::new(E_VCGEN_POST_UNPROVED, e.message))?;
+    let admission_capability =
+        noble_verify_core::evidence::AdmissionCapability::from_verified_replay(
+            &policy,
+            &research,
+            ReleaseProfile::SpecVerified,
+            &verified_thm,
+        )
+        .map_err(|e| VcGenRefineError::new(E_VCGEN_POST_UNPROVED, e.message))?;
 
     let fn_name = statement.spec().fn_name().to_string();
     let spec_id = statement.spec().spec_id();
@@ -3109,4 +3206,3 @@ pub fn verify_native_refine_export_nostd(
         receipt_blake3,
     })
 }
-

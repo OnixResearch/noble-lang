@@ -72,25 +72,52 @@ impl BareMetalHotswapErrorKind {
             Self::ActiveSlotAlreadyInstalled => "E_BM_WX_ACTIVE_ALREADY_INSTALLED",
             Self::RevokedHistoryFull => "E_BM_WX_REVOKED_HISTORY_FULL",
             Self::RevokedRangeReuse => "E_BAREMETAL_REVOKED_RANGE_REUSE",
-            Self::WxCore(err) => match err {
-                WxHotswapError::NullBaseVaddr => "E_BM_WX_NULL_BASE_VADDR",
-                WxHotswapError::UnalignedBaseVaddr => "E_BM_WX_UNALIGNED_BASE_VADDR",
-                WxHotswapError::ZeroPages => "E_BM_WX_ZERO_PAGES",
-                WxHotswapError::EmptyCode => "E_BM_WX_EMPTY_CODE",
-                WxHotswapError::RangeSizeOverflow => "E_BM_WX_RANGE_SIZE_OVERFLOW",
-                WxHotswapError::RangeEndOverflow => "E_BM_WX_RANGE_END_OVERFLOW",
-                WxHotswapError::CodeExceedsPages => "E_BM_WX_CODE_EXCEEDS_PAGES",
-                WxHotswapError::InvalidPermissionState => "E_BM_WX_INVALID_PERM_STATE",
-                WxHotswapError::AdmissionNotVerified => "E_BM_WX_ADMISSION_NOT_VERIFIED",
-                WxHotswapError::BytesHashMismatch => "E_BM_WX_BYTES_HASH_MISMATCH",
-                WxHotswapError::TlbNotFlushed => "E_BM_WX_TLB_NOT_FLUSHED",
-                WxHotswapError::GenerationOverflow => "E_BM_WX_GENERATION_OVERFLOW",
-                WxHotswapError::GenerationNotMonotone => "E_BM_WX_GENERATION_NOT_MONOTONE",
-                WxHotswapError::SlotsNotDisjoint => "E_BM_WX_SLOTS_NOT_DISJOINT",
-                WxHotswapError::SlotRevoked => "E_BM_WX_SLOT_REVOKED",
-            },
+            Self::WxCore(err) => wx_hotswap_error_code(err),
         }
     }
+}
+
+pub(crate) const fn wx_hotswap_error_code(err: WxHotswapError) -> &'static str {
+    match err {
+        WxHotswapError::NullBaseVaddr => "E_BM_WX_NULL_BASE_VADDR",
+        WxHotswapError::UnalignedBaseVaddr => "E_BM_WX_UNALIGNED_BASE_VADDR",
+        WxHotswapError::ZeroPages => "E_BM_WX_ZERO_PAGES",
+        WxHotswapError::EmptyCode => "E_BM_WX_EMPTY_CODE",
+        WxHotswapError::RangeSizeOverflow => "E_BM_WX_RANGE_SIZE_OVERFLOW",
+        WxHotswapError::RangeEndOverflow => "E_BM_WX_RANGE_END_OVERFLOW",
+        WxHotswapError::CodeExceedsPages => "E_BM_WX_CODE_EXCEEDS_PAGES",
+        WxHotswapError::InvalidPermissionState => "E_BM_WX_INVALID_PERM_STATE",
+        WxHotswapError::AdmissionNotVerified => "E_BM_WX_ADMISSION_NOT_VERIFIED",
+        WxHotswapError::BytesHashMismatch => "E_BM_WX_BYTES_HASH_MISMATCH",
+        WxHotswapError::TlbNotFlushed => "E_BM_WX_TLB_NOT_FLUSHED",
+        WxHotswapError::GenerationOverflow => "E_BM_WX_GENERATION_OVERFLOW",
+        WxHotswapError::GenerationNotMonotone => "E_BM_WX_GENERATION_NOT_MONOTONE",
+        WxHotswapError::SlotsNotDisjoint => "E_BM_WX_SLOTS_NOT_DISJOINT",
+        WxHotswapError::SlotRevoked => "E_BM_WX_SLOT_REVOKED",
+    }
+}
+
+fn ensure_baremetal_code_bounds(
+    code: &[u8],
+    empty_msg: &'static str,
+    label: &'static str,
+) -> Result<(), BareMetalHotswapError> {
+    if code.is_empty() {
+        return Err(BareMetalHotswapError::new(
+            BareMetalHotswapErrorKind::EmptyCodeImage,
+            empty_msg,
+        ));
+    }
+    if code.len() > MAX_BAREMETAL_CODE_BYTES {
+        return Err(BareMetalHotswapError::new(
+            BareMetalHotswapErrorKind::CodeImageTooLarge,
+            format!(
+                "{label} length {} exceeds MAX_BAREMETAL_CODE_BYTES ({MAX_BAREMETAL_CODE_BYTES})",
+                code.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Fail-closed structured error returned by [`BareMetalAdmissionLoader`] and
@@ -276,22 +303,11 @@ impl BareMetalAdmissionLoader {
         }
 
         let exec_slice = structure.exec_text_slice();
-        if exec_slice.is_empty() {
-            return Err(BareMetalHotswapError::new(
-                BareMetalHotswapErrorKind::EmptyCodeImage,
-                "npkg v3 exec_text section is empty",
-            ));
-        }
-        if exec_slice.len() > MAX_BAREMETAL_CODE_BYTES {
-            return Err(BareMetalHotswapError::new(
-                BareMetalHotswapErrorKind::CodeImageTooLarge,
-                format!(
-                    "npkg v3 exec_text length {} exceeds MAX_BAREMETAL_CODE_BYTES ({})",
-                    exec_slice.len(),
-                    MAX_BAREMETAL_CODE_BYTES
-                ),
-            ));
-        }
+        ensure_baremetal_code_bounds(
+            exec_slice,
+            "npkg v3 exec_text section is empty",
+            "npkg v3 exec_text",
+        )?;
 
         let actual_exec_b3 = *blake3::hash(exec_slice).as_bytes();
         if !ct_root_eq(&actual_exec_b3, structure.exec_text_blake3()) {
@@ -525,22 +541,7 @@ impl BareMetalWxDispatcher {
             source_kind,
         } = image;
 
-        if code_bytes.is_empty() {
-            return Err(BareMetalHotswapError::new(
-                BareMetalHotswapErrorKind::EmptyCodeImage,
-                "cannot stage empty code image",
-            ));
-        }
-        if code_bytes.len() > MAX_BAREMETAL_CODE_BYTES {
-            return Err(BareMetalHotswapError::new(
-                BareMetalHotswapErrorKind::CodeImageTooLarge,
-                format!(
-                    "code length {} exceeds MAX_BAREMETAL_CODE_BYTES ({})",
-                    code_bytes.len(),
-                    MAX_BAREMETAL_CODE_BYTES
-                ),
-            ));
-        }
+        ensure_baremetal_code_bounds(code_bytes, "cannot stage empty code image", "code")?;
 
         let observed_b3 = *blake3::hash(code_bytes).as_bytes();
         let digest_ok = match source_kind {
@@ -637,11 +638,12 @@ impl BareMetalWxDispatcher {
                 format!("AdmissionSlotBinding derivation failed: {e}"),
             )
         })?;
-        let cap_matches = ct_root_eq(
-            &capability.identities().artifact_blake3,
-            &expected_artifact_blake3,
-        ) && ct_root_eq(&capability.capability_blake3(), &expected_capability_blake3)
-            && ct_root_eq(&binding.slot_binding_blake3(), &slot_binding_blake3);
+        let cap_matches =
+            ct_root_eq(
+                &capability.identities().artifact_blake3,
+                &expected_artifact_blake3,
+            ) && ct_root_eq(&capability.capability_blake3(), &expected_capability_blake3)
+                && ct_root_eq(&binding.slot_binding_blake3(), &slot_binding_blake3);
         if !cap_matches {
             return Err(BareMetalHotswapError::from_wx_core(
                 WxHotswapError::AdmissionNotVerified,
@@ -713,10 +715,14 @@ impl BareMetalWxDispatcher {
                 "Verus-verified I-cache flush witness mismatch",
             ));
         }
-        let flushed_descriptor =
-            wx_mark_tlb_flushed_with_witness(descriptor, flush, &expected_code_blake3).map_err(
-                |e| BareMetalHotswapError::from_wx_core(e, "wx_mark_tlb_flushed_with_witness failed"),
-            )?;
+        let flushed_descriptor = wx_mark_tlb_flushed_with_witness(
+            descriptor,
+            flush,
+            &expected_code_blake3,
+        )
+        .map_err(|e| {
+            BareMetalHotswapError::from_wx_core(e, "wx_mark_tlb_flushed_with_witness failed")
+        })?;
 
         Ok(ManagedWxSlot {
             descriptor: flushed_descriptor,
@@ -835,4 +841,3 @@ impl BareMetalWxDispatcher {
         Ok(active_ref.descriptor)
     }
 }
-

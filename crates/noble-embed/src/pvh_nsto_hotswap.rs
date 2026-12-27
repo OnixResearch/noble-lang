@@ -19,13 +19,7 @@
 //!   self-eviction, cycle, loosened bound, or weakened subtyping variance) leaves ALL active
 //!   slots, `WxPageSlot`s, generations, and `table_blake3` 100% untouched.
 
-use alloc::{
-    collections::BTreeMap,
-    format,
-    string::String,
-    vec,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 use core::fmt;
 
 use noble_pcc_elf_core::wx_hotswap_core::{
@@ -51,8 +45,7 @@ use crate::baremetal_hotswap::{MAX_BAREMETAL_CODE_BYTES, MAX_REVOKED_SLOT_HISTOR
 pub const PVH_MAX_NSTO_SLOTS: usize = 64;
 
 /// Early-cutoff classification proving dependent callers remain valid without re-proof.
-pub const PVH_CALLER_ADMITTED_UNDER_TIGHTER_CALLEE: &str =
-    "caller_admitted_under_tighter_callee";
+pub const PVH_CALLER_ADMITTED_UNDER_TIGHTER_CALLEE: &str = "caller_admitted_under_tighter_callee";
 
 /// Exhaustive closed error kind for bare-metal PVH `.nsto` DAG hot-swap operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,23 +97,7 @@ impl PvhNstoHotswapErrorKind {
             Self::RevokedHistoryFull => "E_BM_WX_REVOKED_HISTORY_FULL",
             Self::RevokedRangeReuse => "E_BAREMETAL_REVOKED_RANGE_REUSE",
             Self::TransitionFaultInjected => "E_PVH_HOTSWAP_CRASH_ROLLBACK",
-            Self::WxCore(err) => match err {
-                WxHotswapError::NullBaseVaddr => "E_BM_WX_NULL_BASE_VADDR",
-                WxHotswapError::UnalignedBaseVaddr => "E_BM_WX_UNALIGNED_BASE_VADDR",
-                WxHotswapError::ZeroPages => "E_BM_WX_ZERO_PAGES",
-                WxHotswapError::EmptyCode => "E_BM_WX_EMPTY_CODE",
-                WxHotswapError::RangeSizeOverflow => "E_BM_WX_RANGE_SIZE_OVERFLOW",
-                WxHotswapError::RangeEndOverflow => "E_BM_WX_RANGE_END_OVERFLOW",
-                WxHotswapError::CodeExceedsPages => "E_BM_WX_CODE_EXCEEDS_PAGES",
-                WxHotswapError::InvalidPermissionState => "E_BM_WX_INVALID_PERM_STATE",
-                WxHotswapError::AdmissionNotVerified => "E_BM_WX_ADMISSION_NOT_VERIFIED",
-                WxHotswapError::BytesHashMismatch => "E_BM_WX_BYTES_HASH_MISMATCH",
-                WxHotswapError::TlbNotFlushed => "E_BM_WX_TLB_NOT_FLUSHED",
-                WxHotswapError::GenerationOverflow => "E_BM_WX_GENERATION_OVERFLOW",
-                WxHotswapError::GenerationNotMonotone => "E_BM_WX_GENERATION_NOT_MONOTONE",
-                WxHotswapError::SlotsNotDisjoint => "E_BM_WX_SLOTS_NOT_DISJOINT",
-                WxHotswapError::SlotRevoked => "E_BM_WX_SLOT_REVOKED",
-            },
+            Self::WxCore(err) => crate::baremetal_hotswap::wx_hotswap_error_code(err),
             Self::StoreCore(k) => k.code(),
         }
     }
@@ -190,9 +167,8 @@ pub trait PvhWxTransitionPort {
         flush_witness: &IcacheFlushWitness,
         expected_code_blake3: &[u8; 32],
     ) -> Result<WxPageSlot, PvhNstoHotswapError> {
-        wx_mark_tlb_flushed_with_witness(sealed, flush_witness, expected_code_blake3).map_err(|e| {
-            PvhNstoHotswapError::from_wx(e, "wx_mark_tlb_flushed_with_witness failed")
-        })
+        wx_mark_tlb_flushed_with_witness(sealed, flush_witness, expected_code_blake3)
+            .map_err(|e| PvhNstoHotswapError::from_wx(e, "wx_mark_tlb_flushed_with_witness failed"))
     }
 
     fn on_before_commit(
@@ -467,9 +443,7 @@ impl BareMetalNstoDagDispatcher {
     }
 
     pub fn core_slot_generation(&self, dep_slot_index: usize) -> Option<u64> {
-        self.core_table
-            .slot(dep_slot_index)
-            .map(|s| s.generation())
+        self.core_table.slot(dep_slot_index).map(|s| s.generation())
     }
 
     pub fn slot_inclusive_stack_bytes(&self, dep_slot_index: usize) -> Option<u64> {
@@ -532,14 +506,12 @@ impl BareMetalNstoDagDispatcher {
                     })?;
                 }
             }
-            inc_stacks[u] = local_stacks[u]
-                .checked_add(max_dep_stack)
-                .ok_or_else(|| {
-                    PvhNstoHotswapError::new(
-                        PvhNstoHotswapErrorKind::InclusiveStackWidened,
-                        "PVH transitive inclusive stack bound overflow",
-                    )
-                })?;
+            inc_stacks[u] = local_stacks[u].checked_add(max_dep_stack).ok_or_else(|| {
+                PvhNstoHotswapError::new(
+                    PvhNstoHotswapErrorKind::InclusiveStackWidened,
+                    "PVH transitive inclusive stack bound overflow",
+                )
+            })?;
             inc_insns[u] = local_insns[u].checked_add(sum_dep_insn).ok_or_else(|| {
                 PvhNstoHotswapError::new(
                     PvhNstoHotswapErrorKind::InclusiveInsnWidened,
@@ -704,20 +676,19 @@ impl BareMetalNstoDagDispatcher {
             .map_err(|e| PvhNstoHotswapError::from_wx(e, "wx_begin_stage failed"))?;
         self.ensure_disjoint_from_revoked(staged_desc)?;
 
-        let backing_len = usize::try_from(num_pages.checked_mul(WX_PAGE_SIZE_4K).ok_or_else(
-            || {
+        let backing_len =
+            usize::try_from(num_pages.checked_mul(WX_PAGE_SIZE_4K).ok_or_else(|| {
                 PvhNstoHotswapError::new(
                     PvhNstoHotswapErrorKind::PageCountOverflow,
                     "page backing byte length overflow",
                 )
-            },
-        )?)
-        .map_err(|_| {
-            PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::CodeImageTooLarge,
-                "page backing exceeds usize",
-            )
-        })?;
+            })?)
+            .map_err(|_| {
+                PvhNstoHotswapError::new(
+                    PvhNstoHotswapErrorKind::CodeImageTooLarge,
+                    "page backing exceeds usize",
+                )
+            })?;
         let mut page_backing = vec![0u8; backing_len];
         page_backing[..code.len()].copy_from_slice(code);
 
@@ -770,6 +741,103 @@ impl BareMetalNstoDagDispatcher {
         Ok((ready_desc, page_backing))
     }
 
+    fn apply_inclusive_bounds(&mut self, inc_stacks: &[u64], inc_insns: &[u64]) {
+        for (i, m) in self.modules.iter_mut().enumerate() {
+            m.inclusive_stack_bytes = inc_stacks[i];
+            m.inclusive_insn_bound = inc_insns[i];
+        }
+    }
+
+    fn check_hotswap_deps_and_acyclic(
+        &self,
+        slot_idx: usize,
+        old_key: [u8; 32],
+        new_key: [u8; 32],
+        new_artifact: &StoreCasNode,
+        label: &str,
+    ) -> Result<[u64; PVH_MAX_NSTO_SLOTS], PvhNstoHotswapError> {
+        let table_slots: Vec<[u8; 32]> = self
+            .core_table
+            .slots()
+            .iter()
+            .map(|s| s.node().artifact_blake3())
+            .collect();
+        check_hotswap_deps_survive(
+            slot_idx,
+            &old_key,
+            &new_key,
+            new_artifact.deps(),
+            &table_slots,
+        )
+        .map_err(|err| match err {
+            StoreDepCoreError::HotswapDepEvicted => PvhNstoHotswapError::new(
+                PvhNstoHotswapErrorKind::HotswapDepEvicted,
+                format!("{label} hot-swap candidate depends on evicted old artifact"),
+            ),
+            StoreDepCoreError::HotswapDepNotAdmitted
+            | StoreDepCoreError::InvalidHotswapSlot
+            | StoreDepCoreError::HotswapOldKeyMismatch
+            | StoreDepCoreError::DepRecordOutOfBounds
+            | StoreDepCoreError::DepGraphEdgeSliceMismatch
+            | StoreDepCoreError::DepGraphRankBufTooShort
+            | StoreDepCoreError::DepGraphNodeOutOfBounds
+            | StoreDepCoreError::DepGraphCycle => PvhNstoHotswapError::new(
+                PvhNstoHotswapErrorKind::DepNotAdmitted,
+                format!("{label} hot-swap dependency check failed: {err:?}"),
+            ),
+        })?;
+        let candidate_masks = self.compute_hotswap_candidate_masks(slot_idx, old_key, new_artifact);
+        Self::validate_dep_masks_acyclic(self.core_table.len(), &candidate_masks)?;
+        Ok(candidate_masks)
+    }
+
+    fn check_hotswap_inclusive_bounds(
+        &self,
+        slot_idx: usize,
+        candidate_masks: &[u64; PVH_MAX_NSTO_SLOTS],
+        new_artifact: &StoreCasNode,
+        new_local_insn_bound: u64,
+        old_bounds: (u64, u64),
+        label: &str,
+    ) -> Result<(u64, Vec<u64>, Vec<u64>), PvhNstoHotswapError> {
+        let (old_inclusive_stack, old_inclusive_insn) = old_bounds;
+        let new_local_stack = node_local_max_stack(new_artifact);
+        let mut cand_local_stacks: Vec<u64> = self
+            .modules
+            .iter()
+            .map(|m| m.local_max_stack_bytes)
+            .collect();
+        cand_local_stacks[slot_idx] = new_local_stack;
+        let mut cand_local_insns: Vec<u64> =
+            self.modules.iter().map(|m| m.local_insn_bound).collect();
+        cand_local_insns[slot_idx] = new_local_insn_bound;
+        let (cand_inc_stacks, cand_inc_insns) = Self::recompute_inclusive_bounds(
+            self.core_table.len(),
+            candidate_masks,
+            &cand_local_stacks,
+            &cand_local_insns,
+        )?;
+        if cand_inc_stacks[slot_idx] > old_inclusive_stack {
+            return Err(PvhNstoHotswapError::new(
+                PvhNstoHotswapErrorKind::InclusiveStackWidened,
+                format!(
+                    "{label} hot-swap widened inclusive_stack_bytes ({} > {})",
+                    cand_inc_stacks[slot_idx], old_inclusive_stack
+                ),
+            ));
+        }
+        if cand_inc_insns[slot_idx] > old_inclusive_insn {
+            return Err(PvhNstoHotswapError::new(
+                PvhNstoHotswapErrorKind::InclusiveInsnWidened,
+                format!(
+                    "{label} hot-swap widened inclusive_insn_bound ({} > {})",
+                    cand_inc_insns[slot_idx], old_inclusive_insn
+                ),
+            ));
+        }
+        Ok((new_local_stack, cand_inc_stacks, cand_inc_insns))
+    }
+
     /// Install an initial proof-admitted Store-Native `.npkg` v3 CAS node into the PVH
     /// `ArtifactBaseTable` via Verus `wx_begin_stage -> wx_seal_rx_with_integrity_permit ->
     /// wx_mark_tlb_flushed_with_witness -> wx_can_execute`.
@@ -781,7 +849,9 @@ impl BareMetalNstoDagDispatcher {
         if self.core_table.len() >= PVH_MAX_NSTO_SLOTS {
             return Err(PvhNstoHotswapError::new(
                 PvhNstoHotswapErrorKind::TableFull,
-                format!("PVH Store-Native CAS table reached PVH_MAX_NSTO_SLOTS ({PVH_MAX_NSTO_SLOTS})"),
+                format!(
+                    "PVH Store-Native CAS table reached PVH_MAX_NSTO_SLOTS ({PVH_MAX_NSTO_SLOTS})"
+                ),
             ));
         }
 
@@ -842,8 +912,12 @@ impl BareMetalNstoDagDispatcher {
         local_stacks.push(local_max_stack_bytes);
         let mut local_insns: Vec<u64> = self.modules.iter().map(|m| m.local_insn_bound).collect();
         local_insns.push(req.local_insn_bound);
-        let (inc_stacks, inc_insns) =
-            Self::recompute_inclusive_bounds(new_count, &candidate_masks, &local_stacks, &local_insns)?;
+        let (inc_stacks, inc_insns) = Self::recompute_inclusive_bounds(
+            new_count,
+            &candidate_masks,
+            &local_stacks,
+            &local_insns,
+        )?;
 
         // P1-1: Verify Verus pairwise W^X disjointness against ALL active slots BEFORE staging/copying!
         let mut staged_table = self.core_table.clone();
@@ -865,10 +939,7 @@ impl BareMetalNstoDagDispatcher {
 
         // Atomic commit.
         self.core_table = staged_table;
-        for (i, m) in self.modules.iter_mut().enumerate() {
-            m.inclusive_stack_bytes = inc_stacks[i];
-            m.inclusive_insn_bound = inc_insns[i];
-        }
+        self.apply_inclusive_bounds(&inc_stacks, &inc_insns);
         self.modules.push(PvhActiveModuleMeta {
             module_name: String::from(req.module_name),
             spec_id: req.spec_id,
@@ -1009,40 +1080,13 @@ impl BareMetalNstoDagDispatcher {
         }
 
         // Verus non-self-eviction check (`check_hotswap_dep_not_evicted`).
-        let table_slots: Vec<[u8; 32]> = self
-            .core_table
-            .slots()
-            .iter()
-            .map(|s| s.node().artifact_blake3())
-            .collect();
-        check_hotswap_deps_survive(
+        let candidate_masks = self.check_hotswap_deps_and_acyclic(
             slot_idx,
-            &old_key,
-            &new_key,
-            new_artifact.deps(),
-            &table_slots,
-        )
-        .map_err(|err| match err {
-            StoreDepCoreError::HotswapDepEvicted => PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::HotswapDepEvicted,
-                "hot-swap candidate depends on old artifact evicted from this slot",
-            ),
-            StoreDepCoreError::HotswapDepNotAdmitted
-            | StoreDepCoreError::InvalidHotswapSlot
-            | StoreDepCoreError::HotswapOldKeyMismatch
-            | StoreDepCoreError::DepRecordOutOfBounds
-            | StoreDepCoreError::DepGraphEdgeSliceMismatch
-            | StoreDepCoreError::DepGraphRankBufTooShort
-            | StoreDepCoreError::DepGraphNodeOutOfBounds
-            | StoreDepCoreError::DepGraphCycle => PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::DepNotAdmitted,
-                format!("hot-swap dependency check failed: {err:?}"),
-            ),
-        })?;
-
-        // Verus global DAG acyclicity & P0-4 non-widening transitive inclusive bounds check.
-        let candidate_masks = self.compute_hotswap_candidate_masks(slot_idx, old_key, &new_artifact);
-        Self::validate_dep_masks_acyclic(self.core_table.len(), &candidate_masks)?;
+            old_key,
+            new_key,
+            &new_artifact,
+            "zero-reproof PVH",
+        )?;
 
         // Stage into cloned ArtifactBaseTableCore (enforces Verus local subsumption + W^X disjointness)
         // BEFORE checking transitive inclusive bounds or calling hardware staging/TLB hooks!
@@ -1051,40 +1095,15 @@ impl BareMetalNstoDagDispatcher {
             .hot_swap_node(slot_idx, req.new_base_vaddr, new_artifact.clone())
             .map_err(PvhNstoHotswapError::from_store)?;
 
-        let new_local_stack = node_local_max_stack(&new_artifact);
-        let mut cand_local_stacks: Vec<u64> = self
-            .modules
-            .iter()
-            .map(|m| m.local_max_stack_bytes)
-            .collect();
-        cand_local_stacks[slot_idx] = new_local_stack;
-        let mut cand_local_insns: Vec<u64> =
-            self.modules.iter().map(|m| m.local_insn_bound).collect();
-        cand_local_insns[slot_idx] = req.new_local_insn_bound;
-        let (cand_inc_stacks, cand_inc_insns) = Self::recompute_inclusive_bounds(
-            self.core_table.len(),
-            &candidate_masks,
-            &cand_local_stacks,
-            &cand_local_insns,
-        )?;
-        if cand_inc_stacks[slot_idx] > old_inclusive_stack {
-            return Err(PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::InclusiveStackWidened,
-                format!(
-                    "zero-reproof PVH hot-swap widened inclusive_stack_bytes ({} > {})",
-                    cand_inc_stacks[slot_idx], old_inclusive_stack
-                ),
-            ));
-        }
-        if cand_inc_insns[slot_idx] > old_inclusive_insn {
-            return Err(PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::InclusiveInsnWidened,
-                format!(
-                    "zero-reproof PVH hot-swap widened inclusive_insn_bound ({} > {})",
-                    cand_inc_insns[slot_idx], old_inclusive_insn
-                ),
-            ));
-        }
+        let (new_local_stack, cand_inc_stacks, cand_inc_insns) = self
+            .check_hotswap_inclusive_bounds(
+                slot_idx,
+                &candidate_masks,
+                &new_artifact,
+                req.new_local_insn_bound,
+                (old_inclusive_stack, old_inclusive_insn),
+                "zero-reproof PVH",
+            )?;
         let next_gen = old_meta
             .wx_slot
             .generation()
@@ -1119,10 +1138,7 @@ impl BareMetalNstoDagDispatcher {
         // Atomic commit: only after EVERY Verus check and hardware barrier succeeds!
         self.core_table = staged_table;
         self.revoked_history.push(revoked_old_wx);
-        for (i, m) in self.modules.iter_mut().enumerate() {
-            m.inclusive_stack_bytes = cand_inc_stacks[i];
-            m.inclusive_insn_bound = cand_inc_insns[i];
-        }
+        self.apply_inclusive_bounds(&cand_inc_stacks, &cand_inc_insns);
         if let Some(meta_mut) = self.modules.get_mut(slot_idx) {
             meta_mut.local_max_stack_bytes = new_local_stack;
             meta_mut.local_insn_bound = req.new_local_insn_bound;
@@ -1290,74 +1306,22 @@ impl BareMetalNstoDagDispatcher {
         }
 
         // 3. Verus non-self-eviction, global DAG acyclicity, and non-widening inclusive bounds.
-        let table_slots: Vec<[u8; 32]> = self
-            .core_table
-            .slots()
-            .iter()
-            .map(|s| s.node().artifact_blake3())
-            .collect();
-        check_hotswap_deps_survive(
+        let candidate_masks = self.check_hotswap_deps_and_acyclic(
             slot_idx,
-            &old_key,
-            &new_key,
-            new_artifact.deps(),
-            &table_slots,
-        )
-        .map_err(|err| match err {
-            StoreDepCoreError::HotswapDepEvicted => PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::HotswapDepEvicted,
-                "subtype hot-swap candidate depends on evicted old artifact",
-            ),
-            StoreDepCoreError::HotswapDepNotAdmitted
-            | StoreDepCoreError::InvalidHotswapSlot
-            | StoreDepCoreError::HotswapOldKeyMismatch
-            | StoreDepCoreError::DepRecordOutOfBounds
-            | StoreDepCoreError::DepGraphEdgeSliceMismatch
-            | StoreDepCoreError::DepGraphRankBufTooShort
-            | StoreDepCoreError::DepGraphNodeOutOfBounds
-            | StoreDepCoreError::DepGraphCycle => PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::DepNotAdmitted,
-                format!("subtype hot-swap dep check failed: {err:?}"),
-            ),
-        })?;
-
-        let candidate_masks = self.compute_hotswap_candidate_masks(slot_idx, old_key, &new_artifact);
-        Self::validate_dep_masks_acyclic(self.core_table.len(), &candidate_masks)?;
-
-        let new_local_stack = node_local_max_stack(&new_artifact);
-        let mut cand_local_stacks: Vec<u64> = self
-            .modules
-            .iter()
-            .map(|m| m.local_max_stack_bytes)
-            .collect();
-        cand_local_stacks[slot_idx] = new_local_stack;
-        let mut cand_local_insns: Vec<u64> =
-            self.modules.iter().map(|m| m.local_insn_bound).collect();
-        cand_local_insns[slot_idx] = req.new_local_insn_bound;
-        let (cand_inc_stacks, cand_inc_insns) = Self::recompute_inclusive_bounds(
-            self.core_table.len(),
-            &candidate_masks,
-            &cand_local_stacks,
-            &cand_local_insns,
+            old_key,
+            new_key,
+            &new_artifact,
+            "subtype PVH",
         )?;
-        if cand_inc_stacks[slot_idx] > old_inclusive_stack {
-            return Err(PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::InclusiveStackWidened,
-                format!(
-                    "subtype PVH hot-swap widened inclusive_stack_bytes ({} > {})",
-                    cand_inc_stacks[slot_idx], old_inclusive_stack
-                ),
-            ));
-        }
-        if cand_inc_insns[slot_idx] > old_inclusive_insn {
-            return Err(PvhNstoHotswapError::new(
-                PvhNstoHotswapErrorKind::InclusiveInsnWidened,
-                format!(
-                    "subtype PVH hot-swap widened inclusive_insn_bound ({} > {})",
-                    cand_inc_insns[slot_idx], old_inclusive_insn
-                ),
-            ));
-        }
+        let (new_local_stack, cand_inc_stacks, cand_inc_insns) = self
+            .check_hotswap_inclusive_bounds(
+                slot_idx,
+                &candidate_masks,
+                &new_artifact,
+                req.new_local_insn_bound,
+                (old_inclusive_stack, old_inclusive_insn),
+                "subtype PVH",
+            )?;
 
         // 4. Stage via `ArtifactBaseTableCore::hot_swap_node_subtype` BEFORE hardware staging,
         //    PRESERVING all existing slot generations and advancing `slot_idx` monotonically!
@@ -1405,10 +1369,7 @@ impl BareMetalNstoDagDispatcher {
         // Atomic commit.
         self.core_table = staged_table;
         self.revoked_history.push(revoked_old_wx);
-        for (i, m) in self.modules.iter_mut().enumerate() {
-            m.inclusive_stack_bytes = cand_inc_stacks[i];
-            m.inclusive_insn_bound = cand_inc_insns[i];
-        }
+        self.apply_inclusive_bounds(&cand_inc_stacks, &cand_inc_insns);
         if let Some(meta_mut) = self.modules.get_mut(slot_idx) {
             meta_mut.local_max_stack_bytes = new_local_stack;
             meta_mut.local_insn_bound = req.new_local_insn_bound;
@@ -1442,4 +1403,3 @@ const _: () = assert!(WX_PAGE_SIZE_4K == 4096);
 const _: () = {
     let _p = PagePermState::Revoked;
 };
-

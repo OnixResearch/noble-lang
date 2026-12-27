@@ -294,10 +294,7 @@ impl RingCapacity {
         })?;
         let cap_u32 = u32::try_from(cap).unwrap_or(0);
         if noble_verified_cores::embed_core::check_shared_ring_capacity_and_doorbell(
-            cap_u32,
-            1,
-            0,
-            cap_u32,
+            cap_u32, 1, 0, cap_u32,
         )
         .is_err()
             || !(RING_MIN_CAPACITY..=RING_MAX_CAPACITY).contains(&cap)
@@ -398,6 +395,43 @@ pub struct RawRingCursorHeader {
     pub cons_idx: u32,
 }
 
+fn check_ring_in_flight(
+    ring: &str,
+    prod: u32,
+    cons: u32,
+    cap: usize,
+) -> Result<u32, SharedRingError> {
+    let in_flight = prod.wrapping_sub(cons);
+    if (in_flight as usize) > cap {
+        return Err(SharedRingError::new(
+            SharedRingErrorKind::CorruptedRingIndices,
+            format!(
+                "{ring} corrupted wrapping distance: prod={prod}, cons={cons}, in_flight={in_flight} > cap={cap}"
+            ),
+        ));
+    }
+    Ok(in_flight)
+}
+
+fn ensure_ring_non_empty(available: u32, msg: &'static str) -> Result<(), SharedRingError> {
+    if available == 0 {
+        return Err(SharedRingError::new(SharedRingErrorKind::RingEmpty, msg));
+    }
+    Ok(())
+}
+
+fn validated_arena_slice(arena: &[u8], start: usize, end: usize) -> Result<&[u8], SharedRingError> {
+    arena.get(start..end).ok_or_else(|| {
+        SharedRingError::new(
+            SharedRingErrorKind::DescriptorOutOfBounds,
+            format!(
+                "validated slice [{start}, {end}) out of bounds for arena len {}",
+                arena.len()
+            ),
+        )
+    })
+}
+
 /// Validate a raw shared-memory ring cursor header fail-closed, returning `(RingCapacity, in_flight)`.
 pub fn validate_raw_ring_header(
     header: &RawRingCursorHeader,
@@ -415,16 +449,7 @@ pub fn validate_raw_ring_header(
             format!("ring mask 0x{mask:x} != expected 0x{:x}", ring_cap.mask()),
         ));
     }
-    let in_flight = prod_idx.wrapping_sub(cons_idx);
-    if (in_flight as usize) > ring_cap.cap() {
-        return Err(SharedRingError::new(
-            SharedRingErrorKind::CorruptedRingIndices,
-            format!(
-                "corrupted wrapping ring distance: prod_idx={prod_idx}, cons_idx={cons_idx}, in_flight={in_flight} > cap={}",
-                ring_cap.cap()
-            ),
-        ));
-    }
+    let in_flight = check_ring_in_flight("ring", prod_idx, cons_idx, ring_cap.cap())?;
     Ok((ring_cap, in_flight))
 }
 
@@ -530,14 +555,8 @@ impl DescriptorSlot {
         }
         let flags = DESC_FLAG_AUTHENTICATED_TAG;
         let raw_opcode = opcode.to_u16();
-        let tag_blake3_prefix = compute_descriptor_tag_prefix(
-            offset,
-            len,
-            flags,
-            raw_opcode,
-            aux_param,
-            payload,
-        );
+        let tag_blake3_prefix =
+            compute_descriptor_tag_prefix(offset, len, flags, raw_opcode, aux_param, payload);
         Ok(Self {
             offset,
             len,
@@ -551,12 +570,7 @@ impl DescriptorSlot {
 
     /// Construct an untagged submission descriptor for trusted read-only arena dispatch
     /// benchmarks (`RingSecurityPolicy::VerifyTagIfPresent` only).
-    pub const fn untagged(
-        offset: u64,
-        len: u32,
-        opcode: RingKernelOp,
-        aux_param: u64,
-    ) -> Self {
+    pub const fn untagged(offset: u64, len: u32, opcode: RingKernelOp, aux_param: u64) -> Self {
         Self {
             offset,
             len,
@@ -827,7 +841,10 @@ pub fn verified_adler32(data: &[u8], init_adler: u64) -> Result<u32, SharedRingE
     if data.len() > ADLER32_MAX_LEN {
         return Err(SharedRingError::new(
             SharedRingErrorKind::InvalidKernelParams,
-            format!("Adler32 input len {} exceeds max {ADLER32_MAX_LEN}", data.len()),
+            format!(
+                "Adler32 input len {} exceeds max {ADLER32_MAX_LEN}",
+                data.len()
+            ),
         ));
     }
     let init_u32 = u32::try_from(init_adler).map_err(|_| {
@@ -1032,12 +1049,7 @@ pub fn dispatch_validated_descriptor(
         tag_blake3_prefix: _,
         seq,
     } = *validated;
-    let payload = arena.get(start..end).ok_or_else(|| {
-        SharedRingError::new(
-            SharedRingErrorKind::DescriptorOutOfBounds,
-            format!("validated slice [{start}, {end}) out of bounds for arena len {}", arena.len()),
-        )
-    })?;
+    let payload = validated_arena_slice(arena, start, end)?;
     execute_ring_kernel_op(op, aux_param, seq, payload)
 }
 
@@ -1062,12 +1074,7 @@ pub fn dispatch_echo_into(
             format!("dispatch_echo_into requires RingKernelOp::Echo, got {op:?}"),
         ));
     }
-    let payload = arena.get(start..end).ok_or_else(|| {
-        SharedRingError::new(
-            SharedRingErrorKind::DescriptorOutOfBounds,
-            format!("validated slice [{start}, {end}) out of bounds for arena len {}", arena.len()),
-        )
-    })?;
+    let payload = validated_arena_slice(arena, start, end)?;
     let out_len = out_buf.len();
     let dst = out_buf.get_mut(..payload.len()).ok_or_else(|| {
         SharedRingError::new(
@@ -1446,18 +1453,8 @@ impl HostRingEndpoint {
                 self.flush_sq_doorbell();
             }
             self.sq_cached_cons = self.shared.sq_cons_idx.value.load(Ordering::Acquire);
-            in_flight = self.sq_local_prod.wrapping_sub(self.sq_cached_cons);
-            if (in_flight as usize) > cap.cap() {
-                return Err(SharedRingError::new(
-                    SharedRingErrorKind::CorruptedRingIndices,
-                    format!(
-                        "SQ corrupted wrapping distance: prod={}, cons={}, in_flight={in_flight} > cap={}",
-                        self.sq_local_prod,
-                        self.sq_cached_cons,
-                        cap.cap()
-                    ),
-                ));
-            }
+            in_flight =
+                check_ring_in_flight("SQ", self.sq_local_prod, self.sq_cached_cons, cap.cap())?;
             if (in_flight as usize) >= cap.cap() {
                 self.sq_backpressure_stalls = self.sq_backpressure_stalls.saturating_add(1);
                 return Err(SharedRingError::new(
@@ -1521,24 +1518,9 @@ impl HostRingEndpoint {
                 self.flush_cq_release();
             }
             self.cq_cached_prod = self.shared.cq_prod_idx.value.load(Ordering::Acquire);
-            available = self.cq_cached_prod.wrapping_sub(self.cq_local_cons);
-            if (available as usize) > cap.cap() {
-                return Err(SharedRingError::new(
-                    SharedRingErrorKind::CorruptedRingIndices,
-                    format!(
-                        "CQ corrupted wrapping distance: prod={}, cons={}, in_flight={available} > cap={}",
-                        self.cq_cached_prod,
-                        self.cq_local_cons,
-                        cap.cap()
-                    ),
-                ));
-            }
-            if available == 0 {
-                return Err(SharedRingError::new(
-                    SharedRingErrorKind::RingEmpty,
-                    "CQ ring empty",
-                ));
-            }
+            available =
+                check_ring_in_flight("CQ", self.cq_cached_prod, self.cq_local_cons, cap.cap())?;
+            ensure_ring_non_empty(available, "CQ ring empty")?;
         }
 
         let slot_idx = cap.slot_index(self.cq_local_cons);
@@ -1592,7 +1574,9 @@ impl HostRingEndpoint {
 
     /// Snapshot raw `SQ` cursor header and slot owners for ownership conservation auditing
     /// (valid when quiescent / after flush).
-    pub fn snapshot_sq_for_audit(&self) -> Result<(RawRingCursorHeader, Vec<SlotOwner>), SharedRingError> {
+    pub fn snapshot_sq_for_audit(
+        &self,
+    ) -> Result<(RawRingCursorHeader, Vec<SlotOwner>), SharedRingError> {
         let cap = self.shared.cap;
         let header = RawRingCursorHeader {
             cap: cap.cap(),
@@ -1630,24 +1614,9 @@ impl GuestRingEndpoint {
                 self.flush_sq_release();
             }
             self.sq_cached_prod = self.shared.sq_prod_idx.value.load(Ordering::Acquire);
-            available = self.sq_cached_prod.wrapping_sub(self.sq_local_cons);
-            if (available as usize) > cap.cap() {
-                return Err(SharedRingError::new(
-                    SharedRingErrorKind::CorruptedRingIndices,
-                    format!(
-                        "SQ corrupted wrapping distance: prod={}, cons={}, in_flight={available} > cap={}",
-                        self.sq_cached_prod,
-                        self.sq_local_cons,
-                        cap.cap()
-                    ),
-                ));
-            }
-            if available == 0 {
-                return Err(SharedRingError::new(
-                    SharedRingErrorKind::RingEmpty,
-                    "SQ ring empty",
-                ));
-            }
+            available =
+                check_ring_in_flight("SQ", self.sq_cached_prod, self.sq_local_cons, cap.cap())?;
+            ensure_ring_non_empty(available, "SQ ring empty")?;
         }
 
         // Ensure CQ has space BEFORE consuming from SQ so no descriptor is ever dropped on CQ
@@ -1658,18 +1627,8 @@ impl GuestRingEndpoint {
                 self.flush_cq_doorbell();
             }
             self.cq_cached_cons = self.shared.cq_cons_idx.value.load(Ordering::Acquire);
-            cq_in_flight = self.cq_local_prod.wrapping_sub(self.cq_cached_cons);
-            if (cq_in_flight as usize) > cap.cap() {
-                return Err(SharedRingError::new(
-                    SharedRingErrorKind::CorruptedRingIndices,
-                    format!(
-                        "CQ corrupted wrapping distance: prod={}, cons={}, in_flight={cq_in_flight} > cap={}",
-                        self.cq_local_prod,
-                        self.cq_cached_cons,
-                        cap.cap()
-                    ),
-                ));
-            }
+            cq_in_flight =
+                check_ring_in_flight("CQ", self.cq_local_prod, self.cq_cached_cons, cap.cap())?;
             if (cq_in_flight as usize) >= cap.cap() {
                 self.cq_backpressure_stalls = self.cq_backpressure_stalls.saturating_add(1);
                 return Err(SharedRingError::new(
@@ -1808,120 +1767,96 @@ impl GuestRingEndpoint {
 // Cloud Hypervisor `--vsock` UDS Framing Codec (Pure `#![no_std]` + `alloc`)
 // ============================================================================
 
-/// Encode Cloud Hypervisor host->guest UDS handshake line: `CONNECT <guest_port>\n`.
-pub fn encode_vsock_connect_line(guest_port: u32) -> Result<Vec<u8>, SharedRingError> {
-    if guest_port == 0 {
+fn encode_vsock_handshake_line(
+    port: u32,
+    field: &str,
+    prefix: &str,
+) -> Result<Vec<u8>, SharedRingError> {
+    if port == 0 {
         return Err(SharedRingError::new(
             SharedRingErrorKind::VsockHandshakeMalformed,
-            "vsock guest_port must be non-zero",
+            format!("vsock {field} must be non-zero"),
         ));
     }
-    Ok(format!("CONNECT {guest_port}\n").into_bytes())
+    Ok(format!("{prefix} {port}\n").into_bytes())
+}
+
+fn parse_vsock_handshake_line(
+    line: &[u8],
+    kind: &str,
+    prefix: &[u8],
+) -> Result<u32, SharedRingError> {
+    if line.len() > VSOCK_MAX_HANDSHAKE_LINE_BYTES {
+        return Err(SharedRingError::new(
+            SharedRingErrorKind::VsockHandshakeTooLong,
+            format!(
+                "vsock {kind} line len {} exceeds max {VSOCK_MAX_HANDSHAKE_LINE_BYTES}",
+                line.len()
+            ),
+        ));
+    }
+    let body = line.strip_suffix(b"\n").ok_or_else(|| {
+        SharedRingError::new(
+            SharedRingErrorKind::VsockHandshakeMalformed,
+            format!("vsock {kind} line missing trailing LF"),
+        )
+    })?;
+    let port_bytes = body.strip_prefix(prefix).ok_or_else(|| {
+        SharedRingError::new(
+            SharedRingErrorKind::VsockHandshakeMalformed,
+            format!("vsock {kind} line missing `{kind} ` prefix"),
+        )
+    })?;
+    parse_strict_vsock_port(port_bytes)
+}
+
+/// Encode Cloud Hypervisor host->guest UDS handshake line: `CONNECT <guest_port>\n`.
+pub fn encode_vsock_connect_line(guest_port: u32) -> Result<Vec<u8>, SharedRingError> {
+    encode_vsock_handshake_line(guest_port, "guest_port", "CONNECT")
 }
 
 /// Parse strict decimal `u32` port with zero leading zeros and non-zero value.
 fn parse_strict_vsock_port(raw: &[u8]) -> Result<u32, SharedRingError> {
+    let malformed =
+        |msg: &'static str| SharedRingError::new(SharedRingErrorKind::VsockHandshakeMalformed, msg);
     if raw.is_empty() || raw.len() > 10 {
-        return Err(SharedRingError::new(
-            SharedRingErrorKind::VsockHandshakeMalformed,
-            "vsock port field empty or too long",
-        ));
+        return Err(malformed("vsock port field empty or too long"));
     }
     if raw[0] == b'0' {
-        return Err(SharedRingError::new(
-            SharedRingErrorKind::VsockHandshakeMalformed,
+        return Err(malformed(
             "vsock port must be non-zero with no leading zeros",
         ));
     }
     let mut acc: u32 = 0;
     for &b in raw {
         if !b.is_ascii_digit() {
-            return Err(SharedRingError::new(
-                SharedRingErrorKind::VsockHandshakeMalformed,
-                "vsock port contains non-ASCII-digit byte",
-            ));
+            return Err(malformed("vsock port contains non-ASCII-digit byte"));
         }
         let digit = u32::from(b.saturating_sub(b'0'));
         acc = acc
             .checked_mul(10)
             .and_then(|v| v.checked_add(digit))
-            .ok_or_else(|| {
-                SharedRingError::new(
-                    SharedRingErrorKind::VsockHandshakeMalformed,
-                    "vsock port overflows u32",
-                )
-            })?;
+            .ok_or_else(|| malformed("vsock port overflows u32"))?;
     }
     if acc == 0 {
-        return Err(SharedRingError::new(
-            SharedRingErrorKind::VsockHandshakeMalformed,
-            "vsock port must be non-zero",
-        ));
+        return Err(malformed("vsock port must be non-zero"));
     }
     Ok(acc)
 }
 
 /// Parse exact Cloud Hypervisor UDS handshake line `CONNECT <guest_port>\n`.
 pub fn parse_vsock_connect_line(line: &[u8]) -> Result<u32, SharedRingError> {
-    if line.len() > VSOCK_MAX_HANDSHAKE_LINE_BYTES {
-        return Err(SharedRingError::new(
-            SharedRingErrorKind::VsockHandshakeTooLong,
-            format!(
-                "vsock CONNECT line len {} exceeds max {VSOCK_MAX_HANDSHAKE_LINE_BYTES}",
-                line.len()
-            ),
-        ));
-    }
-    let body = line.strip_suffix(b"\n").ok_or_else(|| {
-        SharedRingError::new(
-            SharedRingErrorKind::VsockHandshakeMalformed,
-            "vsock CONNECT line missing trailing LF",
-        )
-    })?;
-    let port_bytes = body.strip_prefix(b"CONNECT ").ok_or_else(|| {
-        SharedRingError::new(
-            SharedRingErrorKind::VsockHandshakeMalformed,
-            "vsock CONNECT line missing `CONNECT ` prefix",
-        )
-    })?;
-    parse_strict_vsock_port(port_bytes)
+    parse_vsock_handshake_line(line, "CONNECT", b"CONNECT ")
 }
 
 /// Encode Cloud Hypervisor UDS handshake reply line: `OK <host_port>\n`.
 pub fn encode_vsock_ok_line(host_port: u32) -> Result<Vec<u8>, SharedRingError> {
-    if host_port == 0 {
-        return Err(SharedRingError::new(
-            SharedRingErrorKind::VsockHandshakeMalformed,
-            "vsock host_port must be non-zero",
-        ));
-    }
-    Ok(format!("OK {host_port}\n").into_bytes())
+    encode_vsock_handshake_line(host_port, "host_port", "OK")
 }
 
 /// Parse exact Cloud Hypervisor UDS handshake reply line `OK <host_port>\n`.
 pub fn parse_vsock_ok_line(line: &[u8]) -> Result<u32, SharedRingError> {
-    if line.len() > VSOCK_MAX_HANDSHAKE_LINE_BYTES {
-        return Err(SharedRingError::new(
-            SharedRingErrorKind::VsockHandshakeTooLong,
-            format!(
-                "vsock OK line len {} exceeds max {VSOCK_MAX_HANDSHAKE_LINE_BYTES}",
-                line.len()
-            ),
-        ));
-    }
-    let body = line.strip_suffix(b"\n").ok_or_else(|| {
-        SharedRingError::new(
-            SharedRingErrorKind::VsockHandshakeMalformed,
-            "vsock OK line missing trailing LF",
-        )
-    })?;
-    let port_bytes = body.strip_prefix(b"OK ").ok_or_else(|| {
-        SharedRingError::new(
-            SharedRingErrorKind::VsockHandshakeMalformed,
-            "vsock OK line missing `OK ` prefix",
-        )
-    })?;
-    parse_strict_vsock_port(port_bytes)
+    parse_vsock_handshake_line(line, "OK", b"OK ")
 }
 
 /// Decoded fixed 60-byte `virtio-vsock` binary frame header validated before reading payload.
@@ -2204,8 +2139,7 @@ pub fn dispatch_vsock_request_frame(
             ),
         ));
     }
-    let completion =
-        execute_ring_kernel_op(req.op(), req.aux_param(), req.seq(), req.payload())?;
+    let completion = execute_ring_kernel_op(req.op(), req.aux_param(), req.seq(), req.payload())?;
     let CompletionSlot {
         seq,
         status: _,
@@ -2254,7 +2188,10 @@ pub mod vsock_uds {
     };
 
     fn map_io_err(context: &str, err: std::io::Error) -> SharedRingError {
-        SharedRingError::new(SharedRingErrorKind::VsockIoError, format!("{context}: {err}"))
+        SharedRingError::new(
+            SharedRingErrorKind::VsockIoError,
+            format!("{context}: {err}"),
+        )
     }
 
     fn read_bounded_handshake_line(stream: &mut UnixStream) -> Result<Vec<u8>, SharedRingError> {
@@ -2463,4 +2400,3 @@ pub mod vsock_uds {
         Ok(completions)
     }
 }
-

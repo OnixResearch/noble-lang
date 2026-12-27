@@ -399,58 +399,44 @@ fn parse_inv_val_expr(raw: &str) -> Result<InvValExprAst, VcGenRefineError> {
                 }
             }
         }
-        if let Some((lhs, rhs)) = inner.split_once('&') {
-            let lhs = lhs.trim();
-            let rhs = rhs.trim();
-            if is_valid_var_ident(lhs) {
-                if let Some(mask) = parse_u64_lit_strict(rhs) {
-                    return Ok(InvValExprAst::BitAndConst {
-                        var: lhs.to_string(),
-                        mask,
-                    });
+        for (op, build) in [
+            (
+                '&',
+                (|var, mask| InvValExprAst::BitAndConst { var, mask })
+                    as fn(String, u64) -> InvValExprAst,
+            ),
+            (
+                '|',
+                (|var, mask| InvValExprAst::BitOrConst { var, mask })
+                    as fn(String, u64) -> InvValExprAst,
+            ),
+        ] {
+            if let Some((lhs, rhs)) = inner.split_once(op) {
+                let (lhs, rhs) = (lhs.trim(), rhs.trim());
+                if is_valid_var_ident(lhs) {
+                    if let Some(mask) = parse_u64_lit_strict(rhs) {
+                        return Ok(build(lhs.to_string(), mask));
+                    }
                 }
             }
         }
-        if let Some((lhs, rhs)) = inner.split_once('|') {
-            let lhs = lhs.trim();
-            let rhs = rhs.trim();
-            if is_valid_var_ident(lhs) {
-                if let Some(mask) = parse_u64_lit_strict(rhs) {
-                    return Ok(InvValExprAst::BitOrConst {
-                        var: lhs.to_string(),
-                        mask,
-                    });
-                }
-            }
-        }
-        if let Some((lhs, rhs)) = inner.split_once('^') {
-            let lhs = lhs.trim();
-            let rhs = rhs.trim();
-            if is_valid_var_ident(lhs) && is_valid_var_ident(rhs) {
-                return Ok(InvValExprAst::BitXor {
-                    lhs: lhs.to_string(),
-                    rhs: rhs.to_string(),
-                });
-            }
-        }
-        if let Some((lhs, rhs)) = inner.split_once('*') {
-            let lhs = lhs.trim();
-            let rhs = rhs.trim();
-            if is_valid_var_ident(lhs) && is_valid_var_ident(rhs) {
-                return Ok(InvValExprAst::Mul {
-                    lhs: lhs.to_string(),
-                    rhs: rhs.to_string(),
-                });
-            }
-        }
-        if let Some((lhs, rhs)) = inner.split_once('+') {
-            let lhs = lhs.trim();
-            let rhs = rhs.trim();
-            if is_valid_var_ident(lhs) && is_valid_var_ident(rhs) {
-                return Ok(InvValExprAst::Add {
-                    lhs: lhs.to_string(),
-                    rhs: rhs.to_string(),
-                });
+        for (op, build) in [
+            (
+                '^',
+                (|lhs, rhs| InvValExprAst::BitXor { lhs, rhs })
+                    as fn(String, String) -> InvValExprAst,
+            ),
+            (
+                '*',
+                (|lhs, rhs| InvValExprAst::Mul { lhs, rhs }) as fn(String, String) -> InvValExprAst,
+            ),
+            (
+                '+',
+                (|lhs, rhs| InvValExprAst::Add { lhs, rhs }) as fn(String, String) -> InvValExprAst,
+            ),
+        ] {
+            if let Some((lhs, rhs)) = split_var_binop(inner, op) {
+                return Ok(build(lhs, rhs));
             }
         }
     }
@@ -602,29 +588,9 @@ fn parse_inv_clause(
             end,
         });
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("disjoint ")
-        .or_else(|| trimmed.strip_prefix("@disjoint "))
-        .or_else(|| {
-            trimmed
-                .strip_prefix("@disjoint(")
-                .and_then(|s| s.strip_suffix(')'))
-        })
+    if let Some((lhs_buf, lhs_bound, rhs_buf, rhs_bound)) =
+        parse_two_zero_slices(trimmed, "disjoint", clause)?
     {
-        let Some((lhs_raw, rhs_raw)) = rest.split_once(',') else {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_INV_PRESERVATION_FAILED,
-                format!("`disjoint` `@inv` requires two comma-separated slices: `{clause}`"),
-            ));
-        };
-        let (lhs_buf, lhs_start, lhs_bound) = parse_slice_spec(lhs_raw)?;
-        let (rhs_buf, rhs_start, rhs_bound) = parse_slice_spec(rhs_raw)?;
-        if lhs_start != InvValExprAst::Const64(0) || rhs_start != InvValExprAst::Const64(0) {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_INV_PRESERVATION_FAILED,
-                format!("`disjoint` `@inv` slices must start at `0..`: `{clause}`"),
-            ));
-        }
         return Ok(InvClauseAst::DisjointSlices {
             lhs_buf,
             lhs_bound,
@@ -632,32 +598,14 @@ fn parse_inv_clause(
             rhs_bound,
         });
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("slice_eq ")
-        .or_else(|| trimmed.strip_prefix("@slice_eq "))
-        .or_else(|| {
-            trimmed
-                .strip_prefix("@slice_eq(")
-                .and_then(|s| s.strip_suffix(')'))
-        })
+    if let Some((dst_buf, dst_bound, src_buf, src_bound)) =
+        parse_two_zero_slices(trimmed, "slice_eq", clause)?
     {
-        let Some((lhs_raw, rhs_raw)) = rest.split_once(',') else {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_INV_PRESERVATION_FAILED,
-                format!("`slice_eq` `@inv` requires two comma-separated slices: `{clause}`"),
-            ));
-        };
-        let (dst_buf, dst_start, dst_bound) = parse_slice_spec(lhs_raw)?;
-        let (src_buf, src_start, src_bound) = parse_slice_spec(rhs_raw)?;
-        if dst_start != InvValExprAst::Const64(0)
-            || src_start != InvValExprAst::Const64(0)
-            || dst_bound != src_bound
-        {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_INV_PRESERVATION_FAILED,
-                format!("`slice_eq` `@inv` slices must share `0..bound`: `{clause}`"),
-            ));
-        }
+        ensure_loop_vc(
+            dst_bound == src_bound,
+            E_VCGEN_INV_PRESERVATION_FAILED,
+            || format!("`slice_eq` `@inv` slices must share `0..bound`: `{clause}`"),
+        )?;
         return Ok(InvClauseAst::SliceEq {
             dst_buf,
             src_buf,
@@ -1259,6 +1207,76 @@ fn rhs_preserves_mask_eq(
     false
 }
 
+fn resolve_inv_const(
+    expr: &InvValExprAst,
+    slot_defs: &BTreeMap<String, SymbolicSlotExpr>,
+) -> Option<u64> {
+    match expr {
+        InvValExprAst::Const64(c) => Some(*c),
+        InvValExprAst::Var(v) => match resolve_symbolic_var(v, slot_defs, 0) {
+            SymbolicSlotExpr::Const(c) => Some(c),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn ensure_loop_vc(
+    ok: bool,
+    code: &'static str,
+    msg: impl FnOnce() -> String,
+) -> Result<(), VcGenRefineError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(VcGenRefineError::new(code, msg()))
+    }
+}
+
+fn split_var_binop(inner: &str, op: char) -> Option<(String, String)> {
+    let (lhs, rhs) = inner.split_once(op)?;
+    let (lhs, rhs) = (lhs.trim(), rhs.trim());
+    (is_valid_var_ident(lhs) && is_valid_var_ident(rhs)).then(|| (lhs.to_string(), rhs.to_string()))
+}
+
+fn parse_two_zero_slices(
+    trimmed: &str,
+    kw: &str,
+    clause: &str,
+) -> Result<Option<(String, InvValExprAst, String, InvValExprAst)>, VcGenRefineError> {
+    let rest = trimmed
+        .strip_prefix(kw)
+        .and_then(|s| s.strip_prefix(' '))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('@')
+                .and_then(|s| s.strip_prefix(kw))
+                .and_then(|s| {
+                    s.strip_prefix(' ').or_else(|| {
+                        s.strip_prefix('(')
+                            .and_then(|inner| inner.strip_suffix(')'))
+                    })
+                })
+        });
+    let Some(rest) = rest else {
+        return Ok(None);
+    };
+    let Some((lhs_raw, rhs_raw)) = rest.split_once(',') else {
+        return Err(VcGenRefineError::new(
+            E_VCGEN_INV_PRESERVATION_FAILED,
+            format!("`{kw}` `@inv` requires two comma-separated slices: `{clause}`"),
+        ));
+    };
+    let (lhs_buf, lhs_start, lhs_bound) = parse_slice_spec(lhs_raw)?;
+    let (rhs_buf, rhs_start, rhs_bound) = parse_slice_spec(rhs_raw)?;
+    ensure_loop_vc(
+        lhs_start == InvValExprAst::Const64(0) && rhs_start == InvValExprAst::Const64(0),
+        E_VCGEN_INV_PRESERVATION_FAILED,
+        || format!("`{kw}` `@inv` slices must start at `0..`: `{clause}`"),
+    )?;
+    Ok(Some((lhs_buf, lhs_bound, rhs_buf, rhs_bound)))
+}
+
 fn bound_expr_le(
     inner: &InvValExprAst,
     outer: &InvValExprAst,
@@ -1269,24 +1287,10 @@ fn bound_expr_le(
     if inner == outer {
         return true;
     }
-    // Resolve constants on both sides if possible
-    let inner_const = match inner {
-        InvValExprAst::Const64(c) => Some(*c),
-        InvValExprAst::Var(v) => match resolve_symbolic_var(v, slot_defs, 0) {
-            SymbolicSlotExpr::Const(c) => Some(c),
-            _ => None,
-        },
-        _ => None,
-    };
-    let outer_const = match outer {
-        InvValExprAst::Const64(c) => Some(*c),
-        InvValExprAst::Var(v) => match resolve_symbolic_var(v, slot_defs, 0) {
-            SymbolicSlotExpr::Const(c) => Some(c),
-            _ => None,
-        },
-        _ => None,
-    };
-    if let (Some(ic), Some(oc)) = (inner_const, outer_const) {
+    if let (Some(ic), Some(oc)) = (
+        resolve_inv_const(inner, slot_defs),
+        resolve_inv_const(outer, slot_defs),
+    ) {
         return ic <= oc;
     }
     // If inner bound is outer's iterator (`%i`) and outer bound is outer's count (`%len`), `%i <= %len`!
@@ -1310,33 +1314,16 @@ fn bound_expr_ge(
     outer_start: &InvValExprAst,
     slot_defs: &BTreeMap<String, SymbolicSlotExpr>,
 ) -> bool {
-    if inner_start == outer_start {
+    if inner_start == outer_start || *outer_start == InvValExprAst::Const64(0) {
         return true;
     }
-    // `outer_start == 0` is always <= any unsigned `u64` expression.
-    if *outer_start == InvValExprAst::Const64(0) {
-        return true;
-    }
-    let inner_const = match inner_start {
-        InvValExprAst::Const64(c) => Some(*c),
-        InvValExprAst::Var(v) => match resolve_symbolic_var(v, slot_defs, 0) {
-            SymbolicSlotExpr::Const(c) => Some(c),
-            _ => None,
-        },
-        _ => None,
-    };
-    let outer_const = match outer_start {
-        InvValExprAst::Const64(c) => Some(*c),
-        InvValExprAst::Var(v) => match resolve_symbolic_var(v, slot_defs, 0) {
-            SymbolicSlotExpr::Const(c) => Some(c),
-            _ => None,
-        },
-        _ => None,
-    };
-    if let (Some(ic), Some(oc)) = (inner_const, outer_const) {
-        return ic >= oc;
-    }
-    false
+    matches!(
+        (
+            resolve_inv_const(inner_start, slot_defs),
+            resolve_inv_const(outer_start, slot_defs),
+        ),
+        (Some(ic), Some(oc)) if ic >= oc
+    )
 }
 
 fn frame_slice_is_subset(
@@ -1420,34 +1407,21 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
         }
 
         // Fail closed if loop body mutates its own bound/iterator or any ancestor's bound/iterator
-        if let Some((_, origin_idx)) = info.mutated_slots.iter().find(|(s, _)| s == &grp.count_var)
-        {
-            let code = if is_nested || *origin_idx != idx {
-                E_VCGEN_MEASURE_NONDECREASING
-            } else {
-                E_VCGEN_MEASURE_NON_DECREASING
-            };
-            return Err(VcGenRefineError::new(
-                code,
-                format!(
-                    "loop {} upper bound `{}` mutated inside loop {}",
-                    grp.loop_idx, grp.count_var, origin_idx
-                ),
-            ));
-        }
-        if let Some((_, origin_idx)) = info.mutated_slots.iter().find(|(s, _)| s == &grp.iter_var) {
-            let code = if is_nested || *origin_idx != idx {
-                E_VCGEN_MEASURE_NONDECREASING
-            } else {
-                E_VCGEN_MEASURE_NON_DECREASING
-            };
-            return Err(VcGenRefineError::new(
-                code,
-                format!(
-                    "loop {} iterator `{}` mutated inside loop {}",
-                    grp.loop_idx, grp.iter_var, origin_idx
-                ),
-            ));
+        for (var, role) in [(&grp.count_var, "upper bound"), (&grp.iter_var, "iterator")] {
+            if let Some((_, origin_idx)) = info.mutated_slots.iter().find(|(s, _)| s == var) {
+                let code = if is_nested || *origin_idx != idx {
+                    E_VCGEN_MEASURE_NONDECREASING
+                } else {
+                    E_VCGEN_MEASURE_NON_DECREASING
+                };
+                return Err(VcGenRefineError::new(
+                    code,
+                    format!(
+                        "loop {} {role} `{var}` mutated inside loop {}",
+                        grp.loop_idx, origin_idx
+                    ),
+                ));
+            }
         }
         for &anc_idx in &info.ancestor_chain {
             let anc = &raw_loops[anc_idx];
@@ -1580,20 +1554,17 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
                         ));
                     }
                     for store in &info.all_stores {
-                        if &store.buf_var != buf_var {
-                            let code = if store.origin_loop_idx != idx || is_nested {
-                                E_VCGEN_FRAME_ESCAPE
-                            } else {
-                                E_VCGEN_INV_PRESERVATION_FAILED
-                            };
-                            return Err(VcGenRefineError::new(
-                                code,
-                                format!(
-                                    "loop {} `@inv {raw}` violated by {} store to `{}` outside `{buf_var}` (origin loop {})",
-                                    grp.loop_idx, store.width, store.buf_var, store.origin_loop_idx
-                                ),
-                            ));
-                        }
+                        let code = if store.origin_loop_idx != idx || is_nested {
+                            E_VCGEN_FRAME_ESCAPE
+                        } else {
+                            E_VCGEN_INV_PRESERVATION_FAILED
+                        };
+                        ensure_loop_vc(&store.buf_var == buf_var, code, || {
+                            format!(
+                                "loop {} `@inv {raw}` violated by {} store to `{}` outside `{buf_var}` (origin loop {})",
+                                grp.loop_idx, store.width, store.buf_var, store.origin_loop_idx
+                            )
+                        })?;
                     }
                     declared_write_frames.push(LoopFrameSlice {
                         buf_var: buf_var.clone(),
@@ -1616,50 +1587,38 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
                         ));
                     }
                     if let (InvValExprAst::Const64(lo), InvValExprAst::Const64(hi)) = (start, end) {
-                        if lo > hi {
-                            return Err(VcGenRefineError::new(
-                                E_VCGEN_FRAME_ESCAPE,
-                                format!(
-                                    "loop {} `@inv {raw}` has inverted slice bounds [{lo}..{hi})",
-                                    grp.loop_idx
-                                ),
-                            ));
-                        }
+                        ensure_loop_vc(lo <= hi, E_VCGEN_FRAME_ESCAPE, || {
+                            format!(
+                                "loop {} `@inv {raw}` has inverted slice bounds [{lo}..{hi})",
+                                grp.loop_idx
+                            )
+                        })?;
                     }
                     for store in &info.all_stores {
-                        if &store.buf_var != buf_var {
-                            return Err(VcGenRefineError::new(
-                                E_VCGEN_FRAME_ESCAPE,
-                                format!(
-                                    "loop {} `@inv {raw}` escaped by {} store to `{}` outside `{buf_var}`",
-                                    grp.loop_idx, store.width, store.buf_var
-                                ),
-                            ));
-                        }
+                        ensure_loop_vc(&store.buf_var == buf_var, E_VCGEN_FRAME_ESCAPE, || {
+                            format!(
+                                "loop {} `@inv {raw}` escaped by {} store to `{}` outside `{buf_var}`",
+                                grp.loop_idx, store.width, store.buf_var
+                            )
+                        })?;
                         if let SymbolicSlotExpr::Const(c_idx) =
                             resolve_symbolic_var(&store.idx_var, &slot_defs, 0)
                         {
                             if let InvValExprAst::Const64(lo) = start {
-                                if c_idx < *lo {
-                                    return Err(VcGenRefineError::new(
-                                        E_VCGEN_FRAME_ESCAPE,
-                                        format!(
-                                            "loop {} store index {c_idx} escapes below declared slice start {lo}",
-                                            grp.loop_idx
-                                        ),
-                                    ));
-                                }
+                                ensure_loop_vc(c_idx >= *lo, E_VCGEN_FRAME_ESCAPE, || {
+                                    format!(
+                                        "loop {} store index {c_idx} escapes below declared slice start {lo}",
+                                        grp.loop_idx
+                                    )
+                                })?;
                             }
                             if let InvValExprAst::Const64(hi) = end {
-                                if c_idx >= *hi {
-                                    return Err(VcGenRefineError::new(
-                                        E_VCGEN_FRAME_ESCAPE,
-                                        format!(
-                                            "loop {} store index {c_idx} escapes at/above declared slice end {hi}",
-                                            grp.loop_idx
-                                        ),
-                                    ));
-                                }
+                                ensure_loop_vc(c_idx < *hi, E_VCGEN_FRAME_ESCAPE, || {
+                                    format!(
+                                        "loop {} store index {c_idx} escapes at/above declared slice end {hi}",
+                                        grp.loop_idx
+                                    )
+                                })?;
                             }
                         }
                     }
@@ -1671,20 +1630,17 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
                 }
                 InvClauseAst::Preserved { buf_var, .. } => {
                     for store in &info.all_stores {
-                        if &store.buf_var == buf_var {
-                            let code = if store.origin_loop_idx != idx || is_nested {
-                                E_VCGEN_FRAME_ESCAPE
-                            } else {
-                                E_VCGEN_INV_PRESERVATION_FAILED
-                            };
-                            return Err(VcGenRefineError::new(
-                                code,
-                                format!(
-                                    "loop {} `@inv {raw}` violated: loop {} mutates preserved buffer `{buf_var}`",
-                                    grp.loop_idx, store.origin_loop_idx
-                                ),
-                            ));
-                        }
+                        let code = if store.origin_loop_idx != idx || is_nested {
+                            E_VCGEN_FRAME_ESCAPE
+                        } else {
+                            E_VCGEN_INV_PRESERVATION_FAILED
+                        };
+                        ensure_loop_vc(&store.buf_var != buf_var, code, || {
+                            format!(
+                                "loop {} `@inv {raw}` violated: loop {} mutates preserved buffer `{buf_var}`",
+                                grp.loop_idx, store.origin_loop_idx
+                            )
+                        })?;
                     }
                     preserved_bufs.push(buf_var.clone());
                 }
@@ -1694,43 +1650,40 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
                     rhs_buf,
                     rhs_bound: _,
                 } => {
-                    if !slot_map.contains_key(lhs_buf.as_str())
-                        || !slot_map.contains_key(rhs_buf.as_str())
-                    {
-                        return Err(VcGenRefineError::new(
-                            E_VCGEN_SPEC_MISMATCH,
+                    ensure_loop_vc(
+                        slot_map.contains_key(lhs_buf.as_str())
+                            && slot_map.contains_key(rhs_buf.as_str()),
+                        E_VCGEN_SPEC_MISMATCH,
+                        || {
                             format!(
                                 "loop {} `@inv {raw}` references undefined buffer(s) `{lhs_buf}`, `{rhs_buf}`",
                                 grp.loop_idx
-                            ),
-                        ));
-                    }
-                    if lhs_buf == rhs_buf {
-                        return Err(VcGenRefineError::new(
-                            E_VCGEN_FRAME_ESCAPE,
-                            format!(
-                                "loop {} `@inv {raw}` asserts self-disjoint buffer `{lhs_buf}`",
-                                grp.loop_idx
-                            ),
-                        ));
-                    }
+                            )
+                        },
+                    )?;
+                    ensure_loop_vc(lhs_buf != rhs_buf, E_VCGEN_FRAME_ESCAPE, || {
+                        format!(
+                            "loop {} `@inv {raw}` asserts self-disjoint buffer `{lhs_buf}`",
+                            grp.loop_idx
+                        )
+                    })?;
                 }
                 InvClauseAst::SliceEq {
                     dst_buf,
                     src_buf,
                     bound: _,
                 } => {
-                    if !slot_map.contains_key(dst_buf.as_str())
-                        || !slot_map.contains_key(src_buf.as_str())
-                    {
-                        return Err(VcGenRefineError::new(
-                            E_VCGEN_SPEC_MISMATCH,
+                    ensure_loop_vc(
+                        slot_map.contains_key(dst_buf.as_str())
+                            && slot_map.contains_key(src_buf.as_str()),
+                        E_VCGEN_SPEC_MISMATCH,
+                        || {
                             format!(
                                 "loop {} `@inv {raw}` references undefined buffer(s) `{dst_buf}`, `{src_buf}`",
                                 grp.loop_idx
-                            ),
-                        ));
-                    }
+                            )
+                        },
+                    )?;
                     let writes_dst = info.all_stores.iter().any(|s| &s.buf_var == dst_buf);
                     if writes_dst {
                         let has_matching_copy = info.all_stores.iter().any(|st| {
@@ -1747,27 +1700,25 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
                                             ))
                                 })
                         });
-                        if !has_matching_copy {
-                            return Err(VcGenRefineError::new(
-                                E_VCGEN_INV_PRESERVATION_FAILED,
-                                format!(
+                        ensure_loop_vc(has_matching_copy, E_VCGEN_INV_PRESERVATION_FAILED, || {
+                            format!(
                                     "loop {} `@inv {raw}` fails preservation: write to `{dst_buf}` does not copy loaded element from `{src_buf}`",
                                     grp.loop_idx
-                                ),
-                            ));
-                        }
+                                )
+                        })?;
                     }
                 }
                 InvClauseAst::BitwiseMaskClosed { var, mask } => {
-                    if !slot_map.contains_key(var.as_str()) {
-                        return Err(VcGenRefineError::new(
-                            E_VCGEN_INV_PRESERVATION_FAILED,
+                    ensure_loop_vc(
+                        slot_map.contains_key(var.as_str()),
+                        E_VCGEN_INV_PRESERVATION_FAILED,
+                        || {
                             format!(
                                 "loop {} `@inv {raw}` references undefined slot `{var}`",
                                 grp.loop_idx
-                            ),
-                        ));
-                    }
+                            )
+                        },
+                    )?;
                     // Verify initial definition (if defined outside loop) satisfies mask closure
                     let in_loop_writes: Vec<&str> = info
                         .in_loop_assignments
@@ -1782,26 +1733,24 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
                             SymbolicSlotExpr::LoadU8 { .. } => (0xff & *mask) == 0xff,
                             _ => false,
                         };
-                        if !init_ok {
-                            return Err(VcGenRefineError::new(
-                                E_VCGEN_INV_PRESERVATION_FAILED,
-                                format!(
-                                    "loop {} `@inv {raw}` fails entry check: `{var}` is not provably closed under mask 0x{mask:x}",
-                                    grp.loop_idx
-                                ),
-                            ));
-                        }
+                        ensure_loop_vc(init_ok, E_VCGEN_INV_PRESERVATION_FAILED, || {
+                            format!(
+                                "loop {} `@inv {raw}` fails entry check: `{var}` is not provably closed under mask 0x{mask:x}",
+                                grp.loop_idx
+                            )
+                        })?;
                     } else {
                         for rhs in in_loop_writes {
-                            if !rhs_preserves_mask_closed(rhs, *mask, var, &slot_defs) {
-                                return Err(VcGenRefineError::new(
-                                    E_VCGEN_INV_PRESERVATION_FAILED,
+                            ensure_loop_vc(
+                                rhs_preserves_mask_closed(rhs, *mask, var, &slot_defs),
+                                E_VCGEN_INV_PRESERVATION_FAILED,
+                                || {
                                     format!(
                                         "loop {} `@inv {raw}` violates bitwise preservation on `{var} = {rhs}` (mask 0x{mask:x})",
                                         grp.loop_idx
-                                    ),
-                                ));
-                            }
+                                    )
+                                },
+                            )?;
                         }
                     }
                 }
@@ -1810,24 +1759,26 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
                     mask,
                     expected,
                 } => {
-                    if !slot_map.contains_key(var.as_str()) {
-                        return Err(VcGenRefineError::new(
-                            E_VCGEN_INV_PRESERVATION_FAILED,
+                    ensure_loop_vc(
+                        slot_map.contains_key(var.as_str()),
+                        E_VCGEN_INV_PRESERVATION_FAILED,
+                        || {
                             format!(
                                 "loop {} `@inv {raw}` references undefined slot `{var}`",
                                 grp.loop_idx
-                            ),
-                        ));
-                    }
-                    if (*expected & !*mask) != 0 {
-                        return Err(VcGenRefineError::new(
-                            E_VCGEN_INV_PRESERVATION_FAILED,
+                            )
+                        },
+                    )?;
+                    ensure_loop_vc(
+                        (*expected & !*mask) == 0,
+                        E_VCGEN_INV_PRESERVATION_FAILED,
+                        || {
                             format!(
                                 "loop {} `@inv {raw}` unsatisfiable: expected 0x{expected:x} has bits outside mask 0x{mask:x}",
                                 grp.loop_idx
-                            ),
-                        ));
-                    }
+                            )
+                        },
+                    )?;
                     let in_loop_writes: Vec<&str> = info
                         .in_loop_assignments
                         .iter()
@@ -1842,39 +1793,38 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
                             }
                             _ => false,
                         };
-                        if !init_ok {
-                            return Err(VcGenRefineError::new(
-                                E_VCGEN_INV_PRESERVATION_FAILED,
-                                format!(
-                                    "loop {} `@inv {raw}` fails entry check for `{var}` under mask 0x{mask:x} == 0x{expected:x}",
-                                    grp.loop_idx
-                                ),
-                            ));
-                        }
+                        ensure_loop_vc(init_ok, E_VCGEN_INV_PRESERVATION_FAILED, || {
+                            format!(
+                                "loop {} `@inv {raw}` fails entry check for `{var}` under mask 0x{mask:x} == 0x{expected:x}",
+                                grp.loop_idx
+                            )
+                        })?;
                     } else {
                         for rhs in in_loop_writes {
-                            if !rhs_preserves_mask_eq(rhs, *mask, *expected, var, &slot_defs) {
-                                return Err(VcGenRefineError::new(
-                                    E_VCGEN_INV_PRESERVATION_FAILED,
+                            ensure_loop_vc(
+                                rhs_preserves_mask_eq(rhs, *mask, *expected, var, &slot_defs),
+                                E_VCGEN_INV_PRESERVATION_FAILED,
+                                || {
                                     format!(
                                         "loop {} `@inv {raw}` violates alignment/mask preservation on `{var} = {rhs}`",
                                         grp.loop_idx
-                                    ),
-                                ));
-                            }
+                                    )
+                                },
+                            )?;
                         }
                     }
                 }
                 InvClauseAst::RangeBounds { var, lo, hi } => {
-                    if !slot_map.contains_key(var.as_str()) {
-                        return Err(VcGenRefineError::new(
-                            E_VCGEN_INV_PRESERVATION_FAILED,
+                    ensure_loop_vc(
+                        slot_map.contains_key(var.as_str()),
+                        E_VCGEN_INV_PRESERVATION_FAILED,
+                        || {
                             format!(
                                 "loop {} `@inv {raw}` references undefined slot `{var}`",
                                 grp.loop_idx
-                            ),
-                        ));
-                    }
+                            )
+                        },
+                    )?;
                     if let InvValExprAst::Const64(hi_c) = hi {
                         if lo > hi_c {
                             return Err(VcGenRefineError::new(

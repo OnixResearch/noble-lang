@@ -21,12 +21,12 @@ use alloc::{
 };
 use core::fmt;
 
-use noble_verify_core::witness_envelope::mini_json::{
-    escape_json_string, parse_strict_json, JsonValue, MiniJsonError,
-};
 pub use noble_verify_core::recipe::{
     validate_blake3_hex64, verify_caller_import_compatibility, RecipeError, RecipeLayerIdentity,
     E_RECIPE_INVALID_DIGEST, E_RECIPE_STALE_CALLER_CONTRACT,
+};
+use noble_verify_core::witness_envelope::mini_json::{
+    escape_json_string, parse_strict_json, JsonValue, MiniJsonError,
 };
 
 /// Canonical schema identifier for v1 Proof-Carrying Derivations (`NobleRecipeV1`).
@@ -82,41 +82,10 @@ pub const E_RECIPE_UNPROVED_RULE: &str = "E_RECIPE_UNPROVED_RULE";
 
 /// Reserved `.nssa` keywords that cannot be used as alpha-rename targets.
 const NSSA_RESERVED_KEYWORDS: &[&str] = &[
-    "fn",
-    "ret",
-    "for",
-    "in",
-    "if",
-    "else",
-    "let",
-    "mut",
-    "set",
-    "const",
-    "copy",
-    "call",
-    "call_sw",
-    "break_if",
-    "buf",
-    "volatile",
-    "i64",
-    "u64",
-    "u32",
-    "u16",
-    "u8",
-    "bool",
-    "true",
-    "false",
-    "while",
-    "loop",
-    "break",
-    "continue",
-    "struct",
-    "enum",
-    "pub",
-    "spec",
-    "contract",
-    "abi",
-    "region",
+    "fn", "ret", "for", "in", "if", "else", "let", "mut", "set", "const", "copy", "call",
+    "call_sw", "break_if", "buf", "volatile", "i64", "u64", "u32", "u16", "u8", "bool", "true",
+    "false", "while", "loop", "break", "continue", "struct", "enum", "pub", "spec", "contract",
+    "abi", "region",
 ];
 
 /// Closed enumeration of deterministic Noble derivation transform kinds.
@@ -236,7 +205,7 @@ const RECIPE_V1_ALLOWED_FIELDS: &[&str] = &[
     "recipe_blake3",
 ];
 
-fn hash_len_prefixed_str(h: &mut blake3::Hasher, s: &str) {
+pub(crate) fn hash_len_prefixed_str(h: &mut blake3::Hasher, s: &str) {
     let len = u64::try_from(s.len()).unwrap_or(u64::MAX);
     h.update(&len.to_le_bytes());
     h.update(s.as_bytes());
@@ -369,15 +338,7 @@ impl NobleRecipeV1 {
         validate_blake3_hex64(expected_contract_id, "expected_contract_id")?;
         validate_blake3_hex64(expected_abi_id, "expected_abi_id")?;
 
-        if rule_hashes.len() > MAX_RECIPE_RULE_HASHES {
-            return Err(RecipeError::new(
-                E_RECIPE_TOO_MANY_RULES,
-                format!(
-                    "rule_hashes count {} exceeds maximum {MAX_RECIPE_RULE_HASHES}",
-                    rule_hashes.len()
-                ),
-            ));
-        }
+        check_recipe_rule_hashes_len(rule_hashes.len())?;
         for (idx, rule_hash) in rule_hashes.iter().enumerate() {
             validate_blake3_hex64(rule_hash, &format!("rule_hashes[{idx}]"))?;
         }
@@ -507,15 +468,7 @@ impl NobleRecipeV1 {
         let rules_arr = rules_val.as_array().map_err(|_| {
             RecipeError::new(E_RECIPE_INVALID_VALUE, "field `rule_hashes` must be array")
         })?;
-        if rules_arr.len() > MAX_RECIPE_RULE_HASHES {
-            return Err(RecipeError::new(
-                E_RECIPE_TOO_MANY_RULES,
-                format!(
-                    "rule_hashes count {} exceeds maximum {MAX_RECIPE_RULE_HASHES}",
-                    rules_arr.len()
-                ),
-            ));
-        }
+        check_recipe_rule_hashes_len(rules_arr.len())?;
         let mut rule_hashes = Vec::with_capacity(rules_arr.len());
         for (idx, item) in rules_arr.iter().enumerate() {
             let s = item.as_str().map_err(|_| {
@@ -573,7 +526,11 @@ impl NobleRecipeV1 {
                 ),
             ));
         }
-        let actual_hex = blake3::Hash::from_bytes(noble_pcc_elf_core::text_early_cutoff::blake3_hash_nostd(actual_output_bytes)).to_hex().to_string();
+        let actual_hex = blake3::Hash::from_bytes(
+            noble_pcc_elf_core::text_early_cutoff::blake3_hash_nostd(actual_output_bytes),
+        )
+        .to_hex()
+        .to_string();
         if actual_hex != self.expected_output_blake3 {
             return Err(RecipeError::new(
                 E_RECIPE_OUTPUT_MISMATCH,
@@ -619,6 +576,31 @@ fn map_mini_json_err(err: MiniJsonError) -> RecipeError {
         ),
         MiniJsonError::IntegerOverflow(msg) => RecipeError::new(E_RECIPE_INVALID_VALUE, msg),
         MiniJsonError::Syntax(msg) => RecipeError::new(E_RECIPE_JSON_SYNTAX, msg),
+    }
+}
+
+fn check_recipe_rule_hashes_len(len: usize) -> Result<(), RecipeError> {
+    if len > MAX_RECIPE_RULE_HASHES {
+        return Err(RecipeError::new(
+            E_RECIPE_TOO_MANY_RULES,
+            format!("rule_hashes count {len} exceeds maximum {MAX_RECIPE_RULE_HASHES}"),
+        ));
+    }
+    Ok(())
+}
+
+fn copy_next_utf8_char(src: &str, bytes: &[u8], pos: &mut usize, out: &mut String) {
+    let b = bytes[*pos];
+    if b.is_ascii() {
+        out.push(b as char);
+        *pos += 1;
+    } else {
+        let start = *pos;
+        *pos += 1;
+        while *pos < bytes.len() && (bytes[*pos] & 0xC0) == 0x80 {
+            *pos += 1;
+        }
+        out.push_str(&src[start..*pos]);
     }
 }
 
@@ -762,7 +744,9 @@ fn validate_nssa_ident(ident: &str, role: &str) -> Result<NssaIdentKind, RecipeE
         if is_reserved_nssa_keyword(rest) {
             return Err(RecipeError::new(
                 E_RECIPE_RESERVED_KEYWORD,
-                format!("{role} SSA variable `{ident}` collides with reserved .nssa keyword `{rest}`"),
+                format!(
+                    "{role} SSA variable `{ident}` collides with reserved .nssa keyword `{rest}`"
+                ),
             ));
         }
         return Ok(NssaIdentKind::SsaVar);
@@ -934,17 +918,7 @@ pub fn alpha_rename_nssa_ident(
         }
 
         // 7. Copy any other ASCII punctuation/whitespace or valid UTF-8 multi-byte char verbatim.
-        if b.is_ascii() {
-            out.push(b as char);
-            pos += 1;
-        } else {
-            let start = pos;
-            pos += 1;
-            while pos < bytes.len() && (bytes[pos] & 0xC0) == 0x80 {
-                pos += 1;
-            }
-            out.push_str(&src[start..pos]);
-        }
+        copy_next_utf8_char(src, bytes, &mut pos, &mut out);
     }
 
     if replacements == 0 {
@@ -999,16 +973,8 @@ pub fn alpha_normalize_nssa_source(src: &str) -> String {
                     line_out.push_str(&canon);
                     var_map.insert(tok.to_string(), canon);
                 }
-            } else if b.is_ascii() {
-                line_out.push(b as char);
-                pos += 1;
             } else {
-                let start = pos;
-                pos += 1;
-                while pos < bytes.len() && (bytes[pos] & 0xC0) == 0x80 {
-                    pos += 1;
-                }
-                line_out.push_str(&trimmed[start..pos]);
+                copy_next_utf8_char(trimmed, bytes, &mut pos, &mut line_out);
             }
         }
         normalized_lines.push(line_out);
@@ -1060,4 +1026,3 @@ pub fn verify_rewrite_trace_rule_hashes(
     }
     Ok(())
 }
-

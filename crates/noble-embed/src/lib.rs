@@ -564,77 +564,94 @@ fn validate_hex_64(raw: &str, field: &str) -> Result<String, EmbedError> {
 }
 
 #[cfg(feature = "std")]
+pub(crate) fn ensure_embed(
+    ok: bool,
+    code: &'static str,
+    msg: impl FnOnce() -> String,
+) -> Result<(), EmbedError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(EmbedError::new(code, msg()))
+    }
+}
+
+#[cfg(feature = "std")]
+fn decode_hex_nibble(b: u8, field: &str) -> Result<u8, EmbedError> {
+    match b {
+        b'0'..=b'9' => Ok(b.saturating_sub(b'0')),
+        b'a'..=b'f' => Ok(b.saturating_sub(b'a').saturating_add(10)),
+        _ => Err(EmbedError::new(
+            "E_EMBED_INVALID_DIGEST",
+            format!("invalid hex in `{field}`"),
+        )),
+    }
+}
+
+#[cfg(feature = "std")]
 pub(crate) fn decode_hex_32(raw: &str, field: &str) -> Result<[u8; 32], EmbedError> {
     let hex = validate_hex_64(raw, field)?;
     let bytes = hex.as_bytes();
     let mut out = [0u8; 32];
     for (i, slot) in out.iter_mut().enumerate() {
         let hi_idx = i.saturating_mul(2);
-        let lo_idx = hi_idx.saturating_add(1);
-        let hi_b = bytes[hi_idx];
-        let lo_b = bytes[lo_idx];
-        let hi = match hi_b {
-            b'0'..=b'9' => hi_b.saturating_sub(b'0'),
-            b'a'..=b'f' => hi_b.saturating_sub(b'a').saturating_add(10),
-            _ => {
-                return Err(EmbedError::new(
-                    "E_EMBED_INVALID_DIGEST",
-                    format!("invalid hex in `{field}`"),
-                ));
-            }
-        };
-        let lo = match lo_b {
-            b'0'..=b'9' => lo_b.saturating_sub(b'0'),
-            b'a'..=b'f' => lo_b.saturating_sub(b'a').saturating_add(10),
-            _ => {
-                return Err(EmbedError::new(
-                    "E_EMBED_INVALID_DIGEST",
-                    format!("invalid hex in `{field}`"),
-                ));
-            }
-        };
+        let hi = decode_hex_nibble(bytes[hi_idx], field)?;
+        let lo = decode_hex_nibble(bytes[hi_idx.saturating_add(1)], field)?;
         *slot = (hi << 4) | lo;
     }
     Ok(out)
 }
 
 #[cfg(feature = "std")]
-pub(crate) fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, EmbedError> {
+pub(crate) fn read_exact_bytes<const N: usize>(
+    bytes: &[u8],
+    off: usize,
+    code: &'static str,
+    overflow_msg: &'static str,
+    trunc_msg: &'static str,
+) -> Result<[u8; N], EmbedError> {
     let end = off
-        .checked_add(2)
-        .ok_or_else(|| EmbedError::new("E_EMBED_ELF_TRUNCATED", "u16 offset overflow"))?;
+        .checked_add(N)
+        .ok_or_else(|| EmbedError::new(code, overflow_msg))?;
     let slice = bytes
         .get(off..end)
-        .ok_or_else(|| EmbedError::new("E_EMBED_ELF_TRUNCATED", "ELF truncated reading u16"))?;
-    let mut arr = [0u8; 2];
+        .ok_or_else(|| EmbedError::new(code, trunc_msg))?;
+    let mut arr = [0u8; N];
     arr.copy_from_slice(slice);
-    Ok(u16::from_le_bytes(arr))
+    Ok(arr)
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, EmbedError> {
+    Ok(u16::from_le_bytes(read_exact_bytes(
+        bytes,
+        off,
+        "E_EMBED_ELF_TRUNCATED",
+        "u16 offset overflow",
+        "ELF truncated reading u16",
+    )?))
 }
 
 #[cfg(feature = "std")]
 pub(crate) fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, EmbedError> {
-    let end = off
-        .checked_add(4)
-        .ok_or_else(|| EmbedError::new("E_EMBED_ELF_TRUNCATED", "u32 offset overflow"))?;
-    let slice = bytes
-        .get(off..end)
-        .ok_or_else(|| EmbedError::new("E_EMBED_ELF_TRUNCATED", "ELF truncated reading u32"))?;
-    let mut arr = [0u8; 4];
-    arr.copy_from_slice(slice);
-    Ok(u32::from_le_bytes(arr))
+    Ok(u32::from_le_bytes(read_exact_bytes(
+        bytes,
+        off,
+        "E_EMBED_ELF_TRUNCATED",
+        "u32 offset overflow",
+        "ELF truncated reading u32",
+    )?))
 }
 
 #[cfg(feature = "std")]
 pub(crate) fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, EmbedError> {
-    let end = off
-        .checked_add(8)
-        .ok_or_else(|| EmbedError::new("E_EMBED_ELF_TRUNCATED", "u64 offset overflow"))?;
-    let slice = bytes
-        .get(off..end)
-        .ok_or_else(|| EmbedError::new("E_EMBED_ELF_TRUNCATED", "ELF truncated reading u64"))?;
-    let mut arr = [0u8; 8];
-    arr.copy_from_slice(slice);
-    Ok(u64::from_le_bytes(arr))
+    Ok(u64::from_le_bytes(read_exact_bytes(
+        bytes,
+        off,
+        "E_EMBED_ELF_TRUNCATED",
+        "u64 offset overflow",
+        "ELF truncated reading u64",
+    )?))
 }
 
 #[cfg(feature = "std")]
@@ -660,19 +677,13 @@ fn inspect_so_loader_view(
         ));
     }
     let e_type = read_u16_le(so_bytes, 16)?;
-    if e_type != ET_DYN {
-        return Err(EmbedError::new(
-            "E_EMBED_ELF_TYPE",
-            format!("expected ET_DYN ({ET_DYN}), got e_type={e_type}"),
-        ));
-    }
+    ensure_embed(e_type == ET_DYN, "E_EMBED_ELF_TYPE", || {
+        format!("expected ET_DYN ({ET_DYN}), got e_type={e_type}")
+    })?;
     let e_machine = read_u16_le(so_bytes, 18)?;
-    if e_machine != EM_X86_64 {
-        return Err(EmbedError::new(
-            "E_EMBED_ELF_ARCH",
-            format!("expected EM_X86_64 ({EM_X86_64}), got e_machine={e_machine}"),
-        ));
-    }
+    ensure_embed(e_machine == EM_X86_64, "E_EMBED_ELF_ARCH", || {
+        format!("expected EM_X86_64 ({EM_X86_64}), got e_machine={e_machine}")
+    })?;
 
     let loader_img =
         LoaderImage::<DynamicCarrier>::from_bytes(so_bytes.to_vec(), 0).map_err(|e| {
@@ -759,14 +770,15 @@ fn inspect_so_loader_view(
         ));
     }
     let trailing_len = exec_filesz.saturating_sub(extracted_bytes.len());
-    if trailing_len > MAX_BOUNDARY_EXEC_PADDING_BYTES {
-        return Err(EmbedError::new(
-            "E_EMBED_UNVERIFIED_EXEC_BYTES",
+    ensure_embed(
+        trailing_len <= MAX_BOUNDARY_EXEC_PADDING_BYTES,
+        "E_EMBED_UNVERIFIED_EXEC_BYTES",
+        || {
             format!(
                 "PF_X PT_LOAD contains {trailing_len} unverified trailing bytes (max alignment padding is {MAX_BOUNDARY_EXEC_PADDING_BYTES})"
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     let exec_end = exec_off
         .checked_add(exec_filesz)
         .filter(|&end| end <= so_bytes.len())
@@ -1109,64 +1121,57 @@ pub(crate) fn load_admitted_boundary_package_pinned(
     let _ = validate_hex_64(&header_blake3, "header_blake3")?;
     let _ = validate_hex_64(&recorded_impl_cert, "impl_cert_blake3")?;
 
-    if payload_blake3 != recomputed_payload_b3 {
-        return Err(EmbedError::new(
-            "E_EMBED_MANIFEST_TAMPERED",
+    ensure_embed(
+        payload_blake3 == recomputed_payload_b3,
+        "E_EMBED_MANIFEST_TAMPERED",
+        || {
             format!(
                 "manifest payload_blake3 mismatch (recorded={payload_blake3}, recomputed={recomputed_payload_b3})"
-            ),
-        ));
-    }
-    if keyed_mac_blake3 != recomputed_mac_b3 {
-        return Err(EmbedError::new(
-            "E_EMBED_MANIFEST_MAC_MISMATCH",
+            )
+        },
+    )?;
+    ensure_embed(
+        keyed_mac_blake3 == recomputed_mac_b3,
+        "E_EMBED_MANIFEST_MAC_MISMATCH",
+        || {
             format!(
                 "manifest keyed_mac_blake3 mismatch (recorded={keyed_mac_blake3}, recomputed={recomputed_mac_b3})"
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
-    if contract_id != expected_contract_id {
-        return Err(EmbedError::new(
-            "E_EMBED_CONTRACT_MISMATCH",
-            format!("manifest contract_id `{contract_id}` != pinned `{expected_contract_id}`"),
-        ));
-    }
+    ensure_embed(
+        contract_id == expected_contract_id,
+        "E_EMBED_CONTRACT_MISMATCH",
+        || format!("manifest contract_id `{contract_id}` != pinned `{expected_contract_id}`"),
+    )?;
     if let Some(exp_abi) = expected_abi_id {
-        if abi_id != exp_abi {
-            return Err(EmbedError::new(
-                "E_EMBED_ABI_MISMATCH",
-                format!("manifest abi_id `{abi_id}` != pinned `{exp_abi}`"),
-            ));
-        }
+        ensure_embed(abi_id == exp_abi, "E_EMBED_ABI_MISMATCH", || {
+            format!("manifest abi_id `{abi_id}` != pinned `{exp_abi}`")
+        })?;
     }
 
-    if so_bytes.len() != so_size_bytes {
-        return Err(EmbedError::new(
-            "E_EMBED_SO_SIZE_MISMATCH",
+    ensure_embed(
+        so_bytes.len() == so_size_bytes,
+        "E_EMBED_SO_SIZE_MISMATCH",
+        || {
             format!(
                 ".so byte length ({}) != manifest so_size_bytes ({so_size_bytes})",
                 so_bytes.len()
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     let actual_so_b3_arr = *blake3::hash(so_bytes).as_bytes();
     let actual_so_b3 = blake3::Hash::from_bytes(actual_so_b3_arr)
         .to_hex()
         .to_string();
-    if actual_so_b3 != so_blake3 {
-        return Err(EmbedError::new(
-            "E_EMBED_SO_TAMPERED",
-            format!(".so BLAKE3 `{actual_so_b3}` != manifest `{so_blake3}`"),
-        ));
-    }
+    ensure_embed(actual_so_b3 == so_blake3, "E_EMBED_SO_TAMPERED", || {
+        format!(".so BLAKE3 `{actual_so_b3}` != manifest `{so_blake3}`")
+    })?;
     if let Some(exp_art) = expected_artifact_blake3 {
-        if actual_so_b3 != exp_art {
-            return Err(EmbedError::new(
-                "E_EMBED_ARTIFACT_MISMATCH",
-                format!(".so artifact_blake3 `{actual_so_b3}` != pinned `{exp_art}`"),
-            ));
-        }
+        ensure_embed(actual_so_b3 == exp_art, "E_EMBED_ARTIFACT_MISMATCH", || {
+            format!(".so artifact_blake3 `{actual_so_b3}` != pinned `{exp_art}`")
+        })?;
     }
 
     let (actual_elf_sec, actual_vaddr, symbol_bytes) = inspect_so_loader_view(so_bytes, &fn_name)?;
@@ -1183,14 +1188,15 @@ pub(crate) fn load_admitted_boundary_package_pinned(
     let actual_sym_b3_hex = blake3::Hash::from_bytes(actual_sym_b3_arr)
         .to_hex()
         .to_string();
-    if actual_sym_b3_hex != symbol_text_blake3 {
-        return Err(EmbedError::new(
-            "E_EMBED_SYMBOL_TAMPERED",
+    ensure_embed(
+        actual_sym_b3_hex == symbol_text_blake3,
+        "E_EMBED_SYMBOL_TAMPERED",
+        || {
             format!(
                 "loader-view symbol bytes BLAKE3 `{actual_sym_b3_hex}` != manifest `{symbol_text_blake3}`"
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
     let WirePccAdmission {
         receipt_schema: _,
@@ -1210,22 +1216,20 @@ pub(crate) fn load_admitted_boundary_package_pinned(
         lms_envelope,
     } = pcc_wire;
 
-    if trust_model != RELEASE_TRUST_MODEL {
-        return Err(EmbedError::new(
-            "E_EMBED_PCC_TRUST_MODEL",
-            format!(
-                "pcc_admission trust_model `{trust_model}` != required `{RELEASE_TRUST_MODEL}`"
-            ),
-        ));
-    }
-    if nanoda_stack_size_bytes != RELEASE_NANODA_STACK_BYTES {
-        return Err(EmbedError::new(
-            "E_EMBED_PCC_STACK_LIMIT",
+    ensure_embed(
+        trust_model == RELEASE_TRUST_MODEL,
+        "E_EMBED_PCC_TRUST_MODEL",
+        || format!("pcc_admission trust_model `{trust_model}` != required `{RELEASE_TRUST_MODEL}`"),
+    )?;
+    ensure_embed(
+        nanoda_stack_size_bytes == RELEASE_NANODA_STACK_BYTES,
+        "E_EMBED_PCC_STACK_LIMIT",
+        || {
             format!(
                 "pcc_admission nanoda_stack_size_bytes ({nanoda_stack_size_bytes}) != required ({RELEASE_NANODA_STACK_BYTES})"
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
     let untrusted_release_json = serde_json::to_string(&release_receipt).map_err(|e| {
         EmbedError::new(
@@ -1320,22 +1324,24 @@ pub(crate) fn load_admitted_boundary_package_pinned(
         &merkle_v2_blake3,
         validated.receipt_blake3(),
     );
-    if recomputed_impl_cert != recorded_impl_cert {
-        return Err(EmbedError::new(
-            "E_EMBED_IMPL_CERT_MISMATCH",
+    ensure_embed(
+        recomputed_impl_cert == recorded_impl_cert,
+        "E_EMBED_IMPL_CERT_MISMATCH",
+        || {
             format!(
                 "impl_cert_blake3 `{recorded_impl_cert}` != recomputed `{recomputed_impl_cert}`"
-            ),
-        ));
-    }
-    if export_aliases.get(&fn_name).map(String::as_str) != Some(recomputed_impl_cert.as_str()) {
-        return Err(EmbedError::new(
-            "E_EMBED_EXPORT_ALIAS_MISMATCH",
+            )
+        },
+    )?;
+    ensure_embed(
+        export_aliases.get(&fn_name).map(String::as_str) == Some(recomputed_impl_cert.as_str()),
+        "E_EMBED_EXPORT_ALIAS_MISMATCH",
+        || {
             format!(
                 "outer export_aliases[`{fn_name}`] must map to exact impl_cert_blake3 `{recomputed_impl_cert}`"
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
     // REQUIRED caller-pinned SP 800-208 LMS cryptographic authentication over ALL 11 fields
     // under domain `"noble-lms-boundary-package/v1"`.
@@ -1356,22 +1362,24 @@ pub(crate) fn load_admitted_boundary_package_pinned(
         lms_signature_hex,
     } = lms_envelope;
 
-    if lms_schema != BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA {
-        return Err(EmbedError::new(
-            "E_EMBED_LMS_INVALID_ENVELOPE",
+    ensure_embed(
+        lms_schema == BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA,
+        "E_EMBED_LMS_INVALID_ENVELOPE",
+        || {
             format!(
                 "LMS envelope schema `{lms_schema}` != required `{BOUNDARY_PACKAGE_LMS_ENVELOPE_SCHEMA}`"
-            ),
-        ));
-    }
-    if lms_sig_kind != LMS_DOSSIER_APPROVAL_SIGNATURE_KIND {
-        return Err(EmbedError::new(
-            "E_EMBED_LMS_INVALID_ENVELOPE",
+            )
+        },
+    )?;
+    ensure_embed(
+        lms_sig_kind == LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
+        "E_EMBED_LMS_INVALID_ENVELOPE",
+        || {
             format!(
                 "LMS envelope signature_kind `{lms_sig_kind}` != required `{LMS_DOSSIER_APPROVAL_SIGNATURE_KIND}`"
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
     let claim_id_hex = validated.claim_id_hex();
     let static_stack_u64 = u64::try_from(static_stack_bound_bytes).map_err(|_| {

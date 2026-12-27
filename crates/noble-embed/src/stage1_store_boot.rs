@@ -451,60 +451,43 @@ impl Stage1TcbRole {
         }
     }
 
+    const fn role_names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::LmsCtRootEq => ("lms_ct_root_eq", "lms_ct_root_eq_exec"),
+            Self::Blake3Compress => ("blake3_compress", "blake3_compress_exec"),
+            Self::KeccakF1600Perm => ("keccak_f1600_perm", "keccak_f1600_perm_exec"),
+            Self::NpkgV3HeaderCheck => ("npkg_v3_header_check", "npkg_v3_header_check_exec"),
+            Self::Nld1HeaderCheck => ("nld1_header_check", "nld1_header_check_exec"),
+            Self::CicPolicyGate => ("cic_policy_gate", "cic_policy_gate_exec"),
+            Self::LmsEnvelopeGate => ("lms_envelope_gate", "lms_envelope_gate_exec"),
+            Self::NssaDefInitGate => ("nssa_definit_gate", "nssa_definit_gate_exec"),
+            Self::Utf8Validate => ("utf8_validate", "utf8_validate_exec"),
+            Self::ElfPvhGate => ("elf_pvh_gate", "elf_pvh_gate_exec"),
+            Self::WxSealGate => ("wx_seal_gate", "wx_seal_gate_exec"),
+            Self::ManifestPinGate => ("manifest_pin_gate", "manifest_pin_gate_exec"),
+            Self::LinkedSubsumptionGate => {
+                ("linked_subsumption_gate", "linked_subsumption_gate_exec")
+            }
+            Self::OptionBCustodyGate => ("option_b_custody_gate", "option_b_custody_gate_exec"),
+            Self::ResourceBoundGate => ("resource_bound_gate", "resource_bound_gate_exec"),
+            Self::SandboxPolicyGate => ("sandbox_policy_gate", "sandbox_policy_gate_exec"),
+            Self::WasmT2AdmitGate => ("wasm_t2_admit_gate", "wasm_t2_admit_gate_exec"),
+            Self::ReceiptQuorumGate => ("receipt_quorum_gate", "receipt_quorum_gate_exec"),
+            Self::PilotBindingGate => ("pilot_binding_gate", "pilot_binding_gate_exec"),
+            Self::OsRolesGate => ("os_roles_gate", "os_roles_gate_exec"),
+            Self::ClaimRegistryGate => ("claim_registry_gate", "claim_registry_gate_exec"),
+            Self::BinaryDeltaGate => ("binary_delta_gate", "binary_delta_gate_exec"),
+        }
+    }
+
     /// Canonical machine-readable identifier for this Stage-1 TCB role.
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::LmsCtRootEq => "lms_ct_root_eq",
-            Self::Blake3Compress => "blake3_compress",
-            Self::KeccakF1600Perm => "keccak_f1600_perm",
-            Self::NpkgV3HeaderCheck => "npkg_v3_header_check",
-            Self::Nld1HeaderCheck => "nld1_header_check",
-            Self::CicPolicyGate => "cic_policy_gate",
-            Self::LmsEnvelopeGate => "lms_envelope_gate",
-            Self::NssaDefInitGate => "nssa_definit_gate",
-            Self::Utf8Validate => "utf8_validate",
-            Self::ElfPvhGate => "elf_pvh_gate",
-            Self::WxSealGate => "wx_seal_gate",
-            Self::ManifestPinGate => "manifest_pin_gate",
-            Self::LinkedSubsumptionGate => "linked_subsumption_gate",
-            Self::OptionBCustodyGate => "option_b_custody_gate",
-            Self::ResourceBoundGate => "resource_bound_gate",
-            Self::SandboxPolicyGate => "sandbox_policy_gate",
-            Self::WasmT2AdmitGate => "wasm_t2_admit_gate",
-            Self::ReceiptQuorumGate => "receipt_quorum_gate",
-            Self::PilotBindingGate => "pilot_binding_gate",
-            Self::OsRolesGate => "os_roles_gate",
-            Self::ClaimRegistryGate => "claim_registry_gate",
-            Self::BinaryDeltaGate => "binary_delta_gate",
-        }
+        self.role_names().0
     }
 
     /// Canonical default `.nssa` symbol export name for this Stage-1 TCB role.
     pub const fn default_symbol_name(self) -> &'static str {
-        match self {
-            Self::LmsCtRootEq => "lms_ct_root_eq_exec",
-            Self::Blake3Compress => "blake3_compress_exec",
-            Self::KeccakF1600Perm => "keccak_f1600_perm_exec",
-            Self::NpkgV3HeaderCheck => "npkg_v3_header_check_exec",
-            Self::Nld1HeaderCheck => "nld1_header_check_exec",
-            Self::CicPolicyGate => "cic_policy_gate_exec",
-            Self::LmsEnvelopeGate => "lms_envelope_gate_exec",
-            Self::NssaDefInitGate => "nssa_definit_gate_exec",
-            Self::Utf8Validate => "utf8_validate_exec",
-            Self::ElfPvhGate => "elf_pvh_gate_exec",
-            Self::WxSealGate => "wx_seal_gate_exec",
-            Self::ManifestPinGate => "manifest_pin_gate_exec",
-            Self::LinkedSubsumptionGate => "linked_subsumption_gate_exec",
-            Self::OptionBCustodyGate => "option_b_custody_gate_exec",
-            Self::ResourceBoundGate => "resource_bound_gate_exec",
-            Self::SandboxPolicyGate => "sandbox_policy_gate_exec",
-            Self::WasmT2AdmitGate => "wasm_t2_admit_gate_exec",
-            Self::ReceiptQuorumGate => "receipt_quorum_gate_exec",
-            Self::PilotBindingGate => "pilot_binding_gate_exec",
-            Self::OsRolesGate => "os_roles_gate_exec",
-            Self::ClaimRegistryGate => "claim_registry_gate_exec",
-            Self::BinaryDeltaGate => "binary_delta_gate_exec",
-        }
+        self.role_names().1
     }
 }
 
@@ -2247,64 +2230,26 @@ impl Stage1SelfHostedTcbRegistry {
 
     /// Installs a Stage-0-admitted [`Stage1AdmittedKernelHandle`] for its declared role.
     ///
-    /// Rejects duplicate installation with [`E_STAGE1_TCB_ROLE_ALREADY_INSTALLED`]; active roles
-    /// must be replaced explicitly through [`Self::hot_swap_verified`] or
-    /// [`Self::hot_swap_verified_and_revoke`].
-    pub fn install_verified(
-        &mut self,
-        handle: Stage1AdmittedKernelHandle,
+    fn ensure_handle_admitted(
+        handle: &Stage1AdmittedKernelHandle,
+        msg: &'static str,
     ) -> Result<(), EmbedError> {
         match handle.policy {
             Stage1DispatchPolicy::StrictNpkgV3Only => {}
         }
         if !handle.binding.admitted() || !handle.binding.spec_verified() {
-            return Err(EmbedError::new(
-                E_NPKG_V3_UNAUTHENTICATED,
-                "refusing to install non-admitted Stage-1 kernel handle",
-            ));
+            return Err(EmbedError::new(E_NPKG_V3_UNAUTHENTICATED, msg));
         }
-        let role = handle.role;
-        if self.kernels.contains_key(&role) {
-            return Err(EmbedError::new(
-                E_STAGE1_TCB_ROLE_ALREADY_INSTALLED,
-                format!(
-                    "Stage-1 role `{role}` is already installed; use hot_swap_verified to replace"
-                ),
-            ));
-        }
-        let _ = self.kernels.insert(role, handle);
-        let _ = self.generations.insert(role, 1);
         Ok(())
     }
 
-    /// Atomically replaces an already-installed Stage-1 role with a freshly Stage-0-admitted
-    /// handle and returns a [`Stage1HotSwapReceipt`] carrying the displaced [`SealedExecRegion`].
-    pub fn hot_swap_verified(
+    fn commit_hotswap_role(
         &mut self,
         handle: Stage1AdmittedKernelHandle,
+        next_gen: u64,
+        old_region_revoked: bool,
     ) -> Result<Stage1HotSwapReceipt, EmbedError> {
-        match handle.policy {
-            Stage1DispatchPolicy::StrictNpkgV3Only => {}
-        }
-        if !handle.binding.admitted() || !handle.binding.spec_verified() {
-            return Err(EmbedError::new(
-                E_NPKG_V3_UNAUTHENTICATED,
-                "refusing to hot-swap non-admitted Stage-1 kernel handle",
-            ));
-        }
         let role = handle.role;
-        let cur_gen = self.generations.get(&role).copied().ok_or_else(|| {
-            EmbedError::new(
-                E_STAGE1_TCB_ROLE_NOT_INSTALLED_FOR_HOTSWAP,
-                format!("Stage-1 role `{role}` is not installed; install_verified first"),
-            )
-        })?;
-        let next_gen = cur_gen.checked_add(1).ok_or_else(|| {
-            EmbedError::new(
-                E_STAGE1_TCB_SEAL_STATE_INVALID,
-                "Stage-1 role generation overflow",
-            )
-        })?;
         let new_symbol_name = handle.symbol_name.clone();
         let new_package_blake3 = handle.package_blake3;
         let new_exec_text_blake3 = handle.exec_text_blake3;
@@ -2328,9 +2273,60 @@ impl Stage1SelfHostedTcbRegistry {
             new_exec_text_blake3,
             old_sealed_region: old.sealed_region,
             new_sealed_region,
-            old_region_revoked: false,
+            old_region_revoked,
             generation: next_gen,
         })
+    }
+
+    /// Rejects duplicate installation with [`E_STAGE1_TCB_ROLE_ALREADY_INSTALLED`]; active roles
+    /// must be replaced explicitly through [`Self::hot_swap_verified`] or
+    /// [`Self::hot_swap_verified_and_revoke`].
+    pub fn install_verified(
+        &mut self,
+        handle: Stage1AdmittedKernelHandle,
+    ) -> Result<(), EmbedError> {
+        Self::ensure_handle_admitted(
+            &handle,
+            "refusing to install non-admitted Stage-1 kernel handle",
+        )?;
+        let role = handle.role;
+        if self.kernels.contains_key(&role) {
+            return Err(EmbedError::new(
+                E_STAGE1_TCB_ROLE_ALREADY_INSTALLED,
+                format!(
+                    "Stage-1 role `{role}` is already installed; use hot_swap_verified to replace"
+                ),
+            ));
+        }
+        let _ = self.kernels.insert(role, handle);
+        let _ = self.generations.insert(role, 1);
+        Ok(())
+    }
+
+    /// Atomically replaces an already-installed Stage-1 role with a freshly Stage-0-admitted
+    /// handle and returns a [`Stage1HotSwapReceipt`] carrying the displaced [`SealedExecRegion`].
+    pub fn hot_swap_verified(
+        &mut self,
+        handle: Stage1AdmittedKernelHandle,
+    ) -> Result<Stage1HotSwapReceipt, EmbedError> {
+        Self::ensure_handle_admitted(
+            &handle,
+            "refusing to hot-swap non-admitted Stage-1 kernel handle",
+        )?;
+        let role = handle.role;
+        let cur_gen = self.generations.get(&role).copied().ok_or_else(|| {
+            EmbedError::new(
+                E_STAGE1_TCB_ROLE_NOT_INSTALLED_FOR_HOTSWAP,
+                format!("Stage-1 role `{role}` is not installed; install_verified first"),
+            )
+        })?;
+        let next_gen = cur_gen.checked_add(1).ok_or_else(|| {
+            EmbedError::new(
+                E_STAGE1_TCB_SEAL_STATE_INVALID,
+                "Stage-1 role generation overflow",
+            )
+        })?;
+        self.commit_hotswap_role(handle, next_gen, false)
     }
 
     /// Atomically replaces an installed Stage-1 role AND immediately revokes the displaced RX
@@ -2343,15 +2339,10 @@ impl Stage1SelfHostedTcbRegistry {
         mem: &mut M,
         handle: Stage1AdmittedKernelHandle,
     ) -> Result<Stage1HotSwapReceipt, EmbedError> {
-        match handle.policy {
-            Stage1DispatchPolicy::StrictNpkgV3Only => {}
-        }
-        if !handle.binding.admitted() || !handle.binding.spec_verified() {
-            return Err(EmbedError::new(
-                E_NPKG_V3_UNAUTHENTICATED,
-                "refusing to hot-swap non-admitted Stage-1 kernel handle",
-            ));
-        }
+        Self::ensure_handle_admitted(
+            &handle,
+            "refusing to hot-swap non-admitted Stage-1 kernel handle",
+        )?;
         let role = handle.role;
         let old_region = self
             .kernels
@@ -2404,32 +2395,7 @@ impl Stage1SelfHostedTcbRegistry {
             )
         })?;
 
-        let new_symbol_name = handle.symbol_name.clone();
-        let new_package_blake3 = handle.package_blake3;
-        let new_exec_text_blake3 = handle.exec_text_blake3;
-        let new_sealed_region = handle.sealed_region;
-
-        let old = self.kernels.insert(role, handle).ok_or_else(|| {
-            EmbedError::new(
-                E_STAGE1_TCB_ROLE_NOT_INSTALLED_FOR_HOTSWAP,
-                format!("Stage-1 role `{role}` disappeared before atomic swap"),
-            )
-        })?;
-        let _ = self.generations.insert(role, next_gen);
-
-        Ok(Stage1HotSwapReceipt {
-            role,
-            old_symbol_name: old.symbol_name,
-            new_symbol_name,
-            old_package_blake3: old.package_blake3,
-            new_package_blake3,
-            old_exec_text_blake3: old.exec_text_blake3,
-            new_exec_text_blake3,
-            old_sealed_region: old.sealed_region,
-            new_sealed_region,
-            old_region_revoked: true,
-            generation: next_gen,
-        })
+        self.commit_hotswap_role(handle, next_gen, true)
     }
 
     /// Looks up the Stage-0-admitted handle for `role`, failing closed with
@@ -2460,15 +2426,10 @@ impl Stage1SelfHostedTcbRegistry {
         args: &mut Stage1CallArgs<'_>,
     ) -> Result<i64, EmbedError> {
         let handle = self.lookup_verified(role)?;
-        match handle.policy {
-            Stage1DispatchPolicy::StrictNpkgV3Only => {}
-        }
-        if !handle.binding.admitted() || !handle.binding.spec_verified() {
-            return Err(EmbedError::new(
-                E_NPKG_V3_UNAUTHENTICATED,
-                "Stage-1 kernel handle is not spec_verified/admitted",
-            ));
-        }
+        Self::ensure_handle_admitted(
+            handle,
+            "Stage-1 kernel handle is not spec_verified/admitted",
+        )?;
         let region_state = mem
             .region_state(handle.sealed_region.region_id())
             .map_err(|e| EmbedError::new(E_STAGE1_TCB_SEAL_STATE_INVALID, e.message))?;
@@ -2626,12 +2587,13 @@ impl Stage1SelfHostedTcbRegistry {
         ))
     }
 
-    fn dispatch_fixed_frame_512<P: Stage1SealedExec4ArgPort>(
+    fn dispatch_in512_frame_raw<P: Stage1SealedExec4ArgPort, const OUT: usize>(
         &self,
         role: Stage1TcbRole,
         port: &P,
         frame: &[u8],
-    ) -> Result<(i64, u64, u64), EmbedError> {
+        len_in_op: bool,
+    ) -> Result<(i64, [u64; 3]), EmbedError> {
         let _ = self.lookup_verified(role)?;
         let frame_len_i64 = i64::try_from(frame.len()).map_err(|_| {
             EmbedError::new(
@@ -2639,7 +2601,7 @@ impl Stage1SelfHostedTcbRegistry {
                 format!("Stage-1 {role} frame length overflow"),
             )
         })?;
-        let mut out = [0u8; 64];
+        let mut out = [0u8; OUT];
         let mut io = [0u8; 512];
         let dst = io.get_mut(..frame.len()).ok_or_else(|| {
             EmbedError::new(
@@ -2651,26 +2613,44 @@ impl Stage1SelfHostedTcbRegistry {
             )
         })?;
         dst.copy_from_slice(frame);
+        let (op, arg) = if len_in_op {
+            (frame_len_i64, 0)
+        } else {
+            (0, frame_len_i64)
+        };
         let mut args = Stage1CallArgs {
             buf0: &mut out,
             buf1: &mut io,
-            op: 0,
-            arg: frame_len_i64,
+            op,
+            arg,
         };
         let rc = self.execute_admitted_4arg(role, port, &mut args)?;
         verify_stage1_io_immutable(&io, frame)?;
-        let out_status = decode_stage1_ctx_u64_le(&out, 0)?;
+        Ok((
+            rc,
+            [
+                decode_stage1_ctx_u64_le(&out, 0)?,
+                decode_stage1_ctx_u64_le(&out, 8)?,
+                decode_stage1_ctx_u64_le(&out, 16)?,
+            ],
+        ))
+    }
+
+    fn dispatch_fixed_frame_512<P: Stage1SealedExec4ArgPort>(
+        &self,
+        role: Stage1TcbRole,
+        port: &P,
+        frame: &[u8],
+    ) -> Result<(i64, u64, u64), EmbedError> {
+        let (rc, [out_status, w1, w2]) =
+            self.dispatch_in512_frame_raw::<P, 64>(role, port, frame, false)?;
         if out_status != u64::from_le_bytes(rc.to_le_bytes()) {
             return Err(EmbedError::new(
                 E_STAGE1_TCB_SEAL_STATE_INVALID,
                 format!("Stage-1 {role} decision header status disagreed with return code"),
             ));
         }
-        Ok((
-            rc,
-            decode_stage1_ctx_u64_le(&out, 8)?,
-            decode_stage1_ctx_u64_le(&out, 16)?,
-        ))
+        Ok((rc, w1, w2))
     }
 
     /// Dispatches the Stage-0-admitted `LmsEnvelopeGate` `.nssa` kernel (`tcb_lms_envelope_gate`)
@@ -2762,39 +2742,9 @@ impl Stage1SelfHostedTcbRegistry {
         port: &P,
         frame: &[u8],
     ) -> Result<(i64, u64, u64, u64), EmbedError> {
-        let _ = self.lookup_verified(role)?;
-        let in_len_i64 = i64::try_from(frame.len()).map_err(|_| {
-            EmbedError::new(
-                E_STAGE1_TCB_INPUT_TOO_LARGE,
-                format!("Stage-1 {role} frame length overflow"),
-            )
-        })?;
-        let mut out = [0u8; 512];
-        let mut inp = [0u8; 512];
-        let dst = inp.get_mut(..frame.len()).ok_or_else(|| {
-            EmbedError::new(
-                E_STAGE1_TCB_INPUT_TOO_LARGE,
-                format!(
-                    "Stage-1 {role} frame length {} exceeds 512 bytes",
-                    frame.len()
-                ),
-            )
-        })?;
-        dst.copy_from_slice(frame);
-        let mut args = Stage1CallArgs {
-            buf0: &mut out,
-            buf1: &mut inp,
-            op: in_len_i64,
-            arg: 0,
-        };
-        let status = self.execute_admitted_4arg(role, port, &mut args)?;
-        verify_stage1_io_immutable(&inp, frame)?;
-        Ok((
-            status,
-            decode_stage1_ctx_u64_le(&out, 0)?,
-            decode_stage1_ctx_u64_le(&out, 8)?,
-            decode_stage1_ctx_u64_le(&out, 16)?,
-        ))
+        let (status, [w0, w1, w2]) =
+            self.dispatch_in512_frame_raw::<P, 512>(role, port, frame, true)?;
+        Ok((status, w0, w1, w2))
     }
 
     /// Dispatches the Stage-0-admitted `WxSealGate` `.nssa` kernel (`tcb_wx_seal_gate`)
