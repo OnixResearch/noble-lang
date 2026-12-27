@@ -1,36 +1,63 @@
 #![forbid(unsafe_code)]
 use crate::{npkg_core::NpkgCoreIsaProfile as Isa, npkg_v3_core::*, recipe::*};
-use alloc::format;
 pub use noble_pcc_elf_core::tcb_parsers::store_lms_delta_core::store_pub::*;
 use noble_pcc_elf_core::{
-    store_link_core::resolve_base_table_slot_addr,
+    store_link_core::{resolve_base_table_slot_addr, ContractId256, StoreCasEntryRecord as Rec},
     tcb_parsers::store_lms_delta_core::store_api as sc,
 };
-define_kind_error!(StoreDagError, StoreDagErrorKind);
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+define_kind_error!(@v StoreDagError, StoreDagErrorKind);
 use {
     BaseTableSlot as Bs, StoreCasEntryView as E, StoreCasNode as N, StoreDagError as SE,
     StoreDagErrorKind as K, StoreDepRecord as D,
 };
 type R<T = ()> = Result<T, SE>;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl SE {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn from_core(err: sc::CoreErr, ctx: &str) -> Self {
-        Self::new(K::from_core(err), format!("{ctx}: {err:?}"))
+        Self::new(K::from_core(err), ctx)
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl From<sc::CoreErr> for SE {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn from(e: sc::CoreErr) -> Self {
         Self::ke(K::from_core(e))
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl From<K> for SE {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn from(k: K) -> Self {
         Self::ke(k)
     }
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+impl vstd::std_specs::convert::FromSpecImpl<sc::CoreErr> for SE {
+    open spec fn obeys_from_spec() -> bool {
+        false
+    }
+    open spec fn from_spec(v: sc::CoreErr) -> Self {
+        arbitrary()
+    }
+}
+impl vstd::std_specs::convert::FromSpecImpl<K> for SE {
+    open spec fn obeys_from_spec() -> bool {
+        false
+    }
+    open spec fn from_spec(v: K) -> Self {
+        arbitrary()
+    }
+}
 }
 /// ```compile_fail,E0451
 /// use noble_verify_core::*;
 /// let _ = StoreCasNode { isa: todo!(), artifact_blake3: [0; 32], code_blake3: [0; 32], code_len: 1, proof_admitted: true, deps: vec![], entries: vec![] };
 /// ```
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreCasNode {
     isa: Isa,
@@ -41,7 +68,7 @@ pub struct StoreCasNode {
     deps: V<D>,
     entries: V<E>,
 }
-impl_getters!(StoreCasNode {
+impl_getters!(@v StoreCasNode {
     copy isa: Isa, copy artifact_blake3: B3, copy code_blake3: B3,
     copy code_len: u64, ref deps: [D], ref entries: [E],
 });
@@ -53,13 +80,14 @@ macro_rules! adm_ctors {
     };
 }
 impl N {
-    cim!(s; pub is_proof_admitted() -> B => s.proof_admitted);
+    cim!(@v s; pub is_proof_admitted() -> B => s.proof_admitted);
     im! {
-        s;
+        @v s;
         pub entry_count() -> u32 => s.entries.len() as u32;
         pub dep_count() -> u32 => s.deps.len() as u32;
         pub verify_pins(art: O<&B3>, code: O<&B3>, isa: O<Isa>) -> R => {
-            Ok(sc::pins(&s.artifact_blake3, &s.code_blake3, s.isa.wire_id(), art, code, isa.map(Isa::wire_id))?)
+            let exp = match isa { Some(i) => Some(i.wire_id()), None => None };
+            Ok(sc::pins(&s.artifact_blake3, &s.code_blake3, s.isa.wire_id(), art, code, exp)?)
         };
     }
     adm_ctors!(
@@ -79,18 +107,40 @@ impl N {
         let pes = v.proof_entries();
         let isa = pes.first().k(K::ZeroEntries)?.isa_profile();
         let img = v.native_exec_image().k(K::NpkgV3StructuralInvalid)?;
-        let inp: V<_> = pes
-            .iter()
-            .map(|p| sc::EntryInp::of(*p.contract_id(), p.rx_bytes().len(), p.stack_bound_bytes()))
-            .collect();
-        let n = pes.len();
-        let (mut recs, mut entries) = (vec![sc::ZREC; n], vec![sc::ZVIEW; n]);
+        let (mut inp, mut i) = (V::new(), 0);
+        while i < pes.len() {
+            let p = &pes[i];
+            inp.push(sc::EntryInp::of(
+                *p.contract_id(),
+                p.rx_bytes().len(),
+                p.stack_bound_bytes(),
+            ));
+            i = i + 1;
+        }
+        let (hb3, pb3) = (v.header_blake3(), v.proof_table_blake3());
+        Self::from_parts(isa, [hb3, pb3], img.as_ref(), adm, deps, &inp, caps)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn from_parts(
+        isa: Isa,
+        h: [&B3; 2],
+        img: &[u8],
+        adm: B,
+        deps: V<D>,
+        inp: &[sc::EntryInp],
+        caps: &[u64],
+    ) -> R<Self> {
+        let n = inp.len();
+        let (mut recs, mut entries) = (
+            vec![zrec(); n],
+            vec![E::from_verified_parts([0; 32], zrec()); n],
+        );
         let b = sc::build_node(
-            v.header_blake3(),
-            v.proof_table_blake3(),
-            img.as_ref(),
+            h[0],
+            h[1],
+            img,
             &deps,
-            &inp,
+            inp,
             caps,
             isa.wire_id(),
             adm,
@@ -108,23 +158,55 @@ impl N {
         })
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const fn zrec() -> Rec {
+    let contract_id = ContractId256 {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+    };
+    Rec {
+        contract_id,
+        slot_index: 0,
+        body_offset: 0,
+        body_len: 0,
+        stack_bound_bytes: 0,
+        cap_mask: 0,
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn enforce_single_executable_container_magic(b: &[u8]) -> R {
     Ok(sc::magic_ok(b)?)
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn compute_store_cas_code_blake3(code: &[u8]) -> B3 {
     sc::code_b3(code)
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn encode_ndep_table(deps: &[D]) -> R<V<u8>> {
     let mut o = vec![0; sc::ndep_len(deps.len())?];
     let n = sc::ndep_enc(deps, &mut o)?;
     o.truncate(n);
     Ok(o)
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn decode_ndep_table(b: &[u8]) -> R<V<D>> {
-    let mut buf = [sc::ZDEP; STORE_MAX_DEPS as U];
+    let z = D {
+        dep_artifact_blake3: [0; 32],
+        dep_abi_id: [0; 32],
+    };
+    let mut buf = [z; STORE_MAX_DEPS as U];
     let n = sc::ndep_dec(b, &mut buf)?;
-    Ok(buf[..n].to_vec())
+    let (mut out, mut i) = (V::new(), 0);
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= n, n <= buf@.len(), decreases n - i))]
+    while i < n {
+        out.push(buf[i]);
+        i = i + 1;
+    }
+    Ok(out)
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn check_hotswap_deps_survive(
     i: U,
     old: &B3,
@@ -134,11 +216,22 @@ pub fn check_hotswap_deps_survive(
 ) -> Result<(), StoreDepCoreError> {
     sc::deps_survive(i, old, new, deps, tbl)
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn core_records(es: &[E]) -> V<Rec> {
+    let (mut out, mut i) = (V::new(), 0);
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= es@.len(), decreases es@.len() - i))]
+    while i < es.len() {
+        out.push(es[i].core_record());
+        i = i + 1;
+    }
+    out
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn hotswap_w(new: &N, old: &N) -> R<sc::StoreWit> {
-    let rs = |n: &N| n.entries.iter().map(E::core_record).collect::<V<_>>();
+    let (nr, or) = (core_records(&new.entries), core_records(&old.entries));
     Ok(sc::hotswap(
-        &rs(new),
-        &rs(old),
+        &nr,
+        &or,
         new.isa.wire_id(),
         old.isa.wire_id(),
         new.code_len,
@@ -147,41 +240,56 @@ fn hotswap_w(new: &N, old: &N) -> R<sc::StoreWit> {
         old.proof_admitted,
     )?)
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn check_cas_node_hotswap_subsumption(new: &N, old: &N) -> R {
-    hotswap_w(new, old).map(|_| ())
+    hotswap_w(new, old)?;
+    Ok(())
 }
 sealed_record! {
-    pub struct BaseTableSlot(0 copy dep_idx: U, 1 copy base_addr: u64, 2 copy generation: u64, 3 cref node: N, 4 copy region: sc::Reg)
+    @v pub struct BaseTableSlot(0 copy dep_idx: U, 1 copy base_addr: u64, 2 copy generation: u64, 3 cref node: N, 4 copy region: sc::Reg)
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ArtifactBaseTableCore(V<Bs>);
 impl ArtifactBaseTableCore {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn new() -> Self {
         Self(V::new())
     }
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@.len() == self.0@.len()))]
+    fn regs(&self) -> V<sc::Reg> {
+        let (mut out, mut i) = (V::new(), 0);
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= self.0@.len(), out@.len() == i, decreases self.0@.len() - i))]
+        while i < self.0.len() {
+            out.push(self.0[i].4);
+            i = i + 1;
+        }
+        out
+    }
     im! {
-        s;
+        @v s;
         pub len() -> U => s.0.len();
         pub is_empty() -> B => s.0.is_empty();
-        pub slot(i: U) -> O<&Bs> => s.0.get(i);
+        pub slot(i: U) -> O<&Bs> => if i < s.0.len() { Some(&s.0[i]) } else { None };
         pub slots() -> &[Bs] => &s.0;
-        at(i: U) -> R<&Bs> => s.0.get(i).k(K::InvalidBaseSlotIndex);
-        regs() -> V<sc::Reg> => s.0.iter().map(|x| x.4).collect();
+        at(i: U) -> R<&Bs> => s.slot(i).k(K::InvalidBaseSlotIndex);
         pub table_blake3() -> B3 => {
-            let inp: V<_> = s.0.iter().map(|Bs(d, b, g, n, r)| {
-                sc::SlotInp::of(*d as u32, *b, r.code_len, r.entry_count, n.isa.wire_id(), *g, n.artifact_blake3, n.code_blake3)
-            }).collect();
+            let (mut inp, mut i) = (V::new(), 0);
+            #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= s.0@.len(), decreases s.0@.len() - i))]
+            while i < s.0.len() {
+                let Bs(d, b, g, n, r) = &s.0[i];
+                inp.push(sc::SlotInp::of(*d as u32, *b, r.code_len, r.entry_count, n.isa.wire_id(), *g, n.artifact_blake3, n.code_blake3));
+                i = i + 1;
+            }
             sc::tbl_b3(&inp)
         };
-    }
-    pub fn resolve_slot_address(&self, i: U, slot: u32) -> R<u64> {
-        Ok(resolve_base_table_slot_addr(&self.regs(), i, slot)?)
+        pub resolve_slot_address(i: U, slot: u32) -> R<u64> => Ok(resolve_base_table_slot_addr(&s.regs(), i, slot)?);
     }
     im! {
-        mut s;
+        @v mut s;
         commit(i: U, addr: u64, n: N, w: sc::StoreWit) -> R<u64> => {
-            let old = s.at(i)?;
-            let (gen, reg) = sc::swap_slot(&s.regs(), i, old.2, addr, w.code_len(), w.entry_count())?;
+            let old_gen = s.at(i)?.2;
+            let (gen, reg) = sc::swap_slot(&s.regs(), i, old_gen, addr, w.code_len(), w.entry_count())?;
             s.0[i] = Bs(i, addr, gen, n, reg);
             Ok(gen)
         };

@@ -1,38 +1,113 @@
 #![forbid(unsafe_code)]
 use crate::{
-    pqc_lms::encode_hex,
     recipe::*,
-    resource_bound::ProvenBound,
+    resource_bound::{utf8_bytes_to_string, ProvenBound},
     witness_envelope::{mini_json::*, MAX_STRICT_JSON_DEPTH},
 };
-use noble_pcc_elf_core::tcb_parsers::strict_json_core::{
-    validate_strict_json_document, StrictJsonCoreError,
+use noble_pcc_elf_core::tcb_parsers::{
+    optb_dag_env_core::env_lower_hex_nibble,
+    strict_json_core::{validate_strict_json_document, StrictJsonCoreError},
 };
-pub_strs!(
-    RELEASE_RECEIPT_SCHEMA = "noble-pcc-release-receipt/v2",
-    RELEASE_RECEIPT_DIGEST_DOMAIN = "noble-pcc-release-receipt-digest/v2",
-    CERTIFIED_BOUND_COMMITMENT_DOMAIN = "noble-certified-bound-commitment/v1",
-);
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const RELEASE_RECEIPT_SCHEMA: &'static str = "noble-pcc-release-receipt/v2";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const RELEASE_RECEIPT_DIGEST_DOMAIN: &'static str = "noble-pcc-release-receipt-digest/v2";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const CERTIFIED_BOUND_COMMITMENT_DOMAIN: &'static str = "noble-certified-bound-commitment/v1";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_RECEIPT_AXIOMS: U = 64;
-pub_codes!(
-    E_RECEIPT_WIRE_UTF8 => EU,
-    E_RECEIPT_WIRE_JSON_SYNTAX => ES,
-    E_RECEIPT_WIRE_DUPLICATE_KEY => ED,
-    E_RECEIPT_WIRE_UNKNOWN_FIELD => EK,
-    E_RECEIPT_WIRE_MISSING_FIELD => EM,
-    E_RECEIPT_WIRE_INVALID_TYPE => ET,
-    E_RECEIPT_WIRE_TOO_MANY_AXIOMS => EA,
-);
-define_coded_error!(ReleaseReceiptWireError, core_error, k);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_RECEIPT_WIRE_UTF8: &'static str = "E_RECEIPT_WIRE_UTF8";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_RECEIPT_WIRE_JSON_SYNTAX: &'static str = "E_RECEIPT_WIRE_JSON_SYNTAX";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_RECEIPT_WIRE_DUPLICATE_KEY: &'static str = "E_RECEIPT_WIRE_DUPLICATE_KEY";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_RECEIPT_WIRE_UNKNOWN_FIELD: &'static str = "E_RECEIPT_WIRE_UNKNOWN_FIELD";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_RECEIPT_WIRE_MISSING_FIELD: &'static str = "E_RECEIPT_WIRE_MISSING_FIELD";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_RECEIPT_WIRE_INVALID_TYPE: &'static str = "E_RECEIPT_WIRE_INVALID_TYPE";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_RECEIPT_WIRE_TOO_MANY_AXIOMS: &'static str = "E_RECEIPT_WIRE_TOO_MANY_AXIOMS";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const EU: &'static str = E_RECEIPT_WIRE_UTF8;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const ES: &'static str = E_RECEIPT_WIRE_JSON_SYNTAX;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const ED: &'static str = E_RECEIPT_WIRE_DUPLICATE_KEY;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const EK: &'static str = E_RECEIPT_WIRE_UNKNOWN_FIELD;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const EM: &'static str = E_RECEIPT_WIRE_MISSING_FIELD;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const ET: &'static str = E_RECEIPT_WIRE_INVALID_TYPE;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const EA: &'static str = E_RECEIPT_WIRE_TOO_MANY_AXIOMS;
+define_coded_error!(@v ReleaseReceiptWireError, core_error, k);
 type E = ReleaseReceiptWireError;
 type R<T> = Result<T, E>;
 impl_json_err_map!(E, dup: ED, depth: ES, ovf: ET, syn: ET, miss: EM, unk: EK);
-fn parse_doc(raw: &str) -> R<JsonValue> {
-    let dup = |b| E::ke(if b { ED } else { ES });
-    validate_strict_json_document(raw.as_bytes(), MAX_STRICT_JSON_DEPTH)
-        .map_err(|e| dup(matches!(e, StrictJsonCoreError::DuplicateKey)))?;
-    parse_strict_json(raw).map_err(|e| dup(matches!(e, MiniJsonError::DuplicateKey(_))))
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn hex32(b: &B3) -> String {
+    let mut out = [0u8; 64];
+    let mut i: U = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= 32, decreases 32 - i))]
+    while i < 32 {
+        let v = b[i];
+        out[i * 2] = env_lower_hex_nibble(v / 16);
+        out[i * 2 + 1] = env_lower_hex_nibble(v % 16);
+        i = i + 1;
+    }
+    utf8_bytes_to_string(&out)
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const fn is_ascii_ws(b: u8) -> B {
+    b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d || b == 0x0b || b == 0x0c
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn trim_ws(s: &str) -> &str {
+    let bs = s.as_bytes();
+    let n = bs.len();
+    let mut start: U = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant start <= n, n == bs@.len(), decreases n - start))]
+    while start < n && is_ascii_ws(bs[start]) {
+        start = start + 1;
+    }
+    let mut end: U = n;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant start <= end <= n, n == bs@.len(), decreases end - start))]
+    while end > start && is_ascii_ws(bs[end - 1]) {
+        end = end - 1;
+    }
+    if start > s.len() || end > s.len() || !s.is_char_boundary(start) || !s.is_char_boundary(end) {
+        return s;
+    }
+    let (_, rest) = s.split_at(start);
+    let len = end - start;
+    if len > rest.len() || !rest.is_char_boundary(len) {
+        return s;
+    }
+    rest.split_at(len).0
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn validate_doc_bytes(raw: &str) -> R<()> {
+    match validate_strict_json_document(raw.as_bytes(), MAX_STRICT_JSON_DEPTH) {
+        Ok(()) => Ok(()),
+        Err(StrictJsonCoreError::DuplicateKey) => Err(E::ke(ED)),
+        Err(_) => Err(E::ke(ES)),
+    }
+}
+fn parse_doc(raw: &str) -> R<JsonValue> {
+    validate_doc_bytes(raw)?;
+    match parse_strict_json(raw) {
+        Ok(v) => Ok(v),
+        Err(MiniJsonError::DuplicateKey(_)) => Err(E::ke(ED)),
+        Err(_) => Err(E::ke(ES)),
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn compute_certified_bound_blake3(
     cid: &B3,
     ab3: &B3,
@@ -42,30 +117,34 @@ pub fn compute_certified_bound_blake3(
     ej: &str,
     tr: &str,
 ) -> B3 {
-    H::dom(CERTIFIED_BOUND_COMMITMENT_DOMAIN)
-        .bs(&[cid, ab3])
-        .lcss(&[u, ar, em, ej.trim(), tr.trim()])
-        .fin()
+    let mut h = H::dom(CERTIFIED_BOUND_COMMITMENT_DOMAIN);
+    h.bs(&[cid, ab3]);
+    h.lcss(&[u, ar, em, trim_ws(ej), trim_ws(tr)]);
+    h.fin()
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn compute_proven_bound_commitment(cid: &B3, ab3: &B3, b: &ProvenBound) -> B3 {
+    let j = b.expr().to_canonical_json();
     compute_certified_bound_blake3(
         cid,
         ab3,
         b.unit().as_str(),
         b.accounting_rule().as_str(),
         b.execution_model().label(),
-        &b.expr().to_canonical_json(),
+        j.as_str(),
         b.theorem_ref(),
     )
 }
 macro_rules! def_wire {
     (s: [$($s:ident),+], o: [$($o:ident),+], $ns:ident, $cd:ident, $ax:ident, $rb:ident) => {
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
         pub struct ReceiptDigestInput<'a> {
             $(pub $s: &'a str,)+
             pub $ns: u64,
             pub $cd: U,
             pub $ax: &'a [String],
         }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
         pub fn compute_receipt_blake3_with_bound(
             i: ReceiptDigestInput<'_>,
             vd: O<&str>,
@@ -74,17 +153,29 @@ macro_rules! def_wire {
         ) -> String {
             let ReceiptDigestInput { $($s,)+ $ns, $cd, $ax } = i;
             let mut h = H::dom(RELEASE_RECEIPT_DIGEST_DOMAIN);
-            h.lcss(&[$($s,)+]).u64s(&[$ns, $cd as u64, $ax.len() as u64]);
-            for ax in $ax { h.lcs(ax); }
-            for (tag, val) in [$(concat!(stringify!($o), "\0").as_bytes()),+]
-                .into_iter()
-                .zip([vd, sa, cb])
-            {
-                if let Some(v) = val { h.u(tag).lcs(v); }
+            h.lcss(&[$($s,)+]);
+            h.u64s(&[$ns, $cd as u64, $ax.len() as u64]);
+            let mut k: U = 0;
+            #[cfg_attr(verus_keep_ghost, verus_spec(invariant k <= $ax@.len(), decreases $ax@.len() - k))]
+            while k < $ax.len() {
+                h.lcs($ax[k].as_str());
+                k = k + 1;
             }
-            encode_hex(&h.fin())
+            let tags: [&str; 3] = [$(concat!(stringify!($o), "\0")),+];
+            let vals: [O<&str>; 3] = [vd, sa, cb];
+            let mut j: U = 0;
+            #[cfg_attr(verus_keep_ghost, verus_spec(invariant j <= 3, decreases 3 - j))]
+            while j < 3 {
+                if let Some(v) = vals[j] {
+                    h.u(tags[j].as_bytes());
+                    h.lcs(v);
+                }
+                j = j + 1;
+            }
+            hex32(&h.fin())
         }
         der_eq! {
+            @v
             pub struct ReleaseReceiptWireV2 {
                 $(pub $s: String,)+
                 $(pub $o: O<String>,)+
@@ -94,35 +185,58 @@ macro_rules! def_wire {
                 pub $rb: String,
             }
         }
-        const KNOWN: &[&str] = &[
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        const KNOWN: [&'static str; 21] = [
             $(stringify!($s),)+ $(stringify!($o),)+
             stringify!($ns), stringify!($cd), stringify!($ax), stringify!($rb),
         ];
         impl ReleaseReceiptWireV2 {
             pub fn from_json_str(raw: &str) -> R<Self> {
                 let parsed = parse_doc(raw)?;
-                let o: StrictObj<'_, E> = StrictObj::from_val(&parsed, KNOWN)?;
-                let jstr = |v: &JsonValue| Ok(v.as_str()?.into());
-                let cd = U::try_from(req_int(o, stringify!($cd))?).k(ET)?;
+                let o: StrictObj<'_, E> = StrictObj::from_val(&parsed, &KNOWN)?;
+                let cd_u64 = req_int(o, stringify!($cd))?;
+                let cd = match U::try_from(cd_u64) {
+                    Ok(v) => v,
+                    Err(_) => return Err(E::ke(ET)),
+                };
                 let ra = o.arr(stringify!($ax))?;
                 ck!(ra.len() <= MAX_RECEIPT_AXIOMS, EA);
+                let mut ax: V<String> = V::new();
+                let mut i: U = 0;
+                while i < ra.len() {
+                    let s = match ra[i].as_str() {
+                        Ok(v) => v,
+                        Err(e) => return Err(E::from(e)),
+                    };
+                    ax.push(s.into());
+                    i = i + 1;
+                }
                 Ok(Self {
                     $($s: o.string(stringify!($s))?,)+
-                    $($o: o.opt_with(stringify!($o), jstr)?,)+
+                    $($o: o.opt_with(stringify!($o), json_to_string)?,)+
                     $ns: req_int(o, stringify!($ns))?,
                     $cd: cd,
-                    $ax: ra.iter().map(jstr).collect::<R<_>>()?,
+                    $ax: ax,
                     $rb: o.string(stringify!($rb))?,
                 })
             }
             pub fn from_json_bytes(raw: &[u8]) -> R<Self> {
-                Self::from_json_str(core::str::from_utf8(raw).k(EU)?)
+                match core::str::from_utf8(raw) {
+                    Ok(s) => Self::from_json_str(s),
+                    Err(_) => Err(E::ke(EU)),
+                }
             }
+            #[cfg_attr(verus_keep_ghost, verus_verify)]
             pub fn recompute_receipt_blake3(&self) -> String {
                 let Self { $($s,)+ $($o,)+ $ns, $cd, $ax, $rb: _ } = self;
                 compute_receipt_blake3_with_bound(
-                    ReceiptDigestInput { $($s,)+ $ns: *$ns, $cd: *$cd, $ax },
-                    $($o.as_deref(),)+
+                    ReceiptDigestInput {
+                        $($s: $s.as_str(),)+
+                        $ns: *$ns,
+                        $cd: *$cd,
+                        $ax: $ax.as_slice(),
+                    },
+                    $(match $o { Some(v) => Some(v.as_str()), None => None },)+
                 )
             }
         }
@@ -155,9 +269,18 @@ def_wire!(
     axioms,
     receipt_blake3
 );
+fn json_to_string(v: &JsonValue) -> R<String> {
+    match v.as_str() {
+        Ok(s) => Ok(s.into()),
+        Err(e) => Err(E::from(e)),
+    }
+}
 fn req_int(o: StrictObj<'_, E>, k: &str) -> R<u64> {
     match o.req(k)? {
-        JsonValue::IntRaw(r) => parse_u64_decimal_strict(r).k(ET),
+        JsonValue::IntRaw(r) => match parse_u64_decimal_strict(r) {
+            Ok(v) => Ok(v),
+            Err(_) => Err(E::ke(ET)),
+        },
         _ => Err(E::ke(ET)),
     }
 }
