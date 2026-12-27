@@ -4849,6 +4849,12 @@ fn push_unique_pt_row(
         if eq {
             return n_pts;
         }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert((p + 1) * d == p * d + d) by (nonlinear_arith);
+            assert((base + d) + (n_pts - (p + 1)) * d == base + (n_pts - p) * d)
+                by (nonlinear_arith);
+        };
         base = base + d;
         p = p + 1usize;
     }
