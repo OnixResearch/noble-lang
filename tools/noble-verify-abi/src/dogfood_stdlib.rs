@@ -63,11 +63,7 @@ pub struct RisingTideGateInput {
     pub hardware_override: i64,
 }
 
-fn read_u64_le_at(buf: &[u8], off: usize) -> u64 {
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&buf[off..off + 8]);
-    u64::from_le_bytes(bytes)
-}
+use crate::dogfood_runtime::read_u64_le_at;
 
 /// Safe typed facade executing 7 admitted `.npkg` v3 stdlib, parser, and fleet kernels natively.
 pub struct AdmittedStdlibRuntime {
@@ -77,27 +73,50 @@ pub struct AdmittedStdlibRuntime {
 impl AdmittedStdlibRuntime {
     /// Validate that all 7 Wave D4 symbols exist inside the admitted OS-W^X runtime.
     pub fn new(runtime: Arc<AdmittedStoreWorldRuntime>) -> Result<Self, DogfoodRuntimeError> {
-        for sym in [
-            "noble_adler32",
-            "noble_asn1_der_parse",
-            "noble_cbor_canon_parse",
-            "noble_stdlib_utf8_validate",
-            "noble_stdlib_json_scan_validate",
-            "onix_mesh_drop_transition",
-            "rising_tide_promotion_gate",
-        ] {
-            if runtime.symbol_info(sym).is_none() {
-                return Err(DogfoodRuntimeError::new(
-                    crate::dogfood_runtime::E_DOGFOOD_UNKNOWN_SYMBOL,
-                    format!("AdmittedStdlibRuntime missing required symbol `{sym}`"),
-                ));
-            }
-        }
+        runtime.require_symbols(
+            "AdmittedStdlibRuntime",
+            &[
+                "noble_adler32",
+                "noble_asn1_der_parse",
+                "noble_cbor_canon_parse",
+                "noble_stdlib_utf8_validate",
+                "noble_stdlib_json_scan_validate",
+                "onix_mesh_drop_transition",
+                "rising_tide_promotion_gate",
+            ],
+        )?;
         Ok(Self { runtime })
     }
 
     pub fn runtime(&self) -> &AdmittedStoreWorldRuntime {
         &self.runtime
+    }
+
+    fn call_stdlib_ro_io(
+        &self,
+        sym: &str,
+        ctx_len: usize,
+        input: &[u8],
+        io_cap: usize,
+        arg2: i64,
+    ) -> Result<(i64, Vec<u8>), DogfoodRuntimeError> {
+        let len_i64 = i64::try_from(input.len())
+            .map_err(|_| DogfoodRuntimeError::new(E_STDLIB_INPUT_TOO_LARGE, "length overflow"))?;
+        let mut ctx = vec![0u8; ctx_len];
+        // SAFETY: caller supplies `@pre` `ctx_len` and `io_cap` matching the admitted symbol.
+        let rc = unsafe {
+            self.runtime.call_ctx_ro_io(
+                sym,
+                &mut ctx,
+                input,
+                io_cap,
+                arg2,
+                len_i64,
+                E_STDLIB_INPUT_TOO_LARGE,
+                E_STDLIB_RO_INPUT_MUTATED,
+            )?
+        };
+        Ok((rc, ctx))
     }
 
     /// Execute native admitted `noble_adler32` (`kernels/crypto/adler32_swar.nssa`).
@@ -108,28 +127,13 @@ impl AdmittedStdlibRuntime {
                 format!("adler32 input {} exceeds {MAX_ADLER32_BYTES} B", data.len()),
             ));
         }
-        let mut ctx = [0u8; 64];
-        let mut io = vec![0u8; data.len().max(64)];
-        io[..data.len()].copy_from_slice(data);
-        let len_i64 = i64::try_from(data.len()).map_err(|_| {
-            DogfoodRuntimeError::new(E_STDLIB_INPUT_TOO_LARGE, "adler32 length overflow")
-        })?;
-        // SAFETY: `noble_adler32` takes `(ctx[64], io[>=len], init_adler, len)` and reads `io[0..len)`.
-        let rc = unsafe {
-            self.runtime.call_symbol_rw(
-                "noble_adler32",
-                &mut ctx,
-                &mut io,
-                i64::from(init_adler),
-                len_i64,
-            )?
-        };
-        if &io[..data.len()] != data {
-            return Err(DogfoodRuntimeError::new(
-                E_STDLIB_RO_INPUT_MUTATED,
-                "noble_adler32 mutated read-only input slice",
-            ));
-        }
+        let (rc, _) = self.call_stdlib_ro_io(
+            "noble_adler32",
+            64,
+            data,
+            data.len().max(64),
+            i64::from(init_adler),
+        )?;
         u32::try_from(rc).map_err(|_| {
             DogfoodRuntimeError::new(
                 E_STDLIB_INPUT_TOO_LARGE,
@@ -140,29 +144,8 @@ impl AdmittedStdlibRuntime {
 
     /// Execute native admitted `noble_asn1_der_parse` (`kernels/parse/asn1_der_parse.nssa`).
     pub fn parse_asn1_der(&self, der: &[u8]) -> Result<Asn1DerVerdict, DogfoodRuntimeError> {
-        if der.len() > MAX_DER_CBOR_BYTES {
-            return Err(DogfoodRuntimeError::new(
-                E_STDLIB_INPUT_TOO_LARGE,
-                format!("DER input {} exceeds {MAX_DER_CBOR_BYTES} B", der.len()),
-            ));
-        }
-        let mut ctx = vec![0u8; 512];
-        let mut io = vec![0u8; MAX_DER_CBOR_BYTES];
-        io[..der.len()].copy_from_slice(der);
-        let len_i64 = i64::try_from(der.len()).map_err(|_| {
-            DogfoodRuntimeError::new(E_STDLIB_INPUT_TOO_LARGE, "DER length overflow")
-        })?;
-        // SAFETY: `@pre writable_const 0 512`, `@pre readable_const 1 4096`.
-        let rc = unsafe {
-            self.runtime
-                .call_symbol_rw("noble_asn1_der_parse", &mut ctx, &mut io, 1, len_i64)?
-        };
-        if &io[..der.len()] != der {
-            return Err(DogfoodRuntimeError::new(
-                E_STDLIB_RO_INPUT_MUTATED,
-                "noble_asn1_der_parse mutated read-only input buffer",
-            ));
-        }
+        let (rc, ctx) =
+            self.call_stdlib_ro_io("noble_asn1_der_parse", 512, der, MAX_DER_CBOR_BYTES, 1)?;
         Ok(Asn1DerVerdict {
             rc,
             tlv_count: read_u64_le_at(&ctx, 8),
@@ -173,29 +156,8 @@ impl AdmittedStdlibRuntime {
 
     /// Execute native admitted `noble_cbor_canon_parse` (`kernels/parse/cbor_canon_parse.nssa`).
     pub fn parse_cbor_canon(&self, cbor: &[u8]) -> Result<CborCanonVerdict, DogfoodRuntimeError> {
-        if cbor.len() > MAX_DER_CBOR_BYTES {
-            return Err(DogfoodRuntimeError::new(
-                E_STDLIB_INPUT_TOO_LARGE,
-                format!("CBOR input {} exceeds {MAX_DER_CBOR_BYTES} B", cbor.len()),
-            ));
-        }
-        let mut ctx = vec![0u8; 512];
-        let mut io = vec![0u8; MAX_DER_CBOR_BYTES];
-        io[..cbor.len()].copy_from_slice(cbor);
-        let len_i64 = i64::try_from(cbor.len()).map_err(|_| {
-            DogfoodRuntimeError::new(E_STDLIB_INPUT_TOO_LARGE, "CBOR length overflow")
-        })?;
-        // SAFETY: `@pre writable_const 0 512`, `@pre readable_const 1 4096`.
-        let rc = unsafe {
-            self.runtime
-                .call_symbol_rw("noble_cbor_canon_parse", &mut ctx, &mut io, 1, len_i64)?
-        };
-        if &io[..cbor.len()] != cbor {
-            return Err(DogfoodRuntimeError::new(
-                E_STDLIB_RO_INPUT_MUTATED,
-                "noble_cbor_canon_parse mutated read-only input buffer",
-            ));
-        }
+        let (rc, ctx) =
+            self.call_stdlib_ro_io("noble_cbor_canon_parse", 512, cbor, MAX_DER_CBOR_BYTES, 1)?;
         Ok(CborCanonVerdict {
             rc,
             item_count: read_u64_le_at(&ctx, 8),
@@ -206,29 +168,13 @@ impl AdmittedStdlibRuntime {
 
     /// Execute native admitted `noble_stdlib_utf8_validate` (`kernels/stdlib/utf8_validate.nssa`).
     pub fn validate_utf8(&self, bytes: &[u8]) -> Result<Utf8ValidateVerdict, DogfoodRuntimeError> {
-        if bytes.len() > MAX_UTF8_JSON_BYTES {
-            return Err(DogfoodRuntimeError::new(
-                E_STDLIB_INPUT_TOO_LARGE,
-                format!("UTF-8 input {} exceeds {MAX_UTF8_JSON_BYTES} B", bytes.len()),
-            ));
-        }
-        let mut ctx = vec![0u8; 64];
-        let mut io = vec![0u8; MAX_UTF8_JSON_BYTES];
-        io[..bytes.len()].copy_from_slice(bytes);
-        let len_i64 = i64::try_from(bytes.len()).map_err(|_| {
-            DogfoodRuntimeError::new(E_STDLIB_INPUT_TOO_LARGE, "UTF-8 length overflow")
-        })?;
-        // SAFETY: `@pre writable_const 0 64`, `@pre readable_const 1 65536`.
-        let rc = unsafe {
-            self.runtime
-                .call_symbol_rw("noble_stdlib_utf8_validate", &mut ctx, &mut io, 1, len_i64)?
-        };
-        if &io[..bytes.len()] != bytes {
-            return Err(DogfoodRuntimeError::new(
-                E_STDLIB_RO_INPUT_MUTATED,
-                "noble_stdlib_utf8_validate mutated read-only input buffer",
-            ));
-        }
+        let (rc, ctx) = self.call_stdlib_ro_io(
+            "noble_stdlib_utf8_validate",
+            64,
+            bytes,
+            MAX_UTF8_JSON_BYTES,
+            1,
+        )?;
         Ok(Utf8ValidateVerdict {
             rc,
             valid_up_to: read_u64_le_at(&ctx, 0),
@@ -238,34 +184,13 @@ impl AdmittedStdlibRuntime {
 
     /// Execute native admitted `noble_stdlib_json_scan_validate` (`kernels/stdlib/json_scan_validate.nssa`).
     pub fn validate_json(&self, json: &[u8]) -> Result<JsonValidateVerdict, DogfoodRuntimeError> {
-        if json.len() > MAX_UTF8_JSON_BYTES {
-            return Err(DogfoodRuntimeError::new(
-                E_STDLIB_INPUT_TOO_LARGE,
-                format!("JSON input {} exceeds {MAX_UTF8_JSON_BYTES} B", json.len()),
-            ));
-        }
-        let mut ctx = vec![0u8; 128];
-        let mut io = vec![0u8; MAX_UTF8_JSON_BYTES];
-        io[..json.len()].copy_from_slice(json);
-        let len_i64 = i64::try_from(json.len()).map_err(|_| {
-            DogfoodRuntimeError::new(E_STDLIB_INPUT_TOO_LARGE, "JSON length overflow")
-        })?;
-        // SAFETY: `@pre writable_const 0 128`, `@pre readable_const 1 65536`.
-        let rc = unsafe {
-            self.runtime.call_symbol_rw(
-                "noble_stdlib_json_scan_validate",
-                &mut ctx,
-                &mut io,
-                1,
-                len_i64,
-            )?
-        };
-        if &io[..json.len()] != json {
-            return Err(DogfoodRuntimeError::new(
-                E_STDLIB_RO_INPUT_MUTATED,
-                "noble_stdlib_json_scan_validate mutated read-only input buffer",
-            ));
-        }
+        let (rc, ctx) = self.call_stdlib_ro_io(
+            "noble_stdlib_json_scan_validate",
+            128,
+            json,
+            MAX_UTF8_JSON_BYTES,
+            1,
+        )?;
         Ok(JsonValidateVerdict {
             rc,
             offset: read_u64_le_at(&ctx, 0),

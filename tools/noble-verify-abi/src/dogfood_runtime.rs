@@ -247,7 +247,11 @@ impl AdmittedStoreWorldRuntime {
             ));
         }
 
-        let page_aligned_min = exec_bytes.len().div_ceil(4096).saturating_mul(4096).max(4096);
+        let page_aligned_min = exec_bytes
+            .len()
+            .div_ceil(4096)
+            .saturating_mul(4096)
+            .max(4096);
         let pool_cap = max_exec_pool_bytes.max(page_aligned_min);
         let mut exec_port = OsExecMemoryPort::new(pool_cap);
         let sealed = noble_verify_core::npkg_v3_core::stage_and_seal_exec_port_with_permit(
@@ -272,15 +276,103 @@ impl AdmittedStoreWorldRuntime {
         })
     }
 
-    /// Return the live OS-W^X `PROT_READ | PROT_EXEC` entry address of an admitted symbol
-    /// for compositional trampoline dispatch across independently sealed RX pages.
-    pub fn symbol_rx_vaddr(&self, symbol: &str) -> Result<usize, DogfoodRuntimeError> {
-        let info = self.symbols.get(symbol).ok_or_else(|| {
+    fn lookup_symbol(&self, symbol: &str) -> Result<&AdmittedSymbolInfo, DogfoodRuntimeError> {
+        self.symbols.get(symbol).ok_or_else(|| {
             DogfoodRuntimeError::new(
                 E_DOGFOOD_UNKNOWN_SYMBOL,
                 format!("unknown admitted symbol `{symbol}`"),
             )
-        })?;
+        })
+    }
+
+    pub(crate) fn require_symbols(
+        &self,
+        facade: &str,
+        syms: &[&str],
+    ) -> Result<(), DogfoodRuntimeError> {
+        for &sym in syms {
+            if self.symbol_info(sym).is_none() {
+                return Err(DogfoodRuntimeError::new(
+                    E_DOGFOOD_UNKNOWN_SYMBOL,
+                    format!("{facade} missing required symbol `{sym}`"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Invoke an admitted StoreWorld symbol `(ctx, io, arg2, arg3)` where `io` holds a
+    /// bounded read-only copy of `input` (padded to `io_cap`) and verify non-mutation.
+    ///
+    /// # Safety
+    /// Caller guarantees `ctx.len()` and `io_cap` satisfy the symbol's admitted `@pre` bounds.
+    pub(crate) unsafe fn call_ctx_ro_io(
+        &self,
+        sym: &str,
+        ctx: &mut [u8],
+        input: &[u8],
+        io_cap: usize,
+        arg2: i64,
+        arg3: i64,
+        err_large: &'static str,
+        err_mutated: &'static str,
+    ) -> Result<i64, DogfoodRuntimeError> {
+        if input.len() > io_cap {
+            return Err(DogfoodRuntimeError::new(
+                err_large,
+                format!("{sym} input {} > {io_cap}", input.len()),
+            ));
+        }
+        let mut io = vec![0u8; io_cap];
+        io[..input.len()].copy_from_slice(input);
+        let rc = unsafe { self.call_symbol_rw(sym, ctx, &mut io, arg2, arg3)? };
+        if &io[..input.len()] != input {
+            return Err(DogfoodRuntimeError::new(
+                err_mutated,
+                format!("{sym} mutated read-only input buffer"),
+            ));
+        }
+        Ok(rc)
+    }
+
+    /// Invoke an admitted StoreWorld symbol `(req_buf, out, arg2, arg3)` where `req_buf` holds
+    /// a bounded read-only copy of `req` (padded to `req_cap`) and verify non-mutation.
+    ///
+    /// # Safety
+    /// Caller guarantees `req_cap` and `out.len()` satisfy the symbol's admitted `@pre` bounds.
+    pub(crate) unsafe fn call_ro_req_out(
+        &self,
+        sym: &str,
+        req: &[u8],
+        req_cap: usize,
+        out: &mut [u8],
+        arg2: i64,
+        arg3: i64,
+        err_large: &'static str,
+        err_mutated: &'static str,
+    ) -> Result<i64, DogfoodRuntimeError> {
+        if req.len() > req_cap {
+            return Err(DogfoodRuntimeError::new(
+                err_large,
+                format!("{sym} req {} > {req_cap}", req.len()),
+            ));
+        }
+        let mut req_buf = vec![0u8; req_cap];
+        req_buf[..req.len()].copy_from_slice(req);
+        let rc = unsafe { self.call_symbol_rw(sym, &mut req_buf, out, arg2, arg3)? };
+        if &req_buf[..req.len()] != req {
+            return Err(DogfoodRuntimeError::new(
+                err_mutated,
+                format!("{sym} mutated read-only request buffer"),
+            ));
+        }
+        Ok(rc)
+    }
+
+    /// Return the live OS-W^X `PROT_READ | PROT_EXEC` entry address of an admitted symbol
+    /// for compositional trampoline dispatch across independently sealed RX pages.
+    pub fn symbol_rx_vaddr(&self, symbol: &str) -> Result<usize, DogfoodRuntimeError> {
+        let info = self.lookup_symbol(symbol)?;
         self.exec_port
             .sealed_entry_addr(&self.sealed, info.exec_offset)
             .map_err(|e| DogfoodRuntimeError::new(e.code, e.message))
@@ -301,12 +393,7 @@ impl AdmittedStoreWorldRuntime {
         arg2: i64,
         arg3: i64,
     ) -> Result<i64, DogfoodRuntimeError> {
-        let info = self.symbols.get(symbol).ok_or_else(|| {
-            DogfoodRuntimeError::new(
-                E_DOGFOOD_UNKNOWN_SYMBOL,
-                format!("unknown admitted symbol `{symbol}`"),
-            )
-        })?;
+        let info = self.lookup_symbol(symbol)?;
         // SAFETY: `self.sealed` was admitted via `verify_npkg_v3_and_admit`, sealed RX with
         // I-cache coherency barrier, and `info.exec_offset < exec_bytes.len()`.
         unsafe {
@@ -336,12 +423,7 @@ impl AdmittedStoreWorldRuntime {
         arg2: i64,
         arg3: i64,
     ) -> Result<i64, DogfoodRuntimeError> {
-        let info = self.symbols.get(symbol).ok_or_else(|| {
-            DogfoodRuntimeError::new(
-                E_DOGFOOD_UNKNOWN_SYMBOL,
-                format!("unknown admitted symbol `{symbol}`"),
-            )
-        })?;
+        let info = self.lookup_symbol(symbol)?;
         // SAFETY: `self.sealed` was admitted via `verify_npkg_v3_and_admit`, sealed RX with
         // I-cache coherency barrier, and `info.exec_offset < exec_bytes.len()`.
         unsafe {
@@ -373,12 +455,7 @@ impl AdmittedStoreWorldRuntime {
         a4: i64,
         a5: i64,
     ) -> Result<i64, DogfoodRuntimeError> {
-        let info = self.symbols.get(symbol).ok_or_else(|| {
-            DogfoodRuntimeError::new(
-                E_DOGFOOD_UNKNOWN_SYMBOL,
-                format!("unknown admitted symbol `{symbol}`"),
-            )
-        })?;
+        let info = self.lookup_symbol(symbol)?;
         // SAFETY: `self.sealed` was admitted via `verify_npkg_v3_and_admit`, sealed RX with
         // I-cache coherency barrier, and `info.exec_offset < exec_bytes.len()`.
         unsafe {
@@ -418,4 +495,10 @@ impl AdmittedStoreWorldRuntime {
     pub fn symbol_names(&self) -> Vec<&str> {
         self.symbols.keys().map(String::as_str).collect()
     }
+}
+
+pub(crate) fn read_u64_le_at(buf: &[u8], off: usize) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&buf[off..off + 8]);
+    u64::from_le_bytes(b)
 }

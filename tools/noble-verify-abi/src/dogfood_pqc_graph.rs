@@ -43,11 +43,7 @@ pub struct McpEgressVerdict {
     pub scanned_bytes: u64,
 }
 
-fn read_u64_le_at(buf: &[u8], off: usize) -> u64 {
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&buf[off..off + 8]);
-    u64::from_le_bytes(b)
-}
+use crate::dogfood_runtime::read_u64_le_at;
 
 /// Safe typed facade executing 11 admitted `.npkg` v3 PQC, AEAD, BLAKE3, Arena, Graph, Gatekeeper,
 /// Search, and Fast-UTF-8 kernels natively.
@@ -58,26 +54,22 @@ pub struct AdmittedPqcGraphRuntime {
 impl AdmittedPqcGraphRuntime {
     /// Validate that all 11 Wave D6 symbols exist inside the admitted OS-W^X runtime.
     pub fn new(runtime: Arc<AdmittedStoreWorldRuntime>) -> Result<Self, DogfoodRuntimeError> {
-        for sym in [
-            "rfc8439_aead_exec",
-            "blake3_streaming_tree_exec",
-            "mlkem1024_ct_select_exec",
-            "mlkem1024_ntt_exec",
-            "ml_dsa87_ntt_exec",
-            "ml_dsa87_verify_gate_exec",
-            "packed_relptr_arena_exec",
-            "csr_bfs_checkfree_exec",
-            "mcp_egress_filter",
-            "noble_literal_find",
-            "noble_utf8_validate_fast",
-        ] {
-            if runtime.symbol_info(sym).is_none() {
-                return Err(DogfoodRuntimeError::new(
-                    crate::dogfood_runtime::E_DOGFOOD_UNKNOWN_SYMBOL,
-                    format!("AdmittedPqcGraphRuntime missing required symbol `{sym}`"),
-                ));
-            }
-        }
+        runtime.require_symbols(
+            "AdmittedPqcGraphRuntime",
+            &[
+                "rfc8439_aead_exec",
+                "blake3_streaming_tree_exec",
+                "mlkem1024_ct_select_exec",
+                "mlkem1024_ntt_exec",
+                "ml_dsa87_ntt_exec",
+                "ml_dsa87_verify_gate_exec",
+                "packed_relptr_arena_exec",
+                "csr_bfs_checkfree_exec",
+                "mcp_egress_filter",
+                "noble_literal_find",
+                "noble_utf8_validate_fast",
+            ],
+        )?;
         Ok(Self { runtime })
     }
 
@@ -254,8 +246,13 @@ impl AdmittedPqcGraphRuntime {
         let mut out = [0u8; 64];
         // SAFETY: `@pre writable_const 0 128`, `@pre writable_const 1 64`.
         let rc = unsafe {
-            self.runtime
-                .call_symbol_rw("mlkem1024_ct_select_exec", &mut keys, &mut out, ct_eq, 0)?
+            self.runtime.call_symbol_rw(
+                "mlkem1024_ct_select_exec",
+                &mut keys,
+                &mut out,
+                ct_eq,
+                0,
+            )?
         };
         let mut sel = [0u8; 32];
         sel.copy_from_slice(&out[0..32]);
@@ -340,19 +337,19 @@ impl AdmittedPqcGraphRuntime {
         op: i64,
         src: i64,
     ) -> Result<i64, DogfoodRuntimeError> {
-        let mut graph_buf = graph.to_vec();
         // SAFETY: `@pre readable_const 0 20496`, `@pre writable_const 1 8192`.
-        let rc = unsafe {
-            self.runtime
-                .call_symbol_rw("csr_bfs_checkfree_exec", &mut graph_buf, work, op, src)?
-        };
-        if graph_buf.as_slice() != graph.as_slice() {
-            return Err(DogfoodRuntimeError::new(
+        unsafe {
+            self.runtime.call_ro_req_out(
+                "csr_bfs_checkfree_exec",
+                graph,
+                CSR_GRAPH_BYTES,
+                work,
+                op,
+                src,
+                E_D6_INPUT_TOO_LARGE,
                 E_D6_RO_INPUT_MUTATED,
-                "csr_bfs_checkfree_exec mutated read-only CSR graph",
-            ));
+            )
         }
-        Ok(rc)
     }
 
     /// Execute `mcp_egress_filter` (`kernels/gatekeeper/mcp_egress_filter.nssa`) natively.
@@ -363,30 +360,19 @@ impl AdmittedPqcGraphRuntime {
         policy: &mut [u8; 128],
         flags: i64,
     ) -> Result<McpEgressVerdict, DogfoodRuntimeError> {
-        if req.len() > MCP_REQ_BYTES {
-            return Err(DogfoodRuntimeError::new(
-                E_D6_INPUT_TOO_LARGE,
-                format!("mcp_egress_filter req {} > {MCP_REQ_BYTES}", req.len()),
-            ));
-        }
-        let mut req_buf = vec![0u8; MCP_REQ_BYTES];
-        req_buf[..req.len()].copy_from_slice(req);
         // SAFETY: `@pre writable_const 0 4096`, `@pre writable_const 1 128`.
         let decision = unsafe {
-            self.runtime.call_symbol_rw(
+            self.runtime.call_ro_req_out(
                 "mcp_egress_filter",
-                &mut req_buf,
+                req,
+                MCP_REQ_BYTES,
                 policy,
                 req_len_arg,
                 flags,
+                E_D6_INPUT_TOO_LARGE,
+                E_D6_RO_INPUT_MUTATED,
             )?
         };
-        if &req_buf[..req.len()] != req {
-            return Err(DogfoodRuntimeError::new(
-                E_D6_RO_INPUT_MUTATED,
-                "mcp_egress_filter mutated read-only request buffer",
-            ));
-        }
         Ok(McpEgressVerdict {
             decision,
             audit_decision: read_u64_le_at(policy, 96) as i64,
@@ -413,19 +399,20 @@ impl AdmittedPqcGraphRuntime {
         ctx[0..8].copy_from_slice(&(needle.len() as u64).to_le_bytes());
         ctx[8..8 + needle.len()].copy_from_slice(needle);
         let ctx_orig = ctx;
-        let mut io = vec![0u8; haystack.len().max(8)];
-        io[..haystack.len()].copy_from_slice(haystack);
         // SAFETY: `@pre readable_const 0 72`, `@pre readable_slice 1 3 65536`.
         let rc = unsafe {
-            self.runtime.call_symbol_rw(
+            self.runtime.call_ctx_ro_io(
                 "noble_literal_find",
                 &mut ctx,
-                &mut io,
+                haystack,
+                haystack.len().max(8),
                 op,
                 haystack.len() as i64,
+                E_D6_INPUT_TOO_LARGE,
+                E_D6_RO_INPUT_MUTATED,
             )?
         };
-        if ctx != ctx_orig || &io[..haystack.len()] != haystack {
+        if ctx != ctx_orig {
             return Err(DogfoodRuntimeError::new(
                 E_D6_RO_INPUT_MUTATED,
                 "noble_literal_find mutated read-only buffer",
@@ -436,31 +423,19 @@ impl AdmittedPqcGraphRuntime {
 
     /// Execute `noble_utf8_validate_fast` (`kernels/parse/utf8_validate_simd.nssa`) natively.
     pub fn utf8_validate_fast(&self, bytes: &[u8], op: i64) -> Result<i64, DogfoodRuntimeError> {
-        if bytes.len() > UTF8_FAST_MAX_BYTES {
-            return Err(DogfoodRuntimeError::new(
-                E_D6_INPUT_TOO_LARGE,
-                format!("utf8_validate_fast {} > {UTF8_FAST_MAX_BYTES}", bytes.len()),
-            ));
-        }
         let mut ctx = [0u8; 128];
-        let mut io = vec![0u8; UTF8_FAST_MAX_BYTES];
-        io[..bytes.len()].copy_from_slice(bytes);
         // SAFETY: `@pre writable_const 0 128`, `@pre writable_const 1 65536`.
-        let rc = unsafe {
-            self.runtime.call_symbol_rw(
+        unsafe {
+            self.runtime.call_ctx_ro_io(
                 "noble_utf8_validate_fast",
                 &mut ctx,
-                &mut io,
+                bytes,
+                UTF8_FAST_MAX_BYTES,
                 op,
                 bytes.len() as i64,
-            )?
-        };
-        if &io[..bytes.len()] != bytes {
-            return Err(DogfoodRuntimeError::new(
+                E_D6_INPUT_TOO_LARGE,
                 E_D6_RO_INPUT_MUTATED,
-                "noble_utf8_validate_fast mutated read-only input buffer",
-            ));
+            )
         }
-        Ok(rc)
     }
 }

@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use crate::dogfood_runtime::{AdmittedStoreWorldRuntime, DogfoodRuntimeError, E_DOGFOOD_UNKNOWN_SYMBOL};
+use crate::dogfood_runtime::{AdmittedStoreWorldRuntime, DogfoodRuntimeError};
 
 pub const SQLITE_INDEX_MAX_KEYS: usize = 8_192;
 pub const E_SQLITE_INDEX_CAPACITY: &str = "E_SQLITE_INDEX_CAPACITY";
@@ -84,14 +84,10 @@ pub struct DogfoodSqliteDeltaIndex {
 
 impl DogfoodSqliteDeltaIndex {
     pub fn new(runtime: Arc<AdmittedStoreWorldRuntime>) -> Result<Self, DogfoodRuntimeError> {
-        for sym in ["sql_btree_search", "sql_wal_checksum", "sql_varint_decode"] {
-            if runtime.symbol_info(sym).is_none() {
-                return Err(DogfoodRuntimeError::new(
-                    E_DOGFOOD_UNKNOWN_SYMBOL,
-                    format!("admitted runtime missing SQLite kernel symbol `{sym}`"),
-                ));
-            }
-        }
+        runtime.require_symbols(
+            "DogfoodSqliteDeltaIndex",
+            &["sql_btree_search", "sql_wal_checksum", "sql_varint_decode"],
+        )?;
         Ok(Self {
             runtime,
             key_page: vec![0u8; 65_536],
@@ -169,8 +165,13 @@ impl DogfoodSqliteDeltaIndex {
         // SAFETY: `sql_wal_checksum` takes `@pre readable_const 0 65536`,
         // `@pre writable_const 1 16`.
         let rc = unsafe {
-            self.runtime
-                .call_symbol_ro0("sql_wal_checksum", &padded, &mut state, num_pairs, flags)?
+            self.runtime.call_symbol_ro0(
+                "sql_wal_checksum",
+                &padded,
+                &mut state,
+                num_pairs,
+                flags,
+            )?
         };
         if rc == -1 {
             return Err(DogfoodRuntimeError::new(
@@ -185,7 +186,10 @@ impl DogfoodSqliteDeltaIndex {
 
     /// Search for `target_key` in the flat sorted key page via admitted native `sql_btree_search`.
     /// Returns `(lower_bound_index, found)`.
-    pub fn btree_search_native(&self, target_key: u64) -> Result<(usize, bool), DogfoodRuntimeError> {
+    pub fn btree_search_native(
+        &self,
+        target_key: u64,
+    ) -> Result<(usize, bool), DogfoodRuntimeError> {
         let mut out = [0u8; 16];
         // SAFETY: `sql_btree_search` takes `@pre readable_const 0 65536`,
         // `@pre writable_const 1 16`. `self.key_page` is always 65,536 bytes.
@@ -247,7 +251,8 @@ impl DogfoodSqliteDeltaIndex {
         frame[48..56].copy_from_slice(&wal_frame_seq.to_le_bytes());
         frame[56..56 + varint.len().min(8)].copy_from_slice(&varint[..varint.len().min(8)]);
 
-        let (next_s0, next_s1) = self.wal_checksum_native(&frame, self.wal_s0, self.wal_s1, false)?;
+        let (next_s0, next_s1) =
+            self.wal_checksum_native(&frame, self.wal_s0, self.wal_s1, false)?;
         self.wal_frames.extend_from_slice(&frame);
         self.wal_s0 = next_s0;
         self.wal_s1 = next_s1;
@@ -321,8 +326,13 @@ impl DogfoodSqliteDeltaIndex {
         // SAFETY: `noble_http1_req_parse` takes `@pre writable_const 0 128`,
         // `@pre writable_const 1 4096`.
         let rc = unsafe {
-            self.runtime
-                .call_symbol_rw("noble_http1_req_parse", &mut ctx, &mut io, 1, wire.len() as i64)?
+            self.runtime.call_symbol_rw(
+                "noble_http1_req_parse",
+                &mut ctx,
+                &mut io,
+                1,
+                wire.len() as i64,
+            )?
         };
         Ok(Http1ParseVerdict {
             decision_code: rc,
@@ -344,8 +354,13 @@ impl DogfoodSqliteDeltaIndex {
         // SAFETY: `noble_dns_wire_parse` takes `@pre writable_const 0 128`,
         // `@pre writable_const 1 512`.
         let rc = unsafe {
-            self.runtime
-                .call_symbol_rw("noble_dns_wire_parse", &mut ctx, &mut io, 1, wire.len() as i64)?
+            self.runtime.call_symbol_rw(
+                "noble_dns_wire_parse",
+                &mut ctx,
+                &mut io,
+                1,
+                wire.len() as i64,
+            )?
         };
         Ok(DnsParseVerdict {
             decision_code: rc,

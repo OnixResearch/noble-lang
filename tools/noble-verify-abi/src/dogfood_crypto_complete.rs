@@ -38,26 +38,22 @@ pub struct AdmittedCryptoCompleteRuntime {
 impl AdmittedCryptoCompleteRuntime {
     /// Validate that all 11 Wave D7 symbols exist inside the admitted OS-W^X runtime.
     pub fn new(runtime: Arc<AdmittedStoreWorldRuntime>) -> Result<Self, DogfoodRuntimeError> {
-        for sym in [
-            "lms_verify_exec",
-            "mlkem1024_poly_exec",
-            "mlkem1024_ntt_fast_exec",
-            "mlkem1024_acvp_codec_exec",
-            "ml_dsa87_poly_exec",
-            "ml_dsa87_ntt_fast_exec",
-            "mldsa87_acvp_codec_exec",
-            "pq_tls13_record_exec",
-            "noble_levenshtein_scalar",
-            "noble_levenshtein",
-            "sql_filter_agg",
-        ] {
-            if runtime.symbol_info(sym).is_none() {
-                return Err(DogfoodRuntimeError::new(
-                    crate::dogfood_runtime::E_DOGFOOD_UNKNOWN_SYMBOL,
-                    format!("AdmittedCryptoCompleteRuntime missing required symbol `{sym}`"),
-                ));
-            }
-        }
+        runtime.require_symbols(
+            "AdmittedCryptoCompleteRuntime",
+            &[
+                "lms_verify_exec",
+                "mlkem1024_poly_exec",
+                "mlkem1024_ntt_fast_exec",
+                "mlkem1024_acvp_codec_exec",
+                "ml_dsa87_poly_exec",
+                "ml_dsa87_ntt_fast_exec",
+                "mldsa87_acvp_codec_exec",
+                "pq_tls13_record_exec",
+                "noble_levenshtein_scalar",
+                "noble_levenshtein",
+                "sql_filter_agg",
+            ],
+        )?;
         Ok(Self { runtime })
     }
 
@@ -297,6 +293,10 @@ impl AdmittedCryptoCompleteRuntime {
                 "sql_filter_agg mutated read-only column buffer",
             ));
         }
-        Ok((rc, read_i64_le_at(&params_out, 16), read_i64_le_at(&params_out, 24)))
+        Ok((
+            rc,
+            read_i64_le_at(&params_out, 16),
+            read_i64_le_at(&params_out, 24),
+        ))
     }
 }

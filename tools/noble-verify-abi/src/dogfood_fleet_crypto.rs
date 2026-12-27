@@ -54,11 +54,7 @@ pub struct AgentEvalNativeVerdict {
     pub updated_last_seen_nonce: u64,
 }
 
-fn read_u64_le_at(buf: &[u8], off: usize) -> u64 {
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&buf[off..off + 8]);
-    u64::from_le_bytes(bytes)
-}
+use crate::dogfood_runtime::read_u64_le_at;
 
 fn decode_fleet_audit(rc: i64, audit: &[u8; AUDIT_BYTES]) -> FleetAuditRecord {
     FleetAuditRecord {
@@ -78,30 +74,51 @@ pub struct AdmittedFleetCryptoRuntime {
 impl AdmittedFleetCryptoRuntime {
     /// Validate that all 10 Wave D5 symbols exist inside the admitted OS-W^X runtime.
     pub fn new(runtime: Arc<AdmittedStoreWorldRuntime>) -> Result<Self, DogfoodRuntimeError> {
-        for sym in [
-            "aspen_quorum_auth",
-            "mantle_seal_verify",
-            "onixos_rescue_guard",
-            "noble_stdlib_sha256_compress",
-            "noble_stdlib_lz4_decompress",
-            "rfc8439_chacha20_exec",
-            "rfc8439_poly1305_exec",
-            "rfc8439_ct_verify_exec",
-            "keccak_f1600_exec",
-            "agent_eval_admit",
-        ] {
-            if runtime.symbol_info(sym).is_none() {
-                return Err(DogfoodRuntimeError::new(
-                    crate::dogfood_runtime::E_DOGFOOD_UNKNOWN_SYMBOL,
-                    format!("AdmittedFleetCryptoRuntime missing required symbol `{sym}`"),
-                ));
-            }
-        }
+        runtime.require_symbols(
+            "AdmittedFleetCryptoRuntime",
+            &[
+                "aspen_quorum_auth",
+                "mantle_seal_verify",
+                "onixos_rescue_guard",
+                "noble_stdlib_sha256_compress",
+                "noble_stdlib_lz4_decompress",
+                "rfc8439_chacha20_exec",
+                "rfc8439_poly1305_exec",
+                "rfc8439_ct_verify_exec",
+                "keccak_f1600_exec",
+                "agent_eval_admit",
+            ],
+        )?;
         Ok(Self { runtime })
     }
 
     pub fn runtime(&self) -> &AdmittedStoreWorldRuntime {
         &self.runtime
+    }
+
+    fn call_fleet_audit(
+        &self,
+        sym: &str,
+        req: &[u8],
+        req_cap: usize,
+        req_len_arg: i64,
+        flags: i64,
+    ) -> Result<FleetAuditRecord, DogfoodRuntimeError> {
+        let mut audit = [0u8; AUDIT_BYTES];
+        // SAFETY: caller guarantees `req_cap` and `AUDIT_BYTES` match the admitted symbol.
+        let rc = unsafe {
+            self.runtime.call_ro_req_out(
+                sym,
+                req,
+                req_cap,
+                &mut audit,
+                req_len_arg,
+                flags,
+                E_D5_INPUT_TOO_LARGE,
+                E_D5_RO_INPUT_MUTATED,
+            )?
+        };
+        Ok(decode_fleet_audit(rc, &audit))
     }
 
     /// Execute native admitted `aspen_quorum_auth` (`kernels/fleet/aspen_quorum_auth.nssa`).
@@ -111,32 +128,13 @@ impl AdmittedFleetCryptoRuntime {
         req_len_arg: i64,
         flags: i64,
     ) -> Result<FleetAuditRecord, DogfoodRuntimeError> {
-        if req.len() > ASPEN_REQ_BYTES {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_INPUT_TOO_LARGE,
-                format!("aspen_quorum_auth req {} > {ASPEN_REQ_BYTES}", req.len()),
-            ));
-        }
-        let mut req_buf = [0u8; ASPEN_REQ_BYTES];
-        req_buf[..req.len()].copy_from_slice(req);
-        let mut audit = [0u8; AUDIT_BYTES];
-        // SAFETY: `@pre readable_const 0 128`, `@pre writable_const 1 32`.
-        let rc = unsafe {
-            self.runtime.call_symbol_rw(
-                "aspen_quorum_auth",
-                &mut req_buf,
-                &mut audit,
-                req_len_arg,
-                flags,
-            )?
-        };
-        if &req_buf[..req.len()] != req {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_RO_INPUT_MUTATED,
-                "aspen_quorum_auth mutated read-only request buffer",
-            ));
-        }
-        Ok(decode_fleet_audit(rc, &audit))
+        self.call_fleet_audit(
+            "aspen_quorum_auth",
+            req,
+            ASPEN_REQ_BYTES,
+            req_len_arg,
+            flags,
+        )
     }
 
     /// Execute native admitted `mantle_seal_verify` (`kernels/fleet/mantle_seal_verify.nssa`).
@@ -146,32 +144,13 @@ impl AdmittedFleetCryptoRuntime {
         req_len_arg: i64,
         flags: i64,
     ) -> Result<FleetAuditRecord, DogfoodRuntimeError> {
-        if req.len() > MANTLE_REQ_BYTES {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_INPUT_TOO_LARGE,
-                format!("mantle_seal_verify req {} > {MANTLE_REQ_BYTES}", req.len()),
-            ));
-        }
-        let mut req_buf = vec![0u8; MANTLE_REQ_BYTES];
-        req_buf[..req.len()].copy_from_slice(req);
-        let mut audit = [0u8; AUDIT_BYTES];
-        // SAFETY: `@pre readable_const 0 512`, `@pre writable_const 1 32`.
-        let rc = unsafe {
-            self.runtime.call_symbol_rw(
-                "mantle_seal_verify",
-                &mut req_buf,
-                &mut audit,
-                req_len_arg,
-                flags,
-            )?
-        };
-        if &req_buf[..req.len()] != req {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_RO_INPUT_MUTATED,
-                "mantle_seal_verify mutated read-only request buffer",
-            ));
-        }
-        Ok(decode_fleet_audit(rc, &audit))
+        self.call_fleet_audit(
+            "mantle_seal_verify",
+            req,
+            MANTLE_REQ_BYTES,
+            req_len_arg,
+            flags,
+        )
     }
 
     /// Execute native admitted `onixos_rescue_guard` (`kernels/fleet/onixos_rescue_guard.nssa`).
@@ -181,32 +160,13 @@ impl AdmittedFleetCryptoRuntime {
         req_len_arg: i64,
         flags: i64,
     ) -> Result<FleetAuditRecord, DogfoodRuntimeError> {
-        if req.len() > RESCUE_REQ_BYTES {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_INPUT_TOO_LARGE,
-                format!("onixos_rescue_guard req {} > {RESCUE_REQ_BYTES}", req.len()),
-            ));
-        }
-        let mut req_buf = [0u8; RESCUE_REQ_BYTES];
-        req_buf[..req.len()].copy_from_slice(req);
-        let mut audit = [0u8; AUDIT_BYTES];
-        // SAFETY: `@pre readable_const 0 64`, `@pre writable_const 1 32`.
-        let rc = unsafe {
-            self.runtime.call_symbol_rw(
-                "onixos_rescue_guard",
-                &mut req_buf,
-                &mut audit,
-                req_len_arg,
-                flags,
-            )?
-        };
-        if &req_buf[..req.len()] != req {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_RO_INPUT_MUTATED,
-                "onixos_rescue_guard mutated read-only request buffer",
-            ));
-        }
-        Ok(decode_fleet_audit(rc, &audit))
+        self.call_fleet_audit(
+            "onixos_rescue_guard",
+            req,
+            RESCUE_REQ_BYTES,
+            req_len_arg,
+            flags,
+        )
     }
 
     /// Initialize FIPS 180-4 SHA-256 IV via native `noble_stdlib_sha256_compress` (`op=2`).
@@ -215,8 +175,13 @@ impl AdmittedFleetCryptoRuntime {
         let mut blocks = vec![0u8; SHA256_MAX_BLOCKS_BYTES];
         // SAFETY: `@pre writable_const 0 32`, `@pre readable_const 1 65536`.
         let rc = unsafe {
-            self.runtime
-                .call_symbol_rw("noble_stdlib_sha256_compress", &mut state, &mut blocks, 2, 0)?
+            self.runtime.call_symbol_rw(
+                "noble_stdlib_sha256_compress",
+                &mut state,
+                &mut blocks,
+                2,
+                0,
+            )?
         };
         if rc != 32 {
             return Err(DogfoodRuntimeError::new(
@@ -431,9 +396,8 @@ impl AdmittedFleetCryptoRuntime {
         ctx[0..32].copy_from_slice(key);
         let mut io = vec![0u8; POLY1305_MAX_IO_BYTES];
         io[..msg.len()].copy_from_slice(msg);
-        let len_i64 = i64::try_from(msg.len()).map_err(|_| {
-            DogfoodRuntimeError::new(E_D5_INPUT_TOO_LARGE, "poly1305 len overflow")
-        })?;
+        let len_i64 = i64::try_from(msg.len())
+            .map_err(|_| DogfoodRuntimeError::new(E_D5_INPUT_TOO_LARGE, "poly1305 len overflow"))?;
         // SAFETY: `@pre writable_const 0 128`, `@pre writable_const 1 1024`.
         let rc = unsafe {
             self.runtime
@@ -460,7 +424,10 @@ impl AdmittedFleetCryptoRuntime {
         if msg.len() > POLY1305_MAX_IO_BYTES {
             return Err(DogfoodRuntimeError::new(
                 E_D5_INPUT_TOO_LARGE,
-                format!("poly1305_verify msg {} > {POLY1305_MAX_IO_BYTES}", msg.len()),
+                format!(
+                    "poly1305_verify msg {} > {POLY1305_MAX_IO_BYTES}",
+                    msg.len()
+                ),
             ));
         }
         let mut ctx = [0u8; 128];
@@ -468,9 +435,8 @@ impl AdmittedFleetCryptoRuntime {
         ctx[32..48].copy_from_slice(expected_tag);
         let mut io = vec![0u8; POLY1305_MAX_IO_BYTES];
         io[..msg.len()].copy_from_slice(msg);
-        let len_i64 = i64::try_from(msg.len()).map_err(|_| {
-            DogfoodRuntimeError::new(E_D5_INPUT_TOO_LARGE, "poly1305 len overflow")
-        })?;
+        let len_i64 = i64::try_from(msg.len())
+            .map_err(|_| DogfoodRuntimeError::new(E_D5_INPUT_TOO_LARGE, "poly1305 len overflow"))?;
         // SAFETY: `@pre writable_const 0 128`, `@pre writable_const 1 1024`.
         unsafe {
             self.runtime
@@ -534,9 +500,8 @@ impl AdmittedFleetCryptoRuntime {
         let mut ctx = vec![0u8; 1024];
         let mut io = vec![0u8; 2048];
         io[..msg.len()].copy_from_slice(msg);
-        let len_i64 = i64::try_from(msg.len()).map_err(|_| {
-            DogfoodRuntimeError::new(E_D5_INPUT_TOO_LARGE, "sha3_384 len overflow")
-        })?;
+        let len_i64 = i64::try_from(msg.len())
+            .map_err(|_| DogfoodRuntimeError::new(E_D5_INPUT_TOO_LARGE, "sha3_384 len overflow"))?;
         // SAFETY: `@pre writable_const 0 1024`, `@pre writable_const 1 2048`.
         let rc = unsafe {
             self.runtime
@@ -564,9 +529,8 @@ impl AdmittedFleetCryptoRuntime {
         let mut ctx = vec![0u8; 1024];
         let mut io = vec![0u8; 2048];
         io[..msg.len()].copy_from_slice(msg);
-        let len_i64 = i64::try_from(msg.len()).map_err(|_| {
-            DogfoodRuntimeError::new(E_D5_INPUT_TOO_LARGE, "sha3_512 len overflow")
-        })?;
+        let len_i64 = i64::try_from(msg.len())
+            .map_err(|_| DogfoodRuntimeError::new(E_D5_INPUT_TOO_LARGE, "sha3_512 len overflow"))?;
         // SAFETY: `@pre writable_const 0 1024`, `@pre writable_const 1 2048`.
         let rc = unsafe {
             self.runtime
@@ -602,9 +566,8 @@ impl AdmittedFleetCryptoRuntime {
         ctx[864..872].copy_from_slice(&out_u64.to_le_bytes());
         let mut io = vec![0u8; 2048];
         io[..msg.len()].copy_from_slice(msg);
-        let len_i64 = i64::try_from(msg.len()).map_err(|_| {
-            DogfoodRuntimeError::new(E_D5_INPUT_TOO_LARGE, "shake256 len overflow")
-        })?;
+        let len_i64 = i64::try_from(msg.len())
+            .map_err(|_| DogfoodRuntimeError::new(E_D5_INPUT_TOO_LARGE, "shake256 len overflow"))?;
         // SAFETY: `@pre writable_const 0 1024`, `@pre writable_const 1 2048`.
         let rc = unsafe {
             self.runtime
