@@ -744,29 +744,41 @@ impl ExecdStage1AdmissionGate {
             os_roles,
         } = *envelope;
 
+        let require_rc_zero = |rc: i64, code: &'static str, detail: &str| -> Result<(), Failure> {
+            if rc != 0 {
+                return Err(Failure::new(code, format!("{detail} with rc={rc}")));
+            }
+            Ok(())
+        };
+        let require_valid =
+            |valid: bool, status: i64, code: &'static str, detail: &str| -> Result<(), Failure> {
+                if !valid {
+                    return Err(Failure::new(code, format!("{detail} with rc={status}")));
+                }
+                Ok(())
+            };
+
         // 1. Live `.npkg` v3 wire header + NPTB bijection + disjoint RX extents check.
         let (npkg_rc, npkg_sym_count, npkg_total_rx_bytes) = self
             .registry
             .dispatch_npkg_v3_header_check(port, npkg_v3_header_wire)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if npkg_rc != 0 {
-            return Err(Failure::new(
-                E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED,
-                format!("Stage-1 NpkgV3HeaderCheck refused wire header with rc={npkg_rc}"),
-            ));
-        }
+        require_rc_zero(
+            npkg_rc,
+            E_STAGE1_GATE_NPKG_V3_HEADER_REJECTED,
+            "Stage-1 NpkgV3HeaderCheck refused wire header",
+        )?;
 
         // 2. Live `NLD1` binary-delta header + canonical bounded ULEB128 framing check.
         let (nld1_rc, nld1_decl_count, nld1_node_count, nld1_payload_off) = self
             .registry
             .dispatch_nld1_header_check(port, nld1_header_wire)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if nld1_rc != 0 {
-            return Err(Failure::new(
-                E_STAGE1_GATE_NLD1_HEADER_REJECTED,
-                format!("Stage-1 Nld1HeaderCheck refused NLD1 header with rc={nld1_rc}"),
-            ));
-        }
+        require_rc_zero(
+            nld1_rc,
+            E_STAGE1_GATE_NLD1_HEADER_REJECTED,
+            "Stage-1 Nld1HeaderCheck refused NLD1 header",
+        )?;
 
         // 3. Live CIC kernel replay budget, overlay/axiom isolation, and delta-binding checks.
         let budget_pod = cic_budget.encode_pod_128();
@@ -774,227 +786,187 @@ impl ExecdStage1AdmissionGate {
             .registry
             .dispatch_cic_policy_gate(port, 0, &budget_pod)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if budget_rc != 0 {
-            return Err(Failure::new(
-                E_STAGE1_GATE_CIC_BUDGET_REJECTED,
-                format!("Stage-1 CicPolicyGate(op=0) refused replay budget with rc={budget_rc}"),
-            ));
-        }
+        require_rc_zero(
+            budget_rc,
+            E_STAGE1_GATE_CIC_BUDGET_REJECTED,
+            "Stage-1 CicPolicyGate(op=0) refused replay budget",
+        )?;
 
         let overlay_pod = cic_overlay.encode_pod_128();
         let overlay_rc = self
             .registry
             .dispatch_cic_policy_gate(port, 1, &overlay_pod)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if overlay_rc != 0 {
-            return Err(Failure::new(
-                E_STAGE1_GATE_CIC_OVERLAY_REJECTED,
-                format!(
-                    "Stage-1 CicPolicyGate(op=1) refused overlay/axiom policy with rc={overlay_rc}"
-                ),
-            ));
-        }
+        require_rc_zero(
+            overlay_rc,
+            E_STAGE1_GATE_CIC_OVERLAY_REJECTED,
+            "Stage-1 CicPolicyGate(op=1) refused overlay/axiom policy",
+        )?;
 
         let delta_pod = cic_delta.encode_pod_128();
         let delta_rc = self
             .registry
             .dispatch_cic_policy_gate(port, 2, &delta_pod)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if delta_rc != 0 {
-            return Err(Failure::new(
-                E_STAGE1_GATE_CIC_DELTA_REJECTED,
-                format!("Stage-1 CicPolicyGate(op=2) refused delta binding with rc={delta_rc}"),
-            ));
-        }
+        require_rc_zero(
+            delta_rc,
+            E_STAGE1_GATE_CIC_DELTA_REJECTED,
+            "Stage-1 CicPolicyGate(op=2) refused delta binding",
+        )?;
 
         // 4. Live SP 800-208 LMS/HSS custody envelope gate.
         let (lms_rc, lms_tree_height, lms_leaf_index_q) = self
             .registry
             .dispatch_stage1_lms_envelope_gate(port, &lms_envelope)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if lms_rc != 0 {
-            return Err(Failure::new(
-                E_STAGE1_GATE_LMS_ENVELOPE_REJECTED,
-                format!("Stage-1 LmsEnvelopeGate refused custody envelope with rc={lms_rc}"),
-            ));
-        }
+        require_rc_zero(
+            lms_rc,
+            E_STAGE1_GATE_LMS_ENVELOPE_REJECTED,
+            "Stage-1 LmsEnvelopeGate refused custody envelope",
+        )?;
 
         // 5. Live `.nssa` ABI, definite-assignment, and branch-join gate.
         let (definit_rc, nssa_claimed_join_mask, nssa_total_params) = self
             .registry
             .dispatch_stage1_nssa_definit_gate(port, &nssa_definit)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if definit_rc != 0 {
-            return Err(Failure::new(
-                E_STAGE1_GATE_NSSA_DEFINIT_REJECTED,
-                format!("Stage-1 NssaDefInitGate refused SSA summary with rc={definit_rc}"),
-            ));
-        }
+        require_rc_zero(
+            definit_rc,
+            E_STAGE1_GATE_NSSA_DEFINIT_REJECTED,
+            "Stage-1 NssaDefInitGate refused SSA summary",
+        )?;
 
         // 6. Live static-PVH ELF64 header, W^X, identity-mapping & pairwise non-overlap gate.
         let elf_pvh = self
             .registry
             .dispatch_stage1_elf_pvh_gate(port, elf_pvh_image_wire)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if !elf_pvh.is_valid() {
-            return Err(Failure::new(
-                E_STAGE1_GATE_ELF_PVH_REJECTED,
-                format!(
-                    "Stage-1 ElfPvhGate refused static-PVH ELF64 image with rc={}",
-                    elf_pvh.status
-                ),
-            ));
-        }
+        require_valid(
+            elf_pvh.is_valid(),
+            elf_pvh.status,
+            E_STAGE1_GATE_ELF_PVH_REJECTED,
+            "Stage-1 ElfPvhGate refused static-PVH ELF64 image",
+        )?;
 
         // 7. Live W^X seal transition state-machine & symbol-bounds gate.
         let wx_summary = self
             .registry
             .dispatch_stage1_wx_seal_gate(port, &wx_seal)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if !wx_summary.is_valid() {
-            return Err(Failure::new(
-                E_STAGE1_GATE_WX_SEAL_REJECTED,
-                format!(
-                    "Stage-1 WxSealGate refused W^X transition frame with rc={}",
-                    wx_summary.status
-                ),
-            ));
-        }
+        require_valid(
+            wx_summary.is_valid(),
+            wx_summary.status,
+            E_STAGE1_GATE_WX_SEAL_REJECTED,
+            "Stage-1 WxSealGate refused W^X transition frame",
+        )?;
 
         // 8. Live pinned-spec-manifest v2 schema, host-ISA parity & 4-layer identity gate.
         let manifest_summary = self
             .registry
             .dispatch_stage1_manifest_pin_gate(port, &manifest_pin)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if !manifest_summary.is_valid() {
-            return Err(Failure::new(
-                E_STAGE1_GATE_MANIFEST_PIN_REJECTED,
-                format!(
-                    "Stage-1 ManifestPinGate refused pinned-spec-manifest v2 frame with rc={}",
-                    manifest_summary.status
-                ),
-            ));
-        }
+        require_valid(
+            manifest_summary.is_valid(),
+            manifest_summary.status,
+            E_STAGE1_GATE_MANIFEST_PIN_REJECTED,
+            "Stage-1 ManifestPinGate refused pinned-spec-manifest v2 frame",
+        )?;
 
         // 9. Live linked-callee composition & hot-swap subsumption monotonicity gate.
         let linked_summary = self
             .registry
             .dispatch_stage1_linked_subsumption_gate(port, &linked_subsumption)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if !linked_summary.is_valid() {
-            return Err(Failure::new(
-                E_STAGE1_GATE_LINKED_SUBSUMPTION_REJECTED,
-                format!(
-                    "Stage-1 LinkedSubsumptionGate refused subsumption frame with rc={}",
-                    linked_summary.status
-                ),
-            ));
-        }
+        require_valid(
+            linked_summary.is_valid(),
+            linked_summary.status,
+            E_STAGE1_GATE_LINKED_SUBSUMPTION_REJECTED,
+            "Stage-1 LinkedSubsumptionGate refused subsumption frame",
+        )?;
 
         // 10. Live Option B triple-kernel custody, 8 MiB nanoda stack & 6-digest gate.
         let option_b_summary = self
             .registry
             .dispatch_stage1_option_b_custody_gate(port, &option_b_custody)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if !option_b_summary.is_valid() {
-            return Err(Failure::new(
-                E_STAGE1_GATE_OPTION_B_CUSTODY_REJECTED,
-                format!(
-                    "Stage-1 OptionBCustodyGate refused custody frame with rc={}",
-                    option_b_summary.status
-                ),
-            ));
-        }
+        require_valid(
+            option_b_summary.is_valid(),
+            option_b_summary.status,
+            E_STAGE1_GATE_OPTION_B_CUSTODY_REJECTED,
+            "Stage-1 OptionBCustodyGate refused custody frame",
+        )?;
 
         // 11. Live StoreWorld / `.npkg` v3 resource-bound & zero-heap monotonicity gate.
         let resource_summary = self
             .registry
             .dispatch_stage1_resource_bound_gate(port, &resource_bound)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if !resource_summary.is_valid() {
-            return Err(Failure::new(
-                E_STAGE1_GATE_RESOURCE_BOUND_REJECTED,
-                format!(
-                    "Stage-1 ResourceBoundGate refused resource-bound frame with rc={}",
-                    resource_summary.status
-                ),
-            ));
-        }
+        require_valid(
+            resource_summary.is_valid(),
+            resource_summary.status,
+            E_STAGE1_GATE_RESOURCE_BOUND_REJECTED,
+            "Stage-1 ResourceBoundGate refused resource-bound frame",
+        )?;
 
         // 12. Live Option B OS sandbox isolation (`bwrap` + `prlimit` + cBPF seccomp) policy gate.
         let sandbox_summary = self
             .registry
             .dispatch_stage1_sandbox_policy_gate(port, &sandbox_policy)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if !sandbox_summary.is_valid() {
-            return Err(Failure::new(
-                E_STAGE1_GATE_SANDBOX_POLICY_REJECTED,
-                format!(
-                    "Stage-1 SandboxPolicyGate refused sandbox policy frame with rc={}",
-                    sandbox_summary.status
-                ),
-            ));
-        }
+        require_valid(
+            sandbox_summary.is_valid(),
+            sandbox_summary.status,
+            E_STAGE1_GATE_SANDBOX_POLICY_REJECTED,
+            "Stage-1 SandboxPolicyGate refused sandbox policy frame",
+        )?;
 
         // 13. Live WASM `T2_PORTABLE_BYTECODE` honest tier, import allowlist & LMS custody gate.
         let wasm_t2_summary = self
             .registry
             .dispatch_stage1_wasm_t2_admit_gate(port, &wasm_t2_admit)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if !wasm_t2_summary.is_valid() {
-            return Err(Failure::new(
-                E_STAGE1_GATE_WASM_T2_ADMIT_REJECTED,
-                format!(
-                    "Stage-1 WasmT2AdmitGate refused WASM T2 admission frame with rc={}",
-                    wasm_t2_summary.status
-                ),
-            ));
-        }
+        require_valid(
+            wasm_t2_summary.is_valid(),
+            wasm_t2_summary.status,
+            E_STAGE1_GATE_WASM_T2_ADMIT_REJECTED,
+            "Stage-1 WasmT2AdmitGate refused WASM T2 admission frame",
+        )?;
 
         // 14. Live Option B `ReleaseReceipt` triple-kernel quorum & Vermilion boundary gate.
         let receipt_summary = self
             .registry
             .dispatch_stage1_receipt_quorum_gate(port, &receipt_quorum)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if !receipt_summary.is_valid() {
-            return Err(Failure::new(
-                E_STAGE1_GATE_RECEIPT_QUORUM_REJECTED,
-                format!(
-                    "Stage-1 ReceiptQuorumGate refused receipt quorum frame with rc={}",
-                    receipt_summary.status
-                ),
-            ));
-        }
+        require_valid(
+            receipt_summary.is_valid(),
+            receipt_summary.status,
+            E_STAGE1_GATE_RECEIPT_QUORUM_REJECTED,
+            "Stage-1 ReceiptQuorumGate refused receipt quorum frame",
+        )?;
 
         // 15. Live 4-layer pilot binding, host ISA wire-ID & ResidualAssumption completeness gate.
         let pilot_summary = self
             .registry
             .dispatch_stage1_pilot_binding_gate(port, &pilot_binding)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if !pilot_summary.is_valid() {
-            return Err(Failure::new(
-                E_STAGE1_GATE_PILOT_BINDING_REJECTED,
-                format!(
-                    "Stage-1 PilotBindingGate refused pilot binding frame with rc={}",
-                    pilot_summary.status
-                ),
-            ));
-        }
+        require_valid(
+            pilot_summary.is_valid(),
+            pilot_summary.status,
+            E_STAGE1_GATE_PILOT_BINDING_REJECTED,
+            "Stage-1 PilotBindingGate refused pilot binding frame",
+        )?;
 
         // 16. Live `.nssa` `os_roles` & v2 `SwImportId` authority invariants gate.
         let os_roles_summary = self
             .registry
             .dispatch_stage1_os_roles_gate(port, &os_roles)
             .map_err(|err| Failure::new(err.code, err.message))?;
-        if !os_roles_summary.is_valid() {
-            return Err(Failure::new(
-                E_STAGE1_GATE_OS_ROLES_REJECTED,
-                format!(
-                    "Stage-1 OsRolesGate refused os_roles authority frame with rc={}",
-                    os_roles_summary.status
-                ),
-            ));
-        }
+        require_valid(
+            os_roles_summary.is_valid(),
+            os_roles_summary.status,
+            E_STAGE1_GATE_OS_ROLES_REJECTED,
+            "Stage-1 OsRolesGate refused os_roles authority frame",
+        )?;
 
         let npkg_len_u64 = u64::try_from(npkg_v3_header_wire.len()).map_err(|_| {
             Failure::new(

@@ -213,10 +213,11 @@ pub fn read_open_regular_file_bounded(
     read_open_regular_file_bounded_keeping_fd(&file, stat, path, max_bytes, label, too_large_code)
 }
 
-/// Walk every component of an absolute path and reject any symlink component fail-closed.
-pub fn verify_no_symlink_components(
+/// Reject empty, relative, or `..`-containing paths fail-closed.
+pub fn reject_relative_or_traversal(
     path: &std::path::Path,
     label: &str,
+    code: &'static str,
 ) -> Result<(), crate::error::Failure> {
     if path.as_os_str().is_empty()
         || !path.is_absolute()
@@ -225,10 +226,22 @@ pub fn verify_no_symlink_components(
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(crate::error::Failure::new(
-            crate::error::E_USAGE,
-            format!("{label} `{}` must be an absolute path without `..`", path.display()),
+            code,
+            format!(
+                "{label} `{}` must be an absolute path without `..` components",
+                path.display()
+            ),
         ));
     }
+    Ok(())
+}
+
+/// Walk every component of an absolute path and reject any symlink component fail-closed.
+pub fn verify_no_symlink_components(
+    path: &std::path::Path,
+    label: &str,
+) -> Result<(), crate::error::Failure> {
+    reject_relative_or_traversal(path, label, crate::error::E_USAGE)?;
     let mut prefix = std::path::PathBuf::new();
     for comp in path.components() {
         prefix.push(comp);
@@ -282,8 +295,7 @@ pub fn verify_open_fd_confined(
                 ),
             ));
         }
-        if !allowed_roots.is_empty()
-            && !allowed_roots.iter().any(|root| resolved.starts_with(root))
+        if !allowed_roots.is_empty() && !allowed_roots.iter().any(|root| resolved.starts_with(root))
         {
             return Err(crate::error::Failure::new(
                 crate::error::E_PATH_NOT_ALLOWED,
@@ -372,8 +384,10 @@ pub fn read_regular_utf8_bounded(
 /// Obtain the effective UID of the current process via `/proc/self` (zero `unsafe`).
 pub fn current_process_uid() -> Result<u32, crate::error::Failure> {
     let meta = std::fs::metadata("/proc/self").map_err(|e| {
-        crate::error::Failure::new(crate::error::E_IO, format!("failed reading /proc/self uid: {e}"))
+        crate::error::Failure::new(
+            crate::error::E_IO,
+            format!("failed reading /proc/self uid: {e}"),
+        )
     })?;
     Ok(meta.uid())
 }
-

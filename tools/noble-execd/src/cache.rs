@@ -92,7 +92,10 @@ impl Drop for TempCleanupGuard {
     fn drop(&mut self) {
         if let Err(err) = std::fs::remove_file(&self.path) {
             if err.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("warning: failed removing temp cache file `{}`: {err}", self.path.display());
+                eprintln!(
+                    "warning: failed removing temp cache file `{}`: {err}",
+                    self.path.display()
+                );
             }
         }
     }
@@ -111,20 +114,7 @@ pub struct PayloadStore {
 fn validate_absolute_fsverity_bin(
     path: &std::path::Path,
 ) -> Result<std::path::PathBuf, crate::error::Failure> {
-    if path.as_os_str().is_empty()
-        || !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(crate::error::Failure::new(
-            crate::error::E_USAGE,
-            format!(
-                "fsverity_bin `{}` must be an absolute path without `..` components (ambient $PATH lookup is forbidden)",
-                path.display()
-            ),
-        ));
-    }
+    crate::io::reject_relative_or_traversal(path, "fsverity_bin", crate::error::E_USAGE)?;
     Ok(path.to_path_buf())
 }
 
@@ -156,7 +146,8 @@ impl PayloadStore {
             },
         };
         std::fs::create_dir_all(&dir).map_err(|e| io_err("creating cache dir", &dir, &e))?;
-        let meta = std::fs::symlink_metadata(&dir).map_err(|e| io_err("stat cache dir", &dir, &e))?;
+        let meta =
+            std::fs::symlink_metadata(&dir).map_err(|e| io_err("stat cache dir", &dir, &e))?;
         if !meta.file_type().is_dir() {
             return Err(crate::error::Failure::new(
                 crate::error::E_CACHE_CORRUPT,
@@ -166,7 +157,8 @@ impl PayloadStore {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(CACHE_DIR_MODE))
             .map_err(|e| io_err("chmod cache dir", &dir, &e))?;
         let daemon_uid = crate::io::current_process_uid()?;
-        let canonical = std::fs::canonicalize(&dir).map_err(|e| io_err("canonicalizing cache dir", &dir, &e))?;
+        let canonical = std::fs::canonicalize(&dir)
+            .map_err(|e| io_err("canonicalizing cache dir", &dir, &e))?;
         Ok(Self {
             dir: canonical,
             daemon_uid,
@@ -177,9 +169,15 @@ impl PayloadStore {
         })
     }
 
-    pub fn dir(&self) -> &std::path::Path { &self.dir }
-    pub const fn fsverity_mode(&self) -> FsVerityMode { self.fsverity_mode }
-    pub const fn verify_mode(&self) -> VerifyMode { self.verify_mode }
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+    pub const fn fsverity_mode(&self) -> FsVerityMode {
+        self.fsverity_mode
+    }
+    pub const fn verify_mode(&self) -> VerifyMode {
+        self.verify_mode
+    }
 
     pub fn artifact_path(
         &self,
@@ -207,9 +205,16 @@ impl PayloadStore {
         if std::fs::symlink_metadata(&dst).is_ok() {
             return self.validate_existing_file(&dst, artifact_blake3_hex, None);
         }
-        let seq = self.temp_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = self.dir.join(format!(".tmp.{artifact_blake3_hex}.{}.{seq}", std::process::id()));
-        let guard = TempCleanupGuard { path: tmp_path.clone() };
+        let seq = self
+            .temp_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = self.dir.join(format!(
+            ".tmp.{artifact_blake3_hex}.{}.{seq}",
+            std::process::id()
+        ));
+        let guard = TempCleanupGuard {
+            path: tmp_path.clone(),
+        };
         write_staged_temp(&tmp_path, payload_bytes)?;
         let is_fsverity_enabled = self.apply_fsverity(&tmp_path)?;
         match std::fs::hard_link(&tmp_path, &dst) {
@@ -218,7 +223,11 @@ impl PayloadStore {
                 let file = crate::io::open_regular_nofollow(&dst, "cached elf")?;
                 let stat = crate::io::snapshot_file_stat(&file, "cached elf")?;
                 self.check_stat_perms(&stat, &dst)?;
-                Ok(PayloadRecord { path: dst, stat, is_fsverity_enabled })
+                Ok(PayloadRecord {
+                    path: dst,
+                    stat,
+                    is_fsverity_enabled,
+                })
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 drop(guard);
@@ -279,7 +288,11 @@ impl PayloadStore {
             Some(p) if p.is_fsverity_enabled && p.stat == read.stat => true,
             _ => self.apply_fsverity(path)?,
         };
-        Ok(PayloadRecord { path: path.to_path_buf(), stat: read.stat, is_fsverity_enabled })
+        Ok(PayloadRecord {
+            path: path.to_path_buf(),
+            stat: read.stat,
+            is_fsverity_enabled,
+        })
     }
 
     fn check_stat_perms(
@@ -290,13 +303,23 @@ impl PayloadStore {
         if stat.uid != self.daemon_uid {
             return Err(crate::error::Failure::new(
                 crate::error::E_CACHE_PERMS,
-                format!("cache file `{}` uid {} != daemon uid {}", path.display(), stat.uid, self.daemon_uid),
+                format!(
+                    "cache file `{}` uid {} != daemon uid {}",
+                    path.display(),
+                    stat.uid,
+                    self.daemon_uid
+                ),
             ));
         }
         if (stat.mode & 0o222) != 0 || (stat.mode & 0o777) != CACHE_FILE_MODE {
             return Err(crate::error::Failure::new(
                 crate::error::E_CACHE_PERMS,
-                format!("cache file `{}` mode 0o{:03o} != required 0o{:03o}", path.display(), stat.mode, CACHE_FILE_MODE),
+                format!(
+                    "cache file `{}` mode 0o{:03o} != required 0o{:03o}",
+                    path.display(),
+                    stat.mode,
+                    CACHE_FILE_MODE
+                ),
             ));
         }
         Ok(())
@@ -323,23 +346,35 @@ impl PayloadStore {
             .output()
         {
             Ok(out) if out.status.success() => Ok(true),
-            Ok(out) if self.fsverity_mode == FsVerityMode::Required => Err(crate::error::Failure::new(
-                crate::error::E_FSVERITY_REQUIRED,
-                format!("fsverity enable failed on `{}`: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim()),
-            )),
-            Err(e) if self.fsverity_mode == FsVerityMode::Required => Err(crate::error::Failure::new(
-                crate::error::E_FSVERITY_REQUIRED,
-                format!("fsverity binary `{}` unavailable: {e}", validated_bin.display()),
-            )),
+            Ok(out) if self.fsverity_mode == FsVerityMode::Required => {
+                Err(crate::error::Failure::new(
+                    crate::error::E_FSVERITY_REQUIRED,
+                    format!(
+                        "fsverity enable failed on `{}`: {}",
+                        path.display(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                ))
+            }
+            Err(e) if self.fsverity_mode == FsVerityMode::Required => {
+                Err(crate::error::Failure::new(
+                    crate::error::E_FSVERITY_REQUIRED,
+                    format!(
+                        "fsverity binary `{}` unavailable: {e}",
+                        validated_bin.display()
+                    ),
+                ))
+            }
             Ok(_) | Err(_) => Ok(false),
         }
     }
 }
 
-
-
 fn io_err(action: &str, path: &std::path::Path, err: &std::io::Error) -> crate::error::Failure {
-    crate::error::Failure::new(crate::error::E_IO, format!("failed {action} `{}`: {err}", path.display()))
+    crate::error::Failure::new(
+        crate::error::E_IO,
+        format!("failed {action} `{}`: {err}", path.display()),
+    )
 }
 
 fn write_staged_temp(
@@ -352,8 +387,10 @@ fn write_staged_temp(
         .mode(TEMP_FILE_MODE)
         .open(tmp_path)
         .map_err(|e| io_err("creating temp", tmp_path, &e))?;
-    file.write_all(payload_bytes).map_err(|e| io_err("writing temp", tmp_path, &e))?;
-    file.sync_all().map_err(|e| io_err("syncing temp", tmp_path, &e))?;
+    file.write_all(payload_bytes)
+        .map_err(|e| io_err("writing temp", tmp_path, &e))?;
+    file.sync_all()
+        .map_err(|e| io_err("syncing temp", tmp_path, &e))?;
     file.set_permissions(std::fs::Permissions::from_mode(CACHE_FILE_MODE))
         .map_err(|e| io_err("chmod 0o500 temp", tmp_path, &e))?;
     Ok(())

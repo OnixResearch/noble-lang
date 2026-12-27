@@ -674,12 +674,25 @@ fn custody_tag(custody: ReleaseKeyCustodyProfile) -> u8 {
     }
 }
 
-/// Computes canonical domain-separated BLAKE3-256 over the complete [`NpkgV3Auth`]
-/// policy (mode tag, LMS/HSS public key bytes, signature bytes, custody profile,
-/// and all optional pins). Zero `..` wildcards so adding any field is a compile error.
-pub fn compute_auth_blake3(auth: &NpkgV3Auth<'_>) -> [u8; 32] {
+fn hash_pqc_auth(
+    hasher: &mut blake3::Hasher,
+    mode_tag: u8,
+    custody: ReleaseKeyCustodyProfile,
+    pk: &[u8],
+    sig: Option<&[u8]>,
+) {
+    hasher.update(&[mode_tag, custody_tag(custody)]);
+    hasher.update(&(pk.len() as u64).to_le_bytes());
+    hasher.update(pk);
+    if let Some(sig_bytes) = sig {
+        hasher.update(&(sig_bytes.len() as u64).to_le_bytes());
+        hasher.update(sig_bytes);
+    }
+}
+
+fn hash_auth_v3(domain: &str, auth: &NpkgV3Auth<'_>, include_sig: bool) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(AGENT_EVAL_AUTH_PIN_DOMAIN.as_bytes());
+    hasher.update(domain.as_bytes());
     hasher.update(&[0u8]);
     match auth {
         NpkgV3Auth::ProofReplayWithOptionalPins {
@@ -697,42 +710,37 @@ pub fn compute_auth_blake3(auth: &NpkgV3Auth<'_>) -> [u8; 32] {
             signature,
             custody,
         } => {
-            hasher.update(&[0x02, custody_tag(*custody)]);
             let pk = pubkey.to_bytes();
-            let sig = signature.to_bytes();
-            hasher.update(&(pk.len() as u64).to_le_bytes());
-            hasher.update(&pk);
-            hasher.update(&(sig.len() as u64).to_le_bytes());
-            hasher.update(&sig);
+            let sig = include_sig.then(|| signature.to_bytes());
+            hash_pqc_auth(&mut hasher, 0x02, *custody, &pk, sig.as_deref());
         }
         NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
             pubkey,
             signature,
             custody,
         } => {
-            hasher.update(&[0x03, custody_tag(*custody)]);
             let pk = pubkey.to_bytes();
-            let sig = signature.to_bytes();
-            hasher.update(&(pk.len() as u64).to_le_bytes());
-            hasher.update(&pk);
-            hasher.update(&(sig.len() as u64).to_le_bytes());
-            hasher.update(&sig);
+            let sig = include_sig.then(|| signature.to_bytes());
+            hash_pqc_auth(&mut hasher, 0x03, *custody, &pk, sig.as_deref());
         }
         NpkgV3Auth::PinnedHssSignatureV3 {
             pubkey,
             signature,
             custody,
         } => {
-            hasher.update(&[0x04, custody_tag(*custody)]);
             let pk = pubkey.to_bytes();
-            let sig = signature.to_bytes();
-            hasher.update(&(pk.len() as u64).to_le_bytes());
-            hasher.update(&pk);
-            hasher.update(&(sig.len() as u64).to_le_bytes());
-            hasher.update(&sig);
+            let sig = include_sig.then(|| signature.to_bytes());
+            hash_pqc_auth(&mut hasher, 0x04, *custody, &pk, sig.as_deref());
         }
     }
     *hasher.finalize().as_bytes()
+}
+
+/// Computes canonical domain-separated BLAKE3-256 over the complete [`NpkgV3Auth`]
+/// policy (mode tag, LMS/HSS public key bytes, signature bytes, custody profile,
+/// and all optional pins). Zero `..` wildcards so adding any field is a compile error.
+pub fn compute_auth_blake3(auth: &NpkgV3Auth<'_>) -> [u8; 32] {
+    hash_auth_v3(AGENT_EVAL_AUTH_PIN_DOMAIN, auth, true)
 }
 
 /// Computes canonical domain-separated BLAKE3-256 over the authentication *identity*
@@ -740,52 +748,7 @@ pub fn compute_auth_blake3(auth: &NpkgV3Auth<'_>) -> [u8; 32] {
 /// per-container OTS signature bytes so repackaged containers signed by the SAME pinned
 /// authority can hit early-cutoff AFTER live signature + structural verification).
 fn compute_auth_identity_blake3(auth: &NpkgV3Auth<'_>) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(AGENT_EVAL_AUTH_IDENTITY_DOMAIN.as_bytes());
-    hasher.update(&[0u8]);
-    match auth {
-        NpkgV3Auth::ProofReplayWithOptionalPins {
-            expected_spec_id,
-            expected_exec_text_blake3,
-            expected_artifact_blake3,
-        } => {
-            hasher.update(&[0x01]);
-            hash_opt_bytes32(&mut hasher, expected_spec_id);
-            hash_opt_bytes32(&mut hasher, expected_exec_text_blake3);
-            hash_opt_bytes32(&mut hasher, expected_artifact_blake3);
-        }
-        NpkgV3Auth::PinnedLmsSignatureV3 {
-            pubkey,
-            signature: _,
-            custody,
-        } => {
-            hasher.update(&[0x02, custody_tag(*custody)]);
-            let pk = pubkey.to_bytes();
-            hasher.update(&(pk.len() as u64).to_le_bytes());
-            hasher.update(&pk);
-        }
-        NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
-            pubkey,
-            signature: _,
-            custody,
-        } => {
-            hasher.update(&[0x03, custody_tag(*custody)]);
-            let pk = pubkey.to_bytes();
-            hasher.update(&(pk.len() as u64).to_le_bytes());
-            hasher.update(&pk);
-        }
-        NpkgV3Auth::PinnedHssSignatureV3 {
-            pubkey,
-            signature: _,
-            custody,
-        } => {
-            hasher.update(&[0x04, custody_tag(*custody)]);
-            let pk = pubkey.to_bytes();
-            hasher.update(&(pk.len() as u64).to_le_bytes());
-            hasher.update(&pk);
-        }
-    }
-    *hasher.finalize().as_bytes()
+    hash_auth_v3(AGENT_EVAL_AUTH_IDENTITY_DOMAIN, auth, false)
 }
 
 fn compute_symbols_memo_digest(symbols: &[VerifiedEvalSymbol]) -> [u8; 32] {

@@ -404,20 +404,7 @@ fn canonicalize_allowed_roots(
 ) -> Result<Vec<std::path::PathBuf>, crate::error::Failure> {
     let mut canonical_roots = Vec::with_capacity(roots.len());
     for root in roots {
-        if root.as_os_str().is_empty()
-            || !root.is_absolute()
-            || root
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(crate::error::Failure::new(
-                crate::error::E_USAGE,
-                format!(
-                    "allowed_npkg_root `{}` must be an absolute path without `..`",
-                    root.display()
-                ),
-            ));
-        }
+        crate::io::reject_relative_or_traversal(root, "allowed_npkg_root", crate::error::E_USAGE)?;
         let canon = std::fs::canonicalize(root).map_err(|e| {
             crate::error::Failure::new(
                 crate::error::E_IO,
@@ -562,19 +549,7 @@ impl State {
         npkg_path: &str,
     ) -> Result<std::path::PathBuf, crate::error::Failure> {
         let path = std::path::Path::new(npkg_path);
-        if npkg_path.is_empty()
-            || !path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(crate::error::Failure::new(
-                crate::error::E_USAGE,
-                format!(
-                    "npkg_path `{npkg_path}` must be an absolute path without `..` traversal components"
-                ),
-            ));
-        }
+        crate::io::reject_relative_or_traversal(path, "npkg_path", crate::error::E_USAGE)?;
         if self.allowed_npkg_roots.is_empty() {
             return Ok(path.to_path_buf());
         }

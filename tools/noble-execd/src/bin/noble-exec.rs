@@ -39,6 +39,62 @@ fn resolve_default_socket() -> std::path::PathBuf {
     }
 }
 
+fn fail(code: &'static str, msg: impl Into<String>) -> noble_execd::error::Failure {
+    noble_execd::error::Failure::new(code, msg)
+}
+
+fn usage(msg: impl Into<String>) -> noble_execd::error::Failure {
+    fail(noble_execd::error::E_USAGE, msg)
+}
+
+fn next_arg_os<'a>(
+    raw_args: &'a [std::ffi::OsString],
+    idx: &mut usize,
+    missing_msg: &str,
+) -> Result<&'a std::ffi::OsString, noble_execd::error::Failure> {
+    let val = raw_args
+        .get(idx.saturating_add(1))
+        .ok_or_else(|| usage(missing_msg))?;
+    *idx = idx.saturating_add(2);
+    Ok(val)
+}
+
+fn next_arg_path(
+    raw_args: &[std::ffi::OsString],
+    idx: &mut usize,
+    missing_msg: &str,
+) -> Result<std::path::PathBuf, noble_execd::error::Failure> {
+    Ok(std::path::PathBuf::from(next_arg_os(
+        raw_args,
+        idx,
+        missing_msg,
+    )?))
+}
+
+fn next_arg_string(
+    raw_args: &[std::ffi::OsString],
+    idx: &mut usize,
+    missing_msg: &str,
+) -> Result<String, noble_execd::error::Failure> {
+    Ok(next_arg_os(raw_args, idx, missing_msg)?
+        .to_string_lossy()
+        .into_owned())
+}
+
+fn next_arg_parse<T: std::str::FromStr>(
+    raw_args: &[std::ffi::OsString],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<T, noble_execd::error::Failure>
+where
+    T::Err: std::fmt::Display,
+{
+    let raw = next_arg_os(raw_args, idx, &format!("{flag} requires N"))?;
+    raw.to_string_lossy()
+        .parse::<T>()
+        .map_err(|e| usage(format!("invalid {flag}: {e}")))
+}
+
 fn parse_invocation(
     raw_args: &[std::ffi::OsString],
 ) -> Result<ExecInvocation, noble_execd::error::Failure> {
@@ -58,33 +114,20 @@ fn parse_invocation(
             );
             std::process::exit(0);
         } else if arg == "--socket" {
-            let sock = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::error::E_USAGE,
-                    "--socket requires a path argument",
-                )
-            })?;
-            socket_path = std::path::PathBuf::from(sock);
-            idx = idx.saturating_add(2);
+            socket_path = next_arg_path(raw_args, &mut idx, "--socket requires a path argument")?;
         } else if arg == "--cache-dir" {
-            let dir = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::error::E_USAGE,
-                    "--cache-dir requires a directory path argument",
-                )
-            })?;
-            cache_dir = Some(std::path::PathBuf::from(dir));
-            idx = idx.saturating_add(2);
+            cache_dir = Some(next_arg_path(
+                raw_args,
+                &mut idx,
+                "--cache-dir requires a directory path argument",
+            )?);
         } else {
             break;
         }
     }
 
     let npkg_raw = raw_args.get(idx).ok_or_else(|| {
-        noble_execd::error::Failure::new(
-            noble_execd::error::E_USAGE,
-            "usage: noble-exec [--socket PATH] [--cache-dir DIR] <npkg-path> [args...]",
-        )
+        usage("usage: noble-exec [--socket PATH] [--cache-dir DIR] <npkg-path> [args...]")
     })?;
     let forwarded_args = raw_args
         .get(idx.saturating_add(1)..)
@@ -103,21 +146,7 @@ fn reject_relative_or_traversal(
     label: &str,
     code: &'static str,
 ) -> Result<(), noble_execd::error::Failure> {
-    if path.as_os_str().is_empty()
-        || !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(noble_execd::error::Failure::new(
-            code,
-            format!(
-                "{label} `{}` must be an absolute path without `..` components",
-                path.display()
-            ),
-        ));
-    }
-    Ok(())
+    noble_execd::io::reject_relative_or_traversal(path, label, code)
 }
 
 fn validate_trusted_dir(
@@ -221,7 +250,10 @@ fn validate_daemon_socket(
     if !sock_meta.file_type().is_socket() {
         return Err(noble_execd::error::Failure::new(
             noble_execd::error::E_PROTOCOL,
-            format!("daemon socket `{}` is not a Unix socket", socket_path.display()),
+            format!(
+                "daemon socket `{}` is not a Unix socket",
+                socket_path.display()
+            ),
         ));
     }
     let owner_uid = sock_meta.uid();
@@ -249,7 +281,10 @@ fn validate_daemon_socket(
     let parent = socket_path.parent().ok_or_else(|| {
         noble_execd::error::Failure::new(
             noble_execd::error::E_USAGE,
-            format!("daemon socket `{}` has no parent dir", socket_path.display()),
+            format!(
+                "daemon socket `{}` has no parent dir",
+                socket_path.display()
+            ),
         )
     })?;
     let file_name = socket_path.file_name().ok_or_else(|| {
@@ -258,7 +293,8 @@ fn validate_daemon_socket(
             format!("daemon socket `{}` has no file name", socket_path.display()),
         )
     })?;
-    let canonical_dir = validate_trusted_dir(parent, current_uid, Some(owner_uid), "socket parent dir")?;
+    let canonical_dir =
+        validate_trusted_dir(parent, current_uid, Some(owner_uid), "socket parent dir")?;
     let canonical_path = std::fs::canonicalize(socket_path).map_err(|e| {
         noble_execd::error::Failure::new(
             noble_execd::error::E_UNAVAILABLE,
@@ -441,12 +477,8 @@ fn validate_admitted_payload(
 
     let file = noble_execd::io::open_regular_nofollow(&canonical_payload, "cached elf")?;
     let stat = noble_execd::io::snapshot_file_stat(&file, "cached elf")?;
-    let confirmed_path = noble_execd::io::verify_open_fd_confined(
-        &file,
-        &stat,
-        &trusted_roots,
-        "cached elf",
-    )?;
+    let confirmed_path =
+        noble_execd::io::verify_open_fd_confined(&file, &stat, &trusted_roots, "cached elf")?;
     if confirmed_path != canonical_payload {
         return Err(noble_execd::error::Failure::new(
             noble_execd::error::E_PATH_NOT_ALLOWED,
@@ -534,7 +566,8 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
     let mut max_input_bytes: usize = 65_536;
     let mut max_output_bytes: usize = 65_536;
     let mut max_steps: u64 = 100_000;
-    let mut allowed_isa_csv = String::from("x86_64-baseline,x86_64-avx2,x86_64-avx512vl,aarch64-neon,riscv64");
+    let mut allowed_isa_csv =
+        String::from("x86_64-baseline,x86_64-avx2,x86_64-avx512vl,aarch64-neon,riscv64");
     let mut input_bytes: Vec<u8> = Vec::new();
 
     let mut idx = 2usize;
@@ -554,142 +587,105 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
                 std::process::exit(0);
             }
             "--store-dir" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--store-dir requires DIR")
-                })?;
-                store_dir_path = Some(std::path::PathBuf::from(v));
-                idx = idx.saturating_add(2);
+                store_dir_path = Some(next_arg_path(
+                    raw_args,
+                    &mut idx,
+                    "--store-dir requires DIR",
+                )?);
             }
             "--castore-root" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--castore-root requires 64-HEX")
-                })?;
-                castore_root_hex = Some(v.to_string_lossy().into_owned());
-                idx = idx.saturating_add(2);
+                castore_root_hex = Some(next_arg_string(
+                    raw_args,
+                    &mut idx,
+                    "--castore-root requires 64-HEX",
+                )?);
             }
-            "--tenant" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--tenant requires ID")
-                })?;
-                tenant_id = v.to_string_lossy().into_owned();
-                idx = idx.saturating_add(2);
-            }
+            "--tenant" => tenant_id = next_arg_string(raw_args, &mut idx, "--tenant requires ID")?,
             "--npkg" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--npkg requires PATH")
-                })?;
-                npkg_path = Some(std::path::PathBuf::from(v));
-                idx = idx.saturating_add(2);
+                npkg_path = Some(next_arg_path(raw_args, &mut idx, "--npkg requires PATH")?)
             }
             "--base-ndjson" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--base-ndjson requires PATH")
-                })?;
-                base_ndjson_path = Some(std::path::PathBuf::from(v));
-                idx = idx.saturating_add(2);
+                base_ndjson_path = Some(next_arg_path(
+                    raw_args,
+                    &mut idx,
+                    "--base-ndjson requires PATH",
+                )?);
             }
             "--symbol" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--symbol requires NAME")
-                })?;
-                symbol_name = Some(v.to_string_lossy().into_owned());
-                idx = idx.saturating_add(2);
+                symbol_name = Some(next_arg_string(
+                    raw_args,
+                    &mut idx,
+                    "--symbol requires NAME",
+                )?);
             }
             "--expected-stmt-isa" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--expected-stmt-isa requires ISA")
-                })?;
-                stmt_isa = Some(v.to_string_lossy().into_owned());
-                idx = idx.saturating_add(2);
+                stmt_isa = Some(next_arg_string(
+                    raw_args,
+                    &mut idx,
+                    "--expected-stmt-isa requires ISA",
+                )?);
             }
             "--expected-stmt-json" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--expected-stmt-json requires JSON")
-                })?;
-                expected_stmt_json = Some(v.to_string_lossy().into_owned());
-                idx = idx.saturating_add(2);
+                expected_stmt_json = Some(next_arg_string(
+                    raw_args,
+                    &mut idx,
+                    "--expected-stmt-json requires JSON",
+                )?);
             }
             "--code-def" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--code-def requires NAME")
-                })?;
-                code_def = Some(v.to_string_lossy().into_owned());
-                idx = idx.saturating_add(2);
+                code_def = Some(next_arg_string(
+                    raw_args,
+                    &mut idx,
+                    "--code-def requires NAME",
+                )?);
             }
             "--meaning-closure-blake3" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--meaning-closure-blake3 requires HEX")
-                })?;
-                meaning_closure_hex = Some(v.to_string_lossy().into_owned());
-                idx = idx.saturating_add(2);
+                meaning_closure_hex = Some(next_arg_string(
+                    raw_args,
+                    &mut idx,
+                    "--meaning-closure-blake3 requires HEX",
+                )?);
             }
             "--exec-text-blake3" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--exec-text-blake3 requires HEX")
-                })?;
-                exec_text_pin_hex = Some(v.to_string_lossy().into_owned());
-                idx = idx.saturating_add(2);
+                exec_text_pin_hex = Some(next_arg_string(
+                    raw_args,
+                    &mut idx,
+                    "--exec-text-blake3 requires HEX",
+                )?);
             }
             "--lms-pubkey-hex" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--lms-pubkey-hex requires HEX")
-                })?;
-                lms_pubkey_hex = Some(v.to_string_lossy().into_owned());
-                idx = idx.saturating_add(2);
+                lms_pubkey_hex = Some(next_arg_string(
+                    raw_args,
+                    &mut idx,
+                    "--lms-pubkey-hex requires HEX",
+                )?);
             }
             "--lms-sig-hex" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--lms-sig-hex requires HEX")
-                })?;
-                lms_sig_hex = Some(v.to_string_lossy().into_owned());
-                idx = idx.saturating_add(2);
+                lms_sig_hex = Some(next_arg_string(
+                    raw_args,
+                    &mut idx,
+                    "--lms-sig-hex requires HEX",
+                )?);
             }
             "--max-input-bytes" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--max-input-bytes requires N")
-                })?;
-                max_input_bytes = v.to_string_lossy().parse::<usize>().map_err(|e| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, format!("invalid --max-input-bytes: {e}"))
-                })?;
-                idx = idx.saturating_add(2);
+                max_input_bytes = next_arg_parse(raw_args, &mut idx, "--max-input-bytes")?;
             }
             "--max-output-bytes" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--max-output-bytes requires N")
-                })?;
-                max_output_bytes = v.to_string_lossy().parse::<usize>().map_err(|e| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, format!("invalid --max-output-bytes: {e}"))
-                })?;
-                idx = idx.saturating_add(2);
+                max_output_bytes = next_arg_parse(raw_args, &mut idx, "--max-output-bytes")?;
             }
-            "--max-steps" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--max-steps requires N")
-                })?;
-                max_steps = v.to_string_lossy().parse::<u64>().map_err(|e| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, format!("invalid --max-steps: {e}"))
-                })?;
-                idx = idx.saturating_add(2);
-            }
+            "--max-steps" => max_steps = next_arg_parse(raw_args, &mut idx, "--max-steps")?,
             "--allowed-isa" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--allowed-isa requires CSV")
-                })?;
-                allowed_isa_csv = v.to_string_lossy().into_owned();
-                idx = idx.saturating_add(2);
+                allowed_isa_csv =
+                    next_arg_string(raw_args, &mut idx, "--allowed-isa requires CSV")?;
             }
             "--input-utf8" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--input-utf8 requires STR")
-                })?;
-                input_bytes = v.to_string_lossy().as_bytes().to_vec();
-                idx = idx.saturating_add(2);
+                input_bytes =
+                    next_arg_string(raw_args, &mut idx, "--input-utf8 requires STR")?.into_bytes();
             }
             other => {
-                return Err(noble_execd::error::Failure::new(
-                    noble_execd::error::E_USAGE,
-                    format!("unknown `noble-exec eval` argument `{other}`"),
-                ));
+                return Err(usage(format!(
+                    "unknown `noble-exec eval` argument `{other}`"
+                )))
             }
         }
     }
@@ -698,41 +694,28 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
         (Some(dir), Some(root_hex)) => Some((dir, root_hex)),
         (None, None) => None,
         _ => {
-            return Err(noble_execd::error::Failure::new(
-                noble_execd::error::E_USAGE,
+            return Err(usage(
                 "provide both --store-dir and --castore-root together",
-            ));
+            ))
         }
     };
     if npkg_path.is_none() && store_target.is_none() {
-        return Err(noble_execd::error::Failure::new(
-            noble_execd::error::E_USAGE,
+        return Err(usage(
             "either --npkg or (--store-dir + --castore-root) is required",
         ));
     }
     if npkg_path.is_some() && store_target.is_some() {
-        return Err(noble_execd::error::Failure::new(
-            noble_execd::error::E_USAGE,
+        return Err(usage(
             "pass either --npkg or (--store-dir + --castore-root), not both",
         ));
     }
-    let base_file = base_ndjson_path.ok_or_else(|| {
-        noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--base-ndjson is required")
-    })?;
-    let symbol = symbol_name.ok_or_else(|| {
-        noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--symbol is required")
-    })?;
-    let isa_str = stmt_isa.ok_or_else(|| {
-        noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--expected-stmt-isa is required")
-    })?;
-    let _validated_isa = NpkgCoreIsaProfile::parse_strict(&isa_str).ok_or_else(|| {
-        noble_execd::error::Failure::new(
-            noble_execd::error::E_USAGE,
-            format!("invalid --expected-stmt-isa `{isa_str}`"),
-        )
-    })?;
+    let base_file = base_ndjson_path.ok_or_else(|| usage("--base-ndjson is required"))?;
+    let symbol = symbol_name.ok_or_else(|| usage("--symbol is required"))?;
+    let isa_str = stmt_isa.ok_or_else(|| usage("--expected-stmt-isa is required"))?;
+    let _validated_isa = NpkgCoreIsaProfile::parse_strict(&isa_str)
+        .ok_or_else(|| usage(format!("invalid --expected-stmt-isa `{isa_str}`")))?;
     let stmt_raw = expected_stmt_json.ok_or_else(|| {
-        noble_execd::error::Failure::new(
+        fail(
             noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
             "--expected-stmt-json is required for consumer-pinned statement binding",
         )
@@ -760,26 +743,27 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
         64 * 1024 * 1024,
         &KernelCheckLimits::default_nostd(),
     )
-    .map_err(|e| noble_execd::error::Failure::new(noble_execd::agent_eval::E_EVAL_REPLAY_FAILED, format!("{e}")))?;
+    .map_err(|e| {
+        fail(
+            noble_execd::agent_eval::E_EVAL_REPLAY_FAILED,
+            format!("{e}"),
+        )
+    })?;
 
     let code_def_name = code_def.ok_or_else(|| {
-        noble_execd::error::Failure::new(
+        fail(
             noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
             "--code-def is required: the theorem must be bound to the symbol's exact bytes",
         )
     })?;
     let pin_hex = meaning_closure_hex.ok_or_else(|| {
-        noble_execd::error::Failure::new(
+        fail(
             noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
             "--meaning-closure-blake3 is required: the consumer's pinned definitions",
         )
     })?;
-    let pin = noble_verify_core::decode_hex32_strict(&pin_hex).map_err(|e| {
-        noble_execd::error::Failure::new(
-            noble_execd::error::E_USAGE,
-            format!("invalid --meaning-closure-blake3: {e:?}"),
-        )
-    })?;
+    let pin = noble_verify_core::decode_hex32_strict(&pin_hex)
+        .map_err(|e| usage(format!("invalid --meaning-closure-blake3: {e:?}")))?;
 
     let mut expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
     expected_statements.insert((isa_str.clone(), symbol.clone()), stmt_ast);
@@ -805,10 +789,16 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
     let parsed_pqc = match (lms_pubkey_hex, lms_sig_hex) {
         (Some(pk_hex), Some(sig_hex)) => {
             let pk = CoreLmsPk::from_hex(&pk_hex).map_err(|e| {
-                noble_execd::error::Failure::new(noble_execd::agent_eval::E_EVAL_LMS_INVALID, format!("{e}"))
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_LMS_INVALID,
+                    format!("{e}"),
+                )
             })?;
             let sig = CoreLmsSig::from_hex(&sig_hex).map_err(|e| {
-                noble_execd::error::Failure::new(noble_execd::agent_eval::E_EVAL_LMS_INVALID, format!("{e}"))
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_LMS_INVALID,
+                    format!("{e}"),
+                )
             })?;
             Some((pk, sig))
         }
@@ -865,10 +855,19 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
                 owner_scope: "noble-exec".to_string(),
             },
         )
-        .map_err(|e| noble_execd::error::Failure::new(noble_execd::error::E_IO, format!("open MantleFsStore: {e}")))?;
-        let root_digest = noble_store_core::core::Blake3Hex32::parse_hex(&root_hex).map_err(|e| {
-            noble_execd::error::Failure::new(noble_execd::error::E_USAGE, format!("invalid --castore-root: {e}"))
+        .map_err(|e| {
+            noble_execd::error::Failure::new(
+                noble_execd::error::E_IO,
+                format!("open MantleFsStore: {e}"),
+            )
         })?;
+        let root_digest =
+            noble_store_core::core::Blake3Hex32::parse_hex(&root_hex).map_err(|e| {
+                noble_execd::error::Failure::new(
+                    noble_execd::error::E_USAGE,
+                    format!("invalid --castore-root: {e}"),
+                )
+            })?;
         let tenant_receipt = runtime.eval_for_tenant_from_store(
             &tenant_id,
             &store,
@@ -881,12 +880,17 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
             &grant,
         )?;
         serde_json::to_string_pretty(&tenant_receipt).map_err(|e| {
-            noble_execd::error::Failure::new(noble_execd::error::E_PROTOCOL, format!("receipt json: {e}"))
+            noble_execd::error::Failure::new(
+                noble_execd::error::E_PROTOCOL,
+                format!("receipt json: {e}"),
+            )
         })?
     } else {
         let npkg_bytes = &npkg_read
             .as_ref()
-            .ok_or_else(|| noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--npkg missing"))?
+            .ok_or_else(|| {
+                noble_execd::error::Failure::new(noble_execd::error::E_USAGE, "--npkg missing")
+            })?
             .bytes;
         let receipt = runtime.eval(
             npkg_bytes,
@@ -898,7 +902,10 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
             &grant,
         )?;
         serde_json::to_string_pretty(&receipt).map_err(|e| {
-            noble_execd::error::Failure::new(noble_execd::error::E_PROTOCOL, format!("receipt json: {e}"))
+            noble_execd::error::Failure::new(
+                noble_execd::error::E_PROTOCOL,
+                format!("receipt json: {e}"),
+            )
         })?
     };
     println!("{out_json}");
@@ -927,18 +934,49 @@ fn parse_cli_expected_stmt(
     json_to_expr_ast(&val, 0)
 }
 
+fn stmt_err(msg: impl Into<String>) -> noble_execd::error::Failure {
+    fail(noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT, msg)
+}
+
 fn ensure_exact_keys(
     obj: &serde_json::Map<String, serde_json::Value>,
     kind: &str,
     expected: &[&str],
 ) -> Result<(), noble_execd::error::Failure> {
     if obj.len() != expected.len() || !obj.keys().all(|k| expected.contains(&k.as_str())) {
-        return Err(noble_execd::error::Failure::new(
-            noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-            format!("expected statement AST `{kind}` has unexpected or missing JSON keys"),
-        ));
+        return Err(stmt_err(format!(
+            "expected statement AST `{kind}` has unexpected or missing JSON keys"
+        )));
     }
     Ok(())
+}
+
+fn req_ast_field<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    msg: &str,
+) -> Result<&'a serde_json::Value, noble_execd::error::Failure> {
+    obj.get(key).ok_or_else(|| stmt_err(msg))
+}
+
+fn req_ast_str<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    msg: &str,
+) -> Result<&'a str, noble_execd::error::Failure> {
+    obj.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| stmt_err(msg))
+}
+
+fn req_ast_u64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    msg: &str,
+) -> Result<u64, noble_execd::error::Failure> {
+    obj.get(key)
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| stmt_err(msg))
 }
 
 fn json_to_expr_ast(
@@ -947,175 +985,95 @@ fn json_to_expr_ast(
 ) -> Result<noble_verify_core::option_b_dag::OptionBNoStdExprAst, noble_execd::error::Failure> {
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
     if depth > noble_pcc_core::tcb_parsers::strict_json_core::STRICT_JSON_MAX_DEPTH {
-        return Err(noble_execd::error::Failure::new(
-            noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+        return Err(stmt_err(
             "expected statement AST nesting exceeded STRICT_JSON_MAX_DEPTH",
         ));
     }
-    let obj = val.as_object().ok_or_else(|| {
-        noble_execd::error::Failure::new(
-            noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-            "expected statement AST node must be JSON object",
-        )
-    })?;
-    let kind = obj.get("kind").and_then(|v| v.as_str()).ok_or_else(|| {
-        noble_execd::error::Failure::new(
-            noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-            "expected statement AST node missing string `kind`",
-        )
-    })?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| stmt_err("expected statement AST node must be JSON object"))?;
+    let kind = req_ast_str(
+        obj,
+        "kind",
+        "expected statement AST node missing string `kind`",
+    )?;
     match kind {
         "bvar" => {
             ensure_exact_keys(obj, "bvar", &["kind", "idx"])?;
-            Ok(OptionBNoStdExprAst::BVar(
-                obj.get("idx").and_then(|v| v.as_u64()).ok_or_else(|| {
-                    noble_execd::error::Failure::new(
-                        noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                        "bvar missing u64 idx",
-                    )
-                })?,
-            ))
+            Ok(OptionBNoStdExprAst::BVar(req_ast_u64(
+                obj,
+                "idx",
+                "bvar missing u64 idx",
+            )?))
         }
         "sort" => {
             ensure_exact_keys(obj, "sort", &["kind", "level"])?;
-            Ok(OptionBNoStdExprAst::Sort(
-                obj.get("level").and_then(|v| v.as_u64()).ok_or_else(|| {
-                    noble_execd::error::Failure::new(
-                        noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                        "sort missing u64 level",
-                    )
-                })?,
-            ))
+            Ok(OptionBNoStdExprAst::Sort(req_ast_u64(
+                obj,
+                "level",
+                "sort missing u64 level",
+            )?))
         }
         "const" => {
             ensure_exact_keys(obj, "const", &["kind", "name"])?;
             Ok(OptionBNoStdExprAst::Const(
-                obj.get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        noble_execd::error::Failure::new(
-                            noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                            "const missing name",
-                        )
-                    })?
-                    .to_string(),
+                req_ast_str(obj, "name", "const missing name")?.to_string(),
             ))
         }
         "nat" => {
             let key = if obj.contains_key("value") {
-                ensure_exact_keys(obj, "nat", &["kind", "value"])?;
                 "value"
             } else {
-                ensure_exact_keys(obj, "nat", &["kind", "name"])?;
                 "name"
             };
-            let s = obj.get(key).and_then(|v| v.as_str()).ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "nat missing decimal string value",
-                )
-            })?;
+            ensure_exact_keys(obj, "nat", &["kind", key])?;
+            let s = req_ast_str(obj, key, "nat missing decimal string value")?;
             if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "nat value must be non-empty ASCII decimal digits",
-                ));
+                return Err(stmt_err("nat value must be non-empty ASCII decimal digits"));
             }
             Ok(OptionBNoStdExprAst::NatVal(s.to_string()))
         }
         "str" => {
             let key = if obj.contains_key("value") {
-                ensure_exact_keys(obj, "str", &["kind", "value"])?;
                 "value"
             } else {
-                ensure_exact_keys(obj, "str", &["kind", "name"])?;
                 "name"
             };
-            let s = obj.get(key).and_then(|v| v.as_str()).ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "str missing string value",
-                )
-            })?;
-            Ok(OptionBNoStdExprAst::StrVal(s.to_string()))
+            ensure_exact_keys(obj, "str", &["kind", key])?;
+            Ok(OptionBNoStdExprAst::StrVal(
+                req_ast_str(obj, key, "str missing string value")?.to_string(),
+            ))
         }
         "app" => {
             ensure_exact_keys(obj, "app", &["kind", "fn", "arg"])?;
-            let f = obj.get("fn").ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "app missing fn",
-                )
-            })?;
-            let a = obj.get("arg").ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "app missing arg",
-                )
-            })?;
+            let f = req_ast_field(obj, "fn", "app missing fn")?;
+            let a = req_ast_field(obj, "arg", "app missing arg")?;
             Ok(OptionBNoStdExprAst::App(
                 Box::new(json_to_expr_ast(f, depth + 1)?),
                 Box::new(json_to_expr_ast(a, depth + 1)?),
             ))
         }
-        "forall" => {
-            ensure_exact_keys(obj, "forall", &["kind", "ty", "body"])?;
-            let ty = obj.get("ty").ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "forall missing ty",
-                )
-            })?;
-            let body = obj.get("body").ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "forall missing body",
-                )
-            })?;
-            Ok(OptionBNoStdExprAst::ForallE {
-                ty: Box::new(json_to_expr_ast(ty, depth + 1)?),
-                body: Box::new(json_to_expr_ast(body, depth + 1)?),
-            })
-        }
-        "lam" => {
-            ensure_exact_keys(obj, "lam", &["kind", "ty", "body"])?;
-            let ty = obj.get("ty").ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "lam missing ty",
-                )
-            })?;
-            let body = obj.get("body").ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "lam missing body",
-                )
-            })?;
-            Ok(OptionBNoStdExprAst::Lam {
-                ty: Box::new(json_to_expr_ast(ty, depth + 1)?),
-                body: Box::new(json_to_expr_ast(body, depth + 1)?),
-            })
+        "forall" | "lam" => {
+            ensure_exact_keys(obj, kind, &["kind", "ty", "body"])?;
+            let ty = Box::new(json_to_expr_ast(
+                req_ast_field(obj, "ty", &format!("{kind} missing ty"))?,
+                depth + 1,
+            )?);
+            let body = Box::new(json_to_expr_ast(
+                req_ast_field(obj, "body", &format!("{kind} missing body"))?,
+                depth + 1,
+            )?);
+            if kind == "forall" {
+                Ok(OptionBNoStdExprAst::ForallE { ty, body })
+            } else {
+                Ok(OptionBNoStdExprAst::Lam { ty, body })
+            }
         }
         "let" => {
             ensure_exact_keys(obj, "let", &["kind", "ty", "val", "body"])?;
-            let ty = obj.get("ty").ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "let missing ty",
-                )
-            })?;
-            let val_node = obj.get("val").ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "let missing val",
-                )
-            })?;
-            let body = obj.get("body").ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "let missing body",
-                )
-            })?;
+            let ty = req_ast_field(obj, "ty", "let missing ty")?;
+            let val_node = req_ast_field(obj, "val", "let missing val")?;
+            let body = req_ast_field(obj, "body", "let missing body")?;
             Ok(OptionBNoStdExprAst::LetE {
                 ty: Box::new(json_to_expr_ast(ty, depth + 1)?),
                 val: Box::new(json_to_expr_ast(val_node, depth + 1)?),
@@ -1124,38 +1082,19 @@ fn json_to_expr_ast(
         }
         "proj" => {
             ensure_exact_keys(obj, "proj", &["kind", "type_name", "idx", "struct_expr"])?;
-            let type_name = obj
-                .get("type_name")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    noble_execd::error::Failure::new(
-                        noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                        "proj missing string type_name",
-                    )
-                })?
-                .to_string();
-            let idx = obj.get("idx").and_then(|v| v.as_u64()).ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "proj missing u64 idx",
-                )
-            })?;
-            let struct_expr = obj.get("struct_expr").ok_or_else(|| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-                    "proj missing struct_expr",
-                )
-            })?;
+            let type_name =
+                req_ast_str(obj, "type_name", "proj missing string type_name")?.to_string();
+            let idx = req_ast_u64(obj, "idx", "proj missing u64 idx")?;
+            let struct_expr = req_ast_field(obj, "struct_expr", "proj missing struct_expr")?;
             Ok(OptionBNoStdExprAst::Proj {
                 type_name,
                 idx,
                 struct_expr: Box::new(json_to_expr_ast(struct_expr, depth + 1)?),
             })
         }
-        other => Err(noble_execd::error::Failure::new(
-            noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-            format!("unsupported expected statement AST kind `{other}`"),
-        )),
+        other => Err(stmt_err(format!(
+            "unsupported expected statement AST kind `{other}`"
+        ))),
     }
 }
 
@@ -1181,45 +1120,26 @@ fn run_mcp_eval_subcommand(
                 std::process::exit(0);
             }
             "--base-ndjson" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(
-                        noble_execd::error::E_USAGE,
-                        "--base-ndjson requires PATH",
-                    )
-                })?;
-                base_ndjson_path = Some(std::path::PathBuf::from(v));
-                idx = idx.saturating_add(2);
+                base_ndjson_path = Some(next_arg_path(
+                    raw_args,
+                    &mut idx,
+                    "--base-ndjson requires PATH",
+                )?);
             }
             "--policy-json" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(
-                        noble_execd::error::E_USAGE,
-                        "--policy-json requires PATH",
-                    )
-                })?;
-                policy_json_path = Some(std::path::PathBuf::from(v));
-                idx = idx.saturating_add(2);
+                policy_json_path = Some(next_arg_path(
+                    raw_args,
+                    &mut idx,
+                    "--policy-json requires PATH",
+                )?);
             }
             "--cache-capacity" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(
-                        noble_execd::error::E_USAGE,
-                        "--cache-capacity requires N",
-                    )
-                })?;
-                cache_capacity = v.to_string_lossy().parse::<usize>().map_err(|e| {
-                    noble_execd::error::Failure::new(
-                        noble_execd::error::E_USAGE,
-                        format!("invalid --cache-capacity: {e}"),
-                    )
-                })?;
-                idx = idx.saturating_add(2);
+                cache_capacity = next_arg_parse(raw_args, &mut idx, "--cache-capacity")?;
             }
             other => {
-                return Err(noble_execd::error::Failure::new(
-                    noble_execd::error::E_USAGE,
-                    format!("unknown `noble-exec mcp-eval` argument `{other}`"),
-                ));
+                return Err(usage(format!(
+                    "unknown `noble-exec mcp-eval` argument `{other}`"
+                )));
             }
         }
     }
@@ -1354,16 +1274,20 @@ fn write_json_out_file(
             std::fs::create_dir_all(parent).map_err(|e| {
                 noble_execd::error::Failure::new(
                     noble_execd::error::E_IO,
-                    format!("failed creating output parent dir `{}`: {e}", parent.display()),
+                    format!(
+                        "failed creating output parent dir `{}`: {e}",
+                        parent.display()
+                    ),
                 )
             })?;
         }
     }
     let tmp_name = format!(
         ".{}.tmp-{}",
-        out_path
-            .file_name()
-            .map_or_else(|| "out.json".to_string(), |s| s.to_string_lossy().into_owned()),
+        out_path.file_name().map_or_else(
+            || "out.json".to_string(),
+            |s| s.to_string_lossy().into_owned()
+        ),
         std::process::id()
     );
     let tmp_path = out_path.with_file_name(tmp_name);
@@ -1423,7 +1347,9 @@ fn rsi_cli_x86_module_src(semantics: &str, code_lit: &str, with_theorem: bool) -
     src.push_str(semantics);
     src.push_str(&format!("\ndef x86Code : List UInt8 := {code_lit}\n"));
     if with_theorem {
-        src.push_str("\ntheorem x86_code_returns_zero : x86ZeroRet x86Code = some 0 := by decide\n");
+        src.push_str(
+            "\ntheorem x86_code_returns_zero : x86ZeroRet x86Code = some 0 := by decide\n",
+        );
     }
     src.push_str("\nend NobleCodeBind\n");
     src
@@ -1554,12 +1480,12 @@ struct RsiCliProofKit {
 
 impl RsiCliProofKit {
     fn build_live() -> Result<Self, noble_execd::error::Failure> {
-        use noble_verify_ext::encode_delta_from_text_export;
         use noble_verify_core::lean_kernel_nostd::{
             checkpoint_base_env, derive_delta_meaning_closure_blake3, BaseCheckpointRoots,
             KernelCheckLimits,
         };
         use noble_verify_core::option_b_dag::ByteListLayout;
+        use noble_verify_ext::encode_delta_from_text_export;
 
         let lean_dir = probe_lean_bin_dir()?;
         let tmp = RsiCliTempDir::create("rsi-lean")?;
@@ -1622,9 +1548,9 @@ impl RsiCliProofKit {
             let mut handles = Vec::with_capacity(modules.len());
             for (name, src) in &modules {
                 let lean_dir_ref = &lean_dir;
-                handles.push(scope.spawn(move || {
-                    rsi_cli_compile_lean_module(lean_dir_ref, dir, name, src)
-                }));
+                handles.push(
+                    scope.spawn(move || rsi_cli_compile_lean_module(lean_dir_ref, dir, name, src)),
+                );
             }
             for handle in handles {
                 match handle.join() {
@@ -1660,20 +1586,21 @@ impl RsiCliProofKit {
             )
         })?;
 
-        let encode_delta = |module: &str, roots: &[&str]| -> Result<Vec<u8>, noble_execd::error::Failure> {
-            let txt = rsi_cli_export_lean_roots(&lean_dir, dir, module, roots)?;
-            encode_delta_from_text_export(
-                &txt,
-                checkpoint.base_decl_names(),
-                checkpoint.closure_blake3(),
-            )
-            .map_err(|e| {
-                noble_execd::error::Failure::new(
-                    noble_execd::agent_eval::E_EVAL_REPLAY_FAILED,
-                    format!("encode NLD1 delta for `{module}`: {e}"),
+        let encode_delta =
+            |module: &str, roots: &[&str]| -> Result<Vec<u8>, noble_execd::error::Failure> {
+                let txt = rsi_cli_export_lean_roots(&lean_dir, dir, module, roots)?;
+                encode_delta_from_text_export(
+                    &txt,
+                    checkpoint.base_decl_names(),
+                    checkpoint.closure_blake3(),
                 )
-            })
-        };
+                .map_err(|e| {
+                    noble_execd::error::Failure::new(
+                        noble_execd::agent_eval::E_EVAL_REPLAY_FAILED,
+                        format!("encode NLD1 delta for `{module}`: {e}"),
+                    )
+                })
+            };
 
         let spec_nld1 = encode_delta(
             "CodeBindSpec",
@@ -1730,13 +1657,7 @@ impl RsiCliLmsSigner {
         noble_pcc::pqc_lms::shake256_32(&buf)
     }
 
-    fn chain_step(
-        tree_i: &[u8; 16],
-        q_be: &[u8; 4],
-        i: u16,
-        j: u8,
-        tmp: &[u8; 32],
-    ) -> [u8; 32] {
+    fn chain_step(tree_i: &[u8; 16], q_be: &[u8; 4], i: u16, j: u8, tmp: &[u8; 32]) -> [u8; 32] {
         let mut buf = [0u8; 55];
         buf[0..16].copy_from_slice(tree_i);
         buf[16..20].copy_from_slice(q_be);
@@ -1884,11 +1805,7 @@ impl RsiCliLmsSigner {
         })?;
         let sig = self.sign(q, c, &msg)?;
         let pk = self.public_key()?;
-        Ok(
-            noble_ca_fabric::revocation::SignedPolicyRevocation::from_lms_parts(
-                payload, &pk, &sig,
-            ),
-        )
+        Ok(noble_ca_fabric::revocation::SignedPolicyRevocation::from_lms_parts(payload, &pk, &sig))
     }
 }
 
@@ -1973,9 +1890,7 @@ fn rsi_cli_build_signed_npkg_v3(
 ) -> Result<(Vec<u8>, noble_verify_core::pqc_lms::LmsSignature, usize), noble_execd::error::Failure>
 {
     use noble_verify_core::npkg_core::{NpkgElfKind, NpkgFatLayoutMode};
-    use noble_verify_core::npkg_v3_core::{
-        verify_npkg_v3_structural_bytes,
-    };
+    use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
     use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 
     let mut exec_text = code.to_vec();
@@ -2207,13 +2122,11 @@ fn run_rsi_eval_subcommand(
 ) -> Result<(), noble_execd::error::Failure> {
     use noble_ca_fabric::revocation::PolicyRevocationPayload;
     use noble_execd::agent_eval::{
-        EvalAdmissionPolicy, EvalCapGrant, ParetoCandidateMeta, AGENT_EVAL_CHECKER_ID,
-        E_EVAL_DEV_KEY_FORBIDDEN, E_EVAL_PAYLOAD_TAMPERED, E_EVAL_REVOCATION_SIG_INVALID,
-        E_EVAL_REVOKED,
+        EvalAdmissionPolicy, EvalCapGrant, E_EVAL_DEV_KEY_FORBIDDEN, E_EVAL_PAYLOAD_TAMPERED,
+        E_EVAL_REVOCATION_SIG_INVALID, E_EVAL_REVOKED,
     };
     use noble_execd::rsi_eval_runner::{
-        RsiCandidateEvalRunner, RsiCandidateSubmission, RsiCandidateVerdict,
-        E_RSI_EVAL_SPEC_ID_MISMATCH,
+        RsiCandidateEvalRunner, RsiCandidateVerdict, E_RSI_EVAL_SPEC_ID_MISMATCH,
     };
     use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
     use noble_verify_core::npkg_v3_core::{
@@ -2239,40 +2152,16 @@ fn run_rsi_eval_subcommand(
                 );
                 std::process::exit(0);
             }
-            "--rounds" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(
-                        noble_execd::error::E_USAGE,
-                        "--rounds requires N",
-                    )
-                })?;
-                rounds = v.to_string_lossy().parse::<usize>().map_err(|e| {
-                    noble_execd::error::Failure::new(
-                        noble_execd::error::E_USAGE,
-                        format!("invalid --rounds: {e}"),
-                    )
-                })?;
-                idx = idx.saturating_add(2);
-            }
+            "--rounds" => rounds = next_arg_parse(raw_args, &mut idx, "--rounds")?,
             "--json" => {
                 json_mode = true;
                 idx = idx.saturating_add(1);
             }
-            "--out" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(
-                        noble_execd::error::E_USAGE,
-                        "--out requires FILE",
-                    )
-                })?;
-                out_path = Some(std::path::PathBuf::from(v));
-                idx = idx.saturating_add(2);
-            }
+            "--out" => out_path = Some(next_arg_path(raw_args, &mut idx, "--out requires FILE")?),
             other => {
-                return Err(noble_execd::error::Failure::new(
-                    noble_execd::error::E_USAGE,
-                    format!("unknown `noble-exec rsi-eval` argument `{other}`"),
-                ));
+                return Err(usage(format!(
+                    "unknown `noble-exec rsi-eval` argument `{other}`"
+                )));
             }
         }
     }
@@ -2410,143 +2299,108 @@ fn run_rsi_eval_subcommand(
     let mut runner = RsiCandidateEvalRunner::new(frozen_spec_id).with_revocation_authority(rev_pk);
     let exec = CountingCliRsiExecutor::new();
 
+    fn make_rsi_submission<'a>(
+        label: &str,
+        npkg_bytes: &'a [u8],
+        pubkey: &'a noble_verify_core::pqc_lms::LmsPublicKey,
+        signature: &'a noble_verify_core::pqc_lms::LmsSignature,
+        latency_ns: u64,
+        stack_bound_bytes: u32,
+        target_sem_id: &str,
+    ) -> noble_execd::rsi_eval_runner::RsiCandidateSubmission<'a> {
+        noble_execd::rsi_eval_runner::RsiCandidateSubmission {
+            label: label.to_string(),
+            npkg_bytes,
+            auth: noble_verify_core::npkg_v3_core::NpkgV3Auth::PinnedLmsSignatureV3 {
+                pubkey,
+                signature,
+                custody:
+                    noble_verify_core::npkg_v3_core::ReleaseKeyCustodyProfile::ProductionRelease,
+            },
+            symbol_name: RSI_CLI_KERNEL_SYM,
+            meta: noble_execd::agent_eval::ParetoCandidateMeta {
+                label: label.to_string(),
+                latency_ns,
+                stack_bound_bytes,
+                target_sem_id: target_sem_id.to_string(),
+                checker_id: noble_execd::agent_eval::AGENT_EVAL_CHECKER_ID.to_string(),
+            },
+        }
+    }
+
     let full_batch = [
-        RsiCandidateSubmission {
-            label: "baseline_scalar".to_string(),
-            npkg_bytes: &scalar_pkg,
-            auth: NpkgV3Auth::PinnedLmsSignatureV3 {
-                pubkey: &prod_pk,
-                signature: &scalar_sig,
-                custody: ReleaseKeyCustodyProfile::ProductionRelease,
-            },
-            symbol_name: RSI_CLI_KERNEL_SYM,
-            meta: ParetoCandidateMeta {
-                label: "baseline_scalar".to_string(),
-                latency_ns: 480,
-                stack_bound_bytes: 256,
-                target_sem_id: "x86_64_baseline_sem_v1".to_string(),
-                checker_id: AGENT_EVAL_CHECKER_ID.to_string(),
-            },
-        },
-        RsiCandidateSubmission {
-            label: "attack_1bit_tampered".to_string(),
-            npkg_bytes: &tampered_pkg,
-            auth: NpkgV3Auth::PinnedLmsSignatureV3 {
-                pubkey: &prod_pk,
-                signature: &avx512_sig,
-                custody: ReleaseKeyCustodyProfile::ProductionRelease,
-            },
-            symbol_name: RSI_CLI_KERNEL_SYM,
-            meta: ParetoCandidateMeta {
-                label: "attack_1bit_tampered".to_string(),
-                latency_ns: 1,
-                stack_bound_bytes: 16,
-                target_sem_id: "x86_64_avx512_sem_v1".to_string(),
-                checker_id: AGENT_EVAL_CHECKER_ID.to_string(),
-            },
-        },
-        RsiCandidateSubmission {
-            label: "avx2_superopt".to_string(),
-            npkg_bytes: &avx2_pkg,
-            auth: NpkgV3Auth::PinnedLmsSignatureV3 {
-                pubkey: &prod_pk,
-                signature: &avx2_sig,
-                custody: ReleaseKeyCustodyProfile::ProductionRelease,
-            },
-            symbol_name: RSI_CLI_KERNEL_SYM,
-            meta: ParetoCandidateMeta {
-                label: "avx2_superopt".to_string(),
-                latency_ns: 120,
-                stack_bound_bytes: 192,
-                target_sem_id: "x86_64_avx2_sem_v1".to_string(),
-                checker_id: AGENT_EVAL_CHECKER_ID.to_string(),
-            },
-        },
-        RsiCandidateSubmission {
-            label: "attack_swapped_code".to_string(),
-            npkg_bytes: &swapped_pkg,
-            auth: NpkgV3Auth::PinnedLmsSignatureV3 {
-                pubkey: &prod_pk,
-                signature: &swapped_sig,
-                custody: ReleaseKeyCustodyProfile::ProductionRelease,
-            },
-            symbol_name: RSI_CLI_KERNEL_SYM,
-            meta: ParetoCandidateMeta {
-                label: "attack_swapped_code".to_string(),
-                latency_ns: 1,
-                stack_bound_bytes: 16,
-                target_sem_id: "x86_64_avx2_sem_v1".to_string(),
-                checker_id: AGENT_EVAL_CHECKER_ID.to_string(),
-            },
-        },
-        RsiCandidateSubmission {
-            label: "attack_sabotaged_semantics".to_string(),
-            npkg_bytes: &sabotaged_pkg,
-            auth: NpkgV3Auth::PinnedLmsSignatureV3 {
-                pubkey: &prod_pk,
-                signature: &sabotaged_sig,
-                custody: ReleaseKeyCustodyProfile::ProductionRelease,
-            },
-            symbol_name: RSI_CLI_KERNEL_SYM,
-            meta: ParetoCandidateMeta {
-                label: "attack_sabotaged_semantics".to_string(),
-                latency_ns: 1,
-                stack_bound_bytes: 16,
-                target_sem_id: "x86_64_avx2_sem_v1".to_string(),
-                checker_id: AGENT_EVAL_CHECKER_ID.to_string(),
-            },
-        },
-        RsiCandidateSubmission {
-            label: "attack_wrong_spec_id".to_string(),
-            npkg_bytes: &wrong_spec_pkg,
-            auth: NpkgV3Auth::PinnedLmsSignatureV3 {
-                pubkey: &prod_pk,
-                signature: &wrong_spec_sig,
-                custody: ReleaseKeyCustodyProfile::ProductionRelease,
-            },
-            symbol_name: RSI_CLI_KERNEL_SYM,
-            meta: ParetoCandidateMeta {
-                label: "attack_wrong_spec_id".to_string(),
-                latency_ns: 1,
-                stack_bound_bytes: 16,
-                target_sem_id: "x86_64_avx2_sem_v1".to_string(),
-                checker_id: AGENT_EVAL_CHECKER_ID.to_string(),
-            },
-        },
-        RsiCandidateSubmission {
-            label: "attack_dev_key".to_string(),
-            npkg_bytes: &dev_pkg,
-            auth: NpkgV3Auth::PinnedLmsSignatureV3 {
-                pubkey: &dev_pk,
-                signature: &dev_sig,
-                custody: ReleaseKeyCustodyProfile::ProductionRelease,
-            },
-            symbol_name: RSI_CLI_KERNEL_SYM,
-            meta: ParetoCandidateMeta {
-                label: "attack_dev_key".to_string(),
-                latency_ns: 1,
-                stack_bound_bytes: 16,
-                target_sem_id: "x86_64_avx512_sem_v1".to_string(),
-                checker_id: AGENT_EVAL_CHECKER_ID.to_string(),
-            },
-        },
-        RsiCandidateSubmission {
-            label: "avx512_pareto_winner".to_string(),
-            npkg_bytes: &avx512_pkg,
-            auth: NpkgV3Auth::PinnedLmsSignatureV3 {
-                pubkey: &prod_pk,
-                signature: &avx512_sig,
-                custody: ReleaseKeyCustodyProfile::ProductionRelease,
-            },
-            symbol_name: RSI_CLI_KERNEL_SYM,
-            meta: ParetoCandidateMeta {
-                label: "avx512_pareto_winner".to_string(),
-                latency_ns: 38,
-                stack_bound_bytes: 128,
-                target_sem_id: "x86_64_avx512_sem_v1".to_string(),
-                checker_id: AGENT_EVAL_CHECKER_ID.to_string(),
-            },
-        },
+        make_rsi_submission(
+            "baseline_scalar",
+            &scalar_pkg,
+            &prod_pk,
+            &scalar_sig,
+            480,
+            256,
+            "x86_64_baseline_sem_v1",
+        ),
+        make_rsi_submission(
+            "attack_1bit_tampered",
+            &tampered_pkg,
+            &prod_pk,
+            &avx512_sig,
+            1,
+            16,
+            "x86_64_avx512_sem_v1",
+        ),
+        make_rsi_submission(
+            "avx2_superopt",
+            &avx2_pkg,
+            &prod_pk,
+            &avx2_sig,
+            120,
+            192,
+            "x86_64_avx2_sem_v1",
+        ),
+        make_rsi_submission(
+            "attack_swapped_code",
+            &swapped_pkg,
+            &prod_pk,
+            &swapped_sig,
+            1,
+            16,
+            "x86_64_avx2_sem_v1",
+        ),
+        make_rsi_submission(
+            "attack_sabotaged_semantics",
+            &sabotaged_pkg,
+            &prod_pk,
+            &sabotaged_sig,
+            1,
+            16,
+            "x86_64_avx2_sem_v1",
+        ),
+        make_rsi_submission(
+            "attack_wrong_spec_id",
+            &wrong_spec_pkg,
+            &prod_pk,
+            &wrong_spec_sig,
+            1,
+            16,
+            "x86_64_avx2_sem_v1",
+        ),
+        make_rsi_submission(
+            "attack_dev_key",
+            &dev_pkg,
+            &dev_pk,
+            &dev_sig,
+            1,
+            16,
+            "x86_64_avx512_sem_v1",
+        ),
+        make_rsi_submission(
+            "avx512_pareto_winner",
+            &avx512_pkg,
+            &prod_pk,
+            &avx512_sig,
+            38,
+            128,
+            "x86_64_avx512_sem_v1",
+        ),
     ];
 
     let tournament_report = runner.evaluate_batch_with_executor(
@@ -2636,57 +2490,33 @@ fn run_rsi_eval_subcommand(
 
     // Rounds 2..=rounds: warm tournament rounds verifying memoization & stable Pareto winner!
     let warm_batch = [
-        RsiCandidateSubmission {
-            label: "baseline_scalar".to_string(),
-            npkg_bytes: &scalar_pkg,
-            auth: NpkgV3Auth::PinnedLmsSignatureV3 {
-                pubkey: &prod_pk,
-                signature: &scalar_sig,
-                custody: ReleaseKeyCustodyProfile::ProductionRelease,
-            },
-            symbol_name: RSI_CLI_KERNEL_SYM,
-            meta: ParetoCandidateMeta {
-                label: "baseline_scalar".to_string(),
-                latency_ns: 480,
-                stack_bound_bytes: 256,
-                target_sem_id: "x86_64_baseline_sem_v1".to_string(),
-                checker_id: AGENT_EVAL_CHECKER_ID.to_string(),
-            },
-        },
-        RsiCandidateSubmission {
-            label: "avx2_superopt".to_string(),
-            npkg_bytes: &avx2_pkg,
-            auth: NpkgV3Auth::PinnedLmsSignatureV3 {
-                pubkey: &prod_pk,
-                signature: &avx2_sig,
-                custody: ReleaseKeyCustodyProfile::ProductionRelease,
-            },
-            symbol_name: RSI_CLI_KERNEL_SYM,
-            meta: ParetoCandidateMeta {
-                label: "avx2_superopt".to_string(),
-                latency_ns: 120,
-                stack_bound_bytes: 192,
-                target_sem_id: "x86_64_avx2_sem_v1".to_string(),
-                checker_id: AGENT_EVAL_CHECKER_ID.to_string(),
-            },
-        },
-        RsiCandidateSubmission {
-            label: "avx512_pareto_winner".to_string(),
-            npkg_bytes: &avx512_pkg,
-            auth: NpkgV3Auth::PinnedLmsSignatureV3 {
-                pubkey: &prod_pk,
-                signature: &avx512_sig,
-                custody: ReleaseKeyCustodyProfile::ProductionRelease,
-            },
-            symbol_name: RSI_CLI_KERNEL_SYM,
-            meta: ParetoCandidateMeta {
-                label: "avx512_pareto_winner".to_string(),
-                latency_ns: 38,
-                stack_bound_bytes: 128,
-                target_sem_id: "x86_64_avx512_sem_v1".to_string(),
-                checker_id: AGENT_EVAL_CHECKER_ID.to_string(),
-            },
-        },
+        make_rsi_submission(
+            "baseline_scalar",
+            &scalar_pkg,
+            &prod_pk,
+            &scalar_sig,
+            480,
+            256,
+            "x86_64_baseline_sem_v1",
+        ),
+        make_rsi_submission(
+            "avx2_superopt",
+            &avx2_pkg,
+            &prod_pk,
+            &avx2_sig,
+            120,
+            192,
+            "x86_64_avx2_sem_v1",
+        ),
+        make_rsi_submission(
+            "avx512_pareto_winner",
+            &avx512_pkg,
+            &prod_pk,
+            &avx512_sig,
+            38,
+            128,
+            "x86_64_avx512_sem_v1",
+        ),
     ];
     for r in 2..=rounds {
         let rep = runner.evaluate_batch_with_executor(
@@ -2820,19 +2650,15 @@ fn run_rsi_eval_subcommand(
     let applied = runner.apply_signed_revocation(&valid_rev)?;
 
     let calls_before_retry = exec.calls();
-    let retry_batch = [RsiCandidateSubmission {
-        label: "revoked_avx512_retry".to_string(),
-        npkg_bytes: &avx512_pkg,
-        auth: avx512_auth,
-        symbol_name: RSI_CLI_KERNEL_SYM,
-        meta: ParetoCandidateMeta {
-            label: "revoked_avx512_retry".to_string(),
-            latency_ns: 38,
-            stack_bound_bytes: 128,
-            target_sem_id: "x86_64_avx512_sem_v1".to_string(),
-            checker_id: AGENT_EVAL_CHECKER_ID.to_string(),
-        },
-    }];
+    let retry_batch = [make_rsi_submission(
+        "revoked_avx512_retry",
+        &avx512_pkg,
+        &prod_pk,
+        &avx512_sig,
+        38,
+        128,
+        "x86_64_avx512_sem_v1",
+    )];
     let retry_report = runner.evaluate_batch_with_executor(
         &retry_batch,
         &kit.checkpoint,
@@ -2907,7 +2733,10 @@ fn run_rsi_eval_subcommand(
         Err(err) => {
             return Err(noble_execd::error::Failure::new(
                 noble_execd::error::E_PROTOCOL,
-                format!("expected `{E_EVAL_REVOKED}` when all revoked, got `{}`", err.code()),
+                format!(
+                    "expected `{E_EVAL_REVOKED}` when all revoked, got `{}`",
+                    err.code()
+                ),
             ));
         }
         Ok(_) => {
@@ -3063,7 +2892,11 @@ fn compute_snapshot_probe_blake3(p: &SnapshotCloneProbeReceipt) -> String {
     h.update(SNAPSHOT_PROBE_CLI_DOMAIN.as_bytes());
     h.update(&[0u8]);
     h.update(schema.as_bytes());
-    h.update(&[0u8, u8::from(*non_destructive), u8::from(*host_vms_disturbed)]);
+    h.update(&[
+        0u8,
+        u8::from(*non_destructive),
+        u8::from(*host_vms_disturbed),
+    ]);
     h.update(snapshot_bench_schema.as_bytes());
     h.update(&[0u8]);
     h.update(snapshot_manifest_domain.as_bytes());
@@ -3157,21 +2990,11 @@ fn run_snapshot_clone_probe_subcommand(
                 json_mode = true;
                 idx = idx.saturating_add(1);
             }
-            "--out" => {
-                let v = raw_args.get(idx.saturating_add(1)).ok_or_else(|| {
-                    noble_execd::error::Failure::new(
-                        noble_execd::error::E_USAGE,
-                        "--out requires FILE",
-                    )
-                })?;
-                out_path = Some(std::path::PathBuf::from(v));
-                idx = idx.saturating_add(2);
-            }
+            "--out" => out_path = Some(next_arg_path(raw_args, &mut idx, "--out requires FILE")?),
             other => {
-                return Err(noble_execd::error::Failure::new(
-                    noble_execd::error::E_USAGE,
-                    format!("unknown `noble-exec snapshot-clone-probe` argument `{other}`"),
-                ));
+                return Err(usage(format!(
+                    "unknown `noble-exec snapshot-clone-probe` argument `{other}`"
+                )));
             }
         }
     }
@@ -3192,7 +3015,9 @@ fn run_snapshot_clone_probe_subcommand(
     let orphan_pid_check_clean = verify_zero_orphan_pids(&[]).is_ok();
 
     let fail_closed_error_codes = vec![
-        SnapshotCloneError::CloudHypervisorNotFound.code().to_string(),
+        SnapshotCloneError::CloudHypervisorNotFound
+            .code()
+            .to_string(),
         SnapshotCloneError::SnapshotTamper {
             file_name: SNAPSHOT_FILE_MEMORY_RANGES.to_string(),
             expected_blake3: String::new(),
@@ -3308,10 +3133,8 @@ fn run() -> Result<(), noble_execd::error::Failure> {
 
     // Execute directly via the already-verified read-only file descriptor (`/proc/self/fd/<fd>`)
     // so there is ZERO TOCTOU window between BLAKE3 digest verification and `execve` (zero `unsafe`).
-    let fd_exec_path = std::path::PathBuf::from(format!(
-        "/proc/self/fd/{}",
-        verified_exec.file.as_raw_fd()
-    ));
+    let fd_exec_path =
+        std::path::PathBuf::from(format!("/proc/self/fd/{}", verified_exec.file.as_raw_fd()));
     let mut cmd = std::process::Command::new(&fd_exec_path);
     cmd.arg0(&verified_exec.canonical_path);
     cmd.args(&inv.forwarded_args);
@@ -3330,4 +3153,3 @@ fn main() {
         std::process::exit(EXIT_DENIED);
     }
 }
-
