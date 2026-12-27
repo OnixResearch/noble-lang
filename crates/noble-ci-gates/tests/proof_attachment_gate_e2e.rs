@@ -4,9 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use noble_ci_gates::proof_attachment_gate::{
-    check_proof_attachment, check_proof_attachment_with_ledger,
-    is_verified_verus_witness_in_file, MigratedTestProofEntry, ProofKind, UnitTestProofLedger,
-    UNIT_TEST_PROOF_LEDGER_SCHEMA,
+    check_proof_attachment, check_proof_attachment_with_ledger, is_verified_verus_witness_in_file,
+    MigratedTestProofEntry, ProofKind, UnitTestProofLedger, UNIT_TEST_PROOF_LEDGER_SCHEMA,
+};
+use noble_ci_gates::source_strip::{
+    mask_lean_noncode, mask_rust_noncode, strip_comments, CommentSyntax, StringMaskMode,
 };
 use noble_ci_gates::tcb_rule_ledger::{symbol_exists_in_file, test_exists_in_file};
 use noble_ci_gates::{create_private_temp_dir, find_repo_root, remove_dir_all_checked};
@@ -112,7 +114,8 @@ fn make_base_fixture(prefix: &str) -> (TempWorkspace, UnitTestProofLedger) {
 fn positive_real_repo_passes_with_ratchet_core_attached() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let repo_root = find_repo_root(manifest_dir).expect("locate repo root");
-    let report = check_proof_attachment(&repo_root).expect("run proof-attachment gate on real repo");
+    let report =
+        check_proof_attachment(&repo_root).expect("run proof-attachment gate on real repo");
     assert!(
         report.is_clean(),
         "real repo proof-attachment gate must pass cleanly, got findings: {:?}",
@@ -409,7 +412,11 @@ fn tcb_rule_ledger_accepts_clean_verus_witness_and_rejects_cheated_or_plain_fn()
 
     // Plain non-#[test] non-Verus helper MUST STILL be rejected!
     let plain_rs = "pub fn not_a_test() { assert_eq!(1, 1); }\n";
-    assert!(!test_exists_in_file("crates/foo/src/lib.rs", plain_rs, "not_a_test"));
+    assert!(!test_exists_in_file(
+        "crates/foo/src/lib.rs",
+        plain_rs,
+        "not_a_test"
+    ));
 
     // Cheated Verus witness containing `assume(...)` MUST be rejected!
     let cheated_rs = r#"
@@ -616,5 +623,325 @@ pub fn enforce_limit(x: u64, limit: u64) -> bool {
         rep_ok.is_clean(),
         "control-flow-enforced Verus call should pass, got: {:?}",
         rep_ok.findings
+    );
+}
+
+fn make_lean_fixture(prefix: &str, lean_src: &str, theorem_name: &str) -> (TempWorkspace, PathBuf) {
+    let ws = TempWorkspace::new(prefix);
+    ws.write("crates/demo-core/src/lib.rs", CLEAN_VERUS_CORE_RS);
+    let lean_rel = "verification/gpu-lower/proofs/AuditRegression.lean";
+    ws.write(lean_rel, lean_src);
+    let ledger = UnitTestProofLedger {
+        schema: UNIT_TEST_PROOF_LEDGER_SCHEMA.to_string(),
+        max_src_unit_tests: 0,
+        verus_crates: vec!["crates/demo-core".to_string()],
+        entries: vec![MigratedTestProofEntry {
+            original_crate: "demo-lean".to_string(),
+            original_file: "crates/demo-lean/src/lib.rs".to_string(),
+            original_test_name: "lean_anticheat_regression".to_string(),
+            proof_kind: ProofKind::LeanTripleKernel,
+            verus_file: None,
+            verus_witness_file: None,
+            verus_prod_fns: vec![],
+            verus_witness_fns: vec![],
+            prod_caller_files: vec![],
+            lean_file: Some(lean_rel.to_string()),
+            lean_theorems: vec![theorem_name.to_string()],
+            io_integration_file: None,
+            io_integration_test: None,
+        }],
+    };
+    let ledger_path = ws.write_ledger(&ledger);
+    (ws, ledger_path)
+}
+
+#[test]
+fn p1_5_lean_char_literal_quote_cannot_hide_cheat_from_proof_attachment_gate() {
+    let cases = [
+        (
+            "double_quote_char_axiom",
+            r#"
+def q1 : Char := '"'
+axiom bypass_proof : False
+def q2 : Char := '"'
+theorem clean_thm : 1 = 1 := rfl
+"#,
+            "axiom",
+        ),
+        (
+            "double_quote_char_sorry",
+            r#"
+def q1 : Char := '"'
+theorem clean_thm : 1 = 1 := by sorry
+def q2 : Char := '"'
+"#,
+            "sorry",
+        ),
+        (
+            "double_quote_char_native_decide",
+            r#"
+def q1 : Char := '"'
+theorem clean_thm : 1 = 1 := by native_decide
+def q2 : Char := '"'
+"#,
+            "native_decide",
+        ),
+        (
+            "escaped_single_quote_char_axiom",
+            r#"
+def q1 : Char := '\''
+axiom bypass_escaped_char : False
+def q2 : Char := '\''
+theorem clean_thm : 1 = 1 := rfl
+"#,
+            "axiom",
+        ),
+    ];
+
+    for (label, lean_src, expected_tok) in cases {
+        let (ws, lp) = make_lean_fixture(
+            &format!("proof-gate-p1-5-char-{label}"),
+            lean_src,
+            "clean_thm",
+        );
+        let rep = check_proof_attachment_with_ledger(&ws.root, &lp).expect("evaluate lean char");
+        assert!(!rep.is_clean(), "{label} must fail closed");
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.code == "E_PROOF_CHEAT_DETECTED" && f.detail.contains(expected_tok)),
+            "expected E_PROOF_CHEAT_DETECTED mentioning `{expected_tok}` for {label}, got: {:?}",
+            rep.findings
+        );
+    }
+
+    // Positive control: clean Lean proof using `'"'` and `'\''` passes cleanly.
+    let (ws_ok, lp_ok) = make_lean_fixture(
+        "proof-gate-p1-5-char-pos",
+        r#"
+def q1 : Char := '"'
+def q2 : Char := '\''
+theorem clean_thm : 1 = 1 := rfl
+"#,
+        "clean_thm",
+    );
+    let rep_ok = check_proof_attachment_with_ledger(&ws_ok.root, &lp_ok).expect("evaluate ok");
+    assert!(
+        rep_ok.is_clean(),
+        "clean Lean char literals must pass, got: {:?}",
+        rep_ok.findings
+    );
+}
+
+#[test]
+fn p1_5_lean_raw_string_cannot_hide_cheat_from_proof_attachment_gate() {
+    let cases = [
+        (
+            "raw_backslash_quote_axiom",
+            "def s := r#\"\\\"#\naxiom bypass_raw : False\ntheorem clean_thm : 1 = 1 := rfl\n",
+            "axiom",
+        ),
+        (
+            "raw_escaped_quote_axiom",
+            "def s := r#\"\\\"\"#\naxiom bypass_raw : False\ntheorem clean_thm : 1 = 1 := rfl\n",
+            "axiom",
+        ),
+        (
+            "raw_embedded_quote_sorry",
+            "def s := r#\"a\"b\"#\ntheorem clean_thm : 1 = 1 := by sorry\n",
+            "sorry",
+        ),
+    ];
+
+    for (label, lean_src, expected_tok) in cases {
+        let (ws, lp) = make_lean_fixture(
+            &format!("proof-gate-p1-5-raw-{label}"),
+            lean_src,
+            "clean_thm",
+        );
+        let rep = check_proof_attachment_with_ledger(&ws.root, &lp).expect("evaluate lean raw");
+        assert!(!rep.is_clean(), "{label} must fail closed");
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.code == "E_PROOF_CHEAT_DETECTED" && f.detail.contains(expected_tok)),
+            "expected E_PROOF_CHEAT_DETECTED mentioning `{expected_tok}` for {label}, got: {:?}",
+            rep.findings
+        );
+    }
+
+    // Positive control: forbidden words strictly inside a Lean raw string are masked.
+    let (ws_ok, lp_ok) = make_lean_fixture(
+        "proof-gate-p1-5-raw-pos",
+        "def s := r#\"axiom sorry native_decide\"#\ntheorem clean_thm : 1 = 1 := rfl\n",
+        "clean_thm",
+    );
+    let rep_ok = check_proof_attachment_with_ledger(&ws_ok.root, &lp_ok).expect("evaluate ok");
+    assert!(
+        rep_ok.is_clean(),
+        "forbidden words inside Lean raw string literal should not false-positive, got: {:?}",
+        rep_ok.findings
+    );
+}
+
+#[test]
+fn p1_5_lean_interpolated_string_exposes_live_code_to_proof_attachment_gate() {
+    let cases = [
+        (
+            "s_interp_sorry",
+            r#"
+def msg : String := s!"value = {sorry}"
+theorem clean_thm : 1 = 1 := rfl
+"#,
+            "sorry",
+        ),
+        (
+            "m_interp_native_decide",
+            r#"
+def msg : String := m!"proof = {by native_decide}"
+theorem clean_thm : 1 = 1 := rfl
+"#,
+            "native_decide",
+        ),
+        (
+            "nested_interp_and_delims_sorry",
+            "def msg : String := s!\"outer {let _ := \"}\"; let _ := '}'; let _ := r#\"}\"\"#; /- } -/ s!\"inner {sorry}\"}\"\ntheorem clean_thm : 1 = 1 := rfl\n",
+            "sorry",
+        ),
+    ];
+
+    for (label, lean_src, expected_tok) in cases {
+        let (ws, lp) = make_lean_fixture(
+            &format!("proof-gate-p1-5-interp-{label}"),
+            lean_src,
+            "clean_thm",
+        );
+        let rep = check_proof_attachment_with_ledger(&ws.root, &lp).expect("evaluate lean interp");
+        assert!(!rep.is_clean(), "{label} must fail closed");
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.code == "E_PROOF_CHEAT_DETECTED" && f.detail.contains(expected_tok)),
+            "expected E_PROOF_CHEAT_DETECTED mentioning `{expected_tok}` for {label}, got: {:?}",
+            rep.findings
+        );
+    }
+
+    // Positive control: `sorry` in literal text, escaped `\{sorry}`, or nested `"sorry"` passes.
+    let (ws_ok, lp_ok) = make_lean_fixture(
+        "proof-gate-p1-5-interp-pos",
+        r#"
+def msg (x : Nat) : String := s!"sorry in text, escaped \{sorry}, nested {"sorry"}: {x + 1}"
+theorem clean_thm : 1 = 1 := rfl
+"#,
+        "clean_thm",
+    );
+    let rep_ok = check_proof_attachment_with_ledger(&ws_ok.root, &lp_ok).expect("evaluate ok");
+    assert!(
+        rep_ok.is_clean(),
+        "clean Lean interpolated string must pass, got: {:?}",
+        rep_ok.findings
+    );
+}
+
+#[test]
+fn p2_6_mask_rust_noncode_preserves_code_after_byte_char_and_raw_c_strings() {
+    let byte_quote_src = "let q = b'\"';\nlet keep_after_bquote = 1;\n";
+    let byte_quote_masked = mask_rust_noncode(byte_quote_src);
+    assert_eq!(byte_quote_masked.len(), byte_quote_src.len());
+    assert!(
+        byte_quote_masked.contains("let keep_after_bquote = 1;"),
+        "b'\"' must not desync Rust lexer: `{byte_quote_masked}`"
+    );
+
+    let byte_esc_src = "let q = b'\\'';\nlet keep_after_besc = 2;\n";
+    let byte_esc_masked = mask_rust_noncode(byte_esc_src);
+    assert_eq!(byte_esc_masked.len(), byte_esc_src.len());
+    assert!(
+        byte_esc_masked.contains("let keep_after_besc = 2;"),
+        "b'\\'' must not desync Rust lexer: `{byte_esc_masked}`"
+    );
+
+    let raw_c_cases = [
+        (
+            "cr_hash_backslash",
+            "let c = cr#\"\\\"#;\nlet keep_after_cr1 = 3;\n",
+            "let keep_after_cr1 = 3;",
+        ),
+        (
+            "cr_hash_escaped_quote",
+            "let c = cr#\"\\\"\"#;\nlet keep_after_cr2 = 4;\n",
+            "let keep_after_cr2 = 4;",
+        ),
+        (
+            "cr_no_hash",
+            "let c = cr\"hello\\\";\nlet keep_after_cr0 = 5;\n",
+            "let keep_after_cr0 = 5;",
+        ),
+    ];
+
+    for (label, src, expected) in raw_c_cases {
+        let masked = mask_rust_noncode(src);
+        assert_eq!(masked.len(), src.len(), "{label}: byte length must match");
+        assert!(
+            masked.contains(expected),
+            "{label}: `{expected}` must survive masking, got: `{masked}`"
+        );
+        let stripped = strip_comments(src, CommentSyntax::Rust, StringMaskMode::MaskKeepQuotes);
+        assert_eq!(
+            stripped.len(),
+            src.len(),
+            "{label}: stripped length must match"
+        );
+        assert!(
+            stripped.contains(expected),
+            "{label}: `{expected}` must survive strip_comments, got: `{stripped}`"
+        );
+    }
+}
+
+#[test]
+fn p2_7_mask_lean_noncode_unclosed_guillemet_with_trailing_utf8_preserves_prefix() {
+    let src = "def x := 1\n«abcé";
+    let masked = mask_lean_noncode(src);
+    assert_eq!(masked.len(), src.len());
+    assert!(
+        !masked.is_empty(),
+        "unclosed Lean guillemet with trailing multi-byte UTF-8 must never wipe file to empty"
+    );
+    assert!(
+        masked.starts_with("def x := 1\n"),
+        "prefix before unclosed guillemet must be preserved, got: `{masked}`"
+    );
+    assert!(
+        masked["def x := 1\n".len()..].bytes().all(|b| b == b' '),
+        "unclosed guillemet tail should be masked to spaces, got: `{masked}`"
+    );
+
+    // Closed guillemet and multi-byte Lean math symbols (`×`, `≤`, `∀`, `α'`) stay intact.
+    let closed_src = "def x (α' : Nat × Nat) : Prop := ∀ n, n ≤ α'.1\n«abcé»\ndef y := 2";
+    let closed_masked = mask_lean_noncode(closed_src);
+    assert_eq!(closed_masked.len(), closed_src.len());
+    assert!(closed_masked.contains("def x (α' : Nat × Nat) : Prop := ∀ n, n ≤ α'.1"));
+    assert!(closed_masked.contains("def y := 2"));
+
+    // End-to-end: unclosed guillemet + trailing UTF-8 cannot wipe `axiom` from proof_attachment_gate.
+    let (ws, lp) = make_lean_fixture(
+        "proof-gate-p2-7-unclosed-guillemet",
+        "axiom wipe_bypass : False\ntheorem clean_thm : 1 = 1 := rfl\n«abcé",
+        "clean_thm",
+    );
+    let rep =
+        check_proof_attachment_with_ledger(&ws.root, &lp).expect("evaluate unclosed guillemet");
+    assert!(
+        !rep.is_clean(),
+        "unclosed guillemet must not wipe axiom finding"
+    );
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.code == "E_PROOF_CHEAT_DETECTED" && f.detail.contains("axiom")),
+        "expected E_PROOF_CHEAT_DETECTED for axiom before unclosed guillemet, got: {:?}",
+        rep.findings
     );
 }

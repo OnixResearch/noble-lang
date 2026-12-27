@@ -4,24 +4,36 @@
 //! Consolidates comment and string/literal masking across `lap_constructor_audit`,
 //! `lean_dup_check`, `route_coverage`, `proof_attachment_gate`, and `full_parser_refinement`.
 
-/// Language comment syntax handled by [`strip_comments`].
+/// Language comment and literal syntax handled by [`strip_comments`] and [`mask_noncode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommentSyntax {
-    /// Rust `//` line comments and nested `/* ... */` block comments.
+    /// Rust `//` line comments, nested `/* ... */` block comments, char/byte-char literals,
+    /// and raw/byte-raw/C-raw string literals.
     Rust,
-    /// Lean `--` line comments and nested `/- ... -/` block comments.
+    /// Lean `--` line comments, nested `/- ... -/` block comments, char literals, `r#"..."#`
+    /// raw strings, guillemet identifiers `«...»`, and interpolated strings (`s!"..."`, `m!"..."`).
     Lean,
 }
 
-/// How double-quoted string literals are handled by [`strip_comments`].
+/// How string, raw-string, and character literals are handled by [`strip_comments`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StringMaskMode {
-    /// Leave string literal contents untouched (while still ignoring comment tokens inside them).
+    /// Leave literal contents untouched (while stripping comments outside literals and inside
+    /// Lean `{...}` interpolation expressions, and skipping comment tokens inside literals).
     Preserve,
-    /// Replace string literal contents with spaces (preserving `\n`) and keep the `"` delimiters.
+    /// Replace literal contents with spaces (preserving `\n`) while keeping outer delimiters
+    /// and keeping live Lean `{...}` interpolation expressions unmasked.
     MaskKeepQuotes,
-    /// Replace the entire string literal including `"` delimiters with spaces (preserving `\n`).
+    /// Replace entire string/raw-string/char literals (and Lean guillemet identifiers) with
+    /// spaces (preserving `\n`), while keeping live Lean `{...}` interpolation expressions
+    /// unmasked and recursively processed.
     MaskAll,
+}
+
+struct RawStringSpan {
+    open_quote: usize,
+    close_quote: Option<usize>,
+    end: usize,
 }
 
 fn syntax_delims(syntax: CommentSyntax) -> ([u8; 2], [u8; 2], [u8; 2]) {
@@ -29,112 +41,6 @@ fn syntax_delims(syntax: CommentSyntax) -> ([u8; 2], [u8; 2], [u8; 2]) {
         CommentSyntax::Rust => (*b"//", *b"/*", *b"*/"),
         CommentSyntax::Lean => (*b"--", *b"/-", *b"-/"),
     }
-}
-
-fn push_utf8_char(src: &str, i: usize, out: &mut String) -> usize {
-    let ch = src[i..].chars().next().unwrap_or(' ');
-    out.push(ch);
-    i + ch.len_utf8()
-}
-
-/// Strip line and nested block comments for `syntax`, preserving newline positions so line numbers
-/// remain exact.
-pub fn strip_comments(src: &str, syntax: CommentSyntax, strings: StringMaskMode) -> String {
-    let (line_delim, block_open, block_close) = syntax_delims(syntax);
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
-    let mut block_depth = 0usize;
-    let mut in_string = false;
-
-    while i < len {
-        let b = bytes[i];
-        let next = if i + 1 < len {
-            Some(bytes[i + 1])
-        } else {
-            None
-        };
-        if block_depth > 0 {
-            if b == block_open[0] && next == Some(block_open[1]) {
-                block_depth += 1;
-                out.push_str("  ");
-                i += 2;
-            } else if b == block_close[0] && next == Some(block_close[1]) {
-                block_depth -= 1;
-                out.push_str("  ");
-                i += 2;
-            } else {
-                out.push(if b == b'\n' { '\n' } else { ' ' });
-                i += 1;
-            }
-            continue;
-        }
-        if in_string {
-            if b == b'\\' && next.is_some() {
-                let nb = bytes[i + 1];
-                match strings {
-                    StringMaskMode::Preserve => {
-                        out.push('\\');
-                        if nb.is_ascii() {
-                            out.push(char::from(nb));
-                            i += 2;
-                        } else {
-                            i = push_utf8_char(src, i + 1, &mut out);
-                        }
-                    }
-                    StringMaskMode::MaskKeepQuotes | StringMaskMode::MaskAll => {
-                        out.push(' ');
-                        out.push(if nb == b'\n' { '\n' } else { ' ' });
-                        i += 2;
-                    }
-                }
-            } else if b == b'"' {
-                in_string = false;
-                out.push(if strings == StringMaskMode::MaskAll {
-                    ' '
-                } else {
-                    '"'
-                });
-                i += 1;
-            } else if strings == StringMaskMode::Preserve {
-                if b.is_ascii() {
-                    out.push(char::from(b));
-                    i += 1;
-                } else {
-                    i = push_utf8_char(src, i, &mut out);
-                }
-            } else {
-                out.push(if b == b'\n' { '\n' } else { ' ' });
-                i += 1;
-            }
-            continue;
-        }
-        if b == block_open[0] && next == Some(block_open[1]) {
-            block_depth = 1;
-            out.push_str("  ");
-            i += 2;
-        } else if b == line_delim[0] && next == Some(line_delim[1]) {
-            while i < len && bytes[i] != b'\n' {
-                out.push(' ');
-                i += 1;
-            }
-        } else if b == b'"' {
-            in_string = true;
-            out.push(if strings == StringMaskMode::MaskAll {
-                ' '
-            } else {
-                '"'
-            });
-            i += 1;
-        } else if b.is_ascii() {
-            out.push(char::from(b));
-            i += 1;
-        } else {
-            i = push_utf8_char(src, i, &mut out);
-        }
-    }
-    out
 }
 
 fn mask_range(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -145,6 +51,26 @@ fn mask_range(out: &mut Vec<u8>, bytes: &[u8]) {
 
 fn is_ascii_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn has_preceding_ident_char(src: &str, start: usize) -> bool {
+    if start == 0 || !src.is_char_boundary(start) {
+        return false;
+    }
+    let prev = src.as_bytes()[start - 1];
+    if prev.is_ascii() {
+        is_ascii_ident_byte(prev)
+    } else {
+        src[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    }
+}
+
+fn is_rust_byte_prefix(src: &str, start: usize) -> bool {
+    let b = src.as_bytes();
+    start >= 1 && b[start - 1] == b'b' && !has_preceding_ident_char(src, start - 1)
 }
 
 fn skip_line_comment(b: &[u8], mut i: usize) -> usize {
@@ -173,26 +99,36 @@ fn skip_nested_block_comment(b: &[u8], mut i: usize, open: [u8; 2], close: [u8; 
     i
 }
 
-fn scan_raw_string_end(b: &[u8], start: usize, allow_byte_prefix: bool) -> Option<usize> {
+fn scan_raw_string(src: &str, start: usize, allow_byte_prefix: bool) -> Option<RawStringSpan> {
+    let b = src.as_bytes();
     let n = b.len();
-    if start > 0 && is_ascii_ident_byte(b[start - 1]) {
-        return None;
-    }
     let mut k = if b[start] == b'r' {
         start + 1
-    } else if allow_byte_prefix && b[start] == b'b' && start + 1 < n && b[start + 1] == b'r' {
+    } else if allow_byte_prefix
+        && (b[start] == b'b' || b[start] == b'c')
+        && start + 1 < n
+        && b[start + 1] == b'r'
+    {
         start + 2
     } else {
         return None;
     };
+    if has_preceding_ident_char(src, start) {
+        return None;
+    }
     let mut hashes = 0usize;
     while k < n && b[k] == b'#' {
         hashes += 1;
         k += 1;
     }
+    // Lean 4 raw string literals always require at least one `#` (`r#"..."#`).
+    if !allow_byte_prefix && hashes == 0 {
+        return None;
+    }
     if k >= n || b[k] != b'"' {
         return None;
     }
+    let open_quote = k;
     k += 1;
     while k < n {
         if b[k] == b'"' {
@@ -201,24 +137,43 @@ fn scan_raw_string_end(b: &[u8], start: usize, allow_byte_prefix: bool) -> Optio
                 matched += 1;
             }
             if matched == hashes {
-                return Some(k + 1 + matched);
+                return Some(RawStringSpan {
+                    open_quote,
+                    close_quote: Some(k),
+                    end: k + 1 + matched,
+                });
             }
         }
         k += 1;
     }
-    Some(n)
+    Some(RawStringSpan {
+        open_quote,
+        close_quote: None,
+        end: n,
+    })
 }
 
-fn scan_char_literal_end(src: &str, start: usize) -> Option<usize> {
+fn scan_char_literal_end(src: &str, start: usize, allow_byte_prefix: bool) -> Option<usize> {
     let b = src.as_bytes();
     let n = b.len();
-    if b[start] != b'\'' || (start > 0 && is_ascii_ident_byte(b[start - 1])) {
+    if b[start] != b'\'' {
+        return None;
+    }
+    if has_preceding_ident_char(src, start)
+        && !(allow_byte_prefix && is_rust_byte_prefix(src, start))
+    {
         return None;
     }
     let mut k = start + 1;
     if k < n && b[k] == b'\\' {
         k += 1;
-        let mut steps = 0usize;
+        if k >= n || b[k] == b'\n' {
+            return None;
+        }
+        // Consume the first escaped byte unconditionally so `'\''` and `'\\'`
+        // do not terminate early on the escaped delimiter itself.
+        k += 1;
+        let mut steps = 1usize;
         while k < n && b[k] != b'\n' && b[k] != b'\'' && steps < 12 {
             k += 1;
             steps += 1;
@@ -235,65 +190,144 @@ fn scan_char_literal_end(src: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn skip_lean_string(b: &[u8], mut i: usize, interpolated: bool) -> usize {
+fn skip_regular_string(b: &[u8], start: usize) -> (bool, usize) {
     let n = b.len();
-    i += 1;
+    let mut i = start + 1;
     while i < n {
         if b[i] == b'\\' {
             i = (i + 2).min(n);
             continue;
         }
         if b[i] == b'"' {
-            return i + 1;
-        }
-        if interpolated && b[i] == b'{' {
-            i = skip_lean_expr(b, i + 1);
-            continue;
+            return (true, i + 1);
         }
         i += 1;
     }
-    n
+    (false, n)
 }
 
-fn skip_lean_expr(b: &[u8], mut i: usize) -> usize {
+fn skip_lean_guillemet(b: &[u8], start: usize) -> usize {
     let n = b.len();
-    let mut depth = 1usize;
-    while i < n && depth > 0 {
-        match b[i] {
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                i += 1;
-            }
-            b'/' if i + 1 < n && b[i + 1] == b'-' => {
-                i = skip_nested_block_comment(b, i, *b"/-", *b"-/");
-            }
-            b'-' if i + 1 < n && b[i + 1] == b'-' => {
-                i = skip_line_comment(b, i);
-            }
-            b'"' => {
-                let interpolated = i >= 2 && b[i - 1] == b'!' && is_ascii_ident_byte(b[i - 2]);
-                i = skip_lean_string(b, i, interpolated);
-            }
-            _ => i += 1,
+    let mut i = start + 2;
+    let mut closed = false;
+    while i + 1 < n {
+        if b[i] == 0xC2 && b[i + 1] == 0xBB {
+            i += 2;
+            closed = true;
+            break;
         }
+        i += 1;
+    }
+    if !closed {
+        i = n;
     }
     i
 }
 
-/// Replace comments, string/raw-string/char literals (and Lean guillemet identifiers)
-/// with spaces while preserving byte length and newlines so byte offsets remain aligned.
-pub fn mask_noncode(src: &str, syntax: CommentSyntax) -> String {
+fn emit_raw_string(
+    out: &mut Vec<u8>,
+    b: &[u8],
+    start: usize,
+    span: RawStringSpan,
+    mode: StringMaskMode,
+) {
+    match mode {
+        StringMaskMode::Preserve => out.extend_from_slice(&b[start..span.end]),
+        StringMaskMode::MaskKeepQuotes => {
+            out.extend_from_slice(&b[start..=span.open_quote]);
+            let interior_end = span.close_quote.unwrap_or(span.end);
+            mask_range(out, &b[span.open_quote + 1..interior_end]);
+            if let Some(close_quote) = span.close_quote {
+                out.extend_from_slice(&b[close_quote..span.end]);
+            }
+        }
+        StringMaskMode::MaskAll => mask_range(out, &b[start..span.end]),
+    }
+}
+
+fn emit_regular_string(
+    out: &mut Vec<u8>,
+    b: &[u8],
+    start: usize,
+    closed: bool,
+    end: usize,
+    mode: StringMaskMode,
+) {
+    match mode {
+        StringMaskMode::Preserve => out.extend_from_slice(&b[start..end]),
+        StringMaskMode::MaskKeepQuotes => {
+            out.push(b'"');
+            let interior_end = if closed { end - 1 } else { end };
+            mask_range(out, &b[start + 1..interior_end]);
+            if closed {
+                out.push(b'"');
+            }
+        }
+        StringMaskMode::MaskAll => mask_range(out, &b[start..end]),
+    }
+}
+
+fn emit_char_literal(out: &mut Vec<u8>, b: &[u8], start: usize, end: usize, mode: StringMaskMode) {
+    match mode {
+        StringMaskMode::Preserve => out.extend_from_slice(&b[start..end]),
+        StringMaskMode::MaskKeepQuotes => {
+            out.push(b'\'');
+            mask_range(out, &b[start + 1..end - 1]);
+            out.push(b'\'');
+        }
+        StringMaskMode::MaskAll => mask_range(out, &b[start..end]),
+    }
+}
+
+/// Strip line and nested block comments for `syntax` while handling strings, raw strings,
+/// character literals, Lean guillemets, and Lean interpolated strings, preserving exact byte
+/// offsets and newline positions.
+pub fn strip_comments(src: &str, syntax: CommentSyntax, strings: StringMaskMode) -> String {
     let (line_delim, block_open, block_close) = syntax_delims(syntax);
     let is_lean = syntax == CommentSyntax::Lean;
     let b = src.as_bytes();
     let n = b.len();
     let mut out = Vec::with_capacity(n);
     let mut i = 0usize;
+    let mut in_interp = false;
+    let mut interp_depths: Vec<usize> = Vec::new();
+
     while i < n {
+        if in_interp {
+            if b[i] == b'\\' {
+                let next = (i + 2).min(n);
+                match strings {
+                    StringMaskMode::Preserve => out.extend_from_slice(&b[i..next]),
+                    StringMaskMode::MaskKeepQuotes | StringMaskMode::MaskAll => {
+                        mask_range(&mut out, &b[i..next]);
+                    }
+                }
+                i = next;
+            } else if b[i] == b'"' {
+                out.push(if strings == StringMaskMode::MaskAll {
+                    b' '
+                } else {
+                    b'"'
+                });
+                i += 1;
+                in_interp = false;
+            } else if b[i] == b'{' {
+                out.push(b'{');
+                i += 1;
+                interp_depths.push(0);
+                in_interp = false;
+            } else {
+                match strings {
+                    StringMaskMode::Preserve => out.push(b[i]),
+                    StringMaskMode::MaskKeepQuotes | StringMaskMode::MaskAll => {
+                        out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+
         if b[i] == block_open[0] && i + 1 < n && b[i + 1] == block_open[1] {
             let end = skip_nested_block_comment(b, i, block_open, block_close);
             mask_range(&mut out, &b[i..end]);
@@ -306,41 +340,81 @@ pub fn mask_noncode(src: &str, syntax: CommentSyntax) -> String {
             i = end;
             continue;
         }
-        if let Some(end) = scan_raw_string_end(b, i, !is_lean) {
-            mask_range(&mut out, &b[i..end]);
+        if let Some(span) = scan_raw_string(src, i, !is_lean) {
+            let end = span.end;
+            emit_raw_string(&mut out, b, i, span, strings);
             i = end;
             continue;
         }
         if is_lean && b[i] == 0xC2 && i + 1 < n && b[i + 1] == 0xAB {
-            let start = i;
-            i += 2;
-            while i + 1 < n {
-                if b[i] == 0xC2 && b[i + 1] == 0xBB {
-                    i += 2;
-                    break;
+            let end = skip_lean_guillemet(b, i);
+            match strings {
+                StringMaskMode::Preserve | StringMaskMode::MaskKeepQuotes => {
+                    out.extend_from_slice(&b[i..end]);
                 }
-                i += 1;
+                StringMaskMode::MaskAll => mask_range(&mut out, &b[i..end]),
             }
-            mask_range(&mut out, &b[start..i]);
+            i = end;
             continue;
         }
         if b[i] == b'"' {
-            let interpolated =
-                is_lean && i >= 2 && b[i - 1] == b'!' && is_ascii_ident_byte(b[i - 2]);
-            let end = skip_lean_string(b, i, interpolated);
-            mask_range(&mut out, &b[i..end]);
+            if is_lean && i >= 1 && b[i - 1] == b'!' {
+                out.push(if strings == StringMaskMode::MaskAll {
+                    b' '
+                } else {
+                    b'"'
+                });
+                i += 1;
+                in_interp = true;
+            } else {
+                let (closed, end) = skip_regular_string(b, i);
+                emit_regular_string(&mut out, b, i, closed, end, strings);
+                i = end;
+            }
+            continue;
+        }
+        if let Some(end) = scan_char_literal_end(src, i, !is_lean) {
+            emit_char_literal(&mut out, b, i, end, strings);
             i = end;
             continue;
         }
-        if let Some(end) = scan_char_literal_end(src, i) {
-            mask_range(&mut out, &b[i..end]);
-            i = end;
-            continue;
+        if !interp_depths.is_empty() {
+            if b[i] == b'{' {
+                if let Some(depth) = interp_depths.last_mut() {
+                    *depth += 1;
+                }
+                out.push(b'{');
+                i += 1;
+                continue;
+            }
+            if b[i] == b'}' {
+                if let Some(depth) = interp_depths.last_mut() {
+                    if *depth > 0 {
+                        *depth -= 1;
+                    } else {
+                        interp_depths.pop();
+                        in_interp = true;
+                    }
+                }
+                out.push(b'}');
+                i += 1;
+                continue;
+            }
         }
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_default()
+
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+/// Replace comments, string/raw-string/char literals (and Lean guillemet identifiers)
+/// with spaces while preserving byte length and newlines so byte offsets remain aligned.
+/// For Lean interpolated strings (`s!"..."`, `m!"..."`), `{...}` interpolation expressions
+/// remain live Lean code and are recursively scanned.
+pub fn mask_noncode(src: &str, syntax: CommentSyntax) -> String {
+    strip_comments(src, syntax, StringMaskMode::MaskAll)
 }
 
 /// Replace Rust comments and string/char/raw-string literal bytes with spaces,
@@ -350,7 +424,8 @@ pub fn mask_rust_noncode(src: &str) -> String {
 }
 
 /// Replace Lean comments, string/raw-string literals, character literals, and
-/// guillemet identifiers with spaces while preserving byte length.
+/// guillemet identifiers with spaces while preserving byte length and keeping
+/// live `{...}` interpolation expressions unmasked.
 pub fn mask_lean_noncode(src: &str) -> String {
     mask_noncode(src, CommentSyntax::Lean)
 }
