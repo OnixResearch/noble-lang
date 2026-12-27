@@ -34,9 +34,6 @@ impl<T, X> ToEk<T> for Result<T, X> {
 pub(crate) fn to_u<E: ErrKey>(v: u64, k: E::K) -> Result<U, E> {
     dcl::recipe_checked_u64_to_usize(v).ek(k)
 }
-macro_rules! wf {
-    ($o:expr, $($t:tt)*) => {{ let _ = core::fmt::Write::write_fmt($o, format_args!($($t)*)); }};
-}
 macro_rules! ensure {
     ($c:expr, $e:expr) => {
         if !($c) {
@@ -52,7 +49,7 @@ macro_rules! ck {
     };
 }
 macro_rules! pub_strs {
-    (@m $m:meta; $($n:ident $(=> $a:ident)? = $v:expr),* $(,)?) => { $(#[$m] pub const $n: &str = $v; $(#[$m] const $a: &str = $n;)?)* };
+    (@m $m:meta; $($n:ident $(=> $a:ident)? = $v:expr),* $(,)?) => { $(#[$m] pub const $n: &'static str = $v; $(#[$m] const $a: &'static str = $n;)?)* };
     (@v $($x:tt)*) => { $crate::recipe::pub_strs!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
     ($($x:tt)*) => { $crate::recipe::pub_strs!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
@@ -243,13 +240,14 @@ macro_rules! cim {
 pub(crate) use {
     cim, ck, define_coded_error, define_kind_error, delegate_getters, ensure, err_impl, err_k,
     impl_from_err, impl_getters, impl_str_enum, pub_strs, pub_structs, pub_tup, sealed_record,
-    str_enum, wf,
+    str_enum,
 };
 macro_rules! hm {
     ($s:ident; $($f:ident ($($a:ident : $t:ty),*) => $b:expr);+ $(;)?) => {
         $(#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)] pub(crate) fn $f(&mut self $(, $a: $t)*) -> &mut Self { let $s = self; $b; $s })+
     };
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) struct H(sar::CoreDomainHasher);
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -280,30 +278,74 @@ impl H {
         self.0.finalize()
     }
 }
-pub(crate) fn check_allowed_keys<K: AsRef<str>, E>(
-    ks: impl IntoIterator<Item = K>,
-    ok: &[&str],
-    err: impl Fn(&str) -> E,
-) -> Result<(), E> {
-    ks.into_iter().try_for_each(|k| {
-        let s = k.as_ref();
-        ensure!(dcl::recipe_key_in_allowlist(s.as_bytes(), ok), err(s));
-        Ok(())
-    })
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) fn bytes_eq(a: &[u8], b: &[u8]) -> B {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: U = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= a.len(),
+            a.len() == b.len(),
+        decreases a.len() - i,
+    ))]
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) fn check_allowed_keys<V_>(m: &M<String, V_>, ok: &[&str]) -> B {
+    let mut found: U = 0;
+    let mut i: U = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= ok.len(),
+            found <= i,
+        decreases ok.len() - i,
+    ))]
+    while i < ok.len() {
+        let mut dup = false;
+        let mut j: U = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                j <= i,
+                i < ok.len(),
+            decreases i - j,
+        ))]
+        while j < i {
+            if bytes_eq(ok[j].as_bytes(), ok[i].as_bytes()) {
+                dup = true;
+            }
+            j = j + 1;
+        }
+        if !dup && m.contains_key(ok[i]) {
+            found = found + 1;
+        }
+        i = i + 1;
+    }
+    found == m.len()
 }
 define_coded_error!(@v RecipeError, core_error);
 type R<T = ()> = Result<T, RecipeError>;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn validate_blake3_hex64(v: &str, _f: &str) -> R {
     sar::validate_recipe_blake3_hex64(v.as_bytes()).map_err(|e| RecipeError::ke(e.error_code()))
 }
 pub_tup! {
-    pub struct RecipeLayerIdentity {
+    @v pub struct RecipeLayerIdentity {
         canonical_ssa_blake3: String,
         contract_id: String,
         abi_id: String,
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl RecipeLayerIdentity {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn new(a: impl Into<String>, b: impl Into<String>, c: impl Into<String>) -> R<Self> {
         let id = Self {
             canonical_ssa_blake3: a.into(),
@@ -313,14 +355,25 @@ impl RecipeLayerIdentity {
         id.validate()?;
         Ok(id)
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn validate(&self) -> R {
         let (a, b, c) = self.tup();
-        dcl::recipe_validate_layer_identity_bytes(a.as_bytes(), b.as_bytes(), c.as_bytes())
-            .map_err(RecipeError::ke)
+        dcl::recipe_validate_layer_identity_bytes(
+            a.as_str().as_bytes(),
+            b.as_str().as_bytes(),
+            c.as_str().as_bytes(),
+        )
+        .map_err(RecipeError::ke)
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn verify_caller_import_compatibility(exp: &str, nc: &RecipeLayerIdentity) -> R {
     let (a, b, c) = nc.tup();
-    dcl::recipe_verify_caller_compat_bytes(exp.as_bytes(), a.as_bytes(), b.as_bytes(), c.as_bytes())
-        .map_err(RecipeError::ke)
+    dcl::recipe_verify_caller_compat_bytes(
+        exp.as_bytes(),
+        a.as_str().as_bytes(),
+        b.as_str().as_bytes(),
+        c.as_str().as_bytes(),
+    )
+    .map_err(RecipeError::ke)
 }
