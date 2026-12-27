@@ -97,6 +97,228 @@ pub enum StandardSpecId {
     X690Asn1Der,
 }
 
+struct StandardSpecMeta {
+    id: StandardSpecId,
+    as_str: &'static str,
+    category: StandardCategory,
+    standard_ref: &'static str,
+    canonical_theorem_name: &'static str,
+    default_dossier_filename: &'static str,
+    canonical_lean_defs: &'static [&'static str],
+    classification_markers: &'static [&'static str],
+}
+
+const STANDARD_SPEC_META: &[StandardSpecMeta] = &[
+    StandardSpecMeta {
+        id: StandardSpecId::Rfc8439ChaCha20Poly1305,
+        as_str: "rfc8439_chacha20_poly1305",
+        category: StandardCategory::Crypto,
+        standard_ref: "IETF RFC 8439",
+        canonical_theorem_name:
+            "NobleStandardsSpecLib.std_rfc8439_chacha20_poly1305_correspondence",
+        default_dossier_filename: "rfc8439-chacha20-poly1305.standard.json",
+        canonical_lean_defs: &[
+            "chachaQuarterRound",
+            "chachaDoubleRound",
+            "chacha20Block",
+            "chacha20Xor",
+            "clampR",
+            "poly1305Mac",
+            "aeadSeal",
+            "aeadOpen",
+        ],
+        classification_markers: &["rfc8439", "chacha20", "poly1305"],
+    },
+    StandardSpecMeta {
+        id: StandardSpecId::Blake3,
+        as_str: "blake3",
+        category: StandardCategory::Crypto,
+        standard_ref: "BLAKE3 Specification v1",
+        canonical_theorem_name: "NobleStandardsSpecLib.std_blake3_correspondence",
+        default_dossier_filename: "blake3.standard.json",
+        canonical_lean_defs: &[
+            "blake3IV",
+            "blake3G",
+            "blake3Round",
+            "blake3PermMsg",
+            "blake3Rounds",
+            "blake3Compress",
+            "blake3CompressBytes",
+        ],
+        classification_markers: &["blake3"],
+    },
+    StandardSpecMeta {
+        id: StandardSpecId::Fips202Sha3Shake256,
+        as_str: "fips202_sha3_shake256",
+        category: StandardCategory::Crypto,
+        standard_ref: "NIST FIPS 202",
+        canonical_theorem_name: "NobleStandardsSpecLib.std_fips202_sha3_shake256_correspondence",
+        default_dossier_filename: "fips202-sha3-shake256.standard.json",
+        canonical_lean_defs: &[
+            "keccakRC",
+            "keccakRound",
+            "keccakF1600",
+            "keccakSponge",
+            "sha3_384",
+            "sha3_512",
+            "shake256",
+            "shake256_32",
+        ],
+        classification_markers: &["fips202", "keccak", "sha3", "shake256"],
+    },
+    StandardSpecMeta {
+        id: StandardSpecId::Fips203MlKem1024,
+        as_str: "fips203_mlkem1024",
+        category: StandardCategory::Crypto,
+        standard_ref: "NIST FIPS 203",
+        canonical_theorem_name: "NobleStandardsSpecLib.std_fips203_mlkem1024_correspondence",
+        default_dossier_filename: "fips203-mlkem1024.standard.json",
+        canonical_lean_defs: &[
+            "mlkemQ",
+            "mlkemBarrettReduce",
+            "mlkemMontReduce",
+            "mlkemCompressExact",
+            "mlkemCompressFast",
+            "mlkemDecompress",
+            "mlkemByteDecode12PairChecked",
+            "mlkemBaseCaseMultiply",
+            "mlkemNttFwdButterfly",
+            "mlkemNttInvButterfly",
+            "mlkemCtSelectWord",
+        ],
+        classification_markers: &["mlkem1024", "ml-kem-1024", "fips203"],
+    },
+    StandardSpecMeta {
+        id: StandardSpecId::Fips204MlDsa87,
+        as_str: "fips204_mldsa87",
+        category: StandardCategory::Crypto,
+        standard_ref: "NIST FIPS 204",
+        canonical_theorem_name: "NobleStandardsSpecLib.std_fips204_mldsa87_correspondence",
+        default_dossier_filename: "fips204-mldsa87.standard.json",
+        canonical_lean_defs: &[
+            "mldsaQ",
+            "mldsaMontReduce",
+            "mldsaBarrettReduce",
+            "mldsaPower2Round",
+            "mldsaDecomposeExact",
+            "mldsaDecomposeFast",
+            "mldsaHighBits",
+            "mldsaLowBits",
+            "mldsaMakeHint",
+            "mldsaUseHint",
+        ],
+        classification_markers: &["mldsa87", "ml_dsa87", "ml-dsa-87", "fips204"],
+    },
+    StandardSpecMeta {
+        id: StandardSpecId::Sp800208LmsHss,
+        as_str: "sp800_208_lms_hss",
+        category: StandardCategory::Crypto,
+        standard_ref: "NIST SP 800-208 / RFC 8554",
+        canonical_theorem_name: "NobleStandardsSpecLib.std_sp800_208_lms_hss_correspondence",
+        default_dossier_filename: "sp800-208-lms-hss.standard.json",
+        canonical_lean_defs: &[
+            "lmsShakeM32H5",
+            "lmotsShakeN32W8",
+            "lmotsCksmSum",
+            "lmotsChainStep",
+            "lmotsChain",
+            "lmsMerkleClimb",
+            "lmsWellFormed",
+            "lmsVerify",
+            "hssL2Verify",
+        ],
+        classification_markers: &[
+            "sp800-208",
+            "sp800_208",
+            "pqc-lms",
+            "lms-cnsa2",
+            "lms verifier",
+        ],
+    },
+    StandardSpecMeta {
+        id: StandardSpecId::Rfc3629Utf8,
+        as_str: "rfc3629_utf8",
+        category: StandardCategory::Parser,
+        standard_ref: "IETF RFC 3629",
+        canonical_theorem_name: "NobleStandardsSpecLib.std_rfc3629_utf8_correspondence",
+        default_dossier_filename: "rfc3629-utf8.standard.json",
+        canonical_lean_defs: &[
+            "inByteSpan",
+            "utf8StepAt",
+            "utf8ValidateFuel",
+            "utf8ValidateList",
+        ],
+        classification_markers: &["rfc3629", "utf8", "utf-8"],
+    },
+    StandardSpecMeta {
+        id: StandardSpecId::Rfc9112Http1,
+        as_str: "rfc9112_http1",
+        category: StandardCategory::Parser,
+        standard_ref: "IETF RFC 9112",
+        canonical_theorem_name: "NobleStandardsSpecLib.std_rfc9112_http1_correspondence",
+        default_dossier_filename: "rfc9112-http1.standard.json",
+        canonical_lean_defs: &[
+            "http1InitState",
+            "http1StepByte",
+            "http1Finalize",
+            "http1RunLoop",
+            "http1ReqParseSpec",
+        ],
+        classification_markers: &["rfc9112", "http1", "http/1.1"],
+    },
+    StandardSpecMeta {
+        id: StandardSpecId::Rfc1035Dns,
+        as_str: "rfc1035_dns",
+        category: StandardCategory::Parser,
+        standard_ref: "IETF RFC 1035",
+        canonical_theorem_name: "NobleStandardsSpecLib.std_rfc1035_dns_correspondence",
+        default_dossier_filename: "rfc1035-dns.standard.json",
+        canonical_lean_defs: &[
+            "dnsNameStep",
+            "dnsWalkNameFuel",
+            "dnsDecodeName",
+            "dnsParseRecords",
+            "dnsWireParseSpec",
+        ],
+        classification_markers: &["rfc1035", "dns-wire", "dns_wire", "parse-dns", "dns wire"],
+    },
+    StandardSpecMeta {
+        id: StandardSpecId::Rfc8949Cbor,
+        as_str: "rfc8949_cbor",
+        category: StandardCategory::Parser,
+        standard_ref: "IETF RFC 8949 §4.2",
+        canonical_theorem_name: "NobleStandardsSpecLib.std_rfc8949_cbor_correspondence",
+        default_dossier_filename: "rfc8949-cbor.standard.json",
+        canonical_lean_defs: &["stdUlt64Msb", "cborCanonGateSpec", "cborMinCanonVal"],
+        classification_markers: &["rfc8949", "cbor"],
+    },
+    StandardSpecMeta {
+        id: StandardSpecId::X690Asn1Der,
+        as_str: "x690_asn1_der",
+        category: StandardCategory::Parser,
+        standard_ref: "ITU-T X.690 DER",
+        canonical_theorem_name: "NobleStandardsSpecLib.std_x690_asn1_der_correspondence",
+        default_dossier_filename: "x690-asn1-der.standard.json",
+        canonical_lean_defs: &["stdUlt64Msb", "asn1DerGateSpec", "derLengthFormCanonical"],
+        classification_markers: &["x690", "x.690", "asn1", "asn.1"],
+    },
+];
+
+/// Classification priority order (mirrors historical precedence: ML-KEM/ML-DSA/LMS before FIPS 202).
+const CLASSIFICATION_ORDER: &[StandardSpecId] = &[
+    StandardSpecId::Rfc8439ChaCha20Poly1305,
+    StandardSpecId::Blake3,
+    StandardSpecId::Fips203MlKem1024,
+    StandardSpecId::Fips204MlDsa87,
+    StandardSpecId::Sp800208LmsHss,
+    StandardSpecId::Fips202Sha3Shake256,
+    StandardSpecId::Rfc3629Utf8,
+    StandardSpecId::Rfc9112Http1,
+    StandardSpecId::Rfc1035Dns,
+    StandardSpecId::Rfc8949Cbor,
+    StandardSpecId::X690Asn1Der,
+];
+
 impl StandardSpecId {
     /// Complete ordered list of all 11 shipped standards (6 crypto + 5 parser).
     pub const ALL: &'static [Self] = &[
@@ -113,198 +335,60 @@ impl StandardSpecId {
         Self::X690Asn1Der,
     ];
 
+    const fn meta(self) -> &'static StandardSpecMeta {
+        let idx = match self {
+            Self::Rfc8439ChaCha20Poly1305 => 0,
+            Self::Blake3 => 1,
+            Self::Fips202Sha3Shake256 => 2,
+            Self::Fips203MlKem1024 => 3,
+            Self::Fips204MlDsa87 => 4,
+            Self::Sp800208LmsHss => 5,
+            Self::Rfc3629Utf8 => 6,
+            Self::Rfc9112Http1 => 7,
+            Self::Rfc1035Dns => 8,
+            Self::Rfc8949Cbor => 9,
+            Self::X690Asn1Der => 10,
+        };
+        &STANDARD_SPEC_META[idx]
+    }
+
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Rfc8439ChaCha20Poly1305 => "rfc8439_chacha20_poly1305",
-            Self::Blake3 => "blake3",
-            Self::Fips202Sha3Shake256 => "fips202_sha3_shake256",
-            Self::Fips203MlKem1024 => "fips203_mlkem1024",
-            Self::Fips204MlDsa87 => "fips204_mldsa87",
-            Self::Sp800208LmsHss => "sp800_208_lms_hss",
-            Self::Rfc3629Utf8 => "rfc3629_utf8",
-            Self::Rfc9112Http1 => "rfc9112_http1",
-            Self::Rfc1035Dns => "rfc1035_dns",
-            Self::Rfc8949Cbor => "rfc8949_cbor",
-            Self::X690Asn1Der => "x690_asn1_der",
-        }
+        self.meta().as_str
     }
 
     pub fn parse_str(raw: &str) -> Result<Self, IdentityError> {
-        match raw {
-            "rfc8439_chacha20_poly1305" => Ok(Self::Rfc8439ChaCha20Poly1305),
-            "blake3" => Ok(Self::Blake3),
-            "fips202_sha3_shake256" => Ok(Self::Fips202Sha3Shake256),
-            "fips203_mlkem1024" => Ok(Self::Fips203MlKem1024),
-            "fips204_mldsa87" => Ok(Self::Fips204MlDsa87),
-            "sp800_208_lms_hss" => Ok(Self::Sp800208LmsHss),
-            "rfc3629_utf8" => Ok(Self::Rfc3629Utf8),
-            "rfc9112_http1" => Ok(Self::Rfc9112Http1),
-            "rfc1035_dns" => Ok(Self::Rfc1035Dns),
-            "rfc8949_cbor" => Ok(Self::Rfc8949Cbor),
-            "x690_asn1_der" => Ok(Self::X690Asn1Der),
-            other => Err(IdentityError::new(
-                E_DOSSIER_STANDARD_SPEC_UNPROVED,
-                format!("unrecognized StandardSpecId `{other}`"),
-            )),
+        for entry in STANDARD_SPEC_META {
+            if entry.as_str == raw {
+                return Ok(entry.id);
+            }
         }
+        Err(IdentityError::new(
+            E_DOSSIER_STANDARD_SPEC_UNPROVED,
+            format!("unrecognized StandardSpecId `{raw}`"),
+        ))
     }
 
     pub const fn category(self) -> StandardCategory {
-        match self {
-            Self::Rfc8439ChaCha20Poly1305
-            | Self::Blake3
-            | Self::Fips202Sha3Shake256
-            | Self::Fips203MlKem1024
-            | Self::Fips204MlDsa87
-            | Self::Sp800208LmsHss => StandardCategory::Crypto,
-            Self::Rfc3629Utf8
-            | Self::Rfc9112Http1
-            | Self::Rfc1035Dns
-            | Self::Rfc8949Cbor
-            | Self::X690Asn1Der => StandardCategory::Parser,
-        }
+        self.meta().category
     }
 
     pub const fn standard_ref(self) -> &'static str {
-        match self {
-            Self::Rfc8439ChaCha20Poly1305 => "IETF RFC 8439",
-            Self::Blake3 => "BLAKE3 Specification v1",
-            Self::Fips202Sha3Shake256 => "NIST FIPS 202",
-            Self::Fips203MlKem1024 => "NIST FIPS 203",
-            Self::Fips204MlDsa87 => "NIST FIPS 204",
-            Self::Sp800208LmsHss => "NIST SP 800-208 / RFC 8554",
-            Self::Rfc3629Utf8 => "IETF RFC 3629",
-            Self::Rfc9112Http1 => "IETF RFC 9112",
-            Self::Rfc1035Dns => "IETF RFC 1035",
-            Self::Rfc8949Cbor => "IETF RFC 8949 §4.2",
-            Self::X690Asn1Der => "ITU-T X.690 DER",
-        }
+        self.meta().standard_ref
     }
 
     /// Exact fully-qualified Lean 4.35 correspondence theorem in `NobleStandardsSpecLib.lean`.
     pub const fn canonical_theorem_name(self) -> &'static str {
-        match self {
-            Self::Rfc8439ChaCha20Poly1305 => {
-                "NobleStandardsSpecLib.std_rfc8439_chacha20_poly1305_correspondence"
-            }
-            Self::Blake3 => "NobleStandardsSpecLib.std_blake3_correspondence",
-            Self::Fips202Sha3Shake256 => {
-                "NobleStandardsSpecLib.std_fips202_sha3_shake256_correspondence"
-            }
-            Self::Fips203MlKem1024 => "NobleStandardsSpecLib.std_fips203_mlkem1024_correspondence",
-            Self::Fips204MlDsa87 => "NobleStandardsSpecLib.std_fips204_mldsa87_correspondence",
-            Self::Sp800208LmsHss => "NobleStandardsSpecLib.std_sp800_208_lms_hss_correspondence",
-            Self::Rfc3629Utf8 => "NobleStandardsSpecLib.std_rfc3629_utf8_correspondence",
-            Self::Rfc9112Http1 => "NobleStandardsSpecLib.std_rfc9112_http1_correspondence",
-            Self::Rfc1035Dns => "NobleStandardsSpecLib.std_rfc1035_dns_correspondence",
-            Self::Rfc8949Cbor => "NobleStandardsSpecLib.std_rfc8949_cbor_correspondence",
-            Self::X690Asn1Der => "NobleStandardsSpecLib.std_x690_asn1_der_correspondence",
-        }
+        self.meta().canonical_theorem_name
     }
 
     /// Canonical Lean definitions in `NobleStandardsSpecLib.lean` for this standard's
     /// `behavioral_spec_binding`.
     pub const fn canonical_lean_defs(self) -> &'static [&'static str] {
-        match self {
-            Self::Rfc8439ChaCha20Poly1305 => &[
-                "chachaQuarterRound",
-                "chachaDoubleRound",
-                "chacha20Block",
-                "chacha20Xor",
-                "clampR",
-                "poly1305Mac",
-                "aeadSeal",
-                "aeadOpen",
-            ],
-            Self::Blake3 => &[
-                "blake3IV",
-                "blake3G",
-                "blake3Round",
-                "blake3PermMsg",
-                "blake3Rounds",
-                "blake3Compress",
-                "blake3CompressBytes",
-            ],
-            Self::Fips202Sha3Shake256 => &[
-                "keccakRC",
-                "keccakRound",
-                "keccakF1600",
-                "keccakSponge",
-                "sha3_384",
-                "sha3_512",
-                "shake256",
-                "shake256_32",
-            ],
-            Self::Fips203MlKem1024 => &[
-                "mlkemQ",
-                "mlkemBarrettReduce",
-                "mlkemMontReduce",
-                "mlkemCompressExact",
-                "mlkemCompressFast",
-                "mlkemDecompress",
-                "mlkemByteDecode12PairChecked",
-                "mlkemBaseCaseMultiply",
-                "mlkemNttFwdButterfly",
-                "mlkemNttInvButterfly",
-                "mlkemCtSelectWord",
-            ],
-            Self::Fips204MlDsa87 => &[
-                "mldsaQ",
-                "mldsaMontReduce",
-                "mldsaBarrettReduce",
-                "mldsaPower2Round",
-                "mldsaDecomposeExact",
-                "mldsaDecomposeFast",
-                "mldsaHighBits",
-                "mldsaLowBits",
-                "mldsaMakeHint",
-                "mldsaUseHint",
-            ],
-            Self::Sp800208LmsHss => &[
-                "lmsShakeM32H5",
-                "lmotsShakeN32W8",
-                "lmotsCksmSum",
-                "lmotsChainStep",
-                "lmotsChain",
-                "lmsMerkleClimb",
-                "lmsWellFormed",
-                "lmsVerify",
-                "hssL2Verify",
-            ],
-            Self::Rfc3629Utf8 => &["inByteSpan", "utf8StepAt", "utf8ValidateFuel", "utf8ValidateList"],
-            Self::Rfc9112Http1 => &[
-                "http1InitState",
-                "http1StepByte",
-                "http1Finalize",
-                "http1RunLoop",
-                "http1ReqParseSpec",
-            ],
-            Self::Rfc1035Dns => &[
-                "dnsNameStep",
-                "dnsWalkNameFuel",
-                "dnsDecodeName",
-                "dnsParseRecords",
-                "dnsWireParseSpec",
-            ],
-            Self::Rfc8949Cbor => &["stdUlt64Msb", "cborCanonGateSpec", "cborMinCanonVal"],
-            Self::X690Asn1Der => &["stdUlt64Msb", "asn1DerGateSpec", "derLengthFormCanonical"],
-        }
+        self.meta().canonical_lean_defs
     }
 
     pub const fn default_dossier_filename(self) -> &'static str {
-        match self {
-            Self::Rfc8439ChaCha20Poly1305 => "rfc8439-chacha20-poly1305.standard.json",
-            Self::Blake3 => "blake3.standard.json",
-            Self::Fips202Sha3Shake256 => "fips202-sha3-shake256.standard.json",
-            Self::Fips203MlKem1024 => "fips203-mlkem1024.standard.json",
-            Self::Fips204MlDsa87 => "fips204-mldsa87.standard.json",
-            Self::Sp800208LmsHss => "sp800-208-lms-hss.standard.json",
-            Self::Rfc3629Utf8 => "rfc3629-utf8.standard.json",
-            Self::Rfc9112Http1 => "rfc9112-http1.standard.json",
-            Self::Rfc1035Dns => "rfc1035-dns.standard.json",
-            Self::Rfc8949Cbor => "rfc8949-cbor.standard.json",
-            Self::X690Asn1Der => "x690-asn1-der.standard.json",
-        }
+        self.meta().default_dossier_filename
     }
 }
 
@@ -409,32 +493,40 @@ fn is_lean_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
 }
 
-fn contains_forbidden_proof_token(canonical_src: &str) -> Option<&'static str> {
-    let bytes = canonical_src.as_bytes();
-    let mut found: Option<&'static str> = None;
-    for &tok in FORBIDDEN_THEOREM_TOKENS {
-        let tbytes = tok.as_bytes();
-        let mut start = 0usize;
-        while let Some(pos) = canonical_src[start..].find(tok) {
-            let abs = start + pos;
-            let left_ok = abs == 0 || !is_lean_word_byte(bytes[abs - 1]);
-            let right_idx = abs + tbytes.len();
-            let right_ok = right_idx == bytes.len() || !is_lean_word_byte(bytes[right_idx]);
-            if left_ok && right_ok {
-                found = Some(tok);
-                break;
-            }
-            start = abs + 1;
+pub(crate) fn contains_bounded_token(
+    haystack: &str,
+    tok: &str,
+    is_word_byte: fn(u8) -> bool,
+) -> bool {
+    let bytes = haystack.as_bytes();
+    let tbytes = tok.as_bytes();
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(tok) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_word_byte(bytes[abs - 1]);
+        let right_idx = abs + tbytes.len();
+        let right_ok = right_idx == bytes.len() || !is_word_byte(bytes[right_idx]);
+        if left_ok && right_ok {
+            return true;
         }
-        if found.is_some() {
-            break;
-        }
+        start = abs + 1;
     }
+    false
+}
+
+fn contains_forbidden_proof_token(canonical_src: &str) -> Option<&'static str> {
+    let found = FORBIDDEN_THEOREM_TOKENS
+        .iter()
+        .copied()
+        .find(|tok| contains_bounded_token(canonical_src, tok, is_lean_word_byte));
     let has_sorry = matches!(found, Some("sorry") | Some("sorryAx") | Some("admit"));
     let has_axiom = matches!(found, Some("axiom"));
     let has_of_reduce = matches!(
         found,
-        Some("Lean.ofReduceBool") | Some("Lean.ofReduceNat") | Some("ofReduceBool") | Some("ofReduceNat")
+        Some("Lean.ofReduceBool")
+            | Some("Lean.ofReduceNat")
+            | Some("ofReduceBool")
+            | Some("ofReduceNat")
     );
     let has_native_decide = matches!(found, Some("native_decide") | Some("bv_decide"));
     if noble_verified_cores::dossier_core::check_lean_source_clean(
@@ -540,8 +632,8 @@ pub fn extract_standard_spec_binding_from_source(
             format!("{STANDARDS_SPEC_LIB_REL_PATH} contains forbidden token `{bad_tok}`"),
         ));
     }
-    let standards_lib_blake3 =
-        blake3_domain(DOMAIN_STANDARDS_SPEC_LIB, canon_full.as_bytes()).map_err(|e| {
+    let standards_lib_blake3 = blake3_domain(DOMAIN_STANDARDS_SPEC_LIB, canon_full.as_bytes())
+        .map_err(|e| {
             IdentityError::new(
                 E_DOSSIER_STANDARD_SPEC_UNPROVED,
                 format!("failed to hash NobleStandardsSpecLib.lean: {e}"),
@@ -620,6 +712,34 @@ pub fn extract_standard_spec_binding(
     extract_standard_spec_binding_from_source(standard_id, &source)
 }
 
+fn parse_nonzero_binding_hex64(field: &str, raw: &str) -> Result<Hex64, IdentityError> {
+    let parsed = Hex64::parse(raw).map_err(|_| {
+        IdentityError::new(
+            E_DOSSIER_STANDARD_SPEC_UNPROVED,
+            format!("standard_spec_binding.{field} `{raw}` must be 64 lowercase hex chars"),
+        )
+    })?;
+    if parsed.as_str() == ALL_ZERO_HEX64 {
+        return Err(IdentityError::new(
+            E_DOSSIER_STANDARD_SPEC_UNPROVED,
+            format!("standard_spec_binding.{field} cannot be the all-zero placeholder"),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn require_binding_str_field<'a>(
+    obj: &'a Map<String, Value>,
+    field: &str,
+) -> Result<&'a str, IdentityError> {
+    obj.get(field).and_then(Value::as_str).ok_or_else(|| {
+        IdentityError::new(
+            E_DOSSIER_STANDARD_SPEC_UNPROVED,
+            format!("standard_spec_binding.{field} must be a string"),
+        )
+    })
+}
+
 /// Fail-closed validation of a [`StandardSpecBindingInput`] against on-disk
 /// `verification/gpu-lower/proofs/NobleStandardsSpecLib.lean`.
 pub fn validate_standard_spec_binding(
@@ -655,35 +775,10 @@ pub fn validate_standard_spec_binding(
         ));
     }
 
-    let declared_lib_b3 = Hex64::parse(standards_lib_blake3).map_err(|_| {
-        IdentityError::new(
-            E_DOSSIER_STANDARD_SPEC_UNPROVED,
-            format!(
-                "standard_spec_binding.standards_lib_blake3 `{standards_lib_blake3}` must be 64 lowercase hex chars"
-            ),
-        )
-    })?;
-    if declared_lib_b3.as_str() == ALL_ZERO_HEX64 {
-        return Err(IdentityError::new(
-            E_DOSSIER_STANDARD_SPEC_UNPROVED,
-            "standard_spec_binding.standards_lib_blake3 cannot be the all-zero placeholder",
-        ));
-    }
-
-    let declared_thm_b3 = Hex64::parse(standard_spec_theorem_blake3).map_err(|_| {
-        IdentityError::new(
-            E_DOSSIER_STANDARD_SPEC_UNPROVED,
-            format!(
-                "standard_spec_binding.standard_spec_theorem_blake3 `{standard_spec_theorem_blake3}` must be 64 lowercase hex chars"
-            ),
-        )
-    })?;
-    if declared_thm_b3.as_str() == ALL_ZERO_HEX64 {
-        return Err(IdentityError::new(
-            E_DOSSIER_STANDARD_SPEC_UNPROVED,
-            "standard_spec_binding.standard_spec_theorem_blake3 cannot be the all-zero placeholder",
-        ));
-    }
+    let declared_lib_b3 =
+        parse_nonzero_binding_hex64("standards_lib_blake3", standards_lib_blake3)?;
+    let declared_thm_b3 =
+        parse_nonzero_binding_hex64("standard_spec_theorem_blake3", standard_spec_theorem_blake3)?;
 
     let authoritative = extract_standard_spec_binding(*standard_id, repo_root)?;
 
@@ -740,66 +835,39 @@ pub fn parse_and_validate_standard_spec_binding_value(
             ));
         }
     }
-    let std_id_str = obj
-        .get("standard_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            IdentityError::new(
-                E_DOSSIER_STANDARD_SPEC_UNPROVED,
-                "standard_spec_binding.standard_id must be a string",
-            )
-        })?;
-    let standard_id = StandardSpecId::parse_str(std_id_str)?;
-
-    let standard_spec_theorem = obj
-        .get("standard_spec_theorem")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            IdentityError::new(
-                E_DOSSIER_STANDARD_SPEC_UNPROVED,
-                "standard_spec_binding.standard_spec_theorem must be a string",
-            )
-        })?
-        .to_string();
-    let standards_lib_module = obj
-        .get("standards_lib_module")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            IdentityError::new(
-                E_DOSSIER_STANDARD_SPEC_UNPROVED,
-                "standard_spec_binding.standards_lib_module must be a string",
-            )
-        })?
-        .to_string();
-    let standards_lib_blake3 = obj
-        .get("standards_lib_blake3")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            IdentityError::new(
-                E_DOSSIER_STANDARD_SPEC_UNPROVED,
-                "standard_spec_binding.standards_lib_blake3 must be a string",
-            )
-        })?
-        .to_string();
-    let standard_spec_theorem_blake3 = obj
-        .get("standard_spec_theorem_blake3")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            IdentityError::new(
-                E_DOSSIER_STANDARD_SPEC_UNPROVED,
-                "standard_spec_binding.standard_spec_theorem_blake3 must be a string",
-            )
-        })?
-        .to_string();
-
+    let standard_id = StandardSpecId::parse_str(require_binding_str_field(obj, "standard_id")?)?;
     let input = StandardSpecBindingInput {
         standard_id,
-        standard_spec_theorem,
-        standards_lib_module,
-        standards_lib_blake3,
-        standard_spec_theorem_blake3,
+        standard_spec_theorem: require_binding_str_field(obj, "standard_spec_theorem")?.to_string(),
+        standards_lib_module: require_binding_str_field(obj, "standards_lib_module")?.to_string(),
+        standards_lib_blake3: require_binding_str_field(obj, "standards_lib_blake3")?.to_string(),
+        standard_spec_theorem_blake3: require_binding_str_field(
+            obj,
+            "standard_spec_theorem_blake3",
+        )?
+        .to_string(),
     };
     validate_standard_spec_binding(&input, repo_root)
+}
+
+fn dossier_metadata_haystack(inner: &Value) -> String {
+    let mut haystack = String::new();
+    for s in [
+        inner
+            .get("identity")
+            .and_then(|i| i.get("spec_sem_id"))
+            .and_then(Value::as_str),
+        inner.get("title").and_then(Value::as_str),
+        inner.get("entry_symbol").and_then(Value::as_str),
+        inner.get("requirement_id").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        haystack.push(' ');
+        haystack.push_str(&s.to_ascii_lowercase());
+    }
+    haystack
 }
 
 /// Classifies a dossier JSON object into one of the 11 shipped crypto/parser standards if
@@ -821,81 +889,18 @@ pub fn classify_dossier_standard(dossier_or_artifact: &Value) -> Option<Standard
         }
     }
 
-    let mut haystack = String::new();
-    for s in [
-        inner
-            .get("identity")
-            .and_then(|i| i.get("spec_sem_id"))
-            .and_then(Value::as_str),
-        inner.get("title").and_then(Value::as_str),
-        inner.get("entry_symbol").and_then(Value::as_str),
-        inner.get("requirement_id").and_then(Value::as_str),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        haystack.push(' ');
-        haystack.push_str(&s.to_ascii_lowercase());
-    }
-
-    if haystack.contains("rfc8439") || haystack.contains("chacha20") || haystack.contains("poly1305")
-    {
-        return Some(StandardSpecId::Rfc8439ChaCha20Poly1305);
-    }
-    if haystack.contains("blake3") {
-        return Some(StandardSpecId::Blake3);
-    }
-    if haystack.contains("mlkem1024") || haystack.contains("ml-kem-1024") || haystack.contains("fips203")
-    {
-        return Some(StandardSpecId::Fips203MlKem1024);
-    }
-    if haystack.contains("mldsa87") || haystack.contains("ml_dsa87") || haystack.contains("ml-dsa-87") || haystack.contains("fips204")
-    {
-        return Some(StandardSpecId::Fips204MlDsa87);
-    }
-    if haystack.contains("sp800-208") || haystack.contains("sp800_208") || haystack.contains("pqc-lms") || haystack.contains("lms-cnsa2") || haystack.contains("lms verifier")
-    {
-        return Some(StandardSpecId::Sp800208LmsHss);
-    }
-    if haystack.contains("fips202") || haystack.contains("keccak") || haystack.contains("sha3") || haystack.contains("shake256")
-    {
-        return Some(StandardSpecId::Fips202Sha3Shake256);
-    }
-    if haystack.contains("rfc3629") || haystack.contains("utf8") || haystack.contains("utf-8") {
-        return Some(StandardSpecId::Rfc3629Utf8);
-    }
-    if haystack.contains("rfc9112") || haystack.contains("http1") || haystack.contains("http/1.1") {
-        return Some(StandardSpecId::Rfc9112Http1);
-    }
-    if haystack.contains("rfc1035") || haystack.contains("dns-wire") || haystack.contains("dns_wire") || haystack.contains("parse-dns") || haystack.contains("dns wire")
-    {
-        return Some(StandardSpecId::Rfc1035Dns);
-    }
-    if haystack.contains("rfc8949") || haystack.contains("cbor") {
-        return Some(StandardSpecId::Rfc8949Cbor);
-    }
-    if haystack.contains("x690") || haystack.contains("x.690") || haystack.contains("asn1") || haystack.contains("asn.1")
-    {
-        return Some(StandardSpecId::X690Asn1Der);
-    }
-    None
+    let haystack = dossier_metadata_haystack(inner);
+    CLASSIFICATION_ORDER.iter().copied().find(|std_id| {
+        std_id
+            .meta()
+            .classification_markers
+            .iter()
+            .any(|marker| haystack.contains(marker))
+    })
 }
 
-fn contains_alpha_bounded_token(haystack: &str, tok: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let tbytes = tok.as_bytes();
-    let mut start = 0usize;
-    while let Some(pos) = haystack[start..].find(tok) {
-        let abs = start + pos;
-        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphabetic();
-        let right_idx = abs + tbytes.len();
-        let right_ok = right_idx == bytes.len() || !bytes[right_idx].is_ascii_alphabetic();
-        if left_ok && right_ok {
-            return true;
-        }
-        start = abs + 1;
-    }
-    false
+fn is_ascii_alpha(b: u8) -> bool {
+    b.is_ascii_alphabetic()
 }
 
 /// Returns `true` if the dossier belongs to Noble's crypto or parser surface and therefore
@@ -906,33 +911,14 @@ pub fn is_crypto_or_parser_dossier(dossier_or_artifact: &Value) -> bool {
         .filter(|v| v.is_object())
         .unwrap_or(dossier_or_artifact);
 
-    if inner
-        .get("standard_spec_required")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
+    if inner.get("standard_spec_required").and_then(Value::as_bool) == Some(true) {
         return true;
     }
     if classify_dossier_standard(dossier_or_artifact).is_some() {
         return true;
     }
 
-    let mut haystack = String::new();
-    for s in [
-        inner
-            .get("identity")
-            .and_then(|i| i.get("spec_sem_id"))
-            .and_then(Value::as_str),
-        inner.get("title").and_then(Value::as_str),
-        inner.get("entry_symbol").and_then(Value::as_str),
-        inner.get("requirement_id").and_then(Value::as_str),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        haystack.push(' ');
-        haystack.push_str(&s.to_ascii_lowercase());
-    }
+    let haystack = dossier_metadata_haystack(inner);
 
     const SUBSTR_MARKERS: &[&str] = &[
         "crypto",
@@ -975,7 +961,7 @@ pub fn is_crypto_or_parser_dossier(dossier_or_artifact: &Value) -> bool {
     ];
     BOUNDED_MARKERS
         .iter()
-        .any(|m| contains_alpha_bounded_token(&haystack, m))
+        .any(|m| contains_bounded_token(&haystack, m, is_ascii_alpha))
 }
 
 /// Verifies that all 11 shipped standards exist as valid, axiom-clean correspondence theorems
@@ -990,4 +976,3 @@ pub fn verify_all_standards_in_library(
     }
     Ok(bindings)
 }
-

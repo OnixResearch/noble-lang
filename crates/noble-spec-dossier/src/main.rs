@@ -7,6 +7,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use noble_spec_dossier::canon::{
@@ -17,8 +18,8 @@ use noble_spec_dossier::dossier::{
     verify_release_dossier_file, VerifyDossierOptions,
 };
 use noble_spec_dossier::spec_breaker::{
-    audit_dossier_file, list_committed_dossiers, red_team_dossier_file,
-    run_spec_breaker_self_test, BATCH_SCHEMA, TRUST_ROLE,
+    audit_dossier_file, list_committed_dossiers, red_team_dossier_file, run_spec_breaker_self_test,
+    BATCH_SCHEMA, TRUST_ROLE,
 };
 use noble_spec_dossier::standards::{verify_all_standards_in_library, StandardSpecId};
 
@@ -49,135 +50,138 @@ fn print_usage() {
     );
 }
 
-fn next_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
-    *idx += 1;
-    match args.get(*idx) {
-        Some(v) if !v.starts_with("--") => Ok(v.clone()),
-        _ => Err(format!("{flag} requires a value")),
+fn fail_json(code: &str, msg: impl AsRef<str>, exit: u8) -> ExitCode {
+    eprintln!("{}", json!({ "error_code": code, "error": msg.as_ref() }));
+    ExitCode::from(exit)
+}
+
+fn print_pretty_json<T: Serialize>(value: &T) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    );
+}
+
+struct ArgParser<'a> {
+    args: &'a [String],
+    idx: usize,
+}
+
+impl<'a> ArgParser<'a> {
+    fn new(args: &'a [String]) -> Self {
+        Self { args, idx: 0 }
+    }
+
+    fn next_flag(&mut self) -> Option<(&'a str, &'a str, Option<&'a str>)> {
+        let raw = self.args.get(self.idx)?.as_str();
+        self.idx += 1;
+        let (key, inline) = match raw.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (raw, None),
+        };
+        Some((raw, key, inline))
+    }
+
+    fn take_value(&mut self, flag: &str, inline: Option<&'a str>) -> Result<&'a str, String> {
+        if let Some(v) = inline {
+            return Ok(v);
+        }
+        match self.args.get(self.idx).map(String::as_str) {
+            Some(v) if !v.starts_with("--") => {
+                self.idx += 1;
+                Ok(v)
+            }
+            _ => Err(format!("{flag} requires a value")),
+        }
+    }
+
+    fn take_path(&mut self, flag: &str, inline: Option<&'a str>) -> Result<PathBuf, String> {
+        self.take_value(flag, inline).map(PathBuf::from)
     }
 }
 
-fn cmd_verify(args: &[String]) -> ExitCode {
+struct VerifyCliArgs {
+    dossier_path: PathBuf,
+    approval_path: Option<PathBuf>,
+    repo_root: PathBuf,
+    allow_legacy_v1: bool,
+    release_profile: bool,
+}
+
+fn parse_verify_args(args: &[String]) -> Result<VerifyCliArgs, String> {
     let mut dossier_path: Option<PathBuf> = None;
     let mut approval_path: Option<PathBuf> = None;
     let mut repo_root = default_repo_root();
     let mut allow_legacy_v1 = false;
     let mut release_profile = false;
-    let mut i = 0usize;
+    let mut parser = ArgParser::new(args);
 
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--dossier" {
-            match next_flag_value(args, &mut i, "--dossier") {
-                Ok(v) => dossier_path = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("{}", json!({ "error_code": "E_USAGE", "error": e }));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--dossier=") {
-            dossier_path = Some(PathBuf::from(v));
-        } else if a == "--approval" {
-            match next_flag_value(args, &mut i, "--approval") {
-                Ok(v) => approval_path = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("{}", json!({ "error_code": "E_USAGE", "error": e }));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--approval=") {
-            approval_path = Some(PathBuf::from(v));
-        } else if a == "--repo-root" {
-            match next_flag_value(args, &mut i, "--repo-root") {
-                Ok(v) => repo_root = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("{}", json!({ "error_code": "E_USAGE", "error": e }));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--repo-root=") {
-            repo_root = PathBuf::from(v);
-        } else if a == "--allow-legacy-v1" {
-            allow_legacy_v1 = true;
-        } else if a == "--release" {
-            release_profile = true;
-        } else if a == "--json" {
-            // JSON output is always emitted cleanly on stdout
-        } else {
-            eprintln!(
-                "{}",
-                json!({ "error_code": "E_USAGE", "error": format!("Unknown argument: {a}") })
-            );
-            return ExitCode::from(2);
+    while let Some((raw, key, inline)) = parser.next_flag() {
+        match (key, inline) {
+            ("--dossier", v) => dossier_path = Some(parser.take_path("--dossier", v)?),
+            ("--approval", v) => approval_path = Some(parser.take_path("--approval", v)?),
+            ("--repo-root", v) => repo_root = parser.take_path("--repo-root", v)?,
+            ("--allow-legacy-v1", None) => allow_legacy_v1 = true,
+            ("--release", None) => release_profile = true,
+            ("--json", None) => {}
+            _ => return Err(format!("Unknown argument: {raw}")),
         }
-        i += 1;
     }
 
-    let Some(path) = dossier_path else {
-        eprintln!(
-            "{}",
-            json!({ "error_code": "E_USAGE", "error": "verify requires --dossier <FILE>" })
-        );
-        return ExitCode::from(2);
+    let dossier_path =
+        dossier_path.ok_or_else(|| "verify requires --dossier <FILE>".to_string())?;
+    Ok(VerifyCliArgs {
+        dossier_path,
+        approval_path,
+        repo_root,
+        allow_legacy_v1,
+        release_profile,
+    })
+}
+
+fn cmd_verify(args: &[String]) -> ExitCode {
+    let parsed = match parse_verify_args(args) {
+        Ok(a) => a,
+        Err(e) => return fail_json("E_USAGE", e, 2),
     };
 
-    let approval_val: Option<Value> = if let Some(ref ap) = approval_path {
+    let approval_val: Option<Value> = if let Some(ref ap) = parsed.approval_path {
         let raw = match fs::read_to_string(ap) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!(
-                    "{}",
-                    json!({ "error_code": "E_IO", "error": format!("Failed to read approval `{}`: {e}", ap.display()) })
+                return fail_json(
+                    "E_IO",
+                    format!("Failed to read approval `{}`: {e}", ap.display()),
+                    2,
                 );
-                return ExitCode::from(2);
             }
         };
         match parse_canon_json(&raw) {
             Ok(c) => Some(c.to_serde_value()),
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    json!({ "error_code": e.code.as_str(), "error": e.message })
-                );
-                return ExitCode::from(1);
-            }
+            Err(e) => return fail_json(e.code.as_str(), e.message, 1),
         }
     } else {
         None
     };
 
     let opts = VerifyDossierOptions {
-        repo_root: &repo_root,
-        allow_legacy_v1,
+        repo_root: &parsed.repo_root,
+        allow_legacy_v1: parsed.allow_legacy_v1,
         approval_record: approval_val.as_ref(),
     };
 
-    let result = if release_profile {
-        verify_release_dossier_file(&path, &opts)
+    let result = if parsed.release_profile {
+        verify_release_dossier_file(&parsed.dossier_path, &opts)
     } else {
-        verify_dossier_file(&path, &opts)
+        verify_dossier_file(&parsed.dossier_path, &opts)
     };
     match result {
         Ok(verified) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": true,
-                    "verified": verified,
-                }))
-                .unwrap_or_default()
-            );
+            print_pretty_json(&json!({ "ok": true, "verified": verified }));
             ExitCode::SUCCESS
         }
         Err(failure) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": false,
-                    "failure": failure,
-                }))
-                .unwrap_or_default()
-            );
+            print_pretty_json(&json!({ "ok": false, "failure": failure }));
             ExitCode::from(1)
         }
     }
@@ -195,60 +199,52 @@ fn collect_all_dossier_files(dossiers_dir: &Path) -> Result<Vec<PathBuf>, String
     Ok(paths)
 }
 
-fn cmd_verify_all(args: &[String]) -> ExitCode {
+struct VerifyAllCliArgs {
+    repo_root: PathBuf,
+    dossiers_dir: Option<PathBuf>,
+    allow_legacy_v1: bool,
+}
+
+fn parse_verify_all_args(args: &[String]) -> Result<VerifyAllCliArgs, String> {
     let mut repo_root = default_repo_root();
     let mut dossiers_dir: Option<PathBuf> = None;
     let mut allow_legacy_v1 = false;
-    let mut i = 0usize;
+    let mut parser = ArgParser::new(args);
 
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--repo-root" {
-            match next_flag_value(args, &mut i, "--repo-root") {
-                Ok(v) => repo_root = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("{}", json!({ "error_code": "E_USAGE", "error": e }));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--repo-root=") {
-            repo_root = PathBuf::from(v);
-        } else if a == "--dossiers-dir" {
-            match next_flag_value(args, &mut i, "--dossiers-dir") {
-                Ok(v) => dossiers_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("{}", json!({ "error_code": "E_USAGE", "error": e }));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--dossiers-dir=") {
-            dossiers_dir = Some(PathBuf::from(v));
-        } else if a == "--allow-legacy-v1" {
-            allow_legacy_v1 = true;
-        } else if a == "--json" {
-            // always JSON
-        } else {
-            eprintln!(
-                "{}",
-                json!({ "error_code": "E_USAGE", "error": format!("Unknown argument: {a}") })
-            );
-            return ExitCode::from(2);
+    while let Some((raw, key, inline)) = parser.next_flag() {
+        match (key, inline) {
+            ("--repo-root", v) => repo_root = parser.take_path("--repo-root", v)?,
+            ("--dossiers-dir", v) => dossiers_dir = Some(parser.take_path("--dossiers-dir", v)?),
+            ("--allow-legacy-v1", None) => allow_legacy_v1 = true,
+            ("--json", None) => {}
+            _ => return Err(format!("Unknown argument: {raw}")),
         }
-        i += 1;
     }
 
-    let dir = dossiers_dir.unwrap_or_else(|| default_dossiers_dir(&repo_root));
+    Ok(VerifyAllCliArgs {
+        repo_root,
+        dossiers_dir,
+        allow_legacy_v1,
+    })
+}
+
+fn cmd_verify_all(args: &[String]) -> ExitCode {
+    let parsed = match parse_verify_all_args(args) {
+        Ok(a) => a,
+        Err(e) => return fail_json("E_USAGE", e, 2),
+    };
+
+    let dir = parsed
+        .dossiers_dir
+        .unwrap_or_else(|| default_dossiers_dir(&parsed.repo_root));
     let files = match collect_all_dossier_files(&dir) {
         Ok(f) => f,
-        Err(e) => {
-            eprintln!("{}", json!({ "error_code": "E_IO", "error": e }));
-            return ExitCode::from(2);
-        }
+        Err(e) => return fail_json("E_IO", e, 2),
     };
 
     let opts = VerifyDossierOptions {
-        repo_root: &repo_root,
-        allow_legacy_v1,
+        repo_root: &parsed.repo_root,
+        allow_legacy_v1: parsed.allow_legacy_v1,
         approval_record: None,
     };
 
@@ -258,7 +254,7 @@ fn cmd_verify_all(args: &[String]) -> ExitCode {
 
     for file in &files {
         let rel = file
-            .strip_prefix(&repo_root)
+            .strip_prefix(&parsed.repo_root)
             .unwrap_or(file)
             .display()
             .to_string();
@@ -287,17 +283,13 @@ fn cmd_verify_all(args: &[String]) -> ExitCode {
         }
     }
 
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "ok": failed == 0,
-            "total": files.len(),
-            "passed": passed,
-            "failed": failed,
-            "results": entries,
-        }))
-        .unwrap_or_default()
-    );
+    print_pretty_json(&json!({
+        "ok": failed == 0,
+        "total": files.len(),
+        "passed": passed,
+        "failed": failed,
+        "results": entries,
+    }));
 
     if failed == 0 {
         ExitCode::SUCCESS
@@ -306,291 +298,204 @@ fn cmd_verify_all(args: &[String]) -> ExitCode {
     }
 }
 
-fn cmd_canon(args: &[String]) -> ExitCode {
+struct CanonCliArgs {
+    input_path: Option<PathBuf>,
+    use_stdin: bool,
+    domain: Option<String>,
+}
+
+fn parse_canon_args(args: &[String]) -> Result<CanonCliArgs, String> {
     let mut input_path: Option<PathBuf> = None;
     let mut use_stdin = false;
     let mut domain: Option<String> = None;
-    let mut i = 0usize;
+    let mut parser = ArgParser::new(args);
 
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--input" {
-            match next_flag_value(args, &mut i, "--input") {
-                Ok(v) => input_path = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("{}", json!({ "error_code": "E_USAGE", "error": e }));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--input=") {
-            input_path = Some(PathBuf::from(v));
-        } else if a == "--stdin" {
-            use_stdin = true;
-        } else if a == "--domain" {
-            match next_flag_value(args, &mut i, "--domain") {
-                Ok(v) => domain = Some(v),
-                Err(e) => {
-                    eprintln!("{}", json!({ "error_code": "E_USAGE", "error": e }));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--domain=") {
-            domain = Some(v.to_string());
-        } else {
-            eprintln!(
-                "{}",
-                json!({ "error_code": "E_USAGE", "error": format!("Unknown argument: {a}") })
-            );
-            return ExitCode::from(2);
+    while let Some((raw, key, inline)) = parser.next_flag() {
+        match (key, inline) {
+            ("--input", v) => input_path = Some(parser.take_path("--input", v)?),
+            ("--stdin", None) => use_stdin = true,
+            ("--domain", v) => domain = Some(parser.take_value("--domain", v)?.to_string()),
+            _ => return Err(format!("Unknown argument: {raw}")),
         }
-        i += 1;
     }
 
-    let raw = if use_stdin {
+    if !use_stdin && input_path.is_none() {
+        return Err("canon requires --input <FILE> or --stdin".to_string());
+    }
+    Ok(CanonCliArgs {
+        input_path,
+        use_stdin,
+        domain,
+    })
+}
+
+fn cmd_canon(args: &[String]) -> ExitCode {
+    let parsed = match parse_canon_args(args) {
+        Ok(a) => a,
+        Err(e) => return fail_json("E_USAGE", e, 2),
+    };
+
+    let raw = if parsed.use_stdin {
         let mut buf = String::new();
         if let Err(e) = io::stdin().read_to_string(&mut buf) {
-            eprintln!("{}", json!({ "error_code": "E_IO", "error": e.to_string() }));
-            return ExitCode::from(2);
+            return fail_json("E_IO", e.to_string(), 2);
         }
         buf
-    } else if let Some(path) = input_path {
+    } else if let Some(path) = parsed.input_path {
         match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!(
-                    "{}",
-                    json!({ "error_code": "E_IO", "error": format!("Failed reading `{}`: {e}", path.display()) })
+                return fail_json(
+                    "E_IO",
+                    format!("Failed reading `{}`: {e}", path.display()),
+                    2,
                 );
-                return ExitCode::from(2);
             }
         }
     } else {
-        eprintln!(
-            "{}",
-            json!({ "error_code": "E_USAGE", "error": "canon requires --input <FILE> or --stdin" })
-        );
-        return ExitCode::from(2);
+        return fail_json("E_USAGE", "canon requires --input <FILE> or --stdin", 2);
     };
 
     let canon = match canonicalize_json_str(&raw) {
         Ok(c) => c,
-        Err(err) => {
-            eprintln!(
-                "{}",
-                json!({ "error_code": err.code.as_str(), "error": err.message })
-            );
-            return ExitCode::from(1);
-        }
+        Err(err) => return fail_json(err.code.as_str(), err.message, 1),
     };
 
     let raw_b3 = blake3_hex(canon.as_bytes());
-    let domain_b3 = match domain {
+    let domain_b3 = match parsed.domain {
         Some(ref dom) => match blake3_domain(dom, canon.as_bytes()) {
             Ok(h) => Some(h),
-            Err(err) => {
-                eprintln!(
-                    "{}",
-                    json!({ "error_code": err.code.as_str(), "error": err.message })
-                );
-                return ExitCode::from(1);
-            }
+            Err(err) => return fail_json(err.code.as_str(), err.message, 1),
         },
         None => None,
     };
 
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "canonical_json": canon,
-            "raw_blake3": raw_b3,
-            "domain": domain,
-            "domain_blake3": domain_b3,
-        }))
-        .unwrap_or_default()
-    );
+    print_pretty_json(&json!({
+        "canonical_json": canon,
+        "raw_blake3": raw_b3,
+        "domain": parsed.domain,
+        "domain_blake3": domain_b3,
+    }));
     ExitCode::SUCCESS
 }
 
-fn cmd_spec_breaker(args: &[String]) -> ExitCode {
-    let mut dossier: Option<PathBuf> = None;
-    let mut all = false;
-    let mut self_test = false;
-    let mut red_team = false;
-    let mut fail_on_exploit = true;
-    let mut max_score: Option<u32> = None;
-    let mut dossiers_dir: Option<PathBuf> = None;
-    let mut i = 0usize;
+struct SpecBreakerCliArgs {
+    dossier: Option<PathBuf>,
+    all: bool,
+    self_test: bool,
+    red_team: bool,
+    fail_on_exploit: bool,
+    max_score: Option<u32>,
+    dossiers_dir: Option<PathBuf>,
+}
 
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--json" {
-            // always JSON
-        } else if a == "--all" {
-            all = true;
-        } else if a == "--self-test" {
-            self_test = true;
-        } else if a == "--red-team" {
-            red_team = true;
-        } else if a == "--fail-on-exploit" {
-            fail_on_exploit = true;
-        } else if a == "--no-fail-on-exploit" {
-            fail_on_exploit = false;
-        } else if a == "--dossier" {
-            match next_flag_value(args, &mut i, "--dossier") {
-                Ok(v) => dossier = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!(
-                        "{}",
-                        json!({ "error_code": "E_SPEC_BREAKER_USAGE", "error": e })
-                    );
-                    return ExitCode::from(2);
+fn parse_spec_breaker_args(args: &[String]) -> Result<SpecBreakerCliArgs, String> {
+    let mut out = SpecBreakerCliArgs {
+        dossier: None,
+        all: false,
+        self_test: false,
+        red_team: false,
+        fail_on_exploit: true,
+        max_score: None,
+        dossiers_dir: None,
+    };
+    let mut parser = ArgParser::new(args);
+
+    while let Some((raw, key, inline)) = parser.next_flag() {
+        match (key, inline) {
+            ("--json", None) => {}
+            ("--all", None) => out.all = true,
+            ("--self-test", None) => out.self_test = true,
+            ("--red-team", None) => out.red_team = true,
+            ("--fail-on-exploit", None) => out.fail_on_exploit = true,
+            ("--no-fail-on-exploit", None) => out.fail_on_exploit = false,
+            ("--dossier", v) => out.dossier = Some(parser.take_path("--dossier", v)?),
+            ("--dossiers-dir", v) => {
+                out.dossiers_dir = Some(parser.take_path("--dossiers-dir", v)?);
+            }
+            ("--max-score", v) => {
+                let raw_score = parser
+                    .take_value("--max-score", v)
+                    .map_err(|_| "--max-score must be integer 0..100".to_string())?;
+                match raw_score.parse::<u32>() {
+                    Ok(n) if n <= 100 => out.max_score = Some(n),
+                    _ => return Err("--max-score must be integer 0..100".to_string()),
                 }
             }
-        } else if let Some(v) = a.strip_prefix("--dossier=") {
-            dossier = Some(PathBuf::from(v));
-        } else if a == "--dossiers-dir" {
-            match next_flag_value(args, &mut i, "--dossiers-dir") {
-                Ok(v) => dossiers_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!(
-                        "{}",
-                        json!({ "error_code": "E_SPEC_BREAKER_USAGE", "error": e })
-                    );
-                    return ExitCode::from(2);
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--dossiers-dir=") {
-            dossiers_dir = Some(PathBuf::from(v));
-        } else if a == "--max-score" {
-            match next_flag_value(args, &mut i, "--max-score")
-                .and_then(|v| v.parse::<u32>().map_err(|_| "--max-score must be integer 0..100".to_string()))
-            {
-                Ok(n) if n <= 100 => max_score = Some(n),
-                _ => {
-                    eprintln!(
-                        "{}",
-                        json!({ "error_code": "E_SPEC_BREAKER_USAGE", "error": "--max-score must be integer 0..100" })
-                    );
-                    return ExitCode::from(2);
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--max-score=") {
-            match v.parse::<u32>() {
-                Ok(n) if n <= 100 => max_score = Some(n),
-                _ => {
-                    eprintln!(
-                        "{}",
-                        json!({ "error_code": "E_SPEC_BREAKER_USAGE", "error": "--max-score must be integer 0..100" })
-                    );
-                    return ExitCode::from(2);
-                }
-            }
-        } else {
-            eprintln!(
-                "{}",
-                json!({ "error_code": "E_SPEC_BREAKER_USAGE", "error": format!("Unknown argument: {a}") })
-            );
-            return ExitCode::from(2);
+            _ => return Err(format!("Unknown argument: {raw}")),
         }
-        i += 1;
     }
 
-    let dir = dossiers_dir.unwrap_or_else(|| default_dossiers_dir(&default_repo_root()));
+    Ok(out)
+}
 
-    if self_test {
+fn cmd_spec_breaker(args: &[String]) -> ExitCode {
+    let parsed = match parse_spec_breaker_args(args) {
+        Ok(a) => a,
+        Err(e) => return fail_json("E_SPEC_BREAKER_USAGE", e, 2),
+    };
+
+    let dir = parsed
+        .dossiers_dir
+        .unwrap_or_else(|| default_dossiers_dir(&default_repo_root()));
+
+    if parsed.self_test {
         return match run_spec_breaker_self_test(&dir, true) {
             Ok(summary) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&summary).unwrap_or_default()
-                );
+                print_pretty_json(&summary);
                 if summary.passed {
                     ExitCode::SUCCESS
                 } else {
                     ExitCode::from(1)
                 }
             }
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    json!({ "error_code": "E_SPEC_BREAKER_FATAL", "error": e })
-                );
-                ExitCode::from(2)
-            }
+            Err(e) => fail_json("E_SPEC_BREAKER_FATAL", e, 2),
         };
     }
 
-    if red_team {
-        let Some(path) = dossier else {
-            eprintln!(
-                "{}",
-                json!({
-                    "error_code": "E_SPEC_BREAKER_USAGE",
-                    "error": "usage: noble-spec-dossier spec-breaker --dossier <FILE.json> --red-team [--fail-on-exploit] [--json]",
-                })
+    if parsed.red_team {
+        let Some(path) = parsed.dossier else {
+            return fail_json(
+                "E_SPEC_BREAKER_USAGE",
+                "usage: noble-spec-dossier spec-breaker --dossier <FILE.json> --red-team [--fail-on-exploit] [--json]",
+                2,
             );
-            return ExitCode::from(2);
         };
         return match red_team_dossier_file(&path) {
             Ok(report) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
-                );
-                if fail_on_exploit && report.surviving_exploits_count > 0 {
+                print_pretty_json(&report);
+                if parsed.fail_on_exploit && report.surviving_exploits_count > 0 {
                     ExitCode::from(1)
                 } else {
                     ExitCode::SUCCESS
                 }
             }
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    json!({ "error_code": "E_SPEC_BREAKER_FATAL", "error": e })
-                );
-                ExitCode::from(2)
-            }
+            Err(e) => fail_json("E_SPEC_BREAKER_FATAL", e, 2),
         };
     }
 
-    if all {
+    if parsed.all {
         let files = match list_committed_dossiers(&dir) {
             Ok(f) => f,
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    json!({ "error_code": "E_SPEC_BREAKER_FATAL", "error": e })
-                );
-                return ExitCode::from(2);
-            }
+            Err(e) => return fail_json("E_SPEC_BREAKER_FATAL", e, 2),
         };
         let mut reports = Vec::with_capacity(files.len());
         for f in &files {
             match audit_dossier_file(f) {
                 Ok(r) => reports.push(r),
-                Err(e) => {
-                    eprintln!(
-                        "{}",
-                        json!({ "error_code": "E_SPEC_BREAKER_FATAL", "error": e })
-                    );
-                    return ExitCode::from(2);
-                }
+                Err(e) => return fail_json("E_SPEC_BREAKER_FATAL", e, 2),
             }
         }
         let all_integrity = reports.iter().all(|r| r.integrity_verified);
         let total_blocking: usize = reports.iter().map(|r| r.blocking_findings_count).sum();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "schema": BATCH_SCHEMA,
-                "trust_role": TRUST_ROLE,
-                "dossiers_audited": reports.len(),
-                "all_integrity_verified": all_integrity,
-                "total_blocking_findings": total_blocking,
-                "reports": reports,
-            }))
-            .unwrap_or_default()
-        );
+        print_pretty_json(&json!({
+            "schema": BATCH_SCHEMA,
+            "trust_role": TRUST_ROLE,
+            "dossiers_audited": reports.len(),
+            "all_integrity_verified": all_integrity,
+            "total_blocking_findings": total_blocking,
+            "reports": reports,
+        }));
         return if all_integrity && total_blocking == 0 {
             ExitCode::SUCCESS
         } else {
@@ -598,142 +503,98 @@ fn cmd_spec_breaker(args: &[String]) -> ExitCode {
         };
     }
 
-    let Some(path) = dossier else {
-        eprintln!(
-            "{}",
-            json!({
-                "error_code": "E_SPEC_BREAKER_USAGE",
-                "error": "usage: noble-spec-dossier spec-breaker (--dossier <FILE.json> [--red-team] | --all | --self-test) [--json] [--max-score <0..100>]",
-            })
+    let Some(path) = parsed.dossier else {
+        return fail_json(
+            "E_SPEC_BREAKER_USAGE",
+            "usage: noble-spec-dossier spec-breaker (--dossier <FILE.json> [--red-team] | --all | --self-test) [--json] [--max-score <0..100>]",
+            2,
         );
-        return ExitCode::from(2);
     };
 
     match audit_dossier_file(&path) {
         Ok(report) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
-            let over_budget = max_score.is_some_and(|m| report.vulnerability_score > m);
+            print_pretty_json(&report);
+            let over_budget = parsed
+                .max_score
+                .is_some_and(|m| report.vulnerability_score > m);
             if !report.integrity_verified || report.blocking_findings_count > 0 || over_budget {
                 ExitCode::from(1)
             } else {
                 ExitCode::SUCCESS
             }
         }
-        Err(e) => {
-            eprintln!(
-                "{}",
-                json!({ "error_code": "E_SPEC_BREAKER_FATAL", "error": e })
-            );
-            ExitCode::from(2)
-        }
+        Err(e) => fail_json("E_SPEC_BREAKER_FATAL", e, 2),
     }
 }
 
-fn cmd_render_md(args: &[String]) -> ExitCode {
+fn parse_render_md_args(args: &[String]) -> Result<PathBuf, String> {
     let mut dossier: Option<PathBuf> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--dossier" {
-            match next_flag_value(args, &mut i, "--dossier") {
-                Ok(v) => dossier = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("{}", json!({ "error_code": "E_USAGE", "error": e }));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--dossier=") {
-            dossier = Some(PathBuf::from(v));
-        } else {
-            eprintln!(
-                "{}",
-                json!({ "error_code": "E_USAGE", "error": format!("Unknown argument: {a}") })
-            );
-            return ExitCode::from(2);
+    let mut parser = ArgParser::new(args);
+
+    while let Some((raw, key, inline)) = parser.next_flag() {
+        match (key, inline) {
+            ("--dossier", v) => dossier = Some(parser.take_path("--dossier", v)?),
+            _ => return Err(format!("Unknown argument: {raw}")),
         }
-        i += 1;
     }
 
-    let Some(path) = dossier else {
-        eprintln!(
-            "{}",
-            json!({ "error_code": "E_USAGE", "error": "render-md requires --dossier <FILE>" })
-        );
-        return ExitCode::from(2);
+    dossier.ok_or_else(|| "render-md requires --dossier <FILE>".to_string())
+}
+
+fn cmd_render_md(args: &[String]) -> ExitCode {
+    let path = match parse_render_md_args(args) {
+        Ok(p) => p,
+        Err(e) => return fail_json("E_USAGE", e, 2),
     };
 
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
-        Err(e) => {
-            eprintln!("{}", json!({ "error_code": "E_IO", "error": e.to_string() }));
-            return ExitCode::from(2);
-        }
+        Err(e) => return fail_json("E_IO", e.to_string(), 2),
     };
     let parsed: Value = match serde_json::from_str(&raw) {
         Ok(v) => v,
-        Err(e) => {
-            eprintln!("{}", json!({ "error_code": "E_JSON", "error": e.to_string() }));
-            return ExitCode::from(1);
-        }
+        Err(e) => return fail_json("E_JSON", e.to_string(), 1),
     };
     println!("{}", render_spec_dossier_markdown(&parsed));
     ExitCode::SUCCESS
 }
 
-fn cmd_verify_standards(args: &[String]) -> ExitCode {
+fn parse_standards_args(
+    args: &[String],
+    allow_json_flag: bool,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
     let mut repo_root = default_repo_root();
     let mut standards_dir: Option<PathBuf> = None;
-    let mut i = 0usize;
+    let mut parser = ArgParser::new(args);
 
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--repo-root" {
-            match next_flag_value(args, &mut i, "--repo-root") {
-                Ok(v) => repo_root = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("{}", json!({ "error_code": "E_USAGE", "error": e }));
-                    return ExitCode::from(2);
-                }
+    while let Some((raw, key, inline)) = parser.next_flag() {
+        match (key, inline) {
+            ("--repo-root", v) => repo_root = parser.take_path("--repo-root", v)?,
+            ("--standards-dir", v) => {
+                standards_dir = Some(parser.take_path("--standards-dir", v)?);
             }
-        } else if let Some(v) = a.strip_prefix("--repo-root=") {
-            repo_root = PathBuf::from(v);
-        } else if a == "--standards-dir" {
-            match next_flag_value(args, &mut i, "--standards-dir") {
-                Ok(v) => standards_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("{}", json!({ "error_code": "E_USAGE", "error": e }));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--standards-dir=") {
-            standards_dir = Some(PathBuf::from(v));
-        } else if a == "--json" {
-            // always JSON
-        } else {
-            eprintln!(
-                "{}",
-                json!({ "error_code": "E_USAGE", "error": format!("Unknown argument: {a}") })
-            );
-            return ExitCode::from(2);
+            ("--json", None) if allow_json_flag => {}
+            _ => return Err(format!("Unknown argument: {raw}")),
         }
-        i += 1;
     }
+
+    Ok((repo_root, standards_dir))
+}
+
+fn cmd_verify_standards(args: &[String]) -> ExitCode {
+    let (repo_root, standards_dir) = match parse_standards_args(args, true) {
+        Ok(parsed) => parsed,
+        Err(e) => return fail_json("E_USAGE", e, 2),
+    };
 
     let bindings = match verify_all_standards_in_library(&repo_root) {
         Ok(b) => b,
         Err(err) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": false,
-                    "error_code": err.code,
-                    "error": err.message,
-                }))
-                .unwrap_or_default()
-            );
+            print_pretty_json(&json!({
+                "ok": false,
+                "error_code": err.code,
+                "error": err.message,
+            }));
             return ExitCode::from(1);
         }
     };
@@ -781,17 +642,13 @@ fn cmd_verify_standards(args: &[String]) -> ExitCode {
         }
     }
 
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "ok": failed == 0,
-            "standards_in_library": bindings.len(),
-            "passed": passed,
-            "failed": failed,
-            "results": results,
-        }))
-        .unwrap_or_default()
-    );
+    print_pretty_json(&json!({
+        "ok": failed == 0,
+        "standards_in_library": bindings.len(),
+        "passed": passed,
+        "failed": failed,
+        "results": results,
+    }));
 
     if failed == 0 {
         ExitCode::SUCCESS
@@ -801,49 +658,18 @@ fn cmd_verify_standards(args: &[String]) -> ExitCode {
 }
 
 fn cmd_generate_standards(args: &[String]) -> ExitCode {
-    let mut repo_root = default_repo_root();
-    let mut standards_dir: Option<PathBuf> = None;
-    let mut i = 0usize;
-
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--repo-root" {
-            match next_flag_value(args, &mut i, "--repo-root") {
-                Ok(v) => repo_root = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("{}", json!({ "error_code": "E_USAGE", "error": e }));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--repo-root=") {
-            repo_root = PathBuf::from(v);
-        } else if a == "--standards-dir" {
-            match next_flag_value(args, &mut i, "--standards-dir") {
-                Ok(v) => standards_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("{}", json!({ "error_code": "E_USAGE", "error": e }));
-                    return ExitCode::from(2);
-                }
-            }
-        } else if let Some(v) = a.strip_prefix("--standards-dir=") {
-            standards_dir = Some(PathBuf::from(v));
-        } else {
-            eprintln!(
-                "{}",
-                json!({ "error_code": "E_USAGE", "error": format!("Unknown argument: {a}") })
-            );
-            return ExitCode::from(2);
-        }
-        i += 1;
-    }
+    let (repo_root, standards_dir) = match parse_standards_args(args, false) {
+        Ok(parsed) => parsed,
+        Err(e) => return fail_json("E_USAGE", e, 2),
+    };
 
     let dir = standards_dir.unwrap_or_else(|| default_standards_dir(&repo_root));
     if let Err(e) = fs::create_dir_all(&dir) {
-        eprintln!(
-            "{}",
-            json!({ "error_code": "E_IO", "error": format!("Failed creating `{}`: {e}", dir.display()) })
+        return fail_json(
+            "E_IO",
+            format!("Failed creating `{}`: {e}", dir.display()),
+            2,
         );
-        return ExitCode::from(2);
     }
 
     let opts = VerifyDossierOptions {
@@ -867,17 +693,14 @@ fn cmd_generate_standards(args: &[String]) -> ExitCode {
         let path = dir.join(std_id.default_dossier_filename());
         let pretty = match serde_json::to_string_pretty(&artifact) {
             Ok(s) => format!("{s}\n"),
-            Err(e) => {
-                eprintln!("{}", json!({ "error_code": "E_JSON", "error": e.to_string() }));
-                return ExitCode::from(1);
-            }
+            Err(e) => return fail_json("E_JSON", e.to_string(), 1),
         };
         if let Err(e) = fs::write(&path, pretty) {
-            eprintln!(
-                "{}",
-                json!({ "error_code": "E_IO", "error": format!("Failed writing `{}`: {e}", path.display()) })
+            return fail_json(
+                "E_IO",
+                format!("Failed writing `{}`: {e}", path.display()),
+                2,
             );
-            return ExitCode::from(2);
         }
         match verify_release_dossier_file(&path, &opts) {
             Ok(v) => generated.push(json!({
@@ -897,15 +720,11 @@ fn cmd_generate_standards(args: &[String]) -> ExitCode {
         }
     }
 
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "ok": true,
-            "generated_count": generated.len(),
-            "standards": generated,
-        }))
-        .unwrap_or_default()
-    );
+    print_pretty_json(&json!({
+        "ok": true,
+        "generated_count": generated.len(),
+        "standards": generated,
+    }));
     ExitCode::SUCCESS
 }
 
@@ -928,12 +747,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         other => {
-            eprintln!(
-                "{}",
-                json!({ "error_code": "E_USAGE", "error": format!("Unknown subcommand: {other}") })
-            );
+            let code = fail_json("E_USAGE", format!("Unknown subcommand: {other}"), 2);
             print_usage();
-            ExitCode::from(2)
+            code
         }
     }
 }

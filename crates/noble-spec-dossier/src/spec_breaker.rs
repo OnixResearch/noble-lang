@@ -214,13 +214,19 @@ fn parse_i128_value(v: &Value) -> Option<i128> {
     }
     if let Some(s) = v.as_str() {
         let trimmed = s.trim();
-        if let Some(rest) = trimmed.strip_prefix("-0x").or_else(|| trimmed.strip_prefix("-0X")) {
+        if let Some(rest) = trimmed
+            .strip_prefix("-0x")
+            .or_else(|| trimmed.strip_prefix("-0X"))
+        {
             if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return i128::from_str_radix(rest, 16).ok().map(|n| -n);
             }
             return None;
         }
-        if let Some(rest) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        if let Some(rest) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
             if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return i128::from_str_radix(rest, 16).ok();
             }
@@ -291,22 +297,51 @@ fn canonical_json_fallback(val: &Value) -> String {
         return c.into_inner();
     }
     // Fallback for test/draft objects containing non-canon float values (e.g. kill_rate: 0.9)
-    fn sort_val(v: &Value) -> Value {
-        match v {
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => v.clone(),
-            Value::Array(a) => Value::Array(a.iter().map(sort_val).collect()),
-            Value::Object(m) => {
-                let sorted: BTreeMap<String, Value> =
-                    m.iter().map(|(k, v)| (k.clone(), sort_val(v))).collect();
-                let mut out = Map::with_capacity(sorted.len());
-                for (k, v) in sorted {
-                    out.insert(k, v);
-                }
-                Value::Object(out)
+    serde_json::to_string(&crate::dossier::sort_serde_keys_legacy(val)).unwrap_or_default()
+}
+
+fn collect_distinct_oracle_outputs(oracle_vectors: &[Value]) -> BTreeSet<String> {
+    let mut distinct_outputs = BTreeSet::new();
+    for v in oracle_vectors {
+        let exp = v.get("expected").unwrap_or(&Value::Null);
+        let key = if let Some(obj) = exp.as_object() {
+            if let Some(rc) = obj.get("rc") {
+                format!("rc:{rc}")
+            } else if let Some(dec) = obj.get("decision") {
+                format!("dec:{dec}")
+            } else if let Some(m) = obj.get("matched") {
+                format!("matched:{m}")
+            } else {
+                canonical_json_fallback(exp)
             }
-        }
+        } else {
+            canonical_json_fallback(exp)
+        };
+        distinct_outputs.insert(key);
     }
-    serde_json::to_string(&sort_val(val)).unwrap_or_default()
+    distinct_outputs
+}
+
+fn push_integrity_finding(
+    integrity_verified: &mut bool,
+    findings: &mut Vec<AuditFinding>,
+    id: &str,
+    title: &str,
+    loophole_mechanism: &str,
+    evidence: Value,
+    human_review_question: &str,
+) {
+    *integrity_verified = false;
+    findings.push(AuditFinding {
+        id: id.to_string(),
+        category: "integrity".to_string(),
+        severity: Severity::Critical,
+        title: title.to_string(),
+        loophole_mechanism: loophole_mechanism.to_string(),
+        evidence,
+        human_review_question: human_review_question.to_string(),
+        suggested_mutant: None,
+    });
 }
 
 fn classify_risk_grade(score: u32, critical_count: usize, high_count: usize) -> RiskGrade {
@@ -453,8 +488,8 @@ pub fn audit_dossier_object(
     let contract_obj =
         parse_json_safe(outer.get("contract_canonical_json").and_then(Value::as_str))
             .or_else(|| dossier.get("contract_layer").cloned());
-    let abi_obj = parse_json_safe(outer.get("abi_canonical_json").and_then(Value::as_str))
-        .or_else(|| {
+    let abi_obj =
+        parse_json_safe(outer.get("abi_canonical_json").and_then(Value::as_str)).or_else(|| {
             dossier
                 .get("abi_layers")
                 .and_then(Value::as_array)
@@ -527,29 +562,26 @@ pub fn audit_dossier_object(
     } else if let Some(decl_b3) = declared_dossier_b3 {
         let mut core = dossier_obj.clone();
         core.remove("dossier_blake3");
-        let dossier_domain = if dossier.get("schema").and_then(Value::as_str)
-            == Some(DOMAIN_DOSSIER_V2)
-        {
-            DOMAIN_DOSSIER_V2
-        } else {
-            DOMAIN_DOSSIER_V1
-        };
+        let dossier_domain =
+            if dossier.get("schema").and_then(Value::as_str) == Some(DOMAIN_DOSSIER_V2) {
+                DOMAIN_DOSSIER_V2
+            } else {
+                DOMAIN_DOSSIER_V1
+            };
         let canon_core = canonical_json_fallback(&Value::Object(core));
         let recomputed = blake3_domain(dossier_domain, canon_core.as_bytes())
             .map(|h| h.into_inner())
             .unwrap_or_default();
         if recomputed != decl_b3.to_ascii_lowercase() {
-            integrity_verified = false;
-            findings.push(AuditFinding {
-                id: "SB_INT_002_DOSSIER_HASH_MISMATCH".to_string(),
-                category: "integrity".to_string(),
-                severity: Severity::Critical,
-                title: "dossier_blake3 tamper or canonical mismatch detected".to_string(),
-                loophole_mechanism: "Dossier contents diverged from declared dossier_blake3, allowing silent spec mutation post-signoff.".to_string(),
-                evidence: json!({ "declared": decl_b3, "recomputed": recomputed }),
-                human_review_question: "Was this frozen dossier modified after generation? Reject and regenerate from clean freeze script.".to_string(),
-                suggested_mutant: None,
-            });
+            push_integrity_finding(
+                &mut integrity_verified,
+                &mut findings,
+                "SB_INT_002_DOSSIER_HASH_MISMATCH",
+                "dossier_blake3 tamper or canonical mismatch detected",
+                "Dossier contents diverged from declared dossier_blake3, allowing silent spec mutation post-signoff.",
+                json!({ "declared": decl_b3, "recomputed": recomputed }),
+                "Was this frozen dossier modified after generation? Reject and regenerate from clean freeze script.",
+            );
         }
     }
 
@@ -559,20 +591,18 @@ pub fn audit_dossier_object(
         .filter(|s| !s.trim().is_empty());
     match spec_canon_raw {
         None => {
-            integrity_verified = false;
-            findings.push(AuditFinding {
-                id: "SB_INT_003_MISSING_SPEC_CANONICAL_JSON".to_string(),
-                category: "integrity".to_string(),
-                severity: Severity::Critical,
-                title: "Missing required Layer 1 spec_canonical_json payload".to_string(),
-                loophole_mechanism: "Omitting outer spec_canonical_json silently bypasses Layer 1 spec_id integrity verification.".to_string(),
-                evidence: json!({
+            push_integrity_finding(
+                &mut integrity_verified,
+                &mut findings,
+                "SB_INT_003_MISSING_SPEC_CANONICAL_JSON",
+                "Missing required Layer 1 spec_canonical_json payload",
+                "Omitting outer spec_canonical_json silently bypasses Layer 1 spec_id integrity verification.",
+                json!({
                     "declared": identity.get("spec_id").cloned().unwrap_or(Value::Null),
                     "spec_canonical_json": outer.get("spec_canonical_json").cloned().unwrap_or(Value::Null),
                 }),
-                human_review_question: "Regenerate this dossier so Layer 1 spec_canonical_json is explicitly bound and verified.".to_string(),
-                suggested_mutant: None,
-            });
+                "Regenerate this dossier so Layer 1 spec_canonical_json is explicitly bound and verified.",
+            );
         }
         Some(spec_raw) => {
             let spec_domain = if identity.get("spec_domain").and_then(Value::as_str)
@@ -595,42 +625,39 @@ pub fn audit_dossier_object(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if recomputed_spec != declared_spec {
-                integrity_verified = false;
-                findings.push(AuditFinding {
-                    id: "SB_INT_003_SPEC_ID_MISMATCH".to_string(),
-                    category: "integrity".to_string(),
-                    severity: Severity::Critical,
-                    title: "Layer 1 spec_id does not match spec_canonical_json".to_string(),
-                    loophole_mechanism: "Spec AST tampered relative to identity.spec_id.".to_string(),
-                    evidence: json!({
+                push_integrity_finding(
+                    &mut integrity_verified,
+                    &mut findings,
+                    "SB_INT_003_SPEC_ID_MISMATCH",
+                    "Layer 1 spec_id does not match spec_canonical_json",
+                    "Spec AST tampered relative to identity.spec_id.",
+                    json!({
                         "declared": identity.get("spec_id").cloned().unwrap_or(Value::Null),
                         "recomputed": recomputed_spec,
                     }),
-                    human_review_question: "Verify why Layer 1 spec_id does not match spec_canonical_json before sign-off.".to_string(),
-                    suggested_mutant: None,
-                });
+                    "Verify why Layer 1 spec_id does not match spec_canonical_json before sign-off.",
+                );
             }
             let parsed_spec = parse_json_safe(Some(spec_raw));
-            let spec_schema_ok = parsed_spec.as_ref().and_then(Value::as_object).is_some_and(
-                |o| {
+            let spec_schema_ok = parsed_spec
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|o| {
                     o.get("pure_spec_ast").is_some_and(Value::is_object)
                         && o.get("spec_sem_id")
                             .and_then(Value::as_str)
                             .is_some_and(|s| !s.is_empty())
-                },
-            );
-            if !spec_schema_ok {
-                integrity_verified = false;
-                findings.push(AuditFinding {
-                    id: "SB_INT_003_INVALID_SPEC_CANONICAL_JSON".to_string(),
-                    category: "integrity".to_string(),
-                    severity: Severity::Critical,
-                    title: "Layer 1 spec_canonical_json failed schema validation".to_string(),
-                    loophole_mechanism: "Malformed spec_canonical_json allows bypassing Layer 1 behavioral AST inspection.".to_string(),
-                    evidence: json!({ "declared": identity.get("spec_id").cloned().unwrap_or(Value::Null) }),
-                    human_review_question: "Fix spec_canonical_json so it decodes to an object with pure_spec_ast and spec_sem_id.".to_string(),
-                    suggested_mutant: None,
                 });
+            if !spec_schema_ok {
+                push_integrity_finding(
+                    &mut integrity_verified,
+                    &mut findings,
+                    "SB_INT_003_INVALID_SPEC_CANONICAL_JSON",
+                    "Layer 1 spec_canonical_json failed schema validation",
+                    "Malformed spec_canonical_json allows bypassing Layer 1 behavioral AST inspection.",
+                    json!({ "declared": identity.get("spec_id").cloned().unwrap_or(Value::Null) }),
+                    "Fix spec_canonical_json so it decodes to an object with pure_spec_ast and spec_sem_id.",
+                );
             }
         }
     }
@@ -641,20 +668,18 @@ pub fn audit_dossier_object(
         .filter(|s| !s.trim().is_empty());
     match contract_canon_raw {
         None => {
-            integrity_verified = false;
-            findings.push(AuditFinding {
-                id: "SB_INT_004_MISSING_CONTRACT_CANONICAL_JSON".to_string(),
-                category: "integrity".to_string(),
-                severity: Severity::Critical,
-                title: "Missing required Layer 2 contract_canonical_json payload".to_string(),
-                loophole_mechanism: "Omitting outer contract_canonical_json silently bypasses Layer 2 contract_id integrity verification.".to_string(),
-                evidence: json!({
+            push_integrity_finding(
+                &mut integrity_verified,
+                &mut findings,
+                "SB_INT_004_MISSING_CONTRACT_CANONICAL_JSON",
+                "Missing required Layer 2 contract_canonical_json payload",
+                "Omitting outer contract_canonical_json silently bypasses Layer 2 contract_id integrity verification.",
+                json!({
                     "declared": identity.get("contract_id").cloned().unwrap_or(Value::Null),
                     "contract_canonical_json": outer.get("contract_canonical_json").cloned().unwrap_or(Value::Null),
                 }),
-                human_review_question: "Regenerate this dossier so Layer 2 contract_canonical_json is explicitly bound and verified.".to_string(),
-                suggested_mutant: None,
-            });
+                "Regenerate this dossier so Layer 2 contract_canonical_json is explicitly bound and verified.",
+            );
         }
         Some(contract_raw) => {
             let recomputed_contract = blake3_domain(DOMAIN_CONTRACT, contract_raw.as_bytes())
@@ -666,20 +691,18 @@ pub fn audit_dossier_object(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if recomputed_contract != declared_contract {
-                integrity_verified = false;
-                findings.push(AuditFinding {
-                    id: "SB_INT_004_CONTRACT_ID_MISMATCH".to_string(),
-                    category: "integrity".to_string(),
-                    severity: Severity::Critical,
-                    title: "Layer 2 contract_id does not match contract_canonical_json".to_string(),
-                    loophole_mechanism: "Contract types/ownership/capabilities tampered relative to identity.contract_id.".to_string(),
-                    evidence: json!({
+                push_integrity_finding(
+                    &mut integrity_verified,
+                    &mut findings,
+                    "SB_INT_004_CONTRACT_ID_MISMATCH",
+                    "Layer 2 contract_id does not match contract_canonical_json",
+                    "Contract types/ownership/capabilities tampered relative to identity.contract_id.",
+                    json!({
                         "declared": identity.get("contract_id").cloned().unwrap_or(Value::Null),
                         "recomputed": recomputed_contract,
                     }),
-                    human_review_question: "Verify why Layer 2 contract_id does not match contract_canonical_json.".to_string(),
-                    suggested_mutant: None,
-                });
+                    "Verify why Layer 2 contract_id does not match contract_canonical_json.",
+                );
             }
             let parsed_contract = parse_json_safe(Some(contract_raw));
             let expected_spec = identity
@@ -700,21 +723,18 @@ pub fn audit_dossier_object(
                         && o.get("ownership").is_some_and(Value::is_object)
                 });
             if !contract_schema_ok {
-                integrity_verified = false;
-                findings.push(AuditFinding {
-                    id: "SB_INT_004_INVALID_CONTRACT_CANONICAL_JSON".to_string(),
-                    category: "integrity".to_string(),
-                    severity: Severity::Critical,
-                    title: "Layer 2 contract_canonical_json failed schema or spec_id binding check"
-                        .to_string(),
-                    loophole_mechanism: "Malformed or unlinked contract_canonical_json bypasses Layer 2 contract verification.".to_string(),
-                    evidence: json!({
+                push_integrity_finding(
+                    &mut integrity_verified,
+                    &mut findings,
+                    "SB_INT_004_INVALID_CONTRACT_CANONICAL_JSON",
+                    "Layer 2 contract_canonical_json failed schema or spec_id binding check",
+                    "Malformed or unlinked contract_canonical_json bypasses Layer 2 contract verification.",
+                    json!({
                         "declared": identity.get("contract_id").cloned().unwrap_or(Value::Null),
                         "bound_spec_id": parsed_contract.as_ref().and_then(|c| c.get("spec_id")).cloned().unwrap_or(Value::Null),
                     }),
-                    human_review_question: "Fix contract_canonical_json so it binds identity.spec_id with valid types and ownership.".to_string(),
-                    suggested_mutant: None,
-                });
+                    "Fix contract_canonical_json so it binds identity.spec_id with valid types and ownership.",
+                );
             }
         }
     }
@@ -729,20 +749,18 @@ pub fn audit_dossier_object(
         .and_then(|a| a.first());
     match abi_canon_raw {
         None => {
-            integrity_verified = false;
-            findings.push(AuditFinding {
-                id: "SB_INT_005_MISSING_ABI_CANONICAL_JSON".to_string(),
-                category: "integrity".to_string(),
-                severity: Severity::Critical,
-                title: "Missing required Layer 3 abi_canonical_json payload".to_string(),
-                loophole_mechanism: "Omitting outer abi_canonical_json silently bypasses Layer 3 abi_id integrity verification.".to_string(),
-                evidence: json!({
+            push_integrity_finding(
+                &mut integrity_verified,
+                &mut findings,
+                "SB_INT_005_MISSING_ABI_CANONICAL_JSON",
+                "Missing required Layer 3 abi_canonical_json payload",
+                "Omitting outer abi_canonical_json silently bypasses Layer 3 abi_id integrity verification.",
+                json!({
                     "declared": first_abi_val.and_then(|a| a.get("abi_id")).cloned().unwrap_or(Value::Null),
                     "abi_canonical_json": outer.get("abi_canonical_json").cloned().unwrap_or(Value::Null),
                 }),
-                human_review_question: "Regenerate this dossier so Layer 3 abi_canonical_json is explicitly bound and verified.".to_string(),
-                suggested_mutant: None,
-            });
+                "Regenerate this dossier so Layer 3 abi_canonical_json is explicitly bound and verified.",
+            );
         }
         Some(abi_raw) => {
             let recomputed_abi = blake3_domain(DOMAIN_ABI, abi_raw.as_bytes())
@@ -761,20 +779,18 @@ pub fn audit_dossier_object(
                     })
                 });
             if !abi_match {
-                integrity_verified = false;
-                findings.push(AuditFinding {
-                    id: "SB_INT_005_ABI_ID_MISMATCH".to_string(),
-                    category: "integrity".to_string(),
-                    severity: Severity::Critical,
-                    title: "Layer 3 abi_id does not match abi_canonical_json".to_string(),
-                    loophole_mechanism: "ABI stack/clobber bounds tampered relative to identity.abi_ids.".to_string(),
-                    evidence: json!({
+                push_integrity_finding(
+                    &mut integrity_verified,
+                    &mut findings,
+                    "SB_INT_005_ABI_ID_MISMATCH",
+                    "Layer 3 abi_id does not match abi_canonical_json",
+                    "ABI stack/clobber bounds tampered relative to identity.abi_ids.",
+                    json!({
                         "declared": first_abi_val.and_then(|a| a.get("abi_id")).cloned().unwrap_or(Value::Null),
                         "recomputed": recomputed_abi,
                     }),
-                    human_review_question: "Verify why Layer 3 abi_id does not match abi_canonical_json.".to_string(),
-                    suggested_mutant: None,
-                });
+                    "Verify why Layer 3 abi_id does not match abi_canonical_json.",
+                );
             }
             let parsed_abi = parse_json_safe(Some(abi_raw));
             let expected_contract = identity
@@ -782,36 +798,36 @@ pub fn audit_dossier_object(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let abi_schema_ok = parsed_abi.as_ref().and_then(Value::as_object).is_some_and(|o| {
-                o.get("contract_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase()
-                    == expected_contract
-                    && o.get("target")
+            let abi_schema_ok = parsed_abi
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|o| {
+                    o.get("contract_id")
                         .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                    && o.get("calling_conv")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                    && o.get("max_stack_bytes").and_then(Value::as_u64).is_some()
-            });
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        == expected_contract
+                        && o.get("target")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                        && o.get("calling_conv")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                        && o.get("max_stack_bytes").and_then(Value::as_u64).is_some()
+                });
             if !abi_schema_ok {
-                integrity_verified = false;
-                findings.push(AuditFinding {
-                    id: "SB_INT_005_INVALID_ABI_CANONICAL_JSON".to_string(),
-                    category: "integrity".to_string(),
-                    severity: Severity::Critical,
-                    title: "Layer 3 abi_canonical_json failed schema or contract_id binding check"
-                        .to_string(),
-                    loophole_mechanism: "Malformed or unlinked abi_canonical_json bypasses Layer 3 ABI verification.".to_string(),
-                    evidence: json!({
+                push_integrity_finding(
+                    &mut integrity_verified,
+                    &mut findings,
+                    "SB_INT_005_INVALID_ABI_CANONICAL_JSON",
+                    "Layer 3 abi_canonical_json failed schema or contract_id binding check",
+                    "Malformed or unlinked abi_canonical_json bypasses Layer 3 ABI verification.",
+                    json!({
                         "declared": first_abi_val.and_then(|a| a.get("abi_id")).cloned().unwrap_or(Value::Null),
                         "bound_contract_id": parsed_abi.as_ref().and_then(|a| a.get("contract_id")).cloned().unwrap_or(Value::Null),
                     }),
-                    human_review_question: "Fix abi_canonical_json so it binds identity.contract_id with valid target, calling_conv, and max_stack_bytes.".to_string(),
-                    suggested_mutant: None,
-                });
+                    "Fix abi_canonical_json so it binds identity.contract_id with valid target, calling_conv, and max_stack_bytes.",
+                );
             }
         }
     }
@@ -1199,9 +1215,7 @@ pub fn audit_dossier_object(
         None => true,
     };
     let has_prime_q = match prime_q {
-        Some(q) => {
-            all_input_nums.contains(&q) || all_vector_names_text.contains(&q.to_string())
-        }
+        Some(q) => all_input_nums.contains(&q) || all_vector_names_text.contains(&q.to_string()),
         None => true,
     };
 
@@ -1304,9 +1318,12 @@ pub fn audit_dossier_object(
             category: "vacuity_and_mutation_coverage".to_string(),
             severity: Severity::Critical,
             title: "Dual-spec differential agreement missing or failed".to_string(),
-            loophole_mechanism: "Single-spec dossiers lack an independent cross-check against formalization bugs.".to_string(),
+            loophole_mechanism:
+                "Single-spec dossiers lack an independent cross-check against formalization bugs."
+                    .to_string(),
             evidence: json!({ "agreed": dual_agreed, "cases_checked": dual_cases }),
-            human_review_question: "Run independent dual-spec differential checking before sign-off.".to_string(),
+            human_review_question:
+                "Run independent dual-spec differential checking before sign-off.".to_string(),
             suggested_mutant: None,
         });
     }
@@ -1358,7 +1375,9 @@ pub fn audit_dossier_object(
     let unnamed_mutants_count = mut_results
         .iter()
         .filter(|m| {
-            m.get("id").and_then(Value::as_str).is_none_or(str::is_empty)
+            m.get("id")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
                 || m.get("description")
                     .and_then(Value::as_str)
                     .is_none_or(str::is_empty)
@@ -1463,24 +1482,7 @@ pub fn audit_dossier_object(
     }
 
     if oracle_vectors.len() >= 2 {
-        let mut distinct_outputs: BTreeSet<String> = BTreeSet::new();
-        for v in oracle_vectors {
-            let exp = v.get("expected").unwrap_or(&Value::Null);
-            let key = if let Some(obj) = exp.as_object() {
-                if let Some(rc) = obj.get("rc") {
-                    format!("rc:{rc}")
-                } else if let Some(dec) = obj.get("decision") {
-                    format!("dec:{dec}")
-                } else if let Some(m) = obj.get("matched") {
-                    format!("matched:{m}")
-                } else {
-                    canonical_json_fallback(exp)
-                }
-            } else {
-                canonical_json_fallback(exp)
-            };
-            distinct_outputs.insert(key);
-        }
+        let distinct_outputs = collect_distinct_oracle_outputs(oracle_vectors);
         if distinct_outputs.len() <= 1 {
             findings.push(AuditFinding {
                 id: "SB_VAC_006_CONSTANT_RETURN_REWARD_HACK".to_string(),
@@ -1578,12 +1580,12 @@ pub fn audit_dossier_object(
         });
     }
 
-    let has_oom = dossier
-        .get("oom_success_region")
-        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new()));
-    let has_pod = dossier
-        .get("pod_store_invariant")
-        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new()));
+    let has_oom = dossier.get("oom_success_region").is_some_and(|v| {
+        !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new())
+    });
+    let has_pod = dossier.get("pod_store_invariant").is_some_and(|v| {
+        !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new())
+    });
     if !has_oom || !has_pod {
         findings.push(AuditFinding {
             id: "SB_ABI_003_MISSING_RESOURCE_INVARIANTS".to_string(),
@@ -1758,7 +1760,11 @@ fn has_paired_tail_dependence_vectors(oracle_vectors: &[Value]) -> bool {
             if out_a == out_b {
                 continue;
             }
-            if a.len() >= 2 && b.len() >= 2 && a[0] == b[0] && (a.len() != b.len() || a[1..] != b[1..]) {
+            if a.len() >= 2
+                && b.len() >= 2
+                && a[0] == b[0]
+                && (a.len() != b.len() || a[1..] != b[1..])
+            {
                 return true;
             }
         }
@@ -1824,8 +1830,8 @@ pub fn red_team_dossier_object(outer: &Value, dossier_path: &str) -> Result<RedT
     let contract_obj =
         parse_json_safe(outer.get("contract_canonical_json").and_then(Value::as_str))
             .or_else(|| dossier.get("contract_layer").cloned());
-    let abi_obj = parse_json_safe(outer.get("abi_canonical_json").and_then(Value::as_str))
-        .or_else(|| {
+    let abi_obj =
+        parse_json_safe(outer.get("abi_canonical_json").and_then(Value::as_str)).or_else(|| {
             dossier
                 .get("abi_layers")
                 .and_then(Value::as_array)
@@ -1903,24 +1909,7 @@ pub fn red_team_dossier_object(outer: &Value, dossier_path: &str) -> Result<RedT
 
     // Class 1: constant_degenerate
     {
-        let mut distinct_outputs = BTreeSet::new();
-        for v in oracle_vectors {
-            let exp = v.get("expected").unwrap_or(&Value::Null);
-            let key = if let Some(obj) = exp.as_object() {
-                if let Some(rc) = obj.get("rc") {
-                    format!("rc:{rc}")
-                } else if let Some(dec) = obj.get("decision") {
-                    format!("dec:{dec}")
-                } else if let Some(m) = obj.get("matched") {
-                    format!("matched:{m}")
-                } else {
-                    canonical_json_fallback(exp)
-                }
-            } else {
-                canonical_json_fallback(exp)
-            };
-            distinct_outputs.insert(key);
-        }
+        let distinct_outputs = collect_distinct_oracle_outputs(oracle_vectors);
         let distinct_witness_rcs: BTreeSet<String> = witnesses
             .iter()
             .filter_map(|w| w.get("rc").map(|r| format!("rc:{r}")))
@@ -2240,9 +2229,9 @@ pub fn red_team_dossier_object(outer: &Value, dossier_path: &str) -> Result<RedT
 
     // Class 6: unbounded_resource_dos
     {
-        let has_oom_region = dossier
-            .get("oom_success_region")
-            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new()));
+        let has_oom_region = dossier.get("oom_success_region").is_some_and(|v| {
+            !v.is_null() && v != &Value::Bool(false) && v != &Value::String(String::new())
+        });
         let max_stack = abi_obj
             .as_ref()
             .and_then(|a| a.get("max_stack_bytes"))
@@ -2633,7 +2622,10 @@ pub fn run_spec_breaker_self_test(
         let mut draft = base_nvme.clone();
         let mut abi: Value =
             serde_json::from_str(draft["abi_canonical_json"].as_str().unwrap_or("{}")).unwrap();
-        if let Some(clobs) = abi.get_mut("allowed_clobbers").and_then(Value::as_array_mut) {
+        if let Some(clobs) = abi
+            .get_mut("allowed_clobbers")
+            .and_then(Value::as_array_mut)
+        {
             clobs.push(Value::String("rbx".to_string()));
         }
         draft["abi_canonical_json"] = Value::String(canonical_json_fallback(&abi));

@@ -230,8 +230,8 @@ pub fn make_diagnostic(
                 .unwrap_or_default()
                 .into_bytes()
         });
-    let diag_blake3 =
-        blake3_domain(DOMAIN_DIAG, &canon_bytes).unwrap_or_else(|_| crate::canon::blake3_hex(&canon_bytes));
+    let diag_blake3 = blake3_domain(DOMAIN_DIAG, &canon_bytes)
+        .unwrap_or_else(|_| crate::canon::blake3_hex(&canon_bytes));
 
     Diagnostic {
         schema: DOMAIN_DIAG,
@@ -314,65 +314,63 @@ pub struct FabricTimingPolicy {
     pub allows_hw_resources: bool,
 }
 
-pub fn classify_target_fabric(target: &str) -> FabricTimingPolicy {
-    let t = target.to_ascii_lowercase();
-    if t.contains("fpga") || t.contains("rtl") || t.contains("asic") {
-        return FabricTimingPolicy {
+const FABRIC_RULES: &[(&[&str], FabricTimingPolicy)] = &[
+    (
+        &["fpga", "rtl", "asic"],
+        FabricTimingPolicy {
             fabric: TargetFabric::FpgaRtl,
             deterministic_cycles: true,
             allows_hw_resources: true,
-        };
-    }
-    if t.contains("riscv")
-        || t.contains("rv32")
-        || t.contains("rv64")
-        || t.contains("vliw")
-        || t.contains("dsp")
-        || t.contains("inorder")
-    {
-        return FabricTimingPolicy {
+        },
+    ),
+    (
+        &["riscv", "rv32", "rv64", "vliw", "dsp", "inorder"],
+        FabricTimingPolicy {
             fabric: TargetFabric::InorderCpuDsp,
             deterministic_cycles: true,
             allows_hw_resources: false,
-        };
-    }
-    if t.contains("x86_64")
-        || t.contains("x86-64")
-        || t.contains("amd64")
-        || t.contains("aarch64")
-        || t.contains("arm64")
-    {
-        return FabricTimingPolicy {
+        },
+    ),
+    (
+        &["x86_64", "x86-64", "amd64", "aarch64", "arm64"],
+        FabricTimingPolicy {
             fabric: TargetFabric::OooCpu,
             deterministic_cycles: false,
             allows_hw_resources: false,
-        };
-    }
-    if t.contains("wasm") {
-        return FabricTimingPolicy {
+        },
+    ),
+    (
+        &["wasm"],
+        FabricTimingPolicy {
             fabric: TargetFabric::PortableBytecode,
             deterministic_cycles: false,
             allows_hw_resources: false,
-        };
-    }
-    if t.contains("ptx")
-        || t.contains("spirv")
-        || t.contains("gpu")
-        || t.contains("tpu")
-        || t.contains("systolic")
-    {
-        return FabricTimingPolicy {
+        },
+    ),
+    (
+        &["ptx", "spirv", "gpu", "tpu", "systolic"],
+        FabricTimingPolicy {
             fabric: TargetFabric::AcceleratorIr,
             deterministic_cycles: false,
             allows_hw_resources: false,
-        };
-    }
-    if t.contains("inet") || t.contains("dataflow") {
-        return FabricTimingPolicy {
+        },
+    ),
+    (
+        &["inet", "dataflow"],
+        FabricTimingPolicy {
             fabric: TargetFabric::DataflowInet,
             deterministic_cycles: false,
             allows_hw_resources: false,
-        };
+        },
+    ),
+];
+
+pub fn classify_target_fabric(target: &str) -> FabricTimingPolicy {
+    let t = target.to_ascii_lowercase();
+    for &(markers, policy) in FABRIC_RULES {
+        if markers.iter().any(|m| t.contains(m)) {
+            return policy;
+        }
     }
     FabricTimingPolicy {
         fabric: TargetFabric::GenericTarget,
@@ -442,6 +440,26 @@ pub struct SpecIdentity {
     pub canonical_json: CanonicalJson,
 }
 
+fn require_json_object(val: &Value, fn_name: &str, field: &str) -> Result<(), IdentityError> {
+    if !val.is_object() {
+        return Err(IdentityError::new(
+            E_IDENTITY_INVALID,
+            format!("{fn_name} requires {field} JSON object"),
+        ));
+    }
+    Ok(())
+}
+
+fn require_nonempty_spec_sem_id(spec_sem_id: &str, fn_name: &str) -> Result<(), IdentityError> {
+    if spec_sem_id.is_empty() {
+        return Err(IdentityError::new(
+            E_IDENTITY_INVALID,
+            format!("{fn_name} requires non-empty spec_sem_id"),
+        ));
+    }
+    Ok(())
+}
+
 /// Layer 1 (legacy v1): `spec_id = BLAKE3("noble-spec/v1", canon{pure_spec_ast, spec_sem_id})`.
 pub fn compute_spec_id_v1(input: &SpecV1Input) -> Result<SpecIdentity, IdentityError> {
     let SpecV1Input {
@@ -449,18 +467,8 @@ pub fn compute_spec_id_v1(input: &SpecV1Input) -> Result<SpecIdentity, IdentityE
         spec_sem_id,
     } = input;
 
-    if !pure_spec_ast.is_object() {
-        return Err(IdentityError::new(
-            E_IDENTITY_INVALID,
-            "compute_spec_id_v1 requires pure_spec_ast JSON object",
-        ));
-    }
-    if spec_sem_id.is_empty() {
-        return Err(IdentityError::new(
-            E_IDENTITY_INVALID,
-            "compute_spec_id_v1 requires non-empty spec_sem_id",
-        ));
-    }
+    require_json_object(pure_spec_ast, "compute_spec_id_v1", "pure_spec_ast")?;
+    require_nonempty_spec_sem_id(spec_sem_id, "compute_spec_id_v1")?;
 
     let canon_ast = CanonValue::from_serde_value(pure_spec_ast)?;
     let mut payload = BTreeMap::new();
@@ -494,18 +502,8 @@ pub fn compute_spec_id_v2_inline(input: &SpecV2InlineInput) -> Result<SpecIdenti
         expected_behavioral_blake3,
     } = input;
 
-    if !pure_spec_ast.is_object() {
-        return Err(IdentityError::new(
-            E_IDENTITY_INVALID,
-            "compute_spec_id_v2_inline requires pure_spec_ast JSON object",
-        ));
-    }
-    if spec_sem_id.is_empty() {
-        return Err(IdentityError::new(
-            E_IDENTITY_INVALID,
-            "compute_spec_id_v2_inline requires non-empty spec_sem_id",
-        ));
-    }
+    require_json_object(pure_spec_ast, "compute_spec_id_v2_inline", "pure_spec_ast")?;
+    require_nonempty_spec_sem_id(spec_sem_id, "compute_spec_id_v2_inline")?;
 
     let canonical_source = canonicalize_lean_source(behavioral_spec_source);
     if canonical_source.is_empty() {
@@ -548,18 +546,8 @@ pub fn compute_spec_id_v2_module(
         expected_behavioral_blake3,
     } = input;
 
-    if !pure_spec_ast.is_object() {
-        return Err(IdentityError::new(
-            E_IDENTITY_INVALID,
-            "compute_spec_id_v2_module requires pure_spec_ast JSON object",
-        ));
-    }
-    if spec_sem_id.is_empty() {
-        return Err(IdentityError::new(
-            E_IDENTITY_INVALID,
-            "compute_spec_id_v2_module requires non-empty spec_sem_id",
-        ));
-    }
+    require_json_object(pure_spec_ast, "compute_spec_id_v2_module", "pure_spec_ast")?;
+    require_nonempty_spec_sem_id(spec_sem_id, "compute_spec_id_v2_module")?;
     if lean_module.is_empty() || lean_defs.is_empty() {
         return Err(IdentityError::new(
             E_SPEC_MISSING_BEHAVIORAL_BINDING,
@@ -567,10 +555,8 @@ pub fn compute_spec_id_v2_module(
         ));
     }
 
-    let extracted =
-        extract_canonical_lean_behavioral_spec(lean_module, lean_defs, repo_root).map_err(|e| {
-            IdentityError::new(E_SPEC_MISSING_BEHAVIORAL_BINDING, e.message)
-        })?;
+    let extracted = extract_canonical_lean_behavioral_spec(lean_module, lean_defs, repo_root)
+        .map_err(|e| IdentityError::new(E_SPEC_MISSING_BEHAVIORAL_BINDING, e.message))?;
 
     if let Some(expected) = expected_behavioral_blake3 {
         if expected != extracted.canonical_behavioral_spec_blake3.as_str() {
@@ -692,9 +678,12 @@ pub fn normalize_sparse_grades(grades: &Value) -> Result<CanonValue, IdentityErr
             }
             Ok(CanonValue::Object(out))
         }
-        Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => Err(
-            IdentityError::new(E_IDENTITY_INVALID, "sparse_grades must be a JSON object or null"),
-        ),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+            Err(IdentityError::new(
+                E_IDENTITY_INVALID,
+                "sparse_grades must be a JSON object or null",
+            ))
+        }
     }
 }
 
@@ -740,18 +729,8 @@ pub fn compute_contract_id(input: &ContractInput) -> Result<ContractIdentity, Id
             "compute_contract_id requires a 64-lowercase-hex spec_id",
         )
     })?;
-    if !types.is_object() {
-        return Err(IdentityError::new(
-            E_IDENTITY_INVALID,
-            "compute_contract_id requires types JSON object",
-        ));
-    }
-    if !ownership.is_object() {
-        return Err(IdentityError::new(
-            E_IDENTITY_INVALID,
-            "compute_contract_id requires ownership JSON object",
-        ));
-    }
+    require_json_object(types, "compute_contract_id", "types")?;
+    require_json_object(ownership, "compute_contract_id", "ownership")?;
 
     let norm_caps = sorted_unique_nonempty_strings(capabilities)?;
     let norm_grades = normalize_sparse_grades(sparse_grades)?;
@@ -855,13 +834,7 @@ pub fn compute_abi_id(input: &AbiInput) -> Result<AbiIdentity, IdentityError> {
     let mut payload = BTreeMap::new();
     payload.insert(
         "allowed_clobbers".to_string(),
-        CanonValue::Array(
-            norm_clobbers
-                .iter()
-                .cloned()
-                .map(CanonValue::Str)
-                .collect(),
-        ),
+        CanonValue::Array(norm_clobbers.iter().cloned().map(CanonValue::Str).collect()),
     );
     payload.insert(
         "calling_conv".to_string(),
@@ -934,8 +907,7 @@ pub fn compute_repr_id(desc: &ReprDescriptor) -> Result<ReprIdentity, IdentityEr
         dict_op_spec_ids,
     } = desc;
 
-    let layout_valid = layout.is_object()
-        || matches!(layout, Value::String(s) if !s.is_empty());
+    let layout_valid = layout.is_object() || matches!(layout, Value::String(s) if !s.is_empty());
     if !layout_valid {
         return Err(IdentityError::new(
             E_IDENTITY_INVALID,
@@ -1108,7 +1080,10 @@ pub fn build_impl_cert(input: &ImplCertInput) -> Result<ImplCert, IdentityError>
         "canonical_tier".to_string(),
         CanonValue::Str(canonical_tier.to_string()),
     );
-    cert_core.insert("checker_id".to_string(), CanonValue::Str(checker_id.clone()));
+    cert_core.insert(
+        "checker_id".to_string(),
+        CanonValue::Str(checker_id.clone()),
+    );
     cert_core.insert(
         "core_sem_id".to_string(),
         CanonValue::Str(core_sem_id.clone()),

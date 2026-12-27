@@ -9,7 +9,7 @@ use noble_pcc_core::dossier_gate_core::{
     check_upper_bound_grade_subsumption, DossierGateError, FloatPrecisionMode, SparseGradeProfile,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::canon::{blake3_domain, canonicalize_serde_value, CanonValue, Hex64};
 use crate::identity::{
@@ -132,26 +132,7 @@ pub fn validate_structured_preconditions(
         }
     }
 
-    let mut required_isa = Vec::new();
-    if let Some(v) = map.get("required_isa") {
-        let Some(arr) = v.as_array() else {
-            return Err(format!(
-                "{role_label}.preconditions.required_isa must be an array of non-empty strings"
-            ));
-        };
-        let mut raw = Vec::with_capacity(arr.len());
-        for item in arr {
-            match item.as_str() {
-                Some(s) if !s.is_empty() => raw.push(s.to_string()),
-                _ => {
-                    return Err(format!(
-                        "{role_label}.preconditions.required_isa must be an array of non-empty strings"
-                    ));
-                }
-            }
-        }
-        required_isa = sorted_unique_nonempty_strings(&raw).map_err(|e| e.message)?;
-    }
+    let required_isa = parse_precondition_string_array(map, "required_isa", role_label)?;
 
     let mut disjoint_buffers = false;
     if let Some(v) = map.get("disjoint_buffers") {
@@ -163,26 +144,7 @@ pub fn validate_structured_preconditions(
         disjoint_buffers = b;
     }
 
-    let mut custom_predicates = Vec::new();
-    if let Some(v) = map.get("custom_predicates") {
-        let Some(arr) = v.as_array() else {
-            return Err(format!(
-                "{role_label}.preconditions.custom_predicates must be an array of non-empty strings"
-            ));
-        };
-        let mut raw = Vec::with_capacity(arr.len());
-        for item in arr {
-            match item.as_str() {
-                Some(s) if !s.is_empty() => raw.push(s.to_string()),
-                _ => {
-                    return Err(format!(
-                        "{role_label}.preconditions.custom_predicates must be an array of non-empty strings"
-                    ));
-                }
-            }
-        }
-        custom_predicates = sorted_unique_nonempty_strings(&raw).map_err(|e| e.message)?;
-    }
+    let custom_predicates = parse_precondition_string_array(map, "custom_predicates", role_label)?;
 
     Ok(ValidatedPreconditions {
         min_buffer_bytes,
@@ -192,6 +154,33 @@ pub fn validate_structured_preconditions(
         disjoint_buffers,
         custom_predicates,
     })
+}
+
+fn parse_precondition_string_array(
+    map: &Map<String, Value>,
+    field: &str,
+    role_label: &str,
+) -> Result<Vec<String>, String> {
+    let Some(v) = map.get(field) else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = v.as_array() else {
+        return Err(format!(
+            "{role_label}.preconditions.{field} must be an array of non-empty strings"
+        ));
+    };
+    let mut raw = Vec::with_capacity(arr.len());
+    for item in arr {
+        match item.as_str() {
+            Some(s) if !s.is_empty() => raw.push(s.to_string()),
+            _ => {
+                return Err(format!(
+                    "{role_label}.preconditions.{field} must be an array of non-empty strings"
+                ));
+            }
+        }
+    }
+    sorted_unique_nonempty_strings(&raw).map_err(|e| e.message)
 }
 
 fn unwrap_preconditions_input(obj: &Value) -> Option<&Value> {
@@ -329,13 +318,18 @@ pub fn precondition_implies(baseline: &Value, candidate: &Value) -> Precondition
             });
         }
         (Some(cand_max), Some(base_max)) => {
-            checked_dimensions.push(format!("preconditions.max_input_bytes:{cand_max}>={base_max}"));
+            checked_dimensions.push(format!(
+                "preconditions.max_input_bytes:{cand_max}>={base_max}"
+            ));
         }
         (None, Some(base_max)) => {
-            checked_dimensions.push(format!("preconditions.max_input_bytes:unbounded>={base_max}"));
+            checked_dimensions.push(format!(
+                "preconditions.max_input_bytes:unbounded>={base_max}"
+            ));
         }
         (None, None) => {
-            checked_dimensions.push("preconditions.max_input_bytes:unbounded>=unbounded".to_string());
+            checked_dimensions
+                .push("preconditions.max_input_bytes:unbounded>=unbounded".to_string());
         }
     }
 
@@ -464,7 +458,9 @@ fn extract_string_array_strict(obj: &Value, field: &str) -> Result<Vec<String>, 
         return Ok(Vec::new());
     }
     let Some(arr) = raw_val.as_array() else {
-        return Err(format!("field `{field}` must be an array of non-empty strings"));
+        return Err(format!(
+            "field `{field}` must be an array of non-empty strings"
+        ));
     };
     let mut set = BTreeSet::new();
     for (idx, item) in arr.iter().enumerate() {
@@ -510,6 +506,138 @@ fn extract_sparse_grade_profile(map: &BTreeMap<String, CanonValue>) -> SparseGra
     }
 }
 
+#[derive(Clone, Copy)]
+enum OomBoundDir {
+    AtLeast,
+    AtMost,
+}
+
+fn check_string_set_subset(
+    c_new: &Value,
+    c_old: &Value,
+    field: &str,
+    subject: &str,
+    extra_reason: &str,
+    enforce_subset: bool,
+    violations: &mut Vec<Violation>,
+    checked_dimensions: &mut Vec<String>,
+) {
+    match (
+        extract_string_array_strict(c_new, field),
+        extract_string_array_strict(c_old, field),
+    ) {
+        (Ok(vals_new), Ok(vals_old)) => {
+            if enforce_subset {
+                let old_set: BTreeSet<&str> = vals_old.iter().map(String::as_str).collect();
+                let has_extra = vals_new.iter().any(|item| !old_set.contains(item.as_str()));
+                if has_extra {
+                    violations.push(Violation {
+                        dimension: field.to_string(),
+                        code: None,
+                        reason: extra_reason.to_string(),
+                        new_val: json!(vals_new),
+                        old_val: json!(vals_old),
+                    });
+                } else {
+                    checked_dimensions.push(format!("{field}:subset"));
+                }
+            }
+        }
+        (Err(err), _) => {
+            violations.push(Violation {
+                dimension: field.to_string(),
+                code: None,
+                reason: format!("Malformed new {subject} {field}: {err}"),
+                new_val: c_new.get(field).cloned().unwrap_or(Value::Null),
+                old_val: c_old.get(field).cloned().unwrap_or(Value::Null),
+            });
+        }
+        (_, Err(err)) => {
+            violations.push(Violation {
+                dimension: field.to_string(),
+                code: None,
+                reason: format!("Malformed old {subject} {field}: {err}"),
+                new_val: c_new.get(field).cloned().unwrap_or(Value::Null),
+                old_val: c_old.get(field).cloned().unwrap_or(Value::Null),
+            });
+        }
+    }
+}
+
+fn normalize_grades_map(
+    raw: &Value,
+    role_title: &str,
+    role_lower: &str,
+    g_new_val: &Value,
+    g_old_val: &Value,
+    violations: &mut Vec<Violation>,
+) -> BTreeMap<String, CanonValue> {
+    let reason = match normalize_sparse_grades(raw) {
+        Ok(CanonValue::Object(m)) => return m,
+        Ok(_) => format!("{role_title} contract sparse_grades did not normalize to a JSON object"),
+        Err(err) => format!("Malformed {role_lower} contract sparse_grades: {err}"),
+    };
+    violations.push(Violation {
+        dimension: "sparse_grades".to_string(),
+        code: None,
+        reason,
+        new_val: g_new_val.clone(),
+        old_val: g_old_val.clone(),
+    });
+    BTreeMap::new()
+}
+
+fn check_oom_bound(
+    oom_old: &Map<String, Value>,
+    oom_new: &Map<String, Value>,
+    field: &str,
+    dir: OomBoundDir,
+    violation_reason: &str,
+    violations: &mut Vec<Violation>,
+    checked_dimensions: &mut Vec<String>,
+) {
+    let Some(old_val) = oom_old.get(field).and_then(Value::as_i64) else {
+        return;
+    };
+    let new_opt = oom_new.get(field).and_then(Value::as_i64);
+    let satisfied = match (dir, new_opt) {
+        (OomBoundDir::AtLeast, Some(n)) => n >= old_val,
+        (OomBoundDir::AtMost, Some(n)) => n <= old_val,
+        (_, None) => false,
+    };
+    if let (true, Some(new_val)) = (satisfied, new_opt) {
+        let op = match dir {
+            OomBoundDir::AtLeast => ">=",
+            OomBoundDir::AtMost => "<=",
+        };
+        checked_dimensions.push(format!("oom.{field}:{new_val}{op}{old_val}"));
+    } else {
+        violations.push(Violation {
+            dimension: format!("oom_success_region.{field}"),
+            code: None,
+            reason: violation_reason.to_string(),
+            new_val: new_opt.map(|n| json!(n)).unwrap_or(Value::Null),
+            old_val: json!(old_val),
+        });
+    }
+}
+
+fn resolve_contract_or_anon_id(contract: &Value) -> String {
+    contract
+        .get("abi_id")
+        .or_else(|| contract.get("contract_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let bytes = canonicalize_serde_value(contract)
+                .map(|c| c.into_inner().into_bytes())
+                .unwrap_or_default();
+            blake3_domain("noble-anon/v1", &bytes)
+                .map(Hex64::into_inner)
+                .unwrap_or_default()
+        })
+}
+
 /// Checks directional subsumption `c_new ⊑ c_old`.
 pub fn check_subsumption(
     c_new: &Value,
@@ -542,49 +670,16 @@ pub fn check_subsumption(
     }
 
     // 3. Capabilities subset (fail-closed on malformed/non-string arrays)
-    match (
-        extract_string_array_strict(c_new, "capabilities"),
-        extract_string_array_strict(c_old, "capabilities"),
-    ) {
-        (Ok(caps_new), Ok(caps_old)) => {
-            let caps_old_set: BTreeSet<&str> = caps_old.iter().map(String::as_str).collect();
-            let extra_caps: Vec<&str> = caps_new
-                .iter()
-                .map(String::as_str)
-                .filter(|c| !caps_old_set.contains(c))
-                .collect();
-            if !extra_caps.is_empty() {
-                violations.push(Violation {
-                    dimension: "capabilities".to_string(),
-                    code: None,
-                    reason: "New contract requests capabilities not permitted by old contract"
-                        .to_string(),
-                    new_val: json!(caps_new),
-                    old_val: json!(caps_old),
-                });
-            } else {
-                checked_dimensions.push("capabilities:subset".to_string());
-            }
-        }
-        (Err(err), _) => {
-            violations.push(Violation {
-                dimension: "capabilities".to_string(),
-                code: None,
-                reason: format!("Malformed new contract capabilities: {err}"),
-                new_val: c_new.get("capabilities").cloned().unwrap_or(Value::Null),
-                old_val: c_old.get("capabilities").cloned().unwrap_or(Value::Null),
-            });
-        }
-        (_, Err(err)) => {
-            violations.push(Violation {
-                dimension: "capabilities".to_string(),
-                code: None,
-                reason: format!("Malformed old contract capabilities: {err}"),
-                new_val: c_new.get("capabilities").cloned().unwrap_or(Value::Null),
-                old_val: c_old.get("capabilities").cloned().unwrap_or(Value::Null),
-            });
-        }
-    }
+    check_string_set_subset(
+        c_new,
+        c_old,
+        "capabilities",
+        "contract",
+        "New contract requests capabilities not permitted by old contract",
+        true,
+        &mut violations,
+        &mut checked_dimensions,
+    );
 
     // 4. Stack bound
     if let Some(old_stack) = c_old.get("max_stack_bytes").and_then(Value::as_i64) {
@@ -615,110 +710,39 @@ pub fn check_subsumption(
     }
 
     // 5. Allowed clobbers subset (fail-closed on malformed/non-string arrays)
-    if c_old
-        .get("allowed_clobbers")
-        .is_some_and(|v| !v.is_null())
-        || c_new
-            .get("allowed_clobbers")
-            .is_some_and(|v| !v.is_null())
-    {
-        match (
-            extract_string_array_strict(c_new, "allowed_clobbers"),
-            extract_string_array_strict(c_old, "allowed_clobbers"),
-        ) {
-            (Ok(clob_new), Ok(clob_old)) => {
-                if c_old.get("allowed_clobbers").is_some_and(|v| !v.is_null()) {
-                    let clob_old_set: BTreeSet<&str> =
-                        clob_old.iter().map(String::as_str).collect();
-                    let extra_clobbers: Vec<&str> = clob_new
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|r| !clob_old_set.contains(r))
-                        .collect();
-                    if !extra_clobbers.is_empty() {
-                        violations.push(Violation {
-                            dimension: "allowed_clobbers".to_string(),
-                            code: None,
-                            reason: "New ABI clobbers registers/resources forbidden by old ABI"
-                                .to_string(),
-                            new_val: json!(clob_new),
-                            old_val: json!(clob_old),
-                        });
-                    } else {
-                        checked_dimensions.push("allowed_clobbers:subset".to_string());
-                    }
-                }
-            }
-            (Err(err), _) => {
-                violations.push(Violation {
-                    dimension: "allowed_clobbers".to_string(),
-                    code: None,
-                    reason: format!("Malformed new ABI allowed_clobbers: {err}"),
-                    new_val: c_new.get("allowed_clobbers").cloned().unwrap_or(Value::Null),
-                    old_val: c_old.get("allowed_clobbers").cloned().unwrap_or(Value::Null),
-                });
-            }
-            (_, Err(err)) => {
-                violations.push(Violation {
-                    dimension: "allowed_clobbers".to_string(),
-                    code: None,
-                    reason: format!("Malformed old ABI allowed_clobbers: {err}"),
-                    new_val: c_new.get("allowed_clobbers").cloned().unwrap_or(Value::Null),
-                    old_val: c_old.get("allowed_clobbers").cloned().unwrap_or(Value::Null),
-                });
-            }
-        }
+    let old_has_clobbers = c_old.get("allowed_clobbers").is_some_and(|v| !v.is_null());
+    if old_has_clobbers || c_new.get("allowed_clobbers").is_some_and(|v| !v.is_null()) {
+        check_string_set_subset(
+            c_new,
+            c_old,
+            "allowed_clobbers",
+            "ABI",
+            "New ABI clobbers registers/resources forbidden by old ABI",
+            old_has_clobbers,
+            &mut violations,
+            &mut checked_dimensions,
+        );
     }
 
     // 6. Sparse grades pointwise ordering (fail-closed on malformed sparse_grades)
     let g_new_val = c_new.get("sparse_grades").unwrap_or(&Value::Null);
     let g_old_val = c_old.get("sparse_grades").unwrap_or(&Value::Null);
-    let g_new_map = match normalize_sparse_grades(g_new_val) {
-        Ok(CanonValue::Object(m)) => m,
-        Ok(_) => {
-            violations.push(Violation {
-                dimension: "sparse_grades".to_string(),
-                code: None,
-                reason: "New contract sparse_grades did not normalize to a JSON object".to_string(),
-                new_val: g_new_val.clone(),
-                old_val: g_old_val.clone(),
-            });
-            BTreeMap::new()
-        }
-        Err(err) => {
-            violations.push(Violation {
-                dimension: "sparse_grades".to_string(),
-                code: None,
-                reason: format!("Malformed new contract sparse_grades: {err}"),
-                new_val: g_new_val.clone(),
-                old_val: g_old_val.clone(),
-            });
-            BTreeMap::new()
-        }
-    };
-    let g_old_map = match normalize_sparse_grades(g_old_val) {
-        Ok(CanonValue::Object(m)) => m,
-        Ok(_) => {
-            violations.push(Violation {
-                dimension: "sparse_grades".to_string(),
-                code: None,
-                reason: "Old contract sparse_grades did not normalize to a JSON object".to_string(),
-                new_val: g_new_val.clone(),
-                old_val: g_old_val.clone(),
-            });
-            BTreeMap::new()
-        }
-        Err(err) => {
-            violations.push(Violation {
-                dimension: "sparse_grades".to_string(),
-                code: None,
-                reason: format!("Malformed old contract sparse_grades: {err}"),
-                new_val: g_new_val.clone(),
-                old_val: g_old_val.clone(),
-            });
-            BTreeMap::new()
-        }
-    };
+    let g_new_map = normalize_grades_map(
+        g_new_val,
+        "New",
+        "new",
+        g_new_val,
+        g_old_val,
+        &mut violations,
+    );
+    let g_old_map = normalize_grades_map(
+        g_old_val,
+        "Old",
+        "old",
+        g_new_val,
+        g_old_val,
+        &mut violations,
+    );
 
     if let Some(target_str) = c_new.get("target").and_then(Value::as_str) {
         let fabric = classify_target_fabric(target_str);
@@ -873,8 +897,8 @@ pub fn check_subsumption(
         };
         let parsed_old = parse_float_precision_mode(old_mode);
         let parsed_new = new_mode_opt.and_then(parse_float_precision_mode);
-        let ok = parsed_old.is_some()
-            && check_float_mode_subsumption(parsed_old, parsed_new).is_ok();
+        let ok =
+            parsed_old.is_some() && check_float_mode_subsumption(parsed_old, parsed_new).is_ok();
         if !ok {
             grade_violation_recorded = true;
             violations.push(Violation {
@@ -923,68 +947,33 @@ pub fn check_subsumption(
                 });
             }
             Some(oom_new) => {
-                if let Some(old_cap) = oom_old.get("min_guaranteed_capacity").and_then(Value::as_i64)
-                {
-                    match oom_new
-                        .get("min_guaranteed_capacity")
-                        .and_then(Value::as_i64)
-                    {
-                        Some(new_cap) if new_cap >= old_cap => {
-                            checked_dimensions.push(format!(
-                                "oom.min_guaranteed_capacity:{new_cap}>={old_cap}"
-                            ));
-                        }
-                        other => {
-                            violations.push(Violation {
-                                dimension: "oom_success_region.min_guaranteed_capacity".to_string(),
-                                code: None,
-                                reason: "New OOM success region narrows guaranteed capacity"
-                                    .to_string(),
-                                new_val: other.map(|n| json!(n)).unwrap_or(Value::Null),
-                                old_val: json!(old_cap),
-                            });
-                        }
-                    }
-                }
-                if let Some(old_entry) = oom_old.get("max_entry_bytes").and_then(Value::as_i64) {
-                    match oom_new.get("max_entry_bytes").and_then(Value::as_i64) {
-                        Some(new_entry) if new_entry >= old_entry => {
-                            checked_dimensions
-                                .push(format!("oom.max_entry_bytes:{new_entry}>={old_entry}"));
-                        }
-                        other => {
-                            violations.push(Violation {
-                                dimension: "oom_success_region.max_entry_bytes".to_string(),
-                                code: None,
-                                reason: "New OOM success region shrinks max guaranteed entry size"
-                                    .to_string(),
-                                new_val: other.map(|n| json!(n)).unwrap_or(Value::Null),
-                                old_val: json!(old_entry),
-                            });
-                        }
-                    }
-                }
-                if let Some(old_free) = oom_old
-                    .get("min_free_arena_bytes")
-                    .and_then(Value::as_i64)
-                {
-                    match oom_new.get("min_free_arena_bytes").and_then(Value::as_i64) {
-                        Some(new_free) if new_free <= old_free => {
-                            checked_dimensions.push(format!(
-                                "oom.min_free_arena_bytes:{new_free}<={old_free}"
-                            ));
-                        }
-                        other => {
-                            violations.push(Violation {
-                                dimension: "oom_success_region.min_free_arena_bytes".to_string(),
-                                code: None,
-                                reason: "New OOM success region requires MORE free arena memory to guarantee success (narrower region)".to_string(),
-                                new_val: other.map(|n| json!(n)).unwrap_or(Value::Null),
-                                old_val: json!(old_free),
-                            });
-                        }
-                    }
-                }
+                check_oom_bound(
+                    oom_old,
+                    oom_new,
+                    "min_guaranteed_capacity",
+                    OomBoundDir::AtLeast,
+                    "New OOM success region narrows guaranteed capacity",
+                    &mut violations,
+                    &mut checked_dimensions,
+                );
+                check_oom_bound(
+                    oom_old,
+                    oom_new,
+                    "max_entry_bytes",
+                    OomBoundDir::AtLeast,
+                    "New OOM success region shrinks max guaranteed entry size",
+                    &mut violations,
+                    &mut checked_dimensions,
+                );
+                check_oom_bound(
+                    oom_old,
+                    oom_new,
+                    "min_free_arena_bytes",
+                    OomBoundDir::AtMost,
+                    "New OOM success region requires MORE free arena memory to guarantee success (narrower region)",
+                    &mut violations,
+                    &mut checked_dimensions,
+                );
             }
         }
     }
@@ -1030,32 +1019,8 @@ pub fn check_subsumption(
     }
 
     checked_dimensions.sort();
-    let from_new = c_new
-        .get("abi_id")
-        .or_else(|| c_new.get("contract_id"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            let bytes = canonicalize_serde_value(c_new)
-                .map(|c| c.into_inner().into_bytes())
-                .unwrap_or_default();
-            blake3_domain("noble-anon/v1", &bytes)
-                .map(Hex64::into_inner)
-                .unwrap_or_default()
-        });
-    let to_old = c_old
-        .get("abi_id")
-        .or_else(|| c_old.get("contract_id"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            let bytes = canonicalize_serde_value(c_old)
-                .map(|c| c.into_inner().into_bytes())
-                .unwrap_or_default();
-            blake3_domain("noble-anon/v1", &bytes)
-                .map(Hex64::into_inner)
-                .unwrap_or_default()
-        });
+    let from_new = resolve_contract_or_anon_id(c_new);
+    let to_old = resolve_contract_or_anon_id(c_old);
     let spec_id = new_spec_id.unwrap_or_default().to_string();
 
     let edge_payload = json!({
