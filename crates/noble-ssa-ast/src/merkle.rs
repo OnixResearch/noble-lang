@@ -71,24 +71,15 @@ pub fn blake3_domain(dom: &str, data: &[u8]) -> S {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn hex_byte_str(b: u8) -> &'static str {
-    match b {
-        0x30u8 => "0",
-        0x31u8 => "1",
-        0x32u8 => "2",
-        0x33u8 => "3",
-        0x34u8 => "4",
-        0x35u8 => "5",
-        0x36u8 => "6",
-        0x37u8 => "7",
-        0x38u8 => "8",
-        0x39u8 => "9",
-        0x61u8 => "a",
-        0x62u8 => "b",
-        0x63u8 => "c",
-        0x64u8 => "d",
-        0x65u8 => "e",
-        0x66u8 => "f",
-        _ => "",
+    let hex: [&str; 16] = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f",
+    ];
+    if b >= 0x30u8 && b <= 0x39u8 {
+        hex[(b - 0x30u8) as usize]
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        hex[(b - 0x61u8 + 10u8) as usize]
+    } else {
+        ""
     }
 }
 
@@ -144,30 +135,27 @@ pub struct StoreWorldMerkleNode {
 impl Mn {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn verify_digest(&self) -> R {
-        let s = self;
-        let raw = decode_hex_bytes(s.canonical_bytes_hex.as_str())?;
-        let ep = b3(&s.entry_pre_blake3)?;
-        let eb = b3(&s.body_blake3)?;
-        let mb = b3(&s.merkle_blake3)?;
-        let mut ds: V<Ed> = V::with_capacity(s.callee_edges.len());
+        let raw = decode_hex_bytes(self.canonical_bytes_hex.as_str())?;
+        let ep = b3(&self.entry_pre_blake3)?;
+        let eb = b3(&self.body_blake3)?;
+        let mb = b3(&self.merkle_blake3)?;
+        let mut ds: V<Ed> = V::with_capacity(self.callee_edges.len());
         let mut i: U = 0;
         #[cfg_attr(
             verus_keep_ghost,
-            verus_spec(invariant i <= s.callee_edges@.len(), decreases s.callee_edges@.len() - i)
+            verus_spec(invariant i <= self.callee_edges@.len(), decreases self.callee_edges@.len() - i)
         )]
-        while i < s.callee_edges.len() {
-            let edge = &s.callee_edges[i];
-            let parts = edge.parts();
-            let p5 = b3(parts.5)?;
-            let p6 = b3(parts.6)?;
-            ds.push(edge.to_desc(p5, p6));
+        while i < self.callee_edges.len() {
+            let e = &self.callee_edges[i];
+            let p = e.parts();
+            ds.push(e.to_desc(b3(p.5)?, b3(p.6)?));
             i += 1;
         }
         let mut eh = vec![0u8; sar::merkle_v2_verify_hdr_cap(ds.len())];
         let mw = match sar::verify_ssa_merkle_v2_from_edges_core(
-            s.schema.as_str().as_bytes(),
-            s.node_kind.as_str().as_bytes(),
-            [s.arity, s.num_slots, s.ret_slot],
+            self.schema.as_str().as_bytes(),
+            self.node_kind.as_str().as_bytes(),
+            [self.arity, self.num_slots, self.ret_slot],
             &ep,
             &eb,
             &mb,
@@ -180,9 +168,9 @@ impl Mn {
         };
         let rd = mw.root_digest();
         match rac::verify_merkle_node_with_witness_core(
-            s.arity,
-            s.num_slots,
-            s.ret_slot,
+            self.arity,
+            self.num_slots,
+            self.ret_slot,
             &rd,
             &mb,
             ds.len(),
@@ -198,34 +186,32 @@ impl Mn {
     verus_spec(res => ensures final(b)@.len() >= old(b)@.len())
 )]
 pub(crate) fn encode_entry_pre_canonical(ep: &Ep, b: &mut VB) -> R {
-    let rc = ep.readable_const.as_slice();
-    let wc = ep.writable_const.as_slice();
-    let rs = ep.readable_slices.as_slice();
-    let ab = ep.arg_bounds.as_slice();
     let mut wt: V<(U, U, u64, u64)> = V::with_capacity(ep.writable_tables.len());
     let mut i: U = 0;
     #[cfg_attr(
         verus_keep_ghost,
-        verus_spec(
-            invariant
-                i <= ep.writable_tables@.len(),
-            decreases ep.writable_tables@.len() - i
-        )
+        verus_spec(invariant i <= ep.writable_tables@.len(), decreases ep.writable_tables@.len() - i)
     )]
     while i < ep.writable_tables.len() {
         let x = &ep.writable_tables[i];
         wt.push((x.ptr_arg, x.cap_arg, x.elem_stride, x.max_cap));
         i += 1;
     }
-    let cap = sar::entry_pre_encoded_cap(rc.len(), wc.len(), rs.len(), wt.len(), ab.len());
+    let cap = sar::entry_pre_encoded_cap(
+        ep.readable_const.len(),
+        ep.writable_const.len(),
+        ep.readable_slices.len(),
+        wt.len(),
+        ep.arg_bounds.len(),
+    );
     let mut t = vec![0u8; cap];
     let n = match sar::encode_entry_pre_into_core(
         ep.has_world_token,
-        rc,
-        wc,
-        rs,
+        ep.readable_const.as_slice(),
+        ep.writable_const.as_slice(),
+        ep.readable_slices.as_slice(),
         wt.as_slice(),
-        ab,
+        ep.arg_bounds.as_slice(),
         t.as_mut_slice(),
     ) {
         Ok(n) => n,
@@ -236,97 +222,141 @@ pub(crate) fn encode_entry_pre_canonical(ep: &Ep, b: &mut VB) -> R {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-fn push_flat_call(
-    c: &mut V<U>,
-    kind: CallTargetKind,
-    d: U,
-    i: U,
-    h: &Bh,
-    a: &[U],
-) -> R<sar::CoreFlatStmt> {
+fn call_stmt(c: &mut V<U>, k: CallTargetKind, d: U, i: U, h: &Bh, a: &[U]) -> R<sar::CoreFlatStmt> {
     let ao = c.len();
     c.extend_from_slice(a);
-    let sw = match kind {
+    let sw = match k {
         CallTargetKind::Builtin => false,
         CallTargetKind::Sw => true,
     };
-    let h32 = b3(h)?;
-    Ok(sar::CoreFlatStmt::Call(sw, d, i, h32, ao, a.len()))
+    Ok(sar::CoreFlatStmt::Call(sw, d, i, b3(h)?, ao, a.len()))
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(decreases s))]
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn flat_stmt_nodes(s: St) -> nat decreases s {
+    match s {
+        St::IfNz { cond: _, then_body: t, else_body: e } => 1 + flat_stmt_nodes(*t) + flat_stmt_nodes(*e),
+        St::ForLoop { count_slot: _, iter_slot: _, body: b } => 1 + flat_stmt_nodes(*b),
+        St::Pair(a, b) => 1 + flat_stmt_nodes(*a) + flat_stmt_nodes(*b),
+        St::Nop
+        | St::SetConst { dst: _, imm: _ }
+        | St::Copy { dst: _, src: _ }
+        | St::BinOp { op: _, dst: _, lhs: _, rhs: _ }
+        | St::Load { rc: _, width: _, dst: _, base: _, idx: _ }
+        | St::LoadBE { rc: _, width: _, dst: _, base: _, idx: _ }
+        | St::Store { rc: _, width: _, base: _, idx: _, val: _ }
+        | St::StoreBE { rc: _, width: _, base: _, idx: _, val: _ }
+        | St::Call { dst: _, callee_idx: _, callee_hash: _, args: _ }
+        | St::CallSW { dst: _, callee_idx: _, callee_hash: _, args: _ }
+        | St::BreakIf { cond_slot: _ } => 1,
+    }
+}
+spec fn flat_stack_nodes(stk: Seq<&St>) -> nat decreases stk.len() {
+    if stk.len() == 0 { 0 } else { flat_stmt_nodes(*stk.last()) + flat_stack_nodes(stk.drop_last()) }
+}
+proof fn lemma_flat_stack_push(stk: Seq<&St>, x: &St)
+    ensures flat_stack_nodes(stk.push(x)) == flat_stmt_nodes(*x) + flat_stack_nodes(stk),
+{
+    assert(stk.push(x).last() == x);
+    assert(stk.push(x).drop_last() =~= stk);
+}
+}
+
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(
+        ensures
+            flat_stack_nodes(final(stk)@) == flat_stmt_nodes(*x) + flat_stack_nodes(old(stk)@),
+    )
+)]
+fn push_stk<'a>(stk: &mut V<&'a St>, x: &'a St) {
+    #[cfg(verus_keep_ghost)]
+    proof! { lemma_flat_stack_push(stk@, x); }
+    stk.push(x);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn flat(s: &St, o: &mut V<sar::CoreFlatStmt>, c: &mut V<U>) -> R {
     use sar::CoreFlatStmt as C;
-    let n = match s {
-        St::Nop => C::Nop,
-        St::SetConst { dst, imm } => C::SetConst(*dst, *imm),
-        St::Copy { dst, src } => C::Copy(*dst, *src),
-        St::BinOp { op, dst, lhs, rhs } => C::BinOp(*op, *dst, *lhs, *rhs),
-        St::Load {
-            rc,
-            width: w,
-            dst,
-            base,
-            idx,
-        } => C::Mem(4, *rc, w.canonical_tag(), *dst, *base, *idx),
-        St::LoadBE {
-            rc,
-            width: w,
-            dst,
-            base,
-            idx,
-        } => C::Mem(5, *rc, w.canonical_tag(), *dst, *base, *idx),
-        St::Store {
-            rc,
-            width: w,
-            base,
-            idx,
-            val,
-        } => C::Mem(6, *rc, w.canonical_tag(), *base, *idx, *val),
-        St::StoreBE {
-            rc,
-            width: w,
-            base,
-            idx,
-            val,
-        } => C::Mem(7, *rc, w.canonical_tag(), *base, *idx, *val),
-        St::Call {
-            dst: d,
-            callee_idx: i,
-            callee_hash: h,
-            args: a,
-        } => push_flat_call(c, CallTargetKind::Builtin, *d, *i, h, a.as_slice())?,
-        St::CallSW {
-            dst: d,
-            callee_idx: i,
-            callee_hash: h,
-            args: a,
-        } => push_flat_call(c, CallTargetKind::Sw, *d, *i, h, a.as_slice())?,
-        St::BreakIf { cond_slot: k } => C::BreakIf(*k),
-        St::IfNz {
-            cond: k,
-            then_body: t,
-            else_body: e,
-        } => {
-            o.push(C::IfNz(*k));
-            flat(t, o, c)?;
-            return flat(e, o, c);
-        }
-        St::ForLoop {
-            count_slot: n,
-            iter_slot: i,
-            body: b,
-        } => {
-            o.push(C::ForLoop(*n, *i));
-            return flat(b, o, c);
-        }
-        St::Pair(a, b) => {
-            o.push(C::Pair);
-            flat(a, o, c)?;
-            return flat(b, o, c);
-        }
-    };
-    o.push(n);
+    let mut stk: V<&St> = vec![s];
+    #[cfg_attr(verus_keep_ghost, verus_spec(decreases flat_stack_nodes(stk@)))]
+    while stk.len() > 0 {
+        let cur = match stk.pop() {
+            Some(cur) => cur,
+            None => break,
+        };
+        let n = match cur {
+            St::Nop => C::Nop,
+            St::SetConst { dst, imm } => C::SetConst(*dst, *imm),
+            St::Copy { dst, src } => C::Copy(*dst, *src),
+            St::BinOp { op, dst, lhs, rhs } => C::BinOp(*op, *dst, *lhs, *rhs),
+            St::Load {
+                rc,
+                width: w,
+                dst,
+                base,
+                idx,
+            } => C::Mem(4, *rc, w.canonical_tag(), *dst, *base, *idx),
+            St::LoadBE {
+                rc,
+                width: w,
+                dst,
+                base,
+                idx,
+            } => C::Mem(5, *rc, w.canonical_tag(), *dst, *base, *idx),
+            St::Store {
+                rc,
+                width: w,
+                base,
+                idx,
+                val,
+            } => C::Mem(6, *rc, w.canonical_tag(), *base, *idx, *val),
+            St::StoreBE {
+                rc,
+                width: w,
+                base,
+                idx,
+                val,
+            } => C::Mem(7, *rc, w.canonical_tag(), *base, *idx, *val),
+            St::Call {
+                dst: d,
+                callee_idx: i,
+                callee_hash: h,
+                args: a,
+            } => call_stmt(c, CallTargetKind::Builtin, *d, *i, h, a.as_slice())?,
+            St::CallSW {
+                dst: d,
+                callee_idx: i,
+                callee_hash: h,
+                args: a,
+            } => call_stmt(c, CallTargetKind::Sw, *d, *i, h, a.as_slice())?,
+            St::BreakIf { cond_slot: k } => C::BreakIf(*k),
+            St::IfNz {
+                cond: k,
+                then_body: t,
+                else_body: e,
+            } => {
+                push_stk(&mut stk, &**e);
+                push_stk(&mut stk, &**t);
+                C::IfNz(*k)
+            }
+            St::ForLoop {
+                count_slot: n,
+                iter_slot: i,
+                body: b,
+            } => {
+                push_stk(&mut stk, &**b);
+                C::ForLoop(*n, *i)
+            }
+            St::Pair(a, b) => {
+                push_stk(&mut stk, &**b);
+                push_stk(&mut stk, &**a);
+                C::Pair
+            }
+        };
+        o.push(n);
+    }
     Ok(())
 }
 
@@ -384,56 +414,52 @@ fn build_flat_prog(i: StoreWorldHashInputs<'_>) -> R<FlatProg> {
     encode_entry_pre_canonical(i.entry_pre, &mut ep)?;
 
     let mut idx: U = 0;
-    #[cfg_attr(
-        verus_keep_ghost,
-        verus_spec(invariant idx <= i.callees@.len(), decreases i.callees@.len() - idx)
-    )]
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant idx <= i.callees@.len(), decreases i.callees@.len() - idx))]
     while idx < i.callees.len() {
         let x = &i.callees[idx];
-        let ssa_b3 = b3(&x.ssa_blake3)?;
-        let raw_b3 = b3(&x.raw_text_blake3)?;
         cs.push(P::bi(
             x.callee_idx,
             x.builtin_kind.canonical_tag(),
-            ssa_b3,
-            raw_b3,
+            b3(&x.ssa_blake3)?,
+            b3(&x.raw_text_blake3)?,
         ));
         idx += 1;
     }
     let s0 = cs.len();
-
     let mut idx2: U = 0;
-    #[cfg_attr(
-        verus_keep_ghost,
-        verus_spec(invariant idx2 <= i.sw_imports@.len(), decreases i.sw_imports@.len() - idx2)
-    )]
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant idx2 <= i.sw_imports@.len(), decreases i.sw_imports@.len() - idx2))]
     while idx2 < i.sw_imports.len() {
         let x = &i.sw_imports[idx2];
         let p = cep.len();
         encode_entry_pre_canonical(&x.entry_pre, &mut cep)?;
-        let l = cep.len() - p;
-        let imp_b3 = b3(&x.import_id_hex)?;
-        cs.push(P::swi(x.callee_idx, x.depth, x.arity, imp_b3, p, l));
+        cs.push(P::swi(
+            x.callee_idx,
+            x.depth,
+            x.arity,
+            b3(&x.import_id_hex)?,
+            p,
+            cep.len() - p,
+        ));
         idx2 += 1;
     }
     let s1 = cs.len();
-
     let mut idx3: U = 0;
-    #[cfg_attr(
-        verus_keep_ghost,
-        verus_spec(invariant idx3 <= i.sw_callees@.len(), decreases i.sw_callees@.len() - idx3)
-    )]
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant idx3 <= i.sw_callees@.len(), decreases i.sw_callees@.len() - idx3))]
     while idx3 < i.sw_callees.len() {
         let x = &i.sw_callees[idx3];
         let p = cep.len();
         encode_entry_pre_canonical(&x.entry_pre, &mut cep)?;
-        let l = cep.len() - p;
-        let ssa_b3 = b3(&x.ssa_blake3)?;
-        let raw_b3 = b3(&x.raw_text_blake3)?;
-        cs.push(P::swc(x.callee_idx, x.depth, x.arity, ssa_b3, raw_b3, p, l));
+        cs.push(P::swc(
+            x.callee_idx,
+            x.depth,
+            x.arity,
+            b3(&x.ssa_blake3)?,
+            b3(&x.raw_text_blake3)?,
+            p,
+            cep.len() - p,
+        ));
         idx3 += 1;
     }
-
     flat(i.body, &mut stmts, &mut args)?;
     Ok(FlatProg {
         hdr,
@@ -457,16 +483,15 @@ fn map_merkle_digest(res: sar::SsaMerkleResult) -> R<B3> {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn compute_store_world_ssa_blake3(i: StoreWorldHashInputs<'_>) -> R<Bh> {
     let fp = build_flat_prog(i)?;
-    let v = fp.view();
-    let rd = map_merkle_digest(sar::hash_ssa_v1_view_core(&v))?;
-    Ok(bh(&rd))
+    Ok(bh(&map_merkle_digest(sar::hash_ssa_v1_view_core(
+        &fp.view(),
+    ))?))
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn compute_portable_store_world_prog_blake3(p: &Pr) -> R<B3> {
     let fp = build_flat_prog(hi(p))?;
-    let v = fp.view();
-    map_merkle_digest(sar::hash_ssa_portable_view_core(&v))
+    map_merkle_digest(sar::hash_ssa_portable_view_core(&fp.view()))
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -495,54 +520,38 @@ pub fn hash_store_world_as_merkle_v2_with_alias(p: &Pr, h: Option<&str>) -> R<Mn
         return Err(AstError::new(sar::E_SW_PARSE, "merkle_bounds"));
     }
     let w = &r.witness;
-    let rd = w.root_digest();
-    let epd = w.entry_pre_digest();
-    let bd = w.body_digest();
-    let mb = bh(&rd);
-
+    let mb = bh(&w.root_digest());
     let mut ls: M<U, S> = M::new();
     let mut i1: U = 0;
-    #[cfg_attr(
-        verus_keep_ghost,
-        verus_spec(invariant i1 <= p.callees@.len(), decreases p.callees@.len() - i1)
-    )]
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i1 <= p.callees@.len(), decreases p.callees@.len() - i1))]
     while i1 < p.callees.len() {
-        let x = &p.callees[i1];
-        ls.insert(x.callee_idx, x.canonical_name.clone());
+        ls.insert(
+            p.callees[i1].callee_idx,
+            p.callees[i1].canonical_name.clone(),
+        );
         i1 += 1;
     }
     let mut i2: U = 0;
-    #[cfg_attr(
-        verus_keep_ghost,
-        verus_spec(invariant i2 <= p.sw_imports@.len(), decreases p.sw_imports@.len() - i2)
-    )]
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i2 <= p.sw_imports@.len(), decreases p.sw_imports@.len() - i2))]
     while i2 < p.sw_imports.len() {
-        let x = &p.sw_imports[i2];
-        ls.insert(x.callee_idx, x.diagnostic_label.clone());
+        ls.insert(
+            p.sw_imports[i2].callee_idx,
+            p.sw_imports[i2].diagnostic_label.clone(),
+        );
         i2 += 1;
     }
     let mut i3: U = 0;
-    #[cfg_attr(
-        verus_keep_ghost,
-        verus_spec(invariant i3 <= p.sw_callees@.len(), decreases p.sw_callees@.len() - i3)
-    )]
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i3 <= p.sw_callees@.len(), decreases p.sw_callees@.len() - i3))]
     while i3 < p.sw_callees.len() {
-        let x = &p.sw_callees[i3];
-        ls.insert(x.callee_idx, x.canonical_name.clone());
+        ls.insert(
+            p.sw_callees[i3].callee_idx,
+            p.sw_callees[i3].canonical_name.clone(),
+        );
         i3 += 1;
     }
-
     let mut callee_edges: V<Me> = V::with_capacity(r.edge_count);
     let mut ei: U = 0;
-    #[cfg_attr(
-        verus_keep_ghost,
-        verus_spec(
-            invariant
-                ei <= r.edge_count,
-                r.edge_count <= eo@.len(),
-            decreases r.edge_count - ei
-        )
-    )]
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant ei <= r.edge_count, r.edge_count <= eo@.len(), decreases r.edge_count - ei))]
     while ei < r.edge_count {
         let d = &eo[ei];
         callee_edges.push(Me::from_desc_hashes(
@@ -552,20 +561,14 @@ pub fn hash_store_world_as_merkle_v2_with_alias(p: &Pr, h: Option<&str>) -> R<Mn
         ));
         ei += 1;
     }
-
     let mut aliases: M<S, Bh> = M::new();
     aliases.insert(p.fn_name.clone(), mb.clone());
-    let source_path_hint = match h {
-        Some(path) => Some(path.to_string()),
-        None => None,
-    };
-
     Ok(Mn {
         schema: "noble-merkle-ssa/v1".to_string(),
         node_kind: "store_world_v2".to_string(),
         merkle_blake3: mb,
-        entry_pre_blake3: bh(&epd),
-        body_blake3: bh(&bd),
+        entry_pre_blake3: bh(&w.entry_pre_digest()),
+        body_blake3: bh(&w.body_digest()),
         arity: w.arity() as U,
         num_slots: w.num_slots() as U,
         ret_slot: w.ret_slot() as U,
@@ -576,7 +579,10 @@ pub fn hash_store_world_as_merkle_v2_with_alias(p: &Pr, h: Option<&str>) -> R<Mn
             root_export_alias: p.fn_name.clone(),
             aliases,
             callee_diagnostic_labels: ls,
-            source_path_hint,
+            source_path_hint: match h {
+                Some(path) => Some(path.to_string()),
+                None => None,
+            },
         },
     })
 }

@@ -2,9 +2,11 @@
 //! Direct Store-Native `NFD1` Lowering Bridge (`noble-lower::flat_dag_bridge`).
 //!
 //! Compiles cryptographically verified, structurally hash-consed `NFD1` flat binary SSA DAGs
-//! ([`FlatDagArena`]) directly into native x86-64 (canonical stack-slot and register-allocated)
-//! and WebAssembly 1.0 (`wasm32`) machine code **without ever emitting or re-parsing `.nssa`
-//! source text**.
+//! ([`FlatDagArena`]) directly into native x86-64 (canonical stack-slot and register-allocated),
+//! AArch64 (`ARMv8-A` AAPCS64), RISC-V 64 (`RV64IM` LP64), and WebAssembly 1.0 (`wasm32`)
+//! machine code — and supplies direct [`StoreWorldSsaProgram`] lifting to
+//! [`crate::multi_target_npkg`] for all 5 targets including clocked Verilog `rtl` — **without
+//! ever emitting or re-parsing `.nssa` source text**.
 //!
 //! **Strict TCB Boundary (`AGENTS.md §3`):**
 //! - `noble-lower` is strictly **untrusted**: this module emits zero Lean source, zero proof
@@ -20,15 +22,17 @@ use noble_ssa::nssa_call_ir::{
     ResolvedCallee, ScalarBinOp,
 };
 use noble_ssa::nssa_store_world_ir::{
-    MemRegionClass, ResolvedStoreWorldCallee, ResolvedSwImport, StoreWidth, StoreWorldEntryPre,
-    StoreWorldSsaProgram, StoreWorldStmt, SwLinkInputTable, WritableTableExtent,
+    MemRegionClass, StoreWidth, StoreWorldEntryPre, StoreWorldProgramParts, StoreWorldSsaProgram,
+    StoreWorldStmt, SwLinkInputTable, WritableTableExtent,
 };
 use noble_verify_ext::flat_ssa_dag::{
     DagDigest, FlatDagArena, FlatDagError, ReconstructedStoreWorldProg,
 };
 use noble_verify_ext::noble_ssa_ast::ast as ast_types;
-use serde::Serialize;
 
+use crate::aarch64_lower::lower_nssa_to_aarch64;
+use crate::shared_ra::kits::riscv64::compile_store_world_to_riscv64;
+use crate::shared_ra::regalloc::RegAllocPolicy;
 use crate::store_world_emit::compile_parsed_store_world_with_link_inputs;
 use crate::store_world_regalloc::compile_store_world_regalloc;
 use crate::wasm_emit::{
@@ -41,11 +45,25 @@ pub const TARGET_ARCH_X86_64_CANONICAL: &str = "x86_64-canonical";
 /// Target architecture tag for register-allocated leaf x86-64 lowering.
 pub const TARGET_ARCH_X86_64_REGALLOC: &str = "x86_64-regalloc";
 
+/// Target architecture tag for AArch64 (`ARMv8-A` AAPCS64) lowering.
+pub const TARGET_ARCH_AARCH64: &str = "aarch64";
+
+/// Target architecture tag for RISC-V 64 (`RV64IM` LP64) lowering.
+pub const TARGET_ARCH_RISCV64: &str = "riscv64";
+
 /// Target architecture tag for WebAssembly 1.0 (`wasm32`) lowering (`T2_PORTABLE_BYTECODE`).
 pub const TARGET_ARCH_WASM32: &str = "wasm32";
 
 /// Canonical alpha-erased export symbol name used when lowering a name-free `NFD1` DAG.
 pub const DEFAULT_NFD1_EXPORT_NAME: &str = "nfd1_entry";
+
+/// Fail-closed error code returned when a caller-supplied NFD1 export symbol name fails strict
+/// identifier validation (`1..=128` ASCII bytes matching `[A-Za-z_][A-Za-z0-9_]*`, no trimming).
+pub const E_FLAT_DAG_INVALID_EXPORT_NAME: &str = "E_FLAT_DAG_INVALID_EXPORT_NAME";
+
+/// Maximum permitted byte length for an NFD1 export symbol name (matches
+/// `WASM_T2_MAX_EXPORT_IDENT_LEN = 128`).
+const MAX_FLAT_DAG_EXPORT_NAME_LEN: usize = 128;
 
 /// Default self-contained WebAssembly linear memory minimum pages (64 KiB).
 const DEFAULT_WASM_MIN_PAGES: u32 = 1;
@@ -65,25 +83,39 @@ pub struct FlatDagCompiledArtifact {
     pub max_stack_bytes: usize,
 }
 
-#[derive(Serialize)]
-struct BridgeRawStoreWorldSsaProgram {
-    fn_name: String,
-    arity: usize,
-    num_slots: usize,
-    frame_bytes: usize,
-    body: StoreWorldStmt,
-    ret_slot: usize,
-    entry_pre: StoreWorldEntryPre,
-    callees: Vec<ResolvedCallee>,
-    sw_callees: Vec<ResolvedStoreWorldCallee>,
-    sw_imports: Vec<ResolvedSwImport>,
-    ssa_blake3: Blake3Hex,
+/// Decoded, cryptographically verified `NFD1` flat binary SSA DAG lifted directly into a
+/// validated [`StoreWorldSsaProgram`] without emitting or re-parsing `.nssa` source text.
+#[derive(Clone, Debug)]
+pub struct DecodedFlatStoreWorld {
+    pub root_digest: DagDigest,
+    pub canonical_ssa_blake3: String,
+    pub program: StoreWorldSsaProgram,
 }
 
-struct DecodedFlatStoreWorld {
-    root_digest: DagDigest,
-    canonical_ssa_blake3: String,
-    program: StoreWorldSsaProgram,
+fn validate_export_name(export_name: &str) -> Result<&str, String> {
+    let bytes = export_name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_FLAT_DAG_EXPORT_NAME_LEN {
+        return Err(format!(
+            "{E_FLAT_DAG_INVALID_EXPORT_NAME}: export_name byte length {} outside 1..={MAX_FLAT_DAG_EXPORT_NAME_LEN}",
+            bytes.len()
+        ));
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return Err(format!(
+            "{E_FLAT_DAG_INVALID_EXPORT_NAME}: export_name must start with ASCII [A-Za-z_] (no leading whitespace or digits)"
+        ));
+    }
+    if bytes
+        .iter()
+        .skip(1)
+        .any(|&b| !(b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        return Err(format!(
+            "{E_FLAT_DAG_INVALID_EXPORT_NAME}: export_name must contain only ASCII [A-Za-z0-9_] bytes"
+        ));
+    }
+    Ok(export_name)
 }
 
 fn format_flat_dag_err(err: FlatDagError) -> String {
@@ -490,10 +522,7 @@ fn lift_reconstructed_to_ssa_program(
     canonical_ssa_blake3: &str,
     export_name: &str,
 ) -> Result<StoreWorldSsaProgram, String> {
-    let trimmed_name = export_name.trim();
-    if trimmed_name.is_empty() {
-        return Err("E_FLAT_DAG_EMPTY_EXPORT_NAME: export_name must not be empty".to_string());
-    }
+    let valid_export_name = validate_export_name(export_name)?;
 
     let ReconstructedStoreWorldProg {
         arity,
@@ -527,8 +556,8 @@ fn lift_reconstructed_to_ssa_program(
         format!("E_FLAT_DAG_BRIDGE_HEX: invalid canonical_ssa_blake3 `{canonical_ssa_blake3}`: {e}")
     })?;
 
-    let raw = BridgeRawStoreWorldSsaProgram {
-        fn_name: trimmed_name.to_string(),
+    let program = StoreWorldSsaProgram::from_validated_parts(StoreWorldProgramParts {
+        fn_name: valid_export_name.to_string(),
         arity: *arity,
         num_slots: *num_slots,
         frame_bytes: *frame_bytes,
@@ -539,12 +568,8 @@ fn lift_reconstructed_to_ssa_program(
         sw_callees: Vec::new(),
         sw_imports: Vec::new(),
         ssa_blake3: ssa_hex,
-    };
-
-    let raw_value =
-        serde_json::to_value(&raw).map_err(|e| format!("E_FLAT_DAG_BRIDGE_SERIALIZE: {e}"))?;
-    let program: StoreWorldSsaProgram = serde_json::from_value(raw_value)
-        .map_err(|e| format!("E_FLAT_DAG_PROGRAM_INVALID: {e}"))?;
+    })
+    .map_err(|e| format!("E_FLAT_DAG_PROGRAM_INVALID: {e}"))?;
 
     if program.ssa_blake3() != canonical_ssa_blake3 {
         return Err(format!(
@@ -557,10 +582,14 @@ fn lift_reconstructed_to_ssa_program(
     Ok(program)
 }
 
-fn decode_and_lift_store_world(
+/// Decode an `NFD1` binary flat SSA DAG fail-closed via [`FlatDagArena::decode_nfd1`] and lift
+/// it directly into a validated [`StoreWorldSsaProgram`] without emitting or re-parsing `.nssa`
+/// source text.
+pub fn decode_and_lift_nfd1_program(
     nfd1_bytes: &[u8],
     export_name: &str,
 ) -> Result<DecodedFlatStoreWorld, String> {
+    let valid_export_name = validate_export_name(export_name)?;
     let arena = FlatDagArena::decode_nfd1(nfd1_bytes).map_err(format_flat_dag_err)?;
     let root_digest = arena.root_digest();
     let reconstructed = arena.to_store_world_prog().map_err(format_flat_dag_err)?;
@@ -569,8 +598,11 @@ fn decode_and_lift_store_world(
         .map_err(format_flat_dag_err)?
         .as_str()
         .to_string();
-    let program =
-        lift_reconstructed_to_ssa_program(&reconstructed, &canonical_ssa_blake3, export_name)?;
+    let program = lift_reconstructed_to_ssa_program(
+        &reconstructed,
+        &canonical_ssa_blake3,
+        valid_export_name,
+    )?;
     Ok(DecodedFlatStoreWorld {
         root_digest,
         canonical_ssa_blake3,
@@ -583,7 +615,7 @@ fn decode_and_lift_store_world(
 pub fn compile_x86_canonical_from_nfd1(
     nfd1_bytes: &[u8],
 ) -> Result<FlatDagCompiledArtifact, String> {
-    let decoded = decode_and_lift_store_world(nfd1_bytes, DEFAULT_NFD1_EXPORT_NAME)?;
+    let decoded = decode_and_lift_nfd1_program(nfd1_bytes, DEFAULT_NFD1_EXPORT_NAME)?;
     let empty_links = SwLinkInputTable::new();
     let art = compile_parsed_store_world_with_link_inputs(&decoded.program, None, &empty_links)
         .map_err(|e| e.to_string())?;
@@ -603,7 +635,7 @@ pub fn compile_x86_canonical_from_nfd1(
 pub fn compile_x86_regalloc_from_nfd1(
     nfd1_bytes: &[u8],
 ) -> Result<FlatDagCompiledArtifact, String> {
-    let decoded = decode_and_lift_store_world(nfd1_bytes, DEFAULT_NFD1_EXPORT_NAME)?;
+    let decoded = decode_and_lift_nfd1_program(nfd1_bytes, DEFAULT_NFD1_EXPORT_NAME)?;
     let art = compile_store_world_regalloc(&decoded.program).map_err(|e| e.to_string())?;
     Ok(FlatDagCompiledArtifact {
         root_digest: decoded.root_digest,
@@ -616,13 +648,61 @@ pub fn compile_x86_regalloc_from_nfd1(
     })
 }
 
+/// Decode an `NFD1` binary flat SSA DAG fail-closed and compile directly to AArch64 (`ARMv8-A`
+/// AAPCS64) machine code via [`lower_nssa_to_aarch64`] without ever touching `.nssa` source text.
+pub fn compile_aarch64_from_nfd1(nfd1_bytes: &[u8]) -> Result<FlatDagCompiledArtifact, String> {
+    let decoded = decode_and_lift_nfd1_program(nfd1_bytes, DEFAULT_NFD1_EXPORT_NAME)?;
+    let kernel = lower_nssa_to_aarch64(&decoded.program).map_err(|e| e.to_string())?;
+    let stack_bytes = usize::try_from(kernel.static_stack_bound_bytes).map_err(|_| {
+        "E_FLAT_DAG_AARCH64_STACK_OVERFLOW: static_stack_bound_bytes overflows usize".to_string()
+    })?;
+    Ok(FlatDagCompiledArtifact {
+        root_digest: decoded.root_digest,
+        canonical_ssa_blake3: decoded.canonical_ssa_blake3,
+        target_arch: TARGET_ARCH_AARCH64,
+        machine_code: kernel.bytes,
+        code_blake3: kernel.blake3_hex.as_str().to_string(),
+        frame_bytes: stack_bytes,
+        max_stack_bytes: stack_bytes,
+    })
+}
+
+/// Decode an `NFD1` binary flat SSA DAG fail-closed and compile directly to RISC-V 64 (`RV64IM`
+/// LP64) machine code via [`compile_store_world_to_riscv64`] using an explicit
+/// [`RegAllocPolicy`], without ever touching `.nssa` source text.
+pub fn compile_riscv64_from_nfd1_with_policy(
+    nfd1_bytes: &[u8],
+    policy: RegAllocPolicy,
+) -> Result<FlatDagCompiledArtifact, String> {
+    let decoded = decode_and_lift_nfd1_program(nfd1_bytes, DEFAULT_NFD1_EXPORT_NAME)?;
+    let rv64 =
+        compile_store_world_to_riscv64(&decoded.program, policy).map_err(|e| e.to_string())?;
+    let code_blake3 = blake3::hash(&rv64.lowered.text_bytes).to_hex().to_string();
+    Ok(FlatDagCompiledArtifact {
+        root_digest: decoded.root_digest,
+        canonical_ssa_blake3: decoded.canonical_ssa_blake3,
+        target_arch: TARGET_ARCH_RISCV64,
+        machine_code: rv64.lowered.text_bytes,
+        code_blake3,
+        frame_bytes: rv64.lowered.frame_bytes,
+        max_stack_bytes: rv64.lowered.peak_stack_bytes,
+    })
+}
+
+/// Decode an `NFD1` binary flat SSA DAG fail-closed and compile directly to RISC-V 64 (`RV64IM`
+/// LP64) machine code (`RegAllocPolicy::CanonicalLinkedPcc`) without ever touching `.nssa`
+/// source text.
+pub fn compile_riscv64_from_nfd1(nfd1_bytes: &[u8]) -> Result<FlatDagCompiledArtifact, String> {
+    compile_riscv64_from_nfd1_with_policy(nfd1_bytes, RegAllocPolicy::CanonicalLinkedPcc)
+}
+
 /// Decode an `NFD1` binary flat SSA DAG fail-closed and compile directly to a validated
 /// WebAssembly 1.0 (`wasm32`) module binary using a specified export symbol name.
 pub fn compile_wasm32_from_nfd1_with_export(
     nfd1_bytes: &[u8],
     export_name: &str,
 ) -> Result<FlatDagCompiledArtifact, String> {
-    let decoded = decode_and_lift_store_world(nfd1_bytes, export_name)?;
+    let decoded = decode_and_lift_nfd1_program(nfd1_bytes, export_name)?;
     let opts =
         WasmEmitOptions::defined_memory(DEFAULT_WASM_MIN_PAGES, Some(DEFAULT_WASM_MAX_PAGES))
             .map_err(|e| e.to_string())?;

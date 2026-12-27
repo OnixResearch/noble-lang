@@ -1,9 +1,14 @@
 #![forbid(unsafe_code)]
 //! Unified Native Rust Multi-Target `.npkg v3` Slice Emission (`multi_target_npkg.rs`).
 //!
-//! Takes ONE canonical `.nssa` StoreWorld program (one target-agnostic 4-layer `spec_id` =
-//! `BLAKE3("noble-spec/v1", canon{pure_spec_ast, spec_sem_id})`) and lowers/assembles a
-//! deterministic 5-target bundle directly in safe Rust — replacing fragmented `.mjs` scripts:
+//! Takes ONE canonical StoreWorld program — either parsed from `.nssa` source text
+//! ([`lower_nssa_to_multi_target_npkg_v3`]) or decoded fail-closed from a store-native `NFD1`
+//! flat binary SSA DAG ([`lower_nfd1_to_multi_target_npkg_v3`],
+//! [`lower_nfd1_to_multi_target_npkg_v3_with_export`]) with ZERO `.nssa` text re-parsing —
+//! bound to one target-agnostic Layer-1 `spec_id` =
+//! `BLAKE3("noble-spec/v1", canon{pure_spec_ast, spec_sem_id})` (computed directly from the
+//! parsed/lifted [`StoreWorldSsaProgram`] AST, never from raw `.nssa` text) and lowers/assembles
+//! a deterministic 5-target bundle directly in safe Rust — replacing fragmented `.mjs` scripts:
 //! 1. `x86_64` (`T1_NATIVE_BYTES`, System V AMD64 via `compile_store_world_regalloc`)
 //! 2. `aarch64` (`T1_NATIVE_BYTES`, AAPCS64 via `lower_nssa_to_aarch64`)
 //! 3. `riscv64` (`T1_NATIVE_BYTES`, LP64 via `compile_store_world_to_riscv64`)
@@ -30,6 +35,7 @@ use noble_ssa::nssa_store_world_ir::{
 };
 
 use crate::aarch64_lower::lower_nssa_to_aarch64;
+use crate::flat_dag_bridge::{decode_and_lift_nfd1_program, DEFAULT_NFD1_EXPORT_NAME};
 use crate::shared_ra::kits::riscv64::compile_store_world_to_riscv64;
 use crate::shared_ra::regalloc::RegAllocPolicy;
 use crate::store_world_regalloc::compile_store_world_regalloc;
@@ -236,7 +242,10 @@ pub fn compute_store_world_spec_id(
     canonical_blake3_domain(DOMAIN_SPEC, &payload).map_err(|e| {
         MultiTargetNpkgError::new(
             "E_MULTI_TARGET_SPEC_ID_FAILED",
-            format!("failed computing canonical spec_id: {}: {}", e.code, e.message),
+            format!(
+                "failed computing canonical spec_id: {}: {}",
+                e.code, e.message
+            ),
         )
     })
 }
@@ -325,7 +334,10 @@ fn make_slice(
     if payload_bytes.is_empty() {
         return Err(MultiTargetNpkgError::new(
             "E_MULTI_TARGET_EMPTY_SLICE",
-            format!("target `{}` produced empty payload bytes", target.canonical_tag()),
+            format!(
+                "target `{}` produced empty payload bytes",
+                target.canonical_tag()
+            ),
         ));
     }
     let payload_len = payload_bytes.len();
@@ -520,11 +532,7 @@ fn emit_rtl_stmt(
 }
 
 fn sanitize_verilog_ident(name: &str) -> Result<String, MultiTargetNpkgError> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err(MultiTargetNpkgError::new(
             "E_MULTI_TARGET_INVALID_IDENT",
             format!("kernel function name `{name}` is not a valid ASCII Verilog identifier"),
@@ -569,7 +577,11 @@ fn lower_store_world_to_clocked_rtl(
     let _ = writeln!(src, "  output reg         valid_out,");
     let _ = writeln!(src, "  output reg  [63:0] ret_val");
     let _ = writeln!(src, ");");
-    let _ = writeln!(src, "  reg [63:0] slot [0:{}];", num_slots.saturating_sub(1));
+    let _ = writeln!(
+        src,
+        "  reg [63:0] slot [0:{}];",
+        num_slots.saturating_sub(1)
+    );
     if stats.mem_ops > 0 {
         let _ = writeln!(src, "  reg [63:0] ram_mem [0:4095];");
     }
@@ -617,20 +629,28 @@ fn lower_store_world_to_clocked_rtl(
     Ok((src.into_bytes(), meta))
 }
 
-/// Lowers one canonical `.nssa` source directly in Rust across all 5 targets
-/// (`x86_64`, `aarch64`, `riscv64`, `wasm32`, clocked `rtl` Verilog) bound to one shared
-/// Layer-1 `spec_id`.
-pub fn lower_nssa_to_multi_target_npkg_v3(
-    nssa_src: &str,
+/// Shared 5-target lowering core over a validated [`StoreWorldSsaProgram`].
+///
+/// Both [`lower_nssa_to_multi_target_npkg_v3`] and [`lower_nfd1_to_multi_target_npkg_v3`]
+/// delegate 100% of target lowering, Layer-1 `spec_id` derivation, slice digest binding,
+/// and fail-closed bundle verification here with zero duplicated logic.
+///
+/// Note on identity derivation:
+/// - `spec_id` is derived strictly from the canonical `StoreWorldSsaProgram` AST
+///   (`fn_name`, `arity`, `num_slots`, `ret_slot`, `body`, `spec_sem_id`) via
+///   [`compute_store_world_spec_id`] — never from raw `.nssa` text.
+/// - `nssa_source_blake3` carries `blake3_domain(MULTI_TARGET_SSA_DOMAIN, nssa_src)` for
+///   text inputs (preserving exact `.nssa` bundle digests) and the alpha-canonical
+///   `decoded.canonical_ssa_blake3` (`prog.ssa_blake3()`) for store-native `NFD1` inputs.
+fn lower_store_world_program_to_multi_target_npkg_v3(
+    prog: &StoreWorldSsaProgram,
+    nssa_source_blake3: String,
 ) -> Result<MultiTargetNpkgBundle, MultiTargetNpkgError> {
-    let reg = CalleeRegistry::with_builtin_proved_kernels();
-    let prog = parse_store_world_ssa(nssa_src, &reg).map_err(|e| {
-        MultiTargetNpkgError::new(
-            "E_MULTI_TARGET_PARSE_FAILED",
-            format!("failed parsing .nssa source: {}: {}", e.code, e.message),
-        )
-    })?;
-    if !prog.callees().is_empty() || !prog.sw_callees().is_empty() || prog.body().call_count() > 0 {
+    if !prog.callees().is_empty()
+        || !prog.sw_callees().is_empty()
+        || !prog.sw_imports().is_empty()
+        || prog.body().call_count() > 0
+    {
         return Err(MultiTargetNpkgError::new(
             "E_MULTI_TARGET_UNSUPPORTED_OP",
             format!(
@@ -640,13 +660,12 @@ pub fn lower_nssa_to_multi_target_npkg_v3(
         ));
     }
 
-    let spec_id = compute_store_world_spec_id(&prog)?;
-    let nssa_source_blake3 = blake3_domain(MULTI_TARGET_SSA_DOMAIN, nssa_src.as_bytes());
+    let spec_id = compute_store_world_spec_id(prog)?;
     let fn_name = prog.fn_name().to_string();
     let arity = prog.arity();
 
     // 1. x86_64 (`T1_NATIVE_BYTES`, System V AMD64)
-    let x86 = compile_store_world_regalloc(&prog).map_err(|e| {
+    let x86 = compile_store_world_regalloc(prog).map_err(|e| {
         MultiTargetNpkgError::new(
             "E_MULTI_TARGET_X86_LOWER_FAILED",
             format!("x86_64 lowering failed: {}: {}", e.code, e.message),
@@ -666,7 +685,7 @@ pub fn lower_nssa_to_multi_target_npkg_v3(
     )?;
 
     // 2. aarch64 (`T1_NATIVE_BYTES`, AAPCS64)
-    let a64 = lower_nssa_to_aarch64(&prog).map_err(|e| {
+    let a64 = lower_nssa_to_aarch64(prog).map_err(|e| {
         MultiTargetNpkgError::new(
             "E_MULTI_TARGET_AARCH64_LOWER_FAILED",
             format!("aarch64 lowering failed: {e}"),
@@ -693,14 +712,13 @@ pub fn lower_nssa_to_multi_target_npkg_v3(
     )?;
 
     // 3. riscv64 (`T1_NATIVE_BYTES`, RV64GC LP64)
-    let rv64 = compile_store_world_to_riscv64(&prog, RegAllocPolicy::CanonicalLinkedPcc).map_err(
-        |e| {
+    let rv64 =
+        compile_store_world_to_riscv64(prog, RegAllocPolicy::CanonicalLinkedPcc).map_err(|e| {
             MultiTargetNpkgError::new(
                 "E_MULTI_TARGET_RISCV64_LOWER_FAILED",
                 format!("riscv64 lowering failed: {e}"),
             )
-        },
-    )?;
+        })?;
     let rv64_slice = make_slice(
         MultiTargetSliceKind::Riscv64,
         rv64.lowered.abi_name,
@@ -721,7 +739,7 @@ pub fn lower_nssa_to_multi_target_npkg_v3(
             format!("wasm32 options invalid: {e}"),
         )
     })?;
-    let wasm = lower_store_world_to_wasm(&prog, &wasm_opts).map_err(|e| {
+    let wasm = lower_store_world_to_wasm(prog, &wasm_opts).map_err(|e| {
         MultiTargetNpkgError::new(
             "E_MULTI_TARGET_WASM32_LOWER_FAILED",
             format!("wasm32 lowering failed: {e}"),
@@ -742,7 +760,7 @@ pub fn lower_nssa_to_multi_target_npkg_v3(
     )?;
 
     // 5. clocked RTL Verilog (`T1_RTL_HARDWARE`, IEEE 1364-2005 synchronous module)
-    let (rtl_bytes, rtl_meta) = lower_store_world_to_clocked_rtl(&prog, &spec_id)?;
+    let (rtl_bytes, rtl_meta) = lower_store_world_to_clocked_rtl(prog, &spec_id)?;
     let rtl_ops = rtl_meta
         .comb_op_count
         .saturating_add(rtl_meta.branch_count)
@@ -786,6 +804,57 @@ pub fn lower_nssa_to_multi_target_npkg_v3(
     };
     verify_multi_target_bundle(&bundle)?;
     Ok(bundle)
+}
+
+/// Lowers one canonical `.nssa` source directly in Rust across all 5 targets
+/// (`x86_64`, `aarch64`, `riscv64`, `wasm32`, clocked `rtl` Verilog) bound to one shared
+/// Layer-1 `spec_id`.
+pub fn lower_nssa_to_multi_target_npkg_v3(
+    nssa_src: &str,
+) -> Result<MultiTargetNpkgBundle, MultiTargetNpkgError> {
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let prog = parse_store_world_ssa(nssa_src, &reg).map_err(|e| {
+        MultiTargetNpkgError::new(
+            "E_MULTI_TARGET_PARSE_FAILED",
+            format!("failed parsing .nssa source: {}: {}", e.code, e.message),
+        )
+    })?;
+    let nssa_source_blake3 = blake3_domain(MULTI_TARGET_SSA_DOMAIN, nssa_src.as_bytes());
+    lower_store_world_program_to_multi_target_npkg_v3(&prog, nssa_source_blake3)
+}
+
+/// Decodes a store-native `NFD1` flat binary SSA DAG fail-closed via
+/// [`decode_and_lift_nfd1_program`] (`FlatDagArena::decode_nfd1`), lifts directly into a
+/// validated [`StoreWorldSsaProgram`] without emitting or re-parsing `.nssa` text, and lowers
+/// all 5 targets (`x86_64`, `aarch64`, `riscv64`, `wasm32`, clocked `rtl` Verilog) under the
+/// specified export symbol name.
+///
+/// When `export_name` matches a `.nssa` function's name, `spec_id`, all 5 target slice
+/// payloads, all `slice_blake3` digests, and the assembled `NFAT` v3 bytes are 100%
+/// bit-identical to [`lower_nssa_to_multi_target_npkg_v3`].
+pub fn lower_nfd1_to_multi_target_npkg_v3_with_export(
+    nfd1_bytes: &[u8],
+    export_name: &str,
+) -> Result<MultiTargetNpkgBundle, MultiTargetNpkgError> {
+    let decoded = decode_and_lift_nfd1_program(nfd1_bytes, export_name).map_err(|e| {
+        MultiTargetNpkgError::new(
+            "E_MULTI_TARGET_NFD1_DECODE_FAILED",
+            format!("failed decoding NFD1 flat SSA DAG: {e}"),
+        )
+    })?;
+    lower_store_world_program_to_multi_target_npkg_v3(
+        &decoded.program,
+        decoded.canonical_ssa_blake3,
+    )
+}
+
+/// Decodes a store-native `NFD1` flat binary SSA DAG fail-closed and lowers all 5 targets
+/// (`x86_64`, `aarch64`, `riscv64`, `wasm32`, clocked `rtl` Verilog) directly without `.nssa`
+/// text re-parsing, using the canonical alpha-erased export name [`DEFAULT_NFD1_EXPORT_NAME`].
+pub fn lower_nfd1_to_multi_target_npkg_v3(
+    nfd1_bytes: &[u8],
+) -> Result<MultiTargetNpkgBundle, MultiTargetNpkgError> {
+    lower_nfd1_to_multi_target_npkg_v3_with_export(nfd1_bytes, DEFAULT_NFD1_EXPORT_NAME)
 }
 
 /// Fail-closed structural, digest, cross-target `spec_id`, and tier-honesty verifier for a
@@ -1097,7 +1166,10 @@ pub fn assemble_nfat_v3_slices(
         out.extend_from_slice(&len_u32.to_le_bytes());
         out.extend_from_slice(&slice_b3_raw);
         cur_offset = cur_offset.checked_add(len_u32).ok_or_else(|| {
-            MultiTargetNpkgError::new("E_MULTI_TARGET_NFAT_OVERFLOW", "NFAT payload offset overflow")
+            MultiTargetNpkgError::new(
+                "E_MULTI_TARGET_NFAT_OVERFLOW",
+                "NFAT payload offset overflow",
+            )
         })?;
     }
     for slice in &bundle.slices {
@@ -1134,4 +1206,3 @@ fn hex_nibble(b: u8) -> Result<u8, MultiTargetNpkgError> {
         )),
     }
 }
-
