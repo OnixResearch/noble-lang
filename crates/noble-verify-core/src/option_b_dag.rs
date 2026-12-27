@@ -305,7 +305,7 @@ impl Na {
         a;
         pub cmp_names(x: u32, y: u32) -> Ord => a.0.cmp_names_i8(x, y).cmp(&0);
         pub(crate) hash_h(c: u32, h: &mut H) => { h.u(&a.0.wire_vec(c)); };
-        pub hash_into(c: u32, h: &mut blake3::Hasher) => { h.update(&a.0.wire_vec(c)); };
+        pub wire_bytes(c: u32) -> V<u8> => a.0.wire_vec(c);
     }
 }
 impl Ex {

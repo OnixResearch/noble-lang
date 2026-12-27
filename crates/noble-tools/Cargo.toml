@@ -27,6 +27,7 @@ serde_json = { workspace = true }
 noble-embed = { path = "../noble-embed" }
 noble-lower = { path = "../noble-lower" }
 noble-pcc = { path = "../noble-pcc" }
+noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
 noble-spec-dossier = { path = "../noble-spec-dossier" }
 noble-ssa-ast = { path = "../noble-ssa-ast" }
 noble-store-core = { path = "../noble-store-core" }
@@ -34,6 +35,3 @@ noble-verify-core = { path = "../noble-verify-core" }
 noble-verify-ext = { path = "../noble-verify-ext" }
 noble-verified-cores = { path = "../noble-verified-cores" }
 noble-witness-check = { path = "../noble-witness-check" }
-
-[dev-dependencies]
-noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }

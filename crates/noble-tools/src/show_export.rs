@@ -849,10 +849,10 @@ fn compute_export_decl_audit_hashes(
     hasher.update(&[0u8]);
     hasher.update(kind.as_str().as_bytes());
     hasher.update(&[0u8]);
-    dag.names().hash_into(name, &mut hasher);
+    hasher.update(&dag.names().wire_bytes(name));
     hasher.update(&(level_params.len() as u64).to_le_bytes());
     for &lp in level_params {
-        dag.names().hash_into(lp, &mut hasher);
+        hasher.update(&dag.names().wire_bytes(lp));
     }
     hasher.update(&type_digest);
     match value_digest {
@@ -899,11 +899,11 @@ fn compute_export_decl_audit_hashes(
             hasher.update(&num_nested.to_le_bytes());
             hasher.update(&(all.len() as u64).to_le_bytes());
             for &a in all {
-                dag.names().hash_into(a, &mut hasher);
+                hasher.update(&dag.names().wire_bytes(a));
             }
             hasher.update(&(ctors.len() as u64).to_le_bytes());
             for &c in ctors {
-                dag.names().hash_into(c, &mut hasher);
+                hasher.update(&dag.names().wire_bytes(c));
             }
         }
         ExportDeclDetail::Ctor {
@@ -913,7 +913,7 @@ fn compute_export_decl_audit_hashes(
             num_fields,
         } => {
             hasher.update(b"detail:ctor\0");
-            dag.names().hash_into(induct, &mut hasher);
+            hasher.update(&dag.names().wire_bytes(induct));
             hasher.update(&cidx.to_le_bytes());
             hasher.update(&num_params.to_le_bytes());
             hasher.update(&num_fields.to_le_bytes());
@@ -935,12 +935,12 @@ fn compute_export_decl_audit_hashes(
             hasher.update(&[u8::from(k)]);
             hasher.update(&(all.len() as u64).to_le_bytes());
             for &a in all {
-                dag.names().hash_into(a, &mut hasher);
+                hasher.update(&dag.names().wire_bytes(a));
             }
             hasher.update(&(rules.len() as u64).to_le_bytes());
             for rule in rules {
                 let ExportRecRule { ctor, nfields, rhs } = *rule;
-                dag.names().hash_into(ctor, &mut hasher);
+                hasher.update(&dag.names().wire_bytes(ctor));
                 hasher.update(&nfields.to_le_bytes());
                 let rhs_d = dag
                     .expr_merkle_digest(rhs)
