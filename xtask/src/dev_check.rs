@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use crate::util::{find_in_path, repo_root};
+use crate::util::{find_in_path, is_executable_file, repo_root};
 
 /// Canonical `StoreWorld` `.nssa` kernel directories swept when no `.nssa` files are staged.
 pub const CANONICAL_NSSA_SWEEP_DIRS: &[&str] = &[
@@ -63,24 +63,6 @@ fn parse_args(args: &[String]) -> Result<DevCheckOptions, String> {
     Ok(opts)
 }
 
-fn is_executable_regular_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 fn resolve_target_dir(root: &Path) -> PathBuf {
     match env::var("CARGO_TARGET_DIR") {
         Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
@@ -105,7 +87,7 @@ fn locate_or_build_noble_bin(root: &Path) -> Result<PathBuf, String> {
     candidates.push(root.join("target/release/noble"));
 
     for cand in candidates {
-        if is_executable_regular_file(&cand) {
+        if is_executable_file(&cand) {
             return Ok(cand);
         }
     }
@@ -125,7 +107,7 @@ fn locate_or_build_noble_bin(root: &Path) -> Result<PathBuf, String> {
         ));
     }
     let built = target_dir.join("debug/noble");
-    if is_executable_regular_file(&built) {
+    if is_executable_file(&built) {
         Ok(built)
     } else {
         Err(format!(
@@ -173,8 +155,8 @@ pub fn collect_canonical_nssa_files(root: &Path) -> Result<Vec<PathBuf>, String>
         if !dir.is_dir() {
             continue;
         }
-        let entries = fs::read_dir(&dir)
-            .map_err(|e| format!("failed reading {}: {e}", dir.display()))?;
+        let entries =
+            fs::read_dir(&dir).map_err(|e| format!("failed reading {}: {e}", dir.display()))?;
         for entry in entries {
             let entry = entry.map_err(|e| format!("failed reading dir entry: {e}"))?;
             let path = entry.path();
@@ -576,4 +558,3 @@ Options:
         ))
     }
 }
-

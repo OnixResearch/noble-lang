@@ -218,29 +218,11 @@ fn parse_test_cleanroom_args(args: &[String]) -> Result<TestCleanroomArgs, Strin
     })
 }
 
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 fn resolve_cargo_bin() -> Option<PathBuf> {
     if let Ok(v) = env::var("NOBLE_CARGO_BIN") {
         if !v.is_empty() {
             let p = PathBuf::from(v);
-            if is_executable(&p) {
+            if util::is_executable_file(&p) {
                 return Some(p);
             }
         }
@@ -250,11 +232,53 @@ fn resolve_cargo_bin() -> Option<PathBuf> {
     }
     if let Ok(v) = env::var("CARGO") {
         let p = PathBuf::from(v);
-        if is_executable(&p) {
+        if util::is_executable_file(&p) {
             return Some(p);
         }
     }
     None
+}
+
+fn resolve_or_build_release_bin(
+    provided: Option<PathBuf>,
+    cargo_bin: Option<&PathBuf>,
+    repo_root: &Path,
+    flag_hint: &str,
+    step_label: &str,
+    bin_name: &str,
+    cargo_args: &[&str],
+    target_subdir: Option<&str>,
+) -> Result<PathBuf, String> {
+    let bin = match provided {
+        Some(p) => p,
+        None => {
+            let cargo = cargo_bin.ok_or_else(|| {
+                format!("'cargo' not found on PATH (run inside 'nix develop' or pass {flag_hint})")
+            })?;
+            println!("{step_label}");
+            let base_target = resolve_cargo_target_dir(cargo, repo_root);
+            let mut full_args: Vec<String> = cargo_args.iter().map(|s| (*s).to_string()).collect();
+            let final_target = match target_subdir {
+                Some(sub) => {
+                    let dir = base_target.join(sub);
+                    full_args.push("--target-dir".to_string());
+                    full_args.push(dir.to_string_lossy().into_owned());
+                    dir
+                }
+                None => base_target,
+            };
+            let arg_refs: Vec<&str> = full_args.iter().map(String::as_str).collect();
+            util::run_status(
+                &cargo.to_string_lossy(),
+                &arg_refs,
+                Some(repo_root),
+                &BTreeMap::new(),
+            )?;
+            final_target.join("release").join(bin_name)
+        }
+    };
+    util::require_executable_file(&bin, &format!("{bin_name} binary not executable"))?;
+    Ok(bin)
 }
 
 fn resolve_cargo_target_dir(cargo_bin: &Path, repo_root: &Path) -> PathBuf {
@@ -416,130 +440,81 @@ pub fn run_build_consumer_bundle(args: &[String]) -> Result<(), String> {
     let out_dir = opts.out_dir.unwrap_or_else(|| repo_root.join("dist"));
     let cargo_bin = resolve_cargo_bin();
 
-    let witness_bin = match opts.witness_bin {
-        Some(p) => p,
-        None => {
-            let cargo = cargo_bin.as_ref().ok_or_else(|| {
-                "'cargo' not found on PATH (run inside 'nix develop' or pass --witness-bin)"
-                    .to_string()
-            })?;
-            println!("[1/5] Building release noble-witness-check...");
-            util::run_status(
-                &cargo.to_string_lossy(),
-                &["build", "--offline", "--locked", "--release", "-p", "noble-witness-check"],
-                Some(&repo_root),
-                &BTreeMap::new(),
-            )?;
-            resolve_cargo_target_dir(cargo, &repo_root).join("release/noble-witness-check")
-        }
-    };
-    if !is_executable(&witness_bin) {
-        return Err(format!(
-            "noble-witness-check binary not executable: {}",
-            witness_bin.display()
-        ));
-    }
+    let witness_bin = resolve_or_build_release_bin(
+        opts.witness_bin,
+        cargo_bin.as_ref(),
+        &repo_root,
+        "--witness-bin",
+        "[1/5] Building release noble-witness-check...",
+        "noble-witness-check",
+        &[
+            "build",
+            "--offline",
+            "--locked",
+            "--release",
+            "-p",
+            "noble-witness-check",
+        ],
+        None,
+    )?;
 
-    let pack_bin = match opts.pack_bin {
-        Some(p) => p,
-        None => {
-            let cargo = cargo_bin.as_ref().ok_or_else(|| {
-                "'cargo' not found on PATH (run inside 'nix develop' or pass --pack-bin)"
-                    .to_string()
-            })?;
-            println!("[2/5] Building release noble-pack...");
-            let pack_target_dir = resolve_cargo_target_dir(cargo, &repo_root).join("noble-pack");
-            let pack_target_str = pack_target_dir.to_string_lossy().into_owned();
-            util::run_status(
-                &cargo.to_string_lossy(),
-                &[
-                    "build",
-                    "--offline",
-                    "--locked",
-                    "--release",
-                    "--manifest-path",
-                    "tools/noble-pack/Cargo.toml",
-                    "--target-dir",
-                    &pack_target_str,
-                ],
-                Some(&repo_root),
-                &BTreeMap::new(),
-            )?;
-            pack_target_dir.join("release/noble-pack")
-        }
-    };
-    if !is_executable(&pack_bin) {
-        return Err(format!(
-            "noble-pack binary not executable: {}",
-            pack_bin.display()
-        ));
-    }
+    let pack_bin = resolve_or_build_release_bin(
+        opts.pack_bin,
+        cargo_bin.as_ref(),
+        &repo_root,
+        "--pack-bin",
+        "[2/5] Building release noble-pack...",
+        "noble-pack",
+        &[
+            "build",
+            "--offline",
+            "--locked",
+            "--release",
+            "--manifest-path",
+            "tools/noble-pack/Cargo.toml",
+        ],
+        Some("noble-pack"),
+    )?;
 
-    let lower_bin = match opts.lower_bin {
-        Some(p) => p,
-        None => {
-            let cargo = cargo_bin.as_ref().ok_or_else(|| {
-                "'cargo' not found on PATH (run inside 'nix develop' or pass --lower-bin)"
-                    .to_string()
-            })?;
-            println!("[3/5] Building release noble-lower...");
-            util::run_status(
-                &cargo.to_string_lossy(),
-                &[
-                    "build",
-                    "--offline",
-                    "--locked",
-                    "--release",
-                    "-p",
-                    "noble-lower",
-                    "--bin",
-                    "noble-lower",
-                ],
-                Some(&repo_root),
-                &BTreeMap::new(),
-            )?;
-            resolve_cargo_target_dir(cargo, &repo_root).join("release/noble-lower")
-        }
-    };
-    if !is_executable(&lower_bin) {
-        return Err(format!(
-            "noble-lower binary not executable: {}",
-            lower_bin.display()
-        ));
-    }
+    let lower_bin = resolve_or_build_release_bin(
+        opts.lower_bin,
+        cargo_bin.as_ref(),
+        &repo_root,
+        "--lower-bin",
+        "[3/5] Building release noble-lower...",
+        "noble-lower",
+        &[
+            "build",
+            "--offline",
+            "--locked",
+            "--release",
+            "-p",
+            "noble-lower",
+            "--bin",
+            "noble-lower",
+        ],
+        None,
+    )?;
 
-    let tools_bin = match opts.tools_bin {
-        Some(p) => p,
-        None => {
-            let cargo = cargo_bin.as_ref().ok_or_else(|| {
-                "'cargo' not found on PATH (run inside 'nix develop' or pass --tools-bin)"
-                    .to_string()
-            })?;
-            println!("[3b/5] Building release noble-tools...");
-            util::run_status(
-                &cargo.to_string_lossy(),
-                &[
-                    "build",
-                    "--offline",
-                    "--locked",
-                    "--release",
-                    "-p",
-                    "noble-tools",
-                    "--bin",
-                    "noble-tools",
-                ],
-                Some(&repo_root),
-                &BTreeMap::new(),
-            )?;
-            resolve_cargo_target_dir(cargo, &repo_root).join("release/noble-tools")
-        }
-    };
-    if !is_executable(&tools_bin) {
-        return Err(format!(
-            "noble-tools binary not executable: {}",
-            tools_bin.display()
-        ));
-    }
+    let tools_bin = resolve_or_build_release_bin(
+        opts.tools_bin,
+        cargo_bin.as_ref(),
+        &repo_root,
+        "--tools-bin",
+        "[3b/5] Building release noble-tools...",
+        "noble-tools",
+        &[
+            "build",
+            "--offline",
+            "--locked",
+            "--release",
+            "-p",
+            "noble-tools",
+            "--bin",
+            "noble-tools",
+        ],
+        None,
+    )?;
 
     let work_dir = util::TempDirGuard::new("noble-consumer-bundle")?;
     let bundle_name = format!("noble-{}-x86_64-linux-consumer", opts.version);
@@ -574,14 +549,16 @@ pub fn run_build_consumer_bundle(args: &[String]) -> Result<(), String> {
         .current_dir(&repo_root)
         .output()
         .map_err(|e| format!("failed spawning {}: {e}", tools_bin.display()))?;
-    if !meta_out.status.success() {
-        return Err(format!(
+    util::ensure(meta_out.status.success(), || {
+        format!(
             "noble-tools release-bundle failed ({}): {}",
             meta_out.status,
             String::from_utf8_lossy(&meta_out.stderr)
-        ));
-    }
-    let artifact_meta = String::from_utf8_lossy(&meta_out.stdout).trim_end().to_string();
+        )
+    })?;
+    let artifact_meta = String::from_utf8_lossy(&meta_out.stdout)
+        .trim_end()
+        .to_string();
 
     let staged_witness = stage_dir.join("bin/noble-witness-check");
     let staged_pack = stage_dir.join("bin/noble-pack");
@@ -603,12 +580,30 @@ pub fn run_build_consumer_bundle(args: &[String]) -> Result<(), String> {
     }
 
     let data_files = [
-        ("tools/noble-pack/include/noble_npkg.h", "include/noble_npkg.h"),
-        ("tools/noble-crypto-so/include/noble_crypto.h", "include/noble_crypto.h"),
-        ("tools/noble-crypto-so/include/noble_parse.h", "include/noble_parse.h"),
-        ("examples/ff-consumer-demo/demo.c", "examples/ff-consumer-demo/demo.c"),
-        ("examples/ff-consumer-demo/Makefile", "examples/ff-consumer-demo/Makefile"),
-        ("examples/ff-consumer-demo/README.md", "examples/ff-consumer-demo/README.md"),
+        (
+            "tools/noble-pack/include/noble_npkg.h",
+            "include/noble_npkg.h",
+        ),
+        (
+            "tools/noble-crypto-so/include/noble_crypto.h",
+            "include/noble_crypto.h",
+        ),
+        (
+            "tools/noble-crypto-so/include/noble_parse.h",
+            "include/noble_parse.h",
+        ),
+        (
+            "examples/ff-consumer-demo/demo.c",
+            "examples/ff-consumer-demo/demo.c",
+        ),
+        (
+            "examples/ff-consumer-demo/Makefile",
+            "examples/ff-consumer-demo/Makefile",
+        ),
+        (
+            "examples/ff-consumer-demo/README.md",
+            "examples/ff-consumer-demo/README.md",
+        ),
     ];
     for (src_rel, dst_rel) in data_files {
         install_file_with_mode(&repo_root.join(src_rel), &stage_dir.join(dst_rel), 0o644)?;
@@ -621,7 +616,10 @@ pub fn run_build_consumer_bundle(args: &[String]) -> Result<(), String> {
     let tarball_name = format!("{bundle_name}.tar.gz");
     let tarball_path = out_dir.join(&tarball_name);
 
-    println!("[5/5] Packaging reproducible tarball: {}", tarball_path.display());
+    println!(
+        "[5/5] Packaging reproducible tarball: {}",
+        tarball_path.display()
+    );
     package_tar_gz(work_dir.path(), &bundle_name, &tarball_path)?;
 
     let tarball_blake3 = util::blake3_file_hex(&tarball_path)?;
@@ -663,7 +661,11 @@ fn parse_blake3sums_line(content: &str) -> Result<(String, String), String> {
     Ok((hash.to_string(), name.to_string()))
 }
 
-fn verify_blake3sums(sums_path: &Path, tarball_path: &Path, expected_name: &str) -> Result<String, String> {
+fn verify_blake3sums(
+    sums_path: &Path,
+    tarball_path: &Path,
+    expected_name: &str,
+) -> Result<String, String> {
     let content = fs::read_to_string(sums_path)
         .map_err(|e| format!("failed reading {}: {e}", sums_path.display()))?;
     let (expected_hash, recorded_name) = parse_blake3sums_line(&content)?;
@@ -754,8 +756,7 @@ fn build_clean_path(cc_bin: &Path, sh_bin: &Path) -> String {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst)
-        .map_err(|e| format!("failed creating {}: {e}", dst.display()))?;
+    fs::create_dir_all(dst).map_err(|e| format!("failed creating {}: {e}", dst.display()))?;
     let mut entries: Vec<PathBuf> = fs::read_dir(src)
         .map_err(|e| format!("failed reading dir {}: {e}", src.display()))?
         .filter_map(|r| r.ok().map(|e| e.path()))
@@ -772,13 +773,16 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             copy_dir_recursive(&entry, &target)?;
         } else if meta.is_file() {
             fs::copy(&entry, &target).map_err(|e| {
-                format!("copy {} -> {} failed: {e}", entry.display(), target.display())
+                format!(
+                    "copy {} -> {} failed: {e}",
+                    entry.display(),
+                    target.display()
+                )
             })?;
             #[cfg(unix)]
             {
-                fs::set_permissions(&target, meta.permissions()).map_err(|e| {
-                    format!("set_permissions {} failed: {e}", target.display())
-                })?;
+                fs::set_permissions(&target, meta.permissions())
+                    .map_err(|e| format!("set_permissions {} failed: {e}", target.display()))?;
             }
         }
     }
@@ -828,13 +832,22 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
         Some(ref d) => (
             d.clone(),
             opts.base_ndjson.clone(),
-            env::var("NOBLE_BASE_CLOSURE_BLAKE3").ok().filter(|v| !v.is_empty()),
+            env::var("NOBLE_BASE_CLOSURE_BLAKE3")
+                .ok()
+                .filter(|v| !v.is_empty()),
         ),
-        None if env::var_os("NOBLE_NLD1_DIR").filter(|v| !v.is_empty()).is_some() => (
-            PathBuf::from(env::var_os("NOBLE_NLD1_DIR").unwrap_or_default()),
-            opts.base_ndjson.clone(),
-            env::var("NOBLE_BASE_CLOSURE_BLAKE3").ok().filter(|v| !v.is_empty()),
-        ),
+        None if env::var_os("NOBLE_NLD1_DIR")
+            .filter(|v| !v.is_empty())
+            .is_some() =>
+        {
+            (
+                PathBuf::from(env::var_os("NOBLE_NLD1_DIR").unwrap_or_default()),
+                opts.base_ndjson.clone(),
+                env::var("NOBLE_BASE_CLOSURE_BLAKE3")
+                    .ok()
+                    .filter(|v| !v.is_empty()),
+            )
+        }
         None => {
             let synth_dir = work_root.path().join("cleanroom_nld1");
             let (base_path, closure_hex) = generate_cleanroom_nld1_fixture(&synth_dir)?;
@@ -873,12 +886,9 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
     )?;
 
     let bundle_root = unpack_dir.join(format!("noble-{}-x86_64-linux-consumer", opts.version));
-    if !bundle_root.is_dir() {
-        return Err(format!(
-            "Expected unpacked directory {}",
-            bundle_root.display()
-        ));
-    }
+    util::ensure(bundle_root.is_dir(), || {
+        format!("Expected unpacked directory {}", bundle_root.display())
+    })?;
 
     println!();
     println!("=== [Clean-Room 3/5] Auditing shipped text files & BLAKE3SUMS for zero host-local paths ===");
@@ -891,8 +901,8 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
     println!("[PASS] Zero host-local paths in shipped headers, pins, and examples");
 
     let cc_bin = discover_cc_bin()?;
-    let sh_bin = util::find_in_path("sh")
-        .ok_or_else(|| "POSIX 'sh' not found on PATH".to_string())?;
+    let sh_bin =
+        util::find_in_path("sh").ok_or_else(|| "POSIX 'sh' not found on PATH".to_string())?;
     let clean_path = build_clean_path(&cc_bin, &sh_bin);
 
     println!();
@@ -900,10 +910,10 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
     let t_start = Instant::now();
 
     let isolation_mode = if let Some(bwrap_bin) = util::find_in_path("bwrap") {
-        let env_bin = util::find_in_path("env")
-            .ok_or_else(|| "'env' not found on PATH".to_string())?;
-        let bash_bin = util::find_in_path("bash")
-            .ok_or_else(|| "'bash' not found on PATH".to_string())?;
+        let env_bin =
+            util::find_in_path("env").ok_or_else(|| "'env' not found on PATH".to_string())?;
+        let bash_bin =
+            util::find_in_path("bash").ok_or_else(|| "'bash' not found on PATH".to_string())?;
 
         let mut bwrap_args: Vec<String> = vec![
             "--unshare-pid".into(),
@@ -1042,7 +1052,9 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
                 .status()
                 .map_err(|e| format!("failed running make {target}: {e}"))?;
             if !status.success() {
-                return Err(format!("standalone Makefile `make {target}` failed ({status})"));
+                return Err(format!(
+                    "standalone Makefile `make {target}` failed ({status})"
+                ));
             }
         }
         println!("[PASS] Makefile standalone build + run + clean verified");
@@ -1064,12 +1076,10 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
 /// for all 14 crypto + 3 parse consumer-bundle symbols so `cargo xtask test-cleanroom` can
 /// exercise live `#![no_std]` `NoStdLeanKernel` replay inside `bwrap` without external setup.
 fn generate_cleanroom_nld1_fixture(out_dir: &Path) -> Result<(PathBuf, String), String> {
-    use std::collections::BTreeSet;
-    use noble_verify_core::binary_delta_export::{
-        compute_base_closure_blake3,
-    };
-    use noble_verify_ext::encode_delta_from_text_export;
+    use noble_verify_core::binary_delta_export::compute_base_closure_blake3;
     use noble_verify_core::option_b_dag::ExportDag;
+    use noble_verify_ext::encode_delta_from_text_export;
+    use std::collections::BTreeSet;
 
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed creating {}: {e}", out_dir.display()))?;
@@ -1100,10 +1110,8 @@ fn generate_cleanroom_nld1_fixture(out_dir: &Path) -> Result<(PathBuf, String), 
 
     let base_dag = ExportDag::parse_ndjson(base_ndjson.as_bytes(), 1024 * 1024)
         .map_err(|e| format!("cleanroom base NDJSON parse failed: {e}"))?;
-    let base_names: BTreeSet<String> = BTreeSet::from([
-        "NobleSpecPred".to_string(),
-        "NobleSpecMk".to_string(),
-    ]);
+    let base_names: BTreeSet<String> =
+        BTreeSet::from(["NobleSpecPred".to_string(), "NobleSpecMk".to_string()]);
     let base_closure = compute_base_closure_blake3(&base_dag, &base_names)
         .map_err(|e| format!("cleanroom base closure hash failed: {e}"))?;
 
@@ -1112,19 +1120,37 @@ fn generate_cleanroom_nld1_fixture(out_dir: &Path) -> Result<(PathBuf, String), 
         ("noble_chacha20_block", "chacha20SimdChunks"),
         ("noble_mlkem1024_ntt", "mlkem1024NttAvx2Chunks"),
         ("noble_mldsa87_ntt", "mlDsa87NttAvx2Chunks"),
-        ("noble_mlkem1024_fo_select_verify", "mlkemCtSelectRegAllocChunks"),
-        ("noble_mldsa87_verify_gate", "mlDsa87VerifyGateRegAllocChunks"),
-        ("noble_aead_chacha20_poly1305_seal", "aeadSealComposedChunks"),
-        ("noble_aead_chacha20_poly1305_open", "aeadOpenComposedChunks"),
+        (
+            "noble_mlkem1024_fo_select_verify",
+            "mlkemCtSelectRegAllocChunks",
+        ),
+        (
+            "noble_mldsa87_verify_gate",
+            "mlDsa87VerifyGateRegAllocChunks",
+        ),
+        (
+            "noble_aead_chacha20_poly1305_seal",
+            "aeadSealComposedChunks",
+        ),
+        (
+            "noble_aead_chacha20_poly1305_open",
+            "aeadOpenComposedChunks",
+        ),
         ("noble_mlkem1024_core_pipeline", "mlkemCorePipelineChunks"),
         ("noble_mldsa87_verify_pipeline", "mldsaVerifyPipelineChunks"),
         ("noble_poly1305_mac", "poly1305FastChunks"),
         ("noble_keccak_f1600", "keccakF1600FastChunks"),
         ("noble_sha3_sponge_absorb_pad", "sha3AbsorbPadFastChunks"),
         ("noble_blake3_compress", "blake3CompressFastChunks"),
-        ("x86_64-avx2/noble_blake3_compress", "blake3CompressV1Chunks"),
+        (
+            "x86_64-avx2/noble_blake3_compress",
+            "blake3CompressV1Chunks",
+        ),
         ("aarch64-neon/noble_blake3_compress", "aarch64Blake3Chunks"),
-        ("wasm32/noble_blake3_compress", "Noble.Spec.noble_blake3_compress"),
+        (
+            "wasm32/noble_blake3_compress",
+            "Noble.Spec.noble_blake3_compress",
+        ),
         ("noble_utf8_validate_fast", "utf8ValidateFastChunks"),
         ("noble_http1_req_parse", "http1ReqParseSpec"),
         ("noble_dns_wire_parse", "dnsWireParseSpec"),
@@ -1163,4 +1189,3 @@ fn generate_cleanroom_nld1_fixture(out_dir: &Path) -> Result<(PathBuf, String), 
 
     Ok((base_path, noble_verify_core::encode_hex(&base_closure)))
 }
-

@@ -7421,24 +7421,6 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::unit_proofs_pvh::witness_r5_composed_boot_layout_is_valid_and_audits_exact_pvh_elf",
 ];
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 fn verify_pinned_closure() -> Result<(), String> {
     if env::var_os("VERUS_BIN").is_some() {
         return Err(
@@ -7485,7 +7467,7 @@ fn verify_pinned_closure() -> Result<(), String> {
         Path::new(PINNED_VERUS_LIBEXEC).join("rust_verify"),
         Path::new(PINNED_VERUS_LIBEXEC).join("z3"),
     ];
-    if !exec_bins.iter().all(|b| is_executable_file(b)) {
+    if !exec_bins.iter().all(|b| util::is_executable_file(b)) {
         return Err(
             "ERROR [E_VERUS_CLOSURE_NOT_EXECUTABLE]: pinned Verus closure binaries are not executable"
                 .to_string(),
@@ -8461,7 +8443,7 @@ fn run_verus_ast_audit(repo_root: &Path, pins_path: &Path) -> Result<(), String>
 
     let output = if let Some(bin) = env::var_os("NOBLE_CI_GATES_BIN") {
         let p = PathBuf::from(&bin);
-        if is_executable_file(&p) {
+        if util::is_executable_file(&p) {
             Command::new(&p)
                 .args([
                     "verus-ast-audit",
@@ -8502,9 +8484,9 @@ fn run_verus_ast_audit(repo_root: &Path, pins_path: &Path) -> Result<(), String>
     } else {
         let rel_bin = repo_root.join("target/release/noble-ci-gates");
         let dbg_bin = repo_root.join("target/debug/noble-ci-gates");
-        let chosen = if is_executable_file(&rel_bin) {
+        let chosen = if util::is_executable_file(&rel_bin) {
             rel_bin
-        } else if is_executable_file(&dbg_bin) {
+        } else if util::is_executable_file(&dbg_bin) {
             dbg_bin
         } else {
             return Err(
@@ -8580,12 +8562,7 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
         .join("noble-pcc-elf-core")
         .join("src");
 
-    if !core_lib_rs.is_file() {
-        return Err(format!(
-            "ERROR: missing noble-pcc-core crate root: {}",
-            core_lib_rs.display()
-        ));
-    }
+    util::require_file(&core_lib_rs, "ERROR: missing noble-pcc-core crate root")?;
 
     let active_verus_bin: PathBuf = if !opts.allow_unpinned {
         verify_pinned_closure()?;
@@ -8601,12 +8578,7 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
             "[UNPINNED-DIAGNOSTIC] Running with --allow-unpinned-verus ({}) — NOT RELEASE ELIGIBLE",
             bin.display()
         );
-        if !is_executable_file(&bin) {
-            return Err(format!(
-                "ERROR: unpinned Verus binary not executable: {}",
-                bin.display()
-            ));
-        }
+        util::require_executable_file(&bin, "ERROR: unpinned Verus binary not executable")?;
         bin
     };
 
@@ -9021,12 +8993,10 @@ fn verify_noble_verified_cores_crate(
 fn audit_verus_crate_sources(repo_root: &Path, crate_dir_name: &str) -> Result<PathBuf, String> {
     let src_dir = repo_root.join("crates").join(crate_dir_name).join("src");
     let lib_rs = normalize_path(&src_dir.join("lib.rs"));
-    if !lib_rs.is_file() {
-        return Err(format!(
-            "ERROR: missing {crate_dir_name} crate root: {}",
-            lib_rs.display()
-        ));
-    }
+    util::require_file(
+        &lib_rs,
+        &format!("ERROR: missing {crate_dir_name} crate root"),
+    )?;
     let mut all_files = Vec::new();
     util::walk_files(&src_dir, &mut all_files)?;
     let mut rs_files: Vec<PathBuf> = all_files
@@ -9541,11 +9511,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--repo-root" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--repo-root requires a path argument".to_string())?;
+                let val = util::next_flag_value(args, &mut i, || {
+                    "--repo-root requires a path argument".to_string()
+                })?;
                 repo_root_arg = Some(PathBuf::from(val));
-                i += 2;
             }
             other => {
                 return Err(format!(

@@ -6,7 +6,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::util::{repo_root, run_status};
+use crate::util::{ensure, is_executable_file, repo_root, run_status};
 
 const SKILL_ALLOWLIST: [&str; 4] = [
     "noble-spec-authoring",
@@ -66,23 +66,6 @@ fn target_dir(root: &Path) -> PathBuf {
     }
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 fn run_release_bin(
     root: &Path,
     bin_name: &str,
@@ -90,12 +73,12 @@ fn run_release_bin(
     rest: &[String],
 ) -> Result<(), String> {
     let bin_path = target_dir(root).join("release").join(bin_name);
-    if !is_executable_file(&bin_path) {
-        return Err(format!(
+    ensure(is_executable_file(&bin_path), || {
+        format!(
             "release binary not found or not executable: {}\nBuild it first with: cargo build --locked --release --workspace --bins",
             bin_path.display()
-        ));
-    }
+        )
+    })?;
     let prog = bin_path.to_string_lossy().to_string();
     let mut all_args: Vec<&str> = Vec::with_capacity(prefix_args.len() + rest.len());
     all_args.extend_from_slice(prefix_args);
@@ -199,12 +182,12 @@ fn check_no_symlink_ancestors(raw_target: &str, err_code: &str) -> Result<(), St
                         cur.display()
                     ));
                 }
-                if !meta.is_dir() {
-                    return Err(format!(
+                ensure(meta.is_dir(), || {
+                    format!(
                         "ancestor path exists and is not a directory: '{}' (target '{raw_target}')",
                         cur.display()
-                    ));
-                }
+                    )
+                })?;
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => {
@@ -324,29 +307,30 @@ fn cmd_skill_install(root: &Path, args: &[String]) -> Result<(), String> {
     }
 
     // Fail-closed preflight across ALL selected skills before mutating the target tree.
-    let mut plan: Vec<(String, PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(selected_skills.len());
+    let mut plan: Vec<(String, PathBuf, PathBuf, PathBuf)> =
+        Vec::with_capacity(selected_skills.len());
     for s in &selected_skills {
         let src_file = skill_source_file(root, s)?;
         let dest_dir = target_clean.join(s);
         let dest_file = dest_dir.join("SKILL.md");
-        if is_symlink(&dest_dir) {
-            return Err(format!(
+        ensure(!is_symlink(&dest_dir), || {
+            format!(
                 "E_SKILL_SYMLINK_TARGET: refusing to install into symlink directory '{}'",
                 dest_dir.display()
-            ));
-        }
+            )
+        })?;
         if path_exists_no_follow(&dest_dir) && !is_non_symlink_dir(&dest_dir) {
             return Err(format!(
                 "destination path exists and is not a directory: '{}'",
                 dest_dir.display()
             ));
         }
-        if is_symlink(&dest_file) {
-            return Err(format!(
+        ensure(!is_symlink(&dest_file), || {
+            format!(
                 "E_SKILL_SYMLINK_TARGET: refusing to overwrite symlink file '{}'",
                 dest_file.display()
-            ));
-        }
+            )
+        })?;
         if path_exists_no_follow(&dest_file) && !is_non_symlink_file(&dest_file) {
             return Err(format!(
                 "destination file exists and is not a regular file: '{}'",
@@ -356,8 +340,12 @@ fn cmd_skill_install(root: &Path, args: &[String]) -> Result<(), String> {
         plan.push((s.clone(), src_file, dest_dir, dest_file));
     }
 
-    fs::create_dir_all(target_clean)
-        .map_err(|e| format!("failed to create target dir '{}': {e}", target_clean.display()))?;
+    fs::create_dir_all(target_clean).map_err(|e| {
+        format!(
+            "failed to create target dir '{}': {e}",
+            target_clean.display()
+        )
+    })?;
     if !is_non_symlink_dir(target_clean) {
         return Err(format!(
             "E_SKILL_SYMLINK_TARGET: target directory invalid after creation: '{target_dir_arg}'"
@@ -367,18 +355,18 @@ fn cmd_skill_install(root: &Path, args: &[String]) -> Result<(), String> {
     for (s, src_file, dest_dir, dest_file) in plan {
         fs::create_dir_all(&dest_dir)
             .map_err(|e| format!("failed to create '{}': {e}", dest_dir.display()))?;
-        if !is_non_symlink_dir(&dest_dir) {
-            return Err(format!(
+        ensure(is_non_symlink_dir(&dest_dir), || {
+            format!(
                 "E_SKILL_SYMLINK_TARGET: destination skill dir invalid: '{}'",
                 dest_dir.display()
-            ));
-        }
-        if is_symlink(&dest_file) {
-            return Err(format!(
+            )
+        })?;
+        ensure(!is_symlink(&dest_file), || {
+            format!(
                 "E_SKILL_SYMLINK_TARGET: refusing to overwrite symlink file '{}'",
                 dest_file.display()
-            ));
-        }
+            )
+        })?;
         let bytes = fs::read(&src_file)
             .map_err(|e| format!("failed to read '{}': {e}", src_file.display()))?;
         fs::write(&dest_file, bytes)
@@ -396,7 +384,9 @@ fn cmd_skill_install(root: &Path, args: &[String]) -> Result<(), String> {
 
 fn cmd_skill(root: &Path, args: &[String]) -> Result<(), String> {
     let Some((sub, rest)) = args.split_first() else {
-        return Err("usage: cargo xtask noble skill <list|show <name>|install --target <dir>>".to_string());
+        return Err(
+            "usage: cargo xtask noble skill <list|show <name>|install --target <dir>>".to_string(),
+        );
     };
     match sub.as_str() {
         "list" => cmd_skill_list(root, rest),
@@ -494,13 +484,7 @@ fn cmd_pull(root: &Path, args: &[String]) -> Result<(), String> {
     }
     let manifest = root.join("tools/noble-iroh-store/Cargo.toml");
     let manifest_str = manifest.to_string_lossy().to_string();
-    let mut cargo_args = vec![
-        "run",
-        "--offline",
-        "--manifest-path",
-        &manifest_str,
-        "--",
-    ];
+    let mut cargo_args = vec!["run", "--offline", "--manifest-path", &manifest_str, "--"];
     cargo_args.extend_from_slice(&pull_args);
     run_status("cargo", &cargo_args, None, &BTreeMap::new())
 }
@@ -541,4 +525,3 @@ pub fn run(args: &[String]) -> Result<(), String> {
         )),
     }
 }
-

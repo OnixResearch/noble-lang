@@ -307,27 +307,8 @@ pub struct CheckJsonSummary {
     pub failed_ns_reasons: BTreeMap<String, Vec<String>>,
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 fn read_text_lossy(path: &Path) -> Result<String, String> {
-    let bytes =
-        fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -823,7 +804,8 @@ fn read_rung_hints(mod_dir: &Path, obligations: &[Value]) -> RungHintsMeasuremen
         .iter()
         .map(|o| o.get("statement_hash").and_then(Value::as_str))
         .collect();
-    let valid_hashes = !hashes.is_empty() && hashes.iter().all(|h| h.is_some_and(|s| !s.is_empty()));
+    let valid_hashes =
+        !hashes.is_empty() && hashes.iter().all(|h| h.is_some_and(|s| !s.is_empty()));
     let hash_set: BTreeSet<&str> = if valid_hashes {
         hashes.iter().filter_map(|&h| h).collect()
     } else {
@@ -845,11 +827,7 @@ fn read_rung_hints(mod_dir: &Path, obligations: &[Value]) -> RungHintsMeasuremen
         .values()
         .any(|v| v.as_str().map_or(true, |s| s.trim().is_empty()));
 
-    if !valid_hashes
-        || hash_set != data_keys
-        || hash_set.len() != hashes.len()
-        || any_blank_rung
-    {
+    if !valid_hashes || hash_set != data_keys || hash_set.len() != hashes.len() || any_blank_rung {
         let smt_count = *in_scope_counts.get("smt").unwrap_or(&0);
         return RungHintsMeasurement {
             state: "incomplete",
@@ -1424,19 +1402,16 @@ pub fn build_report(
         ("unknown", Value::Null)
     };
 
-    let sum_u64 = |key: &str| -> u64 {
-        entries
-            .iter()
-            .map(|e| e[key].as_u64().unwrap_or(0))
-            .sum()
-    };
+    let sum_u64 = |key: &str| -> u64 { entries.iter().map(|e| e[key].as_u64().unwrap_or(0)).sum() };
 
     let total_obligations = sum_u64("total_obligations");
     let passed_obligations = sum_u64("passed_obligations");
     let failed_obligations = sum_u64("failed_obligations");
     let audited_functions = sum_u64("audited_verified_functions_count");
     let audited_obligations = sum_u64("audited_verified_obligations_count");
-    let all_audit_passed = entries.iter().all(|e| e["audit_passed"].as_bool() == Some(true));
+    let all_audit_passed = entries
+        .iter()
+        .all(|e| e["audit_passed"].as_bool() == Some(true));
 
     let frontend_ok = frontend_exit == Some(0);
     let whole_ok = whole_lowering_exit == Some(0) && whole_lowered > 0 && whole_refused == 0;
@@ -1577,11 +1552,15 @@ struct DiscoveredVermilion {
 fn is_valid_vermilion_home(candidate: &Path) -> bool {
     let bin = candidate.join("bin");
     bin.is_dir()
-        && is_executable_file(&bin.join("rust_verify"))
-        && is_executable_file(&bin.join("vermilion_direct"))
-        && is_executable_file(&bin.join("vrml_gen"))
-        && is_executable_file(&bin.join("vrml_check"))
-        && is_executable_file(&bin.join("vrml_sync"))
+        && [
+            "rust_verify",
+            "vermilion_direct",
+            "vrml_gen",
+            "vrml_check",
+            "vrml_sync",
+        ]
+        .iter()
+        .all(|name| util::is_executable_file(&bin.join(name)))
 }
 
 fn git_toplevel_if_repo(dir: &Path) -> Option<PathBuf> {
@@ -1664,7 +1643,7 @@ fn discover_vermilion(
         };
         if name_str.contains("-vermilion-") || name_str.ends_with("-vermilion") {
             let share = ent.path().join("share").join("vermilion");
-            if is_executable_file(&share.join("bin").join("vermilion_direct")) {
+            if util::is_executable_file(&share.join("bin").join("vermilion_direct")) {
                 let mtime = fs::metadata(&share)
                     .and_then(|m| m.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -1810,7 +1789,12 @@ pub fn run_vermilion_probe(opts: &RunVermilionOptions) -> Result<Value, String> 
             let mut fe_cmd = Command::new(bin_dir.join("rust_verify"));
             fe_cmd
                 .arg(&target_crate_root)
-                .args(["--crate-type=lib", "--no-verify", "--cfg", "verus_keep_ghost"])
+                .args([
+                    "--crate-type=lib",
+                    "--no-verify",
+                    "--cfg",
+                    "verus_keep_ghost",
+                ])
                 .env("PATH", &child_path)
                 .env("VERMILION_HOME", &disc.installed_home)
                 .env("VERUS_VIR_EXPORT", &vir_path);
@@ -1849,9 +1833,9 @@ pub fn run_vermilion_probe(opts: &RunVermilionOptions) -> Result<Value, String> 
             for (k, v) in &opts.extra_env {
                 wl_cmd.env(k, v);
             }
-            let wl_out = wl_cmd
-                .output()
-                .map_err(|e| format!("failed to spawn vermilion_direct (whole {owner_tag}): {e}"))?;
+            let wl_out = wl_cmd.output().map_err(|e| {
+                format!("failed to spawn vermilion_direct (whole {owner_tag}): {e}")
+            })?;
             let _ = fs::write(
                 tmp_work.join(format!("whole-lowering-{owner_tag}.log")),
                 [&wl_out.stdout[..], &wl_out.stderr[..]].concat(),
@@ -2125,12 +2109,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 print!("{}", usage());
                 return Ok(());
             }
-            "--vermilion-home" | "--vermilion-root" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("ERROR: {} requires a path argument", args[i]))?;
+            flag @ ("--vermilion-home" | "--vermilion-root") => {
+                let val = util::next_flag_value(args, &mut i, || {
+                    format!("ERROR: {flag} requires a path argument")
+                })?;
                 vermilion_root = Some(PathBuf::from(val));
-                i += 2;
             }
             "--allow-unpinned-vermilion" => {
                 allow_unpinned_vermilion = true;
@@ -2141,58 +2124,35 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--modules" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "ERROR: --modules requires a comma-separated list".to_string())?;
+                let val = util::next_flag_value(args, &mut i, || {
+                    "ERROR: --modules requires a comma-separated list".to_string()
+                })?;
                 modules_csv = val.clone();
-                i += 2;
             }
             "--all-modules" => {
                 modules_csv = ALL_CORE_MODULES_CSV.to_string();
                 i += 1;
             }
-            "--rung-budget" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "ERROR: --rung-budget requires an integer".to_string())?;
-                budgets.rung_budget = val
+            flag @ ("--rung-budget" | "--saturate-budget" | "--smt-budget" | "--smt-timeout") => {
+                let val = util::next_flag_value(args, &mut i, || {
+                    format!("ERROR: {flag} requires an integer")
+                })?;
+                let parsed = val
                     .parse::<u64>()
-                    .map_err(|e| format!("invalid --rung-budget `{val}`: {e}"))?;
-                i += 2;
-            }
-            "--saturate-budget" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "ERROR: --saturate-budget requires an integer".to_string())?;
-                budgets.saturate_budget = val
-                    .parse::<u64>()
-                    .map_err(|e| format!("invalid --saturate-budget `{val}`: {e}"))?;
-                i += 2;
-            }
-            "--smt-budget" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "ERROR: --smt-budget requires an integer".to_string())?;
-                budgets.smt_budget = val
-                    .parse::<u64>()
-                    .map_err(|e| format!("invalid --smt-budget `{val}`: {e}"))?;
-                i += 2;
-            }
-            "--smt-timeout" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "ERROR: --smt-timeout requires an integer".to_string())?;
-                budgets.smt_timeout_secs = val
-                    .parse::<u64>()
-                    .map_err(|e| format!("invalid --smt-timeout `{val}`: {e}"))?;
-                i += 2;
+                    .map_err(|e| format!("invalid {flag} `{val}`: {e}"))?;
+                match flag {
+                    "--rung-budget" => budgets.rung_budget = parsed,
+                    "--saturate-budget" => budgets.saturate_budget = parsed,
+                    "--smt-budget" => budgets.smt_budget = parsed,
+                    "--smt-timeout" => budgets.smt_timeout_secs = parsed,
+                    _ => unreachable!(),
+                }
             }
             "--repo-root" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "ERROR: --repo-root requires a path".to_string())?;
+                let val = util::next_flag_value(args, &mut i, || {
+                    "ERROR: --repo-root requires a path".to_string()
+                })?;
                 repo_root_arg = Some(PathBuf::from(val));
-                i += 2;
             }
             other => {
                 return Err(format!("ERROR: unknown argument '{other}'"));
@@ -2239,4 +2199,3 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     Ok(())
 }
-

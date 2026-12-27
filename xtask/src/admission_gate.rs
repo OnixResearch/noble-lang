@@ -2696,88 +2696,78 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
             }
         }
         if path != CORE_FILE {
-            for func in ident_sites(&prod, REPLAY) {
-                let reviewed = func.is_some_and(|f| {
-                    ledger
-                        .replay_sites
-                        .iter()
-                        .any(|s| s.file == path.as_str() && s.function == f)
-                });
-                if !reviewed {
-                    hits.push(format!(
-                        "E_STATEMENT_ONLY_REPLAY_UNREVIEWED: {path}: `{}` replays without the typed admission policy; use {ADMIT} or {CODE_BOUND}, or add a reviewed reporting site to STATEMENT_ONLY_REPLAY_SITES",
-                        func.unwrap_or("<module>")
-                    ));
-                }
-            }
+            check_reviewed_ident_sites(
+                &prod,
+                path.as_str(),
+                REPLAY,
+                None,
+                ledger.replay_sites,
+                &mut hits,
+                |f| {
+                    format!(
+                        "E_STATEMENT_ONLY_REPLAY_UNREVIEWED: {path}: `{f}` replays without the typed admission policy; use {ADMIT} or {CODE_BOUND}, or add a reviewed reporting site to STATEMENT_ONLY_REPLAY_SITES"
+                    )
+                },
+            );
         }
-        for func in ident_sites(&prod, SEAL) {
-            // A port implementation delegating to its inner port is not a sealing decision.
-            if func == Some(SEAL) {
-                continue;
-            }
-            let reviewed = func.is_some_and(|f| {
-                ledger
-                    .seal_sites
-                    .iter()
-                    .any(|s| s.file == path.as_str() && s.function == f)
-            });
-            if !reviewed {
-                hits.push(format!(
-                    "E_RX_SEAL_UNREVIEWED: {path}: `{}` seals pages RX outside the reviewed sites in RX_SEAL_SITES",
-                    func.unwrap_or("<module>")
-                ));
-            }
-        }
+        // A port implementation delegating to its inner port is not a sealing decision.
+        check_reviewed_ident_sites(
+            &prod,
+            path.as_str(),
+            SEAL,
+            Some(SEAL),
+            ledger.seal_sites,
+            &mut hits,
+            |f| {
+                format!(
+                    "E_RX_SEAL_UNREVIEWED: {path}: `{f}` seals pages RX outside the reviewed sites in RX_SEAL_SITES"
+                )
+            },
+        );
         // Guard against new non-test legacy v1/v2 `verify_npkg_container_bytes` calls in noble-embed.
         if path.starts_with("crates/noble-embed/src/") {
-            for func in ident_sites(&prod, LEGACY_NPKG_VERIFY) {
-                let reviewed = func.is_some_and(|f| {
-                    ledger
-                        .embed_legacy_npkg_sites
-                        .iter()
-                        .any(|s| s.file == path.as_str() && s.function == f)
-                });
-                if !reviewed {
-                    hits.push(format!(
-                        "E_EMBED_LEGACY_NPKG_UNREVIEWED: {path}: `{}` invokes unreplayed legacy `{LEGACY_NPKG_VERIFY}` in noble-embed; migrate to `&NpkgV3Admitted` or register a non-admitting site in EMBED_LEGACY_NPKG_SITES",
-                        func.unwrap_or("<module>")
-                    ));
-                }
-            }
+            check_reviewed_ident_sites(
+                &prod,
+                path.as_str(),
+                LEGACY_NPKG_VERIFY,
+                None,
+                ledger.embed_legacy_npkg_sites,
+                &mut hits,
+                |f| {
+                    format!(
+                        "E_EMBED_LEGACY_NPKG_UNREVIEWED: {path}: `{f}` invokes unreplayed legacy `{LEGACY_NPKG_VERIFY}` in noble-embed; migrate to `&NpkgV3Admitted` or register a non-admitting site in EMBED_LEGACY_NPKG_SITES"
+                    )
+                },
+            );
         }
         // Guard `SealedExecRegion::from_audited_os_seal` so only audited OS memory ports mint OS seals.
         if path != PORTS_FILE {
-            for func in ident_sites(&prod, OS_SEAL_MINT) {
-                let reviewed = func.is_some_and(|f| {
-                    ledger
-                        .os_seal_mint_sites
-                        .iter()
-                        .any(|s| s.file == path.as_str() && s.function == f)
-                });
-                if !reviewed {
-                    hits.push(format!(
-                        "E_OS_SEAL_UNREVIEWED: {path}: `{}` calls `{OS_SEAL_MINT}` outside OS_SEAL_MINT_SITES",
-                        func.unwrap_or("<module>")
-                    ));
-                }
-            }
-        }
-        if path != PORTS_FILE {
-            for func in ident_sites(&prod, OS_REGION_MINT) {
-                let reviewed = func.is_some_and(|f| {
-                    ledger
-                        .os_region_mint_sites
-                        .iter()
-                        .any(|s| s.file == path.as_str() && s.function == f)
-                });
-                if !reviewed {
-                    hits.push(format!(
-                        "E_OS_SEAL_UNREVIEWED: {path}: `{}` calls `{OS_REGION_MINT}` outside OS_REGION_MINT_SITES",
-                        func.unwrap_or("<module>")
-                    ));
-                }
-            }
+            check_reviewed_ident_sites(
+                &prod,
+                path.as_str(),
+                OS_SEAL_MINT,
+                None,
+                ledger.os_seal_mint_sites,
+                &mut hits,
+                |f| {
+                    format!(
+                        "E_OS_SEAL_UNREVIEWED: {path}: `{f}` calls `{OS_SEAL_MINT}` outside OS_SEAL_MINT_SITES"
+                    )
+                },
+            );
+            check_reviewed_ident_sites(
+                &prod,
+                path.as_str(),
+                OS_REGION_MINT,
+                None,
+                ledger.os_region_mint_sites,
+                &mut hits,
+                |f| {
+                    format!(
+                        "E_OS_SEAL_UNREVIEWED: {path}: `{f}` calls `{OS_REGION_MINT}` outside OS_REGION_MINT_SITES"
+                    )
+                },
+            );
         }
         // Direct uses of the Verus W^X core's boolean seal and unwitnessed TLB transition
         // (audits F3 and F4). The core's own crates define and re-export them.
@@ -2796,38 +2786,33 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
                     "E_WX_UNWITNESSED_FLUSH_UNREVIEWED",
                 ),
             ] {
-                for func in ident_sites(&prod, ident) {
-                    let reviewed = func.is_some_and(|f| {
-                        sites
-                            .iter()
-                            .any(|s| s.file == path.as_str() && s.function == f)
-                    });
-                    if !reviewed {
-                        hits.push(format!(
-                            "{code}: {path}: `{}` calls `{ident}` outside {list}",
-                            func.unwrap_or("<module>")
-                        ));
-                    }
-                }
+                check_reviewed_ident_sites(
+                    &prod,
+                    path.as_str(),
+                    ident,
+                    None,
+                    sites,
+                    &mut hits,
+                    |f| format!("{code}: {path}: `{f}` calls `{ident}` outside {list}"),
+                );
             }
         }
         // Guard `mint_verified_authority` outside `evidence.rs` (where it is defined) so no
         // crate can quietly fabricate `ConsumerAuthorityToken` / `AdmissionReceipt`s (audit P1-1).
         if path != EVIDENCE_FILE {
-            for func in ident_sites(&prod, MINT_AUTHORITY) {
-                let reviewed = func.is_some_and(|f| {
-                    ledger
-                        .mint_authority_sites
-                        .iter()
-                        .any(|s| s.file == path.as_str() && s.function == f)
-                });
-                if !reviewed {
-                    hits.push(format!(
-                        "E_MINT_AUTHORITY_UNREVIEWED: {path}: `{}` calls `{MINT_AUTHORITY}` outside MINT_AUTHORITY_SITES",
-                        func.unwrap_or("<module>")
-                    ));
-                }
-            }
+            check_reviewed_ident_sites(
+                &prod,
+                path.as_str(),
+                MINT_AUTHORITY,
+                None,
+                ledger.mint_authority_sites,
+                &mut hits,
+                |f| {
+                    format!(
+                        "E_MINT_AUTHORITY_UNREVIEWED: {path}: `{f}` calls `{MINT_AUTHORITY}` outside MINT_AUTHORITY_SITES"
+                    )
+                },
+            );
         }
         // Guard raw `mprotect(..., PROT_EXEC)` outside audited reviewed sites.
         for func in mprotect_exec_sites(&prod) {
@@ -3193,18 +3178,35 @@ pub fn check_repo(root: &Path) -> Result<String, Vec<String>> {
     ))
 }
 
+fn check_reviewed_ident_sites(
+    prod: &str,
+    path: &str,
+    ident: &str,
+    skip_func: Option<&str>,
+    sites: &[ReviewedSite],
+    hits: &mut Vec<String>,
+    format_hit: impl Fn(&str) -> String,
+) {
+    for func in ident_sites(prod, ident) {
+        if skip_func.is_some() && func == skip_func {
+            continue;
+        }
+        let reviewed =
+            func.is_some_and(|f| sites.iter().any(|s| s.file == path && s.function == f));
+        if !reviewed {
+            hits.push(format_hit(func.unwrap_or("<module>")));
+        }
+    }
+}
+
 /// `cargo xtask check-admission-binding`: runs gate 17 alone (sub-second; used by pre-commit).
 pub fn run(args: &[String]) -> Result<(), String> {
-    if let Some(first) = args.first() {
-        if first == "-h" || first == "--help" {
-            println!(
-                "Usage: cargo xtask check-admission-binding\n\nRuns hygiene gate 17 alone: typed .npkg v3 admission (required statement and code bindings, private proof types, compile_fail proofs), the admission entry-point ledger with refusal-code tests, and the reviewed statement-only replay and RX seal sites."
-            );
-            return Ok(());
-        }
-        return Err(format!(
-            "unknown argument `{first}` for check-admission-binding"
-        ));
+    if crate::util::parse_no_args_help(
+        args,
+        "check-admission-binding",
+        "Usage: cargo xtask check-admission-binding\n\nRuns hygiene gate 17 alone: typed .npkg v3 admission (required statement and code bindings, private proof types, compile_fail proofs), the admission entry-point ledger with refusal-code tests, and the reviewed statement-only replay and RX seal sites.",
+    )? {
+        return Ok(());
     }
     let root = crate::util::repo_root()?;
     match check_repo(&root) {
@@ -3212,14 +3214,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("[ADMISSION-BINDING PASS] {summary}");
             Ok(())
         }
-        Err(hits) => {
-            for hit in &hits {
-                eprintln!("{hit}");
-            }
-            Err(format!(
+        Err(hits) => crate::util::fail_with_violations(
+            &hits,
+            "",
+            format!(
                 ".npkg v3 admission binding gate failed ({} violation(s))",
                 hits.len()
-            ))
-        }
+            ),
+        ),
     }
 }

@@ -30,6 +30,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::util::{
+    contains_bounded_word, contains_nix_attr_word, extract_flake_checks_body,
+    extract_nix_attr_brace_block, fail_with_violations, strip_hash_line_comments,
+};
+
 pub const LEAN_OUROBOROS_FILE_REL: &str =
     "verification/gpu-lower/proofs/NobleOuroborosDagFunctor.lean";
 pub const VERUS_OUROBOROS_FILE_REL: &str =
@@ -264,15 +269,14 @@ pub fn gate23_ouroboros_self_host_ratchet(root: &Path) -> Result<String, String>
             OUROBOROS_COMPILE_FAIL_MIN,
             summary.workflow_stages_checked
         )),
-        Err(violations) => {
-            for v in &violations {
-                eprintln!("{v}");
-            }
-            Err(format!(
+        Err(violations) => fail_with_violations(
+            &violations,
+            "",
+            format!(
                 "Ouroboros self-hosted store ratchet failed ({} violation(s))",
                 violations.len()
-            ))
-        }
+            ),
+        ),
     }
 }
 
@@ -577,11 +581,7 @@ fn audit_prod_caller_dir(
             saw_subcmd = true;
         }
 
-        let is_crate_lib = file
-            .strip_prefix(&dir)
-            .ok()
-            .and_then(|p| p.to_str())
-            == Some("lib.rs");
+        let is_crate_lib = file.strip_prefix(&dir).ok().and_then(|p| p.to_str()) == Some("lib.rs");
         if skip_bare_lib_reexport && is_crate_lib {
             continue;
         }
@@ -729,35 +729,11 @@ fn is_lean_ident_byte(b: u8) -> bool {
 }
 
 fn contains_ident_word(haystack: &str, word: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut from = 0usize;
-    while let Some(rel) = haystack[from..].find(word) {
-        let idx = from + rel;
-        let end = idx + word.len();
-        let prev_ok = idx == 0 || !is_ascii_ident_byte(bytes[idx - 1]);
-        let next_ok = end == bytes.len() || !is_ascii_ident_byte(bytes[end]);
-        if prev_ok && next_ok {
-            return true;
-        }
-        from = idx + 1;
-    }
-    false
+    contains_bounded_word(haystack, word, is_ascii_ident_byte)
 }
 
 fn contains_lean_word(haystack: &str, word: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut from = 0usize;
-    while let Some(rel) = haystack[from..].find(word) {
-        let idx = from + rel;
-        let end = idx + word.len();
-        let prev_ok = idx == 0 || !is_lean_ident_byte(bytes[idx - 1]);
-        let next_ok = end == bytes.len() || !is_lean_ident_byte(bytes[end]);
-        if prev_ok && next_ok {
-            return true;
-        }
-        from = idx + 1;
-    }
-    false
+    contains_bounded_word(haystack, word, is_lean_ident_byte)
 }
 
 fn contains_allow_attr(code: &str) -> bool {
@@ -849,8 +825,8 @@ fn has_lean_theorem_decl(code: &str, name: &str) -> bool {
                 if !is_private {
                     let rest = code[after_kw..].trim_start();
                     if let Some(after_name) = rest.strip_prefix(name) {
-                        let boundary_ok = after_name.is_empty()
-                            || !is_lean_ident_byte(after_name.as_bytes()[0]);
+                        let boundary_ok =
+                            after_name.is_empty() || !is_lean_ident_byte(after_name.as_bytes()[0]);
                         if boundary_ok {
                             return true;
                         }
@@ -1181,7 +1157,10 @@ fn count_compile_fail_doctests(src: &str) -> usize {
             } else {
                 in_fence = true;
                 let info = after_ticks.trim();
-                if info.split([',', ' ', '\t']).any(|tok| tok == "compile_fail") {
+                if info
+                    .split([',', ' ', '\t'])
+                    .any(|tok| tok == "compile_fail")
+                {
                     count += 1;
                 }
             }
@@ -1191,15 +1170,18 @@ fn count_compile_fail_doctests(src: &str) -> usize {
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("read_dir `{}` failed: {e}", dir.display()))?;
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("read_dir `{}` failed: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry under `{}`: {e}", dir.display()))?;
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if path.is_dir() {
-            if matches!(name_str.as_ref(), "target" | "tests" | "examples" | "benches" | ".git") {
+            if matches!(
+                name_str.as_ref(),
+                "target" | "tests" | "examples" | "benches" | ".git"
+            ) {
                 continue;
             }
             collect_rs_files(&path, out)?;
@@ -1230,100 +1212,4 @@ fn count_dir_prod_loc(dir: &Path) -> Result<usize, String> {
             .count();
     }
     Ok(total)
-}
-
-fn strip_hash_line_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    for line in src.lines() {
-        let trimmed = line.trim_start();
-        if !trimmed.starts_with('#') {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn contains_nix_attr_word(haystack: &str, attr: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut from = 0usize;
-    while let Some(rel) = haystack[from..].find(attr) {
-        let idx = from + rel;
-        let end = idx + attr.len();
-        let prev_ok =
-            idx == 0 || !(is_ascii_ident_byte(bytes[idx - 1]) || bytes[idx - 1] == b'-');
-        let next_ok =
-            end == bytes.len() || !(is_ascii_ident_byte(bytes[end]) || bytes[end] == b'-');
-        if prev_ok && next_ok {
-            return true;
-        }
-        from = idx + 1;
-    }
-    false
-}
-
-fn extract_nix_attr_brace_block<'a>(src: &'a str, attr: &str) -> Option<&'a str> {
-    let mut offset = 0usize;
-    for line in src.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if let Some(after_attr) = trimmed.strip_prefix(attr) {
-            let after_attr_trim = after_attr.trim_start();
-            if let Some(after_eq) = after_attr_trim.strip_prefix('=') {
-                if after_eq.trim_start().starts_with("mkLeanTripleKernelCheck") {
-                    let tail = &src[offset..];
-                    let open = tail.find('{')?;
-                    let bytes = tail.as_bytes();
-                    let mut depth = 0usize;
-                    let mut in_str = false;
-                    let mut escaped = false;
-                    let mut i = open;
-                    while i < bytes.len() {
-                        let b = bytes[i];
-                        if in_str {
-                            if escaped {
-                                escaped = false;
-                            } else if b == b'\\' {
-                                escaped = true;
-                            } else if b == b'"' {
-                                in_str = false;
-                            }
-                        } else if b == b'"' {
-                            in_str = true;
-                        } else if b == b'{' {
-                            depth += 1;
-                        } else if b == b'}' {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                return Some(&tail[open..=i]);
-                            }
-                        }
-                        i += 1;
-                    }
-                    return None;
-                }
-            }
-        }
-        offset += line.len();
-    }
-    None
-}
-
-fn extract_flake_checks_body(flake_src: &str) -> Option<&str> {
-    let marker = "checks.${system}";
-    let start = flake_src.find(marker)?;
-    let after_marker = &flake_src[start + marker.len()..];
-    let eq_pos = after_marker.find('=')?;
-    let after_eq = &after_marker[eq_pos + 1..];
-    let open_brace = after_eq.find('{')?;
-    let body_start = start + marker.len() + eq_pos + 1 + open_brace + 1;
-    let rest = &flake_src[body_start..];
-
-    let mut offset = 0usize;
-    for line in rest.split_inclusive('\n') {
-        if line.trim() == "};" {
-            return Some(&rest[..offset]);
-        }
-        offset += line.len();
-    }
-    None
 }

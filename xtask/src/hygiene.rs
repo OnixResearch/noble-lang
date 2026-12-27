@@ -8,8 +8,12 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::mneme_vault;
-use crate::util::{git_ls_files, repo_root, run_capture, run_status, walk_files};
-use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
+use crate::util::{
+    contains_nix_attr_word, ensure, extract_flake_checks_body, fail_with_violations, git_ls_files,
+    is_executable_file, parse_no_args_help, repo_root, require_dir, require_file, run_capture,
+    run_status, walk_files,
+};
+use crate::zero_posix::resolve_freestanding_clang;
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
 pub(crate) const PCC_PROD_LOC_CEILING: usize = 0;
@@ -391,12 +395,7 @@ fn collect_rs_under(dir: &Path) -> Result<Vec<PathBuf>, String> {
 fn collect_crate_src_rs(root: &Path) -> Result<Vec<PathBuf>, String> {
     let crates_dir = root.join("crates");
     let mut out = Vec::new();
-    if !crates_dir.is_dir() {
-        return Err(format!(
-            "required workspace crates directory missing: {}",
-            crates_dir.display()
-        ));
-    }
+    require_dir(&crates_dir, "required workspace crates directory missing")?;
     let mut crate_dirs: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(&crates_dir)
         .map_err(|e| format!("read_dir {} failed: {e}", crates_dir.display()))?
@@ -899,44 +898,6 @@ fn extract_flake_tk_defs(flake_src: &str) -> Vec<String> {
     defs.into_iter().collect()
 }
 
-fn extract_flake_checks_body(flake_src: &str) -> Option<&str> {
-    let marker = "checks.${system}";
-    let start = flake_src.find(marker)?;
-    let after_marker = &flake_src[start + marker.len()..];
-    let eq_pos = after_marker.find('=')?;
-    let after_eq = &after_marker[eq_pos + 1..];
-    let open_brace = after_eq.find('{')?;
-    let body_start = start + marker.len() + eq_pos + 1 + open_brace + 1;
-    let rest = &flake_src[body_start..];
-
-    // Match `\n\s*\};` (first closing brace line of checks.${system}).
-    let mut offset = 0usize;
-    for line in rest.split_inclusive('\n') {
-        if line.trim() == "};" {
-            return Some(&rest[..offset]);
-        }
-        offset += line.len();
-    }
-    None
-}
-
-fn contains_nix_attr_word(haystack: &str, attr: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut from = 0usize;
-    while let Some(rel) = haystack[from..].find(attr) {
-        let idx = from + rel;
-        let end = idx + attr.len();
-        let prev_ok = idx == 0 || !(is_ascii_ident_byte(bytes[idx - 1]) || bytes[idx - 1] == b'-');
-        let next_ok =
-            end == bytes.len() || !(is_ascii_ident_byte(bytes[end]) || bytes[end] == b'-');
-        if prev_ok && next_ok {
-            return true;
-        }
-        from = idx + 1;
-    }
-    false
-}
-
 pub fn check_flake_lean_sync(flake_src: &str, required_set: &BTreeSet<String>) -> Vec<String> {
     let mut hits = Vec::new();
     let flake_tk_mods = extract_flake_tk_modules(flake_src);
@@ -997,12 +958,7 @@ fn gate6_lean_proofs_and_flake_sync(root: &Path) -> Result<String, String> {
 
     let mut all_proof_files: BTreeSet<String> = required_set.clone();
     let proofs_dir = root.join("verification/gpu-lower/proofs");
-    if !proofs_dir.is_dir() {
-        return Err(format!(
-            "required Lean proofs directory missing: {}",
-            proofs_dir.display()
-        ));
-    }
+    require_dir(&proofs_dir, "required Lean proofs directory missing")?;
     let entries = fs::read_dir(&proofs_dir)
         .map_err(|e| format!("read_dir {} failed: {e}", proofs_dir.display()))?;
     for entry in entries {
@@ -1688,7 +1644,8 @@ pub(crate) fn measure_tcb_integrity_metrics(
 
 fn gate10_pcc_prod_loc(root: &Path) -> Result<String, String> {
     let (pcc_prod_loc, _) = measure_tcb_prod_loc_counts(root)?;
-    let pcc_summary = format!("noble-pcc unverified_prod_loc={pcc_prod_loc} <= {PCC_PROD_LOC_CEILING}");
+    let pcc_summary =
+        format!("noble-pcc unverified_prod_loc={pcc_prod_loc} <= {PCC_PROD_LOC_CEILING}");
     if pcc_prod_loc > PCC_PROD_LOC_CEILING {
         eprintln!("  {pcc_summary}");
         return Err(format!(
@@ -2133,18 +2090,13 @@ fn gate11_zero_posix(root: &Path) -> Result<String, String> {
 
     let fs_clang = resolve_freestanding_clang();
     let test_c = root.join("examples/ff-consumer-demo/test_freestanding_npkg.c");
-    if !is_executable_file(&fs_clang) {
-        return Err(format!(
+    ensure(is_executable_file(&fs_clang), || {
+        format!(
             "gate11 freestanding clang is missing/not executable: {} (set NOBLE_FREESTANDING_CLANG)",
             fs_clang.display()
-        ));
-    }
-    if !test_c.is_file() {
-        return Err(format!(
-            "gate11 freestanding C test source missing: {}",
-            test_c.display()
-        ));
-    }
+        )
+    })?;
+    require_file(&test_c, "gate11 freestanding C test source missing")?;
     let clang_prog = fs_clang.to_string_lossy().to_string();
     for tgt in [
         "x86_64-unknown-none",
@@ -2547,15 +2499,14 @@ fn gate14_zero_bash_python_scripts(root: &Path) -> Result<String, String> {
             "14/20 Zero Bash/Python scripts ratchet clean ({allowed_found} <= {} approved allowlist scripts, 0 unallowlisted)",
             APPROVED_SCRIPT_ALLOWLIST.len()
         )),
-        Err(violations) => {
-            for v in &violations {
-                eprintln!("{v}");
-            }
-            Err(format!(
+        Err(violations) => fail_with_violations(
+            &violations,
+            "",
+            format!(
                 "Zero Bash/Python scripts ratchet violated ({} unallowlisted script(s))",
                 violations.len()
-            ))
-        }
+            ),
+        ),
     }
 }
 
@@ -3535,15 +3486,14 @@ fn gate16_docs_sync(root: &Path) -> Result<String, String> {
             metrics.lean_file_count,
             crate::public_release::format_with_commas(metrics.pcc_prod_loc_ceiling),
         )),
-        Err(errs) => {
-            for e in &errs {
-                eprintln!("{e}");
-            }
-            Err(format!(
+        Err(errs) => fail_with_violations(
+            &errs,
+            "",
+            format!(
                 "Docs sync & private-leak hygiene gate failed ({} violation(s))",
                 errs.len()
-            ))
-        }
+            ),
+        ),
     }
 }
 
@@ -3556,15 +3506,14 @@ fn gate17_admission_binding(root: &Path) -> Result<String, String> {
         Ok(summary) => Ok(format!(
             "17/20 .npkg v3 admission binding clean ({summary})"
         )),
-        Err(errs) => {
-            for e in &errs {
-                eprintln!("{e}");
-            }
-            Err(format!(
+        Err(errs) => fail_with_violations(
+            &errs,
+            "",
+            format!(
                 ".npkg v3 admission binding gate failed ({} violation(s))",
                 errs.len()
-            ))
-        }
+            ),
+        ),
     }
 }
 
@@ -3962,14 +3911,12 @@ fn gate21_single_executable_container_ratchet(root: &Path) -> Result<String, Str
 // ============================================================================
 
 pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
-    if let Some(first) = args.first() {
-        if first == "-h" || first == "--help" {
-            println!(
-                "Usage: cargo xtask check-tcb-hygiene\n\nRuns all 21 permanent static TCB hygiene, anti-regression, admission-binding, docs-sync, proof-attachment, tools-sprawl, proof-sync & single-executable-container ratchet gates (supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 replay)."
-            );
-            return Ok(());
-        }
-        return Err(format!("unknown argument `{first}` for check-tcb-hygiene"));
+    if parse_no_args_help(
+        args,
+        "check-tcb-hygiene",
+        "Usage: cargo xtask check-tcb-hygiene\n\nRuns all 21 permanent static TCB hygiene, anti-regression, admission-binding, docs-sync, proof-attachment, tools-sprawl, proof-sync & single-executable-container ratchet gates (supplementary CI defense-in-depth alongside triple-kernel Lean 4.35 replay).",
+    )? {
+        return Ok(());
     }
 
     type HygieneGateFn = fn(&Path) -> Result<String, String>;

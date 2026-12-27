@@ -168,7 +168,9 @@ pub fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
             Err(e) => return Err(format!("failed to create temp dir {}: {e}", dir.display())),
         }
     }
-    Err(format!("exhausted retries creating private temp dir with prefix `{prefix}`"))
+    Err(format!(
+        "exhausted retries creating private temp dir with prefix `{prefix}`"
+    ))
 }
 
 pub struct TempDirGuard(PathBuf);
@@ -189,6 +191,227 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Return `true` if `path` is an existing regular file with execute permission (on Unix).
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Fail closed when `condition` is false, lazily formatting the error message.
+pub fn ensure(condition: bool, err: impl FnOnce() -> String) -> Result<(), String> {
+    if !condition {
+        return Err(err());
+    }
+    Ok(())
+}
+
+/// Fail closed when `path` is not an executable regular file.
+pub fn require_executable_file(path: &Path, label: &str) -> Result<(), String> {
+    ensure(is_executable_file(path), || {
+        format!("{label}: {}", path.display())
+    })
+}
+
+/// Fail closed when `path` is not an existing regular file.
+pub fn require_file(path: &Path, label: &str) -> Result<(), String> {
+    ensure(path.is_file(), || format!("{label}: {}", path.display()))
+}
+
+/// Fail closed when `path` is not an existing directory.
+pub fn require_dir(path: &Path, label: &str) -> Result<(), String> {
+    ensure(path.is_dir(), || format!("{label}: {}", path.display()))
+}
+
+/// Print each violation to stderr (with optional `prefix`) and return `Err(summary)`.
+pub fn fail_with_violations<T>(
+    violations: &[String],
+    prefix: &str,
+    summary: String,
+) -> Result<T, String> {
+    for v in violations {
+        if prefix.is_empty() {
+            eprintln!("{v}");
+        } else {
+            eprintln!("{prefix}{v}");
+        }
+    }
+    Err(summary)
+}
+
+/// Read the value following `args[*idx]`, advancing `*idx` by 2, or return `missing_err()`.
+pub fn next_flag_value<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    missing_err: impl FnOnce() -> String,
+) -> Result<&'a String, String> {
+    let val = args.get(*idx + 1).ok_or_else(missing_err)?;
+    *idx += 2;
+    Ok(val)
+}
+
+/// Return `true` if `needle` appears in `haystack` bounded on both sides by bytes
+/// that do NOT satisfy `is_word_byte`.
+pub fn contains_bounded_word(haystack: &str, needle: &str, is_word_byte: fn(u8) -> bool) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = haystack[from..].find(needle) {
+        let idx = from + rel;
+        let end = idx + needle.len();
+        let prev_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
+        let next_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        from = idx + 1;
+    }
+    false
+}
+
+/// Return `true` if Nix attribute identifier `attr` appears in `haystack` as a whole word.
+pub fn contains_nix_attr_word(haystack: &str, attr: &str) -> bool {
+    contains_bounded_word(haystack, attr, |b| {
+        b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+    })
+}
+
+/// Strip `# ...` full-line comments while preserving line count.
+pub fn strip_hash_line_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        if !line.trim_start().starts_with('#') {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Handle a no-argument xtask command's optional `-h`/`--help` flag.
+/// Returns `Ok(true)` if help was printed (caller should return `Ok(())`),
+/// `Ok(false)` when no args were passed, or `Err` on unknown arguments.
+pub fn parse_no_args_help(args: &[String], cmd: &str, usage: &str) -> Result<bool, String> {
+    if let Some(first) = args.first() {
+        if first == "-h" || first == "--help" {
+            println!("{usage}");
+            return Ok(true);
+        }
+        return Err(format!("unknown argument `{first}` for {cmd}"));
+    }
+    Ok(false)
+}
+
+/// Extract the `{ ... }` attribute block of `<attr> = mkLeanTripleKernelCheck { ... }` from Nix source.
+pub fn extract_nix_attr_brace_block<'a>(src: &'a str, attr: &str) -> Option<&'a str> {
+    let mut offset = 0usize;
+    for line in src.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(after_attr) = trimmed.strip_prefix(attr) {
+            let after_attr_trim = after_attr.trim_start();
+            if let Some(after_eq) = after_attr_trim.strip_prefix('=') {
+                if after_eq.trim_start().starts_with("mkLeanTripleKernelCheck") {
+                    let tail = &src[offset..];
+                    let open = tail.find('{')?;
+                    let bytes = tail.as_bytes();
+                    let mut depth = 0usize;
+                    let mut in_str = false;
+                    let mut escaped = false;
+                    let mut i = open;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        if in_str {
+                            if escaped {
+                                escaped = false;
+                            } else if b == b'\\' {
+                                escaped = true;
+                            } else if b == b'"' {
+                                in_str = false;
+                            }
+                        } else if b == b'"' {
+                            in_str = true;
+                        } else if b == b'{' {
+                            depth += 1;
+                        } else if b == b'}' {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                return Some(&tail[open..=i]);
+                            }
+                        }
+                        i += 1;
+                    }
+                    return None;
+                }
+            }
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// Extract the body of `checks.${system} = { ... };` from `flake.nix`.
+pub fn extract_flake_checks_body(flake_src: &str) -> Option<&str> {
+    let marker = "checks.${system}";
+    let start = flake_src.find(marker)?;
+    let after_marker = &flake_src[start + marker.len()..];
+    let eq_pos = after_marker.find('=')?;
+    let after_eq = &after_marker[eq_pos + 1..];
+    let open_brace = after_eq.find('{')?;
+    let body_start = start + marker.len() + eq_pos + 1 + open_brace + 1;
+    let rest = &flake_src[body_start..];
+
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        if line.trim() == "};" {
+            return Some(&rest[..offset]);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// Copy `src` into `buf` starting at `off`, failing closed on overflow or out-of-bounds.
+pub fn write_bytes_at(buf: &mut [u8], off: usize, src: &[u8]) -> Result<(), String> {
+    let end = off
+        .checked_add(src.len())
+        .ok_or_else(|| "slice offset overflow".to_string())?;
+    let dst = buf
+        .get_mut(off..end)
+        .ok_or_else(|| format!("write_bytes_at out of bounds at {off}..{end}"))?;
+    dst.copy_from_slice(src);
+    Ok(())
+}
+
+pub fn write_u16_le(buf: &mut [u8], off: usize, val: u16) -> Result<(), String> {
+    write_bytes_at(buf, off, &val.to_le_bytes())
+}
+
+pub fn write_u32_le(buf: &mut [u8], off: usize, val: u32) -> Result<(), String> {
+    write_bytes_at(buf, off, &val.to_le_bytes())
+}
+
+pub fn write_u64_le(buf: &mut [u8], off: usize, val: u64) -> Result<(), String> {
+    write_bytes_at(buf, off, &val.to_le_bytes())
+}
+
+pub fn write_i64_le(buf: &mut [u8], off: usize, val: i64) -> Result<(), String> {
+    write_bytes_at(buf, off, &val.to_le_bytes())
+}
+
 /// Locate an executable on `PATH` (pure Rust, no shell `which`).
 pub fn find_in_path(bin: &str) -> Option<PathBuf> {
     let p = Path::new(bin);
@@ -198,20 +421,8 @@ pub fn find_in_path(bin: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let cand = dir.join(bin);
-        if cand.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = fs::metadata(&cand) {
-                    if meta.permissions().mode() & 0o111 != 0 {
-                        return Some(cand);
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                return Some(cand);
-            }
+        if is_executable_file(&cand) {
+            return Some(cand);
         }
     }
     None
@@ -242,7 +453,9 @@ pub fn run_status(
         return Err(format!(
             "command `{program} {}` exited with status {}",
             args.join(" "),
-            status.code().map_or_else(|| "signal".to_string(), |c| c.to_string())
+            status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string())
         ));
     }
     Ok(())
@@ -267,17 +480,35 @@ pub fn run_capture(
         .map_err(|e| format!("failed to spawn `{program}`: {e}"))
 }
 
+/// Fail closed with captured stderr when a subprocess exits non-zero.
+pub fn ensure_output_success(out: &Output, label: &str) -> Result<(), String> {
+    if !out.status.success() {
+        return Err(format!(
+            "{label} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// Run a subprocess capturing stdout/stderr and fail closed on non-zero exit.
+pub fn run_capture_checked(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    extra_env: &BTreeMap<String, String>,
+    label: &str,
+) -> Result<Output, String> {
+    let out = run_capture(program, args, cwd, extra_env)?;
+    ensure_output_success(&out, label)?;
+    Ok(out)
+}
+
 /// List git-tracked files under `repo_root`, optionally filtered by pathspecs.
 pub fn git_ls_files(root: &Path, pathspecs: &[&str]) -> Result<Vec<String>, String> {
     let mut args = vec!["ls-files"];
     args.extend_from_slice(pathspecs);
-    let out = run_capture("git", &args, Some(root), &BTreeMap::new())?;
-    if !out.status.success() {
-        return Err(format!(
-            "git ls-files failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
+    let out = run_capture_checked("git", &args, Some(root), &BTreeMap::new(), "git ls-files")?;
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(|s| s.trim().to_string())
@@ -287,8 +518,12 @@ pub fn git_ls_files(root: &Path, pathspecs: &[&str]) -> Result<Vec<String>, Stri
 
 /// Recursively collect regular files under `dir` (does not follow symlinks).
 pub fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|e| format!("required directory {} is missing/unreadable: {e}", dir.display()))?;
+    let meta = fs::symlink_metadata(dir).map_err(|e| {
+        format!(
+            "required directory {} is missing/unreadable: {e}",
+            dir.display()
+        )
+    })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(format!(
             "required path {} must be a real non-symlink directory",
@@ -296,9 +531,7 @@ pub fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         ));
     }
     let mut entries: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(dir)
-        .map_err(|e| format!("read_dir {} failed: {e}", dir.display()))?
-    {
+    for entry in fs::read_dir(dir).map_err(|e| format!("read_dir {} failed: {e}", dir.display()))? {
         let entry = entry.map_err(|e| format!("read_dir {} entry failed: {e}", dir.display()))?;
         entries.push(entry.path());
     }
@@ -456,9 +689,7 @@ fn scan_lean_code(
         }
         // String literal (ordinary or interpolated `ident!"..."`).
         if c == '"' {
-            let interpolated = i >= 2
-                && chars[i - 1] == '!'
-                && is_lean_ident_char(chars[i - 2]);
+            let interpolated = i >= 2 && chars[i - 1] == '!' && is_lean_ident_char(chars[i - 2]);
             out.push('"');
             i += 1;
             while i < chars.len() {
@@ -508,7 +739,11 @@ fn scan_lean_code(
                     i = j;
                     continue;
                 }
-            } else if j + 1 < chars.len() && chars[j] != '\n' && chars[j] != '\'' && chars[j + 1] == '\'' {
+            } else if j + 1 < chars.len()
+                && chars[j] != '\n'
+                && chars[j] != '\''
+                && chars[j + 1] == '\''
+            {
                 out.extend(&chars[i..=i + 2]);
                 i += 3;
                 continue;
@@ -519,4 +754,3 @@ fn scan_lean_code(
     }
     i
 }
-

@@ -20,7 +20,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::util::repo_root;
+use crate::util::{parse_no_args_help, repo_root};
 
 pub const HTTP1_NSSA_REL: &str = "kernels/parse/http1_req_parse.nssa";
 pub const HTTP1_NSSA_RAW_BLAKE3: &str =
@@ -133,9 +133,9 @@ fn hash_file_blake3(root: &Path, rel: &str) -> Result<String, String> {
 }
 
 fn parse_lean_byte_list(text: &str, marker: &str, label: &str) -> Result<Vec<u8>, String> {
-    let start = text.find(marker).ok_or_else(|| {
-        format!("E_PROOF_SYNC_DRIFT: `{label}` missing marker `{marker}`")
-    })?;
+    let start = text
+        .find(marker)
+        .ok_or_else(|| format!("E_PROOF_SYNC_DRIFT: `{label}` missing marker `{marker}`"))?;
     let rest = &text[start + marker.len()..];
     let open = rest
         .find('[')
@@ -279,8 +279,18 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
     checked = checked.saturating_add(1);
     match read_text(root, exec_rel) {
         Ok(t) => {
-            require_contains(&t, exec_rel, &format!("| .http => {HTTP1_SHIPPED_STACK}"), &mut failures);
-            require_contains(&t, exec_rel, &format!("| .dns => {DNS_SHIPPED_STACK}"), &mut failures);
+            require_contains(
+                &t,
+                exec_rel,
+                &format!("| .http => {HTTP1_SHIPPED_STACK}"),
+                &mut failures,
+            );
+            require_contains(
+                &t,
+                exec_rel,
+                &format!("| .dns => {DNS_SHIPPED_STACK}"),
+                &mut failures,
+            );
         }
         Err(e) => failures.push(e),
     }
@@ -301,17 +311,28 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
                 &format!("ShippedParserKind.dns.bytes.length = {DNS_SHIPPED_LEN}"),
                 &mut failures,
             );
-            require_contains(&t, reloc_rel, &format!("| .http1 => {HTTP1_SHIPPED_STACK}"), &mut failures);
-            require_contains(&t, reloc_rel, &format!("| .dns   => {DNS_SHIPPED_STACK}"), &mut failures);
+            require_contains(
+                &t,
+                reloc_rel,
+                &format!("| .http1 => {HTTP1_SHIPPED_STACK}"),
+                &mut failures,
+            );
+            require_contains(
+                &t,
+                reloc_rel,
+                &format!("| .dns   => {DNS_SHIPPED_STACK}"),
+                &mut failures,
+            );
         }
         Err(e) => failures.push(e),
     }
 
     let route_rel = "verification/pcc-route-coverage.json";
     checked = checked.saturating_add(1);
-    match read_text(root, route_rel)
-        .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| format!("E_PROOF_SYNC_DRIFT: `{route_rel}` JSON parse failed: {e}")))
-    {
+    match read_text(root, route_rel).and_then(|s| {
+        serde_json::from_str::<Value>(&s)
+            .map_err(|e| format!("E_PROOF_SYNC_DRIFT: `{route_rel}` JSON parse failed: {e}"))
+    }) {
         Ok(v) => {
             let http1_text = v
                 .pointer("/kernels/kernels~1parse~1http1_req_parse.nssa/regalloc_leaf/text_len")
@@ -339,8 +360,18 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
         Ok(t) => {
             require_contains(&t, fpr_rel, HTTP1_SHIPPED_BLAKE3, &mut failures);
             require_contains(&t, fpr_rel, DNS_SHIPPED_BLAKE3, &mut failures);
-            require_contains(&t, fpr_rel, &format!("text_len: {HTTP1_SHIPPED_LEN}"), &mut failures);
-            require_contains(&t, fpr_rel, &format!("stack_bound: {HTTP1_SHIPPED_STACK}"), &mut failures);
+            require_contains(
+                &t,
+                fpr_rel,
+                &format!("text_len: {HTTP1_SHIPPED_LEN}"),
+                &mut failures,
+            );
+            require_contains(
+                &t,
+                fpr_rel,
+                &format!("stack_bound: {HTTP1_SHIPPED_STACK}"),
+                &mut failures,
+            );
         }
         Err(e) => failures.push(e),
     }
@@ -354,8 +385,14 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
             let mut full_bytes: Vec<u8> = Vec::with_capacity(COMPOSED_ROOT_LEN);
             let mut chunk_ok = true;
             for part in 0..9usize {
-                let marker = format!("private def osStepRootNvmeAuthImageChunks_p{part} : List (List UInt8) :=");
-                match parse_lean_byte_list(&composed_lean, &marker, &format!("osStepRootNvmeAuthImageChunks_p{part}")) {
+                let marker = format!(
+                    "private def osStepRootNvmeAuthImageChunks_p{part} : List (List UInt8) :="
+                );
+                match parse_lean_byte_list(
+                    &composed_lean,
+                    &marker,
+                    &format!("osStepRootNvmeAuthImageChunks_p{part}"),
+                ) {
                     Ok(mut chunk) => full_bytes.append(&mut chunk),
                     Err(e) => {
                         failures.push(e);
@@ -382,10 +419,30 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
     checked = checked.saturating_add(1);
     match read_text(root, refl_rel) {
         Ok(t) => {
-            require_contains(&t, refl_rel, "p_child1_bytes_len : childBytesChunks_1.flatten.length = 3088", &mut failures);
-            require_contains(&t, refl_rel, "realCapArenaCallee.contract.calleeStackBytes = 728", &mut failures);
-            require_contains(&t, refl_rel, "hasBytesAt linkedBytes 6640 childBytesChunks_2.flatten", &mut failures);
-            require_contains(&t, refl_rel, "hasBytesAt linkedBytes 10720 candNvmeBytes", &mut failures);
+            require_contains(
+                &t,
+                refl_rel,
+                "p_child1_bytes_len : childBytesChunks_1.flatten.length = 3088",
+                &mut failures,
+            );
+            require_contains(
+                &t,
+                refl_rel,
+                "realCapArenaCallee.contract.calleeStackBytes = 728",
+                &mut failures,
+            );
+            require_contains(
+                &t,
+                refl_rel,
+                "hasBytesAt linkedBytes 6640 childBytesChunks_2.flatten",
+                &mut failures,
+            );
+            require_contains(
+                &t,
+                refl_rel,
+                "hasBytesAt linkedBytes 10720 candNvmeBytes",
+                &mut failures,
+            );
         }
         Err(e) => failures.push(e),
     }
@@ -395,8 +452,18 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
     match read_text(root, claims_rel) {
         Ok(t) => {
             require_contains(&t, claims_rel, COMPOSED_ROOT_BLAKE3, &mut failures);
-            require_contains(&t, claims_rel, "COMPOSED_ROOT_PROVEN_BODY_UNION: u64 = 14218", &mut failures);
-            require_contains(&t, claims_rel, "COMPOSED_ROOT_PADDING_BYTES: u64 = 25", &mut failures);
+            require_contains(
+                &t,
+                claims_rel,
+                "COMPOSED_ROOT_PROVEN_BODY_UNION: u64 = 14218",
+                &mut failures,
+            );
+            require_contains(
+                &t,
+                claims_rel,
+                "COMPOSED_ROOT_PADDING_BYTES: u64 = 25",
+                &mut failures,
+            );
         }
         Err(e) => failures.push(e),
     }
@@ -464,23 +531,18 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    if let Some(first) = args.first() {
-        if first == "-h" || first == "--help" {
-            println!(
-                "Usage: cargo xtask check-proof-sync\n\nFast (<50 ms) cross-file cryptographic proof-sync gate verifying .nssa sources, embedded Lean shipped bytes, downstream Lean importers, route coverage, and release claim ledgers agree bit-for-bit."
-            );
-            return Ok(());
-        }
-        return Err(format!("unknown argument `{first}` for check-proof-sync"));
+    if parse_no_args_help(
+        args,
+        "check-proof-sync",
+        "Usage: cargo xtask check-proof-sync\n\nFast (<50 ms) cross-file cryptographic proof-sync gate verifying .nssa sources, embedded Lean shipped bytes, downstream Lean importers, route coverage, and release claim ledgers agree bit-for-bit.",
+    )? {
+        return Ok(());
     }
     let root = repo_root()?;
     let summary = check_proof_sync_gate(&root)?;
     println!(
         "[PROOF-SYNC PASS] {} invariants verified (http1={} B, dns={} B, r5_composed={} B)",
-        summary.checked_invariants,
-        summary.http1_len,
-        summary.dns_len,
-        summary.composed_root_len,
+        summary.checked_invariants, summary.http1_len, summary.dns_len, summary.composed_root_len,
     );
     Ok(())
 }

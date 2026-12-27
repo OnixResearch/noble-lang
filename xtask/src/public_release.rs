@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::util::repo_root;
+use crate::util::{
+    contains_bounded_word, ensure, fail_with_violations, parse_no_args_help, repo_root,
+};
 
 /// Required root governance & release documents for public-release admission.
 pub const REQUIRED_GOVERNANCE_FILES: &[&str] = &[
@@ -22,11 +24,8 @@ pub const REQUIRED_GOVERNANCE_FILES: &[&str] = &[
 pub const PUBLIC_LEAK_SCAN_ROOTS: &[&str] = &["README.md", "docs", "crates", "tools"];
 
 /// Docs scanned by Gate 16 (`check-docs-sync`) for private infrastructure leaks.
-pub const DOCS_SYNC_LEAK_PATHS: &[&str] = &[
-    "README.md",
-    "docs/SCOPE_CARD.md",
-    "docs/QUICKSTART.md",
-];
+pub const DOCS_SYNC_LEAK_PATHS: &[&str] =
+    &["README.md", "docs/SCOPE_CARD.md", "docs/QUICKSTART.md"];
 
 /// Docs synchronized against live Verus / Lean / TCB-ceiling counts in Gate 16.
 pub const DOCS_SYNC_METRIC_PATHS: &[&str] = &["README.md", "docs/SCOPE_CARD.md"];
@@ -87,22 +86,7 @@ pub fn format_with_commas(n: usize) -> String {
 }
 
 fn contains_token_with_non_digit_bounds(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let bytes = haystack.as_bytes();
-    let mut from = 0usize;
-    while let Some(rel) = haystack[from..].find(needle) {
-        let start = from + rel;
-        let end = start + needle.len();
-        let prev_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
-        let next_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
-        if prev_ok && next_ok {
-            return true;
-        }
-        from = start + 1;
-    }
-    false
+    contains_bounded_word(haystack, needle, |b| b.is_ascii_digit())
 }
 
 /// Check whether `line` contains `n` as either plain digits (`16396`) or
@@ -116,11 +100,7 @@ pub fn line_contains_number(line: &str, n: usize) -> bool {
     formatted != plain && contains_token_with_non_digit_bounds(line, &formatted)
 }
 
-fn scan_patterns_text(
-    rel_path: &str,
-    text: &str,
-    patterns: &[(&str, &str)],
-) -> Vec<String> {
+fn scan_patterns_text(rel_path: &str, text: &str, patterns: &[(&str, &str)]) -> Vec<String> {
     let mut hits = Vec::new();
     for (idx, line) in text.lines().enumerate() {
         let lower = line.to_ascii_lowercase();
@@ -162,17 +142,23 @@ pub fn collect_live_docs_metrics(
         .get("functions")
         .and_then(Value::as_object)
         .map(serde_json::Map::len)
-        .ok_or_else(|| "scripts/verus-reviewed-properties.json missing `functions` object".to_string())?;
+        .ok_or_else(|| {
+            "scripts/verus-reviewed-properties.json missing `functions` object".to_string()
+        })?;
     let verus_spec_fns = val
         .get("spec_fns")
         .and_then(Value::as_object)
         .map(serde_json::Map::len)
-        .ok_or_else(|| "scripts/verus-reviewed-properties.json missing `spec_fns` object".to_string())?;
+        .ok_or_else(|| {
+            "scripts/verus-reviewed-properties.json missing `spec_fns` object".to_string()
+        })?;
     let verus_consts = val
         .get("consts")
         .and_then(Value::as_object)
         .map(serde_json::Map::len)
-        .ok_or_else(|| "scripts/verus-reviewed-properties.json missing `consts` object".to_string())?;
+        .ok_or_else(|| {
+            "scripts/verus-reviewed-properties.json missing `consts` object".to_string()
+        })?;
 
     if verus_obligations == 0 || verus_spec_fns == 0 || verus_consts == 0 {
         return Err(format!(
@@ -205,14 +191,13 @@ pub fn collect_live_docs_metrics(
 
 /// Verify a single canonical doc (`README.md` or `docs/SCOPE_CARD.md`) matches
 /// live Verus counts, `.lean` file count, and `noble-pcc` prod LOC ceiling.
-pub fn check_doc_sync_text(
-    rel_path: &str,
-    text: &str,
-    metrics: &LiveDocsMetrics,
-) -> Vec<String> {
+pub fn check_doc_sync_text(rel_path: &str, text: &str, metrics: &LiveDocsMetrics) -> Vec<String> {
     let mut errs = Vec::new();
 
-    let obl_plain = format!("{}/{}", metrics.verus_obligations, metrics.verus_obligations);
+    let obl_plain = format!(
+        "{}/{}",
+        metrics.verus_obligations, metrics.verus_obligations
+    );
     let obl_comma = format!(
         "{}/{}",
         format_with_commas(metrics.verus_obligations),
@@ -310,7 +295,9 @@ pub fn check_docs_sync_at(
                 texts.insert(rel, content);
             }
             Err(e) => {
-                errors.push(format!("E_DOCS_SYNC_MISSING: {rel}: failed reading UTF-8 ({e})"));
+                errors.push(format!(
+                    "E_DOCS_SYNC_MISSING: {rel}: failed reading UTF-8 ({e})"
+                ));
             }
         }
     }
@@ -348,19 +335,13 @@ fn collect_public_scan_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), S
         out.push(dir.to_path_buf());
         return Ok(());
     }
-    if !meta.is_dir() {
-        return Err(format!(
-            "scan path {} is neither file nor directory",
-            dir.display()
-        ));
-    }
+    ensure(meta.is_dir(), || {
+        format!("scan path {} is neither file nor directory", dir.display())
+    })?;
 
     let mut entries = Vec::new();
-    for entry in fs::read_dir(dir)
-        .map_err(|e| format!("read_dir {} failed: {e}", dir.display()))?
-    {
-        let entry =
-            entry.map_err(|e| format!("read_dir {} entry failed: {e}", dir.display()))?;
+    for entry in fs::read_dir(dir).map_err(|e| format!("read_dir {} failed: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("read_dir {} entry failed: {e}", dir.display()))?;
         entries.push(entry.path());
     }
     entries.sort();
@@ -521,36 +502,33 @@ pub fn check_public_release_files(root: &Path) -> Result<PublicReleaseReport, Ve
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    if let Some(first) = args.first() {
-        if first == "-h" || first == "--help" {
-            println!(
-                "\
+    if parse_no_args_help(
+        args,
+        "check-public-release",
+        "\
 Usage: cargo xtask check-public-release
 
 Verifies public-release readiness fail-closed:
   1. Required root governance files (LICENSE, NOTICE, SECURITY.md, CONTRIBUTING.md, CHANGELOG.md) exist and are non-empty.
   2. Root Cargo.toml declares a non-empty `license = \"...\"` field.
   3. Zero private host/username/LAN-IP leaks across README.md, docs/, crates/, and tools/.
-  4. All 17/17 static TCB hygiene, admission-binding & docs-sync gates (`cargo xtask check-tcb-hygiene`)."
-            );
-            return Ok(());
-        }
-        return Err(format!(
-            "unknown argument `{first}` for check-public-release"
-        ));
+  4. All 17/17 static TCB hygiene, admission-binding & docs-sync gates (`cargo xtask check-tcb-hygiene`).",
+    )? {
+        return Ok(());
     }
 
     let root = repo_root()?;
     let report = match check_public_release_files(&root) {
         Ok(r) => r,
         Err(errs) => {
-            for e in &errs {
-                eprintln!("[PUBLIC-RELEASE FAIL] {e}");
-            }
-            return Err(format!(
-                "check-public-release failed with {} violation(s)",
-                errs.len()
-            ));
+            return fail_with_violations(
+                &errs,
+                "[PUBLIC-RELEASE FAIL] ",
+                format!(
+                    "check-public-release failed with {} violation(s)",
+                    errs.len()
+                ),
+            );
         }
     };
 
@@ -572,4 +550,3 @@ Verifies public-release readiness fail-closed:
     println!("PUBLIC_RELEASE_GATE_PASSED");
     Ok(())
 }
-

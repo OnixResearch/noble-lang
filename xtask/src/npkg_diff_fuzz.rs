@@ -32,7 +32,10 @@ use noble_verify_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::util::{find_in_path, hex_encode, repo_root, run_capture, run_status, TempDirGuard};
+use crate::util::{
+    ensure, find_in_path, hex_encode, repo_root, run_capture, run_capture_checked, run_status,
+    write_bytes_at as copy_slice, write_u16_le, write_u32_le, write_u64_le, TempDirGuard,
+};
 
 const COMPACT_TEXT_FOFF: usize = 0x240;
 
@@ -316,41 +319,6 @@ fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, String> {
         .try_into()
         .map_err(|_| "read_u64_le slice conversion failed".to_string())?;
     Ok(u64::from_le_bytes(bytes))
-}
-
-fn write_u16_le(buf: &mut [u8], off: usize, val: u16) -> Result<(), String> {
-    let dst = buf
-        .get_mut(off..off + 2)
-        .ok_or_else(|| format!("write_u16_le out of bounds at {off}"))?;
-    dst.copy_from_slice(&val.to_le_bytes());
-    Ok(())
-}
-
-fn write_u32_le(buf: &mut [u8], off: usize, val: u32) -> Result<(), String> {
-    let dst = buf
-        .get_mut(off..off + 4)
-        .ok_or_else(|| format!("write_u32_le out of bounds at {off}"))?;
-    dst.copy_from_slice(&val.to_le_bytes());
-    Ok(())
-}
-
-fn write_u64_le(buf: &mut [u8], off: usize, val: u64) -> Result<(), String> {
-    let dst = buf
-        .get_mut(off..off + 8)
-        .ok_or_else(|| format!("write_u64_le out of bounds at {off}"))?;
-    dst.copy_from_slice(&val.to_le_bytes());
-    Ok(())
-}
-
-fn copy_slice(buf: &mut [u8], off: usize, src: &[u8]) -> Result<(), String> {
-    let end = off
-        .checked_add(src.len())
-        .ok_or_else(|| "slice offset overflow".to_string())?;
-    let dst = buf
-        .get_mut(off..end)
-        .ok_or_else(|| format!("copy_slice out of bounds at {off}..{end}"))?;
-    dst.copy_from_slice(src);
-    Ok(())
 }
 
 fn flip_hex_char(hex_str: &str, rng: &mut DetRng) -> Result<String, String> {
@@ -1719,18 +1687,19 @@ fn resolve_cargo_target_dir(root: &Path) -> Result<PathBuf, String> {
             return Ok(PathBuf::from(env_dir));
         }
     }
-    let out = run_capture(
+    let out = run_capture_checked(
         "cargo",
-        &["metadata", "--offline", "--no-deps", "--format-version", "1"],
+        &[
+            "metadata",
+            "--offline",
+            "--no-deps",
+            "--format-version",
+            "1",
+        ],
         Some(root),
         &BTreeMap::new(),
+        "cargo metadata",
     )?;
-    if !out.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
     let doc: Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("parse cargo metadata json failed: {e}"))?;
     let dir = doc
@@ -1760,16 +1729,19 @@ fn ensure_witness_check_binary(root: &Path) -> Result<PathBuf, String> {
             &BTreeMap::new(),
         )?;
     }
-    if !bin_path.is_file() {
-        return Err(format!(
+    ensure(bin_path.is_file(), || {
+        format!(
             "missing compiled noble-witness-check binary at {}",
             bin_path.display()
-        ));
-    }
+        )
+    })?;
     Ok(bin_path)
 }
 
-fn parse_verdicts_map(raw: &[u8], label: &str) -> Result<BTreeMap<String, VerifierVerdict>, String> {
+fn parse_verdicts_map(
+    raw: &[u8],
+    label: &str,
+) -> Result<BTreeMap<String, VerifierVerdict>, String> {
     let list: Vec<VerifierVerdict> = serde_json::from_slice(raw)
         .map_err(|e| format!("failed to parse {label} verdicts JSON: {e}"))?;
     let mut map = BTreeMap::new();
@@ -1861,7 +1833,10 @@ fn run_go_verifier(
     Ok((verdicts, t0.elapsed().as_secs_f64()))
 }
 
-fn run_single_witness_check(bin_path: &Path, rec: &BatchCaseRecord) -> Result<VerifierVerdict, String> {
+fn run_single_witness_check(
+    bin_path: &Path,
+    rec: &BatchCaseRecord,
+) -> Result<VerifierVerdict, String> {
     let mut cmd = Command::new(bin_path);
     cmd.arg("verify-npkg")
         .arg("--npkg")
@@ -2168,7 +2143,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
         for (name, v) in hosted {
             if !c.expect_accept && v.accepted {
-                false_accepts.push(format!("{} ({}) [{name}] FALSE ACCEPT", c.case_id, c.strategy));
+                false_accepts.push(format!(
+                    "{} ({}) [{name}] FALSE ACCEPT",
+                    c.case_id, c.strategy
+                ));
             }
             if c.expect_accept && !v.accepted {
                 false_rejects.push(format!(
@@ -2228,4 +2206,3 @@ divergences={} panics={} false_accepts={} false_rejects={} elapsed={total_sec:.2
     );
     Ok(())
 }
-

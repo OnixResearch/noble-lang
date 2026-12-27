@@ -1339,20 +1339,11 @@ pub fn extract_pub_consts(
     Ok(records)
 }
 
-/// Discover all verified module source paths from `crates/noble-pcc-core/src/lib.rs`.
-pub fn discover_modules(repo_root: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
-    let src_dir = repo_root.join("crates").join("noble-pcc-core").join("src");
-    let lib = src_dir.join("lib.rs");
-    if !lib.is_file() {
-        return Err(format!("missing crate root {}", lib.display()));
-    }
-    let text =
-        fs::read_to_string(&lib).map_err(|e| format!("failed to read {}: {e}", lib.display()))?;
-    let chars: Vec<char> = text.chars().collect();
+/// Parse all `#[path = "<rel>"] ... pub mod <name>;` declarations in `src` without crossing `{`.
+fn parse_path_pub_mod_decls(src: &str) -> Vec<(String, String)> {
+    let chars: Vec<char> = src.chars().collect();
     let n = chars.len();
-    let mut modules: BTreeMap<String, PathBuf> = BTreeMap::new();
-
-    // 1. Find `#\[path\s*=\s*"([^"]+)"\][^{]*?\bpub\s+mod\s+(\w+)\s*;`
+    let mut out = Vec::new();
     let mut i = 0usize;
     while i < n {
         if let Some(after_open) = match_literal_at(&chars, i, "#[") {
@@ -1371,7 +1362,6 @@ pub fn discover_modules(repo_root: &Path) -> Result<BTreeMap<String, PathBuf>, S
                             let close_b = skip_ws(&chars, end_str + 1);
                             if close_b < n && chars[close_b] == ']' {
                                 let path_str: String = chars[start_str..end_str].iter().collect();
-                                // Scan forward without crossing `{` to find `\bpub\s+mod\s+(\w+)\s*;`
                                 let mut j = close_b + 1;
                                 while j < n && chars[j] != '{' {
                                     if let Some(after_pub) = match_word_at(&chars, j, "pub") {
@@ -1394,10 +1384,7 @@ pub fn discover_modules(repo_root: &Path) -> Result<BTreeMap<String, PathBuf>, S
                                                     {
                                                         let name: String =
                                                             chars[name_s..name_e].iter().collect();
-                                                        let resolved = normalize_path(
-                                                            &src_dir.join(&path_str),
-                                                        );
-                                                        modules.insert(name, resolved);
+                                                        out.push((name, path_str));
                                                         i = semi + 1;
                                                         break;
                                                     }
@@ -1418,30 +1405,54 @@ pub fn discover_modules(repo_root: &Path) -> Result<BTreeMap<String, PathBuf>, S
         }
         i += 1;
     }
+    out
+}
 
-    // 2. Find `^\s*(?:#\[cfg\(verus_keep_ghost\)\]\s*)?pub\s+mod\s+(\w+)\s*;`
-    for line in text.lines() {
-        let mut trimmed = line.trim();
+/// Parse a single line `pub mod <name>;` (optionally prefixed with `#[cfg(verus_keep_ghost)]`).
+fn parse_plain_pub_mod_line(line: &str, allow_verus_keep_ghost: bool) -> Option<&str> {
+    let mut trimmed = line.trim();
+    if allow_verus_keep_ghost {
         if let Some(after_cfg) = trimmed.strip_prefix("#[cfg(verus_keep_ghost)]") {
             trimmed = after_cfg.trim_start();
         }
-        if let Some(rest) = trimmed.strip_prefix("pub") {
-            let after_ws = rest.trim_start();
-            if after_ws.len() < rest.len() {
-                if let Some(rest2) = after_ws.strip_prefix("mod") {
-                    let after_ws2 = rest2.trim_start();
-                    if after_ws2.len() < rest2.len() {
-                        if let Some(name_part) = after_ws2.strip_suffix(';') {
-                            let name = name_part.trim();
-                            if !name.is_empty() && name.chars().all(is_ident_cont) {
-                                let candidate = src_dir.join(format!("{name}.rs"));
-                                if candidate.is_file() && !modules.contains_key(name) {
-                                    modules.insert(name.to_string(), candidate);
-                                }
-                            }
-                        }
-                    }
-                }
+    }
+    let rest = trimmed.strip_prefix("pub")?;
+    let after_ws = rest.trim_start();
+    if after_ws.len() == rest.len() {
+        return None;
+    }
+    let rest2 = after_ws.strip_prefix("mod")?;
+    let after_ws2 = rest2.trim_start();
+    if after_ws2.len() == rest2.len() {
+        return None;
+    }
+    let name = after_ws2.strip_suffix(';')?.trim();
+    (!name.is_empty() && name.chars().all(is_ident_cont)).then_some(name)
+}
+
+/// Discover all verified module source paths from `crates/noble-pcc-core/src/lib.rs`.
+pub fn discover_modules(repo_root: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
+    let src_dir = repo_root.join("crates").join("noble-pcc-core").join("src");
+    let lib = src_dir.join("lib.rs");
+    util::ensure(lib.is_file(), || {
+        format!("missing crate root {}", lib.display())
+    })?;
+    let text =
+        fs::read_to_string(&lib).map_err(|e| format!("failed to read {}: {e}", lib.display()))?;
+    let mut modules: BTreeMap<String, PathBuf> = BTreeMap::new();
+
+    // 1. Find `#\[path\s*=\s*"([^"]+)"\][^{]*?\bpub\s+mod\s+(\w+)\s*;`
+    for (name, path_str) in parse_path_pub_mod_decls(&text) {
+        let resolved = normalize_path(&src_dir.join(&path_str));
+        modules.insert(name, resolved);
+    }
+
+    // 2. Find `^\s*(?:#\[cfg\(verus_keep_ghost\)\]\s*)?pub\s+mod\s+(\w+)\s*;`
+    for line in text.lines() {
+        if let Some(name) = parse_plain_pub_mod_line(line, true) {
+            let candidate = src_dir.join(format!("{name}.rs"));
+            if candidate.is_file() && !modules.contains_key(name) {
+                modules.insert(name.to_string(), candidate);
             }
         }
     }
@@ -1469,138 +1480,43 @@ pub fn discover_modules(repo_root: &Path) -> Result<BTreeMap<String, PathBuf>, S
             .and_then(|s| s.to_str())
             .unwrap_or("");
         let child_no_comments = strip_comments(&source_child);
-        let child_chars: Vec<char> = child_no_comments.chars().collect();
-        let cn = child_chars.len();
 
         // 3a. `#[path = "..."] ... pub mod <child>;`
-        let mut ci = 0usize;
-        while ci < cn {
-            if let Some(after_open) = match_literal_at(&child_chars, ci, "#[") {
-                let p = skip_ws(&child_chars, after_open);
-                if let Some(after_path) = match_word_at(&child_chars, p, "path") {
-                    let eq = skip_ws(&child_chars, after_path);
-                    if eq < cn && child_chars[eq] == '=' {
-                        let q = skip_ws(&child_chars, eq + 1);
-                        if q < cn && child_chars[q] == '"' {
-                            let start_str = q + 1;
-                            let mut end_str = start_str;
-                            while end_str < cn && child_chars[end_str] != '"' {
-                                end_str += 1;
-                            }
-                            if end_str < cn {
-                                let close_b = skip_ws(&child_chars, end_str + 1);
-                                if close_b < cn && child_chars[close_b] == ']' {
-                                    let path_str: String =
-                                        child_chars[start_str..end_str].iter().collect();
-                                    let mut cj = close_b + 1;
-                                    while cj < cn && child_chars[cj] != '{' {
-                                        if let Some(after_pub) =
-                                            match_word_at(&child_chars, cj, "pub")
-                                        {
-                                            let m_pos = skip_ws(&child_chars, after_pub);
-                                            if m_pos > after_pub {
-                                                if let Some(after_mod) =
-                                                    match_word_at(&child_chars, m_pos, "mod")
-                                                {
-                                                    let name_s = skip_ws(&child_chars, after_mod);
-                                                    if name_s > after_mod {
-                                                        let mut name_e = name_s;
-                                                        while name_e < cn
-                                                            && is_ident_cont(child_chars[name_e])
-                                                        {
-                                                            name_e += 1;
-                                                        }
-                                                        let semi = skip_ws(&child_chars, name_e);
-                                                        if name_e > name_s
-                                                            && semi < cn
-                                                            && child_chars[semi] == ';'
-                                                        {
-                                                            let child_name: String = child_chars
-                                                                [name_s..name_e]
-                                                                .iter()
-                                                                .collect();
-                                                            let full_key = format!(
-                                                                "{parent_mod}::{child_name}"
-                                                            );
-                                                            let resolved = normalize_path(
-                                                                &parent_dir.join(&path_str),
-                                                            );
-                                                            if resolved.is_file()
-                                                                && !modules.contains_key(&full_key)
-                                                            {
-                                                                modules.insert(
-                                                                    full_key.clone(),
-                                                                    resolved.clone(),
-                                                                );
-                                                                queue.push((full_key, resolved));
-                                                            }
-                                                            ci = semi + 1;
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        cj += 1;
-                                    }
-                                    if ci > close_b {
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        for (child_name, path_str) in parse_path_pub_mod_decls(&child_no_comments) {
+            let full_key = format!("{parent_mod}::{child_name}");
+            let resolved = normalize_path(&parent_dir.join(&path_str));
+            if resolved.is_file() && !modules.contains_key(&full_key) {
+                modules.insert(full_key.clone(), resolved.clone());
+                queue.push((full_key, resolved));
             }
-            ci += 1;
         }
 
         // 3b. Plain `pub mod <child>;`
         for line in stripped_child.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("pub") {
-                let after_ws = rest.trim_start();
-                if after_ws.len() < rest.len() {
-                    if let Some(rest2) = after_ws.strip_prefix("mod") {
-                        let after_ws2 = rest2.trim_start();
-                        if after_ws2.len() < rest2.len() {
-                            if let Some(name_part) = after_ws2.strip_suffix(';') {
-                                let child_name = name_part.trim();
-                                if !child_name.is_empty() && child_name.chars().all(is_ident_cont) {
-                                    let full_key = format!("{parent_mod}::{child_name}");
-                                    if !modules.contains_key(&full_key) {
-                                        let candidate = if is_mod_rs {
-                                            parent_dir.join(format!("{child_name}.rs"))
-                                        } else {
-                                            parent_dir
-                                                .join(parent_stem)
-                                                .join(format!("{child_name}.rs"))
-                                        };
-                                        let candidate_mod = if is_mod_rs {
-                                            parent_dir.join(child_name).join("mod.rs")
-                                        } else {
-                                            parent_dir
-                                                .join(parent_stem)
-                                                .join(child_name)
-                                                .join("mod.rs")
-                                        };
-                                        let found = if candidate.is_file() {
-                                            Some(normalize_path(&candidate))
-                                        } else if candidate_mod.is_file() {
-                                            Some(normalize_path(&candidate_mod))
-                                        } else {
-                                            None
-                                        };
-                                        if let Some(resolved) = found {
-                                            modules.insert(full_key.clone(), resolved.clone());
-                                            queue.push((full_key, resolved));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            let Some(child_name) = parse_plain_pub_mod_line(line, false) else {
+                continue;
+            };
+            let full_key = format!("{parent_mod}::{child_name}");
+            if modules.contains_key(&full_key) {
+                continue;
+            }
+            let base = if is_mod_rs {
+                parent_dir.to_path_buf()
+            } else {
+                parent_dir.join(parent_stem)
+            };
+            let candidate = base.join(format!("{child_name}.rs"));
+            let candidate_mod = base.join(child_name).join("mod.rs");
+            let found = if candidate.is_file() {
+                Some(normalize_path(&candidate))
+            } else if candidate_mod.is_file() {
+                Some(normalize_path(&candidate_mod))
+            } else {
+                None
+            };
+            if let Some(resolved) = found {
+                modules.insert(full_key.clone(), resolved.clone());
+                queue.push((full_key, resolved));
             }
         }
     }
@@ -1925,12 +1841,12 @@ pub fn verify_pins_match_with(
     pins_path: &Path,
     required: &[String],
 ) -> Result<PinCheckMatch, String> {
-    if !pins_path.is_file() {
-        return Err(format!(
+    util::ensure(pins_path.is_file(), || {
+        format!(
             "[E_VERUS_REVIEWED_PROPERTY_PINS_MISSING]: missing {}",
             pins_path.display()
-        ));
-    }
+        )
+    })?;
     match check_pins_detailed(repo_root, pins_path, required)? {
         PinCheckOutcome::Match(m) => Ok(m),
         PinCheckOutcome::RosterIncomplete(v) => Err(format!(
@@ -2022,25 +1938,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             "--repo-root" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--repo-root requires a path argument".to_string())?;
+                let val = util::next_flag_value(args, &mut i, || {
+                    "--repo-root requires a path argument".to_string()
+                })?;
                 repo_root_arg = Some(PathBuf::from(val));
-                i += 2;
             }
             "--pins" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--pins requires a path argument".to_string())?;
+                let val = util::next_flag_value(args, &mut i, || {
+                    "--pins requires a path argument".to_string()
+                })?;
                 pins_arg = Some(PathBuf::from(val));
-                i += 2;
             }
             "--require" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--require requires an obligation key".to_string())?;
+                let val = util::next_flag_value(args, &mut i, || {
+                    "--require requires an obligation key".to_string()
+                })?;
                 required.push(val.clone());
-                i += 2;
             }
             other
                 if mode == Some(Mode::StripComments)

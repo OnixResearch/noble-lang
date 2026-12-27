@@ -65,11 +65,7 @@ const DISTANCE_MODS: &[&str] = &[
     "NobleBlocksLevenshtein",
 ];
 
-const PQC_TRIPLE_KERNEL_MODS: &[&str] = &[
-    "NoblePqcLmsSem",
-    "NobleMlKem1024Sem",
-    "NobleMlDsa87Sem",
-];
+const PQC_TRIPLE_KERNEL_MODS: &[&str] = &["NoblePqcLmsSem", "NobleMlKem1024Sem", "NobleMlDsa87Sem"];
 
 const BLOCKS_NATIVE_MODS: &[&str] = &[
     "X86_64ScalarSuperoptSem",
@@ -212,9 +208,8 @@ impl PqcCiMode {
             Self::MyersNative => MYERS_NATIVE_MODS.to_vec(),
             Self::RegmyersNative => REGMYERS_NATIVE_MODS.to_vec(),
             Self::ProofBoundaries => {
-                let mut v = Vec::with_capacity(
-                    DISTANCE_MODS.len() + PROOF_BOUNDARIES_EXTRA_MODS.len(),
-                );
+                let mut v =
+                    Vec::with_capacity(DISTANCE_MODS.len() + PROOF_BOUNDARIES_EXTRA_MODS.len());
                 v.extend_from_slice(DISTANCE_MODS);
                 v.extend_from_slice(PROOF_BOUNDARIES_EXTRA_MODS);
                 v
@@ -262,12 +257,7 @@ impl WorkDirGuard {
             match builder.create(&dir) {
                 Ok(()) => return Ok(Self(dir)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(format!(
-                        "failed to create work dir {}: {e}",
-                        dir.display()
-                    ))
-                }
+                Err(e) => return Err(format!("failed to create work dir {}: {e}", dir.display())),
             }
         }
         Err(format!("exhausted retries creating work dir `{prefix}`"))
@@ -281,23 +271,6 @@ impl WorkDirGuard {
 impl Drop for WorkDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
     }
 }
 
@@ -366,12 +339,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn run_hosted(root: &Path, work_dir: &Path, noble_lower: &Path) -> Result<(), String> {
-    if !is_executable_file(noble_lower) {
-        return Err(format!(
-            "noble-lower binary not executable at: {}",
-            noble_lower.display()
-        ));
-    }
+    util::require_executable_file(noble_lower, "noble-lower binary not executable at")?;
 
     println!(
         "=== [PQC-CI hosted] Compiling all {} CNSA 2.0 PQC kernels (store-world + regalloc) ===",
@@ -380,9 +348,7 @@ fn run_hosted(root: &Path, work_dir: &Path, noble_lower: &Path) -> Result<(), St
 
     for &k in HOSTED_KERNELS {
         let ssa = root.join(format!("kernels/crypto/{k}.nssa"));
-        if !ssa.is_file() {
-            return Err(format!("missing PQC kernel source: {}", ssa.display()));
-        }
+        util::require_file(&ssa, "missing PQC kernel source")?;
         let sw_bin = work_dir.join(format!("{k}.sw.bin"));
         let ra_bin = work_dir.join(format!("{k}.ra.bin"));
         let sw_json = work_dir.join(format!("{k}.sw.json"));
@@ -395,12 +361,7 @@ fn run_hosted(root: &Path, work_dir: &Path, noble_lower: &Path) -> Result<(), St
             .arg(&sw_bin)
             .output()
             .map_err(|e| format!("failed to run noble-lower compile-store-world for {k}: {e}"))?;
-        if !sw_out.status.success() {
-            return Err(format!(
-                "noble-lower compile-store-world failed for {k}: {}",
-                String::from_utf8_lossy(&sw_out.stderr)
-            ));
-        }
+        util::ensure_output_success(&sw_out, &format!("noble-lower compile-store-world for {k}"))?;
         fs::write(&sw_json, &sw_out.stdout)
             .map_err(|e| format!("failed to write {}: {e}", sw_json.display()))?;
 
@@ -413,12 +374,10 @@ fn run_hosted(root: &Path, work_dir: &Path, noble_lower: &Path) -> Result<(), St
             .map_err(|e| {
                 format!("failed to run noble-lower compile-store-world-regalloc for {k}: {e}")
             })?;
-        if !ra_out.status.success() {
-            return Err(format!(
-                "noble-lower compile-store-world-regalloc failed for {k}: {}",
-                String::from_utf8_lossy(&ra_out.stderr)
-            ));
-        }
+        util::ensure_output_success(
+            &ra_out,
+            &format!("noble-lower compile-store-world-regalloc for {k}"),
+        )?;
         fs::write(&ra_json, &ra_out.stdout)
             .map_err(|e| format!("failed to write {}: {e}", ra_json.display()))?;
 
@@ -436,7 +395,9 @@ fn run_hosted(root: &Path, work_dir: &Path, noble_lower: &Path) -> Result<(), St
         println!("  [OK] {k}.nssa -> store-world={sw_sz}B, regalloc={ra_sz}B");
     }
 
-    println!("=== [PQC-CI hosted] Asserting exact byte-for-byte equality with Lean embedded chunks ===");
+    println!(
+        "=== [PQC-CI hosted] Asserting exact byte-for-byte equality with Lean embedded chunks ==="
+    );
     for &(rel_lean, def_name, bin_name) in HOSTED_CHUNK_CHECKS {
         let lean_path = root.join(rel_lean);
         let bin_path = work_dir.join(bin_name);
@@ -517,8 +478,7 @@ pub(crate) fn parse_chunks_bytes(
             }
             if cleaned[j..].starts_with(def_name) {
                 let after_name = j + def_name.len();
-                let name_boundary =
-                    after_name == bytes.len() || !is_ident_char(bytes[after_name]);
+                let name_boundary = after_name == bytes.len() || !is_ident_char(bytes[after_name]);
                 if name_boundary {
                     if let Some(after_assign) = match_list_list_u8_assign(&cleaned, after_name) {
                         def_end = Some(after_assign);
@@ -557,9 +517,8 @@ pub(crate) fn parse_chunks_bytes(
         }
         i += 1;
     }
-    let end = end.ok_or_else(|| {
-        format!("unterminated bracket literal for `{def_name}` in {lean_label}")
-    })?;
+    let end = end
+        .ok_or_else(|| format!("unterminated bracket literal for `{def_name}` in {lean_label}"))?;
 
     let block = &cleaned[start..end];
     let bbytes = block.as_bytes();
@@ -687,15 +646,15 @@ fn discover_compile_order(proofs_dir: &Path, roots: &[&str]) -> Result<Vec<Strin
 
     for &r in roots {
         let path = proofs_dir.join(format!("{r}.lean"));
-        if !path.is_file() {
-            return Err(format!("missing PQC Lean module: {}", path.display()));
-        }
+        util::require_file(&path, "missing PQC Lean module")?;
         visit(proofs_dir, r, &mut visited, &mut visiting, &mut order)?;
     }
     Ok(order)
 }
 
-fn required_theorems_for_module(module_file: &str) -> Option<(&'static str, &'static [&'static str])> {
+fn required_theorems_for_module(
+    module_file: &str,
+) -> Option<(&'static str, &'static [&'static str])> {
     match module_file {
         "X86_64ScalarSuperoptSem.lean" => Some((
             "X86_64ScalarSuperoptSem",
@@ -772,7 +731,12 @@ fn required_theorems_for_module(module_file: &str) -> Option<(&'static str, &'st
         "NobleBlocksFinish.lean" => Some(("NobleByteLev.Blocks.Native", &["totalComplete"])),
         "NobleBlocksComplete.lean" => Some((
             "NobleByteLev.Blocks.Native",
-            &["batch_complete", "trail_bound", "check_complete", "valid_run"],
+            &[
+                "batch_complete",
+                "trail_bound",
+                "check_complete",
+                "valid_run",
+            ],
         )),
         "NobleNativeMachine.lean" => Some((
             "NobleByteLev.Native",
@@ -878,7 +842,12 @@ fn required_theorems_for_module(module_file: &str) -> Option<(&'static str, &'st
         )),
         "NobleNativeRefineWalk.lean" => Some((
             "NobleNative.Refine",
-            &["evalG_ok", "walk_loop_sound", "validate_sound", "validate_run"],
+            &[
+                "evalG_ok",
+                "walk_loop_sound",
+                "validate_sound",
+                "validate_run",
+            ],
         )),
         "NobleNativeSrc.lean" => Some((
             "NobleNative.Refine",
@@ -1083,7 +1052,10 @@ pub(crate) fn parse_lean_name_token(raw: &str) -> Result<Option<(String, &str)>,
 }
 
 /// Extract exported (non-private) fully-qualified theorem names from a Lean source file.
-pub(crate) fn extract_exported_theorems(src: &str, lean_label: &str) -> Result<Vec<String>, String> {
+pub(crate) fn extract_exported_theorems(
+    src: &str,
+    lean_label: &str,
+) -> Result<Vec<String>, String> {
     let cleaned = strip_lean_comments(src, true);
     let mut ns_stack: Vec<String> = Vec::new();
     let mut thms: Vec<String> = Vec::new();
@@ -1154,11 +1126,12 @@ pub(crate) fn extract_exported_theorems(src: &str, lean_label: &str) -> Result<V
         for kw in ["theorem", "lemma"] {
             if let Some(after_kw) = cursor.strip_prefix(kw) {
                 if after_kw.starts_with(char::is_whitespace) {
-                    let (name, _) = parse_lean_name_token(after_kw.trim_start())?.ok_or_else(|| {
-                        format!(
+                    let (name, _) =
+                        parse_lean_name_token(after_kw.trim_start())?.ok_or_else(|| {
+                            format!(
                             "E_LEAN_DECL_PARSE: failed to parse {kw} name in {lean_label}: `{line}`"
                         )
-                    })?;
+                        })?;
                     let fq = if ns_stack.is_empty() {
                         name
                     } else {
@@ -1555,9 +1528,7 @@ pub(crate) fn verify_print_axioms_output(text: &str, expected: &[String]) -> Res
             bad.sort();
             bad.dedup();
             if !bad.is_empty() {
-                return Err(format!(
-                    "theorem `{thm}` uses forbidden axiom(s): {bad:?}"
-                ));
+                return Err(format!("theorem `{thm}` uses forbidden axiom(s): {bad:?}"));
             }
         }
         pos += record_len;
@@ -1605,7 +1576,8 @@ fn is_con_ron_hoist_line(line: &str) -> bool {
     }
     let after = &rest[digits.len()..];
     after.starts_with(" declaration hoisted ahead of the pinned Nat operations they ground: ")
-        || after.starts_with(" declarations hoisted ahead of the pinned Nat operations they ground: ")
+        || after
+            .starts_with(" declarations hoisted ahead of the pinned Nat operations they ground: ")
 }
 
 fn is_con_ron_accepted_line(line: &str) -> bool {
@@ -1653,12 +1625,7 @@ fn run_lean_triple_kernel(
         &con_ron_bin,
         &paranoid_bin,
     ] {
-        if !is_executable_file(tool) {
-            return Err(format!(
-                "required pinned Lean/kernel tool not executable: {}",
-                tool.display()
-            ));
-        }
+        util::require_executable_file(tool, "required pinned Lean/kernel tool not executable")?;
     }
 
     let prlimit_bin = util::find_in_path("prlimit").ok_or_else(|| {
@@ -1760,12 +1727,7 @@ fn run_lean_triple_kernel(
             .envs(&lean_env)
             .output()
             .map_err(|e| format!("failed to spawn leanexport for {module}: {e}"))?;
-        if !exp_out.status.success() {
-            return Err(format!(
-                "leanexport failed for {module}: {}",
-                String::from_utf8_lossy(&exp_out.stderr)
-            ));
-        }
+        util::ensure_output_success(&exp_out, &format!("leanexport for {module}"))?;
         if exp_out.stdout.is_empty() {
             return Err(format!("leanexport produced empty output for {module}"));
         }
@@ -1949,6 +1911,85 @@ fn run_lean_script(
     Ok(out.stdout)
 }
 
+fn resolve_image_path(env_key: &str, work_dir: &Path, filename: &str) -> String {
+    match env::var(env_key) {
+        Ok(v) if !v.is_empty() => PathBuf::from(format!("{v}.lean/{filename}")),
+        _ => work_dir.join(filename),
+    }
+    .display()
+    .to_string()
+}
+
+fn verify_superopt_generated(
+    root: &Path,
+    proofs_dir: &Path,
+    work_dir: &Path,
+    lean_bin: &Path,
+    lean_env: &BTreeMap<String, String>,
+    gen_subdir: &str,
+    gen_args: &[&str],
+    generated_files: [&str; 2],
+    summary_msg: &str,
+) -> Result<(), String> {
+    let generated = work_dir.join(gen_subdir);
+    fs::create_dir_all(&generated)
+        .map_err(|e| format!("mkdir {} failed: {e}", generated.display()))?;
+    let gen_s = generated.display().to_string();
+    let mut args: Vec<&str> = Vec::with_capacity(gen_args.len() + 1);
+    for &a in gen_args {
+        args.push(if a == "<GEN_DIR>" { &gen_s } else { a });
+    }
+    run_lean_script(
+        lean_bin,
+        lean_env,
+        false,
+        &root.join("verification/superopt/Generate.lean"),
+        &args,
+    )?;
+    for file in generated_files {
+        assert_files_byte_identical(&generated.join(file), &proofs_dir.join(file))?;
+    }
+    println!("{summary_msg}");
+    Ok(())
+}
+
+fn verify_write_image_superopt(
+    root: &Path,
+    proofs_dir: &Path,
+    work_dir: &Path,
+    lean_bin: &Path,
+    lean_env: &BTreeMap<String, String>,
+    image_kind: &str,
+    image_filename: &str,
+    gen_subdir: &str,
+    locations_rel: &str,
+    prefix: &str,
+    namespace: &str,
+) -> Result<(), String> {
+    let img_s = resolve_image_path("NOBLE_REGMYERS_OUT", work_dir, image_filename);
+    run_lean_script(
+        lean_bin,
+        lean_env,
+        false,
+        &root.join("verification/superopt/write-image.lean"),
+        &[image_kind, &img_s],
+    )?;
+    let loc_s = root.join(locations_rel).display().to_string();
+    let bytes_file = format!("{prefix}Bytes.lean");
+    let source_file = format!("{prefix}Source.lean");
+    verify_superopt_generated(
+        root,
+        proofs_dir,
+        work_dir,
+        lean_bin,
+        lean_env,
+        gen_subdir,
+        &[&img_s, prefix, namespace, "16", "<GEN_DIR>", &loc_s],
+        [&bytes_file, &source_file],
+        &format!("  [generator] {prefix}Bytes and {prefix}Source regenerate byte-identically"),
+    )
+}
+
 fn run_module_post_checks(
     root: &Path,
     work_dir: &Path,
@@ -1959,11 +2000,7 @@ fn run_module_post_checks(
 ) -> Result<(), String> {
     match module {
         "NobleBlocksComplete" => {
-            let image_path = match env::var("NOBLE_BLOCKS_OUT") {
-                Ok(v) if !v.is_empty() => PathBuf::from(format!("{v}.lean/model.bin")),
-                _ => work_dir.join("model.bin"),
-            };
-            let img_s = image_path.display().to_string();
+            let img_s = resolve_image_path("NOBLE_BLOCKS_OUT", work_dir, "model.bin");
             let stdout = run_lean_script(
                 lean_bin,
                 lean_env,
@@ -1974,11 +2011,7 @@ fn run_module_post_checks(
             print!("{}", String::from_utf8_lossy(&stdout));
         }
         "NobleMyersComplete" => {
-            let myers_image = match env::var("NOBLE_MYERS_OUT") {
-                Ok(v) if !v.is_empty() => PathBuf::from(format!("{v}.lean/model.bin")),
-                _ => work_dir.join("model.bin"),
-            };
-            let img_s = myers_image.display().to_string();
+            let img_s = resolve_image_path("NOBLE_MYERS_OUT", work_dir, "model.bin");
             let stdout = run_lean_script(
                 lean_bin,
                 lean_env,
@@ -1987,15 +2020,13 @@ fn run_module_post_checks(
                 &[&img_s],
             )?;
             print!("{}", String::from_utf8_lossy(&stdout));
-            let generated = work_dir.join("generated");
-            fs::create_dir_all(&generated)
-                .map_err(|e| format!("mkdir {} failed: {e}", generated.display()))?;
-            let gen_s = generated.display().to_string();
-            run_lean_script(
+            verify_superopt_generated(
+                root,
+                proofs_dir,
+                work_dir,
                 lean_bin,
                 lean_env,
-                false,
-                &root.join("verification/superopt/Generate.lean"),
+                "generated",
                 &[
                     &img_s,
                     "NobleMyers",
@@ -2003,25 +2034,14 @@ fn run_module_post_checks(
                     "112",
                     "2048 + 40 * m",
                     "16",
-                    &gen_s,
+                    "<GEN_DIR>",
                 ],
+                ["NobleMyersBytes.lean", "NobleMyersSteps.lean"],
+                "  [generator] NobleMyersBytes.lean and NobleMyersSteps.lean regenerate byte-identically",
             )?;
-            assert_files_byte_identical(
-                &generated.join("NobleMyersBytes.lean"),
-                &proofs_dir.join("NobleMyersBytes.lean"),
-            )?;
-            assert_files_byte_identical(
-                &generated.join("NobleMyersSteps.lean"),
-                &proofs_dir.join("NobleMyersSteps.lean"),
-            )?;
-            println!("  [generator] NobleMyersBytes.lean and NobleMyersSteps.lean regenerate byte-identically");
         }
         "NobleRegMyersComplete" => {
-            let regmyers_image = match env::var("NOBLE_REGMYERS_OUT") {
-                Ok(v) if !v.is_empty() => PathBuf::from(format!("{v}.lean/model.bin")),
-                _ => work_dir.join("regmodel.bin"),
-            };
-            let img_s = regmyers_image.display().to_string();
+            let img_s = resolve_image_path("NOBLE_REGMYERS_OUT", work_dir, "regmodel.bin");
             let stdout = run_lean_script(
                 lean_bin,
                 lean_env,
@@ -2030,137 +2050,63 @@ fn run_module_post_checks(
                 &[&img_s],
             )?;
             print!("{}", String::from_utf8_lossy(&stdout));
-            let reggenerated = work_dir.join("reggenerated");
-            fs::create_dir_all(&reggenerated)
-                .map_err(|e| format!("mkdir {} failed: {e}", reggenerated.display()))?;
-            let gen_s = reggenerated.display().to_string();
             let loc_s = root
                 .join("verification/levenshtein/regmyers.locations.json")
                 .display()
                 .to_string();
-            run_lean_script(
+            verify_superopt_generated(
+                root,
+                proofs_dir,
+                work_dir,
                 lean_bin,
                 lean_env,
-                false,
-                &root.join("verification/superopt/Generate.lean"),
+                "reggenerated",
                 &[
                     &img_s,
                     "NobleRegMyers",
                     "NobleByteLev.Myers.Reg",
                     "16",
-                    &gen_s,
+                    "<GEN_DIR>",
                     &loc_s,
                 ],
+                ["NobleRegMyersBytes.lean", "NobleRegMyersSource.lean"],
+                "  [generator] NobleRegMyersBytes and NobleRegMyersSource regenerate byte-identically",
             )?;
-            assert_files_byte_identical(
-                &reggenerated.join("NobleRegMyersBytes.lean"),
-                &proofs_dir.join("NobleRegMyersBytes.lean"),
-            )?;
-            assert_files_byte_identical(
-                &reggenerated.join("NobleRegMyersSource.lean"),
-                &proofs_dir.join("NobleRegMyersSource.lean"),
-            )?;
-            println!("  [generator] NobleRegMyersBytes and NobleRegMyersSource regenerate byte-identically");
         }
         "NobleLitFindComplete" => {
-            let litfind_image = match env::var("NOBLE_REGMYERS_OUT") {
-                Ok(v) if !v.is_empty() => PathBuf::from(format!("{v}.lean/litfind.bin")),
-                _ => work_dir.join("litfind.bin"),
-            };
-            let img_s = litfind_image.display().to_string();
-            run_lean_script(
+            verify_write_image_superopt(
+                root,
+                proofs_dir,
+                work_dir,
                 lean_bin,
                 lean_env,
-                false,
-                &root.join("verification/superopt/write-image.lean"),
-                &["litfind", &img_s],
+                "litfind",
+                "litfind.bin",
+                "litgenerated",
+                "verification/search/literal_find.locations.json",
+                "NobleLitFind",
+                "NobleSearch.LiteralFind",
             )?;
-            let litgenerated = work_dir.join("litgenerated");
-            fs::create_dir_all(&litgenerated)
-                .map_err(|e| format!("mkdir {} failed: {e}", litgenerated.display()))?;
-            let gen_s = litgenerated.display().to_string();
-            let loc_s = root
-                .join("verification/search/literal_find.locations.json")
-                .display()
-                .to_string();
-            run_lean_script(
-                lean_bin,
-                lean_env,
-                false,
-                &root.join("verification/superopt/Generate.lean"),
-                &[
-                    &img_s,
-                    "NobleLitFind",
-                    "NobleSearch.LiteralFind",
-                    "16",
-                    &gen_s,
-                    &loc_s,
-                ],
-            )?;
-            assert_files_byte_identical(
-                &litgenerated.join("NobleLitFindBytes.lean"),
-                &proofs_dir.join("NobleLitFindBytes.lean"),
-            )?;
-            assert_files_byte_identical(
-                &litgenerated.join("NobleLitFindSource.lean"),
-                &proofs_dir.join("NobleLitFindSource.lean"),
-            )?;
-            println!("  [generator] NobleLitFindBytes and NobleLitFindSource regenerate byte-identically");
         }
         "NobleSupMyersComplete" => {
-            let supmyers_image = match env::var("NOBLE_REGMYERS_OUT") {
-                Ok(v) if !v.is_empty() => PathBuf::from(format!("{v}.lean/supmyers.bin")),
-                _ => work_dir.join("supmyers.bin"),
-            };
-            let img_s = supmyers_image.display().to_string();
-            run_lean_script(
+            verify_write_image_superopt(
+                root,
+                proofs_dir,
+                work_dir,
                 lean_bin,
                 lean_env,
-                false,
-                &root.join("verification/superopt/write-image.lean"),
-                &["supmyers", &img_s],
+                "supmyers",
+                "supmyers.bin",
+                "supgenerated",
+                "verification/levenshtein/supmyers.locations.json",
+                "NobleSupMyers",
+                "NobleByteLev.Myers.Sup",
             )?;
-            let supgenerated = work_dir.join("supgenerated");
-            fs::create_dir_all(&supgenerated)
-                .map_err(|e| format!("mkdir {} failed: {e}", supgenerated.display()))?;
-            let gen_s = supgenerated.display().to_string();
-            let loc_s = root
-                .join("verification/levenshtein/supmyers.locations.json")
-                .display()
-                .to_string();
-            run_lean_script(
-                lean_bin,
-                lean_env,
-                false,
-                &root.join("verification/superopt/Generate.lean"),
-                &[
-                    &img_s,
-                    "NobleSupMyers",
-                    "NobleByteLev.Myers.Sup",
-                    "16",
-                    &gen_s,
-                    &loc_s,
-                ],
-            )?;
-            assert_files_byte_identical(
-                &supgenerated.join("NobleSupMyersBytes.lean"),
-                &proofs_dir.join("NobleSupMyersBytes.lean"),
-            )?;
-            assert_files_byte_identical(
-                &supgenerated.join("NobleSupMyersSource.lean"),
-                &proofs_dir.join("NobleSupMyersSource.lean"),
-            )?;
-            println!("  [generator] NobleSupMyersBytes and NobleSupMyersSource regenerate byte-identically");
         }
         "NobleBlocksLevenshtein" => {
             let bench = root.join("verification/levenshtein");
-            let stdout = run_lean_script(
-                lean_bin,
-                lean_env,
-                false,
-                &bench.join("corpus.lean"),
-                &[],
-            )?;
+            let stdout =
+                run_lean_script(lean_bin, lean_env, false, &bench.join("corpus.lean"), &[])?;
             let corpus_out = work_dir.join("corpus.h");
             fs::write(&corpus_out, &stdout)
                 .map_err(|e| format!("failed to write {}: {e}", corpus_out.display()))?;
@@ -2173,4 +2119,3 @@ fn run_module_post_checks(
     }
     Ok(())
 }
-

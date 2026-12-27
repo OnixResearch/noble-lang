@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::util::{repo_root, run_capture};
+use crate::util::{
+    contains_nix_attr_word, extract_flake_checks_body, extract_nix_attr_brace_block, repo_root,
+    run_capture, strip_hash_line_comments,
+};
 
 pub const TOOLS_WIRING_SCHEMA_V1: &str = "noble.tools-wiring-audit.v1";
 pub const TOOLS_WIRING_TRUST_ROLE: &str = "static_tools_wiring_audit";
@@ -155,39 +158,6 @@ fn parse_args(args: &[String]) -> Result<ToolsWiringArgs, String> {
     })
 }
 
-fn is_ascii_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn contains_nix_attr_word(haystack: &str, attr: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut from = 0usize;
-    while let Some(rel) = haystack[from..].find(attr) {
-        let idx = from + rel;
-        let end = idx + attr.len();
-        let prev_ok = idx == 0 || !(is_ascii_ident_byte(bytes[idx - 1]) || bytes[idx - 1] == b'-');
-        let next_ok =
-            end == bytes.len() || !(is_ascii_ident_byte(bytes[end]) || bytes[end] == b'-');
-        if prev_ok && next_ok {
-            return true;
-        }
-        from = idx + 1;
-    }
-    false
-}
-
-fn strip_hash_line_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    for line in src.lines() {
-        let trimmed = line.trim_start();
-        if !trimmed.starts_with('#') {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    out
-}
-
 /// Strip Rust `//` and nested `/* ... */` comments while preserving string literals verbatim.
 pub fn strip_rust_comments(src: &str) -> String {
     let chars: Vec<char> = src.chars().collect();
@@ -302,7 +272,10 @@ pub fn strip_rust_comments(src: &str) -> String {
                     i = j + 1;
                     continue;
                 }
-            } else if i + 2 < n && chars[i + 1] != '\n' && chars[i + 1] != '\'' && chars[i + 2] == '\''
+            } else if i + 2 < n
+                && chars[i + 1] != '\n'
+                && chars[i + 1] != '\''
+                && chars[i + 2] == '\''
             {
                 out.push(chars[i]);
                 out.push(chars[i + 1]);
@@ -317,72 +290,6 @@ pub fn strip_rust_comments(src: &str) -> String {
     }
 
     out
-}
-
-fn extract_nix_attr_brace_block<'a>(src: &'a str, attr: &str) -> Option<&'a str> {
-    let mut offset = 0usize;
-    for line in src.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if let Some(after_attr) = trimmed.strip_prefix(attr) {
-            let after_attr_trim = after_attr.trim_start();
-            if let Some(after_eq) = after_attr_trim.strip_prefix('=') {
-                if after_eq.trim_start().starts_with("mkLeanTripleKernelCheck") {
-                    let tail = &src[offset..];
-                    let open = tail.find('{')?;
-                    let bytes = tail.as_bytes();
-                    let mut depth = 0usize;
-                    let mut in_str = false;
-                    let mut escaped = false;
-                    let mut i = open;
-                    while i < bytes.len() {
-                        let b = bytes[i];
-                        if in_str {
-                            if escaped {
-                                escaped = false;
-                            } else if b == b'\\' {
-                                escaped = true;
-                            } else if b == b'"' {
-                                in_str = false;
-                            }
-                        } else if b == b'"' {
-                            in_str = true;
-                        } else if b == b'{' {
-                            depth += 1;
-                        } else if b == b'}' {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                return Some(&tail[open..=i]);
-                            }
-                        }
-                        i += 1;
-                    }
-                    return None;
-                }
-            }
-        }
-        offset += line.len();
-    }
-    None
-}
-
-fn extract_flake_checks_body(flake_src: &str) -> Option<&str> {
-    let marker = "checks.${system}";
-    let start = flake_src.find(marker)?;
-    let after_marker = &flake_src[start + marker.len()..];
-    let eq_pos = after_marker.find('=')?;
-    let after_eq = &after_marker[eq_pos + 1..];
-    let open_brace = after_eq.find('{')?;
-    let body_start = start + marker.len() + eq_pos + 1 + open_brace + 1;
-    let rest = &flake_src[body_start..];
-
-    let mut offset = 0usize;
-    for line in rest.split_inclusive('\n') {
-        if line.trim() == "};" {
-            return Some(&rest[..offset]);
-        }
-        offset += line.len();
-    }
-    None
 }
 
 /// Pure static audit of `flake.nix` HoTT triple-kernel registration.
@@ -531,7 +438,12 @@ pub fn audit_cli_source(
 fn run_nickel_typecheck(root: &Path) -> WiringCheckOutcome {
     let wf_path = root.join(WORKFLOW_SELF_RSI_REL);
     let wf_arg = wf_path.to_string_lossy().to_string();
-    match run_capture("nickel", &["typecheck", &wf_arg], Some(root), &BTreeMap::new()) {
+    match run_capture(
+        "nickel",
+        &["typecheck", &wf_arg],
+        Some(root),
+        &BTreeMap::new(),
+    ) {
         Err(e) => WiringCheckOutcome {
             check_id: "workflow_self_rsi_nickel_typecheck".to_string(),
             ok: false,
@@ -640,7 +552,10 @@ fn collect_non_test_src_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if path.is_dir() {
-            if matches!(name_str.as_ref(), "target" | "tests" | "examples" | "benches" | ".git") {
+            if matches!(
+                name_str.as_ref(),
+                "target" | "tests" | "examples" | "benches" | ".git"
+            ) {
                 continue;
             }
             collect_non_test_src_rs_files(&path, out);
@@ -832,19 +747,33 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
         ),
         (
             "tools/noble-verify-abi/src/dogfood_runtime.rs",
-            &["check_store_first_execution_admitted", "pub fn symbol_rx_vaddr"],
+            &[
+                "check_store_first_execution_admitted",
+                "pub fn symbol_rx_vaddr",
+            ],
         ),
         (
             "tools/noble-execd/src/agent_eval.rs",
-            &["eval_for_tenant_from_store", "check_store_first_execution_admitted"],
+            &[
+                "eval_for_tenant_from_store",
+                "check_store_first_execution_admitted",
+            ],
         ),
         (
             "tools/noble-execd/src/bin/noble-exec.rs",
-            &["eval_for_tenant_from_store", "--store-dir", "--castore-root"],
+            &[
+                "eval_for_tenant_from_store",
+                "--store-dir",
+                "--castore-root",
+            ],
         ),
         (
             "crates/noble-tools/src/bin/noble.rs",
-            &["FleetNpkgV3CaStore", "check_store_first_execution_admitted", "store_castore_uri"],
+            &[
+                "FleetNpkgV3CaStore",
+                "check_store_first_execution_admitted",
+                "store_castore_uri",
+            ],
         ),
         (
             "crates/noble-lower/src/main.rs",
@@ -1001,4 +930,3 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ))
     }
 }
-

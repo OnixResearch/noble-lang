@@ -22,7 +22,7 @@ use noble_ci_gates::tcb_footprint::build_tcb_footprint_report;
 
 use crate::hygiene::PCC_PROD_LOC_CEILING;
 use crate::public_release::{collect_live_docs_metrics, format_with_commas};
-use crate::util::repo_root;
+use crate::util::{fail_with_violations, repo_root};
 
 /// Docs whose marked regions are rendered and checked.
 pub const GENERATED_DOC_PATHS: &[&str] = &["README.md"];
@@ -427,15 +427,14 @@ A region is `<!-- gen:KEY -->VALUE<!-- /gen -->`; text outside regions is never 
                 );
                 Ok(())
             }
-            Err(errs) => {
-                for e in &errs {
-                    eprintln!("[README FAIL] {e}");
-                }
-                Err(format!(
+            Err(errs) => fail_with_violations(
+                &errs,
+                "[README FAIL] ",
+                format!(
                     "readme --check failed with {} problem(s); run `cargo xtask readme` and commit the result",
                     errs.len()
-                ))
-            }
+                ),
+            ),
         },
         Mode::Write => match write_docs_at(&root, &facts) {
             Ok((regions, updated)) => {
@@ -445,13 +444,11 @@ A region is `<!-- gen:KEY -->VALUE<!-- /gen -->`; text outside regions is never 
                 );
                 Ok(())
             }
-            Err(errs) => {
-                for e in &errs {
-                    eprintln!("[README FAIL] {e}");
-                }
-                Err(format!("readme failed with {} problem(s)", errs.len()))
-            }
+            Err(errs) => fail_with_violations(
+                &errs,
+                "[README FAIL] ",
+                format!("readme failed with {} problem(s)", errs.len()),
+            ),
         },
     }
 }
-

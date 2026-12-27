@@ -13,8 +13,7 @@ use crate::util;
 
 const DEFAULT_CLANG_BIN: &str =
     "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
-const PINNED_BUN_BIN: &str =
-    "/nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin";
+const PINNED_BUN_BIN: &str = "/nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin";
 const PINNED_LEAN_BIN: &str =
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin";
 const PINNED_CARGO_DIRS: [&str; 2] = [
@@ -140,29 +139,11 @@ fn parse_levenshtein_bind_args(args: &[String]) -> Result<LevenshteinBindArgs, S
     })
 }
 
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 fn resolve_rust_bin(repo_root: &Path, name: &str, env_key: &str) -> Result<PathBuf, String> {
     if let Ok(v) = env::var(env_key) {
         if !v.is_empty() {
             let p = PathBuf::from(&v);
-            if is_executable(&p) {
+            if util::is_executable_file(&p) {
                 return Ok(p);
             }
             if let Some(found) = util::find_in_path(&v) {
@@ -186,7 +167,7 @@ fn resolve_rust_bin(repo_root: &Path, name: &str, env_key: &str) -> Result<PathB
         }
     }
     for cand in candidates {
-        if is_executable(&cand) {
+        if util::is_executable_file(&cand) {
             return Ok(cand);
         }
     }
@@ -202,20 +183,20 @@ fn resolve_clang_bin() -> Result<PathBuf, String> {
     if let Ok(v) = env::var("NOBLE_CLANG_BIN") {
         if !v.is_empty() {
             let p = PathBuf::from(&v);
-            if is_executable(&p) {
+            if util::is_executable_file(&p) {
                 return Ok(p);
             }
         }
     }
     let pinned = PathBuf::from(DEFAULT_CLANG_BIN);
-    if is_executable(&pinned) {
+    if util::is_executable_file(&pinned) {
         return Ok(pinned);
     }
     if let Some(p) = util::find_in_path("cc") {
         return Ok(p);
     }
     let fallback = PathBuf::from("/run/current-system/sw/bin/clang");
-    if is_executable(&fallback) {
+    if util::is_executable_file(&fallback) {
         return Ok(fallback);
     }
     Err("required binary 'clang'/'cc' not found in PATH or pinned Nix store".to_string())
@@ -390,33 +371,23 @@ pub fn run_autoresearch(args: &[String]) -> Result<(), String> {
     let mut c_locale_env = BTreeMap::new();
     c_locale_env.insert("LC_ALL".to_string(), "C".to_string());
 
-    let tcb_out = util::run_capture(
+    let tcb_out = util::run_capture_checked(
         &ci_gates_bin.to_string_lossy(),
         &["tcb-footprint-report", "--json"],
         Some(&repo_root),
         &c_locale_env,
+        "noble-ci-gates tcb-footprint-report",
     )?;
-    if !tcb_out.status.success() {
-        return Err(format!(
-            "noble-ci-gates tcb-footprint-report failed: {}",
-            String::from_utf8_lossy(&tcb_out.stderr)
-        ));
-    }
     let tcb: Value = serde_json::from_slice(&tcb_out.stdout)
         .map_err(|e| format!("invalid tcb-footprint-report JSON: {e}"))?;
 
-    let chunks_out = util::run_capture(
+    let chunks_out = util::run_capture_checked(
         &tools_bin.to_string_lossy(),
         &["crypto-so", "inspect-chunks"],
         Some(&repo_root),
         &c_locale_env,
+        "noble-tools crypto-so inspect-chunks",
     )?;
-    if !chunks_out.status.success() {
-        return Err(format!(
-            "noble-tools crypto-so inspect-chunks failed: {}",
-            String::from_utf8_lossy(&chunks_out.stderr)
-        ));
-    }
     let chunks: Value = serde_json::from_slice(&chunks_out.stdout)
         .map_err(|e| format!("invalid crypto-so inspect-chunks JSON: {e}"))?;
 
@@ -452,14 +423,14 @@ fn build_augmented_path_for_checks() -> OsString {
         let mut cargo_dirs: Vec<PathBuf> = PINNED_CARGO_DIRS.iter().map(PathBuf::from).collect();
         if let Ok(home) = env::var("HOME") {
             if !home.is_empty() {
-                cargo_dirs.push(
-                    PathBuf::from(home)
-                        .join(".rustup/toolchains/nightly-2026-03-21-x86_64-unknown-linux-gnu/bin"),
-                );
+                cargo_dirs
+                    .push(PathBuf::from(home).join(
+                        ".rustup/toolchains/nightly-2026-03-21-x86_64-unknown-linux-gnu/bin",
+                    ));
             }
         }
         for dir in cargo_dirs {
-            if is_executable(&dir.join("cargo")) {
+            if util::is_executable_file(&dir.join("cargo")) {
                 prepend.push(dir);
                 break;
             }
@@ -545,13 +516,13 @@ pub fn run_autoresearch_checks(args: &[String]) -> Result<(), String> {
     )?;
     let ledger_stdout = String::from_utf8_lossy(&ledger_out.stdout).into_owned();
     print!("{ledger_stdout}");
-    if !ledger_out.status.success() {
-        return Err(format!(
+    util::ensure(ledger_out.status.success(), || {
+        format!(
             "check-tcb-rule-ledger exited with {}: {}",
             ledger_out.status,
             String::from_utf8_lossy(&ledger_out.stderr)
-        ));
-    }
+        )
+    })?;
     verify_tcb_rule_ledger_json(&ledger_stdout)?;
 
     println!("=== [3/5] cargo-octet Static Policy Gate (0 Errors) ===");
@@ -563,7 +534,10 @@ pub fn run_autoresearch_checks(args: &[String]) -> Result<(), String> {
     );
     print!("{octet_combined}");
     if !octet_out.status.success() {
-        return Err(format!("cargo-octet check exited with {}", octet_out.status));
+        return Err(format!(
+            "cargo-octet check exited with {}",
+            octet_out.status
+        ));
     }
     verify_cargo_octet_zero_errors(&octet_combined)?;
 
@@ -836,22 +810,23 @@ fn verify_pin_and_refusals(
         .map_err(|m| format!("{}: binding failed ({})", pins.name, m.label()))?;
 
     let probe = pins.probe;
-    let check_refusal = |expected: BindMismatch, res: Result<(), BindMismatch>| -> Result<(), String> {
-        match res {
-            Err(actual) if actual == expected => Ok(()),
-            Err(actual) => Err(format!(
-                "{}: expected refusal `{}` but got `{}`",
-                pins.name,
-                expected.label(),
-                actual.label()
-            )),
-            Ok(()) => Err(format!(
-                "{}: accepted changed {}",
-                pins.name,
-                expected.label()
-            )),
-        }
-    };
+    let check_refusal =
+        |expected: BindMismatch, res: Result<(), BindMismatch>| -> Result<(), String> {
+            match res {
+                Err(actual) if actual == expected => Ok(()),
+                Err(actual) => Err(format!(
+                    "{}: expected refusal `{}` but got `{}`",
+                    pins.name,
+                    expected.label(),
+                    actual.label()
+                )),
+                Ok(()) => Err(format!(
+                    "{}: accepted changed {}",
+                    pins.name,
+                    expected.label()
+                )),
+            }
+        };
 
     let flip = |data: &[u8], idx: usize, label: &str| -> Result<Vec<u8>, String> {
         let mut mutated = data.to_vec();
@@ -979,4 +954,3 @@ pub fn run_levenshtein_bind(args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
-

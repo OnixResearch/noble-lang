@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::util::{find_in_path, repo_root, run_capture, sha256_hex};
+use crate::util::{
+    find_in_path, is_executable_file, repo_root, require_dir, run_capture, sha256_hex,
+};
 
 const FORBIDDEN_PATHS: [&str; 3] = ["/home/", "/Users/", "/tmp/"];
 
@@ -127,15 +129,17 @@ fn check_hygiene_file(path: &Path) -> Result<(Vec<String>, Vec<u8>), String> {
 }
 
 fn collect_adoc_files(vault_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    if !vault_dir.is_dir() {
-        return Err(format!("Vault directory not found: {}", vault_dir.display()));
-    }
+    require_dir(&vault_dir, "Vault directory not found")?;
     let mut files = Vec::new();
-    let entries = fs::read_dir(vault_dir)
-        .map_err(|e| format!("failed to read vault directory {}: {e}", vault_dir.display()))?;
+    let entries = fs::read_dir(vault_dir).map_err(|e| {
+        format!(
+            "failed to read vault directory {}: {e}",
+            vault_dir.display()
+        )
+    })?;
     for entry in entries {
-        let entry =
-            entry.map_err(|e| format!("failed to inspect entry in {}: {e}", vault_dir.display()))?;
+        let entry = entry
+            .map_err(|e| format!("failed to inspect entry in {}: {e}", vault_dir.display()))?;
         let path = entry.path();
         if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("adoc") {
             files.push(path);
@@ -192,9 +196,8 @@ pub fn check_vault_dir(vault_dir: &Path) -> Result<Vec<VaultRecord>, String> {
     }
 
     if !hygiene_failures.is_empty() {
-        let mut msg = String::from(
-            "HYGIENE GATE FAILED (fail-closed; zero Mneme imports executed):\n",
-        );
+        let mut msg =
+            String::from("HYGIENE GATE FAILED (fail-closed; zero Mneme imports executed):\n");
         for (basename, errs) in hygiene_failures {
             for err in errs {
                 msg.push_str(&format!("  - {basename}: {err}\n"));
@@ -211,23 +214,6 @@ pub fn check_hygiene_only(root: &Path) -> Result<(), String> {
     let vault_dir = root.join("docs").join("vault");
     let _records = check_vault_dir(&vault_dir)?;
     Ok(())
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 fn resolve_mneme_bin(explicit: Option<&str>) -> Result<PathBuf, String> {
@@ -472,9 +458,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
 
-    if !vault_dir.is_dir() {
-        return Err(format!("Vault directory not found: {}", vault_dir.display()));
-    }
+    require_dir(&vault_dir, "Vault directory not found")?;
     let vault_dir = fs::canonicalize(&vault_dir)
         .map_err(|e| format!("failed to canonicalize {}: {e}", vault_dir.display()))?;
 
@@ -677,4 +661,3 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     Ok(())
 }
-

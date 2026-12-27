@@ -445,9 +445,9 @@ fn parse_r5_nvme_kvm_args(args: &[String]) -> Result<R5NvmeKvmArgs, String> {
             out_json = (!v.is_empty()).then(|| PathBuf::from(v));
         } else if arg == "--timeout" || arg.starts_with("--timeout=") {
             let v = take_opt_value(args, &mut i, "--timeout")?;
-            timeout_secs = v
-                .parse::<u64>()
-                .map_err(|_| format!("invalid --timeout '{v}' (expected positive integer seconds)"))?;
+            timeout_secs = v.parse::<u64>().map_err(|_| {
+                format!("invalid --timeout '{v}' (expected positive integer seconds)")
+            })?;
             if timeout_secs == 0 {
                 return Err("--timeout must be > 0".to_string());
             }
@@ -474,24 +474,6 @@ fn parse_r5_nvme_kvm_args(args: &[String]) -> Result<R5NvmeKvmArgs, String> {
         verify_tamper_control,
         timeout_secs,
     })
-}
-
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -525,7 +507,7 @@ fn ensure_noble_lower(repo_root: &Path, rebuild: bool, log_tag: &str) -> Result<
         _ => target_dir.join("release/noble-lower"),
     };
 
-    if rebuild || !is_executable(&noble_lower_bin) {
+    if rebuild || !util::is_executable_file(&noble_lower_bin) {
         eprintln!(
             "[{log_tag}] Building release noble-lower -> {} ...",
             noble_lower_bin.display()
@@ -549,17 +531,14 @@ fn ensure_noble_lower(repo_root: &Path, rebuild: bool, log_tag: &str) -> Result<
             .status()
             .map_err(|e| format!("failed to spawn cargo build: {e}"))?;
         if !status.success() {
-            return Err(format!("cargo build noble-lower failed with status {status}"));
+            return Err(format!(
+                "cargo build noble-lower failed with status {status}"
+            ));
         }
         noble_lower_bin = target_dir.join("release/noble-lower");
     }
 
-    if !is_executable(&noble_lower_bin) {
-        return Err(format!(
-            "noble-lower binary not executable: {}",
-            noble_lower_bin.display()
-        ));
-    }
+    util::require_executable_file(&noble_lower_bin, "noble-lower binary not executable")?;
     Ok(noble_lower_bin)
 }
 
@@ -670,7 +649,9 @@ fn build_noble_os_vmm_args(
                     "[noble-os] Booting in QEMU KVM (TCP shell: 127.0.0.1:{qemu_shell_port} | RESP2: 127.0.0.1:{qemu_resp_port})"
                 ));
             } else {
-                notices.push("[noble-os] Booting in QEMU KVM (serial-only mode, --no-net).".to_string());
+                notices.push(
+                    "[noble-os] Booting in QEMU KVM (serial-only mode, --no-net).".to_string(),
+                );
             }
             if !opts.no_disk {
                 args.push("-drive".to_string());
@@ -727,27 +708,29 @@ fn ensure_sparse_disk_image(disk_path: &str) -> Result<(), String> {
     let path = Path::new(disk_path);
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!("failed to create disk parent dir {}: {e}", parent.display())
-                })?;
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("failed to create disk parent dir {}: {e}", parent.display())
+                    })?;
+                }
             }
-        }
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| format!("failed to create disk image {}: {e}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("failed to set disk image mode {}: {e}", path.display()))?;
-        }
-        file.set_len(DISK_SIZE_BYTES)
-            .map_err(|e| format!("failed to size disk image {}: {e}", path.display()))?;
-        eprintln!("[noble-os] Created 4 MiB sparse raw disk image: {disk_path}");
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|e| format!("failed to create disk image {}: {e}", path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        format!("failed to set disk image mode {}: {e}", path.display())
+                    })?;
+            }
+            file.set_len(DISK_SIZE_BYTES)
+                .map_err(|e| format!("failed to size disk image {}: {e}", path.display()))?;
+            eprintln!("[noble-os] Created 4 MiB sparse raw disk image: {disk_path}");
         }
         Err(e) => {
             return Err(format!("failed to stat disk image {disk_path}: {e}"));
@@ -804,8 +787,10 @@ pub fn run_noble_os_chv(args: &[String]) -> Result<(), String> {
 
     let clang_bin = PathBuf::from(env_or("NOBLE_CLANG_BIN", DEFAULT_CLANG_BIN));
     let lld_bin = PathBuf::from(env_or("NOBLE_LLD_BIN", DEFAULT_LLD_BIN));
-    let cloud_hypervisor_bin =
-        PathBuf::from(env_or("NOBLE_CLOUD_HYPERVISOR_BIN", DEFAULT_CLOUD_HYPERVISOR_BIN));
+    let cloud_hypervisor_bin = PathBuf::from(env_or(
+        "NOBLE_CLOUD_HYPERVISOR_BIN",
+        DEFAULT_CLOUD_HYPERVISOR_BIN,
+    ));
     let qemu_bin = PathBuf::from(env_or("NOBLE_QEMU_BIN", DEFAULT_QEMU_BIN));
     let tap_name = env_or("NOBLE_OS_TAP", "tap0");
     let guest_mac = env_or("NOBLE_OS_MAC", "52:54:00:12:34:56");
@@ -819,11 +804,11 @@ pub fn run_noble_os_chv(args: &[String]) -> Result<(), String> {
         "--vmm".to_string(),
         opts.vmm.as_str().to_string(),
     ];
-    if is_executable(&clang_bin) {
+    if util::is_executable_file(&clang_bin) {
         build_args.push("--clang".to_string());
         build_args.push(clang_bin.to_string_lossy().into_owned());
     }
-    if is_executable(&lld_bin) {
+    if util::is_executable_file(&lld_bin) {
         build_args.push("--lld".to_string());
         build_args.push(lld_bin.to_string_lossy().into_owned());
     }
@@ -857,21 +842,18 @@ pub fn run_noble_os_chv(args: &[String]) -> Result<(), String> {
     );
     let vmm_bin = match opts.vmm {
         VmmTarget::CloudHypervisor => {
-            if !is_executable(&cloud_hypervisor_bin) {
-                return Err(format!(
+            util::ensure(util::is_executable_file(&cloud_hypervisor_bin), || {
+                format!(
                     "cloud-hypervisor not found at {}",
                     cloud_hypervisor_bin.display()
-                ));
-            }
+                )
+            })?;
             &cloud_hypervisor_bin
         }
         VmmTarget::Qemu => {
-            if !is_executable(&qemu_bin) {
-                return Err(format!(
-                    "qemu-system-x86_64 not found at {}",
-                    qemu_bin.display()
-                ));
-            }
+            util::ensure(util::is_executable_file(&qemu_bin), || {
+                format!("qemu-system-x86_64 not found at {}", qemu_bin.display())
+            })?;
             &qemu_bin
         }
     };
@@ -894,8 +876,10 @@ pub fn run_pure_noble_os_chv(args: &[String]) -> Result<(), String> {
 
     let repo_root = util::repo_root()?;
     let noble_lower_bin = ensure_noble_lower(&repo_root, opts.rebuild, "pure-noble-os")?;
-    let cloud_hypervisor_bin =
-        PathBuf::from(env_or("NOBLE_CLOUD_HYPERVISOR_BIN", DEFAULT_CLOUD_HYPERVISOR_BIN));
+    let cloud_hypervisor_bin = PathBuf::from(env_or(
+        "NOBLE_CLOUD_HYPERVISOR_BIN",
+        DEFAULT_CLOUD_HYPERVISOR_BIN,
+    ));
     let qemu_bin = PathBuf::from(env_or("NOBLE_QEMU_BIN", DEFAULT_QEMU_BIN));
 
     eprintln!(
@@ -922,22 +906,19 @@ pub fn run_pure_noble_os_chv(args: &[String]) -> Result<(), String> {
     let vmm_args = build_pure_noble_os_vmm_args(&opts);
     match opts.vmm {
         VmmTarget::CloudHypervisor => {
-            if !is_executable(&cloud_hypervisor_bin) {
-                return Err(format!(
+            util::ensure(util::is_executable_file(&cloud_hypervisor_bin), || {
+                format!(
                     "cloud-hypervisor not found at {}",
                     cloud_hypervisor_bin.display()
-                ));
-            }
+                )
+            })?;
             eprintln!("[pure-noble-os] Booting in Cloud Hypervisor 54.0 (serial tty)...");
             exec_vmm(&cloud_hypervisor_bin, &vmm_args)
         }
         VmmTarget::Qemu => {
-            if !is_executable(&qemu_bin) {
-                return Err(format!(
-                    "qemu-system-x86_64 not found at {}",
-                    qemu_bin.display()
-                ));
-            }
+            util::ensure(util::is_executable_file(&qemu_bin), || {
+                format!("qemu-system-x86_64 not found at {}", qemu_bin.display())
+            })?;
             eprintln!("[pure-noble-os] Booting in QEMU 11.1.2 KVM (serial nographic)...");
             exec_vmm(&qemu_bin, &vmm_args)
         }
@@ -988,9 +969,7 @@ impl Drop for WritableCleanupGuard {
 }
 
 fn is_lower_hex_len(s: &str, expected_len: usize) -> bool {
-    s.len() == expected_len
-        && s.bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn recompute_v2_release_receipt_blake3(rec: &Map<String, Value>) -> Result<String, String> {
@@ -1103,7 +1082,9 @@ fn validate_admission_json(
         && v2_rec.get("subject_kind").and_then(Value::as_str)
             == Some(active_profile.expected_subject_kind())
         && v2_rec.get("trust_model").and_then(Value::as_str) == Some(RELEASE_TRUST_MODEL)
-        && v2_rec.get("nanoda_stack_size_bytes").and_then(Value::as_u64)
+        && v2_rec
+            .get("nanoda_stack_size_bytes")
+            .and_then(Value::as_u64)
             == Some(NANODA_STACK_SIZE_BYTES)
         && v2_rec
             .get("con_ron_declarations_checked")
@@ -1112,7 +1093,10 @@ fn validate_admission_json(
         && axioms_ok
         && v2_rec.get("artifact_blake3").and_then(Value::as_str)
             == entry0.get("range_blake3").and_then(Value::as_str)
-        && v2_rec.get("artifact_blake3").and_then(Value::as_str).is_some()
+        && v2_rec
+            .get("artifact_blake3")
+            .and_then(Value::as_str)
+            .is_some()
         && v2_rec.get("receipt_blake3").and_then(Value::as_str)
             == entry0.get("release_receipt_blake3").and_then(Value::as_str)
         && v2_rec.get("receipt_blake3").and_then(Value::as_str) == Some(recomputed_v2.as_str());
@@ -1228,21 +1212,21 @@ pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
     };
 
     if let Some(ref receipt) = opts.admitted_receipt {
-        if !receipt.is_file() {
-            return Err(format!(
+        util::ensure(receipt.is_file(), || {
+            format!(
                 "--admitted-receipt <path> does not exist (got '{}')",
                 receipt.display()
-            ));
-        }
+            )
+        })?;
     }
 
     if let Some(ref pcc_bin) = opts.noble_pcc_bin {
-        if !is_executable(pcc_bin) {
-            return Err(format!(
+        util::ensure(util::is_executable_file(pcc_bin), || {
+            format!(
                 "--noble-pcc-bin is not executable (got '{}')",
                 pcc_bin.display()
-            ));
-        }
+            )
+        })?;
     } else if opts.verify_tamper_control || opts.replay_admission {
         return Err(
             "--replay-admission and --verify-tamper-control require --noble-pcc-bin <path>"
@@ -1266,12 +1250,12 @@ pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
             }
         }
     } else if let Some(ref cand) = opts.candidate_nvme_ssa {
-        if !cand.is_file() {
-            return Err(format!(
+        util::ensure(cand.is_file(), || {
+            format!(
                 "--candidate-nvme-ssa <path> does not exist (got '{}')",
                 cand.display()
-            ));
-        }
+            )
+        })?;
     }
 
     if let Some(ref olean_dir) = opts.olean_dir {
@@ -1280,30 +1264,27 @@ pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
                 "--olean-dir requires --replay-admission or --verify-tamper-control".to_string(),
             );
         }
-        if !olean_dir.is_dir() {
-            return Err(format!(
+        util::ensure(olean_dir.is_dir(), || {
+            format!(
                 "--olean-dir does not exist or is not a directory (got '{}')",
                 olean_dir.display()
-            ));
-        }
+            )
+        })?;
     }
 
     let qemu_bin = PathBuf::from(env_or("NOBLE_QEMU_BIN", DEFAULT_QEMU_BIN));
-    if !is_executable(&qemu_bin) {
-        return Err(format!(
-            "QEMU binary not executable at '{}'",
-            qemu_bin.display()
-        ));
-    }
+    util::ensure(util::is_executable_file(&qemu_bin), || {
+        format!("QEMU binary not executable at '{}'", qemu_bin.display())
+    })?;
 
     let repo_root = util::repo_root()?;
-    let git_out = util::run_capture("git", &["rev-parse", "HEAD"], Some(&repo_root), &BTreeMap::new())?;
-    if !git_out.status.success() {
-        return Err(format!(
-            "git rev-parse HEAD failed: {}",
-            String::from_utf8_lossy(&git_out.stderr)
-        ));
-    }
+    let git_out = util::run_capture_checked(
+        "git",
+        &["rev-parse", "HEAD"],
+        Some(&repo_root),
+        &BTreeMap::new(),
+        "git rev-parse HEAD",
+    )?;
     let git_commit = String::from_utf8_lossy(&git_out.stdout).trim().to_string();
     if !is_lower_hex_len(&git_commit, 40) {
         return Err(format!(
@@ -1328,12 +1309,16 @@ pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&boot_elf, fs::Permissions::from_mode(0o400))
-            .map_err(|e| format!("failed setting 0400 permissions on {}: {e}", boot_elf.display()))?;
+        fs::set_permissions(&boot_elf, fs::Permissions::from_mode(0o400)).map_err(|e| {
+            format!(
+                "failed setting 0400 permissions on {}: {e}",
+                boot_elf.display()
+            )
+        })?;
     }
 
-    let boot_bytes_pre = fs::read(&boot_elf)
-        .map_err(|e| format!("failed reading {}: {e}", boot_elf.display()))?;
+    let boot_bytes_pre =
+        fs::read(&boot_elf).map_err(|e| format!("failed reading {}: {e}", boot_elf.display()))?;
     let elf_size_bytes = boot_bytes_pre.len() as u64;
     let elf_blake3_pre = util::blake3_hex(&boot_bytes_pre);
     let elf_sha256_pre = util::sha256_hex(&boot_bytes_pre);
@@ -1595,8 +1580,8 @@ pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
 
     let lba0_prefix_ok = lba0.starts_with(PAYLOAD_A);
     let lba0_no_payload_b = !bytes_contains_subslice(&lba0, PAYLOAD_B);
-    let lba0_tail_zero = lba0.len() >= PAYLOAD_A.len()
-        && lba0[PAYLOAD_A.len()..].iter().all(|&b| b == 0);
+    let lba0_tail_zero =
+        lba0.len() >= PAYLOAD_A.len() && lba0[PAYLOAD_A.len()..].iter().all(|&b| b == 0);
 
     let mut checks = Map::new();
     checks.insert(
@@ -1617,7 +1602,10 @@ pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
         Value::Bool(has_denied),
     );
     checks.insert("serial_no_fail_marker".to_string(), Value::Bool(!has_fail));
-    checks.insert("lba0_has_payload_a".to_string(), Value::Bool(lba0_prefix_ok));
+    checks.insert(
+        "lba0_has_payload_a".to_string(),
+        Value::Bool(lba0_prefix_ok),
+    );
     checks.insert(
         "lba0_zero_bytes_of_payload_b".to_string(),
         Value::Bool(lba0_no_payload_b),
@@ -1753,12 +1741,8 @@ pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
     if let Some(ref out_json_path) = opts.out_json {
         if let Some(parent) = out_json_path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!(
-                        "failed creating parent dir {}: {e}",
-                        parent.display()
-                    )
-                })?;
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating parent dir {}: {e}", parent.display()))?;
             }
         }
         fs::write(out_json_path, &rendered)
@@ -1772,4 +1756,3 @@ pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
         Err("R5 composed NVMe KVM verification failed".to_string())
     }
 }
-

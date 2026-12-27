@@ -41,23 +41,6 @@ Exits 0 ONLY when passed=true; fails closed non-zero on any error/rejection/decl
 "
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 fn parse_positive_u64(raw: &str) -> Option<u64> {
     let bytes = raw.as_bytes();
     if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
@@ -101,8 +84,7 @@ fn validate_ndjson_bytes(bytes: &[u8]) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("NDJSON export file is empty".to_string());
     }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|e| format!("NDJSON is not valid UTF-8: {e}"))?;
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("NDJSON is not valid UTF-8: {e}"))?;
     let mut count = 0usize;
     for (idx, raw) in text.lines().enumerate() {
         let lineno = idx + 1;
@@ -131,13 +113,76 @@ enum MeanBeanOutcome {
     },
 }
 
+struct MeanBeanCtx {
+    start: Instant,
+    kernel: String,
+    sha256: String,
+    ndjson_blake3: String,
+}
+
+impl MeanBeanCtx {
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn outcome(
+        &self,
+        wrapper_exit: i32,
+        passed: bool,
+        kernel_rc: i32,
+        verdict: &str,
+        reason: &str,
+    ) -> MeanBeanOutcome {
+        MeanBeanOutcome::Result {
+            wrapper_exit,
+            json: build_mean_bean_json(
+                &self.kernel,
+                passed,
+                kernel_rc,
+                verdict,
+                &self.sha256,
+                self.elapsed_ms(),
+                &self.ndjson_blake3,
+                reason,
+            ),
+        }
+    }
+
+    fn fail(&self, verdict: &str, reason: &str) -> MeanBeanOutcome {
+        self.outcome(1, false, 1, verdict, reason)
+    }
+
+    fn require_tool(&self, name: &str) -> Result<PathBuf, MeanBeanOutcome> {
+        util::find_in_path(name).ok_or_else(|| {
+            self.fail(
+                "missing_dependency",
+                &format!("required {name} binary not found in PATH"),
+            )
+        })
+    }
+}
+
 fn verify_mean_bean_inner(
     args: &[String],
     env_bean_bin: Option<String>,
     env_mean_bin: Option<String>,
 ) -> MeanBeanOutcome {
-    let start = Instant::now();
-    let elapsed_ms = |t: Instant| -> u64 { u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX) };
+    match verify_mean_bean_checked(args, env_bean_bin, env_mean_bin) {
+        Ok(outcome) | Err(outcome) => outcome,
+    }
+}
+
+fn verify_mean_bean_checked(
+    args: &[String],
+    env_bean_bin: Option<String>,
+    env_mean_bin: Option<String>,
+) -> Result<MeanBeanOutcome, MeanBeanOutcome> {
+    let mut ctx = MeanBeanCtx {
+        start: Instant::now(),
+        kernel: "ocaml-bean".to_string(),
+        sha256: String::new(),
+        ndjson_blake3: String::new(),
+    };
 
     let mut ndjson_path = String::new();
     let mut bean_bin = env_bean_bin
@@ -149,152 +194,46 @@ fn verify_mean_bean_inner(
     let mut max_vmem_kb_raw = "4194304".to_string();
     let mut kernel_name = String::new();
 
-    let mut resolved_kernel = "ocaml-bean".to_string();
-    let mut actual_sha256 = String::new();
-    let mut ndjson_blake3 = String::new();
-
-    let fail_closed = |wrapper_rc: i32,
-                       kernel_rc: i32,
-                       verdict: &str,
-                       reason: &str,
-                       kernel: &str,
-                       sha: &str,
-                       b3: &str| {
-        MeanBeanOutcome::Result {
-            wrapper_exit: wrapper_rc,
-            json: build_mean_bean_json(
-                kernel,
-                false,
-                kernel_rc,
-                verdict,
-                sha,
-                elapsed_ms(start),
-                b3,
-                reason,
-            ),
-        }
-    };
-
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--ndjson" => {
-                let Some(v) = args.get(i + 1) else {
-                    return fail_closed(
-                        1,
-                        1,
-                        "usage_error",
-                        "missing argument for --ndjson",
-                        &resolved_kernel,
-                        &actual_sha256,
-                        &ndjson_blake3,
-                    );
-                };
-                ndjson_path = v.clone();
-                i += 2;
-            }
-            "--bean-bin" => {
-                let Some(v) = args.get(i + 1) else {
-                    return fail_closed(
-                        1,
-                        1,
-                        "usage_error",
-                        "missing argument for --bean-bin",
-                        &resolved_kernel,
-                        &actual_sha256,
-                        &ndjson_blake3,
-                    );
-                };
-                bean_bin = v.clone();
-                i += 2;
-            }
-            "--expected-sha256" => {
-                let Some(v) = args.get(i + 1) else {
-                    return fail_closed(
-                        1,
-                        1,
-                        "usage_error",
-                        "missing argument for --expected-sha256",
-                        &resolved_kernel,
-                        &actual_sha256,
-                        &ndjson_blake3,
-                    );
-                };
-                expected_sha256 = v.clone();
-                i += 2;
-            }
-            "--timeout-secs" => {
-                let Some(v) = args.get(i + 1) else {
-                    return fail_closed(
-                        1,
-                        1,
-                        "usage_error",
-                        "missing argument for --timeout-secs",
-                        &resolved_kernel,
-                        &actual_sha256,
-                        &ndjson_blake3,
-                    );
-                };
-                timeout_secs_raw = v.clone();
-                i += 2;
-            }
-            "--max-vmem-kb" => {
-                let Some(v) = args.get(i + 1) else {
-                    return fail_closed(
-                        1,
-                        1,
-                        "usage_error",
-                        "missing argument for --max-vmem-kb",
-                        &resolved_kernel,
-                        &actual_sha256,
-                        &ndjson_blake3,
-                    );
-                };
-                max_vmem_kb_raw = v.clone();
-                i += 2;
-            }
-            "--kernel-name" => {
-                let Some(v) = args.get(i + 1) else {
-                    return fail_closed(
-                        1,
-                        1,
-                        "usage_error",
-                        "missing argument for --kernel-name",
-                        &resolved_kernel,
-                        &actual_sha256,
-                        &ndjson_blake3,
-                    );
-                };
-                kernel_name = v.clone();
+            flag @ ("--ndjson" | "--bean-bin" | "--expected-sha256" | "--timeout-secs"
+            | "--max-vmem-kb" | "--kernel-name") => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| {
+                        ctx.fail("usage_error", &format!("missing argument for {flag}"))
+                    })?
+                    .clone();
+                match flag {
+                    "--ndjson" => ndjson_path = val,
+                    "--bean-bin" => bean_bin = val,
+                    "--expected-sha256" => expected_sha256 = val,
+                    "--timeout-secs" => timeout_secs_raw = val,
+                    "--max-vmem-kb" => max_vmem_kb_raw = val,
+                    "--kernel-name" => kernel_name = val,
+                    _ => unreachable!(),
+                }
                 i += 2;
             }
             "-h" | "--help" => {
-                return MeanBeanOutcome::Help;
+                return Ok(MeanBeanOutcome::Help);
             }
             other => {
-                let msg = format!("unrecognized argument: {other}");
-                return fail_closed(
-                    1,
-                    1,
-                    "usage_error",
-                    &msg,
-                    &resolved_kernel,
-                    &actual_sha256,
-                    &ndjson_blake3,
-                );
+                return Err(ctx.fail("usage_error", &format!("unrecognized argument: {other}")));
             }
         }
     }
 
     // Resolve kernel label cleanly
     if !kernel_name.is_empty() {
-        resolved_kernel = kernel_name;
+        ctx.kernel = kernel_name;
     } else if !bean_bin.is_empty() {
         let base_name = Path::new(&bean_bin)
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        resolved_kernel = match base_name {
+        ctx.kernel = match base_name {
             "mean" | "mean.exe" => "ocaml-mean".to_string(),
             _ => "ocaml-bean".to_string(),
         };
@@ -302,231 +241,91 @@ fn verify_mean_bean_inner(
 
     // Reject leading '-' paths to prevent option injection on external tools
     if ndjson_path.starts_with('-') {
-        return fail_closed(
-            1,
-            1,
-            "usage_error",
-            "refusing leading '-' in --ndjson path",
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
+        return Err(ctx.fail("usage_error", "refusing leading '-' in --ndjson path"));
     }
     if bean_bin.starts_with('-') {
-        return fail_closed(
-            1,
-            1,
-            "usage_error",
-            "refusing leading '-' in --bean-bin path",
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
+        return Err(ctx.fail("usage_error", "refusing leading '-' in --bean-bin path"));
     }
 
     // Validate positive integer resource caps
-    let Some(timeout_secs) = parse_positive_u64(&timeout_secs_raw) else {
-        return fail_closed(
-            1,
-            1,
+    let timeout_secs = parse_positive_u64(&timeout_secs_raw).ok_or_else(|| {
+        ctx.fail(
             "usage_error",
             "invalid --timeout-secs (must be positive integer)",
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
-    };
-    let Some(max_vmem_kb) = parse_positive_u64(&max_vmem_kb_raw) else {
-        return fail_closed(
-            1,
-            1,
+        )
+    })?;
+    let max_vmem_kb = parse_positive_u64(&max_vmem_kb_raw).ok_or_else(|| {
+        ctx.fail(
             "usage_error",
             "invalid --max-vmem-kb (must be positive integer)",
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
-    };
-    let Some(max_vmem_bytes) = max_vmem_kb.checked_mul(1024) else {
-        return fail_closed(
-            1,
-            1,
+        )
+    })?;
+    let max_vmem_bytes = max_vmem_kb.checked_mul(1024).ok_or_else(|| {
+        ctx.fail(
             "usage_error",
             "invalid --max-vmem-kb (byte conversion overflow)",
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
-    };
+        )
+    })?;
 
     // Validate NDJSON path and compute BLAKE3 before checking binary so digest is reported
     if ndjson_path.is_empty() {
-        return fail_closed(
-            1,
-            1,
-            "usage_error",
-            "missing required --ndjson <path>",
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
+        return Err(ctx.fail("usage_error", "missing required --ndjson <path>"));
     }
     let ndjson_p = Path::new(&ndjson_path);
     if !ndjson_p.is_file() {
-        return fail_closed(
-            1,
-            1,
-            "missing_ndjson",
-            "NDJSON export file missing or unreadable",
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
+        return Err(ctx.fail("missing_ndjson", "NDJSON export file missing or unreadable"));
     }
-    let ndjson_bytes = match fs::read(ndjson_p) {
-        Ok(b) => b,
-        Err(_) => {
-            return fail_closed(
-                1,
-                1,
-                "missing_ndjson",
-                "NDJSON export file missing or unreadable",
-                &resolved_kernel,
-                &actual_sha256,
-                &ndjson_blake3,
-            );
-        }
-    };
+    let ndjson_bytes = fs::read(ndjson_p)
+        .map_err(|_| ctx.fail("missing_ndjson", "NDJSON export file missing or unreadable"))?;
     if ndjson_bytes.is_empty() {
-        return fail_closed(
-            1,
-            1,
-            "malformed_ndjson",
-            "NDJSON export file is empty",
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
+        return Err(ctx.fail("malformed_ndjson", "NDJSON export file is empty"));
     }
-    ndjson_blake3 = util::blake3_hex(&ndjson_bytes);
+    ctx.ndjson_blake3 = util::blake3_hex(&ndjson_bytes);
 
     // Validate binary presence, executability, and optional SHA-256 pin
     if bean_bin.is_empty() {
-        return fail_closed(
-            1,
-            1,
+        return Err(ctx.fail(
             "missing_binary",
             "missing --bean-bin (and neither NOBLE_BEAN_BIN nor NOBLE_MEAN_BIN is set)",
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
+        ));
     }
     let bean_p = Path::new(&bean_bin);
-    if !is_executable_file(bean_p) {
-        return fail_closed(
-            1,
-            1,
+    if !util::is_executable_file(bean_p) {
+        return Err(ctx.fail(
             "missing_binary",
             "bean/mean binary missing or not executable",
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
+        ));
     }
-    actual_sha256 = match util::sha256_file_hex(bean_p) {
-        Ok(h) => h,
-        Err(e) => {
-            return fail_closed(
-                1,
-                1,
-                "missing_binary",
-                &truncate_chars(&e, 256),
-                &resolved_kernel,
-                &actual_sha256,
-                &ndjson_blake3,
-            );
-        }
-    };
+    ctx.sha256 = util::sha256_file_hex(bean_p)
+        .map_err(|e| ctx.fail("missing_binary", &truncate_chars(&e, 256)))?;
 
     if !expected_sha256.is_empty() {
         if !is_hex_64(&expected_sha256) {
-            return fail_closed(
-                1,
-                1,
+            return Err(ctx.fail(
                 "invalid_sha256_pin",
                 "--expected-sha256 must be exactly 64 hex characters",
-                &resolved_kernel,
-                &actual_sha256,
-                &ndjson_blake3,
-            );
+            ));
         }
         let expected_lower = expected_sha256.to_ascii_lowercase();
-        if actual_sha256 != expected_lower {
+        if ctx.sha256 != expected_lower {
             let msg = format!(
-                "binary SHA-256 mismatch (actual={actual_sha256}, expected={expected_lower})"
+                "binary SHA-256 mismatch (actual={}, expected={expected_lower})",
+                ctx.sha256
             );
-            return fail_closed(
-                1,
-                1,
-                "sha256_mismatch",
-                &msg,
-                &resolved_kernel,
-                &actual_sha256,
-                &ndjson_blake3,
-            );
+            return Err(ctx.fail("sha256_mismatch", &msg));
         }
     }
 
     // Fail-closed syntactic NDJSON preflight: every non-empty line MUST be a JSON object
-    if let Err(err) = validate_ndjson_bytes(&ndjson_bytes) {
-        return fail_closed(
-            1,
-            1,
-            "malformed_ndjson",
-            &truncate_chars(&err, 256),
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
-    }
+    validate_ndjson_bytes(&ndjson_bytes)
+        .map_err(|err| ctx.fail("malformed_ndjson", &truncate_chars(&err, 256)))?;
 
-    let Some(timeout_bin) = util::find_in_path("timeout") else {
-        return fail_closed(
-            1,
-            1,
-            "missing_dependency",
-            "required timeout binary not found in PATH",
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
-    };
-    let Some(prlimit_bin) = util::find_in_path("prlimit") else {
-        return fail_closed(
-            1,
-            1,
-            "missing_dependency",
-            "required prlimit binary not found in PATH",
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
-    };
-    let Some(env_bin) = util::find_in_path("env") else {
-        return fail_closed(
-            1,
-            1,
-            "missing_dependency",
-            "required env binary not found in PATH",
-            &resolved_kernel,
-            &actual_sha256,
-            &ndjson_blake3,
-        );
-    };
+    let timeout_bin = ctx.require_tool("timeout")?;
+    let prlimit_bin = ctx.require_tool("prlimit")?;
+    let env_bin = ctx.require_tool("env")?;
 
     // Execute OCaml bean/mean under strict virtual memory cap, clean env (-i), and wall-clock timeout
-    let out = match Command::new(&timeout_bin)
+    let out = Command::new(&timeout_bin)
         .args(["--kill-after=5", &timeout_secs.to_string()])
         .arg(&prlimit_bin)
         .arg(format!("--as={max_vmem_bytes}"))
@@ -539,21 +338,10 @@ fn verify_mean_bean_inner(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
+        .map_err(|e| {
             let msg = format!("failed to execute kernel wrapper: {e}");
-            return fail_closed(
-                1,
-                1,
-                "checker_error",
-                &truncate_chars(&msg, 320),
-                &resolved_kernel,
-                &actual_sha256,
-                &ndjson_blake3,
-            );
-        }
-    };
+            ctx.fail("checker_error", &truncate_chars(&msg, 320))
+        })?;
 
     let rc = match out.status.code() {
         Some(c) => c,
@@ -576,77 +364,22 @@ fn verify_mean_bean_inner(
         .map(|c| if c == '\n' { ' ' } else { c })
         .collect();
     let err_summary = truncate_chars(&err_flat, 320);
-    let total_ms = elapsed_ms(start);
 
-    match rc {
-        0 => MeanBeanOutcome::Result {
-            wrapper_exit: 0,
-            json: build_mean_bean_json(
-                &resolved_kernel,
-                true,
-                0,
-                "accepted",
-                &actual_sha256,
-                total_ms,
-                &ndjson_blake3,
-                "",
+    Ok(match rc {
+        0 => ctx.outcome(0, true, 0, "accepted", ""),
+        1 => ctx.outcome(1, false, 1, "rejected", &err_summary),
+        2 => ctx.outcome(2, false, 2, "declined", &err_summary),
+        124 | 137 => ctx.outcome(
+            1,
+            false,
+            rc,
+            "timeout_or_limit",
+            &format!(
+                "exceeded timeout ({timeout_secs}s) or memory cap ({max_vmem_kb} KiB): {err_summary}"
             ),
-        },
-        1 => MeanBeanOutcome::Result {
-            wrapper_exit: 1,
-            json: build_mean_bean_json(
-                &resolved_kernel,
-                false,
-                1,
-                "rejected",
-                &actual_sha256,
-                total_ms,
-                &ndjson_blake3,
-                &err_summary,
-            ),
-        },
-        2 => MeanBeanOutcome::Result {
-            wrapper_exit: 2,
-            json: build_mean_bean_json(
-                &resolved_kernel,
-                false,
-                2,
-                "declined",
-                &actual_sha256,
-                total_ms,
-                &ndjson_blake3,
-                &err_summary,
-            ),
-        },
-        124 | 137 => MeanBeanOutcome::Result {
-            wrapper_exit: 1,
-            json: build_mean_bean_json(
-                &resolved_kernel,
-                false,
-                rc,
-                "timeout_or_limit",
-                &actual_sha256,
-                total_ms,
-                &ndjson_blake3,
-                &format!(
-                    "exceeded timeout ({timeout_secs}s) or memory cap ({max_vmem_kb} KiB): {err_summary}"
-                ),
-            ),
-        },
-        other => MeanBeanOutcome::Result {
-            wrapper_exit: 1,
-            json: build_mean_bean_json(
-                &resolved_kernel,
-                false,
-                other,
-                "checker_error",
-                &actual_sha256,
-                total_ms,
-                &ndjson_blake3,
-                &err_summary,
-            ),
-        },
-    }
+        ),
+        other => ctx.outcome(1, false, other, "checker_error", &err_summary),
+    })
 }
 
 pub fn run_verify_mean_bean(args: &[String]) -> Result<(), String> {
@@ -735,9 +468,7 @@ pub(crate) fn audit_diagnostic_axioms(
         let dep_marker = format!("'{module}.{t}' depends on axioms:");
         let none_marker = format!("'{module}.{t}' does not depend on any axioms");
         if !audit.contains(&dep_marker) && !audit.contains(&none_marker) {
-            return Err(format!(
-                "no axiom report for {module}.{t}\n{audit}"
-            ));
+            return Err(format!("no axiom report for {module}.{t}\n{audit}"));
         }
     }
 
@@ -771,39 +502,22 @@ pub fn run_lean_diagnostic_module_check(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--lean-bin" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("missing argument for --lean-bin\n{}", lean_diag_usage()))?;
-                lean_bin = Some(PathBuf::from(v));
-                i += 2;
-            }
-            "--olean-dir" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("missing argument for --olean-dir\n{}", lean_diag_usage()))?;
-                olean_dir = Some(PathBuf::from(v));
-                i += 2;
-            }
-            "--module" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("missing argument for --module\n{}", lean_diag_usage()))?;
-                module = Some(v.clone());
-                i += 2;
-            }
-            "--expect-theorems" => {
-                let v = args.get(i + 1).ok_or_else(|| {
-                    format!(
-                        "missing argument for --expect-theorems\n{}",
-                        lean_diag_usage()
-                    )
+            flag @ ("--lean-bin" | "--olean-dir" | "--module" | "--expect-theorems") => {
+                let v = util::next_flag_value(args, &mut i, || {
+                    format!("missing argument for {flag}\n{}", lean_diag_usage())
                 })?;
-                let parsed = v
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --expect-theorems `{v}`"))?;
-                expect = Some(parsed);
-                i += 2;
+                match flag {
+                    "--lean-bin" => lean_bin = Some(PathBuf::from(v)),
+                    "--olean-dir" => olean_dir = Some(PathBuf::from(v)),
+                    "--module" => module = Some(v.clone()),
+                    "--expect-theorems" => {
+                        let parsed = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --expect-theorems `{v}`"))?;
+                        expect = Some(parsed);
+                    }
+                    _ => unreachable!(),
+                }
             }
             "-h" | "--help" => {
                 println!("{}", lean_diag_usage());
@@ -822,9 +536,9 @@ pub fn run_lean_diagnostic_module_check(args: &[String]) -> Result<(), String> {
     let repo_root = util::repo_root()?;
     let proofs_dir = repo_root.join("verification/gpu-lower/proofs");
     let src_path = proofs_dir.join(format!("{module}.lean"));
-    if !src_path.is_file() {
-        return Err(format!("missing {}", src_path.display()));
-    }
+    util::ensure(src_path.is_file(), || {
+        format!("missing {}", src_path.display())
+    })?;
 
     let work = util::TempDirGuard::new("noble-lean-diag")?;
     let out_olean = work.path().join(format!("{module}.olean"));
@@ -839,13 +553,13 @@ pub fn run_lean_diagnostic_module_check(args: &[String]) -> Result<(), String> {
         .env("LEAN_PATH", olean_dir.as_os_str())
         .output()
         .map_err(|e| format!("failed to spawn {}: {e}", lean_bin.display()))?;
-    if !compile_out.status.success() {
-        return Err(format!(
+    util::ensure(compile_out.status.success(), || {
+        format!(
             "lean compilation failed for {module}:\n{}{}",
             String::from_utf8_lossy(&compile_out.stdout),
             String::from_utf8_lossy(&compile_out.stderr)
-        ));
-    }
+        )
+    })?;
 
     let src_text = fs::read_to_string(&src_path)
         .map_err(|e| format!("failed to read {}: {e}", src_path.display()))?;
@@ -977,7 +691,9 @@ pub(crate) fn validate_cross_ab_receipts(
         PINNED_APPROVAL_BLAKE3,
     )?;
 
-    let check_distinct = |field: &str, va: Option<&serde_json::Value>, vb: Option<&serde_json::Value>| {
+    let check_distinct = |field: &str,
+                          va: Option<&serde_json::Value>,
+                          vb: Option<&serde_json::Value>| {
         match (va, vb) {
             (Some(x), Some(y)) if !x.is_null() && !y.is_null() && x != y => Ok(()),
             _ => Err(format!(
@@ -1049,8 +765,14 @@ pub(crate) fn validate_crossed_receipt_rejection(
             "{label} expected external_receipt_digest_matched=false, got {doc}"
         ));
     }
-    if doc.get("release_admitted").and_then(serde_json::Value::as_bool) != Some(false) {
-        return Err(format!("{label} expected release_admitted=false, got {doc}"));
+    if doc
+        .get("release_admitted")
+        .and_then(serde_json::Value::as_bool)
+        != Some(false)
+    {
+        return Err(format!(
+            "{label} expected release_admitted=false, got {doc}"
+        ));
     }
     let err_str = doc
         .get("admission_receipt_error")
@@ -1258,4 +980,3 @@ pub fn run_step3_check_cross_ab(args: &[String]) -> Result<(), String> {
     println!("STEP3_LATTICE_DAG_CROSS_AB_PASS=1");
     Ok(())
 }
-

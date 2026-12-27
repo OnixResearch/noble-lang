@@ -5,19 +5,12 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::util::{repo_root, run_capture, run_status};
+use crate::util::{ensure, is_executable_file, repo_root, run_capture, run_status};
 
 pub const DEFAULT_FREESTANDING_CLANG: &str =
     "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang";
 
-const FORBIDDEN_POSIX_CRATES: [&str; 6] = [
-    "libc",
-    "nix",
-    "rustix",
-    "errno",
-    "signal-hook",
-    "uds",
-];
+const FORBIDDEN_POSIX_CRATES: [&str; 6] = ["libc", "nix", "rustix", "errno", "signal-hook", "uds"];
 
 fn usage() -> &'static str {
     "\
@@ -220,31 +213,14 @@ pub fn check_zero_posix_manifests(root: &Path, crate_dirs: &[&str]) -> Result<()
             if is_path_dep {
                 let allowed_internal = matches!(
                     (*rel, name),
-                    (
-                        "crates/noble-pcc-core",
-                        "noble-pcc-elf-core"
-                    ) | (
-                        "crates/noble-ssa-ast",
-                        "noble-pcc-elf-core"
-                    ) | (
-                        "crates/noble-verify-core",
-                        "noble-pcc-elf-core"
-                    ) | (
-                        "crates/noble-verify-ext",
-                        "noble-pcc-elf-core"
-                    ) | (
-                        "crates/noble-verify-ext",
-                        "noble-verify-core"
-                    ) | (
-                        "crates/noble-store-core",
-                        "noble-verify-core"
-                    ) | (
-                        "crates/noble-store-core",
-                        "noble-verify-ext"
-                    ) | (
-                        "crates/noble-store-core",
-                        "noble-verified-cores"
-                    )
+                    ("crates/noble-pcc-core", "noble-pcc-elf-core")
+                        | ("crates/noble-ssa-ast", "noble-pcc-elf-core")
+                        | ("crates/noble-verify-core", "noble-pcc-elf-core")
+                        | ("crates/noble-verify-ext", "noble-pcc-elf-core")
+                        | ("crates/noble-verify-ext", "noble-verify-core")
+                        | ("crates/noble-store-core", "noble-verify-core")
+                        | ("crates/noble-store-core", "noble-verify-ext")
+                        | ("crates/noble-store-core", "noble-verified-cores")
                 );
                 if !allowed_internal {
                     return Err(format!(
@@ -259,9 +235,7 @@ pub fn check_zero_posix_manifests(root: &Path, crate_dirs: &[&str]) -> Result<()
                 ));
             }
             if name != "blake3" && name != "serde" && name != "serde_json" {
-                return Err(format!(
-                    "{rel}: unexpected external dependency `{name}`"
-                ));
+                return Err(format!("{rel}: unexpected external dependency `{name}`"));
             }
             if !val.contains("default-features = false") {
                 return Err(format!(
@@ -312,23 +286,6 @@ pub fn resolve_freestanding_clang() -> PathBuf {
     match env::var("NOBLE_FREESTANDING_CLANG") {
         Ok(val) if !val.is_empty() => PathBuf::from(val),
         _ => PathBuf::from(DEFAULT_FREESTANDING_CLANG),
-    }
-}
-
-pub fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
     }
 }
 
@@ -492,12 +449,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         "=== [4/7] Freestanding C99 noble_npkg_core.h + bare-metal port (3 zero-POSIX targets) ==="
     );
     let fs_clang = resolve_freestanding_clang();
-    if !is_executable_file(&fs_clang) {
-        return Err(format!(
+    ensure(is_executable_file(&fs_clang), || {
+        format!(
             "FAIL: unwrapped freestanding clang not found at {} (set NOBLE_FREESTANDING_CLANG)",
             fs_clang.display()
-        ));
-    }
+        )
+    })?;
     let clang_prog = fs_clang.to_string_lossy().to_string();
     for tgt in [
         "x86_64-unknown-none",
@@ -572,4 +529,3 @@ pub fn run(args: &[String]) -> Result<(), String> {
     println!("ALL_ZERO_POSIX_COMPILE_GATES_PASSED");
     Ok(())
 }
-

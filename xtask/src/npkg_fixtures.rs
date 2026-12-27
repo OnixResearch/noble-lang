@@ -20,7 +20,10 @@ use noble_verify_core::{
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::util::{blake3_hex, hex_encode, repo_root};
+use crate::util::{
+    blake3_hex, hex_encode, repo_root, write_bytes_at as copy_slice, write_i64_le, write_u16_le,
+    write_u32_le, write_u64_le,
+};
 
 const RELEASE_RECEIPT_SCHEMA: &str = "noble-pcc-release-receipt/v2";
 const RELEASE_RECEIPT_DIGEST_DOMAIN: &str = "noble-pcc-release-receipt-digest/v2";
@@ -313,49 +316,6 @@ fn sysv_hash(name: &[u8]) -> u32 {
     h
 }
 
-fn write_u16_le(buf: &mut [u8], off: usize, val: u16) -> Result<(), String> {
-    let dst = buf
-        .get_mut(off..off + 2)
-        .ok_or_else(|| format!("write_u16_le out of bounds at {off}"))?;
-    dst.copy_from_slice(&val.to_le_bytes());
-    Ok(())
-}
-
-fn write_u32_le(buf: &mut [u8], off: usize, val: u32) -> Result<(), String> {
-    let dst = buf
-        .get_mut(off..off + 4)
-        .ok_or_else(|| format!("write_u32_le out of bounds at {off}"))?;
-    dst.copy_from_slice(&val.to_le_bytes());
-    Ok(())
-}
-
-fn write_u64_le(buf: &mut [u8], off: usize, val: u64) -> Result<(), String> {
-    let dst = buf
-        .get_mut(off..off + 8)
-        .ok_or_else(|| format!("write_u64_le out of bounds at {off}"))?;
-    dst.copy_from_slice(&val.to_le_bytes());
-    Ok(())
-}
-
-fn write_i64_le(buf: &mut [u8], off: usize, val: i64) -> Result<(), String> {
-    let dst = buf
-        .get_mut(off..off + 8)
-        .ok_or_else(|| format!("write_i64_le out of bounds at {off}"))?;
-    dst.copy_from_slice(&val.to_le_bytes());
-    Ok(())
-}
-
-fn copy_slice(buf: &mut [u8], off: usize, src: &[u8]) -> Result<(), String> {
-    let end = off
-        .checked_add(src.len())
-        .ok_or_else(|| "slice offset overflow".to_string())?;
-    let dst = buf
-        .get_mut(off..end)
-        .ok_or_else(|| format!("copy_slice out of bounds at {off}..{end}"))?;
-    dst.copy_from_slice(src);
-    Ok(())
-}
-
 fn build_compact_et_dyn(entries: &[(&str, &[u8])]) -> Result<(Vec<u8>, Vec<u8>), String> {
     let mut text = Vec::new();
     let mut layout: Vec<(&str, usize, usize)> = Vec::with_capacity(entries.len());
@@ -445,7 +405,14 @@ fn build_compact_et_dyn(entries: &[(&str, &[u8])]) -> Result<(Vec<u8>, Vec<u8>),
             text.len() as u64,
             0x1000,
         ),
-        (2, PF_R, dynamic_off as u64, dynamic_off as u64, dyn_sz as u64, 8),
+        (
+            2,
+            PF_R,
+            dynamic_off as u64,
+            dynamic_off as u64,
+            dyn_sz as u64,
+            8,
+        ),
         (0x6474_E551, PF_R | PF_W, 0, 0, 0, 16),
     ];
     for (idx, &(p_type, p_flags, p_off, p_va, p_sz, p_align)) in phdrs.iter().enumerate() {
@@ -524,7 +491,9 @@ struct NpkgContainerSpec<'a> {
     witness: &'a [u8],
 }
 
-fn build_npkg_container(spec: &NpkgContainerSpec<'_>) -> Result<(Vec<u8>, ContainerOffsets), String> {
+fn build_npkg_container(
+    spec: &NpkgContainerSpec<'_>,
+) -> Result<(Vec<u8>, ContainerOffsets), String> {
     let NpkgContainerSpec {
         magic,
         version,
@@ -811,7 +780,13 @@ pub fn generate_suite(repo: &Path) -> Result<GeneratedNpkgSuite, String> {
     let (v1_so, v1_text) =
         build_compact_et_dyn(&[("noble_add_u32", x86_add), ("noble_sub_u32", x86_sub)])?;
     let v1_syms = vec![
-        make_symtab_entry("noble_add_u32", 0, x86_add.len() as u32, 0, "x86_64-baseline")?,
+        make_symtab_entry(
+            "noble_add_u32",
+            0,
+            x86_add.len() as u32,
+            0,
+            "x86_64-baseline",
+        )?,
         make_symtab_entry(
             "noble_sub_u32",
             x86_add.len() as u32,
@@ -857,7 +832,13 @@ pub fn generate_suite(repo: &Path) -> Result<GeneratedNpkgSuite, String> {
     copy_slice(&mut v2_exec_bytes, 0, x86_add)?;
     copy_slice(&mut v2_exec_bytes, 16, arm_add)?;
     let v2_syms = vec![
-        make_symtab_entry("noble_add_u32", 0, x86_add.len() as u32, 0, "x86_64-baseline")?,
+        make_symtab_entry(
+            "noble_add_u32",
+            0,
+            x86_add.len() as u32,
+            0,
+            "x86_64-baseline",
+        )?,
         make_symtab_entry("noble_add_u32", 16, arm_add.len() as u32, 0, "aarch64-neon")?,
     ];
     let (v2_x86_so, _) = build_compact_et_dyn(&[("noble_add_u32", x86_add)])?;
@@ -2297,13 +2278,11 @@ fn write_to_disk(suite: &GeneratedNpkgSuite, suite_dir: &Path) -> Result<(), Str
 
     for (name, bytes) in &suite.fixtures {
         let path = fixtures_dir.join(name);
-        fs::write(&path, bytes)
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        fs::write(&path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     }
     for (name, text) in &suite.manifests {
         let path = manifests_dir.join(name);
-        fs::write(&path, text)
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        fs::write(&path, text).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     }
     let vectors_path = suite_dir.join("conformance_vectors.json");
     fs::write(&vectors_path, &suite.vectors_json)
@@ -2366,4 +2345,3 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
-
