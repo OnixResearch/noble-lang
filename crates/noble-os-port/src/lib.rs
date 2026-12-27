@@ -7,12 +7,13 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+type PipeHandle = thread::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StdHostIoPort;
@@ -29,8 +30,41 @@ fn join_opt<T>(h: &mut Option<thread::JoinHandle<T>>) {
     }
 }
 
+fn io_err(kind: HostIoErrorKind, msg: impl Into<String>) -> HostIoError {
+    HostIoError::new(kind, msg)
+}
+
 fn io_other(msg: &str) -> HostIoError {
-    HostIoError::new(HostIoErrorKind::Other, msg)
+    io_err(HostIoErrorKind::Other, msg)
+}
+
+fn kill_and_join(
+    child: &mut Child,
+    h1: &mut Option<thread::JoinHandle<Result<u64, HostIoError>>>,
+    h2: &mut Option<PipeHandle>,
+    h3: &mut Option<PipeHandle>,
+) {
+    let _ = child.kill();
+    let _ = child.wait();
+    join_opt(h1);
+    join_opt(h2);
+    join_opt(h3);
+}
+
+fn join_pipe(h: &mut Option<PipeHandle>, label: &str) -> Result<Vec<u8>, HostIoError> {
+    let (bytes, trunc) = h
+        .take()
+        .ok_or_else(|| io_other(label))?
+        .join()
+        .map_err(|_| io_other(label))?
+        .map_err(map_io_err)?;
+    if trunc {
+        return Err(io_err(
+            HostIoErrorKind::OutputTruncated,
+            format!("{label} truncated"),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn map_io_err(err: std::io::Error) -> HostIoError {
@@ -104,23 +138,25 @@ fn spawn_file_streamer<R: Read + Send + 'static>(
 
 impl HostIoPort for StdHostIoPort {
     fn read_file(&self, path: &str, max_bytes: Option<u64>) -> Result<Vec<u8>, HostIoError> {
-        let f = fs::File::open(path).map_err(map_io_err)?;
+        let mut f = fs::File::open(path).map_err(map_io_err)?;
+        let mut out = Vec::new();
         match max_bytes {
             Some(max) => {
-                let mut out = Vec::new();
                 f.take(max.saturating_add(1))
                     .read_to_end(&mut out)
                     .map_err(map_io_err)?;
                 if out.len() as u64 > max {
-                    return Err(HostIoError::new(
+                    return Err(io_err(
                         HostIoErrorKind::QuotaExceeded,
                         format!("file `{path}` > {max} bytes"),
                     ));
                 }
-                Ok(out)
             }
-            None => fs::read(path).map_err(map_io_err),
+            None => {
+                f.read_to_end(&mut out).map_err(map_io_err)?;
+            }
         }
+        Ok(out)
     }
 
     fn write_file(
@@ -310,59 +346,29 @@ impl HostIoPort for StdHostIoPort {
                     elapsed = elapsed.saturating_add(10);
                 }
                 Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    join_opt(&mut out_stream_h);
-                    join_opt(&mut out_buf_h);
-                    join_opt(&mut err_h);
-                    return Err(HostIoError::new(
-                        HostIoErrorKind::Timeout,
-                        format!("timeout {lim}ms"),
-                    ));
+                    kill_and_join(&mut child, &mut out_stream_h, &mut out_buf_h, &mut err_h);
+                    return Err(io_err(HostIoErrorKind::Timeout, format!("timeout {lim}ms")));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    join_opt(&mut out_stream_h);
-                    join_opt(&mut out_buf_h);
-                    join_opt(&mut err_h);
+                    kill_and_join(&mut child, &mut out_stream_h, &mut out_buf_h, &mut err_h);
                     return Err(map_io_err(e));
                 }
             }
         };
 
-        let (stderr, err_trunc) = err_h
-            .take()
-            .ok_or_else(|| io_other("stderr handle missing"))?
-            .join()
-            .map_err(|_| io_other("stderr thread panic"))?
-            .map_err(map_io_err)?;
-        if err_trunc {
-            join_opt(&mut out_stream_h);
-            join_opt(&mut out_buf_h);
-            return Err(HostIoError::new(
-                HostIoErrorKind::OutputTruncated,
-                "stderr truncated",
-            ));
-        }
-
+        let stderr = match join_pipe(&mut err_h, "stderr") {
+            Ok(v) => v,
+            Err(e) => {
+                join_opt(&mut out_stream_h);
+                join_opt(&mut out_buf_h);
+                return Err(e);
+            }
+        };
         let (stdout, stdout_file_bytes) = if let Some(h) = out_stream_h.take() {
             let n = h.join().map_err(|_| io_other("stream thread panic"))??;
             (Vec::new(), n)
         } else {
-            let (ob, otrunc) = out_buf_h
-                .take()
-                .ok_or_else(|| io_other("stdout handle missing"))?
-                .join()
-                .map_err(|_| io_other("stdout thread panic"))?
-                .map_err(map_io_err)?;
-            if otrunc {
-                return Err(HostIoError::new(
-                    HostIoErrorKind::OutputTruncated,
-                    "stdout truncated",
-                ));
-            }
-            (ob, 0)
+            (join_pipe(&mut out_buf_h, "stdout")?, 0)
         };
 
         Ok(HostCmdOutput {

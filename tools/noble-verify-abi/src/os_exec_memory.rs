@@ -16,11 +16,13 @@ use core::ffi::{c_int, c_long, c_void};
 use core::ptr;
 use std::collections::BTreeMap;
 
+use noble_pcc_elf_core::tcb_parsers::pilot_port_res_core::{
+    exec_port_verify_alloc_rw_core, exec_port_verify_write_code_core,
+};
 use noble_verify_core::ports::{
     ExecMemoryError, ExecMemoryPort, ExecRegionId, IcacheBarrierKind, SealedExecRegion,
-    WxPageState, E_EXEC_MEM_ALREADY_SEALED, E_EXEC_MEM_CAPACITY_EXCEEDED,
-    E_EXEC_MEM_OS_SYSCALL_FAILED, E_EXEC_MEM_OUT_OF_BOUNDS, E_EXEC_MEM_UNKNOWN_REGION,
-    E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN, E_EXEC_MEM_WX_FORBIDDEN, E_EXEC_MEM_ZERO_SIZE,
+    WxPageState, E_EXEC_MEM_ALREADY_SEALED, E_EXEC_MEM_OS_SYSCALL_FAILED, E_EXEC_MEM_OUT_OF_BOUNDS,
+    E_EXEC_MEM_UNKNOWN_REGION, E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN, E_EXEC_MEM_WX_FORBIDDEN,
 };
 
 const PROT_NONE: c_int = 0x0;
@@ -59,6 +61,10 @@ extern "C" {
     fn sysconf(name: c_int) -> c_long;
 }
 
+fn err(code: &'static str, msg: impl Into<String>) -> ExecMemoryError {
+    ExecMemoryError::new(code, msg)
+}
+
 /// Fail-closed W^X protection mask guard: rejects simultaneous `PROT_WRITE | PROT_EXEC`.
 pub fn validate_wx_prot(prot: c_int) -> Result<c_int, ExecMemoryError> {
     let is_w = (prot & PROT_WRITE) != 0;
@@ -68,10 +74,10 @@ pub fn validate_wx_prot(prot: c_int) -> Result<c_int, ExecMemoryError> {
             1, 1, is_x, is_w,
         )
         .is_err();
-    if verus_bad || (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) {
-        return Err(ExecMemoryError::new(
+    if verus_bad || (is_w && is_x) {
+        return Err(err(
             E_EXEC_MEM_WX_FORBIDDEN,
-            "W^X violation: simultaneous PROT_WRITE | PROT_EXEC is unconditionally forbidden",
+            "W^X violation: PROT_WRITE | PROT_EXEC forbidden",
         ));
     }
     Ok(prot)
@@ -222,11 +228,20 @@ impl OsExecMemoryPort {
         self.allocated_bytes
     }
 
+    fn region(&self, id: ExecRegionId) -> Result<&OsWxRegion, ExecMemoryError> {
+        self.regions.get(&id).ok_or_else(|| {
+            err(
+                E_EXEC_MEM_UNKNOWN_REGION,
+                format!("unknown region {}", id.raw()),
+            )
+        })
+    }
+
     fn region_mut(&mut self, id: ExecRegionId) -> Result<&mut OsWxRegion, ExecMemoryError> {
         self.regions.get_mut(&id).ok_or_else(|| {
-            ExecMemoryError::new(
+            err(
                 E_EXEC_MEM_UNKNOWN_REGION,
-                format!("unknown OS executable region id {}", id.raw()),
+                format!("unknown region {}", id.raw()),
             )
         })
     }
@@ -240,19 +255,14 @@ impl OsExecMemoryPort {
         symbol_offset: usize,
     ) -> Result<*const u8, ExecMemoryError> {
         let id = sealed.region_id();
-        let entry = self.regions.get(&id).ok_or_else(|| {
-            ExecMemoryError::new(
-                E_EXEC_MEM_UNKNOWN_REGION,
-                format!("unknown OS executable region id {}", id.raw()),
-            )
-        })?;
+        let entry = self.region(id)?;
         let rx_ok = !entry.revoked
             && matches!(entry.state, WxPageState::RxClean)
             && entry.sealed_witness.as_ref() == Some(sealed);
         if !rx_ok {
-            return Err(ExecMemoryError::new(
+            return Err(err(
                 E_EXEC_MEM_WX_FORBIDDEN,
-                format!("region {} is not an active sealed RxClean region", id.raw()),
+                format!("region {} not active sealed RxClean", id.raw()),
             ));
         }
         let req_len_u64 = u64::try_from(entry.requested_len).unwrap_or(0);
@@ -266,12 +276,9 @@ impl OsExecMemoryPort {
             )
             .is_err()
         {
-            return Err(ExecMemoryError::new(
+            return Err(err(
                 E_EXEC_MEM_OUT_OF_BOUNDS,
-                format!(
-                    "symbol offset {symbol_offset} exceeds sealed RX region length {}",
-                    entry.requested_len
-                ),
+                format!("offset {symbol_offset} >= {}", entry.requested_len),
             ));
         }
         // SAFETY: `symbol_offset < entry.requested_len` within the live RX mapping.
@@ -283,19 +290,15 @@ impl OsExecMemoryPort {
         let id = sealed.region_id();
         let entry = self.region_mut(id)?;
         if entry.revoked || entry.sealed_witness != Some(sealed) {
-            return Err(ExecMemoryError::new(
+            return Err(err(
                 E_EXEC_MEM_WX_FORBIDDEN,
-                format!(
-                    "region {} cannot be revoked (revoked={}, witness_mismatch)",
-                    id.raw(),
-                    entry.revoked
-                ),
+                format!("region {} cannot be revoked", id.raw()),
             ));
         }
         let prot_none = validate_wx_prot(PROT_NONE)?;
         // SAFETY: `entry.ptr` is a live page-aligned mapping of `entry.page_aligned_len` bytes.
         if unsafe { mprotect(entry.ptr as *mut c_void, entry.page_aligned_len, prot_none) } != 0 {
-            return Err(ExecMemoryError::new(
+            return Err(err(
                 E_EXEC_MEM_OS_SYSCALL_FAILED,
                 format!("mprotect(PROT_NONE) failed for region {}", id.raw()),
             ));
@@ -403,41 +406,14 @@ impl Drop for OsExecMemoryPort {
 
 impl ExecMemoryPort for OsExecMemoryPort {
     fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, ExecMemoryError> {
-        if byte_len == 0 {
-            return Err(ExecMemoryError::new(
-                E_EXEC_MEM_ZERO_SIZE,
-                "OS executable region allocation must be strictly non-zero",
-            ));
-        }
-        let rem = byte_len % self.page_size;
-        let aligned = if rem == 0 {
-            byte_len
-        } else {
-            byte_len
-                .checked_add(self.page_size.saturating_sub(rem))
-                .ok_or_else(|| {
-                    ExecMemoryError::new(
-                        E_EXEC_MEM_CAPACITY_EXCEEDED,
-                        "page-aligned OS allocation size overflow",
-                    )
-                })?
-        };
-        let new_total = self.allocated_bytes.checked_add(aligned).ok_or_else(|| {
-            ExecMemoryError::new(
-                E_EXEC_MEM_CAPACITY_EXCEEDED,
-                "total OS executable memory capacity overflow",
-            )
-        })?;
-        if new_total > self.max_total_bytes {
-            return Err(ExecMemoryError::new(
-                E_EXEC_MEM_CAPACITY_EXCEEDED,
-                format!(
-                    "OS allocation of {aligned} bytes exceeds pool capacity {} (currently {})",
-                    self.max_total_bytes, self.allocated_bytes
-                ),
-            ));
-        }
-
+        let (aligned, new_total, new_next_id, _w) = exec_port_verify_alloc_rw_core(
+            self.page_size,
+            self.max_total_bytes,
+            self.allocated_bytes,
+            self.next_id,
+            byte_len,
+        )
+        .map_err(|c| err(c, c))?;
         let prot_rw = validate_wx_prot(PROT_READ | PROT_WRITE)?;
         // SAFETY: Anonymous private RW (non-executable) mapping of `aligned` bytes.
         let raw_ptr = unsafe {
@@ -451,17 +427,13 @@ impl ExecMemoryPort for OsExecMemoryPort {
             )
         };
         if raw_ptr.is_null() || raw_ptr == MAP_FAILED {
-            return Err(ExecMemoryError::new(
+            return Err(err(
                 E_EXEC_MEM_OS_SYSCALL_FAILED,
-                format!("mmap(PROT_READ|PROT_WRITE, {aligned}) failed"),
+                format!("mmap(RW, {aligned}) failed"),
             ));
         }
-
         let id = ExecRegionId::from_audited_os_port(self.next_id);
-        self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
-            let _ = unsafe { munmap(raw_ptr, aligned) };
-            ExecMemoryError::new(E_EXEC_MEM_CAPACITY_EXCEEDED, "OS region id overflow")
-        })?;
+        self.next_id = new_next_id;
         self.allocated_bytes = new_total;
         self.regions.insert(
             id,
@@ -484,28 +456,21 @@ impl ExecMemoryPort for OsExecMemoryPort {
         bytes: &[u8],
     ) -> Result<(), ExecMemoryError> {
         let entry = self.region_mut(region)?;
-        if entry.revoked || matches!(entry.state, WxPageState::RxClean) {
-            return Err(ExecMemoryError::new(
+        if entry.revoked {
+            return Err(err(
                 E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN,
-                format!(
-                    "W^X violation: write rejected on sealed/revoked OS region {}",
-                    region.raw()
-                ),
+                format!("write rejected on revoked region {}", region.raw()),
             ));
         }
-        let end = offset.checked_add(bytes.len()).ok_or_else(|| {
-            ExecMemoryError::new(E_EXEC_MEM_OUT_OF_BOUNDS, "write offset + len overflow")
-        })?;
-        if end > entry.requested_len {
-            return Err(ExecMemoryError::new(
-                E_EXEC_MEM_OUT_OF_BOUNDS,
-                format!(
-                    "write [{offset}..{end}) exceeds OS region byte length {}",
-                    entry.requested_len
-                ),
-            ));
-        }
-        // SAFETY: `entry.ptr` is RW-mapped for at least `entry.requested_len` bytes and `end <= entry.requested_len`.
+        let (_end, _w) = exec_port_verify_write_code_core(
+            region.raw(),
+            entry.state,
+            entry.requested_len,
+            offset,
+            bytes.len(),
+        )
+        .map_err(|c| err(c, c))?;
+        // SAFETY: Verus proved `state == RwNx` and `offset + bytes.len() <= entry.requested_len`.
         unsafe {
             ptr::copy_nonoverlapping(bytes.as_ptr(), entry.ptr.add(offset), bytes.len());
         }
@@ -518,34 +483,26 @@ impl ExecMemoryPort for OsExecMemoryPort {
     ) -> Result<SealedExecRegion, ExecMemoryError> {
         let entry = self.region_mut(region)?;
         if entry.revoked || matches!(entry.state, WxPageState::RxClean) {
-            return Err(ExecMemoryError::new(
+            return Err(err(
                 E_EXEC_MEM_ALREADY_SEALED,
-                format!("OS region {} is already sealed or revoked", region.raw()),
+                format!("region {} already sealed or revoked", region.raw()),
             ));
         }
-
         // Hash staged bytes directly from the private RW mapping before RX transition (anti-TOCTOU).
         // SAFETY: `entry.ptr` is readable for `entry.requested_len` bytes.
         let staged = unsafe { core::slice::from_raw_parts(entry.ptr, entry.requested_len) };
         let code_blake3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(staged);
-
         let prot_rx = validate_wx_prot(PROT_READ | PROT_EXEC)?;
         // SAFETY: `entry.ptr` is a page-aligned live mapping of `entry.page_aligned_len` bytes.
         if unsafe { mprotect(entry.ptr as *mut c_void, entry.page_aligned_len, prot_rx) } != 0 {
-            return Err(ExecMemoryError::new(
+            return Err(err(
                 E_EXEC_MEM_OS_SYSCALL_FAILED,
-                format!(
-                    "mprotect(PROT_READ|PROT_EXEC) failed for region {}",
-                    region.raw()
-                ),
+                format!("mprotect(RX) failed for region {}", region.raw()),
             ));
         }
-
-        // Execute mandatory architecture-specific I-cache / fetch-pipeline coherency barrier
-        // AFTER `mprotect(RX)` and BEFORE minting `IcacheFlushWitness`.
+        // Mandatory hardware I-cache / fetch-pipeline coherency barrier AFTER `mprotect(RX)`.
         // SAFETY: `entry.ptr` is readable/executable for `entry.page_aligned_len` bytes.
         let barrier_kind = unsafe { flush_icache_barrier(entry.ptr, entry.page_aligned_len) };
-
         let sealed = SealedExecRegion::from_audited_os_seal(
             region,
             entry.requested_len,
@@ -559,11 +516,6 @@ impl ExecMemoryPort for OsExecMemoryPort {
     }
 
     fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError> {
-        self.regions.get(&region).map(|r| r.state).ok_or_else(|| {
-            ExecMemoryError::new(
-                E_EXEC_MEM_UNKNOWN_REGION,
-                format!("unknown OS executable region id {}", region.raw()),
-            )
-        })
+        Ok(self.region(region)?.state)
     }
 }

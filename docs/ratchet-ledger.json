@@ -37,7 +37,7 @@
       "max_unclaimed_headroom": 0
     },
     "audited_os_syscall_shell_prod_loc": {
-      "ceiling": 999,
+      "ceiling": 957,
       "max_unclaimed_headroom": 20
     }
   },
