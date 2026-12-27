@@ -498,6 +498,9 @@ pub(crate) fn contains_bounded_token(
     tok: &str,
     is_word_byte: fn(u8) -> bool,
 ) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
     let bytes = haystack.as_bytes();
     let tbytes = tok.as_bytes();
     let mut start = 0usize;
@@ -509,7 +512,7 @@ pub(crate) fn contains_bounded_token(
         if left_ok && right_ok {
             return true;
         }
-        start = abs + 1;
+        start = abs + haystack[abs..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }

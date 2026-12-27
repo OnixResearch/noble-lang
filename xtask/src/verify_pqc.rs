@@ -1911,10 +1911,15 @@ fn run_lean_script(
     Ok(out.stdout)
 }
 
-fn resolve_image_path(env_key: &str, work_dir: &Path, filename: &str) -> String {
+fn resolve_image_path(
+    env_key: &str,
+    work_dir: &Path,
+    env_filename: &str,
+    work_filename: &str,
+) -> String {
     match env::var(env_key) {
-        Ok(v) if !v.is_empty() => PathBuf::from(format!("{v}.lean/{filename}")),
-        _ => work_dir.join(filename),
+        Ok(v) if !v.is_empty() => PathBuf::from(format!("{v}.lean/{env_filename}")),
+        _ => work_dir.join(work_filename),
     }
     .display()
     .to_string()
@@ -1966,7 +1971,12 @@ fn verify_write_image_superopt(
     prefix: &str,
     namespace: &str,
 ) -> Result<(), String> {
-    let img_s = resolve_image_path("NOBLE_REGMYERS_OUT", work_dir, image_filename);
+    let img_s = resolve_image_path(
+        "NOBLE_REGMYERS_OUT",
+        work_dir,
+        image_filename,
+        image_filename,
+    );
     run_lean_script(
         lean_bin,
         lean_env,
@@ -2000,7 +2010,7 @@ fn run_module_post_checks(
 ) -> Result<(), String> {
     match module {
         "NobleBlocksComplete" => {
-            let img_s = resolve_image_path("NOBLE_BLOCKS_OUT", work_dir, "model.bin");
+            let img_s = resolve_image_path("NOBLE_BLOCKS_OUT", work_dir, "model.bin", "model.bin");
             let stdout = run_lean_script(
                 lean_bin,
                 lean_env,
@@ -2011,7 +2021,7 @@ fn run_module_post_checks(
             print!("{}", String::from_utf8_lossy(&stdout));
         }
         "NobleMyersComplete" => {
-            let img_s = resolve_image_path("NOBLE_MYERS_OUT", work_dir, "model.bin");
+            let img_s = resolve_image_path("NOBLE_MYERS_OUT", work_dir, "model.bin", "model.bin");
             let stdout = run_lean_script(
                 lean_bin,
                 lean_env,
@@ -2041,7 +2051,8 @@ fn run_module_post_checks(
             )?;
         }
         "NobleRegMyersComplete" => {
-            let img_s = resolve_image_path("NOBLE_REGMYERS_OUT", work_dir, "regmodel.bin");
+            let img_s =
+                resolve_image_path("NOBLE_REGMYERS_OUT", work_dir, "model.bin", "regmodel.bin");
             let stdout = run_lean_script(
                 lean_bin,
                 lean_env,

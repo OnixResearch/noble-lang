@@ -1957,6 +1957,11 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
         code: "E0599",
         min: 6,
     },
+    CompileFailProof {
+        file: "crates/noble-verify-ext/src/flat_ssa_dag.rs",
+        code: "E0451",
+        min: 3,
+    },
 ];
 
 /// Proof/permit types and the ONLY functions allowed to build each with a struct literal.

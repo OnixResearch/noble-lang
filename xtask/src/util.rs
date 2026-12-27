@@ -278,7 +278,7 @@ pub fn contains_bounded_word(haystack: &str, needle: &str, is_word_byte: fn(u8) 
         if prev_ok && next_ok {
             return true;
         }
-        from = idx + 1;
+        from = idx + haystack[idx..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
