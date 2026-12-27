@@ -564,9 +564,61 @@ impl JsonWriter {
         self.push(raw);
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn field_opt_string(&mut self, k: &str, v: &Option<String>, skip_none: bool) {
+        let s = match v {
+            Some(x) => Some(x.as_str()),
+            None => None,
+        };
+        self.field_opt_str(k, s, skip_none);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn field_obj<T: JsonRender>(&mut self, k: &str, v: &T) {
+        self.field_begin_obj(k);
+        v.write_json_fields(self);
+        self.end_obj();
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn field_opt_obj<T: JsonRender>(&mut self, k: &str, v: Option<&T>, skip_none: bool) {
+        match v {
+            Some(x) => self.field_obj(k, x),
+            None => {
+                if !skip_none {
+                    self.field_null(k);
+                }
+            }
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn field_obj_slice<T: JsonRender>(&mut self, k: &str, xs: &[T]) {
+        self.field_begin_arr(k);
+        let mut i: usize = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= xs@.len(), decreases xs@.len() - i))]
+        while i < xs.len() {
+            self.begin_obj();
+            xs[i].write_json_fields(self);
+            self.end_obj();
+            i = i + 1;
+        }
+        self.end_arr();
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn render_obj<T: JsonRender>(v: &T, pretty: bool) -> String {
+        let mut w = Self::new(pretty);
+        w.begin_obj();
+        v.write_json_fields(&mut w);
+        w.end_obj();
+        w.finish()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn finish(self) -> String {
         utf8_lossy_empty(self.buf.as_slice())
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub trait JsonRender {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_json_fields(&self, w: &mut JsonWriter);
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn write_str_owned(s: &str) -> String {

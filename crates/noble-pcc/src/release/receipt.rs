@@ -20,7 +20,9 @@ pub use noble_verify_core::release_receipt_wire::{
     CERTIFIED_BOUND_COMMITMENT_DOMAIN, RELEASE_RECEIPT_DIGEST_DOMAIN, RELEASE_RECEIPT_SCHEMA,
 };
 use noble_verify_core::{
-    evidence::ExecutionModel as Em, ports::JsonWriter, release_receipt_wire as wire,
+    evidence::ExecutionModel as Em,
+    ports::{JsonRender, JsonWriter},
+    release_receipt_wire as wire,
     resource_bound::*,
 };
 #[cfg(verus_keep_ghost)]
@@ -130,6 +132,15 @@ pub struct UntrustedReceipt {
     pub con_ron_declarations_checked: usize,
     pub axioms: Vec<String>,
     pub receipt_blake3: String,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for ReleaseReceipt {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_json_fields(&self, w: &mut JsonWriter) {
+        self.b.write_json_fields(w);
+        w.field_str("receipt_blake3", self.receipt_blake3.as_str());
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -366,9 +377,7 @@ impl ReceiptBody {
         if let Some(sa) = self.statement_authority {
             w.field_str("statement_authority", sa.as_str());
         }
-        if let Some(cb) = &self.certified_bound_blake3 {
-            w.field_str("certified_bound_blake3", cb.as_str());
-        }
+        w.field_opt_string("certified_bound_blake3", &self.certified_bound_blake3, true);
         w.field_str("artifact_blake3", self.artifact_blake3.as_str());
         w.field_str("claim_id", self.claim_id.as_str());
         w.field_str("source_closure_blake3", self.source_closure_blake3.as_str());
@@ -518,23 +527,12 @@ impl ReleaseReceipt {
         self.b.axioms.as_slice()
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json(&self, w: &mut JsonWriter) {
-        w.begin_obj();
-        self.b.write_json_fields(w);
-        w.field_str("receipt_blake3", self.receipt_blake3.as_str());
-        w.end_obj();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn to_json_string(&self) -> String {
-        let mut w = JsonWriter::new(false);
-        self.write_json(&mut w);
-        w.finish()
+        JsonWriter::render_obj(self, false)
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn to_json_string_pretty(&self) -> String {
-        let mut w = JsonWriter::new(true);
-        self.write_json(&mut w);
-        w.finish()
+        JsonWriter::render_obj(self, true)
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn build(ev: &ReleaseEvidence, cb: Option<String>) -> RRes<Self> {
@@ -893,8 +891,12 @@ impl VerifiedLmsReceiptSignature {
     pub fn lms_signature(&self) -> &VerifiedLmsSignature {
         &self.lms_signature
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for VerifiedLmsReceiptSignature {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json_fields(&self, w: &mut JsonWriter) {
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_bool(
             "offline_non_live_authentication",
             self.offline_non_live_authentication,
@@ -912,13 +914,7 @@ impl VerifiedLmsReceiptSignature {
         w.field_str("artifact_blake3", self.artifact_blake3.as_str());
         w.field_str("claim_id", self.claim_id.as_str());
         w.field_str("signature_kind", self.signature_kind.as_str());
-        self.lms_signature.write_json_field("lms_signature", w);
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json_field(&self, key: &str, w: &mut JsonWriter) {
-        w.field_begin_obj(key);
-        self.write_json_fields(w);
-        w.end_obj();
+        w.field_obj("lms_signature", &self.lms_signature);
     }
 }
 

@@ -1,6 +1,6 @@
 use crate::strict_json::{DecodeObj, DecodeObjError};
 use alloc::{borrow::ToOwned, string::String};
-use noble_verify_core::ports::JsonWriter;
+use noble_verify_core::ports::{JsonRender, JsonWriter};
 use noble_verify_core::pqc_lms as c;
 pub use noble_verify_core::pqc_lms::*;
 #[cfg(verus_keep_ghost)]
@@ -49,8 +49,15 @@ impl UntrustedLmsDossierApproval {
         })
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json(&self, w: &mut JsonWriter) {
-        w.begin_obj();
+    pub fn to_json_string(&self) -> String {
+        JsonWriter::render_obj(self, false)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for UntrustedLmsDossierApproval {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str("schema", self.schema.as_str());
         w.field_str("dossier_blake3", self.dossier_blake3.as_str());
         w.field_str("spec_id", self.spec_id.as_str());
@@ -60,13 +67,6 @@ impl UntrustedLmsDossierApproval {
         w.field_str("approved_at_utc", self.approved_at_utc.as_str());
         w.field_str("signature_kind", self.signature_kind.as_str());
         w.field_str("lms_signature_hex", self.lms_signature_hex.as_str());
-        w.end_obj();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn to_json_string(&self) -> String {
-        let mut w = JsonWriter::new(false);
-        self.write_json(&mut w);
-        w.finish()
     }
 }
 
@@ -138,38 +138,24 @@ impl VerifiedLmsSignature {
         self.signature_blake3.as_str()
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json(&self, w: &mut JsonWriter) {
-        w.begin_obj();
-        w.field_str("algorithm", self.algorithm.as_str());
-        w.field_u64("lms_type", self.lms_type as u64);
-        w.field_u64("lmots_type", self.lmots_type as u64);
-        w.field_u64("leaf_index_q", self.leaf_index_q as u64);
-        w.field_str("tree_i_hex", self.tree_i_hex.as_str());
-        w.field_str("root_hex", self.root_hex.as_str());
-        w.field_str("pubkey_blake3", self.pubkey_blake3.as_str());
-        w.field_str("message_blake3", self.message_blake3.as_str());
-        w.field_str("signature_blake3", self.signature_blake3.as_str());
-        w.end_obj();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json_field(&self, key: &str, w: &mut JsonWriter) {
-        w.field_begin_obj(key);
-        w.field_str("algorithm", self.algorithm.as_str());
-        w.field_u64("lms_type", self.lms_type as u64);
-        w.field_u64("lmots_type", self.lmots_type as u64);
-        w.field_u64("leaf_index_q", self.leaf_index_q as u64);
-        w.field_str("tree_i_hex", self.tree_i_hex.as_str());
-        w.field_str("root_hex", self.root_hex.as_str());
-        w.field_str("pubkey_blake3", self.pubkey_blake3.as_str());
-        w.field_str("message_blake3", self.message_blake3.as_str());
-        w.field_str("signature_blake3", self.signature_blake3.as_str());
-        w.end_obj();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn to_json_string(&self) -> String {
-        let mut w = JsonWriter::new(false);
-        self.write_json(&mut w);
-        w.finish()
+        JsonWriter::render_obj(self, false)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for VerifiedLmsSignature {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_json_fields(&self, w: &mut JsonWriter) {
+        w.field_str("algorithm", self.algorithm.as_str());
+        w.field_u64("lms_type", self.lms_type as u64);
+        w.field_u64("lmots_type", self.lmots_type as u64);
+        w.field_u64("leaf_index_q", self.leaf_index_q as u64);
+        w.field_str("tree_i_hex", self.tree_i_hex.as_str());
+        w.field_str("root_hex", self.root_hex.as_str());
+        w.field_str("pubkey_blake3", self.pubkey_blake3.as_str());
+        w.field_str("message_blake3", self.message_blake3.as_str());
+        w.field_str("signature_blake3", self.signature_blake3.as_str());
     }
 }
 
@@ -247,8 +233,15 @@ impl VerifiedHssAudit {
         &self.level1_verification
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json(&self, w: &mut JsonWriter) {
-        w.begin_obj();
+    pub fn to_json_string(&self) -> String {
+        JsonWriter::render_obj(self, false)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for VerifiedHssAudit {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str("algorithm", self.algorithm.as_str());
         w.field_u64("levels", self.levels as u64);
         w.field_str(
@@ -264,17 +257,8 @@ impl VerifiedHssAudit {
         w.field_str("child_pubkey_blake3", self.child_pubkey_blake3.as_str());
         w.field_str("message_blake3", self.message_blake3.as_str());
         w.field_str("signature_blake3", self.signature_blake3.as_str());
-        self.level0_verification
-            .write_json_field("level0_verification", w);
-        self.level1_verification
-            .write_json_field("level1_verification", w);
-        w.end_obj();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn to_json_string(&self) -> String {
-        let mut w = JsonWriter::new(false);
-        self.write_json(&mut w);
-        w.finish()
+        w.field_obj("level0_verification", &self.level0_verification);
+        w.field_obj("level1_verification", &self.level1_verification);
     }
 }
 

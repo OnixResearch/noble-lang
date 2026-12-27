@@ -9,7 +9,7 @@ use alloc::{borrow::ToOwned, string::String, vec::Vec};
 use noble_pcc_elf_core::tcb_parsers::pcc_claim_spec_core::spec_api::*;
 pub use noble_pcc_elf_core::tcb_parsers::pcc_claim_spec_core::spec_pub::*;
 pub use noble_ssa_ast::SwImportId;
-use noble_verify_core::ports::JsonWriter;
+use noble_verify_core::ports::{JsonRender, JsonWriter};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -75,9 +75,12 @@ impl HardeningPolicy {
             require_w_xor_x: obj.bool_val("require_w_xor_x")?,
         })
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for HardeningPolicy {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json_field(&self, key: &str, w: &mut JsonWriter) {
-        w.field_begin_obj(key);
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_bool("require_pku_no_wrpkru", self.require_pku_no_wrpkru);
         w.field_bool("require_constant_time", self.require_constant_time);
         w.field_bool(
@@ -86,7 +89,6 @@ impl HardeningPolicy {
         );
         w.field_bool("require_spectre_v1_slh", self.require_spectre_v1_slh);
         w.field_bool("require_w_xor_x", self.require_w_xor_x);
-        w.end_obj();
     }
 }
 
@@ -108,20 +110,14 @@ impl ManifestDisplayMetadata {
             notes: obj.opt_string("notes")?,
         })
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for ManifestDisplayMetadata {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json_field(&self, key: &str, w: &mut JsonWriter) {
-        w.field_begin_obj(key);
-        let l = match &self.label {
-            Some(s) => Some(s.as_str()),
-            None => None,
-        };
-        let n = match &self.notes {
-            Some(s) => Some(s.as_str()),
-            None => None,
-        };
-        w.field_opt_str("label", l, false);
-        w.field_opt_str("notes", n, false);
-        w.end_obj();
+    fn write_json_fields(&self, w: &mut JsonWriter) {
+        w.field_opt_string("label", &self.label, false);
+        w.field_opt_string("notes", &self.notes, false);
     }
 }
 
@@ -191,8 +187,19 @@ impl UntrustedSpecProfileManifest {
         })
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json(&self, w: &mut JsonWriter) {
-        w.begin_obj();
+    pub fn to_json_string(&self) -> String {
+        JsonWriter::render_obj(self, false)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn to_json_string_pretty(&self) -> String {
+        JsonWriter::render_obj(self, true)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for UntrustedSpecProfileManifest {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str("schema", self.schema.as_str());
         w.field_str("spec_id", self.spec_id.as_str());
         w.field_str("contract_id", self.contract_id.as_str());
@@ -208,28 +215,11 @@ impl UntrustedSpecProfileManifest {
         w.field_str_slice("allowed_sw_imports", self.allowed_sw_imports.as_slice());
         w.field_u64("max_stack_bytes", self.max_stack_bytes);
         w.field_u64("max_unverified_rx_bytes", self.max_unverified_rx_bytes);
-        self.hardening_policy
-            .write_json_field("hardening_policy", w);
+        w.field_obj("hardening_policy", &self.hardening_policy);
         w.field_str("manifest_blake3", self.manifest_blake3.as_str());
         w.field_str("signature_kind", self.signature_kind.as_str());
         w.field_str("lms_signature_hex", self.lms_signature_hex.as_str());
-        match &self.display_metadata {
-            Some(dm) => dm.write_json_field("display_metadata", w),
-            None => w.field_null("display_metadata"),
-        }
-        w.end_obj();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn to_json_string(&self) -> String {
-        let mut w = JsonWriter::new(false);
-        self.write_json(&mut w);
-        w.finish()
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn to_json_string_pretty(&self) -> String {
-        let mut w = JsonWriter::new(true);
-        self.write_json(&mut w);
-        w.finish()
+        w.field_opt_obj("display_metadata", self.display_metadata.as_ref(), false);
     }
 }
 
@@ -383,8 +373,19 @@ impl VerifiedSpecProfileManifest {
         &self.manifest_blake3_bytes
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json(&self, w: &mut JsonWriter) {
-        w.begin_obj();
+    pub fn to_json_string(&self) -> String {
+        JsonWriter::render_obj(self, false)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn to_json_string_pretty(&self) -> String {
+        JsonWriter::render_obj(self, true)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for VerifiedSpecProfileManifest {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str("schema", self.schema.as_str());
         w.field_str("manifest_blake3", self.manifest_blake3.as_str());
         w.field_str("spec_id", hex32(&self.i.spec_id).as_str());
@@ -409,22 +410,8 @@ impl VerifiedSpecProfileManifest {
         w.end_arr();
         w.field_u64("max_stack_bytes", self.max_stack_bytes);
         w.field_u64("max_unverified_rx_bytes", self.max_unverified_rx_bytes);
-        self.hardening_policy
-            .write_json_field("hardening_policy", w);
-        self.lms_signature.write_json_field("lms_signature", w);
-        w.end_obj();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn to_json_string(&self) -> String {
-        let mut w = JsonWriter::new(false);
-        self.write_json(&mut w);
-        w.finish()
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn to_json_string_pretty(&self) -> String {
-        let mut w = JsonWriter::new(true);
-        self.write_json(&mut w);
-        w.finish()
+        w.field_obj("hardening_policy", &self.hardening_policy);
+        w.field_obj("lms_signature", &self.lms_signature);
     }
 }
 

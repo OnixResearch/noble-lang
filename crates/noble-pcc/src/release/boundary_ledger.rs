@@ -10,7 +10,7 @@ use crate::{
 };
 use alloc::{borrow::ToOwned, string::String, vec::Vec};
 pub use noble_pcc_elf_core::tcb_parsers::pcc_receipt_ledger_core::*;
-use noble_verify_core::ports::JsonWriter;
+use noble_verify_core::ports::{JsonRender, JsonWriter};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -167,15 +167,17 @@ impl FourLayerIdentity {
             ssa_blake3: obj.string("ssa_blake3")?,
         })
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for FourLayerIdentity {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn write_json_field(&self, key: &str, w: &mut JsonWriter) {
-        w.field_begin_obj(key);
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str("spec_id", self.spec_id.as_str());
         w.field_str("contract_id", self.contract_id.as_str());
         w.field_str("abi_id", self.abi_id.as_str());
         w.field_str("artifact_blake3", self.artifact_blake3.as_str());
         w.field_str("ssa_blake3", self.ssa_blake3.as_str());
-        w.end_obj();
     }
 }
 
@@ -202,12 +204,14 @@ impl PinnedAxiomEntry {
             merkle_pin_blake3: obj.string("merkle_pin_blake3")?,
         })
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for PinnedAxiomEntry {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn write_json(&self, w: &mut JsonWriter) {
-        w.begin_obj();
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str("axiom", self.axiom_name.as_str());
         w.field_str("merkle_pin_blake3", self.merkle_pin_blake3.as_str());
-        w.end_obj();
     }
 }
 
@@ -305,17 +309,18 @@ impl ProvenObligation {
             manifest_blake3: obj.opt_string("manifest_blake3")?,
         })
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for ProvenObligation {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn write_json_field(&self, key: &str, w: &mut JsonWriter) {
-        w.field_begin_obj(key);
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str("claim_id", self.claim_id.as_str());
         w.field_str("subject_kind", self.subject_kind.as_str());
         w.field_str("target_theorem", self.target_theorem.as_str());
         w.field_str("trust_model", self.trust_model.as_str());
         w.field_str("verification_depth", self.verification_depth.as_str());
-        if let Some(sa) = &self.statement_authority {
-            w.field_str("statement_authority", sa.as_str());
-        }
+        w.field_opt_string("statement_authority", &self.statement_authority, true);
         w.field_u64("nanoda_stack_size_bytes", self.nanoda_stack_size_bytes);
         w.field_bool("con_ron_passed", self.con_ron_passed);
         w.field_bool(
@@ -324,12 +329,7 @@ impl ProvenObligation {
         );
         w.field_bool("preflight_checked", self.preflight_checked);
         w.field_str("receipt_blake3", self.receipt_blake3.as_str());
-        let mb = match &self.manifest_blake3 {
-            Some(s) => Some(s.as_str()),
-            None => None,
-        };
-        w.field_opt_str("manifest_blake3", mb, false);
-        w.end_obj();
+        w.field_opt_string("manifest_blake3", &self.manifest_blake3, false);
     }
 }
 
@@ -394,9 +394,12 @@ impl VermilionCoreBoundarySummary {
             audited_verified_obligations: obj.u64("audited_verified_obligations")?,
         })
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for VermilionCoreBoundarySummary {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json_field(&self, key: &str, w: &mut JsonWriter) {
-        w.field_begin_obj(key);
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str("status", self.status.as_str());
         w.field_bool(
             "all_target_modules_fully_verified",
@@ -424,7 +427,6 @@ impl VermilionCoreBoundarySummary {
             "audited_verified_obligations",
             self.audited_verified_obligations,
         );
-        w.end_obj();
     }
 }
 
@@ -466,9 +468,12 @@ impl ResidualTcbDisclosure {
             residual_assumptions: obj.str_vec("residual_assumptions")?,
         })
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for ResidualTcbDisclosure {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn write_json_field(&self, key: &str, w: &mut JsonWriter) {
-        w.field_begin_obj(key);
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_u64("unverified_text_bytes", self.unverified_text_bytes);
         w.field_str_slice("isa_required", self.isa_required.as_slice());
         w.field_str_slice(
@@ -476,7 +481,6 @@ impl ResidualTcbDisclosure {
             self.vermilion_core_zero_smt_discharge_modules.as_slice(),
         );
         w.field_str_slice("residual_assumptions", self.residual_assumptions.as_slice());
-        w.end_obj();
     }
 }
 
@@ -624,20 +628,13 @@ impl BoundaryLedgerBody {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str("schema", self.schema.as_str());
-        self.identity.write_json_field("identity", w);
+        w.field_obj("identity", &self.identity);
         w.field_str("verification_tier", self.verification_tier.as_str());
-        self.proven.write_json_field("proven", w);
-        w.field_begin_arr("permitted_axioms");
-        let mut i: usize = 0;
-        #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= self.permitted_axioms@.len(), decreases self.permitted_axioms@.len() - i))]
-        while i < self.permitted_axioms.len() {
-            self.permitted_axioms[i].write_json(w);
-            i = i + 1;
-        }
-        w.end_arr();
+        w.field_obj("proven", &self.proven);
+        w.field_obj_slice("permitted_axioms", self.permitted_axioms.as_slice());
         w.field_str_slice("declared_axioms", self.declared_axioms.as_slice());
-        self.vermilion_core.write_json_field("vermilion_core", w);
-        self.residual_tcb.write_json_field("residual_tcb", w);
+        w.field_obj("vermilion_core", &self.vermilion_core);
+        w.field_obj("residual_tcb", &self.residual_tcb);
         w.field_str("ledger_blake3", self.ledger_blake3.as_str());
     }
 }
@@ -849,22 +846,12 @@ impl BoundaryAuditLedger {
         self.body.ledger_blake3.as_str()
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json(&self, w: &mut JsonWriter) {
-        w.begin_obj();
-        self.body.write_json_fields(w);
-        w.end_obj();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn to_json_string(&self) -> String {
-        let mut w = JsonWriter::new(false);
-        self.write_json(&mut w);
-        w.finish()
+        JsonWriter::render_obj(self, false)
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn to_json_string_pretty(&self) -> String {
-        let mut w = JsonWriter::new(true);
-        self.write_json(&mut w);
-        w.finish()
+        JsonWriter::render_obj(self, true)
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn from_claim_bound(
@@ -1108,6 +1095,14 @@ pub struct OfflineBoundaryAuditReport {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for BoundaryAuditLedger {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_json_fields(&self, w: &mut JsonWriter) {
+        self.body.write_json_fields(w);
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl OfflineBoundaryAuditReport {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub const fn schema(&self) -> &'static str {
@@ -1146,8 +1141,15 @@ impl OfflineBoundaryAuditReport {
         self.vermilion_core.as_ref()
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json(&self, w: &mut JsonWriter) {
-        w.begin_obj();
+    pub fn to_json_string_pretty(&self) -> String {
+        JsonWriter::render_obj(self, true)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for OfflineBoundaryAuditReport {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str("schema", self.schema);
         w.field_str("status", self.status);
         w.field_str("note", self.note);
@@ -1170,26 +1172,9 @@ impl OfflineBoundaryAuditReport {
             "con_ron_declarations_checked",
             self.con_ron_declarations_checked,
         );
-        w.field_begin_arr("permitted_axioms");
-        let mut i: usize = 0;
-        #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= self.permitted_axioms@.len(), decreases self.permitted_axioms@.len() - i))]
-        while i < self.permitted_axioms.len() {
-            self.permitted_axioms[i].write_json(w);
-            i = i + 1;
-        }
-        w.end_arr();
+        w.field_obj_slice("permitted_axioms", self.permitted_axioms.as_slice());
         w.field_str_slice("declared_axioms", self.declared_axioms.as_slice());
-        match &self.vermilion_core {
-            Some(vc) => vc.write_json_field("vermilion_core", w),
-            None => w.field_null("vermilion_core"),
-        }
-        w.end_obj();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn to_json_string_pretty(&self) -> String {
-        let mut w = JsonWriter::new(true);
-        self.write_json(&mut w);
-        w.finish()
+        w.field_opt_obj("vermilion_core", self.vermilion_core.as_ref(), false);
     }
 }
 

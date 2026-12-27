@@ -252,7 +252,7 @@ fn rlms<P: HostIoPort>(io: &P, env: &LmsEnv) -> Er<String> {
                 Ok(v) => v,
                 Err(err) => return Err(cerr(err.code, err.message)),
             };
-            vs.write_json_field("lms_signature", &mut jw);
+            jw.field_obj("lms_signature", &vs);
         }
         VerifyLmsEnvelopeKind::Approval => {
             let ap = match UntrustedLmsDossierApproval::from_json_obj(obj) {
@@ -280,7 +280,7 @@ fn rlms<P: HostIoPort>(io: &P, env: &LmsEnv) -> Er<String> {
                 Ok(v) => v,
                 Err(err) => return Err(Pe::new(err.code, err.message)),
             };
-            va.write_json_field("approval", &mut jw);
+            jw.field_obj("approval", &va);
         }
         VerifyLmsEnvelopeKind::Receipt => {
             let e = match UntrustedLmsSignedReceiptEnvelope::from_json_obj(obj) {
@@ -318,7 +318,7 @@ fn rlms<P: HostIoPort>(io: &P, env: &LmsEnv) -> Er<String> {
                 None => None,
             };
             jw.field_opt_str("statement_authority", sa_opt, false);
-            v.write_json_field("receipt_signature", &mut jw);
+            jw.field_obj("receipt_signature", &v);
         }
     }
     jw.end_obj();

@@ -9,7 +9,7 @@ use noble_pcc_elf_core::{
         self as tlc, LoaderElfMode as M, ToolchainLoaderError as Tle,
     },
 };
-use noble_verify_core::ports::JsonWriter;
+use noble_verify_core::ports::{JsonRender, JsonWriter};
 pub use tlc::loader_consts::*;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -126,7 +126,15 @@ impl VerifiedLmsDossierApproval {
         &self.lms_signature
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json_fields(&self, w: &mut JsonWriter) {
+    pub fn to_json_string(&self) -> String {
+        JsonWriter::render_obj(self, false)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for VerifiedLmsDossierApproval {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str("dossier_blake3", self.dossier_blake3.as_str());
         w.field_str("spec_id", self.spec_id.as_str());
         w.field_str("contract_id", self.contract_id.as_str());
@@ -134,21 +142,7 @@ impl VerifiedLmsDossierApproval {
         w.field_str("approved_by", self.approved_by.as_str());
         w.field_str("approved_at_utc", self.approved_at_utc.as_str());
         w.field_str("signature_kind", self.signature_kind.as_str());
-        self.lms_signature.write_json_field("lms_signature", w);
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json_field(&self, key: &str, w: &mut JsonWriter) {
-        w.field_begin_obj(key);
-        self.write_json_fields(w);
-        w.end_obj();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn to_json_string(&self) -> String {
-        let mut w = JsonWriter::new(false);
-        w.begin_obj();
-        self.write_json_fields(&mut w);
-        w.end_obj();
-        w.finish()
+        w.field_obj("lms_signature", &self.lms_signature);
     }
 }
 

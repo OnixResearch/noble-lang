@@ -5,7 +5,7 @@ pub use noble_pcc_elf_core::tcb_parsers::pcc_report_custody_core::rpt_pub::*;
 use noble_ssa_ast::{bytes_to_hex as hex, PccElfError as Pe};
 use noble_verify_core::{
     option_b_dag::decode_utf8_string,
-    ports::{HostIoError, HostIoPort, JsonWriter},
+    ports::{HostIoError, HostIoPort, JsonRender, JsonWriter},
     witness_envelope::mini_json::parse_strict_json,
 };
 #[cfg(verus_keep_ghost)]
@@ -92,8 +92,15 @@ pub struct StaticPvhEntryReport {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl StaticPvhEntryReport {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json(&self, w: &mut JsonWriter) {
-        w.begin_obj();
+    pub fn to_json_string_pretty(&self) -> String {
+        JsonWriter::render_obj(self, true)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for StaticPvhEntryReport {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str("schema", self.schema.as_str());
         w.field_str("status", self.status.as_str());
         w.field_str("image_blake3", self.image_blake3.as_str());
@@ -105,13 +112,6 @@ impl StaticPvhEntryReport {
         w.field_u64("vaddr", self.vaddr);
         w.field_u64("file_offset", self.file_offset);
         w.field_u64("len", self.len);
-        w.end_obj();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn to_json_string_pretty(&self) -> String {
-        let mut w = JsonWriter::new(true);
-        self.write_json(&mut w);
-        w.finish()
     }
 }
 
@@ -142,10 +142,9 @@ pub struct JoinedKernelClaimSummary {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-impl JoinedKernelClaimSummary {
+impl JsonRender for JoinedKernelClaimSummary {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn write_json(&self, w: &mut JsonWriter) {
-        w.begin_obj();
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str(
             "source_property_claim_id",
             self.source_property_claim_id.as_str(),
@@ -170,7 +169,6 @@ impl JoinedKernelClaimSummary {
         );
         w.field_str("composition_theorem", self.composition_theorem.as_str());
         w.field_str("provenance", self.provenance.as_str());
-        w.end_obj();
     }
 }
 
@@ -194,8 +192,15 @@ pub struct ReleaseClaimBundleReport {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ReleaseClaimBundleReport {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn write_json(&self, w: &mut JsonWriter) {
-        w.begin_obj();
+    pub fn to_json_string_pretty(&self) -> String {
+        JsonWriter::render_obj(self, true)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl JsonRender for ReleaseClaimBundleReport {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn write_json_fields(&self, w: &mut JsonWriter) {
         w.field_str("schema", self.schema.as_str());
         w.field_str("status", self.status.as_str());
         w.field_str("provenance", self.provenance.as_str());
@@ -207,21 +212,7 @@ impl ReleaseClaimBundleReport {
         w.field_usize("byte_refinement_count", self.byte_refinement_count);
         w.field_usize("image_composition_count", self.image_composition_count);
         w.field_usize("observed_run_count", self.observed_run_count);
-        w.field_begin_arr("joined_kernels");
-        let mut i: usize = 0;
-        #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= self.joined_kernels@.len(), decreases self.joined_kernels@.len() - i))]
-        while i < self.joined_kernels.len() {
-            self.joined_kernels[i].write_json(w);
-            i = i + 1;
-        }
-        w.end_arr();
-        w.end_obj();
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn to_json_string_pretty(&self) -> String {
-        let mut w = JsonWriter::new(true);
-        self.write_json(&mut w);
-        w.finish()
+        w.field_obj_slice("joined_kernels", self.joined_kernels.as_slice());
     }
 }
 
