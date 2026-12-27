@@ -33,13 +33,15 @@ pub use flat_ssa_dag::{
     FlatDagArena, FlatDagError, FlatDagNode, FlatWritableTableExtent, ReconstructedStoreWorldProg,
     E_FLAT_DAG_CAPACITY_EXCEEDED, E_FLAT_DAG_CYCLE, E_FLAT_DAG_DIGEST_MISMATCH,
     E_FLAT_DAG_DUPLICATE_NODE, E_FLAT_DAG_EMPTY, E_FLAT_DAG_INVALID_TAG, E_FLAT_DAG_MAGIC,
-    E_FLAT_DAG_ROOT_TYPE_MISMATCH, E_FLAT_DAG_TRAILING_BYTES, E_FLAT_DAG_TRUNCATED,
-    E_FLAT_DAG_VERSION, FLAT_DAG_NODE_DOMAIN, FLAT_DAG_WIRE_MAGIC, MAX_FLAT_DAG_ARITY,
-    MAX_FLAT_DAG_BYTES, MAX_FLAT_DAG_DEPTH, MAX_FLAT_DAG_NODES, MAX_FLAT_DAG_STRING_BYTES,
-    MAX_FLAT_DAG_TREE_NODES,
+    E_FLAT_DAG_NON_CANONICAL_ORDER, E_FLAT_DAG_ROOT_TYPE_MISMATCH, E_FLAT_DAG_TRAILING_BYTES,
+    E_FLAT_DAG_TRUNCATED, E_FLAT_DAG_VERSION, FLAT_DAG_NODE_DOMAIN, FLAT_DAG_WIRE_MAGIC,
+    MAX_FLAT_DAG_ARITY, MAX_FLAT_DAG_BYTES, MAX_FLAT_DAG_DEPTH, MAX_FLAT_DAG_LIFT_BYTES,
+    MAX_FLAT_DAG_NODES, MAX_FLAT_DAG_STRING_BYTES, MAX_FLAT_DAG_SW_CF_DEPTH,
+    MAX_FLAT_DAG_SW_TREE_DEPTH, MAX_FLAT_DAG_TREE_NODES,
 };
 pub use noble_pcc_elf_core::ouroboros_binding_core;
 pub use noble_pcc_elf_core::tcb_parsers::reflective_promotion_core;
+pub use noble_ssa_ast;
 pub use npkg_recipe::{
     diff_npkg_provenance, evaluate_npkg_upgrade_gate, NpkgCompactWitnessKind,
     NpkgCompactWitnessTrustRole, NpkgCompactWitnessV1, NpkgRecipeError, NpkgRecipeProvenanceV1,

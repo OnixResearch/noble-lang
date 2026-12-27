@@ -1962,6 +1962,11 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
         code: "E0451",
         min: 3,
     },
+    CompileFailProof {
+        file: "crates/noble-store-core/src/flat_dag_store.rs",
+        code: "E0451",
+        min: 1,
+    },
 ];
 
 /// Proof/permit types and the ONLY functions allowed to build each with a struct literal.

@@ -24,6 +24,7 @@ extern crate alloc;
 
 pub mod bao_stream;
 pub mod core;
+pub mod flat_dag_store;
 pub mod mantle_compat;
 pub mod nsto_dag_linker;
 pub mod nsto_subtype_edges;
@@ -32,6 +33,12 @@ pub mod proof_commit_store;
 pub mod reflective_ablation;
 pub mod spec_market;
 pub mod storage_port;
+
+pub use flat_dag_store::{
+    get_flat_dag, get_refined_type_dag, get_store_world_prog_dag, put_flat_dag,
+    put_refined_type_dag, put_store_world_prog_dag, StoredFlatDagReceipt,
+    E_FLAT_DAG_BLOB_NOT_FOUND, E_FLAT_DAG_ROOT_MISMATCH,
+};
 
 pub use ouroboros_store::{
     FourWayParityDigests, GenesisAnchor, OuroborosCanonicalNodeSpec, OuroborosDagSnapshot,
