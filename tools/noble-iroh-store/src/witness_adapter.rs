@@ -358,25 +358,28 @@ fn run_bounded_subprocess(
         .saturating_add(SUBPROCESS_POLL_INTERVAL_MS.saturating_sub(1))
         / SUBPROCESS_POLL_INTERVAL_MS;
     let mut polls_elapsed = 0u64;
+    let abort_child =
+        |child: &mut std::process::Child,
+         out_h: std::thread::JoinHandle<Result<Vec<u8>, String>>,
+         err_h: std::thread::JoinHandle<Result<Vec<u8>, String>>| {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_h.join();
+            let _ = err_h.join();
+        };
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if polls_elapsed >= max_polls {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
+                    abort_child(&mut child, out_handle, err_handle);
                     return Err(SubprocessRunError::TimedOut(effective_timeout_ms));
                 }
                 std::thread::sleep(Duration::from_millis(SUBPROCESS_POLL_INTERVAL_MS));
                 polls_elapsed = polls_elapsed.saturating_add(1);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
+                abort_child(&mut child, out_handle, err_handle);
                 return Err(SubprocessRunError::Io(format!("try_wait failed: {e}")));
             }
         }
@@ -404,24 +407,122 @@ fn run_bounded_subprocess(
     })
 }
 
+fn reject(code: &str, reason: impl Into<String>) -> AdmissionVerdict {
+    AdmissionVerdict::Rejected {
+        code: code.to_string(),
+        reason: reason.into(),
+    }
+}
+
+fn reject_err(code: &str, err: impl std::fmt::Display) -> AdmissionVerdict {
+    reject(code, err.to_string())
+}
+
+fn unwrap_verdict(res: Result<AdmissionVerdict, AdmissionVerdict>) -> AdmissionVerdict {
+    match res {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn parse_blake3_field(raw: &str, code: &str, field: &str) -> Result<Blake3Hex32, AdmissionVerdict> {
+    Blake3Hex32::parse_hex(raw)
+        .map_err(|err| reject(code, format!("invalid {field} `{raw}`: {err}")))
+}
+
+fn parse_ndjson_ref_blake3(
+    raw_ref: &[u8],
+    parse_err_prefix: &str,
+) -> Result<Blake3Hex32, AdmissionVerdict> {
+    reject_duplicate_json_keys(raw_ref).map_err(|e| reject_err("E_OPTB_NDJSON_REF_JSON", e))?;
+    let parsed_ref: OptionBNdjsonRefWire = serde_json::from_slice(raw_ref)
+        .map_err(|e| reject("E_OPTB_NDJSON_REF_JSON", format!("{parse_err_prefix}: {e}")))?;
+    Blake3Hex32::parse_hex(&parsed_ref.ndjson_blake3).map_err(|e| {
+        reject(
+            "E_OPTB_NDJSON_REF_HASH",
+            format!("invalid ndjson_blake3: {e}"),
+        )
+    })
+}
+
+fn verify_bundle_identity_triple(
+    spec_raw: &str,
+    contract_raw: &str,
+    abi_raw: &str,
+    bundle: &ImplBundle,
+    label: &str,
+) -> Result<(SpecId, ContractId, AbiId), AdmissionVerdict> {
+    let checked_spec = SpecId::parse_hex(spec_raw).map_err(|e| {
+        reject(
+            "E_WITNESS_SPEC_MISMATCH",
+            format!("invalid {label} spec_id `{spec_raw}`: {e}"),
+        )
+    })?;
+    let checked_contract = ContractId::parse_hex(contract_raw).map_err(|e| {
+        reject(
+            "E_WITNESS_CONTRACT_MISMATCH",
+            format!("invalid {label} contract_id `{contract_raw}`: {e}"),
+        )
+    })?;
+    let checked_abi = AbiId::parse_hex(abi_raw).map_err(|e| {
+        reject(
+            "E_WITNESS_ABI_MISMATCH",
+            format!("invalid {label} abi_id `{abi_raw}`: {e}"),
+        )
+    })?;
+    if &checked_spec != bundle.spec_id() {
+        return Err(reject(
+            "E_WITNESS_SPEC_MISMATCH",
+            format!("{label} spec_id != bundle spec_id"),
+        ));
+    }
+    if &checked_contract != bundle.contract_id() {
+        return Err(reject(
+            "E_WITNESS_CONTRACT_MISMATCH",
+            format!("{label} contract_id != bundle contract_id"),
+        ));
+    }
+    if &checked_abi != bundle.abi_id() {
+        return Err(reject(
+            "E_WITNESS_ABI_MISMATCH",
+            format!("{label} abi_id != bundle abi_id"),
+        ));
+    }
+    Ok((checked_spec, checked_contract, checked_abi))
+}
+
+fn read_staged_source_file(
+    path: &Path,
+    max_bytes: usize,
+    symlink_code: &str,
+    read_code: &str,
+    label: &str,
+) -> Result<Vec<u8>, AdmissionVerdict> {
+    read_regular_file_nofollow(path, max_bytes).map_err(|err| match err {
+        ReadRegularFileError::SymlinkAttack(msg) => reject(symlink_code, msg),
+        ReadRegularFileError::Other => reject(
+            read_code,
+            format!("failed reading {label} `{}`", path.display()),
+        ),
+    })
+}
+
 fn reject_subprocess_error(err: SubprocessRunError, label: &str) -> AdmissionVerdict {
     match err {
-        SubprocessRunError::Spawn(msg) => AdmissionVerdict::Rejected {
-            code: "E_WITNESS_SPAWN".to_string(),
-            reason: format!("failed invoking {label}: {msg}"),
-        },
-        SubprocessRunError::TimedOut(ms) => AdmissionVerdict::Rejected {
-            code: "E_WITNESS_TIMEOUT".to_string(),
-            reason: format!("{label} exceeded wall-clock timeout ({ms} ms)"),
-        },
-        SubprocessRunError::OutputTooLarge { actual, max } => AdmissionVerdict::Rejected {
-            code: "E_WITNESS_OUTPUT_TOO_LARGE".to_string(),
-            reason: format!("{label} stdout exceeded cap ({actual} > {max} bytes)"),
-        },
-        SubprocessRunError::Io(msg) => AdmissionVerdict::Rejected {
-            code: "E_WITNESS_IO".to_string(),
-            reason: format!("{label} subprocess I/O failed: {msg}"),
-        },
+        SubprocessRunError::Spawn(msg) => {
+            reject("E_WITNESS_SPAWN", format!("failed invoking {label}: {msg}"))
+        }
+        SubprocessRunError::TimedOut(ms) => reject(
+            "E_WITNESS_TIMEOUT",
+            format!("{label} exceeded wall-clock timeout ({ms} ms)"),
+        ),
+        SubprocessRunError::OutputTooLarge { actual, max } => reject(
+            "E_WITNESS_OUTPUT_TOO_LARGE",
+            format!("{label} stdout exceeded cap ({actual} > {max} bytes)"),
+        ),
+        SubprocessRunError::Io(msg) => reject(
+            "E_WITNESS_IO",
+            format!("{label} subprocess I/O failed: {msg}"),
+        ),
     }
 }
 
@@ -624,6 +725,12 @@ struct AdapterAuthorizationInput<'a> {
 }
 
 fn authorize_adapter_evidence(input: AdapterAuthorizationInput<'_>) -> AdmissionVerdict {
+    unwrap_verdict(authorize_adapter_evidence_inner(input))
+}
+
+fn authorize_adapter_evidence_inner(
+    input: AdapterAuthorizationInput<'_>,
+) -> Result<AdmissionVerdict, AdmissionVerdict> {
     let AdapterAuthorizationInput {
         bundle,
         policy,
@@ -648,141 +755,88 @@ fn authorize_adapter_evidence(input: AdapterAuthorizationInput<'_>) -> Admission
     } = input;
 
     if required_isa != bundle.isa_required() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_ISA_MISMATCH".to_string(),
-            reason: format!(
+        return Err(reject(
+            "E_WITNESS_ISA_MISMATCH",
+            format!(
                 "checker isa_required `{}` != bundle isa_required `{}`",
                 required_isa.as_str(),
                 bundle.isa_required().as_str()
             ),
-        };
+        ));
     }
 
     if !execution_model.is_model_only() && !is_valid_exec_fn_for_model(&execution_model, &exec_fn) {
-        return AdmissionVerdict::Rejected {
-            code: E_STORE_EXEC_FN_MISMATCH.to_string(),
-            reason: format!(
+        return Err(reject(
+            E_STORE_EXEC_FN_MISMATCH,
+            format!(
                 "exec_fn `{exec_fn}` disagrees with execution model `{}`",
                 execution_model.label()
             ),
-        };
+        ));
     }
 
-    let peak_stack_binding = match PeakStackBinding::new(peak_stack_fn_name, proven_stack_bytes) {
-        Ok(b) => b,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: E_STORE_ZERO_PEAK_STACK_FN.to_string(),
-                reason: e.to_string(),
-            };
-        }
-    };
+    let peak_stack_binding = PeakStackBinding::new(peak_stack_fn_name, proven_stack_bytes)
+        .map_err(|e| reject_err(E_STORE_ZERO_PEAK_STACK_FN, e))?;
 
     if bundle.claimed_stack_bytes() < proven_stack_bytes {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_STACK_CLAIM_BELOW_PROVEN".to_string(),
-            reason: format!(
+        return Err(reject(
+            "E_WITNESS_STACK_CLAIM_BELOW_PROVEN",
+            format!(
                 "bundle claimed_stack_bytes ({}) is below proven stack bound ({proven_stack_bytes})",
                 bundle.claimed_stack_bytes()
             ),
-        };
+        ));
     }
 
     if let Some(ref sb) = proven_step_bound {
-        match eval_bound_at_domain_min(sb) {
-            Ok(min_steps) => {
-                if bundle.claimed_step_bound() < min_steps {
-                    return AdmissionVerdict::Rejected {
-                        code: E_STORE_CLAIM_BELOW_PROVEN.to_string(),
-                        reason: format!(
-                            "bundle claimed_step_bound ({}) is below proven step bound ({min_steps})",
-                            bundle.claimed_step_bound()
-                        ),
-                    };
-                }
-            }
-            Err(e) => {
-                return AdmissionVerdict::Rejected {
-                    code: E_STORE_CLAIM_BELOW_PROVEN.to_string(),
-                    reason: e.to_string(),
-                };
-            }
+        let min_steps =
+            eval_bound_at_domain_min(sb).map_err(|e| reject_err(E_STORE_CLAIM_BELOW_PROVEN, e))?;
+        if bundle.claimed_step_bound() < min_steps {
+            return Err(reject(
+                E_STORE_CLAIM_BELOW_PROVEN,
+                format!(
+                    "bundle claimed_step_bound ({}) is below proven step bound ({min_steps})",
+                    bundle.claimed_step_bound()
+                ),
+            ));
         }
     }
 
-    let const_dom = match InputDomain::new("adapter_stack_const", BTreeMap::new()) {
-        Ok(d) => d,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: e.code.to_string(),
-                reason: e.message,
-            };
-        }
-    };
-    let stack_bound = match ProvenBound::new(
+    let const_dom = InputDomain::new("adapter_stack_const", BTreeMap::new())
+        .map_err(|e| reject(e.code, e.message))?;
+    let stack_bound = ProvenBound::new(
         ResourceUnit::StackBytes,
         const_dom,
         BoundExpr::Const(proven_stack_bytes),
         execution_model.clone(),
         AccountingRule::StaticPeakStackBytes,
         "NobleAdapter.static_peak_stack_bound",
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: e.code.to_string(),
-                reason: e.message,
-            };
-        }
-    };
+    )
+    .map_err(|e| reject(e.code, e.message))?;
 
-    let authority = match mint_adapter_authority(policy, statement_blake3) {
-        Ok(tok) => tok,
-        Err(rejected) => return rejected,
-    };
+    let authority = mint_adapter_authority(policy, statement_blake3)?;
 
     let mk_thm = |name: &str| {
-        TheoremRef::new("NobleWitnessAdapter", name, statement_blake3)
-            .map_err(|e| (e.code.to_string(), e.message))
+        TheoremRef::new("NobleWitnessAdapter", name, statement_blake3).map_err(|_| {
+            reject(
+                "E_THEOREM_REF_INVALID",
+                "failed constructing TheoremRef from non-zero statement digest",
+            )
+        })
     };
 
-    let (t_entry, t_ret, t_out, t_pres, t_frame, t_ss, t_rs, t_rd, t_spec, t_term, t_acc, t_abi) =
-        match (
-            mk_thm("entry_nonvacuous"),
-            mk_thm("return_value"),
-            mk_thm("output_bytes"),
-            mk_thm("preservation"),
-            mk_thm("private_frame"),
-            mk_thm("stack_safety"),
-            mk_thm("return_slot"),
-            mk_thm("region_disjoint"),
-            mk_thm("spec_agreement"),
-            mk_thm("termination"),
-            mk_thm("access_safety"),
-            mk_thm("abi_restoration"),
-        ) {
-            (
-                Ok(a),
-                Ok(b),
-                Ok(c),
-                Ok(d),
-                Ok(e),
-                Ok(f),
-                Ok(g),
-                Ok(h),
-                Ok(i),
-                Ok(j),
-                Ok(k),
-                Ok(l),
-            ) => (a, b, c, d, e, f, g, h, i, j, k, l),
-            _ => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_THEOREM_REF_INVALID".to_string(),
-                    reason: "failed constructing TheoremRef from non-zero statement digest"
-                        .to_string(),
-                };
-            }
-        };
+    let t_entry = mk_thm("entry_nonvacuous")?;
+    let t_ret = mk_thm("return_value")?;
+    let t_out = mk_thm("output_bytes")?;
+    let t_pres = mk_thm("preservation")?;
+    let t_frame = mk_thm("private_frame")?;
+    let t_ss = mk_thm("stack_safety")?;
+    let t_rs = mk_thm("return_slot")?;
+    let t_rd = mk_thm("region_disjoint")?;
+    let t_spec = mk_thm("spec_agreement")?;
+    let t_term = mk_thm("termination")?;
+    let t_acc = mk_thm("access_safety")?;
+    let t_abi = mk_thm("abi_restoration")?;
 
     let spec_bytes = *spec_id.as_digest().as_bytes();
     let exec_evidence = match proven_step_bound {
@@ -790,7 +844,7 @@ fn authorize_adapter_evidence(input: AdapterAuthorizationInput<'_>) -> Admission
         None => ResourceEvidence::NotEstablished,
     };
 
-    let research_evidence = match ResearchEvidence::new(
+    let research_evidence = ResearchEvidence::new(
         EvidenceIdentities {
             kernel_name: exec_fn.clone(),
             artifact_blake3: *artifact_blake3.as_bytes(),
@@ -831,15 +885,8 @@ fn authorize_adapter_evidence(input: AdapterAuthorizationInput<'_>) -> Admission
             abi_restoration: PropertyStatus::Established(t_abi),
             leakage: None,
         },
-    ) {
-        Ok(ev) => ev,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: e.code.to_string(),
-                reason: e.message,
-            };
-        }
-    };
+    )
+    .map_err(|e| reject(e.code, e.message))?;
 
     let cap = match policy.authorize(&research_evidence, required_profile) {
         Ok(cap) => cap,
@@ -847,21 +894,16 @@ fn authorize_adapter_evidence(input: AdapterAuthorizationInput<'_>) -> Admission
             if err.code == E_ADMISSION_BOUND_REQUIRED
                 || err.code == E_ADMISSION_MODEL_ONLY_NOT_ADMITTED =>
         {
-            return AdmissionVerdict::ResearchOnly {
+            return Ok(AdmissionVerdict::ResearchOnly {
                 code: err.code.to_string(),
                 reason: err.message,
                 evidence: Box::new(research_evidence),
-            };
+            });
         }
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: err.code.to_string(),
-                reason: err.message,
-            };
-        }
+        Err(err) => return Err(reject(err.code, err.message)),
     };
 
-    let callee_binding = match CalleeBindingRecord::new(CalleeBindingParams {
+    let callee_binding = CalleeBindingRecord::new(CalleeBindingParams {
         entry_precondition,
         target_offset,
         callee_bytes_blake3: artifact_blake3,
@@ -869,17 +911,10 @@ fn authorize_adapter_evidence(input: AdapterAuthorizationInput<'_>) -> Admission
         exec_fn,
         peak_stack_fn: peak_stack_binding,
         transitive_deps,
-    }) {
-        Ok(b) => b,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_CALLEE_BINDING".to_string(),
-                reason: e.to_string(),
-            };
-        }
-    };
+    })
+    .map_err(|e| reject_err("E_WITNESS_CALLEE_BINDING", e))?;
 
-    match AdmissionReceipt::from_capability(
+    let receipt = AdmissionReceipt::from_capability(
         &cap,
         CertifiedCheckerMetadata {
             spec_id,
@@ -891,13 +926,10 @@ fn authorize_adapter_evidence(input: AdapterAuthorizationInput<'_>) -> Admission
             callee_binding,
             checker_summary,
         },
-    ) {
-        Ok(receipt) => AdmissionVerdict::Verified(Box::new(receipt)),
-        Err(e) => AdmissionVerdict::Rejected {
-            code: "E_WITNESS_RECEIPT_MINT".to_string(),
-            reason: e.to_string(),
-        },
-    }
+    )
+    .map_err(|e| reject_err("E_WITNESS_RECEIPT_MINT", e))?;
+
+    Ok(AdmissionVerdict::Verified(Box::new(receipt)))
 }
 
 /// Active consumer-owned Option B subprocess verifier handle calling
@@ -981,22 +1013,30 @@ pub fn parse_option_b_certification_output(
     manifest_bytes: &[u8],
     config: &WitnessCheckConfig,
 ) -> AdmissionVerdict {
+    unwrap_verdict(parse_option_b_certification_output_inner(
+        exit_code,
+        stdout,
+        bundle,
+        manifest_bytes,
+        config,
+    ))
+}
+
+fn parse_option_b_certification_output_inner(
+    exit_code: Option<i32>,
+    stdout: &[u8],
+    bundle: &ImplBundle,
+    manifest_bytes: &[u8],
+    config: &WitnessCheckConfig,
+) -> Result<AdmissionVerdict, AdmissionVerdict> {
     if exit_code != Some(0) {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_NONZERO_EXIT".to_string(),
-            reason: format!(
-                "noble-witness-check verify-option-b-export exited with {:?}",
-                exit_code
-            ),
-        };
+        return Err(reject(
+            "E_WITNESS_NONZERO_EXIT",
+            format!("noble-witness-check verify-option-b-export exited with {exit_code:?}"),
+        ));
     }
 
-    if let Err(err) = reject_duplicate_json_keys(stdout) {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_JSON_STRUCTURE".to_string(),
-            reason: err.to_string(),
-        };
-    }
+    reject_duplicate_json_keys(stdout).map_err(|e| reject_err("E_WITNESS_JSON_STRUCTURE", e))?;
 
     // Explicitly intercept and fail-closed on statement-replay output (`statement_replayed`)!
     if let Ok(probe) = serde_json::from_slice::<StatementReplayProbeWire>(stdout) {
@@ -1005,243 +1045,158 @@ pub fn parse_option_b_certification_output(
             || (probe.schema.is_none()
                 && probe.verification_mode.as_deref() == Some("triple_kernel_live_replayed"))
         {
-            return AdmissionVerdict::Rejected {
-                code: E_OPTB_STATEMENT_REPLAY_NOT_ADMITTED.to_string(),
-                reason: "statement-replay output (`statement_replayed`) is diagnostic-only and cannot be admitted".to_string(),
-            };
+            return Err(reject(
+                E_OPTB_STATEMENT_REPLAY_NOT_ADMITTED,
+                "statement-replay output (`statement_replayed`) is diagnostic-only and cannot be admitted",
+            ));
         }
     }
 
-    let parsed = match ReleaseReceiptWireV2::from_json_bytes(stdout) {
-        Ok(v) => v,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_JSON_PARSE".to_string(),
-                reason: format!("failed to parse Option B ReleaseReceipt JSON: {err}"),
-            };
-        }
-    };
+    let parsed = ReleaseReceiptWireV2::from_json_bytes(stdout).map_err(|err| {
+        reject(
+            "E_WITNESS_JSON_PARSE",
+            format!("failed to parse Option B ReleaseReceipt JSON: {err}"),
+        )
+    })?;
 
     if parsed.schema != RELEASE_RECEIPT_SCHEMA_V2 {
-        return AdmissionVerdict::Rejected {
-            code: E_OPTB_STATEMENT_REPLAY_NOT_ADMITTED.to_string(),
-            reason: format!(
+        return Err(reject(
+            E_OPTB_STATEMENT_REPLAY_NOT_ADMITTED,
+            format!(
                 "unexpected Option B receipt schema `{}` (expected `{RELEASE_RECEIPT_SCHEMA_V2}`)",
                 parsed.schema
             ),
-        };
+        ));
     }
 
     if parsed.statement_authority.as_deref() != Some("consumer_generated") {
-        return AdmissionVerdict::Rejected {
-            code: "E_OPTB_NOT_CONSUMER_GENERATED".to_string(),
-            reason: format!(
+        return Err(reject(
+            "E_OPTB_NOT_CONSUMER_GENERATED",
+            format!(
                 "Option B receipt statement_authority `{:?}` is not `consumer_generated`",
                 parsed.statement_authority
             ),
-        };
+        ));
     }
 
     if parsed.trust_model != RELEASE_TRUST_MODEL_V2 {
-        return AdmissionVerdict::Rejected {
-            code: "E_OPTB_UNTRUSTED_MODEL".to_string(),
-            reason: format!(
+        return Err(reject(
+            "E_OPTB_UNTRUSTED_MODEL",
+            format!(
                 "Option B receipt trust_model `{}` != `{RELEASE_TRUST_MODEL_V2}`",
                 parsed.trust_model
             ),
-        };
+        ));
     }
 
     if parsed.nanoda_stack_size_bytes != REQUIRED_NANODA_STACK_BYTES {
-        return AdmissionVerdict::Rejected {
-            code: "E_OPTB_NANODA_STACK_MISMATCH".to_string(),
-            reason: format!(
+        return Err(reject(
+            "E_OPTB_NANODA_STACK_MISMATCH",
+            format!(
                 "nanoda_stack_size_bytes ({}) != required ({REQUIRED_NANODA_STACK_BYTES})",
                 parsed.nanoda_stack_size_bytes
             ),
-        };
+        ));
     }
 
     if parsed.con_ron_declarations_checked == 0 {
-        return AdmissionVerdict::Rejected {
-            code: "E_OPTB_CON_RON_EMPTY".to_string(),
-            reason: "con_ron_declarations_checked must be > 0".to_string(),
-        };
+        return Err(reject(
+            "E_OPTB_CON_RON_EMPTY",
+            "con_ron_declarations_checked must be > 0",
+        ));
     }
 
     for ax in &parsed.axioms {
         if !PERMITTED_LEAN_AXIOMS.contains(&ax.as_str()) {
-            return AdmissionVerdict::Rejected {
-                code: "E_OPTB_FORBIDDEN_AXIOM".to_string(),
-                reason: format!("unpermitted Lean axiom `{ax}` in Option B receipt"),
-            };
+            return Err(reject(
+                "E_OPTB_FORBIDDEN_AXIOM",
+                format!("unpermitted Lean axiom `{ax}` in Option B receipt"),
+            ));
         }
     }
 
     let expected_receipt_b3 = parsed.recompute_receipt_blake3();
     if parsed.receipt_blake3 != expected_receipt_b3 {
-        return AdmissionVerdict::Rejected {
-            code: "E_OPTB_RECEIPT_TAMPERED".to_string(),
-            reason: format!(
+        return Err(reject(
+            "E_OPTB_RECEIPT_TAMPERED",
+            format!(
                 "Option B receipt_blake3 `{}` != recomputed `{expected_receipt_b3}`",
                 parsed.receipt_blake3
             ),
-        };
+        ));
     }
 
-    let verification_depth = match parsed.verification_depth.as_deref() {
-        Some(depth) => depth,
-        None => {
-            return AdmissionVerdict::Rejected {
-                code: "E_OPTB_VERIFICATION_DEPTH".to_string(),
-                reason: "Option B receipt omitted required verification_depth".to_string(),
-            };
-        }
-    };
+    let verification_depth = parsed.verification_depth.as_deref().ok_or_else(|| {
+        reject(
+            "E_OPTB_VERIFICATION_DEPTH",
+            "Option B receipt omitted required verification_depth",
+        )
+    })?;
     let spec_verified = match verification_depth {
         "spec_verified" => true,
         "compilation_verified" => false,
         other => {
-            return AdmissionVerdict::Rejected {
-                code: "E_OPTB_VERIFICATION_DEPTH".to_string(),
-                reason: format!(
+            return Err(reject(
+                "E_OPTB_VERIFICATION_DEPTH",
+                format!(
                     "Option B receipt verification_depth `{other}` is not certified (`compilation_verified` or `spec_verified`)"
                 ),
-            };
+            ));
         }
     };
 
-    let checked_art = match Blake3Hex32::parse_hex(&parsed.artifact_blake3) {
-        Ok(h) => h,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_BAD_ARTIFACT_HASH".to_string(),
-                reason: e.to_string(),
-            };
-        }
-    };
+    let checked_art = Blake3Hex32::parse_hex(&parsed.artifact_blake3)
+        .map_err(|e| reject_err("E_WITNESS_BAD_ARTIFACT_HASH", e))?;
     if &checked_art != bundle.artifact_blake3() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_ARTIFACT_MISMATCH".to_string(),
-            reason: format!(
+        return Err(reject(
+            "E_WITNESS_ARTIFACT_MISMATCH",
+            format!(
                 "Option B receipt artifact_blake3 `{}` != bundle `{}`",
                 checked_art.to_hex(),
                 bundle.artifact_blake3().to_hex()
             ),
-        };
+        ));
     }
 
     let expected_export_b3 = if config.ndjson_export_path.is_some() {
-        let raw_ref = bundle.witness_payload().as_bytes();
-        if let Err(err) = reject_duplicate_json_keys(raw_ref) {
-            return AdmissionVerdict::Rejected {
-                code: "E_OPTB_NDJSON_REF_JSON".to_string(),
-                reason: err.to_string(),
-            };
-        }
-        let parsed_ref: OptionBNdjsonRefWire = match serde_json::from_slice(raw_ref) {
-            Ok(v) => v,
-            Err(err) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_OPTB_NDJSON_REF_JSON".to_string(),
-                    reason: format!("invalid ndjson_blake3 reference in witness_payload: {err}"),
-                };
-            }
-        };
-        match Blake3Hex32::parse_hex(&parsed_ref.ndjson_blake3) {
-            Ok(h) => h,
-            Err(err) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_OPTB_NDJSON_REF_HASH".to_string(),
-                    reason: format!("invalid ndjson_blake3: {err}"),
-                };
-            }
-        }
+        parse_ndjson_ref_blake3(
+            bundle.witness_payload().as_bytes(),
+            "invalid ndjson_blake3 reference in witness_payload",
+        )?
     } else {
         Blake3Hex32::of_bytes(bundle.witness_payload().as_bytes())
     };
     if parsed.export_blake3 != expected_export_b3.to_hex() {
-        return AdmissionVerdict::Rejected {
-            code: "E_OPTB_EXPORT_HASH_MISMATCH".to_string(),
-            reason: format!(
+        return Err(reject(
+            "E_OPTB_EXPORT_HASH_MISMATCH",
+            format!(
                 "Option B receipt export_blake3 `{}` != expected witness export `{}`",
                 parsed.export_blake3,
                 expected_export_b3.to_hex()
             ),
-        };
+        ));
     }
 
-    if let Err(err) = reject_duplicate_json_keys(manifest_bytes) {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_MANIFEST_JSON".to_string(),
-            reason: err.to_string(),
-        };
-    }
-    let manifest_wire: OptionBManifestWire = match serde_json::from_slice(manifest_bytes) {
-        Ok(m) => m,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_MANIFEST_JSON".to_string(),
-                reason: format!("invalid SpecProfileManifest JSON: {e}"),
-            };
-        }
-    };
+    reject_duplicate_json_keys(manifest_bytes)
+        .map_err(|e| reject_err("E_WITNESS_MANIFEST_JSON", e))?;
+    let manifest_wire: OptionBManifestWire =
+        serde_json::from_slice(manifest_bytes).map_err(|e| {
+            reject(
+                "E_WITNESS_MANIFEST_JSON",
+                format!("invalid SpecProfileManifest JSON: {e}"),
+            )
+        })?;
 
-    let checked_spec = match SpecId::parse_hex(&manifest_wire.spec_id) {
-        Ok(s) => s,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_SPEC_MISMATCH".to_string(),
-                reason: e.to_string(),
-            };
-        }
-    };
-    let checked_contract = match ContractId::parse_hex(&manifest_wire.contract_id) {
-        Ok(c) => c,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_CONTRACT_MISMATCH".to_string(),
-                reason: e.to_string(),
-            };
-        }
-    };
-    let checked_abi = match AbiId::parse_hex(&manifest_wire.abi_id) {
-        Ok(a) => a,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_ABI_MISMATCH".to_string(),
-                reason: e.to_string(),
-            };
-        }
-    };
-    let stmt_b3 = match Blake3Hex32::parse_hex(&manifest_wire.target_theorem_ast_blake3) {
-        Ok(h) => *h.as_bytes(),
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_MANIFEST_JSON".to_string(),
-                reason: e.to_string(),
-            };
-        }
-    };
-
-    if &checked_spec != bundle.spec_id() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_SPEC_MISMATCH".to_string(),
-            reason: "LMS manifest spec_id != bundle spec_id".to_string(),
-        };
-    }
-    if &checked_contract != bundle.contract_id() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_CONTRACT_MISMATCH".to_string(),
-            reason: "LMS manifest contract_id != bundle contract_id".to_string(),
-        };
-    }
-    if &checked_abi != bundle.abi_id() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_ABI_MISMATCH".to_string(),
-            reason: "LMS manifest abi_id != bundle abi_id".to_string(),
-        };
-    }
+    let stmt_b3 = *Blake3Hex32::parse_hex(&manifest_wire.target_theorem_ast_blake3)
+        .map_err(|e| reject_err("E_WITNESS_MANIFEST_JSON", e))?
+        .as_bytes();
+    let (checked_spec, checked_contract, checked_abi) = verify_bundle_identity_triple(
+        &manifest_wire.spec_id,
+        &manifest_wire.contract_id,
+        &manifest_wire.abi_id,
+        bundle,
+        "LMS manifest",
+    )?;
 
     let checker_digest = compute_toolchain_checker_digest(
         &parsed.lean_binary_sha256,
@@ -1257,7 +1212,7 @@ pub fn parse_option_b_certification_output(
         verification_depth, parsed.con_ron_declarations_checked, parsed.receipt_blake3
     );
 
-    authorize_adapter_evidence(AdapterAuthorizationInput {
+    Ok(authorize_adapter_evidence(AdapterAuthorizationInput {
         bundle,
         policy: &config.admission_policy,
         required_profile: config.required_profile,
@@ -1278,7 +1233,7 @@ pub fn parse_option_b_certification_output(
         statement_blake3: stmt_b3,
         spec_verified,
         checker_summary: summary,
-    })
+    }))
 }
 
 struct MissingMetadataResearchInput<'a> {
@@ -1300,13 +1255,16 @@ fn mint_adapter_authority(
 ) -> Result<noble_verify_core::evidence::ConsumerAuthorityToken, AdmissionVerdict> {
     policy
         .mint_verified_authority(statement_blake3)
-        .map_err(|e| AdmissionVerdict::Rejected {
-            code: e.code.to_string(),
-            reason: e.message,
-        })
+        .map_err(|e| reject(e.code, e.message))
 }
 
 fn build_research_only_verdict(input: MissingMetadataResearchInput<'_>) -> AdmissionVerdict {
+    unwrap_verdict(build_research_only_verdict_inner(input))
+}
+
+fn build_research_only_verdict_inner(
+    input: MissingMetadataResearchInput<'_>,
+) -> Result<AdmissionVerdict, AdmissionVerdict> {
     let MissingMetadataResearchInput {
         bundle,
         spec_id,
@@ -1320,27 +1278,16 @@ fn build_research_only_verdict(input: MissingMetadataResearchInput<'_>) -> Admis
         reason,
     } = input;
 
-    let authority = match mint_adapter_authority(policy, statement_blake3) {
-        Ok(tok) => tok,
-        Err(rejected) => return rejected,
-    };
-    let t_entry = match TheoremRef::new("NobleWitnessAdapter", "entry_nonvacuous", statement_blake3)
-    {
-        Ok(t) => t,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: e.code.to_string(),
-                reason: e.message,
-            };
-        }
-    };
+    let authority = mint_adapter_authority(policy, statement_blake3)?;
+    let t_entry = TheoremRef::new("NobleWitnessAdapter", "entry_nonvacuous", statement_blake3)
+        .map_err(|e| reject(e.code, e.message))?;
     // Never default a missing execution model to an admitted native model; use model-only
     // `NobleRegionMachine` for diagnostic ResearchOnly evidence when omitted.
     let model = provided_model.unwrap_or(ExecutionModel::NobleRegionMachine);
     let kernel_name = provided_exec_fn.unwrap_or_else(|| "missing_checker_metadata".to_string());
     let spec_bytes = *spec_id.as_digest().as_bytes();
 
-    let evidence = match ResearchEvidence::new(
+    let evidence = ResearchEvidence::new(
         EvidenceIdentities {
             kernel_name,
             artifact_blake3: *artifact_blake3.as_bytes(),
@@ -1374,21 +1321,14 @@ fn build_research_only_verdict(input: MissingMetadataResearchInput<'_>) -> Admis
             abi_restoration: PropertyStatus::NotEstablished,
             leakage: None,
         },
-    ) {
-        Ok(ev) => ev,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: e.code.to_string(),
-                reason: e.message,
-            };
-        }
-    };
+    )
+    .map_err(|e| reject(e.code, e.message))?;
 
-    AdmissionVerdict::ResearchOnly {
+    Ok(AdmissionVerdict::ResearchOnly {
         code: code.to_string(),
         reason,
         evidence: Box::new(evidence),
-    }
+    })
 }
 
 struct RequiredCheckerMetadataRaw {
@@ -1474,12 +1414,25 @@ fn validate_required_checker_metadata_and_bound(
         None => None,
     };
 
-    let parsed_exec_fn = exec_fn
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let parsed_peak_stack_fn = peak_stack_fn
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let parsed_exec_fn = non_empty_trimmed(exec_fn);
+    let parsed_peak_stack_fn = non_empty_trimmed(peak_stack_fn);
+    let make_research_only = |provided_model: Option<ExecutionModel>,
+                              provided_exec_fn: Option<String>,
+                              code: &'static str,
+                              reason: String| {
+        CheckerMetadataOutcome::Verdict(build_research_only_verdict(MissingMetadataResearchInput {
+            bundle,
+            spec_id,
+            artifact_blake3,
+            checker_digest,
+            statement_blake3,
+            policy,
+            provided_model,
+            provided_exec_fn,
+            code,
+            reason,
+        }))
+    };
 
     // 2. Diagnostic `statement_checked_unadmitted` from real `noble-witness-check` never grants
     //    slot admission; downgrade fail-closed to ResearchOnly.
@@ -1495,42 +1448,21 @@ fn validate_required_checker_metadata_and_bound(
                 "checker emitted diagnostic `statement_checked_unadmitted` without consumer proof admission (ResearchOnly — slot admission refused)".to_string(),
             )
         };
-        return CheckerMetadataOutcome::Verdict(build_research_only_verdict(
-            MissingMetadataResearchInput {
-                bundle,
-                spec_id,
-                artifact_blake3,
-                checker_digest,
-                statement_blake3,
-                policy,
-                provided_model: parsed_model,
-                provided_exec_fn: parsed_exec_fn,
-                code,
-                reason,
-            },
-        ));
+        return make_research_only(parsed_model, parsed_exec_fn, code, reason);
     }
 
     // 3. Missing or incomplete structured `proven_execution_bound` (including bare scalar
     //    `proven_step_bound` without structured theorem metadata) -> ResearchOnly
     //    (`E_ADMISSION_BOUND_REQUIRED`).
     let Some((bound, theorem_digest)) = certified_bound else {
-        return CheckerMetadataOutcome::Verdict(build_research_only_verdict(
-            MissingMetadataResearchInput {
-                bundle,
-                spec_id,
-                artifact_blake3,
-                checker_digest,
-                statement_blake3,
-                policy,
-                provided_model: parsed_model,
-                provided_exec_fn: parsed_exec_fn,
-                code: E_ADMISSION_BOUND_REQUIRED,
-                reason: missing_bound_reason.unwrap_or_else(|| {
-                    "checker output lacks structured proven_execution_bound (ResearchOnly — slot admission refused)".to_string()
-                }),
-            },
-        ));
+        return make_research_only(
+            parsed_model,
+            parsed_exec_fn,
+            E_ADMISSION_BOUND_REQUIRED,
+            missing_bound_reason.unwrap_or_else(|| {
+                "checker output lacks structured proven_execution_bound (ResearchOnly — slot admission refused)".to_string()
+            }),
+        );
     };
 
     // 4. Require explicit execution_model, exec_fn, and peak_stack_fn — ZERO silent defaults!
@@ -1545,43 +1477,35 @@ fn validate_required_checker_metadata_and_bound(
         missing.push("peak_stack_fn");
     }
     if !missing.is_empty() {
-        return CheckerMetadataOutcome::Verdict(build_research_only_verdict(
-            MissingMetadataResearchInput {
-                bundle,
-                spec_id,
-                artifact_blake3,
-                checker_digest,
-                statement_blake3,
-                policy,
-                provided_model: parsed_model,
-                provided_exec_fn: parsed_exec_fn,
-                code: E_ADMISSION_MISSING_CHECKER_METADATA,
-                reason: format!(
-                    "checker output omitted required certified metadata [{}] — silent defaults are forbidden",
-                    missing.join(", ")
-                ),
-            },
-        ));
+        return make_research_only(
+            parsed_model,
+            parsed_exec_fn,
+            E_ADMISSION_MISSING_CHECKER_METADATA,
+            format!(
+                "checker output omitted required certified metadata [{}] — silent defaults are forbidden",
+                missing.join(", ")
+            ),
+        );
     }
 
     let (Some(model), Some(exec_fn_str), Some(peak_stack_fn_str)) =
         (parsed_model, parsed_exec_fn, parsed_peak_stack_fn)
     else {
-        return CheckerMetadataOutcome::Verdict(AdmissionVerdict::Rejected {
-            code: E_ADMISSION_MISSING_CHECKER_METADATA.to_string(),
-            reason: "missing required checker metadata".to_string(),
-        });
+        return CheckerMetadataOutcome::Verdict(reject(
+            E_ADMISSION_MISSING_CHECKER_METADATA,
+            "missing required checker metadata",
+        ));
     };
 
     if bound.execution_model() != &model {
-        return CheckerMetadataOutcome::Verdict(AdmissionVerdict::Rejected {
-            code: "E_WITNESS_INVALID_BOUND".to_string(),
-            reason: format!(
+        return CheckerMetadataOutcome::Verdict(reject(
+            "E_WITNESS_INVALID_BOUND",
+            format!(
                 "proven_execution_bound.execution_model `{}` disagrees with top-level execution_model `{}`",
                 bound.execution_model().label(),
                 model.label(),
             ),
-        });
+        ));
     }
 
     CheckerMetadataOutcome::Valid(Box::new(ValidatedCheckerMetadata {
@@ -1622,32 +1546,29 @@ pub fn parse_npkg_witness_output(
     stdout: &[u8],
     bundle: &ImplBundle,
 ) -> AdmissionVerdict {
+    unwrap_verdict(parse_npkg_witness_output_inner(exit_code, stdout, bundle))
+}
+
+fn parse_npkg_witness_output_inner(
+    exit_code: Option<i32>,
+    stdout: &[u8],
+    bundle: &ImplBundle,
+) -> Result<AdmissionVerdict, AdmissionVerdict> {
     if exit_code != Some(0) {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_NONZERO_EXIT".to_string(),
-            reason: format!(
-                "noble-witness-check verify-npkg exited with {:?}",
-                exit_code
-            ),
-        };
+        return Err(reject(
+            "E_WITNESS_NONZERO_EXIT",
+            format!("noble-witness-check verify-npkg exited with {exit_code:?}"),
+        ));
     }
 
-    if let Err(err) = reject_duplicate_json_keys(stdout) {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_JSON_STRUCTURE".to_string(),
-            reason: err.to_string(),
-        };
-    }
+    reject_duplicate_json_keys(stdout).map_err(|e| reject_err("E_WITNESS_JSON_STRUCTURE", e))?;
 
-    let parsed: NpkgStdoutWire = match serde_json::from_slice(stdout) {
-        Ok(v) => v,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_JSON_PARSE".to_string(),
-                reason: format!("failed to parse verify-npkg JSON: {err}"),
-            };
-        }
-    };
+    let parsed: NpkgStdoutWire = serde_json::from_slice(stdout).map_err(|err| {
+        reject(
+            "E_WITNESS_JSON_PARSE",
+            format!("failed to parse verify-npkg JSON: {err}"),
+        )
+    })?;
 
     let NpkgStdoutWire {
         schema,
@@ -1686,10 +1607,10 @@ pub fn parse_npkg_witness_output(
     } = parsed;
 
     if schema != NPKG_WITNESS_SCHEMA {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_BAD_SCHEMA".to_string(),
-            reason: format!("verify-npkg schema `{schema}` != expected `{NPKG_WITNESS_SCHEMA}`"),
-        };
+        return Err(reject(
+            "E_WITNESS_BAD_SCHEMA",
+            format!("verify-npkg schema `{schema}` != expected `{NPKG_WITNESS_SCHEMA}`"),
+        ));
     }
 
     if status == "verified_static_unreplayed"
@@ -1697,10 +1618,10 @@ pub fn parse_npkg_witness_output(
         || status == "format_validated_unreplayed"
         || status == "authenticated_unreplayed"
     {
-        return AdmissionVerdict::Rejected {
-            code: "E_UNREPLAYED_STATUS".to_string(),
-            reason: format!("static/unreplayed status `{status}` cannot be admitted"),
-        };
+        return Err(reject(
+            "E_UNREPLAYED_STATUS",
+            format!("static/unreplayed status `{status}` cannot be admitted"),
+        ));
     }
 
     let is_statement_checked_unadmitted =
@@ -1713,12 +1634,12 @@ pub fn parse_npkg_witness_output(
         && independent_kernel_verified;
 
     if !is_statement_checked_unadmitted && !is_certified_live_replayed {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_NOT_ADMITTED".to_string(),
-            reason: format!(
+        return Err(reject(
+            "E_WITNESS_NOT_ADMITTED",
+            format!(
                 "verify-npkg did not grant live-replayed admission (status={status}, admitted={admitted}, verified={verified}, live_replayed={live_replayed}, independent_kernel_verified={independent_kernel_verified})"
             ),
-        };
+        ));
     }
 
     // Audit F7: a certified verdict leaves unverified only the bytes outside every symbol
@@ -1729,133 +1650,61 @@ pub fn parse_npkg_witness_output(
         exec_text_len
     };
     if uncovered_text_bytes > exec_text_len || unverified_text_bytes != expected_unverified {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_UNVERIFIED_TEXT_BYTES".to_string(),
-            reason: format!(
+        return Err(reject(
+            "E_WITNESS_UNVERIFIED_TEXT_BYTES",
+            format!(
                 "verify-npkg reported unverified_text_bytes={unverified_text_bytes} (uncovered_text_bytes={uncovered_text_bytes}, exec_text_len={exec_text_len}); status `{status}` requires {expected_unverified}"
             ),
-        };
+        ));
     }
 
     if !wx_clean {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_WX_VIOLATION".to_string(),
-            reason: "verify-npkg reported wx_clean=false".to_string(),
-        };
+        return Err(reject(
+            "E_WITNESS_WX_VIOLATION",
+            "verify-npkg reported wx_clean=false",
+        ));
     }
 
-    let checked_npkg_hash = match Blake3Hex32::parse_hex(&npkg_blake3) {
-        Ok(h) => h,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_BAD_ARTIFACT_HASH".to_string(),
-                reason: format!("invalid npkg_blake3 `{npkg_blake3}`: {err}"),
-            };
-        }
-    };
+    let checked_npkg_hash =
+        parse_blake3_field(&npkg_blake3, "E_WITNESS_BAD_ARTIFACT_HASH", "npkg_blake3")?;
     if &checked_npkg_hash != bundle.artifact_blake3() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_NPKG_HASH_MISMATCH".to_string(),
-            reason: format!(
+        return Err(reject(
+            "E_WITNESS_NPKG_HASH_MISMATCH",
+            format!(
                 "checker npkg_blake3 `{}` != bundle artifact_blake3 `{}`",
                 checked_npkg_hash.to_hex(),
                 bundle.artifact_blake3().to_hex()
             ),
-        };
+        ));
     }
 
-    let checked_header = match Blake3Hex32::parse_hex(&header_blake3) {
-        Ok(h) => h,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_BAD_ARTIFACT_HASH".to_string(),
-                reason: format!("invalid header_blake3 `{header_blake3}`: {err}"),
-            };
-        }
-    };
-    let checked_art = match Blake3Hex32::parse_hex(&artifact_blake3) {
-        Ok(h) => h,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_BAD_ARTIFACT_HASH".to_string(),
-                reason: format!("invalid artifact_blake3 `{artifact_blake3}`: {err}"),
-            };
-        }
-    };
-    let checked_so = match Blake3Hex32::parse_hex(&so_blake3) {
-        Ok(h) => h,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_BAD_ARTIFACT_HASH".to_string(),
-                reason: format!("invalid so_blake3 `{so_blake3}`: {err}"),
-            };
-        }
-    };
-    let checked_exec_text = match Blake3Hex32::parse_hex(&exec_text_blake3) {
-        Ok(h) => h,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_BAD_ARTIFACT_HASH".to_string(),
-                reason: format!("invalid exec_text_blake3 `{exec_text_blake3}`: {err}"),
-            };
-        }
-    };
+    let checked_header = parse_blake3_field(
+        &header_blake3,
+        "E_WITNESS_BAD_ARTIFACT_HASH",
+        "header_blake3",
+    )?;
+    let checked_art = parse_blake3_field(
+        &artifact_blake3,
+        "E_WITNESS_BAD_ARTIFACT_HASH",
+        "artifact_blake3",
+    )?;
+    let checked_so = parse_blake3_field(&so_blake3, "E_WITNESS_BAD_ARTIFACT_HASH", "so_blake3")?;
+    let checked_exec_text = parse_blake3_field(
+        &exec_text_blake3,
+        "E_WITNESS_BAD_ARTIFACT_HASH",
+        "exec_text_blake3",
+    )?;
 
-    let checked_spec = match SpecId::parse_hex(&spec_id) {
-        Ok(s) => s,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_SPEC_MISMATCH".to_string(),
-                reason: format!("invalid checker spec_id `{spec_id}`: {err}"),
-            };
-        }
-    };
-    if &checked_spec != bundle.spec_id() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_SPEC_MISMATCH".to_string(),
-            reason: "checker spec_id != bundle spec_id".to_string(),
-        };
-    }
-
-    let checked_contract = match ContractId::parse_hex(&contract_id) {
-        Ok(c) => c,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_CONTRACT_MISMATCH".to_string(),
-                reason: format!("invalid checker contract_id `{contract_id}`: {err}"),
-            };
-        }
-    };
-    if &checked_contract != bundle.contract_id() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_CONTRACT_MISMATCH".to_string(),
-            reason: "checker contract_id != bundle contract_id".to_string(),
-        };
-    }
-
-    let checked_abi = match AbiId::parse_hex(&abi_id) {
-        Ok(a) => a,
-        Err(err) => {
-            return AdmissionVerdict::Rejected {
-                code: "E_WITNESS_ABI_MISMATCH".to_string(),
-                reason: format!("invalid checker abi_id `{abi_id}`: {err}"),
-            };
-        }
-    };
-    if &checked_abi != bundle.abi_id() {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_ABI_MISMATCH".to_string(),
-            reason: "checker abi_id != bundle abi_id".to_string(),
-        };
-    }
+    let (checked_spec, checked_contract, checked_abi) =
+        verify_bundle_identity_triple(&spec_id, &contract_id, &abi_id, bundle, "checker")?;
 
     if exec_text_len == 0 || (exec_text_off & (NPKG_PAGE_SIZE.saturating_sub(1))) != 0 {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_NPKG_LAYOUT".to_string(),
-            reason: format!(
+        return Err(reject(
+            "E_WITNESS_NPKG_LAYOUT",
+            format!(
                 "verify-npkg reported invalid exec_text layout (off={exec_text_off}, len={exec_text_len})"
             ),
-        };
+        ));
     }
 
     let symbol_counts_ok = if is_certified_live_replayed {
@@ -1864,12 +1713,12 @@ pub fn parse_npkg_witness_output(
         exported_symbol_count > 0 && replayed_symbol_count == Some(exported_symbol_count)
     };
     if !symbol_counts_ok {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE".to_string(),
-            reason: format!(
+        return Err(reject(
+            "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE",
+            format!(
                 "verify-npkg symbol coverage incomplete (exported={exported_symbol_count}, verified={verified_symbol_count}, replayed={replayed_symbol_count:?})"
             ),
-        };
+        ));
     }
 
     let complete = if is_certified_live_replayed {
@@ -1895,31 +1744,18 @@ pub fn parse_npkg_witness_output(
         })
     };
     if !complete {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE".to_string(),
-            reason: "verify-npkg requires a matching complete replayed symbol summary".to_string(),
-        };
+        return Err(reject(
+            "E_WITNESS_SYMBOL_RECEIPTS_INCOMPLETE",
+            "verify-npkg requires a matching complete replayed symbol summary",
+        ));
     }
 
-    let Some(proven_stack_bytes) =
-        static_stack_bound_bytes.or_else(|| max_stack_from_npkg_symbols(&symbols))
-    else {
-        return AdmissionVerdict::Rejected {
-            code: "E_WITNESS_STACK_MISSING".to_string(),
-            reason: "missing checker stack bound".to_string(),
-        };
-    };
+    let proven_stack_bytes = static_stack_bound_bytes
+        .or_else(|| max_stack_from_npkg_symbols(&symbols))
+        .ok_or_else(|| reject("E_WITNESS_STACK_MISSING", "missing checker stack bound"))?;
 
     let checker = default_witness_checker_digest();
-    let policy = match ConsumerAdmissionPolicy::strict(checker) {
-        Ok(p) => p,
-        Err(e) => {
-            return AdmissionVerdict::Rejected {
-                code: e.code.to_string(),
-                reason: e.message,
-            };
-        }
-    };
+    let policy = ConsumerAdmissionPolicy::strict(checker).map_err(|e| reject(e.code, e.message))?;
     let stmt_b3 = *blake3::hash(stdout).as_bytes();
 
     let ValidatedCheckerMetadata {
@@ -1945,7 +1781,7 @@ pub fn parse_npkg_witness_output(
         &policy,
     ) {
         CheckerMetadataOutcome::Valid(v) => *v,
-        CheckerMetadataOutcome::Verdict(verdict) => return verdict,
+        CheckerMetadataOutcome::Verdict(verdict) => return Ok(verdict),
     };
 
     let bound_thm_hex = blake3::Hash::from_bytes(bound_theorem_digest).to_hex();
@@ -1957,7 +1793,7 @@ pub fn parse_npkg_witness_output(
         checked_exec_text.to_hex(),
     );
 
-    authorize_adapter_evidence(AdapterAuthorizationInput {
+    Ok(authorize_adapter_evidence(AdapterAuthorizationInput {
         bundle,
         policy: &policy,
         required_profile: ReleaseProfile::CallableCallee,
@@ -1978,43 +1814,31 @@ pub fn parse_npkg_witness_output(
         statement_blake3: stmt_b3,
         spec_verified: true,
         checker_summary: summary,
-    })
+    }))
 }
 
 impl AdmissionVerifierPort for SubprocessWitnessVerifier {
     fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
-        let staging_dir = match prepare_staging_dir(&self.config.staging_dir) {
-            Ok(d) => d,
-            Err(reason) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_STAGING_DIR".to_string(),
-                    reason,
-                };
-            }
-        };
+        unwrap_verdict(self.verify_bundle_inner(bundle))
+    }
+}
+
+impl SubprocessWitnessVerifier {
+    fn verify_bundle_inner(
+        &self,
+        bundle: &ImplBundle,
+    ) -> Result<AdmissionVerdict, AdmissionVerdict> {
+        let staging_dir = prepare_staging_dir(&self.config.staging_dir)
+            .map_err(|reason| reject("E_STAGING_DIR", reason))?;
 
         // Read the LMS-signed manifest ONCE into memory (zero TOCTOU) and stage those exact bytes.
-        let manifest_bytes = match read_regular_file_nofollow(
+        let manifest_bytes = read_staged_source_file(
             &self.config.manifest_path,
             MAX_OPTION_B_MANIFEST_BYTES,
-        ) {
-            Ok(bytes) => bytes,
-            Err(ReadRegularFileError::SymlinkAttack(msg)) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_WITNESS_MANIFEST_SYMLINK".to_string(),
-                    reason: msg,
-                };
-            }
-            Err(ReadRegularFileError::Other) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_WITNESS_MANIFEST_READ".to_string(),
-                    reason: format!(
-                        "failed reading Option B manifest `{}`",
-                        self.config.manifest_path.display()
-                    ),
-                };
-            }
-        };
+            "E_WITNESS_MANIFEST_SYMLINK",
+            "E_WITNESS_MANIFEST_READ",
+            "Option B manifest",
+        )?;
 
         let seq = NEXT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -2025,82 +1849,40 @@ impl AdmissionVerifierPort for SubprocessWitnessVerifier {
 
         let ndjson_bytes: Vec<u8> = match &self.config.ndjson_export_path {
             Some(export_path) => {
-                let raw_ref = bundle.witness_payload().as_bytes();
-                if let Err(err) = reject_duplicate_json_keys(raw_ref) {
-                    return AdmissionVerdict::Rejected {
-                        code: "E_OPTB_NDJSON_REF_JSON".to_string(),
-                        reason: err.to_string(),
-                    };
-                }
-                let parsed_ref: OptionBNdjsonRefWire = match serde_json::from_slice(raw_ref) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        return AdmissionVerdict::Rejected {
-                            code: "E_OPTB_NDJSON_REF_JSON".to_string(),
-                            reason: format!(
-                                "out-of-band Option B ndjson_export_path requires bundle.witness_payload = {{\"ndjson_blake3\":\"<64-hex>\"}}: {err}"
-                            ),
-                        };
-                    }
-                };
-                let expected_ndjson_b3 = match Blake3Hex32::parse_hex(&parsed_ref.ndjson_blake3) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        return AdmissionVerdict::Rejected {
-                            code: "E_OPTB_NDJSON_REF_HASH".to_string(),
-                            reason: format!("invalid ndjson_blake3: {err}"),
-                        };
-                    }
-                };
-                let file_bytes =
-                    match read_regular_file_nofollow(export_path, MAX_OPTION_B_NDJSON_BYTES) {
-                        Ok(b) => b,
-                        Err(ReadRegularFileError::SymlinkAttack(msg)) => {
-                            return AdmissionVerdict::Rejected {
-                                code: "E_OPTB_NDJSON_SYMLINK".to_string(),
-                                reason: msg,
-                            };
-                        }
-                        Err(ReadRegularFileError::Other) => {
-                            return AdmissionVerdict::Rejected {
-                                code: "E_OPTB_NDJSON_READ".to_string(),
-                                reason: format!(
-                                    "failed reading Option B NDJSON export `{}`",
-                                    export_path.display()
-                                ),
-                            };
-                        }
-                    };
+                let expected_ndjson_b3 = parse_ndjson_ref_blake3(
+                    bundle.witness_payload().as_bytes(),
+                    "out-of-band Option B ndjson_export_path requires bundle.witness_payload = {\"ndjson_blake3\":\"<64-hex>\"}",
+                )?;
+                let file_bytes = read_staged_source_file(
+                    export_path,
+                    MAX_OPTION_B_NDJSON_BYTES,
+                    "E_OPTB_NDJSON_SYMLINK",
+                    "E_OPTB_NDJSON_READ",
+                    "Option B NDJSON export",
+                )?;
                 let actual_ndjson_b3 = Blake3Hex32::of_bytes(&file_bytes);
                 if actual_ndjson_b3 != expected_ndjson_b3 {
-                    return AdmissionVerdict::Rejected {
-                        code: "E_OPTB_NDJSON_HASH_MISMATCH".to_string(),
-                        reason: format!(
+                    return Err(reject(
+                        "E_OPTB_NDJSON_HASH_MISMATCH",
+                        format!(
                             "Option B NDJSON file BLAKE3 `{}` != bundle witness ndjson_blake3 `{}`",
                             actual_ndjson_b3.to_hex(),
                             expected_ndjson_b3.to_hex()
                         ),
-                    };
+                    ));
                 }
                 file_bytes
             }
             None => bundle.witness_payload().as_bytes().to_vec(),
         };
 
-        if let Err(reason) = write_new_nofollow_temp_mode(&ndjson_path, &ndjson_bytes, None) {
-            return AdmissionVerdict::Rejected {
-                code: "E_STAGING_WRITE".to_string(),
-                reason,
-            };
-        }
+        write_new_nofollow_temp_mode(&ndjson_path, &ndjson_bytes, None)
+            .map_err(|reason| reject("E_STAGING_WRITE", reason))?;
         if let Err(reason) =
             write_new_nofollow_temp_mode(&staged_manifest_path, &manifest_bytes, None)
         {
             let _ = cleanup_staged_file(&ndjson_path);
-            return AdmissionVerdict::Rejected {
-                code: "E_STAGING_WRITE".to_string(),
-                reason,
-            };
+            return Err(reject("E_STAGING_WRITE", reason));
         }
 
         let mut cmd = Command::new(&self.config.binary_path);
@@ -2151,14 +1933,11 @@ impl AdmissionVerifierPort for SubprocessWitnessVerifier {
         let output_res = run_bounded_subprocess(&mut cmd, self.config.timeout_ms);
         let nd_cleanup = cleanup_staged_file(&ndjson_path);
         let mf_cleanup = cleanup_staged_file(&staged_manifest_path);
-        if let Err(cleanup_err) = nd_cleanup.and(mf_cleanup) {
-            return AdmissionVerdict::Rejected {
-                code: "E_STAGING_CLEANUP".to_string(),
-                reason: cleanup_err,
-            };
-        }
+        nd_cleanup
+            .and(mf_cleanup)
+            .map_err(|cleanup_err| reject("E_STAGING_CLEANUP", cleanup_err))?;
 
-        match output_res {
+        Ok(match output_res {
             Ok(out) => parse_option_b_certification_output(
                 out.exit_code,
                 &out.stdout,
@@ -2167,21 +1946,23 @@ impl AdmissionVerifierPort for SubprocessWitnessVerifier {
                 &self.config,
             ),
             Err(err) => reject_subprocess_error(err, "noble-witness-check verify-option-b-export"),
-        }
+        })
     }
 }
 
 impl AdmissionVerifierPort for SubprocessNpkgVerifier {
     fn verify_bundle(&self, bundle: &ImplBundle) -> AdmissionVerdict {
-        let staging_dir = match prepare_staging_dir(&self.config.staging_dir) {
-            Ok(d) => d,
-            Err(reason) => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_STAGING_DIR".to_string(),
-                    reason,
-                };
-            }
-        };
+        unwrap_verdict(self.verify_bundle_inner(bundle))
+    }
+}
+
+impl SubprocessNpkgVerifier {
+    fn verify_bundle_inner(
+        &self,
+        bundle: &ImplBundle,
+    ) -> Result<AdmissionVerdict, AdmissionVerdict> {
+        let staging_dir = prepare_staging_dir(&self.config.staging_dir)
+            .map_err(|reason| reject("E_STAGING_DIR", reason))?;
 
         let seq = NEXT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -2189,44 +1970,26 @@ impl AdmissionVerifierPort for SubprocessNpkgVerifier {
 
         let staged_pubkey_path = match &self.config.pubkey {
             NpkgPubkeySource::Unconfigured => {
-                return AdmissionVerdict::Rejected {
-                    code: "E_WITNESS_MISSING_PUBKEY".to_string(),
-                    reason: "verify-npkg requires --pubkey-json <PATH> or --pubkey-hex <HEX>"
-                        .to_string(),
-                };
+                return Err(reject(
+                    "E_WITNESS_MISSING_PUBKEY",
+                    "verify-npkg requires --pubkey-json <PATH> or --pubkey-hex <HEX>",
+                ));
             }
             NpkgPubkeySource::PubkeyHex(_) => None,
             NpkgPubkeySource::PubkeyJson(pk_path) => {
-                let pk_bytes = match read_regular_file_nofollow(pk_path, MAX_NPKG_PUBKEY_JSON_BYTES)
-                {
-                    Ok(bytes) => bytes,
-                    Err(ReadRegularFileError::SymlinkAttack(msg)) => {
-                        return AdmissionVerdict::Rejected {
-                            code: "E_WITNESS_PUBKEY_SYMLINK".to_string(),
-                            reason: msg,
-                        };
-                    }
-                    Err(ReadRegularFileError::Other) => {
-                        return AdmissionVerdict::Rejected {
-                            code: "E_WITNESS_PUBKEY_READ".to_string(),
-                            reason: format!("failed reading pubkey JSON `{}`", pk_path.display()),
-                        };
-                    }
-                };
-                if let Err(err) = reject_duplicate_json_keys(&pk_bytes) {
-                    return AdmissionVerdict::Rejected {
-                        code: "E_WITNESS_PUBKEY_JSON".to_string(),
-                        reason: err.to_string(),
-                    };
-                }
+                let pk_bytes = read_staged_source_file(
+                    pk_path,
+                    MAX_NPKG_PUBKEY_JSON_BYTES,
+                    "E_WITNESS_PUBKEY_SYMLINK",
+                    "E_WITNESS_PUBKEY_READ",
+                    "pubkey JSON",
+                )?;
+                reject_duplicate_json_keys(&pk_bytes)
+                    .map_err(|e| reject_err("E_WITNESS_PUBKEY_JSON", e))?;
                 let staged_pk =
                     staging_dir.join(format!("candidate-{pid}-{b3_hex}-{seq}.pubkey.json"));
-                if let Err(reason) = write_new_nofollow_temp_mode(&staged_pk, &pk_bytes, None) {
-                    return AdmissionVerdict::Rejected {
-                        code: "E_STAGING_WRITE".to_string(),
-                        reason,
-                    };
-                }
+                write_new_nofollow_temp_mode(&staged_pk, &pk_bytes, None)
+                    .map_err(|reason| reject("E_STAGING_WRITE", reason))?;
                 Some(staged_pk)
             }
         };
@@ -2237,10 +2000,7 @@ impl AdmissionVerifierPort for SubprocessNpkgVerifier {
             if let Some(ref pk) = staged_pubkey_path {
                 let _ = cleanup_staged_file(pk);
             }
-            return AdmissionVerdict::Rejected {
-                code: "E_STAGING_WRITE".to_string(),
-                reason,
-            };
+            return Err(reject("E_STAGING_WRITE", reason));
         }
 
         let mut cmd = Command::new(&self.config.binary_path);
@@ -2260,10 +2020,10 @@ impl AdmissionVerifierPort for SubprocessNpkgVerifier {
                 if let Some(ref pk) = staged_pubkey_path {
                     let _ = cleanup_staged_file(pk);
                 }
-                return AdmissionVerdict::Rejected {
-                    code: "E_WITNESS_MISSING_PUBKEY".to_string(),
-                    reason: "invalid verify-npkg pubkey configuration".to_string(),
-                };
+                return Err(reject(
+                    "E_WITNESS_MISSING_PUBKEY",
+                    "invalid verify-npkg pubkey configuration",
+                ));
             }
         }
 
@@ -2311,16 +2071,13 @@ impl AdmissionVerifierPort for SubprocessNpkgVerifier {
             Some(pk) => cleanup_staged_file(pk),
             None => Ok(()),
         };
-        if let Err(cleanup_err) = npkg_cleanup.and(pk_cleanup) {
-            return AdmissionVerdict::Rejected {
-                code: "E_STAGING_CLEANUP".to_string(),
-                reason: cleanup_err,
-            };
-        }
+        npkg_cleanup
+            .and(pk_cleanup)
+            .map_err(|cleanup_err| reject("E_STAGING_CLEANUP", cleanup_err))?;
 
-        match output_res {
+        Ok(match output_res {
             Ok(out) => parse_npkg_witness_output(out.exit_code, &out.stdout, bundle),
             Err(err) => reject_subprocess_error(err, "noble-witness-check verify-npkg"),
-        }
+        })
     }
 }
