@@ -120,60 +120,7 @@ pub(super) fn verify_manifest_and_artifact(q: &Req<'_>) -> WRes<(VerifiedSpecPro
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn cconsts_both(e: &Ast) -> (Bs<S>, Vec<S>) {
-    let mut set: Bs<S> = Bs::new();
-    let mut list: Vec<S> = Vec::new();
-    let mut st: Vec<&Ast> = vec![e];
-    let mut steps: usize = 0;
-    let max_steps: usize = 65_536;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant steps <= max_steps, decreases max_steps - steps))]
-    while steps < max_steps {
-        let c = match st.pop() {
-            Some(v) => v,
-            None => break,
-        };
-        match c {
-            Ast::Const(n) => {
-                if set.insert(n.clone()) {
-                    list.push(n.clone());
-                }
-            }
-            Ast::ConstLevels(n, _) => {
-                if set.insert(n.clone()) {
-                    list.push(n.clone());
-                }
-            }
-            Ast::App(f, a) => {
-                st.push(&**f);
-                st.push(&**a);
-            }
-            Ast::Lam { ty, body } => {
-                st.push(&**ty);
-                st.push(&**body);
-            }
-            Ast::ForallE { ty, body } => {
-                st.push(&**ty);
-                st.push(&**body);
-            }
-            Ast::LetE { ty, val, body } => {
-                st.push(&**ty);
-                st.push(&**val);
-                st.push(&**body);
-            }
-            Ast::Proj {
-                type_name: n,
-                idx: _,
-                struct_expr: s,
-            } => {
-                if set.insert(n.clone()) {
-                    list.push(n.clone());
-                }
-                st.push(&**s);
-            }
-            Ast::BVar(_) | Ast::Sort(_) | Ast::NatVal(_) | Ast::StrVal(_) => {}
-        }
-        steps = steps + 1;
-    }
-    (set, list)
+    e.collect_const_names()
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]

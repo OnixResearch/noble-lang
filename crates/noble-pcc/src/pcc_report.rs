@@ -225,18 +225,20 @@ pub struct CheckClaimRegistryArgs {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+fn map_rce<T>(r: Result<T, Rce>) -> ElfRes<T> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(re(e)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn run_verify_static_pvh_entry<P: HostIoPort>(
     io: &P,
     a: &VerifyStaticPvhEntryArgs,
 ) -> ElfRes<StaticPvhEntryReport> {
-    let exp_bytes = match &a.expected_blake3 {
-        Some(s) => Some(s.as_str().as_bytes()),
-        None => None,
-    };
-    let exp = match dec_b3_opt(exp_bytes) {
-        Ok(v) => v,
-        Err(e) => return Err(re(e)),
-    };
+    let exp_bytes = noble_verify_core::str_util::opt_str_bytes(&a.expected_blake3);
+    let exp = map_rce(dec_b3_opt(exp_bytes))?;
     let bytes = match io.read_file(a.elf_path.as_str(), None) {
         Ok(v) => v,
         Err(e) => return Err(ioe(e)),
@@ -256,10 +258,7 @@ pub fn run_verify_static_pvh_entry<P: HostIoPort>(
         rx.file_offset(),
         rx.len(),
     ];
-    let w: Prw = match v_pvh_arr(exp, h2, u4) {
-        Ok(v) => v,
-        Err(e) => return Err(re(e)),
-    };
+    let w: Prw = map_rce(v_pvh_arr(exp, h2, u4))?;
     Ok(StaticPvhEntryReport {
         schema: PCC_STATIC_PVH_ENTRY_SCHEMA.to_owned(),
         status: ST_VER.to_owned(),
@@ -277,10 +276,7 @@ pub fn run_verify_static_pvh_entry<P: HostIoPort>(
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn parse_require_kernel_spec(raw: &str) -> ElfRes<ReleaseKernelQuery> {
-    let arr = match parse_kspec(raw.as_bytes()) {
-        Ok(v) => v,
-        Err(e) => return Err(re(e)),
-    };
+    let arr = map_rce(parse_kspec(raw.as_bytes()))?;
     Ok(ReleaseKernelQuery {
         spec_id: arr[0],
         contract_id: arr[1],
@@ -302,10 +298,7 @@ pub fn load_claim_registry_json<P: HostIoPort>(io: &P, path: &str) -> ElfRes<Cla
     let raw = raw_owned.as_str();
     let rb = raw.as_bytes();
     let mut reg = ClaimRegistry::new();
-    let mut pos = match parse_reg_hdr(rb) {
-        Ok(v) => v,
-        Err(e) => return Err(re(e)),
-    };
+    let mut pos = map_rce(parse_reg_hdr(rb))?;
     let mut guard: usize = 0;
     let max_recs: usize = 65_536;
     #[cfg_attr(verus_keep_ghost, verus_spec(invariant guard <= max_recs, decreases max_recs - guard))]

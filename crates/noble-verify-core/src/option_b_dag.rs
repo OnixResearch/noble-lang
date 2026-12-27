@@ -436,6 +436,89 @@ impl OptionBNoStdExprAst {
             Self::StrVal(s) => Self::StrVal(s.clone()),
         }
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn direct_const_name(&self) -> Option<&str> {
+        match self {
+            Self::Const(n) => Some(n.as_str()),
+            Self::ConstLevels(n, _) => Some(n.as_str()),
+            Self::Proj {
+                type_name: n,
+                idx: _,
+                struct_expr: _,
+            } => Some(n.as_str()),
+            Self::BVar(_)
+            | Self::Sort(_)
+            | Self::App(_, _)
+            | Self::Lam { ty: _, body: _ }
+            | Self::ForallE { ty: _, body: _ }
+            | Self::LetE {
+                ty: _,
+                val: _,
+                body: _,
+            }
+            | Self::NatVal(_)
+            | Self::StrVal(_) => None,
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn push_children<'a>(&'a self, st: &mut Vec<&'a Self>) {
+        match self {
+            Self::App(f, a) => {
+                st.push(&**f);
+                st.push(&**a);
+            }
+            Self::Lam { ty, body } => {
+                st.push(&**ty);
+                st.push(&**body);
+            }
+            Self::ForallE { ty, body } => {
+                st.push(&**ty);
+                st.push(&**body);
+            }
+            Self::LetE { ty, val, body } => {
+                st.push(&**ty);
+                st.push(&**val);
+                st.push(&**body);
+            }
+            Self::Proj {
+                type_name: _,
+                idx: _,
+                struct_expr,
+            } => {
+                st.push(&**struct_expr);
+            }
+            Self::BVar(_)
+            | Self::Sort(_)
+            | Self::Const(_)
+            | Self::ConstLevels(_, _)
+            | Self::NatVal(_)
+            | Self::StrVal(_) => {}
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn collect_const_names(&self) -> (alloc::collections::BTreeSet<String>, Vec<String>) {
+        let mut set: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
+        let mut list: Vec<String> = Vec::new();
+        let mut st: Vec<&Self> = alloc::vec![self];
+        let mut steps: usize = 0;
+        let max_steps: usize = 65_536;
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant steps <= max_steps, decreases max_steps - steps))]
+        while steps < max_steps {
+            let c = match st.pop() {
+                Some(v) => v,
+                None => break,
+            };
+            if let Some(n) = c.direct_const_name() {
+                let owned = n.to_owned();
+                if set.insert(owned.clone()) {
+                    list.push(owned);
+                }
+            }
+            c.push_children(&mut st);
+            steps = steps + 1;
+        }
+        (set, list)
+    }
     #[cfg_attr(verus_keep_ghost, verus_spec(decreases self))]
     pub fn structural_eq(&self, other: &Self) -> bool {
         match (self, other) {

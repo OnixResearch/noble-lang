@@ -1037,14 +1037,8 @@ pub fn verify_boundary_ledger_json(raw: &str) -> RRes<VerifiedBoundaryLedger> {
         pr.receipt_blake3.as_str().as_bytes(),
         body.ledger_blake3.as_str().as_bytes(),
     ];
-    let o0 = match &pr.manifest_blake3 {
-        Some(x) => Some(x.as_str().as_bytes()),
-        None => None,
-    };
-    let o1 = match &pr.statement_authority {
-        Some(x) => Some(x.as_str().as_bytes()),
-        None => None,
-    };
+    let o0 = noble_verify_core::str_util::opt_str_bytes(&pr.manifest_blake3);
+    let o1 = noble_verify_core::str_util::opt_str_bytes(&pr.statement_authority);
     let f = [
         pr.con_ron_passed,
         pr.leanchecker_paranoid_passed,

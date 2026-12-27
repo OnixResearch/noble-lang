@@ -8,8 +8,8 @@ use noble_pcc_elf_core::{
 };
 use noble_verify_core::{
     option_b_dag::{
-        drain_copy_iter, utf8_lossy_empty, ByteListLayout as Bll, ExportDag,
-        ExportDecl, ExportDeclDigestCtx, ExportDeclKind, ExportExpr, ExportLit, OptionBNoStdError,
+        drain_copy_iter, utf8_lossy_empty, ByteListLayout as Bll, ExportDag, ExportDecl,
+        ExportDeclDigestCtx, ExportDeclKind, ExportExpr, ExportLit, OptionBNoStdError,
         OptionBNoStdExprAst,
     },
     ports::{
@@ -1385,43 +1385,7 @@ fn eq_sides<'a>(mut e: &'a Ast) -> Option<(&'a Ast, &'a Ast)> {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn optb_collect_consts(e: &Ast) -> BTreeSet<String> {
-    use OptionBNoStdExprAst::*;
-    let mut out: BTreeSet<String> = BTreeSet::new();
-    let mut st: Vec<&Ast> = vec![e];
-    let mut steps: usize = 0;
-    let max_steps: usize = 65_536;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant steps <= max_steps, decreases max_steps - steps))]
-    while steps < max_steps {
-        let c = match st.pop() {
-            Some(v) => v,
-            None => return out,
-        };
-        match c {
-            Const(n) | ConstLevels(n, _) => {
-                let _ = out.insert(n.clone());
-            }
-            App(f, a) | Lam { ty: f, body: a } | ForallE { ty: f, body: a } => {
-                st.push(&**f);
-                st.push(&**a);
-            }
-            LetE { ty, val, body } => {
-                st.push(&**ty);
-                st.push(&**val);
-                st.push(&**body);
-            }
-            Proj {
-                type_name: n,
-                idx: _,
-                struct_expr: s,
-            } => {
-                let _ = out.insert(n.clone());
-                st.push(&**s);
-            }
-            BVar(_) | Sort(_) | NatVal(_) | StrVal(_) => {}
-        }
-        steps = steps + 1;
-    }
-    out
+    e.collect_const_names().0
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -1436,33 +1400,13 @@ fn ast_all_base(e: &Ast, d: &ExportDag, au: &Set) -> bool {
             Some(v) => v,
             None => return true,
         };
-        match c {
-            Ast::Const(n) | Ast::ConstLevels(n, _) => match ns.lookup_dotted(n.as_str()) {
+        if let Some(n) = c.direct_const_name() {
+            match ns.lookup_dotted(n) {
                 Some(k) if !is_nb(d, k, au) => {}
                 _ => return false,
-            },
-            Ast::App(f, a) | Ast::Lam { ty: f, body: a } | Ast::ForallE { ty: f, body: a } => {
-                st.push(&**f);
-                st.push(&**a);
             }
-            Ast::LetE { ty, val, body } => {
-                st.push(&**ty);
-                st.push(&**val);
-                st.push(&**body);
-            }
-            Ast::Proj {
-                type_name: n,
-                idx: _,
-                struct_expr: s,
-            } => {
-                match ns.lookup_dotted(n.as_str()) {
-                    Some(k) if !is_nb(d, k, au) => {}
-                    _ => return false,
-                }
-                st.push(&**s);
-            }
-            Ast::BVar(_) | Ast::Sort(_) | Ast::NatVal(_) | Ast::StrVal(_) => {}
         }
+        c.push_children(&mut st);
         steps = steps + 1;
     }
     false
@@ -1479,33 +1423,12 @@ fn ast_no_linked_callees(e: &Ast) -> bool {
             Some(v) => v,
             None => return true,
         };
-        match c {
-            Ast::Const(n) | Ast::ConstLevels(n, _) => {
-                if n.as_str() == SW_INC || n.as_str() == SW_LC {
-                    return false;
-                }
+        if let Some(n) = c.direct_const_name() {
+            if n == SW_INC || n == SW_LC {
+                return false;
             }
-            Ast::App(f, a) | Ast::Lam { ty: f, body: a } | Ast::ForallE { ty: f, body: a } => {
-                st.push(&**f);
-                st.push(&**a);
-            }
-            Ast::LetE { ty, val, body } => {
-                st.push(&**ty);
-                st.push(&**val);
-                st.push(&**body);
-            }
-            Ast::Proj {
-                type_name: n,
-                idx: _,
-                struct_expr: s,
-            } => {
-                if n.as_str() == SW_INC || n.as_str() == SW_LC {
-                    return false;
-                }
-                st.push(&**s);
-            }
-            Ast::BVar(_) | Ast::Sort(_) | Ast::NatVal(_) | Ast::StrVal(_) => {}
         }
+        c.push_children(&mut st);
         steps = steps + 1;
     }
     false

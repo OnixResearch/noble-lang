@@ -62,7 +62,7 @@ impl BaseOleanClosure {
                 0 => STAGE_BASE_DEFS_MODULES.as_slice(),
                 _ => &[],
             },
-            Self::StoreWorld => match idx {
+            Self::StoreWorld | Self::StoreWorldRfc8439 => match idx {
                 0 => STAGE_WAVE_0.as_slice(),
                 1 => STAGE_WAVE_1.as_slice(),
                 2 => STAGE_WAVE_2.as_slice(),
@@ -70,17 +70,13 @@ impl BaseOleanClosure {
                 4 => STAGE_WAVE_4.as_slice(),
                 5 => STAGE_WAVE_5.as_slice(),
                 6 => STAGE_WAVE_6.as_slice(),
-                _ => &[],
-            },
-            Self::StoreWorldRfc8439 => match idx {
-                0 => STAGE_WAVE_0.as_slice(),
-                1 => STAGE_WAVE_1.as_slice(),
-                2 => STAGE_WAVE_2.as_slice(),
-                3 => STAGE_WAVE_3.as_slice(),
-                4 => STAGE_WAVE_4.as_slice(),
-                5 => STAGE_WAVE_5.as_slice(),
-                6 => STAGE_WAVE_6.as_slice(),
-                7 => STAGE_WAVE_7.as_slice(),
+                7 => {
+                    if matches!(self, Self::StoreWorldRfc8439) {
+                        STAGE_WAVE_7.as_slice()
+                    } else {
+                        &[]
+                    }
+                }
                 _ => &[],
             },
         }
