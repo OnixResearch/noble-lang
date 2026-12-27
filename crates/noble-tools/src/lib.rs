@@ -11,6 +11,7 @@
 //!   - `release_bundle`: consumer release bundle stager (`libnoble_crypto.npkg`, `libnoble_parse.npkg`, 4-ISA fat `.npkg`)
 
 pub mod crypto_so;
+pub mod dag_cli;
 pub mod evidence_transport;
 pub mod json_lower;
 pub mod linkset;
