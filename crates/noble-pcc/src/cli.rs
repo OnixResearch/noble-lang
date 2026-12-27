@@ -211,15 +211,31 @@ fn resolve_pins(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+fn map_lms_err<T>(r: Result<T, LmsError>) -> Er<T> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(cerr(e.code, e.message)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn map_lms_dec<T>(r: Result<T, DecodeObjError>) -> Er<T> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(err) => {
+            let (c, m) = map_decode_err(err, E_JP, E_JP, E_JP, "LMS");
+            Err(cerr(c, m))
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn rlms<P: HostIoPort>(io: &P, env: &LmsEnv) -> Er<String> {
     let LmsEnv(k, inp, pkh, pins, w) = env;
     if w.subcommand_tag() != 3 || w.lms_kind_tag() != k.tag() {
         return Err(cerr(E_U, k.as_str().to_owned()));
     }
-    let pk = match LmsPublicKey::from_hex(pkh.as_str()) {
-        Ok(v) => v,
-        Err(e) => return Err(cerr(e.code, e.message)),
-    };
+    let pk = map_lms_err(LmsPublicKey::from_hex(pkh.as_str()))?;
     let raw = rd(io, inp.as_str(), E_LIO)?;
     let map = match parse_strict_json_mapped(raw.as_str(), E_JP, E_JP, "LMS") {
         Ok(m) => m,
@@ -233,35 +249,14 @@ fn rlms<P: HostIoPort>(io: &P, env: &LmsEnv) -> Er<String> {
     jw.field_str("kind", k.as_str());
     match k {
         VerifyLmsEnvelopeKind::Raw => {
-            let e = match RawLmsEnv::from_json_obj(obj) {
-                Ok(v) => v,
-                Err(err) => {
-                    let (c, m) = map_decode_err(err, E_JP, E_JP, E_JP, "LMS");
-                    return Err(cerr(c, m));
-                }
-            };
-            let sig = match LmsSignature::from_hex(e.sig_hex.as_str()) {
-                Ok(v) => v,
-                Err(err) => return Err(cerr(err.code, err.message)),
-            };
-            let msg = match decode_hex(e.msg_hex.as_str()) {
-                Ok(v) => v,
-                Err(err) => return Err(cerr(err.code, err.message)),
-            };
-            let vs = match verify_lms_signature(&pk, &sig, msg.as_slice()) {
-                Ok(v) => v,
-                Err(err) => return Err(cerr(err.code, err.message)),
-            };
+            let e = map_lms_dec(RawLmsEnv::from_json_obj(obj))?;
+            let sig = map_lms_err(LmsSignature::from_hex(e.sig_hex.as_str()))?;
+            let msg = map_lms_err(decode_hex(e.msg_hex.as_str()))?;
+            let vs = map_lms_err(verify_lms_signature(&pk, &sig, msg.as_slice()))?;
             jw.field_obj("lms_signature", &vs);
         }
         VerifyLmsEnvelopeKind::Approval => {
-            let ap = match UntrustedLmsDossierApproval::from_json_obj(obj) {
-                Ok(v) => v,
-                Err(err) => {
-                    let (c, m) = map_decode_err(err, E_JP, E_JP, E_JP, "LMS");
-                    return Err(cerr(c, m));
-                }
-            };
+            let ap = map_lms_dec(UntrustedLmsDossierApproval::from_json_obj(obj))?;
             let h = resolve_pins(
                 &AP_PINS,
                 &[&pins[0], &pins[1], &pins[2], &pins[3]],
@@ -283,13 +278,7 @@ fn rlms<P: HostIoPort>(io: &P, env: &LmsEnv) -> Er<String> {
             jw.field_obj("approval", &va);
         }
         VerifyLmsEnvelopeKind::Receipt => {
-            let e = match UntrustedLmsSignedReceiptEnvelope::from_json_obj(obj) {
-                Ok(v) => v,
-                Err(err) => {
-                    let (c, m) = map_decode_err(err, E_JP, E_JP, E_JP, "LMS");
-                    return Err(cerr(c, m));
-                }
-            };
+            let e = map_lms_dec(UntrustedLmsSignedReceiptEnvelope::from_json_obj(obj))?;
             let h = resolve_pins(
                 &RC_PINS,
                 &[&pins[4], &pins[5]],

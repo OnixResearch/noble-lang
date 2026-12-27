@@ -2049,16 +2049,15 @@ pub fn verify_option_b_export_file<P: HostIoPort>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub fn verify_option_b_export_bytes_bounded<P: HostIoPort>(
+fn verify_statement_bounded<P: HostIoPort>(
     io: &P,
     raw: &[u8],
     max: usize,
-    b: &OptionBTargetBinding,
-    p: &Ast,
+    stmt: Statement<'_>,
     pb: &OptionBPinnedBaseClosure,
 ) -> RRes<VerifiedOptionBExport> {
     let sef = SealedExportFile::from_bytes(io, raw, max)?;
-    match verify_sealed(io, &sef, Statement::External(b, p), pb) {
+    match verify_sealed(io, &sef, stmt, pb) {
         Ok(v) => Ok(v),
         Err(e) => {
             sef.cleanup(io);
@@ -2068,20 +2067,25 @@ pub fn verify_option_b_export_bytes_bounded<P: HostIoPort>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn verify_option_b_export_bytes_bounded<P: HostIoPort>(
+    io: &P,
+    raw: &[u8],
+    max: usize,
+    b: &OptionBTargetBinding,
+    p: &Ast,
+    pb: &OptionBPinnedBaseClosure,
+) -> RRes<VerifiedOptionBExport> {
+    verify_statement_bounded(io, raw, max, Statement::External(b, p), pb)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) fn verify_statement<P: HostIoPort>(
     io: &P,
     raw: &[u8],
     stmt: Statement<'_>,
     pb: &OptionBPinnedBaseClosure,
 ) -> RRes<VerifiedOptionBExport> {
-    let sef = SealedExportFile::from_bytes(io, raw, nz_quota(raw.len()))?;
-    match verify_sealed(io, &sef, stmt, pb) {
-        Ok(v) => Ok(v),
-        Err(e) => {
-            sef.cleanup(io);
-            Err(e)
-        }
-    }
+    verify_statement_bounded(io, raw, nz_quota(raw.len()), stmt, pb)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]

@@ -18,8 +18,8 @@ use noble_pcc_elf_core::{
 use noble_verify_core::{
     option_b_dag::decode_utf8_string,
     ports::{
-        concat_strs, path_join, path_parent, u64_to_decimal_string, HostCmdSpec, HostIoPort,
-        HostPathMeta,
+        concat_strs, path_join, path_parent, u64_to_decimal_string, HostCmdSpec, HostIoError,
+        HostIoPort, HostPathMeta,
     },
 };
 #[cfg(verus_keep_ghost)]
@@ -143,11 +143,16 @@ fn b3h(b: &[u8]) -> String {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+fn map_io<T>(r: Result<T, HostIoError>, c: &'static str, p: &str) -> RRes<T> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(pe(c, p, e.message.as_str())),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn lstat<P: HostIoPort>(io: &P, p: &str, c: &'static str) -> RRes<HostPathMeta> {
-    let m = match io.symlink_metadata(p) {
-        Ok(v) => v,
-        Err(e) => return Err(pe(c, p, e.message.as_str())),
-    };
+    let m = map_io(io.symlink_metadata(p), c, p)?;
     match v_nosym(m.is_symlink) {
         Ok(()) => Ok(m),
         Err(e) => Err(cce(e)),
@@ -156,28 +161,19 @@ fn lstat<P: HostIoPort>(io: &P, p: &str, c: &'static str) -> RRes<HostPathMeta> 
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn write_ro<P: HostIoPort>(io: &P, p: &str, b: &[u8]) -> RRes<()> {
-    match io.write_file(p, b, true, Some(RW_FM)) {
-        Ok(()) => {}
-        Err(e) => return Err(pe(E_IO, p, e.message.as_str())),
-    }
+    map_io(io.write_file(p, b, true, Some(RW_FM)), E_IO, p)?;
     set_mode_optb(io, p, FM_SEAL)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn read_reg<P: HostIoPort>(io: &P, p: &str, max: u64, c: &'static str) -> RRes<Vec<u8>> {
     let _ = lstat(io, p, c)?;
-    let fm = match io.metadata(p) {
-        Ok(v) => v,
-        Err(e) => return Err(pe(c, p, e.message.as_str())),
-    };
+    let fm = map_io(io.metadata(p), c, p)?;
     match v_reg_f(fm.is_file, fm.len, max) {
         Ok(()) => {}
         Err(_) => return Err(pe(c, p, "b")),
     }
-    let b = match io.read_file(p, Some(max)) {
-        Ok(v) => v,
-        Err(e) => return Err(pe(c, p, e.message.as_str())),
-    };
+    let b = map_io(io.read_file(p, Some(max)), c, p)?;
     match v_rlen(b.len() as u64, max) {
         Ok(()) => Ok(b),
         Err(_) => Err(pe(c, p, "l")),
@@ -186,10 +182,7 @@ fn read_reg<P: HostIoPort>(io: &P, p: &str, max: u64, c: &'static str) -> RRes<V
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn audit_meta<P: HostIoPort>(io: &P, p: &str) -> RRes<bool> {
-    let m = match io.symlink_metadata(p) {
-        Ok(v) => v,
-        Err(e) => return Err(pe(E_IO, p, e.message.as_str())),
-    };
+    let m = map_io(io.symlink_metadata(p), E_IO, p)?;
     let mb = if m.has_unix_meta { m.mode } else { 0u32 };
     match audit_stage_file_metadata(m.is_symlink, m.is_file, mb, m.len, MAX_OL) {
         Ok(v) => Ok(v),
@@ -359,10 +352,7 @@ impl VerifiedBaseOleanStage {
             Err(e) => return Err(cce(e)),
         }
         let mods = cl.modules();
-        let names = match io.read_dir_names(dir) {
-            Ok(v) => v,
-            Err(e) => return Err(pe(E_IO, dir, e.message.as_str())),
-        };
+        let names = map_io(io.read_dir_names(dir), E_IO, dir)?;
         let mut nms: Vec<String> = Vec::new();
         let mut ni: usize = 0;
         #[cfg_attr(verus_keep_ghost, verus_spec(invariant ni <= names@.len(), decreases names@.len() - ni))]
@@ -552,10 +542,7 @@ impl VerifiedBaseOleanStage {
         if ex(io, kdir.as_str()) {
             return Self::load_dir(io, kdir.as_str(), tc, cl, k, true);
         }
-        let canon = match io.canonicalize(pdir) {
-            Ok(v) => v,
-            Err(e) => return Err(pe(E_SM, pdir, e.message.as_str())),
-        };
+        let canon = map_io(io.canonicalize(pdir), E_SM, pdir)?;
         let mut sorted_names: Vec<String> = Vec::new();
         let mut mi: usize = 0;
         #[cfg_attr(verus_keep_ghost, verus_spec(invariant mi <= mods@.len(), decreases mods@.len() - mi))]
