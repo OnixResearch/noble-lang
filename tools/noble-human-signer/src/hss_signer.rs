@@ -299,7 +299,10 @@ fn replay_hss_leaf_journal_with_tail(
         let entry: HssLeafJournalEntry = serde_json::from_str(line).map_err(|e| {
             SignerError::new(
                 E_SIGNER_STATE_CORRUPT,
-                format!("corrupt leaf_journal.ndjson line {}: {e}", line_no.saturating_add(1)),
+                format!(
+                    "corrupt leaf_journal.ndjson line {}: {e}",
+                    line_no.saturating_add(1)
+                ),
             )
         })?;
         let HssLeafJournalEntry {
@@ -389,12 +392,14 @@ fn replay_hss_leaf_journal(
     Ok((l0, l1, total, chain))
 }
 
-fn append_hss_journal_entry(
+pub(crate) fn append_secret_ndjson_line<T: Serialize>(
     journal_path: &Path,
-    entry: &HssLeafJournalEntry,
+    entry: &T,
+    entry_label: &str,
 ) -> Result<(), SignerError> {
-    let mut line = serde_json::to_vec(entry)
-        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize HSS journal entry: {e}")))?;
+    let mut line = serde_json::to_vec(entry).map_err(|e| {
+        SignerError::new(E_SIGNER_BAD_JSON, format!("serialize {entry_label}: {e}"))
+    })?;
     line.push(b'\n');
     let mut file = OpenOptions::new()
         .append(true)
@@ -421,19 +426,32 @@ fn append_hss_journal_entry(
     if !meta.file_type().is_file() {
         return Err(SignerError::new(
             E_SIGNER_IO,
-            format!("leaf_journal.ndjson `{}` is not a regular file", journal_path.display()),
+            format!(
+                "leaf_journal.ndjson `{}` is not a regular file",
+                journal_path.display()
+            ),
         ));
     }
     let mode = meta.permissions().mode() & 0o777;
     if (mode & 0o077) != 0 {
         return Err(SignerError::new(
             E_SIGNER_INSECURE_PERMS,
-            format!("leaf_journal.ndjson has insecure permissions 0o{:03o} (must be 0o600)", mode),
+            format!(
+                "leaf_journal.ndjson has insecure permissions 0o{:03o} (must be 0o600)",
+                mode
+            ),
         ));
     }
     file.write_all(&line)
         .and_then(|()| file.sync_all())
         .map_err(|e| SignerError::new(E_SIGNER_IO, format!("fsync leaf_journal.ndjson: {e}")))
+}
+
+fn append_hss_journal_entry(
+    journal_path: &Path,
+    entry: &HssLeafJournalEntry,
+) -> Result<(), SignerError> {
+    append_secret_ndjson_line(journal_path, entry, "HSS journal entry")
 }
 
 /// Parsed & verified 4-layer identity fields extracted from a frozen Noble spec dossier JSON.
@@ -504,7 +522,12 @@ fn infer_repo_root_for_dossier(hint: Option<&Path>) -> PathBuf {
             Some(start)
         };
         while let Some(dir) = cur {
-            if dir.join("verification").join("gpu-lower").join("proofs").is_dir() {
+            if dir
+                .join("verification")
+                .join("gpu-lower")
+                .join("proofs")
+                .is_dir()
+            {
                 return dir;
             }
             cur = dir.parent().map(Path::to_path_buf);
@@ -547,12 +570,18 @@ impl VerifiedDossier {
 
     /// Verify raw dossier JSON with an explicit `repo_root` for on-disk v2 Lean behavioral spec
     /// binding checks.
-    pub fn verify_json_str_with_repo_root(raw: &str, repo_root: &Path) -> Result<Self, SignerError> {
+    pub fn verify_json_str_with_repo_root(
+        raw: &str,
+        repo_root: &Path,
+    ) -> Result<Self, SignerError> {
         // 1. Strict canonical JSON parse (rejects duplicate keys, BOM, __proto__, floats, trailing bytes).
         let parsed = noble_spec_dossier::canon::parse_canon_json(raw).map_err(|e| {
             SignerError::new(
                 E_SIGNER_DOSSIER_INVALID,
-                format!("strict canonical dossier JSON parse failed ({}): {e}", e.code.as_str()),
+                format!(
+                    "strict canonical dossier JSON parse failed ({}): {e}",
+                    e.code.as_str()
+                ),
             )
         })?;
         let val = parsed.to_serde_value();
@@ -748,13 +777,19 @@ pub(crate) fn ensure_private_key_dir(key_dir: &Path) -> Result<(), SignerError> 
         if meta.file_type().is_symlink() {
             return Err(SignerError::new(
                 E_SIGNER_SYMLINK_FORBIDDEN,
-                format!("key directory `{}` must not be a symlink", key_dir.display()),
+                format!(
+                    "key directory `{}` must not be a symlink",
+                    key_dir.display()
+                ),
             ));
         }
         if !meta.is_dir() {
             return Err(SignerError::new(
                 E_SIGNER_IO,
-                format!("key path `{}` exists and is not a directory", key_dir.display()),
+                format!(
+                    "key path `{}` exists and is not a directory",
+                    key_dir.display()
+                ),
             ));
         }
         let mode = meta.permissions().mode() & 0o777;
@@ -816,14 +851,21 @@ pub(crate) fn acquire_key_dir_lock(key_dir: &Path) -> Result<File, SignerError> 
     file.try_lock().map_err(|e| {
         SignerError::new(
             E_SIGNER_LOCK_BUSY,
-            format!("signer key directory `{}` is locked by another process: {e}", key_dir.display()),
+            format!(
+                "signer key directory `{}` is locked by another process: {e}",
+                key_dir.display()
+            ),
         )
     })?;
     Ok(file)
 }
 
 /// Crash-safe atomic write with `O_NOFOLLOW` + `create_new` + `0o600` + `fsync` + atomic rename + dir `fsync`.
-pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8], file_mode: u32) -> Result<(), SignerError> {
+pub(crate) fn atomic_write_file(
+    dest: &Path,
+    bytes: &[u8],
+    file_mode: u32,
+) -> Result<(), SignerError> {
     let parent = dest.parent().ok_or_else(|| {
         SignerError::new(
             E_SIGNER_IO,
@@ -834,7 +876,10 @@ pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8], file_mode: u32) -> Re
         fs::create_dir_all(parent).map_err(|e| {
             SignerError::new(
                 E_SIGNER_IO,
-                format!("failed creating parent directory `{}`: {e}", parent.display()),
+                format!(
+                    "failed creating parent directory `{}`: {e}",
+                    parent.display()
+                ),
             )
         })?;
     }
@@ -847,15 +892,12 @@ pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8], file_mode: u32) -> Re
         }
     }
 
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| {
-            SignerError::new(
-                E_SIGNER_IO,
-                format!("invalid destination filename `{}`", dest.display()),
-            )
-        })?;
+    let file_name = dest.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        SignerError::new(
+            E_SIGNER_IO,
+            format!("invalid destination filename `{}`", dest.display()),
+        )
+    })?;
     let pid = std::process::id();
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
@@ -869,7 +911,10 @@ pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8], file_mode: u32) -> Re
         .map_err(|e| {
             SignerError::new(
                 E_SIGNER_IO,
-                format!("failed creating atomic temp file `{}`: {e}", tmp_path.display()),
+                format!(
+                    "failed creating atomic temp file `{}`: {e}",
+                    tmp_path.display()
+                ),
             )
         })?;
     if let Err(e) = tmp.write_all(bytes).and_then(|()| tmp.sync_all()) {
@@ -884,7 +929,10 @@ pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8], file_mode: u32) -> Re
         }
         return Err(SignerError::new(
             E_SIGNER_IO,
-            format!("failed writing/fsyncing temp file `{}`: {e}", tmp_path.display()),
+            format!(
+                "failed writing/fsyncing temp file `{}`: {e}",
+                tmp_path.display()
+            ),
         ));
     }
     drop(tmp);
@@ -913,13 +961,19 @@ pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8], file_mode: u32) -> Re
     let dir_file = File::open(parent).map_err(|e| {
         SignerError::new(
             E_SIGNER_IO,
-            format!("failed opening parent directory `{}` for fsync: {e}", parent.display()),
+            format!(
+                "failed opening parent directory `{}` for fsync: {e}",
+                parent.display()
+            ),
         )
     })?;
     dir_file.sync_all().map_err(|e| {
         SignerError::new(
             E_SIGNER_IO,
-            format!("failed fsync on parent directory `{}`: {e}", parent.display()),
+            format!(
+                "failed fsync on parent directory `{}`: {e}",
+                parent.display()
+            ),
         )
     })?;
     Ok(())
@@ -976,11 +1030,13 @@ pub(crate) fn read_secret_file(path: &Path) -> Result<String, SignerError> {
 }
 
 pub(crate) fn csprng_bytes(out: &mut [u8]) -> Result<(), SignerError> {
-    let mut urandom = File::open("/dev/urandom").map_err(|e| {
-        SignerError::new(E_SIGNER_IO, format!("failed opening /dev/urandom: {e}"))
-    })?;
+    let mut urandom = File::open("/dev/urandom")
+        .map_err(|e| SignerError::new(E_SIGNER_IO, format!("failed opening /dev/urandom: {e}")))?;
     urandom.read_exact(out).map_err(|e| {
-        SignerError::new(E_SIGNER_IO, format!("failed reading CSPRNG bytes from /dev/urandom: {e}"))
+        SignerError::new(
+            E_SIGNER_IO,
+            format!("failed reading CSPRNG bytes from /dev/urandom: {e}"),
+        )
     })
 }
 
@@ -1098,12 +1154,7 @@ fn lms_internal_hash(tree_i: &[u8; 16], r: u32, left: &[u8; 32], right: &[u8; 32
     shake256_32(&buf)
 }
 
-fn compute_lms_leaf(
-    height: LmsTreeHeight,
-    tree_i: &[u8; 16],
-    seed: &[u8; 32],
-    q: u32,
-) -> [u8; 32] {
+fn compute_lms_leaf(height: LmsTreeHeight, tree_i: &[u8; 16], seed: &[u8; 32], q: u32) -> [u8; 32] {
     let q_be = q.to_be_bytes();
     let mut zs = [[0u8; 32]; LMOTS_P];
     for (i, i_u16) in (0..LMOTS_P).zip(0u16..) {
@@ -1126,8 +1177,9 @@ pub(crate) fn build_full_lms_tree(
     seed: &[u8; 32],
 ) -> Result<(LmsPublicKey, Vec<[u8; 32]>), SignerError> {
     let max_leaves = height.max_leaves();
-    let max_leaves_usize = usize::try_from(max_leaves)
-        .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("tree size overflow: {e}")))?;
+    let max_leaves_usize = usize::try_from(max_leaves).map_err(|e| {
+        SignerError::new(E_SIGNER_STATE_CORRUPT, format!("tree size overflow: {e}"))
+    })?;
     let total_slots = max_leaves_usize.saturating_mul(2);
     let mut nodes = vec![[0u8; 32]; total_slots];
 
@@ -1142,8 +1194,9 @@ pub(crate) fn build_full_lms_tree(
 
     if workers <= 1 {
         for (q_usize, slot) in leaf_slice.iter_mut().enumerate() {
-            let q = u32::try_from(q_usize)
-                .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("leaf idx overflow: {e}")))?;
+            let q = u32::try_from(q_usize).map_err(|e| {
+                SignerError::new(E_SIGNER_STATE_CORRUPT, format!("leaf idx overflow: {e}"))
+            })?;
             *slot = compute_lms_leaf(height, tree_i, seed, q);
         }
     } else {
@@ -1164,8 +1217,9 @@ pub(crate) fn build_full_lms_tree(
     }
 
     for r in (1..max_leaves_usize).rev() {
-        let r_u32 = u32::try_from(r)
-            .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("node idx overflow: {e}")))?;
+        let r_u32 = u32::try_from(r).map_err(|e| {
+            SignerError::new(E_SIGNER_STATE_CORRUPT, format!("node idx overflow: {e}"))
+        })?;
         let left = nodes[r.saturating_mul(2)];
         let right = nodes[r.saturating_mul(2).saturating_add(1)];
         nodes[r] = lms_internal_hash(tree_i, r_u32, &left, &right);
@@ -1176,8 +1230,12 @@ pub(crate) fn build_full_lms_tree(
     pk_wire[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
     pk_wire[8..24].copy_from_slice(tree_i);
     pk_wire[24..56].copy_from_slice(&nodes[1]);
-    let pk = LmsPublicKey::from_bytes(&pk_wire)
-        .map_err(|e| SignerError::new(e.code, format!("generated invalid LMS pubkey: {}", e.message)))?;
+    let pk = LmsPublicKey::from_bytes(&pk_wire).map_err(|e| {
+        SignerError::new(
+            e.code,
+            format!("generated invalid LMS pubkey: {}", e.message),
+        )
+    })?;
     Ok((pk, nodes))
 }
 
@@ -1200,7 +1258,10 @@ pub(crate) fn sign_lms_leaf(
     if msg.len() > LMS_MAX_MSG_BYTES {
         return Err(SignerError::new(
             E_SIGNER_DOSSIER_INVALID,
-            format!("signing message {} bytes exceeds LMS_MAX_MSG_BYTES ({LMS_MAX_MSG_BYTES})", msg.len()),
+            format!(
+                "signing message {} bytes exceeds LMS_MAX_MSG_BYTES ({LMS_MAX_MSG_BYTES})",
+                msg.len()
+            ),
         ));
     }
     let q_be = q.to_be_bytes();
@@ -1228,8 +1289,9 @@ pub(crate) fn sign_lms_leaf(
     }
     wire.extend_from_slice(&height.lms_typecode().to_be_bytes());
 
-    let mut node_num = usize::try_from(max_leaves.saturating_add(q))
-        .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("leaf node overflow: {e}")))?;
+    let mut node_num = usize::try_from(max_leaves.saturating_add(q)).map_err(|e| {
+        SignerError::new(E_SIGNER_STATE_CORRUPT, format!("leaf node overflow: {e}"))
+    })?;
     for _ in 0..height.height() {
         let sibling_idx = node_num ^ 1;
         let sibling = nodes.get(sibling_idx).ok_or_else(|| {
@@ -1242,8 +1304,12 @@ pub(crate) fn sign_lms_leaf(
         node_num >>= 1;
     }
 
-    LmsSignature::from_bytes(&wire)
-        .map_err(|e| SignerError::new(e.code, format!("generated invalid LMS signature: {}", e.message)))
+    LmsSignature::from_bytes(&wire).map_err(|e| {
+        SignerError::new(
+            e.code,
+            format!("generated invalid LMS signature: {}", e.message),
+        )
+    })
 }
 
 fn derive_child_tree_material(
@@ -1288,8 +1354,9 @@ pub(crate) fn decode_nodes_hex(
     nodes_hex: &[String],
     expected_root: &[u8; 32],
 ) -> Result<Vec<[u8; 32]>, SignerError> {
-    let max_leaves_usize = usize::try_from(height.max_leaves())
-        .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("tree size overflow: {e}")))?;
+    let max_leaves_usize = usize::try_from(height.max_leaves()).map_err(|e| {
+        SignerError::new(E_SIGNER_STATE_CORRUPT, format!("tree size overflow: {e}"))
+    })?;
     let expected_count = max_leaves_usize.saturating_mul(2).saturating_sub(1);
     if nodes_hex.len() != expected_count {
         return Err(SignerError::new(
@@ -1303,8 +1370,12 @@ pub(crate) fn decode_nodes_hex(
     }
     let mut nodes = vec![[0u8; 32]; max_leaves_usize.saturating_mul(2)];
     for (idx, h) in nodes_hex.iter().enumerate() {
-        let raw = decode_hex(h)
-            .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("bad node hex: {}", e.message)))?;
+        let raw = decode_hex(h).map_err(|e| {
+            SignerError::new(
+                E_SIGNER_STATE_CORRUPT,
+                format!("bad node hex: {}", e.message),
+            )
+        })?;
         if raw.len() != 32 {
             return Err(SignerError::new(
                 E_SIGNER_STATE_CORRUPT,
@@ -1322,34 +1393,34 @@ pub(crate) fn decode_nodes_hex(
     Ok(nodes)
 }
 
-pub(crate) fn decode_fixed_hex_32(label: &str, hex: &str) -> Result<[u8; 32], SignerError> {
-    let raw = decode_hex(hex.trim()).map_err(|e| {
-        SignerError::new(E_SIGNER_DOSSIER_INVALID, format!("invalid {label} hex: {}", e.message))
-    })?;
-    if raw.len() != 32 {
+fn decode_fixed_hex<const N: usize>(
+    code: &'static str,
+    label: &str,
+    hex: &str,
+) -> Result<[u8; N], SignerError> {
+    let raw = decode_hex(hex.trim())
+        .map_err(|e| SignerError::new(code, format!("invalid {label} hex: {}", e.message)))?;
+    if raw.len() != N {
         return Err(SignerError::new(
-            E_SIGNER_DOSSIER_INVALID,
-            format!("{label} must be 32 bytes (64 hex chars), got {} bytes", raw.len()),
+            code,
+            format!(
+                "{label} must be {N} bytes ({} hex chars), got {} bytes",
+                N * 2,
+                raw.len()
+            ),
         ));
     }
-    let mut out = [0u8; 32];
+    let mut out = [0u8; N];
     out.copy_from_slice(&raw);
     Ok(out)
 }
 
+pub(crate) fn decode_fixed_hex_32(label: &str, hex: &str) -> Result<[u8; 32], SignerError> {
+    decode_fixed_hex(E_SIGNER_DOSSIER_INVALID, label, hex)
+}
+
 pub(crate) fn decode_fixed_hex_16(label: &str, hex: &str) -> Result<[u8; 16], SignerError> {
-    let raw = decode_hex(hex.trim()).map_err(|e| {
-        SignerError::new(E_SIGNER_STATE_CORRUPT, format!("invalid {label} hex: {}", e.message))
-    })?;
-    if raw.len() != 16 {
-        return Err(SignerError::new(
-            E_SIGNER_STATE_CORRUPT,
-            format!("{label} must be 16 bytes (32 hex chars), got {} bytes", raw.len()),
-        ));
-    }
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&raw);
-    Ok(out)
+    decode_fixed_hex(E_SIGNER_STATE_CORRUPT, label, hex)
 }
 
 // ============================================================================
@@ -1416,8 +1487,12 @@ pub fn recover_hss_state_forward_burn(
             "unexpected root_key.json schema",
         ));
     }
-    let root_pk = HssPublicKey::from_hex(&hss_pubkey_hex)
-        .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("invalid root_key hss_pubkey_hex: {}", e.message)))?;
+    let root_pk = HssPublicKey::from_hex(&hss_pubkey_hex).map_err(|e| {
+        SignerError::new(
+            E_SIGNER_STATE_CORRUPT,
+            format!("invalid root_key hss_pubkey_hex: {}", e.message),
+        )
+    })?;
     let recomputed_root_b3 = blake3::Hash::from_bytes(root_pk.pubkey_blake3())
         .to_hex()
         .to_string();
@@ -1442,7 +1517,8 @@ pub fn recover_hss_state_forward_burn(
         total_signatures_issued,
         last_updated_utc: _,
     } = state;
-    if state_schema != STATE_SCHEMA || state_root_b3 != root_pubkey_blake3 || state_height != height {
+    if state_schema != STATE_SCHEMA || state_root_b3 != root_pubkey_blake3 || state_height != height
+    {
         return Err(SignerError::new(
             E_SIGNER_STATE_CORRUPT,
             "state.json metadata disagrees with root_key.json",
@@ -1640,14 +1716,14 @@ pub fn init_hss_key(
         last_updated_utc: created_at_utc.clone(),
     };
 
-    let root_json = ZeroizingVec::new(
-        serde_json::to_vec_pretty(&stored_root)
-            .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize root key: {e}")))?,
-    );
-    let cache_json = ZeroizingVec::new(
-        serde_json::to_vec_pretty(&child0_cache)
-            .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize child cache: {e}")))?,
-    );
+    let root_json =
+        ZeroizingVec::new(serde_json::to_vec_pretty(&stored_root).map_err(|e| {
+            SignerError::new(E_SIGNER_BAD_JSON, format!("serialize root key: {e}"))
+        })?);
+    let cache_json =
+        ZeroizingVec::new(serde_json::to_vec_pretty(&child0_cache).map_err(|e| {
+            SignerError::new(E_SIGNER_BAD_JSON, format!("serialize child cache: {e}"))
+        })?);
     let state_json = serde_json::to_vec_pretty(&initial_state)
         .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize leaf state: {e}")))?;
 
@@ -1656,7 +1732,11 @@ pub fn init_hss_key(
     zeroize_string(&mut child0_cache.child_seed_hex);
 
     atomic_write_file(&root_key_path, root_json.as_slice(), 0o600)?;
-    atomic_write_file(&key_dir.join(CHILD_CACHE_FILE), cache_json.as_slice(), 0o600)?;
+    atomic_write_file(
+        &key_dir.join(CHILD_CACHE_FILE),
+        cache_json.as_slice(),
+        0o600,
+    )?;
     atomic_write_file(&state_path, &state_json, 0o600)?;
     atomic_write_file(&key_dir.join(LEAF_JOURNAL_FILE), b"", 0o600)?;
 
@@ -1674,8 +1754,9 @@ pub fn init_hss_key(
         root_pubkey_blake3,
         created_at_utc,
     };
-    let pub_json = serde_json::to_vec_pretty(&exported)
-        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize pubkey export: {e}")))?;
+    let pub_json = serde_json::to_vec_pretty(&exported).map_err(|e| {
+        SignerError::new(E_SIGNER_BAD_JSON, format!("serialize pubkey export: {e}"))
+    })?;
     atomic_write_file(out_pubkey, &pub_json, 0o644)?;
     Ok(exported)
 }
@@ -1711,7 +1792,10 @@ fn build_and_sign_child_cache(
     verify_lms_signature(ctx.top_pk, &sig0, &child_pk_wire).map_err(|e| {
         SignerError::new(
             E_SIGNER_STATE_CORRUPT,
-            format!("self-check failed for Level-0 child signature q={level0_q}: {}", e.message),
+            format!(
+                "self-check failed for Level-0 child signature q={level0_q}: {}",
+                e.message
+            ),
         )
     })?;
     Ok(StoredActiveChildCache {
@@ -1789,8 +1873,12 @@ pub fn sign_dossier(
         ));
     }
 
-    let root_pk = HssPublicKey::from_hex(&hss_pubkey_hex)
-        .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("invalid root_key hss_pubkey_hex: {}", e.message)))?;
+    let root_pk = HssPublicKey::from_hex(&hss_pubkey_hex).map_err(|e| {
+        SignerError::new(
+            E_SIGNER_STATE_CORRUPT,
+            format!("invalid root_key hss_pubkey_hex: {}", e.message),
+        )
+    })?;
     if root_pk.tree_height() != height {
         zeroize_string(&mut root_seed_hex);
         zeroize_string(&mut child_master_seed_hex);
@@ -1836,7 +1924,8 @@ pub fn sign_dossier(
         last_updated_utc: _,
     } = state;
 
-    if state_schema != STATE_SCHEMA || state_root_b3 != root_pubkey_blake3 || state_height != height {
+    if state_schema != STATE_SCHEMA || state_root_b3 != root_pubkey_blake3 || state_height != height
+    {
         return Err(SignerError::new(
             E_SIGNER_STATE_CORRUPT,
             "state.json metadata disagrees with root_key.json",
@@ -1958,10 +2047,18 @@ pub fn sign_dossier(
     };
     let mut child_cache = load_or_rotate_child_cache(&cache_path, &root_ctx, next_level0_q)?;
 
-    let child_pk = LmsPublicKey::from_hex(&child_cache.child_pubkey_hex)
-        .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("invalid cached child_pk: {}", e.message)))?;
-    let sig0 = LmsSignature::from_hex(&child_cache.signed_pub_key_sig_hex)
-        .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("invalid cached sig0: {}", e.message)))?;
+    let child_pk = LmsPublicKey::from_hex(&child_cache.child_pubkey_hex).map_err(|e| {
+        SignerError::new(
+            E_SIGNER_STATE_CORRUPT,
+            format!("invalid cached child_pk: {}", e.message),
+        )
+    })?;
+    let sig0 = LmsSignature::from_hex(&child_cache.signed_pub_key_sig_hex).map_err(|e| {
+        SignerError::new(
+            E_SIGNER_STATE_CORRUPT,
+            format!("invalid cached sig0: {}", e.message),
+        )
+    })?;
     let child_i = decode_fixed_hex_16("child_tree_i_hex", &child_cache.child_tree_i_hex)?;
     let child_seed = ZeroizingBytes::new(decode_fixed_hex_32(
         "child_seed_hex",
@@ -2009,8 +2106,9 @@ pub fn sign_dossier(
         total_signatures_issued: new_total,
         last_updated_utc: approved_at_utc.clone(),
     };
-    let updated_state_json = serde_json::to_vec_pretty(&updated_state)
-        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize updated state: {e}")))?;
+    let updated_state_json = serde_json::to_vec_pretty(&updated_state).map_err(|e| {
+        SignerError::new(E_SIGNER_BAD_JSON, format!("serialize updated state: {e}"))
+    })?;
     atomic_write_file(&state_path, &updated_state_json, 0o600)?;
 
     // Only AFTER both leaf_journal.ndjson and state.json are durably advanced do we mint OTS!
@@ -2029,8 +2127,12 @@ pub fn sign_dossier(
         .map_err(|e| SignerError::new(e.code, e.message))?;
 
     // Self-verify against trusted `noble-pcc::pqc_lms::verify_hss_signature` before writing output!
-    let audit = verify_hss_signature(&root_pk, &signing_msg, &hss_sig)
-        .map_err(|e| SignerError::new(e.code, format!("self-verify HSS signature failed: {}", e.message)))?;
+    let audit = verify_hss_signature(&root_pk, &signing_msg, &hss_sig).map_err(|e| {
+        SignerError::new(
+            e.code,
+            format!("self-verify HSS signature failed: {}", e.message),
+        )
+    })?;
 
     let approval = HssDossierApproval {
         schema: HSS_DOSSIER_APPROVAL_SCHEMA.to_string(),
@@ -2085,10 +2187,12 @@ fn load_or_rotate_child_cache(
     }
 
     let rotated = build_and_sign_child_cache(ctx, target_level0_q)?;
-    let cache_json = ZeroizingVec::new(
-        serde_json::to_vec_pretty(&rotated)
-            .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize rotated child cache: {e}")))?,
-    );
+    let cache_json = ZeroizingVec::new(serde_json::to_vec_pretty(&rotated).map_err(|e| {
+        SignerError::new(
+            E_SIGNER_BAD_JSON,
+            format!("serialize rotated child cache: {e}"),
+        )
+    })?);
     atomic_write_file(cache_path, cache_json.as_slice(), 0o600)?;
     Ok(rotated)
 }
@@ -2132,8 +2236,8 @@ pub fn verify_dossier_approval(
             format!("unexpected pubkey levels={levels}"),
         ));
     }
-    let root_pk = HssPublicKey::from_hex(&hss_pubkey_hex)
-        .map_err(|e| SignerError::new(e.code, e.message))?;
+    let root_pk =
+        HssPublicKey::from_hex(&hss_pubkey_hex).map_err(|e| SignerError::new(e.code, e.message))?;
     let expected_height_u32 = u32::try_from(root_pk.tree_height().height())
         .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("height overflow: {e}")))?;
     let expected_cap = u64::from(root_pk.tree_height().max_leaves())

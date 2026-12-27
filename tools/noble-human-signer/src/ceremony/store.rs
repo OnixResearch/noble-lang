@@ -2,9 +2,6 @@
 //! Crash-safe `0o600` / `O_NOFOLLOW` secret storage and monotonic leaf-index anti-reuse
 //! persistence (`state.json` + append-only BLAKE3-chained `leaf_journal.ndjson`).
 
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use noble_verify_core::pqc_lms::LmsTreeHeight;
@@ -15,32 +12,14 @@ use crate::ceremony::{
     CEREMONY_STATE_SCHEMA, E_CEREMONY_EXHAUSTED, E_CEREMONY_LEAF_REUSE, E_CEREMONY_STATE_CORRUPT,
 };
 use crate::hss_signer::{
-    acquire_key_dir_lock, atomic_write_file, current_utc_rfc3339, enforce_not_in_git_repo,
-    ensure_private_key_dir, read_secret_file, GitRepoKeyGuard, SignerError, ZeroizingString,
-    ZeroizingVec, E_SIGNER_BAD_JSON, E_SIGNER_INSECURE_PERMS, E_SIGNER_IO,
-    E_SIGNER_SYMLINK_FORBIDDEN,
+    acquire_key_dir_lock, append_secret_ndjson_line, atomic_write_file, current_utc_rfc3339,
+    enforce_not_in_git_repo, ensure_private_key_dir, read_secret_file, GitRepoKeyGuard,
+    SignerError, ZeroizingString, ZeroizingVec, E_SIGNER_BAD_JSON,
 };
 
 pub const CEREMONY_KEY_FILE: &str = "ceremony_key.json";
 pub const CEREMONY_STATE_FILE: &str = "state.json";
 pub const CEREMONY_JOURNAL_FILE: &str = "leaf_journal.ndjson";
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const O_NOFOLLOW: i32 = 0x20000;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-
-#[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0o4_000;
-#[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 0x0004;
-
-#[cfg(target_os = "linux")]
-const ELOOP_ERRNO: i32 = 40;
-#[cfg(target_os = "macos")]
-const ELOOP_ERRNO: i32 = 62;
 
 /// Immutable LMS secret material stored in `<dir>/ceremony_key.json` (`0o600`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,8 +111,9 @@ pub fn read_ceremony_leaf_state(
 ) -> Result<CeremonyLeafState, SignerError> {
     enforce_not_in_git_repo(key_dir, guard)?;
     let raw = read_secret_file(&key_dir.join(CEREMONY_STATE_FILE))?;
-    let state: CeremonyLeafState = serde_json::from_str(&raw)
-        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("parse ceremony state.json: {e}")))?;
+    let state: CeremonyLeafState = serde_json::from_str(&raw).map_err(|e| {
+        SignerError::new(E_SIGNER_BAD_JSON, format!("parse ceremony state.json: {e}"))
+    })?;
     if state.schema != CEREMONY_STATE_SCHEMA {
         return Err(SignerError::new(
             E_CEREMONY_STATE_CORRUPT,
@@ -148,12 +128,12 @@ pub(crate) fn write_initial_key_and_state(
     stored_key: &StoredCeremonyKey,
     initial_state: &CeremonyLeafState,
 ) -> Result<String, SignerError> {
-    let key_json = ZeroizingVec::new(
-        serde_json::to_vec_pretty(stored_key)
-            .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize ceremony key: {e}")))?,
-    );
-    let state_json = serde_json::to_vec_pretty(initial_state)
-        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize ceremony state: {e}")))?;
+    let key_json = ZeroizingVec::new(serde_json::to_vec_pretty(stored_key).map_err(|e| {
+        SignerError::new(E_SIGNER_BAD_JSON, format!("serialize ceremony key: {e}"))
+    })?);
+    let state_json = serde_json::to_vec_pretty(initial_state).map_err(|e| {
+        SignerError::new(E_SIGNER_BAD_JSON, format!("serialize ceremony state: {e}"))
+    })?;
     let state_blake3 = blake3::hash(&state_json).to_hex().to_string();
 
     atomic_write_file(&key_dir.join(CEREMONY_KEY_FILE), key_json.as_slice(), 0o600)?;
@@ -167,8 +147,9 @@ pub(crate) fn load_stored_key(
     expected_role: &str,
 ) -> Result<StoredCeremonyKey, SignerError> {
     let raw = ZeroizingString::new(read_secret_file(&key_dir.join(CEREMONY_KEY_FILE))?);
-    let key: StoredCeremonyKey = serde_json::from_str(raw.as_str())
-        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("parse ceremony_key.json: {e}")))?;
+    let key: StoredCeremonyKey = serde_json::from_str(raw.as_str()).map_err(|e| {
+        SignerError::new(E_SIGNER_BAD_JSON, format!("parse ceremony_key.json: {e}"))
+    })?;
     if key.schema != CEREMONY_KEY_SCHEMA || key.key_role != expected_role {
         return Err(SignerError::new(
             E_CEREMONY_STATE_CORRUPT,
@@ -198,7 +179,10 @@ fn replay_leaf_journal_with_tail(
         let entry: LeafJournalEntry = serde_json::from_str(line).map_err(|e| {
             SignerError::new(
                 E_CEREMONY_STATE_CORRUPT,
-                format!("corrupt leaf_journal.ndjson line {}: {e}", line_no.saturating_add(1)),
+                format!(
+                    "corrupt leaf_journal.ndjson line {}: {e}",
+                    line_no.saturating_add(1)
+                ),
             )
         })?;
         let LeafJournalEntry {
@@ -259,47 +243,7 @@ fn replay_leaf_journal(
 }
 
 fn append_journal_entry(journal_path: &Path, entry: &LeafJournalEntry) -> Result<(), SignerError> {
-    let mut line = serde_json::to_vec(entry)
-        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize journal entry: {e}")))?;
-    line.push(b'\n');
-    let mut file = OpenOptions::new()
-        .append(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(journal_path)
-        .map_err(|e| {
-            if e.raw_os_error() == Some(ELOOP_ERRNO) {
-                return SignerError::new(
-                    E_SIGNER_SYMLINK_FORBIDDEN,
-                    format!("refusing symlink journal `{}`", journal_path.display()),
-                );
-            }
-            SignerError::new(
-                E_SIGNER_IO,
-                format!("open leaf_journal.ndjson for append: {e}"),
-            )
-        })?;
-    let meta = file.metadata().map_err(|e| {
-        SignerError::new(
-            E_SIGNER_IO,
-            format!("fstat leaf_journal.ndjson failed: {e}"),
-        )
-    })?;
-    if !meta.file_type().is_file() {
-        return Err(SignerError::new(
-            E_SIGNER_IO,
-            format!("leaf_journal.ndjson `{}` is not a regular file", journal_path.display()),
-        ));
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        return Err(SignerError::new(
-            E_SIGNER_INSECURE_PERMS,
-            format!("leaf_journal.ndjson has insecure permissions 0o{:03o} (must be 0o600)", mode),
-        ));
-    }
-    file.write_all(&line)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| SignerError::new(E_SIGNER_IO, format!("fsync leaf_journal.ndjson: {e}")))
+    append_secret_ndjson_line(journal_path, entry, "journal entry")
 }
 
 /// Validate strict leaf monotonicity against `state.json`, `leaf_journal.ndjson`, and any
@@ -361,7 +305,9 @@ pub(crate) fn reserve_next_leaf_monotonic(
     }
     let issued_len = u32::try_from(issued_leaves.len()).unwrap_or(u32::MAX);
     if issued_len != next_leaf_index
-        || issued_leaves.iter().any(|rec| rec.leaf_index >= next_leaf_index)
+        || issued_leaves
+            .iter()
+            .any(|rec| rec.leaf_index >= next_leaf_index)
     {
         return Err(SignerError::new(
             E_CEREMONY_LEAF_REUSE,
@@ -389,7 +335,12 @@ pub(crate) fn reserve_next_leaf_monotonic(
 
     let reserved_q = next_leaf_index;
     let new_next = reserved_q.saturating_add(1);
-    let new_chain = step_chain_digest(&state_chain_blake3, reserved_q, target_id, target_digest_blake3);
+    let new_chain = step_chain_digest(
+        &state_chain_blake3,
+        reserved_q,
+        target_id,
+        target_digest_blake3,
+    );
 
     // Crash-safety barrier: append+fsync journal AND atomically update+fsync state.json BEFORE signing!
     let journal_entry = LeafJournalEntry {
@@ -422,8 +373,9 @@ pub(crate) fn reserve_next_leaf_monotonic(
         issued_leaves,
         last_updated_utc: timestamp_utc.to_string(),
     };
-    let updated_bytes = serde_json::to_vec_pretty(&updated_state)
-        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize updated state: {e}")))?;
+    let updated_bytes = serde_json::to_vec_pretty(&updated_state).map_err(|e| {
+        SignerError::new(E_SIGNER_BAD_JSON, format!("serialize updated state: {e}"))
+    })?;
     atomic_write_file(&state_path, &updated_bytes, 0o600)?;
 
     Ok((reserved_q, new_chain))
@@ -493,7 +445,9 @@ pub fn recover_ceremony_state_forward_burn(
     }
     let issued_len = u32::try_from(issued_leaves.len()).unwrap_or(u32::MAX);
     if issued_len != next_leaf_index
-        || issued_leaves.iter().any(|rec| rec.leaf_index >= next_leaf_index)
+        || issued_leaves
+            .iter()
+            .any(|rec| rec.leaf_index >= next_leaf_index)
     {
         return Err(SignerError::new(
             E_CEREMONY_LEAF_REUSE,
@@ -602,4 +556,3 @@ pub fn recover_ceremony_state_forward_burn(
         }
     }
 }
-

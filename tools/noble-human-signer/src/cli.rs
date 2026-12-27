@@ -70,10 +70,7 @@ fn set_once<T>(slot: &mut Option<T>, val: T, flag: &str) -> Result<(), SignerErr
 
 fn require_arg<T>(slot: Option<T>, flag: &str) -> Result<T, SignerError> {
     slot.ok_or_else(|| {
-        SignerError::new(
-            E_SIGNER_CLI_ARGS,
-            format!("missing required flag `{flag}`"),
-        )
+        SignerError::new(E_SIGNER_CLI_ARGS, format!("missing required flag `{flag}`"))
     })
 }
 
@@ -101,6 +98,26 @@ pub fn parse_args(args: &[String]) -> Result<Command, SignerError> {
     }
 }
 
+fn take_str_once(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    slot: &mut Option<String>,
+) -> Result<(), SignerError> {
+    let v = take_next_value(args, idx, flag)?;
+    set_once(slot, v, flag)
+}
+
+fn take_path_once(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    slot: &mut Option<PathBuf>,
+) -> Result<(), SignerError> {
+    let v = take_next_value(args, idx, flag)?;
+    set_once(slot, PathBuf::from(v), flag)
+}
+
 fn parse_init(args: &[String]) -> Result<Command, SignerError> {
     let mut key_dir: Option<PathBuf> = None;
     let mut height: Option<LmsTreeHeight> = None;
@@ -112,10 +129,7 @@ fn parse_init(args: &[String]) -> Result<Command, SignerError> {
     while i < args.len() {
         let flag = args[i].as_str();
         match flag {
-            "--key-dir" => {
-                let v = take_next_value(args, &mut i, flag)?;
-                set_once(&mut key_dir, PathBuf::from(v), flag)?;
-            }
+            "--key-dir" => take_path_once(args, &mut i, flag, &mut key_dir)?,
             "--height" => {
                 let v = take_next_value(args, &mut i, flag)?;
                 let h = match v.as_str() {
@@ -130,17 +144,9 @@ fn parse_init(args: &[String]) -> Result<Command, SignerError> {
                 };
                 set_once(&mut height, h, flag)?;
             }
-            "--owner" => {
-                let v = take_next_value(args, &mut i, flag)?;
-                set_once(&mut owner, v, flag)?;
-            }
-            "--out-pubkey" => {
-                let v = take_next_value(args, &mut i, flag)?;
-                set_once(&mut out_pubkey, PathBuf::from(v), flag)?;
-            }
-            "--allow-temp-for-test" => {
-                git_guard = GitRepoKeyGuard::AllowTempForTest;
-            }
+            "--owner" => take_str_once(args, &mut i, flag, &mut owner)?,
+            "--out-pubkey" => take_path_once(args, &mut i, flag, &mut out_pubkey)?,
+            "--allow-temp-for-test" => git_guard = GitRepoKeyGuard::AllowTempForTest,
             unknown => {
                 return Err(SignerError::new(
                     E_SIGNER_CLI_ARGS,
@@ -172,29 +178,12 @@ fn parse_sign_dossier(args: &[String]) -> Result<Command, SignerError> {
     while i < args.len() {
         let flag = args[i].as_str();
         match flag {
-            "--key-dir" => {
-                let v = take_next_value(args, &mut i, flag)?;
-                set_once(&mut key_dir, PathBuf::from(v), flag)?;
-            }
-            "--dossier" => {
-                let v = take_next_value(args, &mut i, flag)?;
-                set_once(&mut dossier, PathBuf::from(v), flag)?;
-            }
-            "--out-approval" => {
-                let v = take_next_value(args, &mut i, flag)?;
-                set_once(&mut out_approval, PathBuf::from(v), flag)?;
-            }
-            "--approved-by" => {
-                let v = take_next_value(args, &mut i, flag)?;
-                set_once(&mut approved_by, v, flag)?;
-            }
-            "--approved-at-utc" => {
-                let v = take_next_value(args, &mut i, flag)?;
-                set_once(&mut approved_at_utc, v, flag)?;
-            }
-            "--allow-temp-for-test" => {
-                git_guard = GitRepoKeyGuard::AllowTempForTest;
-            }
+            "--key-dir" => take_path_once(args, &mut i, flag, &mut key_dir)?,
+            "--dossier" => take_path_once(args, &mut i, flag, &mut dossier)?,
+            "--out-approval" => take_path_once(args, &mut i, flag, &mut out_approval)?,
+            "--approved-by" => take_str_once(args, &mut i, flag, &mut approved_by)?,
+            "--approved-at-utc" => take_str_once(args, &mut i, flag, &mut approved_at_utc)?,
+            "--allow-temp-for-test" => git_guard = GitRepoKeyGuard::AllowTempForTest,
             unknown => {
                 return Err(SignerError::new(
                     E_SIGNER_CLI_ARGS,
@@ -224,18 +213,9 @@ fn parse_verify_approval(args: &[String]) -> Result<Command, SignerError> {
     while i < args.len() {
         let flag = args[i].as_str();
         match flag {
-            "--pubkey" => {
-                let v = take_next_value(args, &mut i, flag)?;
-                set_once(&mut pubkey, PathBuf::from(v), flag)?;
-            }
-            "--dossier" => {
-                let v = take_next_value(args, &mut i, flag)?;
-                set_once(&mut dossier, PathBuf::from(v), flag)?;
-            }
-            "--approval" => {
-                let v = take_next_value(args, &mut i, flag)?;
-                set_once(&mut approval, PathBuf::from(v), flag)?;
-            }
+            "--pubkey" => take_path_once(args, &mut i, flag, &mut pubkey)?,
+            "--dossier" => take_path_once(args, &mut i, flag, &mut dossier)?,
+            "--approval" => take_path_once(args, &mut i, flag, &mut approval)?,
             unknown => {
                 return Err(SignerError::new(
                     E_SIGNER_CLI_ARGS,
