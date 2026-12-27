@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 use crate::{npkg_core::NpkgCoreIsaProfile as Isa, npkg_v3_core::*, recipe::*};
+use alloc::borrow::Cow;
 pub use noble_pcc_elf_core::tcb_parsers::store_lms_delta_core::store_pub::*;
 use noble_pcc_elf_core::{
     store_link_core::{resolve_base_table_slot_addr, ContractId256, StoreCasEntryRecord as Rec},
@@ -74,11 +75,13 @@ impl_getters!(@v StoreCasNode {
 });
 macro_rules! adm_ctors {
     ($($f:ident : $t:ty),+) => {
-        $(pub fn $f(a: &$t, deps: V<D>, caps: &[u64]) -> R<Self> {
+        $(#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
+        pub fn $f(a: &$t, deps: V<D>, caps: &[u64]) -> R<Self> {
             Self::from_view(a.view().structure(), true, deps, caps)
         })+
     };
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl N {
     cim!(@v s; pub is_proof_admitted() -> B => s.proof_admitted);
     im! {
@@ -94,6 +97,7 @@ impl N {
         from_npkg_v3_admitted: NpkgV3Admitted<'_>,
         from_npkg_v3_integrity_admitted: NpkgV3IntegrityAdmitted<'_>
     );
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn from_npkg_v3_structural_unadmitted(b: &[u8], deps: V<D>, caps: &[u64]) -> R<Self> {
         enforce_single_executable_container_magic(b)?;
         Self::from_view(
@@ -103,11 +107,20 @@ impl N {
             caps,
         )
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn from_view(v: &NpkgV3StructuralView<'_>, adm: B, deps: V<D>, caps: &[u64]) -> R<Self> {
         let pes = v.proof_entries();
-        let isa = pes.first().k(K::ZeroEntries)?.isa_profile();
+        if pes.is_empty() {
+            return Err(SE::ke(K::ZeroEntries));
+        }
+        let isa = pes[0].isa_profile();
         let img = v.native_exec_image().k(K::NpkgV3StructuralInvalid)?;
+        let img_sl: &[u8] = match &img {
+            Cow::Borrowed(sl) => sl,
+            Cow::Owned(v) => v.as_slice(),
+        };
         let (mut inp, mut i) = (V::new(), 0);
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= pes@.len(), decreases pes@.len() - i))]
         while i < pes.len() {
             let p = &pes[i];
             inp.push(sc::EntryInp::of(
@@ -118,7 +131,7 @@ impl N {
             i = i + 1;
         }
         let (hb3, pb3) = (v.header_blake3(), v.proof_table_blake3());
-        Self::from_parts(isa, [hb3, pb3], img.as_ref(), adm, deps, &inp, caps)
+        Self::from_parts(isa, [hb3, pb3], img_sl, adm, deps, &inp, caps)
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn from_parts(
@@ -251,6 +264,7 @@ sealed_record! {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ArtifactBaseTableCore(V<Bs>);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ArtifactBaseTableCore {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn new() -> Self {

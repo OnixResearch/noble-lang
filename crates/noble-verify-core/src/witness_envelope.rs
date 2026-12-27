@@ -3,7 +3,7 @@ use crate::{
     option_b_dag::{utf8_lossy_empty, Ops},
     recipe::*,
 };
-use alloc::borrow::{Cow, ToOwned};
+use alloc::borrow::ToOwned;
 use mini_json::{JsonValue as J, *};
 use noble_pcc_elf_core::tcb_parsers::dag_cic_env_core as dce;
 pub use noble_pcc_elf_core::tcb_parsers::dag_cic_env_core::VerifiedEnvelopeCodecWitness;
@@ -176,6 +176,9 @@ pub mod mini_json {
             }
         }
         let mut sc = StrictJsonScanner::new(s.as_bytes(), MAX_STRICT_JSON_DEPTH)?;
+        if sc.cur.pos > sc.cur.bytes.len() || sc.max_depth > MAX_STRICT_JSON_DEPTH {
+            return Err(M::Syntax("bounds".into()));
+        }
         let v = dce::env_codec_parse_json_value_core(&Ops, &Jb, &mut sc, s, 0, 1_000_000)?;
         sc.finish()?;
         Ok((
@@ -291,18 +294,11 @@ pub mod mini_json {
                 None => Err(E::missing(k)),
             };
         }
-        #[cfg_attr(
-            verus_keep_ghost,
-            verus_spec(requires forall|x: &J| f.requires((x,)))
-        )]
-        pub(crate) fn opt_with<T>(
-            self,
-            k: &str,
-            f: impl FnOnce(&J) -> Result<T, E>,
-        ) -> Result<Option<T>, E> {
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub(crate) fn opt_get(self, k: &str) -> Option<&'a J> {
             match self.0.get(k) {
-                None | Some(J::Null) => Ok(None),
-                Some(v) => Ok(Some(f(v)?)),
+                None | Some(J::Null) => None,
+                Some(v) => Some(v),
             }
         }
         og!(

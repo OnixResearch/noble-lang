@@ -18,6 +18,8 @@ pub mod resource_bound;
 pub mod store_linked;
 pub mod wasm_t2;
 pub mod witness_envelope;
+#[cfg(verus_keep_ghost)]
+pub use crate::option_b_dag::spec_digest32_nonzero;
 pub use crate::{
     binary_delta_export::*, evidence::*, lean_kernel_nostd::*, linked_admission::*, npkg_core::*,
     option_b_dag::*, pilot_binding::*, ports::*, pqc_lms::*, recipe::*, release_receipt_wire::*,

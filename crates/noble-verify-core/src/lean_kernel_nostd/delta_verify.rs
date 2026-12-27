@@ -68,17 +68,19 @@ fn map_delta_rr(r: &DeltaRecRule) -> (u32, u64, u32) {
 fn mk_export_rr(ctor: u32, nfields: u64, rhs: u64) -> Rr {
     RecRule { ctor, nfields, rhs }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn check_ax(env: &Kes<'_>, id: u32) -> R {
     let a = match env.tdig_id(id) {
         Ok(dig) => dig,
         Err(e) => return Err(Ne::new(EF, e.message)),
     };
     let name = env.dp(id);
-    match verify_permitted_axiom_admission(name.as_bytes(), &a) {
+    match verify_permitted_axiom_admission(name.as_str().as_bytes(), &a) {
         Ok(_) => Ok(()),
         Err(_) => Err(Ne::ke(EF)),
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn insert_mc_root(env: &Kes<'_>, name: &str, roots: &mut S3) -> R {
     match env.lk(name) {
         Some(id) => {
@@ -88,6 +90,7 @@ fn insert_mc_root(env: &Kes<'_>, name: &str, roots: &mut S3) -> R {
         None => Err(Ne::ke(QU)),
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn collect_ast_mc_roots(env: &Kes<'_>, root: &Ast, roots: &mut S3) -> R {
     let mut stack: V<&Ast> = V::new();
     stack.push(root);
@@ -109,7 +112,11 @@ fn collect_ast_mc_roots(env: &Kes<'_>, root: &Ast, roots: &mut S3) -> R {
                 stack.push(a);
                 stack.push(b);
             }
-            Ast::Lam { ty, body } | Ast::ForallE { ty, body } => {
+            Ast::Lam { ty, body } => {
+                stack.push(ty);
+                stack.push(body);
+            }
+            Ast::ForallE { ty, body } => {
                 stack.push(ty);
                 stack.push(body);
             }
@@ -118,7 +125,10 @@ fn collect_ast_mc_roots(env: &Kes<'_>, root: &Ast, roots: &mut S3) -> R {
                 stack.push(val);
                 stack.push(body);
             }
-            Ast::Const(s) | Ast::ConstLevels(s, _) => {
+            Ast::Const(s) => {
+                insert_mc_root(env, s.as_str(), roots)?;
+            }
+            Ast::ConstLevels(s, _) => {
                 insert_mc_root(env, s.as_str(), roots)?;
             }
             Ast::Proj {
@@ -134,8 +144,11 @@ fn collect_ast_mc_roots(env: &Kes<'_>, root: &Ast, roots: &mut S3) -> R {
     }
     Err(Ne::ke(E_KERNEL_DEPTH_EXCEEDED))
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 struct DeltaCodeAuth<'a>(&'a Kes<'a>, &'a Deo);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl dce::CoreBeAuthHost for DeltaCodeAuth<'_> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn be_auth_const(&self, nm: u32, _dp: &str) -> Result<(), Oce> {
         if !self.1 .4.contains_key(&nm) && self.0.gd(nm).is_some() {
             Ok(())
@@ -144,6 +157,7 @@ impl dce::CoreBeAuthHost for DeltaCodeAuth<'_> {
         }
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 struct RunH<'a, 'b, Ob: Uo> {
     env: Kes<'a>,
     ov: &'a Deo,
@@ -151,9 +165,10 @@ struct RunH<'a, 'b, Ob: Uo> {
     pol: &'a Dvp,
     der: O<&'a Ast>,
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<Ob: Uo> de::RunH<Rr, V3, Ne> for RunH<'_, '_, Ob> {
     im! {
-        h;
+        @v h;
         dr_strip_mdata(e: u64) -> u64 => smdata(&h.env, e);
         dr_expr_deps(e: u64, pd: &mut V3) -> R => {
             let mut deps: S3 = S::new();
@@ -240,15 +255,15 @@ impl<Ob: Uo> de::RunH<Rr, V3, Ne> for RunH<'_, '_, Ob> {
             };
             let (mut lm, mut em, mut n) = (M::new(), M::new(), None);
             let mut dh = DH::new(&h.env, H::raw(&[]), &mut lm, &mut em);
-            dh.1.cs(DELTA_MEANING_CLOSURE_DOMAIN);
-            dh.1.u(b"code:");
-            h.env.hn(cid, &mut dh.1);
+            dh.hm().cs(DELTA_MEANING_CLOSURE_DOMAIN);
+            dh.hm().u("code:".as_bytes());
+            h.env.hn(cid, dh.hm());
             match dh.expr(cd.type_expr, &mut n) {
                 Ok(()) => {}
                 Err(_) => return Err(Ne::ke(QU)),
             }
             dce::dag_sort_names_by_env(&Ew(&h.env), ord.as_mut_slice());
-            dh.1.u64(ord.len() as u64);
+            dh.u64(ord.len() as u64);
             let mut i: U = 0;
             #[cfg_attr(
                 verus_keep_ghost,
@@ -264,9 +279,9 @@ impl<Ob: Uo> de::RunH<Rr, V3, Ne> for RunH<'_, '_, Ob> {
                     Some(decl) => decl,
                     None => return Err(Ne::ke(QU)),
                 };
-                dh.1.u(b"decl:");
-                h.env.hn(dd.name, &mut dh.1);
-                dh.1.cs(dd.kind.as_str());
+                dh.hm().u("decl:".as_bytes());
+                h.env.hn(dd.name, dh.hm());
+                dh.hm().cs(dd.kind.as_str());
                 dh.names(lp(dd));
                 match dh.expr(dd.type_expr, &mut n) {
                     Ok(()) => {}
@@ -284,15 +299,15 @@ impl<Ob: Uo> de::RunH<Rr, V3, Ne> for RunH<'_, '_, Ob> {
             }
             Ok(dh.finish())
         };
-        dr_steps_nodes() -> (u64, U) => (h.kc.0.st, h.kc.0.ex.1.len());
+        dr_steps_nodes() -> (u64, U) => (h.kc.0 .0.st, h.kc.0 .0.ex.1.len());
     }
     im! {
-        _h;
+        @v _h;
         dr_rr_parts(r: &Rr) -> (u32, u64) => rr_parts(r);
         dr_err(c: &'static str) -> Ne => Ne::ke(c);
     }
     im! {
-        mut h;
+        @v mut h;
         dr_check_decl(id: u32) -> R<Vs> => {
             let decl = match h.ov.4.get(&id) {
                 Some(d) => d,
@@ -302,15 +317,17 @@ impl<Ob: Uo> de::RunH<Rr, V3, Ne> for RunH<'_, '_, Ob> {
         };
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 struct OvH<'a>(&'a Bcp, &'a Exp);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl de::OvH<String, DeltaRecRule, Rr, M<u32, Ed>, Ne> for OvH<'_> {
     im! {
-        h;
+        @v h;
         ov_display_name(idx: u32) -> String => h.1.display_name(idx);
         ov_base_lk_disp(disp: &String) -> O<u32> => h.0.lk_disp(disp.as_str());
     }
     im! {
-        _h;
+        @v _h;
         ov_map_rr(r: &DeltaRecRule) -> (u32, u64, u32) => map_delta_rr(r);
         ov_mk_rr(ctor: u32, nfields: u64, rhs: u64) -> Rr => mk_export_rr(ctor, nfields, rhs);
         ov_val_ind_blk(ds: &M<u32, Ed>, bt: &[u32], ms: &[u32]) -> R => match val_ind_blk(ds, bt, ms) {
@@ -320,9 +337,10 @@ impl de::OvH<String, DeltaRecRule, Rr, M<u32, Ed>, Ne> for OvH<'_> {
         ov_err(c: &'static str) -> Ne => Ne::ke(c);
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl de::ExB<String, Ex, V<u64>> for OvH<'_> {
     im! {
-        _h;
+        @v _h;
         ex_atom(k: u8, n: u32, a: u64, b: u64) -> Ex => match k {
             0 => Ex::BVar(a),
             1 => Ex::Sort(a),
@@ -341,28 +359,38 @@ impl de::ExB<String, Ex, V<u64>> for OvH<'_> {
         };
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 struct DeltaSccF<'a>(&'a Bcp, &'a Deo);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl dce::CoreSccFilter for DeltaSccF<'_> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn scc_skip(&self, d: u32) -> B {
         self.0 .2.contains(&d)
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn scc_has_local(&self, d: u32) -> B {
         self.1 .4.contains_key(&d)
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 struct DeltaTopoDeps<'a, 'b>(&'a TopoH<'b>, &'a M<u32, u32>, &'a M<u32, V3>);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl dce::CoreTopoDepsHost<V3, Ne> for DeltaTopoDeps<'_, '_> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn topo_deps(&mut self, rep: u32) -> R<V3> {
         de::TopoH::tp_scc_deps(self.0, rep, self.1, self.2)
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn map_exec_err(&self, e: Cce) -> Ne {
         Ne::from(e)
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 struct TopoH<'a>(Kes<'a>, &'a Bcp, &'a Deo);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl de::TopoH<M<u32, V3>, M<u32, u32>, V3, V<V3>, Ne> for TopoH<'_> {
     im! {
-        h;
+        @v h;
         tp_run_topo_dfs(rep_of: &M<u32, u32>, bm: &M<u32, V3>, max_d: U) -> R<V<V3>> => {
             let mut host = DeltaTopoDeps(h, rep_of, bm);
             CicBdl::topo_dfs(&Ops, h.2 .5.as_slice(), rep_of, bm, max_d, &mut host)
@@ -375,11 +403,11 @@ impl de::TopoH<M<u32, V3>, M<u32, u32>, V3, V<V3>, Ne> for TopoH<'_> {
             }
         };
     }
-    im!(_h; tp_err(c: &'static str) -> Ne => Ne::ke(c));
+    im!(@v _h; tp_err(c: &'static str) -> Ne => Ne::ke(c));
 }
 macro_rules! pub_vd {
     ($($f:ident $(<$g:ident: $b:path>)? ($($p:ident: $t:ty),*) => ($m:expr, $o:expr, $r:expr, $s:expr));+ $(;)?) => {
-        $(pub fn $f$(<$g: $b>)?(cp: &Bcp, d: &[u8], pol: &Dvp $(, $p: $t)*) -> R<Bdr> {
+        $(#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)] pub fn $f$(<$g: $b>)?(cp: &Bcp, d: &[u8], pol: &Dvp $(, $p: $t)*) -> R<Bdr> {
             verify_inner(cp, d, pol, $m, $o, $r, $s)
         })+
     };
@@ -391,6 +419,7 @@ pub_vd!(
     verify_binary_delta_export_with_code_binding(m: Em, b: &DeltaCodeBinding, c: &[u8]) => (m, &mut NoOp, de::McReq::Verify(b, c), None);
     verify_delta_against_base_checkpoint() => (Em::Standard, &mut NoOp, de::McReq::None, None);
 );
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn derive_delta_meaning_closure_blake3(
     cp: &Bcp,
     d: &[u8],
@@ -413,6 +442,7 @@ pub fn derive_delta_meaning_closure_blake3(
     )?;
     require_mc_blake3(&report)
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn verify_inner<Ob: Uo>(
     cp: &Bcp,
     db: &[u8],
@@ -426,7 +456,10 @@ fn verify_inner<Ob: Uo>(
     vlim(&lim)?;
     let d = decode_binary_delta_export_with_limit(db, pol.max_wire_bytes)?;
     let (dh, dp) = (d.base_closure_blake3(), d.delta_payload_blake3());
-    let mut osc = de::OvSc::<M<_, _>, M<_, _>>::default();
+    let mut osc: de::OvSc<M<u32, u32>, M<u32, V3>> = de::OvSc {
+        p_by: M::new(),
+        b_by: M::new(),
+    };
     let (ns, bd, lv, ex, ds, ord, sb, ow) = de::build_overlay(
         &Ops,
         &OvH(cp, &d),
@@ -450,7 +483,13 @@ fn verify_inner<Ob: Uo>(
     let mut sk: V3 = V::new();
     let mut sb_keys = ov.6.keys();
     drain_copy(&mut sb_keys, &mut sk);
-    let mut tsc = de::TpSc::<M<_, _>, M<_, _>, M<_, _>, V<_>>::default();
+    let mut tsc: de::TpSc<M<u32, u32>, M<u32, V3>, M<u32, U>, V<U>> = de::TpSc {
+        rep_of: M::new(),
+        bm: M::new(),
+        r2i: M::new(),
+        src: V::new(),
+        dst: V::new(),
+    };
     let (topo, ow) = de::build_topo(
         &Ops,
         &TopoH(env, cp, &ov),
@@ -464,11 +503,21 @@ fn verify_inner<Ob: Uo>(
     )?;
     let (mut sums, mut sm, mut sa) = (
         V::with_capacity(ov.5.len()),
-        de::DfsSc::default(),
-        de::DfsSc::default(),
+        de::DfsSc::<V3, V6, S3, S6> {
+            v3: V::new(),
+            v6: V::new(),
+            s3: S::new(),
+            s6: S::new(),
+        },
+        de::DfsSc::<V3, V6, S3, S6> {
+            v3: V::new(),
+            v6: V::new(),
+            s3: S::new(),
+            s6: S::new(),
+        },
     );
     let kc = KC::new(env, lim, em, obs, Some(cp), ov.4.len());
-    let bn = kc.0.ex.base_len();
+    let bn = kc.0 .0.ex.base_len();
     let mut rh = RunH {
         env,
         ov: &ov,

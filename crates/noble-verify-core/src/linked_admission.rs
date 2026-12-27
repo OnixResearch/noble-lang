@@ -24,10 +24,13 @@ pub type LinkedCalleeBindingSpec =
     cw::CoreLinkedCalleeBindingSpec<String, Tr, V<u8>, Be, V<Sl>, V<Dcs>>;
 type CoreRlc =
     dcl::CoreResolvedLinkedCallee<Ops, String, Tr, V<u8>, Be, V<Sl>, V<Dcs>, Pb, Em, Lpe>;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedLinkedCallee(CoreRlc);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Deref for ResolvedLinkedCallee {
     type Target = CoreRlc;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -35,10 +38,13 @@ impl Deref for ResolvedLinkedCallee {
 pub type ValidatedLinkedGraph =
     dcl::CoreValidatedLinkedGraph<Ops, String, Em, Rlc, V<Rlc>, V<B3>, V<Vce>, Pb>;
 type CoreBundle = dcl::CoreConsumerLinkedAdmissionBundle<AdmissionCapability, Vlg>;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsumerLinkedAdmissionBundle(CoreBundle);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Deref for ConsumerLinkedAdmissionBundle {
     type Target = CoreBundle;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -258,7 +264,9 @@ fn verify_and_hash_callee_spec(
     }
     Ok((peak, h.finalize()))
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Rlc {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn from_callee_witness(w: &Ccw, spec: Lbs) -> R<Self> {
         let em = w.execution_model().clone();
         let cd = w.identities().checker_digest;
@@ -330,22 +338,29 @@ fn check_nested_dom_terms(dom: &Id, decl: &Be, terms: &[Be]) -> Result<(), &'sta
     };
     p::la_dom(&bx, decl, &rec)
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 struct LinkHost<'a>(&'a Id);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<'a> dcl::CoreLinkDfsHost<'a, Rlc, Ops, String, Tr, V<u8>, Be, V<Sl>, V<Dcs>, Pb, Lpe>
     for LinkHost<'a>
 {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn lh_core(&self, c: &'a Rlc) -> &'a CoreRlc {
         &c.0
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn lh_prov_policy(&self, l: &'a Lpe) -> LeakagePolicyKind {
         l.policy
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn lh_callee_clone(&self, c: &'a Rlc) -> Rlc {
         c.clone()
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn lh_check_callee_domain_subsumed(&self, c: &'a Rlc) -> Result<(), &'static str> {
-        check_dom_subsumed(self.0, c.inclusive_bound().input_domain())
+        check_dom_subsumed(self.0, c.0.inclusive_bound().input_domain())
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn lh_validate_invocation(&self, inv: &Be) -> Result<(), &'static str> {
         if let Err(e) = vnp(inv) {
             return Err(e.code);
@@ -355,18 +370,21 @@ impl<'a> dcl::CoreLinkDfsHost<'a, Rlc, Ops, String, Tr, V<u8>, Be, V<Sl>, V<Dcs>
             Err(e) => Err(e.code),
         }
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn lh_clone_bound(&self, b: &Be) -> Be {
         b.clone()
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn lh_build_call_term(&self, c: &'a Rlc, inv: &Be) -> Be {
-        build_call_term_expr(c.inclusive_bound().expr(), inv)
+        build_call_term_expr(c.0.inclusive_bound().expr(), inv)
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn lh_sum_terms_and_check_nested_dom(
         &self,
         c: &'a Rlc,
         terms: &[Be],
     ) -> Result<(), &'static str> {
-        check_nested_dom_terms(self.0, c.inclusive_bound().expr(), terms)
+        check_nested_dom_terms(self.0, c.0.inclusive_bound().expr(), terms)
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -458,7 +476,9 @@ fn build_composed_bounds(c: &CallerLinkedSpec, ts: V<Be>, sbb_raw: u64) -> R<(Pb
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub struct ConsumerLinkedGraph;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ConsumerLinkedGraph {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn derive_and_bind(c: &CallerLinkedSpec, catalog: &M<B3, Rlc>) -> R<Vlg> {
         let (cb3, ib3) = check_caller_spec_pre(c)?;
         let (dc, ts, topo, edges, st, cw, epw, sbb) = match LinkBdl::run_graph_dfs_and_policy(
@@ -474,8 +494,9 @@ impl ConsumerLinkedGraph {
         let (ib, sb) = build_composed_bounds(c, ts, sbb)?;
         let mut dbs: V<B3> = V::new();
         let mut i: U = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= dc@.len(), decreases dc@.len() - i))]
         while i < dc.len() {
-            dbs.push(dc[i].binding_blake3());
+            dbs.push(dc[i].0.binding_blake3());
             i = i + 1;
         }
         let meta = p::la_fin_s(
@@ -508,7 +529,9 @@ impl ConsumerLinkedGraph {
         ))
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ConsumerLinkedAdmissionBundle {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn bind(cap: &AdmissionCapability, g: Vlg) -> R<Self> {
         let (ids, pb) = (cap.identities(), cap.proven_bound());
         let ok_unit = (pb.unit() as u8) == (ResourceUnit::InclusiveNativeInstructions as u8);
@@ -532,11 +555,13 @@ impl ConsumerLinkedAdmissionBundle {
         };
         Ok(Self(CoreBundle::from_verified_parts(cap.clone(), g, b3)))
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn to_slot_binding(&self) -> R<AdmissionSlotBinding> {
-        Ok(AdmissionSlotBinding::from_capability(self.capability())?)
+        Ok(AdmissionSlotBinding::from_capability(self.0.capability())?)
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn to_callable_callee_witness(&self) -> R<Ccw> {
-        Ok(Ccw::from_capability(self.capability())?)
+        Ok(Ccw::from_capability(self.0.capability())?)
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]

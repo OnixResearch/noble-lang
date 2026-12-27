@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 use crate::{evidence::ConsumerAuthorityToken, recipe::*};
 use noble_pcc_elf_core::elf64_loader::parse_elf64_header;
+use noble_pcc_elf_core::pqc_lms_core::ct_root_eq;
 use noble_pcc_elf_core::tcb_parsers::pilot_port_res_core::ops as p;
 pub use noble_pcc_elf_core::tcb_parsers::pilot_port_res_core::pilot_api::*;
 #[cfg(verus_keep_ghost)]
@@ -137,8 +138,8 @@ impl Vib {
         Ok(Self::fw(&w, s))
     }
 }
-// Pending post-merge `@v` / `verus_verify` once sibling `evidence::ConsumerAuthorityToken` is verified.
 sealed_record! {
+    @v
     pub struct ConsumerPilotStatement(
         0 ref fn_name: String => str,
         1 ref lowering: String => str,
@@ -150,7 +151,9 @@ sealed_record! {
         7 copy authority_token: ConsumerAuthorityToken,
     )
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Cps {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn build<P: NssaSourceParserPort + ?Sized>(
         parser: &P,
         src: &str,
@@ -182,7 +185,7 @@ impl Cps {
             .oh(sid.as_ref())
             .u64(hints.frame_bytes)
             .u(&ib.5);
-        ck!(h.fin() == sb, E_PILOT_SOURCE_AUTHORITY_MISMATCH);
+        ck!(ct_root_eq(&h.fin(), &sb), E_PILOT_SOURCE_AUTHORITY_MISMATCH);
         let at = ConsumerAuthorityToken::mint_consumer_owned(sb)
             .ek(E_PILOT_SOURCE_AUTHORITY_MISMATCH)?;
         Ok(Self(
@@ -196,5 +199,5 @@ impl Cps {
             at,
         ))
     }
-    cim!(s; pub artifact_blake3() -> B3 => s.5.0);
+    cim!(@v s; pub artifact_blake3() -> B3 => s.5.0);
 }

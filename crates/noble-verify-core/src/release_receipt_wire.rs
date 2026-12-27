@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 use crate::{
+    option_b_dag::Ops,
     recipe::*,
     resource_bound::{utf8_bytes_to_string, ProvenBound},
     witness_envelope::{mini_json::*, MAX_STRICT_JSON_DEPTH},
 };
 use noble_pcc_elf_core::tcb_parsers::{
+    dag_cic_env_core::CoreStrOps,
     optb_dag_env_core::env_lower_hex_nibble,
     strict_json_core::{validate_strict_json_document, StrictJsonCoreError},
 };
@@ -49,7 +51,7 @@ const EA: &'static str = E_RECEIPT_WIRE_TOO_MANY_AXIOMS;
 define_coded_error!(@v ReleaseReceiptWireError, core_error, k);
 type E = ReleaseReceiptWireError;
 type R<T> = Result<T, E>;
-impl_json_err_map!(E, dup: ED, depth: ES, ovf: ET, syn: ET, miss: EM, unk: EK);
+impl_json_err_map!(@v E, dup: ED, depth: ES, ovf: ET, syn: ET, miss: EM, unk: EK);
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn hex32(b: &B3) -> String {
     let mut out = [0u8; 64];
@@ -99,6 +101,7 @@ fn validate_doc_bytes(raw: &str) -> R<()> {
         Err(_) => Err(E::ke(ES)),
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn parse_doc(raw: &str) -> R<JsonValue> {
     validate_doc_bytes(raw)?;
     match parse_strict_json(raw) {
@@ -190,19 +193,22 @@ macro_rules! def_wire {
             $(stringify!($s),)+ $(stringify!($o),)+
             stringify!($ns), stringify!($cd), stringify!($ax), stringify!($rb),
         ];
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
         impl ReleaseReceiptWireV2 {
+            #[cfg_attr(verus_keep_ghost, verus_verify)]
             pub fn from_json_str(raw: &str) -> R<Self> {
                 let parsed = parse_doc(raw)?;
                 let o: StrictObj<'_, E> = StrictObj::from_val(&parsed, &KNOWN)?;
                 let cd_u64 = req_int(o, stringify!($cd))?;
-                let cd = match U::try_from(cd_u64) {
-                    Ok(v) => v,
-                    Err(_) => return Err(E::ke(ET)),
+                let cd = match dcl::recipe_checked_u64_to_usize(cd_u64) {
+                    Some(v) => v,
+                    None => return Err(E::ke(ET)),
                 };
                 let ra = o.arr(stringify!($ax))?;
                 ck!(ra.len() <= MAX_RECEIPT_AXIOMS, EA);
                 let mut ax: V<String> = V::new();
                 let mut i: U = 0;
+                #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= ra@.len(), decreases ra@.len() - i))]
                 while i < ra.len() {
                     let s = match ra[i].as_str() {
                         Ok(v) => v,
@@ -213,17 +219,18 @@ macro_rules! def_wire {
                 }
                 Ok(Self {
                     $($s: o.string(stringify!($s))?,)+
-                    $($o: o.opt_with(stringify!($o), json_to_string)?,)+
+                    $($o: opt_str(o, stringify!($o))?,)+
                     $ns: req_int(o, stringify!($ns))?,
                     $cd: cd,
                     $ax: ax,
                     $rb: o.string(stringify!($rb))?,
                 })
             }
+            #[cfg_attr(verus_keep_ghost, verus_verify)]
             pub fn from_json_bytes(raw: &[u8]) -> R<Self> {
-                match core::str::from_utf8(raw) {
-                    Ok(s) => Self::from_json_str(s),
-                    Err(_) => Err(E::ke(EU)),
+                match utf8_via_ops(&Ops, raw) {
+                    Some(s) => Self::from_json_str(s.as_str()),
+                    None => Err(E::ke(EU)),
                 }
             }
             #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -269,12 +276,25 @@ def_wire!(
     axioms,
     receipt_blake3
 );
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn utf8_via_ops<O: CoreStrOps<String>>(ops: &O, raw: &[u8]) -> Option<String> {
+    ops.s_from_utf8(raw)
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn json_to_string(v: &JsonValue) -> R<String> {
     match v.as_str() {
         Ok(s) => Ok(s.into()),
         Err(e) => Err(E::from(e)),
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn opt_str(o: StrictObj<'_, E>, k: &str) -> R<O<String>> {
+    match o.opt_get(k) {
+        None => Ok(None),
+        Some(v) => Ok(Some(json_to_string(v)?)),
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn req_int(o: StrictObj<'_, E>, k: &str) -> R<u64> {
     match o.req(k)? {
         JsonValue::IntRaw(r) => match parse_u64_decimal_strict(r) {

@@ -7,8 +7,10 @@ use crate::{
     ports::*,
     pqc_lms::{hss_vd, lms_vd, *},
     recipe::*,
+    resource_bound::next_item,
 };
 use alloc::{borrow::Cow, collections::BTreeMap};
+use core::marker::PhantomData;
 pub use noble_pcc_elf_core::tcb_parsers::{
     npkg_v3_parse_core::*, store_lms_delta_core::npkg_v3_pub::*,
     v3_delta_ev_core::VerifiedV3ReplayPlanWitness,
@@ -160,31 +162,31 @@ impl<'a> vc::PeV<'a, String> for Pe<'a> {
         pe_names() -> (&String, &String) => (&e.1, &e.2);
     }
 }
-// Pending post-merge `@v` / `verus_verify` once sibling `lean_kernel_nostd::BinaryDeltaKernelReport`
-// is verified.
 sealed_record! {
+    @v
     pub struct NpkgV3ReplayedSymbolReceipt(
         0 raw d: vc::PeDigests, 1 ref symbol_name: String => str, 2 ref target_root: String => str,
         3 ref kernel_report: Bdr,
     )
 }
-delegate_getters!(NpkgV3ReplayedSymbolReceipt => 0 {
+delegate_getters!(@v NpkgV3ReplayedSymbolReceipt => 0 {
     copy isa_profile: vc::Isa,
     const spec_id: &B3,
     const artifact_blake3: &B3,
     const nld1_blake3: &B3,
 });
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl vc::McV for Rep {
-    im!(r; rep_observed_mc() -> O<B3> => r.3.meaning_closure_blake3());
+    im!(@v r; rep_observed_mc() -> O<B3> => r.3.meaning_closure_blake3());
 }
-// Pending post-merge `@v` / `verus_verify` once `NpkgV3ReplayedSymbolReceipt` is verified.
 sealed_record! {
+    @v
     pub struct NpkgV3SpecVerifiedView<'a>(
         0 cref structure: SV<'a>, 1 cref auth_verdict: Vd, 2 ref replayed_symbols: V<Rep> => [Rep],
         3 raw f: vc::VwFlags,
     )
 }
-delegate_getters!(NpkgV3SpecVerifiedView<'a> => 3 {
+delegate_getters!(@v NpkgV3SpecVerifiedView<'a> => 3 {
     copy authenticated: B,
     copy statement_bound: B,
     copy code_bound: B,
@@ -195,8 +197,9 @@ delegate_getters!(NpkgV3SpecVerifiedView<'a> => 3 {
     const live_replayed: B,
     const independent_kernel_verified: B,
 });
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<'a> Vw<'a> {
-    cim!(s; pub replayed_symbol_count() -> U => s.2.len());
+    cim!(@v s; pub replayed_symbol_count() -> U => s.2.len());
 }
 sealed_record! {
     @v
@@ -237,10 +240,10 @@ impl<'a> SV<'a> {
         pub lms_signing_inputs_v3() -> NpkgLmsSigningInputsV3 => s.0.lms_inputs(&s.1);
     }
 }
-// Pending post-merge `verus_verify` once sibling `option_b_dag::Ops` is verified.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<'a> SV<'a> {
     im! {
-        s;
+        @v s;
         pub native_exec_image() -> R<Cow<'a, [u8]>> => {
             let a = Arch::native().k(K::ExecArchAbsent)?;
             s.exec_image_for_arch(a)
@@ -269,7 +272,7 @@ impl<'a> SV<'a> {
 ///     expected_statements: todo!(), symbol_bindings: None, limits: todo!(),
 /// };
 /// ```
-// Pending post-merge `verus_verify` once siblings `BaseEnvCheckpoint`, `Ast`, `DeltaCodeBinding` are verified.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy)]
 pub struct NpkgV3AdmissionPolicy<'a> {
     pub base_checkpoint: &'a Bcp,
@@ -278,8 +281,9 @@ pub struct NpkgV3AdmissionPolicy<'a> {
     pub symbol_bindings: &'a BTreeMap<(String, String), Dcb>,
     pub limits: Kl,
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<'a> P<'a> {
-    cim!(s; pub replay_policy() -> RP<'a> => {
+    cim!(@v s; pub replay_policy() -> RP<'a> => {
         let Self { base_checkpoint, expected_symbol_spec_ids, expected_statements, symbol_bindings, limits } = *s;
         RP { base_checkpoint, expected_symbol_spec_ids, expected_statements: Some(expected_statements), symbol_bindings: Some(symbol_bindings), limits }
     });
@@ -292,12 +296,12 @@ fn dec_nfat<'a>(pay: &'a [u8]) -> R<V<Fat<'a>>> {
         Err(c) => Err(E::ke(vc::nfat_err(c))),
     }
 }
-// Pending post-merge `verus_verify` once siblings `option_b_dag::Ops` and
-// `binary_delta_export::decode_binary_delta_export_with_limit` are verified.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 struct StH;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<'a> vc::StH<'a, String, V<Sym>, V<Fat<'a>>, V<vc::Isa>, Pe<'a>, E> for StH {
     im! {
-        _h;
+        @v _h;
         st_parse_base(raw: &'a [u8]) -> R<vc::RawHdr> => match parse_npkg_base_header(raw) {
             Ok(h) => Ok(h),
             Err(_) => Err(es()),
@@ -332,8 +336,19 @@ impl<'a> vc::StH<'a, String, V<Sym>, V<Fat<'a>>, V<vc::Isa>, Pe<'a>, E> for StH 
         st_map_kind(k: K) -> E => E::ke(k);
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn verify_npkg_v3_structural_bytes<'a>(raw: &'a [u8]) -> R<SV<'a>> {
-    let mut sc = vc::StSc::<V<_>, V3, V<_>, V<U>, V<_>, V<_>>::default();
+    let mut sc = vc::StSc {
+        inp: V::new(),
+        sb: V::new(),
+        isas: V::new(),
+        ar: V::new(),
+        gs: V::new(),
+        trl: V::new(),
+        ms: V::new(),
+        trs: V::new(),
+        _lt: PhantomData,
+    };
     let (hm, h, sl, y, f, p, spn) = vc::verify_structural(&Ops, &StH, raw, &mut sc)?;
     Ok(SV(hm, h, CommonNpkgSlices(sl), y, f, p, spn))
 }
@@ -382,12 +397,12 @@ pub fn verify_npkg_v3_auth(st: &SV<'_>, auth: &A<'_>) -> R<Vd> {
     let (vd, _rk, _dev) = auth_verify(st, auth)?;
     Ok(vd)
 }
-// Pending post-merge `verus_verify` once siblings `BaseEnvCheckpoint`, `Ast`, `BinaryDeltaKernelReport`,
-// `NoStdLeanKernel::verify_binary_delta_export*` are verified.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 struct RepH<'a>(&'a Bcp, NoStdLeanKernel);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl vc::RpH<String, Ast, Rep, E> for RepH<'_> {
     im! {
-        h;
+        @v h;
         r_exec_delta(
             dg: vc::PeDigests, sn: String, tr: String, n: &[u8],
             p: &DeltaVerifyPolicy, cb: O<&Dcb>, rx: &[u8]
@@ -405,11 +420,12 @@ impl vc::RpH<String, Ast, Rep, E> for RepH<'_> {
         };
     }
     im! {
-        _h;
-        r_clone_ast(a: &Ast) -> Ast => a.clone();
+        @v _h;
+        r_clone_ast(a: &Ast) -> Ast => a.clone_ast();
         r_map_kind(k: K) -> E => E::ke(k);
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn replay_nld1_witnessed<'a>(
     b: &'a [u8],
     auth: &A<'_>,
@@ -449,6 +465,7 @@ fn replay_nld1_witnessed<'a>(
     );
     Ok((Vw(v, av, reps, fl), rw))
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn verify_npkg_v3_and_replay_nld1<'a>(b: &'a [u8], auth: &A<'_>, rp: &RP<'_>) -> R<Vw<'a>> {
     let (vw, _rw) = replay_nld1_witnessed(b, auth, rp)?;
     Ok(vw)
@@ -466,24 +483,31 @@ pub const fn npkg_v3_auth_is_unauthenticated(auth: &A<'_>) -> B {
 /// let v: &NpkgV3SpecVerifiedView<'_> = todo!();
 /// let _: &NpkgV3CodeBound<'_> = v;
 /// ```
-// Pending post-merge `verus_verify` once `NpkgV3SpecVerifiedView` is verified.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct NpkgV3CodeBound<'a> {
     view: NpkgV3SpecVerifiedView<'a>,
     verus_genesis_witnesses: V<Gw>,
 }
-impl_getters!(NpkgV3CodeBound<'a> { cref view: Vw<'a>, ref verus_genesis_witnesses: [Gw] });
+impl_getters!(@v NpkgV3CodeBound<'a> { cref view: Vw<'a>, ref verus_genesis_witnesses: [Gw] });
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<'a> Cb<'a> {
-    im!(s; pub verus_genesis_witness_count() -> U => s.verus_genesis_witnesses.len());
+    im!(@v s; pub verus_genesis_witness_count() -> U => s.verus_genesis_witnesses.len());
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn mint_code_bound_seal_permit(&self) -> R<Sp> {
         let img = self.view.structure().native_exec_image()?;
+        let sl: &[u8] = match &img {
+            Cow::Borrowed(b) => b,
+            Cow::Owned(v) => v.as_slice(),
+        };
         Ok(Sp {
-            exec_len: img.len(),
-            exec_image_blake3: vc::permit_digest(img.as_ref()),
+            exec_len: sl.len(),
+            exec_image_blake3: vc::permit_digest(sl),
             provenance: Pv::CodeBoundOnly,
         })
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn upgrade_permit(cb: &Cb<'_>, prov: Pv) -> R<Sp> {
     let mut p = cb.mint_code_bound_seal_permit()?;
     p.provenance = prov;
@@ -498,17 +522,20 @@ fn upgrade_permit(cb: &Cb<'_>, prov: Pv) -> R<Sp> {
 /// let c: &NpkgV3CodeBound<'_> = todo!();
 /// let _: &NpkgV3Admitted<'_> = c;
 /// ```
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct NpkgV3Admitted<'a> {
     code_bound: NpkgV3CodeBound<'a>,
 }
-impl_getters!(NpkgV3Admitted<'a> { cref code_bound: Cb<'a> });
-delegate_getters!(NpkgV3Admitted<'a> => code_bound {
+impl_getters!(@v NpkgV3Admitted<'a> { cref code_bound: Cb<'a> });
+delegate_getters!(@v NpkgV3Admitted<'a> => code_bound {
     const view: &Vw<'a>,
     fn verus_genesis_witness_count: U,
     fn verus_genesis_witnesses: &[Gw]
 });
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<'a> NpkgV3Admitted<'a> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn mint_seal_permit(&self) -> R<Sp> {
         upgrade_permit(&self.code_bound, Pv::Admitted)
     }
@@ -522,17 +549,20 @@ impl<'a> NpkgV3Admitted<'a> {
 /// let a: &NpkgV3IntegrityAdmitted<'_> = todo!();
 /// let _: &NpkgV3Admitted<'_> = a;
 /// ```
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct NpkgV3IntegrityAdmitted<'a> {
     code_bound: NpkgV3CodeBound<'a>,
 }
-impl_getters!(NpkgV3IntegrityAdmitted<'a> { cref code_bound: Cb<'a> });
-delegate_getters!(NpkgV3IntegrityAdmitted<'a> => code_bound {
+impl_getters!(@v NpkgV3IntegrityAdmitted<'a> { cref code_bound: Cb<'a> });
+delegate_getters!(@v NpkgV3IntegrityAdmitted<'a> => code_bound {
     const view: &Vw<'a>,
     fn verus_genesis_witness_count: U
 });
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<'a> NpkgV3IntegrityAdmitted<'a> {
-    cim!(_s; pub semantics_class() -> SemCls => SemCls::IntegrityByteBindingOnly);
+    cim!(@v _s; pub semantics_class() -> SemCls => SemCls::IntegrityByteBindingOnly);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn mint_integrity_seal_permit(&self) -> R<Sp> {
         upgrade_permit(&self.code_bound, Pv::IntegrityBindingOnly)
     }
@@ -572,6 +602,7 @@ impl Sp {
         vc::permit_match(*exec_len, exec_image_blake3, code)
     });
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn fin_cb<'a>(cb: Cb<'a>, p: &P<'_>, m: Pm) -> R<Cb<'a>> {
     let (v, s) = (&cb.view, cb.view.structure());
     let _aw = v.3.fin_admit(
@@ -586,6 +617,7 @@ fn fin_cb<'a>(cb: Cb<'a>, p: &P<'_>, m: Pm) -> R<Cb<'a>> {
     )?;
     Ok(cb)
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn verify_npkg_v3_and_replay_code_bound<'a>(
     b: &'a [u8],
     a: &A<'_>,
@@ -618,6 +650,7 @@ pub fn verify_npkg_v3_and_replay_code_bound<'a>(
         verus_genesis_witnesses: wits,
     })
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn ast_has_code_non_empty(root: &Ast) -> B {
     let mut st: V<&Ast> = V::new();
     st.push(root);
@@ -630,23 +663,32 @@ fn ast_has_code_non_empty(root: &Ast) -> B {
         };
         fuel = fuel - 1;
         match n {
-            Ast::Const(nm) | Ast::ConstLevels(nm, _) => {
+            Ast::Const(nm) => {
+                if vc::is_cne(nm.as_str().as_bytes(), false) {
+                    return true;
+                }
+            }
+            Ast::ConstLevels(nm, _) => {
                 if vc::is_cne(nm.as_str().as_bytes(), false) {
                     return true;
                 }
             }
             Ast::App(f, a) => {
-                st.push(a.as_ref());
-                st.push(f.as_ref());
+                st.push(a);
+                st.push(f);
             }
-            Ast::Lam { ty, body } | Ast::ForallE { ty, body } => {
-                st.push(body.as_ref());
-                st.push(ty.as_ref());
+            Ast::Lam { ty, body } => {
+                st.push(body);
+                st.push(ty);
+            }
+            Ast::ForallE { ty, body } => {
+                st.push(body);
+                st.push(ty);
             }
             Ast::LetE { ty, val, body } => {
-                st.push(body.as_ref());
-                st.push(val.as_ref());
-                st.push(ty.as_ref());
+                st.push(body);
+                st.push(val);
+                st.push(ty);
             }
             Ast::Proj {
                 type_name,
@@ -656,38 +698,44 @@ fn ast_has_code_non_empty(root: &Ast) -> B {
                 if vc::is_cne(type_name.as_str().as_bytes(), true) {
                     return true;
                 }
-                st.push(struct_expr.as_ref());
+                st.push(struct_expr);
             }
             Ast::BVar(_) | Ast::Sort(_) | Ast::NatVal(_) | Ast::StrVal(_) => {}
         }
     }
     false
 }
-fn any_stmt_has_code_non_empty<'a, I: Iterator<Item = &'a Ast>>(it: &mut I) -> B {
-    loop {
-        match it.next() {
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn any_stmt_has_code_non_empty<'a, I: Iterator<Item = &'a Ast>>(it: &mut I, mut rem: U) -> B {
+    #[cfg_attr(verus_keep_ghost, verus_spec(decreases rem))]
+    while rem > 0 {
+        match next_item(it) {
             Some(s) => {
                 if ast_has_code_non_empty(s) {
                     return true;
                 }
+                rem = rem - 1;
             }
             None => return false,
         }
     }
+    false
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn verify_npkg_v3_and_admit<'a>(
     b: &'a [u8],
     a: &A<'_>,
     policy: &NpkgV3AdmissionPolicy<'_>,
 ) -> Result<NpkgV3Admitted<'a>, NpkgV3Error> {
     let mut vals = policy.expected_statements.values();
-    let hi = any_stmt_has_code_non_empty(&mut vals);
+    let hi = any_stmt_has_code_non_empty(&mut vals, policy.expected_statements.len());
     vc::pre_admit(npkg_v3_auth_is_unauthenticated(a), hi, true)?;
     let cb = verify_npkg_v3_and_replay_code_bound(b, a, policy)?;
     Ok(NpkgV3Admitted {
         code_bound: fin_cb(cb, policy, Pm::FullIsaAdmit)?,
     })
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn verify_npkg_v3_and_admit_integrity_only<'a>(
     b: &'a [u8],
     a: &A<'_>,
@@ -734,6 +782,7 @@ def_wx_seal!(wx_seal_rx_with_code_bound_permit => CodeBoundOnly, wx_seal_rx_with
 /// let c: &NpkgV3CodeBound<'_> = todo!();
 /// let _ = wx_seal_rx_for_admitted(todo!(), c, &[]);
 /// ```
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn wx_seal_rx_for_admitted(
     s: WxSlot,
     admitted: &NpkgV3Admitted<'_>,
@@ -764,6 +813,7 @@ pub fn stage_and_seal_exec_port_with_permit<M: ExecMemoryPort>(
     vc::sealed_ok(&w, se.byte_len(), &se.code_blake3()).ek(ea)?;
     Ok(se)
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn verify_npkg_v3_structural_only_unadmitted<'a>(
     b: &'a [u8],
     auth: &A<'_>,

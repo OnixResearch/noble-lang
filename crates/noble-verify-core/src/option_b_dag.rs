@@ -6,7 +6,6 @@ use alloc::{
 };
 use core::{
     cmp::Ordering as Ord,
-    marker::PhantomData as Pd,
     ops::{Deref, DerefMut},
 };
 pub use noble_pcc_elf_core::tcb_parsers::dag_cic_env_core::VerifiedDagBuilderWitness;
@@ -20,7 +19,7 @@ use noble_pcc_elf_core::tcb_parsers::{
     optb_dag_env_core::*,
 };
 pub(crate) mod t {
-    pub(crate) use super::{der_c, der_eq, im, pub_codes};
+    pub(crate) use super::{der_c, der_eq, im};
     pub use super::{
         ExportDag as Dag, ExportDecl as Ed, ExportDeclDetail as DD, ExportDeclKind as Ek,
         ExportExpr as Ex, ExportLevel as El, ExportLit as Elit, ExportRecRule as Rr,
@@ -45,13 +44,6 @@ use vstd::prelude::*;
 /// Verus opt-in protocol for every shared item macro: a leading `@v` marker emits
 /// `#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]` on each generated item; the
 /// internal `@m <meta>;` arm carries the attribute (`cfg_attr(any(), ..)` is the inert form).
-macro_rules! pub_codes {
-    (@m $m:meta; $($c:ident $(=> $a:ident)?),* $(,)?) => {
-        $(#[$m] pub const $c: &'static str = stringify!($c); $(#[$m] const $a: &'static str = $c;)?)*
-    };
-    (@v $($x:tt)*) => { $crate::option_b_dag::pub_codes!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
-    ($($x:tt)*) => { $crate::option_b_dag::pub_codes!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
-}
 macro_rules! der_eq {
     (@m $m:meta; $($i:item)*) => { $(#[$m] #[derive(Clone, Debug, PartialEq, Eq)] $i)* };
     (@v $($i:item)*) => { $(#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)] #[derive(Clone, Debug, PartialEq, Eq)] $i)* };
@@ -75,7 +67,7 @@ macro_rules! im {
     (@v $($x:tt)*) => { $crate::option_b_dag::im!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
     ($($x:tt)*) => { $crate::option_b_dag::im!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
-pub(crate) use {der_c, der_eq, im, pub_codes};
+pub(crate) use {der_c, der_eq, im};
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ops;
@@ -269,15 +261,22 @@ pub enum OptionBNoStdLevelAst {
     IMax(Box<Self>, Box<Self>),
     Param(String),
 }
-impl Clone for OptionBNoStdLevelAst {
-    fn clone(&self) -> Self {
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl OptionBNoStdLevelAst {
+    #[cfg_attr(verus_keep_ghost, verus_spec(decreases self))]
+    pub(crate) fn clone_lvl(&self) -> Self {
         match self {
             Self::Zero => Self::Zero,
-            Self::Succ(a) => Self::Succ(a.clone()),
-            Self::Max(a, b) => Self::Max(a.clone(), b.clone()),
-            Self::IMax(a, b) => Self::IMax(a.clone(), b.clone()),
+            Self::Succ(a) => Self::Succ(Box::new(a.clone_lvl())),
+            Self::Max(a, b) => Self::Max(Box::new(a.clone_lvl()), Box::new(b.clone_lvl())),
+            Self::IMax(a, b) => Self::IMax(Box::new(a.clone_lvl()), Box::new(b.clone_lvl())),
             Self::Param(s) => Self::Param(s.clone()),
         }
+    }
+}
+impl Clone for OptionBNoStdLevelAst {
+    fn clone(&self) -> Self {
+        self.clone_lvl()
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -309,26 +308,37 @@ pub enum OptionBNoStdExprAst {
     NatVal(String),
     StrVal(String),
 }
-impl Clone for OptionBNoStdExprAst {
-    fn clone(&self) -> Self {
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl OptionBNoStdExprAst {
+    #[cfg_attr(verus_keep_ghost, verus_spec(decreases self))]
+    pub(crate) fn clone_ast(&self) -> Self {
         match self {
             Self::BVar(v) => Self::BVar(*v),
             Self::Sort(v) => Self::Sort(*v),
             Self::Const(s) => Self::Const(s.clone()),
-            Self::ConstLevels(s, ls) => Self::ConstLevels(s.clone(), ls.clone()),
-            Self::App(a, b) => Self::App(a.clone(), b.clone()),
+            Self::ConstLevels(s, ls) => {
+                let mut out: V<Lvl> = V::with_capacity(ls.len());
+                let mut i: U = 0;
+                #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= ls@.len(), decreases ls@.len() - i))]
+                while i < ls.len() {
+                    out.push(ls[i].clone_lvl());
+                    i = i + 1;
+                }
+                Self::ConstLevels(s.clone(), out)
+            }
+            Self::App(a, b) => Self::App(Box::new(a.clone_ast()), Box::new(b.clone_ast())),
             Self::Lam { ty, body } => Self::Lam {
-                ty: ty.clone(),
-                body: body.clone(),
+                ty: Box::new(ty.clone_ast()),
+                body: Box::new(body.clone_ast()),
             },
             Self::ForallE { ty, body } => Self::ForallE {
-                ty: ty.clone(),
-                body: body.clone(),
+                ty: Box::new(ty.clone_ast()),
+                body: Box::new(body.clone_ast()),
             },
             Self::LetE { ty, val, body } => Self::LetE {
-                ty: ty.clone(),
-                val: val.clone(),
-                body: body.clone(),
+                ty: Box::new(ty.clone_ast()),
+                val: Box::new(val.clone_ast()),
+                body: Box::new(body.clone_ast()),
             },
             Self::Proj {
                 type_name,
@@ -337,11 +347,16 @@ impl Clone for OptionBNoStdExprAst {
             } => Self::Proj {
                 type_name: type_name.clone(),
                 idx: *idx,
-                struct_expr: struct_expr.clone(),
+                struct_expr: Box::new(struct_expr.clone_ast()),
             },
             Self::NatVal(s) => Self::NatVal(s.clone()),
             Self::StrVal(s) => Self::StrVal(s.clone()),
         }
+    }
+}
+impl Clone for OptionBNoStdExprAst {
+    fn clone(&self) -> Self {
+        self.clone_ast()
     }
 }
 pub type ExportRecRule = RecRule<u64>;
@@ -631,7 +646,6 @@ impl DerefMut for ExportDag {
         &mut self.1
     }
 }
-pub(crate) type Bet = (u64, O<u32>);
 pub(crate) use DeclHashMode as Dhm;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) trait EV {
@@ -645,26 +659,7 @@ pub(crate) trait EV {
     fn hn(&self, name: u32, h: &mut H);
     fn cn(&self, a: u32, b: u32) -> Ord;
     fn ed(&self, id: u64) -> O<B3>;
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    fn ln(&self, mut id: u64, mut rem: u64) -> B {
-        if check_level_nat_bound(rem).is_err() {
-            return false;
-        }
-        #[cfg_attr(verus_keep_ghost, verus_spec(decreases rem))]
-        while rem > 0u64 {
-            match self.lv(id) {
-                Some(El::Succ(inner)) => {
-                    rem = rem - 1u64;
-                    id = inner;
-                }
-                _ => return false,
-            }
-        }
-        match self.lv(id) {
-            Some(El::Zero) => true,
-            _ => false,
-        }
-    }
+    fn ln(&self, id: u64, rem: u64) -> B;
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<E: EV + ?Sized> EV for &E {
@@ -804,6 +799,7 @@ impl<'a, E: EV + ?Sized> DH<'a, E> {
     }
     im! {
         @v mut s;
+        pub(crate) hm() -> &mut H => &mut s.1;
         pub(crate) u64(v: u64) => { s.1.u64(v); };
         pub(crate) names(ids: &[u32]) => dce::dag_dh_names_core_ops(&Ew(s.0), &mut s.1, ids);
         pub(crate) expr(id: u64, deps: &mut O<&mut S3>) -> R => {
@@ -843,32 +839,6 @@ pub(crate) fn tdig_fresh<E: EV + ?Sized>(
     det: B,
 ) -> R<(B3, B)> {
     Ok(Bdl::tdig_fresh(&Ops, &Ew(e), id, ctx, d, det)?)
-}
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-struct BeAuth<'a, F>(&'a F);
-// Closure adapter for legacy `pub(crate)` `BE` shim (dispatches arbitrary `Fn`, which cannot
-// satisfy `CoreBeAuthHost::be_auth_const` without a trait precondition).
-impl<F: Fn(u32, &str) -> R> dce::CoreBeAuthHost for BeAuth<'_, F> {
-    fn be_auth_const(&self, nm: u32, dp: &str) -> Result<(), Oce> {
-        match (self.0)(nm, dp) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(Oce::BaseDigestMismatch),
-        }
-    }
-}
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) struct BE<'a, E: EV + ?Sized, F>(pub(crate) &'a E, pub(crate) B, pub(crate) &'a F);
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-impl<'a, E: EV + ?Sized, F: Fn(u32, &str) -> R> BE<'a, E, F> {
-    im! {
-        @v s;
-        run(first: BeTask, dec: B) -> R<V<u8>> => Ok(Bdl::be_run(&Ops, &Ew(s.0), &BeAuth(s.2), s.1, first, dec)?);
-        pub(crate) vlist(t: &Bet, layout: Bl, lets: B) -> R => match s.run(BeTask::check_list(t.0, layout, lets), false) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        };
-        pub(crate) decode(id: u64, layout: Bl) -> R<V<u8>> => s.run(BeTask::decode_list(id, layout), true);
-    }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 struct ExFac;
@@ -1078,20 +1048,6 @@ impl dce::CoreAstView<Ast, Lvl> for Av {
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-struct AstCb<E, L, F>(L, F, Pd<E>);
-// Closure adapter for `pub(crate)` `visit_consts` shim (dispatches arbitrary `Fn`/`FnMut`,
-// which cannot satisfy `CoreAstConstVisitor` without trait preconditions).
-impl<E, L: Fn() -> E, F: FnMut(&str, B) -> Result<B, E>> dce::CoreAstConstVisitor<E>
-    for AstCb<E, L, F>
-{
-    fn on_const(&mut self, n: &str, p: B) -> Result<B, E> {
-        (self.1)(n, p)
-    }
-    fn on_limit(&mut self) -> E {
-        (self.0)()
-    }
-}
-#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Ast {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn const_levels(name: impl Into<String>, levels: V<Lvl>) -> Self {
@@ -1112,21 +1068,6 @@ impl Ast {
             cur = Self::app(cur, a);
         }
         cur
-    }
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub(crate) fn visit_consts<E>(
-        &self,
-        max_n: U,
-        on_lim: impl Fn() -> E,
-        f: impl FnMut(&str, B) -> Result<B, E>,
-    ) -> Result<B, E> {
-        dce::dag_ast_visit_consts_core::<_, _, _, _, V<&Self>, _, _>(
-            &Ops,
-            &Av,
-            self,
-            max_n,
-            &mut AstCb(on_lim, f, Pd),
-        )
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]

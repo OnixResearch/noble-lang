@@ -85,14 +85,14 @@ fn map_eme<T>(r: Result<T, &'static str>) -> R<T> {
         Err(k) => Err(Eme::ke(k)),
     }
 }
-// Pending post-merge `@v` / `verus_verify` once sibling `option_b_dag::OptionBNoStdError` and
-// `lean_kernel_nostd::NoStdKernelError` are verified.
 macro_rules! pk_error {
     ($($v:ident($t:ty)),+ $(,)?) => {
         der_eq! {
-            pub enum ProofKernelError { $($v($t),)+ }
+            @v pub enum ProofKernelError { $($v($t),)+ }
         }
+        #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
         impl ProofKernelError {
+            #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
             pub const fn code(&self) -> &'static str {
                 match self { $(Self::$v(e) => e.code,)+ }
             }
@@ -103,7 +103,20 @@ macro_rules! pk_error {
             }
         }
         $(
+            #[cfg(verus_keep_ghost)]
+            vstd::prelude::verus! {
+                impl vstd::std_specs::convert::FromSpecImpl<$t> for ProofKernelError {
+                    open spec fn obeys_from_spec() -> bool {
+                        false
+                    }
+                    open spec fn from_spec(_v: $t) -> Self {
+                        vstd::prelude::arbitrary()
+                    }
+                }
+            }
+            #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
             impl From<$t> for ProofKernelError {
+                #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]
                 fn from(e: $t) -> Self { Self::$v(e) }
             }
         )+
@@ -124,7 +137,7 @@ sealed_record! {
         12 copy kernel_id: &'static str,
     )
 }
-// Pending post-merge `verus_verify` once `ProofKernelError` / `NoStdOptionBBinding` are verified.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub trait ProofKernelPort {
     fn verify_option_b_export(&self, raw: &[u8], b: &Ob, l: &Kl) -> Result<Cr, Pe>;
 }
@@ -136,7 +149,9 @@ impl Default for NoStdLeanKernel {
         Self::new()
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ProofKernelPort for NoStdLeanKernel {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn verify_option_b_export(&self, raw: &[u8], b: &Ob, l: &Kl) -> Result<Cr, Pe> {
         Self::verify_option_b_export(self, raw, b, l)
     }
@@ -157,11 +172,11 @@ impl NoStdLeanKernel {
     }
     cim!(@v s; pub eval_mode() -> Km => s.0);
 }
-// Pending post-merge `verus_verify` once sibling `audit_option_b_export_nostd` and
-// `check_export_dag_kernel_with_observer` are verified.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl NoStdLeanKernel {
-    im!(s; pub verify_option_b_export(raw: &[u8], b: &Ob, l: &Kl) -> Result<Cr, Pe> =>
+    im!(@v s; pub verify_option_b_export(raw: &[u8], b: &Ob, l: &Kl) -> Result<Cr, Pe> =>
         s.verify_option_b_export_with_observer(raw, b, l, &mut NoOpUnfoldObserver));
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn verify_option_b_export_with_observer<Obv: UnfoldObserver>(
         &self,
         raw: &[u8],
@@ -175,6 +190,7 @@ impl NoStdLeanKernel {
         let ax_slice = k.axioms_used();
         let mut ax: V<String> = V::new();
         let mut i: U = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= ax_slice@.len(), decreases ax_slice@.len() - i))]
         while i < ax_slice.len() {
             ax.push(ax_slice[i].clone());
             i = i + 1;

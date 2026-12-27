@@ -48,11 +48,6 @@ macro_rules! ck {
         }
     };
 }
-macro_rules! pub_strs {
-    (@m $m:meta; $($n:ident $(=> $a:ident)? = $v:expr),* $(,)?) => { $(#[$m] pub const $n: &'static str = $v; $(#[$m] const $a: &'static str = $n;)?)* };
-    (@v $($x:tt)*) => { $crate::recipe::pub_strs!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
-    ($($x:tt)*) => { $crate::recipe::pub_strs!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
-}
 macro_rules! impl_from_err {
     (@m $m:meta; $d:ty; $($t:ty),+ $(,)?) => {
         $(#[$m] impl From<$t> for $d { #[$m] fn from(e: $t) -> Self { Self { code: e.code, message: e.message } } })+
@@ -239,15 +234,13 @@ macro_rules! cim {
 }
 pub(crate) use {
     cim, ck, define_coded_error, define_kind_error, delegate_getters, ensure, err_impl, err_k,
-    impl_from_err, impl_getters, impl_str_enum, pub_strs, pub_structs, pub_tup, sealed_record,
-    str_enum,
+    impl_from_err, impl_getters, impl_str_enum, pub_structs, pub_tup, sealed_record, str_enum,
 };
 macro_rules! hm {
     ($s:ident; $($f:ident ($($a:ident : $t:ty),*) => $b:expr);+ $(;)?) => {
         $(#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)] pub(crate) fn $f(&mut self $(, $a: $t)*) -> &mut Self { let $s = self; $b; $s })+
     };
 }
-#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) struct H(sar::CoreDomainHasher);
 #[cfg_attr(verus_keep_ghost, verus_verify)]

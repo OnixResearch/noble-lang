@@ -83,6 +83,7 @@ impl eo::Rvv<Pb> for Rv {
         rv_clone() -> Self => s.clone();
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Tr {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn new(m: impl Into<String>, tn: impl Into<String>, sb: B3) -> R<Self> {
@@ -92,9 +93,11 @@ impl Tr {
             Err(c) => Err(E::ke(c)),
         }
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn from_checked_export(r: &Cr, m: &str) -> R<Self> {
         Ok(Vt::from_checked_export(r, m)?.theorem_ref)
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn from_binary_delta_report(r: &Bd, m: &str, s: B3) -> R<Self> {
         Ok(Vt::from_binary_delta_report(r, m, s)?.theorem_ref)
     }
@@ -129,6 +132,7 @@ fn map_ke<T>(r: Result<T, &'static str>) -> R<T> {
         Err(c) => Err(E::ke(c)),
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Vt {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn mk(m: &str, tn: &str, r: Result<(B3, eo::Vtbw), &'static str>) -> R<Self> {
@@ -138,6 +142,7 @@ impl Vt {
             replay_digest_blake3,
         })
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn from_checked_export(r: &Cr, m: &str) -> R<Self> {
         let tn = r.theorem_name();
         Self::mk(
@@ -153,6 +158,7 @@ impl Vt {
             ),
         )
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn from_binary_delta_report(r: &Bd, m: &str, s: B3) -> R<Self> {
         let (rt, mc) = match (r.target_root(), r.meaning_closure_blake3()) {
             (Some(rt), Some(mc)) => (rt, mc),
