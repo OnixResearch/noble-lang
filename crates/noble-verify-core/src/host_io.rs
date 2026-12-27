@@ -565,11 +565,7 @@ impl JsonWriter {
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn field_opt_string(&mut self, k: &str, v: &Option<String>, skip_none: bool) {
-        let s = match v {
-            Some(x) => Some(x.as_str()),
-            None => None,
-        };
-        self.field_opt_str(k, s, skip_none);
+        self.field_opt_str(k, crate::str_util::opt_str_ref(v), skip_none);
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn field_obj<T: JsonRender>(&mut self, k: &str, v: &T) {

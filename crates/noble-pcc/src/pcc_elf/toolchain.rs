@@ -484,10 +484,7 @@ pub fn resolve_and_verify_lean_toolchain_with_env<P: HostIoPort>(
         Ok(v) => Some(v),
         Err(_) => None,
     };
-    let can_ref = match &can {
-        Some(s) => Some(s.as_str()),
-        None => None,
-    };
+    let can_ref = noble_verify_core::str_util::opt_str_ref(&can);
     let (sp, sw) = sib_so(
         io,
         &[Some(res.as_str()), can_ref],

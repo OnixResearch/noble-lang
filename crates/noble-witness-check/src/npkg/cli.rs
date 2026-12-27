@@ -134,18 +134,9 @@ pub fn run_verify_npkg_cli_with_env<P: HostIoPort>(
         },
         None => None,
     };
-    let man_ref: Option<&str> = match &man {
-        Some(s) => Some(s.as_str()),
-        None => None,
-    };
-    let sym_ref: Option<&str> = match &sym {
-        Some(s) => Some(s.as_str()),
-        None => None,
-    };
-    let tisa_ref: Option<&str> = match &target_isa {
-        Some(s) => Some(s.as_str()),
-        None => None,
-    };
+    let man_ref: Option<&str> = noble_verify_core::str_util::opt_str_ref(&man);
+    let sym_ref: Option<&str> = noble_verify_core::str_util::opt_str_ref(&sym);
+    let tisa_ref: Option<&str> = noble_verify_core::str_util::opt_str_ref(&target_isa);
     let replay_policy = match rcfg.as_ref() {
         Some(cfg) => NpkgReplayPolicy::RequireLiveReplay(cfg),
         None => NpkgReplayPolicy::StaticUnreplayed,

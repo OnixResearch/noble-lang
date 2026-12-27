@@ -712,10 +712,7 @@ pub fn elaborate_and_export_in_sandbox_sealed<P: HostIoPort>(
     };
     let cl = can(io, tc.lean_bin())?;
     let ce = can(io, tc.leanexport_bin())?;
-    let cb_str: Option<&str> = match &cb {
-        Some(s) => Some(s.as_str()),
-        None => None,
-    };
+    let cb_str: Option<&str> = noble_verify_core::str_util::opt_str_ref(&cb);
     let eph = create_ephemeral_dir(io, "sb")?;
     let res = elaborate_inner(
         io,

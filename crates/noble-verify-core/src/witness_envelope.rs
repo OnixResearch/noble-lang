@@ -112,15 +112,7 @@ pub mod mini_json {
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn str_sub<'a>(src: &'a str, a: U, b: U) -> &'a str {
-        if a <= b && b <= src.len() && src.is_char_boundary(a) && src.is_char_boundary(b) {
-            let (_, rest) = src.split_at(a);
-            let len = b - a;
-            if len <= rest.len() && rest.is_char_boundary(len) {
-                let (sub, _) = rest.split_at(len);
-                return sub;
-            }
-        }
-        ""
+        crate::str_util::str_slice_sub(src, a, b)
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     impl J {

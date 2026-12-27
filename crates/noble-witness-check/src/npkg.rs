@@ -410,10 +410,7 @@ fn rj(e: &[u8], o: O<&str>, mm: SS, iv: SS) -> WRes<O<String>> {
     } else {
         None
     };
-    let e_ref: Option<&str> = match &e_owned {
-        Some(s) => Some(s.as_str()),
-        None => None,
-    };
+    let e_ref: Option<&str> = noble_verify_core::str_util::opt_str_ref(&e_owned);
     let pair = match wc_dual_json_str(!e.is_empty(), e_ref, o, iv) {
         Ok(v) => v,
         Err(c) => return Err(werr(c, c.to_owned())),

@@ -739,10 +739,7 @@ pub fn run_verify_option_b_export_cli<P: HostIoPort>(
         }
         None => None,
     };
-    let ssa_ref: Option<&str> = match &ssa {
-        Some(s) => Some(s.as_str()),
-        None => None,
-    };
+    let ssa_ref: Option<&str> = noble_verify_core::str_util::opt_str_ref(&ssa);
     let rep = if p.live_replay {
         let lean_bin = match opt_arg_at(rest, p.opt.as_slice(), 6) {
             Some(s) => s.to_owned(),

@@ -578,10 +578,7 @@ impl ReleaseReceipt {
             con_ron_declarations_checked: cnt[1],
             axioms: ax,
         };
-        let cb_ref = match &b.certified_bound_blake3 {
-            Some(s) => Some(s.as_str()),
-            None => None,
-        };
+        let cb_ref = noble_verify_core::str_util::opt_str_ref(&b.certified_bound_blake3);
         let receipt_blake3 = compute_receipt_blake3_with_bound(b.rdig(), Some(vd), sa, cb_ref);
         Ok(Self { b, receipt_blake3 })
     }

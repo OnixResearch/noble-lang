@@ -167,15 +167,7 @@ fn strip_affixes<'a>(s: &'a str, pfx: &str, sfx: &str) -> Option<&'a str> {
     }
     let start = pb.len();
     let end = sb.len() - eb.len();
-    if start <= end && end <= s.len() && s.is_char_boundary(start) && s.is_char_boundary(end) {
-        let (_, tail) = s.split_at(start);
-        let len = end - start;
-        if len <= tail.len() && tail.is_char_boundary(len) {
-            let (mid, _) = tail.split_at(len);
-            return Some(mid);
-        }
-    }
-    None
+    noble_verify_core::str_util::try_str_slice_sub(s, start, end)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -219,17 +211,8 @@ fn split_lines<'a>(s: &'a str) -> Vec<&'a str> {
         } else {
             end
         };
-        if pos <= line_end
-            && line_end <= s.len()
-            && s.is_char_boundary(pos)
-            && s.is_char_boundary(line_end)
-        {
-            let (_, tail) = s.split_at(pos);
-            let len = line_end - pos;
-            if len <= tail.len() && tail.is_char_boundary(len) {
-                let (mid, _) = tail.split_at(len);
-                out.push(mid);
-            }
+        if let Some(mid) = noble_verify_core::str_util::try_str_slice_sub(s, pos, line_end) {
+            out.push(mid);
         }
         if end < b.len() {
             pos = end + 1;

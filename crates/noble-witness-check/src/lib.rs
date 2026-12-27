@@ -140,7 +140,9 @@ pub(crate) fn req_all(checks: &[(bool, SS)]) -> WRes {
     Ok(())
 }
 
-pub(crate) use noble_verify_core::str_util::{str_slice_eq as str_vec_eq, str_slice_sub, trim_ascii};
+pub(crate) use noble_verify_core::str_util::{
+    str_slice_eq as str_vec_eq, str_slice_sub, trim_ascii,
+};
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn uerr(e: PccElfError) -> Err {
@@ -793,10 +795,7 @@ pub fn verify_receipt_json(raw: &str, o: &ReceiptCheckOptions<'_>) -> WRes<Verif
         he,
         la,
     ];
-    let cb_str: Option<&str> = match &u.certified_bound_blake3 {
-        Some(s) => Some(s.as_str()),
-        None => None,
-    };
+    let cb_str: Option<&str> = noble_verify_core::str_util::opt_str_ref(&u.certified_bound_blake3);
     let cb = ob(cb_str);
     let crd = u.con_ron_declarations_checked;
     let mut sz: usize = 4096;
@@ -988,10 +987,7 @@ pub fn run_verify_receipt_cli<P: HostIoPort>(io: &P, r: &[S]) -> WRes<VerifiedRe
         Some(f) => Some(read_text(io, f, "manifest")?),
         None => None,
     };
-    let m_ref: Option<&str> = match &m {
-        Some(s) => Some(s.as_str()),
-        None => None,
-    };
+    let m_ref: Option<&str> = noble_verify_core::str_util::opt_str_ref(&m);
     let rec = read_text(io, r[p.receipt_idx].as_str(), "receipt")?;
     verify_receipt_json(
         rec.as_str(),

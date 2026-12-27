@@ -3,16 +3,32 @@ use alloc::{string::String, vec::Vec};
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub fn str_slice_sub<'a>(s: &'a str, a: usize, b: usize) -> &'a str {
+pub fn opt_str_ref<'a>(v: &'a Option<String>) -> Option<&'a str> {
+    match v {
+        Some(s) => Some(s.as_str()),
+        None => None,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn try_str_slice_sub<'a>(s: &'a str, a: usize, b: usize) -> Option<&'a str> {
     if a <= b && b <= s.len() && s.is_char_boundary(a) && s.is_char_boundary(b) {
         let (_, tail) = s.split_at(a);
         let len = b - a;
         if len <= tail.len() && tail.is_char_boundary(len) {
             let (mid, _) = tail.split_at(len);
-            return mid;
+            return Some(mid);
         }
     }
-    ""
+    None
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn str_slice_sub<'a>(s: &'a str, a: usize, b: usize) -> &'a str {
+    match try_str_slice_sub(s, a, b) {
+        Some(mid) => mid,
+        None => "",
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]

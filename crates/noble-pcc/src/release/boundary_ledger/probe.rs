@@ -6,15 +6,7 @@ use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn str_slice_owned(raw: &str, a: usize, b: usize) -> String {
-    if a <= b && b <= raw.len() && raw.is_char_boundary(a) && raw.is_char_boundary(b) {
-        let (_, tail) = raw.split_at(a);
-        let len = b - a;
-        if len <= tail.len() && tail.is_char_boundary(len) {
-            let (mid, _) = tail.split_at(len);
-            return mid.to_owned();
-        }
-    }
-    String::new()
+    noble_verify_core::str_util::str_slice_sub(raw, a, b).to_owned()
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
