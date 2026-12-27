@@ -194,6 +194,16 @@ impl DagDigest {
     pub fn to_hex(&self) -> Blake3Hex {
         Blake3Hex::from_digest_bytes(&self.0)
     }
+
+    /// Parse a strict 64-character lowercase hex BLAKE3 digest into a [`DagDigest`].
+    pub fn parse_hex(raw: &str) -> Result<Self, FlatDagError> {
+        let hex = Blake3Hex::parse(raw)
+            .map_err(|e| FlatDagError::new(E_FLAT_DAG_DIGEST_MISMATCH, e.to_string()))?;
+        let bytes = hex
+            .to_bytes_32()
+            .map_err(|e| FlatDagError::new(E_FLAT_DAG_DIGEST_MISMATCH, e.to_string()))?;
+        Ok(Self(bytes))
+    }
 }
 
 impl fmt::Display for DagDigest {

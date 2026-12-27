@@ -210,6 +210,35 @@ impl DataDirLayout {
         })
     }
 
+    /// Open an already-initialized local store directory strictly read-only without creating any
+    /// directories on disk, rejecting missing paths or symlinks fail-closed.
+    pub fn open_existing(root: PathBuf) -> Result<Self, CoreError> {
+        let root_dir = resolve_out_dir_path(&root)?;
+        verify_existing_dir_no_symlinks(&root_dir)?;
+        let blobs_dir = root_dir.join("blobs");
+        let contract_dir = root_dir.join("contract");
+        let impl_dir = root_dir.join("impl");
+        let docs_dir = root_dir.join("docs");
+        let slots_dir = root_dir.join("slots");
+        for sub in [&blobs_dir, &contract_dir, &impl_dir, &docs_dir, &slots_dir] {
+            verify_existing_dir_no_symlinks(sub)?;
+        }
+        let peers_path = root_dir.join("peers.json");
+        let node_key_path = root_dir.join("node.key");
+        reject_symlink_dest(&peers_path)?;
+        reject_symlink_dest(&node_key_path)?;
+        Ok(Self {
+            root_dir,
+            blobs_dir,
+            contract_dir,
+            impl_dir,
+            docs_dir,
+            slots_dir,
+            peers_path,
+            node_key_path,
+        })
+    }
+
     pub fn root_dir(&self) -> &Path {
         &self.root_dir
     }
@@ -256,6 +285,15 @@ pub struct DiskBlobStore {
 impl DiskBlobStore {
     pub fn open(blobs_dir: PathBuf) -> Result<Self, CoreError> {
         let resolved = ensure_hardened_dir(&blobs_dir)?;
+        Ok(Self {
+            blobs_dir: resolved,
+        })
+    }
+
+    /// Open an already-initialized blobs directory without creating directories on disk.
+    pub fn open_existing(blobs_dir: PathBuf) -> Result<Self, CoreError> {
+        let resolved = resolve_out_dir_path(&blobs_dir)?;
+        verify_existing_dir_no_symlinks(&resolved)?;
         Ok(Self {
             blobs_dir: resolved,
         })
@@ -459,6 +497,21 @@ impl DiskDocIndex {
         let docs_dir = ensure_hardened_dir(layout.docs_dir())?;
         let contract_dir = ensure_hardened_dir(layout.contract_dir())?;
         let impl_dir = ensure_hardened_dir(layout.impl_dir())?;
+        Ok(Self {
+            docs_dir,
+            contract_dir,
+            impl_dir,
+        })
+    }
+
+    /// Open directly against an already-initialized [`DataDirLayout`] without creating directories.
+    pub fn open_existing_from_layout(layout: &DataDirLayout) -> Result<Self, CoreError> {
+        let docs_dir = resolve_out_dir_path(layout.docs_dir())?;
+        let contract_dir = resolve_out_dir_path(layout.contract_dir())?;
+        let impl_dir = resolve_out_dir_path(layout.impl_dir())?;
+        for dir in [&docs_dir, &contract_dir, &impl_dir] {
+            verify_existing_dir_no_symlinks(dir)?;
+        }
         Ok(Self {
             docs_dir,
             contract_dir,
@@ -731,6 +784,21 @@ pub struct LocalOfflineStore {
 impl LocalOfflineStore {
     pub fn open(root: PathBuf) -> Result<Self, CoreError> {
         Self::open_with_slot_layout(root, LinkedLayoutSpec::default_for_offline_slot())
+    }
+
+    /// Open an already-initialized local offline store strictly read-only without creating any
+    /// directories on disk.
+    pub fn open_existing(root: PathBuf) -> Result<Self, CoreError> {
+        let layout = DataDirLayout::open_existing(root)?;
+        let blobs = DiskBlobStore::open_existing(layout.blobs_dir().to_path_buf())?;
+        let docs = DiskDocIndex::open_existing_from_layout(&layout)?;
+        Ok(Self {
+            layout,
+            slot_layout: LinkedLayoutSpec::default_for_offline_slot(),
+            blobs,
+            docs,
+            active_slots: BTreeMap::new(),
+        })
     }
 
     /// Open a local offline store with an explicit [`LinkedLayoutSpec`] enforced whenever
@@ -1040,12 +1108,31 @@ impl SlotStoragePort for LocalOfflineStore {
 
     fn get_blob(&self, digest: &Blake3Hex32) -> Result<Option<Vec<u8>>, StoreError> {
         let hash = BundleHash::from_digest(digest.clone());
-        if !self.blobs.contains_blob(&hash)? {
-            return Ok(None);
+        verify_existing_dir_no_symlinks(self.blobs.blobs_dir())?;
+        let path = self.blobs.blob_path(&hash);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(
+                    CoreError::Transport(format!("stat blob `{}`: {e}", path.display())).into(),
+                );
+            }
+            Ok(meta) => reject_if_symlink(&meta, &path, "at blob path")?,
         }
-        let bytes = self.blobs.get_blob(&hash, MAX_BUNDLE_BYTES)?;
-        verify_blob_digest(digest, &bytes)?;
-        Ok(Some(bytes))
+        match self.blobs.get_blob(&hash, MAX_BUNDLE_BYTES) {
+            Ok(bytes) => {
+                verify_blob_digest(digest, &bytes)?;
+                Ok(Some(bytes))
+            }
+            Err(CoreError::BundleHashMismatch { expected, actual }) => {
+                Err(StoreError::BlobDigestMismatch {
+                    expected: Blake3Hex32::parse_hex(&expected)?,
+                    actual: Blake3Hex32::parse_hex(&actual)?,
+                })
+            }
+            Err(CoreError::Transport(msg)) if msg.contains("No such file or directory") => Ok(None),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn read_active_slot(&self, abi_id: &AbiId) -> Result<Option<VerifiedImplSlot>, StoreError> {

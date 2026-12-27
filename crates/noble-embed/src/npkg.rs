@@ -3323,7 +3323,15 @@ pub fn load_verified_npkg(
             &flat_syms,
         )?;
         for ms in &metadata.symbols {
-            let flat = flat_by_name[ms.name.as_str()];
+            let flat = flat_by_name.get(ms.name.as_str()).copied().ok_or_else(|| {
+                EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    format!(
+                        "metadata symbol `{}` missing from flat symbol index",
+                        ms.name
+                    ),
+                )
+            })?;
             validate_declared_symbol_metadata(exec_text_slice, 0, text_vaddr, ms, flat)?;
         }
         let verified_syms =

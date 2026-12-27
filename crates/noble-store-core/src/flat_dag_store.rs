@@ -14,12 +14,16 @@
 use alloc::format;
 use alloc::string::ToString;
 
-use noble_verify_ext::flat_ssa_dag::{DagDigest, FlatDagArena, ReconstructedStoreWorldProg};
+use noble_verify_ext::flat_ssa_dag::{
+    DagDigest, FlatDagArena, ReconstructedStoreWorldProg, MAX_FLAT_DAG_BYTES,
+};
 use noble_verify_ext::noble_ssa_ast::ast::StoreWorldSsaProgram;
 use noble_verify_ext::refinement_types::CanonicalRefinedType;
 
-use crate::core::{Blake3Hex32, CoreError};
+use crate::core::{Blake3Hex32, MAX_BUNDLE_BYTES};
 use crate::storage_port::{SlotStoragePort, StoreError};
+
+const _: () = assert!(MAX_FLAT_DAG_BYTES <= MAX_BUNDLE_BYTES);
 
 /// Fail-closed error code returned when a requested `NFD1` CAS blob is absent from storage.
 pub const E_FLAT_DAG_BLOB_NOT_FOUND: &str = "E_FLAT_DAG_BLOB_NOT_FOUND";
@@ -107,21 +111,14 @@ pub fn get_flat_dag<S: SlotStoragePort>(
     wire_blob_blake3: &Blake3Hex32,
     expected_root: DagDigest,
 ) -> Result<FlatDagArena, StoreError> {
-    let bytes = match storage.get_blob(wire_blob_blake3) {
-        Ok(Some(raw)) => raw,
-        Ok(None) => {
+    let bytes = match storage.get_blob(wire_blob_blake3)? {
+        Some(raw) => raw,
+        None => {
             return Err(StoreError::Storage(format!(
                 "{E_FLAT_DAG_BLOB_NOT_FOUND}: NFD1 blob `{}` not found in storage",
                 wire_blob_blake3.to_hex()
             )));
         }
-        Err(StoreError::Core(CoreError::BundleHashMismatch { expected, actual })) => {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: Blake3Hex32::parse_hex(&expected)?,
-                actual: Blake3Hex32::parse_hex(&actual)?,
-            });
-        }
-        Err(err) => return Err(err),
     };
 
     let actual_blob = Blake3Hex32::of_bytes(&bytes);
