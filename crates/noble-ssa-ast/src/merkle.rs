@@ -124,15 +124,21 @@ pub fn decode_hex_bytes(hex: &str) -> R<VB> {
     Ok(o)
 }
 
-pstruct!(@eq
-    pub StoreWorldMerkleNode {
-        schema, node_kind, canonical_bytes_hex: S;
-        merkle_blake3, entry_pre_blake3, body_blake3: Bh;
-        arity, num_slots, ret_slot: U;
-        callee_edges: V<Me>;
-        export_alias_side_table: ExportAliasSideTable;
-    }
-);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreWorldMerkleNode {
+    pub schema: S,
+    pub node_kind: S,
+    pub canonical_bytes_hex: S,
+    pub merkle_blake3: Bh,
+    pub entry_pre_blake3: Bh,
+    pub body_blake3: Bh,
+    pub arity: U,
+    pub num_slots: U,
+    pub ret_slot: U,
+    pub callee_edges: V<Me>,
+    pub export_alias_side_table: ExportAliasSideTable,
+}
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Mn {

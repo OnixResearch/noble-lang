@@ -137,9 +137,11 @@
       "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
     },
     "lib::binary_delta_core::NLD1_MAGIC": {
-      "attributes": [],
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
       "declaration": "pub const NLD1_MAGIC: [u8; 4] = [0x4eu8, 0x4cu8, 0x44u8, 0x31u8];",
-      "sha256": "d0cfbd3b0d89ac283d797cbbed515cf94491849e95a5f185427bc7569ebc8682",
+      "sha256": "62ae731cd1ae2ff6207ba35de6f7d7cc6b05ee81ab191eff051e3a0d9de36b76",
       "source": "crates/noble-pcc-elf-core/src/binary_delta_core.rs"
     },
     "lib::binary_delta_core::NLD1_VERSION": {
@@ -543,9 +545,11 @@
       "source": "crates/noble-pcc-elf-core/src/elf64_loader.rs"
     },
     "lib::elf64_loader::ELF_MAGIC": {
-      "attributes": [],
-      "declaration": "pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];",
-      "sha256": "3bd0ba570191a93c9c7982d39e221a4ca5a0a6f5ea0dd5bf531376def7ac220a",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const ELF_MAGIC: [u8; 4] = [0x7fu8, 0x45u8, 0x4cu8, 0x46u8];",
+      "sha256": "1fc9c97f43bcdd97edb5906524b717d20bdb757af3f2b5502b4bd27b2a429688",
       "source": "crates/noble-pcc-elf-core/src/elf64_loader.rs"
     },
     "lib::elf64_loader::EM_X86_64": {
@@ -1397,9 +1401,11 @@
       "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
     },
     "lib::nld1_nfat_core::NFAT_MAGIC": {
-      "attributes": [],
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
       "declaration": "pub const NFAT_MAGIC: [u8; 8] = [0x4e, 0x46, 0x41, 0x54, 0x01, 0x00, 0x00, 0x00];",
-      "sha256": "6387b78d9b69ebb5bc8b98e039b31d6f6a656261e6c732c5f518fd2cf6cc64be",
+      "sha256": "b4252868ce5fa60523dcf3f6f429368018a715ea3c6ce3c186ad1b1ba19b028b",
       "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
     },
     "lib::nld1_nfat_core::NFAT_MAX_ALIGN16_GAP": {
@@ -1459,9 +1465,11 @@
       "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
     },
     "lib::nld1_nfat_core::NLD1_MAGIC": {
-      "attributes": [],
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
       "declaration": "pub const NLD1_MAGIC: [u8; 4] = [0x4e, 0x4c, 0x44, 0x31];",
-      "sha256": "2ab24fe45c0ffa2f799ffef1db580827ac9d1dab1e7a34612e9f5ae06ca1d67b",
+      "sha256": "d2360221b7de2ff1eae8ac53af905e543f78f4b1de700f512432cd112018f629",
       "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
     },
     "lib::nld1_nfat_core::NLD1_VERSION": {
@@ -1857,9 +1865,11 @@
       "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
     },
     "lib::optb_stmt_core::OPTB_BASE_DECL_DIGEST_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const OPTB_BASE_DECL_DIGEST_DOMAIN: &str = \"noble-pcc-optb-base-decl/v1\";",
-      "sha256": "a113f8d52f439e384977f3909f6d1db5b1b1c2f225b801c10edc507adadd479d",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_BASE_DECL_DIGEST_DOMAIN: &'static str = \"noble-pcc-optb-base-decl/v1\";",
+      "sha256": "ed5a016e541f01f962d7f2ef7d05130c1c25b857b864c33c994dd92c0d46a33e",
       "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
     },
     "lib::optb_stmt_core::OPTB_BASE_DECL_DIGEST_DOMAIN_BYTES": {
@@ -3951,15 +3961,19 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/binary_delta_table_core.rs"
     },
     "lib::tcb_parsers::binary_delta_table_core::NLD1_BASE_CLOSURE_DIGEST_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const NLD1_BASE_CLOSURE_DIGEST_DOMAIN: &str = \"noble-lean-delta-base-closure/v1\";",
-      "sha256": "84e1a9c954b5eb43725c2f60f5212184e42d9009b65a704774dda4941525ba60",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const NLD1_BASE_CLOSURE_DIGEST_DOMAIN: &'static str = \"noble-lean-delta-base-closure/v1\";",
+      "sha256": "f03cf927cb020da3b0defd7fa14ed6f050bc9d754fd570625e5a57110e0dae36",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/binary_delta_table_core.rs"
     },
     "lib::tcb_parsers::binary_delta_table_core::NLD1_BASE_PROFILE_ALLOWLIST_DIGEST_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const NLD1_BASE_PROFILE_ALLOWLIST_DIGEST_DOMAIN: &str = \"noble-nld1-base-profile-allowlist/v1\";",
-      "sha256": "b80a776f947ac3e4c4a008555c2301eaebb06bd4a2392de6a276c6dfd1e8d4e0",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const NLD1_BASE_PROFILE_ALLOWLIST_DIGEST_DOMAIN: &'static str = \"noble-nld1-base-profile-allowlist/v1\";",
+      "sha256": "49caf7e9bbe67ce9fb982d2d461e77da5e4f3f233f0f513017d373d2ddd31f9a",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/binary_delta_table_core.rs"
     },
     "lib::tcb_parsers::binary_delta_table_core::NLD1_HEADER_BYTES": {
@@ -3971,21 +3985,27 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/binary_delta_table_core.rs"
     },
     "lib::tcb_parsers::binary_delta_table_core::NLD1_MAGIC": {
-      "attributes": [],
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
       "declaration": "pub const NLD1_MAGIC: [u8; 4] = [0x4eu8, 0x4cu8, 0x44u8, 0x31u8];",
-      "sha256": "7f1ec15f62a6e22e007fb735fede5ae6235eeb1fa1431fb9710314f85e86f6ca",
+      "sha256": "0962e57ad820ee1b56818ad7ba094a4f37ea0db12a2895422bcab79cd28300c8",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/binary_delta_table_core.rs"
     },
     "lib::tcb_parsers::binary_delta_table_core::NLD1_PAYLOAD_DIGEST_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const NLD1_PAYLOAD_DIGEST_DOMAIN: &str = \"noble-lean-delta-export/v1\";",
-      "sha256": "70547a232e1256f09de4a3d610e667f0d392b63b418b10682bb85949cfe3817a",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const NLD1_PAYLOAD_DIGEST_DOMAIN: &'static str = \"noble-lean-delta-export/v1\";",
+      "sha256": "26973fd426c236daed8c3432a6cd538bf673dc05ebab3268a2cf498d76cfda13",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/binary_delta_table_core.rs"
     },
     "lib::tcb_parsers::binary_delta_table_core::NLD1_SCHEMA_ID": {
-      "attributes": [],
-      "declaration": "pub const NLD1_SCHEMA_ID: &str = \"noble-lean-delta/v1\";",
-      "sha256": "8f38e074f0ee2e6b789db5441b000748e2a1c683527efa570abe30cecd4ff636",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const NLD1_SCHEMA_ID: &'static str = \"noble-lean-delta/v1\";",
+      "sha256": "5789725e3bb4ba6b9652ee9164d1d85a94ace9b690f9da32a3e8420dc2e48822",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/binary_delta_table_core.rs"
     },
     "lib::tcb_parsers::binary_delta_table_core::NLD1_VERSION": {
@@ -6489,15 +6509,19 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/npkg_res_cli_core.rs"
     },
     "lib::tcb_parsers::npkg_v3_parse_core::DEV_CI_LMS_PUBKEY_BLAKE3": {
-      "attributes": [],
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
       "declaration": "pub const DEV_CI_LMS_PUBKEY_BLAKE3: [u8; 32] = [ 104, 176, 55, 189, 112, 173, 178, 247, 91, 101, 103, 104, 0, 245, 182, 179, 98, 56, 82, 252, 131, 152, 65, 82, 118, 54, 140, 206, 112, 245, 74, 216, ];",
-      "sha256": "4a0217268efaf175658229bd4402e67fb0bb7e79faf0a4dbb2385d11b52cbffd",
+      "sha256": "e970f252c466f9190657702e416d96d974187cf9a84bc7d8aa09763c39ac98f6",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/npkg_v3_parse_core.rs"
     },
     "lib::tcb_parsers::npkg_v3_parse_core::DEV_CI_LMS_PUBKEY_BLAKE3_HEX": {
-      "attributes": [],
-      "declaration": "pub const DEV_CI_LMS_PUBKEY_BLAKE3_HEX: &str = \"68b037bd70adb2f75b65676800f5b6b3623852fc8398415276368cce70f54ad8\";",
-      "sha256": "82075df407bd5a5f53ac20e0db34ce44aee94e0d8fd3e21e650f936c80c691e1",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const DEV_CI_LMS_PUBKEY_BLAKE3_HEX: &'static str = \"68b037bd70adb2f75b65676800f5b6b3623852fc8398415276368cce70f54ad8\";",
+      "sha256": "8215b7c5e831a00beeaf4bc7340b8d2f2b242e1d600311b30b8b8a5133f911f6",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/npkg_v3_parse_core.rs"
     },
     "lib::tcb_parsers::npkg_v3_parse_core::E_NPKG_LEGACY_UNREPLAYED_RETIRED": {
@@ -6685,9 +6709,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/npkg_v3_parse_core.rs"
     },
     "lib::tcb_parsers::npkg_v3_parse_core::NPKG_LMS_SIGNING_DOMAIN_V3": {
-      "attributes": [],
-      "declaration": "pub const NPKG_LMS_SIGNING_DOMAIN_V3: &str = \"noble-lms-npkg/v3\";",
-      "sha256": "cd5ff280861a8b8637818593c72f4548b8bf2e42a14e4ce2b9a426d10a7db559",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const NPKG_LMS_SIGNING_DOMAIN_V3: &'static str = \"noble-lms-npkg/v3\";",
+      "sha256": "1cb4f285ee4d487779d04236c24eee49343a5c70f49115707531940b20df105c",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/npkg_v3_parse_core.rs"
     },
     "lib::tcb_parsers::npkg_v3_parse_core::NPKG_V3_ARCH_AARCH64": {
@@ -6723,9 +6749,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/npkg_v3_parse_core.rs"
     },
     "lib::tcb_parsers::npkg_v3_parse_core::NPKG_V3_EXT_HEADER_DIGEST_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const NPKG_V3_EXT_HEADER_DIGEST_DOMAIN: &str = \"noble-npkg-v3-ext-hdr/v1\";",
-      "sha256": "fb86a0cc541c2adb43a9883c4b25ca75a25f59d8a82374adcf05ed3762b6f047",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const NPKG_V3_EXT_HEADER_DIGEST_DOMAIN: &'static str = \"noble-npkg-v3-ext-hdr/v1\";",
+      "sha256": "04239419c0fb89abb6873a0ec1b865bded405310e1a88b7a61fb4548a254fc51",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/npkg_v3_parse_core.rs"
     },
     "lib::tcb_parsers::npkg_v3_parse_core::NPKG_V3_FLAG_ELF_DYN": {
@@ -7357,9 +7385,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_dag_core.rs"
     },
     "lib::tcb_parsers::option_b_dag_core::OPTB_BASE_DECL_DIGEST_DOMAIN": {
-      "attributes": [],
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
       "declaration": "pub const OPTB_BASE_DECL_DIGEST_DOMAIN: &'static str = \"noble-pcc-optb-base-decl/v1\";",
-      "sha256": "ba2ace89fcd5ae8f0b195fd307f936de19fea3bd9c97f761b65d628845aef9d1",
+      "sha256": "3663ea7a7c917f2b237096c12b4c3cd0287d80e724f3888f1c66ab4f6d9d18f9",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_dag_core.rs"
     },
     "lib::tcb_parsers::option_b_dag_core::OPTB_BE_LET_EMPTY": {
@@ -7387,9 +7417,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_dag_core.rs"
     },
     "lib::tcb_parsers::option_b_dag_core::OPTB_CYCLE_DIGEST_DOMAIN": {
-      "attributes": [],
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
       "declaration": "pub const OPTB_CYCLE_DIGEST_DOMAIN: &'static str = \"noble-pcc-optb-cycle/v1\";",
-      "sha256": "34e5eef72ac343ce9c37a9590e01b3ed78962ec3ed0be46c74d5e5ad46674ac6",
+      "sha256": "85319cb2996fc9d3873cf6fc4370d33b702ed1e04aa629f25c7f83116a386b54",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_dag_core.rs"
     },
     "lib::tcb_parsers::option_b_dag_core::OPTB_EXPR_DIGEST_DOMAIN": {
@@ -7425,9 +7457,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_dag_core.rs"
     },
     "lib::tcb_parsers::option_b_dag_core::PINNED_NESTED_DETAIL_DOMAIN": {
-      "attributes": [],
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
       "declaration": "pub const PINNED_NESTED_DETAIL_DOMAIN: &'static str = \"noble-lean435-nested-detail/v1\";",
-      "sha256": "e352914a3d893633be03f3ad24df48b62856e6eb11b2d90d55383e09e01c9750",
+      "sha256": "b8613c43128a615179fdf689277cb75d58c262555630dd93a1d0e5791bfacf3a",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_dag_core.rs"
     },
     "lib::tcb_parsers::pcc_claim_spec_core::BEHAVIORAL_SPEC_DEF_NAME_LEN": {
@@ -12637,21 +12671,27 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::EXPORT_ALIAS_SIDE_TABLE_SCHEMA": {
-      "attributes": [],
-      "declaration": "pub const EXPORT_ALIAS_SIDE_TABLE_SCHEMA: &str = \"noble-export-alias-side-table/v1\";",
-      "sha256": "49e2f78423e4545bcd56c1f284d1ad8569c447cc11bf8c648894980fcd753861",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const EXPORT_ALIAS_SIDE_TABLE_SCHEMA: &'static str = \"noble-export-alias-side-table/v1\";",
+      "sha256": "294fc90b845f6db21443e53f2a18f9b7204d43efa8227237bd91d247821cc561",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::E_OS_INVALID_ROLE_RULE": {
-      "attributes": [],
-      "declaration": "pub const E_OS_INVALID_ROLE_RULE: &str = \"E_OS_INVALID_ROLE_RULE\";",
-      "sha256": "d2d0b7cd07337900e898baad227ac8faf02f191a34673d4bc2582a2167b3bff1",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const E_OS_INVALID_ROLE_RULE: &'static str = \"E_OS_INVALID_ROLE_RULE\";",
+      "sha256": "a1d7c9a586b88573c9f422d8a39e47709ddc7114d5f130493d8720436c1ccc91",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::MERKLE_SCHEMA": {
-      "attributes": [],
-      "declaration": "pub const MERKLE_SCHEMA: &str = \"noble-merkle-ssa/v1\";",
-      "sha256": "3e090aafc6bffa7e9cffe7c0c22bbe7ad6556820c58d6c0924332a927ef0791d",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const MERKLE_SCHEMA: &'static str = \"noble-merkle-ssa/v1\";",
+      "sha256": "9985306390ea0b3efac9f9e366538561770afc06983fa70cd27beabece1b5f7d",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::PARAM_KIND_AFFINE_PERMIT": {
@@ -12959,9 +12999,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::STORE_WORLD_SSA_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const STORE_WORLD_SSA_DOMAIN: &str = \"noble-pcc-store-world-ssa/v1\";",
-      "sha256": "fc369588a288fbb59a36e7c73c431a82c918531b6e4dcd4fccce3cbe8e7179b0",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STORE_WORLD_SSA_DOMAIN: &'static str = \"noble-pcc-store-world-ssa/v1\";",
+      "sha256": "ba110b434fafa3f43333dbf4a66d61d2d870b4023959f8a04b2707c340f40732",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::SUCCESS_PRED_MAX": {
@@ -12981,9 +13023,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::SW_IMPORT_ID_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const SW_IMPORT_ID_DOMAIN: &str = \"noble-sw-import/v2\";",
-      "sha256": "aeeb968cfc4eae19231e8f7bb39a983ac1ce828a8bad287146401ca6d007425f",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SW_IMPORT_ID_DOMAIN: &'static str = \"noble-sw-import/v2\";",
+      "sha256": "6dca44c30c2c9b8d6d651f75f7859d31e69c3622bd94b94073cdc80f06dadf24",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::SW_IMPORT_ID_DOMAIN_BYTES": {
@@ -12995,9 +13039,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::SW_MERKLE_BODY_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const SW_MERKLE_BODY_DOMAIN: &str = \"noble-merkle-ssa/v1:store-world-body/v2\";",
-      "sha256": "310209391c6a54e515471ff83d756c789e74f38cbdcbbbb1a725d48e1ee7c803",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SW_MERKLE_BODY_DOMAIN: &'static str = \"noble-merkle-ssa/v1:store-world-body/v2\";",
+      "sha256": "9bc06601c0ee603ffd148e9b9748ed8abf270999592a0835052edf1dd85f22c8",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::SW_MERKLE_BODY_DOMAIN_BYTES": {
@@ -13009,21 +13055,27 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::SW_MERKLE_ENTRY_PRE_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const SW_MERKLE_ENTRY_PRE_DOMAIN: &str = \"noble-merkle-ssa/v1:store-world-entry-pre/v2\";",
-      "sha256": "16715c1912cec73017b67172fcc5606f43d6999d269bcc7c1aa20d932b68c494",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SW_MERKLE_ENTRY_PRE_DOMAIN: &'static str = \"noble-merkle-ssa/v1:store-world-entry-pre/v2\";",
+      "sha256": "1761307d9087e1544413b840457d674ed9bf54e18443cda1da984d242ef78ca5",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::SW_MERKLE_NODE_KIND": {
-      "attributes": [],
-      "declaration": "pub const SW_MERKLE_NODE_KIND: &str = \"store_world_v2\";",
-      "sha256": "6ea679be72d2a06f1ae9d54e3b8b6c67fd183cd03da71078ca8552d417e5c90c",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SW_MERKLE_NODE_KIND: &'static str = \"store_world_v2\";",
+      "sha256": "87e9ea4c072aa1b4bb2995cbcc8cbc1f95d97bb4046da723e5bbb7802cb7aa47",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::SW_MERKLE_V2_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const SW_MERKLE_V2_DOMAIN: &str = \"noble-merkle-ssa/v1:store-world/v2\";",
-      "sha256": "2b5e64791e75f1614bd80d1a81c2ae582f0df0fc45b12931d28c8eb830aefc11",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SW_MERKLE_V2_DOMAIN: &'static str = \"noble-merkle-ssa/v1:store-world/v2\";",
+      "sha256": "2e85896f366d60bc807d3c048b7e5868d3ca9cbe1e7cc118c7fc82041fbb1752",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::SW_MERKLE_V2_DOMAIN_BYTES": {
@@ -13035,21 +13087,27 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::SW_OWNED_EFFECTS_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const SW_OWNED_EFFECTS_DOMAIN: &str = \"noble-sw-owned-effects/v2\";",
-      "sha256": "aff53fb4fd151ebc061389c56a9e0b8154d0c5486d29b98f6ac5a8a5bc9df30a",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SW_OWNED_EFFECTS_DOMAIN: &'static str = \"noble-sw-owned-effects/v2\";",
+      "sha256": "7d7a6ae18d5039ef3588f9e82b00ae4ae462f1a77b6e6bbc0bceb8087f1a5ee6",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::SW_PORTABLE_CONTRACT_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const SW_PORTABLE_CONTRACT_DOMAIN: &str = \"noble-sw-portable-contract/v2\";",
-      "sha256": "9015242ebf02afb100c277db017e6307b9fed11bcf417ef075b6f65abae3b447",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SW_PORTABLE_CONTRACT_DOMAIN: &'static str = \"noble-sw-portable-contract/v2\";",
+      "sha256": "0c2b4f5ace6080fccedd0b93be0f2fc6188a477aca794b927a16bcd8f2f652e5",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::SW_PORTABLE_PROG_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const SW_PORTABLE_PROG_DOMAIN: &str = \"noble-sw-portable-prog/v2\";",
-      "sha256": "5f65b5acce5adb67a03d56eebc9ce3d4aa56abb94dde39cbb4443ad4c852fee4",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const SW_PORTABLE_PROG_DOMAIN: &'static str = \"noble-sw-portable-prog/v2\";",
+      "sha256": "bae9678f4b843e5dda07a6e36cf79bdae2d59b04f33a4cda792118b8203617fb",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/ssa_merkle_roles_core.rs"
     },
     "lib::tcb_parsers::ssa_merkle_roles_core::SW_ROLE_VERSION_V2": {
@@ -15223,9 +15281,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wc_pin_ssa_core.rs"
     },
     "lib::tcb_parsers::wc_pin_ssa_core::E_CALL_UNKNOWN_HASH": {
-      "attributes": [],
-      "declaration": "pub const E_CALL_UNKNOWN_HASH: &str = \"E_CALL_UNKNOWN_HASH\";",
-      "sha256": "f4755b6123bb8bfcf14c11a9f6b995c794b5765083ddd1d435d2fc3d86119822",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const E_CALL_UNKNOWN_HASH: &'static str = \"E_CALL_UNKNOWN_HASH\";",
+      "sha256": "64948b2890cf8579f09b4b41a999046a1008b2e99207f6c8b922439f5234d705",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wc_pin_ssa_core.rs"
     },
     "lib::tcb_parsers::wc_pin_ssa_core::E_CON_RON_BACKSTOP_NOT_FOUND": {
@@ -15309,9 +15369,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wc_pin_ssa_core.rs"
     },
     "lib::tcb_parsers::wc_pin_ssa_core::E_SW_CALLEE_UNKNOWN_HASH": {
-      "attributes": [],
-      "declaration": "pub const E_SW_CALLEE_UNKNOWN_HASH: &str = \"E_SW_CALLEE_UNKNOWN_HASH\";",
-      "sha256": "80045a1af3222c10e391b75b896e792ce22a7687959bfe7ddfaffe22bea6f543",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const E_SW_CALLEE_UNKNOWN_HASH: &'static str = \"E_SW_CALLEE_UNKNOWN_HASH\";",
+      "sha256": "fb98c49ee3f30e8ae5107b7e7153dc96c8d82bc9a24c86add9e32e97e4d53291",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wc_pin_ssa_core.rs"
     },
     "lib::tcb_parsers::wc_pin_ssa_core::NPKG_PINNED_SPEC_MANIFEST_SCHEMA": {
@@ -15987,9 +16049,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/witness_verify_core.rs"
     },
     "lib::text_early_cutoff::PINNED_SPEC_MANIFEST_SCHEMA_V2": {
-      "attributes": [],
-      "declaration": "pub const PINNED_SPEC_MANIFEST_SCHEMA_V2: &str = \"noble-pinned-spec-manifest/v2\";",
-      "sha256": "b9d1e478c4d013db55a791d7d4b598b02ed0974414248570bbcc2556ef968a6e",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_SPEC_MANIFEST_SCHEMA_V2: &'static str = \"noble-pinned-spec-manifest/v2\";",
+      "sha256": "2b2325ef19b213d2ea0910b5b4c53da1ab42fd262b0bb627453c4d3fa30d112d",
       "source": "crates/noble-pcc-elf-core/src/text_early_cutoff.rs"
     },
     "lib::text_early_cutoff::TEXT_MANIFEST_CUTOFF_DOMAIN_V1": {

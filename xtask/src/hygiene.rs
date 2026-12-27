@@ -13,16 +13,16 @@ use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
 pub(crate) const PCC_PROD_LOC_CEILING: usize = 5_820;
-pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 14_970;
+pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 8_200;
 pub const TCB_MAX_CODE_LINE_LEN: usize = 160;
 pub const PCC_NON_WS_BYTES_CEILING: usize = 142_000;
-pub const UNVERIFIED_TCB_NON_WS_BYTES_CEILING: usize = 365_000;
-const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
-    "crates/noble-verify-core/src",
-    "crates/noble-ssa-ast/src",
-    "crates/noble-witness-check/src",
-    "crates/noble-pcc/src",
-];
+pub const UNVERIFIED_TCB_NON_WS_BYTES_CEILING: usize = 199_000;
+const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] =
+    &["crates/noble-witness-check/src", "crates/noble-pcc/src"];
+/// Fully Verus-verified (`verus --no-cheating`, `entire_crate=true`) `#![no_std]` TCB crates
+/// whose source files remain continuously audited for anti-line-packing (`max_code_line <= 160`).
+const VERUS_VERIFIED_TCB_CRATE_SRC_DIRS: &[&str] =
+    &["crates/noble-verify-core/src", "crates/noble-ssa-ast/src"];
 pub const TOOLS_DIR_CEILING: usize = 14;
 pub const TOOLS_CRATE_MANIFEST_CEILING: usize = 9;
 pub const WORKFLOW_NCL_CEILING: usize = 12;
@@ -1606,6 +1606,23 @@ pub(crate) fn measure_tcb_integrity_metrics(
                 pcc_non_ws = pcc_non_ws.saturating_add(nw);
             }
             total_non_ws = total_non_ws.saturating_add(nw);
+            total_violations = total_violations.saturating_add(v);
+            if ml > max_code_line {
+                max_code_line = ml;
+            }
+        }
+    }
+    for &rel_dir in VERUS_VERIFIED_TCB_CRATE_SRC_DIRS {
+        let dir = root.join(rel_dir);
+        let mut files = Vec::new();
+        walk_files(&dir, &mut files)?;
+        for file in files {
+            if file.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let src = fs::read_to_string(&file)
+                .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+            let (_nw, v, ml) = measure_file_tcb_integrity(&src);
             total_violations = total_violations.saturating_add(v);
             if ml > max_code_line {
                 max_code_line = ml;

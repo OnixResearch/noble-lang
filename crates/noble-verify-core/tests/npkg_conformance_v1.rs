@@ -272,13 +272,15 @@ fn apply_mutation(mut data: Vec<u8>, mutation: &JsonVal, id: &str) -> Vec<u8> {
             match kind {
                 "xor_byte" => {
                     let off = as_usize(m.get("offset").expect("offset"), id);
-                    let mask = u8::try_from(as_usize(m.get("mask").expect("mask"), id)).expect("u8");
+                    let mask =
+                        u8::try_from(as_usize(m.get("mask").expect("mask"), id)).expect("u8");
                     data[off] ^= mask;
                     data
                 }
                 "xor_byte_rehash_outer_payload" => {
                     let off = as_usize(m.get("offset").expect("offset"), id);
-                    let mask = u8::try_from(as_usize(m.get("mask").expect("mask"), id)).expect("u8");
+                    let mask =
+                        u8::try_from(as_usize(m.get("mask").expect("mask"), id)).expect("u8");
                     data[off] ^= mask;
                     let pay_off = usize::try_from(u64::from_le_bytes(
                         data[176..184].try_into().expect("pay_off"),
@@ -288,10 +290,14 @@ fn apply_mutation(mut data: Vec<u8>, mutation: &JsonVal, id: &str) -> Vec<u8> {
                         data[184..192].try_into().expect("pay_len"),
                     ))
                     .expect("usize");
-                    let pay_b3 = *blake3::hash(&data[pay_off..pay_off + pay_len]).as_bytes();
+                    let pay_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(
+                        &data[pay_off..pay_off + pay_len],
+                    );
                     data[112..144].copy_from_slice(&pay_b3);
                     data[320..352].copy_from_slice(&pay_b3);
-                    let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+                    let hdr_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(
+                        &data[0..NPKG_HEADER_HASH_COVERED],
+                    );
                     data[480..512].copy_from_slice(&hdr_b3);
                     data
                 }
@@ -301,27 +307,33 @@ fn apply_mutation(mut data: Vec<u8>, mutation: &JsonVal, id: &str) -> Vec<u8> {
                     data
                 }
                 "append_hex" => {
-                    let extra = decode_hex_bytes(as_str(m.get("bytes_hex").expect("bytes_hex"), id));
+                    let extra =
+                        decode_hex_bytes(as_str(m.get("bytes_hex").expect("bytes_hex"), id));
                     data.extend_from_slice(&extra);
                     data
                 }
                 "overwrite_hex" => {
                     let off = as_usize(m.get("offset").expect("offset"), id);
-                    let patch = decode_hex_bytes(as_str(m.get("bytes_hex").expect("bytes_hex"), id));
+                    let patch =
+                        decode_hex_bytes(as_str(m.get("bytes_hex").expect("bytes_hex"), id));
                     data[off..off + patch.len()].copy_from_slice(&patch);
                     data
                 }
                 "xor_header_rehash" => {
                     let off = as_usize(m.get("offset").expect("offset"), id);
-                    let mask = u8::try_from(as_usize(m.get("mask").expect("mask"), id)).expect("u8");
+                    let mask =
+                        u8::try_from(as_usize(m.get("mask").expect("mask"), id)).expect("u8");
                     data[off] ^= mask;
-                    let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+                    let hdr_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(
+                        &data[0..NPKG_HEADER_HASH_COVERED],
+                    );
                     data[480..512].copy_from_slice(&hdr_b3);
                     data
                 }
                 "overwrite_hex_rehash_outer_payload" => {
                     let off = as_usize(m.get("offset").expect("offset"), id);
-                    let patch = decode_hex_bytes(as_str(m.get("bytes_hex").expect("bytes_hex"), id));
+                    let patch =
+                        decode_hex_bytes(as_str(m.get("bytes_hex").expect("bytes_hex"), id));
                     data[off..off + patch.len()].copy_from_slice(&patch);
                     let pay_off = usize::try_from(u64::from_le_bytes(
                         data[176..184].try_into().expect("pay_off"),
@@ -331,10 +343,14 @@ fn apply_mutation(mut data: Vec<u8>, mutation: &JsonVal, id: &str) -> Vec<u8> {
                         data[184..192].try_into().expect("pay_len"),
                     ))
                     .expect("usize");
-                    let pay_b3 = *blake3::hash(&data[pay_off..pay_off + pay_len]).as_bytes();
+                    let pay_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(
+                        &data[pay_off..pay_off + pay_len],
+                    );
                     data[112..144].copy_from_slice(&pay_b3);
                     data[320..352].copy_from_slice(&pay_b3);
-                    let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+                    let hdr_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(
+                        &data[0..NPKG_HEADER_HASH_COVERED],
+                    );
                     data[480..512].copy_from_slice(&hdr_b3);
                     data
                 }
@@ -398,7 +414,8 @@ fn canonical_npkg_conformance_v1_nostd_core() {
     for entry in fs::read_dir(&fixtures_dir).expect("read fixtures dir") {
         let path = entry.expect("dir entry").path();
         if path.extension().and_then(|s| s.to_str()) == Some("npkg") {
-            fixtures_bytes = fixtures_bytes.saturating_add(fs::metadata(&path).expect("meta").len());
+            fixtures_bytes =
+                fixtures_bytes.saturating_add(fs::metadata(&path).expect("meta").len());
         }
     }
     assert!(
@@ -442,15 +459,18 @@ fn canonical_npkg_conformance_v1_nostd_core() {
         let result = match pin_val {
             JsonVal::Null => verify_npkg_structural_bytes(&bytes).map(|_| None),
             JsonVal::Obj(pin_obj) => {
-                let spec_id = decode_hex32_strict(as_str(pin_obj.get("spec_id").expect("spec_id"), id))
-                    .expect("spec_id hex");
-                let exec_b3 = decode_hex32_strict(
-                    as_str(pin_obj.get("exec_text_blake3").expect("exec_text_blake3"), id),
-                )
+                let spec_id =
+                    decode_hex32_strict(as_str(pin_obj.get("spec_id").expect("spec_id"), id))
+                        .expect("spec_id hex");
+                let exec_b3 = decode_hex32_strict(as_str(
+                    pin_obj.get("exec_text_blake3").expect("exec_text_blake3"),
+                    id,
+                ))
                 .expect("exec_text_blake3 hex");
-                let art_b3 = decode_hex32_strict(
-                    as_str(pin_obj.get("artifact_blake3").expect("artifact_blake3"), id),
-                )
+                let art_b3 = decode_hex32_strict(as_str(
+                    pin_obj.get("artifact_blake3").expect("artifact_blake3"),
+                    id,
+                ))
                 .expect("artifact_blake3 hex");
                 verify_npkg_container_bytes(
                     &bytes,
@@ -493,9 +513,18 @@ fn canonical_npkg_conformance_v1_nostd_core() {
         }
     }
 
-    assert!(executed >= 20, "expected >= 20 verify-core vectors, ran {executed}");
-    assert!(positive_passed >= 5, "expected >= 5 positive vectors, ran {positive_passed}");
-    assert!(negative_passed >= 15, "expected >= 15 negative vectors, ran {negative_passed}");
+    assert!(
+        executed >= 20,
+        "expected >= 20 verify-core vectors, ran {executed}"
+    );
+    assert!(
+        positive_passed >= 5,
+        "expected >= 5 positive vectors, ran {positive_passed}"
+    );
+    assert!(
+        negative_passed >= 15,
+        "expected >= 15 negative vectors, ran {negative_passed}"
+    );
 }
 
 fn json_escape_str(s: &str) -> String {
@@ -542,7 +571,12 @@ fn diff_fuzz_batch_nostd_core() {
         let (accepted, panicked, code, msg) = match caught {
             Ok(Ok(_)) => (true, false, String::new(), String::new()),
             Ok(Err(e)) => (false, false, e.code.to_string(), e.message),
-            Err(_) => (false, true, "PANIC".to_string(), "panic in verify_npkg_structural_bytes".to_string()),
+            Err(_) => (
+                false,
+                true,
+                "PANIC".to_string(),
+                "panic in verify_npkg_structural_bytes".to_string(),
+            ),
         };
         out.push_str(&format!(
             "{{\"id\":{},\"accepted\":{},\"panicked\":{},\"code\":{},\"message\":{}}}",

@@ -37,37 +37,6 @@ pub type StoreWorldEntryPre =
 type Rbc = ResolvedBuiltinCallee;
 type Rsc = ResolvedSwCallee;
 type Rsi = ResolvedSwImport;
-macro_rules! impl_err_display {
-    ($t:ty, |$s:ident| ($c:expr, $m:expr)) => {
-        impl fmt::Display for $t {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                let $s = self;
-                write!(f, "{}: {}", $c, $m)
-            }
-        }
-        impl core::error::Error for $t {}
-    };
-}
-macro_rules! impl_str_display {
-    ($t:ty, |$s:ident| $e:expr) => {
-        impl fmt::Display for $t {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                let $s = self;
-                f.write_str($e)
-            }
-        }
-    };
-}
-macro_rules! pstruct {
-    (@eq $($fv:vis $n:ident $([+$($d:ident),+])? { $($($f:ident),+ : $t:ty;)+ })+) => {
-        $(
-            #[cfg_attr(verus_keep_ghost, verus_verify)]
-            #[derive(Clone, Debug, PartialEq, Eq $($(, $d)+)?)]
-            pub struct $n { $($($fv $f: $t,)+)+ }
-        )+
-    };
-}
-pub(crate) use {impl_err_display, impl_str_display, pstruct};
 /// Verbatim string-concatenation formatting shim (zero business logic): writes each piece in
 /// order. Every caller assembles its pieces inside Verus-verified code.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -89,7 +58,12 @@ pub(crate) enum CallTargetKind {
 pub(crate) fn concat_strs(parts: &[&str]) -> S {
     StrCat(parts).to_string()
 }
-pstruct!(@eq pub AstError { code, message: S; });
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AstError {
+    pub code: S,
+    pub message: S,
+}
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl AstError {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -100,7 +74,12 @@ impl AstError {
         }
     }
 }
-impl_err_display!(AstError, |s| (&s.code, &s.message));
+impl fmt::Display for AstError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+impl core::error::Error for AstError {}
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Blake3Hex(S);
@@ -146,24 +125,55 @@ impl Bh {
         Ok(o)
     }
 }
-impl_str_display!(Bh, |s| &s.0);
+impl fmt::Display for Bh {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 impl AsRef<str> for Bh {
     fn as_ref(&self) -> &str {
         &self.0
     }
 }
-macro_rules! eq_b3 {
-    ($($t:ty),+) => { $(impl PartialEq<$t> for Bh { fn eq(&self, o: &$t) -> bool { self.0.as_str() == AsRef::<str>::as_ref(o) } })+ };
-}
-eq_b3!(str, &str, S);
-pstruct!(@eq
-    pub WritableTableExtent { ptr_arg, cap_arg: U; elem_stride, max_cap: u64; }
-    pub(crate) StoreWorldSsaProgram {
-        fn_name: S; arity, num_slots, frame_bytes, ret_slot: U; body: St; entry_pre: Ep;
-        callees: V<Rbc>; sw_callees: V<Rsc>; sw_imports: V<Rsi>; ssa_blake3: Bh;
-        _def_init_checked: CheckedDefInit;
+impl PartialEq<str> for Bh {
+    fn eq(&self, o: &str) -> bool {
+        self.0.as_str() == o
     }
-);
+}
+impl PartialEq<&str> for Bh {
+    fn eq(&self, o: &&str) -> bool {
+        self.0.as_str() == *o
+    }
+}
+impl PartialEq<S> for Bh {
+    fn eq(&self, o: &S) -> bool {
+        self.0.as_str() == o.as_str()
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WritableTableExtent {
+    pub ptr_arg: U,
+    pub cap_arg: U,
+    pub elem_stride: u64,
+    pub max_cap: u64,
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreWorldSsaProgram {
+    pub(crate) fn_name: S,
+    pub(crate) arity: U,
+    pub(crate) num_slots: U,
+    pub(crate) frame_bytes: U,
+    pub(crate) ret_slot: U,
+    pub(crate) body: St,
+    pub(crate) entry_pre: Ep,
+    pub(crate) callees: V<Rbc>,
+    pub(crate) sw_callees: V<Rsc>,
+    pub(crate) sw_imports: V<Rsi>,
+    pub(crate) ssa_blake3: Bh,
+    pub(crate) _def_init_checked: CheckedDefInit,
+}
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum StoreWorldStmt {
@@ -451,29 +461,44 @@ impl CalleeLookup for EmptyCalleeResolver {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CheckedDefInit;
-macro_rules! sw_getters {
-    (c [$($f:ident),+]; r [$($rf:ident: $rt:ty),+]; s [$($sf:ident: $st:ty),+];) => {
-        $(
-            #[cfg_attr(verus_keep_ghost, verus_verify)]
-            pub const fn $f(&self) -> U { self.$f }
-        )+
-        $(
-            #[cfg_attr(verus_keep_ghost, verus_verify)]
-            pub fn $rf(&self) -> &$rt { &self.$rf }
-        )+
-        $(
-            #[cfg_attr(verus_keep_ghost, verus_verify)]
-            pub fn $sf(&self) -> &[$st] { self.$sf.as_slice() }
-        )+
-    };
-}
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl StoreWorldSsaProgram {
-    sw_getters!(
-        c [arity, num_slots, frame_bytes, ret_slot];
-        r [body: St, entry_pre: Ep];
-        s [callees: Rbc, sw_callees: Rsc, sw_imports: Rsi];
-    );
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn arity(&self) -> U {
+        self.arity
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn num_slots(&self) -> U {
+        self.num_slots
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn frame_bytes(&self) -> U {
+        self.frame_bytes
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn ret_slot(&self) -> U {
+        self.ret_slot
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn body(&self) -> &St {
+        &self.body
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn entry_pre(&self) -> &Ep {
+        &self.entry_pre
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn callees(&self) -> &[Rbc] {
+        self.callees.as_slice()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn sw_callees(&self) -> &[Rsc] {
+        self.sw_callees.as_slice()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn sw_imports(&self) -> &[Rsi] {
+        self.sw_imports.as_slice()
+    }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn fn_name(&self) -> &str {
         self.fn_name.as_str()

@@ -3,7 +3,7 @@
 use vstd::prelude::*;
 
 use crate::{
-    ast::{concat_strs, impl_err_display},
+    ast::concat_strs,
     merkle::{blake3_domain, encode_hex_bytes},
 };
 use alloc::{string::String, vec::Vec};
@@ -55,7 +55,12 @@ impl PccElfError {
         }
     }
 }
-impl_err_display!(PccElfError, |s| (&s.code, &s.message));
+impl fmt::Display for PccElfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+impl core::error::Error for PccElfError {}
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn bytes_to_hex(bytes: &[u8]) -> String {

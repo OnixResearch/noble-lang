@@ -28,6 +28,9 @@ pub const PINNED_VERUS_LIBEXEC: &str =
 
 pub const MIN_VERIFIED_COUNT: u64 = 12950;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
+pub const MIN_VERIFIED_SSA_AST_COUNT: u64 = 145;
+pub const MIN_VERIFIED_VERIFY_CORE_COUNT: u64 = 1430;
+pub const MIN_VERIFIED_VERIFY_CORE_OS_PORT_COUNT: u64 = 1432;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
 /// vstd/builtin libraries, macro shared objects, and pinned Rust 1.95.0 compiler closure.
@@ -8097,7 +8100,7 @@ fn split_cfg_attr_top_level_commas(inner: &str) -> Result<Vec<String>, String> {
 
 fn is_allowed_cfg_attr_payload_str(payload: &str, is_crate_root_inner: bool) -> bool {
     let trimmed = payload.trim();
-    if trimmed == "verus_verify" {
+    if trimmed == "verus_verify" || trimmed == "vstd::prelude::verus_verify" {
         return true;
     }
     if let Some(rest) = trimmed.strip_prefix("verus_spec") {
@@ -8774,13 +8777,22 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
     }
 
     // Multi-crate Verus verification: ALSO run the exact same pinned `verus --no-cheating`
-    // closure + static anti-cheat scan on `crates/noble-verified-cores/src/lib.rs`.
+    // closure + static anti-cheat scan on `crates/noble-verified-cores`, `crates/noble-ssa-ast`,
+    // and `crates/noble-verify-core` (both default & `audited-os-exec-port`).
     let verified_cores_count =
         verify_noble_verified_cores_crate(&opts.repo_root, &active_verus_bin, opts.allow_unpinned)?;
+    let dependent_counts =
+        verify_dependent_tcb_verus_crates(&opts.repo_root, &active_verus_bin, opts.allow_unpinned)?;
 
-    let vc_suffix = match verified_cores_count {
-        Some(n) => format!(" + noble-verified-cores ({n} verified, 0 errors)"),
-        None => String::new(),
+    let vc_suffix = match (verified_cores_count, dependent_counts) {
+        (Some(n), Some((ssa_n, vc_n, vc_os_n))) => format!(
+            " + noble-verified-cores ({n} verified, 0 errors) + noble-ssa-ast ({ssa_n} verified, 0 errors) + noble-verify-core ({vc_n}/{vc_os_n} verified, 0 errors)"
+        ),
+        (Some(n), None) => format!(" + noble-verified-cores ({n} verified, 0 errors)"),
+        (None, Some((ssa_n, vc_n, vc_os_n))) => format!(
+            " + noble-ssa-ast ({ssa_n} verified, 0 errors) + noble-verify-core ({vc_n}/{vc_os_n} verified, 0 errors)"
+        ),
+        (None, None) => String::new(),
     };
 
     let banner = if opts.allow_unpinned {
@@ -9000,6 +9012,313 @@ fn verify_noble_verified_cores_crate(
     }
 
     Ok(Some(verified))
+}
+
+fn audit_verus_crate_sources(repo_root: &Path, crate_dir_name: &str) -> Result<PathBuf, String> {
+    let src_dir = repo_root.join("crates").join(crate_dir_name).join("src");
+    let lib_rs = normalize_path(&src_dir.join("lib.rs"));
+    if !lib_rs.is_file() {
+        return Err(format!(
+            "ERROR: missing {crate_dir_name} crate root: {}",
+            lib_rs.display()
+        ));
+    }
+    let mut all_files = Vec::new();
+    util::walk_files(&src_dir, &mut all_files)?;
+    let mut rs_files: Vec<PathBuf> = all_files
+        .into_iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+        .collect();
+    rs_files.sort();
+    if rs_files.is_empty() {
+        return Err(format!(
+            "ERROR: no Rust source files found in {}",
+            src_dir.display()
+        ));
+    }
+    check_forbidden_tokens(&rs_files)?;
+    for path in &rs_files {
+        let norm_path = normalize_path(path);
+        let raw = fs::read_to_string(&norm_path)
+            .map_err(|e| format!("failed to read {}: {e}", norm_path.display()))?;
+        let (src_no_test_s, stripped_s) = verus_pins::strip_test_modules(&raw, None)?;
+        let src_no_test: Vec<char> = src_no_test_s.chars().collect();
+        let stripped: Vec<char> = stripped_s.chars().collect();
+        if let Some(pos) = find_forbidden_path_redirect(&src_no_test) {
+            let line_no = src_no_test[..pos].iter().filter(|&&c| c == '\n').count() + 1;
+            return Err(format!(
+                "ERROR [E_VERUS_PATH_REDIRECT_FORBIDDEN]: forbidden `#[path = ...]` module redirection at {}:{line_no}",
+                norm_path.display()
+            ));
+        }
+        let is_crate_root = norm_path == lib_rs;
+        let display_path = norm_path.display().to_string();
+        audit_cfg_rules_in_stripped_source(&stripped, is_crate_root, &display_path)?;
+        let rel = norm_path
+            .strip_prefix(repo_root)
+            .unwrap_or(&norm_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let hygiene =
+            noble_ci_gates::verus_ast_gate::audit_single_source_hygiene(&rel, &raw, is_crate_root)?;
+        if !hygiene.forbidden_token_findings.is_empty() || !hygiene.cfg_bypass_findings.is_empty() {
+            return Err(format!(
+                "ERROR [E_VERUS_AST_AUDIT_FAILED]: {crate_dir_name} hygiene violation in {rel}: tokens={:?}, cfg={:?}",
+                hygiene.forbidden_token_findings, hygiene.cfg_bypass_findings
+            ));
+        }
+    }
+    Ok(lib_rs)
+}
+
+fn run_pinned_verus_crate(
+    label: &str,
+    crate_name: &str,
+    lib_rs: &Path,
+    active_verus_bin: &Path,
+    allow_unpinned: bool,
+    out_dir: &Path,
+    extra_args: &[String],
+    min_verified: u64,
+) -> Result<u64, String> {
+    let mut cmd = Command::new(active_verus_bin);
+    if !allow_unpinned {
+        cmd.env_clear()
+            .env(
+                "PATH",
+                format!("{PINNED_VERUS_LIBEXEC}:{PINNED_RUST_SYSROOT}/bin"),
+            )
+            .env("LD_LIBRARY_PATH", format!("{PINNED_RUST_SYSROOT}/lib"))
+            .env("VERUS_Z3_PATH", format!("{PINNED_VERUS_LIBEXEC}/z3"))
+            .env("HOME", out_dir)
+            .env("TMPDIR", out_dir);
+    }
+    cmd.args([
+        "--no-cheating",
+        "--output-json",
+        "--time-expanded",
+        "--edition=2021",
+        "--crate-type=lib",
+        "--crate-name",
+        crate_name,
+    ]);
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+    cmd.arg(lib_rs);
+    let verus_output = cmd.output().map_err(|e| {
+        format!(
+            "failed to spawn Verus `{}` for {label}: {e}",
+            active_verus_bin.display()
+        )
+    })?;
+    let verus_stdout = String::from_utf8_lossy(&verus_output.stdout).to_string();
+    let verus_stderr = String::from_utf8_lossy(&verus_output.stderr).to_string();
+    if !verus_output.status.success() {
+        if !verus_stdout.is_empty() {
+            eprintln!("{verus_stdout}");
+        }
+        if !verus_stderr.is_empty() {
+            eprintln!("{verus_stderr}");
+        }
+        return Err(format!(
+            "ERROR: Verus verification of {label} exited with status {}",
+            verus_output
+                .status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string())
+        ));
+    }
+    let report: Value = serde_json::from_str(&verus_stdout).map_err(|e| {
+        format!("ERROR: failed to parse {label} Verus JSON output: {e}\n{verus_stdout}")
+    })?;
+    let vr = report
+        .get("verification-results")
+        .ok_or_else(|| format!("ERROR: {label} Verus JSON missing `verification-results`"))?;
+    let entire_crate = vr.get("is-verifying-entire-crate").and_then(Value::as_bool);
+    let success = vr.get("success").and_then(Value::as_bool);
+    let encountered_err = vr.get("encountered-error").and_then(Value::as_bool);
+    let encountered_vir_err = vr.get("encountered-vir-error").and_then(Value::as_bool);
+    let error_count = vr.get("errors").and_then(Value::as_u64);
+    let verified_count = vr.get("verified").and_then(Value::as_u64);
+    println!(
+        "Verus {label} JSON summary: entire_crate={} success={} verified={} errors={} encountered_error={} encountered_vir_error={}",
+        entire_crate.map_or_else(|| "null".to_string(), |b| b.to_string()),
+        success.map_or_else(|| "null".to_string(), |b| b.to_string()),
+        verified_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
+        error_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
+        encountered_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
+        encountered_vir_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
+    );
+    if entire_crate != Some(true) {
+        return Err(format!(
+            "ERROR: Verus did not verify entire {label} crate (is-verifying-entire-crate={entire_crate:?})"
+        ));
+    }
+    if success != Some(true) || encountered_err != Some(false) || encountered_vir_err != Some(false)
+    {
+        return Err(format!(
+            "ERROR: Verus verification of {label} did not cleanly succeed (success={success:?}, encountered_error={encountered_err:?}, encountered_vir_error={encountered_vir_err:?})"
+        ));
+    }
+    if error_count != Some(0) {
+        return Err(format!(
+            "ERROR: Verus {label} reported {error_count:?} errors (must be 0)"
+        ));
+    }
+    let verified = verified_count.unwrap_or(0);
+    if verified < min_verified {
+        return Err(format!(
+            "ERROR: Verus {label} verified {verified} items (expected >= {min_verified})"
+        ));
+    }
+    let func_details = report
+        .get("func-details")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("ERROR: {label} Verus JSON missing `func-details`"))?;
+    for (fn_name, detail) in func_details {
+        let failed_notes = detail
+            .get("failed_proof_notes")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if failed_notes != 0 {
+            return Err(format!(
+                "ERROR: {label} Verus obligation '{fn_name}' reported {failed_notes} failed proof note(s)"
+            ));
+        }
+    }
+    Ok(verified)
+}
+
+/// Compositional multi-crate Verus verification (`--export` / `--import`) for
+/// `noble-pcc-elf-core` -> `noble-ssa-ast` & `noble-verify-core` (default + `audited-os-exec-port`).
+fn verify_dependent_tcb_verus_crates(
+    repo_root: &Path,
+    active_verus_bin: &Path,
+    allow_unpinned: bool,
+) -> Result<Option<(u64, u64, u64)>, String> {
+    let elf_lib_rs = normalize_path(
+        &repo_root
+            .join("crates")
+            .join("noble-pcc-elf-core")
+            .join("src")
+            .join("lib.rs"),
+    );
+    let ssa_lib_rs = repo_root
+        .join("crates")
+        .join("noble-ssa-ast")
+        .join("src")
+        .join("lib.rs");
+    let vc_lib_rs = repo_root
+        .join("crates")
+        .join("noble-verify-core")
+        .join("src")
+        .join("lib.rs");
+    if !elf_lib_rs.is_file() || !ssa_lib_rs.is_file() || !vc_lib_rs.is_file() {
+        if allow_unpinned {
+            return Ok(None);
+        }
+        return Err(
+            "ERROR: missing noble-pcc-elf-core / noble-ssa-ast / noble-verify-core crate root"
+                .to_string(),
+        );
+    }
+    let ssa_lib_rs = audit_verus_crate_sources(repo_root, "noble-ssa-ast")?;
+    let vc_lib_rs = audit_verus_crate_sources(repo_root, "noble-verify-core")?;
+
+    let out_guard = util::TempDirGuard::new("noble-verus-dep-tcb")?;
+    let out_dir = out_guard.path();
+    let elf_vir = out_dir.join("noble_pcc_elf_core.vir");
+    let elf_rlib = out_dir.join("libnoble_pcc_elf_core.rlib");
+
+    // 1. Export verified noble_pcc_elf_core (.vir + .rlib)
+    let _elf_verified = run_pinned_verus_crate(
+        "noble-pcc-elf-core(export)",
+        "noble_pcc_elf_core",
+        &elf_lib_rs,
+        active_verus_bin,
+        allow_unpinned,
+        out_dir,
+        &[
+            format!("--export={}", elf_vir.display()),
+            "--compile".to_string(),
+            "-o".to_string(),
+            elf_rlib.display().to_string(),
+        ],
+        12100,
+    )?;
+
+    let import_elf = format!("noble_pcc_elf_core={}", elf_vir.display());
+    let extern_elf = format!("noble_pcc_elf_core={}", elf_rlib.display());
+
+    // 2. Verify 100% of noble-ssa-ast importing noble_pcc_elf_core
+    let ssa_vir = out_dir.join("noble_ssa_ast.vir");
+    let ssa_rlib = out_dir.join("libnoble_ssa_ast.rlib");
+    let ssa_verified = run_pinned_verus_crate(
+        "noble-ssa-ast",
+        "noble_ssa_ast",
+        &ssa_lib_rs,
+        active_verus_bin,
+        allow_unpinned,
+        out_dir,
+        &[
+            "--import".to_string(),
+            import_elf.clone(),
+            "--extern".to_string(),
+            extern_elf.clone(),
+            format!("--export={}", ssa_vir.display()),
+            "--compile".to_string(),
+            "-o".to_string(),
+            ssa_rlib.display().to_string(),
+        ],
+        MIN_VERIFIED_SSA_AST_COUNT,
+    )?;
+
+    // 3. Verify 100% of noble-verify-core (default) importing noble_pcc_elf_core
+    let vc_vir = out_dir.join("noble_verify_core.vir");
+    let vc_rlib = out_dir.join("libnoble_verify_core.rlib");
+    let vc_verified = run_pinned_verus_crate(
+        "noble-verify-core",
+        "noble_verify_core",
+        &vc_lib_rs,
+        active_verus_bin,
+        allow_unpinned,
+        out_dir,
+        &[
+            "--import".to_string(),
+            import_elf.clone(),
+            "--extern".to_string(),
+            extern_elf.clone(),
+            format!("--export={}", vc_vir.display()),
+            "--compile".to_string(),
+            "-o".to_string(),
+            vc_rlib.display().to_string(),
+        ],
+        MIN_VERIFIED_VERIFY_CORE_COUNT,
+    )?;
+
+    // 4. Verify 100% of noble-verify-core (`audited-os-exec-port` feature)
+    let vc_os_verified = run_pinned_verus_crate(
+        "noble-verify-core(audited-os-exec-port)",
+        "noble_verify_core",
+        &vc_lib_rs,
+        active_verus_bin,
+        allow_unpinned,
+        out_dir,
+        &[
+            "--import".to_string(),
+            import_elf,
+            "--extern".to_string(),
+            extern_elf,
+            "--cfg".to_string(),
+            "feature=\"audited-os-exec-port\"".to_string(),
+            "--out-dir".to_string(),
+            out_dir.display().to_string(),
+        ],
+        MIN_VERIFIED_VERIFY_CORE_OS_PORT_COUNT,
+    )?;
+
+    Ok(Some((ssa_verified, vc_verified, vc_os_verified)))
 }
 
 #[cfg(test)]

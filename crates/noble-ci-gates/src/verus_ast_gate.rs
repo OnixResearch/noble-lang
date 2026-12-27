@@ -38,7 +38,13 @@ pub const VERUS_AST_PINS_SCHEMA: &str = "noble-verus-ast-pins/v1";
 pub const REVIEWED_PINS_SCHEMA: &str = "noble-verus-reviewed-properties/v1";
 pub const DEFAULT_PINS_REL_PATH: &str = "scripts/verus-reviewed-properties.json";
 
-const CLAUSE_KEYWORDS: &[&str] = &["requires", "ensures", "decreases", "invariant", "recommends"];
+const CLAUSE_KEYWORDS: &[&str] = &[
+    "requires",
+    "ensures",
+    "decreases",
+    "invariant",
+    "recommends",
+];
 const EXTRA_VERUS_HEADER_KEYWORDS: &[&str] = &["opens_invariants", "no_unwind", "via", "returns"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -679,7 +685,12 @@ impl CfgExpr {
         }
     }
 
-    fn eval(&self, verus_keep_ghost: bool, is_test: bool, atom_vals: &BTreeMap<String, bool>) -> bool {
+    fn eval(
+        &self,
+        verus_keep_ghost: bool,
+        is_test: bool,
+        atom_vals: &BTreeMap<String, bool>,
+    ) -> bool {
         match self {
             Self::VerusKeepGhost => verus_keep_ghost,
             Self::Test => is_test,
@@ -711,8 +722,9 @@ fn parse_cfg_meta(meta: &Meta) -> Result<CfgExpr, String> {
             if list.path.is_ident("not") {
                 let mut inner_items = Vec::new();
                 list.parse_nested_meta(|nested| {
-                    inner_items.push(parse_cfg_meta(&nested_to_meta(&nested)?)
-                        .map_err(|e| nested.error(e))?);
+                    inner_items.push(
+                        parse_cfg_meta(&nested_to_meta(&nested)?).map_err(|e| nested.error(e))?,
+                    );
                     Ok(())
                 })
                 .map_err(|e| e.to_string())?;
@@ -726,8 +738,9 @@ fn parse_cfg_meta(meta: &Meta) -> Result<CfgExpr, String> {
             } else if list.path.is_ident("all") {
                 let mut inner_items = Vec::new();
                 list.parse_nested_meta(|nested| {
-                    inner_items.push(parse_cfg_meta(&nested_to_meta(&nested)?)
-                        .map_err(|e| nested.error(e))?);
+                    inner_items.push(
+                        parse_cfg_meta(&nested_to_meta(&nested)?).map_err(|e| nested.error(e))?,
+                    );
                     Ok(())
                 })
                 .map_err(|e| e.to_string())?;
@@ -735,8 +748,9 @@ fn parse_cfg_meta(meta: &Meta) -> Result<CfgExpr, String> {
             } else if list.path.is_ident("any") {
                 let mut inner_items = Vec::new();
                 list.parse_nested_meta(|nested| {
-                    inner_items.push(parse_cfg_meta(&nested_to_meta(&nested)?)
-                        .map_err(|e| nested.error(e))?);
+                    inner_items.push(
+                        parse_cfg_meta(&nested_to_meta(&nested)?).map_err(|e| nested.error(e))?,
+                    );
                     Ok(())
                 })
                 .map_err(|e| e.to_string())?;
@@ -1062,6 +1076,17 @@ fn is_allowed_cfg_attr_payload(is_crate_root_inner: bool, seg: &[TokenTree]) -> 
     if seg.len() == 1 && is_ident_named(first, "verus_verify") {
         return true;
     }
+    if seg.len() == 7
+        && is_ident_named(&seg[0], "vstd")
+        && matches!(&seg[1], TokenTree::Punct(p) if p.as_char() == ':')
+        && matches!(&seg[2], TokenTree::Punct(p) if p.as_char() == ':')
+        && is_ident_named(&seg[3], "prelude")
+        && matches!(&seg[4], TokenTree::Punct(p) if p.as_char() == ':')
+        && matches!(&seg[5], TokenTree::Punct(p) if p.as_char() == ':')
+        && is_ident_named(&seg[6], "verus_verify")
+    {
+        return true;
+    }
     if seg.len() == 2
         && is_ident_named(first, "verus_spec")
         && is_group_delim(&seg[1], Delimiter::Parenthesis)
@@ -1098,9 +1123,7 @@ fn validate_cfg_attr_args(
         ));
     }
     let pred_seg = &segs[0];
-    let pred_span = pred_seg
-        .first()
-        .map_or(fallback_span, TokenTree::span);
+    let pred_span = pred_seg.first().map_or(fallback_span, TokenTree::span);
     if !(pred_seg.len() == 1 && is_ident_named(&pred_seg[0], "verus_keep_ghost")) {
         return Err((
             pred_span,
@@ -1153,8 +1176,9 @@ fn scan_macro_tokens_for_cfg_and_path(
                                         line,
                                         column,
                                         kind: ForbiddenTokenKind::PathRedirection,
-                                        detail: "forbidden `#[path = ...]` redirection inside macro"
-                                            .to_string(),
+                                        detail:
+                                            "forbidden `#[path = ...]` redirection inside macro"
+                                                .to_string(),
                                     });
                                 }
                                 if is_ident_named(&inner[0], "cfg") {
@@ -1199,7 +1223,9 @@ fn scan_macro_tokens_for_cfg_and_path(
                                                 file: file.to_string(),
                                                 line,
                                                 column,
-                                                detail: "forbidden malformed `#[cfg_attr]` inside macro".to_string(),
+                                                detail:
+                                                    "forbidden malformed `#[cfg_attr]` inside macro"
+                                                        .to_string(),
                                             });
                                         }
                                     }
@@ -1396,11 +1422,9 @@ impl<'ast> Visit<'ast> for CfgBypassVisitor<'_> {
             let attr_span = attr.pound_token.span;
             match &attr.meta {
                 Meta::List(list) => {
-                    if let Err((sp, detail)) = validate_cfg_attr_args(
-                        is_crate_root_inner,
-                        list.tokens.clone(),
-                        attr_span,
-                    ) {
+                    if let Err((sp, detail)) =
+                        validate_cfg_attr_args(is_crate_root_inner, list.tokens.clone(), attr_span)
+                    {
                         let (line, column) = span_line_col(sp);
                         self.findings.push(CfgBypassFinding {
                             file: self.file.to_string(),
@@ -1416,8 +1440,9 @@ impl<'ast> Visit<'ast> for CfgBypassVisitor<'_> {
                         file: self.file.to_string(),
                         line,
                         column,
-                        detail: "forbidden malformed `#[cfg_attr]` attribute outside `#[cfg(test)]`"
-                            .to_string(),
+                        detail:
+                            "forbidden malformed `#[cfg_attr]` attribute outside `#[cfg(test)]`"
+                                .to_string(),
                     });
                 }
             }
@@ -1426,14 +1451,10 @@ impl<'ast> Visit<'ast> for CfgBypassVisitor<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        let is_cfg_macro = mac
-            .path
-            .segments
-            .iter()
-            .any(|seg| {
-                let name = seg.ident.to_string();
-                name == "cfg" || self.cfg_aliases.contains(&name)
-            });
+        let is_cfg_macro = mac.path.segments.iter().any(|seg| {
+            let name = seg.ident.to_string();
+            name == "cfg" || self.cfg_aliases.contains(&name)
+        });
         if is_cfg_macro {
             if let Some(sp) = cfg_tokens_can_bypass_verus(mac.tokens.clone()) {
                 let (line, column) = span_line_col(sp);
@@ -1625,8 +1646,7 @@ fn check_module_parity(
         }
         match item {
             Item::Mod(item_mod)
-                if item_mod.content.is_none()
-                    && matches!(item_mod.vis, Visibility::Public(_)) =>
+                if item_mod.content.is_none() && matches!(item_mod.vis, Visibility::Public(_)) =>
             {
                 let name = item_mod.ident.to_string();
                 if let Some(path_str) = extract_path_attr_value(&item_mod.attrs) {
@@ -1764,7 +1784,9 @@ fn check_module_parity(
                         let cand_file = if is_mod_rs {
                             parent_dir.join(format!("{child_name}.rs"))
                         } else {
-                            parent_dir.join(parent_stem).join(format!("{child_name}.rs"))
+                            parent_dir
+                                .join(parent_stem)
+                                .join(format!("{child_name}.rs"))
                         };
                         let cand_dir = if is_mod_rs {
                             parent_dir.join(&child_name).join("mod.rs")
@@ -2547,12 +2569,8 @@ fn extract_items_from_slice(
                     AstFnKind::PrivateExecFn
                 };
                 let inline_clauses = BTreeMap::new();
-                let token_blake3 = compute_fn_blake3(
-                    &qualified,
-                    &attributes,
-                    &signature_tokens,
-                    &inline_clauses,
-                )?;
+                let token_blake3 =
+                    compute_fn_blake3(&qualified, &attributes, &signature_tokens, &inline_clauses)?;
                 if functions.contains_key(&qualified) {
                     return Err(format!(
                         "E_VERUS_AST_DUPLICATE: duplicate fn `{qualified}` in {rel_path}"
@@ -2609,12 +2627,7 @@ fn extract_items_from_slice(
                 if let Some((_, sub_items)) = &item_mod.content {
                     let sub_path = format!("{module_path}::{}", item_mod.ident);
                     extract_items_from_slice(
-                        &sub_path,
-                        rel_path,
-                        sub_items,
-                        functions,
-                        spec_fns,
-                        pub_consts,
+                        &sub_path, rel_path, sub_items, functions, spec_fns, pub_consts,
                     )?;
                 }
             }
@@ -2786,10 +2799,7 @@ pub fn extract_module_inventory(
 // Cross-Check Against `scripts/verus-reviewed-properties.json`
 // ============================================================================
 
-fn compare_attr_lists(
-    pinned: &[String],
-    observed: &[String],
-) -> Result<Option<String>, String> {
+fn compare_attr_lists(pinned: &[String], observed: &[String]) -> Result<Option<String>, String> {
     if pinned.len() != observed.len() {
         return Ok(Some(format!(
             "attribute count mismatch: pinned {} vs observed {}",
@@ -2825,9 +2835,7 @@ fn compare_clause_lists(
         let p_toks = canonicalize_str_tokens(p)?;
         let o_toks = canonicalize_str_tokens(o)?;
         if p_toks != o_toks {
-            return Ok(Some(format!(
-                "`{clause_name}`[{idx}] token drift"
-            )));
+            return Ok(Some(format!("`{clause_name}`[{idx}] token drift")));
         }
     }
     Ok(None)
@@ -3119,7 +3127,10 @@ pub fn verify_ast_pins_file(
             Some(pin) if pin != &v.token_blake3 => findings.push(RosterDriftFinding {
                 kind: RosterDriftKind::TokenStreamDrift,
                 item: k.clone(),
-                detail: format!("BLAKE3 drift for `{k}`: pinned {pin} != observed {}", v.token_blake3),
+                detail: format!(
+                    "BLAKE3 drift for `{k}`: pinned {pin} != observed {}",
+                    v.token_blake3
+                ),
             }),
             Some(_) => {}
         }
@@ -3143,7 +3154,10 @@ pub fn verify_ast_pins_file(
             Some(pin) if pin != &v.token_blake3 => findings.push(RosterDriftFinding {
                 kind: RosterDriftKind::TokenStreamDrift,
                 item: k.clone(),
-                detail: format!("BLAKE3 drift for spec fn `{k}`: pinned {pin} != observed {}", v.token_blake3),
+                detail: format!(
+                    "BLAKE3 drift for spec fn `{k}`: pinned {pin} != observed {}",
+                    v.token_blake3
+                ),
             }),
             Some(_) => {}
         }
@@ -3167,7 +3181,10 @@ pub fn verify_ast_pins_file(
             Some(pin) if pin != &v.token_blake3 => findings.push(RosterDriftFinding {
                 kind: RosterDriftKind::TokenStreamDrift,
                 item: k.clone(),
-                detail: format!("BLAKE3 drift for pub const `{k}`: pinned {pin} != observed {}", v.token_blake3),
+                detail: format!(
+                    "BLAKE3 drift for pub const `{k}`: pinned {pin} != observed {}",
+                    v.token_blake3
+                ),
             }),
             Some(_) => {}
         }
@@ -3268,7 +3285,9 @@ pub fn audit_repo_verus_ast_with_options(
     rs_files.sort();
     rs_files.dedup();
     if rs_files.is_empty() {
-        return Err("no `.rs` files found under noble-pcc-core/src or noble-pcc-elf-core/src".to_string());
+        return Err(
+            "no `.rs` files found under noble-pcc-core/src or noble-pcc-elf-core/src".to_string(),
+        );
     }
 
     let mut forbidden_token_findings = Vec::new();
@@ -3349,13 +3368,8 @@ pub fn audit_repo_verus_ast_with_options(
         ));
     }
 
-    let (mut roster_and_drift_findings, legacy_python_truncated_pins) = cross_check_pins(
-        &pins,
-        &all_fns,
-        &all_specs,
-        &all_consts,
-        strict_pin_tokens,
-    )?;
+    let (mut roster_and_drift_findings, legacy_python_truncated_pins) =
+        cross_check_pins(&pins, &all_fns, &all_specs, &all_consts, strict_pin_tokens)?;
     if let Some(ast_pins_file_path) = ast_pins_path {
         let ast_bytes = fs::read(ast_pins_file_path).map_err(|e| {
             format!(
@@ -3500,4 +3514,3 @@ pub fn run_verus_ast_audit_cli(repo_root: &Path, args: &[String]) -> Result<(), 
         ))
     }
 }
-

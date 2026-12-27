@@ -271,11 +271,7 @@ fn parse_cargo_deps_with_dev(toml_text: &str, include_dev: bool) -> Vec<String> 
         if !in_deps || trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let dep_name = trimmed
-            .split(['=', '.'])
-            .next()
-            .unwrap_or("")
-            .trim();
+        let dep_name = trimmed.split(['=', '.']).next().unwrap_or("").trim();
         if !dep_name.is_empty() {
             deps.push(dep_name.to_string());
         }
@@ -426,7 +422,11 @@ fn extract_rust_const_string(src: &str, const_name: &str) -> Option<String> {
         let Some(after_colon) = after_name.trim_start().strip_prefix(':') else {
             continue;
         };
-        let Some(after_type) = after_colon.trim_start().strip_prefix("&str") else {
+        let trimmed_ty = after_colon.trim_start();
+        let Some(after_type) = trimmed_ty
+            .strip_prefix("&'static str")
+            .or_else(|| trimmed_ty.strip_prefix("&str"))
+        else {
             continue;
         };
         let Some(after_eq) = after_type.trim_start().strip_prefix('=') else {
@@ -657,7 +657,9 @@ pub fn verify_tcb_rule_ledger(
         if schema.and_then(Value::as_str) != Some("noble-tcb-rule-ledger/v1") {
             errors.push(format!(
                 "{LEDGER_REL}: expected schema \"noble-tcb-rule-ledger/v1\", got {}",
-                schema.map(Value::to_string).unwrap_or_else(|| "undefined".to_string())
+                schema
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "undefined".to_string())
             ));
         }
 
@@ -880,7 +882,9 @@ pub fn verify_tcb_rule_ledger(
         if schema.and_then(Value::as_str) != Some("noble-tcb-lock/v1") {
             errors.push(format!(
                 "{LOCK_REL}: expected schema \"noble-tcb-lock/v1\", got {}",
-                schema.map(Value::to_string).unwrap_or_else(|| "undefined".to_string())
+                schema
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "undefined".to_string())
             ));
         }
 
@@ -908,10 +912,7 @@ pub fn verify_tcb_rule_ledger(
         {
             Some(wcs) if !wcs.is_empty() => {
                 for wc in wcs {
-                    let name = wc
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                    let name = wc.get("name").and_then(Value::as_str).unwrap_or("");
                     if !name.is_empty() {
                         workspace_crates.insert(name.to_string());
                     }
@@ -971,9 +972,8 @@ pub fn verify_tcb_rule_ledger(
                         for rf in root_files {
                             let rf_str = rf.as_str().unwrap_or("");
                             match reader.read_repo_file(rf_str) {
-                                None => errors.push(format!(
-                                    "{LOCK_REL}: missing crate root file {rf_str}"
-                                )),
+                                None => errors
+                                    .push(format!("{LOCK_REL}: missing crate root file {rf_str}")),
                                 Some(root_text) => {
                                     if !root_text.contains("#![forbid(unsafe_code)]") {
                                         errors.push(format!(
@@ -1013,8 +1013,8 @@ pub fn verify_tcb_rule_ledger(
                             allowed_external.insert(ext_name.to_string(), ext_ver.to_string());
 
                             let matches = by_name.get(ext_name);
-                            let matched = matches
-                                .and_then(|list| list.iter().find(|p| p.version == ext_ver));
+                            let matched =
+                                matches.and_then(|list| list.iter().find(|p| p.version == ext_ver));
                             match matched {
                                 None => {
                                     let found_vers = matches
@@ -1138,7 +1138,14 @@ pub fn verify_tcb_rule_ledger(
         let lms_src = reader.read_repo_file("crates/noble-verify-core/src/pqc_lms.rs");
         let pcc_lms_reexport_src = reader.read_repo_file("crates/noble-pcc/src/pqc_lms.rs");
 
-        match (tc, pcc_elf_src, pins_json_src, custody_src, optb_src, lms_src) {
+        match (
+            tc,
+            pcc_elf_src,
+            pins_json_src,
+            custody_src,
+            optb_src,
+            lms_src,
+        ) {
             (
                 Some(tc_val),
                 Some(pcc_elf_text),
@@ -1147,7 +1154,9 @@ pub fn verify_tcb_rule_ledger(
                 Some(optb_text),
                 Some(lms_text),
             ) => {
-                if !pcc_elf_text.contains("include!(concat!(env!(\"OUT_DIR\"), \"/verifier_pins.rs\"))") {
+                if !pcc_elf_text
+                    .contains("include!(concat!(env!(\"OUT_DIR\"), \"/verifier_pins.rs\"))")
+                {
                     errors.push(format!(
                         "{LOCK_REL}: crates/noble-pcc/src/pcc_elf/toolchain.rs must include build.rs-generated verifier_pins.rs"
                     ));
@@ -1161,7 +1170,9 @@ pub fn verify_tcb_rule_ledger(
                             ),
                             (
                                 "PINNED_LEAN_435_BINARY_SHA256",
-                                pins_val.pointer("/binaries/lean/sha256").and_then(Value::as_str),
+                                pins_val
+                                    .pointer("/binaries/lean/sha256")
+                                    .and_then(Value::as_str),
                             ),
                             (
                                 "PINNED_LIBLEANSHARED_435_SHA256",
@@ -1216,7 +1227,8 @@ pub fn verify_tcb_rule_ledger(
                     }
                 }
 
-                let actual_stack = extract_rust_const_int(&custody_text, "RELEASE_NANODA_STACK_BYTES");
+                let actual_stack =
+                    extract_rust_const_int(&custody_text, "RELEASE_NANODA_STACK_BYTES");
                 let expected_stack = tc_val
                     .get("STRICT_NANODA_STACK_BYTES")
                     .and_then(Value::as_u64);
@@ -1228,9 +1240,8 @@ pub fn verify_tcb_rule_ledger(
 
                 let actual_trust_model =
                     extract_rust_const_string(&custody_text, "RELEASE_TRUST_MODEL");
-                let expected_trust_model = tc_val
-                    .get("RELEASE_TRUST_MODEL")
-                    .and_then(Value::as_str);
+                let expected_trust_model =
+                    tc_val.get("RELEASE_TRUST_MODEL").and_then(Value::as_str);
                 if actual_trust_model.is_none()
                     || actual_trust_model.as_deref() != expected_trust_model
                 {
@@ -1240,9 +1251,7 @@ pub fn verify_tcb_rule_ledger(
                 }
 
                 let actual_lms_label = extract_rust_const_string(&lms_text, "LMS_ALGORITHM_LABEL");
-                let expected_lms_label = tc_val
-                    .get("LMS_ALGORITHM_LABEL")
-                    .and_then(Value::as_str);
+                let expected_lms_label = tc_val.get("LMS_ALGORITHM_LABEL").and_then(Value::as_str);
                 if actual_lms_label.is_none() || actual_lms_label.as_deref() != expected_lms_label {
                     errors.push(format!(
                         "{LOCK_REL}: LMS_ALGORITHM_LABEL drifted from crates/noble-verify-core/src/pqc_lms.rs"
@@ -1374,4 +1383,3 @@ pub fn run_tcb_rule_ledger_cli(repo_root: &Path, args: &[String]) -> Result<(), 
         }
     }
 }
-

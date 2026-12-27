@@ -17,33 +17,33 @@ use std::collections::{BTreeMap, BTreeSet};
 use noble_verify_core::{
     audit_option_b_export_nostd, canonical_npkg_lms_signing_message,
     canonical_spec_manifest_signing_message, check_export_dag_kernel, compare_bounds,
-    decode_hex32_strict, encode_hex, verify_npkg_container_bytes, verify_npkg_structural_bytes, AccountingRule,
-    AdapterSoundnessMeta, AdmissionCapability, AllocationWitness, BoundExpr,
+    decode_hex32_strict, encode_hex, verify_npkg_container_bytes, verify_npkg_structural_bytes,
+    AccountingRule, AdapterSoundnessMeta, AdmissionCapability, AllocationWitness, BoundExpr,
     CalleeDependencyEntry, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
     ConsumerAuthorityToken, DependencyWitness, EntryPreconditionWitness, EstablishedProperties,
     EvidenceIdentities, ExecutionModel, ExportDag, ExportDeclDetail, ExportRecRule,
     FragmentLayoutEntry, InputDomain, InputParamRange, KernelCheckLimits, LayoutWitness,
-    LeakagePolicyEvidence, LeakagePolicyKind, NoStdOptionBBinding, NpkgAuthVerdict, NpkgContainerFormat, NpkgCoreAuth, NpkgCoreErrorKind,
-    NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NpkgLmsSigningInputs,
-    OptionBNoStdExprAst,
-    ProofScope, PropertyStatus, ProvenBound, ReleaseProfile,
-    ResearchEvidence, ResourceEvidence, ResourceObserverKind, ResourceUnit, RewriteSite,
-    RewriteWitness, SlotLocationKind, SlotWitnessEntry,
+    LeakagePolicyEvidence, LeakagePolicyKind, NoStdOptionBBinding, NpkgAuthVerdict,
+    NpkgContainerFormat, NpkgCoreAuth, NpkgCoreErrorKind, NpkgCoreIsaProfile, NpkgElfKind,
+    NpkgFatLayoutMode, NpkgLmsSigningInputs, OptionBNoStdExprAst, ProofScope, PropertyStatus,
+    ProvenBound, ReleaseProfile, ResearchEvidence, ResourceEvidence, ResourceObserverKind,
+    ResourceUnit, RewriteSite, RewriteWitness, SlotLocationKind, SlotWitnessEntry,
     SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef, WitnessEnvelopeV1,
     ADMISSION_CAPABILITY_DIGEST_DOMAIN, E_ADAPTER_UNCONSTRAINED_RESOURCE_OBSERVER,
     E_ADAPTER_VACUOUS_ENTRY_PRECONDITION, E_ADAPTER_ZEROED_STACK_ASSUMPTION,
     E_ADMISSION_BOUND_REQUIRED, E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
     E_ADMISSION_STATEMENT_NOT_CONSUMER_OWNED, E_BOUND_ACCOUNTING_UNIT_MISMATCH,
     E_BOUND_JSON_INVALID, E_BOUND_OVERFLOW, E_BOUND_PLACEHOLDER_FORBIDDEN, E_BOUND_UNIT_MISMATCH,
-    E_NOSTD_OPTB_FORBIDDEN_AXIOM, E_NOSTD_OPTB_PARSE_INVALID, E_POLICY_CHECKER_DIGEST_REQUIRED, E_WITNESS_DUPLICATE_FIELD, E_WITNESS_INVALID_VALUE,
-    E_WITNESS_MISSING_FIELD, E_WITNESS_UNKNOWN_FIELD, E_WITNESS_UNSUPPORTED_VERSION,
-    LMS_SPEC_MANIFEST_DOMAIN, MAX_STRICT_JSON_DEPTH,
-    NFAT_PAYLOAD_HEADER_SIZE, NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE, NOSTD_PERMITTED_AXIOMS,
-    NOSTD_PINNED_PERMITTED_AXIOM_PINS, NPKG_FLAG_ELF_DYN, NPKG_FLAG_ELF_EXEC,
-    NPKG_FLAG_FAT_MULTI_ISA, NPKG_FLAG_HAS_EXEC_TEXT, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE,
-    NPKG_KNOWN_FLAGS_MASK, NPKG_LMS_SIGNING_DOMAIN, NPKG_MAGIC, NPKG_MAGIC_V2, NPKG_PAGE_SIZE,
-    NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION, NPKG_VERSION_V2, OPTB_BASE_DECL_DIGEST_DOMAIN,
-    PROVEN_BOUND_DIGEST_DOMAIN, WITNESS_ENVELOPE_DIGEST_DOMAIN, WITNESS_ENVELOPE_SCHEMA_V1,
+    E_NOSTD_OPTB_FORBIDDEN_AXIOM, E_NOSTD_OPTB_PARSE_INVALID, E_POLICY_CHECKER_DIGEST_REQUIRED,
+    E_WITNESS_DUPLICATE_FIELD, E_WITNESS_INVALID_VALUE, E_WITNESS_MISSING_FIELD,
+    E_WITNESS_UNKNOWN_FIELD, E_WITNESS_UNSUPPORTED_VERSION, LMS_SPEC_MANIFEST_DOMAIN,
+    MAX_STRICT_JSON_DEPTH, NFAT_PAYLOAD_HEADER_SIZE, NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
+    NOSTD_PERMITTED_AXIOMS, NOSTD_PINNED_PERMITTED_AXIOM_PINS, NPKG_FLAG_ELF_DYN,
+    NPKG_FLAG_ELF_EXEC, NPKG_FLAG_FAT_MULTI_ISA, NPKG_FLAG_HAS_EXEC_TEXT, NPKG_HEADER_HASH_COVERED,
+    NPKG_HEADER_SIZE, NPKG_KNOWN_FLAGS_MASK, NPKG_LMS_SIGNING_DOMAIN, NPKG_MAGIC, NPKG_MAGIC_V2,
+    NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION, NPKG_VERSION_V2,
+    OPTB_BASE_DECL_DIGEST_DOMAIN, PROVEN_BOUND_DIGEST_DOMAIN, WITNESS_ENVELOPE_DIGEST_DOMAIN,
+    WITNESS_ENVELOPE_SCHEMA_V1,
 };
 
 fn align_up(v: usize, align: usize) -> usize {
@@ -93,11 +93,11 @@ fn build_npkg_fixture(
 
     let total_len = out.len() as u64;
     let flags = NPKG_FLAG_HAS_EXEC_TEXT | NPKG_FLAG_ELF_DYN | extra_flags;
-    let payload_b3 = *blake3::hash(payload).as_bytes();
-    let symtab_b3 = *blake3::hash(symtab).as_bytes();
-    let meta_b3 = *blake3::hash(metadata).as_bytes();
-    let exec_b3 = *blake3::hash(exec_text).as_bytes();
-    let empty_b3 = *blake3::hash(&[]).as_bytes();
+    let payload_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(payload);
+    let symtab_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(symtab);
+    let meta_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(metadata);
+    let exec_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(exec_text);
+    let empty_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(&[]);
 
     out[0..8].copy_from_slice(&magic);
     out[8..12].copy_from_slice(&version.to_le_bytes());
@@ -122,7 +122,8 @@ fn build_npkg_fixture(
     out[352..384].copy_from_slice(&exec_b3);
     out[384..416].copy_from_slice(&empty_b3);
     out[416..448].copy_from_slice(&empty_b3);
-    let hdr_b3 = *blake3::hash(&out[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+    let hdr_b3 =
+        noble_pcc_elf_core::blake3_core::blake3_hash_256(&out[0..NPKG_HEADER_HASH_COVERED]);
     out[480..512].copy_from_slice(&hdr_b3);
     out
 }
@@ -140,7 +141,7 @@ fn build_nfat_payload(slices: &[(NpkgCoreIsaProfile, &[u8])]) -> Vec<u8> {
         out[rec..rec + 4].copy_from_slice(&profile.wire_id().to_le_bytes());
         out[rec + 8..rec + 16].copy_from_slice(&(off as u64).to_le_bytes());
         out[rec + 16..rec + 24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
-        let b3 = *blake3::hash(bytes).as_bytes();
+        let b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(bytes);
         out[rec + 32..rec + 64].copy_from_slice(&b3);
     }
     out
@@ -207,8 +208,8 @@ fn freeze_npkg_v1_and_v2_layout_constants_and_fail_closed_controls() {
         payload_v1,
     );
 
-    let exec_v1_b3 = *blake3::hash(&exec_v1).as_bytes();
-    let art_v1_b3 = *blake3::hash(payload_v1).as_bytes();
+    let exec_v1_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(&exec_v1);
+    let art_v1_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(payload_v1);
     let view_v1 = verify_npkg_container_bytes(
         &npkg_v1,
         &NpkgCoreAuth::KeylessBlake3Pin {
@@ -232,9 +233,9 @@ fn freeze_npkg_v1_and_v2_layout_constants_and_fail_closed_controls() {
         abi_id: abi_v1,
         artifact_blake3: art_v1_b3,
         exec_text_blake3: exec_v1_b3,
-        metadata_blake3: *blake3::hash(meta_v1).as_bytes(),
-        symtab_blake3: *blake3::hash(&sym_v1).as_bytes(),
-        witness_blake3: *blake3::hash(&[]).as_bytes(),
+        metadata_blake3: noble_pcc_elf_core::blake3_core::blake3_hash_256(meta_v1),
+        symtab_blake3: noble_pcc_elf_core::blake3_core::blake3_hash_256(&sym_v1),
+        witness_blake3: noble_pcc_elf_core::blake3_core::blake3_hash_256(&[]),
         layout: NpkgFatLayoutMode::SingleIsa,
     });
     assert_eq!(lms_msg, lms_msg_recomputed);
@@ -331,7 +332,8 @@ fn freeze_npkg_v1_and_v2_layout_constants_and_fail_closed_controls() {
     // f) Non-zero reserved byte
     let mut bad_res = npkg_v1.clone();
     bad_res[250] = 0x01;
-    let res_hdr = *blake3::hash(&bad_res[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+    let res_hdr =
+        noble_pcc_elf_core::blake3_core::blake3_hash_256(&bad_res[0..NPKG_HEADER_HASH_COVERED]);
     bad_res[480..512].copy_from_slice(&res_hdr);
     assert_eq!(
         verify_npkg_structural_bytes(&bad_res).unwrap_err().kind,
@@ -466,12 +468,12 @@ fn freeze_witness_envelope_v1_golden_roundtrip_and_rejections() {
 
     // Deterministic domain-separated digest check
     let digest = parsed.digest_blake3().expect("golden digest");
-    let mut manual_h = blake3::Hasher::new();
+    let mut manual_h = noble_pcc_elf_core::blake3_core::Blake3CoreHasher::new();
     manual_h.update(WITNESS_ENVELOPE_DIGEST_DOMAIN.as_bytes());
     manual_h.update(&[0u8]);
     manual_h.update(&(GOLDEN_JSON.len() as u64).to_le_bytes());
     manual_h.update(GOLDEN_JSON.as_bytes());
-    assert_eq!(digest, *manual_h.finalize().as_bytes());
+    assert_eq!(digest, manual_h.finalize());
 
     // Fail-closed negative controls:
     // 1. Version mismatch
@@ -560,28 +562,20 @@ fn freeze_pinned_spec_manifest_v2_domain_and_keyless_pin_rejection() {
     assert_eq!(LMS_SPEC_MANIFEST_DOMAIN, "noble-lms-spec-manifest/v1");
 
     // Lock down canonical spec manifest LMS signing message format
-    let spec_id = decode_hex32_strict(
-        "1111111111111111111111111111111111111111111111111111111111111111",
-    )
-    .expect("valid hex");
-    let contract_id = decode_hex32_strict(
-        "2222222222222222222222222222222222222222222222222222222222222222",
-    )
-    .expect("valid hex");
-    let abi_id = decode_hex32_strict(
-        "3333333333333333333333333333333333333333333333333333333333333333",
-    )
-    .expect("valid hex");
-    let manifest_blake3 = decode_hex32_strict(
-        "0000000000000000000000000000000000000000000000000000000000000001",
-    )
-    .expect("valid hex");
-    let manifest_msg = canonical_spec_manifest_signing_message(
-        &manifest_blake3,
-        &spec_id,
-        &contract_id,
-        &abi_id,
-    );
+    let spec_id =
+        decode_hex32_strict("1111111111111111111111111111111111111111111111111111111111111111")
+            .expect("valid hex");
+    let contract_id =
+        decode_hex32_strict("2222222222222222222222222222222222222222222222222222222222222222")
+            .expect("valid hex");
+    let abi_id =
+        decode_hex32_strict("3333333333333333333333333333333333333333333333333333333333333333")
+            .expect("valid hex");
+    let manifest_blake3 =
+        decode_hex32_strict("0000000000000000000000000000000000000000000000000000000000000001")
+            .expect("valid hex");
+    let manifest_msg =
+        canonical_spec_manifest_signing_message(&manifest_blake3, &spec_id, &contract_id, &abi_id);
     assert!(manifest_msg.starts_with(LMS_SPEC_MANIFEST_DOMAIN.as_bytes()));
     assert_eq!(manifest_msg.len(), LMS_SPEC_MANIFEST_DOMAIN.len() + 1 + 128);
 
@@ -612,8 +606,8 @@ fn freeze_pinned_spec_manifest_v2_domain_and_keyless_pin_rejection() {
         &exec_text,
         payload,
     );
-    let exec_b3 = *blake3::hash(&exec_text).as_bytes();
-    let art_b3 = *blake3::hash(payload).as_bytes();
+    let exec_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(&exec_text);
+    let art_b3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(payload);
 
     // Exact keyless pin passes
     let ok_view = verify_npkg_container_bytes(
@@ -853,8 +847,12 @@ fn mk_valid_evidence(
     adapter_meta: AdapterSoundnessMeta,
 ) -> Result<ResearchEvidence, noble_verify_core::AdmissionPolicyError> {
     let thm = |name: &str| {
-        TheoremRef::new("NobleFreezeProof", name, *blake3::hash(name.as_bytes()).as_bytes())
-            .expect("valid theorem ref")
+        TheoremRef::new(
+            "NobleFreezeProof",
+            name,
+            noble_pcc_elf_core::blake3_core::blake3_hash_256(name.as_bytes()),
+        )
+        .expect("valid theorem ref")
     };
     let stack_bound = ProvenBound::new(
         ResourceUnit::StackBytes,
@@ -1246,4 +1244,3 @@ fn freeze_consumer_admission_policy_and_sealed_zero_deserialize_capability() {
 // ============================================================================
 // 6. noble-npkg-recipe-provenance/v1 & noble-npkg-compact-witness/v1 Freeze
 // ============================================================================
-

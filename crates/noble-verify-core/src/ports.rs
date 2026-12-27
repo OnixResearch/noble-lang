@@ -343,10 +343,10 @@ impl IcacheFlushWitness {
         self.barrier_kind
     }
 }
-#[cfg_attr(
-    not(feature = "audited-os-exec-port"),
-    doc = "```compile_fail,E0599\nuse noble_verify_core::*;\nlet _ = SealedExecRegion::from_audited_os_seal(todo!(), 4, 4096, [0; 32], todo!());\n```"
-)]
+/// ```compile_fail,E0599
+/// use noble_verify_core::*;
+/// let _ = SealedExecRegion::from_audited_os_seal(todo!(), 4, 4096, [0; 32], todo!());
+/// ```
 #[derive(Copy)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]

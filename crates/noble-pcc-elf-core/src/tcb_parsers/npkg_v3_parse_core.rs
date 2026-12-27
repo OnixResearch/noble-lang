@@ -32,8 +32,6 @@
 use vstd::prelude::*;
 
 use crate::blake3_core::{blake3_hash_256, blake3_hash_domain_nul_payload};
-#[cfg(verus_keep_ghost)]
-use crate::elf64_loader::{spec_u32_le, spec_u64_le};
 use crate::elf64_loader::{
     find_containing_pt_load, parse_elf64_header_for_isa, read_u32_le, read_u64_le,
     validate_dynamic_carrier_header_and_pt_loads, validate_isa_code_slice,
@@ -42,6 +40,8 @@ use crate::elf64_loader::{
     EM_RISCV, EM_X86_64, ET_DYN, ET_EXEC, PF_W, PF_X, PT_DYNAMIC, PT_GNU_STACK, PT_INTERP, PT_LOAD,
     PT_TLS,
 };
+#[cfg(verus_keep_ghost)]
+use crate::elf64_loader::{spec_u32_le, spec_u64_le};
 #[cfg(verus_keep_ghost)]
 use crate::npkg_header_core::v3::{
     spec_bytes_all_zero, spec_ndep_magic_ok, spec_npkg_v3_magic_ok,
@@ -2449,6 +2449,8 @@ pub fn parse_and_verify_npkg_v3_proof_table_dir(
                     _dir_end_u as int == (hdr_b as int) + (n as int) * (ent_b as int),
                     ent_b == 256,
             ;
+            assert(((i + 1) as int) * (ent_b as int) == (i as int) * (ent_b as int) + (ent_b as int))
+                by (nonlinear_arith);
         }
         let (g, tr_len) = parse_npkg_v3_proof_entry_geom(&pt[pos..pos + ent_b])?;
         out_geom[i] = g;
@@ -2792,39 +2794,36 @@ pub fn verify_npkg_v3_exec_gap(
                 }
                 return Err(NpkgV3ErrorKind::ProofTampered);
             }
+            let _cur = k;
+            k = k + 4usize;
             #[cfg(verus_keep_ghost)]
             proof! {
-                assert(forall|j: int|
-                    lo as int <= j && j + 4 <= (k as int) + 4 && (j - lo as int) % 4 == 0 ==> (
+                assert forall|j: int|
+                    lo as int <= j && j + 4 <= k as int && (j - lo as int) % 4 == 0 implies (
                         (#[trigger] et@[j] == 0u8
                             && et@[j + 1] == 0u8
                             && et@[j + 2] == 0u8
                             && et@[j + 3] == 0u8)
                             || (et@[j] == n0 && et@[j + 1] == n1 && et@[j + 2] == n2 && et@[j + 3] == n3)
-                    )) by {
-                    assert forall|j: int|
-                        lo as int <= j && j + 4 <= (k as int) + 4 && (j - lo as int) % 4 == 0 implies (
-                            (#[trigger] et@[j] == 0u8
-                                && et@[j + 1] == 0u8
-                                && et@[j + 2] == 0u8
-                                && et@[j + 3] == 0u8)
-                                || (et@[j] == n0 && et@[j + 1] == n1 && et@[j + 2] == n2 && et@[j + 3] == n3)
-                        ) by {
-                        if j < k as int {
-                            assert(j + 4 <= k as int) by (nonlinear_arith)
-                                requires
-                                    lo as int <= j,
-                                    j < k as int,
-                                    (j - lo as int) % 4 == 0,
-                                    (k as int - lo as int) % 4 == 0,
-                            ;
-                        } else {
-                            assert(j == k as int);
-                        }
+                    ) by {
+                    if j < _cur as int {
+                        assert(j + 4 <= _cur as int) by (nonlinear_arith)
+                            requires
+                                lo as int <= j,
+                                j < _cur as int,
+                                (j - lo as int) % 4 == 0,
+                                (_cur as int - lo as int) % 4 == 0,
+                        ;
+                    } else {
+                        assert(j == _cur as int) by (nonlinear_arith)
+                            requires
+                                _cur as int <= j,
+                                j + 4 <= (_cur as int) + 4,
+                        ;
+                        assert(et@[j] == b0 && et@[j + 1] == b1 && et@[j + 2] == b2 && et@[j + 3] == b3);
                     }
                 };
             }
-            k = k + 4usize;
         }
         #[cfg(verus_keep_ghost)]
         proof! {

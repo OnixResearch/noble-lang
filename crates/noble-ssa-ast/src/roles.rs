@@ -52,7 +52,12 @@ impl E {
         }
     }
 }
-impl_err_display!(E, |s| (s.code(), s.message()));
+impl fmt::Display for E {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code(), self.message())
+    }
+}
+impl core::error::Error for E {}
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn re(_e: rac::RolesAstWcCoreError) -> E {
@@ -68,16 +73,27 @@ fn ae(e: AstError) -> E {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SwImportId(B3);
 
-pstruct!(@eq
-    pub PortableSwContract {
-        spec_id: Blake3Hex; contract_name: S; arity: U; param_kinds: V<K>;
-        entry_pre: StoreWorldEntryPre; produces_permit: PermitProductionSpec; consumes_permit: O<PermitConsumptionSpec>;
-    }
-    pub OwnedEffectSet [+Default] {
-        owned_regions: V<Prs>; allows_mmio_volatile: bool;
-        exported_permits, consumed_permits: V<Pk>; required_authorities: V<S>;
-    }
-);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortableSwContract {
+    pub spec_id: Blake3Hex,
+    pub contract_name: S,
+    pub arity: U,
+    pub param_kinds: V<K>,
+    pub entry_pre: StoreWorldEntryPre,
+    pub produces_permit: PermitProductionSpec,
+    pub consumes_permit: O<PermitConsumptionSpec>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct OwnedEffectSet {
+    pub owned_regions: V<Prs>,
+    pub allows_mmio_volatile: bool,
+    pub exported_permits: V<Pk>,
+    pub consumed_permits: V<Pk>,
+    pub required_authorities: V<S>,
+}
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl SwImportId {
@@ -111,7 +127,11 @@ impl SwImportId {
         Blake3Hex::from_digest_bytes(&self.0)
     }
 }
-impl_str_display!(SwImportId, |s| &s.to_hex());
+impl fmt::Display for SwImportId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn pkp(k: &Pk) -> PermitTuple<'_> {
