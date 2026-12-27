@@ -14,33 +14,13 @@ use serde_json::Value;
 
 use crate::{cli_arg_val, cli_has_flag, resolve_noble_binary};
 
-/// Strip Lean block comments `/- ... -/` and line comments `-- ...` (matching JS regex).
+/// Strip Lean block comments `/- ... -/` and line comments `-- ...`.
 pub fn strip_lean_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'-' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            if i + 1 < bytes.len() {
-                i += 2;
-            } else {
-                break;
-            }
-        } else if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else {
-            let ch = src[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
+    crate::source_strip::strip_comments(
+        src,
+        crate::source_strip::CommentSyntax::Lean,
+        crate::source_strip::StringMaskMode::Preserve,
+    )
 }
 
 fn local_imports(proofs_dir: &Path, module: &str) -> Result<Vec<String>, String> {
@@ -170,4 +150,3 @@ pub fn run_route_coverage_cli(repo_root: &Path, args: &[String]) -> Result<(), S
             .to_string(),
     )
 }
-

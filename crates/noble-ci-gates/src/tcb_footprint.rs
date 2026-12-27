@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -353,13 +353,10 @@ fn count_lean_file(repo_root: &Path, rel_path: &str) -> Result<LeanFileInfo, Str
     })
 }
 
-struct LeanClosureSummary {
-    file_count: usize,
-    total_loc: usize,
-    modules: Vec<LeanModuleLoc>,
-}
-
-fn collect_lean_closure(repo_root: &Path, seed_modules: &[&str]) -> Result<LeanClosureSummary, String> {
+fn collect_lean_closure(
+    repo_root: &Path,
+    seed_modules: &[&str],
+) -> Result<LeanGroupFootprint, String> {
     let mut visited = BTreeSet::new();
     let mut queue: VecDeque<String> = seed_modules.iter().map(|s| (*s).to_string()).collect();
     let mut entries = Vec::new();
@@ -387,14 +384,18 @@ fn collect_lean_closure(repo_root: &Path, seed_modules: &[&str]) -> Result<LeanC
     }
     entries.sort_by(|a, b| a.module.cmp(&b.module));
     let total_loc = entries.iter().map(|e| e.loc).sum();
-    Ok(LeanClosureSummary {
+    Ok(LeanGroupFootprint {
         file_count: entries.len(),
         total_loc,
         modules: entries,
     })
 }
 
-fn manifest_has_normal_dep(repo_root: &Path, rel_path: &str, dep_name: &str) -> Result<bool, String> {
+fn manifest_has_normal_dep(
+    repo_root: &Path,
+    rel_path: &str,
+    dep_name: &str,
+) -> Result<bool, String> {
     let abs = repo_root.join(rel_path);
     let src = fs::read_to_string(&abs)
         .map_err(|e| format!("failed reading Cargo manifest {}: {e}", abs.display()))?;
@@ -412,11 +413,7 @@ fn manifest_has_normal_dep(repo_root: &Path, rel_path: &str, dep_name: &str) -> 
         if !in_normal_deps || trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let key = trimmed
-            .split(['=', '.'])
-            .next()
-            .unwrap_or("")
-            .trim();
+        let key = trimmed.split(['=', '.']).next().unwrap_or("").trim();
         if key == dep_name {
             return Ok(true);
         }
@@ -623,27 +620,47 @@ pub struct TcbFootprintReport {
 
 /// Build the full `noble-tcb-footprint-report/v2` report.
 pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport, String> {
-    let pcc_elf_core =
-        summarize_rust_files(repo_root, &walk_files(repo_root, "crates/noble-pcc-elf-core/src", ".rs")?)?;
-    let pcc_core =
-        summarize_rust_files(repo_root, &walk_files(repo_root, "crates/noble-pcc-core/src", ".rs")?)?;
-    let witness_check =
-        summarize_rust_files(repo_root, &walk_files(repo_root, "crates/noble-witness-check/src", ".rs")?)?;
-    let pcc =
-        summarize_rust_files(repo_root, &walk_files(repo_root, "crates/noble-pcc/src", ".rs")?)?;
-    let ssa_ast =
-        summarize_rust_files(repo_root, &walk_files(repo_root, "crates/noble-ssa-ast/src", ".rs")?)?;
-    let verify_core =
-        summarize_rust_files(repo_root, &walk_files(repo_root, "crates/noble-verify-core/src", ".rs")?)?;
-    let ssa_full =
-        summarize_rust_files(repo_root, &walk_files(repo_root, "crates/noble-ssa/src", ".rs")?)?;
+    let pcc_elf_core = summarize_rust_files(
+        repo_root,
+        &walk_files(repo_root, "crates/noble-pcc-elf-core/src", ".rs")?,
+    )?;
+    let pcc_core = summarize_rust_files(
+        repo_root,
+        &walk_files(repo_root, "crates/noble-pcc-core/src", ".rs")?,
+    )?;
+    let witness_check = summarize_rust_files(
+        repo_root,
+        &walk_files(repo_root, "crates/noble-witness-check/src", ".rs")?,
+    )?;
+    let pcc = summarize_rust_files(
+        repo_root,
+        &walk_files(repo_root, "crates/noble-pcc/src", ".rs")?,
+    )?;
+    let ssa_ast = summarize_rust_files(
+        repo_root,
+        &walk_files(repo_root, "crates/noble-ssa-ast/src", ".rs")?,
+    )?;
+    let verify_core = summarize_rust_files(
+        repo_root,
+        &walk_files(repo_root, "crates/noble-verify-core/src", ".rs")?,
+    )?;
+    let ssa_full = summarize_rust_files(
+        repo_root,
+        &walk_files(repo_root, "crates/noble-ssa/src", ".rs")?,
+    )?;
 
     let pcc_depends_on_noble_ssa =
         manifest_has_normal_dep(repo_root, "crates/noble-pcc/Cargo.toml", "noble-ssa")?;
-    let witness_depends_on_noble_ssa =
-        manifest_has_normal_dep(repo_root, "crates/noble-witness-check/Cargo.toml", "noble-ssa")?;
-    let witness_depends_on_full_pcc_core =
-        manifest_has_normal_dep(repo_root, "crates/noble-witness-check/Cargo.toml", "noble-pcc-core")?;
+    let witness_depends_on_noble_ssa = manifest_has_normal_dep(
+        repo_root,
+        "crates/noble-witness-check/Cargo.toml",
+        "noble-ssa",
+    )?;
+    let witness_depends_on_full_pcc_core = manifest_has_normal_dep(
+        repo_root,
+        "crates/noble-witness-check/Cargo.toml",
+        "noble-pcc-core",
+    )?;
 
     if pcc_depends_on_noble_ssa || witness_depends_on_noble_ssa {
         return Err(format!(
@@ -704,8 +721,7 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
     let total_live_rust_and_core7_lean = live_rust_tcb_prod_loc + lean_core_seed_total;
     let total_live_rust_and_transitive_lean =
         live_rust_tcb_prod_loc + lean_transitive_closure.total_loc;
-    let pre_cutover_total_full =
-        pre_cutover_rust_with_full_ssa + lean_transitive_closure.total_loc;
+    let pre_cutover_total_full = pre_cutover_rust_with_full_ssa + lean_transitive_closure.total_loc;
 
     Ok(TcbFootprintReport {
         schema: "noble-tcb-footprint-report/v2".to_string(),
@@ -751,21 +767,13 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
             lean_pinned_base_closure: LeanPinnedBaseClosure {
                 path: "verification/gpu-lower/proofs/".to_string(),
                 role: "Pinned Lean 4.35 formal semantics base closure trusted by Option B receipts".to_string(),
-                minimal_base_defs: LeanGroupFootprint {
-                    file_count: lean_minimal_base.file_count,
-                    total_loc: lean_minimal_base.total_loc,
-                    modules: lean_minimal_base.modules.clone(),
-                },
+                minimal_base_defs: lean_minimal_base.clone(),
                 core_7_modules: LeanGroupFootprint {
                     file_count: lean_core_seed_entries.len(),
                     total_loc: lean_core_seed_total,
                     modules: lean_core_seed_entries,
                 },
-                full_transitive_import_closure: LeanGroupFootprint {
-                    file_count: lean_transitive_closure.file_count,
-                    total_loc: lean_transitive_closure.total_loc,
-                    modules: lean_transitive_closure.modules,
-                },
+                full_transitive_import_closure: lean_transitive_closure.clone(),
             },
             totals: OptionBTotals {
                 option_b_live_rust_tcb_prod_loc: live_rust_tcb_prod_loc,
@@ -865,7 +873,9 @@ pub fn build_tcb_footprint_report(repo_root: &Path) -> Result<TcbFootprintReport
 /// Format the Markdown summary matching `scripts/tcb-footprint-report.mjs --markdown`.
 pub fn format_tcb_footprint_markdown(report: &TcbFootprintReport) -> String {
     let rc = &report.option_b_receipt_dependencies.rust_crates;
-    let lc = &report.option_b_receipt_dependencies.lean_pinned_base_closure;
+    let lc = &report
+        .option_b_receipt_dependencies
+        .lean_pinned_base_closure;
     let tot = &report.option_b_receipt_dependencies.totals;
     let pvh_out = &report
         .separate_disclosure_outside_option_b_admission
@@ -1052,13 +1062,7 @@ pub fn run_tcb_footprint_cli(repo_root: &Path, args: &[String]) -> Result<(), St
                 markdown_only = true;
                 i += 1;
             }
-            "--repo-root" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--repo-root requires a path".to_string())?;
-                effective_root = PathBuf::from(val);
-                i += 2;
-            }
+            "--repo-root" => effective_root = crate::take_cli_path_arg(args, &mut i)?,
             other => {
                 return Err(format!("unknown argument `{other}`"));
             }
@@ -1097,4 +1101,3 @@ pub fn run_tcb_footprint_cli(repo_root: &Path, args: &[String]) -> Result<(), St
     }
     Ok(())
 }
-

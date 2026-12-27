@@ -96,8 +96,8 @@ fn load_oracle_vectors(
         Some(ap) => {
             let raw = fs::read_to_string(repo_root.join(ap))
                 .map_err(|e| format!("failed reading approval {ap}: {e}"))?;
-            let val: Value =
-                serde_json::from_str(&raw).map_err(|e| format!("invalid approval JSON {ap}: {e}"))?;
+            let val: Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid approval JSON {ap}: {e}"))?;
             Some(val)
         }
         None => None,
@@ -120,8 +120,7 @@ fn load_oracle_vectors(
         ));
     }
 
-    let raw =
-        fs::read_to_string(&full).map_err(|e| format!("failed reading {relpath}: {e}"))?;
+    let raw = fs::read_to_string(&full).map_err(|e| format!("failed reading {relpath}: {e}"))?;
     let root: Value =
         serde_json::from_str(&raw).map_err(|e| format!("invalid JSON in {relpath}: {e}"))?;
     let oracle_arr = root
@@ -413,7 +412,9 @@ fn verify_live_nvme_v2(repo_root: &Path) -> Result<LiveDossierGateSummary, Strin
     let mutants: Vec<MutantCase<Value, Value>> = vec![
         MutantCase {
             id: "M1_non_wrapping_sub_v1_bug".to_string(),
-            description: "Non-wrapping subtraction treats wrapped u64 submitted<completed as non-full".to_string(),
+            description:
+                "Non-wrapping subtraction treats wrapped u64 submitted<completed as non-full"
+                    .to_string(),
             eval: Box::new(|inp| {
                 let sub = parse_u64_field(inp, "submitted");
                 let cmp = parse_u64_field(inp, "completed");
@@ -433,7 +434,9 @@ fn verify_live_nvme_v2(repo_root: &Path) -> Result<LiveDossierGateSummary, Strin
                     .wrapping_sub(parse_u64_field(inp, "completed"));
                 if parse_i64_field(inp, "op") == 1 && diff == 16 {
                     let mut m = inp.clone();
-                    m["completed"] = json!(parse_u64_field(inp, "submitted").wrapping_sub(15).to_string());
+                    m["completed"] = json!(parse_u64_field(inp, "submitted")
+                        .wrapping_sub(15)
+                        .to_string());
                     return nvme_v2_spec_a(&m);
                 }
                 nvme_v2_spec_a(inp)
@@ -458,7 +461,8 @@ fn verify_live_nvme_v2(repo_root: &Path) -> Result<LiveDossierGateSummary, Strin
             eval: Box::new(|inp| {
                 let mut r = nvme_v2_spec_a(inp);
                 if r["outcome"] == "submit_accept" {
-                    r["state"]["out_io"]["cid"] = json!(parse_u64_field(inp, "submitted").to_string());
+                    r["state"]["out_io"]["cid"] =
+                        json!(parse_u64_field(inp, "submitted").to_string());
                 }
                 r
             }),
@@ -493,8 +497,9 @@ fn verify_live_nvme_v2(repo_root: &Path) -> Result<LiveDossierGateSummary, Strin
             eval: Box::new(|inp| {
                 let mut r = nvme_v2_spec_a(inp);
                 if r["outcome"] == "submit_full" {
-                    r["state"]["submitted"] =
-                        json!(parse_u64_field(inp, "submitted").wrapping_add(1).to_string());
+                    r["state"]["submitted"] = json!(parse_u64_field(inp, "submitted")
+                        .wrapping_add(1)
+                        .to_string());
                 }
                 r
             }),
@@ -515,15 +520,7 @@ fn verify_live_nvme_v2(repo_root: &Path) -> Result<LiveDossierGateSummary, Strin
 
     let mut_report = run_mutation_kill_harness(
         nvme_v2_spec_a,
-        |_, actual, expected| {
-            if canon_eq(actual, expected) {
-                SpecCheckVerdict::Ok
-            } else {
-                SpecCheckVerdict::Violated(
-                    "exact_4case_wrapping_u64_transition_equality".to_string(),
-                )
-            }
-        },
+        exact_canon_verdict("exact_4case_wrapping_u64_transition_equality"),
         &mutants,
         &corpus,
     )
@@ -537,6 +534,18 @@ fn verify_live_nvme_v2(repo_root: &Path) -> Result<LiveDossierGateSummary, Strin
         total_mutants: mut_report.total_mutants,
         mutation_kill_rate_pct: mut_report.corpus_mutation_kill_rate_pct,
     })
+}
+
+fn exact_canon_verdict(
+    invariant: &'static str,
+) -> impl Fn(&Value, &Value, &Value) -> SpecCheckVerdict {
+    move |_, actual, expected| {
+        if canon_eq(actual, expected) {
+            SpecCheckVerdict::Ok
+        } else {
+            SpecCheckVerdict::Violated(invariant.to_string())
+        }
+    }
 }
 
 // ============================================================================
@@ -710,7 +719,12 @@ fn gpu_v1_spec_b(inp: &Value) -> Value {
         "fb_writes": [],
     });
 
-    let rect_valid_math = x < 16 && y < 16 && (1..=16).contains(&w) && (1..=16).contains(&h) && x + w <= 16 && y + h <= 16;
+    let rect_valid_math = x < 16
+        && y < 16
+        && (1..=16).contains(&w)
+        && (1..=16).contains(&h)
+        && x + w <= 16
+        && y + h <= 16;
 
     match op {
         1 if !(slot < 8 && rect_valid_math) => {
@@ -899,8 +913,9 @@ fn verify_live_gpu_v1(repo_root: &Path) -> Result<LiveDossierGateSummary, String
             eval: Box::new(|inp| {
                 let mut r = gpu_v1_spec_a(inp);
                 if r["outcome"] == "create_accept" && parse_u64_field(inp, "s_active") == 1 {
-                    r["state"]["surface_count"] =
-                        json!(parse_u64_field(inp, "surface_count").wrapping_add(1).to_string());
+                    r["state"]["surface_count"] = json!(parse_u64_field(inp, "surface_count")
+                        .wrapping_add(1)
+                        .to_string());
                 }
                 r
             }),
@@ -961,15 +976,7 @@ fn verify_live_gpu_v1(repo_root: &Path) -> Result<LiveDossierGateSummary, String
 
     let mut_report = run_mutation_kill_harness(
         gpu_v1_spec_a,
-        |_, actual, expected| {
-            if canon_eq(actual, expected) {
-                SpecCheckVerdict::Ok
-            } else {
-                SpecCheckVerdict::Violated(
-                    "exact_6case_gpu_compositor_transition_equality".to_string(),
-                )
-            }
-        },
+        exact_canon_verdict("exact_6case_gpu_compositor_transition_equality"),
         &mutants,
         &corpus,
     )
@@ -1513,7 +1520,11 @@ fn verify_live_rfc8439_v1(repo_root: &Path) -> Result<LiveDossierGateSummary, St
                         }));
                         let mut tag_hex = sealed["tag_hex"].as_str().unwrap_or("").to_string();
                         if rng.next_usize(2) == 0 && tag_hex.len() == 32 {
-                            let first = if tag_hex.starts_with("00") { "ff" } else { "00" };
+                            let first = if tag_hex.starts_with("00") {
+                                "ff"
+                            } else {
+                                "00"
+                            };
                             tag_hex = format!("{first}{}", &tag_hex[2..]);
                         }
                         json!({
@@ -1699,13 +1710,7 @@ fn verify_live_rfc8439_v1(repo_root: &Path) -> Result<LiveDossierGateSummary, St
 
     let mut_report = run_mutation_kill_harness(
         rfc8439_spec_a,
-        |_, actual, expected| {
-            if canon_eq(actual, expected) {
-                SpecCheckVerdict::Ok
-            } else {
-                SpecCheckVerdict::Violated("exact_rfc8439_aead_equality".to_string())
-            }
-        },
+        exact_canon_verdict("exact_rfc8439_aead_equality"),
         &mutants,
         &corpus,
     )
@@ -1730,10 +1735,7 @@ fn bytes_from_json(v: &Value) -> Vec<u8> {
         return s.as_bytes().to_vec();
     }
     if let Some(arr) = v.as_array() {
-        return arr
-            .iter()
-            .map(|x| x.as_u64().unwrap_or(0) as u8)
-            .collect();
+        return arr.iter().map(|x| x.as_u64().unwrap_or(0) as u8).collect();
     }
     Vec::new()
 }
@@ -1866,9 +1868,7 @@ fn mcp_egress_spec_b(inp: &Value) -> Value {
         return json!({ "decision": -1, "offending_offset": 0, "matched_slot": -1, "scanned_bytes": 0 });
     }
     let len = req_l as usize;
-    let view: Vec<u8> = (0..len)
-        .map(|i| buf.get(i).copied().unwrap_or(0))
-        .collect();
+    let view: Vec<u8> = (0..len).map(|i| buf.get(i).copied().unwrap_or(0)).collect();
     if view.first().copied() != Some(b'{') {
         return json!({ "decision": -2, "offending_offset": 0, "matched_slot": -1, "scanned_bytes": 1 });
     }
@@ -2231,19 +2231,16 @@ fn verify_live_mcp_egress_v1(repo_root: &Path) -> Result<LiveDossierGateSummary,
 
     let mut_report = run_mutation_kill_harness(
         mcp_egress_spec_a,
-        |_, actual, expected| {
-            if canon_eq(actual, expected) {
-                SpecCheckVerdict::Ok
-            } else {
-                SpecCheckVerdict::Violated(
-                    "exact_mcp_egress_decision_and_audit_equality".to_string(),
-                )
-            }
-        },
+        exact_canon_verdict("exact_mcp_egress_decision_and_audit_equality"),
         &mutants,
         &corpus,
     )
-    .map_err(|f| format!("mcp_egress mutation harness failed: {}", f.diagnostic.message))?;
+    .map_err(|f| {
+        format!(
+            "mcp_egress mutation harness failed: {}",
+            f.diagnostic.message
+        )
+    })?;
 
     Ok(LiveDossierGateSummary {
         label: "mcp-egress-filter.v1",
@@ -2739,7 +2736,12 @@ fn verify_live_composed_auth_nvme_v1(repo_root: &Path) -> Result<LiveDossierGate
             seed: DEFAULT_DUAL_SPEC_SEED,
         },
     )
-    .map_err(|d| format!("composed_auth_nvme dual-spec failed: {}", d.diagnostic.message))?;
+    .map_err(|d| {
+        format!(
+            "composed_auth_nvme dual-spec failed: {}",
+            d.diagnostic.message
+        )
+    })?;
 
     let corpus: Vec<CorpusCase<Value>> = vectors
         .iter()
@@ -2828,7 +2830,8 @@ fn verify_live_composed_auth_nvme_v1(repo_root: &Path) -> Result<LiveDossierGate
         },
         MutantCase {
             id: "M7_non_wrapping_u64_inflight_sub".to_string(),
-            description: "Uses signed subtraction instead of wrapping u64 inflight diff".to_string(),
+            description: "Uses signed subtraction instead of wrapping u64 inflight diff"
+                .to_string(),
             eval: Box::new(|inp| {
                 let sub = parse_u64_field(inp, "submitted");
                 let cmp = parse_u64_field(inp, "completed");
@@ -2910,15 +2913,7 @@ fn verify_live_composed_auth_nvme_v1(repo_root: &Path) -> Result<LiveDossierGate
 
     let mut_report = run_mutation_kill_harness(
         composed_auth_nvme_spec_a,
-        |_, actual, expected| {
-            if canon_eq(actual, expected) {
-                SpecCheckVerdict::Ok
-            } else {
-                SpecCheckVerdict::Violated(
-                    "exact_12case_composed_auth_nvme_equality".to_string(),
-                )
-            }
-        },
+        exact_canon_verdict("exact_12case_composed_auth_nvme_equality"),
         &mutants,
         &corpus,
     )
@@ -2976,4 +2971,3 @@ pub fn run_all_five_live_dossier_gates(
         composed,
     })
 }
-

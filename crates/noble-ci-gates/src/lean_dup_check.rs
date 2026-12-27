@@ -64,22 +64,63 @@ pub const CORE_TYPE_OWNERS: &[(&str, &str)] = &[
 /// Removing a file from the actual tree is allowed; adding any new file fails closed with
 /// `E_LEAN_DUPLICATE_CORE_TYPE`.
 pub const LEGACY_FROZEN_CORE_TYPES: &[(&str, &[&str])] = &[
-    ("Gpr", &["NobleReflectiveExecCertSem.lean", "X86_64RegAllocSem.lean"]),
-    ("Layout", &["NobleNativeMachine.lean", "NobleRegionMachine.lean"]),
-    ("Cpu", &["NobleBlocksMachine.lean", "NobleNativeMachine.lean", "NobleRegionMachine.lean"]),
-    ("Call", &["NobleBlocksMachine.lean", "NobleNativeMachine.lean", "NobleRegionMachine.lean"]),
-    ("CalleeContract", &["NobleBaseDefs.lean", "X86_64CallLinkSem.lean"]),
+    (
+        "Gpr",
+        &["NobleReflectiveExecCertSem.lean", "X86_64RegAllocSem.lean"],
+    ),
+    (
+        "Layout",
+        &["NobleNativeMachine.lean", "NobleRegionMachine.lean"],
+    ),
+    (
+        "Cpu",
+        &[
+            "NobleBlocksMachine.lean",
+            "NobleNativeMachine.lean",
+            "NobleRegionMachine.lean",
+        ],
+    ),
+    (
+        "Call",
+        &[
+            "NobleBlocksMachine.lean",
+            "NobleNativeMachine.lean",
+            "NobleRegionMachine.lean",
+        ],
+    ),
+    (
+        "CalleeContract",
+        &["NobleBaseDefs.lean", "X86_64CallLinkSem.lean"],
+    ),
     ("MemRange", &["NobleBaseDefs.lean", "NobleMemSem.lean"]),
     ("AluOp", &["X86_64MemSem.lean", "X86_64RegAllocSem.lean"]),
     ("CondCode", &["X86_64MemSem.lean", "X86_64RegAllocSem.lean"]),
     ("ShiftOp", &["X86_64MemSem.lean", "X86_64RegAllocSem.lean"]),
-    ("LoadWidth", &["NobleBaseDefs.lean", "X86_64CallLinkSem.lean"]),
-    ("StoreWidth", &["NobleBaseDefs.lean", "X86_64StoreWorldSem.lean"]),
+    (
+        "LoadWidth",
+        &["NobleBaseDefs.lean", "X86_64CallLinkSem.lean"],
+    ),
+    (
+        "StoreWidth",
+        &["NobleBaseDefs.lean", "X86_64StoreWorldSem.lean"],
+    ),
     ("World", &["NobleBaseDefs.lean", "X86_64StoreWorldSem.lean"]),
-    ("MemAbiInitState", &["NobleBaseDefs.lean", "X86_64MemSem.lean"]),
-    ("MemRegionClass", &["NobleBaseDefs.lean", "X86_64StoreWorldSem.lean"]),
-    ("ScalarBinOp", &["NobleBaseDefs.lean", "X86_64CallLinkSem.lean"]),
-    ("LinkEntry", &["NobleBaseDefs.lean", "X86_64CallLinkSem.lean"]),
+    (
+        "MemAbiInitState",
+        &["NobleBaseDefs.lean", "X86_64MemSem.lean"],
+    ),
+    (
+        "MemRegionClass",
+        &["NobleBaseDefs.lean", "X86_64StoreWorldSem.lean"],
+    ),
+    (
+        "ScalarBinOp",
+        &["NobleBaseDefs.lean", "X86_64CallLinkSem.lean"],
+    ),
+    (
+        "LinkEntry",
+        &["NobleBaseDefs.lean", "X86_64CallLinkSem.lean"],
+    ),
 ];
 
 /// Active core semantics, validator, flag-safety, and bridge modules within which NO
@@ -184,85 +225,11 @@ pub struct LeanCoreUniquenessReport {
 /// Strip Lean line comments (`-- ...`) and nested block comments (`/- ... -/`), preserving
 /// newline positions so reported line numbers remain exact.
 pub fn strip_lean_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
-    let mut block_depth = 0usize;
-    let mut in_string = false;
-
-    while i < len {
-        let b = bytes[i];
-        if block_depth > 0 {
-            if b == b'/' && i + 1 < len && bytes[i + 1] == b'-' {
-                block_depth += 1;
-                out.push(' ');
-                out.push(' ');
-                i += 2;
-            } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                out.push(' ');
-                out.push(' ');
-                i += 2;
-            } else if b == b'\n' {
-                out.push('\n');
-                i += 1;
-            } else {
-                out.push(' ');
-                i += 1;
-            }
-            continue;
-        }
-
-        if in_string {
-            if b == b'\\' && i + 1 < len {
-                out.push(' ');
-                if bytes[i + 1] == b'\n' {
-                    out.push('\n');
-                } else {
-                    out.push(' ');
-                }
-                i += 2;
-            } else if b == b'"' {
-                in_string = false;
-                out.push('"');
-                i += 1;
-            } else if b == b'\n' {
-                out.push('\n');
-                i += 1;
-            } else {
-                out.push(' ');
-                i += 1;
-            }
-            continue;
-        }
-
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'-' {
-            block_depth = 1;
-            out.push(' ');
-            out.push(' ');
-            i += 2;
-        } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            while i < len && bytes[i] != b'\n' {
-                out.push(' ');
-                i += 1;
-            }
-        } else if b == b'"' {
-            in_string = true;
-            out.push('"');
-            i += 1;
-        } else if b.is_ascii() {
-            out.push(char::from(b));
-            i += 1;
-        } else {
-            // Preserve valid UTF-8 characters outside comments/strings.
-            let ch = src[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-
-    out
+    crate::source_strip::strip_comments(
+        src,
+        crate::source_strip::CommentSyntax::Lean,
+        crate::source_strip::StringMaskMode::MaskKeepQuotes,
+    )
 }
 
 fn is_lean_ident_start(ch: char) -> bool {
@@ -357,9 +324,7 @@ pub fn scan_lean_declarations(file_name: &str, src: &str) -> Vec<LeanDeclSite> {
 }
 
 /// Run the single-definition-per-core-type check over all `.lean` files in `proof_dir`.
-pub fn check_lean_core_uniqueness(
-    proof_dir: &Path,
-) -> Result<LeanCoreUniquenessReport, String> {
+pub fn check_lean_core_uniqueness(proof_dir: &Path) -> Result<LeanCoreUniquenessReport, String> {
     let entries = fs::read_dir(proof_dir).map_err(|e| {
         format!(
             "E_LEAN_PROOF_DIR_READ: failed reading proof directory {}: {e}",
@@ -398,12 +363,8 @@ pub fn check_lean_core_uniqueness(
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| format!("E_LEAN_NON_UTF8_PATH: {}", path.display()))?;
-        let src = fs::read_to_string(path).map_err(|e| {
-            format!(
-                "E_LEAN_SOURCE_READ: failed reading {}: {e}",
-                path.display()
-            )
-        })?;
+        let src = fs::read_to_string(path)
+            .map_err(|e| format!("E_LEAN_SOURCE_READ: failed reading {}: {e}", path.display()))?;
         let sites = scan_lean_declarations(file_name, &src);
         let is_active = active_set.contains(file_name);
         for site in sites {
@@ -411,12 +372,7 @@ pub fn check_lean_core_uniqueness(
                 .entry(site.name.clone())
                 .or_default()
                 .insert(site.file.clone());
-            if is_active
-                && matches!(
-                    site.kind,
-                    LeanDeclKind::Inductive | LeanDeclKind::Structure
-                )
-            {
+            if is_active && matches!(site.kind, LeanDeclKind::Inductive | LeanDeclKind::Structure) {
                 active_type_decls
                     .entry(site.name)
                     .or_default()
@@ -554,8 +510,7 @@ pub fn run_lean_core_uniqueness_cli(repo_root: &Path, args: &[String]) -> Result
     }
 
     let dup_u32 = u32::try_from(report.violations.len()).unwrap_or(u32::MAX);
-    if noble_verified_cores::ci_gates_core::check_lean_dup_and_route_binding(dup_u32, 0, 0)
-        .is_err()
+    if noble_verified_cores::ci_gates_core::check_lean_dup_and_route_binding(dup_u32, 0, 0).is_err()
     {
         let summary: Vec<String> = report
             .violations
@@ -580,4 +535,3 @@ pub fn run_lean_core_uniqueness_cli(repo_root: &Path, args: &[String]) -> Result
     }
     Ok(())
 }
-

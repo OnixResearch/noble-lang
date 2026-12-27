@@ -231,25 +231,7 @@ fn validate_safe_rel_path(rel: &str) -> Result<&Path, String> {
 }
 
 fn collect_rs_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("failed reading directory {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|e| format!("failed reading entry in {}: {e}", dir.display()))?;
-        let path = entry.path();
-        let ft = entry
-            .file_type()
-            .map_err(|e| format!("failed reading file type for {}: {e}", path.display()))?;
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_dir() {
-            collect_rs_files_recursive(&path, out)?;
-        } else if ft.is_file() && path.extension().and_then(|s| s.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-    Ok(())
+    crate::collect_files_with_ext(dir, "rs", true, out)
 }
 
 /// Collect all `.rs` files under `crates/*/src`, `tools/*/src`, and `xtask/src`.
@@ -435,7 +417,11 @@ fn strip_outer_parens(mut tokens: &[FlatTok]) -> &[FlatTok] {
     tokens
 }
 
-fn split_top_level_binary_op(tokens: &[FlatTok], c1: char, c2: char) -> Option<(&[FlatTok], &[FlatTok])> {
+fn split_top_level_binary_op(
+    tokens: &[FlatTok],
+    c1: char,
+    c2: char,
+) -> Option<(&[FlatTok], &[FlatTok])> {
     for i in 0..tokens.len().saturating_sub(1) {
         if matches!(tokens[i], FlatTok::Punct(a) if a == c1)
             && matches!(tokens[i + 1], FlatTok::Punct(b) if b == c2)
@@ -566,8 +552,12 @@ fn stream_has_nontrivial_assertion(stream: TokenStream) -> bool {
                             }
                         }
                     }
-                    "assert_by" | "assert_by_compute" | "assert_by_nonlinear"
-                    | "assert_forall_by" | "assert_bit_vector" | "assert_nonlinear_by" => {
+                    "assert_by"
+                    | "assert_by_compute"
+                    | "assert_by_nonlinear"
+                    | "assert_forall_by"
+                    | "assert_bit_vector"
+                    | "assert_nonlinear_by" => {
                         if let Some(TokenTree::Group(g)) = tts.get(i + 1) {
                             let inner = flatten_tokens(g.stream());
                             if !inner.is_empty() && !is_trivially_true_expr(&inner) {
@@ -719,7 +709,9 @@ fn attrs_is_cfg_test(attrs: &[Attribute]) -> bool {
     false
 }
 
-fn extract_verus_spec_clauses_from_attrs(attrs: &[Attribute]) -> (Vec<Vec<FlatTok>>, Vec<Vec<FlatTok>>) {
+fn extract_verus_spec_clauses_from_attrs(
+    attrs: &[Attribute],
+) -> (Vec<Vec<FlatTok>>, Vec<Vec<FlatTok>>) {
     let mut reqs = Vec::new();
     let mut enss = Vec::new();
     for attr in attrs {
@@ -859,14 +851,17 @@ fn extract_fns_from_verus_macro_tokens(
                             i += 1;
                             if let Some(TokenTree::Ident(fn_id)) = tts.get(i) {
                                 let fn_raw = fn_id.to_string();
-                                let fn_name = fn_raw.strip_prefix("r#").unwrap_or(&fn_raw).to_string();
+                                let fn_name =
+                                    fn_raw.strip_prefix("r#").unwrap_or(&fn_raw).to_string();
                                 i += 1;
                                 // Collect header tokens up to the body `{ ... }` or `;`
                                 let mut header_ts = TokenStream::new();
                                 let mut body_stream = TokenStream::new();
                                 while i < len {
                                     match &tts[i] {
-                                        TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
+                                        TokenTree::Group(g)
+                                            if g.delimiter() == Delimiter::Brace =>
+                                        {
                                             body_stream = g.stream();
                                             i += 1;
                                             break;
@@ -883,18 +878,22 @@ fn extract_fns_from_verus_macro_tokens(
                                 }
                                 let header_flat = flatten_tokens(header_ts.clone());
                                 let returns_unit = verus_header_returns_unit(&header_flat);
-                                let (mut reqs, mut enss) = parse_verus_clauses_from_flat(&header_flat);
+                                let (mut reqs, mut enss) =
+                                    parse_verus_clauses_from_flat(&header_flat);
                                 reqs.extend(attr_reqs);
                                 enss.extend(attr_enss);
 
                                 let mut referenced_idents = BTreeSet::new();
                                 collect_idents_from_stream(header_ts, &mut referenced_idents);
-                                collect_idents_from_stream(body_stream.clone(), &mut referenced_idents);
+                                collect_idents_from_stream(
+                                    body_stream.clone(),
+                                    &mut referenced_idents,
+                                );
                                 let body_has_nontrivial_assert =
                                     stream_has_nontrivial_assertion(body_stream);
 
-                                let qualified_name = enclosing_type
-                                    .map(|ty_name| format!("{ty_name}::{fn_name}"));
+                                let qualified_name =
+                                    enclosing_type.map(|ty_name| format!("{ty_name}::{fn_name}"));
                                 out.push(ExtractedVerusFn {
                                     name: fn_name,
                                     qualified_name,
@@ -975,11 +974,7 @@ fn extract_fns_from_verus_macro_tokens(
     }
 }
 
-fn extract_fns_from_items(
-    items: &[Item],
-    enclosing_ghost: bool,
-    out: &mut Vec<ExtractedVerusFn>,
-) {
+fn extract_fns_from_items(items: &[Item], enclosing_ghost: bool, out: &mut Vec<ExtractedVerusFn>) {
     for item in items {
         match item {
             Item::Fn(item_fn) => {
@@ -1036,8 +1031,7 @@ fn extract_fns_from_items(
                         let body_has_nontrivial_assert =
                             stream_has_nontrivial_assertion(body_stream);
                         let fn_name = m.sig.ident.to_string();
-                        let qualified_name =
-                            ty_name.as_ref().map(|t| format!("{t}::{fn_name}"));
+                        let qualified_name = ty_name.as_ref().map(|t| format!("{t}::{fn_name}"));
                         out.push(ExtractedVerusFn {
                             name: fn_name,
                             qualified_name,
@@ -1058,8 +1052,7 @@ fn extract_fns_from_items(
                     continue;
                 }
                 if let Some((_, mod_items)) = &item_mod.content {
-                    let mod_ghost =
-                        enclosing_ghost || attrs_has_verus_keep_ghost(&item_mod.attrs);
+                    let mod_ghost = enclosing_ghost || attrs_has_verus_keep_ghost(&item_mod.attrs);
                     extract_fns_from_items(mod_items, mod_ghost, out);
                 }
             }
@@ -1133,7 +1126,8 @@ pub fn is_verified_verus_witness_in_file(rel_path: &str, content: &str, fn_name:
     let Some(f) = find_extracted_fn(&fns, fn_name) else {
         return false;
     };
-    let is_dedicated_verus_witness_file = (rel_path.starts_with("crates/noble-pcc-core/src/unit_proofs_")
+    let is_dedicated_verus_witness_file = (rel_path
+        .starts_with("crates/noble-pcc-core/src/unit_proofs_")
         || rel_path.starts_with("crates/noble-verified-cores/src/"))
         && content.contains("verus!");
     if !(f.is_proof_fn || f.is_verus_ghost_gated || is_dedicated_verus_witness_file) {
@@ -1145,10 +1139,7 @@ pub fn is_verified_verus_witness_in_file(rel_path: &str, content: &str, fn_name:
     {
         return false;
     }
-    let has_nontrivial_ensures = f
-        .ensures_clauses
-        .iter()
-        .any(|c| !is_trivially_true_expr(c));
+    let has_nontrivial_ensures = f.ensures_clauses.iter().any(|c| !is_trivially_true_expr(c));
     let (_, transitive_assert) = collect_intra_file_witness_closure(f, &fns);
     has_nontrivial_ensures || transitive_assert
 }
@@ -1209,9 +1200,7 @@ fn is_const_expr(expr: &Expr) -> bool {
                 && r.end.as_deref().is_none_or(is_const_expr)
         }
         Expr::Path(ep) => path_is_const_or_unit_variant(&ep.path),
-        Expr::Struct(st) => {
-            st.rest.is_none() && st.fields.iter().all(|f| is_const_expr(&f.expr))
-        }
+        Expr::Struct(st) => st.rest.is_none() && st.fields.iter().all(|f| is_const_expr(&f.expr)),
         Expr::Call(call) => {
             let is_ctor = match call.func.as_ref() {
                 Expr::Path(ep) => ep.path.segments.last().is_some_and(|seg| {
@@ -1685,238 +1674,175 @@ impl ProdCallCollector {
                 }
             }
             Expr::Try(t) => {
-                if attrs_is_cfg_test(&t.attrs) {
-                    return;
-                }
                 // `?` enforces `Err` / `None` in fail-closed control flow!
-                self.walk_expr(&t.expr, true, in_debug_assert);
+                if !attrs_is_cfg_test(&t.attrs) {
+                    self.walk_expr(&t.expr, true, in_debug_assert);
+                }
             }
             Expr::Macro(em) => {
-                if attrs_is_cfg_test(&em.attrs) {
-                    return;
+                if !attrs_is_cfg_test(&em.attrs) {
+                    self.walk_macro(&em.mac, value_used, in_debug_assert);
                 }
-                self.walk_macro(&em.mac, value_used, in_debug_assert);
             }
-            Expr::Block(b) => {
-                if attrs_is_cfg_test(&b.attrs) {
-                    return;
+            Expr::Block(_)
+            | Expr::Unsafe(_)
+            | Expr::Async(_)
+            | Expr::TryBlock(_)
+            | Expr::Const(_) => {
+                let (attrs, block) = match expr {
+                    Expr::Block(b) => (&b.attrs, &b.block),
+                    Expr::Unsafe(u) => (&u.attrs, &u.block),
+                    Expr::Async(a) => (&a.attrs, &a.block),
+                    Expr::TryBlock(tb) => (&tb.attrs, &tb.block),
+                    Expr::Const(c) => (&c.attrs, &c.block),
+                    _ => return,
+                };
+                if !attrs_is_cfg_test(attrs) {
+                    self.walk_block(block, value_used, in_debug_assert);
                 }
-                self.walk_block(&b.block, value_used, in_debug_assert);
-            }
-            Expr::Unsafe(u) => {
-                if attrs_is_cfg_test(&u.attrs) {
-                    return;
-                }
-                self.walk_block(&u.block, value_used, in_debug_assert);
-            }
-            Expr::Async(a) => {
-                if attrs_is_cfg_test(&a.attrs) {
-                    return;
-                }
-                self.walk_block(&a.block, value_used, in_debug_assert);
-            }
-            Expr::TryBlock(tb) => {
-                if attrs_is_cfg_test(&tb.attrs) {
-                    return;
-                }
-                self.walk_block(&tb.block, value_used, in_debug_assert);
             }
             Expr::If(eif) => {
-                if attrs_is_cfg_test(&eif.attrs) {
-                    return;
-                }
-                self.walk_expr(&eif.cond, true, in_debug_assert);
-                self.walk_block(&eif.then_branch, value_used, in_debug_assert);
-                if let Some((_, else_expr)) = &eif.else_branch {
-                    self.walk_expr(else_expr, value_used, in_debug_assert);
+                if !attrs_is_cfg_test(&eif.attrs) {
+                    self.walk_expr(&eif.cond, true, in_debug_assert);
+                    self.walk_block(&eif.then_branch, value_used, in_debug_assert);
+                    if let Some((_, else_expr)) = &eif.else_branch {
+                        self.walk_expr(else_expr, value_used, in_debug_assert);
+                    }
                 }
             }
             Expr::Let(elet) => {
-                if attrs_is_cfg_test(&elet.attrs) {
-                    return;
+                if !attrs_is_cfg_test(&elet.attrs) {
+                    let scrutinee_used = !pat_is_wildcard(&elet.pat);
+                    self.walk_expr(&elet.expr, scrutinee_used, in_debug_assert);
                 }
-                let scrutinee_used = !pat_is_wildcard(&elet.pat);
-                self.walk_expr(&elet.expr, scrutinee_used, in_debug_assert);
             }
             Expr::Match(m) => {
-                if attrs_is_cfg_test(&m.attrs) {
-                    return;
-                }
-                let ignores_scrutinee =
-                    m.arms.len() == 1 && pat_is_wildcard(&m.arms[0].pat);
-                self.walk_expr(&m.expr, !ignores_scrutinee, in_debug_assert);
-                for arm in &m.arms {
-                    if attrs_is_cfg_test(&arm.attrs) {
-                        continue;
+                if !attrs_is_cfg_test(&m.attrs) {
+                    let ignores_scrutinee = m.arms.len() == 1 && pat_is_wildcard(&m.arms[0].pat);
+                    self.walk_expr(&m.expr, !ignores_scrutinee, in_debug_assert);
+                    for arm in &m.arms {
+                        if !attrs_is_cfg_test(&arm.attrs) {
+                            self.walk_expr(&arm.body, value_used, in_debug_assert);
+                        }
                     }
-                    self.walk_expr(&arm.body, value_used, in_debug_assert);
                 }
             }
             Expr::While(w) => {
-                if attrs_is_cfg_test(&w.attrs) {
-                    return;
+                if !attrs_is_cfg_test(&w.attrs) {
+                    self.walk_expr(&w.cond, true, in_debug_assert);
+                    self.walk_block(&w.body, false, in_debug_assert);
                 }
-                self.walk_expr(&w.cond, true, in_debug_assert);
-                self.walk_block(&w.body, false, in_debug_assert);
             }
             Expr::ForLoop(fl) => {
-                if attrs_is_cfg_test(&fl.attrs) {
-                    return;
+                if !attrs_is_cfg_test(&fl.attrs) {
+                    self.walk_expr(&fl.expr, true, in_debug_assert);
+                    self.walk_block(&fl.body, false, in_debug_assert);
                 }
-                self.walk_expr(&fl.expr, true, in_debug_assert);
-                self.walk_block(&fl.body, false, in_debug_assert);
             }
             Expr::Loop(lp) => {
-                if attrs_is_cfg_test(&lp.attrs) {
-                    return;
-                }
-                self.walk_block(&lp.body, false, in_debug_assert);
-            }
-            Expr::Return(ret) => {
-                if attrs_is_cfg_test(&ret.attrs) {
-                    return;
-                }
-                if let Some(e) = &ret.expr {
-                    self.walk_expr(e, true, in_debug_assert);
+                if !attrs_is_cfg_test(&lp.attrs) {
+                    self.walk_block(&lp.body, false, in_debug_assert);
                 }
             }
-            Expr::Break(brk) => {
-                if attrs_is_cfg_test(&brk.attrs) {
-                    return;
-                }
-                if let Some(e) = &brk.expr {
-                    self.walk_expr(e, true, in_debug_assert);
+            Expr::Return(_) | Expr::Break(_) | Expr::Yield(_) => {
+                let (attrs, opt_e) = match expr {
+                    Expr::Return(r) => (&r.attrs, r.expr.as_deref()),
+                    Expr::Break(b) => (&b.attrs, b.expr.as_deref()),
+                    Expr::Yield(y) => (&y.attrs, y.expr.as_deref()),
+                    _ => return,
+                };
+                if !attrs_is_cfg_test(attrs) {
+                    if let Some(e) = opt_e {
+                        self.walk_expr(e, true, in_debug_assert);
+                    }
                 }
             }
             Expr::Closure(cl) => {
-                if attrs_is_cfg_test(&cl.attrs) {
-                    return;
+                if !attrs_is_cfg_test(&cl.attrs) {
+                    self.walk_expr(&cl.body, true, in_debug_assert);
                 }
-                self.walk_expr(&cl.body, true, in_debug_assert);
             }
-            Expr::Paren(p) => {
-                if attrs_is_cfg_test(&p.attrs) {
-                    return;
+            Expr::Paren(_)
+            | Expr::Group(_)
+            | Expr::Cast(_)
+            | Expr::Unary(_)
+            | Expr::Reference(_)
+            | Expr::Field(_)
+            | Expr::Await(_) => {
+                let (attrs, inner) = match expr {
+                    Expr::Paren(p) => (&p.attrs, &*p.expr),
+                    Expr::Group(g) => (&g.attrs, &*g.expr),
+                    Expr::Cast(c) => (&c.attrs, &*c.expr),
+                    Expr::Unary(u) => (&u.attrs, &*u.expr),
+                    Expr::Reference(r) => (&r.attrs, &*r.expr),
+                    Expr::Field(f) => (&f.attrs, &*f.base),
+                    Expr::Await(a) => (&a.attrs, &*a.base),
+                    _ => return,
+                };
+                if !attrs_is_cfg_test(attrs) {
+                    self.walk_expr(inner, value_used, in_debug_assert);
                 }
-                self.walk_expr(&p.expr, value_used, in_debug_assert);
-            }
-            Expr::Group(g) => {
-                if attrs_is_cfg_test(&g.attrs) {
-                    return;
-                }
-                self.walk_expr(&g.expr, value_used, in_debug_assert);
-            }
-            Expr::Cast(c) => {
-                if attrs_is_cfg_test(&c.attrs) {
-                    return;
-                }
-                self.walk_expr(&c.expr, value_used, in_debug_assert);
-            }
-            Expr::Unary(u) => {
-                if attrs_is_cfg_test(&u.attrs) {
-                    return;
-                }
-                self.walk_expr(&u.expr, value_used, in_debug_assert);
-            }
-            Expr::Reference(r) => {
-                if attrs_is_cfg_test(&r.attrs) {
-                    return;
-                }
-                self.walk_expr(&r.expr, value_used, in_debug_assert);
             }
             Expr::Binary(b) => {
-                if attrs_is_cfg_test(&b.attrs) {
-                    return;
+                if !attrs_is_cfg_test(&b.attrs) {
+                    self.walk_expr(&b.left, value_used, in_debug_assert);
+                    self.walk_expr(&b.right, value_used, in_debug_assert);
                 }
-                self.walk_expr(&b.left, value_used, in_debug_assert);
-                self.walk_expr(&b.right, value_used, in_debug_assert);
             }
             Expr::Assign(a) => {
-                if attrs_is_cfg_test(&a.attrs) {
-                    return;
+                if !attrs_is_cfg_test(&a.attrs) {
+                    self.walk_expr(&a.left, true, in_debug_assert);
+                    self.walk_expr(&a.right, true, in_debug_assert);
                 }
-                self.walk_expr(&a.left, true, in_debug_assert);
-                self.walk_expr(&a.right, true, in_debug_assert);
-            }
-            Expr::Field(f) => {
-                if attrs_is_cfg_test(&f.attrs) {
-                    return;
-                }
-                self.walk_expr(&f.base, value_used, in_debug_assert);
             }
             Expr::Index(idx) => {
-                if attrs_is_cfg_test(&idx.attrs) {
-                    return;
+                if !attrs_is_cfg_test(&idx.attrs) {
+                    self.walk_expr(&idx.expr, value_used, in_debug_assert);
+                    self.walk_expr(&idx.index, true, in_debug_assert);
                 }
-                self.walk_expr(&idx.expr, value_used, in_debug_assert);
-                self.walk_expr(&idx.index, true, in_debug_assert);
             }
-            Expr::Await(aw) => {
-                if attrs_is_cfg_test(&aw.attrs) {
-                    return;
-                }
-                self.walk_expr(&aw.base, value_used, in_debug_assert);
-            }
-            Expr::Array(a) => {
-                if attrs_is_cfg_test(&a.attrs) {
-                    return;
-                }
-                for elem in &a.elems {
-                    self.walk_expr(elem, value_used, in_debug_assert);
+            Expr::Array(_) | Expr::Tuple(_) => {
+                let (attrs, elems) = match expr {
+                    Expr::Array(a) => (&a.attrs, &a.elems),
+                    Expr::Tuple(t) => (&t.attrs, &t.elems),
+                    _ => return,
+                };
+                if !attrs_is_cfg_test(attrs) {
+                    for elem in elems {
+                        self.walk_expr(elem, value_used, in_debug_assert);
+                    }
                 }
             }
             Expr::Repeat(r) => {
-                if attrs_is_cfg_test(&r.attrs) {
-                    return;
-                }
-                self.walk_expr(&r.expr, value_used, in_debug_assert);
-                self.walk_expr(&r.len, true, in_debug_assert);
-            }
-            Expr::Tuple(t) => {
-                if attrs_is_cfg_test(&t.attrs) {
-                    return;
-                }
-                for elem in &t.elems {
-                    self.walk_expr(elem, value_used, in_debug_assert);
+                if !attrs_is_cfg_test(&r.attrs) {
+                    self.walk_expr(&r.expr, value_used, in_debug_assert);
+                    self.walk_expr(&r.len, true, in_debug_assert);
                 }
             }
             Expr::Struct(st) => {
-                if attrs_is_cfg_test(&st.attrs) {
-                    return;
-                }
-                for field in &st.fields {
-                    self.walk_expr(&field.expr, value_used, in_debug_assert);
-                }
-                if let Some(rest) = &st.rest {
-                    self.walk_expr(rest, value_used, in_debug_assert);
+                if !attrs_is_cfg_test(&st.attrs) {
+                    for field in &st.fields {
+                        self.walk_expr(&field.expr, value_used, in_debug_assert);
+                    }
+                    if let Some(rest) = &st.rest {
+                        self.walk_expr(rest, value_used, in_debug_assert);
+                    }
                 }
             }
             Expr::Range(r) => {
-                if attrs_is_cfg_test(&r.attrs) {
-                    return;
-                }
-                if let Some(start) = &r.start {
-                    self.walk_expr(start, value_used, in_debug_assert);
-                }
-                if let Some(end) = &r.end {
-                    self.walk_expr(end, value_used, in_debug_assert);
-                }
-            }
-            Expr::Yield(y) => {
-                if attrs_is_cfg_test(&y.attrs) {
-                    return;
-                }
-                if let Some(e) = &y.expr {
-                    self.walk_expr(e, true, in_debug_assert);
+                if !attrs_is_cfg_test(&r.attrs) {
+                    if let Some(start) = &r.start {
+                        self.walk_expr(start, value_used, in_debug_assert);
+                    }
+                    if let Some(end) = &r.end {
+                        self.walk_expr(end, value_used, in_debug_assert);
+                    }
                 }
             }
-            Expr::Const(c) => {
-                if attrs_is_cfg_test(&c.attrs) {
-                    return;
-                }
-                self.walk_block(&c.block, value_used, in_debug_assert);
-            }
-            Expr::Continue(_) | Expr::Infer(_) | Expr::Lit(_) | Expr::Path(_)
+            Expr::Continue(_)
+            | Expr::Infer(_)
+            | Expr::Lit(_)
+            | Expr::Path(_)
             | Expr::Verbatim(_) => {}
             _ => {}
         }
@@ -1972,61 +1898,6 @@ fn find_integration_test_body_idents(
 // ============================================================================
 // Pillar E: Lean Proof Anti-Cheat & Non-Trivial Theorem Verifier
 // ============================================================================
-
-fn strip_lean_comments_and_strings(src: &str) -> String {
-    let chars: Vec<char> = src.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0usize;
-    while i < n {
-        if chars[i] == '-' && i + 1 < n && chars[i + 1] == '-' {
-            while i < n && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if chars[i] == '/' && i + 1 < n && chars[i + 1] == '-' {
-            let mut depth = 1usize;
-            i += 2;
-            while i < n && depth > 0 {
-                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '-' {
-                    depth += 1;
-                    i += 2;
-                } else if chars[i] == '-' && i + 1 < n && chars[i + 1] == '/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if chars[i] == '\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if chars[i] == '"' {
-            out.push(' ');
-            i += 1;
-            while i < n {
-                if chars[i] == '\\' && i + 1 < n {
-                    i += 2;
-                } else if chars[i] == '"' {
-                    i += 1;
-                    break;
-                } else {
-                    if chars[i] == '\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
 
 fn is_lean_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -2251,6 +2122,110 @@ fn collect_intra_file_witness_closure(
     (idents, has_assert)
 }
 
+fn push_finding(
+    findings: &mut Vec<ProofAttachmentFinding>,
+    code: &str,
+    path: &str,
+    detail: String,
+) {
+    findings.push(ProofAttachmentFinding {
+        code: code.to_string(),
+        path: path.to_string(),
+        detail,
+    });
+}
+
+fn validate_verus_entry_path(
+    rel: &str,
+    field_name: &str,
+    verus_crates: &[String],
+    entry_label: &str,
+    findings: &mut Vec<ProofAttachmentFinding>,
+) -> bool {
+    if let Err(err) = validate_safe_rel_path(rel) {
+        push_finding(
+            findings,
+            "E_PROOF_UNATTACHED",
+            rel,
+            format!("{entry_label}: {err}"),
+        );
+        return false;
+    }
+    if !path_is_inside_verus_crates(rel, verus_crates) {
+        push_finding(
+            findings,
+            "E_PROOF_UNATTACHED",
+            rel,
+            format!("{entry_label}: {field_name} `{rel}` is outside declared `verus_crates`"),
+        );
+        return false;
+    }
+    true
+}
+
+fn ensure_verus_file_cached(
+    repo_root: &Path,
+    rel: &str,
+    field_name: &str,
+    entry_label: &str,
+    verus_fn_cache: &mut BTreeMap<String, Vec<ExtractedVerusFn>>,
+    findings: &mut Vec<ProofAttachmentFinding>,
+) -> bool {
+    if verus_fn_cache.contains_key(rel) {
+        return true;
+    }
+    let abs = repo_root.join(rel);
+    let src = match fs::read_to_string(&abs) {
+        Ok(s) => s,
+        Err(e) => {
+            push_finding(
+                findings,
+                "E_PROOF_UNATTACHED",
+                rel,
+                format!("{entry_label}: failed reading {field_name} `{rel}`: {e}"),
+            );
+            return false;
+        }
+    };
+    match extract_verus_file_fns(rel, &src) {
+        Ok(fns) => {
+            verus_fn_cache.insert(rel.to_string(), fns);
+            true
+        }
+        Err(e) => {
+            push_finding(
+                findings,
+                "E_PROOF_RUST_PARSE_ERROR",
+                rel,
+                format!("{entry_label}: {e}"),
+            );
+            false
+        }
+    }
+}
+
+fn check_vacuous_requires(
+    rec: &ExtractedVerusFn,
+    kind_label: &str,
+    fn_name: &str,
+    path: &str,
+    entry_label: &str,
+    findings: &mut Vec<ProofAttachmentFinding>,
+) {
+    if rec
+        .requires_clauses
+        .iter()
+        .any(|c| is_trivially_false_expr(c))
+    {
+        push_finding(
+            findings,
+            "E_PROOF_VACUOUS_SPEC",
+            path,
+            format!("{entry_label}: {kind_label} `{fn_name}` has vacuous `requires false` clause"),
+        );
+    }
+}
+
 fn verify_verus_attachment_for_entry(
     repo_root: &Path,
     verus_crates: &[String],
@@ -2266,146 +2241,81 @@ fn verify_verus_attachment_for_entry(
     findings: &mut Vec<ProofAttachmentFinding>,
 ) {
     let Some(vf) = verus_file_opt.as_deref() else {
-        findings.push(ProofAttachmentFinding {
-            code: "E_PROOF_UNATTACHED".to_string(),
-            path: entry_label.to_string(),
-            detail: "missing `verus_file` for Verus-backed ledger entry".to_string(),
-        });
+        push_finding(
+            findings,
+            "E_PROOF_UNATTACHED",
+            entry_label,
+            "missing `verus_file` for Verus-backed ledger entry".to_string(),
+        );
         return;
     };
-    if let Err(err) = validate_safe_rel_path(vf) {
-        findings.push(ProofAttachmentFinding {
-            code: "E_PROOF_UNATTACHED".to_string(),
-            path: vf.to_string(),
-            detail: format!("{entry_label}: {err}"),
-        });
-        return;
-    }
-    if !path_is_inside_verus_crates(vf, verus_crates) {
-        findings.push(ProofAttachmentFinding {
-            code: "E_PROOF_UNATTACHED".to_string(),
-            path: vf.to_string(),
-            detail: format!(
-                "{entry_label}: verus_file `{vf}` is outside declared `verus_crates`"
-            ),
-        });
+    if !validate_verus_entry_path(vf, "verus_file", verus_crates, entry_label, findings) {
         return;
     }
 
     let wf = verus_witness_file_opt.as_deref().unwrap_or(vf);
-    if let Err(err) = validate_safe_rel_path(wf) {
-        findings.push(ProofAttachmentFinding {
-            code: "E_PROOF_UNATTACHED".to_string(),
-            path: wf.to_string(),
-            detail: format!("{entry_label}: {err}"),
-        });
-        return;
-    }
-    if !path_is_inside_verus_crates(wf, verus_crates) {
-        findings.push(ProofAttachmentFinding {
-            code: "E_PROOF_UNATTACHED".to_string(),
-            path: wf.to_string(),
-            detail: format!(
-                "{entry_label}: verus_witness_file `{wf}` is outside declared `verus_crates`"
-            ),
-        });
+    if !validate_verus_entry_path(
+        wf,
+        "verus_witness_file",
+        verus_crates,
+        entry_label,
+        findings,
+    ) {
         return;
     }
 
     if verus_prod_fns.is_empty() {
-        findings.push(ProofAttachmentFinding {
-            code: "E_PROOF_UNATTACHED".to_string(),
-            path: vf.to_string(),
-            detail: format!("{entry_label}: `verus_prod_fns` must be non-empty"),
-        });
+        push_finding(
+            findings,
+            "E_PROOF_UNATTACHED",
+            vf,
+            format!("{entry_label}: `verus_prod_fns` must be non-empty"),
+        );
         return;
     }
     if verus_witness_fns.is_empty() {
-        findings.push(ProofAttachmentFinding {
-            code: "E_PROOF_UNATTACHED".to_string(),
-            path: wf.to_string(),
-            detail: format!("{entry_label}: `verus_witness_fns` must be non-empty"),
-        });
+        push_finding(
+            findings,
+            "E_PROOF_UNATTACHED",
+            wf,
+            format!("{entry_label}: `verus_witness_fns` must be non-empty"),
+        );
         return;
     }
 
-    // Load and parse `verus_file`
-    if !verus_fn_cache.contains_key(vf) {
-        let abs = repo_root.join(vf);
-        let src = match fs::read_to_string(&abs) {
-            Ok(s) => s,
-            Err(e) => {
-                findings.push(ProofAttachmentFinding {
-                    code: "E_PROOF_UNATTACHED".to_string(),
-                    path: vf.to_string(),
-                    detail: format!("{entry_label}: failed reading verus_file `{vf}`: {e}"),
-                });
-                return;
-            }
-        };
-        match extract_verus_file_fns(vf, &src) {
-            Ok(fns) => {
-                verus_fn_cache.insert(vf.to_string(), fns);
-            }
-            Err(e) => {
-                findings.push(ProofAttachmentFinding {
-                    code: "E_PROOF_RUST_PARSE_ERROR".to_string(),
-                    path: vf.to_string(),
-                    detail: format!("{entry_label}: {e}"),
-                });
-                return;
-            }
-        }
+    if !ensure_verus_file_cached(
+        repo_root,
+        vf,
+        "verus_file",
+        entry_label,
+        verus_fn_cache,
+        findings,
+    ) {
+        return;
+    }
+    if wf != vf
+        && !ensure_verus_file_cached(
+            repo_root,
+            wf,
+            "verus_witness_file",
+            entry_label,
+            verus_fn_cache,
+            findings,
+        )
+    {
+        return;
     }
 
-    // Load and parse `verus_witness_file` if distinct
-    if wf != vf && !verus_fn_cache.contains_key(wf) {
-        let abs = repo_root.join(wf);
-        let src = match fs::read_to_string(&abs) {
-            Ok(s) => s,
-            Err(e) => {
-                findings.push(ProofAttachmentFinding {
-                    code: "E_PROOF_UNATTACHED".to_string(),
-                    path: wf.to_string(),
-                    detail: format!(
-                        "{entry_label}: failed reading verus_witness_file `{wf}`: {e}"
-                    ),
-                });
-                return;
-            }
-        };
-        match extract_verus_file_fns(wf, &src) {
-            Ok(fns) => {
-                verus_fn_cache.insert(wf.to_string(), fns);
-            }
-            Err(e) => {
-                findings.push(ProofAttachmentFinding {
-                    code: "E_PROOF_RUST_PARSE_ERROR".to_string(),
-                    path: wf.to_string(),
-                    detail: format!("{entry_label}: {e}"),
-                });
-                return;
-            }
-        }
-    }
-
-    let prod_file_fns = match verus_fn_cache.get(vf) {
-        Some(v) => v.clone(),
-        None => return,
+    let Some(prod_file_fns) = verus_fn_cache.get(vf).cloned() else {
+        return;
     };
-    let witness_file_fns = match verus_fn_cache.get(wf) {
-        Some(v) => v.clone(),
-        None => return,
+    let Some(witness_file_fns) = verus_fn_cache.get(wf).cloned() else {
+        return;
     };
 
     // 1. Verify every prod fn exists and has a non-empty, non-vacuous spec
     let mut target_symbols = BTreeSet::new();
-    for f in &prod_file_fns {
-        if f.is_spec_fn || f.name.starts_with("spec_") {
-            target_symbols.insert(f.name.clone());
-        }
-    }
-    for f in &witness_file_fns {
+    for f in prod_file_fns.iter().chain(witness_file_fns.iter()) {
         if f.is_spec_fn || f.name.starts_with("spec_") {
             target_symbols.insert(f.name.clone());
         }
@@ -2422,48 +2332,46 @@ fn verify_verus_attachment_for_entry(
         prod_short_names.insert(short.to_string());
 
         let Some(rec) = find_extracted_fn(&prod_file_fns, prod_fn_name) else {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_UNATTACHED".to_string(),
-                path: vf.to_string(),
-                detail: format!(
-                    "{entry_label}: verus_prod_fn `{prod_fn_name}` not found in `{vf}`"
-                ),
-            });
+            push_finding(
+                findings,
+                "E_PROOF_UNATTACHED",
+                vf,
+                format!("{entry_label}: verus_prod_fn `{prod_fn_name}` not found in `{vf}`"),
+            );
             continue;
         };
         if rec.returns_unit {
             unit_return_prod_names.insert(short.to_string());
         }
 
-        if rec
-            .requires_clauses
-            .iter()
-            .any(|c| is_trivially_false_expr(c))
-        {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_VACUOUS_SPEC".to_string(),
-                path: vf.to_string(),
-                detail: format!(
-                    "{entry_label}: verus_prod_fn `{prod_fn_name}` has vacuous `requires false` clause"
-                ),
-            });
-        }
+        check_vacuous_requires(
+            rec,
+            "verus_prod_fn",
+            prod_fn_name,
+            vf,
+            entry_label,
+            findings,
+        );
         if rec.ensures_clauses.is_empty() {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_VACUOUS_SPEC".to_string(),
-                path: vf.to_string(),
-                detail: format!(
+            push_finding(
+                findings,
+                "E_PROOF_VACUOUS_SPEC",
+                vf,
+                format!(
                     "{entry_label}: verus_prod_fn `{prod_fn_name}` missing non-empty `ensures` clause"
                 ),
-            });
-        } else if rec.ensures_clauses.iter().all(|c| is_trivially_true_expr(c)) {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_VACUOUS_SPEC".to_string(),
-                path: vf.to_string(),
-                detail: format!(
-                    "{entry_label}: verus_prod_fn `{prod_fn_name}` has vacuous `ensures true` clause"
-                ),
-            });
+            );
+        } else if rec
+            .ensures_clauses
+            .iter()
+            .all(|c| is_trivially_true_expr(c))
+        {
+            push_finding(
+                findings,
+                "E_PROOF_VACUOUS_SPEC",
+                vf,
+                format!("{entry_label}: verus_prod_fn `{prod_fn_name}` has vacuous `ensures true` clause"),
+            );
         }
     }
 
@@ -2474,39 +2382,34 @@ fn verify_verus_attachment_for_entry(
     let witness_file_is_ghost_mod = is_ghost_gated_module_file(repo_root, wf);
     for witness_name in verus_witness_fns {
         let Some(rec) = find_extracted_fn(&witness_file_fns, witness_name) else {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_UNATTACHED".to_string(),
-                path: wf.to_string(),
-                detail: format!(
-                    "{entry_label}: verus_witness_fn `{witness_name}` not found in `{wf}`"
-                ),
-            });
+            push_finding(
+                findings,
+                "E_PROOF_UNATTACHED",
+                wf,
+                format!("{entry_label}: verus_witness_fn `{witness_name}` not found in `{wf}`"),
+            );
             continue;
         };
 
         if !(rec.is_proof_fn || rec.is_verus_ghost_gated || witness_file_is_ghost_mod) {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_UNATTACHED".to_string(),
-                path: wf.to_string(),
-                detail: format!(
+            push_finding(
+                findings,
+                "E_PROOF_UNATTACHED",
+                wf,
+                format!(
                     "{entry_label}: verus_witness_fn `{witness_name}` must be a `proof fn` or `#[cfg(verus_keep_ghost)]` witness function"
                 ),
-            });
+            );
         }
 
-        if rec
-            .requires_clauses
-            .iter()
-            .any(|c| is_trivially_false_expr(c))
-        {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_VACUOUS_SPEC".to_string(),
-                path: wf.to_string(),
-                detail: format!(
-                    "{entry_label}: verus_witness_fn `{witness_name}` has vacuous `requires false` clause"
-                ),
-            });
-        }
+        check_vacuous_requires(
+            rec,
+            "verus_witness_fn",
+            witness_name,
+            wf,
+            entry_label,
+            findings,
+        );
 
         let (transitive_idents, transitive_has_nontrivial_assert) =
             collect_intra_file_witness_closure(rec, &witness_file_fns);
@@ -2515,13 +2418,14 @@ fn verify_verus_attachment_for_entry(
             .iter()
             .any(|id| target_symbols.contains(id));
         if !refs_target {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_UNATTACHED".to_string(),
-                path: wf.to_string(),
-                detail: format!(
+            push_finding(
+                findings,
+                "E_PROOF_UNATTACHED",
+                wf,
+                format!(
                     "{entry_label}: verus_witness_fn `{witness_name}` does not reference any declared `verus_prod_fns` or module `spec_*` symbol"
                 ),
-            });
+            );
         }
 
         let has_nontrivial_ensures = rec
@@ -2530,54 +2434,57 @@ fn verify_verus_attachment_for_entry(
             .any(|c| !is_trivially_true_expr(c));
         let has_only_vacuous_ensures = !rec.ensures_clauses.is_empty() && !has_nontrivial_ensures;
         if has_only_vacuous_ensures && !transitive_has_nontrivial_assert {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_VACUOUS_SPEC".to_string(),
-                path: wf.to_string(),
-                detail: format!(
+            push_finding(
+                findings,
+                "E_PROOF_VACUOUS_SPEC",
+                wf,
+                format!(
                     "{entry_label}: verus_witness_fn `{witness_name}` has only vacuous `ensures true` and no non-trivial assertion"
                 ),
-            });
+            );
         } else if !has_nontrivial_ensures && !transitive_has_nontrivial_assert {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_UNATTACHED".to_string(),
-                path: wf.to_string(),
-                detail: format!(
+            push_finding(
+                findings,
+                "E_PROOF_UNATTACHED",
+                wf,
+                format!(
                     "{entry_label}: verus_witness_fn `{witness_name}` contains neither a non-trivial `ensures` clause nor a non-trivial `assert(...)`"
                 ),
-            });
+            );
         }
     }
 
     // 3. Verify production caller attachment (`E_PROOF_UNATTACHED_TO_PROD`)
     if require_prod_callers && prod_caller_files.is_empty() {
-        findings.push(ProofAttachmentFinding {
-            code: "E_PROOF_UNATTACHED_TO_PROD".to_string(),
-            path: vf.to_string(),
-            detail: format!(
-                "{entry_label}: `VerusCorePlusIoIntegration` requires non-empty `prod_caller_files`"
-            ),
-        });
+        push_finding(
+            findings,
+            "E_PROOF_UNATTACHED_TO_PROD",
+            vf,
+            format!("{entry_label}: `VerusCorePlusIoIntegration` requires non-empty `prod_caller_files`"),
+        );
     }
 
     for caller_rel in prod_caller_files {
         if let Err(err) = validate_safe_rel_path(caller_rel) {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_UNATTACHED_TO_PROD".to_string(),
-                path: caller_rel.clone(),
-                detail: format!("{entry_label}: {err}"),
-            });
+            push_finding(
+                findings,
+                "E_PROOF_UNATTACHED_TO_PROD",
+                caller_rel,
+                format!("{entry_label}: {err}"),
+            );
             continue;
         }
         let is_src_file = (caller_rel.contains("/src/") || caller_rel.starts_with("src/"))
             && caller_rel.ends_with(".rs");
         if !is_src_file {
-            findings.push(ProofAttachmentFinding {
-                code: "E_PROOF_UNATTACHED_TO_PROD".to_string(),
-                path: caller_rel.clone(),
-                detail: format!(
+            push_finding(
+                findings,
+                "E_PROOF_UNATTACHED_TO_PROD",
+                caller_rel,
+                format!(
                     "{entry_label}: prod_caller_file `{caller_rel}` must be a production `src/**/*.rs` file"
                 ),
-            });
+            );
             continue;
         }
         if !prod_caller_cache.contains_key(caller_rel) {
@@ -2594,7 +2501,10 @@ fn verify_verus_attachment_for_entry(
             Some(Ok(sites)) => sites,
             Some(Err(err)) => {
                 let (code, detail) = if let Some(msg) = err.strip_prefix("READ_ERR:") {
-                    ("E_PROOF_UNATTACHED_TO_PROD", format!("{entry_label}: {msg}"))
+                    (
+                        "E_PROOF_UNATTACHED_TO_PROD",
+                        format!("{entry_label}: {msg}"),
+                    )
                 } else {
                     ("E_PROOF_RUST_PARSE_ERROR", format!("{entry_label}: {err}"))
                 };
@@ -2676,8 +2586,12 @@ pub fn check_proof_attachment_with_ledger(
 ) -> Result<ProofAttachmentReport, String> {
     let ledger_display = rel_slash_path(repo_root, ledger_path)
         .unwrap_or_else(|_| ledger_path.display().to_string());
-    let ledger_raw = fs::read_to_string(ledger_path)
-        .map_err(|e| format!("failed reading proof-attachment ledger {}: {e}", ledger_path.display()))?;
+    let ledger_raw = fs::read_to_string(ledger_path).map_err(|e| {
+        format!(
+            "failed reading proof-attachment ledger {}: {e}",
+            ledger_path.display()
+        )
+    })?;
     let ledger: UnitTestProofLedger = serde_json::from_str(&ledger_raw).map_err(|e| {
         format!(
             "failed parsing proof-attachment ledger {}: {e}",
@@ -2698,9 +2612,7 @@ pub fn check_proof_attachment_with_ledger(
         findings.push(ProofAttachmentFinding {
             code: "E_PROOF_LEDGER_SCHEMA".to_string(),
             path: ledger_display.clone(),
-            detail: format!(
-                "expected schema `{UNIT_TEST_PROOF_LEDGER_SCHEMA}`, got `{schema}`"
-            ),
+            detail: format!("expected schema `{UNIT_TEST_PROOF_LEDGER_SCHEMA}`, got `{schema}`"),
         });
     }
 
@@ -2818,7 +2730,8 @@ pub fn check_proof_attachment_with_ledger(
     // (c) & (d) Non-Vacuity, Attachment, and Duplicate Entry Checks
     let mut seen_entries: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut verus_fn_cache: BTreeMap<String, Vec<ExtractedVerusFn>> = BTreeMap::new();
-    let mut prod_caller_cache: BTreeMap<String, Result<Vec<ProdCallSite>, String>> = BTreeMap::new();
+    let mut prod_caller_cache: BTreeMap<String, Result<Vec<ProdCallSite>, String>> =
+        BTreeMap::new();
     let mut ledger_entries_verified = 0usize;
 
     for entry in &entries {
@@ -2887,85 +2800,93 @@ pub fn check_proof_attachment_with_ledger(
             }
             ProofKind::LeanTripleKernel => {
                 let Some(lf) = lean_file.as_deref() else {
-                    findings.push(ProofAttachmentFinding {
-                        code: "E_PROOF_UNATTACHED".to_string(),
-                        path: ledger_display.clone(),
-                        detail: format!(
-                            "{entry_label}: `LeanTripleKernel` entry missing `lean_file`"
-                        ),
-                    });
+                    push_finding(
+                        &mut findings,
+                        "E_PROOF_UNATTACHED",
+                        &ledger_display,
+                        format!("{entry_label}: `LeanTripleKernel` entry missing `lean_file`"),
+                    );
                     continue;
                 };
                 if let Err(err) = validate_safe_rel_path(lf) {
-                    findings.push(ProofAttachmentFinding {
-                        code: "E_PROOF_UNATTACHED".to_string(),
-                        path: lf.to_string(),
-                        detail: format!("{entry_label}: {err}"),
-                    });
+                    push_finding(
+                        &mut findings,
+                        "E_PROOF_UNATTACHED",
+                        lf,
+                        format!("{entry_label}: {err}"),
+                    );
                     continue;
                 }
                 if !lf.starts_with("verification/gpu-lower/proofs/") || !lf.ends_with(".lean") {
-                    findings.push(ProofAttachmentFinding {
-                        code: "E_PROOF_UNATTACHED".to_string(),
-                        path: lf.to_string(),
-                        detail: format!(
+                    push_finding(
+                        &mut findings,
+                        "E_PROOF_UNATTACHED",
+                        lf,
+                        format!(
                             "{entry_label}: lean_file `{lf}` must live under `verification/gpu-lower/proofs/` and end with `.lean`"
                         ),
-                    });
+                    );
                     continue;
                 }
                 if lean_theorems.is_empty() {
-                    findings.push(ProofAttachmentFinding {
-                        code: "E_PROOF_UNATTACHED".to_string(),
-                        path: lf.to_string(),
-                        detail: format!(
+                    push_finding(
+                        &mut findings,
+                        "E_PROOF_UNATTACHED",
+                        lf,
+                        format!(
                             "{entry_label}: `LeanTripleKernel` entry requires non-empty `lean_theorems`"
                         ),
-                    });
+                    );
                     continue;
                 }
                 let abs = repo_root.join(lf);
                 let lean_src = match fs::read_to_string(&abs) {
                     Ok(s) => s,
                     Err(e) => {
-                        findings.push(ProofAttachmentFinding {
-                            code: "E_PROOF_UNATTACHED".to_string(),
-                            path: lf.to_string(),
-                            detail: format!("{entry_label}: failed reading `{lf}`: {e}"),
-                        });
+                        push_finding(
+                            &mut findings,
+                            "E_PROOF_UNATTACHED",
+                            lf,
+                            format!("{entry_label}: failed reading `{lf}`: {e}"),
+                        );
                         continue;
                     }
                 };
-                let cleaned = strip_lean_comments_and_strings(&lean_src);
+                let cleaned = crate::source_strip::strip_comments(
+                    &lean_src,
+                    crate::source_strip::CommentSyntax::Lean,
+                    crate::source_strip::StringMaskMode::MaskAll,
+                );
                 for bad in scan_lean_forbidden_words(&cleaned) {
-                    findings.push(ProofAttachmentFinding {
-                        code: "E_PROOF_CHEAT_DETECTED".to_string(),
-                        path: lf.to_string(),
-                        detail: format!(
-                            "{entry_label}: forbidden Lean cheat token `{bad}` in `{lf}`"
-                        ),
-                    });
+                    push_finding(
+                        &mut findings,
+                        "E_PROOF_CHEAT_DETECTED",
+                        lf,
+                        format!("{entry_label}: forbidden Lean cheat token `{bad}` in `{lf}`"),
+                    );
                 }
                 for thm in lean_theorems {
                     match check_lean_theorem_declaration(&cleaned, thm) {
                         LeanTheoremCheck::FoundNonTrivial => {}
                         LeanTheoremCheck::TrivialTrue => {
-                            findings.push(ProofAttachmentFinding {
-                                code: "E_PROOF_VACUOUS_SPEC".to_string(),
-                                path: lf.to_string(),
-                                detail: format!(
+                            push_finding(
+                                &mut findings,
+                                "E_PROOF_VACUOUS_SPEC",
+                                lf,
+                                format!(
                                     "{entry_label}: Lean theorem `{thm}` has vacuous `: True` type"
                                 ),
-                            });
+                            );
                         }
                         LeanTheoremCheck::Missing => {
-                            findings.push(ProofAttachmentFinding {
-                                code: "E_PROOF_UNATTACHED".to_string(),
-                                path: lf.to_string(),
-                                detail: format!(
+                            push_finding(
+                                &mut findings,
+                                "E_PROOF_UNATTACHED",
+                                lf,
+                                format!(
                                     "{entry_label}: Lean theorem `{thm}` not declared in `{lf}`"
                                 ),
-                            });
+                            );
                         }
                     }
                 }
@@ -2992,78 +2913,85 @@ pub fn check_proof_attachment_with_ledger(
                     io_integration_file.as_deref(),
                     io_integration_test.as_deref(),
                 ) else {
-                    findings.push(ProofAttachmentFinding {
-                        code: "E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS".to_string(),
-                        path: ledger_display.clone(),
-                        detail: format!(
+                    push_finding(
+                        &mut findings,
+                        "E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS",
+                        &ledger_display,
+                        format!(
                             "{entry_label}: `VerusCorePlusIoIntegration` requires `io_integration_file` and `io_integration_test`"
                         ),
-                    });
+                    );
                     continue;
                 };
                 if let Err(err) = validate_safe_rel_path(io_file) {
-                    findings.push(ProofAttachmentFinding {
-                        code: "E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS".to_string(),
-                        path: io_file.to_string(),
-                        detail: format!("{entry_label}: {err}"),
-                    });
+                    push_finding(
+                        &mut findings,
+                        "E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS",
+                        io_file,
+                        format!("{entry_label}: {err}"),
+                    );
                     continue;
                 }
                 let in_tests_dir = (io_file.contains("/tests/") || io_file.starts_with("tests/"))
                     && !io_file.contains("/src/")
                     && io_file.ends_with(".rs");
                 if !in_tests_dir {
-                    findings.push(ProofAttachmentFinding {
-                        code: "E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS".to_string(),
-                        path: io_file.to_string(),
-                        detail: format!(
+                    push_finding(
+                        &mut findings,
+                        "E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS",
+                        io_file,
+                        format!(
                             "{entry_label}: io_integration_file `{io_file}` must live under `tests/` (not `src/`)"
                         ),
-                    });
+                    );
                     continue;
                 }
                 let abs = repo_root.join(io_file);
                 let io_src = match fs::read_to_string(&abs) {
                     Ok(s) => s,
                     Err(e) => {
-                        findings.push(ProofAttachmentFinding {
-                            code: "E_PROOF_UNATTACHED".to_string(),
-                            path: io_file.to_string(),
-                            detail: format!("{entry_label}: failed reading `{io_file}`: {e}"),
-                        });
+                        push_finding(
+                            &mut findings,
+                            "E_PROOF_UNATTACHED",
+                            io_file,
+                            format!("{entry_label}: failed reading `{io_file}`: {e}"),
+                        );
                         continue;
                     }
                 };
                 match find_integration_test_body_idents(io_file, &io_src, io_test) {
                     Ok(None) => {
-                        findings.push(ProofAttachmentFinding {
-                            code: "E_PROOF_UNATTACHED".to_string(),
-                            path: io_file.to_string(),
-                            detail: format!(
+                        push_finding(
+                            &mut findings,
+                            "E_PROOF_UNATTACHED",
+                            io_file,
+                            format!(
                                 "{entry_label}: integration test `#[test] fn {io_test}` not found in `{io_file}`"
                             ),
-                        });
+                        );
                     }
                     Ok(Some(body_idents)) => {
                         let has_io = GENUINE_IO_BOUNDARY_TOKENS
                             .iter()
                             .any(|tok| body_idents.contains(*tok));
                         if !has_io {
-                            findings.push(ProofAttachmentFinding {
-                                code: "E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS".to_string(),
-                                path: io_file.to_string(),
-                                detail: format!(
+                            push_finding(
+                                &mut findings,
+                                "E_PROOF_PURE_TEST_SMUGGLED_TO_TESTS",
+                                io_file,
+                                format!(
                                     "{entry_label}: test `{io_test}` in `{io_file}` contains no genuine I/O, process, FS, net, VMM, live-exec, or serde boundary token"
                                 ),
-                            });
+                            );
                         }
                     }
                     Err(e) => {
-                        findings.push(ProofAttachmentFinding {
-                            code: "E_PROOF_RUST_PARSE_ERROR".to_string(),
-                            path: io_file.to_string(),
-                            detail: format!("{entry_label}: {e}"),
-                        });
+                        push_finding(
+                            &mut findings,
+                            "E_PROOF_RUST_PARSE_ERROR",
+                            io_file,
+                            format!("{entry_label}: {e}"),
+                        );
                     }
                 }
             }

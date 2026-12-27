@@ -149,325 +149,7 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Extract a Lean `def <def_name> : List UInt8 := [ 0x.., ... ]` literal byte array.
-fn mask_range(out: &mut Vec<u8>, bytes: &[u8]) {
-    for &b in bytes {
-        out.push(if b == b'\n' { b'\n' } else { b' ' });
-    }
-}
-
-fn is_ascii_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// Replace Rust comments and string/char/raw-string literal bytes with spaces,
-/// preserving byte length and newlines so byte offsets stay aligned with the
-/// original source while marker searches cannot match inside non-code text.
-fn mask_rust_noncode(src: &str) -> String {
-    let b = src.as_bytes();
-    let n = b.len();
-    let mut out = Vec::with_capacity(n);
-    let mut i = 0usize;
-    while i < n {
-        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
-            let start = i;
-            while i < n && b[i] != b'\n' {
-                i += 1;
-            }
-            mask_range(&mut out, &b[start..i]);
-            continue;
-        }
-        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            let mut depth = 1usize;
-            while i < n && depth > 0 {
-                if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            mask_range(&mut out, &b[start..i]);
-            continue;
-        }
-        let prev_ident = i > 0 && is_ascii_ident_byte(b[i - 1]);
-        if !prev_ident {
-            let mut quote_idx = None;
-            let mut hashes = 0usize;
-            let raw_prefix = if b[i] == b'r' {
-                Some(i + 1)
-            } else if b[i] == b'b' && i + 1 < n && b[i + 1] == b'r' {
-                Some(i + 2)
-            } else {
-                None
-            };
-            if let Some(mut k) = raw_prefix {
-                while k < n && b[k] == b'#' {
-                    hashes += 1;
-                    k += 1;
-                }
-                if k < n && b[k] == b'"' {
-                    quote_idx = Some(k);
-                }
-            }
-            if let Some(q) = quote_idx {
-                let start = i;
-                let mut k = q + 1;
-                while k < n {
-                    if b[k] == b'"' {
-                        let mut matched = 0usize;
-                        while matched < hashes
-                            && k + 1 + matched < n
-                            && b[k + 1 + matched] == b'#'
-                        {
-                            matched += 1;
-                        }
-                        if matched == hashes {
-                            k += 1 + matched;
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-                mask_range(&mut out, &b[start..k]);
-                i = k;
-                continue;
-            }
-        }
-        if b[i] == b'"' {
-            let start = i;
-            i += 1;
-            while i < n {
-                if b[i] == b'\\' {
-                    i = (i + 2).min(n);
-                } else if b[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            mask_range(&mut out, &b[start..i]);
-            continue;
-        }
-        if b[i] == b'\'' && (i == 0 || !is_ascii_ident_byte(b[i - 1])) {
-            let start = i;
-            let mut k = i + 1;
-            let mut matched = false;
-            if k < n && b[k] == b'\\' {
-                k += 1;
-                let mut steps = 0usize;
-                while k < n && b[k] != b'\n' && b[k] != b'\'' && steps < 12 {
-                    k += 1;
-                    steps += 1;
-                }
-                if k < n && b[k] == b'\'' {
-                    k += 1;
-                    matched = true;
-                }
-            } else if k < n && b[k] != b'\n' && b[k] != b'\'' {
-                let len = src[k..].chars().next().map_or(0, char::len_utf8);
-                if len > 0 && k + len < n && b[k + len] == b'\'' {
-                    k += len + 1;
-                    matched = true;
-                }
-            }
-            if matched {
-                mask_range(&mut out, &b[start..k]);
-                i = k;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_default()
-}
-
-fn skip_lean_block_comment(b: &[u8], mut i: usize) -> usize {
-    let n = b.len();
-    i += 2;
-    let mut depth = 1usize;
-    while i < n && depth > 0 {
-        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'-' {
-            depth += 1;
-            i += 2;
-        } else if b[i] == b'-' && i + 1 < n && b[i + 1] == b'/' {
-            depth -= 1;
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    i
-}
-
-fn skip_lean_string(b: &[u8], mut i: usize, interpolated: bool) -> usize {
-    let n = b.len();
-    // i points at opening quote
-    i += 1;
-    while i < n {
-        if b[i] == b'\\' {
-            i = (i + 2).min(n);
-            continue;
-        }
-        if b[i] == b'"' {
-            return i + 1;
-        }
-        if interpolated && b[i] == b'{' {
-            i = skip_lean_expr(b, i + 1);
-            continue;
-        }
-        i += 1;
-    }
-    n
-}
-
-fn skip_lean_expr(b: &[u8], mut i: usize) -> usize {
-    let n = b.len();
-    let mut depth = 1usize;
-    while i < n && depth > 0 {
-        match b[i] {
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                i += 1;
-            }
-            b'/' if i + 1 < n && b[i + 1] == b'-' => {
-                i = skip_lean_block_comment(b, i);
-            }
-            b'-' if i + 1 < n && b[i + 1] == b'-' => {
-                while i < n && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'"' => {
-                let interpolated =
-                    i >= 2 && b[i - 1] == b'!' && is_ascii_ident_byte(b[i - 2]);
-                i = skip_lean_string(b, i, interpolated);
-            }
-            _ => i += 1,
-        }
-    }
-    i
-}
-
-/// Replace Lean comments, string/raw-string literals, character literals, and
-/// guillemet identifiers with spaces while preserving byte length.
-fn mask_lean_noncode(src: &str) -> String {
-    let b = src.as_bytes();
-    let n = b.len();
-    let mut out = Vec::with_capacity(n);
-    let mut i = 0usize;
-    while i < n {
-        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'-' {
-            let end = skip_lean_block_comment(b, i);
-            mask_range(&mut out, &b[i..end]);
-            i = end;
-            continue;
-        }
-        if b[i] == b'-' && i + 1 < n && b[i + 1] == b'-' {
-            let start = i;
-            while i < n && b[i] != b'\n' {
-                i += 1;
-            }
-            mask_range(&mut out, &b[start..i]);
-            continue;
-        }
-        if b[i] == b'r' && (i == 0 || !is_ascii_ident_byte(b[i - 1])) {
-            let mut k = i + 1;
-            let mut hashes = 0usize;
-            while k < n && b[k] == b'#' {
-                hashes += 1;
-                k += 1;
-            }
-            if k < n && b[k] == b'"' {
-                let start = i;
-                k += 1;
-                while k < n {
-                    if b[k] == b'"' {
-                        let mut matched = 0usize;
-                        while matched < hashes
-                            && k + 1 + matched < n
-                            && b[k + 1 + matched] == b'#'
-                        {
-                            matched += 1;
-                        }
-                        if matched == hashes {
-                            k += 1 + matched;
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-                mask_range(&mut out, &b[start..k]);
-                i = k;
-                continue;
-            }
-        }
-        if b[i] == 0xC2 && i + 1 < n && b[i + 1] == 0xAB {
-            // Guillemet identifier `«...»`.
-            let start = i;
-            i += 2;
-            while i + 1 < n {
-                if b[i] == 0xC2 && b[i + 1] == 0xBB {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            mask_range(&mut out, &b[start..i]);
-            continue;
-        }
-        if b[i] == b'"' {
-            let interpolated =
-                i >= 2 && b[i - 1] == b'!' && is_ascii_ident_byte(b[i - 2]);
-            let end = skip_lean_string(b, i, interpolated);
-            mask_range(&mut out, &b[i..end]);
-            i = end;
-            continue;
-        }
-        if b[i] == b'\'' && (i == 0 || !is_ascii_ident_byte(b[i - 1])) {
-            let start = i;
-            let mut k = i + 1;
-            let mut matched = false;
-            if k < n && b[k] == b'\\' {
-                k += 1;
-                let mut steps = 0usize;
-                while k < n && b[k] != b'\n' && b[k] != b'\'' && steps < 12 {
-                    k += 1;
-                    steps += 1;
-                }
-                if k < n && b[k] == b'\'' {
-                    k += 1;
-                    matched = true;
-                }
-            } else if k < n && b[k] != b'\n' && b[k] != b'\'' {
-                let len = src[k..].chars().next().map_or(0, char::len_utf8);
-                if len > 0 && k + len < n && b[k + len] == b'\'' {
-                    k += len + 1;
-                    matched = true;
-                }
-            }
-            if matched {
-                mask_range(&mut out, &b[start..k]);
-                i = k;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_default()
-}
+use crate::source_strip::{mask_lean_noncode, mask_rust_noncode};
 
 pub fn extract_uint8_list(source: &str, def_name: &str) -> Result<Vec<u8>, String> {
     let masked = mask_lean_noncode(source);
@@ -706,7 +388,11 @@ pub fn http1_outputs(op: u32, bs: &[u8]) -> Option<SpecOutput> {
     let rc = if st.err != 0 {
         st.err
     } else if !st.done {
-        if st.expect_lf { -2 } else { -8 }
+        if st.expect_lf {
+            -2
+        } else {
+            -8
+        }
     } else if st.cl_count > 1 {
         -6
     } else if st.cl_count >= 1 && st.te_count >= 1 {
@@ -832,8 +518,8 @@ fn dns_parse_records_end(pkt: &[u8], qd: usize, total_recs: usize) -> (i64, usiz
             if next_off + 10 > pkt.len() {
                 return (-2, next_off);
             }
-            let rd_len = ((get_d(pkt, next_off + 8) as usize) << 8)
-                | (get_d(pkt, next_off + 9) as usize);
+            let rd_len =
+                ((get_d(pkt, next_off + 8) as usize) << 8) | (get_d(pkt, next_off + 9) as usize);
             if next_off + 10 + rd_len > pkt.len() {
                 return (-2, next_off);
             }
@@ -904,24 +590,33 @@ impl Mulberry32 {
     }
 }
 
+fn kat_expected_map(
+    entries: &[(&'static str, Option<(i64, u64, u64, u64)>)],
+) -> BTreeMap<&'static str, Option<SpecOutput>> {
+    entries
+        .iter()
+        .map(|&(k, v)| (k, v.map(|(rc, w1, w2, w3)| SpecOutput { rc, w1, w2, w3 })))
+        .collect()
+}
+
 fn kat_expected_http1() -> BTreeMap<&'static str, Option<SpecOutput>> {
-    BTreeMap::from([
-        ("http1/ok/get", Some(SpecOutput { rc: 0, w1: 0, w2: 0, w3: 47 })),
-        ("http1/ok/post-cl", Some(SpecOutput { rc: 0, w1: 1, w2: 0, w3: 50 })),
-        ("http1/ok/no-headers", Some(SpecOutput { rc: 0, w1: 0, w2: 0, w3: 18 })),
-        ("http1/reject/cl-te", Some(SpecOutput { rc: -7, w1: 1, w2: 1, w3: 66 })),
-        ("http1/reject/dup-cl", Some(SpecOutput { rc: -6, w1: 2, w2: 0, w3: 57 })),
-        ("http1/reject/bare-lf", Some(SpecOutput { rc: -2, w1: 0, w2: 0, w3: 0 })),
-        ("http1/reject/bare-cr", Some(SpecOutput { rc: -2, w1: 0, w2: 0, w3: 0 })),
-        ("http1/reject/nul", Some(SpecOutput { rc: -3, w1: 0, w2: 0, w3: 0 })),
-        ("http1/reject/obs-fold", Some(SpecOutput { rc: -4, w1: 0, w2: 0, w3: 0 })),
-        ("http1/ok/target-1024", Some(SpecOutput { rc: 0, w1: 0, w2: 0, w3: 1041 })),
-        ("http1/reject/oversized-target", Some(SpecOutput { rc: -5, w1: 0, w2: 0, w3: 0 })),
-        ("http1/reject/unterminated", Some(SpecOutput { rc: -8, w1: 0, w2: 0, w3: 0 })),
-        ("http1/reject/bad-version", Some(SpecOutput { rc: -5, w1: 0, w2: 0, w3: 0 })),
-        ("http1/reject/pre-colon-space", Some(SpecOutput { rc: -4, w1: 0, w2: 0, w3: 0 })),
-        ("http1/reject/lower-te-cl", Some(SpecOutput { rc: -7, w1: 1, w2: 1, w3: 66 })),
-        ("http1/reject/max-length-unterminated", Some(SpecOutput { rc: -8, w1: 0, w2: 0, w3: 0 })),
+    kat_expected_map(&[
+        ("http1/ok/get", Some((0, 0, 0, 47))),
+        ("http1/ok/post-cl", Some((0, 1, 0, 50))),
+        ("http1/ok/no-headers", Some((0, 0, 0, 18))),
+        ("http1/reject/cl-te", Some((-7, 1, 1, 66))),
+        ("http1/reject/dup-cl", Some((-6, 2, 0, 57))),
+        ("http1/reject/bare-lf", Some((-2, 0, 0, 0))),
+        ("http1/reject/bare-cr", Some((-2, 0, 0, 0))),
+        ("http1/reject/nul", Some((-3, 0, 0, 0))),
+        ("http1/reject/obs-fold", Some((-4, 0, 0, 0))),
+        ("http1/ok/target-1024", Some((0, 0, 0, 1041))),
+        ("http1/reject/oversized-target", Some((-5, 0, 0, 0))),
+        ("http1/reject/unterminated", Some((-8, 0, 0, 0))),
+        ("http1/reject/bad-version", Some((-5, 0, 0, 0))),
+        ("http1/reject/pre-colon-space", Some((-4, 0, 0, 0))),
+        ("http1/reject/lower-te-cl", Some((-7, 1, 1, 66))),
+        ("http1/reject/max-length-unterminated", Some((-8, 0, 0, 0))),
         ("http1/no-outputs/oversized-length", None),
         ("http1/no-outputs/empty", None),
         ("http1/no-outputs/wrong-op", None),
@@ -929,27 +624,27 @@ fn kat_expected_http1() -> BTreeMap<&'static str, Option<SpecOutput>> {
 }
 
 fn kat_expected_dns() -> BTreeMap<&'static str, Option<SpecOutput>> {
-    BTreeMap::from([
-        ("dns/ok/a-query", Some(SpecOutput { rc: 0, w1: 1, w2: 0, w3: 29 })),
-        ("dns/ok/compressed-response", Some(SpecOutput { rc: 0, w1: 1, w2: 1, w3: 35 })),
-        ("dns/ok/header-only", Some(SpecOutput { rc: 0, w1: 0, w2: 0, w3: 12 })),
-        ("dns/ok/max-length", Some(SpecOutput { rc: 0, w1: 0, w2: 0, w3: 12 })),
+    kat_expected_map(&[
+        ("dns/ok/a-query", Some((0, 1, 0, 29))),
+        ("dns/ok/compressed-response", Some((0, 1, 1, 35))),
+        ("dns/ok/header-only", Some((0, 0, 0, 12))),
+        ("dns/ok/max-length", Some((0, 0, 0, 12))),
         ("dns/no-outputs/oversized-length", None),
-        ("dns/reject/self-loop", Some(SpecOutput { rc: -3, w1: 1, w2: 0, w3: 12 })),
-        ("dns/reject/forward-pointer", Some(SpecOutput { rc: -3, w1: 1, w2: 0, w3: 12 })),
-        ("dns/reject/label-gt-63", Some(SpecOutput { rc: -4, w1: 1, w2: 0, w3: 12 })),
-        ("dns/reject/name-gt-255", Some(SpecOutput { rc: -5, w1: 1, w2: 0, w3: 12 })),
-        ("dns/reject/truncated-rr", Some(SpecOutput { rc: -2, w1: 1, w2: 1, w3: 21 })),
-        ("dns/reject/header-pointer", Some(SpecOutput { rc: -3, w1: 1, w2: 0, w3: 12 })),
-        ("dns/reject/truncated-label", Some(SpecOutput { rc: -2, w1: 1, w2: 0, w3: 12 })),
-        ("dns/reject/truncated-pointer", Some(SpecOutput { rc: -2, w1: 1, w2: 0, w3: 12 })),
+        ("dns/reject/self-loop", Some((-3, 1, 0, 12))),
+        ("dns/reject/forward-pointer", Some((-3, 1, 0, 12))),
+        ("dns/reject/label-gt-63", Some((-4, 1, 0, 12))),
+        ("dns/reject/name-gt-255", Some((-5, 1, 0, 12))),
+        ("dns/reject/truncated-rr", Some((-2, 1, 1, 21))),
+        ("dns/reject/header-pointer", Some((-3, 1, 0, 12))),
+        ("dns/reject/truncated-label", Some((-2, 1, 0, 12))),
+        ("dns/reject/truncated-pointer", Some((-2, 1, 0, 12))),
         ("dns/no-outputs/short-header", None),
-        ("dns/reject/records-129", Some(SpecOutput { rc: -2, w1: 129, w2: 0, w3: 12 })),
-        ("dns/reject/records-138", Some(SpecOutput { rc: -2, w1: 129, w2: 9, w3: 12 })),
-        ("dns/ok/name-255", Some(SpecOutput { rc: 0, w1: 1, w2: 0, w3: 271 })),
-        ("dns/reject/name-256", Some(SpecOutput { rc: -5, w1: 1, w2: 0, w3: 12 })),
-        ("dns/ok/fuel-63", Some(SpecOutput { rc: 0, w1: 1, w2: 0, w3: 143 })),
-        ("dns/reject/fuel-64", Some(SpecOutput { rc: -3, w1: 1, w2: 0, w3: 12 })),
+        ("dns/reject/records-129", Some((-2, 129, 0, 12))),
+        ("dns/reject/records-138", Some((-2, 129, 9, 12))),
+        ("dns/ok/name-255", Some((0, 1, 0, 271))),
+        ("dns/reject/name-256", Some((-5, 1, 0, 12))),
+        ("dns/ok/fuel-63", Some((0, 1, 0, 143))),
+        ("dns/reject/fuel-64", Some((-3, 1, 0, 12))),
         ("dns/no-outputs/wrong-op", None),
     ])
 }
@@ -968,25 +663,103 @@ fn kat_vectors() -> (Vec<TestVector>, Vec<TestVector>) {
     target_1026.extend_from_slice(b" HTTP/1.1\r\n\r\n");
 
     let http = vec![
-        TestVector { label: "http1/ok/get".to_string(), op: 1, bytes: b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec() },
-        TestVector { label: "http1/ok/post-cl".to_string(), op: 1, bytes: b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello".to_vec() },
-        TestVector { label: "http1/ok/no-headers".to_string(), op: 1, bytes: b"GET / HTTP/1.1\r\n\r\n".to_vec() },
-        TestVector { label: "http1/reject/cl-te".to_string(), op: 1, bytes: b"POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec() },
-        TestVector { label: "http1/reject/dup-cl".to_string(), op: 1, bytes: b"POST / HTTP/1.1\r\nContent-Length: 4\r\ncontent-length: 8\r\n\r\n".to_vec() },
-        TestVector { label: "http1/reject/bare-lf".to_string(), op: 1, bytes: b"GET / HTTP/1.1\nHost: a\r\n\r\n".to_vec() },
-        TestVector { label: "http1/reject/bare-cr".to_string(), op: 1, bytes: b"GET / HTTP/1.1\rHost: a\r\n\r\n".to_vec() },
-        TestVector { label: "http1/reject/nul".to_string(), op: 1, bytes: nul_req },
-        TestVector { label: "http1/reject/obs-fold".to_string(), op: 1, bytes: b"GET / HTTP/1.1\r\nHost: a\r\n continued\r\n\r\n".to_vec() },
-        TestVector { label: "http1/ok/target-1024".to_string(), op: 1, bytes: target_1024 },
-        TestVector { label: "http1/reject/oversized-target".to_string(), op: 1, bytes: target_1026 },
-        TestVector { label: "http1/reject/unterminated".to_string(), op: 1, bytes: b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec() },
-        TestVector { label: "http1/reject/bad-version".to_string(), op: 1, bytes: b"GET / HTTP/1.0\r\n\r\n".to_vec() },
-        TestVector { label: "http1/reject/pre-colon-space".to_string(), op: 1, bytes: b"GET / HTTP/1.1\r\nHost : a\r\n\r\n".to_vec() },
-        TestVector { label: "http1/reject/lower-te-cl".to_string(), op: 1, bytes: b"POST / HTTP/1.1\r\nContent-Length: 4\r\ntransfer-encoding: chunked\r\n\r\n".to_vec() },
-        TestVector { label: "http1/reject/max-length-unterminated".to_string(), op: 1, bytes: vec![65u8; 4096] },
-        TestVector { label: "http1/no-outputs/oversized-length".to_string(), op: 1, bytes: vec![65u8; 4097] },
-        TestVector { label: "http1/no-outputs/empty".to_string(), op: 1, bytes: Vec::new() },
-        TestVector { label: "http1/no-outputs/wrong-op".to_string(), op: 2, bytes: b"GET / HTTP/1.1\r\n\r\n".to_vec() },
+        TestVector {
+            label: "http1/ok/get".to_string(),
+            op: 1,
+            bytes: b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
+        },
+        TestVector {
+            label: "http1/ok/post-cl".to_string(),
+            op: 1,
+            bytes: b"POST /api HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
+        },
+        TestVector {
+            label: "http1/ok/no-headers".to_string(),
+            op: 1,
+            bytes: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+        },
+        TestVector {
+            label: "http1/reject/cl-te".to_string(),
+            op: 1,
+            bytes: b"POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec(),
+        },
+        TestVector {
+            label: "http1/reject/dup-cl".to_string(),
+            op: 1,
+            bytes: b"POST / HTTP/1.1\r\nContent-Length: 4\r\ncontent-length: 8\r\n\r\n".to_vec(),
+        },
+        TestVector {
+            label: "http1/reject/bare-lf".to_string(),
+            op: 1,
+            bytes: b"GET / HTTP/1.1\nHost: a\r\n\r\n".to_vec(),
+        },
+        TestVector {
+            label: "http1/reject/bare-cr".to_string(),
+            op: 1,
+            bytes: b"GET / HTTP/1.1\rHost: a\r\n\r\n".to_vec(),
+        },
+        TestVector {
+            label: "http1/reject/nul".to_string(),
+            op: 1,
+            bytes: nul_req,
+        },
+        TestVector {
+            label: "http1/reject/obs-fold".to_string(),
+            op: 1,
+            bytes: b"GET / HTTP/1.1\r\nHost: a\r\n continued\r\n\r\n".to_vec(),
+        },
+        TestVector {
+            label: "http1/ok/target-1024".to_string(),
+            op: 1,
+            bytes: target_1024,
+        },
+        TestVector {
+            label: "http1/reject/oversized-target".to_string(),
+            op: 1,
+            bytes: target_1026,
+        },
+        TestVector {
+            label: "http1/reject/unterminated".to_string(),
+            op: 1,
+            bytes: b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec(),
+        },
+        TestVector {
+            label: "http1/reject/bad-version".to_string(),
+            op: 1,
+            bytes: b"GET / HTTP/1.0\r\n\r\n".to_vec(),
+        },
+        TestVector {
+            label: "http1/reject/pre-colon-space".to_string(),
+            op: 1,
+            bytes: b"GET / HTTP/1.1\r\nHost : a\r\n\r\n".to_vec(),
+        },
+        TestVector {
+            label: "http1/reject/lower-te-cl".to_string(),
+            op: 1,
+            bytes: b"POST / HTTP/1.1\r\nContent-Length: 4\r\ntransfer-encoding: chunked\r\n\r\n"
+                .to_vec(),
+        },
+        TestVector {
+            label: "http1/reject/max-length-unterminated".to_string(),
+            op: 1,
+            bytes: vec![65u8; 4096],
+        },
+        TestVector {
+            label: "http1/no-outputs/oversized-length".to_string(),
+            op: 1,
+            bytes: vec![65u8; 4097],
+        },
+        TestVector {
+            label: "http1/no-outputs/empty".to_string(),
+            op: 1,
+            bytes: Vec::new(),
+        },
+        TestVector {
+            label: "http1/no-outputs/wrong-op".to_string(),
+            op: 2,
+            bytes: b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+        },
     ];
 
     let dns_header_only = vec![0x12, 0x34, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -1031,27 +804,128 @@ fn kat_vectors() -> (Vec<TestVector>, Vec<TestVector>) {
     dns_fuel_64.extend_from_slice(&[0, 0, 1, 0, 1]);
 
     let dns = vec![
-        TestVector { label: "dns/ok/a-query".to_string(), op: 1, bytes: vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 3, 0x63, 0x6f, 0x6d, 0, 0, 1, 0, 1] },
-        TestVector { label: "dns/ok/compressed-response".to_string(), op: 1, bytes: vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0x61, 0, 0, 1, 0, 1, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0x3c, 0, 4, 1, 2, 3, 4] },
-        TestVector { label: "dns/ok/header-only".to_string(), op: 1, bytes: dns_header_only.clone() },
-        TestVector { label: "dns/ok/max-length".to_string(), op: 1, bytes: dns_max_len },
-        TestVector { label: "dns/no-outputs/oversized-length".to_string(), op: 1, bytes: vec![0u8; 513] },
-        TestVector { label: "dns/reject/self-loop".to_string(), op: 1, bytes: vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x0c, 0, 1, 0, 1] },
-        TestVector { label: "dns/reject/forward-pointer".to_string(), op: 1, bytes: vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x0e, 1, 0x61, 0, 0, 1, 0, 1] },
-        TestVector { label: "dns/reject/label-gt-63".to_string(), op: 1, bytes: vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x40, 0x61, 0, 0, 1, 0, 1] },
-        TestVector { label: "dns/reject/name-gt-255".to_string(), op: 1, bytes: dns_name_gt_255 },
-        TestVector { label: "dns/reject/header-pointer".to_string(), op: 1, bytes: vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x00, 0, 1, 0, 1] },
-        TestVector { label: "dns/reject/truncated-label".to_string(), op: 1, bytes: vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 5, 0x61, 0x62] },
-        TestVector { label: "dns/reject/truncated-pointer".to_string(), op: 1, bytes: vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0] },
-        TestVector { label: "dns/reject/truncated-rr".to_string(), op: 1, bytes: vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0x61, 0, 0, 1, 0, 1, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0x3c, 0, 8, 1, 2] },
-        TestVector { label: "dns/no-outputs/short-header".to_string(), op: 1, bytes: vec![1, 2, 3, 4] },
-        TestVector { label: "dns/reject/records-129".to_string(), op: 1, bytes: vec![0x12, 0x34, 1, 0, 0, 0x81, 0, 0, 0, 0, 0, 0] },
-        TestVector { label: "dns/reject/records-138".to_string(), op: 1, bytes: vec![0x12, 0x34, 1, 0, 0, 0x81, 0, 2, 0, 3, 0, 4] },
-        TestVector { label: "dns/ok/name-255".to_string(), op: 1, bytes: dns_name_255 },
-        TestVector { label: "dns/reject/name-256".to_string(), op: 1, bytes: dns_name_256 },
-        TestVector { label: "dns/ok/fuel-63".to_string(), op: 1, bytes: dns_fuel_63 },
-        TestVector { label: "dns/reject/fuel-64".to_string(), op: 1, bytes: dns_fuel_64 },
-        TestVector { label: "dns/no-outputs/wrong-op".to_string(), op: 0, bytes: dns_header_only },
+        TestVector {
+            label: "dns/ok/a-query".to_string(),
+            op: 1,
+            bytes: vec![
+                0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c,
+                0x65, 3, 0x63, 0x6f, 0x6d, 0, 0, 1, 0, 1,
+            ],
+        },
+        TestVector {
+            label: "dns/ok/compressed-response".to_string(),
+            op: 1,
+            bytes: vec![
+                0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0x61, 0, 0, 1, 0, 1, 0xc0, 0x0c,
+                0, 1, 0, 1, 0, 0, 0, 0x3c, 0, 4, 1, 2, 3, 4,
+            ],
+        },
+        TestVector {
+            label: "dns/ok/header-only".to_string(),
+            op: 1,
+            bytes: dns_header_only.clone(),
+        },
+        TestVector {
+            label: "dns/ok/max-length".to_string(),
+            op: 1,
+            bytes: dns_max_len,
+        },
+        TestVector {
+            label: "dns/no-outputs/oversized-length".to_string(),
+            op: 1,
+            bytes: vec![0u8; 513],
+        },
+        TestVector {
+            label: "dns/reject/self-loop".to_string(),
+            op: 1,
+            bytes: vec![
+                0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x0c, 0, 1, 0, 1,
+            ],
+        },
+        TestVector {
+            label: "dns/reject/forward-pointer".to_string(),
+            op: 1,
+            bytes: vec![
+                0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x0e, 1, 0x61, 0, 0, 1, 0, 1,
+            ],
+        },
+        TestVector {
+            label: "dns/reject/label-gt-63".to_string(),
+            op: 1,
+            bytes: vec![
+                0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x40, 0x61, 0, 0, 1, 0, 1,
+            ],
+        },
+        TestVector {
+            label: "dns/reject/name-gt-255".to_string(),
+            op: 1,
+            bytes: dns_name_gt_255,
+        },
+        TestVector {
+            label: "dns/reject/header-pointer".to_string(),
+            op: 1,
+            bytes: vec![
+                0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x00, 0, 1, 0, 1,
+            ],
+        },
+        TestVector {
+            label: "dns/reject/truncated-label".to_string(),
+            op: 1,
+            bytes: vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 5, 0x61, 0x62],
+        },
+        TestVector {
+            label: "dns/reject/truncated-pointer".to_string(),
+            op: 1,
+            bytes: vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0],
+        },
+        TestVector {
+            label: "dns/reject/truncated-rr".to_string(),
+            op: 1,
+            bytes: vec![
+                0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0x61, 0, 0, 1, 0, 1, 0xc0, 0x0c,
+                0, 1, 0, 1, 0, 0, 0, 0x3c, 0, 8, 1, 2,
+            ],
+        },
+        TestVector {
+            label: "dns/no-outputs/short-header".to_string(),
+            op: 1,
+            bytes: vec![1, 2, 3, 4],
+        },
+        TestVector {
+            label: "dns/reject/records-129".to_string(),
+            op: 1,
+            bytes: vec![0x12, 0x34, 1, 0, 0, 0x81, 0, 0, 0, 0, 0, 0],
+        },
+        TestVector {
+            label: "dns/reject/records-138".to_string(),
+            op: 1,
+            bytes: vec![0x12, 0x34, 1, 0, 0, 0x81, 0, 2, 0, 3, 0, 4],
+        },
+        TestVector {
+            label: "dns/ok/name-255".to_string(),
+            op: 1,
+            bytes: dns_name_255,
+        },
+        TestVector {
+            label: "dns/reject/name-256".to_string(),
+            op: 1,
+            bytes: dns_name_256,
+        },
+        TestVector {
+            label: "dns/ok/fuel-63".to_string(),
+            op: 1,
+            bytes: dns_fuel_63,
+        },
+        TestVector {
+            label: "dns/reject/fuel-64".to_string(),
+            op: 1,
+            bytes: dns_fuel_64,
+        },
+        TestVector {
+            label: "dns/no-outputs/wrong-op".to_string(),
+            op: 0,
+            bytes: dns_header_only,
+        },
     ];
 
     (http, dns)
@@ -1062,7 +936,9 @@ fn generated_vectors(count: usize, seed: u32) -> (Vec<TestVector>, Vec<TestVecto
     let mut http = Vec::new();
     let mut dns = Vec::new();
 
-    let methods = ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "", "A", "G ET", "GE\tT"];
+    let methods = [
+        "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "", "A", "G ET", "GE\tT",
+    ];
     let slash_1024 = "/".repeat(1024);
     let slash_1025 = "/".repeat(1025);
     let targets = [
@@ -1075,7 +951,15 @@ fn generated_vectors(count: usize, seed: u32) -> (Vec<TestVector>, Vec<TestVecto
         slash_1024.as_str(),
         slash_1025.as_str(),
     ];
-    let versions = ["HTTP/1.1", "HTTP/1.0", "HTTP/1.2", "http/1.1", "HTTP/1.11", "HTTP/1.", "HTTPS/1.1"];
+    let versions = [
+        "HTTP/1.1",
+        "HTTP/1.0",
+        "HTTP/1.2",
+        "http/1.1",
+        "HTTP/1.11",
+        "HTTP/1.",
+        "HTTPS/1.1",
+    ];
     let header_names = [
         "Host",
         "Content-Length",
@@ -1089,7 +973,16 @@ fn generated_vectors(count: usize, seed: u32) -> (Vec<TestVector>, Vec<TestVecto
         "X\tY",
     ];
     let x_30 = "x".repeat(30);
-    let header_values = ["a", "", "5", "chunked", "a:b", "a\rb", "a\tb", x_30.as_str()];
+    let header_values = [
+        "a",
+        "",
+        "5",
+        "chunked",
+        "a:b",
+        "a\rb",
+        "a\tb",
+        x_30.as_str(),
+    ];
     let be16 = |n: usize| [((n >> 8) & 255) as u8, (n & 255) as u8];
 
     let gen_name = |rnd: &mut Mulberry32, cur: usize| -> Vec<u8> {
@@ -1189,7 +1082,11 @@ fn generated_vectors(count: usize, seed: u32) -> (Vec<TestVector>, Vec<TestVecto
                 body.extend_from_slice(&[0, 1, 0, 1]);
                 cur += 4;
             } else {
-                let rd = if rnd.ri(20) == 0 { rnd.ri(300) } else { rnd.ri(8) };
+                let rd = if rnd.ri(20) == 0 {
+                    rnd.ri(300)
+                } else {
+                    rnd.ri(8)
+                };
                 body.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 0x3c]);
                 body.extend_from_slice(&be16(rd));
                 cur += 10;
@@ -1229,8 +1126,12 @@ fn generated_vectors(count: usize, seed: u32) -> (Vec<TestVector>, Vec<TestVecto
         });
     }
 
-    let http_alphabet: [u8; 16] = [13, 10, 32, 0, 9, 58, 47, 46, 49, 65, 90, 97, 122, 127, 128, 255];
-    let dns_alphabet: [u8; 13] = [0, 1, 2, 3, 0xc0, 0x0c, 0x3f, 0x40, 0x80, 0xbf, 0x41, 0x61, 0xff];
+    let http_alphabet: [u8; 16] = [
+        13, 10, 32, 0, 9, 58, 47, 46, 49, 65, 90, 97, 122, 127, 128, 255,
+    ];
+    let dns_alphabet: [u8; 13] = [
+        0, 1, 2, 3, 0xc0, 0x0c, 0x3f, 0x40, 0x80, 0xbf, 0x41, 0x61, 0xff,
+    ];
     let raw_count = (count / 2).max(500);
     for t in 0..raw_count {
         let n = rnd.ri(160);
@@ -1356,55 +1257,25 @@ fn compare_rows(
 }
 
 fn resolve_noble_lower(explicit: Option<PathBuf>, repo_root: &Path) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        if p.is_file() {
-            return Ok(p);
-        }
-        return Err(format!("explicit --noble-lower binary not found: {}", p.display()));
-    }
-    if let Ok(env_bin) = std::env::var("NOBLE_LOWER") {
-        if !env_bin.is_empty() {
-            let p = PathBuf::from(env_bin);
-            if p.is_file() {
-                return Ok(p);
+    let has_override = explicit.is_some()
+        || std::env::var("NOBLE_LOWER")
+            .ok()
+            .is_some_and(|v| !v.is_empty());
+    match crate::resolve_noble_tool(explicit, "NOBLE_LOWER", "noble-lower", repo_root, false) {
+        Ok(p) => Ok(p),
+        Err(e) if has_override => Err(e),
+        Err(_) => {
+            if let Ok(out) = Command::new("which").arg("noble-lower").output() {
+                if out.status.success() {
+                    let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !trimmed.is_empty() {
+                        return Ok(PathBuf::from(trimmed));
+                    }
+                }
             }
-            return Err(format!("NOBLE_LOWER binary not found: {}", p.display()));
+            Err("noble-lower not found; pass --noble-lower <bin> or set NOBLE_LOWER".to_string())
         }
     }
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("noble-lower"));
-        }
-    }
-    candidates.push(repo_root.join("target/release/noble-lower"));
-    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-        if !target_dir.is_empty() {
-            candidates.push(PathBuf::from(&target_dir).join("release/noble-lower"));
-            candidates.push(PathBuf::from(&target_dir).join("debug/noble-lower"));
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            candidates.push(PathBuf::from(home).join(".cargo-target/release/noble-lower"));
-        }
-    }
-    candidates.push(repo_root.join("target/debug/noble-lower"));
-
-    for c in candidates {
-        if c.is_file() {
-            return Ok(c);
-        }
-    }
-    if let Ok(out) = Command::new("which").arg("noble-lower").output() {
-        if out.status.success() {
-            let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !trimmed.is_empty() {
-                return Ok(PathBuf::from(trimmed));
-            }
-        }
-    }
-    Err("noble-lower not found; pass --noble-lower <bin> or set NOBLE_LOWER".to_string())
 }
 
 struct CompiledParser {
@@ -1477,8 +1348,7 @@ fn compile_parser(
 fn build_harness_for_bin(dir: &Path, label: &str, bin_path: &Path) -> Result<PathBuf, String> {
     let src = dir.join("harness.c");
     if !src.exists() {
-        fs::write(&src, HARNESS_C)
-            .map_err(|e| format!("failed writing harness.c: {e}"))?;
+        fs::write(&src, HARNESS_C).map_err(|e| format!("failed writing harness.c: {e}"))?;
     }
     let asm_src = dir.join(format!("harness_{label}.S"));
     let bin = dir.join(format!("harness_{label}"));
@@ -1661,26 +1531,25 @@ fn check_release_claim(
         )
     })?;
     let transport_masked = mask_rust_noncode(&transport_src);
-    let authenticated_tier =
+    let authenticated_tier = extract_after_key_quoted(
+        &transport_masked,
+        &transport_src,
+        "pub const AUTHENTICATED_BYTES_TIER: &str =",
+    )
+    .or_else(|| {
         extract_after_key_quoted(
             &transport_masked,
             &transport_src,
-            "pub const AUTHENTICATED_BYTES_TIER: &str =",
+            "export const AUTHENTICATED_BYTES_TIER =",
         )
-            .or_else(|| {
-                extract_after_key_quoted(
-                    &transport_masked,
-                    &transport_src,
-                    "export const AUTHENTICATED_BYTES_TIER =",
-                )
-            })
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "E_TRANSPORT_TIER_MISSING: {} does not declare non-empty AUTHENTICATED_BYTES_TIER",
-                    transport_path.display()
-                )
-            })?;
+    })
+    .filter(|s| !s.trim().is_empty())
+    .ok_or_else(|| {
+        format!(
+            "E_TRANSPORT_TIER_MISSING: {} does not declare non-empty AUTHENTICATED_BYTES_TIER",
+            transport_path.display()
+        )
+    })?;
 
     let resolve_tier = |tok: Option<String>| -> Option<String> {
         tok.map(|t| {
@@ -1723,11 +1592,7 @@ fn check_release_claim(
                 },
                 None => ("", ""),
             };
-            let tier = resolve_tier(extract_after_key_token(
-                sec_m,
-                sec_o,
-                "verification_tier:",
-            ));
+            let tier = resolve_tier(extract_after_key_token(sec_m, sec_o, "verification_tier:"));
             let sem_false = extract_after_key_token(sec_m, sec_o, "semantic_admission:")
                 .is_some_and(|tok| tok.trim() == "false");
             let scope = extract_after_key_quoted(sec_m, sec_o, "evidence_scope:");
@@ -1770,11 +1635,7 @@ fn check_release_claim(
         }
         let sec_m = &release_masked[idx..safe_end];
         let sec_o = &release_src[idx..safe_end];
-        let tier = resolve_tier(extract_after_key_token(
-            sec_m,
-            sec_o,
-            "verification_tier:",
-        ));
+        let tier = resolve_tier(extract_after_key_token(sec_m, sec_o, "verification_tier:"));
         let scope = extract_after_key_quoted(sec_m, sec_o, "evidence_scope:");
         (true, tier, scope)
     };
@@ -1783,11 +1644,13 @@ fn check_release_claim(
     let sym_dns = parse_symbol("noble_dns_wire_parse");
     let spec_only_scope = "spec_only_no_compiled_byte_refinement";
 
-    let symbols_honest = [(&sym_http), (&sym_dns)].iter().all(|(present, tier, scope)| {
-        *present
-            && tier.as_deref() == Some(authenticated_tier.as_str())
-            && scope.as_deref() == Some(spec_only_scope)
-    });
+    let symbols_honest = [(&sym_http), (&sym_dns)]
+        .iter()
+        .all(|(present, tier, scope)| {
+            *present
+                && tier.as_deref() == Some(authenticated_tier.as_str())
+                && scope.as_deref() == Some(spec_only_scope)
+        });
     let manifest_honest = manifest_tier.as_deref() == Some(authenticated_tier.as_str())
         && semantic_admission_false
         && manifest_evidence_scope.as_deref() == Some("authenticated_bytes_only");
@@ -1936,9 +1799,7 @@ fn check_route_ledger(
     if http1_rec_len != Some(http1_len) {
         failures.push(FailureRecord {
             code: "E_ROUTE_LEDGER_STALE".to_string(),
-            message: format!(
-                "http1 leaf route text_len {http1_rec_len:?} != compiled {http1_len}"
-            ),
+            message: format!("http1 leaf route text_len {http1_rec_len:?} != compiled {http1_len}"),
             detail: None,
         });
     }
@@ -1960,7 +1821,10 @@ fn check_route_ledger(
     Ok((Value::Object(route_ledger_out), drift))
 }
 
-fn run_comparator_self_test(kats_http: &[TestVector], failures: &mut Vec<FailureRecord>) -> Result<(), String> {
+fn run_comparator_self_test(
+    kats_http: &[TestVector],
+    failures: &mut Vec<FailureRecord>,
+) -> Result<(), String> {
     let synthetic = "def testBytes : List UInt8 := [\n  0x01, 0x02, 0xff,\n]\n";
     let parsed = extract_uint8_list(synthetic, "testBytes")?;
     if parsed != [1u8, 2, 255] {
@@ -1982,7 +1846,13 @@ fn run_comparator_self_test(kats_http: &[TestVector], failures: &mut Vec<Failure
         words: [0, 0, 0, expected.w3],
         ctx_tail_clean: true,
     };
-    compare_rows("selftest/good", std::slice::from_ref(vector), &[good], http1_outputs, failures);
+    compare_rows(
+        "selftest/good",
+        std::slice::from_ref(vector),
+        &[good],
+        http1_outputs,
+        failures,
+    );
     let accepted_good = failures.len() == baseline;
     failures.truncate(baseline);
 
@@ -1991,7 +1861,13 @@ fn run_comparator_self_test(kats_http: &[TestVector], failures: &mut Vec<Failure
         words: [0, 0, 0, expected.w3 + 1],
         ctx_tail_clean: true,
     };
-    compare_rows("selftest/bad-ctx", std::slice::from_ref(vector), &[bad], http1_outputs, failures);
+    compare_rows(
+        "selftest/bad-ctx",
+        std::slice::from_ref(vector),
+        &[bad],
+        http1_outputs,
+        failures,
+    );
     let rejected_bad = failures.len() == baseline + 1;
     failures.truncate(baseline);
 
@@ -2102,13 +1978,7 @@ pub fn run_full_parser_refinement_cli(repo_root: &Path, args: &[String]) -> Resu
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--noble-lower" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--noble-lower requires a path".to_string())?;
-                opts.noble_lower = Some(PathBuf::from(val));
-                i += 2;
-            }
+            "--noble-lower" => opts.noble_lower = Some(crate::take_cli_path_arg(args, &mut i)?),
             "--check" => {
                 opts.check = true;
                 i += 1;
@@ -2138,26 +2008,12 @@ pub fn run_full_parser_refinement_cli(repo_root: &Path, args: &[String]) -> Resu
                 opts.keep = true;
                 i += 1;
             }
-            "--module" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--module requires a path".to_string())?;
-                opts.module = Some(PathBuf::from(val));
-                i += 2;
-            }
+            "--module" => opts.module = Some(crate::take_cli_path_arg(args, &mut i)?),
             "--release-script" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--release-script requires a path".to_string())?;
-                opts.release_script = Some(PathBuf::from(val));
-                i += 2;
+                opts.release_script = Some(crate::take_cli_path_arg(args, &mut i)?);
             }
             "--transport-script" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--transport-script requires a path".to_string())?;
-                opts.transport_script = Some(PathBuf::from(val));
-                i += 2;
+                opts.transport_script = Some(crate::take_cli_path_arg(args, &mut i)?);
             }
             other => {
                 return Err(format!("unknown argument: {other}"));
@@ -2170,7 +2026,10 @@ pub fn run_full_parser_refinement_cli(repo_root: &Path, args: &[String]) -> Resu
     let res = run_full_parser_inner(repo_root, &opts, &tmp_dir);
 
     if opts.keep {
-        eprintln!("[full-parser] kept temporary directory: {}", tmp_dir.display());
+        eprintln!(
+            "[full-parser] kept temporary directory: {}",
+            tmp_dir.display()
+        );
     } else if let Err(cleanup_err) = crate::remove_dir_all_checked(&tmp_dir) {
         if res.is_ok() {
             return Err(cleanup_err);
@@ -2475,7 +2334,11 @@ fn run_full_parser_inner(
                 let drift_val = Value::Array(drift);
                 log(&format!(
                     "[full-parser] {}: {message}: {drift_val}",
-                    if opts.strict_route_ledger { "FAIL" } else { "WARNING" }
+                    if opts.strict_route_ledger {
+                        "FAIL"
+                    } else {
+                        "WARNING"
+                    }
                 ));
                 failures.push(FailureRecord {
                     code: "E_ROUTE_LEDGER_CHANGED".to_string(),
@@ -2631,4 +2494,3 @@ fn run_full_parser_inner(
         Ok(())
     }
 }
-

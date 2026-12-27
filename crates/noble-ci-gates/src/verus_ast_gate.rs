@@ -383,162 +383,116 @@ fn scan_tokens_for_forbidden(
             TokenTree::Ident(id) => {
                 let name = ident_base_name(id);
                 let (line, column) = span_line_col(id.span());
-                match name.as_str() {
-                    "unsafe" => {
-                        findings.push(ForbiddenTokenFinding {
-                            file: file.to_string(),
-                            line,
-                            column,
-                            kind: ForbiddenTokenKind::UnsafeKeyword,
-                            detail: "forbidden `unsafe` token".to_string(),
-                        });
-                    }
-                    "external_body" => {
-                        findings.push(ForbiddenTokenFinding {
-                            file: file.to_string(),
-                            line,
-                            column,
-                            kind: ForbiddenTokenKind::ExternalBody,
-                            detail: "forbidden Verus `external_body` bypass token".to_string(),
-                        });
-                    }
-                    "assume_specification" => {
-                        findings.push(ForbiddenTokenFinding {
-                            file: file.to_string(),
-                            line,
-                            column,
-                            kind: ForbiddenTokenKind::AssumeSpecification,
-                            detail: "forbidden Verus `assume_specification` bypass token"
-                                .to_string(),
-                        });
-                    }
-                    "external_fn_specification" => {
-                        findings.push(ForbiddenTokenFinding {
-                            file: file.to_string(),
-                            line,
-                            column,
-                            kind: ForbiddenTokenKind::ExternalFnSpecification,
-                            detail: "forbidden Verus `external_fn_specification` bypass token"
-                                .to_string(),
-                        });
-                    }
-                    "external_type_specification" => {
-                        findings.push(ForbiddenTokenFinding {
-                            file: file.to_string(),
-                            line,
-                            column,
-                            kind: ForbiddenTokenKind::ExternalTypeSpecification,
-                            detail: "forbidden Verus `external_type_specification` bypass token"
-                                .to_string(),
-                        });
-                    }
-                    "assume" => {
-                        findings.push(ForbiddenTokenFinding {
-                            file: file.to_string(),
-                            line,
-                            column,
-                            kind: ForbiddenTokenKind::AssumeCall,
-                            detail: "forbidden Verus `assume` verification-escape identifier"
-                                .to_string(),
-                        });
-                    }
-                    "admit" => {
-                        findings.push(ForbiddenTokenFinding {
-                            file: file.to_string(),
-                            line,
-                            column,
-                            kind: ForbiddenTokenKind::AdmitCall,
-                            detail: "forbidden Verus `admit` verification-escape identifier"
-                                .to_string(),
-                        });
-                    }
-                    "external" => {
-                        findings.push(ForbiddenTokenFinding {
-                            file: file.to_string(),
-                            line,
-                            column,
-                            kind: ForbiddenTokenKind::VerifierExternal,
-                            detail: "forbidden Verus `external` verification-escape identifier"
-                                .to_string(),
-                        });
-                    }
-                    "macro_rules" => {
-                        findings.push(ForbiddenTokenFinding {
-                            file: file.to_string(),
-                            line,
-                            column,
-                            kind: ForbiddenTokenKind::MacroRules,
-                            detail: "forbidden `macro_rules!` definition inside verified crate"
-                                .to_string(),
-                        });
-                    }
-                    "include" => {
-                        findings.push(ForbiddenTokenFinding {
-                            file: file.to_string(),
-                            line,
-                            column,
-                            kind: ForbiddenTokenKind::IncludeMacro,
-                            detail: "forbidden `include!` source redirection inside verified crate"
-                                .to_string(),
-                        });
-                    }
-                    "verifier" => {
-                        if i + 3 < len
-                            && is_punct_char(&tts[i + 1], ':')
-                            && is_punct_char(&tts[i + 2], ':')
-                        {
-                            if let TokenTree::Ident(rhs) = &tts[i + 3] {
-                                let rhs_name = ident_base_name(rhs);
-                                if rhs_name == "external" {
-                                    findings.push(ForbiddenTokenFinding {
-                                        file: file.to_string(),
-                                        line,
-                                        column,
-                                        kind: ForbiddenTokenKind::VerifierExternal,
-                                        detail: "forbidden `verifier::external` bypass".to_string(),
-                                    });
-                                    i += 4;
-                                    continue;
-                                } else if rhs_name == "axiom" {
-                                    findings.push(ForbiddenTokenFinding {
-                                        file: file.to_string(),
-                                        line,
-                                        column,
-                                        kind: ForbiddenTokenKind::VerifierAxiom,
-                                        detail: "forbidden `verifier::axiom` bypass".to_string(),
-                                    });
-                                    i += 4;
-                                    continue;
+                if let Some((kind, detail)) = match name.as_str() {
+                    "unsafe" => Some((
+                        ForbiddenTokenKind::UnsafeKeyword,
+                        "forbidden `unsafe` token",
+                    )),
+                    "external_body" => Some((
+                        ForbiddenTokenKind::ExternalBody,
+                        "forbidden Verus `external_body` bypass token",
+                    )),
+                    "assume_specification" => Some((
+                        ForbiddenTokenKind::AssumeSpecification,
+                        "forbidden Verus `assume_specification` bypass token",
+                    )),
+                    "external_fn_specification" => Some((
+                        ForbiddenTokenKind::ExternalFnSpecification,
+                        "forbidden Verus `external_fn_specification` bypass token",
+                    )),
+                    "external_type_specification" => Some((
+                        ForbiddenTokenKind::ExternalTypeSpecification,
+                        "forbidden Verus `external_type_specification` bypass token",
+                    )),
+                    "assume" => Some((
+                        ForbiddenTokenKind::AssumeCall,
+                        "forbidden Verus `assume` verification-escape identifier",
+                    )),
+                    "admit" => Some((
+                        ForbiddenTokenKind::AdmitCall,
+                        "forbidden Verus `admit` verification-escape identifier",
+                    )),
+                    "external" => Some((
+                        ForbiddenTokenKind::VerifierExternal,
+                        "forbidden Verus `external` verification-escape identifier",
+                    )),
+                    "macro_rules" => Some((
+                        ForbiddenTokenKind::MacroRules,
+                        "forbidden `macro_rules!` definition inside verified crate",
+                    )),
+                    "include" => Some((
+                        ForbiddenTokenKind::IncludeMacro,
+                        "forbidden `include!` source redirection inside verified crate",
+                    )),
+                    _ => None,
+                } {
+                    findings.push(ForbiddenTokenFinding {
+                        file: file.to_string(),
+                        line,
+                        column,
+                        kind,
+                        detail: detail.to_string(),
+                    });
+                } else {
+                    match name.as_str() {
+                        "verifier" => {
+                            if i + 3 < len
+                                && is_punct_char(&tts[i + 1], ':')
+                                && is_punct_char(&tts[i + 2], ':')
+                            {
+                                if let TokenTree::Ident(rhs) = &tts[i + 3] {
+                                    let rhs_name = ident_base_name(rhs);
+                                    if let Some((kind, detail)) = match rhs_name.as_str() {
+                                        "external" => Some((
+                                            ForbiddenTokenKind::VerifierExternal,
+                                            "forbidden `verifier::external` bypass",
+                                        )),
+                                        "axiom" => Some((
+                                            ForbiddenTokenKind::VerifierAxiom,
+                                            "forbidden `verifier::axiom` bypass",
+                                        )),
+                                        _ => None,
+                                    } {
+                                        findings.push(ForbiddenTokenFinding {
+                                            file: file.to_string(),
+                                            line,
+                                            column,
+                                            kind,
+                                            detail: detail.to_string(),
+                                        });
+                                        i += 4;
+                                        continue;
+                                    }
                                 }
                             }
                         }
-                    }
-                    "axiom" => {
-                        let next_is_fn = i + 1 < len && is_ident_named(&tts[i + 1], "fn");
-                        let next_is_mod_fn = i + 2 < len
-                            && (is_ident_named(&tts[i + 1], "proof")
-                                || is_ident_named(&tts[i + 1], "broadcast"))
-                            && is_ident_named(&tts[i + 2], "fn");
-                        if next_is_fn || next_is_mod_fn {
+                        "axiom" => {
+                            let next_is_fn = i + 1 < len && is_ident_named(&tts[i + 1], "fn");
+                            let next_is_mod_fn = i + 2 < len
+                                && (is_ident_named(&tts[i + 1], "proof")
+                                    || is_ident_named(&tts[i + 1], "broadcast"))
+                                && is_ident_named(&tts[i + 2], "fn");
+                            let (kind, detail) = if next_is_fn || next_is_mod_fn {
+                                (
+                                    ForbiddenTokenKind::AxiomFn,
+                                    "forbidden Verus `axiom fn` declaration",
+                                )
+                            } else {
+                                (
+                                    ForbiddenTokenKind::VerifierAxiom,
+                                    "forbidden Verus `axiom` verification-escape identifier",
+                                )
+                            };
                             findings.push(ForbiddenTokenFinding {
                                 file: file.to_string(),
                                 line,
                                 column,
-                                kind: ForbiddenTokenKind::AxiomFn,
-                                detail: "forbidden Verus `axiom fn` declaration".to_string(),
-                            });
-                        } else {
-                            findings.push(ForbiddenTokenFinding {
-                                file: file.to_string(),
-                                line,
-                                column,
-                                kind: ForbiddenTokenKind::VerifierAxiom,
-                                detail: "forbidden Verus `axiom` verification-escape identifier"
-                                    .to_string(),
+                                kind,
+                                detail: detail.to_string(),
                             });
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             TokenTree::Punct(p) if p.as_char() == '#' => {
@@ -1944,13 +1898,14 @@ fn compute_fn_blake3(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-fn compute_spec_fn_blake3(
+fn compute_tagged_item_blake3(
+    domain_tag: &[u8],
     qualified_name: &str,
     attributes: &[String],
-    definition_tokens: &str,
+    item_tokens: &str,
 ) -> Result<String, String> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"noble-verus-ast-spec-fn/v1\0");
+    hasher.update(domain_tag);
     hash_length_prefixed_str(&mut hasher, qualified_name);
 
     let attr_count = u64::try_from(attributes.len()).unwrap_or(u64::MAX);
@@ -1960,9 +1915,22 @@ fn compute_spec_fn_blake3(
         hash_canon_tokens(&mut hasher, &canon);
     }
 
-    let def_canon = canonicalize_str_tokens(definition_tokens)?;
-    hash_canon_tokens(&mut hasher, &def_canon);
+    let item_canon = canonicalize_str_tokens(item_tokens)?;
+    hash_canon_tokens(&mut hasher, &item_canon);
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn compute_spec_fn_blake3(
+    qualified_name: &str,
+    attributes: &[String],
+    definition_tokens: &str,
+) -> Result<String, String> {
+    compute_tagged_item_blake3(
+        b"noble-verus-ast-spec-fn/v1\0",
+        qualified_name,
+        attributes,
+        definition_tokens,
+    )
 }
 
 fn compute_pub_const_blake3(
@@ -1970,20 +1938,12 @@ fn compute_pub_const_blake3(
     attributes: &[String],
     declaration_tokens: &str,
 ) -> Result<String, String> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"noble-verus-ast-pub-const/v1\0");
-    hash_length_prefixed_str(&mut hasher, qualified_name);
-
-    let attr_count = u64::try_from(attributes.len()).unwrap_or(u64::MAX);
-    hasher.update(&attr_count.to_le_bytes());
-    for attr in attributes {
-        let canon = canonicalize_str_tokens(attr)?;
-        hash_canon_tokens(&mut hasher, &canon);
-    }
-
-    let decl_canon = canonicalize_str_tokens(declaration_tokens)?;
-    hash_canon_tokens(&mut hasher, &decl_canon);
-    Ok(hasher.finalize().to_hex().to_string())
+    compute_tagged_item_blake3(
+        b"noble-verus-ast-pub-const/v1\0",
+        qualified_name,
+        attributes,
+        declaration_tokens,
+    )
 }
 
 fn tokens_to_string(slice: &[TokenTree]) -> String {
@@ -2888,23 +2848,15 @@ fn cross_check_pins(
             });
             continue;
         };
-        if pinned.source != obs.source {
-            findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::SourcePathMismatch,
-                item: key.clone(),
-                detail: format!(
-                    "pinned source `{}` != observed `{}`",
-                    pinned.source, obs.source
-                ),
-            });
-        }
-        if let Some(msg) = compare_attr_lists(&pinned.attributes, &obs.attributes)? {
-            findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::TokenStreamDrift,
-                item: key.clone(),
-                detail: msg,
-            });
-        }
+        check_pinned_source_and_attrs(
+            key,
+            "",
+            &pinned.source,
+            &obs.source,
+            &pinned.attributes,
+            &obs.attributes,
+            &mut findings,
+        )?;
         let p_sig = canonicalize_str_tokens(&pinned.signature)?;
         let o_sig = canonicalize_str_tokens(&obs.signature_tokens)?;
         if p_sig != o_sig {
@@ -2952,23 +2904,15 @@ fn cross_check_pins(
             });
             continue;
         };
-        if pinned.source != obs.source {
-            findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::SourcePathMismatch,
-                item: key.clone(),
-                detail: format!(
-                    "spec fn pinned source `{}` != observed `{}`",
-                    pinned.source, obs.source
-                ),
-            });
-        }
-        if let Some(msg) = compare_attr_lists(&pinned.attributes, &obs.attributes)? {
-            findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::TokenStreamDrift,
-                item: key.clone(),
-                detail: format!("spec fn {msg}"),
-            });
-        }
+        check_pinned_source_and_attrs(
+            key,
+            "spec fn ",
+            &pinned.source,
+            &obs.source,
+            &pinned.attributes,
+            &obs.attributes,
+            &mut findings,
+        )?;
         match canonicalize_str_tokens(&pinned.definition) {
             Ok(p_def) => {
                 let o_def = canonicalize_str_tokens(&obs.definition_tokens)?;
@@ -3025,23 +2969,15 @@ fn cross_check_pins(
             });
             continue;
         };
-        if pinned.source != obs.source {
-            findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::SourcePathMismatch,
-                item: key.clone(),
-                detail: format!(
-                    "pub const pinned source `{}` != observed `{}`",
-                    pinned.source, obs.source
-                ),
-            });
-        }
-        if let Some(msg) = compare_attr_lists(&pinned.attributes, &obs.attributes)? {
-            findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::TokenStreamDrift,
-                item: key.clone(),
-                detail: format!("pub const {msg}"),
-            });
-        }
+        check_pinned_source_and_attrs(
+            key,
+            "pub const ",
+            &pinned.source,
+            &obs.source,
+            &pinned.attributes,
+            &obs.attributes,
+            &mut findings,
+        )?;
         let p_decl = canonicalize_str_tokens(&pinned.declaration)?;
         let o_decl = canonicalize_str_tokens(&obs.declaration_tokens)?;
         if p_decl != o_decl {
@@ -3117,88 +3053,105 @@ pub fn verify_ast_pins_file(
         });
         return findings;
     }
-    for (k, v) in all_fns {
-        match expected.functions.get(k) {
-            None => findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::PubFnUnpinned,
-                item: k.clone(),
-                detail: format!("unpinned function `{k}` in AST pins"),
-            }),
-            Some(pin) if pin != &v.token_blake3 => findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::TokenStreamDrift,
-                item: k.clone(),
-                detail: format!(
-                    "BLAKE3 drift for `{k}`: pinned {pin} != observed {}",
-                    v.token_blake3
-                ),
-            }),
-            Some(_) => {}
-        }
-    }
-    for k in expected.functions.keys() {
-        if !all_fns.contains_key(k) {
-            findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::PinnedFnMissing,
-                item: k.clone(),
-                detail: format!("stale AST pin for missing function `{k}`"),
-            });
-        }
-    }
-    for (k, v) in all_specs {
-        match expected.spec_fns.get(k) {
-            None => findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::SpecFnUnpinned,
-                item: k.clone(),
-                detail: format!("unpinned spec fn `{k}` in AST pins"),
-            }),
-            Some(pin) if pin != &v.token_blake3 => findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::TokenStreamDrift,
-                item: k.clone(),
-                detail: format!(
-                    "BLAKE3 drift for spec fn `{k}`: pinned {pin} != observed {}",
-                    v.token_blake3
-                ),
-            }),
-            Some(_) => {}
-        }
-    }
-    for k in expected.spec_fns.keys() {
-        if !all_specs.contains_key(k) {
-            findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::SpecFnStalePin,
-                item: k.clone(),
-                detail: format!("stale AST pin for missing spec fn `{k}`"),
-            });
-        }
-    }
-    for (k, v) in all_consts {
-        match expected.pub_consts.get(k) {
-            None => findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::PubConstUnpinned,
-                item: k.clone(),
-                detail: format!("unpinned pub const `{k}` in AST pins"),
-            }),
-            Some(pin) if pin != &v.token_blake3 => findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::TokenStreamDrift,
-                item: k.clone(),
-                detail: format!(
-                    "BLAKE3 drift for pub const `{k}`: pinned {pin} != observed {}",
-                    v.token_blake3
-                ),
-            }),
-            Some(_) => {}
-        }
-    }
-    for k in expected.pub_consts.keys() {
-        if !all_consts.contains_key(k) {
-            findings.push(RosterDriftFinding {
-                kind: RosterDriftKind::PubConstStalePin,
-                item: k.clone(),
-                detail: format!("stale AST pin for missing pub const `{k}`"),
-            });
-        }
-    }
+    check_pin_map(
+        all_fns
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.token_blake3.as_str())),
+        &expected.functions,
+        "function",
+        "",
+        RosterDriftKind::PubFnUnpinned,
+        RosterDriftKind::PinnedFnMissing,
+        &mut findings,
+    );
+    check_pin_map(
+        all_specs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.token_blake3.as_str())),
+        &expected.spec_fns,
+        "spec fn",
+        "spec fn ",
+        RosterDriftKind::SpecFnUnpinned,
+        RosterDriftKind::SpecFnStalePin,
+        &mut findings,
+    );
+    check_pin_map(
+        all_consts
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.token_blake3.as_str())),
+        &expected.pub_consts,
+        "pub const",
+        "pub const ",
+        RosterDriftKind::PubConstUnpinned,
+        RosterDriftKind::PubConstStalePin,
+        &mut findings,
+    );
     findings
+}
+
+fn check_pinned_source_and_attrs(
+    key: &str,
+    prefix: &str,
+    pinned_source: &str,
+    obs_source: &str,
+    pinned_attrs: &[String],
+    obs_attrs: &[String],
+    findings: &mut Vec<RosterDriftFinding>,
+) -> Result<(), String> {
+    if pinned_source != obs_source {
+        findings.push(RosterDriftFinding {
+            kind: RosterDriftKind::SourcePathMismatch,
+            item: key.to_string(),
+            detail: format!("{prefix}pinned source `{pinned_source}` != observed `{obs_source}`"),
+        });
+    }
+    if let Some(msg) = compare_attr_lists(pinned_attrs, obs_attrs)? {
+        findings.push(RosterDriftFinding {
+            kind: RosterDriftKind::TokenStreamDrift,
+            item: key.to_string(),
+            detail: format!("{prefix}{msg}"),
+        });
+    }
+    Ok(())
+}
+
+fn check_pin_map<'a>(
+    observed: impl Iterator<Item = (&'a str, &'a str)>,
+    expected: &BTreeMap<String, String>,
+    noun: &str,
+    drift_prefix: &str,
+    unpinned_kind: RosterDriftKind,
+    stale_kind: RosterDriftKind,
+    findings: &mut Vec<RosterDriftFinding>,
+) {
+    let mut seen = BTreeSet::new();
+    for (k, observed_hash) in observed {
+        seen.insert(k);
+        match expected.get(k) {
+            None => findings.push(RosterDriftFinding {
+                kind: unpinned_kind,
+                item: k.to_string(),
+                detail: format!("unpinned {noun} `{k}` in AST pins"),
+            }),
+            Some(pin) if pin != observed_hash => findings.push(RosterDriftFinding {
+                kind: RosterDriftKind::TokenStreamDrift,
+                item: k.to_string(),
+                detail: format!(
+                    "BLAKE3 drift for {drift_prefix}`{k}`: pinned {pin} != observed {observed_hash}"
+                ),
+            }),
+            Some(_) => {}
+        }
+    }
+    for k in expected.keys() {
+        if !seen.contains(k.as_str()) {
+            findings.push(RosterDriftFinding {
+                kind: stale_kind,
+                item: k.clone(),
+                detail: format!("stale AST pin for missing {noun} `{k}`"),
+            });
+        }
+    }
 }
 
 // ============================================================================
@@ -3206,21 +3159,7 @@ pub fn verify_ast_pins_file(
 // ============================================================================
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("failed reading directory {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("failed reading entry in {}: {e}", dir.display()))?;
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|e| format!("failed reading file type for {}: {e}", path.display()))?;
-        if file_type.is_dir() {
-            collect_rs_files(&path, out)?;
-        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-    Ok(())
+    crate::collect_files_with_ext(dir, "rs", false, out)
 }
 
 fn compute_corpus_ast_blake3(

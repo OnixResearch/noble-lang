@@ -256,9 +256,7 @@ fn make_record(mut rec: ClaimRecord) -> Result<ClaimRecord, String> {
 
 fn assert_eq_str(ctx: &str, actual: Option<&str>, expected: &str) -> Result<(), String> {
     if actual != Some(expected) {
-        return Err(format!(
-            "{ctx}: expected \"{expected}\", got {actual:?}"
-        ));
+        return Err(format!("{ctx}: expected \"{expected}\", got {actual:?}"));
     }
     Ok(())
 }
@@ -288,8 +286,8 @@ fn require_u64(val: &Value, path: &str) -> Result<u64, String> {
 }
 
 fn read_json_file(path: &Path) -> Result<Value, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
     serde_json::from_str(&raw).map_err(|e| format!("invalid JSON in {}: {e}", path.display()))
 }
 
@@ -329,7 +327,9 @@ pub fn verify_frozen_dossier_file(
         &format!("{relpath}.spec_canonical_json"),
     )?;
     let contract_canon_raw = require_str(
-        artifact.get("contract_canonical_json").unwrap_or(&Value::Null),
+        artifact
+            .get("contract_canonical_json")
+            .unwrap_or(&Value::Null),
         &format!("{relpath}.contract_canonical_json"),
     )?;
     let abi_canon_raw = require_str(
@@ -351,7 +351,9 @@ pub fn verify_frozen_dossier_file(
     }
     let recomputed_contract_canon = canonical_json(&contract_val)?;
     if recomputed_contract_canon != contract_canon_raw {
-        return Err(format!("{relpath}: contract_canonical_json is not canonical"));
+        return Err(format!(
+            "{relpath}: contract_canonical_json is not canonical"
+        ));
     }
     let recomputed_abi_canon = canonical_json(&abi_val)?;
     if recomputed_abi_canon != abi_canon_raw {
@@ -460,7 +462,9 @@ pub fn verify_frozen_dossier_file(
         &format!("{relpath}.dual_spec_agreement.cases_checked"),
     )?;
     if dual_spec_cases == 0 {
-        return Err(format!("{relpath}: dual_spec_agreement.cases_checked must be > 0"));
+        return Err(format!(
+            "{relpath}: dual_spec_agreement.cases_checked must be > 0"
+        ));
     }
 
     let mut_summary = dossier
@@ -666,7 +670,9 @@ fn verify_stage0_behavioral_identities(
         || nvme.contract_canonical_json.contains("856")
         || !nvme.abi_canonical_json.contains("\"max_stack_bytes\":856")
     {
-        return Err("Stage 0 Vector 1 failed: Layer 1-2 leaked candidate SSA/target/stack".to_string());
+        return Err(
+            "Stage 0 Vector 1 failed: Layer 1-2 leaked candidate SSA/target/stack".to_string(),
+        );
     }
 
     // Invariance Vector 2: Capability change mutates contract_id & abi_id, leaving spec_id unchanged
@@ -685,8 +691,10 @@ fn verify_stage0_behavioral_identities(
         sorted.insert("nvme.queue.mmio_doorbell".to_string());
         *caps = sorted.into_iter().map(Value::String).collect();
     }
-    let extra_cap_contract_id =
-        blake3_domain("noble-contract/v1", canonical_json(&extra_cap_contract)?.as_bytes());
+    let extra_cap_contract_id = blake3_domain(
+        "noble-contract/v1",
+        canonical_json(&extra_cap_contract)?.as_bytes(),
+    );
     let mut extra_cap_abi: Value = serde_json::from_str(&nvme.abi_canonical_json)
         .map_err(|e| format!("parsing nvme abi JSON: {e}"))?;
     extra_cap_abi["contract_id"] = Value::String(extra_cap_contract_id.clone());
@@ -696,7 +704,10 @@ fn verify_stage0_behavioral_identities(
         || extra_cap_contract_id == nvme.contract_id
         || extra_cap_abi_id == nvme.abi_id
     {
-        return Err("Stage 0 Vector 2 failed: capability change did not isolate contract_id/abi_id".to_string());
+        return Err(
+            "Stage 0 Vector 2 failed: capability change did not isolate contract_id/abi_id"
+                .to_string(),
+        );
     }
 
     // Invariance Vector 3: max_stack_bytes / target change mutates abi_id only
@@ -712,7 +723,9 @@ fn verify_stage0_behavioral_identities(
     if alt_stack_abi["contract_id"].as_str() != Some(nvme.contract_id.as_str())
         || alt_stack_abi_id == nvme.abi_id
     {
-        return Err("Stage 0 Vector 3a failed: stack ceiling change did not mutate abi_id".to_string());
+        return Err(
+            "Stage 0 Vector 3a failed: stack ceiling change did not mutate abi_id".to_string(),
+        );
     }
 
     let mut arm64_abi: Value = serde_json::from_str(&nvme.abi_canonical_json)
@@ -737,7 +750,9 @@ fn verify_stage0_behavioral_identities(
         || gpu.contract_canonical_json.contains("x86_64")
         || gpu.contract_canonical_json.contains("872")
     {
-        return Err("Stage 0 GPU invariance failed: Layer 2 leaked candidate SSA/target/stack".to_string());
+        return Err(
+            "Stage 0 GPU invariance failed: Layer 2 leaked candidate SSA/target/stack".to_string(),
+        );
     }
 
     let composed_approval_blake3 = verify_detached_composed_approval(repo_root)?;
@@ -758,54 +773,7 @@ fn resolve_tool_binary(
     bin_name: &str,
     repo_root: &Path,
 ) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        if p.is_file() {
-            return Ok(p);
-        }
-        return Err(format!("explicit binary '{bin_name}' not found: {}", p.display()));
-    }
-    if let Ok(env_val) = std::env::var(env_name) {
-        if !env_val.is_empty() {
-            let p = PathBuf::from(env_val);
-            if p.is_file() {
-                return Ok(p);
-            }
-            return Err(format!("{env_name} binary '{bin_name}' not found: {}", p.display()));
-        }
-    }
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(bin_name));
-        }
-    }
-    candidates.push(repo_root.join("target/release").join(bin_name));
-    candidates.push(repo_root.join("target/debug").join(bin_name));
-    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-        if !target_dir.is_empty() {
-            candidates.push(PathBuf::from(&target_dir).join("release").join(bin_name));
-            candidates.push(PathBuf::from(&target_dir).join("debug").join(bin_name));
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            candidates.push(PathBuf::from(&home).join(".cargo-target/release").join(bin_name));
-            candidates.push(PathBuf::from(&home).join(".cargo-target/debug").join(bin_name));
-        }
-    }
-    for c in &candidates {
-        if c.is_file() {
-            return Ok(c.clone());
-        }
-    }
-    let checked = candidates
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(format!(
-        "Required binary '{bin_name}' not found (checked {checked}). Build with: cargo build --release -p noble-pcc -p noble-lower"
-    ))
+    crate::resolve_noble_tool(explicit, env_name, bin_name, repo_root, true)
 }
 
 fn run_cmd(
@@ -864,7 +832,10 @@ fn render_ledger_adoc(
         .ok_or_else(|| "bundle_report missing joined_kernels".to_string())?;
     let mut joined_parts = Vec::with_capacity(joined_kernels.len());
     for j in joined_kernels {
-        let sym = require_str(j.get("entry_symbol").unwrap_or(&Value::Null), "joined.entry_symbol")?;
+        let sym = require_str(
+            j.get("entry_symbol").unwrap_or(&Value::Null),
+            "joined.entry_symbol",
+        )?;
         let src = require_str(
             j.get("source_observation_model").unwrap_or(&Value::Null),
             "joined.source_observation_model",
@@ -903,10 +874,7 @@ fn render_ledger_adoc(
             boot.get("boot_entry_vaddr").unwrap_or(&Value::Null),
             "boot_entry_vaddr",
         )?;
-        let pml4 = require_u64(
-            boot.get("pml4_vaddr").unwrap_or(&Value::Null),
-            "pml4_vaddr",
-        )?;
+        let pml4 = require_u64(boot.get("pml4_vaddr").unwrap_or(&Value::Null), "pml4_vaddr")?;
         let guard = require_u64(
             boot.get("guard_vaddr").unwrap_or(&Value::Null),
             "guard_vaddr",
@@ -1156,45 +1124,18 @@ pub fn run_verify_release_claims_cli(repo_root: &Path, args: &[String]) -> Resul
                 i += 1;
             }
             "--olean-dir" => {
-                let _ = args
-                    .get(i + 1)
-                    .ok_or_else(|| format!("{} requires a path", args[i]))?;
-                i += 2;
+                let _ = crate::take_cli_path_arg(args, &mut i)?;
             }
             "--out-admitted-composed-json" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--out-admitted-composed-json requires a path".to_string())?;
-                opts.out_admitted_composed_json = Some(PathBuf::from(val));
-                i += 2;
+                opts.out_admitted_composed_json = Some(crate::take_cli_path_arg(args, &mut i)?);
             }
             "--out-admitted-composed-elf" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--out-admitted-composed-elf requires a path".to_string())?;
-                opts.out_admitted_composed_elf = Some(PathBuf::from(val));
-                i += 2;
+                opts.out_admitted_composed_elf = Some(crate::take_cli_path_arg(args, &mut i)?);
             }
-            "--noble-pcc" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--noble-pcc requires a path".to_string())?;
-                opts.noble_pcc = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "--noble-lower" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--noble-lower requires a path".to_string())?;
-                opts.noble_lower = Some(PathBuf::from(val));
-                i += 2;
-            }
+            "--noble-pcc" => opts.noble_pcc = Some(crate::take_cli_path_arg(args, &mut i)?),
+            "--noble-lower" => opts.noble_lower = Some(crate::take_cli_path_arg(args, &mut i)?),
             "--repo-root" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--repo-root requires a path".to_string())?;
-                opts.repo_root_override = Some(PathBuf::from(val));
-                i += 2;
+                opts.repo_root_override = Some(crate::take_cli_path_arg(args, &mut i)?);
             }
             other => {
                 return Err(format!("unknown argument `{other}`"));
@@ -1209,13 +1150,15 @@ pub fn run_verify_release_claims_cli(repo_root: &Path, args: &[String]) -> Resul
         );
     }
 
-    let root = opts
-        .repo_root_override
-        .as_deref()
-        .unwrap_or(repo_root);
-    let noble_pcc_bin = resolve_tool_binary(opts.noble_pcc.clone(), "NOBLE_PCC_BIN", "noble-pcc", root)?;
-    let noble_lower_bin =
-        resolve_tool_binary(opts.noble_lower.clone(), "NOBLE_LOWER_BIN", "noble-lower", root)?;
+    let root = opts.repo_root_override.as_deref().unwrap_or(repo_root);
+    let noble_pcc_bin =
+        resolve_tool_binary(opts.noble_pcc.clone(), "NOBLE_PCC_BIN", "noble-pcc", root)?;
+    let noble_lower_bin = resolve_tool_binary(
+        opts.noble_lower.clone(),
+        "NOBLE_LOWER_BIN",
+        "noble-lower",
+        root,
+    )?;
 
     let nx_nvme = read_json_file(
         &root.join("verification/gpu-lower/receipts/nx-nvme-connected-e2e-receipt.json"),
@@ -1348,13 +1291,46 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
     let boot = profile_report
         .get("boot_audit")
         .ok_or_else(|| "1A missing boot_audit".to_string())?;
-    assert_eq_u64("1A.boot_entry_vaddr", boot.get("boot_entry_vaddr").and_then(Value::as_u64), 0x0020_0000)?;
-    assert_eq_u64("1A.xen_phys32_entry", boot.get("xen_phys32_entry").and_then(Value::as_u64), 0x0020_0000)?;
-    assert_eq_u64("1A.pml4_vaddr", boot.get("pml4_vaddr").and_then(Value::as_u64), 0x0020_f000)?;
-    assert_eq_u64("1A.guard_vaddr", boot.get("guard_vaddr").and_then(Value::as_u64), 0x0023_0000)?;
-    assert_eq_bool("1A.initial_embedded_mappings_only", boot.get("initial_embedded_mappings_only").and_then(Value::as_bool), true)?;
-    assert_eq_u64("1A.total_exec_rx_bytes", profile_report.get("total_exec_rx_bytes").and_then(Value::as_u64), 61440)?;
-    assert_eq_u64("1A.unverified_rx_bytes", profile_report.get("unverified_rx_bytes").and_then(Value::as_u64), 61440 - NVME_LEN)?;
+    assert_eq_u64(
+        "1A.boot_entry_vaddr",
+        boot.get("boot_entry_vaddr").and_then(Value::as_u64),
+        0x0020_0000,
+    )?;
+    assert_eq_u64(
+        "1A.xen_phys32_entry",
+        boot.get("xen_phys32_entry").and_then(Value::as_u64),
+        0x0020_0000,
+    )?;
+    assert_eq_u64(
+        "1A.pml4_vaddr",
+        boot.get("pml4_vaddr").and_then(Value::as_u64),
+        0x0020_f000,
+    )?;
+    assert_eq_u64(
+        "1A.guard_vaddr",
+        boot.get("guard_vaddr").and_then(Value::as_u64),
+        0x0023_0000,
+    )?;
+    assert_eq_bool(
+        "1A.initial_embedded_mappings_only",
+        boot.get("initial_embedded_mappings_only")
+            .and_then(Value::as_bool),
+        true,
+    )?;
+    assert_eq_u64(
+        "1A.total_exec_rx_bytes",
+        profile_report
+            .get("total_exec_rx_bytes")
+            .and_then(Value::as_u64),
+        61440,
+    )?;
+    assert_eq_u64(
+        "1A.unverified_rx_bytes",
+        profile_report
+            .get("unverified_rx_bytes")
+            .and_then(Value::as_u64),
+        61440 - NVME_LEN,
+    )?;
 
     // Stage 1B Positive Control: r5-hw-full
     let full_profile_report = build_static_profile_report(
@@ -1364,9 +1340,27 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         NVME_LEN + GPU_LEN,
         53937,
     )?;
-    assert_eq_u64("1B.total_exec_rx_bytes", full_profile_report.get("total_exec_rx_bytes").and_then(Value::as_u64), 61440)?;
-    assert_eq_u64("1B.covered_rx_bytes", full_profile_report.get("covered_rx_bytes").and_then(Value::as_u64), NVME_LEN + GPU_LEN)?;
-    assert_eq_u64("1B.unverified_rx_bytes", full_profile_report.get("unverified_rx_bytes").and_then(Value::as_u64), 53937)?;
+    assert_eq_u64(
+        "1B.total_exec_rx_bytes",
+        full_profile_report
+            .get("total_exec_rx_bytes")
+            .and_then(Value::as_u64),
+        61440,
+    )?;
+    assert_eq_u64(
+        "1B.covered_rx_bytes",
+        full_profile_report
+            .get("covered_rx_bytes")
+            .and_then(Value::as_u64),
+        NVME_LEN + GPU_LEN,
+    )?;
+    assert_eq_u64(
+        "1B.unverified_rx_bytes",
+        full_profile_report
+            .get("unverified_rx_bytes")
+            .and_then(Value::as_u64),
+        53937,
+    )?;
 
     // Stage 1C: verify-static-pvh-entry on NVMe + GPU slots
     let nvme_res = run_cmd(
@@ -1387,16 +1381,40 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         "noble-pcc verify-static-pvh-entry (os_nvme_queue_exec)",
     )?;
     let nvme_report = parse_stdout_json(&nvme_res, "verify-static-pvh-entry nvme")?;
-    assert_eq_bool("1C.nvme.verified", nvme_report.get("verified").and_then(Value::as_bool), true)?;
-    assert_eq_bool("1C.nvme.file_backed", nvme_report.get("file_backed").and_then(Value::as_bool), true)?;
-    assert_eq_bool("1C.nvme.wx_enforced", nvme_report.get("wx_enforced").and_then(Value::as_bool), true)?;
-    assert_eq_u64("1C.nvme.file_offset", nvme_report.get("file_offset").and_then(Value::as_u64), NVME_EXPECTED_OFFSET as u64)?;
-    assert_eq_str("1C.nvme.range_blake3", nvme_report.get("range_blake3").and_then(Value::as_str), NVME_EXPECTED_BLAKE3)?;
+    assert_eq_bool(
+        "1C.nvme.verified",
+        nvme_report.get("verified").and_then(Value::as_bool),
+        true,
+    )?;
+    assert_eq_bool(
+        "1C.nvme.file_backed",
+        nvme_report.get("file_backed").and_then(Value::as_bool),
+        true,
+    )?;
+    assert_eq_bool(
+        "1C.nvme.wx_enforced",
+        nvme_report.get("wx_enforced").and_then(Value::as_bool),
+        true,
+    )?;
+    assert_eq_u64(
+        "1C.nvme.file_offset",
+        nvme_report.get("file_offset").and_then(Value::as_u64),
+        NVME_EXPECTED_OFFSET as u64,
+    )?;
+    assert_eq_str(
+        "1C.nvme.range_blake3",
+        nvme_report.get("range_blake3").and_then(Value::as_str),
+        NVME_EXPECTED_BLAKE3,
+    )?;
     let profile_img_b3 = require_str(
         profile_report.get("image_blake3").unwrap_or(&Value::Null),
         "1A.image_blake3",
     )?;
-    assert_eq_str("1C.nvme.image_blake3", nvme_report.get("image_blake3").and_then(Value::as_str), profile_img_b3)?;
+    assert_eq_str(
+        "1C.nvme.image_blake3",
+        nvme_report.get("image_blake3").and_then(Value::as_str),
+        profile_img_b3,
+    )?;
 
     let gpu_res = run_cmd(
         root,
@@ -1416,10 +1434,26 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         "noble-pcc verify-static-pvh-entry (os_gpu_compositor_exec)",
     )?;
     let gpu_report = parse_stdout_json(&gpu_res, "verify-static-pvh-entry gpu")?;
-    assert_eq_bool("1C.gpu.verified", gpu_report.get("verified").and_then(Value::as_bool), true)?;
-    assert_eq_bool("1C.gpu.file_backed", gpu_report.get("file_backed").and_then(Value::as_bool), true)?;
-    assert_eq_bool("1C.gpu.wx_enforced", gpu_report.get("wx_enforced").and_then(Value::as_bool), true)?;
-    assert_eq_str("1C.gpu.range_blake3", gpu_report.get("range_blake3").and_then(Value::as_str), GPU_EXPECTED_BLAKE3)?;
+    assert_eq_bool(
+        "1C.gpu.verified",
+        gpu_report.get("verified").and_then(Value::as_bool),
+        true,
+    )?;
+    assert_eq_bool(
+        "1C.gpu.file_backed",
+        gpu_report.get("file_backed").and_then(Value::as_bool),
+        true,
+    )?;
+    assert_eq_bool(
+        "1C.gpu.wx_enforced",
+        gpu_report.get("wx_enforced").and_then(Value::as_bool),
+        true,
+    )?;
+    assert_eq_str(
+        "1C.gpu.range_blake3",
+        gpu_report.get("range_blake3").and_then(Value::as_str),
+        GPU_EXPECTED_BLAKE3,
+    )?;
     assert_eq_str(
         "1C.gpu.image_blake3",
         gpu_report.get("image_blake3").and_then(Value::as_str),
@@ -1454,7 +1488,10 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         "negative control: 1-bit tampered PVH ELF at 0x0020d000",
     )?;
     if !combined_output(&tamper_res).contains("E_LOADER_RANGE_BLAKE3_MISMATCH") {
-        return Err("1-bit tampered PVH ELF must fail closed with E_LOADER_RANGE_BLAKE3_MISMATCH".to_string());
+        return Err(
+            "1-bit tampered PVH ELF must fail closed with E_LOADER_RANGE_BLAKE3_MISMATCH"
+                .to_string(),
+        );
     }
 
     let gpu_file_offset = require_u64(
@@ -1487,7 +1524,10 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         "negative control: 1-bit tampered PVH ELF at 0x0020e000",
     )?;
     if !combined_output(&gpu_tamper_res).contains("E_LOADER_RANGE_BLAKE3_MISMATCH") {
-        return Err("1-bit tampered GPU slot must fail closed with E_LOADER_RANGE_BLAKE3_MISMATCH".to_string());
+        return Err(
+            "1-bit tampered GPU slot must fail closed with E_LOADER_RANGE_BLAKE3_MISMATCH"
+                .to_string(),
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -1510,8 +1550,8 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         false,
         "noble-lower build-pure-noble-os --r5-hw-composed",
     )?;
-    let composed_bytes_orig = fs::read(&composed_elf_path)
-        .map_err(|e| format!("failed reading composed ELF: {e}"))?;
+    let composed_bytes_orig =
+        fs::read(&composed_elf_path).map_err(|e| format!("failed reading composed ELF: {e}"))?;
     let composed_static = build_static_profile_report(
         "r5-hw-composed-authorized-nvme",
         &composed_bytes_orig,
@@ -1519,8 +1559,20 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         COMPOSED_ROOT_PROVEN_BODY_UNION,
         8192,
     )?;
-    assert_eq_u64("1G.total_exec_rx_bytes", composed_static.get("total_exec_rx_bytes").and_then(Value::as_u64), 20480)?;
-    assert_eq_u64("1G.unverified_rx_bytes", composed_static.get("unverified_rx_bytes").and_then(Value::as_u64), 6262)?;
+    assert_eq_u64(
+        "1G.total_exec_rx_bytes",
+        composed_static
+            .get("total_exec_rx_bytes")
+            .and_then(Value::as_u64),
+        20480,
+    )?;
+    assert_eq_u64(
+        "1G.unverified_rx_bytes",
+        composed_static
+            .get("unverified_rx_bytes")
+            .and_then(Value::as_u64),
+        6262,
+    )?;
     let composed_entry_res = run_cmd(
         root,
         ctx.noble_pcc_bin,
@@ -1539,8 +1591,16 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         "noble-pcc verify-static-pvh-entry (composed root)",
     )?;
     let composed_entry = parse_stdout_json(&composed_entry_res, "composed root entry")?;
-    assert_eq_bool("1G.entry.verified", composed_entry.get("verified").and_then(Value::as_bool), true)?;
-    assert_eq_str("1G.entry.range_blake3", composed_entry.get("range_blake3").and_then(Value::as_str), COMPOSED_ROOT_ARTIFACT_BLAKE3)?;
+    assert_eq_bool(
+        "1G.entry.verified",
+        composed_entry.get("verified").and_then(Value::as_bool),
+        true,
+    )?;
+    assert_eq_str(
+        "1G.entry.range_blake3",
+        composed_entry.get("range_blake3").and_then(Value::as_str),
+        COMPOSED_ROOT_ARTIFACT_BLAKE3,
+    )?;
     if let Some(ref out_json_path) = ctx.opts.out_admitted_composed_json {
         write_admitted_composed_json(out_json_path, &composed_static)?;
     }
@@ -1621,7 +1681,10 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         COMPOSED_ROOT_PROVEN_BODY_UNION,
         8192,
     )?;
-    let mut step3_b_intervals = [ExecInterval { start_vaddr: 0, end_vaddr: 0 }; MAX_STATIC_PVH_EXEC_INTERVALS];
+    let mut step3_b_intervals = [ExecInterval {
+        start_vaddr: 0,
+        end_vaddr: 0,
+    }; MAX_STATIC_PVH_EXEC_INTERVALS];
     step3_b_intervals[0] = R5_COMPOSED_BOOT_LAYOUT.exec_intervals[0];
     step3_b_intervals[1] = ExecInterval {
         start_vaddr: 0x0020_1000,
@@ -1648,11 +1711,21 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
     // -------------------------------------------------------------------------
     // Stage 2: Live Closed ClaimRegistry Gate via Real noble-pcc Binary
     // -------------------------------------------------------------------------
-    let p2_nvme = read_json_file(&root.join("verification/gpu-lower/receipts/p2-nvme-e2e-spec-receipt.json"))?;
-    let p3_pt = read_json_file(&root.join("verification/gpu-lower/receipts/p3-pt-boot-bridge-receipt.json"))?;
-    let p2c_bv = read_json_file(&root.join("verification/gpu-lower/receipts/p2c-bp-bv-validator-receipt.json"))?;
-    let p2c_pddb = read_json_file(&root.join("verification/gpu-lower/receipts/p2c-pddb-aead-spec-receipt.json"))?;
-    let r5_live = read_json_file(&root.join("verification/gpu-lower/receipts/r5-live-nvme-gpu-hw-receipt.json"))?;
+    let p2_nvme = read_json_file(
+        &root.join("verification/gpu-lower/receipts/p2-nvme-e2e-spec-receipt.json"),
+    )?;
+    let p3_pt = read_json_file(
+        &root.join("verification/gpu-lower/receipts/p3-pt-boot-bridge-receipt.json"),
+    )?;
+    let p2c_bv = read_json_file(
+        &root.join("verification/gpu-lower/receipts/p2c-bp-bv-validator-receipt.json"),
+    )?;
+    let p2c_pddb = read_json_file(
+        &root.join("verification/gpu-lower/receipts/p2c-pddb-aead-spec-receipt.json"),
+    )?;
+    let r5_live = read_json_file(
+        &root.join("verification/gpu-lower/receipts/r5-live-nvme-gpu-hw-receipt.json"),
+    )?;
 
     let zero32 = "0".repeat(64);
     let lean_dual_closure = "lean-4.35.0+nanoda_bin-8mib+leanchecker-paranoid-fresh";
@@ -1759,11 +1832,30 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         dependencies: Vec::new(),
     })?;
 
-    let nx_nvme_ssa = require_str(ctx.nx_nvme.get("canonical_ssa_blake3").unwrap_or(&Value::Null), "nx_nvme.canonical_ssa_blake3")?;
-    let gpu_ssa = require_str(ctx.p2b_gpu.pointer("/pvh_elf_gpu_compositor_join/ssa_blake3").unwrap_or(&Value::Null), "p2b_gpu.ssa_blake3")?;
-    let nvme_range_b3 = require_str(nvme_report.get("range_blake3").unwrap_or(&Value::Null), "nvme_report.range_blake3")?;
-    let nvme_image_b3 = require_str(nvme_report.get("image_blake3").unwrap_or(&Value::Null), "nvme_report.image_blake3")?;
-    let gpu_range_b3 = require_str(gpu_report.get("range_blake3").unwrap_or(&Value::Null), "gpu_report.range_blake3")?;
+    let nx_nvme_ssa = require_str(
+        ctx.nx_nvme
+            .get("canonical_ssa_blake3")
+            .unwrap_or(&Value::Null),
+        "nx_nvme.canonical_ssa_blake3",
+    )?;
+    let gpu_ssa = require_str(
+        ctx.p2b_gpu
+            .pointer("/pvh_elf_gpu_compositor_join/ssa_blake3")
+            .unwrap_or(&Value::Null),
+        "p2b_gpu.ssa_blake3",
+    )?;
+    let nvme_range_b3 = require_str(
+        nvme_report.get("range_blake3").unwrap_or(&Value::Null),
+        "nvme_report.range_blake3",
+    )?;
+    let nvme_image_b3 = require_str(
+        nvme_report.get("image_blake3").unwrap_or(&Value::Null),
+        "nvme_report.image_blake3",
+    )?;
+    let gpu_range_b3 = require_str(
+        gpu_report.get("range_blake3").unwrap_or(&Value::Null),
+        "gpu_report.range_blake3",
+    )?;
 
     let nvme_source_prop = make_record(ClaimRecord {
         claim_id: zero32.clone(),
@@ -1956,23 +2048,100 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         "noble-pcc check-claim-registry (connected NVMe + GPU bundle)",
     )?;
     let bundle_report = parse_stdout_json(&reg_res, "check-claim-registry")?;
-    assert_eq_bool("2.passed", bundle_report.get("passed").and_then(Value::as_bool), true)?;
-    assert_eq_str("2.provenance", bundle_report.get("provenance").and_then(Value::as_str), "declarative-display-only")?;
-    assert_eq_u64("2.total_records", bundle_report.get("total_records").and_then(Value::as_u64), all_records.len() as u64)?;
-    assert_eq_u64("2.model_theorem_count", bundle_report.get("model_theorem_count").and_then(Value::as_u64), 3)?;
-    assert_eq_u64("2.source_property_count", bundle_report.get("source_property_count").and_then(Value::as_u64), 2)?;
-    assert_eq_u64("2.byte_refinement_count", bundle_report.get("byte_refinement_count").and_then(Value::as_u64), 2)?;
-    assert_eq_u64("2.image_composition_count", bundle_report.get("image_composition_count").and_then(Value::as_u64), 1)?;
-    assert_eq_u64("2.observed_run_count", bundle_report.get("observed_run_count").and_then(Value::as_u64), 2)?;
-    let jk = bundle_report.get("joined_kernels").and_then(Value::as_array).ok_or_else(|| "2 missing joined_kernels".to_string())?;
+    assert_eq_bool(
+        "2.passed",
+        bundle_report.get("passed").and_then(Value::as_bool),
+        true,
+    )?;
+    assert_eq_str(
+        "2.provenance",
+        bundle_report.get("provenance").and_then(Value::as_str),
+        "declarative-display-only",
+    )?;
+    assert_eq_u64(
+        "2.total_records",
+        bundle_report.get("total_records").and_then(Value::as_u64),
+        all_records.len() as u64,
+    )?;
+    assert_eq_u64(
+        "2.model_theorem_count",
+        bundle_report
+            .get("model_theorem_count")
+            .and_then(Value::as_u64),
+        3,
+    )?;
+    assert_eq_u64(
+        "2.source_property_count",
+        bundle_report
+            .get("source_property_count")
+            .and_then(Value::as_u64),
+        2,
+    )?;
+    assert_eq_u64(
+        "2.byte_refinement_count",
+        bundle_report
+            .get("byte_refinement_count")
+            .and_then(Value::as_u64),
+        2,
+    )?;
+    assert_eq_u64(
+        "2.image_composition_count",
+        bundle_report
+            .get("image_composition_count")
+            .and_then(Value::as_u64),
+        1,
+    )?;
+    assert_eq_u64(
+        "2.observed_run_count",
+        bundle_report
+            .get("observed_run_count")
+            .and_then(Value::as_u64),
+        2,
+    )?;
+    let jk = bundle_report
+        .get("joined_kernels")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "2 missing joined_kernels".to_string())?;
     assert_eq_u64("2.joined_kernels.len", Some(jk.len() as u64), 2)?;
-    assert_eq_str("2.jk0.entry_symbol", jk[0].get("entry_symbol").and_then(Value::as_str), NVME_SYMBOL)?;
-    assert_eq_str("2.jk0.source_observation_model", jk[0].get("source_observation_model").and_then(Value::as_str), "noble-storeworld-ssa")?;
-    assert_eq_str("2.jk0.target_observation_model", jk[0].get("target_observation_model").and_then(Value::as_str), "x86_64-sysv-pvh")?;
-    assert_eq_str("2.jk0.composition_theorem", jk[0].get("composition_theorem").and_then(Value::as_str), NVME_COMPOSITION_THEOREM)?;
-    assert_eq_str("2.jk0.provenance", jk[0].get("provenance").and_then(Value::as_str), "declarative-display-only")?;
-    assert_eq_str("2.jk1.entry_symbol", jk[1].get("entry_symbol").and_then(Value::as_str), GPU_SYMBOL)?;
-    assert_eq_str("2.jk1.composition_theorem", jk[1].get("composition_theorem").and_then(Value::as_str), GPU_COMPOSITION_THEOREM)?;
+    assert_eq_str(
+        "2.jk0.entry_symbol",
+        jk[0].get("entry_symbol").and_then(Value::as_str),
+        NVME_SYMBOL,
+    )?;
+    assert_eq_str(
+        "2.jk0.source_observation_model",
+        jk[0]
+            .get("source_observation_model")
+            .and_then(Value::as_str),
+        "noble-storeworld-ssa",
+    )?;
+    assert_eq_str(
+        "2.jk0.target_observation_model",
+        jk[0]
+            .get("target_observation_model")
+            .and_then(Value::as_str),
+        "x86_64-sysv-pvh",
+    )?;
+    assert_eq_str(
+        "2.jk0.composition_theorem",
+        jk[0].get("composition_theorem").and_then(Value::as_str),
+        NVME_COMPOSITION_THEOREM,
+    )?;
+    assert_eq_str(
+        "2.jk0.provenance",
+        jk[0].get("provenance").and_then(Value::as_str),
+        "declarative-display-only",
+    )?;
+    assert_eq_str(
+        "2.jk1.entry_symbol",
+        jk[1].get("entry_symbol").and_then(Value::as_str),
+        GPU_SYMBOL,
+    )?;
+    assert_eq_str(
+        "2.jk1.composition_theorem",
+        jk[1].get("composition_theorem").and_then(Value::as_str),
+        GPU_COMPOSITION_THEOREM,
+    )?;
 
     // Stage 2 Negative Control A: GPU ByteRefinement missing composition_theorem
     let gpu_missing_thm_byte_ref = make_record(ClaimRecord {
@@ -1996,8 +2165,10 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         &gpu_missing_path,
         format!(
             "{}\n",
-            serde_json::to_string_pretty(&json!({ "records": [gpu_source_prop, gpu_missing_thm_byte_ref] }))
-                .map_err(|e| format!("serializing neg control A: {e}"))?
+            serde_json::to_string_pretty(
+                &json!({ "records": [gpu_source_prop, gpu_missing_thm_byte_ref] })
+            )
+            .map_err(|e| format!("serializing neg control A: {e}"))?
         ),
     )
     .map_err(|e| format!("writing neg control A: {e}"))?;
@@ -2019,8 +2190,8 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
     }
 
     // Render and check/write ledger AsciiDoc
-    let table_adoc = fs::read_to_string(&out_adoc_path)
-        .map_err(|e| format!("reading claim-table.adoc: {e}"))?;
+    let table_adoc =
+        fs::read_to_string(&out_adoc_path).map_err(|e| format!("reading claim-table.adoc: {e}"))?;
     let rendered_ledger = render_ledger_adoc(
         stage0,
         &profile_report,
@@ -2085,7 +2256,10 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         "negative control: ObservedRun-only registry",
     )?;
     if !combined_output(&obs_neg_res).contains("E_CLAIM_MISSING_BYTE_REFINEMENT") {
-        return Err("ObservedRun-only registry must fail closed with E_CLAIM_MISSING_BYTE_REFINEMENT".to_string());
+        return Err(
+            "ObservedRun-only registry must fail closed with E_CLAIM_MISSING_BYTE_REFINEMENT"
+                .to_string(),
+        );
     }
 
     // Stage 2 Negative Control C: generic NVMe ByteRefinement missing composition_theorem
@@ -2110,8 +2284,10 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         &nvme_generic_path,
         format!(
             "{}\n",
-            serde_json::to_string_pretty(&json!({ "records": [nvme_source_prop, nvme_generic_byte_ref] }))
-                .map_err(|e| format!("serializing neg control C: {e}"))?
+            serde_json::to_string_pretty(
+                &json!({ "records": [nvme_source_prop, nvme_generic_byte_ref] })
+            )
+            .map_err(|e| format!("serializing neg control C: {e}"))?
         ),
     )
     .map_err(|e| format!("writing neg control C: {e}"))?;
@@ -2132,7 +2308,10 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         return Err("Generic NVMe ByteRefinement without composition_theorem on identical 3,433 bytes MUST fail closed with E_CLAIM_MISSING_COMPOSITION_THEOREM".to_string());
     }
 
-    let boot_entry = require_u64(boot.get("boot_entry_vaddr").unwrap_or(&Value::Null), "boot_entry")?;
+    let boot_entry = require_u64(
+        boot.get("boot_entry_vaddr").unwrap_or(&Value::Null),
+        "boot_entry",
+    )?;
     let pml4_vaddr = require_u64(boot.get("pml4_vaddr").unwrap_or(&Value::Null), "pml4")?;
     let guard_vaddr = require_u64(boot.get("guard_vaddr").unwrap_or(&Value::Null), "guard")?;
 
@@ -2221,4 +2400,3 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
     println!("{pretty}");
     Ok(())
 }
-

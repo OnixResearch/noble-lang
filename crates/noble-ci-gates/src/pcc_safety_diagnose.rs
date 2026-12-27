@@ -22,10 +22,7 @@ fn find_namespace_and_cut(src: &str) -> Option<(String, usize)> {
         let stripped = line.trim_end_matches(['\r', '\n']);
         if ns.is_none() {
             if let Some(rest) = stripped.strip_prefix("namespace ") {
-                let ident: String = rest
-                    .chars()
-                    .take_while(|c| !c.is_whitespace())
-                    .collect();
+                let ident: String = rest.chars().take_while(|c| !c.is_whitespace()).collect();
                 if !ident.is_empty() {
                     ns = Some(ident);
                 }
@@ -67,34 +64,10 @@ pub fn run_pcc_safety_diagnose_cli(repo_root: &Path, args: &[String]) -> Result<
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--lean-bin" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--lean-bin requires a path".to_string())?;
-                lean_bin = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "--olean-dir" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--olean-dir requires a path".to_string())?;
-                olean_dir = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "--noble-lower" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--noble-lower requires a path".to_string())?;
-                noble_lower_opt = Some(PathBuf::from(val));
-                i += 2;
-            }
-            "--consumer-lean" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--consumer-lean requires a path".to_string())?;
-                consumer_lean_opt = Some(PathBuf::from(val));
-                i += 2;
-            }
+            "--lean-bin" => lean_bin = Some(crate::take_cli_path_arg(args, &mut i)?),
+            "--olean-dir" => olean_dir = Some(crate::take_cli_path_arg(args, &mut i)?),
+            "--noble-lower" => noble_lower_opt = Some(crate::take_cli_path_arg(args, &mut i)?),
+            "--consumer-lean" => consumer_lean_opt = Some(crate::take_cli_path_arg(args, &mut i)?),
             other if other.starts_with("--") => {
                 return Err(format!("unknown argument `{other}`"));
             }
@@ -118,7 +91,10 @@ pub fn run_pcc_safety_diagnose_cli(repo_root: &Path, args: &[String]) -> Result<
         return Err(format!("missing binary {}", lean_bin.display()));
     }
 
-    let proofs_dir = repo_root.join("verification").join("gpu-lower").join("proofs");
+    let proofs_dir = repo_root
+        .join("verification")
+        .join("gpu-lower")
+        .join("proofs");
     let closure = closure_of(&proofs_dir, "X86_64RegAllocLinkedSem")?;
     for mod_name in &closure {
         let olean_path = olean_dir.join(format!("{mod_name}.olean"));
@@ -149,7 +125,8 @@ pub fn run_pcc_safety_diagnose_cli(repo_root: &Path, args: &[String]) -> Result<
     fs::create_dir_all(&tmp)
         .map_err(|e| format!("failed creating temp dir {}: {e}", tmp.display()))?;
 
-    let result = run_diagnose_consumer_file(&lean_bin, &olean_dir, &proofs_dir, &consumer_lean, &tmp);
+    let result =
+        run_diagnose_consumer_file(&lean_bin, &olean_dir, &proofs_dir, &consumer_lean, &tmp);
 
     let _ = fs::remove_dir_all(&tmp);
     result
@@ -182,8 +159,12 @@ fn run_diagnose_consumer_file(
         ));
     }
 
-    let src = fs::read_to_string(consumer_lean)
-        .map_err(|e| format!("failed reading consumer module {}: {e}", consumer_lean.display()))?;
+    let src = fs::read_to_string(consumer_lean).map_err(|e| {
+        format!(
+            "failed reading consumer module {}: {e}",
+            consumer_lean.display()
+        )
+    })?;
     let diag_src = build_diagnostic_lean_source(&src)
         .ok_or_else(|| "generated module has an unexpected shape; cannot diagnose".to_string())?;
 
@@ -211,16 +192,11 @@ fn run_diagnose_consumer_file(
         println!("   {line}");
     }
     let exit_failures = u32::from(!run.status.success());
-    if noble_verified_cores::ci_gates_core::check_verus_ast_and_safety_diagnose(
-        exit_failures,
-        0,
-        0,
-    )
-    .is_ok()
+    if noble_verified_cores::ci_gates_core::check_verus_ast_and_safety_diagnose(exit_failures, 0, 0)
+        .is_ok()
     {
         Ok(())
     } else {
         Err("diagnostic Lean evaluation exited non-zero".to_string())
     }
 }
-

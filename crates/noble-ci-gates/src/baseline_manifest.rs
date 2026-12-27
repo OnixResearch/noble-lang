@@ -257,16 +257,19 @@ fn load_diagnostic_coverage_hints(
         ));
     }
     let mut hints = BTreeMap::new();
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    let raw =
+        fs::read_to_string(&path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
     let val: Value = serde_json::from_str(&raw)
         .map_err(|e| format!("failed parsing {}: {e}", path.display()))?;
-    let kernels = val.get("kernels").and_then(Value::as_object).ok_or_else(|| {
-        format!(
-            "E_DIAGNOSTIC_LEDGER_INVALID: {} missing `kernels` object",
-            path.display()
-        )
-    })?;
+    let kernels = val
+        .get("kernels")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            format!(
+                "E_DIAGNOSTIC_LEDGER_INVALID: {} missing `kernels` object",
+                path.display()
+            )
+        })?;
     for (kernel, routes_val) in kernels {
         if let Some(routes_obj) = routes_val.as_object() {
             for (route_id, entry_val) in routes_obj {
@@ -323,7 +326,8 @@ fn default_encoding_policies() -> BTreeMap<String, RouteEncodingPolicy> {
             branch_relaxation: "fixed_width_rel32".to_string(),
             shift_by_one: "explicit_imm8".to_string(),
             instruction_layer_phase: "pre_unification_baseline".to_string(),
-            notes: "Unoptimized stack-slot StoreWorld reference emitter (store_world_emit.rs).".to_string(),
+            notes: "Unoptimized stack-slot StoreWorld reference emitter (store_world_emit.rs)."
+                .to_string(),
         },
     );
     policies.insert(
@@ -348,59 +352,7 @@ fn default_encoding_policies() -> BTreeMap<String, RouteEncodingPolicy> {
 }
 
 fn default_must_reject_rules() -> Vec<MustRejectRule> {
-    vec![
-        MustRejectRule {
-            kernel: "kernels/nssa1/unsafe_oob_caller.nssa".to_string(),
-            lowering_route: LoweringRoute::RegallocLeaf,
-            flags: vec!["compile-store-world-regalloc".to_string()],
-            rejection_stage: MustRejectStage::Compile,
-            expected_error_code: "E_REGALLOC_NON_LEAF".to_string(),
-            reason: "Out-of-bounds caller with call site must never compile on leaf regalloc route.".to_string(),
-        },
-        MustRejectRule {
-            kernel: "kernels/nssa1/unsafe_oob_caller.nssa".to_string(),
-            lowering_route: LoweringRoute::Superopt,
-            flags: vec!["compile-store-world-superopt".to_string()],
-            rejection_stage: MustRejectStage::Compile,
-            expected_error_code: "E_SUPEROPT_NON_LEAF".to_string(),
-            reason: "Out-of-bounds caller with call site must never compile on leaf superopt route.".to_string(),
-        },
-        MustRejectRule {
-            kernel: "kernels/nssa1/unsafe_oob_caller.nssa".to_string(),
-            lowering_route: LoweringRoute::Avx2,
-            flags: vec!["emit-literal-find-avx2".to_string()],
-            rejection_stage: MustRejectStage::Compile,
-            expected_error_code: "E_LITERAL_FIND_NOT_SPEC".to_string(),
-            reason: "Out-of-bounds caller must be rejected by literal_find AVX2 spec recognizer.".to_string(),
-        },
-        MustRejectRule {
-            kernel: "kernels/nssa1/unsafe_oob_caller.nssa".to_string(),
-            lowering_route: LoweringRoute::RegallocLinked,
-            flags: vec![
-                "compile-store-world-regalloc".to_string(),
-                "--canonical-linked-pcc".to_string(),
-            ],
-            rejection_stage: MustRejectStage::Verify,
-            expected_error_code: "E_PCC_PROG_SAFETY_FAILED".to_string(),
-            reason: "Untrusted compiler lowers unsafe_oob_caller with valid alloc_map; Lean safety checker must reject OOB access and never mark it verified.".to_string(),
-        },
-        MustRejectRule {
-            kernel: "kernels/nssa1/unsafe_oob_caller.nssa".to_string(),
-            lowering_route: LoweringRoute::CallEmission,
-            flags: vec!["compile-linked-call".to_string()],
-            rejection_stage: MustRejectStage::Verify,
-            expected_error_code: "E_PCC_PROG_SAFETY_FAILED".to_string(),
-            reason: "NSSA-1.5 negative control (1 byte past extent): untrusted compiler emits bytes, Lean checkProgSafe MUST reject via noble-pcc-legacy verify-linked-pcc.".to_string(),
-        },
-        MustRejectRule {
-            kernel: "kernels/search/levenshtein.nssa".to_string(),
-            lowering_route: LoweringRoute::Avx2,
-            flags: vec!["emit-literal-find-avx2".to_string()],
-            rejection_stage: MustRejectStage::Compile,
-            expected_error_code: "E_LITERAL_FIND_NOT_SPEC".to_string(),
-            reason: "Non-literal-find kernel must be rejected fail-closed by literal_find AVX2 template recognizer.".to_string(),
-        },
-    ]
+    crate::unified_ledger::default_must_reject_rules()
 }
 
 fn build_job_list(repo_root: &Path) -> Result<Vec<JobSpec>, String> {
@@ -791,12 +743,8 @@ impl ConstSlotAudit {
                 self.note_read(*idx);
                 self.note_write(*dst, in_cf, None);
             }
-            StoreWorldStmt::Store {
-                base, idx, val, ..
-            }
-            | StoreWorldStmt::StoreBE {
-                base, idx, val, ..
-            } => {
+            StoreWorldStmt::Store { base, idx, val, .. }
+            | StoreWorldStmt::StoreBE { base, idx, val, .. } => {
                 self.note_read(*base);
                 self.note_read(*idx);
                 self.note_read(*val);
@@ -982,8 +930,7 @@ fn verify_regalloc_linked_alloc_map_consumer(
     aux_path: &Path,
 ) -> Result<(), &'static str> {
     let raw = fs::read_to_string(aux_path).map_err(|_| "E_PCC_REGALLOC_ALLOC_MAP_INVALID")?;
-    let val: Value =
-        serde_json::from_str(&raw).map_err(|_| "E_PCC_REGALLOC_ALLOC_MAP_INVALID")?;
+    let val: Value = serde_json::from_str(&raw).map_err(|_| "E_PCC_REGALLOC_ALLOC_MAP_INVALID")?;
     if val.get("schema").and_then(Value::as_str) != Some("noble-regalloc-linked-map/v1") {
         return Err("E_PCC_REGALLOC_ALLOC_MAP_INVALID");
     }
@@ -1060,8 +1007,8 @@ fn run_real_verifier_for_job(
             job.kernel_rel
         )
     })?;
-    let elf_bytes = fs::read(elf_path)
-        .map_err(|e| format!("failed reading {}: {e}", elf_path.display()))?;
+    let elf_bytes =
+        fs::read(elf_path).map_err(|e| format!("failed reading {}: {e}", elf_path.display()))?;
     inspect_loader_exec(&elf_bytes, Some(prog.fn_name())).map_err(|e| {
         format!(
             "E_BASELINE_CONSUMER_ELF_INVALID: loader inspection failed for {}: {e}",
@@ -1119,110 +1066,65 @@ fn run_one_job(
     let elf_path = tmp_dir.join(format!("job_{job_idx}.so"));
     let aux_path = tmp_dir.join(format!("job_{job_idx}.aux.json"));
 
-    let mut cmd_args: Vec<String> = Vec::new();
-    match job.lowering_route {
-        LoweringRoute::RegallocLeaf => {
-            cmd_args.extend([
-                "compile-store-world-regalloc".to_string(),
-                "--ssa".to_string(),
-                job.kernel_abs.display().to_string(),
-                "--out-elf".to_string(),
-                elf_path.display().to_string(),
-                "--out-alloc-map".to_string(),
-                aux_path.display().to_string(),
-            ]);
-        }
-        LoweringRoute::RegallocLinked => {
-            cmd_args.extend([
-                "compile-store-world-regalloc".to_string(),
-                "--ssa".to_string(),
-                job.kernel_abs.display().to_string(),
-                "--canonical-linked-pcc".to_string(),
-                "--out-elf".to_string(),
-                elf_path.display().to_string(),
-                "--out-alloc-map".to_string(),
-                aux_path.display().to_string(),
-            ]);
-        }
-        LoweringRoute::Superopt => {
-            cmd_args.extend([
-                "compile-store-world-superopt".to_string(),
-                "--ssa".to_string(),
-                job.kernel_abs.display().to_string(),
-                "--out-elf".to_string(),
-                elf_path.display().to_string(),
-                "--out-witness".to_string(),
-                aux_path.display().to_string(),
-            ]);
-        }
+    let kernel_str = job.kernel_abs.display().to_string();
+    let elf_str = elf_path.display().to_string();
+    let aux_str = aux_path.display().to_string();
+    let build_args =
+        |subcmd: &str, input_flag: &str, extra: &[&str], aux_flag: Option<&str>| -> Vec<String> {
+            let mut args = vec![
+                subcmd.to_string(),
+                input_flag.to_string(),
+                kernel_str.clone(),
+            ];
+            args.extend(extra.iter().map(|s| (*s).to_string()));
+            args.extend(["--out-elf".to_string(), elf_str.clone()]);
+            if let Some(af) = aux_flag {
+                args.extend([af.to_string(), aux_str.clone()]);
+            }
+            args
+        };
+
+    let cmd_args: Vec<String> = match job.lowering_route {
+        LoweringRoute::RegallocLeaf => build_args(
+            "compile-store-world-regalloc",
+            "--ssa",
+            &[],
+            Some("--out-alloc-map"),
+        ),
+        LoweringRoute::RegallocLinked => build_args(
+            "compile-store-world-regalloc",
+            "--ssa",
+            &["--canonical-linked-pcc"],
+            Some("--out-alloc-map"),
+        ),
+        LoweringRoute::Superopt => build_args(
+            "compile-store-world-superopt",
+            "--ssa",
+            &[],
+            Some("--out-witness"),
+        ),
         LoweringRoute::Baseline => {
-            cmd_args.extend([
-                "compile-store-world".to_string(),
-                "--ssa".to_string(),
-                job.kernel_abs.display().to_string(),
-                "--out-elf".to_string(),
-                elf_path.display().to_string(),
-                "--out-witness".to_string(),
-                aux_path.display().to_string(),
-            ]);
+            build_args("compile-store-world", "--ssa", &[], Some("--out-witness"))
         }
         LoweringRoute::CallEmission => {
-            cmd_args.extend([
-                "compile-linked-call".to_string(),
-                "--nssa".to_string(),
-                job.kernel_abs.display().to_string(),
-                "--out-elf".to_string(),
-                elf_path.display().to_string(),
-                "--out-witness".to_string(),
-                aux_path.display().to_string(),
-            ]);
+            build_args("compile-linked-call", "--nssa", &[], Some("--out-witness"))
         }
         LoweringRoute::Avx2 => match job.avx2_variant {
             Some(Avx2Variant::LiteralFind) => {
-                cmd_args.extend([
-                    "emit-literal-find-avx2".to_string(),
-                    "--ssa".to_string(),
-                    job.kernel_abs.display().to_string(),
-                    "--out-elf".to_string(),
-                    elf_path.display().to_string(),
-                ]);
+                build_args("emit-literal-find-avx2", "--ssa", &[], None)
             }
             Some(Avx2Variant::Avx2ByteClass { fn_name }) => {
-                cmd_args.extend([
-                    "emit-avx2-pcc".to_string(),
-                    "--ssa".to_string(),
-                    job.kernel_abs.display().to_string(),
-                    "--fn".to_string(),
-                    fn_name.to_string(),
-                    "--out-elf".to_string(),
-                    elf_path.display().to_string(),
-                ]);
+                build_args("emit-avx2-pcc", "--ssa", &["--fn", fn_name], None)
             }
             Some(Avx2Variant::Avx512ByteClass { fn_name }) => {
-                cmd_args.extend([
-                    "emit-avx512-pcc".to_string(),
-                    "--ssa".to_string(),
-                    job.kernel_abs.display().to_string(),
-                    "--fn".to_string(),
-                    fn_name.to_string(),
-                    "--out-elf".to_string(),
-                    elf_path.display().to_string(),
-                ]);
+                build_args("emit-avx512-pcc", "--ssa", &["--fn", fn_name], None)
             }
             Some(Avx2Variant::RespIndexAvx512 { fn_name }) => {
-                cmd_args.extend([
-                    "emit-resp-index-pcc".to_string(),
-                    "--ssa".to_string(),
-                    job.kernel_abs.display().to_string(),
-                    "--fn".to_string(),
-                    fn_name.to_string(),
-                    "--out-elf".to_string(),
-                    elf_path.display().to_string(),
-                ]);
+                build_args("emit-resp-index-pcc", "--ssa", &["--fn", fn_name], None)
             }
             None => return Err("missing avx2 variant".to_string()),
         },
-    }
+    };
 
     let output = Command::new(noble_lower)
         .args(&cmd_args)
@@ -1557,36 +1459,32 @@ pub fn generate_baseline_manifest(
             let must_reject_ref = &must_reject;
             let next_ref = &next_idx;
             let tmp_ref = &tmp_dir;
-            handles.push(scope.spawn(move || -> Result<Vec<(usize, ManifestOutcomeEntry)>, String> {
-                let mut local = Vec::new();
-                loop {
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if idx >= job_specs_ref.len() {
-                        break;
+            handles.push(scope.spawn(
+                move || -> Result<Vec<(usize, ManifestOutcomeEntry)>, String> {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= job_specs_ref.len() {
+                            break;
+                        }
+                        let job = &job_specs_ref[idx];
+                        let hint = hints_ref.get(&(
+                            job.kernel_rel.clone(),
+                            job.lowering_route.as_str().to_string(),
+                        ));
+                        let must_verify = must_reject_ref.iter().any(|r| {
+                            r.rejection_stage == MustRejectStage::Verify
+                                && r.kernel == job.kernel_rel
+                                && r.lowering_route == job.lowering_route
+                                && r.flags == job.flags
+                        });
+                        let outcome =
+                            run_one_job(job, idx, noble_lower, must_verify, tmp_ref, hint)?;
+                        local.push((idx, outcome));
                     }
-                    let job = &job_specs_ref[idx];
-                    let hint = hints_ref.get(&(
-                        job.kernel_rel.clone(),
-                        job.lowering_route.as_str().to_string(),
-                    ));
-                    let must_verify = must_reject_ref.iter().any(|r| {
-                        r.rejection_stage == MustRejectStage::Verify
-                            && r.kernel == job.kernel_rel
-                            && r.lowering_route == job.lowering_route
-                            && r.flags == job.flags
-                    });
-                    let outcome = run_one_job(
-                        job,
-                        idx,
-                        noble_lower,
-                        must_verify,
-                        tmp_ref,
-                        hint,
-                    )?;
-                    local.push((idx, outcome));
-                }
-                Ok(local)
-            }));
+                    Ok(local)
+                },
+            ));
         }
         let mut merged = Vec::with_capacity(job_specs.len());
         for handle in handles {
@@ -1827,4 +1725,3 @@ pub fn run_baseline_manifest_cli(repo_root: &Path, args: &[String]) -> Result<()
     }
     Ok(())
 }
-

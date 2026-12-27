@@ -152,41 +152,49 @@ pub fn symbol_exists_in_file(rel_path: &str, content: &str, symbol: &str) -> boo
     }
 
     if rel_path.ends_with(".lean") {
-        let keywords = [
-            "def",
-            "theorem",
-            "lemma",
-            "structure",
-            "inductive",
-            "abbrev",
-            "axiom",
-            "opaque",
-        ];
-        for line in content.lines() {
-            let mut s = strip_lean_attr_prefixes(line);
-            for qual in ["private", "protected", "noncomputable"] {
-                if let Some(after) = s.strip_prefix(qual) {
-                    if after.starts_with(char::is_whitespace) {
-                        s = after.trim_start();
-                        break;
-                    }
+        return lean_decl_exists(
+            content,
+            symbol,
+            &["private", "protected", "noncomputable"],
+            &[
+                "def",
+                "theorem",
+                "lemma",
+                "structure",
+                "inductive",
+                "abbrev",
+                "axiom",
+                "opaque",
+            ],
+        );
+    }
+
+    contains_word_boundary(content, symbol)
+}
+
+fn lean_decl_exists(content: &str, target: &str, qualifiers: &[&str], keywords: &[&str]) -> bool {
+    for line in content.lines() {
+        let mut s = strip_lean_attr_prefixes(line);
+        for &qual in qualifiers {
+            if let Some(after) = s.strip_prefix(qual) {
+                if after.starts_with(char::is_whitespace) {
+                    s = after.trim_start();
+                    break;
                 }
             }
-            for kw in keywords {
-                if let Some(after_kw) = s.strip_prefix(kw) {
-                    if after_kw.starts_with(char::is_whitespace) {
-                        let name_part = after_kw.trim_start();
-                        if strip_optional_qualified_prefix(name_part, symbol).is_some() {
-                            return true;
-                        }
+        }
+        for &kw in keywords {
+            if let Some(after_kw) = s.strip_prefix(kw) {
+                if after_kw.starts_with(char::is_whitespace) {
+                    let name_part = after_kw.trim_start();
+                    if strip_optional_qualified_prefix(name_part, target).is_some() {
+                        return true;
                     }
                 }
             }
         }
-        return false;
     }
-
-    contains_word_boundary(content, symbol)
+    false
 }
 
 /// Check whether `test_name` exists in `content` as EITHER a `#[test]` function
@@ -225,29 +233,12 @@ pub fn test_exists_in_file(rel_path: &str, content: &str, test_name: &str) -> bo
     }
 
     if rel_path.ends_with(".lean") {
-        let keywords = ["theorem", "lemma", "def"];
-        for line in content.lines() {
-            let mut s = strip_lean_attr_prefixes(line);
-            for qual in ["private", "protected"] {
-                if let Some(after) = s.strip_prefix(qual) {
-                    if after.starts_with(char::is_whitespace) {
-                        s = after.trim_start();
-                        break;
-                    }
-                }
-            }
-            for kw in keywords {
-                if let Some(after_kw) = s.strip_prefix(kw) {
-                    if after_kw.starts_with(char::is_whitespace) {
-                        let name_part = after_kw.trim_start();
-                        if strip_optional_qualified_prefix(name_part, test_name).is_some() {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        return false;
+        return lean_decl_exists(
+            content,
+            test_name,
+            &["private", "protected"],
+            &["theorem", "lemma", "def"],
+        );
     }
 
     contains_word_boundary(content, test_name)
@@ -1356,13 +1347,7 @@ pub fn run_tcb_rule_ledger_cli(repo_root: &Path, args: &[String]) -> Result<(), 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--repo-root" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "--repo-root requires a path".to_string())?;
-                effective_root = PathBuf::from(val);
-                i += 2;
-            }
+            "--repo-root" => effective_root = crate::take_cli_path_arg(args, &mut i)?,
             other => {
                 return Err(format!("unknown argument `{other}`"));
             }

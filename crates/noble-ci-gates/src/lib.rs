@@ -29,6 +29,7 @@ pub mod pcc_safety_diagnose;
 pub mod proof_attachment_gate;
 pub mod route_binding;
 pub mod route_coverage;
+pub mod source_strip;
 pub mod tcb_footprint;
 pub mod tcb_rule_ledger;
 pub mod unified_ledger;
@@ -148,6 +149,86 @@ pub fn resolve_noble_binary(
     ))
 }
 
+/// Resolve a Noble tool binary from explicit path, environment variable, sibling executable,
+/// `CARGO_TARGET_DIR`, `$HOME/.cargo-target`, or `<repo_root>/target/{release,debug}`.
+pub fn resolve_noble_tool(
+    explicit: Option<PathBuf>,
+    env_name: &str,
+    bin_name: &str,
+    repo_root: &Path,
+    include_home_debug: bool,
+) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!(
+            "explicit binary '{bin_name}' not found: {}",
+            p.display()
+        ));
+    }
+    if let Ok(env_val) = std::env::var(env_name) {
+        if !env_val.is_empty() {
+            let p = PathBuf::from(env_val);
+            if p.is_file() {
+                return Ok(p);
+            }
+            return Err(format!(
+                "{env_name} binary '{bin_name}' not found: {}",
+                p.display()
+            ));
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(bin_name));
+        }
+    }
+    candidates.push(repo_root.join("target/release").join(bin_name));
+    if include_home_debug {
+        candidates.push(repo_root.join("target/debug").join(bin_name));
+    }
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        if !target_dir.is_empty() {
+            candidates.push(PathBuf::from(&target_dir).join("release").join(bin_name));
+            candidates.push(PathBuf::from(&target_dir).join("debug").join(bin_name));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            candidates.push(
+                PathBuf::from(&home)
+                    .join(".cargo-target/release")
+                    .join(bin_name),
+            );
+            if include_home_debug {
+                candidates.push(
+                    PathBuf::from(&home)
+                        .join(".cargo-target/debug")
+                        .join(bin_name),
+                );
+            }
+        }
+    }
+    if !include_home_debug {
+        candidates.push(repo_root.join("target/debug").join(bin_name));
+    }
+    for c in &candidates {
+        if c.is_file() {
+            return Ok(c.clone());
+        }
+    }
+    let checked = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "Required binary '{bin_name}' not found (checked {checked}). Build with: cargo build --release -p noble-pcc -p noble-lower"
+    ))
+}
+
 /// Return value following `--flag <VAL>` in CLI args.
 pub fn cli_arg_val(args: &[String], flag: &str) -> Option<String> {
     let mut i = 0;
@@ -165,15 +246,23 @@ pub fn cli_has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
-/// Recursively list all `.nssa` files under `dir`, sorted in deterministic ASCII/UTF-8 order.
-pub fn list_nssa_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut out = Vec::new();
-    collect_nssa_files(dir, &mut out)?;
-    out.sort();
-    Ok(out)
+/// Consume `--flag <PATH>` at index `i`, advancing `i` by 2, or fail closed if missing.
+pub fn take_cli_path_arg(args: &[String], i: &mut usize) -> Result<PathBuf, String> {
+    let flag = &args[*i];
+    let val = args
+        .get(*i + 1)
+        .ok_or_else(|| format!("{flag} requires a path"))?;
+    *i += 2;
+    Ok(PathBuf::from(val))
 }
 
-fn collect_nssa_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+/// Recursively collect files with extension `ext` under `dir`.
+pub fn collect_files_with_ext(
+    dir: &Path,
+    ext: &str,
+    skip_symlinks: bool,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("failed reading directory {}: {e}", dir.display()))?;
     for entry in entries {
@@ -182,13 +271,26 @@ fn collect_nssa_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> 
         let file_type = entry
             .file_type()
             .map_err(|e| format!("failed reading file type for {}: {e}", path.display()))?;
+        if skip_symlinks && file_type.is_symlink() {
+            continue;
+        }
         if file_type.is_dir() {
-            collect_nssa_files(&path, out)?;
-        } else if path.extension().and_then(|s| s.to_str()) == Some("nssa") {
+            collect_files_with_ext(&path, ext, skip_symlinks, out)?;
+        } else if (!skip_symlinks || file_type.is_file())
+            && path.extension().and_then(|s| s.to_str()) == Some(ext)
+        {
             out.push(path);
         }
     }
     Ok(())
+}
+
+/// Recursively list all `.nssa` files under `dir`, sorted in deterministic ASCII/UTF-8 order.
+pub fn list_nssa_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    collect_files_with_ext(dir, "nssa", false, &mut out)?;
+    out.sort();
+    Ok(out)
 }
 
 /// Convert `path` relative to `repo_root` using forward slashes.

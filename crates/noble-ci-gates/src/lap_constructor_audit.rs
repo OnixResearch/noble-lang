@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::lean_dup_check::strip_lean_comments;
+use crate::source_strip::{strip_comments, CommentSyntax, StringMaskMode};
 
 pub const SCHEMA_LAP_CONSTRUCTOR_AUDIT_V1: &str = "noble-lap-constructor-audit/v1";
 
@@ -82,85 +83,9 @@ pub struct LapConstructorAuditReport {
     pub violations: Vec<LapAuditViolation>,
 }
 
-/// Strip Rust `//` and `/* ... */` comments (preserving newlines) so enum parsing ignores comments.
-fn strip_rust_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
-    let mut block_depth = 0usize;
-    let mut in_string = false;
-
-    while i < len {
-        let b = bytes[i];
-        if block_depth > 0 {
-            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                block_depth += 1;
-                out.push_str("  ");
-                i += 2;
-            } else if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                out.push_str("  ");
-                i += 2;
-            } else if b == b'\n' {
-                out.push('\n');
-                i += 1;
-            } else {
-                out.push(' ');
-                i += 1;
-            }
-            continue;
-        }
-        if in_string {
-            if b == b'\\' && i + 1 < len {
-                out.push(' ');
-                if bytes[i + 1] == b'\n' {
-                    out.push('\n');
-                } else {
-                    out.push(' ');
-                }
-                i += 2;
-            } else if b == b'"' {
-                in_string = false;
-                out.push('"');
-                i += 1;
-            } else if b == b'\n' {
-                out.push('\n');
-                i += 1;
-            } else {
-                out.push(' ');
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            block_depth = 1;
-            out.push_str("  ");
-            i += 2;
-        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                out.push(' ');
-                i += 1;
-            }
-        } else if b == b'"' {
-            in_string = true;
-            out.push('"');
-            i += 1;
-        } else if b.is_ascii() {
-            out.push(char::from(b));
-            i += 1;
-        } else {
-            let ch = src[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
 /// Extract top-level variant names of `pub enum <enum_name> { ... }` from Rust source.
 pub fn extract_rust_enum_variants(src: &str, enum_name: &str) -> Result<BTreeSet<String>, String> {
-    let cleaned = strip_rust_comments(src);
+    let cleaned = strip_comments(src, CommentSyntax::Rust, StringMaskMode::MaskKeepQuotes);
     let needle = format!("pub enum {enum_name}");
     let start_idx = cleaned
         .find(&needle)
@@ -244,7 +169,7 @@ pub fn extract_rust_enum_variants(src: &str, enum_name: &str) -> Result<BTreeSet
 
 /// Extract string literals from a Lean `def <list_name> : List String := [ ... ]` definition.
 pub fn extract_lean_string_list(src: &str, def_name: &str) -> Result<Vec<String>, String> {
-    let cleaned = strip_lean_comments_preserving_strings(src);
+    let cleaned = strip_comments(src, CommentSyntax::Lean, StringMaskMode::Preserve);
     let needle = format!("def {def_name}");
     let start_idx = cleaned
         .find(&needle)
@@ -289,82 +214,9 @@ pub fn extract_lean_string_list(src: &str, def_name: &str) -> Result<Vec<String>
     Err(format!("unterminated list literal in `{needle}`"))
 }
 
-/// Strip Lean comments while preserving string literals intact (for parsing `def covered*Tags`).
-fn strip_lean_comments_preserving_strings(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
-    let mut block_depth = 0usize;
-    let mut in_string = false;
-
-    while i < len {
-        let b = bytes[i];
-        if block_depth > 0 {
-            if b == b'/' && i + 1 < len && bytes[i + 1] == b'-' {
-                block_depth += 1;
-                out.push_str("  ");
-                i += 2;
-            } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                out.push_str("  ");
-                i += 2;
-            } else if b == b'\n' {
-                out.push('\n');
-                i += 1;
-            } else {
-                out.push(' ');
-                i += 1;
-            }
-            continue;
-        }
-        if in_string {
-            if b == b'\\' && i + 1 < len {
-                out.push(char::from(b));
-                out.push(char::from(bytes[i + 1]));
-                i += 2;
-            } else if b == b'"' {
-                in_string = false;
-                out.push('"');
-                i += 1;
-            } else if b.is_ascii() {
-                out.push(char::from(b));
-                i += 1;
-            } else {
-                let ch = src[i..].chars().next().unwrap_or(' ');
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'-' {
-            block_depth = 1;
-            out.push_str("  ");
-            i += 2;
-        } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            while i < len && bytes[i] != b'\n' {
-                out.push(' ');
-                i += 1;
-            }
-        } else if b == b'"' {
-            in_string = true;
-            out.push('"');
-            i += 1;
-        } else if b.is_ascii() {
-            out.push(char::from(b));
-            i += 1;
-        } else {
-            let ch = src[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
 /// Extract quoted dispatch tags (`| "<tag>", ... =>`) from a Lean encoding differential driver.
 pub fn extract_diff_driver_tags(src: &str) -> BTreeSet<String> {
-    let cleaned = strip_lean_comments_preserving_strings(src);
+    let cleaned = strip_comments(src, CommentSyntax::Lean, StringMaskMode::Preserve);
     let mut tags = BTreeSet::new();
     for line in cleaned.lines() {
         let trimmed = line.trim_start();
@@ -444,7 +296,9 @@ pub fn check_lap_constructor_audit(repo_root: &Path) -> Result<LapConstructorAud
             violations.push(LapAuditViolation {
                 code: E_LAP_THEOREM_MISSING.to_string(),
                 subject: (*thm).to_string(),
-                detail: format!("missing required theorem `{decl}` in NobleLapSymbolicRoundtrip.lean"),
+                detail: format!(
+                    "missing required theorem `{decl}` in NobleLapSymbolicRoundtrip.lean"
+                ),
             });
         }
     }
@@ -489,53 +343,51 @@ pub fn check_lap_constructor_audit(repo_root: &Path) -> Result<LapConstructorAud
         lean_a64_union.insert(t.clone());
     }
 
+    let mut check_missing = |required: &BTreeSet<String>,
+                             present: &BTreeSet<String>,
+                             code: &str,
+                             fmt_detail: fn(&str) -> String| {
+        for item in required {
+            if !present.contains(item) {
+                violations.push(LapAuditViolation {
+                    code: code.to_string(),
+                    subject: item.clone(),
+                    detail: fmt_detail(item),
+                });
+            }
+        }
+    };
+
     // 5. 1-to-1 x86-64 coverage check
-    for ctor in &rust_x86_required {
-        if !lean_x86_union.contains(ctor) {
-            violations.push(LapAuditViolation {
-                code: E_LAP_X86_CONSTRUCTOR_UNCOVERED.to_string(),
-                subject: ctor.clone(),
-                detail: format!(
-                    "Rust x86-64 LAP constructor `{ctor}` is missing from NobleLapSymbolicRoundtrip.lean"
-                ),
-            });
-        }
-    }
-    for tag in &lean_x86_union {
-        if !rust_x86_all_valid.contains(tag) {
-            violations.push(LapAuditViolation {
-                code: E_LAP_X86_ORPHAN_TAG.to_string(),
-                subject: tag.clone(),
-                detail: format!(
-                    "Lean covered x86-64 tag `{tag}` does not match any Rust LAP constructor"
-                ),
-            });
-        }
-    }
+    check_missing(
+        &rust_x86_required,
+        &lean_x86_union,
+        E_LAP_X86_CONSTRUCTOR_UNCOVERED,
+        |c| {
+            format!(
+                "Rust x86-64 LAP constructor `{c}` is missing from NobleLapSymbolicRoundtrip.lean"
+            )
+        },
+    );
+    check_missing(
+        &lean_x86_union,
+        &rust_x86_all_valid,
+        E_LAP_X86_ORPHAN_TAG,
+        |t| format!("Lean covered x86-64 tag `{t}` does not match any Rust LAP constructor"),
+    );
 
     // 6. 1-to-1 AArch64 coverage check (100% of A64Inst)
-    for ctor in &rust_a64 {
-        if !lean_a64_union.contains(ctor) {
-            violations.push(LapAuditViolation {
-                code: E_LAP_A64_CONSTRUCTOR_UNCOVERED.to_string(),
-                subject: ctor.clone(),
-                detail: format!(
-                    "Rust A64Inst constructor `{ctor}` is missing from NobleLapSymbolicRoundtrip.lean"
-                ),
-            });
-        }
-    }
-    for tag in &lean_a64_union {
-        if !rust_a64.contains(tag) {
-            violations.push(LapAuditViolation {
-                code: E_LAP_A64_ORPHAN_TAG.to_string(),
-                subject: tag.clone(),
-                detail: format!(
-                    "Lean covered AArch64 tag `{tag}` does not match any Rust A64Inst constructor"
-                ),
-            });
-        }
-    }
+    check_missing(
+        &rust_a64,
+        &lean_a64_union,
+        E_LAP_A64_CONSTRUCTOR_UNCOVERED,
+        |c| {
+            format!("Rust A64Inst constructor `{c}` is missing from NobleLapSymbolicRoundtrip.lean")
+        },
+    );
+    check_missing(&lean_a64_union, &rust_a64, E_LAP_A64_ORPHAN_TAG, |t| {
+        format!("Lean covered AArch64 tag `{t}` does not match any Rust A64Inst constructor")
+    });
 
     // 7. Cross-check differential drivers (`X86_64EncodingDiff.lean` & `Aarch64EncodingDiff.lean`)
     let x86_diff_tags = extract_diff_driver_tags(&x86_diff_lean);
@@ -587,7 +439,9 @@ pub fn run_lap_constructor_audit_cli(repo_root: &Path, args: &[String]) -> Resul
         match args[i].as_str() {
             "--repo-root" => {
                 let Some(val) = args.get(i + 1) else {
-                    return Err("E_CLI_UNKNOWN_ARG: --repo-root requires a path argument".to_string());
+                    return Err(
+                        "E_CLI_UNKNOWN_ARG: --repo-root requires a path argument".to_string()
+                    );
                 };
                 target_root = PathBuf::from(val);
                 i += 2;
@@ -647,4 +501,3 @@ pub fn run_lap_constructor_audit_cli(repo_root: &Path, args: &[String]) -> Resul
     }
     Ok(())
 }
-
