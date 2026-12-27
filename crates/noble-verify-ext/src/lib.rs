@@ -12,6 +12,7 @@ extern crate std;
 
 pub mod binary_delta_encoder;
 pub mod canonical_admit_core;
+pub mod flat_ssa_dag;
 pub mod npkg_recipe;
 pub mod npkg_v3_builder;
 pub mod proof_commit;
@@ -20,8 +21,6 @@ pub mod recipe;
 pub mod refinement_types;
 pub mod vcgen_refine_pipeline;
 
-pub use noble_pcc_elf_core::ouroboros_binding_core;
-pub use noble_pcc_elf_core::tcb_parsers::reflective_promotion_core;
 pub use binary_delta_encoder::{
     encode_delta_from_dag, encode_delta_from_text_export, seal_nld1_payload_digest,
 };
@@ -29,6 +28,18 @@ pub use canonical_admit_core::{
     canonical_admit_core, compute_canonical_delta_expr_blake3, CanonicalAdmitCoreOutcome,
     CanonicalAdmitCorePolicy, CanonicalSymbolReplayReceipt, CanonicalVerusBaseCheckpoint,
 };
+pub use flat_ssa_dag::{
+    count_canon_pred_tree_nodes, count_store_world_stmt_tree_nodes, DagDigest, DagNodeId,
+    FlatDagArena, FlatDagError, FlatDagNode, FlatWritableTableExtent, ReconstructedStoreWorldProg,
+    E_FLAT_DAG_CAPACITY_EXCEEDED, E_FLAT_DAG_CYCLE, E_FLAT_DAG_DIGEST_MISMATCH,
+    E_FLAT_DAG_DUPLICATE_NODE, E_FLAT_DAG_EMPTY, E_FLAT_DAG_INVALID_TAG, E_FLAT_DAG_MAGIC,
+    E_FLAT_DAG_ROOT_TYPE_MISMATCH, E_FLAT_DAG_TRAILING_BYTES, E_FLAT_DAG_TRUNCATED,
+    E_FLAT_DAG_VERSION, FLAT_DAG_NODE_DOMAIN, FLAT_DAG_WIRE_MAGIC, MAX_FLAT_DAG_ARITY,
+    MAX_FLAT_DAG_BYTES, MAX_FLAT_DAG_DEPTH, MAX_FLAT_DAG_NODES, MAX_FLAT_DAG_STRING_BYTES,
+    MAX_FLAT_DAG_TREE_NODES,
+};
+pub use noble_pcc_elf_core::ouroboros_binding_core;
+pub use noble_pcc_elf_core::tcb_parsers::reflective_promotion_core;
 pub use npkg_recipe::{
     diff_npkg_provenance, evaluate_npkg_upgrade_gate, NpkgCompactWitnessKind,
     NpkgCompactWitnessTrustRole, NpkgCompactWitnessV1, NpkgRecipeError, NpkgRecipeProvenanceV1,
@@ -66,8 +77,7 @@ pub use proof_commit::{
     E_PROOF_COMMIT_UNSUPPORTED_SCHEMA, E_PROOF_COMMIT_VERUS_GATE_FAILED,
     MAX_UNTRUSTED_AUTOMATION_RECORDS, PROOF_COMMIT_ATTESTATION_DIGEST_DOMAIN_V1,
     PROOF_COMMIT_DERIVATION_DIGEST_DOMAIN_V1, PROOF_COMMIT_LEAN_TOOLCHAIN_PIN,
-    PROOF_COMMIT_NANODA_STACK_SIZE_BYTES, PROOF_COMMIT_SCHEMA_V1,
-    PROOF_COMMIT_TREE_ID_DOMAIN_V1,
+    PROOF_COMMIT_NANODA_STACK_SIZE_BYTES, PROOF_COMMIT_SCHEMA_V1, PROOF_COMMIT_TREE_ID_DOMAIN_V1,
 };
 
 pub use proof_index::{
