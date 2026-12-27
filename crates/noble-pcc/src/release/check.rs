@@ -534,6 +534,8 @@ pub struct ReleaseChecker {
     warm: Option<String>,
 }
 
+type Link<'a> = Option<(&'a str, &'a ValidatedLinkedGraph)>;
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl ReleaseChecker {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -592,10 +594,11 @@ impl ReleaseChecker {
         )
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub fn certify_option_b_from_ssa<P: HostIoPort>(
+    fn ssa_sb<P: HostIoPort>(
         &self,
         io: &P,
         r: OptionBConsumerSsaCertifyRequest<'_>,
+        link: Link<'_>,
     ) -> RRes<ReleaseReceipt> {
         let ctx = (
             r.pinned_base,
@@ -603,19 +606,37 @@ impl ReleaseChecker {
             r.pinned_lms_pubkey,
             r.admitted_sw_imports,
         );
-        self.ssa(
-            io,
-            Src::Sb(
-                r.sandbox_policy,
-                r.module_name,
-                r.untrusted_lean_source,
-                r.export_roots,
-                r.staged_base_olean_dir,
-            ),
-            ctx,
-            &r.consumer_spec,
-            None,
-        )
+        let src = Src::Sb(
+            r.sandbox_policy,
+            r.module_name,
+            r.untrusted_lean_source,
+            r.export_roots,
+            r.staged_base_olean_dir,
+        );
+        self.ssa(io, src, ctx, &r.consumer_spec, link)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ssa_raw<P: HostIoPort>(
+        &self,
+        io: &P,
+        r: OptionBExportConsumerSsaCertifyRequest<'_>,
+        link: Link<'_>,
+    ) -> RRes<ReleaseReceipt> {
+        let ctx = (
+            r.pinned_base,
+            r.untrusted_manifest,
+            r.pinned_lms_pubkey,
+            r.admitted_sw_imports,
+        );
+        self.ssa(io, Src::Raw(r.raw_ndjson), ctx, &r.consumer_spec, link)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn certify_option_b_from_ssa<P: HostIoPort>(
+        &self,
+        io: &P,
+        r: OptionBConsumerSsaCertifyRequest<'_>,
+    ) -> RRes<ReleaseReceipt> {
+        self.ssa_sb(io, r, None)
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn certify_linked_option_b_from_ssa<P: HostIoPort>(
@@ -625,25 +646,7 @@ impl ReleaseChecker {
         c: &str,
         g: &ValidatedLinkedGraph,
     ) -> RRes<ReleaseReceipt> {
-        let ctx = (
-            r.pinned_base,
-            r.untrusted_manifest,
-            r.pinned_lms_pubkey,
-            r.admitted_sw_imports,
-        );
-        self.ssa(
-            io,
-            Src::Sb(
-                r.sandbox_policy,
-                r.module_name,
-                r.untrusted_lean_source,
-                r.export_roots,
-                r.staged_base_olean_dir,
-            ),
-            ctx,
-            &r.consumer_spec,
-            Some((c, g)),
-        )
+        self.ssa_sb(io, r, Some((c, g)))
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn certify_option_b_export_from_ssa<P: HostIoPort>(
@@ -651,13 +654,7 @@ impl ReleaseChecker {
         io: &P,
         r: OptionBExportConsumerSsaCertifyRequest<'_>,
     ) -> RRes<ReleaseReceipt> {
-        let ctx = (
-            r.pinned_base,
-            r.untrusted_manifest,
-            r.pinned_lms_pubkey,
-            r.admitted_sw_imports,
-        );
-        self.ssa(io, Src::Raw(r.raw_ndjson), ctx, &r.consumer_spec, None)
+        self.ssa_raw(io, r, None)
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn certify_linked_option_b_export_from_ssa<P: HostIoPort>(
@@ -667,19 +664,7 @@ impl ReleaseChecker {
         c: &str,
         g: &ValidatedLinkedGraph,
     ) -> RRes<ReleaseReceipt> {
-        let ctx = (
-            r.pinned_base,
-            r.untrusted_manifest,
-            r.pinned_lms_pubkey,
-            r.admitted_sw_imports,
-        );
-        self.ssa(
-            io,
-            Src::Raw(r.raw_ndjson),
-            ctx,
-            &r.consumer_spec,
-            Some((c, g)),
-        )
+        self.ssa_raw(io, r, Some((c, g)))
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn pipe<P: HostIoPort>(
@@ -756,7 +741,7 @@ impl ReleaseChecker {
         src: Src<'_>,
         ctx: Ctx<'_>,
         spec: &ConsumerStoreWorldSpec<'_>,
-        linked: Option<(&str, &ValidatedLinkedGraph)>,
+        linked: Link<'_>,
     ) -> RRes<ReleaseReceipt> {
         let b = match linked {
             Some((c, g)) => build_consumer_linked_store_world_obligation(spec, c, g)?,

@@ -14,7 +14,7 @@ pub use noble_pcc_elf_core::tcb_parsers::pcc_elf_cli_core::{
 };
 use noble_verify_core::{
     option_b_dag::decode_utf8_string,
-    ports::{concat_strs, HostIoPort, JsonWriter},
+    ports::{concat_strs, HostIoPort, JsonRender, JsonWriter},
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -493,6 +493,32 @@ fn emit_err_json<P: HostIoPort>(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+fn emit_cli_str<P: HostIoPort>(
+    io: &P,
+    res: Er<String>,
+    bks: &[&str],
+    ex: Option<(&str, &str)>,
+) -> Option<i32> {
+    match res {
+        Ok(js) => {
+            let line = concat_strs(&[js.as_str(), "\n"]);
+            io.write_stdout(line.as_str());
+            Some(0)
+        }
+        Err(e) => emit_err_json(io, "rejected", bks, ex, &e, true, 1),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn emit_cli_obj<P: HostIoPort, T: JsonRender>(io: &P, res: Er<T>, bks: &[&str]) -> Option<i32> {
+    let mapped = match res {
+        Ok(rep) => Ok(JsonWriter::render_obj(&rep, true)),
+        Err(e) => Err(e),
+    };
+    emit_cli_str(io, mapped, bks, None)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn try_dispatch_pcc_cli<P: HostIoPort>(io: &P, args: &[String]) -> Option<i32> {
     if args.len() < 2 {
         return None;
@@ -512,88 +538,34 @@ pub fn try_dispatch_pcc_cli<P: HostIoPort>(io: &P, args: &[String]) -> Option<i3
             io.write_stdout(line.as_str());
             Some(2)
         }
-        Sub::VerifyStaticPvhEntry => {
-            let a = match ppvh(r, sub) {
-                Ok(v) => v,
-                Err(e) => return emit_err_json(io, "error", &[V_OK], None, &e, false, 2),
-            };
-            match run_verify_static_pvh_entry(io, &a) {
-                Ok(rep) => {
-                    let line = concat_strs(&[rep.to_json_string_pretty().as_str(), "\n"]);
-                    io.write_stdout(line.as_str());
-                    Some(0)
-                }
-                Err(e) => emit_err_json(io, "rejected", &[V_OK], None, &e, true, 1),
-            }
-        }
-        Sub::CheckClaimRegistry => {
-            let a = match preg(r, sub) {
-                Ok(v) => v,
-                Err(e) => return emit_err_json(io, "error", &["passed"], None, &e, false, 2),
-            };
-            match run_check_claim_registry(io, &a) {
-                Ok(rep) => {
-                    let line = concat_strs(&[rep.to_json_string_pretty().as_str(), "\n"]);
-                    io.write_stdout(line.as_str());
-                    Some(0)
-                }
-                Err(e) => emit_err_json(io, "rejected", &["passed"], None, &e, true, 1),
-            }
-        }
-        Sub::VerifyLmsEnvelope => {
-            let a = match plms(r, sub) {
-                Ok(v) => v,
-                Err(e) => return emit_err_json(io, "error", &[V_OK], None, &e, true, 2),
-            };
-            match rlms(io, &a) {
-                Ok(js) => {
-                    let line = concat_strs(&[js.as_str(), "\n"]);
-                    io.write_stdout(line.as_str());
-                    Some(0)
-                }
-                Err(e) => emit_err_json(
-                    io,
-                    "rejected",
-                    &[V_OK],
-                    Some(("kind", a.0.as_str())),
-                    &e,
-                    true,
-                    1,
-                ),
-            }
-        }
-        Sub::BoundaryAudit => {
-            let a = match parse_boundary_audit_args(r) {
-                Ok(v) => v,
-                Err(e) => {
-                    return emit_err_json(
-                        io,
-                        "error",
-                        &["admitted", "live_replayed"],
-                        None,
-                        &e,
-                        true,
-                        2,
-                    )
-                }
-            };
-            match run_boundary_audit(io, &a) {
-                Ok(rep) => {
-                    let line = concat_strs(&[rep.to_json_string_pretty().as_str(), "\n"]);
-                    io.write_stdout(line.as_str());
-                    Some(0)
-                }
-                Err(e) => emit_err_json(
-                    io,
-                    "rejected",
-                    &["admitted", "live_replayed"],
-                    None,
-                    &e,
-                    true,
-                    1,
-                ),
-            }
-        }
+        Sub::VerifyStaticPvhEntry => match ppvh(r, sub) {
+            Ok(a) => emit_cli_obj(io, run_verify_static_pvh_entry(io, &a), &[V_OK]),
+            Err(e) => emit_err_json(io, "error", &[V_OK], None, &e, false, 2),
+        },
+        Sub::CheckClaimRegistry => match preg(r, sub) {
+            Ok(a) => emit_cli_obj(io, run_check_claim_registry(io, &a), &["passed"]),
+            Err(e) => emit_err_json(io, "error", &["passed"], None, &e, false, 2),
+        },
+        Sub::VerifyLmsEnvelope => match plms(r, sub) {
+            Ok(a) => emit_cli_str(io, rlms(io, &a), &[V_OK], Some(("kind", a.0.as_str()))),
+            Err(e) => emit_err_json(io, "error", &[V_OK], None, &e, true, 2),
+        },
+        Sub::BoundaryAudit => match parse_boundary_audit_args(r) {
+            Ok(a) => emit_cli_obj(
+                io,
+                run_boundary_audit(io, &a),
+                &["admitted", "live_replayed"],
+            ),
+            Err(e) => emit_err_json(
+                io,
+                "error",
+                &["admitted", "live_replayed"],
+                None,
+                &e,
+                true,
+                2,
+            ),
+        },
         Sub::LegacyArchived(i) => {
             let tag = leg_tag(i) as usize;
             let bks: &[&str] = match tag {
