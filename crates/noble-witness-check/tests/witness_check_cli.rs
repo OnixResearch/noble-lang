@@ -512,6 +512,26 @@ fn sign_boundary_lms_envelope(
     }
 }
 
+fn envelope_to_json(e: &UntrustedBoundaryPackageLmsEnvelope) -> String {
+    serde_json::json!({
+        "schema": e.schema,
+        "signature_kind": e.signature_kind,
+        "spec_id": e.spec_id,
+        "contract_id": e.contract_id,
+        "abi_id": e.abi_id,
+        "dossier_blake3": e.dossier_blake3,
+        "so_blake3": e.so_blake3,
+        "impl_cert_blake3": e.impl_cert_blake3,
+        "merkle_v2_blake3": e.merkle_v2_blake3,
+        "static_stack_bound_bytes": e.static_stack_bound_bytes,
+        "receipt_blake3": e.receipt_blake3,
+        "symbol_text_blake3": e.symbol_text_blake3,
+        "claim_id": e.claim_id,
+        "lms_signature_hex": e.lms_signature_hex,
+    })
+    .to_string()
+}
+
 fn sign_boundary_lms_envelope_v2_json(
     signer: &TestLmsSigner,
     q: u32,
@@ -689,7 +709,7 @@ fn verify_lms_manifest_positive_and_fail_closed_negatives() {
     let sem_b3 = *blake3::hash(b"sem-closure").as_bytes();
     let ast_b3 = *blake3::hash(b"manifest-target-ast").as_bytes();
     let manifest = sign_spec_manifest(&signer, 1, sem_b3, ast_b3);
-    let raw_json = serde_json::to_string_pretty(&manifest).expect("serialize manifest");
+    let raw_json = manifest.to_json_string_pretty();
 
     // 1. Positive library + CLI check
     let w = verify_lms_manifest_json(&raw_json, &pubkey, &[]).expect("valid manifest");
@@ -720,7 +740,7 @@ fn verify_lms_manifest_positive_and_fail_closed_negatives() {
     let mut tampered = manifest.clone();
     tampered.max_stack_bytes += 1;
     let err_tamper = verify_lms_manifest_json(
-        &serde_json::to_string(&tampered).expect("json"),
+        &tampered.to_json_string(),
         &pubkey,
         &[],
     )
@@ -745,7 +765,7 @@ fn verify_receipt_positive_and_corrupted_negative_controls() {
     let rcpt = build_valid_v2_receipt_json("option_b_verified_export", art, claim, src_closure, src_closure);
     let rcpt_str = serde_json::to_string_pretty(&rcpt).expect("json");
     let manifest = sign_spec_manifest(&signer, 2, src_closure, *blake3::hash(b"ast").as_bytes());
-    let manifest_str = serde_json::to_string_pretty(&manifest).expect("json");
+    let manifest_str = manifest.to_json_string_pretty();
 
     // 1. Positive v2 receipt + expected claim/artifact + LMS manifest cross-check (CLI)
     let dir = TempDir::new("receipt");
@@ -983,7 +1003,7 @@ fn lms_envelope_v2_optional_fields_authenticate_without_invented_receipts() {
     let abi_id = *blake3::hash(b"pkg-v2-abi").as_bytes();
 
     let envelope = sign_boundary_lms_envelope_v2_json(&signer, 3, &so_bytes, code, 512);
-    let envelope_json = serde_json::to_string_pretty(&envelope).expect("v2 envelope json");
+    let envelope_json = serde_json::to_string_pretty(&envelope).expect("json");
     let npkg = wrap_so_as_npkg(
         &so_bytes,
         exec_text,
@@ -1082,7 +1102,7 @@ fn p1_2_pt_dynamic_mapped_view_and_forbidden_tags_fail_closed() {
             spec_id,
             contract_id,
             abi_id,
-            &serde_json::to_string(env).expect("json"),
+            &envelope_to_json(env),
         )
     };
 
@@ -1201,13 +1221,13 @@ fn verify_option_b_export_fail_closed_controls() {
     let sw_closure = OptionBPinnedBaseClosure::compiled_in_store_world().closure_blake3();
     let manifest_ast_b3 = *blake3::hash(b"optb-ast").as_bytes();
     let manifest = sign_spec_manifest(&signer, 7, sw_closure, manifest_ast_b3);
-    let manifest_str = serde_json::to_string_pretty(&manifest).expect("json");
+    let manifest_str = manifest.to_json_string_pretty();
     let real_bytes: &[u8] = &[0x48, 0x31, 0xC0, 0xC3];
     let real_art_hex = encode_hex(blake3::hash(real_bytes).as_bytes());
     let real_ssa_hex = encode_hex(blake3::hash(b"optb-real-ssa").as_bytes());
 
     // 1. Wrong pubkey fails closed
-    let err_pk = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+    let err_pk = verify_option_b_export_standalone(&noble_os_port::StdHostIoPort::new(), &OptionBStandaloneRequest {
         raw_ndjson: b"{}",
         manifest_json: &manifest_str,
         pubkey: &wrong_signer.public_key(),
@@ -1232,9 +1252,9 @@ fn verify_option_b_export_fail_closed_controls() {
 
     // 2. Manifest with non-StoreWorld semantics_closure_blake3 fails closed
     let bad_closure_mf = sign_spec_manifest(&signer, 8, *blake3::hash(b"wrong-closure").as_bytes(), *blake3::hash(b"ast").as_bytes());
-    let err_cl = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+    let err_cl = verify_option_b_export_standalone(&noble_os_port::StdHostIoPort::new(), &OptionBStandaloneRequest {
         raw_ndjson: b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
-        manifest_json: &serde_json::to_string(&bad_closure_mf).expect("json"),
+        manifest_json: &bad_closure_mf.to_json_string(),
         pubkey: &pubkey,
         resolved_sw_imports: &[],
         target_theorem: "demo_thm",
@@ -1287,7 +1307,7 @@ fn verify_option_b_export_fail_closed_controls() {
     assert_eq!(parse_stdout_json(&out)["error_code"], "E_OPTB_FORBIDDEN_AXIOM");
 
     // 4. Empty NDJSON fails closed with E_OPTB_EXPORT_INVALID
-    let err_empty = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+    let err_empty = verify_option_b_export_standalone(&noble_os_port::StdHostIoPort::new(), &OptionBStandaloneRequest {
         raw_ndjson: b"",
         manifest_json: &manifest_str,
         pubkey: &pubkey,
@@ -1325,7 +1345,7 @@ fn verify_option_b_export_fail_closed_controls() {
         "{\"def\":{\"name\":2,\"levelParams\":[],\"type\":1,\"value\":1,\"hints\":\"opaque\",\"safety\":\"safe\"}}\n",
         "{\"thm\":{\"name\":3,\"levelParams\":[],\"type\":4,\"value\":1}}\n"
     );
-    let err_inj = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+    let err_inj = verify_option_b_export_standalone(&noble_os_port::StdHostIoPort::new(), &OptionBStandaloneRequest {
         raw_ndjson: injected_ndjson.as_bytes(),
         manifest_json: &manifest_str,
         pubkey: &pubkey,
@@ -1350,7 +1370,7 @@ fn verify_option_b_export_fail_closed_controls() {
 
     // 6. Duplicate JSON key inside NDJSON line fails closed with E_OPTB_EXPORT_INVALID
     let dup_ndjson = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}},\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n";
-    let err_dup = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+    let err_dup = verify_option_b_export_standalone(&noble_os_port::StdHostIoPort::new(), &OptionBStandaloneRequest {
         raw_ndjson: dup_ndjson.as_bytes(),
         manifest_json: &manifest_str,
         pubkey: &pubkey,
@@ -1375,7 +1395,7 @@ fn verify_option_b_export_fail_closed_controls() {
 
     // 7. Missing target_theorem fails closed immediately with E_OPTB_THEOREM_MISSING (ZERO Sort(0) sentinel)
     let missing_thm_ndjson = "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n";
-    let err_missing_thm = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+    let err_missing_thm = verify_option_b_export_standalone(&noble_os_port::StdHostIoPort::new(), &OptionBStandaloneRequest {
         raw_ndjson: missing_thm_ndjson.as_bytes(),
         manifest_json: &manifest_str,
         pubkey: &pubkey,
@@ -1406,7 +1426,7 @@ fn p0_1_option_b_decoy_a_spoofed_and_unpinned_cli_fail_closed() {
     let sw_closure = OptionBPinnedBaseClosure::compiled_in_store_world().closure_blake3();
     let ast_b3 = *blake3::hash(b"decoy-target-ast").as_bytes();
     let manifest = sign_spec_manifest(&signer, 9, sw_closure, ast_b3);
-    let manifest_str = serde_json::to_string_pretty(&manifest).expect("json");
+    let manifest_str = manifest.to_json_string_pretty();
 
     // Exact #84 P0-1 attack payload:
     // - `def a_spoofed : List UInt8 := [0xde, 0xad, 0xbe, 0xef]` (sorts lexicographically before `realBytes`)
@@ -1507,6 +1527,7 @@ fn p0_1_option_b_decoy_a_spoofed_and_unpinned_cli_fail_closed() {
         OptionBExprAst::Const("realBytes".to_string()),
     );
     let err_direct = verify_option_b_export_with_binding(
+        &noble_os_port::StdHostIoPort::new(),
         decoy_ndjson.as_bytes(),
         &manifest_str,
         &pubkey,
@@ -1520,7 +1541,7 @@ fn p0_1_option_b_decoy_a_spoofed_and_unpinned_cli_fail_closed() {
 
     // 4. Mismatched `--expected-prop-merkle` fails closed with E_RELEASE_OPTB_MANIFEST_MISMATCH
     let wrong_merkle_hex = encode_hex(blake3::hash(b"wrong-prop-merkle").as_bytes());
-    let err_merkle = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+    let err_merkle = verify_option_b_export_standalone(&noble_os_port::StdHostIoPort::new(), &OptionBStandaloneRequest {
         raw_ndjson: decoy_ndjson.as_bytes(),
         manifest_json: &manifest_str,
         pubkey: &pubkey,
@@ -1566,7 +1587,7 @@ fn verify_receipt_tampered_digest_and_manifest_binding_negatives() {
     };
     assert_eq!(verify_receipt_json(&tampered.to_string(), &base_opts).expect_err("tampered digest").code, "E_RELEASE_RECEIPT_TAMPERED");
 
-    let wrong_manifest = serde_json::to_string(&sign_spec_manifest(&signer, 9, closure_b, *blake3::hash(b"ast").as_bytes())).expect("json");
+    let wrong_manifest = sign_spec_manifest(&signer, 9, closure_b, *blake3::hash(b"ast").as_bytes()).to_json_string();
     let err_no_pk = verify_receipt_json(
         &rcpt.to_string(),
         &ReceiptCheckOptions { manifest_json: Some(&wrong_manifest), ..base_opts.clone() },
@@ -1763,7 +1784,7 @@ fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
         &[("sym_a", sym_a, 0x12, None), ("sym_b", sym_b, 0x12, None)],
         &[0xCC; 12],
     );
-    let env_all = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 1, &good_so, &good_text, rcpt, claim, cert)).expect("json");
+    let env_all = envelope_to_json(&sign_boundary_lms_envelope(&signer, 1, &good_so, &good_text, rcpt, claim, cert));
     let w_all = verify_wrapped_npkg(&wrap(&good_so, &good_text, 12, &env_all), &pubkey, None)
         .expect("multi-symbol .npkg detached pass");
     assert_eq!(w_all.unverified_text_bytes(), good_text.len() as u64);
@@ -1771,7 +1792,7 @@ fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
     assert_eq!(w_all.authenticated_symbol_count(), 2);
 
     // Wrong symbol_text_blake3 in LMS approval fails closed
-    let env_wrong = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 2, &good_so, sym_b, rcpt, claim, cert)).expect("json");
+    let env_wrong = envelope_to_json(&sign_boundary_lms_envelope(&signer, 2, &good_so, sym_b, rcpt, claim, cert));
     assert_eq!(
         verify_wrapped_npkg(&wrap(&good_so, &good_text, 12, &env_wrong), &pubkey, None)
             .expect_err("wrong PF_X text hash")
@@ -1784,7 +1805,7 @@ fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
         &[("sym_a", sym_a, 0x12, None), ("sym_b", sym_b, 0x1A, None)],
         &[0xCC; 12],
     );
-    let env_ifunc = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 3, &ifunc_so, &ifunc_text, rcpt, claim, cert)).expect("json");
+    let env_ifunc = envelope_to_json(&sign_boundary_lms_envelope(&signer, 3, &ifunc_so, &ifunc_text, rcpt, claim, cert));
     assert_eq!(
         verify_wrapped_npkg(&wrap(&ifunc_so, &ifunc_text, 12, &env_ifunc), &pubkey, None)
             .expect_err("IFUNC must fail closed")
@@ -1803,7 +1824,7 @@ fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
             &[("sym_a", sym_a, 0x12, None), ("sym_b", sym_b, 0x12, Some(override_range))],
             &[0xCC; 12],
         );
-        let env_oob = serde_json::to_string(&sign_boundary_lms_envelope(&signer, q, &oob_so, &oob_text, rcpt, claim, cert)).expect("json");
+        let env_oob = envelope_to_json(&sign_boundary_lms_envelope(&signer, q, &oob_so, &oob_text, rcpt, claim, cert));
         assert_eq!(
             verify_wrapped_npkg(&wrap(&oob_so, &oob_text, 12, &env_oob), &pubkey, None)
                 .expect_err(label)
@@ -1818,7 +1839,7 @@ fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
         &[("sym_a", sym_a, 0x12, None), ("sym_b", sym_b, 0x12, None)],
         &[0xCC, 0xCC, 0xC3, 0xCC],
     );
-    let env_bad_gap = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 9, &bad_gap_so, &bad_gap_text, rcpt, claim, cert)).expect("json");
+    let env_bad_gap = envelope_to_json(&sign_boundary_lms_envelope(&signer, 9, &bad_gap_so, &bad_gap_text, rcpt, claim, cert));
     assert_eq!(
         verify_wrapped_npkg(&wrap(&bad_gap_so, &bad_gap_text, 4, &env_bad_gap), &pubkey, None)
             .expect_err("non-padding byte in PF_X gap")
@@ -1830,7 +1851,7 @@ fn p1_3_multisymbol_so_dynsym_ifunc_bounds_and_gap_controls() {
         &[("sym_a", sym_a, 0x12, None), ("sym_b", sym_b, 0x12, None)],
         &[0xCC; 64],
     );
-    let env_wide_gap = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 10, &wide_gap_so, &wide_gap_text, rcpt, claim, cert)).expect("json");
+    let env_wide_gap = envelope_to_json(&sign_boundary_lms_envelope(&signer, 10, &wide_gap_so, &wide_gap_text, rcpt, claim, cert));
     assert_eq!(
         verify_wrapped_npkg(&wrap(&wide_gap_so, &wide_gap_text, 64, &env_wide_gap), &pubkey, None)
             .expect_err(">63 B padding gap in PF_X")
@@ -1882,7 +1903,7 @@ fn audit_w13_p0_1_dt_gnu_hash_shadowed_ifunc_and_shn_abs_fail_closed() {
     gnu_hash_so[gnu_hash_slot + 16..gnu_hash_slot + 32].fill(0);
     let shadow_off = dyn_off + dyn_sz + 16;
     gnu_hash_so[shadow_off + 4] = 0x1a;
-    let env_gnu = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 1, &gnu_hash_so, &base_text, rcpt, claim, cert)).expect("json");
+    let env_gnu = envelope_to_json(&sign_boundary_lms_envelope(&signer, 1, &gnu_hash_so, &base_text, rcpt, claim, cert));
     assert_eq!(
         verify_wrapped_npkg(&wrap(&gnu_hash_so, &env_gnu), &pubkey, None)
             .expect_err("DT_GNU_HASH + shadowed IFUNC must be rejected by strict allowlist")
@@ -1901,7 +1922,7 @@ fn audit_w13_p0_1_dt_gnu_hash_shadowed_ifunc_and_shn_abs_fail_closed() {
     }
     assert!(dynsym_off > 0);
     shn_abs_so[dynsym_off + 24 + 6..dynsym_off + 24 + 8].copy_from_slice(&0xfff1u16.to_le_bytes());
-    let env_abs = serde_json::to_string(&sign_boundary_lms_envelope(&signer, 2, &shn_abs_so, &base_text, rcpt, claim, cert)).expect("json");
+    let env_abs = envelope_to_json(&sign_boundary_lms_envelope(&signer, 2, &shn_abs_so, &base_text, rcpt, claim, cert));
     assert_eq!(
         verify_wrapped_npkg(&wrap(&shn_abs_so, &env_abs), &pubkey, None)
             .expect_err("SHN_ABS st_shndx >= 0xff00 must fail closed")
@@ -2120,12 +2141,12 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
     let backdoor_ast_b3 = compute_optb_theorem_ast_blake3_from_ndjson(&backdoor_ndjson, "demo_sw_thm")
         .expect("backdoor stmt ast");
     let manifest_backdoor = sign_spec_manifest(&signer, 11, sw_closure, backdoor_ast_b3);
-    let manifest_backdoor_str = serde_json::to_string_pretty(&manifest_backdoor).expect("json");
+    let manifest_backdoor_str = manifest_backdoor.to_json_string_pretty();
     let backdoor_nd_path = dir.write("backdoor.ndjson", &backdoor_ndjson);
     let backdoor_mf_path = dir.write("backdoor.manifest.json", manifest_backdoor_str.as_bytes());
 
     // 3a. C1 Attack WITHOUT `--ssa` -> MUST FAIL CLOSED (`E_OPTB_UNBOUND_NONBASE_CONST`) in BOTH library & CLI!
-    let err_lib_no_ssa = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+    let err_lib_no_ssa = verify_option_b_export_standalone(&noble_os_port::StdHostIoPort::new(), &OptionBStandaloneRequest {
         raw_ndjson: &backdoor_ndjson,
         manifest_json: &manifest_backdoor_str,
         pubkey: &pubkey,
@@ -2239,7 +2260,7 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
             .expect("behavioral spec thm ast");
     let spec_thm_ast_hex = encode_hex(&spec_thm_ast_b3);
     let manifest_genuine = sign_spec_manifest(&signer, 12, sw_closure, genuine_ast_b3);
-    let manifest_genuine_str = serde_json::to_string_pretty(&manifest_genuine).expect("json");
+    let manifest_genuine_str = manifest_genuine.to_json_string_pretty();
     let genuine_nd_path = dir.write("genuine.ndjson", &genuine_ndjson);
     let genuine_mf_path = dir.write("genuine.manifest.json", manifest_genuine_str.as_bytes());
 
@@ -2341,7 +2362,7 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
     assert_eq!(parse_stdout_json(&cli_spec_denied)["error_code"], E_OPTB_SPEC_VERIFICATION_REQUIRED);
 
     // Data-binding diagnostics remain available without promotion.
-    let lib_spec_ok = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+    let lib_spec_ok = verify_option_b_export_standalone(&noble_os_port::StdHostIoPort::new(), &OptionBStandaloneRequest {
         raw_ndjson: &genuine_ndjson,
         manifest_json: &manifest_genuine_str,
         pubkey: &pubkey,
@@ -2365,7 +2386,7 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
     assert_eq!(lib_spec_ok.verification_depth(), WitnessVerificationDepth::StatementChecked);
     assert!(!lib_spec_ok.admitted());
 
-    let err_disconn = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+    let err_disconn = verify_option_b_export_standalone(&noble_os_port::StdHostIoPort::new(), &OptionBStandaloneRequest {
         raw_ndjson: &genuine_ndjson,
         manifest_json: &manifest_genuine_str,
         pubkey: &pubkey,
@@ -2403,7 +2424,7 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
     //        with `--ssa` auto-detect MUST fail closed with E_OPTB_BINDING_MISMATCH!
     //    (b) Passing an explicit `--prog-def` / `--entry-pre-def` NOT referenced by the target
     //        theorem MUST fail closed with E_OPTB_BINDING_MISMATCH!
-    let err_inlined = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+    let err_inlined = verify_option_b_export_standalone(&noble_os_port::StdHostIoPort::new(), &OptionBStandaloneRequest {
         raw_ndjson: &genuine_ndjson,
         manifest_json: &manifest_genuine_str,
         pubkey: &pubkey,
@@ -2426,7 +2447,7 @@ fn c1_redefined_prog_backdoor_rejected_fail_closed() {
     .expect_err("target theorem referencing zero StoreWorldProg defs with --ssa MUST fail closed");
     assert_eq!(err_inlined.code, "E_OPTB_BINDING_MISMATCH", "err={err_inlined}");
 
-    let err_unused_prog_def = verify_option_b_export_standalone(&OptionBStandaloneRequest {
+    let err_unused_prog_def = verify_option_b_export_standalone(&noble_os_port::StdHostIoPort::new(), &OptionBStandaloneRequest {
         raw_ndjson: &genuine_ndjson,
         manifest_json: &manifest_genuine_str,
         pubkey: &pubkey,

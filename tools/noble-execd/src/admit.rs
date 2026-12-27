@@ -669,12 +669,20 @@ pub fn verify_npkg_v3_bytes_for_daemon_with_con_ron<'a>(
     con_ron_bin_override: Option<&std::path::Path>,
     timeout_ms: u64,
 ) -> Result<(VerifiedAdmission, &'a [u8]), crate::error::Failure> {
+    let con_ron_override_str = match con_ron_bin_override {
+        Some(p) => Some(p.to_str().ok_or_else(|| {
+            crate::error::Failure::new("E_WITNESS_UNPINNED_KERNEL", "non-utf8 con-ron path")
+        })?),
+        None => None,
+    };
+    let io = noble_os_port::StdHostIoPort::new();
     let con_ron_admitted = noble_witness_check::con_ron_backstop::verify_npkg_v3_with_con_ron_backstop(
+        &io,
         npkg_bytes,
         auth,
         policy,
         base_ndjson,
-        con_ron_bin_override,
+        con_ron_override_str,
         timeout_ms,
     )
     .map_err(|e| crate::error::Failure::new(e.code, e.message))?;

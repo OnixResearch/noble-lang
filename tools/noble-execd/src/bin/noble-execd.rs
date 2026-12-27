@@ -169,11 +169,13 @@ fn run() -> Result<(), noble_execd::error::Failure> {
     let pubkey = load_pubkey(&opts)?;
     let live_replay = if opts.is_require_replayed {
         Some(noble_witness_check::PackageSoLiveReplayConfig {
-            symbol_exports_dir: opts.symbol_exports_dir,
-            lean_bin: opts.lean_bin,
-            nanoda_bin: opts.nanoda_bin,
-            con_ron_bin: opts.con_ron_bin,
-            leanchecker_paranoid_bin: opts.leanchecker_paranoid_bin,
+            symbol_exports_dir: opts.symbol_exports_dir.map(|p| p.to_string_lossy().into_owned()),
+            lean_bin: opts.lean_bin.to_string_lossy().into_owned(),
+            nanoda_bin: opts.nanoda_bin.map(|p| p.to_string_lossy().into_owned()),
+            con_ron_bin: opts.con_ron_bin.map(|p| p.to_string_lossy().into_owned()),
+            leanchecker_paranoid_bin: opts
+                .leanchecker_paranoid_bin
+                .map(|p| p.to_string_lossy().into_owned()),
             timeout_ms: opts.timeout_ms,
         })
     } else {

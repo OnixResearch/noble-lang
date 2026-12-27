@@ -1,37 +1,44 @@
 #![forbid(unsafe_code)]
+use noble_os_port::StdHostIoPort;
 use noble_pcc::pcc_elf::{ToolchainSearchEnv, NOBLE_TOOLCHAIN_DIR_ENV};
+use noble_verify_core::ports::JsonWriter;
 use noble_witness_check::{
     npkg::run_verify_npkg_cli_with_env, option_b::run_verify_option_b_export_cli, *,
 };
-use std::{env, path::PathBuf, process};
+use std::{env, process};
+
 fn tc_env() -> ToolchainSearchEnv {
     ToolchainSearchEnv {
         toolchain_dir: env::var_os(NOBLE_TOOLCHAIN_DIR_ENV)
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from),
+            .map(|v| v.to_string_lossy().into_owned()),
         path_dirs: env::var_os("PATH")
             .map(|v| {
                 env::split_paths(&v)
                     .filter(|d| !d.as_os_str().is_empty())
+                    .map(|d| d.to_string_lossy().into_owned())
                     .collect()
             })
             .unwrap_or_default(),
     }
 }
+
 fn exit_err(code: &str, msg: &str, ec: i32) -> ! {
     let status = if ec == 2 { "error" } else { "rejected" };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "status": status, "verified": false, "error_code": code, "error": msg
-        }))
-        .unwrap_or_default()
-    );
+    let mut w = JsonWriter::new(true);
+    w.begin_obj();
+    w.field_str("status", status);
+    w.field_bool("verified", false);
+    w.field_str("error_code", code);
+    w.field_str("error", msg);
+    w.end_obj();
+    println!("{}", w.finish());
     process::exit(ec);
 }
-fn handle<T: serde::Serialize>(res: Result<T, WitnessCheckError>) {
+
+fn handle_json(res: Result<String, WitnessCheckError>) {
     match res {
-        Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+        Ok(json) => println!("{}", pretty_print_compact_json(&json)),
         Err(e) => exit_err(
             e.code,
             &e.message,
@@ -43,6 +50,7 @@ fn handle<T: serde::Serialize>(res: Result<T, WitnessCheckError>) {
         ),
     }
 }
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let v = env!("CARGO_PKG_VERSION");
@@ -65,13 +73,24 @@ fn main() {
         }
         return;
     }
+    let io = StdHostIoPort::new();
     let rest = &args[2..];
     match sub {
-        "verify-lms-manifest" => handle(run_verify_lms_manifest_cli(rest)),
-        "verify-receipt" => handle(run_verify_receipt_cli(rest)),
-        "verify-npkg" => handle(run_verify_npkg_cli_with_env(rest, &tc_env())),
-        "verify-option-b-export" => handle(run_verify_option_b_export_cli(rest, &tc_env())),
-        "self-disclosure" if rest.is_empty() => handle(Ok(self_disclosure())),
+        "verify-lms-manifest" => {
+            handle_json(run_verify_lms_manifest_cli(&io, rest).map(|w| w.json_str().to_owned()))
+        }
+        "verify-receipt" => {
+            handle_json(run_verify_receipt_cli(&io, rest).map(|w| w.json_str().to_owned()))
+        }
+        "verify-npkg" => handle_json(
+            run_verify_npkg_cli_with_env(&io, rest, &tc_env()).map(|w| w.json_str().to_owned()),
+        ),
+        "verify-option-b-export" => {
+            handle_json(run_verify_option_b_export_cli(&io, rest, &tc_env()))
+        }
+        "self-disclosure" if rest.is_empty() => {
+            handle_json(Ok(self_disclosure().json_str().to_owned()))
+        }
         "self-disclosure" => exit_err(
             "E_USAGE",
             &format!("self-disclosure accepts no arguments, got `{}`", rest[0]),

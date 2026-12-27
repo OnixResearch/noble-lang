@@ -560,19 +560,20 @@ fn real_option_b_subprocess_e2e_cmp_eq_probe_admits_rejects_replay_and_controls(
     let slots_dir = work.join("slots");
     let staging_dir = work.join("staging");
 
+    let io = noble_os_port::StdHostIoPort::new();
     let base_policy =
-        OptionBSandboxPolicy::default_hardened().expect("hardened Option B sandbox policy");
+        OptionBSandboxPolicy::default_hardened(&io).expect("hardened Option B sandbox policy");
     let sandbox_policy = base_policy
         .with_quotas(180, 8 * 1024 * 1024 * 1024, 180_000, 128 * 1024 * 1024)
         .expect("hardened quotas");
     let toolchain =
-        PinnedToolchain::verify(Path::new(DEFAULT_LEAN_BIN), &LeanTrustOptions::default())
+        PinnedToolchain::verify(&io, DEFAULT_LEAN_BIN, &LeanTrustOptions::default())
             .expect("verify pinned Lean 4.35 triple-kernel toolchain");
 
     let proof_dir = workspace_root().join("verification/gpu-lower/proofs");
     let prebuilt_root = std::env::var_os(ENV_NOBLE_PCC_BASE_OLEANS_DIR)
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+        .map(|v| v.to_string_lossy().into_owned());
     let cache_root = std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -580,10 +581,13 @@ fn real_option_b_subprocess_e2e_cmp_eq_probe_admits_rejects_replay_and_controls(
             PathBuf::from(std::env::var_os("HOME").expect("HOME set")).join(".cache")
         })
         .join("noble-pcc")
-        .join("base-oleans");
+        .join("base-oleans")
+        .to_string_lossy()
+        .into_owned();
     let staged_base = VerifiedBaseOleanStage::load_or_build(
+        &io,
         &toolchain,
-        &proof_dir,
+        proof_dir.to_str().expect("utf8 proof_dir"),
         BaseOleanClosure::StoreWorldRfc8439,
         BaseOleanCachePolicy::PrebuiltOrCacheRoot {
             prebuilt_root,
@@ -703,6 +707,7 @@ fn real_option_b_subprocess_e2e_cmp_eq_probe_admits_rejects_replay_and_controls(
         OPTB_BINDING_DEF_ARTIFACT,
     ];
     let exported = elaborate_and_export_in_sandbox(
+        &io,
         &sandbox_policy,
         &toolchain,
         "Step6OptBProbe",
@@ -712,6 +717,7 @@ fn real_option_b_subprocess_e2e_cmp_eq_probe_admits_rejects_replay_and_controls(
     )
     .expect("elaborate and export cmp_eq_probe NDJSON");
     let verified_export = verify_option_b_export(
+        &io,
         exported.raw_ndjson(),
         built_obligation.binding(),
         built_obligation.expected_theorem_ast(),
@@ -730,11 +736,7 @@ fn real_option_b_subprocess_e2e_cmp_eq_probe_admits_rejects_replay_and_controls(
         MAX_STACK_BYTES,
     );
     let manifest_path = work.join("cmp_eq_probe.manifest.json");
-    fs::write(
-        &manifest_path,
-        serde_json::to_vec_pretty(&manifest).expect("manifest json"),
-    )
-    .expect("write manifest");
+    fs::write(&manifest_path, manifest.to_json_string().as_bytes()).expect("write manifest");
 
     let ndjson_file = work.join("cmp_eq_probe.ndjson");
     fs::write(&ndjson_file, exported.raw_ndjson()).expect("write ndjson");

@@ -123,18 +123,22 @@ struct LeanToolchainBins {
 fn resolve_lean_toolchain() -> LeanToolchainBins {
     let toolchain_dir = std::env::var_os(NOBLE_TOOLCHAIN_DIR_ENV)
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+        .map(|v| v.to_string_lossy().into_owned());
     let path_dirs = std::env::var_os("PATH")
         .map(|v| {
             std::env::split_paths(&v)
                 .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.to_string_lossy().into_owned())
                 .collect()
         })
         .unwrap_or_default();
-    let lean = resolve_default_lean_bin(&ToolchainSearchEnv {
-        toolchain_dir,
-        path_dirs,
-    });
+    let lean = PathBuf::from(resolve_default_lean_bin(
+        &noble_os_port::StdHostIoPort::new(),
+        &ToolchainSearchEnv {
+            toolchain_dir,
+            path_dirs,
+        },
+    ));
     let bin_dir = lean.parent().expect("lean parent bin dir");
     let leanexport = bin_dir.join("leanexport");
     let nanoda = bin_dir.join("nanoda_bin");

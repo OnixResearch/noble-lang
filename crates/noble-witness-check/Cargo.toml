@@ -8,23 +8,30 @@ description = "Standalone out-of-tree Proof-Carrying Code witness checker (`goog
 [lints]
 workspace = true
 
+[features]
+default = ["cli-bin"]
+cli-bin = ["dep:noble-os-port"]
+
 [lib]
 name = "noble_witness_check"
 path = "src/lib.rs"
 
 [[bin]]
 name = "noble-witness-check"
-path = "src/main.rs"
+path = "bin/main.rs"
+required-features = ["cli-bin"]
 
 [dependencies]
 noble-pcc = { path = "../noble-pcc", default-features = false }
 noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
 noble-ssa-ast = { path = "../noble-ssa-ast" }
 noble-verify-core = { path = "../noble-verify-core" }
+noble-os-port = { path = "../noble-os-port", optional = true }
+
+[dev-dependencies]
+noble-os-port = { path = "../noble-os-port" }
+noble-verify-ext = { path = "../noble-verify-ext" }
+noble-code-bind-fixture = { path = "../noble-code-bind-fixture" }
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-noble-verify-ext = { path = "../noble-verify-ext" }
-noble-code-bind-fixture = { path = "../noble-code-bind-fixture" }

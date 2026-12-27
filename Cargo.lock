@@ -231,6 +231,7 @@ dependencies = [
  "blake3",
  "noble-embed",
  "noble-lower",
+ "noble-os-port",
  "noble-pcc",
  "noble-pcc-elf-core",
  "noble-spec-dossier",
@@ -271,6 +272,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-code-bind-fixture",
+ "noble-os-port",
  "noble-pcc",
  "noble-pcc-elf-core",
  "noble-ssa-ast",

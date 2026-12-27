@@ -3,9 +3,9 @@
 //! `con-ron --verified --jobs=1` online `.npkg` v3 admission backstop.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use noble_code_bind_fixture::{CodeBindFixture, SABOTAGED_X86_CODE, X86_ZERO_RET_FORMS};
+use noble_os_port::StdHostIoPort;
 use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_structural_bytes, NpkgV3AdmissionPolicy, NpkgV3Auth,
     E_NPKG_V3_BINDING_REQUIRED, E_NPKG_V3_CODE_BINDING_MISMATCH, E_NPKG_V3_UNAUTHENTICATED,
@@ -36,6 +36,7 @@ fn positive_fat_npkg_v3_admitted_by_both_nostd_and_aeneas_con_ron() {
     };
 
     let admitted = verify_npkg_v3_with_con_ron_backstop(
+        &StdHostIoPort::new(),
         &pkg.bytes,
         &auth,
         &policy,
@@ -128,6 +129,7 @@ fn negative_control_swapped_code_rejected_before_con_ron() {
         expected_artifact_blake3: Some(*st_swap.artifact_blake3()),
     };
     let err = verify_npkg_v3_with_con_ron_backstop(
+        &StdHostIoPort::new(),
         &swap_pkg,
         &auth,
         &policy,
@@ -159,6 +161,7 @@ fn negative_control_missing_binding_statement_and_unauthenticated_rejected() {
         limits: fx.limits,
     };
     let e_bind = verify_npkg_v3_with_con_ron_backstop(
+        &StdHostIoPort::new(),
         &pkg.bytes,
         &auth,
         &p_no_bind,
@@ -178,6 +181,7 @@ fn negative_control_missing_binding_statement_and_unauthenticated_rejected() {
         limits: fx.limits,
     };
     let e_stmt = verify_npkg_v3_with_con_ron_backstop(
+        &StdHostIoPort::new(),
         &pkg.bytes,
         &auth,
         &p_no_stmt,
@@ -201,6 +205,7 @@ fn negative_control_missing_binding_statement_and_unauthenticated_rejected() {
         limits: fx.limits,
     };
     let e_unauth = verify_npkg_v3_with_con_ron_backstop(
+        &StdHostIoPort::new(),
         &pkg.bytes,
         &unauth,
         &p_full,
@@ -232,11 +237,12 @@ fn negative_control_unpinned_con_ron_binary_and_tampered_ndjson_rejected() {
 
     // 1. Bogus con-ron binary path rejected fail-closed
     let err_bin = verify_npkg_v3_with_con_ron_backstop(
+        &StdHostIoPort::new(),
         &pkg.bytes,
         &auth,
         &policy,
         fx.base_ndjson.as_bytes(),
-        Some(Path::new("/bin/true")),
+        Some("/bin/true"),
         DEFAULT_CON_RON_BACKSTOP_TIMEOUT_MS,
     )
     .expect_err("unpinned con-ron binary must fail closed");
@@ -252,6 +258,7 @@ fn negative_control_unpinned_con_ron_binary_and_tampered_ndjson_rejected() {
     tampered.push_str("{\"in\":999999,\"str\":{\"pre\":0,\"str\":\"forged_bad_thm\"}}\n");
     tampered.push_str("{\"thm\":{\"name\":999999,\"levelParams\":[],\"type\":999999,\"value\":999999,\"all\":[999999]}}\n");
     let err_cr = replay_ndjson_with_pinned_con_ron(
+        &StdHostIoPort::new(),
         tampered.as_bytes(),
         decl_count + 1,
         None,
@@ -319,6 +326,7 @@ fn positive_delta_inductive_group_reconstructed_and_verified_by_con_ron() {
             .expect("reconstruct inductive group from NLD1");
     assert_eq!(expected_decls, 2, "1 base def + 1 delta inductive bundle");
     let (checked, _sha) = replay_ndjson_with_pinned_con_ron(
+        &StdHostIoPort::new(),
         &reconstructed,
         expected_decls,
         None,

@@ -371,7 +371,23 @@ fn build_signed_npkg(
         claim_id: encode_hex(&claim_id),
         lms_signature_hex: sig.to_hex(),
     };
-    let approval_bytes = serde_json::to_vec(&envelope).expect("serialize approval");
+    let approval_bytes = serde_json::to_vec(&serde_json::json!({
+        "schema": envelope.schema,
+        "signature_kind": envelope.signature_kind,
+        "spec_id": envelope.spec_id,
+        "contract_id": envelope.contract_id,
+        "abi_id": envelope.abi_id,
+        "dossier_blake3": envelope.dossier_blake3,
+        "so_blake3": envelope.so_blake3,
+        "impl_cert_blake3": envelope.impl_cert_blake3,
+        "merkle_v2_blake3": envelope.merkle_v2_blake3,
+        "static_stack_bound_bytes": envelope.static_stack_bound_bytes,
+        "receipt_blake3": envelope.receipt_blake3,
+        "symbol_text_blake3": envelope.symbol_text_blake3,
+        "claim_id": envelope.claim_id,
+        "lms_signature_hex": envelope.lms_signature_hex,
+    }))
+    .expect("serialize approval");
 
     let mut symtab_bytes = [0u8; NPKG_SYMTAB_ENTRY_SIZE];
     symtab_bytes[..sym_name.len()].copy_from_slice(sym_name.as_bytes());

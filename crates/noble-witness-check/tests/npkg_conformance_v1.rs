@@ -345,51 +345,64 @@ fn verify_npkg_cli_supports_fat_multi_isa_target_isa_flag() {
     let manifest_x86 = root.join("manifests/v2_fat_x86_64_valid.json");
     let manifest_arm = root.join("manifests/v2_fat_aarch64_valid.json");
 
+    let io = noble_os_port::StdHostIoPort::new();
     // 1. Omitting --target-isa on fat multi-ISA .npkg fails closed with E_NPKG_TARGET_ISA_REQUIRED.
-    let err_missing = noble_witness_check::run_verify_npkg_cli(&[
-        "--npkg".to_string(),
-        npkg_path.to_string_lossy().into_owned(),
-        "--pinned-spec-manifest".to_string(),
-        manifest_x86.to_string_lossy().into_owned(),
-    ])
+    let err_missing = noble_witness_check::run_verify_npkg_cli(
+        &io,
+        &[
+            "--npkg".to_string(),
+            npkg_path.to_string_lossy().into_owned(),
+            "--pinned-spec-manifest".to_string(),
+            manifest_x86.to_string_lossy().into_owned(),
+        ],
+    )
     .expect_err("fat .npkg without --target-isa must fail closed");
     assert_eq!(err_missing.code, "E_NPKG_TARGET_ISA_REQUIRED");
 
     // 2. Nonexistent --target-isa fails closed with E_NPKG_ISA_SLICE_NOT_FOUND.
-    let err_nonexistent = noble_witness_check::run_verify_npkg_cli(&[
-        "--npkg".to_string(),
-        npkg_path.to_string_lossy().into_owned(),
-        "--target-isa".to_string(),
-        "wasm32".to_string(),
-        "--pinned-spec-manifest".to_string(),
-        manifest_x86.to_string_lossy().into_owned(),
-    ])
+    let err_nonexistent = noble_witness_check::run_verify_npkg_cli(
+        &io,
+        &[
+            "--npkg".to_string(),
+            npkg_path.to_string_lossy().into_owned(),
+            "--target-isa".to_string(),
+            "wasm32".to_string(),
+            "--pinned-spec-manifest".to_string(),
+            manifest_x86.to_string_lossy().into_owned(),
+        ],
+    )
     .expect_err("nonexistent --target-isa must fail closed");
     assert_eq!(err_nonexistent.code, "E_NPKG_ISA_SLICE_NOT_FOUND");
 
     // 3. Explicit --target-isa x86_64-baseline and aarch64-neon both authenticate cleanly.
-    let w_x86 = noble_witness_check::run_verify_npkg_cli(&[
-        "--npkg".to_string(),
-        npkg_path.to_string_lossy().into_owned(),
-        "--target-isa".to_string(),
-        "x86_64-baseline".to_string(),
-        "--pinned-spec-manifest".to_string(),
-        manifest_x86.to_string_lossy().into_owned(),
-    ])
+    let w_x86 = noble_witness_check::run_verify_npkg_cli(
+        &io,
+        &[
+            "--npkg".to_string(),
+            npkg_path.to_string_lossy().into_owned(),
+            "--target-isa".to_string(),
+            "x86_64-baseline".to_string(),
+            "--pinned-spec-manifest".to_string(),
+            manifest_x86.to_string_lossy().into_owned(),
+        ],
+    )
     .expect("fat x86_64-baseline CLI verification must succeed");
     assert!(w_x86.authenticated());
     assert!(!w_x86.admitted());
     assert!(!w_x86.verified());
     assert_eq!(w_x86.target_isa(), Some("x86_64-baseline"));
 
-    let w_arm = noble_witness_check::run_verify_npkg_cli(&[
-        "--npkg".to_string(),
-        npkg_path.to_string_lossy().into_owned(),
-        "--target-isa".to_string(),
-        "aarch64-neon".to_string(),
-        "--pinned-spec-manifest".to_string(),
-        manifest_arm.to_string_lossy().into_owned(),
-    ])
+    let w_arm = noble_witness_check::run_verify_npkg_cli(
+        &io,
+        &[
+            "--npkg".to_string(),
+            npkg_path.to_string_lossy().into_owned(),
+            "--target-isa".to_string(),
+            "aarch64-neon".to_string(),
+            "--pinned-spec-manifest".to_string(),
+            manifest_arm.to_string_lossy().into_owned(),
+        ],
+    )
     .expect("fat aarch64-neon CLI verification must succeed");
     assert!(w_arm.authenticated());
     assert!(!w_arm.admitted());

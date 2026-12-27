@@ -23,6 +23,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "
 
 [dev-dependencies]
 noble-code-bind-fixture = { path = "../../crates/noble-code-bind-fixture" }
+noble-os-port = { path = "../../crates/noble-os-port" }
 noble-pcc = { path = "../../crates/noble-pcc", default-features = false }
 noble-ssa-ast = { path = "../../crates/noble-ssa-ast" }
 

@@ -1,20 +1,45 @@
 use super::VerifiedNpkgSymbol;
-use crate::{chk, hex32, need, wps_e, WRes};
+use crate::{chk, hex32, need, str_slice_sub, trim_ascii, wps_e, WRes};
+use alloc::{borrow::ToOwned, collections::BTreeMap, string::String, vec, vec::Vec};
 use noble_pcc_elf_core::tcb_parsers::wc_pin_ssa_core::{self as wps, *};
-use std::collections::BTreeMap;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 pub use wps::{NPKG_PINNED_SPEC_MANIFEST_SCHEMA, NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1};
+
 type S = String;
 type B3 = [u8; 32];
 type O<T> = Option<T>;
 type Map<T> = BTreeMap<S, T>;
 type PinnedSymbol = CorePinnedSymbol;
 type WitnessPin = CorePinnedWitnessMode;
-const I: &str = E_NPKG_PINNED_SPEC_INVALID;
-const M: &str = E_NPKG_PINNED_SPEC_MISSING;
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const I: &'static str = E_NPKG_PINNED_SPEC_INVALID;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const M: &'static str = E_NPKG_PINNED_SPEC_MISSING;
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn we<T>(r: Result<T, WcPinSsaError>) -> WRes<T> {
-    r.map_err(wps_e)
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) => Err(wps_e(e)),
+    }
 }
-#[doc = "```compile_fail,E0451\nuse std::collections::BTreeMap; use noble_witness_check::npkg::PinnedSpecPolicy; fn forge() -> PinnedSpecPolicy { PinnedSpecPolicy { witness: unreachable!(), expected_abi_id: None, expected_contract_id: None, symbols: BTreeMap::new() } }\n```"]
+
+/// ```compile_fail,E0451
+/// use std::collections::BTreeMap;
+/// use noble_witness_check::npkg::PinnedSpecPolicy;
+/// fn forge() -> PinnedSpecPolicy {
+///     PinnedSpecPolicy {
+///         witness: unreachable!(),
+///         expected_abi_id: None,
+///         expected_contract_id: None,
+///         symbols: BTreeMap::new(),
+///     }
+/// }
+/// ```
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedSpecPolicy {
     witness: WitnessPin,
@@ -22,13 +47,22 @@ pub struct PinnedSpecPolicy {
     expected_contract_id: O<B3>,
     symbols: BTreeMap<String, PinnedSymbol>,
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl PinnedSpecPolicy {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub(super) fn stmt_pin(&self, s: &str) -> O<B3> {
-        self.symbols.get(s).and_then(|p| p.stmt_blake3)
+        let k = s.to_owned();
+        match self.symbols.get(&k) {
+            Some(p) => p.stmt_blake3,
+            None => None,
+        }
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub(super) fn check_bundle(&self, d: &str) -> WRes {
         we(verify_pinned_bundle_hex_core(self.witness, d.as_bytes()))
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub(super) fn check_policy(&self, a: &B3, c: &B3, hw: bool) -> WRes {
         we(verify_pinned_policy_core(
             self.witness,
@@ -40,19 +74,36 @@ impl PinnedSpecPolicy {
         ))
     }
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn parse_pinned_spec_manifest_json(raw: &str) -> WRes<PinnedSpecPolicy> {
-    let mut o =
-        vec![CoreParsedPinnedSymEntry::empty(); (raw.len() / 16 + 1).min(WC_PIN_MAX_SYMBOLS)];
-    let (m, w) = we(parse_pinned_spec_manifest_v2_core(raw.as_bytes(), &mut o))?;
+    let est = (raw.len() / 16).saturating_add(1);
+    let cap = if est < WC_PIN_MAX_SYMBOLS {
+        est
+    } else {
+        WC_PIN_MAX_SYMBOLS
+    };
+    let mut o = vec![CoreParsedPinnedSymEntry::empty(); cap];
+    let (m, w) = we(parse_pinned_spec_manifest_v2_core(
+        raw.as_bytes(),
+        o.as_mut_slice(),
+    ))?;
     chk(w.symbol_count() == m.sym_count, I)?;
-    let symbols = o[..m.sym_count]
-        .iter()
-        .map(|e| {
-            let n = &raw[e.name_start..e.name_end];
-            chk(n == n.trim(), I)?;
-            Ok((n.into(), e.sym))
-        })
-        .collect::<WRes<Map<_>>>()?;
+    let cnt = if m.sym_count <= o.len() {
+        m.sym_count
+    } else {
+        o.len()
+    };
+    let mut symbols: Map<PinnedSymbol> = BTreeMap::new();
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= cnt <= o@.len(), decreases cnt - i))]
+    while i < cnt {
+        let e = &o[i];
+        let n = str_slice_sub(raw, e.name_start, e.name_end);
+        chk(n == trim_ascii(n), I)?;
+        let _old = symbols.insert(n.to_owned(), e.sym);
+        i = i + 1;
+    }
     Ok(PinnedSpecPolicy {
         witness: m.witness,
         expected_abi_id: m.expected_abi_id,
@@ -60,32 +111,53 @@ pub fn parse_pinned_spec_manifest_json(raw: &str) -> WRes<PinnedSpecPolicy> {
         symbols,
     })
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) fn verify_pinned_artifacts(vs: &[VerifiedNpkgSymbol], p: &PinnedSpecPolicy) -> WRes {
     we(verify_pinned_artifact_count_core(vs.len(), p.symbols.len()))?;
-    for s in vs {
-        let q = need(p.symbols.get(s.name()), M)?;
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= vs@.len(), decreases vs@.len() - i))]
+    while i < vs.len() {
+        let s = &vs[i];
+        let k = s.name().to_owned();
+        let q = need(p.symbols.get(&k), M)?;
         we(verify_pinned_artifact_entry_core(
             s.slice_blake3().as_bytes(),
             s.offset(),
             q,
         ))?;
+        i = i + 1;
     }
     Ok(())
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) fn verify_pinned_spec_coverage(
-    ex: &Map<(B3, usize, u64)>,
+    ex_keys: &[S],
+    ex_len: usize,
     ss: &Map<B3>,
     p: &PinnedSpecPolicy,
-) -> WRes<Map<S>> {
-    we(verify_pinned_coverage_header_core(
-        ex.len(),
-        p.symbols.keys().all(|k| ex.contains_key(k)),
-    ))?;
-    ex.keys()
-        .map(|k| {
-            let (q, a) = (need(p.symbols.get(k), M)?, need(ss.get(k), M)?);
-            we(verify_pinned_spec_entry_core(a, q))?;
-            Ok((k.clone(), hex32(a)))
-        })
-        .collect()
+) -> WRes<Vec<(S, S)>> {
+    let mut all_matched = ex_len == p.symbols.len() && ex_keys.len() == ex_len;
+    let mut ci: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant ci <= ex_keys@.len(), decreases ex_keys@.len() - ci))]
+    while ci < ex_keys.len() {
+        if !p.symbols.contains_key(&ex_keys[ci]) {
+            all_matched = false;
+        }
+        ci = ci + 1;
+    }
+    we(verify_pinned_coverage_header_core(ex_len, all_matched))?;
+    let mut out: Vec<(S, S)> = Vec::new();
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= ex_keys@.len(), decreases ex_keys@.len() - i))]
+    while i < ex_keys.len() {
+        let k = &ex_keys[i];
+        let q = need(p.symbols.get(k), M)?;
+        let a = need(ss.get(k), M)?;
+        we(verify_pinned_spec_entry_core(a, q))?;
+        out.push((k.clone(), hex32(a)));
+        i = i + 1;
+    }
+    Ok(out)
 }

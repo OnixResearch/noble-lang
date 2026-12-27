@@ -1748,6 +1748,7 @@ dependencies = [
  "noble-ca-fabric",
  "noble-code-bind-fixture",
  "noble-embed",
+ "noble-os-port",
  "noble-pcc",
  "noble-pcc-core",
  "noble-spec-dossier",
@@ -1771,6 +1772,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-os-port"
+version = "0.1.0"
+dependencies = [
+ "noble-verify-core",
+]
+
+[[package]]
 name = "noble-pack"
 version = "0.1.0"
 dependencies = [
@@ -1786,12 +1794,9 @@ dependencies = [
 name = "noble-pcc"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "noble-pcc-elf-core",
  "noble-ssa-ast",
  "noble-verify-core",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1832,7 +1837,6 @@ dependencies = [
 name = "noble-ssa-ast"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "noble-pcc-elf-core",
 ]
 
@@ -1856,7 +1860,6 @@ version = "0.1.0"
 name = "noble-verify-core"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "noble-pcc-elf-core",
 ]
 
@@ -1874,13 +1877,11 @@ dependencies = [
 name = "noble-witness-check"
 version = "0.1.0"
 dependencies = [
- "blake3",
+ "noble-os-port",
  "noble-pcc",
  "noble-pcc-elf-core",
  "noble-ssa-ast",
  "noble-verify-core",
- "serde",
- "serde_json",
 ]
 
 [[package]]

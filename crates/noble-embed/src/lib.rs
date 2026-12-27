@@ -1227,8 +1227,14 @@ pub(crate) fn load_admitted_boundary_package_pinned(
         ));
     }
 
+    let untrusted_release_json = serde_json::to_string(&release_receipt).map_err(|e| {
+        EmbedError::new(
+            "E_EMBED_PCC_RECEIPT_INVALID",
+            format!("invalid embedded UntrustedReceipt json: {e}"),
+        )
+    })?;
     let untrusted_release: UntrustedReceipt =
-        serde_json::from_value(release_receipt).map_err(|e| {
+        UntrustedReceipt::from_json_str(&untrusted_release_json).map_err(|e| {
             EmbedError::new(
                 "E_EMBED_PCC_RECEIPT_INVALID",
                 format!("invalid embedded UntrustedReceipt: {e}"),
