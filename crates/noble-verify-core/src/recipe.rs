@@ -5,23 +5,32 @@ pub(crate) use noble_pcc_elf_core::{
     tcb_parsers::{dag_cic_link_core as dcl, ssa_ast_recipe_core as sar},
 };
 pub use sar::{E_RECIPE_INVALID_DIGEST, E_RECIPE_STALE_CALLER_CONTRACT};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) trait ErrKey: Sized {
     type K;
     fn ke(k: Self::K) -> Self;
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) trait ToEk<T> {
     fn ek<E: ErrKey>(self, k: E::K) -> Result<T, E>;
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<T> ToEk<T> for O<T> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn ek<E: ErrKey>(self, k: E::K) -> Result<T, E> {
         self.ok_or_else(|| E::ke(k))
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<T, X> ToEk<T> for Result<T, X> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn ek<E: ErrKey>(self, k: E::K) -> Result<T, E> {
         self.ok().ek(k)
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) fn to_u<E: ErrKey>(v: u64, k: E::K) -> Result<U, E> {
     dcl::recipe_checked_u64_to_usize(v).ek(k)
 }
@@ -43,23 +52,36 @@ macro_rules! ck {
     };
 }
 macro_rules! pub_strs {
-    ($($n:ident $(=> $a:ident)? = $v:expr),* $(,)?) => { $(pub const $n: &str = $v; $(const $a: &str = $n;)?)* };
+    (@m $m:meta; $($n:ident $(=> $a:ident)? = $v:expr),* $(,)?) => { $(#[$m] pub const $n: &str = $v; $(#[$m] const $a: &str = $n;)?)* };
+    (@v $($x:tt)*) => { $crate::recipe::pub_strs!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::recipe::pub_strs!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 macro_rules! impl_from_err {
-    ($d:ty; $($t:ty),+ $(,)?) => { $(impl From<$t> for $d { fn from(e: $t) -> Self { Self { code: e.code, message: e.message } } })+ };
+    (@m $m:meta; $d:ty; $($t:ty),+ $(,)?) => {
+        $(#[$m] impl From<$t> for $d { #[$m] fn from(e: $t) -> Self { Self { code: e.code, message: e.message } } })+
+    };
+    (@v $($x:tt)*) => { $crate::recipe::impl_from_err!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::recipe::impl_from_err!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 macro_rules! err_k {
-    ($e:ty, $k:ty) => {
+    (@m $m:meta; $e:ty, $k:ty) => {
+        #[$m]
         trait _Ek<T>: $crate::recipe::ToEk<T> + Sized {
-            fn k(self, k: $k) -> Result<T, $e> { self.ek(k) }
+            #[$m]
+            fn k(self, k: $k) -> Result<T, $e> {
+                self.ek(k)
+            }
         }
+        #[$m]
         impl<T, I: $crate::recipe::ToEk<T>> _Ek<T> for I {}
     };
 }
 macro_rules! err_impl {
-    ($e:ident, $k:ty) => {
+    (@m $m:meta; $e:ident, $k:ty) => {
+        #[$m]
         impl $crate::recipe::ErrKey for $e {
             type K = $k;
+            #[$m]
             fn ke(k: $k) -> Self {
                 Self::new(k, "")
             }
@@ -72,49 +94,64 @@ macro_rules! err_impl {
     };
 }
 macro_rules! define_coded_error {
-    ($n:ident $(, fn $c:ident)?) => {
-        $crate::recipe::der_eq! { pub struct $n { pub code: &'static str, pub message: $crate::recipe::String } }
+    (@m $m:meta; $n:ident $(, fn $c:ident)?) => {
+        $crate::recipe::der_eq! { @m $m; pub struct $n { pub code: &'static str, pub message: $crate::recipe::String } }
+        #[$m]
         impl $n {
             #[must_use]
+            #[$m]
             pub fn new(code: &'static str, m: impl Into<$crate::recipe::String>) -> Self {
                 Self { code, message: m.into() }
             }
         }
-        $crate::recipe::err_impl!($n, &'static str);
-        $(#[inline] fn $c(c: &'static str, m: impl Into<$crate::recipe::String>) -> $n { $n::new(c, m) })?
+        $crate::recipe::err_impl!(@m $m; $n, &'static str);
+        $(#[inline] #[$m] fn $c(c: &'static str, m: impl Into<$crate::recipe::String>) -> $n { $n::new(c, m) })?
     };
-    ($n:ident, k) => { $crate::recipe::define_coded_error!($n); $crate::recipe::err_k!($n, &'static str); };
-    ($n:ident, core_error $(, $k:ident)?) => {
-        $crate::recipe::define_coded_error!($n $(, $k)?);
+    (@m $m:meta; $n:ident, k) => {
+        $crate::recipe::define_coded_error!(@m $m; $n);
+        $crate::recipe::err_k!(@m $m; $n, &'static str);
+    };
+    (@m $m:meta; $n:ident, core_error $(, $k:ident)?) => {
+        $crate::recipe::define_coded_error!(@m $m; $n $(, $k)?);
         impl core::error::Error for $n {}
     };
+    (@v $($x:tt)*) => { $crate::recipe::define_coded_error!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::recipe::define_coded_error!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 macro_rules! define_kind_error {
-    ($e:ident, $k:ident) => {
-        $crate::recipe::der_eq! { pub struct $e { pub kind: $k, pub code: &'static str, pub message: $crate::recipe::String } }
+    (@m $m:meta; $e:ident, $k:ident) => {
+        $crate::recipe::der_eq! { @m $m; pub struct $e { pub kind: $k, pub code: &'static str, pub message: $crate::recipe::String } }
+        #[$m]
         impl $e {
+            #[$m]
             pub fn new(kind: $k, m: impl Into<$crate::recipe::String>) -> Self {
                 Self { kind, code: kind.code(), message: m.into() }
             }
         }
-        $crate::recipe::err_impl!($e, $k);
-        $crate::recipe::err_k!($e, $k);
+        $crate::recipe::err_impl!(@m $m; $e, $k);
+        $crate::recipe::err_k!(@m $m; $e, $k);
         impl core::error::Error for $e {}
     };
+    (@v $($x:tt)*) => { $crate::recipe::define_kind_error!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::recipe::define_kind_error!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 macro_rules! impl_str_enum {
-    ($n:ident, $m:ident { $($v:ident => $s:expr),* $(,)? }) => {
+    (@m $m:meta; $n:ident, $f:ident { $($v:ident => $s:expr),* $(,)? }) => {
+        #[$m]
         impl $n {
-            pub const fn $m(self) -> &'static str {
+            #[$m]
+            pub const fn $f(self) -> &'static str {
                 match self {
                     $(Self::$v => $s),*
                 }
             }
         }
     };
-    ($n:ident, $m:ident, parse_err $p:ident : $e:ty, $c:expr, $l:literal { $($v:ident => $s:literal),* $(,)? }) => {
-        $crate::recipe::impl_str_enum!($n, $m { $($v => $s),* });
+    (@m $m:meta; $n:ident, $f:ident, parse_err $p:ident : $e:ty, $c:expr, $l:literal { $($v:ident => $s:literal),* $(,)? }) => {
+        $crate::recipe::impl_str_enum!(@m $m; $n, $f { $($v => $s),* });
+        #[$m]
         impl $n {
+            #[$m]
             pub fn $p(raw: &str) -> Result<Self, $e> {
                 match raw {
                     $($s => Ok(Self::$v),)*
@@ -123,63 +160,85 @@ macro_rules! impl_str_enum {
             }
         }
     };
+    (@v $($x:tt)*) => { $crate::recipe::impl_str_enum!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::recipe::impl_str_enum!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 macro_rules! str_enum {
-    (pub enum $n:ident $(, parse $e:ty, $c:expr, $l:literal)? { $($v:ident => $s:literal),+ $(,)? }) => {
+    (@m $m:meta; pub enum $n:ident $(, parse $e:ty, $c:expr, $l:literal)? { $($v:ident => $s:literal),+ $(,)? }) => {
+        #[$m]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum $n { $($v),+ }
-        $crate::recipe::impl_str_enum!($n, as_str $(, parse_err parse_strict : $e, $c, $l)? { $($v => $s),+ });
+        $crate::recipe::impl_str_enum!(@m $m; $n, as_str $(, parse_err parse_strict : $e, $c, $l)? { $($v => $s),+ });
     };
+    (@v $($x:tt)*) => { $crate::recipe::str_enum!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::recipe::str_enum!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 macro_rules! impl_getters {
-    (@g copy $g:ident $f:tt : $t:ty) => { pub const fn $g(&self) -> $t { self.$f } };
-    (@g cref $g:ident $f:tt : $t:ty) => { pub const fn $g(&self) -> &$t { &self.$f } };
-    (@g ref $g:ident $f:tt : $t:ty) => { pub fn $g(&self) -> &$t { &self.$f } };
-    (@g ref $g:ident $f:tt : $t:ty => $r:ty) => { pub fn $g(&self) -> &$r { &self.$f } };
-    (@g opt $g:ident $f:tt : $t:ty => $r:ty) => { pub fn $g(&self) -> Option<&$r> { self.$f.as_ref() } };
-    (@g raw $g:ident $f:tt : $t:ty) => {};
-    (@f $k:ident $g:ident : $t:ty $(=> $r:ty)?) => { $crate::recipe::impl_getters!(@g $k $g $g : $t $(=> $r)?); };
-    (@f $k:ident $g:ident $f:tt : $t:ty $(=> $r:ty)?) => { $crate::recipe::impl_getters!(@g $k $g $f : $t $(=> $r)?); };
-    ($ty:ident $(<$lt:lifetime>)? { $($k:ident $g:ident $(at $f:tt)? : $t:ty $(=> $r:ty)?),* $(,)? }) => {
-        impl $(<$lt>)? $ty $(<$lt>)? { $($crate::recipe::impl_getters!(@f $k $g $($f)? : $t $(=> $r)?);)* }
+    (@g $m:meta; copy $g:ident $f:tt : $t:ty) => { #[$m] pub const fn $g(&self) -> $t { self.$f } };
+    (@g $m:meta; cref $g:ident $f:tt : $t:ty) => { #[$m] pub const fn $g(&self) -> &$t { &self.$f } };
+    (@g $m:meta; ref $g:ident $f:tt : $t:ty) => { #[$m] pub fn $g(&self) -> &$t { &self.$f } };
+    (@g $m:meta; ref $g:ident $f:tt : $t:ty => $r:ty) => { #[$m] pub fn $g(&self) -> &$r { &self.$f } };
+    (@g $m:meta; opt $g:ident $f:tt : $t:ty => $r:ty) => { #[$m] pub fn $g(&self) -> Option<&$r> { self.$f.as_ref() } };
+    (@g $m:meta; raw $g:ident $f:tt : $t:ty) => {};
+    (@f $m:meta; $k:ident $g:ident : $t:ty $(=> $r:ty)?) => { $crate::recipe::impl_getters!(@g $m; $k $g $g : $t $(=> $r)?); };
+    (@f $m:meta; $k:ident $g:ident $f:tt : $t:ty $(=> $r:ty)?) => { $crate::recipe::impl_getters!(@g $m; $k $g $f : $t $(=> $r)?); };
+    (@m $m:meta; $ty:ident $(<$lt:lifetime>)? { $($k:ident $g:ident $(at $f:tt)? : $t:ty $(=> $r:ty)?),* $(,)? }) => {
+        #[$m]
+        impl $(<$lt>)? $ty $(<$lt>)? { $($crate::recipe::impl_getters!(@f $m; $k $g $($f)? : $t $(=> $r)?);)* }
     };
+    (@v $($x:tt)*) => { $crate::recipe::impl_getters!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::recipe::impl_getters!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 macro_rules! sealed_record {
-    ($(#[$m:meta])* pub struct $ty:ident $(<$lt:lifetime>)? ( $($i:tt $k:ident $g:ident : $t:ty $(=> $r:ty)?),* $(,)? )) => {
-        $crate::recipe::der_eq! { $(#[$m])* pub struct $ty $(<$lt>)? ($($t,)*); }
-        impl $(<$lt>)? $ty $(<$lt>)? { $($crate::recipe::impl_getters!(@g $k $g $i : $t $(=> $r)?);)* }
+    (@m $m:meta; $(#[$a:meta])* pub struct $ty:ident $(<$lt:lifetime>)? ( $($i:tt $k:ident $g:ident : $t:ty $(=> $r:ty)?),* $(,)? )) => {
+        $crate::recipe::der_eq! { @m $m; $(#[$a])* pub struct $ty $(<$lt>)? ($($t,)*); }
+        #[$m]
+        impl $(<$lt>)? $ty $(<$lt>)? { $($crate::recipe::impl_getters!(@g $m; $k $g $i : $t $(=> $r)?);)* }
     };
+    (@v $($x:tt)*) => { $crate::recipe::sealed_record!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::recipe::sealed_record!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 macro_rules! pub_structs {
-    ($($(#[$m:meta])* pub struct $ty:ident $(<$($g:tt),+>)? { $($f:ident : $t:ty),* $(,)? })*) => {
-        $($crate::recipe::der_eq! { $(#[$m])* pub struct $ty $(<$($g),+>)? { $(pub $f: $t,)* } })*
+    (@m $m:meta; $($(#[$a:meta])* pub struct $ty:ident $(<$($g:tt),+>)? { $($f:ident : $t:ty),* $(,)? })*) => {
+        $($crate::recipe::der_eq! { @m $m; $(#[$a])* pub struct $ty $(<$($g),+>)? { $(pub $f: $t,)* } })*
     };
+    (@v $($x:tt)*) => { $crate::recipe::pub_structs!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::recipe::pub_structs!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 macro_rules! pub_tup {
-    ($($(#[$m:meta])* pub struct $ty:ident $(<$lt:lifetime>)? { $($f:ident : $t:ty),* $(,)? })*) => {
+    (@m $m:meta; $($(#[$a:meta])* pub struct $ty:ident $(<$lt:lifetime>)? { $($f:ident : $t:ty),* $(,)? })*) => {
         $(
-            $crate::recipe::pub_structs! { $(#[$m])* pub struct $ty $(<$lt>)? { $($f: $t,)* } }
+            $crate::recipe::pub_structs! { @m $m; $(#[$a])* pub struct $ty $(<$lt>)? { $($f: $t,)* } }
+            #[$m]
             impl $(<$lt>)? $ty $(<$lt>)? {
+                #[$m]
                 pub(crate) fn tup(&self) -> ($(&$t,)*) { let Self { $($f,)* } = self; ($($f,)*) }
             }
         )*
     };
+    (@v $($x:tt)*) => { $crate::recipe::pub_tup!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::recipe::pub_tup!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 macro_rules! delegate_getters {
-    (@one const $s:tt $m:ident : $r:ty) => { pub const fn $m(&self) -> $r { self.$s.$m() } };
-    (@one fn $s:tt $m:ident : $r:ty) => { pub fn $m(&self) -> $r { self.$s.$m() } };
-    (@one copy $s:tt $f:ident : $r:ty) => { pub const fn $f(&self) -> $r { self.$s.$f } };
-    ($ty:ident $(<$lt:lifetime>)? => $sub:tt { $($k:ident $m:ident : $r:ty),* $(,)? }) => {
-        impl $(<$lt>)? $ty $(<$lt>)? { $($crate::recipe::delegate_getters!(@one $k $sub $m : $r);)* }
+    (@one $a:meta; const $s:tt $m:ident : $r:ty) => { #[$a] pub const fn $m(&self) -> $r { self.$s.$m() } };
+    (@one $a:meta; fn $s:tt $m:ident : $r:ty) => { #[$a] pub fn $m(&self) -> $r { self.$s.$m() } };
+    (@one $a:meta; copy $s:tt $f:ident : $r:ty) => { #[$a] pub const fn $f(&self) -> $r { self.$s.$f } };
+    (@m $a:meta; $ty:ident $(<$lt:lifetime>)? => $sub:tt { $($k:ident $m:ident : $r:ty),* $(,)? }) => {
+        #[$a]
+        impl $(<$lt>)? $ty $(<$lt>)? { $($crate::recipe::delegate_getters!(@one $a; $k $sub $m : $r);)* }
     };
+    (@v $($x:tt)*) => { $crate::recipe::delegate_getters!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::recipe::delegate_getters!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 macro_rules! cim {
-    ($s:ident; $($p:vis $f:ident ($($a:ident : $t:ty),*) -> $r:ty => $b:expr);+ $(;)?) => {
-        $($p const fn $f(&self $(, $a: $t)*) -> $r { let $s = self; $b })+
+    (@m $m:meta; $s:ident; $($p:vis $f:ident ($($a:ident : $t:ty),*) -> $r:ty => $b:expr);+ $(;)?) => {
+        $(#[$m] $p const fn $f(&self $(, $a: $t)*) -> $r { let $s = self; $b })+
     };
-    (val $s:ident; $($p:vis $f:ident ($($a:ident : $t:ty),*) -> $r:ty => $b:expr);+ $(;)?) => {
-        $($p const fn $f(self $(, $a: $t)*) -> $r { let $s = self; $b })+
+    (@m $m:meta; val $s:ident; $($p:vis $f:ident ($($a:ident : $t:ty),*) -> $r:ty => $b:expr);+ $(;)?) => {
+        $(#[$m] $p const fn $f(self $(, $a: $t)*) -> $r { let $s = self; $b })+
     };
+    (@v $($x:tt)*) => { $crate::recipe::cim!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::recipe::cim!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 pub(crate) use {
     cim, ck, define_coded_error, define_kind_error, delegate_getters, ensure, err_impl, err_k,
@@ -188,14 +247,18 @@ pub(crate) use {
 };
 macro_rules! hm {
     ($s:ident; $($f:ident ($($a:ident : $t:ty),*) => $b:expr);+ $(;)?) => {
-        $(pub(crate) fn $f(&mut self $(, $a: $t)*) -> &mut Self { let $s = self; $b; $s })+
+        $(#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)] pub(crate) fn $f(&mut self $(, $a: $t)*) -> &mut Self { let $s = self; $b; $s })+
     };
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) struct H(sar::CoreDomainHasher);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl H {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub(crate) fn dom(d: &str) -> Self {
         Self(sar::CoreDomainHasher::new_domain(d.as_bytes()))
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub(crate) fn raw(p: &[u8]) -> Self {
         Self(sar::CoreDomainHasher::new_raw(p))
     }
@@ -212,6 +275,7 @@ impl H {
         u64(v: u64) => s.0.update_u64_le(v);
         oh(o: O<&B3>) => dcl::recipe_hash_opt_b3(&mut s.0, o);
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub(crate) fn fin(&self) -> B3 {
         self.0.finalize()
     }
@@ -227,7 +291,7 @@ pub(crate) fn check_allowed_keys<K: AsRef<str>, E>(
         Ok(())
     })
 }
-define_coded_error!(RecipeError, core_error);
+define_coded_error!(@v RecipeError, core_error);
 type R<T = ()> = Result<T, RecipeError>;
 pub fn validate_blake3_hex64(v: &str, _f: &str) -> R {
     sar::validate_recipe_blake3_hex64(v.as_bytes()).map_err(|e| RecipeError::ke(e.error_code()))

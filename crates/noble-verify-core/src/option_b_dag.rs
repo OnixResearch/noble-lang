@@ -37,27 +37,38 @@ pub(crate) mod t {
     pub type B3 = [u8; 32];
 }
 use t::*;
+/// Verus opt-in protocol for every shared item macro: a leading `@v` marker emits
+/// `#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)]` on each generated item; the
+/// internal `@m <meta>;` arm carries the attribute (`cfg_attr(any(), ..)` is the inert form).
 macro_rules! pub_codes {
-    ($($c:ident $(=> $a:ident)?),* $(,)?) => {
-        $(pub const $c: &str = stringify!($c); $(const $a: &str = $c;)?)*
+    (@m $m:meta; $($c:ident $(=> $a:ident)?),* $(,)?) => {
+        $(#[$m] pub const $c: &str = stringify!($c); $(#[$m] const $a: &str = $c;)?)*
     };
+    (@v $($x:tt)*) => { $crate::option_b_dag::pub_codes!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::option_b_dag::pub_codes!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 macro_rules! der_eq {
+    (@m $m:meta; $($i:item)*) => { $(#[$m] #[derive(Clone, Debug, PartialEq, Eq)] $i)* };
+    (@v $($i:item)*) => { $(#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)] #[derive(Clone, Debug, PartialEq, Eq)] $i)* };
     ($($i:item)*) => { $(#[derive(Clone, Debug, PartialEq, Eq)] $i)* };
 }
 macro_rules! der_c {
+    (@m $m:meta; $($i:item)*) => { $(#[$m] #[derive(Clone, Copy, Debug, PartialEq, Eq)] $i)* };
+    (@v $($i:item)*) => { $(#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] $i)* };
     ($($i:item)*) => { $(#[derive(Clone, Copy, Debug, PartialEq, Eq)] $i)* };
 }
 macro_rules! im {
-    ($s:ident; $($p:vis $f:ident ($($a:ident : $t:ty),*) $(-> $r:ty)? => $b:expr);+ $(;)?) => {
-        $($p fn $f(&self $(, $a: $t)*) $(-> $r)? { let $s = self; $b })+
+    (@m $m:meta; $s:ident; $($p:vis $f:ident ($($a:ident : $t:ty),*) $(-> $r:ty)? => $b:expr);+ $(;)?) => {
+        $(#[$m] $p fn $f(&self $(, $a: $t)*) $(-> $r)? { let $s = self; $b })+
     };
-    (mut $s:ident; $($p:vis $f:ident ($($a:ident : $t:ty),*) $(-> $r:ty)? => $b:expr);+ $(;)?) => {
-        $($p fn $f(&mut self $(, $a: $t)*) $(-> $r)? { let $s = self; $b })+
+    (@m $m:meta; mut $s:ident; $($p:vis $f:ident ($($a:ident : $t:ty),*) $(-> $r:ty)? => $b:expr);+ $(;)?) => {
+        $(#[$m] $p fn $f(&mut self $(, $a: $t)*) $(-> $r)? { let $s = self; $b })+
     };
-    (val $s:ident; $($p:vis $f:ident ($($a:ident : $t:ty),*) $(-> $r:ty)? => $b:expr);+ $(;)?) => {
-        $($p fn $f(self $(, $a: $t)*) $(-> $r)? { let $s = self; $b })+
+    (@m $m:meta; val $s:ident; $($p:vis $f:ident ($($a:ident : $t:ty),*) $(-> $r:ty)? => $b:expr);+ $(;)?) => {
+        $(#[$m] $p fn $f(self $(, $a: $t)*) $(-> $r)? { let $s = self; $b })+
     };
+    (@v $($x:tt)*) => { $crate::option_b_dag::im!(@m cfg_attr(verus_keep_ghost, vstd::prelude::verus_verify); $($x)*); };
+    ($($x:tt)*) => { $crate::option_b_dag::im!(@m cfg_attr(any(), vstd::prelude::verus_verify); $($x)*); };
 }
 pub(crate) use {der_c, der_eq, im, pub_codes};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
