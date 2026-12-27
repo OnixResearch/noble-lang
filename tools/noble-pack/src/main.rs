@@ -11,14 +11,15 @@ use serde::{Deserialize, Serialize};
 use noble_pack::format::{
     hex_encode, pack_fat_npkg, pack_npkg, parse_and_verify_npkg_integrity,
     validate_compact_witness_json_for_pack, validate_recipe_provenance_json_for_pack,
-    FatPackInputs, FatSliceInput, NpkgMetadata, NpkgMetadataSymbol, PackInputs, VerifiedIsaSlice,
-    VerifiedNpkgSpanCoverage, CONTAINER_INTEGRITY_ONLY_EVIDENCE, NPKG_HEADER_SIZE,
-    NPKG_MAX_COMPACT_WITNESS_BYTES, NPKG_MAX_RECIPE_PROVENANCE_BYTES, NPKG_PAGE_SIZE,
+    FatPackInputs, FatSliceInput, NpkgHeader, NpkgMetadata, NpkgMetadataSymbol, NpkgSymbolEntry,
+    PackInputs, VerifiedIsaSlice, VerifiedNpkg, VerifiedNpkgSpanCoverage,
+    CONTAINER_INTEGRITY_ONLY_EVIDENCE, NPKG_HEADER_SIZE, NPKG_MAX_COMPACT_WITNESS_BYTES,
+    NPKG_MAX_RECIPE_PROVENANCE_BYTES, NPKG_PAGE_SIZE,
 };
 use noble_pack::isa::{HostIsaCaps, IsaProfile};
 use noble_pack::sql::{generate_sqlite_projection, maybe_query_with_sqlite3};
 use noble_pack::unpkg::{
-    is_unpkg_magic, pack_fat_unpkg, pack_unpkg, parse_and_verify_unpkg_integrity,
+    is_unpkg_magic, pack_fat_unpkg, pack_unpkg, parse_and_verify_unpkg_integrity, UnpkgContainer,
     E_NPKG_PROOF_REQUIRED, E_UNPKG_CORRUPT, E_UNPKG_NOT_NPKG,
     UNVERIFIED_UNPKG_INTEGRITY_ONLY_EVIDENCE,
 };
@@ -38,7 +39,7 @@ struct SectionInfo {
     blake3: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct InspectSymbol {
     name: String,
     exec_offset: u32,
@@ -122,7 +123,7 @@ struct FatPackConfig {
     slices: Vec<FatPackSliceConfig>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct InspectIsaSliceSummary {
     isa_profile: String,
     target_arch: String,
@@ -156,6 +157,88 @@ struct InspectIsaOutput {
     slices: Vec<InspectIsaSliceSummary>,
 }
 
+fn build_inspect_symbols(
+    symbols: &[NpkgSymbolEntry],
+    metadata: &NpkgMetadata,
+) -> Vec<InspectSymbol> {
+    symbols
+        .iter()
+        .map(|s| {
+            let declared = metadata
+                .symbols
+                .iter()
+                .find(|ms| ms.name == s.name && ms.isa_required == s.isa);
+            InspectSymbol {
+                name: s.name.clone(),
+                exec_offset: s.offset,
+                size_bytes: s.size,
+                stack_bound_bytes: s.stack_bound,
+                isa_required: s.isa.clone(),
+                text_blake3: s.text_blake3.clone(),
+                declared_artifact_blake3: declared.and_then(|ms| ms.artifact_blake3.clone()),
+                declared_nssa_source: declared.and_then(|ms| ms.nssa_source.clone()),
+                declared_lean_proof: declared.and_then(|ms| ms.lean_proof.clone()),
+                declared_lean_def: declared.and_then(|ms| ms.lean_def.clone()),
+            }
+        })
+        .collect()
+}
+
+fn build_inspect_sections(h: &NpkgHeader) -> Vec<SectionInfo> {
+    let symtab_len = u64::from(h.symtab_count) * u64::from(h.symtab_entry_size);
+    vec![
+        SectionInfo {
+            name: "header",
+            offset: 0,
+            length: u64::try_from(NPKG_HEADER_SIZE).unwrap_or(512),
+            page_aligned: true,
+            blake3: hex_encode(&h.header_blake3),
+        },
+        SectionInfo {
+            name: "symtab",
+            offset: h.symtab_off,
+            length: symtab_len,
+            page_aligned: symtab_len > 0 && h.symtab_off % NPKG_PAGE_SIZE == 0,
+            blake3: hex_encode(&h.symtab_blake3),
+        },
+        SectionInfo {
+            name: "metadata",
+            offset: h.metadata_off,
+            length: h.metadata_len,
+            page_aligned: h.metadata_len > 0 && h.metadata_off % NPKG_PAGE_SIZE == 0,
+            blake3: hex_encode(&h.metadata_blake3),
+        },
+        SectionInfo {
+            name: "exec_text",
+            offset: h.exec_text_off,
+            length: h.exec_text_len,
+            page_aligned: h.exec_text_len > 0 && h.exec_text_off % NPKG_PAGE_SIZE == 0,
+            blake3: hex_encode(&h.exec_text_blake3),
+        },
+        SectionInfo {
+            name: "payload",
+            offset: h.payload_off,
+            length: h.payload_len,
+            page_aligned: h.payload_len > 0 && h.payload_off % NPKG_PAGE_SIZE == 0,
+            blake3: hex_encode(&h.payload_blake3),
+        },
+        SectionInfo {
+            name: "witness",
+            offset: h.witness_off,
+            length: h.witness_len,
+            page_aligned: h.witness_len > 0 && h.witness_off % NPKG_PAGE_SIZE == 0,
+            blake3: hex_encode(&h.witness_blake3),
+        },
+        SectionInfo {
+            name: "approval",
+            offset: h.approval_off,
+            length: h.approval_len,
+            page_aligned: h.approval_len > 0 && h.approval_off % NPKG_PAGE_SIZE == 0,
+            blake3: hex_encode(&h.approval_blake3),
+        },
+    ]
+}
+
 fn summarize_verified_slice(
     slice: &VerifiedIsaSlice,
     metadata: &NpkgMetadata,
@@ -176,28 +259,7 @@ fn summarize_verified_slice(
         declared_verification_tier: slice.declared_verification_tier().to_string(),
         span_coverage: slice.span_coverage().cloned(),
         symbol_count: slice.symbols().len(),
-        symbols: slice
-            .symbols()
-            .iter()
-            .map(|s| {
-                let declared = metadata
-                    .symbols
-                    .iter()
-                    .find(|ms| ms.name == s.name && ms.isa_required == s.isa);
-                InspectSymbol {
-                    name: s.name.clone(),
-                    exec_offset: s.offset,
-                    size_bytes: s.size,
-                    stack_bound_bytes: s.stack_bound,
-                    isa_required: s.isa.clone(),
-                    text_blake3: s.text_blake3.clone(),
-                    declared_artifact_blake3: declared.and_then(|ms| ms.artifact_blake3.clone()),
-                    declared_nssa_source: declared.and_then(|ms| ms.nssa_source.clone()),
-                    declared_lean_proof: declared.and_then(|ms| ms.lean_proof.clone()),
-                    declared_lean_def: declared.and_then(|ms| ms.lean_def.clone()),
-                }
-            })
-            .collect(),
+        symbols: build_inspect_symbols(slice.symbols(), metadata),
     }
 }
 
@@ -300,7 +362,11 @@ fn print_usage() {
     );
 }
 
-fn read_bounded_regular_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
     #[cfg(not(target_os = "linux"))]
     {
         let sym_meta = fs::symlink_metadata(path)
@@ -387,6 +453,248 @@ fn load_symbol_nld1(nld1_dir: &Path, isa: &str, sym_name: &str) -> Result<Vec<u8
     read_bounded_regular_file(&path, MAX_NLD1_WIRE_BYTES, "symbol .nld1 proof")
 }
 
+fn load_optional_recipe_provenance(
+    embed_recipe_path: Option<PathBuf>,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some(recipe_p) = embed_recipe_path else {
+        return Ok(None);
+    };
+    let recipe_bytes = read_bounded_regular_file(
+        &recipe_p,
+        NPKG_MAX_RECIPE_PROVENANCE_BYTES,
+        "--embed-recipe",
+    )?;
+    let validated =
+        validate_recipe_provenance_json_for_pack(&recipe_bytes).map_err(|e| e.to_string())?;
+    Ok(Some(validated))
+}
+
+fn load_optional_witness_and_approval(
+    witness_path: Option<PathBuf>,
+    compact_witness_path: Option<PathBuf>,
+    approval_path: Option<PathBuf>,
+) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), String> {
+    let witness_vec = match (witness_path, compact_witness_path) {
+        (Some(p), None) => {
+            Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?)
+        }
+        (None, Some(p)) => {
+            let bytes =
+                read_bounded_regular_file(&p, NPKG_MAX_COMPACT_WITNESS_BYTES, "--compact-witness")?;
+            validate_compact_witness_json_for_pack(&bytes).map_err(|e| e.to_string())?;
+            Some(bytes)
+        }
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(
+                "E_NPKG_CONFLICTING_WITNESS_FLAGS: pass either --witness or --compact-witness, not both"
+                    .to_string(),
+            );
+        }
+    };
+    let approval_vec = match approval_path {
+        Some(p) => Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?),
+        None => None,
+    };
+    Ok((witness_vec, approval_vec))
+}
+
+fn load_fat_config_and_artifacts(cfg_p: &Path) -> Result<(FatPackConfig, Vec<Vec<u8>>), String> {
+    let cfg_bytes =
+        fs::read(cfg_p).map_err(|e| format!("failed reading {}: {e}", cfg_p.display()))?;
+    let cfg: FatPackConfig = serde_json::from_slice(&cfg_bytes)
+        .map_err(|e| format!("failed parsing fat-pack config {}: {e}", cfg_p.display()))?;
+    let cfg_dir = cfg_p.parent().unwrap_or_else(|| Path::new("."));
+    let mut loaded_artifacts: Vec<Vec<u8>> = Vec::with_capacity(cfg.slices.len());
+    for slice in &cfg.slices {
+        let art_path = if slice.artifact_path.is_absolute() {
+            slice.artifact_path.clone()
+        } else {
+            cfg_dir.join(&slice.artifact_path)
+        };
+        let bytes = fs::read(&art_path)
+            .map_err(|e| format!("failed reading slice artifact {}: {e}", art_path.display()))?;
+        loaded_artifacts.push(bytes);
+    }
+    Ok((cfg, loaded_artifacts))
+}
+
+fn build_fat_slice_inputs<'a>(
+    cfg: &mut FatPackConfig,
+    loaded_artifacts: &'a [Vec<u8>],
+) -> Vec<FatSliceInput<'a>> {
+    std::mem::take(&mut cfg.slices)
+        .into_iter()
+        .zip(loaded_artifacts.iter())
+        .map(|(s, art)| FatSliceInput {
+            isa_profile: s.isa_profile,
+            spec_id: s.spec_id.unwrap_or_else(|| cfg.spec_id.clone()),
+            contract_id: s.contract_id.unwrap_or_else(|| cfg.contract_id.clone()),
+            abi_id: s.abi_id,
+            artifact_bytes: art.as_slice(),
+            stack_bound_bytes: s.stack_bound_bytes,
+            verification_tier: s.verification_tier,
+            symbols: s.symbols,
+        })
+        .collect()
+}
+
+fn emit_npkg_v3_from_verified(
+    verified: &VerifiedNpkg,
+    proof_dir: &Path,
+    out_p: &Path,
+    is_fat_multi_isa: bool,
+) -> Result<(), String> {
+    let mut loaded_nld1s: Vec<(IsaProfile, String, Vec<u8>)> =
+        Vec::with_capacity(verified.symbols().len());
+    for sym in verified.symbols() {
+        let profile = if is_fat_multi_isa {
+            IsaProfile::parse_strict(&sym.isa)
+        } else {
+            IsaProfile::parse_v1_compatible(&sym.isa)
+        }
+        .ok_or_else(|| {
+            format!(
+                "E_NPKG_UNKNOWN_ISA_PROFILE: unsupported symbol ISA `{}` for `{}`",
+                sym.isa, sym.name
+            )
+        })?;
+        let nld1_bytes = load_symbol_nld1(proof_dir, profile.as_str(), &sym.name)?;
+        let target_root = verified
+            .metadata()
+            .symbols
+            .iter()
+            .find(|ms| ms.name == sym.name && (!is_fat_multi_isa || ms.isa_required == sym.isa))
+            .and_then(|ms| ms.lean_def.clone())
+            .filter(|s| !s.trim().is_empty() && s.len() < 64)
+            .unwrap_or_else(|| format!("Noble.Spec.{}", sym.name));
+        loaded_nld1s.push((profile, target_root, nld1_bytes));
+    }
+
+    let h = verified.header();
+    let v3_syms: Vec<PackV3SymbolInput<'_>> = verified
+        .symbols()
+        .iter()
+        .zip(loaded_nld1s.iter())
+        .map(|(sym, (profile, target_root, nld1))| PackV3SymbolInput {
+            name: sym.name.as_str(),
+            exec_offset: sym.offset,
+            size_bytes: sym.size,
+            stack_bound_bytes: sym.stack_bound,
+            isa_profile: *profile,
+            spec_id: h.spec_id,
+            target_root: target_root.as_str(),
+            nld1_bytes: nld1.as_slice(),
+        })
+        .collect();
+
+    let (v3_bytes, summary) = pack_npkg_v3_checked(&PackV3Inputs {
+        is_fat_multi_isa,
+        elf_kind: verified.elf_kind(),
+        spec_id: h.spec_id,
+        contract_id: h.contract_id,
+        abi_id: h.abi_id,
+        metadata_bytes: verified.metadata_bytes(),
+        exec_text_bytes: verified.exec_text(),
+        payload_bytes: verified.payload(),
+        witness_bytes: verified.witness(),
+        approval_bytes: verified.approval(),
+        symbols: &v3_syms,
+    })
+    .map_err(|e| format!("{}: {}", e.code, e.message))?;
+
+    fs::write(out_p, &v3_bytes).map_err(|e| format!("failed writing {}: {e}", out_p.display()))?;
+
+    let out = PackV3Output {
+        out_path: out_p.to_string_lossy().into_owned(),
+        format: "npkg/v3",
+        magic: "NPKG\\x03\\x00\\x00\\x00",
+        version: 3,
+        proof_present: true,
+        npkg_blake3: hex_encode(&summary.npkg_blake3),
+        package_name: verified.metadata().package_name.clone(),
+        elf_kind: verified.elf_kind().as_str().to_string(),
+        is_fat_multi_isa,
+        total_file_len: u64::try_from(v3_bytes.len()).unwrap_or(0),
+        exec_text_off: summary.exec_text_off,
+        exec_text_len: summary.exec_text_len,
+        proof_table_off: summary.proof_table_off,
+        proof_table_len: summary.proof_table_len,
+        proof_table_blake3: hex_encode(&summary.proof_table_blake3),
+        symbol_count: summary.symbol_count,
+        header_blake3: hex_encode(&summary.header_blake3),
+    };
+    let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+    println!("{json}");
+    Ok(())
+}
+
+fn write_and_print_unpkg(out_p: &Path, container: &UnpkgContainer) -> Result<(), String> {
+    fs::write(out_p, container.as_bytes())
+        .map_err(|e| format!("failed writing {}: {e}", out_p.display()))?;
+
+    let verified = container.integrity();
+    let h = verified.header();
+    let out = UnpkgPackOutput {
+        kind: "unpkg_unverified",
+        magic: "UNPK\\x01\\x00\\x00\\x00",
+        version: h.version,
+        admitted: container.admitted(),
+        proof_present: container.proof_present(),
+        evidence_depth: container.evidence_depth(),
+        out_path: out_p.to_string_lossy().into_owned(),
+        unpkg_blake3: container.blake3_hex(),
+        package_name: verified.metadata().package_name.clone(),
+        elf_kind: verified.elf_kind().as_str().to_string(),
+        is_fat_multi_isa: verified.is_fat_multi_isa(),
+        total_file_len: h.total_file_len,
+        exec_text_off: h.exec_text_off,
+        exec_text_len: h.exec_text_len,
+        payload_off: h.payload_off,
+        payload_len: h.payload_len,
+        witness_len: h.witness_len,
+        approval_len: h.approval_len,
+        has_recipe_provenance: verified.metadata().recipe_provenance.is_some(),
+        slice_count: verified.isa_slices().len(),
+        isa_profiles: verified
+            .isa_slices()
+            .iter()
+            .map(|s| s.isa_profile().as_str().to_string())
+            .collect(),
+        symbol_count: verified.symbols().len(),
+        declared_verification_tier: verified.declared_verification_tier().to_string(),
+        spec_id: hex_encode(&h.spec_id),
+        contract_id: hex_encode(&h.contract_id),
+        abi_id: hex_encode(&h.abi_id),
+        artifact_blake3: hex_encode(&h.artifact_blake3),
+        exec_text_blake3: hex_encode(&h.exec_text_blake3),
+        header_blake3: hex_encode(&h.header_blake3),
+    };
+    let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+    println!("{json}");
+    Ok(())
+}
+
+fn load_single_pack_metadata(
+    meta_p: &Path,
+    embed_recipe_path: Option<PathBuf>,
+) -> Result<NpkgMetadata, String> {
+    let meta_bytes =
+        fs::read(meta_p).map_err(|e| format!("failed reading {}: {e}", meta_p.display()))?;
+    let mut metadata: NpkgMetadata = serde_json::from_slice(&meta_bytes)
+        .map_err(|e| format!("failed parsing metadata JSON {}: {e}", meta_p.display()))?;
+    if let Some(validated_prov) = load_optional_recipe_provenance(embed_recipe_path)? {
+        if metadata.recipe_provenance.is_some() {
+            return Err(
+                "E_NPKG_PACK_INVALID: metadata already contains recipe_provenance; do not also pass --embed-recipe"
+                    .to_string(),
+            );
+        }
+        metadata.recipe_provenance = Some(validated_prov);
+    }
+    Ok(metadata)
+}
+
 fn cmd_pack(args: &[String]) -> Result<(), String> {
     let mut elf_path: Option<PathBuf> = None;
     let mut meta_path: Option<PathBuf> = None;
@@ -453,53 +761,9 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
 
     let elf_bytes =
         fs::read(&elf_p).map_err(|e| format!("failed reading {}: {e}", elf_p.display()))?;
-    let meta_bytes =
-        fs::read(&meta_p).map_err(|e| format!("failed reading {}: {e}", meta_p.display()))?;
-    let mut metadata: NpkgMetadata = serde_json::from_slice(&meta_bytes)
-        .map_err(|e| format!("failed parsing metadata JSON {}: {e}", meta_p.display()))?;
-
-    if let Some(recipe_p) = embed_recipe_path {
-        if metadata.recipe_provenance.is_some() {
-            return Err(
-                "E_NPKG_PACK_INVALID: metadata already contains recipe_provenance; do not also pass --embed-recipe"
-                    .to_string(),
-            );
-        }
-        let recipe_bytes = read_bounded_regular_file(
-            &recipe_p,
-            NPKG_MAX_RECIPE_PROVENANCE_BYTES,
-            "--embed-recipe",
-        )?;
-        let validated_prov =
-            validate_recipe_provenance_json_for_pack(&recipe_bytes).map_err(|e| e.to_string())?;
-        metadata.recipe_provenance = Some(validated_prov);
-    }
-
-    let witness_vec = match (witness_path, compact_witness_path) {
-        (Some(p), None) => {
-            Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?)
-        }
-        (None, Some(p)) => {
-            let bytes = read_bounded_regular_file(
-                &p,
-                NPKG_MAX_COMPACT_WITNESS_BYTES,
-                "--compact-witness",
-            )?;
-            validate_compact_witness_json_for_pack(&bytes).map_err(|e| e.to_string())?;
-            Some(bytes)
-        }
-        (None, None) => None,
-        (Some(_), Some(_)) => {
-            return Err(
-                "E_NPKG_CONFLICTING_WITNESS_FLAGS: pass either --witness or --compact-witness, not both"
-                    .to_string(),
-            );
-        }
-    };
-    let approval_vec = match approval_path {
-        Some(p) => Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?),
-        None => None,
-    };
+    let metadata = load_single_pack_metadata(&meta_p, embed_recipe_path)?;
+    let (witness_vec, approval_vec) =
+        load_optional_witness_and_approval(witness_path, compact_witness_path, approval_path)?;
 
     // Validate ELF W^X, symbol span coverage, metadata IDs, and section layout first.
     let (_staging_bytes, verified) = pack_npkg(PackInputs {
@@ -510,84 +774,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
 
-    let mut loaded_nld1s: Vec<(IsaProfile, String, Vec<u8>)> =
-        Vec::with_capacity(verified.symbols().len());
-    for sym in verified.symbols() {
-        let profile = IsaProfile::parse_v1_compatible(&sym.isa).ok_or_else(|| {
-            format!(
-                "E_NPKG_UNKNOWN_ISA_PROFILE: unsupported symbol ISA `{}` for `{}`",
-                sym.isa, sym.name
-            )
-        })?;
-        let nld1_bytes = load_symbol_nld1(&proof_dir, profile.as_str(), &sym.name)?;
-        let target_root = verified
-            .metadata()
-            .symbols
-            .iter()
-            .find(|ms| ms.name == sym.name)
-            .and_then(|ms| ms.lean_def.clone())
-            .filter(|s| !s.trim().is_empty() && s.len() < 64)
-            .unwrap_or_else(|| format!("Noble.Spec.{}", sym.name));
-        loaded_nld1s.push((profile, target_root, nld1_bytes));
-    }
-
-    let h = verified.header();
-    let v3_syms: Vec<PackV3SymbolInput<'_>> = verified
-        .symbols()
-        .iter()
-        .zip(loaded_nld1s.iter())
-        .map(|(sym, (profile, target_root, nld1))| PackV3SymbolInput {
-            name: sym.name.as_str(),
-            exec_offset: sym.offset,
-            size_bytes: sym.size,
-            stack_bound_bytes: sym.stack_bound,
-            isa_profile: *profile,
-            spec_id: h.spec_id,
-            target_root: target_root.as_str(),
-            nld1_bytes: nld1.as_slice(),
-        })
-        .collect();
-
-    let (v3_bytes, summary) = pack_npkg_v3_checked(&PackV3Inputs {
-        is_fat_multi_isa: false,
-        elf_kind: verified.elf_kind(),
-        spec_id: h.spec_id,
-        contract_id: h.contract_id,
-        abi_id: h.abi_id,
-        metadata_bytes: verified.metadata_bytes(),
-        exec_text_bytes: verified.exec_text(),
-        payload_bytes: verified.payload(),
-        witness_bytes: verified.witness(),
-        approval_bytes: verified.approval(),
-        symbols: &v3_syms,
-    })
-    .map_err(|e| format!("{}: {}", e.code, e.message))?;
-
-    fs::write(&out_p, &v3_bytes)
-        .map_err(|e| format!("failed writing {}: {e}", out_p.display()))?;
-
-    let out = PackV3Output {
-        out_path: out_p.to_string_lossy().into_owned(),
-        format: "npkg/v3",
-        magic: "NPKG\\x03\\x00\\x00\\x00",
-        version: 3,
-        proof_present: true,
-        npkg_blake3: hex_encode(&summary.npkg_blake3),
-        package_name: verified.metadata().package_name.clone(),
-        elf_kind: verified.elf_kind().as_str().to_string(),
-        is_fat_multi_isa: false,
-        total_file_len: u64::try_from(v3_bytes.len()).unwrap_or(0),
-        exec_text_off: summary.exec_text_off,
-        exec_text_len: summary.exec_text_len,
-        proof_table_off: summary.proof_table_off,
-        proof_table_len: summary.proof_table_len,
-        proof_table_blake3: hex_encode(&summary.proof_table_blake3),
-        symbol_count: summary.symbol_count,
-        header_blake3: hex_encode(&summary.header_blake3),
-    };
-    let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
-    println!("{json}");
-    Ok(())
+    emit_npkg_v3_from_verified(&verified, &proof_dir, &out_p, false)
 }
 
 fn cmd_pack_unpkg(args: &[String]) -> Result<(), String> {
@@ -653,53 +840,9 @@ fn cmd_pack_unpkg(args: &[String]) -> Result<(), String> {
 
     let elf_bytes =
         fs::read(&elf_p).map_err(|e| format!("failed reading {}: {e}", elf_p.display()))?;
-    let meta_bytes =
-        fs::read(&meta_p).map_err(|e| format!("failed reading {}: {e}", meta_p.display()))?;
-    let mut metadata: NpkgMetadata = serde_json::from_slice(&meta_bytes)
-        .map_err(|e| format!("failed parsing metadata JSON {}: {e}", meta_p.display()))?;
-
-    if let Some(recipe_p) = embed_recipe_path {
-        if metadata.recipe_provenance.is_some() {
-            return Err(
-                "E_NPKG_PACK_INVALID: metadata already contains recipe_provenance; do not also pass --embed-recipe"
-                    .to_string(),
-            );
-        }
-        let recipe_bytes = read_bounded_regular_file(
-            &recipe_p,
-            NPKG_MAX_RECIPE_PROVENANCE_BYTES,
-            "--embed-recipe",
-        )?;
-        let validated_prov =
-            validate_recipe_provenance_json_for_pack(&recipe_bytes).map_err(|e| e.to_string())?;
-        metadata.recipe_provenance = Some(validated_prov);
-    }
-
-    let witness_vec = match (witness_path, compact_witness_path) {
-        (Some(p), None) => {
-            Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?)
-        }
-        (None, Some(p)) => {
-            let bytes = read_bounded_regular_file(
-                &p,
-                NPKG_MAX_COMPACT_WITNESS_BYTES,
-                "--compact-witness",
-            )?;
-            validate_compact_witness_json_for_pack(&bytes).map_err(|e| e.to_string())?;
-            Some(bytes)
-        }
-        (None, None) => None,
-        (Some(_), Some(_)) => {
-            return Err(
-                "E_NPKG_CONFLICTING_WITNESS_FLAGS: pass either --witness or --compact-witness, not both"
-                    .to_string(),
-            );
-        }
-    };
-    let approval_vec = match approval_path {
-        Some(p) => Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?),
-        None => None,
-    };
+    let metadata = load_single_pack_metadata(&meta_p, embed_recipe_path)?;
+    let (witness_vec, approval_vec) =
+        load_optional_witness_and_approval(witness_path, compact_witness_path, approval_path)?;
 
     let container = pack_unpkg(PackInputs {
         elf_bytes: &elf_bytes,
@@ -709,49 +852,7 @@ fn cmd_pack_unpkg(args: &[String]) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
 
-    fs::write(&out_p, container.as_bytes())
-        .map_err(|e| format!("failed writing {}: {e}", out_p.display()))?;
-
-    let verified = container.integrity();
-    let h = verified.header();
-    let out = UnpkgPackOutput {
-        kind: "unpkg_unverified",
-        magic: "UNPK\\x01\\x00\\x00\\x00",
-        version: h.version,
-        admitted: container.admitted(),
-        proof_present: container.proof_present(),
-        evidence_depth: container.evidence_depth(),
-        out_path: out_p.to_string_lossy().into_owned(),
-        unpkg_blake3: container.blake3_hex(),
-        package_name: verified.metadata().package_name.clone(),
-        elf_kind: verified.elf_kind().as_str().to_string(),
-        is_fat_multi_isa: verified.is_fat_multi_isa(),
-        total_file_len: h.total_file_len,
-        exec_text_off: h.exec_text_off,
-        exec_text_len: h.exec_text_len,
-        payload_off: h.payload_off,
-        payload_len: h.payload_len,
-        witness_len: h.witness_len,
-        approval_len: h.approval_len,
-        has_recipe_provenance: verified.metadata().recipe_provenance.is_some(),
-        slice_count: verified.isa_slices().len(),
-        isa_profiles: verified
-            .isa_slices()
-            .iter()
-            .map(|s| s.isa_profile().as_str().to_string())
-            .collect(),
-        symbol_count: verified.symbols().len(),
-        declared_verification_tier: verified.declared_verification_tier().to_string(),
-        spec_id: hex_encode(&h.spec_id),
-        contract_id: hex_encode(&h.contract_id),
-        abi_id: hex_encode(&h.abi_id),
-        artifact_blake3: hex_encode(&h.artifact_blake3),
-        exec_text_blake3: hex_encode(&h.exec_text_blake3),
-        header_blake3: hex_encode(&h.header_blake3),
-    };
-    let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
-    println!("{json}");
-    Ok(())
+    write_and_print_unpkg(&out_p, &container)
 }
 
 fn cmd_inspect_unpkg(args: &[String]) -> Result<(), String> {
@@ -784,83 +885,8 @@ fn cmd_inspect_unpkg(args: &[String]) -> Result<(), String> {
     let verified = parse_and_verify_unpkg_integrity(&bytes).map_err(|e| e.to_string())?;
     let h = verified.header();
     let m = verified.metadata();
-    let symtab_len = u64::from(h.symtab_count) * u64::from(h.symtab_entry_size);
-
-    let sections = vec![
-        SectionInfo {
-            name: "header",
-            offset: 0,
-            length: u64::try_from(NPKG_HEADER_SIZE).unwrap_or(512),
-            page_aligned: true,
-            blake3: hex_encode(&h.header_blake3),
-        },
-        SectionInfo {
-            name: "symtab",
-            offset: h.symtab_off,
-            length: symtab_len,
-            page_aligned: symtab_len > 0 && h.symtab_off % NPKG_PAGE_SIZE == 0,
-            blake3: hex_encode(&h.symtab_blake3),
-        },
-        SectionInfo {
-            name: "metadata",
-            offset: h.metadata_off,
-            length: h.metadata_len,
-            page_aligned: h.metadata_len > 0 && h.metadata_off % NPKG_PAGE_SIZE == 0,
-            blake3: hex_encode(&h.metadata_blake3),
-        },
-        SectionInfo {
-            name: "exec_text",
-            offset: h.exec_text_off,
-            length: h.exec_text_len,
-            page_aligned: h.exec_text_len > 0 && h.exec_text_off % NPKG_PAGE_SIZE == 0,
-            blake3: hex_encode(&h.exec_text_blake3),
-        },
-        SectionInfo {
-            name: "payload",
-            offset: h.payload_off,
-            length: h.payload_len,
-            page_aligned: h.payload_len > 0 && h.payload_off % NPKG_PAGE_SIZE == 0,
-            blake3: hex_encode(&h.payload_blake3),
-        },
-        SectionInfo {
-            name: "witness",
-            offset: h.witness_off,
-            length: h.witness_len,
-            page_aligned: h.witness_len > 0 && h.witness_off % NPKG_PAGE_SIZE == 0,
-            blake3: hex_encode(&h.witness_blake3),
-        },
-        SectionInfo {
-            name: "approval",
-            offset: h.approval_off,
-            length: h.approval_len,
-            page_aligned: h.approval_len > 0 && h.approval_off % NPKG_PAGE_SIZE == 0,
-            blake3: hex_encode(&h.approval_blake3),
-        },
-    ];
-
-    let symbols = verified
-        .symbols()
-        .iter()
-        .map(|s| {
-            let meta = m
-                .symbols
-                .iter()
-                .find(|ms| ms.name == s.name && ms.isa_required == s.isa);
-            InspectSymbol {
-                name: s.name.clone(),
-                exec_offset: s.offset,
-                size_bytes: s.size,
-                stack_bound_bytes: s.stack_bound,
-                isa_required: s.isa.clone(),
-                text_blake3: s.text_blake3.clone(),
-                declared_artifact_blake3: meta.and_then(|ms| ms.artifact_blake3.clone()),
-                declared_nssa_source: meta.and_then(|ms| ms.nssa_source.clone()),
-                declared_lean_proof: meta.and_then(|ms| ms.lean_proof.clone()),
-                declared_lean_def: meta.and_then(|ms| ms.lean_def.clone()),
-            }
-        })
-        .collect();
-
+    let sections = build_inspect_sections(h);
+    let symbols = build_inspect_symbols(verified.symbols(), m);
     let slices = verified
         .isa_slices()
         .iter()
@@ -904,7 +930,10 @@ fn cmd_inspect_unpkg(args: &[String]) -> Result<(), String> {
         println!("  proof_present  : false");
         println!("  evidence_depth : {}", out.evidence_depth);
         println!("  package_name   : {}", out.package_name);
-        println!("  elf_kind       : {} (fat={})", out.elf_kind, out.is_fat_multi_isa);
+        println!(
+            "  elf_kind       : {} (fat={})",
+            out.elf_kind, out.is_fat_multi_isa
+        );
         println!("  total_file_len : {} B", out.total_file_len);
         println!("  header_blake3  : {}", out.header_blake3);
         println!("  symbols        : {}", out.symbols.len());
@@ -926,82 +955,8 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     let verified = parse_and_verify_npkg_integrity(&bytes).map_err(|e| e.to_string())?;
     let h = verified.header();
     let m = verified.metadata();
-    let symtab_len = u64::from(h.symtab_count) * u64::from(h.symtab_entry_size);
-
-    let sections = vec![
-        SectionInfo {
-            name: "header",
-            offset: 0,
-            length: u64::try_from(NPKG_HEADER_SIZE).unwrap_or(512),
-            page_aligned: true,
-            blake3: hex_encode(&h.header_blake3),
-        },
-        SectionInfo {
-            name: "symtab",
-            offset: h.symtab_off,
-            length: symtab_len,
-            page_aligned: symtab_len > 0 && h.symtab_off % NPKG_PAGE_SIZE == 0,
-            blake3: hex_encode(&h.symtab_blake3),
-        },
-        SectionInfo {
-            name: "metadata",
-            offset: h.metadata_off,
-            length: h.metadata_len,
-            page_aligned: h.metadata_len > 0 && h.metadata_off % NPKG_PAGE_SIZE == 0,
-            blake3: hex_encode(&h.metadata_blake3),
-        },
-        SectionInfo {
-            name: "exec_text",
-            offset: h.exec_text_off,
-            length: h.exec_text_len,
-            page_aligned: h.exec_text_len > 0 && h.exec_text_off % NPKG_PAGE_SIZE == 0,
-            blake3: hex_encode(&h.exec_text_blake3),
-        },
-        SectionInfo {
-            name: "payload",
-            offset: h.payload_off,
-            length: h.payload_len,
-            page_aligned: h.payload_len > 0 && h.payload_off % NPKG_PAGE_SIZE == 0,
-            blake3: hex_encode(&h.payload_blake3),
-        },
-        SectionInfo {
-            name: "witness",
-            offset: h.witness_off,
-            length: h.witness_len,
-            page_aligned: h.witness_len > 0 && h.witness_off % NPKG_PAGE_SIZE == 0,
-            blake3: hex_encode(&h.witness_blake3),
-        },
-        SectionInfo {
-            name: "approval",
-            offset: h.approval_off,
-            length: h.approval_len,
-            page_aligned: h.approval_len > 0 && h.approval_off % NPKG_PAGE_SIZE == 0,
-            blake3: hex_encode(&h.approval_blake3),
-        },
-    ];
-
-    let symbols = verified
-        .symbols()
-        .iter()
-        .map(|s| {
-            let meta = m
-                .symbols
-                .iter()
-                .find(|ms| ms.name == s.name && ms.isa_required == s.isa);
-            InspectSymbol {
-                name: s.name.clone(),
-                exec_offset: s.offset,
-                size_bytes: s.size,
-                stack_bound_bytes: s.stack_bound,
-                isa_required: s.isa.clone(),
-                text_blake3: s.text_blake3.clone(),
-                declared_artifact_blake3: meta.and_then(|ms| ms.artifact_blake3.clone()),
-                declared_nssa_source: meta.and_then(|ms| ms.nssa_source.clone()),
-                declared_lean_proof: meta.and_then(|ms| ms.lean_proof.clone()),
-                declared_lean_def: meta.and_then(|ms| ms.lean_def.clone()),
-            }
-        })
-        .collect();
+    let sections = build_inspect_sections(h);
+    let symbols = build_inspect_symbols(verified.symbols(), m);
 
     let out = InspectOutput {
         magic: "NPKG\\x01\\x00\\x00\\x00".to_string(),
@@ -1180,80 +1135,11 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
         ));
     };
 
-    let cfg_bytes =
-        fs::read(&cfg_p).map_err(|e| format!("failed reading {}: {e}", cfg_p.display()))?;
-    let cfg: FatPackConfig = serde_json::from_slice(&cfg_bytes)
-        .map_err(|e| format!("failed parsing fat-pack config {}: {e}", cfg_p.display()))?;
-    let cfg_dir = cfg_p.parent().unwrap_or_else(|| std::path::Path::new("."));
-
-    let mut loaded_artifacts: Vec<Vec<u8>> = Vec::with_capacity(cfg.slices.len());
-    for slice in &cfg.slices {
-        let art_path = if slice.artifact_path.is_absolute() {
-            slice.artifact_path.clone()
-        } else {
-            cfg_dir.join(&slice.artifact_path)
-        };
-        let bytes = fs::read(&art_path)
-            .map_err(|e| format!("failed reading slice artifact {}: {e}", art_path.display()))?;
-        loaded_artifacts.push(bytes);
-    }
-
-    let recipe_provenance = match embed_recipe_path {
-        Some(recipe_p) => {
-            let recipe_bytes = read_bounded_regular_file(
-                &recipe_p,
-                NPKG_MAX_RECIPE_PROVENANCE_BYTES,
-                "--embed-recipe",
-            )?;
-            Some(
-                validate_recipe_provenance_json_for_pack(&recipe_bytes)
-                    .map_err(|e| e.to_string())?,
-            )
-        }
-        None => None,
-    };
-
-    let witness_vec = match (witness_path, compact_witness_path) {
-        (Some(p), None) => {
-            Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?)
-        }
-        (None, Some(p)) => {
-            let bytes = read_bounded_regular_file(
-                &p,
-                NPKG_MAX_COMPACT_WITNESS_BYTES,
-                "--compact-witness",
-            )?;
-            validate_compact_witness_json_for_pack(&bytes).map_err(|e| e.to_string())?;
-            Some(bytes)
-        }
-        (None, None) => None,
-        (Some(_), Some(_)) => {
-            return Err(
-                "E_NPKG_CONFLICTING_WITNESS_FLAGS: pass either --witness or --compact-witness, not both"
-                    .to_string(),
-            );
-        }
-    };
-    let approval_vec = match approval_path {
-        Some(p) => Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?),
-        None => None,
-    };
-
-    let slice_inputs: Vec<FatSliceInput<'_>> = cfg
-        .slices
-        .into_iter()
-        .zip(loaded_artifacts.iter())
-        .map(|(s, art)| FatSliceInput {
-            isa_profile: s.isa_profile,
-            spec_id: s.spec_id.unwrap_or_else(|| cfg.spec_id.clone()),
-            contract_id: s.contract_id.unwrap_or_else(|| cfg.contract_id.clone()),
-            abi_id: s.abi_id,
-            artifact_bytes: art.as_slice(),
-            stack_bound_bytes: s.stack_bound_bytes,
-            verification_tier: s.verification_tier,
-            symbols: s.symbols,
-        })
-        .collect();
+    let (mut cfg, loaded_artifacts) = load_fat_config_and_artifacts(&cfg_p)?;
+    let recipe_provenance = load_optional_recipe_provenance(embed_recipe_path)?;
+    let (witness_vec, approval_vec) =
+        load_optional_witness_and_approval(witness_path, compact_witness_path, approval_path)?;
+    let slice_inputs = build_fat_slice_inputs(&mut cfg, &loaded_artifacts);
 
     let (_staging_bytes, verified) = pack_fat_npkg(FatPackInputs {
         package_name: cfg.package_name,
@@ -1269,84 +1155,7 @@ fn cmd_fat_pack(args: &[String]) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
 
-    let mut loaded_nld1s: Vec<(IsaProfile, String, Vec<u8>)> =
-        Vec::with_capacity(verified.symbols().len());
-    for sym in verified.symbols() {
-        let profile = IsaProfile::parse_strict(&sym.isa).ok_or_else(|| {
-            format!(
-                "E_NPKG_UNKNOWN_ISA_PROFILE: unsupported symbol ISA `{}` for `{}`",
-                sym.isa, sym.name
-            )
-        })?;
-        let nld1_bytes = load_symbol_nld1(&proof_dir, profile.as_str(), &sym.name)?;
-        let target_root = verified
-            .metadata()
-            .symbols
-            .iter()
-            .find(|ms| ms.name == sym.name && ms.isa_required == sym.isa)
-            .and_then(|ms| ms.lean_def.clone())
-            .filter(|s| !s.trim().is_empty() && s.len() < 64)
-            .unwrap_or_else(|| format!("Noble.Spec.{}", sym.name));
-        loaded_nld1s.push((profile, target_root, nld1_bytes));
-    }
-
-    let h = verified.header();
-    let v3_syms: Vec<PackV3SymbolInput<'_>> = verified
-        .symbols()
-        .iter()
-        .zip(loaded_nld1s.iter())
-        .map(|(sym, (profile, target_root, nld1))| PackV3SymbolInput {
-            name: sym.name.as_str(),
-            exec_offset: sym.offset,
-            size_bytes: sym.size,
-            stack_bound_bytes: sym.stack_bound,
-            isa_profile: *profile,
-            spec_id: h.spec_id,
-            target_root: target_root.as_str(),
-            nld1_bytes: nld1.as_slice(),
-        })
-        .collect();
-
-    let (v3_bytes, summary) = pack_npkg_v3_checked(&PackV3Inputs {
-        is_fat_multi_isa: true,
-        elf_kind: verified.elf_kind(),
-        spec_id: h.spec_id,
-        contract_id: h.contract_id,
-        abi_id: h.abi_id,
-        metadata_bytes: verified.metadata_bytes(),
-        exec_text_bytes: verified.exec_text(),
-        payload_bytes: verified.payload(),
-        witness_bytes: verified.witness(),
-        approval_bytes: verified.approval(),
-        symbols: &v3_syms,
-    })
-    .map_err(|e| format!("{}: {}", e.code, e.message))?;
-
-    fs::write(&out_p, &v3_bytes)
-        .map_err(|e| format!("failed writing {}: {e}", out_p.display()))?;
-
-    let out = PackV3Output {
-        out_path: out_p.to_string_lossy().into_owned(),
-        format: "npkg/v3",
-        magic: "NPKG\\x03\\x00\\x00\\x00",
-        version: 3,
-        proof_present: true,
-        npkg_blake3: hex_encode(&summary.npkg_blake3),
-        package_name: verified.metadata().package_name.clone(),
-        elf_kind: verified.elf_kind().as_str().to_string(),
-        is_fat_multi_isa: true,
-        total_file_len: u64::try_from(v3_bytes.len()).unwrap_or(0),
-        exec_text_off: summary.exec_text_off,
-        exec_text_len: summary.exec_text_len,
-        proof_table_off: summary.proof_table_off,
-        proof_table_len: summary.proof_table_len,
-        proof_table_blake3: hex_encode(&summary.proof_table_blake3),
-        symbol_count: summary.symbol_count,
-        header_blake3: hex_encode(&summary.header_blake3),
-    };
-    let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
-    println!("{json}");
-    Ok(())
+    emit_npkg_v3_from_verified(&verified, &proof_dir, &out_p, true)
 }
 
 fn cmd_fat_pack_unpkg(args: &[String]) -> Result<(), String> {
@@ -1404,80 +1213,11 @@ fn cmd_fat_pack_unpkg(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let cfg_bytes =
-        fs::read(&cfg_p).map_err(|e| format!("failed reading {}: {e}", cfg_p.display()))?;
-    let cfg: FatPackConfig = serde_json::from_slice(&cfg_bytes)
-        .map_err(|e| format!("failed parsing fat-pack config {}: {e}", cfg_p.display()))?;
-    let cfg_dir = cfg_p.parent().unwrap_or_else(|| std::path::Path::new("."));
-
-    let mut loaded_artifacts: Vec<Vec<u8>> = Vec::with_capacity(cfg.slices.len());
-    for slice in &cfg.slices {
-        let art_path = if slice.artifact_path.is_absolute() {
-            slice.artifact_path.clone()
-        } else {
-            cfg_dir.join(&slice.artifact_path)
-        };
-        let bytes = fs::read(&art_path)
-            .map_err(|e| format!("failed reading slice artifact {}: {e}", art_path.display()))?;
-        loaded_artifacts.push(bytes);
-    }
-
-    let recipe_provenance = match embed_recipe_path {
-        Some(recipe_p) => {
-            let recipe_bytes = read_bounded_regular_file(
-                &recipe_p,
-                NPKG_MAX_RECIPE_PROVENANCE_BYTES,
-                "--embed-recipe",
-            )?;
-            Some(
-                validate_recipe_provenance_json_for_pack(&recipe_bytes)
-                    .map_err(|e| e.to_string())?,
-            )
-        }
-        None => None,
-    };
-
-    let witness_vec = match (witness_path, compact_witness_path) {
-        (Some(p), None) => {
-            Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?)
-        }
-        (None, Some(p)) => {
-            let bytes = read_bounded_regular_file(
-                &p,
-                NPKG_MAX_COMPACT_WITNESS_BYTES,
-                "--compact-witness",
-            )?;
-            validate_compact_witness_json_for_pack(&bytes).map_err(|e| e.to_string())?;
-            Some(bytes)
-        }
-        (None, None) => None,
-        (Some(_), Some(_)) => {
-            return Err(
-                "E_NPKG_CONFLICTING_WITNESS_FLAGS: pass either --witness or --compact-witness, not both"
-                    .to_string(),
-            );
-        }
-    };
-    let approval_vec = match approval_path {
-        Some(p) => Some(fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?),
-        None => None,
-    };
-
-    let slice_inputs: Vec<FatSliceInput<'_>> = cfg
-        .slices
-        .into_iter()
-        .zip(loaded_artifacts.iter())
-        .map(|(s, art)| FatSliceInput {
-            isa_profile: s.isa_profile,
-            spec_id: s.spec_id.unwrap_or_else(|| cfg.spec_id.clone()),
-            contract_id: s.contract_id.unwrap_or_else(|| cfg.contract_id.clone()),
-            abi_id: s.abi_id,
-            artifact_bytes: art.as_slice(),
-            stack_bound_bytes: s.stack_bound_bytes,
-            verification_tier: s.verification_tier,
-            symbols: s.symbols,
-        })
-        .collect();
+    let (mut cfg, loaded_artifacts) = load_fat_config_and_artifacts(&cfg_p)?;
+    let recipe_provenance = load_optional_recipe_provenance(embed_recipe_path)?;
+    let (witness_vec, approval_vec) =
+        load_optional_witness_and_approval(witness_path, compact_witness_path, approval_path)?;
+    let slice_inputs = build_fat_slice_inputs(&mut cfg, &loaded_artifacts);
 
     let container = pack_fat_unpkg(FatPackInputs {
         package_name: cfg.package_name,
@@ -1493,49 +1233,7 @@ fn cmd_fat_pack_unpkg(args: &[String]) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
 
-    fs::write(&out_p, container.as_bytes())
-        .map_err(|e| format!("failed writing {}: {e}", out_p.display()))?;
-
-    let verified = container.integrity();
-    let h = verified.header();
-    let out = UnpkgPackOutput {
-        kind: "unpkg_unverified",
-        magic: "UNPK\\x01\\x00\\x00\\x00",
-        version: h.version,
-        admitted: container.admitted(),
-        proof_present: container.proof_present(),
-        evidence_depth: container.evidence_depth(),
-        out_path: out_p.to_string_lossy().into_owned(),
-        unpkg_blake3: container.blake3_hex(),
-        package_name: verified.metadata().package_name.clone(),
-        elf_kind: verified.elf_kind().as_str().to_string(),
-        is_fat_multi_isa: verified.is_fat_multi_isa(),
-        total_file_len: h.total_file_len,
-        exec_text_off: h.exec_text_off,
-        exec_text_len: h.exec_text_len,
-        payload_off: h.payload_off,
-        payload_len: h.payload_len,
-        witness_len: h.witness_len,
-        approval_len: h.approval_len,
-        has_recipe_provenance: verified.metadata().recipe_provenance.is_some(),
-        slice_count: verified.isa_slices().len(),
-        isa_profiles: verified
-            .isa_slices()
-            .iter()
-            .map(|s| s.isa_profile().as_str().to_string())
-            .collect(),
-        symbol_count: verified.symbols().len(),
-        declared_verification_tier: verified.declared_verification_tier().to_string(),
-        spec_id: hex_encode(&h.spec_id),
-        contract_id: hex_encode(&h.contract_id),
-        abi_id: hex_encode(&h.abi_id),
-        artifact_blake3: hex_encode(&h.artifact_blake3),
-        exec_text_blake3: hex_encode(&h.exec_text_blake3),
-        header_blake3: hex_encode(&h.header_blake3),
-    };
-    let json = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
-    println!("{json}");
-    Ok(())
+    write_and_print_unpkg(&out_p, &container)
 }
 
 fn cmd_inspect_isa(args: &[String]) -> Result<(), String> {
@@ -1601,7 +1299,8 @@ fn cmd_inspect_isa(args: &[String]) -> Result<(), String> {
                         stack_bound_bytes: s.stack_bound_bytes(),
                         isa_required: s.isa().to_string(),
                         text_blake3: hex_encode(pe.artifact_blake3()),
-                        declared_artifact_blake3: declared.and_then(|ms| ms.artifact_blake3.clone()),
+                        declared_artifact_blake3: declared
+                            .and_then(|ms| ms.artifact_blake3.clone()),
                         declared_nssa_source: declared.and_then(|ms| ms.nssa_source.clone()),
                         declared_lean_proof: declared.and_then(|ms| ms.lean_proof.clone()),
                         declared_lean_def: declared.and_then(|ms| ms.lean_def.clone()),
@@ -1663,44 +1362,15 @@ fn cmd_inspect_isa(args: &[String]) -> Result<(), String> {
             }
             None => None,
         };
-        let available_isa_profiles: Vec<String> =
-            slice_summaries.iter().map(|(p, _)| p.as_str().to_string()).collect();
+        let available_isa_profiles: Vec<String> = slice_summaries
+            .iter()
+            .map(|(p, _)| p.as_str().to_string())
+            .collect();
         let selected_isa_profile =
             selected_idx.map(|idx| slice_summaries[idx].0.as_str().to_string());
         let slices: Vec<InspectIsaSliceSummary> =
             slice_summaries.into_iter().map(|(_, s)| s).collect();
-        let selected_slice = selected_idx.map(|idx| {
-            let s = &slices[idx];
-            InspectIsaSliceSummary {
-                isa_profile: s.isa_profile.clone(),
-                target_arch: s.target_arch.clone(),
-                spec_id: s.spec_id.clone(),
-                contract_id: s.contract_id.clone(),
-                abi_id: s.abi_id.clone(),
-                artifact_blake3: s.artifact_blake3.clone(),
-                exec_blake3: s.exec_blake3.clone(),
-                exec_offset: s.exec_offset,
-                size_bytes: s.size_bytes,
-                payload_offset: s.payload_offset,
-                payload_size_bytes: s.payload_size_bytes,
-                stack_bound_bytes: s.stack_bound_bytes,
-                declared_verification_tier: s.declared_verification_tier.clone(),
-                span_coverage: s.span_coverage.clone(),
-                symbol_count: s.symbol_count,
-                symbols: s.symbols.iter().map(|sym| InspectSymbol {
-                    name: sym.name.clone(),
-                    exec_offset: sym.exec_offset,
-                    size_bytes: sym.size_bytes,
-                    stack_bound_bytes: sym.stack_bound_bytes,
-                    isa_required: sym.isa_required.clone(),
-                    text_blake3: sym.text_blake3.clone(),
-                    declared_artifact_blake3: sym.declared_artifact_blake3.clone(),
-                    declared_nssa_source: sym.declared_nssa_source.clone(),
-                    declared_lean_proof: sym.declared_lean_proof.clone(),
-                    declared_lean_def: sym.declared_lean_def.clone(),
-                }).collect(),
-            }
-        });
+        let selected_slice = selected_idx.map(|idx| slices[idx].clone());
         let out = InspectIsaOutput {
             package_name: meta.package_name,
             is_fat_multi_isa: v3.is_fat_multi_isa(),

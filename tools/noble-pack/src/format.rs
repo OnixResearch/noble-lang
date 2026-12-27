@@ -724,6 +724,26 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+fn append_optional_aligned_section(
+    out: &mut Vec<u8>,
+    slice: &[u8],
+    off_label: &str,
+    len_label: &str,
+) -> Result<(u64, u64), NpkgError> {
+    if slice.is_empty() {
+        return Ok((0, 0));
+    }
+    let off = align_up(out.len(), 8)?;
+    out.resize(off, 0);
+    out.extend_from_slice(slice);
+    Ok((
+        u64::try_from(off)
+            .map_err(|_| NpkgError::PackValidation(format!("{off_label} overflow")))?,
+        u64::try_from(slice.len())
+            .map_err(|_| NpkgError::PackValidation(format!("{len_label} overflow")))?,
+    ))
+}
+
 fn align_up(val: usize, align: usize) -> Result<usize, NpkgError> {
     let rem = val % align;
     if rem == 0 {
@@ -1420,33 +1440,10 @@ pub(crate) fn pack_container_raw(
         .map_err(|_| NpkgError::PackValidation("payload_len overflow".into()))?;
     out.extend_from_slice(elf_bytes);
 
-    let (witness_off, witness_len) = if witness_slice.is_empty() {
-        (0u64, 0u64)
-    } else {
-        let off = align_up(out.len(), 8)?;
-        out.resize(off, 0);
-        out.extend_from_slice(witness_slice);
-        (
-            u64::try_from(off)
-                .map_err(|_| NpkgError::PackValidation("witness_off overflow".into()))?,
-            u64::try_from(witness_slice.len())
-                .map_err(|_| NpkgError::PackValidation("witness_len overflow".into()))?,
-        )
-    };
-
-    let (approval_off, approval_len) = if approval_slice.is_empty() {
-        (0u64, 0u64)
-    } else {
-        let off = align_up(out.len(), 8)?;
-        out.resize(off, 0);
-        out.extend_from_slice(approval_slice);
-        (
-            u64::try_from(off)
-                .map_err(|_| NpkgError::PackValidation("approval_off overflow".into()))?,
-            u64::try_from(approval_slice.len())
-                .map_err(|_| NpkgError::PackValidation("approval_len overflow".into()))?,
-        )
-    };
+    let (witness_off, witness_len) =
+        append_optional_aligned_section(&mut out, witness_slice, "witness_off", "witness_len")?;
+    let (approval_off, approval_len) =
+        append_optional_aligned_section(&mut out, approval_slice, "approval_off", "approval_len")?;
 
     let total_file_len = u64::try_from(out.len())
         .map_err(|_| NpkgError::PackValidation("total_file_len overflow".into()))?;
@@ -1993,33 +1990,10 @@ pub(crate) fn pack_fat_container_raw(
         .map_err(|_| NpkgError::PackValidation("payload_len overflow".into()))?;
     out.extend_from_slice(&fat_payload);
 
-    let (witness_off, witness_len) = if witness_slice.is_empty() {
-        (0u64, 0u64)
-    } else {
-        let off = align_up(out.len(), 8)?;
-        out.resize(off, 0);
-        out.extend_from_slice(witness_slice);
-        (
-            u64::try_from(off)
-                .map_err(|_| NpkgError::PackValidation("witness_off overflow".into()))?,
-            u64::try_from(witness_slice.len())
-                .map_err(|_| NpkgError::PackValidation("witness_len overflow".into()))?,
-        )
-    };
-
-    let (approval_off, approval_len) = if approval_slice.is_empty() {
-        (0u64, 0u64)
-    } else {
-        let off = align_up(out.len(), 8)?;
-        out.resize(off, 0);
-        out.extend_from_slice(approval_slice);
-        (
-            u64::try_from(off)
-                .map_err(|_| NpkgError::PackValidation("approval_off overflow".into()))?,
-            u64::try_from(approval_slice.len())
-                .map_err(|_| NpkgError::PackValidation("approval_len overflow".into()))?,
-        )
-    };
+    let (witness_off, witness_len) =
+        append_optional_aligned_section(&mut out, witness_slice, "witness_off", "witness_len")?;
+    let (approval_off, approval_len) =
+        append_optional_aligned_section(&mut out, approval_slice, "approval_off", "approval_len")?;
 
     let total_file_len = u64::try_from(out.len())
         .map_err(|_| NpkgError::PackValidation("total_file_len overflow".into()))?;
@@ -2655,11 +2629,12 @@ fn require_lowercase_hex_64_field<'a>(
     obj: &'a serde_json::Map<String, serde_json::Value>,
     field: &'static str,
 ) -> Result<&'a str, NpkgError> {
-    let val = obj.get(field).and_then(serde_json::Value::as_str).ok_or_else(|| {
-        NpkgError::PackValidation(format!(
-            "missing or non-string required field `{field}`"
-        ))
-    })?;
+    let val = obj
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            NpkgError::PackValidation(format!("missing or non-string required field `{field}`"))
+        })?;
     if !is_lowercase_hex_64(val) {
         return Err(NpkgError::InvalidHexHash {
             field,
@@ -2812,9 +2787,9 @@ impl<'a> ParsedNobleRecipeV1<'a> {
             "recipe_blake3",
         ];
 
-        let obj = val.as_object().ok_or_else(|| {
-            NpkgError::PackValidation(format!("{context} must be a JSON object"))
-        })?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| NpkgError::PackValidation(format!("{context} must be a JSON object")))?;
         reject_unknown_json_fields(obj, ALLOWED_RECIPE_KEYS, context)?;
 
         let schema = obj
@@ -2886,16 +2861,14 @@ impl<'a> ParsedNobleRecipeV1<'a> {
                 params_canonical_json.len()
             )));
         }
-        let max_params_u64 =
-            u64::try_from(NPKG_MAX_RECIPE_PARAMS_JSON_BYTES).unwrap_or(16_384);
+        let max_params_u64 = u64::try_from(NPKG_MAX_RECIPE_PARAMS_JSON_BYTES).unwrap_or(16_384);
         let _ = parse_strict_json_value(
             params_canonical_json.as_bytes(),
             max_params_u64,
             "params_canonical_json",
         )?;
 
-        let expected_output_blake3 =
-            require_lowercase_hex_64_field(obj, "expected_output_blake3")?;
+        let expected_output_blake3 = require_lowercase_hex_64_field(obj, "expected_output_blake3")?;
         let expected_canonical_ssa_blake3 =
             require_lowercase_hex_64_field(obj, "expected_canonical_ssa_blake3")?;
         let expected_contract_id = require_lowercase_hex_64_field(obj, "expected_contract_id")?;
@@ -3479,8 +3452,7 @@ pub fn validate_compact_witness_json_for_pack(bytes: &[u8]) -> Result<(), NpkgEr
         }
         "proved_rewrite_trace_witness" => {
             reject_unknown_json_fields(kind_obj, ALLOWED_REWRITE_KEYS, kind_tag)?;
-            let base_slice_blake3 =
-                require_lowercase_hex_64_field(kind_obj, "base_slice_blake3")?;
+            let base_slice_blake3 = require_lowercase_hex_64_field(kind_obj, "base_slice_blake3")?;
             let optimized_slice_blake3 =
                 require_lowercase_hex_64_field(kind_obj, "optimized_slice_blake3")?;
             let base_receipt_blake3 =

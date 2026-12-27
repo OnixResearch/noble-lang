@@ -27,12 +27,8 @@ const EXPECTED_AARCH64_BLAKE3: &str =
     "9f06a7b64cfe4824c1dd3a922216294a4a10c0ced9548c6daf69e78460a5ae9a";
 const EXPECTED_AARCH64_SIZE_BYTES: u64 = 448;
 const FAT_EXEC_TAMPER_OFFSET: u64 = 4096;
-const EXPECTED_FAT_PROFILES: [&str; 4] = [
-    "x86_64-avx512vl",
-    "x86_64-avx2",
-    "aarch64-neon",
-    "wasm32",
-];
+const EXPECTED_FAT_PROFILES: [&str; 4] =
+    ["x86_64-avx512vl", "x86_64-avx2", "aarch64-neon", "wasm32"];
 
 static WORK_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -280,7 +276,12 @@ fn flip_bit_at(file: &Path, offset: u64) -> Result<(), String> {
         .read(true)
         .write(true)
         .open(file)
-        .map_err(|e| format!("[FAIL] Failed opening {} for tamper flip: {e}", file.display()))?;
+        .map_err(|e| {
+            format!(
+                "[FAIL] Failed opening {} for tamper flip: {e}",
+                file.display()
+            )
+        })?;
     let file_len = handle
         .metadata()
         .map_err(|e| format!("[FAIL] Failed stat {}: {e}", file.display()))?
@@ -291,20 +292,32 @@ fn flip_bit_at(file: &Path, offset: u64) -> Result<(), String> {
             file.display()
         ));
     }
-    handle
-        .seek(SeekFrom::Start(offset))
-        .map_err(|e| format!("[FAIL] Failed seeking to offset {offset} in {}: {e}", file.display()))?;
+    handle.seek(SeekFrom::Start(offset)).map_err(|e| {
+        format!(
+            "[FAIL] Failed seeking to offset {offset} in {}: {e}",
+            file.display()
+        )
+    })?;
     let mut byte = [0u8; 1];
-    handle
-        .read_exact(&mut byte)
-        .map_err(|e| format!("[FAIL] Failed reading byte at offset {offset} in {}: {e}", file.display()))?;
+    handle.read_exact(&mut byte).map_err(|e| {
+        format!(
+            "[FAIL] Failed reading byte at offset {offset} in {}: {e}",
+            file.display()
+        )
+    })?;
     byte[0] ^= 1;
-    handle
-        .seek(SeekFrom::Start(offset))
-        .map_err(|e| format!("[FAIL] Failed rewinding to offset {offset} in {}: {e}", file.display()))?;
-    handle
-        .write_all(&byte)
-        .map_err(|e| format!("[FAIL] Failed writing flipped byte at offset {offset} in {}: {e}", file.display()))?;
+    handle.seek(SeekFrom::Start(offset)).map_err(|e| {
+        format!(
+            "[FAIL] Failed rewinding to offset {offset} in {}: {e}",
+            file.display()
+        )
+    })?;
+    handle.write_all(&byte).map_err(|e| {
+        format!(
+            "[FAIL] Failed writing flipped byte at offset {offset} in {}: {e}",
+            file.display()
+        )
+    })?;
     handle
         .flush()
         .map_err(|e| format!("[FAIL] Failed flushing {}: {e}", file.display()))?;
@@ -355,7 +368,12 @@ fn run_capture(program: &Path, args: &[String], label: &str) -> Result<Output, S
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("[FAIL] Failed spawning {label} ({}): {e}", program.display()))
+        .map_err(|e| {
+            format!(
+                "[FAIL] Failed spawning {label} ({}): {e}",
+                program.display()
+            )
+        })
 }
 
 fn parse_and_validate_witness_verdict(
@@ -373,9 +391,8 @@ fn parse_and_validate_witness_verdict(
         ));
     }
     let raw_stdout = String::from_utf8_lossy(&output.stdout);
-    let val: Value = serde_json::from_str(&raw_stdout).map_err(|e| {
-        format!("[FAIL] {label}: invalid JSON verdict: {e}\n{raw_stdout}")
-    })?;
+    let val: Value = serde_json::from_str(&raw_stdout)
+        .map_err(|e| format!("[FAIL] {label}: invalid JSON verdict: {e}\n{raw_stdout}"))?;
 
     let status = val.get("status").and_then(Value::as_str).unwrap_or("");
     let admitted = val.get("admitted").and_then(Value::as_bool);
@@ -583,66 +600,74 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
     }
 
     let use_pubkey_for_release = opts.pubkey_json.is_some() || root_pubkey_json.exists();
+    let crypto_auth_args: Vec<String> = if use_pubkey_for_release {
+        vec!["--pubkey-json".to_string(), path_arg(&pubkey_json)]
+    } else {
+        vec!["--pinned-spec-manifest".to_string(), path_arg(&spec_pins)]
+    };
+    let run_primary_npkg_check = |npkg_path: &Path,
+                                  pins_path: &Path,
+                                  nld1_subdir: &str,
+                                  label: &str,
+                                  expected_symbols: u64| {
+        let auth_args: Vec<String> = if use_pubkey_for_release {
+            vec!["--pubkey-json".to_string(), path_arg(&pubkey_json)]
+        } else {
+            vec!["--pinned-spec-manifest".to_string(), path_arg(pins_path)]
+        };
+        let args = match mode {
+            ReplayCheckMode::LiveReplay => {
+                let base = base_ndjson.as_ref().ok_or_else(|| {
+                    "[FAIL] Missing base checkpoint in live replay mode".to_string()
+                })?;
+                let mut a = vec![
+                    "verify-npkg".to_string(),
+                    "--release".to_string(),
+                    "--npkg".to_string(),
+                    path_arg(npkg_path),
+                ];
+                a.extend(auth_args);
+                a.push("--base-ndjson".to_string());
+                a.push(path_arg(base));
+                push_opt_base_pin(&mut a, base_closure_pin.as_deref());
+                let nld1_dir = proofs_dir.join(nld1_subdir);
+                if nld1_dir.is_dir() {
+                    a.push("--nld1-dir".to_string());
+                    a.push(path_arg(&nld1_dir));
+                }
+                a
+            }
+            ReplayCheckMode::UnreplayedAuthOnly => vec![
+                "verify-npkg".to_string(),
+                "--allow-unreplayed-auth-only".to_string(),
+                "--npkg".to_string(),
+                path_arg(npkg_path),
+                "--pubkey-json".to_string(),
+                path_arg(&pubkey_json),
+            ],
+        };
+        let out = run_capture(&witness_bin, &args, "noble-witness-check")?;
+        parse_and_validate_witness_verdict(
+            &out,
+            label,
+            mode,
+            AuthCheckKind::Primary,
+            expected_symbols,
+        )
+    };
 
     // -----------------------------------------------------------------------
     // [1/6] Verify lib/libnoble_crypto.npkg (14 symbols)
     // -----------------------------------------------------------------------
     println!();
     println!("[1/6] Verifying lib/libnoble_crypto.npkg (14 symbols) via bin/noble-witness-check verify-npkg...");
-    let crypto_auth_args: Vec<String> = if use_pubkey_for_release {
-        vec!["--pubkey-json".to_string(), path_arg(&pubkey_json)]
-    } else {
-        vec!["--pinned-spec-manifest".to_string(), path_arg(&spec_pins)]
-    };
-
-    let crypto_verdict = match mode {
-        ReplayCheckMode::LiveReplay => {
-            let base = base_ndjson
-                .as_ref()
-                .ok_or_else(|| "[FAIL] Missing base checkpoint in live replay mode".to_string())?;
-            let mut args = vec![
-                "verify-npkg".to_string(),
-                "--release".to_string(),
-                "--npkg".to_string(),
-                path_arg(&crypto_npkg),
-            ];
-            args.extend(crypto_auth_args.iter().cloned());
-            args.push("--base-ndjson".to_string());
-            args.push(path_arg(base));
-            push_opt_base_pin(&mut args, base_closure_pin.as_deref());
-            let crypto_nld1_dir = proofs_dir.join("libnoble_crypto");
-            if crypto_nld1_dir.is_dir() {
-                args.push("--nld1-dir".to_string());
-                args.push(path_arg(&crypto_nld1_dir));
-            }
-            let out = run_capture(&witness_bin, &args, "noble-witness-check")?;
-            parse_and_validate_witness_verdict(
-                &out,
-                "libnoble_crypto.npkg",
-                mode,
-                AuthCheckKind::Primary,
-                EXPECTED_CRYPTO_SYMBOLS,
-            )?
-        }
-        ReplayCheckMode::UnreplayedAuthOnly => {
-            let args = vec![
-                "verify-npkg".to_string(),
-                "--allow-unreplayed-auth-only".to_string(),
-                "--npkg".to_string(),
-                path_arg(&crypto_npkg),
-                "--pubkey-json".to_string(),
-                path_arg(&pubkey_json),
-            ];
-            let out = run_capture(&witness_bin, &args, "noble-witness-check")?;
-            parse_and_validate_witness_verdict(
-                &out,
-                "libnoble_crypto.npkg",
-                mode,
-                AuthCheckKind::Primary,
-                EXPECTED_CRYPTO_SYMBOLS,
-            )?
-        }
-    };
+    let crypto_verdict = run_primary_npkg_check(
+        &crypto_npkg,
+        &spec_pins,
+        "libnoble_crypto",
+        "libnoble_crypto.npkg",
+        EXPECTED_CRYPTO_SYMBOLS,
+    )?;
 
     match mode {
         ReplayCheckMode::LiveReplay => {
@@ -670,9 +695,9 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
         let mut args = vec!["verify-npkg".to_string()];
         match mode {
             ReplayCheckMode::LiveReplay => {
-                let base = base_ndjson
-                    .as_ref()
-                    .ok_or_else(|| "[FAIL] Missing base checkpoint in live replay mode".to_string())?;
+                let base = base_ndjson.as_ref().ok_or_else(|| {
+                    "[FAIL] Missing base checkpoint in live replay mode".to_string()
+                })?;
                 args.push("--release".to_string());
                 args.push("--npkg".to_string());
                 args.push(path_arg(&crypto_npkg));
@@ -706,63 +731,13 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
     // -----------------------------------------------------------------------
     println!();
     println!("[2/6] Verifying lib/libnoble_parse.npkg (3 zero-CVE parsers) via bin/noble-witness-check verify-npkg...");
-    let parse_auth_args: Vec<String> = if use_pubkey_for_release {
-        vec!["--pubkey-json".to_string(), path_arg(&pubkey_json)]
-    } else {
-        vec![
-            "--pinned-spec-manifest".to_string(),
-            path_arg(&parse_spec_pins),
-        ]
-    };
-
-    let parse_verdict = match mode {
-        ReplayCheckMode::LiveReplay => {
-            let base = base_ndjson
-                .as_ref()
-                .ok_or_else(|| "[FAIL] Missing base checkpoint in live replay mode".to_string())?;
-            let mut args = vec![
-                "verify-npkg".to_string(),
-                "--release".to_string(),
-                "--npkg".to_string(),
-                path_arg(&parse_npkg),
-            ];
-            args.extend(parse_auth_args.iter().cloned());
-            args.push("--base-ndjson".to_string());
-            args.push(path_arg(base));
-            push_opt_base_pin(&mut args, base_closure_pin.as_deref());
-            let parse_nld1_dir = proofs_dir.join("libnoble_parse");
-            if parse_nld1_dir.is_dir() {
-                args.push("--nld1-dir".to_string());
-                args.push(path_arg(&parse_nld1_dir));
-            }
-            let out = run_capture(&witness_bin, &args, "noble-witness-check")?;
-            parse_and_validate_witness_verdict(
-                &out,
-                "libnoble_parse.npkg",
-                mode,
-                AuthCheckKind::Primary,
-                EXPECTED_PARSE_SYMBOLS,
-            )?
-        }
-        ReplayCheckMode::UnreplayedAuthOnly => {
-            let args = vec![
-                "verify-npkg".to_string(),
-                "--allow-unreplayed-auth-only".to_string(),
-                "--npkg".to_string(),
-                path_arg(&parse_npkg),
-                "--pubkey-json".to_string(),
-                path_arg(&pubkey_json),
-            ];
-            let out = run_capture(&witness_bin, &args, "noble-witness-check")?;
-            parse_and_validate_witness_verdict(
-                &out,
-                "libnoble_parse.npkg",
-                mode,
-                AuthCheckKind::Primary,
-                EXPECTED_PARSE_SYMBOLS,
-            )?
-        }
-    };
+    let parse_verdict = run_primary_npkg_check(
+        &parse_npkg,
+        &parse_spec_pins,
+        "libnoble_parse",
+        "libnoble_parse.npkg",
+        EXPECTED_PARSE_SYMBOLS,
+    )?;
 
     match mode {
         ReplayCheckMode::LiveReplay => {
@@ -789,9 +764,9 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
         let mut args = vec!["verify-npkg".to_string()];
         match mode {
             ReplayCheckMode::LiveReplay => {
-                let base = base_ndjson
-                    .as_ref()
-                    .ok_or_else(|| "[FAIL] Missing base checkpoint in live replay mode".to_string())?;
+                let base = base_ndjson.as_ref().ok_or_else(|| {
+                    "[FAIL] Missing base checkpoint in live replay mode".to_string()
+                })?;
                 args.push("--release".to_string());
                 args.push("--npkg".to_string());
                 args.push(path_arg(&parse_npkg));
@@ -841,9 +816,14 @@ pub fn run_verify_bundle(opts: &VerifyBundleOptions) -> Result<VerifyBundleSumma
         ));
     }
     let fat_host_raw = String::from_utf8_lossy(&fat_host_out.stdout);
-    let fat_host_json: Value = serde_json::from_str(&fat_host_raw)
-        .map_err(|e| format!("[FAIL] Invalid JSON from inspect-isa --detect-host: {e}\n{fat_host_raw}"))?;
-    if fat_host_json.get("is_fat_multi_isa").and_then(Value::as_bool) != Some(true) {
+    let fat_host_json: Value = serde_json::from_str(&fat_host_raw).map_err(|e| {
+        format!("[FAIL] Invalid JSON from inspect-isa --detect-host: {e}\n{fat_host_raw}")
+    })?;
+    if fat_host_json
+        .get("is_fat_multi_isa")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
         return Err(format!(
             "[FAIL] Expected is_fat_multi_isa=true in libnoble_crypto_fat.npkg:\n{fat_host_raw}"
         ));
