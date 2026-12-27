@@ -17,6 +17,7 @@ pub mod recipe;
 pub mod release_receipt_wire;
 pub mod resource_bound;
 pub mod store_linked;
+pub mod str_util;
 pub mod wasm_t2;
 pub mod witness_envelope;
 #[cfg(verus_keep_ghost)]

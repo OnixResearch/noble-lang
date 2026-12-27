@@ -28,18 +28,7 @@ fn cre(e: ClaimRegistryError) -> Pe {
     Pe::new(e.code, e.message)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn str_slice_sub<'a>(r: &'a str, a: usize, b: usize) -> &'a str {
-    if a <= b && b <= r.len() && r.is_char_boundary(a) && r.is_char_boundary(b) {
-        let (_, tail) = r.split_at(a);
-        let len = b - a;
-        if len <= tail.len() && tail.is_char_boundary(len) {
-            let (mid, _) = tail.split_at(len);
-            return mid;
-        }
-    }
-    ""
-}
+use noble_verify_core::str_util::str_slice_sub;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn has_backslash(b: &[u8]) -> bool {

@@ -92,71 +92,7 @@ fn ids4(r: &ClaimRecord) -> [&B3; 4] {
     ]
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn str_vec_bytes<'a>(xs: &'a [String]) -> Vec<&'a [u8]> {
-    let mut out: Vec<&'a [u8]> = Vec::new();
-    let mut i: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= xs@.len(), decreases xs@.len() - i))]
-    while i < xs.len() {
-        out.push(xs[i].as_str().as_bytes());
-        i = i + 1;
-    }
-    out
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn trim_ascii<'a>(s: &'a str) -> &'a str {
-    let b = s.as_bytes();
-    let mut lo: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant lo <= b@.len(), decreases b@.len() - lo))]
-    while lo < b.len() && (b[lo] == 0x20u8 || b[lo] == 0x09u8 || b[lo] == 0x0Au8 || b[lo] == 0x0Du8)
-    {
-        lo = lo + 1;
-    }
-    let mut hi = b.len();
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant lo <= hi <= b@.len(), decreases hi - lo))]
-    while hi > lo
-        && (b[hi - 1] == 0x20u8
-            || b[hi - 1] == 0x09u8
-            || b[hi - 1] == 0x0Au8
-            || b[hi - 1] == 0x0Du8)
-    {
-        hi = hi - 1;
-    }
-    if lo <= hi && hi <= s.len() && s.is_char_boundary(lo) && s.is_char_boundary(hi) {
-        let (_, tail) = s.split_at(lo);
-        let len = hi - lo;
-        if len <= tail.len() && tail.is_char_boundary(len) {
-            let (mid, _) = tail.split_at(len);
-            return mid;
-        }
-    }
-    ""
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn opt_str_bytes<'a>(o: &'a Option<String>) -> Option<&'a [u8]> {
-    match o {
-        Some(s) => Some(s.as_str().as_bytes()),
-        None => None,
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn str_slice_eq(a: &[String], b: &[String]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= a@.len(), a@.len() == b@.len(), decreases a@.len() - i))]
-    while i < a.len() {
-        if a[i].as_str() != b[i].as_str() {
-            return false;
-        }
-        i = i + 1;
-    }
-    true
-}
+use noble_verify_core::str_util::{opt_str_bytes, str_slice_eq, str_vec_bytes, trim_ascii};
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn compute_claim_id(r: &ClaimRecord) -> B3 {

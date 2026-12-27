@@ -157,21 +157,7 @@ fn axioms_permitted_all(axs: &[String]) -> bool {
     true
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn str_slice_eq(a: &[String], b: &[String]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= a@.len(), a@.len() == b@.len(), decreases a@.len() - i))]
-    while i < a.len() {
-        if a[i].as_str() != b[i].as_str() {
-            return false;
-        }
-        i = i + 1;
-    }
-    true
-}
+use noble_verify_core::str_util::str_slice_eq;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn admit_optb(

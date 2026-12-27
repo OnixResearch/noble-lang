@@ -111,35 +111,7 @@ pub(super) fn prepare_scrubbed_tool<P: HostIoPort>(
     Ok(cmd)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn trim_ascii<'a>(s: &'a str) -> &'a str {
-    let b = s.as_bytes();
-    let mut lo: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant lo <= b@.len(), decreases b@.len() - lo))]
-    while lo < b.len() && (b[lo] == 0x20u8 || b[lo] == 0x09u8 || b[lo] == 0x0Au8 || b[lo] == 0x0Du8)
-    {
-        lo = lo + 1;
-    }
-    let mut hi = b.len();
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant lo <= hi <= b@.len(), decreases hi - lo))]
-    while hi > lo
-        && (b[hi - 1] == 0x20u8
-            || b[hi - 1] == 0x09u8
-            || b[hi - 1] == 0x0Au8
-            || b[hi - 1] == 0x0Du8)
-    {
-        hi = hi - 1;
-    }
-    if lo <= hi && hi <= s.len() && s.is_char_boundary(lo) && s.is_char_boundary(hi) {
-        let (_, tail) = s.split_at(lo);
-        let len = hi - lo;
-        if len <= tail.len() && tail.is_char_boundary(len) {
-            let (mid, _) = tail.split_at(len);
-            return mid;
-        }
-    }
-    ""
-}
+use noble_verify_core::str_util::trim_ascii;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn bytes_starts_with(hay: &[u8], needle: &[u8]) -> bool {

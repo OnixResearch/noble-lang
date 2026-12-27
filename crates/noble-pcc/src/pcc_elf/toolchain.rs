@@ -448,13 +448,7 @@ pub fn resolve_and_verify_lean_toolchain<P: HostIoPort>(
     resolve_and_verify_lean_toolchain_with_env(io, lb, t, &env)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn opt_str_bytes<'a>(o: &'a Option<String>) -> Option<&'a [u8]> {
-    match o {
-        Some(s) => Some(s.as_str().as_bytes()),
-        None => None,
-    }
-}
+use noble_verify_core::str_util::opt_str_bytes;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn resolve_and_verify_lean_toolchain_with_env<P: HostIoPort>(

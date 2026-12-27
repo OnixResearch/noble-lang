@@ -29,9 +29,9 @@ pub const PINNED_VERUS_LIBEXEC: &str =
 pub const MIN_VERIFIED_COUNT: u64 = 12950;
 pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 pub const MIN_VERIFIED_SSA_AST_COUNT: u64 = 145;
-pub const MIN_VERIFIED_VERIFY_CORE_COUNT: u64 = 1430;
-pub const MIN_VERIFIED_VERIFY_CORE_OS_PORT_COUNT: u64 = 1432;
-pub const MIN_VERIFIED_PCC_COUNT: u64 = 880;
+pub const MIN_VERIFIED_VERIFY_CORE_COUNT: u64 = 1520;
+pub const MIN_VERIFIED_VERIFY_CORE_OS_PORT_COUNT: u64 = 1522;
+pub const MIN_VERIFIED_PCC_COUNT: u64 = 860;
 pub const MIN_VERIFIED_WITNESS_CHECK_COUNT: u64 = 225;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,

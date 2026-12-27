@@ -140,40 +140,7 @@ pub(crate) fn req_all(checks: &[(bool, SS)]) -> WRes {
     Ok(())
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) fn str_slice_sub<'a>(s: &'a str, a: usize, b: usize) -> &'a str {
-    if a <= b && b <= s.len() && s.is_char_boundary(a) && s.is_char_boundary(b) {
-        let (_, tail) = s.split_at(a);
-        let len = b - a;
-        if len <= tail.len() && tail.is_char_boundary(len) {
-            let (mid, _) = tail.split_at(len);
-            return mid;
-        }
-    }
-    ""
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) fn trim_ascii<'a>(s: &'a str) -> &'a str {
-    let b = s.as_bytes();
-    let mut lo: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant lo <= b@.len(), decreases b@.len() - lo))]
-    while lo < b.len() && (b[lo] == 0x20u8 || b[lo] == 0x09u8 || b[lo] == 0x0Au8 || b[lo] == 0x0Du8)
-    {
-        lo = lo + 1;
-    }
-    let mut hi = b.len();
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant lo <= hi <= b@.len(), decreases hi - lo))]
-    while hi > lo
-        && (b[hi - 1] == 0x20u8
-            || b[hi - 1] == 0x09u8
-            || b[hi - 1] == 0x0Au8
-            || b[hi - 1] == 0x0Du8)
-    {
-        hi = hi - 1;
-    }
-    str_slice_sub(s, lo, hi)
-}
+pub(crate) use noble_verify_core::str_util::{str_slice_eq as str_vec_eq, str_slice_sub, trim_ascii};
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn uerr(e: PccElfError) -> Err {
@@ -488,22 +455,6 @@ pub(crate) fn axioms_permitted(ax: &[S]) -> bool {
     #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= ax@.len(), decreases ax@.len() - i))]
     while i < ax.len() {
         if !nrc::is_permitted_release_axiom_bytes(ax[i].as_str().as_bytes()) {
-            return false;
-        }
-        i = i + 1;
-    }
-    true
-}
-
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) fn str_vec_eq(a: &[S], b: &[S]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= a@.len(), a@.len() == b@.len(), decreases a@.len() - i))]
-    while i < a.len() {
-        if a[i].as_str() != b[i].as_str() {
             return false;
         }
         i = i + 1;

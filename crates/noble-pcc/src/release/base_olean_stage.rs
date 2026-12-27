@@ -270,18 +270,7 @@ pub fn compute_base_olean_stage_cache_key(l: &str, ll: &str, c: &str) -> String 
     bytes_to_hex(&d)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn str_slice_sub<'a>(s: &'a str, a: usize, b: usize) -> &'a str {
-    if a <= b && b <= s.len() && s.is_char_boundary(a) && s.is_char_boundary(b) {
-        let (_, tail) = s.split_at(a);
-        let len = b - a;
-        if len <= tail.len() && tail.is_char_boundary(len) {
-            let (mid, _) = tail.split_at(len);
-            return mid;
-        }
-    }
-    ""
-}
+use noble_verify_core::str_util::str_slice_sub;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn write_files_ro<P: HostIoPort>(io: &P, d: &str, files: &[(String, Vec<u8>)]) -> RRes<()> {

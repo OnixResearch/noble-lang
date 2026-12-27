@@ -751,13 +751,7 @@ fn axioms_all_unique(axs: &[String]) -> bool {
     true
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn opt_bytes<'a>(o: &'a Option<String>) -> Option<&'a [u8]> {
-    match o {
-        Some(s) => Some(s.as_str().as_bytes()),
-        None => None,
-    }
-}
+use noble_verify_core::str_util::opt_str_bytes as opt_bytes;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl UntrustedReceipt {
