@@ -90,6 +90,7 @@ pub const NOSTD_PERMITTED_AXIOMS: [&'static str; 3] = [
 ];
 
 /// Compiled-in `(axiom_name, expected_hex_digest)` pins for the 3 permitted Lean 4.35 axioms.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const NOSTD_PINNED_PERMITTED_AXIOM_PINS: [(&'static str, &'static str); 3] = [
     (
         "propext",

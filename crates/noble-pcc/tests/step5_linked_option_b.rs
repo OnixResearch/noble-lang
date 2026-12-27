@@ -319,7 +319,7 @@ fn authorize_linked_caller(
 /// Recursively checks whether an [`OptionBExprAst`] contains a specific `Const(name)`.
 fn ast_contains_const(ast: &OptionBExprAst, needle: &str) -> bool {
     match ast {
-        OptionBExprAst::Const(name) => name == needle,
+        OptionBExprAst::Const(name) | OptionBExprAst::ConstLevels(name, _) => name == needle,
         OptionBExprAst::BVar(_)
         | OptionBExprAst::Sort(_)
         | OptionBExprAst::NatVal(_)
@@ -1873,13 +1873,12 @@ fn load_store_world_stage(toolchain: &PinnedToolchain) -> VerifiedBaseOleanStage
         })
         .join("noble-pcc")
         .join("base-oleans");
-    VerifiedBaseOleanStage::load_or_build(
+    VerifiedBaseOleanStage::load_or_build(&noble_os_port::StdHostIoPort::new(), 
         toolchain,
-        &proof_dir,
+        proof_dir.to_str().unwrap(),
         BaseOleanClosure::StoreWorldRfc8439,
         BaseOleanCachePolicy::PrebuiltOrCacheRoot {
-            prebuilt_root,
-            cache_root,
+            prebuilt_root: prebuilt_root.map(|p| p.to_string_lossy().into_owned()), cache_root: cache_root.to_string_lossy().into_owned(),
         },
     )
     .expect("load or build StoreWorldRfc8439 base olean stage")
@@ -2291,12 +2290,12 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
     )
     .expect("derive real linked graph for ipv4_cksum_caller -> rfc1071_cksum_u8");
 
-    let sandbox_policy = OptionBSandboxPolicy::default_hardened()
+    let sandbox_policy = OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new())
         .expect("default hardened sandbox policy")
         .with_quotas(180, 8 * 1024 * 1024 * 1024, 180_000, 128 * 1024 * 1024)
         .expect("quotas");
-    let toolchain = PinnedToolchain::verify(
-        Path::new(DEFAULT_LEAN_BIN),
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), 
+        DEFAULT_LEAN_BIN,
         &LeanTrustOptions::default(),
     )
     .expect("verify pinned Lean 4.35 triple-kernel toolchain");
@@ -2441,7 +2440,7 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
     .expect("build linked obligation");
 
     // Probe exact consumer theorem AST digest inside sandbox and sign real LMS manifest
-    let probe_export = elaborate_and_export_in_sandbox(
+    let probe_export = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &sandbox_policy,
         &toolchain,
         "OptBStep5Rfc1071Live",
@@ -2450,7 +2449,7 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
         Some(staged_base.path()),
     )
     .expect("linked Option B RFC1071 proof MUST elaborate inside sandbox");
-    let probe_verified = verify_option_b_export(
+    let probe_verified = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         probe_export.raw_ndjson(),
         built.binding(),
         built.expected_theorem_ast(),
@@ -2473,7 +2472,7 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
     //    build_consumer_linked_store_world_obligation -> bwrap+prlimit+seccomp Lean 4.35
     //    -> leanexport -> audit_parsed_dag -> nanoda_bin 8 MiB -> con-ron --verified --jobs=1
     //    -> leanchecker-paranoid --fresh -> ReleaseReceipt!
-    let receipt = certify_linked_option_b_from_ssa(
+    let receipt = certify_linked_option_b_from_ssa(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         180_000,
         OptionBConsumerSsaCertifyRequest {
@@ -2503,9 +2502,8 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
     assert!(receipt.con_ron_declarations_checked() > 1000);
 
     // Revalidate minted ReleaseReceipt via UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435_legacy_compat())
-    let receipt_json = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
-    let untrusted: UntrustedReceipt =
-        serde_json::from_str(&receipt_json).expect("deserialize UntrustedReceipt");
+    let receipt_json = receipt.to_json_string();
+    let untrusted: UntrustedReceipt = UntrustedReceipt::from_json_str(&receipt_json).expect("deserialize UntrustedReceipt");
     let claim_id = decode_hex_32(receipt.claim_id());
     let revalidated = untrusted
         .revalidate_against(&ReleasePolicy::pinned_435_legacy_compat(), graph.linked_image_blake3(), claim_id)
@@ -2530,7 +2528,7 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
     let mut tampered_linked = linked_img.clone();
     tampered_linked[target_off + 4] ^= 0x01;
     let tampered_src = render_linked_lean(&rfc_bytes, &tampered_linked, target_off);
-    let err_tampered_bytes = certify_linked_option_b_from_ssa(
+    let err_tampered_bytes = certify_linked_option_b_from_ssa(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         180_000,
         OptionBConsumerSsaCertifyRequest {
@@ -2560,7 +2558,7 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
     forged_binding
         .expected_defs
         .retain(|d| d.name != "OptBRfc1071.rfc1071LinkedCallee");
-    let err_unbound = verify_option_b_export(
+    let err_unbound = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         probe_export.raw_ndjson(),
         &forged_binding,
         built.expected_theorem_ast(),
@@ -2615,7 +2613,7 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
         "NobleMemSem.MemRange",
         "NobleMemSem.Mem",
     ];
-    let forged_off_export = elaborate_and_export_in_sandbox(
+    let forged_off_export = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &sandbox_policy,
         &toolchain,
         "OptBStep5Rfc1071ForgedOff",
@@ -2652,7 +2650,7 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
             OptionBExprAst::Const("Bool.false".to_string()),
         ],
     );
-    let err_forged_callee = verify_option_b_export(
+    let err_forged_callee = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         forged_off_export.raw_ndjson(),
         &forged_off_binding,
         &forged_probe_stmt,
@@ -2662,7 +2660,7 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
     assert_eq!(err_forged_callee.code, E_OPTB_EXPECTED_DEF_VALUE_MISMATCH);
 
     // 5. Also verify `certify_linked_option_b_export_from_ssa` end-to-end on the live NDJSON export!
-    let export_receipt = certify_linked_option_b_export_from_ssa(
+    let export_receipt = certify_linked_option_b_export_from_ssa(&noble_os_port::StdHostIoPort::new(), 
         toolchain,
         180_000,
         OptionBExportConsumerSsaCertifyRequest {
@@ -2863,8 +2861,8 @@ fn gate5_p2_2_resp_ctrl_scan_avx2_live_export_and_mem_eq_u8_fail_closed() {
         .iter()
         .any(|p| p == "X86_64ContractSwapSem"));
 
-    let toolchain = PinnedToolchain::verify(
-        Path::new(DEFAULT_LEAN_BIN),
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), 
+        DEFAULT_LEAN_BIN,
         &LeanTrustOptions::default(),
     )
     .expect("verify pinned Lean 4.35 toolchain");
@@ -2985,17 +2983,17 @@ fn gate5_p2_2_resp_ctrl_scan_avx2_live_export_and_mem_eq_u8_fail_closed() {
         OPTB_BINDING_DEF_CANDIDATE_SSA,
         OPTB_BINDING_DEF_ARTIFACT,
     ];
-    let sandbox_policy = OptionBSandboxPolicy::default_hardened()
+    let sandbox_policy = OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new())
         .expect("default hardened sandbox policy")
         .with_quotas(180, 8 * 1024 * 1024 * 1024, 180_000, 128 * 1024 * 1024)
         .expect("quotas");
-    let resp_export = elaborate_and_export_in_sandbox(
+    let resp_export = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &sandbox_policy,
         &toolchain,
         "OptBStep5RespAvx2Live",
         &resp_lean_src,
         &resp_roots,
-        Some(&cswap_dir),
+        Some(cswap_dir.to_str().unwrap()),
     )
     .expect("RespCtrlScanAvx2 linked proof MUST elaborate inside sandbox");
     let _ = std::fs::remove_dir_all(&cswap_dir);
@@ -3054,7 +3052,7 @@ fn gate5_p2_2_resp_ctrl_scan_avx2_live_export_and_mem_eq_u8_fail_closed() {
             ),
         ],
     );
-    let verified = verify_option_b_export(
+    let verified = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         resp_export.raw_ndjson(),
         built.binding(),
         &resp_expected_stmt,

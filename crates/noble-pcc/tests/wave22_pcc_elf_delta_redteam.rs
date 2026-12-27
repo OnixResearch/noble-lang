@@ -315,7 +315,7 @@ fn redteam_delta_export_cache_bounds_and_line_splice_probe() {
     //    currently omits a trailing-`\n` check on `base_sealed` and would split at `prefix_byte_len`!
     let mut spliced_cand = base_no_nl.as_bytes().to_vec();
     spliced_cand.extend_from_slice(delta.as_bytes());
-    let full_err = verify_option_b_export(
+    let full_err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         &spliced_cand,
         &binding,
         &OptionBExprAst::Const("True".to_string()),
@@ -329,7 +329,7 @@ fn redteam_delta_export_cache_bounds_and_line_splice_probe() {
     let mut valid_cand = base_no_nl.as_bytes().to_vec();
     valid_cand.push(b'\n');
     valid_cand.extend_from_slice(delta.as_bytes());
-    let closure_err = verify_option_b_export(
+    let closure_err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         &valid_cand,
         &binding,
         &OptionBExprAst::Const("True".to_string()),

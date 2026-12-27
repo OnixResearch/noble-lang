@@ -1,25 +1,21 @@
+use alloc::string::String;
 pub use noble_ssa_ast::pcc_types::{
     bytes_to_hex, hash_pcc_ssa_source, hash_pcc_text_bytes, validate_carrier_fn_name,
     validate_carrier_ssa_ident, PccElfError, MAX_PCC_SSA_BYTES, PCC_SSA_DOMAIN, PCC_TEXT_DOMAIN,
 };
-macro_rules! bail_elf {
-    ($code:expr, $($arg:tt)+) => {
-        return Err(crate::pcc_elf::PccElfError::new($code, format!($($arg)+)))
-    };
-}
-macro_rules! ensure_elf {
-    ($cond:expr, $code:expr, $($arg:tt)+) => {
-        if !($cond) {
-            bail_elf!($code, $($arg)+);
-        }
-    };
-}
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 pub(crate) type ElfRes<T> = Result<T, PccElfError>;
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) fn elf_err(code: &str, msg: impl Into<String>) -> PccElfError {
     PccElfError::new(code, msg)
 }
+
 pub mod elf_view;
 pub mod toolchain;
+
 pub use elf_view::{
     extract_elf_dynamic_symbol_text_loader_view_only, extract_elf_symbol_text,
     extract_elf_symbol_text_with_max_bytes, parse_elf64_full, read_u16_le, read_u32_le,

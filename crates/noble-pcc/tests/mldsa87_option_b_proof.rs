@@ -1709,12 +1709,12 @@ fn mldsa87_ntt_ssa_digest_and_option_b_binding_structure() {
 #[ignore = "requires live Linux bubblewrap + prlimit + seccomp + pinned Lean 4.35 triple-kernel toolchain"]
 fn live_option_b_mldsa87_6390b_triple_kernel_and_lms_manifest_binding() {
     let base_policy =
-        OptionBSandboxPolicy::default_hardened().expect("default hardened Option B sandbox policy");
+        OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new()).expect("default hardened Option B sandbox policy");
     let policy = base_policy
         .with_quotas(300, 16 * 1024 * 1024 * 1024, 300_000, 128 * 1024 * 1024)
         .expect("hardened Option B quotas for 6,390 B ML-DSA-87 proof");
-    let toolchain = PinnedToolchain::verify(
-        Path::new(PINNED_LEAN_435_PATH),
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), 
+        PINNED_LEAN_435_PATH,
         &LeanTrustOptions::default(),
     )
     .expect("verify pinned Lean 4.35 triple-kernel toolchain");
@@ -1789,13 +1789,13 @@ fn live_option_b_mldsa87_6390b_triple_kernel_and_lms_manifest_binding() {
         OPTB_BINDING_DEF_CANDIDATE_SSA,
         OPTB_BINDING_DEF_ARTIFACT,
     ];
-    let exported = elaborate_and_export_in_sandbox(
+    let exported = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "NobleMlDsa87FullByteProof",
         &proof_src,
         &roots,
-        Some(staged_base.path()),
+        Some(staged_base.path().to_str().unwrap()),
     )
     .expect("live bwrap+prlimit+seccomp ML-DSA-87 6,390 B StoreWorld export must succeed");
 
@@ -1805,7 +1805,7 @@ fn live_option_b_mldsa87_6390b_triple_kernel_and_lms_manifest_binding() {
     //    mandatory P0-1 ByteListMatchingBlake3 decoding of ALL 6,390 x86-64 machine bytes.
     let pinned_base = OptionBPinnedBaseClosure::compiled_in_store_world();
     let expected_prop = expected_mldsa87_sw_pcc_sound_ast();
-    let verified_export = verify_option_b_export(
+    let verified_export = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         exported.raw_ndjson(),
         &binding,
         &expected_prop,
@@ -1815,7 +1815,7 @@ fn live_option_b_mldsa87_6390b_triple_kernel_and_lms_manifest_binding() {
 
     // 5. Replay ExportDag through ALL THREE independent kernels (nanoda_bin strict 8 MiB +
     //    con-ron --verified --jobs=1 + leanchecker-paranoid --fresh --from-export --verbose).
-    let verdict = replay_option_b_export_triple_kernel(&verified_export, &toolchain, 180_000)
+    let verdict = replay_option_b_export_triple_kernel(&noble_os_port::StdHostIoPort::new(), &verified_export, &toolchain, 180_000)
         .expect("ML-DSA-87 6,390 B ExportDag must pass ALL THREE independent kernels");
     assert_eq!(verdict.nanoda_stack_size_bytes(), RELEASE_NANODA_STACK_BYTES);
     assert!(
@@ -1932,13 +1932,13 @@ fn live_option_b_mldsa87_6390b_triple_kernel_and_lms_manifest_binding() {
         OPTB_BINDING_DEF_CANDIDATE_SSA,
         OPTB_BINDING_DEF_ARTIFACT,
     ];
-    let injected_exported = elaborate_and_export_in_sandbox(
+    let injected_exported = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "OptBMlDsaInjectedProbe",
         &injected_src,
         &injected_roots,
-        Some(staged_base.path()),
+        Some(staged_base.path().to_str().unwrap()),
     )
     .expect("injected StoreWorld probe elaborates inside sandbox");
     let injected_binding = OptionBTargetBinding {
@@ -1950,7 +1950,7 @@ fn live_option_b_mldsa87_6390b_triple_kernel_and_lms_manifest_binding() {
         theorem_name: "optb_mldsa_injected_probe".to_string(),
         expected_defs: binding.expected_defs.clone(),
     };
-    let injected_err = verify_option_b_export(
+    let injected_err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         injected_exported.raw_ndjson(),
         &injected_binding,
         &expected_prop,
@@ -1983,7 +1983,7 @@ fn live_option_b_mldsa87_6390b_triple_kernel_and_lms_manifest_binding() {
             binding.expected_defs[3].clone(),
         ],
     };
-    let vacuous_err = verify_option_b_export(
+    let vacuous_err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         exported.raw_ndjson(),
         &vacuous_binding,
         &expected_prop,
@@ -2041,18 +2041,18 @@ end NobleMlDsa87FullByteProof
         OPTB_BINDING_DEF_CANDIDATE_SSA,
         OPTB_BINDING_DEF_ARTIFACT,
     ];
-    let vacuous_live_exported = elaborate_and_export_in_sandbox(
+    let vacuous_live_exported = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "OptBMlDsaVacuousForgery",
         &vacuous_live_src,
         &vacuous_live_roots,
-        Some(staged_base.path()),
+        Some(staged_base.path().to_str().unwrap()),
     )
     .expect("vacuous precondition forgery elaborates inside sandbox");
     // Even if we relax only the byte-list check (testing EntryPre/Prog/NonVacuous bindings directly),
     // the consumer's ExactDefValueAst + CompanionTheoremAst checks MUST reject the vacuous forgery!
-    let vacuous_live_err = verify_option_b_export(
+    let vacuous_live_err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         vacuous_live_exported.raw_ndjson(),
         &binding,
         &expected_prop,
@@ -2097,16 +2097,16 @@ end NobleMlDsa87FullByteProof
             &render_binding_defs_lean(&vacuous_strict_pre_binding)
         )
     );
-    let vacuous_live_exported2 = elaborate_and_export_in_sandbox(
+    let vacuous_live_exported2 = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "OptBMlDsaVacuousEntryPreOnly",
         &vacuous_live_src2,
         &vacuous_live_roots,
-        Some(staged_base.path()),
+        Some(staged_base.path().to_str().unwrap()),
     )
     .expect("vacuous entryPre-only forgery elaborates inside sandbox");
-    let vacuous_pre_only_err = verify_option_b_export(
+    let vacuous_pre_only_err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         vacuous_live_exported2.raw_ndjson(),
         &vacuous_strict_pre_binding,
         &expected_prop,

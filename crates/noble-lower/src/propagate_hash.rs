@@ -462,7 +462,7 @@ fn verify_no_symlink_components_under_root(
 }
 
 fn current_propagate_effective_uid() -> Result<u32, RefinementError> {
-    current_effective_uid().map_err(|e| {
+    current_effective_uid(&noble_os_port::StdHostIoPort::new()).map_err(|e| {
         RefinementError::new(
             "E_IO",
             format!(

@@ -70,14 +70,16 @@ pub const OPTB_BWRAP_BASE_ARGS: &str = concat!(
 );
 
 /// Stage-2 bounded export shell command streaming `/out/export.ndjson` out of the sandbox.
-pub const OPTB_STAGE2_SH_SCRIPT: &str = concat!(
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OPTB_STAGE2_SH_SCRIPT: &'static str = concat!(
     "exec </dev/null; e=$1; c=$2; m=$3; shift 3; ",
     "\"$e\" \"$m\" -- \"$@\" >/out/export.ndjson; \"$c\" /out/export.ndjson",
 );
 
 /// Static diagnostic token labels indexed by [`preflight_reject_label_idx`] (`0..=7` static,
 /// `8` = `#` prefix, `9` = `set_option ` prefix, `10` = stripped source token).
-pub const OPTB_PREFLIGHT_LABELS: [&str; 10] = [
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OPTB_PREFLIGHT_LABELS: [&'static str; 10] = [
     "<source_size_cap>",
     "/-",
     "\"",
@@ -116,7 +118,8 @@ pub const OPTB_EXTRA_PRELUDE_TABLE: &str = concat!(
 );
 
 /// Compressed required declarations for `compiled-in-store-world/v2`.
-pub const OPTB_SW_REQ_TABLE: &str = concat!(
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OPTB_SW_REQ_TABLE: &'static str = concat!(
     "\n",
     "#<&.<AbiInitZ[ E-?:jr=#Mg71qD35?+_W.`O?%_VC^MdKhZRJ/D4# @(<& < eQ7:olK&oJANh8Am9(FAO[(.K4DFo<,l8'VbnIYA <Range DP'rBrC^Yl/;(%:Zbp2i[:(.rFU?p]H'hMwiUDNc\n",
     "memFramePreserved -)]#BC35P3sq`xAcn&'2Ifo+LDR@]C9`-CQ9qLcK @#~& ~Z[ t3FYq`2`.QY7e#K$#^,uLp=.^Xn?I/>Zs&BBZL&P CallerSavedHavoc\n",
@@ -127,7 +130,8 @@ pub const OPTB_SW_REQ_TABLE: &str = concat!(
 );
 
 /// Compressed allowed extra declarations for `compiled-in-store-world/v2`.
-pub const OPTB_SW_ALLOW_TABLE: &str = concat!(
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OPTB_SW_ALLOW_TABLE: &'static str = concat!(
     "\n",
     "#<&.empty< .+6xug.&D=2D#V;>Jd2/]$]DYOl)8B9^1@Rr58ov @(OptionBTactics (NonVacuous `cd2?%_iefuH>U-77QKpqhR]eQ:7jkoh=lEi'epF noble_nonvacuous_of_witness\n",
     ")#q0m4B%K)t)`Cq*OoRpDZV):iNm(Ae4LTf],B9# @(Rfc8439& chacha20Block @PjfC:ddahFRLCSR,?VHD=6uNlC;n^k_9,C(vNTI rfc232Exp}[dBlock\n",
@@ -150,7 +154,8 @@ pub const OPTB_SW_ALLOW_TABLE: &str = concat!(
 );
 
 /// Compressed pinned core Lean prelude declarations.
-pub const OPTB_CORE_PRELUDE_TABLE: &str = concat!(
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OPTB_CORE_PRELUDE_TABLE: &'static str = concat!(
     "\n",
     "Add d;tI'X4m+:A;e&3V?68:2udfs[m]K<Jg8.F5;hNr And ,x%mXr#u)vXKUA-ku5W)76luKa'-wR^V,pS,8UUf A: /sBEC:RhFCWQbtE1PNd&=A-@ZjMukp&B=dpCC5,b A:.a:\n",
     "WTBiE9$9h@</S8&&-,>']`DTB8iC)sTNF>P&X99Z Array M888jrKQYU@*LZX`%A^t5dA?TLX*VvRVgWc-Ycjf BEq 7](EBC]jmA8lZ@DQd=<f4=@_$NwG7:+`daQTk#E< BEq.beq\n",
@@ -187,7 +192,8 @@ pub const OPTB_CORE_PRELUDE_TABLE: &str = concat!(
 );
 
 /// Compressed required declarations for `compiled-in-noble-base-defs/v1`.
-pub const OPTB_NBD_REQ_TABLE: &str = concat!(
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OPTB_NBD_REQ_TABLE: &'static str = concat!(
     "\n",
     "@(BaseDefs CtLeakEvent Kh'<Qv5BoN0bP>`lYxcnVpbv.MWq4Ilg;=OgdX@K CtS}retIndependent *jYHY8udECQw4f8s1,ncNKdt#-]B8P4m@dM,#[3= CtTrace\n",
     "q:k<uN_u.C0;gwFa*7jpSKa22LD99?,G_jWjXNCb ' (6PNF.q>s45669_g.mpEsdZLqS?a,.>8>Vj_[%N8 < 35HCN7@NrKjq-M<r0Kv&[?eG9UNq.>?g;qOEo7b< <AbiInitZ[\n",
@@ -200,7 +206,8 @@ pub const OPTB_NBD_REQ_TABLE: &str = concat!(
 );
 
 /// Compressed allowed extra declarations for `compiled-in-noble-base-defs/v1`.
-pub const OPTB_NBD_ALLOW_TABLE: &str = concat!(
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OPTB_NBD_ALLOW_TABLE: &'static str = concat!(
     "\n",
     "(BaseDefs.eval!].eq_13 kX#/RLu&Yc&t7pa5:D,0EKVlgSvpoP0H1X;p>JF4 @A;By[Yof a;Ct+ gAPQD;`E457KHcIsOmkdYx+Xs/0w5=E3q+tA5:EY a;Op1+\n",
     "U=dH#dx;gLDHcof^TPbMXewoOVHU=,Q=9L]qsqie a;Op2+ /#>6qdaAG/`bxoCb=2YJHvxnU/X-p?Q5wta@I:?? @(Refl}tiveParseBy[Yof parseGa[1Ex}+\n",

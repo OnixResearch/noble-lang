@@ -138,6 +138,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-isa-lap",
+ "noble-os-port",
  "noble-pcc",
  "noble-pcc-core",
  "noble-pcc-elf-core",
@@ -151,11 +152,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-os-port"
+version = "0.1.0"
+dependencies = [
+ "noble-verify-core",
+]
+
+[[package]]
 name = "noble-pcc"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "noble-pcc-core",
+ "noble-os-port",
  "noble-pcc-elf-core",
  "noble-ssa-ast",
  "noble-verify-core",

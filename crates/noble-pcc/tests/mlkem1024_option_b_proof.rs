@@ -1403,12 +1403,12 @@ fn mlkem1024_ntt_ssa_digest_and_option_b_binding_structure() {
 #[ignore = "requires live Linux bubblewrap + prlimit + seccomp + pinned Lean 4.35 triple-kernel toolchain"]
 fn live_option_b_mlkem1024_7171b_triple_kernel_and_lms_manifest_binding() {
     let base_policy =
-        OptionBSandboxPolicy::default_hardened().expect("default hardened Option B sandbox policy");
+        OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new()).expect("default hardened Option B sandbox policy");
     let policy = base_policy
         .with_quotas(180, 8 * 1024 * 1024 * 1024, 180_000, 128 * 1024 * 1024)
         .expect("hardened Option B quotas for 7,171 B ML-KEM-1024 proof");
-    let toolchain = PinnedToolchain::verify(
-        Path::new(PINNED_LEAN_435_PATH),
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), 
+        PINNED_LEAN_435_PATH,
         &LeanTrustOptions::default(),
     )
     .expect("verify pinned Lean 4.35 triple-kernel toolchain");
@@ -1483,13 +1483,13 @@ fn live_option_b_mlkem1024_7171b_triple_kernel_and_lms_manifest_binding() {
         OPTB_BINDING_DEF_CANDIDATE_SSA,
         OPTB_BINDING_DEF_ARTIFACT,
     ];
-    let exported = elaborate_and_export_in_sandbox(
+    let exported = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "NobleMlKem1024FullByteProof",
         &proof_src,
         &roots,
-        Some(staged_base.path()),
+        Some(staged_base.path().to_str().unwrap()),
     )
     .expect("live bwrap+prlimit+seccomp ML-KEM-1024 7,171 B StoreWorld export must succeed");
 
@@ -1498,7 +1498,7 @@ fn live_option_b_mlkem1024_7171b_triple_kernel_and_lms_manifest_binding() {
     //    decoding of ALL 7,171 x86-64 machine bytes.
     let pinned_base = OptionBPinnedBaseClosure::compiled_in_store_world();
     let expected_prop = expected_mlkem1024_sw_pcc_sound_ast();
-    let verified_export = verify_option_b_export(
+    let verified_export = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         exported.raw_ndjson(),
         &binding,
         &expected_prop,
@@ -1508,7 +1508,7 @@ fn live_option_b_mlkem1024_7171b_triple_kernel_and_lms_manifest_binding() {
 
     // 5. Replay ExportDag through ALL THREE independent kernels (nanoda_bin strict 8 MiB +
     //    con-ron --verified --jobs=1 + leanchecker-paranoid --fresh --from-export --verbose).
-    let verdict = replay_option_b_export_triple_kernel(&verified_export, &toolchain, 180_000)
+    let verdict = replay_option_b_export_triple_kernel(&noble_os_port::StdHostIoPort::new(), &verified_export, &toolchain, 180_000)
         .expect("ML-KEM-1024 7,171 B ExportDag must pass ALL THREE independent kernels");
     assert_eq!(verdict.nanoda_stack_size_bytes(), RELEASE_NANODA_STACK_BYTES);
     assert!(
@@ -1625,13 +1625,13 @@ fn live_option_b_mlkem1024_7171b_triple_kernel_and_lms_manifest_binding() {
         OPTB_BINDING_DEF_CANDIDATE_SSA,
         OPTB_BINDING_DEF_ARTIFACT,
     ];
-    let injected_exported = elaborate_and_export_in_sandbox(
+    let injected_exported = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "OptBMlKemInjectedProbe",
         &injected_src,
         &injected_roots,
-        Some(staged_base.path()),
+        Some(staged_base.path().to_str().unwrap()),
     )
     .expect("injected StoreWorld probe elaborates inside sandbox");
     let injected_binding = OptionBTargetBinding {
@@ -1643,7 +1643,7 @@ fn live_option_b_mlkem1024_7171b_triple_kernel_and_lms_manifest_binding() {
         theorem_name: "optb_mlkem_injected_probe".to_string(),
         expected_defs: binding.expected_defs.clone(),
     };
-    let injected_err = verify_option_b_export(
+    let injected_err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         injected_exported.raw_ndjson(),
         &injected_binding,
         &expected_prop,
@@ -1728,16 +1728,16 @@ end NobleMlKem1024FullByteProof
         OPTB_BINDING_DEF_CANDIDATE_SSA,
         OPTB_BINDING_DEF_ARTIFACT,
     ];
-    let vacuous_exported = elaborate_and_export_in_sandbox(
+    let vacuous_exported = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "NobleMlKem1024FullByteProof",
         &vacuous_src,
         &vacuous_roots,
-        Some(staged_base.path()),
+        Some(staged_base.path().to_str().unwrap()),
     )
     .expect("vacuous-precondition negative control elaborates cleanly in sandbox");
-    let vacuous_err = verify_option_b_export(
+    let vacuous_err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         vacuous_exported.raw_ndjson(),
         &binding,
         &expected_prop,
@@ -1755,7 +1755,7 @@ end NobleMlKem1024FullByteProof
     binding_without_entry_pre
         .expected_defs
         .retain(|d| d.name != "NobleMlKem1024FullByteProof.mlkem1024NttEntryPre");
-    let nonvac_missing_err = verify_option_b_export(
+    let nonvac_missing_err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         vacuous_exported.raw_ndjson(),
         &binding_without_entry_pre,
         &expected_prop,
@@ -1820,16 +1820,16 @@ theorem {OPTB_BINDING_THM_PROG_EQ} :
 "#,
         defs = render_binding_defs_lean(&binding),
     );
-    let swapped_exported = elaborate_and_export_in_sandbox(
+    let swapped_exported = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "NobleMlKem1024FullByteProof",
         &swapped_prog_src,
         &vacuous_roots,
-        Some(staged_base.path()),
+        Some(staged_base.path().to_str().unwrap()),
     )
     .expect("swapped-prog negative control elaborates cleanly in sandbox");
-    let swapped_err = verify_option_b_export(
+    let swapped_err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         swapped_exported.raw_ndjson(),
         &binding,
         &expected_prop,
@@ -1851,16 +1851,16 @@ theorem {OPTB_BINDING_THM_PROG_EQ} :
         OPTB_BINDING_DEF_CANDIDATE_SSA,
         OPTB_BINDING_DEF_ARTIFACT,
     ];
-    let swapped_no_eq_exported = elaborate_and_export_in_sandbox(
+    let swapped_no_eq_exported = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "NobleMlKem1024FullByteProof",
         &swapped_prog_src,
         &swapped_roots_no_prog_eq,
-        Some(staged_base.path()),
+        Some(staged_base.path().to_str().unwrap()),
     )
     .expect("swapped-prog without prog_eq elaborates cleanly in sandbox");
-    let missing_prog_eq_err = verify_option_b_export(
+    let missing_prog_eq_err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         swapped_no_eq_exported.raw_ndjson(),
         &binding,
         &expected_prop,

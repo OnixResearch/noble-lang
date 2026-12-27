@@ -1166,8 +1166,8 @@ fn expected_chacha20_sw_pcc_sound_ast() -> OptionBExprAst {
 
 #[test]
 fn facade_rejects_wrong_pubkey_tampered_manifest_forged_export_and_unpinned_base_decl() {
-    let toolchain = PinnedToolchain::verify(
-        Path::new(DEFAULT_LEAN_BIN),
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), 
+        DEFAULT_LEAN_BIN,
         &LeanTrustOptions::default(),
     )
     .expect("verify pinned Lean 4.35 toolchain");
@@ -1193,7 +1193,7 @@ fn facade_rejects_wrong_pubkey_tampered_manifest_forged_export_and_unpinned_base
 
     // 1. Wrong caller-pinned LMS public key MUST fail closed before touching any export.
     let err_wrong_pk = checker
-        .certify_option_b_export(OptionBExportCertifyRequest {
+        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
             raw_ndjson: b"not-even-parsed",
             binding: &binding,
             expected_theorem_ast: &expected_ast,
@@ -1208,7 +1208,7 @@ fn facade_rejects_wrong_pubkey_tampered_manifest_forged_export_and_unpinned_base
     // 2. Tampered manifest field (max_stack_bytes altered after signing) MUST fail closed.
     let mut tampered_manifest = valid_manifest.clone();
     tampered_manifest.max_stack_bytes = 2048;
-    let err_tampered = certify_option_b_export(
+    let err_tampered = certify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         toolchain,
         60_000,
         OptionBExportCertifyRequest {
@@ -1235,7 +1235,7 @@ fn facade_rejects_wrong_pubkey_tampered_manifest_forged_export_and_unpinned_base
         CHACHA20_MAX_STACK_BYTES,
     );
     let err_spec = checker
-        .certify_option_b_export(OptionBExportCertifyRequest {
+        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
             raw_ndjson: b"not-even-parsed",
             binding: &binding,
             expected_theorem_ast: &expected_ast,
@@ -1257,7 +1257,7 @@ fn facade_rejects_wrong_pubkey_tampered_manifest_forged_export_and_unpinned_base
         CHACHA20_MAX_STACK_BYTES,
     );
     let err_closure = checker
-        .certify_option_b_export(OptionBExportCertifyRequest {
+        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
             raw_ndjson: b"not-even-parsed",
             binding: &binding,
             expected_theorem_ast: &expected_ast,
@@ -1271,7 +1271,7 @@ fn facade_rejects_wrong_pubkey_tampered_manifest_forged_export_and_unpinned_base
 
     // 5. Forged/corrupted NDJSON export MUST fail closed inside ExportDag parser.
     let err_forged = checker
-        .certify_option_b_export(OptionBExportCertifyRequest {
+        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
             raw_ndjson: b"{\"forged\":true}\n",
             binding: &binding,
             expected_theorem_ast: &expected_ast,
@@ -1297,7 +1297,7 @@ fn facade_rejects_wrong_pubkey_tampered_manifest_forged_export_and_unpinned_base
         "{\"def\":{\"name\":2,\"levelParams\":[],\"type\":0,\"value\":0,\"hints\":\"opaque\",\"safety\":\"safe\",\"all\":[2]}}\n"
     );
     let err_unpinned = checker
-        .certify_option_b_export(OptionBExportCertifyRequest {
+        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
             raw_ndjson: injected_ndjson.as_bytes(),
             binding: &binding,
             expected_theorem_ast: &expected_ast,
@@ -1314,12 +1314,12 @@ fn facade_rejects_wrong_pubkey_tampered_manifest_forged_export_and_unpinned_base
 #[ignore = "requires live Linux bubblewrap + prlimit + seccomp + pinned Lean 4.35 triple-kernel toolchain"]
 fn live_option_b_facade_certifies_and_revalidates_receipt() {
     let base_policy =
-        OptionBSandboxPolicy::default_hardened().expect("default hardened Option B sandbox policy");
+        OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new()).expect("default hardened Option B sandbox policy");
     let policy = base_policy
         .with_quotas(180, 8 * 1024 * 1024 * 1024, 180_000, 128 * 1024 * 1024)
         .expect("hardened Option B quotas");
-    let toolchain = PinnedToolchain::verify(
-        Path::new(DEFAULT_LEAN_BIN),
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), 
+        DEFAULT_LEAN_BIN,
         &LeanTrustOptions::default(),
     )
     .expect("verify pinned Lean 4.35 triple-kernel toolchain");
@@ -1341,13 +1341,12 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
         })
         .join("noble-pcc")
         .join("base-oleans");
-    let staged_base = VerifiedBaseOleanStage::load_or_build(
+    let staged_base = VerifiedBaseOleanStage::load_or_build(&noble_os_port::StdHostIoPort::new(), 
         &toolchain,
-        &proof_dir,
+        proof_dir.to_str().unwrap(),
         BaseOleanClosure::StoreWorldRfc8439,
         BaseOleanCachePolicy::PrebuiltOrCacheRoot {
-            prebuilt_root,
-            cache_root,
+            prebuilt_root: prebuilt_root.map(|p| p.to_string_lossy().into_owned()), cache_root: cache_root.to_string_lossy().into_owned(),
         },
     )
     .expect("load or build verified StoreWorld+RFC8439 base olean stage");
@@ -1406,7 +1405,7 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
     ];
 
     // Derive exact target_theorem_ast_blake3 for the frozen spec manifest.
-    let probe_export = elaborate_and_export_in_sandbox(
+    let probe_export = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "NobleRfc8439LoopByteProof",
@@ -1416,7 +1415,7 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
     )
     .expect("probe sandbox export");
     let probe_verified =
-        verify_option_b_export(probe_export.raw_ndjson(), &binding, &expected_ast, &pinned_base)
+        verify_option_b_export(&noble_os_port::StdHostIoPort::new(), probe_export.raw_ndjson(), &binding, &expected_ast, &pinned_base)
             .expect("verify probe export for theorem AST digest");
     let exact_ast_blake3 = probe_verified.target_theorem_ast_blake3();
 
@@ -1454,7 +1453,7 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
     assert_eq!(noble_pcc::release::option_b_stmt_builder::build_store_world_nonvacuous_companion_ast(
         consumer_spec.entry_pre_def_name, CHACHA20_MAX_STACK_BYTES,
     ), expected_chacha20_nonvacuous_ast());
-    let receipt_consumer = certify_option_b_from_ssa(
+    let receipt_consumer = certify_option_b_from_ssa(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         180_000,
         OptionBConsumerSsaCertifyRequest {
@@ -1485,7 +1484,7 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
 
     // 2b. Also exercise consumer-owned `certify_option_b_export_from_ssa` + legacy
     //     `certify_option_b_export` on `probe_export` to prove cryptographic authority separation!
-    let receipt_export_consumer = certify_option_b_export_from_ssa(
+    let receipt_export_consumer = certify_option_b_export_from_ssa(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         180_000,
         OptionBExportConsumerSsaCertifyRequest {
@@ -1502,7 +1501,7 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
         receipt_export_consumer.statement_authority(),
         Some(OptionBStatementAuthority::ConsumerGenerated)
     );
-    let receipt = certify_option_b_export(
+    let receipt = certify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         180_000,
         OptionBExportCertifyRequest {
@@ -1527,9 +1526,8 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
         "ConsumerGenerated receipt MUST be cryptographically distinct from LegacyCallerSupplied"
     );
     let consumer_receipt_json =
-        serde_json::to_string(&receipt_consumer).expect("serialize consumer ReleaseReceipt");
-    let consumer_untrusted: UntrustedReceipt =
-        serde_json::from_str(&consumer_receipt_json).expect("decode consumer UntrustedReceipt");
+        receipt_consumer.to_json_string();
+    let consumer_untrusted: UntrustedReceipt = UntrustedReceipt::from_json_str(&consumer_receipt_json).expect("decode consumer UntrustedReceipt");
     let consumer_claim_id = decode_hex32(receipt_consumer.claim_id());
     let validated_consumer = consumer_untrusted
         .revalidate_against(
@@ -1544,9 +1542,8 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
     );
 
     // 3. Serialize ReleaseReceipt -> JSON -> UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435_legacy_compat())
-    let receipt_json = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
-    let untrusted_receipt: UntrustedReceipt =
-        serde_json::from_str(&receipt_json).expect("decode UntrustedReceipt JSON");
+    let receipt_json = receipt.to_json_string();
+    let untrusted_receipt: UntrustedReceipt = UntrustedReceipt::from_json_str(&receipt_json).expect("decode UntrustedReceipt JSON");
     let expected_claim_id = decode_hex32(receipt.claim_id());
     let err_legacy_policy = untrusted_receipt
         .revalidate_against(
@@ -1594,7 +1591,7 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
     );
     let checker = ReleaseChecker::new(toolchain, 180_000, None);
     let err_bad_ast = checker
-        .certify_option_b_export(OptionBExportCertifyRequest {
+        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
             raw_ndjson: probe_export.raw_ndjson(),
             binding: &binding,
             expected_theorem_ast: &expected_ast,
@@ -1633,7 +1630,7 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
         expected_defs: binding.expected_defs,
     };
     let err_injected = checker
-        .certify_option_b(OptionBCertifyRequest {
+        .certify_option_b(&noble_os_port::StdHostIoPort::new(), OptionBCertifyRequest {
             sandbox_policy: &policy,
             module_name: "OptBFacadeInjectedMod",
             untrusted_lean_source: &injected_src,

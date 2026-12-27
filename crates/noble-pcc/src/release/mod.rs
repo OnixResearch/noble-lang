@@ -7,6 +7,7 @@ pub mod option_b_stmt_builder;
 pub mod receipt;
 mod runner;
 pub mod spec_manifest;
+
 pub use base_olean_stage::*;
 pub use boundary_ledger::*;
 pub use check::*;
@@ -18,42 +19,79 @@ pub use option_b_sandbox::*;
 pub use option_b_stmt_builder::*;
 pub use receipt::OptionBStatementAuthority;
 pub use receipt::*;
+
+use alloc::{borrow::ToOwned, string::String};
+use pilot_binding::*;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 pub(crate) type RRes<T> = Result<T, ReleaseDenial>;
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) fn dn(c: &'static str, m: impl Into<String>) -> ReleaseDenial {
     ReleaseDenial::new(c, m)
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) fn de(c: &'static str) -> ReleaseDenial {
-    dn(c, c)
+    dn(c, c.to_owned())
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) fn chk(ok: bool, c: &'static str) -> RRes<()> {
-    ok.then_some(()).ok_or_else(|| de(c))
+    if ok {
+        Ok(())
+    } else {
+        Err(de(c))
+    }
 }
-pub(crate) fn chks(xs: &[(bool, &'static str)]) -> RRes<()> {
-    xs.iter().try_for_each(|&(ok, c)| chk(ok, c))
-}
-pub(crate) fn er<T, E: std::fmt::Display>(r: Result<T, E>, c: &'static str, w: &str) -> RRes<T> {
-    r.map_err(|e| dn(c, format!("{w}: {e}")))
-}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) fn op<T>(o: Option<T>, c: &'static str, w: &str) -> RRes<T> {
-    o.ok_or_else(|| dn(c, w))
+    match o {
+        Some(v) => Ok(v),
+        None => Err(dn(c, w.to_owned())),
+    }
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) fn hex32(b: &[u8; 32]) -> String {
     crate::pqc_lms::encode_hex(b)
 }
-use pilot_binding::*;
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NobleSsaAstParser;
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl NssaSourceParserPort for NobleSsaAstParser {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn parse_and_hash_nssa(&self, src: &str) -> Result<ConsumerParsedNssa, PilotBindingError> {
-        let e = |m: String| PilotBindingError::new(E_PILOT_SOURCE_PARSE_FAILED, m);
-        let p = noble_ssa_ast::parse_store_world_ssa(src).map_err(|x| e(format!("{x}")))?;
-        let h = noble_pcc_elf_core::tcb_parsers::export_dag_parse_core::decode_hex32_nostd(
+        let p = match noble_ssa_ast::parse_store_world_ssa(src) {
+            Ok(v) => v,
+            Err(x) => {
+                return Err(PilotBindingError::new(
+                    E_PILOT_SOURCE_PARSE_FAILED,
+                    x.message,
+                ))
+            }
+        };
+        let h = match noble_pcc_elf_core::tcb_parsers::export_dag_parse_core::decode_hex32_nostd(
             p.ssa_blake3().as_bytes(),
-        )
-        .map_err(|x| e(format!("{x:?}")))?;
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(PilotBindingError::new(
+                    E_PILOT_SOURCE_PARSE_FAILED,
+                    "invalid ssa_blake3 hex",
+                ))
+            }
+        };
         ConsumerParsedNssa::new(p.fn_name(), h, p.arity(), p.num_slots())
     }
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn build_consumer_pilot_statement(
     s: &str,
     h: &LocationHints,

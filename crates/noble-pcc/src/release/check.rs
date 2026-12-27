@@ -3,44 +3,53 @@ use super::{
     spec_manifest::*, RRes,
 };
 use crate::pqc_lms::LmsPublicKey;
+use alloc::{borrow::ToOwned, collections::BTreeMap, string::String, vec::Vec};
 pub use noble_pcc_elf_core::tcb_parsers::pcc_receipt_ledger_core::RELEASE_CLAIM_ID_DOMAIN;
 use noble_pcc_elf_core::tcb_parsers::{
     pcc_receipt_ledger_core::*, release_checker_core::check_no_olean_cache_configured,
 };
 use noble_ssa_ast::SwImportId;
 use noble_verify_core::{
-    evidence::ExecutionModel as Em, linked_admission::ValidatedLinkedGraph as Lg, resource_bound::*,
+    evidence::ExecutionModel as Em, linked_admission::ValidatedLinkedGraph, ports::HostIoPort,
+    resource_bound::*,
 };
-use std::path::{Path, PathBuf};
-type O<T> = Option<T>;
-type Bo<'a> = BoundObligation<'a>;
-type Csw<'a> = ConsumerStoreWorldSpec<'a>;
-ta!(
-    S = String, SS = &'static str, B3 = [u8; 32], U = usize, RR = ReleaseReceipt, Res = RRes<RR>,
-    SA = OptionBStatementAuthority, VD = VerificationDepth, Ve = VerifiedOptionBExport,
-    Rv = OptionBReplayVerdict, Vm = VerifiedSpecProfileManifest, Pt = PinnedToolchain,
-    Sp = OptionBSandboxPolicy, Bc = OptionBPinnedBaseClosure, Um = UntrustedSpecProfileManifest,
-    Pk = LmsPublicKey, Imp = SwImportId, Rc = ReleaseChecker, Re = ReleaseEvidence, Pb = ProvenBound
-);
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+type B3 = [u8; 32];
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn rce(e: PccReceiptLedgerError) -> ReleaseDenial {
     de(e.error_code())
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn decode_hex_32(h: &str, f: &str) -> RRes<B3> {
-    decode_trimmed_hex32_nostd(h.as_bytes()).map_err(|e| dn(e.error_code(), f))
+    match decode_trimmed_hex32_nostd(h.as_bytes()) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(dn(e.error_code(), f.to_owned())),
+    }
 }
-pub(crate) fn decode_strict_lower_hex_32(h: &str, f: &str, c: SS) -> RRes<B3> {
-    decode_strict_lower_hex32_nostd(h.as_bytes()).map_err(|_| dn(c, f))
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) fn decode_strict_lower_hex_32(h: &str, f: &str, c: &'static str) -> RRes<B3> {
+    match decode_strict_lower_hex32_nostd(h.as_bytes()) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(dn(c, f.to_owned())),
+    }
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Subject {
     StoreWorld {
-        fn_name: S,
+        fn_name: String,
         ssa_blake3: B3,
         elf_text_blake3: B3,
         stmt_blake3: B3,
     },
     StoreWorldRegalloc {
-        fn_name: S,
+        fn_name: String,
         ssa_blake3: B3,
         alloc_map_blake3: B3,
         elf_text_blake3: B3,
@@ -52,12 +61,15 @@ pub enum Subject {
         abi_id: B3,
         candidate_ssa_blake3: B3,
         artifact_blake3: B3,
-        theorem_name: S,
+        theorem_name: String,
         target_theorem_ast_blake3: B3,
     },
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Subject {
-    fn eval(&self, src: O<&B3>) -> (SS, B3) {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn eval(&self, src: Option<&B3>) -> (&'static str, B3) {
         match self {
             Self::StoreWorld {
                 fn_name: n,
@@ -66,9 +78,10 @@ impl Subject {
                 stmt_blake3: s,
             } => (
                 "store_world",
-                src.map_or(*e, |c| {
-                    compute_store_world_claim_id(c, n.as_bytes(), a, e, s)
-                }),
+                match src {
+                    Some(c) => compute_store_world_claim_id(c, n.as_str().as_bytes(), a, e, s),
+                    None => *e,
+                },
             ),
             Self::StoreWorldRegalloc {
                 fn_name: n,
@@ -78,9 +91,12 @@ impl Subject {
                 stmt_blake3: s,
             } => (
                 "store_world_regalloc",
-                src.map_or(*e, |c| {
-                    compute_store_world_regalloc_claim_id(c, n.as_bytes(), a, m, e, s)
-                }),
+                match src {
+                    Some(c) => {
+                        compute_store_world_regalloc_claim_id(c, n.as_str().as_bytes(), a, m, e, s)
+                    }
+                    None => *e,
+                },
             ),
             Self::OptionBVerifiedExport {
                 spec_id: s,
@@ -92,49 +108,103 @@ impl Subject {
                 target_theorem_ast_blake3: g,
             } => (
                 "option_b_verified_export",
-                src.map_or(*r, |x| {
-                    compute_option_b_export_claim_id(x, s, c, a, k, r, t.as_bytes(), g)
-                }),
+                match src {
+                    Some(x) => {
+                        compute_option_b_export_claim_id(x, s, c, a, k, r, t.as_str().as_bytes(), g)
+                    }
+                    None => *r,
+                },
             ),
         }
     }
-    pub fn kind_tag(&self) -> SS {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn kind_tag(&self) -> &'static str {
         self.eval(None).0
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn artifact_blake3(&self) -> B3 {
         self.eval(None).1
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn claim_id(&self, src: &B3) -> B3 {
         self.eval(Some(src)).1
     }
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn axioms_permitted_all(axs: &[String]) -> bool {
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= axs@.len(), decreases axs@.len() - i))]
+    while i < axs.len() {
+        let a = axs[i].as_str();
+        if !is_release_permitted_axiom_bytes(a.as_bytes()) {
+            return false;
+        }
+        let mut ok = false;
+        let mut j: usize = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant j <= 3, decreases 3 - j))]
+        while j < RELEASE_PERMITTED_AXIOMS.len() {
+            if a == RELEASE_PERMITTED_AXIOMS[j] {
+                ok = true;
+            }
+            j = j + 1;
+        }
+        if !ok {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn str_slice_eq(a: &[String], b: &[String]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= a@.len(), a@.len() == b@.len(), decreases a@.len() - i))]
+    while i < a.len() {
+        if a[i].as_str() != b[i].as_str() {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn admit_optb(
-    e: &Ve,
-    v: &Rv,
-    m: &Vm,
+    e: &VerifiedOptionBExport,
+    v: &OptionBReplayVerdict,
+    m: &VerifiedSpecProfileManifest,
     st: u64,
     art: B3,
-    warm: O<bool>,
+    warm: Option<bool>,
 ) -> RRes<VerifiedReleaseCheckWitness> {
-    let (b, ax) = (e.binding(), e.axioms());
-    let ap = ax.iter().all(|a| {
-        is_release_permitted_axiom_bytes(a.as_bytes())
-            && RELEASE_PERMITTED_AXIOMS.contains(&a.as_str())
-    });
+    let b = e.binding();
+    let ax = e.axioms();
+    let ap = axioms_permitted_all(ax);
     let f = [
-        v.export_blake3() == e.export_blake3(),
-        v.binding() == b,
-        v.verification_depth() == e.verification_depth(),
-        v.statement_authority() == e.statement_authority(),
+        noble_pcc_elf_core::pqc_lms_core::ct_root_eq(&v.export_blake3(), &e.export_blake3()),
+        v.binding().structural_eq(b),
+        (v.verification_depth() as u8) == (e.verification_depth() as u8),
+        (v.statement_authority() as u8) == (e.statement_authority() as u8),
         v.trust_model() == RELEASE_TRUST_MODEL,
         v.leanchecker_paranoid_passed(),
-        v.axioms() == ax,
+        str_slice_eq(v.axioms(), ax),
         ap,
-        m.spec_id() == &b.spec_id,
-        m.contract_id() == &b.contract_id,
-        m.abi_id() == &b.abi_id,
-        m.semantics_closure_blake3() == &e.base_closure_blake3(),
-        m.target_theorem_ast_blake3() == &e.target_theorem_ast_blake3(),
+        noble_pcc_elf_core::pqc_lms_core::ct_root_eq(m.spec_id(), &b.spec_id),
+        noble_pcc_elf_core::pqc_lms_core::ct_root_eq(m.contract_id(), &b.contract_id),
+        noble_pcc_elf_core::pqc_lms_core::ct_root_eq(m.abi_id(), &b.abi_id),
+        noble_pcc_elf_core::pqc_lms_core::ct_root_eq(
+            m.semantics_closure_blake3(),
+            &e.base_closure_blake3(),
+        ),
+        noble_pcc_elf_core::pqc_lms_core::ct_root_eq(
+            m.target_theorem_ast_blake3(),
+            &e.target_theorem_ast_blake3(),
+        ),
     ];
     let u = [v.nanoda_stack_size_bytes(), st];
     let n = [
@@ -148,20 +218,40 @@ fn admit_optb(
         Some(wm) => {
             let g = [
                 wm,
-                e.statement_authority() == SA::ConsumerGenerated,
-                e.verification_depth() == VD::StatementChecked,
+                matches!(
+                    e.statement_authority(),
+                    OptionBStatementAuthority::ConsumerGenerated
+                ),
+                matches!(e.verification_depth(), VerificationDepth::StatementChecked),
                 true,
             ];
             verify_release_check_args(f, g, u, n, ax.len(), d)
         }
         None => verify_bound_cutover_args(f, u, n, d),
     };
-    res.map_err(rce)
+    match res {
+        Ok(w) => Ok(w),
+        Err(err) => Err(rce(err)),
+    }
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug)]
-pub struct BoundObligation<'a>(Subject, &'a Ve, &'a Rv, &'a Vm);
-impl<'a> Bo<'a> {
-    pub fn for_option_b_export(ve: &'a Ve, rv: &'a Rv, m: &'a Vm) -> RRes<Self> {
+pub struct BoundObligation<'a>(
+    Subject,
+    &'a VerifiedOptionBExport,
+    &'a OptionBReplayVerdict,
+    &'a VerifiedSpecProfileManifest,
+);
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<'a> BoundObligation<'a> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn for_option_b_export(
+        ve: &'a VerifiedOptionBExport,
+        rv: &'a OptionBReplayVerdict,
+        m: &'a VerifiedSpecProfileManifest,
+    ) -> RRes<Self> {
         let b = ve.binding();
         let w = admit_optb(
             ve,
@@ -182,9 +272,14 @@ impl<'a> Bo<'a> {
         };
         Ok(Self(sub, ve, rv, m))
     }
-    getters!(ref [subject => 0]: Subject;);
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn subject(&self) -> &Subject {
+        &self.0
+    }
 }
+
 #[doc = "```compile_fail,E0451\nuse noble_pcc::release::ReleaseEvidence as E; fn f() -> E { E { s: todo!(), a: todo!(), c: todo!(), bc: todo!(), export_blake3: todo!(), tc: todo!(), ns: todo!(), nd: todo!(), cd: todo!(), ax: todo!(), vt: todo!(), ms: todo!(), vd: todo!(), sa: todo!() } }\n```"]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseEvidence {
     s: Subject,
@@ -192,137 +287,423 @@ pub struct ReleaseEvidence {
     c: B3,
     bc: B3,
     export_blake3: [u8; 32],
-    tc: Pt,
+    tc: PinnedToolchain,
     ns: u64,
-    nd: U,
-    cd: U,
-    ax: Vec<S>,
-    vt: Vec<S>,
-    ms: O<u64>,
-    vd: VD,
-    sa: O<SA>,
+    nd: usize,
+    cd: usize,
+    ax: Vec<String>,
+    vt: Vec<String>,
+    ms: Option<u64>,
+    vd: VerificationDepth,
+    sa: Option<OptionBStatementAuthority>,
 }
-impl Re {
-    getters!(
-        cref [subject => s]: Subject;
-        cref [artifact_blake3 => a, claim_id => c, base_closure_blake3 => bc, source_closure_blake3 => bc, export_blake3]: B3;
-        cref [tc]: Pt;
-        copy [nanoda_stack_size_bytes => ns]: u64;
-        copy [nanoda_declarations_checked => nd, con_ron_declarations_checked => cd]: U;
-        copy [certified_max_stack_bytes => ms]: O<u64>;
-        copy [verification_depth => vd]: VD;
-        copy [statement_authority => sa]: O<SA>;
-        slice [axioms => ax, verified_theorems => vt]: S;
-    );
-    pub const fn trust_model(&self) -> SS {
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl ReleaseEvidence {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn subject(&self) -> &Subject {
+        &self.s
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn artifact_blake3(&self) -> &B3 {
+        &self.a
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn claim_id(&self) -> &B3 {
+        &self.c
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn base_closure_blake3(&self) -> &B3 {
+        &self.bc
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn source_closure_blake3(&self) -> &B3 {
+        &self.bc
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn export_blake3(&self) -> &B3 {
+        &self.export_blake3
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn tc(&self) -> &PinnedToolchain {
+        &self.tc
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn nanoda_stack_size_bytes(&self) -> u64 {
+        self.ns
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn nanoda_declarations_checked(&self) -> usize {
+        self.nd
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn con_ron_declarations_checked(&self) -> usize {
+        self.cd
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn certified_max_stack_bytes(&self) -> Option<u64> {
+        self.ms
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn verification_depth(&self) -> VerificationDepth {
+        self.vd
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn statement_authority(&self) -> Option<OptionBStatementAuthority> {
+        self.sa
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn axioms(&self) -> &[String] {
+        self.ax.as_slice()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn verified_theorems(&self) -> &[String] {
+        self.vt.as_slice()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const fn trust_model(&self) -> &'static str {
         RELEASE_TRUST_MODEL
     }
-    pub(super) fn mint_args(&self) -> (u64, [U; 3], [u8; 2], [B3; 4]) {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(super) fn mint_args(&self) -> (u64, [usize; 3], [u8; 2], [B3; 4]) {
+        let sa_u8 = match self.sa {
+            Some(x) => x as u8,
+            None => 0u8,
+        };
         (
             self.ns,
             [self.nd, self.cd, self.ax.len()],
-            [self.vd as u8, self.sa.map_or(0, |x| x as u8)],
+            [self.vd as u8, sa_u8],
             [self.a, self.c, self.export_blake3, self.bc],
         )
     }
-    pub(super) fn bound_args(&self, thm: &str) -> ([bool; 4], [B3; 2], O<u64>) {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub(super) fn bound_args(&self, thm: &str) -> ([bool; 4], [B3; 2], Option<u64>) {
+        let mut has_thm = false;
+        let mut i: usize = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= self.vt@.len(), decreases self.vt@.len() - i))]
+        while i < self.vt.len() {
+            if self.vt[i].as_str() == thm {
+                has_thm = true;
+            }
+            i = i + 1;
+        }
         (
             [
                 true,
-                self.sa == Some(SA::ConsumerGenerated),
-                self.vd != VD::StatementChecked,
-                self.vt.iter().any(|t| t == thm),
+                matches!(self.sa, Some(OptionBStatementAuthority::ConsumerGenerated)),
+                !matches!(self.vd, VerificationDepth::StatementChecked),
+                has_thm,
             ],
             [self.c, self.a],
             self.ms,
         )
     }
 }
-type Ctx<'a> = (&'a Bc, &'a Um, &'a Pk, &'a [Imp]);
+
+type Ctx<'a> = (
+    &'a OptionBPinnedBaseClosure,
+    &'a UntrustedSpecProfileManifest,
+    &'a LmsPublicKey,
+    &'a [SwImportId],
+);
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 enum Src<'a> {
-    Sb(&'a Sp, &'a str, &'a str, &'a [&'a str], O<&'a Path>),
+    Sb(
+        &'a OptionBSandboxPolicy,
+        &'a str,
+        &'a str,
+        &'a [&'a str],
+        Option<&'a str>,
+    ),
     Raw(&'a [u8]),
 }
-macro_rules! api {
-    (@req $n:ident $v:ident [$($a:ident : $at:ty;)+] [$($(#[$m:meta])* $f:ident : $t:ty;)+]) => {
-        #[derive(Clone, Debug)]
-        pub struct $n<'a> {
-            $(pub $a: $at,)+ $($(#[$m])* pub $f: $t,)+
-            pub pinned_base: &'a Bc, pub untrusted_manifest: &'a Um,
-            pub pinned_lms_pubkey: &'a Pk, pub admitted_sw_imports: &'a [Imp],
-        }
-        impl<'a> $n<'a> {
-            fn ps(&self) -> (Src<'a>, Ctx<'a>) {
-                (Src::$v($(self.$a),+), (self.pinned_base, self.untrusted_manifest, self.pinned_lms_pubkey, self.admitted_sw_imports))
-            }
-        }
-    };
-    (@mk $n:ident, sb, $b:tt) => {
-        api!(@req $n Sb [
-            sandbox_policy: &'a Sp; module_name: &'a str; untrusted_lean_source: &'a str;
-            export_roots: &'a [&'a str]; staged_base_olean_dir: O<&'a Path>;
-        ] $b);
-    };
-    (@mk $n:ident, raw, $b:tt) => { api!(@req $n Raw [raw_ndjson: &'a [u8];] $b); };
-    ({ $($f:ident => $r:ident ($k:ident));+; } { $($p:ident, $l:ident => $sr:ident ($sk:ident));+; }) => {
-        $(
-            api!(@mk $r, $k, [binding: &'a OptionBTargetBinding; #[doc(hidden)] expected_theorem_ast: &'a OptionBExprAst;]);
-            pub fn $f(t: Pt, m: u64, r: $r<'_>) -> Res { Rc::new(t, m, None).$f(r) }
-        )+
-        $(
-            api!(@mk $sr, $sk, [consumer_spec: Csw<'a>;]);
-            pub fn $p(t: Pt, m: u64, r: $sr<'_>) -> Res { Rc::new(t, m, None).$p(r) }
-            pub fn $l(t: Pt, m: u64, r: $sr<'_>, c: &str, g: &Lg) -> Res { Rc::new(t, m, None).$l(r, c, g) }
-        )+
-        impl Rc {
-            $(pub fn $f(&self, r: $r<'_>) -> Res { self.pipe(r.ps(), Statement::External(r.binding, r.expected_theorem_ast)) })+
-            $(
-                pub fn $p(&self, r: $sr<'_>) -> Res { self.ssa(r.ps(), &r.consumer_spec, None) }
-                pub fn $l(&self, r: $sr<'_>, c: &str, g: &Lg) -> Res { self.ssa(r.ps(), &r.consumer_spec, Some((c, g))) }
-            )+
-        }
-    };
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug)]
+pub struct OptionBExportCertifyRequest<'a> {
+    pub raw_ndjson: &'a [u8],
+    pub binding: &'a OptionBTargetBinding,
+    #[doc(hidden)]
+    pub expected_theorem_ast: &'a OptionBExprAst,
+    pub pinned_base: &'a OptionBPinnedBaseClosure,
+    pub untrusted_manifest: &'a UntrustedSpecProfileManifest,
+    pub pinned_lms_pubkey: &'a LmsPublicKey,
+    pub admitted_sw_imports: &'a [SwImportId],
 }
-api!(
-    {
-        certify_option_b_export => OptionBExportCertifyRequest (raw);
-    }
-    {
-        certify_option_b_from_ssa, certify_linked_option_b_from_ssa => OptionBConsumerSsaCertifyRequest (sb);
-        certify_option_b_export_from_ssa, certify_linked_option_b_export_from_ssa => OptionBExportConsumerSsaCertifyRequest (raw);
-    }
-);
-api!(
-    @mk OptionBCertifyRequest,
-    sb,
-    [binding: &'a OptionBTargetBinding; #[doc(hidden)] expected_theorem_ast: &'a OptionBExprAst;]
-);
-pub fn certify_option_b(t: Pt, m: u64, r: OptionBCertifyRequest<'_>) -> Res {
-    Rc::new(t, m, None).certify_option_b(r)
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug)]
+pub struct OptionBCertifyRequest<'a> {
+    pub sandbox_policy: &'a OptionBSandboxPolicy,
+    pub module_name: &'a str,
+    pub untrusted_lean_source: &'a str,
+    pub export_roots: &'a [&'a str],
+    pub staged_base_olean_dir: Option<&'a str>,
+    pub binding: &'a OptionBTargetBinding,
+    #[doc(hidden)]
+    pub expected_theorem_ast: &'a OptionBExprAst,
+    pub pinned_base: &'a OptionBPinnedBaseClosure,
+    pub untrusted_manifest: &'a UntrustedSpecProfileManifest,
+    pub pinned_lms_pubkey: &'a LmsPublicKey,
+    pub admitted_sw_imports: &'a [SwImportId],
 }
-impl Rc {
-    pub fn certify_option_b(&self, r: OptionBCertifyRequest<'_>) -> Res {
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug)]
+pub struct OptionBConsumerSsaCertifyRequest<'a> {
+    pub sandbox_policy: &'a OptionBSandboxPolicy,
+    pub module_name: &'a str,
+    pub untrusted_lean_source: &'a str,
+    pub export_roots: &'a [&'a str],
+    pub staged_base_olean_dir: Option<&'a str>,
+    pub consumer_spec: ConsumerStoreWorldSpec<'a>,
+    pub pinned_base: &'a OptionBPinnedBaseClosure,
+    pub untrusted_manifest: &'a UntrustedSpecProfileManifest,
+    pub pinned_lms_pubkey: &'a LmsPublicKey,
+    pub admitted_sw_imports: &'a [SwImportId],
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug)]
+pub struct OptionBExportConsumerSsaCertifyRequest<'a> {
+    pub raw_ndjson: &'a [u8],
+    pub consumer_spec: ConsumerStoreWorldSpec<'a>,
+    pub pinned_base: &'a OptionBPinnedBaseClosure,
+    pub untrusted_manifest: &'a UntrustedSpecProfileManifest,
+    pub pinned_lms_pubkey: &'a LmsPublicKey,
+    pub admitted_sw_imports: &'a [SwImportId],
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn certify_option_b_export<P: HostIoPort>(
+    io: &P,
+    t: PinnedToolchain,
+    m: u64,
+    r: OptionBExportCertifyRequest<'_>,
+) -> RRes<ReleaseReceipt> {
+    ReleaseChecker::new(t, m, None).certify_option_b_export(io, r)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn certify_option_b<P: HostIoPort>(
+    io: &P,
+    t: PinnedToolchain,
+    m: u64,
+    r: OptionBCertifyRequest<'_>,
+) -> RRes<ReleaseReceipt> {
+    ReleaseChecker::new(t, m, None).certify_option_b(io, r)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn certify_option_b_from_ssa<P: HostIoPort>(
+    io: &P,
+    t: PinnedToolchain,
+    m: u64,
+    r: OptionBConsumerSsaCertifyRequest<'_>,
+) -> RRes<ReleaseReceipt> {
+    ReleaseChecker::new(t, m, None).certify_option_b_from_ssa(io, r)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn certify_linked_option_b_from_ssa<P: HostIoPort>(
+    io: &P,
+    t: PinnedToolchain,
+    m: u64,
+    r: OptionBConsumerSsaCertifyRequest<'_>,
+    c: &str,
+    g: &ValidatedLinkedGraph,
+) -> RRes<ReleaseReceipt> {
+    ReleaseChecker::new(t, m, None).certify_linked_option_b_from_ssa(io, r, c, g)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn certify_option_b_export_from_ssa<P: HostIoPort>(
+    io: &P,
+    t: PinnedToolchain,
+    m: u64,
+    r: OptionBExportConsumerSsaCertifyRequest<'_>,
+) -> RRes<ReleaseReceipt> {
+    ReleaseChecker::new(t, m, None).certify_option_b_export_from_ssa(io, r)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn certify_linked_option_b_export_from_ssa<P: HostIoPort>(
+    io: &P,
+    t: PinnedToolchain,
+    m: u64,
+    r: OptionBExportConsumerSsaCertifyRequest<'_>,
+    c: &str,
+    g: &ValidatedLinkedGraph,
+) -> RRes<ReleaseReceipt> {
+    ReleaseChecker::new(t, m, None).certify_linked_option_b_export_from_ssa(io, r, c, g)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Debug)]
+pub struct ReleaseChecker {
+    tc: PinnedToolchain,
+    ms: u64,
+    warm: Option<String>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl ReleaseChecker {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn new(tc: PinnedToolchain, ms: u64, warm: Option<String>) -> Self {
+        Self { tc, ms, warm }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn nc(&self) -> RRes<()> {
+        match check_no_olean_cache_configured(self.warm.is_some()) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(rce(map_release_checker_core_err(e))),
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn certify_option_b_export<P: HostIoPort>(
+        &self,
+        io: &P,
+        r: OptionBExportCertifyRequest<'_>,
+    ) -> RRes<ReleaseReceipt> {
+        let ctx = (
+            r.pinned_base,
+            r.untrusted_manifest,
+            r.pinned_lms_pubkey,
+            r.admitted_sw_imports,
+        );
         self.pipe(
-            r.ps(),
+            io,
+            Src::Raw(r.raw_ndjson),
+            ctx,
             Statement::External(r.binding, r.expected_theorem_ast),
         )
     }
-}
-#[derive(Clone, Debug)]
-pub struct ReleaseChecker {
-    tc: Pt,
-    ms: u64,
-    warm: O<PathBuf>,
-}
-impl Rc {
-    pub fn new(tc: Pt, ms: u64, warm: O<PathBuf>) -> Self {
-        Self { tc, ms, warm }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn certify_option_b<P: HostIoPort>(
+        &self,
+        io: &P,
+        r: OptionBCertifyRequest<'_>,
+    ) -> RRes<ReleaseReceipt> {
+        let ctx = (
+            r.pinned_base,
+            r.untrusted_manifest,
+            r.pinned_lms_pubkey,
+            r.admitted_sw_imports,
+        );
+        self.pipe(
+            io,
+            Src::Sb(
+                r.sandbox_policy,
+                r.module_name,
+                r.untrusted_lean_source,
+                r.export_roots,
+                r.staged_base_olean_dir,
+            ),
+            ctx,
+            Statement::External(r.binding, r.expected_theorem_ast),
+        )
     }
-    fn nc(&self) -> RRes<()> {
-        check_no_olean_cache_configured(self.warm.is_some())
-            .map_err(|e| rce(map_release_checker_core_err(e)))
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn certify_option_b_from_ssa<P: HostIoPort>(
+        &self,
+        io: &P,
+        r: OptionBConsumerSsaCertifyRequest<'_>,
+    ) -> RRes<ReleaseReceipt> {
+        let ctx = (
+            r.pinned_base,
+            r.untrusted_manifest,
+            r.pinned_lms_pubkey,
+            r.admitted_sw_imports,
+        );
+        self.ssa(
+            io,
+            Src::Sb(
+                r.sandbox_policy,
+                r.module_name,
+                r.untrusted_lean_source,
+                r.export_roots,
+                r.staged_base_olean_dir,
+            ),
+            ctx,
+            &r.consumer_spec,
+            None,
+        )
     }
-    fn pipe(&self, (src, (pb, um, pk, imps)): (Src<'_>, Ctx<'_>), stmt: Statement<'_>) -> Res {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn certify_linked_option_b_from_ssa<P: HostIoPort>(
+        &self,
+        io: &P,
+        r: OptionBConsumerSsaCertifyRequest<'_>,
+        c: &str,
+        g: &ValidatedLinkedGraph,
+    ) -> RRes<ReleaseReceipt> {
+        let ctx = (
+            r.pinned_base,
+            r.untrusted_manifest,
+            r.pinned_lms_pubkey,
+            r.admitted_sw_imports,
+        );
+        self.ssa(
+            io,
+            Src::Sb(
+                r.sandbox_policy,
+                r.module_name,
+                r.untrusted_lean_source,
+                r.export_roots,
+                r.staged_base_olean_dir,
+            ),
+            ctx,
+            &r.consumer_spec,
+            Some((c, g)),
+        )
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn certify_option_b_export_from_ssa<P: HostIoPort>(
+        &self,
+        io: &P,
+        r: OptionBExportConsumerSsaCertifyRequest<'_>,
+    ) -> RRes<ReleaseReceipt> {
+        let ctx = (
+            r.pinned_base,
+            r.untrusted_manifest,
+            r.pinned_lms_pubkey,
+            r.admitted_sw_imports,
+        );
+        self.ssa(io, Src::Raw(r.raw_ndjson), ctx, &r.consumer_spec, None)
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn certify_linked_option_b_export_from_ssa<P: HostIoPort>(
+        &self,
+        io: &P,
+        r: OptionBExportConsumerSsaCertifyRequest<'_>,
+        c: &str,
+        g: &ValidatedLinkedGraph,
+    ) -> RRes<ReleaseReceipt> {
+        let ctx = (
+            r.pinned_base,
+            r.untrusted_manifest,
+            r.pinned_lms_pubkey,
+            r.admitted_sw_imports,
+        );
+        self.ssa(
+            io,
+            Src::Raw(r.raw_ndjson),
+            ctx,
+            &r.consumer_spec,
+            Some((c, g)),
+        )
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn pipe<P: HostIoPort>(
+        &self,
+        io: &P,
+        src: Src<'_>,
+        ctx: Ctx<'_>,
+        stmt: Statement<'_>,
+    ) -> RRes<ReleaseReceipt> {
+        let (pb, um, pk, imps) = ctx;
         self.nc()?;
         let b = match stmt {
             Statement::External(b, _) => b,
@@ -330,7 +711,7 @@ impl Rc {
         };
         let m = verify_spec_profile_manifest(um, pk, imps)?;
         let pc = pb.closure_blake3();
-        verify_pipeline_manifest_arr(
+        match verify_pipeline_manifest_arr(
             [
                 m.spec_id(),
                 m.contract_id(),
@@ -338,69 +719,124 @@ impl Rc {
                 m.semantics_closure_blake3(),
             ],
             [&b.spec_id, &b.contract_id, &b.abi_id, &pc],
-        )
-        .map_err(rce)?;
-        let buf;
-        let nd = match src {
+        ) {
+            Ok(()) => {}
+            Err(e) => return Err(rce(e)),
+        }
+        let buf: Option<SandboxExportBytes>;
+        let nd: &[u8] = match src {
             Src::Sb(pol, mn, s, roots, base) => {
-                buf = elaborate_and_export_in_sandbox(pol, &self.tc, mn, s, roots, base)?;
-                buf.raw_ndjson()
+                buf = Some(elaborate_and_export_in_sandbox(
+                    io, pol, &self.tc, mn, s, roots, base,
+                )?);
+                match &buf {
+                    Some(v) => v.raw_ndjson(),
+                    None => &[],
+                }
             }
             Src::Raw(raw) => raw,
         };
         if let Statement::Consumer(built) = &stmt {
-            verify_release_consumer_stack_match(built.max_stack(), m.max_stack_bytes())
-                .map_err(rce)?;
+            match verify_release_consumer_stack_match(built.max_stack(), m.max_stack_bytes()) {
+                Ok(()) => {}
+                Err(e) => return Err(rce(e)),
+            }
         }
-        let ve = verify_statement(nd, stmt, pb)?;
-        let (ea, ec) = (ve.target_theorem_ast_blake3(), ve.base_closure_blake3());
-        verify_export_manifest_arr(
+        let ve = verify_statement(io, nd, stmt, pb)?;
+        let ea = ve.target_theorem_ast_blake3();
+        let ec = ve.base_closure_blake3();
+        if let Err(e) = verify_export_manifest_arr(
             [m.target_theorem_ast_blake3(), m.semantics_closure_blake3()],
             [&ea, &ec],
-        )
-        .map_err(rce)?;
-        let rv = replay_option_b_export_triple_kernel(&ve, &self.tc, self.ms)?;
-        self.certify_verified_option_b(&ve, &rv, &m)
+        ) {
+            ve.sealed_export().cleanup(io);
+            return Err(rce(e));
+        }
+        let rv = match replay_option_b_export_triple_kernel(io, &ve, &self.tc, self.ms) {
+            Ok(v) => v,
+            Err(e) => {
+                ve.sealed_export().cleanup(io);
+                return Err(e);
+            }
+        };
+        let out = self.certify_verified_option_b(&ve, &rv, &m);
+        ve.sealed_export().cleanup(io);
+        out
     }
-    fn ssa(&self, sc: (Src<'_>, Ctx<'_>), spec: &Csw<'_>, linked: O<(&str, &Lg)>) -> Res {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn ssa<P: HostIoPort>(
+        &self,
+        io: &P,
+        src: Src<'_>,
+        ctx: Ctx<'_>,
+        spec: &ConsumerStoreWorldSpec<'_>,
+        linked: Option<(&str, &ValidatedLinkedGraph)>,
+    ) -> RRes<ReleaseReceipt> {
         let b = match linked {
             Some((c, g)) => build_consumer_linked_store_world_obligation(spec, c, g)?,
             None => build_consumer_store_world_obligation(spec)?,
         };
-        self.pipe(sc, Statement::Consumer(&b))
+        self.pipe(io, src, ctx, Statement::Consumer(&b))
     }
-    pub fn certify_verified_option_b(&self, e: &Ve, v: &Rv, m: &Vm) -> Res {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn certify_verified_option_b(
+        &self,
+        e: &VerifiedOptionBExport,
+        v: &OptionBReplayVerdict,
+        m: &VerifiedSpecProfileManifest,
+    ) -> RRes<ReleaseReceipt> {
         self.certify_verified_option_b_with_bound(e, v, m, None)
     }
-    pub fn certify_verified_option_b_with_bound(&self, e: &Ve, v: &Rv, m: &Vm, b: O<&Pb>) -> Res {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn certify_verified_option_b_with_bound(
+        &self,
+        e: &VerifiedOptionBExport,
+        v: &OptionBReplayVerdict,
+        m: &VerifiedSpecProfileManifest,
+        b: Option<&ProvenBound>,
+    ) -> RRes<ReleaseReceipt> {
         self.nc()?;
-        let ev = self.certify(Bo::for_option_b_export(e, v, m)?)?;
-        let fb = |x| RR::from_evidence_with_proven_bound(&ev, x);
+        let bound_obl = BoundObligation::for_option_b_export(e, v, m)?;
+        let ev = self.certify(bound_obl)?;
         if let Some(x) = b {
-            return fb(x);
+            return ReleaseReceipt::from_evidence_with_proven_bound(&ev, x);
         }
-        if let (Some(SA::ConsumerGenerated), true, Some(ms), Some(thm)) =
-            (ev.sa, ev.vd != VD::StatementChecked, ev.ms, ev.vt.first())
+        if matches!(ev.sa, Some(OptionBStatementAuthority::ConsumerGenerated))
+            && !matches!(ev.vd, VerificationDepth::StatementChecked)
         {
-            verify_release_stack_bound_mint_gate(true, false, true, true).map_err(rce)?;
-            let x = InputDomain::new("store_world_entry", Default::default())
-                .and_then(|d| {
-                    Pb::new(
+            if let Some(ms) = ev.ms {
+                if !ev.vt.is_empty() {
+                    let thm = ev.vt[0].as_str();
+                    match verify_release_stack_bound_mint_gate(true, false, true, true) {
+                        Ok(()) => {}
+                        Err(err) => return Err(rce(err)),
+                    }
+                    let dom = match InputDomain::new("store_world_entry", BTreeMap::new()) {
+                        Ok(d) => d,
+                        Err(err) => return Err(dn(err.code, err.message)),
+                    };
+                    let pb = match ProvenBound::new(
                         ResourceUnit::StackBytes,
-                        d,
+                        dom,
                         BoundExpr::Const(ms),
                         Em::X86_64StoreWorld,
                         AccountingRule::StaticPeakStackBytes,
                         thm,
-                    )
-                })
-                .map_err(|e| dn(e.code, e.message))?;
-            return fb(&x);
+                    ) {
+                        Ok(x) => x,
+                        Err(err) => return Err(dn(err.code, err.message)),
+                    };
+                    return ReleaseReceipt::from_evidence_with_proven_bound(&ev, &pb);
+                }
+            }
         }
-        RR::from_evidence(&ev)
+        ReleaseReceipt::from_evidence(&ev)
     }
-    pub fn certify(&self, BoundObligation(s, ve, rv, m): Bo<'_>) -> RRes<Re> {
-        let (sa, vd) = (ve.statement_authority(), ve.verification_depth());
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub fn certify(&self, bound: BoundObligation<'_>) -> RRes<ReleaseEvidence> {
+        let BoundObligation(s, ve, rv, m) = bound;
+        let sa = ve.statement_authority();
+        let vd = ve.verification_depth();
         let w = admit_optb(
             ve,
             rv,
@@ -410,7 +846,22 @@ impl Rc {
             Some(self.warm.is_some()),
         )?;
         let bc = w.base_closure_blake3();
-        Ok(Re {
+        let mut ax: Vec<String> = Vec::new();
+        let src_ax = ve.axioms();
+        let mut i: usize = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= src_ax@.len(), decreases src_ax@.len() - i))]
+        while i < src_ax.len() {
+            ax.push(src_ax[i].clone());
+            i = i + 1;
+        }
+        let mut vt: Vec<String> = Vec::new();
+        vt.push(ve.binding().theorem_name.clone());
+        let ms = if matches!(sa, OptionBStatementAuthority::ConsumerGenerated) {
+            Some(m.max_stack_bytes())
+        } else {
+            None
+        };
+        Ok(ReleaseEvidence {
             a: w.artifact_blake3(),
             c: s.claim_id(&bc),
             s,
@@ -420,9 +871,9 @@ impl Rc {
             ns: w.nanoda_stack_bytes(),
             nd: w.nanoda_decls_checked(),
             cd: w.con_ron_decls_checked(),
-            ax: ve.axioms().to_vec(),
-            vt: vec![ve.binding().theorem_name.clone()],
-            ms: (sa == SA::ConsumerGenerated).then(|| m.max_stack_bytes()),
+            ax,
+            vt,
+            ms,
             vd,
             sa: Some(sa),
         })

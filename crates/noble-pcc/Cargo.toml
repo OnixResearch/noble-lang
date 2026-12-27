@@ -3,7 +3,7 @@ name = "noble-pcc"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "TRUSTED minimal Proof-Carrying Code consumer: loader-view ELF64 extractor, BLAKE3 refinement_store, consumer-owned hash-pinned Lean 4.35 theorem binder, and nanoda_bin/leanchecker-paranoid runner."
+description = "TRUSTED Verus-verified #![no_std] Proof-Carrying Code consumer: loader-view ELF64 extractor, BLAKE3 refinement_store, consumer-owned hash-pinned Lean 4.35 theorem binder, and nanoda_bin/con-ron/leanchecker-paranoid triple-kernel verifier."
 
 [lints]
 workspace = true
@@ -14,17 +14,21 @@ path = "src/lib.rs"
 
 [[bin]]
 name = "noble-pcc"
-path = "src/main.rs"
+path = "bin/main.rs"
+required-features = ["cli-bin"]
 
 [features]
-default = ["pvh-audit"]
-pvh-audit = ["dep:noble-pcc-core"]
+default = ["cli-bin"]
+cli-bin = ["dep:noble-os-port"]
 
 [dependencies]
 noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
-noble-pcc-core = { path = "../noble-pcc-core", optional = true }
 noble-ssa-ast = { path = "../noble-ssa-ast" }
 noble-verify-core = { path = "../noble-verify-core" }
+noble-os-port = { path = "../noble-os-port", optional = true }
+
+[dev-dependencies]
+noble-os-port = { path = "../noble-os-port" }
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true

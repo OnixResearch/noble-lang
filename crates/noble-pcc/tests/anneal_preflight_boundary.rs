@@ -179,13 +179,50 @@ fn make_canonical_ledger_json() -> (String, String) {
 
     let json = serde_json::json!({
         "schema": BOUNDARY_LEDGER_SCHEMA,
-        "identity": identity,
-        "verification_tier": VerificationTier::T1NativeBytes,
-        "proven": proven,
-        "permitted_axioms": permitted_axioms,
+        "identity": {
+            "spec_id": identity.spec_id,
+            "contract_id": identity.contract_id,
+            "abi_id": identity.abi_id,
+            "artifact_blake3": identity.artifact_blake3,
+            "ssa_blake3": identity.ssa_blake3,
+        },
+        "verification_tier": VerificationTier::T1NativeBytes.as_str(),
+        "proven": {
+            "claim_id": proven.claim_id,
+            "subject_kind": proven.subject_kind,
+            "target_theorem": proven.target_theorem,
+            "trust_model": proven.trust_model,
+            "verification_depth": proven.verification_depth,
+            "statement_authority": proven.statement_authority,
+            "nanoda_stack_size_bytes": proven.nanoda_stack_size_bytes,
+            "con_ron_passed": proven.con_ron_passed,
+            "leanchecker_paranoid_passed": proven.leanchecker_paranoid_passed,
+            "preflight_checked": proven.preflight_checked,
+            "receipt_blake3": proven.receipt_blake3,
+            "manifest_blake3": proven.manifest_blake3,
+        },
+        "permitted_axioms": permitted_axioms.iter().map(|a| serde_json::json!({
+            "axiom": a.axiom,
+            "merkle_pin_blake3": a.merkle_pin_blake3,
+        })).collect::<Vec<_>>(),
         "declared_axioms": declared_axioms,
-        "vermilion_core": vermilion_core,
-        "residual_tcb": residual_tcb,
+        "vermilion_core": {
+            "status": vermilion_core.status,
+            "all_target_modules_fully_verified": vermilion_core.all_target_modules_fully_verified,
+            "z3_used_for_lean_verified_obligations": vermilion_core.z3_used_for_lean_verified_obligations,
+            "solver_provenance_status": vermilion_core.solver_provenance_status,
+            "zero_smt_discharge_modules": vermilion_core.zero_smt_discharge_modules,
+            "total_obligations": vermilion_core.total_obligations,
+            "passed_obligations": vermilion_core.passed_obligations,
+            "audited_verified_functions": vermilion_core.audited_verified_functions,
+            "audited_verified_obligations": vermilion_core.audited_verified_obligations,
+        },
+        "residual_tcb": {
+            "unverified_text_bytes": residual_tcb.unverified_text_bytes,
+            "isa_required": residual_tcb.isa_required,
+            "vermilion_core_zero_smt_discharge_modules": residual_tcb.vermilion_core_zero_smt_discharge_modules,
+            "residual_assumptions": residual_tcb.residual_assumptions,
+        },
         "ledger_blake3": ledger_blake3,
     });
     (serde_json::to_string_pretty(&json).expect("serialize ledger"), ledger_blake3)
@@ -708,7 +745,7 @@ fn boundary_audit_cli_and_offline_receipt_revalidation_fail_closed_and_stay_hone
         out_path.to_str().unwrap(),
     ]))
     .expect("parse valid boundary-audit args");
-    let cli_report = run_boundary_audit(&parsed).expect("run_boundary_audit must succeed");
+    let cli_report = run_boundary_audit(&noble_os_port::StdHostIoPort::new(), &parsed).expect("run_boundary_audit must succeed");
     assert!(!cli_report.is_admitted());
     assert!(!cli_report.is_live_replayed());
     assert_eq!(cli_report.vermilion_core().expect("vc").total_obligations, 680);
@@ -721,9 +758,9 @@ fn boundary_audit_cli_and_offline_receipt_revalidation_fail_closed_and_stay_hone
         .replace("\"con_ron_declarations_checked\":256", "\"con_ron_declarations_checked\":1");
     fs::write(&bad_receipt_path, bad_json).expect("write bad receipt");
     let mut bad_args = parsed;
-    bad_args.receipt_path = bad_receipt_path;
+    bad_args.receipt_path = bad_receipt_path.to_string_lossy().into_owned();
     bad_args.out_path = None;
-    let cli_err = run_boundary_audit(&bad_args).expect_err("tampered receipt CLI must fail closed");
+    let cli_err = run_boundary_audit(&noble_os_port::StdHostIoPort::new(), &bad_args).expect_err("tampered receipt CLI must fail closed");
     assert_eq!(cli_err.code, "E_RELEASE_RECEIPT_TAMPERED");
 
     let _ = fs::remove_dir_all(&tmp_dir);

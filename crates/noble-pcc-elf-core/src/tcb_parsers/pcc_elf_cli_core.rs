@@ -6377,20 +6377,30 @@ pub fn verify_rel_elf_full_core(
 pub type RelFullOut = (usize, u64, RelExtractOut);
 
 /// Legacy archived subcommand JSON boolean key tables indexed by [`cli_legacy_bool_keys_tag`].
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const CLI_LEGACY_BOOL_KEYS_0: [&'static str; 1] = ["certified"];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const CLI_LEGACY_BOOL_KEYS_1: [&'static str; 2] = ["passed", "admitted"];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const CLI_LEGACY_BOOL_KEYS_2: [&'static str; 1] = [PCC_CLI_STATUS_VERIFIED];
 pub const CLI_LEGACY_BOOL_KEYS: [&[&str]; 3] = [
-    &["certified"],
-    &["passed", "admitted"],
-    &[PCC_CLI_STATUS_VERIFIED],
+    &CLI_LEGACY_BOOL_KEYS_0,
+    &CLI_LEGACY_BOOL_KEYS_1,
+    &CLI_LEGACY_BOOL_KEYS_2,
 ];
 
 /// Option B compiled-in base closure identifiers and BLAKE3 domain tag.
-pub const OPTB_NBD_CLOSURE_ID: &str = "compiled-in-noble-base-defs/v1";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OPTB_NBD_CLOSURE_ID: &'static str = "compiled-in-noble-base-defs/v1";
 /// Option B compiled-in `StoreWorld` base closure identifier.
-pub const OPTB_SW_CLOSURE_ID: &str = "compiled-in-store-world/v2";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OPTB_SW_CLOSURE_ID: &'static str = "compiled-in-store-world/v2";
 /// Option B base closure BLAKE3 domain tag.
-pub const OPTB_BASE_CLOSURE_DOMAIN: &str = "noble-pcc-optb-base-closure/v2";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OPTB_BASE_CLOSURE_DOMAIN: &'static str = "noble-pcc-optb-base-closure/v2";
 /// Option B `con-ron` verified single-job CLI flags.
-pub const OPTB_CON_RON_VERIFIED_ARGS: [&str; 2] = ["--verified", "--jobs=1"];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OPTB_CON_RON_VERIFIED_ARGS: [&'static str; 2] = ["--verified", "--jobs=1"];
 /// Option B `bwrap` `/proc` + `/dev` + `--size` prefix arguments.
 pub const OPTB_BWRAP_PROC_DEV_ARGS: [&str; 5] = ["--proc", "/proc", "--dev", "/dev", "--size"];
 /// Option B `bwrap` `/tmp` + workdir + base env arguments.

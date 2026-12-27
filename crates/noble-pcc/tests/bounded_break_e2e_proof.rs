@@ -712,9 +712,9 @@ fn bounded_break_lean_preflight_ast_parity_and_toolchain_pin() {
     }
 
     let toolchain =
-        PinnedToolchain::verify(Path::new(DEFAULT_LEAN_BIN), &LeanTrustOptions::default())
+        PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), DEFAULT_LEAN_BIN, &LeanTrustOptions::default())
             .expect("verify pinned Lean 4.35 triple-kernel toolchain");
-    assert!(toolchain.lean_bin().exists());
+    assert!(std::path::Path::new(toolchain.lean_bin()).exists());
 }
 
 struct PrivateTempDir {

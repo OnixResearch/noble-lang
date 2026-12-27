@@ -292,12 +292,12 @@ fn blake3_fast_lean_source_and_extracted_bytes_pinned() {
     assert!(nssa_src.contains("fn noble_blake3_compress("));
 
     // 6. Pinned triple-kernel toolchain verification.
-    let toolchain = PinnedToolchain::verify(Path::new(DEFAULT_LEAN_BIN), &LeanTrustOptions::default())
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), DEFAULT_LEAN_BIN, &LeanTrustOptions::default())
         .expect("verify SHA-256-pinned Lean 4.35 triple-kernel toolchain");
     assert_eq!(toolchain.nanoda_stack_bytes(), RELEASE_NANODA_STACK_BYTES);
-    assert!(toolchain.nanoda_bin().is_file());
-    assert!(toolchain.con_ron_bin().is_file());
-    assert!(toolchain.leanchecker_paranoid_bin().is_file());
+    assert!(std::path::Path::new(toolchain.nanoda_bin()).is_file());
+    assert!(std::path::Path::new(toolchain.con_ron_bin()).is_file());
+    assert!(std::path::Path::new(toolchain.leanchecker_paranoid_bin()).is_file());
 
     // 7. Fail-closed 1-bit tamper control on BLAKE3 digest pin.
     let mut tampered = fast_bytes.clone();

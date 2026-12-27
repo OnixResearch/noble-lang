@@ -1784,17 +1784,17 @@ fn run_live_cnsa2_option_b_certification(
         OPTB_BINDING_DEF_ARTIFACT,
     ];
 
-    let probe_export = elaborate_and_export_in_sandbox(
+    let probe_export = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         policy,
         toolchain,
         spec.lean_module,
         &proof_src,
         &roots,
-        Some(staged_base_dir),
+        Some(staged_base_dir.to_str().unwrap()),
     )
     .expect("probe sandbox elaboration & export for CNSA 2.0 E2E module");
     let probe_verified =
-        verify_option_b_export(probe_export.raw_ndjson(), &binding, &expected_ast, &pinned_base)
+        verify_option_b_export(&noble_os_port::StdHostIoPort::new(), probe_export.raw_ndjson(), &binding, &expected_ast, &pinned_base)
             .expect("verify probe ExportDag + 4-decl consumer binding");
     let exact_ast_blake3 = probe_verified.target_theorem_ast_blake3();
 
@@ -1811,7 +1811,7 @@ fn run_live_cnsa2_option_b_certification(
     let verified_manifest = verify_spec_profile_manifest(&good_manifest, &pubkey, &[])
         .expect("verify signed CNSA 2.0 LMS SpecProfileManifest");
 
-    let receipt = certify_option_b(
+    let receipt = certify_option_b(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         300_000,
         OptionBCertifyRequest {
@@ -1819,7 +1819,7 @@ fn run_live_cnsa2_option_b_certification(
             module_name: spec.lean_module,
             untrusted_lean_source: &proof_src,
             export_roots: &roots,
-            staged_base_olean_dir: Some(staged_base_dir),
+            staged_base_olean_dir: Some(staged_base_dir.to_str().unwrap()),
             binding: &binding,
             expected_theorem_ast: &expected_ast,
             pinned_base: &pinned_base,
@@ -1839,9 +1839,8 @@ fn run_live_cnsa2_option_b_certification(
     assert!(receipt.con_ron_declarations_checked() > 1000);
 
     // Round-trip ReleaseReceipt -> JSON -> UntrustedReceipt::revalidate_against
-    let receipt_json = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
-    let untrusted_receipt: UntrustedReceipt =
-        serde_json::from_str(&receipt_json).expect("decode UntrustedReceipt JSON");
+    let receipt_json = receipt.to_json_string();
+    let untrusted_receipt: UntrustedReceipt = UntrustedReceipt::from_json_str(&receipt_json).expect("decode UntrustedReceipt JSON");
     let expected_claim_id = decode_hex32_exact(receipt.claim_id());
     let validated = untrusted_receipt
         .revalidate_against(
@@ -1896,7 +1895,7 @@ fn run_live_cnsa2_option_b_certification(
     assert!(ledger.proven().preflight_checked);
     assert_eq!(ledger.permitted_axioms().len(), 3);
 
-    let ledger_json = serde_json::to_string_pretty(&ledger).expect("serialize BoundaryAuditLedger");
+    let ledger_json = ledger.to_json_string_pretty();
     let verified_ledger = verify_boundary_ledger_json(&ledger_json)
         .expect("verify_boundary_ledger_json MUST pass on canonical CNSA 2.0 ledger");
     assert_eq!(verified_ledger.ledger_blake3(), ledger.ledger_blake3());
@@ -1926,7 +1925,7 @@ fn run_live_cnsa2_option_b_certification(
     };
     let checker = ReleaseChecker::new(toolchain.clone(), 300_000, None);
     let err_tampered_byte = checker
-        .certify_option_b_export(OptionBExportCertifyRequest {
+        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
             raw_ndjson: probe_export.raw_ndjson(),
             binding: &tampered_byte_binding,
             expected_theorem_ast: &expected_ast,
@@ -1954,7 +1953,7 @@ fn run_live_cnsa2_option_b_certification(
         },
     };
     let err_mismatched_def = checker
-        .certify_option_b_export(OptionBExportCertifyRequest {
+        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
             raw_ndjson: probe_export.raw_ndjson(),
             binding: &mismatched_expected_def_binding,
             expected_theorem_ast: &expected_ast,
@@ -1982,7 +1981,7 @@ fn run_live_cnsa2_option_b_certification(
     );
     let spoofed_art_ndjson = ndjson_str.replace(&real_art_hex, &tampered_art_hex);
     let err_tampered_bytelist = checker
-        .certify_option_b_export(OptionBExportCertifyRequest {
+        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
             raw_ndjson: spoofed_art_ndjson.as_bytes(),
             binding: &tampered_byte_binding,
             expected_theorem_ast: &expected_ast,
@@ -2015,7 +2014,7 @@ fn run_live_cnsa2_option_b_certification(
         spec.max_stack_bytes,
     );
     let err_bad_ast = checker
-        .certify_option_b_export(OptionBExportCertifyRequest {
+        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
             raw_ndjson: probe_export.raw_ndjson(),
             binding: &binding,
             expected_theorem_ast: &expected_ast,
@@ -2043,7 +2042,7 @@ fn cnsa2_e2e_ssa_identity_preflight_and_manifest_negative_controls() {
     let root = repo_root();
     let pinned_base = OptionBPinnedBaseClosure::compiled_in_store_world();
     assert_ne!(pinned_base.closure_blake3(), [0u8; 32]);
-    let toolchain = PinnedToolchain::verify(Path::new(DEFAULT_LEAN_BIN), &LeanTrustOptions::default())
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), DEFAULT_LEAN_BIN, &LeanTrustOptions::default())
         .expect("verify pinned Lean 4.35 triple-kernel toolchain");
 
     for spec in [&MLKEM_SPEC, &MLDSA87_SPEC] {
@@ -2078,7 +2077,7 @@ fn cnsa2_e2e_ssa_identity_preflight_and_manifest_negative_controls() {
             spec.max_stack_bytes,
         );
 
-        let err_wrong_pk = certify_option_b_export(
+        let err_wrong_pk = certify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
             toolchain.clone(),
             60_000,
             OptionBExportCertifyRequest {
@@ -2096,7 +2095,7 @@ fn cnsa2_e2e_ssa_identity_preflight_and_manifest_negative_controls() {
 
         let mut tampered_manifest = manifest;
         tampered_manifest.max_stack_bytes += 64;
-        let err_tampered = certify_option_b_export(
+        let err_tampered = certify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
             toolchain.clone(),
             60_000,
             OptionBExportCertifyRequest {
@@ -2117,11 +2116,11 @@ fn cnsa2_e2e_ssa_identity_preflight_and_manifest_negative_controls() {
 #[test]
 fn live_cnsa2_mlkem1024_and_mldsa87_certify_option_b_boundary_ledger_and_tamper_controls() {
     let base_policy =
-        OptionBSandboxPolicy::default_hardened().expect("default hardened Option B sandbox policy");
+        OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new()).expect("default hardened Option B sandbox policy");
     let policy = base_policy
         .with_quotas(600, 16 * 1024 * 1024 * 1024, 600_000, 128 * 1024 * 1024)
         .expect("hardened Option B quotas for CNSA 2.0 E2E proofs");
-    let toolchain = PinnedToolchain::verify(Path::new(DEFAULT_LEAN_BIN), &LeanTrustOptions::default())
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), DEFAULT_LEAN_BIN, &LeanTrustOptions::default())
         .expect("verify pinned Lean 4.35 triple-kernel toolchain");
 
     let root = repo_root();

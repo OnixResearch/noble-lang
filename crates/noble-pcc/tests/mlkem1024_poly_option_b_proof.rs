@@ -1647,7 +1647,7 @@ fn mlkem1024_poly_ssa_identity_preflight_and_consumer_binding() {
     assert_ne!(pinned_base.closure_blake3(), [0u8; 32]);
 
     let expected_ast = expected_mlkem_poly_sw_pcc_sound_ast();
-    let toolchain = PinnedToolchain::verify(Path::new(DEFAULT_LEAN_BIN), &LeanTrustOptions::default())
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), DEFAULT_LEAN_BIN, &LeanTrustOptions::default())
         .expect("verify pinned Lean 4.35 triple-kernel toolchain");
 
     // Fast fail-closed negative controls via public `certify_option_b_export` façade.
@@ -1664,7 +1664,7 @@ fn mlkem1024_poly_ssa_identity_preflight_and_consumer_binding() {
         MLKEM1024_POLY_MAX_STACK_BYTES,
     );
 
-    let err_wrong_pk = certify_option_b_export(
+    let err_wrong_pk = certify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         60_000,
         OptionBExportCertifyRequest {
@@ -1682,7 +1682,7 @@ fn mlkem1024_poly_ssa_identity_preflight_and_consumer_binding() {
 
     let mut tampered_manifest = manifest.clone();
     tampered_manifest.max_stack_bytes = 2048;
-    let err_tampered = certify_option_b_export(
+    let err_tampered = certify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         60_000,
         OptionBExportCertifyRequest {
@@ -1705,7 +1705,7 @@ fn mlkem1024_poly_ssa_identity_preflight_and_consumer_binding() {
         "{\"ie\":0,\"sort\":0}\n",
         "{\"def\":{\"name\":2,\"levelParams\":[],\"type\":0,\"value\":0,\"hints\":\"opaque\",\"safety\":\"safe\",\"all\":[2]}}\n"
     );
-    let err_injected = certify_option_b_export(
+    let err_injected = certify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         toolchain,
         60_000,
         OptionBExportCertifyRequest {
@@ -1726,11 +1726,11 @@ fn mlkem1024_poly_ssa_identity_preflight_and_consumer_binding() {
 #[ignore = "requires live Linux bubblewrap + prlimit + seccomp + pinned Lean 4.35 triple-kernel toolchain"]
 fn live_mlkem1024_poly_certify_option_b_facade_boundary_ledger_and_negative_controls() {
     let base_policy =
-        OptionBSandboxPolicy::default_hardened().expect("default hardened Option B sandbox policy");
+        OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new()).expect("default hardened Option B sandbox policy");
     let policy = base_policy
         .with_quotas(600, 16 * 1024 * 1024 * 1024, 600_000, 128 * 1024 * 1024)
         .expect("hardened Option B quotas for 4,644 B ML-KEM-1024 Poly proof");
-    let toolchain = PinnedToolchain::verify(Path::new(DEFAULT_LEAN_BIN), &LeanTrustOptions::default())
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), DEFAULT_LEAN_BIN, &LeanTrustOptions::default())
         .expect("verify pinned Lean 4.35 triple-kernel toolchain");
 
     let root = repo_root();
@@ -1807,17 +1807,17 @@ fn live_mlkem1024_poly_certify_option_b_facade_boundary_ledger_and_negative_cont
 
     // Probe sandbox export once to compute the exact consumer-pinned target_theorem_ast_blake3
     // that the frozen LMS SpecProfileManifest signs over.
-    let probe_export = elaborate_and_export_in_sandbox(
+    let probe_export = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "NobleMlKem1024PolyFullByteProof",
         &proof_src,
         &roots,
-        Some(staged_base.path()),
+        Some(staged_base.path().to_str().unwrap()),
     )
     .expect("probe sandbox elaboration & export for NobleMlKem1024PolyFullByteProof");
     let probe_verified =
-        verify_option_b_export(probe_export.raw_ndjson(), &binding, &expected_ast, &pinned_base)
+        verify_option_b_export(&noble_os_port::StdHostIoPort::new(), probe_export.raw_ndjson(), &binding, &expected_ast, &pinned_base)
             .expect("verify probe ExportDag + 4-decl P1-3/P2-2 binding");
     let exact_ast_blake3 = probe_verified.target_theorem_ast_blake3();
 
@@ -1836,7 +1836,7 @@ fn live_mlkem1024_poly_certify_option_b_facade_boundary_ledger_and_negative_cont
         .expect("good LMS SpecProfileManifest MUST verify");
 
     // 2. Live end-to-end admission through top-level public `certify_option_b` façade!
-    let receipt = certify_option_b(
+    let receipt = certify_option_b(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         300_000,
         OptionBCertifyRequest {
@@ -1844,7 +1844,7 @@ fn live_mlkem1024_poly_certify_option_b_facade_boundary_ledger_and_negative_cont
             module_name: "NobleMlKem1024PolyFullByteProof",
             untrusted_lean_source: &proof_src,
             export_roots: &roots,
-            staged_base_olean_dir: Some(staged_base.path()),
+            staged_base_olean_dir: Some(staged_base.path().to_str().unwrap()),
             binding: &binding,
             expected_theorem_ast: &expected_ast,
             pinned_base: &pinned_base,
@@ -1872,9 +1872,8 @@ fn live_mlkem1024_poly_certify_option_b_facade_boundary_ledger_and_negative_cont
 
     // 3. Round-trip ReleaseReceipt -> JSON -> UntrustedReceipt::revalidate_against
     //    (positive pass + 1-byte tamper negative control).
-    let receipt_json = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
-    let untrusted_receipt: UntrustedReceipt =
-        serde_json::from_str(&receipt_json).expect("decode UntrustedReceipt JSON");
+    let receipt_json = receipt.to_json_string();
+    let untrusted_receipt: UntrustedReceipt = UntrustedReceipt::from_json_str(&receipt_json).expect("decode UntrustedReceipt JSON");
     let expected_claim_id = decode_hex32_exact(receipt.claim_id());
     let validated = untrusted_receipt
         .revalidate_against(
@@ -1957,7 +1956,7 @@ fn live_mlkem1024_poly_certify_option_b_facade_boundary_ledger_and_negative_cont
         Some(verified_manifest.manifest_blake3_hex())
     );
 
-    let ledger_json = serde_json::to_string_pretty(&ledger).expect("serialize BoundaryAuditLedger");
+    let ledger_json = ledger.to_json_string_pretty();
     let verified_ledger = verify_boundary_ledger_json(&ledger_json)
         .expect("serialized BoundaryAuditLedger MUST verify round-trip");
     assert_eq!(verified_ledger.schema(), BOUNDARY_LEDGER_SCHEMA);
@@ -1985,7 +1984,7 @@ fn live_mlkem1024_poly_certify_option_b_facade_boundary_ledger_and_negative_cont
     );
     let checker = ReleaseChecker::new(toolchain, 300_000, None);
     let err_bad_ast = checker
-        .certify_option_b_export(OptionBExportCertifyRequest {
+        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
             raw_ndjson: probe_export.raw_ndjson(),
             binding: &binding,
             expected_theorem_ast: &expected_ast,
@@ -2023,12 +2022,12 @@ fn live_mlkem1024_poly_certify_option_b_facade_boundary_ledger_and_negative_cont
         expected_defs: binding.expected_defs.clone(),
     };
     let err_injected = checker
-        .certify_option_b(OptionBCertifyRequest {
+        .certify_option_b(&noble_os_port::StdHostIoPort::new(), OptionBCertifyRequest {
             sandbox_policy: &policy,
             module_name: "OptBMlKemPolyInjectedMod",
             untrusted_lean_source: &injected_src,
             export_roots: &injected_roots,
-            staged_base_olean_dir: Some(staged_base.path()),
+            staged_base_olean_dir: Some(staged_base.path().to_str().unwrap()),
             binding: &injected_binding,
             expected_theorem_ast: &expected_ast,
             pinned_base: &pinned_base,
@@ -2106,12 +2105,12 @@ end NobleMlKem1024PolyFullByteProof
         OPTB_BINDING_DEF_ARTIFACT,
     ];
     let err_vacuous = checker
-        .certify_option_b(OptionBCertifyRequest {
+        .certify_option_b(&noble_os_port::StdHostIoPort::new(), OptionBCertifyRequest {
             sandbox_policy: &policy,
             module_name: "OptBMlKemPolyVacuousPreMod",
             untrusted_lean_source: &vacuous_entry_src,
             export_roots: &vacuous_roots,
-            staged_base_olean_dir: Some(staged_base.path()),
+            staged_base_olean_dir: Some(staged_base.path().to_str().unwrap()),
             binding: &vacuous_strict_pre_binding,
             expected_theorem_ast: &expected_ast,
             pinned_base: &pinned_base,
@@ -2146,7 +2145,7 @@ end NobleMlKem1024PolyFullByteProof
         ),
     };
     let err_swapped = checker
-        .certify_option_b_export(OptionBExportCertifyRequest {
+        .certify_option_b_export(&noble_os_port::StdHostIoPort::new(), OptionBExportCertifyRequest {
             raw_ndjson: probe_export.raw_ndjson(),
             binding: &swapped_prog_binding,
             expected_theorem_ast: &expected_ast,

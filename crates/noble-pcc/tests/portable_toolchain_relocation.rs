@@ -166,11 +166,12 @@ fn portable_toolchain_relocation_positive_and_fail_closed_negatives() {
     let tc_env = ToolchainSearchEnv {
         toolchain_dir: std::env::var_os(NOBLE_TOOLCHAIN_DIR_ENV)
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from),
+            .map(|v| v.to_string_lossy().into_owned()),
         path_dirs: std::env::var_os("PATH")
             .map(|v| {
                 std::env::split_paths(&v)
                     .filter(|d| !d.as_os_str().is_empty())
+                    .map(|d| d.to_string_lossy().into_owned())
                     .collect()
             })
             .unwrap_or_default(),
@@ -178,12 +179,12 @@ fn portable_toolchain_relocation_positive_and_fail_closed_negatives() {
     let strict = LeanTrustOptions::default();
 
     // 1. POSITIVE: relocated private 0o755 dir outside /nix/store/ MUST pass strict BLAKE3 + PinnedRelease custody.
-    let resolved_lean = resolve_default_lean_bin(&tc_env);
-    assert_eq!(resolved_lean, bin_dir.join("lean"));
+    let resolved_lean = resolve_default_lean_bin(&noble_os_port::StdHostIoPort::new(), &tc_env);
+    assert_eq!(Path::new(&resolved_lean), bin_dir.join("lean"));
     assert!(
-        !resolved_lean.to_string_lossy().starts_with("/nix/store/"),
+        !resolved_lean.starts_with("/nix/store/"),
         "relocated lean must live outside /nix/store/: {}",
-        resolved_lean.display()
+        resolved_lean
     );
 
     // Explicitly verify hash_file_blake3_hex against all 7 compiled-in BLAKE3 pins.
@@ -197,16 +198,16 @@ fn portable_toolchain_relocation_positive_and_fail_closed_negatives() {
         (bin_dir.join("leanchecker-paranoid"), PINNED_LEANCHECKER_PARANOID_435_BLAKE3),
     ] {
         assert_eq!(
-            hash_file_blake3_hex(&rel_path).expect("hash_file_blake3_hex"),
+            hash_file_blake3_hex(&noble_os_port::StdHostIoPort::new(), rel_path.to_str().unwrap()).expect("hash_file_blake3_hex"),
             expected_b3,
             "BLAKE3 pin mismatch for {}",
             rel_path.display()
         );
     }
 
-    let tc_raw = resolve_and_verify_lean_toolchain_with_env(&resolved_lean, &strict, &tc_env)
+    let tc_raw = resolve_and_verify_lean_toolchain_with_env(&noble_os_port::StdHostIoPort::new(), &resolved_lean, &strict, &tc_env)
         .expect("relocated pinned Lean 4.35 toolchain MUST pass strict BLAKE3 + hygiene");
-    assert_eq!(tc_raw.lean_bin, bin_dir.join("lean"));
+    assert_eq!(Path::new(&tc_raw.lean_bin), bin_dir.join("lean"));
     assert_eq!(tc_raw.lean_binary_blake3, PINNED_LEAN_435_BINARY_BLAKE3);
     assert_eq!(tc_raw.libleanshared_blake3, PINNED_LIBLEANSHARED_435_BLAKE3);
     assert_eq!(tc_raw.libinit_shared_blake3, PINNED_LIBINIT_SHARED_435_BLAKE3);
@@ -215,18 +216,18 @@ fn portable_toolchain_relocation_positive_and_fail_closed_negatives() {
     assert_eq!(tc_raw.libinit_shared_sha256, PINNED_LIBINIT_SHARED_435_SHA256);
     assert!(tc_raw.nix_store_anchored, "hygienic relocated pinned toolchain must satisfy strict anchor check");
 
-    let ind = resolve_and_verify_independent_kernel_tools_with_env(&tc_raw.lean_bin, &strict, &tc_env)
+    let ind = resolve_and_verify_independent_kernel_tools_with_env(&noble_os_port::StdHostIoPort::new(), &tc_raw.lean_bin, &strict, &tc_env)
         .expect("relocated independent kernel tools MUST pass strict BLAKE3 + hygiene");
-    assert_eq!(ind.leanexport_bin, bin_dir.join("leanexport"));
+    assert_eq!(Path::new(&ind.leanexport_bin), bin_dir.join("leanexport"));
     assert_eq!(ind.leanexport_blake3, PINNED_LEANEXPORT_435_BLAKE3);
     assert_eq!(ind.leanexport_sha256, PINNED_LEANEXPORT_435_SHA256);
-    assert_eq!(ind.nanoda_bin, bin_dir.join("nanoda_bin"));
+    assert_eq!(Path::new(&ind.nanoda_bin), bin_dir.join("nanoda_bin"));
     assert_eq!(ind.nanoda_blake3, PINNED_NANODA_435_BLAKE3);
     assert_eq!(ind.nanoda_sha256, PINNED_NANODA_435_SHA256);
-    assert_eq!(ind.con_ron_bin, bin_dir.join("con-ron"));
+    assert_eq!(Path::new(&ind.con_ron_bin), bin_dir.join("con-ron"));
     assert_eq!(ind.con_ron_blake3, PINNED_CON_RON_435_BLAKE3);
     assert_eq!(ind.con_ron_sha256, PINNED_CON_RON_435_SHA256);
-    assert_eq!(ind.leanchecker_paranoid_bin, bin_dir.join("leanchecker-paranoid"));
+    assert_eq!(Path::new(&ind.leanchecker_paranoid_bin), bin_dir.join("leanchecker-paranoid"));
     assert_eq!(
         ind.leanchecker_paranoid_blake3,
         PINNED_LEANCHECKER_PARANOID_435_BLAKE3
@@ -236,9 +237,9 @@ fn portable_toolchain_relocation_positive_and_fail_closed_negatives() {
         PINNED_LEANCHECKER_PARANOID_435_SHA256
     );
 
-    let pinned = PinnedToolchain::verify_default(&strict, &tc_env)
+    let pinned = PinnedToolchain::verify_default(&noble_os_port::StdHostIoPort::new(), &strict, &tc_env)
         .expect("PinnedToolchain::verify_default MUST succeed on relocated NOBLE_TOOLCHAIN_DIR");
-    assert_eq!(pinned.lean_bin(), bin_dir.join("lean"));
+    assert_eq!(Path::new(pinned.lean_bin()), bin_dir.join("lean"));
     assert_eq!(pinned.lean_binary_blake3(), PINNED_LEAN_435_BINARY_BLAKE3);
     assert_eq!(pinned.libleanshared_blake3(), PINNED_LIBLEANSHARED_435_BLAKE3);
     assert_eq!(pinned.libinit_shared_blake3(), PINNED_LIBINIT_SHARED_435_BLAKE3);
@@ -257,11 +258,11 @@ fn portable_toolchain_relocation_positive_and_fail_closed_negatives() {
         PINNED_LEANCHECKER_PARANOID_435_SHA256
     );
 
-    match PinnedToolchain::classify_with_env(Path::new(DEFAULT_LEAN_BIN), &strict, &tc_env)
+    match PinnedToolchain::classify_with_env(&noble_os_port::StdHostIoPort::new(), DEFAULT_LEAN_BIN, &strict, &tc_env)
         .expect("classify via NOBLE_TOOLCHAIN_DIR MUST succeed")
     {
         CustodyMode::PinnedRelease(mode_tc) => {
-            assert_eq!(mode_tc.lean_bin(), bin_dir.join("lean"));
+            assert_eq!(Path::new(mode_tc.lean_bin()), bin_dir.join("lean"));
             assert_eq!(mode_tc.lean_binary_blake3(), PINNED_LEAN_435_BINARY_BLAKE3);
             assert_eq!(
                 LEGACY_DUAL_KERNEL_TRUST_MODEL,
@@ -279,11 +280,11 @@ fn portable_toolchain_relocation_positive_and_fail_closed_negatives() {
 
     // 2. NEGATIVE 1: 1-bit tampered binary/lib in relocated dir MUST fail closed via BLAKE3 check!
     flip_one_bit(&src_root.join("bin").join("lean"), &bin_dir.join("lean"), 0o555);
-    let tamper_lean = resolve_and_verify_lean_toolchain_with_env(&resolved_lean, &strict, &tc_env)
+    let tamper_lean = resolve_and_verify_lean_toolchain_with_env(&noble_os_port::StdHostIoPort::new(), &resolved_lean, &strict, &tc_env)
         .expect_err("1-bit tampered lean binary MUST fail closed");
     assert_eq!(tamper_lean.code, "E_PCC_LEAN_BINARY_MISMATCH");
     assert!(tamper_lean.message.contains("BLAKE3"), "expected BLAKE3 error: {}", tamper_lean.message);
-    let tamper_custody = PinnedToolchain::verify_default(&strict, &tc_env)
+    let tamper_custody = PinnedToolchain::verify_default(&noble_os_port::StdHostIoPort::new(), &strict, &tc_env)
         .expect_err("PinnedToolchain::verify_default MUST reject 1-bit tampered lean");
     assert_eq!(tamper_custody.code, "E_RELEASE_TOOLCHAIN_VERIFY_FAILED");
     stage_file(&src_root.join("bin").join("lean"), &bin_dir.join("lean"), 0o555);
@@ -294,7 +295,7 @@ fn portable_toolchain_relocation_positive_and_fail_closed_negatives() {
             &bin_dir.join(tool_name),
             0o555,
         );
-        let tamper_tool = PinnedToolchain::verify_default(&strict, &tc_env)
+        let tamper_tool = PinnedToolchain::verify_default(&noble_os_port::StdHostIoPort::new(), &strict, &tc_env)
             .expect_err("1-bit tampered independent tool MUST fail closed");
         assert_eq!(tamper_tool.code, "E_RELEASE_INDEPENDENT_TOOLS_FAILED");
         assert!(
@@ -315,7 +316,7 @@ fn portable_toolchain_relocation_positive_and_fail_closed_negatives() {
         &lib_lean_dir.join("libleanshared.so"),
         0o444,
     );
-    let tamper_lib = resolve_and_verify_lean_toolchain_with_env(&resolved_lean, &strict, &tc_env)
+    let tamper_lib = resolve_and_verify_lean_toolchain_with_env(&noble_os_port::StdHostIoPort::new(), &resolved_lean, &strict, &tc_env)
         .expect_err("1-bit tampered libleanshared.so MUST fail closed");
     assert_eq!(tamper_lib.code, "E_PCC_LIBLEANSHARED_MISMATCH");
     assert!(tamper_lib.message.contains("BLAKE3"), "expected BLAKE3 error: {}", tamper_lib.message);
@@ -330,7 +331,7 @@ fn portable_toolchain_relocation_positive_and_fail_closed_negatives() {
         &lib_lean_dir.join("libInit_shared.so"),
         0o444,
     );
-    let tamper_init = resolve_and_verify_lean_toolchain_with_env(&resolved_lean, &strict, &tc_env)
+    let tamper_init = resolve_and_verify_lean_toolchain_with_env(&noble_os_port::StdHostIoPort::new(), &resolved_lean, &strict, &tc_env)
         .expect_err("1-bit tampered libInit_shared.so MUST fail closed");
     assert_eq!(tamper_init.code, "E_PCC_LIBINIT_SHARED_MISMATCH");
     assert!(tamper_init.message.contains("BLAKE3"), "expected BLAKE3 error: {}", tamper_init.message);
@@ -352,10 +353,10 @@ fn portable_toolchain_relocation_positive_and_fail_closed_negatives() {
             ..LeanTrustOptions::default()
         },
     ] {
-        let denied = PinnedToolchain::verify_default(&custom_trust, &tc_env)
+        let denied = PinnedToolchain::verify_default(&noble_os_port::StdHostIoPort::new(), &custom_trust, &tc_env)
             .expect_err("custom BLAKE3 override MUST fail release custody");
         assert_eq!(denied.code, "E_RELEASE_UNPINNED_TOOLCHAIN");
-        match PinnedToolchain::classify_with_env(&resolved_lean, &custom_trust, &tc_env)
+        match PinnedToolchain::classify_with_env(&noble_os_port::StdHostIoPort::new(), &resolved_lean, &custom_trust, &tc_env)
             .expect("classify with matching custom BLAKE3 override")
         {
             CustodyMode::DevUnpinned { reason, .. } => {
@@ -371,16 +372,16 @@ fn portable_toolchain_relocation_positive_and_fail_closed_negatives() {
     #[cfg(unix)]
     {
         set_mode(&reloc_root, 0o777);
-        let ww_err = resolve_and_verify_lean_toolchain_with_env(&resolved_lean, &strict, &tc_env)
+        let ww_err = resolve_and_verify_lean_toolchain_with_env(&noble_os_port::StdHostIoPort::new(), &resolved_lean, &strict, &tc_env)
             .expect_err("world-writable 0o777 relocated toolchain root MUST fail closed");
         assert_eq!(ww_err.code, "E_PCC_LEAN_UNANCHORED_PATH");
-        let ww_custody = PinnedToolchain::verify_default(&strict, &tc_env)
+        let ww_custody = PinnedToolchain::verify_default(&noble_os_port::StdHostIoPort::new(), &strict, &tc_env)
             .expect_err("PinnedToolchain MUST reject 0o777 relocated dir");
         assert_eq!(ww_custody.code, "E_RELEASE_TOOLCHAIN_VERIFY_FAILED");
         set_mode(&reloc_root, 0o755);
 
         set_mode(&bin_dir, 0o775);
-        let gw_err = resolve_and_verify_lean_toolchain_with_env(&resolved_lean, &strict, &tc_env)
+        let gw_err = resolve_and_verify_lean_toolchain_with_env(&noble_os_port::StdHostIoPort::new(), &resolved_lean, &strict, &tc_env)
             .expect_err("group-writable 0o775 bin dir MUST fail closed");
         assert_eq!(gw_err.code, "E_PCC_LEAN_UNANCHORED_PATH");
         set_mode(&bin_dir, 0o755);
@@ -393,7 +394,7 @@ fn portable_toolchain_relocation_positive_and_fail_closed_negatives() {
             &so_path,
         )
         .expect("symlink libleanshared.so");
-        let sym_err = resolve_and_verify_lean_toolchain_with_env(&resolved_lean, &strict, &tc_env)
+        let sym_err = resolve_and_verify_lean_toolchain_with_env(&noble_os_port::StdHostIoPort::new(), &resolved_lean, &strict, &tc_env)
             .expect_err("symlinked libleanshared.so in relocated dir MUST fail closed");
         assert_eq!(sym_err.code, "E_PCC_LEAN_UNANCHORED_PATH");
     }

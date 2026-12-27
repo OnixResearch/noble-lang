@@ -1435,7 +1435,10 @@ fn main() {
         noble_lower::propagate_hash::run_propagate_hash_cli(&args[3..]);
         return;
     }
-    if try_dispatch_pcc_cli(&args) {
+    if let Some(code) = try_dispatch_pcc_cli(&noble_os_port::StdHostIoPort::new(), &args) {
+        if code != 0 {
+            std::process::exit(code);
+        }
         return;
     }
     if args.get(1).map(String::as_str) == Some("compile-store-world-superopt") {

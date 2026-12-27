@@ -547,19 +547,19 @@ fn fips_acvp_streaming_live_option_b_sandbox_and_triple_kernel_replay() {
     assert_eq!(pf1, pf2, "Option B preflight report must be deterministic");
 
     // 2. Verify SHA-256-pinned Lean 4.35 triple-kernel toolchain.
-    let toolchain = PinnedToolchain::verify(Path::new(DEFAULT_LEAN_BIN), &LeanTrustOptions::default())
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), DEFAULT_LEAN_BIN, &LeanTrustOptions::default())
         .expect("verify pinned Lean 4.35 triple-kernel toolchain");
     assert_eq!(toolchain.nanoda_stack_bytes(), RELEASE_NANODA_STACK_BYTES);
-    assert!(toolchain.nanoda_bin().is_file());
-    assert!(toolchain.con_ron_bin().is_file());
-    assert!(toolchain.leanchecker_paranoid_bin().is_file());
+    assert!(std::path::Path::new(toolchain.nanoda_bin()).is_file());
+    assert!(std::path::Path::new(toolchain.con_ron_bin()).is_file());
+    assert!(std::path::Path::new(toolchain.leanchecker_paranoid_bin()).is_file());
 
     // 3. Stage `NobleBaseDefs` minimal base closure (zero stray .oleans in repo).
-    let staged_nbd = VerifiedBaseOleanStage::load_or_build(
+    let staged_nbd = VerifiedBaseOleanStage::load_or_build(&noble_os_port::StdHostIoPort::new(), 
         &toolchain,
-        &proof_dir,
+        proof_dir.to_str().unwrap(),
         BaseOleanClosure::NobleBaseDefs,
-        BaseOleanCachePolicy::CustomCacheRoot(cache_root()),
+        BaseOleanCachePolicy::CustomCacheRoot(cache_root().to_string_lossy().into_owned()),
     )
     .expect("load or build NobleBaseDefs verified base olean stage");
 
@@ -614,7 +614,7 @@ fn fips_acvp_streaming_live_option_b_sandbox_and_triple_kernel_replay() {
     let full_src = format!("{lean_src}{}", render_binding_suffix(&binding, &kat_bundle));
 
     // 5. Hardened OS-sandboxed `bwrap` + `prlimit` + cBPF seccomp elaboration & NDJSON export.
-    let policy = OptionBSandboxPolicy::default_hardened().expect("default hardened policy");
+    let policy = OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new()).expect("default hardened policy");
 
     let mut export_roots: Vec<&str> = NOBLE_BASE_DEFS_EXPORT_ROOTS.to_vec();
     export_roots.extend_from_slice(REQUIRED_THEOREMS);
@@ -629,7 +629,7 @@ fn fips_acvp_streaming_live_option_b_sandbox_and_triple_kernel_replay() {
     ]);
 
     let t_sandbox = Instant::now();
-    let sealed = elaborate_and_export_in_sandbox_sealed(
+    let sealed = elaborate_and_export_in_sandbox_sealed(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "NobleFipsAcvpCodecSem",
@@ -642,7 +642,7 @@ fn fips_acvp_streaming_live_option_b_sandbox_and_triple_kernel_replay() {
 
     // 6. Consumer `ExportDag` AST + `NobleBaseDefs` pinned-closure audit.
     let pinned_nbd = OptionBPinnedBaseClosure::compiled_in_noble_base_defs();
-    let verified = verify_option_b_export_file(
+    let verified = verify_option_b_export_file(&noble_os_port::StdHostIoPort::new(), 
         sealed.sealed_export(),
         &binding,
         &expected_prop,
@@ -653,7 +653,7 @@ fn fips_acvp_streaming_live_option_b_sandbox_and_triple_kernel_replay() {
     // 7. Live parallel triple-kernel replay (`nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` +
     //    `leanchecker-paranoid --fresh --from-export --verbose`).
     let t_replay = Instant::now();
-    let verdict = replay_option_b_export_triple_kernel_with_jobs(
+    let verdict = replay_option_b_export_triple_kernel_with_jobs(&noble_os_port::StdHostIoPort::new(), 
         &verified,
         &toolchain,
         120_000,

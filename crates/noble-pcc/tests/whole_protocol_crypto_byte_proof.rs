@@ -228,12 +228,12 @@ fn streaming_loop_and_whole_protocol_lean_proofs_pinned() {
     // 3. Pinned triple-kernel toolchain verification (8 MiB nanoda stack invariant)
     assert_eq!(RELEASE_NANODA_STACK_BYTES, 8_388_608);
     let toolchain =
-        PinnedToolchain::verify(Path::new(DEFAULT_LEAN_BIN), &LeanTrustOptions::default())
+        PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), DEFAULT_LEAN_BIN, &LeanTrustOptions::default())
             .expect("verify SHA-256-pinned Lean 4.35 triple-kernel toolchain");
     assert_eq!(toolchain.nanoda_stack_bytes(), RELEASE_NANODA_STACK_BYTES);
-    assert!(toolchain.nanoda_bin().is_file());
-    assert!(toolchain.con_ron_bin().is_file());
-    assert!(toolchain.leanchecker_paranoid_bin().is_file());
+    assert!(std::path::Path::new(toolchain.nanoda_bin()).is_file());
+    assert!(std::path::Path::new(toolchain.con_ron_bin()).is_file());
+    assert!(std::path::Path::new(toolchain.leanchecker_paranoid_bin()).is_file());
 
     println!(
         "PASS: pinned NobleStreamingLoopSem.lean ({} B) + NobleWholeProtocolCryptoByteProof.lean ({} B); \

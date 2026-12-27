@@ -9,7 +9,7 @@ use noble_pcc::pcc_elf::LeanTrustOptions;
 use noble_pcc::release::custody::PinnedToolchain;
 use noble_pcc::release::option_b_sandbox::{
     compute_pinned_base_decl_digest, elaborate_and_export_in_sandbox_sealed,
-    verify_option_b_export, verify_option_b_export_reader, OptionBExpectedDef,
+    verify_option_b_export, verify_option_b_export_bytes_bounded, OptionBExpectedDef,
     OptionBExpectedDefValue, OptionBExprAst, OptionBPinnedBaseClosure, OptionBSandboxPolicy,
     OptionBTargetBinding, MAX_OPTB_NDJSON_LINE_BYTES, OPTB_BINDING_DEF_ABI_ID,
     OPTB_BINDING_DEF_ARTIFACT, OPTB_BINDING_DEF_CANDIDATE_SSA, OPTB_BINDING_DEF_CONTRACT_ID,
@@ -76,7 +76,7 @@ fn pinned_toolchain_if_available() -> Option<PinnedToolchain> {
     if !lean_bin.exists() || !Path::new("/run/current-system/sw/bin/bwrap").exists() {
         return None;
     }
-    PinnedToolchain::verify(lean_bin, &LeanTrustOptions::default()).ok()
+    PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), lean_bin.to_str().unwrap(), &LeanTrustOptions::default()).ok()
 }
 
 #[test]
@@ -91,7 +91,7 @@ fn streaming_ndjson_rejects_duplicate_keys_top_and_nested() {
         ("nested ie.const dup", "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n{\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}\n{\"ie\":0,\"const\":{\"name\":1,\"us\":[],\"us\":[]}}\n"),
     ];
     for (label, payload) in cases {
-        let err = verify_option_b_export(payload.as_bytes(), &f.binding, &f.expected_prop, &pinned_base)
+        let err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), payload.as_bytes(), &f.binding, &f.expected_prop, &pinned_base)
             .expect_err("duplicate key payload must fail closed");
         assert_eq!(err.code, "E_OPTB_EXPORT_INVALID", "{label}: {err:?}");
         assert!(
@@ -115,7 +115,7 @@ fn streaming_ndjson_rejects_forged_propext_false() {
         "{\"inductive\":{\"types\":[{\"name\":1,\"type\":0,\"levelParams\":[],\"all\":[1]}],\"ctors\":[],\"recs\":[]}}\n",
         "{\"axiom\":{\"name\":2,\"type\":1,\"levelParams\":[]}}\n",
     );
-    let err = verify_option_b_export(forged.as_bytes(), &f.binding, &f.expected_prop, &pinned_base)
+    let err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), forged.as_bytes(), &f.binding, &f.expected_prop, &pinned_base)
         .expect_err("forged `axiom propext : False` must fail closed");
     assert_eq!(err.code, "E_OPTB_UNPINNED_BASE_DECL", "got {err:?}");
     assert!(
@@ -140,7 +140,7 @@ fn streaming_ndjson_rejects_non_object_trailing_garbage_bad_escapes_and_oversize
         ("trailing comma", b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"},}}\n"),
     ];
     for (label, payload) in cases {
-        let err = verify_option_b_export(payload, &f.binding, &f.expected_prop, &pinned_base)
+        let err = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), payload, &f.binding, &f.expected_prop, &pinned_base)
             .expect_err("malformed payload must fail closed");
         assert_eq!(err.code, "E_OPTB_EXPORT_INVALID", "{label}: {err:?}");
     }
@@ -172,8 +172,12 @@ fn streaming_ndjson_rejects_non_object_trailing_garbage_bad_escapes_and_oversize
         }
     }
     let oversize = MAX_OPTB_NDJSON_LINE_BYTES + 128;
-    let err = verify_option_b_export_reader(
-        OversizedLineReader { emitted: 0, target: oversize },
+    let mut reader = OversizedLineReader { emitted: 0, target: oversize };
+    let mut raw_oversize = Vec::new();
+    reader.read_to_end(&mut raw_oversize).expect("read oversized");
+    let err = verify_option_b_export_bytes_bounded(
+        &noble_os_port::StdHostIoPort::new(),
+        &raw_oversize,
         oversize + 1024,
         &f.binding,
         &f.expected_prop,
@@ -285,9 +289,9 @@ fn streaming_ndjson_real_export_axiom_merkle_parity_and_sealed_file() {
         ssa = hex32(&f.candidate_ssa_blake3),
         art = hex32(&f.artifact_blake3),
     );
-    let policy = OptionBSandboxPolicy::default_hardened().expect("default hardened policy");
+    let policy = OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new()).expect("default hardened policy");
     let roots = ["stream_uses_axioms", "stream_quot_sound", "stream_choice_use"];
-    let sealed_sandbox = elaborate_and_export_in_sandbox_sealed(
+    let sealed_sandbox = elaborate_and_export_in_sandbox_sealed(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "NobleStreamMerkleParity",
@@ -297,15 +301,13 @@ fn streaming_ndjson_real_export_axiom_merkle_parity_and_sealed_file() {
     )
     .expect("sealed sandbox elaboration + export must pass");
 
+    let io = noble_os_port::StdHostIoPort::new();
     assert!(sealed_sandbox.byte_len() > 0);
-    assert!(sealed_sandbox.sealed_export().path_verified().is_ok());
+    assert!(sealed_sandbox.sealed_export().path_verified(&io).is_ok());
 
-    let mut raw_real = Vec::new();
-    sealed_sandbox
+    let raw_real = sealed_sandbox
         .sealed_export()
-        .open_verified()
-        .expect("open sealed export")
-        .read_to_end(&mut raw_real)
+        .read_verified(&io)
         .expect("read sealed export");
     assert_eq!(
         sealed_sandbox.export_blake3(),
@@ -344,7 +346,7 @@ fn streaming_ndjson_large_stream_bounded_rss_under_256_mib() {
     // generator into `verify_option_b_export_reader` (zero in-memory raw Vec<u8> copy).
     // Pass 1 ingests, hashes, and slabs all 2,000,000 expressions before checking required base decls.
     const EXTRA_EXPRS: u64 = 2_000_000;
-    let stream = LargeSyntheticNdjsonStream {
+    let mut stream = LargeSyntheticNdjsonStream {
         prefix,
         prefix_off: 0,
         next_ie: 2,
@@ -354,9 +356,12 @@ fn streaming_ndjson_large_stream_bounded_rss_under_256_mib() {
         suffix,
         suffix_off: 0,
     };
+    let mut raw_stream = Vec::new();
+    stream.read_to_end(&mut raw_stream).expect("read stream");
 
-    let err = verify_option_b_export_reader(
-        stream,
+    let err = verify_option_b_export_bytes_bounded(
+        &noble_os_port::StdHostIoPort::new(),
+        &raw_stream,
         256 * 1024 * 1024,
         &f.binding,
         &f.expected_prop,

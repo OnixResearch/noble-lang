@@ -651,16 +651,16 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
         DNS_GATE_BYTES.len()
     );
 
-    let toolchain = PinnedToolchain::verify(lean_bin, &LeanTrustOptions::default())
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), lean_bin.to_str().unwrap(), &LeanTrustOptions::default())
         .expect("verify pinned Lean 4.35 triple-kernel toolchain");
-    let policy = OptionBSandboxPolicy::default_hardened().expect("default hardened sandbox policy");
+    let policy = OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new()).expect("default hardened sandbox policy");
 
     // 1. Stage NobleBaseDefs.olean + compile NobleReflectiveExecCertSem.olean in a private ephemeral dir.
-    let staged_nbd = VerifiedBaseOleanStage::load_or_build(
+    let staged_nbd = VerifiedBaseOleanStage::load_or_build(&noble_os_port::StdHostIoPort::new(), 
         &toolchain,
-        &proof_dir,
+        proof_dir.to_str().unwrap(),
         BaseOleanClosure::NobleBaseDefs,
-        BaseOleanCachePolicy::CustomCacheRoot(cache_root()),
+        BaseOleanCachePolicy::CustomCacheRoot(cache_root().to_string_lossy().into_owned()),
     )
     .expect("stage NobleBaseDefs.olean");
 
@@ -674,7 +674,7 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
     )));
     fs::create_dir_all(&stage_tmp.0).expect("create temp stage dir");
     fs::copy(
-        staged_nbd.path().join("NobleBaseDefs.olean"),
+        Path::new(staged_nbd.path()).join("NobleBaseDefs.olean"),
         stage_tmp.0.join("NobleBaseDefs.olean"),
     )
     .expect("copy NobleBaseDefs.olean");
@@ -723,18 +723,18 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
     ]);
 
     let t_elab = Instant::now();
-    let cand_export = elaborate_and_export_in_sandbox_sealed(
+    let cand_export = elaborate_and_export_in_sandbox_sealed(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "NobleReflectiveParseByteProof",
         &full_src,
         &export_roots,
-        Some(&stage_tmp.0),
+        Some(stage_tmp.0.to_str().unwrap()),
     )
     .expect("sandbox elaborate + export NobleReflectiveParseByteProof");
     let elab_ms = t_elab.elapsed().as_millis();
 
-    let verified_export = verify_option_b_export_file(
+    let verified_export = verify_option_b_export_file(&noble_os_port::StdHostIoPort::new(), 
         cand_export.sealed_export(),
         &binding,
         &expected_ast,
@@ -756,7 +756,7 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
     );
 
     let t_replay = Instant::now();
-    let verdict = replay_option_b_export_triple_kernel(&verified_export, &toolchain, 60_000)
+    let verdict = replay_option_b_export_triple_kernel(&noble_os_port::StdHostIoPort::new(), &verified_export, &toolchain, 60_000)
         .expect("live triple-kernel replay MUST pass");
     let replay_ms = t_replay.elapsed().as_millis();
 
@@ -788,7 +788,7 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
         "the generic export route MUST NOT carry consumer statement authority"
     );
 
-    let receipt_public = certify_option_b(
+    let receipt_public = certify_option_b(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         60_000,
         OptionBCertifyRequest {
@@ -796,7 +796,7 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
             module_name: "NobleReflectiveParseByteProof",
             untrusted_lean_source: &full_src,
             export_roots: &export_roots,
-            staged_base_olean_dir: Some(&stage_tmp.0),
+            staged_base_olean_dir: Some(stage_tmp.0.to_str().unwrap()),
             binding: &binding,
             expected_theorem_ast: &expected_ast,
             pinned_base: &pinned_nbd,
@@ -808,8 +808,8 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
     .expect("public certify_option_b for HTTP/1.1 gate MUST pass");
     assert_eq!(receipt_public.receipt_blake3(), receipt_fast.receipt_blake3());
 
-    let rjson = serde_json::to_string(&receipt_public).expect("serialize HTTP/1.1 receipt");
-    let untrusted_r: UntrustedReceipt = serde_json::from_str(&rjson).expect("parse receipt");
+    let rjson = receipt_public.to_json_string();
+    let untrusted_r: UntrustedReceipt = UntrustedReceipt::from_json_str(&rjson).expect("parse receipt");
     let reval = untrusted_r
         .revalidate_against(
             &ReleasePolicy::pinned_435_legacy_compat(),
@@ -829,7 +829,7 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
         pinned_nbd.closure_blake3(),
         verified_export.target_theorem_ast_blake3(),
     );
-    let dns_receipt = certify_option_b(
+    let dns_receipt = certify_option_b(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         60_000,
         OptionBCertifyRequest {
@@ -837,7 +837,7 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
             module_name: "NobleReflectiveParseByteProof",
             untrusted_lean_source: &dns_full_src,
             export_roots: &export_roots,
-            staged_base_olean_dir: Some(&stage_tmp.0),
+            staged_base_olean_dir: Some(stage_tmp.0.to_str().unwrap()),
             binding: &dns_binding,
             expected_theorem_ast: &expected_ast,
             pinned_base: &pinned_nbd,
@@ -847,8 +847,8 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
         },
     )
     .expect("public certify_option_b for DNS gate MUST pass");
-    let dns_rjson = serde_json::to_string(&dns_receipt).expect("serialize DNS receipt");
-    let dns_untrusted_r: UntrustedReceipt = serde_json::from_str(&dns_rjson).expect("parse DNS receipt");
+    let dns_rjson = dns_receipt.to_json_string();
+    let dns_untrusted_r: UntrustedReceipt = UntrustedReceipt::from_json_str(&dns_rjson).expect("parse DNS receipt");
     let dns_reval = dns_untrusted_r
         .revalidate_against(
             &ReleasePolicy::pinned_435_legacy_compat(),
@@ -881,13 +881,13 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
         ),
         render_binding_defs(&binding)
     );
-    let err_http1 = elaborate_and_export_in_sandbox_sealed(
+    let err_http1 = elaborate_and_export_in_sandbox_sealed(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "NobleReflectiveParseByteProof",
         &tampered_http1,
         &export_roots,
-        Some(&stage_tmp.0),
+        Some(stage_tmp.0.to_str().unwrap()),
     )
     .expect_err("1-bit HTTP/1.1 opcode tamper MUST fail reflective rfl in sandbox");
     assert!(!err_http1.code.is_empty());
@@ -901,13 +901,13 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
         ),
         render_binding_defs(&binding)
     );
-    let err_dns = elaborate_and_export_in_sandbox_sealed(
+    let err_dns = elaborate_and_export_in_sandbox_sealed(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "NobleReflectiveParseByteProof",
         &tampered_dns,
         &export_roots,
-        Some(&stage_tmp.0),
+        Some(stage_tmp.0.to_str().unwrap()),
     )
     .expect_err("1-bit DNS opcode tamper MUST fail reflective rfl in sandbox");
     assert!(!err_dns.code.is_empty());
@@ -918,7 +918,7 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
         expected_blake3: [0xABu8; 32],
         expected_len: HTTP1_GATE_BYTES.len(),
     };
-    let err_b3 = verify_option_b_export_file(
+    let err_b3 = verify_option_b_export_file(&noble_os_port::StdHostIoPort::new(), 
         cand_export.sealed_export(),
         &bad_binding,
         &expected_ast,
@@ -928,7 +928,7 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
     assert!(!err_b3.code.is_empty());
 
     // The superseded weak target MUST no longer discharge the strengthened claim.
-    let err_weak = verify_option_b_export_file(
+    let err_weak = verify_option_b_export_file(&noble_os_port::StdHostIoPort::new(), 
         cand_export.sealed_export(),
         &binding,
         &old_weak_parse_gates_ast(),
@@ -941,7 +941,7 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
     );
 
     // Omitting the instruction-derived constant-time obligation MUST fail.
-    let err_no_ct = verify_option_b_export_file(
+    let err_no_ct = verify_option_b_export_file(&noble_os_port::StdHostIoPort::new(), 
         cand_export.sealed_export(),
         &binding,
         &no_ct_parse_gates_ast(),
@@ -956,7 +956,7 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
         OptionBExpectedDefValue::ExactDefValueAst(expected_gate_trace_fn_ast(
             &HTTP1_TAIL_PCS_TAMPERED,
         ));
-    let err_trace = verify_option_b_export_file(
+    let err_trace = verify_option_b_export_file(&noble_os_port::StdHostIoPort::new(), 
         cand_export.sealed_export(),
         &bad_trace_binding,
         &expected_ast,

@@ -157,13 +157,12 @@ fn load_store_world_stage(toolchain: &PinnedToolchain) -> VerifiedBaseOleanStage
         })
         .join("noble-pcc")
         .join("base-oleans");
-    VerifiedBaseOleanStage::load_or_build(
+    VerifiedBaseOleanStage::load_or_build(&noble_os_port::StdHostIoPort::new(), 
         toolchain,
-        &proof_dir,
+        proof_dir.to_str().unwrap(),
         BaseOleanClosure::StoreWorldRfc8439,
         BaseOleanCachePolicy::PrebuiltOrCacheRoot {
-            prebuilt_root,
-            cache_root,
+            prebuilt_root: prebuilt_root.map(|p| p.to_string_lossy().into_owned()), cache_root: cache_root.to_string_lossy().into_owned(),
         },
     )
     .expect("load or build StoreWorldRfc8439 base olean stage")
@@ -1160,12 +1159,12 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
     //      `nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` +
     //      `leanchecker-paranoid --fresh`) on the EXACT `noble-lower` bytes!
     // ========================================================================
-    let sandbox_policy = OptionBSandboxPolicy::default_hardened()
+    let sandbox_policy = OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new())
         .expect("default hardened sandbox policy")
         .with_quotas(180, 8 * 1024 * 1024 * 1024, 180_000, 128 * 1024 * 1024)
         .expect("quotas");
-    let toolchain = PinnedToolchain::verify(
-        Path::new(DEFAULT_LEAN_BIN),
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), 
+        DEFAULT_LEAN_BIN,
         &LeanTrustOptions::default(),
     )
     .expect("verify pinned Lean 4.35 triple-kernel toolchain");
@@ -1414,7 +1413,7 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
         &graph,
     )
     .expect("build consumer linked Option B obligation");
-    let probe_export = elaborate_and_export_in_sandbox(
+    let probe_export = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &sandbox_policy,
         &toolchain,
         "E2EConnectedRfc1071",
@@ -1423,7 +1422,7 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
         Some(staged_base.path()),
     )
     .expect("elaborate linked Option B proof inside sandbox");
-    let probe_verified = verify_option_b_export(
+    let probe_verified = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         probe_export.raw_ndjson(),
         built.binding(),
         built.expected_theorem_ast(),
@@ -1442,7 +1441,7 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
         max_stack,
     );
 
-    let receipt = certify_linked_option_b_from_ssa(
+    let receipt = certify_linked_option_b_from_ssa(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         180_000,
         OptionBConsumerSsaCertifyRequest {
@@ -1472,9 +1471,8 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
     assert!(receipt.con_ron_declarations_checked() > 1000);
 
     // Revalidate receipt via ReleasePolicy::pinned_435_legacy_compat()
-    let receipt_json = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
-    let untrusted_rcpt: UntrustedReceipt =
-        serde_json::from_str(&receipt_json).expect("deserialize UntrustedReceipt");
+    let receipt_json = receipt.to_json_string();
+    let untrusted_rcpt: UntrustedReceipt = UntrustedReceipt::from_json_str(&receipt_json).expect("deserialize UntrustedReceipt");
     let claim_id = decode_hex_32(receipt.claim_id());
     let revalidated = untrusted_rcpt
         .revalidate_against(&ReleasePolicy::pinned_435_legacy_compat(), graph.linked_image_blake3(), claim_id)
@@ -1636,7 +1634,7 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
         "1-bit tampered artifact must fail UntrustedReceipt::revalidate_against"
     );
     let tampered_src = render_lean(&tampered_img, target_off);
-    let err_tamper = certify_linked_option_b_from_ssa(
+    let err_tamper = certify_linked_option_b_from_ssa(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         180_000,
         OptionBConsumerSsaCertifyRequest {
@@ -1739,7 +1737,7 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
         "NobleMemSem.MemRange",
         "NobleMemSem.Mem",
     ];
-    let forged_export = elaborate_and_export_in_sandbox(
+    let forged_export = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &sandbox_policy,
         &toolchain,
         "E2EConnectedForgedOff",
@@ -1776,7 +1774,7 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
             OptionBExprAst::Const("Bool.false".to_string()),
         ],
     );
-    let err_forged_off = verify_option_b_export(
+    let err_forged_off = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         forged_export.raw_ndjson(),
         &forged_binding,
         &forged_stmt,

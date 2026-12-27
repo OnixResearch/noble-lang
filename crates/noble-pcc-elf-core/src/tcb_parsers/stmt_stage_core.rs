@@ -34,11 +34,11 @@
 use vstd::prelude::*;
 
 use crate::blake3_core::Blake3CoreHasher;
-pub use crate::optb_stmt_core::{validate_option_b_theorem_shape, CoreOptionBTheoremShape};
 use crate::optb_stmt_core::{
     validate_consumer_statement_binding, validate_optb_dag_acyclic, CoreProgBindingMode,
     CoreStatementBindingInput, OptBStmtCoreError,
 };
+pub use crate::optb_stmt_core::{validate_option_b_theorem_shape, CoreOptionBTheoremShape};
 use crate::option_b_base_stage_core::{
     verify_base_stage_policy_witness, BASE_STAGE_DIR_MODE, BASE_STAGE_FILE_MODE,
     BASE_STAGE_LEAN_PATH_ENTRIES, BASE_STAGE_MAX_MODULES, BASE_STAGE_OUT_OLEAN_IDX,
@@ -96,6 +96,7 @@ pub const BASE_OLEAN_MANIFEST_SCHEMA: &'static str = "noble-optb-base-olean-stag
 pub const BASE_OLEAN_MANIFEST_SCHEMA_V2: &'static str = "noble-optb-base-olean-stage-manifest/v2";
 
 /// Canonical manifest filename inside a base `.olean` stage directory.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const BASE_OLEAN_MANIFEST_FILE: &'static str = "base-oleans-manifest.json";
 
 /// Environment variable pointing to a prebuilt base `.olean` stage directory.
@@ -273,6 +274,7 @@ pub const BASE_OLEAN_MANIFEST_SCHEMA_V2_BYTES: [u8; 39] = [
 ];
 
 /// Canonical module list for `StoreWorldRfc8439` (first 10 are `StoreWorld`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const STAGE_RFC8439_MODULES: [&'static str; 11] = [
     "NobleMemSem",
     "X86_64MemSem",
@@ -288,6 +290,7 @@ pub const STAGE_RFC8439_MODULES: [&'static str; 11] = [
 ];
 
 /// Canonical module list for `StoreWorld`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const STAGE_STORE_WORLD_MODULES: [&'static str; 10] = [
     "NobleMemSem",
     "X86_64MemSem",
@@ -302,19 +305,28 @@ pub const STAGE_STORE_WORLD_MODULES: [&'static str; 10] = [
 ];
 
 /// Canonical module list for `NobleBaseDefs`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const STAGE_BASE_DEFS_MODULES: [&'static str; 1] = ["NobleBaseDefs"];
 
-const STAGE_WAVE_0: [&'static str; 1] = ["NobleMemSem"];
-const STAGE_WAVE_1: [&'static str; 1] = ["X86_64MemSem"];
-const STAGE_WAVE_2: [&'static str; 1] = ["X86_64LoopInv"];
-const STAGE_WAVE_3: [&'static str; 3] = ["X86_64Avx2Sem", "X86_64Fnv1aSem", "X86_64CksumSem"];
-const STAGE_WAVE_4: [&'static str; 2] = ["X86_64MemEqSem", "X86_64RespIndexSem"];
-const STAGE_WAVE_5: [&'static str; 1] = ["X86_64CallLinkSem"];
-const STAGE_WAVE_6: [&'static str; 1] = ["X86_64StoreWorldSem"];
-const STAGE_WAVE_7: [&'static str; 1] = ["NobleRfc8439Sem"];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const STAGE_WAVE_0: [&'static str; 1] = ["NobleMemSem"];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const STAGE_WAVE_1: [&'static str; 1] = ["X86_64MemSem"];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const STAGE_WAVE_2: [&'static str; 1] = ["X86_64LoopInv"];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const STAGE_WAVE_3: [&'static str; 3] = ["X86_64Avx2Sem", "X86_64Fnv1aSem", "X86_64CksumSem"];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const STAGE_WAVE_4: [&'static str; 2] = ["X86_64MemEqSem", "X86_64RespIndexSem"];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const STAGE_WAVE_5: [&'static str; 1] = ["X86_64CallLinkSem"];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const STAGE_WAVE_6: [&'static str; 1] = ["X86_64StoreWorldSem"];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const STAGE_WAVE_7: [&'static str; 1] = ["NobleRfc8439Sem"];
 
 /// Parallel compile waves for `StoreWorld`.
-pub const STAGE_STORE_WORLD_WAVES: [&'static [&'static str]; 7] = [
+pub const STAGE_STORE_WORLD_WAVES: [&[&str]; 7] = [
     &STAGE_WAVE_0,
     &STAGE_WAVE_1,
     &STAGE_WAVE_2,
@@ -325,7 +337,7 @@ pub const STAGE_STORE_WORLD_WAVES: [&'static [&'static str]; 7] = [
 ];
 
 /// Parallel compile waves for `StoreWorldRfc8439`.
-pub const STAGE_RFC8439_WAVES: [&'static [&'static str]; 8] = [
+pub const STAGE_RFC8439_WAVES: [&[&str]; 8] = [
     &STAGE_WAVE_0,
     &STAGE_WAVE_1,
     &STAGE_WAVE_2,
@@ -337,7 +349,7 @@ pub const STAGE_RFC8439_WAVES: [&'static [&'static str]; 8] = [
 ];
 
 /// Parallel compile waves for `NobleBaseDefs`.
-pub const STAGE_BASE_DEFS_WAVES: [&'static [&'static str]; 1] = [&STAGE_BASE_DEFS_MODULES];
+pub const STAGE_BASE_DEFS_WAVES: [&[&str]; 1] = [&STAGE_BASE_DEFS_MODULES];
 
 // Lean AST symbol IDs (`0..=99`) for `StmtAstOp::Const(u8)`
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -636,7 +648,9 @@ impl StmtStageCoreError {
             StmtStageCoreError::ExtraFileForbidden => "E_OPTB_BASE_STAGE_EXTRA_FILE",
             StmtStageCoreError::MissingRequiredFile => "E_OPTB_BASE_STAGE_MISSING_FILE",
             StmtStageCoreError::UnsupportedBreakIf => "E_OPTB_UNSUPPORTED_BREAK_IF_IN_BASE_SW",
-            StmtStageCoreError::SourceClosureMismatch => "E_OPTB_BASE_STAGE_SOURCE_CLOSURE_MISMATCH",
+            StmtStageCoreError::SourceClosureMismatch => {
+                "E_OPTB_BASE_STAGE_SOURCE_CLOSURE_MISMATCH"
+            }
             StmtStageCoreError::InvalidEntryPre => "E_OPTB_INVALID_ENTRY_PRE",
         }
     }
@@ -2307,7 +2321,11 @@ proof fn lemma_none_propagates(ops: Seq<StmtAstOp>, k: int)
             Err(e) => e == StmtStageCoreError::AstBufferTooSmall,
         },
 ))]
-fn push_op(out: &mut [StmtAstOp], pos: &mut usize, op: StmtAstOp) -> Result<(), StmtStageCoreError> {
+fn push_op(
+    out: &mut [StmtAstOp],
+    pos: &mut usize,
+    op: StmtAstOp,
+) -> Result<(), StmtStageCoreError> {
     if *pos >= out.len() {
         return Err(StmtStageCoreError::AstBufferTooSmall);
     }
@@ -2497,7 +2515,11 @@ fn push_mr_list(out: &mut [StmtAstOp], pos: &mut usize) -> Result<(), StmtStageC
     push_slice(
         out,
         pos,
-        &[StmtAstOp::Sym(SYM_LIST), StmtAstOp::Sym(SYM_MEM_RANGE), StmtAstOp::App(1u8)],
+        &[
+            StmtAstOp::Sym(SYM_LIST),
+            StmtAstOp::Sym(SYM_MEM_RANGE),
+            StmtAstOp::App(1u8),
+        ],
     )
 }
 
@@ -2813,7 +2835,11 @@ fn emit_sw_exec_and_mem_ops(
     if let Err(e) = push_slice(
         out,
         pos,
-        &[StmtAstOp::Slot(0u8), StmtAstOp::BVar(2u64 + d), StmtAstOp::BVar(1u64 + d)],
+        &[
+            StmtAstOp::Slot(0u8),
+            StmtAstOp::BVar(2u64 + d),
+            StmtAstOp::BVar(1u64 + d),
+        ],
     ) {
         return Err(e);
     }
@@ -3132,7 +3158,11 @@ fn push_ueq(
     } else if let Err(e) = push_slice(
         out,
         pos,
-        &[StmtAstOp::Sym(SYM_LIST_NIL), StmtAstOp::Sym(SYM_LINK_ENTRY), StmtAstOp::App(1u8)],
+        &[
+            StmtAstOp::Sym(SYM_LIST_NIL),
+            StmtAstOp::Sym(SYM_LINK_ENTRY),
+            StmtAstOp::App(1u8),
+        ],
     ) {
         return Err(e);
     }
@@ -3249,7 +3279,6 @@ pub fn emit_sw_prog_eq_companion_ops(out: &mut [StmtAstOp]) -> Result<usize, Stm
     Ok(pos)
 }
 
-
 /// Emit the exact Verus-verified [`StmtAstOp`] sequence for `build_store_world_nonvacuous_companion_ast`.
 ///
 /// Dynamic strings: `[entry_pre_def]` (`0`).
@@ -3298,7 +3327,6 @@ pub fn emit_sw_nonvacuous_companion_ops(
     Ok(pos)
 }
 
-
 /// Emit the exact Verus-verified [`StmtAstOp`] sequence for behavioral-spec equivalence (`ueq`).
 ///
 /// Dynamic strings: `[prog_def, spec_def]` (`0..=1`). Dynamic AST slots: `[_, links_list]` (`1`).
@@ -3321,7 +3349,6 @@ pub fn emit_sw_spec_eq_ops(out: &mut [StmtAstOp]) -> Result<usize, StmtStageCore
     Ok(pos)
 }
 
-
 /// Emit the exact Verus-verified [`StmtAstOp`] sequence for a built-in linked callee definition
 /// gated by [`VerifiedLinkedCalleeStmtWitness`].
 ///
@@ -3340,13 +3367,37 @@ pub fn emit_builtin_callee_ops(
 ) -> Result<usize, StmtStageCoreError> {
     let tag = witness.callee_kind_tag();
     let (ct, ex, pk, sd, is_k1) = if tag == STMT_CALLEE_KIND_FNV1A_HASH_U8 {
-        (SYM_FNV1A_CONTRACT, SYM_FNV1A_EXEC, SYM_FNV1A_PEAK, SYM_FNV1A_SOUND, false)
+        (
+            SYM_FNV1A_CONTRACT,
+            SYM_FNV1A_EXEC,
+            SYM_FNV1A_PEAK,
+            SYM_FNV1A_SOUND,
+            false,
+        )
     } else if tag == STMT_CALLEE_KIND_RFC1071_CKSUM_U8 {
-        (SYM_CKSUM_CONTRACT, SYM_CKSUM_EXEC, SYM_CKSUM_PEAK, SYM_CKSUM_SOUND, false)
+        (
+            SYM_CKSUM_CONTRACT,
+            SYM_CKSUM_EXEC,
+            SYM_CKSUM_PEAK,
+            SYM_CKSUM_SOUND,
+            false,
+        )
     } else if tag == STMT_CALLEE_KIND_BYTES_EQ_AVX512 {
-        (SYM_BYTESEQ_CONTRACT, SYM_BYTESEQ_EXEC, SYM_BYTESEQ_PEAK, SYM_BYTESEQ_SOUND, false)
+        (
+            SYM_BYTESEQ_CONTRACT,
+            SYM_BYTESEQ_EXEC,
+            SYM_BYTESEQ_PEAK,
+            SYM_BYTESEQ_SOUND,
+            false,
+        )
     } else if tag == STMT_CALLEE_KIND_RESP_INDEX_LF_AVX512 {
-        (SYM_RESPINDEX_CONTRACT, SYM_RESPINDEX_EXEC, SYM_RESPINDEX_PEAK, SYM_RESPINDEX_SOUND, false)
+        (
+            SYM_RESPINDEX_CONTRACT,
+            SYM_RESPINDEX_EXEC,
+            SYM_RESPINDEX_PEAK,
+            SYM_RESPINDEX_SOUND,
+            false,
+        )
     } else if tag == STMT_CALLEE_KIND_RESP_CTRL_SCAN_AVX2 {
         (SYM_K1_CONTRACT, SYM_K1_EXEC, SYM_K1_PEAK, 0u8, true)
     } else {
@@ -3402,7 +3453,6 @@ pub fn emit_builtin_callee_ops(
     Ok(pos)
 }
 
-
 /// Emit the exact Verus-verified [`StmtAstOp`] sequence for `RespCtrlScanAvx2`'s companion
 /// `CalleeSound` theorem.
 ///
@@ -3443,7 +3493,6 @@ pub fn emit_k1_sound_companion_ops(out: &mut [StmtAstOp]) -> Result<usize, StmtS
     }
     Ok(pos)
 }
-
 
 /// Resolve a Lean AST constant symbol ID (`0..=99`) to its exact qualified constant name.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -3751,8 +3800,8 @@ const MOD_X86_MEMEQ: [u8; 20] = [
 ];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const MOD_X86_RESP: [u8; 24] = [
-    88u8, 56u8, 54u8, 95u8, 54u8, 52u8, 82u8, 101u8, 115u8, 112u8, 73u8, 110u8, 100u8, 101u8, 120u8,
-    83u8, 101u8, 109u8, 46u8, 111u8, 108u8, 101u8, 97u8, 110u8,
+    88u8, 56u8, 54u8, 95u8, 54u8, 52u8, 82u8, 101u8, 115u8, 112u8, 73u8, 110u8, 100u8, 101u8,
+    120u8, 83u8, 101u8, 109u8, 46u8, 111u8, 108u8, 101u8, 97u8, 110u8,
 ];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const MOD_X86_CALL: [u8; 23] = [
@@ -3761,8 +3810,8 @@ const MOD_X86_CALL: [u8; 23] = [
 ];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const MOD_X86_SW: [u8; 25] = [
-    88u8, 56u8, 54u8, 95u8, 54u8, 52u8, 83u8, 116u8, 111u8, 114u8, 101u8, 87u8, 111u8, 114u8, 108u8,
-    100u8, 83u8, 101u8, 109u8, 46u8, 111u8, 108u8, 101u8, 97u8, 110u8,
+    88u8, 56u8, 54u8, 95u8, 54u8, 52u8, 83u8, 116u8, 111u8, 114u8, 101u8, 87u8, 111u8, 114u8,
+    108u8, 100u8, 83u8, 101u8, 109u8, 46u8, 111u8, 108u8, 101u8, 97u8, 110u8,
 ];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const MOD_RFC8439: [u8; 21] = [
@@ -4232,7 +4281,14 @@ pub fn parse_and_verify_base_olean_manifest_json(
     closure_tag: u8,
     expected_lean_sha: &[u8],
     expected_liblean_sha: &[u8],
-) -> Result<(VerifiedBaseOleanManifestWitness, [(usize, usize); 16], [(usize, usize); 16]), StmtStageCoreError> {
+) -> Result<
+    (
+        VerifiedBaseOleanManifestWitness,
+        [(usize, usize); 16],
+        [(usize, usize); 16],
+    ),
+    StmtStageCoreError,
+> {
     let expected_closure_bytes = closure_pinned_bytes_by_tag(closure_tag);
     let expected_closure_hex = encode_hex32_lower(&expected_closure_bytes);
     let expected_cache_key_raw = compute_base_olean_stage_cache_key_nostd(
@@ -4280,12 +4336,18 @@ pub fn parse_and_verify_base_olean_manifest_json(
     let (s3, e3) = str_spans[3];
     let (s4, e4) = str_spans[4];
     let (s5, e5) = str_spans[5];
-    if s0 > e0 || e0 > json.len()
-        || s1 > e1 || e1 > json.len()
-        || s2 > e2 || e2 > json.len()
-        || s3 > e3 || e3 > json.len()
-        || s4 > e4 || e4 > json.len()
-        || s5 > e5 || e5 > json.len()
+    if s0 > e0
+        || e0 > json.len()
+        || s1 > e1
+        || e1 > json.len()
+        || s2 > e2
+        || e2 > json.len()
+        || s3 > e3
+        || e3 > json.len()
+        || s4 > e4
+        || e4 > json.len()
+        || s5 > e5
+        || e5 > json.len()
     {
         return Err(StmtStageCoreError::InvalidManifestSchema);
     }
@@ -4495,7 +4557,8 @@ pub fn encode_base_olean_manifest_v2_json(
         return Err(StmtStageCoreError::ModuleCountMismatch);
     }
     let closure_hex = encode_hex32_lower(&closure_pinned_bytes_by_tag(closure_tag));
-    let cache_key_raw = compute_base_olean_stage_cache_key_nostd(lean_sha, liblean_sha, &closure_hex);
+    let cache_key_raw =
+        compute_base_olean_stage_cache_key_nostd(lean_sha, liblean_sha, &closure_hex);
     let cache_key = encode_hex32_lower(&cache_key_raw);
     let mut h = BaseOleanManifestDigestHasher::new();
     h.update_cstr(&BASE_OLEAN_MANIFEST_SCHEMA_V2_BYTES);
@@ -4547,7 +4610,13 @@ pub fn encode_base_olean_manifest_v2_json(
     if let Err(e) = put_bytes(out, &mut pos, &[123u8]) {
         return Err(e);
     }
-    if let Err(e) = put_json_kv_str(out, &mut pos, &MKEY_SCHEMA, &BASE_OLEAN_MANIFEST_SCHEMA_V2_BYTES, true) {
+    if let Err(e) = put_json_kv_str(
+        out,
+        &mut pos,
+        &MKEY_SCHEMA,
+        &BASE_OLEAN_MANIFEST_SCHEMA_V2_BYTES,
+        true,
+    ) {
         return Err(e);
     }
     if let Err(e) = put_json_kv_str(out, &mut pos, &MKEY_CACHE_KEY, &cache_key, true) {
@@ -4562,10 +4631,24 @@ pub fn encode_base_olean_manifest_v2_json(
     if let Err(e) = put_json_kv_str(out, &mut pos, &MKEY_BASE_CLOSURE, &closure_hex, true) {
         return Err(e);
     }
-    if let Err(e) = put_mod_map_json(out, &mut pos, &MKEY_OLEAN_SHA, closure_tag, mod_cnt, mod_sha_hex) {
+    if let Err(e) = put_mod_map_json(
+        out,
+        &mut pos,
+        &MKEY_OLEAN_SHA,
+        closure_tag,
+        mod_cnt,
+        mod_sha_hex,
+    ) {
         return Err(e);
     }
-    if let Err(e) = put_mod_map_json(out, &mut pos, &MKEY_OLEAN_B3, closure_tag, mod_cnt, mod_b3_hex) {
+    if let Err(e) = put_mod_map_json(
+        out,
+        &mut pos,
+        &MKEY_OLEAN_B3,
+        closure_tag,
+        mod_cnt,
+        mod_b3_hex,
+    ) {
         return Err(e);
     }
     if let Err(e) = put_json_kv_str(out, &mut pos, &MKEY_MANIFEST_B3, &m_hex, false) {
@@ -4737,7 +4820,6 @@ pub fn emit_sw_prog_ops(
     }
     Ok(pos)
 }
-
 
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
@@ -5043,7 +5125,11 @@ fn push_table_list(
     if let Err(e) = push_slice(
         out,
         pos,
-        &[StmtAstOp::Sym(SYM_LIST_NIL), StmtAstOp::Sym(SYM_TABLE_EXTENT_SPEC), StmtAstOp::App(1u8)],
+        &[
+            StmtAstOp::Sym(SYM_LIST_NIL),
+            StmtAstOp::Sym(SYM_TABLE_EXTENT_SPEC),
+            StmtAstOp::App(1u8),
+        ],
     ) {
         return Err(e);
     }
@@ -5116,7 +5202,6 @@ pub fn emit_sw_entry_pre_ops(
     Ok(pos)
 }
 
-
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const fn mem_region_sym_id(rc: MemRegionClass) -> u8 {
     match rc {
@@ -5188,7 +5273,12 @@ pub fn emit_sw_stmt_ctrl_ops(
         push_slice(
             out,
             &mut pos,
-            &[StmtAstOp::Sym(101u8), StmtAstOp::Nat(a), StmtAstOp::Nat(b), StmtAstOp::App(2u8)],
+            &[
+                StmtAstOp::Sym(101u8),
+                StmtAstOp::Nat(a),
+                StmtAstOp::Nat(b),
+                StmtAstOp::App(2u8),
+            ],
         )
     } else if tag == 2u8 {
         push_slice(
@@ -5425,7 +5515,11 @@ pub fn emit_sw_stmt_call_ops(
     if let Err(e) = push_slice(
         out,
         &mut pos,
-        &[StmtAstOp::Sym(SYM_LIST_NIL), StmtAstOp::Sym(SYM_NAT), StmtAstOp::App(1u8)],
+        &[
+            StmtAstOp::Sym(SYM_LIST_NIL),
+            StmtAstOp::Sym(SYM_NAT),
+            StmtAstOp::App(1u8),
+        ],
     ) {
         return Err(e);
     }

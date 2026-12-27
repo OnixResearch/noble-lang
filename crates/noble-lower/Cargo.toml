@@ -27,6 +27,7 @@ noble-verify-core = { path = "../noble-verify-core" }
 noble-verify-ext = { path = "../noble-verify-ext" }
 noble-store-core = { path = "../noble-store-core" }
 noble-pcc = { path = "../noble-pcc" }
+noble-os-port = { path = "../noble-os-port" }
 noble-pcc-core = { path = "../noble-pcc-core" }
 noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
 noble-verified-cores = { path = "../noble-verified-cores" }

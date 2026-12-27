@@ -541,19 +541,19 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
         return;
     }
 
-    let toolchain = PinnedToolchain::verify(lean_bin, &LeanTrustOptions::default())
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), lean_bin.to_str().unwrap(), &LeanTrustOptions::default())
         .expect("verify pinned Lean 4.35 triple-kernel toolchain");
     let proof_dir = repo_root().join("verification/gpu-lower/proofs");
-    let staged_nbd = VerifiedBaseOleanStage::load_or_build(
+    let staged_nbd = VerifiedBaseOleanStage::load_or_build(&noble_os_port::StdHostIoPort::new(), 
         &toolchain,
-        &proof_dir,
+        proof_dir.to_str().unwrap(),
         BaseOleanClosure::NobleBaseDefs,
-        BaseOleanCachePolicy::CustomCacheRoot(cache_root()),
+        BaseOleanCachePolicy::CustomCacheRoot(cache_root().to_string_lossy().into_owned()),
     )
     .expect("stage NobleBaseDefs verified base oleans");
 
     // Hardened bwrap + prlimit + cBPF seccomp policy with 180s CPU/wall headroom for full 7-round proof.
-    let policy = OptionBSandboxPolicy::default_hardened()
+    let policy = OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new())
         .expect("default hardened sandbox policy")
         .with_quotas(180, 8 * 1024 * 1024 * 1024, 180_000, 128 * 1024 * 1024)
         .expect("valid hardened sandbox quotas");
@@ -645,7 +645,7 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
 
     // 2. Live sandboxed elaboration + export inside bwrap + prlimit + cBPF seccomp.
     let t_elab = Instant::now();
-    let sandbox_export = elaborate_and_export_in_sandbox_sealed(
+    let sandbox_export = elaborate_and_export_in_sandbox_sealed(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "Aarch64Blake3ByteProof",
@@ -657,7 +657,7 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
     let elab_ms = t_elab.elapsed().as_millis();
 
     // 3. Exact ExportDag AST + ByteListMatchingBlake3 + NobleBaseDefs closure verification.
-    let verified = verify_option_b_export_file(
+    let verified = verify_option_b_export_file(&noble_os_port::StdHostIoPort::new(), 
         sandbox_export.sealed_export(),
         &binding,
         &expected_ast,
@@ -687,7 +687,7 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
         expected_blake3: bad_blake3,
         expected_len: AARCH64_BLAKE3_BYTES.len(),
     };
-    let bad_err = verify_option_b_export_file(
+    let bad_err = verify_option_b_export_file(&noble_os_port::StdHostIoPort::new(), 
         sandbox_export.sealed_export(),
         &bad_binding,
         &expected_ast,
@@ -698,7 +698,7 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
 
     // The superseded weak target (length + prescribed three-event trace) MUST NOT discharge the
     // strengthened claim.
-    let weak_err = verify_option_b_export_file(
+    let weak_err = verify_option_b_export_file(&noble_os_port::StdHostIoPort::new(), 
         sandbox_export.sealed_export(),
         &binding,
         &old_weak_aarch64_cert_ast(),
@@ -711,7 +711,7 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
     );
 
     // Omitting the instruction-derived constant-time obligation MUST fail.
-    let no_ct_err = verify_option_b_export_file(
+    let no_ct_err = verify_option_b_export_file(&noble_os_port::StdHostIoPort::new(), 
         sandbox_export.sealed_export(),
         &binding,
         &no_ct_aarch64_cert_ast(),
@@ -724,7 +724,7 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
     let mut bad_stack_binding = binding.clone();
     bad_stack_binding.expected_defs[2].expected =
         OptionBExpectedDefValue::ExactDefValueAst(nat_lit(1));
-    let stack_err = verify_option_b_export_file(
+    let stack_err = verify_option_b_export_file(&noble_os_port::StdHostIoPort::new(), 
         sandbox_export.sealed_export(),
         &bad_stack_binding,
         &expected_ast,
@@ -738,7 +738,7 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
 
     // 4. Live triple-kernel independent replay: nanoda_bin (8 MiB) + con-ron --jobs=1 + leanchecker-paranoid!
     let t_replay = Instant::now();
-    let verdict = replay_option_b_export_triple_kernel_with_jobs(
+    let verdict = replay_option_b_export_triple_kernel_with_jobs(&noble_os_port::StdHostIoPort::new(), 
         &verified,
         &toolchain,
         180_000,
@@ -778,8 +778,8 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
         "the generic export route MUST NOT carry consumer statement authority"
     );
 
-    let rjson = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
-    let untrusted_r: UntrustedReceipt = serde_json::from_str(&rjson).expect("deserialize receipt");
+    let rjson = receipt.to_json_string();
+    let untrusted_r: UntrustedReceipt = UntrustedReceipt::from_json_str(&rjson).expect("deserialize receipt");
     let revalidated = untrusted_r
         .revalidate_against(
             &ReleasePolicy::pinned_435_legacy_compat(),

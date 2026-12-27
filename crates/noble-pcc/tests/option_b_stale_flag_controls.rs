@@ -406,8 +406,8 @@ fn store_world_linked_option_b_statement_requires_validate_store_world_linked_co
     let signer = TestLmsSigner::from_seed([0x31u8; 16], [0x77u8; 32]);
     let pubkey = signer.public_key();
     let pinned_base = OptionBPinnedBaseClosure::compiled_in_store_world();
-    let toolchain = PinnedToolchain::verify(
-        Path::new(DEFAULT_LEAN_BIN),
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), 
+        DEFAULT_LEAN_BIN,
         &LeanTrustOptions::default(),
     )
     .expect("verify pinned Lean 4.35 toolchain");
@@ -428,7 +428,7 @@ fn store_world_linked_option_b_statement_requires_validate_store_world_linked_co
         "{\"ie\":2,\"const\":{\"name\":3,\"us\":[]}}\n",
         "{\"thm\":{\"name\":1,\"levelParams\":[],\"type\":1,\"value\":2}}\n",
     );
-    let err = certify_option_b_export_from_ssa(
+    let err = certify_option_b_export_from_ssa(&noble_os_port::StdHostIoPort::new(), 
         toolchain,
         30_000,
         OptionBExportConsumerSsaCertifyRequest {
@@ -460,12 +460,12 @@ fn store_world_linked_option_b_statement_requires_validate_store_world_linked_co
 #[test]
 fn live_sandbox_option_b_rejects_cmp_add_sete_and_accepts_clean_store_world_baseline() {
     let base_policy =
-        OptionBSandboxPolicy::default_hardened().expect("default hardened Option B sandbox policy");
+        OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new()).expect("default hardened Option B sandbox policy");
     let policy = base_policy
         .with_quotas(180, 8 * 1024 * 1024 * 1024, 180_000, 128 * 1024 * 1024)
         .expect("hardened Option B quotas");
-    let toolchain = PinnedToolchain::verify(
-        Path::new(DEFAULT_LEAN_BIN),
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), 
+        DEFAULT_LEAN_BIN,
         &LeanTrustOptions::default(),
     )
     .expect("verify pinned Lean 4.35 triple-kernel toolchain");
@@ -483,13 +483,12 @@ fn live_sandbox_option_b_rejects_cmp_add_sete_and_accepts_clean_store_world_base
         })
         .join("noble-pcc")
         .join("base-oleans");
-    let staged_base = VerifiedBaseOleanStage::load_or_build(
+    let staged_base = VerifiedBaseOleanStage::load_or_build(&noble_os_port::StdHostIoPort::new(), 
         &toolchain,
-        &proof_dir,
+        proof_dir.to_str().unwrap(),
         BaseOleanClosure::StoreWorldRfc8439,
         BaseOleanCachePolicy::PrebuiltOrCacheRoot {
-            prebuilt_root,
-            cache_root,
+            prebuilt_root: prebuilt_root.map(|p| p.to_string_lossy().into_owned()), cache_root: cache_root.to_string_lossy().into_owned(),
         },
     )
     .expect("load or build verified StoreWorld+RFC8439 base olean stage");
@@ -622,7 +621,7 @@ fn live_sandbox_option_b_rejects_cmp_add_sete_and_accepts_clean_store_world_base
     };
     let clean_built =
         build_consumer_store_world_obligation(&clean_spec).expect("build clean obligation");
-    let clean_probe_export = elaborate_and_export_in_sandbox(
+    let clean_probe_export = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         "OptBFlagProbeClean",
@@ -631,7 +630,7 @@ fn live_sandbox_option_b_rejects_cmp_add_sete_and_accepts_clean_store_world_base
         Some(staged_base.path()),
     )
     .expect("clean StoreWorld probe MUST elaborate in Option B sandbox");
-    let clean_verified = verify_option_b_export(
+    let clean_verified = verify_option_b_export(&noble_os_port::StdHostIoPort::new(), 
         clean_probe_export.raw_ndjson(),
         clean_built.binding(),
         clean_built.expected_theorem_ast(),
@@ -646,7 +645,7 @@ fn live_sandbox_option_b_rejects_cmp_add_sete_and_accepts_clean_store_world_base
         clean_verified.target_theorem_ast_blake3(),
         MAX_STACK_BYTES,
     );
-    let receipt = certify_option_b_from_ssa(
+    let receipt = certify_option_b_from_ssa(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         180_000,
         OptionBConsumerSsaCertifyRequest {
@@ -689,7 +688,7 @@ fn live_sandbox_option_b_rejects_cmp_add_sete_and_accepts_clean_store_world_base
         nonvacuous_theorem_name: "probe_nonvacuous",
         behavioral_spec: None,
     };
-    let err_unhardened = certify_option_b_from_ssa(
+    let err_unhardened = certify_option_b_from_ssa(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         180_000,
         OptionBConsumerSsaCertifyRequest {
@@ -730,7 +729,7 @@ fn live_sandbox_option_b_rejects_cmp_add_sete_and_accepts_clean_store_world_base
         behavioral_spec: None,
     };
     let stale_hardened_src = render_module(&stale_bytes, &stale_b3, true);
-    let err_stale_validate = certify_option_b_from_ssa(
+    let err_stale_validate = certify_option_b_from_ssa(&noble_os_port::StdHostIoPort::new(), 
         toolchain,
         180_000,
         OptionBConsumerSsaCertifyRequest {

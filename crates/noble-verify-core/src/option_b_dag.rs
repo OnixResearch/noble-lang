@@ -164,10 +164,7 @@ impl<T> dcl::CoreSetClearOps<S<T>> for Ops {
             vstd::std_specs::iter::IteratorSpec::decrease(it) is Some,
     )
 )]
-pub(crate) fn drain_copy_iter<'a, T: Copy + 'a, I: Iterator<Item = &'a T>>(
-    it: &mut I,
-    out: &mut V<T>,
-) {
+pub fn drain_copy_iter<'a, T: Copy + 'a, I: Iterator<Item = &'a T>>(it: &mut I, out: &mut V<T>) {
     #[cfg_attr(
         verus_keep_ghost,
         verus_spec(
@@ -335,13 +332,26 @@ pub enum OptionBNoStdLevelAst {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl OptionBNoStdLevelAst {
     #[cfg_attr(verus_keep_ghost, verus_spec(decreases self))]
-    pub(crate) fn clone_lvl(&self) -> Self {
+    pub fn clone_lvl(&self) -> Self {
         match self {
             Self::Zero => Self::Zero,
             Self::Succ(a) => Self::Succ(Box::new(a.clone_lvl())),
             Self::Max(a, b) => Self::Max(Box::new(a.clone_lvl()), Box::new(b.clone_lvl())),
             Self::IMax(a, b) => Self::IMax(Box::new(a.clone_lvl()), Box::new(b.clone_lvl())),
             Self::Param(s) => Self::Param(s.clone()),
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(decreases self))]
+    pub fn structural_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Zero, Self::Zero) => true,
+            (Self::Succ(a), Self::Succ(b)) => a.structural_eq(b),
+            (Self::Max(a1, a2), Self::Max(b1, b2)) => a1.structural_eq(b1) && a2.structural_eq(b2),
+            (Self::IMax(a1, a2), Self::IMax(b1, b2)) => {
+                a1.structural_eq(b1) && a2.structural_eq(b2)
+            }
+            (Self::Param(a), Self::Param(b)) => a.as_str() == b.as_str(),
+            _ => false,
         }
     }
 }
@@ -393,7 +403,7 @@ impl crate::recipe::MapElem<Lvl> for Lvl {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl OptionBNoStdExprAst {
     #[cfg_attr(verus_keep_ghost, verus_spec(decreases self))]
-    pub(crate) fn clone_ast(&self) -> Self {
+    pub fn clone_ast(&self) -> Self {
         match self {
             Self::BVar(v) => Self::BVar(*v),
             Self::Sort(v) => Self::Sort(*v),
@@ -424,6 +434,62 @@ impl OptionBNoStdExprAst {
             },
             Self::NatVal(s) => Self::NatVal(s.clone()),
             Self::StrVal(s) => Self::StrVal(s.clone()),
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(decreases self))]
+    pub fn structural_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::BVar(a), Self::BVar(b)) => *a == *b,
+            (Self::Sort(a), Self::Sort(b)) => *a == *b,
+            (Self::Const(a), Self::Const(b)) => a.as_str() == b.as_str(),
+            (Self::ConstLevels(a, la), Self::ConstLevels(b, lb)) => {
+                if a.as_str() != b.as_str() || la.len() != lb.len() {
+                    return false;
+                }
+                let mut i: usize = 0;
+                #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= la@.len(), la@.len() == lb@.len(), decreases la@.len() - i))]
+                while i < la.len() {
+                    if !la[i].structural_eq(&lb[i]) {
+                        return false;
+                    }
+                    i = i + 1;
+                }
+                true
+            }
+            (Self::App(a1, a2), Self::App(b1, b2)) => a1.structural_eq(b1) && a2.structural_eq(b2),
+            (Self::Lam { ty: t1, body: b1 }, Self::Lam { ty: t2, body: b2 }) => {
+                t1.structural_eq(t2) && b1.structural_eq(b2)
+            }
+            (Self::ForallE { ty: t1, body: b1 }, Self::ForallE { ty: t2, body: b2 }) => {
+                t1.structural_eq(t2) && b1.structural_eq(b2)
+            }
+            (
+                Self::LetE {
+                    ty: t1,
+                    val: v1,
+                    body: b1,
+                },
+                Self::LetE {
+                    ty: t2,
+                    val: v2,
+                    body: b2,
+                },
+            ) => t1.structural_eq(t2) && v1.structural_eq(v2) && b1.structural_eq(b2),
+            (
+                Self::Proj {
+                    type_name: n1,
+                    idx: i1,
+                    struct_expr: s1,
+                },
+                Self::Proj {
+                    type_name: n2,
+                    idx: i2,
+                    struct_expr: s2,
+                },
+            ) => n1.as_str() == n2.as_str() && *i1 == *i2 && s1.structural_eq(s2),
+            (Self::NatVal(a), Self::NatVal(b)) => a.as_str() == b.as_str(),
+            (Self::StrVal(a), Self::StrVal(b)) => a.as_str() == b.as_str(),
+            _ => false,
         }
     }
 }
@@ -503,7 +569,11 @@ fn utf8_via_ops<O_: dce::CoreStrOps<String>>(ops: &O_, bs: &[u8]) -> String {
     }
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) fn utf8_lossy_empty(bs: &[u8]) -> String {
+pub fn decode_utf8_string(bs: &[u8]) -> Option<String> {
+    s_from_utf8_ops(&Ops, bs)
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn utf8_lossy_empty(bs: &[u8]) -> String {
     utf8_via_ops(&Ops, bs)
 }
 #[cfg_attr(verus_keep_ghost, verus_verify)]

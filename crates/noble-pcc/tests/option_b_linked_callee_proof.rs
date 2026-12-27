@@ -1664,14 +1664,14 @@ end {MODULE_NAME}
 fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls() {
     let t_total = Instant::now();
     let base_policy =
-        OptionBSandboxPolicy::default_hardened().expect("default hardened Option B sandbox policy");
+        OptionBSandboxPolicy::default_hardened(&noble_os_port::StdHostIoPort::new()).expect("default hardened Option B sandbox policy");
     let policy = base_policy
         .with_quotas(180, 8 * 1024 * 1024 * 1024, 180_000, 128 * 1024 * 1024)
         .expect("hardened Option B quotas")
         .with_hardened_limits(16_384, 256 * 1024 * 1024, 192 * 1024 * 1024)
         .expect("hardened Option B per-UID nproc & tmpfs caps");
-    let toolchain = PinnedToolchain::verify(
-        Path::new(DEFAULT_LEAN_BIN),
+    let toolchain = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), 
+        DEFAULT_LEAN_BIN,
         &LeanTrustOptions::default(),
     )
     .expect("verify pinned Lean 4.35 triple-kernel toolchain");
@@ -1789,13 +1789,12 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
         .join("noble-pcc")
         .join("base-oleans");
     let t_stage = Instant::now();
-    let staged_base = VerifiedBaseOleanStage::load_or_build(
+    let staged_base = VerifiedBaseOleanStage::load_or_build(&noble_os_port::StdHostIoPort::new(), 
         &toolchain,
-        &proof_dir,
+        proof_dir.to_str().unwrap(),
         BaseOleanClosure::StoreWorld,
         BaseOleanCachePolicy::PrebuiltOrCacheRoot {
-            prebuilt_root,
-            cache_root,
+            prebuilt_root: prebuilt_root.map(|p| p.to_string_lossy().into_owned()), cache_root: cache_root.to_string_lossy().into_owned(),
         },
     )
     .expect("load or build verified StoreWorld base olean stage");
@@ -1967,7 +1966,7 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
     ];
 
     // 6. Probe exact `target_theorem_ast_blake3` inside sandbox & sign real LMS manifest.
-    let probe_export = elaborate_and_export_in_sandbox(
+    let probe_export = elaborate_and_export_in_sandbox(&noble_os_port::StdHostIoPort::new(), 
         &policy,
         &toolchain,
         MODULE_NAME,
@@ -1977,7 +1976,7 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
     )
     .expect("probe sandbox export for linked Option B proof");
     let probe_verified =
-        verify_option_b_export(probe_export.raw_ndjson(), &binding, &expected_ast, &pinned_base)
+        verify_option_b_export(&noble_os_port::StdHostIoPort::new(), probe_export.raw_ndjson(), &binding, &expected_ast, &pinned_base)
             .expect("verify probe export for linked Option B theorem AST digest");
     let exact_ast_blake3 = probe_verified.target_theorem_ast_blake3();
 
@@ -1994,7 +1993,7 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
 
     // 7. LIVE PUBLIC `certify_option_b`: bwrap+prlimit+seccomp + ExportDag + triple-kernel replay
     //    (nanoda_bin 8 MiB + con-ron --verified --jobs=1 + leanchecker-paranoid --fresh)!
-    let receipt = certify_option_b(
+    let receipt = certify_option_b(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         180_000,
         OptionBCertifyRequest {
@@ -2025,9 +2024,8 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
     );
 
     // Revalidate minted ReleaseReceipt via UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435_legacy_compat()).
-    let receipt_json = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
-    let untrusted: UntrustedReceipt =
-        serde_json::from_str(&receipt_json).expect("deserialize UntrustedReceipt");
+    let receipt_json = receipt.to_json_string();
+    let untrusted: UntrustedReceipt = UntrustedReceipt::from_json_str(&receipt_json).expect("deserialize UntrustedReceipt");
     let expected_claim_id = decode_hex32(receipt.claim_id());
     let revalidated = untrusted
         .revalidate_against(&ReleasePolicy::pinned_435_legacy_compat(), linked_blake3, expected_claim_id)
@@ -2064,7 +2062,7 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
         linked_chunks: &tampered_chunks,
         binding: &binding,
     });
-    let err_tampered_callee = certify_option_b(
+    let err_tampered_callee = certify_option_b(&noble_os_port::StdHostIoPort::new(), 
         toolchain.clone(),
         180_000,
         OptionBCertifyRequest {
@@ -2104,7 +2102,7 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
         linked_chunks: &linked_chunks,
         binding: &binding,
     });
-    let err_hash_mismatch = certify_option_b(
+    let err_hash_mismatch = certify_option_b(&noble_os_port::StdHostIoPort::new(), 
         toolchain,
         180_000,
         OptionBCertifyRequest {

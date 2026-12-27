@@ -374,7 +374,7 @@ fn sha3_keccak_fast_option_b_syntactic_preflight_passes_and_rejects_tamper() {
 fn sha3_keccak_fast_pinned_toolchain_and_boundary_ledger_verify() {
     let lean_bin = Path::new(DEFAULT_LEAN_BIN);
     if lean_bin.exists() {
-        let _tc = PinnedToolchain::verify(lean_bin, &LeanTrustOptions::default())
+        let _tc = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), lean_bin.to_str().unwrap(), &LeanTrustOptions::default())
             .expect("pinned Nix Lean 4.35 triple-kernel toolchain must verify");
     }
 
@@ -460,13 +460,50 @@ fn sha3_keccak_fast_pinned_toolchain_and_boundary_ledger_verify() {
     let ledger_blake3 = compute_boundary_ledger_blake3(&digest_input);
     let ledger_json = serde_json::json!({
         "schema": BOUNDARY_LEDGER_SCHEMA,
-        "identity": identity,
-        "verification_tier": VerificationTier::T1NativeBytes,
-        "proven": proven,
-        "permitted_axioms": permitted_axioms,
+        "identity": {
+            "spec_id": identity.spec_id,
+            "contract_id": identity.contract_id,
+            "abi_id": identity.abi_id,
+            "artifact_blake3": identity.artifact_blake3,
+            "ssa_blake3": identity.ssa_blake3,
+        },
+        "verification_tier": VerificationTier::T1NativeBytes.as_str(),
+        "proven": {
+            "claim_id": proven.claim_id,
+            "subject_kind": proven.subject_kind,
+            "target_theorem": proven.target_theorem,
+            "trust_model": proven.trust_model,
+            "verification_depth": proven.verification_depth,
+            "statement_authority": proven.statement_authority,
+            "nanoda_stack_size_bytes": proven.nanoda_stack_size_bytes,
+            "con_ron_passed": proven.con_ron_passed,
+            "leanchecker_paranoid_passed": proven.leanchecker_paranoid_passed,
+            "preflight_checked": proven.preflight_checked,
+            "receipt_blake3": proven.receipt_blake3,
+            "manifest_blake3": proven.manifest_blake3,
+        },
+        "permitted_axioms": permitted_axioms.iter().map(|a| serde_json::json!({
+            "axiom": a.axiom,
+            "merkle_pin_blake3": a.merkle_pin_blake3,
+        })).collect::<Vec<_>>(),
         "declared_axioms": declared_axioms,
-        "vermilion_core": vermilion_core,
-        "residual_tcb": residual_tcb,
+        "vermilion_core": {
+            "status": vermilion_core.status,
+            "all_target_modules_fully_verified": vermilion_core.all_target_modules_fully_verified,
+            "z3_used_for_lean_verified_obligations": vermilion_core.z3_used_for_lean_verified_obligations,
+            "solver_provenance_status": vermilion_core.solver_provenance_status,
+            "zero_smt_discharge_modules": vermilion_core.zero_smt_discharge_modules,
+            "total_obligations": vermilion_core.total_obligations,
+            "passed_obligations": vermilion_core.passed_obligations,
+            "audited_verified_functions": vermilion_core.audited_verified_functions,
+            "audited_verified_obligations": vermilion_core.audited_verified_obligations,
+        },
+        "residual_tcb": {
+            "unverified_text_bytes": residual_tcb.unverified_text_bytes,
+            "isa_required": residual_tcb.isa_required,
+            "vermilion_core_zero_smt_discharge_modules": residual_tcb.vermilion_core_zero_smt_discharge_modules,
+            "residual_assumptions": residual_tcb.residual_assumptions,
+        },
         "ledger_blake3": ledger_blake3,
     })
     .to_string();
@@ -823,7 +860,7 @@ fn sha3_keccak_fast_live_triple_kernel_replay() {
     let bin_dir = lean_bin
         .parent()
         .expect("pinned lean binary parent directory");
-    let _tc = PinnedToolchain::verify(lean_bin, &LeanTrustOptions::default())
+    let _tc = PinnedToolchain::verify(&noble_os_port::StdHostIoPort::new(), lean_bin.to_str().unwrap(), &LeanTrustOptions::default())
         .expect("pinned Lean 4.35 toolchain must verify");
 
     let tmp = PrivateTempDir::new("sha3-keccak-fast-triple-kernel");
