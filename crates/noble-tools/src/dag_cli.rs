@@ -8,10 +8,8 @@
 //! Note: `NFD1` is strictly an IR/store DAG encoding, NOT an executable container format
 //! (executable containers remain `.npkg` v3 only; `execution_admitted` is always `false`).
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_ssa_ast::{builtins::BuiltinCalleeResolver, parser::parse_store_world_ssa_with_resolver};
 use noble_store_core::core::Blake3Hex32;
@@ -19,15 +17,21 @@ use noble_store_core::flat_dag_store::{
     get_flat_dag, put_flat_dag, E_FLAT_DAG_BLOB_NOT_FOUND, E_FLAT_DAG_ROOT_MISMATCH,
 };
 use noble_store_core::fs_slot::{read_regular_file_nofollow, ReadRegularFileError};
-use noble_store_core::local_disk::LocalOfflineStore;
-use noble_store_core::storage_port::{SlotStoragePort, StoreError};
+use noble_store_core::local_disk::{write_file_atomic_nofollow, LocalOfflineStore};
+use noble_store_core::storage_port::StoreError;
 use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_ext::flat_ssa_dag::{
-    count_canon_pred_tree_nodes, count_store_world_stmt_tree_nodes, FlatDagArena, FlatDagError,
-    FlatDagNode, E_FLAT_DAG_EMPTY, FLAT_DAG_WIRE_MAGIC, MAX_FLAT_DAG_BYTES,
+    count_canon_pred_tree_nodes, count_store_world_stmt_tree_nodes, DagDigest, FlatDagArena,
+    FlatDagError, FlatDagNode, E_FLAT_DAG_DIGEST_MISMATCH, E_FLAT_DAG_EMPTY, FLAT_DAG_WIRE_MAGIC,
+    MAX_FLAT_DAG_BYTES,
 };
 use serde_json::{json, Value};
 
+use crate::nfd1_view::{
+    render_nfd1_view, DagViewStyle, DEFAULT_NFD1_VIEW_FN_NAME, E_NFD1_VIEW_INVALID_FN_NAME,
+    E_NFD1_VIEW_INVALID_PROG, E_NFD1_VIEW_INVALID_STYLE, E_NFD1_VIEW_PROJECTION_FAILED,
+    E_NFD1_VIEW_UNSUPPORTED_ROOT,
+};
 use crate::workflow_cli::WorkflowError;
 
 /// Error type returned by `noble dag` operations (shared fail-closed CLI error shape).
@@ -47,6 +51,9 @@ pub const DAG_STORE_PUT_SCHEMA_V1: &str = "noble.dag-store-put.v1";
 
 /// Frozen JSON schema identifier for `noble dag store-get --json`.
 pub const DAG_STORE_GET_SCHEMA_V1: &str = "noble.dag-store-get.v1";
+
+/// Frozen JSON schema identifier for `noble dag view --json`.
+pub const DAG_VIEW_SCHEMA_V1: &str = "noble.dag-view.v1";
 
 /// Machine-checkable error code: invalid CLI usage or arguments for `noble dag`.
 pub const E_NDAG_USAGE: &str = "E_NDAG_USAGE";
@@ -68,7 +75,7 @@ pub const E_NDAG_STORE: &str = "E_NDAG_STORE";
 
 /// Usage text for `noble dag`.
 pub const DAG_CLI_USAGE: &str = "\
-usage: noble dag <encode|inspect|diff|store-put|store-get> [args...]
+usage: noble dag <encode|inspect|diff|store-put|store-get|view> [args...]
   noble dag encode <input.nssa> --out <out.nfd1> [--json]
       Parse canonical .nssa, lower to a hash-consed FlatDagArena, and write canonical NFD1 bytes.
   noble dag inspect <input.nfd1> [--json]
@@ -79,11 +86,11 @@ usage: noble dag <encode|inspect|diff|store-put|store-get> [args...]
   noble dag store-put <in.nssa|in.nfd1> --store <dir> [--json]
       Lower/verify an .nssa or .nfd1 DAG and persist canonical NFD1 bytes into a LocalOfflineStore.
   noble dag store-get --store <dir> --blob <blake3_hex> --root <root_digest_hex> [--out <out.nfd1>] [--json]
-      Fetch and verify a stored NFD1 DAG from a LocalOfflineStore, asserting exact root digest.";
+      Fetch and verify a stored NFD1 DAG from a LocalOfflineStore, asserting exact root digest.
+  noble dag view <in.nfd1> [--style nssa|rust|c|nssa-annotated] [--fn-name <name>] [--json]
+      Project a verified NFD1 DAG into canonical .nssa or a read-only Rust/C/annotated view.";
 
 const NFD1_PREFIX: &[u8; 4] = b"NFD1";
-
-static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn dag_usage_err(message: impl Into<String>) -> DagCliError {
     DagCliError {
@@ -102,15 +109,49 @@ fn dag_flat_err(err: FlatDagError) -> DagCliError {
 }
 
 fn dag_store_err(err: StoreError) -> DagCliError {
-    let text = err.to_string();
-    let code = if text.contains(E_FLAT_DAG_BLOB_NOT_FOUND) {
-        E_FLAT_DAG_BLOB_NOT_FOUND
-    } else if text.contains(E_FLAT_DAG_ROOT_MISMATCH) {
-        E_FLAT_DAG_ROOT_MISMATCH
+    match err {
+        StoreError::BlobDigestMismatch { expected, actual } => DagCliError::fail(
+            E_FLAT_DAG_DIGEST_MISMATCH,
+            format!(
+                "blob BLAKE3 digest mismatch: expected={}, actual={}",
+                expected.to_hex(),
+                actual.to_hex()
+            ),
+        ),
+        StoreError::Storage(msg) => {
+            let code = if msg.starts_with(E_FLAT_DAG_BLOB_NOT_FOUND) {
+                E_FLAT_DAG_BLOB_NOT_FOUND
+            } else if msg.starts_with(E_FLAT_DAG_ROOT_MISMATCH) {
+                E_FLAT_DAG_ROOT_MISMATCH
+            } else {
+                E_NDAG_STORE
+            };
+            DagCliError::fail(code, msg)
+        }
+        other => DagCliError::fail(E_NDAG_STORE, other.to_string()),
+    }
+}
+
+fn dag_view_err(msg: String) -> DagCliError {
+    if msg.starts_with(E_NFD1_VIEW_INVALID_STYLE) {
+        DagCliError {
+            code: E_NFD1_VIEW_INVALID_STYLE,
+            message: msg,
+            exit_code: 2,
+        }
+    } else if msg.starts_with(E_NFD1_VIEW_INVALID_FN_NAME) {
+        DagCliError {
+            code: E_NFD1_VIEW_INVALID_FN_NAME,
+            message: msg,
+            exit_code: 2,
+        }
+    } else if msg.starts_with(E_NFD1_VIEW_UNSUPPORTED_ROOT) {
+        DagCliError::fail(E_NFD1_VIEW_UNSUPPORTED_ROOT, msg)
+    } else if msg.starts_with(E_NFD1_VIEW_PROJECTION_FAILED) {
+        DagCliError::fail(E_NFD1_VIEW_PROJECTION_FAILED, msg)
     } else {
-        E_NDAG_STORE
-    };
-    DagCliError::fail(code, text)
+        DagCliError::fail(E_NFD1_VIEW_INVALID_PROG, msg)
+    }
 }
 
 /// Closed output format selector for `noble dag`.
@@ -351,7 +392,7 @@ impl DagDiffReport {
             canonical_ssa_blake3: canonical_ssa_blake3_b,
             refine_type_id: refine_type_id_b,
         } = side_b;
-        json!({
+        let mut val = json!({
             "schema": DAG_DIFF_SCHEMA_V1,
             "ok": true,
             "format": "NFD1",
@@ -377,7 +418,24 @@ impl DagDiffReport {
             "node_count_b": node_count_b,
             "canonical_ssa_blake3_b": canonical_ssa_blake3_b,
             "refine_type_id_b": refine_type_id_b,
-        })
+        });
+        let _ = &mut val;
+        val
+    }
+
+    #[must_use]
+    pub fn to_json_value_with_ok(&self, ok: bool) -> Value {
+        let mut val = self.to_json_value();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".to_string(), Value::Bool(ok));
+            if !ok {
+                obj.insert(
+                    "error_code".to_string(),
+                    Value::String(E_NDAG_DIFF_MISMATCH.to_string()),
+                );
+            }
+        }
+        val
     }
 }
 
@@ -471,6 +529,58 @@ impl DagStoreGetReport {
     }
 }
 
+/// Report emitted by `noble dag view`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DagViewReport {
+    pub input_path: String,
+    pub style: DagViewStyle,
+    pub fn_name: String,
+    pub root_index: u32,
+    pub root_digest: String,
+    pub wire_blake3: String,
+    pub wire_bytes: usize,
+    pub node_count: usize,
+    pub root_detail: DagRootDetail,
+    pub rendered: String,
+}
+
+impl DagViewReport {
+    #[must_use]
+    pub fn to_json_value(&self) -> Value {
+        let Self {
+            input_path,
+            style,
+            fn_name,
+            root_index,
+            root_digest,
+            wire_blake3,
+            wire_bytes,
+            node_count,
+            root_detail,
+            rendered,
+        } = self;
+        let mut obj = json!({
+            "schema": DAG_VIEW_SCHEMA_V1,
+            "ok": true,
+            "format": "NFD1",
+            "execution_admitted": false,
+            "non_authoritative_view_only": style.is_non_authoritative_projection(),
+            "input_path": input_path,
+            "style": style.as_str(),
+            "fn_name": fn_name,
+            "root_kind": root_detail.kind_str(),
+            "root_index": root_index,
+            "root_digest": root_digest,
+            "wire_blake3": wire_blake3,
+            "wire_bytes": wire_bytes,
+            "node_count": node_count,
+            "rendered": rendered,
+        });
+        insert_root_detail_json(&mut obj, root_detail);
+        obj
+    }
+}
+
 /// Encode a canonical `.nssa` file into an `NFD1` binary SSA DAG file on disk.
 pub fn encode_nssa_file_to_nfd1(
     input_path: &Path,
@@ -498,7 +608,7 @@ pub fn encode_nssa_file_to_nfd1(
     let wire_blake3 = encode_hex(blake3::hash(&wire).as_bytes());
     let tree_node_count = count_store_world_stmt_tree_nodes(prog.body());
 
-    write_nfd1_atomic(out_path, &wire, &wire_blake3)?;
+    write_nfd1_atomic(out_path, &wire)?;
 
     Ok(DagEncodeReport {
         input_path: input_path.display().to_string(),
@@ -592,42 +702,27 @@ pub fn store_get_dag_entry(
 ) -> Result<DagStoreGetReport, DagCliError> {
     let blob_id = Blake3Hex32::parse_hex(blob_hex)
         .map_err(|e| dag_usage_err(format!("invalid --blob hex `{blob_hex}`: {e}")))?;
-    let expected_root = Blake3Hex32::parse_hex(expected_root_hex)
+    let expected_root = DagDigest::parse_hex(expected_root_hex)
         .map_err(|e| dag_usage_err(format!("invalid --root hex `{expected_root_hex}`: {e}")))?;
-    let store = LocalOfflineStore::open(store_dir.to_path_buf())
+    let store = LocalOfflineStore::open_existing(store_dir.to_path_buf())
         .map_err(|e| DagCliError::fail(E_NDAG_STORE, e.to_string()))?;
 
-    let raw = match store.get_blob(&blob_id).map_err(dag_store_err)? {
-        Some(bytes) => bytes,
-        None => {
-            return Err(DagCliError::fail(
-                E_FLAT_DAG_BLOB_NOT_FOUND,
-                format!(
-                    "NFD1 blob `{}` not found in `{}`",
-                    blob_id.to_hex(),
-                    store_dir.display()
-                ),
-            ));
-        }
-    };
-    let decoded = FlatDagArena::decode_nfd1(&raw).map_err(dag_flat_err)?;
-    let decoded_root_hex = decoded.root_digest().to_hex().as_str().to_string();
-    if decoded_root_hex != expected_root.to_hex() {
+    let verified = get_flat_dag(&store, &blob_id, expected_root).map_err(dag_store_err)?;
+    let root_detail = classify_arena_root(&verified)?;
+    let wire = verified.encode_nfd1().map_err(dag_flat_err)?;
+    let wire_blob_blake3 = Blake3Hex32::of_bytes(&wire);
+    if wire_blob_blake3 != blob_id {
         return Err(DagCliError::fail(
-            E_FLAT_DAG_ROOT_MISMATCH,
+            E_FLAT_DAG_DIGEST_MISMATCH,
             format!(
-                "expected root digest {}, decoded {decoded_root_hex}",
-                expected_root.to_hex()
+                "canonical re-encoded NFD1 digest {} != stored blob {}",
+                wire_blob_blake3.to_hex(),
+                blob_id.to_hex()
             ),
         ));
     }
-
-    let verified = get_flat_dag(&store, &blob_id, decoded.root_digest()).map_err(dag_store_err)?;
-    let root_detail = classify_arena_root(&verified)?;
-    let wire = verified.encode_nfd1().map_err(dag_flat_err)?;
-    let wire_blob_blake3 = encode_hex(blake3::hash(&wire).as_bytes());
     if let Some(dest) = out_path {
-        write_nfd1_atomic(dest, &wire, &wire_blob_blake3)?;
+        write_nfd1_atomic(dest, &wire)?;
     }
 
     Ok(DagStoreGetReport {
@@ -635,14 +730,50 @@ pub fn store_get_dag_entry(
         out_path: out_path.map(|p| p.display().to_string()),
         root_index: verified.root().index(),
         root_digest: verified.root_digest().to_hex().as_str().to_string(),
-        wire_blob_blake3,
+        wire_blob_blake3: wire_blob_blake3.to_hex(),
         wire_bytes: wire.len(),
         node_count: verified.node_count(),
         root_detail,
     })
 }
 
-/// CLI entrypoint for `noble dag <encode|inspect|diff|store-put|store-get> [args...]`.
+/// Cryptographically verify raw `NFD1` bytes fail-closed and render a store-native view.
+pub fn view_nfd1_bytes(
+    bytes: &[u8],
+    input_label: &str,
+    style: DagViewStyle,
+    fn_name: &str,
+) -> Result<DagViewReport, DagCliError> {
+    let arena = FlatDagArena::decode_nfd1(bytes).map_err(dag_flat_err)?;
+    let root_detail = classify_arena_root(&arena)?;
+    let rendered = render_nfd1_view(&arena, style, fn_name).map_err(dag_view_err)?;
+    let wire_blake3 = encode_hex(blake3::hash(bytes).as_bytes());
+
+    Ok(DagViewReport {
+        input_path: input_label.to_string(),
+        style,
+        fn_name: fn_name.to_string(),
+        root_index: arena.root().index(),
+        root_digest: arena.root_digest().to_hex().as_str().to_string(),
+        wire_blake3,
+        wire_bytes: bytes.len(),
+        node_count: arena.node_count(),
+        root_detail,
+        rendered,
+    })
+}
+
+/// Read (bounded `<= MAX_FLAT_DAG_BYTES`, `O_NOFOLLOW`), verify, and render an `.nfd1` file.
+pub fn view_nfd1_file(
+    input_path: &Path,
+    style: DagViewStyle,
+    fn_name: &str,
+) -> Result<DagViewReport, DagCliError> {
+    let bytes = read_bounded_dag_file(input_path, ".nfd1 input")?;
+    view_nfd1_bytes(&bytes, &input_path.display().to_string(), style, fn_name)
+}
+
+/// CLI entrypoint for `noble dag <encode|inspect|diff|store-put|store-get|view> [args...]`.
 pub fn run_dag_cli(args: &[String]) -> Result<(), DagCliError> {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!("{DAG_CLI_USAGE}");
@@ -659,10 +790,12 @@ pub fn run_dag_cli(args: &[String]) -> Result<(), DagCliError> {
         "diff" => run_dag_diff_cli(rest),
         "store-put" => run_dag_store_put_cli(rest),
         "store-get" => run_dag_store_get_cli(rest),
+        "view" => run_dag_view_cli(rest),
         other => {
             eprintln!("{DAG_CLI_USAGE}");
             Err(dag_usage_err(format!(
-                "unknown subcommand `{other}` for `noble dag` (expected `encode`, `inspect`, `diff`, `store-put`, or `store-get`)"
+                "unknown subcommand `{other}` for `noble dag` \
+                 (expected `encode`, `inspect`, `diff`, `store-put`, `store-get`, or `view`)"
             )))
         }
     }
@@ -676,6 +809,8 @@ struct ParsedDagFlags {
     store: Option<PathBuf>,
     blob: Option<String>,
     root: Option<String>,
+    style: Option<String>,
+    fn_name: Option<String>,
     fail_on_diff: bool,
     format: Option<DagOutputFormat>,
     help: bool,
@@ -699,10 +834,15 @@ fn parse_dag_flags(args: &[String], cmd_name: &str) -> Result<ParsedDagFlags, Da
                 parsed.fail_on_diff = true;
                 i += 1;
             }
-            "--in" | "--out" | "--store" | "--blob" | "--root" => {
+            "--in" | "--out" | "--store" | "--blob" | "--root" | "--style" | "--fn-name" => {
                 let val = args.get(i + 1).ok_or_else(|| {
                     dag_usage_err(format!("{arg} requires a value for `{cmd_name}`"))
                 })?;
+                if val.starts_with("--") {
+                    return Err(dag_usage_err(format!(
+                        "{arg} requires a value before flag `{val}` for `{cmd_name}`"
+                    )));
+                }
                 assign_flag_value(&mut parsed, arg, val, cmd_name)?;
                 i += 2;
             }
@@ -731,7 +871,9 @@ fn parse_dag_flags(args: &[String], cmd_name: &str) -> Result<ParsedDagFlags, Da
 fn split_eq_flag(raw: &str) -> Option<(&str, &str)> {
     let (flag, val) = raw.split_once('=')?;
     match flag {
-        "--in" | "--out" | "--store" | "--blob" | "--root" => Some((flag, val)),
+        "--in" | "--out" | "--store" | "--blob" | "--root" | "--style" | "--fn-name" => {
+            Some((flag, val))
+        }
         _ => None,
     }
 }
@@ -748,6 +890,8 @@ fn assign_flag_value(
         "--store" => assign_once(&mut parsed.store, val, flag, cmd_name),
         "--blob" => assign_once(&mut parsed.blob, val, flag, cmd_name),
         "--root" => assign_once(&mut parsed.root, val, flag, cmd_name),
+        "--style" => assign_once(&mut parsed.style, val, flag, cmd_name),
+        "--fn-name" => assign_once(&mut parsed.fn_name, val, flag, cmd_name),
         other => Err(dag_usage_err(format!(
             "unknown flag `{other}` for `{cmd_name}`"
         ))),
@@ -793,6 +937,7 @@ fn reject_disallowed_flags(
     allow_store: bool,
     allow_blob_root: bool,
     allow_fail_on_diff: bool,
+    allow_view_flags: bool,
     cmd_name: &str,
 ) -> Result<(), DagCliError> {
     if !allow_out && parsed.out.is_some() {
@@ -813,6 +958,11 @@ fn reject_disallowed_flags(
     if !allow_fail_on_diff && parsed.fail_on_diff {
         return Err(dag_usage_err(format!(
             "`--fail-on-diff` is not valid for `{cmd_name}`"
+        )));
+    }
+    if !allow_view_flags && (parsed.style.is_some() || parsed.fn_name.is_some()) {
+        return Err(dag_usage_err(format!(
+            "`--style`/`--fn-name` are not valid for `{cmd_name}`"
         )));
     }
     Ok(())
@@ -847,7 +997,15 @@ fn run_dag_encode_cli(args: &[String]) -> Result<(), DagCliError> {
         println!("{DAG_CLI_USAGE}");
         return Ok(());
     }
-    reject_disallowed_flags(&parsed, true, false, false, false, "noble dag encode")?;
+    reject_disallowed_flags(
+        &parsed,
+        true,
+        false,
+        false,
+        false,
+        false,
+        "noble dag encode",
+    )?;
     let in_file = take_single_input(&mut parsed, "noble dag encode")?;
     let out_file = parsed.out.take().ok_or_else(|| {
         dag_usage_err("missing required `--out <out.nfd1>` for `noble dag encode`")
@@ -878,7 +1036,15 @@ fn run_dag_inspect_cli(args: &[String]) -> Result<(), DagCliError> {
         println!("{DAG_CLI_USAGE}");
         return Ok(());
     }
-    reject_disallowed_flags(&parsed, false, false, false, false, "noble dag inspect")?;
+    reject_disallowed_flags(
+        &parsed,
+        false,
+        false,
+        false,
+        false,
+        false,
+        "noble dag inspect",
+    )?;
     let in_file = take_single_input(&mut parsed, "noble dag inspect")?;
     let report = inspect_nfd1_file(&in_file)?;
     let rows = [
@@ -905,7 +1071,7 @@ fn run_dag_diff_cli(args: &[String]) -> Result<(), DagCliError> {
         println!("{DAG_CLI_USAGE}");
         return Ok(());
     }
-    reject_disallowed_flags(&parsed, false, false, false, true, "noble dag diff")?;
+    reject_disallowed_flags(&parsed, false, false, false, true, false, "noble dag diff")?;
     if parsed.input.is_some() || parsed.positionals.len() != 2 {
         return Err(dag_usage_err(
             "usage: noble dag diff <a.nssa|a.nfd1> <b.nssa|b.nfd1> [--fail-on-diff] [--json]",
@@ -943,15 +1109,16 @@ fn run_dag_diff_cli(args: &[String]) -> Result<(), DagCliError> {
         ("root_digest_b", report.side_b.root_digest.clone()),
         ("wire_blake3_b", report.side_b.wire_blake3.clone()),
     ];
+    let will_fail = parsed.fail_on_diff && !report.alpha_equivalent;
     emit_dag_report(
         parsed.format,
-        &report.to_json_value(),
+        &report.to_json_value_with_ok(!will_fail),
         "Noble Flat SSA DAG Diff (NFD1)",
         &rows,
         None,
     )?;
 
-    if parsed.fail_on_diff && !report.alpha_equivalent {
+    if will_fail {
         return Err(DagCliError::fail(
             E_NDAG_DIFF_MISMATCH,
             format!(
@@ -969,7 +1136,15 @@ fn run_dag_store_put_cli(args: &[String]) -> Result<(), DagCliError> {
         println!("{DAG_CLI_USAGE}");
         return Ok(());
     }
-    reject_disallowed_flags(&parsed, false, true, false, false, "noble dag store-put")?;
+    reject_disallowed_flags(
+        &parsed,
+        false,
+        true,
+        false,
+        false,
+        false,
+        "noble dag store-put",
+    )?;
     let in_file = take_single_input(&mut parsed, "noble dag store-put")?;
     let store_dir = parsed.store.take().ok_or_else(|| {
         dag_usage_err("missing required `--store <dir>` for `noble dag store-put`")
@@ -1000,7 +1175,15 @@ fn run_dag_store_get_cli(args: &[String]) -> Result<(), DagCliError> {
         println!("{DAG_CLI_USAGE}");
         return Ok(());
     }
-    reject_disallowed_flags(&parsed, true, true, true, false, "noble dag store-get")?;
+    reject_disallowed_flags(
+        &parsed,
+        true,
+        true,
+        true,
+        false,
+        false,
+        "noble dag store-get",
+    )?;
     if parsed.input.is_some() || !parsed.positionals.is_empty() {
         return Err(dag_usage_err(
             "unexpected positional argument for `noble dag store-get`",
@@ -1037,6 +1220,32 @@ fn run_dag_store_get_cli(args: &[String]) -> Result<(), DagCliError> {
     )
 }
 
+fn run_dag_view_cli(args: &[String]) -> Result<(), DagCliError> {
+    let mut parsed = parse_dag_flags(args, "noble dag view")?;
+    if parsed.help {
+        println!("{DAG_CLI_USAGE}");
+        return Ok(());
+    }
+    reject_disallowed_flags(&parsed, false, false, false, false, true, "noble dag view")?;
+    let in_file = take_single_input(&mut parsed, "noble dag view")?;
+    let style = match parsed.style.as_deref() {
+        Some(raw) => DagViewStyle::parse(raw).map_err(dag_view_err)?,
+        None => DagViewStyle::Nssa,
+    };
+    let fn_name = parsed
+        .fn_name
+        .as_deref()
+        .unwrap_or(DEFAULT_NFD1_VIEW_FN_NAME);
+    let report = view_nfd1_file(&in_file, style, fn_name)?;
+    match parsed.format.unwrap_or(DagOutputFormat::Text) {
+        DagOutputFormat::Json => print_json_value(&report.to_json_value()),
+        DagOutputFormat::Text => {
+            print!("{}", report.rendered);
+            Ok(())
+        }
+    }
+}
+
 struct LoadedDagInput {
     input_kind: DagInputKind,
     arena: FlatDagArena,
@@ -1064,7 +1273,10 @@ impl LoadedDagInput {
 
 fn load_dag_input(path: &Path) -> Result<LoadedDagInput, DagCliError> {
     let raw = read_bounded_dag_file(path, "dag input")?;
-    let has_nfd1_ext = path.extension().and_then(|e| e.to_str()) == Some("nfd1");
+    let has_nfd1_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("nfd1"));
     let has_nfd1_magic = raw.starts_with(FLAT_DAG_WIRE_MAGIC) || raw.starts_with(NFD1_PREFIX);
 
     if has_nfd1_ext || has_nfd1_magic {
@@ -1410,77 +1622,28 @@ fn read_bounded_dag_file(path: &Path, label: &str) -> Result<Vec<u8>, DagCliErro
     })
 }
 
-fn write_nfd1_atomic(out_path: &Path, bytes: &[u8], digest_hex: &str) -> Result<(), DagCliError> {
-    if let Ok(meta) = fs::symlink_metadata(out_path) {
-        if meta.file_type().is_symlink() {
-            return Err(DagCliError::fail(
-                E_NDAG_IO,
-                format!("refused symlink output target `{}`", out_path.display()),
-            ));
-        }
-        if meta.is_dir() {
+fn write_nfd1_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), DagCliError> {
+    match fs::symlink_metadata(out_path) {
+        Ok(meta) if meta.is_dir() => {
             return Err(DagCliError::fail(
                 E_NDAG_IO,
                 format!("output target `{}` is a directory", out_path.display()),
             ));
         }
-    }
-    let parent = match out_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    fs::create_dir_all(parent).map_err(|e| {
-        DagCliError::fail(
-            E_NDAG_IO,
-            format!(
-                "failed to create output directory `{}`: {e}",
-                parent.display()
-            ),
-        )
-    })?;
-    let file_name = out_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| {
-            DagCliError::fail(
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(DagCliError::fail(
                 E_NDAG_IO,
-                format!("invalid output file path `{}`", out_path.display()),
-            )
-        })?;
-    let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let prefix = &digest_hex[..digest_hex.len().min(8)];
-    let tmp_path = parent.join(format!(
-        ".{file_name}.tmp.{}.{seq}.{prefix}",
-        std::process::id()
-    ));
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(DagCliError::fail(
-            E_NDAG_IO,
-            format!(
-                "failed to write temporary NFD1 `{}`: {err}",
-                tmp_path.display()
-            ),
-        ));
+                format!(
+                    "failed to stat output target `{}`: {err}",
+                    out_path.display()
+                ),
+            ));
+        }
     }
-    if let Err(err) = fs::rename(&tmp_path, out_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(DagCliError::fail(
-            E_NDAG_IO,
-            format!("failed to commit NFD1 `{}`: {err}", out_path.display()),
-        ));
-    }
-    Ok(())
+    write_file_atomic_nofollow(out_path, bytes)
+        .map_err(|err| DagCliError::fail(E_NDAG_IO, err.to_string()))
 }
 
 fn print_json_value(value: &Value) -> Result<(), DagCliError> {

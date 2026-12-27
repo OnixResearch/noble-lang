@@ -15,13 +15,17 @@ use noble_ssa_ast::{
 use noble_store_core::flat_dag_store::{E_FLAT_DAG_BLOB_NOT_FOUND, E_FLAT_DAG_ROOT_MISMATCH};
 use noble_tools::dag_cli::{
     DAG_DIFF_SCHEMA_V1, DAG_ENCODE_SCHEMA_V1, DAG_INSPECT_SCHEMA_V1, DAG_STORE_GET_SCHEMA_V1,
-    DAG_STORE_PUT_SCHEMA_V1, E_NDAG_DIFF_MISMATCH, E_NDAG_STORE, E_NDAG_USAGE,
+    DAG_STORE_PUT_SCHEMA_V1, DAG_VIEW_SCHEMA_V1, E_NDAG_DIFF_MISMATCH, E_NDAG_STORE, E_NDAG_USAGE,
 };
+use noble_tools::nfd1_view::{
+    E_NFD1_VIEW_INVALID_FN_NAME, E_NFD1_VIEW_INVALID_STYLE, E_NFD1_VIEW_UNSUPPORTED_ROOT,
+};
+use noble_tools::view::NON_AUTHORITATIVE_VIEW_BANNER_PREFIX;
 use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_ext::{
     flat_ssa_dag::{
         count_store_world_stmt_tree_nodes, FlatDagArena, E_FLAT_DAG_DIGEST_MISMATCH,
-        E_FLAT_DAG_MAGIC, E_FLAT_DAG_TRUNCATED, FLAT_DAG_WIRE_MAGIC,
+        E_FLAT_DAG_MAGIC, E_FLAT_DAG_TRUNCATED, FLAT_DAG_WIRE_MAGIC, MAX_FLAT_DAG_BYTES,
     },
     recipe::alpha_rename_nssa_ident,
     refinement_types::{canonicalize_pred_with_binder, parse_refine_pred, RefinePrimType},
@@ -630,4 +634,470 @@ fn noble_dag_store_put_and_store_get_roundtrip_and_fail_closed_controls() {
         tampered_err.contains(E_NDAG_STORE) || tampered_err.contains("mismatch"),
         "expected store digest mismatch error, got: {tampered_err}"
     );
+}
+
+#[test]
+fn noble_dag_view_unison_fixed_point_roundtrip_real_os_kernels() {
+    let root = repo_root();
+    let dir = TempDirGuard::create("dag-view-roundtrip");
+    let resolver = BuiltinCalleeResolver::with_builtin_proved_kernels();
+
+    let kernels = [
+        ("os_nvme_boot_init", "kernels/os/os_nvme_boot_init.nssa"),
+        ("os_linear_ring", "kernels/os/os_linear_ring.nssa"),
+        ("os_cap_arena", "kernels/os/os_cap_arena.nssa"),
+        ("os_nvme_queue", "kernels/os/os_nvme_queue.nssa"),
+        ("os_kv_engine", "kernels/os/os_kv_engine.nssa"),
+    ];
+
+    for (label, rel) in kernels {
+        let kernel_path = root.join(rel);
+        let orig_src = fs::read_to_string(&kernel_path).expect("read OS kernel .nssa");
+        let prog1 = parse_store_world_ssa_with_resolver(&orig_src, &resolver)
+            .unwrap_or_else(|e| panic!("parse original {rel}: {e}"));
+        let arena1 = FlatDagArena::from_store_world_prog(&prog1)
+            .unwrap_or_else(|e| panic!("lower original {rel}: {e}"));
+        let wire1 = arena1.encode_nfd1().expect("encode wire1");
+        let root1 = arena1.root_digest().to_hex().as_str().to_string();
+        let ssa_b3_1 = prog1.ssa_blake3().to_string();
+
+        let nfd1_path = dir.path().join(format!("{label}.nfd1"));
+        fs::write(&nfd1_path, &wire1).expect("write .nfd1");
+
+        // 1. Project NFD1 -> canonical .nssa via `noble dag view --style nssa`.
+        let fn_name = format!("{label}_projected");
+        let view_out = Command::new(noble_bin())
+            .args(["dag", "view"])
+            .arg(&nfd1_path)
+            .args(["--style", "nssa", "--fn-name", &fn_name])
+            .output()
+            .expect("run noble dag view --style nssa");
+        assert!(
+            view_out.status.success(),
+            "noble dag view --style nssa failed for {rel}: {}",
+            String::from_utf8_lossy(&view_out.stderr)
+        );
+        let rendered_nssa =
+            String::from_utf8(view_out.stdout).expect("rendered .nssa is valid UTF-8");
+        assert!(
+            rendered_nssa.contains(&format!("fn {fn_name}(")),
+            "rendered .nssa missing expected function name for {rel}"
+        );
+
+        // 2. Re-parse rendered .nssa -> re-lower -> re-encode NFD1: must be BIT-IDENTICAL!
+        let prog2 = parse_store_world_ssa_with_resolver(&rendered_nssa, &resolver)
+            .unwrap_or_else(|e| panic!("re-parse rendered .nssa for {rel}: {e}\n{rendered_nssa}"));
+        let arena2 = FlatDagArena::from_store_world_prog(&prog2)
+            .unwrap_or_else(|e| panic!("re-lower rendered .nssa for {rel}: {e}"));
+        let wire2 = arena2.encode_nfd1().expect("encode wire2");
+        let root2 = arena2.root_digest().to_hex().as_str().to_string();
+        let ssa_b3_2 = prog2.ssa_blake3().to_string();
+
+        assert_eq!(
+            ssa_b3_2, ssa_b3_1,
+            "canonical_ssa_blake3 mismatch after NFD1 -> .nssa -> NFD1 round-trip for {rel}"
+        );
+        assert_eq!(
+            root2, root1,
+            "root_digest mismatch after NFD1 -> .nssa -> NFD1 round-trip for {rel}"
+        );
+        assert_eq!(
+            wire2, wire1,
+            "NFD1 wire bytes not bit-identical after round-trip for {rel}"
+        );
+
+        // 3. `noble dag diff` between original .nfd1 and projected .nssa confirms wire identity.
+        let projected_nssa_path = dir.path().join(format!("{label}.projected.nssa"));
+        fs::write(&projected_nssa_path, &rendered_nssa).expect("write projected .nssa");
+        let diff_out = Command::new(noble_bin())
+            .args(["dag", "diff"])
+            .arg(&nfd1_path)
+            .arg(&projected_nssa_path)
+            .args(["--fail-on-diff", "--json"])
+            .output()
+            .expect("run noble dag diff on projected .nssa");
+        assert!(
+            diff_out.status.success(),
+            "dag diff failed for {rel}: {}",
+            String::from_utf8_lossy(&diff_out.stderr)
+        );
+        let diff_json: Value = serde_json::from_slice(&diff_out.stdout).expect("parse diff json");
+        assert_eq!(diff_json["alpha_equivalent"], true);
+        assert_eq!(diff_json["wire_identical"], true);
+
+        // 4. JSON mode reports schema, identity digests, and exact rendered .nssa text.
+        let json_out = Command::new(noble_bin())
+            .args(["dag", "view"])
+            .arg(&nfd1_path)
+            .args(["--style=nssa", "--fn-name", &fn_name, "--json"])
+            .output()
+            .expect("run noble dag view --json");
+        assert!(json_out.status.success());
+        let view_json: Value = serde_json::from_slice(&json_out.stdout).expect("parse view json");
+        assert_eq!(view_json["schema"], DAG_VIEW_SCHEMA_V1);
+        assert_eq!(view_json["ok"], true);
+        assert_eq!(view_json["format"], "NFD1");
+        assert_eq!(view_json["execution_admitted"], false);
+        assert_eq!(view_json["non_authoritative_view_only"], false);
+        assert_eq!(view_json["style"], "nssa");
+        assert_eq!(view_json["root_kind"], "StoreWorldProgRoot");
+        assert_eq!(view_json["root_digest"], root1);
+        assert_eq!(view_json["canonical_ssa_blake3"], ssa_b3_1);
+        assert_eq!(view_json["rendered"], rendered_nssa);
+    }
+}
+
+#[test]
+fn noble_dag_view_projects_rust_c_and_annotated_with_mandatory_banner() {
+    let root = repo_root();
+    let dir = TempDirGuard::create("dag-view-rust-c");
+    let kernel_path = root.join("kernels/os/os_linear_ring.nssa");
+    let nfd1_path = dir.path().join("os_linear_ring.nfd1");
+
+    let enc = Command::new(noble_bin())
+        .args(["dag", "encode"])
+        .arg(&kernel_path)
+        .args(["--out"])
+        .arg(&nfd1_path)
+        .output()
+        .expect("encode os_linear_ring.nssa");
+    assert!(enc.status.success());
+
+    // 1. `--style rust` emits NON_AUTHORITATIVE_VIEW_ONLY banner on line 1 + Rust signature.
+    let rust_out = Command::new(noble_bin())
+        .args(["dag", "view"])
+        .arg(&nfd1_path)
+        .args(["--style", "rust", "--fn-name", "ring_step"])
+        .output()
+        .expect("run noble dag view --style rust");
+    assert!(
+        rust_out.status.success(),
+        "noble dag view --style rust failed: {}",
+        String::from_utf8_lossy(&rust_out.stderr)
+    );
+    let rust_text = String::from_utf8(rust_out.stdout).expect("rust view utf8");
+    let rust_first = rust_text.lines().next().unwrap_or("");
+    assert!(
+        rust_first.starts_with(NON_AUTHORITATIVE_VIEW_BANNER_PREFIX),
+        "rust view missing mandatory banner on line 1: {rust_first}"
+    );
+    assert!(rust_text.contains("pub fn ring_step("));
+    assert!(rust_text.contains("&mut [u8]"));
+
+    // 2. `--style c` emits NON_AUTHORITATIVE_VIEW_ONLY banner on line 1 + C signature.
+    let c_out = Command::new(noble_bin())
+        .args(["dag", "view"])
+        .arg(&nfd1_path)
+        .args(["--style", "c", "--fn-name", "ring_step"])
+        .output()
+        .expect("run noble dag view --style c");
+    assert!(
+        c_out.status.success(),
+        "noble dag view --style c failed: {}",
+        String::from_utf8_lossy(&c_out.stderr)
+    );
+    let c_text = String::from_utf8(c_out.stdout).expect("c view utf8");
+    let c_first = c_text.lines().next().unwrap_or("");
+    assert!(
+        c_first.starts_with(NON_AUTHORITATIVE_VIEW_BANNER_PREFIX),
+        "c view missing mandatory banner on line 1: {c_first}"
+    );
+    assert!(c_text.contains("int64_t ring_step("));
+    assert!(c_text.contains("uint8_t *"));
+
+    // 3. `--style nssa-annotated --json` sets non_authoritative_view_only: true & banner.
+    let ann_out = Command::new(noble_bin())
+        .args(["dag", "view"])
+        .arg(&nfd1_path)
+        .args(["--style", "nssa-annotated", "--json"])
+        .output()
+        .expect("run noble dag view --style nssa-annotated --json");
+    assert!(
+        ann_out.status.success(),
+        "noble dag view --style nssa-annotated failed: {}",
+        String::from_utf8_lossy(&ann_out.stderr)
+    );
+    let ann_json: Value = serde_json::from_slice(&ann_out.stdout).expect("parse annotated json");
+    assert_eq!(ann_json["schema"], DAG_VIEW_SCHEMA_V1);
+    assert_eq!(ann_json["non_authoritative_view_only"], true);
+    assert_eq!(ann_json["execution_admitted"], false);
+    assert_eq!(ann_json["style"], "nssa-annotated");
+    let ann_rendered = ann_json["rendered"].as_str().expect("rendered string");
+    assert!(ann_rendered.starts_with(NON_AUTHORITATIVE_VIEW_BANNER_PREFIX));
+}
+
+#[test]
+fn noble_dag_view_roundtrips_all_pre_directives_be_volatile_break_and_builtin_call() {
+    let dir = TempDirGuard::create("dag-view-extended");
+    let resolver = BuiltinCalleeResolver::with_builtin_proved_kernels();
+
+    let src = "\
+@pre readable_const 0 64
+@pre writable_const 1 64
+@pre readable_slice 0 2 64
+@pre writable_table 1 2 8 8
+@pre arg_bounds 2 0 8
+@pre has_world_token false
+fn extended_probe(buf.u8 %in_buf, buf.u8 %out_buf, %n: i64, %seed: i64) -> i64 {
+  %zero = const 0
+  %one = const 1
+  let mut %acc = copy %seed
+  for %i in 0..%n {
+    %w_be = buf.load_be.volatile.u32 %in_buf, %zero
+    %acc = i64.xor %acc, %w_be
+    buf.store_be.volatile.u32 %out_buf, %zero, %acc
+    %stop = i64.eq %i, %one
+    break_if %stop
+  }
+  %h = call @fnv1a_hash_u8#8e0f023e72f46726fd3e153f74f383f6980c586b5ecddbaaa8544639d65de2fe(%in_buf, %n)
+  %res = i64.add %acc, %h
+  ret %res
+}
+";
+    let prog1 = parse_store_world_ssa_with_resolver(src, &resolver).expect("parse extended .nssa");
+    let arena1 = FlatDagArena::from_store_world_prog(&prog1).expect("lower extended .nssa");
+    let wire1 = arena1.encode_nfd1().expect("encode extended NFD1");
+    let nfd1_path = dir.path().join("extended.nfd1");
+    fs::write(&nfd1_path, &wire1).expect("write extended.nfd1");
+
+    let view_out = Command::new(noble_bin())
+        .args(["dag", "view"])
+        .arg(&nfd1_path)
+        .args(["--style", "nssa"])
+        .output()
+        .expect("run noble dag view on extended .nfd1");
+    assert!(
+        view_out.status.success(),
+        "extended dag view failed: {}",
+        String::from_utf8_lossy(&view_out.stderr)
+    );
+    let rendered = String::from_utf8(view_out.stdout).expect("extended rendered utf8");
+    assert!(rendered.contains("@pre readable_const 0 64"));
+    assert!(rendered.contains("@pre writable_const 1 64"));
+    assert!(rendered.contains("@pre readable_slice 0 2 64"));
+    assert!(rendered.contains("@pre writable_table 1 2 8 8"));
+    assert!(rendered.contains("@pre arg_bounds 2 0 8"));
+    assert!(rendered.contains("@pre has_world_token false"));
+    assert!(rendered.contains("buf.load_be.volatile.u32"));
+    assert!(rendered.contains("buf.store_be.volatile.u32"));
+    assert!(rendered.contains("break_if "));
+    assert!(rendered.contains("call @fnv1a_hash_u8#"));
+
+    let prog2 =
+        parse_store_world_ssa_with_resolver(&rendered, &resolver).expect("re-parse extended");
+    let arena2 = FlatDagArena::from_store_world_prog(&prog2).expect("re-lower extended");
+    let wire2 = arena2.encode_nfd1().expect("re-encode extended");
+    assert_eq!(prog2.ssa_blake3(), prog1.ssa_blake3());
+    assert_eq!(arena2.root_digest(), arena1.root_digest());
+    assert_eq!(wire2, wire1);
+}
+
+#[test]
+fn noble_dag_view_handles_refined_type_root_and_rejects_tampered_nfd1_fail_closed() {
+    let dir = TempDirGuard::create("dag-view-refined-tamper");
+
+    // 1. RefinedTypeRoot renders canonical refinement type cleanly under `--style nssa`.
+    let pred = parse_refine_pred("1 <= x && x <= 4096 && (x & 7) == 0").expect("parse pred");
+    let refined =
+        canonicalize_pred_with_binder(RefinePrimType::U64, &pred, Some("x"), &BTreeSet::new())
+            .expect("canonicalize refined type");
+    let ref_arena =
+        FlatDagArena::from_canonical_refined_type(&refined).expect("lower refined type");
+    let ref_wire = ref_arena.encode_nfd1().expect("encode refined NFD1");
+    let ref_path = dir.path().join("refined.nfd1");
+    fs::write(&ref_path, &ref_wire).expect("write refined.nfd1");
+
+    let ref_text_out = Command::new(noble_bin())
+        .args(["dag", "view"])
+        .arg(&ref_path)
+        .output()
+        .expect("run noble dag view on refined.nfd1");
+    assert!(
+        ref_text_out.status.success(),
+        "dag view on refined.nfd1 failed: {}",
+        String::from_utf8_lossy(&ref_text_out.stderr)
+    );
+    let ref_text = String::from_utf8(ref_text_out.stdout).expect("refined view utf8");
+    let expected_refined = format!("u64 where {}\n", refined.canon_pred_string());
+    assert_eq!(ref_text, expected_refined);
+
+    let ref_json_out = Command::new(noble_bin())
+        .args(["dag", "view"])
+        .arg(&ref_path)
+        .arg("--json")
+        .output()
+        .expect("run noble dag view --json on refined.nfd1");
+    assert!(ref_json_out.status.success());
+    let ref_json: Value = serde_json::from_slice(&ref_json_out.stdout).expect("parse refined json");
+    assert_eq!(ref_json["schema"], DAG_VIEW_SCHEMA_V1);
+    assert_eq!(ref_json["root_kind"], "RefinedTypeRoot");
+    assert_eq!(
+        ref_json["refine_type_id"],
+        refined.refine_type_id().to_hex().as_str()
+    );
+    assert_eq!(ref_json["rendered"], expected_refined);
+    assert_eq!(ref_json["execution_admitted"], false);
+
+    // 2. RefinedTypeRoot rejects `--style rust` fail-closed.
+    let ref_rust_out = Command::new(noble_bin())
+        .args(["dag", "view"])
+        .arg(&ref_path)
+        .args(["--style", "rust"])
+        .output()
+        .expect("run dag view --style rust on refined.nfd1");
+    assert!(!ref_rust_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&ref_rust_out.stderr).contains(E_NFD1_VIEW_UNSUPPORTED_ROOT),
+        "expected {E_NFD1_VIEW_UNSUPPORTED_ROOT}, got: {}",
+        String::from_utf8_lossy(&ref_rust_out.stderr)
+    );
+
+    // 3. StandaloneNode rejects `noble dag view` fail-closed.
+    let stmt_arena =
+        FlatDagArena::from_store_world_stmt(&StoreWorldStmt::SetConst { dst: 0, imm: 42 })
+            .expect("lower standalone stmt");
+    let stmt_path = dir.path().join("standalone.nfd1");
+    fs::write(&stmt_path, stmt_arena.encode_nfd1().expect("encode stmt")).expect("write stmt");
+    let stmt_out = Command::new(noble_bin())
+        .args(["dag", "view"])
+        .arg(&stmt_path)
+        .output()
+        .expect("run dag view on standalone.nfd1");
+    assert!(!stmt_out.status.success());
+    assert!(String::from_utf8_lossy(&stmt_out.stderr).contains(E_NFD1_VIEW_UNSUPPORTED_ROOT));
+
+    // 4. 1-bit tampered `.nfd1` fails closed with E_FLAT_DAG_DIGEST_MISMATCH.
+    let mut tampered_wire = ref_wire.clone();
+    tampered_wire[16] ^= 0x01;
+    let tampered_path = dir.path().join("tampered.nfd1");
+    fs::write(&tampered_path, &tampered_wire).expect("write tampered.nfd1");
+    let tamper_out = Command::new(noble_bin())
+        .args(["dag", "view"])
+        .arg(&tampered_path)
+        .output()
+        .expect("run dag view on tampered.nfd1");
+    assert!(!tamper_out.status.success());
+    let tamper_err = String::from_utf8_lossy(&tamper_out.stderr);
+    assert!(
+        tamper_err.contains(E_FLAT_DAG_DIGEST_MISMATCH),
+        "expected {E_FLAT_DAG_DIGEST_MISMATCH}, got: {tamper_err}"
+    );
+
+    // 5. Invalid `--style` and `--fn-name` fail closed.
+    let bad_style = Command::new(noble_bin())
+        .args(["dag", "view"])
+        .arg(&ref_path)
+        .args(["--style", "python"])
+        .output()
+        .expect("run dag view with bad style");
+    assert!(!bad_style.status.success());
+    assert!(String::from_utf8_lossy(&bad_style.stderr).contains(E_NFD1_VIEW_INVALID_STYLE));
+
+    let bad_fn = Command::new(noble_bin())
+        .args(["dag", "view"])
+        .arg(&ref_path)
+        .args(["--fn-name", "123-bad"])
+        .output()
+        .expect("run dag view with bad fn-name");
+    assert!(!bad_fn.status.success());
+    assert!(String::from_utf8_lossy(&bad_fn.stderr).contains(E_NFD1_VIEW_INVALID_FN_NAME));
+}
+
+#[test]
+fn dag_cli_audit_negative_controls_symlinks_readonly_store_and_json_ok() {
+    let dir = TempDirGuard::create("audit_neg");
+    let kernel = repo_root().join("kernels/os/os_linear_ring.nssa");
+
+    // 1. P1-1: symlinked `--out` parent directory and leaf symlink are both rejected fail-closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let victim = dir.path().join("victim");
+        fs::create_dir_all(&victim).expect("create victim");
+        let link_parent = dir.path().join("out_link");
+        symlink(&victim, &link_parent).expect("create parent symlink");
+        let target_through_parent = link_parent.join("escaped.nfd1");
+        let out_parent = Command::new(noble_bin())
+            .args(["dag", "encode"])
+            .arg(&kernel)
+            .arg("--out")
+            .arg(&target_through_parent)
+            .output()
+            .expect("run encode through parent symlink");
+        assert!(!out_parent.status.success());
+        assert!(!victim.join("escaped.nfd1").exists());
+
+        let leaf_target = dir.path().join("leaf_victim.nfd1");
+        let leaf_link = dir.path().join("leaf_link.nfd1");
+        symlink(&leaf_target, &leaf_link).expect("create leaf symlink");
+        let out_leaf = Command::new(noble_bin())
+            .args(["dag", "encode"])
+            .arg(&kernel)
+            .arg("--out")
+            .arg(&leaf_link)
+            .output()
+            .expect("run encode through leaf symlink");
+        assert!(!out_leaf.status.success());
+        assert!(!leaf_target.exists());
+    }
+
+    // 2. P2-2: read-only `store-get` on nonexistent `--store` fails closed without creating dirs.
+    let missing_store = dir.path().join("nonexistent_store_dir");
+    let zero_hex = "0".repeat(64);
+    let get_missing = Command::new(noble_bin())
+        .args(["dag", "store-get", "--store"])
+        .arg(&missing_store)
+        .args(["--blob", &zero_hex, "--root", &zero_hex])
+        .output()
+        .expect("run store-get on missing store");
+    assert!(!get_missing.status.success());
+    assert!(
+        !missing_store.exists(),
+        "read-only store-get must not create nonexistent store directory"
+    );
+
+    // 3. P2-3: `diff --fail-on-diff --json` emits `"ok": false` on non-zero exit.
+    let other_kernel = repo_root().join("kernels/os/os_kv_engine.nssa");
+    let diff_fail = Command::new(noble_bin())
+        .args(["dag", "diff"])
+        .arg(&kernel)
+        .arg(&other_kernel)
+        .args(["--fail-on-diff", "--json"])
+        .output()
+        .expect("run diff --fail-on-diff --json");
+    assert!(!diff_fail.status.success());
+    let diff_json: Value =
+        serde_json::from_slice(&diff_fail.stdout).expect("parse diff --fail-on-diff json");
+    assert_eq!(diff_json["ok"], false);
+    assert_eq!(diff_json["alpha_equivalent"], false);
+    assert_eq!(diff_json["error_code"], E_NDAG_DIFF_MISMATCH);
+
+    // 4. P3-5 & P3-6: uppercase/short hex rejected, `--out --json` rejected, >4 MiB file rejected.
+    let upper_hex = "A".repeat(64);
+    let bad_hex = Command::new(noble_bin())
+        .args(["dag", "store-get", "--store"])
+        .arg(&missing_store)
+        .args(["--blob", &upper_hex, "--root", &zero_hex])
+        .output()
+        .expect("run store-get uppercase hex");
+    assert_eq!(bad_hex.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_hex.stderr).contains(E_NDAG_USAGE));
+
+    let bad_flag_val = Command::new(noble_bin())
+        .args(["dag", "encode"])
+        .arg(&kernel)
+        .args(["--out", "--json"])
+        .output()
+        .expect("run encode --out --json");
+    assert_eq!(bad_flag_val.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_flag_val.stderr).contains(E_NDAG_USAGE));
+
+    let huge_path = dir.path().join("huge.nfd1");
+    fs::write(&huge_path, vec![0u8; MAX_FLAT_DAG_BYTES + 1]).expect("write >4MiB file");
+    let huge_out = Command::new(noble_bin())
+        .args(["dag", "inspect"])
+        .arg(&huge_path)
+        .output()
+        .expect("run inspect on >4MiB file");
+    assert!(!huge_out.status.success());
 }

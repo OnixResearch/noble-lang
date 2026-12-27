@@ -18,6 +18,7 @@ pub mod linkset;
 pub mod lms_signer;
 pub mod mcp_server;
 pub mod native_refine_cli;
+pub mod nfd1_view;
 pub mod option_b_sketch;
 pub mod parallel_kernel;
 pub mod release_bundle;
