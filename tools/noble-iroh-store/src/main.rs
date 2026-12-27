@@ -25,7 +25,8 @@ use noble_iroh_store::disk_store::{
     gc_unreferenced_blobs, write_file_atomic_nofollow, DataDirLayout, DiskBlobStore, DiskDocIndex,
 };
 use noble_iroh_store::foundry_daemon::{
-    ALL_CANONICAL_STANDARD_IDS, E_FOUNDRY_NO_CODE_BOUND_PROOFS, MAX_FOUNDRY_ROUNDS,
+    build_foundry_bound_x86_64_elf64, ALL_CANONICAL_STANDARD_IDS, E_FOUNDRY_NO_CODE_BOUND_PROOFS,
+    MAX_FOUNDRY_ROUNDS,
 };
 use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
 use noble_iroh_store::gossip_mesh::{
@@ -2168,44 +2169,6 @@ impl IrohRsiH5Signer {
     }
 }
 
-fn iroh_rsi_build_bound_x86_64_elf64(exec_text: &[u8], payload_tag: u8) -> Vec<u8> {
-    const RO_END: usize = 8192;
-    let mut buf = vec![0u8; RO_END + exec_text.len()];
-    buf[0..4].copy_from_slice(b"\x7fELF");
-    buf[4] = 2;
-    buf[5] = 1;
-    buf[6] = 1;
-    buf[16..18].copy_from_slice(&3u16.to_le_bytes());
-    buf[18..20].copy_from_slice(&62u16.to_le_bytes());
-    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
-    buf[24..32].copy_from_slice(&(RO_END as u64).to_le_bytes());
-    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
-    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
-    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
-    buf[56..58].copy_from_slice(&2u16.to_le_bytes());
-
-    let p0 = 64usize;
-    buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
-    buf[p0 + 4..p0 + 8].copy_from_slice(&4u32.to_le_bytes());
-    buf[p0 + 32..p0 + 40].copy_from_slice(&(RO_END as u64).to_le_bytes());
-    buf[p0 + 40..p0 + 48].copy_from_slice(&(RO_END as u64).to_le_bytes());
-    buf[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
-    buf[256..RO_END].fill(payload_tag);
-
-    let p1 = p0 + 56;
-    let clen = exec_text.len() as u64;
-    buf[p1..p1 + 4].copy_from_slice(&1u32.to_le_bytes());
-    buf[p1 + 4..p1 + 8].copy_from_slice(&5u32.to_le_bytes());
-    buf[p1 + 8..p1 + 16].copy_from_slice(&(RO_END as u64).to_le_bytes());
-    buf[p1 + 16..p1 + 24].copy_from_slice(&(RO_END as u64).to_le_bytes());
-    buf[p1 + 24..p1 + 32].copy_from_slice(&(RO_END as u64).to_le_bytes());
-    buf[p1 + 32..p1 + 40].copy_from_slice(&clen.to_le_bytes());
-    buf[p1 + 40..p1 + 48].copy_from_slice(&clen.to_le_bytes());
-    buf[p1 + 48..p1 + 56].copy_from_slice(&4096u64.to_le_bytes());
-    buf[RO_END..RO_END + exec_text.len()].copy_from_slice(exec_text);
-    buf
-}
-
 fn iroh_rsi_build_contract(
     max_stack_bytes: u64,
     max_insn_bound: u64,
@@ -2246,7 +2209,7 @@ fn iroh_rsi_build_candidate_stream_and_signing_msg(
     use noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes;
     use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 
-    let payload = iroh_rsi_build_bound_x86_64_elf64(code, payload_tag);
+    let payload = build_foundry_bound_x86_64_elf64(code, payload_tag);
     let code_len_u32 = u32::try_from(code.len()).map_err(|_| "code len exceeds u32".to_string())?;
     let syms = [NpkgV3BuildSymbol {
         name: IROH_RSI_MARKET_SYMBOL,

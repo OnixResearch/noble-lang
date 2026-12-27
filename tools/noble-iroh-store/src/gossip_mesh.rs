@@ -208,34 +208,43 @@ impl SubscribedSpecBinding {
         &self.abi_id
     }
 
-    /// Fail-closed check that `bundle`'s `(abi_id, spec_id, contract_id)` exactly match this pinned binding.
-    pub fn verify_bundle_identity(&self, bundle: &ImplBundle) -> Result<(), SpecBindingMismatch> {
+    fn verify_identity_triple(
+        &self,
+        actual_abi: &AbiId,
+        actual_spec: &SpecId,
+        actual_contract: &ContractId,
+    ) -> Result<(), SpecBindingMismatch> {
         let Self {
             spec_id,
             contract_id,
             abi_id,
         } = self;
-        if bundle.abi_id() != abi_id {
+        if actual_abi != abi_id {
             return Err(SpecBindingMismatch::AbiIdMismatch {
                 expected: abi_id.clone(),
-                actual: bundle.abi_id().clone(),
+                actual: actual_abi.clone(),
             });
         }
-        if bundle.spec_id() != spec_id {
+        if actual_spec != spec_id {
             return Err(SpecBindingMismatch::SpecIdMismatch {
                 abi_id: abi_id.clone(),
                 expected: spec_id.clone(),
-                actual: bundle.spec_id().clone(),
+                actual: actual_spec.clone(),
             });
         }
-        if bundle.contract_id() != contract_id {
+        if actual_contract != contract_id {
             return Err(SpecBindingMismatch::ContractIdMismatch {
                 abi_id: abi_id.clone(),
                 expected: contract_id.clone(),
-                actual: bundle.contract_id().clone(),
+                actual: actual_contract.clone(),
             });
         }
         Ok(())
+    }
+
+    /// Fail-closed check that `bundle`'s `(abi_id, spec_id, contract_id)` exactly match this pinned binding.
+    pub fn verify_bundle_identity(&self, bundle: &ImplBundle) -> Result<(), SpecBindingMismatch> {
+        self.verify_identity_triple(bundle.abi_id(), bundle.spec_id(), bundle.contract_id())
     }
 
     /// Fail-closed check that a verifier-minted `AdmissionReceipt`'s `(abi_id, spec_id, contract_id)`
@@ -244,32 +253,7 @@ impl SubscribedSpecBinding {
         &self,
         receipt: &AdmissionReceipt,
     ) -> Result<(), SpecBindingMismatch> {
-        let Self {
-            spec_id,
-            contract_id,
-            abi_id,
-        } = self;
-        if receipt.abi_id() != abi_id {
-            return Err(SpecBindingMismatch::AbiIdMismatch {
-                expected: abi_id.clone(),
-                actual: receipt.abi_id().clone(),
-            });
-        }
-        if receipt.spec_id() != spec_id {
-            return Err(SpecBindingMismatch::SpecIdMismatch {
-                abi_id: abi_id.clone(),
-                expected: spec_id.clone(),
-                actual: receipt.spec_id().clone(),
-            });
-        }
-        if receipt.contract_id() != contract_id {
-            return Err(SpecBindingMismatch::ContractIdMismatch {
-                abi_id: abi_id.clone(),
-                expected: contract_id.clone(),
-                actual: receipt.contract_id().clone(),
-            });
-        }
-        Ok(())
+        self.verify_identity_triple(receipt.abi_id(), receipt.spec_id(), receipt.contract_id())
     }
 }
 
@@ -530,7 +514,9 @@ impl PeerQuotaTracker {
                 }
                 Err(_) => {
                     self.rejections_total = self.rejections_total.saturating_add(1);
-                    return Err(PeerQuotaRejection::InvalidPolicy("invalid peer quota policy"));
+                    return Err(PeerQuotaRejection::InvalidPolicy(
+                        "invalid peer quota policy",
+                    ));
                 }
             }
         }
@@ -582,7 +568,9 @@ impl PeerQuotaTracker {
             }
             Err(_) => {
                 self.rejections_total = self.rejections_total.saturating_add(1);
-                Err(PeerQuotaRejection::InvalidPolicy("invalid peer quota policy"))
+                Err(PeerQuotaRejection::InvalidPolicy(
+                    "invalid peer quota policy",
+                ))
             }
         }
     }
@@ -847,7 +835,11 @@ impl MeshInnerState {
         next_strikes
     }
 
-    fn try_learn_transitive_peer(&mut self, sender_id: EndpointId, candidate: EndpointAddr) -> bool {
+    fn try_learn_transitive_peer(
+        &mut self,
+        sender_id: EndpointId,
+        candidate: EndpointAddr,
+    ) -> bool {
         if self.peer_book.is_seed(&candidate.id) {
             return false;
         }
@@ -1179,7 +1171,11 @@ impl GossipMeshNode {
     }
 
     /// Check whether `(bundle_hash, abi_id)` is currently quarantined.
-    pub fn is_quarantined(&self, bundle_hash: &BundleHash, abi_id: &AbiId) -> Result<bool, CoreError> {
+    pub fn is_quarantined(
+        &self,
+        bundle_hash: &BundleHash,
+        abi_id: &AbiId,
+    ) -> Result<bool, CoreError> {
         let guard = self
             .state
             .lock()
@@ -1349,13 +1345,16 @@ impl GossipMeshNode {
                 Arc::clone(&self.verifier_sem).acquire_owned(),
             )
             .await
-            .map_err(|_| CoreError::Verifier("timed out waiting for verifier semaphore".to_string()))?
+            .map_err(|_| {
+                CoreError::Verifier("timed out waiting for verifier semaphore".to_string())
+            })?
             .map_err(|_| CoreError::Verifier("verifier semaphore closed".to_string()))?;
             let verifier = Arc::clone(&self.verifier);
             let bundle_clone = bundle.clone();
-            let verdict = tokio::task::spawn_blocking(move || verifier.verify_bundle(&bundle_clone))
-                .await
-                .map_err(|e| CoreError::Verifier(format!("verifier task join error: {e}")))?;
+            let verdict =
+                tokio::task::spawn_blocking(move || verifier.verify_bundle(&bundle_clone))
+                    .await
+                    .map_err(|e| CoreError::Verifier(format!("verifier task join error: {e}")))?;
             drop(_verify_permit);
             if let AdmissionVerdict::Verified(receipt) = verdict {
                 if receipt.spec_id() != bundle.spec_id()
@@ -1364,10 +1363,9 @@ impl GossipMeshNode {
                     || receipt.artifact_blake3() != bundle.artifact_blake3()
                     || receipt.bundle_blake3() != bundle.bundle_blake3()
                 {
-                    let mut guard = self
-                        .state
-                        .lock()
-                        .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+                    let mut guard = self.state.lock().map_err(|_| {
+                        CoreError::Transport("mesh state lock poisoned".to_string())
+                    })?;
                     guard.announces_quarantined = guard.announces_quarantined.saturating_add(1);
                     guard.quarantined.insert(quarantine_key);
                     return Err(CoreError::Transport(
@@ -1562,8 +1560,7 @@ impl GossipMeshNode {
                 let node_conn = node.clone();
                 conn_tasks.spawn(async move {
                     let _conn_permit = conn_permit;
-                    let Ok(Ok(conn)) =
-                        tokio::time::timeout(GOSSIP_RPC_TIMEOUT, incoming).await
+                    let Ok(Ok(conn)) = tokio::time::timeout(GOSSIP_RPC_TIMEOUT, incoming).await
                     else {
                         return;
                     };
@@ -1641,11 +1638,8 @@ impl GossipMeshNode {
                                 let _peer_guard = peer_guard;
                                 match tokio::time::timeout(
                                     GOSSIP_RPC_TIMEOUT.saturating_mul(4),
-                                    node_stream.handle_gossip_bi_stream(
-                                        remote_id,
-                                        &mut send,
-                                        &mut recv,
-                                    ),
+                                    node_stream
+                                        .handle_gossip_bi_stream(remote_id, &mut send, &mut recv),
                                 )
                                 .await
                                 {
@@ -1683,9 +1677,7 @@ impl GossipMeshNode {
             self.record_strike_only(remote_id);
             return write_frame(send, GOSSIP_STATUS_ERR, b"gossip frame exceeds cap").await;
         }
-        let frame_bytes = u64::try_from(req_len)
-            .unwrap_or(u64::MAX)
-            .saturating_add(4);
+        let frame_bytes = u64::try_from(req_len).unwrap_or(u64::MAX).saturating_add(4);
         let now_secs = self.started_at.elapsed().as_secs();
         let quota_res = {
             let mut guard = self
@@ -1750,16 +1742,16 @@ impl GossipMeshNode {
                 for abi_hex in &subscribed_abis {
                     if let Err(e) = AbiId::parse_hex(abi_hex) {
                         self.record_strike_only(remote_id);
-                        return write_frame(send, GOSSIP_STATUS_ERR, e.to_string().as_bytes()).await;
+                        return write_frame(send, GOSSIP_STATUS_ERR, e.to_string().as_bytes())
+                            .await;
                     }
                 }
 
                 let self_addr = self.endpoint.addr();
                 let reply_peers = {
-                    let mut guard = self
-                        .state
-                        .lock()
-                        .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+                    let mut guard = self.state.lock().map_err(|_| {
+                        CoreError::Transport("mesh state lock poisoned".to_string())
+                    })?;
                     let mut changed = false;
                     if sender_addr.id != self_addr.id
                         && !guard.peer_book.is_seed(&sender_addr.id)
@@ -1812,16 +1804,13 @@ impl GossipMeshNode {
                 }
                 let self_id = self.endpoint.id();
                 {
-                    let mut guard = self
-                        .state
-                        .lock()
-                        .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
+                    let mut guard = self.state.lock().map_err(|_| {
+                        CoreError::Transport("mesh state lock poisoned".to_string())
+                    })?;
                     if matches!(guard.peer_exchange, PeerExchangePolicy::FullMeshDiscovery) {
                         let mut changed = false;
                         for p in peers {
-                            if p.id != self_id
-                                && guard.try_learn_transitive_peer(remote_id, p)
-                            {
+                            if p.id != self_id && guard.try_learn_transitive_peer(remote_id, p) {
                                 changed = true;
                             }
                         }
@@ -1846,15 +1835,21 @@ impl GossipMeshNode {
                 }
                 let parsed_abi = match AbiId::parse_hex(&abi_id) {
                     Ok(a) => a,
-                    Err(e) => return write_frame(send, GOSSIP_STATUS_ERR, e.to_string().as_bytes()).await,
+                    Err(e) => {
+                        return write_frame(send, GOSSIP_STATUS_ERR, e.to_string().as_bytes()).await
+                    }
                 };
                 let parsed_artifact = match Blake3Hex32::parse_hex(&artifact_blake3) {
                     Ok(a) => a,
-                    Err(e) => return write_frame(send, GOSSIP_STATUS_ERR, e.to_string().as_bytes()).await,
+                    Err(e) => {
+                        return write_frame(send, GOSSIP_STATUS_ERR, e.to_string().as_bytes()).await
+                    }
                 };
                 let parsed_bundle_hash = match BundleHash::parse_hex(&bundle_hash) {
                     Ok(h) => h,
-                    Err(e) => return write_frame(send, GOSSIP_STATUS_ERR, e.to_string().as_bytes()).await,
+                    Err(e) => {
+                        return write_frame(send, GOSSIP_STATUS_ERR, e.to_string().as_bytes()).await
+                    }
                 };
                 let clamped_ttl = hop_ttl.min(MAX_GOSSIP_HOPS);
 
@@ -2043,9 +2038,10 @@ impl GossipMeshNode {
         .map_err(|_| "verifier semaphore closed".to_string())?;
         let verifier = Arc::clone(&self.verifier);
         let bundle_for_verify = bundle.clone();
-        let verdict = tokio::task::spawn_blocking(move || verifier.verify_bundle(&bundle_for_verify))
-            .await
-            .map_err(|e| format!("verifier task join error: {e}"))?;
+        let verdict =
+            tokio::task::spawn_blocking(move || verifier.verify_bundle(&bundle_for_verify))
+                .await
+                .map_err(|e| format!("verifier task join error: {e}"))?;
         drop(_verify_permit);
 
         let receipt = match verdict {
@@ -2056,7 +2052,9 @@ impl GossipMeshNode {
                 evidence: _,
             } => {
                 self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
-                return Err(format!("research-only evidence refused from slot admission ({code}): {reason}"));
+                return Err(format!(
+                    "research-only evidence refused from slot admission ({code}): {reason}"
+                ));
             }
             AdmissionVerdict::Rejected { code, reason } => {
                 self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
@@ -2074,7 +2072,9 @@ impl GossipMeshNode {
             || receipt.proven_stack_bytes() > stack_bytes
         {
             self.record_quarantine(sender_id, quarantine_key, QuarantineScope::RecordBundle);
-            return Err("verifier receipt binding or proven bound mismatch (quarantined)".to_string());
+            return Err(
+                "verifier receipt binding or proven bound mismatch (quarantined)".to_string(),
+            );
         }
 
         // Re-check pinned `(spec_id, contract_id, abi_id)` against BOTH bundle and receipt
@@ -2106,8 +2106,8 @@ impl GossipMeshNode {
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
             .take(AuthorId::MAX_LEN)
             .collect();
-        let author = AuthorId::parse(&sanitized)
-            .map_err(|e| format!("invalid peer author id: {e}"))?;
+        let author =
+            AuthorId::parse(&sanitized).map_err(|e| format!("invalid peer author id: {e}"))?;
         self.docs
             .publish_entry(DocIndexEntry {
                 key: bundle.doc_key(),
@@ -2204,8 +2204,7 @@ impl GossipMeshNode {
             }
             if forwarded > 0 {
                 if let Ok(mut guard) = self.state.lock() {
-                    guard.announces_forwarded =
-                        guard.announces_forwarded.saturating_add(forwarded);
+                    guard.announces_forwarded = guard.announces_forwarded.saturating_add(forwarded);
                 }
             }
         }
@@ -2219,12 +2218,7 @@ impl GossipMeshNode {
         }
     }
 
-    fn record_quarantine(
-        &self,
-        sender_id: EndpointId,
-        key: QuarantineKey,
-        scope: QuarantineScope,
-    ) {
+    fn record_quarantine(&self, sender_id: EndpointId, key: QuarantineKey, scope: QuarantineScope) {
         if let Ok(mut guard) = self.state.lock() {
             guard.announces_quarantined = guard.announces_quarantined.saturating_add(1);
             guard.record_peer_strike(sender_id);
@@ -2313,7 +2307,9 @@ async fn send_gossip_message_inner(
 
     if status != GOSSIP_STATUS_OK {
         let reason = String::from_utf8_lossy(&resp_bytes).to_string();
-        return Err(CoreError::Transport(format!("gossip peer rejected: {reason}")));
+        return Err(CoreError::Transport(format!(
+            "gossip peer rejected: {reason}"
+        )));
     }
     if resp_bytes.is_empty() {
         return Ok(None);
@@ -2323,4 +2319,3 @@ async fn send_gossip_message_inner(
         .map_err(|e| CoreError::MalformedJson(format!("gossip reply: {e}")))?;
     Ok(Some(reply))
 }
-

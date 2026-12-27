@@ -55,8 +55,10 @@ impl DiskSubtypeEdgeStore {
     }
 
     pub fn edge_path(&self, edge_digest: &[u8; 32]) -> PathBuf {
-        self.edges_dir
-            .join(format!("{}{EDGE_FILE_SUFFIX}", encode_hex_lower(edge_digest)))
+        self.edges_dir.join(format!(
+            "{}{EDGE_FILE_SUFFIX}",
+            encode_hex_lower(edge_digest)
+        ))
     }
 
     pub fn upgrade_cert_path(&self, cert_digest: &[u8; 32]) -> PathBuf {
@@ -78,31 +80,92 @@ impl DiskSubtypeEdgeStore {
         Ok(verified)
     }
 
-    /// Persist a verified subtyping edge atomically using `O_NOFOLLOW` temp file rename.
-    pub fn put_verified_edge(
-        &self,
-        edge: &VerifiedNstoSubtypeEdge,
-    ) -> Result<(), NstoSubtypeError> {
+    fn verify_edges_dir(&self) -> Result<(), NstoSubtypeError> {
         verify_existing_dir_no_symlinks(&self.edges_dir).map_err(|e| {
             NstoSubtypeError::new(
                 NstoSubtypeErrorKind::WireInvalid,
                 format!("edges_dir symlink check failed: {e}"),
             )
-        })?;
-        let dest = self.edge_path(&edge.edge_digest_blake3());
-        reject_symlink_dest(&dest).map_err(|e| {
+        })
+    }
+
+    fn write_verified_record(
+        &self,
+        dest: &Path,
+        wire: &[u8],
+        label: &str,
+    ) -> Result<(), NstoSubtypeError> {
+        reject_symlink_dest(dest).map_err(|e| {
             NstoSubtypeError::new(
                 NstoSubtypeErrorKind::WireInvalid,
-                format!("edge destination symlink check failed: {e}"),
+                format!("{label} destination symlink check failed: {e}"),
             )
         })?;
-        let wire = edge.encode_wire_json()?;
-        write_file_atomic_nofollow(&dest, &wire).map_err(|e| {
+        write_file_atomic_nofollow(dest, wire).map_err(|e| {
             NstoSubtypeError::new(
                 NstoSubtypeErrorKind::WireInvalid,
-                format!("atomic write subtype edge `{}`: {e}", dest.display()),
+                format!("atomic write {label} `{}`: {e}", dest.display()),
             )
         })
+    }
+
+    fn read_verified_record<T>(
+        &self,
+        path: &Path,
+        expected_digest: &[u8; 32],
+        label: &str,
+        decode: impl FnOnce(&[u8]) -> Result<T, NstoSubtypeError>,
+        digest_of: impl FnOnce(&T) -> ([u8; 32], String),
+    ) -> Result<Option<T>, NstoSubtypeError> {
+        self.verify_edges_dir()?;
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(NstoSubtypeError::new(
+                        NstoSubtypeErrorKind::WireInvalid,
+                        format!(
+                            "{label} `{}` must be a regular non-symlink file",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(NstoSubtypeError::new(
+                    NstoSubtypeErrorKind::WireInvalid,
+                    format!("stat {label} `{}`: {e}", path.display()),
+                ));
+            }
+        }
+        let raw = read_regular_file_nofollow(path, MAX_NSTO_SUBTYPE_WIRE_BYTES).map_err(|e| {
+            let ce = map_read_err(path, e);
+            NstoSubtypeError::new(NstoSubtypeErrorKind::WireInvalid, format!("{ce}"))
+        })?;
+        let verified = decode(&raw)?;
+        let (actual_digest, actual_hex) = digest_of(&verified);
+        if !ct_root_eq(&actual_digest, expected_digest) {
+            return Err(NstoSubtypeError::new(
+                NstoSubtypeErrorKind::DigestMismatch,
+                format!(
+                    "on-disk {label} `{}` digest {actual_hex} != requested {}",
+                    path.display(),
+                    encode_hex_lower(expected_digest)
+                ),
+            ));
+        }
+        Ok(Some(verified))
+    }
+
+    /// Persist a verified subtyping edge atomically using `O_NOFOLLOW` temp file rename.
+    pub fn put_verified_edge(
+        &self,
+        edge: &VerifiedNstoSubtypeEdge,
+    ) -> Result<(), NstoSubtypeError> {
+        self.verify_edges_dir()?;
+        let dest = self.edge_path(&edge.edge_digest_blake3());
+        let wire = edge.encode_wire_json()?;
+        self.write_verified_record(&dest, &wire, "subtype edge")
     }
 
     /// Read and semantically re-verify a subtyping edge by content-addressed digest.
@@ -111,47 +174,14 @@ impl DiskSubtypeEdgeStore {
         &self,
         expected_digest: &[u8; 32],
     ) -> Result<Option<VerifiedNstoSubtypeEdge>, NstoSubtypeError> {
-        verify_existing_dir_no_symlinks(&self.edges_dir).map_err(|e| {
-            NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!("edges_dir symlink check failed: {e}"),
-            )
-        })?;
         let path = self.edge_path(expected_digest);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(NstoSubtypeError::new(
-                        NstoSubtypeErrorKind::WireInvalid,
-                        format!("subtype edge `{}` must be a regular non-symlink file", path.display()),
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(NstoSubtypeError::new(
-                    NstoSubtypeErrorKind::WireInvalid,
-                    format!("stat subtype edge `{}`: {e}", path.display()),
-                ));
-            }
-        }
-        let raw = read_regular_file_nofollow(&path, MAX_NSTO_SUBTYPE_WIRE_BYTES).map_err(|e| {
-            let ce = map_read_err(&path, e);
-            NstoSubtypeError::new(NstoSubtypeErrorKind::WireInvalid, format!("{ce}"))
-        })?;
-        let verified = VerifiedNstoSubtypeEdge::decode_and_verify_json(&raw)?;
-        if !ct_root_eq(&verified.edge_digest_blake3(), expected_digest) {
-            return Err(NstoSubtypeError::new(
-                NstoSubtypeErrorKind::DigestMismatch,
-                format!(
-                    "on-disk edge `{}` digest {} != requested {}",
-                    path.display(),
-                    verified.edge_digest_hex(),
-                    encode_hex_lower(expected_digest)
-                ),
-            ));
-        }
-        Ok(Some(verified))
+        self.read_verified_record(
+            &path,
+            expected_digest,
+            "subtype edge",
+            VerifiedNstoSubtypeEdge::decode_and_verify_json,
+            |v| (v.edge_digest_blake3(), v.edge_digest_hex()),
+        )
     }
 
     /// Prove `old_callee -> new_callee` zero-reproof upgrade admissibility via
@@ -172,29 +202,13 @@ impl DiskSubtypeEdgeStore {
         &self,
         cert: &VerifiedNstoUpgradeCert,
     ) -> Result<(), NstoSubtypeError> {
-        verify_existing_dir_no_symlinks(&self.edges_dir).map_err(|e| {
-            NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!("edges_dir symlink check failed: {e}"),
-            )
-        })?;
+        self.verify_edges_dir()?;
         for edge in cert.verified_edges()? {
             self.put_verified_edge(&edge)?;
         }
         let dest = self.upgrade_cert_path(&cert.certificate_blake3());
-        reject_symlink_dest(&dest).map_err(|e| {
-            NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!("upgrade cert destination symlink check failed: {e}"),
-            )
-        })?;
         let wire = cert.encode_wire_json()?;
-        write_file_atomic_nofollow(&dest, &wire).map_err(|e| {
-            NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!("atomic write upgrade cert `{}`: {e}", dest.display()),
-            )
-        })
+        self.write_verified_record(&dest, &wire, "upgrade cert")
     }
 
     /// Read and semantically re-verify an upgrade certificate by `certificate_blake3`.
@@ -203,50 +217,14 @@ impl DiskSubtypeEdgeStore {
         &self,
         expected_cert_digest: &[u8; 32],
     ) -> Result<Option<VerifiedNstoUpgradeCert>, NstoSubtypeError> {
-        verify_existing_dir_no_symlinks(&self.edges_dir).map_err(|e| {
-            NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!("edges_dir symlink check failed: {e}"),
-            )
-        })?;
         let path = self.upgrade_cert_path(expected_cert_digest);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(NstoSubtypeError::new(
-                        NstoSubtypeErrorKind::WireInvalid,
-                        format!(
-                            "upgrade cert `{}` must be a regular non-symlink file",
-                            path.display()
-                        ),
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(NstoSubtypeError::new(
-                    NstoSubtypeErrorKind::WireInvalid,
-                    format!("stat upgrade cert `{}`: {e}", path.display()),
-                ));
-            }
-        }
-        let raw = read_regular_file_nofollow(&path, MAX_NSTO_SUBTYPE_WIRE_BYTES).map_err(|e| {
-            let ce = map_read_err(&path, e);
-            NstoSubtypeError::new(NstoSubtypeErrorKind::WireInvalid, format!("{ce}"))
-        })?;
-        let verified = VerifiedNstoUpgradeCert::decode_and_verify_json(&raw)?;
-        if !ct_root_eq(&verified.certificate_blake3(), expected_cert_digest) {
-            return Err(NstoSubtypeError::new(
-                NstoSubtypeErrorKind::DigestMismatch,
-                format!(
-                    "on-disk upgrade cert `{}` digest {} != requested {}",
-                    path.display(),
-                    verified.certificate_hex(),
-                    encode_hex_lower(expected_cert_digest)
-                ),
-            ));
-        }
-        Ok(Some(verified))
+        self.read_verified_record(
+            &path,
+            expected_cert_digest,
+            "upgrade cert",
+            VerifiedNstoUpgradeCert::decode_and_verify_json,
+            |v| (v.certificate_blake3(), v.certificate_hex()),
+        )
     }
 
     /// Load and semantically re-verify EVERY persisted subtyping edge and upgrade certificate

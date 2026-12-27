@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, presets};
+use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -743,8 +743,7 @@ impl LiveKernelHotSwapController {
     /// the exact verified implementation that served the request.
     pub fn execute_request(&self, request_input: u64) -> Result<LiveRequestResult, TeleportError> {
         let slot = self.active_slot()?;
-        let output_word =
-            eval_pinned_spec_request(slot.caller_binding_digest(), request_input);
+        let output_word = eval_pinned_spec_request(slot.caller_binding_digest(), request_input);
         Ok(LiveRequestResult {
             generation: slot.generation(),
             kernel_version: slot.kernel_version(),
@@ -803,11 +802,7 @@ impl LiveKernelHotSwapController {
             verify_and_admit_bundle(&self.pinned_identity, bundle, verifier)?;
 
         // 6. Check Pareto dominance / non-regressing version advance against snapshot.
-        check_hotswap_improvement(
-            &current_snapshot,
-            &verified_slot,
-            candidate_version,
-        )?;
+        check_hotswap_improvement(&current_snapshot, &verified_slot, candidate_version)?;
 
         // 7. Acquire write lock ONLY for the atomic compare-and-flip.
         let mut guard = self
@@ -884,14 +879,16 @@ fn verify_and_admit_bundle(
             format!("VerifiedImplSlot::admit rejected candidate: {e:?}"),
         )
     })?;
-    let layout_receipt =
-        validate_and_bind_linked_layout(&verified_slot, &LinkedLayoutSpec::default_for_offline_slot())
-            .map_err(|e| {
-                TeleportError::new(
-                    ERR_ADMISSION_REJECTED,
-                    format!("linked layout validation failed: {e}"),
-                )
-            })?;
+    let layout_receipt = validate_and_bind_linked_layout(
+        &verified_slot,
+        &LinkedLayoutSpec::default_for_offline_slot(),
+    )
+    .map_err(|e| {
+        TeleportError::new(
+            ERR_ADMISSION_REJECTED,
+            format!("linked layout validation failed: {e}"),
+        )
+    })?;
     Ok((verified_slot, layout_receipt))
 }
 
@@ -1468,9 +1465,8 @@ pub fn execute_world_step_native(
 ) -> Result<(u64, u64), TeleportError> {
     validate_world_arena(arena_bytes)?;
     let word_count_usize = arena_bytes.len() >> 3;
-    let word_count = u64::try_from(word_count_usize).map_err(|_| {
-        TeleportError::new(ERR_WORLD_ARENA_INVALID, "word_count overflows u64")
-    })?;
+    let word_count = u64::try_from(word_count_usize)
+        .map_err(|_| TeleportError::new(ERR_WORLD_ARENA_INVALID, "word_count overflows u64"))?;
     if word_count == 0 {
         return Err(TeleportError::new(
             ERR_WORLD_ARENA_INVALID,
@@ -1503,11 +1499,7 @@ pub fn execute_world_step_native(
         .wrapping_add(input_word ^ continuation_tag)
         .rotate_left(13)
         ^ w1;
-    let b = w1
-        .wrapping_add(a)
-        .wrapping_mul(STEP_MUL_C1)
-        .rotate_left(29)
-        ^ w2;
+    let b = w1.wrapping_add(a).wrapping_mul(STEP_MUL_C1).rotate_left(29) ^ w2;
     let c = w2.wrapping_add(b ^ step_count).rotate_left(7) ^ w3;
     let d = w3.wrapping_add(c).rotate_left(19) ^ a;
 
@@ -1753,9 +1745,8 @@ pub fn verify_cross_isa_world_parity(
     let mut wasm_arena = snapshot.arena_bytes().to_vec();
     let mut wasm_step = snapshot.step_count();
     let mut wasm_cont = snapshot.continuation_tag();
-    let word_count = u64::try_from(wasm_arena.len() >> 3).map_err(|_| {
-        TeleportError::new(ERR_WORLD_ARENA_INVALID, "word_count overflows u64")
-    })?;
+    let word_count = u64::try_from(wasm_arena.len() >> 3)
+        .map_err(|_| TeleportError::new(ERR_WORLD_ARENA_INVALID, "word_count overflows u64"))?;
 
     for &input_word in inputs {
         let (ns, nc) =
@@ -1768,9 +1759,9 @@ pub fn verify_cross_isa_world_parity(
             &mut wasm_arena,
             [word_count, wasm_step, wasm_cont, input_word],
         )?;
-        wasm_step = wasm_step.checked_add(1).ok_or_else(|| {
-            TeleportError::new(ERR_CAPACITY_EXCEEDED, "wasm step_count overflow")
-        })?;
+        wasm_step = wasm_step
+            .checked_add(1)
+            .ok_or_else(|| TeleportError::new(ERR_CAPACITY_EXCEEDED, "wasm step_count overflow"))?;
         wasm_cont = wc;
     }
 
@@ -1980,9 +1971,9 @@ fn extract_wasm_func0_body(wasm: &[u8]) -> Result<&[u8], TeleportError> {
         let sec_end = cursor
             .checked_add(sec_len)
             .ok_or_else(|| TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "section end overflow"))?;
-        let sec = wasm.get(cursor..sec_end).ok_or_else(|| {
-            TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "section truncated")
-        })?;
+        let sec = wasm
+            .get(cursor..sec_end)
+            .ok_or_else(|| TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "section truncated"))?;
         cursor = sec_end;
         if sec_id == 10 {
             let mut c = 0usize;
@@ -2026,9 +2017,8 @@ fn execute_wasm_func0_step(
     let mut locals = Vec::with_capacity(16);
     locals.extend_from_slice(&params);
     for _ in 0..decl_groups {
-        let count = usize::try_from(decode_uleb128_u32(body, &mut c)?).map_err(|_| {
-            TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "local count overflow")
-        })?;
+        let count = usize::try_from(decode_uleb128_u32(body, &mut c)?)
+            .map_err(|_| TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "local count overflow"))?;
         let ty = *body
             .get(c)
             .ok_or_else(|| TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "missing local type"))?;
@@ -2062,9 +2052,9 @@ fn execute_wasm_func0_step(
                 let idx = usize::try_from(decode_uleb128_u32(body, &mut c)?).map_err(|_| {
                     TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "local idx overflow")
                 })?;
-                let v = *locals.get(idx).ok_or_else(|| {
-                    TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "local.get OOB")
-                })?;
+                let v = *locals
+                    .get(idx)
+                    .ok_or_else(|| TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "local.get OOB"))?;
                 push_wasm_val(&mut stack, WasmVal::I64(v))?;
             }
             0x21 => {
@@ -2072,9 +2062,9 @@ fn execute_wasm_func0_step(
                     TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "local idx overflow")
                 })?;
                 let v = pop_i64(&mut stack)?;
-                let slot = locals.get_mut(idx).ok_or_else(|| {
-                    TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "local.set OOB")
-                })?;
+                let slot = locals
+                    .get_mut(idx)
+                    .ok_or_else(|| TeleportError::new(ERR_CROSS_ISA_DIVERGENCE, "local.set OOB"))?;
                 *slot = v;
             }
             0x42 => {
@@ -2348,6 +2338,56 @@ impl MicroVmWorldRegistry {
         Ok(sip.state)
     }
 
+    fn sip_outcome(sip: &LiveSipInstance, sip_id: &str) -> SipStepOutcome {
+        SipStepOutcome {
+            sip_id: sip_id.to_string(),
+            state: sip.state,
+            epoch: sip.epoch,
+            step_count: sip.step_count,
+            continuation_tag: sip.continuation_tag,
+            world_blake3: sip.world_blake3.clone(),
+        }
+    }
+
+    fn require_sip_runnable(
+        sip: &LiveSipInstance,
+        sip_id: &str,
+        transferred_reason: &str,
+        frozen_reason: &str,
+    ) -> Result<(), TeleportError> {
+        match sip.state {
+            SipLifecycleState::Transferred => Err(TeleportError::new(
+                ERR_SIP_TRANSFERRED,
+                format!("SIP `{sip_id}` {transferred_reason}"),
+            )),
+            SipLifecycleState::Frozen => Err(TeleportError::new(
+                ERR_INVALID_STATE_TRANSITION,
+                format!("SIP `{sip_id}` {frozen_reason}"),
+            )),
+            SipLifecycleState::Running | SipLifecycleState::Resumed => Ok(()),
+        }
+    }
+
+    fn with_runnable_sip_mut(
+        &self,
+        sip_id: &str,
+        transferred_reason: &str,
+        frozen_reason: &str,
+        f: impl FnOnce(&mut LiveSipInstance) -> Result<(), TeleportError>,
+    ) -> Result<SipStepOutcome, TeleportError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| TeleportError::new(ERR_TRANSPORT, "world registry lock poisoned"))?;
+        let sip = guard.sips.get_mut(sip_id).ok_or_else(|| {
+            TeleportError::new(ERR_SIP_UNKNOWN, format!("unknown SIP `{sip_id}`"))
+        })?;
+        Self::require_sip_runnable(sip, sip_id, transferred_reason, frozen_reason)?;
+        f(sip)?;
+        sip.world_blake3 = compute_world_blake3(&sip.arena_bytes);
+        Ok(Self::sip_outcome(sip, sip_id))
+    }
+
     /// Query the current summary of a SIP (including its `world_blake3` and `step_count`).
     pub fn sip_summary(&self, sip_id: &str) -> Result<SipStepOutcome, TeleportError> {
         let guard = self
@@ -2357,14 +2397,7 @@ impl MicroVmWorldRegistry {
         let sip = guard.sips.get(sip_id).ok_or_else(|| {
             TeleportError::new(ERR_SIP_UNKNOWN, format!("unknown SIP `{sip_id}`"))
         })?;
-        Ok(SipStepOutcome {
-            sip_id: sip_id.to_string(),
-            state: sip.state,
-            epoch: sip.epoch,
-            step_count: sip.step_count,
-            continuation_tag: sip.continuation_tag,
-            world_blake3: sip.world_blake3.clone(),
-        })
+        Ok(Self::sip_outcome(sip, sip_id))
     }
 
     /// Capture a sealed read-only [`VerifiedWorldSnapshot`] of a non-transferred SIP for
@@ -2404,86 +2437,39 @@ impl MicroVmWorldRegistry {
     /// Strictly refuses `TRANSFERRED` SIPs with `ERR_SIP_TRANSFERRED` (zero split-brain)
     /// and `FROZEN` SIPs with `ERR_INVALID_STATE_TRANSITION`.
     pub fn step_sip(&self, sip_id: &str, input_word: u64) -> Result<SipStepOutcome, TeleportError> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| TeleportError::new(ERR_TRANSPORT, "world registry lock poisoned"))?;
-        let sip = guard.sips.get_mut(sip_id).ok_or_else(|| {
-            TeleportError::new(ERR_SIP_UNKNOWN, format!("unknown SIP `{sip_id}`"))
-        })?;
-        match sip.state {
-            SipLifecycleState::Transferred => {
-                return Err(TeleportError::new(
-                    ERR_SIP_TRANSFERRED,
-                    format!("SIP `{sip_id}` was transferred; local execution forbidden"),
-                ));
-            }
-            SipLifecycleState::Frozen => {
-                return Err(TeleportError::new(
-                    ERR_INVALID_STATE_TRANSITION,
-                    format!("SIP `{sip_id}` is FROZEN and cannot step"),
-                ));
-            }
-            SipLifecycleState::Running | SipLifecycleState::Resumed => {}
-        }
-
-        let (next_step, next_cont) = execute_world_step_native(
-            &mut sip.arena_bytes,
-            sip.step_count,
-            sip.continuation_tag,
-            input_word,
-        )?;
-        sip.step_count = next_step;
-        sip.continuation_tag = next_cont;
-        sip.world_blake3 = compute_world_blake3(&sip.arena_bytes);
-        Ok(SipStepOutcome {
-            sip_id: sip_id.to_string(),
-            state: sip.state,
-            epoch: sip.epoch,
-            step_count: sip.step_count,
-            continuation_tag: sip.continuation_tag,
-            world_blake3: sip.world_blake3.clone(),
-        })
+        self.with_runnable_sip_mut(
+            sip_id,
+            "was transferred; local execution forbidden",
+            "is FROZEN and cannot step",
+            |sip| {
+                let (next_step, next_cont) = execute_world_step_native(
+                    &mut sip.arena_bytes,
+                    sip.step_count,
+                    sip.continuation_tag,
+                    input_word,
+                )?;
+                sip.step_count = next_step;
+                sip.continuation_tag = next_cont;
+                Ok(())
+            },
+        )
     }
 
     /// Freeze a SIP (`RUNNING | RESUMED -> FROZEN`), advancing its monotonic epoch by 1.
     pub fn freeze_sip(&self, sip_id: &str) -> Result<SipStepOutcome, TeleportError> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| TeleportError::new(ERR_TRANSPORT, "world registry lock poisoned"))?;
-        let sip = guard.sips.get_mut(sip_id).ok_or_else(|| {
-            TeleportError::new(ERR_SIP_UNKNOWN, format!("unknown SIP `{sip_id}`"))
-        })?;
-        match sip.state {
-            SipLifecycleState::Transferred => {
-                return Err(TeleportError::new(
-                    ERR_SIP_TRANSFERRED,
-                    format!("SIP `{sip_id}` was already transferred; freeze forbidden"),
-                ));
-            }
-            SipLifecycleState::Frozen => {
-                return Err(TeleportError::new(
-                    ERR_INVALID_STATE_TRANSITION,
-                    format!("SIP `{sip_id}` is already FROZEN"),
-                ));
-            }
-            SipLifecycleState::Running | SipLifecycleState::Resumed => {}
-        }
-        let next_epoch = sip.epoch.checked_add(1).ok_or_else(|| {
-            TeleportError::new(ERR_CAPACITY_EXCEEDED, "SIP epoch counter overflow")
-        })?;
-        sip.epoch = next_epoch;
-        sip.state = SipLifecycleState::Frozen;
-        sip.world_blake3 = compute_world_blake3(&sip.arena_bytes);
-        Ok(SipStepOutcome {
-            sip_id: sip_id.to_string(),
-            state: sip.state,
-            epoch: sip.epoch,
-            step_count: sip.step_count,
-            continuation_tag: sip.continuation_tag,
-            world_blake3: sip.world_blake3.clone(),
-        })
+        self.with_runnable_sip_mut(
+            sip_id,
+            "was already transferred; freeze forbidden",
+            "is already FROZEN",
+            |sip| {
+                let next_epoch = sip.epoch.checked_add(1).ok_or_else(|| {
+                    TeleportError::new(ERR_CAPACITY_EXCEEDED, "SIP epoch counter overflow")
+                })?;
+                sip.epoch = next_epoch;
+                sip.state = SipLifecycleState::Frozen;
+                Ok(())
+            },
+        )
     }
 
     /// Atomically seal a `FROZEN` SIP into a `WorldTeleportEnvelope`, transition it
@@ -2508,7 +2494,9 @@ impl MicroVmWorldRegistry {
                 SipLifecycleState::Transferred => {
                     return Err(TeleportError::new(
                         ERR_SIP_TRANSFERRED,
-                        format!("SIP `{sip_id}` was already transferred; double-teleport forbidden"),
+                        format!(
+                            "SIP `{sip_id}` was already transferred; double-teleport forbidden"
+                        ),
                     ));
                 }
                 SipLifecycleState::Running | SipLifecycleState::Resumed => {
@@ -2614,7 +2602,9 @@ impl MicroVmWorldRegistry {
 
         if let Some(existing) = guard.sips.get(snapshot.sip_id()) {
             match existing.state {
-                SipLifecycleState::Running | SipLifecycleState::Frozen | SipLifecycleState::Resumed => {
+                SipLifecycleState::Running
+                | SipLifecycleState::Frozen
+                | SipLifecycleState::Resumed => {
                     return Err(TeleportError::new(
                         ERR_SIP_REPLAY,
                         format!(
@@ -2638,7 +2628,11 @@ impl MicroVmWorldRegistry {
             ));
         }
 
-        record_epoch_bounded(&mut guard.highest_epoch_seen, snapshot.sip_id(), snapshot.epoch())?;
+        record_epoch_bounded(
+            &mut guard.highest_epoch_seen,
+            snapshot.sip_id(),
+            snapshot.epoch(),
+        )?;
         guard.sips.insert(
             snapshot.sip_id().to_string(),
             LiveSipInstance {
@@ -2862,8 +2856,7 @@ impl MicroVmTeleportNode {
                     let mut stream_tasks: JoinSet<()> = JoinSet::new();
                     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                         while stream_tasks.try_join_next().is_some() {}
-                        let Ok(stream_permit) =
-                            Arc::clone(&stream_sem_conn).try_acquire_owned()
+                        let Ok(stream_permit) = Arc::clone(&stream_sem_conn).try_acquire_owned()
                         else {
                             continue;
                         };
@@ -2982,9 +2975,9 @@ async fn send_quic_op(
     send.write_all(&header)
         .await
         .map_err(|e| TeleportError::new(ERR_TRANSPORT, format!("QUIC write header failed: {e}")))?;
-    send.write_all(payload)
-        .await
-        .map_err(|e| TeleportError::new(ERR_TRANSPORT, format!("QUIC write payload failed: {e}")))?;
+    send.write_all(payload).await.map_err(|e| {
+        TeleportError::new(ERR_TRANSPORT, format!("QUIC write payload failed: {e}"))
+    })?;
     send.finish()
         .map_err(|e| TeleportError::new(ERR_TRANSPORT, format!("QUIC finish failed: {e}")))?;
 
@@ -3175,7 +3168,11 @@ fn persist_atomic_marker(
 // Strict Binary Cursor Helpers (Zero Unchecked Indexing / Narrowing)
 // ---------------------------------------------------------------------------
 
-fn take_slice<'a>(raw: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [u8], TeleportError> {
+fn take_slice<'a>(
+    raw: &'a [u8],
+    cursor: &mut usize,
+    len: usize,
+) -> Result<&'a [u8], TeleportError> {
     let end = cursor
         .checked_add(len)
         .ok_or_else(|| TeleportError::new(ERR_WORLD_ARENA_INVALID, "wire cursor overflow"))?;
@@ -3217,4 +3214,3 @@ fn read_u64_be(raw: &[u8], offset: usize) -> Result<u64, TeleportError> {
     let mut c = offset;
     take_u64_be(raw, &mut c)
 }
-

@@ -32,9 +32,7 @@ use crate::foundry_daemon::{
     FoundryCandidatePacket, FoundryDaemon, FoundryDaemonError, FoundryEvalResult,
     FoundrySpecHandle, FrozenFoundrySpec, RevocableExecMemoryPort,
 };
-use crate::superopt_market::{
-    ResolvedMarketCandidate, SuperoptMarketError, SuperoptMarketStore,
-};
+use crate::superopt_market::{ResolvedMarketCandidate, SuperoptMarketError, SuperoptMarketStore};
 
 /// Canonical schema version for RSI autonomous market hot-swap loop reports.
 pub const RSI_MARKET_CONTROLLER_SCHEMA: &str = "noble-rsi-market-hotswap-report/v1";
@@ -58,10 +56,7 @@ pub const E_RSI_MARKET_RX_LEAK: &str = "E_RSI_MARKET_RX_LEAK";
 pub enum RsiMarketControllerError {
     Foundry(FoundryDaemonError),
     Market(SuperoptMarketError),
-    Controller {
-        code: &'static str,
-        message: String,
-    },
+    Controller { code: &'static str, message: String },
 }
 
 impl RsiMarketControllerError {
@@ -218,12 +213,15 @@ impl RsiMarketLoopReport {
         h.update(hardware_profile.as_bytes());
         h.update(&[0u8]);
         h.update(&active_generation.to_le_bytes());
-        if let Some(art) = active_artifact_blake3_hex {
-            h.update(&[1u8]);
-            h.update(art.as_bytes());
-        } else {
-            h.update(&[0u8]);
-        }
+        let hash_opt_str = |h: &mut blake3::Hasher, opt: &Option<String>| {
+            if let Some(s) = opt {
+                h.update(&[1u8]);
+                h.update(s.as_bytes());
+            } else {
+                h.update(&[0u8]);
+            }
+        };
+        hash_opt_str(&mut h, active_artifact_blake3_hex);
         h.update(&[0u8]);
         h.update(&(*active_rx_region_count as u64).to_le_bytes());
         h.update(&(*revoked_rx_region_count as u64).to_le_bytes());
@@ -255,30 +253,15 @@ impl RsiMarketLoopReport {
             h.update(outcome.as_str().as_bytes());
             h.update(&[0u8]);
             h.update(&logical_generation.to_le_bytes());
-            if let Some(art) = active_artifact_blake3_hex {
-                h.update(&[1u8]);
-                h.update(art.as_bytes());
-            } else {
-                h.update(&[0u8]);
-            }
+            hash_opt_str(&mut h, active_artifact_blake3_hex);
             h.update(&[0u8]);
             h.update(&(*active_rx_region_count as u64).to_le_bytes());
             h.update(&(*revoked_rx_region_count as u64).to_le_bytes());
-            if let Some(code) = error_code {
-                h.update(&[1u8]);
-                h.update(code.as_bytes());
-            } else {
-                h.update(&[0u8]);
-            }
+            hash_opt_str(&mut h, error_code);
             h.update(&[0u8]);
             h.update(&(*packets_processed as u64).to_le_bytes());
             h.update(&replay_latency_us.to_le_bytes());
-            if let Some(rev) = revocation_id {
-                h.update(&[1u8]);
-                h.update(rev.as_bytes());
-            } else {
-                h.update(&[0u8]);
-            }
+            hash_opt_str(&mut h, revocation_id);
             h.update(&[0u8, u8::from(*failed_over)]);
             h.update(&(*revoked_candidates_skipped as u64).to_le_bytes());
         }
@@ -349,9 +332,7 @@ impl<M: RevocableExecMemoryPort> RsiMarketHotswapController<M> {
     }
 
     pub fn active_artifact_blake3(&self) -> Option<[u8; 32]> {
-        self.daemon
-            .handle()
-            .map(|h| *h.active_artifact_blake3())
+        self.daemon.handle().map(|h| *h.active_artifact_blake3())
     }
 
     pub fn active_rx_region_count(&self) -> usize {
@@ -364,6 +345,50 @@ impl<M: RevocableExecMemoryPort> RsiMarketHotswapController<M> {
 
     pub fn steps(&self) -> &[RsiMarketStepReceipt] {
         &self.steps
+    }
+
+    fn ensure_single_active_rx(
+        active_rx_region_count: usize,
+        context: &str,
+    ) -> Result<(), RsiMarketControllerError> {
+        if active_rx_region_count != 1 {
+            return Err(RsiMarketControllerError::controller(
+                E_RSI_MARKET_RX_LEAK,
+                format!("expected active_rx_region_count == 1 after {context}, got {active_rx_region_count}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_installed_or_swapped_step(
+        &mut self,
+        round: u32,
+        label: String,
+        outcome: RsiMarketStepOutcome,
+        context: &str,
+        logical_generation: u64,
+        active_artifact_blake3_hex: Option<String>,
+        active_rx_region_count: usize,
+        revoked_rx_region_count: usize,
+        replay_latency_us: u64,
+    ) -> Result<RsiMarketStepReceipt, RsiMarketControllerError> {
+        Self::ensure_single_active_rx(active_rx_region_count, context)?;
+        self.installed_or_swapped_count = self.installed_or_swapped_count.saturating_add(1);
+        Ok(RsiMarketStepReceipt {
+            round,
+            label,
+            outcome,
+            logical_generation,
+            active_artifact_blake3_hex,
+            active_rx_region_count,
+            revoked_rx_region_count,
+            error_code: None,
+            packets_processed: 0,
+            replay_latency_us,
+            revocation_id: None,
+            failed_over: false,
+            revoked_candidates_skipped: 0,
+        })
     }
 
     fn push_step(&mut self, step: RsiMarketStepReceipt) -> Result<(), RsiMarketControllerError> {
@@ -400,65 +425,33 @@ impl<M: RevocableExecMemoryPort> RsiMarketHotswapController<M> {
                 receipt,
                 logical_generation,
                 active_rx_region_count,
-            } => {
-                if active_rx_region_count != 1 {
-                    return Err(RsiMarketControllerError::controller(
-                        E_RSI_MARKET_RX_LEAK,
-                        format!(
-                            "expected active_rx_region_count == 1 after initial install, got {active_rx_region_count}"
-                        ),
-                    ));
-                }
-                self.installed_or_swapped_count =
-                    self.installed_or_swapped_count.saturating_add(1);
-                RsiMarketStepReceipt {
-                    round,
-                    label,
-                    outcome: RsiMarketStepOutcome::InstalledBaseline,
-                    logical_generation,
-                    active_artifact_blake3_hex: active_art_hex,
-                    active_rx_region_count,
-                    revoked_rx_region_count: revoked_rx,
-                    error_code: None,
-                    packets_processed: 0,
-                    replay_latency_us: receipt.replay_latency_us,
-                    revocation_id: None,
-                    failed_over: false,
-                    revoked_candidates_skipped: 0,
-                }
-            }
+            } => self.record_installed_or_swapped_step(
+                round,
+                label,
+                RsiMarketStepOutcome::InstalledBaseline,
+                "initial install",
+                logical_generation,
+                active_art_hex,
+                active_rx_region_count,
+                revoked_rx,
+                receipt.replay_latency_us,
+            )?,
             FoundryEvalResult::PromotedAndSwapped {
                 receipt,
                 logical_generation,
                 active_rx_region_count,
                 revoked_rx_region_count,
-            } => {
-                if active_rx_region_count != 1 {
-                    return Err(RsiMarketControllerError::controller(
-                        E_RSI_MARKET_RX_LEAK,
-                        format!(
-                            "expected active_rx_region_count == 1 after W^X hot-swap, got {active_rx_region_count}"
-                        ),
-                    ));
-                }
-                self.installed_or_swapped_count =
-                    self.installed_or_swapped_count.saturating_add(1);
-                RsiMarketStepReceipt {
-                    round,
-                    label,
-                    outcome: RsiMarketStepOutcome::HotswappedParetoWinner,
-                    logical_generation,
-                    active_artifact_blake3_hex: active_art_hex,
-                    active_rx_region_count,
-                    revoked_rx_region_count,
-                    error_code: None,
-                    packets_processed: 0,
-                    replay_latency_us: receipt.replay_latency_us,
-                    revocation_id: None,
-                    failed_over: false,
-                    revoked_candidates_skipped: 0,
-                }
-            }
+            } => self.record_installed_or_swapped_step(
+                round,
+                label,
+                RsiMarketStepOutcome::HotswappedParetoWinner,
+                "W^X hot-swap",
+                logical_generation,
+                active_art_hex,
+                active_rx_region_count,
+                revoked_rx_region_count,
+                receipt.replay_latency_us,
+            )?,
             FoundryEvalResult::Rejected {
                 code,
                 reason: _,
@@ -552,14 +545,7 @@ impl<M: RevocableExecMemoryPort> RsiMarketHotswapController<M> {
         let new_gen = self.daemon.rollback_active_slot(round)?;
         let active_rx = self.daemon.mem().active_rx_region_count();
         let revoked_rx = self.daemon.mem().revoked_rx_region_count();
-        if active_rx != 1 {
-            return Err(RsiMarketControllerError::controller(
-                E_RSI_MARKET_RX_LEAK,
-                format!(
-                    "expected active_rx_region_count == 1 after revocation rollback, got {active_rx}"
-                ),
-            ));
-        }
+        Self::ensure_single_active_rx(active_rx, "revocation rollback")?;
 
         let new_artifact = self.active_artifact_blake3().ok_or_else(|| {
             RsiMarketControllerError::controller(

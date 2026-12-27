@@ -44,16 +44,10 @@ use noble_store_core::spec_market::{
 };
 use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
 use noble_verify_core::npkg_v3_core::{
-    verify_npkg_v3_and_replay_code_bound,
-    wx_seal_rx_with_code_bound_permit,
-    NpkgV3AdmissionPolicy,
-    NpkgV3Auth,
-    NpkgV3CodeBound,
-    SealPermit,
-    E_NPKG_V3_CODE_BINDING_MISMATCH,
+    verify_npkg_v3_and_replay_code_bound, wx_seal_rx_with_code_bound_permit, NpkgV3AdmissionPolicy,
+    NpkgV3Auth, NpkgV3CodeBound, SealPermit, E_NPKG_V3_CODE_BINDING_MISMATCH,
     E_NPKG_V3_UNBOUND_STATEMENT,
 };
-use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 use noble_verify_core::ports::{
     wx_mark_tlb_flushed_with_witness, ExecMemoryError, ExecMemoryPort, ExecRegionId,
@@ -63,17 +57,18 @@ use noble_verify_core::pqc_lms::{
     ct_root_eq, decode_hex, encode_hex, shake256, LmsPublicKey, LmsSignature, LMOTS_P,
     LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5, LMS_TREE_HEIGHT,
 };
+use noble_verify_core::{BaseEnvCheckpoint, ByteListLayout, DeltaCodeBinding, KernelCheckLimits};
 use noble_verify_ext::vcgen_refine_pipeline::refinements::{
     RefinePrimType, RefinementCalleeContract,
 };
-use noble_verify_core::{BaseEnvCheckpoint, ByteListLayout, DeltaCodeBinding, KernelCheckLimits};
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::bao_stream_verify::{encode_bao_stream, BaoEncodedStream};
 use crate::superopt_market::{
-    ResolvedMarketCandidate, SuperoptCandidateSubmission, SuperoptMarketError,
-    SuperoptMarketStore, SuperoptSubmissionReceipt,
+    ResolvedMarketCandidate, SuperoptCandidateSubmission, SuperoptMarketError, SuperoptMarketStore,
+    SuperoptSubmissionReceipt,
 };
 use noble_ca_fabric::late_binder::HardwareProfile;
 use noble_ca_fabric::revocation::{PolicyRevocationPayload, SignedPolicyRevocation};
@@ -116,7 +111,8 @@ pub const DEFAULT_FOUNDRY_WX_BASE_VADDR: u64 = 0x2000_0000;
 pub const DEFAULT_FOUNDRY_WX_MEMORY_CAP: usize = 16 * 1024 * 1024;
 
 /// Canonical relative path to the mechanized Lean 4.35 standards library.
-pub const FOUNDRY_STANDARDS_LIB_REL: &str = "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean";
+pub const FOUNDRY_STANDARDS_LIB_REL: &str =
+    "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean";
 
 /// Canonical relative directory holding the 11 RFC/FIPS/SP-800 standard dossiers.
 pub const FOUNDRY_STANDARDS_DIR_REL: &str = "tools/noble-spec-dossier/standards";
@@ -277,14 +273,22 @@ impl RevocableInMemoryExecPort {
         self.states.get(&region).copied()
     }
 
-    pub fn read_sealed_bytes(&self, region: ExecRegionId) -> Result<&[u8], ExecMemoryError> {
-        match self.states.get(&region) {
-            Some(RevocableRxState::GuardUnmapped) => Err(ExecMemoryError::new(
+    fn reject_if_revoked(&self, region: ExecRegionId, msg: &str) -> Result<(), ExecMemoryError> {
+        if matches!(
+            self.states.get(&region),
+            Some(RevocableRxState::GuardUnmapped)
+        ) {
+            return Err(ExecMemoryError::new(
                 E_EXEC_MEM_ALREADY_REVOKED,
-                format!("region {} was revoked to GuardUnmapped", region.raw()),
-            )),
-            _ => self.inner.read_sealed_bytes(region),
+                format!("{msg} {}", region.raw()),
+            ));
         }
+        Ok(())
+    }
+
+    pub fn read_sealed_bytes(&self, region: ExecRegionId) -> Result<&[u8], ExecMemoryError> {
+        self.reject_if_revoked(region, "region was revoked to GuardUnmapped")?;
+        self.inner.read_sealed_bytes(region)
     }
 }
 
@@ -301,18 +305,7 @@ impl ExecMemoryPort for RevocableInMemoryExecPort {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), ExecMemoryError> {
-        if matches!(
-            self.states.get(&region),
-            Some(RevocableRxState::GuardUnmapped)
-        ) {
-            return Err(ExecMemoryError::new(
-                E_EXEC_MEM_ALREADY_REVOKED,
-                format!(
-                    "write rejected on revoked GuardUnmapped region {}",
-                    region.raw()
-                ),
-            ));
-        }
+        self.reject_if_revoked(region, "write rejected on revoked GuardUnmapped region")?;
         self.inner.write_code(region, offset, bytes)
     }
 
@@ -320,18 +313,7 @@ impl ExecMemoryPort for RevocableInMemoryExecPort {
         &mut self,
         region: ExecRegionId,
     ) -> Result<SealedExecRegion, ExecMemoryError> {
-        if matches!(
-            self.states.get(&region),
-            Some(RevocableRxState::GuardUnmapped)
-        ) {
-            return Err(ExecMemoryError::new(
-                E_EXEC_MEM_ALREADY_REVOKED,
-                format!(
-                    "seal rejected on revoked GuardUnmapped region {}",
-                    region.raw()
-                ),
-            ));
-        }
+        self.reject_if_revoked(region, "seal rejected on revoked GuardUnmapped region")?;
         let sealed = self.inner.seal_rx_and_flush(region)?;
         self.states.insert(region, RevocableRxState::RxClean);
         self.active_rx_regions.insert(region, sealed);
@@ -342,15 +324,7 @@ impl ExecMemoryPort for RevocableInMemoryExecPort {
     }
 
     fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError> {
-        if matches!(
-            self.states.get(&region),
-            Some(RevocableRxState::GuardUnmapped)
-        ) {
-            return Err(ExecMemoryError::new(
-                E_EXEC_MEM_ALREADY_REVOKED,
-                format!("region {} is GuardUnmapped (revoked)", region.raw()),
-            ));
-        }
+        self.reject_if_revoked(region, "GuardUnmapped (revoked) region")?;
         self.inner.region_state(region)
     }
 }
@@ -802,12 +776,15 @@ impl FrozenFoundrySpec {
             })?;
         let mut killed_flags = Vec::with_capacity(results_arr.len());
         for entry in results_arr {
-            let k = entry.get("killed").and_then(Value::as_bool).ok_or_else(|| {
-                FoundryDaemonError::new(
-                    FoundryDaemonErrorKind::MutantSurvived,
-                    "mutant result missing boolean `killed`",
-                )
-            })?;
+            let k = entry
+                .get("killed")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    FoundryDaemonError::new(
+                        FoundryDaemonErrorKind::MutantSurvived,
+                        "mutant result missing boolean `killed`",
+                    )
+                })?;
             killed_flags.push(k);
         }
         check_mutation_kill_gate(total, killed, survived, &killed_flags).map_err(|e| {
@@ -1240,7 +1217,10 @@ impl FoundrySpecHandle {
         let seal_permit = code_bound.mint_code_bound_seal_permit().map_err(|e| {
             FoundryDaemonError::new(
                 FoundryDaemonErrorKind::HotSwapFailed,
-                format!("mint_code_bound_seal_permit failed: {}: {}", e.code, e.message),
+                format!(
+                    "mint_code_bound_seal_permit failed: {}: {}",
+                    e.code, e.message
+                ),
             )
         })?;
         let exec_image_blake3 = *blake3::hash(&exec_code).as_bytes();
@@ -1254,8 +1234,8 @@ impl FoundrySpecHandle {
                     format!("wx_begin_stage failed: {e:?}"),
                 )
             })?;
-        let rx_slot =
-            wx_seal_rx_with_code_bound_permit(staged_slot, &seal_permit, &exec_code).map_err(|e| {
+        let rx_slot = wx_seal_rx_with_code_bound_permit(staged_slot, &seal_permit, &exec_code)
+            .map_err(|e| {
                 FoundryDaemonError::new(
                     FoundryDaemonErrorKind::HotSwapFailed,
                     format!("wx_seal_rx_with_code_bound_permit failed: {e:?}"),
@@ -1269,15 +1249,13 @@ impl FoundrySpecHandle {
             )
         })?;
         let next_vaddr = base_vaddr.checked_add(mapped_bytes).ok_or_else(|| {
-            FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                "next_vaddr overflow",
-            )
+            FoundryDaemonError::new(FoundryDaemonErrorKind::HotSwapFailed, "next_vaddr overflow")
         })?;
 
         // Port seal (RX + I-cache barrier) first; the slot is marked flushed only against
         // that seal's witness (audit F4).
-        let sealed_region = seal_verified_code_rx(mem, &seal_permit, &exec_code, &exec_image_blake3)?;
+        let sealed_region =
+            seal_verified_code_rx(mem, &seal_permit, &exec_code, &exec_image_blake3)?;
         let flushed_slot =
             flush_with_seal_witness(mem, rx_slot, sealed_region, &exec_image_blake3, "initial")?;
 
@@ -1344,7 +1322,11 @@ impl FoundrySpecHandle {
         Ok(self.active.exec_text_blake3)
     }
 
-    fn ensure_vaddr_disjoint(&self, base_vaddr: u64, num_pages: u64) -> Result<(), FoundryDaemonError> {
+    fn ensure_vaddr_disjoint(
+        &self,
+        base_vaddr: u64,
+        num_pages: u64,
+    ) -> Result<(), FoundryDaemonError> {
         if ranges_overlap(
             base_vaddr,
             num_pages,
@@ -1358,7 +1340,9 @@ impl FoundrySpecHandle {
             ));
         }
         for rev in &self.revoked_slots {
-            if ranges_overlap(base_vaddr, num_pages, rev.base_vaddr(), rev.num_pages()) != Some(false) {
+            if ranges_overlap(base_vaddr, num_pages, rev.base_vaddr(), rev.num_pages())
+                != Some(false)
+            {
                 return Err(FoundryDaemonError::new(
                     FoundryDaemonErrorKind::HotSwapFailed,
                     "staged W^X vaddr overlaps previously revoked slot",
@@ -1423,15 +1407,24 @@ impl FoundrySpecHandle {
             ));
         }
 
-        let next_gen = self.active.logical_generation.checked_add(1).ok_or_else(|| {
-            FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                "logical_generation overflow",
-            )
-        })?;
-        let next_wx_epoch = self.active.wx_slot.generation().checked_add(1).ok_or_else(|| {
-            FoundryDaemonError::new(FoundryDaemonErrorKind::HotSwapFailed, "wx_epoch overflow")
-        })?;
+        let next_gen = self
+            .active
+            .logical_generation
+            .checked_add(1)
+            .ok_or_else(|| {
+                FoundryDaemonError::new(
+                    FoundryDaemonErrorKind::HotSwapFailed,
+                    "logical_generation overflow",
+                )
+            })?;
+        let next_wx_epoch = self
+            .active
+            .wx_slot
+            .generation()
+            .checked_add(1)
+            .ok_or_else(|| {
+                FoundryDaemonError::new(FoundryDaemonErrorKind::HotSwapFailed, "wx_epoch overflow")
+            })?;
 
         let num_pages = required_pages_4k(exec_code.len())?;
         let base_vaddr = self.next_vaddr;
@@ -1446,18 +1439,23 @@ impl FoundrySpecHandle {
         let seal_permit = code_bound.mint_code_bound_seal_permit().map_err(|e| {
             FoundryDaemonError::new(
                 FoundryDaemonErrorKind::HotSwapFailed,
-                format!("mint_code_bound_seal_permit failed: {}: {}", e.code, e.message),
+                format!(
+                    "mint_code_bound_seal_permit failed: {}: {}",
+                    e.code, e.message
+                ),
             )
         })?;
-        let staged_slot = wx_begin_stage(base_vaddr, num_pages, exec_code.len() as u64, next_wx_epoch)
+        let staged_slot =
+            wx_begin_stage(base_vaddr, num_pages, exec_code.len() as u64, next_wx_epoch).map_err(
+                |e| {
+                    FoundryDaemonError::new(
+                        FoundryDaemonErrorKind::HotSwapFailed,
+                        format!("wx_begin_stage failed: {e:?}"),
+                    )
+                },
+            )?;
+        let rx_slot = wx_seal_rx_with_code_bound_permit(staged_slot, &seal_permit, &exec_code)
             .map_err(|e| {
-                FoundryDaemonError::new(
-                    FoundryDaemonErrorKind::HotSwapFailed,
-                    format!("wx_begin_stage failed: {e:?}"),
-                )
-            })?;
-        let rx_slot =
-            wx_seal_rx_with_code_bound_permit(staged_slot, &seal_permit, &exec_code).map_err(|e| {
                 FoundryDaemonError::new(
                     FoundryDaemonErrorKind::HotSwapFailed,
                     format!("wx_seal_rx_with_code_bound_permit failed: {e:?}"),
@@ -1471,13 +1469,11 @@ impl FoundrySpecHandle {
             )
         })?;
         let next_vaddr = base_vaddr.checked_add(mapped_bytes).ok_or_else(|| {
-            FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                "next_vaddr overflow",
-            )
+            FoundryDaemonError::new(FoundryDaemonErrorKind::HotSwapFailed, "next_vaddr overflow")
         })?;
 
-        let staged_region = seal_verified_code_rx(mem, &seal_permit, &exec_code, &exec_image_blake3)?;
+        let staged_region =
+            seal_verified_code_rx(mem, &seal_permit, &exec_code, &exec_image_blake3)?;
         let flushed_slot =
             flush_with_seal_witness(mem, rx_slot, staged_region, &exec_image_blake3, "hot-swap")?;
 
@@ -1558,15 +1554,24 @@ impl FoundrySpecHandle {
             ));
         }
 
-        let next_gen = self.active.logical_generation.checked_add(1).ok_or_else(|| {
-            FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                "logical_generation overflow",
-            )
-        })?;
-        let next_wx_epoch = self.active.wx_slot.generation().checked_add(1).ok_or_else(|| {
-            FoundryDaemonError::new(FoundryDaemonErrorKind::HotSwapFailed, "wx_epoch overflow")
-        })?;
+        let next_gen = self
+            .active
+            .logical_generation
+            .checked_add(1)
+            .ok_or_else(|| {
+                FoundryDaemonError::new(
+                    FoundryDaemonErrorKind::HotSwapFailed,
+                    "logical_generation overflow",
+                )
+            })?;
+        let next_wx_epoch = self
+            .active
+            .wx_slot
+            .generation()
+            .checked_add(1)
+            .ok_or_else(|| {
+                FoundryDaemonError::new(FoundryDaemonErrorKind::HotSwapFailed, "wx_epoch overflow")
+            })?;
 
         let num_pages = required_pages_4k(prev.exec_code_snapshot.len())?;
         let base_vaddr = self.next_vaddr;
@@ -1995,7 +2000,10 @@ impl<M: RevocableExecMemoryPort> FoundryDaemon<M> {
             ));
         }
         let seq = (self.audit_entries.len() as u64) + 1;
-        let logical_generation = self.handle.as_ref().map_or(0, FoundrySpecHandle::logical_generation);
+        let logical_generation = self
+            .handle
+            .as_ref()
+            .map_or(0, FoundrySpecHandle::logical_generation);
         let active_rx_region_count = self.mem.active_rx_region_count();
         let revoked_rx_region_count = self.mem.revoked_rx_region_count();
         let spec_id_hex = self.spec.spec_id().to_hex();
@@ -2113,21 +2121,23 @@ impl<M: RevocableExecMemoryPort> FoundryDaemon<M> {
         };
 
         // Stages 1-4: 4 KiB Bao streaming + NoStdLeanKernel CIC replay + SpecMarketIndex tournament
-        let submit_res = self.store.submit_candidate_bao_stream(SuperoptCandidateSubmission {
-            expected_spec_id: self.spec.spec_id(),
-            expected_contract_id: *self.spec.contract_id(),
-            expected_abi_id: *self.spec.abi_id(),
-            target_isa: self.spec.target_isa(),
-            objective: self.spec.objective(),
-            consumer_perf,
-            fuel_bound,
-            callee_contract,
-            expected_bao_root,
-            stream,
-            v3_auth: v3_auth.clone(),
-            policy,
-            market_auth,
-        });
+        let submit_res = self
+            .store
+            .submit_candidate_bao_stream(SuperoptCandidateSubmission {
+                expected_spec_id: self.spec.spec_id(),
+                expected_contract_id: *self.spec.contract_id(),
+                expected_abi_id: *self.spec.abi_id(),
+                target_isa: self.spec.target_isa(),
+                objective: self.spec.objective(),
+                consumer_perf,
+                fuel_bound,
+                callee_contract,
+                expected_bao_root,
+                stream,
+                v3_auth: v3_auth.clone(),
+                policy,
+                market_auth,
+            });
 
         let receipt = match submit_res {
             Ok(r) => r,
@@ -2366,13 +2376,7 @@ fn shake256_32(input: &[u8]) -> [u8; 32] {
     out
 }
 
-fn lmots_chain_step(
-    tree_i: &[u8; 16],
-    q_be: &[u8; 4],
-    i: u16,
-    j: u8,
-    x: &[u8; 32],
-) -> [u8; 32] {
+fn lmots_chain_step(tree_i: &[u8; 16], q_be: &[u8; 4], i: u16, j: u8, x: &[u8; 32]) -> [u8; 32] {
     let mut buf = [0u8; 55];
     buf[0..16].copy_from_slice(tree_i);
     buf[16..20].copy_from_slice(q_be);
@@ -2618,7 +2622,7 @@ fn build_demo_callee_contract(
 
 /// Build a W^X-compliant ET_DYN x86_64 ELF64 whose sole `PF_X` PT_LOAD segment equals `exec_text`
 /// byte-for-byte, with an 8 KiB non-executable `PF_R` segment so the 4 KiB Bao tree spans >= 3 chunks.
-fn build_foundry_bound_x86_64_elf64(exec_text: &[u8], payload_tag: u8) -> Vec<u8> {
+pub fn build_foundry_bound_x86_64_elf64(exec_text: &[u8], payload_tag: u8) -> Vec<u8> {
     const RO_END: usize = 8192;
     let mut buf = vec![0u8; RO_END + exec_text.len()];
     buf[0..4].copy_from_slice(b"\x7fELF");
@@ -2887,8 +2891,14 @@ pub fn run_live_autonomous_foundry_cycle(
         consumer_measured_latency_ns: 1_000,
         peak_stack_bytes: base_stack,
     };
-    let (_base_npkg, base_stream, base_ev) =
-        build_npkg_v3_and_stream(kit, &spec, &symbol_name, kit.candidate(0)?, base_stack, 0x11)?;
+    let (_base_npkg, base_stream, base_ev) = build_npkg_v3_and_stream(
+        kit,
+        &spec,
+        &symbol_name,
+        kit.candidate(0)?,
+        base_stack,
+        0x11,
+    )?;
     let base_contract = build_demo_callee_contract(u64::from(base_stack), base_fuel)?;
     let base_msg = canonical_candidate_signing_message(
         &base_ev,
@@ -2962,19 +2972,33 @@ pub fn run_live_autonomous_foundry_cycle(
             },
         },
     )?;
-    match atk1 {
-        FoundryEvalResult::Rejected {
-            ref code,
-            packets_processed,
-            reason: _,
-        } if code == crate::bao_stream_verify::E_BAO_ROOT_MISMATCH && packets_processed == 1 => {}
-        other => {
-            return Err(FoundryDaemonError::new(
+    let expect_rejection = |res: FoundryEvalResult,
+                            expected_code: &str,
+                            expected_packets: Option<usize>,
+                            desc: &str| {
+        match res {
+            FoundryEvalResult::Rejected {
+                ref code,
+                packets_processed,
+                reason: _,
+            } if code == expected_code
+                && expected_packets.is_none_or(|p| packets_processed == p) =>
+            {
+                Ok(())
+            }
+            other => Err(FoundryDaemonError::new(
                 FoundryDaemonErrorKind::HotSwapFailed,
-                format!("attack #1 did not fail closed on packet #1: {other:?}"),
-            ));
+                format!("{desc} did not fail closed: {other:?}"),
+            )),
         }
-    }
+    };
+
+    expect_rejection(
+        atk1,
+        crate::bao_stream_verify::E_BAO_ROOT_MISMATCH,
+        Some(1),
+        "attack #1 (chunk #0 tamper on packet #1)",
+    )?;
 
     let attack_cand = kit.candidates.get(1).copied().unwrap_or(kit.candidate(0)?);
 
@@ -3014,19 +3038,12 @@ pub fn run_live_autonomous_foundry_cycle(
             },
         },
     )?;
-    match atk2 {
-        FoundryEvalResult::Rejected {
-            ref code,
-            packets_processed: _,
-            reason: _,
-        } if code == noble_verify_core::npkg_v3_core::E_RELEASE_DEV_KEY_FORBIDDEN => {}
-        other => {
-            return Err(FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("attack #2 (dev key) did not fail closed: {other:?}"),
-            ));
-        }
-    }
+    expect_rejection(
+        atk2,
+        noble_verify_core::npkg_v3_core::E_RELEASE_DEV_KEY_FORBIDDEN,
+        None,
+        "attack #2 (dev key)",
+    )?;
 
     // Attack 3: Unbound statement replay (`bind_consumer_statements: false`) -> rejected!
     let atk3 = daemon.evaluate_candidate(
@@ -3048,19 +3065,12 @@ pub fn run_live_autonomous_foundry_cycle(
             },
         },
     )?;
-    match atk3 {
-        FoundryEvalResult::Rejected {
-            ref code,
-            packets_processed: _,
-            reason: _,
-        } if code == E_NPKG_V3_UNBOUND_STATEMENT => {}
-        other => {
-            return Err(FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("attack #3 (unbound statement) did not fail closed: {other:?}"),
-            ));
-        }
-    }
+    expect_rejection(
+        atk3,
+        E_NPKG_V3_UNBOUND_STATEMENT,
+        None,
+        "attack #3 (unbound statement)",
+    )?;
 
     // Attack 4: Stack-widening candidate (`peak_stack_bytes = base_stack + 64`) -> rejected!
     let wide_stack = base_stack + 64;
@@ -3099,27 +3109,26 @@ pub fn run_live_autonomous_foundry_cycle(
             },
         },
     )?;
-    match atk4 {
-        FoundryEvalResult::Rejected {
-            ref code,
-            packets_processed: _,
-            reason: _,
-        } if code == noble_store_core::spec_market::E_MARKET_STACK_WIDENED => {}
-        other => {
-            return Err(FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("attack #4 (stack widening) did not fail closed: {other:?}"),
-            ));
-        }
-    }
+    expect_rejection(
+        atk4,
+        noble_store_core::spec_market::E_MARKET_STACK_WIDENED,
+        None,
+        "attack #4 (stack widening)",
+    )?;
 
     // Attack 5: Regressing non-improving candidate (slower latency = 1500 ns) -> rejected!
     let slow_perf = ConsumerMeasuredPerf {
         consumer_measured_latency_ns: 1_500,
         peak_stack_bytes: base_stack,
     };
-    let (_s_npkg, slow_stream, slow_ev) =
-        build_npkg_v3_and_stream(kit, &spec, &symbol_name, kit.candidate(0)?, base_stack, 0x44)?;
+    let (_s_npkg, slow_stream, slow_ev) = build_npkg_v3_and_stream(
+        kit,
+        &spec,
+        &symbol_name,
+        kit.candidate(0)?,
+        base_stack,
+        0x44,
+    )?;
     let slow_contract = build_demo_callee_contract(u64::from(base_stack), base_fuel)?;
     let slow_msg = canonical_candidate_signing_message(
         &slow_ev,
@@ -3149,19 +3158,12 @@ pub fn run_live_autonomous_foundry_cycle(
             },
         },
     )?;
-    match atk5 {
-        FoundryEvalResult::Rejected {
-            ref code,
-            packets_processed: _,
-            reason: _,
-        } if code == noble_store_core::spec_market::E_MARKET_NOT_STRICTLY_IMPROVING => {}
-        other => {
-            return Err(FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("attack #5 (regressing candidate) did not fail closed: {other:?}"),
-            ));
-        }
-    }
+    expect_rejection(
+        atk5,
+        noble_store_core::spec_market::E_MARKET_NOT_STRICTLY_IMPROVING,
+        None,
+        "attack #5 (regressing candidate)",
+    )?;
 
     // Attack 6: Exact LMS signature replay (re-submitting `base_sig`) -> rejected!
     let atk6 = daemon.evaluate_candidate(
@@ -3183,19 +3185,12 @@ pub fn run_live_autonomous_foundry_cycle(
             },
         },
     )?;
-    match atk6 {
-        FoundryEvalResult::Rejected {
-            ref code,
-            packets_processed: _,
-            reason: _,
-        } if code == E_FOUNDRY_SIGNATURE_REPLAY => {}
-        other => {
-            return Err(FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("attack #6 (signature replay) did not fail closed: {other:?}"),
-            ));
-        }
-    }
+    expect_rejection(
+        atk6,
+        E_FOUNDRY_SIGNATURE_REPLAY,
+        None,
+        "attack #6 (signature replay)",
+    )?;
 
     // Attack 7: signed candidate whose bytes differ from the bytes its proof is about -> rejected!
     let honest = attack_cand;
@@ -3203,7 +3198,8 @@ pub fn run_live_autonomous_foundry_cycle(
     if let Some(first) = swapped_code.first_mut() {
         *first ^= 0x01;
     }
-    let swapped_npkg = build_swapped_npkg_v3(kit, &spec, &symbol_name, &swapped_code, honest, base_stack)?;
+    let swapped_npkg =
+        build_swapped_npkg_v3(kit, &spec, &symbol_name, &swapped_code, honest, base_stack)?;
     let swapped_stream = encode_bao_stream(&swapped_npkg).map_err(|e| {
         FoundryDaemonError::new(
             FoundryDaemonErrorKind::SpecInvalid,
@@ -3230,19 +3226,12 @@ pub fn run_live_autonomous_foundry_cycle(
             },
         },
     )?;
-    match atk7 {
-        FoundryEvalResult::Rejected {
-            ref code,
-            packets_processed: _,
-            reason: _,
-        } if code == E_NPKG_V3_CODE_BINDING_MISMATCH => {}
-        other => {
-            return Err(FoundryDaemonError::new(
-                FoundryDaemonErrorKind::HotSwapFailed,
-                format!("attack #7 (swapped code bytes) did not fail closed: {other:?}"),
-            ));
-        }
-    }
+    expect_rejection(
+        atk7,
+        E_NPKG_V3_CODE_BINDING_MISMATCH,
+        None,
+        "attack #7 (swapped code bytes)",
+    )?;
 
     // --- Progressive Pareto-dominating superoptimization rounds (live W^X hot-swaps) ---
     for r in 1..=rounds {
@@ -3314,9 +3303,7 @@ pub fn run_live_autonomous_foundry_cycle(
                 if revoked_rx_region_count != r {
                     return Err(FoundryDaemonError::new(
                         FoundryDaemonErrorKind::HotSwapFailed,
-                        format!(
-                            "revoked RX count {revoked_rx_region_count} != expected {r}"
-                        ),
+                        format!("revoked RX count {revoked_rx_region_count} != expected {r}"),
                     ));
                 }
             }
@@ -3342,4 +3329,3 @@ pub fn run_live_autonomous_foundry_cycle(
     }
     Ok(audit)
 }
-

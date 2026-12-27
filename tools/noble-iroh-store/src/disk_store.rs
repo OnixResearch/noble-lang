@@ -190,7 +190,10 @@ pub struct DiskPeerBook {
 impl DiskPeerBook {
     pub fn open(peers_path: PathBuf) -> Result<Self, CoreError> {
         let parent = peers_path.parent().ok_or_else(|| {
-            CoreError::Transport(format!("peers path `{}` has no parent", peers_path.display()))
+            CoreError::Transport(format!(
+                "peers path `{}` has no parent",
+                peers_path.display()
+            ))
         })?;
         verify_existing_dir_no_symlinks(parent)?;
         reject_symlink_dest(&peers_path)?;
@@ -253,7 +256,13 @@ impl DiskPeerBook {
             .any(|id| !self.seed_peers.contains(id) && self.peers.contains_key(id))
     }
 
-    pub fn register_seed_peer(&mut self, addr: EndpointAddr) -> bool {
+    fn peer_policy_and_snapshot(
+        &self,
+        id: &EndpointId,
+    ) -> (
+        noble_pcc_core::gossip_peer_core::SeedPeerPolicy,
+        noble_pcc_core::gossip_peer_core::PeerTableSnapshot,
+    ) {
         let policy = noble_pcc_core::gossip_peer_core::SeedPeerPolicy {
             max_persisted_peers: MAX_PERSISTED_PEERS,
             max_reserved_seed_peers: MAX_RESERVED_SEED_PEERS,
@@ -261,30 +270,35 @@ impl DiskPeerBook {
         let snap = noble_pcc_core::gossip_peer_core::PeerTableSnapshot {
             total_peers: self.peers.len(),
             seed_peers: self.seed_peers.len(),
-            target_is_seed: self.seed_peers.contains(&addr.id),
-            target_exists: self.peers.contains_key(&addr.id),
+            target_is_seed: self.seed_peers.contains(id),
+            target_exists: self.peers.contains_key(id),
             evictable_non_seed_available: self.has_evictable_non_seed(),
         };
-        match noble_pcc_core::gossip_peer_core::decide_seed_peer_register(policy, snap) {
-            noble_pcc_core::gossip_peer_core::PeerBookAction::RejectInvalidPolicy
-            | noble_pcc_core::gossip_peer_core::PeerBookAction::RejectSeedImmutable
-            | noble_pcc_core::gossip_peer_core::PeerBookAction::RejectCapacityFull => {
-                return false;
+        (policy, snap)
+    }
+
+    fn evict_oldest_non_seed(&mut self) -> bool {
+        while let Some(oldest) = self.non_seed_order.pop_front() {
+            if !self.seed_peers.contains(&oldest) && self.peers.remove(&oldest).is_some() {
+                return true;
             }
-            noble_pcc_core::gossip_peer_core::PeerBookAction::EvictNonSeedThenInsert => {
-                let mut evicted = false;
-                while let Some(oldest) = self.non_seed_order.pop_front() {
-                    if !self.seed_peers.contains(&oldest) && self.peers.remove(&oldest).is_some() {
-                        evicted = true;
-                        break;
-                    }
-                }
-                if !evicted {
+        }
+        false
+    }
+
+    pub fn register_seed_peer(&mut self, addr: EndpointAddr) -> bool {
+        use noble_pcc_core::gossip_peer_core::{decide_seed_peer_register, PeerBookAction};
+        let (policy, snap) = self.peer_policy_and_snapshot(&addr.id);
+        match decide_seed_peer_register(policy, snap) {
+            PeerBookAction::RejectInvalidPolicy
+            | PeerBookAction::RejectSeedImmutable
+            | PeerBookAction::RejectCapacityFull => return false,
+            PeerBookAction::EvictNonSeedThenInsert => {
+                if !self.evict_oldest_non_seed() {
                     return false;
                 }
             }
-            noble_pcc_core::gossip_peer_core::PeerBookAction::UpdateExisting
-            | noble_pcc_core::gossip_peer_core::PeerBookAction::InsertDirect => {}
+            PeerBookAction::UpdateExisting | PeerBookAction::InsertDirect => {}
         }
         self.non_seed_order.retain(|id| *id != addr.id);
         self.seed_peers.insert(addr.id);
@@ -309,26 +323,15 @@ impl DiskPeerBook {
     }
 
     pub fn upsert_learned_peer(&mut self, addr: EndpointAddr) -> bool {
+        use noble_pcc_core::gossip_peer_core::{decide_learned_peer_upsert, PeerBookAction};
         // Configured/pinned seed peers are strictly immutable against untrusted gossip overwrites
         // (enforced by Verus-verified `gossip_peer_core::decide_learned_peer_upsert`).
-        let policy = noble_pcc_core::gossip_peer_core::SeedPeerPolicy {
-            max_persisted_peers: MAX_PERSISTED_PEERS,
-            max_reserved_seed_peers: MAX_RESERVED_SEED_PEERS,
-        };
-        let snap = noble_pcc_core::gossip_peer_core::PeerTableSnapshot {
-            total_peers: self.peers.len(),
-            seed_peers: self.seed_peers.len(),
-            target_is_seed: self.seed_peers.contains(&addr.id),
-            target_exists: self.peers.contains_key(&addr.id),
-            evictable_non_seed_available: self.has_evictable_non_seed(),
-        };
-        match noble_pcc_core::gossip_peer_core::decide_learned_peer_upsert(policy, snap) {
-            noble_pcc_core::gossip_peer_core::PeerBookAction::RejectInvalidPolicy
-            | noble_pcc_core::gossip_peer_core::PeerBookAction::RejectSeedImmutable
-            | noble_pcc_core::gossip_peer_core::PeerBookAction::RejectCapacityFull => {
-                return false;
-            }
-            noble_pcc_core::gossip_peer_core::PeerBookAction::UpdateExisting => {
+        let (policy, snap) = self.peer_policy_and_snapshot(&addr.id);
+        match decide_learned_peer_upsert(policy, snap) {
+            PeerBookAction::RejectInvalidPolicy
+            | PeerBookAction::RejectSeedImmutable
+            | PeerBookAction::RejectCapacityFull => return false,
+            PeerBookAction::UpdateExisting => {
                 if let std::collections::btree_map::Entry::Occupied(mut e) =
                     self.peers.entry(addr.id)
                 {
@@ -337,19 +340,12 @@ impl DiskPeerBook {
                 }
                 return false;
             }
-            noble_pcc_core::gossip_peer_core::PeerBookAction::EvictNonSeedThenInsert => {
-                let mut evicted = false;
-                while let Some(oldest) = self.non_seed_order.pop_front() {
-                    if !self.seed_peers.contains(&oldest) && self.peers.remove(&oldest).is_some() {
-                        evicted = true;
-                        break;
-                    }
-                }
-                if !evicted {
+            PeerBookAction::EvictNonSeedThenInsert => {
+                if !self.evict_oldest_non_seed() {
                     return false;
                 }
             }
-            noble_pcc_core::gossip_peer_core::PeerBookAction::InsertDirect => {}
+            PeerBookAction::InsertDirect => {}
         }
         let id = addr.id;
         self.peers.insert(id, addr);
@@ -427,4 +423,3 @@ impl DiskPeerBook {
         self.peers.is_empty()
     }
 }
-
