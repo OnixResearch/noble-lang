@@ -24,7 +24,7 @@ use crate::refinement_types::{
     canonicalize_pred_with_binder, encode_canon_pred, encode_u32_le, instantiate_canon_pred,
     normalize_pred, orient_and_fold_cmp, parse_pod_struct_block, parse_refined_fn_signature,
     parse_type_alias_decl, split_top_level_commas, validate_param_ident as validate_var_ident,
-    validate_type_ident, RefinementTypeEnv,
+    validate_type_ident, BinderRole, RefinementTypeEnv,
 };
 pub use crate::refinement_types::{
     format_canon_expr, format_canon_pred, CanonCmpOp, CanonFieldBase, CanonRefineExpr,
@@ -35,27 +35,25 @@ pub use crate::refinement_types::{
     E_REFINE_CAPACITY_EXCEEDED, E_REFINE_DEPTH_EXCEEDED, E_REFINE_DUPLICATE_DECL, E_REFINE_PARSE,
     E_REFINE_UNKNOWN_ALIAS, E_REFINE_UNSUPPORTED_PRED, MAX_REFINE_ALIASES, MAX_REFINE_ALIAS_CHAIN,
     MAX_REFINE_CONJUNCTS, MAX_REFINE_PARAMS, MAX_REFINE_PRED_DEPTH, MAX_REFINE_STRUCTS,
-    MAX_REFINE_STRUCT_FIELDS, MAX_REFINE_TOKENS, REFINE_CANON_FORMAT_VERSION,
-    REFINE_STRUCT_ID_DOMAIN, REFINE_TYPE_ID_DOMAIN,
+    MAX_REFINE_STRUCT_FIELDS, MAX_REFINE_STRUCT_INVS, MAX_REFINE_TOKENS,
+    REFINE_CANON_FORMAT_VERSION, REFINE_STRUCT_ID_DOMAIN, REFINE_TYPE_ID_DOMAIN,
 };
 
 use super::{VcGenRefineError, VCGEN_CONTRACT_ID_DOMAIN, VCGEN_SPEC_ID_DOMAIN};
 
-impl From<AstError> for VcGenRefineError {
-    fn from(e: AstError) -> Self {
-        let code = match e.code.as_str() {
-            E_REFINE_UNSUPPORTED_PRED => E_REFINE_UNSUPPORTED_PRED,
-            E_REFINE_ALIAS_CYCLE => E_REFINE_ALIAS_CYCLE,
-            E_REFINE_UNKNOWN_ALIAS => E_REFINE_UNKNOWN_ALIAS,
-            E_REFINE_DUPLICATE_DECL => E_REFINE_DUPLICATE_DECL,
-            E_REFINE_BINDER_CAPTURE => E_REFINE_BINDER_CAPTURE,
-            E_REFINE_PARSE => E_REFINE_PARSE,
-            E_REFINE_DEPTH_EXCEEDED => E_REFINE_DEPTH_EXCEEDED,
-            E_REFINE_CAPACITY_EXCEEDED => E_REFINE_CAPACITY_EXCEEDED,
-            _ => E_REFINE_PARSE,
-        };
-        Self::new(code, e.message)
-    }
+fn map_refine_ast_err(e: AstError) -> VcGenRefineError {
+    let code = match e.code.as_str() {
+        E_REFINE_UNSUPPORTED_PRED => E_REFINE_UNSUPPORTED_PRED,
+        E_REFINE_ALIAS_CYCLE => E_REFINE_ALIAS_CYCLE,
+        E_REFINE_UNKNOWN_ALIAS => E_REFINE_UNKNOWN_ALIAS,
+        E_REFINE_DUPLICATE_DECL => E_REFINE_DUPLICATE_DECL,
+        E_REFINE_BINDER_CAPTURE => E_REFINE_BINDER_CAPTURE,
+        E_REFINE_PARSE => E_REFINE_PARSE,
+        E_REFINE_DEPTH_EXCEEDED => E_REFINE_DEPTH_EXCEEDED,
+        E_REFINE_CAPACITY_EXCEEDED => E_REFINE_CAPACITY_EXCEEDED,
+        _ => E_REFINE_PARSE,
+    };
+    VcGenRefineError::new(code, e.message)
 }
 
 /// Content-addressed domain separator for refinement subtyping edges (`A <: B`).
@@ -275,7 +273,8 @@ impl RefinementCalleeContract {
             max_insn_bound,
         } = self;
         let mut payload = Vec::new();
-        encode_u32_le(param_types.len(), "callee_params", &mut payload)?;
+        encode_u32_le(param_types.len(), "callee_params", &mut payload)
+            .map_err(map_refine_ast_err)?;
         for pt in param_types {
             payload.extend_from_slice(pt.refine_type_id().as_bytes());
         }
@@ -331,7 +330,7 @@ impl RefinementUpgradeCertificate {
 // ---------------------------------------------------------------------------
 
 pub fn parse_refine_pred(raw: &str) -> Result<RefinePred, VcGenRefineError> {
-    crate::refinement_types::parse_refine_pred(raw).map_err(VcGenRefineError::from)
+    crate::refinement_types::parse_refine_pred(raw).map_err(map_refine_ast_err)
 }
 
 pub fn compute_refine_type_id(
@@ -339,7 +338,7 @@ pub fn compute_refine_type_id(
     canon_pred: &CanonRefinePred,
 ) -> Result<(Vec<u8>, RefineTypeId), VcGenRefineError> {
     crate::refinement_types::compute_refine_type_id(base_prim, canon_pred)
-        .map_err(VcGenRefineError::from)
+        .map_err(map_refine_ast_err)
 }
 
 pub fn canonicalize_refinement_type(
@@ -350,7 +349,7 @@ pub fn canonicalize_refinement_type(
 ) -> Result<CanonicalRefinedType, VcGenRefineError> {
     let pred = parse_refine_pred(raw_pred)?;
     canonicalize_pred_with_binder(base_prim, &pred, explicit_binder, allowed_free_vars)
-        .map_err(VcGenRefineError::from)
+        .map_err(map_refine_ast_err)
 }
 
 fn format_lean_expr(expr: &CanonRefineExpr) -> String {
@@ -918,8 +917,8 @@ impl AbstractFactEnv {
         lhs: &CanonRefineExpr,
         rhs: &CanonRefineExpr,
     ) -> EntailmentVerdict {
-        // Symmetric equality of identical expressions `e == e`.
-        if op == CanonCmpOp::Eq && lhs == rhs {
+        // Reflexive comparison of identical expressions (`e == e` and `e <= e`).
+        if matches!(op, CanonCmpOp::Eq | CanonCmpOp::Le) && lhs == rhs {
             return EntailmentVerdict::Proven;
         }
         // Check bitmask equality `(x & mask) == val`.
@@ -1196,7 +1195,8 @@ pub fn check_refinement_subtyping_variance(
     let mut cert_payload = Vec::new();
     cert_payload.extend_from_slice(&old_contract_id);
     cert_payload.extend_from_slice(&new_contract_id);
-    encode_u32_le(input_edges.len(), "upgrade_input_edges", &mut cert_payload)?;
+    encode_u32_le(input_edges.len(), "upgrade_input_edges", &mut cert_payload)
+        .map_err(map_refine_ast_err)?;
     for edge in &input_edges {
         cert_payload.extend_from_slice(&edge.edge_digest_blake3());
     }
@@ -1256,7 +1256,7 @@ fn parse_fn_header(
             format!("fn header `{line}` missing `{{`"),
         ));
     }
-    let sig = parse_refined_fn_signature(line)?;
+    let sig = parse_refined_fn_signature(line).map_err(map_refine_ast_err)?;
     let params = sig.params.into_iter().map(|p| (p.name, p.ty)).collect();
     Ok((sig.name, params, sig.return_type))
 }
@@ -1264,7 +1264,7 @@ fn parse_fn_header(
 fn resolve_param_type(
     table: &RefinementTypeEnv,
     ty: &RefinedTypeRef,
-    explicit_binder: Option<&str>,
+    role: BinderRole<'_>,
     allowed_outer: &BTreeSet<String>,
 ) -> Result<ResolvedParamType, VcGenRefineError> {
     if let RefineBaseType::Alias(ref name) = ty.base {
@@ -1278,12 +1278,16 @@ fn resolve_param_type(
                 ));
             }
             return Ok(ResolvedParamType::PodStruct(
-                table.resolve_struct_canonical(name)?,
+                table
+                    .resolve_struct_canonical_validated(name)
+                    .map_err(map_refine_ast_err)?,
             ));
         }
     }
     Ok(ResolvedParamType::Scalar(
-        table.resolve_type_ref_canonical(ty, explicit_binder, allowed_outer)?,
+        table
+            .resolve_type_ref_canonical_validated(ty, role, allowed_outer)
+            .map_err(map_refine_ast_err)?,
     ))
 }
 
@@ -1300,7 +1304,7 @@ fn make_vc_obligation(
     payload.push(0u8);
     payload.extend_from_slice(target_label.as_bytes());
     payload.push(0u8);
-    encode_canon_pred(&canon_pred, &mut payload)?;
+    encode_canon_pred(&canon_pred, &mut payload).map_err(map_refine_ast_err)?;
     let digest_blake3 =
         blake3_hash_domain_nul_payload(REFINE_VC_OBLIGATION_DOMAIN.as_bytes(), &payload);
     Ok(DesugaredRefinementVc {
@@ -1328,14 +1332,14 @@ fn operand_to_canon_expr(raw: &str) -> Result<CanonRefineExpr, VcGenRefineError>
         return Ok(CanonRefineExpr::Imm(v));
     }
     if let Some((base, field)) = t.split_once('.') {
-        let b = validate_var_ident(base)?;
-        let f = validate_type_ident(field, "POD field")?;
+        let b = validate_var_ident(base).map_err(map_refine_ast_err)?;
+        let f = validate_type_ident(field, "POD field").map_err(map_refine_ast_err)?;
         return Ok(CanonRefineExpr::FieldRef {
             base: CanonFieldBase::Var(b),
             field: f,
         });
     }
-    let v = validate_var_ident(t)?;
+    let v = validate_var_ident(t).map_err(map_refine_ast_err)?;
     Ok(CanonRefineExpr::Var(v))
 }
 
@@ -1404,7 +1408,8 @@ fn check_body_block(
                 allowed.insert(sv.clone());
             }
             let empty_primary = BTreeSet::new();
-            let canon_cond = normalize_pred(&raw_pred, &empty_primary, &allowed, 0)?;
+            let canon_cond = normalize_pred(&raw_pred, &empty_primary, &allowed, 0)
+                .map_err(map_refine_ast_err)?;
 
             let mut then_env = env.clone();
             then_env.assume_pred(&canon_cond);
@@ -1479,7 +1484,7 @@ fn check_body_block(
 
         // Assignment statement: `<lhs> = <rhs>`
         if let Some((lhs_raw, rhs_raw)) = line.split_once('=') {
-            let lhs = validate_var_ident(lhs_raw)?;
+            let lhs = validate_var_ident(lhs_raw).map_err(map_refine_ast_err)?;
             ctx.fresh_gen.reserve(lhs.clone());
             let rhs = rhs_raw.trim();
 
@@ -1506,19 +1511,24 @@ fn check_body_block(
                         format!("struct.new missing `}}`: `{line}`"),
                     )
                 })?;
-                let sname = validate_type_ident(&snew_rest[..open], "POD struct")?;
-                let canon_struct = ctx.table.resolve_struct_canonical(&sname)?;
+                let sname = validate_type_ident(&snew_rest[..open], "POD struct")
+                    .map_err(map_refine_ast_err)?;
+                let canon_struct = ctx
+                    .table
+                    .resolve_struct_canonical_validated(&sname)
+                    .map_err(map_refine_ast_err)?;
                 let body = snew_rest[open + 1..close].trim();
                 let mut provided: BTreeMap<String, CanonRefineExpr> = BTreeMap::new();
                 if !body.is_empty() {
-                    for entry in split_top_level_commas(body)? {
+                    for entry in split_top_level_commas(body).map_err(map_refine_ast_err)? {
                         let Some((fn_raw, fv_raw)) = entry.split_once(':') else {
                             return Err(VcGenRefineError::new(
                                 E_REFINE_PARSE,
                                 format!("struct.new field `{entry}` missing `:`"),
                             ));
                         };
-                        let fname = validate_type_ident(fn_raw, "POD field")?;
+                        let fname =
+                            validate_type_ident(fn_raw, "POD field").map_err(map_refine_ast_err)?;
                         let fexpr = operand_to_canon_expr(fv_raw)?;
                         if provided.insert(fname.clone(), fexpr).is_some() {
                             return Err(VcGenRefineError::new(
@@ -1599,7 +1609,7 @@ fn check_body_block(
 
             // 3. POD struct field updater: `struct.set %s.<field>, <val>`
             if let Some(sset_rest) = rhs.strip_prefix("struct.set ") {
-                let parts = split_top_level_commas(sset_rest)?;
+                let parts = split_top_level_commas(sset_rest).map_err(map_refine_ast_err)?;
                 if parts.len() != 2 {
                     return Err(VcGenRefineError::new(
                         E_REFINE_PARSE,
@@ -1612,8 +1622,9 @@ fn check_body_block(
                         format!("struct.set target `{}` missing `.field`", parts[0]),
                     ));
                 };
-                let svar = validate_var_ident(svar_raw)?;
-                let field_name = validate_type_ident(field_raw, "POD field")?;
+                let svar = validate_var_ident(svar_raw).map_err(map_refine_ast_err)?;
+                let field_name =
+                    validate_type_ident(field_raw, "POD field").map_err(map_refine_ast_err)?;
                 let new_val = operand_to_canon_expr(&parts[1])?;
                 let Some(sname) = ctx.struct_vars.get(&svar).cloned() else {
                     return Err(VcGenRefineError::new(
@@ -1621,7 +1632,10 @@ fn check_body_block(
                         format!("struct.set receiver `{svar}` is not a verified POD struct"),
                     ));
                 };
-                let canon_struct = ctx.table.resolve_struct_canonical(&sname)?;
+                let canon_struct = ctx
+                    .table
+                    .resolve_struct_canonical_validated(&sname)
+                    .map_err(map_refine_ast_err)?;
                 let Some(fty) = canon_struct.field_type(&field_name) else {
                     return Err(VcGenRefineError::new(
                         E_REFINE_PARSE,
@@ -1710,15 +1724,19 @@ fn check_body_block(
                         format!("struct.get `{sget_rest}` missing `.field`"),
                     ));
                 };
-                let svar = validate_var_ident(svar_raw)?;
-                let field_name = validate_type_ident(field_raw, "POD field")?;
+                let svar = validate_var_ident(svar_raw).map_err(map_refine_ast_err)?;
+                let field_name =
+                    validate_type_ident(field_raw, "POD field").map_err(map_refine_ast_err)?;
                 let Some(sname) = ctx.struct_vars.get(&svar) else {
                     return Err(VcGenRefineError::new(
                         E_REFINE_INVARIANT_FORGERY,
                         format!("struct.get receiver `{svar}` is not a verified POD struct"),
                     ));
                 };
-                let canon_struct = ctx.table.resolve_struct_canonical(sname)?;
+                let canon_struct = ctx
+                    .table
+                    .resolve_struct_canonical_validated(sname)
+                    .map_err(map_refine_ast_err)?;
                 let Some(fty) = canon_struct.field_type(&field_name) else {
                     return Err(VcGenRefineError::new(
                         E_REFINE_PARSE,
@@ -1754,7 +1772,8 @@ fn check_body_block(
                         format!("call_sw missing `)` in `{line}`"),
                     )
                 })?;
-                let callee_name = validate_type_ident(&call_rest[..open], "callee")?;
+                let callee_name = validate_type_ident(&call_rest[..open], "callee")
+                    .map_err(map_refine_ast_err)?;
                 let Some(callee_sig) = ctx.callees.get(&callee_name) else {
                     return Err(VcGenRefineError::new(
                         E_REFINE_UNKNOWN_ALIAS,
@@ -1765,7 +1784,7 @@ fn check_body_block(
                 let args = if args_raw.is_empty() {
                     Vec::new()
                 } else {
-                    split_top_level_commas(args_raw)?
+                    split_top_level_commas(args_raw).map_err(map_refine_ast_err)?
                 };
                 if args.len() != callee_sig.param_types.len() {
                     return Err(VcGenRefineError::new(
@@ -1862,7 +1881,7 @@ fn check_body_block(
                     _ => None,
                 };
                 if let Some(op) = op_opt {
-                    let ops = split_top_level_commas(ops_rest)?;
+                    let ops = split_top_level_commas(ops_rest).map_err(map_refine_ast_err)?;
                     if ops.len() == 2 {
                         let ea = operand_to_canon_expr(&ops[0])?;
                         let eb = operand_to_canon_expr(&ops[1])?;
@@ -1939,8 +1958,8 @@ pub fn desugar_and_check_refinement_module(
             continue;
         }
         if line.starts_with("@type ") {
-            let decl = parse_type_alias_decl(line)?;
-            table.add_alias(decl)?;
+            let decl = parse_type_alias_decl(line).map_err(map_refine_ast_err)?;
+            table.add_alias(decl).map_err(map_refine_ast_err)?;
             continue;
         }
         if let Some(struct_rest) = line
@@ -1948,8 +1967,9 @@ pub fn desugar_and_check_refinement_module(
             .or_else(|| line.strip_prefix("struct "))
             .or_else(|| line.strip_prefix("@pod "))
         {
-            let decl = parse_pod_struct_block(struct_rest, line, &lines, &mut idx)?;
-            table.add_struct(decl)?;
+            let decl = parse_pod_struct_block(struct_rest, line, &lines, &mut idx)
+                .map_err(map_refine_ast_err)?;
+            table.add_struct(decl).map_err(map_refine_ast_err)?;
             continue;
         }
         if let Some(pre_s) = line.strip_prefix("@pre ") {
@@ -2018,7 +2038,7 @@ pub fn desugar_and_check_refinement_module(
     }
 
     // Fail-closed acyclicity check before resolving any function signature.
-    table.validate_acyclic()?;
+    table.validate_acyclic().map_err(map_refine_ast_err)?;
 
     // Pass 1: Resolve all function signatures so forward/ordered `call_sw` checks have full types.
     let mut callee_sigs: BTreeMap<String, FunctionSignatureSummary> = BTreeMap::new();
@@ -2028,14 +2048,24 @@ pub fn desugar_and_check_refinement_module(
         let mut outer_vars = BTreeSet::new();
         let mut ptypes = Vec::with_capacity(fdecl.params.len());
         for (pname, pty) in &fdecl.params {
-            let rty = resolve_param_type(&table, pty, Some(pname.as_str()), &outer_vars)?;
+            let rty = resolve_param_type(
+                &table,
+                pty,
+                BinderRole::Param(Some(pname.as_str())),
+                &outer_vars,
+            )?;
             ptypes.push(rty);
             outer_vars.insert(pname.clone());
             if let Some(st) = pname.strip_prefix('%') {
                 outer_vars.insert(st.to_string());
             }
         }
-        let rret = resolve_param_type(&table, &fdecl.return_type, Some("result"), &outer_vars)?;
+        let rret = resolve_param_type(
+            &table,
+            &fdecl.return_type,
+            BinderRole::Return(None),
+            &outer_vars,
+        )?;
         if callee_sigs
             .insert(
                 fdecl.name.clone(),
@@ -2128,7 +2158,8 @@ pub fn desugar_and_check_refinement_module(
         }
         let empty_primary = BTreeSet::new();
         for raw_pre in &fdecl.explicit_pres {
-            let cp = normalize_pred(raw_pre, &empty_primary, &allowed_vars, 0)?;
+            let cp = normalize_pred(raw_pre, &empty_primary, &allowed_vars, 0)
+                .map_err(map_refine_ast_err)?;
             env.assume_pred(&cp);
             pre_obligations.push(make_vc_obligation(
                 RefinementObligationOrigin::ExplicitPre,
@@ -2138,16 +2169,21 @@ pub fn desugar_and_check_refinement_module(
         }
 
         // Desugar return refinement / POD field invariants into `@post` obligations.
+        let ret_var_name = if reserved_names.contains("result") {
+            "__ret_val"
+        } else {
+            "result"
+        };
         match &rret {
             ResolvedParamType::Scalar(ct) => {
                 let inst = instantiate_canon_pred(
                     ct.canon_pred(),
-                    &CanonRefineExpr::Var("result".to_string()),
+                    &CanonRefineExpr::Var(ret_var_name.to_string()),
                 );
                 if inst != CanonRefinePred::BoolLit(true) {
                     post_obligations.push(make_vc_obligation(
                         RefinementObligationOrigin::ReturnRefinementPost,
-                        "result",
+                        ret_var_name,
                         inst,
                     )?);
                 }
@@ -2156,7 +2192,7 @@ pub fn desugar_and_check_refinement_module(
                 let mut field_map = BTreeMap::new();
                 for (fname, fty) in ps.fields() {
                     let fexpr = CanonRefineExpr::FieldRef {
-                        base: CanonFieldBase::Var("result".to_string()),
+                        base: CanonFieldBase::Var(ret_var_name.to_string()),
                         field: fname.clone(),
                     };
                     field_map.insert(fname.clone(), fexpr.clone());
@@ -2164,7 +2200,7 @@ pub fn desugar_and_check_refinement_module(
                     if inst != CanonRefinePred::BoolLit(true) {
                         post_obligations.push(make_vc_obligation(
                             RefinementObligationOrigin::ReturnPodFieldPost,
-                            format!("result.{fname}"),
+                            format!("{ret_var_name}.{fname}"),
                             inst,
                         )?);
                     }
@@ -2173,7 +2209,7 @@ pub fn desugar_and_check_refinement_module(
                     let inst = instantiate_struct_inv_with_fields(inv, &field_map);
                     post_obligations.push(make_vc_obligation(
                         RefinementObligationOrigin::ReturnPodStructInvPost,
-                        format!("result@{}", ps.name()),
+                        format!("{ret_var_name}@{}", ps.name()),
                         inst,
                     )?);
                 }
@@ -2183,7 +2219,8 @@ pub fn desugar_and_check_refinement_module(
         post_allowed.insert("result".to_string());
         post_allowed.insert("ret".to_string());
         for raw_post in &fdecl.explicit_posts {
-            let cp = normalize_pred(raw_post, &empty_primary, &post_allowed, 0)?;
+            let cp = normalize_pred(raw_post, &empty_primary, &post_allowed, 0)
+                .map_err(map_refine_ast_err)?;
             post_obligations.push(make_vc_obligation(
                 RefinementObligationOrigin::ExplicitPost,
                 fdecl.name.clone(),
@@ -2231,19 +2268,23 @@ pub fn desugar_and_check_refinement_module(
         // Compute Layer 1 `spec_id` and Layer 2 `contract_id` strictly from canonical digests
         // (zero alias-name or conjunct-order dependency -> preserves text_early_cutoff!).
         let mut spec_payload = Vec::new();
-        encode_u32_le(fdecl.name.len(), "fn_name", &mut spec_payload)?;
+        encode_u32_le(fdecl.name.len(), "fn_name", &mut spec_payload)
+            .map_err(map_refine_ast_err)?;
         spec_payload.extend_from_slice(fdecl.name.as_bytes());
-        encode_u32_le(pre_obligations.len(), "pre_obs", &mut spec_payload)?;
+        encode_u32_le(pre_obligations.len(), "pre_obs", &mut spec_payload)
+            .map_err(map_refine_ast_err)?;
         for ob in &pre_obligations {
             spec_payload.extend_from_slice(&ob.digest_blake3());
         }
-        encode_u32_le(post_obligations.len(), "post_obs", &mut spec_payload)?;
+        encode_u32_le(post_obligations.len(), "post_obs", &mut spec_payload)
+            .map_err(map_refine_ast_err)?;
         for ob in &post_obligations {
             spec_payload.extend_from_slice(&ob.digest_blake3());
         }
-        encode_u32_le(executable_nssa_lines.len(), "exec_lines", &mut spec_payload)?;
+        encode_u32_le(executable_nssa_lines.len(), "exec_lines", &mut spec_payload)
+            .map_err(map_refine_ast_err)?;
         for el in &executable_nssa_lines {
-            encode_u32_le(el.len(), "exec_line", &mut spec_payload)?;
+            encode_u32_le(el.len(), "exec_line", &mut spec_payload).map_err(map_refine_ast_err)?;
             spec_payload.extend_from_slice(el.as_bytes());
         }
         let spec_id =
@@ -2251,7 +2292,8 @@ pub fn desugar_and_check_refinement_module(
 
         let mut contract_payload = Vec::new();
         contract_payload.extend_from_slice(&spec_id);
-        encode_u32_le(ptypes.len(), "contract_params", &mut contract_payload)?;
+        encode_u32_le(ptypes.len(), "contract_params", &mut contract_payload)
+            .map_err(map_refine_ast_err)?;
         for pt in &ptypes {
             contract_payload.extend_from_slice(pt.type_id().as_bytes());
         }

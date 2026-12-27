@@ -22,7 +22,7 @@
 
 use alloc::{
     boxed::Box,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec,
@@ -41,8 +41,8 @@ use noble_ssa_ast::{
 };
 
 use crate::refinement_types::{
-    canonicalize_pred_with_binder, CanonCmpOp, CanonFieldBase, CanonRefineExpr, CanonRefinePred,
-    CanonicalRefinedType, RefineArithOp, RefineCmpOp, RefineExpr, RefinePred, RefinePrimType,
+    CanonCmpOp, CanonFieldBase, CanonRefineExpr, CanonRefinePred, CanonicalRefinedType,
+    RefineArithOp, RefinePrimType,
 };
 
 /// Canonical 8-byte wire magic + version prefix for `NFD1` flat hash-consed SSA DAGs
@@ -72,6 +72,18 @@ pub const MAX_FLAT_DAG_DEPTH: usize = 256;
 /// (prevents exponential DAG-expansion memory exhaustion).
 pub const MAX_FLAT_DAG_TREE_NODES: usize = 262_144;
 
+/// Maximum estimated heap bytes allocated while lifting a shared DAG back to a tree AST
+/// (prevents high-fanout / large-leaf memory amplification).
+pub const MAX_FLAT_DAG_LIFT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum structured control-flow (`IfNz` / `ForLoop`) nesting depth when lifting a
+/// [`StoreWorldStmt`].
+pub const MAX_FLAT_DAG_SW_CF_DEPTH: usize = 64;
+
+/// Maximum total AST tree depth (including `Pair` spines) when lifting a [`StoreWorldStmt`]
+/// (prevents recursive `Drop` / `PartialEq` stack overflow).
+pub const MAX_FLAT_DAG_SW_TREE_DEPTH: usize = 4_096;
+
 /// Fail-closed machine-checkable error codes.
 pub const E_FLAT_DAG_MAGIC: &str = "E_FLAT_DAG_MAGIC";
 pub const E_FLAT_DAG_VERSION: &str = "E_FLAT_DAG_VERSION";
@@ -84,6 +96,7 @@ pub const E_FLAT_DAG_INVALID_TAG: &str = "E_FLAT_DAG_INVALID_TAG";
 pub const E_FLAT_DAG_EMPTY: &str = "E_FLAT_DAG_EMPTY";
 pub const E_FLAT_DAG_ROOT_TYPE_MISMATCH: &str = "E_FLAT_DAG_ROOT_TYPE_MISMATCH";
 pub const E_FLAT_DAG_DUPLICATE_NODE: &str = "E_FLAT_DAG_DUPLICATE_NODE";
+pub const E_FLAT_DAG_NON_CANONICAL_ORDER: &str = "E_FLAT_DAG_NON_CANONICAL_ORDER";
 
 const NFD1_MAGIC_PREFIX: &[u8; 4] = b"NFD1";
 const NFD1_VERSION_BYTES: &[u8; 4] = b"\x01\x00\x00\x00";
@@ -178,14 +191,14 @@ impl DagDigest {
     }
 
     #[must_use]
-    pub fn to_hex(&self) -> String {
-        Blake3Hex::from_digest_bytes(&self.0).as_str().to_string()
+    pub fn to_hex(&self) -> Blake3Hex {
+        Blake3Hex::from_digest_bytes(&self.0)
     }
 }
 
 impl fmt::Display for DagDigest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
+        f.write_str(self.to_hex().as_str())
     }
 }
 
@@ -357,6 +370,13 @@ pub enum FlatDagNode {
 /// Mirrors every canonical semantic field of [`StoreWorldSsaProgram`] hashed by
 /// [`compute_store_world_ssa_blake3`], preserving exact `body`, `entry_pre`, callees, and
 /// bit-identical `canonical_ssa_blake3`.
+///
+/// **Diagnostic-Name Erasure:** Because `FlatDagArena` is alpha-canonical, non-semantic
+/// diagnostic labels (`sw_callees[*].canonical_name` and `sw_imports[*].diagnostic_label`,
+/// which are excluded from `compute_store_world_ssa_blake3`) are intentionally erased to `""`
+/// upon reconstruction while all semantic callee/import fields (`callee_idx`, `depth`, `arity`,
+/// `static_stack_bytes`, `ssa_blake3`, `raw_text_blake3`, `import_id_hex`, `entry_pre`) are
+/// preserved bit-identically.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReconstructedStoreWorldProg {
     pub arity: usize,
@@ -468,6 +488,10 @@ impl FlatDagArena {
     /// Lower a [`StoreWorldSsaProgram`] into an alpha-canonical, structurally hash-consed
     /// [`FlatDagArena`] (zero `Box` trees, iterative post-order traversal).
     pub fn from_store_world_prog(prog: &StoreWorldSsaProgram) -> Result<Self, FlatDagError> {
+        check_cap(prog.callees().len(), MAX_FLAT_DAG_ARITY, "callees")?;
+        check_cap(prog.sw_callees().len(), MAX_FLAT_DAG_ARITY, "sw_callees")?;
+        check_cap(prog.sw_imports().len(), MAX_FLAT_DAG_ARITY, "sw_imports")?;
+
         let mut builder = DagBuilder::new();
         let body = builder.intern_sw_stmt(prog.body())?;
         let entry_pre = builder.intern_sw_entry_pre(prog.entry_pre())?;
@@ -514,10 +538,6 @@ impl FlatDagArena {
             sw_imports.push(id);
         }
 
-        check_cap(callees.len(), MAX_FLAT_DAG_ARITY, "callees")?;
-        check_cap(sw_callees.len(), MAX_FLAT_DAG_ARITY, "sw_callees")?;
-        check_cap(sw_imports.len(), MAX_FLAT_DAG_ARITY, "sw_imports")?;
-
         let root = builder.intern_node(FlatDagNode::StoreWorldProgRoot {
             arity: checked_u32(prog.arity(), "arity")?,
             num_slots: checked_u32(prog.num_slots(), "num_slots")?,
@@ -545,29 +565,21 @@ impl FlatDagArena {
         let FlatDagNode::RefinedTypeRoot { base_prim, pred } = self.node_at(self.root)? else {
             return Err(mismatch_err("arena root is not a RefinedTypeRoot node"));
         };
-        let mut budget = MAX_FLAT_DAG_TREE_NODES;
+        let mut budget = LiftBudget::new();
         let canon_pred = self.lift_canon_pred(*pred, 0, &mut budget)?;
-        let mut allowed_vars = BTreeSet::new();
-        let surface_pred = canon_pred_to_surface(&canon_pred, &mut allowed_vars)?;
-        let rebuilt = canonicalize_pred_with_binder(*base_prim, &surface_pred, None, &allowed_vars)
-            .map_err(|e| FlatDagError::new(E_FLAT_DAG_ROOT_TYPE_MISMATCH, e.to_string()))?;
-        if rebuilt.canon_pred() != &canon_pred {
-            return Err(mismatch_err(
-                "RefinedTypeRoot predicate is not in canonical normal form",
-            ));
-        }
-        Ok(rebuilt)
+        CanonicalRefinedType::from_validated_canon_pred(*base_prim, canon_pred)
+            .map_err(|e| FlatDagError::new(E_FLAT_DAG_ROOT_TYPE_MISMATCH, e.to_string()))
     }
 
     /// Reconstruct a standalone [`CanonRefinePred`] rooted in this arena.
     pub fn to_canon_refine_pred(&self) -> Result<CanonRefinePred, FlatDagError> {
-        let mut budget = MAX_FLAT_DAG_TREE_NODES;
+        let mut budget = LiftBudget::new();
         self.lift_canon_pred(self.root, 0, &mut budget)
     }
 
     /// Reconstruct a standalone [`StoreWorldStmt`] rooted in this arena.
     pub fn to_store_world_stmt(&self) -> Result<StoreWorldStmt, FlatDagError> {
-        let mut budget = MAX_FLAT_DAG_TREE_NODES;
+        let mut budget = LiftBudget::new();
         self.lift_sw_stmt(self.root, &mut budget)
     }
 
@@ -589,12 +601,13 @@ impl FlatDagArena {
             return Err(mismatch_err("arena root is not a StoreWorldProgRoot node"));
         };
 
-        let mut budget = MAX_FLAT_DAG_TREE_NODES;
+        let mut budget = LiftBudget::new();
         let stmt = self.lift_sw_stmt(*body, &mut budget)?;
-        let ep = self.lift_sw_entry_pre(*entry_pre)?;
+        let ep = self.lift_sw_entry_pre(*entry_pre, &mut budget)?;
 
-        let mut out_callees = Vec::with_capacity(callees.len());
+        let mut out_callees = Vec::with_capacity(callees.len().min(256));
         for &cid in callees {
+            budget.charge(core::mem::size_of::<ResolvedBuiltinCallee>().saturating_add(64))?;
             let FlatDagNode::SwBuiltinCallee {
                 callee_idx,
                 arity: c_arity,
@@ -617,8 +630,9 @@ impl FlatDagArena {
             });
         }
 
-        let mut out_sw_callees = Vec::with_capacity(sw_callees.len());
+        let mut out_sw_callees = Vec::with_capacity(sw_callees.len().min(256));
         for &cid in sw_callees {
+            budget.charge(core::mem::size_of::<ResolvedSwCallee>().saturating_add(64))?;
             let FlatDagNode::SwCallee {
                 callee_idx,
                 depth,
@@ -631,7 +645,7 @@ impl FlatDagArena {
             else {
                 return Err(mismatch_err("sw_callee child is not SwCallee"));
             };
-            let cep = self.lift_sw_entry_pre(*cep_id)?;
+            let cep = self.lift_sw_entry_pre(*cep_id, &mut budget)?;
             out_sw_callees.push(ResolvedSwCallee {
                 callee_idx: *callee_idx as usize,
                 depth: *depth as usize,
@@ -644,8 +658,9 @@ impl FlatDagArena {
             });
         }
 
-        let mut out_sw_imports = Vec::with_capacity(sw_imports.len());
+        let mut out_sw_imports = Vec::with_capacity(sw_imports.len().min(256));
         for &cid in sw_imports {
+            budget.charge(core::mem::size_of::<ResolvedSwImport>().saturating_add(64))?;
             let FlatDagNode::SwImport {
                 callee_idx,
                 depth,
@@ -657,7 +672,7 @@ impl FlatDagArena {
             else {
                 return Err(mismatch_err("sw_import child is not SwImport"));
             };
-            let iep = self.lift_sw_entry_pre(*iep_id)?;
+            let iep = self.lift_sw_entry_pre(*iep_id, &mut budget)?;
             out_sw_imports.push(ResolvedSwImport {
                 callee_idx: *callee_idx as usize,
                 depth: *depth as usize,
@@ -738,6 +753,7 @@ impl FlatDagArena {
 
         for idx in 0..node_count_u32 {
             let node = read_node_body(&mut cur, idx)?;
+            validate_node_child_sorts(&node, nodes.as_slice())?;
             let digest = compute_node_digest(&node, digests.as_slice(), idx)?;
             if intern.contains_key(&digest) {
                 return Err(FlatDagError::new(
@@ -767,6 +783,7 @@ impl FlatDagArena {
         }
 
         verify_all_nodes_reachable(nodes.as_slice(), root_raw)?;
+        verify_canonical_postorder(nodes.as_slice(), root_raw)?;
 
         Ok(Self {
             nodes,
@@ -790,27 +807,48 @@ impl FlatDagArena {
         &self,
         id: DagNodeId,
         depth: usize,
-        budget: &mut usize,
+        budget: &mut LiftBudget,
     ) -> Result<CanonRefineExpr, FlatDagError> {
-        consume_tree_budget(budget)?;
         check_cap(depth, MAX_FLAT_DAG_DEPTH, "refine_expr_depth")?;
         let next_d = depth.saturating_add(1);
         match self.node_at(id)? {
-            FlatDagNode::ExprDeBruijn(k) => Ok(CanonRefineExpr::DeBruijn(*k)),
-            FlatDagNode::ExprImm(v) => Ok(CanonRefineExpr::Imm(*v)),
-            FlatDagNode::ExprVar(name) => Ok(CanonRefineExpr::Var(name.clone())),
-            FlatDagNode::ExprFieldRef { base, field } => Ok(CanonRefineExpr::FieldRef {
-                base: base.clone(),
-                field: field.clone(),
-            }),
-            FlatDagNode::ExprBinOp { op, lhs, rhs } => Ok(CanonRefineExpr::BinOp {
-                op: *op,
-                lhs: Box::new(self.lift_canon_expr(*lhs, next_d, budget)?),
-                rhs: Box::new(self.lift_canon_expr(*rhs, next_d, budget)?),
-            }),
-            FlatDagNode::ExprBitNot(inner) => Ok(CanonRefineExpr::BitNot(Box::new(
-                self.lift_canon_expr(*inner, next_d, budget)?,
-            ))),
+            FlatDagNode::ExprDeBruijn(k) => {
+                budget.charge(64)?;
+                Ok(CanonRefineExpr::DeBruijn(*k))
+            }
+            FlatDagNode::ExprImm(v) => {
+                budget.charge(64)?;
+                Ok(CanonRefineExpr::Imm(*v))
+            }
+            FlatDagNode::ExprVar(name) => {
+                budget.charge(name.len().saturating_add(64))?;
+                Ok(CanonRefineExpr::Var(name.clone()))
+            }
+            FlatDagNode::ExprFieldRef { base, field } => {
+                let base_len = match base {
+                    CanonFieldBase::DeBruijn(_) => 0,
+                    CanonFieldBase::Var(bname) => bname.len(),
+                };
+                budget.charge(base_len.saturating_add(field.len()).saturating_add(64))?;
+                Ok(CanonRefineExpr::FieldRef {
+                    base: base.clone(),
+                    field: field.clone(),
+                })
+            }
+            FlatDagNode::ExprBinOp { op, lhs, rhs } => {
+                budget.charge(96)?;
+                Ok(CanonRefineExpr::BinOp {
+                    op: *op,
+                    lhs: Box::new(self.lift_canon_expr(*lhs, next_d, budget)?),
+                    rhs: Box::new(self.lift_canon_expr(*rhs, next_d, budget)?),
+                })
+            }
+            FlatDagNode::ExprBitNot(inner) => {
+                budget.charge(64)?;
+                Ok(CanonRefineExpr::BitNot(Box::new(
+                    self.lift_canon_expr(*inner, next_d, budget)?,
+                )))
+            }
             _ => Err(mismatch_err("node is not a refinement expression node")),
         }
     }
@@ -819,21 +857,29 @@ impl FlatDagArena {
         &self,
         id: DagNodeId,
         depth: usize,
-        budget: &mut usize,
+        budget: &mut LiftBudget,
     ) -> Result<CanonRefinePred, FlatDagError> {
-        consume_tree_budget(budget)?;
         check_cap(depth, MAX_FLAT_DAG_DEPTH, "refine_pred_depth")?;
         let next_d = depth.saturating_add(1);
         match self.node_at(id)? {
-            FlatDagNode::PredBool(b) => Ok(CanonRefinePred::BoolLit(*b)),
-            FlatDagNode::PredCmp { op, lhs, rhs } => Ok(CanonRefinePred::Cmp {
-                op: *op,
-                lhs: self.lift_canon_expr(*lhs, next_d, budget)?,
-                rhs: self.lift_canon_expr(*rhs, next_d, budget)?,
-            }),
-            FlatDagNode::PredNot(inner) => Ok(CanonRefinePred::Not(Box::new(
-                self.lift_canon_pred(*inner, next_d, budget)?,
-            ))),
+            FlatDagNode::PredBool(b) => {
+                budget.charge(64)?;
+                Ok(CanonRefinePred::BoolLit(*b))
+            }
+            FlatDagNode::PredCmp { op, lhs, rhs } => {
+                budget.charge(96)?;
+                Ok(CanonRefinePred::Cmp {
+                    op: *op,
+                    lhs: self.lift_canon_expr(*lhs, next_d, budget)?,
+                    rhs: self.lift_canon_expr(*rhs, next_d, budget)?,
+                })
+            }
+            FlatDagNode::PredNot(inner) => {
+                budget.charge(64)?;
+                Ok(CanonRefinePred::Not(Box::new(
+                    self.lift_canon_pred(*inner, next_d, budget)?,
+                )))
+            }
             FlatDagNode::PredAnd(items) => {
                 let lifted = self.lift_pred_list(items, next_d, budget)?;
                 Ok(CanonRefinePred::And(lifted))
@@ -850,8 +896,14 @@ impl FlatDagArena {
         &self,
         items: &[DagNodeId],
         next_d: usize,
-        budget: &mut usize,
+        budget: &mut LiftBudget,
     ) -> Result<Vec<CanonRefinePred>, FlatDagError> {
+        budget.charge(
+            items
+                .len()
+                .saturating_mul(core::mem::size_of::<CanonRefinePred>())
+                .saturating_add(64),
+        )?;
         let mut out = Vec::with_capacity(items.len());
         for &child in items {
             out.push(self.lift_canon_pred(child, next_d, budget)?);
@@ -859,7 +911,11 @@ impl FlatDagArena {
         Ok(out)
     }
 
-    fn lift_sw_entry_pre(&self, id: DagNodeId) -> Result<StoreWorldEntryPre, FlatDagError> {
+    fn lift_sw_entry_pre(
+        &self,
+        id: DagNodeId,
+        budget: &mut LiftBudget,
+    ) -> Result<StoreWorldEntryPre, FlatDagError> {
         let FlatDagNode::SwEntryPre {
             readable_const,
             writable_const,
@@ -871,6 +927,15 @@ impl FlatDagArena {
         else {
             return Err(mismatch_err("node is not a SwEntryPre node"));
         };
+        let est_bytes = readable_const
+            .len()
+            .saturating_mul(16)
+            .saturating_add(writable_const.len().saturating_mul(16))
+            .saturating_add(readable_slices.len().saturating_mul(24))
+            .saturating_add(writable_tables.len().saturating_mul(32))
+            .saturating_add(arg_bounds.len().saturating_mul(24))
+            .saturating_add(128);
+        budget.charge(est_bytes)?;
         Ok(StoreWorldEntryPre {
             readable_const: readable_const
                 .iter()
@@ -904,49 +969,58 @@ impl FlatDagArena {
     fn lift_sw_stmt(
         &self,
         root_id: DagNodeId,
-        budget: &mut usize,
+        budget: &mut LiftBudget,
     ) -> Result<StoreWorldStmt, FlatDagError> {
         enum LiftFrame {
-            Visit(DagNodeId),
+            Visit(DagNodeId, usize, usize),
             BuildIfNz(usize),
             BuildForLoop(usize, usize),
             BuildPair,
         }
 
-        let mut stack: Vec<LiftFrame> = vec![LiftFrame::Visit(root_id)];
+        let mut stack: Vec<LiftFrame> = vec![LiftFrame::Visit(root_id, 0, 0)];
         let mut values: Vec<StoreWorldStmt> = Vec::new();
 
         while let Some(frame) = stack.pop() {
             match frame {
-                LiftFrame::Visit(id) => {
-                    consume_tree_budget(budget)?;
+                LiftFrame::Visit(id, cf_depth, tree_depth) => {
+                    check_cap(cf_depth, MAX_FLAT_DAG_SW_CF_DEPTH, "sw_cf_depth")?;
+                    check_cap(tree_depth, MAX_FLAT_DAG_SW_TREE_DEPTH, "sw_tree_depth")?;
                     match self.node_at(id)? {
                         FlatDagNode::SwIfNz {
                             cond,
                             then_body,
                             else_body,
                         } => {
+                            budget.charge(96)?;
+                            let next_cf = cf_depth.saturating_add(1);
+                            let next_tree = tree_depth.saturating_add(1);
                             stack.push(LiftFrame::BuildIfNz(*cond as usize));
-                            stack.push(LiftFrame::Visit(*else_body));
-                            stack.push(LiftFrame::Visit(*then_body));
+                            stack.push(LiftFrame::Visit(*else_body, next_cf, next_tree));
+                            stack.push(LiftFrame::Visit(*then_body, next_cf, next_tree));
                         }
                         FlatDagNode::SwForLoop {
                             count_slot,
                             iter_slot,
                             body,
                         } => {
+                            budget.charge(96)?;
+                            let next_cf = cf_depth.saturating_add(1);
+                            let next_tree = tree_depth.saturating_add(1);
                             stack.push(LiftFrame::BuildForLoop(
                                 *count_slot as usize,
                                 *iter_slot as usize,
                             ));
-                            stack.push(LiftFrame::Visit(*body));
+                            stack.push(LiftFrame::Visit(*body, next_cf, next_tree));
                         }
                         FlatDagNode::SwPair { first, second } => {
+                            budget.charge(96)?;
+                            let next_tree = tree_depth.saturating_add(1);
                             stack.push(LiftFrame::BuildPair);
-                            stack.push(LiftFrame::Visit(*second));
-                            stack.push(LiftFrame::Visit(*first));
+                            stack.push(LiftFrame::Visit(*second, cf_depth, next_tree));
+                            stack.push(LiftFrame::Visit(*first, cf_depth, next_tree));
                         }
-                        leaf => values.push(lift_leaf_sw_stmt(leaf)?),
+                        leaf => values.push(lift_leaf_sw_stmt(leaf, budget)?),
                     }
                 }
                 LiftFrame::BuildIfNz(cond) => {
@@ -978,98 +1052,142 @@ impl FlatDagArena {
     }
 }
 
-fn lift_leaf_sw_stmt(node: &FlatDagNode) -> Result<StoreWorldStmt, FlatDagError> {
+fn lift_leaf_sw_stmt(
+    node: &FlatDagNode,
+    budget: &mut LiftBudget,
+) -> Result<StoreWorldStmt, FlatDagError> {
     match node {
-        FlatDagNode::SwNop => Ok(StoreWorldStmt::Nop),
-        FlatDagNode::SwSetConst { dst, imm } => Ok(StoreWorldStmt::SetConst {
-            dst: *dst as usize,
-            imm: *imm,
-        }),
-        FlatDagNode::SwCopy { dst, src } => Ok(StoreWorldStmt::Copy {
-            dst: *dst as usize,
-            src: *src as usize,
-        }),
-        FlatDagNode::SwBinOp { op, dst, lhs, rhs } => Ok(StoreWorldStmt::BinOp {
-            op: *op,
-            dst: *dst as usize,
-            lhs: *lhs as usize,
-            rhs: *rhs as usize,
-        }),
+        FlatDagNode::SwNop => {
+            budget.charge(64)?;
+            Ok(StoreWorldStmt::Nop)
+        }
+        FlatDagNode::SwSetConst { dst, imm } => {
+            budget.charge(64)?;
+            Ok(StoreWorldStmt::SetConst {
+                dst: *dst as usize,
+                imm: *imm,
+            })
+        }
+        FlatDagNode::SwCopy { dst, src } => {
+            budget.charge(64)?;
+            Ok(StoreWorldStmt::Copy {
+                dst: *dst as usize,
+                src: *src as usize,
+            })
+        }
+        FlatDagNode::SwBinOp { op, dst, lhs, rhs } => {
+            budget.charge(64)?;
+            Ok(StoreWorldStmt::BinOp {
+                op: *op,
+                dst: *dst as usize,
+                lhs: *lhs as usize,
+                rhs: *rhs as usize,
+            })
+        }
         FlatDagNode::SwLoad {
             rc,
             width,
             dst,
             base,
             idx,
-        } => Ok(build_sw_load(
-            false,
-            *rc,
-            *width,
-            [*dst as usize, *base as usize, *idx as usize],
-        )),
+        } => {
+            budget.charge(64)?;
+            Ok(build_sw_load(
+                false,
+                *rc,
+                *width,
+                [*dst as usize, *base as usize, *idx as usize],
+            ))
+        }
         FlatDagNode::SwLoadBE {
             rc,
             width,
             dst,
             base,
             idx,
-        } => Ok(build_sw_load(
-            true,
-            *rc,
-            *width,
-            [*dst as usize, *base as usize, *idx as usize],
-        )),
+        } => {
+            budget.charge(64)?;
+            Ok(build_sw_load(
+                true,
+                *rc,
+                *width,
+                [*dst as usize, *base as usize, *idx as usize],
+            ))
+        }
         FlatDagNode::SwStore {
             rc,
             width,
             base,
             idx,
             val,
-        } => Ok(build_sw_store(
-            false,
-            *rc,
-            *width,
-            [*base as usize, *idx as usize, *val as usize],
-        )),
+        } => {
+            budget.charge(64)?;
+            Ok(build_sw_store(
+                false,
+                *rc,
+                *width,
+                [*base as usize, *idx as usize, *val as usize],
+            ))
+        }
         FlatDagNode::SwStoreBE {
             rc,
             width,
             base,
             idx,
             val,
-        } => Ok(build_sw_store(
-            true,
-            *rc,
-            *width,
-            [*base as usize, *idx as usize, *val as usize],
-        )),
+        } => {
+            budget.charge(64)?;
+            Ok(build_sw_store(
+                true,
+                *rc,
+                *width,
+                [*base as usize, *idx as usize, *val as usize],
+            ))
+        }
         FlatDagNode::SwCall {
             dst,
             callee_idx,
             callee_hash,
             args,
-        } => Ok(build_sw_call(
-            false,
-            *dst as usize,
-            *callee_idx as usize,
-            Blake3Hex::from_digest_bytes(callee_hash),
-            args.iter().map(|&a| a as usize).collect(),
-        )),
+        } => {
+            budget.charge(
+                args.len()
+                    .saturating_mul(core::mem::size_of::<usize>())
+                    .saturating_add(128),
+            )?;
+            Ok(build_sw_call(
+                false,
+                *dst as usize,
+                *callee_idx as usize,
+                Blake3Hex::from_digest_bytes(callee_hash),
+                args.iter().map(|&a| a as usize).collect(),
+            ))
+        }
         FlatDagNode::SwCallSW {
             dst,
             callee_idx,
             callee_hash,
             args,
-        } => Ok(build_sw_call(
-            true,
-            *dst as usize,
-            *callee_idx as usize,
-            Blake3Hex::from_digest_bytes(callee_hash),
-            args.iter().map(|&a| a as usize).collect(),
-        )),
-        FlatDagNode::SwBreakIf { cond_slot } => Ok(StoreWorldStmt::BreakIf {
-            cond_slot: *cond_slot as usize,
-        }),
+        } => {
+            budget.charge(
+                args.len()
+                    .saturating_mul(core::mem::size_of::<usize>())
+                    .saturating_add(128),
+            )?;
+            Ok(build_sw_call(
+                true,
+                *dst as usize,
+                *callee_idx as usize,
+                Blake3Hex::from_digest_bytes(callee_hash),
+                args.iter().map(|&a| a as usize).collect(),
+            ))
+        }
+        FlatDagNode::SwBreakIf { cond_slot } => {
+            budget.charge(64)?;
+            Ok(StoreWorldStmt::BreakIf {
+                cond_slot: *cond_slot as usize,
+            })
+        }
         _ => Err(mismatch_err("node is not a StoreWorldStmt leaf")),
     }
 }
@@ -1280,6 +1398,7 @@ impl DagBuilder {
 
     fn intern_node(&mut self, node: FlatDagNode) -> Result<DagNodeId, FlatDagError> {
         let next_idx = checked_u32(self.nodes.len(), "arena_len")?;
+        validate_node_child_sorts(&node, self.nodes.as_slice())?;
         let digest = compute_node_digest(&node, self.digests.as_slice(), next_idx)?;
         if let Some(&existing) = self.intern.get(&digest) {
             return Ok(existing);
@@ -1304,6 +1423,7 @@ impl DagBuilder {
             .get(root.0 as usize)
             .ok_or_else(|| FlatDagError::new(E_FLAT_DAG_CYCLE, "root node index out of bounds"))?;
         verify_all_nodes_reachable(self.nodes.as_slice(), root.0)?;
+        verify_canonical_postorder(self.nodes.as_slice(), root.0)?;
         Ok(FlatDagArena {
             nodes: self.nodes,
             digests: self.digests,
@@ -2124,6 +2244,408 @@ fn compute_node_digest(
     Ok(DagDigest(hash))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeSort {
+    Expr,
+    Pred,
+    RefinedTypeRoot,
+    SwStmt,
+    SwEntryPre,
+    SwBuiltinCallee,
+    SwCallee,
+    SwImport,
+    StoreWorldProgRoot,
+}
+
+const fn node_sort(node: &FlatDagNode) -> NodeSort {
+    match node {
+        FlatDagNode::ExprDeBruijn(_)
+        | FlatDagNode::ExprImm(_)
+        | FlatDagNode::ExprVar(_)
+        | FlatDagNode::ExprFieldRef { base: _, field: _ }
+        | FlatDagNode::ExprBinOp {
+            op: _,
+            lhs: _,
+            rhs: _,
+        }
+        | FlatDagNode::ExprBitNot(_) => NodeSort::Expr,
+        FlatDagNode::PredBool(_)
+        | FlatDagNode::PredCmp {
+            op: _,
+            lhs: _,
+            rhs: _,
+        }
+        | FlatDagNode::PredNot(_)
+        | FlatDagNode::PredAnd(_)
+        | FlatDagNode::PredOr(_) => NodeSort::Pred,
+        FlatDagNode::RefinedTypeRoot {
+            base_prim: _,
+            pred: _,
+        } => NodeSort::RefinedTypeRoot,
+        FlatDagNode::SwNop
+        | FlatDagNode::SwSetConst { dst: _, imm: _ }
+        | FlatDagNode::SwCopy { dst: _, src: _ }
+        | FlatDagNode::SwBinOp {
+            op: _,
+            dst: _,
+            lhs: _,
+            rhs: _,
+        }
+        | FlatDagNode::SwLoad {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | FlatDagNode::SwLoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | FlatDagNode::SwStore {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | FlatDagNode::SwStoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | FlatDagNode::SwCall {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | FlatDagNode::SwCallSW {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | FlatDagNode::SwIfNz {
+            cond: _,
+            then_body: _,
+            else_body: _,
+        }
+        | FlatDagNode::SwForLoop {
+            count_slot: _,
+            iter_slot: _,
+            body: _,
+        }
+        | FlatDagNode::SwBreakIf { cond_slot: _ }
+        | FlatDagNode::SwPair {
+            first: _,
+            second: _,
+        } => NodeSort::SwStmt,
+        FlatDagNode::SwEntryPre {
+            readable_const: _,
+            writable_const: _,
+            readable_slices: _,
+            writable_tables: _,
+            arg_bounds: _,
+            has_world_token: _,
+        } => NodeSort::SwEntryPre,
+        FlatDagNode::SwBuiltinCallee {
+            callee_idx: _,
+            arity: _,
+            static_stack_bytes: _,
+            builtin_kind: _,
+            ssa_blake3: _,
+            raw_text_blake3: _,
+        } => NodeSort::SwBuiltinCallee,
+        FlatDagNode::SwCallee {
+            callee_idx: _,
+            depth: _,
+            arity: _,
+            static_stack_bytes: _,
+            ssa_blake3: _,
+            raw_text_blake3: _,
+            entry_pre: _,
+        } => NodeSort::SwCallee,
+        FlatDagNode::SwImport {
+            callee_idx: _,
+            depth: _,
+            arity: _,
+            static_stack_bytes: _,
+            import_id: _,
+            entry_pre: _,
+        } => NodeSort::SwImport,
+        FlatDagNode::StoreWorldProgRoot {
+            arity: _,
+            num_slots: _,
+            frame_bytes: _,
+            ret_slot: _,
+            body: _,
+            entry_pre: _,
+            callees: _,
+            sw_callees: _,
+            sw_imports: _,
+        } => NodeSort::StoreWorldProgRoot,
+    }
+}
+
+fn check_child_sort(
+    child: DagNodeId,
+    expected: NodeSort,
+    prior_nodes: &[FlatDagNode],
+    label: &str,
+) -> Result<(), FlatDagError> {
+    let target = prior_nodes.get(child.0 as usize).ok_or_else(|| {
+        FlatDagError::new(
+            E_FLAT_DAG_CYCLE,
+            format!("{label} child index {} out of bounds", child.0),
+        )
+    })?;
+    let actual = node_sort(target);
+    if actual != expected {
+        return Err(FlatDagError::new(
+            E_FLAT_DAG_ROOT_TYPE_MISMATCH,
+            format!(
+                "{label} child {} has sort {actual:?}, expected {expected:?}",
+                child.0
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_child_slice_sort(
+    children: &[DagNodeId],
+    expected: NodeSort,
+    prior_nodes: &[FlatDagNode],
+    label: &str,
+) -> Result<(), FlatDagError> {
+    for &c in children {
+        check_child_sort(c, expected, prior_nodes, label)?;
+    }
+    Ok(())
+}
+
+fn validate_node_child_sorts(
+    node: &FlatDagNode,
+    prior_nodes: &[FlatDagNode],
+) -> Result<(), FlatDagError> {
+    match node {
+        FlatDagNode::ExprBinOp { op: _, lhs, rhs } | FlatDagNode::PredCmp { op: _, lhs, rhs } => {
+            check_child_sort(*lhs, NodeSort::Expr, prior_nodes, "lhs")?;
+            check_child_sort(*rhs, NodeSort::Expr, prior_nodes, "rhs")
+        }
+        FlatDagNode::ExprBitNot(c) => check_child_sort(*c, NodeSort::Expr, prior_nodes, "bitnot"),
+        FlatDagNode::PredNot(c) => check_child_sort(*c, NodeSort::Pred, prior_nodes, "not"),
+        FlatDagNode::PredAnd(items) | FlatDagNode::PredOr(items) => {
+            check_child_slice_sort(items, NodeSort::Pred, prior_nodes, "pred_list")
+        }
+        FlatDagNode::RefinedTypeRoot { base_prim: _, pred } => {
+            check_child_sort(*pred, NodeSort::Pred, prior_nodes, "refined_type.pred")
+        }
+        FlatDagNode::SwIfNz {
+            cond: _,
+            then_body,
+            else_body,
+        } => {
+            check_child_sort(*then_body, NodeSort::SwStmt, prior_nodes, "if_nz.then")?;
+            check_child_sort(*else_body, NodeSort::SwStmt, prior_nodes, "if_nz.else")
+        }
+        FlatDagNode::SwForLoop {
+            count_slot: _,
+            iter_slot: _,
+            body,
+        } => check_child_sort(*body, NodeSort::SwStmt, prior_nodes, "for_loop.body"),
+        FlatDagNode::SwPair { first, second } => {
+            check_child_sort(*first, NodeSort::SwStmt, prior_nodes, "pair.first")?;
+            check_child_sort(*second, NodeSort::SwStmt, prior_nodes, "pair.second")
+        }
+        FlatDagNode::SwCallee {
+            callee_idx: _,
+            depth: _,
+            arity: _,
+            static_stack_bytes: _,
+            ssa_blake3: _,
+            raw_text_blake3: _,
+            entry_pre,
+        }
+        | FlatDagNode::SwImport {
+            callee_idx: _,
+            depth: _,
+            arity: _,
+            static_stack_bytes: _,
+            import_id: _,
+            entry_pre,
+        } => check_child_sort(*entry_pre, NodeSort::SwEntryPre, prior_nodes, "entry_pre"),
+        FlatDagNode::StoreWorldProgRoot {
+            arity: _,
+            num_slots: _,
+            frame_bytes: _,
+            ret_slot: _,
+            body,
+            entry_pre,
+            callees,
+            sw_callees,
+            sw_imports,
+        } => {
+            check_child_sort(*body, NodeSort::SwStmt, prior_nodes, "prog.body")?;
+            check_child_sort(
+                *entry_pre,
+                NodeSort::SwEntryPre,
+                prior_nodes,
+                "prog.entry_pre",
+            )?;
+            check_child_slice_sort(
+                callees,
+                NodeSort::SwBuiltinCallee,
+                prior_nodes,
+                "prog.callees",
+            )?;
+            check_child_slice_sort(
+                sw_callees,
+                NodeSort::SwCallee,
+                prior_nodes,
+                "prog.sw_callees",
+            )?;
+            check_child_slice_sort(
+                sw_imports,
+                NodeSort::SwImport,
+                prior_nodes,
+                "prog.sw_imports",
+            )
+        }
+        FlatDagNode::ExprDeBruijn(_)
+        | FlatDagNode::ExprImm(_)
+        | FlatDagNode::ExprVar(_)
+        | FlatDagNode::ExprFieldRef { base: _, field: _ }
+        | FlatDagNode::PredBool(_)
+        | FlatDagNode::SwNop
+        | FlatDagNode::SwSetConst { dst: _, imm: _ }
+        | FlatDagNode::SwCopy { dst: _, src: _ }
+        | FlatDagNode::SwBinOp {
+            op: _,
+            dst: _,
+            lhs: _,
+            rhs: _,
+        }
+        | FlatDagNode::SwLoad {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | FlatDagNode::SwLoadBE {
+            rc: _,
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | FlatDagNode::SwStore {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | FlatDagNode::SwStoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        }
+        | FlatDagNode::SwCall {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | FlatDagNode::SwCallSW {
+            dst: _,
+            callee_idx: _,
+            callee_hash: _,
+            args: _,
+        }
+        | FlatDagNode::SwBreakIf { cond_slot: _ }
+        | FlatDagNode::SwEntryPre {
+            readable_const: _,
+            writable_const: _,
+            readable_slices: _,
+            writable_tables: _,
+            arg_bounds: _,
+            has_world_token: _,
+        }
+        | FlatDagNode::SwBuiltinCallee {
+            callee_idx: _,
+            arity: _,
+            static_stack_bytes: _,
+            builtin_kind: _,
+            ssa_blake3: _,
+            raw_text_blake3: _,
+        } => Ok(()),
+    }
+}
+
+fn verify_canonical_postorder(nodes: &[FlatDagNode], root_idx: u32) -> Result<(), FlatDagError> {
+    enum DfsStep {
+        Enter(u32),
+        Emit(u32),
+    }
+
+    let n = nodes.len();
+    let mut visited = vec![false; n];
+    let mut stack: Vec<DfsStep> = vec![DfsStep::Enter(root_idx)];
+    let mut children_buf: Vec<DagNodeId> = Vec::new();
+    let mut expected_idx: u32 = 0;
+
+    while let Some(step) = stack.pop() {
+        match step {
+            DfsStep::Enter(u) => {
+                let u_usize = u as usize;
+                if visited[u_usize] {
+                    continue;
+                }
+                visited[u_usize] = true;
+                stack.push(DfsStep::Emit(u));
+                children_buf.clear();
+                visit_node_children(&nodes[u_usize], |child| {
+                    children_buf.push(child);
+                });
+                for &child in children_buf.iter().rev() {
+                    if !visited[child.0 as usize] {
+                        stack.push(DfsStep::Enter(child.0));
+                    }
+                }
+            }
+            DfsStep::Emit(u) => {
+                if u != expected_idx {
+                    return Err(FlatDagError::new(
+                        E_FLAT_DAG_NON_CANONICAL_ORDER,
+                        format!(
+                            "NFD1 node {u} emitted at canonical DFS post-order position {expected_idx}"
+                        ),
+                    ));
+                }
+                expected_idx = expected_idx.saturating_add(1);
+            }
+        }
+    }
+
+    if (expected_idx as usize) != n {
+        return Err(FlatDagError::new(
+            E_FLAT_DAG_NON_CANONICAL_ORDER,
+            format!("NFD1 canonical DFS post-order visited {expected_idx} of {n} nodes"),
+        ));
+    }
+    Ok(())
+}
+
 fn verify_all_nodes_reachable(nodes: &[FlatDagNode], root_idx: u32) -> Result<(), FlatDagError> {
     let n = nodes.len();
     let mut reachable = vec![false; n];
@@ -2676,123 +3198,6 @@ const fn builtin_kind_canonical_name(kind: BuiltinCalleeKind) -> &'static str {
     }
 }
 
-fn canon_expr_to_surface(
-    expr: &CanonRefineExpr,
-    allowed_vars: &mut BTreeSet<String>,
-) -> Result<RefineExpr, FlatDagError> {
-    match expr {
-        CanonRefineExpr::DeBruijn(0) => Ok(RefineExpr::SelfBinder),
-        CanonRefineExpr::DeBruijn(k) => Ok(RefineExpr::DeBruijn(*k)),
-        CanonRefineExpr::Imm(v) => Ok(RefineExpr::Imm(*v)),
-        CanonRefineExpr::Var(name) => {
-            if name == "self" {
-                return Err(FlatDagError::new(
-                    E_FLAT_DAG_INVALID_TAG,
-                    "canonical Var cannot be literal `self`",
-                ));
-            }
-            allowed_vars.insert(name.clone());
-            Ok(RefineExpr::Var(name.clone()))
-        }
-        CanonRefineExpr::FieldRef { base, field } => {
-            let base_str = match base {
-                CanonFieldBase::DeBruijn(0) => "self".to_string(),
-                CanonFieldBase::DeBruijn(k) => {
-                    return Err(FlatDagError::new(
-                        E_FLAT_DAG_INVALID_TAG,
-                        format!("unsupported non-zero DeBruijn field base #{k}"),
-                    ));
-                }
-                CanonFieldBase::Var(v) => {
-                    if v == "self" {
-                        return Err(FlatDagError::new(
-                            E_FLAT_DAG_INVALID_TAG,
-                            "canonical FieldRef Var base cannot be literal `self`",
-                        ));
-                    }
-                    allowed_vars.insert(v.clone());
-                    v.clone()
-                }
-            };
-            Ok(RefineExpr::FieldRef {
-                base: base_str,
-                field: field.clone(),
-            })
-        }
-        CanonRefineExpr::BinOp { op, lhs, rhs } => Ok(RefineExpr::BinOp {
-            op: *op,
-            lhs: Box::new(canon_expr_to_surface(lhs, allowed_vars)?),
-            rhs: Box::new(canon_expr_to_surface(rhs, allowed_vars)?),
-        }),
-        CanonRefineExpr::BitNot(inner) => Ok(RefineExpr::BitNot(Box::new(canon_expr_to_surface(
-            inner,
-            allowed_vars,
-        )?))),
-    }
-}
-
-fn fold_balanced_preds(items: Vec<RefinePred>, is_and: bool) -> RefinePred {
-    if items.is_empty() {
-        return RefinePred::BoolLit(is_and);
-    }
-    let mut layer = items;
-    while layer.len() > 1 {
-        let mut next = Vec::with_capacity(layer.len().div_ceil(2));
-        let mut iter = layer.into_iter();
-        while let Some(a) = iter.next() {
-            if let Some(b) = iter.next() {
-                let combined = if is_and {
-                    RefinePred::And(Box::new(a), Box::new(b))
-                } else {
-                    RefinePred::Or(Box::new(a), Box::new(b))
-                };
-                next.push(combined);
-            } else {
-                next.push(a);
-            }
-        }
-        layer = next;
-    }
-    layer
-        .into_iter()
-        .next()
-        .unwrap_or(RefinePred::BoolLit(is_and))
-}
-
-fn canon_pred_to_surface(
-    pred: &CanonRefinePred,
-    allowed_vars: &mut BTreeSet<String>,
-) -> Result<RefinePred, FlatDagError> {
-    match pred {
-        CanonRefinePred::BoolLit(b) => Ok(RefinePred::BoolLit(*b)),
-        CanonRefinePred::Cmp { op, lhs, rhs } => {
-            let surface_op = match op {
-                CanonCmpOp::Eq => RefineCmpOp::Eq,
-                CanonCmpOp::Ne => RefineCmpOp::Ne,
-                CanonCmpOp::Lt => RefineCmpOp::Lt,
-                CanonCmpOp::Le => RefineCmpOp::Le,
-            };
-            Ok(RefinePred::Cmp {
-                op: surface_op,
-                lhs: canon_expr_to_surface(lhs, allowed_vars)?,
-                rhs: canon_expr_to_surface(rhs, allowed_vars)?,
-            })
-        }
-        CanonRefinePred::Not(inner) => Ok(RefinePred::Not(Box::new(canon_pred_to_surface(
-            inner,
-            allowed_vars,
-        )?))),
-        CanonRefinePred::And(items) | CanonRefinePred::Or(items) => {
-            let is_and = matches!(pred, CanonRefinePred::And(_));
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(canon_pred_to_surface(item, allowed_vars)?);
-            }
-            Ok(fold_balanced_preds(out, is_and))
-        }
-    }
-}
-
 fn mismatch_err(msg: &str) -> FlatDagError {
     FlatDagError::new(E_FLAT_DAG_ROOT_TYPE_MISMATCH, msg)
 }
@@ -2872,17 +3277,39 @@ fn convert_usize_u64_pairs(
     Ok(out)
 }
 
-fn consume_tree_budget(budget: &mut usize) -> Result<(), FlatDagError> {
-    if *budget == 0 {
-        return Err(FlatDagError::new(
-            E_FLAT_DAG_CAPACITY_EXCEEDED,
-            format!(
-                "expanded AST tree exceeded MAX_FLAT_DAG_TREE_NODES ({MAX_FLAT_DAG_TREE_NODES})"
-            ),
-        ));
+struct LiftBudget {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl LiftBudget {
+    const fn new() -> Self {
+        Self { nodes: 0, bytes: 0 }
     }
-    *budget = budget.saturating_sub(1);
-    Ok(())
+
+    fn charge(&mut self, est_bytes: usize) -> Result<(), FlatDagError> {
+        let next_nodes = self.nodes.saturating_add(1);
+        if next_nodes > MAX_FLAT_DAG_TREE_NODES {
+            return Err(FlatDagError::new(
+                E_FLAT_DAG_CAPACITY_EXCEEDED,
+                format!(
+                    "expanded AST tree exceeded MAX_FLAT_DAG_TREE_NODES ({MAX_FLAT_DAG_TREE_NODES})"
+                ),
+            ));
+        }
+        let next_bytes = self.bytes.saturating_add(est_bytes);
+        if next_bytes > MAX_FLAT_DAG_LIFT_BYTES {
+            return Err(FlatDagError::new(
+                E_FLAT_DAG_CAPACITY_EXCEEDED,
+                format!(
+                    "expanded AST heap estimate ({next_bytes} bytes) exceeded MAX_FLAT_DAG_LIFT_BYTES ({MAX_FLAT_DAG_LIFT_BYTES})"
+                ),
+            ));
+        }
+        self.nodes = next_nodes;
+        self.bytes = next_bytes;
+        Ok(())
+    }
 }
 
 fn pop_value<T>(stack: &mut Vec<T>, label: &str) -> Result<T, FlatDagError> {

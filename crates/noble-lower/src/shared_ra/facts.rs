@@ -21,7 +21,9 @@ use noble_verify_ext::vcgen_refine_pipeline::refinements::{
 };
 use serde::Serialize;
 
-use super::mir::{BlockArgEdge, BlockId, MirBinOp, MirBlock, MirFunc, MirInst, MirTerminator, VReg};
+use super::mir::{
+    BlockArgEdge, BlockId, MirBinOp, MirBlock, MirFunc, MirInst, MirTerminator, VReg,
+};
 use super::SharedRaError;
 
 /// Machine-readable fail-closed error code for out-of-dominance / unguarded fact usage.
@@ -95,17 +97,18 @@ impl GuardDominanceMap {
         let mut idom: BTreeMap<BlockId, BlockId> = BTreeMap::new();
         idom.insert(BlockId::ENTRY, BlockId::ENTRY);
 
-        let intersect = |mut b1: BlockId, mut b2: BlockId, idom_map: &BTreeMap<BlockId, BlockId>| {
-            while b1 != b2 {
-                while rpo_idx[&b1] > rpo_idx[&b2] {
-                    b1 = idom_map[&b1];
+        let intersect =
+            |mut b1: BlockId, mut b2: BlockId, idom_map: &BTreeMap<BlockId, BlockId>| {
+                while b1 != b2 {
+                    while rpo_idx[&b1] > rpo_idx[&b2] {
+                        b1 = idom_map[&b1];
+                    }
+                    while rpo_idx[&b2] > rpo_idx[&b1] {
+                        b2 = idom_map[&b2];
+                    }
                 }
-                while rpo_idx[&b2] > rpo_idx[&b1] {
-                    b2 = idom_map[&b2];
-                }
-            }
-            b1
-        };
+                b1
+            };
 
         let mut changed = true;
         while changed {
@@ -405,25 +408,32 @@ fn find_latest_live_cmp_in_block(
     blk: &MirBlock,
     cond: VReg,
 ) -> Option<(MirBinOp, VReg, VReg, usize)> {
-    let (cmp_idx, op, lhs, rhs) = blk.insts.iter().enumerate().rev().find_map(|(idx, inst)| {
-        if inst.def() == Some(cond) {
-            match *inst {
-                MirInst::BinOp { op, dst, lhs, rhs } if dst == cond && op.is_comparison() => {
-                    // Reject self-overwriting comparisons (`dst == lhs || dst == rhs`):
-                    // writing the 0/1 comparison result into `lhs` or `rhs` destroys the
-                    // compared operand value immediately at `cmp_idx`.
-                    if dst == lhs || dst == rhs {
-                        Some(None)
-                    } else {
-                        Some(Some((idx, op, lhs, rhs)))
+    let (cmp_idx, op, lhs, rhs) =
+        blk.insts
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, inst)| {
+                if inst.def() == Some(cond) {
+                    match *inst {
+                        MirInst::BinOp { op, dst, lhs, rhs }
+                            if dst == cond && op.is_comparison() =>
+                        {
+                            // Reject self-overwriting comparisons (`dst == lhs || dst == rhs`):
+                            // writing the 0/1 comparison result into `lhs` or `rhs` destroys the
+                            // compared operand value immediately at `cmp_idx`.
+                            if dst == lhs || dst == rhs {
+                                Some(None)
+                            } else {
+                                Some(Some((idx, op, lhs, rhs)))
+                            }
+                        }
+                        _ => Some(None),
                     }
+                } else {
+                    None
                 }
-                _ => Some(None),
-            }
-        } else {
-            None
-        }
-    })??;
+            })??;
     for inst in &blk.insts[cmp_idx + 1..] {
         if let Some(d) = inst.def() {
             if d == lhs || d == rhs {
@@ -537,12 +547,7 @@ impl FactEnvironment {
 
     /// Return the constant value of `v` if `v` is a single-def constant whose definition
     /// strictly dominates `(use_block, use_inst)`.
-    pub fn dominating_const_at(
-        &self,
-        v: VReg,
-        use_block: BlockId,
-        use_inst: u32,
-    ) -> Option<u64> {
+    pub fn dominating_const_at(&self, v: VReg, use_block: BlockId, use_inst: u32) -> Option<u64> {
         let &(def_blk, def_idx, val) = self.const_def_sites.get(&v)?;
         if self.dom_map.strictly_dominates(def_blk, use_block)
             || (def_blk == use_block && def_idx < use_inst)
@@ -559,7 +564,13 @@ impl FactEnvironment {
             .is_some_and(|s| s.contains(&blk))
     }
 
-    fn has_inst_write_in_range(&self, v: VReg, blk: BlockId, start_incl: u32, end_excl: u32) -> bool {
+    fn has_inst_write_in_range(
+        &self,
+        v: VReg,
+        blk: BlockId,
+        start_incl: u32,
+        end_excl: u32,
+    ) -> bool {
         self.write_insts_in_blocks
             .get(&(v, blk))
             .is_some_and(|ws| ws.iter().any(|&w| w >= start_incl && w < end_excl))
@@ -802,7 +813,10 @@ impl FactEnvironment {
                 }
                 if fact.guard_block == BlockId::ENTRY && !self.entry_backedge_blocks.is_empty() {
                     if let Some(writes) = self.written_in_blocks.get(&v) {
-                        if writes.iter().any(|wb| self.entry_backedge_blocks.contains(wb)) {
+                        if writes
+                            .iter()
+                            .any(|wb| self.entry_backedge_blocks.contains(wb))
+                        {
                             return Err(SharedRaError::UnguardedFact {
                                 detail: format!(
                                     "vreg {v} is mutated on a back-edge reaching ENTRY, invalidating entry fact"
@@ -880,7 +894,10 @@ impl FactEnvironment {
             // 4. Entry fact with CFG back-edge to `bb0`: reject if any block reaching `bb0` writes `v`.
             if fact.guard_block == BlockId::ENTRY && !self.entry_backedge_blocks.is_empty() {
                 if let Some(writes) = self.written_in_blocks.get(&v) {
-                    if writes.iter().any(|wb| self.entry_backedge_blocks.contains(wb)) {
+                    if writes
+                        .iter()
+                        .any(|wb| self.entry_backedge_blocks.contains(wb))
+                    {
                         return Err(SharedRaError::UnguardedFact {
                             detail: format!(
                                 "vreg {v} is mutated on a back-edge reaching ENTRY, invalidating entry fact"
@@ -903,10 +920,7 @@ impl FactEnvironment {
         self.facts
             .iter()
             .filter(|f| {
-                f.vreg == vreg
-                    && self
-                        .verify_fact_dominance(f, use_block, use_inst)
-                        .is_ok()
+                f.vreg == vreg && self.verify_fact_dominance(f, use_block, use_inst).is_ok()
             })
             .collect()
     }
@@ -919,7 +933,7 @@ impl FactEnvironment {
         ty: &CanonicalRefinedType,
         named_vregs: &BTreeMap<String, VReg>,
     ) -> Result<usize, SharedRaError> {
-        let type_id = ty.refine_type_id().to_hex();
+        let type_id = ty.refine_type_id().to_hex().as_str().to_string();
         let mut added = 0usize;
 
         // 1. Distinguish unsigned vs signed primitive base types:
@@ -1176,7 +1190,13 @@ fn derive_branch_facts(
                 },
             ));
             if let Some(c) = rhs_const {
-                out.push((lhs, PinnedFactKind::Range { lo: c, hi: u64::MAX }));
+                out.push((
+                    lhs,
+                    PinnedFactKind::Range {
+                        lo: c,
+                        hi: u64::MAX,
+                    },
+                ));
             }
         }
         (MirBinOp::Ule, false) => {
@@ -1197,10 +1217,22 @@ fn derive_branch_facts(
         (MirBinOp::Ne, true) | (MirBinOp::Eq, false) => {
             if rhs_const == Some(0) {
                 out.push((lhs, PinnedFactKind::NonZero));
-                out.push((lhs, PinnedFactKind::Range { lo: 1, hi: u64::MAX }));
+                out.push((
+                    lhs,
+                    PinnedFactKind::Range {
+                        lo: 1,
+                        hi: u64::MAX,
+                    },
+                ));
             } else if lhs_const == Some(0) {
                 out.push((rhs, PinnedFactKind::NonZero));
-                out.push((rhs, PinnedFactKind::Range { lo: 1, hi: u64::MAX }));
+                out.push((
+                    rhs,
+                    PinnedFactKind::Range {
+                        lo: 1,
+                        hi: u64::MAX,
+                    },
+                ));
             }
         }
         (MirBinOp::Eq, true) | (MirBinOp::Ne, false) => {
@@ -1306,10 +1338,7 @@ fn collect_canon_pred_facts_bounded(
             // `C <= #0` (from canonicalized `#0 >= C`)
             (CanonCmpOp::Le, CanonRefineExpr::Imm(c), CanonRefineExpr::DeBruijn(0)) => {
                 if imm_ok(*c) && *c <= hi_cap {
-                    out.push(PinnedFactKind::Range {
-                        lo: *c,
-                        hi: hi_cap,
-                    });
+                    out.push(PinnedFactKind::Range { lo: *c, hi: hi_cap });
                     if *c >= 1 {
                         out.push(PinnedFactKind::NonZero);
                     }
@@ -1633,4 +1662,3 @@ pub fn apply_fact_elisions(
     report.witness_blake3 = compute_elision_witness_blake3(&report);
     Ok(report)
 }
-

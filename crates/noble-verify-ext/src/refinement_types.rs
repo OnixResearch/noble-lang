@@ -66,14 +66,14 @@ impl RefineTypeId {
         &self.0
     }
 
-    pub fn to_hex(&self) -> String {
-        Blake3Hex::from_digest_bytes(&self.0).as_str().to_string()
+    pub fn to_hex(&self) -> Blake3Hex {
+        Blake3Hex::from_digest_bytes(&self.0)
     }
 }
 
 impl fmt::Display for RefineTypeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
+        f.write_str(self.to_hex().as_str())
     }
 }
 
@@ -421,16 +421,50 @@ impl CanonicalRefinedType {
             refine_type_id,
         })
     }
+
+    /// Validate a canonical [`CanonRefinePred`] directly in canonical normal form and
+    /// construct a content-addressed [`CanonicalRefinedType`] without lossy surface
+    /// round-tripping or depth amplification.
+    pub(crate) fn from_validated_canon_pred(
+        base_prim: RefinePrimType,
+        canon_pred: CanonRefinePred,
+    ) -> Result<Self, AstError> {
+        validate_canon_pred(&canon_pred, 0)?;
+        let (canon_bytes, refine_type_id) = compute_refine_type_id(base_prim, &canon_pred)?;
+        Ok(Self {
+            base_prim,
+            canon_pred,
+            canon_bytes,
+            refine_type_id,
+        })
+    }
 }
 
 /// Canonicalized POD struct definition carrying per-field canonical types, normalized
 /// cross-field invariants, and its content-addressed `struct_type_id`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Structural equality compares `(fields, canon_invariants, struct_type_id)` and ignores
+/// the nominal `name`, preserving alpha-invariance across struct renames.
+#[derive(Clone, Debug, Eq)]
 pub struct CanonicalPodStruct {
     name: String,
     fields: Vec<(String, CanonicalRefinedType)>,
     canon_invariants: Vec<CanonRefinePred>,
     struct_type_id: RefineTypeId,
+}
+
+impl PartialEq for CanonicalPodStruct {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            name: _,
+            fields,
+            canon_invariants,
+            struct_type_id,
+        } = self;
+        fields == &other.fields
+            && canon_invariants == &other.canon_invariants
+            && struct_type_id == &other.struct_type_id
+    }
 }
 
 impl CanonicalPodStruct {
@@ -500,6 +534,18 @@ impl FreshBinderGenerator {
 pub enum CapturePolicy {
     RejectCapture,
     RenameWithFreshBinder,
+}
+
+/// Closed role enum distinguishing parameter/field binders from function return binders,
+/// preventing silent variable capture between `result`/`ret` and outer parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinderRole<'a> {
+    /// Parameter or struct-field binding: binds ONLY `self` and the single explicit binder
+    /// (never aliases `"result"` <-> `"ret"`).
+    Param(Option<&'a str>),
+    /// Function return binding: binds `self`, any inline brace binder, and `"result"`/`"ret"`
+    /// only when they do not collide with `allowed_outer_vars`.
+    Return(Option<&'a str>),
 }
 
 // ---------------------------------------------------------------------------
@@ -2142,6 +2188,206 @@ pub(crate) fn normalize_pred(
     }
 }
 
+fn validate_canon_var_ident(name: &str, kind: &str) -> Result<(), AstError> {
+    let validated = validate_param_ident(name)?;
+    if validated != name {
+        return Err(AstError::new(
+            E_REFINE_PARSE,
+            format!("non-canonical whitespace in {kind} `{name}`"),
+        ));
+    }
+    let bare = name.strip_prefix('%').unwrap_or(name);
+    if is_forbidden_pred_keyword(bare)
+        || matches!(bare, "self" | "true" | "false" | "where" | "fn")
+        || RefinePrimType::parse(bare).is_some()
+    {
+        return Err(AstError::new(
+            E_REFINE_UNSUPPORTED_PRED,
+            format!("forbidden identifier `{name}` in canonical refinement predicate"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_canon_field_ident(field: &str) -> Result<(), AstError> {
+    let validated = validate_type_ident(field, "POD field")?;
+    if validated != field {
+        return Err(AstError::new(
+            E_REFINE_PARSE,
+            format!("non-canonical whitespace in POD field `{field}`"),
+        ));
+    }
+    if is_forbidden_pred_keyword(field) {
+        return Err(AstError::new(
+            E_REFINE_UNSUPPORTED_PRED,
+            format!("forbidden POD field identifier `{field}` in canonical refinement predicate"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_canon_expr(expr: &CanonRefineExpr, depth: usize) -> Result<(), AstError> {
+    if depth > MAX_REFINE_PRED_DEPTH {
+        return Err(AstError::new(
+            E_REFINE_DEPTH_EXCEEDED,
+            format!("canonical expression depth exceeds cap ({MAX_REFINE_PRED_DEPTH})"),
+        ));
+    }
+    let next_d = depth.saturating_add(1);
+    match expr {
+        CanonRefineExpr::DeBruijn(0) | CanonRefineExpr::Imm(_) => Ok(()),
+        CanonRefineExpr::DeBruijn(k) => Err(AstError::new(
+            E_REFINE_UNSUPPORTED_PRED,
+            format!("non-zero DeBruijn index #{k} is forbidden in canonical refinement expression"),
+        )),
+        CanonRefineExpr::Var(name) => validate_canon_var_ident(name, "variable"),
+        CanonRefineExpr::FieldRef { base, field } => {
+            match base {
+                CanonFieldBase::DeBruijn(0) => {}
+                CanonFieldBase::DeBruijn(k) => {
+                    return Err(AstError::new(
+                        E_REFINE_UNSUPPORTED_PRED,
+                        format!(
+                            "non-zero DeBruijn field base #{k} is forbidden in canonical refinement expression"
+                        ),
+                    ));
+                }
+                CanonFieldBase::Var(bname) => {
+                    validate_canon_var_ident(bname, "field receiver")?;
+                }
+            }
+            validate_canon_field_ident(field)
+        }
+        CanonRefineExpr::BitNot(inner) => {
+            if matches!(inner.as_ref(), CanonRefineExpr::Imm(_)) {
+                return Err(AstError::new(
+                    E_REFINE_PARSE,
+                    "unfolded BitNot(Imm) is not in canonical normal form",
+                ));
+            }
+            validate_canon_expr(inner, next_d)
+        }
+        CanonRefineExpr::BinOp { op, lhs, rhs } => {
+            validate_canon_expr(lhs, next_d)?;
+            validate_canon_expr(rhs, next_d)?;
+            if let (CanonRefineExpr::Imm(a), CanonRefineExpr::Imm(b)) = (lhs.as_ref(), rhs.as_ref())
+            {
+                if fold_arith_const(*op, *a, *b).is_some() {
+                    return Err(AstError::new(
+                        E_REFINE_PARSE,
+                        "unfolded constant BinOp(Imm, Imm) is not in canonical normal form",
+                    ));
+                }
+            }
+            if op.is_commutative() && canon_expr_bytes(lhs)? > canon_expr_bytes(rhs)? {
+                return Err(AstError::new(
+                    E_REFINE_PARSE,
+                    "commutative BinOp operands are not in canonical byte order",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_canon_pred_list(
+    items: &[CanonRefinePred],
+    is_and: bool,
+    next_d: usize,
+) -> Result<(), AstError> {
+    if items.len() < 2 {
+        return Err(AstError::new(
+            E_REFINE_PARSE,
+            "canonical And/Or requires at least 2 items",
+        ));
+    }
+    if items.len() > MAX_REFINE_CONJUNCTS {
+        return Err(AstError::new(
+            E_REFINE_CAPACITY_EXCEEDED,
+            format!("canonical And/Or exceeds cap ({MAX_REFINE_CONJUNCTS})"),
+        ));
+    }
+    let mut prev_bytes: Option<Vec<u8>> = None;
+    for item in items {
+        let nested_same = if is_and {
+            matches!(item, CanonRefinePred::And(_))
+        } else {
+            matches!(item, CanonRefinePred::Or(_))
+        };
+        if matches!(item, CanonRefinePred::BoolLit(_)) || nested_same {
+            return Err(AstError::new(
+                E_REFINE_PARSE,
+                "canonical And/Or cannot contain BoolLit or nested same connective",
+            ));
+        }
+        validate_canon_pred(item, next_d)?;
+        let cur_bytes = canon_pred_bytes(item)?;
+        if let Some(ref prev) = prev_bytes {
+            if prev >= &cur_bytes {
+                return Err(AstError::new(
+                    E_REFINE_PARSE,
+                    "canonical And/Or items must be strictly sorted and deduplicated",
+                ));
+            }
+        }
+        prev_bytes = Some(cur_bytes);
+    }
+    Ok(())
+}
+
+fn validate_canon_pred(pred: &CanonRefinePred, depth: usize) -> Result<(), AstError> {
+    if depth > MAX_REFINE_PRED_DEPTH {
+        return Err(AstError::new(
+            E_REFINE_DEPTH_EXCEEDED,
+            format!("canonical predicate depth exceeds cap ({MAX_REFINE_PRED_DEPTH})"),
+        ));
+    }
+    let next_d = depth.saturating_add(1);
+    match pred {
+        CanonRefinePred::BoolLit(_) => Ok(()),
+        CanonRefinePred::Cmp { op, lhs, rhs } => {
+            validate_canon_expr(lhs, next_d)?;
+            validate_canon_expr(rhs, next_d)?;
+            if matches!(
+                (lhs, rhs),
+                (CanonRefineExpr::Imm(_), CanonRefineExpr::Imm(_))
+            ) {
+                return Err(AstError::new(
+                    E_REFINE_PARSE,
+                    "unfolded constant Cmp(Imm, Imm) is not in canonical normal form",
+                ));
+            }
+            if op.is_symmetric() && canon_expr_bytes(lhs)? > canon_expr_bytes(rhs)? {
+                return Err(AstError::new(
+                    E_REFINE_PARSE,
+                    "symmetric Cmp operands are not in canonical byte order",
+                ));
+            }
+            Ok(())
+        }
+        CanonRefinePred::Not(inner) => {
+            if matches!(
+                inner.as_ref(),
+                CanonRefinePred::BoolLit(_)
+                    | CanonRefinePred::Not(_)
+                    | CanonRefinePred::Cmp {
+                        op: _,
+                        lhs: _,
+                        rhs: _,
+                    }
+            ) {
+                return Err(AstError::new(
+                    E_REFINE_PARSE,
+                    "non-canonical Not(BoolLit | Not | Cmp) is forbidden",
+                ));
+            }
+            validate_canon_pred(inner, next_d)
+        }
+        CanonRefinePred::And(items) => validate_canon_pred_list(items, true, next_d),
+        CanonRefinePred::Or(items) => validate_canon_pred_list(items, false, next_d),
+    }
+}
+
 /// Compute canonical byte representation and `refine_type_id = BLAKE3("noble-refine-type/v1" || 0x00 || canon_bytes)`.
 pub fn compute_refine_type_id(
     base_prim: RefinePrimType,
@@ -2281,10 +2527,39 @@ pub(crate) fn parse_pod_struct_block(
     let struct_name = validate_type_ident(struct_rest[..open_brace].trim(), "POD struct")?;
     let mut body_lines: Vec<String> = Vec::new();
     let after_open = struct_rest[open_brace + 1..].trim();
+    let mut brace_depth = 1usize;
     let mut closed = false;
-    if let Some(before_close) = after_open.strip_suffix('}') {
-        for part in split_top_level_commas(before_close.trim())? {
-            body_lines.push(part);
+
+    let find_struct_close = |text: &str, depth: &mut usize| -> Result<Option<usize>, AstError> {
+        for (pos, b) in text.bytes().enumerate() {
+            match b {
+                b'{' => *depth = depth.saturating_add(1),
+                b'}' => {
+                    *depth = depth.saturating_sub(1);
+                    if *depth == 0 {
+                        if !text[pos + 1..].trim().is_empty() {
+                            return Err(AstError::new(
+                                E_REFINE_PARSE,
+                                format!(
+                                    "unexpected trailing tokens after POD struct `{struct_name}` closing `}}`"
+                                ),
+                            ));
+                        }
+                        return Ok(Some(pos));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    };
+
+    if let Some(end_pos) = find_struct_close(after_open, &mut brace_depth)? {
+        let before_close = after_open[..end_pos].trim();
+        if !before_close.is_empty() {
+            for part in split_top_level_commas(before_close)? {
+                body_lines.push(part);
+            }
         }
         closed = true;
     } else {
@@ -2302,12 +2577,8 @@ pub(crate) fn parse_pod_struct_block(
             if sline.is_empty() {
                 continue;
             }
-            if sline == "}" {
-                closed = true;
-                break;
-            }
-            if let Some(before_close) = sline.strip_suffix('}') {
-                let bt = before_close.trim();
+            if let Some(end_pos) = find_struct_close(sline, &mut brace_depth)? {
+                let bt = sline[..end_pos].trim();
                 if !bt.is_empty() {
                     body_lines.push(bt.to_string());
                 }
@@ -2421,6 +2692,24 @@ impl RefinementTypeEnv {
             return Err(AstError::new(
                 E_REFINE_CAPACITY_EXCEEDED,
                 format!("too many `@struct` declarations (cap {MAX_REFINE_STRUCTS})"),
+            ));
+        }
+        if decl.fields.len() > MAX_REFINE_STRUCT_FIELDS {
+            return Err(AstError::new(
+                E_REFINE_CAPACITY_EXCEEDED,
+                format!(
+                    "POD struct `{}` exceeds field cap ({MAX_REFINE_STRUCT_FIELDS})",
+                    decl.name
+                ),
+            ));
+        }
+        if decl.invariants.len() > MAX_REFINE_STRUCT_INVS {
+            return Err(AstError::new(
+                E_REFINE_CAPACITY_EXCEEDED,
+                format!(
+                    "POD struct `{}` exceeds invariant cap ({MAX_REFINE_STRUCT_INVS})",
+                    decl.name
+                ),
             ));
         }
         if self.structs.contains_key(&decl.name) || self.aliases.contains_key(&decl.name) {
@@ -2563,6 +2852,13 @@ impl RefinementTypeEnv {
         alias_name: &str,
     ) -> Result<CanonicalRefinedType, AstError> {
         self.validate_acyclic()?;
+        self.resolve_alias_canonical_validated(alias_name)
+    }
+
+    pub(crate) fn resolve_alias_canonical_validated(
+        &self,
+        alias_name: &str,
+    ) -> Result<CanonicalRefinedType, AstError> {
         let empty_outer = BTreeSet::new();
         let mut chain_preds: Vec<CanonRefinePred> = Vec::new();
         let mut cursor = alias_name;
@@ -2594,21 +2890,43 @@ impl RefinementTypeEnv {
             }
         };
         let combined = flatten_and_sort_and(chain_preds)?;
-        let (canon_bytes, refine_type_id) = compute_refine_type_id(base_prim, &combined)?;
-        Ok(CanonicalRefinedType {
-            base_prim,
-            canon_pred: combined,
-            canon_bytes,
-            refine_type_id,
-        })
+        CanonicalRefinedType::from_validated_canon_pred(base_prim, combined)
     }
 
     /// Resolve a [`RefinedTypeRef`] (primitive, alias, or alias + inline `where` predicate)
-    /// into a content-addressed [`CanonicalRefinedType`].
+    /// into a content-addressed [`CanonicalRefinedType`] using parameter binder semantics
+    /// (never aliasing `"result"` <-> `"ret"`).
     pub fn resolve_type_ref_canonical(
         &self,
         ty: &RefinedTypeRef,
         explicit_binder: Option<&str>,
+        allowed_outer_vars: &BTreeSet<String>,
+    ) -> Result<CanonicalRefinedType, AstError> {
+        self.resolve_type_ref_canonical_with_role(
+            ty,
+            BinderRole::Param(explicit_binder),
+            allowed_outer_vars,
+        )
+    }
+
+    /// Resolve a [`RefinedTypeRef`] using an explicit [`BinderRole`] distinguishing parameter
+    /// binders from return binders.
+    pub fn resolve_type_ref_canonical_with_role(
+        &self,
+        ty: &RefinedTypeRef,
+        role: BinderRole<'_>,
+        allowed_outer_vars: &BTreeSet<String>,
+    ) -> Result<CanonicalRefinedType, AstError> {
+        if matches!(ty.base, RefineBaseType::Alias(_)) {
+            self.validate_acyclic()?;
+        }
+        self.resolve_type_ref_canonical_validated(ty, role, allowed_outer_vars)
+    }
+
+    pub(crate) fn resolve_type_ref_canonical_validated(
+        &self,
+        ty: &RefinedTypeRef,
+        role: BinderRole<'_>,
         allowed_outer_vars: &BTreeSet<String>,
     ) -> Result<CanonicalRefinedType, AstError> {
         let RefinedTypeRef {
@@ -2619,22 +2937,25 @@ impl RefinementTypeEnv {
         let (base_prim, base_pred) = match base {
             RefineBaseType::Prim(prim) => (*prim, CanonRefinePred::BoolLit(true)),
             RefineBaseType::Alias(alias_name) => {
-                let resolved = self.resolve_alias_canonical(alias_name)?;
+                let resolved = self.resolve_alias_canonical_validated(alias_name)?;
                 (resolved.base_prim, resolved.canon_pred)
             }
         };
-        let eff_binder = inline_binder.as_deref().or(explicit_binder);
         let combined = match inline_pred {
             Some(pred) => {
-                let inline_canon = match eff_binder {
-                    Some(b @ ("result" | "ret")) => {
-                        let mut primary = BTreeSet::new();
-                        primary.insert("result".to_string());
-                        primary.insert("ret".to_string());
-                        primary.insert(b.to_string());
-                        normalize_pred(pred, &primary, allowed_outer_vars, 0)?
-                    }
-                    _ => {
+                let inline_canon = match role {
+                    BinderRole::Param(explicit_binder) => {
+                        if let Some(ib) = inline_binder.as_deref() {
+                            let bare = ib.strip_prefix('%').unwrap_or(ib);
+                            if allowed_outer_vars.contains(ib) || allowed_outer_vars.contains(bare)
+                            {
+                                return Err(AstError::new(
+                                    E_REFINE_BINDER_CAPTURE,
+                                    format!("inline binder `{ib}` captures outer parameter `{ib}`"),
+                                ));
+                            }
+                        }
+                        let eff_binder = inline_binder.as_deref().or(explicit_binder);
                         canonicalize_pred_with_binder(
                             base_prim,
                             pred,
@@ -2643,18 +2964,47 @@ impl RefinementTypeEnv {
                         )?
                         .canon_pred
                     }
+                    BinderRole::Return(role_binder) => {
+                        let eff_inline = inline_binder.as_deref().or(role_binder);
+                        let mut primary = BTreeSet::new();
+                        if let Some(b) = eff_inline {
+                            let bare = b.strip_prefix('%').unwrap_or(b);
+                            if allowed_outer_vars.contains(b) || allowed_outer_vars.contains(bare) {
+                                return Err(AstError::new(
+                                    E_REFINE_BINDER_CAPTURE,
+                                    format!("return binder `{b}` captures outer parameter `{b}`"),
+                                ));
+                            }
+                            primary.insert(b.to_string());
+                            if bare != b {
+                                primary.insert(bare.to_string());
+                            }
+                            if !allowed_outer_vars.contains("result") {
+                                primary.insert("result".to_string());
+                            }
+                            if !allowed_outer_vars.contains("ret") {
+                                primary.insert("ret".to_string());
+                            }
+                        } else {
+                            if allowed_outer_vars.contains("result")
+                                || allowed_outer_vars.contains("ret")
+                            {
+                                return Err(AstError::new(
+                                    E_REFINE_BINDER_CAPTURE,
+                                    "implicit return binder (`result`/`ret`) collides with outer parameter; use explicit brace binder `{ v: T | ... }`",
+                                ));
+                            }
+                            primary.insert("result".to_string());
+                            primary.insert("ret".to_string());
+                        }
+                        normalize_pred(pred, &primary, allowed_outer_vars, 0)?
+                    }
                 };
                 flatten_and_sort_and(vec![base_pred, inline_canon])?
             }
             None => base_pred,
         };
-        let (canon_bytes, refine_type_id) = compute_refine_type_id(base_prim, &combined)?;
-        Ok(CanonicalRefinedType {
-            base_prim,
-            canon_pred: combined,
-            canon_bytes,
-            refine_type_id,
-        })
+        CanonicalRefinedType::from_validated_canon_pred(base_prim, combined)
     }
 
     /// Canonicalize a POD struct declaration: expands every field's refinement type and
@@ -2664,6 +3014,13 @@ impl RefinementTypeEnv {
         struct_name: &str,
     ) -> Result<CanonicalPodStruct, AstError> {
         self.validate_acyclic()?;
+        self.resolve_struct_canonical_validated(struct_name)
+    }
+
+    pub(crate) fn resolve_struct_canonical_validated(
+        &self,
+        struct_name: &str,
+    ) -> Result<CanonicalPodStruct, AstError> {
         let Some(decl) = self.structs.get(struct_name) else {
             return Err(AstError::new(
                 E_REFINE_UNKNOWN_ALIAS,
@@ -2674,7 +3031,8 @@ impl RefinementTypeEnv {
         let mut canon_fields = Vec::with_capacity(decl.fields.len());
         let mut field_names = BTreeSet::new();
         for f in &decl.fields {
-            let ct = self.resolve_type_ref_canonical(&f.ty, None, &empty)?;
+            let ct =
+                self.resolve_type_ref_canonical_validated(&f.ty, BinderRole::Param(None), &empty)?;
             field_names.insert(f.name.clone());
             canon_fields.push((f.name.clone(), ct));
         }
@@ -2715,24 +3073,29 @@ impl RefinementTypeEnv {
         sig: &RefinedFnSignature,
         spec_digest: &[u8; 32],
     ) -> Result<Blake3Hex, AstError> {
+        self.validate_acyclic()?;
         let mut payload = Vec::new();
         payload.extend_from_slice(spec_digest);
         encode_u32_le(sig.params.len(), "contract_params", &mut payload)?;
         let mut outer_vars = BTreeSet::new();
         for p in &sig.params {
-            let ct = self.resolve_type_ref_canonical(&p.ty, Some(p.name.as_str()), &outer_vars)?;
+            let ct = self.resolve_type_ref_canonical_validated(
+                &p.ty,
+                BinderRole::Param(Some(p.name.as_str())),
+                &outer_vars,
+            )?;
             payload.extend_from_slice(ct.refine_type_id().as_bytes());
             outer_vars.insert(p.name.clone());
             if let Some(stripped) = p.name.strip_prefix('%') {
                 outer_vars.insert(stripped.to_string());
             }
         }
-        let ret_binders: Option<&str> = match sig.return_type.inline_binder.as_deref() {
-            Some(b) => Some(b),
-            None => Some("result"),
-        };
         let ret_pred_norm = self
-            .resolve_type_ref_canonical(&sig.return_type, ret_binders, &outer_vars)?
+            .resolve_type_ref_canonical_validated(
+                &sig.return_type,
+                BinderRole::Return(None),
+                &outer_vars,
+            )?
             .refine_type_id();
         payload.extend_from_slice(ret_pred_norm.as_bytes());
         let digest = blake3_hash_domain_nul_payload(REFINE_CONTRACT_ID_DOMAIN.as_bytes(), &payload);

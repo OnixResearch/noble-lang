@@ -190,7 +190,10 @@ pub fn parse_canonical_refined_type(
     canonicalize_refinement_type(prim, pred_source, Some("self"), &empty_free).map_err(|e| {
         NstoSubtypeError::new(
             NstoSubtypeErrorKind::WireInvalid,
-            format!("canonicalize refinement type `{}` where `{pred_source}`: {e}", prim.as_str()),
+            format!(
+                "canonicalize refinement type `{}` where `{pred_source}`: {e}",
+                prim.as_str()
+            ),
         )
     })
 }
@@ -210,7 +213,7 @@ impl UntrustedRefinedTypeWire {
         Ok(Self {
             base_prim: ty.base_prim().as_str().to_string(),
             pred_expr,
-            refine_type_id: ty.refine_type_id().to_hex(),
+            refine_type_id: ty.refine_type_id().to_hex().as_str().to_string(),
         })
     }
 
@@ -240,7 +243,7 @@ impl UntrustedRefinedTypeWire {
                 format!(
                     "refine_type_id mismatch: declared {} != recomputed {}",
                     declared_id.to_hex(),
-                    canon.refine_type_id().to_hex()
+                    canon.refine_type_id().to_hex().as_str()
                 ),
             ));
         }
@@ -543,9 +546,10 @@ impl VerifiedNstoUpgradeCert {
         old_callee: &RefinementCalleeContract,
         new_callee: &RefinementCalleeContract,
     ) -> Result<Self, NstoSubtypeError> {
-        let core_cert = check_refinement_subtyping_variance(old_callee, new_callee).map_err(
-            |e| NstoSubtypeError::new(NstoSubtypeErrorKind::VarianceViolation, e.message),
-        )?;
+        let core_cert =
+            check_refinement_subtyping_variance(old_callee, new_callee).map_err(|e| {
+                NstoSubtypeError::new(NstoSubtypeErrorKind::VarianceViolation, e.message)
+            })?;
         Ok(Self {
             old_callee: old_callee.clone(),
             new_callee: new_callee.clone(),
@@ -913,7 +917,9 @@ impl NstoSubtypeEdgeCatalog {
         old_contract_id: [u8; 32],
         new_contract_id: [u8; 32],
     ) -> Option<&VerifiedNstoUpgradeCert> {
-        let digest = self.certs_by_pair.get(&(old_contract_id, new_contract_id))?;
+        let digest = self
+            .certs_by_pair
+            .get(&(old_contract_id, new_contract_id))?;
         self.certs_by_digest.get(digest)
     }
 
@@ -963,4 +969,3 @@ impl NstoSubtypeEdgeCatalog {
         Ok(cert)
     }
 }
-
