@@ -30,44 +30,39 @@ fn cli_arg_val(args: &[String], flag: &str) -> Option<String> {
     }
     None
 }
-use noble_lower::emit_kernels::{
-    run_emit_bytes_eq_pcc, run_emit_fnv1a_pcc, run_emit_rfc1071_cksum_pcc,
-    EmitBytesEqPccArgs, EmitFnv1aPccArgs, EmitRfc1071CksumPccArgs,
-};
+use noble_isa_lap::x86_typed::decode_stream_regalloc;
 use noble_lower::crossover_search::{
     default_budget_ms, default_fn_name, default_max_depth, default_max_heap, default_max_nodes,
     default_ops, run_crossover_search, CrossoverSearchRequest, SearchMode, SearchPrior,
 };
+use noble_lower::emit_kernels::{
+    run_emit_bytes_eq_pcc, run_emit_fnv1a_pcc, run_emit_rfc1071_cksum_pcc, EmitBytesEqPccArgs,
+    EmitFnv1aPccArgs, EmitRfc1071CksumPccArgs,
+};
+use noble_lower::flat_dag_bridge::DEFAULT_NFD1_EXPORT_NAME;
 use noble_lower::lower_noble_native::{
     lower_noble_module_to_native_llvm, lower_noble_to_native_llvm_with_buffers, parse_noble_module,
     run_build_nssa, BuildNssaArgs,
+};
+use noble_lower::multi_target_npkg::{
+    assemble_nfat_v3_slices, lower_nfd1_to_multi_target_npkg_v3_with_export,
+    lower_nssa_to_multi_target_npkg_v3, verify_multi_target_bundle, MultiTargetNpkgBundle,
+    MultiTargetSlice, MultiTargetSliceKind, RtlVerilogMetadata, MULTI_TARGET_NFAT_VERSION,
 };
 use noble_lower::nssa_call_emit::{compile_and_link_scalar_call, linked_text_hex_diagnostic};
 use noble_lower::nssa_call_ir::{
     eval_scalar_call_fn, hex_to_bytes, parse_nssa_call_fn_with_contract_impls, CalleeRegistry,
 };
+use noble_lower::nssa_fast_codegen::compile_store_world_fast_with_tv;
 use noble_lower::nssa_merkle::hash_nssa_source;
 use noble_lower::nssa_module::lower_nssa_module_to_llvm;
-use noble_lower::pure_noble_os::{
-    run_build_pure_noble_os, run_build_pure_noble_os_r5_composed, run_build_pure_noble_os_r5_hw,
-    BuildPureNobleOsArgs,
-};
-use noble_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
-use noble_lower::store_world_emit::{
-    compile_store_world_program, compile_store_world_ssa_to_linked_elf,
-    compile_store_world_ssa_with_link_inputs, compile_store_world_ssa_with_sw_store,
-    store_world_text_hex_diagnostic, StoreWorldCalleeStore, StoreWorldProgramKind,
-};
-use noble_isa_lap::x86_typed::decode_stream_regalloc;
-use noble_lower::multi_target_npkg::{
-    assemble_nfat_v3_slices, lower_nssa_to_multi_target_npkg_v3, verify_multi_target_bundle,
-    MultiTargetNpkgBundle, MultiTargetSlice, MultiTargetSliceKind, RtlVerilogMetadata,
-    MULTI_TARGET_NFAT_VERSION,
-};
-use noble_lower::nssa_fast_codegen::compile_store_world_fast_with_tv;
 use noble_lower::opt_path_groupoid::{
     HomotopyPathArchive, OptNodeId, OptPath, OptPathGroupoidReceipt, OptStepKind, PathCost,
     VerifiedOptEdge,
+};
+use noble_lower::pure_noble_os::{
+    run_build_pure_noble_os, run_build_pure_noble_os_r5_composed, run_build_pure_noble_os_r5_hw,
+    BuildPureNobleOsArgs,
 };
 use noble_lower::rep_transport_rsi::{
     compile_and_verify_rep_transport_pair, run_all_rep_transport_rsi_pairs, RepEquivWitness,
@@ -77,6 +72,12 @@ use noble_lower::self_evolving_passes::{
     load_default_evolution_corpus, run_self_evolving_pass_campaign,
     validate_candidate_with_self_tv, validate_fast_tv_bundle_with_self_tv, CompilerPassCandidate,
     CompilerPassSpec, PeepholePassRule, RegAllocStrategy, SelfTvValidatorSuite,
+};
+use noble_lower::ssa_surface::lower_noble_ssa_to_native_llvm;
+use noble_lower::store_world_emit::{
+    compile_store_world_program, compile_store_world_ssa_to_linked_elf,
+    compile_store_world_ssa_with_link_inputs, compile_store_world_ssa_with_sw_store,
+    store_world_text_hex_diagnostic, StoreWorldCalleeStore, StoreWorldProgramKind,
 };
 use noble_lower::store_world_regalloc::{
     build_regalloc_cli_output, build_regalloc_linked_cli_output, compile_store_world_regalloc,
@@ -89,8 +90,6 @@ use noble_lower::store_world_superopt::{
     build_superopt_cli_output, compile_store_world_ssa_superopt, compile_store_world_superopt,
     SuperoptCliOutputs,
 };
-use noble_ssa::identity::VerificationTier;
-use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
 use noble_lower::unikernel::{
     parse_ipv4_octets, run_build_noble_os, run_build_unikernel, BuildNobleOsArgs,
     BuildUnikernelArgs, NobleOsVmmTarget, UnikernelDiagnosticMode, UnikernelMode,
@@ -100,6 +99,9 @@ use noble_lower::unikernel::{
     DEFAULT_VIRTIO_TX_RECLAIM_FN, DEFAULT_VIRTIO_TX_SUBMIT_FN,
 };
 use noble_lower::verify_elf::{verify_elf_file_with_expectations, VerifyElfExpectations};
+use noble_ssa::identity::VerificationTier;
+use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
+use noble_verify_ext::flat_ssa_dag::MAX_FLAT_DAG_BYTES;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -368,6 +370,9 @@ struct PackMultiTargetCliReport {
     compiler_trust_role: String,
     independent_kernel_verified: bool,
     execution_admitted: bool,
+    input_kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nfd1_path: Option<String>,
     fn_name: String,
     arity: usize,
     spec_id: String,
@@ -381,6 +386,17 @@ struct PackMultiTargetCliReport {
     nfat_blake3: String,
     bundle_blake3: String,
     slices: Vec<PackMultiTargetSliceSummary>,
+}
+
+enum PackMultiTargetInput {
+    Nfd1 {
+        path: PathBuf,
+        fn_name: String,
+    },
+    Nssa {
+        path: Option<PathBuf>,
+        repo_root: Option<PathBuf>,
+    },
 }
 
 fn noble_lower_usage_text() -> &'static str {
@@ -407,11 +423,12 @@ RSI, HoTT & MULTI-ISA SUBCOMMANDS:
       RepEquivWitness trajectories, deduplicating homotopic paths to Pareto
       winners (emits noble.opt-path-groupoid.v1, execution_admitted: false).
 
-  pack-multi-target [--ssa <FILE.nssa>] [--repo-root <DIR>] [--out-nfat <FILE>] [--json] [--out <FILE>]
+  pack-multi-target [--ssa <FILE.nssa> | --nfd1 <FILE.nfd1>] [--fn-name <NAME>] [--repo-root <DIR>] [--out-nfat <FILE>] [--json] [--out <FILE>]
   publish-store --store-dir <DIR> --npkg <FILE> [--verify-roundtrip] [--json]
-      Lower a canonical .nssa kernel across x86_64, aarch64, riscv64, wasm32,
-      and clocked RTL Verilog under one shared spec_id, verify the multi-target
-      bundle, and assemble NFAT v3 slices (execution_admitted: false).
+      Lower a canonical .nssa or store-native .nfd1 flat DAG kernel across
+      x86_64, aarch64, riscv64, wasm32, and clocked RTL Verilog under one
+      shared spec_id, verify the multi-target bundle, and assemble NFAT v3
+      slices (execution_admitted: false).
 
 CORE LOWERING & BUILD SUBCOMMANDS:
   compile-store-world | compile-store-world-regalloc | compile-store-world-superopt
@@ -467,8 +484,7 @@ fn write_out_file_strict(path: &std::path::Path, bytes: &[u8]) -> Result<(), Str
             path.display()
         ));
     }
-    std::fs::write(path, bytes)
-        .map_err(|e| format!("failed writing `{}`: {e}", path.display()))
+    std::fs::write(path, bytes).map_err(|e| format!("failed writing `{}`: {e}", path.display()))
 }
 
 fn has_tv_suite_root(dir: &std::path::Path) -> bool {
@@ -525,7 +541,9 @@ fn run_evolve_passes_cli(rest: &[String]) {
     while i < rest.len() {
         let arg = rest[i].as_str();
         if arg == "--help" || arg == "-h" {
-            println!("Usage: noble-lower evolve-passes [--repo-root <DIR>] [--json] [--out <FILE>]");
+            println!(
+                "Usage: noble-lower evolve-passes [--repo-root <DIR>] [--json] [--out <FILE>]"
+            );
             return;
         } else if arg == "--json" {
             as_json = true;
@@ -1082,8 +1100,83 @@ fn run_opt_path_groupoid_cli(rest: &[String]) {
     }
 }
 
+fn read_bounded_regular_file(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (&'static str, String)> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        (
+            "E_MULTI_TARGET_IO",
+            format!("failed inspecting `{}`: {e}", path.display()),
+        )
+    })?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || !file_type.is_file() {
+        return Err((
+            "E_MULTI_TARGET_IO",
+            format!(
+                "input `{}` must be a regular file (symlinks and special files are rejected)",
+                path.display()
+            ),
+        ));
+    }
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > max_u64 {
+        return Err((
+            "E_MULTI_TARGET_NFD1_TOO_LARGE",
+            format!(
+                "NFD1 input `{}` size {} bytes exceeds MAX_FLAT_DAG_BYTES ({max_bytes})",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| {
+        (
+            "E_MULTI_TARGET_IO",
+            format!("failed opening `{}`: {e}", path.display()),
+        )
+    })?;
+    let open_meta = file.metadata().map_err(|e| {
+        (
+            "E_MULTI_TARGET_IO",
+            format!("failed inspecting open handle `{}`: {e}", path.display()),
+        )
+    })?;
+    if !open_meta.file_type().is_file() {
+        return Err((
+            "E_MULTI_TARGET_IO",
+            format!("open handle `{}` is not a regular file", path.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    let limit = max_u64.saturating_add(1);
+    file.take(limit).read_to_end(&mut buf).map_err(|e| {
+        (
+            "E_MULTI_TARGET_IO",
+            format!("failed reading `{}`: {e}", path.display()),
+        )
+    })?;
+    if buf.len() > max_bytes {
+        return Err((
+            "E_MULTI_TARGET_NFD1_TOO_LARGE",
+            format!(
+                "NFD1 input `{}` exceeds MAX_FLAT_DAG_BYTES ({max_bytes})",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
 fn run_pack_multi_target_cli(rest: &[String]) {
+    const USAGE: &str = concat!(
+        "Usage: noble-lower pack-multi-target [--ssa <FILE.nssa> | --nfd1 <FILE.nfd1>] ",
+        "[--fn-name <NAME>] [--repo-root <DIR>] [--out-nfat <FILE>] [--json] [--out <FILE>]"
+    );
     let mut ssa_path: Option<PathBuf> = None;
+    let mut nfd1_path: Option<PathBuf> = None;
+    let mut fn_name_arg: Option<String> = None;
     let mut repo_root_arg: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut out_nfat_path: Option<PathBuf> = None;
@@ -1092,7 +1185,7 @@ fn run_pack_multi_target_cli(rest: &[String]) {
     while i < rest.len() {
         let arg = rest[i].as_str();
         if arg == "--help" || arg == "-h" {
-            println!("Usage: noble-lower pack-multi-target [--ssa <FILE.nssa>] [--repo-root <DIR>] [--out-nfat <FILE>] [--json] [--out <FILE>]");
+            println!("{USAGE}");
             return;
         } else if arg == "--json" {
             as_json = true;
@@ -1100,6 +1193,16 @@ fn run_pack_multi_target_cli(rest: &[String]) {
         } else if arg == "--ssa" || arg.starts_with("--ssa=") {
             match parse_flag_value_strict(rest, &mut i, "--ssa") {
                 Ok(v) => ssa_path = Some(PathBuf::from(v)),
+                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
+            }
+        } else if arg == "--nfd1" || arg.starts_with("--nfd1=") {
+            match parse_flag_value_strict(rest, &mut i, "--nfd1") {
+                Ok(v) => nfd1_path = Some(PathBuf::from(v)),
+                Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
+            }
+        } else if arg == "--fn-name" || arg.starts_with("--fn-name=") {
+            match parse_flag_value_strict(rest, &mut i, "--fn-name") {
+                Ok(v) => fn_name_arg = Some(v),
                 Err(e) => emit_subcmd_error("E_USAGE", &e, 2),
             }
         } else if arg == "--repo-root" || arg.starts_with("--repo-root=") {
@@ -1120,47 +1223,87 @@ fn run_pack_multi_target_cli(rest: &[String]) {
         } else {
             emit_subcmd_error(
                 "E_USAGE",
-                &format!(
-                    "unknown argument `{arg}` for pack-multi-target (expected [--ssa <FILE.nssa>] [--repo-root <DIR>] [--out-nfat <FILE>] [--json] [--out <FILE>])"
-                ),
+                &format!("unknown argument `{arg}` for pack-multi-target ({USAGE})"),
                 2,
             );
         }
     }
 
-    let nssa_src = if let Some(ref p) = ssa_path {
-        match std::fs::read_to_string(p) {
-            Ok(s) => s,
-            Err(e) => emit_subcmd_error(
-                "E_MULTI_TARGET_IO",
-                &format!("failed reading `{}`: {e}", p.display()),
-                1,
-            ),
+    let input = match (ssa_path, nfd1_path) {
+        (Some(_), Some(_)) => emit_subcmd_error(
+            "E_USAGE",
+            "--ssa and --nfd1 are mutually exclusive for pack-multi-target",
+            2,
+        ),
+        (None, Some(path)) => PackMultiTargetInput::Nfd1 {
+            path,
+            fn_name: fn_name_arg.unwrap_or_else(|| DEFAULT_NFD1_EXPORT_NAME.to_string()),
+        },
+        (path, None) => {
+            if fn_name_arg.is_some() {
+                emit_subcmd_error(
+                    "E_USAGE",
+                    "--fn-name is only supported with --nfd1 (for .nssa inputs the function name comes from the .nssa source)",
+                    2,
+                );
+            }
+            PackMultiTargetInput::Nssa {
+                path,
+                repo_root: repo_root_arg,
+            }
         }
-    } else if let Some(ref root) = repo_root_arg {
-        let default_kernel = root.join("kernels/fleet/rising_tide_promotion_gate.nssa");
-        match std::fs::read_to_string(&default_kernel) {
-            Ok(s) => s,
-            Err(e) => emit_subcmd_error(
-                "E_MULTI_TARGET_IO",
-                &format!("failed reading `{}`: {e}", default_kernel.display()),
-                1,
-            ),
-        }
-    } else if let Ok(root) = resolve_repo_root_for_cli(None) {
-        let default_kernel = root.join("kernels/fleet/rising_tide_promotion_gate.nssa");
-        match std::fs::read_to_string(&default_kernel) {
-            Ok(s) => s,
-            Err(_) => DEFAULT_MULTI_TARGET_NSSA_FALLBACK.to_string(),
-        }
-    } else {
-        DEFAULT_MULTI_TARGET_NSSA_FALLBACK.to_string()
     };
 
-    let bundle = match lower_nssa_to_multi_target_npkg_v3(&nssa_src) {
-        Ok(b) => b,
-        Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
+    let (bundle, input_kind, nfd1_path_str) = match input {
+        PackMultiTargetInput::Nfd1 { path, fn_name } => {
+            let nfd1_bytes = match read_bounded_regular_file(&path, MAX_FLAT_DAG_BYTES) {
+                Ok(b) => b,
+                Err((code, msg)) => emit_subcmd_error(code, &msg, 1),
+            };
+            let bundle = match lower_nfd1_to_multi_target_npkg_v3_with_export(&nfd1_bytes, &fn_name)
+            {
+                Ok(b) => b,
+                Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
+            };
+            (bundle, "nfd1", Some(path.display().to_string()))
+        }
+        PackMultiTargetInput::Nssa { path, repo_root } => {
+            let nssa_src = if let Some(ref p) = path {
+                match std::fs::read_to_string(p) {
+                    Ok(s) => s,
+                    Err(e) => emit_subcmd_error(
+                        "E_MULTI_TARGET_IO",
+                        &format!("failed reading `{}`: {e}", p.display()),
+                        1,
+                    ),
+                }
+            } else if let Some(ref root) = repo_root {
+                let default_kernel = root.join("kernels/fleet/rising_tide_promotion_gate.nssa");
+                match std::fs::read_to_string(&default_kernel) {
+                    Ok(s) => s,
+                    Err(e) => emit_subcmd_error(
+                        "E_MULTI_TARGET_IO",
+                        &format!("failed reading `{}`: {e}", default_kernel.display()),
+                        1,
+                    ),
+                }
+            } else if let Ok(root) = resolve_repo_root_for_cli(None) {
+                let default_kernel = root.join("kernels/fleet/rising_tide_promotion_gate.nssa");
+                match std::fs::read_to_string(&default_kernel) {
+                    Ok(s) => s,
+                    Err(_) => DEFAULT_MULTI_TARGET_NSSA_FALLBACK.to_string(),
+                }
+            } else {
+                DEFAULT_MULTI_TARGET_NSSA_FALLBACK.to_string()
+            };
+            let bundle = match lower_nssa_to_multi_target_npkg_v3(&nssa_src) {
+                Ok(b) => b,
+                Err(e) => emit_subcmd_error(e.code, &e.to_string(), 1),
+            };
+            (bundle, "nssa", None)
+        }
     };
+
     if let Err(e) = verify_multi_target_bundle(&bundle) {
         emit_subcmd_error(e.code, &e.to_string(), 1);
     }
@@ -1241,6 +1384,8 @@ fn run_pack_multi_target_cli(rest: &[String]) {
         compiler_trust_role,
         independent_kernel_verified: false,
         execution_admitted: false,
+        input_kind,
+        nfd1_path: nfd1_path_str,
         fn_name,
         arity,
         spec_id,
@@ -1269,10 +1414,14 @@ fn run_pack_multi_target_cli(rest: &[String]) {
         println!("{pretty}");
     } else {
         println!(
-            "pack-multi-target (schema={}, trust_role={}, execution_admitted={})\n  fn_name: {} (arity={})\n  spec_id: {}\n  slices: {} ({})\n  nfat_v{}: {}B (blake3={})\n  bundle_blake3: {}",
-            report.schema,
-            report.compiler_trust_role,
-            report.execution_admitted,
+            "pack-multi-target (schema={}, trust_role={}, execution_admitted={}, input_kind={})",
+            report.schema, report.compiler_trust_role, report.execution_admitted, report.input_kind,
+        );
+        if let Some(ref p) = report.nfd1_path {
+            println!("  nfd1_path: {p}");
+        }
+        println!(
+            "  fn_name: {} (arity={})\n  spec_id: {}\n  slices: {} ({})\n  nfat_v{}: {}B (blake3={})\n  bundle_blake3: {}",
             report.fn_name,
             report.arity,
             report.spec_id,
@@ -1335,7 +1484,10 @@ fn run_publish_store_cli(args: &[String]) {
     let npkg_bytes = match std::fs::read(&npkg_path) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("publish-store: failed to read `{}`: {e}", npkg_path.display());
+            eprintln!(
+                "publish-store: failed to read `{}`: {e}",
+                npkg_path.display()
+            );
             std::process::exit(1);
         }
     };
@@ -1491,17 +1643,19 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let baseline =
-            match compile_store_world_ssa_to_linked_elf(&ssa_src, fn_name_override.as_deref()) {
-                Ok(b) => b,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                    );
-                    std::process::exit(1);
-                }
-            };
+        let baseline = match compile_store_world_ssa_to_linked_elf(
+            &ssa_src,
+            fn_name_override.as_deref(),
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                );
+                std::process::exit(1);
+            }
+        };
 
         if let Some(ref p) = out_elf {
             if let Some(parent) = p.parent() {
@@ -1691,20 +1845,21 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let opts = match noble_lower::wasm_emit::WasmEmitOptions::defined_memory(min_pages, max_pages) {
-            Ok(o) => o,
-            Err(e) => {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "status": "error",
-                        "code": e.code,
-                        "error": e.message
-                    })
-                );
-                std::process::exit(1);
-            }
-        };
+        let opts =
+            match noble_lower::wasm_emit::WasmEmitOptions::defined_memory(min_pages, max_pages) {
+                Ok(o) => o,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "error",
+                            "code": e.code,
+                            "error": e.message
+                        })
+                    );
+                    std::process::exit(1);
+                }
+            };
         let art = match noble_lower::wasm_emit::lower_store_world_source_to_wasm(&src, &opts) {
             Ok(a) => a,
             Err(e) => {
@@ -2076,17 +2231,19 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let baseline =
-            match compile_store_world_ssa_to_linked_elf(&ssa_src, fn_name_override.as_deref()) {
-                Ok(b) => b,
-                Err(err) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"status": "error", "code": err.code, "error": err.message})
-                    );
-                    std::process::exit(1);
-                }
-            };
+        let baseline = match compile_store_world_ssa_to_linked_elf(
+            &ssa_src,
+            fn_name_override.as_deref(),
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "code": err.code, "error": err.message})
+                );
+                std::process::exit(1);
+            }
+        };
 
         if let Some(ref p) = out_elf {
             if let Some(parent) = p.parent() {
@@ -2202,8 +2359,8 @@ fn main() {
             .or_else(|| cli_arg_val(rest, "--nssa"))
             .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
             .map(PathBuf::from);
-        let program_raw = cli_arg_val(rest, "--program")
-            .filter(|p| !p.trim().is_empty() && !p.starts_with("--"));
+        let program_raw =
+            cli_arg_val(rest, "--program").filter(|p| !p.trim().is_empty() && !p.starts_with("--"));
         if ssa_path.is_some() == program_raw.is_some() {
             println!(
                 "{}",
@@ -2262,7 +2419,8 @@ fn main() {
                 }
             }
         } else {
-            let kind = match StoreWorldProgramKind::parse_cli(program_raw.as_deref().unwrap_or("")) {
+            let kind = match StoreWorldProgramKind::parse_cli(program_raw.as_deref().unwrap_or(""))
+            {
                 Ok(k) => k,
                 Err(err) => {
                     println!(
@@ -3069,7 +3227,10 @@ fn main() {
             fn_name,
             out_elf_path,
         }) {
-            Ok(receipt) => println!("{}", serde_json::to_string_pretty(&receipt).unwrap_or_default()),
+            Ok(receipt) => println!(
+                "{}",
+                serde_json::to_string_pretty(&receipt).unwrap_or_default()
+            ),
             Err(err) => {
                 println!(
                     "{}",
@@ -3123,7 +3284,10 @@ fn main() {
             fn_name,
             out_elf_path,
         }) {
-            Ok(receipt) => println!("{}", serde_json::to_string_pretty(&receipt).unwrap_or_default()),
+            Ok(receipt) => println!(
+                "{}",
+                serde_json::to_string_pretty(&receipt).unwrap_or_default()
+            ),
             Err(err) => {
                 println!(
                     "{}",
@@ -3177,7 +3341,10 @@ fn main() {
             fn_name,
             out_elf_path,
         }) {
-            Ok(receipt) => println!("{}", serde_json::to_string_pretty(&receipt).unwrap_or_default()),
+            Ok(receipt) => println!(
+                "{}",
+                serde_json::to_string_pretty(&receipt).unwrap_or_default()
+            ),
             Err(err) => {
                 println!(
                     "{}",
@@ -3254,8 +3421,9 @@ fn main() {
             .or_else(|| cli_arg_val(rest, "--resp-cmd-router-pcc"))
             .filter(|p| !p.trim().is_empty() && !p.starts_with("--"))
             .map(PathBuf::from);
-        let resp_cmd_router_expected_blake3 = cli_arg_val(rest, "--resp-cmd-router-expected-blake3")
-            .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
+        let resp_cmd_router_expected_blake3 =
+            cli_arg_val(rest, "--resp-cmd-router-expected-blake3")
+                .filter(|h| !h.trim().is_empty() && !h.starts_with("--"));
         let resp_cmd_router_fn_name = cli_arg_val(rest, "--resp-cmd-router-fn")
             .unwrap_or_else(|| DEFAULT_RESP_CMD_ROUTER_FN.to_string());
         let is_4kernel_cli = fnv1a_pcc_path.is_some()
@@ -3318,10 +3486,8 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        let k1_fn_name =
-            cli_arg_val(rest, "--k1-fn").unwrap_or_else(|| DEFAULT_K1_FN.to_string());
-        let k5_fn_name =
-            cli_arg_val(rest, "--k5-fn").unwrap_or_else(|| DEFAULT_K5_FN.to_string());
+        let k1_fn_name = cli_arg_val(rest, "--k1-fn").unwrap_or_else(|| DEFAULT_K1_FN.to_string());
+        let k5_fn_name = cli_arg_val(rest, "--k5-fn").unwrap_or_else(|| DEFAULT_K5_FN.to_string());
         let resp_index_pcc_path = cli_arg_val(rest, "--resp-index-pcc").map(PathBuf::from);
         let resp_index_expected_blake3 = cli_arg_val(rest, "--resp-index-expected-blake3");
         let resp_index_fn_name = cli_arg_val(rest, "--resp-index-fn")
@@ -3494,20 +3660,21 @@ fn main() {
             },
             None => None,
         };
-        let gateway_ip =
-            match cli_arg_val(rest, "--gateway").or_else(|| cli_arg_val(rest, "--gateway-ip")) {
-                Some(raw) => match parse_ipv4_octets(&raw) {
-                    Ok(ip) => Some(ip),
-                    Err(err) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
-                        );
-                        std::process::exit(2);
-                    }
-                },
-                None => None,
-            };
+        let gateway_ip = match cli_arg_val(rest, "--gateway")
+            .or_else(|| cli_arg_val(rest, "--gateway-ip"))
+        {
+            Some(raw) => match parse_ipv4_octets(&raw) {
+                Ok(ip) => Some(ip),
+                Err(err) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"status":"rejected","built":false,"error_code":err.code,"error":err.message})
+                    );
+                    std::process::exit(2);
+                }
+            },
+            None => None,
+        };
         let diagnostic_mode = match cli_arg_val(rest, "--diagnostic-mode")
             .or_else(|| cli_arg_val(rest, "--diagnostic"))
         {
@@ -3690,10 +3857,10 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("compile-aarch64") {
         let rest = &args[2..];
-        let kernel_arg = cli_arg_val(rest, "--kernel")
-            .filter(|v| !v.trim().is_empty() && !v.starts_with("--"));
-        let ssa_arg = cli_arg_val(rest, "--ssa")
-            .filter(|v| !v.trim().is_empty() && !v.starts_with("--"));
+        let kernel_arg =
+            cli_arg_val(rest, "--kernel").filter(|v| !v.trim().is_empty() && !v.starts_with("--"));
+        let ssa_arg =
+            cli_arg_val(rest, "--ssa").filter(|v| !v.trim().is_empty() && !v.starts_with("--"));
         let out_bin = cli_arg_val(rest, "--out-bin")
             .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
             .map(PathBuf::from);
@@ -3736,22 +3903,22 @@ fn main() {
                     }
                 };
                 let reg = CalleeRegistry::with_builtin_proved_kernels();
-                let prog = match noble_ssa::nssa_store_world_ir::parse_store_world_ssa(&ssa_src, &reg)
-                {
-                    Ok(p) => p,
-                    Err(err) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "status": "rejected",
-                                "compiler_trust_role": "untrusted",
-                                "error_code": "E_A64_LOWER_PARSE",
-                                "error": err.to_string(),
-                            })
-                        );
-                        std::process::exit(1);
-                    }
-                };
+                let prog =
+                    match noble_ssa::nssa_store_world_ir::parse_store_world_ssa(&ssa_src, &reg) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "status": "rejected",
+                                    "compiler_trust_role": "untrusted",
+                                    "error_code": "E_A64_LOWER_PARSE",
+                                    "error": err.to_string(),
+                                })
+                            );
+                            std::process::exit(1);
+                        }
+                    };
                 match lower_nssa_to_aarch64(&prog) {
                     Ok(k) => k,
                     Err(err) => {
@@ -3857,4 +4024,3 @@ fn main() {
         }
     }
 }
-

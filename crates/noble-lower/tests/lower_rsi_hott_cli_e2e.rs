@@ -4,11 +4,15 @@
 //! 1. `noble-lower evolve-passes [--repo-root <DIR>] [--json] [--out <FILE>]`
 //! 2. `noble-lower rep-transport-rsi [--json] [--out <FILE>]`
 //! 3. `noble-lower opt-path-groupoid [--repo-root <DIR>] [--json] [--out <FILE>]`
-//! 4. `noble-lower pack-multi-target [--ssa <FILE.nssa>] [--repo-root <DIR>] [--out-nfat <FILE>] [--json] [--out <FILE>]`
+//! 4. `noble-lower pack-multi-target [--ssa <FILE.nssa> | --nfd1 <FILE.nfd1>]`
+//!    `[--fn-name <NAME>] [--repo-root <DIR>] [--out-nfat <FILE>] [--json] [--out <FILE>]`
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use noble_lower::flat_dag_bridge::{DEFAULT_NFD1_EXPORT_NAME, E_FLAT_DAG_INVALID_EXPORT_NAME};
+use noble_verify_ext::flat_ssa_dag::{FlatDagArena, E_FLAT_DAG_DIGEST_MISMATCH};
+use noble_verify_ext::noble_ssa_ast::parse_store_world_ssa;
 use serde_json::Value;
 
 fn noble_lower_bin() -> &'static str {
@@ -54,9 +58,8 @@ fn parse_stdout_json(out: &Output, ctx: &str) -> Value {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8(out.stdout.clone()).expect("valid UTF-8 stdout");
-    serde_json::from_str(&stdout).unwrap_or_else(|e| {
-        panic!("{ctx} emitted invalid JSON: {e}\nstdout:\n{stdout}")
-    })
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("{ctx} emitted invalid JSON: {e}\nstdout:\n{stdout}"))
 }
 
 #[test]
@@ -73,6 +76,8 @@ fn help_documents_all_four_rsi_hott_multi_isa_subcommands() {
         "rep-transport-rsi",
         "opt-path-groupoid",
         "pack-multi-target",
+        "--nfd1",
+        "--fn-name",
         "--json",
         "--out",
     ] {
@@ -127,10 +132,19 @@ fn cli_evolve_passes_json_out_and_summary_e2e() {
         .expect("mutant_kill_rate_pct");
     let receipt_b3 = json["receipt_blake3"].as_str().expect("receipt_blake3");
 
-    assert!(corpus_count >= 10, "expected >= 10 corpus kernels, got {corpus_count}");
+    assert!(
+        corpus_count >= 10,
+        "expected >= 10 corpus kernels, got {corpus_count}"
+    );
     assert!(base_bytes > 0 && evo_bytes > 0);
-    assert!(saved_bytes > 0, "expected positive saved bytes, got {saved_bytes}");
-    assert!(mutants_tested >= 10, "expected >= 10 mutants tested, got {mutants_tested}");
+    assert!(
+        saved_bytes > 0,
+        "expected positive saved bytes, got {saved_bytes}"
+    );
+    assert!(
+        mutants_tested >= 10,
+        "expected >= 10 mutants tested, got {mutants_tested}"
+    );
     assert_eq!(mutants_killed, mutants_tested);
     assert!((kill_rate - 100.0).abs() < 1e-9);
     assert!(is_hex64(receipt_b3));
@@ -192,10 +206,22 @@ fn cli_rep_transport_rsi_json_out_and_summary_e2e() {
         .expect("total_insn_count_saved");
     let receipt_b3 = json["receipt_blake3"].as_str().expect("receipt_blake3");
 
-    assert!(bij_vecs >= 3_072, "expected >= 3072 bijectivity vectors, got {bij_vecs}");
-    assert!(comm_vecs >= 384, "expected >= 384 commutation vectors, got {comm_vecs}");
-    assert!(saved_bytes > 0, "expected positive code_bytes_saved, got {saved_bytes}");
-    assert!(saved_insns > 0, "expected positive insn_count_saved, got {saved_insns}");
+    assert!(
+        bij_vecs >= 3_072,
+        "expected >= 3072 bijectivity vectors, got {bij_vecs}"
+    );
+    assert!(
+        comm_vecs >= 384,
+        "expected >= 384 commutation vectors, got {comm_vecs}"
+    );
+    assert!(
+        saved_bytes > 0,
+        "expected positive code_bytes_saved, got {saved_bytes}"
+    );
+    assert!(
+        saved_insns > 0,
+        "expected positive insn_count_saved, got {saved_insns}"
+    );
     assert!(is_hex64(receipt_b3));
 
     // Also verify human-readable summary mode.
@@ -289,6 +315,8 @@ fn cli_pack_multi_target_json_out_nfat_and_custom_ssa_e2e() {
     assert_eq!(json["compiler_trust_role"], "untrusted_lowerer");
     assert_eq!(json["independent_kernel_verified"], false);
     assert_eq!(json["execution_admitted"], false);
+    assert_eq!(json["input_kind"], "nssa");
+    assert!(json.get("nfd1_path").is_none());
     assert_eq!(json["fn_name"], "rising_tide_promotion_gate");
     assert_eq!(json["slice_count"], 5);
     assert_eq!(json["nfat_magic"], "NFAT");
@@ -306,7 +334,10 @@ fn cli_pack_multi_target_json_out_nfat_and_custom_ssa_e2e() {
         .iter()
         .map(|t| t.as_str().expect("target str"))
         .collect();
-    assert_eq!(targets, vec!["x86_64", "aarch64", "riscv64", "wasm32", "rtl"]);
+    assert_eq!(
+        targets,
+        vec!["x86_64", "aarch64", "riscv64", "wasm32", "rtl"]
+    );
 
     let slices = json["slices"].as_array().expect("slices array");
     assert_eq!(slices.len(), 5);
@@ -398,24 +429,14 @@ fn cli_all_four_subcommands_fail_closed_on_unknown_flags_and_invalid_out() {
         "rep-transport-rsi with directory --out MUST fail closed"
     );
 
-    let out_missing_dir = run_lower(&[
-        "pack-multi-target",
-        "--json",
-        "--out",
-        missing_parent_str,
-    ]);
+    let out_missing_dir = run_lower(&["pack-multi-target", "--json", "--out", missing_parent_str]);
     assert!(
         !out_missing_dir.status.success(),
         "pack-multi-target with missing parent dir --out MUST fail closed"
     );
 
     // 3. Invalid --repo-root and invalid --ssa MUST fail closed.
-    let bad_root = run_lower(&[
-        "evolve-passes",
-        "--repo-root",
-        missing_parent_str,
-        "--json",
-    ]);
+    let bad_root = run_lower(&["evolve-passes", "--repo-root", missing_parent_str, "--json"]);
     assert!(
         !bad_root.status.success(),
         "evolve-passes with invalid --repo-root MUST fail closed"
@@ -432,15 +453,282 @@ fn cli_all_four_subcommands_fail_closed_on_unknown_flags_and_invalid_out() {
         "opt-path-groupoid with invalid --repo-root MUST fail closed"
     );
 
-    let bad_ssa = run_lower(&[
-        "pack-multi-target",
-        "--ssa",
-        missing_parent_str,
-        "--json",
-    ]);
+    let bad_ssa = run_lower(&["pack-multi-target", "--ssa", missing_parent_str, "--json"]);
     assert!(
         !bad_ssa.status.success(),
         "pack-multi-target with missing --ssa MUST fail closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_pack_multi_target_nfd1_bit_identical_and_fail_closed_e2e() {
+    let tmp = make_temp_dir("pack-multi-target-nfd1");
+
+    for kernel_file in ["os_nvme_boot_init.nssa", "os_linear_ring.nssa"] {
+        let ssa_path = repo_root().join("kernels").join("os").join(kernel_file);
+        let ssa_src = std::fs::read_to_string(&ssa_path).expect("read OS kernel .nssa");
+        let ast_prog = parse_store_world_ssa(&ssa_src).expect("parse .nssa into AST");
+        let arena = FlatDagArena::from_store_world_prog(&ast_prog).expect("lower to FlatDagArena");
+        let nfd1_wire = arena.encode_nfd1().expect("encode NFD1");
+
+        let stem = kernel_file.trim_end_matches(".nssa");
+        let nfd1_path = tmp.join(format!("{stem}.nfd1"));
+        let ssa_nfat_path = tmp.join(format!("{stem}_ssa.nfat"));
+        let nfd1_nfat_path = tmp.join(format!("{stem}_nfd1.nfat"));
+        let nfd1_json_path = tmp.join(format!("{stem}_nfd1.json"));
+        std::fs::write(&nfd1_path, &nfd1_wire).expect("write .nfd1 file");
+
+        let ssa_str = ssa_path.to_str().expect("UTF-8 ssa path");
+        let nfd1_str = nfd1_path.to_str().expect("UTF-8 nfd1 path");
+        let ssa_nfat_str = ssa_nfat_path.to_str().expect("UTF-8 ssa nfat path");
+        let nfd1_nfat_str = nfd1_nfat_path.to_str().expect("UTF-8 nfd1 nfat path");
+        let nfd1_json_str = nfd1_json_path.to_str().expect("UTF-8 nfd1 json path");
+
+        let ssa_out = run_lower(&[
+            "pack-multi-target",
+            "--ssa",
+            ssa_str,
+            "--out-nfat",
+            ssa_nfat_str,
+            "--json",
+        ]);
+        let ssa_json = parse_stdout_json(&ssa_out, "pack-multi-target --ssa");
+        let fn_name = ssa_json["fn_name"].as_str().expect("fn_name");
+
+        let nfd1_out = run_lower(&[
+            "pack-multi-target",
+            "--nfd1",
+            nfd1_str,
+            "--fn-name",
+            fn_name,
+            "--out-nfat",
+            nfd1_nfat_str,
+            "--out",
+            nfd1_json_str,
+            "--json",
+        ]);
+        let nfd1_json = parse_stdout_json(&nfd1_out, "pack-multi-target --nfd1");
+
+        let written_text = std::fs::read_to_string(&nfd1_json_path).expect("read --out JSON");
+        let written_json: Value = serde_json::from_str(&written_text).expect("valid JSON");
+        assert_eq!(nfd1_json, written_json);
+
+        assert_eq!(ssa_json["input_kind"], "nssa");
+        assert!(ssa_json.get("nfd1_path").is_none());
+        assert_eq!(nfd1_json["input_kind"], "nfd1");
+        assert_eq!(nfd1_json["nfd1_path"], nfd1_str);
+        assert_eq!(nfd1_json["compiler_trust_role"], "untrusted_lowerer");
+        assert_eq!(nfd1_json["independent_kernel_verified"], false);
+        assert_eq!(nfd1_json["execution_admitted"], false);
+        assert_eq!(nfd1_json["fn_name"], ssa_json["fn_name"]);
+        assert_eq!(nfd1_json["arity"], ssa_json["arity"]);
+        assert_eq!(nfd1_json["spec_id"], ssa_json["spec_id"]);
+        assert_eq!(nfd1_json["spec_sem_id"], ssa_json["spec_sem_id"]);
+        assert_eq!(nfd1_json["slice_count"], 5);
+        assert_eq!(nfd1_json["targets"], ssa_json["targets"]);
+        assert_eq!(nfd1_json["nfat_bytes_len"], ssa_json["nfat_bytes_len"]);
+        assert_eq!(nfd1_json["nfat_blake3"], ssa_json["nfat_blake3"]);
+
+        let ssa_slices = ssa_json["slices"].as_array().expect("ssa slices");
+        let nfd1_slices = nfd1_json["slices"].as_array().expect("nfd1 slices");
+        assert_eq!(nfd1_slices.len(), 5);
+        for (nfd1_s, ssa_s) in nfd1_slices.iter().zip(ssa_slices.iter()) {
+            assert_eq!(nfd1_s["target_tag"], ssa_s["target_tag"]);
+            assert_eq!(nfd1_s["spec_id"], ssa_s["spec_id"]);
+            assert_eq!(nfd1_s["payload_len"], ssa_s["payload_len"]);
+            assert_eq!(nfd1_s["payload_blake3"], ssa_s["payload_blake3"]);
+            assert_eq!(nfd1_s["slice_blake3"], ssa_s["slice_blake3"]);
+            assert_eq!(
+                nfd1_s["static_stack_bound_bytes"],
+                ssa_s["static_stack_bound_bytes"]
+            );
+            assert_eq!(
+                nfd1_s["instruction_or_op_count"],
+                ssa_s["instruction_or_op_count"]
+            );
+        }
+
+        let ssa_nfat_bytes = std::fs::read(&ssa_nfat_path).expect("read ssa NFAT");
+        let nfd1_nfat_bytes = std::fs::read(&nfd1_nfat_path).expect("read nfd1 NFAT");
+        assert_eq!(&nfd1_nfat_bytes[..4], b"NFAT");
+        assert_eq!(
+            nfd1_nfat_bytes, ssa_nfat_bytes,
+            "{kernel_file}: NFAT v3 bytes from --nfd1 and --ssa MUST be 100% bit-identical"
+        );
+    }
+
+    // Default export name (`DEFAULT_NFD1_EXPORT_NAME`) + human-readable text output.
+    let valid_nfd1 = tmp.join("os_nvme_boot_init.nfd1");
+    let valid_nfd1_str = valid_nfd1.to_str().expect("UTF-8 nfd1 path");
+    let valid_ssa = repo_root().join("kernels/os/os_nvme_boot_init.nssa");
+    let valid_ssa_str = valid_ssa.to_str().expect("UTF-8 ssa path");
+
+    let default_json_out = run_lower(&["pack-multi-target", "--nfd1", valid_nfd1_str, "--json"]);
+    let default_json = parse_stdout_json(&default_json_out, "pack-multi-target --nfd1 default");
+    assert_eq!(default_json["input_kind"], "nfd1");
+    assert_eq!(default_json["fn_name"], DEFAULT_NFD1_EXPORT_NAME);
+    assert_eq!(default_json["execution_admitted"], false);
+    assert_eq!(default_json["independent_kernel_verified"], false);
+    assert_eq!(default_json["slice_count"], 5);
+
+    let text_out = run_lower(&["pack-multi-target", "--nfd1", valid_nfd1_str]);
+    assert!(
+        text_out.status.success(),
+        "text mode --nfd1 failed: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let text_stdout = String::from_utf8(text_out.stdout).expect("UTF-8 text stdout");
+    assert!(text_stdout.contains("input_kind=nfd1"));
+    assert!(text_stdout.contains("execution_admitted=false"));
+    assert!(text_stdout.contains(valid_nfd1_str));
+
+    // Negative control 1: both --ssa and --nfd1 fail closed.
+    let both_out = run_lower(&[
+        "pack-multi-target",
+        "--ssa",
+        valid_ssa_str,
+        "--nfd1",
+        valid_nfd1_str,
+        "--json",
+    ]);
+    assert!(
+        !both_out.status.success(),
+        "both --ssa and --nfd1 MUST fail closed"
+    );
+    let both_stderr = String::from_utf8_lossy(&both_out.stderr);
+    assert!(
+        both_stderr.contains("E_USAGE"),
+        "expected E_USAGE, got: {both_stderr}"
+    );
+
+    // Negative control 2: --fn-name with --ssa (or default .nssa) fails closed.
+    let fn_with_ssa = run_lower(&[
+        "pack-multi-target",
+        "--ssa",
+        valid_ssa_str,
+        "--fn-name",
+        "override_name",
+        "--json",
+    ]);
+    assert!(
+        !fn_with_ssa.status.success(),
+        "--fn-name with --ssa MUST fail closed"
+    );
+    let fn_with_ssa_stderr = String::from_utf8_lossy(&fn_with_ssa.stderr);
+    assert!(
+        fn_with_ssa_stderr.contains("E_USAGE"),
+        "expected E_USAGE, got: {fn_with_ssa_stderr}"
+    );
+
+    let fn_with_default = run_lower(&["pack-multi-target", "--fn-name", "override_name", "--json"]);
+    assert!(
+        !fn_with_default.status.success(),
+        "--fn-name without --nfd1 MUST fail closed"
+    );
+    let fn_with_default_stderr = String::from_utf8_lossy(&fn_with_default.stderr);
+    assert!(
+        fn_with_default_stderr.contains("E_USAGE"),
+        "expected E_USAGE, got: {fn_with_default_stderr}"
+    );
+
+    // Negative control 3: 1-bit tampered .nfd1 rejected with E_FLAT_DAG_DIGEST_MISMATCH.
+    let mut tampered_bytes = std::fs::read(&valid_nfd1).expect("read valid nfd1");
+    tampered_bytes[16] ^= 0x01;
+    let tampered_path = tmp.join("tampered.nfd1");
+    std::fs::write(&tampered_path, &tampered_bytes).expect("write tampered nfd1");
+    let tampered_out = run_lower(&[
+        "pack-multi-target",
+        "--nfd1",
+        tampered_path.to_str().expect("UTF-8 tampered path"),
+        "--json",
+    ]);
+    assert!(
+        !tampered_out.status.success(),
+        "1-bit tampered .nfd1 MUST fail closed"
+    );
+    let tampered_stderr = String::from_utf8_lossy(&tampered_out.stderr);
+    assert!(
+        tampered_stderr.contains(E_FLAT_DAG_DIGEST_MISMATCH),
+        "expected {E_FLAT_DAG_DIGEST_MISMATCH}, got: {tampered_stderr}"
+    );
+
+    // Negative control 4: invalid --fn-name rejected with E_FLAT_DAG_INVALID_EXPORT_NAME.
+    for bad_fn in ["123bad", "bad-name"] {
+        let bad_fn_out = run_lower(&[
+            "pack-multi-target",
+            "--nfd1",
+            valid_nfd1_str,
+            "--fn-name",
+            bad_fn,
+            "--json",
+        ]);
+        assert!(
+            !bad_fn_out.status.success(),
+            "invalid --fn-name `{bad_fn}` MUST fail closed"
+        );
+        let bad_fn_stderr = String::from_utf8_lossy(&bad_fn_out.stderr);
+        assert!(
+            bad_fn_stderr.contains(E_FLAT_DAG_INVALID_EXPORT_NAME),
+            "expected {E_FLAT_DAG_INVALID_EXPORT_NAME} for `{bad_fn}`, got: {bad_fn_stderr}"
+        );
+    }
+
+    // Negative control 5: missing --nfd1 file fails closed.
+    let missing_nfd1 = tmp.join("does_not_exist.nfd1");
+    let missing_out = run_lower(&[
+        "pack-multi-target",
+        "--nfd1",
+        missing_nfd1.to_str().expect("UTF-8 missing nfd1 path"),
+        "--json",
+    ]);
+    assert!(
+        !missing_out.status.success(),
+        "missing --nfd1 MUST fail closed"
+    );
+    let missing_stderr = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_stderr.contains("E_MULTI_TARGET_IO"),
+        "expected E_MULTI_TARGET_IO, got: {missing_stderr}"
+    );
+
+    // Negative control 6: symlink and directory --nfd1 inputs fail closed.
+    #[cfg(unix)]
+    {
+        let link_path = tmp.join("symlink.nfd1");
+        std::os::unix::fs::symlink(&valid_nfd1, &link_path).expect("create symlink");
+        let link_out = run_lower(&[
+            "pack-multi-target",
+            "--nfd1",
+            link_path.to_str().expect("UTF-8 symlink path"),
+            "--json",
+        ]);
+        assert!(
+            !link_out.status.success(),
+            "symlink --nfd1 MUST fail closed"
+        );
+        let link_stderr = String::from_utf8_lossy(&link_out.stderr);
+        assert!(
+            link_stderr.contains("E_MULTI_TARGET_IO"),
+            "expected E_MULTI_TARGET_IO for symlink, got: {link_stderr}"
+        );
+    }
+
+    let dir_out = run_lower(&[
+        "pack-multi-target",
+        "--nfd1",
+        tmp.to_str().expect("UTF-8 tmp dir"),
+        "--json",
+    ]);
+    assert!(
+        !dir_out.status.success(),
+        "directory --nfd1 MUST fail closed"
+    );
+    let dir_stderr = String::from_utf8_lossy(&dir_out.stderr);
+    assert!(
+        dir_stderr.contains("E_MULTI_TARGET_IO"),
+        "expected E_MULTI_TARGET_IO for dir, got: {dir_stderr}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
