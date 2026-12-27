@@ -335,6 +335,7 @@ pub enum DagAxiomCheckOutcome {
 }
 
 /// Pure `#![no_std]` recursor rule POD entry shared by `ExportRecRule` and `DeltaRecRule`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecRule<E> {
     pub ctor: u32,

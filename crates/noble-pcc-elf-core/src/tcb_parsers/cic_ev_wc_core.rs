@@ -394,6 +394,7 @@ pub struct CicV3CliVerdictArgs {
 // ============================================================================
 
 /// Pure `#![no_std]` delta-unfold event record lifted from `lean_kernel_nostd`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreDeltaUnfoldEvent<S> {
     pub decl_name: S,
@@ -1688,6 +1689,7 @@ impl<S, T> CorePeakStackFnBinding<S, T> {
 }
 
 /// Pure `#![no_std]` live replay config lifted from `noble-witness-check::npkg`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CorePackageSoLiveReplayConfig<P> {
     pub symbol_exports_dir: Option<P>,
@@ -1793,6 +1795,7 @@ pub struct SymbolReceiptDigestInput<'a> {
 }
 
 /// Pure `#![no_std]` Option B live replay config lifted from `noble-witness-check::option_b`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreLiveReplayConfig<P> {
     pub lean_bin: P,

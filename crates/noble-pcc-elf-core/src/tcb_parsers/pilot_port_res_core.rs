@@ -592,6 +592,7 @@ pub struct CoreLocationHints<S, F> {
 }
 
 /// Generic `#![no_std]` delta code-binding specification lifted from `delta_verify.rs`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreDeltaCodeBinding<S> {
     pub code_def: S,
