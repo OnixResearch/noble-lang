@@ -1642,69 +1642,46 @@ impl Stage1AdmittedFirewallKernel {
         port: &mut P,
         new_handle: Stage1AdmittedKernelHandle,
     ) -> Result<FirewallHotSwapReceipt, Failure> {
-        validate_firewall_handle(&new_handle, port)?;
-        let cur_gen = self.generation;
-        let next_gen = cur_gen.checked_add(1).ok_or_else(|| {
-            Failure::new(
-                E_STAGE1_TCB_SEAL_STATE_INVALID,
-                "firewall kernel generation overflow",
-            )
-        })?;
-
-        let old_region = self.handle.sealed_region();
-        let new_region = new_handle.sealed_region();
-        if old_region.region_id() == new_region.region_id() {
-            return Err(Failure::new(
-                E_STAGE1_TCB_SEAL_STATE_INVALID,
-                "replacement firewall RX region must be distinct from incumbent region",
-            ));
-        }
-        let new_sym_size_u64 = u64::try_from(new_handle.symbol_size_bytes()).map_err(|_| {
-            Failure::new(
-                E_STAGE1_TCB_SEAL_STATE_INVALID,
-                "replacement firewall symbol size overflow",
-            )
-        })?;
-        let _verus_cutover_witness = verify_stage1_hotswap_cutover_policy(
-            self.handle.role().verus_role_id(),
-            new_handle.role().verus_role_id(),
-            cur_gen,
-            next_gen,
-            true,
-            new_handle.binding().admitted(),
-            new_sym_size_u64,
-        )
-        .map_err(|e| {
-            Failure::new(
-                E_STAGE1_TCB_SEAL_STATE_INVALID,
-                format!("Verus stage1_boot_core cutover rejected: {e:?}"),
-            )
-        })?;
-
-        port.revoke_rx_region(old_region)
-            .map_err(|err| Failure::new(E_STAGE1_TCB_REVOKE_FAILED, err.message))?;
-
-        let new_package_blake3 = *new_handle.package_blake3();
-        let new_exec_text_blake3 = *new_handle.exec_text_blake3();
-        let old_handle = core::mem::replace(&mut self.handle, new_handle);
-        self.generation = next_gen;
-
+        let raw = execute_stage1_hotswap(
+            &mut self.handle,
+            &mut self.generation,
+            port,
+            new_handle,
+            "firewall",
+            FIREWALL_STEP_SYMBOL,
+            E_FIREWALL_NPKG_NOT_ADMITTED,
+            E_FIREWALL_NPKG_SYMBOL_MISMATCH,
+        )?;
         Ok(FirewallHotSwapReceipt {
-            old_package_blake3: *old_handle.package_blake3(),
-            new_package_blake3,
-            old_exec_text_blake3: *old_handle.exec_text_blake3(),
-            new_exec_text_blake3,
-            old_sealed_region: old_region,
-            new_sealed_region: new_region,
+            old_package_blake3: raw.old_package_blake3,
+            new_package_blake3: raw.new_package_blake3,
+            old_exec_text_blake3: raw.old_exec_text_blake3,
+            new_exec_text_blake3: raw.new_exec_text_blake3,
+            old_sealed_region: raw.old_sealed_region,
+            new_sealed_region: raw.new_sealed_region,
             old_region_revoked: true,
-            generation: next_gen,
+            generation: raw.generation,
         })
     }
 }
 
-fn validate_firewall_handle<P: Stage1SealedExec4ArgPort>(
+struct Stage1HotSwapCore {
+    old_package_blake3: [u8; 32],
+    new_package_blake3: [u8; 32],
+    old_exec_text_blake3: [u8; 32],
+    new_exec_text_blake3: [u8; 32],
+    old_sealed_region: SealedExecRegion,
+    new_sealed_region: SealedExecRegion,
+    generation: u64,
+}
+
+fn validate_stage1_kernel_handle<P: Stage1SealedExec4ArgPort>(
     handle: &Stage1AdmittedKernelHandle,
     port: &P,
+    label: &str,
+    expected_symbol: &str,
+    not_admitted_code: &'static str,
+    symbol_mismatch_code: &'static str,
 ) -> Result<(), Failure> {
     match handle.policy() {
         Stage1DispatchPolicy::StrictNpkgV3Only => {}
@@ -1718,15 +1695,15 @@ fn validate_firewall_handle<P: Stage1SealedExec4ArgPort>(
         || handle.verus_genesis_witness_count() < 1
     {
         return Err(Failure::new(
-            E_FIREWALL_NPKG_NOT_ADMITTED,
-            "Stage-0 firewall handle lacks complete verified admission evidence",
+            not_admitted_code,
+            format!("Stage-0 {label} handle lacks complete verified admission evidence"),
         ));
     }
-    if handle.symbol_name() != FIREWALL_STEP_SYMBOL {
+    if handle.symbol_name() != expected_symbol {
         return Err(Failure::new(
-            E_FIREWALL_NPKG_SYMBOL_MISMATCH,
+            symbol_mismatch_code,
             format!(
-                "expected Stage-0 firewall symbol `{FIREWALL_STEP_SYMBOL}`, got `{}`",
+                "expected Stage-0 {label} symbol `{expected_symbol}`, got `{}`",
                 handle.symbol_name()
             ),
         ));
@@ -1737,13 +1714,13 @@ fn validate_firewall_handle<P: Stage1SealedExec4ArgPort>(
         .ok_or_else(|| {
             Failure::new(
                 E_STAGE1_TCB_SEAL_STATE_INVALID,
-                "Stage-0 firewall symbol range overflow",
+                format!("Stage-0 {label} symbol range overflow"),
             )
         })?;
     if handle.symbol_size_bytes() == 0 || sym_end > handle.sealed_region().byte_len() {
         return Err(Failure::new(
             E_STAGE1_TCB_SEAL_STATE_INVALID,
-            "Stage-0 firewall symbol range out of sealed RX region bounds",
+            format!("Stage-0 {label} symbol range out of sealed RX region bounds"),
         ));
     }
     let state = port
@@ -1753,9 +1730,94 @@ fn validate_firewall_handle<P: Stage1SealedExec4ArgPort>(
         WxPageState::RxClean => Ok(()),
         WxPageState::RwNx => Err(Failure::new(
             E_STAGE1_TCB_SEAL_STATE_INVALID,
-            "Stage-0 firewall region is not sealed WxPageState::RxClean",
+            format!("Stage-0 {label} region is not sealed WxPageState::RxClean"),
         )),
     }
+}
+
+fn execute_stage1_hotswap<P: Stage1SealedExec4ArgPort + RevocableExecMemoryPort>(
+    active_handle: &mut Stage1AdmittedKernelHandle,
+    generation: &mut u64,
+    port: &mut P,
+    new_handle: Stage1AdmittedKernelHandle,
+    label: &str,
+    expected_symbol: &str,
+    not_admitted_code: &'static str,
+    symbol_mismatch_code: &'static str,
+) -> Result<Stage1HotSwapCore, Failure> {
+    validate_stage1_kernel_handle(
+        &new_handle,
+        port,
+        label,
+        expected_symbol,
+        not_admitted_code,
+        symbol_mismatch_code,
+    )?;
+    let cur_gen = *generation;
+    let next_gen = cur_gen.checked_add(1).ok_or_else(|| {
+        Failure::new(
+            E_STAGE1_TCB_SEAL_STATE_INVALID,
+            format!("{label} kernel generation overflow"),
+        )
+    })?;
+    let old_region = active_handle.sealed_region();
+    let new_region = new_handle.sealed_region();
+    if old_region.region_id() == new_region.region_id() {
+        return Err(Failure::new(
+            E_STAGE1_TCB_SEAL_STATE_INVALID,
+            format!("replacement {label} RX region must be distinct from incumbent region"),
+        ));
+    }
+    let new_sym_size_u64 = u64::try_from(new_handle.symbol_size_bytes()).map_err(|_| {
+        Failure::new(
+            E_STAGE1_TCB_SEAL_STATE_INVALID,
+            format!("replacement {label} symbol size overflow"),
+        )
+    })?;
+    let _verus_cutover_witness = verify_stage1_hotswap_cutover_policy(
+        active_handle.role().verus_role_id(),
+        new_handle.role().verus_role_id(),
+        cur_gen,
+        next_gen,
+        true,
+        new_handle.binding().admitted(),
+        new_sym_size_u64,
+    )
+    .map_err(|e| {
+        Failure::new(
+            E_STAGE1_TCB_SEAL_STATE_INVALID,
+            format!("Verus stage1_boot_core cutover rejected: {e:?}"),
+        )
+    })?;
+    port.revoke_rx_region(old_region)
+        .map_err(|err| Failure::new(E_STAGE1_TCB_REVOKE_FAILED, err.message))?;
+    let new_package_blake3 = *new_handle.package_blake3();
+    let new_exec_text_blake3 = *new_handle.exec_text_blake3();
+    let old_handle = core::mem::replace(active_handle, new_handle);
+    *generation = next_gen;
+    Ok(Stage1HotSwapCore {
+        old_package_blake3: *old_handle.package_blake3(),
+        new_package_blake3,
+        old_exec_text_blake3: *old_handle.exec_text_blake3(),
+        new_exec_text_blake3,
+        old_sealed_region: old_region,
+        new_sealed_region: new_region,
+        generation: next_gen,
+    })
+}
+
+fn validate_firewall_handle<P: Stage1SealedExec4ArgPort>(
+    handle: &Stage1AdmittedKernelHandle,
+    port: &P,
+) -> Result<(), Failure> {
+    validate_stage1_kernel_handle(
+        handle,
+        port,
+        "firewall",
+        FIREWALL_STEP_SYMBOL,
+        E_FIREWALL_NPKG_NOT_ADMITTED,
+        E_FIREWALL_NPKG_SYMBOL_MISMATCH,
+    )
 }
 
 fn encode_firewall_policy_ctx(cfg: &FirewallPolicyConfig) -> [u8; FIREWALL_CTX_BYTES] {
@@ -2380,62 +2442,25 @@ impl Stage1AdmittedStoreRouterKernel {
         port: &mut P,
         new_handle: Stage1AdmittedKernelHandle,
     ) -> Result<StoreRouterHotSwapReceipt, Failure> {
-        validate_store_router_handle(&new_handle, port)?;
-        let cur_gen = self.generation;
-        let next_gen = cur_gen.checked_add(1).ok_or_else(|| {
-            Failure::new(
-                E_STAGE1_TCB_SEAL_STATE_INVALID,
-                "store-router kernel generation overflow",
-            )
-        })?;
-
-        let old_region = self.handle.sealed_region();
-        let new_region = new_handle.sealed_region();
-        if old_region.region_id() == new_region.region_id() {
-            return Err(Failure::new(
-                E_STAGE1_TCB_SEAL_STATE_INVALID,
-                "replacement store-router RX region must be distinct from incumbent region",
-            ));
-        }
-        let new_sym_size_u64 = u64::try_from(new_handle.symbol_size_bytes()).map_err(|_| {
-            Failure::new(
-                E_STAGE1_TCB_SEAL_STATE_INVALID,
-                "replacement store-router symbol size overflow",
-            )
-        })?;
-        let _verus_cutover_witness = verify_stage1_hotswap_cutover_policy(
-            self.handle.role().verus_role_id(),
-            new_handle.role().verus_role_id(),
-            cur_gen,
-            next_gen,
-            true,
-            new_handle.binding().admitted(),
-            new_sym_size_u64,
-        )
-        .map_err(|e| {
-            Failure::new(
-                E_STAGE1_TCB_SEAL_STATE_INVALID,
-                format!("Verus stage1_boot_core cutover rejected: {e:?}"),
-            )
-        })?;
-
-        port.revoke_rx_region(old_region)
-            .map_err(|err| Failure::new(E_STAGE1_TCB_REVOKE_FAILED, err.message))?;
-
-        let new_package_blake3 = *new_handle.package_blake3();
-        let new_exec_text_blake3 = *new_handle.exec_text_blake3();
-        let old_handle = core::mem::replace(&mut self.handle, new_handle);
-        self.generation = next_gen;
-
+        let raw = execute_stage1_hotswap(
+            &mut self.handle,
+            &mut self.generation,
+            port,
+            new_handle,
+            "store-router",
+            STORE_ROUTER_STEP_SYMBOL,
+            E_STORE_ROUTER_NPKG_NOT_ADMITTED,
+            E_STORE_ROUTER_NPKG_SYMBOL_MISMATCH,
+        )?;
         Ok(StoreRouterHotSwapReceipt {
-            old_package_blake3: *old_handle.package_blake3(),
-            new_package_blake3,
-            old_exec_text_blake3: *old_handle.exec_text_blake3(),
-            new_exec_text_blake3,
-            old_sealed_region: old_region,
-            new_sealed_region: new_region,
+            old_package_blake3: raw.old_package_blake3,
+            new_package_blake3: raw.new_package_blake3,
+            old_exec_text_blake3: raw.old_exec_text_blake3,
+            new_exec_text_blake3: raw.new_exec_text_blake3,
+            old_sealed_region: raw.old_sealed_region,
+            new_sealed_region: raw.new_sealed_region,
             old_region_revoked: true,
-            generation: next_gen,
+            generation: raw.generation,
         })
     }
 }
@@ -2444,56 +2469,14 @@ fn validate_store_router_handle<P: Stage1SealedExec4ArgPort>(
     handle: &Stage1AdmittedKernelHandle,
     port: &P,
 ) -> Result<(), Failure> {
-    match handle.policy() {
-        Stage1DispatchPolicy::StrictNpkgV3Only => {}
-    }
-    let binding = handle.binding();
-    if !binding.admitted()
-        || !binding.spec_verified()
-        || !binding.statement_bound()
-        || !binding.code_bound()
-        || !binding.authenticated()
-        || handle.verus_genesis_witness_count() < 1
-    {
-        return Err(Failure::new(
-            E_STORE_ROUTER_NPKG_NOT_ADMITTED,
-            "Stage-0 store-router handle lacks complete verified admission evidence",
-        ));
-    }
-    if handle.symbol_name() != STORE_ROUTER_STEP_SYMBOL {
-        return Err(Failure::new(
-            E_STORE_ROUTER_NPKG_SYMBOL_MISMATCH,
-            format!(
-                "expected Stage-0 store-router symbol `{STORE_ROUTER_STEP_SYMBOL}`, got `{}`",
-                handle.symbol_name()
-            ),
-        ));
-    }
-    let sym_end = handle
-        .symbol_exec_offset()
-        .checked_add(handle.symbol_size_bytes())
-        .ok_or_else(|| {
-            Failure::new(
-                E_STAGE1_TCB_SEAL_STATE_INVALID,
-                "Stage-0 store-router symbol range overflow",
-            )
-        })?;
-    if handle.symbol_size_bytes() == 0 || sym_end > handle.sealed_region().byte_len() {
-        return Err(Failure::new(
-            E_STAGE1_TCB_SEAL_STATE_INVALID,
-            "Stage-0 store-router symbol range out of sealed RX region bounds",
-        ));
-    }
-    let state = port
-        .region_state(handle.sealed_region().region_id())
-        .map_err(|err| Failure::new(E_STAGE1_TCB_SEAL_STATE_INVALID, err.message))?;
-    match state {
-        WxPageState::RxClean => Ok(()),
-        WxPageState::RwNx => Err(Failure::new(
-            E_STAGE1_TCB_SEAL_STATE_INVALID,
-            "Stage-0 store-router region is not sealed WxPageState::RxClean",
-        )),
-    }
+    validate_stage1_kernel_handle(
+        handle,
+        port,
+        "store-router",
+        STORE_ROUTER_STEP_SYMBOL,
+        E_STORE_ROUTER_NPKG_NOT_ADMITTED,
+        E_STORE_ROUTER_NPKG_SYMBOL_MISMATCH,
+    )
 }
 
 fn encode_store_route_candidate_io(cand: &StoreRouteCandidate) -> [u8; STORE_ROUTER_IO_BYTES] {

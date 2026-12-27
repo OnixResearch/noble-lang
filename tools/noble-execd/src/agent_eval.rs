@@ -37,7 +37,9 @@ use noble_pcc_core::nld1_nfat_core::{
     parse_nfat_header, parse_nfat_slice_record, verify_nfat_slice_table_and_zero_gaps,
     NfatSliceEntry, NFAT_MAGIC, NFAT_SLICE_ALIGN_8,
 };
-use noble_verify_core::lean_kernel_nostd::{BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits};
+use noble_verify_core::lean_kernel_nostd::{
+    BaseEnvCheckpoint, DeltaCodeBinding, KernelCheckLimits,
+};
 use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
 use noble_verify_core::npkg_v3_core::{
     is_dev_ci_hss_pubkey, is_dev_ci_lms_pubkey, reject_legacy_v1_v2_container,
@@ -125,7 +127,9 @@ impl EvalCapGrant {
         if *max_input_bytes > MAX_EVAL_INPUT_BYTES {
             return Err(crate::error::Failure::new(
                 E_EVAL_INVALID_CONFIG,
-                format!("max_input_bytes {max_input_bytes} exceeds hard limit {MAX_EVAL_INPUT_BYTES}"),
+                format!(
+                    "max_input_bytes {max_input_bytes} exceeds hard limit {MAX_EVAL_INPUT_BYTES}"
+                ),
             ));
         }
         if *max_output_bytes > MAX_EVAL_OUTPUT_BYTES {
@@ -174,11 +178,7 @@ pub struct EvalCacheKey {
 }
 
 impl EvalCacheKey {
-    pub const fn new(
-        npkg_blake3: [u8; 32],
-        stmt_blake3: [u8; 32],
-        auth_blake3: [u8; 32],
-    ) -> Self {
+    pub const fn new(npkg_blake3: [u8; 32], stmt_blake3: [u8; 32], auth_blake3: [u8; 32]) -> Self {
         Self {
             npkg_blake3,
             stmt_blake3,
@@ -373,19 +373,23 @@ impl EvalSandboxExecutor for DeterministicKernelExecutor {
         let code_slice = handle.symbol_code_slice(symbol).ok_or_else(|| {
             crate::error::Failure::new(
                 E_EVAL_PAYLOAD_TAMPERED,
-                format!("verified symbol `{}` code slice out of exec_text bounds", symbol.name()),
+                format!(
+                    "verified symbol `{}` code slice out of exec_text bounds",
+                    symbol.name()
+                ),
             )
         })?;
         // Step budget: 1 base dispatch step + 1 step per 32-byte input block + 1 step per 16B code.
         let input_steps = u64::try_from(input.len().div_ceil(32)).unwrap_or(u64::MAX);
         let code_steps = u64::try_from(code_slice.len().div_ceil(16)).unwrap_or(u64::MAX);
-        let steps_used = 1u64
-            .saturating_add(input_steps)
-            .saturating_add(code_steps);
+        let steps_used = 1u64.saturating_add(input_steps).saturating_add(code_steps);
         if steps_used > grant.max_steps {
             return Err(crate::error::Failure::new(
                 E_EVAL_CAP_STEPS_EXCEEDED,
-                format!("execution steps {steps_used} exceed EvalCapGrant.max_steps {}", grant.max_steps),
+                format!(
+                    "execution steps {steps_used} exceed EvalCapGrant.max_steps {}",
+                    grant.max_steps
+                ),
             ));
         }
 
@@ -401,7 +405,10 @@ impl EvalSandboxExecutor for DeterministicKernelExecutor {
         if out_len > grant.max_output_bytes {
             return Err(crate::error::Failure::new(
                 E_EVAL_CAP_OUTPUT_EXCEEDED,
-                format!("output {out_len} B exceeds EvalCapGrant.max_output_bytes {}", grant.max_output_bytes),
+                format!(
+                    "output {out_len} B exceeds EvalCapGrant.max_output_bytes {}",
+                    grant.max_output_bytes
+                ),
             ));
         }
         Ok(EvalExecutionOutput {
@@ -532,7 +539,7 @@ fn hash_level_ast(
     }
 }
 
-fn hash_expr_ast(hasher: &mut blake3::Hasher, ast: &OptionBNoStdExprAst) {
+pub(crate) fn hash_expr_ast(hasher: &mut blake3::Hasher, ast: &OptionBNoStdExprAst) {
     match ast {
         OptionBNoStdExprAst::BVar(idx) => {
             hasher.update(&[0x01]);
@@ -1052,7 +1059,9 @@ fn check_single_elf_payload_wx(
         if p_type == PT_GNU_STACK && (p_flags & PF_X) != 0 {
             return Err(crate::error::Failure::new(
                 E_EVAL_WX_VIOLATION,
-                format!("ELF64 PT_GNU_STACK[{idx}] has forbidden executable PF_X flag 0x{p_flags:x}"),
+                format!(
+                    "ELF64 PT_GNU_STACK[{idx}] has forbidden executable PF_X flag 0x{p_flags:x}"
+                ),
             ));
         }
         if p_type == PT_LOAD && (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
@@ -1067,11 +1076,12 @@ fn check_single_elf_payload_wx(
 
 /// Explicitly validates ELF64 W^X + segment-type invariants on BOTH SingleIsa ELF64 payloads
 /// AND FatMultiIsa `NFAT` multi-ISA directories (auditing EVERY embedded ISA ELF slice).
-fn check_elf_payload_wx(
+pub(crate) fn check_elf_payload_wx(
     payload: &[u8],
+    is_fat_multi_isa: bool,
     isa_profile: NpkgCoreIsaProfile,
 ) -> Result<(), crate::error::Failure> {
-    if payload.starts_with(&NFAT_MAGIC) {
+    if is_fat_multi_isa || payload.starts_with(&NFAT_MAGIC) {
         let nfat_hdr = parse_nfat_header(payload).map_err(|e| {
             crate::error::Failure::new(
                 E_EVAL_PAYLOAD_TAMPERED,
@@ -1098,7 +1108,10 @@ fn check_elf_payload_wx(
                 NpkgCoreIsaProfile::from_wire_id(entry.isa_wire_id).ok_or_else(|| {
                     crate::error::Failure::new(
                         E_EVAL_ISA_FORBIDDEN,
-                        format!("NFAT slice record[{idx}] has unknown ISA wire_id {}", entry.isa_wire_id),
+                        format!(
+                            "NFAT slice record[{idx}] has unknown ISA wire_id {}",
+                            entry.isa_wire_id
+                        ),
                     )
                 })?;
             entries.push(entry);
@@ -1130,7 +1143,10 @@ fn check_elf_payload_wx(
             let slice_bytes = payload.get(start..end).ok_or_else(|| {
                 crate::error::Failure::new(
                     E_EVAL_PAYLOAD_TAMPERED,
-                    format!("NFAT slice [{start}..{end}) out of payload bounds {}", payload.len()),
+                    format!(
+                        "NFAT slice [{start}..{end}) out of payload bounds {}",
+                        payload.len()
+                    ),
                 )
             })?;
             check_single_elf_payload_wx(slice_bytes, slice_isa)?;
@@ -1160,14 +1176,21 @@ fn check_zero_unverified_rx_gaps(
         if end > exec_text.len() {
             return Err(crate::error::Failure::new(
                 E_EVAL_UNVERIFIED_RX_GAP,
-                format!("symbol `{}` span [{start}..{end}) exceeds exec_text len {}", sym.name(), exec_text.len()),
+                format!(
+                    "symbol `{}` span [{start}..{end}) exceeds exec_text len {}",
+                    sym.name(),
+                    exec_text.len()
+                ),
             ));
         }
         for slot in &mut covered[start..end] {
             if *slot {
                 return Err(crate::error::Failure::new(
                     E_EVAL_UNVERIFIED_RX_GAP,
-                    format!("overlapping verified symbol spans in exec_text near `{}`", sym.name()),
+                    format!(
+                        "overlapping verified symbol spans in exec_text near `{}`",
+                        sym.name()
+                    ),
                 ));
             }
             *slot = true;
@@ -1688,12 +1711,13 @@ impl AgentEvalRuntime {
             if !s.payload_slice().starts_with(&NFAT_MAGIC) {
                 return Ok(None);
             }
-            if check_elf_payload_wx(s.payload_slice(), NpkgCoreIsaProfile::X86_64Baseline).is_err()
+            if check_elf_payload_wx(s.payload_slice(), true, NpkgCoreIsaProfile::X86_64Baseline)
+                .is_err()
             {
                 return Ok(None);
             }
         } else if let Some(first_sym) = syms.first() {
-            if check_elf_payload_wx(s.payload_slice(), first_sym.isa()).is_err() {
+            if check_elf_payload_wx(s.payload_slice(), false, first_sym.isa()).is_err() {
                 return Ok(None);
             }
         }
@@ -1872,7 +1896,9 @@ impl AgentEvalRuntime {
         // Cold path: unconditional NoStdLeanKernel CIC replay + structural/W^X/RX-gap verification.
         let cold_t0 = Instant::now();
         let mut limits = KernelCheckLimits::default_nostd();
-        limits.max_steps = limits.max_steps.min(grant.max_steps.max(DEFAULT_KERNEL_MIN_STEPS));
+        limits.max_steps = limits
+            .max_steps
+            .min(grant.max_steps.max(DEFAULT_KERNEL_MIN_STEPS));
         // Bind `expected_symbol_spec_ids` whenever the caller pinned `expected_spec_id` on `auth`.
         let expected_spec_ids_map: Option<BTreeMap<(String, String), [u8; 32]>> = match auth {
             NpkgV3Auth::ProofReplayWithOptionalPins {
@@ -1978,9 +2004,9 @@ impl AgentEvalRuntime {
                     "FatMultiIsa .npkg v3 payload missing NFAT header",
                 ));
             }
-            check_elf_payload_wx(s.payload_slice(), NpkgCoreIsaProfile::X86_64Baseline)?;
+            check_elf_payload_wx(s.payload_slice(), true, NpkgCoreIsaProfile::X86_64Baseline)?;
         } else if let Some(first_sym) = symbols.first() {
-            check_elf_payload_wx(s.payload_slice(), first_sym.isa())?;
+            check_elf_payload_wx(s.payload_slice(), false, first_sym.isa())?;
         }
         check_zero_unverified_rx_gaps(s.exec_text_slice(), &symbols)?;
 
@@ -2003,8 +2029,7 @@ impl AgentEvalRuntime {
         };
 
         // Fail-closed revocation check BEFORE caching or returning the admitted handle!
-        if let Some(reason) =
-            Self::revocation_reason_for_handle(&self.applied_revocations, &handle)
+        if let Some(reason) = Self::revocation_reason_for_handle(&self.applied_revocations, &handle)
         {
             return Err(crate::error::Failure::new(E_EVAL_REVOKED, reason));
         }
@@ -2271,24 +2296,30 @@ impl AgentEvalRuntime {
         input: &[u8],
         grant: &EvalCapGrant,
     ) -> Result<TenantEvalReceipt, crate::error::Failure> {
-        let (node, fetched_bytes) = store
-            .read_castore_envelope(castore_root_digest)
-            .map_err(|e| {
-                let _ = noble_verified_cores::store_core::check_store_first_execution_admitted(
-                    false, false, false, false,
-                );
-                crate::error::Failure::new(
-                    E_EVAL_REVOKED,
-                    format!("store-first resolution failed for `{}`: {e}", castore_root_digest.to_hex()),
-                )
-            })?;
+        let (node, fetched_bytes) =
+            store
+                .read_castore_envelope(castore_root_digest)
+                .map_err(|e| {
+                    let _ = noble_verified_cores::store_core::check_store_first_execution_admitted(
+                        false, false, false, false,
+                    );
+                    crate::error::Failure::new(
+                        E_EVAL_REVOKED,
+                        format!(
+                            "store-first resolution failed for `{}`: {e}",
+                            castore_root_digest.to_hex()
+                        ),
+                    )
+                })?;
         let digest_match =
             noble_store_core::core::Blake3Hex32::of_bytes(&fetched_bytes) == node.payload_blake3;
         let art_hex = noble_verify_core::encode_hex(blake3::hash(&fetched_bytes).as_bytes());
-        let revoked = self
-            .applied_revocations
-            .iter()
-            .any(|r| r.payload().revoked_artifact_blake3s.iter().any(|d| d == &art_hex));
+        let revoked = self.applied_revocations.iter().any(|r| {
+            r.payload()
+                .revoked_artifact_blake3s
+                .iter()
+                .any(|d| d == &art_hex)
+        });
         noble_verified_cores::store_core::check_store_first_execution_admitted(
             true,
             digest_match,
@@ -2301,12 +2332,13 @@ impl AgentEvalRuntime {
                 format!("Verus check_store_first_execution_admitted rejected store fetch: {e:?}"),
             )
         })?;
-        let encoded = noble_store_core::bao_stream::encode_bao_stream(&fetched_bytes).map_err(|e| {
-            crate::error::Failure::new(
-                E_EVAL_REVOKED,
-                format!("canonical Bao encode failed on store artifact: {e}"),
-            )
-        })?;
+        let encoded =
+            noble_store_core::bao_stream::encode_bao_stream(&fetched_bytes).map_err(|e| {
+                crate::error::Failure::new(
+                    E_EVAL_REVOKED,
+                    format!("canonical Bao encode failed on store artifact: {e}"),
+                )
+            })?;
         let mut bv = noble_store_core::bao_stream::BaoStreamVerifier::new(
             encoded.root_hash,
             encoded.total_len,
@@ -2326,10 +2358,7 @@ impl AgentEvalRuntime {
             })?;
         }
         let verified_bytes = bv.finish().map_err(|e| {
-            crate::error::Failure::new(
-                E_EVAL_REVOKED,
-                format!("canonical Bao finish failed: {e}"),
-            )
+            crate::error::Failure::new(E_EVAL_REVOKED, format!("canonical Bao finish failed: {e}"))
         })?;
         self.eval_for_tenant(
             tenant_id,
@@ -2356,10 +2385,7 @@ impl AgentEvalRuntime {
     ) -> Result<VerifiedEvalHandle, crate::error::Failure> {
         let (handle, _cache_hit) =
             self.admit_npkg_v3(npkg_bytes, base_checkpoint, policy, auth, grant)?;
-        let entry = self
-            .pareto_candidates
-            .entry(*handle.spec_id())
-            .or_default();
+        let entry = self.pareto_candidates.entry(*handle.spec_id()).or_default();
         if let Some(existing) = entry
             .iter_mut()
             .find(|c| c.handle.artifact_blake3() == handle.artifact_blake3())
@@ -2495,7 +2521,9 @@ impl AgentEvalRuntime {
                 .ok_or_else(|| {
                     crate::error::Failure::new(
                         E_EVAL_REVOKED,
-                        format!("all verified implementations for spec_id `{spec_hex}` are revoked"),
+                        format!(
+                            "all verified implementations for spec_id `{spec_hex}` are revoked"
+                        ),
                     )
                 })?
         } else {
@@ -2517,7 +2545,9 @@ impl AgentEvalRuntime {
                 .ok_or_else(|| {
                     crate::error::Failure::new(
                         E_EVAL_REVOKED,
-                        format!("all verified implementations for spec_id `{spec_hex}` are revoked"),
+                        format!(
+                            "all verified implementations for spec_id `{spec_hex}` are revoked"
+                        ),
                     )
                 })?
         };
@@ -2629,4 +2659,3 @@ pub fn parse_allowed_isa_csv(raw: &str) -> Result<Vec<NpkgCoreIsaProfile>, crate
     }
     Ok(out)
 }
-

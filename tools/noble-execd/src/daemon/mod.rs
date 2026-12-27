@@ -78,110 +78,6 @@ impl V3AdmitCacheKey {
     }
 }
 
-fn hash_v3_level_ast(
-    h: &mut blake3::Hasher,
-    lvl: &noble_verify_core::option_b_dag::OptionBNoStdLevelAst,
-) {
-    use noble_verify_core::option_b_dag::OptionBNoStdLevelAst;
-    match lvl {
-        OptionBNoStdLevelAst::Zero => {
-            h.update(&[0x01]);
-        }
-        OptionBNoStdLevelAst::Succ(inner) => {
-            h.update(&[0x02]);
-            hash_v3_level_ast(h, inner);
-        }
-        OptionBNoStdLevelAst::Max(a, b) => {
-            h.update(&[0x03]);
-            hash_v3_level_ast(h, a);
-            hash_v3_level_ast(h, b);
-        }
-        OptionBNoStdLevelAst::IMax(a, b) => {
-            h.update(&[0x04]);
-            hash_v3_level_ast(h, a);
-            hash_v3_level_ast(h, b);
-        }
-        OptionBNoStdLevelAst::Param(name) => {
-            h.update(&[0x05]);
-            h.update(&(name.len() as u64).to_le_bytes());
-            h.update(name.as_bytes());
-        }
-    }
-}
-
-fn hash_v3_expr_ast(
-    h: &mut blake3::Hasher,
-    ast: &noble_verify_core::option_b_dag::OptionBNoStdExprAst,
-) {
-    use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
-    match ast {
-        OptionBNoStdExprAst::BVar(idx) => {
-            h.update(&[0x01]);
-            h.update(&idx.to_le_bytes());
-        }
-        OptionBNoStdExprAst::Sort(lvl) => {
-            h.update(&[0x02]);
-            h.update(&lvl.to_le_bytes());
-        }
-        OptionBNoStdExprAst::Const(name) => {
-            h.update(&[0x03]);
-            h.update(&(name.len() as u64).to_le_bytes());
-            h.update(name.as_bytes());
-        }
-        OptionBNoStdExprAst::ConstLevels(name, levels) => {
-            h.update(&[0x0b]);
-            h.update(&(name.len() as u64).to_le_bytes());
-            h.update(name.as_bytes());
-            h.update(&(levels.len() as u64).to_le_bytes());
-            for lvl in levels {
-                hash_v3_level_ast(h, lvl);
-            }
-        }
-        OptionBNoStdExprAst::App(f, a) => {
-            h.update(&[0x04]);
-            hash_v3_expr_ast(h, f);
-            hash_v3_expr_ast(h, a);
-        }
-        OptionBNoStdExprAst::Lam { ty, body } => {
-            h.update(&[0x05]);
-            hash_v3_expr_ast(h, ty);
-            hash_v3_expr_ast(h, body);
-        }
-        OptionBNoStdExprAst::ForallE { ty, body } => {
-            h.update(&[0x06]);
-            hash_v3_expr_ast(h, ty);
-            hash_v3_expr_ast(h, body);
-        }
-        OptionBNoStdExprAst::LetE { ty, val, body } => {
-            h.update(&[0x07]);
-            hash_v3_expr_ast(h, ty);
-            hash_v3_expr_ast(h, val);
-            hash_v3_expr_ast(h, body);
-        }
-        OptionBNoStdExprAst::Proj {
-            type_name,
-            idx,
-            struct_expr,
-        } => {
-            h.update(&[0x08]);
-            h.update(&(type_name.len() as u64).to_le_bytes());
-            h.update(type_name.as_bytes());
-            h.update(&idx.to_le_bytes());
-            hash_v3_expr_ast(h, struct_expr);
-        }
-        OptionBNoStdExprAst::NatVal(val) => {
-            h.update(&[0x09]);
-            h.update(&(val.len() as u64).to_le_bytes());
-            h.update(val.as_bytes());
-        }
-        OptionBNoStdExprAst::StrVal(val) => {
-            h.update(&[0x0a]);
-            h.update(&(val.len() as u64).to_le_bytes());
-            h.update(val.as_bytes());
-        }
-    }
-}
-
 fn hash_v3_admission_policy(
     policy: &noble_verify_core::npkg_v3_core::NpkgV3AdmissionPolicy<'_>,
 ) -> [u8; 32] {
@@ -214,7 +110,7 @@ fn hash_v3_admission_policy(
         h.update(isa.as_bytes());
         h.update(&(sym.len() as u64).to_le_bytes());
         h.update(sym.as_bytes());
-        hash_v3_expr_ast(&mut h, ast);
+        crate::agent_eval::hash_expr_ast(&mut h, ast);
     }
 
     h.update(&[1u8]);
@@ -838,8 +734,7 @@ impl State {
             signature,
             custody: noble_verify_core::npkg_v3_core::ReleaseKeyCustodyProfile::ProductionRelease,
         };
-        let cache_key =
-            AdmissionCacheKey::V3(V3AdmitCacheKey::new(npkg_b3, kind, &auth, policy));
+        let cache_key = AdmissionCacheKey::V3(V3AdmitCacheKey::new(npkg_b3, kind, &auth, policy));
         if let Some(hit) = self.try_warm_hit(cache_key, kind)? {
             return Ok(hit);
         }
@@ -897,7 +792,10 @@ impl State {
 }
 
 fn lock_poisoned_err() -> crate::error::Failure {
-    crate::error::Failure::new(crate::error::E_CACHE_CORRUPT, "admission index lock poisoned")
+    crate::error::Failure::new(
+        crate::error::E_CACHE_CORRUPT,
+        "admission index lock poisoned",
+    )
 }
 
 fn record_kind_stat(guard: &mut AdmissionIndex, kind: crate::admit::AdmissionKind) {
@@ -947,4 +845,3 @@ pub(crate) fn denied_response(err: &crate::error::Failure) -> crate::rpc::protoc
         message: err.message().to_string(),
     })
 }
-

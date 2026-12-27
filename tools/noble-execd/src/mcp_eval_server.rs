@@ -29,14 +29,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, Write};
 
-use noble_pcc_core::elf64_loader::{
-    parse_elf64_header_for_isa, read_u32_le, TargetIsa, ELF64_PHENTSIZE, ELF_MAGIC, PF_W, PF_X,
-    PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_TLS,
-};
-use noble_pcc_core::nld1_nfat_core::{
-    parse_nfat_header, parse_nfat_slice_record, verify_nfat_slice_table_and_zero_gaps,
-    NfatSliceEntry, NFAT_MAGIC, NFAT_SLICE_ALIGN_8,
-};
 use noble_pcc_core::tcb_parsers::strict_json_core::{
     parse_strict_u64_decimal, validate_strict_json_document, StrictJsonCoreError,
     STRICT_JSON_MAX_DEPTH,
@@ -55,10 +47,8 @@ use noble_verify_core::pqc_lms::{
 
 use crate::agent_eval::{
     compute_auth_blake3, AgentEvalRuntime, EvalAdmissionPolicy, EvalCapGrant, EvalReceipt,
-    DEFAULT_EVAL_CACHE_CAPACITY,
-    E_EVAL_DEV_KEY_FORBIDDEN, E_EVAL_INVALID_CONFIG, E_EVAL_ISA_FORBIDDEN, E_EVAL_LMS_INVALID,
-    E_EVAL_PAYLOAD_TAMPERED, E_EVAL_UNBOUND_STATEMENT, E_EVAL_WX_VIOLATION,
-    MAX_EVAL_CACHE_CAPACITY,
+    DEFAULT_EVAL_CACHE_CAPACITY, E_EVAL_DEV_KEY_FORBIDDEN, E_EVAL_INVALID_CONFIG,
+    E_EVAL_ISA_FORBIDDEN, E_EVAL_LMS_INVALID, E_EVAL_UNBOUND_STATEMENT, MAX_EVAL_CACHE_CAPACITY,
 };
 
 /// Hard maximum size of a single incoming MCP JSON-RPC 2.0 frame (`4 MiB`).
@@ -143,7 +133,11 @@ impl McpEvalPolicy {
         let obj = val.as_object().ok_or_else(|| {
             crate::error::Failure::new(E_EVAL_INVALID_CONFIG, "policy JSON must be an object")
         })?;
-        const POLICY_KEYS: [&str; 3] = ["expected_statements", "symbol_bindings", "trusted_publisher"];
+        const POLICY_KEYS: [&str; 3] = [
+            "expected_statements",
+            "symbol_bindings",
+            "trusted_publisher",
+        ];
         if obj.len() != POLICY_KEYS.len() || POLICY_KEYS.iter().any(|k| !obj.contains_key(*k)) {
             return Err(crate::error::Failure::new(
                 E_EVAL_INVALID_CONFIG,
@@ -151,10 +145,12 @@ impl McpEvalPolicy {
             ));
         }
         let expected_statements = parse_expected_statements_json(
-            obj.get("expected_statements").unwrap_or(&serde_json::Value::Null),
+            obj.get("expected_statements")
+                .unwrap_or(&serde_json::Value::Null),
         )?;
         let symbol_bindings = parse_symbol_bindings_json(
-            obj.get("symbol_bindings").unwrap_or(&serde_json::Value::Null),
+            obj.get("symbol_bindings")
+                .unwrap_or(&serde_json::Value::Null),
         )?;
         if expected_statements.keys().ne(symbol_bindings.keys()) {
             return Err(crate::error::Failure::new(
@@ -458,15 +454,8 @@ impl BoundedRuntimePool {
         grant: &EvalCapGrant,
     ) -> Result<EvalReceipt, crate::error::Failure> {
         if let Some(existing_rt) = self.entries.get_mut(&npkg_blake3) {
-            let receipt = existing_rt.eval(
-                npkg_bytes,
-                checkpoint,
-                policy,
-                auth,
-                symbol,
-                input,
-                grant,
-            )?;
+            let receipt =
+                existing_rt.eval(npkg_bytes, checkpoint, policy, auth, symbol, input, grant)?;
             self.touch_order(&npkg_blake3);
             return Ok(receipt);
         }
@@ -474,15 +463,7 @@ impl BoundedRuntimePool {
         // Cold npkg: verify in a temporary runtime FIRST so failed attacks NEVER pollute
         // or evict valid cached handles from the bounded LRU pool!
         let mut fresh_rt = AgentEvalRuntime::with_capacity(MAX_MCP_AUTH_VARIANTS_PER_NPKG)?;
-        let receipt = fresh_rt.eval(
-            npkg_bytes,
-            checkpoint,
-            policy,
-            auth,
-            symbol,
-            input,
-            grant,
-        )?;
+        let receipt = fresh_rt.eval(npkg_bytes, checkpoint, policy, auth, symbol, input, grant)?;
 
         while self.entries.len() >= self.capacity {
             if let Some(oldest) = self.order.pop_front() {
@@ -719,15 +700,18 @@ impl McpEvalServer {
             }
             McpMethod::Ping => Some(serialize_jsonrpc_result(id, serde_json::json!({}))),
             McpMethod::ToolsList => Some(serialize_jsonrpc_result(id, build_tools_list_result())),
-            McpMethod::ToolsCall => {
-                match self.dispatch_tools_call(params) {
-                    Ok(call_result) => Some(serialize_jsonrpc_result(id, call_result)),
-                    Err((rpc_code, err)) => {
-                        self.rejected_attacks = self.rejected_attacks.saturating_add(1);
-                        Some(serialize_jsonrpc_error(id, rpc_code, err.code(), err.message()))
-                    }
+            McpMethod::ToolsCall => match self.dispatch_tools_call(params) {
+                Ok(call_result) => Some(serialize_jsonrpc_result(id, call_result)),
+                Err((rpc_code, err)) => {
+                    self.rejected_attacks = self.rejected_attacks.saturating_add(1);
+                    Some(serialize_jsonrpc_error(
+                        id,
+                        rpc_code,
+                        err.code(),
+                        err.message(),
+                    ))
                 }
-            }
+            },
         }
     }
 
@@ -908,8 +892,8 @@ impl McpEvalServer {
                     ),
                 )
             })?;
-        let npkg_bytes = decode_hex_strict(npkg_hex, "npkg_hex")
-            .map_err(|e| (JSONRPC_INVALID_PARAMS, e))?;
+        let npkg_bytes =
+            decode_hex_strict(npkg_hex, "npkg_hex").map_err(|e| (JSONRPC_INVALID_PARAMS, e))?;
 
         let symbol = args
             .get("symbol")
@@ -940,10 +924,7 @@ impl McpEvalServer {
         let cap_grant_val = args.get("cap_grant").ok_or_else(|| {
             (
                 JSONRPC_INVALID_PARAMS,
-                crate::error::Failure::new(
-                    E_EVAL_INVALID_CONFIG,
-                    "`cap_grant` object is required",
-                ),
+                crate::error::Failure::new(E_EVAL_INVALID_CONFIG, "`cap_grant` object is required"),
             )
         })?;
         let grant = parse_cap_grant_json(cap_grant_val).map_err(|e| {
@@ -1057,8 +1038,8 @@ impl McpEvalServer {
                     ),
                 )
             })?;
-        let npkg_bytes = decode_hex_strict(npkg_hex, "npkg_hex")
-            .map_err(|e| (JSONRPC_INVALID_PARAMS, e))?;
+        let npkg_bytes =
+            decode_hex_strict(npkg_hex, "npkg_hex").map_err(|e| (JSONRPC_INVALID_PARAMS, e))?;
 
         reject_legacy_v1_v2_container(&npkg_bytes).map_err(|e| {
             (
@@ -1091,7 +1072,11 @@ impl McpEvalServer {
             .first()
             .map(|p| p.isa_profile())
             .unwrap_or(NpkgCoreIsaProfile::X86_64Baseline);
-        let wx_check = inspect_elf_payload_wx(view.payload_slice(), view.is_fat_multi_isa(), first_isa);
+        let wx_check = crate::agent_eval::check_elf_payload_wx(
+            view.payload_slice(),
+            view.is_fat_multi_isa(),
+            first_isa,
+        );
         let (elf_wx_clean, elf_wx_violation) = match wx_check {
             Ok(()) => (true, None),
             Err(err) => (false, Some(format!("{err}"))),
@@ -1366,7 +1351,11 @@ fn parse_cap_grant_json(val: &serde_json::Value) -> Result<EvalCapGrant, crate::
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
-            "max_input_bytes" | "max_output_bytes" | "max_steps" | "allowed_isa" | "reject_dev_keys"
+            "max_input_bytes"
+                | "max_output_bytes"
+                | "max_steps"
+                | "allowed_isa"
+                | "reject_dev_keys"
         ) {
             return Err(crate::error::Failure::new(
                 E_EVAL_INVALID_CONFIG,
@@ -1404,7 +1393,10 @@ fn parse_cap_grant_json(val: &serde_json::Value) -> Result<EvalCapGrant, crate::
         .get("max_steps")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| {
-            crate::error::Failure::new(E_EVAL_INVALID_CONFIG, "`cap_grant.max_steps` u64 is required")
+            crate::error::Failure::new(
+                E_EVAL_INVALID_CONFIG,
+                "`cap_grant.max_steps` u64 is required",
+            )
         })?;
     let allowed_isa_arr = obj
         .get("allowed_isa")
@@ -1545,7 +1537,13 @@ fn parse_symbol_bindings_json(
         ensure_exact_keys(
             obj,
             "symbol_binding",
-            &["isa", "symbol", "code_def", "code_layout", "meaning_closure_blake3"],
+            &[
+                "isa",
+                "symbol",
+                "code_def",
+                "code_layout",
+                "meaning_closure_blake3",
+            ],
         )?;
         let field = |name: &str| {
             obj.get(name)
@@ -1566,16 +1564,17 @@ fn parse_symbol_bindings_json(
             )
         })?;
         let symbol = field("symbol")?;
-        let code_layout = match field("code_layout")? {
-            "flat_u8" => noble_verify_core::option_b_dag::ByteListLayout::FlatU8,
-            "chunked_list_u8" => noble_verify_core::option_b_dag::ByteListLayout::ChunkedListU8,
-            other => {
-                return Err(crate::error::Failure::new(
+        let code_layout =
+            match field("code_layout")? {
+                "flat_u8" => noble_verify_core::option_b_dag::ByteListLayout::FlatU8,
+                "chunked_list_u8" => noble_verify_core::option_b_dag::ByteListLayout::ChunkedListU8,
+                other => return Err(crate::error::Failure::new(
                     E_EVAL_UNBOUND_STATEMENT,
-                    format!("unknown code_layout `{other}` (expected `flat_u8` or `chunked_list_u8`)"),
-                ))
-            }
-        };
+                    format!(
+                        "unknown code_layout `{other}` (expected `flat_u8` or `chunked_list_u8`)"
+                    ),
+                )),
+            };
         let binding = DeltaCodeBinding {
             code_def: field("code_def")?.to_string(),
             code_layout,
@@ -1588,7 +1587,10 @@ fn parse_symbol_bindings_json(
         if map.insert(key, binding).is_some() {
             return Err(crate::error::Failure::new(
                 E_EVAL_UNBOUND_STATEMENT,
-                format!("duplicate symbol_bindings entry for (`{}`, `{symbol}`)", isa.as_str()),
+                format!(
+                    "duplicate symbol_bindings entry for (`{}`, `{symbol}`)",
+                    isa.as_str()
+                ),
             ));
         }
     }
@@ -1662,7 +1664,10 @@ fn parse_expected_statements_json(
         if map.insert(key, ast).is_some() {
             return Err(crate::error::Failure::new(
                 E_EVAL_UNBOUND_STATEMENT,
-                format!("duplicate expected_statements entry for (`{}`, `{symbol}`)", isa.as_str()),
+                format!(
+                    "duplicate expected_statements entry for (`{}`, `{symbol}`)",
+                    isa.as_str()
+                ),
             ));
         }
     }
@@ -1712,16 +1717,22 @@ pub fn parse_expr_ast_json(
     match kind {
         "bvar" => {
             ensure_exact_keys(obj, "bvar", &["kind", "idx"])?;
-            let idx = obj.get("idx").and_then(serde_json::Value::as_u64).ok_or_else(|| {
-                crate::error::Failure::new(E_EVAL_UNBOUND_STATEMENT, "bvar missing u64 idx")
-            })?;
+            let idx = obj
+                .get("idx")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    crate::error::Failure::new(E_EVAL_UNBOUND_STATEMENT, "bvar missing u64 idx")
+                })?;
             Ok(OptionBNoStdExprAst::BVar(idx))
         }
         "sort" => {
             ensure_exact_keys(obj, "sort", &["kind", "level"])?;
-            let lvl = obj.get("level").and_then(serde_json::Value::as_u64).ok_or_else(|| {
-                crate::error::Failure::new(E_EVAL_UNBOUND_STATEMENT, "sort missing u64 level")
-            })?;
+            let lvl = obj
+                .get("level")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    crate::error::Failure::new(E_EVAL_UNBOUND_STATEMENT, "sort missing u64 level")
+                })?;
             Ok(OptionBNoStdExprAst::Sort(lvl))
         }
         "const" => {
@@ -1742,12 +1753,15 @@ pub fn parse_expr_ast_json(
                 ensure_exact_keys(obj, "nat", &["kind", "name"])?;
                 "name"
             };
-            let s = obj.get(key).and_then(serde_json::Value::as_str).ok_or_else(|| {
-                crate::error::Failure::new(
-                    E_EVAL_UNBOUND_STATEMENT,
-                    "nat missing decimal string value",
-                )
-            })?;
+            let s = obj
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    crate::error::Failure::new(
+                        E_EVAL_UNBOUND_STATEMENT,
+                        "nat missing decimal string value",
+                    )
+                })?;
             if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(crate::error::Failure::new(
                     E_EVAL_UNBOUND_STATEMENT,
@@ -1764,9 +1778,12 @@ pub fn parse_expr_ast_json(
                 ensure_exact_keys(obj, "str", &["kind", "name"])?;
                 "name"
             };
-            let s = obj.get(key).and_then(serde_json::Value::as_str).ok_or_else(|| {
-                crate::error::Failure::new(E_EVAL_UNBOUND_STATEMENT, "str missing string value")
-            })?;
+            let s = obj
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    crate::error::Failure::new(E_EVAL_UNBOUND_STATEMENT, "str missing string value")
+                })?;
             Ok(OptionBNoStdExprAst::StrVal(s.to_string()))
         }
         "app" => {
@@ -1837,9 +1854,12 @@ pub fn parse_expr_ast_json(
                     )
                 })?
                 .to_string();
-            let idx = obj.get("idx").and_then(serde_json::Value::as_u64).ok_or_else(|| {
-                crate::error::Failure::new(E_EVAL_UNBOUND_STATEMENT, "proj missing u64 idx")
-            })?;
+            let idx = obj
+                .get("idx")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    crate::error::Failure::new(E_EVAL_UNBOUND_STATEMENT, "proj missing u64 idx")
+                })?;
             let struct_expr = obj.get("struct_expr").ok_or_else(|| {
                 crate::error::Failure::new(E_EVAL_UNBOUND_STATEMENT, "proj missing struct_expr")
             })?;
@@ -1980,151 +2000,6 @@ fn lower_hex_nibble(b: u8, label: &str) -> Result<u8, crate::error::Failure> {
     }
 }
 
-fn target_isa_for_profile(profile: NpkgCoreIsaProfile) -> Option<TargetIsa> {
-    match profile {
-        NpkgCoreIsaProfile::X86_64Baseline
-        | NpkgCoreIsaProfile::X86_64Avx2
-        | NpkgCoreIsaProfile::X86_64Avx512Vl => Some(TargetIsa::X86_64),
-        NpkgCoreIsaProfile::Aarch64Neon => Some(TargetIsa::Aarch64),
-        NpkgCoreIsaProfile::Riscv64 => Some(TargetIsa::Riscv64),
-        NpkgCoreIsaProfile::Wasm32 => None,
-    }
-}
-
-fn inspect_single_elf_wx(
-    payload: &[u8],
-    isa_profile: NpkgCoreIsaProfile,
-) -> Result<(), crate::error::Failure> {
-    if !payload.starts_with(&ELF_MAGIC) {
-        return Ok(());
-    }
-    let Some(target_isa) = target_isa_for_profile(isa_profile) else {
-        return Err(crate::error::Failure::new(
-            E_EVAL_ISA_FORBIDDEN,
-            "ELF64 payload is invalid for non-ELF ISA profile",
-        ));
-    };
-    let ehdr = parse_elf64_header_for_isa(payload, target_isa).map_err(|e| {
-        crate::error::Failure::new(
-            E_EVAL_PAYLOAD_TAMPERED,
-            format!("invalid ELF64 payload header: {e:?}"),
-        )
-    })?;
-    let phoff = usize::try_from(ehdr.e_phoff).map_err(|_| {
-        crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "e_phoff exceeds usize")
-    })?;
-    let phent = usize::from(ELF64_PHENTSIZE);
-    for idx in 0..usize::from(ehdr.e_phnum) {
-        let base = idx
-            .checked_mul(phent)
-            .and_then(|o| phoff.checked_add(o))
-            .ok_or_else(|| {
-                crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "phdr offset overflow")
-            })?;
-        let p_type = read_u32_le(payload, base).ok_or_else(|| {
-            crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "phdr p_type truncated")
-        })?;
-        let p_flags = read_u32_le(payload, base.saturating_add(4)).ok_or_else(|| {
-            crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "phdr p_flags truncated")
-        })?;
-        if p_type == PT_INTERP {
-            return Err(crate::error::Failure::new(
-                E_EVAL_PAYLOAD_TAMPERED,
-                format!("ELF64 phdr[{idx}] has forbidden PT_INTERP"),
-            ));
-        }
-        if p_type == PT_TLS {
-            return Err(crate::error::Failure::new(
-                E_EVAL_PAYLOAD_TAMPERED,
-                format!("ELF64 phdr[{idx}] has forbidden PT_TLS"),
-            ));
-        }
-        if p_type == PT_GNU_STACK && (p_flags & PF_X) != 0 {
-            return Err(crate::error::Failure::new(
-                E_EVAL_WX_VIOLATION,
-                format!("ELF64 PT_GNU_STACK[{idx}] has forbidden PF_X"),
-            ));
-        }
-        if p_type == PT_LOAD && (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
-            return Err(crate::error::Failure::new(
-                E_EVAL_WX_VIOLATION,
-                format!("ELF64 PT_LOAD[{idx}] has forbidden W+X flags 0x{p_flags:x}"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn inspect_elf_payload_wx(
-    payload: &[u8],
-    is_fat_multi_isa: bool,
-    single_isa: NpkgCoreIsaProfile,
-) -> Result<(), crate::error::Failure> {
-    if is_fat_multi_isa || payload.starts_with(&NFAT_MAGIC) {
-        let nfat_hdr = parse_nfat_header(payload).map_err(|e| {
-            crate::error::Failure::new(
-                E_EVAL_PAYLOAD_TAMPERED,
-                format!("invalid NFAT header: {e:?}"),
-            )
-        })?;
-        let slice_count = usize::try_from(nfat_hdr.slice_count).map_err(|_| {
-            crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "NFAT slice_count overflow")
-        })?;
-        let payload_len_u64 = u64::try_from(payload.len()).map_err(|_| {
-            crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "NFAT payload len overflow")
-        })?;
-        let mut entries: Vec<NfatSliceEntry> = Vec::with_capacity(slice_count);
-        let mut isas: Vec<NpkgCoreIsaProfile> = Vec::with_capacity(slice_count);
-        for idx in 0..slice_count {
-            let entry =
-                parse_nfat_slice_record(payload, idx, nfat_hdr.slice_count).map_err(|e| {
-                    crate::error::Failure::new(
-                        E_EVAL_PAYLOAD_TAMPERED,
-                        format!("invalid NFAT slice record[{idx}]: {e:?}"),
-                    )
-                })?;
-            let slice_isa = NpkgCoreIsaProfile::from_wire_id(entry.isa_wire_id).ok_or_else(|| {
-                crate::error::Failure::new(
-                    E_EVAL_ISA_FORBIDDEN,
-                    format!("NFAT slice record[{idx}] has unknown ISA wire_id {}", entry.isa_wire_id),
-                )
-            })?;
-            entries.push(entry);
-            isas.push(slice_isa);
-        }
-        let _ = verify_nfat_slice_table_and_zero_gaps(
-            payload,
-            nfat_hdr.dir_end,
-            &entries,
-            NFAT_SLICE_ALIGN_8,
-            payload_len_u64,
-        )
-        .map_err(|e| {
-            crate::error::Failure::new(
-                E_EVAL_PAYLOAD_TAMPERED,
-                format!("NFAT slice table audit failed: {e:?}"),
-            )
-        })?;
-        for (entry, slice_isa) in entries.iter().zip(isas.iter().copied()) {
-            let start = usize::try_from(entry.offset).map_err(|_| {
-                crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "NFAT slice offset overflow")
-            })?;
-            let len = usize::try_from(entry.len).map_err(|_| {
-                crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "NFAT slice len overflow")
-            })?;
-            let end = start.checked_add(len).ok_or_else(|| {
-                crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "NFAT slice end overflow")
-            })?;
-            let slice = payload.get(start..end).ok_or_else(|| {
-                crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "NFAT slice out of bounds")
-            })?;
-            inspect_single_elf_wx(slice, slice_isa)?;
-        }
-        return Ok(());
-    }
-    inspect_single_elf_wx(payload, single_isa)
-}
-
 /// Read a single line up to `max_bytes` WITHOUT unbounded buffering.
 /// Returns `Ok(None)` on clean EOF, `Ok(Some((line_bytes, exceeded_bytes)))` where `exceeded_bytes == 0`
 /// means the line fit within `max_bytes` (with trailing `\n` and `\r` stripped), or `exceeded_bytes > 0`
@@ -2185,7 +2060,10 @@ fn read_line_bounded_or_drain<R: BufRead>(
     Ok(Some((buf, 0)))
 }
 
-fn drain_exact_bytes<R: BufRead>(reader: &mut R, mut remaining: usize) -> Result<(), McpFrameReadError> {
+fn drain_exact_bytes<R: BufRead>(
+    reader: &mut R,
+    mut remaining: usize,
+) -> Result<(), McpFrameReadError> {
     let mut scratch = [0u8; 8_192];
     while remaining > 0 {
         let step = remaining.min(scratch.len());
@@ -2280,17 +2158,17 @@ pub fn read_next_mcp_frame<R: BufRead>(
                 let parsed_u64 = parse_strict_u64_decimal(value).map_err(|_| {
                     McpFrameReadError::InvalidFraming {
                         format: McpFrameFormat::ContentLength,
-                        message: "Content-Length header is not a valid canonical integer".to_string(),
+                        message: "Content-Length header is not a valid canonical integer"
+                            .to_string(),
                         recoverable: false,
                     }
                 })?;
-                let parsed_usize = usize::try_from(parsed_u64).map_err(|_| {
-                    McpFrameReadError::FrameTooLarge {
+                let parsed_usize =
+                    usize::try_from(parsed_u64).map_err(|_| McpFrameReadError::FrameTooLarge {
                         format: McpFrameFormat::ContentLength,
                         observed_bytes: usize::MAX,
                         recoverable: false,
-                    }
-                })?;
+                    })?;
                 content_length = Some(parsed_usize);
             }
 
@@ -2358,21 +2236,22 @@ pub fn write_mcp_frame<W: Write>(
     payload: &[u8],
 ) -> Result<(), crate::error::Failure> {
     match format {
-        McpFrameFormat::NewlineDelimited => {
-            writer
-                .write_all(payload)
-                .and_then(|()| writer.write_all(b"\n"))
-                .and_then(|()| writer.flush())
-                .map_err(|e| crate::error::Failure::new(crate::error::E_IO, format!("write frame: {e}")))
-        }
+        McpFrameFormat::NewlineDelimited => writer
+            .write_all(payload)
+            .and_then(|()| writer.write_all(b"\n"))
+            .and_then(|()| writer.flush())
+            .map_err(|e| {
+                crate::error::Failure::new(crate::error::E_IO, format!("write frame: {e}"))
+            }),
         McpFrameFormat::ContentLength => {
             let header = format!("Content-Length: {}\r\n\r\n", payload.len());
             writer
                 .write_all(header.as_bytes())
                 .and_then(|()| writer.write_all(payload))
                 .and_then(|()| writer.flush())
-                .map_err(|e| crate::error::Failure::new(crate::error::E_IO, format!("write LSP frame: {e}")))
+                .map_err(|e| {
+                    crate::error::Failure::new(crate::error::E_IO, format!("write LSP frame: {e}"))
+                })
         }
     }
 }
-
