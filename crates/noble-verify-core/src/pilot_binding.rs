@@ -3,7 +3,9 @@ use crate::{evidence::ConsumerAuthorityToken, recipe::*};
 use noble_pcc_elf_core::elf64_loader::parse_elf64_header;
 use noble_pcc_elf_core::tcb_parsers::pilot_port_res_core::ops as p;
 pub use noble_pcc_elf_core::tcb_parsers::pilot_port_res_core::pilot_api::*;
-define_coded_error!(PilotBindingError);
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+define_coded_error!(@v PilotBindingError);
 pub type HintFragment = p::HfCore<V<u8>, V<u64>>;
 pub type LocationHints = p::LhCore<String, V<HintFragment>>;
 use {
@@ -11,25 +13,56 @@ use {
     HintFragment as Hf, LocationHints as Lh, PilotBindingError as E, ValidatedImageBinding as Vib,
 };
 type R<T> = Result<T, E>;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn map_ke<T>(r: Result<T, &'static str>) -> R<T> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(k) => Err(E::ke(k)),
+    }
+}
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 struct Fv<'a>(&'a [Hf]);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl p::FragV for Fv<'_> {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn frag_count(&self) -> U {
         self.0.len()
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn frag_offset(&self, i: U) -> u64 {
-        self.0[i].offset
+        if i < self.0.len() {
+            self.0[i].offset
+        } else {
+            0
+        }
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn frag_len(&self, i: U) -> u64 {
-        self.0[i].len
+        if i < self.0.len() {
+            self.0[i].len
+        } else {
+            0
+        }
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn frag_bytes(&self, i: U) -> &[u8] {
-        &self.0[i].bytes
+        if i < self.0.len() {
+            self.0[i].bytes.as_slice()
+        } else {
+            &[]
+        }
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn frag_jump_targets(&self, i: U) -> &[u64] {
-        &self.0[i].jump_targets
+        if i < self.0.len() {
+            self.0[i].jump_targets.as_slice()
+        } else {
+            &[]
+        }
     }
 }
 sealed_record! {
+    @v
     pub struct ConsumerParsedNssa(
         0 ref fn_name: String => str,
         1 copy ssa_blake3: B3,
@@ -37,17 +70,21 @@ sealed_record! {
         3 copy num_slots: U,
     )
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Cpn {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn new(n: impl Into<String>, sb: B3, a: U, s: U) -> R<Self> {
         let n = n.into();
-        p::p_fn(n.as_bytes()).map_err(E::ke)?;
+        map_ke(p::p_fn(n.as_str().as_bytes()))?;
         Ok(Self(n, sb, a, s))
     }
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub trait NssaSourceParserPort {
     fn parse_and_hash_nssa(&self, source_utf8: &str) -> R<Cpn>;
 }
 sealed_record! {
+    @v
     pub struct ValidatedImageBinding(
         0 copy artifact_blake3: B3,
         1 copy extent_len: u64,
@@ -57,7 +94,9 @@ sealed_record! {
         5 copy binding_blake3: B3,
     )
 }
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Vib {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn fw(w: &p::PlW, s: V<u64>) -> Self {
         Self(
             w.artifact_blake3(),
@@ -68,15 +107,19 @@ impl Vib {
             w.binding_blake3(),
         )
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn check(rx: &[u8], ext: u64, fs: &[Hf], epi: u64) -> R<Self> {
-        let _ = to_u(ext, E_IMAGE_LOADER_BYTES_MISMATCH)?;
-        let mut s = vec![0; fs.len()];
-        let w = p::p_img(rx, ext, &Fv(fs), epi, false, &mut s).map_err(E::ke)?;
+        let _u = to_u::<E>(ext, E_IMAGE_LOADER_BYTES_MISMATCH)?;
+        let mut s: V<u64> = vec![0u64; fs.len()];
+        let fv = Fv(fs);
+        let w = map_ke(p::p_img(rx, ext, &fv, epi, false, s.as_mut_slice()))?;
         Ok(Self::fw(&w, s))
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn check_from_elf64(elf: &[u8], v: u64, l: u64, fs: &[Hf], ep: u64) -> R<Self> {
         Self::check_from_elf64_with_mode(elf, v, l, fs, ep, Ebm::StaticPvhExec)
     }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn check_from_elf64_with_mode(
         elf: &[u8],
         va: u64,
@@ -85,12 +128,16 @@ impl Vib {
         epi: u64,
         m: Ebm,
     ) -> R<Self> {
-        let _ = parse_elf64_header(elf).map_err(|_| E::ke(E_IMAGE_LOADER_BYTES_MISMATCH))?;
-        let mut s = vec![0; fs.len()];
-        let w = p::p_elf(elf, va, len, &Fv(fs), epi, m, &mut s).map_err(E::ke)?;
+        if parse_elf64_header(elf).is_err() {
+            return Err(E::ke(E_IMAGE_LOADER_BYTES_MISMATCH));
+        }
+        let mut s: V<u64> = vec![0u64; fs.len()];
+        let fv = Fv(fs);
+        let w = map_ke(p::p_elf(elf, va, len, &fv, epi, m, s.as_mut_slice()))?;
         Ok(Self::fw(&w, s))
     }
 }
+// Pending post-merge `@v` / `verus_verify` once sibling `evidence::ConsumerAuthorityToken` is verified.
 sealed_record! {
     pub struct ConsumerPilotStatement(
         0 ref fn_name: String => str,
@@ -104,8 +151,8 @@ sealed_record! {
     )
 }
 impl Cps {
-    pub fn build(
-        parser: &dyn NssaSourceParserPort,
+    pub fn build<P: NssaSourceParserPort + ?Sized>(
+        parser: &P,
         src: &str,
         hints: &Lh,
         rx: &[u8],
@@ -113,32 +160,29 @@ impl Cps {
         sid: O<B3>,
     ) -> R<Self> {
         let pr = parser.parse_and_hash_nssa(src)?;
-        let mut s = vec![0; hints.fragments.len()];
-        let sw = p::p_full(
-            &pr.0,
+        let mut s: V<u64> = vec![0u64; hints.fragments.len()];
+        let fv = Fv(hints.fragments.as_slice());
+        let sw = map_ke(p::p_full(
+            pr.0.as_str(),
             &pr.1,
-            &hints.lowering,
-            &hints.claimed_fn_name,
+            hints.lowering.as_str(),
+            hints.claimed_fn_name.as_str(),
             hints,
-            &Fv(&hints.fragments),
+            &fv,
             rx,
             ext,
             sid,
-            &mut s,
-        )
-        .map_err(E::ke)?;
+            s.as_mut_slice(),
+        ))?;
         let (ib, sb) = (Vib::fw(&sw, s), sw.statement_blake3());
-        ck!(
-            H::dom(PILOT_STATEMENT_DIGEST_DOMAIN)
-                .lss(&[&pr.0, &hints.lowering])
-                .u(&pr.1)
-                .oh(sid.as_ref())
-                .u64(hints.frame_bytes)
-                .u(&ib.5)
-                .fin()
-                == sb,
-            E_PILOT_SOURCE_AUTHORITY_MISMATCH
-        );
+        let mut h = H::dom(PILOT_STATEMENT_DIGEST_DOMAIN);
+        let parts = [pr.0.as_str(), hints.lowering.as_str()];
+        h.lss(&parts)
+            .u(&pr.1)
+            .oh(sid.as_ref())
+            .u64(hints.frame_bytes)
+            .u(&ib.5);
+        ck!(h.fin() == sb, E_PILOT_SOURCE_AUTHORITY_MISMATCH);
         let at = ConsumerAuthorityToken::mint_consumer_owned(sb)
             .ek(E_PILOT_SOURCE_AUTHORITY_MISMATCH)?;
         Ok(Self(
