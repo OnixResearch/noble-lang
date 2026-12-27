@@ -140,6 +140,19 @@ pub enum StdlibFfiKernelId {
     JsonScanValidate,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct StdlibFfiKernelMeta {
+    name: &'static str,
+    symbol: &'static str,
+    source_rel_path: &'static str,
+    embedded_nssa_src: &'static str,
+    verification_tier: VerificationTier,
+    proof_module: Option<&'static str>,
+    c_prototype: &'static str,
+    c_doc: &'static str,
+    rust_extern_decl: &'static str,
+}
+
 impl StdlibFfiKernelId {
     /// Canonical deterministic ordering of all 8 pack kernels.
     pub const ALL: [Self; 8] = [
@@ -172,179 +185,161 @@ impl StdlibFfiKernelId {
         }
     }
 
-    pub const fn name(self) -> &'static str {
+    const fn meta(self) -> StdlibFfiKernelMeta {
         match self {
-            Self::Adler32 => "adler32",
-            Self::Blake3 => "blake3",
-            Self::Levenshtein => "levenshtein",
-            Self::LiteralFind => "literal_find",
-            Self::Utf8Validate => "utf8_validate",
-            Self::Lz4Decompress => "lz4_decompress",
-            Self::Sha256Compress => "sha256_compress",
-            Self::JsonScanValidate => "json_scan_validate",
+            Self::Adler32 => StdlibFfiKernelMeta {
+                name: "adler32",
+                symbol: "noble_adler32",
+                source_rel_path: "kernels/crypto/adler32_swar.nssa",
+                embedded_nssa_src: ADLER32_NSSA,
+                verification_tier: VerificationTier::T1NativeBytes,
+                proof_module: Some("verification/gpu-lower/proofs/NobleAdler32Avx512ByteProof.lean"),
+                c_prototype: "int64_t noble_adler32(uint8_t *ctx, const uint8_t *io, int64_t init, int64_t len);",
+                c_doc: "RFC 1950 Adler-32 (AVX-512 VNNI/BW). ctx unused; io[0..len) read-only; len > 2^30 => -1.",
+                rust_extern_decl: "    pub fn noble_adler32(ctx: *mut u8, io: *const u8, init: i64, len: i64) -> i64;",
+            },
+            Self::Blake3 => StdlibFfiKernelMeta {
+                name: "blake3",
+                symbol: "noble_blake3_compress",
+                source_rel_path: "kernels/crypto/blake3_compress.nssa",
+                embedded_nssa_src: BLAKE3_NSSA,
+                verification_tier: VerificationTier::T1NativeBytes,
+                proof_module: Some("verification/gpu-lower/proofs/NobleBlake3SuperoptByteProof.lean"),
+                c_prototype: "int64_t noble_blake3_compress(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len);",
+                c_doc: concat!(
+                    "BLAKE3 7-round block compression (x86_64). ctx[0..48)={cv,ctr,len,flags}; ",
+                    "io[0..64)=block, io[64..128)=out; op=1=>64, op=2=>32, else -44."
+                ),
+                rust_extern_decl: "    pub fn noble_blake3_compress(ctx: *mut u8, io: *mut u8, op: i64, len: i64) -> i64;",
+            },
+            Self::Levenshtein => StdlibFfiKernelMeta {
+                name: "levenshtein",
+                symbol: "noble_levenshtein",
+                source_rel_path: "kernels/search/levenshtein.nssa",
+                embedded_nssa_src: LEVENSHTEIN_NSSA,
+                verification_tier: VerificationTier::T1NativeBytes,
+                proof_module: Some("verification/gpu-lower/proofs/NobleLevenshteinSuperoptByteProof.lean"),
+                c_prototype: "int64_t noble_levenshtein(uint64_t *ctx, const uint8_t *io, uint64_t m, uint64_t n);",
+                c_doc: concat!(
+                    "Myers bit-parallel Levenshtein distance (x86_64+bmi1+avx2). ",
+                    "ctx[0]=x_off, ctx[1]=y_off + 16+2048+40*m scratch; m<=n<=2^30-1, else -1."
+                ),
+                rust_extern_decl: "    pub fn noble_levenshtein(ctx: *mut u64, io: *const u8, m: u64, n: u64) -> i64;",
+            },
+            Self::LiteralFind => StdlibFfiKernelMeta {
+                name: "literal_find",
+                symbol: "noble_literal_find",
+                source_rel_path: "kernels/search/literal_find.nssa",
+                embedded_nssa_src: LITERAL_FIND_NSSA,
+                verification_tier: VerificationTier::T1NativeBytes,
+                proof_module: Some("verification/gpu-lower/proofs/NobleLiteralFindAvx512ByteProof.lean"),
+                c_prototype: "int64_t noble_literal_find(const uint8_t *ctx, const uint8_t *io, int64_t op, int64_t len);",
+                c_doc: concat!(
+                    "Exact first-match literal search (AVX-512BW). ctx[0..8)=needle_len (1..=64), ",
+                    "ctx[8..8+nlen)=needle; op=1, len<=65536; >=0 offset, -2 not found."
+                ),
+                rust_extern_decl: "    pub fn noble_literal_find(ctx: *const u8, io: *const u8, op: i64, len: i64) -> i64;",
+            },
+            Self::Utf8Validate => StdlibFfiKernelMeta {
+                name: "utf8_validate",
+                symbol: "noble_utf8_validate",
+                source_rel_path: "kernels/stdlib/utf8_validate.nssa",
+                embedded_nssa_src: UTF8_VALIDATE_NSSA,
+                verification_tier: VerificationTier::CompiledStdlibUnproved,
+                proof_module: None,
+                c_prototype: "int64_t noble_utf8_validate(uint8_t *ctx, const uint8_t *io, int64_t op, int64_t len);",
+                c_doc: concat!(
+                    "RFC 3629 strict UTF-8 validator (.nssa superopt). ctx[0..64) status; ",
+                    "op=1, len<=65536; 0=valid, -2=invalid UTF-8, -1=bad len, -44=bad op."
+                ),
+                rust_extern_decl: "    pub fn noble_utf8_validate(ctx: *mut u8, io: *const u8, op: i64, len: i64) -> i64;",
+            },
+            Self::Lz4Decompress => StdlibFfiKernelMeta {
+                name: "lz4_decompress",
+                symbol: "noble_lz4_decompress",
+                source_rel_path: "kernels/stdlib/lz4_decompress.nssa",
+                embedded_nssa_src: LZ4_DECOMPRESS_NSSA,
+                verification_tier: VerificationTier::CompiledStdlibUnproved,
+                proof_module: None,
+                c_prototype: "int64_t noble_lz4_decompress(uint8_t *dst, const uint8_t *src, int64_t dst_cap, int64_t src_len);",
+                c_doc: concat!(
+                    "Bounds-checked LZ4 raw block decompressor (.nssa superopt, RLE-safe). ",
+                    "dst_cap,src_len<=65536; >=0 decoded len, <0 error."
+                ),
+                rust_extern_decl: "    pub fn noble_lz4_decompress(dst: *mut u8, src: *const u8, dst_cap: i64, src_len: i64) -> i64;",
+            },
+            Self::Sha256Compress => StdlibFfiKernelMeta {
+                name: "sha256_compress",
+                symbol: "noble_sha256_compress",
+                source_rel_path: "kernels/stdlib/sha256_compress.nssa",
+                embedded_nssa_src: SHA256_COMPRESS_NSSA,
+                verification_tier: VerificationTier::CompiledStdlibUnproved,
+                proof_module: None,
+                c_prototype: "int64_t noble_sha256_compress(uint8_t *state, const uint8_t *blocks, int64_t op, int64_t num_blocks);",
+                c_doc: concat!(
+                    "FIPS 180-4 SHA-256 64-round block compression (.nssa superopt). ",
+                    "state[32] BE; op=1 compress num_blocks<=1024, op=2 init IV (returns 32)."
+                ),
+                rust_extern_decl: "    pub fn noble_sha256_compress(state: *mut u8, blocks: *const u8, op: i64, num_blocks: i64) -> i64;",
+            },
+            Self::JsonScanValidate => StdlibFfiKernelMeta {
+                name: "json_scan_validate",
+                symbol: "noble_json_scan_validate",
+                source_rel_path: "kernels/stdlib/json_scan_validate.nssa",
+                embedded_nssa_src: JSON_SCAN_VALIDATE_NSSA,
+                verification_tier: VerificationTier::CompiledStdlibUnproved,
+                proof_module: None,
+                c_prototype: "int64_t noble_json_scan_validate(uint8_t *ctx, const uint8_t *io, int64_t op, int64_t len);",
+                c_doc: concat!(
+                    "RFC 8259 strict zero-copy structural JSON validator (.nssa superopt, max depth 64). ",
+                    "ctx[0..128) scratch; op=1, len<=65536; 0=valid, <0 error."
+                ),
+                rust_extern_decl: "    pub fn noble_json_scan_validate(ctx: *mut u8, io: *const u8, op: i64, len: i64) -> i64;",
+            },
         }
+    }
+
+    pub const fn name(self) -> &'static str {
+        self.meta().name
     }
 
     pub const fn symbol(self) -> &'static str {
-        match self {
-            Self::Adler32 => "noble_adler32",
-            Self::Blake3 => "noble_blake3_compress",
-            Self::Levenshtein => "noble_levenshtein",
-            Self::LiteralFind => "noble_literal_find",
-            Self::Utf8Validate => "noble_utf8_validate",
-            Self::Lz4Decompress => "noble_lz4_decompress",
-            Self::Sha256Compress => "noble_sha256_compress",
-            Self::JsonScanValidate => "noble_json_scan_validate",
-        }
+        self.meta().symbol
     }
 
     pub const fn source_rel_path(self) -> &'static str {
-        match self {
-            Self::Adler32 => "kernels/crypto/adler32_swar.nssa",
-            Self::Blake3 => "kernels/crypto/blake3_compress.nssa",
-            Self::Levenshtein => "kernels/search/levenshtein.nssa",
-            Self::LiteralFind => "kernels/search/literal_find.nssa",
-            Self::Utf8Validate => "kernels/stdlib/utf8_validate.nssa",
-            Self::Lz4Decompress => "kernels/stdlib/lz4_decompress.nssa",
-            Self::Sha256Compress => "kernels/stdlib/sha256_compress.nssa",
-            Self::JsonScanValidate => "kernels/stdlib/json_scan_validate.nssa",
-        }
+        self.meta().source_rel_path
     }
 
     const fn embedded_nssa_src(self) -> &'static str {
-        match self {
-            Self::Adler32 => ADLER32_NSSA,
-            Self::Blake3 => BLAKE3_NSSA,
-            Self::Levenshtein => LEVENSHTEIN_NSSA,
-            Self::LiteralFind => LITERAL_FIND_NSSA,
-            Self::Utf8Validate => UTF8_VALIDATE_NSSA,
-            Self::Lz4Decompress => LZ4_DECOMPRESS_NSSA,
-            Self::Sha256Compress => SHA256_COMPRESS_NSSA,
-            Self::JsonScanValidate => JSON_SCAN_VALIDATE_NSSA,
-        }
+        self.meta().embedded_nssa_src
     }
 
     pub const fn verification_tier(self) -> VerificationTier {
-        match self {
-            Self::Adler32 | Self::Blake3 | Self::Levenshtein | Self::LiteralFind => {
-                VerificationTier::T1NativeBytes
-            }
-            Self::Utf8Validate
-            | Self::Lz4Decompress
-            | Self::Sha256Compress
-            | Self::JsonScanValidate => VerificationTier::CompiledStdlibUnproved,
-        }
+        self.meta().verification_tier
     }
 
     pub const fn proof_module(self) -> Option<&'static str> {
-        match self {
-            Self::Adler32 => Some("verification/gpu-lower/proofs/NobleAdler32Avx512ByteProof.lean"),
-            Self::Blake3 => {
-                Some("verification/gpu-lower/proofs/NobleBlake3SuperoptByteProof.lean")
-            }
-            Self::Levenshtein => {
-                Some("verification/gpu-lower/proofs/NobleLevenshteinSuperoptByteProof.lean")
-            }
-            Self::LiteralFind => {
-                Some("verification/gpu-lower/proofs/NobleLiteralFindAvx512ByteProof.lean")
-            }
-            Self::Utf8Validate
-            | Self::Lz4Decompress
-            | Self::Sha256Compress
-            | Self::JsonScanValidate => None,
-        }
+        self.meta().proof_module
     }
 
     const fn c_prototype(self) -> &'static str {
-        match self {
-            Self::Adler32 => {
-                "int64_t noble_adler32(uint8_t *ctx, const uint8_t *io, int64_t init, int64_t len);"
-            }
-            Self::Blake3 => {
-                "int64_t noble_blake3_compress(uint8_t *ctx, uint8_t *io, int64_t op, int64_t len);"
-            }
-            Self::Levenshtein => {
-                "int64_t noble_levenshtein(uint64_t *ctx, const uint8_t *io, uint64_t m, uint64_t n);"
-            }
-            Self::LiteralFind => {
-                "int64_t noble_literal_find(const uint8_t *ctx, const uint8_t *io, int64_t op, int64_t len);"
-            }
-            Self::Utf8Validate => {
-                "int64_t noble_utf8_validate(uint8_t *ctx, const uint8_t *io, int64_t op, int64_t len);"
-            }
-            Self::Lz4Decompress => {
-                "int64_t noble_lz4_decompress(uint8_t *dst, const uint8_t *src, int64_t dst_cap, int64_t src_len);"
-            }
-            Self::Sha256Compress => {
-                "int64_t noble_sha256_compress(uint8_t *state, const uint8_t *blocks, int64_t op, int64_t num_blocks);"
-            }
-            Self::JsonScanValidate => {
-                "int64_t noble_json_scan_validate(uint8_t *ctx, const uint8_t *io, int64_t op, int64_t len);"
-            }
-        }
+        self.meta().c_prototype
     }
 
     const fn c_doc(self) -> &'static str {
-        match self {
-            Self::Adler32 => {
-                "RFC 1950 Adler-32 (AVX-512 VNNI/BW). ctx unused; io[0..len) read-only; len > 2^30 => -1."
-            }
-            Self::Blake3 => {
-                "BLAKE3 7-round block compression (x86_64). ctx[0..48)={cv,ctr,len,flags}; io[0..64)=block, io[64..128)=out; op=1=>64, op=2=>32, else -44."
-            }
-            Self::Levenshtein => {
-                "Myers bit-parallel Levenshtein distance (x86_64+bmi1+avx2). ctx[0]=x_off, ctx[1]=y_off + 16+2048+40*m scratch; m<=n<=2^30-1, else -1."
-            }
-            Self::LiteralFind => {
-                "Exact first-match literal search (AVX-512BW). ctx[0..8)=needle_len (1..=64), ctx[8..8+nlen)=needle; op=1, len<=65536; >=0 offset, -2 not found."
-            }
-            Self::Utf8Validate => {
-                "RFC 3629 strict UTF-8 validator (.nssa superopt). ctx[0..64) status; op=1, len<=65536; 0=valid, -2=invalid UTF-8, -1=bad len, -44=bad op."
-            }
-            Self::Lz4Decompress => {
-                "Bounds-checked LZ4 raw block decompressor (.nssa superopt, RLE-safe). dst_cap,src_len<=65536; >=0 decoded len, <0 error."
-            }
-            Self::Sha256Compress => {
-                "FIPS 180-4 SHA-256 64-round block compression (.nssa superopt). state[32] BE; op=1 compress num_blocks<=1024, op=2 init IV (returns 32)."
-            }
-            Self::JsonScanValidate => {
-                "RFC 8259 strict zero-copy structural JSON validator (.nssa superopt, max depth 64). ctx[0..128) scratch; op=1, len<=65536; 0=valid, <0 error."
-            }
-        }
+        self.meta().c_doc
     }
 
     const fn rust_extern_decl(self) -> &'static str {
-        match self {
-            Self::Adler32 => {
-                "    pub fn noble_adler32(ctx: *mut u8, io: *const u8, init: i64, len: i64) -> i64;"
-            }
-            Self::Blake3 => {
-                "    pub fn noble_blake3_compress(ctx: *mut u8, io: *mut u8, op: i64, len: i64) -> i64;"
-            }
-            Self::Levenshtein => {
-                "    pub fn noble_levenshtein(ctx: *mut u64, io: *const u8, m: u64, n: u64) -> i64;"
-            }
-            Self::LiteralFind => {
-                "    pub fn noble_literal_find(ctx: *const u8, io: *const u8, op: i64, len: i64) -> i64;"
-            }
-            Self::Utf8Validate => {
-                "    pub fn noble_utf8_validate(ctx: *mut u8, io: *const u8, op: i64, len: i64) -> i64;"
-            }
-            Self::Lz4Decompress => {
-                "    pub fn noble_lz4_decompress(dst: *mut u8, src: *const u8, dst_cap: i64, src_len: i64) -> i64;"
-            }
-            Self::Sha256Compress => {
-                "    pub fn noble_sha256_compress(state: *mut u8, blocks: *const u8, op: i64, num_blocks: i64) -> i64;"
-            }
-            Self::JsonScanValidate => {
-                "    pub fn noble_json_scan_validate(ctx: *mut u8, io: *const u8, op: i64, len: i64) -> i64;"
-            }
-        }
+        self.meta().rust_extern_decl
     }
 
     const fn python_argtypes_tuple(self) -> &'static str {
         match self {
-            Self::Levenshtein => "(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64)",
+            Self::Levenshtein => {
+                "(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64)"
+            }
             Self::Adler32
             | Self::Blake3
             | Self::LiteralFind
@@ -581,14 +576,13 @@ fn emit_kernel_bytes(id: StdlibFfiKernelId) -> Result<EmittedKernel, FfiPackErro
         | StdlibFfiKernelId::Lz4Decompress
         | StdlibFfiKernelId::Sha256Compress
         | StdlibFfiKernelId::JsonScanValidate => {
-            let compiled = compile_store_world_ssa_superopt(id.embedded_nssa_src(), None).map_err(
-                |e| {
+            let compiled =
+                compile_store_world_ssa_superopt(id.embedded_nssa_src(), None).map_err(|e| {
                     FfiPackError::new(
                         E_FFI_PACK_EMIT_FAILED,
                         format!("{} superopt compile failed: {e}", id.name()),
                     )
-                },
-            )?;
+                })?;
             Ok(EmittedKernel {
                 id,
                 text_bytes: compiled.text_bytes,
@@ -648,7 +642,10 @@ fn kernel_residual_assumptions(id: StdlibFfiKernelId, isa_required: &str) -> Vec
     ];
     match id.verification_tier() {
         VerificationTier::T1NativeBytes => {
-            out.push("packaging does not replay Lean proofs; run noble-pcc / noble verify for admission".to_string());
+            out.push(
+                "packaging does not replay Lean proofs; run noble-pcc / noble verify for admission"
+                    .to_string(),
+            );
         }
         VerificationTier::CompiledStdlibUnproved => {
             out.push("compiled from pure .nssa without a standalone per-byte Lean proof module (differential hardware fuzzing only)".to_string());
@@ -731,7 +728,10 @@ fn build_shared_library(
     fs::write(&tmp_asm, asm_src.as_bytes()).map_err(|e| {
         FfiPackError::new(
             E_FFI_PACK_IO,
-            format!("failed writing temporary assembly `{}`: {e}", tmp_asm.display()),
+            format!(
+                "failed writing temporary assembly `{}`: {e}",
+                tmp_asm.display()
+            ),
         )
     })?;
 
@@ -812,7 +812,9 @@ fn validate_elf64_shared_object(bytes: &[u8]) -> Result<(), FfiPackError> {
     if e_type != 3 || e_machine != 62 {
         return Err(FfiPackError::new(
             E_FFI_PACK_SO_INVALID_ELF,
-            format!("expected ELF64 ET_DYN (3) x86_64 (62), got e_type={e_type} e_machine={e_machine}"),
+            format!(
+                "expected ELF64 ET_DYN (3) x86_64 (62), got e_type={e_type} e_machine={e_machine}"
+            ),
         ));
     }
     Ok(())
@@ -837,8 +839,15 @@ fn render_c_header(records: &[FfiPackKernelRecord]) -> String {
     out.push_str(" */\n\n");
     out.push_str("#include <stddef.h>\n");
     out.push_str("#include <stdint.h>\n\n");
-    let _ = writeln!(out, "#define NOBLE_FFI_PACK_SCHEMA \"{FFI_PACK_SCHEMA_V1}\"");
-    let _ = writeln!(out, "#define NOBLE_FFI_PACK_KERNEL_COUNT {}U\n", records.len());
+    let _ = writeln!(
+        out,
+        "#define NOBLE_FFI_PACK_SCHEMA \"{FFI_PACK_SCHEMA_V1}\""
+    );
+    let _ = writeln!(
+        out,
+        "#define NOBLE_FFI_PACK_KERNEL_COUNT {}U\n",
+        records.len()
+    );
     out.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
     for rec in records {
         if let Ok(id) = StdlibFfiKernelId::parse_name(&rec.name) {
@@ -863,8 +872,15 @@ fn render_rust_bindings(records: &[FfiPackKernelRecord]) -> String {
     let mut out = String::new();
     out.push_str("//! Generated by `noble export-ffi` (schema: noble-stdlib-ffi-pack/v1).\n");
     out.push_str("//! Drop-in Rust `extern \"C\"` declarations for `libnoble_verified.so`.\n\n");
-    let _ = writeln!(out, "pub const NOBLE_FFI_PACK_SCHEMA: &str = \"{FFI_PACK_SCHEMA_V1}\";");
-    let _ = writeln!(out, "pub const NOBLE_FFI_PACK_KERNEL_COUNT: usize = {};\n", records.len());
+    let _ = writeln!(
+        out,
+        "pub const NOBLE_FFI_PACK_SCHEMA: &str = \"{FFI_PACK_SCHEMA_V1}\";"
+    );
+    let _ = writeln!(
+        out,
+        "pub const NOBLE_FFI_PACK_KERNEL_COUNT: usize = {};\n",
+        records.len()
+    );
     out.push_str("#[link(name = \"noble_verified\")]\n");
     out.push_str("extern \"C\" {\n");
     for rec in records {
@@ -891,14 +907,21 @@ fn render_python_bindings(records: &[FfiPackKernelRecord]) -> String {
     out.push_str("import ctypes\n");
     out.push_str("from pathlib import Path\n\n");
     let _ = writeln!(out, "NOBLE_FFI_PACK_SCHEMA = \"{FFI_PACK_SCHEMA_V1}\"");
-    let _ = writeln!(out, "DEFAULT_LIB_PATH = Path(__file__).resolve().parent / \"{FFI_PACK_SO_FILENAME}\"\n");
+    let _ = writeln!(
+        out,
+        "DEFAULT_LIB_PATH = Path(__file__).resolve().parent / \"{FFI_PACK_SO_FILENAME}\"\n"
+    );
     out.push_str("def load_library(path=None):\n");
     out.push_str("    lib_path = str(DEFAULT_LIB_PATH if path is None else Path(path))\n");
     out.push_str("    lib = ctypes.CDLL(lib_path)\n");
     for rec in records {
         if let Ok(id) = StdlibFfiKernelId::parse_name(&rec.name) {
             let sym = id.symbol();
-            let _ = writeln!(out, "    lib.{sym}.argtypes = {}", id.python_argtypes_tuple());
+            let _ = writeln!(
+                out,
+                "    lib.{sym}.argtypes = {}",
+                id.python_argtypes_tuple()
+            );
             let _ = writeln!(out, "    lib.{sym}.restype = ctypes.c_int64");
         }
     }
@@ -912,7 +935,10 @@ fn render_js_bindings(records: &[FfiPackKernelRecord]) -> String {
     out.push_str("// Drop-in Bun FFI bindings for libnoble_verified.so.\n\n");
     out.push_str("import { dlopen, FFIType } from \"bun:ffi\";\n");
     out.push_str("import { fileURLToPath } from \"node:url\";\n\n");
-    let _ = writeln!(out, "export const NOBLE_FFI_PACK_SCHEMA = \"{FFI_PACK_SCHEMA_V1}\";");
+    let _ = writeln!(
+        out,
+        "export const NOBLE_FFI_PACK_SCHEMA = \"{FFI_PACK_SCHEMA_V1}\";"
+    );
     let _ = writeln!(
         out,
         "export const DEFAULT_LIB_PATH = fileURLToPath(new URL(\"./{FFI_PACK_SO_FILENAME}\", import.meta.url));\n"
@@ -1091,7 +1117,10 @@ pub fn export_ffi_pack(config: &FfiPackConfig) -> Result<FfiPackExportResult, Ff
     fs::create_dir_all(&kernels_dir).map_err(|e| {
         FfiPackError::new(
             E_FFI_PACK_IO,
-            format!("failed creating kernels dir `{}`: {e}", kernels_dir.display()),
+            format!(
+                "failed creating kernels dir `{}`: {e}",
+                kernels_dir.display()
+            ),
         )
     })?;
 
@@ -1105,16 +1134,15 @@ pub fn export_ffi_pack(config: &FfiPackConfig) -> Result<FfiPackExportResult, Ff
         fs::write(&bin_abs_path, &k.text_bytes).map_err(|e| {
             FfiPackError::new(
                 E_FFI_PACK_IO,
-                format!("failed writing kernel blob `{}`: {e}", bin_abs_path.display()),
+                format!(
+                    "failed writing kernel blob `{}`: {e}",
+                    bin_abs_path.display()
+                ),
             )
         })?;
 
-        let (spec_id, contract_id, abi_id, artifact_blake3) = compute_kernel_four_layer_ids(
-            id,
-            &k.isa_required,
-            k.stack_bound_bytes,
-            &k.text_bytes,
-        );
+        let (spec_id, contract_id, abi_id, artifact_blake3) =
+            compute_kernel_four_layer_ids(id, &k.isa_required, k.stack_bound_bytes, &k.text_bytes);
 
         records.push(FfiPackKernelRecord {
             name: id.name().to_string(),
@@ -1139,8 +1167,16 @@ pub fn export_ffi_pack(config: &FfiPackConfig) -> Result<FfiPackExportResult, Ff
     let so_blake3 = encode_hex(blake3::hash(&so_bytes).as_bytes());
 
     let bindings = FfiPackBindings {
-        header: write_binding_record(out_dir, FFI_PACK_HEADER_FILENAME, &render_c_header(&records))?,
-        rust: write_binding_record(out_dir, FFI_PACK_RUST_FILENAME, &render_rust_bindings(&records))?,
+        header: write_binding_record(
+            out_dir,
+            FFI_PACK_HEADER_FILENAME,
+            &render_c_header(&records),
+        )?,
+        rust: write_binding_record(
+            out_dir,
+            FFI_PACK_RUST_FILENAME,
+            &render_rust_bindings(&records),
+        )?,
         python: write_binding_record(
             out_dir,
             FFI_PACK_PYTHON_FILENAME,
@@ -1224,7 +1260,10 @@ fn read_regular_file_bounded(
     let meta = fs::symlink_metadata(path).map_err(|e| {
         FfiPackError::new(
             E_FFI_PACK_IO,
-            format!("failed reading metadata for {label} `{}`: {e}", path.display()),
+            format!(
+                "failed reading metadata for {label} `{}`: {e}",
+                path.display()
+            ),
         )
     })?;
     if meta.file_type().is_symlink() {
@@ -1336,7 +1375,10 @@ pub fn verify_ffi_pack(dir: &Path) -> Result<FfiPackVerifyReport, FfiPackError> 
     if dir_meta.file_type().is_symlink() {
         return Err(FfiPackError::new(
             E_FFI_PACK_SYMLINK_FORBIDDEN,
-            format!("FFI pack directory `{}` must not be a symlink", dir.display()),
+            format!(
+                "FFI pack directory `{}` must not be a symlink",
+                dir.display()
+            ),
         ));
     }
     if !dir_meta.is_dir() {
@@ -1528,7 +1570,9 @@ pub fn verify_ffi_pack(dir: &Path) -> Result<FfiPackVerifyReport, FfiPackError> 
         if isa_required.trim().is_empty() || residual_assumptions.is_empty() {
             return Err(FfiPackError::new(
                 E_FFI_PACK_INVALID_MANIFEST,
-                format!("kernel `{name}` must declare non-empty isa_required and residual_assumptions"),
+                format!(
+                    "kernel `{name}` must declare non-empty isa_required and residual_assumptions"
+                ),
             ));
         }
 
@@ -1639,12 +1683,13 @@ fn reject_duplicate_json_keys(input: &str) -> Result<(), FfiPackError> {
                             b'r' => out.push('\r'),
                             b't' => out.push('\t'),
                             b'u' => {
-                                let slice = self.bytes.get(self.pos..self.pos + 4).ok_or_else(|| {
-                                    FfiPackError::new(
-                                        E_FFI_PACK_INVALID_MANIFEST,
-                                        "truncated \\u escape in JSON",
-                                    )
-                                })?;
+                                let slice =
+                                    self.bytes.get(self.pos..self.pos + 4).ok_or_else(|| {
+                                        FfiPackError::new(
+                                            E_FFI_PACK_INVALID_MANIFEST,
+                                            "truncated \\u escape in JSON",
+                                        )
+                                    })?;
                                 self.pos += 4;
                                 let hex = std::str::from_utf8(slice).map_err(|_| {
                                     FfiPackError::new(

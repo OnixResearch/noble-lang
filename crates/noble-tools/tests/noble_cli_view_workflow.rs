@@ -12,22 +12,27 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use noble_ssa_ast::ast::StoreWorldStmt;
 use noble_tools::view::{
     render_nssa_file, render_nssa_view, ViewIdentityContext, ViewOptions, ViewStyle,
     E_NVIEW_INVALID_NSSA, E_NVIEW_INVALID_STYLE, NON_AUTHORITATIVE_VIEW_BANNER_PREFIX,
 };
 use noble_tools::workflow_cli::{
     derive_four_layer_identity, NobleCacheStore, VerificationDepth, E_NCLI_CACHE_TAMPERED,
-    E_NCLI_INVALID_NSSA, E_NCLI_UNVERIFIED_EXEC_FORBIDDEN, E_NPKG_PROOF_REQUIRED, UNPKG_MAGIC,
+    E_NCLI_INVALID_ARTIFACT, E_NCLI_INVALID_NSSA, E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
+    E_NPKG_PROOF_REQUIRED, UNPKG_MAGIC,
 };
 use noble_verify_core::npkg_core::{
-    NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NPKG_FLAG_ELF_DYN,
-    NPKG_FLAG_HAS_EXEC_TEXT, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC,
-    NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION,
+    NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode, NPKG_FLAG_ELF_DYN, NPKG_FLAG_HAS_EXEC_TEXT,
+    NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE,
+    NPKG_VERSION,
 };
-use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use noble_verify_core::pqc_lms::encode_hex;
+use noble_verify_ext::flat_ssa_dag::{
+    FlatDagArena, E_FLAT_DAG_DIGEST_MISMATCH, E_FLAT_DAG_ROOT_TYPE_MISMATCH,
+};
 use noble_verify_ext::recipe::alpha_rename_nssa_ident;
+use noble_verify_ext::{build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol};
 use serde_json::{json, Value};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -299,10 +304,11 @@ fn noble_view_renders_entire_admissible_nssa_corpus_deterministically() {
                 style,
                 identity: ViewIdentityContext::default(),
             };
-            let first = render_nssa_file(path, &opts)
-                .unwrap_or_else(|e| panic!("noble view {:?} failed on {}: {e}", style, path.display()));
-            let second = render_nssa_file(path, &opts)
-                .expect("second render must succeed identically");
+            let first = render_nssa_file(path, &opts).unwrap_or_else(|e| {
+                panic!("noble view {:?} failed on {}: {e}", style, path.display())
+            });
+            let second =
+                render_nssa_file(path, &opts).expect("second render must succeed identically");
             assert_eq!(
                 first.text,
                 second.text,
@@ -550,6 +556,8 @@ fn slot_inc(buf.u8 %slot, %delta: i64) -> i64 {
         String::from_utf8_lossy(&b1.stderr)
     );
     let j1: Value = serde_json::from_slice(&b1.stdout).expect("parse build 1 json");
+    assert_eq!(j1["input_kind"], "nssa");
+    assert_eq!(j1["dag_root_digest"], Value::Null);
     assert_eq!(j1["cache_status"], "miss_populated");
     assert_eq!(j1["early_cutoff"], "full_reverify_required");
     assert_eq!(j1["receipt_minted"], false);
@@ -616,7 +624,10 @@ fn slot_inc(buf.u8 %slot, %delta: i64) -> i64 {
     assert!(b_tighter.status.success());
     let j_tighter: Value = serde_json::from_slice(&b_tighter.stdout).expect("parse tighter json");
     assert_eq!(j_tighter["cache_status"], "early_cutoff_hit");
-    assert_eq!(j_tighter["early_cutoff"], "caller_admitted_under_tighter_callee");
+    assert_eq!(
+        j_tighter["early_cutoff"],
+        "caller_admitted_under_tighter_callee"
+    );
 
     // 5. Widened stack bound (8192 > 2048) -> `full_reverify_required` (fail-closed monotonicity).
     let pkg_wider = build_npkg_with_metadata(
@@ -705,7 +716,10 @@ fn slot_inc(buf.u8 %slot, %delta: i64) -> i64 {
     assert_eq!(jp["admitted"], false);
     assert_eq!(jp["proof_present"], false);
     assert_eq!(jp["container_kind"], "unpkg/v1-unverified");
-    assert_eq!(&fs::read(&staged_unpkg).expect("read staged unpkg")[0..8], &UNPKG_MAGIC);
+    assert_eq!(
+        &fs::read(&staged_unpkg).expect("read staged unpkg")[0..8],
+        &UNPKG_MAGIC
+    );
 }
 
 #[test]
@@ -729,8 +743,11 @@ fn noble_cli_name_bound_nld1_replay_is_never_spec_verified_and_1bit_cache_tamper
     let full_path = dir.path().join("full.ndjson");
     let nld1_path = dir.path().join("proof.nld1");
     fs::write(&base_path, BOUND_SPEC_BASE_NDJSON).expect("write base");
-    fs::write(&full_path, bound_spec_full_ndjson(&spec_id_hex, &exec_text_hex))
-        .expect("write full");
+    fs::write(
+        &full_path,
+        bound_spec_full_ndjson(&spec_id_hex, &exec_text_hex),
+    )
+    .expect("write full");
     let enc = Command::new(noble_bin())
         .args(["delta", "encode", "--base"])
         .arg(&base_path)
@@ -790,7 +807,10 @@ fn noble_cli_name_bound_nld1_replay_is_never_spec_verified_and_1bit_cache_tamper
         .arg("--json")
         .output()
         .expect("verify cached name-bound replay");
-    assert!(!ver.status.success(), "name-bound replay must not be admitted");
+    assert!(
+        !ver.status.success(),
+        "name-bound replay must not be admitted"
+    );
     assert!(
         String::from_utf8_lossy(&ver.stderr).contains(E_NCLI_UNVERIFIED_EXEC_FORBIDDEN),
         "expected {E_NCLI_UNVERIFIED_EXEC_FORBIDDEN}, got: {}",
@@ -833,7 +853,10 @@ fn noble_cli_name_bound_nld1_replay_is_never_spec_verified_and_1bit_cache_tamper
     );
 
     // Negative Control A: flip 1 bit in cached `artifact.npkg` -> MUST fail closed with `E_NCLI_CACHE_TAMPERED`!
-    let cached_npkg = cache_dir.join("entries").join(&cache_key).join("artifact.npkg");
+    let cached_npkg = cache_dir
+        .join("entries")
+        .join(&cache_key)
+        .join("artifact.npkg");
     let orig_npkg = fs::read(&cached_npkg).expect("read cached npkg");
     let mut tampered_npkg = orig_npkg.clone();
     tampered_npkg[128] ^= 0x01;
@@ -846,7 +869,10 @@ fn noble_cli_name_bound_nld1_replay_is_never_spec_verified_and_1bit_cache_tamper
             .args(["--cache-key", &cache_key])
             .output()
             .expect("run tampered cache check");
-        assert!(!out.status.success(), "{sub} must reject 1-bit tampered cached .npkg");
+        assert!(
+            !out.status.success(),
+            "{sub} must reject 1-bit tampered cached .npkg"
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains(E_NCLI_CACHE_TAMPERED),
@@ -856,7 +882,10 @@ fn noble_cli_name_bound_nld1_replay_is_never_spec_verified_and_1bit_cache_tamper
     fs::write(&cached_npkg, &orig_npkg).expect("restore cached npkg");
 
     // Negative Control B: flip 1 bit in cached `proof.nld1` -> MUST fail closed with `E_NCLI_CACHE_TAMPERED`!
-    let cached_nld1 = cache_dir.join("entries").join(&cache_key).join("proof.nld1");
+    let cached_nld1 = cache_dir
+        .join("entries")
+        .join(&cache_key)
+        .join("proof.nld1");
     let orig_nld1 = fs::read(&cached_nld1).expect("read cached nld1");
     let mut tampered_nld1 = orig_nld1.clone();
     let last_idx = tampered_nld1.len() - 1;
@@ -877,9 +906,13 @@ fn noble_cli_name_bound_nld1_replay_is_never_spec_verified_and_1bit_cache_tamper
     fs::write(&cached_nld1, &orig_nld1).expect("restore cached nld1");
 
     // Negative Control C: mutate 1 byte in cached `entry.json` -> MUST fail closed with `E_NCLI_CACHE_TAMPERED`!
-    let cached_entry = cache_dir.join("entries").join(&cache_key).join("entry.json");
+    let cached_entry = cache_dir
+        .join("entries")
+        .join(&cache_key)
+        .join("entry.json");
     let orig_entry = fs::read_to_string(&cached_entry).expect("read entry.json");
-    let tampered_entry = orig_entry.replace("\"stack_bound_bytes\": 4096", "\"stack_bound_bytes\": 4095");
+    let tampered_entry =
+        orig_entry.replace("\"stack_bound_bytes\": 4096", "\"stack_bound_bytes\": 4095");
     fs::write(&cached_entry, tampered_entry).expect("tamper entry.json");
     let store = NobleCacheStore::new(&cache_dir);
     let key_parsed = noble_tools::workflow_cli::CacheKey::parse(&cache_key).expect("parse key");
@@ -950,7 +983,10 @@ fn negative_default_spec_verified_gate_refuses_compilation_verified_and_unreplay
             .arg(&comp_path)
             .output()
             .expect("run default gate on compilation_verified");
-        assert!(!out.status.success(), "{sub} must reject compilation_verified by default");
+        assert!(
+            !out.status.success(),
+            "{sub} must reject compilation_verified by default"
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains(E_NCLI_UNVERIFIED_EXEC_FORBIDDEN),
@@ -978,10 +1014,8 @@ fn negative_default_spec_verified_gate_refuses_compilation_verified_and_unreplay
         .output()
         .expect("run diagnostic without unsafe flag");
     assert!(!diag_run_blocked.status.success());
-    assert!(
-        String::from_utf8_lossy(&diag_run_blocked.stderr)
-            .contains(E_NCLI_UNVERIFIED_EXEC_FORBIDDEN)
-    );
+    assert!(String::from_utf8_lossy(&diag_run_blocked.stderr)
+        .contains(E_NCLI_UNVERIFIED_EXEC_FORBIDDEN));
 
     // Diagnostic flag + `--unsafe-diagnostic-exec` emits `admitted: false`, `wx_rx_mapped: false`.
     let diag_run_unsafe = Command::new(noble_bin())
@@ -1018,9 +1052,7 @@ fn negative_default_spec_verified_gate_refuses_compilation_verified_and_unreplay
         .output()
         .expect("run default gate on authenticated_unreplayed");
     assert!(!run_auth.status.success());
-    assert!(
-        String::from_utf8_lossy(&run_auth.stderr).contains(E_NCLI_UNVERIFIED_EXEC_FORBIDDEN)
-    );
+    assert!(String::from_utf8_lossy(&run_auth.stderr).contains(E_NCLI_UNVERIFIED_EXEC_FORBIDDEN));
 
     let diag_auth_verify = Command::new(noble_bin())
         .args(["verify"])
@@ -1034,19 +1066,10 @@ fn negative_default_spec_verified_gate_refuses_compilation_verified_and_unreplay
     assert_eq!(jda["execution_admitted"], false);
 
     // Confirm library API `derive_four_layer_identity` + `NobleCacheStore` rejects tampered digest directly.
-    let parsed = noble_tools::view::parse_nssa_for_view(
-        "fn id(%x: i64) -> i64 {\n  ret %x\n}\n",
-    )
-    .expect("parse id");
-    let id = derive_four_layer_identity(
-        &parsed,
-        None,
-        "x86_64-baseline",
-        1024,
-        &comp_pkg,
-        None,
-    )
-    .expect("derive 4-layer id");
+    let parsed = noble_tools::view::parse_nssa_for_view("fn id(%x: i64) -> i64 {\n  ret %x\n}\n")
+        .expect("parse id");
+    let id = derive_four_layer_identity(&parsed, None, "x86_64-baseline", 1024, &comp_pkg, None)
+        .expect("derive 4-layer id");
     let store = NobleCacheStore::new(dir.path().join("lib-cache"));
     let rec = store
         .store_entry(
@@ -1066,7 +1089,10 @@ fn negative_default_spec_verified_gate_refuses_compilation_verified_and_unreplay
         .lookup_verified(&rec.cache_key)
         .expect("lookup verified")
         .expect("entry exists");
-    assert_eq!(hit.record.verification_depth, VerificationDepth::CompilationVerified);
+    assert_eq!(
+        hit.record.verification_depth,
+        VerificationDepth::CompilationVerified
+    );
 }
 
 #[test]
@@ -1094,9 +1120,8 @@ fn neg_p0_2_fake_evidence_json_and_trivial_nld1_rejected_fail_closed() {
     assert!(enc.status.success(), "encode trivial NLD1");
     let triv_nld1_bytes = fs::read(&triv_nld1).expect("read triv nld1");
 
-    let meta = format!(
-        "{{\"verification_depth\":\"spec_verified\",\"spec_id\":\"{spec_id_hex}\"}}"
-    );
+    let meta =
+        format!("{{\"verification_depth\":\"spec_verified\",\"spec_id\":\"{spec_id_hex}\"}}");
     let pkg_bytes = build_npkg_v3_with_metadata(
         spec_id_bytes,
         meta.as_bytes(),
@@ -1187,8 +1212,11 @@ fn neg_p0_2_fake_evidence_json_and_trivial_nld1_rejected_fail_closed() {
     let b_full = dir.path().join("b_full.ndjson");
     let b_nld1 = dir.path().join("wrong_exec.nld1");
     fs::write(&b_base, BOUND_SPEC_BASE_NDJSON).expect("write b base");
-    fs::write(&b_full, bound_spec_full_ndjson(&spec_id_hex, &wrong_exec_hex))
-        .expect("write wrong exec full");
+    fs::write(
+        &b_full,
+        bound_spec_full_ndjson(&spec_id_hex, &wrong_exec_hex),
+    )
+    .expect("write wrong exec full");
     let enc2 = Command::new(noble_bin())
         .args(["delta", "encode", "--base"])
         .arg(&b_base)
@@ -1213,5 +1241,214 @@ fn neg_p0_2_fake_evidence_json_and_trivial_nld1_rejected_fail_closed() {
     assert!(
         !out_wrong_exec.status.success(),
         "P0-2: `run` MUST reject NLD1 bound to mismatched exec_text_blake3!"
+    );
+}
+
+#[test]
+fn noble_workflow_build_accepts_nfd1_with_cache_cutoff_and_rejects_tampered_or_non_program_nfd1() {
+    let dir = TempDirGuard::create("workflow-build-nfd1");
+    let cache_dir = dir.path().join(".noble-cache");
+
+    let nssa_src = "\
+@pre writable_const 0 64
+fn slot_inc(buf.u8 %slot, %delta: i64) -> i64 {
+  %c0 = const 0
+  %cur = buf.load_be.u64 %slot, %c0
+  %next = i64.add %cur, %delta
+  buf.store_be.u64 %slot, %c0, %next
+  ret %next
+}
+";
+    let nssa_path = dir.path().join("slot_inc.nssa");
+    let nfd1_path = dir.path().join("slot_inc.nfd1");
+    fs::write(&nssa_path, nssa_src).expect("write slot_inc.nssa");
+
+    // 1. Encode canonical `.nssa` -> `.nfd1` using `noble dag encode`.
+    let enc = Command::new(noble_bin())
+        .args(["dag", "encode"])
+        .arg(&nssa_path)
+        .args(["--out"])
+        .arg(&nfd1_path)
+        .arg("--json")
+        .output()
+        .expect("run noble dag encode");
+    assert!(
+        enc.status.success(),
+        "dag encode failed: {}",
+        String::from_utf8_lossy(&enc.stderr)
+    );
+    let enc_json: Value = serde_json::from_slice(&enc.stdout).expect("parse dag encode json");
+    let expected_root_digest = enc_json["root_digest"]
+        .as_str()
+        .expect("root_digest")
+        .to_string();
+    assert_eq!(expected_root_digest.len(), 64);
+
+    let spec_id_bytes = *blake3::hash(b"nfd1-workflow-build-spec").as_bytes();
+    let pkg_v1 = build_npkg_with_metadata(
+        spec_id_bytes,
+        br#"{"verification_depth":"compilation_verified"}"#,
+        &[0x48, 0x89, 0xf8, 0xc3],
+    );
+    let pkg_v1_path = dir.path().join("slot_inc_v1.npkg");
+    fs::write(&pkg_v1_path, &pkg_v1).expect("write pkg_v1");
+
+    // 2. First `noble build <kernel.nfd1> --json` -> miss & populate with `input_kind: "nfd1"`.
+    let b1 = Command::new(noble_bin())
+        .args(["build"])
+        .arg(&nfd1_path)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .args(["--npkg"])
+        .arg(&pkg_v1_path)
+        .args(["--stack-bound", "4096", "--json"])
+        .output()
+        .expect("run noble build on .nfd1");
+    assert!(
+        b1.status.success(),
+        "noble build on .nfd1 failed: {}",
+        String::from_utf8_lossy(&b1.stderr)
+    );
+    let j1: Value = serde_json::from_slice(&b1.stdout).expect("parse b1 json");
+    assert_eq!(j1["ok"], true);
+    assert_eq!(j1["input_kind"], "nfd1");
+    assert_eq!(j1["dag_root_digest"], expected_root_digest);
+    assert_eq!(j1["cache_status"], "miss_populated");
+    assert_eq!(j1["early_cutoff"], "full_reverify_required");
+    assert_eq!(j1["receipt_minted"], false);
+    assert_eq!(j1["admitted"], false);
+
+    // 3. Second identical `noble build <kernel.nfd1> --json` -> exact cache hit!
+    let b2 = Command::new(noble_bin())
+        .args(["build"])
+        .arg(&nfd1_path)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .args(["--npkg"])
+        .arg(&pkg_v1_path)
+        .args(["--stack-bound", "4096", "--json"])
+        .output()
+        .expect("run second noble build on .nfd1");
+    assert!(b2.status.success());
+    let j2: Value = serde_json::from_slice(&b2.stdout).expect("parse b2 json");
+    assert_eq!(j2["ok"], true);
+    assert_eq!(j2["input_kind"], "nfd1");
+    assert_eq!(j2["dag_root_digest"], expected_root_digest);
+    assert_eq!(j2["cache_status"], "hit");
+    assert_eq!(j2["early_cutoff"], "exact_cache_hit");
+    assert_eq!(j2["cache_key"], j1["cache_key"]);
+
+    // 4. Magic-based detection (non-.nfd1 extension) via `noble-tools workflow build` -> exact cache hit!
+    let nfd1_bytes = fs::read(&nfd1_path).expect("read nfd1 bytes");
+    let magic_path = dir.path().join("slot_inc_magic.dagbin");
+    fs::write(&magic_path, &nfd1_bytes).expect("write magic-only nfd1");
+    let b_magic = Command::new(env!("CARGO_BIN_EXE_noble-tools"))
+        .args(["workflow", "build"])
+        .arg(&magic_path)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .args(["--npkg"])
+        .arg(&pkg_v1_path)
+        .args(["--stack-bound", "4096", "--json"])
+        .output()
+        .expect("run noble-tools workflow build on magic-only .nfd1");
+    assert!(
+        b_magic.status.success(),
+        "workflow build on magic-only .nfd1 failed: {}",
+        String::from_utf8_lossy(&b_magic.stderr)
+    );
+    let j_magic: Value = serde_json::from_slice(&b_magic.stdout).expect("parse magic json");
+    assert_eq!(j_magic["ok"], true);
+    assert_eq!(j_magic["input_kind"], "nfd1");
+    assert_eq!(j_magic["dag_root_digest"], expected_root_digest);
+    assert_eq!(j_magic["cache_status"], "hit");
+    assert_eq!(j_magic["cache_key"], j1["cache_key"]);
+
+    // 5. Tighter stack bound (2048 <= 4096) with updated `.text` -> `caller_admitted_under_tighter_callee` early cutoff!
+    let pkg_tighter = build_npkg_with_metadata(
+        spec_id_bytes,
+        br#"{"verification_depth":"compilation_verified"}"#,
+        &[0x48, 0x01, 0xf7, 0x48, 0x89, 0xf8, 0xc3],
+    );
+    let pkg_tighter_path = dir.path().join("slot_inc_tighter.npkg");
+    fs::write(&pkg_tighter_path, &pkg_tighter).expect("write pkg_tighter");
+    let b_tighter = Command::new(noble_bin())
+        .args(["build"])
+        .arg(&nfd1_path)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .args(["--npkg"])
+        .arg(&pkg_tighter_path)
+        .args(["--stack-bound", "2048", "--json"])
+        .output()
+        .expect("run tighter build on .nfd1");
+    assert!(
+        b_tighter.status.success(),
+        "tighter build failed: {}",
+        String::from_utf8_lossy(&b_tighter.stderr)
+    );
+    let j_tighter: Value = serde_json::from_slice(&b_tighter.stdout).expect("parse tighter json");
+    assert_eq!(j_tighter["ok"], true);
+    assert_eq!(j_tighter["input_kind"], "nfd1");
+    assert_eq!(j_tighter["dag_root_digest"], expected_root_digest);
+    assert_eq!(j_tighter["cache_status"], "early_cutoff_hit");
+    assert_eq!(
+        j_tighter["early_cutoff"],
+        "caller_admitted_under_tighter_callee"
+    );
+
+    // 6. Negative control A: 1-bit tampered `.nfd1` fails closed with E_NCLI_INVALID_ARTIFACT + E_FLAT_DAG_DIGEST_MISMATCH!
+    let mut tampered = nfd1_bytes;
+    tampered[20] ^= 0x01; // Flip 1 bit inside the declared root digest (header bytes 16..48)
+    let tampered_path = dir.path().join("tampered.nfd1");
+    fs::write(&tampered_path, &tampered).expect("write tampered.nfd1");
+    let b_tampered = Command::new(noble_bin())
+        .args(["build"])
+        .arg(&tampered_path)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--json")
+        .output()
+        .expect("run noble build on tampered .nfd1");
+    assert!(
+        !b_tampered.status.success(),
+        "1-bit tampered .nfd1 must fail closed"
+    );
+    let tampered_stderr = String::from_utf8_lossy(&b_tampered.stderr);
+    assert!(
+        tampered_stderr.contains(E_NCLI_INVALID_ARTIFACT),
+        "expected {E_NCLI_INVALID_ARTIFACT}, got: {tampered_stderr}"
+    );
+    assert!(
+        tampered_stderr.contains(E_FLAT_DAG_DIGEST_MISMATCH),
+        "expected {E_FLAT_DAG_DIGEST_MISMATCH}, got: {tampered_stderr}"
+    );
+
+    // 7. Negative control B: valid non-program `.nfd1` (standalone SwNop) fails closed with E_NCLI_INVALID_ARTIFACT + E_FLAT_DAG_ROOT_TYPE_MISMATCH!
+    let non_prog_arena =
+        FlatDagArena::from_store_world_stmt(&StoreWorldStmt::Nop).expect("build SwNop arena");
+    let non_prog_bytes = non_prog_arena.encode_nfd1().expect("encode SwNop nfd1");
+    let non_prog_path = dir.path().join("standalone_nop.nfd1");
+    fs::write(&non_prog_path, &non_prog_bytes).expect("write standalone_nop.nfd1");
+    let b_non_prog = Command::new(noble_bin())
+        .args(["build"])
+        .arg(&non_prog_path)
+        .args(["--cache-dir"])
+        .arg(&cache_dir)
+        .arg("--json")
+        .output()
+        .expect("run noble build on non-program .nfd1");
+    assert!(
+        !b_non_prog.status.success(),
+        "non-program .nfd1 must fail closed"
+    );
+    let non_prog_stderr = String::from_utf8_lossy(&b_non_prog.stderr);
+    assert!(
+        non_prog_stderr.contains(E_NCLI_INVALID_ARTIFACT),
+        "expected {E_NCLI_INVALID_ARTIFACT}, got: {non_prog_stderr}"
+    );
+    assert!(
+        non_prog_stderr.contains(E_FLAT_DAG_ROOT_TYPE_MISMATCH),
+        "expected {E_FLAT_DAG_ROOT_TYPE_MISMATCH}, got: {non_prog_stderr}"
     );
 }

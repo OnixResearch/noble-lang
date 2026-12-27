@@ -961,7 +961,10 @@ impl CalleeLookup for BuiltinCalleeAdapter<'_> {
             None => {
                 return Err(AstError::new(
                     "E_CALL_UNKNOWN_HASH",
-                    format!("callee `{}` is not a built-in proved kernel", rec.canonical_name),
+                    format!(
+                        "callee `{}` is not a built-in proved kernel",
+                        rec.canonical_name
+                    ),
                 ));
             }
         };
@@ -1036,7 +1039,9 @@ pub fn guard_nssa_source(path: &str, source: &str) -> NssaGuardReport {
     }
 
     let exec_source_owned = if source_has_vcgen_annotations(source) {
-        Some(AnnotatedNssaSpec::extract_executable_nssa(&strip_requires_lines(source)))
+        Some(AnnotatedNssaSpec::extract_executable_nssa(
+            &strip_requires_lines(source),
+        ))
     } else {
         None
     };
@@ -1380,6 +1385,99 @@ fn loop_body_contains_store(lines: &[(usize, String)], start_idx: usize) -> bool
     false
 }
 
+#[derive(Clone, Copy)]
+enum FastVcMemAccessKind {
+    Load,
+    Store,
+}
+
+struct FastVcBoundsCounters<'a> {
+    diagnostics: &'a mut Vec<FastVcDiagnostic>,
+    bounds_error_count: &'a mut usize,
+    vc_seq: &'a mut usize,
+    proved_obligations: &'a mut usize,
+    verus_checked_certs: &'a mut usize,
+}
+
+fn check_fastvc_buf_access_bounds(
+    kind: FastVcMemAccessKind,
+    current_fn: &str,
+    line_no: usize,
+    base: &str,
+    width: u64,
+    idx_iv: Option<FastVcInterval>,
+    cap_info: FastVcBufCap,
+    counters: &mut FastVcBoundsCounters<'_>,
+) {
+    let (phrase, const_pre, vc_tag, unbounded_suffix, unbounded_hint) = match kind {
+        FastVcMemAccessKind::Store => (
+            "store to",
+            "writable_const",
+            "store",
+            "has no `@pre writable_const` or `@pre writable_table` extent",
+            "declare `@pre writable_const <arg> <bytes>` or `@pre writable_table`",
+        ),
+        FastVcMemAccessKind::Load => (
+            "load from",
+            "readable_const",
+            "load",
+            "has no `@pre readable_const` / `@pre readable_slice` extent",
+            "declare `@pre readable_const <arg> <bytes>` or `@pre readable_slice`",
+        ),
+    };
+
+    if let Some(cap) = cap_info.cap_bytes {
+        if let Some(iv) = idx_iv {
+            let lo_end = iv.lo.checked_add(width);
+            let hi_end = iv.hi.checked_add(width);
+            if lo_end.is_none_or(|e| e > cap) {
+                *counters.bounds_error_count = counters.bounds_error_count.saturating_add(1);
+                counters.diagnostics.push(FastVcDiagnostic {
+                    code: "E_FASTVC_OOB_ACCESS".to_string(),
+                    severity: "error".to_string(),
+                    function: current_fn.to_string(),
+                    line: line_no,
+                    message: format!(
+                        "out-of-bounds {width}-byte {phrase} `{base}` at index `[{}, {}]` (capacity {cap} bytes)",
+                        iv.lo, iv.hi
+                    ),
+                    hint: format!(
+                        "ensure index + {width} <= {cap} or enlarge `@pre {const_pre}` extent"
+                    ),
+                });
+            } else if hi_end.is_some_and(|e| e <= cap) {
+                *counters.vc_seq = counters.vc_seq.saturating_add(1);
+                let vc_name = format!("{current_fn}_{vc_tag}_vc_{}", *counters.vc_seq);
+                if verify_bounds_with_farkas_lia(&vc_name, iv.hi, width, cap) {
+                    *counters.proved_obligations = counters.proved_obligations.saturating_add(1);
+                    *counters.verus_checked_certs = counters.verus_checked_certs.saturating_add(1);
+                }
+            } else {
+                counters.diagnostics.push(FastVcDiagnostic {
+                    code: "W_FASTVC_BOUNDS_MAY_EXCEED".to_string(),
+                    severity: "warning".to_string(),
+                    function: current_fn.to_string(),
+                    line: line_no,
+                    message: format!(
+                        "{phrase} `{base}` at index range `[{}, {}]` (+{width}B) may exceed capacity {cap}B",
+                        iv.lo, iv.hi
+                    ),
+                    hint: format!("tighten index upper bound so index + {width} <= {cap}"),
+                });
+            }
+        }
+    } else if !cap_info.has_dynamic_bound {
+        counters.diagnostics.push(FastVcDiagnostic {
+            code: "W_FASTVC_UNBOUNDED_BUF_ACCESS".to_string(),
+            severity: "warning".to_string(),
+            function: current_fn.to_string(),
+            line: line_no,
+            message: format!("{phrase} `{base}` {unbounded_suffix}"),
+            hint: unbounded_hint.to_string(),
+        });
+    }
+}
+
 /// Run deterministic `<50 ms` FastVC shift-left pre-checks on `.nssa` source:
 /// - buffer bounds & read-only write checks (verified via `vc_cert_solver::solve_farkas_lia`
 ///   and `vcgen_synth::synthesize_and_prove_nssa_fastvc_bundle` against Verus `vc_cert_checker_core`),
@@ -1521,7 +1619,9 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                         if p.is_empty() {
                             continue;
                         }
-                        if let Some(v) = p.strip_prefix("buf.u8 ").or_else(|| p.strip_prefix("buf ")) {
+                        if let Some(v) =
+                            p.strip_prefix("buf.u8 ").or_else(|| p.strip_prefix("buf "))
+                        {
                             let vname = v.trim().to_string();
                             let w_const = writable_const_by_arg.get(&arg_idx).copied();
                             let r_const = readable_const_by_arg.get(&arg_idx).copied();
@@ -1593,7 +1693,10 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
             let header = rest.strip_suffix('{').unwrap_or(rest).trim();
             if let Some((iter_raw, range_raw)) = header.split_once(" in ") {
                 let iter_var = iter_raw.trim().to_string();
-                let count_tok = range_raw.trim().strip_prefix("0..").unwrap_or(range_raw.trim());
+                let count_tok = range_raw
+                    .trim()
+                    .strip_prefix("0..")
+                    .unwrap_or(range_raw.trim());
                 let (_cvar, count_iv, count_sec, count_bnd) =
                     resolve_fastvc_operand(count_tok, &intervals, &secrets, &bounded_vars);
                 if count_sec {
@@ -1741,59 +1844,24 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                                 ),
                                 hint: "declare `@pre writable_const` or `@pre writable_table` for written output buffers".to_string(),
                             });
-                        } else if let Some(cap) = cap_info.cap_bytes {
-                            if let Some(iv) = idx_iv {
-                                let lo_end = iv.lo.checked_add(width);
-                                let hi_end = iv.hi.checked_add(width);
-                                if lo_end.is_none_or(|e| e > cap) {
-                                    bounds_error_count = bounds_error_count.saturating_add(1);
-                                    diagnostics.push(FastVcDiagnostic {
-                                        code: "E_FASTVC_OOB_ACCESS".to_string(),
-                                        severity: "error".to_string(),
-                                        function: current_fn.clone(),
-                                        line: line_no,
-                                        message: format!(
-                                            "out-of-bounds {width}-byte store to `{base}` at index `[{}, {}]` (capacity {cap} bytes)",
-                                            iv.lo, iv.hi
-                                        ),
-                                        hint: format!(
-                                            "ensure index + {width} <= {cap} or enlarge `@pre writable_const` extent"
-                                        ),
-                                    });
-                                } else if hi_end.is_some_and(|e| e <= cap) {
-                                    vc_seq = vc_seq.saturating_add(1);
-                                    let vc_name = format!("{current_fn}_store_vc_{vc_seq}");
-                                    if verify_bounds_with_farkas_lia(&vc_name, iv.hi, width, cap) {
-                                        proved_obligations = proved_obligations.saturating_add(1);
-                                        verus_checked_certs = verus_checked_certs.saturating_add(1);
-                                    }
-                                } else {
-                                    diagnostics.push(FastVcDiagnostic {
-                                        code: "W_FASTVC_BOUNDS_MAY_EXCEED".to_string(),
-                                        severity: "warning".to_string(),
-                                        function: current_fn.clone(),
-                                        line: line_no,
-                                        message: format!(
-                                            "store to `{base}` at index range `[{}, {}]` (+{width}B) may exceed capacity {cap}B",
-                                            iv.lo, iv.hi
-                                        ),
-                                        hint: format!(
-                                            "tighten index upper bound so index + {width} <= {cap}"
-                                        ),
-                                    });
-                                }
-                            }
-                        } else if !cap_info.has_dynamic_bound {
-                            diagnostics.push(FastVcDiagnostic {
-                                code: "W_FASTVC_UNBOUNDED_BUF_ACCESS".to_string(),
-                                severity: "warning".to_string(),
-                                function: current_fn.clone(),
-                                line: line_no,
-                                message: format!(
-                                    "store to `{base}` has no `@pre writable_const` or `@pre writable_table` extent"
-                                ),
-                                hint: "declare `@pre writable_const <arg> <bytes>` or `@pre writable_table`".to_string(),
-                            });
+                        } else {
+                            let mut counters = FastVcBoundsCounters {
+                                diagnostics: &mut diagnostics,
+                                bounds_error_count: &mut bounds_error_count,
+                                vc_seq: &mut vc_seq,
+                                proved_obligations: &mut proved_obligations,
+                                verus_checked_certs: &mut verus_checked_certs,
+                            };
+                            check_fastvc_buf_access_bounds(
+                                FastVcMemAccessKind::Store,
+                                &current_fn,
+                                line_no,
+                                base,
+                                width,
+                                idx_iv,
+                                cap_info,
+                                &mut counters,
+                            );
                         }
                     }
                 }
@@ -1860,60 +1928,23 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                         });
                     }
                     if let Some(cap_info) = buf_caps.get(base).copied() {
-                        if let Some(cap) = cap_info.cap_bytes {
-                            if let Some(iv) = idx_iv {
-                                let lo_end = iv.lo.checked_add(width);
-                                let hi_end = iv.hi.checked_add(width);
-                                if lo_end.is_none_or(|e| e > cap) {
-                                    bounds_error_count = bounds_error_count.saturating_add(1);
-                                    diagnostics.push(FastVcDiagnostic {
-                                        code: "E_FASTVC_OOB_ACCESS".to_string(),
-                                        severity: "error".to_string(),
-                                        function: current_fn.clone(),
-                                        line: line_no,
-                                        message: format!(
-                                            "out-of-bounds {width}-byte load from `{base}` at index `[{}, {}]` (capacity {cap} bytes)",
-                                            iv.lo, iv.hi
-                                        ),
-                                        hint: format!(
-                                            "ensure index + {width} <= {cap} or enlarge `@pre readable_const` extent"
-                                        ),
-                                    });
-                                } else if hi_end.is_some_and(|e| e <= cap) {
-                                    vc_seq = vc_seq.saturating_add(1);
-                                    let vc_name = format!("{current_fn}_load_vc_{vc_seq}");
-                                    if verify_bounds_with_farkas_lia(&vc_name, iv.hi, width, cap) {
-                                        proved_obligations = proved_obligations.saturating_add(1);
-                                        verus_checked_certs = verus_checked_certs.saturating_add(1);
-                                    }
-                                } else {
-                                    diagnostics.push(FastVcDiagnostic {
-                                        code: "W_FASTVC_BOUNDS_MAY_EXCEED".to_string(),
-                                        severity: "warning".to_string(),
-                                        function: current_fn.clone(),
-                                        line: line_no,
-                                        message: format!(
-                                            "load from `{base}` at index range `[{}, {}]` (+{width}B) may exceed capacity {cap}B",
-                                            iv.lo, iv.hi
-                                        ),
-                                        hint: format!(
-                                            "tighten index upper bound so index + {width} <= {cap}"
-                                        ),
-                                    });
-                                }
-                            }
-                        } else if !cap_info.has_dynamic_bound {
-                            diagnostics.push(FastVcDiagnostic {
-                                code: "W_FASTVC_UNBOUNDED_BUF_ACCESS".to_string(),
-                                severity: "warning".to_string(),
-                                function: current_fn.clone(),
-                                line: line_no,
-                                message: format!(
-                                    "load from `{base}` has no `@pre readable_const` / `@pre readable_slice` extent"
-                                ),
-                                hint: "declare `@pre readable_const <arg> <bytes>` or `@pre readable_slice`".to_string(),
-                            });
-                        }
+                        let mut counters = FastVcBoundsCounters {
+                            diagnostics: &mut diagnostics,
+                            bounds_error_count: &mut bounds_error_count,
+                            vc_seq: &mut vc_seq,
+                            proved_obligations: &mut proved_obligations,
+                            verus_checked_certs: &mut verus_checked_certs,
+                        };
+                        check_fastvc_buf_access_bounds(
+                            FastVcMemAccessKind::Load,
+                            &current_fn,
+                            line_no,
+                            base,
+                            width,
+                            idx_iv,
+                            cap_info,
+                            &mut counters,
+                        );
                     }
                     let max_val = match width {
                         1 => u64::from(u8::MAX),
@@ -1973,7 +2004,8 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                                         message: format!(
                                             "`i64.{op}` shift amount {shift_c} is >= 64 bits"
                                         ),
-                                        hint: "constrain shift amount strictly to 0..=63".to_string(),
+                                        hint: "constrain shift amount strictly to 0..=63"
+                                            .to_string(),
                                     });
                                     None
                                 } else if op == "shr" {
@@ -2003,13 +2035,14 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                             (None, None) => None,
                         },
                         "add" => match (liv, riv) {
-                            (Some(l), Some(r)) => match (l.lo.checked_add(r.lo), l.hi.checked_add(r.hi)) {
-                                (Some(lo), Some(hi)) => Some(FastVcInterval::range(lo, hi)),
-                                _ => {
-                                    if l.is_const().is_some() && r.is_const().is_some() {
-                                        overflow_hazard_count =
-                                            overflow_hazard_count.saturating_add(1);
-                                        diagnostics.push(FastVcDiagnostic {
+                            (Some(l), Some(r)) => {
+                                match (l.lo.checked_add(r.lo), l.hi.checked_add(r.hi)) {
+                                    (Some(lo), Some(hi)) => Some(FastVcInterval::range(lo, hi)),
+                                    _ => {
+                                        if l.is_const().is_some() && r.is_const().is_some() {
+                                            overflow_hazard_count =
+                                                overflow_hazard_count.saturating_add(1);
+                                            diagnostics.push(FastVcDiagnostic {
                                             code: "W_FASTVC_CONST_OVERFLOW".to_string(),
                                             severity: "warning".to_string(),
                                             function: current_fn.clone(),
@@ -2020,10 +2053,11 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                                             ),
                                             hint: "verify wrapping arithmetic is intended or narrow operand bounds".to_string(),
                                         });
+                                        }
+                                        None
                                     }
-                                    None
                                 }
-                            },
+                            }
                             _ => None,
                         },
                         "sub" => match (liv, riv) {
@@ -2055,13 +2089,14 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                             _ => None,
                         },
                         "mul" => match (liv, riv) {
-                            (Some(l), Some(r)) => match (l.lo.checked_mul(r.lo), l.hi.checked_mul(r.hi)) {
-                                (Some(lo), Some(hi)) => Some(FastVcInterval::range(lo, hi)),
-                                _ => {
-                                    if l.is_const().is_some() && r.is_const().is_some() {
-                                        overflow_hazard_count =
-                                            overflow_hazard_count.saturating_add(1);
-                                        diagnostics.push(FastVcDiagnostic {
+                            (Some(l), Some(r)) => {
+                                match (l.lo.checked_mul(r.lo), l.hi.checked_mul(r.hi)) {
+                                    (Some(lo), Some(hi)) => Some(FastVcInterval::range(lo, hi)),
+                                    _ => {
+                                        if l.is_const().is_some() && r.is_const().is_some() {
+                                            overflow_hazard_count =
+                                                overflow_hazard_count.saturating_add(1);
+                                            diagnostics.push(FastVcDiagnostic {
                                             code: "W_FASTVC_CONST_OVERFLOW".to_string(),
                                             severity: "warning".to_string(),
                                             function: current_fn.clone(),
@@ -2072,16 +2107,15 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                                             ),
                                             hint: "constrain multiplicands before `i64.mul` to avoid wrapping overflow".to_string(),
                                         });
+                                        }
+                                        None
                                     }
-                                    None
                                 }
-                            },
+                            }
                             _ => None,
                         },
                         "eq" | "ne" | "ult" | "ule" | "ugt" | "uge" | "lt" | "slt" | "le"
-                        | "sle" | "gt" | "sgt" | "ge" | "sge" => {
-                            Some(FastVcInterval::range(0, 1))
-                        }
+                        | "sle" | "gt" | "sgt" | "ge" | "sge" => Some(FastVcInterval::range(0, 1)),
                         _ => None,
                     };
 
@@ -2132,8 +2166,7 @@ pub fn run_fastvc_precheck(source: &str, functions: &[NssaGuardedFunction]) -> F
                         | "E_SYNTH_BV_FAILED"
                 );
                 if is_refutation {
-                    let already_reported_oob =
-                        err.code == "E_SYNTH_OOB" && bounds_error_count > 0;
+                    let already_reported_oob = err.code == "E_SYNTH_OOB" && bounds_error_count > 0;
                     if !already_reported_oob {
                         bounds_error_count = bounds_error_count.saturating_add(1);
                         let line = extract_line_number(&err.message).unwrap_or(1);
@@ -2218,8 +2251,8 @@ pub fn lookup_functions_in_valence_cache(
             match best_match {
                 None => best_match = Some(receipt),
                 Some(prev) => {
-                    let prev_verified =
-                        prev.verdict == ValenceVerdict::Verified && prev.proof_artifact_hash.is_some();
+                    let prev_verified = prev.verdict == ValenceVerdict::Verified
+                        && prev.proof_artifact_hash.is_some();
                     let cur_verified = receipt.verdict == ValenceVerdict::Verified
                         && receipt.proof_artifact_hash.is_some();
                     if cur_verified && !prev_verified {
@@ -2414,7 +2447,10 @@ pub fn guard_nssa_with_fastvc_cache_and_hints(
                     code: diag.code.clone(),
                     severity: diag.severity.clone(),
                     line: diag.line,
-                    message: format!("fn `{}`: {} (hint: {})", diag.function, diag.message, diag.hint),
+                    message: format!(
+                        "fn `{}`: {} (hint: {})",
+                        diag.function, diag.message, diag.hint
+                    ),
                 });
             }
         }
@@ -2774,4 +2810,3 @@ pub fn export_valence_cache_for_nssa(
 
     build_valence_cache_store(receipts)
 }
-

@@ -52,12 +52,15 @@ use noble_verify_core::store_linked::{
     enforce_single_executable_container_magic, E_SECONDARY_CONTAINER_FORBIDDEN,
 };
 use noble_verify_core::{evaluate_floating_npkg_cutoff_from_bytes, FloatingNpkgEarlyCutoff};
+use noble_verify_ext::flat_ssa_dag::{FlatDagArena, FLAT_DAG_WIRE_MAGIC, MAX_FLAT_DAG_BYTES};
 use noble_verify_ext::recipe::{
     evaluate_semantic_early_cutoff, validate_blake3_hex64, verify_caller_import_compatibility,
     RecipeLayerIdentity, SemanticCutoffDecision,
 };
 use serde_json::{json, Value};
 
+use crate::dag_cli::DagInputKind;
+use crate::nfd1_view::{render_store_world_prog_as_nssa, DEFAULT_NFD1_VIEW_FN_NAME};
 use crate::view::{parse_nssa_for_view, run_view_cli, ParsedNssaViewModel};
 
 /// Fail-closed denial code when an artifact lacks `spec_verified` admission in `verify` / `run`.
@@ -1980,6 +1983,7 @@ fn discover_project_inputs(
         ));
     }
     let mut nssa_files: Vec<PathBuf> = Vec::new();
+    let mut nfd1_files: Vec<PathBuf> = Vec::new();
     let mut dossier_files: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(project_dir).map_err(|e| {
         WorkflowError::fail(
@@ -1998,33 +2002,46 @@ fn discover_project_inputs(
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
         if name.ends_with(".nssa") {
             nssa_files.push(p);
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nfd1"))
+        {
+            nfd1_files.push(p);
         } else if name.ends_with(".json") && name.contains("dossier") {
             dossier_files.push(p);
         }
     }
     nssa_files.sort();
+    nfd1_files.sort();
     dossier_files.sort();
 
-    if nssa_files.is_empty() {
+    let candidates = if !nssa_files.is_empty() {
+        nssa_files
+    } else {
+        nfd1_files
+    };
+
+    if candidates.is_empty() {
         return Err(WorkflowError::fail(
             E_NCLI_USAGE,
             format!(
-                "no `.nssa` kernel found in `{}`; pass `<FILE.nssa>` explicitly",
+                "no `.nssa` or `.nfd1` kernel found in `{}`; pass `<FILE.nssa|FILE.nfd1>` explicitly",
                 project_dir.display()
             ),
         ));
     }
-    if nssa_files.len() > 1 {
+    if candidates.len() > 1 {
         return Err(WorkflowError::fail(
             E_NCLI_USAGE,
             format!(
-                "multiple `.nssa` kernels found in `{}`; specify one explicitly",
+                "multiple `.nssa`/`.nfd1` kernels found in `{}`; specify one explicitly",
                 project_dir.display()
             ),
         ));
     }
     let dossier = dossier_files.into_iter().next();
-    Ok((nssa_files[0].clone(), dossier))
+    Ok((candidates[0].clone(), dossier))
 }
 
 /// Evaluates the fail-closed `spec_verified` admission gate (`r[NCLI-DEFAULT-01]`).
@@ -2304,6 +2321,105 @@ fn inspect_npkg_embedded_depth(metadata_json: &[u8]) -> (VerificationDepth, Opti
     (depth, spec_id)
 }
 
+struct LoadedBuildInput {
+    input_kind: DagInputKind,
+    dag_root_digest: Option<String>,
+    raw_bytes: Vec<u8>,
+    parsed: ParsedNssaViewModel,
+}
+
+fn load_workflow_build_input(
+    resolved_input: &Path,
+    force_nfd1: bool,
+) -> Result<LoadedBuildInput, WorkflowError> {
+    let max_read = MAX_NSSA_FILE_BYTES.max(MAX_FLAT_DAG_BYTES as u64);
+    let raw_bytes = read_regular_file_nofollow(resolved_input, max_read)?;
+    let has_nfd1_ext = resolved_input
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("nfd1"));
+    let has_nfd1_magic = raw_bytes.starts_with(FLAT_DAG_WIRE_MAGIC);
+
+    if force_nfd1 || has_nfd1_ext || has_nfd1_magic {
+        let arena = FlatDagArena::decode_nfd1(&raw_bytes).map_err(|e| {
+            WorkflowError::fail(
+                E_NCLI_INVALID_ARTIFACT,
+                format!(
+                    "invalid .nfd1 `{}` ({}): {}",
+                    resolved_input.display(),
+                    e.code,
+                    e.message
+                ),
+            )
+        })?;
+        let dag_root_digest = arena.root_digest().to_hex().as_str().to_string();
+        let prog = arena.to_store_world_prog().map_err(|e| {
+            WorkflowError::fail(
+                E_NCLI_INVALID_ARTIFACT,
+                format!(
+                    "non-program .nfd1 `{}` ({}): {}",
+                    resolved_input.display(),
+                    e.code,
+                    e.message
+                ),
+            )
+        })?;
+        let nssa_src =
+            render_store_world_prog_as_nssa(&prog, DEFAULT_NFD1_VIEW_FN_NAME).map_err(|e| {
+                WorkflowError::fail(
+                    E_NCLI_INVALID_ARTIFACT,
+                    format!(
+                        "failed projecting .nfd1 `{}` to canonical .nssa: {e}",
+                        resolved_input.display()
+                    ),
+                )
+            })?;
+        let parsed = parse_nssa_for_view(&nssa_src).map_err(|e| {
+            WorkflowError::fail(
+                E_NCLI_INVALID_ARTIFACT,
+                format!(
+                    "projected .nssa from `{}` failed view parse: {}",
+                    resolved_input.display(),
+                    e.message
+                ),
+            )
+        })?;
+        Ok(LoadedBuildInput {
+            input_kind: DagInputKind::Nfd1,
+            dag_root_digest: Some(dag_root_digest),
+            raw_bytes,
+            parsed,
+        })
+    } else {
+        if raw_bytes.len() as u64 > MAX_NSSA_FILE_BYTES {
+            return Err(WorkflowError::fail(
+                E_NCLI_IO,
+                format!(
+                    "`{}` exceeds {} byte cap ({} bytes)",
+                    resolved_input.display(),
+                    MAX_NSSA_FILE_BYTES,
+                    raw_bytes.len()
+                ),
+            ));
+        }
+        let nssa_src = std::str::from_utf8(&raw_bytes).map_err(|e| {
+            WorkflowError::fail(
+                E_NCLI_INVALID_NSSA,
+                format!("`.nssa` file is not valid UTF-8: {e}"),
+            )
+        })?;
+        // Strictly rejects non-.nssa inputs (including rendered Rust/C views from `noble view`).
+        let parsed = parse_nssa_for_view(nssa_src)
+            .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_NSSA, e.message))?;
+        Ok(LoadedBuildInput {
+            input_kind: DagInputKind::Nssa,
+            dag_root_digest: None,
+            raw_bytes,
+            parsed,
+        })
+    }
+}
+
 /// Executes `noble build` unified workflow with 4-layer identity + `.noble-cache/` early cutoff.
 pub fn cmd_workflow_build(
     args: &[String],
@@ -2311,6 +2427,7 @@ pub fn cmd_workflow_build(
 ) -> Result<(), WorkflowError> {
     let started = Instant::now();
     let mut nssa_path: Option<PathBuf> = None;
+    let mut force_nfd1 = false;
     let mut project_dir: Option<PathBuf> = None;
     let mut dossier_path: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
@@ -2327,7 +2444,7 @@ pub fn cmd_workflow_build(
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: noble build [<FILE.nssa>] [--project <DIR>] [--dossier <JSON>] [--cache-dir <DIR>] [--npkg <PATH>] [--nld1 <PATH>] [--evidence <JSON>] [--target-isa <ISA>] [--stack-bound <BYTES>] [--verifier-closure <HEX>] [--json]"
+                    "usage: noble build [<FILE.nssa|FILE.nfd1>] [--nssa <PATH> | --nfd1 <PATH>] [--project <DIR>] [--dossier <JSON>] [--cache-dir <DIR>] [--npkg <PATH>] [--nld1 <PATH>] [--evidence <JSON>] [--target-isa <ISA>] [--stack-bound <BYTES>] [--verifier-closure <HEX>] [--json]"
                 );
                 return Ok(());
             }
@@ -2336,7 +2453,21 @@ pub fn cmd_workflow_build(
                 i += 1;
             }
             "--nssa" => {
+                if nssa_path.is_some() {
+                    return Err(WorkflowError::usage(
+                        "duplicate input path for `noble build`",
+                    ));
+                }
                 nssa_path = Some(PathBuf::from(next_arg(args, &mut i, "--nssa")?));
+            }
+            "--nfd1" => {
+                if nssa_path.is_some() {
+                    return Err(WorkflowError::usage(
+                        "duplicate input path for `noble build`",
+                    ));
+                }
+                nssa_path = Some(PathBuf::from(next_arg(args, &mut i, "--nfd1")?));
+                force_nfd1 = true;
             }
             "--project" => {
                 project_dir = Some(PathBuf::from(next_arg(args, &mut i, "--project")?));
@@ -2369,7 +2500,16 @@ pub fn cmd_workflow_build(
                 verifier_closure = Some(next_arg(args, &mut i, "--verifier-closure")?);
             }
             other => {
-                if let Some(v) = other.strip_prefix("--cache-dir=") {
+                if let Some(v) = other.strip_prefix("--nfd1=") {
+                    if nssa_path.is_some() {
+                        return Err(WorkflowError::usage(
+                            "duplicate input path for `noble build`",
+                        ));
+                    }
+                    nssa_path = Some(PathBuf::from(v));
+                    force_nfd1 = true;
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--cache-dir=") {
                     cache_dir = Some(PathBuf::from(v));
                     i += 1;
                 } else if let Some(v) = other.strip_prefix("--dossier=") {
@@ -2426,16 +2566,13 @@ pub fn cmd_workflow_build(
         }
     };
 
-    let nssa_bytes = read_regular_file_nofollow(&resolved_nssa, MAX_NSSA_FILE_BYTES)?;
-    let nssa_src = String::from_utf8(nssa_bytes).map_err(|e| {
-        WorkflowError::fail(
-            E_NCLI_INVALID_NSSA,
-            format!("`.nssa` file is not valid UTF-8: {e}"),
-        )
-    })?;
-    // Strictly rejects non-.nssa inputs (including rendered Rust/C views from `noble view`).
-    let parsed = parse_nssa_for_view(&nssa_src)
-        .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_NSSA, e.message))?;
+    let loaded_input = load_workflow_build_input(&resolved_nssa, force_nfd1)?;
+    let LoadedBuildInput {
+        input_kind,
+        dag_root_digest,
+        raw_bytes: input_raw_bytes,
+        parsed,
+    } = loaded_input;
 
     let dossier_spec_id = match discovered_dossier.as_deref() {
         Some(dp) => Some(extract_dossier_spec_id(dp)?),
@@ -2498,7 +2635,7 @@ pub fn cmd_workflow_build(
 
     let artifact_slice: &[u8] = match npkg_bytes.as_deref() {
         Some(b) => b,
-        None => nssa_src.as_bytes(),
+        None => &input_raw_bytes,
     };
     let text_bytes: &[u8] = match npkg_bytes.as_deref() {
         Some(b) if b.starts_with(&NPKG_MAGIC_V3_BYTES) => {
@@ -2612,6 +2749,8 @@ pub fn cmd_workflow_build(
                 "trust_role": "untrusted_cli_coordinator",
                 "receipt_minted": false,
                 "admitted": false,
+                "input_kind": input_kind.as_str(),
+                "dag_root_digest": dag_root_digest,
                 "nssa_path": resolved_nssa.display().to_string(),
                 "dossier_path": discovered_dossier.as_ref().map(|p| p.display().to_string()),
                 "fn_name": parsed.fn_name,
@@ -2642,6 +2781,10 @@ pub fn cmd_workflow_build(
                 parsed.fn_name
             );
             println!("  trust_role          : untrusted_cli_coordinator (receipt_minted=false)");
+            println!("  input_kind          : {}", input_kind.as_str());
+            if let Some(ref root_hex) = dag_root_digest {
+                println!("  dag_root_digest     : {root_hex}");
+            }
             println!("  spec_id             : {}", stored_record.identity.spec_id);
             println!(
                 "  contract_id         : {}",
