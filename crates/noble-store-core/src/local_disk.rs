@@ -26,9 +26,10 @@ use crate::core::{
 };
 use crate::fs_slot::{
     atomic_write_via_nofollow_temp, is_pid_alive, next_atomic_write_seq, parse_tmp_pid,
-    persist_verified_slot_to_dir, read_regular_file_nofollow, reject_if_symlink,
-    reject_symlink_in_path, resolve_out_dir_path, verify_existing_dir_no_symlinks,
-    write_new_nofollow_temp_mode, AtomicFsSlotTable, ReadRegularFileError,
+    persist_verified_slot_to_dir, read_regular_file_nofollow,
+    read_regular_file_nofollow_if_present, reject_if_symlink, reject_symlink_in_path,
+    resolve_out_dir_path, verify_existing_dir_no_symlinks, write_new_nofollow_temp_mode,
+    AtomicFsSlotTable, ReadRegularFileError,
 };
 use crate::storage_port::{
     check_bundle_max_bytes, verify_blob_digest, verify_frozen_contract_unchanged,
@@ -145,7 +146,6 @@ pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), CoreE
             resolved.display()
         ))
     })?;
-    let verified_parent = ensure_hardened_dir(parent)?;
     let file_name = resolved
         .file_name()
         .ok_or_else(|| {
@@ -154,9 +154,15 @@ pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), CoreE
                 resolved.display()
             ))
         })?
-        .to_string_lossy()
-        .into_owned();
-    let dest = verified_parent.join(&file_name);
+        .to_str()
+        .ok_or_else(|| {
+            CoreError::Transport(format!(
+                "target path `{}` has non-UTF-8 file name (rejected fail-closed)",
+                resolved.display()
+            ))
+        })?;
+    let verified_parent = ensure_hardened_dir(parent)?;
+    let dest = verified_parent.join(file_name);
     reject_symlink_dest(&dest)?;
     let seq = next_atomic_write_seq();
     let tmp_path = verified_parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
@@ -359,6 +365,34 @@ impl DiskBlobStore {
         Ok(hashes)
     }
 
+    /// Read and digest-verify a persisted blob if present on disk.
+    ///
+    /// Uses a single `O_NOFOLLOW | O_NONBLOCK` open (`read_regular_file_nofollow_if_present`)
+    /// so missing blobs return `Ok(None)` without any pre-stat TOCTOU race or locale-dependent
+    /// error-message string matching.
+    pub fn get_blob_if_present(
+        &self,
+        hash: &BundleHash,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        verify_existing_dir_no_symlinks(&self.blobs_dir)?;
+        let capped = max_bytes.min(MAX_BUNDLE_BYTES);
+        let path = self.blob_path(hash);
+        let Some(bytes) = read_regular_file_nofollow_if_present(&path, capped)
+            .map_err(|e| map_read_err(&path, e))?
+        else {
+            return Ok(None);
+        };
+        let actual = BundleHash::of_bytes(&bytes);
+        if &actual != hash {
+            return Err(CoreError::BundleHashMismatch {
+                expected: hash.to_hex(),
+                actual: actual.to_hex(),
+            });
+        }
+        Ok(Some(bytes))
+    }
+
     fn count_blobs(&self) -> Result<usize, CoreError> {
         let mut count = 0usize;
         let read_dir = fs::read_dir(&self.blobs_dir).map_err(|e| {
@@ -424,19 +458,12 @@ impl BlobStorePort for DiskBlobStore {
     }
 
     fn get_blob(&self, hash: &BundleHash, max_bytes: usize) -> Result<Vec<u8>, CoreError> {
-        verify_existing_dir_no_symlinks(&self.blobs_dir)?;
-        let capped = max_bytes.min(MAX_BUNDLE_BYTES);
-        let path = self.blob_path(hash);
-        let bytes =
-            read_regular_file_nofollow(&path, capped).map_err(|e| map_read_err(&path, e))?;
-        let actual = BundleHash::of_bytes(&bytes);
-        if &actual != hash {
-            return Err(CoreError::BundleHashMismatch {
-                expected: hash.to_hex(),
-                actual: actual.to_hex(),
-            });
-        }
-        Ok(bytes)
+        self.get_blob_if_present(hash, max_bytes)?.ok_or_else(|| {
+            CoreError::Transport(format!(
+                "failed reading regular file `{}`",
+                self.blob_path(hash).display()
+            ))
+        })
     }
 }
 
@@ -1108,29 +1135,18 @@ impl SlotStoragePort for LocalOfflineStore {
 
     fn get_blob(&self, digest: &Blake3Hex32) -> Result<Option<Vec<u8>>, StoreError> {
         let hash = BundleHash::from_digest(digest.clone());
-        verify_existing_dir_no_symlinks(self.blobs.blobs_dir())?;
-        let path = self.blobs.blob_path(&hash);
-        match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(
-                    CoreError::Transport(format!("stat blob `{}`: {e}", path.display())).into(),
-                );
-            }
-            Ok(meta) => reject_if_symlink(&meta, &path, "at blob path")?,
-        }
-        match self.blobs.get_blob(&hash, MAX_BUNDLE_BYTES) {
-            Ok(bytes) => {
+        match self.blobs.get_blob_if_present(&hash, MAX_BUNDLE_BYTES) {
+            Ok(Some(bytes)) => {
                 verify_blob_digest(digest, &bytes)?;
                 Ok(Some(bytes))
             }
+            Ok(None) => Ok(None),
             Err(CoreError::BundleHashMismatch { expected, actual }) => {
                 Err(StoreError::BlobDigestMismatch {
                     expected: Blake3Hex32::parse_hex(&expected)?,
                     actual: Blake3Hex32::parse_hex(&actual)?,
                 })
             }
-            Err(CoreError::Transport(msg)) if msg.contains("No such file or directory") => Ok(None),
             Err(err) => Err(err.into()),
         }
     }

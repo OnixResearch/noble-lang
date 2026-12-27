@@ -175,7 +175,12 @@ impl DagNodeId {
     }
 }
 
-/// Unforgeable private-field 32-byte BLAKE3 structural digest of a [`FlatDagNode`].
+/// Validated canonical 32-byte BLAKE3 structural digest of a [`FlatDagNode`].
+///
+/// Unlike sealed authorization witnesses ([`FlatDagArena`], `StoredFlatDagReceipt`), a
+/// `DagDigest` may be parsed from canonical 64-character lowercase hex via
+/// [`DagDigest::parse_hex`] for lookup keys and integrity comparisons, while keeping its raw
+/// bytes private to prevent arbitrary struct-literal construction.
 ///
 /// ```compile_fail,E0451
 /// use noble_verify_ext::flat_ssa_dag::DagDigest;
@@ -373,6 +378,14 @@ pub enum FlatDagNode {
         sw_callees: Vec<DagNodeId>,
         sw_imports: Vec<DagNodeId>,
     },
+}
+
+impl FlatDagNode {
+    /// Returns the canonical variant name of this flat DAG node.
+    #[must_use]
+    pub const fn variant_name(&self) -> &'static str {
+        node_sort_and_name(self).1
+    }
 }
 
 /// Losslessly reconstructed alpha-canonical StoreWorld SSA program lifted from [`FlatDagArena`].
@@ -2268,94 +2281,98 @@ enum NodeSort {
 }
 
 const fn node_sort(node: &FlatDagNode) -> NodeSort {
+    node_sort_and_name(node).0
+}
+
+const fn node_sort_and_name(node: &FlatDagNode) -> (NodeSort, &'static str) {
     match node {
-        FlatDagNode::ExprDeBruijn(_)
-        | FlatDagNode::ExprImm(_)
-        | FlatDagNode::ExprVar(_)
-        | FlatDagNode::ExprFieldRef { base: _, field: _ }
-        | FlatDagNode::ExprBinOp {
+        FlatDagNode::ExprDeBruijn(_) => (NodeSort::Expr, "ExprDeBruijn"),
+        FlatDagNode::ExprImm(_) => (NodeSort::Expr, "ExprImm"),
+        FlatDagNode::ExprVar(_) => (NodeSort::Expr, "ExprVar"),
+        FlatDagNode::ExprFieldRef { base: _, field: _ } => (NodeSort::Expr, "ExprFieldRef"),
+        FlatDagNode::ExprBinOp {
             op: _,
             lhs: _,
             rhs: _,
-        }
-        | FlatDagNode::ExprBitNot(_) => NodeSort::Expr,
-        FlatDagNode::PredBool(_)
-        | FlatDagNode::PredCmp {
+        } => (NodeSort::Expr, "ExprBinOp"),
+        FlatDagNode::ExprBitNot(_) => (NodeSort::Expr, "ExprBitNot"),
+        FlatDagNode::PredBool(_) => (NodeSort::Pred, "PredBool"),
+        FlatDagNode::PredCmp {
             op: _,
             lhs: _,
             rhs: _,
-        }
-        | FlatDagNode::PredNot(_)
-        | FlatDagNode::PredAnd(_)
-        | FlatDagNode::PredOr(_) => NodeSort::Pred,
+        } => (NodeSort::Pred, "PredCmp"),
+        FlatDagNode::PredNot(_) => (NodeSort::Pred, "PredNot"),
+        FlatDagNode::PredAnd(_) => (NodeSort::Pred, "PredAnd"),
+        FlatDagNode::PredOr(_) => (NodeSort::Pred, "PredOr"),
         FlatDagNode::RefinedTypeRoot {
             base_prim: _,
             pred: _,
-        } => NodeSort::RefinedTypeRoot,
-        FlatDagNode::SwNop
-        | FlatDagNode::SwSetConst { dst: _, imm: _ }
-        | FlatDagNode::SwCopy { dst: _, src: _ }
-        | FlatDagNode::SwBinOp {
+        } => (NodeSort::RefinedTypeRoot, "RefinedTypeRoot"),
+        FlatDagNode::SwNop => (NodeSort::SwStmt, "SwNop"),
+        FlatDagNode::SwSetConst { dst: _, imm: _ } => (NodeSort::SwStmt, "SwSetConst"),
+        FlatDagNode::SwCopy { dst: _, src: _ } => (NodeSort::SwStmt, "SwCopy"),
+        FlatDagNode::SwBinOp {
             op: _,
             dst: _,
             lhs: _,
             rhs: _,
-        }
-        | FlatDagNode::SwLoad {
+        } => (NodeSort::SwStmt, "SwBinOp"),
+        FlatDagNode::SwLoad {
             rc: _,
             width: _,
             dst: _,
             base: _,
             idx: _,
-        }
-        | FlatDagNode::SwLoadBE {
+        } => (NodeSort::SwStmt, "SwLoad"),
+        FlatDagNode::SwLoadBE {
             rc: _,
             width: _,
             dst: _,
             base: _,
             idx: _,
-        }
-        | FlatDagNode::SwStore {
-            rc: _,
-            width: _,
-            base: _,
-            idx: _,
-            val: _,
-        }
-        | FlatDagNode::SwStoreBE {
+        } => (NodeSort::SwStmt, "SwLoadBE"),
+        FlatDagNode::SwStore {
             rc: _,
             width: _,
             base: _,
             idx: _,
             val: _,
-        }
-        | FlatDagNode::SwCall {
+        } => (NodeSort::SwStmt, "SwStore"),
+        FlatDagNode::SwStoreBE {
+            rc: _,
+            width: _,
+            base: _,
+            idx: _,
+            val: _,
+        } => (NodeSort::SwStmt, "SwStoreBE"),
+        FlatDagNode::SwCall {
             dst: _,
             callee_idx: _,
             callee_hash: _,
             args: _,
-        }
-        | FlatDagNode::SwCallSW {
+        } => (NodeSort::SwStmt, "SwCall"),
+        FlatDagNode::SwCallSW {
             dst: _,
             callee_idx: _,
             callee_hash: _,
             args: _,
-        }
-        | FlatDagNode::SwIfNz {
+        } => (NodeSort::SwStmt, "SwCallSW"),
+        FlatDagNode::SwIfNz {
             cond: _,
             then_body: _,
             else_body: _,
-        }
-        | FlatDagNode::SwForLoop {
+        } => (NodeSort::SwStmt, "SwIfNz"),
+        FlatDagNode::SwForLoop {
             count_slot: _,
             iter_slot: _,
             body: _,
-        }
-        | FlatDagNode::SwBreakIf { cond_slot: _ }
-        | FlatDagNode::SwPair {
+        } => (NodeSort::SwStmt, "SwForLoop"),
+        FlatDagNode::SwBreakIf { cond_slot: _ } => (NodeSort::SwStmt, "SwBreakIf"),
+        FlatDagNode::SwPair {
             first: _,
             second: _,
-        } => NodeSort::SwStmt,
+        } => (NodeSort::SwStmt, "SwPair"),
         FlatDagNode::SwEntryPre {
             readable_const: _,
             writable_const: _,
@@ -2363,7 +2380,7 @@ const fn node_sort(node: &FlatDagNode) -> NodeSort {
             writable_tables: _,
             arg_bounds: _,
             has_world_token: _,
-        } => NodeSort::SwEntryPre,
+        } => (NodeSort::SwEntryPre, "SwEntryPre"),
         FlatDagNode::SwBuiltinCallee {
             callee_idx: _,
             arity: _,
@@ -2371,7 +2388,7 @@ const fn node_sort(node: &FlatDagNode) -> NodeSort {
             builtin_kind: _,
             ssa_blake3: _,
             raw_text_blake3: _,
-        } => NodeSort::SwBuiltinCallee,
+        } => (NodeSort::SwBuiltinCallee, "SwBuiltinCallee"),
         FlatDagNode::SwCallee {
             callee_idx: _,
             depth: _,
@@ -2380,7 +2397,7 @@ const fn node_sort(node: &FlatDagNode) -> NodeSort {
             ssa_blake3: _,
             raw_text_blake3: _,
             entry_pre: _,
-        } => NodeSort::SwCallee,
+        } => (NodeSort::SwCallee, "SwCallee"),
         FlatDagNode::SwImport {
             callee_idx: _,
             depth: _,
@@ -2388,7 +2405,7 @@ const fn node_sort(node: &FlatDagNode) -> NodeSort {
             static_stack_bytes: _,
             import_id: _,
             entry_pre: _,
-        } => NodeSort::SwImport,
+        } => (NodeSort::SwImport, "SwImport"),
         FlatDagNode::StoreWorldProgRoot {
             arity: _,
             num_slots: _,
@@ -2399,7 +2416,7 @@ const fn node_sort(node: &FlatDagNode) -> NodeSort {
             callees: _,
             sw_callees: _,
             sw_imports: _,
-        } => NodeSort::StoreWorldProgRoot,
+        } => (NodeSort::StoreWorldProgRoot, "StoreWorldProgRoot"),
     }
 }
 

@@ -3,13 +3,12 @@
 //! `crates/noble-verified-cores/src/store_core.rs`.
 
 mod fs_slot_io_tests {
-    use std::fs;
     use noble_store_core::core::*;
-    use noble_store_core::fs_slot::*;
-        use noble_store_core::core::{
+    use noble_store_core::core::{
         AdmissionReceipt, CalleeBindingParams, CalleeBindingRecord, CertifiedCheckerMetadata,
         ImplBundle, ImplBundleParams, PeakStackBinding,
     };
+    use noble_store_core::fs_slot::*;
     use noble_verify_core::evidence::{
         AdapterSoundnessMeta, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
         EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities, ExecutionModel,
@@ -20,10 +19,12 @@ mod fs_slot_io_tests {
         AccountingRule, BoundExpr, InputDomain, ProvenBound, ResourceEvidence, ResourceUnit,
     };
     use std::collections::BTreeMap;
+    use std::fs;
 
     fn mint_test_slot(tag: u8) -> VerifiedImplSlot {
         let spec_id = SpecId::from_digest(Blake3Hex32::from_bytes([tag; 32]));
-        let contract_id = ContractId::from_digest(Blake3Hex32::from_bytes([tag.wrapping_add(1); 32]));
+        let contract_id =
+            ContractId::from_digest(Blake3Hex32::from_bytes([tag.wrapping_add(1); 32]));
         let abi_id = AbiId::from_digest(Blake3Hex32::from_bytes([tag.wrapping_add(2); 32]));
         let artifact_bytes = vec![0x90u8; 32];
         let bundle = ImplBundle::build(ImplBundleParams {
@@ -208,14 +209,14 @@ mod fs_slot_io_tests {
 }
 
 mod local_disk_io_tests {
-    use std::collections::BTreeMap;
-    use std::fs;
-    use std::path::PathBuf;
     use noble_store_core::core::*;
     use noble_store_core::fs_slot::*;
     use noble_store_core::local_disk::*;
     use noble_store_core::storage_port::*;
-        use std::sync::atomic::{AtomicU64, Ordering};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use noble_verify_core::evidence::{
         AdapterSoundnessMeta, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
@@ -248,11 +249,7 @@ mod local_disk_io_tests {
         dir
     }
 
-    fn mint_disk_receipt(
-        bundle: &ImplBundle,
-        steps: u64,
-        stack_bytes: u64,
-    ) -> AdmissionReceipt {
+    fn mint_disk_receipt(bundle: &ImplBundle, steps: u64, stack_bytes: u64) -> AdmissionReceipt {
         let checker = *blake3::hash(b"disk-slot-port-checker/v1").as_bytes();
         let policy = ConsumerAdmissionPolicy::strict(checker).expect("strict policy");
         let const_dom = InputDomain::new("const", BTreeMap::new()).expect("domain");
@@ -279,7 +276,8 @@ mod local_disk_io_tests {
         };
         let spec_bytes = *bundle.spec_id().as_digest().as_bytes();
         let art_bytes = *bundle.artifact_blake3().as_bytes();
-        let stmt = *blake3::hash(&[spec_bytes.as_slice(), art_bytes.as_slice()].concat()).as_bytes();
+        let stmt =
+            *blake3::hash(&[spec_bytes.as_slice(), art_bytes.as_slice()].concat()).as_bytes();
         let auth = policy.mint_verified_authority(stmt).expect("authority");
         let ev = ResearchEvidence::new(
             EvidenceIdentities {
@@ -379,9 +377,13 @@ mod local_disk_io_tests {
         policy.required_leakage_policy = Some(LeakagePolicyKind::ConstantTimeFullMicroarchFence);
 
         let mut controller = ZeroTrustSlotController::with_default_layout(store, policy);
-        controller.freeze_contract(&contract).expect("freeze contract on disk");
+        controller
+            .freeze_contract(&contract)
+            .expect("freeze contract on disk");
         assert_eq!(
-            controller.get_contract(&contract_id).expect("read frozen contract"),
+            controller
+                .get_contract(&contract_id)
+                .expect("read frozen contract"),
             Some(contract)
         );
 
@@ -398,7 +400,10 @@ mod local_disk_io_tests {
                 actual: _,
             }
         ));
-        assert_eq!(controller.load_blob(&blob_digest).expect("not stored"), None);
+        assert_eq!(
+            controller.load_blob(&blob_digest).expect("not stored"),
+            None
+        );
 
         // Admit impl_v1 (100 steps) then hot-swap to impl_v2 (40 steps).
         let v1_bundle = ImplBundle::build(ImplBundleParams {
@@ -501,8 +506,9 @@ mod local_disk_io_tests {
             )),
         };
 
-        let mut store = LocalOfflineStore::open_with_slot_layout(root.clone(), strict_layout.clone())
-            .expect("open local store with strict slot layout");
+        let mut store =
+            LocalOfflineStore::open_with_slot_layout(root.clone(), strict_layout.clone())
+                .expect("open local store with strict slot layout");
         assert_eq!(store.slot_layout(), &strict_layout);
 
         // 1) Oversized slot (> image_capacity_bytes = 32) rejected fail-closed by commit_slot_atomic.
@@ -518,8 +524,8 @@ mod local_disk_io_tests {
         })
         .expect("oversized bundle");
         let oversized_rcpt = mint_disk_receipt(&oversized_bundle, 50, 64);
-        let oversized_slot =
-            VerifiedImplSlot::admit(oversized_bundle, oversized_rcpt, None).expect("admit oversized");
+        let oversized_slot = VerifiedImplSlot::admit(oversized_bundle, oversized_rcpt, None)
+            .expect("admit oversized");
         let err_cap = store
             .commit_slot_atomic(oversized_slot)
             .expect_err("oversized slot must fail closed against configured slot_layout");
@@ -586,8 +592,9 @@ mod local_disk_io_tests {
         })
         .expect("valid bundle");
         let valid_rcpt = mint_disk_receipt(&valid_bundle, 40, 64);
-        let reference_slot = VerifiedImplSlot::admit(valid_bundle.clone(), valid_rcpt.clone(), None)
-            .expect("reference slot");
+        let reference_slot =
+            VerifiedImplSlot::admit(valid_bundle.clone(), valid_rcpt.clone(), None)
+                .expect("reference slot");
         let permissive_receipt = validate_and_bind_linked_layout(
             &reference_slot,
             &LinkedLayoutSpec::default_for_offline_slot(),
@@ -638,5 +645,176 @@ mod local_disk_io_tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_offline_store_get_blob_typed_not_found_and_no_substring_misclassification() {
+        let root = temp_store_dir("No such file or directory-p2-4");
+        let mut store = LocalOfflineStore::open(root.clone()).expect("open tricky-named store");
+
+        // 1. Missing blob returns Ok(None) cleanly via single O_NOFOLLOW open.
+        let missing_digest = Blake3Hex32::of_bytes(b"definitely-absent-blob");
+        assert_eq!(
+            store
+                .get_blob(&missing_digest)
+                .expect("missing blob is Ok(None)"),
+            None
+        );
+
+        // 2. Stored blob round-trips cleanly.
+        let valid_bytes = b"valid-blob-payload-p2-4".to_vec();
+        let valid_digest = Blake3Hex32::of_bytes(&valid_bytes);
+        store
+            .put_blob_verified(&valid_digest, &valid_bytes)
+            .expect("put valid blob");
+        assert_eq!(
+            store.get_blob(&valid_digest).expect("get valid blob"),
+            Some(valid_bytes)
+        );
+
+        // 3. Tampered/corrupt blob fails closed with BlobDigestMismatch (not Ok(None)).
+        let valid_path = store
+            .blobs()
+            .blob_path(&BundleHash::from_digest(valid_digest.clone()));
+        fs::write(&valid_path, b"corrupted-payload-bytes").expect("tamper blob");
+        let err_corrupt = store
+            .get_blob(&valid_digest)
+            .expect_err("corrupt blob must fail closed");
+        assert!(matches!(
+            err_corrupt,
+            StoreError::BlobDigestMismatch {
+                expected: _,
+                actual: _,
+            }
+        ));
+
+        // 4. Oversized blob fails closed with Transport even when path contains "No such file or directory".
+        let oversized_digest = Blake3Hex32::of_bytes(b"oversized-blob-key");
+        let oversized_path = store
+            .blobs()
+            .blob_path(&BundleHash::from_digest(oversized_digest.clone()));
+        fs::write(&oversized_path, vec![0x42u8; MAX_BUNDLE_BYTES + 1]).expect("write oversized");
+        let err_oversized = store
+            .get_blob(&oversized_digest)
+            .expect_err("oversized blob must fail closed, never Ok(None)");
+        match err_oversized {
+            StoreError::Core(CoreError::Transport(msg)) => {
+                assert!(
+                    msg.contains("No such file or directory"),
+                    "expected tricky root path in error message: {msg}"
+                );
+            }
+            other => panic!("expected CoreError::Transport for oversized blob, got {other:?}"),
+        }
+
+        // 5. Non-regular directory at blob path fails closed (never Ok(None)).
+        let dir_digest = Blake3Hex32::of_bytes(b"dir-at-blob-path-key");
+        let dir_blob_path = store
+            .blobs()
+            .blob_path(&BundleHash::from_digest(dir_digest.clone()));
+        fs::create_dir(&dir_blob_path).expect("create dir at blob path");
+        let err_dir = store
+            .get_blob(&dir_digest)
+            .expect_err("directory at blob path must fail closed, never Ok(None)");
+        match err_dir {
+            StoreError::Core(CoreError::Transport(msg)) => {
+                assert!(
+                    msg.contains("No such file or directory"),
+                    "expected tricky root path in error message: {msg}"
+                );
+            }
+            other => panic!("expected CoreError::Transport for dir blob, got {other:?}"),
+        }
+
+        // 6. On Unix, symlinked blob (both live target and dangling) fails closed with ELOOP, never Ok(None).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let target_file = root.join("external-target.bin");
+            fs::write(&target_file, b"symlink-target-bytes").expect("write target");
+
+            let sym_digest = Blake3Hex32::of_bytes(b"symlink-blob-key");
+            let sym_path = store
+                .blobs()
+                .blob_path(&BundleHash::from_digest(sym_digest.clone()));
+            symlink(&target_file, &sym_path).expect("create live symlink");
+            let err_sym = store
+                .get_blob(&sym_digest)
+                .expect_err("live symlink blob must fail closed, never Ok(None)");
+            match err_sym {
+                StoreError::Core(CoreError::Transport(msg)) => {
+                    assert!(msg.contains("ELOOP"), "expected ELOOP in error: {msg}");
+                    assert!(
+                        msg.contains("No such file or directory"),
+                        "expected tricky root path in error: {msg}"
+                    );
+                }
+                other => {
+                    panic!("expected CoreError::Transport(ELOOP) for live symlink, got {other:?}")
+                }
+            }
+
+            let dangling_digest = Blake3Hex32::of_bytes(b"dangling-symlink-blob-key");
+            let dangling_path = store
+                .blobs()
+                .blob_path(&BundleHash::from_digest(dangling_digest.clone()));
+            symlink(root.join("missing-target.bin"), &dangling_path)
+                .expect("create dangling symlink");
+            let err_dangling = store
+                .get_blob(&dangling_digest)
+                .expect_err("dangling symlink blob must fail closed with ELOOP, never Ok(None)");
+            match err_dangling {
+                StoreError::Core(CoreError::Transport(msg)) => {
+                    assert!(msg.contains("ELOOP"), "expected ELOOP in error: {msg}");
+                }
+                other => {
+                    panic!(
+                        "expected CoreError::Transport(ELOOP) for dangling symlink, got {other:?}"
+                    )
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_nofollow_rejects_non_utf8_basename_without_fffd() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = temp_store_dir("non-utf8-basename-p2-5");
+        let bad_name = OsString::from_vec(vec![b'x', 0xff]);
+        let bad_path = dir.join(&bad_name);
+
+        let err = write_file_atomic_nofollow(&bad_path, b"must-not-be-written")
+            .expect_err("non-UTF-8 basename must fail closed");
+        match err {
+            CoreError::Transport(msg) => {
+                assert!(
+                    msg.contains("non-UTF-8"),
+                    "expected non-UTF-8 rejection error, got: {msg}"
+                );
+            }
+            other => panic!("expected CoreError::Transport for non-UTF-8 filename, got {other:?}"),
+        }
+
+        assert!(
+            !dir.join("x\u{fffd}").exists(),
+            "must NOT silently create U+FFFD-rewritten file"
+        );
+        assert!(!bad_path.exists(), "must NOT create raw non-UTF-8 file");
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect dir entries");
+        assert!(
+            entries.is_empty(),
+            "expected zero files or temp files created on non-UTF-8 rejection, found: {entries:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -384,26 +384,32 @@ fn is_eloop_error(err: &std::io::Error) -> bool {
     }
 }
 
-pub fn read_regular_file_nofollow(
+/// Read a regular non-symlink file bounded by `max_bytes`, returning `Ok(None)` when `open`
+/// fails with [`std::io::ErrorKind::NotFound`].
+///
+/// Always checks `ELOOP` before `NotFound` so dangling symlinks are rejected as
+/// [`ReadRegularFileError::SymlinkAttack`] rather than misclassified as absent.
+pub fn read_regular_file_nofollow_if_present(
     path: &Path,
     max_bytes: usize,
-) -> Result<Vec<u8>, ReadRegularFileError> {
+) -> Result<Option<Vec<u8>>, ReadRegularFileError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
     }
-    let file = opts.open(path).map_err(|e| {
-        if is_eloop_error(&e) {
-            ReadRegularFileError::SymlinkAttack(format!(
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(e) if is_eloop_error(&e) => {
+            return Err(ReadRegularFileError::SymlinkAttack(format!(
                 "symlink attack (ELOOP) on open `{}` with O_NOFOLLOW: {e}",
                 path.display()
-            ))
-        } else {
-            ReadRegularFileError::Other
+            )));
         }
-    })?;
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ReadRegularFileError::Other),
+    };
     let meta = file.metadata().map_err(|_| ReadRegularFileError::Other)?;
     if !meta.is_file() {
         return Err(ReadRegularFileError::Other);
@@ -416,7 +422,17 @@ pub fn read_regular_file_nofollow(
     if bytes.len() > max_bytes {
         return Err(ReadRegularFileError::Other);
     }
-    Ok(bytes)
+    Ok(Some(bytes))
+}
+
+pub fn read_regular_file_nofollow(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReadRegularFileError> {
+    match read_regular_file_nofollow_if_present(path, max_bytes)? {
+        Some(bytes) => Ok(bytes),
+        None => Err(ReadRegularFileError::Other),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
