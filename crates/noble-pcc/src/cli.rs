@@ -608,3 +608,28 @@ pub fn try_dispatch_pcc_cli<P: HostIoPort>(io: &P, args: &[String]) -> Option<i3
         Sub::Unknown => None,
     }
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn dispatch_pcc_cli<P: HostIoPort>(io: &P, args: &[String]) -> i32 {
+    let usage = "noble-pcc 0.1.0 — Trusted Noble SSA Proof-Carrying Code Consumer\n\n\
+Subcommands:\n  verify-static-pvh-entry  verify-lms-envelope  \
+boundary-audit  check-claim-registry\n";
+    if args.len() == 2 {
+        let sub = args[1].as_str();
+        if sub == "--version" {
+            io.write_stdout("noble-pcc 0.1.0\n");
+            return 0;
+        }
+        if sub == "--help" || sub == "-h" {
+            io.write_stderr(usage);
+            return 0;
+        }
+    }
+    match try_dispatch_pcc_cli(io, args) {
+        Some(code) => code,
+        None => {
+            io.write_stderr(usage);
+            2
+        }
+    }
+}

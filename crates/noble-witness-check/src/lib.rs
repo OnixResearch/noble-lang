@@ -4,11 +4,11 @@
 extern crate alloc;
 
 pub mod bound;
+pub mod cli_dispatch;
 pub mod con_ron_backstop;
 pub mod npkg;
 pub mod npkg_v3;
 pub mod option_b;
-
 pub use bound::CertifiedExecutionBound;
 pub use noble_pcc::release::receipt::VerificationDepth as WitnessVerificationDepth;
 pub use npkg::*;

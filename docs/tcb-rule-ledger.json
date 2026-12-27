@@ -1183,7 +1183,7 @@
     },
     {
       "path": "crates/noble-witness-check/bin/main.rs",
-      "max_prod_loc": 105,
+      "max_prod_loc": 12,
       "tier": "witness_check_bedrock"
     },
     {

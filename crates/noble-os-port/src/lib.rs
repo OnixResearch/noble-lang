@@ -23,6 +23,16 @@ impl StdHostIoPort {
     }
 }
 
+fn join_opt<T>(h: &mut Option<thread::JoinHandle<T>>) {
+    if let Some(handle) = h.take() {
+        let _ = handle.join();
+    }
+}
+
+fn io_other(msg: &str) -> HostIoError {
+    HostIoError::new(HostIoErrorKind::Other, msg)
+}
+
 fn map_io_err(err: std::io::Error) -> HostIoError {
     let kind = match err.kind() {
         std::io::ErrorKind::NotFound => HostIoErrorKind::NotFound,
@@ -131,20 +141,18 @@ impl HostIoPort for StdHostIoPort {
             opts.mode(m);
         }
         let mut f = opts.open(path).map_err(map_io_err)?;
-        if let Err(e) = f.write_all(bytes) {
+        let res = f.write_all(bytes).and_then(|()| {
+            drop(f);
+            if let Some(m) = mode {
+                fs::set_permissions(path, fs::Permissions::from_mode(m))?;
+            }
+            Ok(())
+        });
+        if let Err(e) = res {
             if create_new {
                 let _ = fs::remove_file(path);
             }
             return Err(map_io_err(e));
-        }
-        drop(f);
-        if let Some(m) = mode {
-            if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(m)) {
-                if create_new {
-                    let _ = fs::remove_file(path);
-                }
-                return Err(map_io_err(e));
-            }
         }
         Ok(())
     }
@@ -273,11 +281,11 @@ impl HostIoPort for StdHostIoPort {
         let stdout_pipe = child
             .stdout
             .take()
-            .ok_or_else(|| HostIoError::new(HostIoErrorKind::Other, "stdout pipe missing"))?;
+            .ok_or_else(|| io_other("stdout pipe missing"))?;
         let stderr_pipe = child
             .stderr
             .take()
-            .ok_or_else(|| HostIoError::new(HostIoErrorKind::Other, "stderr pipe missing"))?;
+            .ok_or_else(|| io_other("stderr pipe missing"))?;
 
         let mut out_stream_h = None;
         let mut out_buf_h = None;
@@ -291,23 +299,6 @@ impl HostIoPort for StdHostIoPort {
             out_buf_h = Some(spawn_pipe_reader(stdout_pipe, spec.max_stdout_bytes));
         }
         let mut err_h = Some(spawn_pipe_reader(stderr_pipe, spec.max_stderr_bytes));
-        let join_all = |os: &mut Option<thread::JoinHandle<Result<u64, HostIoError>>>,
-                        ob: &mut Option<
-            thread::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>>,
-        >,
-                        eh: &mut Option<
-            thread::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>>,
-        >| {
-            if let Some(h) = os.take() {
-                let _ = h.join();
-            }
-            if let Some(h) = ob.take() {
-                let _ = h.join();
-            }
-            if let Some(h) = eh.take() {
-                let _ = h.join();
-            }
-        };
 
         let lim = spec.timeout_ms.max(1);
         let mut elapsed: u64 = 0;
@@ -321,7 +312,9 @@ impl HostIoPort for StdHostIoPort {
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    join_all(&mut out_stream_h, &mut out_buf_h, &mut err_h);
+                    join_opt(&mut out_stream_h);
+                    join_opt(&mut out_buf_h);
+                    join_opt(&mut err_h);
                     return Err(HostIoError::new(
                         HostIoErrorKind::Timeout,
                         format!("timeout {lim}ms"),
@@ -330,7 +323,9 @@ impl HostIoPort for StdHostIoPort {
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    join_all(&mut out_stream_h, &mut out_buf_h, &mut err_h);
+                    join_opt(&mut out_stream_h);
+                    join_opt(&mut out_buf_h);
+                    join_opt(&mut err_h);
                     return Err(map_io_err(e));
                 }
             }
@@ -338,12 +333,13 @@ impl HostIoPort for StdHostIoPort {
 
         let (stderr, err_trunc) = err_h
             .take()
-            .ok_or_else(|| HostIoError::new(HostIoErrorKind::Other, "stderr handle missing"))?
+            .ok_or_else(|| io_other("stderr handle missing"))?
             .join()
-            .map_err(|_| HostIoError::new(HostIoErrorKind::Other, "stderr thread panic"))?
+            .map_err(|_| io_other("stderr thread panic"))?
             .map_err(map_io_err)?;
         if err_trunc {
-            join_all(&mut out_stream_h, &mut out_buf_h, &mut err_h);
+            join_opt(&mut out_stream_h);
+            join_opt(&mut out_buf_h);
             return Err(HostIoError::new(
                 HostIoErrorKind::OutputTruncated,
                 "stderr truncated",
@@ -351,16 +347,14 @@ impl HostIoPort for StdHostIoPort {
         }
 
         let (stdout, stdout_file_bytes) = if let Some(h) = out_stream_h.take() {
-            let n = h
-                .join()
-                .map_err(|_| HostIoError::new(HostIoErrorKind::Other, "stream thread panic"))??;
+            let n = h.join().map_err(|_| io_other("stream thread panic"))??;
             (Vec::new(), n)
         } else {
             let (ob, otrunc) = out_buf_h
                 .take()
-                .ok_or_else(|| HostIoError::new(HostIoErrorKind::Other, "stdout handle missing"))?
+                .ok_or_else(|| io_other("stdout handle missing"))?
                 .join()
-                .map_err(|_| HostIoError::new(HostIoErrorKind::Other, "stdout thread panic"))?
+                .map_err(|_| io_other("stdout thread panic"))?
                 .map_err(map_io_err)?;
             if otrunc {
                 return Err(HostIoError::new(
