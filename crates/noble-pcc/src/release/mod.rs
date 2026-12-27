@@ -60,6 +60,37 @@ pub(crate) fn hex32(b: &[u8; 32]) -> String {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) trait FromJsonObj: Sized {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn decode_json_obj(
+        obj: crate::strict_json::DecodeObj<'_>,
+    ) -> Result<Self, crate::strict_json::DecodeObjError>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) fn parse_json_obj_denial<T: FromJsonObj>(
+    raw: &str,
+    codes: [&'static str; 3],
+    ctx: &str,
+) -> RRes<T> {
+    let map = match crate::strict_json::parse_strict_json_object(raw) {
+        Ok(m) => m,
+        Err(crate::strict_json::StrictJsonError::DuplicateKey(k)) => return Err(dn(codes[0], k)),
+        Err(crate::strict_json::StrictJsonError::NonObjectRoot) => {
+            return Err(dn(codes[2], "non-object".to_owned()))
+        }
+        Err(crate::strict_json::StrictJsonError::Syntax(m)) => return Err(dn(codes[2], m)),
+    };
+    match T::decode_json_obj(crate::strict_json::DecodeObj::new(&map)) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let (c, m) = crate::strict_json::map_decode_err(e, codes[0], codes[1], codes[2], ctx);
+            Err(ReleaseDenial::new(c, m))
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NobleSsaAstParser;
 

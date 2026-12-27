@@ -3,9 +3,7 @@ use super::{
     receipt::*, spec_manifest::VerifiedSpecProfileManifest, RRes,
 };
 use crate::{
-    strict_json::{
-        map_decode_err, parse_strict_json_object, DecodeObj, DecodeObjError, StrictJsonError,
-    },
+    strict_json::{DecodeObj, DecodeObjError},
     HashBuf,
 };
 use alloc::{borrow::ToOwned, string::String, vec::Vec};
@@ -975,23 +973,16 @@ impl VerifiedBoundaryLedger {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+impl super::FromJsonObj for BoundaryLedgerBody {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn decode_json_obj(obj: DecodeObj<'_>) -> Result<Self, DecodeObjError> {
+        Self::from_json_obj(obj)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn verify_boundary_ledger_json(raw: &str) -> RRes<VerifiedBoundaryLedger> {
-    let e1 = BOUNDARY_JSON_ERR_CODES[0];
-    let e2 = BOUNDARY_JSON_ERR_CODES[1];
-    let e3 = BOUNDARY_JSON_ERR_CODES[2];
-    let map = match parse_strict_json_object(raw) {
-        Ok(m) => m,
-        Err(StrictJsonError::DuplicateKey(k)) => return Err(dn(e1, k)),
-        Err(StrictJsonError::NonObjectRoot) => return Err(dn(e3, "non-object".to_owned())),
-        Err(StrictJsonError::Syntax(m)) => return Err(dn(e3, m)),
-    };
-    let body = match BoundaryLedgerBody::from_json_obj(DecodeObj::new(&map)) {
-        Ok(v) => v,
-        Err(e) => {
-            let (c, m) = map_decode_err(e, e1, e2, e3, "l");
-            return Err(ReleaseDenial::new(c, m));
-        }
-    };
+    let body: BoundaryLedgerBody = super::parse_json_obj_denial(raw, BOUNDARY_JSON_ERR_CODES, "l")?;
     let cmp = body.digest();
     let pins = if body.permitted_axioms.len() == 3 {
         let a = &body.permitted_axioms[0];

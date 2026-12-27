@@ -2,9 +2,7 @@ use super::{check::*, custody::*, de, dn, hex32, RRes};
 use crate::{
     pcc_elf::*,
     pqc_lms::*,
-    strict_json::{
-        map_decode_err, parse_strict_json_object, DecodeObj, DecodeObjError, StrictJsonError,
-    },
+    strict_json::{DecodeObj, DecodeObjError},
 };
 use alloc::{borrow::ToOwned, collections::BTreeSet, string::String, vec::Vec};
 pub use noble_pcc_elf_core::tcb_parsers::pcc_receipt_ledger_core::LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA;
@@ -144,6 +142,14 @@ impl JsonRender for ReleaseReceipt {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+impl super::FromJsonObj for UntrustedReceipt {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn decode_json_obj(obj: DecodeObj<'_>) -> Result<Self, DecodeObjError> {
+        Self::from_json_obj(obj)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl UntrustedReceipt {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn from_json_obj(obj: DecodeObj<'_>) -> Result<Self, DecodeObjError> {
@@ -197,30 +203,15 @@ impl UntrustedReceipt {
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     pub fn from_json_str(raw: &str) -> RRes<Self> {
-        let map = match parse_strict_json_object(raw) {
-            Ok(m) => m,
-            Err(StrictJsonError::DuplicateKey(k)) => {
-                return Err(dn(E_BOUNDARY_LEDGER_DUPLICATE_JSON_KEY, k))
-            }
-            Err(StrictJsonError::NonObjectRoot) => {
-                return Err(dn(E_BOUNDARY_LEDGER_INVALID_JSON, "non-object".to_owned()))
-            }
-            Err(StrictJsonError::Syntax(m)) => return Err(dn(E_BOUNDARY_LEDGER_INVALID_JSON, m)),
-        };
-        let obj = DecodeObj::new(&map);
-        match Self::from_json_obj(obj) {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                let (c, m) = map_decode_err(
-                    e,
-                    E_BOUNDARY_LEDGER_DUPLICATE_JSON_KEY,
-                    E_BOUNDARY_LEDGER_UNKNOWN_JSON_FIELD,
-                    E_BOUNDARY_LEDGER_INVALID_JSON,
-                    "receipt",
-                );
-                Err(ReleaseDenial::new(c, m))
-            }
-        }
+        super::parse_json_obj_denial(
+            raw,
+            [
+                E_BOUNDARY_LEDGER_DUPLICATE_JSON_KEY,
+                E_BOUNDARY_LEDGER_UNKNOWN_JSON_FIELD,
+                E_BOUNDARY_LEDGER_INVALID_JSON,
+            ],
+            "receipt",
+        )
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn dig_bytes(&self) -> [&[u8]; 6] {

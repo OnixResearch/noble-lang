@@ -109,11 +109,7 @@ fn load_policy<P: HostIoPort>(
     let mut st: Sm<Ast> = Bm::new();
     let mut bd: Sm<Dcb> = Bm::new();
     let mut sp: Sm<B3> = Bm::new();
-    let cnt = if pd.sym_count <= sy.len() {
-        pd.sym_count
-    } else {
-        sy.len()
-    };
+    let cnt = noble_verify_core::str_util::min_usize(pd.sym_count, sy.len());
     let mut i: usize = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= cnt <= sy@.len(), decreases cnt - i))]
     while i < cnt {

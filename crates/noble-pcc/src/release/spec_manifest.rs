@@ -1,9 +1,7 @@
-use super::{check::decode_strict_lower_hex_32, custody::ReleaseDenial, dn, hex32, RRes};
+use super::{check::decode_strict_lower_hex_32, dn, hex32, RRes};
 use crate::{
     pqc_lms::*,
-    strict_json::{
-        map_decode_err, parse_strict_json_object, DecodeObj, DecodeObjError, StrictJsonError,
-    },
+    strict_json::{DecodeObj, DecodeObjError},
 };
 use alloc::{borrow::ToOwned, string::String, vec::Vec};
 use noble_pcc_elf_core::tcb_parsers::pcc_claim_spec_core::spec_api::*;
@@ -416,29 +414,24 @@ impl JsonRender for VerifiedSpecProfileManifest {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub fn parse_untrusted_spec_profile_manifest_json(raw: &str) -> RRes<UntrustedSpecProfileManifest> {
-    let map = match parse_strict_json_object(raw) {
-        Ok(m) => m,
-        Err(StrictJsonError::DuplicateKey(k)) => return Err(dn(E_MANIFEST_DUPLICATE_JSON_KEY, k)),
-        Err(StrictJsonError::NonObjectRoot) => {
-            return Err(dn(E_MANIFEST_INVALID_JSON, "non-object".to_owned()))
-        }
-        Err(StrictJsonError::Syntax(m)) => return Err(dn(E_MANIFEST_INVALID_JSON, m)),
-    };
-    let obj = DecodeObj::new(&map);
-    match UntrustedSpecProfileManifest::from_json_obj(obj) {
-        Ok(v) => Ok(v),
-        Err(e) => {
-            let (c, m) = map_decode_err(
-                e,
-                E_MANIFEST_DUPLICATE_JSON_KEY,
-                E_MANIFEST_UNKNOWN_JSON_FIELD,
-                E_MANIFEST_INVALID_JSON,
-                "manifest",
-            );
-            Err(ReleaseDenial::new(c, m))
-        }
+impl super::FromJsonObj for UntrustedSpecProfileManifest {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn decode_json_obj(obj: DecodeObj<'_>) -> Result<Self, DecodeObjError> {
+        Self::from_json_obj(obj)
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn parse_untrusted_spec_profile_manifest_json(raw: &str) -> RRes<UntrustedSpecProfileManifest> {
+    super::parse_json_obj_denial(
+        raw,
+        [
+            E_MANIFEST_DUPLICATE_JSON_KEY,
+            E_MANIFEST_UNKNOWN_JSON_FIELD,
+            E_MANIFEST_INVALID_JSON,
+        ],
+        "manifest",
+    )
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]

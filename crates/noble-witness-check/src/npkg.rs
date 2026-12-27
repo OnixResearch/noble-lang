@@ -420,11 +420,7 @@ fn vkb(
     ))?;
     let bd_hex = hex32(&pb.bundle_digest);
     pin.check_bundle(bd_hex.as_str())?;
-    let cnt = if pb.sym_count <= buf.len() {
-        pb.sym_count
-    } else {
-        buf.len()
-    };
+    let cnt = noble_verify_core::str_util::min_usize(pb.sym_count, buf.len());
     let mut ss: Bm<S, B3> = Bm::new();
     let mut ap = true;
     let pol = Rp::pinned_435();

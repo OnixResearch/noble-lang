@@ -2,6 +2,15 @@ use alloc::{borrow::ToOwned, string::String, vec::Vec};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <= a && res <= b))]
+pub const fn min_usize(a: usize, b: usize) -> usize {
+    if a <= b {
+        a
+    } else {
+        b
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn decode_utf8_prefix_or(b: &[u8], n: usize, fallback: &str) -> String {
     let end = if n <= b.len() { n } else { b.len() };

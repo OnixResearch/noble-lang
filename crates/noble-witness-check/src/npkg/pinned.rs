@@ -89,11 +89,7 @@ pub fn parse_pinned_spec_manifest_json(raw: &str) -> WRes<PinnedSpecPolicy> {
         o.as_mut_slice(),
     ))?;
     chk(w.symbol_count() == m.sym_count, I)?;
-    let cnt = if m.sym_count <= o.len() {
-        m.sym_count
-    } else {
-        o.len()
-    };
+    let cnt = noble_verify_core::str_util::min_usize(m.sym_count, o.len());
     let mut symbols: Map<PinnedSymbol> = BTreeMap::new();
     let mut i: usize = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= cnt <= o@.len(), decreases cnt - i))]
