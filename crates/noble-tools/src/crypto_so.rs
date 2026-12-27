@@ -505,7 +505,11 @@ pub fn extract_lean_chunks(lean_abs_path: &Path, def_name: &str) -> Result<Vec<u
     extract_lean_chunks_from_source(&src, def_name, &lean_abs_path.display().to_string())
 }
 
-fn find_pattern_nats(clean_src: &str, tokens_before_nat: &[&str], after_nat: Option<&str>) -> Vec<u64> {
+fn find_pattern_nats(
+    clean_src: &str,
+    tokens_before_nat: &[&str],
+    after_nat: Option<&str>,
+) -> Vec<u64> {
     // Tokenize on whitespace boundaries to match exact Lean token sequences without regex crate.
     let words: Vec<&str> = clean_src.split_whitespace().collect();
     let mut results = Vec::new();
@@ -648,9 +652,12 @@ fn write_i64_le(buf: &mut [u8], off: usize, v: i64) {
     buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 fn read_u8(buf: &[u8], off: usize) -> Result<u8, String> {
-    buf.get(off)
-        .copied()
-        .ok_or_else(|| format!("E_ELF_OOB: u8 read at offset {off} exceeds len {}", buf.len()))
+    buf.get(off).copied().ok_or_else(|| {
+        format!(
+            "E_ELF_OOB: u8 read at offset {off} exceeds len {}",
+            buf.len()
+        )
+    })
 }
 fn read_slice(buf: &[u8], off: usize, len: usize) -> Result<&[u8], String> {
     let end = off
@@ -898,7 +905,17 @@ pub fn build_elf64_shared_object(
         write_u64_le(buf, base + 56, 0);
     };
 
-    write_phdr(&mut elf, 0, 1, 0x4, 0, 0, ro_size as u64, ro_size as u64, PAGE_SIZE as u64);
+    write_phdr(
+        &mut elf,
+        0,
+        1,
+        0x4,
+        0,
+        0,
+        ro_size as u64,
+        ro_size as u64,
+        PAGE_SIZE as u64,
+    );
     write_phdr(
         &mut elf,
         1,
@@ -1116,9 +1133,10 @@ pub fn verify_so_matches_lean_proofs(
 
     // Invariant #9: PT_DYNAMIC mapped-byte equality
     let dyn_file_slice = read_slice(elf, dyn_s.p_off, dyn_s.p_filesz)?;
-    let dyn_vaddr_delta = dyn_s.p_vaddr.checked_sub(ro.p_vaddr).ok_or_else(|| {
-        "E_ELF_OOB: PT_DYNAMIC p_vaddr precedes RO PT_LOAD p_vaddr".to_string()
-    })?;
+    let dyn_vaddr_delta = dyn_s
+        .p_vaddr
+        .checked_sub(ro.p_vaddr)
+        .ok_or_else(|| "E_ELF_OOB: PT_DYNAMIC p_vaddr precedes RO PT_LOAD p_vaddr".to_string())?;
     if dyn_vaddr_delta
         .checked_add(dyn_s.p_filesz)
         .is_none_or(|end| end > ro.p_filesz)
@@ -1432,8 +1450,60 @@ fn newest_existing(candidates: &[Option<PathBuf>]) -> Option<PathBuf> {
     found.into_iter().next()
 }
 
-pub fn find_noble_pack_bin(repo_root: &Path) -> Result<PathBuf, String> {
-    if let Ok(p) = env::var("NOBLE_PACK_BIN") {
+struct SiblingToolSpec {
+    env_var: &'static str,
+    bin_name: &'static str,
+    repo_target_dirs: &'static [&'static str],
+    build_target_dir: &'static str,
+    cargo_args: &'static [&'static str],
+}
+
+const NOBLE_PACK_SPEC: SiblingToolSpec = SiblingToolSpec {
+    env_var: "NOBLE_PACK_BIN",
+    bin_name: "noble-pack",
+    repo_target_dirs: &["target", "target/noble-pack", "tools/noble-pack/target"],
+    build_target_dir: "target/noble-pack",
+    cargo_args: &[
+        "build",
+        "--offline",
+        "--manifest-path",
+        "tools/noble-pack/Cargo.toml",
+    ],
+};
+
+const WITNESS_CHECK_SPEC: SiblingToolSpec = SiblingToolSpec {
+    env_var: "NOBLE_WITNESS_CHECK",
+    bin_name: "noble-witness-check",
+    repo_target_dirs: &["target"],
+    build_target_dir: "target",
+    cargo_args: &[
+        "build",
+        "--offline",
+        "--locked",
+        "-p",
+        "noble-witness-check",
+    ],
+};
+
+const IROH_STORE_SPEC: SiblingToolSpec = SiblingToolSpec {
+    env_var: "NOBLE_IROH_STORE",
+    bin_name: "noble-iroh-store",
+    repo_target_dirs: &[
+        "target/iroh",
+        "target-iroh",
+        "tools/noble-iroh-store/target",
+    ],
+    build_target_dir: "target/iroh",
+    cargo_args: &[
+        "build",
+        "--offline",
+        "--manifest-path",
+        "tools/noble-iroh-store/Cargo.toml",
+    ],
+};
+
+fn find_sibling_tool_bin(repo_root: &Path, spec: &SiblingToolSpec) -> Result<PathBuf, String> {
+    if let Ok(p) = env::var(spec.env_var) {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Ok(pb);
@@ -1441,117 +1511,56 @@ pub fn find_noble_pack_bin(repo_root: &Path) -> Result<PathBuf, String> {
     }
     let home = env::var("HOME").ok().map(PathBuf::from);
     let ctd = env::var("CARGO_TARGET_DIR").ok().map(PathBuf::from);
-    let candidates = vec![
-        ctd.as_ref().map(|d| d.join("release/noble-pack")),
-        ctd.as_ref().map(|d| d.join("debug/noble-pack")),
-        Some(repo_root.join("target/release/noble-pack")),
-        Some(repo_root.join("target/debug/noble-pack")),
-        Some(repo_root.join("target/noble-pack/release/noble-pack")),
-        Some(repo_root.join("target/noble-pack/debug/noble-pack")),
-        Some(repo_root.join("tools/noble-pack/target/release/noble-pack")),
-        Some(repo_root.join("tools/noble-pack/target/debug/noble-pack")),
-        home.as_ref().map(|h| h.join(".cargo-target/release/noble-pack")),
-        home.as_ref().map(|h| h.join(".cargo-target/debug/noble-pack")),
-    ];
+    let rel_release = format!("release/{}", spec.bin_name);
+    let rel_debug = format!("debug/{}", spec.bin_name);
+    let mut candidates = Vec::with_capacity(4 + spec.repo_target_dirs.len() * 2);
+    candidates.push(ctd.as_ref().map(|d| d.join(&rel_release)));
+    candidates.push(ctd.as_ref().map(|d| d.join(&rel_debug)));
+    for dir in spec.repo_target_dirs {
+        let base = repo_root.join(dir);
+        candidates.push(Some(base.join(&rel_release)));
+        candidates.push(Some(base.join(&rel_debug)));
+    }
+    candidates.push(
+        home.as_ref()
+            .map(|h| h.join(".cargo-target").join(&rel_release)),
+    );
+    candidates.push(
+        home.as_ref()
+            .map(|h| h.join(".cargo-target").join(&rel_debug)),
+    );
     if let Some(found) = newest_existing(&candidates) {
         return Ok(found);
     }
-    let built_dir = repo_root.join("target/noble-pack");
+    let built_dir = repo_root.join(spec.build_target_dir);
     let cargo = env::var("NOBLE_CARGO_BIN").unwrap_or_else(|_| "cargo".to_string());
     let out = Command::new(&cargo)
-        .args(["build", "--offline", "--manifest-path", "tools/noble-pack/Cargo.toml"])
+        .args(spec.cargo_args)
         .current_dir(repo_root)
         .env("CARGO_TARGET_DIR", &built_dir)
         .output()
-        .map_err(|e| format!("failed spawning cargo for noble-pack: {e}"))?;
-    let built = built_dir.join("debug/noble-pack");
+        .map_err(|e| format!("failed spawning cargo for {}: {e}", spec.bin_name))?;
+    let built = built_dir.join(&rel_debug);
     if out.status.success() && built.is_file() {
         return Ok(built);
     }
     Err(format!(
-        "noble-pack not found and offline build failed: {}",
+        "{} not found and offline build failed: {}",
+        spec.bin_name,
         String::from_utf8_lossy(&out.stderr)
     ))
+}
+
+pub fn find_noble_pack_bin(repo_root: &Path) -> Result<PathBuf, String> {
+    find_sibling_tool_bin(repo_root, &NOBLE_PACK_SPEC)
 }
 
 pub fn find_witness_check_bin(repo_root: &Path) -> Result<PathBuf, String> {
-    if let Ok(p) = env::var("NOBLE_WITNESS_CHECK") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Ok(pb);
-        }
-    }
-    let home = env::var("HOME").ok().map(PathBuf::from);
-    let ctd = env::var("CARGO_TARGET_DIR").ok().map(PathBuf::from);
-    let candidates = vec![
-        ctd.as_ref().map(|d| d.join("release/noble-witness-check")),
-        ctd.as_ref().map(|d| d.join("debug/noble-witness-check")),
-        Some(repo_root.join("target/release/noble-witness-check")),
-        Some(repo_root.join("target/debug/noble-witness-check")),
-        home.as_ref().map(|h| h.join(".cargo-target/release/noble-witness-check")),
-        home.as_ref().map(|h| h.join(".cargo-target/debug/noble-witness-check")),
-    ];
-    if let Some(found) = newest_existing(&candidates) {
-        return Ok(found);
-    }
-    let built_dir = repo_root.join("target");
-    let cargo = env::var("NOBLE_CARGO_BIN").unwrap_or_else(|_| "cargo".to_string());
-    let out = Command::new(&cargo)
-        .args(["build", "--offline", "--locked", "-p", "noble-witness-check"])
-        .current_dir(repo_root)
-        .env("CARGO_TARGET_DIR", &built_dir)
-        .output()
-        .map_err(|e| format!("failed spawning cargo for noble-witness-check: {e}"))?;
-    let built = built_dir.join("debug/noble-witness-check");
-    if out.status.success() && built.is_file() {
-        return Ok(built);
-    }
-    Err(format!(
-        "noble-witness-check not found and offline build failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    ))
+    find_sibling_tool_bin(repo_root, &WITNESS_CHECK_SPEC)
 }
 
 pub fn find_iroh_store_bin(repo_root: &Path) -> Result<PathBuf, String> {
-    if let Ok(p) = env::var("NOBLE_IROH_STORE") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Ok(pb);
-        }
-    }
-    let home = env::var("HOME").ok().map(PathBuf::from);
-    let ctd = env::var("CARGO_TARGET_DIR").ok().map(PathBuf::from);
-    let candidates = vec![
-        ctd.as_ref().map(|d| d.join("release/noble-iroh-store")),
-        ctd.as_ref().map(|d| d.join("debug/noble-iroh-store")),
-        Some(repo_root.join("target/iroh/release/noble-iroh-store")),
-        Some(repo_root.join("target/iroh/debug/noble-iroh-store")),
-        Some(repo_root.join("target-iroh/release/noble-iroh-store")),
-        Some(repo_root.join("target-iroh/debug/noble-iroh-store")),
-        Some(repo_root.join("tools/noble-iroh-store/target/release/noble-iroh-store")),
-        Some(repo_root.join("tools/noble-iroh-store/target/debug/noble-iroh-store")),
-        home.as_ref().map(|h| h.join(".cargo-target/release/noble-iroh-store")),
-        home.as_ref().map(|h| h.join(".cargo-target/debug/noble-iroh-store")),
-    ];
-    if let Some(found) = newest_existing(&candidates) {
-        return Ok(found);
-    }
-    let built_dir = repo_root.join("target/iroh");
-    let cargo = env::var("NOBLE_CARGO_BIN").unwrap_or_else(|_| "cargo".to_string());
-    let out = Command::new(&cargo)
-        .args(["build", "--offline", "--manifest-path", "tools/noble-iroh-store/Cargo.toml"])
-        .current_dir(repo_root)
-        .env("CARGO_TARGET_DIR", &built_dir)
-        .output()
-        .map_err(|e| format!("failed spawning cargo for noble-iroh-store: {e}"))?;
-    let built = built_dir.join("debug/noble-iroh-store");
-    if out.status.success() && built.is_file() {
-        return Ok(built);
-    }
-    Err(format!(
-        "noble-iroh-store not found and offline build failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    ))
+    find_sibling_tool_bin(repo_root, &IROH_STORE_SPEC)
 }
 
 pub fn find_clang_bin() -> Result<PathBuf, String> {
@@ -1561,10 +1570,7 @@ pub fn find_clang_bin() -> Result<PathBuf, String> {
             return Ok(pb);
         }
     }
-    for cand in [
-        "clang",
-        "clang",
-    ] {
+    for cand in ["clang", "clang"] {
         let pb = PathBuf::from(cand);
         if pb.is_file() {
             return Ok(pb);
@@ -1633,7 +1639,8 @@ fn is_compatible_subset_isa(sym_isa: &str, container_isa: &str) -> bool {
     if sym_isa == container_isa {
         return true;
     }
-    let sym_is_x86 = sym_isa == "x86_64" || sym_isa.starts_with("x86_64+") || sym_isa.starts_with("x86_64-");
+    let sym_is_x86 =
+        sym_isa == "x86_64" || sym_isa.starts_with("x86_64+") || sym_isa.starts_with("x86_64-");
     let pkg_is_x86 = container_isa == "x86_64"
         || container_isa.starts_with("x86_64+")
         || container_isa.starts_with("x86_64-");
@@ -1645,8 +1652,12 @@ fn prepare_homogeneous_v3_pack_metadata(
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
     let raw = fs::read(manifest_path)
         .map_err(|e| format!("failed reading manifest {}: {e}", manifest_path.display()))?;
-    let mut val: Value = serde_json::from_slice(&raw)
-        .map_err(|e| format!("failed parsing manifest JSON {}: {e}", manifest_path.display()))?;
+    let mut val: Value = serde_json::from_slice(&raw).map_err(|e| {
+        format!(
+            "failed parsing manifest JSON {}: {e}",
+            manifest_path.display()
+        )
+    })?;
     let Some(container_isa) = val["isa_required"].as_str().map(str::to_string) else {
         return Ok((manifest_path.to_path_buf(), None));
     };
@@ -1679,7 +1690,12 @@ fn prepare_homogeneous_v3_pack_metadata(
             serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
         ),
     )
-    .map_err(|e| format!("failed writing normalized manifest {}: {e}", meta_out.display()))?;
+    .map_err(|e| {
+        format!(
+            "failed writing normalized manifest {}: {e}",
+            meta_out.display()
+        )
+    })?;
     Ok((meta_out, Some(scratch_dir)))
 }
 
@@ -2092,26 +2108,36 @@ fn run_parser_negative_controls() -> Result<(), String> {
     if parsed != [0x53, 0xc3] {
         return Err(format!("expected [0x53, 0xc3], got {parsed:?}"));
     }
-    let bad1 = extract_lean_chunks_from_source(
-        "def bad : List (List UInt8) := [[0x100]]",
-        "bad",
-        "test",
-    );
-    if !bad1.as_ref().is_err_and(|e| e.contains("Malformed UInt8 hex literal")) {
-        return Err(format!("expected Malformed UInt8 hex literal error, got {bad1:?}"));
+    let bad1 =
+        extract_lean_chunks_from_source("def bad : List (List UInt8) := [[0x100]]", "bad", "test");
+    if !bad1
+        .as_ref()
+        .is_err_and(|e| e.contains("Malformed UInt8 hex literal"))
+    {
+        return Err(format!(
+            "expected Malformed UInt8 hex literal error, got {bad1:?}"
+        ));
     }
     let bad2 = extract_lean_chunks_from_source(
         "def bad2 : List (List UInt8) := [[0x53, foo]]",
         "bad2",
         "test",
     );
-    if !bad2.as_ref().is_err_and(|e| e.contains("Malformed UInt8 hex literal")) {
-        return Err(format!("expected Malformed UInt8 hex literal error, got {bad2:?}"));
+    if !bad2
+        .as_ref()
+        .is_err_and(|e| e.contains("Malformed UInt8 hex literal"))
+    {
+        return Err(format!(
+            "expected Malformed UInt8 hex literal error, got {bad2:?}"
+        ));
     }
     Ok(())
 }
 
-fn compile_npkg_zero_copy_kats_bin(repo_root: &Path, scratch_dir: &Path) -> Result<PathBuf, String> {
+fn compile_npkg_zero_copy_kats_bin(
+    repo_root: &Path,
+    scratch_dir: &Path,
+) -> Result<PathBuf, String> {
     let clang = find_clang_bin()?;
     let src = repo_root.join("tools/noble-crypto-so/npkg_zero_copy_kats.c");
     let inc_dir = repo_root.join("tools/noble-pack/include");
@@ -2221,7 +2247,9 @@ fn run_zen5_prot_none_fuzz(
         || receipt["negative_controls_passed"].as_u64().unwrap_or(0) == 0
         || receipt["stack_poison_pattern"].as_str() != Some("0xA5A5A5A5DEADBEEF")
     {
-        return Err(format!("zen5_prot_none_fuzz receipt check failed: {receipt}"));
+        return Err(format!(
+            "zen5_prot_none_fuzz receipt check failed: {receipt}"
+        ));
     }
     Ok(receipt)
 }
@@ -2264,9 +2292,8 @@ fn verify_npkg_and_atomic_swap(
     let art_b3 = inspect["artifact_blake3"]
         .as_str()
         .ok_or("inspect missing artifact_blake3")?;
-    let wire: Value =
-        serde_json::from_slice(&fs::read(bundle_path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    let wire: Value = serde_json::from_slice(&fs::read(bundle_path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
     let npkg_bytes = decode_hex(wire["artifact_bytes_hex"].as_str().unwrap_or(""))?;
     if blake3_hex(&npkg_bytes) != art_b3 {
         return Err("wire artifact_bytes_hex blake3 mismatch".to_string());
@@ -2294,7 +2321,8 @@ fn verify_npkg_and_atomic_swap(
             String::from_utf8_lossy(&check.stdout),
             String::from_utf8_lossy(&check.stderr)
         );
-        let err_code = extract_e_code(&combined).unwrap_or_else(|| "E_WITNESS_REJECTED".to_string());
+        let err_code =
+            extract_e_code(&combined).unwrap_or_else(|| "E_WITNESS_REJECTED".to_string());
         return Ok(json!({
             "swapped": false,
             "rejected": true,
@@ -2335,8 +2363,14 @@ fn verify_npkg_and_atomic_swap(
         }
     }
 
-    let tmp_npkg = slot_dir.join(format!(".{expected_abi_id}.npkg.tmp.{}", std::process::id()));
-    let tmp_rcpt = slot_dir.join(format!(".{expected_abi_id}.slot.json.tmp.{}", std::process::id()));
+    let tmp_npkg = slot_dir.join(format!(
+        ".{expected_abi_id}.npkg.tmp.{}",
+        std::process::id()
+    ));
+    let tmp_rcpt = slot_dir.join(format!(
+        ".{expected_abi_id}.slot.json.tmp.{}",
+        std::process::id()
+    ));
     fs::write(&tmp_npkg, &npkg_bytes).map_err(|e| e.to_string())?;
     fs::rename(&tmp_npkg, &slot_npkg_path).map_err(|e| e.to_string())?;
 
@@ -2368,7 +2402,10 @@ fn verify_npkg_and_atomic_swap(
     });
     fs::write(
         &tmp_rcpt,
-        format!("{}\n", serde_json::to_string_pretty(&slot_receipt).map_err(|e| e.to_string())?),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&slot_receipt).map_err(|e| e.to_string())?
+        ),
     )
     .map_err(|e| e.to_string())?;
     fs::rename(&tmp_rcpt, &slot_receipt_path).map_err(|e| e.to_string())?;
@@ -2521,7 +2558,11 @@ pub fn run_iroh_hotswap_e2e(
         let pubkey_json_path = work_dir.join("lms-pubkey.json");
         fs::write(
             &pubkey_json_path,
-            format!("{}\n", serde_json::to_string_pretty(&json!({ "lms_pubkey_hex": pubkey_hex })).unwrap_or_default()),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&json!({ "lms_pubkey_hex": pubkey_hex }))
+                    .unwrap_or_default()
+            ),
         )
         .map_err(|e| e.to_string())?;
 
@@ -2580,10 +2621,22 @@ pub fn run_iroh_hotswap_e2e(
         )?;
         let rev1_env_path = rev1_dir.join("rev1-lms-envelope.json");
         let rev2_env_path = rev2_dir.join("rev2-lms-envelope.json");
-        fs::write(&rev1_env_path, format!("{}\n", serde_json::to_string_pretty(&rev1_env).unwrap_or_default()))
-            .map_err(|e| e.to_string())?;
-        fs::write(&rev2_env_path, format!("{}\n", serde_json::to_string_pretty(&rev2_env).unwrap_or_default()))
-            .map_err(|e| e.to_string())?;
+        fs::write(
+            &rev1_env_path,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&rev1_env).unwrap_or_default()
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(
+            &rev2_env_path,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&rev2_env).unwrap_or_default()
+            ),
+        )
+        .map_err(|e| e.to_string())?;
 
         let rev1_npkg = pack_lib_noble_crypto_npkg(
             repo_root,
@@ -2607,7 +2660,11 @@ pub fn run_iroh_hotswap_e2e(
         let empty_witness_path = work_dir.join("empty-witness.json");
         fs::write(&empty_witness_path, "{}\n").map_err(|e| e.to_string())?;
 
-        let publish_bundle = |npkg_path: &Path, manifest: &Value, step: u64, out_path: &Path| -> Result<Value, String> {
+        let publish_bundle = |npkg_path: &Path,
+                              manifest: &Value,
+                              step: u64,
+                              out_path: &Path|
+         -> Result<Value, String> {
             let out = Command::new(&iroh_bin)
                 .args([
                     "publish",
@@ -2622,7 +2679,10 @@ pub fn run_iroh_hotswap_e2e(
                     "--step-bound",
                     &step.to_string(),
                     "--stack-bytes",
-                    &manifest["max_stack_bound_bytes"].as_u64().unwrap_or(0).to_string(),
+                    &manifest["max_stack_bound_bytes"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .to_string(),
                     "--artifact",
                     &npkg_path.to_string_lossy(),
                     "--witness",
@@ -2644,26 +2704,46 @@ pub fn run_iroh_hotswap_e2e(
 
         let rev1_bundle_path = work_dir.join("rev1.bundle.json");
         let rev2_bundle_path = work_dir.join("rev2.bundle.json");
-        let rev1_pub = publish_bundle(&rev1_npkg.npkg_path, &rev1.manifest, 1000, &rev1_bundle_path)?;
-        let rev2_pub = publish_bundle(&rev2_npkg.npkg_path, &rev2.manifest, 500, &rev2_bundle_path)?;
+        let rev1_pub = publish_bundle(
+            &rev1_npkg.npkg_path,
+            &rev1.manifest,
+            1000,
+            &rev1_bundle_path,
+        )?;
+        let rev2_pub =
+            publish_bundle(&rev2_npkg.npkg_path, &rev2.manifest, 500, &rev2_bundle_path)?;
 
         let tampered_npkg_path = work_dir.join("libnoble_crypto_tampered.npkg");
         let mut tampered_bytes = rev2_npkg.npkg_bytes.clone();
-        let exec_off = rev2_npkg.pack_info["exec_text_off"].as_u64().unwrap_or(4096) as usize;
+        let exec_off = rev2_npkg.pack_info["exec_text_off"]
+            .as_u64()
+            .unwrap_or(4096) as usize;
         tampered_bytes[exec_off] ^= 0x01;
         fs::write(&tampered_npkg_path, &tampered_bytes).map_err(|e| e.to_string())?;
         let tampered_bundle_path = work_dir.join("tampered.bundle.json");
-        publish_bundle(&tampered_npkg_path, &rev2.manifest, 100, &tampered_bundle_path)?;
+        publish_bundle(
+            &tampered_npkg_path,
+            &rev2.manifest,
+            100,
+            &tampered_bundle_path,
+        )?;
 
         let wire_corrupt_path = work_dir.join("wire-corrupt.bundle.json");
         let mut wire_obj: Value =
             serde_json::from_slice(&fs::read(&rev2_bundle_path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
         wire_obj["claimed_step_bound"] = json!(1);
-        fs::write(&wire_corrupt_path, serde_json::to_string(&wire_obj).unwrap_or_default())
-            .map_err(|e| e.to_string())?;
+        fs::write(
+            &wire_corrupt_path,
+            serde_json::to_string(&wire_obj).unwrap_or_default(),
+        )
+        .map_err(|e| e.to_string())?;
         let corrupt_insp = Command::new(&iroh_bin)
-            .args(["inspect-slot", "--bundle", &wire_corrupt_path.to_string_lossy()])
+            .args([
+                "inspect-slot",
+                "--bundle",
+                &wire_corrupt_path.to_string_lossy(),
+            ])
             .output()
             .map_err(|e| e.to_string())?;
         if corrupt_insp.status.success() {
@@ -2698,7 +2778,11 @@ pub fn run_iroh_hotswap_e2e(
         if swap1["swapped"].as_bool() != Some(true) {
             return Err(format!("rev1.npkg install failed: {swap1}"));
         }
-        run_npkg_zero_copy_kats(&kats_bin, Path::new(swap1["slot_npkg_path"].as_str().unwrap_or("")), None)?;
+        run_npkg_zero_copy_kats(
+            &kats_bin,
+            Path::new(swap1["slot_npkg_path"].as_str().unwrap_or("")),
+            None,
+        )?;
 
         let swap_tamper = verify_npkg_and_atomic_swap(
             &tampered_bundle_path,
@@ -2727,7 +2811,11 @@ pub fn run_iroh_hotswap_e2e(
         if swap2["swapped"].as_bool() != Some(true) {
             return Err(format!("rev2.npkg hot-swap failed: {swap2}"));
         }
-        run_npkg_zero_copy_kats(&kats_bin, Path::new(swap2["slot_npkg_path"].as_str().unwrap_or("")), None)?;
+        run_npkg_zero_copy_kats(
+            &kats_bin,
+            Path::new(swap2["slot_npkg_path"].as_str().unwrap_or("")),
+            None,
+        )?;
 
         Ok(json!({
             "schema": "noble-iroh-crypto-npkg-hotswap-receipt/v2",
@@ -3243,4 +3331,3 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
         )),
     }
 }
-

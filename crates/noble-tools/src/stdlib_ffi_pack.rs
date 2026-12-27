@@ -1399,7 +1399,12 @@ pub fn verify_ffi_pack(dir: &Path) -> Result<FfiPackVerifyReport, FfiPackError> 
             format!("manifest.json is not valid UTF-8: {e}"),
         )
     })?;
-    reject_duplicate_json_keys(manifest_str)?;
+    reject_duplicate_json_keys(
+        manifest_str,
+        E_FFI_PACK_INVALID_MANIFEST,
+        E_FFI_PACK_INVALID_MANIFEST,
+    )
+    .map_err(|(code, msg)| FfiPackError::new(code, msg))?;
 
     let manifest: FfiPackManifest = serde_json::from_str(manifest_str).map_err(|e| {
         FfiPackError::new(
@@ -1634,14 +1639,27 @@ pub fn verify_ffi_pack(dir: &Path) -> Result<FfiPackVerifyReport, FfiPackError> 
     })
 }
 
-/// Zero-dependency strict JSON duplicate-key scanner for `manifest.json`.
-fn reject_duplicate_json_keys(input: &str) -> Result<(), FfiPackError> {
+/// Zero-dependency strict JSON duplicate-key scanner (enforces unique keys at every object depth).
+///
+/// Returns `Err((err_code, message))` using `duplicate_key_code` for duplicate object keys and
+/// `invalid_json_code` for any syntax, escape, or nesting error.
+pub fn reject_duplicate_json_keys(
+    input: &str,
+    invalid_json_code: &'static str,
+    duplicate_key_code: &'static str,
+) -> Result<(), (&'static str, String)> {
     struct Scanner<'a> {
         bytes: &'a [u8],
         pos: usize,
+        invalid_json_code: &'static str,
+        duplicate_key_code: &'static str,
     }
 
     impl<'a> Scanner<'a> {
+        fn invalid(&self, msg: impl Into<String>) -> (&'static str, String) {
+            (self.invalid_json_code, msg.into())
+        }
+
         fn skip_ws(&mut self) {
             while let Some(&b) = self.bytes.get(self.pos) {
                 if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
@@ -1652,12 +1670,9 @@ fn reject_duplicate_json_keys(input: &str) -> Result<(), FfiPackError> {
             }
         }
 
-        fn parse_string(&mut self) -> Result<String, FfiPackError> {
+        fn parse_string(&mut self) -> Result<String, (&'static str, String)> {
             if self.bytes.get(self.pos) != Some(&b'"') {
-                return Err(FfiPackError::new(
-                    E_FFI_PACK_INVALID_MANIFEST,
-                    "expected JSON string",
-                ));
+                return Err(self.invalid("expected JSON string"));
             }
             self.pos += 1;
             let mut out = String::new();
@@ -1666,12 +1681,10 @@ fn reject_duplicate_json_keys(input: &str) -> Result<(), FfiPackError> {
                 match b {
                     b'"' => return Ok(out),
                     b'\\' => {
-                        let esc = *self.bytes.get(self.pos).ok_or_else(|| {
-                            FfiPackError::new(
-                                E_FFI_PACK_INVALID_MANIFEST,
-                                "unterminated JSON escape",
-                            )
-                        })?;
+                        let esc = *self
+                            .bytes
+                            .get(self.pos)
+                            .ok_or_else(|| self.invalid("unterminated escape"))?;
                         self.pos += 1;
                         match esc {
                             b'"' => out.push('"'),
@@ -1683,99 +1696,90 @@ fn reject_duplicate_json_keys(input: &str) -> Result<(), FfiPackError> {
                             b'r' => out.push('\r'),
                             b't' => out.push('\t'),
                             b'u' => {
-                                let slice =
-                                    self.bytes.get(self.pos..self.pos + 4).ok_or_else(|| {
-                                        FfiPackError::new(
-                                            E_FFI_PACK_INVALID_MANIFEST,
-                                            "truncated \\u escape in JSON",
-                                        )
-                                    })?;
-                                self.pos += 4;
-                                let hex = std::str::from_utf8(slice).map_err(|_| {
-                                    FfiPackError::new(
-                                        E_FFI_PACK_INVALID_MANIFEST,
-                                        "non-ASCII \\u escape in JSON",
-                                    )
+                                let end = self.pos.saturating_add(4);
+                                let hex_slice = self
+                                    .bytes
+                                    .get(self.pos..end)
+                                    .ok_or_else(|| self.invalid("truncated \\u escape"))?;
+                                self.pos = end;
+                                let hex_str = std::str::from_utf8(hex_slice)
+                                    .map_err(|_| self.invalid("non-ASCII \\u escape"))?;
+                                let code = u32::from_str_radix(hex_str, 16)
+                                    .map_err(|_| self.invalid("invalid \\u hex escape"))?;
+                                let ch = char::from_u32(code).ok_or_else(|| {
+                                    self.invalid("invalid unicode scalar in \\u escape")
                                 })?;
-                                let code = u32::from_str_radix(hex, 16).map_err(|_| {
-                                    FfiPackError::new(
-                                        E_FFI_PACK_INVALID_MANIFEST,
-                                        "invalid hex in \\u escape",
-                                    )
-                                })?;
-                                out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                                out.push(ch);
                             }
-                            _ => {
-                                return Err(FfiPackError::new(
-                                    E_FFI_PACK_INVALID_MANIFEST,
-                                    "invalid escape character in JSON string",
-                                ));
-                            }
+                            _ => return Err(self.invalid("unsupported JSON escape")),
                         }
                     }
-                    other => out.push(char::from(other)),
+                    c if c < 0x20 => {
+                        return Err(self.invalid("unescaped control character in JSON string"));
+                    }
+                    first => {
+                        if first.is_ascii() {
+                            out.push(first as char);
+                        } else {
+                            let start = self.pos - 1;
+                            let mut end = self.pos;
+                            while end < self.bytes.len() && (self.bytes[end] & 0xC0) == 0x80 {
+                                end += 1;
+                            }
+                            let s = std::str::from_utf8(&self.bytes[start..end])
+                                .map_err(|_| self.invalid("invalid UTF-8"))?;
+                            out.push_str(s);
+                            self.pos = end;
+                        }
+                    }
                 }
             }
-            Err(FfiPackError::new(
-                E_FFI_PACK_INVALID_MANIFEST,
-                "unterminated JSON string",
-            ))
+            Err(self.invalid("unterminated JSON string"))
         }
 
-        fn scan_value(&mut self, depth: usize) -> Result<(), FfiPackError> {
+        fn scan_value(&mut self, depth: usize) -> Result<(), (&'static str, String)> {
             if depth > MAX_JSON_SCAN_DEPTH {
-                return Err(FfiPackError::new(
-                    E_FFI_PACK_INVALID_MANIFEST,
-                    "manifest JSON nesting depth exceeded limit",
-                ));
+                return Err(self.invalid("JSON nesting depth exceeded"));
             }
             self.skip_ws();
-            let Some(&b) = self.bytes.get(self.pos) else {
-                return Err(FfiPackError::new(
-                    E_FFI_PACK_INVALID_MANIFEST,
-                    "unexpected EOF in manifest JSON",
-                ));
-            };
+            let &b = self
+                .bytes
+                .get(self.pos)
+                .ok_or_else(|| self.invalid("unexpected EOF in JSON"))?;
             match b {
                 b'{' => {
                     self.pos += 1;
                     self.skip_ws();
-                    let mut keys = BTreeSet::new();
                     if self.bytes.get(self.pos) == Some(&b'}') {
                         self.pos += 1;
                         return Ok(());
                     }
+                    let mut seen = BTreeSet::new();
                     loop {
                         self.skip_ws();
                         let key = self.parse_string()?;
-                        if !keys.insert(key.clone()) {
-                            return Err(FfiPackError::new(
-                                E_FFI_PACK_INVALID_MANIFEST,
-                                format!("duplicate JSON key `{key}` in manifest.json"),
+                        if !seen.insert(key.clone()) {
+                            return Err((
+                                self.duplicate_key_code,
+                                format!("duplicate JSON key `{key}`"),
                             ));
                         }
                         self.skip_ws();
                         if self.bytes.get(self.pos) != Some(&b':') {
-                            return Err(FfiPackError::new(
-                                E_FFI_PACK_INVALID_MANIFEST,
-                                "expected `:` after JSON object key",
-                            ));
+                            return Err(self.invalid("expected `:` after JSON key"));
                         }
                         self.pos += 1;
                         self.scan_value(depth + 1)?;
                         self.skip_ws();
                         match self.bytes.get(self.pos) {
-                            Some(&b',') => self.pos += 1,
+                            Some(&b',') => {
+                                self.pos += 1;
+                            }
                             Some(&b'}') => {
                                 self.pos += 1;
                                 return Ok(());
                             }
-                            _ => {
-                                return Err(FfiPackError::new(
-                                    E_FFI_PACK_INVALID_MANIFEST,
-                                    "expected `,` or `}` in JSON object",
-                                ));
-                            }
+                            _ => return Err(self.invalid("expected `,` or `}` in JSON object")),
                         }
                     }
                 }
@@ -1790,17 +1794,14 @@ fn reject_duplicate_json_keys(input: &str) -> Result<(), FfiPackError> {
                         self.scan_value(depth + 1)?;
                         self.skip_ws();
                         match self.bytes.get(self.pos) {
-                            Some(&b',') => self.pos += 1,
+                            Some(&b',') => {
+                                self.pos += 1;
+                            }
                             Some(&b']') => {
                                 self.pos += 1;
                                 return Ok(());
                             }
-                            _ => {
-                                return Err(FfiPackError::new(
-                                    E_FFI_PACK_INVALID_MANIFEST,
-                                    "expected `,` or `]` in JSON array",
-                                ));
-                            }
+                            _ => return Err(self.invalid("expected `,` or `]` in JSON array")),
                         }
                     }
                 }
@@ -1812,8 +1813,8 @@ fn reject_duplicate_json_keys(input: &str) -> Result<(), FfiPackError> {
                 b'f' => self.expect_lit(b"false"),
                 b'n' => self.expect_lit(b"null"),
                 b'-' | b'0'..=b'9' => {
-                    while let Some(&c) = self.bytes.get(self.pos) {
-                        if matches!(c, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                    while let Some(&nb) = self.bytes.get(self.pos) {
+                        if matches!(nb, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
                             self.pos += 1;
                         } else {
                             break;
@@ -1821,22 +1822,17 @@ fn reject_duplicate_json_keys(input: &str) -> Result<(), FfiPackError> {
                     }
                     Ok(())
                 }
-                _ => Err(FfiPackError::new(
-                    E_FFI_PACK_INVALID_MANIFEST,
-                    "unexpected token in manifest JSON",
-                )),
+                _ => Err(self.invalid(format!("unexpected JSON token byte 0x{b:02x}"))),
             }
         }
 
-        fn expect_lit(&mut self, lit: &[u8]) -> Result<(), FfiPackError> {
-            if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-                self.pos += lit.len();
+        fn expect_lit(&mut self, lit: &[u8]) -> Result<(), (&'static str, String)> {
+            let end = self.pos.saturating_add(lit.len());
+            if self.bytes.get(self.pos..end) == Some(lit) {
+                self.pos = end;
                 Ok(())
             } else {
-                Err(FfiPackError::new(
-                    E_FFI_PACK_INVALID_MANIFEST,
-                    "malformed JSON literal in manifest",
-                ))
+                Err(self.invalid("unexpected JSON literal"))
             }
         }
     }
@@ -1844,14 +1840,13 @@ fn reject_duplicate_json_keys(input: &str) -> Result<(), FfiPackError> {
     let mut scanner = Scanner {
         bytes: input.as_bytes(),
         pos: 0,
+        invalid_json_code,
+        duplicate_key_code,
     };
     scanner.scan_value(0)?;
     scanner.skip_ws();
     if scanner.pos != scanner.bytes.len() {
-        return Err(FfiPackError::new(
-            E_FFI_PACK_INVALID_MANIFEST,
-            "trailing bytes after JSON root in manifest.json",
-        ));
+        return Err(scanner.invalid("trailing bytes after JSON document"));
     }
     Ok(())
 }

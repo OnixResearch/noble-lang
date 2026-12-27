@@ -2813,12 +2813,56 @@ pub fn cmd_workflow_build(
     Ok(())
 }
 
-/// Executes `noble verify` with fail-closed `spec_verified` default enforcement & cache tamper check.
-pub fn cmd_workflow_verify(
+struct ArtifactActionCliArgs {
+    npkg_path: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    cache_key_arg: Option<String>,
+    nld1_path: Option<PathBuf>,
+    base_ndjson_path: Option<PathBuf>,
+    target_decl: Option<String>,
+    evidence_path: Option<PathBuf>,
+    override_policy: DiagnosticOverride,
+    exec_diag: ExecDiagnosticMode,
+    format: WorkflowOutputFormat,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArtifactActionKind {
+    Verify,
+    Run,
+}
+
+enum ParsedArtifactActionArgs {
+    HelpPrinted,
+    Parsed(ArtifactActionCliArgs),
+}
+
+fn parse_artifact_action_args(
     args: &[String],
-    _explicit_bin_dir: Option<&Path>,
-) -> Result<(), WorkflowError> {
-    let started = Instant::now();
+    kind: ArtifactActionKind,
+) -> Result<ParsedArtifactActionArgs, WorkflowError> {
+    let (cmd_label, usage_line) = match kind {
+        ArtifactActionKind::Verify => (
+            "noble verify",
+            concat!(
+                "usage: noble verify [<ARTIFACT.npkg>] [--npkg <PATH>] ",
+                "[--cache-dir <DIR> --cache-key <HEX>] [--nld1 <PATH> [--base <NDJSON>]] ",
+                "[--evidence <JSON>] ",
+                "[--allow-unreplayed-auth-only | --allow-compilation-verified-only] [--json]"
+            ),
+        ),
+        ArtifactActionKind::Run => (
+            "noble run",
+            concat!(
+                "usage: noble run [<ARTIFACT.npkg>] [--npkg <PATH>] ",
+                "[--cache-dir <DIR> --cache-key <HEX>] [--nld1 <PATH> [--base <NDJSON>]] ",
+                "[--evidence <JSON>] ",
+                "[--allow-unreplayed-auth-only | --allow-compilation-verified-only] ",
+                "[--unsafe-diagnostic-exec] [--json]"
+            ),
+        ),
+    };
+
     let mut npkg_path: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut cache_key_arg: Option<String> = None;
@@ -2827,16 +2871,15 @@ pub fn cmd_workflow_verify(
     let mut target_decl: Option<String> = None;
     let mut evidence_path: Option<PathBuf> = None;
     let mut override_policy = DiagnosticOverride::StrictDefault;
+    let mut exec_diag = ExecDiagnosticMode::NormalVerifiedOnly;
     let mut format = WorkflowOutputFormat::Text;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                println!(
-                    "usage: noble verify [<ARTIFACT.npkg>] [--npkg <PATH>] [--cache-dir <DIR> --cache-key <HEX>] [--nld1 <PATH> [--base <NDJSON>]] [--evidence <JSON>] [--allow-unreplayed-auth-only | --allow-compilation-verified-only] [--json]"
-                );
-                return Ok(());
+                println!("{usage_line}");
+                return Ok(ParsedArtifactActionArgs::HelpPrinted);
             }
             "--json" => {
                 format = WorkflowOutputFormat::Json;
@@ -2848,6 +2891,10 @@ pub fn cmd_workflow_verify(
             }
             "--allow-compilation-verified-only" => {
                 override_policy = DiagnosticOverride::AllowCompilationVerifiedOnly;
+                i += 1;
+            }
+            "--unsafe-diagnostic-exec" if kind == ArtifactActionKind::Run => {
+                exec_diag = ExecDiagnosticMode::UnsafeDiagnosticExec;
                 i += 1;
             }
             "--npkg" => {
@@ -2892,13 +2939,13 @@ pub fn cmd_workflow_verify(
                     i += 1;
                 } else if other.starts_with('-') {
                     return Err(WorkflowError::usage(format!(
-                        "unknown argument `{other}` for `noble verify`"
+                        "unknown argument `{other}` for `{cmd_label}`"
                     )));
                 } else {
                     if npkg_path.is_some() {
-                        return Err(WorkflowError::usage(
-                            "unexpected extra positional argument for `noble verify`",
-                        ));
+                        return Err(WorkflowError::usage(format!(
+                            "unexpected extra positional argument for `{cmd_label}`"
+                        )));
                     }
                     npkg_path = Some(PathBuf::from(other));
                     i += 1;
@@ -2906,6 +2953,42 @@ pub fn cmd_workflow_verify(
             }
         }
     }
+
+    Ok(ParsedArtifactActionArgs::Parsed(ArtifactActionCliArgs {
+        npkg_path,
+        cache_dir,
+        cache_key_arg,
+        nld1_path,
+        base_ndjson_path,
+        target_decl,
+        evidence_path,
+        override_policy,
+        exec_diag,
+        format,
+    }))
+}
+
+/// Executes `noble verify` with fail-closed `spec_verified` default enforcement & cache tamper check.
+pub fn cmd_workflow_verify(
+    args: &[String],
+    _explicit_bin_dir: Option<&Path>,
+) -> Result<(), WorkflowError> {
+    let started = Instant::now();
+    let ParsedArtifactActionArgs::Parsed(ArtifactActionCliArgs {
+        npkg_path,
+        cache_dir,
+        cache_key_arg,
+        nld1_path,
+        base_ndjson_path,
+        target_decl,
+        evidence_path,
+        override_policy,
+        exec_diag: _,
+        format,
+    }) = parse_artifact_action_args(args, ArtifactActionKind::Verify)?
+    else {
+        return Ok(());
+    };
 
     if npkg_path.as_deref().is_some_and(has_unpkg_extension) {
         return Err(WorkflowError::fail(
@@ -3583,98 +3666,21 @@ pub fn cmd_workflow_run(
     _explicit_bin_dir: Option<&Path>,
 ) -> Result<(), WorkflowError> {
     let started = Instant::now();
-    let mut npkg_path: Option<PathBuf> = None;
-    let mut cache_dir: Option<PathBuf> = None;
-    let mut cache_key_arg: Option<String> = None;
-    let mut nld1_path: Option<PathBuf> = None;
-    let mut base_ndjson_path: Option<PathBuf> = None;
-    let mut target_decl: Option<String> = None;
-    let mut evidence_path: Option<PathBuf> = None;
-    let mut override_policy = DiagnosticOverride::StrictDefault;
-    let mut exec_diag = ExecDiagnosticMode::NormalVerifiedOnly;
-    let mut format = WorkflowOutputFormat::Text;
-
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
-                println!(
-                    "usage: noble run [<ARTIFACT.npkg>] [--npkg <PATH>] [--cache-dir <DIR> --cache-key <HEX>] [--nld1 <PATH> [--base <NDJSON>]] [--evidence <JSON>] [--allow-unreplayed-auth-only | --allow-compilation-verified-only] [--unsafe-diagnostic-exec] [--json]"
-                );
-                return Ok(());
-            }
-            "--json" => {
-                format = WorkflowOutputFormat::Json;
-                i += 1;
-            }
-            "--allow-unreplayed-auth-only" => {
-                override_policy = DiagnosticOverride::AllowUnreplayedAuthOnly;
-                i += 1;
-            }
-            "--allow-compilation-verified-only" => {
-                override_policy = DiagnosticOverride::AllowCompilationVerifiedOnly;
-                i += 1;
-            }
-            "--unsafe-diagnostic-exec" => {
-                exec_diag = ExecDiagnosticMode::UnsafeDiagnosticExec;
-                i += 1;
-            }
-            "--npkg" => {
-                npkg_path = Some(PathBuf::from(next_arg(args, &mut i, "--npkg")?));
-            }
-            "--cache-dir" => {
-                cache_dir = Some(PathBuf::from(next_arg(args, &mut i, "--cache-dir")?));
-            }
-            "--cache-key" => {
-                cache_key_arg = Some(next_arg(args, &mut i, "--cache-key")?);
-            }
-            "--nld1" => {
-                nld1_path = Some(PathBuf::from(next_arg(args, &mut i, "--nld1")?));
-            }
-            "--base" => {
-                base_ndjson_path = Some(PathBuf::from(next_arg(args, &mut i, "--base")?));
-            }
-            "--target-decl" => {
-                target_decl = Some(next_arg(args, &mut i, "--target-decl")?);
-            }
-            "--evidence" => {
-                evidence_path = Some(PathBuf::from(next_arg(args, &mut i, "--evidence")?));
-            }
-            other => {
-                if let Some(v) = other.strip_prefix("--npkg=") {
-                    npkg_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--cache-dir=") {
-                    cache_dir = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--cache-key=") {
-                    cache_key_arg = Some(v.to_string());
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--nld1=") {
-                    nld1_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--base=") {
-                    base_ndjson_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if let Some(v) = other.strip_prefix("--evidence=") {
-                    evidence_path = Some(PathBuf::from(v));
-                    i += 1;
-                } else if other.starts_with('-') {
-                    return Err(WorkflowError::usage(format!(
-                        "unknown argument `{other}` for `noble run`"
-                    )));
-                } else {
-                    if npkg_path.is_some() {
-                        return Err(WorkflowError::usage(
-                            "unexpected extra positional argument for `noble run`",
-                        ));
-                    }
-                    npkg_path = Some(PathBuf::from(other));
-                    i += 1;
-                }
-            }
-        }
-    }
+    let ParsedArtifactActionArgs::Parsed(ArtifactActionCliArgs {
+        npkg_path,
+        cache_dir,
+        cache_key_arg,
+        nld1_path,
+        base_ndjson_path,
+        target_decl,
+        evidence_path,
+        override_policy,
+        exec_diag,
+        format,
+    }) = parse_artifact_action_args(args, ArtifactActionKind::Run)?
+    else {
+        return Ok(());
+    };
 
     // ALWAYS refuse `.unpkg` paths BEFORE any diagnostic override or execution logic!
     if npkg_path.as_deref().is_some_and(has_unpkg_extension) {

@@ -27,8 +27,9 @@ use noble_tools::spec_guide::{
     SpecGuideFormat, SPEC_CLI_HELP,
 };
 use noble_tools::stdlib_ffi_pack::{
-    export_ffi_pack, parse_kernel_selection, verify_ffi_pack, FfiPackConfig, FfiPackError,
-    FfiPackExportResult, FfiPackKernelRecord, FfiPackManifest, FfiPackVerifyReport,
+    export_ffi_pack, parse_kernel_selection,
+    reject_duplicate_json_keys as scan_reject_duplicate_json_keys, verify_ffi_pack, FfiPackConfig,
+    FfiPackError, FfiPackExportResult, FfiPackKernelRecord, FfiPackManifest, FfiPackVerifyReport,
     FFI_PACK_SCHEMA_V1,
 };
 use noble_tools::two_level_guard::{run_two_level_spec_guard, TwoLevelGuardReport};
@@ -108,7 +109,6 @@ const SCHEMA_NPKG_RECIPE_PROVENANCE_V1: &str = NPKG_RECIPE_PROVENANCE_SCHEMA_V1;
 const SCHEMA_NPKG_COMPACT_WITNESS_V1: &str = NPKG_COMPACT_WITNESS_SCHEMA_V1;
 
 const MAX_MANIFEST_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_JSON_SCAN_DEPTH: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputFormat {
@@ -4015,250 +4015,12 @@ fn cmd_dispatch(
 
 /// Zero-dependency strict JSON duplicate-key scanner (enforces unique keys at every object depth).
 fn reject_duplicate_json_keys(input: &str) -> Result<(), CliError> {
-    struct Scanner<'a> {
-        bytes: &'a [u8],
-        pos: usize,
-    }
-
-    impl<'a> Scanner<'a> {
-        fn skip_ws(&mut self) {
-            while let Some(&b) = self.bytes.get(self.pos) {
-                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        fn parse_string(&mut self) -> Result<String, CliError> {
-            if self.bytes.get(self.pos) != Some(&b'"') {
-                return Err(CliError::fail(
-                    "E_NPKG_PINNED_SPEC_INVALID",
-                    "expected JSON string",
-                ));
-            }
-            self.pos += 1;
-            let mut out = String::new();
-            while let Some(&b) = self.bytes.get(self.pos) {
-                self.pos += 1;
-                match b {
-                    b'"' => return Ok(out),
-                    b'\\' => {
-                        let esc = *self.bytes.get(self.pos).ok_or_else(|| {
-                            CliError::fail("E_NPKG_PINNED_SPEC_INVALID", "unterminated escape")
-                        })?;
-                        self.pos += 1;
-                        match esc {
-                            b'"' => out.push('"'),
-                            b'\\' => out.push('\\'),
-                            b'/' => out.push('/'),
-                            b'b' => out.push('\u{0008}'),
-                            b'f' => out.push('\u{000C}'),
-                            b'n' => out.push('\n'),
-                            b'r' => out.push('\r'),
-                            b't' => out.push('\t'),
-                            b'u' => {
-                                let hex_slice =
-                                    self.bytes.get(self.pos..self.pos + 4).ok_or_else(|| {
-                                        CliError::fail(
-                                            "E_NPKG_PINNED_SPEC_INVALID",
-                                            "truncated \\u escape",
-                                        )
-                                    })?;
-                                self.pos += 4;
-                                let hex_str = std::str::from_utf8(hex_slice).map_err(|_| {
-                                    CliError::fail(
-                                        "E_NPKG_PINNED_SPEC_INVALID",
-                                        "non-ASCII \\u escape",
-                                    )
-                                })?;
-                                let code = u32::from_str_radix(hex_str, 16).map_err(|_| {
-                                    CliError::fail(
-                                        "E_NPKG_PINNED_SPEC_INVALID",
-                                        "invalid \\u hex escape",
-                                    )
-                                })?;
-                                let ch = char::from_u32(code).ok_or_else(|| {
-                                    CliError::fail(
-                                        "E_NPKG_PINNED_SPEC_INVALID",
-                                        "invalid unicode scalar in \\u escape",
-                                    )
-                                })?;
-                                out.push(ch);
-                            }
-                            _ => {
-                                return Err(CliError::fail(
-                                    "E_NPKG_PINNED_SPEC_INVALID",
-                                    "unsupported JSON escape",
-                                ));
-                            }
-                        }
-                    }
-                    c if c < 0x20 => {
-                        return Err(CliError::fail(
-                            "E_NPKG_PINNED_SPEC_INVALID",
-                            "unescaped control character in JSON string",
-                        ));
-                    }
-                    first => {
-                        if first.is_ascii() {
-                            out.push(first as char);
-                        } else {
-                            let start = self.pos - 1;
-                            let mut end = self.pos;
-                            while end < self.bytes.len() && (self.bytes[end] & 0xC0) == 0x80 {
-                                end += 1;
-                            }
-                            let s = std::str::from_utf8(&self.bytes[start..end]).map_err(|_| {
-                                CliError::fail("E_NPKG_PINNED_SPEC_INVALID", "invalid UTF-8")
-                            })?;
-                            out.push_str(s);
-                            self.pos = end;
-                        }
-                    }
-                }
-            }
-            Err(CliError::fail(
-                "E_NPKG_PINNED_SPEC_INVALID",
-                "unterminated JSON string",
-            ))
-        }
-
-        fn scan_value(&mut self, depth: usize) -> Result<(), CliError> {
-            if depth > MAX_JSON_SCAN_DEPTH {
-                return Err(CliError::fail(
-                    "E_NPKG_PINNED_SPEC_INVALID",
-                    "JSON nesting depth exceeded",
-                ));
-            }
-            self.skip_ws();
-            let &b = self.bytes.get(self.pos).ok_or_else(|| {
-                CliError::fail("E_NPKG_PINNED_SPEC_INVALID", "unexpected EOF in JSON")
-            })?;
-            match b {
-                b'{' => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    if self.bytes.get(self.pos) == Some(&b'}') {
-                        self.pos += 1;
-                        return Ok(());
-                    }
-                    let mut seen = BTreeSet::new();
-                    loop {
-                        self.skip_ws();
-                        let key = self.parse_string()?;
-                        if !seen.insert(key.clone()) {
-                            return Err(CliError::fail(
-                                "E_WITNESS_DUPLICATE_JSON_KEY",
-                                format!("duplicate JSON key `{key}`"),
-                            ));
-                        }
-                        self.skip_ws();
-                        if self.bytes.get(self.pos) != Some(&b':') {
-                            return Err(CliError::fail(
-                                "E_NPKG_PINNED_SPEC_INVALID",
-                                "expected `:` after JSON key",
-                            ));
-                        }
-                        self.pos += 1;
-                        self.scan_value(depth + 1)?;
-                        self.skip_ws();
-                        match self.bytes.get(self.pos) {
-                            Some(&b',') => {
-                                self.pos += 1;
-                            }
-                            Some(&b'}') => {
-                                self.pos += 1;
-                                return Ok(());
-                            }
-                            _ => {
-                                return Err(CliError::fail(
-                                    "E_NPKG_PINNED_SPEC_INVALID",
-                                    "expected `,` or `}` in JSON object",
-                                ));
-                            }
-                        }
-                    }
-                }
-                b'[' => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    if self.bytes.get(self.pos) == Some(&b']') {
-                        self.pos += 1;
-                        return Ok(());
-                    }
-                    loop {
-                        self.scan_value(depth + 1)?;
-                        self.skip_ws();
-                        match self.bytes.get(self.pos) {
-                            Some(&b',') => {
-                                self.pos += 1;
-                            }
-                            Some(&b']') => {
-                                self.pos += 1;
-                                return Ok(());
-                            }
-                            _ => {
-                                return Err(CliError::fail(
-                                    "E_NPKG_PINNED_SPEC_INVALID",
-                                    "expected `,` or `]` in JSON array",
-                                ));
-                            }
-                        }
-                    }
-                }
-                b'"' => {
-                    let _ = self.parse_string()?;
-                    Ok(())
-                }
-                b't' => self.expect_lit(b"true"),
-                b'f' => self.expect_lit(b"false"),
-                b'n' => self.expect_lit(b"null"),
-                b'-' | b'0'..=b'9' => {
-                    while let Some(&nb) = self.bytes.get(self.pos) {
-                        if matches!(nb, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
-                            self.pos += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Ok(())
-                }
-                _ => Err(CliError::fail(
-                    "E_NPKG_PINNED_SPEC_INVALID",
-                    format!("unexpected JSON token byte 0x{b:02x}"),
-                )),
-            }
-        }
-
-        fn expect_lit(&mut self, lit: &[u8]) -> Result<(), CliError> {
-            let end = self.pos.saturating_add(lit.len());
-            if self.bytes.get(self.pos..end) == Some(lit) {
-                self.pos = end;
-                Ok(())
-            } else {
-                Err(CliError::fail(
-                    "E_NPKG_PINNED_SPEC_INVALID",
-                    "unexpected JSON literal",
-                ))
-            }
-        }
-    }
-
-    let mut scanner = Scanner {
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
-    scanner.scan_value(0)?;
-    scanner.skip_ws();
-    if scanner.pos != scanner.bytes.len() {
-        return Err(CliError::fail(
-            "E_NPKG_PINNED_SPEC_INVALID",
-            "trailing bytes after JSON document",
-        ));
-    }
-    Ok(())
+    scan_reject_duplicate_json_keys(
+        input,
+        "E_NPKG_PINNED_SPEC_INVALID",
+        "E_WITNESS_DUPLICATE_JSON_KEY",
+    )
+    .map_err(|(code, msg)| CliError::fail(code, msg))
 }
 
 // ===========================================================================

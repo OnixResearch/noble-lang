@@ -24,20 +24,18 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use noble_pcc::pqc_lms::encode_hex;
-use noble_verify_core::binary_delta_export::{
-    MAX_DELTA_WIRE_BYTES,
-};
-use noble_verify_ext::encode_delta_from_dag;
+use noble_verify_core::binary_delta_export::MAX_DELTA_WIRE_BYTES;
 use noble_verify_core::lean_kernel_nostd::{
     check_export_dag_kernel, BaseEnvCheckpoint, DeltaVerifyPolicy, KernelCheckLimits,
     NoStdKernelError, E_KERNEL_CYCLIC_DECL, E_KERNEL_DECL_LIMIT_EXCEEDED, E_KERNEL_FUEL_EXHAUSTED,
     E_KERNEL_UNKNOWN_CONST,
 };
 use noble_verify_core::option_b_dag::{
-    ExportDag, ExportDecl, ExportDeclDetail, ExportExpr, ExportRecRule, OptionBNoStdExprAst,
+    ExportDag, ExportDecl, ExportDeclDetail, ExportRecRule, OptionBNoStdExprAst,
     NOSTD_PERMITTED_AXIOMS,
 };
 use noble_verify_core::ports::{NoStdLeanKernel, NOSTD_LEAN_KERNEL_ID};
+use noble_verify_ext::encode_delta_from_dag;
 use serde::Serialize;
 
 /// Schema identifier for host-wrapped DAG-parallel `NoStdLeanKernel` verdicts.
@@ -807,7 +805,8 @@ pub fn check_delta_dag_parallel(
             max_wire_bytes: task.max_wire_bytes,
             limits: per_decl_limits,
         };
-        let report = kernel.verify_binary_delta_export(base_checkpoint, task.delta_bytes, &policy)?;
+        let report =
+            kernel.verify_binary_delta_export(base_checkpoint, task.delta_bytes, &policy)?;
         let root_name = report
             .target_root()
             .map(ToOwned::to_owned)
@@ -871,67 +870,19 @@ fn collect_decl_expr_const_ids(
     root_expr: u64,
     out: &mut BTreeSet<u32>,
 ) -> Result<(), NoStdKernelError> {
-    let mut stack = vec![root_expr];
-    let mut visited = BTreeSet::new();
-    while let Some(eid) = stack.pop() {
-        if !visited.insert(eid) {
-            continue;
-        }
-        let expr = dag.get_expr(eid).ok_or_else(|| {
+    crate::show_export::visit_export_expr_const_ids(
+        dag,
+        root_expr,
+        |name| {
+            out.insert(name);
+        },
+        |eid| {
             NoStdKernelError::new(
                 E_KERNEL_UNKNOWN_CONST,
                 format!("dangling expression id {eid} while building parallel DAG"),
             )
-        })?;
-        match *expr {
-            ExportExpr::BVar(_) | ExportExpr::Sort(_) | ExportExpr::Lit(_) => {}
-            ExportExpr::Const { name, us: _ } => {
-                out.insert(name);
-            }
-            ExportExpr::App { fn_expr, arg_expr } => {
-                stack.push(fn_expr);
-                stack.push(arg_expr);
-            }
-            ExportExpr::Lam {
-                binder_name: _,
-                binder_info: _,
-                ty,
-                body,
-            }
-            | ExportExpr::ForallE {
-                binder_name: _,
-                binder_info: _,
-                ty,
-                body,
-            } => {
-                stack.push(ty);
-                stack.push(body);
-            }
-            ExportExpr::LetE {
-                decl_name: _,
-                ty,
-                val,
-                body,
-                nondep: _,
-            } => {
-                stack.push(ty);
-                stack.push(val);
-                stack.push(body);
-            }
-            ExportExpr::Proj {
-                type_name,
-                idx: _,
-                struct_expr,
-            } => {
-                out.insert(type_name);
-                stack.push(struct_expr);
-            }
-            ExportExpr::MData { inner } => {
-                stack.push(inner);
-            }
-        }
-    }
-    Ok(())
+        },
+    )
 }
 
 fn collect_decl_direct_dep_ids(
@@ -1050,7 +1001,10 @@ fn build_atomic_decl_dag(
                 0,
                 dag.names().display(cur),
                 E_KERNEL_UNKNOWN_CONST,
-                format!("reachable declaration `{}` missing from DAG", dag.names().display(cur)),
+                format!(
+                    "reachable declaration `{}` missing from DAG",
+                    dag.names().display(cur)
+                ),
             )
         })?;
         let deps = collect_decl_direct_dep_ids(dag, decl).map_err(|e| {

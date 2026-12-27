@@ -1124,72 +1124,125 @@ fn compute_delta_decl_audit_hashes(
 // Dependency Collection (Iterative, Zero Native Recursion)
 // ============================================================================
 
-fn collect_export_expr_deps(
-    dag: &ExportDag,
-    root_expr: u64,
-    out: &mut BTreeSet<String>,
-) -> Result<(), WitnessCheckError> {
-    let mut stack: Vec<u64> = vec![root_expr];
-    let mut visited: BTreeSet<u64> = BTreeSet::new();
-    while let Some(eid) = stack.pop() {
-        if !visited.insert(eid) {
-            continue;
-        }
-        let expr = dag.get_expr(eid).ok_or_else(|| {
-            werr(
-                E_SHOW_LIMIT_EXCEEDED,
-                format!("dangling expression reference id {eid}"),
-            )
-        })?;
-        match *expr {
-            ExportExpr::BVar(_) | ExportExpr::Sort(_) | ExportExpr::Lit(_) => {}
-            ExportExpr::Const { name, us: _ } => {
-                out.insert(dag.names().display(name));
-            }
-            ExportExpr::App { fn_expr, arg_expr } => {
-                stack.push(fn_expr);
-                stack.push(arg_expr);
-            }
-            ExportExpr::Lam {
+enum ExprNodeRef<Id> {
+    Leaf,
+    Name(u32),
+    Child1(Id),
+    NameAndChild(u32, Id),
+    Child2(Id, Id),
+    Child3(Id, Id, Id),
+}
+
+macro_rules! project_expr_node_ref {
+    ($expr:expr, $ty:ident, { $($extra:pat => $extra_out:expr),* $(,)? }) => {
+        match *$expr {
+            $ty::BVar(_) | $ty::Sort(_) => ExprNodeRef::Leaf,
+            $ty::Const { name, us: _ } => ExprNodeRef::Name(name),
+            $ty::App { fn_expr, arg_expr } => ExprNodeRef::Child2(fn_expr, arg_expr),
+            $ty::Lam {
                 binder_name: _,
                 binder_info: _,
                 ty,
                 body,
             }
-            | ExportExpr::ForallE {
+            | $ty::ForallE {
                 binder_name: _,
                 binder_info: _,
                 ty,
                 body,
-            } => {
-                stack.push(ty);
-                stack.push(body);
-            }
-            ExportExpr::LetE {
+            } => ExprNodeRef::Child2(ty, body),
+            $ty::LetE {
                 decl_name: _,
                 ty,
                 val,
                 body,
                 nondep: _,
-            } => {
-                stack.push(ty);
-                stack.push(val);
-                stack.push(body);
-            }
-            ExportExpr::Proj {
+            } => ExprNodeRef::Child3(ty, val, body),
+            $ty::Proj {
                 type_name,
                 idx: _,
                 struct_expr,
-            } => {
-                out.insert(dag.names().display(type_name));
-                stack.push(struct_expr);
+            } => ExprNodeRef::NameAndChild(type_name, struct_expr),
+            $($extra => $extra_out,)*
+        }
+    };
+}
+
+fn walk_expr_dag<Id, E>(
+    root_expr: Id,
+    mut get_node: impl FnMut(Id) -> Result<ExprNodeRef<Id>, E>,
+    mut on_name: impl FnMut(u32),
+) -> Result<(), E>
+where
+    Id: Copy + Ord,
+{
+    let mut stack: Vec<Id> = vec![root_expr];
+    let mut visited: BTreeSet<Id> = BTreeSet::new();
+    while let Some(eid) = stack.pop() {
+        if !visited.insert(eid) {
+            continue;
+        }
+        match get_node(eid)? {
+            ExprNodeRef::Leaf => {}
+            ExprNodeRef::Name(name) => on_name(name),
+            ExprNodeRef::Child1(c0) => stack.push(c0),
+            ExprNodeRef::NameAndChild(name, c0) => {
+                on_name(name);
+                stack.push(c0);
             }
-            ExportExpr::MData { inner } => {
-                stack.push(inner);
+            ExprNodeRef::Child2(c0, c1) => {
+                stack.push(c0);
+                stack.push(c1);
+            }
+            ExprNodeRef::Child3(c0, c1, c2) => {
+                stack.push(c0);
+                stack.push(c1);
+                stack.push(c2);
             }
         }
     }
     Ok(())
+}
+
+/// Iteratively visits every constant / projection type `u32` name id referenced by `root_expr`
+/// in `dag`, avoiding native recursion.
+pub(crate) fn visit_export_expr_const_ids<E>(
+    dag: &ExportDag,
+    root_expr: u64,
+    on_name: impl FnMut(u32),
+    mut on_dangling: impl FnMut(u64) -> E,
+) -> Result<(), E> {
+    walk_expr_dag(
+        root_expr,
+        |eid| {
+            let expr = dag.get_expr(eid).ok_or_else(|| on_dangling(eid))?;
+            Ok(project_expr_node_ref!(expr, ExportExpr, {
+                ExportExpr::Lit(_) => ExprNodeRef::Leaf,
+                ExportExpr::MData { inner } => ExprNodeRef::Child1(inner),
+            }))
+        },
+        on_name,
+    )
+}
+
+fn collect_export_expr_deps(
+    dag: &ExportDag,
+    root_expr: u64,
+    out: &mut BTreeSet<String>,
+) -> Result<(), WitnessCheckError> {
+    visit_export_expr_const_ids(
+        dag,
+        root_expr,
+        |name| {
+            out.insert(dag.names().display(name));
+        },
+        |eid| {
+            werr(
+                E_SHOW_LIMIT_EXCEEDED,
+                format!("dangling expression reference id {eid}"),
+            )
+        },
+    )
 }
 
 fn collect_export_decl_deps(
@@ -1272,67 +1325,23 @@ fn collect_delta_expr_deps(
     root_expr: u32,
     out: &mut BTreeSet<String>,
 ) -> Result<(), WitnessCheckError> {
-    let mut stack: Vec<u32> = vec![root_expr];
-    let mut visited: BTreeSet<u32> = BTreeSet::new();
-    while let Some(eid) = stack.pop() {
-        if !visited.insert(eid) {
-            continue;
-        }
-        let expr = delta.exprs().get(eid as usize).ok_or_else(|| {
-            werr(
-                E_SHOW_LIMIT_EXCEEDED,
-                format!("NLD1 dangling expression index {eid}"),
-            )
-        })?;
-        match *expr {
-            DeltaExpr::BVar(_)
-            | DeltaExpr::Sort(_)
-            | DeltaExpr::NatLit(_)
-            | DeltaExpr::StrLit(_) => {}
-            DeltaExpr::Const { name, us: _ } => {
-                out.insert(delta.display_name(name));
-            }
-            DeltaExpr::App { fn_expr, arg_expr } => {
-                stack.push(fn_expr);
-                stack.push(arg_expr);
-            }
-            DeltaExpr::Lam {
-                binder_name: _,
-                binder_info: _,
-                ty,
-                body,
-            }
-            | DeltaExpr::ForallE {
-                binder_name: _,
-                binder_info: _,
-                ty,
-                body,
-            } => {
-                stack.push(ty);
-                stack.push(body);
-            }
-            DeltaExpr::LetE {
-                decl_name: _,
-                ty,
-                val,
-                body,
-                nondep: _,
-            } => {
-                stack.push(ty);
-                stack.push(val);
-                stack.push(body);
-            }
-            DeltaExpr::Proj {
-                type_name,
-                idx: _,
-                struct_expr,
-            } => {
-                out.insert(delta.display_name(type_name));
-                stack.push(struct_expr);
-            }
-        }
-    }
-    Ok(())
+    walk_expr_dag(
+        root_expr,
+        |eid| {
+            let expr = delta.exprs().get(eid as usize).ok_or_else(|| {
+                werr(
+                    E_SHOW_LIMIT_EXCEEDED,
+                    format!("NLD1 dangling expression index {eid}"),
+                )
+            })?;
+            Ok(project_expr_node_ref!(expr, DeltaExpr, {
+                DeltaExpr::NatLit(_) | DeltaExpr::StrLit(_) => ExprNodeRef::Leaf,
+            }))
+        },
+        |name| {
+            out.insert(delta.display_name(name));
+        },
+    )
 }
 
 fn collect_delta_decl_deps(
