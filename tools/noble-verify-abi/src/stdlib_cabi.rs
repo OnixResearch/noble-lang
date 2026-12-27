@@ -371,10 +371,9 @@ pub unsafe extern "C" fn noble_stdlib_lms_verify(
             .map_err(|e| map_npkg_v3_err_to_abi(e.kind))?;
             let hss_sig = noble_verify_core::pqc_lms::HssSignature::from_bytes(sig_bytes)
                 .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
-            let verified = noble_verify_core::pqc_lms::verify_hss_signature(
-                &hss_pk, msg_bytes, &hss_sig,
-            )
-            .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
+            let verified =
+                noble_verify_core::pqc_lms::verify_hss_signature(&hss_pk, msg_bytes, &hss_sig)
+                    .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
             unsafe {
                 write_optional_out(
                     out,
@@ -400,10 +399,9 @@ pub unsafe extern "C" fn noble_stdlib_lms_verify(
         .map_err(|e| map_npkg_v3_err_to_abi(e.kind))?;
         let lms_sig = noble_verify_core::pqc_lms::LmsSignature::from_bytes(sig_bytes)
             .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
-        let verified = noble_verify_core::pqc_lms::verify_lms_signature(
-            &lms_pk, &lms_sig, msg_bytes,
-        )
-        .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
+        let verified =
+            noble_verify_core::pqc_lms::verify_lms_signature(&lms_pk, &lms_sig, msg_bytes)
+                .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
         unsafe {
             write_optional_out(
                 out,
@@ -465,7 +463,12 @@ pub unsafe extern "C" fn noble_stdlib_strict_json_validate(
             max_depth as usize
         };
         let bytes = unsafe {
-            borrow_required_bytes(json_ptr, json_len, STDLIB_MAX_JSON_BYTES, AbiStatus::LenOverflow)
+            borrow_required_bytes(
+                json_ptr,
+                json_len,
+                STDLIB_MAX_JSON_BYTES,
+                AbiStatus::LenOverflow,
+            )
         }?;
         validate_strict_json_document(bytes, eff_depth).map_err(map_strict_json_err)?;
         let doc_blake3 = *blake3::hash(bytes).as_bytes();
@@ -498,7 +501,12 @@ pub unsafe extern "C" fn noble_stdlib_utf8_validate(
             }
         }
         let bytes = unsafe {
-            borrow_required_bytes(bytes_ptr, bytes_len, STDLIB_MAX_UTF8_BYTES, AbiStatus::LenOverflow)
+            borrow_required_bytes(
+                bytes_ptr,
+                bytes_len,
+                STDLIB_MAX_UTF8_BYTES,
+                AbiStatus::LenOverflow,
+            )
         }?;
         let mut pos: usize = 0;
         let mut scalar_count: u64 = 0;
@@ -685,7 +693,12 @@ pub unsafe extern "C" fn noble_stdlib_asn1_der_header(
             }
         }
         let bytes = unsafe {
-            borrow_required_bytes(der_ptr, der_len, STDLIB_MAX_DER_BYTES, AbiStatus::LenOverflow)
+            borrow_required_bytes(
+                der_ptr,
+                der_len,
+                STDLIB_MAX_DER_BYTES,
+                AbiStatus::LenOverflow,
+            )
         }?;
         if bytes.len() < 2 {
             return Err(AbiStatus::StdlibAsn1DerInvalid);
@@ -868,7 +881,12 @@ pub unsafe extern "C" fn noble_stdlib_mcp_policy_eval(
             (max_len as usize).min(STDLIB_MAX_MCP_BYTES)
         };
         let bytes = unsafe {
-            borrow_required_bytes(req_ptr, req_len, STDLIB_MAX_MCP_BYTES, AbiStatus::StdlibMcpLen)
+            borrow_required_bytes(
+                req_ptr,
+                req_len,
+                STDLIB_MAX_MCP_BYTES,
+                AbiStatus::StdlibMcpLen,
+            )
         }?;
         if bytes.len() < 2 || bytes.len() > eff_max {
             unsafe {
@@ -990,24 +1008,28 @@ pub unsafe extern "C" fn noble_stdlib_mcp_policy_eval(
                 }
                 b'"' => {
                     let mut cap = [0u8; 32];
-                    let (next_pos, cap_len, cap_exact) =
-                        match scan_and_check_mcp_json_string(bytes, pos, strict_backslash, &mut cap) {
-                            Ok(v) => v,
-                            Err((status, off)) => {
-                                unsafe {
-                                    let _ = write_optional_out(
-                                        out,
-                                        NobleStdlibMcpPolicyOut {
-                                            decision_code: status.as_i32(),
-                                            matched_method_id,
-                                            offending_offset: off as u64,
-                                            scanned_bytes: pos as u64,
-                                        },
-                                    );
-                                }
-                                return Err(status);
+                    let (next_pos, cap_len, cap_exact) = match scan_and_check_mcp_json_string(
+                        bytes,
+                        pos,
+                        strict_backslash,
+                        &mut cap,
+                    ) {
+                        Ok(v) => v,
+                        Err((status, off)) => {
+                            unsafe {
+                                let _ = write_optional_out(
+                                    out,
+                                    NobleStdlibMcpPolicyOut {
+                                        decision_code: status.as_i32(),
+                                        matched_method_id,
+                                        offending_offset: off as u64,
+                                        scanned_bytes: pos as u64,
+                                    },
+                                );
                             }
-                        };
+                            return Err(status);
+                        }
+                    };
                     if depth == 1 {
                         let s = &cap[..cap_len];
                         if expect_top_key {
@@ -1072,8 +1094,8 @@ pub unsafe extern "C" fn noble_stdlib_mcp_policy_eval(
 #[cfg(feature = "std")]
 mod stmt_json_parser {
     use noble_pcc_elf_core::tcb_parsers::strict_json_core::{
-        parse_strict_u64_decimal, scan_json_string_end, skip_json_ws, validate_strict_json_document,
-        STRICT_JSON_MAX_DEPTH,
+        parse_strict_u64_decimal, scan_json_string_end, skip_json_ws,
+        validate_strict_json_document, STRICT_JSON_MAX_DEPTH,
     };
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 
@@ -1153,67 +1175,25 @@ mod stmt_json_parser {
                 }
                 let key = self.parse_plain_string()?;
                 self.expect_byte(b':')?;
+                fn set_unique<T>(slot: &mut Option<T>, val: T) -> Result<(), AbiStatus> {
+                    if slot.replace(val).is_some() {
+                        return Err(AbiStatus::NpkgV3UnboundStatement);
+                    }
+                    Ok(())
+                }
                 match key.as_str() {
-                    "kind" => {
-                        if kind.replace(self.parse_plain_string()?).is_some() {
-                            return Err(AbiStatus::NpkgV3UnboundStatement);
-                        }
-                    }
-                    "idx" => {
-                        if idx_val.replace(self.parse_u64()?).is_some() {
-                            return Err(AbiStatus::NpkgV3UnboundStatement);
-                        }
-                    }
-                    "level" => {
-                        if level_val.replace(self.parse_u64()?).is_some() {
-                            return Err(AbiStatus::NpkgV3UnboundStatement);
-                        }
-                    }
-                    "name" => {
-                        if name_val.replace(self.parse_plain_string()?).is_some() {
-                            return Err(AbiStatus::NpkgV3UnboundStatement);
-                        }
-                    }
-                    "value" => {
-                        if value_val.replace(self.parse_plain_string()?).is_some() {
-                            return Err(AbiStatus::NpkgV3UnboundStatement);
-                        }
-                    }
-                    "type_name" => {
-                        if type_name_val.replace(self.parse_plain_string()?).is_some() {
-                            return Err(AbiStatus::NpkgV3UnboundStatement);
-                        }
-                    }
-                    "fn" => {
-                        if fn_ast.replace(self.parse_ast(depth + 1)?).is_some() {
-                            return Err(AbiStatus::NpkgV3UnboundStatement);
-                        }
-                    }
-                    "arg" => {
-                        if arg_ast.replace(self.parse_ast(depth + 1)?).is_some() {
-                            return Err(AbiStatus::NpkgV3UnboundStatement);
-                        }
-                    }
-                    "ty" => {
-                        if ty_ast.replace(self.parse_ast(depth + 1)?).is_some() {
-                            return Err(AbiStatus::NpkgV3UnboundStatement);
-                        }
-                    }
-                    "val" => {
-                        if val_ast.replace(self.parse_ast(depth + 1)?).is_some() {
-                            return Err(AbiStatus::NpkgV3UnboundStatement);
-                        }
-                    }
-                    "body" => {
-                        if body_ast.replace(self.parse_ast(depth + 1)?).is_some() {
-                            return Err(AbiStatus::NpkgV3UnboundStatement);
-                        }
-                    }
-                    "struct_expr" => {
-                        if struct_expr_ast.replace(self.parse_ast(depth + 1)?).is_some() {
-                            return Err(AbiStatus::NpkgV3UnboundStatement);
-                        }
-                    }
+                    "kind" => set_unique(&mut kind, self.parse_plain_string()?)?,
+                    "idx" => set_unique(&mut idx_val, self.parse_u64()?)?,
+                    "level" => set_unique(&mut level_val, self.parse_u64()?)?,
+                    "name" => set_unique(&mut name_val, self.parse_plain_string()?)?,
+                    "value" => set_unique(&mut value_val, self.parse_plain_string()?)?,
+                    "type_name" => set_unique(&mut type_name_val, self.parse_plain_string()?)?,
+                    "fn" => set_unique(&mut fn_ast, self.parse_ast(depth + 1)?)?,
+                    "arg" => set_unique(&mut arg_ast, self.parse_ast(depth + 1)?)?,
+                    "ty" => set_unique(&mut ty_ast, self.parse_ast(depth + 1)?)?,
+                    "val" => set_unique(&mut val_ast, self.parse_ast(depth + 1)?)?,
+                    "body" => set_unique(&mut body_ast, self.parse_ast(depth + 1)?)?,
+                    "struct_expr" => set_unique(&mut struct_expr_ast, self.parse_ast(depth + 1)?)?,
                     _ => return Err(AbiStatus::NpkgV3UnboundStatement),
                 }
                 self.skip_ws();
@@ -1242,48 +1222,175 @@ mod stmt_json_parser {
                 body_ast,
                 struct_expr_ast,
             ) {
-                (Some("bvar"), Some(idx), None, None, None, None, None, None, None, None, None, None) => {
-                    Ok(OptionBNoStdExprAst::BVar(idx))
-                }
-                (Some("sort"), None, Some(level), None, None, None, None, None, None, None, None, None) => {
-                    Ok(OptionBNoStdExprAst::Sort(level))
-                }
-                (Some("const"), None, None, Some(name), None, None, None, None, None, None, None, None) => {
-                    Ok(OptionBNoStdExprAst::Const(name))
-                }
-                (Some("nat"), None, None, Some(val), None, None, None, None, None, None, None, None)
-                | (Some("nat"), None, None, None, Some(val), None, None, None, None, None, None, None) => {
+                (
+                    Some("bvar"),
+                    Some(idx),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ) => Ok(OptionBNoStdExprAst::BVar(idx)),
+                (
+                    Some("sort"),
+                    None,
+                    Some(level),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ) => Ok(OptionBNoStdExprAst::Sort(level)),
+                (
+                    Some("const"),
+                    None,
+                    None,
+                    Some(name),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ) => Ok(OptionBNoStdExprAst::Const(name)),
+                (
+                    Some("nat"),
+                    None,
+                    None,
+                    Some(val),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                | (
+                    Some("nat"),
+                    None,
+                    None,
+                    None,
+                    Some(val),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ) => {
                     if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                         return Err(AbiStatus::NpkgV3UnboundStatement);
                     }
                     Ok(OptionBNoStdExprAst::NatVal(val))
                 }
-                (Some("str"), None, None, Some(val), None, None, None, None, None, None, None, None)
-                | (Some("str"), None, None, None, Some(val), None, None, None, None, None, None, None) => {
-                    Ok(OptionBNoStdExprAst::StrVal(val))
-                }
-                (Some("app"), None, None, None, None, None, Some(f), Some(a), None, None, None, None) => {
-                    Ok(OptionBNoStdExprAst::App(Box::new(f), Box::new(a)))
-                }
-                (Some("forall"), None, None, None, None, None, None, None, Some(ty), None, Some(body), None) => {
-                    Ok(OptionBNoStdExprAst::ForallE {
-                        ty: Box::new(ty),
-                        body: Box::new(body),
-                    })
-                }
-                (Some("lam"), None, None, None, None, None, None, None, Some(ty), None, Some(body), None) => {
-                    Ok(OptionBNoStdExprAst::Lam {
-                        ty: Box::new(ty),
-                        body: Box::new(body),
-                    })
-                }
-                (Some("let"), None, None, None, None, None, None, None, Some(ty), Some(val), Some(body), None) => {
-                    Ok(OptionBNoStdExprAst::LetE {
-                        ty: Box::new(ty),
-                        val: Box::new(val),
-                        body: Box::new(body),
-                    })
-                }
+                (
+                    Some("str"),
+                    None,
+                    None,
+                    Some(val),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                | (
+                    Some("str"),
+                    None,
+                    None,
+                    None,
+                    Some(val),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ) => Ok(OptionBNoStdExprAst::StrVal(val)),
+                (
+                    Some("app"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(f),
+                    Some(a),
+                    None,
+                    None,
+                    None,
+                    None,
+                ) => Ok(OptionBNoStdExprAst::App(Box::new(f), Box::new(a))),
+                (
+                    Some("forall"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(ty),
+                    None,
+                    Some(body),
+                    None,
+                ) => Ok(OptionBNoStdExprAst::ForallE {
+                    ty: Box::new(ty),
+                    body: Box::new(body),
+                }),
+                (
+                    Some("lam"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(ty),
+                    None,
+                    Some(body),
+                    None,
+                ) => Ok(OptionBNoStdExprAst::Lam {
+                    ty: Box::new(ty),
+                    body: Box::new(body),
+                }),
+                (
+                    Some("let"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(ty),
+                    Some(val),
+                    Some(body),
+                    None,
+                ) => Ok(OptionBNoStdExprAst::LetE {
+                    ty: Box::new(ty),
+                    val: Box::new(val),
+                    body: Box::new(body),
+                }),
                 (
                     Some("proj"),
                     Some(idx),
@@ -1437,7 +1544,12 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
                 _ => return Err(AbiStatus::InvalidArg),
             };
             let pin_raw = unsafe {
-                borrow_required_bytes(desc.meaning_closure_blake3_32, 32, 32, AbiStatus::InvalidArg)
+                borrow_required_bytes(
+                    desc.meaning_closure_blake3_32,
+                    32,
+                    32,
+                    AbiStatus::InvalidArg,
+                )
             }?;
             let mut meaning_closure_blake3 = [0u8; 32];
             meaning_closure_blake3.copy_from_slice(pin_raw);
@@ -1471,7 +1583,12 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
             }
             (false, false, false, false) => {
                 let pk_bytes = unsafe {
-                    borrow_required_bytes(lms_pubkey_ptr, lms_pubkey_len, 256, AbiStatus::InvalidArg)
+                    borrow_required_bytes(
+                        lms_pubkey_ptr,
+                        lms_pubkey_len,
+                        256,
+                        AbiStatus::InvalidArg,
+                    )
                 }?;
                 let sig_bytes = unsafe {
                     borrow_required_bytes(lms_sig_ptr, lms_sig_len, 16_384, AbiStatus::InvalidArg)
@@ -1550,22 +1667,19 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
             limits: noble_verify_core::KernelCheckLimits::default_nostd(),
         };
 
-        let admitted = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit(
-            npkg_bytes,
-            &auth,
-            &policy,
-        )
-        .map_err(|e| {
-            if e.kind == noble_verify_core::npkg_v3_core::NpkgV3ErrorKind::ReplayFailed
-                && (e.message.contains("STMT_MISMATCH")
-                    || e.message.contains("statement")
-                    || e.message.contains("expected_stmt"))
-            {
-                AbiStatus::NpkgV3UnboundStatement
-            } else {
-                map_npkg_v3_err_to_abi(e.kind)
-            }
-        })?;
+        let admitted =
+            noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit(npkg_bytes, &auth, &policy)
+                .map_err(|e| {
+                if e.kind == noble_verify_core::npkg_v3_core::NpkgV3ErrorKind::ReplayFailed
+                    && (e.message.contains("STMT_MISMATCH")
+                        || e.message.contains("statement")
+                        || e.message.contains("expected_stmt"))
+                {
+                    AbiStatus::NpkgV3UnboundStatement
+                } else {
+                    map_npkg_v3_err_to_abi(e.kind)
+                }
+            })?;
 
         let view = admitted.view();
         let s = view.structure();
@@ -1625,4 +1739,3 @@ enum ParsedStdlibPqc {
         noble_verify_core::pqc_lms::HssSignature,
     ),
 }
-

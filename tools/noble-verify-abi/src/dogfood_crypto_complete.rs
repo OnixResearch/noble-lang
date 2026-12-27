@@ -100,6 +100,17 @@ impl AdmittedCryptoCompleteRuntime {
         Ok(rc)
     }
 
+    unsafe fn call_fixed_rw(
+        &self,
+        sym: &str,
+        ctx: &mut [u8],
+        io: &mut [u8],
+        op: i64,
+        arg: i64,
+    ) -> Result<i64, DogfoodRuntimeError> {
+        unsafe { self.runtime.call_symbol_rw(sym, ctx, io, op, arg) }
+    }
+
     /// Execute FIPS 203 ML-KEM-1024 polynomial codec/sampling (`op = 1..=5`) natively.
     pub fn mlkem1024_poly_op(
         &self,
@@ -109,10 +120,7 @@ impl AdmittedCryptoCompleteRuntime {
     ) -> Result<i64, DogfoodRuntimeError> {
         let mut ctx = [0u8; 64];
         // SAFETY: `@pre writable_const 0 64`, `@pre writable_const 1 1024`.
-        unsafe {
-            self.runtime
-                .call_symbol_rw("mlkem1024_poly_exec", &mut ctx, io, op, arg)
-        }
+        unsafe { self.call_fixed_rw("mlkem1024_poly_exec", &mut ctx, io, op, arg) }
     }
 
     /// Execute FIPS 203 ML-KEM-1024 fast cached-zeta NTT (`op = 1..=5, 10..=13`) natively.
@@ -124,10 +132,7 @@ impl AdmittedCryptoCompleteRuntime {
         arg: i64,
     ) -> Result<i64, DogfoodRuntimeError> {
         // SAFETY: `@pre writable_const 0 1024`, `@pre writable_const 1 2048`.
-        unsafe {
-            self.runtime
-                .call_symbol_rw("mlkem1024_ntt_fast_exec", ctx, io, op, arg)
-        }
+        unsafe { self.call_fixed_rw("mlkem1024_ntt_fast_exec", ctx, io, op, arg) }
     }
 
     /// Execute FIPS 203 ML-KEM-1024 ACVP codec + SampleNTT (`op = 1..=6`) natively.
@@ -139,10 +144,7 @@ impl AdmittedCryptoCompleteRuntime {
         arg: i64,
     ) -> Result<i64, DogfoodRuntimeError> {
         // SAFETY: `@pre writable_const 0 64`, `@pre writable_const 1 1536`.
-        unsafe {
-            self.runtime
-                .call_symbol_rw("mlkem1024_acvp_codec_exec", ctx, io, op, arg)
-        }
+        unsafe { self.call_fixed_rw("mlkem1024_acvp_codec_exec", ctx, io, op, arg) }
     }
 
     /// Execute FIPS 204 ML-DSA-87 Power2Round/Decompose/Hints/Norm (`op = 1..=8`) natively.
@@ -154,10 +156,7 @@ impl AdmittedCryptoCompleteRuntime {
     ) -> Result<i64, DogfoodRuntimeError> {
         let mut ctx = [0u8; 64];
         // SAFETY: `@pre writable_const 0 64`, `@pre writable_const 1 4096`.
-        unsafe {
-            self.runtime
-                .call_symbol_rw("ml_dsa87_poly_exec", &mut ctx, io, op, arg)
-        }
+        unsafe { self.call_fixed_rw("ml_dsa87_poly_exec", &mut ctx, io, op, arg) }
     }
 
     /// Execute FIPS 204 ML-DSA-87 fast cached-zeta NTT (`op = 1..=5, 10..=13`) natively.
@@ -169,10 +168,7 @@ impl AdmittedCryptoCompleteRuntime {
         arg: i64,
     ) -> Result<i64, DogfoodRuntimeError> {
         // SAFETY: `@pre writable_const 0 2048`, `@pre writable_const 1 4096`.
-        unsafe {
-            self.runtime
-                .call_symbol_rw("ml_dsa87_ntt_fast_exec", ctx, io, op, arg)
-        }
+        unsafe { self.call_fixed_rw("ml_dsa87_ntt_fast_exec", ctx, io, op, arg) }
     }
 
     /// Execute FIPS 204 ML-DSA-87 ACVP BitPack / HintBitUnpack / ZNormGate (`op = 1..=6`) natively.
@@ -184,10 +180,7 @@ impl AdmittedCryptoCompleteRuntime {
         arg: i64,
     ) -> Result<i64, DogfoodRuntimeError> {
         // SAFETY: `@pre writable_const 0 64`, `@pre writable_const 1 4096`.
-        unsafe {
-            self.runtime
-                .call_symbol_rw("mldsa87_acvp_codec_exec", ctx, io, op, arg)
-        }
+        unsafe { self.call_fixed_rw("mldsa87_acvp_codec_exec", ctx, io, op, arg) }
     }
 
     /// Execute Hybrid PQ TLS 1.3 handshake key-schedule & AEAD record layer (`op = 1..=5`) natively.
@@ -199,10 +192,7 @@ impl AdmittedCryptoCompleteRuntime {
         arg: i64,
     ) -> Result<i64, DogfoodRuntimeError> {
         // SAFETY: `@pre writable_const 0 4096`, `@pre writable_const 1 4096`.
-        unsafe {
-            self.runtime
-                .call_symbol_rw("pq_tls13_record_exec", world, io, op, arg)
-        }
+        unsafe { self.call_fixed_rw("pq_tls13_record_exec", world, io, op, arg) }
     }
 
     fn call_levenshtein_sym(

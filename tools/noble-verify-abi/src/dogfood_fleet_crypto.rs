@@ -169,6 +169,54 @@ impl AdmittedFleetCryptoRuntime {
         )
     }
 
+    fn expect_rc(rc: i64, expected: i64, label: &str) -> Result<(), DogfoodRuntimeError> {
+        if rc != expected {
+            return Err(DogfoodRuntimeError::new(
+                E_D5_KERNEL_FAILED,
+                format!("{label} returned rc={rc} (expected {expected})"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn chacha20_init_ctx(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> Vec<u8> {
+        let mut ctx = vec![0u8; 256];
+        ctx[0..32].copy_from_slice(key);
+        ctx[32..44].copy_from_slice(nonce);
+        ctx[44..48].copy_from_slice(&counter.to_le_bytes());
+        ctx
+    }
+
+    fn keccak_fixed_output<const N: usize>(
+        &self,
+        op: i64,
+        msg: &[u8],
+        label: &str,
+    ) -> Result<[u8; N], DogfoodRuntimeError> {
+        if msg.len() > KECCAK_MAX_INPUT_BYTES {
+            return Err(DogfoodRuntimeError::new(
+                E_D5_INPUT_TOO_LARGE,
+                format!("{label} msg {} > {KECCAK_MAX_INPUT_BYTES}", msg.len()),
+            ));
+        }
+        let mut ctx = vec![0u8; 1024];
+        let mut io = vec![0u8; 2048];
+        io[..msg.len()].copy_from_slice(msg);
+        let len_i64 = i64::try_from(msg.len()).map_err(|_| {
+            DogfoodRuntimeError::new(E_D5_INPUT_TOO_LARGE, format!("{label} len overflow"))
+        })?;
+        // SAFETY: `@pre writable_const 0 1024`, `@pre writable_const 1 2048`.
+        let rc = unsafe {
+            self.runtime
+                .call_symbol_rw("keccak_f1600_exec", &mut ctx, &mut io, op, len_i64)?
+        };
+        let expected_rc = i64::try_from(N).unwrap_or(-1);
+        Self::expect_rc(rc, expected_rc, label)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(&io[1024..1024 + N]);
+        Ok(out)
+    }
+
     /// Initialize FIPS 180-4 SHA-256 IV via native `noble_stdlib_sha256_compress` (`op=2`).
     pub fn sha256_init_iv(&self) -> Result<[u8; 32], DogfoodRuntimeError> {
         let mut state = [0u8; 32];
@@ -183,12 +231,7 @@ impl AdmittedFleetCryptoRuntime {
                 0,
             )?
         };
-        if rc != 32 {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_KERNEL_FAILED,
-                format!("sha256_init_iv returned rc={rc} (expected 32)"),
-            ));
-        }
+        Self::expect_rc(rc, 32, "sha256_init_iv")?;
         Ok(state)
     }
 
@@ -311,22 +354,14 @@ impl AdmittedFleetCryptoRuntime {
         nonce: &[u8; 12],
         counter: u32,
     ) -> Result<[u8; 64], DogfoodRuntimeError> {
-        let mut ctx = vec![0u8; 256];
-        ctx[0..32].copy_from_slice(key);
-        ctx[32..44].copy_from_slice(nonce);
-        ctx[44..48].copy_from_slice(&counter.to_le_bytes());
+        let mut ctx = Self::chacha20_init_ctx(key, nonce, counter);
         let mut io = vec![0u8; 2048];
         // SAFETY: `@pre writable_const 0 256`, `@pre writable_const 1 2048`.
         let rc = unsafe {
             self.runtime
                 .call_symbol_rw("rfc8439_chacha20_exec", &mut ctx, &mut io, 1, 0)?
         };
-        if rc != 64 {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_KERNEL_FAILED,
-                format!("chacha20_block returned rc={rc} (expected 64)"),
-            ));
-        }
+        Self::expect_rc(rc, 64, "chacha20_block")?;
         let mut out = [0u8; 64];
         out.copy_from_slice(&io[0..64]);
         Ok(out)
@@ -346,10 +381,7 @@ impl AdmittedFleetCryptoRuntime {
                 format!("chacha20_xor input {} > {CHACHA_MAX_IO_BYTES}", input.len()),
             ));
         }
-        let mut ctx = vec![0u8; 256];
-        ctx[0..32].copy_from_slice(key);
-        ctx[32..44].copy_from_slice(nonce);
-        ctx[44..48].copy_from_slice(&counter.to_le_bytes());
+        let mut ctx = Self::chacha20_init_ctx(key, nonce, counter);
         let mut io = vec![0u8; 2048];
         io[..input.len()].copy_from_slice(input);
         let len_i64 = i64::try_from(input.len()).map_err(|_| {
@@ -360,12 +392,7 @@ impl AdmittedFleetCryptoRuntime {
             self.runtime
                 .call_symbol_rw("rfc8439_chacha20_exec", &mut ctx, &mut io, 2, len_i64)?
         };
-        if rc != len_i64 {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_KERNEL_FAILED,
-                format!("chacha20_xor returned rc={rc} (expected {len_i64})"),
-            ));
-        }
+        Self::expect_rc(rc, len_i64, "chacha20_xor")?;
         Ok(io[1024..1024 + input.len()].to_vec())
     }
 
@@ -403,12 +430,7 @@ impl AdmittedFleetCryptoRuntime {
             self.runtime
                 .call_symbol_rw("rfc8439_poly1305_exec", &mut ctx, &mut io, 1, len_i64)?
         };
-        if rc != 16 {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_KERNEL_FAILED,
-                format!("poly1305_mac returned rc={rc} (expected 16)"),
-            ));
-        }
+        Self::expect_rc(rc, 16, "poly1305_mac")?;
         let mut tag = [0u8; 16];
         tag.copy_from_slice(&ctx[32..48]);
         Ok(tag)
@@ -470,81 +492,17 @@ impl AdmittedFleetCryptoRuntime {
         &self,
         state_in: &[u8; 200],
     ) -> Result<[u8; 200], DogfoodRuntimeError> {
-        let mut ctx = vec![0u8; 1024];
-        let mut io = vec![0u8; 2048];
-        io[0..200].copy_from_slice(state_in);
-        // SAFETY: `@pre writable_const 0 1024`, `@pre writable_const 1 2048`.
-        let rc = unsafe {
-            self.runtime
-                .call_symbol_rw("keccak_f1600_exec", &mut ctx, &mut io, 1, 200)?
-        };
-        if rc != 200 {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_KERNEL_FAILED,
-                format!("keccak_f1600_permute returned rc={rc} (expected 200)"),
-            ));
-        }
-        let mut out = [0u8; 200];
-        out.copy_from_slice(&io[1024..1224]);
-        Ok(out)
+        self.keccak_fixed_output(1, state_in, "keccak_f1600_permute")
     }
 
     /// Execute FIPS 202 SHA3-384 via native `keccak_f1600_exec` (`op=2`).
     pub fn sha3_384(&self, msg: &[u8]) -> Result<[u8; 48], DogfoodRuntimeError> {
-        if msg.len() > KECCAK_MAX_INPUT_BYTES {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_INPUT_TOO_LARGE,
-                format!("sha3_384 msg {} > {KECCAK_MAX_INPUT_BYTES}", msg.len()),
-            ));
-        }
-        let mut ctx = vec![0u8; 1024];
-        let mut io = vec![0u8; 2048];
-        io[..msg.len()].copy_from_slice(msg);
-        let len_i64 = i64::try_from(msg.len())
-            .map_err(|_| DogfoodRuntimeError::new(E_D5_INPUT_TOO_LARGE, "sha3_384 len overflow"))?;
-        // SAFETY: `@pre writable_const 0 1024`, `@pre writable_const 1 2048`.
-        let rc = unsafe {
-            self.runtime
-                .call_symbol_rw("keccak_f1600_exec", &mut ctx, &mut io, 2, len_i64)?
-        };
-        if rc != 48 {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_KERNEL_FAILED,
-                format!("sha3_384 returned rc={rc} (expected 48)"),
-            ));
-        }
-        let mut out = [0u8; 48];
-        out.copy_from_slice(&io[1024..1072]);
-        Ok(out)
+        self.keccak_fixed_output(2, msg, "sha3_384")
     }
 
     /// Execute FIPS 202 SHA3-512 via native `keccak_f1600_exec` (`op=3`).
     pub fn sha3_512(&self, msg: &[u8]) -> Result<[u8; 64], DogfoodRuntimeError> {
-        if msg.len() > KECCAK_MAX_INPUT_BYTES {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_INPUT_TOO_LARGE,
-                format!("sha3_512 msg {} > {KECCAK_MAX_INPUT_BYTES}", msg.len()),
-            ));
-        }
-        let mut ctx = vec![0u8; 1024];
-        let mut io = vec![0u8; 2048];
-        io[..msg.len()].copy_from_slice(msg);
-        let len_i64 = i64::try_from(msg.len())
-            .map_err(|_| DogfoodRuntimeError::new(E_D5_INPUT_TOO_LARGE, "sha3_512 len overflow"))?;
-        // SAFETY: `@pre writable_const 0 1024`, `@pre writable_const 1 2048`.
-        let rc = unsafe {
-            self.runtime
-                .call_symbol_rw("keccak_f1600_exec", &mut ctx, &mut io, 3, len_i64)?
-        };
-        if rc != 64 {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_KERNEL_FAILED,
-                format!("sha3_512 returned rc={rc} (expected 64)"),
-            ));
-        }
-        let mut out = [0u8; 64];
-        out.copy_from_slice(&io[1024..1088]);
-        Ok(out)
+        self.keccak_fixed_output(3, msg, "sha3_512")
     }
 
     /// Execute FIPS 202 SHAKE256 XOF via native `keccak_f1600_exec` (`op=4`).
@@ -574,12 +532,7 @@ impl AdmittedFleetCryptoRuntime {
                 .call_symbol_rw("keccak_f1600_exec", &mut ctx, &mut io, 4, len_i64)?
         };
         let eff_out = if out_len == 0 { 32 } else { out_len };
-        if rc != i64::try_from(eff_out).unwrap_or(-1) {
-            return Err(DogfoodRuntimeError::new(
-                E_D5_KERNEL_FAILED,
-                format!("shake256 returned rc={rc} (expected {eff_out})"),
-            ));
-        }
+        Self::expect_rc(rc, i64::try_from(eff_out).unwrap_or(-1), "shake256")?;
         Ok(io[1024..1024 + eff_out].to_vec())
     }
 
