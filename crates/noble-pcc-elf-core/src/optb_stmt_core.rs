@@ -14,7 +14,8 @@ use vstd::prelude::*;
 use crate::blake3_core::{blake3_digest_eq, Blake3CoreHasher};
 
 /// Domain separation string for Option B pinned base declaration structural digests.
-pub const OPTB_BASE_DECL_DIGEST_DOMAIN: &str = "noble-pcc-optb-base-decl/v1";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OPTB_BASE_DECL_DIGEST_DOMAIN: &'static str = "noble-pcc-optb-base-decl/v1";
 
 /// Exact UTF-8 bytes of [`OPTB_BASE_DECL_DIGEST_DOMAIN`] (`27` bytes).
 #[cfg_attr(verus_keep_ghost, verus_verify)]

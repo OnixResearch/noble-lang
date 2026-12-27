@@ -19,7 +19,8 @@
 use vstd::prelude::*;
 
 /// Frozen schema identifier for consumer-pinned `.npkg` spec manifests.
-pub const PINNED_SPEC_MANIFEST_SCHEMA_V2: &str = "noble-pinned-spec-manifest/v2";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PINNED_SPEC_MANIFEST_SCHEMA_V2: &'static str = "noble-pinned-spec-manifest/v2";
 
 /// Domain separator for the combined `.text` + `noble-pinned-spec-manifest/v2`
 /// floating `.npkg` early-cutoff BLAKE3-256 digest.

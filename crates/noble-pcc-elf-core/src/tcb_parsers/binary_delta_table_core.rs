@@ -60,16 +60,21 @@ use crate::tcb_parsers::export_dag_parse_core::is_canonical_nat_val_bytes;
 use crate::tcb_parsers::nssa_parser_core::validate_utf8_bytes;
 
 /// Exact 4-byte `NLD1` wire magic (`b"NLD1"`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const NLD1_MAGIC: [u8; 4] = [0x4eu8, 0x4cu8, 0x44u8, 0x31u8];
 
 /// Canonical schema identifier for `NLD1` binary Merkle-delta exports.
-pub const NLD1_SCHEMA_ID: &str = "noble-lean-delta/v1";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const NLD1_SCHEMA_ID: &'static str = "noble-lean-delta/v1";
 /// Domain separator for `NLD1` header+payload BLAKE3 integrity digest.
-pub const NLD1_PAYLOAD_DIGEST_DOMAIN: &str = "noble-lean-delta-export/v1";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const NLD1_PAYLOAD_DIGEST_DOMAIN: &'static str = "noble-lean-delta-export/v1";
 /// Domain separator for `NLD1` base-closure checkpoint BLAKE3 digest.
-pub const NLD1_BASE_CLOSURE_DIGEST_DOMAIN: &str = "noble-lean-delta-base-closure/v1";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const NLD1_BASE_CLOSURE_DIGEST_DOMAIN: &'static str = "noble-lean-delta-base-closure/v1";
 /// Domain separator for `NLD1` base-profile allowlist table BLAKE3 digest.
-pub const NLD1_BASE_PROFILE_ALLOWLIST_DIGEST_DOMAIN: &str =
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const NLD1_BASE_PROFILE_ALLOWLIST_DIGEST_DOMAIN: &'static str =
     "noble-nld1-base-profile-allowlist/v1";
 
 /// Supported `NLD1` wire format version (`1`).

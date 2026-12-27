@@ -55,18 +55,30 @@ use crate::tcb_parsers::strict_json_core::decode_hex_nibble;
 use crate::text_early_cutoff::Blake3HasherNoStd;
 
 /// Canonical BLAKE3 domain and schema identifiers shared by `noble-ssa-ast`.
-pub const STORE_WORLD_SSA_DOMAIN: &str = "noble-pcc-store-world-ssa/v1";
-pub const SW_PORTABLE_PROG_DOMAIN: &str = "noble-sw-portable-prog/v2";
-pub const MERKLE_SCHEMA: &str = "noble-merkle-ssa/v1";
-pub const SW_MERKLE_NODE_KIND: &str = "store_world_v2";
-pub const SW_MERKLE_V2_DOMAIN: &str = "noble-merkle-ssa/v1:store-world/v2";
-pub const SW_MERKLE_ENTRY_PRE_DOMAIN: &str = "noble-merkle-ssa/v1:store-world-entry-pre/v2";
-pub const SW_MERKLE_BODY_DOMAIN: &str = "noble-merkle-ssa/v1:store-world-body/v2";
-pub const EXPORT_ALIAS_SIDE_TABLE_SCHEMA: &str = "noble-export-alias-side-table/v1";
-pub const SW_IMPORT_ID_DOMAIN: &str = "noble-sw-import/v2";
-pub const SW_PORTABLE_CONTRACT_DOMAIN: &str = "noble-sw-portable-contract/v2";
-pub const SW_OWNED_EFFECTS_DOMAIN: &str = "noble-sw-owned-effects/v2";
-pub const E_OS_INVALID_ROLE_RULE: &str = "E_OS_INVALID_ROLE_RULE";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const STORE_WORLD_SSA_DOMAIN: &'static str = "noble-pcc-store-world-ssa/v1";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SW_PORTABLE_PROG_DOMAIN: &'static str = "noble-sw-portable-prog/v2";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MERKLE_SCHEMA: &'static str = "noble-merkle-ssa/v1";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SW_MERKLE_NODE_KIND: &'static str = "store_world_v2";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SW_MERKLE_V2_DOMAIN: &'static str = "noble-merkle-ssa/v1:store-world/v2";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SW_MERKLE_ENTRY_PRE_DOMAIN: &'static str = "noble-merkle-ssa/v1:store-world-entry-pre/v2";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SW_MERKLE_BODY_DOMAIN: &'static str = "noble-merkle-ssa/v1:store-world-body/v2";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const EXPORT_ALIAS_SIDE_TABLE_SCHEMA: &'static str = "noble-export-alias-side-table/v1";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SW_IMPORT_ID_DOMAIN: &'static str = "noble-sw-import/v2";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SW_PORTABLE_CONTRACT_DOMAIN: &'static str = "noble-sw-portable-contract/v2";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SW_OWNED_EFFECTS_DOMAIN: &'static str = "noble-sw-owned-effects/v2";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_OS_INVALID_ROLE_RULE: &'static str = "E_OS_INVALID_ROLE_RULE";
 
 /// Maximum System V ABI parameter arity (`4`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]

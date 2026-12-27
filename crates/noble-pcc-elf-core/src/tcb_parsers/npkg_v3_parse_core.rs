@@ -178,10 +178,14 @@ pub const NPKG_V3_PROOF_ENTRY_GEOM_ZERO: NpkgV3ProofEntryGeom = NpkgV3ProofEntry
 };
 
 /// Domain separators and pinned dev-CI LMS public key digest.
-pub const NPKG_V3_EXT_HEADER_DIGEST_DOMAIN: &str = "noble-npkg-v3-ext-hdr/v1";
-pub const NPKG_LMS_SIGNING_DOMAIN_V3: &str = "noble-lms-npkg/v3";
-pub const DEV_CI_LMS_PUBKEY_BLAKE3_HEX: &str =
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const NPKG_V3_EXT_HEADER_DIGEST_DOMAIN: &'static str = "noble-npkg-v3-ext-hdr/v1";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const NPKG_LMS_SIGNING_DOMAIN_V3: &'static str = "noble-lms-npkg/v3";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const DEV_CI_LMS_PUBKEY_BLAKE3_HEX: &'static str =
     "68b037bd70adb2f75b65676800f5b6b3623852fc8398415276368cce70f54ad8";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const DEV_CI_LMS_PUBKEY_BLAKE3: [u8; 32] = [
     104, 176, 55, 189, 112, 173, 178, 247, 91, 101, 103, 104, 0, 245, 182, 179, 98, 56, 82, 252,
     131, 152, 65, 82, 118, 54, 140, 206, 112, 245, 74, 216,

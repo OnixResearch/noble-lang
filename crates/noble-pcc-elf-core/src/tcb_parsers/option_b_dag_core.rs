@@ -63,9 +63,11 @@ use crate::tcb_parsers::strict_json_core::{
 };
 
 /// Domain separator for Option B base declaration transitive Merkle digests.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const OPTB_BASE_DECL_DIGEST_DOMAIN: &'static str = "noble-pcc-optb-base-decl/v1";
 
 /// Domain separator for pinned Lean 4.35 nested-inductive detail digests.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PINNED_NESTED_DETAIL_DOMAIN: &'static str = "noble-lean435-nested-detail/v1";
 
 /// Domain separator for Option B universe-level Merkle hashing (`NUL`-terminated).
@@ -77,6 +79,7 @@ pub const OPTB_LEVEL_DIGEST_DOMAIN: [u8; 24] = [0x6eu8, 0x6fu8, 0x62u8, 0x6cu8, 
 pub const OPTB_EXPR_DIGEST_DOMAIN: [u8; 23] = [0x6eu8, 0x6fu8, 0x62u8, 0x6cu8, 0x65u8, 0x2du8, 0x70u8, 0x63u8, 0x63u8, 0x2du8, 0x6fu8, 0x70u8, 0x74u8, 0x62u8, 0x2du8, 0x65u8, 0x78u8, 0x70u8, 0x72u8, 0x2fu8, 0x76u8, 0x32u8, 0x00u8];
 
 /// Domain separator for Option B declaration cycle sentinel digests.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const OPTB_CYCLE_DIGEST_DOMAIN: &'static str = "noble-pcc-optb-cycle/v1";
 
 /// The ONLY three axioms permitted in canonical Noble Lean 4.35 Option B exports.

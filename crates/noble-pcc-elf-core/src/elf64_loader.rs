@@ -5,7 +5,8 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const ELF_MAGIC: [u8; 4] = [0x7fu8, 0x45u8, 0x4cu8, 0x46u8];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const ELFCLASS64: u8 = 2;
 #[cfg_attr(verus_keep_ghost, verus_verify)]

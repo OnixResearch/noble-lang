@@ -15,6 +15,7 @@ use crate::elf64_loader::{read_u16_le, read_u32_le, read_u64_le};
 use crate::elf64_loader::{spec_u16_le, spec_u32_le, spec_u64_le};
 
 /// Exact 4-byte `NLD1` magic (`b"NLD1"`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const NLD1_MAGIC: [u8; 4] = [0x4e, 0x4c, 0x44, 0x31];
 /// Supported `NLD1` wire version (`1`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -51,6 +52,7 @@ pub const MAX_NLD1_LEVELS: u32 = 250_000;
 pub const MAX_NLD1_EXPRS: u32 = 500_000;
 
 /// Exact 8-byte `NFAT` multi-ISA directory magic (`b"NFAT\x01\x00\x00\x00"`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const NFAT_MAGIC: [u8; 8] = [0x4e, 0x46, 0x41, 0x54, 0x01, 0x00, 0x00, 0x00];
 /// Exact byte length of the `NFAT` directory header (`16` bytes).
 #[cfg_attr(verus_keep_ghost, verus_verify)]

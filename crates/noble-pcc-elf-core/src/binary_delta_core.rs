@@ -12,6 +12,7 @@
 use vstd::prelude::*;
 
 /// Exact 4-byte `NLD1` wire magic (`b"NLD1"`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const NLD1_MAGIC: [u8; 4] = [0x4eu8, 0x4cu8, 0x44u8, 0x31u8];
 
 /// Supported `NLD1` wire format version (`1`).

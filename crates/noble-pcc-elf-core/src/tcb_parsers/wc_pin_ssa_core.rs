@@ -6547,8 +6547,10 @@ pub fn eval_ssa_prog_depth_views_core<S, B, E>(
 }
 
 /// Callee-resolution error codes lifted from `noble-ssa-ast::ast`.
-pub const E_SW_CALLEE_UNKNOWN_HASH: &str = "E_SW_CALLEE_UNKNOWN_HASH";
-pub const E_CALL_UNKNOWN_HASH: &str = "E_CALL_UNKNOWN_HASH";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_SW_CALLEE_UNKNOWN_HASH: &'static str = "E_SW_CALLEE_UNKNOWN_HASH";
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_CALL_UNKNOWN_HASH: &'static str = "E_CALL_UNKNOWN_HASH";
 
 /// Compact constructor for [`CoreVerifiedManifestWitness`] from `(manifest, spec, contract, abi, sem)`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
