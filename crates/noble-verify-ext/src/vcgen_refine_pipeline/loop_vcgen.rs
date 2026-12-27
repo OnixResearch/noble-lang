@@ -377,7 +377,9 @@ fn is_valid_var_ident(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.len() > 1
         && bytes[0] == b'%'
-        && bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 fn parse_inv_val_expr(raw: &str) -> Result<InvValExprAst, VcGenRefineError> {
@@ -543,7 +545,10 @@ fn parse_inv_clause(
             .ok_or_else(|| {
                 VcGenRefineError::new(
                     E_VCGEN_INV_PRESERVATION_FAILED,
-                    format!("unsupported memory predicate `{}` in `@inv`", lhs_mem.trim()),
+                    format!(
+                        "unsupported memory predicate `{}` in `@inv`",
+                        lhs_mem.trim()
+                    ),
                 )
             })?;
         let Some((buf_var, idx_var)) = inner.split_once('+') else {
@@ -573,7 +578,11 @@ fn parse_inv_clause(
         .or_else(|| trimmed.strip_prefix("@writes_only_range "))
     {
         let (buf_var, start, end) = parse_slice_spec(rest)?;
-        return Ok(InvClauseAst::WritesOnlyRange { buf_var, start, end });
+        return Ok(InvClauseAst::WritesOnlyRange {
+            buf_var,
+            start,
+            end,
+        });
     }
     if let Some(rest) = trimmed.strip_prefix("writes_only ") {
         let (buf_var, start, end) = parse_slice_spec(rest)?;
@@ -587,7 +596,11 @@ fn parse_inv_clause(
                 }
             }
         }
-        return Ok(InvClauseAst::WritesOnlyRange { buf_var, start, end });
+        return Ok(InvClauseAst::WritesOnlyRange {
+            buf_var,
+            start,
+            end,
+        });
     }
     if let Some(rest) = trimmed
         .strip_prefix("disjoint ")
@@ -739,7 +752,9 @@ fn parse_inv_clause(
     }
     Err(VcGenRefineError::new(
         E_VCGEN_INV_PRESERVATION_FAILED,
-        format!("unsupported `@inv` clause `{clause}` (consumer refuses to ignore unparsed `@inv`)"),
+        format!(
+            "unsupported `@inv` clause `{clause}` (consumer refuses to ignore unparsed `@inv`)"
+        ),
     ))
 }
 
@@ -750,7 +765,8 @@ fn validate_loop_termination_measure(
 ) -> Result<LoopTerminationMeasure, VcGenRefineError> {
     let grp = &raw_loops[loop_idx];
     let is_nested = !ancestor_chain.is_empty();
-    let mut lex_components: Vec<String> = Vec::with_capacity(ancestor_chain.len().saturating_add(1));
+    let mut lex_components: Vec<String> =
+        Vec::with_capacity(ancestor_chain.len().saturating_add(1));
     let mut expected_compact_components: Vec<String> =
         Vec::with_capacity(ancestor_chain.len().saturating_add(1));
     for &anc_idx in ancestor_chain {
@@ -778,11 +794,14 @@ fn validate_loop_termination_measure(
         Some(raw) => {
             let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
             if is_nested {
-                if let Some(inner_tuple) = compact.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+                if let Some(inner_tuple) =
+                    compact.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
                 {
                     let parts: Vec<&str> = inner_tuple.split(',').collect();
-                    let expected_refs: Vec<&str> =
-                        expected_compact_components.iter().map(String::as_str).collect();
+                    let expected_refs: Vec<&str> = expected_compact_components
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
                     if parts != expected_refs {
                         return Err(VcGenRefineError::new(
                             E_VCGEN_MEASURE_NONDECREASING,
@@ -855,7 +874,10 @@ fn resolve_inv_val_expr(
             let base = resolve_symbolic_var(var, slot_defs, 0);
             match base {
                 SymbolicSlotExpr::Const(c) => SymbolicSlotExpr::Const(c & mask),
-                SymbolicSlotExpr::Param(p) => SymbolicSlotExpr::BitAndConst { var: p, mask: *mask },
+                SymbolicSlotExpr::Param(p) => SymbolicSlotExpr::BitAndConst {
+                    var: p,
+                    mask: *mask,
+                },
                 _ => SymbolicSlotExpr::BitAndConst {
                     var: var.clone(),
                     mask: *mask,
@@ -1171,7 +1193,10 @@ fn rhs_preserves_mask_closed(
         }
         return false;
     }
-    if let Some(src) = t.strip_prefix("copy ").or_else(|| t.starts_with('%').then_some(t)) {
+    if let Some(src) = t
+        .strip_prefix("copy ")
+        .or_else(|| t.starts_with('%').then_some(t))
+    {
         let s = src.trim();
         if s == target_var {
             return true;
@@ -1395,10 +1420,7 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
         }
 
         // Fail closed if loop body mutates its own bound/iterator or any ancestor's bound/iterator
-        if let Some((_, origin_idx)) = info
-            .mutated_slots
-            .iter()
-            .find(|(s, _)| s == &grp.count_var)
+        if let Some((_, origin_idx)) = info.mutated_slots.iter().find(|(s, _)| s == &grp.count_var)
         {
             let code = if is_nested || *origin_idx != idx {
                 E_VCGEN_MEASURE_NONDECREASING
@@ -1413,8 +1435,7 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
                 ),
             ));
         }
-        if let Some((_, origin_idx)) = info.mutated_slots.iter().find(|(s, _)| s == &grp.iter_var)
-        {
+        if let Some((_, origin_idx)) = info.mutated_slots.iter().find(|(s, _)| s == &grp.iter_var) {
             let code = if is_nested || *origin_idx != idx {
                 E_VCGEN_MEASURE_NONDECREASING
             } else {
@@ -1448,13 +1469,19 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
         let iter_slot = *slot_map.get(&grp.iter_var).ok_or_else(|| {
             VcGenRefineError::new(
                 E_VCGEN_SPEC_MISMATCH,
-                format!("loop {} iterator `{}` missing from slot map", grp.loop_idx, grp.iter_var),
+                format!(
+                    "loop {} iterator `{}` missing from slot map",
+                    grp.loop_idx, grp.iter_var
+                ),
             )
         })?;
         let count_slot = *slot_map.get(&grp.count_var).ok_or_else(|| {
             VcGenRefineError::new(
                 E_VCGEN_SPEC_MISMATCH,
-                format!("loop {} bound `{}` missing from slot map", grp.loop_idx, grp.count_var),
+                format!(
+                    "loop {} bound `{}` missing from slot map",
+                    grp.loop_idx, grp.count_var
+                ),
             )
         })?;
         let termination_measure =
@@ -1574,7 +1601,11 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
                         end: InvValExprAst::Var(iter_var.clone()),
                     });
                 }
-                InvClauseAst::WritesOnlyRange { buf_var, start, end } => {
+                InvClauseAst::WritesOnlyRange {
+                    buf_var,
+                    start,
+                    end,
+                } => {
                     if param_gprs.get(buf_var.as_str()).copied() != Some("rsi") {
                         return Err(VcGenRefineError::new(
                             E_VCGEN_FRAME_ESCAPE,
@@ -2045,7 +2076,16 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
     let vc_bundle_blake3 = *bundle_hasher.finalize().as_bytes();
     let summary = VcGenPreflightSummary {
         verification_stage: VCGEN_STAGE_STATIC_PREFLIGHT_ONLY,
-        execution_admitted: noble_pcc_elf_core::vc_cert_checker_core::local_vc_receipt_permits_spec_verified(noble_pcc_elf_core::vc_cert_checker_core::LocalVcCheckReceipt { status: noble_pcc_elf_core::vc_cert_checker_core::LocalVcEvidenceStatus::LocalVcCheckedUnreplayed, admitted_for_release: false, spec_verified: false, kind: noble_pcc_elf_core::vc_cert_checker_core::VcProofCertKind::LoopInvInduct, steps_checked: total_vcs }),
+        execution_admitted:
+            noble_pcc_elf_core::vc_cert_checker_core::local_vc_receipt_permits_spec_verified(
+                noble_pcc_elf_core::vc_cert_checker_core::LocalVcCheckReceipt {
+                    status: noble_pcc_elf_core::vc_cert_checker_core::LocalVcEvidenceStatus::LocalVcCheckedUnreplayed,
+                    admitted_for_release: false,
+                    spec_verified: false,
+                    kind: noble_pcc_elf_core::vc_cert_checker_core::VcProofCertKind::LoopInvInduct,
+                    steps_checked: total_vcs,
+                },
+            ),
         bounded_loop_count: plans.len(),
         nested_loop_count,
         max_nesting_depth,
@@ -2059,4 +2099,3 @@ pub(super) fn audit_and_build_bounded_loop_vcs(
     };
     Ok((plans, loop_measure_blake3, summary))
 }
-

@@ -66,14 +66,14 @@ impl RefineTypeId {
         &self.0
     }
 
-    pub fn to_hex(&self) -> Blake3Hex {
-        Blake3Hex::from_digest_bytes(&self.0)
+    pub fn to_hex(&self) -> String {
+        Blake3Hex::from_digest_bytes(&self.0).as_str().to_string()
     }
 }
 
 impl fmt::Display for RefineTypeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.to_hex().as_str())
+        f.write_str(&self.to_hex())
     }
 }
 
@@ -182,7 +182,10 @@ impl RefineArithOp {
     }
 
     pub const fn is_commutative(self) -> bool {
-        matches!(self, Self::Add | Self::Mul | Self::Band | Self::Bor | Self::Bxor)
+        matches!(
+            self,
+            Self::Add | Self::Mul | Self::Band | Self::Bor | Self::Bxor
+        )
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -252,9 +255,16 @@ pub enum RefineExpr {
     SelfBinder,
     DeBruijn(u32),
     Var(String),
-    FieldRef { base: String, field: String },
+    FieldRef {
+        base: String,
+        field: String,
+    },
     Imm(u64),
-    BinOp { op: RefineArithOp, lhs: Box<RefineExpr>, rhs: Box<RefineExpr> },
+    BinOp {
+        op: RefineArithOp,
+        lhs: Box<RefineExpr>,
+        rhs: Box<RefineExpr>,
+    },
     BitNot(Box<RefineExpr>),
 }
 
@@ -262,7 +272,11 @@ pub enum RefineExpr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RefinePred {
     BoolLit(bool),
-    Cmp { op: RefineCmpOp, lhs: RefineExpr, rhs: RefineExpr },
+    Cmp {
+        op: RefineCmpOp,
+        lhs: RefineExpr,
+        rhs: RefineExpr,
+    },
     Not(Box<RefinePred>),
     And(Box<RefinePred>, Box<RefinePred>),
     Or(Box<RefinePred>, Box<RefinePred>),
@@ -282,8 +296,15 @@ pub enum CanonRefineExpr {
     DeBruijn(u32),
     Imm(u64),
     Var(String),
-    FieldRef { base: CanonFieldBase, field: String },
-    BinOp { op: RefineArithOp, lhs: Box<CanonRefineExpr>, rhs: Box<CanonRefineExpr> },
+    FieldRef {
+        base: CanonFieldBase,
+        field: String,
+    },
+    BinOp {
+        op: RefineArithOp,
+        lhs: Box<CanonRefineExpr>,
+        rhs: Box<CanonRefineExpr>,
+    },
     BitNot(Box<CanonRefineExpr>),
 }
 
@@ -292,7 +313,11 @@ pub enum CanonRefineExpr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CanonRefinePred {
     BoolLit(bool),
-    Cmp { op: CanonCmpOp, lhs: CanonRefineExpr, rhs: CanonRefineExpr },
+    Cmp {
+        op: CanonCmpOp,
+        lhs: CanonRefineExpr,
+        rhs: CanonRefineExpr,
+    },
     Not(Box<CanonRefinePred>),
     And(Vec<CanonRefinePred>),
     Or(Vec<CanonRefinePred>),
@@ -384,20 +409,44 @@ impl CanonicalRefinedType {
     pub fn canon_pred_string(&self) -> String {
         format_canon_pred(&self.canon_pred)
     }
+
+    /// Construct an unrefined primitive canonical type (`pred = true`).
+    pub fn unrefined(base_prim: RefinePrimType) -> Result<Self, AstError> {
+        let canon_pred = CanonRefinePred::BoolLit(true);
+        let (canon_bytes, refine_type_id) = compute_refine_type_id(base_prim, &canon_pred)?;
+        Ok(Self {
+            base_prim,
+            canon_pred,
+            canon_bytes,
+            refine_type_id,
+        })
+    }
 }
 
 /// Canonicalized POD struct definition carrying per-field canonical types, normalized
 /// cross-field invariants, and its content-addressed `struct_type_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalPodStruct {
+    name: String,
     fields: Vec<(String, CanonicalRefinedType)>,
     canon_invariants: Vec<CanonRefinePred>,
     struct_type_id: RefineTypeId,
 }
 
 impl CanonicalPodStruct {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn fields(&self) -> &[(String, CanonicalRefinedType)] {
         &self.fields
+    }
+
+    pub fn field_type(&self, field_name: &str) -> Option<&CanonicalRefinedType> {
+        self.fields
+            .iter()
+            .find(|(n, _)| n == field_name)
+            .map(|(_, ty)| ty)
     }
 
     pub fn canon_invariants(&self) -> &[CanonRefinePred] {
@@ -419,7 +468,10 @@ pub struct FreshBinderGenerator {
 
 impl FreshBinderGenerator {
     pub fn new(reserved: BTreeSet<String>) -> Self {
-        Self { next_id: 0, reserved }
+        Self {
+            next_id: 0,
+            reserved,
+        }
     }
 
     pub fn reserve(&mut self, name: impl Into<String>) {
@@ -488,8 +540,7 @@ enum Tok {
 fn is_forbidden_pred_keyword(ident: &str) -> bool {
     matches!(
         ident,
-        "fn"
-            | "move"
+        "fn" | "move"
             | "lambda"
             | "fun"
             | "forall"
@@ -540,10 +591,16 @@ fn tokenize_refine_pred(raw: &str) -> Result<Vec<Tok>, AstError> {
             continue;
         }
         // Reject brackets, braces, semicolons, quotes, fat arrows (closures / memory indexing / blocks)
-        if matches!(b, b'[' | b']' | b'{' | b'}' | b';' | b'"' | b'\'' | b'@' | b'$' | b'?' | b':') {
+        if matches!(
+            b,
+            b'[' | b']' | b'{' | b'}' | b';' | b'"' | b'\'' | b'@' | b'$' | b'?' | b':'
+        ) {
             return Err(AstError::new(
                 E_REFINE_UNSUPPORTED_PRED,
-                format!("forbidden non-first-order token `{}` in refinement predicate", char::from(b)),
+                format!(
+                    "forbidden non-first-order token `{}` in refinement predicate",
+                    char::from(b)
+                ),
             ));
         }
         // Two-character operators
@@ -716,10 +773,16 @@ fn tokenize_refine_pred(raw: &str) -> Result<Vec<Tok>, AstError> {
                     }
                     let clean: String = raw[hex_start..i].chars().filter(|&c| c != '_').collect();
                     if clean.is_empty() {
-                        return Err(AstError::new(E_REFINE_PARSE, "empty hexadecimal integer literal"));
+                        return Err(AstError::new(
+                            E_REFINE_PARSE,
+                            "empty hexadecimal integer literal",
+                        ));
                     }
                     let v = u64::from_str_radix(&clean, 16).map_err(|_| {
-                        AstError::new(E_REFINE_PARSE, format!("invalid hex literal `{}`", &raw[start..i]))
+                        AstError::new(
+                            E_REFINE_PARSE,
+                            format!("invalid hex literal `{}`", &raw[start..i]),
+                        )
                     })?;
                     toks.push(Tok::Imm(v));
                 } else {
@@ -728,7 +791,10 @@ fn tokenize_refine_pred(raw: &str) -> Result<Vec<Tok>, AstError> {
                     }
                     let clean: String = raw[start..i].chars().filter(|&c| c != '_').collect();
                     let v = clean.parse::<u64>().map_err(|_| {
-                        AstError::new(E_REFINE_PARSE, format!("invalid integer literal `{}`", &raw[start..i]))
+                        AstError::new(
+                            E_REFINE_PARSE,
+                            format!("invalid integer literal `{}`", &raw[start..i]),
+                        )
                     })?;
                     toks.push(Tok::Imm(v));
                 }
@@ -748,7 +814,9 @@ fn tokenize_refine_pred(raw: &str) -> Result<Vec<Tok>, AstError> {
                 } else if is_forbidden_pred_keyword(ident) {
                     return Err(AstError::new(
                         E_REFINE_UNSUPPORTED_PRED,
-                        format!("forbidden non-first-order keyword `{ident}` in refinement predicate"),
+                        format!(
+                            "forbidden non-first-order keyword `{ident}` in refinement predicate"
+                        ),
                     ));
                 } else {
                     toks.push(Tok::Ident(ident.to_string()));
@@ -758,7 +826,10 @@ fn tokenize_refine_pred(raw: &str) -> Result<Vec<Tok>, AstError> {
             _ => {
                 return Err(AstError::new(
                     E_REFINE_PARSE,
-                    format!("unexpected character `{}` in refinement predicate", char::from(b)),
+                    format!(
+                        "unexpected character `{}` in refinement predicate",
+                        char::from(b)
+                    ),
                 ));
             }
         }
@@ -873,7 +944,11 @@ impl PredParser {
                 "chained comparisons without `&&` are forbidden (use explicit `&&`)",
             ));
         }
-        Ok(ParsedTerm::Pred(RefinePred::Cmp { op: cmp_op, lhs: le, rhs: re }))
+        Ok(ParsedTerm::Pred(RefinePred::Cmp {
+            op: cmp_op,
+            lhs: le,
+            rhs: re,
+        }))
     }
 
     fn parse_bor(&mut self, depth: usize) -> Result<ParsedTerm, AstError> {
@@ -1045,7 +1120,10 @@ impl PredParser {
                             format!("nested path `{ident}.{field}.*` is forbidden in flat POD predicates"),
                         ));
                     }
-                    Ok(ParsedTerm::Expr(RefineExpr::FieldRef { base: ident, field }))
+                    Ok(ParsedTerm::Expr(RefineExpr::FieldRef {
+                        base: ident,
+                        field,
+                    }))
                 } else if ident == "self" {
                     Ok(ParsedTerm::Expr(RefineExpr::SelfBinder))
                 } else {
@@ -1057,14 +1135,20 @@ impl PredParser {
                 let inner = self.parse_or(d)?;
                 match self.bump() {
                     Some(Tok::RParen) => Ok(inner),
-                    _ => Err(AstError::new(E_REFINE_PARSE, "unclosed `(` in refinement predicate")),
+                    _ => Err(AstError::new(
+                        E_REFINE_PARSE,
+                        "unclosed `(` in refinement predicate",
+                    )),
                 }
             }
             Some(other) => Err(AstError::new(
                 E_REFINE_PARSE,
                 format!("unexpected token `{other:?}` in refinement predicate"),
             )),
-            None => Err(AstError::new(E_REFINE_PARSE, "unexpected end of refinement predicate")),
+            None => Err(AstError::new(
+                E_REFINE_PARSE,
+                "unexpected end of refinement predicate",
+            )),
         }
     }
 }
@@ -1077,7 +1161,10 @@ pub fn parse_refine_pred(raw: &str) -> Result<RefinePred, AstError> {
     if parser.pos != parser.toks.len() {
         return Err(AstError::new(
             E_REFINE_PARSE,
-            format!("trailing unparsed token `{:?}` in refinement predicate", parser.toks[parser.pos]),
+            format!(
+                "trailing unparsed token `{:?}` in refinement predicate",
+                parser.toks[parser.pos]
+            ),
         ));
     }
     PredParser::expect_pred(term, "top-level refinement predicate")
@@ -1087,13 +1174,17 @@ pub fn parse_refine_pred(raw: &str) -> Result<RefinePred, AstError> {
 // Declaration & Signature Parsers (`@type`, `@struct`, inline param/ret)
 // ---------------------------------------------------------------------------
 
-fn validate_type_ident(raw: &str, kind: &str) -> Result<String, AstError> {
+pub(crate) fn validate_type_ident(raw: &str, kind: &str) -> Result<String, AstError> {
     let s = raw.trim();
     let bytes = s.as_bytes();
     if bytes.is_empty() || !is_ident_start(bytes[0]) || !bytes.iter().all(|&b| is_ident_cont(b)) {
-        return Err(AstError::new(E_REFINE_PARSE, format!("invalid {kind} identifier `{s}`")));
+        return Err(AstError::new(
+            E_REFINE_PARSE,
+            format!("invalid {kind} identifier `{s}`"),
+        ));
     }
-    if RefinePrimType::parse(s).is_some() || matches!(s, "self" | "true" | "false" | "where" | "fn") {
+    if RefinePrimType::parse(s).is_some() || matches!(s, "self" | "true" | "false" | "where" | "fn")
+    {
         return Err(AstError::new(
             E_REFINE_PARSE,
             format!("reserved keyword `{s}` cannot be used as {kind} name"),
@@ -1102,12 +1193,15 @@ fn validate_type_ident(raw: &str, kind: &str) -> Result<String, AstError> {
     Ok(s.to_string())
 }
 
-fn validate_param_ident(raw: &str) -> Result<String, AstError> {
+pub(crate) fn validate_param_ident(raw: &str) -> Result<String, AstError> {
     let s = raw.trim();
     let check = s.strip_prefix('%').unwrap_or(s);
     let bytes = check.as_bytes();
     if bytes.is_empty() || !is_ident_start(bytes[0]) || !bytes.iter().all(|&b| is_ident_cont(b)) {
-        return Err(AstError::new(E_REFINE_PARSE, format!("invalid parameter identifier `{s}`")));
+        return Err(AstError::new(
+            E_REFINE_PARSE,
+            format!("invalid parameter identifier `{s}`"),
+        ));
     }
     Ok(s.to_string())
 }
@@ -1138,8 +1232,8 @@ fn find_top_level_keyword(text: &str, kw: &str) -> Option<usize> {
         }
         if paren == 0 && brace == 0 && &bytes[i..i + kw_bytes.len()] == kw_bytes {
             let left_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
-            let right_ok =
-                i + kw_bytes.len() == bytes.len() || bytes[i + kw_bytes.len()].is_ascii_whitespace();
+            let right_ok = i + kw_bytes.len() == bytes.len()
+                || bytes[i + kw_bytes.len()].is_ascii_whitespace();
             if left_ok && right_ok {
                 return Some(i);
             }
@@ -1149,7 +1243,7 @@ fn find_top_level_keyword(text: &str, kw: &str) -> Option<usize> {
     None
 }
 
-fn split_top_level_commas(text: &str) -> Result<Vec<String>, AstError> {
+pub(crate) fn split_top_level_commas(text: &str) -> Result<Vec<String>, AstError> {
     let mut out = Vec::new();
     let mut paren = 0usize;
     let mut brace = 0usize;
@@ -1159,21 +1253,30 @@ fn split_top_level_commas(text: &str) -> Result<Vec<String>, AstError> {
             b'(' => paren = paren.saturating_add(1),
             b')' => {
                 if paren == 0 {
-                    return Err(AstError::new(E_REFINE_PARSE, "unmatched `)` in parameter list"));
+                    return Err(AstError::new(
+                        E_REFINE_PARSE,
+                        "unmatched `)` in parameter list",
+                    ));
                 }
                 paren = paren.saturating_sub(1);
             }
             b'{' => brace = brace.saturating_add(1),
             b'}' => {
                 if brace == 0 {
-                    return Err(AstError::new(E_REFINE_PARSE, "unmatched `}` in parameter list"));
+                    return Err(AstError::new(
+                        E_REFINE_PARSE,
+                        "unmatched `}` in parameter list",
+                    ));
                 }
                 brace = brace.saturating_sub(1);
             }
             b',' if paren == 0 && brace == 0 => {
                 let seg = text[start..idx].trim();
                 if seg.is_empty() {
-                    return Err(AstError::new(E_REFINE_PARSE, "empty item in comma-separated list"));
+                    return Err(AstError::new(
+                        E_REFINE_PARSE,
+                        "empty item in comma-separated list",
+                    ));
                 }
                 out.push(seg.to_string());
                 start = idx.saturating_add(1);
@@ -1182,13 +1285,19 @@ fn split_top_level_commas(text: &str) -> Result<Vec<String>, AstError> {
         }
     }
     if paren != 0 || brace != 0 {
-        return Err(AstError::new(E_REFINE_PARSE, "unclosed delimiter in parameter list"));
+        return Err(AstError::new(
+            E_REFINE_PARSE,
+            "unclosed delimiter in parameter list",
+        ));
     }
     let tail = text[start..].trim();
     if !tail.is_empty() {
         out.push(tail.to_string());
     } else if !out.is_empty() {
-        return Err(AstError::new(E_REFINE_PARSE, "trailing comma in parameter list"));
+        return Err(AstError::new(
+            E_REFINE_PARSE,
+            "trailing comma in parameter list",
+        ));
     }
     Ok(out)
 }
@@ -1201,7 +1310,10 @@ fn split_top_level_commas(text: &str) -> Result<Vec<String>, AstError> {
 pub fn parse_refined_type_ref(raw: &str) -> Result<RefinedTypeRef, AstError> {
     let s = raw.trim();
     if s.is_empty() {
-        return Err(AstError::new(E_REFINE_PARSE, "empty refinement type reference"));
+        return Err(AstError::new(
+            E_REFINE_PARSE,
+            "empty refinement type reference",
+        ));
     }
     if s.starts_with('{') && s.ends_with('}') {
         let inner = s[1..s.len() - 1].trim();
@@ -1252,7 +1364,12 @@ pub fn parse_type_alias_decl(line: &str) -> Result<TypeAliasDecl, AstError> {
     let rest = line
         .trim()
         .strip_prefix("@type ")
-        .ok_or_else(|| AstError::new(E_REFINE_PARSE, "expected `@type <Alias> = <Base> where <pred>`"))?
+        .ok_or_else(|| {
+            AstError::new(
+                E_REFINE_PARSE,
+                "expected `@type <Alias> = <Base> where <pred>`",
+            )
+        })?
         .trim();
     let Some((lhs, rhs)) = rest.split_once('=') else {
         return Err(AstError::new(
@@ -1262,7 +1379,11 @@ pub fn parse_type_alias_decl(line: &str) -> Result<TypeAliasDecl, AstError> {
     };
     let name = validate_type_ident(lhs, "type alias")?;
     let ty_ref = parse_refined_type_ref(rhs.trim())?;
-    let RefinedTypeRef { base, inline_binder, inline_pred } = ty_ref;
+    let RefinedTypeRef {
+        base,
+        inline_binder,
+        inline_pred,
+    } = ty_ref;
     let pred = inline_pred.unwrap_or(RefinePred::BoolLit(true));
     Ok(TypeAliasDecl {
         name,
@@ -1298,7 +1419,8 @@ pub fn parse_refined_fn_signature(line: &str) -> Result<RefinedFnSignature, AstE
             _ => {}
         }
     }
-    let close = close_opt.ok_or_else(|| AstError::new(E_REFINE_PARSE, "fn signature missing `)`"))?;
+    let close =
+        close_opt.ok_or_else(|| AstError::new(E_REFINE_PARSE, "fn signature missing `)`"))?;
     let name = validate_type_ident(rest[..open].trim(), "function")?;
     let params_str = rest[open + 1..close].trim();
     let mut params = Vec::new();
@@ -1326,13 +1448,21 @@ pub fn parse_refined_fn_signature(line: &str) -> Result<RefinedFnSignature, AstE
                 ));
             }
             let p_ty = parse_refined_type_ref(p_ty_raw)?;
-            params.push(RefinedParamDecl { name: p_name, ty: p_ty });
+            params.push(RefinedParamDecl {
+                name: p_name,
+                ty: p_ty,
+            });
         }
     }
     let after = rest[close + 1..].trim();
     let after_arrow = after
         .strip_prefix("->")
-        .ok_or_else(|| AstError::new(E_REFINE_PARSE, format!("fn `{name}` missing `-> <RetType>`")))?
+        .ok_or_else(|| {
+            AstError::new(
+                E_REFINE_PARSE,
+                format!("fn `{name}` missing `-> <RetType>`"),
+            )
+        })?
         .trim();
     let ret_raw = after_arrow.strip_suffix('{').unwrap_or(after_arrow).trim();
     let return_type = parse_refined_type_ref(ret_raw)?;
@@ -1487,7 +1617,11 @@ pub fn alpha_rename_pred_var(
                 }
             }
             RefineExpr::FieldRef { base, field } => {
-                let new_base = if base == from { to.to_string() } else { base.clone() };
+                let new_base = if base == from {
+                    to.to_string()
+                } else {
+                    base.clone()
+                };
                 RefineExpr::FieldRef {
                     base: new_base,
                     field: field.clone(),
@@ -1512,16 +1646,21 @@ pub fn alpha_rename_pred_var(
                 rhs: subst_expr(rhs, from, to),
             },
             RefinePred::Not(inner) => RefinePred::Not(Box::new(subst_pred(inner, from, to))),
-            RefinePred::And(a, b) => {
-                RefinePred::And(Box::new(subst_pred(a, from, to)), Box::new(subst_pred(b, from, to)))
-            }
-            RefinePred::Or(a, b) => {
-                RefinePred::Or(Box::new(subst_pred(a, from, to)), Box::new(subst_pred(b, from, to)))
-            }
+            RefinePred::And(a, b) => RefinePred::And(
+                Box::new(subst_pred(a, from, to)),
+                Box::new(subst_pred(b, from, to)),
+            ),
+            RefinePred::Or(a, b) => RefinePred::Or(
+                Box::new(subst_pred(a, from, to)),
+                Box::new(subst_pred(b, from, to)),
+            ),
         }
     }
 
-    Ok((subst_pred(pred, from_var, &effective_target), effective_target))
+    Ok((
+        subst_pred(pred, from_var, &effective_target),
+        effective_target,
+    ))
 }
 
 /// Capture-avoiding instantiation of `DeBruijn(0)` inside a canonical predicate with `target_expr`.
@@ -1554,7 +1693,9 @@ pub fn instantiate_canon_pred(
                 lhs: Box::new(subst_expr(lhs, target)),
                 rhs: Box::new(subst_expr(rhs, target)),
             },
-            CanonRefineExpr::BitNot(inner) => CanonRefineExpr::BitNot(Box::new(subst_expr(inner, target))),
+            CanonRefineExpr::BitNot(inner) => {
+                CanonRefineExpr::BitNot(Box::new(subst_expr(inner, target)))
+            }
         }
     }
 
@@ -1604,7 +1745,7 @@ pub fn instantiate_with_fresh_binder(
 // Canonical Normalization, Constant Folding, Encoding & `refine_type_id`
 // ---------------------------------------------------------------------------
 
-fn encode_u32_le(v: usize, label: &str, out: &mut Vec<u8>) -> Result<(), AstError> {
+pub(crate) fn encode_u32_le(v: usize, label: &str, out: &mut Vec<u8>) -> Result<(), AstError> {
     let narrow = noble_pcc_elf_core::nssa_merkle_core::checked_usize_to_u32(v).map_err(|_| {
         AstError::new(
             E_REFINE_CAPACITY_EXCEEDED,
@@ -1666,7 +1807,7 @@ fn canon_expr_bytes(expr: &CanonRefineExpr) -> Result<Vec<u8>, AstError> {
     Ok(buf)
 }
 
-fn encode_canon_pred(pred: &CanonRefinePred, out: &mut Vec<u8>) -> Result<(), AstError> {
+pub(crate) fn encode_canon_pred(pred: &CanonRefinePred, out: &mut Vec<u8>) -> Result<(), AstError> {
     match pred {
         CanonRefinePred::BoolLit(b) => {
             out.push(0x10);
@@ -1730,7 +1871,8 @@ fn fold_arith_const(op: RefineArithOp, a: u64, b: u64) -> Option<u64> {
         RefineArithOp::Bxor => Some(a ^ b),
         RefineArithOp::Shl => {
             if b < 64 {
-                a.checked_shl(b as u32).filter(|&res| (res >> (b as u32)) == a)
+                a.checked_shl(b as u32)
+                    .filter(|&res| (res >> (b as u32)) == a)
             } else {
                 None
             }
@@ -1832,7 +1974,7 @@ fn normalize_expr(
     }
 }
 
-fn orient_and_fold_cmp(
+pub(crate) fn orient_and_fold_cmp(
     op: RefineCmpOp,
     lhs: CanonRefineExpr,
     rhs: CanonRefineExpr,
@@ -1861,12 +2003,24 @@ fn orient_and_fold_cmp(
         let lb = canon_expr_bytes(&l)?;
         let rb = canon_expr_bytes(&r)?;
         if lb <= rb {
-            Ok(CanonRefinePred::Cmp { op: canon_op, lhs: l, rhs: r })
+            Ok(CanonRefinePred::Cmp {
+                op: canon_op,
+                lhs: l,
+                rhs: r,
+            })
         } else {
-            Ok(CanonRefinePred::Cmp { op: canon_op, lhs: r, rhs: l })
+            Ok(CanonRefinePred::Cmp {
+                op: canon_op,
+                lhs: r,
+                rhs: l,
+            })
         }
     } else {
-        Ok(CanonRefinePred::Cmp { op: canon_op, lhs: l, rhs: r })
+        Ok(CanonRefinePred::Cmp {
+            op: canon_op,
+            lhs: l,
+            rhs: r,
+        })
     }
 }
 
@@ -1887,7 +2041,29 @@ fn normalize_not(inner: CanonRefinePred) -> Result<CanonRefinePred, AstError> {
     }
 }
 
-fn flatten_and_sort_and(items: Vec<CanonRefinePred>) -> Result<CanonRefinePred, AstError> {
+fn sort_and_dedup_preds(
+    flat: Vec<CanonRefinePred>,
+    label: &str,
+) -> Result<Vec<CanonRefinePred>, AstError> {
+    if flat.len() > MAX_REFINE_CONJUNCTS {
+        return Err(AstError::new(
+            E_REFINE_CAPACITY_EXCEEDED,
+            format!("{label} exceeds cap ({MAX_REFINE_CONJUNCTS})"),
+        ));
+    }
+    let mut keyed: Vec<(Vec<u8>, CanonRefinePred)> = Vec::with_capacity(flat.len());
+    for item in flat {
+        let key = canon_pred_bytes(&item)?;
+        keyed.push((key, item));
+    }
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.dedup_by(|a, b| a.0 == b.0);
+    Ok(keyed.into_iter().map(|(_, p)| p).collect())
+}
+
+pub(crate) fn flatten_and_sort_and(
+    items: Vec<CanonRefinePred>,
+) -> Result<CanonRefinePred, AstError> {
     let mut flat: Vec<CanonRefinePred> = Vec::new();
     for item in items {
         match item {
@@ -1900,20 +2076,7 @@ fn flatten_and_sort_and(items: Vec<CanonRefinePred>) -> Result<CanonRefinePred, 
     if flat.is_empty() {
         return Ok(CanonRefinePred::BoolLit(true));
     }
-    if flat.len() > MAX_REFINE_CONJUNCTS {
-        return Err(AstError::new(
-            E_REFINE_CAPACITY_EXCEEDED,
-            format!("conjunction exceeds cap ({MAX_REFINE_CONJUNCTS})"),
-        ));
-    }
-    let mut keyed: Vec<(Vec<u8>, CanonRefinePred)> = Vec::with_capacity(flat.len());
-    for item in flat {
-        let key = canon_pred_bytes(&item)?;
-        keyed.push((key, item));
-    }
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    keyed.dedup_by(|a, b| a.0 == b.0);
-    let mut deduped: Vec<CanonRefinePred> = keyed.into_iter().map(|(_, p)| p).collect();
+    let mut deduped = sort_and_dedup_preds(flat, "conjunction")?;
     if deduped.len() == 1 {
         Ok(deduped.remove(0))
     } else {
@@ -1934,20 +2097,7 @@ fn flatten_and_sort_or(items: Vec<CanonRefinePred>) -> Result<CanonRefinePred, A
     if flat.is_empty() {
         return Ok(CanonRefinePred::BoolLit(false));
     }
-    if flat.len() > MAX_REFINE_CONJUNCTS {
-        return Err(AstError::new(
-            E_REFINE_CAPACITY_EXCEEDED,
-            format!("disjunction exceeds cap ({MAX_REFINE_CONJUNCTS})"),
-        ));
-    }
-    let mut keyed: Vec<(Vec<u8>, CanonRefinePred)> = Vec::with_capacity(flat.len());
-    for item in flat {
-        let key = canon_pred_bytes(&item)?;
-        keyed.push((key, item));
-    }
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    keyed.dedup_by(|a, b| a.0 == b.0);
-    let mut deduped: Vec<CanonRefinePred> = keyed.into_iter().map(|(_, p)| p).collect();
+    let mut deduped = sort_and_dedup_preds(flat, "disjunction")?;
     if deduped.len() == 1 {
         Ok(deduped.remove(0))
     } else {
@@ -1955,7 +2105,7 @@ fn flatten_and_sort_or(items: Vec<CanonRefinePred>) -> Result<CanonRefinePred, A
     }
 }
 
-fn normalize_pred(
+pub(crate) fn normalize_pred(
     pred: &RefinePred,
     primary_binders: &BTreeSet<String>,
     allowed_free_vars: &BTreeSet<String>,
@@ -2070,7 +2220,12 @@ pub fn format_canon_expr(expr: &CanonRefineExpr) -> String {
             CanonFieldBase::Var(v) => format!("{v}.{field}"),
         },
         CanonRefineExpr::BinOp { op, lhs, rhs } => {
-            format!("({} {} {})", format_canon_expr(lhs), op.as_str(), format_canon_expr(rhs))
+            format!(
+                "({} {} {})",
+                format_canon_expr(lhs),
+                op.as_str(),
+                format_canon_expr(rhs)
+            )
         }
         CanonRefineExpr::BitNot(inner) => format!("(~{})", format_canon_expr(inner)),
     }
@@ -2082,7 +2237,12 @@ pub fn format_canon_pred(pred: &CanonRefinePred) -> String {
         CanonRefinePred::BoolLit(true) => "true".to_string(),
         CanonRefinePred::BoolLit(false) => "false".to_string(),
         CanonRefinePred::Cmp { op, lhs, rhs } => {
-            format!("({} {} {})", format_canon_expr(lhs), op.as_str(), format_canon_expr(rhs))
+            format!(
+                "({} {} {})",
+                format_canon_expr(lhs),
+                op.as_str(),
+                format_canon_expr(rhs)
+            )
         }
         CanonRefinePred::Not(inner) => format!("(!{})", format_canon_pred(inner)),
         CanonRefinePred::And(items) => {
@@ -2104,6 +2264,116 @@ pub fn format_canon_pred(pred: &CanonRefinePred) -> String {
 enum VisitState {
     Visiting,
     Visited,
+}
+
+pub(crate) fn parse_pod_struct_block(
+    struct_rest: &str,
+    line: &str,
+    lines: &[&str],
+    idx: &mut usize,
+) -> Result<PodStructDecl, AstError> {
+    let Some(open_brace) = struct_rest.find('{') else {
+        return Err(AstError::new(
+            E_REFINE_PARSE,
+            format!("POD struct header `{line}` missing `{{`"),
+        ));
+    };
+    let struct_name = validate_type_ident(struct_rest[..open_brace].trim(), "POD struct")?;
+    let mut body_lines: Vec<String> = Vec::new();
+    let after_open = struct_rest[open_brace + 1..].trim();
+    let mut closed = false;
+    if let Some(before_close) = after_open.strip_suffix('}') {
+        for part in split_top_level_commas(before_close.trim())? {
+            body_lines.push(part);
+        }
+        closed = true;
+    } else {
+        if !after_open.is_empty() {
+            body_lines.push(after_open.to_string());
+        }
+        while *idx < lines.len() {
+            let sraw = lines[*idx];
+            *idx = idx.saturating_add(1);
+            let snc = match sraw.split_once("//") {
+                Some((b, _)) => b,
+                None => sraw,
+            };
+            let sline = snc.trim();
+            if sline.is_empty() {
+                continue;
+            }
+            if sline == "}" {
+                closed = true;
+                break;
+            }
+            if let Some(before_close) = sline.strip_suffix('}') {
+                let bt = before_close.trim();
+                if !bt.is_empty() {
+                    body_lines.push(bt.to_string());
+                }
+                closed = true;
+                break;
+            }
+            body_lines.push(sline.to_string());
+        }
+    }
+    if !closed {
+        return Err(AstError::new(
+            E_REFINE_PARSE,
+            format!("unclosed POD struct `{struct_name}`"),
+        ));
+    }
+    let mut fields = Vec::new();
+    let mut seen_fields = BTreeSet::new();
+    let mut invariants = Vec::new();
+    for bl in body_lines {
+        let item = bl.trim().trim_end_matches(',').trim_end_matches(';').trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some(inv_str) = item
+            .strip_prefix("@inv ")
+            .or_else(|| item.strip_prefix("where "))
+        {
+            if invariants.len() >= MAX_REFINE_STRUCT_INVS {
+                return Err(AstError::new(
+                    E_REFINE_CAPACITY_EXCEEDED,
+                    format!("POD struct `{struct_name}` exceeds invariant cap"),
+                ));
+            }
+            invariants.push(parse_refine_pred(inv_str.trim())?);
+        } else {
+            if fields.len() >= MAX_REFINE_STRUCT_FIELDS {
+                return Err(AstError::new(
+                    E_REFINE_CAPACITY_EXCEEDED,
+                    format!("POD struct `{struct_name}` exceeds field cap"),
+                ));
+            }
+            let Some((fname_raw, fty_raw)) = item.split_once(':') else {
+                return Err(AstError::new(
+                    E_REFINE_PARSE,
+                    format!("POD struct `{struct_name}` field `{item}` missing `: <type>`"),
+                ));
+            };
+            let fname = validate_type_ident(fname_raw, "POD field")?;
+            if !seen_fields.insert(fname.clone()) {
+                return Err(AstError::new(
+                    E_REFINE_DUPLICATE_DECL,
+                    format!("duplicate field `{fname}` in POD struct `{struct_name}`"),
+                ));
+            }
+            let fty = parse_refined_type_ref(fty_raw)?;
+            fields.push(PodFieldDecl {
+                name: fname,
+                ty: fty,
+            });
+        }
+    }
+    Ok(PodStructDecl {
+        name: struct_name,
+        fields,
+        invariants,
+    })
 }
 
 /// Environment holding `@type` refinement aliases and `@struct` POD struct declarations.
@@ -2195,105 +2465,8 @@ impl RefinementTypeEnv {
                 .or_else(|| line.strip_prefix("struct "))
                 .or_else(|| line.strip_prefix("@pod "))
             {
-                let Some(open_brace) = struct_rest.find('{') else {
-                    return Err(AstError::new(
-                        E_REFINE_PARSE,
-                        format!("POD struct header `{line}` missing `{{`"),
-                    ));
-                };
-                let struct_name = validate_type_ident(struct_rest[..open_brace].trim(), "POD struct")?;
-                let mut body_lines: Vec<String> = Vec::new();
-                let after_open = struct_rest[open_brace + 1..].trim();
-                let mut closed = false;
-                if let Some(before_close) = after_open.strip_suffix('}') {
-                    for part in split_top_level_commas(before_close.trim())? {
-                        body_lines.push(part);
-                    }
-                    closed = true;
-                } else {
-                    if !after_open.is_empty() {
-                        body_lines.push(after_open.to_string());
-                    }
-                    while idx < lines.len() {
-                        let sraw = lines[idx];
-                        idx = idx.saturating_add(1);
-                        let snc = match sraw.split_once("//") {
-                            Some((b, _)) => b,
-                            None => sraw,
-                        };
-                        let sline = snc.trim();
-                        if sline.is_empty() {
-                            continue;
-                        }
-                        if sline == "}" {
-                            closed = true;
-                            break;
-                        }
-                        if let Some(before_close) = sline.strip_suffix('}') {
-                            let bt = before_close.trim();
-                            if !bt.is_empty() {
-                                body_lines.push(bt.to_string());
-                            }
-                            closed = true;
-                            break;
-                        }
-                        body_lines.push(sline.to_string());
-                    }
-                }
-                if !closed {
-                    return Err(AstError::new(
-                        E_REFINE_PARSE,
-                        format!("unclosed POD struct `{struct_name}`"),
-                    ));
-                }
-                let mut fields = Vec::new();
-                let mut seen_fields = BTreeSet::new();
-                let mut invariants = Vec::new();
-                for bl in body_lines {
-                    let item = bl.trim().trim_end_matches(',').trim_end_matches(';').trim();
-                    if item.is_empty() {
-                        continue;
-                    }
-                    if let Some(inv_str) = item
-                        .strip_prefix("@inv ")
-                        .or_else(|| item.strip_prefix("where "))
-                    {
-                        if invariants.len() >= MAX_REFINE_STRUCT_INVS {
-                            return Err(AstError::new(
-                                E_REFINE_CAPACITY_EXCEEDED,
-                                format!("POD struct `{struct_name}` exceeds invariant cap"),
-                            ));
-                        }
-                        invariants.push(parse_refine_pred(inv_str.trim())?);
-                    } else {
-                        if fields.len() >= MAX_REFINE_STRUCT_FIELDS {
-                            return Err(AstError::new(
-                                E_REFINE_CAPACITY_EXCEEDED,
-                                format!("POD struct `{struct_name}` exceeds field cap"),
-                            ));
-                        }
-                        let Some((fname_raw, fty_raw)) = item.split_once(':') else {
-                            return Err(AstError::new(
-                                E_REFINE_PARSE,
-                                format!("POD struct `{struct_name}` field `{item}` missing `: <type>`"),
-                            ));
-                        };
-                        let fname = validate_type_ident(fname_raw, "POD field")?;
-                        if !seen_fields.insert(fname.clone()) {
-                            return Err(AstError::new(
-                                E_REFINE_DUPLICATE_DECL,
-                                format!("duplicate field `{fname}` in POD struct `{struct_name}`"),
-                            ));
-                        }
-                        let fty = parse_refined_type_ref(fty_raw)?;
-                        fields.push(PodFieldDecl { name: fname, ty: fty });
-                    }
-                }
-                env.add_struct(PodStructDecl {
-                    name: struct_name,
-                    fields,
-                    invariants,
-                })?;
+                let decl = parse_pod_struct_block(struct_rest, line, &lines, &mut idx)?;
+                env.add_struct(decl)?;
                 continue;
             }
             if line.starts_with("fn ") {
@@ -2358,7 +2531,10 @@ impl RefinementTypeEnv {
                 VisitState::Visiting => {
                     return Err(AstError::new(
                         E_REFINE_ALIAS_CYCLE,
-                        format!("cyclic `@type` refinement alias detected: {} -> {name}", stack.join(" -> ")),
+                        format!(
+                            "cyclic `@type` refinement alias detected: {} -> {name}",
+                            stack.join(" -> ")
+                        ),
                     ));
                 }
                 VisitState::Visited => return Ok(()),
@@ -2382,7 +2558,10 @@ impl RefinementTypeEnv {
 
     /// Expand a `@type` alias chain down to its base primitive type and conjoined canonical
     /// predicate, returning a content-addressed [`CanonicalRefinedType`].
-    pub fn resolve_alias_canonical(&self, alias_name: &str) -> Result<CanonicalRefinedType, AstError> {
+    pub fn resolve_alias_canonical(
+        &self,
+        alias_name: &str,
+    ) -> Result<CanonicalRefinedType, AstError> {
         self.validate_acyclic()?;
         let empty_outer = BTreeSet::new();
         let mut chain_preds: Vec<CanonRefinePred> = Vec::new();
@@ -2447,9 +2626,25 @@ impl RefinementTypeEnv {
         let eff_binder = inline_binder.as_deref().or(explicit_binder);
         let combined = match inline_pred {
             Some(pred) => {
-                let inline_canon =
-                    canonicalize_pred_with_binder(base_prim, pred, eff_binder, allowed_outer_vars)?;
-                flatten_and_sort_and(vec![base_pred, inline_canon.canon_pred])?
+                let inline_canon = match eff_binder {
+                    Some(b @ ("result" | "ret")) => {
+                        let mut primary = BTreeSet::new();
+                        primary.insert("result".to_string());
+                        primary.insert("ret".to_string());
+                        primary.insert(b.to_string());
+                        normalize_pred(pred, &primary, allowed_outer_vars, 0)?
+                    }
+                    _ => {
+                        canonicalize_pred_with_binder(
+                            base_prim,
+                            pred,
+                            eff_binder,
+                            allowed_outer_vars,
+                        )?
+                        .canon_pred
+                    }
+                };
+                flatten_and_sort_and(vec![base_pred, inline_canon])?
             }
             None => base_pred,
         };
@@ -2464,7 +2659,10 @@ impl RefinementTypeEnv {
 
     /// Canonicalize a POD struct declaration: expands every field's refinement type and
     /// normalizes all struct-level `@inv` cross-field predicates into a deterministic digest.
-    pub fn resolve_struct_canonical(&self, struct_name: &str) -> Result<CanonicalPodStruct, AstError> {
+    pub fn resolve_struct_canonical(
+        &self,
+        struct_name: &str,
+    ) -> Result<CanonicalPodStruct, AstError> {
         self.validate_acyclic()?;
         let Some(decl) = self.structs.get(struct_name) else {
             return Err(AstError::new(
@@ -2502,6 +2700,7 @@ impl RefinementTypeEnv {
         }
         let digest = blake3_hash_domain_nul_payload(REFINE_STRUCT_ID_DOMAIN.as_bytes(), &payload);
         Ok(CanonicalPodStruct {
+            name: struct_name.to_string(),
             fields: canon_fields,
             canon_invariants: canon_invs,
             struct_type_id: RefineTypeId(digest),
@@ -2532,34 +2731,11 @@ impl RefinementTypeEnv {
             Some(b) => Some(b),
             None => Some("result"),
         };
-        // Allow `ret` as well as `result` as return binder.
-        let ret_pred_norm = match &sig.return_type.inline_pred {
-            Some(p) => {
-                let mut primary = BTreeSet::new();
-                primary.insert("result".to_string());
-                primary.insert("ret".to_string());
-                if let Some(b) = ret_binders {
-                    primary.insert(b.to_string());
-                }
-                let (base_prim, base_pred) = match &sig.return_type.base {
-                    RefineBaseType::Prim(pr) => (*pr, CanonRefinePred::BoolLit(true)),
-                    RefineBaseType::Alias(al) => {
-                        let resolved = self.resolve_alias_canonical(al)?;
-                        (resolved.base_prim, resolved.canon_pred)
-                    }
-                };
-                let inline_cp = normalize_pred(p, &primary, &outer_vars, 0)?;
-                let combined = flatten_and_sort_and(vec![base_pred, inline_cp])?;
-                let (_, tid) = compute_refine_type_id(base_prim, &combined)?;
-                tid
-            }
-            None => self
-                .resolve_type_ref_canonical(&sig.return_type, ret_binders, &outer_vars)?
-                .refine_type_id(),
-        };
+        let ret_pred_norm = self
+            .resolve_type_ref_canonical(&sig.return_type, ret_binders, &outer_vars)?
+            .refine_type_id();
         payload.extend_from_slice(ret_pred_norm.as_bytes());
         let digest = blake3_hash_domain_nul_payload(REFINE_CONTRACT_ID_DOMAIN.as_bytes(), &payload);
         Ok(Blake3Hex::from_digest_bytes(&digest))
     }
 }
-
