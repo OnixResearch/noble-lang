@@ -37,17 +37,7 @@ fn rd<P: HostIoPort>(io: &P, p: &str, c: &'static str) -> Er<String> {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn av<'a>(a: &'a [String]) -> Vec<&'a [u8]> {
-    let mut out: Vec<&'a [u8]> = Vec::new();
-    let mut i: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= a@.len(), decreases a@.len() - i))]
-    while i < a.len() {
-        out.push(a[i].as_str().as_bytes());
-        i = i + 1;
-    }
-    out
-}
+use noble_verify_core::str_util::str_vec_bytes as av;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn co(r: &[String], o: Option<usize>) -> Option<String> {

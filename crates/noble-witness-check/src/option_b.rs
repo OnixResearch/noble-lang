@@ -453,14 +453,10 @@ fn vom<P: HostIoPort>(
             rp,
         ) {
             Ok((a, ik, meta, n)) => {
-                let end = if n <= buf.len() { n } else { buf.len() };
                 res_a = a;
                 res_ik = ik;
                 res_m = Some(meta);
-                res_j = match decode_utf8_string(&buf[0..end]) {
-                    Some(v) => v,
-                    None => S::new(),
-                };
+                res_j = noble_verify_core::str_util::decode_utf8_prefix_or(buf.as_slice(), n, "");
                 done = true;
             }
             Err(rac::RolesAstWcCoreError::CapacityExceeded) => {
@@ -664,13 +660,7 @@ pub fn run_verify_option_b_export_cli<P: HostIoPort>(
     rest: &[S],
     tc: &ToolchainSearchEnv,
 ) -> WRes<String> {
-    let mut rb: Vec<&[u8]> = Vec::new();
-    let mut i: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= rest@.len(), decreases rest@.len() - i))]
-    while i < rest.len() {
-        rb.push(rest[i].as_str().as_bytes());
-        i = i + 1;
-    }
+    let rb = noble_verify_core::str_util::str_vec_bytes(rest);
     let p = m(parse_optb_cli_args(rb.as_slice()))?;
     let i0 = p.req[0];
     let i1 = p.req[1];

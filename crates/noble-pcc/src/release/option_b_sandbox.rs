@@ -8,7 +8,7 @@ use noble_pcc_elf_core::{
 };
 use noble_verify_core::{
     option_b_dag::{
-        decode_utf8_string, drain_copy_iter, utf8_lossy_empty, ByteListLayout as Bll, ExportDag,
+        drain_copy_iter, utf8_lossy_empty, ByteListLayout as Bll, ExportDag,
         ExportDecl, ExportDeclDigestCtx, ExportDeclKind, ExportExpr, ExportLit, OptionBNoStdError,
         OptionBNoStdExprAst,
     },
@@ -759,11 +759,7 @@ fn elaborate_inner<P: HostIoPort>(
     let sr = op(path_parent(bd), E_SET, "s")?;
     let ind = create_private_subdir(io, eph, SUB_IN, 0o700)?;
     let wkd = create_private_subdir(io, eph, SUB_WK, 0o700)?;
-    let bs_end = if bo[11] <= bb.len() { bo[11] } else { bb.len() };
-    let bs_owned = match decode_utf8_string(&bb[0..bs_end]) {
-        Some(v) => v,
-        None => String::new(),
-    };
+    let bs_owned = noble_verify_core::str_util::decode_utf8_prefix_or(bb, bo[11], "");
     let bs = bs_owned.as_str();
     let sf = path_join(ind.as_str(), str_slice_sub(bs, bo[0], bo[1]));
     ms(io.write_file(sf.as_str(), src.as_bytes(), false, None), "s")?;
@@ -1648,11 +1644,7 @@ fn verify_dag_pins(d: &ExportDag, pb: &OptionBPinnedBaseClosure) -> RRes<ExportD
                 Some(v) => v,
                 None => break,
             };
-            let end = if kl <= kb.len() { kl } else { kb.len() };
-            let nm_owned = match decode_utf8_string(&kb[0..end]) {
-                Some(v) => v,
-                None => String::new(),
-            };
+            let nm_owned = noble_verify_core::str_util::decode_utf8_prefix_or(&kb, kl, "");
             let nm = nm_owned.as_str();
             let ko = match ns.lookup_dotted(nm) {
                 Some(k) if ds.contains_key(&k) => Some(k),

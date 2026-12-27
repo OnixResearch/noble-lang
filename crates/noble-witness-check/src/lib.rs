@@ -387,26 +387,16 @@ fn canonicalize_json_val(bytes: &[u8], pos: usize, depth: usize) -> Option<(Stri
         };
         return Some((escape_json_string(val.as_str()), end));
     }
-    if b == 0x74u8
-        && bytes.len() >= 4
-        && p <= bytes.len() - 4
-        && &bytes[p..p + 4] == "true".as_bytes()
-    {
-        return Some(("true".to_owned(), p + 4));
-    }
-    if b == 0x66u8
-        && bytes.len() >= 5
-        && p <= bytes.len() - 5
-        && &bytes[p..p + 5] == "false".as_bytes()
-    {
-        return Some(("false".to_owned(), p + 5));
-    }
-    if b == 0x6Eu8
-        && bytes.len() >= 4
-        && p <= bytes.len() - 4
-        && &bytes[p..p + 4] == "null".as_bytes()
-    {
-        return Some(("null".to_owned(), p + 4));
+    let lits: [&str; 3] = ["true", "false", "null"];
+    let mut li: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant li <= 3, decreases 3 - li))]
+    while li < lits.len() {
+        let lit = lits[li];
+        let lb = lit.as_bytes();
+        if bytes.len() >= lb.len() && p <= bytes.len() - lb.len() && &bytes[p..p + lb.len()] == lb {
+            return Some((lit.to_owned(), p + lb.len()));
+        }
+        li = li + 1;
     }
     let end = match sjc::scan_json_int_token(bytes, p) {
         Ok((v, _)) if v <= bytes.len() && p < v => v,
@@ -565,13 +555,9 @@ pub fn verify_lms_manifest_json(
             hp.as_str().as_bytes(),
         ) {
             Ok((q, oc, n)) => {
-                let end = if n <= buf.len() { n } else { buf.len() };
                 res_q = q;
                 res_oc = oc;
-                res_j = match decode_utf8_string(&buf[0..end]) {
-                    Some(v) => v,
-                    None => S::new(),
-                };
+                res_j = noble_verify_core::str_util::decode_utf8_prefix_or(buf.as_slice(), n, "");
                 done = true;
             }
             Err(rac::RolesAstWcCoreError::CapacityExceeded) => {
@@ -800,13 +786,9 @@ pub fn verify_receipt_json(raw: &str, o: &ReceiptCheckOptions<'_>) -> WRes<Verif
             mb.as_ref(),
         ) {
             Ok((a, b, n)) => {
-                let end = if n <= buf.len() { n } else { buf.len() };
                 ap = a;
                 auth = b;
-                res_j = match decode_utf8_string(&buf[0..end]) {
-                    Some(val) => val,
-                    None => S::new(),
-                };
+                res_j = noble_verify_core::str_util::decode_utf8_prefix_or(buf.as_slice(), n, "");
                 done = true;
             }
             Err(rac::RolesAstWcCoreError::CapacityExceeded) => {
@@ -891,11 +873,7 @@ pub fn self_disclosure() -> SelfDisclosure {
         let mut buf = vec![0u8; sz];
         match rac::format_self_disclosure_json_into(buf.as_mut_slice(), ver, tc, cid, &cb3) {
             Ok(n) => {
-                let end = if n <= buf.len() { n } else { buf.len() };
-                j = match decode_utf8_string(&buf[0..end]) {
-                    Some(v) => v,
-                    None => "{}".to_owned(),
-                };
+                j = noble_verify_core::str_util::decode_utf8_prefix_or(buf.as_slice(), n, "{}");
                 done = true;
             }
             Err(rac::RolesAstWcCoreError::CapacityExceeded) => {
@@ -919,13 +897,7 @@ pub fn run_verify_lms_manifest_cli<P: HostIoPort>(
     io: &P,
     r: &[S],
 ) -> WRes<VerifiedManifestWitness> {
-    let mut rb: Vec<&[u8]> = Vec::new();
-    let mut i: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= r@.len(), decreases r@.len() - i))]
-    while i < r.len() {
-        rb.push(r[i].as_str().as_bytes());
-        i = i + 1;
-    }
+    let rb = noble_verify_core::str_util::str_vec_bytes(r);
     let p = match rac::parse_wc_manifest_cli_args_core(rb.as_slice()) {
         Ok(v) => v,
         Err(e) => return Err(rac_e(e)),
@@ -948,13 +920,7 @@ fn opt_str_at<'a>(r: &'a [S], idx: O<U>) -> O<&'a str> {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn run_verify_receipt_cli<P: HostIoPort>(io: &P, r: &[S]) -> WRes<VerifiedReceiptWitness> {
-    let mut rb: Vec<&[u8]> = Vec::new();
-    let mut i: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= r@.len(), decreases r@.len() - i))]
-    while i < r.len() {
-        rb.push(r[i].as_str().as_bytes());
-        i = i + 1;
-    }
+    let rb = noble_verify_core::str_util::str_vec_bytes(r);
     let p = match rac::parse_wc_receipt_cli_args_core(rb.as_slice()) {
         Ok(v) => v,
         Err(e) => return Err(rac_e(e)),

@@ -288,12 +288,8 @@ pub fn verify_npkg_v3_with_nostd_replay(
             sp.as_slice(),
         ) {
             Ok((meta, n)) => {
-                let end = if n <= out.len() { n } else { out.len() };
                 m_meta = Some(meta);
-                j = match decode_utf8_string(&out[0..end]) {
-                    Some(val) => val,
-                    None => S::new(),
-                };
+                j = noble_verify_core::str_util::decode_utf8_prefix_or(&out, n, "");
             }
             Err(rac::RolesAstWcCoreError::CapacityExceeded) => {
                 sz = sz.saturating_add(sz);

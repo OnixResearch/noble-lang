@@ -1,6 +1,15 @@
-use alloc::{string::String, vec::Vec};
+use alloc::{borrow::ToOwned, string::String, vec::Vec};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn decode_utf8_prefix_or(b: &[u8], n: usize, fallback: &str) -> String {
+    let end = if n <= b.len() { n } else { b.len() };
+    match crate::option_b_dag::decode_utf8_string(&b[0..end]) {
+        Some(v) => v,
+        None => fallback.to_owned(),
+    }
+}
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub fn opt_str_ref<'a>(v: &'a Option<String>) -> Option<&'a str> {

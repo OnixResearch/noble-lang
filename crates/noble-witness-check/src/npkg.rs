@@ -298,12 +298,8 @@ fn bwit(
             op,
         ) {
             Ok((meta, n)) => {
-                let end = if n <= out.len() { n } else { out.len() };
                 m_meta = meta;
-                j = match decode_utf8_string(&out[0..end]) {
-                    Some(val) => val,
-                    None => "{}".to_owned(),
-                };
+                j = noble_verify_core::str_util::decode_utf8_prefix_or(&out, n, "{}");
                 done = true;
             }
             Err(rac::RolesAstWcCoreError::CapacityExceeded) => {
