@@ -146,6 +146,13 @@ pub mod mini_json {
             }
         }
         #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn as_bool(&self) -> R<bool> {
+            match self {
+                Self::Bool(x) => Ok(*x),
+                _ => Err(M::Syntax("Bool".to_owned())),
+            }
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
         pub fn as_u64_strict(&self) -> R<u64> {
             match self {
                 Self::IntRaw(s) | Self::Str(s) => parse_u64_decimal_strict(s.as_str()),
@@ -155,6 +162,15 @@ pub mod mini_json {
         #[cfg_attr(verus_keep_ghost, verus_verify)]
         pub fn as_u32_strict(&self) -> R<u32> {
             Ok(dce::env_codec_u64_to_u32(self.as_u64_strict()?)?)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn as_usize_strict(&self) -> R<usize> {
+            let v = self.as_u64_strict()?;
+            if v <= (usize::MAX as u64) {
+                Ok(v as usize)
+            } else {
+                Err(M::IntegerOverflow("usize".to_owned()))
+            }
         }
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -246,12 +262,12 @@ pub mod mini_json {
         crate::recipe::CodedError::new(code, msg)
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub(crate) trait JsonErrMap: Sized + From<M> {
+    pub trait JsonErrMap: Sized + From<M> {
         fn missing(key: &str) -> Self;
         fn unknown(key: &str) -> Self;
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
-    pub(crate) struct StrictObj<'a, E>(pub &'a Bm<String, J>, Pd<E>);
+    pub struct StrictObj<'a, E>(pub &'a Bm<String, J>, Pd<E>);
     impl<E> Clone for StrictObj<'_, E> {
         fn clone(&self) -> Self {
             *self
@@ -268,17 +284,17 @@ pub mod mini_json {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     impl<'a, E: JsonErrMap> StrictObj<'a, E> {
         #[cfg_attr(verus_keep_ghost, verus_verify)]
-        pub(crate) fn new(m: &'a Bm<String, J>) -> Self {
+        pub fn new(m: &'a Bm<String, J>) -> Self {
             Self(m, Pd)
         }
         #[cfg_attr(verus_keep_ghost, verus_verify)]
-        pub(crate) fn from_val(v: &'a J, ks: &[&str]) -> Result<Self, E> {
+        pub fn from_val(v: &'a J, ks: &[&str]) -> Result<Self, E> {
             let o = Self::new(v.as_object()?);
             o.check_keys(ks)?;
             Ok(o)
         }
         #[cfg_attr(verus_keep_ghost, verus_verify)]
-        pub(crate) fn check_keys(self, ks: &[&str]) -> Result<(), E> {
+        pub fn check_keys(self, ks: &[&str]) -> Result<(), E> {
             if check_allowed_keys(self.0, ks) {
                 Ok(())
             } else {
@@ -286,34 +302,86 @@ pub mod mini_json {
             }
         }
         #[cfg_attr(verus_keep_ghost, verus_verify)]
-        pub(crate) fn req(self, k: &str) -> Result<&'a J, E> {
+        pub fn req(self, k: &str) -> Result<&'a J, E> {
             match self.0.get(k) {
                 Some(v) => Ok(v),
                 None => Err(E::missing(k)),
             }
         }
         #[cfg_attr(verus_keep_ghost, verus_verify)]
-        pub(crate) fn opt_get(self, k: &str) -> Option<&'a J> {
+        pub fn opt_get(self, k: &str) -> Option<&'a J> {
             match self.0.get(k) {
                 None | Some(J::Null) => None,
                 Some(v) => Some(v),
             }
         }
         #[cfg_attr(verus_keep_ghost, verus_verify)]
-        pub(crate) fn string(self, k: &str) -> Result<String, E> {
+        pub fn string(self, k: &str) -> Result<String, E> {
             Ok(j_to_string(self.req(k)?)?)
         }
         #[cfg_attr(verus_keep_ghost, verus_verify)]
-        pub(crate) fn u64(self, k: &str) -> Result<u64, E> {
+        pub fn opt_string(self, k: &str) -> Result<Option<String>, E> {
+            match self.opt_get(k) {
+                Some(v) => Ok(Some(j_to_string(v)?)),
+                None => Ok(None),
+            }
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn bool_val(self, k: &str) -> Result<bool, E> {
+            Ok(J::as_bool(self.req(k)?)?)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn opt_bool(self, k: &str) -> Result<Option<bool>, E> {
+            match self.opt_get(k) {
+                Some(v) => Ok(Some(J::as_bool(v)?)),
+                None => Ok(None),
+            }
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn u64(self, k: &str) -> Result<u64, E> {
             Ok(J::as_u64_strict(self.req(k)?)?)
         }
         #[cfg_attr(verus_keep_ghost, verus_verify)]
-        pub(crate) fn u32(self, k: &str) -> Result<u32, E> {
+        pub fn opt_u64(self, k: &str) -> Result<Option<u64>, E> {
+            match self.opt_get(k) {
+                Some(v) => Ok(Some(J::as_u64_strict(v)?)),
+                None => Ok(None),
+            }
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn u32(self, k: &str) -> Result<u32, E> {
             Ok(J::as_u32_strict(self.req(k)?)?)
         }
         #[cfg_attr(verus_keep_ghost, verus_verify)]
-        pub(crate) fn arr(self, k: &str) -> Result<&'a [J], E> {
+        pub fn usize_val(self, k: &str) -> Result<usize, E> {
+            Ok(J::as_usize_strict(self.req(k)?)?)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn arr(self, k: &str) -> Result<&'a [J], E> {
             Ok(J::as_array(self.req(k)?)?)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn str_vec(self, k: &str) -> Result<Vec<String>, E> {
+            let xs = self.arr(k)?;
+            let mut out: Vec<String> = Vec::new();
+            let mut i: usize = 0;
+            #[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= xs@.len(), decreases xs@.len() - i))]
+            while i < xs.len() {
+                out.push(j_to_string(&xs[i])?);
+                i = i + 1;
+            }
+            Ok(out)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn obj(self, k: &str, ks: &[&str]) -> Result<Self, E> {
+            Self::from_val(self.req(k)?, ks)
+        }
+        #[cfg_attr(verus_keep_ghost, verus_verify)]
+        pub fn opt_obj(self, k: &str, ks: &[&str]) -> Result<Option<Self>, E> {
+            match self.opt_get(k) {
+                Some(v) => Ok(Some(Self::from_val(v, ks)?)),
+                None => Ok(None),
+            }
         }
     }
 }

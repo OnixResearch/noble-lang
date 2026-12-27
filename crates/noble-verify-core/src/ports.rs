@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub use crate::host_io::*;
 pub use crate::npkg_v3_core::{SealPermit, SealPermitProvenance};
 use crate::{lean_kernel_nostd::*, npkg_core::*, option_b_dag::*, pqc_lms::*, recipe::*};
 use core::fmt;

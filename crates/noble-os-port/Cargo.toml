@@ -1,0 +1,12 @@
+[package]
+name = "noble-os-port"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Minimal audited POSIX/Linux OS syscall shell implementing noble_verify_core::ports::HostIoPort (1-to-1 std::fs / std::process / std::env / std::thread delegations; ZERO crypto, ZERO JSON, ZERO parsing, ZERO policy)."
+
+[lints]
+workspace = true
+
+[dependencies]
+noble-verify-core = { path = "../noble-verify-core" }

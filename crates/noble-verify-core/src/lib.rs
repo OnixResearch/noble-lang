@@ -4,6 +4,7 @@
 extern crate alloc;
 pub mod binary_delta_export;
 pub mod evidence;
+pub mod host_io;
 pub mod lean_kernel_nostd;
 pub mod linked_admission;
 pub mod npkg_core;
