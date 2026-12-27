@@ -16,21 +16,24 @@ use noble_store_core::core::Blake3Hex32;
 use noble_store_core::flat_dag_store::{
     get_flat_dag, put_flat_dag, E_FLAT_DAG_BLOB_NOT_FOUND, E_FLAT_DAG_ROOT_MISMATCH,
 };
-use noble_store_core::fs_slot::{read_regular_file_nofollow, ReadRegularFileError};
+use noble_store_core::fs_slot::{
+    read_regular_file_nofollow, reject_symlink_in_path, resolve_out_dir_path, ReadRegularFileError,
+};
 use noble_store_core::local_disk::{write_file_atomic_nofollow, LocalOfflineStore};
 use noble_store_core::storage_port::StoreError;
 use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_ext::flat_ssa_dag::{
     count_canon_pred_tree_nodes, count_store_world_stmt_tree_nodes, DagDigest, FlatDagArena,
-    FlatDagError, FlatDagNode, E_FLAT_DAG_DIGEST_MISMATCH, E_FLAT_DAG_EMPTY, FLAT_DAG_WIRE_MAGIC,
-    MAX_FLAT_DAG_BYTES,
+    FlatDagError, FlatDagNode, ReconstructedStoreWorldProg, E_FLAT_DAG_DIGEST_MISMATCH,
+    E_FLAT_DAG_EMPTY, FLAT_DAG_WIRE_MAGIC, MAX_FLAT_DAG_BYTES,
 };
+use noble_verify_ext::refinement_types::CanonicalRefinedType;
 use serde_json::{json, Value};
 
 use crate::nfd1_view::{
-    render_nfd1_view, DagViewStyle, DEFAULT_NFD1_VIEW_FN_NAME, E_NFD1_VIEW_INVALID_FN_NAME,
-    E_NFD1_VIEW_INVALID_PROG, E_NFD1_VIEW_INVALID_STYLE, E_NFD1_VIEW_PROJECTION_FAILED,
-    E_NFD1_VIEW_UNSUPPORTED_ROOT,
+    render_canonical_refined_type_view, render_store_world_prog_view, validate_nfd1_view_fn_name,
+    DagViewStyle, DEFAULT_NFD1_VIEW_FN_NAME, E_NFD1_VIEW_INVALID_FN_NAME, E_NFD1_VIEW_INVALID_PROG,
+    E_NFD1_VIEW_INVALID_STYLE, E_NFD1_VIEW_PROJECTION_FAILED, E_NFD1_VIEW_UNSUPPORTED_ROOT,
 };
 use crate::workflow_cli::WorkflowError;
 
@@ -744,9 +747,49 @@ pub fn view_nfd1_bytes(
     style: DagViewStyle,
     fn_name: &str,
 ) -> Result<DagViewReport, DagCliError> {
+    validate_nfd1_view_fn_name(fn_name).map_err(dag_view_err)?;
     let arena = FlatDagArena::decode_nfd1(bytes).map_err(dag_flat_err)?;
-    let root_detail = classify_arena_root(&arena)?;
-    let rendered = render_nfd1_view(&arena, style, fn_name).map_err(dag_view_err)?;
+    let root_node = arena.node(arena.root()).ok_or_else(|| {
+        DagCliError::fail(E_FLAT_DAG_EMPTY, "decoded FlatDagArena has no root node")
+    })?;
+    let (root_detail, rendered) = match root_node {
+        FlatDagNode::StoreWorldProgRoot {
+            arity: _,
+            num_slots: _,
+            frame_bytes: _,
+            ret_slot: _,
+            body: _,
+            entry_pre: _,
+            callees: _,
+            sw_callees: _,
+            sw_imports: _,
+        } => {
+            let prog = arena.to_store_world_prog().map_err(dag_flat_err)?;
+            let rendered =
+                render_store_world_prog_view(&prog, style, fn_name).map_err(dag_view_err)?;
+            let detail = build_store_world_root_detail(&prog)?;
+            (detail, rendered)
+        }
+        FlatDagNode::RefinedTypeRoot {
+            base_prim: _,
+            pred: _,
+        } => {
+            let refined = arena.to_canonical_refined_type().map_err(dag_flat_err)?;
+            let rendered =
+                render_canonical_refined_type_view(&refined, style).map_err(dag_view_err)?;
+            let detail = build_refined_type_root_detail(&refined);
+            (detail, rendered)
+        }
+        _ => {
+            return Err(DagCliError::fail(
+                E_NFD1_VIEW_UNSUPPORTED_ROOT,
+                format!(
+                    "{E_NFD1_VIEW_UNSUPPORTED_ROOT}: standalone FlatDagNode cannot be rendered as a \
+                     complete `.nssa` program or refinement type"
+                ),
+            ));
+        }
+    };
     let wire_blake3 = encode_hex(blake3::hash(bytes).as_bytes());
 
     Ok(DagViewReport {
@@ -769,6 +812,7 @@ pub fn view_nfd1_file(
     style: DagViewStyle,
     fn_name: &str,
 ) -> Result<DagViewReport, DagCliError> {
+    validate_nfd1_view_fn_name(fn_name).map_err(dag_view_err)?;
     let bytes = read_bounded_dag_file(input_path, ".nfd1 input")?;
     view_nfd1_bytes(&bytes, &input_path.display().to_string(), style, fn_name)
 }
@@ -1417,6 +1461,38 @@ fn print_root_detail_text(detail: &DagRootDetail) {
     }
 }
 
+fn build_store_world_root_detail(
+    rebuilt: &ReconstructedStoreWorldProg,
+) -> Result<DagRootDetail, DagCliError> {
+    let canonical_ssa_blake3 = rebuilt
+        .canonical_ssa_blake3()
+        .map_err(dag_flat_err)?
+        .as_str()
+        .to_string();
+    let tree_node_count = count_store_world_stmt_tree_nodes(&rebuilt.body);
+    Ok(DagRootDetail::StoreWorldProg {
+        canonical_ssa_blake3,
+        arity: rebuilt.arity,
+        num_slots: rebuilt.num_slots,
+        frame_bytes: rebuilt.frame_bytes,
+        ret_slot: rebuilt.ret_slot,
+        tree_node_count,
+        callees_count: rebuilt.callees.len(),
+        sw_callees_count: rebuilt.sw_callees.len(),
+        sw_imports_count: rebuilt.sw_imports.len(),
+    })
+}
+
+fn build_refined_type_root_detail(rebuilt: &CanonicalRefinedType) -> DagRootDetail {
+    let refine_type_id = rebuilt.refine_type_id().to_hex().as_str().to_string();
+    let tree_node_count = count_canon_pred_tree_nodes(rebuilt.canon_pred());
+    DagRootDetail::RefinedType {
+        refine_type_id,
+        base_prim: format!("{:?}", rebuilt.base_prim()),
+        tree_node_count,
+    }
+}
+
 fn classify_arena_root(arena: &FlatDagArena) -> Result<DagRootDetail, DagCliError> {
     let root_node = arena.node(arena.root()).ok_or_else(|| {
         DagCliError::fail(E_FLAT_DAG_EMPTY, "decoded FlatDagArena has no root node")
@@ -1434,181 +1510,35 @@ fn classify_arena_root(arena: &FlatDagArena) -> Result<DagRootDetail, DagCliErro
             sw_imports: _,
         } => {
             let rebuilt = arena.to_store_world_prog().map_err(dag_flat_err)?;
-            let canonical_ssa_blake3 = rebuilt
-                .canonical_ssa_blake3()
-                .map_err(dag_flat_err)?
-                .as_str()
-                .to_string();
-            let tree_node_count = count_store_world_stmt_tree_nodes(&rebuilt.body);
-            Ok(DagRootDetail::StoreWorldProg {
-                canonical_ssa_blake3,
-                arity: rebuilt.arity,
-                num_slots: rebuilt.num_slots,
-                frame_bytes: rebuilt.frame_bytes,
-                ret_slot: rebuilt.ret_slot,
-                tree_node_count,
-                callees_count: rebuilt.callees.len(),
-                sw_callees_count: rebuilt.sw_callees.len(),
-                sw_imports_count: rebuilt.sw_imports.len(),
-            })
+            build_store_world_root_detail(&rebuilt)
         }
         FlatDagNode::RefinedTypeRoot {
             base_prim: _,
             pred: _,
         } => {
             let rebuilt = arena.to_canonical_refined_type().map_err(dag_flat_err)?;
-            let refine_type_id = rebuilt.refine_type_id().to_hex().as_str().to_string();
-            let tree_node_count = count_canon_pred_tree_nodes(rebuilt.canon_pred());
-            Ok(DagRootDetail::RefinedType {
-                refine_type_id,
-                base_prim: format!("{:?}", rebuilt.base_prim()),
-                tree_node_count,
-            })
+            Ok(build_refined_type_root_detail(&rebuilt))
         }
         other => Ok(DagRootDetail::StandaloneNode {
-            node_variant: flat_dag_node_variant_name(other),
+            node_variant: other.variant_name(),
         }),
     }
 }
 
-const fn flat_dag_node_variant_name(node: &FlatDagNode) -> &'static str {
-    match node {
-        FlatDagNode::ExprDeBruijn(_) => "ExprDeBruijn",
-        FlatDagNode::ExprImm(_) => "ExprImm",
-        FlatDagNode::ExprVar(_) => "ExprVar",
-        FlatDagNode::ExprFieldRef { base: _, field: _ } => "ExprFieldRef",
-        FlatDagNode::ExprBinOp {
-            op: _,
-            lhs: _,
-            rhs: _,
-        } => "ExprBinOp",
-        FlatDagNode::ExprBitNot(_) => "ExprBitNot",
-        FlatDagNode::PredBool(_) => "PredBool",
-        FlatDagNode::PredCmp {
-            op: _,
-            lhs: _,
-            rhs: _,
-        } => "PredCmp",
-        FlatDagNode::PredNot(_) => "PredNot",
-        FlatDagNode::PredAnd(_) => "PredAnd",
-        FlatDagNode::PredOr(_) => "PredOr",
-        FlatDagNode::RefinedTypeRoot {
-            base_prim: _,
-            pred: _,
-        } => "RefinedTypeRoot",
-        FlatDagNode::SwNop => "SwNop",
-        FlatDagNode::SwSetConst { dst: _, imm: _ } => "SwSetConst",
-        FlatDagNode::SwCopy { dst: _, src: _ } => "SwCopy",
-        FlatDagNode::SwBinOp {
-            op: _,
-            dst: _,
-            lhs: _,
-            rhs: _,
-        } => "SwBinOp",
-        FlatDagNode::SwLoad {
-            rc: _,
-            width: _,
-            dst: _,
-            base: _,
-            idx: _,
-        } => "SwLoad",
-        FlatDagNode::SwLoadBE {
-            rc: _,
-            width: _,
-            dst: _,
-            base: _,
-            idx: _,
-        } => "SwLoadBE",
-        FlatDagNode::SwStore {
-            rc: _,
-            width: _,
-            base: _,
-            idx: _,
-            val: _,
-        } => "SwStore",
-        FlatDagNode::SwStoreBE {
-            rc: _,
-            width: _,
-            base: _,
-            idx: _,
-            val: _,
-        } => "SwStoreBE",
-        FlatDagNode::SwCall {
-            dst: _,
-            callee_idx: _,
-            callee_hash: _,
-            args: _,
-        } => "SwCall",
-        FlatDagNode::SwCallSW {
-            dst: _,
-            callee_idx: _,
-            callee_hash: _,
-            args: _,
-        } => "SwCallSW",
-        FlatDagNode::SwIfNz {
-            cond: _,
-            then_body: _,
-            else_body: _,
-        } => "SwIfNz",
-        FlatDagNode::SwForLoop {
-            count_slot: _,
-            iter_slot: _,
-            body: _,
-        } => "SwForLoop",
-        FlatDagNode::SwBreakIf { cond_slot: _ } => "SwBreakIf",
-        FlatDagNode::SwPair {
-            first: _,
-            second: _,
-        } => "SwPair",
-        FlatDagNode::SwEntryPre {
-            readable_const: _,
-            writable_const: _,
-            readable_slices: _,
-            writable_tables: _,
-            arg_bounds: _,
-            has_world_token: _,
-        } => "SwEntryPre",
-        FlatDagNode::SwBuiltinCallee {
-            callee_idx: _,
-            arity: _,
-            static_stack_bytes: _,
-            builtin_kind: _,
-            ssa_blake3: _,
-            raw_text_blake3: _,
-        } => "SwBuiltinCallee",
-        FlatDagNode::SwCallee {
-            callee_idx: _,
-            depth: _,
-            arity: _,
-            static_stack_bytes: _,
-            ssa_blake3: _,
-            raw_text_blake3: _,
-            entry_pre: _,
-        } => "SwCallee",
-        FlatDagNode::SwImport {
-            callee_idx: _,
-            depth: _,
-            arity: _,
-            static_stack_bytes: _,
-            import_id: _,
-            entry_pre: _,
-        } => "SwImport",
-        FlatDagNode::StoreWorldProgRoot {
-            arity: _,
-            num_slots: _,
-            frame_bytes: _,
-            ret_slot: _,
-            body: _,
-            entry_pre: _,
-            callees: _,
-            sw_callees: _,
-            sw_imports: _,
-        } => "StoreWorldProgRoot",
-    }
-}
-
 fn read_bounded_dag_file(path: &Path, label: &str) -> Result<Vec<u8>, DagCliError> {
-    read_regular_file_nofollow(path, MAX_FLAT_DAG_BYTES).map_err(|err| match err {
+    let resolved = resolve_out_dir_path(path).map_err(|err| {
+        DagCliError::fail(
+            E_NDAG_IO,
+            format!("refused invalid path for {label}: {err}"),
+        )
+    })?;
+    reject_symlink_in_path(&resolved, false).map_err(|err| {
+        DagCliError::fail(
+            E_NDAG_IO,
+            format!("refused symlink path for {label}: {err}"),
+        )
+    })?;
+    read_regular_file_nofollow(&resolved, MAX_FLAT_DAG_BYTES).map_err(|err| match err {
         ReadRegularFileError::SymlinkAttack(msg) => {
             DagCliError::fail(E_NDAG_IO, format!("refused symlink for {label}: {msg}"))
         }

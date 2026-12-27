@@ -9,26 +9,37 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_ssa_ast::{
-    ast::StoreWorldStmt, builtins::BuiltinCalleeResolver,
+    ast::{
+        Blake3Hex, ScalarBinOp, StoreWorldEntryPre, StoreWorldStmt, WritableTableExtent,
+        MAX_SW_NESTING_DEPTH,
+    },
+    builtins::BuiltinCalleeResolver,
     parser::parse_store_world_ssa_with_resolver,
 };
 use noble_store_core::flat_dag_store::{E_FLAT_DAG_BLOB_NOT_FOUND, E_FLAT_DAG_ROOT_MISMATCH};
 use noble_tools::dag_cli::{
-    DAG_DIFF_SCHEMA_V1, DAG_ENCODE_SCHEMA_V1, DAG_INSPECT_SCHEMA_V1, DAG_STORE_GET_SCHEMA_V1,
-    DAG_STORE_PUT_SCHEMA_V1, DAG_VIEW_SCHEMA_V1, E_NDAG_DIFF_MISMATCH, E_NDAG_STORE, E_NDAG_USAGE,
+    view_nfd1_bytes, DAG_DIFF_SCHEMA_V1, DAG_ENCODE_SCHEMA_V1, DAG_INSPECT_SCHEMA_V1,
+    DAG_STORE_GET_SCHEMA_V1, DAG_STORE_PUT_SCHEMA_V1, DAG_VIEW_SCHEMA_V1, E_NDAG_DIFF_MISMATCH,
+    E_NDAG_IO, E_NDAG_STORE, E_NDAG_USAGE,
 };
 use noble_tools::nfd1_view::{
-    E_NFD1_VIEW_INVALID_FN_NAME, E_NFD1_VIEW_INVALID_STYLE, E_NFD1_VIEW_UNSUPPORTED_ROOT,
+    render_canon_refine_pred_as_nssa, render_store_world_prog_as_nssa, DagViewStyle,
+    E_NFD1_VIEW_INVALID_FN_NAME, E_NFD1_VIEW_INVALID_PROG, E_NFD1_VIEW_INVALID_STYLE,
+    E_NFD1_VIEW_UNSUPPORTED_ROOT,
 };
 use noble_tools::view::NON_AUTHORITATIVE_VIEW_BANNER_PREFIX;
 use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_ext::{
     flat_ssa_dag::{
-        count_store_world_stmt_tree_nodes, FlatDagArena, E_FLAT_DAG_DIGEST_MISMATCH,
-        E_FLAT_DAG_MAGIC, E_FLAT_DAG_TRUNCATED, FLAT_DAG_WIRE_MAGIC, MAX_FLAT_DAG_BYTES,
+        count_store_world_stmt_tree_nodes, FlatDagArena, ReconstructedStoreWorldProg,
+        E_FLAT_DAG_DIGEST_MISMATCH, E_FLAT_DAG_MAGIC, E_FLAT_DAG_TRUNCATED, FLAT_DAG_WIRE_MAGIC,
+        MAX_FLAT_DAG_BYTES,
     },
     recipe::alpha_rename_nssa_ident,
-    refinement_types::{canonicalize_pred_with_binder, parse_refine_pred, RefinePrimType},
+    refinement_types::{
+        canonicalize_pred_with_binder, parse_refine_pred, parse_refined_type_ref, CanonCmpOp,
+        CanonFieldBase, CanonRefineExpr, CanonRefinePred, RefineBaseType, RefinePrimType,
+    },
 };
 use serde_json::Value;
 
@@ -918,8 +929,31 @@ fn noble_dag_view_handles_refined_type_root_and_rejects_tampered_nfd1_fail_close
         String::from_utf8_lossy(&ref_text_out.stderr)
     );
     let ref_text = String::from_utf8(ref_text_out.stdout).expect("refined view utf8");
-    let expected_refined = format!("u64 where {}\n", refined.canon_pred_string());
-    assert_eq!(ref_text, expected_refined);
+    assert!(
+        !ref_text.contains("#0"),
+        "refined view must project DeBruijn(0) to `self`, never `#0`: {ref_text}"
+    );
+    assert!(
+        ref_text.starts_with("u64 where ") && ref_text.ends_with('\n'),
+        "unexpected refined view shape: {ref_text}"
+    );
+    let reparsed = parse_refined_type_ref(ref_text.trim()).expect("re-parse rendered refined type");
+    assert_eq!(reparsed.base, RefineBaseType::Prim(RefinePrimType::U64));
+    let reparsed_pred = reparsed
+        .inline_pred
+        .expect("rendered refined type carries predicate");
+    let recanon = canonicalize_pred_with_binder(
+        RefinePrimType::U64,
+        &reparsed_pred,
+        reparsed.inline_binder.as_deref(),
+        &BTreeSet::new(),
+    )
+    .expect("re-canonicalize rendered refined type");
+    let re_arena =
+        FlatDagArena::from_canonical_refined_type(&recanon).expect("re-lower refined type");
+    assert_eq!(recanon.refine_type_id(), refined.refine_type_id());
+    assert_eq!(re_arena.root_digest(), ref_arena.root_digest());
+    assert_eq!(re_arena.encode_nfd1().expect("re-encode"), ref_wire);
 
     let ref_json_out = Command::new(noble_bin())
         .args(["dag", "view"])
@@ -935,7 +969,7 @@ fn noble_dag_view_handles_refined_type_root_and_rejects_tampered_nfd1_fail_close
         ref_json["refine_type_id"],
         refined.refine_type_id().to_hex().as_str()
     );
-    assert_eq!(ref_json["rendered"], expected_refined);
+    assert_eq!(ref_json["rendered"], ref_text);
     assert_eq!(ref_json["execution_admitted"], false);
 
     // 2. RefinedTypeRoot rejects `--style rust` fail-closed.
@@ -1100,4 +1134,398 @@ fn dag_cli_audit_negative_controls_symlinks_readonly_store_and_json_ok() {
         .output()
         .expect("run inspect on >4MiB file");
     assert!(!huge_out.status.success());
+}
+
+#[test]
+fn wave3_p1_2_refined_type_root_roundtrips_bit_exact_and_rejects_nonzero_debruijn() {
+    let dir = TempDirGuard::create("wave3-p1-2-refined");
+    let cases = [
+        ("simple_bound", RefinePrimType::U64, "u64 where self < 1024"),
+        (
+            "compound_and_or_bitnot",
+            RefinePrimType::U64,
+            "u64 where (self < 10 || self > 100) && ((~self & 7) != 0)",
+        ),
+        (
+            "field_projection",
+            RefinePrimType::U64,
+            "u64 where self.len <= 64 && (self.flags == 0 || self.flags == 1)",
+        ),
+        (
+            "negated_disjunction",
+            RefinePrimType::U32,
+            "u32 where !(self < 8 || self > 4096)",
+        ),
+    ];
+
+    for (label, prim, surface_ty) in cases {
+        let parsed1 = parse_refined_type_ref(surface_ty)
+            .unwrap_or_else(|e| panic!("parse surface refined type {label}: {e}"));
+        let pred1 = parsed1.inline_pred.expect("inline pred");
+        let canon1 = canonicalize_pred_with_binder(
+            prim,
+            &pred1,
+            parsed1.inline_binder.as_deref(),
+            &BTreeSet::new(),
+        )
+        .unwrap_or_else(|e| panic!("canonicalize {label}: {e}"));
+        let arena1 = FlatDagArena::from_canonical_refined_type(&canon1)
+            .unwrap_or_else(|e| panic!("lower {label}: {e}"));
+        let wire1 = arena1.encode_nfd1().expect("encode refined NFD1");
+        let nfd1_path = dir.path().join(format!("{label}.nfd1"));
+        fs::write(&nfd1_path, &wire1).expect("write refined .nfd1");
+
+        let view_out = Command::new(noble_bin())
+            .args(["dag", "view"])
+            .arg(&nfd1_path)
+            .args(["--style", "nssa"])
+            .output()
+            .expect("run noble dag view on refined .nfd1");
+        assert!(
+            view_out.status.success(),
+            "noble dag view failed on {label}: {}",
+            String::from_utf8_lossy(&view_out.stderr)
+        );
+        let rendered = String::from_utf8(view_out.stdout).expect("rendered refined utf8");
+        assert!(
+            !rendered.contains("#0"),
+            "{label}: rendered refined type must not contain `#0`: {rendered}"
+        );
+        assert!(
+            rendered.contains("self"),
+            "{label}: rendered refined type must project binder to `self`: {rendered}"
+        );
+
+        let parsed2 = parse_refined_type_ref(rendered.trim())
+            .unwrap_or_else(|e| panic!("re-parse rendered {label} `{rendered}`: {e}"));
+        assert_eq!(parsed2.base, RefineBaseType::Prim(prim));
+        let pred2 = parsed2.inline_pred.expect("re-parsed inline pred");
+        let canon2 = canonicalize_pred_with_binder(
+            prim,
+            &pred2,
+            parsed2.inline_binder.as_deref(),
+            &BTreeSet::new(),
+        )
+        .unwrap_or_else(|e| panic!("re-canonicalize {label}: {e}"));
+        let arena2 = FlatDagArena::from_canonical_refined_type(&canon2)
+            .unwrap_or_else(|e| panic!("re-lower {label}: {e}"));
+        let wire2 = arena2.encode_nfd1().expect("re-encode refined NFD1");
+
+        assert_eq!(canon2.refine_type_id(), canon1.refine_type_id());
+        assert_eq!(arena2.root_digest(), arena1.root_digest());
+        assert_eq!(wire2, wire1);
+    }
+
+    // Non-zero DeBruijn index (expr and field base) must fail closed.
+    let bad_expr = CanonRefinePred::Cmp {
+        op: CanonCmpOp::Lt,
+        lhs: CanonRefineExpr::DeBruijn(1),
+        rhs: CanonRefineExpr::Imm(1024),
+    };
+    let err_expr = render_canon_refine_pred_as_nssa(&bad_expr).expect_err("reject DeBruijn(1)");
+    assert!(
+        err_expr.contains(E_NFD1_VIEW_INVALID_PROG),
+        "got: {err_expr}"
+    );
+
+    let bad_field = CanonRefinePred::Cmp {
+        op: CanonCmpOp::Le,
+        lhs: CanonRefineExpr::FieldRef {
+            base: CanonFieldBase::DeBruijn(2),
+            field: "len".to_string(),
+        },
+        rhs: CanonRefineExpr::Imm(64),
+    };
+    let err_field =
+        render_canon_refine_pred_as_nssa(&bad_field).expect_err("reject FieldRef DeBruijn(2)");
+    assert!(
+        err_field.contains(E_NFD1_VIEW_INVALID_PROG),
+        "got: {err_field}"
+    );
+}
+
+#[test]
+fn wave3_p2_2_depth_64_nested_if_succeeds_in_all_dag_view_styles() {
+    let dir = TempDirGuard::create("wave3-p2-2-depth64");
+    let resolver = BuiltinCalleeResolver::with_builtin_proved_kernels();
+
+    let mut src = String::from("fn depth64_probe(%x: i64) -> i64 {\n  let mut %acc = copy %x\n");
+    for d in 0..MAX_SW_NESTING_DEPTH {
+        let indent = "  ".repeat(d + 1);
+        src.push_str(&format!("{indent}if %x {{\n"));
+    }
+    let inner_indent = "  ".repeat(MAX_SW_NESTING_DEPTH + 1);
+    src.push_str(&format!("{inner_indent}%acc = i64.add %acc, %x\n"));
+    for d in (0..MAX_SW_NESTING_DEPTH).rev() {
+        let indent = "  ".repeat(d + 1);
+        src.push_str(&format!("{indent}}}\n"));
+    }
+    src.push_str("  ret %acc\n}\n");
+
+    let prog1 = parse_store_world_ssa_with_resolver(&src, &resolver)
+        .expect("depth-64 nested if must parse in noble-ssa-ast");
+    let arena1 = FlatDagArena::from_store_world_prog(&prog1).expect("lower depth-64 to NFD1");
+    let wire1 = arena1.encode_nfd1().expect("encode depth-64 NFD1");
+    let nfd1_path = dir.path().join("depth64.nfd1");
+    fs::write(&nfd1_path, &wire1).expect("write depth64.nfd1");
+
+    for style in ["nssa", "rust", "c", "nssa-annotated"] {
+        let out = Command::new(noble_bin())
+            .args(["dag", "view"])
+            .arg(&nfd1_path)
+            .args(["--style", style, "--fn-name", "depth64_ok"])
+            .output()
+            .expect("run noble dag view on depth-64");
+        assert!(
+            out.status.success(),
+            "depth-64 failed under --style {style}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).expect("depth-64 view utf8");
+        if style == "nssa" {
+            let prog2 =
+                parse_store_world_ssa_with_resolver(&text, &resolver).expect("re-parse depth-64");
+            let arena2 = FlatDagArena::from_store_world_prog(&prog2).expect("re-lower depth-64");
+            assert_eq!(arena2.root_digest(), arena1.root_digest());
+            assert_eq!(arena2.encode_nfd1().expect("re-encode depth-64"), wire1);
+        } else {
+            assert!(
+                text.starts_with(NON_AUTHORITATIVE_VIEW_BANNER_PREFIX),
+                "--style {style} missing banner"
+            );
+        }
+    }
+}
+
+fn minimal_valid_prog(body: StoreWorldStmt) -> ReconstructedStoreWorldProg {
+    ReconstructedStoreWorldProg {
+        arity: 2,
+        num_slots: 4,
+        frame_bytes: 32,
+        ret_slot: 0,
+        body,
+        entry_pre: StoreWorldEntryPre::default(),
+        callees: Vec::new(),
+        sw_callees: Vec::new(),
+        sw_imports: Vec::new(),
+    }
+}
+
+#[test]
+fn wave3_p2_1_and_p3_3_store_world_semantic_negative_controls_and_explicit_nop_else() {
+    let dummy_hash = Blake3Hex::from_digest_bytes(&[0x11u8; 32]);
+
+    // 1. Direct read of uninitialized slot.
+    let mut uninit_read = minimal_valid_prog(StoreWorldStmt::Copy { dst: 0, src: 4 });
+    uninit_read.num_slots = 5;
+    uninit_read.frame_bytes = 48;
+    let err = render_store_world_prog_as_nssa(&uninit_read, "neg").expect_err("uninit read");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    // 2. IfNz branch-only init read after IfNz (intersection drops slot 4).
+    let mut if_branch_only = minimal_valid_prog(StoreWorldStmt::Pair(
+        Box::new(StoreWorldStmt::IfNz {
+            cond: 0,
+            then_body: Box::new(StoreWorldStmt::SetConst { dst: 4, imm: 7 }),
+            else_body: Box::new(StoreWorldStmt::Nop),
+        }),
+        Box::new(StoreWorldStmt::Copy { dst: 0, src: 4 }),
+    ));
+    if_branch_only.num_slots = 5;
+    if_branch_only.frame_bytes = 48;
+    let err =
+        render_store_world_prog_as_nssa(&if_branch_only, "neg").expect_err("if branch-only init");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    // 3. ForLoop body-only init read after loop (post-loop restores pre-loop def_init).
+    let mut for_body_only = minimal_valid_prog(StoreWorldStmt::ForLoop {
+        count_slot: 0,
+        iter_slot: 4,
+        body: Box::new(StoreWorldStmt::SetConst { dst: 5, imm: 9 }),
+    });
+    for_body_only.num_slots = 6;
+    for_body_only.frame_bytes = 48;
+    for_body_only.ret_slot = 5;
+    let err =
+        render_store_world_prog_as_nssa(&for_body_only, "neg").expect_err("for body-only ret");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    // 4. Top-level BreakIf outside any ForLoop.
+    let top_break = minimal_valid_prog(StoreWorldStmt::BreakIf { cond_slot: 0 });
+    let err = render_store_world_prog_as_nssa(&top_break, "neg").expect_err("top-level break_if");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    // 5. ForLoop with iter_slot == count_slot.
+    let self_iter = minimal_valid_prog(StoreWorldStmt::ForLoop {
+        count_slot: 0,
+        iter_slot: 0,
+        body: Box::new(StoreWorldStmt::Nop),
+    });
+    let err = render_store_world_prog_as_nssa(&self_iter, "neg").expect_err("iter == count");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    // 6. Bad frame_bytes (not matching canonical 16-byte aligned num_slots * 8).
+    let mut bad_frame = minimal_valid_prog(StoreWorldStmt::Nop);
+    bad_frame.frame_bytes = 40;
+    let err = render_store_world_prog_as_nssa(&bad_frame, "neg").expect_err("bad frame_bytes");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    // 7. Out-of-order first-definition slot assignment (slot 5 before slot 4).
+    let mut out_of_order = minimal_valid_prog(StoreWorldStmt::Pair(
+        Box::new(StoreWorldStmt::SetConst { dst: 5, imm: 1 }),
+        Box::new(StoreWorldStmt::SetConst { dst: 4, imm: 2 }),
+    ));
+    out_of_order.num_slots = 6;
+    out_of_order.frame_bytes = 48;
+    let err = render_store_world_prog_as_nssa(&out_of_order, "neg").expect_err("out-of-order slot");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    // 8. Reserved ABI slot write (arity=2, writing slot 2 which is in arity..4).
+    let reserved_slot = minimal_valid_prog(StoreWorldStmt::SetConst { dst: 2, imm: 1 });
+    let err =
+        render_store_world_prog_as_nssa(&reserved_slot, "neg").expect_err("reserved slot write");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    // 9. Call with > 4 args and CallSW with 0 args.
+    let mut call_too_many = minimal_valid_prog(StoreWorldStmt::Call {
+        dst: 4,
+        callee_idx: 0,
+        callee_hash: dummy_hash.clone(),
+        args: vec![0, 1, 0, 1, 0],
+    });
+    call_too_many.num_slots = 5;
+    call_too_many.frame_bytes = 48;
+    let err = render_store_world_prog_as_nssa(&call_too_many, "neg").expect_err("call >4 args");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    let mut call_sw_empty = minimal_valid_prog(StoreWorldStmt::CallSW {
+        dst: 4,
+        callee_idx: 0,
+        callee_hash: dummy_hash,
+        args: Vec::new(),
+    });
+    call_sw_empty.num_slots = 5;
+    call_sw_empty.frame_bytes = 48;
+    let err = render_store_world_prog_as_nssa(&call_sw_empty, "neg").expect_err("call_sw 0 args");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    // 10. Invalid entry_pre bounds: arg >= arity, len >= 2^62, bad WritableTableExtent, lo > hi.
+    let mut bad_pre_arg = minimal_valid_prog(StoreWorldStmt::Nop);
+    bad_pre_arg.entry_pre.readable_const.push((2, 64));
+    let err = render_store_world_prog_as_nssa(&bad_pre_arg, "neg").expect_err("pre arg >= arity");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    let mut bad_pre_len = minimal_valid_prog(StoreWorldStmt::Nop);
+    bad_pre_len.entry_pre.writable_const.push((0, 1u64 << 62));
+    let err = render_store_world_prog_as_nssa(&bad_pre_len, "neg").expect_err("pre len >= 2^62");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    let mut bad_pre_table = minimal_valid_prog(StoreWorldStmt::Nop);
+    bad_pre_table
+        .entry_pre
+        .writable_tables
+        .push(WritableTableExtent {
+            ptr_arg: 0,
+            cap_arg: 1,
+            elem_stride: 3, // non-power-of-two stride
+            max_cap: 16,
+        });
+    let err = render_store_world_prog_as_nssa(&bad_pre_table, "neg").expect_err("bad table stride");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    let mut bad_pre_bounds = minimal_valid_prog(StoreWorldStmt::Nop);
+    bad_pre_bounds.entry_pre.arg_bounds.push((1, 10, 5));
+    let err = render_store_world_prog_as_nssa(&bad_pre_bounds, "neg").expect_err("lo > hi");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    // 11. Nesting depth 65 rejected fail-closed.
+    let mut deep_stmt = StoreWorldStmt::BinOp {
+        op: ScalarBinOp::Add,
+        dst: 0,
+        lhs: 0,
+        rhs: 1,
+    };
+    for _ in 0..=MAX_SW_NESTING_DEPTH {
+        deep_stmt = StoreWorldStmt::IfNz {
+            cond: 0,
+            then_body: Box::new(deep_stmt),
+            else_body: Box::new(StoreWorldStmt::Nop),
+        };
+    }
+    let too_deep = minimal_valid_prog(deep_stmt);
+    let err = render_store_world_prog_as_nssa(&too_deep, "neg").expect_err("depth 65");
+    assert!(err.contains(E_NFD1_VIEW_INVALID_PROG), "got: {err}");
+
+    // 12. P3-3: Explicit Pair(Nop, Nop) else tree is rendered as an explicit else block.
+    let pair_nop_else = minimal_valid_prog(StoreWorldStmt::IfNz {
+        cond: 0,
+        then_body: Box::new(StoreWorldStmt::Nop),
+        else_body: Box::new(StoreWorldStmt::Pair(
+            Box::new(StoreWorldStmt::Nop),
+            Box::new(StoreWorldStmt::Nop),
+        )),
+    });
+    let rendered_pair_else =
+        render_store_world_prog_as_nssa(&pair_nop_else, "explicit_else").expect("render else");
+    assert!(
+        rendered_pair_else.contains("} else {"),
+        "explicit Pair(Nop, Nop) else must not be silently dropped: {rendered_pair_else}"
+    );
+}
+
+#[test]
+fn wave3_p3_1_and_p3_2_ancestor_symlink_read_rejection_and_upfront_fn_name_check() {
+    let dir = TempDirGuard::create("wave3-p3-symlink-fn");
+    let kernel = repo_root().join("kernels/os/os_linear_ring.nssa");
+
+    // P3-2: invalid fn_name fails closed BEFORE decoding/lifting NFD1 bytes.
+    let bad_fn_err = view_nfd1_bytes(b"BAD!", "bad.nfd1", DagViewStyle::Nssa, "123-bad")
+        .expect_err("invalid fn_name must fail before decoding bytes");
+    assert_eq!(bad_fn_err.code, E_NFD1_VIEW_INVALID_FN_NAME);
+    assert_eq!(bad_fn_err.exit_code, 2);
+
+    // P3-1: symlink in ancestor directory component is rejected by inspect and view.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_dir = dir.path().join("real_dir");
+        fs::create_dir_all(&real_dir).expect("create real_dir");
+        let real_nfd1 = real_dir.join("valid.nfd1");
+        let enc = Command::new(noble_bin())
+            .args(["dag", "encode"])
+            .arg(&kernel)
+            .args(["--out"])
+            .arg(&real_nfd1)
+            .output()
+            .expect("encode valid.nfd1");
+        assert!(enc.status.success());
+
+        let link_dir = dir.path().join("link_dir");
+        symlink(&real_dir, &link_dir).expect("create ancestor symlink");
+        let via_ancestor_symlink = link_dir.join("valid.nfd1");
+
+        let ins_out = Command::new(noble_bin())
+            .args(["dag", "inspect"])
+            .arg(&via_ancestor_symlink)
+            .output()
+            .expect("run inspect via ancestor symlink");
+        assert!(!ins_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&ins_out.stderr).contains(E_NDAG_IO),
+            "expected {E_NDAG_IO} from inspect, got: {}",
+            String::from_utf8_lossy(&ins_out.stderr)
+        );
+
+        let view_out = Command::new(noble_bin())
+            .args(["dag", "view"])
+            .arg(&via_ancestor_symlink)
+            .output()
+            .expect("run view via ancestor symlink");
+        assert!(!view_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&view_out.stderr).contains(E_NDAG_IO),
+            "expected {E_NDAG_IO} from view, got: {}",
+            String::from_utf8_lossy(&view_out.stderr)
+        );
+    }
 }

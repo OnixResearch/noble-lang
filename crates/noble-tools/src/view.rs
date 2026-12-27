@@ -720,15 +720,17 @@ impl NssaViewParser {
         &mut self,
         mode: BlockMode,
     ) -> Result<(Vec<ViewStmt>, bool, BlockClose), ViewError> {
-        self.nesting = self.nesting.saturating_add(1);
-        if self.nesting > MAX_VIEW_NESTING_DEPTH {
-            return Err(nssa_err(
-                self.lines.get(self.pos).map(|l| l.line_no).unwrap_or(1),
-                format!("block nesting exceeds {MAX_VIEW_NESTING_DEPTH}"),
-            ));
+        let is_top_level = mode == BlockMode::TopLevel;
+        if !is_top_level {
+            self.nesting = self.nesting.saturating_add(1);
+            if self.nesting > MAX_VIEW_NESTING_DEPTH {
+                return Err(nssa_err(
+                    self.lines.get(self.pos).map(|l| l.line_no).unwrap_or(1),
+                    format!("block nesting exceeds {MAX_VIEW_NESTING_DEPTH}"),
+                ));
+            }
         }
 
-        let is_top_level = mode == BlockMode::TopLevel;
         let mut stmts: Vec<ViewStmt> = Vec::new();
         let mut saw_ret = false;
         let mut pending_invariants: Vec<String> = Vec::new();
@@ -746,7 +748,9 @@ impl NssaViewParser {
                         "dangling `@inv`/`@decreases` annotation without following `for` loop",
                     ));
                 }
-                self.nesting = self.nesting.saturating_sub(1);
+                if !is_top_level {
+                    self.nesting = self.nesting.saturating_sub(1);
+                }
                 return Ok((stmts, saw_ret, BlockClose::Brace));
             }
             if let Some(after) = line.strip_prefix('}') {
@@ -757,7 +761,9 @@ impl NssaViewParser {
                     ));
                 }
                 let close = parse_close_brace(mode, &line, after.trim(), line_no)?;
-                self.nesting = self.nesting.saturating_sub(1);
+                if !is_top_level {
+                    self.nesting = self.nesting.saturating_sub(1);
+                }
                 return Ok((stmts, saw_ret, close));
             }
 
