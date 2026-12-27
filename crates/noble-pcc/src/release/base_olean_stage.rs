@@ -563,31 +563,7 @@ impl VerifiedBaseOleanStage {
             sorted_names.push(concat_strs(&[mods[mi], ".lean"]));
             mi = mi + 1;
         }
-        let mut si: usize = 1;
-        #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant
-                si <= sorted_names@.len() || sorted_names@.len() == 0,
-            decreases if sorted_names@.len() > si { sorted_names@.len() - si } else { 0 },
-        ))]
-        while si < sorted_names.len() {
-            #[cfg(verus_keep_ghost)]
-            let n_before = sorted_names.len();
-            let key = sorted_names[si].clone();
-            let mut sj = si;
-            #[cfg_attr(verus_keep_ghost, verus_spec(
-                invariant
-                    sj <= si < sorted_names@.len(),
-                    sorted_names@.len() == n_before,
-                decreases sj,
-            ))]
-            while sj > 0 && key.as_str().as_bytes() < sorted_names[sj - 1].as_str().as_bytes() {
-                let prev = sorted_names[sj - 1].clone();
-                sorted_names[sj] = prev;
-                sj = sj - 1;
-            }
-            sorted_names[sj] = key;
-            si = si + 1;
-        }
+        noble_verify_core::str_util::sort_by_str_key(&mut sorted_names);
         let mut in_mem: Vec<(String, Vec<u8>)> = Vec::new();
         let mut ls: Vec<u64> = Vec::new();
         let mut hs: Vec<[u8; 32]> = Vec::new();

@@ -88,3 +88,61 @@ pub fn str_vec_bytes<'a>(xs: &'a [String]) -> Vec<&'a [u8]> {
     }
     out
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub trait StrKeyed: Sized {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn str_key(&self) -> &str;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dup_item(&self) -> Self;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl StrKeyed for String {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn str_key(&self) -> &str {
+        self.as_str()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dup_item(&self) -> Self {
+        self.clone()
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl StrKeyed for (String, String) {
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn str_key(&self) -> &str {
+        self.0.as_str()
+    }
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    fn dup_item(&self) -> Self {
+        (self.0.clone(), self.1.clone())
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn sort_by_str_key<T: StrKeyed>(xs: &mut Vec<T>) {
+    let mut si: usize = 1;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant si <= xs@.len() || xs@.len() == 0,
+        decreases if xs@.len() > si { xs@.len() - si } else { 0 },
+    ))]
+    while si < xs.len() {
+        #[cfg(verus_keep_ghost)]
+        let n_before = xs.len();
+        let item = xs[si].dup_item();
+        let mut sj = si;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant sj <= si < xs@.len(), xs@.len() == n_before,
+            decreases sj,
+        ))]
+        while sj > 0 && item.str_key().as_bytes() < xs[sj - 1].str_key().as_bytes() {
+            let prev = xs[sj - 1].dup_item();
+            xs[sj] = prev;
+            sj = sj - 1;
+        }
+        xs[sj] = item;
+        si = si + 1;
+    }
+}

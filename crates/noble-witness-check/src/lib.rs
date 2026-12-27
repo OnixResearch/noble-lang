@@ -322,28 +322,7 @@ fn canonicalize_json_val(bytes: &[u8], pos: usize, depth: usize) -> Option<(Stri
             cur = cur + 1;
             guard = guard + 1;
         }
-        let mut si: usize = 1;
-        #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant si <= entries@.len() || entries@.len() == 0,
-            decreases if entries@.len() > si { entries@.len() - si } else { 0 },
-        ))]
-        while si < entries.len() {
-            #[cfg(verus_keep_ghost)]
-            let n_before = entries.len();
-            let item = (entries[si].0.clone(), entries[si].1.clone());
-            let mut sj = si;
-            #[cfg_attr(verus_keep_ghost, verus_spec(
-                invariant sj <= si < entries@.len(), entries@.len() == n_before,
-                decreases sj,
-            ))]
-            while sj > 0 && item.0.as_str().as_bytes() < entries[sj - 1].0.as_str().as_bytes() {
-                let prev = (entries[sj - 1].0.clone(), entries[sj - 1].1.clone());
-                entries[sj] = prev;
-                sj = sj - 1;
-            }
-            entries[sj] = item;
-            si = si + 1;
-        }
+        noble_verify_core::str_util::sort_by_str_key(&mut entries);
         let mut out: Vec<u8> = Vec::new();
         out.push(0x7Bu8);
         let mut oi: usize = 0;

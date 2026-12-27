@@ -236,14 +236,8 @@ fn mat_ast_bounded(d: &ExportDag, id: u64, k: U, rem: U) -> O<Ast> {
         },
         ExportExpr::Const { name, us: _ } => Some(Ast::Const(d.names().display(*name))),
         ExportExpr::App { fn_expr, arg_expr } => {
-            let fv = match mat_ast_bounded(d, *fn_expr, nk, next_rem) {
-                Some(v) => v,
-                None => return None,
-            };
-            let av = match mat_ast_bounded(d, *arg_expr, nk, next_rem) {
-                Some(v) => v,
-                None => return None,
-            };
+            let fv = mat_ast_bounded(d, *fn_expr, nk, next_rem)?;
+            let av = mat_ast_bounded(d, *arg_expr, nk, next_rem)?;
             Some(Ast::App(Box::new(fv), Box::new(av)))
         }
         ExportExpr::Lam {
@@ -252,14 +246,8 @@ fn mat_ast_bounded(d: &ExportDag, id: u64, k: U, rem: U) -> O<Ast> {
             binder_name: _,
             binder_info: _,
         } => {
-            let tv = match mat_ast_bounded(d, *ty, nk, next_rem) {
-                Some(v) => v,
-                None => return None,
-            };
-            let bv = match mat_ast_bounded(d, *body, nk, next_rem) {
-                Some(v) => v,
-                None => return None,
-            };
+            let tv = mat_ast_bounded(d, *ty, nk, next_rem)?;
+            let bv = mat_ast_bounded(d, *body, nk, next_rem)?;
             Some(Ast::Lam {
                 ty: Box::new(tv),
                 body: Box::new(bv),
@@ -271,14 +259,8 @@ fn mat_ast_bounded(d: &ExportDag, id: u64, k: U, rem: U) -> O<Ast> {
             binder_name: _,
             binder_info: _,
         } => {
-            let tv = match mat_ast_bounded(d, *ty, nk, next_rem) {
-                Some(v) => v,
-                None => return None,
-            };
-            let bv = match mat_ast_bounded(d, *body, nk, next_rem) {
-                Some(v) => v,
-                None => return None,
-            };
+            let tv = mat_ast_bounded(d, *ty, nk, next_rem)?;
+            let bv = mat_ast_bounded(d, *body, nk, next_rem)?;
             Some(Ast::ForallE {
                 ty: Box::new(tv),
                 body: Box::new(bv),
@@ -291,18 +273,9 @@ fn mat_ast_bounded(d: &ExportDag, id: u64, k: U, rem: U) -> O<Ast> {
             decl_name: _,
             nondep: _,
         } => {
-            let tv = match mat_ast_bounded(d, *ty, nk, next_rem) {
-                Some(v) => v,
-                None => return None,
-            };
-            let vv = match mat_ast_bounded(d, *val, nk, next_rem) {
-                Some(v) => v,
-                None => return None,
-            };
-            let bv = match mat_ast_bounded(d, *body, nk, next_rem) {
-                Some(v) => v,
-                None => return None,
-            };
+            let tv = mat_ast_bounded(d, *ty, nk, next_rem)?;
+            let vv = mat_ast_bounded(d, *val, nk, next_rem)?;
+            let bv = mat_ast_bounded(d, *body, nk, next_rem)?;
             Some(Ast::LetE {
                 ty: Box::new(tv),
                 val: Box::new(vv),
@@ -314,10 +287,7 @@ fn mat_ast_bounded(d: &ExportDag, id: u64, k: U, rem: U) -> O<Ast> {
             idx,
             struct_expr,
         } => {
-            let sv = match mat_ast_bounded(d, *struct_expr, nk, next_rem) {
-                Some(v) => v,
-                None => return None,
-            };
+            let sv = mat_ast_bounded(d, *struct_expr, nk, next_rem)?;
             Some(Ast::Proj {
                 type_name: d.names().display(*type_name),
                 idx: *idx,

@@ -220,28 +220,7 @@ fn format_kv_pairs_json(opt: &Option<Vec<(S, S)>>) -> S {
         sorted.push((pairs[i].0.clone(), pairs[i].1.clone()));
         i = i + 1;
     }
-    let mut si: usize = 1;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant si <= sorted@.len() || sorted@.len() == 0,
-        decreases if sorted@.len() > si { sorted@.len() - si } else { 0 },
-    ))]
-    while si < sorted.len() {
-        #[cfg(verus_keep_ghost)]
-        let n_before = sorted.len();
-        let item = (sorted[si].0.clone(), sorted[si].1.clone());
-        let mut sj = si;
-        #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant sj <= si < sorted@.len(), sorted@.len() == n_before,
-            decreases sj,
-        ))]
-        while sj > 0 && item.0.as_str().as_bytes() < sorted[sj - 1].0.as_str().as_bytes() {
-            let prev = (sorted[sj - 1].0.clone(), sorted[sj - 1].1.clone());
-            sorted[sj] = prev;
-            sj = sj - 1;
-        }
-        sorted[sj] = item;
-        si = si + 1;
-    }
+    noble_verify_core::str_util::sort_by_str_key(&mut sorted);
     let mut w = JsonWriter::new(false);
     w.begin_obj();
     let mut k: usize = 0;
@@ -256,13 +235,7 @@ fn format_kv_pairs_json(opt: &Option<Vec<(S, S)>>) -> S {
 
 type WitExt = (O<(S, S, S, CertifiedExecutionBound)>, O<Vec<(S, S)>>, O<S>);
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-fn opt_str_ref<'a>(o: &'a O<S>) -> O<&'a str> {
-    match o {
-        Some(s) => Some(s.as_str()),
-        None => None,
-    }
-}
+use noble_verify_core::str_util::opt_str_ref;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 fn bwit(

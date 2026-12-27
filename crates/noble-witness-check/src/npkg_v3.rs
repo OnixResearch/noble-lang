@@ -323,12 +323,14 @@ pub fn verify_npkg_v3_with_nostd_replay(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub fn verify_npkg_v3_with_lms(
+fn verify_npkg_v3_lms(
     n: &[u8],
     p: &Pk,
     g: &Sig,
     u: Cust,
     b: &BaseEnvCheckpoint,
+    s: Option<&Sm<Ast>>,
+    d: Option<&Sm<Dcb>>,
 ) -> WRes<Wit> {
     let auth = Va::PinnedLmsSignatureV3 {
         pubkey: p,
@@ -338,11 +340,22 @@ pub fn verify_npkg_v3_with_lms(
     let pol = NpkgV3ReplayPolicy {
         base_checkpoint: b,
         expected_symbol_spec_ids: None,
-        expected_statements: None,
-        symbol_bindings: None,
+        expected_statements: s,
+        symbol_bindings: d,
         limits: Kcl::default_nostd(),
     };
     verify_npkg_v3_with_nostd_replay(n, &auth, &pol)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub fn verify_npkg_v3_with_lms(
+    n: &[u8],
+    p: &Pk,
+    g: &Sig,
+    u: Cust,
+    b: &BaseEnvCheckpoint,
+) -> WRes<Wit> {
+    verify_npkg_v3_lms(n, p, g, u, b, None, None)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -354,19 +367,7 @@ pub fn verify_npkg_v3_with_lms_bound(
     b: &BaseEnvCheckpoint,
     s: &Sm<Ast>,
 ) -> WRes<Wit> {
-    let auth = Va::PinnedLmsSignatureV3 {
-        pubkey: p,
-        signature: g,
-        custody: u,
-    };
-    let pol = NpkgV3ReplayPolicy {
-        base_checkpoint: b,
-        expected_symbol_spec_ids: None,
-        expected_statements: Some(s),
-        symbol_bindings: None,
-        limits: Kcl::default_nostd(),
-    };
-    verify_npkg_v3_with_nostd_replay(n, &auth, &pol)
+    verify_npkg_v3_lms(n, p, g, u, b, Some(s), None)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -379,19 +380,7 @@ pub fn verify_npkg_v3_with_lms_code_bound(
     s: &Sm<Ast>,
     d: &Sm<Dcb>,
 ) -> WRes<Wit> {
-    let auth = Va::PinnedLmsSignatureV3 {
-        pubkey: p,
-        signature: g,
-        custody: u,
-    };
-    let pol = NpkgV3ReplayPolicy {
-        base_checkpoint: b,
-        expected_symbol_spec_ids: None,
-        expected_statements: Some(s),
-        symbol_bindings: Some(d),
-        limits: Kcl::default_nostd(),
-    };
-    verify_npkg_v3_with_nostd_replay(n, &auth, &pol)
+    verify_npkg_v3_lms(n, p, g, u, b, Some(s), Some(d))
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
