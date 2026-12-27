@@ -14,7 +14,6 @@
 //! - ZERO `Deserialize` on proof witnesses (`AdmissionReceipt`, `VerifiedImplSlot`,
 //!   `InstalledSlotReceipt`) and ZERO `..` struct wildcards in digest/binding/admission.
 
-use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -22,12 +21,12 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::core::{
-    select_preferred_slot, validate_and_bind_linked_layout, AbiId, AdmissionReceipt,
-    AdmissionVerdict, AdmissionVerifierPort, Blake3Hex32, ContractEntry, ContractId, CoreError,
-    EligibilityRejection, HeuristicBenchmark, ImplBundle, InstalledSlotReceipt, LinkedLayoutSpec,
-    PreferenceDecision, SelectionBasis, SlotSelectionPolicy, SwapOutcome, SyncRejectionReason,
-    VerifiedImplSlot, E_STORE_CONTRACT_OR_ABI_MISMATCH, E_STORE_LEAKAGE_POLICY_UNMET,
-    E_STORE_STACK_CAPACITY_EXCEEDED, MAX_BUNDLE_BYTES,
+    extract_verified_receipt, require_slot_leakage_policy, select_preferred_slot,
+    validate_and_bind_linked_layout, AbiId, AdmissionReceipt, AdmissionVerifierPort, Blake3Hex32,
+    ContractEntry, ContractId, CoreError, EligibilityRejection, HeuristicBenchmark, ImplBundle,
+    InstalledSlotReceipt, InstalledSlotSummary, LinkedLayoutSpec, PreferenceDecision,
+    SelectionBasis, SlotSelectionPolicy, SwapOutcome, SyncRejectionReason, VerifiedImplSlot,
+    E_STORE_CONTRACT_OR_ABI_MISMATCH, E_STORE_STACK_CAPACITY_EXCEEDED, MAX_BUNDLE_BYTES,
 };
 
 /// Canonical contract record stored by [`SlotStoragePort`].
@@ -198,14 +197,7 @@ impl SlotStoragePort for InMemorySlotStorage {
     fn put_contract(&mut self, entry: &ContractStoreEntry) -> Result<(), StoreError> {
         let cid = entry.contract_id();
         if let Some(existing) = self.contracts.get(cid) {
-            if existing == entry {
-                return Ok(());
-            }
-            return Err(StoreError::ContractAlreadyFrozenConflict {
-                contract_id: cid.clone(),
-                existing_blake3: existing.entry_blake3().clone(),
-                incoming_blake3: entry.entry_blake3().clone(),
-            });
+            return verify_frozen_contract_unchanged(existing, entry);
         }
         if self.contracts.len() >= MAX_IN_MEMORY_CONTRACTS {
             return Err(StoreError::CapacityExceeded {
@@ -238,12 +230,7 @@ impl SlotStoragePort for InMemorySlotStorage {
         )
         .is_err()
         {
-            if bytes.len() > MAX_BUNDLE_BYTES {
-                return Err(StoreError::BlobTooLarge {
-                    actual: bytes.len(),
-                    max: MAX_BUNDLE_BYTES,
-                });
-            }
+            check_bundle_max_bytes(bytes)?;
             return Err(StoreError::BlobDigestMismatch {
                 expected: expected_digest.clone(),
                 actual,
@@ -266,13 +253,7 @@ impl SlotStoragePort for InMemorySlotStorage {
         match self.blobs.get(digest) {
             None => Ok(None),
             Some(bytes) => {
-                let actual = Blake3Hex32::of_bytes(bytes);
-                if &actual != digest {
-                    return Err(StoreError::BlobDigestMismatch {
-                        expected: digest.clone(),
-                        actual,
-                    });
-                }
+                verify_blob_digest(digest, bytes)?;
                 Ok(Some(bytes.clone()))
             }
         }
@@ -284,20 +265,16 @@ impl SlotStoragePort for InMemorySlotStorage {
 
     fn commit_slot_atomic(&mut self, slot: VerifiedImplSlot) -> Result<(), StoreError> {
         let actual = Blake3Hex32::of_bytes(slot.artifact_bytes());
-        if noble_verified_cores::store_core::check_slot_hotswap_generation(
+        let verus_ok = noble_verified_cores::store_core::check_slot_hotswap_generation(
             0,
             1,
             &actual == slot.artifact_blake3(),
         )
-        .is_err()
-        {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: slot.artifact_blake3().clone(),
-                actual,
-            });
-        }
+        .is_ok();
+        verify_slot_commit_digest_check(slot.artifact_blake3(), actual, verus_ok)?;
         let abi_id = slot.abi_id().clone();
-        if !self.active_slots.contains_key(&abi_id) && self.active_slots.len() >= MAX_IN_MEMORY_SLOTS
+        if !self.active_slots.contains_key(&abi_id)
+            && self.active_slots.len() >= MAX_IN_MEMORY_SLOTS
         {
             return Err(StoreError::CapacityExceeded {
                 kind: "slots",
@@ -339,7 +316,11 @@ impl<S: SlotStoragePort> ZeroTrustSlotController<S> {
 
     /// Construct a controller with the default offline linked layout spec.
     pub fn with_default_layout(storage: S, policy: SlotSelectionPolicy) -> Self {
-        Self::new(storage, policy, LinkedLayoutSpec::default_for_offline_slot())
+        Self::new(
+            storage,
+            policy,
+            LinkedLayoutSpec::default_for_offline_slot(),
+        )
     }
 
     pub fn storage(&self) -> &S {
@@ -417,23 +398,8 @@ impl<S: SlotStoragePort> ZeroTrustSlotController<S> {
     where
         V: AdmissionVerifierPort + ?Sized,
     {
-        let receipt = match verifier.verify_bundle(&bundle) {
-            AdmissionVerdict::Verified(r) => *r,
-            AdmissionVerdict::ResearchOnly {
-                code,
-                reason,
-                evidence: _,
-            } => {
-                return Err(StoreError::AdmissionRejected(
-                    SyncRejectionReason::ResearchEvidenceOnly { code, reason },
-                ));
-            }
-            AdmissionVerdict::Rejected { code, reason } => {
-                return Err(StoreError::AdmissionRejected(
-                    SyncRejectionReason::VerifierRejected { code, reason },
-                ));
-            }
-        };
+        let receipt = extract_verified_receipt(verifier.verify_bundle(&bundle))
+            .map_err(StoreError::AdmissionRejected)?;
         self.admit_verified_bundle(bundle, receipt, None)
     }
 
@@ -449,19 +415,8 @@ impl<S: SlotStoragePort> ZeroTrustSlotController<S> {
     where
         V: AdmissionVerifierPort + ?Sized,
     {
-        if raw_wire_bytes.len() > MAX_BUNDLE_BYTES {
-            return Err(StoreError::BlobTooLarge {
-                actual: raw_wire_bytes.len(),
-                max: MAX_BUNDLE_BYTES,
-            });
-        }
-        let actual_digest = Blake3Hex32::of_bytes(raw_wire_bytes);
-        if &actual_digest != expected_bundle_digest {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: expected_bundle_digest.clone(),
-                actual: actual_digest,
-            });
-        }
+        check_bundle_max_bytes(raw_wire_bytes)?;
+        verify_blob_digest(expected_bundle_digest, raw_wire_bytes)?;
         let bundle = ImplBundle::from_wire_bytes(raw_wire_bytes)?;
         self.verify_and_admit_bundle(bundle, verifier)
     }
@@ -522,35 +477,65 @@ impl<S: SlotStoragePort> ZeroTrustSlotController<S> {
         self.storage
             .put_blob_verified(slot.artifact_blake3(), slot.artifact_bytes())?;
 
-        let new_artifact = slot.artifact_blake3().clone();
-        let new_artifact_len = slot.artifact_bytes().len();
-        let step_min = slot.proven_step_bound_at_min();
-        let stack = slot.proven_stack_bytes();
+        let summary = InstalledSlotSummary::from_slot(&slot);
 
         self.storage.commit_slot_atomic(slot)?;
-        self.receipts
-            .insert(abi_id.clone(), installed_receipt.clone());
+        self.receipts.insert(abi_id, installed_receipt.clone());
 
-        match current {
-            None => Ok(SwapOutcome::InstalledInitial {
-                abi_id,
-                artifact_blake3: new_artifact,
-                artifact_len: new_artifact_len,
-                proven_step_bound_at_min: step_min,
-                proven_stack_bytes: stack,
-                installed_receipt: Box::new(installed_receipt),
-            }),
-            Some(previous) => Ok(SwapOutcome::HotSwapped {
-                abi_id,
-                previous_artifact: previous.artifact_blake3().clone(),
-                previous_artifact_len: previous.artifact_bytes().len(),
-                new_artifact,
-                new_artifact_len,
-                basis,
-                installed_receipt: Box::new(installed_receipt),
-            }),
-        }
+        Ok(summary.into_swap_outcome(current, basis, installed_receipt))
     }
+}
+
+pub(crate) fn verify_frozen_contract_unchanged(
+    existing: &ContractStoreEntry,
+    incoming: &ContractStoreEntry,
+) -> Result<(), StoreError> {
+    if existing == incoming {
+        return Ok(());
+    }
+    Err(StoreError::ContractAlreadyFrozenConflict {
+        contract_id: incoming.contract_id().clone(),
+        existing_blake3: existing.entry_blake3().clone(),
+        incoming_blake3: incoming.entry_blake3().clone(),
+    })
+}
+
+pub(crate) fn check_bundle_max_bytes(bytes: &[u8]) -> Result<(), StoreError> {
+    if bytes.len() > MAX_BUNDLE_BYTES {
+        return Err(StoreError::BlobTooLarge {
+            actual: bytes.len(),
+            max: MAX_BUNDLE_BYTES,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_blob_digest(
+    expected_digest: &Blake3Hex32,
+    bytes: &[u8],
+) -> Result<(), StoreError> {
+    let actual = Blake3Hex32::of_bytes(bytes);
+    if &actual != expected_digest {
+        return Err(StoreError::BlobDigestMismatch {
+            expected: expected_digest.clone(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_slot_commit_digest_check(
+    expected: &Blake3Hex32,
+    actual: Blake3Hex32,
+    verus_ok: bool,
+) -> Result<(), StoreError> {
+    if !verus_ok {
+        return Err(StoreError::BlobDigestMismatch {
+            expected: expected.clone(),
+            actual,
+        });
+    }
+    Ok(())
 }
 
 fn check_slot_against_frozen_contract(
@@ -587,30 +572,6 @@ fn check_slot_against_frozen_contract(
             ),
         ));
     }
-    if let Some(req_leak) = frozen.required_leakage_policy() {
-        match &slot.established_properties().leakage {
-            Some(ev) if ev.policy == req_leak => {}
-            Some(ev) => {
-                return Err(EligibilityRejection::new(
-                    E_STORE_LEAKAGE_POLICY_UNMET,
-                    format!(
-                        "slot leakage policy `{}` != frozen contract policy `{}`",
-                        ev.policy.as_str(),
-                        req_leak.as_str()
-                    ),
-                ));
-            }
-            None => {
-                return Err(EligibilityRejection::new(
-                    E_STORE_LEAKAGE_POLICY_UNMET,
-                    format!(
-                        "slot lacks frozen contract required leakage policy `{}`",
-                        req_leak.as_str()
-                    ),
-                ));
-            }
-        }
-    }
+    require_slot_leakage_policy(slot, frozen.required_leakage_policy(), "frozen contract")?;
     Ok(())
 }
-

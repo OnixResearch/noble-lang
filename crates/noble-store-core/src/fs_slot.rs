@@ -196,9 +196,8 @@ pub fn reject_parent_dir_components(path: &Path) -> Result<(), CoreError> {
 pub fn resolve_out_dir_path(out_dir: &Path) -> Result<PathBuf, CoreError> {
     reject_parent_dir_components(out_dir)?;
     let mut resolved = if out_dir.is_relative() {
-        fs::canonicalize(".").map_err(|e| {
-            CoreError::Transport(format!("canonicalize working directory `.`: {e}"))
-        })?
+        fs::canonicalize(".")
+            .map_err(|e| CoreError::Transport(format!("canonicalize working directory `.`: {e}")))?
     } else {
         PathBuf::new()
     };
@@ -217,20 +216,27 @@ pub fn resolve_out_dir_path(out_dir: &Path) -> Result<PathBuf, CoreError> {
     Ok(resolved)
 }
 
+pub(crate) fn reject_if_symlink(
+    meta: &fs::Metadata,
+    path: &Path,
+    context: &str,
+) -> Result<(), CoreError> {
+    if meta.file_type().is_symlink() {
+        return Err(CoreError::Transport(format!(
+            "symlink `{}` {context} (rejected fail-closed)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 pub fn reject_symlink_in_path(path: &Path, allow_missing_tail: bool) -> Result<(), CoreError> {
     reject_parent_dir_components(path)?;
     let mut prefix = PathBuf::new();
     for component in path.components() {
         prefix.push(component);
         match fs::symlink_metadata(&prefix) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CoreError::Transport(format!(
-                        "out_dir component `{}` is a symlink (rejected fail-closed)",
-                        prefix.display()
-                    )));
-                }
-            }
+            Ok(meta) => reject_if_symlink(&meta, &prefix, "found in out_dir path")?,
             Err(e) if allow_missing_tail && e.kind() == std::io::ErrorKind::NotFound => break,
             Err(e) => {
                 return Err(CoreError::Transport(format!(
@@ -247,7 +253,8 @@ pub fn verify_existing_dir_no_symlinks(dir: &Path) -> Result<(), CoreError> {
     reject_symlink_in_path(dir, false)?;
     let meta = fs::symlink_metadata(dir)
         .map_err(|e| CoreError::Transport(format!("stat out_dir `{}`: {e}", dir.display())))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    reject_if_symlink(&meta, dir, "at out_dir")?;
+    if !meta.is_dir() {
         return Err(CoreError::Transport(format!(
             "out_dir `{}` must be a non-symlink directory",
             dir.display()
@@ -726,7 +733,8 @@ fn validate_committed_slot_file(
             return Err(ValidateSlotError::Torn);
         }
         parsed_deps.push(ParsedTransitiveDep {
-            contract_id: ContractId::parse_hex(&dep_cid_hex).map_err(|_| ValidateSlotError::Torn)?,
+            contract_id: ContractId::parse_hex(&dep_cid_hex)
+                .map_err(|_| ValidateSlotError::Torn)?,
             abi_id: AbiId::parse_hex(&dep_abi_hex).map_err(|_| ValidateSlotError::Torn)?,
             isa_required: dep_isa,
             execution_model_blake3: Blake3Hex32::parse_hex(&dep_model_hex)
@@ -737,7 +745,11 @@ fn validate_committed_slot_file(
         });
     }
 
-    let expected_filename = format!("{}.{}.artifact.bin", abi_id.to_hex(), artifact_blake3.to_hex());
+    let expected_filename = format!(
+        "{}.{}.artifact.bin",
+        abi_id.to_hex(),
+        artifact_blake3.to_hex()
+    );
     if artifact_filename != expected_filename {
         return Err(ValidateSlotError::Torn);
     }
@@ -758,8 +770,8 @@ fn validate_committed_slot_file(
     // Recompute layout_binding_blake3 & slot_receipt_blake3 directly from the verified
     // on-disk artifact bytes and slot fields; reject any tampered receipt fail-closed.
     let actual_len_u64 = u64::try_from(art_bytes.len()).map_err(|_| ValidateSlotError::Torn)?;
-    let recomputed_no_frag_layout = recompute_no_frag_layout_binding_blake3(
-        &LayoutBindingDigestInput {
+    let recomputed_no_frag_layout =
+        recompute_no_frag_layout_binding_blake3(&LayoutBindingDigestInput {
             abi_id: &abi_id,
             contract_id: &contract_id,
             artifact_blake3: &actual_blake3,
@@ -772,8 +784,7 @@ fn validate_committed_slot_file(
             peak_stack_fn: &peak_stack_fn,
             peak_stack_bytes: stack_bytes,
             transitive_deps: &parsed_deps,
-        },
-    );
+        });
     let layout_digest_ok = if layout_has_fragment_binding {
         recomputed_no_frag_layout != layout_binding_blake3
     } else {
@@ -879,7 +890,10 @@ impl AtomicFsSlotTable {
                 )));
             }
             let entry = entry_res.map_err(|e| {
-                CoreError::Transport(format!("read_dir entry in `{}`: {e}", self.out_dir.display()))
+                CoreError::Transport(format!(
+                    "read_dir entry in `{}`: {e}",
+                    self.out_dir.display()
+                ))
             })?;
             let name = entry.file_name().to_string_lossy().into_owned();
             entries.push((name, entry.path()));
@@ -894,12 +908,7 @@ impl AtomicFsSlotTable {
             let meta = fs::symlink_metadata(&path).map_err(|e| {
                 CoreError::Transport(format!("lstat `{}` during recovery: {e}", path.display()))
             })?;
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::Transport(format!(
-                    "symlink `{}` found in slot directory during recovery (rejected fail-closed)",
-                    path.display()
-                )));
-            }
+            reject_if_symlink(&meta, &path, "found in slot directory during recovery")?;
 
             if name.starts_with('.') && name.contains(".tmp.") && meta.is_file() {
                 if let Some(pid) = parse_tmp_pid(&name) {
@@ -964,7 +973,9 @@ impl AtomicFsSlotTable {
     pub fn artifact_path(&self, abi_id: &AbiId) -> PathBuf {
         match self.inner.current_slot(abi_id) {
             Some(slot) => self.content_addressed_artifact_path(abi_id, slot.artifact_blake3()),
-            None => self.out_dir.join(format!("{}.artifact.bin", abi_id.to_hex())),
+            None => self
+                .out_dir
+                .join(format!("{}.artifact.bin", abi_id.to_hex())),
         }
     }
 
@@ -1056,7 +1067,9 @@ fn persist_verified_slot_to_dir_with_seq(
                 contract_id: dep.contract_id.clone(),
                 abi_id: dep.abi_id.clone(),
                 isa_required: dep.isa_required,
-                execution_model_blake3: Blake3Hex32::from_bytes(dep.execution_model.digest_blake3()),
+                execution_model_blake3: Blake3Hex32::from_bytes(
+                    dep.execution_model.digest_blake3(),
+                ),
                 exec_fn: dep.exec_fn.clone(),
                 peak_stack_bytes: dep.peak_stack_bytes,
                 contract_compatible: dep.contract_compatible,
@@ -1245,4 +1258,3 @@ where
 
     Ok(summary)
 }
-

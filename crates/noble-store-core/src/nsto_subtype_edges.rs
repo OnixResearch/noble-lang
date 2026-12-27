@@ -447,49 +447,14 @@ impl VerifiedNstoSubtypeEdge {
             sup_type: UntrustedRefinedTypeWire::from_canonical(sup_type)?,
             edge_digest_blake3: encode_hex_lower(&core_edge.edge_digest_blake3()),
         };
-        let bytes = serde_json::to_vec(&wire).map_err(|e| {
-            NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!("serialize subtype edge wire JSON: {e}"),
-            )
-        })?;
-        if bytes.len() > MAX_NSTO_SUBTYPE_WIRE_BYTES {
-            return Err(NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!(
-                    "serialized subtype edge size {} exceeds cap {MAX_NSTO_SUBTYPE_WIRE_BYTES}",
-                    bytes.len()
-                ),
-            ));
-        }
-        Ok(bytes)
+        encode_bounded_wire_json(&wire, "subtype edge")
     }
 
     /// Decode untrusted JSON wire bytes, reject duplicate JSON keys / unknown fields,
     /// re-canonicalize both types, re-run [`check_refinement_subtype`], and verify exact
     /// constant-time digest equality.
     pub fn decode_and_verify_json(raw: &[u8]) -> Result<Self, NstoSubtypeError> {
-        if raw.len() > MAX_NSTO_SUBTYPE_WIRE_BYTES {
-            return Err(NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!(
-                    "subtype edge wire payload {} exceeds cap {MAX_NSTO_SUBTYPE_WIRE_BYTES}",
-                    raw.len()
-                ),
-            ));
-        }
-        reject_duplicate_json_keys(raw).map_err(|e| {
-            NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!("duplicate JSON key in subtype edge wire: {e}"),
-            )
-        })?;
-        let wire: UntrustedNstoSubtypeEdgeWire = serde_json::from_slice(raw).map_err(|e| {
-            NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!("parse subtype edge wire JSON: {e}"),
-            )
-        })?;
+        let wire: UntrustedNstoSubtypeEdgeWire = decode_bounded_wire_json(raw, "subtype edge")?;
         let UntrustedNstoSubtypeEdgeWire {
             schema,
             sub_type,
@@ -632,22 +597,7 @@ impl VerifiedNstoUpgradeCert {
             output_edge_digest: encode_hex_lower(&core_cert.output_edge().edge_digest_blake3()),
             certificate_blake3: encode_hex_lower(&core_cert.certificate_blake3()),
         };
-        let bytes = serde_json::to_vec(&wire).map_err(|e| {
-            NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!("serialize upgrade cert wire JSON: {e}"),
-            )
-        })?;
-        if bytes.len() > MAX_NSTO_SUBTYPE_WIRE_BYTES {
-            return Err(NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!(
-                    "serialized upgrade cert size {} exceeds cap {MAX_NSTO_SUBTYPE_WIRE_BYTES}",
-                    bytes.len()
-                ),
-            ));
-        }
-        Ok(bytes)
+        encode_bounded_wire_json(&wire, "upgrade cert")
     }
 
     /// Decode untrusted JSON wire bytes, reject duplicate JSON keys / unknown fields,
@@ -655,27 +605,7 @@ impl VerifiedNstoUpgradeCert {
     /// and verify exact constant-time equality of every input edge, output edge, and
     /// `certificate_blake3`.
     pub fn decode_and_verify_json(raw: &[u8]) -> Result<Self, NstoSubtypeError> {
-        if raw.len() > MAX_NSTO_SUBTYPE_WIRE_BYTES {
-            return Err(NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!(
-                    "upgrade cert wire payload {} exceeds cap {MAX_NSTO_SUBTYPE_WIRE_BYTES}",
-                    raw.len()
-                ),
-            ));
-        }
-        reject_duplicate_json_keys(raw).map_err(|e| {
-            NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!("duplicate JSON key in upgrade cert wire: {e}"),
-            )
-        })?;
-        let wire: UntrustedNstoUpgradeCertWire = serde_json::from_slice(raw).map_err(|e| {
-            NstoSubtypeError::new(
-                NstoSubtypeErrorKind::WireInvalid,
-                format!("parse upgrade cert wire JSON: {e}"),
-            )
-        })?;
+        let wire: UntrustedNstoUpgradeCertWire = decode_bounded_wire_json(raw, "upgrade cert")?;
         let UntrustedNstoUpgradeCertWire {
             schema,
             old_callee,
@@ -938,34 +868,79 @@ impl NstoSubtypeEdgeCatalog {
 
         // Also require that every constituent subtyping edge is registered in this catalog.
         for edge in cert.input_edges() {
-            if self
-                .lookup_edge(edge.sub_type_id(), edge.sup_type_id())
-                .is_none()
-            {
-                return Err(NstoSubtypeError::new(
-                    NstoSubtypeErrorKind::EdgeNotFound,
-                    format!(
-                        "required contravariant input subtyping edge {} <: {} not stored in catalog",
-                        edge.sub_type_id(),
-                        edge.sup_type_id()
-                    ),
-                ));
-            }
+            self.require_edge_registered(edge, "contravariant input")?;
         }
-        let out_edge = cert.output_edge();
+        self.require_edge_registered(&cert.output_edge(), "covariant output")?;
+        Ok(cert)
+    }
+
+    fn require_edge_registered(
+        &self,
+        edge: &RefinementSubtypeEdge,
+        role: &str,
+    ) -> Result<(), NstoSubtypeError> {
         if self
-            .lookup_edge(out_edge.sub_type_id(), out_edge.sup_type_id())
+            .lookup_edge(edge.sub_type_id(), edge.sup_type_id())
             .is_none()
         {
             return Err(NstoSubtypeError::new(
                 NstoSubtypeErrorKind::EdgeNotFound,
                 format!(
-                    "required covariant output subtyping edge {} <: {} not stored in catalog",
-                    out_edge.sub_type_id(),
-                    out_edge.sup_type_id()
+                    "required {role} subtyping edge {} <: {} not stored in catalog",
+                    edge.sub_type_id(),
+                    edge.sup_type_id()
                 ),
             ));
         }
-        Ok(cert)
+        Ok(())
     }
+}
+
+fn encode_bounded_wire_json<T: Serialize>(
+    wire: &T,
+    label: &str,
+) -> Result<Vec<u8>, NstoSubtypeError> {
+    let bytes = serde_json::to_vec(wire).map_err(|e| {
+        NstoSubtypeError::new(
+            NstoSubtypeErrorKind::WireInvalid,
+            format!("serialize {label} wire JSON: {e}"),
+        )
+    })?;
+    if bytes.len() > MAX_NSTO_SUBTYPE_WIRE_BYTES {
+        return Err(NstoSubtypeError::new(
+            NstoSubtypeErrorKind::WireInvalid,
+            format!(
+                "serialized {label} size {} exceeds cap {MAX_NSTO_SUBTYPE_WIRE_BYTES}",
+                bytes.len()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn decode_bounded_wire_json<T: for<'de> Deserialize<'de>>(
+    raw: &[u8],
+    label: &str,
+) -> Result<T, NstoSubtypeError> {
+    if raw.len() > MAX_NSTO_SUBTYPE_WIRE_BYTES {
+        return Err(NstoSubtypeError::new(
+            NstoSubtypeErrorKind::WireInvalid,
+            format!(
+                "{label} wire payload {} exceeds cap {MAX_NSTO_SUBTYPE_WIRE_BYTES}",
+                raw.len()
+            ),
+        ));
+    }
+    reject_duplicate_json_keys(raw).map_err(|e| {
+        NstoSubtypeError::new(
+            NstoSubtypeErrorKind::WireInvalid,
+            format!("duplicate JSON key in {label} wire: {e}"),
+        )
+    })?;
+    serde_json::from_slice(raw).map_err(|e| {
+        NstoSubtypeError::new(
+            NstoSubtypeErrorKind::WireInvalid,
+            format!("parse {label} wire JSON: {e}"),
+        )
+    })
 }

@@ -56,16 +56,16 @@ use crate::fs_slot::{
 };
 use crate::local_disk::{ensure_hardened_dir, reject_symlink_dest, write_file_atomic_nofollow};
 use crate::mantle_compat::{
-    mantle_castore_root_name, mantle_output_root_name, parse_mantle_castore_root_name,
-    parse_mantle_output_root_name, parse_mantle_trust_policy_bytes,
-    plan_casita_publication_batches, reassemble_castore_chunks,
+    decode_mantle_json, encode_mantle_json, mantle_castore_root_name, mantle_output_root_name,
+    parse_mantle_castore_root_name, parse_mantle_output_root_name, parse_mantle_trust_policy_bytes,
+    plan_casita_publication_batches, reassemble_castore_chunks, reject_control_chars,
     split_into_castore_chunks_with_kind, validate_mantle_store_identity,
     validate_single_atomic_batch, MantleActiveSlotMetadata, MantleCastoreIndexEntry,
     MantleCastoreNode, MantleChunkedBlobManifest, MantleCrunchBridgeExport, MantleDiscoveryPort,
-    MantleDiscoveryView, MantleError, MantleIdentityValidationDecision, MantleOutputLookup,
-    MantleOutputPathInfo, MantlePayloadKind, MantleRecipeCachePointer, MantleRetentionInterest,
-    MantleRetentionPort, MantleRootChange, MantleRootRegistry, MantleStoreBackend,
-    MantleStoreIdentityRecord, MantleTrustPolicy, DEFAULT_CASTORE_CHUNK_BYTES,
+    MantleDiscoveryView, MantleError, MantleIdentityValidationDecision, MantleJsonCodec,
+    MantleOutputLookup, MantleOutputPathInfo, MantlePayloadKind, MantleRecipeCachePointer,
+    MantleRetentionInterest, MantleRetentionPort, MantleRootChange, MantleRootRegistry,
+    MantleStoreBackend, MantleStoreIdentityRecord, MantleTrustPolicy, DEFAULT_CASTORE_CHUNK_BYTES,
     MANTLE_CASTORE_ROOT_PREFIX, MANTLE_INTEREST_SCHEMA_VERSION, MANTLE_MAX_TRUST_FILE_BYTES,
     MANTLE_OUTPUT_ROOT_PREFIX, MANTLE_RECIPE_CACHE_POINTER_SCHEMA, MANTLE_RETENTION_INTERESTS_DIR,
     MANTLE_STORE_IDENTITY_FILE_NAME, MANTLE_TRUST_FILE_NAME, MAX_ACTIVE_SLOT_META_BYTES,
@@ -73,7 +73,9 @@ use crate::mantle_compat::{
     MAX_MANTLE_IDENTITY_BYTES, MAX_RECIPE_CACHE_POINTER_BYTES, MAX_RETENTION_INTEREST_BYTES,
     MAX_RETENTION_OWNER_BYTES, MAX_RETENTION_PINNED_ROOTS,
 };
-use crate::storage_port::{ContractStoreEntry, SlotStoragePort, StoreError};
+use crate::storage_port::{
+    check_bundle_max_bytes, verify_blob_digest, ContractStoreEntry, SlotStoragePort, StoreError,
+};
 
 /// Maximum active slots tracked in memory by a single [`MantleFsStore`] instance.
 pub const MAX_MANTLE_ACTIVE_SLOTS: usize = 4096;
@@ -358,34 +360,21 @@ impl MantleNpkgSliceManifest {
         Ok(())
     }
 
-    fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, MantleError> {
-        self.validate()?;
-        let bytes = serde_json::to_vec(self).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("serialize npkg slice manifest: {err}"))
-        })?;
-        if bytes.len() > MAX_NPKG_SLICE_MANIFEST_BYTES {
-            return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                "npkg slice manifest size {} exceeds max {MAX_NPKG_SLICE_MANIFEST_BYTES}",
-                bytes.len()
-            )));
-        }
-        Ok(bytes)
+    fn from_json_bytes(raw: &[u8]) -> Result<Self, MantleError> {
+        decode_mantle_json(raw)
+    }
+}
+
+impl MantleJsonCodec for MantleNpkgSliceManifest {
+    const MAX_BYTES: usize = MAX_NPKG_SLICE_MANIFEST_BYTES;
+    const LABEL: &'static str = "npkg slice manifest";
+
+    fn validate_record(&self) -> Result<(), MantleError> {
+        self.validate()
     }
 
-    fn from_json_bytes(raw: &[u8]) -> Result<Self, MantleError> {
-        if raw.len() > MAX_NPKG_SLICE_MANIFEST_BYTES {
-            return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                "npkg slice manifest size {} exceeds max {MAX_NPKG_SLICE_MANIFEST_BYTES}",
-                raw.len()
-            )));
-        }
-        reject_duplicate_json_keys(raw)
-            .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
-        let parsed: Self = serde_json::from_slice(raw).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("parse npkg slice manifest: {err}"))
-        })?;
-        parsed.validate()?;
-        Ok(parsed)
+    fn wrap_err(msg: String) -> MantleError {
+        MantleError::CasitaEnvelopeInvalid(msg)
     }
 }
 
@@ -447,14 +436,11 @@ fn validate_owner_scope(owner_scope: &str) -> Result<(), MantleError> {
             owner_scope.len()
         )));
     }
-    if owner_scope
-        .bytes()
-        .any(|b| b == 0 || b < 0x20 || b == 0x7f)
-    {
-        return Err(MantleError::RetentionInterestInvalid(
-            "owner_scope contains forbidden control characters".to_string(),
-        ));
-    }
+    reject_control_chars(
+        owner_scope,
+        "owner_scope",
+        MantleError::RetentionInterestInvalid,
+    )?;
     Ok(())
 }
 
@@ -492,16 +478,11 @@ pub fn load_and_validate_casita_trust_policy(
             meta.len()
         )));
     }
-    let bytes = read_regular_file_nofollow(&policy_path, MANTLE_MAX_TRUST_FILE_BYTES).map_err(
-        |err| match err {
-            ReadRegularFileError::SymlinkAttack(msg) => {
-                MantleError::CasitaTrustPolicyInvalid(format!("symlink attack: {msg}"))
-            }
-            ReadRegularFileError::Other => MantleError::CasitaTrustPolicyInvalid(format!(
-                "failed reading regular trust policy file `{}`",
-                policy_path.display()
-            )),
-        },
+    let bytes = read_regular_file_mapped(
+        &policy_path,
+        MANTLE_MAX_TRUST_FILE_BYTES,
+        "regular trust policy file",
+        MantleError::CasitaTrustPolicyInvalid,
     )?;
     parse_mantle_trust_policy_bytes(&bytes)
 }
@@ -521,18 +502,12 @@ fn preflight_state_dir_identity(
                     id_path.display()
                 )));
             }
-            let raw =
-                read_regular_file_nofollow(&id_path, MAX_MANTLE_IDENTITY_BYTES).map_err(|err| {
-                    match err {
-                        ReadRegularFileError::SymlinkAttack(msg) => {
-                            MantleError::StoreIdentityMismatch(format!("symlink attack: {msg}"))
-                        }
-                        ReadRegularFileError::Other => MantleError::StoreIdentityMismatch(format!(
-                            "failed reading `{}`",
-                            id_path.display()
-                        )),
-                    }
-                })?;
+            let raw = read_regular_file_mapped(
+                &id_path,
+                MAX_MANTLE_IDENTITY_BYTES,
+                "store identity",
+                MantleError::StoreIdentityMismatch,
+            )?;
             let observed = MantleStoreIdentityRecord::from_json_bytes(&raw)?;
             return validate_mantle_store_identity(
                 Some(&observed),
@@ -662,9 +637,7 @@ fn read_exact_two_entry_envelope(
     for (idx, file_name) in expected_entries.iter().enumerate() {
         let path = root_dir.join(file_name);
         let file_meta = fs::symlink_metadata(&path).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!(
-                "stat `{root_label}/{file_name}`: {err}"
-            ))
+            MantleError::CasitaEnvelopeInvalid(format!("stat `{root_label}/{file_name}`: {err}"))
         })?;
         if file_meta.file_type().is_symlink() || !file_meta.is_file() {
             return Err(MantleError::CasitaEnvelopeInvalid(format!(
@@ -688,6 +661,29 @@ fn read_exact_two_entry_envelope(
     Ok((first, second))
 }
 
+fn verify_existing_two_entry_envelope(
+    target_dir: &Path,
+    entries: [(&str, &[u8]); 2],
+    max_file_bytes: [usize; 2],
+    root_label: &str,
+    qualifier: &str,
+) -> Result<bool, MantleError> {
+    let expected_names = [entries[0].0, entries[1].0];
+    let (existing_a, existing_b) =
+        read_exact_two_entry_envelope(target_dir, expected_names, max_file_bytes, root_label)
+            .map_err(|err| {
+                MantleError::CasitaRootConflict(format!(
+                    "{qualifier} root `{root_label}` is corrupt or incompatible: {err}"
+                ))
+            })?;
+    if existing_a.as_slice() == entries[0].1 && existing_b.as_slice() == entries[1].1 {
+        return Ok(true);
+    }
+    Err(MantleError::CasitaRootConflict(format!(
+        "{qualifier} root `{root_label}` already exists with differing envelope bytes"
+    )))
+}
+
 fn stage_and_publish_two_entry_envelope(
     parent_dir: &Path,
     target_dir: &Path,
@@ -698,21 +694,14 @@ fn stage_and_publish_two_entry_envelope(
     verify_existing_dir_no_symlinks(parent_dir)
         .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
 
-    let expected_names = [entries[0].0, entries[1].0];
     if fs::symlink_metadata(target_dir).is_ok() {
-        let (existing_a, existing_b) =
-            read_exact_two_entry_envelope(target_dir, expected_names, max_file_bytes, root_label)
-                .map_err(|err| {
-                MantleError::CasitaRootConflict(format!(
-                    "existing root `{root_label}` is corrupt or incompatible: {err}"
-                ))
-            })?;
-        if existing_a.as_slice() == entries[0].1 && existing_b.as_slice() == entries[1].1 {
-            return Ok(true);
-        }
-        return Err(MantleError::CasitaRootConflict(format!(
-            "root `{root_label}` already exists with differing envelope bytes"
-        )));
+        return verify_existing_two_entry_envelope(
+            target_dir,
+            entries,
+            max_file_bytes,
+            root_label,
+            "existing",
+        );
     }
 
     let seq = next_atomic_write_seq();
@@ -728,9 +717,7 @@ fn stage_and_publish_two_entry_envelope(
         for (name, bytes) in entries {
             let file_path = tmp_dir.join(name);
             write_new_nofollow_temp_mode(&file_path, bytes, None).map_err(|err| {
-                MantleError::CasitaEnvelopeInvalid(format!(
-                    "stage `{root_label}/{name}`: {err}"
-                ))
+                MantleError::CasitaEnvelopeInvalid(format!("stage `{root_label}/{name}`: {err}"))
             })?;
         }
         Ok(())
@@ -743,23 +730,13 @@ fn stage_and_publish_two_entry_envelope(
     if let Err(rename_err) = fs::rename(&tmp_dir, target_dir) {
         let _ = fs::remove_dir_all(&tmp_dir);
         if fs::symlink_metadata(target_dir).is_ok() {
-            let (existing_a, existing_b) = read_exact_two_entry_envelope(
+            return verify_existing_two_entry_envelope(
                 target_dir,
-                expected_names,
+                entries,
                 max_file_bytes,
                 root_label,
-            )
-            .map_err(|err| {
-                MantleError::CasitaRootConflict(format!(
-                    "concurrent root `{root_label}` is corrupt: {err}"
-                ))
-            })?;
-            if existing_a.as_slice() == entries[0].1 && existing_b.as_slice() == entries[1].1 {
-                return Ok(true);
-            }
-            return Err(MantleError::CasitaRootConflict(format!(
-                "concurrent root `{root_label}` published with differing bytes"
-            )));
+                "concurrent",
+            );
         }
         return Err(MantleError::CasitaEnvelopeInvalid(format!(
             "publish envelope `{root_label}`: {rename_err}"
@@ -980,12 +957,7 @@ impl MantleFsStore {
         let content_len = u64::try_from(content.len()).map_err(|_| {
             MantleError::CasitaEnvelopeInvalid("content length exceeds u64".to_string())
         })?;
-        if content.len() > MAX_BUNDLE_BYTES {
-            return Err(StoreError::BlobTooLarge {
-                actual: content.len(),
-                max: MAX_BUNDLE_BYTES,
-            });
-        }
+        check_bundle_max_bytes(content)?;
         if content_len != node.size {
             return Err(MantleError::CasitaEnvelopeInvalid(format!(
                 "node.size ({}) disagrees with content length ({content_len})",
@@ -993,13 +965,7 @@ impl MantleFsStore {
             ))
             .into());
         }
-        let actual_payload = Blake3Hex32::of_bytes(content);
-        if actual_payload != node.payload_blake3 {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: node.payload_blake3.clone(),
-                actual: actual_payload,
-            });
-        }
+        verify_blob_digest(&node.payload_blake3, content)?;
 
         let node_bytes = node.encode_canonical_bytes();
         let (root_name, root_digest) = mantle_castore_root_name(&node_bytes);
@@ -1104,12 +1070,7 @@ impl MantleFsStore {
             let _ = policy.require_trusted_signer_name(signer)?;
         }
 
-        if content.len() > MAX_BUNDLE_BYTES {
-            return Err(StoreError::BlobTooLarge {
-                actual: content.len(),
-                max: MAX_BUNDLE_BYTES,
-            });
-        }
+        check_bundle_max_bytes(content)?;
         if pathinfo_json.len() > MAX_OUTPUT_PATHINFO_BYTES {
             return Err(MantleError::CasitaEnvelopeInvalid(format!(
                 "pathinfo.json size {} exceeds maximum {MAX_OUTPUT_PATHINFO_BYTES}",
@@ -1224,13 +1185,7 @@ impl MantleFsStore {
         chunk_target_bytes: usize,
     ) -> Result<MantleChunkedPublishReport, StoreError> {
         let _ = self.revalidate_casita_trust_policy()?;
-        let actual = Blake3Hex32::of_bytes(bytes);
-        if &actual != expected_digest {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: expected_digest.clone(),
-                actual,
-            });
-        }
+        verify_blob_digest(expected_digest, bytes)?;
 
         let (manifest, chunk_payloads) =
             split_into_castore_chunks_with_kind(bytes, chunk_target_bytes, kind)?;
@@ -1408,19 +1363,8 @@ impl MantleFsStore {
                 ))
             })?;
 
-        if output_bytes.len() > MAX_BUNDLE_BYTES {
-            return Err(StoreError::BlobTooLarge {
-                actual: output_bytes.len(),
-                max: MAX_BUNDLE_BYTES,
-            });
-        }
-        let actual_output_blake3 = Blake3Hex32::of_bytes(output_bytes);
-        if actual_output_blake3 != expected_output_blake3 {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: expected_output_blake3,
-                actual: actual_output_blake3,
-            });
-        }
+        check_bundle_max_bytes(output_bytes)?;
+        verify_blob_digest(&expected_output_blake3, output_bytes)?;
         let output_byte_len = u64::try_from(output_bytes.len()).map_err(|_| {
             MantleError::CasitaEnvelopeInvalid("recipe output length exceeds u64".to_string())
         })?;
@@ -1471,24 +1415,10 @@ impl MantleFsStore {
             output_is_chunked,
             output_byte_len,
         };
-        let ptr_bytes = pointer.to_canonical_json_bytes()?;
         let ptr_path = self
             .index_recipes_dir
             .join(format!("{}.json", recipe_blake3.to_hex()));
-
-        if fs::symlink_metadata(&ptr_path).is_ok() {
-            let existing = read_recipe_cache_pointer(&ptr_path)?;
-            if existing != pointer {
-                return Err(MantleError::CasitaRootConflict(format!(
-                    "recipe index pointer for `{}` already exists with differing metadata",
-                    recipe_blake3.to_hex()
-                ))
-                .into());
-            }
-        } else {
-            reject_symlink_dest(&ptr_path)?;
-            write_file_atomic_nofollow(&ptr_path, &ptr_bytes)?;
-        }
+        write_idempotent_mantle_json(&ptr_path, &pointer, &recipe_blake3.to_hex())?;
 
         Ok(MantleRecipeRealizationReport {
             recipe_blake3,
@@ -1520,26 +1450,21 @@ impl MantleFsStore {
         let ptr_path = self
             .index_recipes_dir
             .join(format!("{}.json", recipe_blake3.to_hex()));
-        let ptr = match fs::symlink_metadata(&ptr_path) {
-            Ok(_) => read_recipe_cache_pointer(&ptr_path)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                    "stat recipe cache pointer `{}`: {err}",
-                    ptr_path.display()
-                ))
-                .into());
-            }
+        let Some(raw) = read_optional_regular_envelope_file(
+            &ptr_path,
+            MAX_RECIPE_CACHE_POINTER_BYTES,
+            "recipe cache pointer",
+        )?
+        else {
+            return Ok(None);
         };
+        let ptr = MantleRecipeCachePointer::from_json_bytes(&raw)?;
 
-        if ptr.recipe_blake3 != recipe_blake3.to_hex() {
-            return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                "recipe cache pointer recipe_blake3 `{}` disagrees with lookup `{}`",
-                ptr.recipe_blake3,
-                recipe_blake3.to_hex()
-            ))
-            .into());
-        }
+        verify_digest_field_matches(
+            &ptr.recipe_blake3,
+            recipe_blake3,
+            "recipe cache pointer recipe_blake3",
+        )?;
 
         // 1. Re-verify recipe castore envelope and recompute `recipe_blake3`.
         let (recipe_node, recipe_bytes) =
@@ -1556,14 +1481,7 @@ impl MantleFsStore {
                 "cached NobleRecipeV1 failed strict verification: {err}"
             ))
         })?;
-        if recipe.recipe_blake3 != recipe_blake3.to_hex() {
-            return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                "cached recipe digest `{}` disagrees with requested `{}`",
-                recipe.recipe_blake3,
-                recipe_blake3.to_hex()
-            ))
-            .into());
-        }
+        verify_digest_field_matches(&recipe.recipe_blake3, recipe_blake3, "cached recipe digest")?;
         if recipe.expected_output_blake3 != ptr.expected_output_blake3 {
             return Err(MantleError::CasitaEnvelopeInvalid(format!(
                 "cached recipe expected_output_blake3 `{}` disagrees with pointer `{}`",
@@ -1583,13 +1501,12 @@ impl MantleFsStore {
                 ))
                 .into());
             }
-            let manifest = MantleChunkedBlobManifest::from_json_bytes(&manifest_bytes).map_err(
-                |err| {
+            let manifest =
+                MantleChunkedBlobManifest::from_json_bytes(&manifest_bytes).map_err(|err| {
                     MantleError::CasitaEnvelopeInvalid(format!(
                         "chunked recipe output manifest invalid: {err}"
                     ))
-                },
-            )?;
+                })?;
             if manifest.full_blob_blake3 != recipe.expected_output_blake3 {
                 return Err(MantleError::CasitaEnvelopeInvalid(format!(
                     "chunked recipe output manifest full_blob_blake3 `{}` disagrees with recipe expected_output_blake3 `{}`",
@@ -1687,13 +1604,8 @@ impl MantleFsStore {
                     "invalid recipe expected_output_blake3: {err}"
                 ))
             })?;
-        let npkg_blake3 = Blake3Hex32::of_bytes(npkg_bytes);
-        if npkg_blake3 != expected_output {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: expected_output,
-                actual: npkg_blake3,
-            });
-        }
+        verify_blob_digest(&expected_output, npkg_bytes)?;
+        let npkg_blake3 = expected_output;
 
         let (view, prov, compact_witness) = verify_npkg_with_provenance_and_witness(npkg_bytes)?;
         let view_contract_hex = crate::core::encode_hex_lower(view.contract_id());
@@ -1725,10 +1637,9 @@ impl MantleFsStore {
             ))
             .into());
         }
-        let provenance_blake3 =
-            Blake3Hex32::parse_hex(&prov.provenance_blake3).map_err(|err| {
-                MantleError::CasitaEnvelopeInvalid(format!("invalid provenance_blake3: {err}"))
-            })?;
+        let provenance_blake3 = Blake3Hex32::parse_hex(&prov.provenance_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid provenance_blake3: {err}"))
+        })?;
         let total_npkg_bytes = u64::try_from(npkg_bytes.len()).map_err(|_| {
             MantleError::CasitaEnvelopeInvalid("npkg byte length exceeds u64".to_string())
         })?;
@@ -1778,12 +1689,7 @@ impl MantleFsStore {
         let mut slice_nodes: Vec<(String, &[u8], MantleCastoreNode)> =
             Vec::with_capacity(extracted_slices.len());
         for (isa, bytes, digest) in extracted_slices {
-            if bytes.len() > MAX_BUNDLE_BYTES {
-                return Err(StoreError::BlobTooLarge {
-                    actual: bytes.len(),
-                    max: MAX_BUNDLE_BYTES,
-                });
-            }
+            check_bundle_max_bytes(bytes)?;
             let slice_len = u64::try_from(bytes.len()).map_err(|_| {
                 MantleError::CasitaEnvelopeInvalid("slice byte length exceeds u64".to_string())
             })?;
@@ -1855,14 +1761,13 @@ impl MantleFsStore {
         }
 
         // 3. Publish optional compact witness blob as its own castore envelope.
-        let (compact_witness_castore_root, compact_witness_blake3) =
-            match compact_witness_node {
-                Some((cw_bytes, cw_node)) => {
-                    let (cw_root, _, _) = self.publish_castore_envelope(&cw_node, cw_bytes)?;
-                    (Some(cw_root), Some(cw_node.payload_blake3.to_hex()))
-                }
-                None => (None, None),
-            };
+        let (compact_witness_castore_root, compact_witness_blake3) = match compact_witness_node {
+            Some((cw_bytes, cw_node)) => {
+                let (cw_root, _, _) = self.publish_castore_envelope(&cw_node, cw_bytes)?;
+                (Some(cw_root), Some(cw_node.payload_blake3.to_hex()))
+            }
+            None => (None, None),
+        };
 
         // 4. Persist recipe-indexed thin-slice manifest at `mantle/npkg-slices/<recipe_blake3>.json`.
         let mut manifest = MantleNpkgSliceManifest {
@@ -1879,24 +1784,10 @@ impl MantleFsStore {
             manifest_blake3: String::new(),
         };
         manifest.manifest_blake3 = manifest.recompute_manifest_blake3();
-        let manifest_bytes = manifest.to_canonical_json_bytes()?;
         let manifest_path = self
             .npkg_slices_dir
             .join(format!("{}.json", recipe_blake3.to_hex()));
-
-        if fs::symlink_metadata(&manifest_path).is_ok() {
-            let existing = read_npkg_slice_manifest(&manifest_path)?;
-            if existing != manifest {
-                return Err(MantleError::CasitaRootConflict(format!(
-                    "npkg slice manifest for `{}` already exists with differing contents",
-                    recipe_blake3.to_hex()
-                ))
-                .into());
-            }
-        } else {
-            reject_symlink_dest(&manifest_path)?;
-            write_file_atomic_nofollow(&manifest_path, &manifest_bytes)?;
-        }
+        write_idempotent_mantle_json(&manifest_path, &manifest, &recipe_blake3.to_hex())?;
 
         Ok(MantleNpkgRealizationSummary {
             recipe_blake3,
@@ -1946,32 +1837,25 @@ impl MantleFsStore {
         let manifest_path = self
             .npkg_slices_dir
             .join(format!("{}.json", recipe_blake3.to_hex()));
-        let manifest = match fs::symlink_metadata(&manifest_path) {
-            Ok(_) => read_npkg_slice_manifest(&manifest_path)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(MantleError::CasitaRootMissing(format!(
-                    "npkg slice manifest for recipe `{}` not found",
-                    recipe_blake3.to_hex()
-                ))
-                .into());
-            }
-            Err(err) => {
-                return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                    "stat npkg slice manifest `{}`: {err}",
-                    manifest_path.display()
-                ))
-                .into());
-            }
-        };
-
-        if manifest.recipe_blake3 != recipe_blake3.to_hex() {
-            return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                "npkg slice manifest recipe_blake3 `{}` disagrees with requested `{}`",
-                manifest.recipe_blake3,
+        let Some(manifest_raw) = read_optional_regular_envelope_file(
+            &manifest_path,
+            MAX_NPKG_SLICE_MANIFEST_BYTES,
+            "npkg slice manifest",
+        )?
+        else {
+            return Err(MantleError::CasitaRootMissing(format!(
+                "npkg slice manifest for recipe `{}` not found",
                 recipe_blake3.to_hex()
             ))
             .into());
-        }
+        };
+        let manifest = MantleNpkgSliceManifest::from_json_bytes(&manifest_raw)?;
+
+        verify_digest_field_matches(
+            &manifest.recipe_blake3,
+            recipe_blake3,
+            "npkg slice manifest recipe_blake3",
+        )?;
         if manifest.backend != self.config.backend {
             return Err(MantleError::StoreBackendMismatch {
                 requested: self.config.backend,
@@ -2058,13 +1942,7 @@ impl MantleFsStore {
                     ))
                     .into());
                 }
-                let actual_cw = Blake3Hex32::of_bytes(&cw_bytes);
-                if actual_cw != expected_cw {
-                    return Err(StoreError::BlobDigestMismatch {
-                        expected: expected_cw,
-                        actual: actual_cw,
-                    });
-                }
+                verify_blob_digest(&expected_cw, &cw_bytes)?;
                 let _ = NpkgCompactWitnessV1::from_json_bytes(&cw_bytes).map_err(|err| {
                     MantleError::CasitaEnvelopeInvalid(format!(
                         "stored compact witness failed strict verification: {err}"
@@ -2192,18 +2070,17 @@ impl MantleFsStore {
             ))
             .into());
         }
-        let raw =
-            read_regular_file_nofollow(&id_path, MAX_MANTLE_IDENTITY_BYTES).map_err(|err| {
-                match err {
-                    ReadRegularFileError::SymlinkAttack(msg) => {
-                        MantleError::StoreIdentityMismatch(format!("symlink attack: {msg}"))
-                    }
-                    ReadRegularFileError::Other => MantleError::StoreIdentityMismatch(format!(
-                        "failed reading `{}`",
-                        id_path.display()
-                    )),
+        let raw = read_regular_file_nofollow(&id_path, MAX_MANTLE_IDENTITY_BYTES).map_err(
+            |err| match err {
+                ReadRegularFileError::SymlinkAttack(msg) => {
+                    MantleError::StoreIdentityMismatch(format!("symlink attack: {msg}"))
                 }
-            })?;
+                ReadRegularFileError::Other => MantleError::StoreIdentityMismatch(format!(
+                    "failed reading `{}`",
+                    id_path.display()
+                )),
+            },
+        )?;
         let record = MantleStoreIdentityRecord::from_json_bytes(&raw)?;
         let _ = validate_mantle_store_identity(
             Some(&record),
@@ -2231,46 +2108,21 @@ impl MantleFsStore {
         let path = self
             .index_active_meta_dir
             .join(format!("{}.json", abi_id.to_hex()));
-        let raw = match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                        "active slot metadata `{}` must be a regular non-symlink file",
-                        path.display()
-                    ))
-                    .into());
-                }
-                read_regular_file_nofollow(&path, MAX_ACTIVE_SLOT_META_BYTES).map_err(|err| {
-                    match err {
-                        ReadRegularFileError::SymlinkAttack(msg) => {
-                            MantleError::CasitaEnvelopeInvalid(msg)
-                        }
-                        ReadRegularFileError::Other => MantleError::CasitaEnvelopeInvalid(format!(
-                            "failed reading active slot metadata `{}`",
-                            path.display()
-                        )),
-                    }
-                })?
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                    "stat active slot metadata `{}`: {err}",
-                    path.display()
-                ))
-                .into());
-            }
+        let Some(raw) = read_optional_regular_envelope_file(
+            &path,
+            MAX_ACTIVE_SLOT_META_BYTES,
+            "active slot metadata",
+        )?
+        else {
+            return Ok(None);
         };
 
         let meta = MantleActiveSlotMetadata::from_json_bytes(&raw)?;
-        if meta.abi_id != abi_id.to_hex() {
-            return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                "active slot metadata abi_id `{}` disagrees with requested `{}`",
-                meta.abi_id,
-                abi_id.to_hex()
-            ))
-            .into());
-        }
+        verify_digest_field_matches(
+            &meta.abi_id,
+            abi_id.as_digest(),
+            "active slot metadata abi_id",
+        )?;
 
         // Re-verify the referenced executable artifact castore envelope on disk.
         let (node, content) = self.read_castore_envelope_by_name(&meta.artifact_castore_root)?;
@@ -2334,67 +2186,33 @@ impl MantleFsStore {
         verify_existing_dir_no_symlinks(&self.index_active_meta_dir)?;
 
         // 1. Enumerate and re-verify every castore root envelope on disk.
-        let mut castore_roots: Vec<String> = Vec::new();
-        for entry_res in fs::read_dir(&self.castore_dir).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("read_dir castore: {err}"))
-        })? {
-            let entry = entry_res.map_err(|err| {
-                MantleError::CasitaEnvelopeInvalid(format!("readdir castore entry: {err}"))
-            })?;
-            let name_os = entry.file_name();
-            let Some(name) = name_os.to_str() else {
-                return Err(MantleError::CasitaEnvelopeInvalid(
-                    "non-UTF8 entry in mantle/castore".to_string(),
-                )
-                .into());
-            };
-            if name.starts_with(".tmp.") {
-                continue;
-            }
-            if castore_roots.len() >= MAX_BRIDGE_EXPORT_ROOTS {
-                return Err(StoreError::CapacityExceeded {
-                    kind: "mantle-bridge-castore-roots",
-                    max: MAX_BRIDGE_EXPORT_ROOTS,
-                });
-            }
-            let digest = Blake3Hex32::parse_hex(name).map_err(|err| {
-                MantleError::CasitaEnvelopeInvalid(format!(
-                    "unexpected entry `{name}` in mantle/castore: {err}"
-                ))
-            })?;
-            let _ = self.read_castore_envelope(&digest)?;
-            castore_roots.push(format!("{MANTLE_CASTORE_ROOT_PREFIX}{}", digest.to_hex()));
-        }
+        let castore_roots = collect_verified_bridge_roots(
+            &self.castore_dir,
+            "castore",
+            "mantle-bridge-castore-roots",
+            |name| {
+                let digest = Blake3Hex32::parse_hex(name).map_err(|err| {
+                    MantleError::CasitaEnvelopeInvalid(format!(
+                        "unexpected entry `{name}` in mantle/castore: {err}"
+                    ))
+                })?;
+                let _ = self.read_castore_envelope(&digest)?;
+                Ok(format!("{MANTLE_CASTORE_ROOT_PREFIX}{}", digest.to_hex()))
+            },
+        )?;
 
         // 2. Enumerate and re-verify every output root envelope on disk.
-        let mut output_roots: Vec<String> = Vec::new();
-        for entry_res in fs::read_dir(&self.outputs_dir).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("read_dir outputs: {err}"))
-        })? {
-            let entry = entry_res.map_err(|err| {
-                MantleError::CasitaEnvelopeInvalid(format!("readdir outputs entry: {err}"))
-            })?;
-            let name_os = entry.file_name();
-            let Some(name) = name_os.to_str() else {
-                return Err(MantleError::CasitaEnvelopeInvalid(
-                    "non-UTF8 entry in mantle/outputs".to_string(),
-                )
-                .into());
-            };
-            if name.starts_with(".tmp.") {
-                continue;
-            }
-            if output_roots.len() >= MAX_BRIDGE_EXPORT_ROOTS {
-                return Err(StoreError::CapacityExceeded {
-                    kind: "mantle-bridge-output-roots",
-                    max: MAX_BRIDGE_EXPORT_ROOTS,
-                });
-            }
-            let root_name = format!("{MANTLE_OUTPUT_ROOT_PREFIX}{name}");
-            let digest20 = parse_mantle_output_root_name(&root_name)?;
-            let _ = self.read_output_envelope(&digest20)?;
-            output_roots.push(root_name);
-        }
+        let output_roots = collect_verified_bridge_roots(
+            &self.outputs_dir,
+            "outputs",
+            "mantle-bridge-output-roots",
+            |name| {
+                let root_name = format!("{MANTLE_OUTPUT_ROOT_PREFIX}{name}");
+                let digest20 = parse_mantle_output_root_name(&root_name)?;
+                let _ = self.read_output_envelope(&digest20)?;
+                Ok(root_name)
+            },
+        )?;
 
         // 3. Enumerate and re-verify every persisted active slot metadata record.
         let mut exported_slots: Vec<MantleActiveSlotMetadata> = Vec::new();
@@ -2644,8 +2462,14 @@ impl MantleFsStore {
 
 fn verify_npkg_with_provenance_and_witness<'a>(
     npkg_bytes: &'a [u8],
-) -> Result<(NpkgContainerView<'a>, NpkgRecipeProvenanceV1, Option<NpkgCompactWitnessV1>), StoreError>
-{
+) -> Result<
+    (
+        NpkgContainerView<'a>,
+        NpkgRecipeProvenanceV1,
+        Option<NpkgCompactWitnessV1>,
+    ),
+    StoreError,
+> {
     let structural = verify_npkg_structural_bytes(npkg_bytes).map_err(|err| {
         MantleError::CasitaEnvelopeInvalid(format!(".npkg structural verification failed: {err}"))
     })?;
@@ -2663,9 +2487,7 @@ fn verify_npkg_with_provenance_and_witness<'a>(
 
     let prov = NpkgRecipeProvenanceV1::extract_from_npkg_metadata(view.metadata_slice())
         .map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!(
-                "embedded recipe_provenance invalid: {err}"
-            ))
+            MantleError::CasitaEnvelopeInvalid(format!("embedded recipe_provenance invalid: {err}"))
         })?
         .ok_or_else(|| {
             MantleError::CasitaEnvelopeInvalid(
@@ -2789,93 +2611,144 @@ fn verify_npkg_with_provenance_and_witness<'a>(
     Ok((view, prov, compact_witness))
 }
 
-fn read_npkg_slice_manifest(path: &Path) -> Result<MantleNpkgSliceManifest, MantleError> {
-    let meta = fs::symlink_metadata(path).map_err(|err| {
-        MantleError::CasitaEnvelopeInvalid(format!(
-            "stat npkg slice manifest `{}`: {err}",
-            path.display()
-        ))
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(MantleError::CasitaEnvelopeInvalid(format!(
-            "npkg slice manifest `{}` must be a regular non-symlink file",
-            path.display()
-        )));
-    }
-    let raw = read_regular_file_nofollow(path, MAX_NPKG_SLICE_MANIFEST_BYTES).map_err(|err| {
-        match err {
-            ReadRegularFileError::SymlinkAttack(msg) => MantleError::CasitaEnvelopeInvalid(msg),
-            ReadRegularFileError::Other => MantleError::CasitaEnvelopeInvalid(format!(
-                "failed reading npkg slice manifest `{}`",
-                path.display()
-            )),
+fn read_regular_file_mapped<F>(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+    make_err: F,
+) -> Result<Vec<u8>, MantleError>
+where
+    F: FnOnce(String) -> MantleError,
+{
+    read_regular_file_nofollow(path, max_bytes).map_err(|err| match err {
+        ReadRegularFileError::SymlinkAttack(msg) => make_err(format!("symlink attack: {msg}")),
+        ReadRegularFileError::Other => {
+            make_err(format!("failed reading {label} `{}`", path.display()))
         }
-    })?;
-    MantleNpkgSliceManifest::from_json_bytes(&raw)
+    })
 }
 
-fn read_recipe_cache_pointer(path: &Path) -> Result<MantleRecipeCachePointer, MantleError> {
+fn collect_verified_bridge_roots<F>(
+    dir: &Path,
+    dir_label: &str,
+    cap_kind: &'static str,
+    mut verify_entry: F,
+) -> Result<Vec<String>, StoreError>
+where
+    F: FnMut(&str) -> Result<String, StoreError>,
+{
+    let mut roots: Vec<String> = Vec::new();
+    for entry_res in fs::read_dir(dir)
+        .map_err(|err| MantleError::CasitaEnvelopeInvalid(format!("read_dir {dir_label}: {err}")))?
+    {
+        let entry = entry_res.map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("readdir {dir_label} entry: {err}"))
+        })?;
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "non-UTF8 entry in mantle/{dir_label}"
+            ))
+            .into());
+        };
+        if name.starts_with(".tmp.") {
+            continue;
+        }
+        if roots.len() >= MAX_BRIDGE_EXPORT_ROOTS {
+            return Err(StoreError::CapacityExceeded {
+                kind: cap_kind,
+                max: MAX_BRIDGE_EXPORT_ROOTS,
+            });
+        }
+        roots.push(verify_entry(name)?);
+    }
+    Ok(roots)
+}
+
+fn write_idempotent_mantle_json<T: MantleJsonCodec + PartialEq>(
+    path: &Path,
+    value: &T,
+    key_hex: &str,
+) -> Result<(), StoreError> {
+    let bytes = encode_mantle_json(value)?;
+    if fs::symlink_metadata(path).is_ok() {
+        let raw = read_regular_envelope_file(path, T::MAX_BYTES, T::LABEL)?;
+        let existing: T = decode_mantle_json(&raw)?;
+        if &existing != value {
+            return Err(MantleError::CasitaRootConflict(format!(
+                "{} for `{key_hex}` already exists with differing contents",
+                T::LABEL
+            ))
+            .into());
+        }
+    } else {
+        reject_symlink_dest(path)?;
+        write_file_atomic_nofollow(path, &bytes)?;
+    }
+    Ok(())
+}
+
+fn read_regular_envelope_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, MantleError> {
     let meta = fs::symlink_metadata(path).map_err(|err| {
-        MantleError::CasitaEnvelopeInvalid(format!(
-            "stat recipe cache pointer `{}`: {err}",
-            path.display()
-        ))
+        MantleError::CasitaEnvelopeInvalid(format!("stat {label} `{}`: {err}", path.display()))
     })?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(MantleError::CasitaEnvelopeInvalid(format!(
-            "recipe cache pointer `{}` must be a regular non-symlink file",
+            "{label} `{}` must be a regular non-symlink file",
             path.display()
         )));
     }
-    let raw = read_regular_file_nofollow(path, MAX_RECIPE_CACHE_POINTER_BYTES).map_err(|err| {
-        match err {
-            ReadRegularFileError::SymlinkAttack(msg) => MantleError::CasitaEnvelopeInvalid(msg),
-            ReadRegularFileError::Other => MantleError::CasitaEnvelopeInvalid(format!(
-                "failed reading recipe cache pointer `{}`",
-                path.display()
-            )),
-        }
-    })?;
-    MantleRecipeCachePointer::from_json_bytes(&raw)
+    read_regular_file_mapped(path, max_bytes, label, MantleError::CasitaEnvelopeInvalid)
+}
+
+fn read_optional_regular_envelope_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Option<Vec<u8>>, MantleError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => read_regular_envelope_file(path, max_bytes, label).map(Some),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "stat {label} `{}`: {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn verify_digest_field_matches(
+    declared: &str,
+    expected: &Blake3Hex32,
+    label: &str,
+) -> Result<(), StoreError> {
+    let expected_hex = expected.to_hex();
+    if declared != expected_hex {
+        return Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "{label} `{declared}` disagrees with requested `{expected_hex}`"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 fn read_optional_index_json<T: for<'de> Deserialize<'de>>(
     path: &Path,
 ) -> Result<Option<T>, StoreError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                    "index file `{}` must be a regular non-symlink file",
-                    path.display()
-                ))
-                .into());
-            }
-            let raw = read_regular_file_nofollow(path, MAX_INDEX_POINTER_BYTES).map_err(|err| {
-                match err {
-                    ReadRegularFileError::SymlinkAttack(msg) => {
-                        MantleError::CasitaEnvelopeInvalid(msg)
-                    }
-                    ReadRegularFileError::Other => MantleError::CasitaEnvelopeInvalid(format!(
-                        "failed reading index file `{}`",
-                        path.display()
-                    )),
-                }
-            })?;
-            reject_duplicate_json_keys(&raw)
-                .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
-            let parsed: T = serde_json::from_slice(&raw).map_err(|err| {
-                MantleError::CasitaEnvelopeInvalid(format!("parse `{}`: {err}", path.display()))
-            })?;
-            Ok(Some(parsed))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(MantleError::CasitaEnvelopeInvalid(format!(
-            "stat index file `{}`: {err}",
-            path.display()
-        ))
-        .into()),
-    }
+    let Some(raw) =
+        read_optional_regular_envelope_file(path, MAX_INDEX_POINTER_BYTES, "index file")?
+    else {
+        return Ok(None);
+    };
+    reject_duplicate_json_keys(&raw)
+        .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
+    let parsed: T = serde_json::from_slice(&raw).map_err(|err| {
+        MantleError::CasitaEnvelopeInvalid(format!("parse `{}`: {err}", path.display()))
+    })?;
+    Ok(Some(parsed))
 }
 
 impl MantleDiscoveryPort for MantleFsStore {
@@ -3021,19 +2894,8 @@ impl SlotStoragePort for MantleFsStore {
         bytes: &[u8],
     ) -> Result<(), StoreError> {
         let _ = self.revalidate_casita_trust_policy()?;
-        if bytes.len() > MAX_BUNDLE_BYTES {
-            return Err(StoreError::BlobTooLarge {
-                actual: bytes.len(),
-                max: MAX_BUNDLE_BYTES,
-            });
-        }
-        let actual = Blake3Hex32::of_bytes(bytes);
-        if &actual != expected_digest {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: expected_digest.clone(),
-                actual,
-            });
-        }
+        check_bundle_max_bytes(bytes)?;
+        verify_blob_digest(expected_digest, bytes)?;
         let size = u64::try_from(bytes.len()).map_err(|_| {
             MantleError::CasitaEnvelopeInvalid("blob length exceeds u64".to_string())
         })?;
@@ -3080,13 +2942,7 @@ impl SlotStoragePort for MantleFsStore {
                 actual: node.payload_blake3,
             });
         }
-        let actual = Blake3Hex32::of_bytes(&bytes);
-        if &actual != digest {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: digest.clone(),
-                actual,
-            });
-        }
+        verify_blob_digest(digest, &bytes)?;
         Ok(Some(bytes))
     }
 
@@ -3103,7 +2959,8 @@ impl SlotStoragePort for MantleFsStore {
             ))
         })?;
         let (node, bytes) = self.read_castore_envelope_by_name(root_name)?;
-        if &node.payload_blake3 != slot.artifact_blake3() || bytes.as_slice() != slot.artifact_bytes()
+        if &node.payload_blake3 != slot.artifact_blake3()
+            || bytes.as_slice() != slot.artifact_bytes()
         {
             return Err(MantleError::CasitaEnvelopeInvalid(format!(
                 "active slot `{}` artifact bytes drifted on disk",
@@ -3117,13 +2974,7 @@ impl SlotStoragePort for MantleFsStore {
     fn commit_slot_atomic(&mut self, slot: VerifiedImplSlot) -> Result<(), StoreError> {
         let _ = self.revalidate_casita_trust_policy()?;
 
-        let actual = Blake3Hex32::of_bytes(slot.artifact_bytes());
-        if &actual != slot.artifact_blake3() {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: slot.artifact_blake3().clone(),
-                actual,
-            });
-        }
+        verify_blob_digest(slot.artifact_blake3(), slot.artifact_bytes())?;
         let abi_id = slot.abi_id().clone();
         if !self.active_slots.contains_key(&abi_id)
             && self.active_slots.len() >= MAX_MANTLE_ACTIVE_SLOTS

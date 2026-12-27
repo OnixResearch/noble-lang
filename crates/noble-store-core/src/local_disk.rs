@@ -18,18 +18,22 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    reject_duplicate_json_keys, validate_and_bind_linked_layout, AbiId, AuthorId, Blake3Hex32,
-    BlobStorePort, BundleHash, ContractEntry, ContractId, CoreError, DocIndexEntry, DocIndexPort,
-    DocKey, ImplBundle, ImplCandidateRef, LinkedLayoutSpec, ProofContextId, SemanticMatchQuery,
-    SpecId, SwImportIdHex, TextHash, VerifiedImplSlot, MAX_BUNDLE_BYTES, MAX_CONTRACT_ENTRY_BYTES,
+    check_core_bundle_max_bytes, reject_duplicate_json_keys, validate_and_bind_linked_layout,
+    AbiId, AuthorId, Blake3Hex32, BlobStorePort, BundleHash, ContractEntry, ContractId, CoreError,
+    DocIndexEntry, DocIndexPort, DocKey, ImplBundle, ImplCandidateRef, LinkedLayoutSpec,
+    ProofContextId, SemanticMatchQuery, SpecId, SwImportIdHex, TextHash, VerifiedImplSlot,
+    MAX_BUNDLE_BYTES, MAX_CONTRACT_ENTRY_BYTES,
 };
 use crate::fs_slot::{
     atomic_write_via_nofollow_temp, is_pid_alive, next_atomic_write_seq, parse_tmp_pid,
-    persist_verified_slot_to_dir, read_regular_file_nofollow, reject_symlink_in_path,
-    resolve_out_dir_path, verify_existing_dir_no_symlinks, write_new_nofollow_temp_mode,
-    AtomicFsSlotTable, ReadRegularFileError,
+    persist_verified_slot_to_dir, read_regular_file_nofollow, reject_if_symlink,
+    reject_symlink_in_path, resolve_out_dir_path, verify_existing_dir_no_symlinks,
+    write_new_nofollow_temp_mode, AtomicFsSlotTable, ReadRegularFileError,
 };
-use crate::storage_port::{ContractStoreEntry, SlotStoragePort, StoreError};
+use crate::storage_port::{
+    check_bundle_max_bytes, verify_blob_digest, verify_frozen_contract_unchanged,
+    verify_slot_commit_digest_check, ContractStoreEntry, SlotStoragePort, StoreError,
+};
 
 /// Hard capacity cap on persisted blobs in `DiskBlobStore`.
 pub const MAX_DISK_BLOBS: usize = 4096;
@@ -58,6 +62,52 @@ pub fn map_read_err(path: &Path, err: ReadRegularFileError) -> CoreError {
             CoreError::Transport(format!("failed reading regular file `{}`", path.display()))
         }
     }
+}
+
+fn require_regular_non_symlink_dest(
+    meta: &fs::Metadata,
+    dest: &Path,
+    label: &str,
+) -> Result<(), CoreError> {
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CoreError::Transport(format!(
+            "{label} destination `{}` must be a non-symlink regular file",
+            dest.display()
+        )));
+    }
+    Ok(())
+}
+
+fn collect_sorted_dir_files(
+    dir: &Path,
+    suffix: &str,
+    max_files: usize,
+    dir_label: &str,
+) -> Result<Vec<(String, PathBuf)>, CoreError> {
+    verify_existing_dir_no_symlinks(dir)?;
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let read_dir = fs::read_dir(dir)
+        .map_err(|e| CoreError::Transport(format!("read_dir `{}`: {e}", dir.display())))?;
+    for entry_res in read_dir {
+        let entry = entry_res.map_err(|e| {
+            CoreError::Transport(format!("read_dir entry in `{}`: {e}", dir.display()))
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
+        reject_if_symlink(&meta, &path, &format!("found in {dir_label}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with('.') && name.ends_with(suffix) && meta.is_file() {
+            if files.len() >= max_files {
+                return Err(CoreError::Transport(format!(
+                    "{dir_label} exceeds maximum entry cap ({max_files})"
+                )));
+            }
+            files.push((name, path));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
 }
 
 pub fn reject_symlink_dest(path: &Path) -> Result<(), CoreError> {
@@ -99,17 +149,17 @@ pub fn write_file_atomic_nofollow(path: &Path, bytes: &[u8]) -> Result<(), CoreE
     let file_name = resolved
         .file_name()
         .ok_or_else(|| {
-            CoreError::Transport(format!("target path `{}` has no file name", resolved.display()))
+            CoreError::Transport(format!(
+                "target path `{}` has no file name",
+                resolved.display()
+            ))
         })?
         .to_string_lossy()
         .into_owned();
     let dest = verified_parent.join(&file_name);
     reject_symlink_dest(&dest)?;
     let seq = next_atomic_write_seq();
-    let tmp_path = verified_parent.join(format!(
-        ".{file_name}.tmp.{}.{seq}",
-        std::process::id()
-    ));
+    let tmp_path = verified_parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     atomic_write_via_nofollow_temp(&tmp_path, &dest, bytes).map_err(CoreError::Transport)
 }
 
@@ -224,12 +274,7 @@ impl DiskBlobStore {
         let path = self.blob_path(hash);
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CoreError::Transport(format!(
-                        "blob `{}` is a symlink (rejected fail-closed)",
-                        path.display()
-                    )));
-                }
+                reject_if_symlink(&meta, &path, "at blob path")?;
                 Ok(meta.is_file())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -257,12 +302,7 @@ impl DiskBlobStore {
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::Transport(format!(
-                    "symlink `{}` found in blobs dir (rejected fail-closed)",
-                    path.display()
-                )));
-            }
+            reject_if_symlink(&meta, &path, "found in blobs dir")?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
                 continue;
@@ -304,12 +344,7 @@ impl DiskBlobStore {
 
 impl BlobStorePort for DiskBlobStore {
     fn put_blob(&self, bytes: &[u8]) -> Result<BundleHash, CoreError> {
-        if bytes.len() > MAX_BUNDLE_BYTES {
-            return Err(CoreError::BundleTooLarge {
-                actual: bytes.len(),
-                max: MAX_BUNDLE_BYTES,
-            });
-        }
+        check_core_bundle_max_bytes(bytes.len())?;
         verify_existing_dir_no_symlinks(&self.blobs_dir)?;
         let hash = BundleHash::of_bytes(bytes);
         let dest = self.blob_path(&hash);
@@ -317,12 +352,7 @@ impl BlobStorePort for DiskBlobStore {
 
         match fs::symlink_metadata(&dest) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(CoreError::Transport(format!(
-                        "blob destination `{}` must be a non-symlink regular file",
-                        dest.display()
-                    )));
-                }
+                require_regular_non_symlink_dest(&meta, &dest, "blob")?;
                 let existing = read_regular_file_nofollow(&dest, MAX_BUNDLE_BYTES)
                     .map_err(|e| map_read_err(&dest, e))?;
                 if BundleHash::of_bytes(&existing) == hash {
@@ -359,7 +389,8 @@ impl BlobStorePort for DiskBlobStore {
         verify_existing_dir_no_symlinks(&self.blobs_dir)?;
         let capped = max_bytes.min(MAX_BUNDLE_BYTES);
         let path = self.blob_path(hash);
-        let bytes = read_regular_file_nofollow(&path, capped).map_err(|e| map_read_err(&path, e))?;
+        let bytes =
+            read_regular_file_nofollow(&path, capped).map_err(|e| map_read_err(&path, e))?;
         let actual = BundleHash::of_bytes(&bytes);
         if &actual != hash {
             return Err(CoreError::BundleHashMismatch {
@@ -461,38 +492,9 @@ impl DiskDocIndex {
         }
     }
 
-    fn read_doc_files_in_dir(
-        dir: &Path,
-        out: &mut Vec<DocIndexEntry>,
-    ) -> Result<(), CoreError> {
-        verify_existing_dir_no_symlinks(dir)?;
-        let mut files: Vec<(String, PathBuf)> = Vec::new();
-        let read_dir = fs::read_dir(dir)
-            .map_err(|e| CoreError::Transport(format!("read_dir `{}`: {e}", dir.display())))?;
-        for entry_res in read_dir {
-            let entry = entry_res.map_err(|e| {
-                CoreError::Transport(format!("read_dir entry in `{}`: {e}", dir.display()))
-            })?;
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::Transport(format!(
-                    "symlink `{}` found in docs dir (rejected fail-closed)",
-                    path.display()
-                )));
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with('.') && name.ends_with(".doc.json") && meta.is_file() {
-                if out.len().saturating_add(files.len()) >= MAX_DISK_DOC_ENTRIES {
-                    return Err(CoreError::Transport(format!(
-                        "disk doc index exceeds MAX_DISK_DOC_ENTRIES ({MAX_DISK_DOC_ENTRIES})"
-                    )));
-                }
-                files.push((name, path));
-            }
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
+    fn read_doc_files_in_dir(dir: &Path, out: &mut Vec<DocIndexEntry>) -> Result<(), CoreError> {
+        let remaining = MAX_DISK_DOC_ENTRIES.saturating_sub(out.len());
+        let files = collect_sorted_dir_files(dir, ".doc.json", remaining, "docs dir")?;
 
         for (_, path) in files {
             let raw = read_regular_file_nofollow(&path, MAX_DOC_RECORD_BYTES)
@@ -567,12 +569,7 @@ impl DocIndexPort for DiskDocIndex {
 
         match fs::symlink_metadata(&dest) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(CoreError::Transport(format!(
-                        "doc destination `{}` must be a non-symlink regular file",
-                        dest.display()
-                    )));
-                }
+                require_regular_non_symlink_dest(&meta, &dest, "doc")?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let existing = self.count_total_docs()?;
@@ -620,33 +617,22 @@ impl DocIndexPort for DiskDocIndex {
         abi_id: &AbiId,
         max_entries: usize,
     ) -> Result<Vec<DocIndexEntry>, CoreError> {
-        let mut impls = Vec::new();
-        Self::read_doc_files_in_dir(&self.impl_dir, &mut impls)?;
         // Also scan legacy flat `docs_dir` for backward compatibility if any records sit there.
-        Self::read_doc_files_in_dir(&self.docs_dir, &mut impls)?;
-        let cap = max_entries.min(MAX_DISK_DOC_ENTRIES);
-        let mut matched = Vec::new();
-        for entry in impls {
-            if matched.len() >= cap {
-                break;
-            }
-            match &entry.key {
+        Self::filter_doc_entries(
+            &[&self.impl_dir, &self.docs_dir],
+            max_entries,
+            |key| match key {
                 DocKey::Impl {
                     abi_id: a,
                     artifact_blake3: _,
-                } if a == abi_id => matched.push(entry),
-                DocKey::Impl {
-                    abi_id: _,
-                    artifact_blake3: _,
-                }
-                | DocKey::Spec { spec_id: _ }
+                } => a == abi_id,
+                DocKey::Spec { spec_id: _ }
                 | DocKey::Contract {
                     spec_id: _,
                     contract_id: _,
-                } => {}
-            }
-        }
-        Ok(matched)
+                } => false,
+            },
+        )
     }
 
     fn list_contracts_for_spec(
@@ -654,28 +640,38 @@ impl DocIndexPort for DiskDocIndex {
         spec_id: &SpecId,
         max_entries: usize,
     ) -> Result<Vec<DocIndexEntry>, CoreError> {
-        let mut contracts = Vec::new();
-        Self::read_doc_files_in_dir(&self.contract_dir, &mut contracts)?;
+        Self::filter_doc_entries(&[&self.contract_dir], max_entries, |key| match key {
+            DocKey::Contract {
+                spec_id: s,
+                contract_id: _,
+            } => s == spec_id,
+            DocKey::Spec { spec_id: _ }
+            | DocKey::Impl {
+                abi_id: _,
+                artifact_blake3: _,
+            } => false,
+        })
+    }
+}
+
+impl DiskDocIndex {
+    fn filter_doc_entries(
+        dirs: &[&Path],
+        max_entries: usize,
+        predicate: impl Fn(&DocKey) -> bool,
+    ) -> Result<Vec<DocIndexEntry>, CoreError> {
+        let mut all = Vec::new();
+        for dir in dirs {
+            Self::read_doc_files_in_dir(dir, &mut all)?;
+        }
         let cap = max_entries.min(MAX_DISK_DOC_ENTRIES);
         let mut matched = Vec::new();
-        for entry in contracts {
+        for entry in all {
             if matched.len() >= cap {
                 break;
             }
-            match &entry.key {
-                DocKey::Contract {
-                    spec_id: s,
-                    contract_id: _,
-                } if s == spec_id => matched.push(entry),
-                DocKey::Contract {
-                    spec_id: _,
-                    contract_id: _,
-                }
-                | DocKey::Spec { spec_id: _ }
-                | DocKey::Impl {
-                    abi_id: _,
-                    artifact_blake3: _,
-                } => {}
+            if predicate(&entry.key) {
+                matched.push(entry);
             }
         }
         Ok(matched)
@@ -847,41 +843,12 @@ impl LocalOfflineStore {
 
     /// List all persisted live `ContractEntry` records in `<root>/contract/`.
     pub fn list_contracts(&self) -> Result<Vec<ContractEntry>, CoreError> {
-        verify_existing_dir_no_symlinks(self.layout.contract_dir())?;
-        let mut files: Vec<(String, PathBuf)> = Vec::new();
-        let read_dir = fs::read_dir(self.layout.contract_dir()).map_err(|e| {
-            CoreError::Transport(format!(
-                "read_dir `{}`: {e}",
-                self.layout.contract_dir().display()
-            ))
-        })?;
-        for entry_res in read_dir {
-            let entry = entry_res.map_err(|e| {
-                CoreError::Transport(format!(
-                    "read_dir entry in `{}`: {e}",
-                    self.layout.contract_dir().display()
-                ))
-            })?;
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::Transport(format!(
-                    "symlink `{}` found in contract dir (rejected fail-closed)",
-                    path.display()
-                )));
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with('.') && name.ends_with(".contract.json") && meta.is_file() {
-                if files.len() >= MAX_DISK_CONTRACTS {
-                    return Err(CoreError::Transport(format!(
-                        "contract dir exceeds MAX_DISK_CONTRACTS ({MAX_DISK_CONTRACTS})"
-                    )));
-                }
-                files.push((name, path));
-            }
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let files = collect_sorted_dir_files(
+            self.layout.contract_dir(),
+            ".contract.json",
+            MAX_DISK_CONTRACTS,
+            "contract dir",
+        )?;
 
         let mut out = Vec::with_capacity(files.len());
         for (_, path) in files {
@@ -954,41 +921,12 @@ impl LocalOfflineStore {
         &self,
         text_hash: &TextHash,
     ) -> Result<Vec<ImplCandidateRef>, CoreError> {
-        verify_existing_dir_no_symlinks(self.layout.impl_dir())?;
-        let mut files: Vec<(String, PathBuf)> = Vec::new();
-        let read_dir = fs::read_dir(self.layout.impl_dir()).map_err(|e| {
-            CoreError::Transport(format!(
-                "read_dir `{}`: {e}",
-                self.layout.impl_dir().display()
-            ))
-        })?;
-        for entry_res in read_dir {
-            let entry = entry_res.map_err(|e| {
-                CoreError::Transport(format!(
-                    "read_dir entry in `{}`: {e}",
-                    self.layout.impl_dir().display()
-                ))
-            })?;
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::Transport(format!(
-                    "symlink `{}` found in impl dir (rejected fail-closed)",
-                    path.display()
-                )));
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with('.') && name.ends_with(".candidate.json") && meta.is_file() {
-                if files.len() >= MAX_DISK_IMPL_CANDIDATES {
-                    return Err(CoreError::Transport(format!(
-                        "impl dir exceeds MAX_DISK_IMPL_CANDIDATES ({MAX_DISK_IMPL_CANDIDATES})"
-                    )));
-                }
-                files.push((name, path));
-            }
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let files = collect_sorted_dir_files(
+            self.layout.impl_dir(),
+            ".candidate.json",
+            MAX_DISK_IMPL_CANDIDATES,
+            "impl dir",
+        )?;
 
         let mut matched = Vec::new();
         for (_, path) in files {
@@ -1059,14 +997,7 @@ impl LocalOfflineStore {
 impl SlotStoragePort for LocalOfflineStore {
     fn put_contract(&mut self, entry: &ContractStoreEntry) -> Result<(), StoreError> {
         if let Some(existing) = self.get_contract(entry.contract_id())? {
-            if &existing == entry {
-                return Ok(());
-            }
-            return Err(StoreError::ContractAlreadyFrozenConflict {
-                contract_id: entry.contract_id().clone(),
-                existing_blake3: existing.entry_blake3().clone(),
-                incoming_blake3: entry.entry_blake3().clone(),
-            });
+            return verify_frozen_contract_unchanged(&existing, entry);
         }
         let author = AuthorId::parse("local-storage-port")?;
         let _blob_hash = self.write_contract(author, entry)?;
@@ -1081,13 +1012,7 @@ impl SlotStoragePort for LocalOfflineStore {
         for entry in self.list_contracts()? {
             if entry.contract_id() == contract_id {
                 if let Some(prev) = &found {
-                    if prev != &entry {
-                        return Err(StoreError::ContractAlreadyFrozenConflict {
-                            contract_id: contract_id.clone(),
-                            existing_blake3: prev.entry_blake3().clone(),
-                            incoming_blake3: entry.entry_blake3().clone(),
-                        });
-                    }
+                    verify_frozen_contract_unchanged(prev, &entry)?;
                 } else {
                     found = Some(entry);
                 }
@@ -1101,19 +1026,8 @@ impl SlotStoragePort for LocalOfflineStore {
         expected_digest: &Blake3Hex32,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
-        if bytes.len() > MAX_BUNDLE_BYTES {
-            return Err(StoreError::BlobTooLarge {
-                actual: bytes.len(),
-                max: MAX_BUNDLE_BYTES,
-            });
-        }
-        let actual = Blake3Hex32::of_bytes(bytes);
-        if &actual != expected_digest {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: expected_digest.clone(),
-                actual,
-            });
-        }
+        check_bundle_max_bytes(bytes)?;
+        verify_blob_digest(expected_digest, bytes)?;
         let stored = self.blobs.put_blob(bytes)?;
         if stored.as_digest() != expected_digest {
             return Err(StoreError::BlobDigestMismatch {
@@ -1130,13 +1044,7 @@ impl SlotStoragePort for LocalOfflineStore {
             return Ok(None);
         }
         let bytes = self.blobs.get_blob(&hash, MAX_BUNDLE_BYTES)?;
-        let actual = Blake3Hex32::of_bytes(&bytes);
-        if &actual != digest {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: digest.clone(),
-                actual,
-            });
-        }
+        verify_blob_digest(digest, &bytes)?;
         Ok(Some(bytes))
     }
 
@@ -1146,18 +1054,13 @@ impl SlotStoragePort for LocalOfflineStore {
 
     fn commit_slot_atomic(&mut self, slot: VerifiedImplSlot) -> Result<(), StoreError> {
         let actual = Blake3Hex32::of_bytes(slot.artifact_bytes());
-        if noble_verified_cores::store_core::check_slot_hotswap_generation(
+        let verus_ok = noble_verified_cores::store_core::check_slot_hotswap_generation(
             0,
             1,
             &actual == slot.artifact_blake3(),
         )
-        .is_err()
-        {
-            return Err(StoreError::BlobDigestMismatch {
-                expected: slot.artifact_blake3().clone(),
-                actual,
-            });
-        }
+        .is_ok();
+        verify_slot_commit_digest_check(slot.artifact_blake3(), actual, verus_ok)?;
         let abi_id = slot.abi_id().clone();
         if !self.active_slots.contains_key(&abi_id) && self.active_slots.len() >= MAX_DISK_SLOTS {
             return Err(StoreError::CapacityExceeded {
@@ -1218,7 +1121,10 @@ fn acquire_gc_lock(root_dir: &Path) -> Result<GcLockGuard, CoreError> {
         .map_err(|e| map_read_err(&lock_path, e))?;
     let text = std::str::from_utf8(&existing)
         .map_err(|e| {
-            CoreError::Transport(format!("corrupt gc lockfile `{}`: {e}", lock_path.display()))
+            CoreError::Transport(format!(
+                "corrupt gc lockfile `{}`: {e}",
+                lock_path.display()
+            ))
         })?
         .trim();
     if let Ok(holder_pid) = text.parse::<u32>() {
@@ -1258,12 +1164,7 @@ fn sweep_stale_tmps_in_dir(dir: &Path) -> Result<(usize, u64), CoreError> {
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)
             .map_err(|e| CoreError::Transport(format!("lstat `{}`: {e}", path.display())))?;
-        if meta.file_type().is_symlink() {
-            return Err(CoreError::Transport(format!(
-                "symlink `{}` found during GC sweep (rejected fail-closed)",
-                path.display()
-            )));
-        }
+        reject_if_symlink(&meta, &path, "found during GC sweep")?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') && name.contains(".tmp.") && meta.is_file() {
             if let Some(pid) = parse_tmp_pid(&name) {
@@ -1339,12 +1240,7 @@ pub fn gc_unreferenced_blobs(
         let path = blob_store.blob_path(&hash);
         let meta = fs::symlink_metadata(&path)
             .map_err(|e| CoreError::Transport(format!("lstat blob `{}`: {e}", path.display())))?;
-        if meta.file_type().is_symlink() {
-            return Err(CoreError::Transport(format!(
-                "symlink blob `{}` found during GC (rejected fail-closed)",
-                path.display()
-            )));
-        }
+        reject_if_symlink(&meta, &path, "found at blob during GC")?;
 
         let mut is_pinned = pinned_blob_hashes.contains(&hash);
         if !is_pinned && (!pinned_bundle_digests.is_empty() || !pinned_slot_keys.is_empty()) {
@@ -1379,4 +1275,3 @@ pub fn gc_unreferenced_blobs(
         reclaimed_bytes,
     })
 }
-

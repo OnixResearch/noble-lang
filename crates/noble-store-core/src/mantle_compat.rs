@@ -414,11 +414,7 @@ fn validate_logical_prefix(prefix: &str) -> Result<(), MantleError> {
             "logical_prefix `{prefix}` must be a non-empty absolute path"
         )));
     }
-    if prefix.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-        return Err(MantleError::StoreIdentityMismatch(
-            "logical_prefix contains forbidden control characters".to_string(),
-        ));
-    }
+    reject_control_chars(prefix, "logical_prefix", MantleError::StoreIdentityMismatch)?;
     for segment in prefix.split('/').skip(1) {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err(MantleError::StoreIdentityMismatch(format!(
@@ -435,14 +431,11 @@ fn validate_trust_policy_id(trust_policy_id: &str) -> Result<(), MantleError> {
             "trust_policy_id must be non-empty and <= 256 bytes".to_string(),
         ));
     }
-    if trust_policy_id
-        .bytes()
-        .any(|b| b == 0 || b < 0x20 || b == 0x7f)
-    {
-        return Err(MantleError::StoreIdentityMismatch(
-            "trust_policy_id contains forbidden control characters".to_string(),
-        ));
-    }
+    reject_control_chars(
+        trust_policy_id,
+        "trust_policy_id",
+        MantleError::StoreIdentityMismatch,
+    )?;
     Ok(())
 }
 
@@ -535,11 +528,13 @@ pub fn mantle_output_root_name(digest20: &[u8; 20]) -> String {
 
 /// Strictly parse and validate a canonical Mantle output root name (`mantle/outputs/<40-hex>`).
 pub fn parse_mantle_output_root_name(name: &str) -> Result<[u8; 20], MantleError> {
-    let hex = name.strip_prefix(MANTLE_OUTPUT_ROOT_PREFIX).ok_or_else(|| {
-        MantleError::CasitaEnvelopeInvalid(format!(
-            "output root `{name}` missing `{MANTLE_OUTPUT_ROOT_PREFIX}` prefix"
-        ))
-    })?;
+    let hex = name
+        .strip_prefix(MANTLE_OUTPUT_ROOT_PREFIX)
+        .ok_or_else(|| {
+            MantleError::CasitaEnvelopeInvalid(format!(
+                "output root `{name}` missing `{MANTLE_OUTPUT_ROOT_PREFIX}` prefix"
+            ))
+        })?;
     if hex.len() != 40 {
         return Err(MantleError::CasitaEnvelopeInvalid(format!(
             "output root `{name}` digest must be 40 lowercase hex chars, got {}",
@@ -735,11 +730,8 @@ impl MantleCastoreNode {
                 "node.postcard payload size {size} exceeds maximum {MAX_CASTORE_PAYLOAD_BYTES}"
             )));
         }
-        if noble_verified_cores::store_core::check_castore_no_trailing_bytes(
-            59,
-            raw.len() as u64,
-        )
-        .is_err()
+        if noble_verified_cores::store_core::check_castore_no_trailing_bytes(59, raw.len() as u64)
+            .is_err()
         {
             return Err(MantleError::CasitaEnvelopeInvalid(format!(
                 "node.postcard unexpected length {} (expected exact 59 bytes)",
@@ -866,32 +858,25 @@ impl MantleChunkedBlobManifest {
 
     /// Encode canonically as JSON bytes (validated before serialization).
     pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, MantleError> {
-        self.validate()?;
-        let bytes = serde_json::to_vec(self)
-            .map_err(|err| MantleError::ChunkingInvalid(format!("serialize manifest: {err}")))?;
-        if bytes.len() > MAX_BUNDLE_BYTES {
-            return Err(MantleError::ChunkingInvalid(format!(
-                "serialized chunk manifest size {} exceeds maximum {MAX_BUNDLE_BYTES}",
-                bytes.len()
-            )));
-        }
-        Ok(bytes)
+        encode_mantle_json(self)
     }
 
     /// Decode and strictly validate from JSON bytes (rejects duplicate JSON keys and unknown fields).
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, MantleError> {
-        if raw.len() > MAX_BUNDLE_BYTES {
-            return Err(MantleError::ChunkingInvalid(format!(
-                "chunk manifest size {} exceeds maximum {MAX_BUNDLE_BYTES}",
-                raw.len()
-            )));
-        }
-        reject_duplicate_json_keys(raw)
-            .map_err(|err| MantleError::ChunkingInvalid(err.to_string()))?;
-        let manifest: Self = serde_json::from_slice(raw)
-            .map_err(|err| MantleError::ChunkingInvalid(format!("parse manifest: {err}")))?;
-        manifest.validate()?;
-        Ok(manifest)
+        decode_mantle_json(raw)
+    }
+}
+
+impl MantleJsonCodec for MantleChunkedBlobManifest {
+    const MAX_BYTES: usize = MAX_BUNDLE_BYTES;
+    const LABEL: &'static str = "chunk manifest";
+
+    fn validate_record(&self) -> Result<(), MantleError> {
+        self.validate()
+    }
+
+    fn wrap_err(msg: String) -> MantleError {
+        MantleError::ChunkingInvalid(msg)
     }
 }
 
@@ -1021,9 +1006,8 @@ pub fn reassemble_castore_chunks(
             byte_len,
             kind,
         } = entry;
-        let actual_len = u64::try_from(bytes.len()).map_err(|_| {
-            MantleError::ChunkingInvalid("chunk length exceeds u64".to_string())
-        })?;
+        let actual_len = u64::try_from(bytes.len())
+            .map_err(|_| MantleError::ChunkingInvalid("chunk length exceeds u64".to_string()))?;
         if actual_len != *byte_len {
             return Err(MantleError::ChunkingInvalid(format!(
                 "chunk {idx} length mismatch: expected {byte_len}, actual {actual_len}"
@@ -1392,7 +1376,9 @@ impl MantleOutputPathInfo {
             )));
         }
         let expected_digest = Blake3Hex32::parse_hex(content_blake3).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("invalid pathinfo.json content_blake3: {err}"))
+            MantleError::CasitaEnvelopeInvalid(format!(
+                "invalid pathinfo.json content_blake3: {err}"
+            ))
         })?;
         let actual_digest = Blake3Hex32::of_bytes(content);
         if actual_digest != expected_digest {
@@ -1662,22 +1648,14 @@ impl MantleRetentionInterest {
                 owner.len()
             )));
         }
-        if owner.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-            return Err(MantleError::RetentionInterestInvalid(
-                "owner contains control characters".to_string(),
-            ));
-        }
+        reject_control_chars(owner, "owner", MantleError::RetentionInterestInvalid)?;
         if reason.is_empty() || reason.len() > MAX_RETENTION_REASON_BYTES {
             return Err(MantleError::RetentionInterestInvalid(format!(
                 "reason length {} must be in 1..={MAX_RETENTION_REASON_BYTES}",
                 reason.len()
             )));
         }
-        if reason.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-            return Err(MantleError::RetentionInterestInvalid(
-                "reason contains control characters".to_string(),
-            ));
-        }
+        reject_control_chars(reason, "reason", MantleError::RetentionInterestInvalid)?;
         validate_logical_prefix(logical_path).map_err(|err| {
             MantleError::RetentionInterestInvalid(format!("invalid logical_path: {err}"))
         })?;
@@ -1709,34 +1687,25 @@ impl MantleRetentionInterest {
 
     /// Validate and serialize canonically as JSON bytes.
     pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, MantleError> {
-        self.validate()?;
-        let bytes = serde_json::to_vec(self).map_err(|err| {
-            MantleError::RetentionInterestInvalid(format!("serialize retention interest: {err}"))
-        })?;
-        if bytes.len() > MAX_RETENTION_INTEREST_BYTES {
-            return Err(MantleError::RetentionInterestInvalid(format!(
-                "serialized retention interest size {} exceeds maximum {MAX_RETENTION_INTEREST_BYTES}",
-                bytes.len()
-            )));
-        }
-        Ok(bytes)
+        encode_mantle_json(self)
     }
 
     /// Parse and validate from JSON bytes, rejecting duplicate JSON keys and unknown fields.
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, MantleError> {
-        if raw.len() > MAX_RETENTION_INTEREST_BYTES {
-            return Err(MantleError::RetentionInterestInvalid(format!(
-                "retention interest size {} exceeds maximum {MAX_RETENTION_INTEREST_BYTES}",
-                raw.len()
-            )));
-        }
-        reject_duplicate_json_keys(raw)
-            .map_err(|err| MantleError::RetentionInterestInvalid(err.to_string()))?;
-        let record: Self = serde_json::from_slice(raw).map_err(|err| {
-            MantleError::RetentionInterestInvalid(format!("parse retention interest: {err}"))
-        })?;
-        record.validate()?;
-        Ok(record)
+        decode_mantle_json(raw)
+    }
+}
+
+impl MantleJsonCodec for MantleRetentionInterest {
+    const MAX_BYTES: usize = MAX_RETENTION_INTEREST_BYTES;
+    const LABEL: &'static str = "retention interest";
+
+    fn validate_record(&self) -> Result<(), MantleError> {
+        self.validate()
+    }
+
+    fn wrap_err(msg: String) -> MantleError {
+        MantleError::RetentionInterestInvalid(msg)
     }
 }
 
@@ -1952,7 +1921,13 @@ impl MantleInputDomain {
         }
         let mut out_params = BTreeMap::new();
         for (k, InputParamRange { min, max }) in params {
-            out_params.insert(k.clone(), MantleInputParamRange { min: *min, max: *max });
+            out_params.insert(
+                k.clone(),
+                MantleInputParamRange {
+                    min: *min,
+                    max: *max,
+                },
+            );
         }
         Ok(Self {
             name: name.clone(),
@@ -1971,7 +1946,13 @@ impl MantleInputDomain {
         }
         let mut out_params = BTreeMap::new();
         for (k, MantleInputParamRange { min, max }) in params {
-            out_params.insert(k.clone(), InputParamRange { min: *min, max: *max });
+            out_params.insert(
+                k.clone(),
+                InputParamRange {
+                    min: *min,
+                    max: *max,
+                },
+            );
         }
         InputDomain::new(name.clone(), out_params).map_err(|err| {
             MantleError::CasitaEnvelopeInvalid(format!("invalid MantleInputDomain: {err}"))
@@ -2166,7 +2147,9 @@ impl MantleActiveSlotMetadata {
             MantleError::CasitaEnvelopeInvalid(format!("invalid step_bound_expr_json: {err}"))
         })?;
         expr.validate_vars_declared(&domain).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("step_bound_expr_json domain mismatch: {err}"))
+            MantleError::CasitaEnvelopeInvalid(format!(
+                "step_bound_expr_json domain mismatch: {err}"
+            ))
         })?;
         let mut min_env = BTreeMap::new();
         for (k, range) in &domain.params {
@@ -2193,35 +2176,44 @@ impl MantleActiveSlotMetadata {
 
     /// Validate and serialize canonically as JSON bytes.
     pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, MantleError> {
-        self.validate()?;
-        let bytes = serde_json::to_vec(self).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("serialize active slot metadata: {err}"))
-        })?;
-        if bytes.len() > MAX_ACTIVE_SLOT_META_BYTES {
-            return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                "serialized active slot metadata size {} exceeds maximum {MAX_ACTIVE_SLOT_META_BYTES}",
-                bytes.len()
-            )));
-        }
-        Ok(bytes)
+        encode_mantle_json(self)
     }
 
     /// Parse and strictly validate from JSON bytes (rejects duplicate keys and unknown fields).
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, MantleError> {
-        if raw.len() > MAX_ACTIVE_SLOT_META_BYTES {
-            return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                "active slot metadata size {} exceeds maximum {MAX_ACTIVE_SLOT_META_BYTES}",
-                raw.len()
-            )));
-        }
-        reject_duplicate_json_keys(raw)
-            .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
-        let meta: Self = serde_json::from_slice(raw).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("parse active slot metadata: {err}"))
-        })?;
-        meta.validate()?;
-        Ok(meta)
+        decode_mantle_json(raw)
     }
+}
+
+impl MantleJsonCodec for MantleActiveSlotMetadata {
+    const MAX_BYTES: usize = MAX_ACTIVE_SLOT_META_BYTES;
+    const LABEL: &'static str = "active slot metadata";
+
+    fn validate_record(&self) -> Result<(), MantleError> {
+        self.validate()
+    }
+
+    fn wrap_err(msg: String) -> MantleError {
+        MantleError::CasitaEnvelopeInvalid(msg)
+    }
+}
+
+fn require_incumbent_digest_match(
+    candidate_hex: String,
+    incumbent_hex: String,
+    field: &str,
+) -> Result<(), StoreError> {
+    if candidate_hex != incumbent_hex {
+        return Err(StoreError::Core(CoreError::EligibilityRejected(
+            EligibilityRejection::new(
+                E_STORE_CONTRACT_OR_ABI_MISMATCH,
+                format!(
+                    "candidate {field} `{candidate_hex}` disagrees with persisted incumbent `{incumbent_hex}`"
+                ),
+            ),
+        )));
+    }
+    Ok(())
 }
 
 /// Pure `#![no_std]` incumbent preference check comparing a newly verified [`VerifiedImplSlot`]
@@ -2236,44 +2228,23 @@ pub fn compare_candidate_against_persisted_incumbent(
     incumbent.validate()?;
 
     let incumbent_abi = AbiId::parse_hex(&incumbent.abi_id)?;
-    if &incumbent_abi != candidate.abi_id() {
-        return Err(StoreError::Core(CoreError::EligibilityRejected(
-            EligibilityRejection::new(
-                E_STORE_CONTRACT_OR_ABI_MISMATCH,
-                format!(
-                    "candidate abi_id `{}` disagrees with persisted incumbent `{}`",
-                    candidate.abi_id().to_hex(),
-                    incumbent_abi.to_hex()
-                ),
-            ),
-        )));
-    }
+    require_incumbent_digest_match(
+        candidate.abi_id().to_hex(),
+        incumbent_abi.to_hex(),
+        "abi_id",
+    )?;
     let incumbent_contract = ContractId::parse_hex(&incumbent.contract_id)?;
-    if &incumbent_contract != candidate.contract_id() {
-        return Err(StoreError::Core(CoreError::EligibilityRejected(
-            EligibilityRejection::new(
-                E_STORE_CONTRACT_OR_ABI_MISMATCH,
-                format!(
-                    "candidate contract_id `{}` disagrees with persisted incumbent `{}`",
-                    candidate.contract_id().to_hex(),
-                    incumbent_contract.to_hex()
-                ),
-            ),
-        )));
-    }
+    require_incumbent_digest_match(
+        candidate.contract_id().to_hex(),
+        incumbent_contract.to_hex(),
+        "contract_id",
+    )?;
     let incumbent_spec = SpecId::parse_hex(&incumbent.spec_id)?;
-    if &incumbent_spec != candidate.spec_id() {
-        return Err(StoreError::Core(CoreError::EligibilityRejected(
-            EligibilityRejection::new(
-                E_STORE_CONTRACT_OR_ABI_MISMATCH,
-                format!(
-                    "candidate spec_id `{}` disagrees with persisted incumbent `{}`",
-                    candidate.spec_id().to_hex(),
-                    incumbent_spec.to_hex()
-                ),
-            ),
-        )));
-    }
+    require_incumbent_digest_match(
+        candidate.spec_id().to_hex(),
+        incumbent_spec.to_hex(),
+        "spec_id",
+    )?;
 
     let unit = incumbent.parse_step_bound_unit()?;
     let rule = incumbent.parse_step_bound_accounting_rule()?;
@@ -2301,7 +2272,11 @@ pub fn compare_candidate_against_persisted_incumbent(
         min_point.insert(k.clone(), range.min);
     }
 
-    match compare_bounds(candidate.proven_step_bound(), &incumbent_bound, &[min_point]) {
+    match compare_bounds(
+        candidate.proven_step_bound(),
+        &incumbent_bound,
+        &[min_point],
+    ) {
         Ok(BoundOrder::LhsStrictlyTighter) => Ok(PreferenceDecision::PreferCandidate(
             SelectionBasis::ProvenStepBoundStrictlyTighter,
         )),
@@ -2579,34 +2554,26 @@ impl MantleCrunchBridgeExport {
 
     /// Validate and serialize canonically as pretty JSON bytes.
     pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, MantleError> {
-        self.validate()?;
-        let bytes = serde_json::to_vec_pretty(self).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("serialize bridge export: {err}"))
-        })?;
-        if bytes.len() > MAX_BRIDGE_EXPORT_BYTES {
-            return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                "serialized bridge export size {} exceeds maximum {MAX_BRIDGE_EXPORT_BYTES}",
-                bytes.len()
-            )));
-        }
-        Ok(bytes)
+        encode_mantle_json(self)
     }
 
     /// Parse and strictly validate from JSON bytes (rejects duplicate keys and unknown fields).
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, MantleError> {
-        if raw.len() > MAX_BRIDGE_EXPORT_BYTES {
-            return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                "bridge export size {} exceeds maximum {MAX_BRIDGE_EXPORT_BYTES}",
-                raw.len()
-            )));
-        }
-        reject_duplicate_json_keys(raw)
-            .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
-        let parsed: Self = serde_json::from_slice(raw).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("parse bridge export: {err}"))
-        })?;
-        parsed.validate()?;
-        Ok(parsed)
+        decode_mantle_json(raw)
+    }
+}
+
+impl MantleJsonCodec for MantleCrunchBridgeExport {
+    const MAX_BYTES: usize = MAX_BRIDGE_EXPORT_BYTES;
+    const LABEL: &'static str = "bridge export";
+    const PRETTY: bool = true;
+
+    fn validate_record(&self) -> Result<(), MantleError> {
+        self.validate()
+    }
+
+    fn wrap_err(msg: String) -> MantleError {
+        MantleError::CasitaEnvelopeInvalid(msg)
     }
 }
 
@@ -2665,35 +2632,86 @@ impl MantleRecipeCachePointer {
 
     /// Validate and serialize canonically as JSON bytes.
     pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, MantleError> {
-        self.validate()?;
-        let bytes = serde_json::to_vec(self).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("serialize recipe cache pointer: {err}"))
-        })?;
-        if bytes.len() > MAX_RECIPE_CACHE_POINTER_BYTES {
-            return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                "serialized recipe cache pointer size {} exceeds maximum {MAX_RECIPE_CACHE_POINTER_BYTES}",
-                bytes.len()
-            )));
-        }
-        Ok(bytes)
+        encode_mantle_json(self)
     }
 
     /// Parse and strictly validate from JSON bytes (rejects duplicate keys and unknown fields).
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, MantleError> {
-        if raw.len() > MAX_RECIPE_CACHE_POINTER_BYTES {
-            return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                "recipe cache pointer size {} exceeds maximum {MAX_RECIPE_CACHE_POINTER_BYTES}",
-                raw.len()
-            )));
-        }
-        reject_duplicate_json_keys(raw)
-            .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
-        let ptr: Self = serde_json::from_slice(raw).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("parse recipe cache pointer: {err}"))
-        })?;
-        ptr.validate()?;
-        Ok(ptr)
+        decode_mantle_json(raw)
     }
+}
+
+impl MantleJsonCodec for MantleRecipeCachePointer {
+    const MAX_BYTES: usize = MAX_RECIPE_CACHE_POINTER_BYTES;
+    const LABEL: &'static str = "recipe cache pointer";
+
+    fn validate_record(&self) -> Result<(), MantleError> {
+        self.validate()
+    }
+
+    fn wrap_err(msg: String) -> MantleError {
+        MantleError::CasitaEnvelopeInvalid(msg)
+    }
+}
+
+pub(crate) trait MantleJsonCodec: Serialize + for<'de> Deserialize<'de> {
+    const MAX_BYTES: usize;
+    const LABEL: &'static str;
+    const PRETTY: bool = false;
+
+    fn validate_record(&self) -> Result<(), MantleError>;
+    fn wrap_err(msg: String) -> MantleError;
+}
+
+pub(crate) fn encode_mantle_json<T: MantleJsonCodec>(value: &T) -> Result<Vec<u8>, MantleError> {
+    value.validate_record()?;
+    let bytes = if T::PRETTY {
+        serde_json::to_vec_pretty(value)
+    } else {
+        serde_json::to_vec(value)
+    }
+    .map_err(|err| T::wrap_err(format!("serialize {}: {err}", T::LABEL)))?;
+    if bytes.len() > T::MAX_BYTES {
+        return Err(T::wrap_err(format!(
+            "serialized {} size {} exceeds maximum {}",
+            T::LABEL,
+            bytes.len(),
+            T::MAX_BYTES
+        )));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn decode_mantle_json<T: MantleJsonCodec>(raw: &[u8]) -> Result<T, MantleError> {
+    if raw.len() > T::MAX_BYTES {
+        return Err(T::wrap_err(format!(
+            "{} size {} exceeds maximum {}",
+            T::LABEL,
+            raw.len(),
+            T::MAX_BYTES
+        )));
+    }
+    reject_duplicate_json_keys(raw).map_err(|err| T::wrap_err(err.to_string()))?;
+    let parsed: T = serde_json::from_slice(raw)
+        .map_err(|err| T::wrap_err(format!("parse {}: {err}", T::LABEL)))?;
+    parsed.validate_record()?;
+    Ok(parsed)
+}
+
+pub(crate) fn reject_control_chars<F>(
+    value: &str,
+    label: &str,
+    make_err: F,
+) -> Result<(), MantleError>
+where
+    F: FnOnce(String) -> MantleError,
+{
+    if value.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(make_err(format!(
+            "{label} contains forbidden control characters"
+        )));
+    }
+    Ok(())
 }
 
 fn hash_count(h: &mut blake3::Hasher, count: usize) -> Result<(), MantleError> {
@@ -2713,4 +2731,3 @@ fn hash_len_prefixed_bytes(h: &mut blake3::Hasher, bytes: &[u8]) -> Result<(), M
 fn hash_len_prefixed_str(h: &mut blake3::Hasher, s: &str) -> Result<(), MantleError> {
     hash_len_prefixed_bytes(h, s.as_bytes())
 }
-

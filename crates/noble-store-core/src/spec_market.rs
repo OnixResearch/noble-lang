@@ -23,12 +23,7 @@
 //! Security & TCB Invariants:
 //! - `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `..` wildcards.
 
-use alloc::{
-    collections::BTreeMap,
-    format,
-    string::String,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use core::fmt;
 
 use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
@@ -153,8 +148,7 @@ pub const E_MARKET_LEAF_ASM_TAUTOLOGICAL_PROOF: &str = "E_MARKET_LEAF_ASM_TAUTOL
 pub const E_MARKET_LEAF_ASM_KERNEL_UNVERIFIED: &str = "E_MARKET_LEAF_ASM_KERNEL_UNVERIFIED";
 pub const E_MARKET_LEAF_ASM_INSUFFICIENT_SILICON_FUZZ: &str =
     "E_MARKET_LEAF_ASM_INSUFFICIENT_SILICON_FUZZ";
-pub const E_MARKET_LEAF_ASM_NON_PORTABLE_ENCODING: &str =
-    "E_MARKET_LEAF_ASM_NON_PORTABLE_ENCODING";
+pub const E_MARKET_LEAF_ASM_NON_PORTABLE_ENCODING: &str = "E_MARKET_LEAF_ASM_NON_PORTABLE_ENCODING";
 pub const E_MARKET_LEAF_ASM_VENDOR_NAN_UNSAFE: &str = "E_MARKET_LEAF_ASM_VENDOR_NAN_UNSAFE";
 
 /// Closed machine-readable error kind for `spec_id` superoptimization market operations.
@@ -1495,22 +1489,79 @@ pub fn is_forbidden_dev_lms_pubkey(pubkey: &LmsPublicKey) -> bool {
 /// 6. When replacing an `incumbent`, strict monotonic non-widening subtype verification via
 ///    [`VerifiedNstoUpgradeCert::prove`] (`candidate.peak_stack_bytes <= incumbent.peak_stack_bytes`,
 ///    `candidate.fuel_bound <= incumbent.fuel_bound`, contravariant inputs, covariant outputs).
-pub fn admit_candidate(
-    incumbent: Option<&VerifiedCandidateCert>,
-    input: CandidateAdmissionInput<'_>,
-) -> Result<VerifiedCandidateCert, SpecMarketError> {
-    let CandidateAdmissionInput {
-        expected_spec_id,
-        expected_contract_id,
-        expected_abi_id,
-        target_isa,
-        consumer_perf,
-        fuel_bound,
-        callee_contract,
-        replay_evidence,
-        auth,
-    } = input;
+enum PqSigProof<'a> {
+    Lms {
+        pubkey: &'a LmsPublicKey,
+        signature: &'a LmsSignature,
+    },
+    Hss {
+        pubkey: &'a HssPublicKey,
+        signature: &'a HssSignature,
+    },
+}
 
+fn verify_production_pq_sig(
+    proof: PqSigProof<'_>,
+    signing_message: &[u8],
+    context: &str,
+) -> Result<CandidateAuthKind, SpecMarketError> {
+    match proof {
+        PqSigProof::Lms { pubkey, signature } => {
+            enforce_release_lms_key_custody(pubkey, ReleaseKeyCustodyProfile::ProductionRelease)
+                .map_err(|e| {
+                    SpecMarketError::new(SpecMarketErrorKind::DevKeyForbidden, e.message)
+                })?;
+            verify_lms_signature(pubkey, signature, signing_message).map_err(|e| {
+                SpecMarketError::new(
+                    SpecMarketErrorKind::AuthFailed,
+                    format!("{context} LMS signature verification failed: {e}"),
+                )
+            })?;
+            Ok(CandidateAuthKind::ProductionLmsSignature)
+        }
+        PqSigProof::Hss { pubkey, signature } => {
+            enforce_release_hss_key_custody(pubkey, ReleaseKeyCustodyProfile::ProductionRelease)
+                .map_err(|e| {
+                    SpecMarketError::new(SpecMarketErrorKind::DevKeyForbidden, e.message)
+                })?;
+            verify_hss_signature(pubkey, signing_message, signature).map_err(|e| {
+                SpecMarketError::new(
+                    SpecMarketErrorKind::AuthFailed,
+                    format!("{context} HSS signature verification failed: {e}"),
+                )
+            })?;
+            Ok(CandidateAuthKind::ProductionHssSignature)
+        }
+    }
+}
+
+struct VerifiedAdmissionCore<'a> {
+    spec_id: FrozenSpecId,
+    contract_id: &'a [u8; 32],
+    abi_id: &'a [u8; 32],
+    artifact_blake3: &'a [u8; 32],
+    exec_text_blake3: &'a [u8; 32],
+    proof_table_blake3: &'a [u8; 32],
+    exec_text_len: u64,
+    replayed_symbol_count: usize,
+    statement_bound: bool,
+    code_bound: bool,
+    nld1_replayed: bool,
+    perf: PerfMetric,
+    callee_contract_id: [u8; 32],
+}
+
+fn validate_replay_evidence_and_perf<'a>(
+    replay_evidence: &'a VerifiedReplayEvidence,
+    expected_spec_id: FrozenSpecId,
+    expected_contract_id: [u8; 32],
+    expected_abi_id: [u8; 32],
+    target_isa: TargetIsa,
+    consumer_perf: ConsumerMeasuredPerf,
+    fuel_bound: u64,
+    callee_contract: &RefinementCalleeContract,
+    label: &str,
+) -> Result<VerifiedAdmissionCore<'a>, SpecMarketError> {
     let VerifiedReplayEvidence {
         spec_id: ev_spec_id,
         contract_id: ev_contract_id,
@@ -1530,27 +1581,28 @@ pub fn admit_candidate(
     if !*ev_nld1_replayed {
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::Nld1NotReplayed,
-            "candidate refused: embedded NLD1 proof was not live-replayed by NoStdLeanKernel",
+            format!(
+                "{label} refused: embedded NLD1 proof was not live-replayed by NoStdLeanKernel"
+            ),
         ));
     }
     if !*ev_statement_bound {
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::StatementUnbound,
-            "candidate refused: consumer-owned statement binding (statement_bound == true) is mandatory",
+            format!("{label} refused: consumer-owned statement binding (statement_bound == true) is mandatory"),
         ));
     }
     if !*ev_code_bound {
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::CodeUnbound,
-            "candidate refused: theorems must be bound to the exact candidate bytes and the consumer's pinned definitions (code_bound == true)",
+            format!("{label} refused: theorems must be bound to the exact candidate bytes and the consumer's pinned definitions (code_bound == true)"),
         ));
     }
-
     if !ct_root_eq(ev_spec_id.as_bytes(), expected_spec_id.as_bytes()) {
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::SpecIdMismatch,
             format!(
-                "candidate spec_id {} != expected frozen spec_id {}",
+                "{label} spec_id {} != expected frozen spec_id {}",
                 ev_spec_id.to_hex(),
                 expected_spec_id.to_hex()
             ),
@@ -1560,7 +1612,7 @@ pub fn admit_candidate(
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::ContractOrAbiMismatch,
             format!(
-                "candidate contract_id {} != expected {}",
+                "{label} contract_id {} != expected {}",
                 encode_hex_lower(ev_contract_id),
                 encode_hex_lower(&expected_contract_id)
             ),
@@ -1570,18 +1622,17 @@ pub fn admit_candidate(
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::ContractOrAbiMismatch,
             format!(
-                "candidate abi_id {} != expected {}",
+                "{label} abi_id {} != expected {}",
                 encode_hex_lower(ev_abi_id),
                 encode_hex_lower(&expected_abi_id)
             ),
         ));
     }
-
     if !ev_observed_isas.is_empty() && !ev_observed_isas.contains(&target_isa) {
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::IsaMismatch,
             format!(
-                "candidate proof entries do not cover requested target ISA `{}`",
+                "{label} proof entries do not cover requested target ISA `{}`",
                 target_isa.as_str()
             ),
         ));
@@ -1603,7 +1654,7 @@ pub fn admit_candidate(
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::StackBelowProven,
             format!(
-                "candidate claimed peak_stack_bytes ({peak_stack_bytes}) < proven symbol stack bound ({ev_max_symbol_stack_bound})"
+                "{label} claimed peak_stack_bytes ({peak_stack_bytes}) < proven symbol stack bound ({ev_max_symbol_stack_bound})"
             ),
         ));
     }
@@ -1613,7 +1664,7 @@ pub fn admit_candidate(
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::ContractResourceMismatch,
             format!(
-                "callee_contract bounds (stack={}, insn={}) must match candidate metrics (peak_stack_bytes={}, fuel_bound={})",
+                "{label} callee_contract bounds (stack={}, insn={}) must match candidate metrics (peak_stack_bytes={}, fuel_bound={})",
                 callee_contract.max_stack_bytes,
                 callee_contract.max_insn_bound,
                 peak_stack_bytes,
@@ -1625,67 +1676,223 @@ pub fn admit_candidate(
     let callee_contract_id = callee_contract.canonical_contract_id().map_err(|e| {
         SpecMarketError::new(
             SpecMarketErrorKind::ContractResourceMismatch,
-            format!("canonicalize callee_contract: {e}"),
+            format!("canonicalize {label} callee_contract: {e}"),
         )
     })?;
+
+    Ok(VerifiedAdmissionCore {
+        spec_id: *ev_spec_id,
+        contract_id: ev_contract_id,
+        abi_id: ev_abi_id,
+        artifact_blake3: ev_artifact_blake3,
+        exec_text_blake3: ev_exec_text_blake3,
+        proof_table_blake3: ev_proof_table_blake3,
+        exec_text_len: *ev_exec_text_len,
+        replayed_symbol_count: *ev_replayed_symbol_count,
+        statement_bound: *ev_statement_bound,
+        code_bound: *ev_code_bound,
+        nld1_replayed: *ev_nld1_replayed,
+        perf,
+        callee_contract_id,
+    })
+}
+
+fn verify_incumbent_upgrade(
+    incumbent: Option<&VerifiedCandidateCert>,
+    core: &VerifiedAdmissionCore<'_>,
+    require_abi_match: bool,
+    target_isa: TargetIsa,
+    fuel_bound: u64,
+    callee_contract: &RefinementCalleeContract,
+    label: &str,
+) -> Result<Option<[u8; 32]>, SpecMarketError> {
+    let Some(inc) = incumbent else {
+        return Ok(None);
+    };
+    if !ct_root_eq(inc.spec_id().as_bytes(), core.spec_id.as_bytes()) {
+        return Err(SpecMarketError::new(
+            SpecMarketErrorKind::SpecIdMismatch,
+            format!("{label} spec_id disagrees with incumbent spec_id"),
+        ));
+    }
+    if require_abi_match && !ct_root_eq(inc.abi_id(), core.abi_id) {
+        return Err(SpecMarketError::new(
+            SpecMarketErrorKind::ContractOrAbiMismatch,
+            format!("{label} abi_id disagrees with incumbent abi_id"),
+        ));
+    }
+    if inc.target_isa() != target_isa {
+        return Err(SpecMarketError::new(
+            SpecMarketErrorKind::IsaMismatch,
+            format!(
+                "{label} ISA `{}` != incumbent ISA `{}`",
+                target_isa.as_str(),
+                inc.target_isa().as_str()
+            ),
+        ));
+    }
+    if core.perf.peak_stack_bytes > inc.peak_stack_bytes() {
+        return Err(SpecMarketError::new(
+            SpecMarketErrorKind::StackWidened,
+            format!(
+                "{label} monotonic stack bound violated: candidate peak_stack_bytes ({}) > incumbent ({})",
+                core.perf.peak_stack_bytes,
+                inc.peak_stack_bytes()
+            ),
+        ));
+    }
+    if fuel_bound > inc.fuel_bound() {
+        return Err(SpecMarketError::new(
+            SpecMarketErrorKind::FuelWidened,
+            format!(
+                "{label} monotonic fuel bound violated: candidate fuel_bound ({fuel_bound}) > incumbent ({})",
+                inc.fuel_bound()
+            ),
+        ));
+    }
+    let upgrade_cert = VerifiedNstoUpgradeCert::prove(inc.callee_contract(), callee_contract)
+        .map_err(|e| {
+            SpecMarketError::new(
+                SpecMarketErrorKind::SubtypeVarianceViolation,
+                format!("{label} monotonic non-widening subtype upgrade check failed: {e}"),
+            )
+        })?;
+    Ok(Some(upgrade_cert.certificate_blake3()))
+}
+
+fn finalize_verified_candidate_cert(
+    core: VerifiedAdmissionCore<'_>,
+    target_isa: TargetIsa,
+    fuel_bound: u64,
+    auth_kind: CandidateAuthKind,
+    origin: CandidateOrigin,
+    callee_contract: RefinementCalleeContract,
+    upgrade_cert_blake3: Option<[u8; 32]>,
+) -> VerifiedCandidateCert {
+    let VerifiedAdmissionCore {
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+        exec_text_blake3,
+        proof_table_blake3,
+        exec_text_len: _,
+        replayed_symbol_count,
+        statement_bound,
+        code_bound,
+        nld1_replayed,
+        perf,
+        callee_contract_id,
+    } = core;
+    let cert_blake3 = compute_candidate_cert_blake3(
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+        exec_text_blake3,
+        proof_table_blake3,
+        target_isa,
+        perf,
+        fuel_bound,
+        statement_bound,
+        code_bound,
+        nld1_replayed,
+        replayed_symbol_count,
+        auth_kind,
+        &origin,
+        &callee_contract_id,
+        upgrade_cert_blake3,
+    );
+    VerifiedCandidateCert {
+        spec_id,
+        contract_id: *contract_id,
+        abi_id: *abi_id,
+        artifact_blake3: *artifact_blake3,
+        exec_text_blake3: *exec_text_blake3,
+        proof_table_blake3: *proof_table_blake3,
+        target_isa,
+        perf,
+        fuel_bound,
+        statement_bound,
+        code_bound,
+        nld1_replayed,
+        replayed_symbol_count,
+        auth_kind,
+        origin,
+        callee_contract,
+        upgrade_cert_blake3,
+        cert_blake3,
+    }
+}
+
+pub fn admit_candidate(
+    incumbent: Option<&VerifiedCandidateCert>,
+    input: CandidateAdmissionInput<'_>,
+) -> Result<VerifiedCandidateCert, SpecMarketError> {
+    let CandidateAdmissionInput {
+        expected_spec_id,
+        expected_contract_id,
+        expected_abi_id,
+        target_isa,
+        consumer_perf,
+        fuel_bound,
+        callee_contract,
+        replay_evidence,
+        auth,
+    } = input;
+
+    let core = validate_replay_evidence_and_perf(
+        replay_evidence,
+        expected_spec_id,
+        expected_contract_id,
+        expected_abi_id,
+        target_isa,
+        consumer_perf,
+        fuel_bound,
+        &callee_contract,
+        "candidate",
+    )?;
 
     // Reconstruct the canonical domain-separated signing message strictly inside `admit_candidate`
     // from verified digests, ISA, verified `code_bytes`, consumer-measured latency, stack bound,
     // `fuel_bound`, and `callee_contract_id`. Never trust an arbitrary caller-supplied message!
-    let canonical_signing_message = canonical_candidate_signing_message_from_parts(
-        CanonicalCandidateSigningParts {
-            spec_id: *ev_spec_id,
-            contract_id: ev_contract_id,
-            abi_id: ev_abi_id,
-            artifact_blake3: ev_artifact_blake3,
-            exec_text_blake3: ev_exec_text_blake3,
-            proof_table_blake3: ev_proof_table_blake3,
-            exec_text_len: *ev_exec_text_len,
+    let canonical_signing_message =
+        canonical_candidate_signing_message_from_parts(CanonicalCandidateSigningParts {
+            spec_id: core.spec_id,
+            contract_id: core.contract_id,
+            abi_id: core.abi_id,
+            artifact_blake3: core.artifact_blake3,
+            exec_text_blake3: core.exec_text_blake3,
+            proof_table_blake3: core.proof_table_blake3,
+            exec_text_len: core.exec_text_len,
             target_isa,
-            perf,
+            perf: core.perf,
             fuel_bound,
-            callee_contract_id: &callee_contract_id,
-        },
-    );
+            callee_contract_id: &core.callee_contract_id,
+        });
 
     let auth_kind = match auth {
-        CandidateAuthProof::PinnedLmsSignature { pubkey, signature } => {
-            enforce_release_lms_key_custody(pubkey, ReleaseKeyCustodyProfile::ProductionRelease)
-                .map_err(|e| {
-                    SpecMarketError::new(SpecMarketErrorKind::DevKeyForbidden, e.message)
-                })?;
-            verify_lms_signature(pubkey, signature, &canonical_signing_message).map_err(|e| {
-                SpecMarketError::new(
-                    SpecMarketErrorKind::AuthFailed,
-                    format!("LMS signature verification over canonical candidate message failed: {e}"),
-                )
-            })?;
-            CandidateAuthKind::ProductionLmsSignature
-        }
-        CandidateAuthProof::PinnedHssSignature { pubkey, signature } => {
-            enforce_release_hss_key_custody(pubkey, ReleaseKeyCustodyProfile::ProductionRelease)
-                .map_err(|e| {
-                    SpecMarketError::new(SpecMarketErrorKind::DevKeyForbidden, e.message)
-                })?;
-            verify_hss_signature(pubkey, &canonical_signing_message, signature).map_err(|e| {
-                SpecMarketError::new(
-                    SpecMarketErrorKind::AuthFailed,
-                    format!("HSS signature verification over canonical candidate message failed: {e}"),
-                )
-            })?;
-            CandidateAuthKind::ProductionHssSignature
-        }
+        CandidateAuthProof::PinnedLmsSignature { pubkey, signature } => verify_production_pq_sig(
+            PqSigProof::Lms { pubkey, signature },
+            &canonical_signing_message,
+            "canonical candidate",
+        )?,
+        CandidateAuthProof::PinnedHssSignature { pubkey, signature } => verify_production_pq_sig(
+            PqSigProof::Hss { pubkey, signature },
+            &canonical_signing_message,
+            "canonical candidate",
+        )?,
         CandidateAuthProof::PinnedSpecProofReplay {
             expected_spec_id: pinned_spec,
             expected_artifact_blake3: pinned_artifact,
         } => {
-            if !ct_root_eq(pinned_spec.as_bytes(), ev_spec_id.as_bytes()) {
+            if !ct_root_eq(pinned_spec.as_bytes(), core.spec_id.as_bytes()) {
                 return Err(SpecMarketError::new(
                     SpecMarketErrorKind::SpecIdMismatch,
                     "pinned-spec auth expected_spec_id mismatch",
                 ));
             }
-            if !ct_root_eq(&pinned_artifact, ev_artifact_blake3) {
+            if !ct_root_eq(&pinned_artifact, core.artifact_blake3) {
                 return Err(SpecMarketError::new(
                     SpecMarketErrorKind::AuthFailed,
                     "pinned-spec auth expected_artifact_blake3 mismatch",
@@ -1695,97 +1902,25 @@ pub fn admit_candidate(
         }
     };
 
-    let upgrade_cert_blake3 = match incumbent {
-        Some(inc) => {
-            if !ct_root_eq(inc.spec_id().as_bytes(), ev_spec_id.as_bytes()) {
-                return Err(SpecMarketError::new(
-                    SpecMarketErrorKind::SpecIdMismatch,
-                    "candidate spec_id disagrees with incumbent spec_id",
-                ));
-            }
-            if inc.target_isa() != target_isa {
-                return Err(SpecMarketError::new(
-                    SpecMarketErrorKind::IsaMismatch,
-                    format!(
-                        "candidate ISA `{}` != incumbent ISA `{}`",
-                        target_isa.as_str(),
-                        inc.target_isa().as_str()
-                    ),
-                ));
-            }
-            if peak_stack_bytes > inc.peak_stack_bytes() {
-                return Err(SpecMarketError::new(
-                    SpecMarketErrorKind::StackWidened,
-                    format!(
-                        "monotonic stack bound violated: candidate peak_stack_bytes ({peak_stack_bytes}) > incumbent ({})",
-                        inc.peak_stack_bytes()
-                    ),
-                ));
-            }
-            if fuel_bound > inc.fuel_bound() {
-                return Err(SpecMarketError::new(
-                    SpecMarketErrorKind::FuelWidened,
-                    format!(
-                        "monotonic fuel bound violated: candidate fuel_bound ({fuel_bound}) > incumbent ({})",
-                        inc.fuel_bound()
-                    ),
-                ));
-            }
-            let upgrade_cert =
-                VerifiedNstoUpgradeCert::prove(inc.callee_contract(), &callee_contract).map_err(
-                    |e| {
-                        SpecMarketError::new(
-                            SpecMarketErrorKind::SubtypeVarianceViolation,
-                            format!("monotonic non-widening subtype upgrade check failed: {e}"),
-                        )
-                    },
-                )?;
-            Some(upgrade_cert.certificate_blake3())
-        }
-        None => None,
-    };
-
-    let origin = CandidateOrigin::PureNssa;
-    let cert_blake3 = compute_candidate_cert_blake3(
-        *ev_spec_id,
-        ev_contract_id,
-        ev_abi_id,
-        ev_artifact_blake3,
-        ev_exec_text_blake3,
-        ev_proof_table_blake3,
+    let upgrade_cert_blake3 = verify_incumbent_upgrade(
+        incumbent,
+        &core,
+        false,
         target_isa,
-        perf,
         fuel_bound,
-        *ev_statement_bound,
-        *ev_code_bound,
-        *ev_nld1_replayed,
-        *ev_replayed_symbol_count,
-        auth_kind,
-        &origin,
-        &callee_contract_id,
-        upgrade_cert_blake3,
-    );
+        &callee_contract,
+        "candidate",
+    )?;
 
-    Ok(VerifiedCandidateCert {
-        spec_id: *ev_spec_id,
-        contract_id: *ev_contract_id,
-        abi_id: *ev_abi_id,
-        artifact_blake3: *ev_artifact_blake3,
-        exec_text_blake3: *ev_exec_text_blake3,
-        proof_table_blake3: *ev_proof_table_blake3,
+    Ok(finalize_verified_candidate_cert(
+        core,
         target_isa,
-        perf,
         fuel_bound,
-        statement_bound: *ev_statement_bound,
-        code_bound: *ev_code_bound,
-        nld1_replayed: *ev_nld1_replayed,
-        replayed_symbol_count: *ev_replayed_symbol_count,
         auth_kind,
-        origin,
+        CandidateOrigin::PureNssa,
         callee_contract,
         upgrade_cert_blake3,
-        cert_blake3,
-    })
+    ))
 }
 
 /// Sole constructor for a [`CandidateOrigin::VerifiedLeafAsm`] [`VerifiedCandidateCert`].
@@ -1818,22 +1953,6 @@ pub fn admit_leaf_asm_candidate(
         auth,
     } = input;
 
-    let VerifiedReplayEvidence {
-        spec_id: ev_spec_id,
-        contract_id: ev_contract_id,
-        abi_id: ev_abi_id,
-        artifact_blake3: ev_artifact_blake3,
-        exec_text_blake3: ev_exec_text_blake3,
-        proof_table_blake3: ev_proof_table_blake3,
-        exec_text_len: ev_exec_text_len,
-        max_symbol_stack_bound: ev_max_symbol_stack_bound,
-        replayed_symbol_count: ev_replayed_symbol_count,
-        statement_bound: ev_statement_bound,
-        code_bound: ev_code_bound,
-        nld1_replayed: ev_nld1_replayed,
-        observed_isas: ev_observed_isas,
-    } = replay_evidence;
-
     let LeafAsmEvidenceInput {
         red_zone_bytes,
         abi_max_stack_bytes,
@@ -1847,98 +1966,18 @@ pub fn admit_leaf_asm_candidate(
     } = leaf_asm;
 
     // 1. Live replay & 4-layer identity checks (identical to PureNssa admission).
-    if !*ev_nld1_replayed {
-        return Err(SpecMarketError::new(
-            SpecMarketErrorKind::Nld1NotReplayed,
-            "leaf-asm candidate refused: embedded NLD1 proof was not live-replayed by NoStdLeanKernel",
-        ));
-    }
-    if !*ev_statement_bound {
-        return Err(SpecMarketError::new(
-            SpecMarketErrorKind::StatementUnbound,
-            "leaf-asm candidate refused: consumer-owned statement binding (statement_bound == true) is mandatory",
-        ));
-    }
-    if !*ev_code_bound {
-        return Err(SpecMarketError::new(
-            SpecMarketErrorKind::CodeUnbound,
-            "leaf-asm candidate refused: theorems must be bound to the exact candidate bytes and the consumer's pinned definitions (code_bound == true)",
-        ));
-    }
-    if !ct_root_eq(ev_spec_id.as_bytes(), expected_spec_id.as_bytes()) {
-        return Err(SpecMarketError::new(
-            SpecMarketErrorKind::SpecIdMismatch,
-            format!(
-                "leaf-asm candidate spec_id {} != expected frozen spec_id {}",
-                ev_spec_id.to_hex(),
-                expected_spec_id.to_hex()
-            ),
-        ));
-    }
-    if !ct_root_eq(ev_contract_id, &expected_contract_id) {
-        return Err(SpecMarketError::new(
-            SpecMarketErrorKind::ContractOrAbiMismatch,
-            format!(
-                "leaf-asm candidate contract_id {} != expected {}",
-                encode_hex_lower(ev_contract_id),
-                encode_hex_lower(&expected_contract_id)
-            ),
-        ));
-    }
-    if !ct_root_eq(ev_abi_id, &expected_abi_id) {
-        return Err(SpecMarketError::new(
-            SpecMarketErrorKind::ContractOrAbiMismatch,
-            format!(
-                "leaf-asm candidate abi_id {} != expected {}",
-                encode_hex_lower(ev_abi_id),
-                encode_hex_lower(&expected_abi_id)
-            ),
-        ));
-    }
-    if !ev_observed_isas.is_empty() && !ev_observed_isas.contains(&target_isa) {
-        return Err(SpecMarketError::new(
-            SpecMarketErrorKind::IsaMismatch,
-            format!(
-                "leaf-asm candidate proof entries do not cover requested target ISA `{}`",
-                target_isa.as_str()
-            ),
-        ));
-    }
-
-    // Bind `code_bytes` strictly from verified `.npkg` v3 `exec_text_len`.
-    let code_bytes = derive_verified_code_bytes(*ev_exec_text_len)?;
-    let ConsumerMeasuredPerf {
-        consumer_measured_latency_ns,
-        peak_stack_bytes,
-    } = consumer_perf;
-    let perf = PerfMetric {
-        consumer_measured_latency_ns,
-        code_bytes,
-        peak_stack_bytes,
-    };
-
-    if peak_stack_bytes < *ev_max_symbol_stack_bound {
-        return Err(SpecMarketError::new(
-            SpecMarketErrorKind::StackBelowProven,
-            format!(
-                "leaf-asm claimed peak_stack_bytes ({peak_stack_bytes}) < proven symbol stack bound ({ev_max_symbol_stack_bound})"
-            ),
-        ));
-    }
-    if callee_contract.max_stack_bytes != peak_stack_bytes as u64
-        || callee_contract.max_insn_bound != fuel_bound
-    {
-        return Err(SpecMarketError::new(
-            SpecMarketErrorKind::ContractResourceMismatch,
-            format!(
-                "leaf-asm callee_contract bounds (stack={}, insn={}) must match candidate metrics (peak_stack_bytes={}, fuel_bound={})",
-                callee_contract.max_stack_bytes,
-                callee_contract.max_insn_bound,
-                peak_stack_bytes,
-                fuel_bound
-            ),
-        ));
-    }
+    let core = validate_replay_evidence_and_perf(
+        replay_evidence,
+        expected_spec_id,
+        expected_contract_id,
+        expected_abi_id,
+        target_isa,
+        consumer_perf,
+        fuel_bound,
+        &callee_contract,
+        "leaf-asm candidate",
+    )?;
+    let peak_stack_bytes = core.perf.peak_stack_bytes;
 
     // 2. Red-Team Guard (a): ZERO red-zone, concrete peak_stack_bytes <= abi.max_stack_bytes,
     //    and arbitrary_stack_mem0_proved == true (Inv #17).
@@ -1989,20 +2028,23 @@ pub fn admit_leaf_asm_candidate(
     }
     if !ct_root_eq(
         cpuid_fallback.fallback_spec_id().as_bytes(),
-        ev_spec_id.as_bytes(),
+        core.spec_id.as_bytes(),
     ) {
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::LeafAsmMissingCpuidFallback,
             format!(
                 "leaf-asm CPUID fallback spec_id {} != candidate frozen spec_id {}",
                 cpuid_fallback.fallback_spec_id().to_hex(),
-                ev_spec_id.to_hex()
+                core.spec_id.to_hex()
             ),
         ));
     }
     let zero_digest = [0u8; 32];
     if ct_root_eq(cpuid_fallback.fallback_impl_cert_blake3(), &zero_digest)
-        || ct_root_eq(cpuid_fallback.fallback_impl_cert_blake3(), ev_artifact_blake3)
+        || ct_root_eq(
+            cpuid_fallback.fallback_impl_cert_blake3(),
+            core.artifact_blake3,
+        )
     {
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::LeafAsmMissingCpuidFallback,
@@ -2041,29 +2083,22 @@ pub fn admit_leaf_asm_candidate(
     let portable_encoding =
         PortableEncodingEvidence::new(portable_encodings_verified, vendor_nan_payload_free)?;
 
-    let callee_contract_id = callee_contract.canonical_contract_id().map_err(|e| {
-        SpecMarketError::new(
-            SpecMarketErrorKind::ContractResourceMismatch,
-            format!("canonicalize callee_contract: {e}"),
-        )
-    })?;
-
     // 6. Reconstruct canonical domain-separated `noble-spec-market-leaf-asm-sig/v1` message
     //    internally and verify non-dev production LMS or HSS signature.
     let canonical_leaf_sig_msg =
         canonical_leaf_asm_signing_message_from_parts(CanonicalLeafAsmSigningParts {
             base: CanonicalCandidateSigningParts {
-                spec_id: *ev_spec_id,
-                contract_id: ev_contract_id,
-                abi_id: ev_abi_id,
-                artifact_blake3: ev_artifact_blake3,
-                exec_text_blake3: ev_exec_text_blake3,
-                proof_table_blake3: ev_proof_table_blake3,
-                exec_text_len: *ev_exec_text_len,
+                spec_id: core.spec_id,
+                contract_id: core.contract_id,
+                abi_id: core.abi_id,
+                artifact_blake3: core.artifact_blake3,
+                exec_text_blake3: core.exec_text_blake3,
+                proof_table_blake3: core.proof_table_blake3,
+                exec_text_len: core.exec_text_len,
                 target_isa,
-                perf,
+                perf: core.perf,
                 fuel_bound,
-                callee_contract_id: &callee_contract_id,
+                callee_contract_id: &core.callee_contract_id,
             },
             red_zone_bytes,
             abi_max_stack_bytes,
@@ -2077,98 +2112,31 @@ pub fn admit_leaf_asm_candidate(
         });
 
     let auth_kind = match auth {
-        LeafAsmAuthProof::PinnedLmsSignature { pubkey, signature } => {
-            enforce_release_lms_key_custody(pubkey, ReleaseKeyCustodyProfile::ProductionRelease)
-                .map_err(|e| {
-                    SpecMarketError::new(SpecMarketErrorKind::DevKeyForbidden, e.message)
-                })?;
-            verify_lms_signature(pubkey, signature, &canonical_leaf_sig_msg).map_err(|e| {
-                SpecMarketError::new(
-                    SpecMarketErrorKind::AuthFailed,
-                    format!(
-                        "leaf-asm LMS signature verification over `{SPEC_MARKET_LEAF_ASM_SIG_DOMAIN}` failed: {e}"
-                    ),
-                )
-            })?;
-            CandidateAuthKind::ProductionLmsSignature
-        }
-        LeafAsmAuthProof::PinnedHssSignature { pubkey, signature } => {
-            enforce_release_hss_key_custody(pubkey, ReleaseKeyCustodyProfile::ProductionRelease)
-                .map_err(|e| {
-                    SpecMarketError::new(SpecMarketErrorKind::DevKeyForbidden, e.message)
-                })?;
-            verify_hss_signature(pubkey, &canonical_leaf_sig_msg, signature).map_err(|e| {
-                SpecMarketError::new(
-                    SpecMarketErrorKind::AuthFailed,
-                    format!(
-                        "leaf-asm HSS signature verification over `{SPEC_MARKET_LEAF_ASM_SIG_DOMAIN}` failed: {e}"
-                    ),
-                )
-            })?;
-            CandidateAuthKind::ProductionHssSignature
-        }
+        LeafAsmAuthProof::PinnedLmsSignature { pubkey, signature } => verify_production_pq_sig(
+            PqSigProof::Lms { pubkey, signature },
+            &canonical_leaf_sig_msg,
+            "leaf-asm",
+        )?,
+        LeafAsmAuthProof::PinnedHssSignature { pubkey, signature } => verify_production_pq_sig(
+            PqSigProof::Hss { pubkey, signature },
+            &canonical_leaf_sig_msg,
+            "leaf-asm",
+        )?,
     };
 
     // 7. When competing against an incumbent (e.g. PureNssa scalar baseline), enforce exact
     //    frozen spec_id + abi_id + target_isa parity and monotonic non-widening subtype upgrade.
-    let upgrade_cert_blake3 = match incumbent {
-        Some(inc) => {
-            if !ct_root_eq(inc.spec_id().as_bytes(), ev_spec_id.as_bytes()) {
-                return Err(SpecMarketError::new(
-                    SpecMarketErrorKind::SpecIdMismatch,
-                    "leaf-asm candidate spec_id disagrees with incumbent spec_id",
-                ));
-            }
-            if !ct_root_eq(inc.abi_id(), ev_abi_id) {
-                return Err(SpecMarketError::new(
-                    SpecMarketErrorKind::ContractOrAbiMismatch,
-                    "leaf-asm candidate abi_id disagrees with incumbent abi_id",
-                ));
-            }
-            if inc.target_isa() != target_isa {
-                return Err(SpecMarketError::new(
-                    SpecMarketErrorKind::IsaMismatch,
-                    format!(
-                        "leaf-asm candidate ISA `{}` != incumbent ISA `{}`",
-                        target_isa.as_str(),
-                        inc.target_isa().as_str()
-                    ),
-                ));
-            }
-            if peak_stack_bytes > inc.peak_stack_bytes() {
-                return Err(SpecMarketError::new(
-                    SpecMarketErrorKind::StackWidened,
-                    format!(
-                        "leaf-asm monotonic stack bound violated: candidate peak_stack_bytes ({peak_stack_bytes}) > incumbent ({})",
-                        inc.peak_stack_bytes()
-                    ),
-                ));
-            }
-            if fuel_bound > inc.fuel_bound() {
-                return Err(SpecMarketError::new(
-                    SpecMarketErrorKind::FuelWidened,
-                    format!(
-                        "leaf-asm monotonic fuel bound violated: candidate fuel_bound ({fuel_bound}) > incumbent ({})",
-                        inc.fuel_bound()
-                    ),
-                ));
-            }
-            let upgrade_cert =
-                VerifiedNstoUpgradeCert::prove(inc.callee_contract(), &callee_contract).map_err(
-                    |e| {
-                        SpecMarketError::new(
-                            SpecMarketErrorKind::SubtypeVarianceViolation,
-                            format!(
-                                "leaf-asm monotonic non-widening subtype upgrade check failed: {e}"
-                            ),
-                        )
-                    },
-                )?;
-            Some(upgrade_cert.certificate_blake3())
-        }
-        None => None,
-    };
+    let upgrade_cert_blake3 = verify_incumbent_upgrade(
+        incumbent,
+        &core,
+        true,
+        target_isa,
+        fuel_bound,
+        &callee_contract,
+        "leaf-asm candidate",
+    )?;
 
+    let fallback_impl_cert_blake3 = *cpuid_fallback.fallback_impl_cert_blake3();
     let binding_blake3 = compute_leaf_asm_binding_blake3(&LeafAsmBindingParts {
         red_zone_bytes,
         abi_max_stack_bytes,
@@ -2190,55 +2158,24 @@ pub fn admit_leaf_asm_candidate(
         portable_encoding,
         binding_blake3,
     };
-    let origin = CandidateOrigin::VerifiedLeafAsm(binding);
-
-    let cert_blake3 = compute_candidate_cert_blake3(
-        *ev_spec_id,
-        ev_contract_id,
-        ev_abi_id,
-        ev_artifact_blake3,
-        ev_exec_text_blake3,
-        ev_proof_table_blake3,
+    let cert = finalize_verified_candidate_cert(
+        core,
         target_isa,
-        perf,
         fuel_bound,
-        *ev_statement_bound,
-        *ev_code_bound,
-        *ev_nld1_replayed,
-        *ev_replayed_symbol_count,
         auth_kind,
-        &origin,
-        &callee_contract_id,
+        CandidateOrigin::VerifiedLeafAsm(binding),
+        callee_contract,
         upgrade_cert_blake3,
     );
 
-    if ct_root_eq(cpuid_fallback.fallback_impl_cert_blake3(), &cert_blake3) {
+    if ct_root_eq(&fallback_impl_cert_blake3, cert.cert_blake3()) {
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::LeafAsmMissingCpuidFallback,
             "leaf-asm CPUID fallback_impl_cert_blake3 cannot self-reference candidate cert_blake3",
         ));
     }
 
-    Ok(VerifiedCandidateCert {
-        spec_id: *ev_spec_id,
-        contract_id: *ev_contract_id,
-        abi_id: *ev_abi_id,
-        artifact_blake3: *ev_artifact_blake3,
-        exec_text_blake3: *ev_exec_text_blake3,
-        proof_table_blake3: *ev_proof_table_blake3,
-        target_isa,
-        perf,
-        fuel_bound,
-        statement_bound: *ev_statement_bound,
-        code_bound: *ev_code_bound,
-        nld1_replayed: *ev_nld1_replayed,
-        replayed_symbol_count: *ev_replayed_symbol_count,
-        auth_kind,
-        origin,
-        callee_contract,
-        upgrade_cert_blake3,
-        cert_blake3,
-    })
+    Ok(cert)
 }
 
 /// Content-addressed key for a market slot: `(FrozenSpecId, TargetIsa)`.
@@ -2347,9 +2284,7 @@ impl SpecMarketIndex {
         if max_slots == 0 || max_slots > MAX_MARKET_SLOTS {
             return Err(SpecMarketError::new(
                 SpecMarketErrorKind::InvalidCapacity,
-                format!(
-                    "max_slots ({max_slots}) must be in 1..={MAX_MARKET_SLOTS}"
-                ),
+                format!("max_slots ({max_slots}) must be in 1..={MAX_MARKET_SLOTS}"),
             ));
         }
         if max_rollback_history == 0 || max_rollback_history > MAX_ROLLBACK_HISTORY_PER_SLOT {

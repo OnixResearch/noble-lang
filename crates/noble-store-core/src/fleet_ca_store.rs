@@ -40,16 +40,14 @@ use noble_verify_core::pqc_lms::ct_root_eq;
 use noble_verify_ext::ProofCommitDerivationV1;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{
-    reject_duplicate_json_keys, AbiId, Blake3Hex32, ContractId, SpecId, MAX_BUNDLE_BYTES,
-};
+use crate::core::{reject_duplicate_json_keys, AbiId, Blake3Hex32, ContractId, SpecId};
 use crate::mantle_adapter::{MantleChunkedPublishReport, MantleFsStore, MantleStoreConfig};
 use crate::mantle_compat::{
     parse_mantle_castore_root_name, MantleCastoreNode, MantleError, MantlePayloadKind,
     MantleStoreBackend, MANTLE_CASTORE_ROOT_PREFIX,
 };
 use crate::proof_commit_store::{LeanExportChunkManifest, ProofCommitStore};
-use crate::storage_port::{SlotStoragePort, StoreError};
+use crate::storage_port::{check_bundle_max_bytes, SlotStoragePort, StoreError};
 
 /// Canonical URI prefix carried in [`FleetNpkgV3Pin::mantle_castore_root`].
 pub const FLEET_MANTLE_CASTORE_URI_PREFIX: &str = "mantle:castore:blake3:";
@@ -256,12 +254,7 @@ fn isa_family(profile: NpkgCoreIsaProfile) -> &'static str {
 fn verify_fat_fleet_npkg_v3<'a>(
     npkg_bytes: &'a [u8],
 ) -> Result<NpkgV3StructuralView<'a>, StoreError> {
-    if npkg_bytes.len() > MAX_BUNDLE_BYTES {
-        return Err(StoreError::BlobTooLarge {
-            actual: npkg_bytes.len(),
-            max: MAX_BUNDLE_BYTES,
-        });
-    }
+    check_bundle_max_bytes(npkg_bytes)?;
     if npkg_bytes.starts_with(&UNPKG_MAGIC_V1[0..4]) {
         return Err(StoreError::Storage(format!(
             "{E_UNPKG_NOT_NPKG}: unverified .unpkg container is forbidden in fleet CA store"
@@ -915,12 +908,7 @@ impl FleetNpkgV3CaStore {
                 "{E_NPKG_V3_MISSING_EMBEDDED_NLD1}: cannot publish empty NLD1 proof blob"
             )));
         }
-        if nld1_bytes.len() > MAX_BUNDLE_BYTES {
-            return Err(StoreError::BlobTooLarge {
-                actual: nld1_bytes.len(),
-                max: MAX_BUNDLE_BYTES,
-            });
-        }
+        check_bundle_max_bytes(nld1_bytes)?;
         let _decoded = decode_binary_delta_export_with_limit(nld1_bytes, MAX_DELTA_WIRE_BYTES)
             .map_err(|err| StoreError::Storage(format!("invalid NLD1 wire payload: {err}")))?;
 

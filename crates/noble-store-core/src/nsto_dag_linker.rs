@@ -15,19 +15,13 @@
 //!   verification directly to [`crate::nsto_subtype_edges`] /
 //!   `noble_verify_ext::vcgen_refine_pipeline::refinements::check_refinement_subtyping_variance`.
 
-use alloc::{
-    collections::BTreeMap,
-    format,
-    string::String,
-    vec,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 use core::fmt;
 
 use noble_verified_cores::store_core::check_zero_reproof_leaf_hotswap;
 use noble_verify_core::evidence::LeakagePolicyKind;
-use noble_verify_core::pqc_lms::ct_root_eq;
 use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
+use noble_verify_core::pqc_lms::ct_root_eq;
 use noble_verify_core::store_linked::{
     check_hotswap_deps_survive, validate_store_dep_graph_acyclic, ArtifactBaseTableCore,
     StoreCasNode, StoreDagError, StoreDagErrorKind, StoreDepCoreError,
@@ -646,9 +640,8 @@ pub fn link_nsto_dag(
         parsed_artifacts.push(artifact);
     }
 
-    let resolved_isa = dag_isa.ok_or_else(|| {
-        NstoDagLinkError::new(NstoDagLinkErrorKind::EmptyDag, "no ISA resolved")
-    })?;
+    let resolved_isa = dag_isa
+        .ok_or_else(|| NstoDagLinkError::new(NstoDagLinkErrorKind::EmptyDag, "no ISA resolved"))?;
 
     // 2. Resolve every declared dependency by exact (artifact_blake3, abi_id), or by unique
     //    Layer-3 `abi_id` when `dep_artifact_blake3 == [0u8; 32]` (logical 4-layer link).
@@ -711,31 +704,9 @@ pub fn link_nsto_dag(
         input_dep_targets.push(deps_for_caller);
     }
 
-    // 3. Run Verus-verified `validate_store_dep_graph_acyclic` directly (zero duplicate cycle code!).
-    let mut rank_buf = vec![0usize; units.len()];
-    validate_store_dep_graph_acyclic(units.len(), &edge_from, &edge_to, &mut rank_buf).map_err(
-        |err| match err {
-            StoreDepCoreError::DepGraphCycle => NstoDagLinkError::new(
-                NstoDagLinkErrorKind::CycleDetected,
-                "directed cycle detected in Store-Native CAS DAG (rejected fail-closed)",
-            ),
-            StoreDepCoreError::DepGraphEdgeSliceMismatch
-            | StoreDepCoreError::DepGraphRankBufTooShort
-            | StoreDepCoreError::DepGraphNodeOutOfBounds
-            | StoreDepCoreError::DepRecordOutOfBounds
-            | StoreDepCoreError::InvalidHotswapSlot
-            | StoreDepCoreError::HotswapOldKeyMismatch
-            | StoreDepCoreError::HotswapDepEvicted
-            | StoreDepCoreError::HotswapDepNotAdmitted => NstoDagLinkError::new(
-                NstoDagLinkErrorKind::CycleDetected,
-                format!("Verus dependency graph validation failed: {err:?}"),
-            ),
-        },
-    )?;
-
-    // 4. Deterministic bottom-up topological order from Verus `rank_buf` (leaves first).
-    let mut topo_input_order: Vec<usize> = (0..units.len()).collect();
-    topo_input_order.sort_by_key(|&idx| (rank_buf[idx], idx));
+    // 3-4. Run Verus-verified `validate_store_dep_graph_acyclic` and compute bottom-up topo order.
+    let topo_input_order =
+        validate_acyclic_topo_order(units.len(), &edge_from, &edge_to, "CAS DAG")?;
 
     // 5. Bind each module in topological order into Verus-backed `ArtifactBaseTableCore`
     //    and compute transitive inclusive stack & instruction bounds (`caller_to_callee_inclusive_contract`).
@@ -1113,10 +1084,7 @@ impl LinkedNstoDag {
     fn dependent_caller_slots(&self, target_slot: usize) -> Vec<usize> {
         let mut callers = Vec::new();
         for (idx, s) in self.slots.iter().enumerate() {
-            if s.bound_deps
-                .iter()
-                .any(|d| d.dep_slot_index == target_slot)
-            {
+            if s.bound_deps.iter().any(|d| d.dep_slot_index == target_slot) {
                 callers.push(idx);
             }
         }
@@ -1230,8 +1198,7 @@ impl LinkedNstoDag {
         staged_slots[dep_slot_index].generation = new_generation;
         staged_slots[dep_slot_index].artifact_blake3 = new_key;
         staged_slots[dep_slot_index].code_blake3 = new_artifact.code_blake3();
-        staged_slots[dep_slot_index].local_max_stack_bytes =
-            node_local_max_stack(&new_artifact);
+        staged_slots[dep_slot_index].local_max_stack_bytes = node_local_max_stack(&new_artifact);
         staged_slots[dep_slot_index].local_insn_bound = candidate.local_insn_bound;
         staged_slots[dep_slot_index].bound_deps = bound_deps;
         staged_slots[dep_slot_index].trampoline_addrs = new_trampolines;
@@ -1479,8 +1446,7 @@ impl LinkedNstoDag {
         staged_slots[dep_slot_index].abi_id = candidate.abi_id;
         staged_slots[dep_slot_index].artifact_blake3 = new_key;
         staged_slots[dep_slot_index].code_blake3 = new_artifact.code_blake3();
-        staged_slots[dep_slot_index].local_max_stack_bytes =
-            node_local_max_stack(&new_artifact);
+        staged_slots[dep_slot_index].local_max_stack_bytes = node_local_max_stack(&new_artifact);
         staged_slots[dep_slot_index].local_insn_bound = candidate.local_insn_bound;
         staged_slots[dep_slot_index].bound_deps = bound_deps;
         staged_slots[dep_slot_index].trampoline_addrs = new_trampolines;
@@ -1574,11 +1540,8 @@ impl LinkedNstoDag {
     ) -> Result<ComposedDagStackBound, NstoDagLinkError> {
         let mut nodes = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
-            let callee_indices: Vec<usize> = slot
-                .bound_deps
-                .iter()
-                .map(|d| d.dep_slot_index)
-                .collect();
+            let callee_indices: Vec<usize> =
+                slot.bound_deps.iter().map(|d| d.dep_slot_index).collect();
             nodes.push(NstoDagStackNode {
                 module_name: slot.module_name.clone(),
                 local_peak_stack_bytes: slot.local_max_stack_bytes,
@@ -1609,11 +1572,8 @@ impl LinkedNstoDag {
         }
         let mut nodes = Vec::with_capacity(self.slots.len());
         for (slot, &ct_policy) in self.slots.iter().zip(slot_policies.iter()) {
-            let callee_indices: Vec<usize> = slot
-                .bound_deps
-                .iter()
-                .map(|d| d.dep_slot_index)
-                .collect();
+            let callee_indices: Vec<usize> =
+                slot.bound_deps.iter().map(|d| d.dep_slot_index).collect();
             nodes.push(NstoDagCtNode {
                 module_name: slot.module_name.clone(),
                 ct_policy,
@@ -1837,12 +1797,23 @@ where
         }
     }
     let edge_count = edge_from.len();
-    let mut rank_buf = vec![0usize; nodes.len()];
-    validate_store_dep_graph_acyclic(nodes.len(), &edge_from, &edge_to, &mut rank_buf).map_err(
+    let topo_order =
+        validate_acyclic_topo_order(nodes.len(), &edge_from, &edge_to, "CAS call DAG")?;
+    Ok((topo_order, edge_count))
+}
+
+fn validate_acyclic_topo_order(
+    node_count: usize,
+    edge_from: &[usize],
+    edge_to: &[usize],
+    label: &str,
+) -> Result<Vec<usize>, NstoDagLinkError> {
+    let mut rank_buf = vec![0usize; node_count];
+    validate_store_dep_graph_acyclic(node_count, edge_from, edge_to, &mut rank_buf).map_err(
         |err| match err {
             StoreDepCoreError::DepGraphCycle => NstoDagLinkError::new(
                 NstoDagLinkErrorKind::CycleDetected,
-                "directed cycle detected in Store-Native CAS call DAG (rejected fail-closed)",
+                format!("directed cycle detected in Store-Native {label} (rejected fail-closed)"),
             ),
             StoreDepCoreError::DepGraphEdgeSliceMismatch
             | StoreDepCoreError::DepGraphRankBufTooShort
@@ -1853,14 +1824,13 @@ where
             | StoreDepCoreError::HotswapDepEvicted
             | StoreDepCoreError::HotswapDepNotAdmitted => NstoDagLinkError::new(
                 NstoDagLinkErrorKind::CycleDetected,
-                format!("Verus call DAG acyclicity check failed: {err:?}"),
+                format!("Verus {label} acyclicity check failed: {err:?}"),
             ),
         },
     )?;
-
-    let mut topo_order: Vec<usize> = (0..nodes.len()).collect();
+    let mut topo_order: Vec<usize> = (0..node_count).collect();
     topo_order.sort_by_key(|&idx| (rank_buf[idx], idx));
-    Ok((topo_order, edge_count))
+    Ok(topo_order)
 }
 
 /// Checked compositional stack-bound aggregation across an acyclic `.nsto` call DAG.
@@ -1875,11 +1845,8 @@ pub fn compose_dag_peak_stack_bytes(
     nodes: &[NstoDagStackNode],
     abi_max_stack_bytes: u64,
 ) -> Result<ComposedDagStackBound, NstoDagLinkError> {
-    let (topo_order, _edge_count) = validate_dag_topology_and_order(
-        nodes,
-        |n| &n.callee_indices,
-        |n| n.module_name.as_str(),
-    )?;
+    let (topo_order, _edge_count) =
+        validate_dag_topology_and_order(nodes, |n| &n.callee_indices, |n| n.module_name.as_str())?;
 
     let mut inclusive_stack = vec![0u64; nodes.len()];
     let mut best_callee: Vec<Option<usize>> = vec![None; nodes.len()];
@@ -1897,7 +1864,9 @@ pub fn compose_dag_peak_stack_bytes(
             let c_stack = inclusive_stack[callee_idx];
             let better = match chosen_callee {
                 None => true,
-                Some(prev) => c_stack > max_callee_stack || (c_stack == max_callee_stack && callee_idx < prev),
+                Some(prev) => {
+                    c_stack > max_callee_stack || (c_stack == max_callee_stack && callee_idx < prev)
+                }
             };
             if better {
                 max_callee_stack = c_stack;
@@ -1999,11 +1968,8 @@ pub fn compose_dag_peak_stack_bytes(
 pub fn compose_dag_ct_policy(
     nodes: &[NstoDagCtNode],
 ) -> Result<ComposedDagCtPolicy, NstoDagLinkError> {
-    let (topo_order, checked_edge_count) = validate_dag_topology_and_order(
-        nodes,
-        |n| &n.callee_indices,
-        |n| n.module_name.as_str(),
-    )?;
+    let (topo_order, checked_edge_count) =
+        validate_dag_topology_and_order(nodes, |n| &n.callee_indices, |n| n.module_name.as_str())?;
 
     let mut effective_policies = vec![NstoCtPolicy::NonConstantTime; nodes.len()];
 
@@ -2017,7 +1983,10 @@ pub fn compose_dag_ct_policy(
         let mut subgraph_min = *caller_policy;
         for &callee_idx in callee_indices {
             let callee_node = &nodes[callee_idx];
-            if !callee_node.ct_policy.satisfies_caller_requirement(*caller_policy) {
+            if !callee_node
+                .ct_policy
+                .satisfies_caller_requirement(*caller_policy)
+            {
                 return Err(NstoDagLinkError::new(
                     NstoDagLinkErrorKind::CtPolicyDowngrade,
                     format!(
@@ -2105,4 +2074,3 @@ pub fn compose_dag_ct_policy(
 /// Compile-time invariant check verifying page size and max file size alignment.
 const _: () = assert!(NSTO_DAG_PAGE_SIZE_4K == 4096);
 const _: () = assert!(MAX_LINKED_DAG_MODULES == 64);
-

@@ -160,26 +160,8 @@ impl Blake3Hex32 {
         let bytes = s.as_bytes();
         let mut out = [0u8; 32];
         for (idx, slot) in out.iter_mut().enumerate() {
-            let hi_b = bytes[idx.saturating_mul(2)];
-            let lo_b = bytes[idx.saturating_mul(2).saturating_add(1)];
-            let hi = match hi_b {
-                b'0'..=b'9' => hi_b - b'0',
-                b'a'..=b'f' => hi_b - b'a' + 10,
-                _ => {
-                    return Err(CoreError::InvalidDigest(
-                        "digest must be strictly lowercase hexadecimal".to_string(),
-                    ));
-                }
-            };
-            let lo = match lo_b {
-                b'0'..=b'9' => lo_b - b'0',
-                b'a'..=b'f' => lo_b - b'a' + 10,
-                _ => {
-                    return Err(CoreError::InvalidDigest(
-                        "digest must be strictly lowercase hexadecimal".to_string(),
-                    ));
-                }
-            };
+            let hi = decode_lower_hex_nibble(bytes[idx.saturating_mul(2)])?;
+            let lo = decode_lower_hex_nibble(bytes[idx.saturating_mul(2).saturating_add(1)])?;
             *slot = (hi << 4) | lo;
         }
         Ok(Self(out))
@@ -196,6 +178,16 @@ impl Blake3Hex32 {
     }
 }
 
+fn decode_lower_hex_nibble(byte: u8) -> Result<u8, CoreError> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        _ => Err(CoreError::InvalidDigest(
+            "digest must be strictly lowercase hexadecimal".to_string(),
+        )),
+    }
+}
+
 impl fmt::Debug for Blake3Hex32 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Blake3Hex32({})", self.to_hex())
@@ -208,165 +200,72 @@ impl fmt::Display for Blake3Hex32 {
     }
 }
 
+macro_rules! impl_blake3_id_newtype {
+    ($name:ident) => {
+        impl $name {
+            pub fn parse_hex(s: &str) -> Result<Self, CoreError> {
+                Ok(Self(Blake3Hex32::parse_hex(s)?))
+            }
+
+            pub const fn from_digest(d: Blake3Hex32) -> Self {
+                Self(d)
+            }
+
+            pub const fn as_digest(&self) -> &Blake3Hex32 {
+                &self.0
+            }
+
+            pub fn to_hex(&self) -> String {
+                self.0.to_hex()
+            }
+        }
+    };
+}
+
 /// Layer 1 identity: `spec_id` = BLAKE3("noble-spec/v1", canon{pure_spec_ast, spec_sem_id}).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SpecId(Blake3Hex32);
-
-impl SpecId {
-    pub fn parse_hex(s: &str) -> Result<Self, CoreError> {
-        Ok(Self(Blake3Hex32::parse_hex(s)?))
-    }
-
-    pub const fn from_digest(d: Blake3Hex32) -> Self {
-        Self(d)
-    }
-
-    pub const fn as_digest(&self) -> &Blake3Hex32 {
-        &self.0
-    }
-
-    pub fn to_hex(&self) -> String {
-        self.0.to_hex()
-    }
-}
+impl_blake3_id_newtype!(SpecId);
 
 /// Layer 2 identity: `contract_id` = BLAKE3("noble-contract/v1", ...).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ContractId(Blake3Hex32);
-
-impl ContractId {
-    pub fn parse_hex(s: &str) -> Result<Self, CoreError> {
-        Ok(Self(Blake3Hex32::parse_hex(s)?))
-    }
-
-    pub const fn from_digest(d: Blake3Hex32) -> Self {
-        Self(d)
-    }
-
-    pub const fn as_digest(&self) -> &Blake3Hex32 {
-        &self.0
-    }
-
-    pub fn to_hex(&self) -> String {
-        self.0.to_hex()
-    }
-}
+impl_blake3_id_newtype!(ContractId);
 
 /// Layer 3 identity: `abi_id` = BLAKE3("noble-abi/v1", ...).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AbiId(Blake3Hex32);
-
-impl AbiId {
-    pub fn parse_hex(s: &str) -> Result<Self, CoreError> {
-        Ok(Self(Blake3Hex32::parse_hex(s)?))
-    }
-
-    pub const fn from_digest(d: Blake3Hex32) -> Self {
-        Self(d)
-    }
-
-    pub const fn as_digest(&self) -> &Blake3Hex32 {
-        &self.0
-    }
-
-    pub fn to_hex(&self) -> String {
-        self.0.to_hex()
-    }
-}
+impl_blake3_id_newtype!(AbiId);
 
 /// Raw artifact text hash — strictly for **candidate discovery**, NEVER semantic equality!
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TextHash(Blake3Hex32);
+impl_blake3_id_newtype!(TextHash);
 
 impl TextHash {
     pub fn of_bytes(bytes: &[u8]) -> Self {
         Self(Blake3Hex32::of_bytes(bytes))
-    }
-
-    pub fn parse_hex(s: &str) -> Result<Self, CoreError> {
-        Ok(Self(Blake3Hex32::parse_hex(s)?))
-    }
-
-    pub const fn from_digest(d: Blake3Hex32) -> Self {
-        Self(d)
-    }
-
-    pub const fn as_digest(&self) -> &Blake3Hex32 {
-        &self.0
-    }
-
-    pub fn to_hex(&self) -> String {
-        self.0.to_hex()
     }
 }
 
 /// Semantic StoreWorld import identifier (`SwImportId`) distinct from raw text hash.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SwImportIdHex(Blake3Hex32);
-
-impl SwImportIdHex {
-    pub fn parse_hex(s: &str) -> Result<Self, CoreError> {
-        Ok(Self(Blake3Hex32::parse_hex(s)?))
-    }
-
-    pub const fn from_digest(d: Blake3Hex32) -> Self {
-        Self(d)
-    }
-
-    pub const fn as_digest(&self) -> &Blake3Hex32 {
-        &self.0
-    }
-
-    pub fn to_hex(&self) -> String {
-        self.0.to_hex()
-    }
-}
+impl_blake3_id_newtype!(SwImportIdHex);
 
 /// Proof-context identity distinguishing identical bytes proved under different proof contexts.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProofContextId(Blake3Hex32);
-
-impl ProofContextId {
-    pub fn parse_hex(s: &str) -> Result<Self, CoreError> {
-        Ok(Self(Blake3Hex32::parse_hex(s)?))
-    }
-
-    pub const fn from_digest(d: Blake3Hex32) -> Self {
-        Self(d)
-    }
-
-    pub const fn as_digest(&self) -> &Blake3Hex32 {
-        &self.0
-    }
-
-    pub fn to_hex(&self) -> String {
-        self.0.to_hex()
-    }
-}
+impl_blake3_id_newtype!(ProofContextId);
 
 /// Content-addressed BLAKE3 hash of an `ImplBundle` or `ContractEntry` wire blob.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BundleHash(Blake3Hex32);
+impl_blake3_id_newtype!(BundleHash);
 
 impl BundleHash {
-    pub fn parse_hex(s: &str) -> Result<Self, CoreError> {
-        Ok(Self(Blake3Hex32::parse_hex(s)?))
-    }
-
     pub fn of_bytes(bytes: &[u8]) -> Self {
         Self(Blake3Hex32::of_bytes(bytes))
-    }
-
-    pub const fn from_digest(d: Blake3Hex32) -> Self {
-        Self(d)
-    }
-
-    pub const fn as_digest(&self) -> &Blake3Hex32 {
-        &self.0
-    }
-
-    pub fn to_hex(&self) -> String {
-        self.0.to_hex()
     }
 }
 
@@ -546,7 +445,10 @@ impl fmt::Display for CoreError {
                 write!(f, "bundle size {actual} exceeds MAX_BUNDLE_BYTES ({max})")
             }
             Self::ArtifactTooLarge { actual, max } => {
-                write!(f, "artifact size {actual} exceeds MAX_ARTIFACT_BYTES ({max})")
+                write!(
+                    f,
+                    "artifact size {actual} exceeds MAX_ARTIFACT_BYTES ({max})"
+                )
             }
             Self::WitnessTooLarge { actual, max } => {
                 write!(f, "witness size {actual} exceeds MAX_WITNESS_BYTES ({max})")
@@ -709,9 +611,7 @@ fn expect_lit(b: &[u8], pos: &mut usize, lit: &[u8]) -> Result<(), CoreError> {
 
 fn scan_json_string(b: &[u8], pos: &mut usize) -> Result<String, CoreError> {
     if *pos >= b.len() || b[*pos] != b'"' {
-        return Err(CoreError::MalformedJson(
-            "expected JSON string".to_string(),
-        ));
+        return Err(CoreError::MalformedJson("expected JSON string".to_string()));
     }
     let start = *pos;
     *pos = pos.saturating_add(1);
@@ -720,9 +620,7 @@ fn scan_json_string(b: &[u8], pos: &mut usize) -> Result<String, CoreError> {
         if ch == b'\\' {
             *pos = pos.saturating_add(1);
             if *pos >= b.len() {
-                return Err(CoreError::MalformedJson(
-                    "unterminated escape".to_string(),
-                ));
+                return Err(CoreError::MalformedJson("unterminated escape".to_string()));
             }
             if b[*pos] == b'u' {
                 *pos = pos.saturating_add(1);
@@ -757,12 +655,7 @@ fn scan_json_number(b: &[u8], pos: &mut usize) -> Result<(), CoreError> {
     if b[*pos] == b'-' {
         *pos = pos.saturating_add(1);
     }
-    while *pos < b.len()
-        && matches!(
-            b[*pos],
-            b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
-        )
-    {
+    while *pos < b.len() && matches!(b[*pos], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
         *pos = pos.saturating_add(1);
     }
     if *pos == start {
@@ -845,14 +738,7 @@ impl ContractEntry {
             max_stack_bytes,
             required_leakage_policy,
         } = params;
-        if max_stack_bytes == 0 || max_stack_bytes == u64::MAX {
-            return Err(CoreError::AdmissionViolation {
-                code: E_STORE_ZERO_PEAK_STACK_FN,
-                message: format!(
-                    "ContractEntry max_stack_bytes must be finite and non-zero, got {max_stack_bytes}"
-                ),
-            });
-        }
+        require_finite_nonzero_stack(max_stack_bytes, "ContractEntry max_stack_bytes")?;
         let entry_blake3 = Self::compute_digest(&ContractDigestInput {
             spec_id: &spec_id,
             contract_id: &contract_id,
@@ -976,7 +862,9 @@ impl ContractEntry {
         }
         let parsed_leakage = match required_leakage_policy.as_deref() {
             None => None,
-            Some("ct_control_and_address") => Some(LeakagePolicyKind::ConstantTimeControlAndAddress),
+            Some("ct_control_and_address") => {
+                Some(LeakagePolicyKind::ConstantTimeControlAndAddress)
+            }
             Some("ct_full_microarch_fence") => {
                 Some(LeakagePolicyKind::ConstantTimeFullMicroarchFence)
             }
@@ -1278,23 +1166,13 @@ impl ImplBundle {
         };
         let bytes = serde_json::to_vec(&wire)
             .map_err(|e| CoreError::MalformedJson(format!("serialize failed: {e}")))?;
-        if bytes.len() > MAX_BUNDLE_BYTES {
-            return Err(CoreError::BundleTooLarge {
-                actual: bytes.len(),
-                max: MAX_BUNDLE_BYTES,
-            });
-        }
+        check_core_bundle_max_bytes(bytes.len())?;
         Ok(bytes)
     }
 
     /// Strictly parse and self-verify an `ImplBundle` from untrusted wire bytes.
     pub fn from_wire_bytes(raw: &[u8]) -> Result<Self, CoreError> {
-        if raw.len() > MAX_BUNDLE_BYTES {
-            return Err(CoreError::BundleTooLarge {
-                actual: raw.len(),
-                max: MAX_BUNDLE_BYTES,
-            });
-        }
+        check_core_bundle_max_bytes(raw.len())?;
         reject_duplicate_json_keys(raw)?;
         let wire: ImplBundleWire = serde_json::from_slice(raw)
             .map_err(|e| CoreError::MalformedJson(format!("ImplBundle parse failed: {e}")))?;
@@ -1459,19 +1337,10 @@ impl PeakStackBinding {
         ) {
             return Err(CoreError::AdmissionViolation {
                 code: E_STORE_ZERO_PEAK_STACK_FN,
-                message: format!(
-                    "fake zero peak_stack_fn stub `{fn_name}` is forbidden"
-                ),
+                message: format!("fake zero peak_stack_fn stub `{fn_name}` is forbidden"),
             });
         }
-        if peak_stack_bytes == 0 || peak_stack_bytes == u64::MAX {
-            return Err(CoreError::AdmissionViolation {
-                code: E_STORE_ZERO_PEAK_STACK_FN,
-                message: format!(
-                    "fake or sentinel peak_stack_fn `{fn_name}` with peak_stack_bytes={peak_stack_bytes} is forbidden"
-                ),
-            });
-        }
+        require_finite_nonzero_stack(peak_stack_bytes, &format!("peak_stack_fn `{fn_name}`"))?;
         Ok(Self {
             fn_name,
             peak_stack_bytes,
@@ -1524,14 +1393,10 @@ impl TransitiveDepBinding {
                     .to_string(),
             });
         }
-        if *peak_stack_bytes == 0 || *peak_stack_bytes == u64::MAX {
-            return Err(CoreError::AdmissionViolation {
-                code: E_STORE_ZERO_PEAK_STACK_FN,
-                message: format!(
-                    "transitive callee dependency has invalid peak_stack_bytes={peak_stack_bytes}"
-                ),
-            });
-        }
+        require_finite_nonzero_stack(
+            *peak_stack_bytes,
+            "transitive callee dependency peak_stack_bytes",
+        )?;
         if !is_valid_exec_fn_for_model(execution_model, exec_fn) {
             return Err(CoreError::AdmissionViolation {
                 code: E_STORE_INCOMPATIBLE_TRANSITIVE_DEP,
@@ -1818,18 +1683,20 @@ impl AdmissionReceipt {
             });
         }
 
-        let slot_binding =
-            AdmissionSlotBinding::from_capability(cap).map_err(|e| CoreError::AdmissionViolation {
+        let slot_binding = AdmissionSlotBinding::from_capability(cap).map_err(|e| {
+            CoreError::AdmissionViolation {
                 code: e.code,
                 message: e.message,
-            })?;
+            }
+        })?;
 
         if let Some(cap_spec) = cap.identities().spec_id {
             if spec_id.as_digest().as_bytes() != &cap_spec {
                 return Err(CoreError::AdmissionViolation {
                     code: E_STORE_CONTRACT_OR_ABI_MISMATCH,
-                    message: "certified spec_id disagrees with AdmissionCapability identities.spec_id"
-                        .to_string(),
+                    message:
+                        "certified spec_id disagrees with AdmissionCapability identities.spec_id"
+                            .to_string(),
                 });
             }
         }
@@ -1871,14 +1738,7 @@ impl AdmissionReceipt {
         }
 
         let proven_stack_bytes = eval_bound_at_domain_min(&proven_stack_bound)?;
-        if proven_stack_bytes == 0 || proven_stack_bytes == u64::MAX {
-            return Err(CoreError::AdmissionViolation {
-                code: E_STORE_ZERO_PEAK_STACK_FN,
-                message: format!(
-                    "proven_stack_bound evaluated to invalid peak stack {proven_stack_bytes}"
-                ),
-            });
-        }
+        require_finite_nonzero_stack(proven_stack_bytes, "proven_stack_bound")?;
         if callee_binding.peak_stack_fn().peak_stack_bytes() != proven_stack_bytes {
             return Err(CoreError::AdmissionViolation {
                 code: E_STORE_ZERO_PEAK_STACK_FN,
@@ -2248,33 +2108,42 @@ impl SlotSelectionPolicy {
             }
         }
 
-        if let Some(req_leak) = required_leakage_policy {
-            match &slot.established_properties().leakage {
-                Some(ev) if ev.policy == *req_leak => {}
-                Some(ev) => {
-                    return Err(EligibilityRejection::new(
-                        E_STORE_LEAKAGE_POLICY_UNMET,
-                        format!(
-                            "slot leakage policy `{}` != required `{}`",
-                            ev.policy.as_str(),
-                            req_leak.as_str()
-                        ),
-                    ));
-                }
-                None => {
-                    return Err(EligibilityRejection::new(
-                        E_STORE_LEAKAGE_POLICY_UNMET,
-                        format!(
-                            "slot lacks required leakage policy `{}`",
-                            req_leak.as_str()
-                        ),
-                    ));
-                }
-            }
-        }
+        require_slot_leakage_policy(slot, *required_leakage_policy, "policy")?;
 
         Ok(())
     }
+}
+
+pub(crate) fn require_slot_leakage_policy(
+    slot: &VerifiedImplSlot,
+    required: Option<LeakagePolicyKind>,
+    context: &str,
+) -> Result<(), EligibilityRejection> {
+    if let Some(req_leak) = required {
+        match &slot.established_properties().leakage {
+            Some(ev) if ev.policy == req_leak => {}
+            Some(ev) => {
+                return Err(EligibilityRejection::new(
+                    E_STORE_LEAKAGE_POLICY_UNMET,
+                    format!(
+                        "slot leakage policy `{}` != required {context} `{}`",
+                        ev.policy.as_str(),
+                        req_leak.as_str()
+                    ),
+                ));
+            }
+            None => {
+                return Err(EligibilityRejection::new(
+                    E_STORE_LEAKAGE_POLICY_UNMET,
+                    format!(
+                        "slot lacks required {context} leakage policy `{}`",
+                        req_leak.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn effective_comparison_points(
@@ -3009,32 +2878,10 @@ impl SlotTablePort for InMemorySlotTable {
                 })
             }
             Some((basis, installed_receipt)) => {
-                let new_artifact = slot.artifact_blake3().clone();
-                let new_artifact_len = slot.artifact_bytes().len();
-                let step_min = slot.proven_step_bound_at_min();
-                let stack = slot.proven_stack_bytes();
+                let summary = InstalledSlotSummary::from_slot(&slot);
                 let prev = self.slots.insert(abi_id.clone(), slot);
-                self.receipts
-                    .insert(abi_id.clone(), installed_receipt.clone());
-                match prev {
-                    None => Ok(SwapOutcome::InstalledInitial {
-                        abi_id,
-                        artifact_blake3: new_artifact,
-                        artifact_len: new_artifact_len,
-                        proven_step_bound_at_min: step_min,
-                        proven_stack_bytes: stack,
-                        installed_receipt: Box::new(installed_receipt),
-                    }),
-                    Some(previous) => Ok(SwapOutcome::HotSwapped {
-                        abi_id,
-                        previous_artifact: previous.artifact_blake3().clone(),
-                        previous_artifact_len: previous.artifact_bytes().len(),
-                        new_artifact,
-                        new_artifact_len,
-                        basis,
-                        installed_receipt: Box::new(installed_receipt),
-                    }),
-                }
+                self.receipts.insert(abi_id, installed_receipt.clone());
+                Ok(summary.into_swap_outcome(prev, basis, installed_receipt))
             }
         }
     }
@@ -3051,25 +2898,46 @@ impl SlotTablePort for InMemorySlotTable {
 /// Closed enumeration of fail-closed rejection reasons during sync / admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncRejectionReason {
-    AuthorLimitExceeded { max_authors: usize },
-    DocLimitExceeded { max_docs: usize },
+    AuthorLimitExceeded {
+        max_authors: usize,
+    },
+    DocLimitExceeded {
+        max_docs: usize,
+    },
     KeyKindMismatch,
     KeyAbiMismatch,
-    ClaimedSizeExceedsCap { claimed: u64, max: usize },
+    ClaimedSizeExceedsCap {
+        claimed: u64,
+        max: usize,
+    },
     BlobFetchFailed(String),
-    BlobIntegrityMismatch { expected: String, actual: String },
+    BlobIntegrityMismatch {
+        expected: String,
+        actual: String,
+    },
     BundleValidationFailed(String),
     BundleAbiMismatch,
     BundleArtifactKeyMismatch,
-    ResearchEvidenceOnly { code: String, reason: String },
-    VerifierRejected { code: String, reason: String },
-    ReceiptBindingMismatch { field: &'static str },
+    ResearchEvidenceOnly {
+        code: String,
+        reason: String,
+    },
+    VerifierRejected {
+        code: String,
+        reason: String,
+    },
+    ReceiptBindingMismatch {
+        field: &'static str,
+    },
     ClaimBelowProven {
         field: &'static str,
         claimed: u64,
         proven: u64,
     },
-    ExecFnMismatch { exec_fn: String, model: String },
+    ExecFnMismatch {
+        exec_fn: String,
+        model: String,
+    },
     ZeroPeakStackFn,
     ModelOnlyRejected,
     IncompatibleTransitiveDependency(String),
@@ -3260,19 +3128,7 @@ impl WorldStoreSyncEngine {
         if !self.subscribed_abis.contains(bundle.abi_id()) {
             return Err(SyncRejectionReason::BundleAbiMismatch);
         }
-        let receipt = match verifier.verify_bundle(&bundle) {
-            AdmissionVerdict::Verified(r) => *r,
-            AdmissionVerdict::ResearchOnly {
-                code,
-                reason,
-                evidence: _,
-            } => {
-                return Err(SyncRejectionReason::ResearchEvidenceOnly { code, reason });
-            }
-            AdmissionVerdict::Rejected { code, reason } => {
-                return Err(SyncRejectionReason::VerifierRejected { code, reason });
-            }
-        };
+        let receipt = extract_verified_receipt(verifier.verify_bundle(&bundle))?;
         self.admit_verified_receipt(bundle, receipt, slots)
     }
 
@@ -3372,24 +3228,102 @@ impl WorldStoreSyncEngine {
             return Err(SyncRejectionReason::BundleArtifactKeyMismatch);
         }
 
-        let receipt = match verifier.verify_bundle(&bundle) {
-            AdmissionVerdict::Verified(r) => *r,
-            AdmissionVerdict::ResearchOnly {
-                code,
-                reason,
-                evidence: _,
-            } => {
-                return Err(SyncRejectionReason::ResearchEvidenceOnly { code, reason });
-            }
-            AdmissionVerdict::Rejected { code, reason } => {
-                return Err(SyncRejectionReason::VerifierRejected { code, reason });
-            }
-        };
+        let receipt = extract_verified_receipt(verifier.verify_bundle(&bundle))?;
 
         let verified_slot = VerifiedImplSlot::admit(bundle, receipt, None)?;
         slots.install_or_swap(verified_slot).map_err(|e| match e {
             CoreError::EligibilityRejected(rej) => SyncRejectionReason::IneligibleCandidate(rej),
             other => SyncRejectionReason::SlotPersistenceFailed(other.to_string()),
         })
+    }
+}
+
+pub(crate) fn check_core_bundle_max_bytes(len: usize) -> Result<(), CoreError> {
+    if len > MAX_BUNDLE_BYTES {
+        return Err(CoreError::BundleTooLarge {
+            actual: len,
+            max: MAX_BUNDLE_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn require_finite_nonzero_stack(bytes: u64, context: &str) -> Result<(), CoreError> {
+    if bytes == 0 || bytes == u64::MAX {
+        return Err(CoreError::AdmissionViolation {
+            code: E_STORE_ZERO_PEAK_STACK_FN,
+            message: format!("{context} must be finite and non-zero, got {bytes}"),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn extract_verified_receipt(
+    verdict: AdmissionVerdict,
+) -> Result<AdmissionReceipt, SyncRejectionReason> {
+    match verdict {
+        AdmissionVerdict::Verified(r) => Ok(*r),
+        AdmissionVerdict::ResearchOnly {
+            code,
+            reason,
+            evidence: _,
+        } => Err(SyncRejectionReason::ResearchEvidenceOnly { code, reason }),
+        AdmissionVerdict::Rejected { code, reason } => {
+            Err(SyncRejectionReason::VerifierRejected { code, reason })
+        }
+    }
+}
+
+pub(crate) struct InstalledSlotSummary {
+    abi_id: AbiId,
+    artifact_blake3: Blake3Hex32,
+    artifact_len: usize,
+    proven_step_bound_at_min: u64,
+    proven_stack_bytes: u64,
+}
+
+impl InstalledSlotSummary {
+    pub(crate) fn from_slot(slot: &VerifiedImplSlot) -> Self {
+        Self {
+            abi_id: slot.abi_id().clone(),
+            artifact_blake3: slot.artifact_blake3().clone(),
+            artifact_len: slot.artifact_bytes().len(),
+            proven_step_bound_at_min: slot.proven_step_bound_at_min(),
+            proven_stack_bytes: slot.proven_stack_bytes(),
+        }
+    }
+
+    pub(crate) fn into_swap_outcome(
+        self,
+        prev: Option<VerifiedImplSlot>,
+        basis: SelectionBasis,
+        installed_receipt: InstalledSlotReceipt,
+    ) -> SwapOutcome {
+        let Self {
+            abi_id,
+            artifact_blake3,
+            artifact_len,
+            proven_step_bound_at_min,
+            proven_stack_bytes,
+        } = self;
+        match prev {
+            None => SwapOutcome::InstalledInitial {
+                abi_id,
+                artifact_blake3,
+                artifact_len,
+                proven_step_bound_at_min,
+                proven_stack_bytes,
+                installed_receipt: Box::new(installed_receipt),
+            },
+            Some(previous) => SwapOutcome::HotSwapped {
+                abi_id,
+                previous_artifact: previous.artifact_blake3().clone(),
+                previous_artifact_len: previous.artifact_bytes().len(),
+                new_artifact: artifact_blake3,
+                new_artifact_len: artifact_len,
+                basis,
+                installed_receipt: Box::new(installed_receipt),
+            },
+        }
     }
 }
