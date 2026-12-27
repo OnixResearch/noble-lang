@@ -31,6 +31,8 @@ pub const MIN_VERIFIED_CORES_COUNT: u64 = 7;
 pub const MIN_VERIFIED_SSA_AST_COUNT: u64 = 145;
 pub const MIN_VERIFIED_VERIFY_CORE_COUNT: u64 = 1430;
 pub const MIN_VERIFIED_VERIFY_CORE_OS_PORT_COUNT: u64 = 1432;
+pub const MIN_VERIFIED_PCC_COUNT: u64 = 880;
+pub const MIN_VERIFIED_WITNESS_CHECK_COUNT: u64 = 225;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
 /// vstd/builtin libraries, macro shared objects, and pinned Rust 1.95.0 compiler closure.
@@ -8778,19 +8780,20 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
 
     // Multi-crate Verus verification: ALSO run the exact same pinned `verus --no-cheating`
     // closure + static anti-cheat scan on `crates/noble-verified-cores`, `crates/noble-ssa-ast`,
-    // and `crates/noble-verify-core` (both default & `audited-os-exec-port`).
+    // `crates/noble-verify-core` (default & `audited-os-exec-port`), `crates/noble-pcc`, and
+    // `crates/noble-witness-check` (100% of all 6 TCB crates!).
     let verified_cores_count =
         verify_noble_verified_cores_crate(&opts.repo_root, &active_verus_bin, opts.allow_unpinned)?;
     let dependent_counts =
         verify_dependent_tcb_verus_crates(&opts.repo_root, &active_verus_bin, opts.allow_unpinned)?;
 
     let vc_suffix = match (verified_cores_count, dependent_counts) {
-        (Some(n), Some((ssa_n, vc_n, vc_os_n))) => format!(
-            " + noble-verified-cores ({n} verified, 0 errors) + noble-ssa-ast ({ssa_n} verified, 0 errors) + noble-verify-core ({vc_n}/{vc_os_n} verified, 0 errors)"
+        (Some(n), Some((ssa_n, vc_n, vc_os_n, pcc_n, wc_n))) => format!(
+            " + noble-verified-cores ({n} verified, 0 errors) + noble-ssa-ast ({ssa_n} verified, 0 errors) + noble-verify-core ({vc_n}/{vc_os_n} verified, 0 errors) + noble-pcc ({pcc_n} verified, 0 errors) + noble-witness-check ({wc_n} verified, 0 errors)"
         ),
         (Some(n), None) => format!(" + noble-verified-cores ({n} verified, 0 errors)"),
-        (None, Some((ssa_n, vc_n, vc_os_n))) => format!(
-            " + noble-ssa-ast ({ssa_n} verified, 0 errors) + noble-verify-core ({vc_n}/{vc_os_n} verified, 0 errors)"
+        (None, Some((ssa_n, vc_n, vc_os_n, pcc_n, wc_n))) => format!(
+            " + noble-ssa-ast ({ssa_n} verified, 0 errors) + noble-verify-core ({vc_n}/{vc_os_n} verified, 0 errors) + noble-pcc ({pcc_n} verified, 0 errors) + noble-witness-check ({wc_n} verified, 0 errors)"
         ),
         (None, None) => String::new(),
     };
@@ -8908,6 +8911,7 @@ fn verify_noble_verified_cores_crate(
             .env("HOME", out_dir)
             .env("TMPDIR", out_dir);
     }
+    cmd.env("CARGO_PKG_VERSION", "0.1.0");
     let verus_output = cmd
         .args([
             "--no-cheating",
@@ -9071,6 +9075,58 @@ fn audit_verus_crate_sources(repo_root: &Path, crate_dir_name: &str) -> Result<P
     Ok(lib_rs)
 }
 
+fn load_verifier_pin_env(repo_root: &Path) -> Result<Vec<(String, String)>, String> {
+    let pins_path = repo_root.join("pins").join("verifier-toolchain.json");
+    let raw = fs::read_to_string(&pins_path)
+        .map_err(|e| format!("failed reading {}: {e}", pins_path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid JSON in {}: {e}", pins_path.display()))?;
+    let def = val
+        .get("default_lean_bin")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "verifier-toolchain.json missing default_lean_bin".to_string())?;
+    let pfx = val
+        .get("nix_store_prefix")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "verifier-toolchain.json missing nix_store_prefix".to_string())?;
+    let bins = val
+        .get("binaries")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "verifier-toolchain.json missing binaries".to_string())?;
+    let mut envs = vec![
+        ("NOBLE_PIN_DEFAULT_LEAN_BIN".to_string(), def.to_string()),
+        (
+            "NOBLE_PIN_LEAN_435_STORE_PREFIX".to_string(),
+            pfx.to_string(),
+        ),
+    ];
+    for (k, cp) in [
+        ("lean", "LEAN_435_BINARY"),
+        ("libleanshared", "LIBLEANSHARED_435"),
+        ("libInit_shared", "LIBINIT_SHARED_435"),
+        ("leanexport", "LEANEXPORT_435"),
+        ("nanoda_bin", "NANODA_435"),
+        ("con_ron", "CON_RON_435"),
+        ("leanchecker_paranoid", "LEANCHECKER_PARANOID_435"),
+    ] {
+        let entry = bins
+            .get(k)
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("verifier-toolchain.json missing binaries.{k}"))?;
+        let b3 = entry
+            .get("blake3")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("verifier-toolchain.json missing binaries.{k}.blake3"))?;
+        let s2 = entry
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("verifier-toolchain.json missing binaries.{k}.sha256"))?;
+        envs.push((format!("NOBLE_PIN_{cp}_BLAKE3"), b3.to_string()));
+        envs.push((format!("NOBLE_PIN_{cp}_SHA256"), s2.to_string()));
+    }
+    Ok(envs)
+}
+
 fn run_pinned_verus_crate(
     label: &str,
     crate_name: &str,
@@ -9079,6 +9135,7 @@ fn run_pinned_verus_crate(
     allow_unpinned: bool,
     out_dir: &Path,
     extra_args: &[String],
+    extra_env: &[(String, String)],
     min_verified: u64,
 ) -> Result<u64, String> {
     let mut cmd = Command::new(active_verus_bin);
@@ -9092,6 +9149,10 @@ fn run_pinned_verus_crate(
             .env("VERUS_Z3_PATH", format!("{PINNED_VERUS_LIBEXEC}/z3"))
             .env("HOME", out_dir)
             .env("TMPDIR", out_dir);
+    }
+    cmd.env("CARGO_PKG_VERSION", "0.1.0");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
     }
     cmd.args([
         "--no-cheating",
@@ -9191,12 +9252,13 @@ fn run_pinned_verus_crate(
 }
 
 /// Compositional multi-crate Verus verification (`--export` / `--import`) for
-/// `noble-pcc-elf-core` -> `noble-ssa-ast` & `noble-verify-core` (default + `audited-os-exec-port`).
+/// `noble-pcc-elf-core` -> `noble-ssa-ast` & `noble-verify-core` (default + `audited-os-exec-port`)
+/// -> `noble-pcc` -> `noble-witness-check`.
 fn verify_dependent_tcb_verus_crates(
     repo_root: &Path,
     active_verus_bin: &Path,
     allow_unpinned: bool,
-) -> Result<Option<(u64, u64, u64)>, String> {
+) -> Result<Option<(u64, u64, u64, u64, u64)>, String> {
     let elf_lib_rs = normalize_path(
         &repo_root
             .join("crates")
@@ -9214,20 +9276,38 @@ fn verify_dependent_tcb_verus_crates(
         .join("noble-verify-core")
         .join("src")
         .join("lib.rs");
-    if !elf_lib_rs.is_file() || !ssa_lib_rs.is_file() || !vc_lib_rs.is_file() {
+    let pcc_lib_rs = repo_root
+        .join("crates")
+        .join("noble-pcc")
+        .join("src")
+        .join("lib.rs");
+    let wc_lib_rs = repo_root
+        .join("crates")
+        .join("noble-witness-check")
+        .join("src")
+        .join("lib.rs");
+    if !elf_lib_rs.is_file()
+        || !ssa_lib_rs.is_file()
+        || !vc_lib_rs.is_file()
+        || !pcc_lib_rs.is_file()
+        || !wc_lib_rs.is_file()
+    {
         if allow_unpinned {
             return Ok(None);
         }
         return Err(
-            "ERROR: missing noble-pcc-elf-core / noble-ssa-ast / noble-verify-core crate root"
+            "ERROR: missing noble-pcc-elf-core / noble-ssa-ast / noble-verify-core / noble-pcc / noble-witness-check crate root"
                 .to_string(),
         );
     }
     let ssa_lib_rs = audit_verus_crate_sources(repo_root, "noble-ssa-ast")?;
     let vc_lib_rs = audit_verus_crate_sources(repo_root, "noble-verify-core")?;
+    let pcc_lib_rs = audit_verus_crate_sources(repo_root, "noble-pcc")?;
+    let wc_lib_rs = audit_verus_crate_sources(repo_root, "noble-witness-check")?;
 
     let out_guard = util::TempDirGuard::new("noble-verus-dep-tcb")?;
     let out_dir = out_guard.path();
+    let pin_env = load_verifier_pin_env(repo_root)?;
     let elf_vir = out_dir.join("noble_pcc_elf_core.vir");
     let elf_rlib = out_dir.join("libnoble_pcc_elf_core.rlib");
 
@@ -9245,11 +9325,13 @@ fn verify_dependent_tcb_verus_crates(
             "-o".to_string(),
             elf_rlib.display().to_string(),
         ],
+        &[],
         12100,
     )?;
 
     let import_elf = format!("noble_pcc_elf_core={}", elf_vir.display());
     let extern_elf = format!("noble_pcc_elf_core={}", elf_rlib.display());
+    let dep_search = format!("dependency={}", out_dir.display());
 
     // 2. Verify 100% of noble-ssa-ast importing noble_pcc_elf_core
     let ssa_vir = out_dir.join("noble_ssa_ast.vir");
@@ -9271,6 +9353,7 @@ fn verify_dependent_tcb_verus_crates(
             "-o".to_string(),
             ssa_rlib.display().to_string(),
         ],
+        &[],
         MIN_VERIFIED_SSA_AST_COUNT,
     )?;
 
@@ -9294,6 +9377,7 @@ fn verify_dependent_tcb_verus_crates(
             "-o".to_string(),
             vc_rlib.display().to_string(),
         ],
+        &[],
         MIN_VERIFIED_VERIFY_CORE_COUNT,
     )?;
 
@@ -9307,18 +9391,101 @@ fn verify_dependent_tcb_verus_crates(
         out_dir,
         &[
             "--import".to_string(),
-            import_elf,
+            import_elf.clone(),
             "--extern".to_string(),
-            extern_elf,
+            extern_elf.clone(),
             "--cfg".to_string(),
             "feature=\"audited-os-exec-port\"".to_string(),
             "--out-dir".to_string(),
             out_dir.display().to_string(),
         ],
+        &[],
         MIN_VERIFIED_VERIFY_CORE_OS_PORT_COUNT,
     )?;
 
-    Ok(Some((ssa_verified, vc_verified, vc_os_verified)))
+    let import_ssa = format!("noble_ssa_ast={}", ssa_vir.display());
+    let extern_ssa = format!("noble_ssa_ast={}", ssa_rlib.display());
+    let import_vc = format!("noble_verify_core={}", vc_vir.display());
+    let extern_vc = format!("noble_verify_core={}", vc_rlib.display());
+
+    // 5. Verify 100% of noble-pcc importing elf-core + ssa-ast + verify-core
+    let pcc_vir = out_dir.join("noble_pcc.vir");
+    let pcc_rlib = out_dir.join("libnoble_pcc.rlib");
+    let pcc_verified = run_pinned_verus_crate(
+        "noble-pcc",
+        "noble_pcc",
+        &pcc_lib_rs,
+        active_verus_bin,
+        allow_unpinned,
+        out_dir,
+        &[
+            "-L".to_string(),
+            dep_search.clone(),
+            "--import".to_string(),
+            import_elf.clone(),
+            "--extern".to_string(),
+            extern_elf.clone(),
+            "--import".to_string(),
+            import_ssa.clone(),
+            "--extern".to_string(),
+            extern_ssa.clone(),
+            "--import".to_string(),
+            import_vc.clone(),
+            "--extern".to_string(),
+            extern_vc.clone(),
+            format!("--export={}", pcc_vir.display()),
+            "--compile".to_string(),
+            "-o".to_string(),
+            pcc_rlib.display().to_string(),
+        ],
+        &pin_env,
+        MIN_VERIFIED_PCC_COUNT,
+    )?;
+
+    let import_pcc = format!("noble_pcc={}", pcc_vir.display());
+    let extern_pcc = format!("noble_pcc={}", pcc_rlib.display());
+
+    // 6. Verify 100% of noble-witness-check importing elf-core + ssa-ast + verify-core + pcc
+    let wc_verified = run_pinned_verus_crate(
+        "noble-witness-check",
+        "noble_witness_check",
+        &wc_lib_rs,
+        active_verus_bin,
+        allow_unpinned,
+        out_dir,
+        &[
+            "-L".to_string(),
+            dep_search,
+            "--import".to_string(),
+            import_elf,
+            "--extern".to_string(),
+            extern_elf,
+            "--import".to_string(),
+            import_ssa,
+            "--extern".to_string(),
+            extern_ssa,
+            "--import".to_string(),
+            import_vc,
+            "--extern".to_string(),
+            extern_vc,
+            "--import".to_string(),
+            import_pcc,
+            "--extern".to_string(),
+            extern_pcc,
+            "--out-dir".to_string(),
+            out_dir.display().to_string(),
+        ],
+        &pin_env,
+        MIN_VERIFIED_WITNESS_CHECK_COUNT,
+    )?;
+
+    Ok(Some((
+        ssa_verified,
+        vc_verified,
+        vc_os_verified,
+        pcc_verified,
+        wc_verified,
+    )))
 }
 
 #[cfg(test)]

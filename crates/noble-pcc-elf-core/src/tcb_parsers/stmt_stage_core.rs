@@ -4281,14 +4281,7 @@ pub fn parse_and_verify_base_olean_manifest_json(
     closure_tag: u8,
     expected_lean_sha: &[u8],
     expected_liblean_sha: &[u8],
-) -> Result<
-    (
-        VerifiedBaseOleanManifestWitness,
-        [(usize, usize); 16],
-        [(usize, usize); 16],
-    ),
-    StmtStageCoreError,
-> {
+) -> Result<(VerifiedBaseOleanManifestWitness, [(usize, usize); 16], [(usize, usize); 16]), StmtStageCoreError> {
     let expected_closure_bytes = closure_pinned_bytes_by_tag(closure_tag);
     let expected_closure_hex = encode_hex32_lower(&expected_closure_bytes);
     let expected_cache_key_raw = compute_base_olean_stage_cache_key_nostd(

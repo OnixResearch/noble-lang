@@ -15,6 +15,7 @@ pub(super) fn elf_err(code: &str, msg: impl Into<String>) -> PccElfError {
 
 pub mod elf_view;
 pub mod toolchain;
+pub mod verifier_pins;
 
 pub use elf_view::{
     extract_elf_dynamic_symbol_text_loader_view_only, extract_elf_symbol_text,

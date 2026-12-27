@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::admission_gate;
 use crate::hygiene::{
-    measure_tcb_integrity_metrics, measure_tcb_prod_loc_counts, measure_tools_and_workflow_counts,
+    measure_audited_os_syscall_shell_prod_loc, measure_tcb_integrity_metrics,
+    measure_tcb_prod_loc_counts, measure_tools_and_workflow_counts,
     measure_tracked_mjs_and_scripts,
 };
 use crate::util::{repo_root, run_capture};
@@ -137,6 +138,7 @@ fn target_priority(metric: &str) -> u32 {
 
 pub fn measure_live_metrics(root: &Path) -> Result<BTreeMap<String, usize>, String> {
     let (noble_pcc_prod_loc, unverified_tcb_prod_loc) = measure_tcb_prod_loc_counts(root)?;
+    let audited_os_syscall_shell_prod_loc = measure_audited_os_syscall_shell_prod_loc(root)?;
     let (noble_pcc_non_ws_bytes, unverified_tcb_non_ws_bytes, tcb_line_packing_violations, _) =
         measure_tcb_integrity_metrics(root)?;
     let (tools_dirs, tools_crate_manifests, workflows_ncl) =
@@ -197,6 +199,10 @@ pub fn measure_live_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Stri
     m.insert(
         "unverified_tcb_non_ws_bytes".to_string(),
         unverified_tcb_non_ws_bytes,
+    );
+    m.insert(
+        "audited_os_syscall_shell_prod_loc".to_string(),
+        audited_os_syscall_shell_prod_loc,
     );
     m.insert("compile_fail_proofs_min".to_string(), compile_fail_total);
     m.insert(

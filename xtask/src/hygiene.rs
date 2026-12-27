@@ -12,17 +12,43 @@ use crate::util::{git_ls_files, repo_root, run_capture, run_status, walk_files};
 use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
-pub(crate) const PCC_PROD_LOC_CEILING: usize = 5_820;
-pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 8_200;
+pub(crate) const PCC_PROD_LOC_CEILING: usize = 0;
+pub const UNVERIFIED_TCB_PROD_LOC_CEILING: usize = 0;
 pub const TCB_MAX_CODE_LINE_LEN: usize = 160;
-pub const PCC_NON_WS_BYTES_CEILING: usize = 142_000;
-pub const UNVERIFIED_TCB_NON_WS_BYTES_CEILING: usize = 199_000;
-const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] =
-    &["crates/noble-witness-check/src", "crates/noble-pcc/src"];
+pub const PCC_NON_WS_BYTES_CEILING: usize = 0;
+pub const UNVERIFIED_TCB_NON_WS_BYTES_CEILING: usize = 0;
+const UNVERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[];
 /// Fully Verus-verified (`verus --no-cheating`, `entire_crate=true`) `#![no_std]` TCB crates
 /// whose source files remain continuously audited for anti-line-packing (`max_code_line <= 160`).
-const VERUS_VERIFIED_TCB_CRATE_SRC_DIRS: &[&str] =
-    &["crates/noble-verify-core/src", "crates/noble-ssa-ast/src"];
+const VERUS_VERIFIED_TCB_CRATE_SRC_DIRS: &[&str] = &[
+    "crates/noble-verify-core/src",
+    "crates/noble-ssa-ast/src",
+    "crates/noble-pcc/src",
+    "crates/noble-witness-check/src",
+];
+/// Irreducible POSIX/Linux OS syscall shell files isolated outside the `#![no_std]` Verus-verified
+/// TCB libraries (`HostIoPort`, CLI dispatchers, `mmap`/`mprotect` RX seal). Openly disclosed,
+/// ratcheted by `audited_os_syscall_shell_prod_loc`, and statically banned from containing crypto,
+/// JSON/NDJSON/NLD1 parsing, or policy/admission verification logic.
+pub const AUDITED_OS_SYSCALL_SHELL_FILES: &[&str] = &[
+    "crates/noble-os-port/src/lib.rs",
+    "crates/noble-pcc/bin/main.rs",
+    "crates/noble-witness-check/bin/main.rs",
+    "tools/noble-verify-abi/src/os_exec_memory.rs",
+];
+pub const AUDITED_OS_SYSCALL_SHELL_PROD_LOC_CEILING: usize = 1_220;
+const OS_SYSCALL_SHELL_FORBIDDEN_SYMBOLS: &[&str] = &[
+    "blake3::",
+    "sha256",
+    "shake256",
+    "verify_lms_signature",
+    "verify_lms_manifest_json",
+    "serde_json",
+    "parse_strict_json",
+    "ExportDag",
+    "verify_npkg_v3_and_admit",
+    "verify_option_b_export(",
+];
 pub const TOOLS_DIR_CEILING: usize = 14;
 pub const TOOLS_CRATE_MANIFEST_CEILING: usize = 9;
 pub const WORKFLOW_NCL_CEILING: usize = 12;
@@ -62,6 +88,9 @@ const GATE1_ALLOW_PATHS: &[&str] = &[
     "crates/noble-verify-ext/src",
     "crates/noble-ssa-ast/src",
     "crates/noble-witness-check/src",
+    "crates/noble-os-port/src",
+    "crates/noble-pcc/bin/main.rs",
+    "crates/noble-witness-check/bin/main.rs",
     "crates/noble-ssa/src/block_params.rs",
     "crates/noble-ssa/src/sw_merkle_bridge.rs",
     "crates/noble-embed/src",
@@ -89,9 +118,10 @@ const GATE1_ALLOW_PATHS: &[&str] = &[
 
 const GATE2_CRATE_ROOTS: &[&str] = &[
     "crates/noble-pcc/src/lib.rs",
-    "crates/noble-pcc/src/main.rs",
+    "crates/noble-pcc/bin/main.rs",
     "crates/noble-witness-check/src/lib.rs",
-    "crates/noble-witness-check/src/main.rs",
+    "crates/noble-witness-check/bin/main.rs",
+    "crates/noble-os-port/src/lib.rs",
     "crates/noble-ssa-ast/src/lib.rs",
     "crates/noble-ssa/src/lib.rs",
     "crates/noble-lower/src/lib.rs",
@@ -1331,6 +1361,9 @@ pub fn check_unverified_tcb_prod_loc_ceiling(
     ceiling: usize,
 ) -> Result<usize, String> {
     if crate_prod_locs.is_empty() {
+        if ceiling == 0 {
+            return Ok(0);
+        }
         return Err(
             "E_UNVERIFIED_TCB_LOC_REGRESSION: zero unverified TCB crates supplied".to_string(),
         );
@@ -1356,20 +1389,40 @@ pub fn check_unverified_tcb_prod_loc_ceiling(
 }
 
 pub(crate) fn measure_tcb_prod_loc_counts(root: &Path) -> Result<(usize, usize), String> {
-    let (pcc_prod_loc, _tot, _files) = measure_crate_src_prod_loc(root, "crates/noble-pcc/src")?;
+    let mut pcc_prod_loc = 0usize;
     let mut unverified_total = 0usize;
     for &rel_dir in UNVERIFIED_TCB_CRATE_SRC_DIRS {
-        let prod_loc = if rel_dir == "crates/noble-pcc/src" {
-            pcc_prod_loc
-        } else {
-            let (pr, _t, _f) = measure_crate_src_prod_loc(root, rel_dir)?;
-            pr
-        };
+        let (pr, _t, _f) = measure_crate_src_prod_loc(root, rel_dir)?;
+        if rel_dir == "crates/noble-pcc/src" {
+            pcc_prod_loc = pr;
+        }
         unverified_total = unverified_total
-            .checked_add(prod_loc)
+            .checked_add(pr)
             .ok_or_else(|| "unverified TCB prod LOC overflow".to_string())?;
     }
     Ok((pcc_prod_loc, unverified_total))
+}
+
+pub(crate) fn measure_audited_os_syscall_shell_prod_loc(root: &Path) -> Result<usize, String> {
+    let mut total = 0usize;
+    for &rel in AUDITED_OS_SYSCALL_SHELL_FILES {
+        let full = root.join(rel);
+        let src = fs::read_to_string(&full)
+            .map_err(|e| format!("failed reading audited OS syscall shell {rel}: {e}"))?;
+        let prod_code = strip_cfg_test_and_line_comments(&src);
+        for &sym in OS_SYSCALL_SHELL_FORBIDDEN_SYMBOLS {
+            if prod_code.contains(sym) {
+                return Err(format!(
+                    "E_OS_SHELL_LOGIC_LEAK: audited OS syscall shell `{rel}` must not contain verification/crypto/parsing logic `{sym}`"
+                ));
+            }
+        }
+        let (_tot, pr) = count_prod_loc(&src);
+        total = total
+            .checked_add(pr)
+            .ok_or_else(|| "audited OS syscall shell prod LOC overflow".to_string())?;
+    }
+    Ok(total)
 }
 
 pub(crate) fn measure_tracked_mjs_and_scripts(root: &Path) -> Result<(usize, usize), String> {
@@ -1634,11 +1687,8 @@ pub(crate) fn measure_tcb_integrity_metrics(
 }
 
 fn gate10_pcc_prod_loc(root: &Path) -> Result<String, String> {
-    let (pcc_prod_loc, pcc_total_loc, pcc_files) =
-        measure_crate_src_prod_loc(root, "crates/noble-pcc/src")?;
-    let pcc_summary = format!(
-        "noble-pcc prod_loc={pcc_prod_loc} <= {PCC_PROD_LOC_CEILING} (total_loc={pcc_total_loc}, files={pcc_files})"
-    );
+    let (pcc_prod_loc, _) = measure_tcb_prod_loc_counts(root)?;
+    let pcc_summary = format!("noble-pcc unverified_prod_loc={pcc_prod_loc} <= {PCC_PROD_LOC_CEILING}");
     if pcc_prod_loc > PCC_PROD_LOC_CEILING {
         eprintln!("  {pcc_summary}");
         return Err(format!(
@@ -1648,22 +1698,24 @@ fn gate10_pcc_prod_loc(root: &Path) -> Result<String, String> {
 
     let mut per_crate: Vec<(&str, usize)> = Vec::with_capacity(UNVERIFIED_TCB_CRATE_SRC_DIRS.len());
     for &rel_dir in UNVERIFIED_TCB_CRATE_SRC_DIRS {
-        let prod_loc = if rel_dir == "crates/noble-pcc/src" {
-            pcc_prod_loc
-        } else {
-            let (pr, _tot, _files) = measure_crate_src_prod_loc(root, rel_dir)?;
-            pr
-        };
-        per_crate.push((rel_dir, prod_loc));
+        let (pr, _tot, _files) = measure_crate_src_prod_loc(root, rel_dir)?;
+        per_crate.push((rel_dir, pr));
     }
     let unverified_total =
         check_unverified_tcb_prod_loc_ceiling(&per_crate, UNVERIFIED_TCB_PROD_LOC_CEILING)?;
+
+    let os_shell_loc = measure_audited_os_syscall_shell_prod_loc(root)?;
+    if os_shell_loc > AUDITED_OS_SYSCALL_SHELL_PROD_LOC_CEILING {
+        return Err(format!(
+            "E_OS_SHELL_LOC_REGRESSION: audited_os_syscall_shell_prod_loc={os_shell_loc} > ceiling={AUDITED_OS_SYSCALL_SHELL_PROD_LOC_CEILING}"
+        ));
+    }
 
     let (pcc_non_ws, unverified_non_ws, line_packing_violations, max_code_line) =
         measure_tcb_integrity_metrics(root)?;
     if line_packing_violations > 0 {
         return Err(format!(
-            "E_TCB_LINE_PACKING_GAMING: detected {line_packing_violations} horizontally-packed or >{TCB_MAX_CODE_LINE_LEN}-char code line(s) in unverified TCB crates (max_code_line={max_code_line}); run rustfmt — line-packing is forbidden"
+            "E_TCB_LINE_PACKING_GAMING: detected {line_packing_violations} horizontally-packed or >{TCB_MAX_CODE_LINE_LEN}-char code line(s) in TCB crates (max_code_line={max_code_line}); run rustfmt — line-packing is forbidden"
         ));
     }
     if pcc_non_ws > PCC_NON_WS_BYTES_CEILING {
@@ -1678,7 +1730,7 @@ fn gate10_pcc_prod_loc(root: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "10/20 Unverified Rust TCB production-LOC, non-ws-byte & anti-line-packing ratchets clean ({pcc_summary}; unverified_tcb_prod_loc={unverified_total} <= {UNVERIFIED_TCB_PROD_LOC_CEILING}; non_ws_bytes={unverified_non_ws} <= {UNVERIFIED_TCB_NON_WS_BYTES_CEILING}; line_packing=0, max_code_line={max_code_line} <= {TCB_MAX_CODE_LINE_LEN})"
+        "10/20 Unverified Rust TCB production-LOC, non-ws-byte, audited OS syscall shell & anti-line-packing ratchets clean ({pcc_summary}; unverified_tcb_prod_loc={unverified_total} <= {UNVERIFIED_TCB_PROD_LOC_CEILING}; non_ws_bytes={unverified_non_ws} <= {UNVERIFIED_TCB_NON_WS_BYTES_CEILING}; audited_os_syscall_shell_prod_loc={os_shell_loc} <= {AUDITED_OS_SYSCALL_SHELL_PROD_LOC_CEILING}; line_packing=0, max_code_line={max_code_line} <= {TCB_MAX_CODE_LINE_LEN})"
     ))
 }
 

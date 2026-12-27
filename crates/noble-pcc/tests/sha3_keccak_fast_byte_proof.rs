@@ -483,7 +483,7 @@ fn sha3_keccak_fast_pinned_toolchain_and_boundary_ledger_verify() {
             "manifest_blake3": proven.manifest_blake3,
         },
         "permitted_axioms": permitted_axioms.iter().map(|a| serde_json::json!({
-            "axiom": a.axiom,
+            "axiom": a.axiom_name,
             "merkle_pin_blake3": a.merkle_pin_blake3,
         })).collect::<Vec<_>>(),
         "declared_axioms": declared_axioms,

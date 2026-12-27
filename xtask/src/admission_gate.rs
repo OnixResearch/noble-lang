@@ -563,7 +563,7 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
     TypeTripwire {
         file: "crates/noble-pcc/src/release/base_olean_stage.rs",
         item: "pub struct VerifiedBaseOleanStage",
-        must_contain: &["staged_dir: EphemeralPrivateDir,"],
+        must_contain: &["staged_dir: String,"],
         must_not_contain: &["pub "],
         why: "VerifiedBaseOleanStage must keep private fields so external callers cannot forge staged base .olean closures",
     },

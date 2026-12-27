@@ -14,7 +14,7 @@ use noble_verify_core::{
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-include!(concat!(env!("OUT_DIR"), "/verifier_pins.rs"));
+pub use super::verifier_pins::*;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const PFX: &'static str = PINNED_LEAN_435_STORE_PREFIX;

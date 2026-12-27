@@ -7379,9 +7379,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_dag_core.rs"
     },
     "lib::tcb_parsers::option_b_dag_core::NOSTD_PINNED_PERMITTED_AXIOM_PINS": {
-      "attributes": [],
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
       "declaration": "pub const NOSTD_PINNED_PERMITTED_AXIOM_PINS: [(&'static str, &'static str); 3] = [ ( \"propext\", \"058ed42bc1c2439945697caed0a1d80585771f64ffaf84e93b7e971ff334f97a\", ), ( \"Classical.choice\", \"33f85606a192824cba6fbde975f0d53a9f4641e51331fe90d80fb2fd37b65b52\", ), ( \"Quot.sound\", \"a61d69833baf16308cb4655d5ee1ab263ffe73bd63f850f5f329e7b940ddd651\", ), ];",
-      "sha256": "3b0264d62b24cfa43caa4dff76773869b004f5c7305b3e425e2dfc2bbd93f390",
+      "sha256": "cb5aba2874c0f181c51c46ac4847bdf3cf76277889184e0a1e3c8e69d1db2d72",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/option_b_dag_core.rs"
     },
     "lib::tcb_parsers::option_b_dag_core::OPTB_BASE_DECL_DIGEST_DOMAIN": {
@@ -8288,8 +8290,32 @@
     },
     "lib::tcb_parsers::pcc_elf_cli_core::CLI_LEGACY_BOOL_KEYS": {
       "attributes": [],
-      "declaration": "pub const CLI_LEGACY_BOOL_KEYS: [&[&str]; 3] = [ &[\"certified\"], &[\"passed\", \"admitted\"], &[PCC_CLI_STATUS_VERIFIED], ];",
-      "sha256": "9c19371dc8156c2a0b321d38b91073e199b9435131aa814e5fbf7e244ca7a816",
+      "declaration": "pub const CLI_LEGACY_BOOL_KEYS: [&[&str]; 3] = [ &CLI_LEGACY_BOOL_KEYS_0, &CLI_LEGACY_BOOL_KEYS_1, &CLI_LEGACY_BOOL_KEYS_2, ];",
+      "sha256": "3f6c127c5be8a16fca6f3b5f1eead9e5a2867825e5e58f6701d163f9e0035865",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_elf_cli_core.rs"
+    },
+    "lib::tcb_parsers::pcc_elf_cli_core::CLI_LEGACY_BOOL_KEYS_0": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CLI_LEGACY_BOOL_KEYS_0: [&'static str; 1] = [\"certified\"];",
+      "sha256": "dcddc68ab534559e3ca8ed3470d672d8a883b00f8097554cc490a3b59b9c28bf",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_elf_cli_core.rs"
+    },
+    "lib::tcb_parsers::pcc_elf_cli_core::CLI_LEGACY_BOOL_KEYS_1": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CLI_LEGACY_BOOL_KEYS_1: [&'static str; 2] = [\"passed\", \"admitted\"];",
+      "sha256": "3f4b29d2f0318c0fb1c6a6516222b3029d0f7eb14c339f81fdbad19c042d08d9",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_elf_cli_core.rs"
+    },
+    "lib::tcb_parsers::pcc_elf_cli_core::CLI_LEGACY_BOOL_KEYS_2": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const CLI_LEGACY_BOOL_KEYS_2: [&'static str; 1] = [PCC_CLI_STATUS_VERIFIED];",
+      "sha256": "f26c147965110de500479aca7762cfe48982ebd196fdc5bb518e51d707fe36da",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_elf_cli_core.rs"
     },
     "lib::tcb_parsers::pcc_elf_cli_core::CLI_LMS_APPROVAL_PIN_NAMES": {
@@ -8597,9 +8623,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_elf_cli_core.rs"
     },
     "lib::tcb_parsers::pcc_elf_cli_core::OPTB_BASE_CLOSURE_DOMAIN": {
-      "attributes": [],
-      "declaration": "pub const OPTB_BASE_CLOSURE_DOMAIN: &str = \"noble-pcc-optb-base-closure/v2\";",
-      "sha256": "8787f7aeba4332f57430d0ac99607131ebab281abe538c8d168689356e76b13b",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_BASE_CLOSURE_DOMAIN: &'static str = \"noble-pcc-optb-base-closure/v2\";",
+      "sha256": "6aae2ddbdf63c82dd7446a8baad34367f51b420efb220c11ed537d7f4fcb9534",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_elf_cli_core.rs"
     },
     "lib::tcb_parsers::pcc_elf_cli_core::OPTB_BINDING_DEF_ABI_ID_STR": {
@@ -8663,9 +8691,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_elf_cli_core.rs"
     },
     "lib::tcb_parsers::pcc_elf_cli_core::OPTB_CON_RON_VERIFIED_ARGS": {
-      "attributes": [],
-      "declaration": "pub const OPTB_CON_RON_VERIFIED_ARGS: [&str; 2] = [\"--verified\", \"--jobs=1\"];",
-      "sha256": "90a44658bef8fb39bd8138fc700cc66cddea9ad10fcb574736afcfcdbe2b5593",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_CON_RON_VERIFIED_ARGS: [&'static str; 2] = [\"--verified\", \"--jobs=1\"];",
+      "sha256": "c344a78b63251866c135de25b31be7a56ada7e3d6fa5a486f82bbdb0b685fa9b",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_elf_cli_core.rs"
     },
     "lib::tcb_parsers::pcc_elf_cli_core::OPTB_DEFAULT_CAPS": {
@@ -8733,9 +8763,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_elf_cli_core.rs"
     },
     "lib::tcb_parsers::pcc_elf_cli_core::OPTB_NBD_CLOSURE_ID": {
-      "attributes": [],
-      "declaration": "pub const OPTB_NBD_CLOSURE_ID: &str = \"compiled-in-noble-base-defs/v1\";",
-      "sha256": "4afee8571855dd4bd06ae7a5344bec7c219d26b7d91cd667a55219ca3b1ec5dd",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_NBD_CLOSURE_ID: &'static str = \"compiled-in-noble-base-defs/v1\";",
+      "sha256": "b71425fc4a3731cc4b5548205b765f73348152c7e4f9242d8b3a91229b9e8a2d",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_elf_cli_core.rs"
     },
     "lib::tcb_parsers::pcc_elf_cli_core::OPTB_PARANOID_CLI_ARGS": {
@@ -8827,9 +8859,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_elf_cli_core.rs"
     },
     "lib::tcb_parsers::pcc_elf_cli_core::OPTB_SW_CLOSURE_ID": {
-      "attributes": [],
-      "declaration": "pub const OPTB_SW_CLOSURE_ID: &str = \"compiled-in-store-world/v2\";",
-      "sha256": "496cb5f86cbabaec0de75a4f10167283686fd0d3a9d6b6b2eb8dbe109e1717c7",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_SW_CLOSURE_ID: &'static str = \"compiled-in-store-world/v2\";",
+      "sha256": "d4671e4d4982425087f3089ee03f0a17ccc5462912a83863273058e032d6f468",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/pcc_elf_cli_core.rs"
     },
     "lib::tcb_parsers::pcc_elf_cli_core::OPTB_SW_EVAL_PROG": {
@@ -11447,9 +11481,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs"
     },
     "lib::tcb_parsers::sandbox_preflight_core::OPTB_CORE_PRELUDE_TABLE": {
-      "attributes": [],
-      "declaration": "pub const OPTB_CORE_PRELUDE_TABLE: &str = concat!( \"\\n\", \"Add d;tI'X4m+:A;e&3V?68:2udfs[m]K<Jg8.F5;hNr And ,x%mXr#u)vXKUA-ku5W)76luKa'-wR^V,pS,8UUf A: /sBEC:RhFCWQbtE1PNd&=A-@ZjMukp&B=dpCC5,b A:.a:\\n\", \"WTBiE9$9h@</S8&&-,>']`DTB8iC)sTNF>P&X99Z Array M888jrKQYU@*LZX`%A^t5dA?TLX*VvRVgWc-Ycjf BEq 7](EBC]jmA8lZ@DQd=<f4=@_$NwG7:+`daQTk#E< BEq.beq\\n\", \"GLKW8YSmFOnDZx=^@SdV?7)o`D<.KoOW5b*4-8>` BitV} avdVfZ3@4su>>_=AECw>D#;Lcr+m0Vf3<;AAuv;9 Bool =%]uv+>Ql#ZoUUa+,om'[WlVdc<*4UGrm01K:fVP By[Array\\n\", \"+CavOK>W=pQdJs%E#7rFh5hnPP=?0Ri#iXZdh/m0 Char oOJkCOq0W19NFCda5wY,Yfem3oI+'2F23%A2DAe8 , KsM+khZRX@5-Qm&ZC^nhOCaniR8wX9`r]pUecg7t Div\\n\", \"/Vpj'AhH^35Mo&[G0*AYu7>U%urY8v<p<4>t$Cm9 Empty `fY`dH6MkZq=PmZ(aaQx6d['NAb<M@nPetFZt%xQ Eq R^.'2IaoJ/ra=2*ECRW]i2]2=%BhuWoNH]I1c@AL Exists\\n\", \"%MAC4GveipeUhH3Pf_WC`VStWno6QqS+M/,8W`hv False 3KNC&;]B_%rDf-O1P7[mFQ[PM-kd.^[2v`K9]0s$ Fin p*?WTRHi0mrS-hv.jB.5L2La]^/WlaRpBx-OL1$T GE.ge\\n\", \"3:)B;mxM(vku$)G[sb:TbrPt2nD-.V>H:l6Kd1oY GT.gt bDuQ/lvP'^O&aB)YwG-44@el1Y(bI;;5_?[`N=-$ HAdd.hAdd #JrOY[i*/nZ0aPp_:uZc?X3eE^X*&Z_JYPo9?3#< HA:\\n\", \"W,^1..s7>k<'ltL^ZQ'4$^FSnk&S?[e$xV,2,FIW HA:.hA: )X_Ja&NX(R.R0`&=q86.+m,6F;`D>/mVBj&*YxLc HDiv WA_d2&&(3Z0iFRm*Bi.9Q4It<54Qq^&;+P[JX70b HDiv.hDiv\\n\", \"9'fICP<tr3F$pw+m3EA@N'`0AJ82C4:#56._@:fk HMod.hMod +`)Lh5*)]7g#a%v97JkrP2l2b?$0Zq)p,)1>n-nS HMul 48a>OfVI5ldm.jw0,f,Y]9oU/:IgvDJ_gQL0g`vH HMul.hMul\\n\", \"FIQW$/BWOf6JA`c^3]`oQYJ;4F)&Ej]=r;CDAdXf HSub uwSP#dchG<'QQ?GbZSTV=/n)/-[;sBpQ9.%DXXcK HSub.hSub EkoENAIk_=TKlXjB*=JRi3u_7:-@(<IqJr?01'`` Iff\\n\", \"oVSMx/DUb>)L86p&`RTElNM'e&<6^&f3;NMW8Dg9 LE /1th.R,EdMI27)a8Ac)(T9Om4Sh;sF*r@R&DM3'; LE.le K-kimNR0^(]Kj*)Z7=^a9_*rb[9S:9h(RT;QcH)S LT\\n\", \";h,f;^4Li6DuX^3p];&mIDWmsq4vRhU%ZwD3Y-+t LT.lt ^`>ldXcFP7-F4);<DAu-o]+lo#[Soe=&4MHbFkhZ List _HET6)KD_TeCOTI-bQs/J0k6_ZFxqLf:Qr]-m:T' <bership\\n\", \"e]sZujp+w+6DbgO)_N#pNk>DHu`rYV7K92E.R;xk Mod FeP#@W1CC6PZbk/9J%>MAD/<n>HO1*Q)DP]?0jl& Mul p':u]C/q$'EGRRgnXHWEiBoDe+C0$9_n@,l_wBY9 )\\n\", \"a:GgN`I/b_G3o,q)Qq)O>>1?1]&pi*CX00eN@lM= Ne Fw/ie0>pSYWvJGTpt$kM2N*4q%pXxG2Otvbt41&? Nonempty ,8%A2M<DJwq1DcUaPe7mK89x=I-R943.YJ7/0CL: Not\\n\", \"rt8_iAhOE'Pf3F*0<K;6#ew-^$RY^RKd]</^f]wx Of) Kw(O-_pcwOP=@6s>-nEkm7rGLks_d=U<`ZAiUOpC Of).of) kln*7+/*GRGZ9cg^ITQT-Hb^JGk2eFVM_ZCVl;)e Option\\n\", \"8L[cPS.`aG4I#XWN]Aep>AUnQLIir?t`NIZH+$2U Or 8xCC8N:)u4[Fi7@`:luUn1A_xIr%L=n7np<<o$6? PUnit 7A[TMrVQ0(3Y+[>Gb?Dmls/#w+J*ve^7[T<<IA^D Yd\\n\", \">87Vk>ME1i-_UKg1vY[1$e6[H`.8MG/fVYGs&2'm Quot ZjgKa5F^IvRG:`3ZOY_J[h[v`32T?A&Ll2)GfOrG String )[3`7Pq'%5jwDb9(f_*9Hb)m824<J*YS>2H=HMVl Sub\\n\", \"]lq&gBB9s[*<1I@6d7p()6xGUSRa/I8pa^`ZB63t Sub.sub #cK*TN&fis%M2*kL$xX7[b.$6Ru91b^,b4rp0C/V Subtype '&ftvQ:>CYc1GD7DXFDli&;[p5xX:D=kvlmgMbFs True\\n\", \"O&<;t9wY,>`L4/M#0B2F8i.J6CQJP%4x`(vU,0gj U=16 ]Q<KU[X$pBU``-K[ek4V5FsO(qV-1]rmV8kC4$A$ U=32 &33BP2;V7$Q&6m)hVC$V$=m3Ir_`o1&1:'I8cbFc U=64\\n\", \"TU0F3,`#tB4ZPKYHjq`$'aw/[CctX/(axx&2O:gt U=8 `8_:-he;8-K`@8Lj2pf3Zpg.[HJkpb`fpvJ[0AG[ Unit A(ltUqB[bP3lbR<L[^W[G$7YZ[89Zes8VbfZHva- $BEqOf,Eq\\n\", \"AKU`=^sSKT3q_bQ3b9QBBjpP[CN$Il7HYK#-tp$] $,EqBool 9PljFK#0tY&q%[j8?K/aANI*Y'4:rZ;8Nc7c`ehx $,Eq) LZ;mZaRT=Rb<5a`Y7i=i-0Ysx@;<-4Kdr'CgC[.H $HAdd\\n\", \"mQ+8$p-Qplbf[8la/q4xi3dFYMU2:^R]u;tQ9Tt5 $HA:OfA: D_PAQdq4q71FApR`4JIF([s8*1TSRUL]M@%#<9Ld $HDiv -uFa]VFc4SN&)ge^3',hT`cn]qP/gxRBdUZH_$Y; $HMod\\n\", \"+7G-a$FnZC,C?`MW1=v?1](4gm&0t^6P`4JZWO'Y $HMul nfQOvK5PFPF`7:]rLj/pW]72#.%CV_=%NH7lf,xg $HSub R_I;bigkIIWTascL4e1@jkd>q%XmBX/x+TTZ+wJA $LE)\\n\", \"e(]>I@3V3b8r.aH;3Z1&bC@6h*ud1j;ISVfQducb $LT) p2fJIPnVab6F4C:27r+K'[Lh>JOt5d?gR^-IR'iI $Mul) .hZD$b/UcY2d.7#TgHhAcPL_eRY1(QZ:i+BkSOb$ |)\\n\", \"A)r8oT(i&Ogd^X9EhKsK5p`uY'FFm)sE)=PD#)qq $Sub) #<$8hFU:n,+Prh_05OFT<(Z#B8RR+B.afex0p;F; @BitV} $Add CdBLY=k3wqf7bdKcW9bM2,72_<(e4eQqAI]j*6,D of)\\n\", \"8(h=muA90jtmpUbMEql6Ucw?qG;1Lk)g`+BmYMLZ to) sloV@]0@$:Xn6VM,.W_Ev8e:vlgmdW#oKMT<$p:_ @List a: ,A+6K%Yfu>&gH4WFJ^3l3Qi)XaqX$qKLJ#@*3dUd flat[n\\n\", \"np:*%$2rTCBO<<1H_Dlc7eo11UrusI2D9m-9ej=w $A: d$X.5mkdpT*LQ)M-CkS]ij[ZC^p/'uXY`wh9gBh< @) add 2*O9+#*HfG[PV:joH.+r`v#@kO7=nV;]FJg1?ULo div\\n\", \"MH&YnE%<-S1R0=HFHg:sF%P&J6mZETt&]-=l4_ph $Div qhtC^$A+nfS/s(s<Wnc&.bNaZrC4rtg4EH/-5CEF $Mod Fd%@(>.-.mUAKGicVdEbWm>NM./A<CE(>.*@3Irq mul\\n\", \"a@B$ibPkGKB9TrgCQQ:s.TSx7m09uw3qi6N<?8;, sub qAh[>Ogfkt*V<g=LFP0#p8(&R[qi5.RO4U.)lVFx @U=16 | V>w<IU,CVgJ<WIlq0wD@<iIqB^VOxZb*YbO]&c'Y of)\\n\", \"d&AK$QDWq.E,oR__?;0Y&>rSe*=xbm+7@x'WH.'- @U=32 | 2,LRO1PY9b/^J:hq=]M]nrD)+RkDSsi1vXVY6LNr of) [6[oK/bABHhSu>X7tw[JZP1&jC)8=EZBKYbUKKlM @U=64 |\\n\", \"J/9;<p[u&cT8NxI@uW-vDnH4=QaF_$Lx=b7imcGl of) DcAc->Q2,0qT]EU1_fU=]xsCdc7G2fcIx,t<v[3` @U=8 | 5+-v+7(T(3K)[m%Hjd=/8_v1=AGjxx0nFj7BF%X/ of)\\n\", \"[b&c7/VZoM(#4DHXPlX#D:Sb[H%]0-ADvV.OV]89\\n\", );",
-      "sha256": "aa241a05fc7b9c3599f091996b16d88424f4c6800d855d21c6a8ced523f95dc3",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_CORE_PRELUDE_TABLE: &'static str = concat!( \"\\n\", \"Add d;tI'X4m+:A;e&3V?68:2udfs[m]K<Jg8.F5;hNr And ,x%mXr#u)vXKUA-ku5W)76luKa'-wR^V,pS,8UUf A: /sBEC:RhFCWQbtE1PNd&=A-@ZjMukp&B=dpCC5,b A:.a:\\n\", \"WTBiE9$9h@</S8&&-,>']`DTB8iC)sTNF>P&X99Z Array M888jrKQYU@*LZX`%A^t5dA?TLX*VvRVgWc-Ycjf BEq 7](EBC]jmA8lZ@DQd=<f4=@_$NwG7:+`daQTk#E< BEq.beq\\n\", \"GLKW8YSmFOnDZx=^@SdV?7)o`D<.KoOW5b*4-8>` BitV} avdVfZ3@4su>>_=AECw>D#;Lcr+m0Vf3<;AAuv;9 Bool =%]uv+>Ql#ZoUUa+,om'[WlVdc<*4UGrm01K:fVP By[Array\\n\", \"+CavOK>W=pQdJs%E#7rFh5hnPP=?0Ri#iXZdh/m0 Char oOJkCOq0W19NFCda5wY,Yfem3oI+'2F23%A2DAe8 , KsM+khZRX@5-Qm&ZC^nhOCaniR8wX9`r]pUecg7t Div\\n\", \"/Vpj'AhH^35Mo&[G0*AYu7>U%urY8v<p<4>t$Cm9 Empty `fY`dH6MkZq=PmZ(aaQx6d['NAb<M@nPetFZt%xQ Eq R^.'2IaoJ/ra=2*ECRW]i2]2=%BhuWoNH]I1c@AL Exists\\n\", \"%MAC4GveipeUhH3Pf_WC`VStWno6QqS+M/,8W`hv False 3KNC&;]B_%rDf-O1P7[mFQ[PM-kd.^[2v`K9]0s$ Fin p*?WTRHi0mrS-hv.jB.5L2La]^/WlaRpBx-OL1$T GE.ge\\n\", \"3:)B;mxM(vku$)G[sb:TbrPt2nD-.V>H:l6Kd1oY GT.gt bDuQ/lvP'^O&aB)YwG-44@el1Y(bI;;5_?[`N=-$ HAdd.hAdd #JrOY[i*/nZ0aPp_:uZc?X3eE^X*&Z_JYPo9?3#< HA:\\n\", \"W,^1..s7>k<'ltL^ZQ'4$^FSnk&S?[e$xV,2,FIW HA:.hA: )X_Ja&NX(R.R0`&=q86.+m,6F;`D>/mVBj&*YxLc HDiv WA_d2&&(3Z0iFRm*Bi.9Q4It<54Qq^&;+P[JX70b HDiv.hDiv\\n\", \"9'fICP<tr3F$pw+m3EA@N'`0AJ82C4:#56._@:fk HMod.hMod +`)Lh5*)]7g#a%v97JkrP2l2b?$0Zq)p,)1>n-nS HMul 48a>OfVI5ldm.jw0,f,Y]9oU/:IgvDJ_gQL0g`vH HMul.hMul\\n\", \"FIQW$/BWOf6JA`c^3]`oQYJ;4F)&Ej]=r;CDAdXf HSub uwSP#dchG<'QQ?GbZSTV=/n)/-[;sBpQ9.%DXXcK HSub.hSub EkoENAIk_=TKlXjB*=JRi3u_7:-@(<IqJr?01'`` Iff\\n\", \"oVSMx/DUb>)L86p&`RTElNM'e&<6^&f3;NMW8Dg9 LE /1th.R,EdMI27)a8Ac)(T9Om4Sh;sF*r@R&DM3'; LE.le K-kimNR0^(]Kj*)Z7=^a9_*rb[9S:9h(RT;QcH)S LT\\n\", \";h,f;^4Li6DuX^3p];&mIDWmsq4vRhU%ZwD3Y-+t LT.lt ^`>ldXcFP7-F4);<DAu-o]+lo#[Soe=&4MHbFkhZ List _HET6)KD_TeCOTI-bQs/J0k6_ZFxqLf:Qr]-m:T' <bership\\n\", \"e]sZujp+w+6DbgO)_N#pNk>DHu`rYV7K92E.R;xk Mod FeP#@W1CC6PZbk/9J%>MAD/<n>HO1*Q)DP]?0jl& Mul p':u]C/q$'EGRRgnXHWEiBoDe+C0$9_n@,l_wBY9 )\\n\", \"a:GgN`I/b_G3o,q)Qq)O>>1?1]&pi*CX00eN@lM= Ne Fw/ie0>pSYWvJGTpt$kM2N*4q%pXxG2Otvbt41&? Nonempty ,8%A2M<DJwq1DcUaPe7mK89x=I-R943.YJ7/0CL: Not\\n\", \"rt8_iAhOE'Pf3F*0<K;6#ew-^$RY^RKd]</^f]wx Of) Kw(O-_pcwOP=@6s>-nEkm7rGLks_d=U<`ZAiUOpC Of).of) kln*7+/*GRGZ9cg^ITQT-Hb^JGk2eFVM_ZCVl;)e Option\\n\", \"8L[cPS.`aG4I#XWN]Aep>AUnQLIir?t`NIZH+$2U Or 8xCC8N:)u4[Fi7@`:luUn1A_xIr%L=n7np<<o$6? PUnit 7A[TMrVQ0(3Y+[>Gb?Dmls/#w+J*ve^7[T<<IA^D Yd\\n\", \">87Vk>ME1i-_UKg1vY[1$e6[H`.8MG/fVYGs&2'm Quot ZjgKa5F^IvRG:`3ZOY_J[h[v`32T?A&Ll2)GfOrG String )[3`7Pq'%5jwDb9(f_*9Hb)m824<J*YS>2H=HMVl Sub\\n\", \"]lq&gBB9s[*<1I@6d7p()6xGUSRa/I8pa^`ZB63t Sub.sub #cK*TN&fis%M2*kL$xX7[b.$6Ru91b^,b4rp0C/V Subtype '&ftvQ:>CYc1GD7DXFDli&;[p5xX:D=kvlmgMbFs True\\n\", \"O&<;t9wY,>`L4/M#0B2F8i.J6CQJP%4x`(vU,0gj U=16 ]Q<KU[X$pBU``-K[ek4V5FsO(qV-1]rmV8kC4$A$ U=32 &33BP2;V7$Q&6m)hVC$V$=m3Ir_`o1&1:'I8cbFc U=64\\n\", \"TU0F3,`#tB4ZPKYHjq`$'aw/[CctX/(axx&2O:gt U=8 `8_:-he;8-K`@8Lj2pf3Zpg.[HJkpb`fpvJ[0AG[ Unit A(ltUqB[bP3lbR<L[^W[G$7YZ[89Zes8VbfZHva- $BEqOf,Eq\\n\", \"AKU`=^sSKT3q_bQ3b9QBBjpP[CN$Il7HYK#-tp$] $,EqBool 9PljFK#0tY&q%[j8?K/aANI*Y'4:rZ;8Nc7c`ehx $,Eq) LZ;mZaRT=Rb<5a`Y7i=i-0Ysx@;<-4Kdr'CgC[.H $HAdd\\n\", \"mQ+8$p-Qplbf[8la/q4xi3dFYMU2:^R]u;tQ9Tt5 $HA:OfA: D_PAQdq4q71FApR`4JIF([s8*1TSRUL]M@%#<9Ld $HDiv -uFa]VFc4SN&)ge^3',hT`cn]qP/gxRBdUZH_$Y; $HMod\\n\", \"+7G-a$FnZC,C?`MW1=v?1](4gm&0t^6P`4JZWO'Y $HMul nfQOvK5PFPF`7:]rLj/pW]72#.%CV_=%NH7lf,xg $HSub R_I;bigkIIWTascL4e1@jkd>q%XmBX/x+TTZ+wJA $LE)\\n\", \"e(]>I@3V3b8r.aH;3Z1&bC@6h*ud1j;ISVfQducb $LT) p2fJIPnVab6F4C:27r+K'[Lh>JOt5d?gR^-IR'iI $Mul) .hZD$b/UcY2d.7#TgHhAcPL_eRY1(QZ:i+BkSOb$ |)\\n\", \"A)r8oT(i&Ogd^X9EhKsK5p`uY'FFm)sE)=PD#)qq $Sub) #<$8hFU:n,+Prh_05OFT<(Z#B8RR+B.afex0p;F; @BitV} $Add CdBLY=k3wqf7bdKcW9bM2,72_<(e4eQqAI]j*6,D of)\\n\", \"8(h=muA90jtmpUbMEql6Ucw?qG;1Lk)g`+BmYMLZ to) sloV@]0@$:Xn6VM,.W_Ev8e:vlgmdW#oKMT<$p:_ @List a: ,A+6K%Yfu>&gH4WFJ^3l3Qi)XaqX$qKLJ#@*3dUd flat[n\\n\", \"np:*%$2rTCBO<<1H_Dlc7eo11UrusI2D9m-9ej=w $A: d$X.5mkdpT*LQ)M-CkS]ij[ZC^p/'uXY`wh9gBh< @) add 2*O9+#*HfG[PV:joH.+r`v#@kO7=nV;]FJg1?ULo div\\n\", \"MH&YnE%<-S1R0=HFHg:sF%P&J6mZETt&]-=l4_ph $Div qhtC^$A+nfS/s(s<Wnc&.bNaZrC4rtg4EH/-5CEF $Mod Fd%@(>.-.mUAKGicVdEbWm>NM./A<CE(>.*@3Irq mul\\n\", \"a@B$ibPkGKB9TrgCQQ:s.TSx7m09uw3qi6N<?8;, sub qAh[>Ogfkt*V<g=LFP0#p8(&R[qi5.RO4U.)lVFx @U=16 | V>w<IU,CVgJ<WIlq0wD@<iIqB^VOxZb*YbO]&c'Y of)\\n\", \"d&AK$QDWq.E,oR__?;0Y&>rSe*=xbm+7@x'WH.'- @U=32 | 2,LRO1PY9b/^J:hq=]M]nrD)+RkDSsi1vXVY6LNr of) [6[oK/bABHhSu>X7tw[JZP1&jC)8=EZBKYbUKKlM @U=64 |\\n\", \"J/9;<p[u&cT8NxI@uW-vDnH4=QaF_$Lx=b7imcGl of) DcAc->Q2,0qT]EU1_fU=]xsCdc7G2fcIx,t<v[3` @U=8 | 5+-v+7(T(3K)[m%Hjd=/8_v1=AGjxx0nFj7BF%X/ of)\\n\", \"[b&c7/VZoM(#4DHXPlX#D:Sb[H%]0-ADvV.OV]89\\n\", );",
+      "sha256": "8cba86fa3426a4ee4fe393e9456cea1579c61532519d55fd893c88e2ef6765b3",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs"
     },
     "lib::tcb_parsers::sandbox_preflight_core::OPTB_DIGEST32_LEN": {
@@ -11467,15 +11503,19 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs"
     },
     "lib::tcb_parsers::sandbox_preflight_core::OPTB_NBD_ALLOW_TABLE": {
-      "attributes": [],
-      "declaration": "pub const OPTB_NBD_ALLOW_TABLE: &str = concat!( \"\\n\", \"(BaseDefs.eval!].eq_13 kX#/RLu&Yc&t7pa5:D,0EKVlgSvpoP0H1X;p>JF4 @A;By[Yof a;Ct+ gAPQD;`E457KHcIsOmkdYx+Xs/0w5=E3q+tA5:EY a;Op1+\\n\", \"U=dH#dx;gLDHcof^TPbMXewoOVHU=,Q=9L]qsqie a;Op2+ /#>6qdaAG/`bxoCb=2YJHvxnU/X-p?Q5wta@I:?? @(Refl}tiveParseBy[Yof parseGa[1Ex}+\\n\", \"cL[UAdt1DUhGAHF+J)w)V++>AG;$*'`*B+uJFlDn parseGa[2Ex}+ v/7FgEDvjF3J=mV^%0T:?:v+'cO<4xTKnY_8`M/+ parseGa[sCt+ 2NWMq3.rFP41`Ws/?&R[,*lv+70D@_:c[)YMB@YM\\n\", );",
-      "sha256": "a10bbd87d805ac1b038c75fb0c69e5165a96faa659cf7122340a560922bd2db3",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_NBD_ALLOW_TABLE: &'static str = concat!( \"\\n\", \"(BaseDefs.eval!].eq_13 kX#/RLu&Yc&t7pa5:D,0EKVlgSvpoP0H1X;p>JF4 @A;By[Yof a;Ct+ gAPQD;`E457KHcIsOmkdYx+Xs/0w5=E3q+tA5:EY a;Op1+\\n\", \"U=dH#dx;gLDHcof^TPbMXewoOVHU=,Q=9L]qsqie a;Op2+ /#>6qdaAG/`bxoCb=2YJHvxnU/X-p?Q5wta@I:?? @(Refl}tiveParseBy[Yof parseGa[1Ex}+\\n\", \"cL[UAdt1DUhGAHF+J)w)V++>AG;$*'`*B+uJFlDn parseGa[2Ex}+ v/7FgEDvjF3J=mV^%0T:?:v+'cO<4xTKnY_8`M/+ parseGa[sCt+ 2NWMq3.rFP41`Ws/?&R[,*lv+70D@_:c[)YMB@YM\\n\", );",
+      "sha256": "78f9f068f9509f4d8ecf1a0629c4826bb91975155c2ae435b73ac3045654fb85",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs"
     },
     "lib::tcb_parsers::sandbox_preflight_core::OPTB_NBD_REQ_TABLE": {
-      "attributes": [],
-      "declaration": "pub const OPTB_NBD_REQ_TABLE: &str = concat!( \"\\n\", \"@(BaseDefs CtLeakEvent Kh'<Qv5BoN0bP>`lYxcnVpbv.MWq4Ilg;=OgdX@K CtS}retIndependent *jYHY8udECQw4f8s1,ncNKdt#-]B8P4m@dM,#[3= CtTrace\\n\", \"q:k<uN_u.C0;gwFa*7jpSKa22LD99?,G_jWjXNCb ' (6PNF.q>s45669_g.mpEsdZLqS?a,.>8>Vj_[%N8 < 35HCN7@NrKjq-M<r0Kv&[?eG9UNq.>?g;qOEo7b< <AbiInitZ[\\n\", \"ABs*Qv'j4R^#<4Damm=daD:s;@TJnUK75NBl)2Hm <Range ,vK8pY.<mwGS0p2v-_L6PFOT$PwlYf;x%3LAvmi+ SW' 'mXYCRj^1(2/j-/&8l4PlEIB<Nlo5inn&@9:)oH= Zck<Disjoint\\n\", \"K*6<GC6tSInm`69)'6dAo?T[hdcVV2_dV0%YWKkK !EntryPre BP:xU.'6H>'eB]pQq?SFVSK<><K/ktF::=AaTisK !Yg [dlMN5(o_jE+=BN$KJp&nojujA4;_6)XkII]i>oh !]\\n\", \"jUvJOZUTH?GpJ>'<YQ4qHSYnQUap`wiYTaY/lgBs cond< <;ec72*aP%Mjd`T'd#'gT/Ql(Q8.7-6X#-Y=8^k8 eval!Yg HYfrS2L@cf_Nqojldr49@'_xhRZq.;DFVx32fx[F\\n\", \"linkTableWellFormed %KFlf<vv_ZG1Q#2MqAwCUl1I.ea;suks]t?af/Pk memFramePreserved @SrIA(Kg^2*5OL.hu^t2>H[/Y7)igMYT,C?nH-o+ mk-Env\\n\", \"iS%.0c&cVY]g%2Y1]n2134&/Y]3_^9cA`eo<3`91 readU64 G>m#u;W%KC)t03I3#fc0]^FFr-?kqE=ORhE^(+JD seqSW]s M^2SQUYv>t@ItqC$82c,bS]g-7*aPjf7.VT^'n8)\\n\", \"spanAuthorized al]Y$[f1Ms;)+NN9.>:^o&Si>F.3)aqmBro=dljs wri[U64 KIjgd0m'8TV+gs=4i)2q1Us,*g^k,@2<7[0#-Nw(\\n\", );",
-      "sha256": "7fd04ac47ac7b62de6f5ead0b1efeb8a1ae65e1e00e73a4c0de0a91ecbc138d5",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_NBD_REQ_TABLE: &'static str = concat!( \"\\n\", \"@(BaseDefs CtLeakEvent Kh'<Qv5BoN0bP>`lYxcnVpbv.MWq4Ilg;=OgdX@K CtS}retIndependent *jYHY8udECQw4f8s1,ncNKdt#-]B8P4m@dM,#[3= CtTrace\\n\", \"q:k<uN_u.C0;gwFa*7jpSKa22LD99?,G_jWjXNCb ' (6PNF.q>s45669_g.mpEsdZLqS?a,.>8>Vj_[%N8 < 35HCN7@NrKjq-M<r0Kv&[?eG9UNq.>?g;qOEo7b< <AbiInitZ[\\n\", \"ABs*Qv'j4R^#<4Damm=daD:s;@TJnUK75NBl)2Hm <Range ,vK8pY.<mwGS0p2v-_L6PFOT$PwlYf;x%3LAvmi+ SW' 'mXYCRj^1(2/j-/&8l4PlEIB<Nlo5inn&@9:)oH= Zck<Disjoint\\n\", \"K*6<GC6tSInm`69)'6dAo?T[hdcVV2_dV0%YWKkK !EntryPre BP:xU.'6H>'eB]pQq?SFVSK<><K/ktF::=AaTisK !Yg [dlMN5(o_jE+=BN$KJp&nojujA4;_6)XkII]i>oh !]\\n\", \"jUvJOZUTH?GpJ>'<YQ4qHSYnQUap`wiYTaY/lgBs cond< <;ec72*aP%Mjd`T'd#'gT/Ql(Q8.7-6X#-Y=8^k8 eval!Yg HYfrS2L@cf_Nqojldr49@'_xhRZq.;DFVx32fx[F\\n\", \"linkTableWellFormed %KFlf<vv_ZG1Q#2MqAwCUl1I.ea;suks]t?af/Pk memFramePreserved @SrIA(Kg^2*5OL.hu^t2>H[/Y7)igMYT,C?nH-o+ mk-Env\\n\", \"iS%.0c&cVY]g%2Y1]n2134&/Y]3_^9cA`eo<3`91 readU64 G>m#u;W%KC)t03I3#fc0]^FFr-?kqE=ORhE^(+JD seqSW]s M^2SQUYv>t@ItqC$82c,bS]g-7*aPjf7.VT^'n8)\\n\", \"spanAuthorized al]Y$[f1Ms;)+NN9.>:^o&Si>F.3)aqmBro=dljs wri[U64 KIjgd0m'8TV+gs=4i)2q1Us,*g^k,@2<7[0#-Nw(\\n\", );",
+      "sha256": "3d0f06edf730fffb06cb8c8e6acf1f25daeff5c599b83dba6394e6f334382994",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs"
     },
     "lib::tcb_parsers::sandbox_preflight_core::OPTB_NOBLE_NS_TABLE": {
@@ -11497,9 +11537,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs"
     },
     "lib::tcb_parsers::sandbox_preflight_core::OPTB_PREFLIGHT_LABELS": {
-      "attributes": [],
-      "declaration": "pub const OPTB_PREFLIGHT_LABELS: [&str; 10] = [ \"<source_size_cap>\", \"/-\", \"\\\"\", \"r\\\"\", \"«\", \"s!\\\"\", \"+native\", \"IO.\", \"#\", \"set_option \", ];",
-      "sha256": "21b3d160ea5908271f87db050ed08b071fda356cf9780f1f25f4df4da5b5563c",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_PREFLIGHT_LABELS: [&'static str; 10] = [ \"<source_size_cap>\", \"/-\", \"\\\"\", \"r\\\"\", \"«\", \"s!\\\"\", \"+native\", \"IO.\", \"#\", \"set_option \", ];",
+      "sha256": "7c7cf8c3966c67c30ebb03ae73df863b15191603cfd871c73837d3cb03edbedd",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs"
     },
     "lib::tcb_parsers::sandbox_preflight_core::OPTB_PREFLIGHT_MAX_COMMENT_DEPTH": {
@@ -11535,21 +11577,27 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs"
     },
     "lib::tcb_parsers::sandbox_preflight_core::OPTB_STAGE2_SH_SCRIPT": {
-      "attributes": [],
-      "declaration": "pub const OPTB_STAGE2_SH_SCRIPT: &str = concat!( \"exec </dev/null; e=$1; c=$2; m=$3; shift 3; \", \"\\\"$e\\\" \\\"$m\\\" -- \\\"$@\\\" >/out/export.ndjson; \\\"$c\\\" /out/export.ndjson\", );",
-      "sha256": "aefb43db670d50437d2d422d407a639d267cfcd16dbc2d313c94f9c1c58c83d8",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_STAGE2_SH_SCRIPT: &'static str = concat!( \"exec </dev/null; e=$1; c=$2; m=$3; shift 3; \", \"\\\"$e\\\" \\\"$m\\\" -- \\\"$@\\\" >/out/export.ndjson; \\\"$c\\\" /out/export.ndjson\", );",
+      "sha256": "c9bd0bdb2a8a9f711c3f8bfeac66a1922617fe8c91f50c94f38c46415ad69837",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs"
     },
     "lib::tcb_parsers::sandbox_preflight_core::OPTB_SW_ALLOW_TABLE": {
-      "attributes": [],
-      "declaration": "pub const OPTB_SW_ALLOW_TABLE: &str = concat!( \"\\n\", \"#<&.empty< .+6xug.&D=2D#V;>Jd2/]$]DYOl)8B9^1@Rr58ov @(OptionBTactics (NonVacuous `cd2?%_iefuH>U-77QKpqhR]eQ:7jkoh=lEi'epF noble_nonvacuous_of_witness\\n\", \")#q0m4B%K)t)`Cq*OoRpDZV):iNm(Ae4LTf],B9# @(Rfc8439& chacha20Block @PjfC:ddahFRLCSR,?VHD=6uNlC;n^k_9,C(vNTI rfc232Exp}[dBlock\\n\", \"-M'xegW=h#[c6ju6[f?3ctul[5.'-V<<5GD#$H-, rfc232Key ]u.$$5i#bXDX=>6;Fj(%%wT)4c,xqs$iw-(<Ah;a rfc232Nonce j%3+q3^MJpj%<(j5;xsPuW&990m$8S[SR$`FI`)`\\n\", \"rfc8439_2_3_2_chacha20_block_v}tor M'PEKF(lhft1@O2`*]a(q1t)XW_-Rul=(@B>?f&U @#~& by[sEq* $=%5@qj(HPGZP)9M2*fp;eVfK7K[V`T0penZ&16d by[s_eq_avx512_c>%\\n\", \"jLeG/m)w8'e61..fk*#R<_drvpt.qTV?:$ukY,Vt by[s_eq_avx512/ YH<IvN,IP3s==OdXHV7GJOR-)-c$wuO-'g*mix[N fnv1a* 2-=A9Vv^=`C*-;O@A<o&o?R<CKs6*`SaU*i0ulvF\\n\", \"fnv1a_hash_u8_c>% Ik5kO*00mRW/%j@6/3h7*lR2i/=6wKI+=X2-12_` fnv1a_hash_u8/ gO]II&t)jkLjvK93ER,u<-7g^:GXdmZl2-E(L,rk {_c>%\\n\", \"WTR%DC]/.Rc$F>Rn(3q)ItdTf0=i^L1iUn5JWF[b {/ quW:Fga%LPm7mlRHKVwE[?X7s?4tv8[OE<SB$B7g rfc1071_cksum_u8_c>% BYJ`oUYTLamDcG-;cS2?I'd<372BQjFX2FWuiaTY\\n\", \"rfc1071_cksum_u8/ bo+^F)pM?'fJEgNJ<EH/dbM17oO=DHNnL*gKxtBw rfc1071* '96FG7KVPCBT+%(s.s)WKdN:]Z#kSm#HJd1W)l=_ @#ContractSwap& by[ClassScannerContract\\n\", \"r8vF64sYk[&&g2@TZ*ZL%ru`c<Hdk`fd[p^[HXF< by[ClassScanner* ,D_)]lQO#tX,aI$)2A.=f98KIAL#v=Df]w,anZP8 ex}K1Avx2C> G/erQ1Q`^Rk($^Si4K40N4bMVZN@Yccd<:R?HQ?C\\n\", \"ex}K1Avx2PeakZck l*>=;'?s#2+c?_QM])@?b?LHqJbg>IeAg;DsD@`m k1_avx2_c>% *x+JwZ`o1%i7Y.$(QLtIXFU/w$Il<+(/(w6_Rtc% k1_avx2/\\n\", \"c(fGoEvnc4t@[J#Hw+#7@h=bRFL=JsIs`7`+EcKm @#!& Ex}!-ed ^NE],>Gg-gDEfm6:&sT%V9s$rOGm)s`p_o9,6(<6 Ex}!-edWithRes l&>QboWmaDi>/TG>,We@f17C[eWwD_bQqcNqwS31\\n\", \"SWYgSafe `gS>m=ft2.3v,^t67e@]hITZf7'TuFMt:10'atS9 SW]Safe lhGCAi'=qc,e2kZK80?OWqUH6p#k*^Qk4R_<pL[W ch}kSW' oBF6uLne)>3wWEana%6w_kqBeEPhv6iN7<GgGoBd\\n\", \"ch}kSW'% 3<mdN:KwaenEs`]q)_7cnm8H?X[8fwgsX]gVh41M ch}kSW'%_full EX.d3+wf)_'-WWjYnQSDqx7umd8+=,O2U7%>LLX/ ? ,QlAX(MaXJ_v;h_^8tiBcIPFpjSR*((9i*x*uI+)\\n\", \"?WithC>s Y<G-g9q]wD[:Y8f-]O3ZF0[-5jn<1+KX7k%np+G* ?WithC>s% lEGC@BF.(cgr8x+#ICkiL$'lJjH_=d9[gox#M%6q ?% Xq/]j,^)7utha8THD'FA4G.+Of'6M51j=p8c8tWi\\n\", \"eval!]_preserves_unwrit[n W$'XejRt@$@glOm6Ot5[8JA%%biepx;s4`J;`Gq) swInclusiveS[pBound r$P`/[K.dR310j]C[YrW9<7@u`&#]ThZKh8btxs& swZticZckBound\\n\", \"t2%4k4rPN^tDB9ceqK2KlOvJg5m-jJ-HM0n>?b8_ ` dRGpX``F*<nd9UcR[=jk=ksr7OqE-;34Smf3c<JX `_inclusive% T-<1)K[cYP3oV5kIw?)PSx$_52Pm'$RWgLFeT9C0 `%\\n\", \"pcPsm_=9SM*/YnsqAL<5W;m:e^KX92VekChlldmB @#!&.SW]Safe eq_11 UH8:b-p*v+bcO^])1mbH(LgpW[<'rTNDhOSrcS&? eq_13 LJ^k+Qm(,K7v`vlA2p4niR_D;].SD0<p=Rm,hccD\\n\", \"@#!&.eval!] eq_11 UEYV(1JXiluBE''S04ursZx_[1^5[@WonpF1@OVv eq_13 Z7k<;>VmvSW?mw)CU:D$F)Y$8&[w?VCs4xZbPSww\\n\", );",
-      "sha256": "85dadc0f82b6bcbb22afac6b13b9618a65d77966f82d78b06c3f443d0c428229",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_SW_ALLOW_TABLE: &'static str = concat!( \"\\n\", \"#<&.empty< .+6xug.&D=2D#V;>Jd2/]$]DYOl)8B9^1@Rr58ov @(OptionBTactics (NonVacuous `cd2?%_iefuH>U-77QKpqhR]eQ:7jkoh=lEi'epF noble_nonvacuous_of_witness\\n\", \")#q0m4B%K)t)`Cq*OoRpDZV):iNm(Ae4LTf],B9# @(Rfc8439& chacha20Block @PjfC:ddahFRLCSR,?VHD=6uNlC;n^k_9,C(vNTI rfc232Exp}[dBlock\\n\", \"-M'xegW=h#[c6ju6[f?3ctul[5.'-V<<5GD#$H-, rfc232Key ]u.$$5i#bXDX=>6;Fj(%%wT)4c,xqs$iw-(<Ah;a rfc232Nonce j%3+q3^MJpj%<(j5;xsPuW&990m$8S[SR$`FI`)`\\n\", \"rfc8439_2_3_2_chacha20_block_v}tor M'PEKF(lhft1@O2`*]a(q1t)XW_-Rul=(@B>?f&U @#~& by[sEq* $=%5@qj(HPGZP)9M2*fp;eVfK7K[V`T0penZ&16d by[s_eq_avx512_c>%\\n\", \"jLeG/m)w8'e61..fk*#R<_drvpt.qTV?:$ukY,Vt by[s_eq_avx512/ YH<IvN,IP3s==OdXHV7GJOR-)-c$wuO-'g*mix[N fnv1a* 2-=A9Vv^=`C*-;O@A<o&o?R<CKs6*`SaU*i0ulvF\\n\", \"fnv1a_hash_u8_c>% Ik5kO*00mRW/%j@6/3h7*lR2i/=6wKI+=X2-12_` fnv1a_hash_u8/ gO]II&t)jkLjvK93ER,u<-7g^:GXdmZl2-E(L,rk {_c>%\\n\", \"WTR%DC]/.Rc$F>Rn(3q)ItdTf0=i^L1iUn5JWF[b {/ quW:Fga%LPm7mlRHKVwE[?X7s?4tv8[OE<SB$B7g rfc1071_cksum_u8_c>% BYJ`oUYTLamDcG-;cS2?I'd<372BQjFX2FWuiaTY\\n\", \"rfc1071_cksum_u8/ bo+^F)pM?'fJEgNJ<EH/dbM17oO=DHNnL*gKxtBw rfc1071* '96FG7KVPCBT+%(s.s)WKdN:]Z#kSm#HJd1W)l=_ @#ContractSwap& by[ClassScannerContract\\n\", \"r8vF64sYk[&&g2@TZ*ZL%ru`c<Hdk`fd[p^[HXF< by[ClassScanner* ,D_)]lQO#tX,aI$)2A.=f98KIAL#v=Df]w,anZP8 ex}K1Avx2C> G/erQ1Q`^Rk($^Si4K40N4bMVZN@Yccd<:R?HQ?C\\n\", \"ex}K1Avx2PeakZck l*>=;'?s#2+c?_QM])@?b?LHqJbg>IeAg;DsD@`m k1_avx2_c>% *x+JwZ`o1%i7Y.$(QLtIXFU/w$Il<+(/(w6_Rtc% k1_avx2/\\n\", \"c(fGoEvnc4t@[J#Hw+#7@h=bRFL=JsIs`7`+EcKm @#!& Ex}!-ed ^NE],>Gg-gDEfm6:&sT%V9s$rOGm)s`p_o9,6(<6 Ex}!-edWithRes l&>QboWmaDi>/TG>,We@f17C[eWwD_bQqcNqwS31\\n\", \"SWYgSafe `gS>m=ft2.3v,^t67e@]hITZf7'TuFMt:10'atS9 SW]Safe lhGCAi'=qc,e2kZK80?OWqUH6p#k*^Qk4R_<pL[W ch}kSW' oBF6uLne)>3wWEana%6w_kqBeEPhv6iN7<GgGoBd\\n\", \"ch}kSW'% 3<mdN:KwaenEs`]q)_7cnm8H?X[8fwgsX]gVh41M ch}kSW'%_full EX.d3+wf)_'-WWjYnQSDqx7umd8+=,O2U7%>LLX/ ? ,QlAX(MaXJ_v;h_^8tiBcIPFpjSR*((9i*x*uI+)\\n\", \"?WithC>s Y<G-g9q]wD[:Y8f-]O3ZF0[-5jn<1+KX7k%np+G* ?WithC>s% lEGC@BF.(cgr8x+#ICkiL$'lJjH_=d9[gox#M%6q ?% Xq/]j,^)7utha8THD'FA4G.+Of'6M51j=p8c8tWi\\n\", \"eval!]_preserves_unwrit[n W$'XejRt@$@glOm6Ot5[8JA%%biepx;s4`J;`Gq) swInclusiveS[pBound r$P`/[K.dR310j]C[YrW9<7@u`&#]ThZKh8btxs& swZticZckBound\\n\", \"t2%4k4rPN^tDB9ceqK2KlOvJg5m-jJ-HM0n>?b8_ ` dRGpX``F*<nd9UcR[=jk=ksr7OqE-;34Smf3c<JX `_inclusive% T-<1)K[cYP3oV5kIw?)PSx$_52Pm'$RWgLFeT9C0 `%\\n\", \"pcPsm_=9SM*/YnsqAL<5W;m:e^KX92VekChlldmB @#!&.SW]Safe eq_11 UH8:b-p*v+bcO^])1mbH(LgpW[<'rTNDhOSrcS&? eq_13 LJ^k+Qm(,K7v`vlA2p4niR_D;].SD0<p=Rm,hccD\\n\", \"@#!&.eval!] eq_11 UEYV(1JXiluBE''S04ursZx_[1^5[@WonpF1@OVv eq_13 Z7k<;>VmvSW?mw)CU:D$F)Y$8&[w?VCs4xZbPSww\\n\", );",
+      "sha256": "2a33671ccc06ddee7620e19ff589da63ad66b7e9c28a411cf0b1c7456b1f0f63",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs"
     },
     "lib::tcb_parsers::sandbox_preflight_core::OPTB_SW_REQ_TABLE": {
-      "attributes": [],
-      "declaration": "pub const OPTB_SW_REQ_TABLE: &str = concat!( \"\\n\", \"#<&.<AbiInitZ[ E-?:jr=#Mg71qD35?+_W.`O?%_VC^MdKhZRJ/D4# @(<& < eQ7:olK&oJANh8Am9(FAO[(.K4DFo<,l8'VbnIYA <Range DP'rBrC^Yl/;(%:Zbp2i[:(.rFU?p]H'hMwiUDNc\\n\", \"memFramePreserved -)]#BC35P3sq`xAcn&'2Ifo+LDR@]C9`-CQ9qLcK @#~& ~Z[ t3FYq`2`.QY7e#K$#^,uLp=.^Xn?I/>Zs&BBZL&P CallerSavedHavoc\\n\", \"'0()f7eD$S2bhSk:fOcx6:NKIZN)rCuZSPqo,xh& -edC> bK*9hGZ6db8v*8c(3-&.(+nC(;V-V6R)K4^UeG?N Zck<Disjoint N/lix`W3sK9J3bW0iPlqN:Ha(.SUwL;8OT0Z:O;9 init~Z[\\n\", \"^X>Pn])rRvAG<6r+*d<wT/D;QZe(qrkLD;JYN^sw @#!& SW' YJD0L6eSc_^HY$0mSccJcZw@[^8DJ+'=Zfj;M8pt !EntryPre G1KvDS(=#c;MVRFqN5TR52)qrm`tk1+:O(7W#%wq !Yg\\n\", \"V7(LJ8v^,MFc)E`g9$#ZRbGxfr8Pt+'NB&;:>KPB !] UT8U#m$hrpXW9;Q)I7-:ISI,rMV1RI-UXC*?]BmR eval!Yg 8Qo^70LhWGX)Nep9D`?ISfc8)<(cqCsc`Ob:/xKt swS[pBound\\n\", \"<C.h>0*b[OR''5ep*M6x)q.UQb8`/.Ud35LIS0>B\\n\", );",
-      "sha256": "3bc8dc776826f619342c555b7c8f99a0f98068958a9a4575c2a5f86314db6871",
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_SW_REQ_TABLE: &'static str = concat!( \"\\n\", \"#<&.<AbiInitZ[ E-?:jr=#Mg71qD35?+_W.`O?%_VC^MdKhZRJ/D4# @(<& < eQ7:olK&oJANh8Am9(FAO[(.K4DFo<,l8'VbnIYA <Range DP'rBrC^Yl/;(%:Zbp2i[:(.rFU?p]H'hMwiUDNc\\n\", \"memFramePreserved -)]#BC35P3sq`xAcn&'2Ifo+LDR@]C9`-CQ9qLcK @#~& ~Z[ t3FYq`2`.QY7e#K$#^,uLp=.^Xn?I/>Zs&BBZL&P CallerSavedHavoc\\n\", \"'0()f7eD$S2bhSk:fOcx6:NKIZN)rCuZSPqo,xh& -edC> bK*9hGZ6db8v*8c(3-&.(+nC(;V-V6R)K4^UeG?N Zck<Disjoint N/lix`W3sK9J3bW0iPlqN:Ha(.SUwL;8OT0Z:O;9 init~Z[\\n\", \"^X>Pn])rRvAG<6r+*d<wT/D;QZe(qrkLD;JYN^sw @#!& SW' YJD0L6eSc_^HY$0mSccJcZw@[^8DJ+'=Zfj;M8pt !EntryPre G1KvDS(=#c;MVRFqN5TR52)qrm`tk1+:O(7W#%wq !Yg\\n\", \"V7(LJ8v^,MFc)E`g9$#ZRbGxfr8Pt+'NB&;:>KPB !] UT8U#m$hrpXW9;Q)I7-:ISI,rMV1RI-UXC*?]BmR eval!Yg 8Qo^70LhWGX)Nep9D`?ISfc8)<(cqCsc`Ob:/xKt swS[pBound\\n\", \"<C.h>0*b[OR''5ep*M6x)q.UQb8`/.Ud35LIS0>B\\n\", );",
+      "sha256": "74b575d4a132ac4747cc379c56f2ce6e5125855434261dad106b5e4f588f6e2e",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/sandbox_preflight_core.rs"
     },
     "lib::tcb_parsers::seccomp_cbpf_core::AUDIT_ARCH_X86_64": {
@@ -13189,9 +13237,11 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
     },
     "lib::tcb_parsers::stmt_stage_core::BASE_OLEAN_MANIFEST_FILE": {
-      "attributes": [],
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
       "declaration": "pub const BASE_OLEAN_MANIFEST_FILE: &'static str = \"base-oleans-manifest.json\";",
-      "sha256": "d3f99f1d90cf1ee09af1412db118afe85df00d0f9584ee8b7845dbdadc8e6805",
+      "sha256": "edfab8b3bcda83af9ef1046f66d7b3d9fe87ea6b59757211852882b473408302",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
     },
     "lib::tcb_parsers::stmt_stage_core::BASE_OLEAN_MANIFEST_SCHEMA": {
@@ -13315,15 +13365,17 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
     },
     "lib::tcb_parsers::stmt_stage_core::STAGE_BASE_DEFS_MODULES": {
-      "attributes": [],
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
       "declaration": "pub const STAGE_BASE_DEFS_MODULES: [&'static str; 1] = [\"NobleBaseDefs\"];",
-      "sha256": "06e9e3e0306232b4a9b3baceefbede328260cd267b6b9c5245edf2cf7ab771b5",
+      "sha256": "2ba1d2f4448031169b815ec5a2c14684dc77ebca76f3075710c51df4cb56e4ac",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
     },
     "lib::tcb_parsers::stmt_stage_core::STAGE_BASE_DEFS_WAVES": {
       "attributes": [],
-      "declaration": "pub const STAGE_BASE_DEFS_WAVES: [&'static [&'static str]; 1] = [&STAGE_BASE_DEFS_MODULES];",
-      "sha256": "af6437d5d3d36b64844d44ac4dfec4b1acceeca427ed1dfbf7977329d6f0fea5",
+      "declaration": "pub const STAGE_BASE_DEFS_WAVES: [&[&str]; 1] = [&STAGE_BASE_DEFS_MODULES];",
+      "sha256": "6f3f4487f14829a2333b0e63f094d48a476cb3bb0c18a828a2c206e78150114b",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
     },
     "lib::tcb_parsers::stmt_stage_core::STAGE_CLOSURE_NOBLE_BASE_DEFS_TAG": {
@@ -13447,15 +13499,17 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
     },
     "lib::tcb_parsers::stmt_stage_core::STAGE_RFC8439_MODULES": {
-      "attributes": [],
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
       "declaration": "pub const STAGE_RFC8439_MODULES: [&'static str; 11] = [ \"NobleMemSem\", \"X86_64MemSem\", \"X86_64LoopInv\", \"X86_64Avx2Sem\", \"X86_64Fnv1aSem\", \"X86_64CksumSem\", \"X86_64MemEqSem\", \"X86_64RespIndexSem\", \"X86_64CallLinkSem\", \"X86_64StoreWorldSem\", \"NobleRfc8439Sem\", ];",
-      "sha256": "d4d9420a52a0d8c8c4b1d062d4c3a9ea4f3d43824e4af226c01bd78ee7cee8be",
+      "sha256": "ff2e1697e8c6262329f7f754842ac12e2fa94c5bf9ecd59aaae14009874b4b43",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
     },
     "lib::tcb_parsers::stmt_stage_core::STAGE_RFC8439_WAVES": {
       "attributes": [],
-      "declaration": "pub const STAGE_RFC8439_WAVES: [&'static [&'static str]; 8] = [ &STAGE_WAVE_0, &STAGE_WAVE_1, &STAGE_WAVE_2, &STAGE_WAVE_3, &STAGE_WAVE_4, &STAGE_WAVE_5, &STAGE_WAVE_6, &STAGE_WAVE_7, ];",
-      "sha256": "2bc27faaba978e42e99bd221bb5e1045e8db3146a8cfd9db459463352cb33fab",
+      "declaration": "pub const STAGE_RFC8439_WAVES: [&[&str]; 8] = [ &STAGE_WAVE_0, &STAGE_WAVE_1, &STAGE_WAVE_2, &STAGE_WAVE_3, &STAGE_WAVE_4, &STAGE_WAVE_5, &STAGE_WAVE_6, &STAGE_WAVE_7, ];",
+      "sha256": "48e3963138821a1b3d6a6454d047937c548eaca3fa2bbdee412d20c74f42a4e8",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
     },
     "lib::tcb_parsers::stmt_stage_core::STAGE_STAGED_BASE_IDX": {
@@ -13467,15 +13521,81 @@
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
     },
     "lib::tcb_parsers::stmt_stage_core::STAGE_STORE_WORLD_MODULES": {
-      "attributes": [],
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
       "declaration": "pub const STAGE_STORE_WORLD_MODULES: [&'static str; 10] = [ \"NobleMemSem\", \"X86_64MemSem\", \"X86_64LoopInv\", \"X86_64Avx2Sem\", \"X86_64Fnv1aSem\", \"X86_64CksumSem\", \"X86_64MemEqSem\", \"X86_64RespIndexSem\", \"X86_64CallLinkSem\", \"X86_64StoreWorldSem\", ];",
-      "sha256": "244901ba2ff35afdd6c8a6ee4df4433d1e3630c5a04814b9748b3810f8e1e3a4",
+      "sha256": "a2c90e2a438d69b5b41cc03759f8ae9359b4628abdad4f3277d0c85ef3d3a081",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
     },
     "lib::tcb_parsers::stmt_stage_core::STAGE_STORE_WORLD_WAVES": {
       "attributes": [],
-      "declaration": "pub const STAGE_STORE_WORLD_WAVES: [&'static [&'static str]; 7] = [ &STAGE_WAVE_0, &STAGE_WAVE_1, &STAGE_WAVE_2, &STAGE_WAVE_3, &STAGE_WAVE_4, &STAGE_WAVE_5, &STAGE_WAVE_6, ];",
-      "sha256": "c483b02221612a621a1babf5ad802686df6fe55b1d3c543180ed9a8a974cfeb9",
+      "declaration": "pub const STAGE_STORE_WORLD_WAVES: [&[&str]; 7] = [ &STAGE_WAVE_0, &STAGE_WAVE_1, &STAGE_WAVE_2, &STAGE_WAVE_3, &STAGE_WAVE_4, &STAGE_WAVE_5, &STAGE_WAVE_6, ];",
+      "sha256": "c73e8deaa96dbbd17183db587c3eb92c6467907ea0f9c2b87c3b61044d441642",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
+    },
+    "lib::tcb_parsers::stmt_stage_core::STAGE_WAVE_0": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STAGE_WAVE_0: [&'static str; 1] = [\"NobleMemSem\"];",
+      "sha256": "6a47f2c8e19c46304dca5f5ec1989f4c50dfbc2001e98af12df9349889a18631",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
+    },
+    "lib::tcb_parsers::stmt_stage_core::STAGE_WAVE_1": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STAGE_WAVE_1: [&'static str; 1] = [\"X86_64MemSem\"];",
+      "sha256": "49fe20935ef0772ccd436bf8244c5bd012736e1ffe999574b386622388e1c8ca",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
+    },
+    "lib::tcb_parsers::stmt_stage_core::STAGE_WAVE_2": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STAGE_WAVE_2: [&'static str; 1] = [\"X86_64LoopInv\"];",
+      "sha256": "b55df9eb5f7f1571fc5027270cf0385ed0a23771797e54a8802f2eb5a8c47719",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
+    },
+    "lib::tcb_parsers::stmt_stage_core::STAGE_WAVE_3": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STAGE_WAVE_3: [&'static str; 3] = [\"X86_64Avx2Sem\", \"X86_64Fnv1aSem\", \"X86_64CksumSem\"];",
+      "sha256": "a4a2c6294401b9ec34db6278e1d4b699388688e8f8da20dded093d3e122a03e8",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
+    },
+    "lib::tcb_parsers::stmt_stage_core::STAGE_WAVE_4": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STAGE_WAVE_4: [&'static str; 2] = [\"X86_64MemEqSem\", \"X86_64RespIndexSem\"];",
+      "sha256": "e63262d47894eca62c89749b2013a3d1bf40895d3ebea62043b393e7b9c97939",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
+    },
+    "lib::tcb_parsers::stmt_stage_core::STAGE_WAVE_5": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STAGE_WAVE_5: [&'static str; 1] = [\"X86_64CallLinkSem\"];",
+      "sha256": "2a4c19e1fa9b2cbd514342f34b57ab823603ded4a9872239bd2cabe5835dfe40",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
+    },
+    "lib::tcb_parsers::stmt_stage_core::STAGE_WAVE_6": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STAGE_WAVE_6: [&'static str; 1] = [\"X86_64StoreWorldSem\"];",
+      "sha256": "68d8e2f4054d8634783f8bdcfc0fcd9bfc9e68ea11a1db9f42159a00e4860f65",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
+    },
+    "lib::tcb_parsers::stmt_stage_core::STAGE_WAVE_7": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const STAGE_WAVE_7: [&'static str; 1] = [\"NobleRfc8439Sem\"];",
+      "sha256": "61c6d9a2a865e856b65afb69da5db39e316864aa728123e333d486ba9f26f954",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/stmt_stage_core.rs"
     },
     "lib::tcb_parsers::stmt_stage_core::STMT_CALLEE_KIND_BYTES_EQ_AVX512": {

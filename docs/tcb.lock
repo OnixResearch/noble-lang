@@ -76,25 +76,21 @@
       "manifest_path": "crates/noble-pcc/Cargo.toml",
       "root_files": [
         "crates/noble-pcc/src/lib.rs",
-        "crates/noble-pcc/src/main.rs"
+        "crates/noble-pcc/bin/main.rs"
       ],
-      "no_std": false,
+      "no_std": true,
       "forbid_unsafe_code": true,
-      "verus_verified": false,
+      "verus_verified": true,
       "direct_workspace_deps": [
         "noble-pcc-elf-core",
-        "noble-pcc-core",
         "noble-ssa-ast",
-        "noble-verify-core"
+        "noble-verify-core",
+        "noble-os-port"
       ],
       "optional_workspace_deps": [
-        "noble-pcc-core"
+        "noble-os-port"
       ],
-      "direct_external_deps": [
-        "blake3",
-        "serde",
-        "serde_json"
-      ]
+      "direct_external_deps": []
     },
     {
       "name": "noble-witness-check",
@@ -102,41 +98,47 @@
       "manifest_path": "crates/noble-witness-check/Cargo.toml",
       "root_files": [
         "crates/noble-witness-check/src/lib.rs",
-        "crates/noble-witness-check/src/main.rs"
+        "crates/noble-witness-check/bin/main.rs"
       ],
-      "no_std": false,
+      "no_std": true,
       "forbid_unsafe_code": true,
-      "verus_verified": false,
+      "verus_verified": true,
       "direct_workspace_deps": [
         "noble-pcc",
         "noble-pcc-elf-core",
         "noble-ssa-ast",
-        "noble-verify-core"
+        "noble-verify-core",
+        "noble-os-port"
       ],
-      "direct_external_deps": [
-        "blake3",
-        "serde",
-        "serde_json"
-      ]
+      "optional_workspace_deps": [
+        "noble-os-port"
+      ],
+      "direct_external_deps": []
     }
   ],
   "allowed_external_crates": [
     {
+      "name": "noble-os-port",
+      "version": "0.1.0",
+      "role": "audited_os_syscall_shell",
+      "via": "optional cli-bin feature of noble-pcc and noble-witness-check (zero crypto/parsing/policy; outside #![no_std] TCB libraries)"
+    },
+    {
       "name": "blake3",
       "version": "1.8.8",
-      "role": "direct",
+      "role": "dev_only_external",
       "checksum": "64c0e36294adc8db531500e3f2b8ec75c4af9177271e9c6d33f93609d56e57cd"
     },
     {
       "name": "serde",
       "version": "1.0.229",
-      "role": "direct",
+      "role": "dev_only_external",
       "checksum": "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
     },
     {
       "name": "serde_json",
       "version": "1.0.154",
-      "role": "direct",
+      "role": "dev_only_external",
       "checksum": "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
     },
     {

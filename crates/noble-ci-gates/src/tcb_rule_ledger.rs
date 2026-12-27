@@ -1129,9 +1129,11 @@ pub fn verify_tcb_rule_ledger(
         }
 
         // Verify pinned toolchain constants directly against single-source `pins/verifier-toolchain.json`
-        // AND confirm `crates/noble-pcc/src/pcc_elf/toolchain.rs` includes the build.rs-generated pins.
+        // AND confirm `crates/noble-pcc/src/pcc_elf/{toolchain,verifier_pins}.rs` injects pins via build.rs `cargo:rustc-env`.
         let tc = lock_val.get("pinned_toolchain");
         let pcc_elf_src = reader.read_repo_file("crates/noble-pcc/src/pcc_elf/toolchain.rs");
+        let verifier_pins_src =
+            reader.read_repo_file("crates/noble-pcc/src/pcc_elf/verifier_pins.rs");
         let pins_json_src = reader.read_repo_file("pins/verifier-toolchain.json");
         let custody_src = reader.read_repo_file("crates/noble-pcc/src/release/custody.rs");
         let optb_src = reader.read_repo_file("crates/noble-pcc/src/release/option_b_sandbox.rs");
@@ -1154,11 +1156,13 @@ pub fn verify_tcb_rule_ledger(
                 Some(optb_text),
                 Some(lms_text),
             ) => {
-                if !pcc_elf_text
-                    .contains("include!(concat!(env!(\"OUT_DIR\"), \"/verifier_pins.rs\"))")
-                {
+                let has_env_pins = pcc_elf_text.contains("pub use super::verifier_pins::*;")
+                    && verifier_pins_src
+                        .as_deref()
+                        .is_some_and(|s| s.contains("env!(\"NOBLE_PIN_DEFAULT_LEAN_BIN\")"));
+                if !has_env_pins {
                     errors.push(format!(
-                        "{LOCK_REL}: crates/noble-pcc/src/pcc_elf/toolchain.rs must include build.rs-generated verifier_pins.rs"
+                        "{LOCK_REL}: crates/noble-pcc/src/pcc_elf/toolchain.rs must re-export build.rs env-injected verifier_pins.rs"
                     ));
                 }
                 match serde_json::from_str::<Value>(&pins_json_text) {

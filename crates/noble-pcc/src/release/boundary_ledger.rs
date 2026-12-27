@@ -226,7 +226,7 @@ impl FourLayerIdentity {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedAxiomEntry {
-    pub axiom: String,
+    pub axiom_name: String,
     pub merkle_pin_blake3: String,
 }
 
@@ -234,7 +234,7 @@ pub struct PinnedAxiomEntry {
 impl PinnedAxiomEntry {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn hf(&self, h: &mut HashBuf) {
-        h.lstr0(self.axiom.as_str());
+        h.lstr0(self.axiom_name.as_str());
         h.lstr0(self.merkle_pin_blake3.as_str());
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -242,14 +242,14 @@ impl PinnedAxiomEntry {
         let allowed: [&str; 2] = ["axiom", "merkle_pin_blake3"];
         obj.check_keys(&allowed)?;
         Ok(Self {
-            axiom: obj.string("axiom")?,
+            axiom_name: obj.string("axiom")?,
             merkle_pin_blake3: obj.string("merkle_pin_blake3")?,
         })
     }
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     fn write_json(&self, w: &mut JsonWriter) {
         w.begin_obj();
-        w.field_str("axiom", self.axiom.as_str());
+        w.field_str("axiom", self.axiom_name.as_str());
         w.field_str("merkle_pin_blake3", self.merkle_pin_blake3.as_str());
         w.end_obj();
     }
@@ -263,7 +263,7 @@ pub fn compiled_in_permitted_axiom_entries() -> Vec<PinnedAxiomEntry> {
     while i < PINNED_PERMITTED_AXIOM_MERKLE_PINS.len() {
         let (a, p) = PINNED_PERMITTED_AXIOM_MERKLE_PINS[i];
         out.push(PinnedAxiomEntry {
-            axiom: a.to_owned(),
+            axiom_name: a.to_owned(),
             merkle_pin_blake3: p.to_owned(),
         });
         i = i + 1;
@@ -1056,15 +1056,15 @@ pub fn verify_boundary_ledger_json(raw: &str) -> RRes<VerifiedBoundaryLedger> {
         let c = &body.permitted_axioms[2];
         validate_pinned_axiom_entries([
             (
-                a.axiom.as_str().as_bytes(),
+                a.axiom_name.as_str().as_bytes(),
                 a.merkle_pin_blake3.as_str().as_bytes(),
             ),
             (
-                b.axiom.as_str().as_bytes(),
+                b.axiom_name.as_str().as_bytes(),
                 b.merkle_pin_blake3.as_str().as_bytes(),
             ),
             (
-                c.axiom.as_str().as_bytes(),
+                c.axiom_name.as_str().as_bytes(),
                 c.merkle_pin_blake3.as_str().as_bytes(),
             ),
         ])

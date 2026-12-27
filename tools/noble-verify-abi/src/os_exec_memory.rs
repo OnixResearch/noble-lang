@@ -632,7 +632,7 @@ impl ExecMemoryPort for OsExecMemoryPort {
         // Hash staged bytes directly from the private RW mapping before RX transition (anti-TOCTOU).
         // SAFETY: `entry.ptr` is readable for `entry.requested_len` bytes.
         let staged = unsafe { core::slice::from_raw_parts(entry.ptr, entry.requested_len) };
-        let code_blake3 = *blake3::hash(staged).as_bytes();
+        let code_blake3 = noble_pcc_elf_core::blake3_core::blake3_hash_256(staged);
 
         let prot_rx = validate_wx_prot(PROT_READ | PROT_EXEC)?;
         // SAFETY: `entry.ptr` is a page-aligned live mapping of `entry.page_aligned_len` bytes.

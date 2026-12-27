@@ -202,7 +202,7 @@ fn make_canonical_ledger_json() -> (String, String) {
             "manifest_blake3": proven.manifest_blake3,
         },
         "permitted_axioms": permitted_axioms.iter().map(|a| serde_json::json!({
-            "axiom": a.axiom,
+            "axiom": a.axiom_name,
             "merkle_pin_blake3": a.merkle_pin_blake3,
         })).collect::<Vec<_>>(),
         "declared_axioms": declared_axioms,
@@ -770,9 +770,9 @@ fn boundary_audit_cli_and_offline_receipt_revalidation_fail_closed_and_stay_hone
 fn pinned_axiom_entries_match_exact_three_permitted_axioms() {
     let entries: Vec<PinnedAxiomEntry> = compiled_in_permitted_axiom_entries();
     assert_eq!(entries.len(), 3);
-    assert_eq!(entries[0].axiom, "propext");
-    assert_eq!(entries[1].axiom, "Classical.choice");
-    assert_eq!(entries[2].axiom, "Quot.sound");
+    assert_eq!(entries[0].axiom_name, "propext");
+    assert_eq!(entries[1].axiom_name, "Classical.choice");
+    assert_eq!(entries[2].axiom_name, "Quot.sound");
     for e in &entries {
         assert_eq!(e.merkle_pin_blake3.len(), 64);
     }
