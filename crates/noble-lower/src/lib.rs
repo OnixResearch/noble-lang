@@ -23,6 +23,7 @@ pub mod bridge_audit;
 pub mod build_ffi;
 pub mod crossover_search;
 pub mod emit_kernels;
+pub mod flat_dag_bridge;
 pub use noble_ssa::flat_eval;
 pub mod literal_find_avx2;
 pub mod lower_llvm_gpu;
