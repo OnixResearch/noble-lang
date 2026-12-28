@@ -205,7 +205,7 @@ in
         for tag in semantic-drift-ok schema-drift-ok rust-nickel-drift-ok arch-audit-ok; do
           case "$MERGED" in
             *"$tag"*) ;;
-            *) echo "GATE_FAIL:missing=$tag"; exit 0 ;;
+            *) printf '{"verdict":"GATE_FAIL:missing=%s","passed":false}\n' "$tag"; exit 0 ;;
           esac
         done
 
@@ -240,28 +240,28 @@ in
         # Stage 0 artifact check (`semantic-drift.sarif` required under VEIN_REQUIRE_HEAD=1, else `algo-equiv.json` allowed)
         if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
           if ! validate_json_file "$VEIN_AUDIT_OUT/semantic-drift.sarif"; then
-            echo "GATE_FAIL:require_head_missing_semantic_drift_sarif"
+            printf '{"verdict":"GATE_FAIL:require_head_missing_semantic_drift_sarif","passed":false}\n'
             exit 0
           fi
         else
           if ! validate_json_file "$VEIN_AUDIT_OUT/semantic-drift.sarif" && ! validate_json_file "$VEIN_AUDIT_OUT/algo-equiv.json"; then
-            echo "GATE_FAIL:missing_or_invalid_stage0_artifact"
+            printf '{"verdict":"GATE_FAIL:missing_or_invalid_stage0_artifact","passed":false}\n'
             exit 0
           fi
         fi
 
         # Stage 1 artifact check (`schema-drift.json` valid JSON with drifted_groups == 0; plus 5-SDK under VEIN_REQUIRE_HEAD=1)
         if ! check_zero_schema_drift "$VEIN_AUDIT_OUT/schema-drift.json"; then
-          echo "GATE_FAIL:schema_drift_nonzero_or_invalid_json"
+          printf '{"verdict":"GATE_FAIL:schema_drift_nonzero_or_invalid_json","passed":false}\n'
           exit 0
         fi
         if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
           if ! validate_json_file "$VEIN_AUDIT_OUT/schema-drift-5sdk.json"; then
-            echo "GATE_FAIL:require_head_missing_schema_drift_5sdk"
+            printf '{"verdict":"GATE_FAIL:require_head_missing_schema_drift_5sdk","passed":false}\n'
             exit 0
           fi
           if [ "${VEIN_FAIL_ON_SDK_DRIFT:-0}" = "1" ] && ! check_zero_schema_drift "$VEIN_AUDIT_OUT/schema-drift-5sdk.json"; then
-            echo "GATE_FAIL:sdk_schema_drift_nonzero"
+            printf '{"verdict":"GATE_FAIL:sdk_schema_drift_nonzero","passed":false}\n'
             exit 0
           fi
         fi
@@ -269,23 +269,23 @@ in
         # Stage 2 artifact check (`rust-nickel-drift.json` required under VEIN_REQUIRE_HEAD=1, else `nickel-seams.json` allowed)
         if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
           if ! validate_json_file "$VEIN_AUDIT_OUT/rust-nickel-drift.json"; then
-            echo "GATE_FAIL:require_head_missing_rust_nickel_drift"
+            printf '{"verdict":"GATE_FAIL:require_head_missing_rust_nickel_drift","passed":false}\n'
             exit 0
           fi
         else
           if ! validate_json_file "$VEIN_AUDIT_OUT/rust-nickel-drift.json" && ! validate_json_file "$VEIN_AUDIT_OUT/nickel-seams.json"; then
-            echo "GATE_FAIL:missing_or_invalid_stage2_artifact"
+            printf '{"verdict":"GATE_FAIL:missing_or_invalid_stage2_artifact","passed":false}\n'
             exit 0
           fi
         fi
 
         # Stage 3 artifact check (`arch-audit.json` valid JSON)
         if ! validate_json_file "$VEIN_AUDIT_OUT/arch-audit.json"; then
-          echo "GATE_FAIL:missing_or_invalid_arch_audit"
+          printf '{"verdict":"GATE_FAIL:missing_or_invalid_arch_audit","passed":false}\n'
           exit 0
         fi
 
-        echo "GATE_PASS"
+        printf '{"verdict":"GATE_PASS","passed":true}\n'
       "%,
 
       # Stage 6: Native Lattice Condition branching on GATE_PASS vs GATE_FAIL.

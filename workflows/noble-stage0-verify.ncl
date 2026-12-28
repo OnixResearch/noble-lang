@@ -104,22 +104,14 @@ let run = fun n cmd => common.run_repo_shell n 600 cmd in
       ++ "test -n \"$ha\" && test \"$ha\" = \"$hb\"; "
       ++ "echo repro-ok"
     ),
-    (config 4 "merge" "") & {
-      merge_policy = "collect",
-      merge_required_inputs = ["freestanding", "cli", "parity", "repro"],
-    },
+    common.settled_merge 600 4 ["freestanding", "cli", "parity", "repro"],
     run 5 (
       "result=$(cat); "
       ++ "for tag in freestanding-ok cli-ok parity-ok repro-ok; do "
-      ++ "case \"$result\" in *\"$tag\"*) ;; *) echo missing; exit 0;; esac; "
-      ++ "done; echo complete"
+      ++ "case \"$result\" in *\"$tag\"*) ;; *) printf '{\"complete\":false,\"missing\":\"%s\"}\\n' \"$tag\"; exit 0;; esac; "
+      ++ "done; printf '{\"complete\":true}\\n'"
     ),
-    (config 6 "condition" "") & {
-      condition_branches = [
-        { label = "pass", predicate = "contains:complete" },
-        { label = "fail", predicate = "contains:missing" },
-      ],
-    },
+    common.condition 600 6 (common.json_eq_bool_branches "/complete" "pass" "fail"),
     run 7 "echo 'noble-stage0-verify passed'",
     run 8 "echo 'noble-stage0-verify missing required evidence' >&2; exit 1",
   ],

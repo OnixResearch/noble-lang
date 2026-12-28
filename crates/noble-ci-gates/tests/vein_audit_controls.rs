@@ -133,12 +133,7 @@ fn repo_vein_toml_config_is_valid_zero_growth_and_sandbox_pure() {
     if let Some(vein) = resolve_tool("VEIN_BIN", "vein") {
         let out = Command::new(&vein)
             .current_dir(&root)
-            .args([
-                "--config",
-                ".vein.toml",
-                "--json",
-                "crates/noble-ssa-ast",
-            ])
+            .args(["--config", ".vein.toml", "--json", "crates/noble-ssa-ast"])
             .output()
             .expect("spawn vein --config .vein.toml");
         assert!(
@@ -280,7 +275,10 @@ fn lattice_vein_workflows_typecheck_evaluate_and_enforce_fail_closed_gates() {
 
         for (rel, expected_name) in [
             ("workflows/noble-vein-audit.ncl", "noble-vein-audit"),
-            ("workflows/noble-vein-proof-index.ncl", "noble-vein-proof-index"),
+            (
+                "workflows/noble-vein-proof-index.ncl",
+                "noble-vein-proof-index",
+            ),
         ] {
             let ev = Command::new(&nickel)
                 .current_dir(&root)
@@ -298,22 +296,26 @@ fn lattice_vein_workflows_typecheck_evaluate_and_enforce_fail_closed_gates() {
             let configs = dag["configs"].as_array().expect("configs array");
             let has_merge = configs.iter().any(|c| {
                 c["kind"] == "merge"
-                    && c["merge_policy"] == "collect"
+                    && c["merge_policy"] == "settled"
                     && c["merge_required_inputs"]
                         .as_array()
                         .is_some_and(|a| !a.is_empty())
             });
-            assert!(has_merge, "{rel} missing native collect merge node");
+            assert!(has_merge, "{rel} missing native settled merge node");
             let has_fail_closed_cond = configs.iter().any(|c| {
                 c["kind"] == "condition"
                     && c["condition_branches"].as_array().is_some_and(|branches| {
-                        branches.iter().any(|b| b["predicate"] == "contains:GATE_PASS")
-                            && branches.iter().any(|b| b["predicate"] == "contains:GATE_FAIL")
+                        branches
+                            .iter()
+                            .any(|b| b["predicate"] == "json_eq:/passed=true")
+                            && branches
+                                .iter()
+                                .any(|b| b["predicate"] == "json_eq:/passed=false")
                     })
             });
             assert!(
                 has_fail_closed_cond,
-                "{rel} missing fail-closed condition node (GATE_PASS/GATE_FAIL)"
+                "{rel} missing fail-closed json_eq condition node (/passed=true|false)"
             );
         }
     }
@@ -378,7 +380,9 @@ fn vein_schema_drift_negative_control_rejects_drifted_rust_nickel_contract() {
         neg_json["report"]["drifted_groups"].as_u64().unwrap_or(0) >= 1,
         "expected drifted_groups >= 1, got {neg_json}"
     );
-    let groups = neg_json["report"]["groups"].as_array().expect("groups array");
+    let groups = neg_json["report"]["groups"]
+        .as_array()
+        .expect("groups array");
     let envelope = groups
         .iter()
         .find(|g| g["schema_name"] == "PolicyEnvelope")
@@ -455,8 +459,7 @@ fn vein_weaker_validator_and_algo_equiv_negative_controls() {
         "vein --find-algo-equiv failed: {}",
         String::from_utf8_lossy(&eq_out.stderr)
     );
-    let eq_json: Value =
-        serde_json::from_slice(&eq_out.stdout).expect("parse algo-equiv JSON");
+    let eq_json: Value = serde_json::from_slice(&eq_out.stdout).expect("parse algo-equiv JSON");
     assert!(
         eq_json["match_count"].as_u64().unwrap_or(0) >= 1,
         "expected vein --find-algo-equiv to detect equivalent validators, got {eq_json}"
@@ -490,11 +493,7 @@ fn vein_weaker_validator_and_algo_equiv_negative_controls() {
     if help_text.contains("--find-semantic-drift") {
         // Full Lean-4-backed semantic drift gate on `vein 9841e63+`.
         let sd = Command::new(&vein)
-            .args([
-                "--json",
-                "--find-semantic-drift",
-                "--fail-on-weaker-drift",
-            ])
+            .args(["--json", "--find-semantic-drift", "--fail-on-weaker-drift"])
             .arg(drift_dir.path())
             .output()
             .expect("run vein --find-semantic-drift");
@@ -520,8 +519,7 @@ fn vein_weaker_validator_and_algo_equiv_negative_controls() {
             "vein near-clone scan failed: {}",
             String::from_utf8_lossy(&seam.stderr)
         );
-        let seam_json: Value =
-            serde_json::from_slice(&seam.stdout).expect("parse near-clone JSON");
+        let seam_json: Value = serde_json::from_slice(&seam.stdout).expect("parse near-clone JSON");
         let matches = seam_json["matches"].as_array().expect("matches array");
         assert!(
             !matches.is_empty(),

@@ -156,7 +156,7 @@ in
       shared.merge_config 4 ["baremetal", "loc_hygiene", "three_way_parity", "stage0_c89"],
 
       # Stage 5: Fail-closed gate evaluator.
-      run_stage 5 60 true m%"
+      run_stage 5 60 true m%%"
         set -eu
         MERGED="$(cat)"
         for tag in baremetal-nostd-ok loc-hygiene-ok three-way-parity-ok stage0-c89-ok; do
@@ -164,13 +164,13 @@ in
             *"$tag"*) ;;
             *)
               echo "MISSING required minimal-tcb evidence tag: $tag" >&2
-              printf 'GATE_FAIL missing=%s\n' "$tag"
+              printf '{"verdict":"GATE_FAIL","missing":"%s","passed":false}\n' "$tag"
               exit 0
               ;;
           esac
         done
-        printf 'GATE_PASS minimal_tcb_all_four_stages_verified\n'
-      "%,
+        printf '{"verdict":"GATE_PASS","detail":"minimal_tcb_all_four_stages_verified","passed":true}\n'
+      "%%,
 
       # Stage 6: Native Lattice condition branch.
       shared.condition_config 6 shared.fail_closed_branches,

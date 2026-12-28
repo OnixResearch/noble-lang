@@ -45,8 +45,9 @@ let shell_node = common.compact_shell_node in
 let merge_node = common.compact_merge_node in
 let condition_node = common.compact_condition_node in
 let shell = common.shell in
-let merge = common.merge 60 in
+let settled_merge = common.settled_merge 60 in
 let condition = common.condition 60 in
+let json_eq_bool_branches = common.json_eq_bool_branches in
 
 let prologue =
   "set -eu; "
@@ -156,7 +157,11 @@ let evaluate_verdict_cmd =
   ++ "  --neg-json \"$OUT_ROOT/neg-control-receipt.json\" "
   ++ "  --replay-json \"$OUT_ROOT/replay-receipt.json\" "
   ++ "  --out-json \"$OUT_ROOT/dst-verdict.json\"); "
-  ++ "echo \"noble-dst-verdict:$OUT\""
+  ++ "if [ \"$OUT\" = \"all_passed\" ]; then "
+  ++ "  printf '{\"all_passed\":true,\"verdict\":\"all_passed\"}\\n'; "
+  ++ "else "
+  ++ "  printf '{\"all_passed\":false,\"verdict\":\"denied\"}\\n'; "
+  ++ "fi"
 in
 
 let emit_verdict_cmd =
@@ -212,16 +217,13 @@ in
     shell 1 600 run_explore_cmd,
     shell 2 600 run_neg_control_cmd,
     shell 3 600 verify_replay_cmd,
-    merge 4 "collect" [
+    settled_merge 4 [
       "run_chaoscontrol_explore",
       "run_planted_bug_neg_control",
       "verify_deterministic_replay",
     ],
     shell 5 30 evaluate_verdict_cmd,
-    condition 6 [
-      { label = "all_passed", predicate = "contains:noble-dst-verdict:all_passed" },
-      { label = "denied", predicate = "contains:noble-dst-verdict:denied" },
-    ],
+    condition 6 (json_eq_bool_branches "/all_passed" "all_passed" "denied"),
     shell 7 30 emit_verdict_cmd,
     shell 8 15 fail_closed_denied_cmd,
   ],

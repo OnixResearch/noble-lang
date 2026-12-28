@@ -58,11 +58,9 @@ in
       "'PASS [PINNED-CLOSURE]'" "verus-ok"),
     run 5 (check "cargo --locked --offline xtask verify-pqc-ci --mode proof-boundaries"
       "'PASS: PQC-CI proof-boundaries mode' 'NobleByteLevenshtein verified' 'NoblePackedLevenshtein verified' 'NobleBlocksLevenshtein verified' 'NobleFullParserExecution verified' 'NobleProtocolExecution verified' 'NobleProtocolVectors verified' 'NobleProtocolComplete verified' 'NobleCtComposition verified'" "lean-ok"),
-    (config 6 "merge" "") & { merge_policy = "collect", merge_required_inputs = ["receipt", "facade", "roots", "parser", "verus", "lean"] },
-    run 7 "result=$(cat); for tag in receipt-ok facade-ok roots-ok parser-ok verus-ok lean-ok; do case \"$result\" in *\"$tag\"*) ;; *) echo missing; exit 0;; esac; done; echo complete",
-    (config 8 "condition" "") & { condition_branches = [
-      { label = "pass", predicate = "contains:complete" }, { label = "fail", predicate = "contains:missing" },
-    ] },
+    common.settled_merge 3600 6 ["receipt", "facade", "roots", "parser", "verus", "lean"],
+    run 7 "result=$(cat); for tag in receipt-ok facade-ok roots-ok parser-ok verus-ok lean-ok; do case \"$result\" in *\"$tag\"*) ;; *) printf '{\"complete\":false,\"missing\":\"%s\"}\\n' \"$tag\"; exit 0;; esac; done; printf '{\"complete\":true}\\n'",
+    common.condition 3600 8 (common.json_eq_bool_branches "/complete" "pass" "fail"),
     run 9 "echo 'noble-proof-replay passed'",
     run 10 "echo 'missing evidence' >&2; exit 1",
   ],

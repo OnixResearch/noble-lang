@@ -164,17 +164,17 @@ PY
       shared.merge_config 4 ["verus_gate", "hygiene_gate", "diff_fuzz_gate", "flake_vein_gate"],
 
       # Stage 5: Fail-closed gate evaluator verifying all 4 sentinels.
-      run_stage 5 120 true m%"
+      run_stage 5 120 true m%%"
         set -eu
         MERGED="$(cat)"
         for token in verus-gate-ok hygiene-gate-ok diff-fuzz-gate-ok flake-vein-gate-ok; do
           if ! printf '%s\n' "$MERGED" | grep -Fq -- "$token"; then
-            printf 'GATE_FAIL missing=%s\n' "$token"
+            printf '{"verdict":"GATE_FAIL","missing":"%s","passed":false}\n' "$token"
             exit 0
           fi
         done
-        printf 'GATE_PASS all_4_v1_release_gates_verified\n'
-      "%,
+        printf '{"verdict":"GATE_PASS","detail":"all_4_v1_release_gates_verified","passed":true}\n'
+      "%%,
 
       # Stage 6: Native Lattice Condition routing PASS vs FAIL.
       shared.condition_config 6 shared.fail_closed_branches,

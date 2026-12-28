@@ -149,12 +149,12 @@ in
         for tag in rust-index-ok lean-index-ok zero-oleans-ok; do
           case "$MERGED" in
             *"$tag"*) ;;
-            *) echo "GATE_FAIL:missing=$tag"; exit 0 ;;
+            *) printf '{"verdict":"GATE_FAIL:missing=%s","passed":false}\n' "$tag"; exit 0 ;;
           esac
         done
         OLEAN_COUNT="$(find "$LEAN_PROOFS_DIR" -type f -name '*.olean' | wc -l | tr -d ' ')"
         if [ "$OLEAN_COUNT" -ne 0 ]; then
-          echo "GATE_FAIL:stray_oleans=$OLEAN_COUNT"
+          printf '{"verdict":"GATE_FAIL:stray_oleans=%s","passed":false}\n' "$OLEAN_COUNT"
           exit 0
         fi
         validate_json() {
@@ -171,14 +171,14 @@ in
           fi
         }
         if ! validate_json "$VEIN_INDEX_OUT/verus-fleet-index.json"; then
-          echo "GATE_FAIL:missing_or_invalid_verus_fleet_index"
+          printf '{"verdict":"GATE_FAIL:missing_or_invalid_verus_fleet_index","passed":false}\n'
           exit 0
         fi
         if ! validate_json "$VEIN_INDEX_OUT/verified-fleet-index.json"; then
-          echo "GATE_FAIL:missing_or_invalid_verified_fleet_index"
+          printf '{"verdict":"GATE_FAIL:missing_or_invalid_verified_fleet_index","passed":false}\n'
           exit 0
         fi
-        echo "GATE_PASS"
+        printf '{"verdict":"GATE_PASS","passed":true}\n'
       "%,
 
       # Stage 5: Native Lattice Condition branching on GATE_PASS vs GATE_FAIL.

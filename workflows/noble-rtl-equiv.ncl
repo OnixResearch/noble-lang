@@ -52,8 +52,9 @@ let shell_node = common.compact_shell_node in
 let merge_node = common.compact_merge_node in
 let condition_node = common.compact_condition_node in
 let shell = common.shell in
-let merge = common.merge 180 in
+let settled_merge = common.settled_merge 180 in
 let condition = common.condition 180 in
+let json_eq_bool_branches = common.json_eq_bool_branches in
 let chacha_qr_wires =
   "w:s1_valid w:s1_last w:s1_a w:s1_b w:s1_c w:s1_d "
   ++ "w:s2_valid w:s2_last w:s2_a w:s2_b w:s2_c w:s2_d "
@@ -1089,7 +1090,7 @@ EXPECTED_KERNELS = {
 }
 
 def deny(reason):
-    print(f"RTL_EQUIV_DENIED {reason}")
+    print(json.dumps({"passed": False, "status": "RTL_EQUIV_DENIED", "reason": reason}, sort_keys=True, separators=(",", ":")))
     sys.exit(0)
 
 if "RTL_EQUIV_DENIED" in merged:
@@ -1171,16 +1172,13 @@ verified_summary = {
     "mutant_verdicts": mutant_checks,
     "stage3_evidence": stage3_ev,
 }
-print("VERIFIED_STAGE_SUMMARY_JSON=" + json.dumps(verified_summary, sort_keys=True, separators=(",", ":")))
-print(
-    f"RTL_EQUIV_ALL_VERDICTS status=PASS "
-    f"kernels={len(pre_synth_kernels)}/4 "
-    f"post_synth={len(post_synth_kernels)}/4 "
-    f"post_pnr={len(post_pnr_b3)}/4 "
-    f"bitstream_decompile={len(bitstream_b3)}/4 "
-    f"timing={len(timing_ok_kernels)}/4 "
-    f"mutants_rejected={mutants_rejected_count}/5"
-)
+verdict_doc = {
+    "passed": True,
+    "status": "PASS",
+    "verdict": "RTL_EQUIV_ALL_VERDICTS",
+    "summary": verified_summary,
+}
+print(json.dumps(verdict_doc, sort_keys=True, separators=(",", ":")))
 PY
 "$PYTHON" "$PY_SCRIPT"
 "%
@@ -1192,19 +1190,23 @@ let emit_pass_cmd =
   prologue
   ++ m%"PY_SCRIPT="$(mktemp)"; trap 'rm -f "$PY_SCRIPT"' EXIT;
 cat <<'PY' > "$PY_SCRIPT"
-import json, os, re, sys
+import json, os, sys
 
-inp = sys.stdin.read()
-if "RTL_EQUIV_ALL_VERDICTS status=PASS" not in inp or "RTL_EQUIV_DENIED" in inp:
+inp = sys.stdin.read().strip()
+try:
+    doc = json.loads(inp)
+except Exception:
+    sys.stderr.write("NOBLE_RTL_EQUIV_WORKFLOW_DENIED invalid_verdict_json\n")
+    sys.exit(1)
+if not isinstance(doc, dict) or doc.get("passed") is not True or doc.get("status") != "PASS":
     sys.stderr.write("NOBLE_RTL_EQUIV_WORKFLOW_DENIED missing_verified_pass_token\n")
     sys.exit(1)
 
 if os.environ.get("NOBLE_RTL_EMIT_RECEIPT", "") == "1":
-    m = re.search(r"VERIFIED_STAGE_SUMMARY_JSON=(\{[^\n]+\})", inp)
-    if not m:
+    vs = doc.get("summary")
+    if not isinstance(vs, dict):
         sys.stderr.write("NOBLE_RTL_EQUIV_WORKFLOW_DENIED missing_verified_stage_summary\n")
         sys.exit(1)
-    vs = json.loads(m.group(1))
     assert vs["pre_synth_equiv_passed"] == 4
     assert vs["post_synth_ecp5_equiv_passed"] == 4
     assert vs["post_pnr_equiv_passed"] == 4
@@ -1342,7 +1344,7 @@ in
     shell 2 420 post_pnr_nextpnr_equiv_cmd,
     shell 3 420 bitstream_decompile_equiv_cmd,
     shell 4 180 mutant_negative_control_cmd,
-    merge 5 "collect" [
+    settled_merge 5 [
       "pre_synth",
       "post_synth_ecp5",
       "post_pnr_nextpnr",
@@ -1350,10 +1352,7 @@ in
       "mutant_control",
     ],
     shell 6 60 summarize_verdict_cmd,
-    condition 7 [
-      { label = "passed", predicate = "contains:RTL_EQUIV_ALL_VERDICTS status=PASS" },
-      { label = "denied", predicate = "contains:RTL_EQUIV_DENIED" },
-    ],
+    condition 7 (json_eq_bool_branches "/passed" "passed" "denied"),
     shell 8 60 emit_pass_cmd,
     shell 9 60 fail_closed_cmd,
   ],

@@ -115,17 +115,17 @@ in
       shared.merge_config 2 ["dossier_bridge_gate", "foundry_daemon_gate"],
 
       # Stage 3: Fail-closed gate evaluator verifying both sentinels.
-      run_stage 3 120 true m%"
+      run_stage 3 120 true m%%"
         set -eu
         MERGED="$(cat)"
         for token in dossier-foundry-bridge-11-of-11-ok iroh-foundry-daemon-e2e-ok; do
           if ! printf '%s\n' "$MERGED" | grep -Fq -- "$token"; then
-            printf 'GATE_FAIL missing=%s\n' "$token"
+            printf '{"verdict":"GATE_FAIL","missing":"%s","passed":false}\n' "$token"
             exit 0
           fi
         done
-        printf 'GATE_PASS all_noble_v3_foundry_gates_verified\n'
-      "%,
+        printf '{"verdict":"GATE_PASS","detail":"all_noble_v3_foundry_gates_verified","passed":true}\n'
+      "%%,
 
       # Stage 4: Native Lattice Condition routing PASS vs FAIL.
       shared.condition_config 4 shared.fail_closed_branches,

@@ -146,7 +146,7 @@ in
   merge_config = fun nid req_inputs =>
     (mk_config nid "merge" "" [] 60 false)
     & {
-      merge_policy = "collect",
+      merge_policy = "settled",
       merge_required_inputs = req_inputs,
     },
 
@@ -157,8 +157,8 @@ in
     },
 
   fail_closed_branches = [
-    { label = "pass", predicate = "contains:GATE_PASS" },
-    { label = "fail", predicate = "contains:GATE_FAIL" },
+    { label = "pass", predicate = "json_eq:/passed=true" },
+    { label = "fail", predicate = "json_eq:/passed=false" },
   ],
 
   # Compact-grid (28x10) constructors (used by standalone DAG workflows).

@@ -302,7 +302,7 @@ in
         ],
 
       # Stage 8: Fail-closed gate evaluator.
-      run_stage 8 60 true m%"
+      run_stage 8 60 true m%%"
         set -eu
         MERGED="$(cat)"
         for tag in \
@@ -317,13 +317,13 @@ in
             *"$tag"*) ;;
             *)
               echo "MISSING required DDC/Ouroboros bootstrap evidence tag: $tag" >&2
-              printf 'GATE_FAIL missing=%s\n' "$tag"
+              printf '{"verdict":"GATE_FAIL","missing":"%s","passed":false}\n' "$tag"
               exit 0
               ;;
           esac
         done
-        printf 'GATE_PASS noble_ddc_ouroboros_bootstrap_all_seven_stages_verified\n'
-      "%,
+        printf '{"verdict":"GATE_PASS","detail":"noble_ddc_ouroboros_bootstrap_all_seven_stages_verified","passed":true}\n'
+      "%%,
 
       # Stage 9: Native Lattice condition branch.
       shared.condition_config 9 shared.fail_closed_branches,
