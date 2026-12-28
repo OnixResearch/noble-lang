@@ -643,6 +643,15 @@ pub fn audit_aapcs64_callee_saved(
     if insts.is_empty() {
         return Err(Aarch64LowerError::EmptyInstructionStream);
     }
+    let check_gpr = |pc_offset: usize, reg: A64Reg| -> Result<(), Aarch64LowerError> {
+        if is_protected_aapcs64_gpr(reg) {
+            return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg });
+        }
+        Ok(())
+    };
+    let sp_err = |pc_offset: usize, detail: String| {
+        Err(Aarch64LowerError::StackPointerViolation { pc_offset, detail })
+    };
     let mut sp_depth: i64 = 0;
     let mut saw_ret = false;
 
@@ -674,112 +683,82 @@ pub fn audit_aapcs64_callee_saved(
             | A64Inst::Movk { rd, .. }
             | A64Inst::Csinc { rd, .. }
             | A64Inst::Adr { rd, .. }
-            | A64Inst::Adrp { rd, .. } => {
-                if is_protected_aapcs64_gpr(rd) {
-                    return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rd });
-                }
-            }
+            | A64Inst::Adrp { rd, .. } => check_gpr(pc_offset, rd)?,
             A64Inst::LdrU8 { rt, .. }
             | A64Inst::LdrU16 { rt, .. }
             | A64Inst::LdrU32 { rt, .. }
-            | A64Inst::LdrU64 { rt, .. } => {
-                if is_protected_aapcs64_gpr(rt) {
-                    return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rt });
-                }
-            }
+            | A64Inst::LdrU64 { rt, .. } => check_gpr(pc_offset, rt)?,
             A64Inst::AndImm { rd, .. }
             | A64Inst::OrrImm { rd, .. }
             | A64Inst::EorImm { rd, .. } => {
                 if rd == A64Reg::SP {
-                    return Err(Aarch64LowerError::StackPointerViolation {
+                    return sp_err(
                         pc_offset,
-                        detail: "logical immediate must not target SP".to_string(),
-                    });
+                        "logical immediate must not target SP".to_string(),
+                    );
                 }
-                if is_protected_aapcs64_gpr(rd) {
-                    return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rd });
-                }
+                check_gpr(pc_offset, rd)?;
             }
             A64Inst::SubImm { rd, rn, imm12 } => {
                 if rd == A64Reg::SP {
                     if rn != A64Reg::SP {
-                        return Err(Aarch64LowerError::StackPointerViolation {
-                            pc_offset,
-                            detail: "sub_imm targeting SP must read SP".to_string(),
-                        });
+                        return sp_err(pc_offset, "sub_imm targeting SP must read SP".to_string());
                     }
                     if idx != 0 || u32::from(imm12) != expected_frame_bytes {
-                        return Err(Aarch64LowerError::StackPointerViolation {
+                        return sp_err(
                             pc_offset,
-                            detail: format!(
+                            format!(
                                 "unexpected SP decrement {imm12} (expected prologue frame {expected_frame_bytes})"
                             ),
-                        });
+                        );
                     }
                     sp_depth = sp_depth.saturating_add(i64::from(imm12));
-                } else if is_protected_aapcs64_gpr(rd) {
-                    return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rd });
+                } else {
+                    check_gpr(pc_offset, rd)?;
                 }
             }
             A64Inst::AddImm { rd, rn, imm12 } => {
                 if rd == A64Reg::SP {
                     if rn != A64Reg::SP {
-                        return Err(Aarch64LowerError::StackPointerViolation {
-                            pc_offset,
-                            detail: "add_imm targeting SP must read SP".to_string(),
-                        });
+                        return sp_err(pc_offset, "add_imm targeting SP must read SP".to_string());
                     }
                     if u32::from(imm12) != expected_frame_bytes {
-                        return Err(Aarch64LowerError::StackPointerViolation {
+                        return sp_err(
                             pc_offset,
-                            detail: format!(
+                            format!(
                                 "unexpected SP increment {imm12} (expected epilogue frame {expected_frame_bytes})"
                             ),
-                        });
+                        );
                     }
                     sp_depth = sp_depth.saturating_sub(i64::from(imm12));
-                } else if is_protected_aapcs64_gpr(rd) {
-                    return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rd });
+                } else {
+                    check_gpr(pc_offset, rd)?;
                 }
             }
             A64Inst::Ldp {
                 rt1, rt2, rn, mode, ..
             } => {
-                if is_protected_aapcs64_gpr(rt1) {
-                    return Err(Aarch64LowerError::CalleeSavedViolation {
-                        pc_offset,
-                        reg: rt1,
-                    });
-                }
-                if is_protected_aapcs64_gpr(rt2) {
-                    return Err(Aarch64LowerError::CalleeSavedViolation {
-                        pc_offset,
-                        reg: rt2,
-                    });
-                }
+                check_gpr(pc_offset, rt1)?;
+                check_gpr(pc_offset, rt2)?;
                 if mode != A64PairMode::SignedOffset {
                     if rn == A64Reg::SP {
-                        return Err(Aarch64LowerError::StackPointerViolation {
+                        return sp_err(
                             pc_offset,
-                            detail: "writeback LDP on SP not permitted in leaf audit".to_string(),
-                        });
+                            "writeback LDP on SP not permitted in leaf audit".to_string(),
+                        );
                     }
-                    if is_protected_aapcs64_gpr(rn) {
-                        return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rn });
-                    }
+                    check_gpr(pc_offset, rn)?;
                 }
             }
             A64Inst::Stp { rn, mode, .. } => {
                 if mode != A64PairMode::SignedOffset {
                     if rn == A64Reg::SP {
-                        return Err(Aarch64LowerError::StackPointerViolation {
+                        return sp_err(
                             pc_offset,
-                            detail: "writeback STP on SP not permitted in leaf audit".to_string(),
-                        });
+                            "writeback STP on SP not permitted in leaf audit".to_string(),
+                        );
                     }
-                    if is_protected_aapcs64_gpr(rn) {
-                        return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rn });
-                    }
+                    check_gpr(pc_offset, rn)?;
                 }
             }
             A64Inst::Bl { .. } | A64Inst::Blr { .. } => {
@@ -793,10 +772,10 @@ pub fn audit_aapcs64_callee_saved(
                     return Err(Aarch64LowerError::CalleeSavedViolation { pc_offset, reg: rn });
                 }
                 if sp_depth != 0 {
-                    return Err(Aarch64LowerError::StackPointerViolation {
+                    return sp_err(
                         pc_offset,
-                        detail: format!("RET reached with unbalanced SP depth {sp_depth}"),
-                    });
+                        format!("RET reached with unbalanced SP depth {sp_depth}"),
+                    );
                 }
                 saw_ret = true;
             }
@@ -931,6 +910,18 @@ pub fn verify_a64_static_cfg_and_sp(
         let inst = decoded[idx];
         let mut next_sp = cur_sp;
 
+        let check_sp_access = |width_label: &str, width_bytes: i64, byte_offset: u16| {
+            if cur_sp % 16 != 0 || i64::from(byte_offset) + width_bytes > cur_sp {
+                return Err(Aarch64LowerError::StackPointerViolation {
+                    pc_offset,
+                    detail: format!(
+                        "{width_label} stack access [sp, #{byte_offset}] outside frame {cur_sp} B"
+                    ),
+                });
+            }
+            Ok(())
+        };
+
         // Validate SP alignment & bounds for any SP-relative load/store or SP adjustment.
         match inst {
             A64Inst::SubImm {
@@ -974,16 +965,7 @@ pub fn verify_a64_static_cfg_and_sp(
                 rn: A64Reg::SP,
                 byte_offset,
                 ..
-            } => {
-                if cur_sp % 16 != 0 || i64::from(byte_offset) + 1 > cur_sp {
-                    return Err(Aarch64LowerError::StackPointerViolation {
-                        pc_offset,
-                        detail: format!(
-                            "u8 stack access [sp, #{byte_offset}] outside frame {cur_sp} B"
-                        ),
-                    });
-                }
-            }
+            } => check_sp_access("u8", 1, byte_offset)?,
             A64Inst::LdrU16 {
                 rn: A64Reg::SP,
                 byte_offset,
@@ -993,16 +975,7 @@ pub fn verify_a64_static_cfg_and_sp(
                 rn: A64Reg::SP,
                 byte_offset,
                 ..
-            } => {
-                if cur_sp % 16 != 0 || i64::from(byte_offset) + 2 > cur_sp {
-                    return Err(Aarch64LowerError::StackPointerViolation {
-                        pc_offset,
-                        detail: format!(
-                            "u16 stack access [sp, #{byte_offset}] outside frame {cur_sp} B"
-                        ),
-                    });
-                }
-            }
+            } => check_sp_access("u16", 2, byte_offset)?,
             A64Inst::LdrU32 {
                 rn: A64Reg::SP,
                 byte_offset,
@@ -1012,16 +985,7 @@ pub fn verify_a64_static_cfg_and_sp(
                 rn: A64Reg::SP,
                 byte_offset,
                 ..
-            } => {
-                if cur_sp % 16 != 0 || i64::from(byte_offset) + 4 > cur_sp {
-                    return Err(Aarch64LowerError::StackPointerViolation {
-                        pc_offset,
-                        detail: format!(
-                            "u32 stack access [sp, #{byte_offset}] outside frame {cur_sp} B"
-                        ),
-                    });
-                }
-            }
+            } => check_sp_access("u32", 4, byte_offset)?,
             A64Inst::LdrU64 {
                 rn: A64Reg::SP,
                 byte_offset,
@@ -1031,16 +995,7 @@ pub fn verify_a64_static_cfg_and_sp(
                 rn: A64Reg::SP,
                 byte_offset,
                 ..
-            } => {
-                if cur_sp % 16 != 0 || i64::from(byte_offset) + 8 > cur_sp {
-                    return Err(Aarch64LowerError::StackPointerViolation {
-                        pc_offset,
-                        detail: format!(
-                            "u64 stack access [sp, #{byte_offset}] outside frame {cur_sp} B"
-                        ),
-                    });
-                }
-            }
+            } => check_sp_access("u64", 8, byte_offset)?,
             A64Inst::Ldp {
                 rn: A64Reg::SP,
                 byte_offset,
@@ -2174,89 +2129,72 @@ impl TypedA64Builder {
             });
             return;
         }
-        let inv = !val;
-        if inv <= u64::from(u16::MAX) {
+        if let Ok(inv16) = u16::try_from(!val) {
             self.emit(A64Inst::Movn {
                 rd,
-                imm16: inv as u16,
+                imm16: inv16,
                 hw: 0,
             });
             return;
         }
-        let mut first = true;
+        let mut emitted = false;
         for hw in 0..4u8 {
-            let chunk = ((val >> (u32::from(hw) * 16)) & 0xFFFF) as u16;
-            if chunk != 0 {
-                if first {
-                    self.emit(A64Inst::Movz {
-                        rd,
-                        imm16: chunk,
-                        hw,
-                    });
-                    first = false;
+            let imm16 = ((val >> (u32::from(hw) * 16)) & 0xFFFF) as u16;
+            if imm16 != 0 {
+                let inst = if emitted {
+                    A64Inst::Movk { rd, imm16, hw }
                 } else {
-                    self.emit(A64Inst::Movk {
-                        rd,
-                        imm16: chunk,
-                        hw,
-                    });
-                }
+                    A64Inst::Movz { rd, imm16, hw }
+                };
+                self.emit(inst);
+                emitted = true;
             }
         }
     }
 
+    fn resolve_label_offset(&self, inst_idx: usize, label: &str) -> Result<i32, Aarch64LowerError> {
+        let target = *self
+            .labels
+            .get(label)
+            .ok_or_else(|| Aarch64LowerError::UndefinedLabel {
+                label: label.to_string(),
+            })?;
+        compute_branch_byte_offset(inst_idx, target, label)
+    }
+
     fn resolve(mut self) -> Result<Vec<A64Inst>, Aarch64LowerError> {
-        for fixup in self.fixups {
-            match fixup {
+        for fixup in std::mem::take(&mut self.fixups) {
+            let (inst_idx, inst) = match fixup {
                 TypedBranchFixup::B { inst_idx, label } => {
-                    let target = *self.labels.get(&label).ok_or_else(|| {
-                        Aarch64LowerError::UndefinedLabel {
-                            label: label.clone(),
-                        }
-                    })?;
-                    let byte_offset = compute_branch_byte_offset(inst_idx, target, &label)?;
-                    self.insts[inst_idx] = A64Inst::B { byte_offset };
+                    let byte_offset = self.resolve_label_offset(inst_idx, &label)?;
+                    (inst_idx, A64Inst::B { byte_offset })
                 }
                 TypedBranchFixup::BCond {
                     inst_idx,
                     cond,
                     label,
                 } => {
-                    let target = *self.labels.get(&label).ok_or_else(|| {
-                        Aarch64LowerError::UndefinedLabel {
-                            label: label.clone(),
-                        }
-                    })?;
-                    let byte_offset = compute_branch_byte_offset(inst_idx, target, &label)?;
-                    self.insts[inst_idx] = A64Inst::BCond { cond, byte_offset };
+                    let byte_offset = self.resolve_label_offset(inst_idx, &label)?;
+                    (inst_idx, A64Inst::BCond { cond, byte_offset })
                 }
                 TypedBranchFixup::Cbz {
                     inst_idx,
                     rt,
                     label,
                 } => {
-                    let target = *self.labels.get(&label).ok_or_else(|| {
-                        Aarch64LowerError::UndefinedLabel {
-                            label: label.clone(),
-                        }
-                    })?;
-                    let byte_offset = compute_branch_byte_offset(inst_idx, target, &label)?;
-                    self.insts[inst_idx] = A64Inst::Cbz { rt, byte_offset };
+                    let byte_offset = self.resolve_label_offset(inst_idx, &label)?;
+                    (inst_idx, A64Inst::Cbz { rt, byte_offset })
                 }
                 TypedBranchFixup::Cbnz {
                     inst_idx,
                     rt,
                     label,
                 } => {
-                    let target = *self.labels.get(&label).ok_or_else(|| {
-                        Aarch64LowerError::UndefinedLabel {
-                            label: label.clone(),
-                        }
-                    })?;
-                    let byte_offset = compute_branch_byte_offset(inst_idx, target, &label)?;
-                    self.insts[inst_idx] = A64Inst::Cbnz { rt, byte_offset };
+                    let byte_offset = self.resolve_label_offset(inst_idx, &label)?;
+                    (inst_idx, A64Inst::Cbnz { rt, byte_offset })
                 }
-            }
+            };
+            self.insts[inst_idx] = inst;
         }
         Ok(self.insts)
     }
@@ -2267,26 +2205,14 @@ fn compute_branch_byte_offset(
     to_idx: usize,
     label: &str,
 ) -> Result<i32, Aarch64LowerError> {
-    let from_b = i64::try_from(from_idx)
-        .ok()
-        .and_then(|v| v.checked_mul(4))
+    let to_bytes = |idx: usize| i64::try_from(idx).ok()?.checked_mul(4);
+    to_bytes(to_idx)
+        .zip(to_bytes(from_idx))
+        .and_then(|(to_b, from_b)| to_b.checked_sub(from_b))
+        .and_then(|delta| i32::try_from(delta).ok())
         .ok_or_else(|| Aarch64LowerError::BranchOffsetOverflow {
             label: label.to_string(),
-        })?;
-    let to_b = i64::try_from(to_idx)
-        .ok()
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(|| Aarch64LowerError::BranchOffsetOverflow {
-            label: label.to_string(),
-        })?;
-    let delta =
-        to_b.checked_sub(from_b)
-            .ok_or_else(|| Aarch64LowerError::BranchOffsetOverflow {
-                label: label.to_string(),
-            })?;
-    i32::try_from(delta).map_err(|_| Aarch64LowerError::BranchOffsetOverflow {
-        label: label.to_string(),
-    })
+        })
 }
 
 const fn align_up_16(n: usize) -> usize {
@@ -2411,40 +2337,23 @@ fn lower_stmt(
                 ScalarBinOp::Bxor => b.emit(A64Inst::EorReg { rd, rn: rl, rm: rr }),
                 ScalarBinOp::Shl => b.emit(A64Inst::LslReg { rd, rn: rl, rm: rr }),
                 ScalarBinOp::Shr => b.emit(A64Inst::LsrReg { rd, rn: rl, rm: rr }),
-                ScalarBinOp::Eq => {
+                ScalarBinOp::Eq
+                | ScalarBinOp::Ne
+                | ScalarBinOp::Ult
+                | ScalarBinOp::Ule
+                | ScalarBinOp::Slt
+                | ScalarBinOp::Sle => {
+                    let cond = match op {
+                        ScalarBinOp::Eq => A64Cond::Eq,
+                        ScalarBinOp::Ne => A64Cond::Ne,
+                        ScalarBinOp::Ult => A64Cond::Lo,
+                        ScalarBinOp::Ule => A64Cond::Ls,
+                        ScalarBinOp::Slt => A64Cond::Lt,
+                        ScalarBinOp::Sle => A64Cond::Le,
+                        _ => unreachable!(),
+                    };
                     b.emit(A64Inst::cmp_reg(rl, rr));
-                    let inst =
-                        A64Inst::cset(rd, A64Cond::Eq).map_err(Aarch64LowerError::EncodeFailed)?;
-                    b.emit(inst);
-                }
-                ScalarBinOp::Ne => {
-                    b.emit(A64Inst::cmp_reg(rl, rr));
-                    let inst =
-                        A64Inst::cset(rd, A64Cond::Ne).map_err(Aarch64LowerError::EncodeFailed)?;
-                    b.emit(inst);
-                }
-                ScalarBinOp::Ult => {
-                    b.emit(A64Inst::cmp_reg(rl, rr));
-                    let inst =
-                        A64Inst::cset(rd, A64Cond::Lo).map_err(Aarch64LowerError::EncodeFailed)?;
-                    b.emit(inst);
-                }
-                ScalarBinOp::Ule => {
-                    b.emit(A64Inst::cmp_reg(rl, rr));
-                    let inst =
-                        A64Inst::cset(rd, A64Cond::Ls).map_err(Aarch64LowerError::EncodeFailed)?;
-                    b.emit(inst);
-                }
-                ScalarBinOp::Slt => {
-                    b.emit(A64Inst::cmp_reg(rl, rr));
-                    let inst =
-                        A64Inst::cset(rd, A64Cond::Lt).map_err(Aarch64LowerError::EncodeFailed)?;
-                    b.emit(inst);
-                }
-                ScalarBinOp::Sle => {
-                    b.emit(A64Inst::cmp_reg(rl, rr));
-                    let inst =
-                        A64Inst::cset(rd, A64Cond::Le).map_err(Aarch64LowerError::EncodeFailed)?;
+                    let inst = A64Inst::cset(rd, cond).map_err(Aarch64LowerError::EncodeFailed)?;
                     b.emit(inst);
                 }
             }
@@ -2591,28 +2500,31 @@ fn lower_stmt(
             lower_stmt(b, a, num_slots, loop_exit, metrics)?;
             lower_stmt(b, c, num_slots, loop_exit, metrics)?;
         }
-        StoreWorldStmt::LoadBE { .. } => {
+        StoreWorldStmt::LoadBE { .. }
+        | StoreWorldStmt::StoreBE { .. }
+        | StoreWorldStmt::Call { .. }
+        | StoreWorldStmt::CallSW { .. } => {
+            let (op, detail) = match stmt {
+                StoreWorldStmt::LoadBE { .. } => (
+                    "load_be",
+                    "big-endian load not supported in AArch64 leaf lowerer",
+                ),
+                StoreWorldStmt::StoreBE { .. } => (
+                    "store_be",
+                    "big-endian store not supported in AArch64 leaf lowerer",
+                ),
+                StoreWorldStmt::Call { .. } => {
+                    ("call", "non-leaf scalar call not supported in leaf lowerer")
+                }
+                StoreWorldStmt::CallSW { .. } => (
+                    "call_sw",
+                    "non-leaf StoreWorld call not supported in leaf lowerer",
+                ),
+                _ => unreachable!(),
+            };
             return Err(Aarch64LowerError::UnsupportedStmt {
-                op: "load_be",
-                detail: "big-endian load not supported in AArch64 leaf lowerer".to_string(),
-            });
-        }
-        StoreWorldStmt::StoreBE { .. } => {
-            return Err(Aarch64LowerError::UnsupportedStmt {
-                op: "store_be",
-                detail: "big-endian store not supported in AArch64 leaf lowerer".to_string(),
-            });
-        }
-        StoreWorldStmt::Call { .. } => {
-            return Err(Aarch64LowerError::UnsupportedStmt {
-                op: "call",
-                detail: "non-leaf scalar call not supported in leaf lowerer".to_string(),
-            });
-        }
-        StoreWorldStmt::CallSW { .. } => {
-            return Err(Aarch64LowerError::UnsupportedStmt {
-                op: "call_sw",
-                detail: "non-leaf StoreWorld call not supported in leaf lowerer".to_string(),
+                op,
+                detail: detail.to_string(),
             });
         }
         StoreWorldStmt::BreakIf { cond_slot } => {
@@ -3117,12 +3029,28 @@ fn sym_eval_a64_straight_line(
                 write_z(&mut regs, rd, v);
                 last_cmp = Some((a, b));
             }
-            A64Inst::AddReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Add, read_z(&regs, rn)?, read_z(&regs, rm)?);
-                write_z(&mut regs, rd, v);
-            }
-            A64Inst::SubReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Sub, read_z(&regs, rn)?, read_z(&regs, rm)?);
+            A64Inst::AddReg { rd, rn, rm }
+            | A64Inst::SubReg { rd, rn, rm }
+            | A64Inst::Mul { rd, rn, rm }
+            | A64Inst::AndReg { rd, rn, rm }
+            | A64Inst::OrrReg { rd, rn, rm }
+            | A64Inst::EorReg { rd, rn, rm }
+            | A64Inst::LslReg { rd, rn, rm }
+            | A64Inst::LsrReg { rd, rn, rm }
+            | A64Inst::AsrReg { rd, rn, rm } => {
+                let op = match inst {
+                    A64Inst::AddReg { .. } => SymOp::Add,
+                    A64Inst::SubReg { .. } => SymOp::Sub,
+                    A64Inst::Mul { .. } => SymOp::Mul,
+                    A64Inst::AndReg { .. } => SymOp::Band,
+                    A64Inst::OrrReg { .. } => SymOp::Bor,
+                    A64Inst::EorReg { .. } => SymOp::Bxor,
+                    A64Inst::LslReg { .. } => SymOp::Shl,
+                    A64Inst::LsrReg { .. } => SymOp::Shr,
+                    A64Inst::AsrReg { .. } => SymOp::Asr,
+                    _ => unreachable!(),
+                };
+                let v = dag.bin(op, read_z(&regs, rn)?, read_z(&regs, rm)?);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::SubsReg { rd, rn, rm } => {
@@ -3132,59 +3060,21 @@ fn sym_eval_a64_straight_line(
                 write_z(&mut regs, rd, v);
                 last_cmp = Some((a, b));
             }
-            A64Inst::Mul { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Mul, read_z(&regs, rn)?, read_z(&regs, rm)?);
-                write_z(&mut regs, rd, v);
-            }
-            A64Inst::AndReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Band, read_z(&regs, rn)?, read_z(&regs, rm)?);
-                write_z(&mut regs, rd, v);
-            }
-            A64Inst::OrrReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Bor, read_z(&regs, rn)?, read_z(&regs, rm)?);
-                write_z(&mut regs, rd, v);
-            }
-            A64Inst::EorReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Bxor, read_z(&regs, rn)?, read_z(&regs, rm)?);
-                write_z(&mut regs, rd, v);
-            }
-            A64Inst::AndImm { rd, rn, imm } => {
+            A64Inst::AndImm { rd, rn, imm }
+            | A64Inst::OrrImm { rd, rn, imm }
+            | A64Inst::EorImm { rd, rn, imm } => {
                 if rd == A64Reg::SP {
                     return None;
                 }
+                let op = match inst {
+                    A64Inst::AndImm { .. } => SymOp::Band,
+                    A64Inst::OrrImm { .. } => SymOp::Bor,
+                    A64Inst::EorImm { .. } => SymOp::Bxor,
+                    _ => unreachable!(),
+                };
                 let a = read_z(&regs, rn)?;
                 let ic = dag.c(imm);
-                let v = dag.bin(SymOp::Band, a, ic);
-                write_z(&mut regs, rd, v);
-            }
-            A64Inst::OrrImm { rd, rn, imm } => {
-                if rd == A64Reg::SP {
-                    return None;
-                }
-                let a = read_z(&regs, rn)?;
-                let ic = dag.c(imm);
-                let v = dag.bin(SymOp::Bor, a, ic);
-                write_z(&mut regs, rd, v);
-            }
-            A64Inst::EorImm { rd, rn, imm } => {
-                if rd == A64Reg::SP {
-                    return None;
-                }
-                let a = read_z(&regs, rn)?;
-                let ic = dag.c(imm);
-                let v = dag.bin(SymOp::Bxor, a, ic);
-                write_z(&mut regs, rd, v);
-            }
-            A64Inst::LslReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Shl, read_z(&regs, rn)?, read_z(&regs, rm)?);
-                write_z(&mut regs, rd, v);
-            }
-            A64Inst::LsrReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Shr, read_z(&regs, rn)?, read_z(&regs, rm)?);
-                write_z(&mut regs, rd, v);
-            }
-            A64Inst::AsrReg { rd, rn, rm } => {
-                let v = dag.bin(SymOp::Asr, read_z(&regs, rn)?, read_z(&regs, rm)?);
+                let v = dag.bin(op, a, ic);
                 write_z(&mut regs, rd, v);
             }
             A64Inst::LslImm { rd, rn, shamt } => {
@@ -3382,10 +3272,11 @@ fn verify_non_stack_memory_parity(
     frame_bytes: u32,
     args: &[u64],
 ) -> Result<(), Aarch64LowerError> {
-    for (&addr, &ref_b) in ref_mem {
+    let check_addr = |addr: u64| {
         if is_tv_stack_addr(addr, frame_bytes) {
-            continue;
+            return Ok(());
         }
+        let ref_b = ref_mem.get(&addr).copied().unwrap_or(0);
         let got_b = a64_mem.get(&addr).copied().unwrap_or(0);
         if got_b != ref_b {
             return Err(Aarch64LowerError::TranslationValidationFailed {
@@ -3394,19 +3285,10 @@ fn verify_non_stack_memory_parity(
                 ),
             });
         }
-    }
-    for (&addr, &got_b) in a64_mem {
-        if is_tv_stack_addr(addr, frame_bytes) {
-            continue;
-        }
-        let ref_b = ref_mem.get(&addr).copied().unwrap_or(0);
-        if got_b != ref_b {
-            return Err(Aarch64LowerError::TranslationValidationFailed {
-                detail: format!(
-                    "memory parity mismatch at addr=0x{addr:x} for args={args:?}: ir=0x{ref_b:02x}, a64=0x{got_b:02x}"
-                ),
-            });
-        }
+        Ok(())
+    };
+    for &addr in ref_mem.keys().chain(a64_mem.keys()) {
+        check_addr(addr)?;
     }
     Ok(())
 }
@@ -4215,73 +4097,63 @@ pub fn eval_a64_insts(
                 rt,
                 rn,
                 byte_offset,
-            } => {
-                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
-                let v = st.read_mem_le(addr, 1);
-                st.write_reg_z(rt, v);
             }
-            A64Inst::LdrU16 {
+            | A64Inst::LdrU16 {
+                rt,
+                rn,
+                byte_offset,
+            }
+            | A64Inst::LdrU32 {
+                rt,
+                rn,
+                byte_offset,
+            }
+            | A64Inst::LdrU64 {
                 rt,
                 rn,
                 byte_offset,
             } => {
+                let width = match inst {
+                    A64Inst::LdrU8 { .. } => 1,
+                    A64Inst::LdrU16 { .. } => 2,
+                    A64Inst::LdrU32 { .. } => 4,
+                    A64Inst::LdrU64 { .. } => 8,
+                    _ => unreachable!(),
+                };
                 let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
-                let v = st.read_mem_le(addr, 2);
-                st.write_reg_z(rt, v);
-            }
-            A64Inst::LdrU32 {
-                rt,
-                rn,
-                byte_offset,
-            } => {
-                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
-                let v = st.read_mem_le(addr, 4);
-                st.write_reg_z(rt, v);
-            }
-            A64Inst::LdrU64 {
-                rt,
-                rn,
-                byte_offset,
-            } => {
-                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
-                let v = st.read_mem_le(addr, 8);
+                let v = st.read_mem_le(addr, width);
                 st.write_reg_z(rt, v);
             }
             A64Inst::StrU8 {
                 rt,
                 rn,
                 byte_offset,
-            } => {
-                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
-                let v = st.read_reg_z(rt);
-                st.write_mem_le(addr, v, 1);
             }
-            A64Inst::StrU16 {
+            | A64Inst::StrU16 {
+                rt,
+                rn,
+                byte_offset,
+            }
+            | A64Inst::StrU32 {
+                rt,
+                rn,
+                byte_offset,
+            }
+            | A64Inst::StrU64 {
                 rt,
                 rn,
                 byte_offset,
             } => {
+                let width = match inst {
+                    A64Inst::StrU8 { .. } => 1,
+                    A64Inst::StrU16 { .. } => 2,
+                    A64Inst::StrU32 { .. } => 4,
+                    A64Inst::StrU64 { .. } => 8,
+                    _ => unreachable!(),
+                };
                 let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
                 let v = st.read_reg_z(rt);
-                st.write_mem_le(addr, v, 2);
-            }
-            A64Inst::StrU32 {
-                rt,
-                rn,
-                byte_offset,
-            } => {
-                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
-                let v = st.read_reg_z(rt);
-                st.write_mem_le(addr, v, 4);
-            }
-            A64Inst::StrU64 {
-                rt,
-                rn,
-                byte_offset,
-            } => {
-                let addr = st.read_reg_sp(rn).wrapping_add(u64::from(byte_offset));
-                let v = st.read_reg_z(rt);
-                st.write_mem_le(addr, v, 8);
+                st.write_mem_le(addr, v, width);
             }
             A64Inst::Stp {
                 rt1,
@@ -4353,4 +4225,3 @@ pub fn eval_a64_insts(
         Err(A64EvalError::FuelExhausted { steps: st.steps })
     }
 }
-

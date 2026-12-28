@@ -24,13 +24,16 @@ use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::nssa_call_emit::package_linked_pic_elf64_so;
 use crate::shared_ra::kits::x86_64::{
-    backward_dead_def_elim, forward_bb_value_numbering, regalloc_inst_effect, PeepholeInst,
-    RaInstEffect as InstEffect,
+    backward_dead_def_elim, forward_bb_value_numbering, regalloc_inst_effect, remap_disp_for_base,
+    PeepholeInst, RaInstEffect as InstEffect,
 };
 use crate::store_world_locations::{
     location_report, EmittedLoop, ImageFacts, LocationReport, SlotLocation,
 };
-use crate::store_world_regalloc::{compile_store_world_regalloc, compute_uevar_mustdef};
+use crate::store_world_regalloc::{
+    check_for_loop_slots, compile_store_world_regalloc, compute_uevar_mustdef,
+    emit_branch_bodies_with, visit_stmt_read_slots,
+};
 use crate::x86_typed::{
     AluOp, BranchRelaxPolicy, CondCode, DispKind, Gpr, LabelId, MemWidth, RegAllocInst, ShiftOp,
     SpillDisp, SuperoptTypedInst, TypedAsmItem, TypedAsmProgram, X86ExtEncodeError, Ymm,
@@ -1130,50 +1133,9 @@ fn detect_simd_loop(
 // ============================================================================
 
 fn count_slot_reads(stmt: &StoreWorldStmt, reads: &mut BTreeMap<usize, usize>) {
-    let mut bump = |s: usize| *reads.entry(s).or_insert(0) += 1;
-    match stmt {
-        StoreWorldStmt::Nop | StoreWorldStmt::SetConst { .. } => {}
-        StoreWorldStmt::Copy { src, .. } => bump(*src),
-        StoreWorldStmt::BinOp { lhs, rhs, .. } => {
-            bump(*lhs);
-            bump(*rhs);
-        }
-        StoreWorldStmt::Load { base, idx, .. } | StoreWorldStmt::LoadBE { base, idx, .. } => {
-            bump(*base);
-            bump(*idx);
-        }
-        StoreWorldStmt::Store { base, idx, val, .. }
-        | StoreWorldStmt::StoreBE { base, idx, val, .. } => {
-            bump(*base);
-            bump(*idx);
-            bump(*val);
-        }
-        StoreWorldStmt::Call { args, .. } | StoreWorldStmt::CallSW { args, .. } => {
-            for &a in args {
-                bump(a);
-            }
-        }
-        StoreWorldStmt::IfNz {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            bump(*cond);
-            count_slot_reads(then_body, reads);
-            count_slot_reads(else_body, reads);
-        }
-        StoreWorldStmt::ForLoop {
-            count_slot, body, ..
-        } => {
-            bump(*count_slot);
-            count_slot_reads(body, reads);
-        }
-        StoreWorldStmt::BreakIf { cond_slot } => bump(*cond_slot),
-        StoreWorldStmt::Pair(a, b) => {
-            count_slot_reads(a, reads);
-            count_slot_reads(b, reads);
-        }
-    }
+    visit_stmt_read_slots(stmt, false, &mut |s| {
+        *reads.entry(s).or_insert(0) += 1;
+    });
 }
 
 fn find_fused_conds(
@@ -1493,30 +1455,6 @@ fn collect_known_u32_slots(
     arity: usize,
     num_slots: usize,
 ) -> BTreeSet<usize> {
-    fn collect_iter_slots(stmt: &StoreWorldStmt, iters: &mut BTreeSet<usize>) {
-        match stmt {
-            StoreWorldStmt::Pair(a, b) => {
-                collect_iter_slots(a, iters);
-                collect_iter_slots(b, iters);
-            }
-            StoreWorldStmt::IfNz {
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_iter_slots(then_body, iters);
-                collect_iter_slots(else_body, iters);
-            }
-            StoreWorldStmt::ForLoop {
-                iter_slot, body, ..
-            } => {
-                iters.insert(*iter_slot);
-                collect_iter_slots(body, iters);
-            }
-            _ => {}
-        }
-    }
-
     fn slot_is_u32(s: usize, known: &BTreeSet<usize>, consts: &BTreeMap<usize, u64>) -> bool {
         known.contains(&s) || consts.get(&s).is_some_and(|&v| v <= 0xffff_ffff)
     }
@@ -1598,7 +1536,7 @@ fn collect_known_u32_slots(
     }
 
     let mut iters = BTreeSet::new();
-    collect_iter_slots(stmt, &mut iters);
+    collect_loop_iter_slots(stmt, &mut iters);
 
     let mut known = BTreeSet::new();
     for s in arity..num_slots {
@@ -1710,114 +1648,131 @@ fn match_rol32_imm_4(
     };
 
     // Variant R3a
-    if let (
-        StoreWorldStmt::BinOp {
-            op: ScalarBinOp::Shl,
-            dst: t1,
-            lhs: x1,
-            rhs: k_slot,
-        },
-        StoreWorldStmt::BinOp {
-            op: ScalarBinOp::Band,
-            dst: t1m,
-            lhs: m_lhs,
-            rhs: m_rhs,
-        },
-        StoreWorldStmt::BinOp {
-            op: ScalarBinOp::Shr,
-            dst: t2,
-            lhs: x2,
-            rhs: rk_slot,
-        },
-        StoreWorldStmt::BinOp {
-            op: comb_op,
-            dst,
-            lhs: c_lhs,
-            rhs: c_rhs,
-        },
-    ) = (seq[idx], seq[idx + 1], seq[idx + 2], seq[idx + 3])
-    {
+    let check_r3 = |comb_op: ScalarBinOp,
+                    x1: usize,
+                    x2: usize,
+                    t1: usize,
+                    t1m: usize,
+                    t2: usize,
+                    m_lhs: usize,
+                    m_rhs: usize,
+                    c_lhs: usize,
+                    c_rhs: usize,
+                    dst: usize,
+                    k_slot: usize,
+                    rk_slot: usize,
+                    temps: [usize; 3]|
+     -> Option<(usize, u8, usize, [usize; 3])> {
         if matches!(comb_op, ScalarBinOp::Bor | ScalarBinOp::Bxor)
-            && *x1 == *x2
-            && is_u32(*x1)
-            && match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t1)
-            && ((*c_lhs == *t1m && *c_rhs == *t2) || (*c_lhs == *t2 && *c_rhs == *t1m))
-            && *t1 != *x1
-            && *t1m != *x1
-            && *t2 != *x1
-            && *t1 != *t1m
-            && *t1 != *t2
-            && *t1m != *t2
-            && *dst != *t1
-            && *dst != *t1m
-            && *dst != *t2
-            && temp_ok(*t1)
-            && temp_ok(*t1m)
-            && temp_ok(*t2)
+            && x1 == x2
+            && is_u32(x1)
+            && match_u32_mask_operand(m_lhs, m_rhs, consts) == Some(t1)
+            && ((c_lhs == t1m && c_rhs == t2) || (c_lhs == t2 && c_rhs == t1m))
+            && t1 != x1
+            && t1m != x1
+            && t2 != x1
+            && t1 != t1m
+            && t1 != t2
+            && t1m != t2
+            && dst != t1
+            && dst != t1m
+            && dst != t2
+            && temp_ok(t1)
+            && temp_ok(t1m)
+            && temp_ok(t2)
         {
-            if let (Some(&k_raw), Some(&rk_raw)) = (consts.get(k_slot), consts.get(rk_slot)) {
+            if let (Some(&k_raw), Some(&rk_raw)) = (consts.get(&k_slot), consts.get(&rk_slot)) {
                 let k = k_raw & 63;
                 let rk = rk_raw & 63;
                 if (1..=31).contains(&k) && k + rk == 32 {
-                    return Some((*x1, k as u8, *dst, [*t1, *t1m, *t2]));
+                    return Some((x1, k as u8, dst, temps));
                 }
             }
         }
-    }
+        None
+    };
 
-    // Variant R3b
+    // Variants R3a & R3b
+    let r3_prefix = match (seq[idx], seq[idx + 1], seq[idx + 2]) {
+        (
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Shl,
+                dst: t1,
+                lhs: x1,
+                rhs: k_slot,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst: t1m,
+                lhs: m_lhs,
+                rhs: m_rhs,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Shr,
+                dst: t2,
+                lhs: x2,
+                rhs: rk_slot,
+            },
+        ) => Some((
+            *x1,
+            *x2,
+            *t1,
+            *t1m,
+            *t2,
+            *m_lhs,
+            *m_rhs,
+            *k_slot,
+            *rk_slot,
+            [*t1, *t1m, *t2],
+        )),
+        (
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Shr,
+                dst: t2,
+                lhs: x2,
+                rhs: rk_slot,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Shl,
+                dst: t1,
+                lhs: x1,
+                rhs: k_slot,
+            },
+            StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Band,
+                dst: t1m,
+                lhs: m_lhs,
+                rhs: m_rhs,
+            },
+        ) => Some((
+            *x1,
+            *x2,
+            *t1,
+            *t1m,
+            *t2,
+            *m_lhs,
+            *m_rhs,
+            *k_slot,
+            *rk_slot,
+            [*t2, *t1, *t1m],
+        )),
+        _ => None,
+    };
     if let (
-        StoreWorldStmt::BinOp {
-            op: ScalarBinOp::Shr,
-            dst: t2,
-            lhs: x2,
-            rhs: rk_slot,
-        },
-        StoreWorldStmt::BinOp {
-            op: ScalarBinOp::Shl,
-            dst: t1,
-            lhs: x1,
-            rhs: k_slot,
-        },
-        StoreWorldStmt::BinOp {
-            op: ScalarBinOp::Band,
-            dst: t1m,
-            lhs: m_lhs,
-            rhs: m_rhs,
-        },
+        Some((x1, x2, t1, t1m, t2, m_lhs, m_rhs, k_slot, rk_slot, temps)),
         StoreWorldStmt::BinOp {
             op: comb_op,
             dst,
             lhs: c_lhs,
             rhs: c_rhs,
         },
-    ) = (seq[idx], seq[idx + 1], seq[idx + 2], seq[idx + 3])
+    ) = (r3_prefix, seq[idx + 3])
     {
-        if matches!(comb_op, ScalarBinOp::Bor | ScalarBinOp::Bxor)
-            && *x1 == *x2
-            && is_u32(*x1)
-            && match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t1)
-            && ((*c_lhs == *t1m && *c_rhs == *t2) || (*c_lhs == *t2 && *c_rhs == *t1m))
-            && *t1 != *x1
-            && *t1m != *x1
-            && *t2 != *x1
-            && *t1 != *t1m
-            && *t1 != *t2
-            && *t1m != *t2
-            && *dst != *t1
-            && *dst != *t1m
-            && *dst != *t2
-            && temp_ok(*t1)
-            && temp_ok(*t1m)
-            && temp_ok(*t2)
-        {
-            if let (Some(&k_raw), Some(&rk_raw)) = (consts.get(k_slot), consts.get(rk_slot)) {
-                let k = k_raw & 63;
-                let rk = rk_raw & 63;
-                if (1..=31).contains(&k) && k + rk == 32 {
-                    return Some((*x1, k as u8, *dst, [*t2, *t1, *t1m]));
-                }
-            }
+        if let Some(m) = check_r3(
+            *comb_op, x1, x2, t1, t1m, t2, m_lhs, m_rhs, *c_lhs, *c_rhs, *dst, k_slot, rk_slot,
+            temps,
+        ) {
+            return Some(m);
         }
     }
 
@@ -2159,7 +2114,7 @@ fn match_peephole_at(
     if idx + 1 < seq.len() {
         if let (
             StoreWorldStmt::BinOp {
-                op: ScalarBinOp::Add,
+                op: op @ (ScalarBinOp::Add | ScalarBinOp::Sub),
                 dst: t,
                 lhs,
                 rhs,
@@ -2176,46 +2131,22 @@ fn match_peephole_at(
                 && *dst != *t
                 && temp_ok(*t)
             {
-                return Some(PeepholeMatch::with_temps(
+                let fused = if *op == ScalarBinOp::Add {
                     FusedPeephole::Add32Wrap {
                         lhs: *lhs,
                         rhs: *rhs,
                         dst: *dst,
                         consumed: 2,
-                    },
-                    &[*t],
-                ));
-            }
-        }
-
-        if let (
-            StoreWorldStmt::BinOp {
-                op: ScalarBinOp::Sub,
-                dst: t,
-                lhs,
-                rhs,
-            },
-            StoreWorldStmt::BinOp {
-                op: ScalarBinOp::Band,
-                dst,
-                lhs: m_lhs,
-                rhs: m_rhs,
-            },
-        ) = (seq[idx], seq[idx + 1])
-        {
-            if match_u32_mask_operand(*m_lhs, *m_rhs, consts) == Some(*t)
-                && *dst != *t
-                && temp_ok(*t)
-            {
-                return Some(PeepholeMatch::with_temps(
+                    }
+                } else {
                     FusedPeephole::Sub32Wrap {
                         lhs: *lhs,
                         rhs: *rhs,
                         dst: *dst,
                         consumed: 2,
-                    },
-                    &[*t],
-                ));
+                    }
+                };
+                return Some(PeepholeMatch::with_temps(fused, &[*t]));
             }
         }
 
@@ -3901,29 +3832,198 @@ impl<'a> SuperoptEmitter<'a> {
     ) -> Result<(), CallError> {
         let then_empty = self.is_effectively_nop(then_body);
         let else_empty = self.is_effectively_nop(else_body);
-        if else_empty {
-            let end_lbl = self.asm.new_label();
-            self.asm.jcc(jcc_if_false, end_lbl);
-            self.emit_stmt(then_body)?;
-            self.asm.bind_label(end_lbl);
-            Ok(())
-        } else if then_empty {
-            let end_lbl = self.asm.new_label();
-            self.asm.jcc(jcc_if_true, end_lbl);
-            self.emit_stmt(else_body)?;
-            self.asm.bind_label(end_lbl);
-            Ok(())
+        emit_branch_bodies_with(
+            self,
+            |s| &mut s.asm,
+            then_empty,
+            else_empty,
+            jcc_if_false,
+            jcc_if_true,
+            |s| s.emit_stmt(then_body),
+            |s| s.emit_stmt(else_body),
+        )
+    }
+
+    fn emit_forward_overlap_guard_maybe_rax(
+        &mut self,
+        dst_r: Gpr,
+        src_r: Gpr,
+        fallback_lbl: LabelId,
+    ) {
+        if src_r == Gpr::Rax {
+            // Spilled source is materialized in Rax; emit forward-overlap guard
+            // for `1 <= dst_r - src < 32` without clobbering dst_r:
+            //   sub rax, dst_r; neg rax; sub rax, 1; cmp rax, 31; jb fallback_lbl
+            emit_alu_rr(&mut self.asm, AluOp::Sub, Gpr::Rax, dst_r);
+            self.asm.push(SuperoptTypedInst::Neg64(Gpr::Rax));
+            emit_alu_ri(&mut self.asm, AluOp::Sub, Gpr::Rax, 1);
+            emit_cmp_ri(&mut self.asm, Gpr::Rax, 31);
+            self.asm.jcc(CondCode::Ult, fallback_lbl);
         } else {
-            let else_lbl = self.asm.new_label();
-            let end_lbl = self.asm.new_label();
-            self.asm.jcc(jcc_if_false, else_lbl);
-            self.emit_stmt(then_body)?;
-            self.asm.jmp(end_lbl);
-            self.asm.bind_label(else_lbl);
-            self.emit_stmt(else_body)?;
-            self.asm.bind_label(end_lbl);
-            Ok(())
+            self.emit_forward_overlap_guard(dst_r, 0, src_r, fallback_lbl);
         }
+    }
+
+    fn emit_avx2_binary_chunks(
+        &mut self,
+        chunks: usize,
+        dst_r: Gpr,
+        s1_r: Gpr,
+        s2_r: Gpr,
+        is_xor: bool,
+    ) {
+        for c in 0..chunks {
+            let disp = (c * 32) as i32;
+            emit_vmovdqu_load(&mut self.asm, Ymm::Ymm0, s1_r, disp, &mut self.stats);
+            emit_vmovdqu_load(&mut self.asm, Ymm::Ymm1, s2_r, disp, &mut self.stats);
+            if is_xor {
+                emit_vpxor(
+                    &mut self.asm,
+                    Ymm::Ymm0,
+                    Ymm::Ymm0,
+                    Ymm::Ymm1,
+                    &mut self.stats,
+                );
+            } else {
+                emit_vpaddd(
+                    &mut self.asm,
+                    Ymm::Ymm0,
+                    Ymm::Ymm0,
+                    Ymm::Ymm1,
+                    &mut self.stats,
+                );
+            }
+            emit_vmovdqu_store(&mut self.asm, dst_r, disp, Ymm::Ymm0, &mut self.stats);
+        }
+    }
+
+    fn emit_store_simd_iter_final(
+        &mut self,
+        iter_slot: usize,
+        final_val: u64,
+    ) -> Result<(), CallError> {
+        match self.loc(iter_slot)? {
+            SlotLoc::Reg(ir) => {
+                emit_mov_imm(&mut self.asm, ir, final_val, &mut self.stats);
+            }
+            SlotLoc::Stack(off) => {
+                emit_mov_imm(&mut self.asm, Gpr::Rax, final_val, &mut self.stats);
+                emit_store_stack(&mut self.asm, off, Gpr::Rax)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn emit_load_stmt(
+        &mut self,
+        rc: MemRegionClass,
+        width: LoadWidth,
+        dst: usize,
+        base: usize,
+        idx: usize,
+        big_endian: bool,
+    ) -> Result<(), CallError> {
+        let dst_loc = self.loc(dst)?;
+        if matches!(dst_loc, SlotLoc::Dead) && rc == MemRegionClass::Ram {
+            return Ok(());
+        }
+        let (base_reg, idx_reg, disp) = self.resolve_base_index(base, idx)?;
+        let target = match dst_loc {
+            SlotLoc::Reg(dr) => dr,
+            _ => Gpr::Rax,
+        };
+        emit_mem_load(&mut self.asm, width, target, base_reg, idx_reg, disp);
+        if big_endian {
+            emit_bswap_load(&mut self.asm, width, target);
+        }
+        self.store_reg_to_slot(dst, target)
+    }
+
+    fn emit_fused_short_circuit_if(
+        &mut self,
+        is_or: bool,
+        op1: ScalarBinOp,
+        l1: usize,
+        r1: usize,
+        op2: ScalarBinOp,
+        l2: usize,
+        r2: usize,
+        then_body: &StoreWorldStmt,
+        else_body: &StoreWorldStmt,
+    ) -> Result<(), CallError> {
+        let then_empty = self.is_effectively_nop(then_body);
+        let else_empty = self.is_effectively_nop(else_body);
+        if then_empty && else_empty {
+            return Ok(());
+        }
+        let sw1 = self.emit_cmp_slots_maybe_swap(l1, r1)?;
+        let j1 = cmp_jcc_swapped(op1, sw1, is_or);
+        match (is_or, then_empty, else_empty) {
+            (false, _, true) => {
+                let end_lbl = self.asm.new_label();
+                self.asm.jcc(j1, end_lbl);
+                let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
+                self.asm.jcc(cmp_jcc_swapped(op2, sw2, false), end_lbl);
+                self.emit_stmt(then_body)?;
+                self.asm.bind_label(end_lbl);
+            }
+            (false, true, false) => {
+                let else_lbl = self.asm.new_label();
+                let end_lbl = self.asm.new_label();
+                self.asm.jcc(j1, else_lbl);
+                let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
+                self.asm.jcc(cmp_jcc_swapped(op2, sw2, true), end_lbl);
+                self.asm.bind_label(else_lbl);
+                self.emit_stmt(else_body)?;
+                self.asm.bind_label(end_lbl);
+            }
+            (false, false, false) => {
+                let else_lbl = self.asm.new_label();
+                let end_lbl = self.asm.new_label();
+                self.asm.jcc(j1, else_lbl);
+                let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
+                self.asm.jcc(cmp_jcc_swapped(op2, sw2, false), else_lbl);
+                self.emit_stmt(then_body)?;
+                self.asm.jmp(end_lbl);
+                self.asm.bind_label(else_lbl);
+                self.emit_stmt(else_body)?;
+                self.asm.bind_label(end_lbl);
+            }
+            (true, _, true) => {
+                let then_lbl = self.asm.new_label();
+                let end_lbl = self.asm.new_label();
+                self.asm.jcc(j1, then_lbl);
+                let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
+                self.asm.jcc(cmp_jcc_swapped(op2, sw2, false), end_lbl);
+                self.asm.bind_label(then_lbl);
+                self.emit_stmt(then_body)?;
+                self.asm.bind_label(end_lbl);
+            }
+            (true, true, false) => {
+                let end_lbl = self.asm.new_label();
+                self.asm.jcc(j1, end_lbl);
+                let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
+                self.asm.jcc(cmp_jcc_swapped(op2, sw2, true), end_lbl);
+                self.emit_stmt(else_body)?;
+                self.asm.bind_label(end_lbl);
+            }
+            (true, false, false) => {
+                let then_lbl = self.asm.new_label();
+                let else_lbl = self.asm.new_label();
+                let end_lbl = self.asm.new_label();
+                self.asm.jcc(j1, then_lbl);
+                let sw2 = self.emit_cmp_slots_maybe_swap(l2, r2)?;
+                self.asm.jcc(cmp_jcc_swapped(op2, sw2, false), else_lbl);
+                self.asm.bind_label(then_lbl);
+                self.emit_stmt(then_body)?;
+                self.asm.jmp(end_lbl);
+                self.asm.bind_label(else_lbl);
+                self.emit_stmt(else_body)?;
+                self.asm.bind_label(end_lbl);
+            }
+        }
+        Ok(())
     }
 
     fn emit_alu_binop(
@@ -4029,27 +4129,18 @@ impl<'a> SuperoptEmitter<'a> {
         };
 
         if let SlotLoc::Reg(dr) = dst_loc {
-            if let SlotLoc::Const(c) = rhs_loc {
-                if let Some(imm) = fits_i32(c) {
-                    self.load_slot_into(lhs, dr)?;
-                    if imm != 0 || op == ScalarBinOp::Band {
-                        emit_alu_ri(&mut self.asm, alu_op, dr, imm);
-                        self.stats.imm_alu_folded += 1;
-                    }
-                    return Ok(());
+            let imm_pair = match (lhs_loc, rhs_loc) {
+                (_, SlotLoc::Const(c)) => fits_i32(c).map(|imm| (lhs, imm)),
+                (SlotLoc::Const(c), _) if commutative => fits_i32(c).map(|imm| (rhs, imm)),
+                _ => None,
+            };
+            if let Some((src_slot, imm)) = imm_pair {
+                self.load_slot_into(src_slot, dr)?;
+                if imm != 0 || op == ScalarBinOp::Band {
+                    emit_alu_ri(&mut self.asm, alu_op, dr, imm);
+                    self.stats.imm_alu_folded += 1;
                 }
-            }
-            if commutative {
-                if let SlotLoc::Const(c) = lhs_loc {
-                    if let Some(imm) = fits_i32(c) {
-                        self.load_slot_into(rhs, dr)?;
-                        if imm != 0 || op == ScalarBinOp::Band {
-                            emit_alu_ri(&mut self.asm, alu_op, dr, imm);
-                            self.stats.imm_alu_folded += 1;
-                        }
-                        return Ok(());
-                    }
-                }
+                return Ok(());
             }
             if let SlotLoc::Reg(rr) = rhs_loc {
                 if dr != rr {
@@ -4351,51 +4442,15 @@ impl<'a> SuperoptEmitter<'a> {
                             self.load_slot_into(src2_slot, Gpr::Rax)?;
                             Gpr::Rax
                         };
-                        if s2_check == Gpr::Rax {
-                            // Need to compare dst_r - rax without clobbering rax first:
-                            // `sub rax, dst_r; neg rax` -> dst_r - s2
-                            emit_alu_rr(&mut self.asm, AluOp::Sub, Gpr::Rax, dst_r);
-                            self.asm.push(SuperoptTypedInst::Neg64(Gpr::Rax));
-                            emit_alu_ri(&mut self.asm, AluOp::Sub, Gpr::Rax, 1);
-                            emit_cmp_ri(&mut self.asm, Gpr::Rax, 31);
-                            self.asm.jcc(CondCode::Ult, fallback_lbl);
-                        } else {
-                            self.emit_forward_overlap_guard(dst_r, 0, s2_check, fallback_lbl);
-                        }
+                        self.emit_forward_overlap_guard_maybe_rax(dst_r, s2_check, fallback_lbl);
                     }
                 }
 
                 let s2_r = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
-                for c in 0..chunks {
-                    let disp = (c * 32) as i32;
-                    emit_vmovdqu_load(&mut self.asm, Ymm::Ymm0, s1_r, disp, &mut self.stats);
-                    emit_vmovdqu_load(&mut self.asm, Ymm::Ymm1, s2_r, disp, &mut self.stats);
-                    emit_vpxor(
-                        &mut self.asm,
-                        Ymm::Ymm0,
-                        Ymm::Ymm0,
-                        Ymm::Ymm1,
-                        &mut self.stats,
-                    );
-                    emit_vmovdqu_store(&mut self.asm, dst_r, disp, Ymm::Ymm0, &mut self.stats);
-                }
+                self.emit_avx2_binary_chunks(chunks, dst_r, s1_r, s2_r, true);
                 emit_vzeroupper(&mut self.asm, &mut self.stats);
                 // Preserve exact final iter_slot value (`count = 32 * chunks`)!
-                match self.loc(it)? {
-                    SlotLoc::Reg(ir) => {
-                        emit_mov_imm(&mut self.asm, ir, (chunks * 32) as u64, &mut self.stats);
-                    }
-                    SlotLoc::Stack(off) => {
-                        emit_mov_imm(
-                            &mut self.asm,
-                            Gpr::Rax,
-                            (chunks * 32) as u64,
-                            &mut self.stats,
-                        );
-                        emit_store_stack(&mut self.asm, off, Gpr::Rax)?;
-                    }
-                    _ => {}
-                }
+                self.emit_store_simd_iter_final(it, (chunks * 32) as u64)?;
                 self.asm.bind_label(simd_end_lbl);
                 self.stats.avx2_xor32_loops += 1;
 
@@ -4471,15 +4526,7 @@ impl<'a> SuperoptEmitter<'a> {
                     }
                     if !no_ov2 {
                         let s2_r = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
-                        if s2_r == Gpr::Rax {
-                            emit_alu_rr(&mut self.asm, AluOp::Sub, Gpr::Rax, dst_r);
-                            self.asm.push(SuperoptTypedInst::Neg64(Gpr::Rax));
-                            emit_alu_ri(&mut self.asm, AluOp::Sub, Gpr::Rax, 1);
-                            emit_cmp_ri(&mut self.asm, Gpr::Rax, 31);
-                            self.asm.jcc(CondCode::Ult, fallback_lbl);
-                        } else {
-                            self.emit_forward_overlap_guard(dst_r, 0, s2_r, fallback_lbl);
-                        }
+                        self.emit_forward_overlap_guard_maybe_rax(dst_r, s2_r, fallback_lbl);
                     }
                     if let Some(md) = mirror_dst_slot {
                         if !no_ov_m {
@@ -4490,22 +4537,7 @@ impl<'a> SuperoptEmitter<'a> {
                             } else {
                                 self.emit_forward_overlap_guard(md_r, 0, s1_r, fallback_lbl);
                                 let s2_c = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
-                                if s2_c != Gpr::Rax {
-                                    self.emit_forward_overlap_guard(md_r, 0, s2_c, fallback_lbl);
-                                } else {
-                                    // Spilled src2 is materialized in Rax; emit forward-overlap
-                                    // guard for `1 <= md_r - src2 < 32` without clobbering md_r:
-                                    //   sub rax, md_r   -> rax = src2 - md_r
-                                    //   neg rax         -> rax = md_r - src2
-                                    //   sub rax, 1      -> rax = (md_r - src2) - 1
-                                    //   cmp rax, 31
-                                    //   jb fallback_lbl
-                                    emit_alu_rr(&mut self.asm, AluOp::Sub, Gpr::Rax, md_r);
-                                    self.asm.push(SuperoptTypedInst::Neg64(Gpr::Rax));
-                                    emit_alu_ri(&mut self.asm, AluOp::Sub, Gpr::Rax, 1);
-                                    emit_cmp_ri(&mut self.asm, Gpr::Rax, 31);
-                                    self.asm.jcc(CondCode::Ult, fallback_lbl);
-                                }
+                                self.emit_forward_overlap_guard_maybe_rax(md_r, s2_c, fallback_lbl);
                                 self.emit_forward_overlap_guard(md_r, 0, dst_r, fallback_lbl);
                             }
                         }
@@ -4564,51 +4596,13 @@ impl<'a> SuperoptEmitter<'a> {
                     // Non-mirror path: write only dst
                     self.asm.bind_label(skip_mirror_lbl);
                     let s2_r2 = self.materialize_in_reg(src2_slot, Gpr::Rax)?;
-                    for c in 0..chunks {
-                        let disp = (c * 32) as i32;
-                        emit_vmovdqu_load(&mut self.asm, Ymm::Ymm0, s1_r, disp, &mut self.stats);
-                        emit_vmovdqu_load(&mut self.asm, Ymm::Ymm1, s2_r2, disp, &mut self.stats);
-                        emit_vpaddd(
-                            &mut self.asm,
-                            Ymm::Ymm0,
-                            Ymm::Ymm0,
-                            Ymm::Ymm1,
-                            &mut self.stats,
-                        );
-                        emit_vmovdqu_store(&mut self.asm, dst_r, disp, Ymm::Ymm0, &mut self.stats);
-                    }
+                    self.emit_avx2_binary_chunks(chunks, dst_r, s1_r, s2_r2, false);
                     self.asm.bind_label(after_chunks_lbl);
                 } else {
-                    for c in 0..chunks {
-                        let disp = (c * 32) as i32;
-                        emit_vmovdqu_load(&mut self.asm, Ymm::Ymm0, s1_r, disp, &mut self.stats);
-                        emit_vmovdqu_load(&mut self.asm, Ymm::Ymm1, s2_r, disp, &mut self.stats);
-                        emit_vpaddd(
-                            &mut self.asm,
-                            Ymm::Ymm0,
-                            Ymm::Ymm0,
-                            Ymm::Ymm1,
-                            &mut self.stats,
-                        );
-                        emit_vmovdqu_store(&mut self.asm, dst_r, disp, Ymm::Ymm0, &mut self.stats);
-                    }
+                    self.emit_avx2_binary_chunks(chunks, dst_r, s1_r, s2_r, false);
                 }
                 emit_vzeroupper(&mut self.asm, &mut self.stats);
-                match self.loc(it)? {
-                    SlotLoc::Reg(ir) => {
-                        emit_mov_imm(&mut self.asm, ir, (chunks * 8) as u64, &mut self.stats);
-                    }
-                    SlotLoc::Stack(off) => {
-                        emit_mov_imm(
-                            &mut self.asm,
-                            Gpr::Rax,
-                            (chunks * 8) as u64,
-                            &mut self.stats,
-                        );
-                        emit_store_stack(&mut self.asm, off, Gpr::Rax)?;
-                    }
-                    _ => {}
-                }
+                self.emit_store_simd_iter_final(it, (chunks * 8) as u64)?;
                 self.asm.bind_label(simd_end_lbl);
                 self.stats.avx2_add32_8x_loops += 1;
 
@@ -4678,21 +4672,7 @@ impl<'a> SuperoptEmitter<'a> {
                     emit_vmovdqu_store(&mut self.asm, dst_r, d_disp, Ymm::Ymm0, &mut self.stats);
                 }
                 emit_vzeroupper(&mut self.asm, &mut self.stats);
-                match self.loc(it)? {
-                    SlotLoc::Reg(ir) => {
-                        emit_mov_imm(&mut self.asm, ir, (chunks * 8) as u64, &mut self.stats);
-                    }
-                    SlotLoc::Stack(off) => {
-                        emit_mov_imm(
-                            &mut self.asm,
-                            Gpr::Rax,
-                            (chunks * 8) as u64,
-                            &mut self.stats,
-                        );
-                        emit_store_stack(&mut self.asm, off, Gpr::Rax)?;
-                    }
-                    _ => {}
-                }
+                self.emit_store_simd_iter_final(it, (chunks * 8) as u64)?;
                 self.asm.bind_label(simd_end_lbl);
                 self.stats.avx2_copy32_loops += 1;
 
@@ -4705,6 +4685,21 @@ impl<'a> SuperoptEmitter<'a> {
                 Ok(())
             }
         }
+    }
+
+    fn peephole_dst_reg(
+        &self,
+        dst: usize,
+        is_non_mat: fn(SlotLoc) -> bool,
+    ) -> Result<Option<Gpr>, CallError> {
+        let dst_loc = self.loc(dst)?;
+        if is_non_mat(dst_loc) {
+            return Ok(None);
+        }
+        Ok(Some(match dst_loc {
+            SlotLoc::Reg(dr) => dr,
+            _ => Gpr::Rax,
+        }))
     }
 
     fn emit_peephole(&mut self, kind: FusedPeephole) -> Result<(), CallError> {
@@ -4722,13 +4717,8 @@ impl<'a> SuperoptEmitter<'a> {
             FusedPeephole::Rol64Imm {
                 src_x, shamt, dst, ..
             } => {
-                let dst_loc = self.loc(dst)?;
-                if is_non_mat(dst_loc) {
+                let Some(target) = self.peephole_dst_reg(dst, is_non_mat)? else {
                     return Ok(());
-                }
-                let target = match dst_loc {
-                    SlotLoc::Reg(dr) => dr,
-                    _ => Gpr::Rax,
                 };
                 self.load_slot_into(src_x, target)?;
                 emit_rol64_imm(&mut self.asm, target, shamt);
@@ -4742,13 +4732,8 @@ impl<'a> SuperoptEmitter<'a> {
                 dst,
                 ..
             } => {
-                let dst_loc = self.loc(dst)?;
-                if is_non_mat(dst_loc) {
+                let Some(target) = self.peephole_dst_reg(dst, is_non_mat)? else {
                     return Ok(());
-                }
-                let target = match dst_loc {
-                    SlotLoc::Reg(dr) => dr,
-                    _ => Gpr::Rax,
                 };
                 self.load_slot_into(rot_slot, Gpr::Rcx)?;
                 self.load_slot_into(src_x, target)?;
@@ -4760,13 +4745,8 @@ impl<'a> SuperoptEmitter<'a> {
             FusedPeephole::Rol32Imm {
                 src_x, shamt, dst, ..
             } => {
-                let dst_loc = self.loc(dst)?;
-                if is_non_mat(dst_loc) {
+                let Some(target) = self.peephole_dst_reg(dst, is_non_mat)? else {
                     return Ok(());
-                }
-                let target = match dst_loc {
-                    SlotLoc::Reg(dr) => dr,
-                    _ => Gpr::Rax,
                 };
                 self.load_slot_into(src_x, target)?;
                 emit_rol32_imm(&mut self.asm, target, shamt);
@@ -4976,13 +4956,8 @@ impl<'a> SuperoptEmitter<'a> {
             FusedPeephole::Mul32ImmWrap {
                 src_x, imm32, dst, ..
             } => {
-                let dst_loc = self.loc(dst)?;
-                if is_non_mat(dst_loc) {
+                let Some(target) = self.peephole_dst_reg(dst, is_non_mat)? else {
                     return Ok(());
-                }
-                let target = match dst_loc {
-                    SlotLoc::Reg(dr) => dr,
-                    _ => Gpr::Rax,
                 };
                 let sr = self.materialize_in_reg(src_x, Gpr::Rax)?;
                 emit_imul32_rri(&mut self.asm, target, sr, imm32);
@@ -4994,13 +4969,8 @@ impl<'a> SuperoptEmitter<'a> {
             FusedPeephole::AddAddImmLea {
                 a, b, disp, dst, ..
             } => {
-                let dst_loc = self.loc(dst)?;
-                if is_non_mat(dst_loc) {
+                let Some(target) = self.peephole_dst_reg(dst, is_non_mat)? else {
                     return Ok(());
-                }
-                let target = match dst_loc {
-                    SlotLoc::Reg(dr) => dr,
-                    _ => Gpr::Rax,
                 };
                 let ar = self.materialize_in_reg(a, Gpr::Rax)?;
                 let br = self.materialize_in_reg(b, Gpr::Rcx)?;
@@ -5011,13 +4981,8 @@ impl<'a> SuperoptEmitter<'a> {
             }
 
             FusedPeephole::Shl1AddSelf { src_x, dst, .. } => {
-                let dst_loc = self.loc(dst)?;
-                if is_non_mat(dst_loc) {
+                let Some(target) = self.peephole_dst_reg(dst, is_non_mat)? else {
                     return Ok(());
-                }
-                let target = match dst_loc {
-                    SlotLoc::Reg(dr) => dr,
-                    _ => Gpr::Rax,
                 };
                 let sr = self.materialize_in_reg(src_x, Gpr::Rax)?;
                 emit_imul_rri(&mut self.asm, target, sr, 3);
@@ -5183,102 +5148,24 @@ impl<'a> SuperoptEmitter<'a> {
                                 continue;
                             }
                             (
-                                ScalarBinOp::Band,
+                                comb_op @ (ScalarBinOp::Band | ScalarBinOp::Bor),
                                 StoreWorldStmt::IfNz {
                                     cond,
                                     then_body,
                                     else_body,
                                 },
                             ) if *cond == *comb => {
-                                let then_empty = self.is_effectively_nop(then_body);
-                                let else_empty = self.is_effectively_nop(else_body);
-                                if !(then_empty && else_empty) {
-                                    let sw1 = self.emit_cmp_slots_maybe_swap(*l1, *r1)?;
-                                    let j1_false = cmp_jcc_swapped(*op1, sw1, false);
-                                    if else_empty {
-                                        let end_lbl = self.asm.new_label();
-                                        self.asm.jcc(j1_false, end_lbl);
-                                        let sw2 = self.emit_cmp_slots_maybe_swap(*l2, *r2)?;
-                                        self.asm.jcc(cmp_jcc_swapped(*op2, sw2, false), end_lbl);
-                                        self.emit_stmt(then_body)?;
-                                        self.asm.bind_label(end_lbl);
-                                    } else if then_empty {
-                                        let else_lbl = self.asm.new_label();
-                                        let end_lbl = self.asm.new_label();
-                                        self.asm.jcc(j1_false, else_lbl);
-                                        let sw2 = self.emit_cmp_slots_maybe_swap(*l2, *r2)?;
-                                        self.asm.jcc(cmp_jcc_swapped(*op2, sw2, true), end_lbl);
-                                        self.asm.bind_label(else_lbl);
-                                        self.emit_stmt(else_body)?;
-                                        self.asm.bind_label(end_lbl);
-                                    } else {
-                                        let else_lbl = self.asm.new_label();
-                                        let end_lbl = self.asm.new_label();
-                                        self.asm.jcc(j1_false, else_lbl);
-                                        let sw2 = self.emit_cmp_slots_maybe_swap(*l2, *r2)?;
-                                        self.asm.jcc(cmp_jcc_swapped(*op2, sw2, false), else_lbl);
-                                        self.emit_stmt(then_body)?;
-                                        self.asm.jmp(end_lbl);
-                                        self.asm.bind_label(else_lbl);
-                                        self.emit_stmt(else_body)?;
-                                        self.asm.bind_label(end_lbl);
-                                    }
-                                }
-                                for s in &seq[i..(i + 4)] {
-                                    update_sub64_defs_for_stmt(
-                                        s,
-                                        &mut sub64_defs,
-                                        &self.plan.consts,
-                                        &self.plan.fused_temps,
-                                    );
-                                }
-                                i += 4;
-                                continue;
-                            }
-                            (
-                                ScalarBinOp::Bor,
-                                StoreWorldStmt::IfNz {
-                                    cond,
+                                self.emit_fused_short_circuit_if(
+                                    *comb_op == ScalarBinOp::Bor,
+                                    *op1,
+                                    *l1,
+                                    *r1,
+                                    *op2,
+                                    *l2,
+                                    *r2,
                                     then_body,
                                     else_body,
-                                },
-                            ) if *cond == *comb => {
-                                let then_empty = self.is_effectively_nop(then_body);
-                                let else_empty = self.is_effectively_nop(else_body);
-                                if !(then_empty && else_empty) {
-                                    let sw1 = self.emit_cmp_slots_maybe_swap(*l1, *r1)?;
-                                    let j1_true = cmp_jcc_swapped(*op1, sw1, true);
-                                    if else_empty {
-                                        let then_lbl = self.asm.new_label();
-                                        let end_lbl = self.asm.new_label();
-                                        self.asm.jcc(j1_true, then_lbl);
-                                        let sw2 = self.emit_cmp_slots_maybe_swap(*l2, *r2)?;
-                                        self.asm.jcc(cmp_jcc_swapped(*op2, sw2, false), end_lbl);
-                                        self.asm.bind_label(then_lbl);
-                                        self.emit_stmt(then_body)?;
-                                        self.asm.bind_label(end_lbl);
-                                    } else if then_empty {
-                                        let end_lbl = self.asm.new_label();
-                                        self.asm.jcc(j1_true, end_lbl);
-                                        let sw2 = self.emit_cmp_slots_maybe_swap(*l2, *r2)?;
-                                        self.asm.jcc(cmp_jcc_swapped(*op2, sw2, true), end_lbl);
-                                        self.emit_stmt(else_body)?;
-                                        self.asm.bind_label(end_lbl);
-                                    } else {
-                                        let then_lbl = self.asm.new_label();
-                                        let else_lbl = self.asm.new_label();
-                                        let end_lbl = self.asm.new_label();
-                                        self.asm.jcc(j1_true, then_lbl);
-                                        let sw2 = self.emit_cmp_slots_maybe_swap(*l2, *r2)?;
-                                        self.asm.jcc(cmp_jcc_swapped(*op2, sw2, false), else_lbl);
-                                        self.asm.bind_label(then_lbl);
-                                        self.emit_stmt(then_body)?;
-                                        self.asm.jmp(end_lbl);
-                                        self.asm.bind_label(else_lbl);
-                                        self.emit_stmt(else_body)?;
-                                        self.asm.bind_label(end_lbl);
-                                    }
-                                }
+                                )?;
                                 for s in &seq[i..(i + 4)] {
                                     update_sub64_defs_for_stmt(
                                         s,
@@ -5429,19 +5316,7 @@ impl<'a> SuperoptEmitter<'a> {
                 dst,
                 base,
                 idx,
-            } => {
-                let dst_loc = self.loc(*dst)?;
-                if matches!(dst_loc, SlotLoc::Dead) && *rc == MemRegionClass::Ram {
-                    return Ok(());
-                }
-                let (base_reg, idx_reg, disp) = self.resolve_base_index(*base, *idx)?;
-                let target = match dst_loc {
-                    SlotLoc::Reg(dr) => dr,
-                    _ => Gpr::Rax,
-                };
-                emit_mem_load(&mut self.asm, *width, target, base_reg, idx_reg, disp);
-                self.store_reg_to_slot(*dst, target)
-            }
+            } => self.emit_load_stmt(*rc, *width, *dst, *base, *idx, false),
 
             StoreWorldStmt::LoadBE {
                 rc,
@@ -5449,20 +5324,7 @@ impl<'a> SuperoptEmitter<'a> {
                 dst,
                 base,
                 idx,
-            } => {
-                let dst_loc = self.loc(*dst)?;
-                if matches!(dst_loc, SlotLoc::Dead) && *rc == MemRegionClass::Ram {
-                    return Ok(());
-                }
-                let (base_reg, idx_reg, disp) = self.resolve_base_index(*base, *idx)?;
-                let target = match dst_loc {
-                    SlotLoc::Reg(dr) => dr,
-                    _ => Gpr::Rax,
-                };
-                emit_mem_load(&mut self.asm, *width, target, base_reg, idx_reg, disp);
-                emit_bswap_load(&mut self.asm, *width, target);
-                self.store_reg_to_slot(*dst, target)
-            }
+            } => self.emit_load_stmt(*rc, *width, *dst, *base, *idx, true),
 
             StoreWorldStmt::Store {
                 rc: _,
@@ -5527,17 +5389,7 @@ impl<'a> SuperoptEmitter<'a> {
                 iter_slot,
                 body,
             } => {
-                if iter_slot == count_slot
-                    || !crate::store_world_regalloc::sw_slot_not_written(*count_slot, body)
-                    || !crate::store_world_regalloc::sw_slot_not_written(*iter_slot, body)
-                {
-                    return Err(CallError::new(
-                        "E_SUPEROPT_LOOP_ALIAS",
-                        format!(
-                            "forLoop requires distinct unwritten count ({count_slot}) and iter ({iter_slot})"
-                        ),
-                    ));
-                }
+                check_for_loop_slots(*count_slot, *iter_slot, body, "E_SUPEROPT_LOOP_ALIAS", "")?;
                 let ord = self.loop_ord;
                 self.loop_ord += 1;
                 if let Some(simd_plan) = self.plan.simd_loops.get(&ord).copied() {
@@ -5806,11 +5658,7 @@ fn forward_superopt_read_operands(
                 disp,
             } => {
                 let (nb, c) = fwd(base);
-                let nd = if c {
-                    DispKind::shortest_for_base(nb, disp_kind_to_i32(disp))
-                } else {
-                    disp
-                };
+                let nd = remap_disp_for_base(nb, disp, c);
                 (
                     SuperoptTypedInst::Base(RegAllocInst::LoadMemDisp {
                         width,
@@ -5829,11 +5677,7 @@ fn forward_superopt_read_operands(
             } => {
                 let (nb, c1) = fwd(base);
                 let (ns, c2) = fwd(src);
-                let nd = if c1 {
-                    DispKind::shortest_for_base(nb, disp_kind_to_i32(disp))
-                } else {
-                    disp
-                };
+                let nd = remap_disp_for_base(nb, disp, c1);
                 (
                     SuperoptTypedInst::Base(RegAllocInst::StoreMemDisp {
                         width,
@@ -5886,11 +5730,7 @@ fn forward_superopt_read_operands(
         }
         SuperoptTypedInst::LeaDisp { dst, base, disp } => {
             let (nb, c) = fwd(base);
-            let nd = if c {
-                DispKind::shortest_for_base(nb, disp_kind_to_i32(disp))
-            } else {
-                disp
-            };
+            let nd = remap_disp_for_base(nb, disp, c);
             (
                 SuperoptTypedInst::LeaDisp {
                     dst,
@@ -6125,52 +5965,36 @@ fn optimize_superopt_asm(
                     ) = (compact_items[i], compact_items[i + 1])
                     {
                         if src != Gpr::Rbp && dst != Gpr::Rsp {
-                            match next_inst {
+                            let lea_disp = match next_inst {
                                 SuperoptTypedInst::Base(RegAllocInst::AluRI8 {
                                     op: AluOp::Add,
                                     dst: d2,
                                     imm8,
-                                }) if d2 == dst => {
-                                    out.push(TypedAsmItem::Inst(SuperoptTypedInst::LeaDisp {
-                                        dst,
-                                        base: src,
-                                        disp: DispKind::shortest_for_base(src, i32::from(imm8)),
-                                    }));
-                                    stats.lea_folded += 1;
-                                    changed = true;
-                                    i += 2;
-                                    continue;
-                                }
+                                }) if d2 == dst => Some(i32::from(imm8)),
                                 SuperoptTypedInst::Base(RegAllocInst::AluRI32 {
                                     op: AluOp::Add,
                                     dst: d2,
                                     imm32,
-                                }) if d2 == dst => {
-                                    out.push(TypedAsmItem::Inst(SuperoptTypedInst::LeaDisp {
-                                        dst,
-                                        base: src,
-                                        disp: DispKind::shortest_for_base(src, imm32),
-                                    }));
-                                    stats.lea_folded += 1;
-                                    changed = true;
-                                    i += 2;
-                                    continue;
-                                }
+                                }) if d2 == dst => Some(imm32),
                                 SuperoptTypedInst::Base(RegAllocInst::AluRI8 {
                                     op: AluOp::Sub,
                                     dst: d2,
                                     imm8,
-                                }) if d2 == dst && imm8 != i8::MIN => {
-                                    out.push(TypedAsmItem::Inst(SuperoptTypedInst::LeaDisp {
-                                        dst,
-                                        base: src,
-                                        disp: DispKind::shortest_for_base(src, -i32::from(imm8)),
-                                    }));
-                                    stats.lea_folded += 1;
-                                    changed = true;
-                                    i += 2;
-                                    continue;
-                                }
+                                }) if d2 == dst && imm8 != i8::MIN => Some(-i32::from(imm8)),
+                                _ => None,
+                            };
+                            if let Some(disp) = lea_disp {
+                                out.push(TypedAsmItem::Inst(SuperoptTypedInst::LeaDisp {
+                                    dst,
+                                    base: src,
+                                    disp: DispKind::shortest_for_base(src, disp),
+                                }));
+                                stats.lea_folded += 1;
+                                changed = true;
+                                i += 2;
+                                continue;
+                            }
+                            match next_inst {
                                 SuperoptTypedInst::Base(RegAllocInst::AluRR {
                                     op: AluOp::Add,
                                     dst: d2,

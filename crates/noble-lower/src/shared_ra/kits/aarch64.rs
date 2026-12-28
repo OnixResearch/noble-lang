@@ -352,57 +352,82 @@ fn emit_a64_mov_imm64(asm: &mut A64AsmBuilder, dst: A64Reg, imm: u64) {
     }
 }
 
-fn emit_a64_save_reg_pair(
+fn checked_sp_offset(off: usize, max_bytes: usize) -> Result<u16, SharedRaError> {
+    u16::try_from(off).map_err(|_| SharedRaError::FrameTooLarge {
+        frame_bytes: off,
+        max_bytes,
+    })
+}
+
+fn emit_a64_sp_u64(
     asm: &mut A64AsmBuilder,
+    is_store: bool,
+    rt: A64Reg,
+    sp_offset: usize,
+    max_bytes: usize,
+) -> Result<(), SharedRaError> {
+    let byte_offset = checked_sp_offset(sp_offset, max_bytes)?;
+    let inst = if is_store {
+        A64Inst::StrU64 {
+            rt,
+            rn: A64Reg::SP,
+            byte_offset,
+        }
+    } else {
+        A64Inst::LdrU64 {
+            rt,
+            rn: A64Reg::SP,
+            byte_offset,
+        }
+    };
+    asm.push(inst);
+    Ok(())
+}
+
+fn emit_a64_reg_pair(
+    asm: &mut A64AsmBuilder,
+    is_save: bool,
     r1: A64Reg,
     r2: Option<A64Reg>,
     sp_offset: usize,
 ) -> Result<(), SharedRaError> {
     match r2 {
         Some(reg2) if sp_offset <= MAX_STP_LDP_OFFSET => {
-            asm.push(A64Inst::Stp {
-                rt1: r1,
-                rt2: reg2,
-                rn: A64Reg::SP,
-                byte_offset: sp_offset as i16,
-                mode: A64PairMode::SignedOffset,
-            });
+            let inst = if is_save {
+                A64Inst::Stp {
+                    rt1: r1,
+                    rt2: reg2,
+                    rn: A64Reg::SP,
+                    byte_offset: sp_offset as i16,
+                    mode: A64PairMode::SignedOffset,
+                }
+            } else {
+                A64Inst::Ldp {
+                    rt1: r1,
+                    rt2: reg2,
+                    rn: A64Reg::SP,
+                    byte_offset: sp_offset as i16,
+                    mode: A64PairMode::SignedOffset,
+                }
+            };
+            asm.push(inst);
             Ok(())
         }
         Some(reg2) => {
-            let off1 = u16::try_from(sp_offset).map_err(|_| SharedRaError::FrameTooLarge {
-                frame_bytes: sp_offset,
-                max_bytes: MAX_AARCH64_FRAME_BYTES,
-            })?;
-            let off2 = u16::try_from(sp_offset + 8).map_err(|_| SharedRaError::FrameTooLarge {
-                frame_bytes: sp_offset + 8,
-                max_bytes: MAX_AARCH64_FRAME_BYTES,
-            })?;
-            asm.push(A64Inst::StrU64 {
-                rt: r1,
-                rn: A64Reg::SP,
-                byte_offset: off1,
-            });
-            asm.push(A64Inst::StrU64 {
-                rt: reg2,
-                rn: A64Reg::SP,
-                byte_offset: off2,
-            });
-            Ok(())
+            emit_a64_sp_u64(asm, is_save, r1, sp_offset, MAX_AARCH64_FRAME_BYTES)?;
+            emit_a64_sp_u64(asm, is_save, reg2, sp_offset + 8, MAX_AARCH64_FRAME_BYTES)
         }
-        None => {
-            let off1 = u16::try_from(sp_offset).map_err(|_| SharedRaError::FrameTooLarge {
-                frame_bytes: sp_offset,
-                max_bytes: MAX_AARCH64_FRAME_BYTES,
-            })?;
-            asm.push(A64Inst::StrU64 {
-                rt: r1,
-                rn: A64Reg::SP,
-                byte_offset: off1,
-            });
-            Ok(())
-        }
+        None => emit_a64_sp_u64(asm, is_save, r1, sp_offset, MAX_AARCH64_FRAME_BYTES),
     }
+}
+
+fn emit_a64_save_reg_pair(
+    asm: &mut A64AsmBuilder,
+    r1: A64Reg,
+    r2: Option<A64Reg>,
+    sp_offset: usize,
+) -> Result<(), SharedRaError> {
+    emit_a64_reg_pair(asm, true, r1, r2, sp_offset)
 }
 
 fn emit_a64_restore_reg_pair(
@@ -411,51 +436,7 @@ fn emit_a64_restore_reg_pair(
     r2: Option<A64Reg>,
     sp_offset: usize,
 ) -> Result<(), SharedRaError> {
-    match r2 {
-        Some(reg2) if sp_offset <= MAX_STP_LDP_OFFSET => {
-            asm.push(A64Inst::Ldp {
-                rt1: r1,
-                rt2: reg2,
-                rn: A64Reg::SP,
-                byte_offset: sp_offset as i16,
-                mode: A64PairMode::SignedOffset,
-            });
-            Ok(())
-        }
-        Some(reg2) => {
-            let off1 = u16::try_from(sp_offset).map_err(|_| SharedRaError::FrameTooLarge {
-                frame_bytes: sp_offset,
-                max_bytes: MAX_AARCH64_FRAME_BYTES,
-            })?;
-            let off2 = u16::try_from(sp_offset + 8).map_err(|_| SharedRaError::FrameTooLarge {
-                frame_bytes: sp_offset + 8,
-                max_bytes: MAX_AARCH64_FRAME_BYTES,
-            })?;
-            asm.push(A64Inst::LdrU64 {
-                rt: r1,
-                rn: A64Reg::SP,
-                byte_offset: off1,
-            });
-            asm.push(A64Inst::LdrU64 {
-                rt: reg2,
-                rn: A64Reg::SP,
-                byte_offset: off2,
-            });
-            Ok(())
-        }
-        None => {
-            let off1 = u16::try_from(sp_offset).map_err(|_| SharedRaError::FrameTooLarge {
-                frame_bytes: sp_offset,
-                max_bytes: MAX_AARCH64_FRAME_BYTES,
-            })?;
-            asm.push(A64Inst::LdrU64 {
-                rt: r1,
-                rn: A64Reg::SP,
-                byte_offset: off1,
-            });
-            Ok(())
-        }
-    }
+    emit_a64_reg_pair(asm, false, r1, r2, sp_offset)
 }
 
 fn emit_a64_load_loc(
@@ -468,18 +449,7 @@ fn emit_a64_load_loc(
             emit_a64_mov_reg(asm, dst, a64_from_phys(p)?);
             Ok(())
         }
-        AssignedLoc::Spill(off) => {
-            let off16 = u16::try_from(off).map_err(|_| SharedRaError::FrameTooLarge {
-                frame_bytes: off as usize,
-                max_bytes: 32_760,
-            })?;
-            asm.push(A64Inst::LdrU64 {
-                rt: dst,
-                rn: A64Reg::SP,
-                byte_offset: off16,
-            });
-            Ok(())
-        }
+        AssignedLoc::Spill(off) => emit_a64_sp_u64(asm, false, dst, off as usize, 32_760),
         AssignedLoc::Const(val) => {
             emit_a64_mov_imm64(asm, dst, val);
             Ok(())
@@ -505,18 +475,7 @@ fn emit_a64_store_loc(
             emit_a64_mov_reg(asm, a64_from_phys(p)?, src);
             Ok(())
         }
-        AssignedLoc::Spill(off) => {
-            let off16 = u16::try_from(off).map_err(|_| SharedRaError::FrameTooLarge {
-                frame_bytes: off as usize,
-                max_bytes: 32_760,
-            })?;
-            asm.push(A64Inst::StrU64 {
-                rt: src,
-                rn: A64Reg::SP,
-                byte_offset: off16,
-            });
-            Ok(())
-        }
+        AssignedLoc::Spill(off) => emit_a64_sp_u64(asm, true, src, off as usize, 32_760),
         AssignedLoc::Const(_) | AssignedLoc::Dead => Ok(()),
     }
 }
@@ -565,37 +524,9 @@ fn emit_a64_edge_copies(
     alloc: &RegAllocResult,
     edge: &BlockArgEdge,
 ) -> Result<(), SharedRaError> {
-    let target_blk = &func.blocks[edge.target.index()];
-    if target_blk.params.is_empty() {
-        return Ok(());
-    }
-    let mut moves = Vec::with_capacity(target_blk.params.len());
-    for (&param, &arg) in target_blk.params.iter().zip(edge.args.iter()) {
-        let dst = match alloc
-            .assignments
-            .get(&param)
-            .copied()
-            .unwrap_or(AssignedLoc::Dead)
-        {
-            AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-            AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-            AssignedLoc::Const(_) | AssignedLoc::Dead => continue,
-        };
-        let src = match alloc
-            .assignments
-            .get(&arg)
-            .copied()
-            .unwrap_or(AssignedLoc::Dead)
-        {
-            AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-            AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-            AssignedLoc::Const(c) => CopyLoc::Const(c),
-            AssignedLoc::Dead => CopyLoc::Const(0),
-        };
-        moves.push(ParallelMove { dst, src });
-    }
-    let resolved = resolve_parallel_copies(&moves, phys_from_a64(SCRATCH_A))?;
-    for step in resolved {
+    for step in
+        super::x86_64::resolve_edge_parallel_copies(func, alloc, edge, phys_from_a64(SCRATCH_A))?
+    {
         match step {
             ResolvedMove::Copy { dst, src } => emit_a64_copy_move(asm, dst, src)?,
         }
@@ -736,21 +667,15 @@ impl TargetBackendKit for Aarch64BackendKit {
     }
 
     fn verify_encoded_roundtrip(&self, bytes: &[u8]) -> Result<usize, SharedRaError> {
-        let decoded = decode_stream(bytes).map_err(|e| SharedRaError::LapRoundtripFailed {
-            isa: TargetIsa::Aarch64,
-            detail: format!("AArch64 decode_stream failed: {e}"),
-        })?;
-        let reencoded = encode_stream(&decoded).map_err(|e| SharedRaError::LapRoundtripFailed {
-            isa: TargetIsa::Aarch64,
-            detail: format!("AArch64 re-encode failed: {e}"),
-        })?;
-        if reencoded != bytes {
-            return Err(SharedRaError::LapRoundtripFailed {
-                isa: TargetIsa::Aarch64,
-                detail: "AArch64 re-encoded bytes differ from emitted bytes".to_string(),
-            });
-        }
-        Ok(decoded.len())
+        super::x86_64::verify_lap_roundtrip(
+            TargetIsa::Aarch64,
+            bytes,
+            "AArch64 decode_stream",
+            "AArch64 re-encode",
+            |_, _| "AArch64 re-encoded bytes differ from emitted bytes".to_string(),
+            decode_stream,
+            |insts| encode_stream(insts),
+        )
     }
 }
 

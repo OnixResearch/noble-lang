@@ -944,6 +944,25 @@ fn shrink_u64_candidates(current: u64, special: &[u64]) -> Vec<u64> {
     cands
 }
 
+fn try_shrink_field<T: Copy>(
+    prog: &StoreWorldSsaProgram,
+    best: &mut NvmeQueueTestCase,
+    scratch: &mut EvalScratch,
+    improved: &mut bool,
+    candidates: impl IntoIterator<Item = T>,
+    mut set_field: impl FnMut(&mut NvmeQueueTestCase, T),
+) {
+    for cand in candidates {
+        let mut probe = best.clone();
+        set_field(&mut probe, cand);
+        if check_single_case(prog, &probe, scratch).is_some() {
+            *best = probe;
+            *improved = true;
+            break;
+        }
+    }
+}
+
 /// Deterministic delta-shrinking to produce a minimal reproducible counterexample.
 fn delta_shrink_case(
     prog: &StoreWorldSsaProgram,
@@ -957,175 +976,148 @@ fn delta_shrink_case(
 
         // 1. Simplify canary fill to 0 first if still failing
         if best.canary_fill != 0 {
-            let mut probe = best.clone();
-            probe.canary_fill = 0;
-            if check_single_case(prog, &probe, scratch).is_some() {
-                best = probe;
-                improved = true;
-            }
+            try_shrink_field(prog, &mut best, scratch, &mut improved, [0u8], |p, v| {
+                p.canary_fill = v
+            });
         }
 
         // 2. Simplify permit
         if best.permit != 0 {
-            let mut probe = best.clone();
-            probe.permit = 0;
-            if check_single_case(prog, &probe, scratch).is_some() {
-                best = probe;
-                improved = true;
-            }
+            try_shrink_field(prog, &mut best, scratch, &mut improved, [0u64], |p, v| {
+                p.permit = v
+            });
         }
 
         // 3. Simplify qsize (prefer 16 or 0)
-        for cand in [16u64, 0u64] {
-            if best.qsize != cand {
-                let mut probe = best.clone();
-                probe.qsize = cand;
-                if check_single_case(prog, &probe, scratch).is_some() {
-                    best = probe;
-                    improved = true;
-                    break;
-                }
-            }
-        }
+        let cur_qsize = best.qsize;
+        try_shrink_field(
+            prog,
+            &mut best,
+            scratch,
+            &mut improved,
+            [16u64, 0u64].into_iter().filter(|&c| c != cur_qsize),
+            |p, v| p.qsize = v,
+        );
 
         // 4. Simplify sq_tail / cq_head / cq_phase
-        for cand in shrink_u64_candidates(best.sq_tail, &[0, 1]) {
-            let mut probe = best.clone();
-            probe.sq_tail = cand;
-            if check_single_case(prog, &probe, scratch).is_some() {
-                best = probe;
-                improved = true;
-                break;
-            }
-        }
-        for cand in shrink_u64_candidates(best.cq_head, &[0, 1]) {
-            let mut probe = best.clone();
-            probe.cq_head = cand;
-            if check_single_case(prog, &probe, scratch).is_some() {
-                best = probe;
-                improved = true;
-                break;
-            }
-        }
+        let sq_cands = shrink_u64_candidates(best.sq_tail, &[0, 1]);
+        try_shrink_field(prog, &mut best, scratch, &mut improved, sq_cands, |p, v| {
+            p.sq_tail = v
+        });
+        let cq_cands = shrink_u64_candidates(best.cq_head, &[0, 1]);
+        try_shrink_field(prog, &mut best, scratch, &mut improved, cq_cands, |p, v| {
+            p.cq_head = v
+        });
         if best.cq_phase != 0 {
-            let mut probe = best.clone();
-            probe.cq_phase = 0;
-            if check_single_case(prog, &probe, scratch).is_some() {
-                best = probe;
-                improved = true;
-            }
+            try_shrink_field(prog, &mut best, scratch, &mut improved, [0u64], |p, v| {
+                p.cq_phase = v
+            });
         }
 
         // 5. Simplify command fields
-        for cand in shrink_u64_candidates(best.opcode, &[0, 1, 2, 3]) {
-            let mut probe = best.clone();
-            probe.opcode = cand;
-            if check_single_case(prog, &probe, scratch).is_some() {
-                best = probe;
-                improved = true;
-                break;
-            }
-        }
-        for cand in [1u64, 0u64, 2u64] {
-            if cand != best.nsid && (cand < best.nsid || best.nsid == 0) {
-                let mut probe = best.clone();
-                probe.nsid = cand;
-                if check_single_case(prog, &probe, scratch).is_some() {
-                    best = probe;
-                    improved = true;
-                    break;
-                }
-            }
-        }
-        for cand in shrink_u64_candidates(best.max_lba, &[0, 1, 8, 16, 2048]) {
-            let mut probe = best.clone();
-            probe.max_lba = cand;
-            if check_single_case(prog, &probe, scratch).is_some() {
-                best = probe;
-                improved = true;
-                break;
-            }
-        }
-        for cand in shrink_u64_candidates(best.slba, &[0, 1]) {
-            let mut probe = best.clone();
-            probe.slba = cand;
-            if check_single_case(prog, &probe, scratch).is_some() {
-                best = probe;
-                improved = true;
-                break;
-            }
-        }
-        for cand in shrink_u64_candidates(best.nlb, &[1, 0, 2, 8, 9]) {
-            let mut probe = best.clone();
-            probe.nlb = cand;
-            if check_single_case(prog, &probe, scratch).is_some() {
-                best = probe;
-                improved = true;
-                break;
-            }
-        }
-        for cand in shrink_u64_candidates(best.prp1, &[0, 1, 4096]) {
-            let mut probe = best.clone();
-            probe.prp1 = cand;
-            if check_single_case(prog, &probe, scratch).is_some() {
-                best = probe;
-                improved = true;
-                break;
-            }
-        }
+        let op_cands = shrink_u64_candidates(best.opcode, &[0, 1, 2, 3]);
+        try_shrink_field(prog, &mut best, scratch, &mut improved, op_cands, |p, v| {
+            p.opcode = v
+        });
+        let cur_nsid = best.nsid;
+        try_shrink_field(
+            prog,
+            &mut best,
+            scratch,
+            &mut improved,
+            [1u64, 0u64, 2u64]
+                .into_iter()
+                .filter(|&c| c != cur_nsid && (c < cur_nsid || cur_nsid == 0)),
+            |p, v| p.nsid = v,
+        );
+        let max_lba_cands = shrink_u64_candidates(best.max_lba, &[0, 1, 8, 16, 2048]);
+        try_shrink_field(
+            prog,
+            &mut best,
+            scratch,
+            &mut improved,
+            max_lba_cands,
+            |p, v| p.max_lba = v,
+        );
+        let slba_cands = shrink_u64_candidates(best.slba, &[0, 1]);
+        try_shrink_field(
+            prog,
+            &mut best,
+            scratch,
+            &mut improved,
+            slba_cands,
+            |p, v| p.slba = v,
+        );
+        let nlb_cands = shrink_u64_candidates(best.nlb, &[1, 0, 2, 8, 9]);
+        try_shrink_field(
+            prog,
+            &mut best,
+            scratch,
+            &mut improved,
+            nlb_cands,
+            |p, v| p.nlb = v,
+        );
+        let prp1_cands = shrink_u64_candidates(best.prp1, &[0, 1, 4096]);
+        try_shrink_field(
+            prog,
+            &mut best,
+            scratch,
+            &mut improved,
+            prp1_cands,
+            |p, v| p.prp1 = v,
+        );
 
         // 6. Simplify submitted / completed (preserve wraparound if required)
         if best.submitted != 0 || best.completed != 0 {
             let delta = best.submitted.wrapping_sub(best.completed);
             if best.completed != 0 && best.submitted != delta {
-                let mut probe = best.clone();
-                probe.submitted = delta;
-                probe.completed = 0;
-                if check_single_case(prog, &probe, scratch).is_some() {
-                    best = probe;
-                    improved = true;
-                }
+                try_shrink_field(
+                    prog,
+                    &mut best,
+                    scratch,
+                    &mut improved,
+                    [(delta, 0u64)],
+                    |p, (s, c)| {
+                        p.submitted = s;
+                        p.completed = c;
+                    },
+                );
             }
-            for cand in shrink_u64_candidates(best.submitted, &[0, 1, 5, 16]) {
-                let mut probe = best.clone();
-                probe.submitted = cand;
-                if check_single_case(prog, &probe, scratch).is_some() {
-                    best = probe;
-                    improved = true;
-                    break;
-                }
-            }
-            for cand in shrink_u64_candidates(best.completed, &[0, 1, 16]) {
-                let mut probe = best.clone();
-                probe.completed = cand;
-                if check_single_case(prog, &probe, scratch).is_some() {
-                    best = probe;
-                    improved = true;
-                    break;
-                }
-            }
+            let sub_cands = shrink_u64_candidates(best.submitted, &[0, 1, 5, 16]);
+            try_shrink_field(
+                prog,
+                &mut best,
+                scratch,
+                &mut improved,
+                sub_cands,
+                |p, v| p.submitted = v,
+            );
+            let cmp_cands = shrink_u64_candidates(best.completed, &[0, 1, 16]);
+            try_shrink_field(
+                prog,
+                &mut best,
+                scratch,
+                &mut improved,
+                cmp_cands,
+                |p, v| p.completed = v,
+            );
         }
 
         // 7. Simplify CQE fields
         if best.cqe_cid != 0 {
-            let mut probe = best.clone();
-            probe.cqe_cid = 0;
-            if check_single_case(prog, &probe, scratch).is_some() {
-                best = probe;
-                improved = true;
-            }
+            try_shrink_field(prog, &mut best, scratch, &mut improved, [0u16], |p, v| {
+                p.cqe_cid = v
+            });
         }
-        for cand in [0u16, 1, 2, 3] {
-            if cand < best.cqe_status {
-                let mut probe = best.clone();
-                probe.cqe_status = cand;
-                if check_single_case(prog, &probe, scratch).is_some() {
-                    best = probe;
-                    improved = true;
-                    break;
-                }
-            }
-        }
+        let cur_cqe_status = best.cqe_status;
+        try_shrink_field(
+            prog,
+            &mut best,
+            scratch,
+            &mut improved,
+            [0u16, 1, 2, 3].into_iter().filter(|&c| c < cur_cqe_status),
+            |p, v| p.cqe_status = v,
+        );
 
         if !improved {
             break;
@@ -1323,60 +1315,31 @@ fn gen_random_case(idx: usize, rng: &mut u64) -> NvmeQueueTestCase {
     };
     c.slba = xorshift64(rng) % (c.max_lba - c.nlb + 1);
 
+    let pick4 = |rng: &mut u64, choices: [u64; 4]| choices[(xorshift64(rng) & 3) as usize];
     match bucket {
         // qsize != 16
         0 => {
-            c.qsize = match xorshift64(rng) & 3 {
-                0 => 0,
-                1 => 15,
-                2 => 17,
-                _ => u64::MAX,
-            };
+            c.qsize = pick4(rng, [0, 15, 17, u64::MAX]);
             c.op = 1 + (xorshift64(rng) & 1);
         }
         // bad_op
         1 => {
-            c.op = match xorshift64(rng) & 3 {
-                0 => 0,
-                1 => 3,
-                2 => 4,
-                _ => u64::MAX,
-            };
+            c.op = pick4(rng, [0, 3, 4, u64::MAX]);
         }
         // submit_bad_cmd across all 6 invalid-command modes
         2 | 3 => {
             c.op = 1;
             match (idx / 16) % 6 {
-                0 => {
-                    // invalid opcode
-                    c.opcode = match xorshift64(rng) & 3 {
-                        0 => 3,
-                        1 => 9,
-                        2 => 255,
-                        _ => u64::MAX,
-                    };
-                }
+                0 => c.opcode = pick4(rng, [3, 9, 255, u64::MAX]),
                 1 => {
-                    // invalid nsid
                     c.nsid = match xorshift64(rng) & 2 {
                         0 => 0,
                         1 => 2,
                         _ => u64::MAX,
                     };
                 }
-                2 => {
-                    // unaligned prp1
-                    c.prp1 |= 1 + (xorshift64(rng) % 4095);
-                }
-                3 => {
-                    // invalid nlb (0 or > 8)
-                    c.nlb = match xorshift64(rng) & 3 {
-                        0 => 0,
-                        1 => 9,
-                        2 => 16,
-                        _ => u64::MAX,
-                    };
-                }
+                2 => c.prp1 |= 1 + (xorshift64(rng) % 4095),
+                3 => c.nlb = pick4(rng, [0, 9, 16, u64::MAX]),
                 4 => {
                     // slba > max_lba
                     c.max_lba = xorshift64(rng) & 0xFFFF;
@@ -1548,41 +1511,37 @@ fn check_candidate_nvme_queue_ssa(
 ) -> SynthCheckOutcome {
     let start = Instant::now();
     let elapsed_ms = || start.elapsed().as_millis() as u64;
+    let stage_fail = |stage: &str, code: String, error: String| {
+        SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
+            passed: false,
+            stage: stage.to_string(),
+            error_code: code,
+            error,
+            elapsed_ms: elapsed_ms(),
+        })
+    };
 
     // 1. Parse via `noble_ssa::nssa_store_world_ir::parse_store_world_ssa`
     let reg = CalleeRegistry::with_builtin_proved_kernels();
     let prog = match parse_store_world_ssa(ssa_src, &reg) {
         Ok(p) => p,
-        Err(e) => {
-            return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
-                passed: false,
-                stage: "parse".to_string(),
-                error_code: e.code,
-                error: e.message,
-                elapsed_ms: elapsed_ms(),
-            });
-        }
+        Err(e) => return stage_fail("parse", e.code, e.message),
     };
 
     if prog.arity() != 4 {
-        return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
-            passed: false,
-            stage: "parse".to_string(),
-            error_code: "E_SYNTH_ARITY".to_string(),
-            error: format!("candidate arity {} != required 4", prog.arity()),
-            elapsed_ms: elapsed_ms(),
-        });
+        return stage_fail(
+            "parse",
+            "E_SYNTH_ARITY".to_string(),
+            format!("candidate arity {} != required 4", prog.arity()),
+        );
     }
     if !prog.callees().is_empty() || !prog.sw_callees().is_empty() || !prog.sw_imports().is_empty()
     {
-        return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
-            passed: false,
-            stage: "parse".to_string(),
-            error_code: "E_SYNTH_FORBIDDEN_CALLS".to_string(),
-            error: "NVMe queue Primitive leaf must contain zero call/call_sw instructions"
-                .to_string(),
-            elapsed_ms: elapsed_ms(),
-        });
+        return stage_fail(
+            "parse",
+            "E_SYNTH_FORBIDDEN_CALLS".to_string(),
+            "NVMe queue Primitive leaf must contain zero call/call_sw instructions".to_string(),
+        );
     }
     let pre = prog.entry_pre();
     let has_nvme_pre = pre.writable_const.contains(&(0, NVME_STATE_BYTES as u64));
@@ -1592,16 +1551,14 @@ fn check_candidate_nvme_queue_ssa(
         || pre.writable_const.len() != 2
         || !pre.readable_const.is_empty()
     {
-        return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
-            passed: false,
-            stage: "parse".to_string(),
-            error_code: "E_SYNTH_PRECONDITIONS".to_string(),
-            error: format!(
+        return stage_fail(
+            "parse",
+            "E_SYNTH_PRECONDITIONS".to_string(),
+            format!(
                 "candidate must declare exact `@pre writable_const 0 4096` and `@pre writable_const 1 128` (got writable={:?}, readable={:?})",
                 pre.writable_const, pre.readable_const
             ),
-            elapsed_ms: elapsed_ms(),
-        });
+        );
     }
 
     // 2. Check permit-bearing `os_roles` compatibility + v2 `SwImportId` derivation
@@ -1641,62 +1598,28 @@ fn check_candidate_nvme_queue_ssa(
     match check_os_node(&prog, &leaf_rule, &empty_catalog) {
         Ok(checked) if checked.role_kind() == CheckedNodeRoleKind::Primitive => {}
         Ok(_) => {
-            return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
-                passed: false,
-                stage: "os_roles".to_string(),
-                error_code: "E_OS_INVALID_ROLE_RULE".to_string(),
-                error: "checked candidate role is not Primitive".to_string(),
-                elapsed_ms: elapsed_ms(),
-            });
+            return stage_fail(
+                "os_roles",
+                "E_OS_INVALID_ROLE_RULE".to_string(),
+                "checked candidate role is not Primitive".to_string(),
+            );
         }
-        Err(e) => {
-            return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
-                passed: false,
-                stage: "os_roles".to_string(),
-                error_code: e.code().to_string(),
-                error: e.message().to_string(),
-                elapsed_ms: elapsed_ms(),
-            });
-        }
+        Err(e) => return stage_fail("os_roles", e.code().to_string(), e.message().to_string()),
     }
 
     let cap_import_id = match try_derive_cap_authority_import_id(explicit_cap_path, ssa_path, &reg)
     {
         Ok(id) => id,
-        Err((code, msg)) => {
-            return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
-                passed: false,
-                stage: "os_roles".to_string(),
-                error_code: code,
-                error: msg,
-                elapsed_ms: elapsed_ms(),
-            });
-        }
+        Err((code, msg)) => return stage_fail("os_roles", code, msg),
     };
 
     let portable_b3 = match compute_portable_store_world_prog_blake3(&prog) {
         Ok(b) => b,
-        Err(e) => {
-            return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
-                passed: false,
-                stage: "os_roles".to_string(),
-                error_code: e.code,
-                error: e.message,
-                elapsed_ms: elapsed_ms(),
-            });
-        }
+        Err(e) => return stage_fail("os_roles", e.code, e.message),
     };
     let spec_id = match Blake3Hex::parse(&blake3_domain(PORTABLE_SPEC_DOMAIN, &portable_b3)) {
         Ok(h) => h,
-        Err(e) => {
-            return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
-                passed: false,
-                stage: "os_roles".to_string(),
-                error_code: e.code,
-                error: e.message,
-                elapsed_ms: elapsed_ms(),
-            });
-        }
+        Err(e) => return stage_fail("os_roles", e.code, e.message),
     };
     let contract = PortableSwContract {
         spec_id,
@@ -1731,42 +1654,24 @@ fn check_candidate_nvme_queue_ssa(
     };
     let sw_import_id = match SwImportId::derive(&prog, &contract, &owned_effects) {
         Ok(id) => id,
-        Err(e) => {
-            return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
-                passed: false,
-                stage: "os_roles".to_string(),
-                error_code: e.code().to_string(),
-                error: e.message().to_string(),
-                elapsed_ms: elapsed_ms(),
-            });
-        }
+        Err(e) => return stage_fail("os_roles", e.code().to_string(), e.message().to_string()),
     };
 
     // 3. Compile via `compile_store_world_ssa_to_linked_elf` (ZERO `pure_noble_os` touch!)
     let compiled = match compile_store_world_ssa_to_linked_elf(ssa_src, None) {
         Ok(art) => art,
-        Err(e) => {
-            return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
-                passed: false,
-                stage: "compile".to_string(),
-                error_code: e.code,
-                error: e.message,
-                elapsed_ms: elapsed_ms(),
-            });
-        }
+        Err(e) => return stage_fail("compile", e.code, e.message),
     };
 
     let compiled_bytes_len = compiled.linked_text_bytes.len();
     if compiled_bytes_len == 0 || compiled_bytes_len > MAX_CANDIDATE_CODE_BYTES {
-        return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
-            passed: false,
-            stage: "compile".to_string(),
-            error_code: "E_SYNTH_CODE_SIZE".to_string(),
-            error: format!(
+        return stage_fail(
+            "compile",
+            "E_SYNTH_CODE_SIZE".to_string(),
+            format!(
                 "compiled code length {compiled_bytes_len} B outside 1..={MAX_CANDIDATE_CODE_BYTES} B"
             ),
-            elapsed_ms: elapsed_ms(),
-        });
+        );
     }
     if compiled.linked_text_bytes.last() != Some(&0xC3) {
         return SynthCheckOutcome::StageFail(SynthCheckStageFailReport {
@@ -3584,6 +3489,164 @@ fn vector_mismatch(
     })
 }
 
+fn check_ro_write_leak(
+    writes: &[GenericWriteEvent],
+    ro_regions: &[ByteRangeSpec],
+    param_names: &BTreeMap<usize, String>,
+    name: &str,
+    prefix: &str,
+    action: &str,
+    input: &Value,
+    exp_rc_opt: Option<i64>,
+    actual_rc: i64,
+    include_ro_region: bool,
+) -> Result<(), Box<VectorFailure>> {
+    if let Some((w, ro, bname)) = check_writes_against_ro_regions(writes, ro_regions, param_names) {
+        let detail = if include_ro_region {
+            json!({
+                "buf_idx": w.buf_idx,
+                "buf_name": bname,
+                "offset": w.offset,
+                "len": w.len,
+                "forbidden_read_only_region": [ro.start, ro.end]
+            })
+        } else {
+            json!({
+                "buf_idx": w.buf_idx,
+                "buf_name": bname,
+                "offset": w.offset,
+                "len": w.len
+            })
+        };
+        return Err(vector_write_leak(
+            name,
+            format!(
+                "{prefix} `{name}` {action} `{bname}[{}..{})` at offset {} (len {})",
+                ro.start, ro.end, w.offset, w.len
+            ),
+            input.clone(),
+            exp_rc_opt,
+            actual_rc,
+            json!({ "executed_writes": writes.len() }),
+            detail,
+        ));
+    }
+    Ok(())
+}
+
+fn check_vector_rc_eq(
+    name: &str,
+    label: &str,
+    actual_rc: i64,
+    exp_rc: i64,
+    input: &Value,
+    memory_diff: Value,
+) -> Result<(), Box<VectorFailure>> {
+    if actual_rc != exp_rc {
+        return Err(vector_mismatch(
+            name,
+            format!("{label} on `{name}`: expected {exp_rc}, actual {actual_rc}"),
+            input.clone(),
+            Some(exp_rc),
+            Some(actual_rc),
+            memory_diff,
+        ));
+    }
+    Ok(())
+}
+
+fn check_zero_mutation_writes(
+    writes: &[GenericWriteEvent],
+    param_names: &BTreeMap<usize, String>,
+    name: &str,
+    outcome: &str,
+    path_kind: &str,
+    write_kind: &str,
+    input: &Value,
+    exp_rc: i64,
+    actual_rc: i64,
+) -> Result<(), Box<VectorFailure>> {
+    if let Some(first) = writes.first() {
+        let bname = buf_display_name(param_names, first.buf_idx);
+        return Err(vector_write_leak(
+            name,
+            format!(
+                "{path_kind} `{outcome}` on `{name}` executed {write_kind} to `{bname}[{}..{})`",
+                first.offset,
+                first.offset + first.len
+            ),
+            input.clone(),
+            Some(exp_rc),
+            actual_rc,
+            json!({ "executed_writes": writes.len(), "outcome": outcome }),
+            json!({
+                "buf_idx": first.buf_idx,
+                "buf_name": bname,
+                "offset": first.offset,
+                "len": first.len
+            }),
+        ));
+    }
+    Ok(())
+}
+
+fn check_header_u64_field(
+    name: &str,
+    prefix: &str,
+    field: &str,
+    off: usize,
+    actual: u64,
+    expected: u64,
+    input: &Value,
+    exp_rc: i64,
+    actual_rc: i64,
+) -> Result<(), Box<VectorFailure>> {
+    check_vector_u64_eq(
+        name,
+        actual,
+        expected,
+        input,
+        Some(exp_rc),
+        actual_rc,
+        || {
+            (
+                format!(
+                    "{prefix} `{field}` mismatch on `{name}`: expected {expected}, actual {actual}"
+                ),
+                json!({
+                    "field": field,
+                    "offset": off,
+                    "expected": expected.to_string(),
+                    "actual": actual.to_string()
+                }),
+            )
+        },
+    )
+}
+
+fn check_vector_u64_eq(
+    name: &str,
+    actual: u64,
+    expected: u64,
+    input: &Value,
+    exp_rc_opt: Option<i64>,
+    actual_rc: i64,
+    build_err: impl FnOnce() -> (String, Value),
+) -> Result<(), Box<VectorFailure>> {
+    if actual != expected {
+        let (msg, diff) = build_err();
+        return Err(vector_mismatch(
+            name,
+            msg,
+            input.clone(),
+            exp_rc_opt,
+            Some(actual_rc),
+            diff,
+        ));
+    }
+    Ok(())
+}
+
 fn vector_write_leak(
     name: &str,
     message: String,
@@ -3737,28 +3800,18 @@ fn check_declarative_memory_vector(
     let (actual_rc, writes) = run_vector_prog(prog, args, &mut mem, &name, input, exp_rc_opt)?;
 
     // Write-footprint checks (contract-level read-only + vector-level constraints)
-    if let Some((w, ro, bname)) =
-        check_writes_against_ro_regions(&writes, &dossier.read_only_regions, param_names)
-    {
-        return Err(vector_write_leak(
-            &name,
-            format!(
-                "vector `{name}` wrote to read-only region `{bname}[{}..{})` at offset {} (len {})",
-                ro.start, ro.end, w.offset, w.len
-            ),
-            input.clone(),
-            exp_rc_opt,
-            actual_rc,
-            json!({ "executed_writes": writes.len() }),
-            json!({
-                "buf_idx": w.buf_idx,
-                "buf_name": bname,
-                "offset": w.offset,
-                "len": w.len,
-                "forbidden_read_only_region": [ro.start, ro.end]
-            }),
-        ));
-    }
+    check_ro_write_leak(
+        &writes,
+        &dossier.read_only_regions,
+        param_names,
+        &name,
+        "vector",
+        "wrote to read-only region",
+        input,
+        exp_rc_opt,
+        actual_rc,
+        true,
+    )?;
     if expected.get("forbid_all_writes").and_then(Value::as_bool) == Some(true) {
         if let Some(first) = writes.first() {
             let bname = buf_display_name(param_names, first.buf_idx);
@@ -3819,16 +3872,14 @@ fn check_declarative_memory_vector(
     }
 
     if let Some(exp_rc) = exp_rc_opt {
-        if actual_rc != exp_rc {
-            return Err(vector_mismatch(
-                &name,
-                format!("return code mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"),
-                input.clone(),
-                Some(exp_rc),
-                Some(actual_rc),
-                json!({ "rc_expected": exp_rc, "rc_actual": actual_rc }),
-            ));
-        }
+        check_vector_rc_eq(
+            &name,
+            "return code mismatch",
+            actual_rc,
+            exp_rc,
+            input,
+            json!({ "rc_expected": exp_rc, "rc_actual": actual_rc }),
+        )?;
     }
 
     if let Some(exp_bufs) = expected.get("buffers").and_then(Value::as_object) {
@@ -3849,23 +3900,27 @@ fn check_declarative_memory_vector(
                             {
                                 if off + 8 <= actual_buf.len() {
                                     let act_v = read_u64_le_slice(actual_buf, off);
-                                    if act_v != exp_v {
-                                        return Err(vector_mismatch(
-                                            &name,
-                                            format!(
-                                                "buffer `{k}` u64 mismatch at offset {off} on `{name}`: expected {exp_v}, actual {act_v}"
-                                            ),
-                                            input.clone(),
-                                            exp_rc_opt,
-                                            Some(actual_rc),
-                                            json!({
-                                                "buffer": k,
-                                                "offset": off,
-                                                "expected_u64": exp_v.to_string(),
-                                                "actual_u64": act_v.to_string()
-                                            }),
-                                        ));
-                                    }
+                                    check_vector_u64_eq(
+                                        &name,
+                                        act_v,
+                                        exp_v,
+                                        input,
+                                        exp_rc_opt,
+                                        actual_rc,
+                                        || {
+                                            (
+                                                format!(
+                                                    "buffer `{k}` u64 mismatch at offset {off} on `{name}`: expected {exp_v}, actual {act_v}"
+                                                ),
+                                                json!({
+                                                    "buffer": k,
+                                                    "offset": off,
+                                                    "expected_u64": exp_v.to_string(),
+                                                    "actual_u64": act_v.to_string()
+                                                }),
+                                            )
+                                        },
+                                    )?;
                                 }
                             }
                         }
@@ -3970,28 +4025,18 @@ fn check_mcp_egress_vector(
     let (actual_rc, writes) =
         run_vector_prog(prog, args, &mut mem, &name, input, exp_decision_opt)?;
 
-    if let Some((w, ro, bname)) =
-        check_writes_against_ro_regions(&writes, &dossier.read_only_regions, param_names)
-    {
-        return Err(vector_write_leak(
-            &name,
-            format!(
-                "vector `{name}` mutated read-only region `{bname}[{}..{})` at offset {} (len {})",
-                ro.start, ro.end, w.offset, w.len
-            ),
-            input.clone(),
-            exp_decision_opt,
-            actual_rc,
-            json!({ "executed_writes": writes.len() }),
-            json!({
-                "buf_idx": w.buf_idx,
-                "buf_name": bname,
-                "offset": w.offset,
-                "len": w.len,
-                "forbidden_read_only_region": [ro.start, ro.end]
-            }),
-        ));
-    }
+    check_ro_write_leak(
+        &writes,
+        &dossier.read_only_regions,
+        param_names,
+        &name,
+        "vector",
+        "mutated read-only region",
+        input,
+        exp_decision_opt,
+        actual_rc,
+        true,
+    )?;
 
     let exp_decision = exp_decision_opt.unwrap_or(0);
     let exp_offending = expected
@@ -4114,41 +4159,27 @@ fn check_gpu_compositor_vector(
     );
 
     if is_zero_mutation {
-        if let Some(first) = writes.first() {
-            let bname = buf_display_name(param_names, first.buf_idx);
-            return Err(vector_write_leak(
-                &name,
-                format!(
-                    "error path `{outcome}` on `{name}` executed forbidden write to `{bname}[{}..{})`",
-                    first.offset,
-                    first.offset + first.len
-                ),
-                input.clone(),
-                Some(exp_rc),
-                actual_rc,
-                json!({ "executed_writes": writes.len(), "outcome": outcome }),
-                json!({
-                    "buf_idx": first.buf_idx,
-                    "buf_name": bname,
-                    "offset": first.offset,
-                    "len": first.len
-                }),
-            ));
-        }
+        check_zero_mutation_writes(
+            &writes,
+            param_names,
+            &name,
+            outcome,
+            "error path",
+            "forbidden write",
+            input,
+            exp_rc,
+            actual_rc,
+        )?;
     }
 
-    if actual_rc != exp_rc {
-        return Err(vector_mismatch(
-            &name,
-            format!(
-                "GPU compositor rc mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"
-            ),
-            input.clone(),
-            Some(exp_rc),
-            Some(actual_rc),
-            json!({ "outcome": outcome }),
-        ));
-    }
+    check_vector_rc_eq(
+        &name,
+        "GPU compositor rc mismatch",
+        actual_rc,
+        exp_rc,
+        input,
+        json!({ "outcome": outcome }),
+    )?;
 
     if let Some(st) = expected.get("state") {
         let d = mem.bufs[0].as_deref().unwrap_or(&[]);
@@ -4161,18 +4192,17 @@ fn check_gpu_compositor_vector(
         for (field, off, exp_v) in checks {
             if let Some(ev) = exp_v.and_then(parse_u64_json) {
                 let av = read_u64_le_slice(d, off);
-                if av != ev {
-                    return Err(vector_mismatch(
-                        &name,
-                        format!(
-                            "GPU compositor header `{field}` mismatch on `{name}`: expected {ev}, actual {av}"
-                        ),
-                        input.clone(),
-                        Some(exp_rc),
-                        Some(actual_rc),
-                        json!({ "field": field, "offset": off, "expected": ev.to_string(), "actual": av.to_string() }),
-                    ));
-                }
+                check_header_u64_field(
+                    &name,
+                    "GPU compositor header",
+                    field,
+                    off,
+                    av,
+                    ev,
+                    input,
+                    exp_rc,
+                    actual_rc,
+                )?;
             }
         }
         if let Some(surf) = st.get("surface") {
@@ -4189,18 +4219,19 @@ fn check_gpu_compositor_vector(
             for (field, rel) in s_checks {
                 if let Some(ev) = surf.get(field).and_then(parse_u64_json) {
                     let av = read_u64_le_slice(d, s_base + rel);
-                    if av != ev {
-                        return Err(vector_mismatch(
-                            &name,
+                    check_vector_u64_eq(&name, av, ev, input, Some(exp_rc), actual_rc, || {
+                        (
                             format!(
                                 "GPU surface[{slot}].{field} mismatch on `{name}`: expected {ev}, actual {av}"
                             ),
-                            input.clone(),
-                            Some(exp_rc),
-                            Some(actual_rc),
-                            json!({ "surface_slot": slot, "field": field, "expected": ev.to_string(), "actual": av.to_string() }),
-                        ));
-                    }
+                            json!({
+                                "surface_slot": slot,
+                                "field": field,
+                                "expected": ev.to_string(),
+                                "actual": av.to_string()
+                            }),
+                        )
+                    })?;
                 }
             }
         }
@@ -4318,39 +4349,27 @@ fn check_nvme_v1_v2_vector(
     );
 
     if zero_mutation {
-        if let Some(first) = writes.first() {
-            let bname = buf_display_name(param_names, first.buf_idx);
-            return Err(vector_write_leak(
-                &name,
-                format!(
-                    "zero-mutation path `{outcome}` on `{name}` executed write to `{bname}[{}..{})`",
-                    first.offset,
-                    first.offset + first.len
-                ),
-                input.clone(),
-                Some(exp_rc),
-                actual_rc,
-                json!({ "executed_writes": writes.len(), "outcome": outcome }),
-                json!({
-                    "buf_idx": first.buf_idx,
-                    "buf_name": bname,
-                    "offset": first.offset,
-                    "len": first.len
-                }),
-            ));
-        }
+        check_zero_mutation_writes(
+            &writes,
+            param_names,
+            &name,
+            outcome,
+            "zero-mutation path",
+            "write",
+            input,
+            exp_rc,
+            actual_rc,
+        )?;
     }
 
-    if actual_rc != exp_rc {
-        return Err(vector_mismatch(
-            &name,
-            format!("NVMe rc mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"),
-            input.clone(),
-            Some(exp_rc),
-            Some(actual_rc),
-            json!({ "outcome": outcome }),
-        ));
-    }
+    check_vector_rc_eq(
+        &name,
+        "NVMe rc mismatch",
+        actual_rc,
+        exp_rc,
+        input,
+        json!({ "outcome": outcome }),
+    )?;
 
     if let Some(st) = expected.get("state") {
         let nv = mem.bufs[0].as_deref().unwrap_or(&[]);
@@ -4363,18 +4382,17 @@ fn check_nvme_v1_v2_vector(
         ] {
             if let Some(ev) = st.get(field).and_then(parse_u64_json) {
                 let av = read_u64_le_slice(nv, off);
-                if av != ev {
-                    return Err(vector_mismatch(
-                        &name,
-                        format!(
-                            "NVMe header `{field}` mismatch on `{name}`: expected {ev}, actual {av}"
-                        ),
-                        input.clone(),
-                        Some(exp_rc),
-                        Some(actual_rc),
-                        json!({ "field": field, "offset": off, "expected": ev.to_string(), "actual": av.to_string() }),
-                    ));
-                }
+                check_header_u64_field(
+                    &name,
+                    "NVMe header",
+                    field,
+                    off,
+                    av,
+                    ev,
+                    input,
+                    exp_rc,
+                    actual_rc,
+                )?;
             }
         }
         if let Some(sqe) = st.get("sqe").and_then(Value::as_object) {
@@ -4478,16 +4496,14 @@ fn check_rfc8439_aead_vector(
     )?;
 
     let exp_rc = exp_rc_opt.unwrap_or(0);
-    if actual_rc != exp_rc {
-        return Err(vector_mismatch(
-            &name,
-            format!("RFC 8439 AEAD rc mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"),
-            input.clone(),
-            Some(exp_rc),
-            Some(actual_rc),
-            json!({}),
-        ));
-    }
+    check_vector_rc_eq(
+        &name,
+        "RFC 8439 AEAD rc mismatch",
+        actual_rc,
+        exp_rc,
+        input,
+        json!({}),
+    )?;
 
     if let Some(exp_out_hex) = expected.get("out_hex").and_then(Value::as_str) {
         if !exp_out_hex.is_empty() {
@@ -4581,39 +4597,28 @@ fn check_pqc_lms_vector(
         exp_rc_opt,
     )?;
 
-    if let Some((w, ro, bname)) =
-        check_writes_against_ro_regions(&writes, &dossier.read_only_regions, param_names)
-    {
-        return Err(vector_write_leak(
-            &name,
-            format!(
-                "LMS vector `{name}` mutated read-only `{bname}[{}..{})` at offset {} (len {})",
-                ro.start, ro.end, w.offset, w.len
-            ),
-            input.clone(),
-            exp_rc_opt,
-            actual_rc,
-            json!({ "executed_writes": writes.len() }),
-            json!({
-                "buf_idx": w.buf_idx,
-                "buf_name": bname,
-                "offset": w.offset,
-                "len": w.len
-            }),
-        ));
-    }
+    check_ro_write_leak(
+        &writes,
+        &dossier.read_only_regions,
+        param_names,
+        &name,
+        "LMS vector",
+        "mutated read-only",
+        input,
+        exp_rc_opt,
+        actual_rc,
+        false,
+    )?;
 
     let exp_rc = exp_rc_opt.unwrap_or(0);
-    if actual_rc != exp_rc {
-        return Err(vector_mismatch(
-            &name,
-            format!("LMS verify rc mismatch on `{name}`: expected {exp_rc}, actual {actual_rc}"),
-            input.clone(),
-            Some(exp_rc),
-            Some(actual_rc),
-            json!({}),
-        ));
-    }
+    check_vector_rc_eq(
+        &name,
+        "LMS verify rc mismatch",
+        actual_rc,
+        exp_rc,
+        input,
+        json!({}),
+    )?;
     Ok(())
 }
 

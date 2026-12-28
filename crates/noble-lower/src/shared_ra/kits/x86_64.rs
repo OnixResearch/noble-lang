@@ -161,43 +161,81 @@ fn emit_copy_loc_move(
     }
 }
 
+pub(super) fn verify_lap_roundtrip<Inst, E1: std::fmt::Display, E2: std::fmt::Display>(
+    isa: TargetIsa,
+    bytes: &[u8],
+    decode_label: &str,
+    encode_label: &str,
+    mismatch_detail: impl FnOnce(usize, usize) -> String,
+    decode: impl FnOnce(&[u8]) -> Result<Vec<Inst>, E1>,
+    encode: impl FnOnce(&[Inst]) -> Result<Vec<u8>, E2>,
+) -> Result<usize, SharedRaError> {
+    let decoded = decode(bytes).map_err(|e| SharedRaError::LapRoundtripFailed {
+        isa,
+        detail: format!("{decode_label} failed: {e}"),
+    })?;
+    let reencoded = encode(&decoded).map_err(|e| SharedRaError::LapRoundtripFailed {
+        isa,
+        detail: format!("{encode_label} failed: {e}"),
+    })?;
+    if reencoded != bytes {
+        return Err(SharedRaError::LapRoundtripFailed {
+            isa,
+            detail: mismatch_detail(reencoded.len(), bytes.len()),
+        });
+    }
+    Ok(decoded.len())
+}
+
+pub(super) fn resolve_edge_parallel_copies(
+    func: &MirFunc,
+    alloc: &RegAllocResult,
+    edge: &BlockArgEdge,
+    scratch: PhysReg,
+) -> Result<Vec<ResolvedMove>, SharedRaError> {
+    let target_blk = &func.blocks[edge.target.index()];
+    if target_blk.params.is_empty() {
+        return Ok(Vec::new());
+    }
+    let moves: Vec<ParallelMove> = target_blk
+        .params
+        .iter()
+        .zip(edge.args.iter())
+        .filter_map(|(&param, &arg)| {
+            let dst = match alloc
+                .assignments
+                .get(&param)
+                .copied()
+                .unwrap_or(AssignedLoc::Dead)
+            {
+                AssignedLoc::Reg(p) => CopyLoc::Reg(p),
+                AssignedLoc::Spill(off) => CopyLoc::Spill(off),
+                AssignedLoc::Const(_) | AssignedLoc::Dead => return None,
+            };
+            let src = match alloc
+                .assignments
+                .get(&arg)
+                .copied()
+                .unwrap_or(AssignedLoc::Dead)
+            {
+                AssignedLoc::Reg(p) => CopyLoc::Reg(p),
+                AssignedLoc::Spill(off) => CopyLoc::Spill(off),
+                AssignedLoc::Const(c) => CopyLoc::Const(c),
+                AssignedLoc::Dead => CopyLoc::Const(0),
+            };
+            Some(ParallelMove { dst, src })
+        })
+        .collect();
+    resolve_parallel_copies(&moves, scratch)
+}
+
 fn emit_edge_parallel_copies(
     asm: &mut AsmProgram,
     func: &MirFunc,
     alloc: &RegAllocResult,
     edge: &BlockArgEdge,
 ) -> Result<(), SharedRaError> {
-    let target_blk = &func.blocks[edge.target.index()];
-    if target_blk.params.is_empty() {
-        return Ok(());
-    }
-    let mut moves = Vec::with_capacity(target_blk.params.len());
-    for (&param, &arg) in target_blk.params.iter().zip(edge.args.iter()) {
-        let dst_loc = alloc
-            .assignments
-            .get(&param)
-            .copied()
-            .unwrap_or(AssignedLoc::Dead);
-        let src_loc = alloc
-            .assignments
-            .get(&arg)
-            .copied()
-            .unwrap_or(AssignedLoc::Dead);
-        let dst = match dst_loc {
-            AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-            AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-            AssignedLoc::Const(_) | AssignedLoc::Dead => continue,
-        };
-        let src = match src_loc {
-            AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-            AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-            AssignedLoc::Const(c) => CopyLoc::Const(c),
-            AssignedLoc::Dead => CopyLoc::Const(0),
-        };
-        moves.push(ParallelMove { dst, src });
-    }
-    let resolved = resolve_parallel_copies(&moves, phys_from_gpr(SCRATCH_A))?;
-    for step in resolved {
+    for step in resolve_edge_parallel_copies(func, alloc, edge, phys_from_gpr(SCRATCH_A))? {
         match step {
             ResolvedMove::Copy { dst, src } => emit_copy_loc_move(asm, dst, src)?,
         }
@@ -391,6 +429,14 @@ const fn rbit(g: Gpr) -> u16 {
     1u16 << g.enc()
 }
 
+pub(crate) fn remap_disp_for_base(base: Gpr, disp: DispKind, base_changed: bool) -> DispKind {
+    if base_changed {
+        DispKind::shortest_for_base(base, disp_kind_to_i32(disp))
+    } else {
+        disp
+    }
+}
+
 pub(crate) fn regalloc_inst_effect(inst: RegAllocInst) -> RaInstEffect {
     let mk = |uses_mask: u16,
               defs_mask: u16,
@@ -408,6 +454,19 @@ pub(crate) fn regalloc_inst_effect(inst: RegAllocInst) -> RaInstEffect {
         barrier,
         read_spill,
         write_spill,
+    };
+    let mk_dst = |uses_mask: u16, dst: Gpr, writes_all_flags: bool| {
+        let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
+        mk(
+            uses_mask,
+            rbit(dst),
+            false,
+            writes_all_flags,
+            !barrier,
+            barrier,
+            None,
+            None,
+        )
     };
 
     match inst {
@@ -431,54 +490,14 @@ pub(crate) fn regalloc_inst_effect(inst: RegAllocInst) -> RaInstEffect {
             None,
             None,
         ),
-        RegAllocInst::MovRR { dst, src } => {
-            let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
-            mk(
-                rbit(src),
-                rbit(dst),
-                false,
-                false,
-                !barrier,
-                barrier,
-                None,
-                None,
-            )
-        }
+        RegAllocInst::MovRR { dst, src } => mk_dst(rbit(src), dst, false),
         RegAllocInst::MovImm64 { dst, .. }
         | RegAllocInst::MovImm32Z { dst, .. }
-        | RegAllocInst::MovImm32S { dst, .. } => {
-            let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
-            mk(0, rbit(dst), false, false, !barrier, barrier, None, None)
-        }
-        RegAllocInst::XorSelf32 { dst } => {
-            let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
-            mk(0, rbit(dst), false, true, !barrier, barrier, None, None)
-        }
-        RegAllocInst::AluRR { op: _, dst, src } => {
-            let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
-            mk(
-                rbit(dst) | rbit(src),
-                rbit(dst),
-                false,
-                true,
-                !barrier,
-                barrier,
-                None,
-                None,
-            )
-        }
+        | RegAllocInst::MovImm32S { dst, .. } => mk_dst(0, dst, false),
+        RegAllocInst::XorSelf32 { dst } => mk_dst(0, dst, true),
+        RegAllocInst::AluRR { op: _, dst, src } => mk_dst(rbit(dst) | rbit(src), dst, true),
         RegAllocInst::AluRI8 { op: _, dst, .. } | RegAllocInst::AluRI32 { op: _, dst, .. } => {
-            let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
-            mk(
-                rbit(dst),
-                rbit(dst),
-                false,
-                true,
-                !barrier,
-                barrier,
-                None,
-                None,
-            )
+            mk_dst(rbit(dst), dst, true)
         }
         RegAllocInst::ImulRR { dst, src } => mk(
             rbit(dst) | rbit(src),
@@ -735,11 +754,7 @@ fn forward_regalloc_read_operands(
             disp,
         } => {
             let (nb, c) = fwd(base);
-            let nd = if c {
-                DispKind::shortest_for_base(nb, disp_kind_to_i32(disp))
-            } else {
-                disp
-            };
+            let nd = remap_disp_for_base(nb, disp, c);
             (
                 RegAllocInst::LoadMemDisp {
                     width,
@@ -758,11 +773,7 @@ fn forward_regalloc_read_operands(
         } => {
             let (nb, c1) = fwd(base);
             let (ns, c2) = fwd(src);
-            let nd = if c1 {
-                DispKind::shortest_for_base(nb, disp_kind_to_i32(disp))
-            } else {
-                disp
-            };
+            let nd = remap_disp_for_base(nb, disp, c1);
             (
                 RegAllocInst::StoreMemDisp {
                     width,
@@ -1745,26 +1756,15 @@ impl TargetBackendKit for X86_64BackendKit {
     }
 
     fn verify_encoded_roundtrip(&self, bytes: &[u8]) -> Result<usize, SharedRaError> {
-        let decoded =
-            decode_stream_regalloc(bytes).map_err(|e| SharedRaError::LapRoundtripFailed {
-                isa: TargetIsa::X86_64,
-                detail: format!("decode_stream_regalloc failed: {e}"),
-            })?;
-        let reencoded = encode_stream(&decoded).map_err(|e| SharedRaError::LapRoundtripFailed {
-            isa: TargetIsa::X86_64,
-            detail: format!("encode_stream failed: {e}"),
-        })?;
-        if reencoded != bytes {
-            return Err(SharedRaError::LapRoundtripFailed {
-                isa: TargetIsa::X86_64,
-                detail: format!(
-                    "re-encoded byte length {} != original {}",
-                    reencoded.len(),
-                    bytes.len()
-                ),
-            });
-        }
-        Ok(decoded.len())
+        verify_lap_roundtrip(
+            TargetIsa::X86_64,
+            bytes,
+            "decode_stream_regalloc",
+            "encode_stream",
+            |got, orig| format!("re-encoded byte length {got} != original {orig}"),
+            decode_stream_regalloc,
+            |insts| encode_stream(insts),
+        )
     }
 }
 
