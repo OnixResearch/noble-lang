@@ -7558,12 +7558,22 @@ fn check_no_forbidden_path_redirect(src_no_test: &[char], norm_path: &Path) -> R
 }
 
 fn collect_nonempty_rs_files(
-    dirs: &[&Path],
+    required_dirs: &[&Path],
+    optional_dirs: &[&Path],
     label_dir: &Path,
     sort: bool,
 ) -> Result<Vec<PathBuf>, String> {
     let mut all_files = Vec::new();
-    for dir in dirs {
+    for dir in required_dirs {
+        if !dir.is_dir() {
+            return Err(format!(
+                "ERROR [E_VERUS_MISSING_DIR]: required Rust source directory missing: {}",
+                dir.display()
+            ));
+        }
+        util::walk_files(dir, &mut all_files)?;
+    }
+    for dir in optional_dirs {
         if dir.is_dir() {
             util::walk_files(dir, &mut all_files)?;
         }
@@ -8732,11 +8742,18 @@ fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
     };
 
     // Collect all *.rs files under crates/noble-pcc-core/src and crates/noble-pcc-elf-core/src
-    let rs_files = collect_nonempty_rs_files(
-        &[core_src_dir.as_path(), elf_core_src_dir.as_path()],
-        &core_src_dir,
-        false,
-    )?;
+    let (required_dirs, optional_dirs): (Vec<&Path>, Vec<&Path>) = if opts.allow_unpinned {
+        (
+            vec![core_src_dir.as_path()],
+            vec![elf_core_src_dir.as_path()],
+        )
+    } else {
+        (
+            vec![core_src_dir.as_path(), elf_core_src_dir.as_path()],
+            Vec::new(),
+        )
+    };
+    let rs_files = collect_nonempty_rs_files(&required_dirs, &optional_dirs, &core_src_dir, false)?;
 
     // Static hygiene audits
     check_forbidden_tokens(&rs_files)?;
@@ -8905,7 +8922,7 @@ fn audit_verus_crate_sources(repo_root: &Path, crate_dir_name: &str) -> Result<P
         &lib_rs,
         &format!("ERROR: missing {crate_dir_name} crate root"),
     )?;
-    let rs_files = collect_nonempty_rs_files(&[src_dir.as_path()], &src_dir, true)?;
+    let rs_files = collect_nonempty_rs_files(&[src_dir.as_path()], &[], &src_dir, true)?;
     check_forbidden_tokens(&rs_files)?;
     for path in &rs_files {
         let norm_path = normalize_path(path);

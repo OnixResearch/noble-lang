@@ -1604,12 +1604,12 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
     CompileFailProof {
         file: CORE_FILE,
         code: "E0451",
-        min: 3,
+        min: 4,
     },
     CompileFailProof {
         file: CORE_FILE,
         code: "E0308",
-        min: 7,
+        min: 8,
     },
     CompileFailProof {
         file: CORE_FILE,
@@ -2046,6 +2046,11 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
         code: "E0451",
         min: 7,
     },
+    CompileFailProof {
+        file: "crates/noble-store-core/src/local_disk.rs",
+        code: "E0308",
+        min: 1,
+    },
 ];
 
 /// Proof/permit types and the ONLY functions allowed to build each with a struct literal.
@@ -2070,6 +2075,37 @@ const MINTS: &[(&str, &str, &[&str])] = &[
         EVIDENCE_FILE,
         "VerifiedTheoremRef",
         &["from_checked_export", "from_binary_delta_report"],
+    ),
+    (
+        MERKLE_WORLD_FILE,
+        "WorldRootSnapshot",
+        &["commit_world_root", "load_world_root"],
+    ),
+    (
+        MERKLE_WORLD_FILE,
+        "SubgraphIndexReceipt",
+        &["index_flat_dag_subgraphs"],
+    ),
+    (MERKLE_WORLD_FILE, "ParetoCandidate", &["validated"]),
+    (
+        MERKLE_WORLD_FILE,
+        "ParetoCandidateReceipt",
+        &["insert_pareto_candidate"],
+    ),
+    (
+        MERKLE_WORLD_FILE,
+        "EquivEdgeRecord",
+        &["lookup_equiv_edge", "decode_equiv_edge_for_key"],
+    ),
+    (
+        MERKLE_WORLD_FILE,
+        "EquivEdgeReceipt",
+        &["record_equiv_edge"],
+    ),
+    (
+        MERKLE_WORLD_FILE,
+        "ReconcileReceipt",
+        &["reconcile_world_from_peer"],
     ),
 ];
 
@@ -2411,11 +2447,6 @@ pub fn mprotect_exec_sites<'a>(text: &'a str) -> Vec<Option<&'a str>> {
     out
 }
 
-/// Index of the `}` closing the `{` at `open`, ignoring braces in literals and comments.
-fn matching_brace(text: &str, open: usize) -> Option<usize> {
-    matching_delim(&structure_text(text), open, b'{', b'}')
-}
-
 /// Whether `bytes[idx..idx + len]` sits on identifier word boundaries.
 fn is_whole_word_at(bytes: &[u8], idx: usize, len: usize) -> bool {
     let end = idx + len;
@@ -2435,11 +2466,21 @@ fn contains_ident(text: &str, ident: &str) -> bool {
     find_whole_word(text, ident).is_some()
 }
 
-/// Whether `ident` is followed by `as <name>` anywhere (an import rename).
+/// `text` with BOTH comments AND string/char literals blanked to spaces while keeping exact
+/// byte offsets aligned with `text`. Prevents string-literal or comment decoys from hijacking
+/// item, attribute, `impl`, or `pub` lookups.
+fn code_only_text(text: &str) -> String {
+    let classes = rust_byte_classes(text);
+    let no_comments = mask_rust_bytes(text, &classes, ByteClass::Comment);
+    mask_rust_bytes(&no_comments, &classes, ByteClass::Literal)
+}
+
+/// Whether `ident` is followed by `as <name>` anywhere in live code (an import rename).
 fn renamed_on_import(text: &str, ident: &str) -> bool {
-    let bytes = text.as_bytes();
-    text.match_indices(ident).any(|(idx, _)| {
-        let rest = text[idx + ident.len()..].trim_start();
+    let code = code_only_text(text);
+    let bytes = code.as_bytes();
+    code.match_indices(ident).any(|(idx, _)| {
+        let rest = code[idx + ident.len()..].trim_start();
         is_whole_word_at(bytes, idx, ident.len())
             && rest.starts_with("as")
             && rest[2..].starts_with(|c: char| c.is_whitespace())
@@ -2447,13 +2488,15 @@ fn renamed_on_import(text: &str, ident: &str) -> bool {
 }
 
 /// Text of an item: a function up to its body, a struct including its body.
+/// Masks both comments and literals before locating `item` so string decoys cannot hijack lookup.
 pub fn item_text<'a>(text: &'a str, item: &str) -> Option<&'a str> {
-    let start = find_whole_word(text, item)?;
-    let open = start + text[start..].find('{')?;
+    let code = code_only_text(text);
+    let start = find_whole_word(&code, item)?;
+    let open = start + code[start..].find('{')?;
     if !item.contains("struct ") {
         return Some(&text[start..open]);
     }
-    let close = matching_brace(text, open)?;
+    let close = matching_delim(&code, open, b'{', b'}')?;
     Some(&text[start..=close])
 }
 
@@ -2465,27 +2508,45 @@ pub fn fn_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     Some(&text[span.decl..=span.close])
 }
 
+/// Split an `impl` header on the last whole-word `for` bounded by trailing ASCII whitespace
+/// (handling multi-line `impl Trait\nfor\tTy` while ignoring HRTB `for<'a>`).
+fn split_impl_for(header: &str) -> Option<(usize, usize)> {
+    let bytes = header.as_bytes();
+    header.rmatch_indices("for").find_map(|(idx, _)| {
+        let end = idx + 3;
+        let whole = is_whole_word_at(bytes, idx, 3);
+        let trailing_ws = bytes
+            .get(end)
+            .copied()
+            .is_some_and(|b| b.is_ascii_whitespace());
+        (whole && trailing_ws).then_some((idx, end))
+    })
+}
+
 /// `(header_before_for, body)` pairs for every `impl` block whose self type is `ty`.
 fn impl_blocks_for<'a>(text: &'a str, ty: &str) -> Vec<(Option<&'a str>, &'a str)> {
-    let bytes = text.as_bytes();
+    let code = code_only_text(text);
+    let bytes = code.as_bytes();
     let mut out = Vec::new();
-    for (idx, _) in text.match_indices("impl") {
+    for (idx, _) in code.match_indices("impl") {
         let end = idx + 4;
         if !is_whole_word_at(bytes, idx, 4) {
             continue;
         }
-        let Some(open_rel) = text[idx..].find('{') else {
+        let Some(open_rel) = code[idx..].find('{') else {
             continue;
         };
-        let header = &text[end..idx + open_rel];
-        let (trait_part, self_ty) = match header.rsplit_once(" for ") {
-            Some((tr, target)) => (Some(tr), target),
-            None => (None, header),
+        let header_code = &code[end..idx + open_rel];
+        let (trait_part, self_ty_code) = match split_impl_for(header_code) {
+            Some((for_start, for_end)) => {
+                (Some(&text[end..end + for_start]), &header_code[for_end..])
+            }
+            None => (None, header_code),
         };
-        if !contains_ident(self_ty, ty) {
+        if !contains_ident(self_ty_code, ty) {
             continue;
         }
-        if let Some(close) = matching_brace(text, idx + open_rel) {
+        if let Some(close) = matching_delim(&code, idx + open_rel, b'{', b'}') {
             out.push((trait_part, &text[idx + open_rel..=close]));
         }
     }
@@ -2500,21 +2561,78 @@ pub fn impl_bodies_for<'a>(text: &'a str, ty: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// The attribute lines directly above the first non-comment occurrence of `item` in `src`
-/// (doc comments skipped), or `None` when the item is absent.
+/// Outer `#[...]` attributes (single-line, same-line, or multi-line) directly preceding the
+/// first non-comment, non-literal occurrence of `item` in `src`, or `None` when absent.
 pub fn item_attributes(src: &str, item: &str) -> Option<Vec<String>> {
-    let code = mask_rust_bytes(src, &rust_byte_classes(src), ByteClass::Comment);
+    let classes = rust_byte_classes(src);
+    let no_comments = mask_rust_bytes(src, &classes, ByteClass::Comment);
+    let code = mask_rust_bytes(&no_comments, &classes, ByteClass::Literal);
     let start = find_whole_word(&code, item)?;
-    let line_start = src[..start].rfind('\n').map_or(0, |p| p + 1);
+    let bytes = src.as_bytes();
+    let mut pos = start;
     let mut attrs = Vec::new();
-    for line in src[..line_start].lines().rev() {
-        let t = line.trim();
-        if t.starts_with("#[") {
-            attrs.push(t.to_string());
-        } else if !t.starts_with("//") {
+
+    while pos > 0 {
+        // Skip backward over ASCII whitespace and line/block comments.
+        while pos > 0 {
+            let prev = pos - 1;
+            if classes[prev] == ByteClass::Comment
+                || (classes[prev] == ByteClass::Code && bytes[prev].is_ascii_whitespace())
+            {
+                pos = prev;
+            } else {
+                break;
+            }
+        }
+        if pos == 0 || classes[pos - 1] != ByteClass::Code || bytes[pos - 1] != b']' {
             break;
         }
+        let close_bracket = pos - 1;
+        let mut depth = 0usize;
+        let mut scan = pos;
+        let mut open_bracket = None;
+        while scan > 0 {
+            scan -= 1;
+            if classes[scan] == ByteClass::Code {
+                match bytes[scan] {
+                    b']' => depth += 1,
+                    b'[' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            open_bracket = Some(scan);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let Some(open_idx) = open_bracket else {
+            break;
+        };
+        // Locate preceding `#` (reject inner `#![...]` attributes).
+        let mut hash_scan = open_idx;
+        while hash_scan > 0 {
+            let prev = hash_scan - 1;
+            if classes[prev] == ByteClass::Comment
+                || (classes[prev] == ByteClass::Code && bytes[prev].is_ascii_whitespace())
+            {
+                hash_scan = prev;
+            } else {
+                break;
+            }
+        }
+        if hash_scan == 0
+            || classes[hash_scan - 1] != ByteClass::Code
+            || bytes[hash_scan - 1] != b'#'
+        {
+            break;
+        }
+        let hash_idx = hash_scan - 1;
+        attrs.push(src[hash_idx..=close_bracket].trim().to_string());
+        pos = hash_idx;
     }
+
     Some(attrs)
 }
 
@@ -2525,6 +2643,9 @@ fn struct_violates_forbidden_needle(
     body: &str,
     needle: &str,
 ) -> bool {
+    if needle == "pub " {
+        return contains_ident(&code_only_text(body), "pub");
+    }
     if body.contains(needle) {
         return true;
     }
@@ -2606,11 +2727,20 @@ pub fn check_types(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
                 ));
             }
         }
-        for body in impl_bodies_for(&prod, ty) {
-            if struct_literal_flags(body, "Self").into_iter().any(|b| b) {
-                hits.push(format!(
-                    "E_ADMISSION_FORGEABLE: {file}: an impl block for `{ty}` builds it with `Self {{ .. }}`; only `{allowed}` may"
-                ));
+        for (trait_part, body) in impl_blocks_for(&prod, ty) {
+            for func in ident_sites(body, "Self")
+                .into_iter()
+                .zip(struct_literal_flags(body, "Self"))
+                .filter_map(|(f, is_literal)| is_literal.then_some(f))
+            {
+                let allowed_inherent =
+                    trait_part.is_none() && func.is_some_and(|f| minters.contains(&f));
+                if !allowed_inherent {
+                    hits.push(format!(
+                        "E_ADMISSION_FORGEABLE: {file}: `{}` in an impl block for `{ty}` builds it with `Self {{ .. }}`; only `{allowed}` may",
+                        func.unwrap_or("<module>")
+                    ));
+                }
             }
         }
     }
@@ -2658,9 +2788,11 @@ fn ends_with_keyword(before: &str, kw: &str) -> bool {
 }
 
 /// For each identifier site of `ty` (same order as [`ident_sites`]), whether it is a struct
-/// literal (`Ty {` or `Ty{`), excluding `struct Ty {`, `impl Ty {`, and `let Ty {` destructuring.
+/// literal (`Ty {` or `Ty{`), excluding `struct Ty {`, `impl Ty {`, `let Ty {` destructuring,
+/// and type occurrences inside `fn` signatures (e.g. `fn f(&self) -> &Ty {`).
 fn struct_literal_flags(text: &str, ty: &str) -> Vec<bool> {
     let bytes = text.as_bytes();
+    let spans = fn_spans(text, &structure_text(text));
     let mut out = Vec::new();
     let mut from = 0usize;
     while let Some(rel) = text[from..].find(ty) {
@@ -2676,7 +2808,9 @@ fn struct_literal_flags(text: &str, ty: &str) -> Vec<bool> {
         if ends_with_keyword(before, "fn") {
             continue;
         }
-        let is_non_literal_ctx = ends_with_keyword(before, "struct")
+        let in_fn_sig = spans.iter().any(|s| s.decl < idx && idx < s.open);
+        let is_non_literal_ctx = in_fn_sig
+            || ends_with_keyword(before, "struct")
             || ends_with_keyword(before, "impl")
             || ends_with_keyword(before, "let");
         let is_literal = !is_non_literal_ctx && text[end..].trim_start().starts_with('{');
@@ -2767,6 +2901,8 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
             OS_REGION_MINT,
             WX_SEAL,
             WX_FLUSH,
+            "Deserialize",
+            "Default",
         ] {
             if renamed_on_import(&with_imports, ident) {
                 hits.push(format!(

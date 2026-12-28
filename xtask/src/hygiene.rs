@@ -56,6 +56,7 @@ const OS_SYSCALL_SHELL_FORBIDDEN_SYMBOLS: &[&str] = &[
 pub const TOOLS_DIR_CEILING: usize = 14;
 pub const TOOLS_CRATE_MANIFEST_CEILING: usize = 9;
 pub const WORKFLOW_NCL_CEILING: usize = 12;
+pub const WORKFLOW_NESTED_NCL_CEILING: usize = 1;
 const MJS_CEILING: usize = 0;
 
 const GATE1_ALLOW_PATHS: &[&str] = &[
@@ -566,6 +567,13 @@ const EXACT_WITNESS_PREFIXES: &[&str] = &[
     "LocalVcCheckReceipt",
     "AdmissionCapability",
     "ConsumerAuthorityToken",
+    "WorldRootSnapshot",
+    "SubgraphIndexReceipt",
+    "ParetoCandidate",
+    "ParetoCandidateReceipt",
+    "EquivEdgeRecord",
+    "EquivEdgeReceipt",
+    "ReconcileReceipt",
 ];
 
 fn is_forbidden_witness_type(ident: &str) -> bool {
@@ -644,6 +652,23 @@ fn count_workflow_ncl_files(root: &Path, err_prefix: &str) -> Result<usize, Stri
     Ok(read_dir_paths(&wf_dir, err_prefix)?
         .into_iter()
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ncl"))
+        .count())
+}
+
+fn count_nested_workflow_ncl_files(root: &Path, err_prefix: &str) -> Result<usize, String> {
+    let wf_dir = root.join("workflows");
+    if !wf_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut all_files = Vec::new();
+    walk_files(&wf_dir, &mut all_files)
+        .map_err(|e| format!("{err_prefix}failed walking {}: {e}", wf_dir.display()))?;
+    Ok(all_files
+        .into_iter()
+        .filter(|p| {
+            p.extension().and_then(|s| s.to_str()) == Some("ncl")
+                && p.parent().is_some_and(|parent| parent != wf_dir)
+        })
         .count())
 }
 
@@ -849,12 +874,16 @@ fn gate5_loopback_and_zero_oleans(root: &Path) -> Result<String, String> {
 // ============================================================================
 
 pub fn strip_lean_comments(src: &str) -> String {
-    crate::util::strip_lean_comments(src, true)
+    noble_ci_gates::source_strip::strip_comments(
+        src,
+        noble_ci_gates::source_strip::CommentSyntax::Lean,
+        noble_ci_gates::source_strip::StringMaskMode::Preserve,
+    )
 }
 
 pub fn scan_lean_forbidden_tokens(src: &str) -> Vec<String> {
     const FORBIDDEN: [&str; 4] = ["sorry", "admit", "native_decide", "bv_decide"];
-    let cleaned = strip_lean_comments(src);
+    let cleaned = crate::util::strip_lean_comments_and_strings(src);
     let mut hits = Vec::new();
     let mut idx = 0usize;
     let chars: Vec<(usize, char)> = cleaned.char_indices().collect();
@@ -1267,7 +1296,7 @@ pub(crate) fn measure_tracked_mjs_and_scripts(root: &Path) -> Result<(usize, usi
 
 pub(crate) fn measure_tools_and_workflow_counts(
     root: &Path,
-) -> Result<(usize, usize, usize), String> {
+) -> Result<(usize, usize, usize, usize), String> {
     let tools_dir = root.join("tools");
     let mut top_dirs = 0usize;
     let mut crate_manifests = 0usize;
@@ -1291,7 +1320,13 @@ pub(crate) fn measure_tools_and_workflow_counts(
         }
     }
     let workflow_ncls = count_workflow_ncl_files(root, "")?;
-    Ok((top_dirs, crate_manifests, workflow_ncls))
+    let workflow_nested_ncls = count_nested_workflow_ncl_files(root, "")?;
+    Ok((
+        top_dirs,
+        crate_manifests,
+        workflow_ncls,
+        workflow_nested_ncls,
+    ))
 }
 
 fn count_top_level_items_on_code_line(code_line: &str) -> usize {
@@ -1362,14 +1397,23 @@ fn measure_file_tcb_integrity(src: &str) -> (usize, usize, usize) {
             !in_doc_attr && (trimmed.starts_with("#[doc") || trimmed.starts_with("#![doc"));
         let is_doc_line = in_doc_attr || starts_doc;
         if is_doc_line {
+            let mut saw_open = in_doc_attr;
             if starts_doc {
                 doc_bracket_depth = 0;
             }
             for idx in line_start..line_end {
                 if classes[idx] == ByteClass::Code {
                     match bytes[idx] {
-                        b'[' => doc_bracket_depth += 1,
-                        b']' => doc_bracket_depth = doc_bracket_depth.saturating_sub(1),
+                        b'[' => {
+                            doc_bracket_depth += 1;
+                            saw_open = true;
+                        }
+                        b']' => {
+                            doc_bracket_depth = doc_bracket_depth.saturating_sub(1);
+                            if saw_open && doc_bracket_depth == 0 {
+                                break;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -3329,9 +3373,16 @@ fn gate19_tools_sprawl_ratchet(root: &Path) -> Result<String, String> {
             "E_WORKFLOW_SPRAWL_REGRESSION: workflows/*.ncl count {workflow_ncls} exceeds downward ceiling {WORKFLOW_NCL_CEILING}"
         ));
     }
+    let workflow_nested_ncls =
+        count_nested_workflow_ncl_files(root, "E_WORKFLOW_SPRAWL_REGRESSION: ")?;
+    if workflow_nested_ncls > WORKFLOW_NESTED_NCL_CEILING {
+        return Err(format!(
+            "E_WORKFLOW_SPRAWL_REGRESSION: workflows/*/*.ncl count {workflow_nested_ncls} exceeds downward ceiling {WORKFLOW_NESTED_NCL_CEILING}"
+        ));
+    }
 
     Ok(format!(
-        "19/20 tools/ & workflows/ sprawl downward ceiling ratchet clean (tools_dirs={} <= {TOOLS_DIR_CEILING}, tools_crate_manifests={} <= {TOOLS_CRATE_MANIFEST_CEILING}, workflows={workflow_ncls} <= {WORKFLOW_NCL_CEILING})",
+        "19/20 tools/ & workflows/ sprawl downward ceiling ratchet clean (tools_dirs={} <= {TOOLS_DIR_CEILING}, tools_crate_manifests={} <= {TOOLS_CRATE_MANIFEST_CEILING}, workflows={workflow_ncls} <= {WORKFLOW_NCL_CEILING}, workflows_nested={workflow_nested_ncls} <= {WORKFLOW_NESTED_NCL_CEILING})",
         top_dirs.len(),
         crate_manifests.len(),
     ))

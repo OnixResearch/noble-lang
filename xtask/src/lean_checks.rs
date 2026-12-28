@@ -303,7 +303,7 @@ fn verify_mean_bean_checked(
         if !is_hex_64(&expected_sha256) {
             return Err(ctx.fail(
                 "invalid_sha256_pin",
-                "--expected-sha256 must be exactly 64 hex characters",
+                "--expected-sha256 must be exactly 64 lowercase hex characters",
             ));
         }
         if ctx.sha256 != expected_sha256 {

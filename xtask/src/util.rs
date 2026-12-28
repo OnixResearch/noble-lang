@@ -290,14 +290,120 @@ pub fn contains_nix_attr_word(haystack: &str, attr: &str) -> bool {
     })
 }
 
-/// Strip `# ...` full-line comments while preserving line count.
+/// Strip `# ...` comments (both full-line and trailing inline) and Nix `/* ... */` block comments
+/// outside `"..."`, Nix `''...''`, and Nickel `m%"..."%` string literals while preserving newlines.
 pub fn strip_hash_line_comments(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let n = chars.len();
     let mut out = String::with_capacity(src.len());
-    for line in src.lines() {
-        if !line.trim_start().starts_with('#') {
-            out.push_str(line);
+    let mut i = 0usize;
+    while i < n {
+        let c = chars[i];
+        // Double-quoted string literal (Nix & Nickel).
+        if c == '"' {
+            out.push(c);
+            i += 1;
+            while i < n {
+                let ch = chars[i];
+                out.push(ch);
+                i += 1;
+                if ch == '\\' && i < n {
+                    out.push(chars[i]);
+                    i += 1;
+                } else if ch == '"' {
+                    break;
+                }
+            }
+            continue;
         }
-        out.push('\n');
+        // Nix indented multiline string literal `'' ... ''`.
+        if c == '\'' && i + 1 < n && chars[i + 1] == '\'' {
+            out.push('\'');
+            out.push('\'');
+            i += 2;
+            while i < n {
+                if chars[i] == '\'' && i + 1 < n && chars[i + 1] == '\'' {
+                    out.push('\'');
+                    out.push('\'');
+                    i += 2;
+                    // Nix escapes inside `''...''`: `'''`, `''$`, `''\`.
+                    if i < n && matches!(chars[i], '\'' | '$' | '\\') {
+                        out.push(chars[i]);
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        // Nickel multiline string literal `m%" ... "%` (or `m%%" ... "%%`).
+        if c == 'm'
+            && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_'))
+            && i + 2 < n
+            && chars[i + 1] == '%'
+        {
+            let mut j = i + 1;
+            let mut pcts = 0usize;
+            while j < n && chars[j] == '%' {
+                pcts += 1;
+                j += 1;
+            }
+            if j < n && chars[j] == '"' {
+                for ch in &chars[i..=j] {
+                    out.push(*ch);
+                }
+                j += 1;
+                while j < n {
+                    let ch = chars[j];
+                    out.push(ch);
+                    if ch == '"' {
+                        let mut matched = 0usize;
+                        while matched < pcts && j + 1 + matched < n && chars[j + 1 + matched] == '%'
+                        {
+                            matched += 1;
+                        }
+                        if matched == pcts {
+                            for k in 1..=matched {
+                                out.push(chars[j + k]);
+                            }
+                            j += matched + 1;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Nix block comment `/* ... */`.
+        if c == '/' && i + 1 < n && chars[i + 1] == '*' {
+            i += 2;
+            while i < n {
+                if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
+                    i += 2;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // Hash line/inline comment `# ...`.
+        if c == '#' {
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
     }
     out
 }
@@ -561,6 +667,20 @@ fn is_lean_ident_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '\'' | '?' | '!')
 }
 
+/// Single-pass Lean 4 comment and string/char/raw-string stripper via `noble_ci_gates::source_strip`.
+///
+/// Replaces `--` line comments, nested `/- ... -/` block comments, regular/raw string contents,
+/// and character literals (`'"'`, `'/'`, etc.) with spaces (preserving newlines and guillemet
+/// identifiers), while keeping `{...}` interpolation expressions inside `s!"...{...}..."` as live
+/// Lean code.
+pub fn strip_lean_comments_and_strings(src: &str) -> String {
+    noble_ci_gates::source_strip::strip_comments(
+        src,
+        noble_ci_gates::source_strip::CommentSyntax::Lean,
+        noble_ci_gates::source_strip::StringMaskMode::MaskKeepQuotes,
+    )
+}
+
 /// Lexer-aware Lean 4 comment stripper.
 ///
 /// Handles nested `/- ... -/` block comments, `-- ...` line comments, ordinary
@@ -628,6 +748,7 @@ fn scan_lean_code(
                     i += 1;
                 }
             }
+            out.push(' ');
             continue;
         }
         // Line comment.

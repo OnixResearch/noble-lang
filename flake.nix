@@ -4088,6 +4088,7 @@ ${verifyModuleCalls}
               "NobleStoreDagCompositionProof.store_first_tamper_refuted"
               "NobleStoreDagCompositionProof.store_first_unlinked_refuted"
               "NobleStoreDagCompositionProof.store_first_revoked_refuted"
+              "NobleStoreDagCompositionProof.store_first_admitted_iff"
               "NobleStoreDagCompositionProof.build_composed_parent_from_leaf"
               "NobleStoreDagCompositionProof.composed_parent_zero_reproof_hotswap"
               "NobleStoreDagCompositionProof.blake3_v1_satisfies_leaf_contract"
@@ -4109,6 +4110,19 @@ ${verifyModuleCalls}
               "NobleStoreDagCompositionProof.neg_repacked_code_bytes_refuted"
               "NobleStoreDagCompositionProof.neg_unreplayed_cas_node_refuted"
               "NobleStoreDagCompositionProof.store_native_npkg_v3_cas_dag_hotswap_exact"
+              "NobleStoreDagCompositionProof.pareto_dominates_irrefl"
+              "NobleStoreDagCompositionProof.pareto_dominates_trans"
+              "NobleStoreDagCompositionProof.pareto_dominates_asymm"
+              "NobleStoreDagCompositionProof.pareto_dominating_preserves_budget_and_improves"
+              "NobleStoreDagCompositionProof.neg_pareto_ct_downgrade_not_dominating"
+              "NobleStoreDagCompositionProof.dep_cut_unaffected_preserves_world_projection"
+              "NobleStoreDagCompositionProof.dep_cut_early_cutoff_reuses_result"
+              "NobleStoreDagCompositionProof.neg_overlapping_dep_cut_refuted"
+              "NobleStoreDagCompositionProof.dep_cut_unaffected_iff_land_eq_zero"
+              "NobleStoreDagCompositionProof.dep_cut_unaffected_u64_iff"
+              "NobleStoreDagCompositionProof.hamt_nibble_lt_16"
+              "NobleStoreDagCompositionProof.merkle_equal_root_zero_transfer"
+              "NobleStoreDagCompositionProof.merkle_diff_bounded_by_subtree"
             ];
           }
         ];

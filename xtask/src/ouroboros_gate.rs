@@ -34,7 +34,7 @@ use crate::hygiene::{mask_rust_bytes, rust_byte_classes, ByteClass};
 use crate::util::{
     contains_bounded_word, contains_nix_attr_word, ensure, extract_flake_checks_body,
     extract_nix_attr_brace_block, fail_with_violations, strip_hash_line_comments,
-    strip_lean_comments,
+    strip_lean_comments_and_strings as util_strip_lean_comments_and_strings,
 };
 
 pub const LEAN_OUROBOROS_FILE_REL: &str =
@@ -771,39 +771,11 @@ fn contains_allow_attr(code: &str) -> bool {
     code.contains(FORBIDDEN_ALLOW_OUTER) || code.contains(FORBIDDEN_ALLOW_INNER)
 }
 
-/// Strip Lean `-- ...` line comments, nested `/- ... -/` block comments, and `"..."` string
-/// literals while preserving newlines.
-fn strip_lean_comments_and_strings(src: &str) -> String {
-    let decommented = strip_lean_comments(src, true);
-    let chars: Vec<char> = decommented.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(decommented.len());
-    let mut i = 0usize;
-    while i < n {
-        if chars[i] == '"' {
-            out.push(' ');
-            i += 1;
-            while i < n {
-                let c = chars[i];
-                if c == '\\' {
-                    i += 2;
-                    continue;
-                }
-                if c == '\n' {
-                    out.push('\n');
-                }
-                i += 1;
-                if c == '"' {
-                    break;
-                }
-            }
-            out.push(' ');
-            continue;
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
+/// Strip Lean `-- ...` line comments, nested `/- ... -/` block comments, raw strings,
+/// char literals, and `"..."` string literal contents in a single pass while preserving
+/// newlines and `{...}` interpolation bodies inside `s!"..."`.
+pub fn strip_lean_comments_and_strings(src: &str) -> String {
+    util_strip_lean_comments_and_strings(src)
 }
 
 /// Checks whether comment-stripped code declares `<keyword> <name>` with identifier boundaries

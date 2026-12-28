@@ -558,6 +558,61 @@ theorem neg_overlapping_dep_cut_refuted :
   have hFalse : maskContains 1 0 = false := h 0 rfl
   exact Bool.noConfusion hFalse
 
+private theorem maskContains_eq_testBit (mask bit : Nat) :
+    maskContains mask bit = mask.testBit bit := by
+  unfold maskContains Nat.testBit
+  rw [Nat.shiftRight_eq_div_pow, Nat.and_comm, Nat.and_one_is_mod]
+  have hLt : (mask / 2 ^ bit) % 2 < 2 := Nat.mod_lt _ (by decide)
+  cases hMod : (mask / 2 ^ bit) % 2 with
+  | zero => rfl
+  | succ k =>
+    cases k with
+    | zero => rfl
+    | succ k' => omega
+
+/-- Constructive bitwise bridge linking bitwise-AND zero test (`(changedMask &&& nodeMask) = 0`)
+    to the semantic per-bit disjointness predicate `depCutUnaffected changedMask nodeMask`. -/
+theorem dep_cut_unaffected_iff_land_eq_zero (changedMask nodeMask : Nat) :
+    (changedMask &&& nodeMask) = 0 ↔ depCutUnaffected changedMask nodeMask := by
+  constructor
+  · intro hZero bit hNode
+    have hAnd : (changedMask &&& nodeMask).testBit bit = false := by
+      rw [hZero]
+      exact Nat.zero_testBit bit
+    rw [Nat.testBit_and, ← maskContains_eq_testBit, ← maskContains_eq_testBit, hNode] at hAnd
+    cases hc : maskContains changedMask bit with
+    | false => rfl
+    | true =>
+      rw [hc] at hAnd
+      exact Bool.noConfusion hAnd
+  · intro hUnaff
+    apply Nat.eq_of_testBit_eq
+    intro bit
+    rw [Nat.testBit_and, Nat.zero_testBit, ← maskContains_eq_testBit, ← maskContains_eq_testBit]
+    cases hn : maskContains nodeMask bit with
+    | false => exact Bool.and_false _
+    | true =>
+      rw [hUnaff bit hn]
+      rfl
+
+/-- Concrete `UInt64` bitwise bridge matching Rust `check_dep_cut_unaffected`
+    (`(changed_dep_mask & node_dep_cut_mask) == 0` in `crates/noble-store-core/src/merkle_world.rs`). -/
+theorem dep_cut_unaffected_u64_iff (changedMask nodeMask : UInt64) :
+    (changedMask &&& nodeMask) = 0 ↔ depCutUnaffected changedMask.toNat nodeMask.toNat := by
+  rw [← dep_cut_unaffected_iff_land_eq_zero]
+  constructor
+  · intro hZero
+    have hNat : (changedMask &&& nodeMask).toNat = (0 : UInt64).toNat :=
+      congrArg UInt64.toNat hZero
+    rw [UInt64.toNat_and] at hNat
+    exact hNat
+  · intro hNat
+    apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    change (changedMask &&& nodeMask).toNat = (0 : UInt64).toNat
+    rw [UInt64.toNat_and]
+    exact hNat
+
 /-- Extract the high or low 4-bit nibble of a byte for 16-way NMD1 Merkle-HAMT branching. -/
 def hamtNibbleAt (byteVal : Nat) (highNibble : Bool) : Nat :=
   if highNibble then (byteVal / 16) % 16 else byteVal % 16
@@ -574,7 +629,12 @@ theorem hamt_nibble_lt_16 (byteVal : Nat) (highNibble : Bool) :
     rw [if_pos rfl]
     exact Nat.mod_lt (byteVal / 16) (by decide)
 
-/-- Upper-bound count of subtree nodes transferred during Merkle-HAMT root reconciliation. -/
+/-- Scalar cardinality upper-bound model for Merkle-HAMT root reconciliation.
+    **Honest Scope Disclosure:** This definition abstracts reconciliation to a scalar root-equality
+    short-circuit (`localRoot = remoteRoot → 0`, otherwise bounded by `subtreeSize`), rather than
+    a full inductive model of 16-way HAMT trie traversal. The production Rust implementation
+    (`diff_hamt_roots` / `reconcile_world_from_peer` in `crates/noble-store-core/src/merkle_world.rs`)
+    recursively reconciles full 16-way Merkle-HAMT subtrees over CAS blobs. -/
 def merkleSubtreeDiffCount (localRoot remoteRoot subtreeSize : Nat) : Nat :=
   if localRoot = remoteRoot then 0 else subtreeSize
 

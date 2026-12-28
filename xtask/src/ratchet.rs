@@ -69,8 +69,12 @@ pub struct RatchetScorecard {
 
 pub fn load_ratchet_ledger(root: &Path) -> Result<RatchetLedger, String> {
     let path = root.join(RATCHET_LEDGER_REL);
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("E_RATCHET_LEDGER_IO: failed reading {}: {e}", path.display()))?;
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "E_RATCHET_LEDGER_IO: failed reading {}: {e}",
+            path.display()
+        )
+    })?;
     parse_ratchet_ledger(&raw)
 }
 
@@ -87,8 +91,9 @@ pub fn parse_ratchet_ledger(raw: &str) -> Result<RatchetLedger, String> {
 }
 
 fn parse_previous_ratchet_ledger(raw: &str) -> Result<RatchetLedger, String> {
-    let ledger: RatchetLedger = serde_json::from_str(raw)
-        .map_err(|e| format!("E_RATCHET_LEDGER_PARSE: invalid previous {RATCHET_LEDGER_REL}: {e}"))?;
+    let ledger: RatchetLedger = serde_json::from_str(raw).map_err(|e| {
+        format!("E_RATCHET_LEDGER_PARSE: invalid previous {RATCHET_LEDGER_REL}: {e}")
+    })?;
     if ledger.schema != RATCHET_LEDGER_SCHEMA && ledger.schema != RATCHET_LEDGER_SCHEMA_V1 {
         return Err(format!(
             "E_RATCHET_LEDGER_SCHEMA: expected `{RATCHET_LEDGER_SCHEMA}` or `{RATCHET_LEDGER_SCHEMA_V1}`, got `{}`",
@@ -101,7 +106,10 @@ fn parse_previous_ratchet_ledger(raw: &str) -> Result<RatchetLedger, String> {
 /// Ideal long-term targets for nominating the highest-leverage next choke point.
 fn ideal_target(metric: &str) -> usize {
     match metric {
-        "wx_seal_sites" | "feature_gates" | "rx_seal_sites" | "raw_mprotect_exec_sites"
+        "wx_seal_sites"
+        | "feature_gates"
+        | "rx_seal_sites"
+        | "raw_mprotect_exec_sites"
         | "statement_only_replay_sites" => 1,
         "wx_unwitnessed_flush_sites"
         | "embed_legacy_npkg_sites"
@@ -112,6 +120,7 @@ fn ideal_target(metric: &str) -> usize {
         "tools_dirs" => 15,
         "tools_crate_manifests" => 10,
         "workflows_ncl" => 15,
+        "workflows_nested_ncl" => 1,
         "mjs_files" => 10,
         _ => 0,
     }
@@ -130,7 +139,7 @@ fn target_priority(metric: &str) -> u32 {
         "tcb_line_packing_violations" => 120,
         "wx_seal_sites" | "wx_unwitnessed_flush_sites" | "embed_legacy_npkg_sites" => 110,
         "tools_dirs" | "tools_crate_manifests" => 50,
-        "workflows_ncl" => 40,
+        "workflows_ncl" | "workflows_nested_ncl" => 40,
         "mjs_files" | "shell_python_scripts" => 35,
         _ => 10,
     }
@@ -141,7 +150,7 @@ pub fn measure_live_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Stri
     let audited_os_syscall_shell_prod_loc = measure_audited_os_syscall_shell_prod_loc(root)?;
     let (noble_pcc_non_ws_bytes, unverified_tcb_non_ws_bytes, tcb_line_packing_violations, _) =
         measure_tcb_integrity_metrics(root)?;
-    let (tools_dirs, tools_crate_manifests, workflows_ncl) =
+    let (tools_dirs, tools_crate_manifests, workflows_ncl, workflows_nested_ncl) =
         measure_tools_and_workflow_counts(root)?;
     let (mjs_files, shell_python_scripts) = measure_tracked_mjs_and_scripts(root)?;
     let compile_fail_total: usize = admission_gate::COMPILE_FAIL_PROOFS
@@ -150,7 +159,10 @@ pub fn measure_live_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Stri
         .sum();
 
     let mut m = BTreeMap::new();
-    m.insert("wx_seal_sites".to_string(), admission_gate::WX_SEAL_SITES.len());
+    m.insert(
+        "wx_seal_sites".to_string(),
+        admission_gate::WX_SEAL_SITES.len(),
+    );
     m.insert(
         "wx_unwitnessed_flush_sites".to_string(),
         admission_gate::WX_UNWITNESSED_FLUSH_SITES.len(),
@@ -159,7 +171,10 @@ pub fn measure_live_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Stri
         "embed_legacy_npkg_sites".to_string(),
         admission_gate::EMBED_LEGACY_NPKG_SITES.len(),
     );
-    m.insert("feature_gates".to_string(), admission_gate::FEATURE_GATES.len());
+    m.insert(
+        "feature_gates".to_string(),
+        admission_gate::FEATURE_GATES.len(),
+    );
     m.insert(
         "cfg_gated_items".to_string(),
         admission_gate::CFG_GATED_ITEMS.len(),
@@ -168,7 +183,10 @@ pub fn measure_live_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Stri
         "statement_only_replay_sites".to_string(),
         admission_gate::STATEMENT_ONLY_REPLAY_SITES.len(),
     );
-    m.insert("rx_seal_sites".to_string(), admission_gate::RX_SEAL_SITES.len());
+    m.insert(
+        "rx_seal_sites".to_string(),
+        admission_gate::RX_SEAL_SITES.len(),
+    );
     m.insert(
         "mint_authority_sites".to_string(),
         admission_gate::MINT_AUTHORITY_SITES.len(),
@@ -184,6 +202,7 @@ pub fn measure_live_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Stri
     m.insert("tools_dirs".to_string(), tools_dirs);
     m.insert("tools_crate_manifests".to_string(), tools_crate_manifests);
     m.insert("workflows_ncl".to_string(), workflows_ncl);
+    m.insert("workflows_nested_ncl".to_string(), workflows_nested_ncl);
     m.insert("mjs_files".to_string(), mjs_files);
     m.insert("shell_python_scripts".to_string(), shell_python_scripts);
     m.insert(
@@ -345,7 +364,9 @@ pub fn check_ledger_monotonic(
         && next.schema == RATCHET_LEDGER_SCHEMA
         && next.discrete_ceilings.get("tcb_line_packing_violations") == Some(&0)
         && next.loc_ceilings.contains_key("noble_pcc_non_ws_bytes")
-        && next.loc_ceilings.contains_key("unverified_tcb_non_ws_bytes");
+        && next
+            .loc_ceilings
+            .contains_key("unverified_tcb_non_ws_bytes");
 
     for (k, prev_loc) in &previous.loc_ceilings {
         match next.loc_ceilings.get(k) {
@@ -394,17 +415,50 @@ pub fn gate22_monotonic_ratchet_tightness(root: &Path) -> Result<String, String>
             scorecard.violations.len()
         ));
     }
-    let next_hint = scorecard
-        .next_highest_leverage_target
-        .as_ref()
-        .map_or_else(
-            || "all discrete choke points at ideal".to_string(),
-            |t| format!("next_target={} ({} -> {})", t.name, t.actual, t.ideal),
-        );
+    let next_hint = scorecard.next_highest_leverage_target.as_ref().map_or_else(
+        || "all discrete choke points at ideal".to_string(),
+        |t| format!("next_target={} ({} -> {})", t.name, t.actual, t.ideal),
+    );
     Ok(format!(
         "22/22 Zero-headroom monotonic ratchet ledger clean ({} metrics tightly locked; {next_hint})",
         scorecard.metrics.len()
     ))
+}
+
+/// Load and parse `docs/ratchet-ledger.json` at an explicit git commit/ref, failing closed
+/// if `git rev-parse` or `git show` fails or returns non-zero.
+pub fn load_ratchet_ledger_at_git_ref(root: &Path, git_ref: &str) -> Result<RatchetLedger, String> {
+    let commit_spec = format!("{git_ref}^{{commit}}");
+    let rev_out = run_capture(
+        "git",
+        &["rev-parse", "--verify", "--quiet", &commit_spec],
+        Some(root),
+        &BTreeMap::new(),
+    )
+    .map_err(|e| format!("E_RATCHET_GIT_REF: failed running git rev-parse for `{git_ref}`: {e}"))?;
+    if !rev_out.status.success() {
+        let stderr = String::from_utf8_lossy(&rev_out.stderr).trim().to_string();
+        return Err(format!(
+            "E_RATCHET_GIT_REF: git rev-parse failed for `{git_ref}` (exit {:?}): {stderr}",
+            rev_out.status.code()
+        ));
+    }
+
+    let spec = format!("{git_ref}:{RATCHET_LEDGER_REL}");
+    let show_out = run_capture("git", &["show", &spec], Some(root), &BTreeMap::new())
+        .map_err(|e| format!("E_RATCHET_GIT_SHOW: failed running git show `{spec}`: {e}"))?;
+    if !show_out.status.success() {
+        let stderr = String::from_utf8_lossy(&show_out.stderr).trim().to_string();
+        return Err(format!(
+            "E_RATCHET_GIT_SHOW: git show `{spec}` failed (exit {:?}): {stderr}",
+            show_out.status.code()
+        ));
+    }
+
+    let prev_json = String::from_utf8(show_out.stdout).map_err(|e| {
+        format!("E_RATCHET_GIT_SHOW: previous ratchet ledger at `{spec}` is not UTF-8: {e}")
+    })?;
+    parse_previous_ratchet_ledger(&prev_json)
 }
 
 pub fn run_ratchet_scorecard(args: &[String]) -> Result<(), String> {
@@ -446,25 +500,16 @@ pub fn run_ratchet_scorecard(args: &[String]) -> Result<(), String> {
     let scorecard = evaluate_ratchet_scorecard(&root)?;
 
     if let Some(git_ref) = monotonic_ref {
-        let spec = format!("{git_ref}:{RATCHET_LEDGER_REL}");
-        let prev_raw = run_capture("git", &["show", &spec], Some(&root), &BTreeMap::new());
-        if let Ok(output) = prev_raw {
-            if output.status.success() {
-                let prev_json = String::from_utf8(output.stdout).map_err(|e| {
-                    format!("previous ratchet ledger at `{spec}` is not UTF-8: {e}")
-                })?;
-                let prev_ledger = parse_previous_ratchet_ledger(&prev_json)?;
-                let curr_ledger = load_ratchet_ledger(&root)?;
-                if let Err(errs) = check_ledger_monotonic(&prev_ledger, &curr_ledger) {
-                    for e in &errs {
-                        eprintln!("{e}");
-                    }
-                    return Err(format!(
-                        "Monotonic ratchet check against `{git_ref}` failed ({} regression(s))",
-                        errs.len()
-                    ));
-                }
+        let prev_ledger = load_ratchet_ledger_at_git_ref(&root, &git_ref)?;
+        let curr_ledger = load_ratchet_ledger(&root)?;
+        if let Err(errs) = check_ledger_monotonic(&prev_ledger, &curr_ledger) {
+            for e in &errs {
+                eprintln!("{e}");
             }
+            return Err(format!(
+                "Monotonic ratchet check against `{git_ref}` failed ({} regression(s))",
+                errs.len()
+            ));
         }
     }
 

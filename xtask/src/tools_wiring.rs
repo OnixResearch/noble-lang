@@ -664,6 +664,98 @@ fn audit_store_core_zero_unwired_modules(root: &Path) -> WiringCheckOutcome {
     }
 }
 
+pub const FLAKE_STORE_DAG_CHECK_ATTR: &str = "lean-tk-store-dag-composition";
+
+pub const REQUIRED_STORE_DAG_FLAKE_THEOREMS: &[&str] = &[
+    "NobleStoreDagCompositionProof.store_first_bypass_refuted",
+    "NobleStoreDagCompositionProof.store_first_tamper_refuted",
+    "NobleStoreDagCompositionProof.store_first_unlinked_refuted",
+    "NobleStoreDagCompositionProof.store_first_revoked_refuted",
+    "NobleStoreDagCompositionProof.store_first_admitted_iff",
+    "NobleStoreDagCompositionProof.blake3_v1_to_fast_evex_zero_reproof_hotswap",
+    "NobleStoreDagCompositionProof.trampoline_parent_blake3_v1_to_fast_evex_exact",
+    "NobleStoreDagCompositionProof.npkg_v3_magic_unique",
+    "NobleStoreDagCompositionProof.retired_nsto_magic_refuted",
+    "NobleStoreDagCompositionProof.store_native_npkg_v3_cas_dag_hotswap_exact",
+    "NobleStoreDagCompositionProof.pareto_dominates_irrefl",
+    "NobleStoreDagCompositionProof.pareto_dominates_trans",
+    "NobleStoreDagCompositionProof.pareto_dominates_asymm",
+    "NobleStoreDagCompositionProof.pareto_dominating_preserves_budget_and_improves",
+    "NobleStoreDagCompositionProof.neg_pareto_ct_downgrade_not_dominating",
+    "NobleStoreDagCompositionProof.dep_cut_unaffected_preserves_world_projection",
+    "NobleStoreDagCompositionProof.dep_cut_early_cutoff_reuses_result",
+    "NobleStoreDagCompositionProof.neg_overlapping_dep_cut_refuted",
+    "NobleStoreDagCompositionProof.dep_cut_unaffected_iff_land_eq_zero",
+    "NobleStoreDagCompositionProof.dep_cut_unaffected_u64_iff",
+    "NobleStoreDagCompositionProof.hamt_nibble_lt_16",
+    "NobleStoreDagCompositionProof.merkle_equal_root_zero_transfer",
+    "NobleStoreDagCompositionProof.merkle_diff_bounded_by_subtree",
+];
+
+/// Pure static audit of `flake.nix` `lean-tk-store-dag-composition` theorem wiring
+/// (comment-stripped so commented-out lines can never satisfy wiring checks).
+pub fn audit_flake_store_dag_composition_wiring(flake_src: &str) -> WiringCheckOutcome {
+    let cleaned = strip_hash_line_comments(flake_src);
+    let mut failures = Vec::new();
+
+    match extract_nix_attr_brace_block(&cleaned, FLAKE_STORE_DAG_CHECK_ATTR) {
+        None => {
+            failures.push(format!(
+                "E_FORMAL_STORE_DAG_UNWIRED: `flake.nix` missing `{FLAKE_STORE_DAG_CHECK_ATTR} = mkLeanTripleKernelCheck {{ ... }}`"
+            ));
+        }
+        Some(block) => {
+            for thm in REQUIRED_STORE_DAG_FLAKE_THEOREMS {
+                let quoted = format!("\"{thm}\"");
+                if !block.contains(&quoted) {
+                    failures.push(format!(
+                        "E_FORMAL_STORE_DAG_UNWIRED: `flake.nix` `{FLAKE_STORE_DAG_CHECK_ATTR}` missing required theorem `{thm}`"
+                    ));
+                }
+            }
+        }
+    }
+
+    match extract_flake_checks_body(&cleaned) {
+        None => {
+            failures.push(
+                "E_FORMAL_STORE_DAG_UNWIRED: `flake.nix` missing `checks.${system}` block"
+                    .to_string(),
+            );
+        }
+        Some(checks_body) => {
+            for attr in [
+                FLAKE_STORE_DAG_CHECK_ATTR,
+                "lean-tk-standards-npkg-v3-contracts",
+            ] {
+                if !contains_nix_attr_word(checks_body, attr) {
+                    failures.push(format!(
+                        "E_FORMAL_STORE_DAG_UNWIRED: `flake.nix` `{attr}` not exported in `checks.${{system}}`"
+                    ));
+                }
+            }
+        }
+    }
+
+    let ok = failures.is_empty();
+    WiringCheckOutcome {
+        check_id: "flake_store_dag_composition_theorems".to_string(),
+        ok,
+        detail: if ok {
+            format!(
+                "flake.nix `{FLAKE_STORE_DAG_CHECK_ATTR}` registers all {} required theorems (including all Section 7 + bitwise bridge theorems) and exports it in checks.${{system}}",
+                REQUIRED_STORE_DAG_FLAKE_THEOREMS.len()
+            )
+        } else {
+            format!(
+                "{} flake.nix store-dag-composition wiring failure(s)",
+                failures.len()
+            )
+        },
+        failures,
+    }
+}
+
 /// Fail-closed audit enforcing formal Lean 4.35 (`NobleStoreDagCompositionProof.lean`) and Verus
 /// (`store_core.rs`) attachment for Store-First admission, Zero-Reproof Leaf Hot-Swap, and unified Bao.
 fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome {
@@ -673,6 +765,7 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
             "verification/gpu-lower/proofs/NobleStoreDagCompositionProof.lean",
             &[
                 "theorem store_first_bypass_refuted",
+                "theorem store_first_admitted_iff",
                 "theorem composed_parent_zero_reproof_hotswap",
                 "theorem blake3_v1_to_fast_evex_zero_reproof_hotswap",
                 "theorem trampoline_parent_blake3_v1_to_fast_evex_exact",
@@ -682,6 +775,8 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
                 "theorem store_native_npkg_v3_cas_dag_hotswap_exact",
                 "theorem pareto_dominates_trans",
                 "theorem dep_cut_early_cutoff_reuses_result",
+                "theorem dep_cut_unaffected_iff_land_eq_zero",
+                "theorem dep_cut_unaffected_u64_iff",
                 "theorem merkle_equal_root_zero_transfer",
             ],
         ),
@@ -690,11 +785,6 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
             &[
                 "lean-tk-store-dag-composition",
                 "lean-tk-standards-npkg-v3-contracts",
-                "NobleStoreDagCompositionProof.blake3_v1_to_fast_evex_zero_reproof_hotswap",
-                "NobleStoreDagCompositionProof.trampoline_parent_blake3_v1_to_fast_evex_exact",
-                "NobleStoreDagCompositionProof.npkg_v3_magic_unique",
-                "NobleStoreDagCompositionProof.retired_nsto_magic_refuted",
-                "NobleStoreDagCompositionProof.store_native_npkg_v3_cas_dag_hotswap_exact",
             ],
         ),
         (
@@ -805,8 +895,21 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
         let p = root.join(rel);
         match fs::read_to_string(&p) {
             Ok(src) => {
+                let cleaned = if rel.ends_with(".nix") || rel.ends_with(".ncl") {
+                    strip_hash_line_comments(&src)
+                } else if rel.ends_with(".lean") {
+                    crate::util::strip_lean_comments_and_strings(&src)
+                } else if rel.ends_with(".rs") {
+                    strip_rust_comments(&src)
+                } else {
+                    src.clone()
+                };
+                if *rel == "flake.nix" {
+                    let flake_check = audit_flake_store_dag_composition_wiring(&src);
+                    failures.extend(flake_check.failures);
+                }
                 for needle in *needles {
-                    if !src.contains(needle) {
+                    if !cleaned.contains(needle) {
                         failures.push(format!(
                             "E_FORMAL_STORE_DAG_UNWIRED: `{rel}` missing required proof/wiring token `{needle}`"
                         ));

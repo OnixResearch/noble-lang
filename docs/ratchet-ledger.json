@@ -15,6 +15,7 @@
     "tools_dirs": 14,
     "tools_crate_manifests": 9,
     "workflows_ncl": 12,
+    "workflows_nested_ncl": 1,
     "mjs_files": 0,
     "shell_python_scripts": 0,
     "tcb_line_packing_violations": 0
@@ -42,7 +43,7 @@
     }
   },
   "proof_floors": {
-    "compile_fail_proofs_min": 324,
+    "compile_fail_proofs_min": 327,
     "type_tripwires_min": 173,
     "ouroboros_store_tcb_nodes_min": 64
   }
