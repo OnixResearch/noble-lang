@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use noble_isa_lap::x86_typed::{
     decode_stream_regalloc, encode_stream, AluOp, AsmProgram, BranchRelaxPolicy, CondCode,
-    DispKind, Gpr, LabelId, MemWidth, RegAllocInst, ShiftOp, SpillDisp, TypedAsmItem, TypedX86Inst,
+    DispKind, Gpr, LabelId, MemWidth, RegAllocInst, ShiftOp, SpillDisp, TypedAsmItem,
+    TypedAsmProgram, TypedX86Inst,
 };
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
@@ -182,7 +183,7 @@ fn assigned_to_dst_copy_loc(loc: AssignedLoc) -> Option<CopyLoc> {
     }
 }
 
-fn assigned_to_src_copy_loc(loc: AssignedLoc) -> CopyLoc {
+pub(super) fn assigned_to_src_copy_loc(loc: AssignedLoc) -> CopyLoc {
     match loc {
         AssignedLoc::Reg(p) => CopyLoc::Reg(p),
         AssignedLoc::Spill(off) => CopyLoc::Spill(off),
@@ -465,7 +466,7 @@ fn cmp_cc_swapped(op: MirBinOp, swapped: bool) -> CondCode {
     }
 }
 
-fn invert_cc(cc: CondCode) -> CondCode {
+pub(crate) fn invert_cc(cc: CondCode) -> CondCode {
     match cc {
         CondCode::Eq => CondCode::Ne,
         CondCode::Ne => CondCode::Eq,
@@ -485,21 +486,24 @@ fn emit_cmp_locs_maybe_swap(
     lloc: AssignedLoc,
     rloc: AssignedLoc,
 ) -> Result<bool, SharedRaError> {
+    let reg_imm_pair = match (lloc, rloc) {
+        (AssignedLoc::Reg(p), AssignedLoc::Const(c)) => Some((p, c, false)),
+        (AssignedLoc::Const(c), AssignedLoc::Reg(p)) => Some((p, c, true)),
+        _ => None,
+    };
+    if let Some((p, c, swapped)) = reg_imm_pair {
+        if let Ok(imm) = i32::try_from(c as i64) {
+            emit_cmp_ri(asm, gpr_from_phys(p)?, imm);
+            return Ok(swapped);
+        }
+    }
     match (lloc, rloc) {
         (AssignedLoc::Spill(off), AssignedLoc::Const(c)) if i32::try_from(c as i64).is_ok() => {
             emit_cmp_spill_imm_compact(asm, off, (c as i64) as i32)?;
             Ok(false)
         }
-        (AssignedLoc::Reg(lp), AssignedLoc::Const(c)) if i32::try_from(c as i64).is_ok() => {
-            emit_cmp_ri(asm, gpr_from_phys(lp)?, (c as i64) as i32);
-            Ok(false)
-        }
         (AssignedLoc::Const(c), AssignedLoc::Spill(off)) if i32::try_from(c as i64).is_ok() => {
             emit_cmp_spill_imm_compact(asm, off, (c as i64) as i32)?;
-            Ok(true)
-        }
-        (AssignedLoc::Const(c), AssignedLoc::Reg(rp)) if i32::try_from(c as i64).is_ok() => {
-            emit_cmp_ri(asm, gpr_from_phys(rp)?, (c as i64) as i32);
             Ok(true)
         }
         _ => {
@@ -649,7 +653,12 @@ pub(crate) fn regalloc_inst_effect(inst: RegAllocInst) -> RaInstEffect {
             None,
             None,
         ),
-        RegAllocInst::ShiftImm8 { op: _, dst, .. } | RegAllocInst::ShiftOne { op: _, dst } => {
+        RegAllocInst::ShiftImm8 { op: _, dst, .. }
+        | RegAllocInst::ShiftOne { op: _, dst }
+        | RegAllocInst::IncReg(dst)
+        | RegAllocInst::Bswap16Reg(dst)
+        | RegAllocInst::Bswap32Reg(dst)
+        | RegAllocInst::Bswap64Reg(dst) => {
             mk(rbit(dst), rbit(dst), false, false, true, false, None, None)
         }
         RegAllocInst::CmpRR { lhs, rhs } => mk(
@@ -666,7 +675,6 @@ pub(crate) fn regalloc_inst_effect(inst: RegAllocInst) -> RaInstEffect {
             mk(rbit(lhs), 0, false, true, true, false, None, None)
         }
         RegAllocInst::TestSelf(r) => mk(rbit(r), 0, false, true, true, false, None, None),
-        RegAllocInst::IncReg(r) => mk(rbit(r), rbit(r), false, false, true, false, None, None),
         RegAllocInst::SetccAl(_) => mk(
             rbit(Gpr::Rax),
             rbit(Gpr::Rax),
@@ -801,9 +809,6 @@ pub(crate) fn regalloc_inst_effect(inst: RegAllocInst) -> RaInstEffect {
             None,
             None,
         ),
-        RegAllocInst::Bswap16Reg(r) | RegAllocInst::Bswap32Reg(r) | RegAllocInst::Bswap64Reg(r) => {
-            mk(rbit(r), rbit(r), false, false, true, false, None, None)
-        }
         RegAllocInst::JccRel32 { .. }
         | RegAllocInst::JccRel8 { .. }
         | RegAllocInst::JmpRel32 { .. }
@@ -822,97 +827,64 @@ fn disp_kind_to_i32(d: DispKind) -> i32 {
     }
 }
 
-fn forward_regalloc_read_operands(
-    inst: RegAllocInst,
+pub(crate) fn forward_copy_gpr(
+    r: Gpr,
+    reg_vn: &[u32; 16],
+    reg_copy_src: &[Option<Gpr>; 16],
+) -> (Gpr, bool) {
+    if let Some(orig) = reg_copy_src[usize::from(r.enc())] {
+        if orig != r
+            && orig != Gpr::Rsp
+            && orig != Gpr::Rbp
+            && reg_vn[usize::from(orig.enc())] == reg_vn[usize::from(r.enc())]
+        {
+            return (orig, true);
+        }
+    }
+    (r, false)
+}
+
+pub(crate) fn forward_regalloc_read_operands(
+    mut inst: RegAllocInst,
     reg_vn: &[u32; 16],
     reg_copy_src: &[Option<Gpr>; 16],
 ) -> (RegAllocInst, bool) {
-    let fwd = |r: Gpr| -> (Gpr, bool) {
-        if let Some(orig) = reg_copy_src[usize::from(r.enc())] {
-            if orig != r
-                && orig != Gpr::Rsp
-                && orig != Gpr::Rbp
-                && reg_vn[usize::from(orig.enc())] == reg_vn[usize::from(r.enc())]
-            {
-                return (orig, true);
-            }
-        }
-        (r, false)
-    };
-    match inst {
-        RegAllocInst::AluRR { op, dst, src } => {
-            let (ns, c) = fwd(src);
-            (RegAllocInst::AluRR { op, dst, src: ns }, c)
-        }
-        RegAllocInst::ImulRR { dst, src } => {
-            let (ns, c) = fwd(src);
-            (RegAllocInst::ImulRR { dst, src: ns }, c)
+    let fwd = |r: Gpr| forward_copy_gpr(r, reg_vn, reg_copy_src);
+    match &mut inst {
+        RegAllocInst::AluRR { src: r, .. }
+        | RegAllocInst::ImulRR { src: r, .. }
+        | RegAllocInst::CmpRI8 { lhs: r, .. }
+        | RegAllocInst::CmpRI32 { lhs: r, .. }
+        | RegAllocInst::TestSelf(r)
+        | RegAllocInst::StoreSpill { src: r, .. }
+        | RegAllocInst::StoreSpillNeg128 { src: r }
+        | RegAllocInst::StoreSpill32 { src: r, .. } => {
+            let (nr, c) = fwd(*r);
+            *r = nr;
+            (inst, c)
         }
         RegAllocInst::CmpRR { lhs, rhs } => {
-            let (nl, c1) = fwd(lhs);
-            let (nr, c2) = fwd(rhs);
-            (RegAllocInst::CmpRR { lhs: nl, rhs: nr }, c1 || c2)
+            let (nl, c1) = fwd(*lhs);
+            let (nr, c2) = fwd(*rhs);
+            *lhs = nl;
+            *rhs = nr;
+            (inst, c1 || c2)
         }
-        RegAllocInst::CmpRI8 { lhs, imm8 } => {
-            let (nl, c) = fwd(lhs);
-            (RegAllocInst::CmpRI8 { lhs: nl, imm8 }, c)
-        }
-        RegAllocInst::CmpRI32 { lhs, imm32 } => {
-            let (nl, c) = fwd(lhs);
-            (RegAllocInst::CmpRI32 { lhs: nl, imm32 }, c)
-        }
-        RegAllocInst::TestSelf(r) => {
-            let (nr, c) = fwd(r);
-            (RegAllocInst::TestSelf(nr), c)
-        }
-        RegAllocInst::StoreSpill { disp8, src } => {
-            let (ns, c) = fwd(src);
-            (RegAllocInst::StoreSpill { disp8, src: ns }, c)
-        }
-        RegAllocInst::StoreSpillNeg128 { src } => {
-            let (ns, c) = fwd(src);
-            (RegAllocInst::StoreSpillNeg128 { src: ns }, c)
-        }
-        RegAllocInst::StoreSpill32 { disp32, src } => {
-            let (ns, c) = fwd(src);
-            (RegAllocInst::StoreSpill32 { disp32, src: ns }, c)
-        }
-        RegAllocInst::LoadMemDisp {
-            width,
-            dst,
-            base,
-            disp,
-        } => {
-            let (nb, c) = fwd(base);
-            let nd = remap_disp_for_base(nb, disp, c);
-            (
-                RegAllocInst::LoadMemDisp {
-                    width,
-                    dst,
-                    base: nb,
-                    disp: nd,
-                },
-                c,
-            )
+        RegAllocInst::LoadMemDisp { base, disp, .. } => {
+            let (nb, c) = fwd(*base);
+            *base = nb;
+            *disp = remap_disp_for_base(nb, *disp, c);
+            (inst, c)
         }
         RegAllocInst::StoreMemDisp {
-            width,
-            base,
-            disp,
-            src,
+            base, disp, src, ..
         } => {
-            let (nb, c1) = fwd(base);
-            let (ns, c2) = fwd(src);
-            let nd = remap_disp_for_base(nb, disp, c1);
-            (
-                RegAllocInst::StoreMemDisp {
-                    width,
-                    base: nb,
-                    disp: nd,
-                    src: ns,
-                },
-                c1 || c2,
-            )
+            let (nb, c1) = fwd(*base);
+            let (ns, c2) = fwd(*src);
+            *base = nb;
+            *disp = remap_disp_for_base(nb, *disp, c1);
+            *src = ns;
+            (inst, c1 || c2)
         }
         _ => (inst, false),
     }
@@ -948,7 +920,8 @@ impl PeepholeInst for RegAllocInst {
         reg_vn: &[u32; 16],
         reg_copy_src: &[Option<Gpr>; 16],
     ) -> (Self, bool) {
-        forward_regalloc_read_operands(self, reg_vn, reg_copy_src)
+        let out = forward_regalloc_read_operands(self, reg_vn, reg_copy_src);
+        out
     }
 }
 
@@ -1063,9 +1036,7 @@ pub(crate) fn forward_bb_value_numbering<I: PeepholeInst>(
                         _ => src,
                     };
                     let s_vn = reg_vn[usize::from(actual_src.enc())];
-                    if reg_vn[usize::from(dst.enc())] == s_vn {
-                        moves_elided += 1;
-                        changed = true;
+                    if elide_same_vn(&reg_vn, dst, s_vn, &mut moves_elided, &mut changed) {
                         continue;
                     }
                     if actual_src != src {
@@ -1161,9 +1132,7 @@ pub(crate) fn forward_bb_value_numbering<I: PeepholeInst>(
                 // 4. Store-to-reload & duplicate-reload forwarding (`LoadSpill` -> nop or `MovRR`).
                 if let Some((dst, off)) = inst.as_base_regalloc().and_then(load_spill_info) {
                     if let Some(&s_vn) = spill_vn.get(&off) {
-                        if reg_vn[usize::from(dst.enc())] == s_vn {
-                            spills_elided += 1;
-                            changed = true;
+                        if elide_same_vn(&reg_vn, dst, s_vn, &mut spills_elided, &mut changed) {
                             continue;
                         }
                         if let Some(holder) = find_reg_with_vn(&reg_vn, s_vn) {
@@ -1359,28 +1328,15 @@ fn optimize_regalloc_asm(asm: AsmProgram) -> AsmProgram {
 
         // Sub-pass 3: Compact `add r, 1 -> inc r`, redundant `test`, and fallthrough `jmp` elision.
         {
-            let mut compact_items: Vec<TypedAsmItem<RegAllocInst>> =
-                Vec::with_capacity(items.len());
-            let mut compact_flags: Vec<bool> = Vec::with_capacity(items.len());
-            for (i, item) in items.into_iter().enumerate() {
-                if keep[i] {
-                    compact_items.push(item);
-                    compact_flags.push(flags_live_after[i]);
-                }
-            }
+            let (compact_items, compact_flags) =
+                compact_kept_items(items, &keep, &flags_live_after);
             let mut out: Vec<TypedAsmItem<RegAllocInst>> = Vec::with_capacity(compact_items.len());
             let mut i = 0usize;
             while i < compact_items.len() {
-                if i + 1 < compact_items.len() {
-                    if let (TypedAsmItem::JmpLabel { target }, TypedAsmItem::Label(lbl)) =
-                        (compact_items[i], compact_items[i + 1])
-                    {
-                        if target == lbl {
-                            changed = true;
-                            i += 1;
-                            continue;
-                        }
-                    }
+                if is_fallthrough_jmp(&compact_items, i) {
+                    changed = true;
+                    i += 1;
+                    continue;
                 }
                 if i + 2 < compact_items.len() {
                     if let (
@@ -1405,20 +1361,11 @@ fn optimize_regalloc_asm(asm: AsmProgram) -> AsmProgram {
                         }
                     }
                 }
-                if !compact_flags[i] {
-                    if let TypedAsmItem::Inst(RegAllocInst::AluRI8 {
-                        op: AluOp::Add,
-                        dst,
-                        imm8: 1,
-                    }) = compact_items[i]
-                    {
-                        if dst != Gpr::Rsp && dst != Gpr::Rbp {
-                            out.push(TypedAsmItem::Inst(RegAllocInst::IncReg(dst)));
-                            changed = true;
-                            i += 1;
-                            continue;
-                        }
-                    }
+                if let Some(inc) = try_compact_add1_to_inc(compact_items[i], compact_flags[i]) {
+                    out.push(TypedAsmItem::Inst(inc));
+                    changed = true;
+                    i += 1;
+                    continue;
                 }
                 out.push(compact_items[i]);
                 i += 1;
@@ -1431,7 +1378,80 @@ fn optimize_regalloc_asm(asm: AsmProgram) -> AsmProgram {
         }
     }
 
-    let mut rebuilt = AsmProgram::new();
+    rebuild_typed_asm_program(items)
+}
+
+fn elide_same_vn(
+    reg_vn: &[u32; 16],
+    dst: Gpr,
+    s_vn: u32,
+    counter: &mut usize,
+    changed: &mut bool,
+) -> bool {
+    if reg_vn[usize::from(dst.enc())] == s_vn {
+        *counter += 1;
+        *changed = true;
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn compact_kept_items<I: TypedX86Inst>(
+    items: Vec<TypedAsmItem<I>>,
+    keep: &[bool],
+    flags_live_after: &[bool],
+) -> (Vec<TypedAsmItem<I>>, Vec<bool>) {
+    let mut compact_items = Vec::with_capacity(items.len());
+    let mut compact_flags = Vec::with_capacity(items.len());
+    for (i, item) in items.into_iter().enumerate() {
+        if keep[i] {
+            compact_items.push(item);
+            compact_flags.push(flags_live_after[i]);
+        }
+    }
+    (compact_items, compact_flags)
+}
+
+pub(crate) fn is_fallthrough_jmp<I: TypedX86Inst + Copy>(
+    items: &[TypedAsmItem<I>],
+    i: usize,
+) -> bool {
+    i + 1 < items.len()
+        && matches!(
+            (items[i], items[i + 1]),
+            (TypedAsmItem::JmpLabel { target }, TypedAsmItem::Label(lbl)) if target == lbl
+        )
+}
+
+pub(crate) fn try_compact_add1_to_inc<I: PeepholeInst>(
+    item: TypedAsmItem<I>,
+    flags_live: bool,
+) -> Option<I> {
+    if flags_live {
+        return None;
+    }
+    let TypedAsmItem::Inst(inst) = item else {
+        return None;
+    };
+    let Some(RegAllocInst::AluRI8 {
+        op: AluOp::Add,
+        dst,
+        imm8: 1,
+    }) = inst.as_base_regalloc()
+    else {
+        return None;
+    };
+    if dst == Gpr::Rsp || dst == Gpr::Rbp {
+        return None;
+    }
+    Some(I::from_base_regalloc(RegAllocInst::IncReg(dst)))
+}
+
+pub(crate) fn rebuild_typed_asm_program<I: TypedX86Inst>(
+    items: Vec<TypedAsmItem<I>>,
+) -> TypedAsmProgram<I> {
+    let mut rebuilt = TypedAsmProgram::new();
     for item in items {
         match item {
             TypedAsmItem::Inst(inst) => rebuilt.push(inst),
@@ -1911,14 +1931,14 @@ impl X86_64BackendKit {
                         });
                         emit_store_loc(asm, target, dloc)
                     }
-                    MirUnaryOp::Bswap32 => {
+                    MirUnaryOp::Bswap32 | MirUnaryOp::Bswap64 => {
                         emit_load_loc(asm, target, sloc)?;
-                        asm.push(RegAllocInst::Bswap32Reg(target));
-                        emit_store_loc(asm, target, dloc)
-                    }
-                    MirUnaryOp::Bswap64 => {
-                        emit_load_loc(asm, target, sloc)?;
-                        asm.push(RegAllocInst::Bswap64Reg(target));
+                        let inst = if matches!(op, MirUnaryOp::Bswap32) {
+                            RegAllocInst::Bswap32Reg(target)
+                        } else {
+                            RegAllocInst::Bswap64Reg(target)
+                        };
+                        asm.push(inst);
                         emit_store_loc(asm, target, dloc)
                     }
                 }

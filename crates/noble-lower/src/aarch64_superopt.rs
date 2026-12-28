@@ -462,6 +462,15 @@ pub fn emit_superopt_aarch64_kernel(
 }
 
 /// Re-audit an existing byte stream + expected stack bound for bidirectional LAP roundtrip
+fn encode_a64_inst_stream(insts: &[A64Inst]) -> Result<Vec<u8>, Aarch64LowerError> {
+    let mut bytes = Vec::with_capacity(insts.len() * 4);
+    for inst in insts {
+        let word = encode(inst).map_err(Aarch64LowerError::EncodeFailed)?;
+        bytes.extend_from_slice(&word);
+    }
+    Ok(bytes)
+}
+
 /// and AAPCS64 callee-saved preservation (used by fail-closed tamper tests).
 pub fn audit_aarch64_bytes_strict(
     bytes: &[u8],
@@ -471,11 +480,7 @@ pub fn audit_aarch64_bytes_strict(
         detail: e.to_string(),
     })?;
     audit_aapcs64_callee_saved(&insts, expected_stack_bytes)?;
-    let mut reencoded = Vec::with_capacity(bytes.len());
-    for inst in &insts {
-        let word = encode(inst).map_err(Aarch64LowerError::EncodeFailed)?;
-        reencoded.extend_from_slice(&word);
-    }
+    let reencoded = encode_a64_inst_stream(&insts)?;
     if reencoded != bytes {
         return Err(Aarch64LowerError::LapRoundtripMismatch {
             detail: "re-encoded AArch64 byte stream diverged from input bytes".to_string(),
@@ -975,6 +980,35 @@ fn emit_b3_g(
 /// - `op == 2`: writes 32-byte `out[0..7]`  to `io[64..96)`,  returns `32`.
 /// - other `op`: returns `-44` with zero writes to `ctx`, `io`, or stack.
 /// - `32 B` stack frame, zero callee-saved writes (`x0..=x17` only).
+fn emit_b3_xor_out_words(
+    a: &mut TypedA64Asm,
+    out_base_offset: usize,
+    mut prepare_operands: impl FnMut(&mut TypedA64Asm, usize, A64Reg) -> (A64Reg, A64Reg),
+) {
+    use A64Reg as R;
+    for i in 0..8usize {
+        let hi = match b3_state_reg(i + 8) {
+            Some(r) => r,
+            None => {
+                let off = b3_spill_offset(i + 8).expect("spill off");
+                a.emit(A64Inst::LdrU64 {
+                    rt: R::X15,
+                    rn: R::SP,
+                    byte_offset: off,
+                });
+                R::X15
+            }
+        };
+        let (rn, rm) = prepare_operands(a, i, hi);
+        a.emit(A64Inst::EorReg { rd: R::X16, rn, rm });
+        a.emit(A64Inst::StrU32 {
+            rt: R::X16,
+            rn: R::X14,
+            byte_offset: (out_base_offset + i * 4) as u16,
+        });
+    }
+}
+
 pub fn emit_blake3_compress_a64() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
     use A64Reg as R;
     let mut a = TypedA64Asm::with_capacity(2100);
@@ -1076,31 +1110,9 @@ pub fn emit_blake3_compress_a64() -> Result<Aarch64LoweredKernel, Aarch64LowerEr
     }
 
     // Write out[0..7] = s[i] ^ s[i+8] to io[64..96)
-    for i in 0..8usize {
-        let lo = b3_state_reg(i).expect("lo reg");
-        let hi = match b3_state_reg(i + 8) {
-            Some(r) => r,
-            None => {
-                let off = b3_spill_offset(i + 8).expect("spill off");
-                a.emit(A64Inst::LdrU64 {
-                    rt: R::X15,
-                    rn: R::SP,
-                    byte_offset: off,
-                });
-                R::X15
-            }
-        };
-        a.emit(A64Inst::EorReg {
-            rd: R::X16,
-            rn: lo,
-            rm: hi,
-        });
-        a.emit(A64Inst::StrU32 {
-            rt: R::X16,
-            rn: R::X14,
-            byte_offset: (64 + i * 4) as u16,
-        });
-    }
+    emit_b3_xor_out_words(&mut a, 64, |_a, i, hi| {
+        (b3_state_reg(i).expect("lo reg"), hi)
+    });
 
     // Branch on op == 2 (32-byte chaining value only) vs op == 1 (64-byte full output)
     a.emit(A64Inst::LdrU64 {
@@ -1117,35 +1129,14 @@ pub fn emit_blake3_compress_a64() -> Result<Aarch64LoweredKernel, Aarch64LowerEr
         rn: R::SP,
         byte_offset: 0,
     });
-    for i in 0..8usize {
-        let hi = match b3_state_reg(i + 8) {
-            Some(r) => r,
-            None => {
-                let off = b3_spill_offset(i + 8).expect("spill off");
-                a.emit(A64Inst::LdrU64 {
-                    rt: R::X15,
-                    rn: R::SP,
-                    byte_offset: off,
-                });
-                R::X15
-            }
-        };
+    emit_b3_xor_out_words(&mut a, 96, |a, i, hi| {
         a.emit(A64Inst::LdrU32 {
             rt: R::X16,
             rn: R::X17,
             byte_offset: (i * 4) as u16,
         });
-        a.emit(A64Inst::EorReg {
-            rd: R::X16,
-            rn: hi,
-            rm: R::X16,
-        });
-        a.emit(A64Inst::StrU32 {
-            rt: R::X16,
-            rn: R::X14,
-            byte_offset: (96 + i * 4) as u16,
-        });
-    }
+        (hi, R::X16)
+    });
     a.emit(A64Inst::Movz {
         rd: R::X0,
         imm16: 64,
@@ -2653,12 +2644,8 @@ fn run_decoded_superopt_checked(
         st.mem.insert(SP_INIT - off, 0xA5);
     }
     // Poison unused caller-saved registers x4..=x17 with non-zero canaries to catch uninitialized reads.
-    for r in 4usize..18usize {
-        st.regs[r] = 0xDEAD_C0DE_0000_0000u64 | ((r as u64) << 8) | 0x5A;
-    }
-    for r in 18usize..=29usize {
-        st.regs[r] = 0xA5A5_0000_0000_0000u64 | ((r as u64) << 16) | 0xCAFE;
-    }
+    poison_a64_reg_canaries(&mut st, 4..=17, 0xDEAD_C0DE_0000_0000, 8, 0x5A);
+    poison_a64_reg_canaries(&mut st, 18..=29, 0xA5A5_0000_0000_0000, 16, 0xCAFE);
     st.write_bytes(CTX_BASE, ctx);
     st.write_bytes(IO_BASE, io);
 
@@ -2680,11 +2667,37 @@ fn run_decoded_superopt_checked(
             });
         }
     }
-    let mut out_io = vec![0u8; io.len()];
-    for (i, slot) in out_io.iter_mut().enumerate() {
-        *slot = *end.mem.get(&(IO_BASE + i as u64)).unwrap_or(&0);
-    }
+    let out_io = read_a64_mem_bytes(&end, IO_BASE, io.len());
     Ok((end.regs[0] as i64, out_io))
+}
+
+fn poison_a64_reg_canaries(
+    st: &mut A64EvalState,
+    range: std::ops::RangeInclusive<usize>,
+    hi_mask: u64,
+    shift: u32,
+    lo_tag: u64,
+) {
+    for r in range {
+        st.regs[r] = hi_mask | ((r as u64) << shift) | lo_tag;
+    }
+}
+
+fn read_a64_mem_bytes(st: &A64EvalState, base: u64, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| *st.mem.get(&(base + i as u64)).unwrap_or(&0))
+        .collect()
+}
+
+fn read_le_u32_words<const N: usize>(bytes: &[u8]) -> [u32; N] {
+    std::array::from_fn(|i| {
+        u32::from_le_bytes([
+            bytes[4 * i],
+            bytes[4 * i + 1],
+            bytes[4 * i + 2],
+            bytes[4 * i + 3],
+        ])
+    })
 }
 
 fn ensure_superopt_tv_eq(
@@ -2943,19 +2956,13 @@ pub fn ref_blake3_compress_a64(ctx: &[u8], io: &[u8], op: i64) -> (i64, Vec<u8>)
     if op != 1 && op != 2 {
         return (-44, out_io);
     }
-    let mut cv = [0u32; 8];
-    for (i, slot) in cv.iter_mut().enumerate() {
-        *slot = u32::from_le_bytes([ctx[4 * i], ctx[4 * i + 1], ctx[4 * i + 2], ctx[4 * i + 3]]);
-    }
+    let cv = read_le_u32_words::<8>(ctx);
     let counter = u64::from_le_bytes([
         ctx[32], ctx[33], ctx[34], ctx[35], ctx[36], ctx[37], ctx[38], ctx[39],
     ]);
     let block_len = u32::from_le_bytes([ctx[40], ctx[41], ctx[42], ctx[43]]);
     let flags = u32::from_le_bytes([ctx[44], ctx[45], ctx[46], ctx[47]]);
-    let mut block = [0u32; 16];
-    for (i, slot) in block.iter_mut().enumerate() {
-        *slot = u32::from_le_bytes([io[4 * i], io[4 * i + 1], io[4 * i + 2], io[4 * i + 3]]);
-    }
+    let block = read_le_u32_words::<16>(io);
     let out_words = blake3_compress_reference(&cv, &block, counter, block_len, flags);
     let words_to_write = if op == 1 { 16 } else { 8 };
     for (i, w) in out_words.iter().take(words_to_write).enumerate() {
@@ -3042,9 +3049,7 @@ pub fn run_a64_kernel_formal_model(
 
     let mut st = A64EvalState::aapcs64_entry(&[CTX_BASE, IO_BASE, arg2, arg3], SP_INIT, RET_ADDR);
     // Poison x18..=x29 with distinct canaries to verify AAPCS64 callee-saved preservation
-    for r in 18usize..=29usize {
-        st.regs[r] = 0xA5A5_0000_0000_0000u64 | ((r as u64) << 16) | 0xCAFE;
-    }
+    poison_a64_reg_canaries(&mut st, 18..=29, 0xA5A5_0000_0000_0000, 16, 0xCAFE);
     st.write_bytes(CTX_BASE, ctx);
     st.write_bytes(IO_BASE, io);
 
@@ -3059,10 +3064,7 @@ pub fn run_a64_kernel_formal_model(
     }
     let sp_preserved = end.sp == SP_INIT;
 
-    let mut out_io = vec![0u8; io.len()];
-    for (i, slot) in out_io.iter_mut().enumerate() {
-        *slot = *end.mem.get(&(IO_BASE + i as u64)).unwrap_or(&0);
-    }
+    let out_io = read_a64_mem_bytes(&end, IO_BASE, io.len());
 
     Ok(A64ModelRunResult {
         ret_val: end.regs[0] as i64,
@@ -3445,11 +3447,7 @@ pub fn build_aarch64_static_elf_harness(
         byte_offset: bl_delta,
     };
 
-    let mut start_bytes = Vec::with_capacity(start_insts.len() * 4);
-    for inst in &start_insts {
-        let w = encode(inst).map_err(Aarch64LowerError::EncodeFailed)?;
-        start_bytes.extend_from_slice(&w);
-    }
+    let start_bytes = encode_a64_inst_stream(&start_insts)?;
     if ELF_START_OFF + start_bytes.len() > ELF_KERNEL_OFF {
         return Err(Aarch64LowerError::FrameTooLarge {
             bytes: ELF_START_OFF + start_bytes.len(),

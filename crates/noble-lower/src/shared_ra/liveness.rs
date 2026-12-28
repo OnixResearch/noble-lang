@@ -240,22 +240,14 @@ pub fn analyze_liveness(func: &MirFunc) -> LivenessInfo {
         for inst in &blk.insts {
             op_uses.clear();
             inst.uses(&mut op_uses);
-            for &u in &op_uses {
-                if !kill_set.contains(&u) {
-                    uses_set.insert(u);
-                }
-            }
+            record_upward_uses(&op_uses, &kill_set, &mut uses_set);
             if let Some(d) = inst.def() {
                 kill_set.insert(d);
             }
         }
         op_uses.clear();
         blk.terminator.uses(&mut op_uses);
-        for &u in &op_uses {
-            if !kill_set.contains(&u) {
-                uses_set.insert(u);
-            }
-        }
+        record_upward_uses(&op_uses, &kill_set, &mut uses_set);
         ue_use.insert(bid, uses_set);
         var_kill.insert(bid, kill_set);
     }
@@ -281,11 +273,7 @@ pub fn analyze_liveness(func: &MirFunc) -> LivenessInfo {
                 let succ_blk = &func.blocks[succ.index()];
                 let succ_params: BTreeSet<VReg> = succ_blk.params.iter().copied().collect();
                 if let Some(s_in) = live_in.get(&succ) {
-                    for &v in s_in {
-                        if !succ_params.contains(&v) {
-                            new_out.insert(v);
-                        }
-                    }
+                    new_out.extend(s_in.iter().copied().filter(|v| !succ_params.contains(v)));
                 }
             }
             let mut new_in = ue_use.get(&bid).cloned().unwrap_or_default();
@@ -295,14 +283,8 @@ pub fn analyze_liveness(func: &MirFunc) -> LivenessInfo {
                     new_in.insert(v);
                 }
             }
-            if live_out.get(&bid) != Some(&new_out) {
-                live_out.insert(bid, new_out);
-                changed = true;
-            }
-            if live_in.get(&bid) != Some(&new_in) {
-                live_in.insert(bid, new_in);
-                changed = true;
-            }
+            changed |= update_block_vreg_set(&mut live_out, bid, new_out);
+            changed |= update_block_vreg_set(&mut live_in, bid, new_in);
         }
     }
 
@@ -317,11 +299,7 @@ pub fn analyze_liveness(func: &MirFunc) -> LivenessInfo {
     let mut const_values: BTreeMap<VReg, u64> = BTreeMap::new();
     for &v in &func.entry_vregs {
         *def_counts.entry(v).or_insert(0) += 1;
-        if let Some(iv) = intervals.get_mut(&v) {
-            iv.is_defined = true;
-            iv.add_range(1, 2);
-            iv.spill_weight = iv.spill_weight.saturating_add(1);
-        }
+        mark_defined_interval(&mut intervals, v, 1, |iv| iv.add_range(1, 2));
     }
 
     let mut op_uses = Vec::new();
@@ -332,28 +310,25 @@ pub fn analyze_liveness(func: &MirFunc) -> LivenessInfo {
 
         // Every vreg live-out of this block is live across the entire block `[span.start, span.end)`
         // until shortened by a local definition below.
-        if let Some(lout) = live_out.get(&bid) {
-            for &v in lout {
-                if let Some(iv) = intervals.get_mut(&v) {
-                    iv.add_range(span.start, span.end);
-                }
-            }
-        }
+        add_range_for_live_set(&mut intervals, &live_out, bid, span.start, span.end);
 
         // Terminator uses at `span.term_point`.
         op_uses.clear();
         blk.terminator.uses(&mut op_uses);
-        for &u in &op_uses {
-            if let Some(iv) = intervals.get_mut(&u) {
-                iv.is_used = true;
-                iv.add_range(span.start, span.term_point.saturating_add(1));
-                iv.spill_weight = iv.spill_weight.saturating_add(weight);
-            }
-        }
+        record_use_intervals(
+            &mut intervals,
+            &op_uses,
+            span.start,
+            span.term_point.saturating_add(1),
+            weight,
+        );
 
         // Walk instructions in reverse order within the block.
         for (i_idx, inst) in blk.insts.iter().enumerate().rev() {
-            let inst_pt = span.start.saturating_add(2).saturating_add((i_idx as u32) * 2);
+            let inst_pt = span
+                .start
+                .saturating_add(2)
+                .saturating_add((i_idx as u32) * 2);
             let def_pt = inst_pt.saturating_add(1);
 
             if let Some(d) = inst.def() {
@@ -361,32 +336,26 @@ pub fn analyze_liveness(func: &MirFunc) -> LivenessInfo {
                 if let MirInst::Const { imm, .. } = inst {
                     const_values.insert(d, *imm);
                 }
-                if let Some(iv) = intervals.get_mut(&d) {
-                    iv.is_defined = true;
-                    iv.set_from(def_pt);
-                    iv.spill_weight = iv.spill_weight.saturating_add(weight);
-                }
+                mark_defined_interval(&mut intervals, d, weight, |iv| iv.set_from(def_pt));
             }
 
             op_uses.clear();
             inst.uses(&mut op_uses);
-            for &u in &op_uses {
-                if let Some(iv) = intervals.get_mut(&u) {
-                    iv.is_used = true;
-                    iv.add_range(span.start, inst_pt.saturating_add(1));
-                    iv.spill_weight = iv.spill_weight.saturating_add(weight);
-                }
-            }
+            record_use_intervals(
+                &mut intervals,
+                &op_uses,
+                span.start,
+                inst_pt.saturating_add(1),
+                weight,
+            );
         }
 
         // Block parameters are defined at `span.start + 1`.
         for &p in &blk.params {
             *def_counts.entry(p).or_insert(0) += 1;
-            if let Some(iv) = intervals.get_mut(&p) {
-                iv.is_defined = true;
-                iv.set_from(span.start.saturating_add(1));
-                iv.spill_weight = iv.spill_weight.saturating_add(weight);
-            }
+            mark_defined_interval(&mut intervals, p, weight, |iv| {
+                iv.set_from(span.start.saturating_add(1))
+            });
         }
     }
 
@@ -396,26 +365,19 @@ pub fn analyze_liveness(func: &MirFunc) -> LivenessInfo {
         let Some(hdr_span) = block_spans.get(&lp.header_block) else {
             continue;
         };
-        let mut loop_end = hdr_span.end;
-        for &b in &lp.body_blocks {
-            if let Some(s) = block_spans.get(&b) {
-                if s.end > loop_end {
-                    loop_end = s.end;
-                }
-            }
-        }
-        if let Some(latch_span) = block_spans.get(&lp.latch_block) {
-            if latch_span.end > loop_end {
-                loop_end = latch_span.end;
-            }
-        }
-        if let Some(hdr_live) = live_in.get(&lp.header_block) {
-            for &v in hdr_live {
-                if let Some(iv) = intervals.get_mut(&v) {
-                    iv.add_range(hdr_span.start, loop_end);
-                }
-            }
-        }
+        let loop_end = lp
+            .body_blocks
+            .iter()
+            .chain(std::iter::once(&lp.latch_block))
+            .filter_map(|b| block_spans.get(b))
+            .fold(hdr_span.end, |acc, s| acc.max(s.end));
+        add_range_for_live_set(
+            &mut intervals,
+            &live_in,
+            lp.header_block,
+            hdr_span.start,
+            loop_end,
+        );
     }
 
     // Entry arguments live-in to bb0 must stay live from entry `[1, bb0.start)`.
@@ -471,5 +433,67 @@ pub fn analyze_liveness(func: &MirFunc) -> LivenessInfo {
         call_points,
         live_across_call,
         single_def_consts,
+    }
+}
+
+fn record_upward_uses(op_uses: &[VReg], kill_set: &BTreeSet<VReg>, uses_set: &mut BTreeSet<VReg>) {
+    uses_set.extend(op_uses.iter().copied().filter(|u| !kill_set.contains(u)));
+}
+
+fn update_block_vreg_set(
+    map: &mut BTreeMap<BlockId, BTreeSet<VReg>>,
+    bid: BlockId,
+    next: BTreeSet<VReg>,
+) -> bool {
+    if map.get(&bid) != Some(&next) {
+        map.insert(bid, next);
+        true
+    } else {
+        false
+    }
+}
+
+fn mark_defined_interval(
+    intervals: &mut BTreeMap<VReg, LiveInterval>,
+    v: VReg,
+    weight: u64,
+    update_range: impl FnOnce(&mut LiveInterval),
+) {
+    if let Some(iv) = intervals.get_mut(&v) {
+        iv.is_defined = true;
+        update_range(iv);
+        iv.spill_weight = iv.spill_weight.saturating_add(weight);
+    }
+}
+
+fn record_use_intervals(
+    intervals: &mut BTreeMap<VReg, LiveInterval>,
+    uses: &[VReg],
+    start: u32,
+    end: u32,
+    weight: u64,
+) {
+    for &u in uses {
+        if let Some(iv) = intervals.get_mut(&u) {
+            iv.is_used = true;
+            iv.add_range(start, end);
+            iv.spill_weight = iv.spill_weight.saturating_add(weight);
+        }
+    }
+}
+
+fn add_range_for_live_set(
+    intervals: &mut BTreeMap<VReg, LiveInterval>,
+    live_map: &BTreeMap<BlockId, BTreeSet<VReg>>,
+    bid: BlockId,
+    start: u32,
+    end: u32,
+) {
+    if let Some(live_set) = live_map.get(&bid) {
+        for &v in live_set {
+            if let Some(iv) = intervals.get_mut(&v) {
+                iv.add_range(start, end);
+            }
+        }
     }
 }

@@ -704,13 +704,16 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
     );
 
     for sig in sigs {
-        let mut params = Vec::new();
-        for b in &sig.buf_params {
-            params.push(format!("{}* __restrict {}", b.elem_ty.meta().c, b.name));
-        }
-        for s in &sig.scalar_params {
-            params.push(format!("{} {}", s.ty.meta().c, s.name));
-        }
+        let params: Vec<String> = sig
+            .buf_params
+            .iter()
+            .map(|b| format!("{}* __restrict {}", b.elem_ty.meta().c, b.name))
+            .chain(
+                sig.scalar_params
+                    .iter()
+                    .map(|s| format!("{} {}", s.ty.meta().c, s.name)),
+            )
+            .collect();
         let param_str = if params.is_empty() {
             "void".to_string()
         } else {
@@ -918,6 +921,24 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
 ///   `E_FFI_SLICE_OOB` runtime bounds checks before entering FFI.
 /// - Functions with any unguarded dynamic or negative constant index NEVER lie with a safe
 ///   signature: they emit `pub unsafe fn` with explicit `/// # Safety` documentation.
+fn emit_buf_bounds_checks(
+    sig: &FfiFnSignature,
+    out: &mut String,
+    emit_min_len: impl Fn(&mut String, &str, &str, u64),
+    emit_len_param: impl Fn(&mut String, &str, &str, &str),
+) {
+    for b in &sig.buf_params {
+        if let Some(min_len) = b.min_required_len {
+            emit_min_len(out, &sig.name, &b.name, min_len);
+        }
+        if sig.length_scalar_idx.is_none() {
+            for &s_idx in &b.bounded_by_length_params {
+                emit_len_param(out, &sig.name, &b.name, &sig.scalar_params[s_idx].name);
+            }
+        }
+    }
+}
+
 pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiCert) -> String {
     let all_safe = sigs.iter().all(|s| s.rust_wrapper_safe);
     let safety_summary = if all_safe {
@@ -1072,8 +1093,10 @@ pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &Noble
             }
         }
 
-        for b in &sig.buf_params {
-            if let Some(min_len) = b.min_required_len {
+        emit_buf_bounds_checks(
+            sig,
+            &mut out,
+            |out, fn_name, bname, min_len| {
                 out.push_str(&format!(
                     "    assert!(\n\
                          {pad}{bname}.len() >= {min_len},\n\
@@ -1081,30 +1104,23 @@ pub fn render_rust_wrapper(lib_name: &str, sigs: &[FfiFnSignature], cert: &Noble
                          {pad}{bname}.len()\n\
                      );\n",
                     pad = "        ",
-                    bname = b.name,
-                    fn_name = sig.name,
                 ));
-            }
-            if sig.length_scalar_idx.is_none() {
-                for &s_idx in &b.bounded_by_length_params {
-                    let len_param = &sig.scalar_params[s_idx].name;
-                    out.push_str(&format!(
-                        "    if {len_param} > 0 {{\n\
-                             {pad}assert!(\n\
-                             {pad2}({bname}.len() as u128) >= ({len_param} as u128),\n\
-                             {pad2}\"E_FFI_SLICE_OOB: noble FFI `{fn_name}`: buffer `{bname}` length {{}} < loop bound `{len_param}` ({{}})\",\n\
-                             {pad2}{bname}.len(),\n\
-                             {pad2}{len_param}\n\
-                             {pad});\n\
-                         }}\n",
-                        pad = "        ",
-                        pad2 = "            ",
-                        bname = b.name,
-                        fn_name = sig.name,
-                    ));
-                }
-            }
-        }
+            },
+            |out, fn_name, bname, len_param| {
+                out.push_str(&format!(
+                    "    if {len_param} > 0 {{\n\
+                         {pad}assert!(\n\
+                         {pad2}({bname}.len() as u128) >= ({len_param} as u128),\n\
+                         {pad2}\"E_FFI_SLICE_OOB: noble FFI `{fn_name}`: buffer `{bname}` length {{}} < loop bound `{len_param}` ({{}})\",\n\
+                         {pad2}{bname}.len(),\n\
+                         {pad2}{len_param}\n\
+                         {pad});\n\
+                     }}\n",
+                    pad = "        ",
+                    pad2 = "            ",
+                ));
+            },
+        );
 
         if sig.length_scalar_idx.is_some() {
             let first = &sig.buf_params[0].name;
@@ -1347,29 +1363,24 @@ pub fn render_python_wrapper(
             }
         }
 
-        for b in &sig.buf_params {
-            if let Some(min_len) = b.min_required_len {
+        emit_buf_bounds_checks(
+            sig,
+            &mut out,
+            |out, fn_name, bname, min_len| {
                 out.push_str(&format!(
                     "        if _len_{bname} < {min_len}:\n\
                      {pad}raise ValueError(f\"E_FFI_SLICE_OOB: noble FFI `{fn_name}`: buffer `{bname}` requires length >= {min_len}, got {{_len_{bname}}}\")\n",
-                    bname = b.name,
                     pad = "            ",
-                    fn_name = sig.name,
                 ));
-            }
-            if sig.length_scalar_idx.is_none() {
-                for &s_idx in &b.bounded_by_length_params {
-                    let len_name = &sig.scalar_params[s_idx].name;
-                    out.push_str(&format!(
-                        "        if int({len_name}) > 0 and _len_{bname} < int({len_name}):\n\
-                         {pad}raise ValueError(f\"E_FFI_SLICE_OOB: noble FFI `{fn_name}`: buffer `{bname}` length {{_len_{bname}}} < loop bound `{len_name}` ({{int({len_name})}})\")\n",
-                        bname = b.name,
-                        pad = "            ",
-                        fn_name = sig.name,
-                    ));
-                }
-            }
-        }
+            },
+            |out, fn_name, bname, len_name| {
+                out.push_str(&format!(
+                    "        if int({len_name}) > 0 and _len_{bname} < int({len_name}):\n\
+                     {pad}raise ValueError(f\"E_FFI_SLICE_OOB: noble FFI `{fn_name}`: buffer `{bname}` length {{_len_{bname}}} < loop bound `{len_name}` ({{int({len_name})}})\")\n",
+                    pad = "            ",
+                ));
+            },
+        );
 
         if let Some(len_idx) = sig.length_scalar_idx {
             let len_name = &sig.scalar_params[len_idx].name;

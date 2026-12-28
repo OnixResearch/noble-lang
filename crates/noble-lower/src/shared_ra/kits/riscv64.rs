@@ -25,6 +25,10 @@ use noble_ssa::nssa_store_world_ir::{parse_store_world_ssa, StoreWorldSsaProgram
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 use serde::Serialize;
 
+use super::x86_64::{
+    assigned_to_src_copy_loc as assigned_src_copy_loc, has_single_ret_vreg,
+    is_non_writable_loc as is_rv64_discarded_loc, unsupported_op as rv64_unsupported,
+};
 use crate::shared_ra::facts::ElisionReport;
 use crate::shared_ra::kit::{
     EmittedLoopOffset, FixedRegOperandRole, FixedRegRequirement, LoweredMachineCode, PhysReg,
@@ -584,6 +588,11 @@ fn enc_j(rd: Rv64Reg, byte_offset: i32) -> Result<u32, SharedRaError> {
         | 0x6f)
 }
 
+fn enc_u(opcode: u32, rd: Rv64Reg, imm20: u32, op: &'static str) -> Result<u32, SharedRaError> {
+    let u = check_imm20(imm20, op)?;
+    Ok((u << 12) | (u32::from(rd.enc()) << 7) | opcode)
+}
+
 fn sign_extend(val: u32, bits: u32) -> i32 {
     let shift = 32 - bits;
     ((val << shift) as i32) >> shift
@@ -623,14 +632,8 @@ pub fn encode_rv64_word(inst: Rv64Inst) -> Result<u32, SharedRaError> {
         Rv64Inst::Srli { rd, rs1, shamt } => {
             Ok(enc_i(0x13, rd, 0x5, rs1, check_shamt6(shamt, "srli")?))
         }
-        Rv64Inst::Lui { rd, imm20 } => {
-            let u = check_imm20(imm20, "lui")?;
-            Ok((u << 12) | (u32::from(rd.enc()) << 7) | 0x37)
-        }
-        Rv64Inst::Auipc { rd, imm20 } => {
-            let u = check_imm20(imm20, "auipc")?;
-            Ok((u << 12) | (u32::from(rd.enc()) << 7) | 0x17)
-        }
+        Rv64Inst::Lui { rd, imm20 } => enc_u(0x37, rd, imm20, "lui"),
+        Rv64Inst::Auipc { rd, imm20 } => enc_u(0x17, rd, imm20, "auipc"),
         Rv64Inst::Lbu { rd, rs1, imm12 } => {
             Ok(enc_i(0x03, rd, 0x4, rs1, check_imm12(imm12, "lbu")?))
         }
@@ -1249,29 +1252,17 @@ impl Rv64AsmBuilder {
                     });
                     cur += 4;
                 }
-                Rv64SymItem::BeqZero { rs1, target } => {
-                    emit_rv64_cond_branch(
-                        &mut insts,
-                        &mut cur,
-                        relaxed[idx],
-                        label_offsets[&target],
-                        rs1,
-                        Rv64Reg::Zero,
-                        Rv64CondKind::Beq,
-                    )?;
-                }
-                Rv64SymItem::BneZero { rs1, target } => {
-                    emit_rv64_cond_branch(
-                        &mut insts,
-                        &mut cur,
-                        relaxed[idx],
-                        label_offsets[&target],
-                        rs1,
-                        Rv64Reg::Zero,
-                        Rv64CondKind::Bne,
-                    )?;
-                }
-                Rv64SymItem::Bltu { rs1, rs2, target } => {
+                Rv64SymItem::BeqZero { rs1, target }
+                | Rv64SymItem::BneZero { rs1, target }
+                | Rv64SymItem::Bltu { rs1, target, .. }
+                | Rv64SymItem::Bgeu { rs1, target, .. } => {
+                    let (rs2, kind) = match item {
+                        Rv64SymItem::BeqZero { .. } => (Rv64Reg::Zero, Rv64CondKind::Beq),
+                        Rv64SymItem::BneZero { .. } => (Rv64Reg::Zero, Rv64CondKind::Bne),
+                        Rv64SymItem::Bltu { rs2, .. } => (*rs2, Rv64CondKind::Bltu),
+                        Rv64SymItem::Bgeu { rs2, .. } => (*rs2, Rv64CondKind::Bgeu),
+                        _ => unreachable!(),
+                    };
                     emit_rv64_cond_branch(
                         &mut insts,
                         &mut cur,
@@ -1279,18 +1270,7 @@ impl Rv64AsmBuilder {
                         label_offsets[&target],
                         rs1,
                         rs2,
-                        Rv64CondKind::Bltu,
-                    )?;
-                }
-                Rv64SymItem::Bgeu { rs1, rs2, target } => {
-                    emit_rv64_cond_branch(
-                        &mut insts,
-                        &mut cur,
-                        relaxed[idx],
-                        label_offsets[&target],
-                        rs1,
-                        rs2,
-                        Rv64CondKind::Bgeu,
+                        kind,
                     )?;
                 }
             }
@@ -1414,13 +1394,7 @@ fn emit_rv64_mov_imm64(asm: &mut Rv64AsmBuilder, dst: Rv64Reg, imm: u64) {
         let hi_signed = signed - i64::from(lo);
         let imm20 = ((hi_signed >> 12) as u32) & 0xf_ffff;
         asm.push(Rv64Inst::Lui { rd: dst, imm20 });
-        if lo != 0 {
-            asm.push(Rv64Inst::Addi {
-                rd: dst,
-                rs1: dst,
-                imm12: lo as i16,
-            });
-        }
+        emit_rv64_addi_nz(asm, dst, lo as i16);
         return;
     }
     let mut started = false;
@@ -1432,13 +1406,7 @@ fn emit_rv64_mov_imm64(asm: &mut Rv64AsmBuilder, dst: Rv64Reg, imm: u64) {
                 rs1: dst,
                 shamt: 11,
             });
-            if chunk != 0 {
-                asm.push(Rv64Inst::Addi {
-                    rd: dst,
-                    rs1: dst,
-                    imm12: chunk,
-                });
-            }
+            emit_rv64_addi_nz(asm, dst, chunk);
         } else if chunk != 0 {
             asm.push(Rv64Inst::Addi {
                 rd: dst,
@@ -1447,6 +1415,16 @@ fn emit_rv64_mov_imm64(asm: &mut Rv64AsmBuilder, dst: Rv64Reg, imm: u64) {
             });
             started = true;
         }
+    }
+}
+
+fn emit_rv64_addi_nz(asm: &mut Rv64AsmBuilder, dst: Rv64Reg, imm12: i16) {
+    if imm12 != 0 {
+        asm.push(Rv64Inst::Addi {
+            rd: dst,
+            rs1: dst,
+            imm12,
+        });
     }
 }
 
@@ -1572,13 +1550,33 @@ fn assigned_dst_copy_loc(alloc: &RegAllocResult, vreg: VReg) -> Option<CopyLoc> 
     }
 }
 
-fn assigned_src_copy_loc(loc: AssignedLoc) -> CopyLoc {
-    match loc {
-        AssignedLoc::Reg(p) => CopyLoc::Reg(p),
-        AssignedLoc::Spill(off) => CopyLoc::Spill(off),
-        AssignedLoc::Const(c) => CopyLoc::Const(c),
-        AssignedLoc::Dead => CopyLoc::Const(0),
+fn emit_rv64_into_loc(
+    asm: &mut Rv64AsmBuilder,
+    dloc: AssignedLoc,
+    emit_into: impl FnOnce(&mut Rv64AsmBuilder, Rv64Reg) -> Result<(), SharedRaError>,
+) -> Result<(), SharedRaError> {
+    match dloc {
+        AssignedLoc::Reg(p) => emit_into(asm, rv64_from_phys(p)?),
+        AssignedLoc::Spill(off) => {
+            emit_into(asm, SCRATCH_A)?;
+            emit_rv64_store_loc(asm, SCRATCH_A, AssignedLoc::Spill(off))
+        }
+        AssignedLoc::Const(_) | AssignedLoc::Dead => Ok(()),
     }
+}
+
+fn require_rv64_ram_region(
+    region: MirMemRegion,
+    op: &'static str,
+    kind: &str,
+) -> Result<(), SharedRaError> {
+    if region != MirMemRegion::Ram {
+        return Err(rv64_unsupported(
+            op,
+            format!("RV64 shared_ra kit supports Ram {kind} only"),
+        ));
+    }
+    Ok(())
 }
 
 fn emit_rv64_parallel_copies(
@@ -1697,39 +1695,23 @@ fn emit_rv64_inst(
     };
     match inst {
         MirInst::Nop => Ok(()),
-        MirInst::Const { dst, imm } => {
-            let dloc = loc_of(*dst);
-            match dloc {
-                AssignedLoc::Reg(p) => {
-                    emit_rv64_mov_imm64(asm, rv64_from_phys(p)?, *imm);
-                    Ok(())
-                }
-                AssignedLoc::Spill(off) => {
-                    emit_rv64_mov_imm64(asm, SCRATCH_A, *imm);
-                    emit_rv64_store_loc(asm, SCRATCH_A, AssignedLoc::Spill(off))
-                }
-                AssignedLoc::Const(_) | AssignedLoc::Dead => Ok(()),
-            }
-        }
-        MirInst::Copy { dst, src } => {
-            let dloc = loc_of(*dst);
-            let sloc = loc_of(*src);
-            match dloc {
-                AssignedLoc::Reg(p) => emit_rv64_load_loc(asm, rv64_from_phys(p)?, sloc),
-                AssignedLoc::Spill(off) => {
-                    emit_rv64_load_loc(asm, SCRATCH_A, sloc)?;
-                    emit_rv64_store_loc(asm, SCRATCH_A, AssignedLoc::Spill(off))
-                }
-                AssignedLoc::Const(_) | AssignedLoc::Dead => Ok(()),
-            }
-        }
-        MirInst::UnaryOp { op, dst: _, src: _ } => Err(SharedRaError::UnsupportedOp {
-            op: "UnaryOp",
-            detail: format!("RV64 leaf kit does not lower unary op {op:?}"),
+        MirInst::Const { dst, imm } => emit_rv64_into_loc(asm, loc_of(*dst), |asm, rd| {
+            emit_rv64_mov_imm64(asm, rd, *imm);
+            Ok(())
         }),
+        MirInst::Copy { dst, src } => {
+            let sloc = loc_of(*src);
+            emit_rv64_into_loc(asm, loc_of(*dst), |asm, rd| {
+                emit_rv64_load_loc(asm, rd, sloc)
+            })
+        }
+        MirInst::UnaryOp { op, dst: _, src: _ } => Err(rv64_unsupported(
+            "UnaryOp",
+            format!("RV64 leaf kit does not lower unary op {op:?}"),
+        )),
         MirInst::BinOp { op, dst, lhs, rhs } => {
             let dloc = loc_of(*dst);
-            if matches!(dloc, AssignedLoc::Dead | AssignedLoc::Const(_)) {
+            if is_rv64_discarded_loc(dloc) {
                 return Ok(());
             }
             let rloc = loc_of(*rhs);
@@ -1840,10 +1822,10 @@ fn emit_rv64_inst(
                     rs2: SCRATCH_B,
                 }),
                 MirBinOp::Udiv | MirBinOp::Urem | MirBinOp::Rol => {
-                    return Err(SharedRaError::UnsupportedOp {
-                        op: "BinOp(Udiv/Urem/Rol)",
-                        detail: format!("RV64 leaf kit requires superopt/x86 SIMD kit for {op:?}"),
-                    });
+                    return Err(rv64_unsupported(
+                        "BinOp(Udiv/Urem/Rol)",
+                        format!("RV64 leaf kit requires superopt/x86 SIMD kit for {op:?}"),
+                    ));
                 }
                 MirBinOp::Eq => {
                     asm.push(Rv64Inst::Xor {
@@ -1911,14 +1893,9 @@ fn emit_rv64_inst(
             base,
             idx,
         } => {
-            if *region != MirMemRegion::Ram {
-                return Err(SharedRaError::UnsupportedOp {
-                    op: "Load(MmioVolatile)",
-                    detail: "RV64 shared_ra kit supports Ram loads only".to_string(),
-                });
-            }
+            require_rv64_ram_region(*region, "Load(MmioVolatile)", "loads")?;
             let dloc = loc_of(*dst);
-            if matches!(dloc, AssignedLoc::Dead | AssignedLoc::Const(_)) {
+            if is_rv64_discarded_loc(dloc) {
                 return Ok(());
             }
             emit_rv64_load_loc(asm, SCRATCH_A, loc_of(*base))?;
@@ -1963,12 +1940,7 @@ fn emit_rv64_inst(
             idx,
             val,
         } => {
-            if *region != MirMemRegion::Ram {
-                return Err(SharedRaError::UnsupportedOp {
-                    op: "Store(MmioVolatile)",
-                    detail: "RV64 shared_ra kit supports Ram stores only".to_string(),
-                });
-            }
+            require_rv64_ram_region(*region, "Store(MmioVolatile)", "stores")?;
             emit_rv64_load_loc(asm, SCRATCH_A, loc_of(*base))?;
             emit_rv64_load_loc(asm, SCRATCH_B, loc_of(*idx))?;
             emit_rv64_load_loc(asm, SCRATCH_C, loc_of(*val))?;
@@ -2037,18 +2009,18 @@ fn emit_rv64_inst(
             is_store_world: _,
             args,
         } => {
-            let Some(table) = callees else {
-                return Err(SharedRaError::UnsupportedOp {
-                    op: "Call",
-                    detail: "leaf RV64 shared_ra kit requires Riscv64LinkedBackendKit with pinned callee table".to_string(),
-                });
-            };
-            let Some(target) = table.entries.get(callee_idx) else {
-                return Err(SharedRaError::UnsupportedOp {
-                    op: "Call",
-                    detail: format!("unpinned RV64 callee_idx {callee_idx} not in callee table"),
-                });
-            };
+            let table = callees.ok_or_else(|| {
+                rv64_unsupported(
+                    "Call",
+                    "leaf RV64 shared_ra kit requires Riscv64LinkedBackendKit with pinned callee table",
+                )
+            })?;
+            let target = table.entries.get(callee_idx).ok_or_else(|| {
+                rv64_unsupported(
+                    "Call",
+                    format!("unpinned RV64 callee_idx {callee_idx} not in callee table"),
+                )
+            })?;
             if target.callee_hash != *callee_hash {
                 return Err(SharedRaError::AllocVerificationFailed {
                     detail: format!(
@@ -2201,12 +2173,7 @@ fn emit_rv64_lowered_impl(
     }
     emit_rv64_parallel_copies(&mut asm, &entry_moves)?;
 
-    let single_ret_vreg = emit_order.iter().all(|b| {
-        !matches!(
-            func.blocks[b.index()].terminator,
-            MirTerminator::Return { value } if value != func.ret_vreg
-        )
-    });
+    let single_ret_vreg = has_single_ret_vreg(func, &emit_order);
 
     let mut max_callee_peak_stack = 0usize;
 
@@ -2638,36 +2605,23 @@ pub fn audit_rv64_lp64_callee_saved(
     init_regs: &[u64; 32],
     post_regs: &[u64; 32],
 ) -> Result<(), SharedRaError> {
-    if post_regs[Rv64Reg::Sp.enc() as usize] != init_regs[Rv64Reg::Sp.enc() as usize] {
-        return Err(SharedRaError::AllocVerificationFailed {
-            detail: format!(
-                "RV64 LP64 sp mismatch: init=0x{:016x} post=0x{:016x}",
-                init_regs[Rv64Reg::Sp.enc() as usize],
-                post_regs[Rv64Reg::Sp.enc() as usize]
-            ),
-        });
-    }
-    if post_regs[Rv64Reg::Ra.enc() as usize] != init_regs[Rv64Reg::Ra.enc() as usize] {
-        return Err(SharedRaError::AllocVerificationFailed {
-            detail: format!(
-                "RV64 LP64 ra mismatch: init=0x{:016x} post=0x{:016x}",
-                init_regs[Rv64Reg::Ra.enc() as usize],
-                post_regs[Rv64Reg::Ra.enc() as usize]
-            ),
-        });
-    }
-    for r in Rv64Reg::CALLEE_SAVED_S {
-        let idx = r.enc() as usize;
+    let check = |reg: Rv64Reg, desc: String| -> Result<(), SharedRaError> {
+        let idx = reg.enc() as usize;
         if post_regs[idx] != init_regs[idx] {
             return Err(SharedRaError::AllocVerificationFailed {
                 detail: format!(
-                    "RV64 LP64 callee-saved {} clobbered: init=0x{:016x} post=0x{:016x}",
-                    r.name(),
-                    init_regs[idx],
-                    post_regs[idx]
+                    "{desc}: init=0x{:016x} post=0x{:016x}",
+                    init_regs[idx], post_regs[idx]
                 ),
             });
         }
+        Ok(())
+    };
+    for (reg, label) in [(Rv64Reg::Sp, "sp"), (Rv64Reg::Ra, "ra")] {
+        check(reg, format!("RV64 LP64 {label} mismatch"))?;
+    }
+    for r in Rv64Reg::CALLEE_SAVED_S {
+        check(r, format!("RV64 LP64 callee-saved {} clobbered", r.name()))?;
     }
     Ok(())
 }
@@ -2796,12 +2750,14 @@ pub fn eval_rv64_bytes(
                 };
                 rv64_write_reg(&mut regs, rd, v);
             }
-            Rv64Inst::Slli { rd, rs1, shamt } => {
-                let v = regs[rs1.enc() as usize].wrapping_shl(u32::from(shamt & 63));
-                rv64_write_reg(&mut regs, rd, v);
-            }
-            Rv64Inst::Srli { rd, rs1, shamt } => {
-                let v = regs[rs1.enc() as usize].wrapping_shr(u32::from(shamt & 63));
+            Rv64Inst::Slli { rd, rs1, shamt } | Rv64Inst::Srli { rd, rs1, shamt } => {
+                let src = regs[rs1.enc() as usize];
+                let shift = u32::from(shamt & 63);
+                let v = if matches!(inst, Rv64Inst::Slli { .. }) {
+                    src.wrapping_shl(shift)
+                } else {
+                    src.wrapping_shr(shift)
+                };
                 rv64_write_reg(&mut regs, rd, v);
             }
             Rv64Inst::Lui { rd, imm20 } => {

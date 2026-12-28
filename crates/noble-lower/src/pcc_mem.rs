@@ -117,13 +117,61 @@ fn validate_carrier_hex_bytes(hex: &str, max_bytes: usize) -> Result<(), PccElfE
             ),
         ));
     }
-    if !hex
-        .bytes()
-        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(PccElfError::new(
             "E_PCC_INVALID_CARRIER_SYNTAX",
             "invalid carrier hex bytes: must contain only lowercase [0-9a-f] digits",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_max_len(
+    actual: usize,
+    limit: usize,
+    code: &'static str,
+    detail: impl FnOnce() -> String,
+) -> Result<(), PccElfError> {
+    if actual > limit {
+        return Err(PccElfError::new(code, detail()));
+    }
+    Ok(())
+}
+
+fn require_v3_proof_scope(note: &NoblePccMemProofNote, subject: &str) -> Result<(), PccElfError> {
+    if note.schema == PCC_MEM_PROOF_SCHEMA_V3 && note.proof_scope.is_none() {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            format!("{subject} requires explicit proof_scope"),
+        ));
+    }
+    Ok(())
+}
+
+fn require_empty_bounded_lengths(
+    note: &NoblePccMemProofNote,
+    scope_name: &str,
+) -> Result<(), PccElfError> {
+    if !note.bounded_lengths.is_empty() {
+        return Err(PccElfError::new(
+            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+            format!(
+                "proof_scope.{scope_name} note must have empty bounded_lengths (got {:?})",
+                note.bounded_lengths
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn forbid_unbounded_loop_spec(
+    note: &NoblePccMemProofNote,
+    scope_name: &str,
+) -> Result<(), PccElfError> {
+    if note.unbounded_loop_spec.is_some() {
+        return Err(PccElfError::new(
+            "E_PCC_INVALID_CARRIER_SYNTAX",
+            format!("proof_scope.{scope_name} note cannot carry unbounded_loop_spec"),
         ));
     }
     Ok(())
@@ -139,15 +187,17 @@ fn validate_mem_bounded_lengths(
             "bounded_lengths must be non-empty for bounded-loop proof scope",
         ));
     }
-    if lengths.len() > MAX_MEM_BOUNDED_LENGTH_CASES {
-        return Err(PccElfError::new(
-            "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+    ensure_max_len(
+        lengths.len(),
+        MAX_MEM_BOUNDED_LENGTH_CASES,
+        "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
+        || {
             format!(
                 "bounded_lengths count ({}) exceeds MAX_MEM_BOUNDED_LENGTH_CASES ({MAX_MEM_BOUNDED_LENGTH_CASES})",
                 lengths.len()
-            ),
-        ));
-    }
+            )
+        },
+    )?;
     let mut seen = BTreeSet::new();
     for &len in lengths {
         if !seen.insert(len) {
@@ -176,7 +226,11 @@ pub fn validate_mem_proof_note_carrier(note: &NoblePccMemProofNote) -> Result<()
         validate_carrier_ssa_ident(wp)?;
     }
     validate_mem_bounded_lengths(&note.bounded_lengths, false)?;
-    if note.bounded_lengths.iter().any(|&v| v > MAX_MEM_UNROLL as u64) {
+    if note
+        .bounded_lengths
+        .iter()
+        .any(|&v| v > MAX_MEM_UNROLL as u64)
+    {
         return Err(PccElfError::new(
             "E_PCC_INVALID_CARRIER_SYNTAX",
             format!("bounded_lengths element exceeds MAX_MEM_UNROLL ({MAX_MEM_UNROLL})"),
@@ -229,12 +283,7 @@ pub fn validate_mem_proof_note_carrier(note: &NoblePccMemProofNote) -> Result<()
             "v2 memory proof note cannot carry v3 proof_scope/unbounded_loop_spec fields",
         ));
     }
-    if note.schema == PCC_MEM_PROOF_SCHEMA_V3 && note.proof_scope.is_none() {
-        return Err(PccElfError::new(
-            "E_PCC_INVALID_CARRIER_SYNTAX",
-            "v3 memory proof note requires explicit proof_scope",
-        ));
-    }
+    require_v3_proof_scope(note, "v3 memory proof note")?;
     match &note.proof_scope {
         Some(ProofScope::Bounded { lengths }) => {
             validate_mem_bounded_lengths(lengths, true)?;
@@ -262,40 +311,14 @@ pub fn validate_mem_proof_note_carrier(note: &NoblePccMemProofNote) -> Result<()
                     ),
                 ));
             }
-            if note.unbounded_loop_spec.is_some() {
-                return Err(PccElfError::new(
-                    "E_PCC_INVALID_CARRIER_SYNTAX",
-                    "proof_scope.Bounded note cannot carry unbounded_loop_spec",
-                ));
-            }
+            forbid_unbounded_loop_spec(note, "Bounded")?;
         }
         Some(ProofScope::LoopFree) => {
-            if !note.bounded_lengths.is_empty() {
-                return Err(PccElfError::new(
-                    "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
-                    format!(
-                        "proof_scope.LoopFree note must have empty bounded_lengths (got {:?})",
-                        note.bounded_lengths
-                    ),
-                ));
-            }
-            if note.unbounded_loop_spec.is_some() {
-                return Err(PccElfError::new(
-                    "E_PCC_INVALID_CARRIER_SYNTAX",
-                    "proof_scope.LoopFree note cannot carry unbounded_loop_spec",
-                ));
-            }
+            require_empty_bounded_lengths(note, "LoopFree")?;
+            forbid_unbounded_loop_spec(note, "LoopFree")?;
         }
         Some(ProofScope::Unbounded { max_admissible_len }) => {
-            if !note.bounded_lengths.is_empty() {
-                return Err(PccElfError::new(
-                    "E_PCC_MEM_BOUNDED_LENGTHS_INVALID",
-                    format!(
-                        "proof_scope.Unbounded note must have empty bounded_lengths (got {:?})",
-                        note.bounded_lengths
-                    ),
-                ));
-            }
+            require_empty_bounded_lengths(note, "Unbounded")?;
             if *max_admissible_len == 0 {
                 return Err(PccElfError::new(
                     "E_PCC_PROOF_SCOPE_MISMATCH",
@@ -332,16 +355,16 @@ fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
+fn read_le_array<const N: usize>(bytes: &[u8], off: usize) -> Option<[u8; N]> {
+    bytes.get(off..off.checked_add(N)?)?.try_into().ok()
+}
+
 fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let s = bytes.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    read_le_array::<4>(bytes, off).map(u32::from_le_bytes)
 }
 
 fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
-    let s = bytes.get(off..off.checked_add(8)?)?;
-    Some(u64::from_le_bytes([
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-    ]))
+    read_le_array::<8>(bytes, off).map(u64::from_le_bytes)
 }
 
 fn align_up(n: usize, align: usize) -> Option<usize> {
@@ -399,28 +422,32 @@ pub fn encode_mem_pcc_note_payload(note: &NoblePccMemProofNote) -> Result<Vec<u8
     while out.len() % 4 != 0 {
         out.push(0);
     }
-    if out.len() > MAX_PCC_NOTE_BYTES {
-        return Err(PccElfError::new(
-            "E_PCC_NOTE_TOO_LARGE",
+    ensure_max_len(
+        out.len(),
+        MAX_PCC_NOTE_BYTES,
+        "E_PCC_NOTE_TOO_LARGE",
+        || {
             format!(
-                "encoded `.note.noble.proof` payload ({} bytes) exceeds limit ({MAX_PCC_NOTE_BYTES} bytes)",
-                out.len()
-            ),
-        ));
-    }
+            "encoded `.note.noble.proof` payload ({} bytes) exceeds limit ({MAX_PCC_NOTE_BYTES} bytes)",
+            out.len()
+        )
+        },
+    )?;
     Ok(out)
 }
 
 pub fn parse_mem_pcc_note_payload(note_bytes: &[u8]) -> Result<NoblePccMemProofNote, PccElfError> {
-    if note_bytes.len() > MAX_PCC_NOTE_BYTES {
-        return Err(PccElfError::new(
-            "E_PCC_NOTE_TOO_LARGE",
+    ensure_max_len(
+        note_bytes.len(),
+        MAX_PCC_NOTE_BYTES,
+        "E_PCC_NOTE_TOO_LARGE",
+        || {
             format!(
                 "`.note.noble.proof` payload ({} bytes) exceeds maximum allowed {MAX_PCC_NOTE_BYTES} bytes",
                 note_bytes.len()
-            ),
-        ));
-    }
+            )
+        },
+    )?;
 
     let mut pos = 0usize;
     let expected_owner = b"NOBLE\0";
@@ -569,12 +596,7 @@ pub fn parse_mem_pcc_note_payload(note_bytes: &[u8]) -> Result<NoblePccMemProofN
                     format!("invalid NoblePccMemProofNote JSON in .note.noble.proof: {e}"),
                 )
             })?;
-            if note.schema == PCC_MEM_PROOF_SCHEMA_V3 && note.proof_scope.is_none() {
-                return Err(PccElfError::new(
-                    "E_PCC_INVALID_CARRIER_SYNTAX",
-                    "v3 `.note.noble.proof` requires explicit `proof_scope`",
-                ));
-            }
+            require_v3_proof_scope(&note, "v3 `.note.noble.proof`")?;
             validate_mem_proof_note_carrier(&note)?;
             found_note = Some(note);
         }

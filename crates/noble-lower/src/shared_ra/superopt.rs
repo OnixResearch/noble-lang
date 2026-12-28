@@ -873,16 +873,8 @@ pub fn verify_superopt_witness_integrity(
                         lp.latch_block
                     )));
                 }
-                for &bb in &lp.body_blocks {
-                    let term = &cur.blocks[bb.index()].terminator;
-                    let exits_or_back = matches!(
-                        term,
-                        MirTerminator::Return { .. } | MirTerminator::Trap { .. }
-                    ) || term
-                        .successors()
-                        .iter()
-                        .any(|s| !loop_blocks.contains(s) || *s == lp.header_block);
-                    if exits_or_back && !dom.dominates(from_block, bb) {
+                for bb in collect_loop_must_dom_targets(&cur, &lp, &loop_blocks) {
+                    if !dom.dominates(from_block, bb) {
                         return Err(witness_err(format!(
                             "step #{step_ord} LicmHoist from_block {from_block} does not dominate exiting/latch block {bb}"
                         )));
@@ -904,21 +896,7 @@ pub fn verify_superopt_witness_integrity(
                         "step #{step_ord} LicmHoist before_summary mismatch"
                     )));
                 }
-                let pure_ok = match &inst {
-                    MirInst::Const { .. } | MirInst::Copy { .. } | MirInst::UnaryOp { .. } => true,
-                    MirInst::BinOp { op, rhs, .. } => {
-                        op.is_total_pure()
-                            || const_sites.get(rhs).is_some_and(|&(db, _, v)| {
-                                v != 0 && dom.dominates(db, to_preheader)
-                            })
-                    }
-                    MirInst::Nop
-                    | MirInst::Load { .. }
-                    | MirInst::Store { .. }
-                    | MirInst::BoundsCheck { .. }
-                    | MirInst::Call { .. } => false,
-                };
-                if !pure_ok {
+                if !is_pure_hoistable_at(&inst, to_preheader, const_sites, &dom) {
                     return Err(witness_err(format!(
                         "step #{step_ord} LicmHoist hoisted impure/trapping instruction"
                     )));
@@ -1265,11 +1243,7 @@ impl MirEGraph {
     }
 
     fn find(&mut self, id: EClassId) -> EClassId {
-        let mut cur = id.0;
-        while self.parent[cur as usize] != cur {
-            cur = self.parent[cur as usize];
-        }
-        let root = cur;
+        let root = self.find_const(id).0;
         let mut walk = id.0;
         while self.parent[walk as usize] != root {
             let next = self.parent[walk as usize];
@@ -1285,6 +1259,37 @@ impl MirEGraph {
             cur = self.parent[cur as usize];
         }
         EClassId(cur)
+    }
+
+    fn push_bin_const_union(
+        &mut self,
+        out: &mut Vec<(EClassId, ENode)>,
+        cid: EClassId,
+        op: MirBinOp,
+        lhs: EClassId,
+        rhs_const: u64,
+    ) {
+        if let Some(c_id) = self.add(ENode::Const(rhs_const)) {
+            out.push((cid, ENode::Bin(op, lhs, c_id)));
+        }
+    }
+
+    fn collect_involution_unions(
+        &self,
+        cid: EClassId,
+        inner_cid: EClassId,
+        extract: impl Fn(ENode) -> Option<(EClassId, EClassId, u64)>,
+        direct_unions: &mut Vec<(EClassId, EClassId)>,
+    ) {
+        if let Some(inner_nodes) = self.classes.get(&inner_cid) {
+            for &inner in inner_nodes {
+                if let Some((x, const_ec, expected)) = extract(inner) {
+                    if self.const_of(const_ec) == Some(expected) {
+                        direct_unions.push((cid, x));
+                    }
+                }
+            }
+        }
     }
 
     fn canonicalize(&mut self, node: ENode) -> ENode {
@@ -1499,31 +1504,37 @@ impl MirEGraph {
                                         direct_unions.push((*cid, ra));
                                     }
                                     MirBinOp::Mul if vb >= 2 && vb.is_power_of_two() => {
-                                        let sh = vb.trailing_zeros() as u64;
-                                        if let Some(sh_id) = self.add(ENode::Const(sh)) {
-                                            to_add_and_union
-                                                .push((*cid, ENode::Bin(MirBinOp::Shl, ra, sh_id)));
-                                        }
+                                        self.push_bin_const_union(
+                                            &mut to_add_and_union,
+                                            *cid,
+                                            MirBinOp::Shl,
+                                            ra,
+                                            vb.trailing_zeros() as u64,
+                                        );
                                     }
                                     MirBinOp::Udiv if vb == 1 => {
                                         direct_unions.push((*cid, ra));
                                     }
                                     MirBinOp::Udiv if vb >= 2 && vb.is_power_of_two() => {
-                                        let sh = vb.trailing_zeros() as u64;
-                                        if let Some(sh_id) = self.add(ENode::Const(sh)) {
-                                            to_add_and_union
-                                                .push((*cid, ENode::Bin(MirBinOp::Shr, ra, sh_id)));
-                                        }
+                                        self.push_bin_const_union(
+                                            &mut to_add_and_union,
+                                            *cid,
+                                            MirBinOp::Shr,
+                                            ra,
+                                            vb.trailing_zeros() as u64,
+                                        );
                                     }
                                     MirBinOp::Urem if vb == 1 => {
                                         to_add_and_union.push((*cid, ENode::Const(0)));
                                     }
                                     MirBinOp::Urem if vb >= 2 && vb.is_power_of_two() => {
-                                        let mask = vb - 1;
-                                        if let Some(m_id) = self.add(ENode::Const(mask)) {
-                                            to_add_and_union
-                                                .push((*cid, ENode::Bin(MirBinOp::Band, ra, m_id)));
-                                        }
+                                        self.push_bin_const_union(
+                                            &mut to_add_and_union,
+                                            *cid,
+                                            MirBinOp::Band,
+                                            ra,
+                                            vb - 1,
+                                        );
                                     }
                                     MirBinOp::Shl | MirBinOp::Shr | MirBinOp::Rol
                                         if (vb & 63) == 0 =>
@@ -1532,15 +1543,17 @@ impl MirEGraph {
                                     }
                                     // Double bitwise negation via `Bxor(Bxor(x, !0), !0) -> x`.
                                     MirBinOp::Bxor if vb == u64::MAX => {
-                                        if let Some(inner_nodes) = self.classes.get(&ra) {
-                                            for &inner in inner_nodes {
-                                                if let ENode::Bin(MirBinOp::Bxor, x, m) = inner {
-                                                    if self.const_of(m) == Some(u64::MAX) {
-                                                        direct_unions.push((*cid, x));
-                                                    }
+                                        self.collect_involution_unions(
+                                            *cid,
+                                            ra,
+                                            |inner| match inner {
+                                                ENode::Bin(MirBinOp::Bxor, x, m) => {
+                                                    Some((x, m, u64::MAX))
                                                 }
-                                            }
-                                        }
+                                                _ => None,
+                                            },
+                                            &mut direct_unions,
+                                        );
                                     }
                                     _ => {}
                                 }
@@ -1548,15 +1561,15 @@ impl MirEGraph {
 
                             // 4. Double arithmetic negation via `Sub(0, Sub(0, x)) -> x`.
                             if op == MirBinOp::Sub && ca == Some(0) {
-                                if let Some(inner_nodes) = self.classes.get(&rb) {
-                                    for &inner in inner_nodes {
-                                        if let ENode::Bin(MirBinOp::Sub, z, x) = inner {
-                                            if self.const_of(z) == Some(0) {
-                                                direct_unions.push((*cid, x));
-                                            }
-                                        }
-                                    }
-                                }
+                                self.collect_involution_unions(
+                                    *cid,
+                                    rb,
+                                    |inner| match inner {
+                                        ENode::Bin(MirBinOp::Sub, z, x) => Some((x, z, 0)),
+                                        _ => None,
+                                    },
+                                    &mut direct_unions,
+                                );
                             }
                         }
                     }
@@ -1756,12 +1769,8 @@ fn all_in_loop_uses_dominated(
     let mut uses = Vec::new();
     // Never allow reads of `dst` in `header_block`.
     let hdr = &func.blocks[lp.header_block.index()];
-    for inst in &hdr.insts {
-        uses.clear();
-        inst.uses(&mut uses);
-        if uses.contains(&dst) {
-            return false;
-        }
+    if insts_use_vreg(&hdr.insts, dst, &mut uses) {
+        return false;
     }
     uses.clear();
     hdr.terminator.uses(&mut uses);
@@ -1772,23 +1781,11 @@ fn all_in_loop_uses_dominated(
     for &bb in &lp.body_blocks {
         let blk = &func.blocks[bb.index()];
         if bb == def_blk {
-            for inst in &blk.insts[..def_inst_idx] {
-                uses.clear();
-                inst.uses(&mut uses);
-                if uses.contains(&dst) {
-                    return false;
-                }
+            if insts_use_vreg(&blk.insts[..def_inst_idx], dst, &mut uses) {
+                return false;
             }
         } else {
-            let mut used_in_bb = false;
-            for inst in &blk.insts {
-                uses.clear();
-                inst.uses(&mut uses);
-                if uses.contains(&dst) {
-                    used_in_bb = true;
-                    break;
-                }
-            }
+            let mut used_in_bb = insts_use_vreg(&blk.insts, dst, &mut uses);
             if !used_in_bb {
                 uses.clear();
                 blk.terminator.uses(&mut uses);
@@ -1802,6 +1799,107 @@ fn all_in_loop_uses_dominated(
         }
     }
     true
+}
+
+fn insts_use_vreg(insts: &[MirInst], target: VReg, uses: &mut Vec<VReg>) -> bool {
+    for inst in insts {
+        uses.clear();
+        inst.uses(uses);
+        if uses.contains(&target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_loop_must_dom_targets(
+    func: &MirFunc,
+    lp: &MirLoopMeta,
+    loop_blocks: &BTreeSet<BlockId>,
+) -> Vec<BlockId> {
+    let mut targets = vec![lp.latch_block];
+    for &bb in &lp.body_blocks {
+        let term = &func.blocks[bb.index()].terminator;
+        let exits_or_back = matches!(
+            term,
+            MirTerminator::Return { .. } | MirTerminator::Trap { .. }
+        ) || term
+            .successors()
+            .iter()
+            .any(|s| !loop_blocks.contains(s) || *s == lp.header_block);
+        if exits_or_back && !targets.contains(&bb) {
+            targets.push(bb);
+        }
+    }
+    targets
+}
+
+fn is_pure_hoistable_at(
+    inst: &MirInst,
+    preheader: BlockId,
+    const_sites: &BTreeMap<VReg, (BlockId, u32, u64)>,
+    dom: &GuardDominanceMap,
+) -> bool {
+    match inst {
+        MirInst::Const { .. } | MirInst::Copy { .. } | MirInst::UnaryOp { .. } => true,
+        MirInst::BinOp { op, rhs, .. } => {
+            op.is_total_pure()
+                || const_sites
+                    .get(rhs)
+                    .is_some_and(|&(db, _, v)| v != 0 && dom.dominates(db, preheader))
+        }
+        MirInst::Nop
+        | MirInst::Load { .. }
+        | MirInst::Store { .. }
+        | MirInst::BoundsCheck { .. }
+        | MirInst::Call { .. } => false,
+    }
+}
+
+fn resolve_copy(v: VReg, aliases: &BTreeMap<VReg, VReg>) -> VReg {
+    let mut cur = v;
+    let mut guard = 0usize;
+    while let Some(&next) = aliases.get(&cur) {
+        if next == cur || guard > 32 {
+            break;
+        }
+        cur = next;
+        guard += 1;
+    }
+    cur
+}
+
+fn copy_or_nop(dst: VReg, src: VReg) -> MirInst {
+    if src == dst {
+        MirInst::Nop
+    } else {
+        MirInst::Copy { dst, src }
+    }
+}
+
+fn build_strength_reduce_replacement(
+    func: &mut MirFunc,
+    dst: VReg,
+    lhs: VReg,
+    imm: u64,
+    op: MirBinOp,
+    rule: SuperoptRewriteRule,
+    ec: EClassId,
+) -> Result<(Vec<MirInst>, SuperoptRewriteRule, Option<u32>), SharedRaError> {
+    let k_vreg = alloc_fresh_vreg(func)?;
+    Ok((
+        vec![
+            MirInst::Const { dst: k_vreg, imm },
+            MirInst::BinOp {
+                op,
+                dst,
+                lhs,
+                rhs: k_vreg,
+            },
+        ],
+        rule,
+        Some(ec.0),
+    ))
 }
 
 /// Hoist strictly pure, non-trapping, loop-invariant instructions out of structured `ForLoop`
@@ -1874,20 +1972,7 @@ fn run_licm(
         // Collect all targets inside `lp.body_blocks` that every hoisted block MUST dominate:
         // `lp.latch_block`, any block with a back-edge to `lp.header_block`, and any block
         // that exits the loop (`BreakIf` / `Return` / `Trap`).
-        let mut must_dom_targets: Vec<BlockId> = vec![lp.latch_block];
-        for &bb in &lp.body_blocks {
-            let term = &func.blocks[bb.index()].terminator;
-            let exits_or_back = matches!(
-                term,
-                MirTerminator::Return { .. } | MirTerminator::Trap { .. }
-            ) || term
-                .successors()
-                .iter()
-                .any(|s| !loop_blocks.contains(s) || *s == lp.header_block);
-            if exits_or_back && !must_dom_targets.contains(&bb) {
-                must_dom_targets.push(bb);
-            }
-        }
+        let must_dom_targets = collect_loop_must_dom_targets(func, lp, &loop_blocks);
 
         let liveness = analyze_liveness(func);
         let non_body_hdr_succs: Vec<BlockId> = func.blocks[lp.header_block.index()]
@@ -1947,23 +2032,7 @@ fn run_licm(
                         continue;
                     }
                     // Must be strictly pure and non-trapping at `preheader`.
-                    let is_pure_hoistable = match &inst {
-                        MirInst::Const { .. } | MirInst::Copy { .. } | MirInst::UnaryOp { .. } => {
-                            true
-                        }
-                        MirInst::BinOp { op, rhs, .. } => {
-                            op.is_total_pure()
-                                || const_sites.get(rhs).is_some_and(|&(db, _, v)| {
-                                    v != 0 && dom_map.dominates(db, preheader)
-                                })
-                        }
-                        MirInst::Nop
-                        | MirInst::Load { .. }
-                        | MirInst::Store { .. }
-                        | MirInst::BoundsCheck { .. }
-                        | MirInst::Call { .. } => false,
-                    };
-                    if !is_pure_hoistable {
+                    if !is_pure_hoistable_at(&inst, preheader, &const_sites, &dom_map) {
                         continue;
                     }
                     let mut uses = Vec::new();
@@ -2186,20 +2255,6 @@ fn run_egraph_block_superopt(
         let mut copy_alias: BTreeMap<VReg, VReg> = BTreeMap::new();
 
         for (idx, inst) in orig_insts.iter().enumerate() {
-            // Apply intra-block copy propagation to operand reads first.
-            let resolve_copy = |v: VReg, aliases: &BTreeMap<VReg, VReg>| -> VReg {
-                let mut cur = v;
-                let mut guard = 0usize;
-                while let Some(&next) = aliases.get(&cur) {
-                    if next == cur || guard > 32 {
-                        break;
-                    }
-                    cur = next;
-                    guard += 1;
-                }
-                cur
-            };
-
             let before_summary = summarize_inst(inst);
             let mut emitted_replacement: Option<(Vec<MirInst>, SuperoptRewriteRule, Option<u32>)> =
                 None;
@@ -2271,11 +2326,7 @@ fn run_egraph_block_superopt(
                             } else {
                                 SuperoptRewriteRule::CopyPropagation
                             };
-                            let rep_inst = if src_v == dst {
-                                MirInst::Nop
-                            } else {
-                                MirInst::Copy { dst, src: src_v }
-                            };
+                            let rep_inst = copy_or_nop(dst, src_v);
                             emitted_replacement = Some((vec![rep_inst], rule, Some(ec.0)));
                         }
                         // Priority 3: Strength reduction (`mul pow2 -> shl`, `udiv pow2 -> shr`, `urem pow2 -> band`)!
@@ -2290,65 +2341,41 @@ fn run_egraph_block_superopt(
                                 None
                             };
                             if let Some((var_v, sh)) = pow2_pair {
-                                let sh_vreg = alloc_fresh_vreg(func)?;
-                                emitted_replacement = Some((
-                                    vec![
-                                        MirInst::Const {
-                                            dst: sh_vreg,
-                                            imm: u64::from(sh),
-                                        },
-                                        MirInst::BinOp {
-                                            op: MirBinOp::Shl,
-                                            dst,
-                                            lhs: var_v,
-                                            rhs: sh_vreg,
-                                        },
-                                    ],
+                                emitted_replacement = Some(build_strength_reduce_replacement(
+                                    func,
+                                    dst,
+                                    var_v,
+                                    u64::from(sh),
+                                    MirBinOp::Shl,
                                     SuperoptRewriteRule::StrengthReduceMulPow2 { shift: sh },
-                                    Some(ec.0),
-                                ));
+                                    ec,
+                                )?);
                             }
                         } else if op == MirBinOp::Udiv {
                             if let Some(v) = c_r.filter(|&c| c >= 2 && c.is_power_of_two()) {
                                 let sh = v.trailing_zeros() as u8;
-                                let sh_vreg = alloc_fresh_vreg(func)?;
-                                emitted_replacement = Some((
-                                    vec![
-                                        MirInst::Const {
-                                            dst: sh_vreg,
-                                            imm: u64::from(sh),
-                                        },
-                                        MirInst::BinOp {
-                                            op: MirBinOp::Shr,
-                                            dst,
-                                            lhs: lhs_p,
-                                            rhs: sh_vreg,
-                                        },
-                                    ],
+                                emitted_replacement = Some(build_strength_reduce_replacement(
+                                    func,
+                                    dst,
+                                    lhs_p,
+                                    u64::from(sh),
+                                    MirBinOp::Shr,
                                     SuperoptRewriteRule::StrengthReduceUdivPow2 { shift: sh },
-                                    Some(ec.0),
-                                ));
+                                    ec,
+                                )?);
                             }
                         } else if op == MirBinOp::Urem {
                             if let Some(v) = c_r.filter(|&c| c >= 2 && c.is_power_of_two()) {
                                 let mask = v - 1;
-                                let mask_vreg = alloc_fresh_vreg(func)?;
-                                emitted_replacement = Some((
-                                    vec![
-                                        MirInst::Const {
-                                            dst: mask_vreg,
-                                            imm: mask,
-                                        },
-                                        MirInst::BinOp {
-                                            op: MirBinOp::Band,
-                                            dst,
-                                            lhs: lhs_p,
-                                            rhs: mask_vreg,
-                                        },
-                                    ],
+                                emitted_replacement = Some(build_strength_reduce_replacement(
+                                    func,
+                                    dst,
+                                    lhs_p,
+                                    mask,
+                                    MirBinOp::Band,
                                     SuperoptRewriteRule::StrengthReduceUremPow2 { mask },
-                                    Some(ec.0),
-                                ));
+                                    ec,
+                                )?);
                             }
                         }
                     }
@@ -2369,11 +2396,7 @@ fn run_egraph_block_superopt(
                                 MirUnaryOp::Bswap64 => SuperoptRewriteRule::AlgDoubleBswap64,
                                 MirUnaryOp::Bswap32 => SuperoptRewriteRule::CopyPropagation,
                             };
-                            let rep_inst = if live_src == dst {
-                                MirInst::Nop
-                            } else {
-                                MirInst::Copy { dst, src: live_src }
-                            };
+                            let rep_inst = copy_or_nop(dst, live_src);
                             emitted_replacement = Some((vec![rep_inst], rule, Some(ec.0)));
                         }
                     }
@@ -2549,18 +2572,7 @@ fn run_egraph_block_superopt(
         }
 
         // Propagate block-end copy aliases into the block's terminator uses.
-        let resolve_term = |v: VReg| -> VReg {
-            let mut cur = v;
-            let mut guard = 0usize;
-            while let Some(&next) = copy_alias.get(&cur) {
-                if next == cur || guard > 32 {
-                    break;
-                }
-                cur = next;
-                guard += 1;
-            }
-            cur
-        };
+        let resolve_term = |v: VReg| -> VReg { resolve_copy(v, &copy_alias) };
         match &mut func.blocks[bid.index()].terminator {
             MirTerminator::Jump(edge) => {
                 for a in &mut edge.args {
