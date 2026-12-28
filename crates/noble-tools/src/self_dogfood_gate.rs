@@ -546,13 +546,12 @@ pub fn strip_lean_comments(source: &str) -> String {
         }
         if in_str {
             out.push(b);
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
+            (esc, in_str) = match (esc, b) {
+                (true, _) => (false, true),
+                (false, b'\\') => (true, true),
+                (false, b'"') => (false, false),
+                (false, _) => (false, true),
+            };
             i = i.saturating_add(1);
             continue;
         }

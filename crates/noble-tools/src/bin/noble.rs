@@ -188,7 +188,13 @@ const fn npkg_elf_kind_upper(kind: NpkgElfKind) -> &'static str {
 }
 
 fn strip_nssa_line_comment(line: &str) -> &str {
-    line.split_once("//").map_or(line, |(code, _)| code)
+    line.split("//").next().unwrap_or(line)
+}
+
+fn run_workflow_subcmd(
+    res: Result<(), noble_tools::workflow_cli::WorkflowError>,
+) -> Result<u8, CliError> {
+    res.map(|()| 0).map_err(map_workflow_err)
 }
 
 fn ensure_cli_ok(
@@ -587,15 +593,11 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
             noble_tools::view::run_view_cli(rest).map_err(map_view_err)?;
             Ok(0)
         }
-        "inspect" => {
-            noble_tools::workflow_cli::cmd_workflow_inspect(rest).map_err(map_workflow_err)?;
-            Ok(0)
-        }
-        "run" => {
-            noble_tools::workflow_cli::cmd_workflow_run(rest, explicit_bin_dir.as_deref())
-                .map_err(map_workflow_err)?;
-            Ok(0)
-        }
+        "inspect" => run_workflow_subcmd(noble_tools::workflow_cli::cmd_workflow_inspect(rest)),
+        "run" => run_workflow_subcmd(noble_tools::workflow_cli::cmd_workflow_run(
+            rest,
+            explicit_bin_dir.as_deref(),
+        )),
         "ouroboros" => {
             cmd_ouroboros(rest)?;
             Ok(0)
@@ -613,11 +615,12 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
         ),
         "verify" => {
             if should_passthrough_verify(rest) {
-                cmd_dispatch_verify(explicit_bin_dir.as_deref(), rest)
+                cmd_dispatch_routed(SiblingRouteMode::Verify, explicit_bin_dir.as_deref(), rest)
             } else {
-                noble_tools::workflow_cli::cmd_workflow_verify(rest, explicit_bin_dir.as_deref())
-                    .map_err(map_workflow_err)?;
-                Ok(0)
+                run_workflow_subcmd(noble_tools::workflow_cli::cmd_workflow_verify(
+                    rest,
+                    explicit_bin_dir.as_deref(),
+                ))
             }
         }
         "pack" => dispatch_or_workflow(
@@ -653,7 +656,7 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
                 Ok(0)
             }
         }
-        "prove" => cmd_dispatch_prove(explicit_bin_dir.as_deref(), rest),
+        "prove" => cmd_dispatch_routed(SiblingRouteMode::Prove, explicit_bin_dir.as_deref(), rest),
         "publish" => cmd_dispatch(
             SiblingBinary::NobleIrohStore,
             &[],
@@ -2191,14 +2194,9 @@ struct ValidatedManifestV2 {
     symbol_offsets: BTreeMap<String, u32>,
 }
 
-fn is_lower_hex64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn decode_canonical_lower_hex32(hex: &str, label: &str) -> Result<[u8; 32], CliError> {
-    ensure_cli_ok(is_lower_hex64(hex), "E_NPKG_PINNED_SPEC_INVALID", || {
-        format!("{label} must be 64 lowercase hex characters")
-    })?;
+    noble_tools::evidence_transport::assert_hex32(hex, label)
+        .map_err(|msg| CliError::fail("E_NPKG_PINNED_SPEC_INVALID", msg))?;
     decode_hex32_strict(hex).map_err(|e| {
         CliError::fail(
             "E_NPKG_PINNED_SPEC_INVALID",
@@ -2514,16 +2512,17 @@ fn parse_flag_value(
     idx: &mut usize,
     flag: &str,
 ) -> Result<Option<String>, CliError> {
-    let cur = args[*idx].as_str();
-    if cur == flag {
+    let Some(rest) = args[*idx].strip_prefix(flag) else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
         let val = args
             .get(*idx + 1)
             .ok_or_else(|| CliError::usage(format!("{flag} requires a value")))?;
         *idx += 2;
         return Ok(Some(val.clone()));
     }
-    let eq_prefix = format!("{flag}=");
-    if let Some(val) = cur.strip_prefix(&eq_prefix) {
+    if let Some(val) = rest.strip_prefix('=') {
         ensure_cli_usage(!val.is_empty(), || {
             format!("{flag}= requires a non-empty value")
         })?;
@@ -3873,10 +3872,31 @@ fn dispatch_routed_sibling(
     cmd_dispatch(binary, &[], bin_dir_override.as_deref(), &rest[skip..])
 }
 
-fn cmd_dispatch_verify(explicit_bin_dir: Option<&Path>, args: &[String]) -> Result<u8, CliError> {
-    dispatch_routed_sibling(explicit_bin_dir, args, |first| match first {
-        Some("pcc" | "--pcc") => (SiblingBinary::NoblePcc, 1),
-        _ => (SiblingBinary::NobleWitnessCheck, 0),
+#[derive(Clone, Copy)]
+enum SiblingRouteMode {
+    Verify,
+    Prove,
+}
+
+fn cmd_dispatch_routed(
+    mode: SiblingRouteMode,
+    explicit_bin_dir: Option<&Path>,
+    args: &[String],
+) -> Result<u8, CliError> {
+    dispatch_routed_sibling(explicit_bin_dir, args, |first| match (mode, first) {
+        (SiblingRouteMode::Verify, Some("pcc" | "--pcc")) => (SiblingBinary::NoblePcc, 1),
+        (SiblingRouteMode::Verify, _) => (SiblingBinary::NobleWitnessCheck, 0),
+        (SiblingRouteMode::Prove, Some("witness" | "--witness")) => {
+            (SiblingBinary::NobleWitnessCheck, 1)
+        }
+        (
+            SiblingRouteMode::Prove,
+            Some(
+                "verify-option-b-export" | "verify-lms-manifest" | "verify-receipt" | "verify-npkg",
+            ),
+        ) => (SiblingBinary::NobleWitnessCheck, 0),
+        (SiblingRouteMode::Prove, Some("pcc" | "--pcc")) => (SiblingBinary::NoblePcc, 1),
+        (SiblingRouteMode::Prove, _) => (SiblingBinary::NoblePcc, 0),
     })
 }
 
@@ -3902,21 +3922,20 @@ fn extract_leading_bin_dir<'a>(
 }
 
 fn is_executable_regular_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    fs::metadata(path).ok().is_some_and(|meta| {
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            (meta.permissions().mode() & 0o111) != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
 }
 
 fn resolve_sibling_binary(
@@ -3938,22 +3957,19 @@ fn resolve_sibling_binary(
         ));
     }
 
-    if let Ok(exe) = env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let candidate = parent.join(name);
-            if is_executable_regular_file(&candidate) {
-                return Ok(candidate);
-            }
-        }
-    }
-
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            let candidate = dir.join(name);
-            if is_executable_regular_file(&candidate) {
-                return Ok(candidate);
-            }
-        }
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let path_dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Some(found) = exe_dir
+        .into_iter()
+        .chain(path_dirs)
+        .map(|dir| dir.join(name))
+        .find(|cand| is_executable_regular_file(cand))
+    {
+        return Ok(found);
     }
 
     Err(CliError::fail(
@@ -4340,10 +4356,9 @@ impl NssaStaticChecker {
             ));
         };
         let expect_len = |want: usize, expected_msg: &str| -> Result<(), CliError> {
-            if tokens.len() != want {
-                return Err(nssa_check_err("E_SW_PARSE", line, col, expected_msg));
-            }
-            Ok(())
+            ensure_nssa_check_ok(tokens.len() == want, "E_SW_PARSE", line, col, || {
+                expected_msg.to_string()
+            })
         };
         let parse_lt_2p62 = |tok: &str, label: &str| -> Result<(), CliError> {
             let n = nssa_parse_u64(tok, line, col)?;
@@ -4397,14 +4412,9 @@ impl NssaStaticChecker {
                 let a = nssa_parse_arg_idx(tokens[1], line, col)?;
                 let lo = nssa_parse_u64(tokens[2], line, col)?;
                 let hi = nssa_parse_u64(tokens[3], line, col)?;
-                if lo > hi {
-                    return Err(nssa_check_err(
-                        "E_SW_PARSE",
-                        line,
-                        col,
-                        format!("arg_bounds lo ({lo}) > hi ({hi})"),
-                    ));
-                }
+                ensure_nssa_check_ok(lo <= hi, "E_SW_PARSE", line, col, || {
+                    format!("arg_bounds lo ({lo}) > hi ({hi})")
+                })?;
                 bounded_arg_indices.insert(a);
             }
             "has_world_token" => {
@@ -4622,14 +4632,13 @@ impl NssaStaticChecker {
                     Self::parse_close_brace(mode, &line, after_brace.trim(), line_no, col_no)?;
                 return Ok((saw_ret, close));
             }
-            if is_top_level && saw_ret {
-                return Err(nssa_check_err(
-                    "E_SW_UNREACHABLE_AFTER_RET",
-                    line_no,
-                    col_no,
-                    format!("statement `{line}` after terminal `ret` is unreachable"),
-                ));
-            }
+            ensure_nssa_check_ok(
+                !(is_top_level && saw_ret),
+                "E_SW_UNREACHABLE_AFTER_RET",
+                line_no,
+                col_no,
+                || format!("statement `{line}` after terminal `ret` is unreachable"),
+            )?;
             self.stmt_count = self.stmt_count.saturating_add(1);
 
             if let Some(rest) = line.strip_prefix("for ") {
@@ -5208,9 +5217,13 @@ fn nssa_parse_buf_op_parts<'a>(
         ));
     }
     let parts: Vec<&str> = ops.split(',').collect();
-    if parts.len() != expected_arity {
-        return Err(nssa_check_err("E_SW_PARSE", line, col, arity_msg));
-    }
+    ensure_nssa_check_ok(
+        parts.len() == expected_arity,
+        "E_SW_PARSE",
+        line,
+        col,
+        || arity_msg.to_string(),
+    )?;
     Ok(parts)
 }
 
@@ -5461,8 +5474,14 @@ impl<'a> CliFlagTarget<'a> {
         Self::UniqueString { expected, slot }
     }
 
-    fn u64_arg(expected: &'static str, slot: &'a mut Option<u64>) -> Self {
-        Self::UniqueU64 { expected, slot }
+    fn expected_hint(&self) -> Option<&'static str> {
+        match self {
+            Self::Bool(_) => None,
+            Self::UniquePath { expected, slot: _ }
+            | Self::UniqueString { expected, slot: _ }
+            | Self::UniqueU64 { expected, slot: _ }
+            | Self::Custom { expected, apply: _ } => Some(expected),
+        }
     }
 
     fn custom(
@@ -5538,45 +5557,35 @@ fn parse_cli_flags(
 
         let mut handled = false;
         for (flag, target) in &mut flags {
-            match target {
-                CliFlagTarget::Bool(dst) => {
-                    if cur == *flag {
-                        **dst = true;
-                        i += 1;
-                        handled = true;
-                        break;
+            if let Some(expected) = target.expected_hint() {
+                if let Some((val, is_eq)) = match_value_flag(args, &mut i, flag, expected)? {
+                    match target {
+                        CliFlagTarget::Bool(_) => {}
+                        CliFlagTarget::UniquePath { expected: _, slot } => {
+                            set_unique_path(slot, flag, val, cmd_name)?;
+                        }
+                        CliFlagTarget::UniqueString { expected: _, slot } => {
+                            set_unique_string(slot, flag, val, cmd_name)?;
+                        }
+                        CliFlagTarget::UniqueU64 { expected: _, slot } => {
+                            ensure_cli_usage(slot.is_none(), || {
+                                format!("duplicate {flag} argument for `{cmd_name}`")
+                            })?;
+                            **slot = Some(parse_u64_cli_arg(flag, val)?);
+                        }
+                        CliFlagTarget::Custom { expected: _, apply } => {
+                            apply(val, is_eq)?;
+                        }
                     }
+                    handled = true;
+                    break;
                 }
-                CliFlagTarget::UniquePath { expected, slot } => {
-                    if let Some((val, _)) = match_value_flag(args, &mut i, flag, expected)? {
-                        set_unique_path(slot, flag, val, cmd_name)?;
-                        handled = true;
-                        break;
-                    }
-                }
-                CliFlagTarget::UniqueString { expected, slot } => {
-                    if let Some((val, _)) = match_value_flag(args, &mut i, flag, expected)? {
-                        set_unique_string(slot, flag, val, cmd_name)?;
-                        handled = true;
-                        break;
-                    }
-                }
-                CliFlagTarget::UniqueU64 { expected, slot } => {
-                    if let Some((val, _)) = match_value_flag(args, &mut i, flag, expected)? {
-                        ensure_cli_usage(slot.is_none(), || {
-                            format!("duplicate {flag} argument for `{cmd_name}`")
-                        })?;
-                        **slot = Some(parse_u64_cli_arg(flag, val)?);
-                        handled = true;
-                        break;
-                    }
-                }
-                CliFlagTarget::Custom { expected, apply } => {
-                    if let Some((val, is_eq)) = match_value_flag(args, &mut i, flag, expected)? {
-                        apply(val, is_eq)?;
-                        handled = true;
-                        break;
-                    }
+            } else if let CliFlagTarget::Bool(dst) = target {
+                if cur == *flag {
+                    **dst = true;
+                    i += 1;
+                    handled = true;
+                    break;
                 }
             }
         }
@@ -7380,20 +7389,14 @@ fn resolve_repo_root_for_gate(explicit: Option<&Path>) -> Result<PathBuf, CliErr
     }
     let cwd = env::current_dir()
         .map_err(|e| CliError::fail("E_DOGFOOD_REPO_ROOT", format!("failed reading cwd: {e}")))?;
-    let mut cur = cwd.as_path();
-    loop {
-        if cur
-            .join("kernels/dogfood/noble_hygiene_scan.nssa")
-            .is_file()
-            && cur.join("tools/noble-spec-dossier/dossiers").is_dir()
-        {
-            return Ok(cur.to_path_buf());
-        }
-        match cur.parent() {
-            Some(p) => cur = p,
-            None => return Ok(cwd),
-        }
-    }
+    Ok(cwd
+        .ancestors()
+        .find(|dir| {
+            dir.join("kernels/dogfood/noble_hygiene_scan.nssa")
+                .is_file()
+                && dir.join("tools/noble-spec-dossier/dossiers").is_dir()
+        })
+        .map_or_else(|| cwd.clone(), Path::to_path_buf))
 }
 
 fn cmd_dogfood_gate(args: &[String]) -> Result<u8, CliError> {
@@ -7896,17 +7899,6 @@ fn cmd_valence_export(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-fn cmd_dispatch_prove(explicit_bin_dir: Option<&Path>, args: &[String]) -> Result<u8, CliError> {
-    dispatch_routed_sibling(explicit_bin_dir, args, |first| match first {
-        Some("witness" | "--witness") => (SiblingBinary::NobleWitnessCheck, 1),
-        Some(
-            "verify-option-b-export" | "verify-lms-manifest" | "verify-receipt" | "verify-npkg",
-        ) => (SiblingBinary::NobleWitnessCheck, 0),
-        Some("pcc" | "--pcc") => (SiblingBinary::NoblePcc, 1),
-        _ => (SiblingBinary::NoblePcc, 0),
-    })
-}
-
 fn load_ouroboros_kernels_for_cli(
     explicit_repo_root: Option<&Path>,
 ) -> Result<(BTreeMap<String, Vec<u8>>, usize), CliError> {
@@ -8033,11 +8025,9 @@ fn verify_bao_stream_roundtrip(bytes: &[u8]) -> Result<Vec<u8>, CliError> {
 }
 
 fn validate_ouroboros_hex64(hex_str: &str) -> Result<(), CliError> {
-    ensure_cli_ok(
-        is_lower_hex64(hex_str),
-        "E_OUROBOROS_MANIFEST_TAMPERED",
-        || format!("invalid CAS blob digest `{hex_str}`"),
-    )
+    noble_tools::evidence_transport::assert_hex32(hex_str, "CAS blob digest")
+        .map(|_| ())
+        .map_err(|msg| CliError::fail("E_OUROBOROS_MANIFEST_TAMPERED", msg))
 }
 
 fn emit_json_or_text(
@@ -8199,17 +8189,16 @@ fn cmd_ouroboros(args: &[String]) -> Result<(), CliError> {
                 "root_merkle_blake3": encode_hex(bundle.snapshot.root_merkle_blake3()),
                 "receipt_blake3": encode_hex(bundle.receipt.receipt_blake3()),
             });
-            emit_json_or_text(format, &payload, || {
-                format!(
-                    "NOBLE OUROBOROS BOOTSTRAP: dir={} nodes={} blobs={} step_reduction=-{} parent_reproofs={} receipt_blake3={}",
-                    dir.display(),
-                    bundle.snapshot.node_count(),
-                    bundle.cas_blobs.len(),
-                    bundle.hotswap.step_reduction(),
-                    bundle.snapshot.parent_reproofs_required(),
-                    encode_hex(bundle.receipt.receipt_blake3()),
-                )
-            })
+            let summary_line = format!(
+                "NOBLE OUROBOROS BOOTSTRAP: dir={} nodes={} blobs={} step_reduction=-{} parent_reproofs={} receipt_blake3={}",
+                dir.display(),
+                bundle.snapshot.node_count(),
+                bundle.cas_blobs.len(),
+                bundle.hotswap.step_reduction(),
+                bundle.snapshot.parent_reproofs_required(),
+                encode_hex(bundle.receipt.receipt_blake3()),
+            );
+            emit_json_or_text(format, &payload, || summary_line)
         }
         "verify" => {
             let dir = store_dir.ok_or_else(|| {
@@ -8286,15 +8275,14 @@ fn cmd_ouroboros(args: &[String]) -> Result<(), CliError> {
                 "four_way_parity": verified.receipt.four_way_parity(),
                 "receipt_blake3": encode_hex(verified.receipt.receipt_blake3()),
             });
-            emit_json_or_text(format, &payload, || {
-                format!(
-                    "NOBLE OUROBOROS VERIFY: PASS dir={} nodes={} four_way_parity={} receipt_blake3={}",
-                    dir.display(),
-                    verified.snapshot.node_count(),
-                    verified.receipt.four_way_parity(),
-                    encode_hex(verified.receipt.receipt_blake3()),
-                )
-            })
+            let summary_line = format!(
+                "NOBLE OUROBOROS VERIFY: PASS dir={} nodes={} four_way_parity={} receipt_blake3={}",
+                dir.display(),
+                verified.snapshot.node_count(),
+                verified.receipt.four_way_parity(),
+                encode_hex(verified.receipt.receipt_blake3()),
+            );
+            emit_json_or_text(format, &payload, || summary_line)
         }
         other => Err(CliError::usage(format!(
             "unknown `noble ouroboros` subcommand `{other}` (expected `bootstrap`, `verify`, or `status`)"
@@ -8356,17 +8344,15 @@ fn parse_u64_cli_arg(flag: &str, raw: &str) -> Result<u64, CliError> {
     ensure_cli_usage(!trimmed.is_empty(), || {
         format!("{flag} requires a u64 value")
     })?;
-    if let Some(hex) = trimmed
+    let (digits, radix, kind) = match trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
     {
-        u64::from_str_radix(hex, 16)
-            .map_err(|e| CliError::usage(format!("invalid hex u64 for {flag} (`{trimmed}`): {e}")))
-    } else {
-        trimmed
-            .parse::<u64>()
-            .map_err(|e| CliError::usage(format!("invalid u64 for {flag} (`{trimmed}`): {e}")))
-    }
+        Some(hex) => (hex, 16, "hex u64"),
+        None => (trimmed, 10, "u64"),
+    };
+    u64::from_str_radix(digits, radix)
+        .map_err(|e| CliError::usage(format!("invalid {kind} for {flag} (`{trimmed}`): {e}")))
 }
 
 fn set_unique_u64_arg(
@@ -8383,23 +8369,13 @@ fn set_unique_u64_arg(
 }
 
 fn reject_symlink_if_exists(path: &Path, label: &str) -> Result<(), CliError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                Err(CliError::fail(
-                    "E_NOBLE_SYMLINK_REJECTED",
-                    format!("refusing symlink for {label} `{}`", path.display()),
-                ))
-            } else {
-                Ok(())
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(CliError::fail(
-            "E_STORE_IO",
-            format!("failed stat for {label} `{}`: {err}", path.display()),
-        )),
-    }
+    noble_tools::rsi_store_loop::reject_symlink_if_exists_tagged(
+        path,
+        label,
+        "E_NOBLE_SYMLINK_REJECTED",
+        "E_STORE_IO",
+    )
+    .map_err(|(code, msg)| CliError::fail(code, msg))
 }
 
 fn unique_ephemeral_tag() -> String {
@@ -8410,43 +8386,13 @@ fn unique_ephemeral_tag() -> String {
 }
 
 fn write_file_atomic_checked(dest: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    reject_symlink_if_exists(dest, "destination file")?;
-    let parent = dest.parent().ok_or_else(|| {
-        CliError::fail(
-            "E_STORE_IO",
-            format!("destination `{}` has no parent directory", dest.display()),
-        )
-    })?;
-    if !parent.as_os_str().is_empty() {
-        reject_symlink_if_exists(parent, "destination parent dir")?;
-        fs::create_dir_all(parent).map_err(|e| {
-            CliError::fail(
-                "E_STORE_IO",
-                format!("failed creating `{}`: {e}", parent.display()),
-            )
-        })?;
-    }
-    let file_name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("blob");
-    let tmp = parent.join(format!(".{file_name}.tmp-{}", unique_ephemeral_tag()));
-    reject_symlink_if_exists(&tmp, "atomic temp file")?;
-    fs::write(&tmp, bytes).map_err(|e| {
-        CliError::fail(
-            "E_STORE_IO",
-            format!("failed writing temp file `{}`: {e}", tmp.display()),
-        )
-    })?;
-    if let Err(e) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(CliError::fail(
-            "E_STORE_IO",
-            format!(
-                "failed atomic rename `{}` -> `{}`: {e}",
-                tmp.display(),
-                dest.display()
-            ),
-        ));
-    }
-    Ok(())
+    noble_tools::rsi_store_loop::write_file_atomic_checked_tagged(
+        dest,
+        bytes,
+        "E_NOBLE_SYMLINK_REJECTED",
+        "E_STORE_IO",
+    )
+    .map_err(|(code, msg)| CliError::fail(code, msg))
 }
 
 fn compute_store_live_identities(
@@ -8492,37 +8438,8 @@ fn store_live_expected_stmt(
 }
 
 fn find_lean_and_export_bins() -> Result<(PathBuf, PathBuf), CliError> {
-    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(val) = env::var_os("NOBLE_LEAN_BIN_DIR") {
-        if !val.is_empty() {
-            candidate_dirs.push(PathBuf::from(val));
-        }
-    }
-    if let Some(val) = env::var_os("NOBLE_TOOLCHAIN_DIR") {
-        if !val.is_empty() {
-            let root = PathBuf::from(val);
-            candidate_dirs.push(root.join("bin"));
-            candidate_dirs.push(root);
-        }
-    }
-    if let Some(path_var) = env::var_os("PATH") {
-        for entry in env::split_paths(&path_var) {
-            if !entry.as_os_str().is_empty() {
-                candidate_dirs.push(entry);
-            }
-        }
-    }
-    for dir in candidate_dirs {
-        let lean = dir.join("lean");
-        let exp = dir.join("leanexport");
-        if lean.is_file() && exp.is_file() {
-            return Ok((lean, exp));
-        }
-    }
-    Err(CliError::fail(
-        "E_STORE_LEAN_TOOLCHAIN_MISSING",
-        "pinned `lean` and `leanexport` not found on NOBLE_LEAN_BIN_DIR, NOBLE_TOOLCHAIN_DIR, or PATH",
-    ))
+    noble_tools::rsi_store_loop::find_lean_and_export_bins()
+        .map_err(|msg| CliError::fail("E_STORE_LEAN_TOOLCHAIN_MISSING", msg))
 }
 
 fn compile_and_export_lean_module(
@@ -8603,51 +8520,8 @@ fn compile_and_export_lean_module(
     })
 }
 
-fn format_flat_u8_list_for_lean(chunk: &[u8]) -> String {
-    let mut s = String::with_capacity(chunk.len().saturating_mul(6).saturating_add(4));
-    s.push('[');
-    for (i, b) in chunk.iter().enumerate() {
-        if i > 0 {
-            s.push_str(", ");
-        }
-        s.push_str(&format!("0x{b:02X}"));
-    }
-    s.push(']');
-    s
-}
-
 fn format_chunked_u8_let_tails_for_lean(bytes: &[u8]) -> String {
-    let chunks: Vec<&[u8]> = bytes.chunks(128).collect();
-    let groups: Vec<&[&[u8]]> = chunks.chunks(16).collect();
-    if groups.len() <= 1 {
-        let joined: Vec<String> = chunks
-            .iter()
-            .map(|c| format_flat_u8_list_for_lean(c))
-            .collect();
-        return format!("[{}]", joined.join(", "));
-    }
-
-    let push_cons_group = |out: &mut String, grp: &[&[u8]], tail: &str| {
-        for c in grp {
-            out.push_str(&format_flat_u8_list_for_lean(c));
-            out.push_str(" :: ");
-        }
-        out.push_str(tail);
-    };
-    let mut out = String::with_capacity(bytes.len().saturating_mul(7).saturating_add(512));
-    for gi in (1..groups.len()).rev() {
-        let tail_ref = if gi + 1 == groups.len() {
-            "([] : List (List UInt8))".to_string()
-        } else {
-            format!("t{}", gi + 1)
-        };
-        out.push_str(&format!("  let t{gi} : List (List UInt8) :=\n    "));
-        push_cons_group(&mut out, groups[gi], &tail_ref);
-        out.push('\n');
-    }
-    out.push_str("  ");
-    push_cons_group(&mut out, groups[0], "t1");
-    out
+    noble_tools::rsi_store_loop::format_chunked_u8_let_tails_for_lean(bytes)
 }
 
 struct StoreLiveLeanBaseState {
@@ -9021,8 +8895,6 @@ fn execute_sealed_x86_64_live(
     expected_code_blake3: &[u8; 32],
     args: [u64; 6],
 ) -> Result<(u64, bool), CliError> {
-    use std::os::unix::fs::PermissionsExt as _;
-
     const EXPECTED_SENTINELS: [u64; 6] = [
         0x1111_2222_3333_4444,
         0x2222_3333_4444_5555,
@@ -9044,28 +8916,14 @@ fn execute_sealed_x86_64_live(
     }
 
     let run_dir = store_dir.join("run");
-    reject_symlink_if_exists(&run_dir, "store run dir")?;
-    fs::create_dir_all(&run_dir).map_err(|e| {
-        CliError::fail(
-            "E_STORE_IO",
-            format!("failed creating `{}`: {e}", run_dir.display()),
-        )
-    })?;
-    let elf_path = run_dir.join(format!(".exec-{}.elf", unique_ephemeral_tag()));
-    reject_symlink_if_exists(&elf_path, "ephemeral exec ELF")?;
-    fs::write(&elf_path, &elf_bytes).map_err(|e| {
-        CliError::fail(
-            "E_STORE_IO",
-            format!("failed writing `{}`: {e}", elf_path.display()),
-        )
-    })?;
-    if let Err(e) = fs::set_permissions(&elf_path, fs::Permissions::from_mode(0o700)) {
-        let _ = fs::remove_file(&elf_path);
-        return Err(CliError::fail(
-            "E_STORE_IO",
-            format!("failed chmod 0700 `{}`: {e}", elf_path.display()),
-        ));
-    }
+    let elf_path = noble_tools::rsi_store_loop::write_ephemeral_exec_elf_tagged(
+        &run_dir,
+        ".exec",
+        &elf_bytes,
+        "E_NOBLE_SYMLINK_REJECTED",
+        "E_STORE_IO",
+    )
+    .map_err(|(code, msg)| CliError::fail(code, msg))?;
 
     let output_res = Command::new(&elf_path).output();
     let _ = fs::remove_file(&elf_path);
@@ -9629,12 +9487,48 @@ fn cmd_store_exec_live(args: &[String]) -> Result<(), CliError> {
                 "--kernel",
                 CliFlagTarget::path("a .nssa file path", &mut kernel_path),
             ),
-            ("--arg0", CliFlagTarget::u64_arg("a u64 argument", a0)),
-            ("--arg1", CliFlagTarget::u64_arg("a u64 argument", a1)),
-            ("--arg2", CliFlagTarget::u64_arg("a u64 argument", a2)),
-            ("--arg3", CliFlagTarget::u64_arg("a u64 argument", a3)),
-            ("--arg4", CliFlagTarget::u64_arg("a u64 argument", a4)),
-            ("--arg5", CliFlagTarget::u64_arg("a u64 argument", a5)),
+            (
+                "--arg0",
+                CliFlagTarget::UniqueU64 {
+                    expected: "a u64 argument",
+                    slot: a0,
+                },
+            ),
+            (
+                "--arg1",
+                CliFlagTarget::UniqueU64 {
+                    expected: "a u64 argument",
+                    slot: a1,
+                },
+            ),
+            (
+                "--arg2",
+                CliFlagTarget::UniqueU64 {
+                    expected: "a u64 argument",
+                    slot: a2,
+                },
+            ),
+            (
+                "--arg3",
+                CliFlagTarget::UniqueU64 {
+                    expected: "a u64 argument",
+                    slot: a3,
+                },
+            ),
+            (
+                "--arg4",
+                CliFlagTarget::UniqueU64 {
+                    expected: "a u64 argument",
+                    slot: a4,
+                },
+            ),
+            (
+                "--arg5",
+                CliFlagTarget::UniqueU64 {
+                    expected: "a u64 argument",
+                    slot: a5,
+                },
+            ),
         ];
         let CliParseOutcome::Parsed(f) = parse_cli_flags(
             args,
@@ -10200,11 +10094,7 @@ fn select_disjoint_spans(
 }
 
 fn scan_byte_run(bytes: &[u8], start: usize, pred: impl Fn(u8) -> bool) -> usize {
-    let mut end = start;
-    while end < bytes.len() && pred(bytes[end]) {
-        end += 1;
-    }
-    end
+    start + bytes[start..].iter().take_while(|&&b| pred(b)).count()
 }
 
 fn alpha_normalize_nssa_block(block_text: &str) -> String {
@@ -10489,7 +10379,6 @@ fn fetch_verified_vein_ca_blob(
     parsed_ref: &ParsedVeinCaStoreRef,
     require_blob_present: bool,
 ) -> Result<Option<Vec<u8>>, CliError> {
-    use noble_store_core::core::CoreError;
     use noble_store_core::local_disk::DiskBlobStore;
 
     let blobs_dir = store_dir.join("blobs");
@@ -10508,17 +10397,13 @@ fn fetch_verified_vein_ca_blob(
     })?;
     let maybe_bytes = blob_store
         .get_blob_if_present(&parsed_ref.hash, MAX_VEIN_PROMOTIONS_BYTES)
-        .map_err(|err| match err {
-            CoreError::BundleHashMismatch { expected, actual } => CliError::fail(
+        .map_err(|err| {
+            map_core_blob_err(
+                err,
                 "E_VEIN_CA_STORE_BLOB_TAMPERED",
-                format!(
-                    "vein CA store promotions blob digest mismatch (expected {expected}, actual {actual})"
-                ),
-            ),
-            other => CliError::fail(
                 "E_VEIN_CA_STORE_OPEN",
-                format!("failed reading verified vein CA store blob: {other}"),
-            ),
+                "vein CA store promotions blob",
+            )
         })?;
     let Some(bytes) = maybe_bytes else {
         if require_blob_present {
@@ -11256,7 +11141,7 @@ fn cmd_spec_why(args: &[String]) -> Result<(), CliError> {
             )
         })?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+        if path.extension() == Some(std::ffi::OsStr::new("json")) {
             entries.push(path);
         }
     }
@@ -11386,6 +11271,13 @@ struct PromoteCalleeResolver<'a> {
     callee: &'a noble_ssa_ast::StoreWorldSsaProgram,
 }
 
+fn promote_unsupported_builtin_err(hash_selector: &str) -> noble_ssa_ast::AstError {
+    noble_ssa_ast::AstError::new(
+        "E_PROMOTE_UNSUPPORTED_BUILTIN",
+        format!("unexpected builtin call `#{hash_selector}` during store promote"),
+    )
+}
+
 impl noble_ssa_ast::CalleeLookup for PromoteCalleeResolver<'_> {
     fn resolve_builtin(
         &self,
@@ -11393,10 +11285,7 @@ impl noble_ssa_ast::CalleeLookup for PromoteCalleeResolver<'_> {
         _arity: usize,
         _callee_idx: usize,
     ) -> Result<noble_ssa_ast::ResolvedBuiltinCallee, noble_ssa_ast::AstError> {
-        Err(noble_ssa_ast::AstError::new(
-            "E_PROMOTE_UNSUPPORTED_BUILTIN",
-            format!("unexpected builtin call `#{hash_selector}` during store promote"),
-        ))
+        Err(promote_unsupported_builtin_err(hash_selector))
     }
 
     fn resolve_sw(
@@ -12356,15 +12245,16 @@ fn run_lms_verify_differential_suite(
                 format!("{label}: pqc_lms reference rejected valid signature: {e}"),
             )
         })?;
-        if verified.leaf_index_q() != q {
-            return Err(CliError::fail(
-                "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+        ensure_cli_ok(
+            verified.leaf_index_q() == q,
+            "E_PROMOTE_DIFFERENTIAL_MISMATCH",
+            || {
                 format!(
                     "{label}: pqc_lms leaf index mismatch ({} != {q})",
                     verified.leaf_index_q()
-                ),
-            ));
-        }
+                )
+            },
+        )?;
         let msg_len_u64 = u64::try_from(msg.len()).unwrap_or(0);
         run_case(label, OP_VERIFY, msg_len_u64, &pk_bytes, &sig_bytes, msg, 0)?;
         if q == 0 {
@@ -14083,11 +13973,7 @@ fn run_sql_btree_differential_suite(
     let put_le64 = |buf: &mut [u8], off: usize, v: i64| {
         buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
     };
-    let get_le64 = |buf: &[u8], off: usize| -> i64 {
-        let mut raw = [0u8; 8];
-        raw.copy_from_slice(&buf[off..off + 8]);
-        i64::from_le_bytes(raw)
-    };
+    let get_le64 = |buf: &[u8], off: usize| -> i64 { read_le_u64(buf, off) as i64 };
     let get_be16 = |buf: &[u8], off: usize| -> u16 { u16::from_be_bytes([buf[off], buf[off + 1]]) };
     let put_be16 = |buf: &mut [u8], off: usize, v: u16| {
         buf[off..off + 2].copy_from_slice(&v.to_be_bytes());
@@ -14730,11 +14616,7 @@ fn run_sql_vdbe_differential_suite(
         .unwrap_or(VDBE_BUF_LEN);
     let empty_callees: BTreeMap<String, &noble_ssa_ast::StoreWorldSsaProgram> = BTreeMap::new();
 
-    let get_le_u64 = |buf: &[u8], off: usize| -> u64 {
-        let mut raw = [0u8; 8];
-        raw.copy_from_slice(&buf[off..off + 8]);
-        u64::from_le_bytes(raw)
-    };
+    let get_le_u64 = read_le_u64;
 
     let build_multi_insert = |rows: usize| -> String {
         let mut q = String::from("INSERT INTO items VALUES ");
@@ -15716,15 +15598,35 @@ fn cmd_store_optimize_loop(args: &[String]) -> Result<(), CliError> {
 const SCHEMA_STORE_INDEX_NFD1_V1: &str = "noble-store-index-nfd1/v1";
 const SCHEMA_STORE_WORLD_STATUS_V1: &str = "noble-store-world-status/v1";
 
-fn map_world_core_err(err: noble_store_core::core::CoreError) -> CliError {
+fn read_le_u64(buf: &[u8], off: usize) -> u64 {
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&buf[off..off + 8]);
+    u64::from_le_bytes(raw)
+}
+
+fn map_core_blob_err(
+    err: noble_store_core::core::CoreError,
+    tamper_code: &'static str,
+    io_code: &'static str,
+    label: &str,
+) -> CliError {
     use noble_store_core::core::CoreError;
     match err {
         CoreError::BundleHashMismatch { expected, actual } => CliError::fail(
-            "E_STORE_WORLD_BLOB_TAMPERED",
-            format!("CAS blob BLAKE3 digest mismatch (expected {expected}, actual {actual})"),
+            tamper_code,
+            format!("{label} digest mismatch (expected {expected}, actual {actual})"),
         ),
-        other => CliError::fail("E_STORE_WORLD_IO", other.to_string()),
+        other => CliError::fail(io_code, format!("failed reading {label}: {other}")),
     }
+}
+
+fn map_world_core_err(err: noble_store_core::core::CoreError) -> CliError {
+    map_core_blob_err(
+        err,
+        "E_STORE_WORLD_BLOB_TAMPERED",
+        "E_STORE_WORLD_IO",
+        "CAS blob",
+    )
 }
 
 fn map_world_store_err(err: noble_store_core::storage_port::StoreError) -> CliError {

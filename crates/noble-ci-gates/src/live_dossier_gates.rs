@@ -361,12 +361,7 @@ fn verify_live_nvme_v2(repo_root: &Path) -> Result<LiveDossierGateSummary, Strin
             exhaustive_inputs: &exhaustive,
             random_count: 2000,
             random_input_generator: Some(|rng: &mut SeededRng, _| {
-                let use_wrap = rng.next_usize(2) == 0;
-                let completed: u64 = if use_wrap {
-                    0u64.wrapping_sub((rng.next_usize(32) + 1) as u64)
-                } else {
-                    rng.next_usize(100_000) as u64
-                };
+                let completed = random_completed_counter(rng, 100_000);
                 let inflight = rng.next_usize(24) as u64;
                 let submitted = completed.wrapping_add(inflight);
                 let op = if rng.next_usize(2) == 0 { 1 } else { 2 };
@@ -1009,14 +1004,22 @@ fn decode_hex_bytes(hex: &str) -> Vec<u8> {
     out
 }
 
-fn encode_hex_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0f) as usize] as char);
+use noble_spec_dossier::canon::bytes_to_hex as encode_hex_bytes;
+
+fn random_completed_counter(rng: &mut SeededRng, max_nonwrap: usize) -> u64 {
+    if rng.next_usize(2) == 0 {
+        0u64.wrapping_sub((rng.next_usize(32) + 1) as u64)
+    } else {
+        rng.next_usize(max_nonwrap) as u64
     }
-    s
+}
+
+fn chacha20_finalize_block(st: &[u32; 16], init: &[u32; 16]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    for (slot, (&s, &i)) in out.chunks_exact_mut(4).zip(st.iter().zip(init.iter())) {
+        slot.copy_from_slice(&s.wrapping_add(i).to_le_bytes());
+    }
+    out
 }
 
 fn load_u32_le(b: &[u8], off: usize) -> u32 {
@@ -1063,11 +1066,7 @@ fn chacha20_block_a(key: &[u8], counter: u32, nonce: &[u8]) -> [u8; 64] {
         qr(&mut st, 2, 7, 8, 13);
         qr(&mut st, 3, 4, 9, 14);
     }
-    let mut out = [0u8; 64];
-    for i in 0..16 {
-        out[i * 4..i * 4 + 4].copy_from_slice(&st[i].wrapping_add(init[i]).to_le_bytes());
-    }
-    out
+    chacha20_finalize_block(&st, &init)
 }
 
 fn chacha20_block_b(key: &[u8], counter: u32, nonce: &[u8]) -> [u8; 64] {
@@ -1112,11 +1111,7 @@ fn chacha20_block_b(key: &[u8], counter: u32, nonce: &[u8]) -> [u8; 64] {
             st[i3] = x;
         }
     }
-    let mut out = [0u8; 64];
-    for i in 0..16 {
-        out[i * 4..i * 4 + 4].copy_from_slice(&st[i].wrapping_add(init[i]).to_le_bytes());
-    }
-    out
+    chacha20_finalize_block(&st, &init)
 }
 
 fn chacha20_xor_with(
@@ -1784,28 +1779,14 @@ fn mcp_egress_spec_a(inp: &Value) -> Value {
         let bad_ctrl = b < 0x20 && b != 9 && b != 10 && b != 13;
         let bad_single = b == 0x7f || b == 0x60 || b == 0x7c || b == 0x3b || (strict && b == 0x5c);
         if bad_ctrl || bad_single {
-            return json!({
-                "decision": -3,
-                "offending_offset": i,
-                "matched_slot": -1,
-                "scanned_bytes": i + 1,
-            });
+            return mcp_egress_decision(-3, i, -1, i + 1);
         }
-        if i > 0 && prev == 0x24 && b == 0x28 {
-            return json!({
-                "decision": -3,
-                "offending_offset": i - 1,
-                "matched_slot": -1,
-                "scanned_bytes": i + 1,
-            });
-        }
-        if i > 0 && prev == 0x2e && b == 0x2e {
-            return json!({
-                "decision": -4,
-                "offending_offset": i - 1,
-                "matched_slot": -1,
-                "scanned_bytes": i + 1,
-            });
+        if i > 0 {
+            match (prev, b) {
+                (0x24, 0x28) => return mcp_egress_decision(-3, i - 1, -1, i + 1),
+                (0x2e, 0x2e) => return mcp_egress_decision(-4, i - 1, -1, i + 1),
+                _ => {}
+            }
         }
         prev = b;
     }
@@ -1855,6 +1836,20 @@ fn mcp_egress_spec_a(inp: &Value) -> Value {
     })
 }
 
+fn mcp_egress_decision(
+    decision: i64,
+    offending_offset: usize,
+    matched_slot: i64,
+    scanned_bytes: usize,
+) -> Value {
+    json!({
+        "decision": decision,
+        "offending_offset": offending_offset,
+        "matched_slot": matched_slot,
+        "scanned_bytes": scanned_bytes,
+    })
+}
+
 fn mcp_egress_spec_b(inp: &Value) -> Value {
     let buf = bytes_from_json(inp.get("req_bytes").unwrap_or(&Value::Null));
     let min_l = parse_u64_field(inp, "min_len");
@@ -1880,28 +1875,18 @@ fn mcp_egress_spec_b(inp: &Value) -> Value {
         let disallowed_ctrl = b < 0x20 && !matches!(b, 9 | 10 | 13);
         let disallowed_char = matches!(b, 0x7f | 0x60 | 0x7c | 0x3b) || (strict && b == 0x5c);
         if disallowed_ctrl || disallowed_char {
-            return json!({
-                "decision": -3,
-                "offending_offset": idx,
-                "matched_slot": -1,
-                "scanned_bytes": idx + 1,
-            });
+            return mcp_egress_decision(-3, idx, -1, idx + 1);
         }
-        if idx > 0 && view[idx - 1] == b'$' && b == b'(' {
-            return json!({
-                "decision": -3,
-                "offending_offset": idx - 1,
-                "matched_slot": -1,
-                "scanned_bytes": idx + 1,
-            });
-        }
-        if idx > 0 && view[idx - 1] == b'.' && b == b'.' {
-            return json!({
-                "decision": -4,
-                "offending_offset": idx - 1,
-                "matched_slot": -1,
-                "scanned_bytes": idx + 1,
-            });
+        if let Some(code) = idx
+            .checked_sub(1)
+            .and_then(|p| view.get(p))
+            .and_then(|&prev_b| match (prev_b, b) {
+                (b'$', b'(') => Some(-3),
+                (b'.', b'.') => Some(-4),
+                _ => None,
+            })
+        {
+            return mcp_egress_decision(code, idx - 1, -1, idx + 1);
         }
     }
 
@@ -2290,17 +2275,7 @@ fn composed_auth_nvme_spec_a(inp: &Value) -> Value {
         "sqe": null,
     });
 
-    let bridge_pre_write = if event == 3 && sub_op == 2 {
-        let slot = cq_head & 15;
-        json!({
-            "kind": "poll_cqe_16b_slot",
-            "slot": slot,
-            "nvme_state_offset": 1088 + 16 * slot,
-            "len_bytes": 16,
-        })
-    } else {
-        json!({ "kind": "none" })
-    };
+    let bridge_pre_write = bridge_pre_write_footprint(event, sub_op, cq_head);
 
     let reject = |outcome: &str, rc: i64, reached_queue: bool| {
         json!({
@@ -2464,17 +2439,7 @@ fn composed_auth_nvme_spec_b(inp: &Value) -> Value {
         "completed": cmp.to_string(),
         "sqe": null,
     });
-    let bridge_pre_write = if event == 3 && sub_op == 2 {
-        let slot = (cq_head % 16) as u64;
-        json!({
-            "kind": "poll_cqe_16b_slot",
-            "slot": slot,
-            "nvme_state_offset": 1088 + 16 * slot,
-            "len_bytes": 16,
-        })
-    } else {
-        json!({ "kind": "none" })
-    };
+    let bridge_pre_write = bridge_pre_write_footprint(event as i64, sub_op as i64, cq_head as u64);
 
     let denied = |outcome: &str, rc: i64, cap_check_ok: bool, child_invoked: bool| {
         json!({
@@ -2597,6 +2562,20 @@ fn composed_auth_nvme_spec_b(inp: &Value) -> Value {
     })
 }
 
+fn bridge_pre_write_footprint(event: i64, sub_op: i64, cq_head: u64) -> Value {
+    if event == 3 && sub_op == 2 {
+        let slot = cq_head & 15;
+        json!({
+            "kind": "poll_cqe_16b_slot",
+            "slot": slot,
+            "nvme_state_offset": 1088 + 16 * slot,
+            "len_bytes": 16,
+        })
+    } else {
+        json!({ "kind": "none" })
+    }
+}
+
 fn verify_live_composed_auth_nvme_v1(repo_root: &Path) -> Result<LiveDossierGateSummary, String> {
     let rel = "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.json";
     let approval = "tools/noble-spec-dossier/dossiers/r5-composed-auth-nvme.v1.approval.json";
@@ -2619,12 +2598,7 @@ fn verify_live_composed_auth_nvme_v1(repo_root: &Path) -> Result<LiveDossierGate
                 let sub_op = sub_ops[rng.next_usize(sub_ops.len())];
                 let opcodes = [0, 1, 2, 3];
                 let opcode = opcodes[rng.next_usize(opcodes.len())];
-                let use_wrap = rng.next_usize(2) == 0;
-                let completed: u64 = if use_wrap {
-                    0u64.wrapping_sub((rng.next_usize(32) + 1) as u64)
-                } else {
-                    rng.next_usize(1000) as u64
-                };
+                let completed = random_completed_counter(rng, 1000);
                 let submitted = completed.wrapping_add(rng.next_usize(22) as u64);
                 let cq_phase = rng.next_usize(2);
                 let phase_bit = if rng.next_usize(2) == 0 {

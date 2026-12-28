@@ -243,23 +243,61 @@ fn make_record(mut rec: ClaimRecord) -> Result<ClaimRecord, String> {
     Ok(rec)
 }
 
-fn assert_eq_str(ctx: &str, actual: Option<&str>, expected: &str) -> Result<(), String> {
-    if actual != Some(expected) {
-        return Err(format!("{ctx}: expected \"{expected}\", got {actual:?}"));
+fn assert_eq_opt<T: PartialEq + std::fmt::Debug>(
+    ctx: &str,
+    actual: Option<T>,
+    expected: T,
+) -> Result<(), String> {
+    if actual.as_ref() != Some(&expected) {
+        return Err(format!("{ctx}: expected {expected:?}, got {actual:?}"));
     }
     Ok(())
+}
+
+fn assert_eq_str(ctx: &str, actual: Option<&str>, expected: &str) -> Result<(), String> {
+    assert_eq_opt(ctx, actual, expected)
 }
 
 fn assert_eq_u64(ctx: &str, actual: Option<u64>, expected: u64) -> Result<(), String> {
-    if actual != Some(expected) {
-        return Err(format!("{ctx}: expected {expected}, got {actual:?}"));
+    assert_eq_opt(ctx, actual, expected)
+}
+
+fn assert_eq_bool(ctx: &str, actual: Option<bool>, expected: bool) -> Result<(), String> {
+    assert_eq_opt(ctx, actual, expected)
+}
+
+fn ensure_no_layer_leak(
+    haystacks: &[&str],
+    forbidden: &[&str],
+    err_msg: &str,
+) -> Result<(), String> {
+    if haystacks
+        .iter()
+        .any(|text| forbidden.iter().any(|needle| text.contains(needle)))
+    {
+        return Err(err_msg.to_string());
     }
     Ok(())
 }
 
-fn assert_eq_bool(ctx: &str, actual: Option<bool>, expected: bool) -> Result<(), String> {
-    if actual != Some(expected) {
-        return Err(format!("{ctx}: expected {expected}, got {actual:?}"));
+fn assert_mutated_abi_id_differs(
+    abi: &Value,
+    expected_parent_field: &str,
+    expected_parent_id: &str,
+    base_abi_id: &str,
+    err_msg: &str,
+) -> Result<(), String> {
+    let mutated_id = blake3_domain("noble-abi/v1", canonical_json(abi)?.as_bytes());
+    if abi[expected_parent_field].as_str() != Some(expected_parent_id) || mutated_id == base_abi_id
+    {
+        return Err(err_msg.to_string());
+    }
+    Ok(())
+}
+
+fn ensure_output_contains(out: &Output, needle: &str, err_msg: &str) -> Result<(), String> {
+    if !combined_output(out).contains(needle) {
+        return Err(err_msg.to_string());
     }
     Ok(())
 }
@@ -653,12 +691,17 @@ fn verify_stage0_behavioral_identities(
         nx_nvme.get("canonical_ssa_blake3").unwrap_or(&Value::Null),
         "nx_nvme.canonical_ssa_blake3",
     )?;
-    if nvme.spec_canonical_json.contains(nvme_ssa)
-        || nvme.contract_canonical_json.contains(nvme_ssa)
-        || nvme.contract_canonical_json.contains("x86_64")
-        || nvme.contract_canonical_json.contains("856")
-        || !nvme.abi_canonical_json.contains("\"max_stack_bytes\":856")
-    {
+    ensure_no_layer_leak(
+        &[&nvme.spec_canonical_json, &nvme.contract_canonical_json],
+        &[nvme_ssa],
+        "Stage 0 Vector 1 failed: Layer 1-2 leaked candidate SSA/target/stack",
+    )?;
+    ensure_no_layer_leak(
+        &[&nvme.contract_canonical_json],
+        &["x86_64", "856"],
+        "Stage 0 Vector 1 failed: Layer 1-2 leaked candidate SSA/target/stack",
+    )?;
+    if !nvme.abi_canonical_json.contains("\"max_stack_bytes\":856") {
         return Err(
             "Stage 0 Vector 1 failed: Layer 1-2 leaked candidate SSA/target/stack".to_string(),
         );
@@ -687,17 +730,21 @@ fn verify_stage0_behavioral_identities(
     let mut extra_cap_abi: Value = serde_json::from_str(&nvme.abi_canonical_json)
         .map_err(|e| format!("parsing nvme abi JSON: {e}"))?;
     extra_cap_abi["contract_id"] = Value::String(extra_cap_contract_id.clone());
-    let extra_cap_abi_id =
-        blake3_domain("noble-abi/v1", canonical_json(&extra_cap_abi)?.as_bytes());
     if extra_cap_contract["spec_id"].as_str() != Some(nvme.spec_id.as_str())
         || extra_cap_contract_id == nvme.contract_id
-        || extra_cap_abi_id == nvme.abi_id
     {
         return Err(
             "Stage 0 Vector 2 failed: capability change did not isolate contract_id/abi_id"
                 .to_string(),
         );
     }
+    assert_mutated_abi_id_differs(
+        &extra_cap_abi,
+        "contract_id",
+        &extra_cap_contract_id,
+        &nvme.abi_id,
+        "Stage 0 Vector 2 failed: capability change did not isolate contract_id/abi_id",
+    )?;
 
     // Invariance Vector 3: max_stack_bytes / target change mutates abi_id only
     let mut alt_stack_abi: Value = serde_json::from_str(&nvme.abi_canonical_json)
@@ -707,25 +754,24 @@ fn verify_stage0_behavioral_identities(
         "nvme.abi.max_stack_bytes",
     )?;
     alt_stack_abi["max_stack_bytes"] = Value::Number((base_stack + 128).into());
-    let alt_stack_abi_id =
-        blake3_domain("noble-abi/v1", canonical_json(&alt_stack_abi)?.as_bytes());
-    if alt_stack_abi["contract_id"].as_str() != Some(nvme.contract_id.as_str())
-        || alt_stack_abi_id == nvme.abi_id
-    {
-        return Err(
-            "Stage 0 Vector 3a failed: stack ceiling change did not mutate abi_id".to_string(),
-        );
-    }
+    assert_mutated_abi_id_differs(
+        &alt_stack_abi,
+        "contract_id",
+        &nvme.contract_id,
+        &nvme.abi_id,
+        "Stage 0 Vector 3a failed: stack ceiling change did not mutate abi_id",
+    )?;
 
     let mut arm64_abi: Value = serde_json::from_str(&nvme.abi_canonical_json)
         .map_err(|e| format!("parsing nvme abi JSON: {e}"))?;
     arm64_abi["target"] = Value::String("aarch64-aapcs-pvh".to_string());
-    let arm64_abi_id = blake3_domain("noble-abi/v1", canonical_json(&arm64_abi)?.as_bytes());
-    if arm64_abi["contract_id"].as_str() != Some(nvme.contract_id.as_str())
-        || arm64_abi_id == nvme.abi_id
-    {
-        return Err("Stage 0 Vector 3b failed: target change did not mutate abi_id".to_string());
-    }
+    assert_mutated_abi_id_differs(
+        &arm64_abi,
+        "contract_id",
+        &nvme.contract_id,
+        &nvme.abi_id,
+        "Stage 0 Vector 3b failed: target change did not mutate abi_id",
+    )?;
 
     // GPU Layer 2 candidate/target/stack invariance
     let gpu_ssa = require_str(
@@ -735,14 +781,11 @@ fn verify_stage0_behavioral_identities(
             .unwrap_or(&Value::Null),
         "p2b_gpu.pvh_elf_gpu_compositor_join.ssa_blake3",
     )?;
-    if gpu.contract_canonical_json.contains(gpu_ssa)
-        || gpu.contract_canonical_json.contains("x86_64")
-        || gpu.contract_canonical_json.contains("872")
-    {
-        return Err(
-            "Stage 0 GPU invariance failed: Layer 2 leaked candidate SSA/target/stack".to_string(),
-        );
-    }
+    ensure_no_layer_leak(
+        &[&gpu.contract_canonical_json],
+        &[gpu_ssa, "x86_64", "872"],
+        "Stage 0 GPU invariance failed: Layer 2 leaked candidate SSA/target/stack",
+    )?;
 
     let composed_approval_blake3 = verify_detached_composed_approval(repo_root)?;
 
@@ -1476,12 +1519,11 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         true,
         "negative control: 1-bit tampered PVH ELF at 0x0020d000",
     )?;
-    if !combined_output(&tamper_res).contains("E_LOADER_RANGE_BLAKE3_MISMATCH") {
-        return Err(
-            "1-bit tampered PVH ELF must fail closed with E_LOADER_RANGE_BLAKE3_MISMATCH"
-                .to_string(),
-        );
-    }
+    ensure_output_contains(
+        &tamper_res,
+        "E_LOADER_RANGE_BLAKE3_MISMATCH",
+        "1-bit tampered PVH ELF must fail closed with E_LOADER_RANGE_BLAKE3_MISMATCH",
+    )?;
 
     let gpu_file_offset = require_u64(
         gpu_report.get("file_offset").unwrap_or(&Value::Null),
@@ -1512,12 +1554,11 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         true,
         "negative control: 1-bit tampered PVH ELF at 0x0020e000",
     )?;
-    if !combined_output(&gpu_tamper_res).contains("E_LOADER_RANGE_BLAKE3_MISMATCH") {
-        return Err(
-            "1-bit tampered GPU slot must fail closed with E_LOADER_RANGE_BLAKE3_MISMATCH"
-                .to_string(),
-        );
-    }
+    ensure_output_contains(
+        &gpu_tamper_res,
+        "E_LOADER_RANGE_BLAKE3_MISMATCH",
+        "1-bit tampered GPU slot must fail closed with E_LOADER_RANGE_BLAKE3_MISMATCH",
+    )?;
 
     // -------------------------------------------------------------------------
     // Stage 1G: Step 2 Composed Authorized NVMe
@@ -1621,9 +1662,11 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         true,
         "negative control: 1-bit tampered --r5-hw-composed root ELF",
     )?;
-    if !combined_output(&composed_tamper_res).contains("E_LOADER_RANGE_BLAKE3_MISMATCH") {
-        return Err("1-bit tampered --r5-hw-composed root MUST fail closed with E_LOADER_RANGE_BLAKE3_MISMATCH".to_string());
-    }
+    ensure_output_contains(
+        &composed_tamper_res,
+        "E_LOADER_RANGE_BLAKE3_MISMATCH",
+        "1-bit tampered --r5-hw-composed root MUST fail closed with E_LOADER_RANGE_BLAKE3_MISMATCH",
+    )?;
 
     // -------------------------------------------------------------------------
     // Stage 1H: Step 3 Parametric NVMe Submission (Candidate A + Blind AI Impl B)
@@ -2174,9 +2217,11 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         true,
         "negative control: GPU ByteRefinement missing composition_theorem",
     )?;
-    if !combined_output(&gpu_missing_res).contains("E_CLAIM_MISSING_COMPOSITION_THEOREM") {
-        return Err("GPU ByteRefinement without composition_theorem must fail closed with E_CLAIM_MISSING_COMPOSITION_THEOREM".to_string());
-    }
+    ensure_output_contains(
+        &gpu_missing_res,
+        "E_CLAIM_MISSING_COMPOSITION_THEOREM",
+        "GPU ByteRefinement without composition_theorem must fail closed with E_CLAIM_MISSING_COMPOSITION_THEOREM",
+    )?;
 
     // Render and check/write ledger AsciiDoc
     let table_adoc =
@@ -2244,12 +2289,11 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         true,
         "negative control: ObservedRun-only registry",
     )?;
-    if !combined_output(&obs_neg_res).contains("E_CLAIM_MISSING_BYTE_REFINEMENT") {
-        return Err(
-            "ObservedRun-only registry must fail closed with E_CLAIM_MISSING_BYTE_REFINEMENT"
-                .to_string(),
-        );
-    }
+    ensure_output_contains(
+        &obs_neg_res,
+        "E_CLAIM_MISSING_BYTE_REFINEMENT",
+        "ObservedRun-only registry must fail closed with E_CLAIM_MISSING_BYTE_REFINEMENT",
+    )?;
 
     // Stage 2 Negative Control C: generic NVMe ByteRefinement missing composition_theorem
     let nvme_generic_byte_ref = make_record(ClaimRecord {
@@ -2293,9 +2337,11 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
         true,
         "negative control: generic NVMe ByteRefinement missing composition_theorem on identical 3,433 bytes",
     )?;
-    if !combined_output(&nvme_generic_neg_res).contains("E_CLAIM_MISSING_COMPOSITION_THEOREM") {
-        return Err("Generic NVMe ByteRefinement without composition_theorem on identical 3,433 bytes MUST fail closed with E_CLAIM_MISSING_COMPOSITION_THEOREM".to_string());
-    }
+    ensure_output_contains(
+        &nvme_generic_neg_res,
+        "E_CLAIM_MISSING_COMPOSITION_THEOREM",
+        "Generic NVMe ByteRefinement without composition_theorem on identical 3,433 bytes MUST fail closed with E_CLAIM_MISSING_COMPOSITION_THEOREM",
+    )?;
 
     let boot_entry = require_u64(
         boot.get("boot_entry_vaddr").unwrap_or(&Value::Null),

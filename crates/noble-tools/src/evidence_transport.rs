@@ -38,11 +38,8 @@ pub struct OptionalBoundaryEvidence {
 }
 
 pub fn assert_hex32<'a>(value: &'a str, label: &str) -> Result<&'a str, String> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    let is_lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    if value.len() != 64 || !value.bytes().all(is_lower_hex) {
         return Err(format!(
             "{label} must be 64 lowercase hex characters, got \"{value}\""
         ));
@@ -201,11 +198,17 @@ pub fn build_boundary_package_envelope_v2(
     }))
 }
 
-fn push_len_str(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    out.extend_from_slice(&(b.len() as u64).to_le_bytes());
-    out.extend_from_slice(b);
-    out.push(0u8);
+fn hash_len_str(hasher: &mut blake3::Hasher, s: &str) {
+    let len_le = (s.len() as u64).to_le_bytes();
+    for piece in [len_le.as_slice(), s.as_bytes(), &[0u8]] {
+        hasher.update(piece);
+    }
+}
+
+fn hash_json_fields(hasher: &mut blake3::Hasher, obj: &Value, keys: &[&str]) {
+    for &key in keys {
+        hash_len_str(hasher, &value_as_string_repr(&obj[key]));
+    }
 }
 
 fn value_as_string_repr(v: &Value) -> String {
@@ -218,28 +221,28 @@ fn value_as_string_repr(v: &Value) -> String {
 
 /// Canonical `"noble-pcc-release-receipt-digest/v2"` digest matching `noble-pcc`.
 pub fn compute_v2_receipt_digest(rcpt: &Value) -> Result<String, String> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"noble-pcc-release-receipt-digest/v2");
-    out.push(0u8);
-    for key in [
-        "schema",
-        "subject_kind",
-        "trust_model",
-        "artifact_blake3",
-        "claim_id",
-        "source_closure_blake3",
-        "base_closure_blake3",
-        "export_blake3",
-        "lean_binary_sha256",
-        "libleanshared_sha256",
-        "leanexport_sha256",
-        "nanoda_sha256",
-        "con_ron_sha256",
-        "leanchecker_paranoid_sha256",
-    ] {
-        let s = value_as_string_repr(&rcpt[key]);
-        push_len_str(&mut out, &s);
-    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"noble-pcc-release-receipt-digest/v2\0");
+    hash_json_fields(
+        &mut hasher,
+        rcpt,
+        &[
+            "schema",
+            "subject_kind",
+            "trust_model",
+            "artifact_blake3",
+            "claim_id",
+            "source_closure_blake3",
+            "base_closure_blake3",
+            "export_blake3",
+            "lean_binary_sha256",
+            "libleanshared_sha256",
+            "leanexport_sha256",
+            "nanoda_sha256",
+            "con_ron_sha256",
+            "leanchecker_paranoid_sha256",
+        ],
+    );
     let stack = rcpt["nanoda_stack_size_bytes"]
         .as_u64()
         .ok_or("receipt missing nanoda_stack_size_bytes")?;
@@ -249,20 +252,20 @@ pub fn compute_v2_receipt_digest(rcpt: &Value) -> Result<String, String> {
     let axioms = rcpt["axioms"]
         .as_array()
         .ok_or("receipt missing axioms array")?;
-    out.extend_from_slice(&stack.to_le_bytes());
-    out.extend_from_slice(&decls.to_le_bytes());
-    out.extend_from_slice(&(axioms.len() as u64).to_le_bytes());
+    hasher.update(&stack.to_le_bytes());
+    hasher.update(&decls.to_le_bytes());
+    hasher.update(&(axioms.len() as u64).to_le_bytes());
     for ax in axioms {
-        push_len_str(&mut out, &value_as_string_repr(ax));
+        hash_len_str(&mut hasher, &value_as_string_repr(ax));
     }
     for field in ["verification_depth", "statement_authority"] {
         if let Some(val) = rcpt.get(field).filter(|v| !v.is_null()) {
-            out.extend_from_slice(field.as_bytes());
-            out.push(0u8);
-            push_len_str(&mut out, &value_as_string_repr(val));
+            hasher.update(field.as_bytes());
+            hasher.update(&[0u8]);
+            hash_len_str(&mut hasher, &value_as_string_repr(val));
         }
     }
-    Ok(blake3::hash(&out).to_hex().to_string())
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 pub fn compute_symbol_receipt_bundle_digest(bundle: &Value) -> Result<String, String> {
@@ -272,34 +275,37 @@ pub fn compute_symbol_receipt_bundle_digest(bundle: &Value) -> Result<String, St
     let mut sorted: Vec<&Value> = symbols.iter().collect();
     sorted.sort_by_key(|v| v["symbol_name"].as_str().unwrap_or(""));
 
-    let mut out = Vec::new();
-    out.extend_from_slice(b"noble-symbol-receipt-bundle-digest/v1");
-    out.push(0u8);
-    for key in ["schema", "spec_id", "contract_id", "abi_id", "so_blake3"] {
-        push_len_str(&mut out, &value_as_string_repr(&bundle[key]));
-    }
-    out.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"noble-symbol-receipt-bundle-digest/v1\0");
+    hash_json_fields(
+        &mut hasher,
+        bundle,
+        &["schema", "spec_id", "contract_id", "abi_id", "so_blake3"],
+    );
+    hasher.update(&(sorted.len() as u64).to_le_bytes());
     for s in sorted {
-        for key in [
-            "symbol_name",
-            "spec_id",
-            "abi_id",
-            "artifact_blake3",
-            "stmt_blake3",
-            "claim_id",
-            "release_receipt_blake3",
-        ] {
-            push_len_str(&mut out, &value_as_string_repr(&s[key]));
-        }
+        hash_json_fields(
+            &mut hasher,
+            s,
+            &[
+                "symbol_name",
+                "spec_id",
+                "abi_id",
+                "artifact_blake3",
+                "stmt_blake3",
+                "claim_id",
+                "release_receipt_blake3",
+            ],
+        );
         let lms_sig = s
             .get("lms_receipt_signature_hex")
             .and_then(Value::as_str)
             .unwrap_or("");
-        push_len_str(&mut out, lms_sig);
+        hash_len_str(&mut hasher, lms_sig);
         let ikv = s["independent_kernel_verified"].as_bool().unwrap_or(false);
-        out.push(u8::from(ikv));
+        hasher.update(&[u8::from(ikv)]);
     }
-    Ok(blake3::hash(&out).to_hex().to_string())
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 fn read_json_file(path: &Path, label: &str) -> Result<Value, String> {
@@ -643,29 +649,45 @@ pub fn validate_symbol_receipt_evidence(
     })
 }
 
-fn stable_stringify(val: &Value) -> String {
-    match val {
-        Value::Array(arr) => {
-            let parts: Vec<String> = arr.iter().map(stable_stringify).collect();
-            format!("[{}]", parts.join(","))
+fn write_delimited<T>(
+    open: char,
+    close: char,
+    items: impl IntoIterator<Item = T>,
+    out: &mut String,
+    mut write_item: impl FnMut(T, &mut String),
+) {
+    out.push(open);
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push(',');
         }
+        first = false;
+        write_item(item, out);
+    }
+    out.push(close);
+}
+
+fn write_stable_json(val: &Value, out: &mut String) {
+    match val {
+        Value::Array(arr) => write_delimited('[', ']', arr.iter(), out, write_stable_json),
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
-            let parts: Vec<String> = keys
-                .into_iter()
-                .map(|k| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(k).unwrap_or_default(),
-                        stable_stringify(&map[k])
-                    )
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
+            write_delimited('{', '}', keys, out, |k, buf| {
+                buf.push_str(&serde_json::to_string(k).unwrap_or_default());
+                buf.push(':');
+                write_stable_json(&map[k], buf);
+            });
         }
-        other => serde_json::to_string(other).unwrap_or_default(),
+        other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
     }
+}
+
+fn stable_stringify(val: &Value) -> String {
+    let mut out = String::new();
+    write_stable_json(val, &mut out);
+    out
 }
 
 fn read_json_outside_evidence(

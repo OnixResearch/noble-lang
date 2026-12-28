@@ -16,34 +16,24 @@ use noble_verify_core::binary_delta_export::{
     compute_payload_blake3, is_valid_name_segment, BinaryDeltaError, DeltaDecl, DeltaDeclDetail,
     DeltaExpr, DeltaLevel, DeltaNameEntry, DeltaRecRule, BINDER_DEFAULT, BINDER_IMPLICIT,
     BINDER_INST_IMPLICIT, BINDER_STRICT_IMPLICIT, DECL_TAG_AXIOM, DECL_TAG_CTOR, DECL_TAG_DEF,
-    DECL_TAG_IND, DECL_TAG_OPAQUE, DECL_TAG_QUOT, DECL_TAG_REC, DECL_TAG_THM,
-    E_DELTA_DEPTH_EXCEEDED, E_DELTA_DUPLICATE_DECL, E_DELTA_ENCODE_FAILED, E_DELTA_INVALID_INDEX,
-    E_DELTA_INVALID_NAT_LIT, E_DELTA_INVALID_UTF8, E_DELTA_LIMIT_EXCEEDED, E_DELTA_TRUNCATED,
-    EXPR_TAG_APP, EXPR_TAG_BVAR, EXPR_TAG_CONST, EXPR_TAG_FORALL, EXPR_TAG_LAM, EXPR_TAG_LET,
-    EXPR_TAG_NAT_LIT, EXPR_TAG_PROJ, EXPR_TAG_SORT, EXPR_TAG_STR_LIT, HINT_TAG_ABBREV,
-    HINT_TAG_OPAQUE, HINT_TAG_REGULAR, LEVEL_TAG_IMAX, LEVEL_TAG_MAX, LEVEL_TAG_PARAM,
-    LEVEL_TAG_SUCC, MAX_DELTA_DECLS, MAX_DELTA_EXPRS, MAX_DELTA_LEVELS, MAX_DELTA_LIST_ITEMS,
-    MAX_DELTA_NAMES, MAX_DELTA_RECURSION_DEPTH, MAX_DELTA_STRINGS, MAX_DELTA_STRING_BYTES,
-    MAX_DELTA_WIRE_BYTES, NAME_TAG_NUM, NAME_TAG_STR, NLD1_HEADER_BYTES, NLD1_MAGIC, NLD1_VERSION,
-    QUOT_TAG_CTOR, QUOT_TAG_IND, QUOT_TAG_LIFT, QUOT_TAG_TYPE,
+    DECL_TAG_IND, DECL_TAG_OPAQUE, DECL_TAG_QUOT, DECL_TAG_REC, DECL_TAG_THM, EXPR_TAG_APP,
+    EXPR_TAG_BVAR, EXPR_TAG_CONST, EXPR_TAG_FORALL, EXPR_TAG_LAM, EXPR_TAG_LET, EXPR_TAG_NAT_LIT,
+    EXPR_TAG_PROJ, EXPR_TAG_SORT, EXPR_TAG_STR_LIT, E_DELTA_DEPTH_EXCEEDED, E_DELTA_DUPLICATE_DECL,
+    E_DELTA_ENCODE_FAILED, E_DELTA_INVALID_INDEX, E_DELTA_INVALID_NAT_LIT, E_DELTA_INVALID_UTF8,
+    E_DELTA_LIMIT_EXCEEDED, E_DELTA_TRUNCATED, HINT_TAG_ABBREV, HINT_TAG_OPAQUE, HINT_TAG_REGULAR,
+    LEVEL_TAG_IMAX, LEVEL_TAG_MAX, LEVEL_TAG_PARAM, LEVEL_TAG_SUCC, MAX_DELTA_DECLS,
+    MAX_DELTA_EXPRS, MAX_DELTA_LEVELS, MAX_DELTA_LIST_ITEMS, MAX_DELTA_NAMES,
+    MAX_DELTA_RECURSION_DEPTH, MAX_DELTA_STRINGS, MAX_DELTA_STRING_BYTES, MAX_DELTA_WIRE_BYTES,
+    NAME_TAG_NUM, NAME_TAG_STR, NLD1_HEADER_BYTES, NLD1_MAGIC, NLD1_VERSION, QUOT_TAG_CTOR,
+    QUOT_TAG_IND, QUOT_TAG_LIFT, QUOT_TAG_TYPE,
 };
 use noble_verify_core::option_b_dag::{
     is_canonical_decimal_nat, BinderInfo, ExportDag, ExportDecl, ExportDeclDetail, ExportDeclKind,
     ExportExpr, ExportLevel, ExportLit, ExportRecRule, QuotKind, ReducibilityHint,
 };
 
-fn write_var_u32(out: &mut Vec<u8>, mut v: u32) {
-    loop {
-        let mut byte = (v & 0x7f) as u8;
-        v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
-            out.push(byte);
-        } else {
-            out.push(byte);
-            break;
-        }
-    }
+fn write_var_u32(out: &mut Vec<u8>, v: u32) {
+    write_var_u64(out, u64::from(v));
 }
 
 fn write_var_u64(out: &mut Vec<u8>, mut v: u64) {
@@ -58,6 +48,67 @@ fn write_var_u64(out: &mut Vec<u8>, mut v: u64) {
             break;
         }
     }
+}
+
+fn ensure_list_cap(len: usize, msg: &str) -> Result<(), BinaryDeltaError> {
+    if len > MAX_DELTA_LIST_ITEMS {
+        return Err(BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, msg));
+    }
+    Ok(())
+}
+
+fn push_tag_u32_pair(out: &mut Vec<u8>, tag: u8, a: u32, b: u32) {
+    out.push(tag);
+    write_var_u32(out, a);
+    write_var_u32(out, b);
+}
+
+fn push_binder_expr(
+    out: &mut Vec<u8>,
+    tag: u8,
+    binder_name: u32,
+    binder_info: u8,
+    ty: u32,
+    body: u32,
+) {
+    out.push(tag);
+    write_var_u32(out, binder_name);
+    out.push(binder_info);
+    write_var_u32(out, ty);
+    write_var_u32(out, body);
+}
+
+fn intern_table_item<T: Ord + Clone>(
+    table: &mut Vec<T>,
+    index: &mut BTreeMap<T, u32>,
+    val: T,
+    max: usize,
+    one_based: bool,
+    label: &str,
+) -> Result<u32, BinaryDeltaError> {
+    if let Some(&idx) = index.get(&val) {
+        return Ok(idx);
+    }
+    if table.len() >= max {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_LIMIT_EXCEEDED,
+            format!("{label} table exceeded cap ({max})"),
+        ));
+    }
+    let raw_idx = if one_based {
+        table.len().saturating_add(1)
+    } else {
+        table.len()
+    };
+    let idx = u32::try_from(raw_idx).map_err(|_| {
+        BinaryDeltaError::new(
+            E_DELTA_LIMIT_EXCEEDED,
+            format!("{label} table index overflow"),
+        )
+    })?;
+    table.push(val.clone());
+    index.insert(val, idx);
+    Ok(idx)
 }
 
 fn encode_binder_info(bi: BinderInfo) -> u8 {
@@ -119,46 +170,35 @@ impl<'a> DeltaEncoder<'a> {
         if let Some(&idx) = self.string_intern.get(s) {
             return Ok(idx);
         }
-        if self.strings.len() >= MAX_DELTA_STRINGS {
-            return Err(BinaryDeltaError::new(
-                E_DELTA_LIMIT_EXCEEDED,
-                format!("string table exceeded MAX_DELTA_STRINGS ({MAX_DELTA_STRINGS})"),
-            ));
-        }
-        let idx = u32::try_from(self.strings.len()).map_err(|_| {
-            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "string table index overflow")
-        })?;
-        let owned = s.to_string();
-        self.strings.push(owned.clone());
-        self.string_intern.insert(owned, idx);
-        Ok(idx)
+        intern_table_item(
+            &mut self.strings,
+            &mut self.string_intern,
+            s.to_string(),
+            MAX_DELTA_STRINGS,
+            false,
+            "string",
+        )
     }
 
     fn intern_name_entry(&mut self, entry: DeltaNameEntry) -> Result<u32, BinaryDeltaError> {
-        if let Some(&idx) = self.name_intern.get(&entry) {
-            return Ok(idx);
-        }
-        if self.names.len() >= MAX_DELTA_NAMES {
-            return Err(BinaryDeltaError::new(
-                E_DELTA_LIMIT_EXCEEDED,
-                format!("name table exceeded MAX_DELTA_NAMES ({MAX_DELTA_NAMES})"),
-            ));
-        }
         // 1-based index (0 is implicit Anon)
-        let idx = u32::try_from(self.names.len().saturating_add(1)).map_err(|_| {
-            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "name table index overflow")
-        })?;
-        self.names.push(entry);
-        self.name_intern.insert(entry, idx);
-        Ok(idx)
+        intern_table_item(
+            &mut self.names,
+            &mut self.name_intern,
+            entry,
+            MAX_DELTA_NAMES,
+            true,
+            "name",
+        )
     }
 
     fn encode_name(&mut self, dag_name: u32) -> Result<u32, BinaryDeltaError> {
         if dag_name == 0 {
             return Ok(0);
         }
-        if let Some(&idx) = self.dag_name_map.get(&dag_name) {
-            return Ok(idx);
+        match self.dag_name_map.get(&dag_name).copied() {
+            Some(idx) => return Ok(idx),
+            None => {}
         }
         let disp = self.dag.names().display(dag_name);
         if disp.is_empty() {
@@ -174,25 +214,17 @@ impl<'a> DeltaEncoder<'a> {
                     format!("name `{disp}` exceeds MAX_DELTA_RECURSION_DEPTH"),
                 ));
             }
-            let entry = if let Some(num_str) = seg.strip_prefix('#') {
-                if is_canonical_decimal_nat(num_str) {
-                    let val = num_str.parse::<u64>().map_err(|_| {
-                        BinaryDeltaError::new(
-                            E_DELTA_INVALID_UTF8,
-                            format!("numeric name segment `{seg}` in `{disp}` overflows u64"),
-                        )
-                    })?;
-                    DeltaNameEntry::Num { parent, val }
-                } else {
-                    if !is_valid_name_segment(seg) {
-                        return Err(BinaryDeltaError::new(
-                            E_DELTA_INVALID_UTF8,
-                            format!("illegal name segment `{seg}` in `{disp}`"),
-                        ));
-                    }
-                    let str_idx = self.intern_string(seg)?;
-                    DeltaNameEntry::Str { parent, str_idx }
-                }
+            let entry = if let Some(num_str) = seg
+                .strip_prefix('#')
+                .filter(|n| is_canonical_decimal_nat(n))
+            {
+                let val = num_str.parse::<u64>().map_err(|_| {
+                    BinaryDeltaError::new(
+                        E_DELTA_INVALID_UTF8,
+                        format!("numeric name segment `{seg}` in `{disp}` overflows u64"),
+                    )
+                })?;
+                DeltaNameEntry::Num { parent, val }
             } else {
                 if !is_valid_name_segment(seg) {
                     return Err(BinaryDeltaError::new(
@@ -210,22 +242,15 @@ impl<'a> DeltaEncoder<'a> {
     }
 
     fn intern_level(&mut self, lvl: DeltaLevel) -> Result<u32, BinaryDeltaError> {
-        if let Some(&idx) = self.level_intern.get(&lvl) {
-            return Ok(idx);
-        }
-        if self.levels.len() >= MAX_DELTA_LEVELS {
-            return Err(BinaryDeltaError::new(
-                E_DELTA_LIMIT_EXCEEDED,
-                format!("level table exceeded MAX_DELTA_LEVELS ({MAX_DELTA_LEVELS})"),
-            ));
-        }
         // 1-based index (0 is implicit Zero)
-        let idx = u32::try_from(self.levels.len().saturating_add(1)).map_err(|_| {
-            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "level table index overflow")
-        })?;
-        self.levels.push(lvl);
-        self.level_intern.insert(lvl, idx);
-        Ok(idx)
+        intern_table_item(
+            &mut self.levels,
+            &mut self.level_intern,
+            lvl,
+            MAX_DELTA_LEVELS,
+            true,
+            "level",
+        )
     }
 
     fn encode_level(&mut self, export_id: u64, depth: usize) -> Result<u32, BinaryDeltaError> {
@@ -250,15 +275,15 @@ impl<'a> DeltaEncoder<'a> {
                 let ea = self.encode_level(a, depth.saturating_add(1))?;
                 self.intern_level(DeltaLevel::Succ(ea))?
             }
-            ExportLevel::Max(a, b) => {
+            ExportLevel::Max(a, b) | ExportLevel::IMax(a, b) => {
                 let ea = self.encode_level(a, depth.saturating_add(1))?;
                 let eb = self.encode_level(b, depth.saturating_add(1))?;
-                self.intern_level(DeltaLevel::Max(ea, eb))?
-            }
-            ExportLevel::IMax(a, b) => {
-                let ea = self.encode_level(a, depth.saturating_add(1))?;
-                let eb = self.encode_level(b, depth.saturating_add(1))?;
-                self.intern_level(DeltaLevel::IMax(ea, eb))?
+                let lvl = if matches!(raw, ExportLevel::Max(_, _)) {
+                    DeltaLevel::Max(ea, eb)
+                } else {
+                    DeltaLevel::IMax(ea, eb)
+                };
+                self.intern_level(lvl)?
             }
             ExportLevel::Param(nm) => {
                 let en = self.encode_name(nm)?;
@@ -276,21 +301,45 @@ impl<'a> DeltaEncoder<'a> {
     }
 
     fn intern_expr(&mut self, expr: DeltaExpr) -> Result<u32, BinaryDeltaError> {
-        if let Some(&idx) = self.expr_intern.get(&expr) {
-            return Ok(idx);
-        }
-        if self.exprs.len() >= MAX_DELTA_EXPRS {
-            return Err(BinaryDeltaError::new(
-                E_DELTA_LIMIT_EXCEEDED,
-                format!("expr table exceeded MAX_DELTA_EXPRS ({MAX_DELTA_EXPRS})"),
-            ));
-        }
-        let idx = u32::try_from(self.exprs.len()).map_err(|_| {
-            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "expr table index overflow")
-        })?;
-        self.exprs.push(expr.clone());
-        self.expr_intern.insert(expr, idx);
-        Ok(idx)
+        intern_table_item(
+            &mut self.exprs,
+            &mut self.expr_intern,
+            expr,
+            MAX_DELTA_EXPRS,
+            false,
+            "expr",
+        )
+    }
+
+    fn encode_binder_expr(
+        &mut self,
+        binder_name: u32,
+        binder_info: BinderInfo,
+        ty: u64,
+        body: u64,
+        depth: usize,
+        is_forall: bool,
+    ) -> Result<u32, BinaryDeltaError> {
+        let en = self.encode_name(binder_name)?;
+        let et = self.encode_expr(ty, depth.saturating_add(1))?;
+        let eb = self.encode_expr(body, depth.saturating_add(1))?;
+        let bi = encode_binder_info(binder_info);
+        let expr = if is_forall {
+            DeltaExpr::ForallE {
+                binder_name: en,
+                binder_info: bi,
+                ty: et,
+                body: eb,
+            }
+        } else {
+            DeltaExpr::Lam {
+                binder_name: en,
+                binder_info: bi,
+                ty: et,
+                body: eb,
+            }
+        };
+        self.intern_expr(expr)
     }
 
     fn encode_expr(&mut self, export_id: u64, depth: usize) -> Result<u32, BinaryDeltaError> {
@@ -310,21 +359,14 @@ impl<'a> DeltaEncoder<'a> {
             )
         })?;
         let idx = match raw {
-            ExportExpr::MData { inner } => {
-                self.encode_expr(*inner, depth.saturating_add(1))?
-            }
+            ExportExpr::MData { inner } => self.encode_expr(*inner, depth.saturating_add(1))?,
             ExportExpr::BVar(v) => self.intern_expr(DeltaExpr::BVar(*v))?,
             ExportExpr::Sort(lid) => {
                 let el = self.encode_level(*lid, 0)?;
                 self.intern_expr(DeltaExpr::Sort(el))?
             }
             ExportExpr::Const { name, us } => {
-                if us.len() > MAX_DELTA_LIST_ITEMS {
-                    return Err(BinaryDeltaError::new(
-                        E_DELTA_LIMIT_EXCEEDED,
-                        "const universe list exceeds MAX_DELTA_LIST_ITEMS",
-                    ));
-                }
+                ensure_list_cap(us.len(), "const universe list exceeds MAX_DELTA_LIST_ITEMS")?;
                 let en = self.encode_name(*name)?;
                 if en == 0 {
                     return Err(BinaryDeltaError::new(
@@ -351,33 +393,13 @@ impl<'a> DeltaEncoder<'a> {
                 binder_info,
                 ty,
                 body,
-            } => {
-                let en = self.encode_name(*binder_name)?;
-                let et = self.encode_expr(*ty, depth.saturating_add(1))?;
-                let eb = self.encode_expr(*body, depth.saturating_add(1))?;
-                self.intern_expr(DeltaExpr::Lam {
-                    binder_name: en,
-                    binder_info: encode_binder_info(*binder_info),
-                    ty: et,
-                    body: eb,
-                })?
-            }
+            } => self.encode_binder_expr(*binder_name, *binder_info, *ty, *body, depth, false)?,
             ExportExpr::ForallE {
                 binder_name,
                 binder_info,
                 ty,
                 body,
-            } => {
-                let en = self.encode_name(*binder_name)?;
-                let et = self.encode_expr(*ty, depth.saturating_add(1))?;
-                let eb = self.encode_expr(*body, depth.saturating_add(1))?;
-                self.intern_expr(DeltaExpr::ForallE {
-                    binder_name: en,
-                    binder_info: encode_binder_info(*binder_info),
-                    ty: et,
-                    body: eb,
-                })?
-            }
+            } => self.encode_binder_expr(*binder_name, *binder_info, *ty, *body, depth, true)?,
             ExportExpr::LetE {
                 decl_name,
                 ty,
@@ -445,12 +467,10 @@ impl<'a> DeltaEncoder<'a> {
             ref detail,
         } = *decl;
 
-        if level_params.len() > MAX_DELTA_LIST_ITEMS {
-            return Err(BinaryDeltaError::new(
-                E_DELTA_LIMIT_EXCEEDED,
-                "declaration level_params exceeds MAX_DELTA_LIST_ITEMS",
-            ));
-        }
+        ensure_list_cap(
+            level_params.len(),
+            "declaration level_params exceeds MAX_DELTA_LIST_ITEMS",
+        )?;
 
         let en = self.encode_name(name)?;
         if en == 0 {
@@ -491,12 +511,10 @@ impl<'a> DeltaEncoder<'a> {
                 is_reflexive,
                 num_nested,
             } => {
-                if all.len() > MAX_DELTA_LIST_ITEMS || ctors.len() > MAX_DELTA_LIST_ITEMS {
-                    return Err(BinaryDeltaError::new(
-                        E_DELTA_LIMIT_EXCEEDED,
-                        "inductive all/ctors exceeds MAX_DELTA_LIST_ITEMS",
-                    ));
-                }
+                ensure_list_cap(
+                    all.len().max(ctors.len()),
+                    "inductive all/ctors exceeds MAX_DELTA_LIST_ITEMS",
+                )?;
                 let mut eall = Vec::with_capacity(all.len());
                 for &a in all {
                     eall.push(self.encode_name(a)?);
@@ -535,12 +553,10 @@ impl<'a> DeltaEncoder<'a> {
                 ref rules,
                 k,
             } => {
-                if all.len() > MAX_DELTA_LIST_ITEMS || rules.len() > MAX_DELTA_LIST_ITEMS {
-                    return Err(BinaryDeltaError::new(
-                        E_DELTA_LIMIT_EXCEEDED,
-                        "recursor all/rules exceeds MAX_DELTA_LIST_ITEMS",
-                    ));
-                }
+                ensure_list_cap(
+                    all.len().max(rules.len()),
+                    "recursor all/rules exceeds MAX_DELTA_LIST_ITEMS",
+                )?;
                 let mut eall = Vec::with_capacity(all.len());
                 for &a in all {
                     eall.push(self.encode_name(a)?);
@@ -612,9 +628,7 @@ impl<'a> DeltaEncoder<'a> {
         for &entry in &self.names {
             match entry {
                 DeltaNameEntry::Str { parent, str_idx } => {
-                    payload.push(NAME_TAG_STR);
-                    write_var_u32(&mut payload, parent);
-                    write_var_u32(&mut payload, str_idx);
+                    push_tag_u32_pair(&mut payload, NAME_TAG_STR, parent, str_idx);
                 }
                 DeltaNameEntry::Num { parent, val } => {
                     payload.push(NAME_TAG_NUM);
@@ -631,16 +645,8 @@ impl<'a> DeltaEncoder<'a> {
                     payload.push(LEVEL_TAG_SUCC);
                     write_var_u32(&mut payload, a);
                 }
-                DeltaLevel::Max(a, b) => {
-                    payload.push(LEVEL_TAG_MAX);
-                    write_var_u32(&mut payload, a);
-                    write_var_u32(&mut payload, b);
-                }
-                DeltaLevel::IMax(a, b) => {
-                    payload.push(LEVEL_TAG_IMAX);
-                    write_var_u32(&mut payload, a);
-                    write_var_u32(&mut payload, b);
-                }
+                DeltaLevel::Max(a, b) => push_tag_u32_pair(&mut payload, LEVEL_TAG_MAX, a, b),
+                DeltaLevel::IMax(a, b) => push_tag_u32_pair(&mut payload, LEVEL_TAG_IMAX, a, b),
                 DeltaLevel::Param(nm) => {
                     payload.push(LEVEL_TAG_PARAM);
                     write_var_u32(&mut payload, nm);
@@ -668,34 +674,34 @@ impl<'a> DeltaEncoder<'a> {
                     }
                 }
                 DeltaExpr::App { fn_expr, arg_expr } => {
-                    payload.push(EXPR_TAG_APP);
-                    write_var_u32(&mut payload, fn_expr);
-                    write_var_u32(&mut payload, arg_expr);
+                    push_tag_u32_pair(&mut payload, EXPR_TAG_APP, fn_expr, arg_expr);
                 }
                 DeltaExpr::Lam {
                     binder_name,
                     binder_info,
                     ty,
                     body,
-                } => {
-                    payload.push(EXPR_TAG_LAM);
-                    write_var_u32(&mut payload, binder_name);
-                    payload.push(binder_info);
-                    write_var_u32(&mut payload, ty);
-                    write_var_u32(&mut payload, body);
-                }
+                } => push_binder_expr(
+                    &mut payload,
+                    EXPR_TAG_LAM,
+                    binder_name,
+                    binder_info,
+                    ty,
+                    body,
+                ),
                 DeltaExpr::ForallE {
                     binder_name,
                     binder_info,
                     ty,
                     body,
-                } => {
-                    payload.push(EXPR_TAG_FORALL);
-                    write_var_u32(&mut payload, binder_name);
-                    payload.push(binder_info);
-                    write_var_u32(&mut payload, ty);
-                    write_var_u32(&mut payload, body);
-                }
+                } => push_binder_expr(
+                    &mut payload,
+                    EXPR_TAG_FORALL,
+                    binder_name,
+                    binder_info,
+                    ty,
+                    body,
+                ),
                 DeltaExpr::LetE {
                     decl_name,
                     ty,
@@ -785,11 +791,12 @@ impl<'a> DeltaEncoder<'a> {
                     write_var_u32(&mut payload, v);
                 }
                 DeltaDeclDetail::Quot { quot_kind } => {
+                    use QuotKind::{Ctor, Ind, Lift, Type};
                     let qtag = match quot_kind {
-                        QuotKind::Type => QUOT_TAG_TYPE,
-                        QuotKind::Ctor => QUOT_TAG_CTOR,
-                        QuotKind::Lift => QUOT_TAG_LIFT,
-                        QuotKind::Ind => QUOT_TAG_IND,
+                        Type => QUOT_TAG_TYPE,
+                        Ctor => QUOT_TAG_CTOR,
+                        Lift => QUOT_TAG_LIFT,
+                        Ind => QUOT_TAG_IND,
                     };
                     payload.push(qtag);
                 }
@@ -855,9 +862,11 @@ impl<'a> DeltaEncoder<'a> {
             }
         }
 
-        let total_len = NLD1_HEADER_BYTES.checked_add(payload.len()).ok_or_else(|| {
-            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "wire byte length overflow")
-        })?;
+        let total_len = NLD1_HEADER_BYTES
+            .checked_add(payload.len())
+            .ok_or_else(|| {
+                BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "wire byte length overflow")
+            })?;
         if total_len > MAX_DELTA_WIRE_BYTES {
             return Err(BinaryDeltaError::new(
                 E_DELTA_LIMIT_EXCEEDED,
@@ -962,4 +971,3 @@ pub fn seal_nld1_payload_digest(wire: &mut [u8]) -> Result<[u8; 32], BinaryDelta
     wire[64..96].copy_from_slice(&digest);
     Ok(digest)
 }
-

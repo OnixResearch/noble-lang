@@ -13,13 +13,7 @@
 //! - O(K + log N) sparse byte-range slice proofs (`extract_slice_proof` / `verify_slice_proof`)
 //!   authenticate arbitrary byte ranges without transferring or buffering untouched chunks.
 
-use alloc::{
-    boxed::Box,
-    collections::BTreeMap,
-    format,
-    string::String,
-    vec::Vec,
-};
+use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
 use core::fmt;
 
 use noble_verified_cores::store_core::check_bao_chunk_bounds;
@@ -105,8 +99,25 @@ impl BaoStreamError {
 
 impl fmt::Display for BaoStreamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
+        [self.code, ": ", &self.message]
+            .into_iter()
+            .try_for_each(|part| f.write_str(part))
     }
+}
+
+fn ensure_expected_chunk_len(
+    label: &str,
+    chunk_index: u64,
+    actual: usize,
+    expected: usize,
+) -> Result<(), BaoStreamError> {
+    if actual != expected {
+        return Err(BaoStreamError::new(
+            BaoStreamErrorKind::LengthMismatch,
+            format!("{label} {chunk_index} byte length {actual} != expected {expected}"),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "std")]
@@ -532,26 +543,36 @@ impl BaoStreamVerifier {
         self.aborted
     }
 
+    fn ensure_not_aborted(&self, msg: &str) -> Result<(), BaoStreamError> {
+        if self.aborted {
+            return Err(BaoStreamError::new(BaoStreamErrorKind::StreamAborted, msg));
+        }
+        Ok(())
+    }
+
     /// Incrementally verify a single 4 KiB chunk packet against `expected_root` in O(log N).
     ///
     /// On ANY error (root mismatch, OOB chunk, truncated proof, length mismatch, duplicate),
     /// permanently aborts the stream and buffers ZERO bytes from the rejected packet.
     pub fn verify_chunk(&mut self, packet: &BaoChunkPacket) -> Result<(), BaoStreamError> {
+        self.ensure_not_aborted(
+            "cannot verify chunk: Bao stream verifier already aborted after prior tamper/error",
+        )?;
+        let res = self.verify_chunk_active(packet);
+        if res.is_err() {
+            self.aborted = true;
+        }
+        res
+    }
+
+    fn verify_chunk_active(&mut self, packet: &BaoChunkPacket) -> Result<(), BaoStreamError> {
         let BaoChunkPacket {
             chunk_index,
             data,
             auth_path,
         } = packet;
 
-        if self.aborted {
-            return Err(BaoStreamError::new(
-                BaoStreamErrorKind::StreamAborted,
-                "cannot verify chunk: Bao stream verifier already aborted after prior tamper/error",
-            ));
-        }
-
         if *chunk_index >= self.chunk_count {
-            self.aborted = true;
             return Err(BaoStreamError::new(
                 BaoStreamErrorKind::ChunkOob,
                 format!(
@@ -562,20 +583,13 @@ impl BaoStreamVerifier {
         }
 
         if self.verified_chunks.contains_key(chunk_index) {
-            self.aborted = true;
             return Err(BaoStreamError::new(
                 BaoStreamErrorKind::DuplicateChunk,
                 format!("duplicate chunk index {chunk_index} rejected fail-closed"),
             ));
         }
 
-        let expected_len = match expected_chunk_len(self.total_len, *chunk_index) {
-            Ok(len) => len,
-            Err(err) => {
-                self.aborted = true;
-                return Err(err);
-            }
-        };
+        let expected_len = expected_chunk_len(self.total_len, *chunk_index)?;
         if check_bao_chunk_bounds(
             *chunk_index,
             self.chunk_count,
@@ -585,7 +599,6 @@ impl BaoStreamVerifier {
         )
         .is_err()
         {
-            self.aborted = true;
             return Err(BaoStreamError::new(
                 BaoStreamErrorKind::LengthMismatch,
                 format!(
@@ -597,26 +610,10 @@ impl BaoStreamVerifier {
             ));
         }
 
-        if data.len() != expected_len {
-            self.aborted = true;
-            return Err(BaoStreamError::new(
-                BaoStreamErrorKind::LengthMismatch,
-                format!(
-                    "chunk {chunk_index} byte length {} != expected {expected_len}",
-                    data.len()
-                ),
-            ));
-        }
+        ensure_expected_chunk_len("chunk", *chunk_index, data.len(), expected_len)?;
 
-        let turns = match expected_path_turns(*chunk_index, self.chunk_count) {
-            Ok(t) => t,
-            Err(err) => {
-                self.aborted = true;
-                return Err(err);
-            }
-        };
+        let turns = expected_path_turns(*chunk_index, self.chunk_count)?;
         if auth_path.len() != turns.len() {
-            self.aborted = true;
             return Err(BaoStreamError::new(
                 BaoStreamErrorKind::ProofTruncated,
                 format!(
@@ -627,13 +624,7 @@ impl BaoStreamVerifier {
             ));
         }
 
-        let mut cv = match bao_leaf_cv(*chunk_index, data) {
-            Ok(v) => v,
-            Err(err) => {
-                self.aborted = true;
-                return Err(err);
-            }
-        };
+        let mut cv = bao_leaf_cv(*chunk_index, data)?;
         for (sib, is_right) in auth_path.iter().zip(turns.iter()) {
             cv = if *is_right {
                 bao_parent_cv(sib, &cv)
@@ -644,7 +635,6 @@ impl BaoStreamVerifier {
 
         let computed_root = bao_finalize_root(self.total_len, &cv);
         if !ct_root_eq(&computed_root, &self.expected_root) {
-            self.aborted = true;
             return Err(BaoStreamError::new(
                 BaoStreamErrorKind::RootMismatch,
                 format!(
@@ -664,12 +654,7 @@ impl BaoStreamVerifier {
 
     /// Assemble the complete verified byte buffer once 100% of chunks have passed verification.
     pub fn finish(self) -> Result<Vec<u8>, BaoStreamError> {
-        if self.aborted {
-            return Err(BaoStreamError::new(
-                BaoStreamErrorKind::StreamAborted,
-                "cannot finish aborted Bao stream",
-            ));
-        }
+        self.ensure_not_aborted("cannot finish aborted Bao stream")?;
         if self.chunks_verified != self.chunk_count {
             return Err(BaoStreamError::new(
                 BaoStreamErrorKind::ProofTruncated,
@@ -801,15 +786,7 @@ fn verify_slice_subtree(
         })?;
         *chunk_cursor += 1;
         let expected_len = expected_chunk_len(total_len, lo)?;
-        if chunk_bytes.len() != expected_len {
-            return Err(BaoStreamError::new(
-                BaoStreamErrorKind::LengthMismatch,
-                format!(
-                    "slice chunk {lo} length {} != expected {expected_len}",
-                    chunk_bytes.len()
-                ),
-            ));
-        }
+        ensure_expected_chunk_len("slice chunk", lo, chunk_bytes.len(), expected_len)?;
         return bao_leaf_cv(lo, chunk_bytes);
     }
     let left_chunks = largest_power_of_two_less_than(count);
@@ -925,4 +902,3 @@ pub fn verify_slice_proof(
     })?;
     Ok(slice.to_vec())
 }
-

@@ -49,32 +49,44 @@ pub struct UnifiedLedgerError {
 }
 
 impl UnifiedLedgerError {
-    fn drift(detail: impl Into<String>) -> Self {
+    fn with_code(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
-            code: E_UNIFIED_LEDGER_DRIFT,
+            code,
             detail: detail.into(),
         }
+    }
+
+    fn drift(detail: impl Into<String>) -> Self {
+        Self::with_code(E_UNIFIED_LEDGER_DRIFT, detail)
     }
 
     fn must_reject_breach(detail: impl Into<String>) -> Self {
-        Self {
-            code: E_UNIFIED_LEDGER_MUST_REJECT_BREACH,
-            detail: detail.into(),
-        }
+        Self::with_code(E_UNIFIED_LEDGER_MUST_REJECT_BREACH, detail)
     }
 
     fn io(detail: impl Into<String>) -> Self {
-        Self {
-            code: E_UNIFIED_LEDGER_IO,
-            detail: detail.into(),
-        }
+        Self::with_code(E_UNIFIED_LEDGER_IO, detail)
     }
 }
 
 impl fmt::Display for UnifiedLedgerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.code, self.detail)
+        let Self { code, detail } = self;
+        f.write_str(code)?;
+        f.write_str(": ")?;
+        f.write_str(detail)
     }
+}
+
+fn ensure_drift_eq<T: PartialEq>(
+    actual: T,
+    expected: T,
+    detail: impl FnOnce() -> String,
+) -> Result<(), UnifiedLedgerError> {
+    if actual != expected {
+        return Err(UnifiedLedgerError::drift(detail()));
+    }
+    Ok(())
 }
 
 impl std::error::Error for UnifiedLedgerError {}
@@ -237,24 +249,28 @@ fn verify_baseline_summary(doc: &BaselineManifestDoc) -> Result<(), UnifiedLedge
         routes,
     } = &doc.summary;
 
-    if *total_entries != doc.outcomes.len() {
-        return Err(UnifiedLedgerError::drift(format!(
+    ensure_drift_eq(*total_entries, doc.outcomes.len(), || {
+        format!(
             "baseline-manifest summary.total_entries ({total_entries}) != outcomes.len() ({})",
             doc.outcomes.len()
-        )));
-    }
-    if *must_reject_rules != doc.must_reject.len() {
-        return Err(UnifiedLedgerError::drift(format!(
+        )
+    })?;
+    ensure_drift_eq(*must_reject_rules, doc.must_reject.len(), || {
+        format!(
             "baseline-manifest summary.must_reject_rules ({must_reject_rules}) != must_reject.len() ({})",
             doc.must_reject.len()
-        )));
-    }
-    if *baseline_corrections != doc.baseline_corrections.len() {
-        return Err(UnifiedLedgerError::drift(format!(
-            "baseline-manifest summary.baseline_corrections ({baseline_corrections}) != baseline_corrections.len() ({})",
-            doc.baseline_corrections.len()
-        )));
-    }
+        )
+    })?;
+    ensure_drift_eq(
+        *baseline_corrections,
+        doc.baseline_corrections.len(),
+        || {
+            format!(
+                "baseline-manifest summary.baseline_corrections ({baseline_corrections}) != baseline_corrections.len() ({})",
+                doc.baseline_corrections.len()
+            )
+        },
+    )?;
 
     let mut recomputed: BTreeMap<String, RouteOutcomeCounts> = BTreeMap::new();
     for outcome in &doc.outcomes {
@@ -262,19 +278,20 @@ fn verify_baseline_summary(doc: &BaselineManifestDoc) -> Result<(), UnifiedLedge
             .entry(outcome.lowering_route.as_str().to_string())
             .or_default();
         counts.total += 1;
-        match outcome.status {
-            OutcomeStatus::Compiled => counts.compiled += 1,
-            OutcomeStatus::CompileFailed => counts.compile_failed += 1,
-            OutcomeStatus::Verified => counts.verified += 1,
-            OutcomeStatus::VerifyFailed => counts.verify_failed += 1,
-            OutcomeStatus::Skipped => counts.skipped += 1,
-        }
+        let bucket = match outcome.status {
+            OutcomeStatus::Compiled => &mut counts.compiled,
+            OutcomeStatus::CompileFailed => &mut counts.compile_failed,
+            OutcomeStatus::Verified => &mut counts.verified,
+            OutcomeStatus::VerifyFailed => &mut counts.verify_failed,
+            OutcomeStatus::Skipped => &mut counts.skipped,
+        };
+        *bucket += 1;
     }
-    if *routes != recomputed {
-        return Err(UnifiedLedgerError::drift(format!(
+    ensure_drift_eq(routes, &recomputed, || {
+        format!(
             "baseline-manifest summary.routes mismatch: declared={routes:?} recomputed={recomputed:?}"
-        )));
-    }
+        )
+    })?;
     Ok(())
 }
 
@@ -285,12 +302,12 @@ fn verify_route_coverage_summary(doc: &RouteCoverageDoc) -> Result<(), UnifiedLe
         routes,
     } = &doc.summary;
 
-    if *kernels != doc.kernels.len() {
-        return Err(UnifiedLedgerError::drift(format!(
+    ensure_drift_eq(*kernels, doc.kernels.len(), || {
+        format!(
             "pcc-route-coverage summary.kernels ({kernels}) != kernels.len() ({})",
             doc.kernels.len()
-        )));
-    }
+        )
+    })?;
 
     let mut recomputed_routes: BTreeMap<String, RouteCoverageSummaryCounts> = BTreeMap::new();
     let mut recomputed_proven = 0usize;
@@ -305,14 +322,15 @@ fn verify_route_coverage_summary(doc: &RouteCoverageDoc) -> Result<(), UnifiedLe
                 verify,
                 error_code: _,
             } = entry;
-            let counts = recomputed_routes
-                .entry(route_name.clone())
-                .or_insert(RouteCoverageSummaryCounts {
-                    verified: 0,
-                    rejected: 0,
-                    skipped: 0,
-                    not_compiled: 0,
-                });
+            let counts =
+                recomputed_routes
+                    .entry(route_name.clone())
+                    .or_insert(RouteCoverageSummaryCounts {
+                        verified: 0,
+                        rejected: 0,
+                        skipped: 0,
+                        not_compiled: 0,
+                    });
             if compile != "ok" {
                 counts.not_compiled += 1;
             } else {
@@ -340,16 +358,16 @@ fn verify_route_coverage_summary(doc: &RouteCoverageDoc) -> Result<(), UnifiedLe
         }
     }
 
-    if *proven_by_some_route != recomputed_proven {
-        return Err(UnifiedLedgerError::drift(format!(
+    ensure_drift_eq(*proven_by_some_route, recomputed_proven, || {
+        format!(
             "pcc-route-coverage summary.proven_by_some_route ({proven_by_some_route}) != recomputed ({recomputed_proven})"
-        )));
-    }
-    if *routes != recomputed_routes {
-        return Err(UnifiedLedgerError::drift(format!(
+        )
+    })?;
+    ensure_drift_eq(routes, &recomputed_routes, || {
+        format!(
             "pcc-route-coverage summary.routes mismatch: declared={routes:?} recomputed={recomputed_routes:?}"
-        )));
-    }
+        )
+    })?;
     Ok(())
 }
 
@@ -416,9 +434,7 @@ pub fn verify_unified_ledger_docs(
             .outcomes
             .iter()
             .filter(|o| {
-                o.kernel == *kernel
-                    && o.lowering_route == *lowering_route
-                    && o.flags == *flags
+                o.kernel == *kernel && o.lowering_route == *lowering_route && o.flags == *flags
             })
             .collect();
         if matches.len() != 1 {
@@ -463,32 +479,40 @@ pub fn verify_unified_ledger_docs(
 
             match rejection_stage {
                 MustRejectStage::Compile => {
-                    if cov_entry.compile != *expected_error_code {
-                        return Err(UnifiedLedgerError::drift(format!(
-                            "must_reject compile control {kernel} [{route_key}] has pcc-route-coverage compile=`{}` != expected `{expected_error_code}`",
-                            cov_entry.compile
-                        )));
-                    }
+                    ensure_drift_eq(
+                        cov_entry.compile.as_str(),
+                        expected_error_code.as_str(),
+                        || {
+                            format!(
+                                "must_reject compile control {kernel} [{route_key}] has pcc-route-coverage compile=`{}` != expected `{expected_error_code}`",
+                                cov_entry.compile
+                            )
+                        },
+                    )?;
                 }
                 MustRejectStage::Verify => {
-                    if cov_entry.compile != "ok" {
-                        return Err(UnifiedLedgerError::drift(format!(
+                    ensure_drift_eq(cov_entry.compile.as_str(), "ok", || {
+                        format!(
                             "must_reject verify control {kernel} [{route_key}] unexpectedly failed compile=`{}` in pcc-route-coverage",
                             cov_entry.compile
-                        )));
-                    }
-                    if cov_entry.verify.as_deref() != Some("rejected") {
-                        return Err(UnifiedLedgerError::drift(format!(
+                        )
+                    })?;
+                    ensure_drift_eq(cov_entry.verify.as_deref(), Some("rejected"), || {
+                        format!(
                             "must_reject verify control {kernel} [{route_key}] has pcc-route-coverage verify={:?} (expected Some(\"rejected\"))",
                             cov_entry.verify
-                        )));
-                    }
-                    if cov_entry.error_code.as_deref() != Some(expected_error_code.as_str()) {
-                        return Err(UnifiedLedgerError::drift(format!(
-                            "must_reject verify control {kernel} [{route_key}] has pcc-route-coverage error_code={:?} != expected `{expected_error_code}`",
-                            cov_entry.error_code
-                        )));
-                    }
+                        )
+                    })?;
+                    ensure_drift_eq(
+                        cov_entry.error_code.as_deref(),
+                        Some(expected_error_code.as_str()),
+                        || {
+                            format!(
+                                "must_reject verify control {kernel} [{route_key}] has pcc-route-coverage error_code={:?} != expected `{expected_error_code}`",
+                                cov_entry.error_code
+                            )
+                        },
+                    )?;
                 }
             }
         }
@@ -589,42 +613,39 @@ pub fn verify_unified_ledger_docs(
                     )));
                 }
             } else {
-                if bm_diag_verify.as_deref() != rc_verify.as_deref() {
-                    return Err(UnifiedLedgerError::drift(format!(
+                ensure_drift_eq(bm_diag_verify.as_deref(), rc_verify.as_deref(), || {
+                    format!(
                         "verification status drift for {kernel} [{route_name}]: baseline diagnostic_ledger_verify={bm_diag_verify:?} vs coverage verify={rc_verify:?}"
-                    )));
-                }
-                if bm_diag_err.as_deref() != rc_error_code.as_deref() {
-                    return Err(UnifiedLedgerError::drift(format!(
+                    )
+                })?;
+                ensure_drift_eq(bm_diag_err.as_deref(), rc_error_code.as_deref(), || {
+                    format!(
                         "verification error code drift for {kernel} [{route_name}]: baseline diagnostic_ledger_error_code={bm_diag_err:?} vs coverage error_code={rc_error_code:?}"
-                    )));
-                }
-                match bm_status {
-                    OutcomeStatus::Verified => {
-                        if rc_verify.as_deref() != Some("verified") {
-                            return Err(UnifiedLedgerError::drift(format!(
-                                "baseline marks {kernel} [{route_name}] Verified but coverage verify={rc_verify:?}"
-                            )));
-                        }
-                    }
-                    OutcomeStatus::VerifyFailed => {
-                        if rc_verify.as_deref() != Some("rejected") {
-                            return Err(UnifiedLedgerError::drift(format!(
-                                "baseline marks {kernel} [{route_name}] VerifyFailed but coverage verify={rc_verify:?}"
-                            )));
-                        }
-                        if bm_error_code.as_deref() != rc_error_code.as_deref() {
-                            return Err(UnifiedLedgerError::drift(format!(
-                                "VerifyFailed error code drift for {kernel} [{route_name}]: baseline={bm_error_code:?} vs coverage={rc_error_code:?}"
-                            )));
-                        }
-                    }
-                    OutcomeStatus::Compiled | OutcomeStatus::Skipped => {}
+                    )
+                })?;
+                let expected_cov_verdict = match bm_status {
+                    OutcomeStatus::Verified => Some("verified"),
+                    OutcomeStatus::VerifyFailed => Some("rejected"),
+                    OutcomeStatus::Compiled | OutcomeStatus::Skipped => None,
                     OutcomeStatus::CompileFailed => {
                         return Err(UnifiedLedgerError::drift(format!(
                             "unreachable CompileFailed after rc_compiled check for {kernel} [{route_name}]"
                         )));
                     }
+                };
+                if let Some(expected_verdict) = expected_cov_verdict {
+                    ensure_drift_eq(rc_verify.as_deref(), Some(expected_verdict), || {
+                        format!(
+                            "baseline marks {kernel} [{route_name}] {bm_status:?} but coverage verify={rc_verify:?}"
+                        )
+                    })?;
+                }
+                if *bm_status == OutcomeStatus::VerifyFailed {
+                    ensure_drift_eq(bm_error_code.as_deref(), rc_error_code.as_deref(), || {
+                        format!(
+                                "VerifyFailed error code drift for {kernel} [{route_name}]: baseline={bm_error_code:?} vs coverage={rc_error_code:?}"
+                            )
+                    })?;
                 }
             }
         }
@@ -722,16 +743,10 @@ pub fn verify_unified_ledger_consistency(
         .join("pcc-route-coverage.json");
 
     let baseline_bytes = fs::read(&baseline_path).map_err(|e| {
-        UnifiedLedgerError::io(format!(
-            "failed reading {}: {e}",
-            baseline_path.display()
-        ))
+        UnifiedLedgerError::io(format!("failed reading {}: {e}", baseline_path.display()))
     })?;
     let coverage_bytes = fs::read(&coverage_path).map_err(|e| {
-        UnifiedLedgerError::io(format!(
-            "failed reading {}: {e}",
-            coverage_path.display()
-        ))
+        UnifiedLedgerError::io(format!("failed reading {}: {e}", coverage_path.display()))
     })?;
 
     let baseline_blake3 = blake3::hash(&baseline_bytes).to_hex().to_string();
@@ -739,16 +754,10 @@ pub fn verify_unified_ledger_consistency(
 
     let baseline_doc: BaselineManifestDoc =
         serde_json::from_slice(&baseline_bytes).map_err(|e| {
-            UnifiedLedgerError::io(format!(
-                "failed parsing {}: {e}",
-                baseline_path.display()
-            ))
+            UnifiedLedgerError::io(format!("failed parsing {}: {e}", baseline_path.display()))
         })?;
     let coverage_doc: RouteCoverageDoc = serde_json::from_slice(&coverage_bytes).map_err(|e| {
-        UnifiedLedgerError::io(format!(
-            "failed parsing {}: {e}",
-            coverage_path.display()
-        ))
+        UnifiedLedgerError::io(format!("failed parsing {}: {e}", coverage_path.display()))
     })?;
 
     let rules = default_must_reject_rules();
@@ -768,4 +777,3 @@ pub fn verify_unified_ledger_consistency(
     .map_err(|e| UnifiedLedgerError::io(format!("verus ledger check failed: {e:?}")))?;
     Ok(ledger)
 }
-

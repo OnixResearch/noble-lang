@@ -388,18 +388,18 @@ impl SplitMix64 {
     }
 
     fn next_u64(&mut self) -> u64 {
+        const ROUNDS: [(u32, u64); 2] = [(30, 0xBF58_476D_1CE4_E5B9), (27, 0x94D0_49BB_1331_11EB)];
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let z = ROUNDS.iter().fold(self.state, |acc, &(shift, mul)| {
+            (acc ^ (acc >> shift)).wrapping_mul(mul)
+        });
         z ^ (z >> 31)
     }
 
     fn next_usize(&mut self, bound: usize) -> usize {
-        if bound == 0 {
-            return 0;
-        }
-        (self.next_u64() as usize) % bound
+        bound
+            .checked_sub(1)
+            .map_or(0, |_| (self.next_u64() as usize) % bound)
     }
 }
 
@@ -438,24 +438,34 @@ fn align_up(v: usize, align: usize) -> usize {
     }
 }
 
-fn reject_symlink_if_exists(path: &Path, label: &str) -> Result<(), String> {
+pub fn reject_symlink_if_exists_tagged(
+    path: &Path,
+    label: &str,
+    symlink_code: &'static str,
+    io_code: &'static str,
+) -> Result<(), (&'static str, String)> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                Err(format!(
-                    "E_RSI_SYMLINK_REJECTED: refusing symlink for {label} `{}`",
-                    path.display()
+                Err((
+                    symlink_code,
+                    format!("refusing symlink for {label} `{}`", path.display()),
                 ))
             } else {
                 Ok(())
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!(
-            "E_RSI_IO: failed inspecting {label} `{}`: {e}",
-            path.display()
+        Err(e) => Err((
+            io_code,
+            format!("failed inspecting {label} `{}`: {e}", path.display()),
         )),
     }
+}
+
+fn reject_symlink_if_exists(path: &Path, label: &str) -> Result<(), String> {
+    reject_symlink_if_exists_tagged(path, label, "E_RSI_SYMLINK_REJECTED", "E_RSI_IO")
+        .map_err(|(code, msg)| format!("{code}: {msg}"))
 }
 
 fn read_regular_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
@@ -491,34 +501,84 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result
     Ok(buf)
 }
 
-fn write_file_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    reject_symlink_if_exists(path, "target file")?;
+pub fn write_file_atomic_checked_tagged(
+    path: &Path,
+    bytes: &[u8],
+    symlink_code: &'static str,
+    io_code: &'static str,
+) -> Result<(), (&'static str, String)> {
+    reject_symlink_if_exists_tagged(path, "target file", symlink_code, io_code)?;
     let parent = path.parent().ok_or_else(|| {
-        format!(
-            "E_RSI_IO: target path `{}` has no parent directory",
-            path.display()
+        (
+            io_code,
+            format!("target path `{}` has no parent directory", path.display()),
         )
     })?;
-    reject_symlink_if_exists(parent, "parent dir")?;
-    fs::create_dir_all(parent).map_err(|e| {
-        format!(
-            "E_RSI_IO: failed creating directory `{}`: {e}",
-            parent.display()
-        )
-    })?;
+    if !parent.as_os_str().is_empty() {
+        reject_symlink_if_exists_tagged(parent, "parent dir", symlink_code, io_code)?;
+        fs::create_dir_all(parent).map_err(|e| {
+            (
+                io_code,
+                format!("failed creating directory `{}`: {e}", parent.display()),
+            )
+        })?;
+    }
     let tmp = parent.join(format!(".tmp-{}.part", unique_ephemeral_tag()));
-    reject_symlink_if_exists(&tmp, "temp file")?;
+    reject_symlink_if_exists_tagged(&tmp, "temp file", symlink_code, io_code)?;
     fs::write(&tmp, bytes)
-        .map_err(|e| format!("E_RSI_IO: failed writing `{}`: {e}", tmp.display()))?;
+        .map_err(|e| (io_code, format!("failed writing `{}`: {e}", tmp.display())))?;
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "E_RSI_IO: failed renaming `{}` -> `{}`: {e}",
-            tmp.display(),
-            path.display()
+        return Err((
+            io_code,
+            format!(
+                "failed renaming `{}` -> `{}`: {e}",
+                tmp.display(),
+                path.display()
+            ),
         ));
     }
     Ok(())
+}
+
+fn write_file_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file_atomic_checked_tagged(path, bytes, "E_RSI_SYMLINK_REJECTED", "E_RSI_IO")
+        .map_err(|(code, msg)| format!("{code}: {msg}"))
+}
+
+#[cfg(unix)]
+pub fn write_ephemeral_exec_elf_tagged(
+    run_dir: &Path,
+    prefix: &str,
+    elf_bytes: &[u8],
+    symlink_code: &'static str,
+    io_code: &'static str,
+) -> Result<PathBuf, (&'static str, String)> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    reject_symlink_if_exists_tagged(run_dir, "run dir", symlink_code, io_code)?;
+    fs::create_dir_all(run_dir).map_err(|e| {
+        (
+            io_code,
+            format!("failed creating `{}`: {e}", run_dir.display()),
+        )
+    })?;
+    let elf_path = run_dir.join(format!("{prefix}-{}.elf", unique_ephemeral_tag()));
+    reject_symlink_if_exists_tagged(&elf_path, "ephemeral exec ELF", symlink_code, io_code)?;
+    fs::write(&elf_path, elf_bytes).map_err(|e| {
+        (
+            io_code,
+            format!("failed writing `{}`: {e}", elf_path.display()),
+        )
+    })?;
+    if let Err(e) = fs::set_permissions(&elf_path, fs::Permissions::from_mode(0o700)) {
+        let _ = fs::remove_file(&elf_path);
+        return Err((
+            io_code,
+            format!("failed chmod 0700 `{}`: {e}", elf_path.display()),
+        ));
+    }
+    Ok(elf_path)
 }
 
 /// Compute canonical 4-layer (`spec_id`, `contract_id`, `abi_id`) BLAKE3 identities
@@ -566,17 +626,13 @@ fn compute_4layer_identities(
 fn extract_4arg_buffer_sizes(prog: &StoreWorldSsaProgram) -> (usize, usize) {
     let pre = prog.entry_pre();
     let find_sz = |arg_idx: usize, default_sz: usize| -> usize {
-        for &(idx, sz) in &pre.writable_const {
-            if idx == arg_idx {
-                return usize::try_from(sz).unwrap_or(default_sz).max(64);
-            }
-        }
-        for &(idx, sz) in &pre.readable_const {
-            if idx == arg_idx {
-                return usize::try_from(sz).unwrap_or(default_sz).max(64);
-            }
-        }
-        default_sz
+        pre.writable_const
+            .iter()
+            .chain(pre.readable_const.iter())
+            .find(|&&(idx, _)| idx == arg_idx)
+            .map_or(default_sz, |&(_, sz)| {
+                usize::try_from(sz).unwrap_or(default_sz).max(64)
+            })
     };
     (find_sz(0, 256), find_sz(1, 256))
 }
@@ -603,21 +659,58 @@ fn eval_spec_oracle(prog: &StoreWorldSsaProgram, vec: &DstVector) -> Result<Eval
     Ok(EvalOutcome { rc, ctx_out })
 }
 
-fn write_u16_le(buf: &mut [u8], off: usize, v: u16) {
-    if let Some(dst) = buf.get_mut(off..off.saturating_add(2)) {
-        dst.copy_from_slice(&v.to_le_bytes());
+fn write_le_bytes(buf: &mut [u8], off: usize, bytes: &[u8]) {
+    if let Some(dst) = buf.get_mut(off..off.saturating_add(bytes.len())) {
+        dst.copy_from_slice(bytes);
     }
 }
 
-fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
-    if let Some(dst) = buf.get_mut(off..off.saturating_add(4)) {
-        dst.copy_from_slice(&v.to_le_bytes());
+fn push_encoded_vector(
+    vectors: &mut Vec<DstVector>,
+    ctx_len: usize,
+    io_len: usize,
+    encoded: &[u8],
+    in_len: i64,
+) {
+    vectors.push(make_encoded_vector(ctx_len, io_len, encoded, in_len, 0));
+}
+
+fn dst_random_bytes(rng: &mut SplitMix64, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    for chunk in buf.chunks_mut(8) {
+        let w = rng.next_u64().to_le_bytes();
+        chunk.copy_from_slice(&w[..chunk.len()]);
+    }
+    buf
+}
+
+fn dst_maybe_corrupt_mask(rng: &mut SplitMix64, denom: usize, mask: u64, bad_bit: u64) -> u64 {
+    if rng.next_usize(denom) == 0 {
+        mask | bad_bit
+    } else {
+        mask & rng.next_u64()
     }
 }
 
-fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
-    if let Some(dst) = buf.get_mut(off..off.saturating_add(8)) {
-        dst.copy_from_slice(&v.to_le_bytes());
+fn dst_maybe_step_u64(
+    rng: &mut SplitMix64,
+    denom: usize,
+    base: u64,
+    dec: u64,
+    add_mod: u64,
+) -> u64 {
+    if rng.next_usize(denom) == 0 {
+        base.saturating_sub(dec)
+    } else {
+        base.saturating_add(rng.next_u64() % add_mod)
+    }
+}
+
+fn dst_maybe_zero_hash32_if(rng: &mut SplitMix64, cond: bool, denom: usize, fill: u8) -> [u8; 32] {
+    if cond && rng.next_usize(denom) == 0 {
+        [0u8; 32]
+    } else {
+        [fill; 32]
     }
 }
 
@@ -646,10 +739,10 @@ fn make_cic_budget_vector(
     univ: u32,
 ) -> DstVector {
     make_cic_vector(ctx_len, io_len, 0, |io| {
-        write_u64_le(io, 0, fuel);
-        write_u64_le(io, 8, arena);
-        write_u32_le(io, 16, whnf);
-        write_u32_le(io, 20, univ);
+        write_le_bytes(io, 0, &fuel.to_le_bytes());
+        write_le_bytes(io, 8, &arena.to_le_bytes());
+        write_le_bytes(io, 16, &whnf.to_le_bytes());
+        write_le_bytes(io, 20, &univ.to_le_bytes());
     })
 }
 
@@ -671,7 +764,7 @@ fn make_cic_overlay_vector(
         .into_iter()
         .enumerate()
         {
-            write_u32_le(io, idx * 4, val);
+            write_le_bytes(io, idx * 4, &val.to_le_bytes());
         }
     })
 }
@@ -687,12 +780,12 @@ fn make_cic_delta_vector(
     stmt_eq: u32,
 ) -> DstVector {
     make_cic_vector(ctx_len, io_len, 2, |io| {
-        write_u64_le(io, 0, code_len);
+        write_le_bytes(io, 0, &code_len.to_le_bytes());
         for (idx, val) in [exp_nz, mean_nz, code_eq, mean_eq, stmt_eq]
             .into_iter()
             .enumerate()
         {
-            write_u32_le(io, 8 + idx * 4, val);
+            write_le_bytes(io, 8 + idx * 4, &val.to_le_bytes());
         }
     })
 }
@@ -763,27 +856,27 @@ fn build_elf64_pvh_image(
     img[4] = 2; // ELFCLASS64
     img[5] = 1; // ELFDATA2LSB
     img[6] = 1; // EV_CURRENT
-    write_u16_le(&mut img, 16, e_type);
-    write_u16_le(&mut img, 18, e_machine);
-    write_u32_le(&mut img, 20, 1); // EV_CURRENT
-    write_u64_le(&mut img, 24, e_entry);
-    write_u64_le(&mut img, 32, e_phoff);
-    write_u16_le(&mut img, 52, 64); // e_ehsize
-    write_u16_le(&mut img, 54, 56); // e_phentsize
-    write_u16_le(&mut img, 56, phdrs.len() as u16);
+    write_le_bytes(&mut img, 16, &e_type.to_le_bytes());
+    write_le_bytes(&mut img, 18, &e_machine.to_le_bytes());
+    write_le_bytes(&mut img, 20, &1u32.to_le_bytes()); // EV_CURRENT
+    write_le_bytes(&mut img, 24, &e_entry.to_le_bytes());
+    write_le_bytes(&mut img, 32, &e_phoff.to_le_bytes());
+    write_le_bytes(&mut img, 52, &64u16.to_le_bytes()); // e_ehsize
+    write_le_bytes(&mut img, 54, &56u16.to_le_bytes()); // e_phentsize
+    write_le_bytes(&mut img, 56, &(phdrs.len() as u16).to_le_bytes());
 
     if let Ok(base_off) = usize::try_from(e_phoff) {
         for (idx, p) in phdrs.iter().enumerate() {
             let off = base_off.saturating_add(idx.saturating_mul(56));
             if off.saturating_add(56) <= img.len() {
-                write_u32_le(&mut img, off, p.p_type);
-                write_u32_le(&mut img, off + 4, p.p_flags);
-                write_u64_le(&mut img, off + 8, p.p_offset);
-                write_u64_le(&mut img, off + 16, p.p_vaddr);
-                write_u64_le(&mut img, off + 24, p.p_paddr);
-                write_u64_le(&mut img, off + 32, p.p_filesz);
-                write_u64_le(&mut img, off + 40, p.p_memsz);
-                write_u64_le(&mut img, off + 48, 0x1000);
+                write_le_bytes(&mut img, off, &p.p_type.to_le_bytes());
+                write_le_bytes(&mut img, off + 4, &p.p_flags.to_le_bytes());
+                write_le_bytes(&mut img, off + 8, &p.p_offset.to_le_bytes());
+                write_le_bytes(&mut img, off + 16, &p.p_vaddr.to_le_bytes());
+                write_le_bytes(&mut img, off + 24, &p.p_paddr.to_le_bytes());
+                write_le_bytes(&mut img, off + 32, &p.p_filesz.to_le_bytes());
+                write_le_bytes(&mut img, off + 40, &p.p_memsz.to_le_bytes());
+                write_le_bytes(&mut img, off + 48, &0x1000u64.to_le_bytes());
             }
         }
     }
@@ -1128,7 +1221,7 @@ fn generate_chaoscontrol_dst_vectors(
 
             // 3: Hostile ET_DYN -> 4
             let mut bad_et_dyn = valid_x86.clone();
-            write_u16_le(&mut bad_et_dyn, 16, ET_DYN);
+            write_le_bytes(&mut bad_et_dyn, 16, &ET_DYN.to_le_bytes());
             vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_et_dyn, None));
 
             // 4: Hostile PT_DYNAMIC -> 9
@@ -1369,7 +1462,7 @@ fn generate_chaoscontrol_dst_vectors(
 
             // 14: Hostile bad e_machine (EM_386 = 3) -> 5
             let mut bad_mach = valid_x86.clone();
-            write_u16_le(&mut bad_mach, 18, 3);
+            write_le_bytes(&mut bad_mach, 18, &3u16.to_le_bytes());
             vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_mach, None));
 
             // 15: Hostile truncated in_len = 63 -> 1
@@ -1387,31 +1480,31 @@ fn generate_chaoscontrol_dst_vectors(
             vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_data, None));
 
             let mut bad_ehsize = valid_x86.clone();
-            write_u16_le(&mut bad_ehsize, 52, 60);
+            write_le_bytes(&mut bad_ehsize, 52, &60u16.to_le_bytes());
             vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_ehsize, None));
 
             let mut bad_phent = valid_x86.clone();
-            write_u16_le(&mut bad_phent, 54, 32);
+            write_le_bytes(&mut bad_phent, 54, &32u16.to_le_bytes());
             vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_phent, None));
 
             let mut bad_phnum0 = valid_x86.clone();
-            write_u16_le(&mut bad_phnum0, 56, 0);
+            write_le_bytes(&mut bad_phnum0, 56, &0u16.to_le_bytes());
             vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_phnum0, None));
 
             let mut bad_phnum17 = valid_x86.clone();
-            write_u16_le(&mut bad_phnum17, 56, 17);
+            write_le_bytes(&mut bad_phnum17, 56, &17u16.to_le_bytes());
             vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_phnum17, None));
 
             let mut bad_phoff_low = valid_x86.clone();
-            write_u64_le(&mut bad_phoff_low, 32, 32);
+            write_le_bytes(&mut bad_phoff_low, 32, &32u64.to_le_bytes());
             vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_phoff_low, None));
 
             let mut bad_phoff_oob = valid_x86.clone();
-            write_u64_le(&mut bad_phoff_oob, 32, 992);
+            write_le_bytes(&mut bad_phoff_oob, 32, &992u64.to_le_bytes());
             vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_phoff_oob, None));
 
             let mut bad_phoff_ovf = valid_x86.clone();
-            write_u64_le(&mut bad_phoff_ovf, 32, u64::MAX - 8);
+            write_le_bytes(&mut bad_phoff_ovf, 32, &(u64::MAX - 8).to_le_bytes());
             vectors.push(make_elf_pvh_vector(ctx_len, io_len, &bad_phoff_ovf, None));
 
             let bad_phys_ovf = build_elf64_pvh_image(
@@ -1768,13 +1861,13 @@ fn generate_chaoscontrol_dst_vectors(
                 authority_import_id: [0x55u8; 32],
             };
             let mut push = |input: &Stage1OsRolesInput, in_len: i64| {
-                vectors.push(make_encoded_vector(
+                push_encoded_vector(
+                    &mut vectors,
                     ctx_len,
                     io_len,
                     &encode_stage1_os_roles(input),
                     in_len,
-                    0,
-                ));
+                );
             };
             push(&valid_or, 256);
             push(&valid_or, 255);
@@ -1819,13 +1912,13 @@ fn generate_chaoscontrol_dst_vectors(
                 dep_closure_blake3: [0x55u8; 32],
             };
             let mut push = |input: &Stage1ClaimRegistryInput, in_len: i64| {
-                vectors.push(make_encoded_vector(
+                push_encoded_vector(
+                    &mut vectors,
                     ctx_len,
                     io_len,
                     &encode_stage1_claim_registry(input),
                     in_len,
-                    0,
-                ));
+                );
             };
             push(&valid_cr, 256);
             push(&valid_cr, 255);
@@ -1874,13 +1967,13 @@ fn generate_chaoscontrol_dst_vectors(
                 payload_blake3: [0xBBu8; 32],
             };
             let mut push = |input: &Stage1BinaryDeltaInput, in_len: i64| {
-                vectors.push(make_encoded_vector(
+                push_encoded_vector(
+                    &mut vectors,
                     ctx_len,
                     io_len,
                     &encode_stage1_binary_delta(input),
                     in_len,
-                    0,
-                ));
+                );
             };
             push(&valid_bd, 256);
             push(&valid_bd, 255);
@@ -1959,11 +2052,7 @@ fn generate_chaoscontrol_dst_vectors(
                         ctx_len, io_len, code_len, exp_nz, mean_nz, code_eq, mean_eq, stmt_eq,
                     ));
                 } else {
-                    let mut io = vec![0u8; io_len];
-                    for chunk in io.chunks_mut(8) {
-                        let w = rng.next_u64().to_le_bytes();
-                        chunk.copy_from_slice(&w[..chunk.len()]);
-                    }
+                    let io = dst_random_bytes(&mut rng, io_len);
                     let arg = 32 + (rng.next_u64() % 225) as i64;
                     let bad_op = 3 + (rng.next_u64() % 120) as i64;
                     vectors.push(DstVector {
@@ -1983,11 +2072,7 @@ fn generate_chaoscontrol_dst_vectors(
                 } else {
                     then_m & else_m
                 };
-                let read = if rng.next_usize(4) == 0 {
-                    join | 0x1000
-                } else {
-                    join & rng.next_u64()
-                };
+                let read = dst_maybe_corrupt_mask(&mut rng, 4, join, 0x1000);
                 let input = Stage1NssaDefInitInput {
                     magic: if rng.next_usize(8) == 0 {
                         STAGE1_NSSA_DEFINIT_MAGIC ^ 2
@@ -2084,11 +2169,7 @@ fn generate_chaoscontrol_dst_vectors(
                         4u32 // PF_R
                     };
                     let fsz = 16 + (rng.next_u64() % 64);
-                    let msz = if rng.next_usize(12) == 0 {
-                        fsz.saturating_sub(8)
-                    } else {
-                        fsz.saturating_add(rng.next_u64() % 0x1000)
-                    };
+                    let msz = dst_maybe_step_u64(&mut rng, 12, fsz, 8, 0x1000);
                     let vaddr = if s > 0 && rng.next_usize(9) == 0 {
                         // Force overlap with previous physical segment
                         cur_addr.saturating_sub(0x800)
@@ -2464,21 +2545,13 @@ fn generate_chaoscontrol_dst_vectors(
                         0
                     },
                     defined_mask: def_mask,
-                    read_mask: if rng.next_usize(10) == 0 {
-                        def_mask | 0x8000
-                    } else {
-                        def_mask & rng.next_u64()
-                    },
+                    read_mask: dst_maybe_corrupt_mask(&mut rng, 10, def_mask, 0x8000),
                     init_param_mask: 0x000F,
                     sw_import_id: dst_maybe_zero_hash32(&mut rng, 12, 0x11u8),
                     prog_merkle_blake3: [0x22u8; 32],
                     contract_blake3: [0x33u8; 32],
                     effects_blake3: [0x44u8; 32],
-                    authority_import_id: if consumes && rng.next_usize(10) == 0 {
-                        [0u8; 32]
-                    } else {
-                        [0x55u8; 32]
-                    },
+                    authority_import_id: dst_maybe_zero_hash32_if(&mut rng, consumes, 10, 0x55u8),
                 };
                 vectors.push(make_encoded_vector(
                     ctx_len,
@@ -2503,11 +2576,7 @@ fn generate_chaoscontrol_dst_vectors(
                     },
                     claim_kind_tag: 1 + (rng.next_u64() % 5) as u32,
                     old_version: old_ver,
-                    new_version: if rng.next_usize(10) == 0 {
-                        old_ver.saturating_sub(1)
-                    } else {
-                        old_ver + (rng.next_u64() % 5) as u32
-                    },
+                    new_version: dst_maybe_step_u64(&mut rng, 10, u64::from(old_ver), 1, 5) as u32,
                     old_provenance_rank: 2,
                     new_provenance_rank: if rng.next_usize(10) == 0 { 1 } else { 3 },
                     dep_min_provenance_rank: STAGE1_CLAIM_PROV_MECHANICALLY_CHECKED,
@@ -2548,11 +2617,7 @@ fn generate_chaoscontrol_dst_vectors(
                     spec_id: [0x22u8; 32],
                     contract_id: [0x33u8; 32],
                     artifact_blake3: [0x44u8; 32],
-                    dep_closure_blake3: if dep_cnt > 0 && rng.next_usize(10) == 0 {
-                        [0u8; 32]
-                    } else {
-                        [0x55u8; 32]
-                    },
+                    dep_closure_blake3: dst_maybe_zero_hash32_if(&mut rng, dep_cnt > 0, 10, 0x55u8),
                 };
                 vectors.push(make_encoded_vector(
                     ctx_len,
@@ -2645,11 +2710,7 @@ fn generate_chaoscontrol_dst_vectors(
             | Stage1TcbRole::ManifestPinGate
             | Stage1TcbRole::LinkedSubsumptionGate
             | Stage1TcbRole::OptionBCustodyGate => {
-                let mut io = vec![0u8; io_len];
-                for chunk in io.chunks_mut(8) {
-                    let w = rng.next_u64().to_le_bytes();
-                    chunk.copy_from_slice(&w[..chunk.len()]);
-                }
+                let io = dst_random_bytes(&mut rng, io_len);
                 let op = (rng.next_u64() % 4) as i64;
                 let arg = (rng.next_u64() % (io_len.max(1) as u64)) as i64;
                 vectors.push(DstVector {
@@ -3039,8 +3100,6 @@ fn batch_exec_x86_64_4arg(
     io_len: usize,
     vectors: &[DstVector],
 ) -> Result<Vec<EvalOutcome>, String> {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let (elf_bytes, kernel_off) =
         build_batched_static_x86_64_4arg_elf(sealed_code, ctx_len, io_len, vectors)?;
     let embedded_slice = elf_bytes
@@ -3052,32 +3111,26 @@ fn batch_exec_x86_64_4arg(
         );
     }
 
-    reject_symlink_if_exists(run_dir, "run dir")?;
-    fs::create_dir_all(run_dir)
-        .map_err(|e| format!("E_RSI_IO: failed creating `{}`: {e}", run_dir.display()))?;
-    let elf_path = run_dir.join(format!(".rsi-exec-{}.elf", unique_ephemeral_tag()));
-    reject_symlink_if_exists(&elf_path, "ephemeral exec ELF")?;
-    fs::write(&elf_path, &elf_bytes)
-        .map_err(|e| format!("E_RSI_IO: failed writing `{}`: {e}", elf_path.display()))?;
-    if let Err(e) = fs::set_permissions(&elf_path, fs::Permissions::from_mode(0o700)) {
-        let _ = fs::remove_file(&elf_path);
-        return Err(format!(
-            "E_RSI_IO: failed chmod 0700 `{}`: {e}",
-            elf_path.display()
-        ));
-    }
+    let elf_path = write_ephemeral_exec_elf_tagged(
+        run_dir,
+        ".rsi-exec",
+        &elf_bytes,
+        "E_RSI_SYMLINK_REJECTED",
+        "E_RSI_IO",
+    )
+    .map_err(|(code, msg)| format!("{code}: {msg}"))?;
 
     let output_res = Command::new(&elf_path).output();
     let _ = fs::remove_file(&elf_path);
 
     let output =
         output_res.map_err(|e| format!("E_RSI_EXEC_SPAWN: failed running live x86-64 ELF: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "E_RSI_EXEC_TRAP: live x86-64 execution trapped/failed ({})",
-            output.status
-        ));
-    }
+    check_cmd_output_ok(
+        &output,
+        "E_RSI_EXEC_TRAP",
+        &format!("live x86-64 execution trapped/failed ({})", output.status),
+        false,
+    )?;
 
     let out_stride = ctx_len.saturating_add(16);
     let expected_stdout_len = vectors.len().saturating_mul(out_stride);
@@ -3120,6 +3173,34 @@ fn batch_exec_x86_64_4arg(
     _vectors: &[DstVector],
 ) -> Result<Vec<EvalOutcome>, String> {
     Err("E_RSI_UNSUPPORTED_ARCH: live x86-64 silicon execution requires Linux x86_64".to_string())
+}
+
+fn advance_ddmin_granularity(n: &mut usize, len: usize) -> bool {
+    if *n >= len {
+        return false;
+    }
+    *n = (*n).saturating_mul(2).min(len);
+    true
+}
+
+fn check_cmd_output_ok(
+    out: &std::process::Output,
+    code: &str,
+    label: &str,
+    include_stdout: bool,
+) -> Result<(), String> {
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if include_stdout {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Err(format!("{code}: {label}:\n{stdout}\n{stderr}"))
+    } else if stderr.is_empty() {
+        Err(format!("{code}: {label}"))
+    } else {
+        Err(format!("{code}: {label}:\n{stderr}"))
+    }
 }
 
 /// Deterministic `ddmin` delta-debugging shrinker over failing vector sequences, followed by
@@ -3186,11 +3267,8 @@ where
             }
             start = end;
         }
-        if !reduced {
-            if n >= indices.len() {
-                break;
-            }
-            n = (n.saturating_mul(2)).min(indices.len());
+        if !reduced && !advance_ddmin_granularity(&mut n, indices.len()) {
+            break;
         }
     }
 
@@ -3239,11 +3317,8 @@ where
                 }
                 start = end;
             }
-            if !reduced {
-                if pn >= active_positions.len() {
-                    break;
-                }
-                pn = (pn.saturating_mul(2)).min(active_positions.len());
+            if !reduced && !advance_ddmin_granularity(&mut pn, active_positions.len()) {
+                break;
             }
         }
     }
@@ -3381,37 +3456,32 @@ fn run_chaoscontrol_dst_prefalsifier(
     })
 }
 
-fn find_lean_and_export_bins() -> Result<(PathBuf, PathBuf), String> {
+pub fn find_lean_and_export_bins() -> Result<(PathBuf, PathBuf), String> {
     let mut dirs = Vec::new();
-    if let Some(d) = env::var_os("NOBLE_LEAN_BIN_DIR") {
-        if !d.is_empty() {
-            dirs.push(PathBuf::from(d));
-        }
+    if let Some(d) = env::var_os("NOBLE_LEAN_BIN_DIR").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(d));
     }
-    if let Some(d) = env::var_os("NOBLE_TOOLCHAIN_DIR") {
-        if !d.is_empty() {
-            let root = PathBuf::from(d);
-            dirs.push(root.join("bin"));
-            dirs.push(root);
-        }
+    if let Some(d) = env::var_os("NOBLE_TOOLCHAIN_DIR").filter(|v| !v.is_empty()) {
+        let root = PathBuf::from(d);
+        dirs.push(root.join("bin"));
+        dirs.push(root);
     }
-    if let Some(p) = env::var_os("PATH") {
-        dirs.extend(env::split_paths(&p));
-    }
-    for dir in dirs {
-        let lean = dir.join("lean");
-        let exp = dir.join("leanexport");
-        if lean.is_file() && exp.is_file() {
-            return Ok((lean, exp));
-        }
-    }
-    Err(
-        "E_RSI_LEAN_NOT_FOUND: pinned Lean 4.35 `lean` and `leanexport` not found on NOBLE_LEAN_BIN_DIR or PATH"
-            .to_string(),
-    )
+    dirs.extend(
+        env::var_os("PATH")
+            .into_iter()
+            .flat_map(|p| env::split_paths(&p).collect::<Vec<_>>())
+            .filter(|e| !e.as_os_str().is_empty()),
+    );
+    dirs.into_iter()
+        .map(|dir| (dir.join("lean"), dir.join("leanexport")))
+        .find(|(lean, exp)| lean.is_file() && exp.is_file())
+        .ok_or_else(|| {
+            "E_RSI_LEAN_NOT_FOUND: pinned Lean 4.35 `lean` and `leanexport` not found on NOBLE_LEAN_BIN_DIR or PATH"
+                .to_string()
+        })
 }
 
-fn format_flat_u8_list_for_lean(chunk: &[u8]) -> String {
+pub fn format_flat_u8_list_for_lean(chunk: &[u8]) -> String {
     let mut s = String::with_capacity(chunk.len().saturating_mul(6).saturating_add(4));
     s.push('[');
     for (i, b) in chunk.iter().enumerate() {
@@ -3424,21 +3494,24 @@ fn format_flat_u8_list_for_lean(chunk: &[u8]) -> String {
     s
 }
 
-fn format_chunked_u8_let_tails_for_lean(bytes: &[u8]) -> String {
+pub fn format_chunked_u8_let_tails_for_lean(bytes: &[u8]) -> String {
     let chunks: Vec<&[u8]> = bytes.chunks(128).collect();
     let groups: Vec<&[&[u8]]> = chunks.chunks(16).collect();
     if groups.len() <= 1 {
-        let mut out = String::from("[");
-        for (ci, c) in chunks.iter().enumerate() {
-            if ci > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&format_flat_u8_list_for_lean(c));
-        }
-        out.push(']');
-        return out;
+        let joined: Vec<String> = chunks
+            .iter()
+            .map(|c| format_flat_u8_list_for_lean(c))
+            .collect();
+        return format!("[{}]", joined.join(", "));
     }
 
+    let push_cons_group = |out: &mut String, grp: &[&[u8]], tail: &str| {
+        for c in grp {
+            out.push_str(&format_flat_u8_list_for_lean(c));
+            out.push_str(" :: ");
+        }
+        out.push_str(tail);
+    };
     let mut out = String::with_capacity(bytes.len().saturating_mul(7).saturating_add(512));
     for gi in (1..groups.len()).rev() {
         let tail_ref = if gi + 1 == groups.len() {
@@ -3447,19 +3520,11 @@ fn format_chunked_u8_let_tails_for_lean(bytes: &[u8]) -> String {
             format!("t{}", gi + 1)
         };
         out.push_str(&format!("  let t{gi} : List (List UInt8) :=\n    "));
-        for c in groups[gi] {
-            out.push_str(&format_flat_u8_list_for_lean(c));
-            out.push_str(" :: ");
-        }
-        out.push_str(&tail_ref);
+        push_cons_group(&mut out, groups[gi], &tail_ref);
         out.push('\n');
     }
     out.push_str("  ");
-    for c in groups[0] {
-        out.push_str(&format_flat_u8_list_for_lean(c));
-        out.push_str(" :: ");
-    }
-    out.push_str("t1");
+    push_cons_group(&mut out, groups[0], "t1");
     out
 }
 
@@ -3511,13 +3576,12 @@ fn compile_and_export_lean_module(
         .arg(&lean_path)
         .output()
         .map_err(|e| format!("E_RSI_LEAN_SPAWN: failed spawning lean: {e}"))?;
-    if !compile_out.status.success() {
-        return Err(format!(
-            "E_RSI_LEAN_COMPILE: Lean 4.35 failed for `{module_name}`:\n{}\n{}",
-            String::from_utf8_lossy(&compile_out.stdout),
-            String::from_utf8_lossy(&compile_out.stderr)
-        ));
-    }
+    check_cmd_output_ok(
+        &compile_out,
+        "E_RSI_LEAN_COMPILE",
+        &format!("Lean 4.35 failed for `{module_name}`"),
+        true,
+    )?;
 
     let mut exp = Command::new(leanexport_bin);
     exp.env("PATH", &combined_path)
@@ -3530,12 +3594,12 @@ fn compile_and_export_lean_module(
     let exp_out = exp
         .output()
         .map_err(|e| format!("E_RSI_LEANEXPORT_SPAWN: failed spawning leanexport: {e}"))?;
-    if !exp_out.status.success() {
-        return Err(format!(
-            "E_RSI_LEANEXPORT_FAILED: leanexport failed for `{module_name}`:\n{}",
-            String::from_utf8_lossy(&exp_out.stderr)
-        ));
-    }
+    check_cmd_output_ok(
+        &exp_out,
+        "E_RSI_LEANEXPORT_FAILED",
+        &format!("leanexport failed for `{module_name}`"),
+        false,
+    )?;
     String::from_utf8(exp_out.stdout)
         .map_err(|e| format!("E_RSI_LEANEXPORT_UTF8: non-UTF8 export: {e}"))
 }
@@ -3797,7 +3861,7 @@ impl ExecMemoryPort for NativeStaticElfStage1Port {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), ExecMemoryError> {
-        self.inner.write_code(region, offset, bytes)
+        ExecMemoryPort::write_code(&mut self.inner, region, offset, bytes)
     }
 
     fn seal_rx_and_flush(
@@ -4148,18 +4212,27 @@ pub fn run_autonomous_rsi_store_loop(
     }))
     .map_err(|e| format!("E_RSI_JSON: {e}"))?;
 
+    let build_pkg = |mod_name: &str, stack: usize, text: &[u8], elf: &[u8], meta: &[u8]| {
+        build_code_bound_npkg_v3(
+            store_dir,
+            &lean_bin,
+            &leanexport_bin,
+            &lean_base,
+            mod_name,
+            symbol_name,
+            spec_id_before,
+            contract_id,
+            abi_id,
+            stack,
+            text,
+            elf,
+            meta,
+        )
+    };
     let (baseline_npkg_bytes, candidate_npkg_bytes) = std::thread::scope(|scope| {
         let b_handle = scope.spawn(|| {
-            build_code_bound_npkg_v3(
-                store_dir,
-                &lean_bin,
-                &leanexport_bin,
-                &lean_base,
+            build_pkg(
                 "RsiStoreLoopProofBaseline",
-                symbol_name,
-                spec_id_before,
-                contract_id,
-                abi_id,
                 baseline_art.static_stack_bound_bytes,
                 &baseline_art.linked_text_bytes,
                 &baseline_art.elf_bytes,
@@ -4167,16 +4240,8 @@ pub fn run_autonomous_rsi_store_loop(
             )
         });
         let c_handle = scope.spawn(|| {
-            build_code_bound_npkg_v3(
-                store_dir,
-                &lean_bin,
-                &leanexport_bin,
-                &lean_base,
+            build_pkg(
                 "RsiStoreLoopProofCandidate",
-                symbol_name,
-                spec_id_before,
-                contract_id,
-                abi_id,
                 candidate_art.static_stack_bound_bytes,
                 &candidate_art.text_bytes,
                 &candidate_art.elf_bytes,
@@ -4347,21 +4412,13 @@ pub fn run_autonomous_rsi_store_loop(
             "E_RSI_OLD_RX_NOT_UNMAPPED: displaced Gen-1 RX region is not GuardUnmapped".to_string(),
         );
     }
-    match port.read_sealed_bytes(old_region_id) {
-        Err(e) if e.code == E_EXEC_MEM_ALREADY_REVOKED => {}
-        Err(e) => {
-            return Err(format!(
-                "E_RSI_OLD_RX_WRONG_ERR: expected {E_EXEC_MEM_ALREADY_REVOKED}, got {}",
-                e.code
-            ));
-        }
-        Ok(_) => {
-            return Err(
-                "E_RSI_OLD_RX_STILL_READABLE: displaced Gen-1 RX region remained readable after revocation"
-                    .to_string(),
-            );
-        }
-    }
+    expect_err_code(
+        port.read_sealed_bytes(old_region_id),
+        |e| e.code,
+        E_EXEC_MEM_ALREADY_REVOKED,
+        "E_RSI_OLD_RX_WRONG_ERR",
+        "E_RSI_OLD_RX_STILL_READABLE: displaced Gen-1 RX region remained readable after revocation",
+    )?;
     let active_rx_regions_after_hotswap = port.active_rx_region_count();
     let revoked_rx_regions_after_hotswap = port.revoked_rx_region_count();
     if active_rx_regions_after_hotswap != 1 || revoked_rx_regions_after_hotswap != 1 {
@@ -4431,6 +4488,28 @@ pub fn run_autonomous_rsi_store_loop(
     Ok(receipt)
 }
 
+fn expect_err_code<T, E>(
+    res: Result<T, E>,
+    code_of: impl FnOnce(&E) -> &'static str,
+    expected_code: &'static str,
+    wrong_err_prefix: &str,
+    ok_err_msg: &str,
+) -> Result<(), String> {
+    match res {
+        Err(e) => {
+            let actual = code_of(&e);
+            if actual == expected_code {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{wrong_err_prefix}: expected {expected_code}, got {actual}"
+                ))
+            }
+        }
+        Ok(_) => Err(ok_err_msg.to_string()),
+    }
+}
+
 /// Admits a CAS-published `elf_pvh_gate` `.npkg` v3 package strictly through Stage 0's
 /// `admit_stage1_tcb_kernel` into a fresh [`Stage1SelfHostedTcbRegistry`] (`StrictNpkgV3Only`,
 /// ZERO Rust fallback), verifies fail-closed unadmitted rejection and `> 4096`-byte input
@@ -4468,21 +4547,13 @@ pub fn dispatch_cas_elf_pvh_gate_batch(
     let mut registry = Stage1SelfHostedTcbRegistry::new();
 
     // 1. Fail-closed before Stage-0 admission (ZERO Rust fallback).
-    match registry.dispatch_stage1_elf_pvh_gate(&port, b"\x7fELF") {
-        Err(e) if e.code == E_STAGE1_TCB_KERNEL_NOT_ADMITTED => {}
-        Err(e) => {
-            return Err(format!(
-                "E_RSI_ELF_PVH_UNADMITTED_ERR: expected {E_STAGE1_TCB_KERNEL_NOT_ADMITTED}, got {}",
-                e.code
-            ));
-        }
-        Ok(_) => {
-            return Err(
-                "E_RSI_ELF_PVH_UNADMITTED_BYPASS: dispatch succeeded before Stage-0 admission"
-                    .to_string(),
-            );
-        }
-    }
+    expect_err_code(
+        registry.dispatch_stage1_elf_pvh_gate(&port, b"\x7fELF"),
+        |e| e.code,
+        E_STAGE1_TCB_KERNEL_NOT_ADMITTED,
+        "E_RSI_ELF_PVH_UNADMITTED_ERR",
+        "E_RSI_ELF_PVH_UNADMITTED_BYPASS: dispatch succeeded before Stage-0 admission",
+    )?;
 
     // 2. Admit & install strictly via Stage-0 `admit_stage1_tcb_kernel`.
     let handle = admit_stage1_tcb_kernel(
