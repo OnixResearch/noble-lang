@@ -30,10 +30,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::hygiene::scan_nested_block_comment_end;
+use crate::hygiene::{mask_rust_bytes, rust_byte_classes, ByteClass};
 use crate::util::{
-    contains_bounded_word, contains_nix_attr_word, extract_flake_checks_body,
+    contains_bounded_word, contains_nix_attr_word, ensure, extract_flake_checks_body,
     extract_nix_attr_brace_block, fail_with_violations, strip_hash_line_comments,
+    strip_lean_comments,
 };
 
 pub const LEAN_OUROBOROS_FILE_REL: &str =
@@ -296,6 +297,61 @@ fn read_required_file(
     }
 }
 
+fn audit_mod_registration(
+    root: &Path,
+    lib_rel: &str,
+    mod_name: &str,
+    io_err_code: &str,
+    unreg_err_code: &str,
+    violations: &mut Vec<String>,
+) {
+    let Some(lib_src) = read_required_file(root, lib_rel, io_err_code, violations) else {
+        return;
+    };
+    let lib_code = strip_rust_comments(&lib_src, true);
+    if !has_rust_mod_decl(&lib_code, mod_name) {
+        violations.push(format!(
+            "{unreg_err_code}: `{lib_rel}` does not register `pub mod {mod_name};`"
+        ));
+    }
+}
+
+fn check_forbidden_tokens(
+    tokens: &[&str],
+    has_token: impl Fn(&str) -> bool,
+    err_code: &str,
+    file_rel: &str,
+    noun: &str,
+    violations: &mut Vec<String>,
+) {
+    for &tok in tokens {
+        if has_token(tok) {
+            violations.push(format!(
+                "{err_code}: `{file_rel}` contains forbidden {noun} `{tok}`"
+            ));
+        }
+    }
+}
+
+fn check_required_items(
+    items: &[&str],
+    is_present: impl Fn(&str) -> bool,
+    err_code: &str,
+    file_rel: &str,
+    noun: &str,
+    violations: &mut Vec<String>,
+) -> usize {
+    let mut checked = 0usize;
+    for &item in items {
+        if is_present(item) {
+            checked += 1;
+        } else {
+            violations.push(format!("{err_code}: `{file_rel}` missing {noun} `{item}`"));
+        }
+    }
+    checked
+}
+
 // ============================================================================
 // Pillar 1: Lean 4.35 Ouroboros Proof Pillar
 // ============================================================================
@@ -311,26 +367,22 @@ fn audit_lean_ouroboros_pillar(root: &Path, violations: &mut Vec<String>) -> usi
     };
 
     let code = strip_lean_comments_and_strings(&src);
-
-    for &kw in FORBIDDEN_LEAN_KEYWORDS {
-        if contains_lean_word(&code, kw) {
-            violations.push(format!(
-                "E_OUROBOROS_LEAN_BYPASS: `{LEAN_OUROBOROS_FILE_REL}` contains forbidden Lean token `{kw}`"
-            ));
-        }
-    }
-
-    let mut checked = 0usize;
-    for &thm in REQUIRED_LEAN_THEOREMS {
-        if has_lean_theorem_decl(&code, thm) {
-            checked += 1;
-        } else {
-            violations.push(format!(
-                "E_OUROBOROS_LEAN_THEOREM_MISSING: `{LEAN_OUROBOROS_FILE_REL}` missing required theorem `{thm}`"
-            ));
-        }
-    }
-    checked
+    check_forbidden_tokens(
+        FORBIDDEN_LEAN_KEYWORDS,
+        |kw| contains_lean_word(&code, kw),
+        "E_OUROBOROS_LEAN_BYPASS",
+        LEAN_OUROBOROS_FILE_REL,
+        "Lean token",
+        violations,
+    );
+    check_required_items(
+        REQUIRED_LEAN_THEOREMS,
+        |thm| has_lean_theorem_decl(&code, thm),
+        "E_OUROBOROS_LEAN_THEOREM_MISSING",
+        LEAN_OUROBOROS_FILE_REL,
+        "required theorem",
+        violations,
+    )
 }
 
 // ============================================================================
@@ -341,87 +393,73 @@ fn audit_verus_genesis_pillar(root: &Path, violations: &mut Vec<String>) -> usiz
     let mut symbols_checked = 0usize;
 
     // 2a. Verify `ouroboros_binding_core.rs` exists, has zero bypass/unsafe/allow, and defines symbols.
-    let verus_path = root.join(VERUS_OUROBOROS_FILE_REL);
-    match fs::read_to_string(&verus_path) {
-        Err(e) => {
+    if let Some(src) = read_required_file(
+        root,
+        VERUS_OUROBOROS_FILE_REL,
+        "E_OUROBOROS_VERUS_MISSING",
+        violations,
+    ) {
+        let code_no_strings = strip_rust_comments(&src, true);
+
+        check_forbidden_tokens(
+            FORBIDDEN_VERUS_WORDS,
+            |word| contains_ident_word(&code_no_strings, word),
+            "E_OUROBOROS_VERUS_FORBIDDEN",
+            VERUS_OUROBOROS_FILE_REL,
+            "token",
+            violations,
+        );
+        if contains_allow_attr(&code_no_strings) {
             violations.push(format!(
-                "E_OUROBOROS_VERUS_MISSING: failed reading `{VERUS_OUROBOROS_FILE_REL}`: {e}"
+                "E_OUROBOROS_VERUS_ALLOW: `{VERUS_OUROBOROS_FILE_REL}` contains forbidden lint suppression attribute"
             ));
         }
-        Ok(src) => {
-            let code_no_strings = strip_rust_comments(&src, true);
 
-            for &word in FORBIDDEN_VERUS_WORDS {
-                if contains_ident_word(&code_no_strings, word) {
-                    violations.push(format!(
-                        "E_OUROBOROS_VERUS_FORBIDDEN: `{VERUS_OUROBOROS_FILE_REL}` contains forbidden token `{word}`"
-                    ));
-                }
-            }
-            if contains_allow_attr(&code_no_strings) {
-                violations.push(format!(
-                    "E_OUROBOROS_VERUS_ALLOW: `{VERUS_OUROBOROS_FILE_REL}` contains forbidden lint suppression attribute"
-                ));
-            }
-
-            for &fn_name in REQUIRED_VERUS_FUNCTIONS {
-                if has_rust_item_decl(&code_no_strings, "fn", fn_name) {
-                    symbols_checked += 1;
-                } else {
-                    violations.push(format!(
-                        "E_OUROBOROS_VERUS_SYMBOL_MISSING: `{VERUS_OUROBOROS_FILE_REL}` missing required function `{fn_name}`"
-                    ));
-                }
-            }
-            for &ty_name in REQUIRED_VERUS_TYPES {
-                if has_rust_item_decl(&code_no_strings, "struct", ty_name)
+        symbols_checked += check_required_items(
+            REQUIRED_VERUS_FUNCTIONS,
+            |fn_name| has_rust_item_decl(&code_no_strings, "fn", fn_name),
+            "E_OUROBOROS_VERUS_SYMBOL_MISSING",
+            VERUS_OUROBOROS_FILE_REL,
+            "required function",
+            violations,
+        );
+        symbols_checked += check_required_items(
+            REQUIRED_VERUS_TYPES,
+            |ty_name| {
+                has_rust_item_decl(&code_no_strings, "struct", ty_name)
                     || has_rust_item_decl(&code_no_strings, "enum", ty_name)
-                {
-                    symbols_checked += 1;
-                } else {
-                    violations.push(format!(
-                        "E_OUROBOROS_VERUS_SYMBOL_MISSING: `{VERUS_OUROBOROS_FILE_REL}` missing required type `{ty_name}`"
-                    ));
-                }
-            }
-        }
+            },
+            "E_OUROBOROS_VERUS_SYMBOL_MISSING",
+            VERUS_OUROBOROS_FILE_REL,
+            "required type",
+            violations,
+        );
     }
 
     // 2b. Verify module registration in `crates/noble-pcc-elf-core/src/lib.rs`.
-    let elf_lib_path = root.join(VERUS_ELF_CORE_LIB_REL);
-    match fs::read_to_string(&elf_lib_path) {
-        Err(e) => {
-            violations.push(format!(
-                "E_OUROBOROS_VERUS_LIB_IO: failed reading `{VERUS_ELF_CORE_LIB_REL}`: {e}"
-            ));
-        }
-        Ok(lib_src) => {
-            let lib_code = strip_rust_comments(&lib_src, true);
-            if !has_rust_mod_decl(&lib_code, "ouroboros_binding_core") {
-                violations.push(format!(
-                    "E_OUROBOROS_VERUS_UNREGISTERED: `{VERUS_ELF_CORE_LIB_REL}` does not register `pub mod ouroboros_binding_core;`"
-                ));
-            }
-        }
-    }
+    audit_mod_registration(
+        root,
+        VERUS_ELF_CORE_LIB_REL,
+        "ouroboros_binding_core",
+        "E_OUROBOROS_VERUS_LIB_IO",
+        "E_OUROBOROS_VERUS_UNREGISTERED",
+        violations,
+    );
 
     // 2c. Verify `tools/noble-pcc-self/src/lib.rs` wires `canonical_admit_code_bound_genesis`.
-    let pcc_self_lib_path = root.join(PCC_SELF_LIB_REL);
-    match fs::read_to_string(&pcc_self_lib_path) {
-        Err(e) => {
+    if let Some(lib_src) = read_required_file(
+        root,
+        PCC_SELF_LIB_REL,
+        "E_OUROBOROS_GENESIS_LIB_IO",
+        violations,
+    ) {
+        let lib_code = strip_rust_comments(&lib_src, true);
+        if contains_ident_word(&lib_code, REQUIRED_PCC_SELF_SYMBOL) {
+            symbols_checked += 1;
+        } else {
             violations.push(format!(
-                "E_OUROBOROS_GENESIS_LIB_IO: failed reading `{PCC_SELF_LIB_REL}`: {e}"
+                "E_OUROBOROS_GENESIS_UNWIRED: `{PCC_SELF_LIB_REL}` does not wire `{REQUIRED_PCC_SELF_SYMBOL}`"
             ));
-        }
-        Ok(lib_src) => {
-            let lib_code = strip_rust_comments(&lib_src, true);
-            if contains_ident_word(&lib_code, REQUIRED_PCC_SELF_SYMBOL) {
-                symbols_checked += 1;
-            } else {
-                violations.push(format!(
-                    "E_OUROBOROS_GENESIS_UNWIRED: `{PCC_SELF_LIB_REL}` does not wire `{REQUIRED_PCC_SELF_SYMBOL}`"
-                ));
-            }
         }
     }
 
@@ -454,94 +492,87 @@ fn audit_store_self_host_pillar(root: &Path, violations: &mut Vec<String>) -> (u
     let mut compile_fail_proofs_found = 0usize;
 
     // 3a. Audit `crates/noble-store-core/src/ouroboros_store.rs`.
-    let store_path = root.join(STORE_OUROBOROS_FILE_REL);
-    match fs::read_to_string(&store_path) {
-        Err(e) => {
+    if let Some(src) = read_required_file(
+        root,
+        STORE_OUROBOROS_FILE_REL,
+        "E_OUROBOROS_STORE_MISSING",
+        violations,
+    ) {
+        let code_keep_strings = strip_rust_comments(&src, false);
+        let code_no_strings = strip_rust_comments(&src, true);
+
+        check_forbidden_tokens(
+            FORBIDDEN_NSTO_WIRE_PATTERNS,
+            |pat| code_keep_strings.contains(pat),
+            "E_OUROBOROS_STORE_SECONDARY_MAGIC",
+            STORE_OUROBOROS_FILE_REL,
+            "secondary-container wire magic",
+            violations,
+        );
+        if contains_ident_word(&code_no_strings, "unsafe") {
             violations.push(format!(
-                "E_OUROBOROS_STORE_MISSING: failed reading `{STORE_OUROBOROS_FILE_REL}`: {e}"
+                "E_OUROBOROS_STORE_UNSAFE: `{STORE_OUROBOROS_FILE_REL}` contains forbidden `unsafe` token"
             ));
         }
-        Ok(src) => {
-            let code_keep_strings = strip_rust_comments(&src, false);
-            let code_no_strings = strip_rust_comments(&src, true);
+        if contains_allow_attr(&code_no_strings) {
+            violations.push(format!(
+                "E_OUROBOROS_STORE_ALLOW: `{STORE_OUROBOROS_FILE_REL}` contains forbidden lint suppression attribute"
+            ));
+        }
 
-            for &pat in FORBIDDEN_NSTO_WIRE_PATTERNS {
-                if code_keep_strings.contains(pat) {
-                    violations.push(format!(
-                        "E_OUROBOROS_STORE_SECONDARY_MAGIC: `{STORE_OUROBOROS_FILE_REL}` contains forbidden secondary-container wire magic `{pat}`"
-                    ));
-                }
-            }
-            if contains_ident_word(&code_no_strings, "unsafe") {
+        match parse_ouroboros_store_node_count(&src) {
+            None => {
                 violations.push(format!(
-                    "E_OUROBOROS_STORE_UNSAFE: `{STORE_OUROBOROS_FILE_REL}` contains forbidden `unsafe` token"
+                    "E_OUROBOROS_STORE_NODE_COUNT_MISSING: `{STORE_OUROBOROS_FILE_REL}` missing integer constant `OUROBOROS_STORE_TCB_NODE_COUNT`"
                 ));
             }
-            if contains_allow_attr(&code_no_strings) {
-                violations.push(format!(
-                    "E_OUROBOROS_STORE_ALLOW: `{STORE_OUROBOROS_FILE_REL}` contains forbidden lint suppression attribute"
-                ));
-            }
-
-            match parse_ouroboros_store_node_count(&src) {
-                None => {
+            Some(count) => {
+                store_nodes_count = count;
+                if count < OUROBOROS_STORE_TCB_NODES_MIN {
                     violations.push(format!(
-                        "E_OUROBOROS_STORE_NODE_COUNT_MISSING: `{STORE_OUROBOROS_FILE_REL}` missing integer constant `OUROBOROS_STORE_TCB_NODE_COUNT`"
-                    ));
-                }
-                Some(count) => {
-                    store_nodes_count = count;
-                    if count < OUROBOROS_STORE_TCB_NODES_MIN {
-                        violations.push(format!(
-                            "E_OUROBOROS_STORE_NODE_COUNT_LOW: `OUROBOROS_STORE_TCB_NODE_COUNT` = {count} < required minimum {OUROBOROS_STORE_TCB_NODES_MIN}"
-                        ));
-                    }
-                }
-            }
-
-            for &ty_name in REQUIRED_STORE_TYPES {
-                if !has_rust_item_decl(&code_no_strings, "struct", ty_name)
-                    && !has_rust_item_decl(&code_no_strings, "enum", ty_name)
-                {
-                    violations.push(format!(
-                        "E_OUROBOROS_STORE_SYMBOL_MISSING: `{STORE_OUROBOROS_FILE_REL}` missing required type `{ty_name}`"
+                        "E_OUROBOROS_STORE_NODE_COUNT_LOW: `OUROBOROS_STORE_TCB_NODE_COUNT` = {count} < required minimum {OUROBOROS_STORE_TCB_NODES_MIN}"
                     ));
                 }
             }
-            for &fn_name in REQUIRED_STORE_FUNCTIONS {
-                if !has_rust_item_decl(&code_no_strings, "fn", fn_name) {
-                    violations.push(format!(
-                        "E_OUROBOROS_STORE_SYMBOL_MISSING: `{STORE_OUROBOROS_FILE_REL}` missing required function `{fn_name}`"
-                    ));
-                }
-            }
+        }
 
-            compile_fail_proofs_found = count_compile_fail_doctests(&src);
-            if compile_fail_proofs_found < OUROBOROS_COMPILE_FAIL_MIN {
-                violations.push(format!(
-                    "E_OUROBOROS_STORE_COMPILE_FAIL_LOW: `{STORE_OUROBOROS_FILE_REL}` has {compile_fail_proofs_found} compile_fail doctest(s) (< required minimum {OUROBOROS_COMPILE_FAIL_MIN})"
-                ));
-            }
+        let _ = check_required_items(
+            REQUIRED_STORE_TYPES,
+            |ty_name| {
+                has_rust_item_decl(&code_no_strings, "struct", ty_name)
+                    || has_rust_item_decl(&code_no_strings, "enum", ty_name)
+            },
+            "E_OUROBOROS_STORE_SYMBOL_MISSING",
+            STORE_OUROBOROS_FILE_REL,
+            "required type",
+            violations,
+        );
+        let _ = check_required_items(
+            REQUIRED_STORE_FUNCTIONS,
+            |fn_name| has_rust_item_decl(&code_no_strings, "fn", fn_name),
+            "E_OUROBOROS_STORE_SYMBOL_MISSING",
+            STORE_OUROBOROS_FILE_REL,
+            "required function",
+            violations,
+        );
+
+        compile_fail_proofs_found = count_compile_fail_doctests(&src);
+        if compile_fail_proofs_found < OUROBOROS_COMPILE_FAIL_MIN {
+            violations.push(format!(
+                "E_OUROBOROS_STORE_COMPILE_FAIL_LOW: `{STORE_OUROBOROS_FILE_REL}` has {compile_fail_proofs_found} compile_fail doctest(s) (< required minimum {OUROBOROS_COMPILE_FAIL_MIN})"
+            ));
         }
     }
 
     // 3b. Verify registration in `crates/noble-store-core/src/lib.rs`.
-    let store_lib_path = root.join(STORE_CORE_LIB_REL);
-    match fs::read_to_string(&store_lib_path) {
-        Err(e) => {
-            violations.push(format!(
-                "E_OUROBOROS_STORE_LIB_IO: failed reading `{STORE_CORE_LIB_REL}`: {e}"
-            ));
-        }
-        Ok(lib_src) => {
-            let lib_code = strip_rust_comments(&lib_src, true);
-            if !has_rust_mod_decl(&lib_code, "ouroboros_store") {
-                violations.push(format!(
-                    "E_OUROBOROS_STORE_UNREGISTERED: `{STORE_CORE_LIB_REL}` does not register `pub mod ouroboros_store;`"
-                ));
-            }
-        }
-    }
+    audit_mod_registration(
+        root,
+        STORE_CORE_LIB_REL,
+        "ouroboros_store",
+        "E_OUROBOROS_STORE_LIB_IO",
+        "E_OUROBOROS_STORE_UNREGISTERED",
+        violations,
+    );
 
     // 3c. Verify active production caller + `ouroboros-bootstrap` subcommand in `tools/noble-iroh-store/src/`.
     audit_prod_caller_dir(
@@ -680,38 +711,32 @@ fn audit_workflow_dag_pillar(root: &Path, violations: &mut Vec<String>) -> usize
         return 0;
     };
 
-    for &forbidden_path in FORBIDDEN_HOST_PATHS {
-        if src.contains(forbidden_path) {
-            violations.push(format!(
-                "E_OUROBOROS_WORKFLOW_HOST_PATH: `{WORKFLOW_DDC_BOOTSTRAP_REL}` contains forbidden hardcoded host path `{forbidden_path}`"
-            ));
-        }
-    }
+    check_forbidden_tokens(
+        FORBIDDEN_HOST_PATHS,
+        |path| src.contains(path),
+        "E_OUROBOROS_WORKFLOW_HOST_PATH",
+        WORKFLOW_DDC_BOOTSTRAP_REL,
+        "hardcoded host path",
+        violations,
+    );
 
     let code = strip_hash_line_comments(&src);
-    let mut stages_checked = 0usize;
-
-    for &stage in REQUIRED_WORKFLOW_DDC_STAGES {
-        let quoted = format!("\"{stage}\"");
-        if code.contains(&quoted) {
-            stages_checked += 1;
-        } else {
-            violations.push(format!(
-                "E_OUROBOROS_WORKFLOW_STAGE_MISSING: `{WORKFLOW_DDC_BOOTSTRAP_REL}` missing preserved DDC stage `{stage}`"
-            ));
-        }
-    }
-
-    for &stage in REQUIRED_WORKFLOW_OUROBOROS_STAGES {
-        let quoted = format!("\"{stage}\"");
-        if code.contains(&quoted) {
-            stages_checked += 1;
-        } else {
-            violations.push(format!(
-                "E_OUROBOROS_WORKFLOW_STAGE_MISSING: `{WORKFLOW_DDC_BOOTSTRAP_REL}` missing required Ouroboros stage `{stage}`"
-            ));
-        }
-    }
+    let mut stages_checked = check_required_items(
+        REQUIRED_WORKFLOW_DDC_STAGES,
+        |stage| code.contains(&format!("\"{stage}\"")),
+        "E_OUROBOROS_WORKFLOW_STAGE_MISSING",
+        WORKFLOW_DDC_BOOTSTRAP_REL,
+        "preserved DDC stage",
+        violations,
+    );
+    stages_checked += check_required_items(
+        REQUIRED_WORKFLOW_OUROBOROS_STAGES,
+        |stage| code.contains(&format!("\"{stage}\"")),
+        "E_OUROBOROS_WORKFLOW_STAGE_MISSING",
+        WORKFLOW_DDC_BOOTSTRAP_REL,
+        "required Ouroboros stage",
+        violations,
+    );
 
     if !code.contains("merge_node") || !code.contains("condition_node") {
         violations.push(format!(
@@ -749,31 +774,13 @@ fn contains_allow_attr(code: &str) -> bool {
 /// Strip Lean `-- ...` line comments, nested `/- ... -/` block comments, and `"..."` string
 /// literals while preserving newlines.
 fn strip_lean_comments_and_strings(src: &str) -> String {
-    let chars: Vec<char> = src.chars().collect();
+    let decommented = strip_lean_comments(src, true);
+    let chars: Vec<char> = decommented.chars().collect();
     let n = chars.len();
-    let mut out = String::with_capacity(src.len());
+    let mut out = String::with_capacity(decommented.len());
     let mut i = 0usize;
-
     while i < n {
-        let ch = chars[i];
-        // Line comment `-- ...`.
-        if ch == '-' && i + 1 < n && chars[i + 1] == '-' {
-            while i < n && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Nested block comment `/- ... -/`.
-        if ch == '/' && i + 1 < n && chars[i + 1] == '-' {
-            let (end, newlines) =
-                scan_nested_block_comment_end(&chars, i + 2, ['/', '-'], ['-', '/'], '\n');
-            out.extend(std::iter::repeat_n('\n', newlines));
-            out.push(' ');
-            i = end;
-            continue;
-        }
-        // String literal `"..."`.
-        if ch == '"' {
+        if chars[i] == '"' {
             out.push(' ');
             i += 1;
             while i < n {
@@ -793,233 +800,72 @@ fn strip_lean_comments_and_strings(src: &str) -> String {
             out.push(' ');
             continue;
         }
-        out.push(ch);
+        out.push(chars[i]);
         i += 1;
     }
     out
 }
 
-/// Verify that comment-stripped Lean code declares a non-private `theorem <name>` or `lemma <name>`.
-fn has_lean_theorem_decl(code: &str, name: &str) -> bool {
-    let bytes = code.as_bytes();
-    for kw in ["theorem", "lemma"] {
-        let mut from = 0usize;
-        while let Some(rel) = code[from..].find(kw) {
-            let idx = from + rel;
-            let after_kw = idx + kw.len();
-            let prev_ok = idx == 0 || !is_lean_ident_byte(bytes[idx - 1]);
-            if prev_ok && after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace() {
-                // Reject `private theorem <name>` so exported API theorems stay public.
-                let prefix_trimmed = code[..idx].trim_end();
-                let is_private = prefix_trimmed.ends_with("private")
-                    && (prefix_trimmed.len() == "private".len()
-                        || !is_lean_ident_byte(
-                            prefix_trimmed.as_bytes()[prefix_trimmed.len() - "private".len() - 1],
-                        ));
-                if !is_private {
-                    let rest = code[after_kw..].trim_start();
-                    if let Some(after_name) = rest.strip_prefix(name) {
-                        let boundary_ok =
-                            after_name.is_empty() || !is_lean_ident_byte(after_name.as_bytes()[0]);
-                        if boundary_ok {
-                            return true;
-                        }
-                    }
-                }
-            }
-            from = idx + 1;
-        }
-    }
-    false
-}
-
-/// Strip Rust `//` and nested `/* ... */` comments; when `mask_strings` is true, also replace
-/// string/raw-string/char literal contents with spaces while preserving newlines.
-fn strip_rust_comments(src: &str, mask_strings: bool) -> String {
-    let chars: Vec<char> = src.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0usize;
-
-    while i < n {
-        let ch = chars[i];
-        // Line comment.
-        if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
-            while i < n && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Nested block comment.
-        if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
-            let (end, newlines) =
-                scan_nested_block_comment_end(&chars, i + 2, ['/', '*'], ['*', '/'], '\n');
-            out.extend(std::iter::repeat_n('\n', newlines));
-            out.push(' ');
-            i = end;
-            continue;
-        }
-        // Raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
-        let is_raw_start = (ch == 'r'
-            || ((ch == 'b' || ch == 'c') && i + 1 < n && chars[i + 1] == 'r'))
-            && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_'));
-        if is_raw_start {
-            let mut j = i + if ch == 'r' { 1 } else { 2 };
-            let mut hashes = 0usize;
-            while j < n && chars[j] == '#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < n && chars[j] == '"' {
-                if !mask_strings {
-                    for c in &chars[i..=j] {
-                        out.push(*c);
-                    }
-                } else {
-                    out.push(' ');
-                }
-                j += 1;
-                while j < n {
-                    let c = chars[j];
-                    if !mask_strings {
-                        out.push(c);
-                    } else if c == '\n' {
-                        out.push('\n');
-                    }
-                    if c == '"' {
-                        let mut matched = 0usize;
-                        while matched < hashes
-                            && j + 1 + matched < n
-                            && chars[j + 1 + matched] == '#'
-                        {
-                            matched += 1;
-                        }
-                        if matched == hashes {
-                            if !mask_strings {
-                                for k in 1..=matched {
-                                    out.push(chars[j + k]);
-                                }
-                            } else {
-                                out.push(' ');
-                            }
-                            j += matched + 1;
-                            break;
-                        }
-                    }
-                    j += 1;
-                }
-                i = j;
-                continue;
-            }
-        }
-        // Quoted string literal: `"..."`, `b"..."`, `c"..."`.
-        let prefixed_str = (ch == 'b' || ch == 'c')
-            && i + 1 < n
-            && chars[i + 1] == '"'
-            && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_'));
-        if ch == '"' || prefixed_str {
-            if !mask_strings {
-                out.push(ch);
-                if prefixed_str {
-                    out.push('"');
-                }
-            } else {
-                out.push(' ');
-            }
-            i += if prefixed_str { 2 } else { 1 };
-            while i < n {
-                let c = chars[i];
-                if c == '\\' {
-                    if !mask_strings {
-                        out.push(c);
-                        if i + 1 < n {
-                            out.push(chars[i + 1]);
-                        }
-                    }
-                    i += if i + 1 < n { 2 } else { 1 };
-                    continue;
-                }
-                if !mask_strings {
-                    out.push(c);
-                } else if c == '\n' {
-                    out.push('\n');
-                }
-                i += 1;
-                if c == '"' {
-                    break;
-                }
-            }
-            if mask_strings {
-                out.push(' ');
-            }
-            continue;
-        }
-        // Character literal (do not consume lifetimes like `'static`).
-        if ch == '\'' {
-            if i + 2 < n && chars[i + 1] == '\\' {
-                let mut j = i + 2;
-                let mut steps = 0usize;
-                while j < n && chars[j] != '\n' && chars[j] != '\'' && steps < 10 {
-                    j += 1;
-                    steps += 1;
-                }
-                if j < n && chars[j] == '\'' {
-                    if !mask_strings {
-                        for c in &chars[i..=j] {
-                            out.push(*c);
-                        }
-                    } else {
-                        out.push(' ');
-                    }
-                    i = j + 1;
-                    continue;
-                }
-            } else if i + 2 < n
-                && chars[i + 1] != '\n'
-                && chars[i + 1] != '\''
-                && chars[i + 2] == '\''
-            {
-                if !mask_strings {
-                    out.push(chars[i]);
-                    out.push(chars[i + 1]);
-                    out.push(chars[i + 2]);
-                } else {
-                    out.push(' ');
-                }
-                i += 3;
-                continue;
-            }
-        }
-
-        out.push(ch);
-        i += 1;
-    }
-
-    out
-}
-
-/// Checks whether comment-stripped Rust code declares `<keyword> <name>` (e.g. `fn foo`,
-/// `struct Bar`, `enum Baz`).
-fn has_rust_item_decl(code: &str, keyword: &str, name: &str) -> bool {
+/// Checks whether comment-stripped code declares `<keyword> <name>` with identifier boundaries
+/// defined by `is_word_byte`, optionally rejecting `private <keyword> <name>`.
+fn has_decl_with_name(
+    code: &str,
+    keyword: &str,
+    name: &str,
+    is_word_byte: fn(u8) -> bool,
+    reject_private: bool,
+) -> bool {
     let bytes = code.as_bytes();
     let mut from = 0usize;
     while let Some(rel) = code[from..].find(keyword) {
         let idx = from + rel;
         let after_kw = idx + keyword.len();
-        let prev_ok = idx == 0 || !is_ascii_ident_byte(bytes[idx - 1]);
+        let prev_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
         if prev_ok && after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace() {
-            let rest = code[after_kw..].trim_start();
-            if let Some(after_name) = rest.strip_prefix(name) {
-                let next_ok =
-                    after_name.is_empty() || !is_ascii_ident_byte(after_name.as_bytes()[0]);
-                if next_ok {
-                    return true;
+            let prefix_trimmed = code[..idx].trim_end();
+            let is_private = reject_private
+                && prefix_trimmed.ends_with("private")
+                && (prefix_trimmed.len() == "private".len()
+                    || !is_word_byte(
+                        prefix_trimmed.as_bytes()[prefix_trimmed.len() - "private".len() - 1],
+                    ));
+            if !is_private {
+                let rest = code[after_kw..].trim_start();
+                if let Some(after_name) = rest.strip_prefix(name) {
+                    if after_name.is_empty() || !is_word_byte(after_name.as_bytes()[0]) {
+                        return true;
+                    }
                 }
             }
         }
         from = idx + 1;
     }
     false
+}
+
+/// Verify that comment-stripped Lean code declares a non-private `theorem <name>` or `lemma <name>`.
+fn has_lean_theorem_decl(code: &str, name: &str) -> bool {
+    ["theorem", "lemma"]
+        .iter()
+        .any(|kw| has_decl_with_name(code, kw, name, is_lean_ident_byte, true))
+}
+
+/// Strip Rust `//` and nested `/* ... */` comments; when `mask_strings` is true, also replace
+/// string/raw-string/char literal contents with spaces while preserving newlines.
+fn strip_rust_comments(src: &str, mask_strings: bool) -> String {
+    let classes = rust_byte_classes(src);
+    let decommented = mask_rust_bytes(src, &classes, ByteClass::Comment);
+    if mask_strings {
+        mask_rust_bytes(&decommented, &classes, ByteClass::Literal)
+    } else {
+        decommented
+    }
+}
+
+/// Checks whether comment-stripped Rust code declares `<keyword> <name>` (e.g. `fn foo`,
+/// `struct Bar`, `enum Baz`).
+fn has_rust_item_decl(code: &str, keyword: &str, name: &str) -> bool {
+    has_decl_with_name(code, keyword, name, is_ascii_ident_byte, false)
 }
 
 /// Checks whether comment-stripped Rust `lib.rs` registers `mod <mod_name>;`.
@@ -1127,14 +973,11 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if path.is_dir() {
-            if matches!(
-                name_str.as_ref(),
-                "target" | "tests" | "examples" | "benches" | ".git"
-            ) {
-                continue;
+            const SKIP_DIRS: &[&str] = &["target", "tests", "examples", "benches", ".git"];
+            if !SKIP_DIRS.contains(&name_str.as_ref()) {
+                collect_rs_files(&path, out)?;
             }
-            collect_rs_files(&path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
             out.push(path);
         }
     }
@@ -1147,9 +990,9 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 fn count_dir_prod_loc(dir: &Path) -> Result<usize, String> {
     let mut files = Vec::new();
     collect_rs_files(dir, &mut files)?;
-    if files.is_empty() {
-        return Err(format!("no .rs files found under `{}`", dir.display()));
-    }
+    ensure(!files.is_empty(), || {
+        format!("no .rs files found under `{}`", dir.display())
+    })?;
     let mut total = 0usize;
     for path in &files {
         let src = fs::read_to_string(path)

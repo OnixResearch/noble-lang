@@ -12,21 +12,9 @@ use serde_json::Value;
 use crate::util;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct BuildConsumerBundleArgs {
+struct ConsumerBundleArgs {
     help: bool,
     out_dir: Option<PathBuf>,
-    version: String,
-    witness_bin: Option<PathBuf>,
-    pack_bin: Option<PathBuf>,
-    lower_bin: Option<PathBuf>,
-    tools_bin: Option<PathBuf>,
-    nld1_dir: Option<PathBuf>,
-    base_ndjson: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TestCleanroomArgs {
-    help: bool,
     version: String,
     witness_bin: Option<PathBuf>,
     pack_bin: Option<PathBuf>,
@@ -84,159 +72,92 @@ Options:
 "
 }
 
-fn take_opt_val(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+fn match_opt_val(args: &[String], i: &mut usize, flag: &str) -> Result<Option<String>, String> {
     let arg = &args[*i];
-    if let Some(val) = arg.strip_prefix(&format!("{flag}=")) {
+    if let Some(val) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
         *i += 1;
-        return Ok(val.to_string());
+        return Ok(Some(val.to_string()));
     }
-    let val = args
-        .get(*i + 1)
-        .ok_or_else(|| format!("{flag} requires a value"))?;
-    *i += 2;
-    Ok(val.clone())
+    if arg == flag {
+        let val = util::next_flag_value(args, i, || format!("{flag} requires a value"))?;
+        return Ok(Some(val.clone()));
+    }
+    Ok(None)
 }
 
-fn parse_build_consumer_bundle_args(args: &[String]) -> Result<BuildConsumerBundleArgs, String> {
-    let mut out_dir: Option<PathBuf> = None;
-    let mut version = "v0.1-alpha".to_string();
-    let mut witness_bin: Option<PathBuf> = None;
-    let mut pack_bin: Option<PathBuf> = None;
-    let mut lower_bin: Option<PathBuf> = None;
-    let mut tools_bin: Option<PathBuf> = None;
-    let mut nld1_dir: Option<PathBuf> = None;
-    let mut base_ndjson: Option<PathBuf> = None;
+fn parse_consumer_bundle_args(
+    args: &[String],
+    allow_out_dir: bool,
+) -> Result<ConsumerBundleArgs, String> {
+    let mut opts = ConsumerBundleArgs {
+        help: false,
+        out_dir: None,
+        version: "v0.1-alpha".to_string(),
+        witness_bin: None,
+        pack_bin: None,
+        lower_bin: None,
+        tools_bin: None,
+        nld1_dir: None,
+        base_ndjson: None,
+    };
 
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         if arg == "-h" || arg == "--help" {
-            return Ok(BuildConsumerBundleArgs {
-                help: true,
-                out_dir,
-                version,
-                witness_bin,
-                pack_bin,
-                lower_bin,
-                tools_bin,
-                nld1_dir,
-                base_ndjson,
-            });
-        } else if arg == "--out-dir" || arg.starts_with("--out-dir=") {
-            out_dir = Some(PathBuf::from(take_opt_val(args, &mut i, "--out-dir")?));
-        } else if arg == "--version" || arg.starts_with("--version=") {
-            version = take_opt_val(args, &mut i, "--version")?;
-        } else if arg == "--witness-bin" || arg.starts_with("--witness-bin=") {
-            witness_bin = Some(PathBuf::from(take_opt_val(args, &mut i, "--witness-bin")?));
-        } else if arg == "--pack-bin" || arg.starts_with("--pack-bin=") {
-            pack_bin = Some(PathBuf::from(take_opt_val(args, &mut i, "--pack-bin")?));
-        } else if arg == "--lower-bin" || arg.starts_with("--lower-bin=") {
-            lower_bin = Some(PathBuf::from(take_opt_val(args, &mut i, "--lower-bin")?));
-        } else if arg == "--tools-bin" || arg.starts_with("--tools-bin=") {
-            tools_bin = Some(PathBuf::from(take_opt_val(args, &mut i, "--tools-bin")?));
-        } else if arg == "--nld1-dir" || arg.starts_with("--nld1-dir=") {
-            nld1_dir = Some(PathBuf::from(take_opt_val(args, &mut i, "--nld1-dir")?));
-        } else if arg == "--base-ndjson" || arg.starts_with("--base-ndjson=") {
-            base_ndjson = Some(PathBuf::from(take_opt_val(args, &mut i, "--base-ndjson")?));
+            opts.help = true;
+            return Ok(opts);
+        }
+        if let Some(val) = match_opt_val(args, &mut i, "--version")? {
+            opts.version = val;
+            continue;
+        }
+        let mut path_slots: [(&str, &mut Option<PathBuf>); 7] = [
+            ("--out-dir", &mut opts.out_dir),
+            ("--witness-bin", &mut opts.witness_bin),
+            ("--pack-bin", &mut opts.pack_bin),
+            ("--lower-bin", &mut opts.lower_bin),
+            ("--tools-bin", &mut opts.tools_bin),
+            ("--nld1-dir", &mut opts.nld1_dir),
+            ("--base-ndjson", &mut opts.base_ndjson),
+        ];
+        let active_slots = if allow_out_dir {
+            &mut path_slots[..]
         } else {
+            &mut path_slots[1..]
+        };
+        let mut matched = false;
+        for (flag, slot) in active_slots {
+            if let Some(val) = match_opt_val(args, &mut i, flag)? {
+                **slot = Some(PathBuf::from(val));
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
             return Err(format!("unknown argument: {arg}"));
         }
     }
 
-    if version.is_empty() {
+    if opts.version.is_empty() {
         return Err("--version must not be empty".to_string());
     }
-
-    Ok(BuildConsumerBundleArgs {
-        help: false,
-        out_dir,
-        version,
-        witness_bin,
-        pack_bin,
-        lower_bin,
-        tools_bin,
-        nld1_dir,
-        base_ndjson,
-    })
+    Ok(opts)
 }
 
-fn parse_test_cleanroom_args(args: &[String]) -> Result<TestCleanroomArgs, String> {
-    let mut version = "v0.1-alpha".to_string();
-    let mut witness_bin: Option<PathBuf> = None;
-    let mut pack_bin: Option<PathBuf> = None;
-    let mut lower_bin: Option<PathBuf> = None;
-    let mut tools_bin: Option<PathBuf> = None;
-    let mut nld1_dir: Option<PathBuf> = None;
-    let mut base_ndjson: Option<PathBuf> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "-h" || arg == "--help" {
-            return Ok(TestCleanroomArgs {
-                help: true,
-                version,
-                witness_bin,
-                pack_bin,
-                lower_bin,
-                tools_bin,
-                nld1_dir,
-                base_ndjson,
-            });
-        } else if arg == "--version" || arg.starts_with("--version=") {
-            version = take_opt_val(args, &mut i, "--version")?;
-        } else if arg == "--witness-bin" || arg.starts_with("--witness-bin=") {
-            witness_bin = Some(PathBuf::from(take_opt_val(args, &mut i, "--witness-bin")?));
-        } else if arg == "--pack-bin" || arg.starts_with("--pack-bin=") {
-            pack_bin = Some(PathBuf::from(take_opt_val(args, &mut i, "--pack-bin")?));
-        } else if arg == "--lower-bin" || arg.starts_with("--lower-bin=") {
-            lower_bin = Some(PathBuf::from(take_opt_val(args, &mut i, "--lower-bin")?));
-        } else if arg == "--tools-bin" || arg.starts_with("--tools-bin=") {
-            tools_bin = Some(PathBuf::from(take_opt_val(args, &mut i, "--tools-bin")?));
-        } else if arg == "--nld1-dir" || arg.starts_with("--nld1-dir=") {
-            nld1_dir = Some(PathBuf::from(take_opt_val(args, &mut i, "--nld1-dir")?));
-        } else if arg == "--base-ndjson" || arg.starts_with("--base-ndjson=") {
-            base_ndjson = Some(PathBuf::from(take_opt_val(args, &mut i, "--base-ndjson")?));
-        } else {
-            return Err(format!("unknown argument: {arg}"));
-        }
+fn env_exec_bin(var: &str) -> Option<PathBuf> {
+    let val = env::var(var).ok()?;
+    if val.is_empty() {
+        return None;
     }
-
-    if version.is_empty() {
-        return Err("--version must not be empty".to_string());
-    }
-
-    Ok(TestCleanroomArgs {
-        help: false,
-        version,
-        witness_bin,
-        pack_bin,
-        lower_bin,
-        tools_bin,
-        nld1_dir,
-        base_ndjson,
-    })
+    let path = PathBuf::from(val);
+    util::is_executable_file(&path).then_some(path)
 }
 
 fn resolve_cargo_bin() -> Option<PathBuf> {
-    if let Ok(v) = env::var("NOBLE_CARGO_BIN") {
-        if !v.is_empty() {
-            let p = PathBuf::from(v);
-            if util::is_executable_file(&p) {
-                return Some(p);
-            }
-        }
-    }
-    if let Some(p) = util::find_in_path("cargo") {
-        return Some(p);
-    }
-    if let Ok(v) = env::var("CARGO") {
-        let p = PathBuf::from(v);
-        if util::is_executable_file(&p) {
-            return Some(p);
-        }
-    }
-    None
+    env_exec_bin("NOBLE_CARGO_BIN")
+        .or_else(|| util::find_in_path("cargo"))
+        .or_else(|| env_exec_bin("CARGO"))
 }
 
 fn resolve_or_build_release_bin(
@@ -313,11 +234,16 @@ fn resolve_cargo_target_dir(cargo_bin: &Path, repo_root: &Path) -> PathBuf {
     repo_root.join("target")
 }
 
-fn install_file_with_mode(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
-    if let Some(parent) = dst.parent() {
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
     }
+    Ok(())
+}
+
+fn install_file_with_mode(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
+    ensure_parent_dir(dst)?;
     fs::copy(src, dst)
         .map_err(|e| format!("failed to copy {} to {}: {e}", src.display(), dst.display()))?;
     #[cfg(unix)]
@@ -430,7 +356,7 @@ fn package_tar_gz(work_dir: &Path, bundle_name: &str, tarball_path: &Path) -> Re
 }
 
 pub fn run_build_consumer_bundle(args: &[String]) -> Result<(), String> {
-    let opts = parse_build_consumer_bundle_args(args)?;
+    let opts = parse_consumer_bundle_args(args, true)?;
     if opts.help {
         print!("{}", build_consumer_bundle_usage());
         return Ok(());
@@ -708,24 +634,21 @@ fn audit_no_host_local_paths(paths_to_scan: &[PathBuf]) -> Result<(), String> {
         }
     }
 
-    if !hits.is_empty() {
-        return Err(format!(
+    util::ensure(hits.is_empty(), || {
+        format!(
             "Found forbidden host-local path in shipped consumer bundle:\n{}",
             hits.join("\n")
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 fn discover_cc_bin() -> Result<PathBuf, String> {
-    if let Ok(cand) = env::var("CC") {
-        if !cand.is_empty() {
-            if let Some(p) = util::find_in_path(&cand) {
-                return Ok(fs::canonicalize(&p).unwrap_or(p));
-            }
-        }
-    }
-    for cand in ["cc", "gcc", "clang"] {
+    let env_cc = env::var("CC").ok().filter(|v| !v.is_empty());
+    let candidates = env_cc
+        .iter()
+        .map(String::as_str)
+        .chain(["cc", "gcc", "clang"]);
+    for cand in candidates {
         if let Some(p) = util::find_in_path(cand) {
             return Ok(fs::canonicalize(&p).unwrap_or(p));
         }
@@ -789,8 +712,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn push_opt_path_arg(args: &mut Vec<String>, flag: &str, path: &Option<PathBuf>) {
+    if let Some(p) = path {
+        args.push(flag.to_string());
+        args.push(p.to_string_lossy().into_owned());
+    }
+}
+
 pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
-    let opts = parse_test_cleanroom_args(args)?;
+    let opts = parse_consumer_bundle_args(args, false)?;
     if opts.help {
         print!("{}", test_cleanroom_usage());
         return Ok(());
@@ -812,21 +742,13 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
         "--version".to_string(),
         opts.version.clone(),
     ];
-    if let Some(ref p) = opts.witness_bin {
-        build_args.push("--witness-bin".to_string());
-        build_args.push(p.to_string_lossy().into_owned());
-    }
-    if let Some(ref p) = opts.pack_bin {
-        build_args.push("--pack-bin".to_string());
-        build_args.push(p.to_string_lossy().into_owned());
-    }
-    if let Some(ref p) = opts.lower_bin {
-        build_args.push("--lower-bin".to_string());
-        build_args.push(p.to_string_lossy().into_owned());
-    }
-    if let Some(ref p) = opts.tools_bin {
-        build_args.push("--tools-bin".to_string());
-        build_args.push(p.to_string_lossy().into_owned());
+    for (flag, opt_path) in [
+        ("--witness-bin", &opts.witness_bin),
+        ("--pack-bin", &opts.pack_bin),
+        ("--lower-bin", &opts.lower_bin),
+        ("--tools-bin", &opts.tools_bin),
+    ] {
+        push_opt_path_arg(&mut build_args, flag, opt_path);
     }
     let (resolved_nld1_dir, resolved_base_ndjson, pinned_base_closure_hex) = match opts.nld1_dir {
         Some(ref d) => (
@@ -856,10 +778,7 @@ pub fn run_test_cleanroom(args: &[String]) -> Result<(), String> {
     };
     build_args.push("--nld1-dir".to_string());
     build_args.push(resolved_nld1_dir.to_string_lossy().into_owned());
-    if let Some(ref b) = resolved_base_ndjson {
-        build_args.push("--base-ndjson".to_string());
-        build_args.push(b.to_string_lossy().into_owned());
-    }
+    push_opt_path_arg(&mut build_args, "--base-ndjson", &resolved_base_ndjson);
     run_build_consumer_bundle(&build_args)?;
 
     let tarball_name = format!("noble-{}-x86_64-linux-consumer.tar.gz", opts.version);
@@ -1179,10 +1098,7 @@ fn generate_cleanroom_nld1_fixture(out_dir: &Path) -> Result<(PathBuf, String), 
         let nld1_bytes = encode_delta_from_text_export(&full, &base_names, base_closure)
             .map_err(|e| format!("cleanroom NLD1 encode for `{rel_sym}` failed: {e}"))?;
         let out_path = out_dir.join(format!("{rel_sym}.nld1"));
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
-        }
+        ensure_parent_dir(&out_path)?;
         fs::write(&out_path, &nld1_bytes)
             .map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
     }

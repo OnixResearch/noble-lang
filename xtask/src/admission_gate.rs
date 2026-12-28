@@ -126,6 +126,7 @@ const MINT_AUTHORITY: &str = "mint_verified_authority";
 /// (`noble-pcc-core`); uses inside those crates are its own proofs and tests, not sites.
 const WX_CORE_PREFIXES: [&str; 2] = ["crates/noble-pcc-elf-core/", "crates/noble-pcc-core/"];
 const STORE_LINKED_CORE_FILE: &str = "crates/noble-verify-core/src/store_linked.rs";
+const MERKLE_WORLD_FILE: &str = "crates/noble-store-core/src/merkle_world.rs";
 
 pub const ADMISSION_ENTRY_POINTS: &[AdmissionEntryPoint] = &[
     AdmissionEntryPoint {
@@ -1519,6 +1520,79 @@ pub const TYPE_TRIPWIRES: &[TypeTripwire] = &[
         must_not_contain: &["pub "],
         why: "Stage1AdmittedStoreRouterKernel must keep private fields so external callers cannot forge Stage-0-admitted .npkg v3 store-router kernels",
     },
+    TypeTripwire {
+        file: MERKLE_WORLD_FILE,
+        item: "pub struct WorldRootSnapshot",
+        must_contain: &[
+            "world_root_blake3: Blake3Hex32,",
+            "generation: u64,",
+            "parent_world_root: Option<Blake3Hex32>,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "WorldRootSnapshot must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: MERKLE_WORLD_FILE,
+        item: "pub struct SubgraphIndexReceipt",
+        must_contain: &[
+            "new_hamt_root: Blake3Hex32,",
+            "nfd1_blob_blake3: Blake3Hex32,",
+            "root_dag_digest: DagDigest,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "SubgraphIndexReceipt must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: MERKLE_WORLD_FILE,
+        item: "pub struct ParetoCandidate",
+        must_contain: &["inner: ParetoCandidateInput,"],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "ParetoCandidate must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: MERKLE_WORLD_FILE,
+        item: "pub struct ParetoCandidateReceipt",
+        must_contain: &[
+            "new_pareto_root: Blake3Hex32,",
+            "frontier_key: Blake3Hex32,",
+            "candidate_npkg_blake3: Blake3Hex32,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "ParetoCandidateReceipt must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: MERKLE_WORLD_FILE,
+        item: "pub struct EquivEdgeRecord",
+        must_contain: &[
+            "lhs_spec: Blake3Hex32,",
+            "rhs_spec: Blake3Hex32,",
+            "edge_blob_blake3: Blake3Hex32,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "EquivEdgeRecord must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: MERKLE_WORLD_FILE,
+        item: "pub struct EquivEdgeReceipt",
+        must_contain: &[
+            "new_equiv_root: Blake3Hex32,",
+            "edge_key: Blake3Hex32,",
+            "edge_blob_blake3: Blake3Hex32,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "EquivEdgeReceipt must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
+    TypeTripwire {
+        file: MERKLE_WORLD_FILE,
+        item: "pub struct ReconcileReceipt",
+        must_contain: &[
+            "blobs_transferred: usize,",
+            "new_world_root: Blake3Hex32,",
+            "new_generation: u64,",
+        ],
+        must_not_contain: &["pub ", "Deserialize", "Default", "pub fn new("],
+        why: "ReconcileReceipt must stay sealed against Deserialize, Default, pub fn new(, and public fields",
+    },
 ];
 
 pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
@@ -1967,6 +2041,11 @@ pub const COMPILE_FAIL_PROOFS: &[CompileFailProof] = &[
         code: "E0451",
         min: 1,
     },
+    CompileFailProof {
+        file: MERKLE_WORLD_FILE,
+        code: "E0451",
+        min: 7,
+    },
 ];
 
 /// Proof/permit types and the ONLY functions allowed to build each with a struct literal.
@@ -2214,7 +2293,7 @@ fn fn_spans<'a>(text: &'a str, structure: &str) -> Vec<FnSpan<'a>> {
         let Some(open) = open else {
             continue;
         };
-        if let Some(close) = matching_brace_in(structure, open) {
+        if let Some(close) = matching_delim(structure, open, b'{', b'}') {
             out.push(FnSpan {
                 name,
                 decl,
@@ -2287,11 +2366,6 @@ fn matching_delim(text: &str, open: usize, open_b: u8, close_b: u8) -> Option<us
     None
 }
 
-/// Index of the `)` closing the `(` at `open`.
-fn matching_paren(text: &str, open: usize) -> Option<usize> {
-    matching_delim(text, open, b'(', b')')
-}
-
 /// Every non-declaration `mprotect(...)` site in `text` whose argument list contains `PROT_EXEC`
 /// OR whose enclosing function references `PROT_EXEC` (prevents 2-line `let p = PROT_EXEC; mprotect(..., p)`
 /// evasion).
@@ -2321,7 +2395,7 @@ pub fn mprotect_exec_sites<'a>(text: &'a str) -> Vec<Option<&'a str>> {
             continue;
         }
         let open = end + (after.len() - trimmed.len());
-        let Some(close) = matching_paren(text, open) else {
+        let Some(close) = matching_delim(text, open, b'(', b')') else {
             continue;
         };
         let args = &text[open..=close];
@@ -2339,12 +2413,7 @@ pub fn mprotect_exec_sites<'a>(text: &'a str) -> Vec<Option<&'a str>> {
 
 /// Index of the `}` closing the `{` at `open`, ignoring braces in literals and comments.
 fn matching_brace(text: &str, open: usize) -> Option<usize> {
-    matching_brace_in(&structure_text(text), open)
-}
-
-/// [`matching_brace`] over text whose literals are already blanked.
-fn matching_brace_in(structure: &str, open: usize) -> Option<usize> {
-    matching_delim(structure, open, b'{', b'}')
+    matching_delim(&structure_text(text), open, b'{', b'}')
 }
 
 /// Whether `bytes[idx..idx + len]` sits on identifier word boundaries.
@@ -2396,32 +2465,39 @@ pub fn fn_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     Some(&text[span.decl..=span.close])
 }
 
-/// Bodies of every `impl` block (inherent or trait) whose self type is `ty`.
-pub fn impl_bodies_for<'a>(text: &'a str, ty: &str) -> Vec<&'a str> {
+/// `(header_before_for, body)` pairs for every `impl` block whose self type is `ty`.
+fn impl_blocks_for<'a>(text: &'a str, ty: &str) -> Vec<(Option<&'a str>, &'a str)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     for (idx, _) in text.match_indices("impl") {
         let end = idx + 4;
-        let is_word = (idx == 0 || !is_ident_byte(bytes[idx - 1]))
-            && (end == bytes.len() || !is_ident_byte(bytes[end]));
-        if !is_word {
+        if !is_whole_word_at(bytes, idx, 4) {
             continue;
         }
         let Some(open_rel) = text[idx..].find('{') else {
             continue;
         };
         let header = &text[end..idx + open_rel];
-        let self_ty = header
-            .rsplit_once(" for ")
-            .map_or(header, |(_, target)| target);
+        let (trait_part, self_ty) = match header.rsplit_once(" for ") {
+            Some((tr, target)) => (Some(tr), target),
+            None => (None, header),
+        };
         if !contains_ident(self_ty, ty) {
             continue;
         }
         if let Some(close) = matching_brace(text, idx + open_rel) {
-            out.push(&text[idx + open_rel..=close]);
+            out.push((trait_part, &text[idx + open_rel..=close]));
         }
     }
     out
+}
+
+/// Bodies of every `impl` block (inherent or trait) whose self type is `ty`.
+pub fn impl_bodies_for<'a>(text: &'a str, ty: &str) -> Vec<&'a str> {
+    impl_blocks_for(text, ty)
+        .into_iter()
+        .map(|(_, body)| body)
+        .collect()
 }
 
 /// The attribute lines directly above the first non-comment occurrence of `item` in `src`
@@ -2442,40 +2518,70 @@ pub fn item_attributes(src: &str, item: &str) -> Option<Vec<String>> {
     Some(attrs)
 }
 
+fn struct_violates_forbidden_needle(
+    src: &str,
+    prod: &str,
+    tw_item: &str,
+    body: &str,
+    needle: &str,
+) -> bool {
+    if body.contains(needle) {
+        return true;
+    }
+    let Some(ty_name) = tw_item
+        .strip_prefix("pub struct ")
+        .and_then(|rest| {
+            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+        })
+        .filter(|name| !name.is_empty())
+    else {
+        return false;
+    };
+    match needle {
+        "Deserialize" | "Default" => {
+            let in_attr = item_attributes(src, tw_item)
+                .is_some_and(|attrs| attrs.iter().any(|a| contains_ident(a, needle)));
+            let in_trait_impl = impl_blocks_for(prod, ty_name)
+                .iter()
+                .any(|(tr, _)| tr.is_some_and(|t| contains_ident(t, needle)));
+            in_attr || in_trait_impl
+        }
+        "pub fn new(" => impl_blocks_for(prod, ty_name)
+            .iter()
+            .any(|(_, impl_body)| impl_body.contains(needle)),
+        _ => false,
+    }
+}
+
 /// Type tripwires, minting checks and `compile_fail` proof counts.
 pub fn check_types(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec<String> {
     let mut hits = Vec::new();
     for tw in ledger.tripwires {
-        let Some(src) = files.get(tw.file) else {
+        let mut push_weakened = |detail: String| {
             hits.push(format!(
-                "E_ADMISSION_TYPE_WEAKENED: {} not found ({})",
+                "E_ADMISSION_TYPE_WEAKENED: {} {detail} ({})",
                 tw.file, tw.why
             ));
+        };
+        let Some(src) = files.get(tw.file) else {
+            push_weakened("not found".to_string());
             continue;
         };
         let prod = production_text(src);
         let Some(item) = item_text(&prod, tw.item) else {
-            hits.push(format!(
-                "E_ADMISSION_TYPE_WEAKENED: {}: `{}` not found ({})",
-                tw.file, tw.item, tw.why
-            ));
+            push_weakened(format!(": `{}` not found", tw.item));
             continue;
         };
+        let body = item.find('{').map_or(item, |p| &item[p..]);
         for needle in tw.must_contain {
             if !item.contains(needle) {
-                hits.push(format!(
-                    "E_ADMISSION_TYPE_WEAKENED: {}: `{}` lost `{needle}` ({})",
-                    tw.file, tw.item, tw.why
-                ));
+                push_weakened(format!(": `{}` lost `{needle}`", tw.item));
             }
         }
         for needle in tw.must_not_contain {
-            let body = item.find('{').map_or(item, |p| &item[p..]);
-            if body.contains(needle) {
-                hits.push(format!(
-                    "E_ADMISSION_TYPE_WEAKENED: {}: `{}` contains `{needle}` ({})",
-                    tw.file, tw.item, tw.why
-                ));
+            if struct_violates_forbidden_needle(src, &prod, tw.item, body, needle) {
+                push_weakened(format!(": `{}` contains `{needle}`", tw.item));
             }
         }
     }
@@ -2610,13 +2716,19 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
                 continue;
             };
             let tests = test_text(test_src);
+            let mut push_missing = |detail: String| {
+                hits.push(format!(
+                    "E_ADMISSION_ATTACK_TESTS_MISSING: {}: {detail}",
+                    at.file
+                ));
+            };
             let (body, place) = match at.scope {
                 AttackScope::Tests => (tests.clone(), "tests".to_string()),
                 AttackScope::BuiltInto(func) => {
                     if !tests.contains(func) {
-                        hits.push(format!(
-                            "E_ADMISSION_ATTACK_TESTS_MISSING: {}: tests no longer call `{func}`, which holds the attack controls for `{}`",
-                            at.file, ep.function
+                        push_missing(format!(
+                            "tests no longer call `{func}`, which holds the attack controls for `{}`",
+                            ep.function
                         ));
                     }
                     let prod = production_text(test_src);
@@ -2628,9 +2740,9 @@ pub fn check_sites(files: &BTreeMap<String, String>, ledger: &Ledger<'_>) -> Vec
             };
             for code in at.codes {
                 if !body.contains(code) {
-                    hits.push(format!(
-                        "E_ADMISSION_ATTACK_TESTS_MISSING: {}: {place} for `{}` must assert `{code}`",
-                        at.file, ep.function
+                    push_missing(format!(
+                        "{place} for `{}` must assert `{code}`",
+                        ep.function
                     ));
                 }
             }
@@ -2950,11 +3062,7 @@ pub fn load_sources(root: &Path, ledger: &Ledger<'_>) -> Result<BTreeMap<String,
     }
     let mut files = BTreeMap::new();
     for path in paths {
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = rel_path(root, &path);
         let src = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let names_guarded = [
