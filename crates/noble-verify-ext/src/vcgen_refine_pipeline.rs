@@ -437,6 +437,55 @@ impl fmt::Display for VcGenRefineError {
     }
 }
 
+fn ensure_vcgen(
+    cond: bool,
+    code: &'static str,
+    msg: impl FnOnce() -> String,
+) -> Result<(), VcGenRefineError> {
+    cond.then_some(())
+        .ok_or_else(|| VcGenRefineError::new(code, msg()))
+}
+
+fn strip_line_comment(raw_line: &str) -> &str {
+    raw_line
+        .split_once("//")
+        .map_or(raw_line, |(before, _)| before)
+}
+
+fn strip_directive<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+    line.strip_prefix(tag).and_then(|rest| {
+        if rest.is_empty() {
+            Some("")
+        } else {
+            rest.strip_prefix(' ')
+        }
+    })
+}
+
+fn validate_ascii_ident(
+    val: &str,
+    allow_extra: fn(u8) -> bool,
+    label: &str,
+) -> Result<(), VcGenRefineError> {
+    ensure_vcgen(
+        !val.is_empty()
+            && val
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || allow_extra(b)),
+        E_VCGEN_SPEC_MISMATCH,
+        || format!("invalid {label} `{val}`"),
+    )
+}
+
+fn hash_len_nul_fields<S: AsRef<str>>(h: &mut blake3::Hasher, fields: &[S]) {
+    for field in fields {
+        let bytes = field.as_ref().as_bytes();
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+        h.update(&[0u8]);
+    }
+}
+
 /// Compute the canonical `certified_bound_blake3` commitment digest under
 /// [`CERTIFIED_BOUND_COMMITMENT_DOMAIN`], bit-exact with `noble-pcc::release::receipt`.
 pub fn compute_certified_bound_commitment(
@@ -454,17 +503,16 @@ pub fn compute_certified_bound_commitment(
     h.update(&[0u8]);
     h.update(claim_id);
     h.update(artifact_blake3);
-    for field in [
-        unit,
-        accounting_rule,
-        execution_model,
-        expr_json.trim(),
-        theorem_ref.trim(),
-    ] {
-        h.update(&(field.len() as u64).to_le_bytes());
-        h.update(field.as_bytes());
-        h.update(&[0u8]);
-    }
+    hash_len_nul_fields(
+        &mut h,
+        &[
+            unit,
+            accounting_rule,
+            execution_model,
+            expr_json.trim(),
+            theorem_ref.trim(),
+        ],
+    );
     *h.finalize().as_bytes()
 }
 
@@ -473,11 +521,7 @@ fn hash_str_list(domain: &str, items: &[String]) -> [u8; 32] {
     h.update(domain.as_bytes());
     h.update(&[0u8]);
     h.update(&(items.len() as u64).to_le_bytes());
-    for item in items {
-        h.update(&(item.len() as u64).to_le_bytes());
-        h.update(item.as_bytes());
-        h.update(&[0u8]);
-    }
+    hash_len_nul_fields(&mut h, items);
     *h.finalize().as_bytes()
 }
 
@@ -500,18 +544,14 @@ impl LinearInsnBound {
     /// Constructs a checked linear bound `a * S + b` over `0 <= S <= max_s`,
     /// rejecting `u64::MAX` placeholders, vacuous `0 * S + 0`, and checked-arithmetic overflow.
     pub fn new(a: u64, b: u64, max_s: u64) -> Result<Self, VcGenRefineError> {
-        if a == u64::MAX || b == u64::MAX || max_s == u64::MAX {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_BOUND_MISMATCH,
-                "linear instruction bound rejects u64::MAX placeholder sentinel",
-            ));
-        }
-        if a == 0 && b == 0 {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_BOUND_MISMATCH,
-                "linear instruction bound 0 * S + 0 is vacuous",
-            ));
-        }
+        ensure_vcgen(
+            a != u64::MAX && b != u64::MAX && max_s != u64::MAX,
+            E_VCGEN_BOUND_MISMATCH,
+            || "linear instruction bound rejects u64::MAX placeholder sentinel".to_string(),
+        )?;
+        ensure_vcgen(a != 0 || b != 0, E_VCGEN_BOUND_MISMATCH, || {
+            "linear instruction bound 0 * S + 0 is vacuous".to_string()
+        })?;
         let prod = a.checked_mul(max_s).ok_or_else(|| {
             VcGenRefineError::new(
                 E_VCGEN_BOUND_MISMATCH,
@@ -524,12 +564,9 @@ impl LinearInsnBound {
                 format!("linear instruction bound overflow: ({a} * {max_s}) + {b} exceeds u64"),
             )
         })?;
-        if total == u64::MAX {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_BOUND_MISMATCH,
-                "linear instruction bound evaluates to forbidden u64::MAX sentinel",
-            ));
-        }
+        ensure_vcgen(total != u64::MAX, E_VCGEN_BOUND_MISMATCH, || {
+            "linear instruction bound evaluates to forbidden u64::MAX sentinel".to_string()
+        })?;
         Ok(Self { a, b, max_s })
     }
 
@@ -1216,15 +1253,12 @@ fn parse_post_clause(
                 format!("`mem.u8[...]` address must have form `%buf + %j`: `{clause}`"),
             ));
         };
-        if idx_ident.trim() != iter_var {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_POST_UNPROVED,
-                format!(
-                    "`mem.u8[...]` index `{}` disagrees with quantifier `{iter_var}`",
-                    idx_ident.trim()
-                ),
-            ));
-        }
+        ensure_vcgen(idx_ident.trim() == iter_var, E_VCGEN_POST_UNPROVED, || {
+            format!(
+                "`mem.u8[...]` index `{}` disagrees with quantifier `{iter_var}`",
+                idx_ident.trim()
+            )
+        })?;
         let buf_gpr = *param_gprs.get(buf_ident.trim()).ok_or_else(|| {
             VcGenRefineError::new(
                 E_VCGEN_POST_UNPROVED,
@@ -1452,12 +1486,9 @@ fn parse_sw_break_block(
             *ret_slot = Some(r);
             continue;
         }
-        if ret_slot.is_some() {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_SPEC_MISMATCH,
-                format!("unreachable statement `{line}` after `ret`"),
-            ));
-        }
+        ensure_vcgen(ret_slot.is_none(), E_VCGEN_SPEC_MISMATCH, || {
+            format!("unreachable statement `{line}` after `ret`")
+        })?;
         if let Some(rest) = line.strip_prefix("for ") {
             // `for %i in 0..%len {`
             let header = rest.strip_suffix('{').ok_or_else(|| {
@@ -1638,12 +1669,9 @@ fn compile_nssa_body_to_sw_break_prog(
         true,
         0,
     )?;
-    if pos != body_lines.len() {
-        return Err(VcGenRefineError::new(
-            E_VCGEN_SPEC_MISMATCH,
-            "trailing statements after closing function `}`",
-        ));
-    }
+    ensure_vcgen(pos == body_lines.len(), E_VCGEN_SPEC_MISMATCH, || {
+        "trailing statements after closing function `}`".to_string()
+    })?;
     let ret = ret_slot.ok_or_else(|| {
         VcGenRefineError::new(
             E_VCGEN_SPEC_MISMATCH,
@@ -1758,16 +1786,7 @@ fn parse_fn_header(line: &str) -> Result<(String, Vec<String>), VcGenRefineError
         ));
     }
     let fn_name = rest[..open].trim();
-    if fn_name.is_empty()
-        || !fn_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(VcGenRefineError::new(
-            E_VCGEN_SPEC_MISMATCH,
-            format!("invalid NSSA function name `{fn_name}`"),
-        ));
-    }
+    validate_ascii_ident(fn_name, |b| b == b'_', "NSSA function name")?;
     let after_close = rest[close + 1..].trim();
     if !after_close.starts_with("->") || !after_close.ends_with('{') {
         return Err(VcGenRefineError::new(
@@ -1810,20 +1829,12 @@ impl AnnotatedNssaSpec {
     pub fn extract_executable_nssa(source: &str) -> String {
         let mut out = String::new();
         for raw_line in source.lines() {
-            let no_comment = match raw_line.split_once("//") {
-                Some((before, _)) => before,
-                None => raw_line,
-            };
+            let no_comment = strip_line_comment(raw_line);
             let trimmed = no_comment.trim();
             if trimmed.is_empty()
-                || trimmed == "@post"
-                || trimmed.starts_with("@post ")
-                || trimmed == "@inv"
-                || trimmed.starts_with("@inv ")
-                || trimmed == "@decreases"
-                || trimmed.starts_with("@decreases ")
-                || trimmed == "@bound"
-                || trimmed.starts_with("@bound ")
+                || ["@post", "@inv", "@decreases", "@bound"]
+                    .iter()
+                    .any(|tag| strip_directive(trimmed, tag).is_some())
             {
                 continue;
             }
@@ -1847,28 +1858,19 @@ impl AnnotatedNssaSpec {
             callee_saved_mask,
             authoritative_ssa_blake3,
         } = *config;
-        if target_abi.is_empty()
-            || !target_abi
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_SPEC_MISMATCH,
-                format!("invalid target_abi `{target_abi}`"),
-            ));
-        }
-        if (callee_saved_mask & !CALLEE_SAVED_VALID_MASK) != 0 {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_HINT_DISPLACED,
-                format!("callee_saved_mask 0x{callee_saved_mask:04x} sets non-callee-saved bits"),
-            ));
-        }
-        if max_stack_bytes == u64::MAX {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_BOUND_MISMATCH,
-                "max_stack_bytes rejects u64::MAX placeholder sentinel",
-            ));
-        }
+        validate_ascii_ident(
+            target_abi,
+            |b| matches!(b, b'_' | b'-' | b'.'),
+            "target_abi",
+        )?;
+        ensure_vcgen(
+            (callee_saved_mask & !CALLEE_SAVED_VALID_MASK) == 0,
+            E_VCGEN_HINT_DISPLACED,
+            || format!("callee_saved_mask 0x{callee_saved_mask:04x} sets non-callee-saved bits"),
+        )?;
+        ensure_vcgen(max_stack_bytes != u64::MAX, E_VCGEN_BOUND_MISMATCH, || {
+            "max_stack_bytes rejects u64::MAX placeholder sentinel".to_string()
+        })?;
 
         let mut pre_clauses: Vec<String> = Vec::new();
         let mut post_clauses: Vec<String> = Vec::new();
@@ -1886,22 +1888,15 @@ impl AnnotatedNssaSpec {
 
         for (idx, raw_line) in source.lines().enumerate() {
             let line_no = idx.saturating_add(1);
-            let no_comment = match raw_line.split_once("//") {
-                Some((before, _)) => before,
-                None => raw_line,
-            };
-            let line = no_comment.trim();
+            let line = strip_line_comment(raw_line).trim();
             if line.is_empty() {
                 continue;
             }
-            if fn_closed {
-                return Err(VcGenRefineError::new(
-                    E_VCGEN_SPEC_MISMATCH,
-                    format!("line {line_no}: trailing tokens after closing `}}` are forbidden"),
-                ));
-            }
+            ensure_vcgen(!fn_closed, E_VCGEN_SPEC_MISMATCH, || {
+                format!("line {line_no}: trailing tokens after closing `}}` are forbidden")
+            })?;
             if fn_header.is_none() {
-                if let Some(rest) = line.strip_prefix("@pre ") {
+                if let Some(rest) = strip_directive(line, "@pre") {
                     let clause = push_bounded_annotation(
                         &mut pre_clauses,
                         rest,
@@ -1912,13 +1907,7 @@ impl AnnotatedNssaSpec {
                     stripped_lines.push(format!("@pre {clause}"));
                     continue;
                 }
-                if line == "@pre" {
-                    return Err(VcGenRefineError::new(
-                        E_VCGEN_SPEC_MISMATCH,
-                        format!("line {line_no}: empty `@pre` annotation"),
-                    ));
-                }
-                if let Some(rest) = line.strip_prefix("@post ") {
+                if let Some(rest) = strip_directive(line, "@post") {
                     let _ = push_bounded_annotation(
                         &mut post_clauses,
                         rest,
@@ -1928,38 +1917,39 @@ impl AnnotatedNssaSpec {
                     )?;
                     continue;
                 }
-                if line == "@post" {
-                    return Err(VcGenRefineError::new(
-                        E_VCGEN_POST_UNPROVED,
-                        format!("line {line_no}: empty `@post` annotation"),
-                    ));
-                }
                 if let Some(rest) = line.strip_prefix("@bound ") {
                     let (a_decl, b_decl) = parse_optional_bound_directive(rest.trim())?;
-                    if a_decl != linear_bound.a() || b_decl != linear_bound.b() {
-                        return Err(VcGenRefineError::new(
-                            E_VCGEN_BOUND_MISMATCH,
+                    ensure_vcgen(
+                        a_decl == linear_bound.a() && b_decl == linear_bound.b(),
+                        E_VCGEN_BOUND_MISMATCH,
+                        || {
                             format!(
                                 "line {line_no}: `@bound {a_decl} * S + {b_decl}` disagrees with requested linear bound `{} * S + {}`",
                                 linear_bound.a(),
                                 linear_bound.b()
-                            ),
-                        ));
-                    }
+                            )
+                        },
+                    )?;
                     continue;
                 }
-                if line == "@inv" || line.starts_with("@inv ") {
-                    return Err(VcGenRefineError::new(
-                        E_VCGEN_SPEC_MISMATCH,
-                        format!("line {line_no}: `@inv` is only permitted immediately before a `for` loop"),
-                    ));
-                }
-                if line == "@decreases" || line.starts_with("@decreases ") {
-                    return Err(VcGenRefineError::new(
-                        E_VCGEN_MEASURE_NON_DECREASING,
-                        format!("line {line_no}: `@decreases` is only permitted immediately before a `for` loop"),
-                    ));
-                }
+                ensure_vcgen(
+                    strip_directive(line, "@inv").is_none(),
+                    E_VCGEN_SPEC_MISMATCH,
+                    || {
+                        format!(
+                            "line {line_no}: `@inv` is only permitted immediately before a `for` loop"
+                        )
+                    },
+                )?;
+                ensure_vcgen(
+                    strip_directive(line, "@decreases").is_none(),
+                    E_VCGEN_MEASURE_NON_DECREASING,
+                    || {
+                        format!(
+                            "line {line_no}: `@decreases` is only permitted immediately before a `for` loop"
+                        )
+                    },
+                )?;
                 if line.starts_with("fn ") {
                     let parsed = parse_fn_header(line)?;
                     fn_header = Some(parsed);
@@ -1974,29 +1964,17 @@ impl AnnotatedNssaSpec {
             }
 
             // Inside function body
-            if line == "@post"
-                || line.starts_with("@post ")
-                || line == "@pre"
-                || line.starts_with("@pre ")
-            {
-                return Err(VcGenRefineError::new(
+            ensure_vcgen(
+                strip_directive(line, "@post").is_none() && strip_directive(line, "@pre").is_none(),
+                E_VCGEN_SPEC_MISMATCH,
+                || format!("line {line_no}: `@pre`/`@post` annotations must appear before `fn`"),
+            )?;
+            if let Some(rest) = strip_directive(line, "@inv") {
+                ensure_vcgen(
+                    !contains_ident_token(rest.trim(), "ret"),
                     E_VCGEN_SPEC_MISMATCH,
-                    format!("line {line_no}: `@pre`/`@post` annotations must appear before `fn`"),
-                ));
-            }
-            if line == "@inv" {
-                return Err(VcGenRefineError::new(
-                    E_VCGEN_SPEC_MISMATCH,
-                    format!("line {line_no}: empty `@inv` annotation"),
-                ));
-            }
-            if let Some(rest) = line.strip_prefix("@inv ") {
-                if contains_ident_token(rest.trim(), "ret") {
-                    return Err(VcGenRefineError::new(
-                        E_VCGEN_SPEC_MISMATCH,
-                        format!("line {line_no}: `@inv` must not reference `ret`"),
-                    ));
-                }
+                    || format!("line {line_no}: `@inv` must not reference `ret`"),
+                )?;
                 let clause = push_bounded_annotation(
                     &mut inv_clauses,
                     rest,
@@ -2007,50 +1985,40 @@ impl AnnotatedNssaSpec {
                 pending_invs.push(clause);
                 continue;
             }
-            if line == "@decreases" {
-                return Err(VcGenRefineError::new(
-                    E_VCGEN_MEASURE_NON_DECREASING,
-                    format!("line {line_no}: empty `@decreases` termination measure"),
-                ));
-            }
-            if let Some(rest) = line.strip_prefix("@decreases ") {
+            if let Some(rest) = strip_directive(line, "@decreases") {
                 let measure = rest.trim();
-                if measure.is_empty() {
-                    return Err(VcGenRefineError::new(
-                        E_VCGEN_MEASURE_NON_DECREASING,
-                        format!("line {line_no}: empty `@decreases` termination measure"),
-                    ));
-                }
-                if pending_decreases.is_some() {
-                    return Err(VcGenRefineError::new(
-                        E_VCGEN_MEASURE_NON_DECREASING,
+                ensure_vcgen(!measure.is_empty(), E_VCGEN_MEASURE_NON_DECREASING, || {
+                    format!("line {line_no}: empty `@decreases` termination measure")
+                })?;
+                ensure_vcgen(
+                    pending_decreases.is_none(),
+                    E_VCGEN_MEASURE_NON_DECREASING,
+                    || {
                         format!(
                             "line {line_no}: duplicate `@decreases` annotation before `for` loop"
-                        ),
-                    ));
-                }
+                        )
+                    },
+                )?;
                 pending_decreases = Some(measure.to_string());
                 continue;
             }
 
             let is_for = line.starts_with("for ") && line.ends_with('{');
-            if (!pending_invs.is_empty() || pending_decreases.is_some()) && !is_for {
-                return Err(VcGenRefineError::new(
-                    E_VCGEN_SPEC_MISMATCH,
-                    format!("line {line_no}: `@inv`/`@decreases` must be immediately followed by a `for` loop"),
-                ));
-            }
+            ensure_vcgen(
+                (pending_invs.is_empty() && pending_decreases.is_none()) || is_for,
+                E_VCGEN_SPEC_MISMATCH,
+                || {
+                    format!(
+                        "line {line_no}: `@inv`/`@decreases` must be immediately followed by a `for` loop"
+                    )
+                },
+            )?;
             let mut opened_loop_idx: Option<usize> = None;
             if is_for {
                 has_loop = true;
-                if pending_invs.is_empty() {
-                    return Err(VcGenRefineError::new(
-                        E_VCGEN_POST_UNPROVED,
-                        format!(
-                            "line {line_no}: `for` loop requires at least one `@inv` invariant"
-                        ),
-                    ));
-                }
+                ensure_vcgen(!pending_invs.is_empty(), E_VCGEN_POST_UNPROVED, || {
+                    format!("line {line_no}: `for` loop requires at least one `@inv` invariant")
+                })?;
                 let header_inner = line
                     .strip_prefix("for ")
                     .and_then(|s| s.strip_suffix('{'))
@@ -2136,12 +2104,9 @@ impl AnnotatedNssaSpec {
                 "unclosed function body in annotated NSSA source",
             ));
         }
-        if post_clauses.is_empty() {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_POST_UNPROVED,
-                format!("fn `{fn_name}` requires at least one `@post` postcondition"),
-            ));
-        }
+        ensure_vcgen(!post_clauses.is_empty(), E_VCGEN_POST_UNPROVED, || {
+            format!("fn `{fn_name}` requires at least one `@post` postcondition")
+        })?;
 
         let (source_prog, param_gprs, slot_map) =
             compile_nssa_body_to_sw_break_prog(&params, &body_lines)?;
@@ -2173,9 +2138,7 @@ impl AnnotatedNssaSpec {
             let mut h = blake3::Hasher::new();
             h.update(VCGEN_SPEC_ID_DOMAIN.as_bytes());
             h.update(&[0u8]);
-            h.update(&(fn_name.len() as u64).to_le_bytes());
-            h.update(fn_name.as_bytes());
-            h.update(&[0u8]);
+            hash_len_nul_fields(&mut h, &[fn_name.as_str()]);
             h.update(&pre_blake3);
             h.update(&post_blake3);
             h.update(&inv_blake3);
@@ -2190,11 +2153,7 @@ impl AnnotatedNssaSpec {
             h.update(&[0u8]);
             h.update(&spec_id);
             h.update(&(params.len() as u64).to_le_bytes());
-            for p in &params {
-                h.update(&(p.len() as u64).to_le_bytes());
-                h.update(p.as_bytes());
-                h.update(&[0u8]);
-            }
+            hash_len_nul_fields(&mut h, &params);
             *h.finalize().as_bytes()
         };
 
@@ -2204,9 +2163,7 @@ impl AnnotatedNssaSpec {
             h.update(VCGEN_ABI_ID_DOMAIN.as_bytes());
             h.update(&[0u8]);
             h.update(&contract_id);
-            h.update(&(target_abi.len() as u64).to_le_bytes());
-            h.update(target_abi.as_bytes());
-            h.update(&[0u8]);
+            hash_len_nul_fields(&mut h, &[target_abi]);
             h.update(&max_stack_bytes.to_le_bytes());
             h.update(&callee_saved_mask.to_le_bytes());
             *h.finalize().as_bytes()
@@ -2382,16 +2339,12 @@ pub struct ConsumerNativeRefineStatement {
 }
 
 fn render_lean_byte_list(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().saturating_mul(6).saturating_add(2));
-    out.push('[');
-    for (idx, b) in bytes.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("0x{b:02x}"));
-    }
-    out.push(']');
-    out
+    let inner = bytes
+        .iter()
+        .map(|b| format!("0x{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("[{inner}]")
 }
 
 fn render_consumer_lean_statement(
@@ -2509,12 +2462,9 @@ impl ConsumerNativeRefineStatement {
                 ));
             }
         }
-        if *spill_frame_bytes % 16 != 0 {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_HINT_DISPLACED,
-                format!("spill_frame_bytes ({spill_frame_bytes}) is not 16-byte System V aligned"),
-            ));
-        }
+        ensure_vcgen(*spill_frame_bytes % 16 == 0, E_VCGEN_HINT_DISPLACED, || {
+            format!("spill_frame_bytes ({spill_frame_bytes}) is not 16-byte System V aligned")
+        })?;
         if *spill_frame_bytes > spec.max_stack_bytes() {
             return Err(VcGenRefineError::new(
                 E_VCGEN_HINT_DISPLACED,
@@ -2719,6 +2669,13 @@ impl ConsumerNativeRefineStatement {
         pinned_base_decls: BTreeMap<String, [u8; 32]>,
         max_export_bytes: usize,
     ) -> NoStdOptionBBinding {
+        let exact_def = |name: &str, expr: OptionBNoStdExprAst| OptionBNoStdExpectedDef {
+            name: name.to_string(),
+            expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(expr),
+        };
+        let hex_def = |name: &str, digest: &[u8; 32]| {
+            exact_def(name, OptionBNoStdExprAst::StrVal(encode_hex(digest)))
+        };
         let expected_defs = vec![
             // Ordered by diagnostic specificity: code bytes -> @post -> sourceProg -> ProvenBound -> 4-layer IDs.
             OptionBNoStdExpectedDef {
@@ -2729,72 +2686,32 @@ impl ConsumerNativeRefineStatement {
                     expected_len: self.loader_rx_bytes.len(),
                 },
             },
-            OptionBNoStdExpectedDef {
-                name: VCGEN_DEF_POST_SPEC.to_string(),
-                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(build_post_spec_expr_ast(
-                    &self.spec.parsed_post_clauses,
-                )),
-            },
-            OptionBNoStdExpectedDef {
-                name: VCGEN_DEF_POST_BLAKE3.to_string(),
-                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(
-                    OptionBNoStdExprAst::StrVal(encode_hex(&self.spec.post_blake3())),
-                ),
-            },
-            OptionBNoStdExpectedDef {
-                name: VCGEN_DEF_INV_BLAKE3.to_string(),
-                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(
-                    OptionBNoStdExprAst::StrVal(encode_hex(&self.spec.inv_blake3())),
-                ),
-            },
-            OptionBNoStdExpectedDef {
-                name: VCGEN_DEF_LOOP_MEASURE_BLAKE3.to_string(),
-                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(
-                    OptionBNoStdExprAst::StrVal(encode_hex(&self.spec.loop_measure_blake3())),
-                ),
-            },
-            OptionBNoStdExpectedDef {
-                name: VCGEN_DEF_SOURCE_PROG.to_string(),
-                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(
-                    self.spec.source_prog.to_expr_ast(),
-                ),
-            },
-            OptionBNoStdExpectedDef {
-                name: VCGEN_DEF_BOUND_A.to_string(),
-                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(nat_ofnat_ast(
-                    self.spec.linear_bound().a(),
-                )),
-            },
-            OptionBNoStdExpectedDef {
-                name: VCGEN_DEF_BOUND_B.to_string(),
-                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(nat_ofnat_ast(
-                    self.spec.linear_bound().b(),
-                )),
-            },
-            OptionBNoStdExpectedDef {
-                name: VCGEN_DEF_CERTIFIED_BOUND_BLAKE3.to_string(),
-                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(
-                    OptionBNoStdExprAst::StrVal(encode_hex(&self.certified_bound_blake3)),
-                ),
-            },
-            OptionBNoStdExpectedDef {
-                name: VCGEN_DEF_SPEC_ID.to_string(),
-                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(
-                    OptionBNoStdExprAst::StrVal(encode_hex(&self.spec.spec_id())),
-                ),
-            },
-            OptionBNoStdExpectedDef {
-                name: VCGEN_DEF_CONTRACT_ID.to_string(),
-                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(
-                    OptionBNoStdExprAst::StrVal(encode_hex(&self.spec.contract_id())),
-                ),
-            },
-            OptionBNoStdExpectedDef {
-                name: VCGEN_DEF_ABI_ID.to_string(),
-                expected: OptionBNoStdExpectedDefValue::ExactDefValueAst(
-                    OptionBNoStdExprAst::StrVal(encode_hex(&self.spec.abi_id())),
-                ),
-            },
+            exact_def(
+                VCGEN_DEF_POST_SPEC,
+                build_post_spec_expr_ast(&self.spec.parsed_post_clauses),
+            ),
+            hex_def(VCGEN_DEF_POST_BLAKE3, &self.spec.post_blake3()),
+            hex_def(VCGEN_DEF_INV_BLAKE3, &self.spec.inv_blake3()),
+            hex_def(
+                VCGEN_DEF_LOOP_MEASURE_BLAKE3,
+                &self.spec.loop_measure_blake3(),
+            ),
+            exact_def(VCGEN_DEF_SOURCE_PROG, self.spec.source_prog.to_expr_ast()),
+            exact_def(
+                VCGEN_DEF_BOUND_A,
+                nat_ofnat_ast(self.spec.linear_bound().a()),
+            ),
+            exact_def(
+                VCGEN_DEF_BOUND_B,
+                nat_ofnat_ast(self.spec.linear_bound().b()),
+            ),
+            hex_def(
+                VCGEN_DEF_CERTIFIED_BOUND_BLAKE3,
+                &self.certified_bound_blake3,
+            ),
+            hex_def(VCGEN_DEF_SPEC_ID, &self.spec.spec_id()),
+            hex_def(VCGEN_DEF_CONTRACT_ID, &self.spec.contract_id()),
+            hex_def(VCGEN_DEF_ABI_ID, &self.spec.abi_id()),
         ];
 
         NoStdOptionBBinding {

@@ -14,6 +14,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::resolve_noble_binary;
 use crate::route_coverage::closure_of;
 
+pub(crate) fn ensure_file_exists(
+    path: &Path,
+    err_msg: impl FnOnce() -> String,
+) -> Result<(), String> {
+    path.is_file().then_some(()).ok_or_else(err_msg)
+}
+
+pub(crate) fn run_cmd_checked(
+    cmd: &mut Command,
+    spawn_ctx: &str,
+    fail_header: impl FnOnce(Option<i32>) -> String,
+) -> Result<std::process::Output, String> {
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed spawning {spawn_ctx}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{}\n{}\n{}",
+            fail_header(out.status.code()),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(out)
+}
+
 fn find_namespace_and_cut(src: &str) -> Option<(String, usize)> {
     let mut ns: Option<String> = None;
     let mut cut: Option<usize> = None;
@@ -87,9 +113,9 @@ pub fn run_pcc_safety_diagnose_cli(repo_root: &Path, args: &[String]) -> Result<
 
     let noble_lower = resolve_noble_binary(noble_lower_opt, repo_root, "noble-lower")?;
 
-    if !lean_bin.is_file() {
-        return Err(format!("missing binary {}", lean_bin.display()));
-    }
+    ensure_file_exists(&lean_bin, || {
+        format!("missing binary {}", lean_bin.display())
+    })?;
 
     let proofs_dir = repo_root
         .join("verification")
@@ -98,12 +124,12 @@ pub fn run_pcc_safety_diagnose_cli(repo_root: &Path, args: &[String]) -> Result<
     let closure = closure_of(&proofs_dir, "X86_64RegAllocLinkedSem")?;
     for mod_name in &closure {
         let olean_path = olean_dir.join(format!("{mod_name}.olean"));
-        if !olean_path.is_file() {
-            return Err(format!(
+        ensure_file_exists(&olean_path, || {
+            format!(
                 "{} has no {mod_name}.olean; build the X86_64RegAllocLinkedSem base closure first",
                 olean_dir.display()
-            ));
-        }
+            )
+        })?;
     }
 
     let Some(consumer_lean) = consumer_lean_opt else {
@@ -142,22 +168,17 @@ fn run_diagnose_consumer_file(
     let lean_path_val = format!("{}:{}", olean_dir.display(), tmp.display());
     let diag_olean = tmp.join("X86_64StoreWorldSafeDiag.olean");
     let diag_lean = proofs_dir.join("X86_64StoreWorldSafeDiag.lean");
-    let diag_build = Command::new(lean_bin)
+    let mut diag_cmd = Command::new(lean_bin);
+    diag_cmd
         .arg("-R")
         .arg(proofs_dir)
         .arg("-o")
         .arg(&diag_olean)
         .arg(&diag_lean)
-        .env("LEAN_PATH", &lean_path_val)
-        .output()
-        .map_err(|e| format!("failed spawning lean for X86_64StoreWorldSafeDiag: {e}"))?;
-    if !diag_build.status.success() {
-        return Err(format!(
-            "could not build X86_64StoreWorldSafeDiag:\n{}\n{}",
-            String::from_utf8_lossy(&diag_build.stdout),
-            String::from_utf8_lossy(&diag_build.stderr)
-        ));
-    }
+        .env("LEAN_PATH", &lean_path_val);
+    let _ = run_cmd_checked(&mut diag_cmd, "lean for X86_64StoreWorldSafeDiag", |_| {
+        "could not build X86_64StoreWorldSafeDiag:".to_string()
+    })?;
 
     let src = fs::read_to_string(consumer_lean).map_err(|e| {
         format!(

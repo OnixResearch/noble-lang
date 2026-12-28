@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::elf_hash::inspect_loader_exec;
+use crate::pcc_safety_diagnose::ensure_file_exists;
 use crate::{
     cli_arg_val, cli_has_flag, create_private_temp_dir, list_nssa_files, rel_slash_path,
     remove_dir_all_checked, remove_file_if_exists, resolve_noble_binary,
@@ -250,12 +251,12 @@ fn load_diagnostic_coverage_hints(
     let path = repo_root
         .join("verification")
         .join("pcc-route-coverage.json");
-    if !path.is_file() {
-        return Err(format!(
+    ensure_file_exists(&path, || {
+        format!(
             "E_DIAGNOSTIC_LEDGER_MISSING: required coverage ledger {} is missing",
             path.display()
-        ));
-    }
+        )
+    })?;
     let mut hints = BTreeMap::new();
     let raw =
         fs::read_to_string(&path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
@@ -462,9 +463,9 @@ fn build_job_list(repo_root: &Path) -> Result<Vec<JobSpec>, String> {
 
     for (rel, features, flags, variant) in avx2_specs {
         let abs = repo_root.join(rel);
-        if !abs.is_file() {
-            return Err(format!("missing AVX2 route kernel {}", abs.display()));
-        }
+        ensure_file_exists(&abs, || {
+            format!("missing AVX2 route kernel {}", abs.display())
+        })?;
         jobs.push(JobSpec {
             kernel_rel: rel.to_string(),
             kernel_abs: abs,
@@ -644,17 +645,7 @@ fn build_claim(
 }
 
 fn extract_nonempty_code(v: &Value) -> Option<String> {
-    v.get("code")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            v.get("error_code")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .map(ToOwned::to_owned)
+    non_empty_str_field(v, "code", "error_code").map(|s| s.trim().to_string())
 }
 
 #[derive(Default)]
@@ -707,15 +698,26 @@ impl ConstSlotAudit {
                 self.note_read(*src);
                 self.note_write(*dst, in_cf, None);
             }
-            StoreWorldStmt::BinOp { dst, lhs, rhs, .. } => {
-                self.note_read(*lhs);
-                self.note_read(*rhs);
-                self.note_write(*dst, in_cf, None);
+            StoreWorldStmt::BinOp {
+                dst,
+                lhs: a,
+                rhs: b,
+                ..
             }
-            StoreWorldStmt::Load { dst, base, idx, .. }
-            | StoreWorldStmt::LoadBE { dst, base, idx, .. } => {
-                self.note_read(*base);
-                self.note_read(*idx);
+            | StoreWorldStmt::Load {
+                dst,
+                base: a,
+                idx: b,
+                ..
+            }
+            | StoreWorldStmt::LoadBE {
+                dst,
+                base: a,
+                idx: b,
+                ..
+            } => {
+                self.note_read(*a);
+                self.note_read(*b);
                 self.note_write(*dst, in_cf, None);
             }
             StoreWorldStmt::Store { base, idx, val, .. }
@@ -759,25 +761,41 @@ impl ConstSlotAudit {
     }
 }
 
+fn record_max_extent(map: &mut BTreeMap<usize, u64>, arg: usize, len: u64) {
+    map.entry(arg)
+        .and_modify(|cur| *cur = (*cur).max(len))
+        .or_insert(len);
+}
+
+fn check_access_extent(
+    extents: &BTreeMap<usize, u64>,
+    consts: &[Option<u64>],
+    base: usize,
+    idx: usize,
+    byte_len: u64,
+) -> Result<(), &'static str> {
+    let &extent = extents.get(&base).ok_or("E_PCC_PROG_SAFETY_FAILED")?;
+    let off = consts
+        .get(idx)
+        .copied()
+        .flatten()
+        .ok_or("E_PCC_PROG_SAFETY_FAILED")?;
+    if off.checked_add(byte_len).is_none_or(|end| end > extent) {
+        return Err("E_PCC_PROG_SAFETY_FAILED");
+    }
+    Ok(())
+}
+
 fn check_store_world_static_bounds(prog: &StoreWorldSsaProgram) -> Result<(), &'static str> {
     let mut const_vals: Vec<Option<u64>> = vec![None; prog.num_slots()];
     let mut readable_extents: BTreeMap<usize, u64> = BTreeMap::new();
     let mut writable_extents: BTreeMap<usize, u64> = BTreeMap::new();
     for &(arg, len) in &prog.entry_pre().readable_const {
-        readable_extents
-            .entry(arg)
-            .and_modify(|cur| *cur = (*cur).max(len))
-            .or_insert(len);
+        record_max_extent(&mut readable_extents, arg, len);
     }
     for &(arg, len) in &prog.entry_pre().writable_const {
-        writable_extents
-            .entry(arg)
-            .and_modify(|cur| *cur = (*cur).max(len))
-            .or_insert(len);
-        readable_extents
-            .entry(arg)
-            .and_modify(|cur| *cur = (*cur).max(len))
-            .or_insert(len);
+        record_max_extent(&mut writable_extents, arg, len);
+        record_max_extent(&mut readable_extents, arg, len);
     }
 
     fn walk_bounds(
@@ -823,16 +841,7 @@ fn check_store_world_static_bounds(prog: &StoreWorldSsaProgram) -> Result<(), &'
                 idx,
                 ..
             } => {
-                let Some(&extent) = read_ext.get(base) else {
-                    return Err("E_PCC_PROG_SAFETY_FAILED");
-                };
-                let Some(off) = consts.get(*idx).copied().flatten() else {
-                    return Err("E_PCC_PROG_SAFETY_FAILED");
-                };
-                let w = width.byte_len() as u64;
-                if off.checked_add(w).is_none_or(|end| end > extent) {
-                    return Err("E_PCC_PROG_SAFETY_FAILED");
-                }
+                check_access_extent(read_ext, consts, *base, *idx, width.byte_len() as u64)?;
                 if let Some(slot) = consts.get_mut(*dst) {
                     *slot = None;
                 }
@@ -843,19 +852,7 @@ fn check_store_world_static_bounds(prog: &StoreWorldSsaProgram) -> Result<(), &'
             }
             | StoreWorldStmt::StoreBE {
                 width, base, idx, ..
-            } => {
-                let Some(&extent) = write_ext.get(base) else {
-                    return Err("E_PCC_PROG_SAFETY_FAILED");
-                };
-                let Some(off) = consts.get(*idx).copied().flatten() else {
-                    return Err("E_PCC_PROG_SAFETY_FAILED");
-                };
-                let w = width.byte_len() as u64;
-                if off.checked_add(w).is_none_or(|end| end > extent) {
-                    return Err("E_PCC_PROG_SAFETY_FAILED");
-                }
-                Ok(())
-            }
+            } => check_access_extent(write_ext, consts, *base, *idx, width.byte_len() as u64),
             StoreWorldStmt::IfNz {
                 then_body,
                 else_body,
@@ -906,14 +903,14 @@ fn verify_regalloc_linked_alloc_map_consumer(
 ) -> Result<(), &'static str> {
     let raw = fs::read_to_string(aux_path).map_err(|_| "E_PCC_REGALLOC_ALLOC_MAP_INVALID")?;
     let val: Value = serde_json::from_str(&raw).map_err(|_| "E_PCC_REGALLOC_ALLOC_MAP_INVALID")?;
-    if val.get("schema").and_then(Value::as_str) != Some("noble-regalloc-linked-map/v1") {
-        return Err("E_PCC_REGALLOC_ALLOC_MAP_INVALID");
-    }
-    if val.get("fn_name").and_then(Value::as_str) != Some(prog.fn_name()) {
-        return Err("E_PCC_REGALLOC_ALLOC_MAP_INVALID");
-    }
-    if val.get("ssa_blake3").and_then(Value::as_str) != Some(prog.ssa_blake3()) {
-        return Err("E_PCC_REGALLOC_ALLOC_MAP_INVALID");
+    for (key, expected) in [
+        ("schema", "noble-regalloc-linked-map/v1"),
+        ("fn_name", prog.fn_name()),
+        ("ssa_blake3", prog.ssa_blake3()),
+    ] {
+        if val.get(key).and_then(Value::as_str) != Some(expected) {
+            return Err("E_PCC_REGALLOC_ALLOC_MAP_INVALID");
+        }
     }
     let arg_count = val
         .get("arg_count")
@@ -996,10 +993,6 @@ fn run_real_verifier_for_job(
             if let Err(code) = verify_regalloc_linked_alloc_map_consumer(&prog, aux_path) {
                 return Ok((OutcomeStatus::VerifyFailed, Some(code.to_string())));
             }
-            if let Err(code) = check_store_world_static_bounds(&prog) {
-                return Ok((OutcomeStatus::VerifyFailed, Some(code.to_string())));
-            }
-            Ok((OutcomeStatus::Verified, None))
         }
         LoweringRoute::CallEmission => {
             let wit_raw = fs::read_to_string(aux_path)
@@ -1014,15 +1007,17 @@ fn run_real_verifier_for_job(
                     Some("E_PCC_INVALID_WITNESS".to_string()),
                 ));
             }
-            if let Err(code) = check_store_world_static_bounds(&prog) {
-                return Ok((OutcomeStatus::VerifyFailed, Some(code.to_string())));
-            }
-            Ok((OutcomeStatus::Verified, None))
         }
-        other => Err(format!(
-            "E_BASELINE_VERIFIER_ROUTE_UNSUPPORTED: no live consumer verifier wired for route {}",
-            other.as_str()
-        )),
+        other => {
+            return Err(format!(
+                "E_BASELINE_VERIFIER_ROUTE_UNSUPPORTED: no live consumer verifier wired for route {}",
+                other.as_str()
+            ));
+        }
+    }
+    match check_store_world_static_bounds(&prog) {
+        Ok(()) => Ok((OutcomeStatus::Verified, None)),
+        Err(code) => Ok((OutcomeStatus::VerifyFailed, Some(code.to_string()))),
     }
 }
 
@@ -1300,6 +1295,40 @@ fn run_one_job(
     })
 }
 
+fn require_must_reject_status(
+    rule: &MustRejectRule,
+    outcome: &ManifestOutcomeEntry,
+    expected: OutcomeStatus,
+    err_code: &str,
+    detail: &str,
+) -> Result<(), String> {
+    if outcome.status != expected {
+        return Err(format!(
+            "{err_code}: {} [{}] {detail}",
+            rule.kernel,
+            rule.lowering_route.as_str()
+        ));
+    }
+    Ok(())
+}
+
+fn require_must_reject_error_code(
+    rule: &MustRejectRule,
+    outcome: &ManifestOutcomeEntry,
+    verb: &str,
+) -> Result<(), String> {
+    if outcome.error_code.as_deref() != Some(rule.expected_error_code.as_str()) {
+        return Err(format!(
+            "E_MUST_REJECT_CODE_DRIFT: {} [{}] {verb} with {:?} != expected {}",
+            rule.kernel,
+            rule.lowering_route.as_str(),
+            outcome.error_code,
+            rule.expected_error_code
+        ));
+    }
+    Ok(())
+}
+
 /// Enforce every `must_reject` rule against computed outcomes (fail-closed).
 pub fn enforce_must_reject_rules(
     rules: &[MustRejectRule],
@@ -1325,24 +1354,17 @@ pub fn enforce_must_reject_rules(
         let outcome = matching[0];
         match rule.rejection_stage {
             MustRejectStage::Compile => {
-                if outcome.status != OutcomeStatus::CompileFailed {
-                    return Err(format!(
-                        "E_MUST_REJECT_COMPILED: {} [{}] unexpectedly had status {:?} (must be compile_failed with {})",
-                        rule.kernel,
-                        rule.lowering_route.as_str(),
-                        outcome.status,
-                        rule.expected_error_code
-                    ));
-                }
-                if outcome.error_code.as_deref() != Some(rule.expected_error_code.as_str()) {
-                    return Err(format!(
-                        "E_MUST_REJECT_CODE_DRIFT: {} [{}] failed with {:?} != expected {}",
-                        rule.kernel,
-                        rule.lowering_route.as_str(),
-                        outcome.error_code,
-                        rule.expected_error_code
-                    ));
-                }
+                require_must_reject_status(
+                    rule,
+                    outcome,
+                    OutcomeStatus::CompileFailed,
+                    "E_MUST_REJECT_COMPILED",
+                    &format!(
+                        "unexpectedly had status {:?} (must be compile_failed with {})",
+                        outcome.status, rule.expected_error_code
+                    ),
+                )?;
+                require_must_reject_error_code(rule, outcome, "failed")?;
             }
             MustRejectStage::Verify => {
                 if outcome.status == OutcomeStatus::Verified {
@@ -1352,24 +1374,17 @@ pub fn enforce_must_reject_rules(
                         rule.lowering_route.as_str()
                     ));
                 }
-                if outcome.status != OutcomeStatus::VerifyFailed {
-                    return Err(format!(
-                        "E_MUST_REJECT_UNVERIFIED: {} [{}] had status {:?} (must be verify_failed with {}; vacuous compile-only checks are forbidden)",
-                        rule.kernel,
-                        rule.lowering_route.as_str(),
-                        outcome.status,
-                        rule.expected_error_code
-                    ));
-                }
-                if outcome.error_code.as_deref() != Some(rule.expected_error_code.as_str()) {
-                    return Err(format!(
-                        "E_MUST_REJECT_CODE_DRIFT: {} [{}] verify_failed with {:?} != expected {}",
-                        rule.kernel,
-                        rule.lowering_route.as_str(),
-                        outcome.error_code,
-                        rule.expected_error_code
-                    ));
-                }
+                require_must_reject_status(
+                    rule,
+                    outcome,
+                    OutcomeStatus::VerifyFailed,
+                    "E_MUST_REJECT_UNVERIFIED",
+                    &format!(
+                        "had status {:?} (must be verify_failed with {}; vacuous compile-only checks are forbidden)",
+                        outcome.status, rule.expected_error_code
+                    ),
+                )?;
+                require_must_reject_error_code(rule, outcome, "verify_failed")?;
                 if outcome.claim.release_eligible {
                     return Err(format!(
                         "E_MUST_REJECT_RELEASE_ELIGIBLE: {} [{}] marked release_eligible=true!",
@@ -1547,34 +1562,25 @@ pub fn diff_manifests(
     }
 
     type OutcomeKey = (String, String, Vec<String>);
-    let committed_map: BTreeMap<OutcomeKey, &ManifestOutcomeEntry> = committed
-        .outcomes
-        .iter()
-        .map(|o| {
-            (
+    fn index_outcomes(
+        entries: &[ManifestOutcomeEntry],
+    ) -> BTreeMap<OutcomeKey, &ManifestOutcomeEntry> {
+        entries
+            .iter()
+            .map(|o| {
                 (
-                    o.lowering_route.as_str().to_string(),
-                    o.kernel.clone(),
-                    o.flags.clone(),
-                ),
-                o,
-            )
-        })
-        .collect();
-    let actual_map: BTreeMap<OutcomeKey, &ManifestOutcomeEntry> = actual
-        .outcomes
-        .iter()
-        .map(|o| {
-            (
-                (
-                    o.lowering_route.as_str().to_string(),
-                    o.kernel.clone(),
-                    o.flags.clone(),
-                ),
-                o,
-            )
-        })
-        .collect();
+                    (
+                        o.lowering_route.as_str().to_string(),
+                        o.kernel.clone(),
+                        o.flags.clone(),
+                    ),
+                    o,
+                )
+            })
+            .collect()
+    }
+    let committed_map = index_outcomes(&committed.outcomes);
+    let actual_map = index_outcomes(&actual.outcomes);
 
     for (k, actual_entry) in &actual_map {
         match committed_map.get(k) {

@@ -332,27 +332,27 @@ pub fn check_lean_core_uniqueness(proof_dir: &Path) -> Result<LeanCoreUniqueness
         )
     })?;
 
-    let mut lean_paths: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| {
-            format!(
-                "E_LEAN_PROOF_DIR_READ: failed reading entry in {}: {e}",
-                proof_dir.display()
-            )
-        })?;
-        let path = entry.path();
-        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("lean") {
-            lean_paths.push(path);
-        }
-    }
+    let mut lean_paths: Vec<PathBuf> = entries
+        .map(|entry| {
+            entry.map(|e| e.path()).map_err(|e| {
+                format!(
+                    "E_LEAN_PROOF_DIR_READ: failed reading entry in {}: {e}",
+                    proof_dir.display()
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|path| path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("lean"))
+        .collect();
     lean_paths.sort();
 
-    if lean_paths.is_empty() {
-        return Err(format!(
+    (!lean_paths.is_empty()).then_some(()).ok_or_else(|| {
+        format!(
             "E_LEAN_PROOF_DIR_EMPTY: no .lean files found in {}",
             proof_dir.display()
-        ));
-    }
+        )
+    })?;
 
     let mut all_decls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut active_type_decls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();

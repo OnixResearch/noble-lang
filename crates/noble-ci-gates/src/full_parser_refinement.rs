@@ -140,27 +140,60 @@ pub struct FailureRecord {
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(char::from(HEX[(b >> 4) as usize]));
-        out.push(char::from(HEX[(b & 0x0f) as usize]));
-    }
-    out
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+use crate::pcc_safety_diagnose::{ensure_file_exists, run_cmd_checked};
 use crate::source_strip::{mask_lean_noncode, mask_rust_noncode};
+
+fn find_unique_lean_marker(
+    masked: &str,
+    marker: &str,
+    missing_label: &str,
+    dup_label: &str,
+) -> Result<usize, String> {
+    let start = masked
+        .find(marker)
+        .ok_or_else(|| format!("module is missing {missing_label}"))?;
+    if masked.match_indices(marker).count() != 1 {
+        return Err(format!("module has duplicate {dup_label} declarations"));
+    }
+    Ok(start + marker.len())
+}
+
+fn push_failure(
+    failures: &mut Vec<FailureRecord>,
+    code: &str,
+    message: String,
+    detail: Option<Value>,
+) {
+    failures.push(FailureRecord {
+        code: code.to_string(),
+        message,
+        detail,
+    });
+}
+
+fn push_capped_failure(
+    failures: &mut Vec<FailureRecord>,
+    code: &str,
+    message: String,
+    items: &[Value],
+) {
+    if !items.is_empty() {
+        push_failure(
+            failures,
+            code,
+            message,
+            Some(Value::Array(items.iter().take(8).cloned().collect())),
+        );
+    }
+}
 
 pub fn extract_uint8_list(source: &str, def_name: &str) -> Result<Vec<u8>, String> {
     let masked = mask_lean_noncode(source);
     let marker = format!("def {def_name} : List UInt8 := [");
-    let start = masked
-        .find(&marker)
-        .ok_or_else(|| format!("module is missing {marker}"))?;
-    if masked.match_indices(&marker).count() != 1 {
-        return Err(format!("module has duplicate {marker} declarations"));
-    }
-    let body_start = start + marker.len();
+    let body_start = find_unique_lean_marker(&masked, &marker, &marker, &marker)?;
     let end_rel = masked[body_start..]
         .find(']')
         .ok_or_else(|| format!("unterminated {def_name} list"))?;
@@ -195,13 +228,8 @@ pub fn extract_uint8_list(source: &str, def_name: &str) -> Result<Vec<u8>, Strin
 pub fn extract_depth(source: &str, def_name: &str) -> Result<String, String> {
     let masked = mask_lean_noncode(source);
     let marker = format!("def {def_name} : ParserProofDepth := .");
-    let start = masked
-        .find(&marker)
-        .ok_or_else(|| format!("module is missing {def_name}"))?;
-    if masked.match_indices(&marker).count() != 1 {
-        return Err(format!("module has duplicate {def_name} declarations"));
-    }
-    let rest = &masked[start + marker.len()..];
+    let rest_start = find_unique_lean_marker(&masked, &marker, def_name, def_name)?;
+    let rest = &masked[rest_start..];
     let ident: String = rest
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -232,22 +260,11 @@ const HTTP_VER: &[u8] = b"HTTP/1.1";
 const HTTP_CL: &[u8] = b"content-length";
 const HTTP_TE: &[u8] = b"transfer-encoding";
 
-fn match_exact(bs: &[u8], start: usize, target: &[u8]) -> bool {
-    for (k, &t) in target.iter().enumerate() {
-        if get_d(bs, start + k) != t {
-            return false;
-        }
-    }
-    true
-}
-
-fn match_ci(bs: &[u8], start: usize, target: &[u8]) -> bool {
-    for (k, &t) in target.iter().enumerate() {
-        if lower_b(get_d(bs, start + k)) != t {
-            return false;
-        }
-    }
-    true
+fn match_bytes(bs: &[u8], start: usize, target: &[u8], case_insensitive: bool) -> bool {
+    target.iter().enumerate().all(|(k, &t)| {
+        let b = get_d(bs, start + k);
+        (if case_insensitive { lower_b(b) } else { b }) == t
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -295,7 +312,7 @@ fn http1_step(bs: &[u8], st0: Http1State, i: usize) -> Http1State {
                     let ok = (1..=usize::MAX).contains(&method_len)
                         && (1..=1024).contains(&target_len)
                         && ver_len == 8
-                        && match_exact(bs, ver_start, HTTP_VER);
+                        && match_bytes(bs, ver_start, HTTP_VER, false);
                     if !ok {
                         st.err = -5;
                     }
@@ -311,10 +328,10 @@ fn http1_step(bs: &[u8], st0: Http1State, i: usize) -> Http1State {
                     st.err = -4;
                 } else {
                     let name_len = st.colon_off - st.line_start;
-                    if name_len == 14 && match_ci(bs, st.line_start, HTTP_CL) {
+                    if name_len == 14 && match_bytes(bs, st.line_start, HTTP_CL, true) {
                         st.cl_count += 1;
                     }
-                    if name_len == 17 && match_ci(bs, st.line_start, HTTP_TE) {
+                    if name_len == 17 && match_bytes(bs, st.line_start, HTTP_TE, true) {
                         st.te_count += 1;
                     }
                 }
@@ -590,63 +607,59 @@ impl Mulberry32 {
     }
 }
 
-fn kat_expected_map(
-    entries: &[(&'static str, Option<(i64, u64, u64, u64)>)],
-) -> BTreeMap<&'static str, Option<SpecOutput>> {
+type KatExpectedRow = (&'static str, Option<(i64, u64, u64, u64)>);
+
+const KAT_EXPECTED_HTTP1: &[KatExpectedRow] = &[
+    ("http1/ok/get", Some((0, 0, 0, 47))),
+    ("http1/ok/post-cl", Some((0, 1, 0, 50))),
+    ("http1/ok/no-headers", Some((0, 0, 0, 18))),
+    ("http1/reject/cl-te", Some((-7, 1, 1, 66))),
+    ("http1/reject/dup-cl", Some((-6, 2, 0, 57))),
+    ("http1/reject/bare-lf", Some((-2, 0, 0, 0))),
+    ("http1/reject/bare-cr", Some((-2, 0, 0, 0))),
+    ("http1/reject/nul", Some((-3, 0, 0, 0))),
+    ("http1/reject/obs-fold", Some((-4, 0, 0, 0))),
+    ("http1/ok/target-1024", Some((0, 0, 0, 1041))),
+    ("http1/reject/oversized-target", Some((-5, 0, 0, 0))),
+    ("http1/reject/unterminated", Some((-8, 0, 0, 0))),
+    ("http1/reject/bad-version", Some((-5, 0, 0, 0))),
+    ("http1/reject/pre-colon-space", Some((-4, 0, 0, 0))),
+    ("http1/reject/lower-te-cl", Some((-7, 1, 1, 66))),
+    ("http1/reject/max-length-unterminated", Some((-8, 0, 0, 0))),
+    ("http1/no-outputs/oversized-length", None),
+    ("http1/no-outputs/empty", None),
+    ("http1/no-outputs/wrong-op", None),
+];
+
+const KAT_EXPECTED_DNS: &[KatExpectedRow] = &[
+    ("dns/ok/a-query", Some((0, 1, 0, 29))),
+    ("dns/ok/compressed-response", Some((0, 1, 1, 35))),
+    ("dns/ok/header-only", Some((0, 0, 0, 12))),
+    ("dns/ok/max-length", Some((0, 0, 0, 12))),
+    ("dns/no-outputs/oversized-length", None),
+    ("dns/reject/self-loop", Some((-3, 1, 0, 12))),
+    ("dns/reject/forward-pointer", Some((-3, 1, 0, 12))),
+    ("dns/reject/label-gt-63", Some((-4, 1, 0, 12))),
+    ("dns/reject/name-gt-255", Some((-5, 1, 0, 12))),
+    ("dns/reject/truncated-rr", Some((-2, 1, 1, 21))),
+    ("dns/reject/header-pointer", Some((-3, 1, 0, 12))),
+    ("dns/reject/truncated-label", Some((-2, 1, 0, 12))),
+    ("dns/reject/truncated-pointer", Some((-2, 1, 0, 12))),
+    ("dns/no-outputs/short-header", None),
+    ("dns/reject/records-129", Some((-2, 129, 0, 12))),
+    ("dns/reject/records-138", Some((-2, 129, 9, 12))),
+    ("dns/ok/name-255", Some((0, 1, 0, 271))),
+    ("dns/reject/name-256", Some((-5, 1, 0, 12))),
+    ("dns/ok/fuel-63", Some((0, 1, 0, 143))),
+    ("dns/reject/fuel-64", Some((-3, 1, 0, 12))),
+    ("dns/no-outputs/wrong-op", None),
+];
+
+fn kat_expected_map(entries: &[KatExpectedRow]) -> BTreeMap<&'static str, Option<SpecOutput>> {
     entries
         .iter()
         .map(|&(k, v)| (k, v.map(|(rc, w1, w2, w3)| SpecOutput { rc, w1, w2, w3 })))
         .collect()
-}
-
-fn kat_expected_http1() -> BTreeMap<&'static str, Option<SpecOutput>> {
-    kat_expected_map(&[
-        ("http1/ok/get", Some((0, 0, 0, 47))),
-        ("http1/ok/post-cl", Some((0, 1, 0, 50))),
-        ("http1/ok/no-headers", Some((0, 0, 0, 18))),
-        ("http1/reject/cl-te", Some((-7, 1, 1, 66))),
-        ("http1/reject/dup-cl", Some((-6, 2, 0, 57))),
-        ("http1/reject/bare-lf", Some((-2, 0, 0, 0))),
-        ("http1/reject/bare-cr", Some((-2, 0, 0, 0))),
-        ("http1/reject/nul", Some((-3, 0, 0, 0))),
-        ("http1/reject/obs-fold", Some((-4, 0, 0, 0))),
-        ("http1/ok/target-1024", Some((0, 0, 0, 1041))),
-        ("http1/reject/oversized-target", Some((-5, 0, 0, 0))),
-        ("http1/reject/unterminated", Some((-8, 0, 0, 0))),
-        ("http1/reject/bad-version", Some((-5, 0, 0, 0))),
-        ("http1/reject/pre-colon-space", Some((-4, 0, 0, 0))),
-        ("http1/reject/lower-te-cl", Some((-7, 1, 1, 66))),
-        ("http1/reject/max-length-unterminated", Some((-8, 0, 0, 0))),
-        ("http1/no-outputs/oversized-length", None),
-        ("http1/no-outputs/empty", None),
-        ("http1/no-outputs/wrong-op", None),
-    ])
-}
-
-fn kat_expected_dns() -> BTreeMap<&'static str, Option<SpecOutput>> {
-    kat_expected_map(&[
-        ("dns/ok/a-query", Some((0, 1, 0, 29))),
-        ("dns/ok/compressed-response", Some((0, 1, 1, 35))),
-        ("dns/ok/header-only", Some((0, 0, 0, 12))),
-        ("dns/ok/max-length", Some((0, 0, 0, 12))),
-        ("dns/no-outputs/oversized-length", None),
-        ("dns/reject/self-loop", Some((-3, 1, 0, 12))),
-        ("dns/reject/forward-pointer", Some((-3, 1, 0, 12))),
-        ("dns/reject/label-gt-63", Some((-4, 1, 0, 12))),
-        ("dns/reject/name-gt-255", Some((-5, 1, 0, 12))),
-        ("dns/reject/truncated-rr", Some((-2, 1, 1, 21))),
-        ("dns/reject/header-pointer", Some((-3, 1, 0, 12))),
-        ("dns/reject/truncated-label", Some((-2, 1, 0, 12))),
-        ("dns/reject/truncated-pointer", Some((-2, 1, 0, 12))),
-        ("dns/no-outputs/short-header", None),
-        ("dns/reject/records-129", Some((-2, 129, 0, 12))),
-        ("dns/reject/records-138", Some((-2, 129, 9, 12))),
-        ("dns/ok/name-255", Some((0, 1, 0, 271))),
-        ("dns/reject/name-256", Some((-5, 1, 0, 12))),
-        ("dns/ok/fuel-63", Some((0, 1, 0, 143))),
-        ("dns/reject/fuel-64", Some((-3, 1, 0, 12))),
-        ("dns/no-outputs/wrong-op", None),
-    ])
 }
 
 fn kat_vectors() -> (Vec<TestVector>, Vec<TestVector>) {
@@ -766,42 +779,22 @@ fn kat_vectors() -> (Vec<TestVector>, Vec<TestVector>) {
     let mut dns_max_len = dns_header_only.clone();
     dns_max_len.extend(std::iter::repeat_n(0u8, 500));
 
-    let mut dns_name_gt_255 = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    for _ in 0..5 {
-        dns_name_gt_255.push(60);
-        dns_name_gt_255.extend(std::iter::repeat_n(97u8, 60));
-    }
-    dns_name_gt_255.extend_from_slice(&[0, 0, 1, 0, 1]);
-
-    let mut dns_name_255 = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    dns_name_255.push(61);
-    dns_name_255.extend(std::iter::repeat_n(97u8, 61));
-    for _ in 0..3 {
-        dns_name_255.push(63);
-        dns_name_255.extend(std::iter::repeat_n(97u8, 63));
-    }
-    dns_name_255.extend_from_slice(&[0, 0, 1, 0, 1]);
-
-    let mut dns_name_256 = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    dns_name_256.push(62);
-    dns_name_256.extend(std::iter::repeat_n(97u8, 62));
-    for _ in 0..3 {
-        dns_name_256.push(63);
-        dns_name_256.extend(std::iter::repeat_n(97u8, 63));
-    }
-    dns_name_256.extend_from_slice(&[0, 0, 1, 0, 1]);
-
-    let mut dns_fuel_63 = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    for _ in 0..63 {
-        dns_fuel_63.extend_from_slice(&[1, 97]);
-    }
-    dns_fuel_63.extend_from_slice(&[0, 0, 1, 0, 1]);
-
-    let mut dns_fuel_64 = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    for _ in 0..64 {
-        dns_fuel_64.extend_from_slice(&[1, 97]);
-    }
-    dns_fuel_64.extend_from_slice(&[0, 0, 1, 0, 1]);
+    let build_dns_query = |label_runs: &[(usize, u8)]| -> Vec<u8> {
+        let mut pkt = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for &(count, len) in label_runs {
+            for _ in 0..count {
+                pkt.push(len);
+                pkt.extend(std::iter::repeat_n(97u8, len as usize));
+            }
+        }
+        pkt.extend_from_slice(&[0, 0, 1, 0, 1]);
+        pkt
+    };
+    let dns_name_gt_255 = build_dns_query(&[(5, 60)]);
+    let dns_name_255 = build_dns_query(&[(1, 61), (3, 63)]);
+    let dns_name_256 = build_dns_query(&[(1, 62), (3, 63)]);
+    let dns_fuel_63 = build_dns_query(&[(63, 1)]);
+    let dns_fuel_64 = build_dns_query(&[(64, 1)]);
 
     let dns = vec![
         TestVector {
@@ -1132,38 +1125,31 @@ fn generated_vectors(count: usize, seed: u32) -> (Vec<TestVector>, Vec<TestVecto
     let dns_alphabet: [u8; 13] = [
         0, 1, 2, 3, 0xc0, 0x0c, 0x3f, 0x40, 0x80, 0xbf, 0x41, 0x61, 0xff,
     ];
+    let gen_alphabet_bytes = |rnd: &mut Mulberry32, n: usize, alphabet: &[u8]| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                if rnd.ri(3) == 0 {
+                    rnd.ri(256) as u8
+                } else {
+                    *rnd.pick(alphabet)
+                }
+            })
+            .collect()
+    };
     let raw_count = (count / 2).max(500);
     for t in 0..raw_count {
         let n = rnd.ri(160);
-        let mut hbytes = Vec::with_capacity(n);
-        for _ in 0..n {
-            let b = if rnd.ri(3) == 0 {
-                rnd.ri(256) as u8
-            } else {
-                *rnd.pick(&http_alphabet)
-            };
-            hbytes.push(b);
-        }
         http.push(TestVector {
             label: format!("generated/http-random#{t}"),
             op: 1,
-            bytes: hbytes,
+            bytes: gen_alphabet_bytes(&mut rnd, n, &http_alphabet),
         });
 
         let dn = 12 + rnd.ri(100);
-        let mut dbytes = Vec::with_capacity(dn);
-        for _ in 0..dn {
-            let b = if rnd.ri(3) == 0 {
-                rnd.ri(256) as u8
-            } else {
-                *rnd.pick(&dns_alphabet)
-            };
-            dbytes.push(b);
-        }
         dns.push(TestVector {
             label: format!("generated/dns-random#{t}"),
             op: 1,
-            bytes: dbytes,
+            bytes: gen_alphabet_bytes(&mut rnd, dn, &dns_alphabet),
         });
     }
 
@@ -1235,17 +1221,16 @@ fn compare_rows(
         }
     }
 
-    if !divergences.is_empty() {
-        failures.push(FailureRecord {
-            code: "E_FULL_PARSER_SPEC_DIVERGENCE".to_string(),
-            message: format!(
-                "{label}: {}/{} executed vectors diverge from the pure specification",
-                divergences.len(),
-                vectors.len()
-            ),
-            detail: Some(Value::Array(divergences.iter().take(8).cloned().collect())),
-        });
-    }
+    push_capped_failure(
+        failures,
+        "E_FULL_PARSER_SPEC_DIVERGENCE",
+        format!(
+            "{label}: {}/{} executed vectors diverge from the pure specification",
+            divergences.len(),
+            vectors.len()
+        ),
+        &divergences,
+    );
 
     OutcomeStats {
         divergences: divergences.len(),
@@ -1298,25 +1283,17 @@ fn compile_parser(
     let bin_path = out_dir.join(format!("{base}.bin"));
     let json_path = out_dir.join(format!("{base}.json"));
 
-    let out = Command::new(lower)
-        .arg("compile-store-world-regalloc")
+    let mut cmd = Command::new(lower);
+    cmd.arg("compile-store-world-regalloc")
         .arg("--ssa")
         .arg(&nssa_abs)
         .arg("--out-bin")
         .arg(&bin_path)
         .arg("--out-json")
-        .arg(&json_path)
-        .output()
-        .map_err(|e| format!("failed spawning noble-lower for {}: {e}", pin.nssa))?;
-    if !out.status.success() {
-        return Err(format!(
-            "noble-lower failed for {} (exit {:?})\n{}\n{}",
-            pin.nssa,
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
+        .arg(&json_path);
+    let _ = run_cmd_checked(&mut cmd, &format!("noble-lower for {}", pin.nssa), |code| {
+        format!("noble-lower failed for {} (exit {code:?})", pin.nssa)
+    })?;
 
     let meta_raw = fs::read_to_string(&json_path)
         .map_err(|e| format!("failed reading {}: {e}", json_path.display()))?;
@@ -1415,19 +1392,13 @@ fn run_corpus(
     expected_count: usize,
     tail: u8,
 ) -> Result<Vec<ObservedRow>, String> {
-    let out = Command::new(harness)
-        .arg(corpus)
-        .arg(tail.to_string())
-        .output()
-        .map_err(|e| format!("failed spawning harness {}: {e}", harness.display()))?;
-    if !out.status.success() {
-        return Err(format!(
-            "harness execution failed (exit {:?}):\n{}\n{}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
+    let mut cmd = Command::new(harness);
+    cmd.arg(corpus).arg(tail.to_string());
+    let out = run_cmd_checked(
+        &mut cmd,
+        &format!("harness {}", harness.display()),
+        |code| format!("harness execution failed (exit {code:?}):"),
+    )?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let trimmed = stdout.trim();
     let lines: Vec<&str> = if trimmed.is_empty() {
@@ -1435,12 +1406,14 @@ fn run_corpus(
     } else {
         trimmed.split('\n').collect()
     };
-    if lines.len() != expected_count {
-        return Err(format!(
-            "harness returned {} rows, expected {expected_count}",
-            lines.len()
-        ));
-    }
+    (lines.len() == expected_count)
+        .then_some(())
+        .ok_or_else(|| {
+            format!(
+                "harness returned {} rows, expected {expected_count}",
+                lines.len()
+            )
+        })?;
     let mut rows = Vec::with_capacity(lines.len());
     for line in lines {
         let parts: Vec<&str> = line.trim().split(' ').collect();
@@ -1790,32 +1763,24 @@ fn check_route_ledger(
         }
     }
 
-    let http1_rec_len = kernels
-        .and_then(|k| k.get(HTTP1_PIN.nssa))
-        .and_then(|r| r.get("regalloc_leaf"))
-        .and_then(|r| r.get("text_len"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize);
-    if http1_rec_len != Some(http1_len) {
-        failures.push(FailureRecord {
-            code: "E_ROUTE_LEDGER_STALE".to_string(),
-            message: format!("http1 leaf route text_len {http1_rec_len:?} != compiled {http1_len}"),
-            detail: None,
-        });
-    }
-
-    let dns_rec_len = kernels
-        .and_then(|k| k.get(DNS_PIN.nssa))
-        .and_then(|r| r.get("regalloc_leaf"))
-        .and_then(|r| r.get("text_len"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize);
-    if dns_rec_len != Some(dns_len) {
-        failures.push(FailureRecord {
-            code: "E_ROUTE_LEDGER_STALE".to_string(),
-            message: format!("dns leaf route text_len {dns_rec_len:?} != compiled {dns_len}"),
-            detail: None,
-        });
+    for (label, nssa, compiled_len) in [
+        ("http1", HTTP1_PIN.nssa, http1_len),
+        ("dns", DNS_PIN.nssa, dns_len),
+    ] {
+        let rec_len = kernels
+            .and_then(|k| k.get(nssa))
+            .and_then(|r| r.get("regalloc_leaf"))
+            .and_then(|r| r.get("text_len"))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        if rec_len != Some(compiled_len) {
+            push_failure(
+                failures,
+                "E_ROUTE_LEDGER_STALE",
+                format!("{label} leaf route text_len {rec_len:?} != compiled {compiled_len}"),
+                None,
+            );
+        }
     }
 
     Ok((Value::Object(route_ledger_out), drift))
@@ -1835,7 +1800,7 @@ fn run_comparator_self_test(
         .iter()
         .find(|v| v.label == "http1/ok/get")
         .ok_or_else(|| "missing http1/ok/get KAT".to_string())?;
-    let expected = kat_expected_http1()
+    let expected = kat_expected_map(KAT_EXPECTED_HTTP1)
         .get("http1/ok/get")
         .and_then(|o| *o)
         .ok_or_else(|| "missing http1/ok/get expected".to_string())?;
@@ -2064,9 +2029,7 @@ fn run_full_parser_inner(
         Some(ref p) => p.display().to_string(),
         None => MODULE_REL.to_string(),
     };
-    if !module_path.is_file() {
-        return Err(format!("missing {module_label}"));
-    }
+    ensure_file_exists(&module_path, || format!("missing {module_label}"))?;
     let module_src = fs::read_to_string(&module_path)
         .map_err(|e| format!("failed reading {module_label}: {e}"))?;
 
@@ -2104,70 +2067,65 @@ fn run_full_parser_inner(
             }),
         );
 
-        if comp.bytes.len() != pin.text_len {
-            failures.push(FailureRecord {
-                code: "E_ARTIFACT_LENGTH_DRIFT".to_string(),
-                message: format!(
+        let pin_checks = [
+            (
+                comp.bytes.len() != pin.text_len,
+                "E_ARTIFACT_LENGTH_DRIFT",
+                format!(
                     "{}: compiled {} B != pinned {} B",
                     pin.key,
                     comp.bytes.len(),
                     pin.text_len
                 ),
-                detail: None,
-            });
-        }
-        if digest != pin.raw_text_blake3 {
-            failures.push(FailureRecord {
-                code: "E_ARTIFACT_DIGEST_DRIFT".to_string(),
-                message: format!(
+            ),
+            (
+                digest != pin.raw_text_blake3,
+                "E_ARTIFACT_DIGEST_DRIFT",
+                format!(
                     "{}: compiled blake3 {digest} != pinned {}",
                     pin.key, pin.raw_text_blake3
                 ),
-                detail: None,
-            });
-        }
-        if ssa_digest != pin.ssa_blake3 {
-            failures.push(FailureRecord {
-                code: "E_SSA_DIGEST_DRIFT".to_string(),
-                message: format!(
+            ),
+            (
+                ssa_digest != pin.ssa_blake3,
+                "E_SSA_DIGEST_DRIFT",
+                format!(
                     "{}: .nssa blake3 {ssa_digest} != pinned {}",
                     pin.key, pin.ssa_blake3
                 ),
-                detail: None,
-            });
-        }
-        if stack_bound != Some(pin.stack_bound) {
-            failures.push(FailureRecord {
-                code: "E_STACK_BOUND_DRIFT".to_string(),
-                message: format!(
+            ),
+            (
+                stack_bound != Some(pin.stack_bound),
+                "E_STACK_BOUND_DRIFT",
+                format!(
                     "{}: static stack bound {stack_bound:?} B != pinned {} B",
                     pin.key, pin.stack_bound
                 ),
-                detail: None,
-            });
-        }
-        if embedded.len() != comp.bytes.len() || embedded_digest != digest {
-            failures.push(FailureRecord {
-                code: "E_MODULE_BYTES_DRIFT".to_string(),
-                message: format!(
+            ),
+            (
+                embedded.len() != comp.bytes.len() || embedded_digest != digest,
+                "E_MODULE_BYTES_DRIFT",
+                format!(
                     "{}: embedded {} B (blake3 {embedded_digest}) != compiled {} B (blake3 {digest}); regenerate {}ShippedBytes in {module_label}",
                     pin.key,
                     embedded.len(),
                     comp.bytes.len(),
                     pin.key
                 ),
-                detail: None,
-            });
-        }
-        if embedded.len() == pin.gate_bytes {
-            failures.push(FailureRecord {
-                code: "E_PARSER_IS_GATE_BYTES".to_string(),
-                message: format!(
+            ),
+            (
+                embedded.len() == pin.gate_bytes,
+                "E_PARSER_IS_GATE_BYTES",
+                format!(
                     "{}: shipped bytes length equals the {}-byte gate proof",
                     pin.key, pin.gate_bytes
                 ),
-                detail: None,
-            });
+            ),
+        ];
+        for (failed, code, msg) in pin_checks {
+            if failed {
+                push_failure(&mut failures, code, msg, None);
+            }
         }
     }
 
@@ -2249,16 +2207,15 @@ fn run_full_parser_inner(
                 }));
             }
         }
-        if !tail_dependent.is_empty() {
-            failures.push(FailureRecord {
-                code: "E_PARSER_READS_BEYOND_LEN".to_string(),
-                message: format!(
-                    "{label}: {} vectors changed result when bytes past the declared `len` changed; the parser read outside its input length",
-                    tail_dependent.len()
-                ),
-                detail: Some(Value::Array(tail_dependent.iter().take(8).cloned().collect())),
-            });
-        }
+        push_capped_failure(
+            &mut failures,
+            "E_PARSER_READS_BEYOND_LEN",
+            format!(
+                "{label}: {} vectors changed result when bytes past the declared `len` changed; the parser read outside its input length",
+                tail_dependent.len()
+            ),
+            &tail_dependent,
+        );
         let mut stats = compare_rows(label, vectors, &observed, parser, &mut failures);
         stats.tail_dependent = tail_dependent.len();
         log(&format!(
@@ -2277,48 +2234,51 @@ fn run_full_parser_inner(
 
     // KAT oracle cross-check
     let mut kat_oracle_mismatches = Vec::new();
-    let exp_http = kat_expected_http1();
-    for v in &kats_http {
-        let spec = http1_outputs(v.op, &v.bytes);
-        match exp_http.get(v.label.as_str()) {
-            None => kat_oracle_mismatches.push(json!({
-                "parser": "http1",
-                "label": v.label,
-                "reason": "missing KAT_EXPECTED row"
-            })),
-            Some(&expected) if spec != expected => kat_oracle_mismatches.push(json!({
-                "parser": "http1",
-                "label": v.label,
-                "spec": spec,
-                "expected": expected
-            })),
-            Some(_) => {}
+    let check_kat_oracle = |parser_name: &str,
+                            vectors: &[TestVector],
+                            expected_rows: &[KatExpectedRow],
+                            parser_fn: fn(u32, &[u8]) -> Option<SpecOutput>,
+                            mismatches: &mut Vec<Value>| {
+        let exp_map = kat_expected_map(expected_rows);
+        for v in vectors {
+            let spec = parser_fn(v.op, &v.bytes);
+            match exp_map.get(v.label.as_str()) {
+                None => mismatches.push(json!({
+                    "parser": parser_name,
+                    "label": v.label,
+                    "reason": "missing KAT_EXPECTED row"
+                })),
+                Some(&expected) if spec != expected => mismatches.push(json!({
+                    "parser": parser_name,
+                    "label": v.label,
+                    "spec": spec,
+                    "expected": expected
+                })),
+                Some(_) => {}
+            }
         }
-    }
-    let exp_dns = kat_expected_dns();
-    for v in &kats_dns {
-        let spec = dns_outputs(v.op, &v.bytes);
-        match exp_dns.get(v.label.as_str()) {
-            None => kat_oracle_mismatches.push(json!({
-                "parser": "dns",
-                "label": v.label,
-                "reason": "missing KAT_EXPECTED row"
-            })),
-            Some(&expected) if spec != expected => kat_oracle_mismatches.push(json!({
-                "parser": "dns",
-                "label": v.label,
-                "spec": spec,
-                "expected": expected
-            })),
-            Some(_) => {}
-        }
-    }
+    };
+    check_kat_oracle(
+        "http1",
+        &kats_http,
+        KAT_EXPECTED_HTTP1,
+        http1_outputs,
+        &mut kat_oracle_mismatches,
+    );
+    check_kat_oracle(
+        "dns",
+        &kats_dns,
+        KAT_EXPECTED_DNS,
+        dns_outputs,
+        &mut kat_oracle_mismatches,
+    );
     if !kat_oracle_mismatches.is_empty() {
-        failures.push(FailureRecord {
-            code: "E_KAT_ORACLE_DRIFT".to_string(),
-            message: "script oracle no longer matches the Lean KAT literals".to_string(),
-            detail: Some(Value::Array(kat_oracle_mismatches)),
-        });
+        push_failure(
+            &mut failures,
+            "E_KAT_ORACLE_DRIFT",
+            "script oracle no longer matches the Lean KAT literals".to_string(),
+            Some(Value::Array(kat_oracle_mismatches)),
+        );
     }
 
     // Route ledger check
@@ -2340,20 +2300,17 @@ fn run_full_parser_inner(
                         "WARNING"
                     }
                 ));
-                failures.push(FailureRecord {
-                    code: "E_ROUTE_LEDGER_CHANGED".to_string(),
-                    message: message.to_string(),
-                    detail: Some(drift_val),
-                });
+                push_failure(
+                    &mut failures,
+                    "E_ROUTE_LEDGER_CHANGED",
+                    message.to_string(),
+                    Some(drift_val),
+                );
             }
             rl
         }
         Err(e) => {
-            failures.push(FailureRecord {
-                code: "E_ROUTE_LEDGER_UNREADABLE".to_string(),
-                message: e,
-                detail: None,
-            });
+            push_failure(&mut failures, "E_ROUTE_LEDGER_UNREADABLE", e, None);
             Value::Null
         }
     };
@@ -2377,11 +2334,12 @@ fn run_full_parser_inner(
                         "P1 FINDING"
                     }
                 ));
-                failures.push(FailureRecord {
-                    code: "E_FULL_PARSER_T1_CLAIM_UNSUPPORTED".to_string(),
-                    message: message.to_string(),
-                    detail: Some(rc_json.clone()),
-                });
+                push_failure(
+                    &mut failures,
+                    "E_FULL_PARSER_T1_CLAIM_UNSUPPORTED",
+                    message.to_string(),
+                    Some(rc_json.clone()),
+                );
             } else {
                 let mt = rc_json
                     .get("manifest_tier")
@@ -2398,11 +2356,7 @@ fn run_full_parser_inner(
             rc_json
         }
         Err(e) => {
-            failures.push(FailureRecord {
-                code: "E_RELEASE_SCRIPT_UNREADABLE".to_string(),
-                message: e,
-                detail: None,
-            });
+            push_failure(&mut failures, "E_RELEASE_SCRIPT_UNREADABLE", e, None);
             Value::Null
         }
     };
