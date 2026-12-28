@@ -18,6 +18,8 @@ use noble_ssa::identity::VerificationTier;
 use serde::Serialize;
 
 use crate::tensor_kernels::{
+    build_spirv15_module_artifact, check_spirv_decoded_inst_count, encode_spirv15_module_bytes,
+    push_spv_access_chain, push_spv_inst as push_spv_words, push_spv_phi, validate_spirv_result_id,
     ResidualAssumption, SpirvModuleArtifact, TensorKernelError, SPIRV_MAGIC_NUMBER,
     SPIRV_VERSION_1_5,
 };
@@ -394,12 +396,6 @@ pub enum CoopMatSpirvInst {
     OpFunctionEnd,
 }
 
-fn push_spv_words(out: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
-    let wc = (1 + operands.len()) as u32;
-    out.push((wc << 16) | u32::from(opcode));
-    out.extend_from_slice(operands);
-}
-
 fn encode_spv_string(s: &str, out: &mut Vec<u32>) {
     let bytes = s.as_bytes();
     let total = bytes.len() + 1;
@@ -605,14 +601,7 @@ impl CoopMatSpirvInst {
                 result_type,
                 result_id,
                 pairs,
-            } => {
-                let mut ops = vec![*result_type, *result_id];
-                for &(val, blk) in pairs {
-                    ops.push(val);
-                    ops.push(blk);
-                }
-                push_spv_words(out, SPV_OP_PHI, &ops);
-            }
+            } => push_spv_phi(out, SPV_OP_PHI, *result_type, *result_id, pairs),
             Self::OpULessThan {
                 result_type,
                 result_id,
@@ -637,11 +626,14 @@ impl CoopMatSpirvInst {
                 result_id,
                 base,
                 indexes,
-            } => {
-                let mut ops = vec![*result_type, *result_id, *base];
-                ops.extend_from_slice(indexes);
-                push_spv_words(out, SPV_OP_ACCESS_CHAIN, &ops);
-            }
+            } => push_spv_access_chain(
+                out,
+                SPV_OP_ACCESS_CHAIN,
+                *result_type,
+                *result_id,
+                *base,
+                indexes,
+            ),
             Self::OpLoad {
                 result_type,
                 result_id,
@@ -1429,43 +1421,19 @@ pub fn emit_spirv15_borealis_coopmat_fp16_f32_gemm(
         CoopMatSpirvInst::OpFunctionEnd,
     ]);
 
-    let mut words = Vec::with_capacity(512);
-    words.push(SPIRV_MAGIC_NUMBER);
-    words.push(SPIRV_VERSION_1_5);
-    words.push(0x0000_4E42); // "NB" = Noble
-    words.push(ID_BOUND);
-    words.push(0);
-    for inst in &insts {
-        inst.encode_words(&mut words);
-    }
-
-    let mut binary_bytes = Vec::with_capacity(words.len() * 4);
-    for w in &words {
-        binary_bytes.extend_from_slice(&w.to_le_bytes());
-    }
-
+    let (word_count, binary_bytes) =
+        encode_spirv15_module_bytes(0x0000_4E42, ID_BOUND, &insts, 6, |inst, w| {
+            inst.encode_words(w)
+        });
     let report = validate_coopmat_spirv15_binary(&binary_bytes)?;
-    if report.instruction_count != insts.len() {
-        return Err(TensorKernelError::SpirvValidation(format!(
-            "decoded instruction count {} != emitted {}",
-            report.instruction_count,
-            insts.len()
-        )));
-    }
-
-    let spirv_blake3 = blake3::hash(&binary_bytes).to_hex().to_string();
-    Ok(SpirvModuleArtifact {
-        entry_name: "noble_coopmat_fp16_f32_gemm".to_string(),
-        spirv_version_word: SPIRV_VERSION_1_5,
-        id_bound: ID_BOUND,
-        verification_tier: VerificationTier::T3AccelIr,
-        residual_assumptions: vec![ResidualAssumption::VulkanSpirvDriverCompiler],
-        execution_admitted: false,
-        word_count: words.len(),
-        instruction_count: insts.len(),
+    check_spirv_decoded_inst_count(report.instruction_count, insts.len())?;
+    Ok(build_spirv15_module_artifact(
+        "noble_coopmat_fp16_f32_gemm",
+        ID_BOUND,
+        word_count,
+        insts.len(),
         binary_bytes,
-        spirv_blake3,
-    })
+    ))
 }
 
 /// Fail-closed structural validator for binary SPIR-V 1.5 `SPV_KHR_cooperative_matrix` shaders.
@@ -1678,16 +1646,7 @@ pub fn validate_coopmat_spirv15_binary(
             _ => None,
         };
         if let Some(res_id) = maybe_res {
-            if res_id == 0 || res_id >= id_bound {
-                return Err(TensorKernelError::SpirvValidation(format!(
-                    "SSA result ID {res_id} out of bound 1..{id_bound}"
-                )));
-            }
-            if !defined_ids.insert(res_id) {
-                return Err(TensorKernelError::SpirvValidation(format!(
-                    "duplicate SSA result ID {res_id}"
-                )));
-            }
+            validate_spirv_result_id(&mut defined_ids, res_id, id_bound, None)?;
         }
         pos += wc;
     }
@@ -2193,33 +2152,16 @@ fn finalize_coopmat_spirv15(
     id_bound: u32,
     insts: &[CoopMatSpirvInst],
 ) -> Result<SpirvModuleArtifact, TensorKernelError> {
-    let mut words = Vec::with_capacity(5 + insts.len() * 6);
-    words.push(SPIRV_MAGIC_NUMBER);
-    words.push(SPIRV_VERSION_1_5);
-    words.push(0); // generator magic
-    words.push(id_bound);
-    words.push(0); // schema
-    for inst in insts {
-        inst.encode_words(&mut words);
-    }
-    let mut binary_bytes = Vec::with_capacity(words.len() * 4);
-    for w in &words {
-        binary_bytes.extend_from_slice(&w.to_le_bytes());
-    }
+    let (word_count, binary_bytes) =
+        encode_spirv15_module_bytes(0, id_bound, insts, 6, |inst, w| inst.encode_words(w));
     let rep = validate_coopmat_spirv15_binary(&binary_bytes)?;
-    let spirv_blake3 = blake3::hash(&binary_bytes).to_hex().to_string();
-    Ok(SpirvModuleArtifact {
-        entry_name: entry_name.to_string(),
-        spirv_version_word: SPIRV_VERSION_1_5,
+    Ok(build_spirv15_module_artifact(
+        entry_name,
         id_bound,
-        word_count: words.len(),
-        instruction_count: rep.instruction_count,
-        verification_tier: VerificationTier::T3AccelIr,
-        residual_assumptions: vec![ResidualAssumption::VulkanSpirvDriverCompiler],
-        execution_admitted: false,
-        spirv_blake3,
+        word_count,
+        rep.instruction_count,
         binary_bytes,
-    })
+    ))
 }
 
 /// Emit a register-blocked `32x32` (`4x4` grid of `8x8` `OpTypeCooperativeMatrixKHR` tiles,
@@ -8965,13 +8907,20 @@ fn pack_nfat_v3_spirv_slice(
     })
 }
 
+fn emit_and_pack_coopmat_nfat_v3(
+    arch_id: u32,
+    target_triple: &str,
+    emit: fn() -> Result<SpirvModuleArtifact, TensorKernelError>,
+) -> Result<BorealisCoopMatNfatV3Package, TensorKernelError> {
+    pack_nfat_v3_spirv_slice(arch_id, target_triple, emit()?)
+}
+
 /// Pack `borealis_coopmat_fp16_f32_gemm` (`8x8`) into a canonical `NFAT` v3 slice (`arch_id = 6`).
 pub fn pack_borealis_coopmat_nfat_v3() -> Result<BorealisCoopMatNfatV3Package, TensorKernelError> {
-    let art = emit_spirv15_borealis_coopmat_fp16_f32_gemm()?;
-    pack_nfat_v3_spirv_slice(
+    emit_and_pack_coopmat_nfat_v3(
         BOREALIS_COOPMAT_NFAT_ARCH_ID,
         "spirv15-coopmat-borealis",
-        art,
+        emit_spirv15_borealis_coopmat_fp16_f32_gemm,
     )
 }
 
@@ -8979,11 +8928,10 @@ pub fn pack_borealis_coopmat_nfat_v3() -> Result<BorealisCoopMatNfatV3Package, T
 /// `NFAT` v3 slice (`arch_id = 7`).
 pub fn pack_borealis_coopmat_32x32_nfat_v3(
 ) -> Result<BorealisCoopMatNfatV3Package, TensorKernelError> {
-    let art = emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm()?;
-    pack_nfat_v3_spirv_slice(
+    emit_and_pack_coopmat_nfat_v3(
         BOREALIS_COOPMAT_32X32_NFAT_ARCH_ID,
         "spirv15-coopmat-32x32-borealis",
-        art,
+        emit_spirv15_borealis_coopmat_32x32_fp16_f32_gemm,
     )
 }
 
@@ -8991,11 +8939,10 @@ pub fn pack_borealis_coopmat_32x32_nfat_v3(
 /// `NFAT` v3 slice (`arch_id = 8`).
 pub fn pack_borealis_coopmat_q4_nfat_v3() -> Result<BorealisCoopMatNfatV3Package, TensorKernelError>
 {
-    let art = emit_spirv15_borealis_coopmat_q4_f32_gemm()?;
-    pack_nfat_v3_spirv_slice(
+    emit_and_pack_coopmat_nfat_v3(
         BOREALIS_COOPMAT_Q4_NFAT_ARCH_ID,
         "spirv15-coopmat-q4-borealis",
-        art,
+        emit_spirv15_borealis_coopmat_q4_f32_gemm,
     )
 }
 

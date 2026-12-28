@@ -1113,98 +1113,48 @@ fn lift_leaf_sw_stmt(
             dst,
             base,
             idx,
-        } => {
-            budget.charge(64)?;
-            Ok(build_sw_load(
-                false,
-                *rc,
-                *width,
-                [*dst as usize, *base as usize, *idx as usize],
-            ))
-        }
+        } => lift_sw_mem_stmt(budget, [*dst, *base, *idx], |s| {
+            build_sw_load(false, *rc, *width, s)
+        }),
         FlatDagNode::SwLoadBE {
             rc,
             width,
             dst,
             base,
             idx,
-        } => {
-            budget.charge(64)?;
-            Ok(build_sw_load(
-                true,
-                *rc,
-                *width,
-                [*dst as usize, *base as usize, *idx as usize],
-            ))
-        }
+        } => lift_sw_mem_stmt(budget, [*dst, *base, *idx], |s| {
+            build_sw_load(true, *rc, *width, s)
+        }),
         FlatDagNode::SwStore {
             rc,
             width,
             base,
             idx,
             val,
-        } => {
-            budget.charge(64)?;
-            Ok(build_sw_store(
-                false,
-                *rc,
-                *width,
-                [*base as usize, *idx as usize, *val as usize],
-            ))
-        }
+        } => lift_sw_mem_stmt(budget, [*base, *idx, *val], |s| {
+            build_sw_store(false, *rc, *width, s)
+        }),
         FlatDagNode::SwStoreBE {
             rc,
             width,
             base,
             idx,
             val,
-        } => {
-            budget.charge(64)?;
-            Ok(build_sw_store(
-                true,
-                *rc,
-                *width,
-                [*base as usize, *idx as usize, *val as usize],
-            ))
-        }
+        } => lift_sw_mem_stmt(budget, [*base, *idx, *val], |s| {
+            build_sw_store(true, *rc, *width, s)
+        }),
         FlatDagNode::SwCall {
             dst,
             callee_idx,
             callee_hash,
             args,
-        } => {
-            budget.charge(
-                args.len()
-                    .saturating_mul(core::mem::size_of::<usize>())
-                    .saturating_add(128),
-            )?;
-            Ok(build_sw_call(
-                false,
-                *dst as usize,
-                *callee_idx as usize,
-                Blake3Hex::from_digest_bytes(callee_hash),
-                args.iter().map(|&a| a as usize).collect(),
-            ))
-        }
+        } => lift_sw_call_stmt(budget, false, *dst, *callee_idx, callee_hash, args),
         FlatDagNode::SwCallSW {
             dst,
             callee_idx,
             callee_hash,
             args,
-        } => {
-            budget.charge(
-                args.len()
-                    .saturating_mul(core::mem::size_of::<usize>())
-                    .saturating_add(128),
-            )?;
-            Ok(build_sw_call(
-                true,
-                *dst as usize,
-                *callee_idx as usize,
-                Blake3Hex::from_digest_bytes(callee_hash),
-                args.iter().map(|&a| a as usize).collect(),
-            ))
-        }
+        } => lift_sw_call_stmt(budget, true, *dst, *callee_idx, callee_hash, args),
         FlatDagNode::SwBreakIf { cond_slot } => {
             budget.charge(64)?;
             Ok(StoreWorldStmt::BreakIf {
@@ -1213,6 +1163,41 @@ fn lift_leaf_sw_stmt(
         }
         _ => Err(mismatch_err("node is not a StoreWorldStmt leaf")),
     }
+}
+
+fn lift_sw_mem_stmt(
+    budget: &mut LiftBudget,
+    slots: [u32; 3],
+    build: impl FnOnce([usize; 3]) -> StoreWorldStmt,
+) -> Result<StoreWorldStmt, FlatDagError> {
+    budget.charge(64)?;
+    Ok(build([
+        slots[0] as usize,
+        slots[1] as usize,
+        slots[2] as usize,
+    ]))
+}
+
+fn lift_sw_call_stmt(
+    budget: &mut LiftBudget,
+    is_sw: bool,
+    dst: u32,
+    callee_idx: u32,
+    callee_hash: &[u8; 32],
+    args: &[u32],
+) -> Result<StoreWorldStmt, FlatDagError> {
+    budget.charge(
+        args.len()
+            .saturating_mul(core::mem::size_of::<usize>())
+            .saturating_add(128),
+    )?;
+    Ok(build_sw_call(
+        is_sw,
+        dst as usize,
+        callee_idx as usize,
+        Blake3Hex::from_digest_bytes(callee_hash),
+        args.iter().map(|&a| a as usize).collect(),
+    ))
 }
 
 fn build_sw_load(
@@ -1698,40 +1683,48 @@ fn lower_leaf_sw_stmt(stmt: &StoreWorldStmt) -> Result<FlatDagNode, FlatDagError
             dst,
             base,
             idx,
-        } => {
-            let s = convert_slots3([*dst, *base, *idx])?;
-            Ok(build_flat_load(false, *rc, *width, s))
-        }
+        } => Ok(build_flat_load(
+            false,
+            *rc,
+            *width,
+            convert_slots3([*dst, *base, *idx])?,
+        )),
         StoreWorldStmt::LoadBE {
             rc,
             width,
             dst,
             base,
             idx,
-        } => {
-            let s = convert_slots3([*dst, *base, *idx])?;
-            Ok(build_flat_load(true, *rc, *width, s))
-        }
+        } => Ok(build_flat_load(
+            true,
+            *rc,
+            *width,
+            convert_slots3([*dst, *base, *idx])?,
+        )),
         StoreWorldStmt::Store {
             rc,
             width,
             base,
             idx,
             val,
-        } => {
-            let s = convert_slots3([*base, *idx, *val])?;
-            Ok(build_flat_store(false, *rc, *width, s))
-        }
+        } => Ok(build_flat_store(
+            false,
+            *rc,
+            *width,
+            convert_slots3([*base, *idx, *val])?,
+        )),
         StoreWorldStmt::StoreBE {
             rc,
             width,
             base,
             idx,
             val,
-        } => {
-            let s = convert_slots3([*base, *idx, *val])?;
-            Ok(build_flat_store(true, *rc, *width, s))
-        }
+        } => Ok(build_flat_store(
+            true,
+            *rc,
+            *width,
+            convert_slots3([*base, *idx, *val])?,
+        )),
         StoreWorldStmt::Call {
             dst,
             callee_idx,
@@ -1806,6 +1799,30 @@ fn build_flat_store(
     }
 }
 
+fn make_flat_call_node(
+    is_sw: bool,
+    dst: u32,
+    callee_idx: u32,
+    callee_hash: [u8; 32],
+    args: Vec<u32>,
+) -> FlatDagNode {
+    if is_sw {
+        FlatDagNode::SwCallSW {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        }
+    } else {
+        FlatDagNode::SwCall {
+            dst,
+            callee_idx,
+            callee_hash,
+            args,
+        }
+    }
+}
+
 fn build_flat_call(
     is_sw: bool,
     dst: usize,
@@ -1818,21 +1835,7 @@ fn build_flat_call(
     let d = checked_u32(dst, "dst")?;
     let ci = checked_u32(callee_idx, "callee_idx")?;
     let u32_args = convert_usize_vec(args, "call_arg")?;
-    if is_sw {
-        Ok(FlatDagNode::SwCallSW {
-            dst: d,
-            callee_idx: ci,
-            callee_hash: hash32,
-            args: u32_args,
-        })
-    } else {
-        Ok(FlatDagNode::SwCall {
-            dst: d,
-            callee_idx: ci,
-            callee_hash: hash32,
-            args: u32_args,
-        })
-    }
+    Ok(make_flat_call_node(is_sw, d, ci, hash32, u32_args))
 }
 
 // ============================================================================
@@ -3016,21 +3019,13 @@ fn read_node_body(cur: &mut Cursor<'_>, self_idx: u32) -> Result<FlatDagNode, Fl
             let callee_idx = cur.read_u32()?;
             let callee_hash = cur.read_array::<32>()?;
             let args = cur.read_list("u32_list", 4, |c| c.read_u32())?;
-            if tag == TAG_SW_CALL_SW {
-                Ok(FlatDagNode::SwCallSW {
-                    dst,
-                    callee_idx,
-                    callee_hash,
-                    args,
-                })
-            } else {
-                Ok(FlatDagNode::SwCall {
-                    dst,
-                    callee_idx,
-                    callee_hash,
-                    args,
-                })
-            }
+            Ok(make_flat_call_node(
+                tag == TAG_SW_CALL_SW,
+                dst,
+                callee_idx,
+                callee_hash,
+                args,
+            ))
         }
         TAG_SW_IF_NZ => Ok(FlatDagNode::SwIfNz {
             cond: cur.read_u32()?,

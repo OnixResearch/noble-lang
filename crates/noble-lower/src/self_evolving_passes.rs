@@ -2548,60 +2548,35 @@ pub fn validate_candidate_with_self_tv_via_port<P: SelfTvExecPort>(
 ) -> Result<SelfTvPassVerdict, SelfTvError> {
     candidate.verify_rule_blake3()?;
 
-    let (checker_name, witness_bytes, rc, audit_record) = match candidate.spec {
-        CompilerPassSpec::Peephole(rule) => {
-            let witness = build_peephole_witness_for_rule(rule);
-            let (rc, audit) = eval_self_tv_via_port(
-                port,
-                "tv_peephole_equiv",
-                &witness,
-                TV_PEEP_MIN_LEN,
-                0,
-                0,
-                0,
-            )?;
-            ("tv_peephole_equiv", witness, rc, audit)
-        }
-        CompilerPassSpec::RegAlloc(strategy) => {
-            let witness = build_cfg_witness_for_strategy(strategy);
-            let (rc, audit) = eval_self_tv_via_port(
-                port,
-                "tv_cfg_regalloc",
-                &witness,
-                TV_CFG_MIN_LEN,
-                0,
-                0,
-                1104,
-            )?;
-            ("tv_cfg_regalloc", witness, rc, audit)
-        }
+    let (checker_name, witness_bytes, witness_len, a4, a5) = match candidate.spec {
+        CompilerPassSpec::Peephole(rule) => (
+            "tv_peephole_equiv",
+            build_peephole_witness_for_rule(rule),
+            TV_PEEP_MIN_LEN,
+            0,
+            0,
+        ),
+        CompilerPassSpec::RegAlloc(strategy) => (
+            "tv_cfg_regalloc",
+            build_cfg_witness_for_strategy(strategy),
+            TV_CFG_MIN_LEN,
+            0,
+            1104,
+        ),
         CompilerPassSpec::AutoVec(strategy) => {
             let fast_w = build_autovec_witness_for_strategy(strategy);
-            let (rc, audit) = eval_self_tv_via_port(
-                port,
-                "tv_autovec_equiv",
-                &fast_w.bytes,
-                fast_w.witness_len,
-                0,
-                1,
-                0,
-            )?;
-            ("tv_autovec_equiv", fast_w.bytes, rc, audit)
+            ("tv_autovec_equiv", fast_w.bytes, fast_w.witness_len, 1, 0)
         }
-        CompilerPassSpec::NstoDagLink(strategy) => {
-            let witness = build_dag_witness_for_strategy(strategy);
-            let (rc, audit) = eval_self_tv_via_port(
-                port,
-                "tv_nsto_dag_link",
-                &witness,
-                TV_DAG_MIN_LEN,
-                0,
-                0,
-                2048,
-            )?;
-            ("tv_nsto_dag_link", witness, rc, audit)
-        }
+        CompilerPassSpec::NstoDagLink(strategy) => (
+            "tv_nsto_dag_link",
+            build_dag_witness_for_strategy(strategy),
+            TV_DAG_MIN_LEN,
+            0,
+            2048,
+        ),
     };
+    let (rc, audit_record) =
+        eval_self_tv_via_port(port, checker_name, &witness_bytes, witness_len, 0, a4, a5)?;
 
     let checker_ssa_blake3 = port.checker_digest(checker_name)?;
     let witness_blake3 = blake3::hash(&witness_bytes).to_hex().to_string();
@@ -2630,6 +2605,39 @@ pub fn validate_candidate_with_self_tv(
     validate_candidate_with_self_tv_via_port(suite, candidate)
 }
 
+fn validate_fast_tv_witness_slice<P: SelfTvExecPort>(
+    port: &P,
+    witnesses: &[FastTvWitness],
+    expected_kind: FastTvCheckerKind,
+    checker_name: &'static str,
+    kind_label: &str,
+    expected_valid_rc: i64,
+    a5: u64,
+) -> Result<usize, SelfTvError> {
+    let mut checked = 0usize;
+    for w in witnesses {
+        if w.checker != expected_kind || w.bytes.len() != FAST_TV_WITNESS_BYTES {
+            return Err(SelfTvError::new(
+                E_SELF_TV_REJECTED,
+                checker_name,
+                None,
+                format!("malformed {kind_label} witness checker kind or buffer length"),
+            ));
+        }
+        let (_, audit) = eval_self_tv_via_port(
+            port,
+            checker_name,
+            &w.bytes,
+            w.witness_len,
+            0,
+            expected_valid_rc,
+            a5,
+        )?;
+        checked = checked.saturating_add(audit.words[2] as usize);
+    }
+    Ok(checked)
+}
+
 /// Validate a live emitted [`FastTvWitnessBundle`] against `text_bytes` using any
 /// [`SelfTvExecPort`] (flat AST interpreter or admitted native x86-64 `.npkg` v3 runtime).
 pub fn validate_fast_tv_bundle_with_self_tv_via_port<P: SelfTvExecPort>(
@@ -2646,48 +2654,33 @@ pub fn validate_fast_tv_bundle_with_self_tv_via_port<P: SelfTvExecPort>(
         )
     })?;
 
-    for w in &bundle.cfg_regalloc {
-        if w.checker != FastTvCheckerKind::CfgRegAlloc || w.bytes.len() != FAST_TV_WITNESS_BYTES {
-            return Err(SelfTvError::new(
-                E_SELF_TV_REJECTED,
-                "tv_cfg_regalloc",
-                None,
-                "malformed CFG witness checker kind or buffer length",
-            ));
-        }
-        let _ =
-            eval_self_tv_via_port(port, "tv_cfg_regalloc", &w.bytes, w.witness_len, 0, 0, 1104)?;
-    }
-
-    let mut peephole_rules_checked = 0usize;
-    for w in &bundle.peephole {
-        if w.checker != FastTvCheckerKind::PeepholeEquiv || w.bytes.len() != FAST_TV_WITNESS_BYTES {
-            return Err(SelfTvError::new(
-                E_SELF_TV_REJECTED,
-                "tv_peephole_equiv",
-                None,
-                "malformed peephole witness checker kind or buffer length",
-            ));
-        }
-        let (_, audit) =
-            eval_self_tv_via_port(port, "tv_peephole_equiv", &w.bytes, w.witness_len, 0, 0, 0)?;
-        peephole_rules_checked = peephole_rules_checked.saturating_add(audit.words[2] as usize);
-    }
-
-    let mut autovec_records_checked = 0usize;
-    for w in &bundle.autovec {
-        if w.checker != FastTvCheckerKind::AutoVecEquiv || w.bytes.len() != FAST_TV_WITNESS_BYTES {
-            return Err(SelfTvError::new(
-                E_SELF_TV_REJECTED,
-                "tv_autovec_equiv",
-                None,
-                "malformed autovec witness checker kind or buffer length",
-            ));
-        }
-        let (_, audit) =
-            eval_self_tv_via_port(port, "tv_autovec_equiv", &w.bytes, w.witness_len, 0, 1, 0)?;
-        autovec_records_checked = autovec_records_checked.saturating_add(audit.words[2] as usize);
-    }
+    let _ = validate_fast_tv_witness_slice(
+        port,
+        &bundle.cfg_regalloc,
+        FastTvCheckerKind::CfgRegAlloc,
+        "tv_cfg_regalloc",
+        "CFG",
+        0,
+        1104,
+    )?;
+    let peephole_rules_checked = validate_fast_tv_witness_slice(
+        port,
+        &bundle.peephole,
+        FastTvCheckerKind::PeepholeEquiv,
+        "tv_peephole_equiv",
+        "peephole",
+        0,
+        0,
+    )?;
+    let autovec_records_checked = validate_fast_tv_witness_slice(
+        port,
+        &bundle.autovec,
+        FastTvCheckerKind::AutoVecEquiv,
+        "tv_autovec_equiv",
+        "autovec",
+        1,
+        0,
+    )?;
 
     Ok(SelfTvBundleVerdict {
         text_bytes_len: bundle.text_bytes_len,
@@ -3539,23 +3532,33 @@ pub fn run_self_evolving_pass_campaign(
     let mut live_tv_peephole_rules_verified = 0usize;
     let mut live_tv_autovec_records_verified = 0usize;
 
-    for item in corpus {
-        let prog = parse_store_world_ssa(&item.source, &reg).map_err(|e| {
+    let compile_stage_err =
+        |stage: &'static str, msg: &str, kernel_name: &str, e: &dyn std::fmt::Display| {
             SelfTvError::new(
                 E_SELF_TV_COMPILE_FAILED,
-                "parse_store_world_ssa",
+                stage,
                 None,
-                format!("failed to parse corpus kernel `{}`: {e}", item.name),
+                format!("{msg} `{kernel_name}`: {e}"),
+            )
+        };
+
+    for item in corpus {
+        let prog = parse_store_world_ssa(&item.source, &reg).map_err(|e| {
+            compile_stage_err(
+                "parse_store_world_ssa",
+                "failed to parse corpus kernel",
+                &item.name,
+                &e,
             )
         })?;
 
         // Stage 0: Baseline 9-GPR regalloc compiler.
         let baseline = compile_store_world_regalloc(&prog).map_err(|e| {
-            SelfTvError::new(
-                E_SELF_TV_COMPILE_FAILED,
+            compile_stage_err(
                 "store_world_regalloc",
-                None,
-                format!("baseline compile failed for `{}`: {e}", item.name),
+                "baseline compile failed for",
+                &item.name,
+                &e,
             )
         })?;
         let baseline_insts = decode_stream_regalloc(&baseline.text_bytes)
@@ -3578,11 +3581,11 @@ pub fn run_self_evolving_pass_campaign(
 
         // Stage 1c: 11-GPR Superopt backend.
         let superopt = compile_store_world_superopt(&prog).map_err(|e| {
-            SelfTvError::new(
-                E_SELF_TV_COMPILE_FAILED,
+            compile_stage_err(
                 "store_world_superopt",
-                None,
-                format!("superopt compile failed for `{}`: {e}", item.name),
+                "superopt compile failed for",
+                &item.name,
+                &e,
             )
         })?;
         let superopt_insts =

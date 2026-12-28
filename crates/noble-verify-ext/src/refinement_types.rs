@@ -915,12 +915,7 @@ impl PredParser {
 
     fn check_depth(depth: usize) -> Result<usize, AstError> {
         let next = depth.saturating_add(1);
-        if next > MAX_REFINE_PRED_DEPTH {
-            return Err(AstError::new(
-                E_REFINE_DEPTH_EXCEEDED,
-                format!("refinement predicate nesting exceeds cap ({MAX_REFINE_PRED_DEPTH})"),
-            ));
-        }
+        check_refine_depth_cap(next, "refinement predicate nesting")?;
         Ok(next)
     }
 
@@ -944,26 +939,67 @@ impl PredParser {
         }
     }
 
-    fn parse_or(&mut self, depth: usize) -> Result<ParsedTerm, AstError> {
-        let mut lhs = self.parse_and(depth)?;
-        while matches!(self.peek(), Some(Tok::OrOr)) {
+    fn parse_left_assoc_pred(
+        &mut self,
+        depth: usize,
+        op_tok: &Tok,
+        lhs_ctx: &str,
+        rhs_ctx: &str,
+        mut parse_operand: impl FnMut(&mut Self, usize) -> Result<ParsedTerm, AstError>,
+        combine: impl Fn(Box<RefinePred>, Box<RefinePred>) -> RefinePred,
+    ) -> Result<ParsedTerm, AstError> {
+        let mut lhs = parse_operand(self, depth)?;
+        while self.peek() == Some(op_tok) {
             self.bump();
-            let lp = Self::expect_pred(lhs, "LHS of `||`")?;
-            let rp = Self::expect_pred(self.parse_and(depth)?, "RHS of `||`")?;
-            lhs = ParsedTerm::Pred(RefinePred::Or(Box::new(lp), Box::new(rp)));
+            let lp = Self::expect_pred(lhs, lhs_ctx)?;
+            let rp = Self::expect_pred(parse_operand(self, depth)?, rhs_ctx)?;
+            lhs = ParsedTerm::Pred(combine(Box::new(lp), Box::new(rp)));
         }
         Ok(lhs)
     }
 
-    fn parse_and(&mut self, depth: usize) -> Result<ParsedTerm, AstError> {
-        let mut lhs = self.parse_cmp(depth)?;
-        while matches!(self.peek(), Some(Tok::AndAnd)) {
+    fn parse_left_assoc_arith(
+        &mut self,
+        depth: usize,
+        lhs_ctx: &str,
+        rhs_ctx: &str,
+        mut parse_operand: impl FnMut(&mut Self, usize) -> Result<ParsedTerm, AstError>,
+        match_op: impl Fn(&Tok) -> Option<RefineArithOp>,
+    ) -> Result<ParsedTerm, AstError> {
+        let mut lhs = parse_operand(self, depth)?;
+        while let Some(op) = self.peek().and_then(&match_op) {
             self.bump();
-            let lp = Self::expect_pred(lhs, "LHS of `&&`")?;
-            let rp = Self::expect_pred(self.parse_cmp(depth)?, "RHS of `&&`")?;
-            lhs = ParsedTerm::Pred(RefinePred::And(Box::new(lp), Box::new(rp)));
+            let le = Self::expect_expr(lhs, lhs_ctx)?;
+            let re = Self::expect_expr(parse_operand(self, depth)?, rhs_ctx)?;
+            lhs = ParsedTerm::Expr(RefineExpr::BinOp {
+                op,
+                lhs: Box::new(le),
+                rhs: Box::new(re),
+            });
         }
         Ok(lhs)
+    }
+
+    fn parse_or(&mut self, depth: usize) -> Result<ParsedTerm, AstError> {
+        self.parse_left_assoc_pred(
+            depth,
+            &Tok::OrOr,
+            "LHS of `||`",
+            "RHS of `||`",
+            Self::parse_and,
+            RefinePred::Or,
+        )
+    }
+
+    fn parse_and(&mut self, depth: usize) -> Result<ParsedTerm, AstError> {
+        self.parse_left_assoc_pred(
+            depth,
+            &Tok::AndAnd,
+            "LHS of `&&`",
+            "RHS of `&&`",
+            Self::parse_cmp,
+            RefinePred::And,
+        )
     }
 
     fn parse_cmp(&mut self, depth: usize) -> Result<ParsedTerm, AstError> {
@@ -1000,109 +1036,64 @@ impl PredParser {
     }
 
     fn parse_bor(&mut self, depth: usize) -> Result<ParsedTerm, AstError> {
-        let mut lhs = self.parse_bxor(depth)?;
-        while matches!(self.peek(), Some(Tok::Pipe)) {
-            self.bump();
-            let le = Self::expect_expr(lhs, "LHS of `|`")?;
-            let re = Self::expect_expr(self.parse_bxor(depth)?, "RHS of `|`")?;
-            lhs = ParsedTerm::Expr(RefineExpr::BinOp {
-                op: RefineArithOp::Bor,
-                lhs: Box::new(le),
-                rhs: Box::new(re),
-            });
-        }
-        Ok(lhs)
+        self.parse_left_assoc_arith(depth, "LHS of `|`", "RHS of `|`", Self::parse_bxor, |t| {
+            matches!(t, Tok::Pipe).then_some(RefineArithOp::Bor)
+        })
     }
 
     fn parse_bxor(&mut self, depth: usize) -> Result<ParsedTerm, AstError> {
-        let mut lhs = self.parse_band(depth)?;
-        while matches!(self.peek(), Some(Tok::Caret)) {
-            self.bump();
-            let le = Self::expect_expr(lhs, "LHS of `^`")?;
-            let re = Self::expect_expr(self.parse_band(depth)?, "RHS of `^`")?;
-            lhs = ParsedTerm::Expr(RefineExpr::BinOp {
-                op: RefineArithOp::Bxor,
-                lhs: Box::new(le),
-                rhs: Box::new(re),
-            });
-        }
-        Ok(lhs)
+        self.parse_left_assoc_arith(depth, "LHS of `^`", "RHS of `^`", Self::parse_band, |t| {
+            matches!(t, Tok::Caret).then_some(RefineArithOp::Bxor)
+        })
     }
 
     fn parse_band(&mut self, depth: usize) -> Result<ParsedTerm, AstError> {
-        let mut lhs = self.parse_shift(depth)?;
-        while matches!(self.peek(), Some(Tok::Amp)) {
-            self.bump();
-            let le = Self::expect_expr(lhs, "LHS of `&`")?;
-            let re = Self::expect_expr(self.parse_shift(depth)?, "RHS of `&`")?;
-            lhs = ParsedTerm::Expr(RefineExpr::BinOp {
-                op: RefineArithOp::Band,
-                lhs: Box::new(le),
-                rhs: Box::new(re),
-            });
-        }
-        Ok(lhs)
+        self.parse_left_assoc_arith(depth, "LHS of `&`", "RHS of `&`", Self::parse_shift, |t| {
+            matches!(t, Tok::Amp).then_some(RefineArithOp::Band)
+        })
     }
 
     fn parse_shift(&mut self, depth: usize) -> Result<ParsedTerm, AstError> {
-        let mut lhs = self.parse_add(depth)?;
-        loop {
-            let op = match self.peek() {
-                Some(Tok::Shl) => RefineArithOp::Shl,
-                Some(Tok::Shr) => RefineArithOp::Shr,
-                _ => break,
-            };
-            self.bump();
-            let le = Self::expect_expr(lhs, "LHS of shift")?;
-            let re = Self::expect_expr(self.parse_add(depth)?, "RHS of shift")?;
-            lhs = ParsedTerm::Expr(RefineExpr::BinOp {
-                op,
-                lhs: Box::new(le),
-                rhs: Box::new(re),
-            });
-        }
-        Ok(lhs)
+        self.parse_left_assoc_arith(
+            depth,
+            "LHS of shift",
+            "RHS of shift",
+            Self::parse_add,
+            |t| match t {
+                Tok::Shl => Some(RefineArithOp::Shl),
+                Tok::Shr => Some(RefineArithOp::Shr),
+                _ => None,
+            },
+        )
     }
 
     fn parse_add(&mut self, depth: usize) -> Result<ParsedTerm, AstError> {
-        let mut lhs = self.parse_mul(depth)?;
-        loop {
-            let op = match self.peek() {
-                Some(Tok::Plus) => RefineArithOp::Add,
-                Some(Tok::Minus) => RefineArithOp::Sub,
-                _ => break,
-            };
-            self.bump();
-            let le = Self::expect_expr(lhs, "LHS of `+`/`-`")?;
-            let re = Self::expect_expr(self.parse_mul(depth)?, "RHS of `+`/`-`")?;
-            lhs = ParsedTerm::Expr(RefineExpr::BinOp {
-                op,
-                lhs: Box::new(le),
-                rhs: Box::new(re),
-            });
-        }
-        Ok(lhs)
+        self.parse_left_assoc_arith(
+            depth,
+            "LHS of `+`/`-`",
+            "RHS of `+`/`-`",
+            Self::parse_mul,
+            |t| match t {
+                Tok::Plus => Some(RefineArithOp::Add),
+                Tok::Minus => Some(RefineArithOp::Sub),
+                _ => None,
+            },
+        )
     }
 
     fn parse_mul(&mut self, depth: usize) -> Result<ParsedTerm, AstError> {
-        let mut lhs = self.parse_unary(depth)?;
-        loop {
-            let op = match self.peek() {
-                Some(Tok::Star) => RefineArithOp::Mul,
-                Some(Tok::Slash) => RefineArithOp::Div,
-                Some(Tok::Percent) => RefineArithOp::Rem,
-                _ => break,
-            };
-            self.bump();
-            let le = Self::expect_expr(lhs, "LHS of `*`/`/`/`%`")?;
-            let re = Self::expect_expr(self.parse_unary(depth)?, "RHS of `*`/`/`/`%`")?;
-            lhs = ParsedTerm::Expr(RefineExpr::BinOp {
-                op,
-                lhs: Box::new(le),
-                rhs: Box::new(re),
-            });
-        }
-        Ok(lhs)
+        self.parse_left_assoc_arith(
+            depth,
+            "LHS of `*`/`/`/`%`",
+            "RHS of `*`/`/`/`%`",
+            Self::parse_unary,
+            |t| match t {
+                Tok::Star => Some(RefineArithOp::Mul),
+                Tok::Slash => Some(RefineArithOp::Div),
+                Tok::Percent => Some(RefineArithOp::Rem),
+                _ => None,
+            },
+        )
     }
 
     fn parse_unary(&mut self, depth: usize) -> Result<ParsedTerm, AstError> {
@@ -2109,48 +2100,43 @@ fn sort_and_dedup_preds(
     Ok(keyed.into_iter().map(|(_, p)| p).collect())
 }
 
-pub(crate) fn flatten_and_sort_and(
+fn flatten_and_sort_connective(
     items: Vec<CanonRefinePred>,
+    is_and: bool,
 ) -> Result<CanonRefinePred, AstError> {
+    let identity = is_and;
     let mut flat: Vec<CanonRefinePred> = Vec::new();
     for item in items {
         match item {
-            CanonRefinePred::BoolLit(true) => continue,
-            CanonRefinePred::BoolLit(false) => return Ok(CanonRefinePred::BoolLit(false)),
-            CanonRefinePred::And(sub) => flat.extend(sub),
+            CanonRefinePred::BoolLit(b) if b == identity => continue,
+            CanonRefinePred::BoolLit(b) => return Ok(CanonRefinePred::BoolLit(b)),
+            CanonRefinePred::And(sub) if is_and => flat.extend(sub),
+            CanonRefinePred::Or(sub) if !is_and => flat.extend(sub),
             other => flat.push(other),
         }
     }
     if flat.is_empty() {
-        return Ok(CanonRefinePred::BoolLit(true));
+        return Ok(CanonRefinePred::BoolLit(identity));
     }
-    let mut deduped = sort_and_dedup_preds(flat, "conjunction")?;
+    let label = if is_and { "conjunction" } else { "disjunction" };
+    let mut deduped = sort_and_dedup_preds(flat, label)?;
     if deduped.len() == 1 {
         Ok(deduped.remove(0))
-    } else {
+    } else if is_and {
         Ok(CanonRefinePred::And(deduped))
-    }
-}
-
-fn flatten_and_sort_or(items: Vec<CanonRefinePred>) -> Result<CanonRefinePred, AstError> {
-    let mut flat: Vec<CanonRefinePred> = Vec::new();
-    for item in items {
-        match item {
-            CanonRefinePred::BoolLit(false) => continue,
-            CanonRefinePred::BoolLit(true) => return Ok(CanonRefinePred::BoolLit(true)),
-            CanonRefinePred::Or(sub) => flat.extend(sub),
-            other => flat.push(other),
-        }
-    }
-    if flat.is_empty() {
-        return Ok(CanonRefinePred::BoolLit(false));
-    }
-    let mut deduped = sort_and_dedup_preds(flat, "disjunction")?;
-    if deduped.len() == 1 {
-        Ok(deduped.remove(0))
     } else {
         Ok(CanonRefinePred::Or(deduped))
     }
+}
+
+pub(crate) fn flatten_and_sort_and(
+    items: Vec<CanonRefinePred>,
+) -> Result<CanonRefinePred, AstError> {
+    flatten_and_sort_connective(items, true)
+}
+
+fn flatten_and_sort_or(items: Vec<CanonRefinePred>) -> Result<CanonRefinePred, AstError> {
+    flatten_and_sort_connective(items, false)
 }
 
 pub(crate) fn normalize_pred(
@@ -2228,13 +2214,18 @@ fn validate_canon_field_ident(field: &str) -> Result<(), AstError> {
     Ok(())
 }
 
-fn validate_canon_expr(expr: &CanonRefineExpr, depth: usize) -> Result<(), AstError> {
+fn check_refine_depth_cap(depth: usize, what: &str) -> Result<(), AstError> {
     if depth > MAX_REFINE_PRED_DEPTH {
         return Err(AstError::new(
             E_REFINE_DEPTH_EXCEEDED,
-            format!("canonical expression depth exceeds cap ({MAX_REFINE_PRED_DEPTH})"),
+            format!("{what} exceeds cap ({MAX_REFINE_PRED_DEPTH})"),
         ));
     }
+    Ok(())
+}
+
+fn validate_canon_expr(expr: &CanonRefineExpr, depth: usize) -> Result<(), AstError> {
+    check_refine_depth_cap(depth, "canonical expression depth")?;
     let next_d = depth.saturating_add(1);
     match expr {
         CanonRefineExpr::DeBruijn(0) | CanonRefineExpr::Imm(_) => Ok(()),
@@ -2338,12 +2329,7 @@ fn validate_canon_pred_list(
 }
 
 fn validate_canon_pred(pred: &CanonRefinePred, depth: usize) -> Result<(), AstError> {
-    if depth > MAX_REFINE_PRED_DEPTH {
-        return Err(AstError::new(
-            E_REFINE_DEPTH_EXCEEDED,
-            format!("canonical predicate depth exceeds cap ({MAX_REFINE_PRED_DEPTH})"),
-        ));
-    }
+    check_refine_depth_cap(depth, "canonical predicate depth")?;
     let next_d = depth.saturating_add(1);
     match pred {
         CanonRefinePred::BoolLit(_) => Ok(()),
@@ -2672,30 +2658,40 @@ impl RefinementTypeEnv {
         &self.structs
     }
 
-    pub fn add_alias(&mut self, decl: TypeAliasDecl) -> Result<(), AstError> {
-        if self.aliases.len() >= MAX_REFINE_ALIASES {
+    fn ensure_decl_slot_available(
+        &self,
+        name: &str,
+        current_count: usize,
+        cap: usize,
+        kind_tag: &str,
+    ) -> Result<(), AstError> {
+        if current_count >= cap {
             return Err(AstError::new(
                 E_REFINE_CAPACITY_EXCEEDED,
-                format!("too many `@type` declarations (cap {MAX_REFINE_ALIASES})"),
+                format!("too many `{kind_tag}` declarations (cap {cap})"),
             ));
         }
-        if self.aliases.contains_key(&decl.name) || self.structs.contains_key(&decl.name) {
+        if self.aliases.contains_key(name) || self.structs.contains_key(name) {
             return Err(AstError::new(
                 E_REFINE_DUPLICATE_DECL,
-                format!("duplicate type/struct declaration `{}`", decl.name),
+                format!("duplicate type/struct declaration `{name}`"),
             ));
         }
+        Ok(())
+    }
+
+    pub fn add_alias(&mut self, decl: TypeAliasDecl) -> Result<(), AstError> {
+        self.ensure_decl_slot_available(
+            &decl.name,
+            self.aliases.len(),
+            MAX_REFINE_ALIASES,
+            "@type",
+        )?;
         self.aliases.insert(decl.name.clone(), decl);
         Ok(())
     }
 
     pub fn add_struct(&mut self, decl: PodStructDecl) -> Result<(), AstError> {
-        if self.structs.len() >= MAX_REFINE_STRUCTS {
-            return Err(AstError::new(
-                E_REFINE_CAPACITY_EXCEEDED,
-                format!("too many `@struct` declarations (cap {MAX_REFINE_STRUCTS})"),
-            ));
-        }
         if decl.fields.len() > MAX_REFINE_STRUCT_FIELDS {
             return Err(AstError::new(
                 E_REFINE_CAPACITY_EXCEEDED,
@@ -2714,12 +2710,12 @@ impl RefinementTypeEnv {
                 ),
             ));
         }
-        if self.structs.contains_key(&decl.name) || self.aliases.contains_key(&decl.name) {
-            return Err(AstError::new(
-                E_REFINE_DUPLICATE_DECL,
-                format!("duplicate type/struct declaration `{}`", decl.name),
-            ));
-        }
+        self.ensure_decl_slot_available(
+            &decl.name,
+            self.structs.len(),
+            MAX_REFINE_STRUCTS,
+            "@struct",
+        )?;
         self.structs.insert(decl.name.clone(), decl);
         Ok(())
     }
@@ -2925,6 +2921,21 @@ impl RefinementTypeEnv {
         self.resolve_type_ref_canonical_validated(ty, role, allowed_outer_vars)
     }
 
+    fn ensure_binder_not_captured<'a>(
+        binder: &'a str,
+        kind: &str,
+        allowed_outer_vars: &BTreeSet<String>,
+    ) -> Result<&'a str, AstError> {
+        let bare = binder.strip_prefix('%').unwrap_or(binder);
+        if allowed_outer_vars.contains(binder) || allowed_outer_vars.contains(bare) {
+            return Err(AstError::new(
+                E_REFINE_BINDER_CAPTURE,
+                format!("{kind} binder `{binder}` captures outer parameter `{binder}`"),
+            ));
+        }
+        Ok(bare)
+    }
+
     pub(crate) fn resolve_type_ref_canonical_validated(
         &self,
         ty: &RefinedTypeRef,
@@ -2948,14 +2959,8 @@ impl RefinementTypeEnv {
                 let inline_canon = match role {
                     BinderRole::Param(explicit_binder) => {
                         if let Some(ib) = inline_binder.as_deref() {
-                            let bare = ib.strip_prefix('%').unwrap_or(ib);
-                            if allowed_outer_vars.contains(ib) || allowed_outer_vars.contains(bare)
-                            {
-                                return Err(AstError::new(
-                                    E_REFINE_BINDER_CAPTURE,
-                                    format!("inline binder `{ib}` captures outer parameter `{ib}`"),
-                                ));
-                            }
+                            let _ =
+                                Self::ensure_binder_not_captured(ib, "inline", allowed_outer_vars)?;
                         }
                         let eff_binder = inline_binder.as_deref().or(explicit_binder);
                         canonicalize_pred_with_binder(
@@ -2970,13 +2975,8 @@ impl RefinementTypeEnv {
                         let eff_inline = inline_binder.as_deref().or(role_binder);
                         let mut primary = BTreeSet::new();
                         if let Some(b) = eff_inline {
-                            let bare = b.strip_prefix('%').unwrap_or(b);
-                            if allowed_outer_vars.contains(b) || allowed_outer_vars.contains(bare) {
-                                return Err(AstError::new(
-                                    E_REFINE_BINDER_CAPTURE,
-                                    format!("return binder `{b}` captures outer parameter `{b}`"),
-                                ));
-                            }
+                            let bare =
+                                Self::ensure_binder_not_captured(b, "return", allowed_outer_vars)?;
                             primary.insert(b.to_string());
                             if bare != b {
                                 primary.insert(bare.to_string());

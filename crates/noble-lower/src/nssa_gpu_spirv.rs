@@ -19,8 +19,7 @@ use crate::spirv_qwen3_borealis::{
     CAP_GROUP_NON_UNIFORM, CAP_GROUP_NON_UNIFORM_ARITHMETIC, CAP_GROUP_NON_UNIFORM_SHUFFLE,
     CAP_SHADER, CAP_VULKAN_MEMORY_MODEL, DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_BUILTIN,
     DEC_DESC_SET, DEC_OFFSET, EXEC_GLCOMPUTE, GLSL_COS, GLSL_EXP, GLSL_FCLAMP, GLSL_FMA, GLSL_FMAX,
-    GLSL_LOG,
-    GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_ROUND, GLSL_SIN, MEM_VULKAN, MODE_LOCAL_SIZE,
+    GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_LOG, GLSL_ROUND, GLSL_SIN, MEM_VULKAN, MODE_LOCAL_SIZE,
     OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR, OP_FADD, OP_FDIV, OP_FMUL, OP_FORD_GREATER_THAN,
     OP_FSUB, OP_IADD, OP_IEQUAL, OP_IMUL, OP_INOT_EQUAL, OP_SHIFT_LEFT_LOGICAL,
     OP_SHIFT_RIGHT_LOGICAL, OP_ULESS_THAN, SC_INPUT, SC_PUSH_CONSTANT, SC_STORAGE_BUFFER,
@@ -185,32 +184,44 @@ impl SpirvCompiler {
         }
     }
 
-    fn const_u32(&mut self, word: u32) -> u32 {
-        if let Some(&id) = self.u32_consts.get(&word) {
+    fn intern_const_word(
+        map: &mut BTreeMap<u32, u32>,
+        g: &mut IdGen,
+        const_insts: &mut Vec<Qwen3SpirvInst>,
+        result_type: u32,
+        word: u32,
+    ) -> u32 {
+        if let Some(&id) = map.get(&word) {
             return id;
         }
-        let id = self.g.id();
-        self.u32_consts.insert(word, id);
-        self.const_insts.push(Qwen3SpirvInst::OpConstant {
-            result_type: self.id_u32,
+        let id = g.id();
+        map.insert(word, id);
+        const_insts.push(Qwen3SpirvInst::OpConstant {
+            result_type,
             result_id: id,
             word,
         });
         id
     }
 
+    fn const_u32(&mut self, word: u32) -> u32 {
+        Self::intern_const_word(
+            &mut self.u32_consts,
+            &mut self.g,
+            &mut self.const_insts,
+            self.id_u32,
+            word,
+        )
+    }
+
     fn const_f32_bits(&mut self, bits: u32) -> u32 {
-        if let Some(&id) = self.f32_consts.get(&bits) {
-            return id;
-        }
-        let id = self.g.id();
-        self.f32_consts.insert(bits, id);
-        self.const_insts.push(Qwen3SpirvInst::OpConstant {
-            result_type: self.id_f32,
-            result_id: id,
-            word: bits,
-        });
-        id
+        Self::intern_const_word(
+            &mut self.f32_consts,
+            &mut self.g,
+            &mut self.const_insts,
+            self.id_f32,
+            bits,
+        )
     }
 
     fn ensure_sb_type(&mut self, elem_ty: GpuType) -> (u32, u32, u32, u32) {
@@ -227,7 +238,10 @@ impl SpirvCompiler {
         ids
     }
 
-    fn emit_all(&mut self, prog: &NssaGpuProgram) -> Result<SpirvModuleArtifact, TensorKernelError> {
+    fn emit_all(
+        &mut self,
+        prog: &NssaGpuProgram,
+    ) -> Result<SpirvModuleArtifact, TensorKernelError> {
         let feat = prog.features();
         let id_pc_st = self.g.id();
 
@@ -246,8 +260,10 @@ impl SpirvCompiler {
             let ptr_arr = self.g.id();
             let ptr_elem = self.g.id();
             let var_id = self.g.id();
-            self.wg_vars
-                .insert(w.name.clone(), (var_id, arr_ty, ptr_arr, ptr_elem, w.elem_ty, w.len));
+            self.wg_vars.insert(
+                w.name.clone(),
+                (var_id, arr_ty, ptr_arr, ptr_elem, w.elem_ty, w.len),
+            );
             wg_len_consts.push((w.name.clone(), len_cid));
         }
 
@@ -274,7 +290,9 @@ impl SpirvCompiler {
             insts.push(Qwen3SpirvInst::OpCapability(CAP_GROUP_NON_UNIFORM));
         }
         if feat.uses_subgroup_add {
-            insts.push(Qwen3SpirvInst::OpCapability(CAP_GROUP_NON_UNIFORM_ARITHMETIC));
+            insts.push(Qwen3SpirvInst::OpCapability(
+                CAP_GROUP_NON_UNIFORM_ARITHMETIC,
+            ));
         }
         if feat.uses_subgroup_shuffle {
             insts.push(Qwen3SpirvInst::OpCapability(CAP_GROUP_NON_UNIFORM_SHUFFLE));
@@ -282,7 +300,9 @@ impl SpirvCompiler {
         insts.push(Qwen3SpirvInst::OpCapability(CAP_VULKAN_MEMORY_MODEL));
 
         // 2. Extensions & ExtInstImport
-        insts.push(Qwen3SpirvInst::OpExtension("SPV_KHR_vulkan_memory_model".to_string()));
+        insts.push(Qwen3SpirvInst::OpExtension(
+            "SPV_KHR_vulkan_memory_model".to_string(),
+        ));
         if let Some(glsl_id) = self.id_glsl {
             insts.push(Qwen3SpirvInst::OpExtInstImport {
                 result_id: glsl_id,
@@ -410,8 +430,15 @@ impl SpirvCompiler {
         insts.extend([
             Qwen3SpirvInst::OpTypeVoid(self.id_void),
             Qwen3SpirvInst::OpTypeBool(self.id_bool),
-            Qwen3SpirvInst::OpTypeInt { result_id: self.id_u32, width: 32, signedness: 0 },
-            Qwen3SpirvInst::OpTypeFloat { result_id: self.id_f32, width: 32 },
+            Qwen3SpirvInst::OpTypeInt {
+                result_id: self.id_u32,
+                width: 32,
+                signedness: 0,
+            },
+            Qwen3SpirvInst::OpTypeFloat {
+                result_id: self.id_f32,
+                width: 32,
+            },
             Qwen3SpirvInst::OpTypeVector {
                 result_id: self.id_vec2,
                 component: self.id_f32,
@@ -475,8 +502,14 @@ impl SpirvCompiler {
         for (&k, &(ra, st, ptr_st, ptr_el)) in &self.sb_types {
             let ety_id = self.type_id(key_to_ty(k));
             insts.extend([
-                Qwen3SpirvInst::OpTypeRuntimeArray { result_id: ra, element: ety_id },
-                Qwen3SpirvInst::OpTypeStruct { result_id: st, members: vec![ra] },
+                Qwen3SpirvInst::OpTypeRuntimeArray {
+                    result_id: ra,
+                    element: ety_id,
+                },
+                Qwen3SpirvInst::OpTypeStruct {
+                    result_id: st,
+                    members: vec![ra],
+                },
                 Qwen3SpirvInst::OpTypePointer {
                     result_id: ptr_st,
                     storage_class: SC_STORAGE_BUFFER,
@@ -525,26 +558,14 @@ impl SpirvCompiler {
         }
 
         // 10. Global OpVariables
-        if let Some(v) = self.var_gid {
-            insts.push(Qwen3SpirvInst::OpVariable {
-                result_type: self.id_ptr_in_uvec3,
-                result_id: v,
-                storage_class: SC_INPUT,
-            });
-        }
-        if let Some(v) = self.var_wg_id {
-            insts.push(Qwen3SpirvInst::OpVariable {
-                result_type: self.id_ptr_in_uvec3,
-                result_id: v,
-                storage_class: SC_INPUT,
-            });
-        }
-        if let Some(v) = self.var_lid {
-            insts.push(Qwen3SpirvInst::OpVariable {
-                result_type: self.id_ptr_in_uvec3,
-                result_id: v,
-                storage_class: SC_INPUT,
-            });
+        for opt_var in [self.var_gid, self.var_wg_id, self.var_lid] {
+            if let Some(v) = opt_var {
+                insts.push(Qwen3SpirvInst::OpVariable {
+                    result_type: self.id_ptr_in_uvec3,
+                    result_id: v,
+                    storage_class: SC_INPUT,
+                });
+            }
         }
         if let Some(v) = self.var_pc {
             insts.push(Qwen3SpirvInst::OpVariable {
@@ -618,7 +639,8 @@ impl SpirvCompiler {
                         base: var_b,
                         indexes: vec![c0, idx_id],
                     });
-                    self.body_insts.push(Qwen3SpirvInst::OpStore { ptr, obj: val_id });
+                    self.body_insts
+                        .push(Qwen3SpirvInst::OpStore { ptr, obj: val_id });
                 }
                 GpuStmt::WgStore { arr, idx, val } => {
                     let (var_w, _, _, ptr_el, _, _) =
@@ -636,7 +658,8 @@ impl SpirvCompiler {
                         base: var_w,
                         indexes: vec![idx_id],
                     });
-                    self.body_insts.push(Qwen3SpirvInst::OpStore { ptr, obj: val_id });
+                    self.body_insts
+                        .push(Qwen3SpirvInst::OpStore { ptr, obj: val_id });
                 }
                 GpuStmt::BarrierWg => {
                     let c2 = self.const_u32(2);
@@ -647,7 +670,11 @@ impl SpirvCompiler {
                         semantics: c_bar,
                     });
                 }
-                GpuStmt::If { cond, then_body, else_body } => {
+                GpuStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
                     let cond_id = self.var_id(cond)?;
                     let lbl_then = self.g.id();
                     let lbl_merge = self.g.id();
@@ -690,7 +717,12 @@ impl SpirvCompiler {
                         self.cur_label = lbl_merge;
                     }
                 }
-                GpuStmt::Loop { phis, cond, body, next_vals } => {
+                GpuStmt::Loop {
+                    phis,
+                    cond,
+                    body,
+                    next_vals,
+                } => {
                     let pre_label = self.cur_label;
                     let lbl_hdr = self.g.id();
                     let lbl_body = self.g.id();
@@ -949,7 +981,11 @@ impl SpirvCompiler {
                         let glsl = self.id_glsl.ok_or_else(|| {
                             TensorKernelError::SpirvValidation("missing GLSL.std.450 import".into())
                         })?;
-                        let inst = if matches!(op, F32BinOp::Min) { GLSL_FMIN } else { GLSL_FMAX };
+                        let inst = if matches!(op, F32BinOp::Min) {
+                            GLSL_FMIN
+                        } else {
+                            GLSL_FMAX
+                        };
                         self.body_insts.push(Qwen3SpirvInst::OpExtInst {
                             result_type: self.id_f32,
                             result_id: res,
@@ -1016,79 +1052,35 @@ impl SpirvCompiler {
                 });
                 Ok((res, GpuType::Bool))
             }
-            GpuExpr::F32Fma { a, b, c } => {
-                let a_id = self.var_id(a)?;
-                let b_id = self.var_id(b)?;
-                let c_id = self.var_id(c)?;
-                let glsl = self.id_glsl.ok_or_else(|| {
-                    TensorKernelError::SpirvValidation("missing GLSL.std.450 import".into())
-                })?;
-                let res = self.g.id();
-                self.body_insts.push(Qwen3SpirvInst::OpExtInst {
-                    result_type: self.id_f32,
-                    result_id: res,
-                    ext_set: glsl,
-                    inst: GLSL_FMA,
-                    operands: vec![a_id, b_id, c_id],
-                });
-                Ok((res, GpuType::F32))
-            }
-            GpuExpr::F32Clamp { x, lo, hi } => {
-                let x_id = self.var_id(x)?;
-                let lo_id = self.var_id(lo)?;
-                let hi_id = self.var_id(hi)?;
-                let glsl = self.id_glsl.ok_or_else(|| {
-                    TensorKernelError::SpirvValidation("missing GLSL.std.450 import".into())
-                })?;
-                let res = self.g.id();
-                self.body_insts.push(Qwen3SpirvInst::OpExtInst {
-                    result_type: self.id_f32,
-                    result_id: res,
-                    ext_set: glsl,
-                    inst: GLSL_FCLAMP,
-                    operands: vec![x_id, lo_id, hi_id],
-                });
-                Ok((res, GpuType::F32))
-            }
-            GpuExpr::U32ToF32(v) => {
-                let vid = self.var_id(v)?;
-                let res = self.g.id();
-                self.body_insts.push(Qwen3SpirvInst::OpConvertUToF {
-                    result_type: self.id_f32,
-                    result_id: res,
-                    val: vid,
-                });
-                Ok((res, GpuType::F32))
-            }
-            GpuExpr::F32ToU32(v) => {
-                let vid = self.var_id(v)?;
-                let res = self.g.id();
-                self.body_insts.push(Qwen3SpirvInst::OpConvertFToU {
-                    result_type: self.id_u32,
-                    result_id: res,
-                    val: vid,
-                });
-                Ok((res, GpuType::U32))
-            }
+            GpuExpr::F32Fma { a, b, c } => self.emit_glsl_ternary_f32(a, b, c, GLSL_FMA),
+            GpuExpr::F32Clamp { x, lo, hi } => self.emit_glsl_ternary_f32(x, lo, hi, GLSL_FCLAMP),
+            GpuExpr::U32ToF32(v) => self.emit_unary_conv(v, GpuType::F32, |rt, rid, val| {
+                Qwen3SpirvInst::OpConvertUToF {
+                    result_type: rt,
+                    result_id: rid,
+                    val,
+                }
+            }),
+            GpuExpr::F32ToU32(v) => self.emit_unary_conv(v, GpuType::U32, |rt, rid, val| {
+                Qwen3SpirvInst::OpConvertFToU {
+                    result_type: rt,
+                    result_id: rid,
+                    val,
+                }
+            }),
             GpuExpr::U32BitcastF32(v) => {
-                let vid = self.var_id(v)?;
-                let res = self.g.id();
-                self.body_insts.push(Qwen3SpirvInst::OpBitcast {
-                    result_type: self.id_f32,
-                    result_id: res,
-                    val: vid,
-                });
-                Ok((res, GpuType::F32))
+                self.emit_unary_conv(v, GpuType::F32, |rt, rid, val| Qwen3SpirvInst::OpBitcast {
+                    result_type: rt,
+                    result_id: rid,
+                    val,
+                })
             }
             GpuExpr::F32BitcastU32(v) => {
-                let vid = self.var_id(v)?;
-                let res = self.g.id();
-                self.body_insts.push(Qwen3SpirvInst::OpBitcast {
-                    result_type: self.id_u32,
-                    result_id: res,
-                    val: vid,
-                });
-                Ok((res, GpuType::U32))
+                self.emit_unary_conv(v, GpuType::U32, |rt, rid, val| Qwen3SpirvInst::OpBitcast {
+                    result_type: rt,
+                    result_id: rid,
+                    val,
+                })
             }
             GpuExpr::Select { cond, t_val, f_val } => {
                 let c_id = self.var_id(cond)?;
@@ -1158,34 +1150,70 @@ impl SpirvCompiler {
                 Ok((res, GpuType::F32))
             }
             GpuExpr::SubgroupShuffleXorF32 { val, mask } => {
-                let vid = self.var_id(val)?;
-                let mid = self.var_id(mask)?;
-                let c3 = self.const_u32(3); // Scope::Subgroup = 3
-                let res = self.g.id();
-                self.body_insts.push(Qwen3SpirvInst::OpGroupNonUniformShuffleXor {
-                    result_type: self.id_f32,
-                    result_id: res,
-                    exec_scope: c3,
-                    val: vid,
-                    mask: mid,
-                });
-                Ok((res, GpuType::F32))
+                self.emit_subgroup_shuffle_xor(val, mask, GpuType::F32)
             }
             GpuExpr::SubgroupShuffleXorU32 { val, mask } => {
-                let vid = self.var_id(val)?;
-                let mid = self.var_id(mask)?;
-                let c3 = self.const_u32(3); // Scope::Subgroup = 3
-                let res = self.g.id();
-                self.body_insts.push(Qwen3SpirvInst::OpGroupNonUniformShuffleXor {
-                    result_type: self.id_u32,
-                    result_id: res,
-                    exec_scope: c3,
-                    val: vid,
-                    mask: mid,
-                });
-                Ok((res, GpuType::U32))
+                self.emit_subgroup_shuffle_xor(val, mask, GpuType::U32)
             }
         }
+    }
+
+    fn emit_glsl_ternary_f32(
+        &mut self,
+        a: &str,
+        b: &str,
+        c: &str,
+        inst: u32,
+    ) -> Result<(u32, GpuType), TensorKernelError> {
+        let a_id = self.var_id(a)?;
+        let b_id = self.var_id(b)?;
+        let c_id = self.var_id(c)?;
+        let glsl = self.id_glsl.ok_or_else(|| {
+            TensorKernelError::SpirvValidation("missing GLSL.std.450 import".into())
+        })?;
+        let res = self.g.id();
+        self.body_insts.push(Qwen3SpirvInst::OpExtInst {
+            result_type: self.id_f32,
+            result_id: res,
+            ext_set: glsl,
+            inst,
+            operands: vec![a_id, b_id, c_id],
+        });
+        Ok((res, GpuType::F32))
+    }
+
+    fn emit_unary_conv(
+        &mut self,
+        v: &str,
+        out_ty: GpuType,
+        make_inst: impl FnOnce(u32, u32, u32) -> Qwen3SpirvInst,
+    ) -> Result<(u32, GpuType), TensorKernelError> {
+        let vid = self.var_id(v)?;
+        let res = self.g.id();
+        let rt = self.type_id(out_ty);
+        self.body_insts.push(make_inst(rt, res, vid));
+        Ok((res, out_ty))
+    }
+
+    fn emit_subgroup_shuffle_xor(
+        &mut self,
+        val: &str,
+        mask: &str,
+        out_ty: GpuType,
+    ) -> Result<(u32, GpuType), TensorKernelError> {
+        let vid = self.var_id(val)?;
+        let mid = self.var_id(mask)?;
+        let c3 = self.const_u32(3); // Scope::Subgroup = 3
+        let res = self.g.id();
+        self.body_insts
+            .push(Qwen3SpirvInst::OpGroupNonUniformShuffleXor {
+                result_type: self.type_id(out_ty),
+                result_id: res,
+                exec_scope: c3,
+                val: vid,
+                mask: mid,
+            });
+        Ok((res, out_ty))
     }
 }
 

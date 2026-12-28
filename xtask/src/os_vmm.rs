@@ -251,41 +251,22 @@ fn parse_noble_os_chv_args_with_defaults(
         } else if arg == "--no-net" {
             no_net = true;
             i += 1;
-        } else if arg == "--rebuild" {
-            rebuild = true;
-            i += 1;
         } else if arg == "--no-disk" {
             no_disk = true;
             i += 1;
-        } else if arg == "--disk" {
-            let val = args
-                .get(i + 1)
-                .ok_or_else(|| "--disk requires a file path".to_string())?;
-            disk_path = val.clone();
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--disk=") {
+        } else if let Some(val) =
+            take_flag_value(args, &mut i, "--disk", "--disk requires a file path")?
+        {
             disk_path = val.to_string();
-            i += 1;
-        } else if arg == "--vmm" {
-            let val = args
-                .get(i + 1)
-                .ok_or_else(|| "--vmm requires an argument (cloud-hypervisor|qemu)".to_string())?;
-            vmm_raw = val.clone();
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--vmm=") {
-            vmm_raw = val.to_string();
-            i += 1;
-        } else if arg == "--out" {
-            let val = args
-                .get(i + 1)
-                .ok_or_else(|| "--out requires a file path".to_string())?;
-            out_elf = PathBuf::from(val);
-            out_elf_explicit = true;
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--out=") {
-            out_elf = PathBuf::from(val);
-            out_elf_explicit = true;
-            i += 1;
+        } else if parse_common_chv_flag(
+            args,
+            &mut i,
+            &mut vmm_raw,
+            &mut out_elf,
+            &mut out_elf_explicit,
+            &mut rebuild,
+        )? {
+            // handled
         } else {
             return Err(format!("unknown option: {arg} (try --help)"));
         }
@@ -307,6 +288,57 @@ fn parse_noble_os_chv_args_with_defaults(
     })
 }
 
+fn take_flag_value<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    missing_err: &str,
+) -> Result<Option<&'a str>, String> {
+    let arg = &args[*i];
+    if arg == flag {
+        let val = args.get(*i + 1).ok_or_else(|| missing_err.to_string())?;
+        *i += 2;
+        return Ok(Some(val.as_str()));
+    }
+    if let Some(rest) = arg.strip_prefix(flag) {
+        if let Some(val) = rest.strip_prefix('=') {
+            *i += 1;
+            return Ok(Some(val));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_common_chv_flag(
+    args: &[String],
+    i: &mut usize,
+    vmm_raw: &mut String,
+    out_elf: &mut PathBuf,
+    out_elf_explicit: &mut bool,
+    rebuild: &mut bool,
+) -> Result<bool, String> {
+    if args[*i] == "--rebuild" {
+        *rebuild = true;
+        *i += 1;
+        return Ok(true);
+    }
+    if let Some(val) = take_flag_value(
+        args,
+        i,
+        "--vmm",
+        "--vmm requires an argument (cloud-hypervisor|qemu)",
+    )? {
+        *vmm_raw = val.to_string();
+        return Ok(true);
+    }
+    if let Some(val) = take_flag_value(args, i, "--out", "--out requires a file path")? {
+        *out_elf = PathBuf::from(val);
+        *out_elf_explicit = true;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 fn parse_noble_os_chv_args(args: &[String], default_disk: &str) -> Result<NobleOsChvArgs, String> {
     parse_noble_os_chv_args_with_defaults(
@@ -323,6 +355,7 @@ fn parse_pure_noble_os_chv_args_with_default(
 ) -> Result<PureNobleOsChvArgs, String> {
     let mut vmm_raw = "cloud-hypervisor".to_string();
     let mut out_elf = default_out.to_path_buf();
+    let mut out_elf_explicit = false;
     let mut rebuild = false;
 
     let mut i = 0;
@@ -335,27 +368,15 @@ fn parse_pure_noble_os_chv_args_with_default(
                 out_elf,
                 rebuild,
             });
-        } else if arg == "--rebuild" {
-            rebuild = true;
-            i += 1;
-        } else if arg == "--vmm" {
-            let val = args
-                .get(i + 1)
-                .ok_or_else(|| "--vmm requires an argument (cloud-hypervisor|qemu)".to_string())?;
-            vmm_raw = val.clone();
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--vmm=") {
-            vmm_raw = val.to_string();
-            i += 1;
-        } else if arg == "--out" {
-            let val = args
-                .get(i + 1)
-                .ok_or_else(|| "--out requires a file path".to_string())?;
-            out_elf = PathBuf::from(val);
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--out=") {
-            out_elf = PathBuf::from(val);
-            i += 1;
+        } else if parse_common_chv_flag(
+            args,
+            &mut i,
+            &mut vmm_raw,
+            &mut out_elf,
+            &mut out_elf_explicit,
+            &mut rebuild,
+        )? {
+            // handled
         } else {
             return Err(format!("unknown option: {arg} (try --help)"));
         }
@@ -1191,6 +1212,27 @@ fn run_qemu_with_timeout(
     }
 }
 
+fn build_r5_verify_release_profile_args(opts: &R5NvmeKvmArgs, elf_path: &Path) -> Vec<String> {
+    let mut args = vec![
+        "verify-release-profile".to_string(),
+        "--profile".to_string(),
+        opts.profile.as_str().to_string(),
+        "--elf".to_string(),
+        elf_path.to_string_lossy().into_owned(),
+        "--require-live-replay".to_string(),
+    ];
+    for (flag, maybe_path) in [
+        ("--candidate-nvme-ssa", &opts.candidate_nvme_ssa),
+        ("--olean-dir", &opts.olean_dir),
+    ] {
+        if let Some(p) = maybe_path {
+            args.push(flag.to_string());
+            args.push(p.to_string_lossy().into_owned());
+        }
+    }
+    args
+}
+
 pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
     let opts = parse_r5_nvme_kvm_args(args)?;
     if opts.help {
@@ -1339,22 +1381,7 @@ pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
             .noble_pcc_bin
             .as_ref()
             .ok_or_else(|| "--replay-admission requires --noble-pcc-bin".to_string())?;
-        let mut replay_args = vec![
-            "verify-release-profile".to_string(),
-            "--profile".to_string(),
-            opts.profile.as_str().to_string(),
-            "--elf".to_string(),
-            boot_elf.to_string_lossy().into_owned(),
-            "--require-live-replay".to_string(),
-        ];
-        if let Some(ref cand) = opts.candidate_nvme_ssa {
-            replay_args.push("--candidate-nvme-ssa".to_string());
-            replay_args.push(cand.to_string_lossy().into_owned());
-        }
-        if let Some(ref olean) = opts.olean_dir {
-            replay_args.push("--olean-dir".to_string());
-            replay_args.push(olean.to_string_lossy().into_owned());
-        }
+        let replay_args = build_r5_verify_release_profile_args(&opts, &boot_elf);
         let output = Command::new(pcc_bin)
             .args(&replay_args)
             .current_dir(&repo_root)
@@ -1496,22 +1523,7 @@ pub fn run_test_r5_composed_nvme_kvm(args: &[String]) -> Result<(), String> {
             raw[flip_off] ^= 0x01;
             fs::write(&tamper_elf, &raw)
                 .map_err(|e| format!("failed writing {}: {e}", tamper_elf.display()))?;
-            let mut tamper_args = vec![
-                "verify-release-profile".to_string(),
-                "--profile".to_string(),
-                opts.profile.as_str().to_string(),
-                "--elf".to_string(),
-                tamper_elf.to_string_lossy().into_owned(),
-                "--require-live-replay".to_string(),
-            ];
-            if let Some(ref cand) = opts.candidate_nvme_ssa {
-                tamper_args.push("--candidate-nvme-ssa".to_string());
-                tamper_args.push(cand.to_string_lossy().into_owned());
-            }
-            if let Some(ref olean) = opts.olean_dir {
-                tamper_args.push("--olean-dir".to_string());
-                tamper_args.push(olean.to_string_lossy().into_owned());
-            }
+            let tamper_args = build_r5_verify_release_profile_args(&opts, &tamper_elf);
             let out = Command::new(pcc_bin)
                 .args(&tamper_args)
                 .current_dir(&repo_root)

@@ -114,7 +114,10 @@ pub enum TensorKernelError {
     PtxValidation(String),
     SpirvValidation(String),
     InvalidOperand(String),
-    RoundtripMismatch { target: &'static str, detail: String },
+    RoundtripMismatch {
+        target: &'static str,
+        detail: String,
+    },
 }
 
 impl fmt::Display for TensorKernelError {
@@ -387,32 +390,30 @@ impl TypedX86Inst for TensorAvx2Inst {
                 out.push(0x20);
                 encode_sib_base_idx(out, dst_enc & 7, base, idx)
             }
-            Self::VpmovsxbwReg { dst, src } => {
-                encode_vex_0f38_66_256_reg_reg(out, 0x20, dst as u8, 0, src as u8);
+            Self::VpmovsxbwReg { dst, src } | Self::Vpmovsxdq { dst, src } => {
+                let op = if matches!(*self, Self::VpmovsxbwReg { .. }) {
+                    0x20
+                } else {
+                    0x25
+                };
+                encode_vex_0f38_66_256_reg_reg(out, op, dst as u8, 0, src as u8);
                 Ok(())
             }
-            Self::Vpmaddwd { dst, src1, src2 } => {
-                encode_vex_0f_66_reg_reg(out, true, 0xF5, dst as u8, src1 as u8, src2 as u8);
+            Self::Vpmaddwd { dst, src1, src2 }
+            | Self::Vpmullw { dst, src1, src2 }
+            | Self::Vpaddd { dst, src1, src2 }
+            | Self::VpaddqYmm { dst, src1, src2 } => {
+                let op = match *self {
+                    Self::Vpmaddwd { .. } => 0xF5,
+                    Self::Vpmullw { .. } => 0xD5,
+                    Self::Vpaddd { .. } => 0xFE,
+                    _ => 0xD4,
+                };
+                encode_vex_0f_66_reg_reg(out, true, op, dst as u8, src1 as u8, src2 as u8);
                 Ok(())
             }
             Self::Vpmaddubsw { dst, src1, src2 } => {
                 encode_vex_0f38_66_256_reg_reg(out, 0x04, dst as u8, src1 as u8, src2 as u8);
-                Ok(())
-            }
-            Self::Vpmullw { dst, src1, src2 } => {
-                encode_vex_0f_66_reg_reg(out, true, 0xD5, dst as u8, src1 as u8, src2 as u8);
-                Ok(())
-            }
-            Self::Vpaddd { dst, src1, src2 } => {
-                encode_vex_0f_66_reg_reg(out, true, 0xFE, dst as u8, src1 as u8, src2 as u8);
-                Ok(())
-            }
-            Self::VpaddqYmm { dst, src1, src2 } => {
-                encode_vex_0f_66_reg_reg(out, true, 0xD4, dst as u8, src1 as u8, src2 as u8);
-                Ok(())
-            }
-            Self::Vpmovsxdq { dst, src } => {
-                encode_vex_0f38_66_256_reg_reg(out, 0x25, dst as u8, 0, src as u8);
                 Ok(())
             }
             Self::Vextracti128 { dst, src, imm8 } => {
@@ -550,6 +551,51 @@ fn decode_sib_base_idx(
     }
 }
 
+fn decode_vex_0f_66_reg_reg(
+    bytes: &[u8],
+    base_len: usize,
+    op: u8,
+    modrm: u8,
+    r_unextended: bool,
+    reg_enc: u8,
+    vvvv_reg: u8,
+    rm_enc: u8,
+    l_bit: bool,
+) -> Option<(TensorAvx2Inst, usize)> {
+    if l_bit && matches!(op, 0xF5 | 0xD5 | 0xFE | 0xD4) {
+        let dst = Ymm::from_enc(reg_enc).ok()?;
+        let src1 = Ymm::from_enc(vvvv_reg).ok()?;
+        let src2 = Ymm::from_enc(rm_enc).ok()?;
+        let inst = match op {
+            0xF5 => TensorAvx2Inst::Vpmaddwd { dst, src1, src2 },
+            0xD5 => TensorAvx2Inst::Vpmullw { dst, src1, src2 },
+            0xFE => TensorAvx2Inst::Vpaddd { dst, src1, src2 },
+            0xD4 => TensorAvx2Inst::VpaddqYmm { dst, src1, src2 },
+            _ => return None,
+        };
+        return Some((inst, base_len));
+    }
+    if !l_bit && op == 0xD4 {
+        let dst = Xmm::from_enc(reg_enc).ok()?;
+        let src1 = Xmm::from_enc(vvvv_reg).ok()?;
+        let src2 = Xmm::from_enc(rm_enc).ok()?;
+        return Some((TensorAvx2Inst::VpaddqXmm { dst, src1, src2 }, base_len));
+    }
+    if !l_bit && op == 0x73 && r_unextended && ((modrm >> 3) & 7) == 3 && bytes.len() > base_len {
+        let dst = Xmm::from_enc(vvvv_reg).ok()?;
+        let src = Xmm::from_enc(rm_enc).ok()?;
+        return Some((
+            TensorAvx2Inst::VpsrldqXmm {
+                dst,
+                src,
+                imm8: bytes[base_len],
+            },
+            base_len + 1,
+        ));
+    }
+    None
+}
+
 fn try_decode_tensor_avx2_ext(bytes: &[u8]) -> Option<(TensorAvx2Inst, usize)> {
     if bytes.is_empty() {
         return None;
@@ -566,37 +612,18 @@ fn try_decode_tensor_avx2_ext(bytes: &[u8]) -> Option<(TensorAvx2Inst, usize)> {
         if pp == 1 && (modrm & 0xC0) == 0xC0 {
             let reg_enc = r_ext | ((modrm >> 3) & 7);
             let rm_enc = modrm & 7;
-            if l_bit && matches!(op, 0xF5 | 0xD5 | 0xFE | 0xD4) {
-                let dst = Ymm::from_enc(reg_enc).ok()?;
-                let src1 = Ymm::from_enc(vvvv_reg).ok()?;
-                let src2 = Ymm::from_enc(rm_enc).ok()?;
-                let inst = match op {
-                    0xF5 => TensorAvx2Inst::Vpmaddwd { dst, src1, src2 },
-                    0xD5 => TensorAvx2Inst::Vpmullw { dst, src1, src2 },
-                    0xFE => TensorAvx2Inst::Vpaddd { dst, src1, src2 },
-                    0xD4 => TensorAvx2Inst::VpaddqYmm { dst, src1, src2 },
-                    _ => return None,
-                };
-                return Some((inst, 4));
-            }
-            if !l_bit && op == 0xD4 {
-                let dst = Xmm::from_enc(reg_enc).ok()?;
-                let src1 = Xmm::from_enc(vvvv_reg).ok()?;
-                let src2 = Xmm::from_enc(rm_enc).ok()?;
-                return Some((TensorAvx2Inst::VpaddqXmm { dst, src1, src2 }, 4));
-            }
-            if !l_bit && op == 0x73 && (b1 & 0x80) != 0 && ((modrm >> 3) & 7) == 3 && bytes.len() >= 5
-            {
-                let dst = Xmm::from_enc(vvvv_reg).ok()?;
-                let src = Xmm::from_enc(rm_enc).ok()?;
-                return Some((
-                    TensorAvx2Inst::VpsrldqXmm {
-                        dst,
-                        src,
-                        imm8: bytes[4],
-                    },
-                    5,
-                ));
+            if let Some(decoded) = decode_vex_0f_66_reg_reg(
+                bytes,
+                4,
+                op,
+                modrm,
+                r_ext == 0,
+                reg_enc,
+                vvvv_reg,
+                rm_enc,
+                l_bit,
+            ) {
+                return Some(decoded);
             }
         }
     }
@@ -621,37 +648,18 @@ fn try_decode_tensor_avx2_ext(bytes: &[u8]) -> Option<(TensorAvx2Inst, usize)> {
             let reg_enc = r_ext | ((modrm >> 3) & 7);
             let rm_enc = b_ext | (modrm & 7);
             if !w_bit && (b1 & 0x40) != 0 && b_ext == 8 {
-                if l_bit && matches!(op, 0xF5 | 0xD5 | 0xFE | 0xD4) {
-                    let dst = Ymm::from_enc(reg_enc).ok()?;
-                    let src1 = Ymm::from_enc(vvvv_reg).ok()?;
-                    let src2 = Ymm::from_enc(rm_enc).ok()?;
-                    let inst = match op {
-                        0xF5 => TensorAvx2Inst::Vpmaddwd { dst, src1, src2 },
-                        0xD5 => TensorAvx2Inst::Vpmullw { dst, src1, src2 },
-                        0xFE => TensorAvx2Inst::Vpaddd { dst, src1, src2 },
-                        0xD4 => TensorAvx2Inst::VpaddqYmm { dst, src1, src2 },
-                        _ => return None,
-                    };
-                    return Some((inst, 5));
-                }
-                if !l_bit && op == 0xD4 {
-                    let dst = Xmm::from_enc(reg_enc).ok()?;
-                    let src1 = Xmm::from_enc(vvvv_reg).ok()?;
-                    let src2 = Xmm::from_enc(rm_enc).ok()?;
-                    return Some((TensorAvx2Inst::VpaddqXmm { dst, src1, src2 }, 5));
-                }
-                if !l_bit && op == 0x73 && r_ext == 0 && ((modrm >> 3) & 7) == 3 && bytes.len() >= 6
-                {
-                    let dst = Xmm::from_enc(vvvv_reg).ok()?;
-                    let src = Xmm::from_enc(rm_enc).ok()?;
-                    return Some((
-                        TensorAvx2Inst::VpsrldqXmm {
-                            dst,
-                            src,
-                            imm8: bytes[5],
-                        },
-                        6,
-                    ));
+                if let Some(decoded) = decode_vex_0f_66_reg_reg(
+                    bytes,
+                    5,
+                    op,
+                    modrm,
+                    r_ext == 0,
+                    reg_enc,
+                    vvvv_reg,
+                    rm_enc,
+                    l_bit,
+                ) {
+                    return Some(decoded);
                 }
             }
             // VEX.128.66.0F.W1 7E /r -> vmovq r64, xmm
@@ -729,7 +737,9 @@ fn try_decode_tensor_avx2_ext(bytes: &[u8]) -> Option<(TensorAvx2Inst, usize)> {
 /// Bidirectional single-instruction decoder for [`TensorAvx2Inst`].
 pub fn decode_one_tensor_avx2(bytes: &[u8]) -> Result<(TensorAvx2Inst, usize), TensorKernelError> {
     if bytes.is_empty() {
-        return Err(TensorKernelError::X86Decode("empty instruction stream".into()));
+        return Err(TensorKernelError::X86Decode(
+            "empty instruction stream".into(),
+        ));
     }
     if let Some((inst, len)) = try_decode_tensor_avx2_ext(bytes) {
         return Ok((inst, len));
@@ -1353,23 +1363,25 @@ pub fn encode_tensor_a64_word(inst: TensorA64Inst) -> Result<u32, TensorKernelEr
 
 /// Bidirectional single-word decoder for [`TensorA64Inst`].
 pub fn decode_tensor_a64_word(word: u32) -> Result<TensorA64Inst, TensorKernelError> {
+    let vreg = |shift: u32| VReg128::from_enc((word >> shift) & 0x1F);
+    let areg = |shift: u32| {
+        A64Reg::from_enc(((word >> shift) & 0x1F) as u8)
+            .map_err(|e| TensorKernelError::A64Decode(format!("{e:?}")))
+    };
     // sdot Vd.4s, Vn.16b, Vm.16b
     if (word & 0xFFE0_FC00) == 0x4E80_9400 {
-        let vm = VReg128::from_enc((word >> 16) & 0x1F)?;
-        let vn = VReg128::from_enc((word >> 5) & 0x1F)?;
-        let vd = VReg128::from_enc(word & 0x1F)?;
-        return Ok(TensorA64Inst::NeonSdot4s { vd, vn, vm });
+        return Ok(TensorA64Inst::NeonSdot4s {
+            vd: vreg(0)?,
+            vn: vreg(5)?,
+            vm: vreg(16)?,
+        });
     }
     // ldr Qt, [Xn, #imm12*16]
     if (word & 0xFFC0_0000) == 0x3DC0_0000 {
-        let imm12_scaled16 = ((word >> 10) & 0xFFF) as u16;
-        let base = A64Reg::from_enc(((word >> 5) & 0x1F) as u8)
-            .map_err(|e| TensorKernelError::A64Decode(format!("{e:?}")))?;
-        let vt = VReg128::from_enc(word & 0x1F)?;
         return Ok(TensorA64Inst::NeonLdrQImm {
-            vt,
-            base,
-            imm12_scaled16,
+            vt: vreg(0)?,
+            base: areg(5)?,
+            imm12_scaled16: ((word >> 10) & 0xFFF) as u16,
         });
     }
     // ldr Qt, [Xn], #simm9
@@ -1380,51 +1392,52 @@ pub fn decode_tensor_a64_word(word: u32) -> Result<TensorA64Inst, TensorKernelEr
         } else {
             raw9
         };
-        let base = A64Reg::from_enc(((word >> 5) & 0x1F) as u8)
-            .map_err(|e| TensorKernelError::A64Decode(format!("{e:?}")))?;
-        let vt = VReg128::from_enc(word & 0x1F)?;
-        return Ok(TensorA64Inst::NeonLdrQPost { vt, base, simm9 });
+        return Ok(TensorA64Inst::NeonLdrQPost {
+            vt: vreg(0)?,
+            base: areg(5)?,
+            simm9,
+        });
     }
     // movi Vd.4s, #0
     if (word & 0xFFFF_FFE0) == 0x4F00_0400 {
-        let vd = VReg128::from_enc(word & 0x1F)?;
-        return Ok(TensorA64Inst::NeonMoviZero4s { vd });
+        return Ok(TensorA64Inst::NeonMoviZero4s { vd: vreg(0)? });
     }
     // saddlp Vd.2d, Vn.4s
     if (word & 0xFFFF_FC00) == 0x4EA0_2800 {
-        let vn = VReg128::from_enc((word >> 5) & 0x1F)?;
-        let vd = VReg128::from_enc(word & 0x1F)?;
-        return Ok(TensorA64Inst::NeonSaddlp2d { vd, vn });
+        return Ok(TensorA64Inst::NeonSaddlp2d {
+            vd: vreg(0)?,
+            vn: vreg(5)?,
+        });
     }
     // add Vd.2d, Vn.2d, Vm.2d
     if (word & 0xFFE0_FC00) == 0x4EE0_8400 {
-        let vm = VReg128::from_enc((word >> 16) & 0x1F)?;
-        let vn = VReg128::from_enc((word >> 5) & 0x1F)?;
-        let vd = VReg128::from_enc(word & 0x1F)?;
-        return Ok(TensorA64Inst::NeonAdd2d { vd, vn, vm });
+        return Ok(TensorA64Inst::NeonAdd2d {
+            vd: vreg(0)?,
+            vn: vreg(5)?,
+            vm: vreg(16)?,
+        });
     }
     // addp Dd, Vn.2d
     if (word & 0xFFFF_FC00) == 0x5EF1_B800 {
-        let vn = VReg128::from_enc((word >> 5) & 0x1F)?;
-        let vd = VReg128::from_enc(word & 0x1F)?;
-        return Ok(TensorA64Inst::NeonAddpD { vd, vn });
+        return Ok(TensorA64Inst::NeonAddpD {
+            vd: vreg(0)?,
+            vn: vreg(5)?,
+        });
     }
     // fmov Xd, Dn
     if (word & 0xFFFF_FC00) == 0x9E66_0000 {
-        let vn = VReg128::from_enc((word >> 5) & 0x1F)?;
-        let xd = A64Reg::from_enc((word & 0x1F) as u8)
-            .map_err(|e| TensorKernelError::A64Decode(format!("{e:?}")))?;
-        return Ok(TensorA64Inst::NeonFmovXFromD { xd, vn });
+        return Ok(TensorA64Inst::NeonFmovXFromD {
+            xd: areg(0)?,
+            vn: vreg(5)?,
+        });
     }
     // ldrsb Xt, [Xn, Xm]
     if (word & 0xFFE0_FC00) == 0x38A0_6800 {
-        let idx = A64Reg::from_enc(((word >> 16) & 0x1F) as u8)
-            .map_err(|e| TensorKernelError::A64Decode(format!("{e:?}")))?;
-        let base = A64Reg::from_enc(((word >> 5) & 0x1F) as u8)
-            .map_err(|e| TensorKernelError::A64Decode(format!("{e:?}")))?;
-        let xt = A64Reg::from_enc((word & 0x1F) as u8)
-            .map_err(|e| TensorKernelError::A64Decode(format!("{e:?}")))?;
-        return Ok(TensorA64Inst::LdrsbReg { xt, base, idx });
+        return Ok(TensorA64Inst::LdrsbReg {
+            xt: areg(0)?,
+            base: areg(5)?,
+            idx: areg(16)?,
+        });
     }
     decode_a64_word(word)
         .map(TensorA64Inst::A64)
@@ -1511,45 +1524,31 @@ impl TensorA64Asm {
         }
         let mut bytes = Vec::with_capacity(pc as usize);
         let mut cur: i32 = 0;
+        let resolve_offset = |target: u32, cur_pc: i32| -> Result<i32, TensorKernelError> {
+            let dst = *labels.get(&target).ok_or_else(|| {
+                TensorKernelError::A64Encode(format!("undefined A64 label {target}"))
+            })?;
+            Ok(dst - cur_pc)
+        };
         for item in self.items {
             let inst = match item {
                 A64AsmItem::Label(_) => continue,
                 A64AsmItem::Inst(i) => i,
-                A64AsmItem::B(target) => {
-                    let dst = *labels.get(&target).ok_or_else(|| {
-                        TensorKernelError::A64Encode(format!("undefined A64 label {target}"))
-                    })?;
-                    TensorA64Inst::A64(A64Inst::B {
-                        byte_offset: dst - cur,
-                    })
-                }
-                A64AsmItem::BCond(cond, target) => {
-                    let dst = *labels.get(&target).ok_or_else(|| {
-                        TensorKernelError::A64Encode(format!("undefined A64 label {target}"))
-                    })?;
-                    TensorA64Inst::A64(A64Inst::BCond {
-                        cond,
-                        byte_offset: dst - cur,
-                    })
-                }
-                A64AsmItem::Cbz(rt, target) => {
-                    let dst = *labels.get(&target).ok_or_else(|| {
-                        TensorKernelError::A64Encode(format!("undefined A64 label {target}"))
-                    })?;
-                    TensorA64Inst::A64(A64Inst::Cbz {
-                        rt,
-                        byte_offset: dst - cur,
-                    })
-                }
-                A64AsmItem::Cbnz(rt, target) => {
-                    let dst = *labels.get(&target).ok_or_else(|| {
-                        TensorKernelError::A64Encode(format!("undefined A64 label {target}"))
-                    })?;
-                    TensorA64Inst::A64(A64Inst::Cbnz {
-                        rt,
-                        byte_offset: dst - cur,
-                    })
-                }
+                A64AsmItem::B(target) => TensorA64Inst::A64(A64Inst::B {
+                    byte_offset: resolve_offset(target, cur)?,
+                }),
+                A64AsmItem::BCond(cond, target) => TensorA64Inst::A64(A64Inst::BCond {
+                    cond,
+                    byte_offset: resolve_offset(target, cur)?,
+                }),
+                A64AsmItem::Cbz(rt, target) => TensorA64Inst::A64(A64Inst::Cbz {
+                    rt,
+                    byte_offset: resolve_offset(target, cur)?,
+                }),
+                A64AsmItem::Cbnz(rt, target) => TensorA64Inst::A64(A64Inst::Cbnz {
+                    rt,
+                    byte_offset: resolve_offset(target, cur)?,
+                }),
             };
             let word = encode_tensor_a64_word(inst)?;
             bytes.extend_from_slice(&word.to_le_bytes());
@@ -1929,29 +1928,113 @@ pub fn emit_aarch64_neon_sdot_kernel() -> Result<NeonSdotArtifact, TensorKernelE
 /// Closed typed PTX 8.0 statement AST (ZERO raw unvalidated blobs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PtxStmt {
-    RegDecl { ty: &'static str, name: &'static str },
-    LdParam { ty: &'static str, dst: &'static str, param: &'static str },
-    MovReg { ty: &'static str, dst: &'static str, src: &'static str },
-    MovImm { ty: &'static str, dst: &'static str, imm: i64 },
-    SetpGeU64 { pred: &'static str, lhs: &'static str, rhs: &'static str },
-    SetpGeU32 { pred: &'static str, lhs: &'static str, rhs: &'static str },
-    SetpEqU32 { pred: &'static str, lhs: &'static str, rhs: &'static str },
-    PredBra { pred: &'static str, label: &'static str },
-    Bra { label: &'static str },
+    RegDecl {
+        ty: &'static str,
+        name: &'static str,
+    },
+    LdParam {
+        ty: &'static str,
+        dst: &'static str,
+        param: &'static str,
+    },
+    MovReg {
+        ty: &'static str,
+        dst: &'static str,
+        src: &'static str,
+    },
+    MovImm {
+        ty: &'static str,
+        dst: &'static str,
+        imm: i64,
+    },
+    SetpGeU64 {
+        pred: &'static str,
+        lhs: &'static str,
+        rhs: &'static str,
+    },
+    SetpGeU32 {
+        pred: &'static str,
+        lhs: &'static str,
+        rhs: &'static str,
+    },
+    SetpEqU32 {
+        pred: &'static str,
+        lhs: &'static str,
+        rhs: &'static str,
+    },
+    PredBra {
+        pred: &'static str,
+        label: &'static str,
+    },
+    Bra {
+        label: &'static str,
+    },
     Label(&'static str),
-    ShrU64Imm { dst: &'static str, src: &'static str, shamt: u8 },
-    MulWideU32 { dst: &'static str, a: &'static str, b: &'static str },
-    AddU64 { dst: &'static str, a: &'static str, b: &'static str },
-    AddU32Imm { dst: &'static str, src: &'static str, imm: u32 },
-    LdGlobalU32 { dst: &'static str, addr: &'static str },
-    Dp4aS32 { dst: &'static str, a: &'static str, b: &'static str, c: &'static str },
-    CvtS64S32 { dst: &'static str, src: &'static str },
-    AddS64 { dst: &'static str, a: &'static str, b: &'static str },
-    ShflSyncDownB32 { dst: &'static str, src: &'static str, offset: u8, clamp: u8, mask: u32 },
-    AddS32 { dst: &'static str, a: &'static str, b: &'static str },
-    MovB64Unpack { lo: &'static str, hi: &'static str, src: &'static str },
-    MovB64Pack { dst: &'static str, lo: &'static str, hi: &'static str },
-    StGlobalS64 { addr: &'static str, val: &'static str },
+    ShrU64Imm {
+        dst: &'static str,
+        src: &'static str,
+        shamt: u8,
+    },
+    MulWideU32 {
+        dst: &'static str,
+        a: &'static str,
+        b: &'static str,
+    },
+    AddU64 {
+        dst: &'static str,
+        a: &'static str,
+        b: &'static str,
+    },
+    AddU32Imm {
+        dst: &'static str,
+        src: &'static str,
+        imm: u32,
+    },
+    LdGlobalU32 {
+        dst: &'static str,
+        addr: &'static str,
+    },
+    Dp4aS32 {
+        dst: &'static str,
+        a: &'static str,
+        b: &'static str,
+        c: &'static str,
+    },
+    CvtS64S32 {
+        dst: &'static str,
+        src: &'static str,
+    },
+    AddS64 {
+        dst: &'static str,
+        a: &'static str,
+        b: &'static str,
+    },
+    ShflSyncDownB32 {
+        dst: &'static str,
+        src: &'static str,
+        offset: u8,
+        clamp: u8,
+        mask: u32,
+    },
+    AddS32 {
+        dst: &'static str,
+        a: &'static str,
+        b: &'static str,
+    },
+    MovB64Unpack {
+        lo: &'static str,
+        hi: &'static str,
+        src: &'static str,
+    },
+    MovB64Pack {
+        dst: &'static str,
+        lo: &'static str,
+        hi: &'static str,
+    },
+    StGlobalS64 {
+        addr: &'static str,
+        val: &'static str,
+    },
     Ret,
 }
 
@@ -2009,75 +2092,323 @@ pub struct PtxKernelArtifact {
 /// kernel (`T3_ACCEL_IR` with explicit [`ResidualAssumption::GpuDriverAndPtxJit`]).
 pub fn emit_ptx80_dp4a_dot_kernel() -> Result<PtxKernelArtifact, TensorKernelError> {
     let stmts = vec![
-        PtxStmt::RegDecl { ty: "pred", name: "%p<4>" },
-        PtxStmt::RegDecl { ty: "u32", name: "%r<10>" },
-        PtxStmt::RegDecl { ty: "s32", name: "%s<6>" },
-        PtxStmt::RegDecl { ty: "u64", name: "%rd<10>" },
-        PtxStmt::RegDecl { ty: "s64", name: "%acc<4>" },
-        PtxStmt::LdParam { ty: "u64", dst: "%rd0", param: "param_a" },
-        PtxStmt::LdParam { ty: "u64", dst: "%rd1", param: "param_b" },
-        PtxStmt::LdParam { ty: "u64", dst: "%rd2", param: "param_n_bytes" },
-        PtxStmt::LdParam { ty: "u64", dst: "%rd3", param: "param_out" },
+        PtxStmt::RegDecl {
+            ty: "pred",
+            name: "%p<4>",
+        },
+        PtxStmt::RegDecl {
+            ty: "u32",
+            name: "%r<10>",
+        },
+        PtxStmt::RegDecl {
+            ty: "s32",
+            name: "%s<6>",
+        },
+        PtxStmt::RegDecl {
+            ty: "u64",
+            name: "%rd<10>",
+        },
+        PtxStmt::RegDecl {
+            ty: "s64",
+            name: "%acc<4>",
+        },
+        PtxStmt::LdParam {
+            ty: "u64",
+            dst: "%rd0",
+            param: "param_a",
+        },
+        PtxStmt::LdParam {
+            ty: "u64",
+            dst: "%rd1",
+            param: "param_b",
+        },
+        PtxStmt::LdParam {
+            ty: "u64",
+            dst: "%rd2",
+            param: "param_n_bytes",
+        },
+        PtxStmt::LdParam {
+            ty: "u64",
+            dst: "%rd3",
+            param: "param_out",
+        },
         // Length guard: reject n_bytes >= (1 << 60)
-        PtxStmt::MovImm { ty: "u64", dst: "%rd4", imm: TENSOR_DOT_MAX_COUNT_EXCLUSIVE as i64 },
-        PtxStmt::SetpGeU64 { pred: "%p0", lhs: "%rd2", rhs: "%rd4" },
-        PtxStmt::PredBra { pred: "%p0", label: "$L_DONE" },
+        PtxStmt::MovImm {
+            ty: "u64",
+            dst: "%rd4",
+            imm: TENSOR_DOT_MAX_COUNT_EXCLUSIVE as i64,
+        },
+        PtxStmt::SetpGeU64 {
+            pred: "%p0",
+            lhs: "%rd2",
+            rhs: "%rd4",
+        },
+        PtxStmt::PredBra {
+            pred: "%p0",
+            label: "$L_DONE",
+        },
         // n_quads = n_bytes >> 2 (each dp4a consumes 4 signed int8 elements)
-        PtxStmt::ShrU64Imm { dst: "%rd5", src: "%rd2", shamt: 2 },
-        PtxStmt::MovReg { ty: "u32", dst: "%r0", src: "%tid.x" },
-        PtxStmt::MovImm { ty: "s64", dst: "%acc0", imm: 0 },
-        PtxStmt::MovImm { ty: "u32", dst: "%r1", imm: 4 },
+        PtxStmt::ShrU64Imm {
+            dst: "%rd5",
+            src: "%rd2",
+            shamt: 2,
+        },
+        PtxStmt::MovReg {
+            ty: "u32",
+            dst: "%r0",
+            src: "%tid.x",
+        },
+        PtxStmt::MovImm {
+            ty: "s64",
+            dst: "%acc0",
+            imm: 0,
+        },
+        PtxStmt::MovImm {
+            ty: "u32",
+            dst: "%r1",
+            imm: 4,
+        },
         PtxStmt::Label("$L_LOOP"),
-        PtxStmt::CvtS64S32 { dst: "%acc3", src: "%r0" },
-        PtxStmt::MovReg { ty: "u64", dst: "%rd6", src: "%acc3" },
-        PtxStmt::SetpGeU64 { pred: "%p1", lhs: "%rd6", rhs: "%rd5" },
-        PtxStmt::PredBra { pred: "%p1", label: "$L_REDUCE" },
-        PtxStmt::MulWideU32 { dst: "%rd7", a: "%r0", b: "%r1" },
-        PtxStmt::AddU64 { dst: "%rd8", a: "%rd0", b: "%rd7" },
-        PtxStmt::AddU64 { dst: "%rd9", a: "%rd1", b: "%rd7" },
-        PtxStmt::LdGlobalU32 { dst: "%r2", addr: "%rd8" },
-        PtxStmt::LdGlobalU32 { dst: "%r3", addr: "%rd9" },
-        PtxStmt::MovImm { ty: "s32", dst: "%s0", imm: 0 },
-        PtxStmt::Dp4aS32 { dst: "%s1", a: "%r2", b: "%r3", c: "%s0" },
-        PtxStmt::CvtS64S32 { dst: "%acc1", src: "%s1" },
-        PtxStmt::AddS64 { dst: "%acc0", a: "%acc0", b: "%acc1" },
-        PtxStmt::AddU32Imm { dst: "%r0", src: "%r0", imm: 32 },
+        PtxStmt::CvtS64S32 {
+            dst: "%acc3",
+            src: "%r0",
+        },
+        PtxStmt::MovReg {
+            ty: "u64",
+            dst: "%rd6",
+            src: "%acc3",
+        },
+        PtxStmt::SetpGeU64 {
+            pred: "%p1",
+            lhs: "%rd6",
+            rhs: "%rd5",
+        },
+        PtxStmt::PredBra {
+            pred: "%p1",
+            label: "$L_REDUCE",
+        },
+        PtxStmt::MulWideU32 {
+            dst: "%rd7",
+            a: "%r0",
+            b: "%r1",
+        },
+        PtxStmt::AddU64 {
+            dst: "%rd8",
+            a: "%rd0",
+            b: "%rd7",
+        },
+        PtxStmt::AddU64 {
+            dst: "%rd9",
+            a: "%rd1",
+            b: "%rd7",
+        },
+        PtxStmt::LdGlobalU32 {
+            dst: "%r2",
+            addr: "%rd8",
+        },
+        PtxStmt::LdGlobalU32 {
+            dst: "%r3",
+            addr: "%rd9",
+        },
+        PtxStmt::MovImm {
+            ty: "s32",
+            dst: "%s0",
+            imm: 0,
+        },
+        PtxStmt::Dp4aS32 {
+            dst: "%s1",
+            a: "%r2",
+            b: "%r3",
+            c: "%s0",
+        },
+        PtxStmt::CvtS64S32 {
+            dst: "%acc1",
+            src: "%s1",
+        },
+        PtxStmt::AddS64 {
+            dst: "%acc0",
+            a: "%acc0",
+            b: "%acc1",
+        },
+        PtxStmt::AddU32Imm {
+            dst: "%r0",
+            src: "%r0",
+            imm: 32,
+        },
         PtxStmt::Bra { label: "$L_LOOP" },
         // Full 32-lane warp butterfly reduction via shfl.sync.down.b32 on lo/hi 32-bit halves
         PtxStmt::Label("$L_REDUCE"),
-        PtxStmt::MovB64Unpack { lo: "%r4", hi: "%r5", src: "%acc0" },
-        PtxStmt::ShflSyncDownB32 { dst: "%r6", src: "%r4", offset: 16, clamp: 31, mask: 0xFFFF_FFFF },
-        PtxStmt::ShflSyncDownB32 { dst: "%r7", src: "%r5", offset: 16, clamp: 31, mask: 0xFFFF_FFFF },
-        PtxStmt::MovB64Pack { dst: "%acc2", lo: "%r6", hi: "%r7" },
-        PtxStmt::AddS64 { dst: "%acc0", a: "%acc0", b: "%acc2" },
-        PtxStmt::MovB64Unpack { lo: "%r4", hi: "%r5", src: "%acc0" },
-        PtxStmt::ShflSyncDownB32 { dst: "%r6", src: "%r4", offset: 8, clamp: 31, mask: 0xFFFF_FFFF },
-        PtxStmt::ShflSyncDownB32 { dst: "%r7", src: "%r5", offset: 8, clamp: 31, mask: 0xFFFF_FFFF },
-        PtxStmt::MovB64Pack { dst: "%acc2", lo: "%r6", hi: "%r7" },
-        PtxStmt::AddS64 { dst: "%acc0", a: "%acc0", b: "%acc2" },
-        PtxStmt::MovB64Unpack { lo: "%r4", hi: "%r5", src: "%acc0" },
-        PtxStmt::ShflSyncDownB32 { dst: "%r6", src: "%r4", offset: 4, clamp: 31, mask: 0xFFFF_FFFF },
-        PtxStmt::ShflSyncDownB32 { dst: "%r7", src: "%r5", offset: 4, clamp: 31, mask: 0xFFFF_FFFF },
-        PtxStmt::MovB64Pack { dst: "%acc2", lo: "%r6", hi: "%r7" },
-        PtxStmt::AddS64 { dst: "%acc0", a: "%acc0", b: "%acc2" },
-        PtxStmt::MovB64Unpack { lo: "%r4", hi: "%r5", src: "%acc0" },
-        PtxStmt::ShflSyncDownB32 { dst: "%r6", src: "%r4", offset: 2, clamp: 31, mask: 0xFFFF_FFFF },
-        PtxStmt::ShflSyncDownB32 { dst: "%r7", src: "%r5", offset: 2, clamp: 31, mask: 0xFFFF_FFFF },
-        PtxStmt::MovB64Pack { dst: "%acc2", lo: "%r6", hi: "%r7" },
-        PtxStmt::AddS64 { dst: "%acc0", a: "%acc0", b: "%acc2" },
-        PtxStmt::MovB64Unpack { lo: "%r4", hi: "%r5", src: "%acc0" },
-        PtxStmt::ShflSyncDownB32 { dst: "%r6", src: "%r4", offset: 1, clamp: 31, mask: 0xFFFF_FFFF },
-        PtxStmt::ShflSyncDownB32 { dst: "%r7", src: "%r5", offset: 1, clamp: 31, mask: 0xFFFF_FFFF },
-        PtxStmt::MovB64Pack { dst: "%acc2", lo: "%r6", hi: "%r7" },
-        PtxStmt::AddS64 { dst: "%acc0", a: "%acc0", b: "%acc2" },
+        PtxStmt::MovB64Unpack {
+            lo: "%r4",
+            hi: "%r5",
+            src: "%acc0",
+        },
+        PtxStmt::ShflSyncDownB32 {
+            dst: "%r6",
+            src: "%r4",
+            offset: 16,
+            clamp: 31,
+            mask: 0xFFFF_FFFF,
+        },
+        PtxStmt::ShflSyncDownB32 {
+            dst: "%r7",
+            src: "%r5",
+            offset: 16,
+            clamp: 31,
+            mask: 0xFFFF_FFFF,
+        },
+        PtxStmt::MovB64Pack {
+            dst: "%acc2",
+            lo: "%r6",
+            hi: "%r7",
+        },
+        PtxStmt::AddS64 {
+            dst: "%acc0",
+            a: "%acc0",
+            b: "%acc2",
+        },
+        PtxStmt::MovB64Unpack {
+            lo: "%r4",
+            hi: "%r5",
+            src: "%acc0",
+        },
+        PtxStmt::ShflSyncDownB32 {
+            dst: "%r6",
+            src: "%r4",
+            offset: 8,
+            clamp: 31,
+            mask: 0xFFFF_FFFF,
+        },
+        PtxStmt::ShflSyncDownB32 {
+            dst: "%r7",
+            src: "%r5",
+            offset: 8,
+            clamp: 31,
+            mask: 0xFFFF_FFFF,
+        },
+        PtxStmt::MovB64Pack {
+            dst: "%acc2",
+            lo: "%r6",
+            hi: "%r7",
+        },
+        PtxStmt::AddS64 {
+            dst: "%acc0",
+            a: "%acc0",
+            b: "%acc2",
+        },
+        PtxStmt::MovB64Unpack {
+            lo: "%r4",
+            hi: "%r5",
+            src: "%acc0",
+        },
+        PtxStmt::ShflSyncDownB32 {
+            dst: "%r6",
+            src: "%r4",
+            offset: 4,
+            clamp: 31,
+            mask: 0xFFFF_FFFF,
+        },
+        PtxStmt::ShflSyncDownB32 {
+            dst: "%r7",
+            src: "%r5",
+            offset: 4,
+            clamp: 31,
+            mask: 0xFFFF_FFFF,
+        },
+        PtxStmt::MovB64Pack {
+            dst: "%acc2",
+            lo: "%r6",
+            hi: "%r7",
+        },
+        PtxStmt::AddS64 {
+            dst: "%acc0",
+            a: "%acc0",
+            b: "%acc2",
+        },
+        PtxStmt::MovB64Unpack {
+            lo: "%r4",
+            hi: "%r5",
+            src: "%acc0",
+        },
+        PtxStmt::ShflSyncDownB32 {
+            dst: "%r6",
+            src: "%r4",
+            offset: 2,
+            clamp: 31,
+            mask: 0xFFFF_FFFF,
+        },
+        PtxStmt::ShflSyncDownB32 {
+            dst: "%r7",
+            src: "%r5",
+            offset: 2,
+            clamp: 31,
+            mask: 0xFFFF_FFFF,
+        },
+        PtxStmt::MovB64Pack {
+            dst: "%acc2",
+            lo: "%r6",
+            hi: "%r7",
+        },
+        PtxStmt::AddS64 {
+            dst: "%acc0",
+            a: "%acc0",
+            b: "%acc2",
+        },
+        PtxStmt::MovB64Unpack {
+            lo: "%r4",
+            hi: "%r5",
+            src: "%acc0",
+        },
+        PtxStmt::ShflSyncDownB32 {
+            dst: "%r6",
+            src: "%r4",
+            offset: 1,
+            clamp: 31,
+            mask: 0xFFFF_FFFF,
+        },
+        PtxStmt::ShflSyncDownB32 {
+            dst: "%r7",
+            src: "%r5",
+            offset: 1,
+            clamp: 31,
+            mask: 0xFFFF_FFFF,
+        },
+        PtxStmt::MovB64Pack {
+            dst: "%acc2",
+            lo: "%r6",
+            hi: "%r7",
+        },
+        PtxStmt::AddS64 {
+            dst: "%acc0",
+            a: "%acc0",
+            b: "%acc2",
+        },
         // Lane 0 writes the warp sum to *out
-        PtxStmt::MovReg { ty: "u32", dst: "%r8", src: "%tid.x" },
-        PtxStmt::MovImm { ty: "u32", dst: "%r9", imm: 0 },
-        PtxStmt::SetpEqU32 { pred: "%p2", lhs: "%r8", rhs: "%r9" },
-        PtxStmt::PredBra { pred: "%p2", label: "$L_STORE" },
+        PtxStmt::MovReg {
+            ty: "u32",
+            dst: "%r8",
+            src: "%tid.x",
+        },
+        PtxStmt::MovImm {
+            ty: "u32",
+            dst: "%r9",
+            imm: 0,
+        },
+        PtxStmt::SetpEqU32 {
+            pred: "%p2",
+            lhs: "%r8",
+            rhs: "%r9",
+        },
+        PtxStmt::PredBra {
+            pred: "%p2",
+            label: "$L_STORE",
+        },
         PtxStmt::Bra { label: "$L_DONE" },
         PtxStmt::Label("$L_STORE"),
-        PtxStmt::StGlobalS64 { addr: "%rd3", val: "%acc0" },
+        PtxStmt::StGlobalS64 {
+            addr: "%rd3",
+            val: "%acc0",
+        },
         PtxStmt::Label("$L_DONE"),
         PtxStmt::Ret,
     ];
@@ -2246,8 +2577,13 @@ const SPV_OP_RETURN: u16 = 253;
 /// Closed typed SPIR-V 1.5 instruction enum (ZERO raw unvalidated word blobs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpirvInst {
-    OpCapability { capability: u32 },
-    OpMemoryModel { addressing: u32, memory: u32 },
+    OpCapability {
+        capability: u32,
+    },
+    OpMemoryModel {
+        addressing: u32,
+        memory: u32,
+    },
     OpEntryPoint {
         exec_model: u32,
         entry_id: u32,
@@ -2270,8 +2606,12 @@ pub enum SpirvInst {
         decoration: u32,
         literals: Vec<u32>,
     },
-    OpTypeVoid { result_id: u32 },
-    OpTypeBool { result_id: u32 },
+    OpTypeVoid {
+        result_id: u32,
+    },
+    OpTypeBool {
+        result_id: u32,
+    },
     OpTypeInt {
         result_id: u32,
         width: u32,
@@ -2321,8 +2661,12 @@ pub enum SpirvInst {
         control: u32,
         fn_type: u32,
     },
-    OpLabel { result_id: u32 },
-    OpBranch { target_label: u32 },
+    OpLabel {
+        result_id: u32,
+    },
+    OpBranch {
+        target_label: u32,
+    },
     OpLoopMerge {
         merge_block: u32,
         continue_target: u32,
@@ -2367,15 +2711,51 @@ pub enum SpirvInst {
         lhs: u32,
         rhs: u32,
     },
-    OpStore { pointer: u32, object: u32 },
+    OpStore {
+        pointer: u32,
+        object: u32,
+    },
     OpReturn,
     OpFunctionEnd,
 }
 
-fn push_spv_inst(out: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
+pub(crate) fn push_spv_inst(out: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
     let word_count = (1 + operands.len()) as u32;
     out.push((word_count << 16) | u32::from(opcode));
     out.extend_from_slice(operands);
+}
+
+pub(crate) fn push_spv_phi(
+    out: &mut Vec<u32>,
+    opcode: u16,
+    result_type: u32,
+    result_id: u32,
+    pairs: &[(u32, u32)],
+) {
+    let mut ops = Vec::with_capacity(2 + pairs.len() * 2);
+    ops.push(result_type);
+    ops.push(result_id);
+    for &(val, blk) in pairs {
+        ops.push(val);
+        ops.push(blk);
+    }
+    push_spv_inst(out, opcode, &ops);
+}
+
+pub(crate) fn push_spv_access_chain(
+    out: &mut Vec<u32>,
+    opcode: u16,
+    result_type: u32,
+    result_id: u32,
+    base: u32,
+    indexes: &[u32],
+) {
+    let mut ops = Vec::with_capacity(3 + indexes.len());
+    ops.push(result_type);
+    ops.push(result_id);
+    ops.push(base);
+    ops.extend_from_slice(indexes);
+    push_spv_inst(out, opcode, &ops);
 }
 
 fn encode_spv_string_words(s: &str) -> Vec<u32> {
@@ -2535,20 +2915,17 @@ impl SpirvInst {
                 result_type,
                 result_id,
                 pairs,
-            } => {
-                let mut ops = vec![*result_type, *result_id];
-                for &(val, blk) in pairs {
-                    ops.push(val);
-                    ops.push(blk);
-                }
-                push_spv_inst(out, SPV_OP_PHI, &ops);
-            }
+            } => push_spv_phi(out, SPV_OP_PHI, *result_type, *result_id, pairs),
             Self::OpULessThan {
                 result_type,
                 result_id,
                 lhs,
                 rhs,
-            } => push_spv_inst(out, SPV_OP_ULESS_THAN, &[*result_type, *result_id, *lhs, *rhs]),
+            } => push_spv_inst(
+                out,
+                SPV_OP_ULESS_THAN,
+                &[*result_type, *result_id, *lhs, *rhs],
+            ),
             Self::OpBranchConditional {
                 condition,
                 true_label,
@@ -2563,11 +2940,14 @@ impl SpirvInst {
                 result_id,
                 base,
                 indexes,
-            } => {
-                let mut ops = vec![*result_type, *result_id, *base];
-                ops.extend_from_slice(indexes);
-                push_spv_inst(out, SPV_OP_ACCESS_CHAIN, &ops);
-            }
+            } => push_spv_access_chain(
+                out,
+                SPV_OP_ACCESS_CHAIN,
+                *result_type,
+                *result_id,
+                *base,
+                indexes,
+            ),
             Self::OpLoad {
                 result_type,
                 result_id,
@@ -2692,8 +3072,12 @@ pub fn emit_spirv15_int8_dot_module() -> Result<SpirvModuleArtifact, TensorKerne
 
     let insts = vec![
         // Section 1: Capabilities
-        SpirvInst::OpCapability { capability: CAP_SHADER },
-        SpirvInst::OpCapability { capability: CAP_INT64 },
+        SpirvInst::OpCapability {
+            capability: CAP_SHADER,
+        },
+        SpirvInst::OpCapability {
+            capability: CAP_INT64,
+        },
         // Section 2: MemoryModel
         SpirvInst::OpMemoryModel {
             addressing: ADDR_LOGICAL,
@@ -2892,7 +3276,9 @@ pub fn emit_spirv15_int8_dot_module() -> Result<SpirvModuleArtifact, TensorKerne
             control: 0,
             fn_type: ID_FN_TYPE,
         },
-        SpirvInst::OpLabel { result_id: ID_LBL_ENTRY },
+        SpirvInst::OpLabel {
+            result_id: ID_LBL_ENTRY,
+        },
         SpirvInst::OpAccessChain {
             result_type: ID_PTR_SB_U32,
             result_id: ID_PTR_LEN,
@@ -2904,8 +3290,12 @@ pub fn emit_spirv15_int8_dot_module() -> Result<SpirvModuleArtifact, TensorKerne
             result_id: ID_LEN,
             pointer: ID_PTR_LEN,
         },
-        SpirvInst::OpBranch { target_label: ID_LBL_HDR },
-        SpirvInst::OpLabel { result_id: ID_LBL_HDR },
+        SpirvInst::OpBranch {
+            target_label: ID_LBL_HDR,
+        },
+        SpirvInst::OpLabel {
+            result_id: ID_LBL_HDR,
+        },
         SpirvInst::OpPhi {
             result_type: ID_U32,
             result_id: ID_PHI_IDX,
@@ -2932,7 +3322,9 @@ pub fn emit_spirv15_int8_dot_module() -> Result<SpirvModuleArtifact, TensorKerne
             true_label: ID_LBL_BODY,
             false_label: ID_LBL_MERGE,
         },
-        SpirvInst::OpLabel { result_id: ID_LBL_BODY },
+        SpirvInst::OpLabel {
+            result_id: ID_LBL_BODY,
+        },
         SpirvInst::OpAccessChain {
             result_type: ID_PTR_SB_I64,
             result_id: ID_PTR_A_I,
@@ -2967,16 +3359,24 @@ pub fn emit_spirv15_int8_dot_module() -> Result<SpirvModuleArtifact, TensorKerne
             lhs: ID_PHI_ACC,
             rhs: ID_PROD,
         },
-        SpirvInst::OpBranch { target_label: ID_LBL_CONT },
-        SpirvInst::OpLabel { result_id: ID_LBL_CONT },
+        SpirvInst::OpBranch {
+            target_label: ID_LBL_CONT,
+        },
+        SpirvInst::OpLabel {
+            result_id: ID_LBL_CONT,
+        },
         SpirvInst::OpIAdd {
             result_type: ID_U32,
             result_id: ID_IDX_NEXT,
             lhs: ID_PHI_IDX,
             rhs: ID_CONST_U32_1,
         },
-        SpirvInst::OpBranch { target_label: ID_LBL_HDR },
-        SpirvInst::OpLabel { result_id: ID_LBL_MERGE },
+        SpirvInst::OpBranch {
+            target_label: ID_LBL_HDR,
+        },
+        SpirvInst::OpLabel {
+            result_id: ID_LBL_MERGE,
+        },
         SpirvInst::OpAccessChain {
             result_type: ID_PTR_SB_I64,
             result_id: ID_PTR_OUT_0,
@@ -3002,33 +3402,101 @@ pub fn emit_spirv15_int8_dot_module() -> Result<SpirvModuleArtifact, TensorKerne
         inst.encode_words(&mut words);
     }
 
+    let binary_bytes = spirv_words_to_le_bytes(&words);
+    let report = validate_spirv15_binary(&binary_bytes)?;
+    check_spirv_decoded_inst_count(report.instruction_count, insts.len())?;
+    Ok(build_spirv15_module_artifact(
+        "noble_int8_dot",
+        ID_BOUND,
+        words.len(),
+        insts.len(),
+        binary_bytes,
+    ))
+}
+
+pub(crate) fn spirv_words_to_le_bytes(words: &[u32]) -> Vec<u8> {
     let mut binary_bytes = Vec::with_capacity(words.len() * 4);
-    for w in &words {
+    for w in words {
         binary_bytes.extend_from_slice(&w.to_le_bytes());
     }
+    binary_bytes
+}
 
-    let report = validate_spirv15_binary(&binary_bytes)?;
-    if report.instruction_count != insts.len() {
+pub(crate) fn encode_spirv15_module_bytes<T>(
+    generator_magic: u32,
+    id_bound: u32,
+    insts: &[T],
+    words_per_inst_hint: usize,
+    mut encode_inst: impl FnMut(&T, &mut Vec<u32>),
+) -> (usize, Vec<u8>) {
+    let mut words = Vec::with_capacity(5 + insts.len() * words_per_inst_hint);
+    words.push(SPIRV_MAGIC_NUMBER);
+    words.push(SPIRV_VERSION_1_5);
+    words.push(generator_magic);
+    words.push(id_bound);
+    words.push(0); // schema
+    for inst in insts {
+        encode_inst(inst, &mut words);
+    }
+    let word_count = words.len();
+    (word_count, spirv_words_to_le_bytes(&words))
+}
+
+pub(crate) fn check_spirv_decoded_inst_count(
+    decoded: usize,
+    emitted: usize,
+) -> Result<(), TensorKernelError> {
+    if decoded != emitted {
         return Err(TensorKernelError::SpirvValidation(format!(
-            "decoded instruction count {} != emitted {}",
-            report.instruction_count,
-            insts.len()
+            "decoded instruction count {decoded} != emitted {emitted}"
         )));
     }
+    Ok(())
+}
 
+pub(crate) fn build_spirv15_module_artifact(
+    entry_name: &str,
+    id_bound: u32,
+    word_count: usize,
+    instruction_count: usize,
+    binary_bytes: Vec<u8>,
+) -> SpirvModuleArtifact {
     let spirv_blake3 = blake3::hash(&binary_bytes).to_hex().to_string();
-    Ok(SpirvModuleArtifact {
-        entry_name: "noble_int8_dot".to_string(),
+    SpirvModuleArtifact {
+        entry_name: entry_name.to_string(),
         spirv_version_word: SPIRV_VERSION_1_5,
-        id_bound: ID_BOUND,
+        id_bound,
         verification_tier: VerificationTier::T3AccelIr,
         residual_assumptions: vec![ResidualAssumption::VulkanSpirvDriverCompiler],
         execution_admitted: false,
-        word_count: words.len(),
-        instruction_count: insts.len(),
+        word_count,
+        instruction_count,
         binary_bytes,
         spirv_blake3,
-    })
+    }
+}
+
+pub(crate) fn validate_spirv_result_id(
+    defined_ids: &mut BTreeSet<u32>,
+    res_id: u32,
+    id_bound: u32,
+    pos: Option<usize>,
+) -> Result<(), TensorKernelError> {
+    if res_id == 0 || res_id >= id_bound {
+        let msg = match pos {
+            Some(p) => format!("result ID {res_id} out of bound (1..{id_bound}) at word {p}"),
+            None => format!("SSA result ID {res_id} out of bound 1..{id_bound}"),
+        };
+        return Err(TensorKernelError::SpirvValidation(msg));
+    }
+    if !defined_ids.insert(res_id) {
+        let msg = match pos {
+            Some(p) => format!("duplicate SPIR-V SSA result ID {res_id} at word {p}"),
+            None => format!("duplicate SSA result ID {res_id}"),
+        };
+        return Err(TensorKernelError::SpirvValidation(msg));
+    }
+    Ok(())
 }
 
 /// Fail-closed structural decoder and validator for binary SPIR-V 1.5 compute modules.
@@ -3196,28 +3664,14 @@ pub fn validate_spirv15_binary(bytes: &[u8]) -> Result<SpirvValidationReport, Te
             | SPV_OP_TYPE_POINTER
             | SPV_OP_TYPE_FUNCTION
             | SPV_OP_LABEL => ops.first().copied(),
-            SPV_OP_CONSTANT
-            | SPV_OP_VARIABLE
-            | SPV_OP_FUNCTION
-            | SPV_OP_PHI
-            | SPV_OP_ULESS_THAN
-            | SPV_OP_ACCESS_CHAIN
-            | SPV_OP_LOAD
-            | SPV_OP_IMUL
-            | SPV_OP_IADD => ops.get(1).copied(),
+            SPV_OP_CONSTANT | SPV_OP_VARIABLE | SPV_OP_FUNCTION | SPV_OP_PHI
+            | SPV_OP_ULESS_THAN | SPV_OP_ACCESS_CHAIN | SPV_OP_LOAD | SPV_OP_IMUL | SPV_OP_IADD => {
+                ops.get(1).copied()
+            }
             _ => None,
         };
         if let Some(res_id) = maybe_result_id {
-            if res_id == 0 || res_id >= id_bound {
-                return Err(TensorKernelError::SpirvValidation(format!(
-                    "result ID {res_id} out of bound (1..{id_bound}) at word {pos}"
-                )));
-            }
-            if !defined_ids.insert(res_id) {
-                return Err(TensorKernelError::SpirvValidation(format!(
-                    "duplicate SPIR-V SSA result ID {res_id} at word {pos}"
-                )));
-            }
+            validate_spirv_result_id(&mut defined_ids, res_id, id_bound, Some(pos))?;
         }
 
         pos += wc;

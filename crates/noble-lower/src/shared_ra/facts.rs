@@ -476,25 +476,23 @@ impl FactEnvironment {
         // dominates EVERY reachable use (and if unused, only when defined in `BlockId::ENTRY`).
         let mut use_sites: BTreeMap<VReg, Vec<(BlockId, u32)>> = BTreeMap::new();
         let mut inst_uses = Vec::new();
+        let mut record_const_uses = |uses: &[VReg], bid: BlockId, site_idx: u32| {
+            for &u in uses {
+                if const_def_sites.contains_key(&u) {
+                    use_sites.entry(u).or_default().push((bid, site_idx));
+                }
+            }
+        };
         for &bid in &dom_map.rpo {
             let blk = &func.blocks[bid.index()];
             for (inst_idx, inst) in blk.insts.iter().enumerate() {
                 inst_uses.clear();
                 inst.uses(&mut inst_uses);
-                for &u in &inst_uses {
-                    if const_def_sites.contains_key(&u) {
-                        use_sites.entry(u).or_default().push((bid, inst_idx as u32));
-                    }
-                }
+                record_const_uses(&inst_uses, bid, inst_idx as u32);
             }
             inst_uses.clear();
             blk.terminator.uses(&mut inst_uses);
-            let term_idx = blk.insts.len() as u32;
-            for &u in &inst_uses {
-                if const_def_sites.contains_key(&u) {
-                    use_sites.entry(u).or_default().push((bid, term_idx));
-                }
-            }
+            record_const_uses(&inst_uses, bid, blk.insts.len() as u32);
         }
 
         let mut const_vregs = BTreeMap::new();
@@ -582,21 +580,18 @@ impl FactEnvironment {
             .is_some_and(|ws| ws.iter().any(|&w| w >= start_incl))
     }
 
-    fn forward_reach_avoiding(&self, start: BlockId, avoid: BlockId) -> BTreeSet<BlockId> {
+    fn reach_avoiding(
+        edges: &BTreeMap<BlockId, Vec<BlockId>>,
+        start: BlockId,
+        avoid: BlockId,
+    ) -> BTreeSet<BlockId> {
         let mut visited = BTreeSet::new();
-        let mut work = Vec::new();
-        if let Some(succs) = self.dom_map.succs.get(&start) {
-            for &s in succs {
-                if s != avoid && visited.insert(s) {
-                    work.push(s);
-                }
-            }
-        }
+        let mut work = vec![start];
         while let Some(cur) = work.pop() {
-            if let Some(succs) = self.dom_map.succs.get(&cur) {
-                for &s in succs {
-                    if s != avoid && visited.insert(s) {
-                        work.push(s);
+            if let Some(nexts) = edges.get(&cur) {
+                for &next in nexts {
+                    if next != avoid && visited.insert(next) {
+                        work.push(next);
                     }
                 }
             }
@@ -604,26 +599,51 @@ impl FactEnvironment {
         visited
     }
 
-    fn backward_reach_avoiding(&self, target: BlockId, avoid: BlockId) -> BTreeSet<BlockId> {
-        let mut visited = BTreeSet::new();
-        let mut work = Vec::new();
-        if let Some(preds) = self.dom_map.preds.get(&target) {
-            for &p in preds {
-                if p != avoid && visited.insert(p) {
-                    work.push(p);
+    fn require_sole_predecessor(
+        &self,
+        pred: BlockId,
+        succ: BlockId,
+        detail: impl FnOnce() -> String,
+    ) -> Result<(), SharedRaError> {
+        if !self.dom_map.is_sole_predecessor(pred, succ) {
+            return Err(SharedRaError::UnguardedFact { detail: detail() });
+        }
+        Ok(())
+    }
+
+    fn check_entry_backedge_mutation(
+        &self,
+        guard_block: BlockId,
+        v: VReg,
+    ) -> Result<(), SharedRaError> {
+        if guard_block == BlockId::ENTRY && !self.entry_backedge_blocks.is_empty() {
+            if let Some(writes) = self.written_in_blocks.get(&v) {
+                if writes
+                    .iter()
+                    .any(|wb| self.entry_backedge_blocks.contains(wb))
+                {
+                    return Err(SharedRaError::UnguardedFact {
+                        detail: format!(
+                            "vreg {v} is mutated on a back-edge reaching ENTRY, invalidating entry fact"
+                        ),
+                    });
                 }
             }
         }
-        while let Some(cur) = work.pop() {
-            if let Some(preds) = self.dom_map.preds.get(&cur) {
-                for &p in preds {
-                    if p != avoid && visited.insert(p) {
-                        work.push(p);
-                    }
-                }
-            }
+        Ok(())
+    }
+
+    fn check_block_param_write_at_entry(
+        &self,
+        valid_from_inst: u32,
+        v: VReg,
+        blk: BlockId,
+        detail: impl FnOnce() -> String,
+    ) -> Result<(), SharedRaError> {
+        if valid_from_inst == 0 && self.has_param_write(v, blk) {
+            return Err(SharedRaError::UnguardedFact { detail: detail() });
         }
-        visited
+        Ok(())
     }
 
     /// Add a fact after validating that its `guard_block` is reachable and its origin is consistent.
@@ -704,17 +724,12 @@ impl FactEnvironment {
                         ),
                     });
                 }
-                if !self
-                    .dom_map
-                    .is_sole_predecessor(*branch_block, fact.guard_block)
-                {
-                    return Err(SharedRaError::UnguardedFact {
-                        detail: format!(
-                            "branch target {} has multiple predecessors or is ENTRY; guard at {branch_block} does not exclusively dominate it",
-                            fact.guard_block
-                        ),
-                    });
-                }
+                self.require_sole_predecessor(*branch_block, fact.guard_block, || {
+                    format!(
+                        "branch target {} has multiple predecessors or is ENTRY; guard at {branch_block} does not exclusively dominate it",
+                        fact.guard_block
+                    )
+                })?;
             }
             GuardOrigin::LoopHeaderGuard {
                 loop_ordinal,
@@ -732,17 +747,12 @@ impl FactEnvironment {
                         ),
                     });
                 }
-                if !self
-                    .dom_map
-                    .is_sole_predecessor(*header_block, fact.guard_block)
-                {
-                    return Err(SharedRaError::UnguardedFact {
-                        detail: format!(
-                            "loop body entry {} is not exclusively dominated by header {header_block}",
-                            fact.guard_block
-                        ),
-                    });
-                }
+                self.require_sole_predecessor(*header_block, fact.guard_block, || {
+                    format!(
+                        "loop body entry {} is not exclusively dominated by header {header_block}",
+                        fact.guard_block
+                    )
+                })?;
             }
         }
         self.facts.push(fact);
@@ -795,14 +805,12 @@ impl FactEnvironment {
                 });
             }
             for v in tracked.into_iter().flatten() {
-                if fact.valid_from_inst == 0 && self.has_param_write(v, use_block) {
-                    return Err(SharedRaError::UnguardedFact {
-                        detail: format!(
-                            "vreg {v} is overwritten by block param at {use_block}, invalidating fact pinned at {}",
-                            fact.guard_block
-                        ),
-                    });
-                }
+                self.check_block_param_write_at_entry(fact.valid_from_inst, v, use_block, || {
+                    format!(
+                        "vreg {v} is overwritten by block param at {use_block}, invalidating fact pinned at {}",
+                        fact.guard_block
+                    )
+                })?;
                 if self.has_inst_write_in_range(v, use_block, fact.valid_from_inst, use_inst) {
                     return Err(SharedRaError::UnguardedFact {
                         detail: format!(
@@ -811,20 +819,7 @@ impl FactEnvironment {
                         ),
                     });
                 }
-                if fact.guard_block == BlockId::ENTRY && !self.entry_backedge_blocks.is_empty() {
-                    if let Some(writes) = self.written_in_blocks.get(&v) {
-                        if writes
-                            .iter()
-                            .any(|wb| self.entry_backedge_blocks.contains(wb))
-                        {
-                            return Err(SharedRaError::UnguardedFact {
-                                detail: format!(
-                                    "vreg {v} is mutated on a back-edge reaching ENTRY, invalidating entry fact"
-                                ),
-                            });
-                        }
-                    }
-                }
+                self.check_entry_backedge_mutation(fact.guard_block, v)?;
             }
             return Ok(());
         }
@@ -838,21 +833,24 @@ impl FactEnvironment {
             });
         }
 
-        let fwd = self.forward_reach_avoiding(fact.guard_block, fact.guard_block);
-        let bwd = self.backward_reach_avoiding(use_block, fact.guard_block);
+        let fwd = Self::reach_avoiding(&self.dom_map.succs, fact.guard_block, fact.guard_block);
+        let bwd = Self::reach_avoiding(&self.dom_map.preds, use_block, fact.guard_block);
         let use_in_inner_cycle = fwd.contains(&use_block) && bwd.contains(&use_block);
 
         for v in tracked.into_iter().flatten() {
             // 1. Any mutation inside `guard_block` itself at/after `valid_from_inst`
             //    (or its block params when pinned at entry) invalidates facts for dominated blocks.
-            if fact.valid_from_inst == 0 && self.has_param_write(v, fact.guard_block) {
-                return Err(SharedRaError::UnguardedFact {
-                    detail: format!(
+            self.check_block_param_write_at_entry(
+                fact.valid_from_inst,
+                v,
+                fact.guard_block,
+                || {
+                    format!(
                         "vreg {v} is overwritten by block param in guard block {}",
                         fact.guard_block
-                    ),
-                });
-            }
+                    )
+                },
+            )?;
             if self.has_inst_write_from(v, fact.guard_block, fact.valid_from_inst) {
                 return Err(SharedRaError::UnguardedFact {
                     detail: format!(
@@ -892,20 +890,7 @@ impl FactEnvironment {
             }
 
             // 4. Entry fact with CFG back-edge to `bb0`: reject if any block reaching `bb0` writes `v`.
-            if fact.guard_block == BlockId::ENTRY && !self.entry_backedge_blocks.is_empty() {
-                if let Some(writes) = self.written_in_blocks.get(&v) {
-                    if writes
-                        .iter()
-                        .any(|wb| self.entry_backedge_blocks.contains(wb))
-                    {
-                        return Err(SharedRaError::UnguardedFact {
-                            detail: format!(
-                                "vreg {v} is mutated on a back-edge reaching ENTRY, invalidating entry fact"
-                            ),
-                        });
-                    }
-                }
-            }
+            self.check_entry_backedge_mutation(fact.guard_block, v)?;
         }
         Ok(())
     }
@@ -1099,43 +1084,28 @@ impl FactEnvironment {
             let lhs_const = self.dominating_const_at(lhs, bid, cmp_idx as u32);
             let rhs_const = self.dominating_const_at(rhs, bid, cmp_idx as u32);
 
-            // Pin facts on `then_edge.target` ONLY if `bid` is its sole predecessor (and != ENTRY).
-            if self.dom_map.is_sole_predecessor(bid, then_edge.target) {
-                for (v, kind) in derive_branch_facts(op, lhs, rhs, true, lhs_const, rhs_const) {
-                    self.add_fact(
-                        func,
-                        PinnedFact {
-                            vreg: v,
-                            kind,
-                            origin: GuardOrigin::BranchGuard {
-                                branch_block: bid,
-                                taken_branch: true,
+            // Pin branch facts on each arm ONLY if `bid` is its sole predecessor (and != ENTRY).
+            for (guard_block, taken_branch) in [(then_edge.target, true), (else_edge.target, false)]
+            {
+                if self.dom_map.is_sole_predecessor(bid, guard_block) {
+                    for (v, kind) in
+                        derive_branch_facts(op, lhs, rhs, taken_branch, lhs_const, rhs_const)
+                    {
+                        self.add_fact(
+                            func,
+                            PinnedFact {
+                                vreg: v,
+                                kind,
+                                origin: GuardOrigin::BranchGuard {
+                                    branch_block: bid,
+                                    taken_branch,
+                                },
+                                guard_block,
+                                valid_from_inst: 0,
                             },
-                            guard_block: then_edge.target,
-                            valid_from_inst: 0,
-                        },
-                    )?;
-                    added += 1;
-                }
-            }
-
-            // Pin negated facts on `else_edge.target` ONLY if `bid` is its sole predecessor (and != ENTRY).
-            if self.dom_map.is_sole_predecessor(bid, else_edge.target) {
-                for (v, kind) in derive_branch_facts(op, lhs, rhs, false, lhs_const, rhs_const) {
-                    self.add_fact(
-                        func,
-                        PinnedFact {
-                            vreg: v,
-                            kind,
-                            origin: GuardOrigin::BranchGuard {
-                                branch_block: bid,
-                                taken_branch: false,
-                            },
-                            guard_block: else_edge.target,
-                            valid_from_inst: 0,
-                        },
-                    )?;
-                    added += 1;
+                        )?;
+                        added += 1;
+                    }
                 }
             }
         }
@@ -1154,62 +1124,21 @@ fn derive_branch_facts(
 ) -> Vec<(VReg, PinnedFactKind)> {
     let mut out = Vec::new();
     match (op, taken) {
-        (MirBinOp::Ult, true) => {
-            out.push((
-                lhs,
-                PinnedFactKind::UpperBoundVar {
-                    limit: rhs,
-                    strict: true,
-                },
-            ));
+        (MirBinOp::Ult | MirBinOp::Ule, true) => {
+            let strict = matches!(op, MirBinOp::Ult);
+            out.push((lhs, PinnedFactKind::UpperBoundVar { limit: rhs, strict }));
             if let Some(c) = rhs_const {
-                if c > 0 {
-                    out.push((lhs, PinnedFactKind::Range { lo: 0, hi: c - 1 }));
+                if let Some(hi) = if strict { c.checked_sub(1) } else { Some(c) } {
+                    out.push((lhs, PinnedFactKind::Range { lo: 0, hi }));
                 }
             }
         }
-        (MirBinOp::Ule, true) => {
-            out.push((
-                lhs,
-                PinnedFactKind::UpperBoundVar {
-                    limit: rhs,
-                    strict: false,
-                },
-            ));
+        (MirBinOp::Ult | MirBinOp::Ule, false) => {
+            // !(lhs < rhs) => rhs <= lhs; !(lhs <= rhs) => rhs < lhs
+            let strict = matches!(op, MirBinOp::Ule);
+            out.push((rhs, PinnedFactKind::UpperBoundVar { limit: lhs, strict }));
             if let Some(c) = rhs_const {
-                out.push((lhs, PinnedFactKind::Range { lo: 0, hi: c }));
-            }
-        }
-        (MirBinOp::Ult, false) => {
-            // !(lhs < rhs) => rhs <= lhs
-            out.push((
-                rhs,
-                PinnedFactKind::UpperBoundVar {
-                    limit: lhs,
-                    strict: false,
-                },
-            ));
-            if let Some(c) = rhs_const {
-                out.push((
-                    lhs,
-                    PinnedFactKind::Range {
-                        lo: c,
-                        hi: u64::MAX,
-                    },
-                ));
-            }
-        }
-        (MirBinOp::Ule, false) => {
-            // !(lhs <= rhs) => rhs < lhs
-            out.push((
-                rhs,
-                PinnedFactKind::UpperBoundVar {
-                    limit: lhs,
-                    strict: true,
-                },
-            ));
-            if let Some(c) = rhs_const {
-                if let Some(lo) = c.checked_add(1) {
+                if let Some(lo) = if strict { c.checked_add(1) } else { Some(c) } {
                     out.push((lhs, PinnedFactKind::Range { lo, hi: u64::MAX }));
                 }
             }
@@ -1361,19 +1290,15 @@ fn collect_canon_pred_facts_bounded(
                 }
             }
             // `#0 < var` / `#0 <= var`
-            (CanonCmpOp::Lt, CanonRefineExpr::DeBruijn(0), CanonRefineExpr::Var(name)) => {
+            (
+                CanonCmpOp::Lt | CanonCmpOp::Le,
+                CanonRefineExpr::DeBruijn(0),
+                CanonRefineExpr::Var(name),
+            ) => {
                 if let Some(&lim) = named_vregs.get(name) {
                     out.push(PinnedFactKind::UpperBoundVar {
                         limit: lim,
-                        strict: true,
-                    });
-                }
-            }
-            (CanonCmpOp::Le, CanonRefineExpr::DeBruijn(0), CanonRefineExpr::Var(name)) => {
-                if let Some(&lim) = named_vregs.get(name) {
-                    out.push(PinnedFactKind::UpperBoundVar {
-                        limit: lim,
-                        strict: false,
+                        strict: matches!(op, CanonCmpOp::Lt),
                     });
                 }
             }
@@ -1498,50 +1423,29 @@ fn decide_comparison<'a>(
 ) -> Option<(bool, &'a PinnedFact)> {
     // Direct relational checks first.
     match op {
-        MirBinOp::Ult => {
-            if let Some(f) = prove_upper_bound(env, lhs, rhs, false, blk, inst) {
+        MirBinOp::Ult | MirBinOp::Ule => {
+            let inclusive = matches!(op, MirBinOp::Ule);
+            if let Some(f) = prove_upper_bound(env, lhs, rhs, inclusive, blk, inst) {
                 return Some((true, f));
             }
-            if let Some(f) = prove_upper_bound(env, rhs, lhs, true, blk, inst) {
-                // rhs <= lhs => !(lhs < rhs)
+            if let Some(f) = prove_upper_bound(env, rhs, lhs, !inclusive, blk, inst) {
+                // rhs <= lhs => !(lhs < rhs); rhs < lhs => !(lhs <= rhs)
                 return Some((false, f));
             }
         }
-        MirBinOp::Ule => {
-            if let Some(f) = prove_upper_bound(env, lhs, rhs, true, blk, inst) {
-                return Some((true, f));
-            }
-            if let Some(f) = prove_upper_bound(env, rhs, lhs, false, blk, inst) {
-                // rhs < lhs => !(lhs <= rhs)
-                return Some((false, f));
-            }
-        }
-        MirBinOp::Ne => {
+        MirBinOp::Ne | MirBinOp::Eq => {
+            let is_ne = matches!(op, MirBinOp::Ne);
             let (l_lo, l_hi, lw) = tight_range_for(env, lhs, blk, inst);
             let (r_lo, r_hi, rw) = tight_range_for(env, rhs, blk, inst);
-            if l_hi < r_lo || r_hi < l_lo {
-                if let Some(w) = lw.or(rw) {
-                    return Some((true, w));
-                }
-            }
-            if l_lo == l_hi && r_lo == r_hi && l_lo == r_lo {
-                if let Some(w) = lw.or(rw) {
-                    return Some((false, w));
-                }
-            }
-        }
-        MirBinOp::Eq => {
-            let (l_lo, l_hi, lw) = tight_range_for(env, lhs, blk, inst);
-            let (r_lo, r_hi, rw) = tight_range_for(env, rhs, blk, inst);
-            if l_hi < r_lo || r_hi < l_lo {
-                if let Some(w) = lw.or(rw) {
-                    return Some((false, w));
-                }
-            }
-            if l_lo == l_hi && r_lo == r_hi && l_lo == r_lo {
-                if let Some(w) = lw.or(rw) {
-                    return Some((true, w));
-                }
+            let decided = if l_hi < r_lo || r_hi < l_lo {
+                Some(is_ne)
+            } else if l_lo == l_hi && r_lo == r_hi && l_lo == r_lo {
+                Some(!is_ne)
+            } else {
+                None
+            };
+            if let (Some(val), Some(w)) = (decided, lw.or(rw)) {
+                return Some((val, w));
             }
         }
         _ => {}

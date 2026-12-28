@@ -2271,22 +2271,25 @@ pub fn ident_sites<'a>(text: &'a str, ident: &str) -> Vec<Option<&'a str>> {
     out
 }
 
-/// Index of the `)` closing the `(` at `open`.
-fn matching_paren(text: &str, open: usize) -> Option<usize> {
+/// Index of the `close_b` closing the `open_b` at `open`.
+fn matching_delim(text: &str, open: usize, open_b: u8, close_b: u8) -> Option<usize> {
     let mut depth = 0usize;
     for (i, b) in text[open..].bytes().enumerate() {
-        match b {
-            b'(' => depth += 1,
-            b')' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(open + i);
-                }
+        if b == open_b {
+            depth += 1;
+        } else if b == close_b {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(open + i);
             }
-            _ => {}
         }
     }
     None
+}
+
+/// Index of the `)` closing the `(` at `open`.
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    matching_delim(text, open, b'(', b')')
 }
 
 /// Every non-declaration `mprotect(...)` site in `text` whose argument list contains `PROT_EXEC`
@@ -2341,58 +2344,42 @@ fn matching_brace(text: &str, open: usize) -> Option<usize> {
 
 /// [`matching_brace`] over text whose literals are already blanked.
 fn matching_brace_in(structure: &str, open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, b) in structure[open..].bytes().enumerate() {
-        match b {
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(open + i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    matching_delim(structure, open, b'{', b'}')
+}
+
+/// Whether `bytes[idx..idx + len]` sits on identifier word boundaries.
+fn is_whole_word_at(bytes: &[u8], idx: usize, len: usize) -> bool {
+    let end = idx + len;
+    (idx == 0 || !is_ident_byte(bytes[idx - 1]))
+        && (end == bytes.len() || !is_ident_byte(bytes[end]))
+}
+
+/// First whole-word byte offset of `needle` in `text`.
+fn find_whole_word(text: &str, needle: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    text.match_indices(needle)
+        .find_map(|(idx, _)| is_whole_word_at(bytes, idx, needle.len()).then_some(idx))
 }
 
 /// Whether `text` contains `ident` as a whole identifier.
 fn contains_ident(text: &str, ident: &str) -> bool {
-    let bytes = text.as_bytes();
-    text.match_indices(ident).any(|(idx, _)| {
-        let end = idx + ident.len();
-        (idx == 0 || !is_ident_byte(bytes[idx - 1]))
-            && (end == bytes.len() || !is_ident_byte(bytes[end]))
-    })
+    find_whole_word(text, ident).is_some()
 }
 
 /// Whether `ident` is followed by `as <name>` anywhere (an import rename).
 fn renamed_on_import(text: &str, ident: &str) -> bool {
     let bytes = text.as_bytes();
     text.match_indices(ident).any(|(idx, _)| {
-        let end = idx + ident.len();
-        let whole = (idx == 0 || !is_ident_byte(bytes[idx - 1]))
-            && (end == bytes.len() || !is_ident_byte(bytes[end]));
-        let rest = text[end..].trim_start();
-        whole && rest.starts_with("as") && rest[2..].starts_with(|c: char| c.is_whitespace())
+        let rest = text[idx + ident.len()..].trim_start();
+        is_whole_word_at(bytes, idx, ident.len())
+            && rest.starts_with("as")
+            && rest[2..].starts_with(|c: char| c.is_whitespace())
     })
 }
 
 /// Text of an item: a function up to its body, a struct including its body.
 pub fn item_text<'a>(text: &'a str, item: &str) -> Option<&'a str> {
-    let bytes = text.as_bytes();
-    let mut from = 0usize;
-    let start = loop {
-        let idx = from + text[from..].find(item)?;
-        let end = idx + item.len();
-        from = end;
-        let prev_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
-        let next_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-        if prev_ok && next_ok {
-            break idx;
-        }
-    };
+    let start = find_whole_word(text, item)?;
     let open = start + text[start..].find('{')?;
     if !item.contains("struct ") {
         return Some(&text[start..open]);
@@ -2441,18 +2428,7 @@ pub fn impl_bodies_for<'a>(text: &'a str, ty: &str) -> Vec<&'a str> {
 /// (doc comments skipped), or `None` when the item is absent.
 pub fn item_attributes(src: &str, item: &str) -> Option<Vec<String>> {
     let code = mask_rust_bytes(src, &rust_byte_classes(src), ByteClass::Comment);
-    let bytes = code.as_bytes();
-    let mut from = 0usize;
-    let start = loop {
-        let idx = from + code[from..].find(item)?;
-        let end = idx + item.len();
-        from = end;
-        let prev_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
-        let next_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-        if prev_ok && next_ok {
-            break idx;
-        }
-    };
+    let start = find_whole_word(&code, item)?;
     let line_start = src[..start].rfind('\n').map_or(0, |p| p + 1);
     let mut attrs = Vec::new();
     for line in src[..line_start].lines().rev() {
