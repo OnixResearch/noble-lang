@@ -30,21 +30,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use noble_ssa::ir::blake3_domain;
-use noble_pcc::pcc_elf::{extract_elf_symbol_text, PccElfError, PCC_TEXT_DOMAIN};
-use crate::pcc_mem::{
-    read_mem_pcc_note_from_elf, validate_mem_proof_note_carrier, NoblePccMemProofNote,
-    PCC_MEM_PROOF_SCHEMA_V3,
-};
 use crate::avx2_emit::{emit_resp_index_avx512_text, package_pic_text_as_elf64_so};
 use crate::emit_kernels::{
     emit_bytes_eq_avx512_text, emit_fnv1a_text, emit_rfc1071_cksum_text, Fnv1aParams,
     FNV1A_STD_OFFSET_BASIS, FNV1A_STD_PRIME,
 };
+use crate::pcc_mem::{
+    read_mem_pcc_note_from_elf, validate_mem_proof_note_carrier, NoblePccMemProofNote,
+    PCC_MEM_PROOF_SCHEMA_V3,
+};
 use crate::store_world_emit::compile_store_world_ssa_with_sw_store;
 use crate::store_world_regalloc::compile_store_world_regalloc;
-use noble_ssa::nssa_call_ir::CalleeRegistry;
-use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
 use crate::unikernel_blk::{NOBLE_BLK_C, NOBLE_BLK_H};
 use crate::unikernel_mesh::{NOBLE_MESH_C, NOBLE_MESH_H};
 use crate::unikernel_net::{UNIKERNEL_NET_C, UNIKERNEL_NET_H};
@@ -54,11 +50,13 @@ use crate::x86_typed::{
     AluOp, BranchRelaxPolicy, CondCode, DispKind, Gpr, LapInst, MemWidth, RegAllocInst, SibScale,
     SubWidth, SuperoptTypedInst, TypedAsmProgram,
 };
+use noble_pcc::pcc_elf::{extract_elf_symbol_text, PccElfError, PCC_TEXT_DOMAIN};
+use noble_ssa::ir::blake3_domain;
+use noble_ssa::nssa_call_ir::CalleeRegistry;
+use noble_ssa::nssa_store_world_ir::parse_store_world_ssa;
 
-pub const DEFAULT_CLANG_BIN: &str =
-    "clang";
-pub const DEFAULT_LLD_BIN: &str =
-    "ld.lld";
+pub const DEFAULT_CLANG_BIN: &str = "clang";
+pub const DEFAULT_LLD_BIN: &str = "ld.lld";
 
 /// Single compile-time C optimization flag shared unconditionally across ALL unikernel
 /// kernel modes (2/4/6/7-kernel) so mode-conditional optimizer divergence is impossible
@@ -79,15 +77,18 @@ pub const DEFAULT_RESP_CMD_ROUTER_FN: &str = "resp_cmd_router";
 pub const DEFAULT_GUEST_IP: [u8; 4] = [10, 0, 2, 15];
 pub const DEFAULT_GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 
-/// Emits the exact 119-byte standalone PIC x86_64 machine bytes proved in
-/// `verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean` (`virtio_rx_consume_validate_sound`)
-/// via LAP typed instructions.
-pub fn emit_virtio_rx_consume_text() -> Vec<u8> {
+#[derive(Clone, Copy)]
+enum VirtioUsedRingConsumeKind {
+    RxConsume,
+    TxReclaim,
+}
+
+fn emit_virtio_used_ring_consume_text(kind: VirtioUsedRingConsumeKind) -> Vec<u8> {
     let mut asm = TypedAsmProgram::<LapInst>::new();
     let ret_zero = asm.new_label();
     let ret_neg1 = asm.new_label();
     let ret_neg2 = asm.new_label();
-    let ret_neg3 = asm.new_label();
+    let ret_neg3 = matches!(kind, VirtioUsedRingConsumeKind::RxConsume).then(|| asm.new_label());
 
     asm.push(LapInst::base(RegAllocInst::LoadMemDisp {
         width: MemWidth::U16,
@@ -124,14 +125,16 @@ pub fn emit_virtio_rx_consume_text() -> Vec<u8> {
         scale: SibScale::Scale8,
         disp: DispKind::Disp8(4),
     });
-    asm.push(LapInst::LoadMemIdxScaledDisp {
-        width: MemWidth::U32,
-        dst: Gpr::R11,
-        base: Gpr::Rdi,
-        idx: Gpr::R9,
-        scale: SibScale::Scale8,
-        disp: DispKind::Disp8(8),
-    });
+    if matches!(kind, VirtioUsedRingConsumeKind::RxConsume) {
+        asm.push(LapInst::LoadMemIdxScaledDisp {
+            width: MemWidth::U32,
+            dst: Gpr::R11,
+            base: Gpr::Rdi,
+            idx: Gpr::R9,
+            scale: SibScale::Scale8,
+            disp: DispKind::Disp8(8),
+        });
+    }
     asm.push(LapInst::Cmp32RI32 {
         lhs: Gpr::R10,
         imm32: 256,
@@ -148,11 +151,13 @@ pub fn emit_virtio_rx_consume_text() -> Vec<u8> {
         imm8: 1,
     });
     asm.jcc(CondCode::Ne, ret_neg2);
-    asm.push(LapInst::base(RegAllocInst::CmpRR {
-        lhs: Gpr::R11,
-        rhs: Gpr::Rcx,
-    }));
-    asm.jcc(CondCode::Sgt, ret_neg3);
+    if let Some(neg3_lbl) = ret_neg3 {
+        asm.push(LapInst::base(RegAllocInst::CmpRR {
+            lhs: Gpr::R11,
+            rhs: Gpr::Rcx,
+        }));
+        asm.jcc(CondCode::Sgt, neg3_lbl);
+    }
     asm.push(LapInst::StoreMemIdxImm8 {
         base: Gpr::Rsi,
         idx: Gpr::R10,
@@ -170,18 +175,30 @@ pub fn emit_virtio_rx_consume_text() -> Vec<u8> {
         disp: DispKind::Zero,
         src: Gpr::R8,
     }));
-    asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
-        width: MemWidth::U64,
-        base: Gpr::Rdx,
-        disp: DispKind::Disp8(8),
-        src: Gpr::R10,
-    }));
-    asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
-        width: MemWidth::U64,
-        base: Gpr::Rdx,
-        disp: DispKind::Disp8(16),
-        src: Gpr::R11,
-    }));
+    match kind {
+        VirtioUsedRingConsumeKind::RxConsume => {
+            asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
+                width: MemWidth::U64,
+                base: Gpr::Rdx,
+                disp: DispKind::Disp8(8),
+                src: Gpr::R10,
+            }));
+            asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
+                width: MemWidth::U64,
+                base: Gpr::Rdx,
+                disp: DispKind::Disp8(16),
+                src: Gpr::R11,
+            }));
+        }
+        VirtioUsedRingConsumeKind::TxReclaim => {
+            asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
+                width: MemWidth::U64,
+                base: Gpr::Rcx,
+                disp: DispKind::Zero,
+                src: Gpr::R10,
+            }));
+        }
+    }
     asm.push(LapInst::base(RegAllocInst::MovImm32Z {
         dst: Gpr::Rax,
         imm: 1,
@@ -206,19 +223,32 @@ pub fn emit_virtio_rx_consume_text() -> Vec<u8> {
     }));
     asm.push(LapInst::base(RegAllocInst::Ret));
 
-    asm.bind_label(ret_neg3);
-    asm.push(LapInst::base(RegAllocInst::MovImm32S {
-        dst: Gpr::Rax,
-        imm: -3,
-    }));
-    asm.push(LapInst::base(RegAllocInst::Ret));
+    if let Some(neg3_lbl) = ret_neg3 {
+        asm.bind_label(neg3_lbl);
+        asm.push(LapInst::base(RegAllocInst::MovImm32S {
+            dst: Gpr::Rax,
+            imm: -3,
+        }));
+        asm.push(LapInst::base(RegAllocInst::Ret));
+    }
 
+    let (expect_msg, expected_len) = match kind {
+        VirtioUsedRingConsumeKind::RxConsume => ("virtio_rx_consume LAP program must encode", 119),
+        VirtioUsedRingConsumeKind::TxReclaim => ("virtio_tx_reclaim LAP program must encode", 96),
+    };
     let out = asm
         .encode_leaf(BranchRelaxPolicy::RelaxShort)
-        .expect("virtio_rx_consume LAP program must encode")
+        .expect(expect_msg)
         .bytes;
-    debug_assert_eq!(out.len(), 119);
+    debug_assert_eq!(out.len(), expected_len);
     out
+}
+
+/// Emits the exact 119-byte standalone PIC x86_64 machine bytes proved in
+/// `verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean` (`virtio_rx_consume_validate_sound`)
+/// via LAP typed instructions.
+pub fn emit_virtio_rx_consume_text() -> Vec<u8> {
+    emit_virtio_used_ring_consume_text(VirtioUsedRingConsumeKind::RxConsume)
 }
 
 /// Emits the exact 84-byte standalone PIC x86_64 machine bytes proved in
@@ -321,115 +351,7 @@ pub fn emit_virtio_rx_recycle_text() -> Vec<u8> {
 /// `verification/gpu-lower/proofs/X86_64VirtioTxSem.lean` (`virtio_tx_reclaim_used_sound`)
 /// via LAP typed instructions.
 pub fn emit_virtio_tx_reclaim_text() -> Vec<u8> {
-    let mut asm = TypedAsmProgram::<LapInst>::new();
-    let ret_zero = asm.new_label();
-    let ret_neg1 = asm.new_label();
-    let ret_neg2 = asm.new_label();
-
-    asm.push(LapInst::base(RegAllocInst::LoadMemDisp {
-        width: MemWidth::U16,
-        dst: Gpr::Rax,
-        base: Gpr::Rdi,
-        disp: DispKind::Disp8(2),
-    }));
-    asm.push(LapInst::base(RegAllocInst::LoadMemDisp {
-        width: MemWidth::U16,
-        dst: Gpr::R8,
-        base: Gpr::Rdx,
-        disp: DispKind::Zero,
-    }));
-    asm.push(LapInst::Cmp32RR {
-        lhs: Gpr::Rax,
-        rhs: Gpr::R8,
-    });
-    asm.jcc(CondCode::Eq, ret_zero);
-    asm.push(LapInst::Lfence);
-    asm.push(LapInst::Superopt(SuperoptTypedInst::Mov32ZextRR {
-        dst: Gpr::R9,
-        src: Gpr::R8,
-    }));
-    asm.push(LapInst::Superopt(SuperoptTypedInst::Alu32RI32 {
-        op: AluOp::Band,
-        dst: Gpr::R9,
-        imm32: 0xff,
-    }));
-    asm.push(LapInst::LoadMemIdxScaledDisp {
-        width: MemWidth::U32,
-        dst: Gpr::R10,
-        base: Gpr::Rdi,
-        idx: Gpr::R9,
-        scale: SibScale::Scale8,
-        disp: DispKind::Disp8(4),
-    });
-    asm.push(LapInst::Cmp32RI32 {
-        lhs: Gpr::R10,
-        imm32: 256,
-    });
-    asm.jcc(CondCode::Uge, ret_neg1);
-    asm.push(LapInst::base(RegAllocInst::LoadMemIdxSubCompact {
-        width: SubWidth::U8,
-        dst: Gpr::Rax,
-        base: Gpr::Rsi,
-        idx: Gpr::R10,
-    }));
-    asm.push(LapInst::Cmp32RI8 {
-        lhs: Gpr::Rax,
-        imm8: 1,
-    });
-    asm.jcc(CondCode::Ne, ret_neg2);
-    asm.push(LapInst::StoreMemIdxImm8 {
-        base: Gpr::Rsi,
-        idx: Gpr::R10,
-        imm8: 0,
-    });
-    asm.push(LapInst::IncReg32(Gpr::R8));
-    asm.push(LapInst::Superopt(SuperoptTypedInst::Alu32RI32 {
-        op: AluOp::Band,
-        dst: Gpr::R8,
-        imm32: 0xffff,
-    }));
-    asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
-        width: MemWidth::U64,
-        base: Gpr::Rdx,
-        disp: DispKind::Zero,
-        src: Gpr::R8,
-    }));
-    asm.push(LapInst::base(RegAllocInst::StoreMemDisp {
-        width: MemWidth::U64,
-        base: Gpr::Rcx,
-        disp: DispKind::Zero,
-        src: Gpr::R10,
-    }));
-    asm.push(LapInst::base(RegAllocInst::MovImm32Z {
-        dst: Gpr::Rax,
-        imm: 1,
-    }));
-    asm.push(LapInst::base(RegAllocInst::Ret));
-
-    asm.bind_label(ret_zero);
-    asm.push(LapInst::base(RegAllocInst::XorSelf32 { dst: Gpr::Rax }));
-    asm.push(LapInst::base(RegAllocInst::Ret));
-
-    asm.bind_label(ret_neg1);
-    asm.push(LapInst::base(RegAllocInst::MovImm32S {
-        dst: Gpr::Rax,
-        imm: -1,
-    }));
-    asm.push(LapInst::base(RegAllocInst::Ret));
-
-    asm.bind_label(ret_neg2);
-    asm.push(LapInst::base(RegAllocInst::MovImm32S {
-        dst: Gpr::Rax,
-        imm: -2,
-    }));
-    asm.push(LapInst::base(RegAllocInst::Ret));
-
-    let out = asm
-        .encode_leaf(BranchRelaxPolicy::RelaxShort)
-        .expect("virtio_tx_reclaim LAP program must encode")
-        .bytes;
-    debug_assert_eq!(out.len(), 96);
-    out
+    emit_virtio_used_ring_consume_text(VirtioUsedRingConsumeKind::TxReclaim)
 }
 
 /// Emits the exact 84-byte standalone PIC x86_64 machine bytes proved in
@@ -473,24 +395,16 @@ const EMBEDDED_RESP_CMD_ROUTER_NSSA: &str =
 const EMBEDDED_PVH_TCP_ARP_TX_NSSA: &str =
     include_str!("../../../kernels/nssa2/pvh_tcp_arp_tx.nssa");
 pub const DEFAULT_PVH_TCP_ARP_TX_FN: &str = "pvh_tcp_arp_tx_exec";
-const EMBEDDED_OS_CAP_ARENA_NSSA: &str =
-    include_str!("../../../kernels/os/os_cap_arena.nssa");
-const EMBEDDED_OS_LINEAR_RING_NSSA: &str =
-    include_str!("../../../kernels/os/os_linear_ring.nssa");
-const EMBEDDED_OS_CAFS_ENGINE_NSSA: &str =
-    include_str!("../../../kernels/os/os_cafs_engine.nssa");
-const EMBEDDED_OS_SIP_EXEC_NSSA: &str =
-    include_str!("../../../kernels/os/os_sip_exec.nssa");
-const EMBEDDED_OS_MESH_PROTO_NSSA: &str =
-    include_str!("../../../kernels/os/os_mesh_proto.nssa");
-const EMBEDDED_OS_NET_FRAME_NSSA: &str =
-    include_str!("../../../kernels/os/os_net_frame.nssa");
-const EMBEDDED_OS_KV_ENGINE_NSSA: &str =
-    include_str!("../../../kernels/os/os_kv_engine.nssa");
+const EMBEDDED_OS_CAP_ARENA_NSSA: &str = include_str!("../../../kernels/os/os_cap_arena.nssa");
+const EMBEDDED_OS_LINEAR_RING_NSSA: &str = include_str!("../../../kernels/os/os_linear_ring.nssa");
+const EMBEDDED_OS_CAFS_ENGINE_NSSA: &str = include_str!("../../../kernels/os/os_cafs_engine.nssa");
+const EMBEDDED_OS_SIP_EXEC_NSSA: &str = include_str!("../../../kernels/os/os_sip_exec.nssa");
+const EMBEDDED_OS_MESH_PROTO_NSSA: &str = include_str!("../../../kernels/os/os_mesh_proto.nssa");
+const EMBEDDED_OS_NET_FRAME_NSSA: &str = include_str!("../../../kernels/os/os_net_frame.nssa");
+const EMBEDDED_OS_KV_ENGINE_NSSA: &str = include_str!("../../../kernels/os/os_kv_engine.nssa");
 const EMBEDDED_OS_VIRTIO_BLK_RING_NSSA: &str =
     include_str!("../../../kernels/os/os_virtio_blk_ring.nssa");
-const EMBEDDED_OS_SHELL_PARSE_NSSA: &str =
-    include_str!("../../../kernels/os/os_shell_parse.nssa");
+const EMBEDDED_OS_SHELL_PARSE_NSSA: &str = include_str!("../../../kernels/os/os_shell_parse.nssa");
 pub const DEFAULT_OS_CAP_ARENA_FN: &str = "os_cap_arena_exec";
 pub const DEFAULT_OS_LINEAR_RING_FN: &str = "os_linear_ring_exec";
 pub const DEFAULT_OS_CAFS_ENGINE_FN: &str = "os_cafs_engine_exec";
@@ -1081,7 +995,10 @@ fn hex_to_32_bytes(hex: &str) -> Result<[u8; 32], PccElfError> {
     if clean.len() != 64 {
         return Err(PccElfError::new(
             "E_UNIKERNEL_USAGE",
-            format!("expected 64-char hex BLAKE3 digest, got {} chars", clean.len()),
+            format!(
+                "expected 64-char hex BLAKE3 digest, got {} chars",
+                clean.len()
+            ),
         ));
     }
     let mut out = [0u8; 32];
@@ -1312,7 +1229,8 @@ pub fn load_and_verify_proved_extra_kernel(
     // ALWAYS verify exact extracted PT_LOAD bytes AND canonical BLAKE3 against the pinned
     // canonical proved byte sequence across BOTH note-present and no-note branches!
     let canonical_blake3 = blake3_domain(PCC_TEXT_DOMAIN, canonical_proved_bytes);
-    if extracted.bytes.as_slice() != canonical_proved_bytes || actual_text_blake3 != canonical_blake3
+    if extracted.bytes.as_slice() != canonical_proved_bytes
+        || actual_text_blake3 != canonical_blake3
     {
         return Err(PccElfError::new(
             "E_UNIKERNEL_UNVERIFIED_PAYLOAD",
@@ -1836,10 +1754,8 @@ fn validate_pvh_unikernel_elf_inner(
     let mut verified_6slot_exact_match: Option<[bool; 6]> = expected_6slots.map(|_| [false; 6]);
     let mut verified_7slot_exact_match: Option<[bool; 7]> = expected_7slots.map(|_| [false; 7]);
     let mut verified_9slot_exact_match: Option<[bool; 9]> = expected_9slots.map(|_| [false; 9]);
-    let mut verified_14slot_exact_match: Option<[bool; 14]> =
-        expected_18slots.map(|_| [false; 14]);
-    let mut verified_18slot_exact_match: Option<[bool; 18]> =
-        expected_18slots.map(|_| [false; 18]);
+    let mut verified_14slot_exact_match: Option<[bool; 14]> = expected_18slots.map(|_| [false; 14]);
+    let mut verified_18slot_exact_match: Option<[bool; 18]> = expected_18slots.map(|_| [false; 18]);
     let expected_verified_sec_bytes = if expected_18slots.is_some() {
         UNIKERNEL_VERIFIED_18SLOT_PAGE_BYTES
     } else if expected_10slots.is_some() {
@@ -1907,333 +1823,77 @@ fn validate_pvh_unikernel_elf_inner(
                                 )
                             })?;
                         if let Some(slots) = expected_18slots {
-                            let tampered_slot = diagnostic_mode.tampered_slot_index_9slot();
-                            let mut matches = [false; 18];
-                            for (slot_idx, expected_bytes) in slots.iter().enumerate().take(8) {
-                                let base = slot_idx * UNIKERNEL_VERIFIED_6SLOT_BYTES;
-                                let slice = &sec_bytes[base..base + expected_bytes.len()];
-                                let ok = slice == *expected_bytes;
-                                matches[slot_idx] = ok;
-                                if tampered_slot == Some(slot_idx) {
-                                    if ok {
-                                        return Err(PccElfError::new(
-                                            "E_UNIKERNEL_BUILD_FAILED",
-                                            format!(
-                                                "tamper diagnostic mode failed to mutate 18-slot RX slot {slot_idx} byte"
-                                            ),
-                                        ));
-                                    }
-                                } else if !ok {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_TEXT_HASH_MISMATCH",
-                                        format!(
-                                            "emitted .text.noble_verified 18-slot slot {slot_idx} bytes do not match verified payload"
-                                        ),
-                                    ));
-                                }
-                                let slot_end = base + UNIKERNEL_VERIFIED_6SLOT_BYTES;
-                                if sec_bytes[base + expected_bytes.len()..slot_end]
-                                    .iter()
-                                    .any(|&b| b != 0xCC)
-                                {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_INVALID_ELF",
-                                        format!(
-                                            "emitted .text.noble_verified 18-slot slot {slot_idx} trailing padding is not 0xCC INT3"
-                                        ),
-                                    ));
-                                }
-                            }
-                            for page_idx in 0..10usize {
-                                let slot_idx = 8 + page_idx;
-                                let expected_bytes = slots[slot_idx];
-                                let page_base = (1 + page_idx) * UNIKERNEL_VERIFIED_PAGE_BYTES;
-                                let page_end = page_base + UNIKERNEL_VERIFIED_PAGE_BYTES;
-                                let slice = &sec_bytes[page_base..page_base + expected_bytes.len()];
-                                let ok = slice == expected_bytes;
-                                matches[slot_idx] = ok;
-                                if tampered_slot == Some(slot_idx) {
-                                    if ok {
-                                        return Err(PccElfError::new(
-                                            "E_UNIKERNEL_BUILD_FAILED",
-                                            format!(
-                                                "tamper diagnostic mode failed to mutate 18-slot RX slot {slot_idx} byte"
-                                            ),
-                                        ));
-                                    }
-                                } else if !ok {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_TEXT_HASH_MISMATCH",
-                                        format!(
-                                            "emitted .text.noble_verified 18-slot slot {slot_idx} bytes do not match verified payload"
-                                        ),
-                                    ));
-                                }
-                                if sec_bytes[page_base + expected_bytes.len()..page_end]
-                                    .iter()
-                                    .any(|&b| b != 0xCC)
-                                {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_INVALID_ELF",
-                                        format!(
-                                            "emitted .text.noble_verified 18-slot page {} trailing padding is not 0xCC INT3",
-                                            1 + page_idx
-                                        ),
-                                    ));
-                                }
-                            }
+                            let matches = verify_8fixed_plus_paged_slots(
+                                sec_bytes,
+                                &slots,
+                                diagnostic_mode.tampered_slot_index_9slot(),
+                                "18-slot",
+                            )?;
                             verified_18slot_exact_match = Some(matches);
-                            verified_14slot_exact_match = Some([
-                                matches[0], matches[1], matches[2], matches[3], matches[4],
-                                matches[5], matches[6], matches[7], matches[8], matches[9],
-                                matches[10], matches[11], matches[12], matches[13],
-                            ]);
-                            verified_9slot_exact_match = Some([
-                                matches[0], matches[1], matches[2], matches[3], matches[4],
-                                matches[5], matches[6], matches[7], matches[8],
-                            ]);
-                            verified_7slot_exact_match = Some([
-                                matches[0], matches[1], matches[2], matches[3], matches[4],
-                                matches[5], matches[8],
-                            ]);
-                            verified_6slot_exact_match = Some([
-                                matches[0], matches[1], matches[2], matches[3], matches[4],
-                                matches[5],
-                            ]);
+                            let mut m14 = [false; 14];
+                            m14.copy_from_slice(&matches[..14]);
+                            verified_14slot_exact_match = Some(m14);
+                            let (m9, m7, m6) = project_9slot_matches(&matches);
+                            verified_9slot_exact_match = Some(m9);
+                            verified_7slot_exact_match = Some(m7);
+                            verified_6slot_exact_match = Some(m6);
                             verified_k1_exact_match = matches[0];
                             verified_k5_exact_match = matches[1];
                         }
                         if let Some(slots) = expected_10slots {
-                            let tampered_slot = diagnostic_mode.tampered_slot_index_10slot();
-                            let mut matches = [false; 10];
-                            for (slot_idx, expected_bytes) in slots.iter().enumerate().take(8) {
-                                let base = slot_idx * UNIKERNEL_VERIFIED_6SLOT_BYTES;
-                                let slice = &sec_bytes[base..base + expected_bytes.len()];
-                                let ok = slice == *expected_bytes;
-                                matches[slot_idx] = ok;
-                                if tampered_slot == Some(slot_idx) {
-                                    if ok {
-                                        return Err(PccElfError::new(
-                                            "E_UNIKERNEL_BUILD_FAILED",
-                                            format!(
-                                                "tamper diagnostic mode failed to mutate 10-slot RX slot {slot_idx} byte"
-                                            ),
-                                        ));
-                                    }
-                                } else if !ok {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_TEXT_HASH_MISMATCH",
-                                        format!(
-                                            "emitted .text.noble_verified 10-slot slot {slot_idx} bytes do not match verified payload"
-                                        ),
-                                    ));
-                                }
-                                let slot_end = base + UNIKERNEL_VERIFIED_6SLOT_BYTES;
-                                if sec_bytes[base + expected_bytes.len()..slot_end]
-                                    .iter()
-                                    .any(|&b| b != 0xCC)
-                                {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_INVALID_ELF",
-                                        format!(
-                                            "emitted .text.noble_verified 10-slot slot {slot_idx} trailing padding is not 0xCC INT3"
-                                        ),
-                                    ));
-                                }
-                            }
-                            for page_idx in 0..2usize {
-                                let slot_idx = 8 + page_idx;
-                                let expected_bytes = slots[slot_idx];
-                                let page_base = (1 + page_idx) * UNIKERNEL_VERIFIED_PAGE_BYTES;
-                                let page_end = page_base + UNIKERNEL_VERIFIED_PAGE_BYTES;
-                                let slice = &sec_bytes[page_base..page_base + expected_bytes.len()];
-                                let ok = slice == expected_bytes;
-                                matches[slot_idx] = ok;
-                                if tampered_slot == Some(slot_idx) {
-                                    if ok {
-                                        return Err(PccElfError::new(
-                                            "E_UNIKERNEL_BUILD_FAILED",
-                                            format!(
-                                                "tamper diagnostic mode failed to mutate 10-slot RX slot {slot_idx} byte"
-                                            ),
-                                        ));
-                                    }
-                                } else if !ok {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_TEXT_HASH_MISMATCH",
-                                        format!(
-                                            "emitted .text.noble_verified 10-slot slot {slot_idx} bytes do not match verified payload"
-                                        ),
-                                    ));
-                                }
-                                if sec_bytes[page_base + expected_bytes.len()..page_end]
-                                    .iter()
-                                    .any(|&b| b != 0xCC)
-                                {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_INVALID_ELF",
-                                        format!(
-                                            "emitted .text.noble_verified 10-slot page {} trailing padding is not 0xCC INT3",
-                                            1 + page_idx
-                                        ),
-                                    ));
-                                }
-                            }
-                            verified_9slot_exact_match = Some([
-                                matches[0], matches[1], matches[2], matches[3], matches[4],
-                                matches[5], matches[6], matches[7], matches[8],
-                            ]);
-                            verified_7slot_exact_match = Some([
-                                matches[0], matches[1], matches[2], matches[3], matches[4],
-                                matches[5], matches[8],
-                            ]);
-                            verified_6slot_exact_match = Some([
-                                matches[0], matches[1], matches[2], matches[3], matches[4],
-                                matches[5],
-                            ]);
+                            let matches = verify_8fixed_plus_paged_slots(
+                                sec_bytes,
+                                &slots,
+                                diagnostic_mode.tampered_slot_index_10slot(),
+                                "10-slot",
+                            )?;
+                            let (m9, m7, m6) = project_9slot_matches(&matches);
+                            verified_9slot_exact_match = Some(m9);
+                            verified_7slot_exact_match = Some(m7);
+                            verified_6slot_exact_match = Some(m6);
                             verified_k1_exact_match = matches[0];
                             verified_k5_exact_match = matches[1];
                         }
                         if let Some(slots) = expected_9slots {
                             let tampered_slot = diagnostic_mode.tampered_slot_index_9slot();
                             let mut matches = [false; 9];
-                            for (slot_idx, expected_bytes) in slots.iter().enumerate().take(8) {
-                                let base = slot_idx * UNIKERNEL_VERIFIED_6SLOT_BYTES;
-                                let slice = &sec_bytes[base..base + expected_bytes.len()];
-                                let ok = slice == *expected_bytes;
-                                matches[slot_idx] = ok;
-                                if tampered_slot == Some(slot_idx) {
-                                    if ok {
-                                        return Err(PccElfError::new(
-                                            "E_UNIKERNEL_BUILD_FAILED",
-                                            format!(
-                                                "tamper diagnostic mode failed to mutate 9-slot RX slot {slot_idx} byte"
-                                            ),
-                                        ));
-                                    }
-                                } else if !ok {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_TEXT_HASH_MISMATCH",
-                                        format!(
-                                            "emitted .text.noble_verified 9-slot slot {slot_idx} bytes do not match verified payload"
-                                        ),
-                                    ));
-                                }
-                                let slot_end = base + UNIKERNEL_VERIFIED_6SLOT_BYTES;
-                                if sec_bytes[base + expected_bytes.len()..slot_end]
-                                    .iter()
-                                    .any(|&b| b != 0xCC)
-                                {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_INVALID_ELF",
-                                        format!(
-                                            "emitted .text.noble_verified 9-slot slot {slot_idx} trailing padding is not 0xCC INT3"
-                                        ),
-                                    ));
-                                }
-                            }
-                            let slot8_bytes = slots[8];
-                            let slot8_base = UNIKERNEL_VERIFIED_PAGE_BYTES;
-                            let slot8_slice = &sec_bytes[slot8_base..slot8_base + slot8_bytes.len()];
-                            let slot8_ok = slot8_slice == slot8_bytes;
-                            matches[8] = slot8_ok;
-                            if tampered_slot == Some(8) {
-                                if slot8_ok {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_BUILD_FAILED",
-                                        "tamper-resp-cmd-router diagnostic mode failed to mutate Slot 8 RX byte",
-                                    ));
-                                }
-                            } else if !slot8_ok {
-                                return Err(PccElfError::new(
-                                    "E_UNIKERNEL_TEXT_HASH_MISMATCH",
-                                    "emitted .text.noble_verified Slot 8 (resp_cmd_router) bytes do not match verified payload",
-                                ));
-                            }
-                            if sec_bytes[slot8_base + slot8_bytes.len()..]
-                                .iter()
-                                .any(|&b| b != 0xCC)
-                            {
-                                return Err(PccElfError::new(
-                                    "E_UNIKERNEL_INVALID_ELF",
-                                    "emitted .text.noble_verified page 1 trailing padding is not 0xCC INT3",
-                                ));
-                            }
-                            verified_9slot_exact_match = Some(matches);
-                            verified_7slot_exact_match = Some([
-                                matches[0], matches[1], matches[2], matches[3], matches[4],
-                                matches[5], matches[8],
-                            ]);
-                            verified_6slot_exact_match = Some([
-                                matches[0], matches[1], matches[2], matches[3], matches[4],
-                                matches[5],
-                            ]);
+                            verify_fixed_slot_range(
+                                sec_bytes,
+                                &slots[..8],
+                                UNIKERNEL_VERIFIED_6SLOT_BYTES,
+                                tampered_slot,
+                                Some("9-slot"),
+                                true,
+                                &mut matches,
+                            )?;
+                            matches[8] =
+                                verify_router_page1_slot(sec_bytes, 8, slots[8], tampered_slot)?;
+                            let (m9, m7, m6) = project_9slot_matches(&matches);
+                            verified_9slot_exact_match = Some(m9);
+                            verified_7slot_exact_match = Some(m7);
+                            verified_6slot_exact_match = Some(m6);
                             verified_k1_exact_match = matches[0];
                             verified_k5_exact_match = matches[1];
                         }
                         if let Some(slots) = expected_7slots {
                             let tampered_slot = diagnostic_mode.tampered_slot_index();
                             let mut matches = [false; 7];
-                            for (slot_idx, expected_bytes) in slots.iter().enumerate().take(6) {
-                                let base = slot_idx * UNIKERNEL_VERIFIED_6SLOT_BYTES;
-                                let slice = &sec_bytes[base..base + expected_bytes.len()];
-                                let ok = slice == *expected_bytes;
-                                matches[slot_idx] = ok;
-                                if tampered_slot == Some(slot_idx) {
-                                    if ok {
-                                        return Err(PccElfError::new(
-                                            "E_UNIKERNEL_BUILD_FAILED",
-                                            format!(
-                                                "tamper diagnostic mode failed to mutate 7-slot RX slot {slot_idx} byte"
-                                            ),
-                                        ));
-                                    }
-                                } else if !ok {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_TEXT_HASH_MISMATCH",
-                                        format!(
-                                            "emitted .text.noble_verified 7-slot slot {slot_idx} bytes do not match verified payload"
-                                        ),
-                                    ));
-                                }
-                            }
+                            verify_fixed_slot_range(
+                                sec_bytes,
+                                &slots[..6],
+                                UNIKERNEL_VERIFIED_6SLOT_BYTES,
+                                tampered_slot,
+                                Some("7-slot"),
+                                false,
+                                &mut matches,
+                            )?;
                             let pad0_start = 6 * UNIKERNEL_VERIFIED_6SLOT_BYTES;
-                            if sec_bytes[pad0_start..UNIKERNEL_VERIFIED_PAGE_BYTES]
-                                .iter()
-                                .any(|&b| b != 0xCC)
-                            {
-                                return Err(PccElfError::new(
-                                    "E_UNIKERNEL_INVALID_ELF",
-                                    "emitted .text.noble_verified page 0 trailing padding is not 0xCC INT3",
-                                ));
-                            }
-                            let slot6_bytes = slots[6];
-                            let slot6_base = UNIKERNEL_VERIFIED_PAGE_BYTES;
-                            let slot6_slice = &sec_bytes[slot6_base..slot6_base + slot6_bytes.len()];
-                            let slot6_ok = slot6_slice == slot6_bytes;
-                            matches[6] = slot6_ok;
-                            if tampered_slot == Some(6) {
-                                if slot6_ok {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_BUILD_FAILED",
-                                        "tamper-resp-cmd-router diagnostic mode failed to mutate Slot 6 RX byte",
-                                    ));
-                                }
-                            } else if !slot6_ok {
-                                return Err(PccElfError::new(
-                                    "E_UNIKERNEL_TEXT_HASH_MISMATCH",
-                                    "emitted .text.noble_verified Slot 6 (resp_cmd_router) bytes do not match verified payload",
-                                ));
-                            }
-                            if sec_bytes[slot6_base + slot6_bytes.len()..]
-                                .iter()
-                                .any(|&b| b != 0xCC)
-                            {
-                                return Err(PccElfError::new(
-                                    "E_UNIKERNEL_INVALID_ELF",
-                                    "emitted .text.noble_verified page 1 trailing padding is not 0xCC INT3",
-                                ));
-                            }
+                            verify_int3_padding(
+                                &sec_bytes[pad0_start..UNIKERNEL_VERIFIED_PAGE_BYTES],
+                                "emitted .text.noble_verified page 0 trailing padding is not 0xCC INT3",
+                            )?;
+                            matches[6] =
+                                verify_router_page1_slot(sec_bytes, 6, slots[6], tampered_slot)?;
                             verified_7slot_exact_match = Some(matches);
                             verified_6slot_exact_match = Some([
                                 matches[0], matches[1], matches[2], matches[3], matches[4],
@@ -2245,36 +1905,20 @@ fn validate_pvh_unikernel_elf_inner(
                         if let Some(slots) = expected_6slots {
                             let tampered_slot = diagnostic_mode.tampered_slot_index();
                             let mut matches = [false; 6];
-                            for (slot_idx, expected_bytes) in slots.iter().enumerate() {
-                                let base = slot_idx * UNIKERNEL_VERIFIED_6SLOT_BYTES;
-                                let slice = &sec_bytes[base..base + expected_bytes.len()];
-                                let ok = slice == *expected_bytes;
-                                matches[slot_idx] = ok;
-                                if tampered_slot == Some(slot_idx) {
-                                    if ok {
-                                        return Err(PccElfError::new(
-                                            "E_UNIKERNEL_BUILD_FAILED",
-                                            format!(
-                                                "tamper diagnostic mode failed to mutate 6-slot RX slot {slot_idx} byte"
-                                            ),
-                                        ));
-                                    }
-                                } else if !ok {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_TEXT_HASH_MISMATCH",
-                                        format!(
-                                            "emitted .text.noble_verified 6-slot slot {slot_idx} bytes do not match verified payload"
-                                        ),
-                                    ));
-                                }
-                            }
+                            verify_fixed_slot_range(
+                                sec_bytes,
+                                &slots[..],
+                                UNIKERNEL_VERIFIED_6SLOT_BYTES,
+                                tampered_slot,
+                                Some("6-slot"),
+                                false,
+                                &mut matches,
+                            )?;
                             let pad_start = 6 * UNIKERNEL_VERIFIED_6SLOT_BYTES;
-                            if sec_bytes[pad_start..].iter().any(|&b| b != 0xCC) {
-                                return Err(PccElfError::new(
-                                    "E_UNIKERNEL_INVALID_ELF",
-                                    "emitted .text.noble_verified trailing padding is not 0xCC INT3",
-                                ));
-                            }
+                            verify_int3_padding(
+                                &sec_bytes[pad_start..],
+                                "emitted .text.noble_verified trailing padding is not 0xCC INT3",
+                            )?;
                             verified_6slot_exact_match = Some(matches);
                             verified_k1_exact_match = matches[0];
                             verified_k5_exact_match = matches[1];
@@ -2282,29 +1926,15 @@ fn validate_pvh_unikernel_elf_inner(
                         if let Some(slots) = expected_4slots {
                             let tampered_slot = diagnostic_mode.tampered_slot_index();
                             let mut matches = [false; 4];
-                            for (slot_idx, expected_bytes) in slots.iter().enumerate() {
-                                let base = slot_idx * UNIKERNEL_VERIFIED_4SLOT_BYTES;
-                                let slice = &sec_bytes[base..base + expected_bytes.len()];
-                                let ok = slice == *expected_bytes;
-                                matches[slot_idx] = ok;
-                                if tampered_slot == Some(slot_idx) {
-                                    if ok {
-                                        return Err(PccElfError::new(
-                                            "E_UNIKERNEL_BUILD_FAILED",
-                                            format!(
-                                                "tamper diagnostic mode failed to mutate RX slot {slot_idx} byte"
-                                            ),
-                                        ));
-                                    }
-                                } else if !ok {
-                                    return Err(PccElfError::new(
-                                        "E_UNIKERNEL_TEXT_HASH_MISMATCH",
-                                        format!(
-                                            "emitted .text.noble_verified slot {slot_idx} bytes do not match verified payload"
-                                        ),
-                                    ));
-                                }
-                            }
+                            verify_fixed_slot_range(
+                                sec_bytes,
+                                &slots[..],
+                                UNIKERNEL_VERIFIED_4SLOT_BYTES,
+                                tampered_slot,
+                                None,
+                                false,
+                                &mut matches,
+                            )?;
                             verified_4slot_exact_match = Some(matches);
                             verified_k1_exact_match = matches[0];
                             verified_k5_exact_match = matches[1];
@@ -2330,8 +1960,8 @@ fn validate_pvh_unikernel_elf_inner(
                             }
                         }
                         if let Some(k5) = expected_k5 {
-                            let slice = &sec_bytes
-                                [UNIKERNEL_VERIFIED_SLOT_BYTES..UNIKERNEL_VERIFIED_SLOT_BYTES + k5.len()];
+                            let slice = &sec_bytes[UNIKERNEL_VERIFIED_SLOT_BYTES
+                                ..UNIKERNEL_VERIFIED_SLOT_BYTES + k5.len()];
                             verified_k5_exact_match = slice == k5;
                             if !verified_k5_exact_match {
                                 return Err(PccElfError::new(
@@ -2387,6 +2017,171 @@ fn validate_pvh_unikernel_elf_inner(
         verified_18slot_exact_match,
         pt_load_segments,
     })
+}
+
+fn verify_slot_bytes_match(
+    sec_bytes: &[u8],
+    base: usize,
+    expected_bytes: &[u8],
+    is_tampered: bool,
+    tamper_msg: &str,
+    mismatch_msg: &str,
+) -> Result<bool, PccElfError> {
+    let slice = &sec_bytes[base..base + expected_bytes.len()];
+    let ok = slice == expected_bytes;
+    if is_tampered {
+        if ok {
+            return Err(PccElfError::new("E_UNIKERNEL_BUILD_FAILED", tamper_msg));
+        }
+    } else if !ok {
+        return Err(PccElfError::new(
+            "E_UNIKERNEL_TEXT_HASH_MISMATCH",
+            mismatch_msg,
+        ));
+    }
+    Ok(ok)
+}
+
+fn verify_int3_padding(pad_slice: &[u8], msg: &str) -> Result<(), PccElfError> {
+    if pad_slice.iter().any(|&b| b != 0xCC) {
+        return Err(PccElfError::new("E_UNIKERNEL_INVALID_ELF", msg));
+    }
+    Ok(())
+}
+
+fn verify_fixed_slot_range(
+    sec_bytes: &[u8],
+    slots: &[&[u8]],
+    slot_stride: usize,
+    tampered_slot: Option<usize>,
+    slot_label: Option<&str>,
+    check_slot_pad: bool,
+    matches: &mut [bool],
+) -> Result<(), PccElfError> {
+    let prefix = match slot_label {
+        Some(lbl) => format!("{lbl} "),
+        None => String::new(),
+    };
+    for (slot_idx, expected_bytes) in slots.iter().enumerate() {
+        let base = slot_idx * slot_stride;
+        matches[slot_idx] = verify_slot_bytes_match(
+            sec_bytes,
+            base,
+            expected_bytes,
+            tampered_slot == Some(slot_idx),
+            &format!("tamper diagnostic mode failed to mutate {prefix}RX slot {slot_idx} byte"),
+            &format!(
+                "emitted .text.noble_verified {prefix}slot {slot_idx} bytes do not match verified payload"
+            ),
+        )?;
+        if check_slot_pad {
+            let slot_end = base + slot_stride;
+            verify_int3_padding(
+                &sec_bytes[base + expected_bytes.len()..slot_end],
+                &format!(
+                    "emitted .text.noble_verified {prefix}slot {slot_idx} trailing padding is not 0xCC INT3"
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_page_slot_range(
+    sec_bytes: &[u8],
+    slots: &[&[u8]],
+    first_slot_idx: usize,
+    tampered_slot: Option<usize>,
+    slot_label: &str,
+    matches: &mut [bool],
+) -> Result<(), PccElfError> {
+    for (page_idx, expected_bytes) in slots.iter().enumerate() {
+        let slot_idx = first_slot_idx + page_idx;
+        let page_base = (1 + page_idx) * UNIKERNEL_VERIFIED_PAGE_BYTES;
+        let page_end = page_base + UNIKERNEL_VERIFIED_PAGE_BYTES;
+        matches[slot_idx] = verify_slot_bytes_match(
+            sec_bytes,
+            page_base,
+            expected_bytes,
+            tampered_slot == Some(slot_idx),
+            &format!(
+                "tamper diagnostic mode failed to mutate {slot_label} RX slot {slot_idx} byte"
+            ),
+            &format!(
+                "emitted .text.noble_verified {slot_label} slot {slot_idx} bytes do not match verified payload"
+            ),
+        )?;
+        verify_int3_padding(
+            &sec_bytes[page_base + expected_bytes.len()..page_end],
+            &format!(
+                "emitted .text.noble_verified {slot_label} page {} trailing padding is not 0xCC INT3",
+                1 + page_idx
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_router_page1_slot(
+    sec_bytes: &[u8],
+    slot_idx: usize,
+    expected_bytes: &[u8],
+    tampered_slot: Option<usize>,
+) -> Result<bool, PccElfError> {
+    let base = UNIKERNEL_VERIFIED_PAGE_BYTES;
+    let ok = verify_slot_bytes_match(
+        sec_bytes,
+        base,
+        expected_bytes,
+        tampered_slot == Some(slot_idx),
+        &format!(
+            "tamper-resp-cmd-router diagnostic mode failed to mutate Slot {slot_idx} RX byte"
+        ),
+        &format!(
+            "emitted .text.noble_verified Slot {slot_idx} (resp_cmd_router) bytes do not match verified payload"
+        ),
+    )?;
+    verify_int3_padding(
+        &sec_bytes[base + expected_bytes.len()..],
+        "emitted .text.noble_verified page 1 trailing padding is not 0xCC INT3",
+    )?;
+    Ok(ok)
+}
+
+fn verify_8fixed_plus_paged_slots<const N: usize>(
+    sec_bytes: &[u8],
+    slots: &[&[u8]; N],
+    tampered_slot: Option<usize>,
+    slot_label: &str,
+) -> Result<[bool; N], PccElfError> {
+    let mut matches = [false; N];
+    verify_fixed_slot_range(
+        sec_bytes,
+        &slots[..8],
+        UNIKERNEL_VERIFIED_6SLOT_BYTES,
+        tampered_slot,
+        Some(slot_label),
+        true,
+        &mut matches,
+    )?;
+    verify_page_slot_range(
+        sec_bytes,
+        &slots[8..],
+        8,
+        tampered_slot,
+        slot_label,
+        &mut matches,
+    )?;
+    Ok(matches)
+}
+
+fn project_9slot_matches(matches: &[bool]) -> ([bool; 9], [bool; 7], [bool; 6]) {
+    let mut m9 = [false; 9];
+    m9.copy_from_slice(&matches[..9]);
+    let mut m6 = [false; 6];
+    m6.copy_from_slice(&matches[..6]);
+    let m7 = [m6[0], m6[1], m6[2], m6[3], m6[4], m6[5], matches[8]];
+    (m9, m7, m6)
 }
 
 fn find_xen_phys32_entry_in_note(note_bytes: &[u8]) -> Option<u32> {
@@ -3073,9 +2868,8 @@ fn generate_config_header(params: &ConfigHeaderParams<'_>) -> Result<String, Pcc
     let has_10kernels = u32::from(ten_kernels.is_some());
     let has_9kernels = u32::from(nine_kernels.is_some());
     let has_7kernels = u32::from(seven_kernels.is_some() || nine_kernels.is_some());
-    let has_6kernels = u32::from(
-        six_kernels.is_some() || seven_kernels.is_some() || nine_kernels.is_some(),
-    );
+    let has_6kernels =
+        u32::from(six_kernels.is_some() || seven_kernels.is_some() || nine_kernels.is_some());
     let has_4kernels = u32::from(
         four_kernels.is_some()
             || six_kernels.is_some()
@@ -5742,7 +5536,10 @@ pub fn run_build_unikernel(
             let ck_elf = std::fs::read(ck_p).map_err(|e| {
                 PccElfError::new(
                     "E_UNIKERNEL_IO",
-                    format!("failed reading rfc1071-cksum PCC ELF {}: {e}", ck_p.display()),
+                    format!(
+                        "failed reading rfc1071-cksum PCC ELF {}: {e}",
+                        ck_p.display()
+                    ),
                 )
             })?;
 
@@ -5818,13 +5615,19 @@ pub fn run_build_unikernel(
                 let vc_elf = std::fs::read(vc_p).map_err(|e| {
                     PccElfError::new(
                         "E_UNIKERNEL_IO",
-                        format!("failed reading virtio-consume PCC ELF {}: {e}", vc_p.display()),
+                        format!(
+                            "failed reading virtio-consume PCC ELF {}: {e}",
+                            vc_p.display()
+                        ),
                     )
                 })?;
                 let vr_elf = std::fs::read(vr_p).map_err(|e| {
                     PccElfError::new(
                         "E_UNIKERNEL_IO",
-                        format!("failed reading virtio-recycle PCC ELF {}: {e}", vr_p.display()),
+                        format!(
+                            "failed reading virtio-recycle PCC ELF {}: {e}",
+                            vr_p.display()
+                        ),
                     )
                 })?;
                 let canonical_vc = emit_virtio_rx_consume_text();
@@ -6241,15 +6044,21 @@ pub fn run_build_unikernel_with_tcp_arp_tx(
         let elf = std::fs::read(p).map_err(|e| {
             PccElfError::new(
                 "E_UNIKERNEL_IO",
-                format!("failed reading resp-cmd-router PCC ELF {}: {e}", p.display()),
+                format!(
+                    "failed reading resp-cmd-router PCC ELF {}: {e}",
+                    p.display()
+                ),
             )
         })?;
-        let expected = args.resp_cmd_router_expected_blake3.as_deref().ok_or_else(|| {
-            PccElfError::new(
-                "E_UNIKERNEL_USAGE",
-                "resp_cmd_router_pcc_path requires resp_cmd_router_expected_blake3",
-            )
-        })?;
+        let expected = args
+            .resp_cmd_router_expected_blake3
+            .as_deref()
+            .ok_or_else(|| {
+                PccElfError::new(
+                    "E_UNIKERNEL_USAGE",
+                    "resp_cmd_router_pcc_path requires resp_cmd_router_expected_blake3",
+                )
+            })?;
         load_and_verify_store_world_kernel(
             &elf,
             &args.resp_cmd_router_fn_name,
@@ -6404,7 +6213,10 @@ fn compile_embedded_regalloc_store_world_kernel(
     let parsed = parse_store_world_ssa(nssa_src, &reg).map_err(|e| {
         PccElfError::new(
             "E_UNIKERNEL_BUILD_FAILED",
-            format!("failed parsing embedded {fn_name} ({}: {})", e.code, e.message),
+            format!(
+                "failed parsing embedded {fn_name} ({}: {})",
+                e.code, e.message
+            ),
         )
     })?;
     let art = compile_store_world_regalloc(&parsed).map_err(|e| {
@@ -6426,14 +6238,16 @@ fn compile_embedded_os_store_world_kernel(
     fn_name: &str,
     label: &str,
 ) -> Result<VerifiedKernelPayload, PccElfError> {
-    let compiled = compile_store_world_ssa_with_sw_store(nssa_src, Some(fn_name), None).map_err(
-        |e| {
+    let compiled =
+        compile_store_world_ssa_with_sw_store(nssa_src, Some(fn_name), None).map_err(|e| {
             PccElfError::new(
                 "E_UNIKERNEL_BUILD_FAILED",
-                format!("failed compiling embedded {fn_name} ({}: {})", e.code, e.message),
+                format!(
+                    "failed compiling embedded {fn_name} ({}: {})",
+                    e.code, e.message
+                ),
             )
-        },
-    )?;
+        })?;
     load_and_verify_store_world_kernel(
         &compiled.elf_bytes,
         fn_name,
@@ -7709,35 +7523,34 @@ fn build_unikernel_from_payloads(
                         + svk.resp_cmd_router.text_bytes.len(),
                 )
             } else if let Some(ref sk) = six_kernels {
-            (
-                6usize,
-                sk.resp_index.text_bytes.len()
-                    + sk.fnv1a.text_bytes.len()
-                    + sk.bytes_eq.text_bytes.len()
-                    + sk.cksum.text_bytes.len()
-                    + sk.virtio_consume.text_bytes.len()
-                    + sk.virtio_recycle.text_bytes.len(),
-            )
-        } else if let Some(ref fk) = four_kernels {
-            (
-                4usize,
-                fk.resp_index.text_bytes.len()
-                    + fk.fnv1a.text_bytes.len()
-                    + fk.bytes_eq.text_bytes.len()
-                    + fk.cksum.text_bytes.len(),
-            )
-        } else if let Some(ri) = resp_index {
-            (
-                2usize,
-                ri.text_bytes.len() + k1.map_or(0, |p| p.text_bytes.len()),
-            )
-        } else {
-            (
-                2usize,
-                k1.map_or(0, |p| p.text_bytes.len())
-                    + k5.map_or(0, |p| p.text_bytes.len()),
-            )
-        };
+                (
+                    6usize,
+                    sk.resp_index.text_bytes.len()
+                        + sk.fnv1a.text_bytes.len()
+                        + sk.bytes_eq.text_bytes.len()
+                        + sk.cksum.text_bytes.len()
+                        + sk.virtio_consume.text_bytes.len()
+                        + sk.virtio_recycle.text_bytes.len(),
+                )
+            } else if let Some(ref fk) = four_kernels {
+                (
+                    4usize,
+                    fk.resp_index.text_bytes.len()
+                        + fk.fnv1a.text_bytes.len()
+                        + fk.bytes_eq.text_bytes.len()
+                        + fk.cksum.text_bytes.len(),
+                )
+            } else if let Some(ri) = resp_index {
+                (
+                    2usize,
+                    ri.text_bytes.len() + k1.map_or(0, |p| p.text_bytes.len()),
+                )
+            } else {
+                (
+                    2usize,
+                    k1.map_or(0, |p| p.text_bytes.len()) + k5.map_or(0, |p| p.text_bytes.len()),
+                )
+            };
         let default_boot_attest = BootAttestAuthority::InGuestSelfMeasuredNonAuthoritative {
             guest_rx_hash_matched: elf_audit.pt_note_found && elf_audit.wx_segments_count == 0,
         };
@@ -7769,19 +7582,13 @@ fn build_unikernel_from_payloads(
             k1_fn_name: k1.map_or_else(String::new, |p| p.fn_name.clone()),
             k1_text_bytes: k1.map_or(0, |p| p.text_bytes.len()),
             k1_text_blake3: k1.map_or_else(String::new, |p| p.text_blake3.clone()),
-            k1_ssa_blake3: k1
-                .and_then(|p| p.ssa_blake3.clone())
-                .unwrap_or_default(),
-            k1_axioms: k1
-                .map_or_else(Vec::new, |p| p.verified_axioms.clone()),
+            k1_ssa_blake3: k1.and_then(|p| p.ssa_blake3.clone()).unwrap_or_default(),
+            k1_axioms: k1.map_or_else(Vec::new, |p| p.verified_axioms.clone()),
             k5_fn_name: k5.map_or_else(String::new, |p| p.fn_name.clone()),
             k5_text_bytes: k5.map_or(0, |p| p.text_bytes.len()),
             k5_text_blake3: k5.map_or_else(String::new, |p| p.text_blake3.clone()),
-            k5_ssa_blake3: k5
-                .and_then(|p| p.ssa_blake3.clone())
-                .unwrap_or_default(),
-            k5_axioms: k5
-                .map_or_else(Vec::new, |p| p.verified_axioms.clone()),
+            k5_ssa_blake3: k5.and_then(|p| p.ssa_blake3.clone()).unwrap_or_default(),
+            k5_axioms: k5.map_or_else(Vec::new, |p| p.verified_axioms.clone()),
             resp_index_fn_name: resp_index.map(|r| r.fn_name.clone()),
             resp_index_text_bytes: resp_index.map(|r| r.text_bytes.len()),
             resp_index_text_blake3: resp_index.map(|r| r.text_blake3.clone()),
@@ -7798,27 +7605,20 @@ fn build_unikernel_from_payloads(
             cksum_text_blake3: cksum_kernel.map(|r| r.text_blake3.clone()),
             virtio_consume_fn_name: virtio_consume_kernel.map(|r| r.fn_name.clone()),
             virtio_consume_text_bytes: virtio_consume_kernel.map(|r| r.text_bytes.len()),
-            virtio_consume_text_blake3: virtio_consume_kernel
-                .map(|r| r.text_blake3.clone()),
+            virtio_consume_text_blake3: virtio_consume_kernel.map(|r| r.text_blake3.clone()),
             virtio_recycle_fn_name: virtio_recycle_kernel.map(|r| r.fn_name.clone()),
             virtio_recycle_text_bytes: virtio_recycle_kernel.map(|r| r.text_bytes.len()),
-            virtio_recycle_text_blake3: virtio_recycle_kernel
-                .map(|r| r.text_blake3.clone()),
+            virtio_recycle_text_blake3: virtio_recycle_kernel.map(|r| r.text_blake3.clone()),
             virtio_tx_reclaim_fn_name: virtio_tx_reclaim_kernel.map(|r| r.fn_name.clone()),
-            virtio_tx_reclaim_text_bytes: virtio_tx_reclaim_kernel
-                .map(|r| r.text_bytes.len()),
-            virtio_tx_reclaim_text_blake3: virtio_tx_reclaim_kernel
-                .map(|r| r.text_blake3.clone()),
+            virtio_tx_reclaim_text_bytes: virtio_tx_reclaim_kernel.map(|r| r.text_bytes.len()),
+            virtio_tx_reclaim_text_blake3: virtio_tx_reclaim_kernel.map(|r| r.text_blake3.clone()),
             virtio_tx_submit_fn_name: virtio_tx_submit_kernel.map(|r| r.fn_name.clone()),
-            virtio_tx_submit_text_bytes: virtio_tx_submit_kernel
-                .map(|r| r.text_bytes.len()),
-            virtio_tx_submit_text_blake3: virtio_tx_submit_kernel
-                .map(|r| r.text_blake3.clone()),
+            virtio_tx_submit_text_bytes: virtio_tx_submit_kernel.map(|r| r.text_bytes.len()),
+            virtio_tx_submit_text_blake3: virtio_tx_submit_kernel.map(|r| r.text_blake3.clone()),
             resp_cmd_router_fn_name: resp_cmd_router_kernel.map(|r| r.fn_name.clone()),
             resp_cmd_router_vaddr,
             resp_cmd_router_text_len: resp_cmd_router_kernel.map(|r| r.text_bytes.len()),
-            resp_cmd_router_text_blake3: resp_cmd_router_kernel
-                .map(|r| r.text_blake3.clone()),
+            resp_cmd_router_text_blake3: resp_cmd_router_kernel.map(|r| r.text_blake3.clone()),
             noble_os_pcc_engines,
             elf_audit,
         })
@@ -7827,4 +7627,3 @@ fn build_unikernel_from_payloads(
     let _ = std::fs::remove_dir_all(&build_dir);
     res
 }
-

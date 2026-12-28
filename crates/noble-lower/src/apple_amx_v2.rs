@@ -501,22 +501,25 @@ const fn matint_op(base: u64, z_row: u64, y_off: u64, x_off: u64) -> u64 {
     base | ((z_row & 3) << 20) | ((x_off & 0x1FF) << 10) | (y_off & 0x1FF)
 }
 
-/// Emit Apple M2 Ultra AMX v2 Hardware 4-bit LUT Dequantization GEMM Tile Kernel (`16x64` `i32`).
-///
-/// AAPCS64 C ABI:
-/// `int64_t amx_v2_int4_lut_i32_tile(const int8_t *a_panel, const uint8_t *b_panel,
-///                                   const int8_t *lut_64b, int32_t *z_out_4096b, uint64_t k_octs)`
-///
-/// Layout (matches `onix-darwin` `apple_amx_quant` hardware-verified packing):
-/// - `a_panel` (`x0`): `k_octs` × 128B blocks (`16` rows × `8` k-steps of `i8`, 128B aligned).
-/// - `b_panel` (`x1`): `k_octs` × 256B blocks (`8` k-steps × `64` cols packed 4-bit nibbles, 256B aligned).
-/// - `lut_64b` (`x2`): 64B-aligned buffer whose first 16 bytes hold the `i8[16]` codebook (`X7`).
-/// - `z_out_4096b` (`x3`): 128B-aligned 64-row × 16-`i32` Z-register dump (`4,096 B`).
-///   For row `r in 0..16` and col `c in 0..64`, output `C[r, c]` is at
-///   `z_out[(4 * r + (c & 3)) * 16 + (c >> 2)]` (hardware 4-bank interleaved Z-rows).
-/// - `k_octs` (`x4`): number of 8-step K-blocks (`0..=16384`).
-/// - Returns `0` on success, `-1` on null pointer, `-2` on `k_octs > 16384`.
-pub fn emit_amx_v2_int4_lut_i32_tile_kernel() -> Result<AmxV2KernelArtifact, AmxV2Error> {
+struct AmxV2MatIntTileSpec<'a> {
+    null_guard_regs: &'a [A64Reg],
+    k_reg: A64Reg,
+    max_k: u64,
+    lut_reg: Option<A64Reg>,
+    a_load_mask: u64,
+    b_load_mask: u64,
+    matint_ops: &'a [(A64Reg, u64)],
+    a_stride: u16,
+    b_stride: u16,
+    z_out_reg: A64Reg,
+    name: &'a str,
+    c_signature: &'a str,
+    tile_desc: &'a str,
+}
+
+fn emit_amx_v2_matint_tile_kernel(
+    spec: AmxV2MatIntTileSpec<'_>,
+) -> Result<AmxV2KernelArtifact, AmxV2Error> {
     const L_ERR_NULL: u32 = 1;
     const L_ERR_K: u32 = 2;
     const L_LOOP: u32 = 3;
@@ -525,14 +528,13 @@ pub fn emit_amx_v2_int4_lut_i32_tile_kernel() -> Result<AmxV2KernelArtifact, Amx
     let mut asm = AmxAsm::new();
 
     // Fail-closed runtime guards
-    asm.cbz(A64Reg::X0, L_ERR_NULL);
-    asm.cbz(A64Reg::X1, L_ERR_NULL);
-    asm.cbz(A64Reg::X2, L_ERR_NULL);
-    asm.cbz(A64Reg::X3, L_ERR_NULL);
-    asm.mov_u64(A64Reg::X9, AMX_INT4_LUT_MAX_K_OCTS);
+    for &reg in spec.null_guard_regs {
+        asm.cbz(reg, L_ERR_NULL);
+    }
+    asm.mov_u64(A64Reg::X9, spec.max_k);
     asm.a64(A64Inst::SubsReg {
         rd: A64Reg::XZR,
-        rn: A64Reg::X4,
+        rn: spec.k_reg,
         rm: A64Reg::X9,
     });
     asm.b_cond(A64Cond::Hi, L_ERR_K);
@@ -540,59 +542,45 @@ pub fn emit_amx_v2_int4_lut_i32_tile_kernel() -> Result<AmxV2KernelArtifact, Amx
     // Enable AMX coprocessor state
     asm.push(AmxA64Inst::AmxSet);
 
-    // Load 64B LUT codebook into X7: LDX (7 << 56) | x2
-    asm.mov_u64(A64Reg::X9, 7u64 << 56);
-    asm.a64(A64Inst::OrrReg {
-        rd: A64Reg::X9,
-        rn: A64Reg::X2,
-        rm: A64Reg::X9,
-    });
-    asm.push(AmxA64Inst::Amx {
-        op: AmxOp::Ldx,
-        reg: A64Reg::X9,
-    });
+    if let Some(lut_reg) = spec.lut_reg {
+        // Load 64B LUT codebook into X7: LDX (7 << 56) | lut_reg
+        asm.mov_u64(A64Reg::X9, 7u64 << 56);
+        asm.a64(A64Inst::OrrReg {
+            rd: A64Reg::X9,
+            rn: lut_reg,
+            rm: A64Reg::X9,
+        });
+        asm.push(AmxA64Inst::Amx {
+            op: AmxOp::Ldx,
+            reg: A64Reg::X9,
+        });
+    }
 
     // Zero all 64 Z-rows via 4-cycle FMA32(skip_x | skip_y | skip_z)
     asm.emit_zero_z_4cycle(A64Reg::X9);
 
-    // If k_octs == 0, skip straight to storing zeroed Z
-    asm.cbz(A64Reg::X4, L_STORE);
+    // If K count == 0, skip straight to storing zeroed Z
+    asm.cbz(spec.k_reg, L_STORE);
 
-    // Preload loop-invariant AMX load masks & MATINT operand words into x5..x15:
-    // x5 = a_ptr | PAIR_BIT (loads Y0..Y1 = 128B)
-    // x6 = b_ptr | M2_QUAD_BIT (loads X0..X3 = 256B)
-    asm.mov_u64(A64Reg::X9, AMX_PAIR_BIT);
+    // Preload loop-invariant AMX load masks into x5/x6 and MATINT operand words
+    asm.mov_u64(A64Reg::X9, spec.a_load_mask);
     asm.a64(A64Inst::OrrReg {
         rd: A64Reg::X5,
         rn: A64Reg::X0,
         rm: A64Reg::X9,
     });
-    asm.mov_u64(A64Reg::X9, AMX_M2_QUAD_BIT);
+    if spec.b_load_mask != spec.a_load_mask {
+        asm.mov_u64(A64Reg::X9, spec.b_load_mask);
+    }
     asm.a64(A64Inst::OrrReg {
         rd: A64Reg::X6,
         rn: A64Reg::X1,
         rm: A64Reg::X9,
     });
-
-    // 8 MATINT operands for one 8-k-step oct (matches hardware-verified `onix-darwin` layout):
-    //   k=0..3: y_off = 0, 1, 2, 3 (Y0: 16 rows x 4 i8), x_off = 0, 32, 64, 96 (X0..X1)
-    //   k=4..7: y_off = 64, 65, 66, 67 (Y1: 16 rows x 4 i8), x_off = 128, 160, 192, 224 (X2..X3)
-    //   Each MATINT updates all 4 interleaved Z-row banks (`z_row = 0`) across 64 cols via X7 LUT.
-    let ops = [
-        (A64Reg::X7, matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 0, 0)),
-        (A64Reg::X8, matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 1, 32)),
-        (A64Reg::X9, matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 2, 64)),
-        (A64Reg::X10, matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 3, 96)),
-        (A64Reg::X11, matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 64, 128)),
-        (A64Reg::X12, matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 65, 160)),
-        (A64Reg::X13, matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 66, 192)),
-        (A64Reg::X14, matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 67, 224)),
-    ];
-    for (reg, op_val) in ops {
+    for &(reg, op_val) in spec.matint_ops {
         asm.mov_u64(reg, op_val);
     }
 
-    // Inner K-oct loop: 1 pair LDY (128B) + 1 M2 quad LDX (256B) + 8 MATINT HW 4-bit LUT ops
     asm.label(L_LOOP);
     asm.push(AmxA64Inst::Amx {
         op: AmxOp::Ldy,
@@ -602,7 +590,7 @@ pub fn emit_amx_v2_int4_lut_i32_tile_kernel() -> Result<AmxV2KernelArtifact, Amx
         op: AmxOp::Ldx,
         reg: A64Reg::X6,
     });
-    for (reg, _) in ops {
+    for &(reg, _) in spec.matint_ops {
         asm.push(AmxA64Inst::Amx {
             op: AmxOp::MatInt,
             reg,
@@ -611,23 +599,23 @@ pub fn emit_amx_v2_int4_lut_i32_tile_kernel() -> Result<AmxV2KernelArtifact, Amx
     asm.a64(A64Inst::AddImm {
         rd: A64Reg::X5,
         rn: A64Reg::X5,
-        imm12: 128,
+        imm12: spec.a_stride,
     });
     asm.a64(A64Inst::AddImm {
         rd: A64Reg::X6,
         rn: A64Reg::X6,
-        imm12: 256,
+        imm12: spec.b_stride,
     });
     asm.a64(A64Inst::SubsImm {
-        rd: A64Reg::X4,
-        rn: A64Reg::X4,
+        rd: spec.k_reg,
+        rn: spec.k_reg,
         imm12: 1,
     });
     asm.b_cond(A64Cond::Ne, L_LOOP);
 
     // Dump all 64 Z-rows (4,096 B) via 32 paired STZ instructions and clear AMX state
     asm.label(L_STORE);
-    asm.emit_store_all_z64_paired(A64Reg::X3, A64Reg::X9, A64Reg::X10);
+    asm.emit_store_all_z64_paired(spec.z_out_reg, A64Reg::X9, A64Reg::X10);
     asm.push(AmxA64Inst::AmxClr);
     asm.a64(A64Inst::Movz {
         rd: A64Reg::X0,
@@ -645,11 +633,69 @@ pub fn emit_amx_v2_int4_lut_i32_tile_kernel() -> Result<AmxV2KernelArtifact, Amx
     asm.mov_u64(A64Reg::X0, AMX_ERR_K_TOO_LARGE as u64);
     asm.a64(A64Inst::Ret { rn: A64Reg::LR });
 
-    asm.finalize(
-        "amx_v2_int4_lut_i32_tile",
-        "int64_t amx_v2_int4_lut_i32_tile(const int8_t *a_panel, const uint8_t *b_panel, const int8_t *lut_64b, int32_t *z_out_4096b, uint64_t k_octs)",
-        "16x64_i32_u4lut",
-    )
+    asm.finalize(spec.name, spec.c_signature, spec.tile_desc)
+}
+
+/// Emit Apple M2 Ultra AMX v2 Hardware 4-bit LUT Dequantization GEMM Tile Kernel (`16x64` `i32`).
+///
+/// AAPCS64 C ABI:
+/// `int64_t amx_v2_int4_lut_i32_tile(const int8_t *a_panel, const uint8_t *b_panel,
+///                                   const int8_t *lut_64b, int32_t *z_out_4096b, uint64_t k_octs)`
+///
+/// Layout (matches `onix-darwin` `apple_amx_quant` hardware-verified packing):
+/// - `a_panel` (`x0`): `k_octs` × 128B blocks (`16` rows × `8` k-steps of `i8`, 128B aligned).
+/// - `b_panel` (`x1`): `k_octs` × 256B blocks (`8` k-steps × `64` cols packed 4-bit nibbles, 256B aligned).
+/// - `lut_64b` (`x2`): 64B-aligned buffer whose first 16 bytes hold the `i8[16]` codebook (`X7`).
+/// - `z_out_4096b` (`x3`): 128B-aligned 64-row × 16-`i32` Z-register dump (`4,096 B`).
+///   For row `r in 0..16` and col `c in 0..64`, output `C[r, c]` is at
+///   `z_out[(4 * r + (c & 3)) * 16 + (c >> 2)]` (hardware 4-bank interleaved Z-rows).
+/// - `k_octs` (`x4`): number of 8-step K-blocks (`0..=16384`).
+/// - Returns `0` on success, `-1` on null pointer, `-2` on `k_octs > 16384`.
+pub fn emit_amx_v2_int4_lut_i32_tile_kernel() -> Result<AmxV2KernelArtifact, AmxV2Error> {
+    // 8 MATINT operands for one 8-k-step oct (matches hardware-verified `onix-darwin` layout):
+    //   k=0..3: y_off = 0, 1, 2, 3 (Y0: 16 rows x 4 i8), x_off = 0, 32, 64, 96 (X0..X1)
+    //   k=4..7: y_off = 64, 65, 66, 67 (Y1: 16 rows x 4 i8), x_off = 128, 160, 192, 224 (X2..X3)
+    //   Each MATINT updates all 4 interleaved Z-row banks (`z_row = 0`) across 64 cols via X7 LUT.
+    let ops = [
+        (A64Reg::X7, matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 0, 0)),
+        (A64Reg::X8, matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 1, 32)),
+        (A64Reg::X9, matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 2, 64)),
+        (A64Reg::X10, matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 3, 96)),
+        (
+            A64Reg::X11,
+            matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 64, 128),
+        ),
+        (
+            A64Reg::X12,
+            matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 65, 160),
+        ),
+        (
+            A64Reg::X13,
+            matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 66, 192),
+        ),
+        (
+            A64Reg::X14,
+            matint_op(AMX_MATINT_U4LUT_I32_BASE, 0, 67, 224),
+        ),
+    ];
+    emit_amx_v2_matint_tile_kernel(AmxV2MatIntTileSpec {
+        null_guard_regs: &[A64Reg::X0, A64Reg::X1, A64Reg::X2, A64Reg::X3],
+        k_reg: A64Reg::X4,
+        max_k: AMX_INT4_LUT_MAX_K_OCTS,
+        lut_reg: Some(A64Reg::X2),
+        a_load_mask: AMX_PAIR_BIT,
+        b_load_mask: AMX_M2_QUAD_BIT,
+        matint_ops: &ops,
+        a_stride: 128,
+        b_stride: 256,
+        z_out_reg: A64Reg::X3,
+        name: "amx_v2_int4_lut_i32_tile",
+        c_signature: concat!(
+            "int64_t amx_v2_int4_lut_i32_tile(const int8_t *a_panel, const uint8_t *b_panel, ",
+            "const int8_t *lut_64b, int32_t *z_out_4096b, uint64_t k_octs)",
+        ),
+        tile_desc: "16x64_i32_u4lut",
+    })
 }
 
 /// Emit Apple M2 Ultra AMX v2 XNOR-Net 1-bit Binary GEMM Tile Kernel (`32x32` `i32`).
@@ -662,109 +708,34 @@ pub fn emit_amx_v2_int4_lut_i32_tile_kernel() -> Result<AmxV2KernelArtifact, Amx
 /// 256B into `X0..X3` using M2 4-register `LDY`/`LDX`, then executes 4 `MATINT` ALU mode 9
 /// (mode 3) outer products (`z += popcnt16(~(x ^ y))`), delivering `131,072` 1-bit OPS/iter!
 pub fn emit_amx_v2_xnor_1bit_i32_tile_kernel() -> Result<AmxV2KernelArtifact, AmxV2Error> {
-    const L_ERR_NULL: u32 = 1;
-    const L_ERR_K: u32 = 2;
-    const L_LOOP: u32 = 3;
-    const L_STORE: u32 = 4;
-
-    let mut asm = AmxAsm::new();
-
-    // Fail-closed runtime guards
-    asm.cbz(A64Reg::X0, L_ERR_NULL);
-    asm.cbz(A64Reg::X1, L_ERR_NULL);
-    asm.cbz(A64Reg::X2, L_ERR_NULL);
-    asm.mov_u64(A64Reg::X9, AMX_XNOR_1BIT_MAX_K_QUADS);
-    asm.a64(A64Inst::SubsReg {
-        rd: A64Reg::XZR,
-        rn: A64Reg::X3,
-        rm: A64Reg::X9,
-    });
-    asm.b_cond(A64Cond::Hi, L_ERR_K);
-
-    asm.push(AmxA64Inst::AmxSet);
-    asm.emit_zero_z_4cycle(A64Reg::X9);
-    asm.cbz(A64Reg::X3, L_STORE);
-
-    // x5 = a_quads | M2_QUAD_BIT (loads Y0..Y3 = 256B)
-    // x6 = b_quads | M2_QUAD_BIT (loads X0..X3 = 256B)
-    asm.mov_u64(A64Reg::X9, AMX_M2_QUAD_BIT);
-    asm.a64(A64Inst::OrrReg {
-        rd: A64Reg::X5,
-        rn: A64Reg::X0,
-        rm: A64Reg::X9,
-    });
-    asm.a64(A64Inst::OrrReg {
-        rd: A64Reg::X6,
-        rn: A64Reg::X1,
-        rm: A64Reg::X9,
-    });
-
     // 4 XNOR-1bit -> i32 MATINT operands: (Y0,X0), (Y1,X1), (Y2,X2), (Y3,X3)
     let ops = [
         (A64Reg::X7, matint_op(AMX_MATINT_XNOR_I32_BASE, 0, 0, 0)),
         (A64Reg::X8, matint_op(AMX_MATINT_XNOR_I32_BASE, 0, 64, 64)),
         (A64Reg::X9, matint_op(AMX_MATINT_XNOR_I32_BASE, 0, 128, 128)),
-        (A64Reg::X10, matint_op(AMX_MATINT_XNOR_I32_BASE, 0, 192, 192)),
+        (
+            A64Reg::X10,
+            matint_op(AMX_MATINT_XNOR_I32_BASE, 0, 192, 192),
+        ),
     ];
-    for (reg, op_val) in ops {
-        asm.mov_u64(reg, op_val);
-    }
-
-    asm.label(L_LOOP);
-    asm.push(AmxA64Inst::Amx {
-        op: AmxOp::Ldy,
-        reg: A64Reg::X5,
-    });
-    asm.push(AmxA64Inst::Amx {
-        op: AmxOp::Ldx,
-        reg: A64Reg::X6,
-    });
-    for (reg, _) in ops {
-        asm.push(AmxA64Inst::Amx {
-            op: AmxOp::MatInt,
-            reg,
-        });
-    }
-    asm.a64(A64Inst::AddImm {
-        rd: A64Reg::X5,
-        rn: A64Reg::X5,
-        imm12: 256,
-    });
-    asm.a64(A64Inst::AddImm {
-        rd: A64Reg::X6,
-        rn: A64Reg::X6,
-        imm12: 256,
-    });
-    asm.a64(A64Inst::SubsImm {
-        rd: A64Reg::X3,
-        rn: A64Reg::X3,
-        imm12: 1,
-    });
-    asm.b_cond(A64Cond::Ne, L_LOOP);
-
-    asm.label(L_STORE);
-    asm.emit_store_all_z64_paired(A64Reg::X2, A64Reg::X9, A64Reg::X10);
-    asm.push(AmxA64Inst::AmxClr);
-    asm.a64(A64Inst::Movz {
-        rd: A64Reg::X0,
-        imm16: 0,
-        hw: 0,
-    });
-    asm.a64(A64Inst::Ret { rn: A64Reg::LR });
-
-    asm.label(L_ERR_NULL);
-    asm.mov_u64(A64Reg::X0, AMX_ERR_NULL_PTR as u64);
-    asm.a64(A64Inst::Ret { rn: A64Reg::LR });
-
-    asm.label(L_ERR_K);
-    asm.mov_u64(A64Reg::X0, AMX_ERR_K_TOO_LARGE as u64);
-    asm.a64(A64Inst::Ret { rn: A64Reg::LR });
-
-    asm.finalize(
-        "amx_v2_xnor_1bit_i32_tile",
-        "int64_t amx_v2_xnor_1bit_i32_tile(const uint16_t *a_quads, const uint16_t *b_quads, int32_t *z_out_4096b, uint64_t k_quads)",
-        "32x32_i32_xnor1bit",
-    )
+    emit_amx_v2_matint_tile_kernel(AmxV2MatIntTileSpec {
+        null_guard_regs: &[A64Reg::X0, A64Reg::X1, A64Reg::X2],
+        k_reg: A64Reg::X3,
+        max_k: AMX_XNOR_1BIT_MAX_K_QUADS,
+        lut_reg: None,
+        a_load_mask: AMX_M2_QUAD_BIT,
+        b_load_mask: AMX_M2_QUAD_BIT,
+        matint_ops: &ops,
+        a_stride: 256,
+        b_stride: 256,
+        z_out_reg: A64Reg::X2,
+        name: "amx_v2_xnor_1bit_i32_tile",
+        c_signature: concat!(
+            "int64_t amx_v2_xnor_1bit_i32_tile(const uint16_t *a_quads, const uint16_t *b_quads, ",
+            "int32_t *z_out_4096b, uint64_t k_quads)",
+        ),
+        tile_desc: "32x32_i32_xnor1bit",
+    })
 }
 
 /// Canonical Lean 4.35 theorem root bound to `amx_v2_int4_lut_i32_tile` inside `.npkg` v3.
@@ -926,16 +897,10 @@ pub fn pack_amx_v2_npkg_v3_triple_universal(
         );
     }
     if let Some(pin) = blackwell_ptx88_nfat_blake3 {
-        let _ = write!(
-            metadata_json,
-            ",\"blackwell_ptx88_nfat_blake3\":\"{pin}\""
-        );
+        let _ = write!(metadata_json, ",\"blackwell_ptx88_nfat_blake3\":\"{pin}\"");
     }
     if let Some(pin) = gpu_vcgen_lean_cert_blake3 {
-        let _ = write!(
-            metadata_json,
-            ",\"gpu_vcgen_lean_cert_blake3\":\"{pin}\""
-        );
+        let _ = write!(metadata_json, ",\"gpu_vcgen_lean_cert_blake3\":\"{pin}\"");
     }
     metadata_json.push('}');
 
@@ -1100,4 +1065,3 @@ theorem amx_xnor_1bit_kernel_valid : amxKernelWordsValid amxXnor1BitCode = true 
 end NobleAmxV2\n"
     ))
 }
-

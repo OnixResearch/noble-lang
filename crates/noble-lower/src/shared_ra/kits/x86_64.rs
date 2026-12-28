@@ -172,8 +172,16 @@ fn emit_edge_parallel_copies(
     }
     let mut moves = Vec::with_capacity(target_blk.params.len());
     for (&param, &arg) in target_blk.params.iter().zip(edge.args.iter()) {
-        let dst_loc = alloc.assignments.get(&param).copied().unwrap_or(AssignedLoc::Dead);
-        let src_loc = alloc.assignments.get(&arg).copied().unwrap_or(AssignedLoc::Dead);
+        let dst_loc = alloc
+            .assignments
+            .get(&param)
+            .copied()
+            .unwrap_or(AssignedLoc::Dead);
+        let src_loc = alloc
+            .assignments
+            .get(&arg)
+            .copied()
+            .unwrap_or(AssignedLoc::Dead);
         let dst = match dst_loc {
             AssignedLoc::Reg(p) => CopyLoc::Reg(p),
             AssignedLoc::Spill(off) => CopyLoc::Spill(off),
@@ -268,12 +276,7 @@ fn mir_width_to_mem_width(w: MirWidth) -> MemWidth {
 fn is_cmp_binop(op: MirBinOp) -> bool {
     matches!(
         op,
-        MirBinOp::Eq
-            | MirBinOp::Ne
-            | MirBinOp::Ult
-            | MirBinOp::Ule
-            | MirBinOp::Slt
-            | MirBinOp::Sle
+        MirBinOp::Eq | MirBinOp::Ne | MirBinOp::Ult | MirBinOp::Ule | MirBinOp::Slt | MirBinOp::Sle
     )
 }
 
@@ -314,9 +317,7 @@ fn emit_cmp_locs_maybe_swap(
     rloc: AssignedLoc,
 ) -> Result<bool, SharedRaError> {
     match (lloc, rloc) {
-        (AssignedLoc::Spill(off), AssignedLoc::Const(c))
-            if i32::try_from(c as i64).is_ok() =>
-        {
+        (AssignedLoc::Spill(off), AssignedLoc::Const(c)) if i32::try_from(c as i64).is_ok() => {
             emit_cmp_spill_imm_compact(asm, off, (c as i64) as i32)?;
             Ok(false)
         }
@@ -324,9 +325,7 @@ fn emit_cmp_locs_maybe_swap(
             emit_cmp_ri_compact(asm, gpr_from_phys(lp)?, (c as i64) as i32);
             Ok(false)
         }
-        (AssignedLoc::Const(c), AssignedLoc::Spill(off))
-            if i32::try_from(c as i64).is_ok() =>
-        {
+        (AssignedLoc::Const(c), AssignedLoc::Spill(off)) if i32::try_from(c as i64).is_ok() => {
             emit_cmp_spill_imm_compact(asm, off, (c as i64) as i32)?;
             Ok(true)
         }
@@ -376,22 +375,22 @@ fn store_spill_info(inst: RegAllocInst) -> Option<(u32, Gpr)> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct RaInstEffect {
-    uses_mask: u16,
-    defs_mask: u16,
-    reads_flags: bool,
-    writes_all_flags: bool,
-    pure_elim_ok: bool,
-    barrier: bool,
-    read_spill: Option<u32>,
-    write_spill: Option<u32>,
+pub(crate) struct RaInstEffect {
+    pub(crate) uses_mask: u16,
+    pub(crate) defs_mask: u16,
+    pub(crate) reads_flags: bool,
+    pub(crate) writes_all_flags: bool,
+    pub(crate) pure_elim_ok: bool,
+    pub(crate) barrier: bool,
+    pub(crate) read_spill: Option<u32>,
+    pub(crate) write_spill: Option<u32>,
 }
 
 const fn rbit(g: Gpr) -> u16 {
     1u16 << g.enc()
 }
 
-fn regalloc_inst_effect(inst: RegAllocInst) -> RaInstEffect {
+pub(crate) fn regalloc_inst_effect(inst: RegAllocInst) -> RaInstEffect {
     let mk = |uses_mask: u16,
               defs_mask: u16,
               reads_flags: bool,
@@ -411,15 +410,38 @@ fn regalloc_inst_effect(inst: RegAllocInst) -> RaInstEffect {
     };
 
     match inst {
-        RegAllocInst::PushReg(r) => {
-            mk(rbit(r) | rbit(Gpr::Rsp), rbit(Gpr::Rsp), false, false, false, true, None, None)
-        }
-        RegAllocInst::PopReg(r) => {
-            mk(rbit(Gpr::Rsp), rbit(r) | rbit(Gpr::Rsp), false, false, false, true, None, None)
-        }
+        RegAllocInst::PushReg(r) => mk(
+            rbit(r) | rbit(Gpr::Rsp),
+            rbit(Gpr::Rsp),
+            false,
+            false,
+            false,
+            true,
+            None,
+            None,
+        ),
+        RegAllocInst::PopReg(r) => mk(
+            rbit(Gpr::Rsp),
+            rbit(r) | rbit(Gpr::Rsp),
+            false,
+            false,
+            false,
+            true,
+            None,
+            None,
+        ),
         RegAllocInst::MovRR { dst, src } => {
             let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
-            mk(rbit(src), rbit(dst), false, false, !barrier, barrier, None, None)
+            mk(
+                rbit(src),
+                rbit(dst),
+                false,
+                false,
+                !barrier,
+                barrier,
+                None,
+                None,
+            )
         }
         RegAllocInst::MovImm64 { dst, .. }
         | RegAllocInst::MovImm32Z { dst, .. }
@@ -433,75 +455,205 @@ fn regalloc_inst_effect(inst: RegAllocInst) -> RaInstEffect {
         }
         RegAllocInst::AluRR { op: _, dst, src } => {
             let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
-            mk(rbit(dst) | rbit(src), rbit(dst), false, true, !barrier, barrier, None, None)
+            mk(
+                rbit(dst) | rbit(src),
+                rbit(dst),
+                false,
+                true,
+                !barrier,
+                barrier,
+                None,
+                None,
+            )
         }
         RegAllocInst::AluRI8 { op: _, dst, .. } | RegAllocInst::AluRI32 { op: _, dst, .. } => {
             let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
-            mk(rbit(dst), rbit(dst), false, true, !barrier, barrier, None, None)
+            mk(
+                rbit(dst),
+                rbit(dst),
+                false,
+                true,
+                !barrier,
+                barrier,
+                None,
+                None,
+            )
         }
-        RegAllocInst::ImulRR { dst, src } => {
-            mk(rbit(dst) | rbit(src), rbit(dst), false, false, true, false, None, None)
-        }
-        RegAllocInst::ShiftCl { op: _, dst } => {
-            mk(rbit(dst) | rbit(Gpr::Rcx), rbit(dst), false, false, true, false, None, None)
-        }
+        RegAllocInst::ImulRR { dst, src } => mk(
+            rbit(dst) | rbit(src),
+            rbit(dst),
+            false,
+            false,
+            true,
+            false,
+            None,
+            None,
+        ),
+        RegAllocInst::ShiftCl { op: _, dst } => mk(
+            rbit(dst) | rbit(Gpr::Rcx),
+            rbit(dst),
+            false,
+            false,
+            true,
+            false,
+            None,
+            None,
+        ),
         RegAllocInst::ShiftImm8 { op: _, dst, .. } | RegAllocInst::ShiftOne { op: _, dst } => {
             mk(rbit(dst), rbit(dst), false, false, true, false, None, None)
         }
-        RegAllocInst::CmpRR { lhs, rhs } => {
-            mk(rbit(lhs) | rbit(rhs), 0, false, true, true, false, None, None)
-        }
+        RegAllocInst::CmpRR { lhs, rhs } => mk(
+            rbit(lhs) | rbit(rhs),
+            0,
+            false,
+            true,
+            true,
+            false,
+            None,
+            None,
+        ),
         RegAllocInst::CmpRI8 { lhs, .. } | RegAllocInst::CmpRI32 { lhs, .. } => {
             mk(rbit(lhs), 0, false, true, true, false, None, None)
         }
         RegAllocInst::TestSelf(r) => mk(rbit(r), 0, false, true, true, false, None, None),
         RegAllocInst::IncReg(r) => mk(rbit(r), rbit(r), false, false, true, false, None, None),
-        RegAllocInst::SetccAl(_) => {
-            mk(rbit(Gpr::Rax), rbit(Gpr::Rax), true, false, false, false, None, None)
-        }
-        RegAllocInst::MovzxAl { dst } => {
-            mk(rbit(Gpr::Rax), rbit(dst), false, false, true, false, None, None)
-        }
-        RegAllocInst::LoadSpill { dst, disp8 } => {
-            mk(rbit(Gpr::Rbp), rbit(dst), false, false, true, false, Some(u32::from(disp8)), None)
-        }
-        RegAllocInst::LoadSpillNeg128 { dst } => {
-            mk(rbit(Gpr::Rbp), rbit(dst), false, false, true, false, Some(128), None)
-        }
-        RegAllocInst::LoadSpill32 { dst, disp32 } => {
-            mk(rbit(Gpr::Rbp), rbit(dst), false, false, true, false, Some(disp32), None)
-        }
-        RegAllocInst::StoreSpill { disp8, src } => {
-            mk(rbit(Gpr::Rbp) | rbit(src), 0, false, false, false, false, None, Some(u32::from(disp8)))
-        }
-        RegAllocInst::StoreSpillNeg128 { src } => {
-            mk(rbit(Gpr::Rbp) | rbit(src), 0, false, false, false, false, None, Some(128))
-        }
-        RegAllocInst::StoreSpill32 { disp32, src } => {
-            mk(rbit(Gpr::Rbp) | rbit(src), 0, false, false, false, false, None, Some(disp32))
-        }
-        RegAllocInst::CmpSpillImm8 { disp, .. } | RegAllocInst::CmpSpillImm32 { disp, .. } => {
-            mk(rbit(Gpr::Rbp), 0, false, true, false, false, Some(spill_disp_offset(disp)), None)
-        }
+        RegAllocInst::SetccAl(_) => mk(
+            rbit(Gpr::Rax),
+            rbit(Gpr::Rax),
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        RegAllocInst::MovzxAl { dst } => mk(
+            rbit(Gpr::Rax),
+            rbit(dst),
+            false,
+            false,
+            true,
+            false,
+            None,
+            None,
+        ),
+        RegAllocInst::LoadSpill { dst, disp8 } => mk(
+            rbit(Gpr::Rbp),
+            rbit(dst),
+            false,
+            false,
+            true,
+            false,
+            Some(u32::from(disp8)),
+            None,
+        ),
+        RegAllocInst::LoadSpillNeg128 { dst } => mk(
+            rbit(Gpr::Rbp),
+            rbit(dst),
+            false,
+            false,
+            true,
+            false,
+            Some(128),
+            None,
+        ),
+        RegAllocInst::LoadSpill32 { dst, disp32 } => mk(
+            rbit(Gpr::Rbp),
+            rbit(dst),
+            false,
+            false,
+            true,
+            false,
+            Some(disp32),
+            None,
+        ),
+        RegAllocInst::StoreSpill { disp8, src } => mk(
+            rbit(Gpr::Rbp) | rbit(src),
+            0,
+            false,
+            false,
+            false,
+            false,
+            None,
+            Some(u32::from(disp8)),
+        ),
+        RegAllocInst::StoreSpillNeg128 { src } => mk(
+            rbit(Gpr::Rbp) | rbit(src),
+            0,
+            false,
+            false,
+            false,
+            false,
+            None,
+            Some(128),
+        ),
+        RegAllocInst::StoreSpill32 { disp32, src } => mk(
+            rbit(Gpr::Rbp) | rbit(src),
+            0,
+            false,
+            false,
+            false,
+            false,
+            None,
+            Some(disp32),
+        ),
+        RegAllocInst::CmpSpillImm8 { disp, .. } | RegAllocInst::CmpSpillImm32 { disp, .. } => mk(
+            rbit(Gpr::Rbp),
+            0,
+            false,
+            true,
+            false,
+            false,
+            Some(spill_disp_offset(disp)),
+            None,
+        ),
         RegAllocInst::LoadMemIdx { dst, base, idx }
         | RegAllocInst::LoadMemIdxSubForcedRex { dst, base, idx, .. }
-        | RegAllocInst::LoadMemIdxSubCompact { dst, base, idx, .. } => {
-            mk(rbit(base) | rbit(idx), rbit(dst), false, false, false, false, None, None)
-        }
-        RegAllocInst::LoadMemDisp { dst, base, .. } => {
-            mk(rbit(base), rbit(dst), false, false, false, false, None, None)
-        }
+        | RegAllocInst::LoadMemIdxSubCompact { dst, base, idx, .. } => mk(
+            rbit(base) | rbit(idx),
+            rbit(dst),
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        RegAllocInst::LoadMemDisp { dst, base, .. } => mk(
+            rbit(base),
+            rbit(dst),
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
         RegAllocInst::StoreMemIdx { base, idx, src }
         | RegAllocInst::StoreMemIdxSubForcedRex { base, idx, src, .. }
-        | RegAllocInst::StoreMemIdxSubCompact { base, idx, src, .. } => {
-            mk(rbit(base) | rbit(idx) | rbit(src), 0, false, false, false, false, None, None)
+        | RegAllocInst::StoreMemIdxSubCompact { base, idx, src, .. } => mk(
+            rbit(base) | rbit(idx) | rbit(src),
+            0,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        RegAllocInst::StoreMemDisp { base, src, .. } => mk(
+            rbit(base) | rbit(src),
+            0,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        RegAllocInst::Bswap16Reg(r) | RegAllocInst::Bswap32Reg(r) | RegAllocInst::Bswap64Reg(r) => {
+            mk(rbit(r), rbit(r), false, false, true, false, None, None)
         }
-        RegAllocInst::StoreMemDisp { base, src, .. } => {
-            mk(rbit(base) | rbit(src), 0, false, false, false, false, None, None)
-        }
-        RegAllocInst::Bswap16Reg(r)
-        | RegAllocInst::Bswap32Reg(r)
-        | RegAllocInst::Bswap64Reg(r) => mk(rbit(r), rbit(r), false, false, true, false, None, None),
         RegAllocInst::JccRel32 { .. }
         | RegAllocInst::JccRel8 { .. }
         | RegAllocInst::JmpRel32 { .. }
@@ -968,8 +1120,7 @@ fn optimize_regalloc_asm(asm: AsmProgram) -> AsmProgram {
                     compact_flags.push(flags_live_after[i]);
                 }
             }
-            let mut out: Vec<TypedAsmItem<RegAllocInst>> =
-                Vec::with_capacity(compact_items.len());
+            let mut out: Vec<TypedAsmItem<RegAllocInst>> = Vec::with_capacity(compact_items.len());
             let mut i = 0usize;
             while i < compact_items.len() {
                 if i + 1 < compact_items.len() {
@@ -1204,7 +1355,11 @@ impl TargetBackendKit for X86_64BackendKit {
         // and from `SCRATCH_A` (`rax`), so parallel-copy resolution handles any combination cleanly.
         let mut entry_moves = Vec::with_capacity(func.entry_vregs.len());
         for (idx, &vreg) in func.entry_vregs.iter().enumerate() {
-            let dst_loc = alloc.assignments.get(&vreg).copied().unwrap_or(AssignedLoc::Dead);
+            let dst_loc = alloc
+                .assignments
+                .get(&vreg)
+                .copied()
+                .unwrap_or(AssignedLoc::Dead);
             let dst = match dst_loc {
                 AssignedLoc::Reg(p) => CopyLoc::Reg(p),
                 AssignedLoc::Spill(off) => CopyLoc::Spill(off),
@@ -1315,13 +1470,25 @@ impl TargetBackendKit for X86_64BackendKit {
                     let else_has_copies = !func.blocks[else_edge.target.index()].params.is_empty();
 
                     let (cc_true, cc_false) = if let Some((_, cmp_op, lhs, rhs)) = fused_tail_cmp {
-                        let lloc = alloc.assignments.get(&lhs).copied().unwrap_or(AssignedLoc::Dead);
-                        let rloc = alloc.assignments.get(&rhs).copied().unwrap_or(AssignedLoc::Dead);
+                        let lloc = alloc
+                            .assignments
+                            .get(&lhs)
+                            .copied()
+                            .unwrap_or(AssignedLoc::Dead);
+                        let rloc = alloc
+                            .assignments
+                            .get(&rhs)
+                            .copied()
+                            .unwrap_or(AssignedLoc::Dead);
                         let swapped = emit_cmp_locs_maybe_swap(&mut asm, lloc, rloc)?;
                         let t = cmp_cc_swapped(cmp_op, swapped);
                         (t, invert_cc(t))
                     } else {
-                        let cond_loc = alloc.assignments.get(cond).copied().unwrap_or(AssignedLoc::Dead);
+                        let cond_loc = alloc
+                            .assignments
+                            .get(cond)
+                            .copied()
+                            .unwrap_or(AssignedLoc::Dead);
                         match cond_loc {
                             AssignedLoc::Reg(p) => {
                                 asm.push(RegAllocInst::TestSelf(gpr_from_phys(p)?));
@@ -1358,7 +1525,11 @@ impl TargetBackendKit for X86_64BackendKit {
                 }
                 MirTerminator::Return { value } => {
                     if !single_ret_vreg {
-                        let loc = alloc.assignments.get(value).copied().unwrap_or(AssignedLoc::Dead);
+                        let loc = alloc
+                            .assignments
+                            .get(value)
+                            .copied()
+                            .unwrap_or(AssignedLoc::Dead);
                         emit_load_loc(&mut asm, Gpr::Rax, loc)?;
                     }
                     if next_block.is_some() {
@@ -1467,10 +1638,11 @@ impl TargetBackendKit for X86_64BackendKit {
     }
 
     fn verify_encoded_roundtrip(&self, bytes: &[u8]) -> Result<usize, SharedRaError> {
-        let decoded = decode_stream_regalloc(bytes).map_err(|e| SharedRaError::LapRoundtripFailed {
-            isa: TargetIsa::X86_64,
-            detail: format!("decode_stream_regalloc failed: {e}"),
-        })?;
+        let decoded =
+            decode_stream_regalloc(bytes).map_err(|e| SharedRaError::LapRoundtripFailed {
+                isa: TargetIsa::X86_64,
+                detail: format!("decode_stream_regalloc failed: {e}"),
+            })?;
         let reencoded = encode_stream(&decoded).map_err(|e| SharedRaError::LapRoundtripFailed {
             isa: TargetIsa::X86_64,
             detail: format!("encode_stream failed: {e}"),
@@ -1497,7 +1669,11 @@ impl X86_64BackendKit {
         inst: &MirInst,
     ) -> Result<(), SharedRaError> {
         let loc_of = |v: VReg| -> AssignedLoc {
-            alloc.assignments.get(&v).copied().unwrap_or(AssignedLoc::Dead)
+            alloc
+                .assignments
+                .get(&v)
+                .copied()
+                .unwrap_or(AssignedLoc::Dead)
         };
 
         match inst {

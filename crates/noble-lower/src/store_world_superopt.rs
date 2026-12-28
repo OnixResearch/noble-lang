@@ -23,6 +23,7 @@ use noble_ssa::nssa_store_world_ir::{
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 
 use crate::nssa_call_emit::package_linked_pic_elf64_so;
+use crate::shared_ra::kits::x86_64::{regalloc_inst_effect, RaInstEffect as InstEffect};
 use crate::store_world_locations::{
     location_report, EmittedLoop, ImageFacts, LocationReport, SlotLocation,
 };
@@ -52,14 +53,7 @@ const SUPEROPT_POOL: [Gpr; 11] = [
     Gpr::R15,
 ];
 
-const ENTRY_ARG_REGS: [Gpr; 6] = [
-    Gpr::Rdi,
-    Gpr::Rsi,
-    Gpr::Rdx,
-    Gpr::Rcx,
-    Gpr::R8,
-    Gpr::R9,
-];
+const ENTRY_ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
 
 /// AVX2 SIMD vectorization pattern recognized by the superoptimizer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -903,7 +897,8 @@ fn detect_simd_loop(
                 ) = (tail[0], tail[1], tail[2], tail[3], tail[4])
                 {
                     let add_uses_ab = (*lhs == *a && *rhs == *b) || (*lhs == *b && *rhs == *a);
-                    let mask_is_u32 = (*m_lhs == *sum && consts.get(m_rhs).copied() == Some(0xffff_ffff))
+                    let mask_is_u32 = (*m_lhs == *sum
+                        && consts.get(m_rhs).copied() == Some(0xffff_ffff))
                         || (*m_rhs == *sum && consts.get(m_lhs).copied() == Some(0xffff_ffff));
                     let mirror_info = if tail.len() == 6 {
                         if let StoreWorldStmt::IfNz {
@@ -1269,10 +1264,9 @@ fn find_fused_conds(
                     idx += 2;
                     continue;
                 }
-                (
-                    StoreWorldStmt::BinOp { op, dst, .. },
-                    StoreWorldStmt::BreakIf { cond_slot },
-                ) if is_cmp_op(*op) && *dst == *cond_slot && single_def_use(*dst) => {
+                (StoreWorldStmt::BinOp { op, dst, .. }, StoreWorldStmt::BreakIf { cond_slot })
+                    if is_cmp_op(*op) && *dst == *cond_slot && single_def_use(*dst) =>
+                {
                     fused.insert(*dst);
                     idx += 2;
                     continue;
@@ -1365,11 +1359,7 @@ fn find_foldable_addr_indices(
         active.retain(|_, (base_idx, _)| *base_idx != slot);
     }
 
-    fn walk(
-        stmt: &StoreWorldStmt,
-        active: &mut BTreeMap<usize, (usize, i32)>,
-        ctx: &mut Ctx<'_>,
-    ) {
+    fn walk(stmt: &StoreWorldStmt, active: &mut BTreeMap<usize, (usize, i32)>, ctx: &mut Ctx<'_>) {
         match stmt {
             StoreWorldStmt::Pair(a, b) => {
                 walk(a, active, ctx);
@@ -1419,12 +1409,8 @@ fn find_foldable_addr_indices(
                 ctx.non_mem_idx_uses.insert(*src);
                 invalidate_slot(*dst, active);
             }
-            StoreWorldStmt::Load {
-                dst, base, idx, ..
-            }
-            | StoreWorldStmt::LoadBE {
-                dst, base, idx, ..
-            } => {
+            StoreWorldStmt::Load { dst, base, idx, .. }
+            | StoreWorldStmt::LoadBE { dst, base, idx, .. } => {
                 ctx.non_mem_idx_uses.insert(*base);
                 if active.contains_key(idx) {
                     ctx.mem_idx_uses.insert(*idx);
@@ -1433,12 +1419,8 @@ fn find_foldable_addr_indices(
                 }
                 invalidate_slot(*dst, active);
             }
-            StoreWorldStmt::Store {
-                base, idx, val, ..
-            }
-            | StoreWorldStmt::StoreBE {
-                base, idx, val, ..
-            } => {
+            StoreWorldStmt::Store { base, idx, val, .. }
+            | StoreWorldStmt::StoreBE { base, idx, val, .. } => {
                 ctx.non_mem_idx_uses.insert(*base);
                 ctx.non_mem_idx_uses.insert(*val);
                 if active.contains_key(idx) {
@@ -1573,9 +1555,9 @@ fn collect_known_u32_slots(
     ) {
         match stmt {
             StoreWorldStmt::Nop
-        | StoreWorldStmt::Store { .. }
-        | StoreWorldStmt::StoreBE { .. }
-        | StoreWorldStmt::BreakIf { cond_slot: _ } => {}
+            | StoreWorldStmt::Store { .. }
+            | StoreWorldStmt::StoreBE { .. }
+            | StoreWorldStmt::BreakIf { cond_slot: _ } => {}
             StoreWorldStmt::Pair(a, b) => {
                 prune_non_u32_writes(a, consts, known, changed);
                 prune_non_u32_writes(b, consts, known, changed);
@@ -1617,9 +1599,7 @@ fn collect_known_u32_slots(
                     }
                     ScalarBinOp::Shr => {
                         slot_is_u32(*lhs, known, consts)
-                            || consts
-                                .get(rhs)
-                                .is_some_and(|&sh| (sh & 63) >= 32)
+                            || consts.get(rhs).is_some_and(|&sh| (sh & 63) >= 32)
                     }
                     ScalarBinOp::Eq
                     | ScalarBinOp::Ne
@@ -1717,11 +1697,7 @@ fn update_sub64_defs_for_stmt(
     }
 }
 
-fn match_u32_mask_operand(
-    lhs: usize,
-    rhs: usize,
-    consts: &BTreeMap<usize, u64>,
-) -> Option<usize> {
+fn match_u32_mask_operand(lhs: usize, rhs: usize, consts: &BTreeMap<usize, u64>) -> Option<usize> {
     if consts.get(&rhs).copied() == Some(0xffff_ffff) {
         Some(lhs)
     } else if consts.get(&lhs).copied() == Some(0xffff_ffff) {
@@ -1923,9 +1899,7 @@ fn match_rol32_imm_4(
                 && temp_ok(*t2)
                 && temp_ok(*t3)
             {
-                if let (Some(&k_raw), Some(&rk_raw)) =
-                    (consts.get(&k_slot), consts.get(&rk_slot))
-                {
+                if let (Some(&k_raw), Some(&rk_raw)) = (consts.get(&k_slot), consts.get(&rk_slot)) {
                     let k = k_raw & 63;
                     let rk = rk_raw & 63;
                     if (1..=31).contains(&k) && k + rk == 32 {
@@ -1949,9 +1923,8 @@ fn match_peephole_at(
     let consts = ctx.consts;
     let known_u32 = ctx.known_u32;
     let temp_ok = |s: usize| ctx.eligible_temps.contains(&s);
-    let is_u32 = |s: usize| {
-        known_u32.contains(&s) || consts.get(&s).is_some_and(|&v| v <= 0xffff_ffff)
-    };
+    let is_u32 =
+        |s: usize| known_u32.contains(&s) || consts.get(&s).is_some_and(|&v| v <= 0xffff_ffff);
 
     // 0. Parallel copy / permutation block (`tmp_i = copy src_i; ...; dst_i = copy tmp_i`).
     if let StoreWorldStmt::Copy {
@@ -2023,19 +1996,11 @@ fn match_peephole_at(
             rhs,
         } = seq[idx]
         {
-            if is_u32(*lhs)
-                && is_u32(*rhs)
-                && *xor_d != *lhs
-                && *xor_d != *rhs
-                && temp_ok(*xor_d)
-            {
+            if is_u32(*lhs) && is_u32(*rhs) && *xor_d != *lhs && *xor_d != *rhs && temp_ok(*xor_d) {
                 if let Some((rot_x, shamt, dst, rtemps)) =
                     match_rol32_imm_4(seq, idx + 1, ctx, Some(*xor_d))
                 {
-                    if rot_x == *xor_d
-                        && dst != *xor_d
-                        && !rtemps.contains(xor_d)
-                    {
+                    if rot_x == *xor_d && dst != *xor_d && !rtemps.contains(xor_d) {
                         return Some(PeepholeMatch::with_temp_usage(
                             FusedPeephole::XorRol32Imm {
                                 lhs: *lhs,
@@ -2343,11 +2308,7 @@ fn match_peephole_at(
             },
         ) = (seq[idx], seq[idx + 1])
         {
-            if *dst != *t
-                && temp_ok(*t)
-                && !consts.contains_key(a)
-                && !consts.contains_key(b)
-            {
+            if *dst != *t && temp_ok(*t) && !consts.contains_key(a) && !consts.contains_key(b) {
                 let disp_opt = if *l2 == *t {
                     consts.get(r2).copied().and_then(fits_i32)
                 } else if *r2 == *t {
@@ -2773,7 +2734,8 @@ impl LiveStats {
         let w = 1u64 << (depth.min(6) * 3);
         let touch_use = |this: &mut Self, slot: usize, pos: usize| {
             if let Some(&(base_idx, _)) = ctx.folded_addr.get(&slot) {
-                if !ctx.consts.contains_key(&base_idx) || ctx.hoistable_imm64.contains_key(&base_idx)
+                if !ctx.consts.contains_key(&base_idx)
+                    || ctx.hoistable_imm64.contains_key(&base_idx)
                 {
                     this.touch(base_idx, pos, w);
                 }
@@ -3343,11 +3305,13 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
 
 fn superopt_encode_err(err: X86ExtEncodeError) -> CallError {
     let code = match err {
-        X86ExtEncodeError::Base(crate::x86_typed::X86EncodeError::InvalidSpillOffset { .. })
+        X86ExtEncodeError::Base(crate::x86_typed::X86EncodeError::InvalidSpillOffset {
+            ..
+        })
         | X86ExtEncodeError::Base(crate::x86_typed::X86EncodeError::InvalidSpillDisp8 { .. })
-        | X86ExtEncodeError::Base(crate::x86_typed::X86EncodeError::InvalidSpillDisp32 { .. }) => {
-            "E_SUPEROPT_FRAME_OVERFLOW"
-        }
+        | X86ExtEncodeError::Base(crate::x86_typed::X86EncodeError::InvalidSpillDisp32 {
+            ..
+        }) => "E_SUPEROPT_FRAME_OVERFLOW",
         X86ExtEncodeError::Base(crate::x86_typed::X86EncodeError::BranchOutOfRange {
             width: "rel8",
             ..
@@ -3454,7 +3418,11 @@ fn emit_add_rsp(
 }
 
 fn emit_alu_rr(asm: &mut TypedAsmProgram<SuperoptTypedInst>, op: AluOp, dst: Gpr, src: Gpr) {
-    asm.push(SuperoptTypedInst::Base(RegAllocInst::AluRR { op, dst, src }));
+    asm.push(SuperoptTypedInst::Base(RegAllocInst::AluRR {
+        op,
+        dst,
+        src,
+    }));
 }
 
 fn emit_alu_ri(asm: &mut TypedAsmProgram<SuperoptTypedInst>, op: AluOp, dst: Gpr, imm: i32) {
@@ -3662,8 +3630,8 @@ fn emit_cmp_stack_imm(
     off: u32,
     imm: i32,
 ) -> Result<(), CallError> {
-    let disp = SpillDisp::from_offset(off)
-        .map_err(|e| superopt_encode_err(X86ExtEncodeError::Base(e)))?;
+    let disp =
+        SpillDisp::from_offset(off).map_err(|e| superopt_encode_err(X86ExtEncodeError::Base(e)))?;
     if let Some(imm8) = fits_i8(imm) {
         asm.push(SuperoptTypedInst::Base(RegAllocInst::CmpSpillImm8 {
             disp,
@@ -3805,10 +3773,7 @@ fn emit_vpaddd(
     stats.avx2_instructions_emitted += 1;
 }
 
-fn emit_vzeroupper(
-    asm: &mut TypedAsmProgram<SuperoptTypedInst>,
-    stats: &mut SuperoptPassStats,
-) {
+fn emit_vzeroupper(asm: &mut TypedAsmProgram<SuperoptTypedInst>, stats: &mut SuperoptPassStats) {
     asm.push(SuperoptTypedInst::Vzeroupper);
     stats.avx2_instructions_emitted += 1;
 }
@@ -3846,7 +3811,11 @@ fn invert_cc(cc: CondCode) -> CondCode {
 
 fn cmp_jcc_swapped(op: ScalarBinOp, swapped: bool, jump_if_true: bool) -> CondCode {
     let cc = cmp_cc_swapped(op, swapped);
-    if jump_if_true { cc } else { invert_cc(cc) }
+    if jump_if_true {
+        cc
+    } else {
+        invert_cc(cc)
+    }
 }
 
 // ============================================================================
@@ -3902,12 +3871,13 @@ impl<'a> SuperoptEmitter<'a> {
                 emit_mov_imm(&mut self.asm, scratch, imm, &mut self.stats);
                 Ok(scratch)
             }
-            SlotLoc::Dead | SlotLoc::FusedCond | SlotLoc::FusedTemp | SlotLoc::FoldedAddr { .. } => {
-                Err(CallError::new(
-                    "E_SUPEROPT_NON_MATERIALIZED",
-                    format!("internal error: direct read of non-materialized slot {slot}"),
-                ))
-            }
+            SlotLoc::Dead
+            | SlotLoc::FusedCond
+            | SlotLoc::FusedTemp
+            | SlotLoc::FoldedAddr { .. } => Err(CallError::new(
+                "E_SUPEROPT_NON_MATERIALIZED",
+                format!("internal error: direct read of non-materialized slot {slot}"),
+            )),
         }
     }
 
@@ -3916,7 +3886,10 @@ impl<'a> SuperoptEmitter<'a> {
             SlotLoc::Reg(r) => emit_mov_rr(&mut self.asm, dst, r),
             SlotLoc::Stack(off) => emit_load_stack(&mut self.asm, dst, off)?,
             SlotLoc::Const(imm) => emit_mov_imm(&mut self.asm, dst, imm, &mut self.stats),
-            SlotLoc::Dead | SlotLoc::FusedCond | SlotLoc::FusedTemp | SlotLoc::FoldedAddr { .. } => {
+            SlotLoc::Dead
+            | SlotLoc::FusedCond
+            | SlotLoc::FusedTemp
+            | SlotLoc::FoldedAddr { .. } => {
                 return Err(CallError::new(
                     "E_SUPEROPT_NON_MATERIALIZED",
                     format!("internal error: load of non-materialized slot {slot}"),
@@ -3992,9 +3965,7 @@ impl<'a> SuperoptEmitter<'a> {
                 self.plan.slot_locs.get(*dst),
                 Some(SlotLoc::Dead | SlotLoc::FusedTemp | SlotLoc::FoldedAddr { .. })
             ),
-            StoreWorldStmt::Pair(a, b) => {
-                self.is_effectively_nop(a) && self.is_effectively_nop(b)
-            }
+            StoreWorldStmt::Pair(a, b) => self.is_effectively_nop(a) && self.is_effectively_nop(b),
             _ => false,
         }
     }
@@ -4164,13 +4135,12 @@ impl<'a> SuperoptEmitter<'a> {
             ScalarBinOp::Bxor => (AluOp::Bxor, true),
             _ => unreachable!(),
         };
-        let both_u32_bitwise = matches!(
-            op,
-            ScalarBinOp::Band | ScalarBinOp::Bor | ScalarBinOp::Bxor
-        ) && (self.plan.known_u32.contains(&lhs)
-            || matches!(lhs_loc, SlotLoc::Const(v) if v <= 0xffff_ffff))
-            && (self.plan.known_u32.contains(&rhs)
-                || matches!(rhs_loc, SlotLoc::Const(v) if v <= 0xffff_ffff));
+        let both_u32_bitwise =
+            matches!(op, ScalarBinOp::Band | ScalarBinOp::Bor | ScalarBinOp::Bxor)
+                && (self.plan.known_u32.contains(&lhs)
+                    || matches!(lhs_loc, SlotLoc::Const(v) if v <= 0xffff_ffff))
+                && (self.plan.known_u32.contains(&rhs)
+                    || matches!(rhs_loc, SlotLoc::Const(v) if v <= 0xffff_ffff));
         let emit_rr = |asm: &mut TypedAsmProgram<SuperoptTypedInst>, d: Gpr, s: Gpr| {
             if both_u32_bitwise {
                 emit_alu32_rr(asm, alu_op, d, s);
@@ -4421,11 +4391,9 @@ impl<'a> SuperoptEmitter<'a> {
         let exit_lbl = self.asm.new_label();
         self.asm.bind_label(head_lbl);
         let swapped = self.emit_cmp_slots_maybe_swap(iter_slot, count_slot)?;
-        self.asm.jcc(
-            cmp_jcc_swapped(ScalarBinOp::Ult, swapped, false),
-            exit_lbl,
-        ); // exit if !(iter < count)
-        // A break skips the increment, and exits only the innermost loop.
+        self.asm
+            .jcc(cmp_jcc_swapped(ScalarBinOp::Ult, swapped, false), exit_lbl); // exit if !(iter < count)
+                                                                               // A break skips the increment, and exits only the innermost loop.
         let outer = self.loop_exit.replace(exit_lbl);
         let result = self.emit_stmt(body);
         self.loop_exit = outer;
@@ -4579,8 +4547,20 @@ impl<'a> SuperoptEmitter<'a> {
                     None => true,
                     Some(md) => {
                         provably_no_forward_overlap(md, 0, src1_slot, span, &self.plan.origins)
-                            && provably_no_forward_overlap(md, 0, src2_slot, span, &self.plan.origins)
-                            && provably_no_forward_overlap(md, 0, dst_slot, span, &self.plan.origins)
+                            && provably_no_forward_overlap(
+                                md,
+                                0,
+                                src2_slot,
+                                span,
+                                &self.plan.origins,
+                            )
+                            && provably_no_forward_overlap(
+                                md,
+                                0,
+                                dst_slot,
+                                span,
+                                &self.plan.origins,
+                            )
                     }
                 };
                 let need_guard = !no_ov1 || !no_ov2 || !no_ov_m;
@@ -4861,10 +4841,7 @@ impl<'a> SuperoptEmitter<'a> {
         };
         match kind {
             FusedPeephole::Rol64Imm {
-                src_x,
-                shamt,
-                dst,
-                ..
+                src_x, shamt, dst, ..
             } => {
                 let dst_loc = self.loc(dst)?;
                 if is_non_mat(dst_loc) {
@@ -4902,10 +4879,7 @@ impl<'a> SuperoptEmitter<'a> {
             }
 
             FusedPeephole::Rol32Imm {
-                src_x,
-                shamt,
-                dst,
-                ..
+                src_x, shamt, dst, ..
             } => {
                 let dst_loc = self.loc(dst)?;
                 if is_non_mat(dst_loc) {
@@ -5097,7 +5071,9 @@ impl<'a> SuperoptEmitter<'a> {
                 let rhs_loc = self.loc(rhs)?;
                 self.stats.alu32_wrap_folded += 1;
                 let target = match dst_loc {
-                    SlotLoc::Reg(dr) if rhs_loc != SlotLoc::Reg(dr) || lhs_loc == SlotLoc::Reg(dr) => {
+                    SlotLoc::Reg(dr)
+                        if rhs_loc != SlotLoc::Reg(dr) || lhs_loc == SlotLoc::Reg(dr) =>
+                    {
                         dr
                     }
                     _ => Gpr::Rax,
@@ -5119,10 +5095,7 @@ impl<'a> SuperoptEmitter<'a> {
             }
 
             FusedPeephole::Mul32ImmWrap {
-                src_x,
-                imm32,
-                dst,
-                ..
+                src_x, imm32, dst, ..
             } => {
                 let dst_loc = self.loc(dst)?;
                 if is_non_mat(dst_loc) {
@@ -5452,7 +5425,10 @@ impl<'a> SuperoptEmitter<'a> {
                             then_body,
                             else_body,
                         },
-                    ) if is_cmp_op(*op) && *dst == *cond && self.loc(*dst)? == SlotLoc::FusedCond => {
+                    ) if is_cmp_op(*op)
+                        && *dst == *cond
+                        && self.loc(*dst)? == SlotLoc::FusedCond =>
+                    {
                         if !(self.is_effectively_nop(then_body)
                             && self.is_effectively_nop(else_body))
                         {
@@ -5726,13 +5702,6 @@ impl<'a> SuperoptEmitter<'a> {
 // Pass 4: Post-Emission Basic-Block Machine Peephole & Spill/Move Optimizer
 // ============================================================================
 
-fn spill_disp_offset(disp: SpillDisp) -> u32 {
-    match disp {
-        SpillDisp::Disp8(off) => u32::from(off),
-        SpillDisp::Disp32(off) => off,
-    }
-}
-
 fn load_spill_info(inst: SuperoptTypedInst) -> Option<(Gpr, u32)> {
     match inst {
         SuperoptTypedInst::Base(RegAllocInst::LoadSpill { dst, disp8 }) => {
@@ -5755,27 +5724,12 @@ fn store_spill_info(inst: SuperoptTypedInst) -> Option<(u32, Gpr)> {
     }
 }
 
-/// Exact `(uses_mask, defs_mask, reads_flags, writes_all_flags, pure_reg_def, reads_spill_off, writes_spill_off)`
-/// for a single [`SuperoptTypedInst`] (exhaustive, zero wildcards).
-#[derive(Clone, Copy, Debug)]
-struct InstEffect {
-    uses_mask: u16,
-    defs_mask: u16,
-    reads_flags: bool,
-    writes_all_flags: bool,
-    /// True iff instruction has NO memory/stack/side effect and can be deleted when its def reg
-    /// (and flags, if `writes_all_flags`) are dead.
-    pure_elim_ok: bool,
-    /// True iff instruction resets abstract basic-block tracking (stack-pointer / call / ret / trap).
-    barrier: bool,
-    read_spill: Option<u32>,
-    write_spill: Option<u32>,
-}
-
 const fn rbit(g: Gpr) -> u16 {
     1u16 << g.enc()
 }
 
+/// Exact `(uses_mask, defs_mask, reads_flags, writes_all_flags, pure_reg_def, reads_spill_off, writes_spill_off)`
+/// for a single [`SuperoptTypedInst`] (exhaustive, zero wildcards).
 fn superopt_inst_effect(inst: SuperoptTypedInst) -> InstEffect {
     let base = |uses_mask: u16,
                 defs_mask: u16,
@@ -5796,119 +5750,7 @@ fn superopt_inst_effect(inst: SuperoptTypedInst) -> InstEffect {
     };
 
     match inst {
-        SuperoptTypedInst::Base(ri) => match ri {
-            RegAllocInst::PushReg(r) => {
-                base(rbit(r) | rbit(Gpr::Rsp), rbit(Gpr::Rsp), false, false, false, true, None, None)
-            }
-            RegAllocInst::PopReg(r) => {
-                base(rbit(Gpr::Rsp), rbit(r) | rbit(Gpr::Rsp), false, false, false, true, None, None)
-            }
-            RegAllocInst::MovRR { dst, src } => {
-                let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
-                base(rbit(src), rbit(dst), false, false, !barrier, barrier, None, None)
-            }
-            RegAllocInst::MovImm64 { dst, .. }
-            | RegAllocInst::MovImm32Z { dst, .. }
-            | RegAllocInst::MovImm32S { dst, .. } => {
-                let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
-                base(0, rbit(dst), false, false, !barrier, barrier, None, None)
-            }
-            RegAllocInst::XorSelf32 { dst } => {
-                let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
-                base(0, rbit(dst), false, true, !barrier, barrier, None, None)
-            }
-            RegAllocInst::AluRR { op: _, dst, src } => {
-                let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
-                base(rbit(dst) | rbit(src), rbit(dst), false, true, !barrier, barrier, None, None)
-            }
-            RegAllocInst::AluRI8 { op: _, dst, imm8: _ }
-            | RegAllocInst::AluRI32 { op: _, dst, imm32: _ } => {
-                let barrier = dst == Gpr::Rsp || dst == Gpr::Rbp;
-                base(rbit(dst), rbit(dst), false, true, !barrier, barrier, None, None)
-            }
-            RegAllocInst::ImulRR { dst, src } => {
-                base(rbit(dst) | rbit(src), rbit(dst), false, false, true, false, None, None)
-            }
-            RegAllocInst::ShiftCl { op: _, dst } => {
-                base(rbit(dst) | rbit(Gpr::Rcx), rbit(dst), false, false, true, false, None, None)
-            }
-            RegAllocInst::ShiftImm8 { op: _, dst, shamt: _ }
-            | RegAllocInst::ShiftOne { op: _, dst } => {
-                base(rbit(dst), rbit(dst), false, false, true, false, None, None)
-            }
-            RegAllocInst::CmpRR { lhs, rhs } => {
-                base(rbit(lhs) | rbit(rhs), 0, false, true, true, false, None, None)
-            }
-            RegAllocInst::CmpRI8 { lhs, .. } | RegAllocInst::CmpRI32 { lhs, .. } => {
-                base(rbit(lhs), 0, false, true, true, false, None, None)
-            }
-            RegAllocInst::TestSelf(r) => {
-                base(rbit(r), 0, false, true, true, false, None, None)
-            }
-            RegAllocInst::IncReg(r) => {
-                base(rbit(r), rbit(r), false, false, true, false, None, None)
-            }
-            RegAllocInst::SetccAl(_) => {
-                // Partial write to AL: conservatively reads+writes Rax and reads flags.
-                base(rbit(Gpr::Rax), rbit(Gpr::Rax), true, false, false, false, None, None)
-            }
-            RegAllocInst::MovzxAl { dst } => {
-                base(rbit(Gpr::Rax), rbit(dst), false, false, true, false, None, None)
-            }
-            RegAllocInst::LoadSpill { dst, disp8 } => {
-                base(rbit(Gpr::Rbp), rbit(dst), false, false, true, false, Some(u32::from(disp8)), None)
-            }
-            RegAllocInst::LoadSpillNeg128 { dst } => {
-                base(rbit(Gpr::Rbp), rbit(dst), false, false, true, false, Some(128), None)
-            }
-            RegAllocInst::LoadSpill32 { dst, disp32 } => {
-                base(rbit(Gpr::Rbp), rbit(dst), false, false, true, false, Some(disp32), None)
-            }
-            RegAllocInst::StoreSpill { disp8, src } => {
-                base(rbit(Gpr::Rbp) | rbit(src), 0, false, false, false, false, None, Some(u32::from(disp8)))
-            }
-            RegAllocInst::StoreSpillNeg128 { src } => {
-                base(rbit(Gpr::Rbp) | rbit(src), 0, false, false, false, false, None, Some(128))
-            }
-            RegAllocInst::StoreSpill32 { disp32, src } => {
-                base(rbit(Gpr::Rbp) | rbit(src), 0, false, false, false, false, None, Some(disp32))
-            }
-            RegAllocInst::CmpSpillImm8 { disp, .. } | RegAllocInst::CmpSpillImm32 { disp, .. } => {
-                base(rbit(Gpr::Rbp), 0, false, true, false, false, Some(spill_disp_offset(disp)), None)
-            }
-            RegAllocInst::LoadMemIdx { dst, base: b, idx }
-            | RegAllocInst::LoadMemIdxSubForcedRex {
-                dst, base: b, idx, ..
-            }
-            | RegAllocInst::LoadMemIdxSubCompact {
-                dst, base: b, idx, ..
-            } => base(rbit(b) | rbit(idx), rbit(dst), false, false, false, false, None, None),
-            RegAllocInst::LoadMemDisp { dst, base: b, .. } => {
-                base(rbit(b), rbit(dst), false, false, false, false, None, None)
-            }
-            RegAllocInst::StoreMemIdx { base: b, idx, src }
-            | RegAllocInst::StoreMemIdxSubForcedRex {
-                base: b, idx, src, ..
-            }
-            | RegAllocInst::StoreMemIdxSubCompact {
-                base: b, idx, src, ..
-            } => base(rbit(b) | rbit(idx) | rbit(src), 0, false, false, false, false, None, None),
-            RegAllocInst::StoreMemDisp { base: b, src, .. } => {
-                base(rbit(b) | rbit(src), 0, false, false, false, false, None, None)
-            }
-            RegAllocInst::Bswap16Reg(r)
-            | RegAllocInst::Bswap32Reg(r)
-            | RegAllocInst::Bswap64Reg(r) => {
-                base(rbit(r), rbit(r), false, false, true, false, None, None)
-            }
-            RegAllocInst::JccRel32 { .. }
-            | RegAllocInst::JccRel8 { .. }
-            | RegAllocInst::JmpRel32 { .. }
-            | RegAllocInst::JmpRel8 { .. }
-            | RegAllocInst::CallRel32 { .. }
-            | RegAllocInst::Ret
-            | RegAllocInst::Int3 => base(0xFFFF, 0xFFFF, true, false, false, true, None, None),
-        },
+        SuperoptTypedInst::Base(ri) => regalloc_inst_effect(ri),
         SuperoptTypedInst::Mov32ZextRR { dst, src }
         | SuperoptTypedInst::ImulRRI8 { dst, src, .. }
         | SuperoptTypedInst::ImulRRI32 { dst, src, .. }
@@ -5916,9 +5758,16 @@ fn superopt_inst_effect(inst: SuperoptTypedInst) -> InstEffect {
         | SuperoptTypedInst::Imul32RRI32 { dst, src, .. } => {
             base(rbit(src), rbit(dst), false, false, true, false, None, None)
         }
-        SuperoptTypedInst::Alu32RR { op: _, dst, src } => {
-            base(rbit(dst) | rbit(src), rbit(dst), false, true, true, false, None, None)
-        }
+        SuperoptTypedInst::Alu32RR { op: _, dst, src } => base(
+            rbit(dst) | rbit(src),
+            rbit(dst),
+            false,
+            true,
+            true,
+            false,
+            None,
+            None,
+        ),
         SuperoptTypedInst::Alu32RI8 { op: _, dst, .. }
         | SuperoptTypedInst::Alu32RI32 { op: _, dst, .. } => {
             base(rbit(dst), rbit(dst), false, true, true, false, None, None)
@@ -5931,37 +5780,74 @@ fn superopt_inst_effect(inst: SuperoptTypedInst) -> InstEffect {
         | SuperoptTypedInst::Rol32Imm8 { dst: r, .. } => {
             base(rbit(r), rbit(r), false, false, true, false, None, None)
         }
-        SuperoptTypedInst::Rol64Cl(r) => {
-            base(rbit(r) | rbit(Gpr::Rcx), rbit(r), false, false, true, false, None, None)
-        }
-        SuperoptTypedInst::Neg64(r) => {
-            base(rbit(r), rbit(r), false, true, true, false, None, None)
-        }
+        SuperoptTypedInst::Rol64Cl(r) => base(
+            rbit(r) | rbit(Gpr::Rcx),
+            rbit(r),
+            false,
+            false,
+            true,
+            false,
+            None,
+            None,
+        ),
+        SuperoptTypedInst::Neg64(r) => base(rbit(r), rbit(r), false, true, true, false, None, None),
         SuperoptTypedInst::LeaDisp { dst, base: b, .. } => {
             base(rbit(b), rbit(dst), false, false, true, false, None, None)
         }
-        SuperoptTypedInst::LeaIdxDisp { dst, base: b, idx, .. } => {
-            base(rbit(b) | rbit(idx), rbit(dst), false, false, true, false, None, None)
-        }
-        SuperoptTypedInst::LoadMemIdxDisp { dst, base: b, idx, .. } => {
-            base(rbit(b) | rbit(idx), rbit(dst), false, false, false, false, None, None)
-        }
-        SuperoptTypedInst::StoreMemIdxDisp { base: b, idx, src, .. } => {
-            base(rbit(b) | rbit(idx) | rbit(src), 0, false, false, false, false, None, None)
-        }
+        SuperoptTypedInst::LeaIdxDisp {
+            dst, base: b, idx, ..
+        } => base(
+            rbit(b) | rbit(idx),
+            rbit(dst),
+            false,
+            false,
+            true,
+            false,
+            None,
+            None,
+        ),
+        SuperoptTypedInst::LoadMemIdxDisp {
+            dst, base: b, idx, ..
+        } => base(
+            rbit(b) | rbit(idx),
+            rbit(dst),
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
+        SuperoptTypedInst::StoreMemIdxDisp {
+            base: b, idx, src, ..
+        } => base(
+            rbit(b) | rbit(idx) | rbit(src),
+            0,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
         SuperoptTypedInst::VmovdquLoad { base: b, .. }
         | SuperoptTypedInst::VmovdquStore { base: b, .. } => {
             base(rbit(b), 0, false, false, false, false, None, None)
         }
         SuperoptTypedInst::VmovdquLoadIdx { base: b, idx, .. }
-        | SuperoptTypedInst::VmovdquStoreIdx { base: b, idx, .. } => {
-            base(rbit(b) | rbit(idx), 0, false, false, false, false, None, None)
-        }
+        | SuperoptTypedInst::VmovdquStoreIdx { base: b, idx, .. } => base(
+            rbit(b) | rbit(idx),
+            0,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+        ),
         SuperoptTypedInst::Vpaddd { .. }
         | SuperoptTypedInst::Vpxor { .. }
-        | SuperoptTypedInst::Vzeroupper => {
-            base(0, 0, false, false, false, false, None, None)
-        }
+        | SuperoptTypedInst::Vzeroupper => base(0, 0, false, false, false, false, None, None),
     }
 }
 
@@ -5997,11 +5883,17 @@ fn forward_superopt_read_operands(
         SuperoptTypedInst::Base(ri) => match ri {
             RegAllocInst::AluRR { op, dst, src } => {
                 let (ns, c) = fwd(src);
-                (SuperoptTypedInst::Base(RegAllocInst::AluRR { op, dst, src: ns }), c)
+                (
+                    SuperoptTypedInst::Base(RegAllocInst::AluRR { op, dst, src: ns }),
+                    c,
+                )
             }
             RegAllocInst::ImulRR { dst, src } => {
                 let (ns, c) = fwd(src);
-                (SuperoptTypedInst::Base(RegAllocInst::ImulRR { dst, src: ns }), c)
+                (
+                    SuperoptTypedInst::Base(RegAllocInst::ImulRR { dst, src: ns }),
+                    c,
+                )
             }
             RegAllocInst::CmpRR { lhs, rhs } => {
                 let (nl, c1) = fwd(lhs);
@@ -6013,11 +5905,17 @@ fn forward_superopt_read_operands(
             }
             RegAllocInst::CmpRI8 { lhs, imm8 } => {
                 let (nl, c) = fwd(lhs);
-                (SuperoptTypedInst::Base(RegAllocInst::CmpRI8 { lhs: nl, imm8 }), c)
+                (
+                    SuperoptTypedInst::Base(RegAllocInst::CmpRI8 { lhs: nl, imm8 }),
+                    c,
+                )
             }
             RegAllocInst::CmpRI32 { lhs, imm32 } => {
                 let (nl, c) = fwd(lhs);
-                (SuperoptTypedInst::Base(RegAllocInst::CmpRI32 { lhs: nl, imm32 }), c)
+                (
+                    SuperoptTypedInst::Base(RegAllocInst::CmpRI32 { lhs: nl, imm32 }),
+                    c,
+                )
             }
             RegAllocInst::TestSelf(r) => {
                 let (nr, c) = fwd(r);
@@ -6025,15 +5923,24 @@ fn forward_superopt_read_operands(
             }
             RegAllocInst::StoreSpill { disp8, src } => {
                 let (ns, c) = fwd(src);
-                (SuperoptTypedInst::Base(RegAllocInst::StoreSpill { disp8, src: ns }), c)
+                (
+                    SuperoptTypedInst::Base(RegAllocInst::StoreSpill { disp8, src: ns }),
+                    c,
+                )
             }
             RegAllocInst::StoreSpillNeg128 { src } => {
                 let (ns, c) = fwd(src);
-                (SuperoptTypedInst::Base(RegAllocInst::StoreSpillNeg128 { src: ns }), c)
+                (
+                    SuperoptTypedInst::Base(RegAllocInst::StoreSpillNeg128 { src: ns }),
+                    c,
+                )
             }
             RegAllocInst::StoreSpill32 { disp32, src } => {
                 let (ns, c) = fwd(src);
-                (SuperoptTypedInst::Base(RegAllocInst::StoreSpill32 { disp32, src: ns }), c)
+                (
+                    SuperoptTypedInst::Base(RegAllocInst::StoreSpill32 { disp32, src: ns }),
+                    c,
+                )
             }
             RegAllocInst::LoadMemDisp {
                 width,
@@ -6096,7 +6003,14 @@ fn forward_superopt_read_operands(
         }
         SuperoptTypedInst::ImulRRI32 { dst, src, imm32 } => {
             let (ns, c) = fwd(src);
-            (SuperoptTypedInst::ImulRRI32 { dst, src: ns, imm32 }, c)
+            (
+                SuperoptTypedInst::ImulRRI32 {
+                    dst,
+                    src: ns,
+                    imm32,
+                },
+                c,
+            )
         }
         SuperoptTypedInst::Imul32RRI8 { dst, src, imm8 } => {
             let (ns, c) = fwd(src);
@@ -6104,7 +6018,14 @@ fn forward_superopt_read_operands(
         }
         SuperoptTypedInst::Imul32RRI32 { dst, src, imm32 } => {
             let (ns, c) = fwd(src);
-            (SuperoptTypedInst::Imul32RRI32 { dst, src: ns, imm32 }, c)
+            (
+                SuperoptTypedInst::Imul32RRI32 {
+                    dst,
+                    src: ns,
+                    imm32,
+                },
+                c,
+            )
         }
         SuperoptTypedInst::LeaDisp { dst, base, disp } => {
             let (nb, c) = fwd(base);
@@ -6113,7 +6034,14 @@ fn forward_superopt_read_operands(
             } else {
                 disp
             };
-            (SuperoptTypedInst::LeaDisp { dst, base: nb, disp: nd }, c)
+            (
+                SuperoptTypedInst::LeaDisp {
+                    dst,
+                    base: nb,
+                    disp: nd,
+                },
+                c,
+            )
         }
         SuperoptTypedInst::LeaIdxDisp {
             dst,
@@ -6584,10 +6512,8 @@ fn optimize_superopt_asm(
             while i < compact_items.len() {
                 // Fallthrough `jmp L` immediately followed by `Label(L)`.
                 if i + 1 < compact_items.len() {
-                    if let (
-                        TypedAsmItem::JmpLabel { target },
-                        TypedAsmItem::Label(lbl),
-                    ) = (compact_items[i], compact_items[i + 1])
+                    if let (TypedAsmItem::JmpLabel { target }, TypedAsmItem::Label(lbl)) =
+                        (compact_items[i], compact_items[i + 1])
                     {
                         if target == lbl {
                             stats.peephole_moves_elided += 1;
@@ -6936,7 +6862,10 @@ pub fn compile_store_world_superopt(
             frame_bytes: plan.frame_bytes,
             epilogue_offset,
         },
-        plan.slot_locs.iter().map(|&loc| loc.report_location()).collect(),
+        plan.slot_locs
+            .iter()
+            .map(|&loc| loc.report_location())
+            .collect(),
         &loops,
         &|slot| plan.slot_locs.get(slot).and_then(|&loc| loc.const_value()),
     )?;
