@@ -1,0 +1,45 @@
+= Red-Team Round-2 Closure (`0` P0 / `0` P1), Upstream Lattice `else` (`40de784b`) & `-24.6%` Audited OS Shell Burn-Down (`957 -> 722` LOC)
+:scope: noble
+:status: verified
+:date: 2026-12-28
+:milestone: redteam-r2-closure-lattice-else-and-722-loc-shell
+
+== 1. Summary & Architectural Outcome
+
+Closed **all 2 P0**, **all 2 P1**, **all 2 P2**, and **1 P3** findings from the fresh-eyes red-team audit of `541ee745..75234eab` — including upstream `OnixResearch/lattice` commit `40de784b` (Rising-Tide Mandate) — while executing a two-slice subtractive burn-down that cut **`audited_os_syscall_shell_prod_loc` by `-235` LOC (`957 -> 722`, `-24.6%`)** under full Verus `--no-cheating` verification (`7,326/7,326` obligations, `0` errors) and raised `type_tripwires_min: 177 -> 179`.
+
+* **P0-1, P1-1, P2-1, P3-1 (`f30479ba` — Store-Core, Iroh-Store & Gate 17):**
+  * **Eliminated remote `ProofAdmitted` wire forgery & cross-spec/proof smuggling:** `reconcile_world_from_peer` and `sync_world_over_quic_bao` now reject any remote `ParetoAdmissionTier::ProofAdmitted` candidate fail-closed (`E_MERKLE_WORLD_UNADMITTED_CANDIDATE`). Added `reconcile_world_from_peer_admitting` and `sync_world_over_quic_bao_admitting` requiring consumer-owned `NpkgV3Admitted` re-admission for every remote `ProofAdmitted` candidate. Unified `verify_pareto_candidate_against_npkg_and_proof_bytes` across insert, reconcile, and `world_collect_reachable` (enforcing `spec_id`, `proof_table_blake3`, non-empty `proof_table_slice` byte equality, and container-derived `(isa_tag, code_bytes, stack_bytes)`).
+  * **Container-derived Pareto attributes (P1-1):** Removed caller-supplied `isa_tag`, `code_bytes`, and `stack_bytes` from `ParetoCandidateMetrics`, deriving all three strictly from the verified `.npkg` v3 structure (locked via new Gate 17 `TypeTripwire`s on `ParetoCandidateMetrics` and `reconcile_world_from_peer_admitting`, raising `type_tripwires_min: 177 -> 179`).
+  * **Anti-DoS & clean CAS writes (P2-1, P3-1):** `insert_pareto_candidate_inner` deterministically evicts `StructuralUnadmitted` entries before failing capacity when admitting a `ProofAdmitted` incumbent; `cmd_world_pareto` defers disk CAS writes until post-validation.
+* **P0-2, P1-2, P2-2 (`OnixResearch/lattice` `40de784b` + Noble `84dfd205`):**
+  * **Upstream Lattice `ConditionPredicate::Else` (`40de784b`, pushed to `github main`):** Added fail-closed `"else"` fallback predicate (valid at most once and strictly last; mutually exclusive with all prior branches in `shift_left/lint.rs` and `sim.rs`), closing silent exit-0 fail-open on non-JSON / malformed Condition stdout across the fleet.
+  * **Restored `MergePolicy::Collect` fan-in across all 11 workflows (`84dfd205`):** Fixed the `MergePolicy::Settled` (`available.take(1)`) fan-in regression by restoring `merge_policy = "collect"` (`collect_merge` / `merge_config`) on all 11 collector workflows (retaining `settled_merge` strictly for cleanup/`finally` joins) and upgrading all 11 Condition gates to `[json_eq:<ptr>=true, else]`.
+  * **Hardened `xtask/src/tools_wiring.rs` (P2-2):** Rewrote `audit_workflow_lattice_692_source` using whole comment-stripped whitespace-normalized scanning to block single- and multi-line `"contains:` predicates, block `"settled"` on fan-in collectors, and require `"else"` fallback in `common.ncl`.
+* **Audited OS Syscall Shell Burn-Down (`1157ab73`, `957 -> 722` LOC, `-235` LOC):**
+  * `tools/noble-verify-abi/src/os_exec_memory.rs` (`521 -> 384`, **`-137` LOC**): deleted dead `page_size`/`allocated_bytes`/`exec_u64_fn0`, eliminated all 4 ABI-specific `transmute` wrappers by promoting `pub sealed_entry_ptr` directly to `dogfood_runtime.rs`, and replaced 3 loosely-coupled region lifecycle fields with closed `enum OsRegionState { RwNx, RxClean(SealedExecRegion), Revoked }`.
+  * `crates/noble-os-port/src/lib.rs` (`413 -> 315`, **`-98` LOC**): unified bounded pipe/file reading onto one `read_bounded` + `std::io::copy` + single `out_h` thread handle, and lifted pure `split_path_env` & `host_is_linux_x86_64` into Verus-verified `#![no_std]` `crates/noble-verify-core/src/host_io.rs`.
+  * Locked `AUDITED_OS_SYSCALL_SHELL_PROD_LOC_CEILING = 722` in `xtask/src/hygiene.rs` and `docs/ratchet-ledger.json` (`0` unclaimed headroom).
+
+== 2. Verification Matrix
+
+[cols="2,3",options="header"]
+|===
+| Gate / Suite | Verified Result
+
+| `cargo --offline run -p xtask -- verify-verus` (`--no-cheating`) | **PASS (0 errors)** — `7,326/7,326` named production obligations, `1,940` spec_fns, `2,032` consts (`noble-verify-core` `1,552/1,554`, `noble-pcc` `868`, `noble-witness-check` `222`).
+| `noble-store-core` (`--no-default-features`, E2E, doc) + `world_quic_bao_sync_e2e` | **PASS** — `merkle_world_100x_e2e` `19/19`, doctests `29/29`, `world_quic_bao_sync_e2e` `6/6` (incl. Byzantine wire forgery, cross-spec, 256-entry DoS, and CLI pre-write controls).
+| `noble-os-port` + `noble-witness-check` + `noble-verify-abi` D1..D8 | **PASS** — `noble-os-port` `2/2`, `noble-witness-check` `44/44`, `abi_conformance` `7/7`, `dogfood_d1..d8` + `live_blake3_trampoline_hotswap_e2e` all PASS.
+| Upstream Lattice `40de784b` + `lattice pre-commit` + live `lattice run` | **PASS** — `lattice-core` `40/40`, `shift_left` `9/9`, `11/11` workflows (`22/22` sim scenarios, `0` deadlocks, `264 ms`), live multi-input `Collect` + non-JSON `else` fail-closed (`RC=1`).
+| `check-tools-wiring` + `check-tcb-hygiene` + `ratchet-scorecard` | **PASS** — `10/10` tools-wiring, `23/23` hygiene, `25/25` monotonic vs `origin/main` (`audited_os_syscall_shell_prod_loc = 722`, `type_tripwires = 179`, `compile_fail = 334`).
+|===
+
+== 3. Subtractive Hardening Scorecard & Upstream Friction
+
+* **Choke point collapsed:** Eliminated remote untrusted `ProofAdmitted` wire acceptance (`reconcile_world_from_peer` now rejects fail-closed without consumer `NpkgV3Admitted`), collapsed `OsExecMemoryPort` ABI `transmute` dispatchers (`4 -> 1` `pub sealed_entry_ptr`), and collapsed `StdHostIoPort` bounded I/O handles onto one `read_bounded` + `out_h`.
+* **Invariant shifted left:** Container-derived `(isa_tag, code_bytes, stack_bytes)` in `ParetoCandidateMetrics`, closed `enum OsRegionState`, Verus-verified `split_path_env` / `host_is_linux_x86_64`, and upstream Lattice `ConditionPredicate::Else` fail-closed fallback.
+* **Ratchet locked:** `audited_os_syscall_shell_prod_loc: 957 -> 722` (`-235` LOC), `type_tripwires_min: 177 -> 179`, `compile_fail_proofs_min = 334` (`25/25` monotonic vs `origin/main`, zero unclaimed headroom).
+* **Net TCB diff:** `-235` LOC in audited OS syscall shell (`0` unverified Rust TCB LOC, `noble-pcc = 0`, `max_code_line = 159 <= 160`, `line_packing = 0`).
+* **Next highest-leverage target:** Investigate and fix the pre-existing `tools/noble-verify-abi` `stdlib_cabi_refusal_e2e` (`-317` vs `-134`) and `noble-pcc` `chacha20_poly1305_e2e_proof` failures surfaced during full test runs, and re-run the live 13-node `noble-self-dogfood-100x-rsi.ncl` DAG end-to-end under Lattice `40de784b`.
+
+Upstream Friction: OnixResearch/lattice: missing fail-closed ConditionPredicate::Else fallback -> 40de784b (pushed to github main); OnixResearch/kiln: local fleet cluster quorum=false (503 fleet_cluster_not_leader)
