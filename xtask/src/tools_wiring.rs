@@ -39,6 +39,9 @@ pub const REQUIRED_WORKFLOW_COMMANDS: &[&str] = &[
     "distill-feedback",
     "store ablate",
     "store reflect",
+    "--commit-world-root",
+    "store index-nfd1",
+    "store world-status",
     "spec why",
 ];
 
@@ -74,7 +77,13 @@ pub const REQUIRED_CLI_WIRING: &[CliWiringSpec] = &[
     },
     CliWiringSpec {
         rel_path: "crates/noble-tools/src/bin/noble.rs",
-        required_subcommands: &["dogfood-gate", "two-level-guard", "compose"],
+        required_subcommands: &[
+            "dogfood-gate",
+            "two-level-guard",
+            "compose",
+            "index-nfd1",
+            "world-status",
+        ],
     },
     CliWiringSpec {
         rel_path: "tools/noble-execd/src/bin/noble-exec.rs",
@@ -82,7 +91,15 @@ pub const REQUIRED_CLI_WIRING: &[CliWiringSpec] = &[
     },
     CliWiringSpec {
         rel_path: "tools/noble-iroh-store/src/main.rs",
-        required_subcommands: &["rsi-market-hotswap", "link-dag", "hotswap-leaf"],
+        required_subcommands: &[
+            "rsi-market-hotswap",
+            "link-dag",
+            "hotswap-leaf",
+            "world-commit",
+            "world-pareto",
+            "world-reconcile",
+            "world-serve",
+        ],
     },
 ];
 
@@ -663,6 +680,9 @@ fn audit_formal_store_dag_composition_proofs(root: &Path) -> WiringCheckOutcome 
                 "theorem npkg_v3_magic_unique",
                 "theorem retired_nsto_magic_refuted",
                 "theorem store_native_npkg_v3_cas_dag_hotswap_exact",
+                "theorem pareto_dominates_trans",
+                "theorem dep_cut_early_cutoff_reuses_result",
+                "theorem merkle_equal_root_zero_transfer",
             ],
         ),
         (
