@@ -105,11 +105,8 @@ fn match_raw_string(chars: &[char], i: usize) -> Option<(usize, usize)> {
         return None;
     };
     let mut j = i + prefix_len;
-    let mut hashes = 0usize;
-    while j < n && chars[j] == '#' {
-        hashes += 1;
-        j += 1;
-    }
+    let hashes = chars[j..].iter().take_while(|&&c| c == '#').count();
+    j += hashes;
     if j >= n || chars[j] != '"' {
         return None;
     }
@@ -190,6 +187,23 @@ fn push_blank_preserving_newlines(out: &mut Vec<char>, slice: &[char]) {
     }
 }
 
+fn push_maybe_blanked(out: &mut Vec<char>, slice: &[char], blank: bool) {
+    if blank {
+        push_blank_preserving_newlines(out, slice);
+    } else {
+        out.extend_from_slice(slice);
+    }
+}
+
+fn blank_range_preserving_newlines(buf: &mut [char], lo: usize, hi: usize) {
+    let end = hi.min(buf.len());
+    for ch in &mut buf[lo..end] {
+        if *ch != '\n' {
+            *ch = ' ';
+        }
+    }
+}
+
 /// Rust-aware comment (nested `/* ... */` and `//`) and string/char lexer.
 ///
 /// Always preserves exact character count (`out.len() == chars.len()`) and newline
@@ -221,14 +235,16 @@ fn lex_rust_chars(chars: &[char], blank_strings: bool) -> Vec<char> {
             let mut depth = 1usize;
             i += 2;
             while i < n && depth > 0 {
-                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
-                    depth += 1;
-                    i += 2;
-                } else if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
+                match (chars[i], chars.get(i + 1).copied()) {
+                    ('/', Some('*')) => {
+                        depth += 1;
+                        i += 2;
+                    }
+                    ('*', Some('/')) => {
+                        depth -= 1;
+                        i += 2;
+                    }
+                    _ => i += 1,
                 }
             }
             push_blank_preserving_newlines(&mut out, &chars[start..i]);
@@ -237,11 +253,7 @@ fn lex_rust_chars(chars: &[char], blank_strings: bool) -> Vec<char> {
 
         // Raw string literal `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
         if let Some((_, end)) = match_raw_string(chars, i) {
-            if blank_strings {
-                push_blank_preserving_newlines(&mut out, &chars[i..end]);
-            } else {
-                out.extend_from_slice(&chars[i..end]);
-            }
+            push_maybe_blanked(&mut out, &chars[i..end], blank_strings);
             i = end;
             continue;
         }
@@ -261,24 +273,14 @@ fn lex_rust_chars(chars: &[char], blank_strings: bool) -> Vec<char> {
                 }
                 i += 1;
             }
-            if blank_strings {
-                push_blank_preserving_newlines(&mut out, &chars[start..i]);
-            } else {
-                out.extend_from_slice(&chars[start..i]);
-            }
+            push_maybe_blanked(&mut out, &chars[start..i], blank_strings);
             continue;
         }
 
         // Char literal `'x'`, `'\n'`, `'\x7f'`, `'\u{1234}'` (never lifetimes)
         if ch == '\'' {
             if let Some(end) = match_char_literal(chars, i) {
-                if blank_strings {
-                    for _ in i..end {
-                        out.push(' ');
-                    }
-                } else {
-                    out.extend_from_slice(&chars[i..end]);
-                }
+                push_maybe_blanked(&mut out, &chars[i..end], blank_strings);
                 i = end;
                 continue;
             }
@@ -291,16 +293,19 @@ fn lex_rust_chars(chars: &[char], blank_strings: bool) -> Vec<char> {
     out
 }
 
+fn lex_rust_str(text: &str, blank_strings: bool) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    lex_rust_chars(&chars, blank_strings).into_iter().collect()
+}
+
 /// Blank comments and string/char bodies so bracket counting sees code only.
 pub fn strip_comments_and_strings(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    lex_rust_chars(&chars, true).into_iter().collect()
+    lex_rust_str(text, true)
 }
 
 /// Blank comments (including nested `/* ... */`) while preserving strings/chars.
 pub fn strip_comments(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    lex_rust_chars(&chars, false).into_iter().collect()
+    lex_rust_str(text, false)
 }
 
 pub fn canon(text: &str) -> String {
@@ -351,26 +356,75 @@ fn match_literal_at(chars: &[char], pos: usize, lit: &str) -> Option<usize> {
 }
 
 fn match_word_at(chars: &[char], pos: usize, word: &str) -> Option<usize> {
-    if pos > 0 && is_ident_cont(chars[pos - 1]) {
-        return None;
-    }
-    let end = match_literal_at(chars, pos, word)?;
-    if end < chars.len() && is_ident_cont(chars[end]) {
-        return None;
-    }
-    Some(end)
+    let prev_is_ident = pos > 0 && is_ident_cont(chars[pos - 1]);
+    let end = (!prev_is_ident)
+        .then(|| match_literal_at(chars, pos, word))
+        .flatten()?;
+    let next_is_ident = chars.get(end).copied().is_some_and(is_ident_cont);
+    (!next_is_ident).then_some(end)
 }
 
-fn skip_ws(chars: &[char], mut pos: usize) -> usize {
-    while pos < chars.len() && chars[pos].is_whitespace() {
-        pos += 1;
-    }
-    pos
+fn skip_ws(chars: &[char], pos: usize) -> usize {
+    chars[pos..]
+        .iter()
+        .position(|c| !c.is_whitespace())
+        .map_or(chars.len(), |off| pos + off)
 }
 
-fn skip_hws(chars: &[char], mut pos: usize) -> usize {
-    while pos < chars.len() && (chars[pos] == ' ' || chars[pos] == '\t') {
-        pos += 1;
+fn skip_hws(chars: &[char], pos: usize) -> usize {
+    chars[pos..]
+        .iter()
+        .position(|&c| c != ' ' && c != '\t')
+        .map_or(chars.len(), |off| pos + off)
+}
+
+fn advance_to_next_line(chars: &[char], pos: usize) -> usize {
+    match chars[pos..].iter().position(|&c| c == '\n') {
+        Some(off) => pos + off + 1,
+        None => chars.len(),
+    }
+}
+
+fn advance_after_span(chars: &[char], after_close: usize) -> usize {
+    if after_close > 0 && after_close < chars.len() && chars[after_close - 1] != '\n' {
+        advance_to_next_line(chars, after_close)
+    } else {
+        after_close
+    }
+}
+
+/// Match `pub(?:\([^)]*\))?\s+` starting at `pos`.
+/// Returns `Ok(Some(next))` when matched, `Ok(None)` when absent (or lacking whitespace if
+/// `!require_ws`), and `Err(())` on unclosed `pub(` or missing whitespace when `require_ws`.
+fn match_pub_vis_prefix(chars: &[char], pos: usize, require_ws: bool) -> Result<Option<usize>, ()> {
+    let Some(mut after_pub) = match_word_at(chars, pos, "pub") else {
+        return Ok(None);
+    };
+    if after_pub < chars.len() && chars[after_pub] == '(' {
+        let rel_close = chars[after_pub + 1..]
+            .iter()
+            .position(|&c| c == ')')
+            .ok_or(())?;
+        after_pub += rel_close + 2;
+    }
+    let after_ws = skip_ws(chars, after_pub);
+    if after_ws > after_pub {
+        Ok(Some(after_ws))
+    } else if require_ws {
+        Err(())
+    } else {
+        Ok(None)
+    }
+}
+
+fn skip_optional_keyword_ws(chars: &[char], pos: usize, keywords: &[&str]) -> usize {
+    for &kw in keywords {
+        if let Some(after) = match_word_at(chars, pos, kw) {
+            let after_ws = skip_ws(chars, after);
+            if after_ws > after {
+                return after_ws;
+            }
+        }
     }
     pos
 }
@@ -429,22 +483,7 @@ fn match_mod_after_cfg_test(chars: &[char], mut pos: usize) -> Option<usize> {
     }
     pos = skip_ws(chars, pos);
     // Optional `pub(?:\([^)]*\))?\s+`
-    if let Some(mut after_pub) = match_word_at(chars, pos, "pub") {
-        if after_pub < n && chars[after_pub] == '(' {
-            after_pub += 1;
-            while after_pub < n && chars[after_pub] != ')' {
-                after_pub += 1;
-            }
-            if after_pub >= n {
-                return None;
-            }
-            after_pub += 1;
-        }
-        let after_ws = skip_ws(chars, after_pub);
-        if after_ws > after_pub {
-            pos = after_ws;
-        }
-    }
+    pos = match_pub_vis_prefix(chars, pos, false).ok()?.unwrap_or(pos);
     let after_mod = match_word_at(chars, pos, "mod")?;
     let name_start = skip_ws(chars, after_mod);
     if name_start == after_mod {
@@ -482,28 +521,13 @@ pub fn strip_test_modules(
         if let Some(attr_end) = match_cfg_test_attr_at_line(&chars_str, line_start) {
             if let Some(brace_open) = match_mod_after_cfg_test(&chars_str, attr_end) {
                 let brace_close = find_matching_delim(&chars_str, brace_open, '{', '}')?;
-                let hi = (brace_close + 1).min(n);
-                for idx in line_start..hi {
-                    if chars_src[idx] != '\n' {
-                        chars_src[idx] = ' ';
-                        chars_str[idx] = ' ';
-                    }
-                }
-                line_start = brace_close + 1;
-                // Advance to next line start if not already at one
-                while line_start < n && chars_str[line_start - 1] != '\n' {
-                    line_start += 1;
-                }
+                blank_range_preserving_newlines(&mut chars_src, line_start, brace_close + 1);
+                blank_range_preserving_newlines(&mut chars_str, line_start, brace_close + 1);
+                line_start = advance_after_span(&chars_str, brace_close + 1);
                 continue;
             }
         }
-        // Advance to next line
-        while line_start < n && chars_str[line_start] != '\n' {
-            line_start += 1;
-        }
-        if line_start < n {
-            line_start += 1;
-        }
+        line_start = advance_to_next_line(&chars_str, line_start);
     }
     Ok((
         chars_src.into_iter().collect(),
@@ -636,13 +660,7 @@ fn collect_inline_contract(
 
 /// Match `^[ \t]*(?:unsafe\s+)?impl\b` at `line_start`. Returns `Some(end_of_impl_kw)`.
 fn match_impl_line(chars: &[char], line_start: usize) -> Option<usize> {
-    let mut i = skip_hws(chars, line_start);
-    if let Some(after_unsafe) = match_word_at(chars, i, "unsafe") {
-        let after_ws = skip_ws(chars, after_unsafe);
-        if after_ws > after_unsafe {
-            i = after_ws;
-        }
-    }
+    let i = skip_optional_keyword_ws(chars, skip_hws(chars, line_start), &["unsafe"]);
     match_word_at(chars, i, "impl")
 }
 
@@ -686,25 +704,12 @@ fn blank_impl_bodies(stripped: &[char]) -> Result<Vec<char>, String> {
         if let Some(impl_end) = match_impl_line(stripped, line_start) {
             if let Some(brace_open) = find_impl_open_brace(stripped, impl_end) {
                 let brace_close = find_matching_delim(stripped, brace_open, '{', '}')?;
-                let hi = (brace_close + 1).min(n);
-                for idx in brace_open..hi {
-                    if out[idx] != '\n' {
-                        out[idx] = ' ';
-                    }
-                }
-                line_start = brace_close + 1;
-                while line_start < n && stripped[line_start - 1] != '\n' {
-                    line_start += 1;
-                }
+                blank_range_preserving_newlines(&mut out, brace_open, brace_close + 1);
+                line_start = advance_after_span(stripped, brace_close + 1);
                 continue;
             }
         }
-        while line_start < n && stripped[line_start] != '\n' {
-            line_start += 1;
-        }
-        if line_start < n {
-            line_start += 1;
-        }
+        line_start = advance_to_next_line(stripped, line_start);
     }
     Ok(out)
 }
@@ -817,53 +822,16 @@ fn match_fn_decl_at_line(
     let mut i = skip_hws(chars, line_start);
 
     // Optional `pub(?:\([^)]*\))?\s+`
-    if let Some(mut after_pub) = match_word_at(chars, i, "pub") {
-        if after_pub < n && chars[after_pub] == '(' {
-            after_pub += 1;
-            while after_pub < n && chars[after_pub] != ')' {
-                after_pub += 1;
-            }
-            if after_pub >= n {
-                return None;
-            }
-            after_pub += 1;
-        }
-        let after_ws = skip_ws(chars, after_pub);
-        if after_ws > after_pub {
-            i = after_ws;
-        } else {
-            return None;
-        }
-    }
+    i = match_pub_vis_prefix(chars, i, true).ok()?.unwrap_or(i);
 
     // Optional `open\s+|closed\s+`
-    if let Some(after) =
-        match_word_at(chars, i, "open").or_else(|| match_word_at(chars, i, "closed"))
-    {
-        let after_ws = skip_ws(chars, after);
-        if after_ws > after {
-            i = after_ws;
-        }
-    }
+    i = skip_optional_keyword_ws(chars, i, &["open", "closed"]);
 
     if !spec_only {
         // Optional `broadcast\s+`
-        if let Some(after) = match_word_at(chars, i, "broadcast") {
-            let after_ws = skip_ws(chars, after);
-            if after_ws > after {
-                i = after_ws;
-            }
-        }
+        i = skip_optional_keyword_ws(chars, i, &["broadcast"]);
         // Optional `proof\s+|spec\s+|const\s+`
-        if let Some(after) = match_word_at(chars, i, "proof")
-            .or_else(|| match_word_at(chars, i, "spec"))
-            .or_else(|| match_word_at(chars, i, "const"))
-        {
-            let after_ws = skip_ws(chars, after);
-            if after_ws > after {
-                i = after_ws;
-            }
-        }
+        i = skip_optional_keyword_ws(chars, i, &["proof", "spec", "const"]);
     } else {
         // Mandatory `spec\s+`
         let after = match_word_at(chars, i, "spec")?;
@@ -1229,21 +1197,7 @@ pub fn extract_spec_fns(
 fn match_pub_const_at_line(chars: &[char], line_start: usize) -> Option<(String, usize)> {
     let n = chars.len();
     let i = skip_hws(chars, line_start);
-    let mut after_pub = match_word_at(chars, i, "pub")?;
-    if after_pub < n && chars[after_pub] == '(' {
-        after_pub += 1;
-        while after_pub < n && chars[after_pub] != ')' {
-            after_pub += 1;
-        }
-        if after_pub >= n {
-            return None;
-        }
-        after_pub += 1;
-    }
-    let const_pos = skip_ws(chars, after_pub);
-    if const_pos == after_pub {
-        return None;
-    }
+    let const_pos = match_pub_vis_prefix(chars, i, true).ok()??;
     let after_const = match_word_at(chars, const_pos, "const")?;
     let name_start = skip_ws(chars, after_const);
     if name_start == after_const {
@@ -1574,6 +1528,59 @@ pub fn load_pins(path: &Path) -> Result<Map<String, Value>, String> {
     Ok(obj.clone())
 }
 
+fn maps_to_json_object(entries: BTreeMap<String, Map<String, Value>>) -> Map<String, Value> {
+    entries
+        .into_iter()
+        .map(|(k, v)| (k, Value::Object(v)))
+        .collect()
+}
+
+fn push_roster_error(
+    errors: &mut Vec<Value>,
+    section: Option<&str>,
+    code: &str,
+    items_key: &str,
+    items: Vec<String>,
+    detail: String,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let mut obj = Map::new();
+    obj.insert("code".to_string(), json!(code));
+    if let Some(sec) = section {
+        obj.insert("section".to_string(), json!(sec));
+    }
+    obj.insert(items_key.to_string(), json!(items));
+    obj.insert("detail".to_string(), json!(detail));
+    errors.push(Value::Object(obj));
+}
+
+fn push_drift_if_changed(
+    drifted: &mut Vec<Value>,
+    kind_key: &str,
+    item_key: &str,
+    pinned: &Value,
+    observed: &Map<String, Value>,
+    fields: &[&str],
+) {
+    let changes = diff_record(pinned, observed, fields);
+    if !changes.is_empty() {
+        let mut entry = Map::new();
+        entry.insert(kind_key.to_string(), json!(item_key));
+        entry.insert(
+            "pinned_sha256".to_string(),
+            pinned.get("sha256").cloned().unwrap_or(Value::Null),
+        );
+        entry.insert(
+            "observed_sha256".to_string(),
+            observed.get("sha256").cloned().unwrap_or(Value::Null),
+        );
+        entry.insert("changes".to_string(), json!(changes));
+        drifted.push(Value::Object(entry));
+    }
+}
+
 pub fn build_pins_value(repo_root: &Path, required: &[String]) -> Result<Value, String> {
     let modules = discover_modules(repo_root)?;
     let spec_fns_map = extract_spec_fns(repo_root, &modules)?;
@@ -1587,15 +1594,8 @@ pub fn build_pins_value(repo_root: &Path, required: &[String]) -> Result<Value, 
         functions_obj.insert(qualified.clone(), Value::Object(rec));
     }
 
-    let mut spec_fns_obj = Map::new();
-    for (k, v) in spec_fns_map {
-        spec_fns_obj.insert(k, Value::Object(v));
-    }
-
-    let mut consts_obj = Map::new();
-    for (k, v) in consts_map {
-        consts_obj.insert(k, Value::Object(v));
-    }
+    let spec_fns_obj = maps_to_json_object(spec_fns_map);
+    let consts_obj = maps_to_json_object(consts_map);
 
     let mut root = Map::new();
     root.insert("consts".to_string(), Value::Object(consts_obj));
@@ -1631,55 +1631,40 @@ pub fn check_pins_detailed(
     let unexpected: Vec<String> = pinned_set.difference(&required_set).cloned().collect();
 
     let mut errors = Vec::new();
-    if !missing.is_empty() {
-        errors.push(json!({
-            "code": "E_VERUS_REVIEWED_ROSTER_INCOMPLETE",
-            "missing": missing,
-            "detail": "required production obligations have no reviewed-property pin",
-        }));
-    }
-    if !unexpected.is_empty() {
-        errors.push(json!({
-            "code": "E_VERUS_REVIEWED_ROSTER_UNEXPECTED",
-            "unexpected": unexpected,
-            "detail": "pins contain functions outside the required reviewed roster",
-        }));
-    }
-    if !missing.is_empty() || !unexpected.is_empty() {
+    let has_missing_fn = !missing.is_empty();
+    let has_unexpected_fn = !unexpected.is_empty();
+    push_roster_error(
+        &mut errors,
+        None,
+        "E_VERUS_REVIEWED_ROSTER_INCOMPLETE",
+        "missing",
+        missing,
+        "required production obligations have no reviewed-property pin".to_string(),
+    );
+    push_roster_error(
+        &mut errors,
+        None,
+        "E_VERUS_REVIEWED_ROSTER_UNEXPECTED",
+        "unexpected",
+        unexpected,
+        "pins contain functions outside the required reviewed roster".to_string(),
+    );
+    if has_missing_fn || has_unexpected_fn {
         let report = json!({ "status": "roster_error", "errors": errors });
-        return Ok(if !missing.is_empty() {
+        return Ok(if has_missing_fn {
             PinCheckOutcome::RosterIncomplete(report)
         } else {
             PinCheckOutcome::RosterUnexpected(report)
         });
     }
 
-    let modules = match discover_modules(repo_root) {
-        Ok(m) => m,
-        Err(err) => {
-            return Ok(PinCheckOutcome::Unextractable(json!({
-                "status": "unextractable",
-                "errors": [{
-                    "code": "E_VERUS_REVIEWED_PROPERTY_UNEXTRACTABLE",
-                    "detail": err,
-                }],
-            })));
-        }
-    };
-    let observed_specs = match extract_spec_fns(repo_root, &modules) {
-        Ok(s) => s,
-        Err(err) => {
-            return Ok(PinCheckOutcome::Unextractable(json!({
-                "status": "unextractable",
-                "errors": [{
-                    "code": "E_VERUS_REVIEWED_PROPERTY_UNEXTRACTABLE",
-                    "detail": err,
-                }],
-            })));
-        }
-    };
-    let observed_consts = match extract_pub_consts(repo_root, &modules) {
-        Ok(c) => c,
+    let (modules, observed_specs, observed_consts) = match (|| {
+        let modules = discover_modules(repo_root)?;
+        let observed_specs = extract_spec_fns(repo_root, &modules)?;
+        let observed_consts = extract_pub_consts(repo_root, &modules)?;
+        Ok::<_, String>((modules, observed_specs, observed_consts))
+    })() {
+        Ok(extracted) => extracted,
         Err(err) => {
             return Ok(PinCheckOutcome::Unextractable(json!({
                 "status": "unextractable",
@@ -1706,22 +1691,22 @@ pub fn check_pins_detailed(
         let pinned_keys: BTreeSet<String> = pinned_map.keys().cloned().collect();
         let sec_missing: Vec<String> = observed_keys.difference(&pinned_keys).cloned().collect();
         let sec_unexpected: Vec<String> = pinned_keys.difference(&observed_keys).cloned().collect();
-        if !sec_missing.is_empty() {
-            errors.push(json!({
-                "code": "E_VERUS_REVIEWED_ROSTER_INCOMPLETE",
-                "section": section,
-                "missing": sec_missing,
-                "detail": format!("production `{section}` have no reviewed-property pin"),
-            }));
-        }
-        if !sec_unexpected.is_empty() {
-            errors.push(json!({
-                "code": "E_VERUS_REVIEWED_ROSTER_UNEXPECTED",
-                "section": section,
-                "unexpected": sec_unexpected,
-                "detail": format!("pins contain stale `{section}` not present in source"),
-            }));
-        }
+        push_roster_error(
+            &mut errors,
+            Some(section),
+            "E_VERUS_REVIEWED_ROSTER_INCOMPLETE",
+            "missing",
+            sec_missing,
+            format!("production `{section}` have no reviewed-property pin"),
+        );
+        push_roster_error(
+            &mut errors,
+            Some(section),
+            "E_VERUS_REVIEWED_ROSTER_UNEXPECTED",
+            "unexpected",
+            sec_unexpected,
+            format!("pins contain stale `{section}` not present in source"),
+        );
     }
     if !errors.is_empty() {
         let has_missing = errors.iter().any(|e| {
@@ -1762,44 +1747,35 @@ pub fn check_pins_detailed(
         let pinned = pins_functions
             .get(qualified)
             .ok_or_else(|| format!("internal error: missing pinned function `{qualified}`"))?;
-        let changes = diff_record(pinned, &observed, &fn_fields);
-        if !changes.is_empty() {
-            drifted.push(json!({
-                "function": qualified,
-                "pinned_sha256": pinned.get("sha256").cloned().unwrap_or(Value::Null),
-                "observed_sha256": observed.get("sha256").cloned().unwrap_or(Value::Null),
-                "changes": changes,
-            }));
-        }
+        push_drift_if_changed(
+            &mut drifted,
+            "function",
+            qualified,
+            pinned,
+            &observed,
+            &fn_fields,
+        );
     }
 
-    for (key, observed) in &observed_specs {
-        let pinned = pins_spec_fns
-            .get(key)
-            .ok_or_else(|| format!("internal error: missing pinned spec_fn `{key}`"))?;
-        let changes = diff_record(pinned, observed, &["source", "attributes", "definition"]);
-        if !changes.is_empty() {
-            drifted.push(json!({
-                "spec_fn": key,
-                "pinned_sha256": pinned.get("sha256").cloned().unwrap_or(Value::Null),
-                "observed_sha256": observed.get("sha256").cloned().unwrap_or(Value::Null),
-                "changes": changes,
-            }));
-        }
-    }
-
-    for (key, observed) in &observed_consts {
-        let pinned = pins_consts
-            .get(key)
-            .ok_or_else(|| format!("internal error: missing pinned const `{key}`"))?;
-        let changes = diff_record(pinned, observed, &["source", "attributes", "declaration"]);
-        if !changes.is_empty() {
-            drifted.push(json!({
-                "const": key,
-                "pinned_sha256": pinned.get("sha256").cloned().unwrap_or(Value::Null),
-                "observed_sha256": observed.get("sha256").cloned().unwrap_or(Value::Null),
-                "changes": changes,
-            }));
+    for (kind_key, pins_map, observed_map, fields) in [
+        (
+            "spec_fn",
+            pins_spec_fns,
+            &observed_specs,
+            &["source", "attributes", "definition"][..],
+        ),
+        (
+            "const",
+            pins_consts,
+            &observed_consts,
+            &["source", "attributes", "declaration"][..],
+        ),
+    ] {
+        for (key, observed) in observed_map {
+            let pinned = pins_map
+                .get(key)
+                .ok_or_else(|| format!("internal error: missing pinned {kind_key} `{key}`"))?;
+            push_drift_if_changed(&mut drifted, kind_key, key, pinned, observed, fields);
         }
     }
 
@@ -1937,23 +1913,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 blank_strings = true;
                 i += 1;
             }
-            "--repo-root" => {
+            flag @ ("--repo-root" | "--pins" | "--require") => {
                 let val = util::next_flag_value(args, &mut i, || {
-                    "--repo-root requires a path argument".to_string()
+                    if flag == "--require" {
+                        "--require requires an obligation key".to_string()
+                    } else {
+                        format!("{flag} requires a path argument")
+                    }
                 })?;
-                repo_root_arg = Some(PathBuf::from(val));
-            }
-            "--pins" => {
-                let val = util::next_flag_value(args, &mut i, || {
-                    "--pins requires a path argument".to_string()
-                })?;
-                pins_arg = Some(PathBuf::from(val));
-            }
-            "--require" => {
-                let val = util::next_flag_value(args, &mut i, || {
-                    "--require requires an obligation key".to_string()
-                })?;
-                required.push(val.clone());
+                match flag {
+                    "--repo-root" => repo_root_arg = Some(PathBuf::from(val)),
+                    "--pins" => pins_arg = Some(PathBuf::from(val)),
+                    "--require" => required.push(val.clone()),
+                    _ => unreachable!(),
+                }
             }
             other
                 if mode == Some(Mode::StripComments)

@@ -132,6 +132,13 @@ fn hash_file_blake3(root: &Path, rel: &str) -> Result<String, String> {
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
+fn scan_while(bytes: &[u8], start: usize, pred: impl Fn(u8) -> bool) -> usize {
+    bytes[start..]
+        .iter()
+        .position(|&b| !pred(b))
+        .map_or(bytes.len(), |off| start + off)
+}
+
 fn parse_lean_byte_list(text: &str, marker: &str, label: &str) -> Result<Vec<u8>, String> {
     let start = text
         .find(marker)
@@ -148,10 +155,7 @@ fn parse_lean_byte_list(text: &str, marker: &str, label: &str) -> Result<Vec<u8>
     while i < bytes.len() && depth > 0 {
         match bytes[i] {
             b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
+                i = scan_while(bytes, i + 2, |b| b != b'\n');
             }
             b'[' => {
                 depth += 1;
@@ -162,10 +166,7 @@ fn parse_lean_byte_list(text: &str, marker: &str, label: &str) -> Result<Vec<u8>
                 i += 1;
             }
             b'0' if i + 2 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') => {
-                let mut j = i + 2;
-                while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
-                    j += 1;
-                }
+                let j = scan_while(bytes, i + 2, |b| b.is_ascii_hexdigit());
                 let hex_str = &body[i + 2..j];
                 let val = u8::from_str_radix(hex_str, 16).map_err(|e| {
                     format!("E_PROOF_SYNC_DRIFT: `{label}` invalid hex byte `0x{hex_str}`: {e}")
@@ -174,10 +175,7 @@ fn parse_lean_byte_list(text: &str, marker: &str, label: &str) -> Result<Vec<u8>
                 i = j;
             }
             b'0'..=b'9' => {
-                let mut j = i;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
+                let j = scan_while(bytes, i, |b| b.is_ascii_digit());
                 let dec_str = &body[i..j];
                 let val = dec_str.parse::<u8>().map_err(|e| {
                     format!("E_PROOF_SYNC_DRIFT: `{label}` invalid decimal byte `{dec_str}`: {e}")
@@ -203,6 +201,51 @@ fn require_contains(text: &str, rel: &str, needle: &str, failures: &mut Vec<Stri
         failures.push(format!(
             "E_PROOF_SYNC_DRIFT: `{rel}` missing pinned invariant `{needle}`"
         ));
+    }
+}
+
+fn check_file_contains_all(
+    root: &Path,
+    rel: &str,
+    needles: &[&str],
+    checked: &mut u32,
+    failures: &mut Vec<String>,
+) {
+    *checked = checked.saturating_add(1);
+    match read_text(root, rel) {
+        Ok(t) => {
+            for &needle in needles {
+                require_contains(&t, rel, needle, failures);
+            }
+        }
+        Err(e) => failures.push(e),
+    }
+}
+
+fn check_lean_byte_list_pin(
+    lean_src: &str,
+    rel: &str,
+    marker: &str,
+    label: &str,
+    expected_len: usize,
+    expected_blake3: &str,
+    failures: &mut Vec<String>,
+) -> usize {
+    match parse_lean_byte_list(lean_src, marker, label) {
+        Ok(b) => {
+            let h = blake3::hash(&b).to_hex().to_string();
+            if b.len() != expected_len || h != expected_blake3 {
+                failures.push(format!(
+                    "E_PROOF_SYNC_DRIFT: `{rel}` {label} len={} blake3={h} != expected len={expected_len} blake3={expected_blake3}",
+                    b.len()
+                ));
+            }
+            b.len()
+        }
+        Err(e) => {
+            failures.push(e);
+            0
+        }
     }
 }
 
@@ -236,96 +279,55 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
     match read_text(root, parser_lean_rel) {
         Ok(parser_lean) => {
             checked = checked.saturating_add(2);
-            match parse_lean_byte_list(
+            http1_len = check_lean_byte_list_pin(
                 &parser_lean,
+                parser_lean_rel,
                 "def http1ShippedBytes : List UInt8 :=",
                 "http1ShippedBytes",
-            ) {
-                Ok(b) => {
-                    http1_len = b.len();
-                    let h = blake3::hash(&b).to_hex().to_string();
-                    if b.len() != HTTP1_SHIPPED_LEN || h != HTTP1_SHIPPED_BLAKE3 {
-                        failures.push(format!(
-                            "E_PROOF_SYNC_DRIFT: `{parser_lean_rel}` http1ShippedBytes len={} blake3={h} != expected len={HTTP1_SHIPPED_LEN} blake3={HTTP1_SHIPPED_BLAKE3}",
-                            b.len()
-                        ));
-                    }
-                }
-                Err(e) => failures.push(e),
-            }
-            match parse_lean_byte_list(
+                HTTP1_SHIPPED_LEN,
+                HTTP1_SHIPPED_BLAKE3,
+                &mut failures,
+            );
+            dns_len = check_lean_byte_list_pin(
                 &parser_lean,
+                parser_lean_rel,
                 "def dnsShippedBytes : List UInt8 :=",
                 "dnsShippedBytes",
-            ) {
-                Ok(b) => {
-                    dns_len = b.len();
-                    let h = blake3::hash(&b).to_hex().to_string();
-                    if b.len() != DNS_SHIPPED_LEN || h != DNS_SHIPPED_BLAKE3 {
-                        failures.push(format!(
-                            "E_PROOF_SYNC_DRIFT: `{parser_lean_rel}` dnsShippedBytes len={} blake3={h} != expected len={DNS_SHIPPED_LEN} blake3={DNS_SHIPPED_BLAKE3}",
-                            b.len()
-                        ));
-                    }
-                }
-                Err(e) => failures.push(e),
-            }
+                DNS_SHIPPED_LEN,
+                DNS_SHIPPED_BLAKE3,
+                &mut failures,
+            );
         }
         Err(e) => failures.push(e),
     }
 
     // 3. Downstream full-parser Lean importers + route ledger + Rust gate pins
-    let exec_rel = "verification/gpu-lower/proofs/NobleFullParserExecution.lean";
-    checked = checked.saturating_add(1);
-    match read_text(root, exec_rel) {
-        Ok(t) => {
-            require_contains(
-                &t,
-                exec_rel,
-                &format!("| .http => {HTTP1_SHIPPED_STACK}"),
-                &mut failures,
-            );
-            require_contains(
-                &t,
-                exec_rel,
-                &format!("| .dns => {DNS_SHIPPED_STACK}"),
-                &mut failures,
-            );
-        }
-        Err(e) => failures.push(e),
-    }
+    let exec_http = format!("| .http => {HTTP1_SHIPPED_STACK}");
+    let exec_dns = format!("| .dns => {DNS_SHIPPED_STACK}");
+    check_file_contains_all(
+        root,
+        "verification/gpu-lower/proofs/NobleFullParserExecution.lean",
+        &[&exec_http, &exec_dns],
+        &mut checked,
+        &mut failures,
+    );
 
-    let reloc_rel = "verification/gpu-lower/proofs/NobleFullParserShippedReloc.lean";
-    checked = checked.saturating_add(1);
-    match read_text(root, reloc_rel) {
-        Ok(t) => {
-            require_contains(
-                &t,
-                reloc_rel,
-                &format!("ShippedParserKind.http1.bytes.length = {HTTP1_SHIPPED_LEN}"),
-                &mut failures,
-            );
-            require_contains(
-                &t,
-                reloc_rel,
-                &format!("ShippedParserKind.dns.bytes.length = {DNS_SHIPPED_LEN}"),
-                &mut failures,
-            );
-            require_contains(
-                &t,
-                reloc_rel,
-                &format!("| .http1 => {HTTP1_SHIPPED_STACK}"),
-                &mut failures,
-            );
-            require_contains(
-                &t,
-                reloc_rel,
-                &format!("| .dns   => {DNS_SHIPPED_STACK}"),
-                &mut failures,
-            );
-        }
-        Err(e) => failures.push(e),
-    }
+    let reloc_http_len = format!("ShippedParserKind.http1.bytes.length = {HTTP1_SHIPPED_LEN}");
+    let reloc_dns_len = format!("ShippedParserKind.dns.bytes.length = {DNS_SHIPPED_LEN}");
+    let reloc_http_stack = format!("| .http1 => {HTTP1_SHIPPED_STACK}");
+    let reloc_dns_stack = format!("| .dns   => {DNS_SHIPPED_STACK}");
+    check_file_contains_all(
+        root,
+        "verification/gpu-lower/proofs/NobleFullParserShippedReloc.lean",
+        &[
+            &reloc_http_len,
+            &reloc_dns_len,
+            &reloc_http_stack,
+            &reloc_dns_stack,
+        ],
+        &mut checked,
+        &mut failures,
+    );
 
     let route_rel = "verification/pcc-route-coverage.json";
     checked = checked.saturating_add(1);
@@ -354,27 +356,20 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
         Err(e) => failures.push(e),
     }
 
-    let fpr_rel = "crates/noble-ci-gates/src/full_parser_refinement.rs";
-    checked = checked.saturating_add(1);
-    match read_text(root, fpr_rel) {
-        Ok(t) => {
-            require_contains(&t, fpr_rel, HTTP1_SHIPPED_BLAKE3, &mut failures);
-            require_contains(&t, fpr_rel, DNS_SHIPPED_BLAKE3, &mut failures);
-            require_contains(
-                &t,
-                fpr_rel,
-                &format!("text_len: {HTTP1_SHIPPED_LEN}"),
-                &mut failures,
-            );
-            require_contains(
-                &t,
-                fpr_rel,
-                &format!("stack_bound: {HTTP1_SHIPPED_STACK}"),
-                &mut failures,
-            );
-        }
-        Err(e) => failures.push(e),
-    }
+    let fpr_text_len = format!("text_len: {HTTP1_SHIPPED_LEN}");
+    let fpr_stack_bound = format!("stack_bound: {HTTP1_SHIPPED_STACK}");
+    check_file_contains_all(
+        root,
+        "crates/noble-ci-gates/src/full_parser_refinement.rs",
+        &[
+            HTTP1_SHIPPED_BLAKE3,
+            DNS_SHIPPED_BLAKE3,
+            &fpr_text_len,
+            &fpr_stack_bound,
+        ],
+        &mut checked,
+        &mut failures,
+    );
 
     // 4. Composed R5-HW PVH root bytes embedded in `NobleComposedNvmeAuthE2E.lean`
     let composed_rel = "verification/gpu-lower/proofs/NobleComposedNvmeAuthE2E.lean";
@@ -415,72 +410,33 @@ pub fn check_proof_sync_gate(root: &Path) -> Result<ProofSyncSummary, String> {
     }
 
     // 5. Downstream composed importers + release-claims gate + vault claim ledger
-    let refl_rel = "verification/gpu-lower/proofs/NobleNvmeQueueReflectiveSem.lean";
-    checked = checked.saturating_add(1);
-    match read_text(root, refl_rel) {
-        Ok(t) => {
-            require_contains(
-                &t,
-                refl_rel,
+    for (rel, needles) in [
+        (
+            "verification/gpu-lower/proofs/NobleNvmeQueueReflectiveSem.lean",
+            &[
                 "p_child1_bytes_len : childBytesChunks_1.flatten.length = 3088",
-                &mut failures,
-            );
-            require_contains(
-                &t,
-                refl_rel,
                 "realCapArenaCallee.contract.calleeStackBytes = 728",
-                &mut failures,
-            );
-            require_contains(
-                &t,
-                refl_rel,
                 "hasBytesAt linkedBytes 6640 childBytesChunks_2.flatten",
-                &mut failures,
-            );
-            require_contains(
-                &t,
-                refl_rel,
                 "hasBytesAt linkedBytes 10720 candNvmeBytes",
-                &mut failures,
-            );
-        }
-        Err(e) => failures.push(e),
-    }
-
-    let claims_rel = "crates/noble-ci-gates/src/verify_release_claims.rs";
-    checked = checked.saturating_add(1);
-    match read_text(root, claims_rel) {
-        Ok(t) => {
-            require_contains(&t, claims_rel, COMPOSED_ROOT_BLAKE3, &mut failures);
-            require_contains(
-                &t,
-                claims_rel,
+            ][..],
+        ),
+        (
+            "crates/noble-ci-gates/src/verify_release_claims.rs",
+            &[
+                COMPOSED_ROOT_BLAKE3,
                 "COMPOSED_ROOT_PROVEN_BODY_UNION: u64 = 14218",
-                &mut failures,
-            );
-            require_contains(
-                &t,
-                claims_rel,
                 "COMPOSED_ROOT_PADDING_BYTES: u64 = 25",
-                &mut failures,
-            );
-        }
-        Err(e) => failures.push(e),
-    }
-
-    let ledger_rel = "docs/vault/06-generated-release-claim-ledger.adoc";
-    checked = checked.saturating_add(1);
-    match read_text(root, ledger_rel) {
-        Ok(t) => {
-            require_contains(
-                &t,
-                ledger_rel,
+            ][..],
+        ),
+        (
+            "docs/vault/06-generated-release-claim-ledger.adoc",
+            &[
                 "6dcded02f24aa083a1ee3c59bc98e6da4789bcc9a8536dcd988ea4d85af20478",
-                &mut failures,
-            );
-            require_contains(&t, ledger_rel, "69756a2bf71044c9", &mut failures);
-        }
-        Err(e) => failures.push(e),
+                "69756a2bf71044c9",
+            ][..],
+        ),
+    ] {
+        check_file_contains_all(root, rel, needles, &mut checked, &mut failures);
     }
 
     // 6. Flagship embedded-byte SIMD/SWAR Lean proofs bound to Rust emitters

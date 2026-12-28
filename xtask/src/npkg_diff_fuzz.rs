@@ -246,10 +246,7 @@ impl DetRng {
     }
 
     fn gen_range_inclusive(&mut self, lo: usize, hi: usize) -> usize {
-        if hi <= lo {
-            return lo;
-        }
-        lo + self.gen_range(hi - lo + 1)
+        self.gen_range_bounds(lo, hi.saturating_add(1))
     }
 
     fn next_f64(&mut self) -> f64 {
@@ -299,26 +296,139 @@ Usage: cargo xtask diff-fuzz-5-verifiers [--seed <N>] [--cases <N>] [--verbose]
 "
 }
 
-fn b3(data: &[u8]) -> [u8; 32] {
-    *blake3::hash(data).as_bytes()
+fn read_le_array<const N: usize>(buf: &[u8], off: usize, label: &str) -> Result<[u8; N], String> {
+    buf.get(off..off + N)
+        .ok_or_else(|| format!("{label} out of bounds at {off}"))?
+        .try_into()
+        .map_err(|_| format!("{label} slice conversion failed"))
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
-    let bytes: [u8; 4] = buf
-        .get(off..off + 4)
-        .ok_or_else(|| format!("read_u32_le out of bounds at {off}"))?
-        .try_into()
-        .map_err(|_| "read_u32_le slice conversion failed".to_string())?;
-    Ok(u32::from_le_bytes(bytes))
+    Ok(u32::from_le_bytes(read_le_array(buf, off, "read_u32_le")?))
 }
 
 fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, String> {
-    let bytes: [u8; 8] = buf
-        .get(off..off + 8)
-        .ok_or_else(|| format!("read_u64_le out of bounds at {off}"))?
-        .try_into()
-        .map_err(|_| "read_u64_le slice conversion failed".to_string())?;
-    Ok(u64::from_le_bytes(bytes))
+    Ok(u64::from_le_bytes(read_le_array(buf, off, "read_u64_le")?))
+}
+
+fn flip_random_bit(buf: &mut [u8], off: usize, rng: &mut DetRng) {
+    buf[off] ^= 1u8 << rng.gen_range(8);
+}
+
+fn payload_offset(buf: &[u8]) -> Result<usize, String> {
+    Ok(read_u64_le(buf, 176)? as usize)
+}
+
+fn set_json_field(val: &mut Value, key: &str, new_val: Value) {
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(key.to_string(), new_val);
+    }
+}
+
+fn flip_json_hex_field(
+    val: &mut Value,
+    key: &str,
+    missing_err: &str,
+    rng: &mut DetRng,
+) -> Result<(), String> {
+    let orig = val
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| missing_err.to_string())?
+        .to_string();
+    let flipped = flip_hex_char(&orig, rng)?;
+    set_json_field(val, key, Value::String(flipped));
+    Ok(())
+}
+
+fn mutate_manifest_json(
+    base: &BaseFixture,
+    mutate: impl FnOnce(&mut Value) -> Result<(), String>,
+) -> Result<String, String> {
+    let mut m: Value = serde_json::from_str(&base.manifest_json)
+        .map_err(|e| format!("parse manifest failed: {e}"))?;
+    mutate(&mut m)?;
+    serde_json::to_string(&m).map_err(|e| format!("serialize manifest: {e}"))
+}
+
+fn mutate_manifest_symbol(
+    m: &mut Value,
+    rng: &mut DetRng,
+    mutate: impl FnOnce(&mut serde_json::Map<String, Value>, &mut DetRng) -> Result<(), String>,
+) -> Result<(), String> {
+    let syms = m
+        .get_mut("symbols")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "manifest missing symbols object".to_string())?;
+    let keys: Vec<String> = syms.keys().cloned().collect();
+    let sym = rng.choose(&keys)?.clone();
+    let entry = syms
+        .get_mut(&sym)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| format!("manifest symbol `{sym}` is not an object"))?;
+    mutate(entry, rng)
+}
+
+fn write_padded_metadata_and_rehash(
+    buf: &mut [u8],
+    meta_off: usize,
+    meta_len: usize,
+    mut raw: Vec<u8>,
+    err_msg: &str,
+) -> Result<(), String> {
+    if raw.len() > meta_len {
+        return Err(err_msg.to_string());
+    }
+    raw.resize(meta_len, b' ');
+    copy_slice(buf, meta_off, &raw)?;
+    rehash_section_and_header(buf, 160, 288, false)
+}
+
+fn set_witness_sym0_field(bundle: &mut Value, key: &str, val: Value) {
+    if let Some(sym0) = bundle
+        .get_mut("symbols")
+        .and_then(Value::as_array_mut)
+        .and_then(|a| a.first_mut())
+        .and_then(Value::as_object_mut)
+    {
+        sym0.insert(key.to_string(), val);
+    }
+}
+
+fn mutate_payload_and_rehash(
+    base: &BaseFixture,
+    mutate: impl FnOnce(&mut [u8], usize) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    let mut buf = base.npkg_bytes.clone();
+    let pay_off = payload_offset(&buf)?;
+    mutate(&mut buf, pay_off)?;
+    rehash_payload_and_header(&mut buf)?;
+    Ok(buf)
+}
+
+enum MutationTarget {
+    Npkg {
+        bytes: Vec<u8>,
+        verify_core: Option<bool>,
+    },
+    Manifest(String),
+    TargetIsa(Option<String>),
+}
+
+impl MutationTarget {
+    fn structural_npkg(bytes: Vec<u8>) -> Self {
+        Self::Npkg {
+            bytes,
+            verify_core: Some(false),
+        }
+    }
+
+    fn hosted_npkg(bytes: Vec<u8>) -> Self {
+        Self::Npkg {
+            bytes,
+            verify_core: None,
+        }
+    }
 }
 
 fn flip_hex_char(hex_str: &str, rng: &mut DetRng) -> Result<String, String> {
@@ -336,17 +446,17 @@ fn rehash_header(buf: &mut [u8]) -> Result<(), String> {
     let hdr = buf
         .get(..NPKG_HEADER_HASH_COVERED)
         .ok_or_else(|| "buffer shorter than NPKG_HEADER_HASH_COVERED".to_string())?;
-    let digest = b3(hdr);
+    let digest = *blake3::hash(hdr).as_bytes();
     copy_slice(buf, 480, &digest)
 }
 
 fn rehash_payload_and_header(buf: &mut [u8]) -> Result<(), String> {
-    let pay_off = read_u64_le(buf, 176)? as usize;
+    let pay_off = payload_offset(buf)?;
     let pay_len = read_u64_le(buf, 184)? as usize;
     let payload = buf
         .get(pay_off..pay_off + pay_len)
         .ok_or_else(|| "payload slice out of bounds during rehash".to_string())?;
-    let pay_b3 = b3(payload);
+    let pay_b3 = *blake3::hash(payload).as_bytes();
     copy_slice(buf, 112, &pay_b3)?;
     copy_slice(buf, 320, &pay_b3)?;
     rehash_header(buf)
@@ -372,20 +482,20 @@ fn rehash_section_and_header(
     let slice = buf
         .get(sec_off..sec_off + sec_len)
         .ok_or_else(|| "section slice out of bounds during rehash".to_string())?;
-    let sec_b3 = b3(slice);
+    let sec_b3 = *blake3::hash(slice).as_bytes();
     copy_slice(buf, hash_field, &sec_b3)?;
     rehash_header(buf)
 }
 
 fn rehash_nfat_slice_and_outer(buf: &mut [u8], slice_idx: usize) -> Result<(), String> {
-    let pay_off = read_u64_le(buf, 176)? as usize;
+    let pay_off = payload_offset(buf)?;
     let rec = pay_off + 16 + slice_idx * 64;
     let s_off = read_u64_le(buf, rec + 8)? as usize;
     let s_len = read_u64_le(buf, rec + 16)? as usize;
     let slice = buf
         .get(pay_off + s_off..pay_off + s_off + s_len)
         .ok_or_else(|| "nfat slice out of bounds during rehash".to_string())?;
-    let s_b3 = b3(slice);
+    let s_b3 = *blake3::hash(slice).as_bytes();
     copy_slice(buf, rec + 32, &s_b3)?;
     rehash_payload_and_header(buf)
 }
@@ -437,25 +547,30 @@ fn zero_gap_offsets(buf: &[u8]) -> Result<Vec<usize>, String> {
     Ok(gaps.into_iter().collect())
 }
 
-fn load_base_fixtures(suite_dir: &Path) -> Result<Vec<BaseFixture>, String> {
-    let read_bin = |rel: &str| -> Result<Vec<u8>, String> {
-        let p = suite_dir.join(rel);
-        fs::read(&p).map_err(|e| format!("failed to read {}: {e}", p.display()))
-    };
-    let read_txt = |rel: &str| -> Result<String, String> {
-        let p = suite_dir.join(rel);
-        fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {e}", p.display()))
-    };
+fn read_suite_file<T>(
+    suite_dir: &Path,
+    rel: &str,
+    reader: impl FnOnce(PathBuf) -> std::io::Result<T>,
+) -> Result<T, String> {
+    let p = suite_dir.join(rel);
+    let label = p.display().to_string();
+    reader(p).map_err(|e| format!("failed to read {label}: {e}"))
+}
 
-    let v1 = read_bin("fixtures/v1_single_isa.npkg")?;
-    let v2 = read_bin("fixtures/v2_fat_multi_isa.npkg")?;
-    let vw = read_bin("fixtures/v1_with_witness.npkg")?;
+fn load_base_fixtures(suite_dir: &Path) -> Result<Vec<BaseFixture>, String> {
+    let v1 = read_suite_file(suite_dir, "fixtures/v1_single_isa.npkg", fs::read)?;
+    let v2 = read_suite_file(suite_dir, "fixtures/v2_fat_multi_isa.npkg", fs::read)?;
+    let vw = read_suite_file(suite_dir, "fixtures/v1_with_witness.npkg", fs::read)?;
 
     Ok(vec![
         BaseFixture {
             name: "v1_single_isa",
             npkg_bytes: v1,
-            manifest_json: read_txt("manifests/v1_single_isa_valid.json")?,
+            manifest_json: read_suite_file(
+                suite_dir,
+                "manifests/v1_single_isa_valid.json",
+                fs::read_to_string,
+            )?,
             target_isa: None,
             is_fat: false,
             has_witness: false,
@@ -463,7 +578,11 @@ fn load_base_fixtures(suite_dir: &Path) -> Result<Vec<BaseFixture>, String> {
         BaseFixture {
             name: "v2_fat_x86_64",
             npkg_bytes: v2.clone(),
-            manifest_json: read_txt("manifests/v2_fat_x86_64_valid.json")?,
+            manifest_json: read_suite_file(
+                suite_dir,
+                "manifests/v2_fat_x86_64_valid.json",
+                fs::read_to_string,
+            )?,
             target_isa: Some("x86_64-baseline"),
             is_fat: true,
             has_witness: false,
@@ -471,7 +590,11 @@ fn load_base_fixtures(suite_dir: &Path) -> Result<Vec<BaseFixture>, String> {
         BaseFixture {
             name: "v2_fat_aarch64",
             npkg_bytes: v2,
-            manifest_json: read_txt("manifests/v2_fat_aarch64_valid.json")?,
+            manifest_json: read_suite_file(
+                suite_dir,
+                "manifests/v2_fat_aarch64_valid.json",
+                fs::read_to_string,
+            )?,
             target_isa: Some("aarch64-neon"),
             is_fat: true,
             has_witness: false,
@@ -479,7 +602,11 @@ fn load_base_fixtures(suite_dir: &Path) -> Result<Vec<BaseFixture>, String> {
         BaseFixture {
             name: "v1_witness_default",
             npkg_bytes: vw.clone(),
-            manifest_json: read_txt("manifests/v1_witness_default_valid.json")?,
+            manifest_json: read_suite_file(
+                suite_dir,
+                "manifests/v1_witness_default_valid.json",
+                fs::read_to_string,
+            )?,
             target_isa: None,
             is_fat: false,
             has_witness: true,
@@ -487,7 +614,11 @@ fn load_base_fixtures(suite_dir: &Path) -> Result<Vec<BaseFixture>, String> {
         BaseFixture {
             name: "v1_witness_bundle_pin",
             npkg_bytes: vw,
-            manifest_json: read_txt("manifests/v1_symbol_receipts_bundle_digest.json")?,
+            manifest_json: read_suite_file(
+                suite_dir,
+                "manifests/v1_symbol_receipts_bundle_digest.json",
+                fs::read_to_string,
+            )?,
             target_isa: None,
             is_fat: false,
             has_witness: true,
@@ -537,39 +668,18 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
     };
     let strat_name = strat.name();
 
-    match strat {
+    let (base, mutation) = match strat {
         // --- Structural container mutations (all 5 verifiers MUST reject) ---
-        Strategy::FlipHeaderByte => {
+        Strategy::FlipHeaderByte | Strategy::FlipHeaderHashByte => {
             let base = rng.choose(bases)?;
             let mut buf = base.npkg_bytes.clone();
-            let off = rng.gen_range(480);
-            buf[off] ^= 1u8 << rng.gen_range(8);
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
-        }
-        Strategy::FlipHeaderHashByte => {
-            let base = rng.choose(bases)?;
-            let mut buf = base.npkg_bytes.clone();
-            let off = rng.gen_range_bounds(480, 512);
-            buf[off] ^= 1u8 << rng.gen_range(8);
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            let off = if matches!(strat, Strategy::FlipHeaderByte) {
+                rng.gen_range(480)
+            } else {
+                rng.gen_range_bounds(480, 512)
+            };
+            flip_random_bit(&mut buf, off, rng);
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::FlipHeaderReservedRehash => {
             let base = rng.choose(bases)?;
@@ -577,18 +687,9 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
             let mut candidates: Vec<usize> = (248..256).collect();
             candidates.extend(448..480);
             let off = *rng.choose(&candidates)?;
-            buf[off] ^= 1u8 << rng.gen_range(8);
+            flip_random_bit(&mut buf, off, rng);
             rehash_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::FlipHeaderFlagsRehash => {
             let base = rng.choose(bases)?;
@@ -604,16 +705,7 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
             }
             write_u32_le(&mut buf, 12, flags)?;
             rehash_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::FlipSectionByte => {
             let base = rng.choose(bases)?;
@@ -624,49 +716,25 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
                 .collect();
             let &(start, end, _) = rng.choose(&spans)?;
             let off = rng.gen_range_bounds(start, end);
-            buf[off] ^= 1u8 << rng.gen_range(8);
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            flip_random_bit(&mut buf, off, rng);
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::FlipZeroPaddingGap => {
             let base = rng.choose(bases)?;
             let mut buf = base.npkg_bytes.clone();
             let gaps = zero_gap_offsets(&base.npkg_bytes)?;
             let off = *rng.choose(&gaps)?;
-            buf[off] ^= 1u8 << rng.gen_range(8);
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            flip_random_bit(&mut buf, off, rng);
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::TruncateRandom => {
             let base = rng.choose(bases)?;
             let rand_mid = rng.gen_range_bounds(513, base.npkg_bytes.len());
             let new_len = *rng.choose(&[0usize, 1, 64, 511, 512, rand_mid])?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: base.npkg_bytes[..new_len].to_vec(),
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            (
+                base,
+                MutationTarget::structural_npkg(base.npkg_bytes[..new_len].to_vec()),
+            )
         }
         Strategy::AppendRandomBytes => {
             let base = rng.choose(bases)?;
@@ -675,31 +743,13 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
             for _ in 0..extra_len {
                 buf.push(rng.gen_range(256) as u8);
             }
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::CorruptMagicBytes => {
             let base = rng.choose(bases)?;
             let mut buf = base.npkg_bytes.clone();
             copy_slice(&mut buf, 0, b"NOPE")?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::CorruptVersionRehash => {
             let base = rng.choose(bases)?;
@@ -707,183 +757,97 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
             let bad_ver = *rng.choose(&[0u32, 3, 99, 0xFFFF])?;
             write_u32_le(&mut buf, 8, bad_ver)?;
             rehash_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::NfatCorruptMagicRehash => {
             let base = *rng.choose(&fat_bases)?;
-            let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
-            copy_slice(&mut buf, pay_off, b"BAD!")?;
-            rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            let buf =
+                mutate_payload_and_rehash(base, |buf, pay_off| copy_slice(buf, pay_off, b"BAD!"))?;
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::NfatBadSliceCountRehash => {
             let base = *rng.choose(&fat_bases)?;
-            let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
-            let bad_cnt = *rng.choose(&[0u32, 17, 100])?;
-            write_u32_le(&mut buf, pay_off + 8, bad_cnt)?;
-            rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            let buf = mutate_payload_and_rehash(base, |buf, pay_off| {
+                let bad_cnt = *rng.choose(&[0u32, 17, 100])?;
+                write_u32_le(buf, pay_off + 8, bad_cnt)
+            })?;
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::NfatDuplicateWireIdRehash => {
             let base = *rng.choose(&fat_bases)?;
-            let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
-            write_u32_le(&mut buf, pay_off + 16 + 64, 3)?;
-            rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            let buf = mutate_payload_and_rehash(base, |buf, pay_off| {
+                write_u32_le(buf, pay_off + 16 + 64, 3)
+            })?;
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::NfatUnknownWireIdRehash => {
             let base = *rng.choose(&fat_bases)?;
-            let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
-            let rec_idx = *rng.choose(&[0usize, 1])?;
-            let bad_id = *rng.choose(&[0u32, 7, 42, 999])?;
-            write_u32_le(&mut buf, pay_off + 16 + rec_idx * 64, bad_id)?;
-            rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            let buf = mutate_payload_and_rehash(base, |buf, pay_off| {
+                let rec_idx = *rng.choose(&[0usize, 1])?;
+                let bad_id = *rng.choose(&[0u32, 7, 42, 999])?;
+                write_u32_le(buf, pay_off + 16 + rec_idx * 64, bad_id)
+            })?;
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::NfatNonzeroReservedRehash => {
             let base = *rng.choose(&fat_bases)?;
-            let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
-            let off = *rng.choose(&[
-                pay_off + 12,
-                pay_off + 16 + 4,
-                pay_off + 16 + 24,
-                pay_off + 16 + 64 + 4,
-            ])?;
-            buf[off] ^= 1u8 << rng.gen_range(8);
-            rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            let buf = mutate_payload_and_rehash(base, |buf, pay_off| {
+                let off = *rng.choose(&[
+                    pay_off + 12,
+                    pay_off + 16 + 4,
+                    pay_off + 16 + 24,
+                    pay_off + 16 + 64 + 4,
+                ])?;
+                flip_random_bit(buf, off, rng);
+                Ok(())
+            })?;
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::NfatInterSlicePaddingRehash => {
             let base = *rng.choose(&fat_bases)?;
-            let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
-            let s0_off = read_u64_le(&buf, pay_off + 16 + 8)? as usize;
-            let s0_len = read_u64_le(&buf, pay_off + 16 + 16)? as usize;
-            let s1_off = read_u64_le(&buf, pay_off + 16 + 64 + 8)? as usize;
-            let pad_off = pay_off + rng.gen_range_bounds(s0_off + s0_len, s1_off);
-            buf[pad_off] ^= 1u8 << rng.gen_range(8);
-            rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            let buf = mutate_payload_and_rehash(base, |buf, pay_off| {
+                let s0_off = read_u64_le(buf, pay_off + 16 + 8)? as usize;
+                let s0_len = read_u64_le(buf, pay_off + 16 + 16)? as usize;
+                let s1_off = read_u64_le(buf, pay_off + 16 + 64 + 8)? as usize;
+                let pad_off = pay_off + rng.gen_range_bounds(s0_off + s0_len, s1_off);
+                flip_random_bit(buf, pad_off, rng);
+                Ok(())
+            })?;
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::NfatSliceHashMismatchRehash => {
             let base = *rng.choose(&fat_bases)?;
-            let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
-            let s_idx = *rng.choose(&[0usize, 1])?;
-            let rec = pay_off + 16 + s_idx * 64;
-            let s_off = read_u64_le(&buf, rec + 8)? as usize;
-            let s_len = read_u64_le(&buf, rec + 16)? as usize;
-            let target = pay_off + s_off + rng.gen_range(s_len);
-            buf[target] ^= 1u8 << rng.gen_range(8);
-            rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            let buf = mutate_payload_and_rehash(base, |buf, pay_off| {
+                let s_idx = *rng.choose(&[0usize, 1])?;
+                let rec = pay_off + 16 + s_idx * 64;
+                let s_off = read_u64_le(buf, rec + 8)? as usize;
+                let s_len = read_u64_le(buf, rec + 16)? as usize;
+                let target = pay_off + s_off + rng.gen_range(s_len);
+                flip_random_bit(buf, target, rng);
+                Ok(())
+            })?;
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::NfatOverlappingSlicesRehash => {
             let base = *rng.choose(&fat_bases)?;
             let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
+            let pay_off = payload_offset(&buf)?;
             let s0_off = read_u64_le(&buf, pay_off + 16 + 8)? as usize;
             let ov_off = s0_off + rng.gen_range(16);
             let ov_len = 8usize;
-            let ov_b3 = b3(&buf[pay_off + ov_off..pay_off + ov_off + ov_len]);
+            let ov_b3 = *blake3::hash(&buf[pay_off + ov_off..pay_off + ov_off + ov_len]).as_bytes();
             let rec1 = pay_off + 16 + 64;
             write_u64_le(&mut buf, rec1 + 8, ov_off as u64)?;
             write_u64_le(&mut buf, rec1 + 16, ov_len as u64)?;
             write_u64_le(&mut buf, rec1 + 24, 0)?;
             copy_slice(&mut buf, rec1 + 32, &ov_b3)?;
             rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::NfatOutOfOrderSlicesRehash => {
             let base = *rng.choose(&fat_bases)?;
             let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
+            let pay_off = payload_offset(&buf)?;
             let rec0_off = pay_off + 16;
             let rec1_off = rec0_off + 64;
             let rec0 = buf[rec0_off..rec0_off + 64].to_vec();
@@ -891,21 +855,12 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
             copy_slice(&mut buf, rec0_off, &rec1)?;
             copy_slice(&mut buf, rec1_off, &rec0)?;
             rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::NfatUnalignedSliceOffsetRehash => {
             let base = *rng.choose(&fat_bases)?;
             let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
+            let pay_off = payload_offset(&buf)?;
             let rec1_off = pay_off + 16 + 64;
             let s1_off = read_u64_le(&buf, rec1_off + 8)? as usize;
             let s1_len = read_u64_le(&buf, rec1_off + 16)? as usize;
@@ -915,42 +870,25 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
             for b in &mut buf[pay_off + s1_off..pay_off + new_off] {
                 *b = 0;
             }
-            let new_b3 = b3(&buf[pay_off + new_off..pay_off + new_off + new_len]);
+            let new_b3 =
+                *blake3::hash(&buf[pay_off + new_off..pay_off + new_off + new_len]).as_bytes();
             write_u64_le(&mut buf, rec1_off + 8, new_off as u64)?;
             write_u64_le(&mut buf, rec1_off + 16, new_len as u64)?;
             write_u64_le(&mut buf, rec1_off + 24, 0)?;
             copy_slice(&mut buf, rec1_off + 32, &new_b3)?;
             rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::NfatSliceOobRehash => {
             let base = *rng.choose(&fat_bases)?;
             let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
+            let pay_off = payload_offset(&buf)?;
             let pay_len = read_u64_le(&buf, 184)?;
             let rec1 = pay_off + 16 + 64;
             write_u64_le(&mut buf, rec1 + 8, pay_len - 4)?;
             write_u64_le(&mut buf, rec1 + 16, 64)?;
             rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::RandomGarbageNpkg => {
             let base = rng.choose(bases)?;
@@ -959,33 +897,15 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
             for _ in 0..garb_len {
                 garbage.push(rng.gen_range(256) as u8);
             }
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: garbage,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            (base, MutationTarget::structural_npkg(garbage))
         }
         Strategy::SymtabBadReservedRehash => {
             let base = rng.choose(bases)?;
             let mut buf = base.npkg_bytes.clone();
             let sym_off = read_u64_le(&buf, 144)? as usize;
-            buf[sym_off + 76] ^= 1u8 << rng.gen_range(8);
+            flip_random_bit(&mut buf, sym_off + 76, rng);
             rehash_section_and_header(&mut buf, 144, 256, true)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            (base, MutationTarget::structural_npkg(buf))
         }
         Strategy::SymtabOobSpanRehash => {
             let base = rng.choose(bases)?;
@@ -994,23 +914,14 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
             let exec_len = read_u64_le(&buf, 200)? as u32;
             write_u32_le(&mut buf, sym_off + 68, exec_len + 1)?;
             rehash_section_and_header(&mut buf, 144, 256, true)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: Some(false),
-            })
+            (base, MutationTarget::structural_npkg(buf))
         }
 
         // --- ELF64 & Split-Brain mutations (all 4 hosted verifiers MUST reject) ---
         Strategy::FatCorruptElfHeaderRehash => {
             let base = fat_x86;
             let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
+            let pay_off = payload_offset(&buf)?;
             let s0_off = read_u64_le(&buf, pay_off + 16 + 8)? as usize;
             let elf_abs = pay_off + s0_off;
             match *rng.choose(&[0u8, 1, 2, 3, 4, 5])? {
@@ -1022,125 +933,58 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
                 _ => write_u16_le(&mut buf, elf_abs + 56, 0)?, // e_phnum == 0
             }
             rehash_nfat_slice_and_outer(&mut buf, 0)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            (base, MutationTarget::hosted_npkg(buf))
         }
         Strategy::FatSplitBrainElfPfxRehash => {
             let base = fat_x86;
             let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
+            let pay_off = payload_offset(&buf)?;
             let s0_off = read_u64_le(&buf, pay_off + 16 + 8)? as usize;
             let target = pay_off + s0_off + COMPACT_TEXT_FOFF + rng.gen_range(5);
-            buf[target] ^= 1u8 << rng.gen_range(8);
+            flip_random_bit(&mut buf, target, rng);
             rehash_nfat_slice_and_outer(&mut buf, 0)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            (base, MutationTarget::hosted_npkg(buf))
         }
         Strategy::FatSplitBrainRawIsaRehash => {
             let base = fat_arm;
             let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
+            let pay_off = payload_offset(&buf)?;
             let s1_off = read_u64_le(&buf, pay_off + 16 + 64 + 8)? as usize;
             let s1_len = read_u64_le(&buf, pay_off + 16 + 64 + 16)? as usize;
             let target = pay_off + s1_off + rng.gen_range(s1_len);
-            buf[target] ^= 1u8 << rng.gen_range(8);
+            flip_random_bit(&mut buf, target, rng);
             rehash_nfat_slice_and_outer(&mut buf, 1)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            (base, MutationTarget::hosted_npkg(buf))
         }
         Strategy::SingleIsaSplitBrainElfPfxRehash => {
             let base = *rng.choose(&single_bases)?;
-            let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
-            let target = pay_off + COMPACT_TEXT_FOFF + rng.gen_range(5);
-            buf[target] ^= 1u8 << rng.gen_range(8);
-            rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            let buf = mutate_payload_and_rehash(base, |buf, pay_off| {
+                let target = pay_off + COMPACT_TEXT_FOFF + rng.gen_range(5);
+                flip_random_bit(buf, target, rng);
+                Ok(())
+            })?;
+            (base, MutationTarget::hosted_npkg(buf))
         }
         Strategy::SingleIsaCorruptElfMachineRehash => {
             let base = *rng.choose(&single_bases)?;
-            let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
-            let bad_machine = *rng.choose(&[3u16, 40, 183, 243])?;
-            write_u16_le(&mut buf, pay_off + 18, bad_machine)?;
-            rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            let buf = mutate_payload_and_rehash(base, |buf, pay_off| {
+                let bad_machine = *rng.choose(&[3u16, 40, 183, 243])?;
+                write_u16_le(buf, pay_off + 18, bad_machine)
+            })?;
+            (base, MutationTarget::hosted_npkg(buf))
         }
-        Strategy::SingleIsaElfWxViolationRehash => {
+        Strategy::SingleIsaElfWxViolationRehash | Strategy::SingleIsaElfExecStackRehash => {
             let base = *rng.choose(&single_bases)?;
-            let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
-            buf[pay_off + 64 + 56 + 4] |= 0x2; // PF_W on PF_X -> RWX
-            rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
-        }
-        Strategy::SingleIsaElfExecStackRehash => {
-            let base = *rng.choose(&single_bases)?;
-            let mut buf = base.npkg_bytes.clone();
-            let pay_off = read_u64_le(&buf, 176)? as usize;
-            buf[pay_off + 64 + 3 * 56 + 4] |= 0x1; // PF_X on PT_GNU_STACK
-            rehash_payload_and_header(&mut buf)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            let buf = mutate_payload_and_rehash(base, |buf, pay_off| {
+                let (rel_off, bit) = if matches!(strat, Strategy::SingleIsaElfWxViolationRehash) {
+                    (64 + 56 + 4, 0x2) // PF_W on PF_X -> RWX
+                } else {
+                    (64 + 3 * 56 + 4, 0x1) // PF_X on PT_GNU_STACK
+                };
+                buf[pay_off + rel_off] |= bit;
+                Ok(())
+            })?;
+            (base, MutationTarget::hosted_npkg(buf))
         }
 
         // --- Metadata, Manifest & Witness mutations (all 4 hosted verifiers MUST reject) ---
@@ -1152,34 +996,22 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
             let mut meta: Value = serde_json::from_slice(&buf[meta_off..meta_off + meta_len])
                 .map_err(|e| format!("failed to parse metadata json: {e}"))?;
             let field = *rng.choose(&["spec_id", "contract_id", "abi_id"])?;
-            let orig = meta
-                .get(field)
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("missing metadata field {field}"))?
-                .to_string();
-            let flipped = flip_hex_char(&orig, rng)?;
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert(field.to_string(), Value::String(flipped));
-            }
+            flip_json_hex_field(
+                &mut meta,
+                field,
+                &format!("missing metadata field {field}"),
+                rng,
+            )?;
             let raw = serde_json::to_vec(&meta)
                 .map_err(|e| format!("serialize mutated metadata failed: {e}"))?;
-            let mut padded = raw;
-            if padded.len() > meta_len {
-                return Err("mutated metadata exceeded meta_len".to_string());
-            }
-            padded.resize(meta_len, b' ');
-            copy_slice(&mut buf, meta_off, &padded)?;
-            rehash_section_and_header(&mut buf, 160, 288, false)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            write_padded_metadata_and_rehash(
+                &mut buf,
+                meta_off,
+                meta_len,
+                raw,
+                "mutated metadata exceeded meta_len",
+            )?;
+            (base, MutationTarget::hosted_npkg(buf))
         }
         Strategy::MetadataDuplicateKeyRehash => {
             let base = rng.choose(bases)?;
@@ -1203,23 +1035,14 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
             let dup = format!(
                 "{{\"schema\":\"a\",\"schema\":\"b\",\"spec_id\":\"{spec_id}\",\"contract_id\":\"{contract_id}\",\"abi_id\":\"{abi_id}\"}}"
             );
-            let mut padded = dup.into_bytes();
-            if padded.len() > meta_len {
-                return Err("duplicate-key metadata exceeded meta_len".to_string());
-            }
-            padded.resize(meta_len, b' ');
-            copy_slice(&mut buf, meta_off, &padded)?;
-            rehash_section_and_header(&mut buf, 160, 288, false)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            write_padded_metadata_and_rehash(
+                &mut buf,
+                meta_off,
+                meta_len,
+                dup.into_bytes(),
+                "duplicate-key metadata exceeded meta_len",
+            )?;
+            (base, MutationTarget::hosted_npkg(buf))
         }
         Strategy::MetadataWrongTextVaddrRehash => {
             let base = *rng.choose(&single_bases)?;
@@ -1232,9 +1055,7 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
                 .get("text_vaddr")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| "missing text_vaddr in metadata".to_string())?;
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert("text_vaddr".to_string(), Value::from(orig_va + 0x1000));
-            }
+            set_json_field(&mut meta, "text_vaddr", Value::from(orig_va + 0x1000));
             let mut raw = serde_json::to_vec(&meta)
                 .map_err(|e| format!("serialize mutated metadata failed: {e}"))?;
             if raw.len() > meta_len {
@@ -1244,114 +1065,53 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
                 raw = serde_json::to_vec(&meta)
                     .map_err(|e| format!("serialize compact metadata failed: {e}"))?;
             }
-            if raw.len() > meta_len {
-                return Err("wrong_text_vaddr metadata exceeded meta_len".to_string());
-            }
-            raw.resize(meta_len, b' ');
-            copy_slice(&mut buf, meta_off, &raw)?;
-            rehash_section_and_header(&mut buf, 160, 288, false)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            write_padded_metadata_and_rehash(
+                &mut buf,
+                meta_off,
+                meta_len,
+                raw,
+                "wrong_text_vaddr metadata exceeded meta_len",
+            )?;
+            (base, MutationTarget::hosted_npkg(buf))
         }
         Strategy::ManifestFlipArtifactB3 => {
             let base = rng.choose(bases)?;
-            let mut m: Value = serde_json::from_str(&base.manifest_json)
-                .map_err(|e| format!("parse manifest failed: {e}"))?;
-            let syms = m
-                .get_mut("symbols")
-                .and_then(Value::as_object_mut)
-                .ok_or_else(|| "manifest missing symbols object".to_string())?;
-            let keys: Vec<String> = syms.keys().cloned().collect();
-            let sym = rng.choose(&keys)?.clone();
-            let orig = syms
-                .get(&sym)
-                .and_then(|v| v.get("artifact_blake3"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing artifact_blake3".to_string())?
-                .to_string();
-            let flipped = flip_hex_char(&orig, rng)?;
-            if let Some(entry) = syms.get_mut(&sym).and_then(Value::as_object_mut) {
-                entry.insert("artifact_blake3".to_string(), Value::String(flipped));
-            }
-            let manifest_json =
-                serde_json::to_string(&m).map_err(|e| format!("serialize manifest: {e}"))?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: base.npkg_bytes.clone(),
-                manifest_json,
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            let manifest_json = mutate_manifest_json(base, |m| {
+                mutate_manifest_symbol(m, rng, |entry, rng| {
+                    let orig = entry
+                        .get("artifact_blake3")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "missing artifact_blake3".to_string())?
+                        .to_string();
+                    let flipped = flip_hex_char(&orig, rng)?;
+                    entry.insert("artifact_blake3".to_string(), Value::String(flipped));
+                    Ok(())
+                })
+            })?;
+            (base, MutationTarget::Manifest(manifest_json))
         }
         Strategy::ManifestWrongExecOffset => {
             let base = rng.choose(bases)?;
-            let mut m: Value = serde_json::from_str(&base.manifest_json)
-                .map_err(|e| format!("parse manifest failed: {e}"))?;
-            let syms = m
-                .get_mut("symbols")
-                .and_then(Value::as_object_mut)
-                .ok_or_else(|| "manifest missing symbols object".to_string())?;
-            let keys: Vec<String> = syms.keys().cloned().collect();
-            let sym = rng.choose(&keys)?.clone();
-            let orig = syms
-                .get(&sym)
-                .and_then(|v| v.get("exec_offset"))
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "missing exec_offset".to_string())?;
-            let delta = rng.gen_range_inclusive(1, 64) as u64;
-            if let Some(entry) = syms.get_mut(&sym).and_then(Value::as_object_mut) {
-                entry.insert("exec_offset".to_string(), Value::from(orig + delta));
-            }
-            let manifest_json =
-                serde_json::to_string(&m).map_err(|e| format!("serialize manifest: {e}"))?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: base.npkg_bytes.clone(),
-                manifest_json,
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            let manifest_json = mutate_manifest_json(base, |m| {
+                mutate_manifest_symbol(m, rng, |entry, rng| {
+                    let orig = entry
+                        .get("exec_offset")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| "missing exec_offset".to_string())?;
+                    let delta = rng.gen_range_inclusive(1, 64) as u64;
+                    entry.insert("exec_offset".to_string(), Value::from(orig + delta));
+                    Ok(())
+                })
+            })?;
+            (base, MutationTarget::Manifest(manifest_json))
         }
         Strategy::ManifestFlipAbiOrContract => {
             let base = rng.choose(bases)?;
-            let mut m: Value = serde_json::from_str(&base.manifest_json)
-                .map_err(|e| format!("parse manifest failed: {e}"))?;
-            let field = *rng.choose(&["abi_id", "contract_id"])?;
-            let orig = m
-                .get(field)
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("manifest missing {field}"))?
-                .to_string();
-            let flipped = flip_hex_char(&orig, rng)?;
-            if let Some(obj) = m.as_object_mut() {
-                obj.insert(field.to_string(), Value::String(flipped));
-            }
-            let manifest_json =
-                serde_json::to_string(&m).map_err(|e| format!("serialize manifest: {e}"))?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: base.npkg_bytes.clone(),
-                manifest_json,
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            let manifest_json = mutate_manifest_json(base, |m| {
+                let field = *rng.choose(&["abi_id", "contract_id"])?;
+                flip_json_hex_field(m, field, &format!("manifest missing {field}"), rng)
+            })?;
+            (base, MutationTarget::Manifest(manifest_json))
         }
         Strategy::ManifestV1Downgrade => {
             let base = rng.choose(bases)?;
@@ -1359,16 +1119,7 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
             let manifest_json = format!(
                 "{{\"schema\":\"noble-pinned-spec-manifest/v1\",\"symbols\":{{\"noble_add_u32\":\"{spec_hex}\"}}}}"
             );
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: base.npkg_bytes.clone(),
-                manifest_json,
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            (base, MutationTarget::Manifest(manifest_json))
         }
         Strategy::ManifestDuplicateKey => {
             let base = rng.choose(bases)?;
@@ -1377,37 +1128,16 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
                 "\"schema\":\"noble-pinned-spec-manifest/v2\",\"schema\":",
                 1,
             );
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: base.npkg_bytes.clone(),
-                manifest_json: dup_m,
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            (base, MutationTarget::Manifest(dup_m))
         }
         Strategy::ManifestUnknownField => {
             let base = rng.choose(bases)?;
-            let mut m: Value = serde_json::from_str(&base.manifest_json)
-                .map_err(|e| format!("parse manifest failed: {e}"))?;
-            let val = rng.gen_range_inclusive(1, 999) as u64;
-            if let Some(obj) = m.as_object_mut() {
-                obj.insert("untrusted_extra_key".to_string(), Value::from(val));
-            }
-            let manifest_json =
-                serde_json::to_string(&m).map_err(|e| format!("serialize manifest: {e}"))?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: base.npkg_bytes.clone(),
-                manifest_json,
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            let manifest_json = mutate_manifest_json(base, |m| {
+                let val = rng.gen_range_inclusive(1, 999) as u64;
+                set_json_field(m, "untrusted_extra_key", Value::from(val));
+                Ok(())
+            })?;
+            (base, MutationTarget::Manifest(manifest_json))
         }
         Strategy::ManifestCorruptJsonSyntax => {
             let base = rng.choose(bases)?;
@@ -1418,50 +1148,31 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
                 "not-json",
                 "{\"schema\":\"noble-pinned-spec-manifest/v2\",}",
             ])?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: base.npkg_bytes.clone(),
-                manifest_json: bad_json.to_string(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            (base, MutationTarget::Manifest(bad_json.to_string()))
         }
         Strategy::ManifestExtraOrMissingSymbol => {
             let base = rng.choose(bases)?;
-            let mut m: Value = serde_json::from_str(&base.manifest_json)
-                .map_err(|e| format!("parse manifest failed: {e}"))?;
-            let syms = m
-                .get_mut("symbols")
-                .and_then(Value::as_object_mut)
-                .ok_or_else(|| "manifest missing symbols object".to_string())?;
-            if syms.len() > 1 && rng.next_f64() < 0.5 {
-                let keys: Vec<String> = syms.keys().cloned().collect();
-                let drop_sym = rng.choose(&keys)?.clone();
-                syms.remove(&drop_sym);
-            } else {
-                let first_val = syms
-                    .values()
-                    .next()
-                    .cloned()
-                    .ok_or_else(|| "manifest has empty symbols".to_string())?;
-                let extra_name = format!("extra_sym_{}", rng.gen_range_inclusive(1, 99));
-                syms.insert(extra_name, first_val);
-            }
-            let manifest_json =
-                serde_json::to_string(&m).map_err(|e| format!("serialize manifest: {e}"))?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: base.npkg_bytes.clone(),
-                manifest_json,
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            let manifest_json = mutate_manifest_json(base, |m| {
+                let syms = m
+                    .get_mut("symbols")
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| "manifest missing symbols object".to_string())?;
+                if syms.len() > 1 && rng.next_f64() < 0.5 {
+                    let keys: Vec<String> = syms.keys().cloned().collect();
+                    let drop_sym = rng.choose(&keys)?.clone();
+                    syms.remove(&drop_sym);
+                } else {
+                    let first_val = syms
+                        .values()
+                        .next()
+                        .cloned()
+                        .ok_or_else(|| "manifest has empty symbols".to_string())?;
+                    let extra_name = format!("extra_sym_{}", rng.gen_range_inclusive(1, 99));
+                    syms.insert(extra_name, first_val);
+                }
+                Ok(())
+            })?;
+            (base, MutationTarget::Manifest(manifest_json))
         }
         Strategy::ManifestWrongTargetIsa => {
             let (base, bad_isa) = if rng.next_f64() < 0.7 {
@@ -1478,89 +1189,61 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
                 let isa = *rng.choose(&[Some("aarch64-neon"), Some("wasm32")])?;
                 (b, isa)
             };
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: base.npkg_bytes.clone(),
-                manifest_json: base.manifest_json.clone(),
-                target_isa: bad_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            (
+                base,
+                MutationTarget::TargetIsa(bad_isa.map(ToString::to_string)),
+            )
         }
         Strategy::ManifestBadWitnessPolicy => {
             let mode = *rng.choose(&[0u8, 1, 2])?;
-            let (base, m) = if mode == 0 {
+            let (base, manifest_json) = if mode == 0 {
                 let b = *rng.choose(&witness_bases)?;
-                let mut m: Value = serde_json::from_str(&b.manifest_json)
-                    .map_err(|e| format!("parse manifest failed: {e}"))?;
-                if let Some(obj) = m.as_object_mut() {
-                    obj.insert("witness".to_string(), Value::String("none".to_string()));
-                    obj.remove("symbol_receipts_blake3");
-                }
-                if let Some(syms) = m.get_mut("symbols").and_then(Value::as_object_mut) {
-                    for pin in syms.values_mut() {
-                        if let Some(pin_obj) = pin.as_object_mut() {
-                            pin_obj.remove("spec_id");
+                let rendered = mutate_manifest_json(b, |m| {
+                    set_json_field(m, "witness", Value::String("none".to_string()));
+                    if let Some(obj) = m.as_object_mut() {
+                        obj.remove("symbol_receipts_blake3");
+                    }
+                    if let Some(syms) = m.get_mut("symbols").and_then(Value::as_object_mut) {
+                        for pin in syms.values_mut() {
+                            if let Some(pin_obj) = pin.as_object_mut() {
+                                pin_obj.remove("spec_id");
+                            }
                         }
                     }
-                }
-                (b, m)
+                    Ok(())
+                })?;
+                (b, rendered)
             } else if mode == 1 {
                 let b = &bases[0]; // v1_single_isa (no witness)
-                let mut m: Value = serde_json::from_str(&b.manifest_json)
-                    .map_err(|e| format!("parse manifest failed: {e}"))?;
-                if let Some(obj) = m.as_object_mut() {
-                    obj.insert(
-                        "witness".to_string(),
-                        Value::String("symbol_receipts".to_string()),
-                    );
-                    obj.insert(
-                        "symbol_receipts_blake3".to_string(),
-                        Value::String("aa".repeat(32)),
-                    );
-                }
-                let spec_hex = hex_encode(&b.npkg_bytes[16..48]);
-                if let Some(syms) = m.get_mut("symbols").and_then(Value::as_object_mut) {
-                    for pin in syms.values_mut() {
-                        if let Some(pin_obj) = pin.as_object_mut() {
-                            pin_obj.insert("spec_id".to_string(), Value::String(spec_hex.clone()));
+                let rendered = mutate_manifest_json(b, |m| {
+                    set_json_field(m, "witness", Value::String("symbol_receipts".to_string()));
+                    set_json_field(m, "symbol_receipts_blake3", Value::String("aa".repeat(32)));
+                    let spec_hex = hex_encode(&b.npkg_bytes[16..48]);
+                    if let Some(syms) = m.get_mut("symbols").and_then(Value::as_object_mut) {
+                        for pin in syms.values_mut() {
+                            set_json_field(pin, "spec_id", Value::String(spec_hex.clone()));
                         }
                     }
-                }
-                (b, m)
+                    Ok(())
+                })?;
+                (b, rendered)
             } else {
                 let b = witness_bases
                     .iter()
                     .copied()
                     .find(|x| x.manifest_json.contains("symbol_receipts_blake3"))
                     .ok_or_else(|| "missing witness bundle pin base".to_string())?;
-                let mut m: Value = serde_json::from_str(&b.manifest_json)
-                    .map_err(|e| format!("parse manifest failed: {e}"))?;
-                let orig = m
-                    .get("symbol_receipts_blake3")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing symbol_receipts_blake3".to_string())?
-                    .to_string();
-                let flipped = flip_hex_char(&orig, rng)?;
-                if let Some(obj) = m.as_object_mut() {
-                    obj.insert("symbol_receipts_blake3".to_string(), Value::String(flipped));
-                }
-                (b, m)
+                let rendered = mutate_manifest_json(b, |m| {
+                    flip_json_hex_field(
+                        m,
+                        "symbol_receipts_blake3",
+                        "missing symbol_receipts_blake3",
+                        rng,
+                    )
+                })?;
+                (b, rendered)
             };
-            let manifest_json =
-                serde_json::to_string(&m).map_err(|e| format!("serialize manifest: {e}"))?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: base.npkg_bytes.clone(),
-                manifest_json,
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            (base, MutationTarget::Manifest(manifest_json))
         }
         Strategy::WitnessBundleTamperRehash => {
             let base = *rng.choose(&witness_bases)?;
@@ -1571,15 +1254,12 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
                 .map_err(|e| format!("parse witness bundle json failed: {e}"))?;
             match *rng.choose(&[0u8, 1, 2])? {
                 0 => {
-                    let orig = bundle
-                        .get("bundle_blake3")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| "missing bundle_blake3".to_string())?
-                        .to_string();
-                    let flipped = flip_hex_char(&orig, rng)?;
-                    if let Some(obj) = bundle.as_object_mut() {
-                        obj.insert("bundle_blake3".to_string(), Value::String(flipped));
-                    }
+                    flip_json_hex_field(
+                        &mut bundle,
+                        "bundle_blake3",
+                        "missing bundle_blake3",
+                        rng,
+                    )?;
                 }
                 1 => {
                     let orig = bundle
@@ -1591,27 +1271,14 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
                         .ok_or_else(|| "missing symbols[0].spec_id".to_string())?
                         .to_string();
                     let flipped = flip_hex_char(&orig, rng)?;
-                    if let Some(sym0) = bundle
-                        .get_mut("symbols")
-                        .and_then(Value::as_array_mut)
-                        .and_then(|a| a.first_mut())
-                        .and_then(Value::as_object_mut)
-                    {
-                        sym0.insert("spec_id".to_string(), Value::String(flipped));
-                    }
+                    set_witness_sym0_field(&mut bundle, "spec_id", Value::String(flipped));
                 }
                 _ => {
-                    if let Some(sym0) = bundle
-                        .get_mut("symbols")
-                        .and_then(Value::as_array_mut)
-                        .and_then(|a| a.first_mut())
-                        .and_then(Value::as_object_mut)
-                    {
-                        sym0.insert(
-                            "independent_kernel_verified".to_string(),
-                            Value::Bool(false),
-                        );
-                    }
+                    set_witness_sym0_field(
+                        &mut bundle,
+                        "independent_kernel_verified",
+                        Value::Bool(false),
+                    );
                 }
             }
             let raw = serde_json::to_vec(&bundle)
@@ -1628,18 +1295,41 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
                 copy_slice(&mut buf, wit_off, &padded)?;
             }
             rehash_section_and_header(&mut buf, 208, 384, false)?;
-            Ok(FuzzCase {
-                case_id: cid,
-                strategy: strat_name,
-                base_name: base.name,
-                npkg_bytes: buf,
-                manifest_json: base.manifest_json.clone(),
-                target_isa: base.target_isa.map(ToString::to_string),
-                expect_accept: false,
-                verify_core_expect_accept: None,
-            })
+            (base, MutationTarget::hosted_npkg(buf))
         }
-    }
+    };
+
+    let (npkg_bytes, manifest_json, target_isa, verify_core_expect_accept) = match mutation {
+        MutationTarget::Npkg { bytes, verify_core } => (
+            bytes,
+            base.manifest_json.clone(),
+            base.target_isa.map(ToString::to_string),
+            verify_core,
+        ),
+        MutationTarget::Manifest(manifest_json) => (
+            base.npkg_bytes.clone(),
+            manifest_json,
+            base.target_isa.map(ToString::to_string),
+            None,
+        ),
+        MutationTarget::TargetIsa(target_isa) => (
+            base.npkg_bytes.clone(),
+            base.manifest_json.clone(),
+            target_isa,
+            None,
+        ),
+    };
+
+    Ok(FuzzCase {
+        case_id: cid,
+        strategy: strat_name,
+        base_name: base.name,
+        npkg_bytes,
+        manifest_json,
+        target_isa,
+        expect_accept: false,
+        verify_core_expect_accept,
+    })
 }
 
 /// Generate a deterministic batch of differential fuzz cases.
@@ -1657,11 +1347,12 @@ fn find_go_binary() -> Option<PathBuf> {
     if let Some(p) = find_in_path("go") {
         return Some(p);
     }
-    if let Ok(env_go) = env::var("GO_BIN") {
-        let p = PathBuf::from(env_go);
-        if p.is_file() {
-            return Some(p);
-        }
+    if let Some(p) = env::var("GO_BIN")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
+        return Some(p);
     }
     let nix_store = Path::new("/nix/store");
     let entries = fs::read_dir(nix_store).ok()?;
@@ -1751,6 +1442,28 @@ fn parse_verdicts_map(
     Ok(map)
 }
 
+fn check_batch_output(label: &str, out: &std::process::Output) -> Result<(), String> {
+    ensure(out.status.success(), || {
+        format!(
+            "{label} batch failed (status {:?}):\n{}\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        )
+    })
+}
+
+fn parse_flag_int<T: std::str::FromStr>(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<T, String> {
+    let val =
+        crate::util::next_flag_value(args, idx, || format!("{flag} requires an integer argument"))?;
+    val.parse::<T>()
+        .map_err(|_| format!("invalid {flag} value `{val}`"))
+}
+
 fn run_bun_verifier(
     bun_bin: &Path,
     sdk_bun_dir: &Path,
@@ -1785,14 +1498,7 @@ process.stdout.write(JSON.stringify(verdicts));
         Some(sdk_bun_dir),
         &BTreeMap::new(),
     )?;
-    if !out.status.success() {
-        return Err(format!(
-            "sdk-bun batch failed (status {:?}):\n{}\n{}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        ));
-    }
+    check_batch_output("sdk-bun", &out)?;
     let verdicts = parse_verdicts_map(&out.stdout, "sdk-bun")?;
     Ok((verdicts, t0.elapsed().as_secs_f64()))
 }
@@ -1819,14 +1525,7 @@ fn run_go_verifier(
         Some(sdk_go_dir),
         &extra_env,
     )?;
-    if !out.status.success() {
-        return Err(format!(
-            "sdk-go batch failed (status {:?}):\n{}\n{}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        ));
-    }
+    check_batch_output("sdk-go", &out)?;
     let raw = fs::read(out_json_path)
         .map_err(|e| format!("failed to read {}: {e}", out_json_path.display()))?;
     let verdicts = parse_verdicts_map(&raw, "sdk-go")?;
@@ -1985,24 +1684,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 print!("{}", usage());
                 return Ok(());
             }
-            "--seed" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err("--seed requires an integer argument".to_string());
-                };
-                seed = val
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --seed value `{val}`"))?;
-                i += 2;
-            }
-            "--cases" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err("--cases requires an integer argument".to_string());
-                };
-                num_cases = val
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --cases value `{val}`"))?;
-                i += 2;
-            }
+            "--seed" => seed = parse_flag_int(args, &mut i, "--seed")?,
+            "--cases" => num_cases = parse_flag_int(args, &mut i, "--cases")?,
             "--verbose" => {
                 verbose = true;
                 i += 1;

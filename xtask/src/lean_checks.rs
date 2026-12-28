@@ -429,14 +429,11 @@ pub(crate) fn extract_top_level_theorems(src: &str) -> Vec<String> {
                 continue;
             }
         }
-        loop {
-            if let Some(after_prot) = cursor.strip_prefix("protected") {
-                if after_prot.starts_with(char::is_whitespace) {
-                    cursor = after_prot.trim_start();
-                    continue;
-                }
-            }
-            break;
+        while let Some(after_prot) = cursor
+            .strip_prefix("protected")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+        {
+            cursor = after_prot.trim_start();
         }
         for kw in ["theorem", "lemma"] {
             if let Some(after_kw) = cursor.strip_prefix(kw) {
@@ -622,20 +619,20 @@ Usage: cargo xtask step3-check-cross-ab [--out-root <DIR>] [--pcc-bin <PATH>]
                                         [--skip-crossed-source-replay]"
 }
 
+fn json_bool(doc: &serde_json::Value, field: &str) -> Option<bool> {
+    doc.get(field).and_then(serde_json::Value::as_bool)
+}
+
 /// Pure validator for Candidate A vs Blind Cross-Family Impl B admission receipts.
 pub(crate) fn validate_cross_ab_receipts(
     a: &serde_json::Value,
     b: &serde_json::Value,
 ) -> Result<(), String> {
-    if a.get("admitted").and_then(serde_json::Value::as_bool) != Some(true)
-        || a.get("live_replayed").and_then(serde_json::Value::as_bool) != Some(true)
-    {
-        return Err("Candidate A not live-admitted".to_string());
-    }
-    if b.get("admitted").and_then(serde_json::Value::as_bool) != Some(true)
-        || b.get("live_replayed").and_then(serde_json::Value::as_bool) != Some(true)
-    {
-        return Err("Candidate B not live-admitted".to_string());
+    for (label, doc) in [("Candidate A", a), ("Candidate B", b)] {
+        if json_bool(doc, "admitted") != Some(true) || json_bool(doc, "live_replayed") != Some(true)
+        {
+            return Err(format!("{label} not live-admitted"));
+        }
     }
 
     let ea = a
@@ -733,7 +730,7 @@ pub(crate) fn validate_crossed_source_rejection(
     }
     let doc: serde_json::Value = serde_json::from_str(output_text.trim())
         .map_err(|e| format!("{label} did not emit valid JSON ({e}): {output_text}"))?;
-    if doc.get("admitted").and_then(serde_json::Value::as_bool) != Some(false) {
+    if json_bool(&doc, "admitted") != Some(false) {
         return Err(format!("{label} unexpectedly admitted: {doc}"));
     }
     let code = doc.get("error_code").and_then(serde_json::Value::as_str);
@@ -753,26 +750,14 @@ pub(crate) fn validate_crossed_receipt_rejection(
     if exit_success {
         return Err(format!("{label} unexpectedly succeeded"));
     }
-    if doc.get("passed").and_then(serde_json::Value::as_bool) != Some(false) {
-        return Err(format!("{label} expected passed=false, got {doc}"));
-    }
-    if doc
-        .get("external_receipt_digest_matched")
-        .and_then(serde_json::Value::as_bool)
-        != Some(false)
-    {
-        return Err(format!(
-            "{label} expected external_receipt_digest_matched=false, got {doc}"
-        ));
-    }
-    if doc
-        .get("release_admitted")
-        .and_then(serde_json::Value::as_bool)
-        != Some(false)
-    {
-        return Err(format!(
-            "{label} expected release_admitted=false, got {doc}"
-        ));
+    for field in [
+        "passed",
+        "external_receipt_digest_matched",
+        "release_admitted",
+    ] {
+        if json_bool(doc, field) != Some(false) {
+            return Err(format!("{label} expected {field}=false, got {doc}"));
+        }
     }
     let err_str = doc
         .get("admission_receipt_error")
@@ -803,72 +788,23 @@ pub fn run_step3_check_cross_ab(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--out-root" => {
-                out_root = args
-                    .get(i + 1)
-                    .ok_or_else(|| "missing value for --out-root".to_string())?
-                    .clone();
-                i += 2;
-            }
-            "--pcc-bin" => {
-                pcc_bin = args
-                    .get(i + 1)
-                    .ok_or_else(|| "missing value for --pcc-bin".to_string())?
-                    .clone();
-                i += 2;
-            }
-            "--olean-dir" => {
-                olean_dir = args
-                    .get(i + 1)
-                    .ok_or_else(|| "missing value for --olean-dir".to_string())?
-                    .clone();
-                i += 2;
-            }
-            "--ssa-a" => {
-                ssa_a = args
-                    .get(i + 1)
-                    .ok_or_else(|| "missing value for --ssa-a".to_string())?
-                    .clone();
-                i += 2;
-            }
-            "--ssa-b" => {
-                ssa_b = args
-                    .get(i + 1)
-                    .ok_or_else(|| "missing value for --ssa-b".to_string())?
-                    .clone();
-                i += 2;
-            }
-            "--elf-a" => {
-                elf_a_opt = Some(
-                    args.get(i + 1)
-                        .ok_or_else(|| "missing value for --elf-a".to_string())?
-                        .clone(),
-                );
-                i += 2;
-            }
-            "--elf-b" => {
-                elf_b_opt = Some(
-                    args.get(i + 1)
-                        .ok_or_else(|| "missing value for --elf-b".to_string())?
-                        .clone(),
-                );
-                i += 2;
-            }
-            "--admit-a" => {
-                admit_a_opt = Some(
-                    args.get(i + 1)
-                        .ok_or_else(|| "missing value for --admit-a".to_string())?
-                        .clone(),
-                );
-                i += 2;
-            }
-            "--admit-b" => {
-                admit_b_opt = Some(
-                    args.get(i + 1)
-                        .ok_or_else(|| "missing value for --admit-b".to_string())?
-                        .clone(),
-                );
-                i += 2;
+            flag @ ("--out-root" | "--pcc-bin" | "--olean-dir" | "--ssa-a" | "--ssa-b"
+            | "--elf-a" | "--elf-b" | "--admit-a" | "--admit-b") => {
+                let v =
+                    util::next_flag_value(args, &mut i, || format!("missing value for {flag}"))?
+                        .clone();
+                match flag {
+                    "--out-root" => out_root = v,
+                    "--pcc-bin" => pcc_bin = v,
+                    "--olean-dir" => olean_dir = v,
+                    "--ssa-a" => ssa_a = v,
+                    "--ssa-b" => ssa_b = v,
+                    "--elf-a" => elf_a_opt = Some(v),
+                    "--elf-b" => elf_b_opt = Some(v),
+                    "--admit-a" => admit_a_opt = Some(v),
+                    "--admit-b" => admit_b_opt = Some(v),
+                    _ => unreachable!(),
+                }
             }
             "--skip-crossed-source-replay" => {
                 skip_crossed_source_replay = true;
